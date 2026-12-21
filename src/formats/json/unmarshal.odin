@@ -48,10 +48,10 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 	return tape.Bad_Option{"spec"}
 }
 
-// A text in pieces is refused by the read, so only a step or node budget needs the lax walk.
+// `json_lax` covers `steps`, `nodes`, and `pieces` (which `typed.read` rejects before walking).
 @(private)
 unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
-	lax := opts.budget.steps != 0 || opts.budget.nodes != 0
+	lax := json_lax(opts)
 	if !lax && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && len(src) >= tape.PARALLEL_FROM {
 		if opts.dups == .Refuse {
 			if unmarshal_parallel(src, target, T, S, true, read, opts, allocator) {

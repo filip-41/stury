@@ -86,19 +86,17 @@ compact_rules_are_enforced :: proc(t: ^testing.T) {
 @(test)
 utf8_validation_and_tolerance :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	bad_utf8 := [?]string{"a2 c3 28", "a1 80", "a3 ed a0 80", "d9 02 c0 80"}
-	for s in bad_utf8 {
-		expect_refused(t, {s, "invalid_utf8"})
-	}
-	lax := msgpack.Options{tolerate = {.Invalid_Utf8}}
-	doc, err := msgpack.build(testkit.hex("a2 c3 28"), .Msgpack, lax)
+	testkit.expect_utf8_refused_or_flagged(
+		t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack),
+		{"a3 61 ff 62", "a1 80", "91 a2 c3 28", "81 a3 e2 82 01 01", "81 a4 f0 9f 98 01 01", "a3 ed a0 80", "d9 02 c0 80", "d9 03 ff fe fd"},
+		.Refuse_And_Tolerate, {.Invalid_Utf8}, is_hex = true, check_validate = false,
+	)
+	doc, err := msgpack.build(testkit.hex("a2 c3 28"), .Msgpack, {tolerate = {.Invalid_Utf8}})
 	testing.expect_value(t, err, nil)
 	defer tape.destroy(&doc)
-	testing.expect(t, .Tolerated in doc.flags)
 	got, _ := text_of(&doc, tape.ROOT)
-	testing.expect_value(t, got, "\ufffd(")
-	// Binary `0xc4..0xc6` holds arbitrary bytes without UTF-8 check
-	expect_read(t, "c4 02 c3 28")
+	testing.expect_value(t, .Tolerated in doc.flags && got == "\ufffd(", true)
+	expect_read(t, "c4 02 c3 28") // Binary holds arbitrary bytes without UTF-8 check.
 }
 
 @(test)
@@ -188,7 +186,7 @@ budgets_and_oom_are_enforced :: proc(t: ^testing.T) {
 		}
 	}
 
-	// OOM sweep across build and parallel plan/build
+	// OOM sweep across serial build
 	big := long_text(0, 64)
 	defer delete(big)
 	Oom_Ctx :: struct {

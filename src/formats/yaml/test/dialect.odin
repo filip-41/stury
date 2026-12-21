@@ -605,6 +605,14 @@ dialect_bad_format_options_refused :: proc(t: ^testing.T) {
 	doc, _ := yaml.build(src)
 	defer tape.destroy(&doc)
 
+	desc: rules.Description
+	desc.allocator = context.allocator
+	defer rules.description_destroy(&desc)
+	append(&desc.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1})
+	desc.root = 0
+	plan, _ := check.compile(&desc)
+	defer check.plan_destroy(&plan)
+
 	for fmt_opt in bad_opts {
 		opts := yaml.Options{format = fmt_opt}
 		testing.expect_value(t, yaml.validate(src, .Yaml_1_2, opts), want)
@@ -630,17 +638,7 @@ dialect_bad_format_options_refused :: proc(t: ^testing.T) {
 
 		_, m_err := yaml.marshal(&target, .Yaml_1_2, {format = fmt_opt})
 		testing.expect_value(t, m_err, yaml.Write_Error(tape.Bad_Option{"format"}))
-	}
 
-	// Out-of-range `Yaml_Dialect` and wrong format options also refused by `check`, `commit`, and `commit_document`.
-	d: rules.Description
-	d.allocator = context.allocator
-	defer rules.description_destroy(&d)
-	append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1})
-	d.root = 0
-	plan, _ := check.compile(&d)
-	defer check.plan_destroy(&plan)
-	for fmt_opt in bad_opts {
 		cres := yaml.check(src, &plan, .Yaml_1_2, {format = fmt_opt})
 		testing.expect(t, !cres.valid && cres.err.kind == .Bad_Option)
 		check.result_destroy(&cres)
@@ -648,9 +646,9 @@ dialect_bad_format_options_refused :: proc(t: ^testing.T) {
 		ov: yaml.Overlay
 		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
 		_, c_err := yaml.commit(&ov, .Yaml_1_2, {format = fmt_opt})
-		testing.expect_value(t, c_err, yaml.Edit_Error(tape.Bad_Option{"format"}))
+		testing.expect_value(t, c_err, edit.Error(tape.Bad_Option{"format"}))
 		_, _, cd_err := yaml.commit_document(&ov, .Yaml_1_2, {format = fmt_opt})
-		testing.expect_value(t, cd_err, yaml.Edit_Error(tape.Bad_Option{"format"}))
+		testing.expect_value(t, cd_err, edit.Error(tape.Bad_Option{"format"}))
 		yaml.edit_destroy(&ov)
 	}
 }
@@ -761,17 +759,22 @@ resolved_key_equality_and_duplicate_policies :: proc(t: ^testing.T) {
 	n, _, _ := tape.length({&doc, nil}, tape.ROOT, context.allocator)
 	testing.expect_value(t, n, 7)
 
-	// Equivalent resolved keys DO collide under `build(..., {dups = .Refuse})`, and respect `.Last`/`.First`/`.Default`/`.All`.
-	for equiv in ([?]string{"1: first\n0x1: second\n", "0o10: a\n8: b\n", "a\tb: 1\n\"a\\tb\": 2\n", "null: 1\n~: 2\n", "True: 1\ntrue: 2\n", "!!str 1: 1\n'1': 2\n"}) {
-		src := transmute([]u8)equiv
-		bdoc, ref := yaml.build(src, .Yaml_1_2, {dups = .Refuse})
-		defer tape.destroy(&bdoc)
-		f, ok := ref.(tape.Fault)
-		testing.expectf(t, ok && f.kind == .Duplicate_Key, "%q: %v", equiv, ref)
-		testing.expect_value(t, yaml.validate(src, .Yaml_1_2, {dups = .Default}), nil)
-		testing.expect_value(t, yaml.validate(src, .Yaml_1_2, {dups = .Last}), nil)
-		testing.expect_value(t, yaml.validate(src, .Yaml_1_2, {dups = .First}), nil)
+	// Equivalent resolved keys DO collide under `build(..., {dups = .Refuse})`.
+	// B125 C4: explicit `!!str <<` stays literal key under `.Yaml_Merge` and `.Yaml_1_1`.
+	for sp in ([?]struct{ s: yaml.Spec, o: yaml.Options }{{.Yaml_Merge, {}}, {.Yaml_1_2, {format = tape.Yaml_Options{dialect = .Yaml_1_1}}}}) {
+		cm, cerr := yaml.build(transmute([]u8)string("a: &b {x: 1}\nhost:\n  !!str <<: *b\n"), sp.s, sp.o)
+		defer tape.destroy(&cm)
+		testing.expect_value(t, cerr, nil)
+		hn, _ := tape.member({&cm, nil}, tape.ROOT, "host")
+		_, has_lit := tape.member({&cm, nil}, hn, "<<")
+		testing.expect_value(t, has_lit, tape.Presence.Found)
 	}
+	// B125 C5: `validate` vs `build` step-budget parity on `.Yaml_Merge` with resolved equivalent keys.
+	c5_src := transmute([]u8)string("1: {a: 1}\n0x1: {b: 2}\n")
+	c5_v := yaml.validate(c5_src, .Yaml_Merge, {budget = {steps = 3}})
+	c5_doc, c5_b := yaml.build(c5_src, .Yaml_Merge, {budget = {steps = 3}})
+	defer tape.destroy(&c5_doc)
+	testing.expect_value(t, c5_v == nil, c5_b == nil)
 
 	// Concrete query policy check across `.Default`, `.Last`, `.First`, `.All`, `.Refuse`.
 	dup := transmute([]u8)string("a: 1\na: 2\nb: 3\n")

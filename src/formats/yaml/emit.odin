@@ -72,6 +72,7 @@ sync_emit_slow :: #force_inline proc "contextless" (p: ^Parser) {
 @(private)
 emit_raw :: proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
 	if tok_in.role <= .Key && tok_in.kind <= .Plain && !p.emit_slow {
+		// Fast path accepts only `.Plain`/`.String` (never `.Number`), so quote tail is bit 1 directly.
 		end := tok_in.lo + u64(tok_in.n) + u64((tok_in.spelling & tape.SPELLING_QUOTED) >> 1)
 		p.last_end = end
 		if p.open_roots == 0 {
@@ -92,30 +93,12 @@ emit_raw :: proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
 	return emit_raw_slow(p, tok_in)
 }
 
-@(private = "file", cold)
-emit_raw_deliver_non_core :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
-	t := tok_in
-	switch p.dialect {
-	case .Json:
-		t.kind, t.spelling = resolve_plain_json(p.src[t.lo:][:t.n], t.spelling)
-		if t.role == .Key && t.kind <= .True { t.spelling |= tape.SPELLING_DECODE }
-	case .Yaml_1_1:
-		t = resolve_plain_11(t, p.src[t.lo:][:t.n])
-	case .Failsafe, .Core:
-		t.kind = .String
-	}
-	return sink_give(p, t)
-}
-
 @(private = "file")
 emit_raw_deliver :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
 	t := tok_in
 	if p.resolve_scalars && t.kind == .Plain {
-		if t.spelling & tape.SPELLING_DECODE != 0 {
+		if t.spelling & tape.SPELLING_DECODE != 0 || p.dialect != .Core {
 			return emit_raw_slow(p, tok_in)
-		}
-		if p.dialect != .Core {
-			return emit_raw_deliver_non_core(p, t)
 		}
 		if t.n == 0 {
 			t.kind = .Null
@@ -173,39 +156,28 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 	if !p.allow_complex_keys && t.role == .Key && (t.kind == .Array || t.kind == .Object) {
 		return fault(p, t.lo, .Bad_Char, .Complex_Key)
 	}
+	had_tag := p.tag.n != 0
 	if !p.replaying && t.role <= .Key {
-		if p.resolve_scalars {
-			if p.tag.n == 0 && t.spelling & tape.SPELLING_DECODE == 0 {
-				if t.kind == .Plain {
-					if p.dialect == .Core {
-						if t.n == 0 || RESOLVABLE_LEAD[p.src[t.lo]] != 0 {
-							t = resolve_plain_fast(p, t)
-						} else {
-							t.kind = .String
-						}
-					} else if p.dialect == .Json {
-						t = resolve_plain_json_fast(p, t)
-					} else if p.dialect == .Yaml_1_1 {
-						t = resolve_plain_11(t, p.src[t.lo:][:t.n])
+		if p.resolve_scalars && !had_tag && t.spelling & tape.SPELLING_DECODE == 0 {
+			if t.kind == .Plain {
+				if p.dialect == .Core {
+					if t.n == 0 || RESOLVABLE_LEAD[p.src[t.lo]] != 0 {
+						t = resolve_plain_lexical(p, t, false)
 					} else {
 						t.kind = .String
 					}
-				}
-			} else if t.kind == .Plain || t.kind == .String {
-				if p.dialect == .Failsafe {
-					p.tag.n = 0
-					t.kind = .String
+				} else if p.dialect == .Json {
+					t = resolve_plain_lexical(p, t, true)
+				} else if p.dialect == .Yaml_1_1 {
+					t = resolve_plain_11(t, p.src[t.lo:][:t.n])
 				} else {
-					resolved, ok := resolve_emitted_scalar(p, t)
-					if !ok {
-						return false
-					}
-					t = resolved
+					t.kind = .String
 				}
 			}
-		} else if p.tag.n != 0 && (t.kind == .Plain || t.kind == .String) {
+		} else if (p.resolve_scalars || had_tag) && (t.kind == .Plain || t.kind == .String) {
 			if p.dialect == .Failsafe {
 				p.tag.n = 0
+				if p.resolve_scalars { t.kind = .String }
 			} else {
 				resolved, ok := resolve_emitted_scalar(p, t)
 				if !ok {
@@ -215,7 +187,7 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 			}
 		}
 	}
-	if t.role == .Key && merge_starts(p, t) {
+	if t.role == .Key && !had_tag && merge_starts(p, t) {
 		if !p.replaying {
 			p.last_end = t.lo + u64(t.n) + scalar_tail(t)
 		}
@@ -253,7 +225,7 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 		}
 		p.open_roots += 1
 		if p.merge_keys && !p.holding {
-			if !keys_open(&p.keys, t.kind == .Object, u32(len(p.merge_runs))) {
+			if !keys_open(&p.keys, u32(len(p.merge_runs))) {
 				return oom_fault(p, t.lo)
 			}
 		}
@@ -269,7 +241,7 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 		}
 	case .End:
 		if p.merge_keys && !p.holding {
-			if f := p.keys.frames[len(p.keys.frames) - 1]; f.runs_hi > f.runs_lo {
+			if f := p.keys.frames[len(p.keys.frames) - 1]; u32(len(p.merge_runs)) > f.runs_lo {
 				merge_apply(p, f) or_return
 			}
 			keys_close(&p.keys)
@@ -369,6 +341,14 @@ flush_stage_alias :: #force_no_inline proc(p: ^Parser, key: int, role: tape.Role
 		x := t
 		if !patched && i >= max(key, 0) && x.role <= .Key {
 			x.role = .Key if key >= 0 else role
+			// Only alias replays (`stage_alias`) can stage pre-resolved `.Null`/`.False`/`.True` tokens.
+			if x.kind <= .True {
+				if x.role == .Key {
+					x.spelling |= tape.SPELLING_DECODE
+				} else {
+					x.spelling &~= tape.SPELLING_DECODE
+				}
+			}
 			patched = true
 		}
 		emit_now(p, x) or_return

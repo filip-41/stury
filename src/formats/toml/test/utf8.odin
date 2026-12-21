@@ -6,7 +6,7 @@ import "stury:testkit"
 import "stury:formats/toml"
 
 // A string or key with ill-formed UTF-8, or an escape of a surrogate half or of a code point past U+10FFFF, is refused
-// by a strict read and flagged `SPELLING_LAX` under `.Invalid_Utf8`: no text node without the flag holds it.
+// by TOML reads (TOML refuses `.Invalid_Utf8` tolerance).
 @(test)
 ill_formed_text_is_refused_or_flagged :: proc(t: ^testing.T) {
 	testkit.deadline(t)

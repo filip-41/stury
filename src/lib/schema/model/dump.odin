@@ -9,6 +9,7 @@ import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
@@ -22,22 +23,46 @@ Dump_Opts :: struct {
 	redact_paths: []string,
 }
 
+@(private)
+exclude_any :: #force_inline proc "contextless" (opts: Dump_Opts) -> bool {
+	return opts.exclude_none || opts.exclude_unset || opts.exclude_defaults
+}
+
+@(private)
+plan_needs_omit :: #force_inline proc "contextless" (plan: ^Type_Plan, opts: Dump_Opts) -> bool {
+	return plan.has_dump_omit || (plan.has_optional && exclude_any(opts))
+}
+
 @(require_results)
 dump_document :: proc(m: ^Model($T), v: ^T, opts := Dump_Opts{}, sink: ^Sink = nil, allocator := context.allocator) -> (doc: tape.Document, err: Error) {
 	if m == nil || v == nil || len(m.plan.nodes) == 0 { return {}, Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	tt: write.Token_Tape
-	write.token_tape_start(&tt, false, 0, allocator) or_return; defer write.token_tape_drop(&tt)
-	dump_tokens(m, v, &tt, opts, sink, allocator) or_return
-	view := write.token_tape_document(&tt) or_return
-	// The document takes over exactly the three buffers `token_tape_drop` would free.
-	view.flags += {.Owns_Src}; tt.nodes, tt.texts, tt.counts = {}, {}, {}
+	write.token_tape_start(&tt, false, 0, allocator) or_return
+	if derr := dump_tokens_raw(&m.plan, m.judging, rawptr(v), &tt, opts, sink, allocator); derr != nil {
+		write.token_tape_drop(&tt)
+		return {}, derr
+	}
+	view, rerr := write.token_tape_release(&tt)
+	if rerr != nil {
+		write.token_tape_drop(&tt)
+		return {}, rerr
+	}
 	return view, nil
 }
 
-@(private, require_results)
-dump_tokens :: proc(m: ^Model($T), v: ^T, tt: ^write.Token_Tape, opts := Dump_Opts{}, sink: ^Sink = nil, allocator := context.allocator) -> Error {
-	if m == nil || v == nil || tt == nil || len(m.plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "value"}} }
-	return dump_tokens_raw(&m.plan, m.judging, rawptr(v), tt, opts, sink, allocator)
+@(private = "file", cold, require_results)
+dump_tokens_raw_checked :: #force_no_inline proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^write.Token_Tape, opts: Dump_Opts, sink: ^Sink, allocator, scr: runtime.Allocator, need_omit: bool) -> Error {
+	omit_state := Dump_Omit{plan = plan, opts = opts, scratch = scr}
+	defer dump_omit_destroy(&omit_state)
+	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
+	if opts.check {
+		cerr := dump_check_run(plan, judging, v, opts, sink, allocator, scr, &omit_hook)
+		if omit_state.oom { return runtime.Allocator_Error.Out_Of_Memory }
+		if cerr != nil { return cerr }
+	}
+	eerr := emit_node(plan, tt, plan.root, v, &omit_hook if need_omit else nil, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
+	if omit_state.oom { return runtime.Allocator_Error.Out_Of_Memory }
+	return eerr
 }
 
 @(private, require_results)
@@ -47,19 +72,28 @@ dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^wri
 	room: [SCRATCH_ROOM]u8 = ---; spill: hook.Spill_Arena = ---
 	hook.spill_arena_init(&spill, room[:], mem.dynamic_arena_allocator(&arena))
 	scr := hook.spill_allocator(&spill)
-	need_omit := plan.has_dump_omit || (plan.has_optional && (opts.exclude_none || opts.exclude_unset || opts.exclude_defaults))
+	need_omit := plan_needs_omit(plan, opts)
 	if !need_omit && !opts.check {
 		return emit_node(plan, tt, plan.root, v, nil, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
 	}
+	return dump_tokens_raw_checked(plan, judging, v, tt, opts, sink, allocator, scr, need_omit)
+}
+
+@(private, require_results)
+dump_check_run :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, opts: Dump_Opts, sink: ^Sink, allocator, scr: runtime.Allocator, omit_hook: ^Omit_Hook = nil) -> Error {
+	if omit_hook != nil {
+		return dump_check_with_omit(plan, judging, v, sink, omit_hook, allocator, scr)
+	}
 	omit_state := Dump_Omit{plan = plan, opts = opts, scratch = scr}
 	defer dump_omit_destroy(&omit_state)
-	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
-	if opts.check { dump_check_with_omit(plan, judging, v, sink, &omit_hook, allocator, scr) or_return }
-	return emit_node(plan, tt, plan.root, v, &omit_hook if need_omit else nil, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
+	hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
+	cerr := dump_check_with_omit(plan, judging, v, sink, &hook, allocator, scr)
+	if omit_state.oom { return runtime.Allocator_Error.Out_Of_Memory }
+	return cerr
 }
 
 @(private)
-Dump_Omit :: struct { plan: ^Type_Plan, opts: Dump_Opts, scratch: runtime.Allocator, defaults: mem.Dynamic_Arena, defaults_ready: bool, made: map[rawptr]rawptr, zero: rawptr, zero_size, zero_align: int }
+Dump_Omit :: struct { plan: ^Type_Plan, opts: Dump_Opts, scratch: runtime.Allocator, defaults: mem.Dynamic_Arena, defaults_ready, oom: bool, made: map[rawptr]rawptr, zero: rawptr, zero_size, zero_align: int }
 
 @(private)
 dump_omit_destroy :: proc(o: ^Dump_Omit) {
@@ -92,15 +126,17 @@ dump_field_equals_default :: proc(o: ^Dump_Omit, f: ^Field_Info, ftn: ^Type_Node
 	def_ptr := default_value_for(o, f, ftn)
 	if def_ptr == nil { return false }
 	#partial switch ftn.kind {
-	case .String: return (^string)(field_ptr)^ == (^string)(def_ptr)^
-	case .F32:    return (^f32)(field_ptr)^ == (^f32)(def_ptr)^
-	case .F64:    return (^f64)(field_ptr)^ == (^f64)(def_ptr)^
+	case .String, .Email: return (^string)(field_ptr)^ == (^string)(def_ptr)^
+	case .F32:            return (^f32)(field_ptr)^ == (^f32)(def_ptr)^
+	case .F64:            return (^f64)(field_ptr)^ == (^f64)(def_ptr)^
 	}
 	if plain(ftn.ti, true) { return mem.compare_ptrs(field_ptr, def_ptr, ftn.size) == 0 }
-	return equal_values(field_ptr, def_ptr, ftn.ti, mem.dynamic_arena_allocator(&o.defaults))
+	same, err := values(.Equal, field_ptr, def_ptr, ftn.ti, {}, mem.dynamic_arena_allocator(&o.defaults))
+	if err != nil { o.oom = true; return false }
+	return same
 }
 
-@(private)
+@(private = "file")
 default_value_for :: proc(o: ^Dump_Omit, f: ^Field_Info, ftn: ^Type_Node) -> rawptr {
 	if !o.defaults_ready {
 		mem.dynamic_arena_init(&o.defaults, o.scratch, o.scratch, block_size = 1024)
@@ -110,7 +146,7 @@ default_value_for :: proc(o: ^Dump_Omit, f: ^Field_Info, ftn: ^Type_Node) -> raw
 	if .Nonzero_Default not_in f.flags {
 		need_align := max(ftn.align, 16)
 		if o.zero == nil || o.zero_size < ftn.size || o.zero_align < need_align {
-			sz := max(ftn.size, 64); z, err := mem.alloc(sz, need_align, memory); if err != nil { return nil }
+			sz := max(ftn.size, 64); z, err := mem.alloc(sz, need_align, memory); if err != nil { o.oom = true; return nil }
 			o.zero, o.zero_size, o.zero_align = z, sz, need_align
 		}
 		return o.zero
@@ -118,16 +154,46 @@ default_value_for :: proc(o: ^Dump_Omit, f: ^Field_Info, ftn: ^Type_Node) -> raw
 	if cached, found := o.made[rawptr(f)]; found { return cached }
 	if o.made.allocator.procedure == nil { o.made.allocator = memory }
 	held, err := mem.alloc(max(ftn.size, 1), ftn.align, memory)
-	if err != nil || f.make_default(held, f.default_data, memory) != nil { return nil }
+	if err != nil || f.make_default(held, f.default_data, memory) != nil { o.oom = true; return nil }
 	_, _ = map_insert(&o.made, rawptr(f), held)
 	return held
 }
 
-@(private)
+@(private = "file", cold)
+holds_null_value_deep :: #force_no_inline proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr) -> bool {
+	tn, ptr := tn, ptr
+	for _ in 0 ..< tape.DEFAULT_DEPTH - 1 {
+		#partial switch tn.kind {
+		case .Maybe:
+			if !maybe_is_set(tn, ptr) { return true }
+			tn = &plan.nodes[tn.child]
+		case .Ptr:
+			inner := (^rawptr)(ptr)^
+			if inner == nil { return true }
+			ptr = inner
+			tn = &plan.nodes[tn.child]
+		case .Cstring:     return (^cstring)(ptr)^ == nil
+		case .Number_Text: return (^Number_Text)(ptr)^.text == ""
+		case .Union:       u := &plan.unions[tn.union_idx]; return !u.no_nil && read_union_tag(ptr, u.tag_offset, u.tag_size) == 0
+		case .Value:       _, is_null := (^rules.Value)(ptr)^.(rules.Null); return is_null || (^rules.Value)(ptr)^ == nil
+		case:              return false
+		}
+	}
+	return false
+}
+
+@(private = "file")
 holds_null_value :: proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr) -> bool {
 	#partial switch tn.kind {
-	case .Maybe:       return !maybe_is_set(tn, ptr)
-	case .Ptr:         return (^rawptr)(ptr)^ == nil
+	case .Maybe:
+		if !maybe_is_set(tn, ptr) { return true }
+		ctn := &plan.nodes[tn.child]
+		return ctn.kind >= .Maybe && holds_null_value_deep(plan, ctn, ptr)
+	case .Ptr:
+		inner := (^rawptr)(ptr)^
+		if inner == nil { return true }
+		ctn := &plan.nodes[tn.child]
+		return ctn.kind >= .Maybe && holds_null_value_deep(plan, ctn, inner)
 	case .Cstring:     return (^cstring)(ptr)^ == nil
 	case .Number_Text: return (^Number_Text)(ptr)^.text == ""
 	case .Union:       u := &plan.unions[tn.union_idx]; return !u.no_nil && read_union_tag(ptr, u.tag_offset, u.tag_size) == 0
@@ -136,7 +202,39 @@ holds_null_value :: proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr) -> bool 
 	return false
 }
 
-@(private)
+@(private = "file", cold)
+is_empty_cold :: #force_no_inline proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr) -> bool {
+	#partial switch tn.kind {
+	case .Bit_Set:
+		if tn.enum_idx < 0 { return mem.check_zero_ptr(ptr, tn.size) }
+		when ODIN_ENDIAN != .Little { #panic("bit_set byte indexing requires little-endian") }
+		bytes := ([^]u8)(ptr)[:tn.size]
+		ei := &plan.enums[tn.enum_idx]
+		for bit in 0 ..< tn.count {
+			if (bytes[bit / 8] >> uint(bit % 8)) & 1 == 0 { continue }
+			val := tn.bit_lower + i64(bit)
+			for ev in ei.values {
+				if ev == val { return false }
+			}
+		}
+		return true
+	case .Array:
+		if plain(tn.ti, true) { return mem.check_zero_ptr(ptr, tn.size) }
+		ctn := &plan.nodes[tn.child]
+		for i in 0 ..< tn.count {
+			if !is_empty_value(plan, ctn, rawptr(uintptr(ptr) + uintptr(i * ctn.size))) { return false }
+		}
+		return true
+	case .Decimal:
+		d := (^Decimal)(ptr)^
+		if d.text == "" { return true }
+		parsed, ok := spell.decimal_parse(d.text)
+		return ok && parsed.head == ""
+	}
+	return false
+}
+
+@(private = "file")
 is_empty_value :: proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr) -> bool {
 	if holds_null_value(plan, tn, ptr) { return true }
 	#partial switch tn.kind {
@@ -149,10 +247,10 @@ is_empty_value :: proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr) -> bool {
 	case .U8 ..= .U64:                  return read_unsigned_int(ptr, tn.kind) == 0
 	case .F32:                          return (^f32)(ptr)^ == 0
 	case .F64:                          return (^f64)(ptr)^ == 0
+	case .Enum, .Time:                  return typed.read_size(uintptr(ptr), tn.size) == 0
 	case .Slice, .Dynamic, .Fixed_List: _, n := list_span(tn, ptr); return n == 0
-	case .Map:                          return (^runtime.Raw_Map)(ptr).len == 0
-	case .Bit_Set, .Array:              return mem.check_zero_ptr(ptr, tn.size)
-	case .Decimal:                      d := (^Decimal)(ptr)^; return d.text == "" || (spell.valid_decimal_text(d.text) && spell.decimal_parse(d.text).head == "")
+	case .Map:                          return typed.raw_map_len((^runtime.Raw_Map)(ptr)^) == 0
+	case .Bit_Set, .Array, .Decimal:    return is_empty_cold(plan, tn, ptr)
 	}
 	return false
 }

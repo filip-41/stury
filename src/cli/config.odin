@@ -27,16 +27,6 @@ Config_Dups :: enum u8 {
 }
 
 @(private)
-Config_Report :: enum u8 {
-	Lines,
-	Json,
-	Sarif,
-	Github,
-	Gitlab,
-	Junit,
-}
-
-@(private)
 Config_Read_Fields :: struct {
 	dups:            Config_Dups       `model:"optional"`,
 	yaml_schema:     tape.Yaml_Dialect `model:"optional"`,
@@ -101,7 +91,7 @@ Config_Files :: struct {
 
 @(private)
 Config_Check :: struct {
-	report:      Config_Report `model:"optional"`,
+	report:      Report_Kind `model:"optional"`,
 	baseline:    string        `model:"optional"`,
 	max_errors:  u32           `model:"optional, >=1"`,
 	using check: Config_Check_Fields,
@@ -111,7 +101,7 @@ Config_Check :: struct {
 @(private)
 Config_Fmt :: struct {
 	using write: Config_Write_Fields,
-	report:      Config_Report `model:"optional"`,
+	report:      Report_Kind `model:"optional"`,
 	set:         model.Fields_Set,
 }
 

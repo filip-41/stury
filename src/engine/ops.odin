@@ -111,16 +111,6 @@ DIFF_OP_NAMES := [diff.Op]string{
 	.Fact    = "fact",
 }
 
-@(private = "file", rodata)
-PATCH_OP_NAMES := [diff.Patch_Op_Kind]string{
-	.Add     = "add",
-	.Remove  = "remove",
-	.Replace = "replace",
-	.Move    = "move",
-	.Copy    = "copy",
-	.Test    = "test",
-}
-
 // Serializes an RFC 6902 JSON Patch document using `wopts`, optionally filtering ops via `ignore_fn`.
 @(optimization_mode = "favor_size")
 write_rfc6902_patch_json :: proc(
@@ -130,6 +120,16 @@ write_rfc6902_patch_json :: proc(
 	ignore_fn: proc(path, from: string, has_from: bool, ctx: rawptr) -> bool = nil,
 	ignore_ctx: rawptr = nil,
 ) -> (txt: []u8, op_count: int, werr: Write_Error, ok: bool) {
+	append_patch_node :: proc(tt: ^Write_Token_Tape, doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator) -> (Write_Error, bool) {
+		jb, _, jerr := json.write(doc, .Json, {node = node}, alloc)
+		if jerr != nil { return jerr, false }
+		defer delete(jb, alloc)
+		vd, berr := json.build(jb, .Json, {}, alloc)
+		if berr != nil { return nil, false }
+		defer tape.destroy(&vd)
+		if tokens_of(&vd, tape.ROOT, tt, token_tape_take, alloc) != nil { return nil, false }
+		return nil, true
+	}
 	tt: Write_Token_Tape
 	if token_tape_start(&tt, false, 0, alloc) != nil { return nil, 0, nil, false }
 	defer token_tape_drop(&tt)
@@ -140,7 +140,7 @@ write_rfc6902_patch_json :: proc(
 			continue
 		}
 		if token_tape_take(&tt, .Object, "") != nil { return nil, 0, nil, false }
-		if token_tape_take(&tt, .Key, "op") != nil || token_tape_take(&tt, .String, PATCH_OP_NAMES[po.op]) != nil { return nil, 0, nil, false }
+		if token_tape_take(&tt, .Key, "op") != nil || token_tape_take(&tt, .String, diff.PATCH_OP_NAMES[po.op]) != nil { return nil, 0, nil, false }
 		if has_from {
 			if token_tape_take(&tt, .Key, "from") != nil || token_tape_take(&tt, .String, po.from) != nil { return nil, 0, nil, false }
 		}
@@ -150,11 +150,11 @@ write_rfc6902_patch_json :: proc(
 			if po.doc != nil && len(po.nodes) > 0 {
 				if token_tape_take(&tt, .Array, "") != nil { return nil, 0, nil, false }
 				for n in po.nodes {
-					if tokens_of(po.doc, n, &tt, token_tape_take, alloc) != nil { return nil, 0, nil, false }
+					if pe, pok := append_patch_node(&tt, po.doc, n, alloc); !pok { return nil, 0, pe, false }
 				}
 				if token_tape_take(&tt, .Close, "") != nil { return nil, 0, nil, false }
 			} else if po.doc != nil && po.node != tape.NO_NODE {
-				if tokens_of(po.doc, po.node, &tt, token_tape_take, alloc) != nil { return nil, 0, nil, false }
+				if pe, pok := append_patch_node(&tt, po.doc, po.node, alloc); !pok { return nil, 0, pe, false }
 			} else {
 				if token_tape_take(&tt, .Null, "") != nil { return nil, 0, nil, false }
 			}
@@ -229,8 +229,8 @@ decompress_tape_err :: proc "contextless" (err: Decompress_Error) -> tape.Error 
 }
 
 @(private = "file")
-maybe_decompress_opt :: proc(src: []u8, spec: Spec, opts: tape.Options, allocator: runtime.Allocator) -> (out: []u8, owned: bool, err: tape.Error) {
-	if opts.pieces != nil {
+maybe_decompress_opt :: proc(src: []u8, spec: Spec, opts: tape.Options, decompress: bool, allocator: runtime.Allocator) -> (out: []u8, owned: bool, err: tape.Error) {
+	if !decompress || opts.pieces != nil {
 		return src, false, nil
 	}
 	if spec == nil {
@@ -256,13 +256,8 @@ adopt_decompressed_src :: proc(doc: ^tape.Document, eff: []u8, owned: bool, allo
 
 @(require_results)
 validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator, decompress := false) -> tape.Error {
-	eff := src
-	owned := false
-	if decompress {
-		derr: tape.Error
-		eff, owned, derr = maybe_decompress_opt(src, spec, opts, allocator)
-		if derr != nil { return derr }
-	}
+	eff, owned, derr := maybe_decompress_opt(src, spec, opts, decompress, allocator)
+	if derr != nil { return derr }
 	defer if owned { delete(eff, allocator) }
 	f, r := handles_of_spec(spec)
 	return r.validate(f, eff, opts, allocator) if f != nil && r != nil else tape.Bad_Option{"spec"}
@@ -287,13 +282,8 @@ count_rows :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := c
 
 @(require_results)
 build :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator, decompress := false) -> (doc: tape.Document, err: tape.Error) {
-	eff := src
-	owned := false
-	if decompress {
-		derr: tape.Error
-		eff, owned, derr = maybe_decompress_opt(src, spec, opts, allocator)
-		if derr != nil { return {}, derr }
-	}
+	eff, owned, derr := maybe_decompress_opt(src, spec, opts, decompress, allocator)
+	if derr != nil { return {}, derr }
 	f, r := handles_of_spec(spec)
 	if f == nil || r == nil {
 		if owned { delete(eff, allocator) }
@@ -310,13 +300,8 @@ build :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := contex
 
 @(require_results)
 scan :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read := tape.Read_Options{}, opts := tape.Options{}, allocator := context.allocator, decompress := false) -> (doc: tape.Document, err: tape.Error) {
-	eff := src
-	owned := false
-	if decompress {
-		derr: tape.Error
-		eff, owned, derr = maybe_decompress_opt(src, spec, opts, allocator)
-		if derr != nil { return {}, derr }
-	}
+	eff, owned, derr := maybe_decompress_opt(src, spec, opts, decompress, allocator)
+	if derr != nil { return {}, derr }
 	f, r := handles_of_spec(spec)
 	if f == nil || r == nil {
 		if owned { delete(eff, allocator) }
@@ -538,11 +523,19 @@ stream_writer_begin_prescan :: proc(
 	ps.spec = nil
 	#partial switch target in spec {
 	case parquet.Spec:
-		sc := parquet.schema_accum_finish(&ps.acc)
+		sc, ferr := parquet.schema_accum_finish(&ps.acc)
+		if ferr != nil {
+			stream_writer_destroy(sw)
+			return false, ferr
+		}
 		defer parquet.destroy_stream_schema(&sc)
 		ok, err = parquet.stream_writer_begin_inferred(&sw.pq, sink, opts, parquet.DEFAULT_ENCODE_OPTIONS, &sc, allocator)
 	case arrow.Spec:
-		sc := arrow.schema_accum_finish(&ps.acc)
+		sc, ferr := arrow.schema_accum_finish(&ps.acc)
+		if ferr != nil {
+			stream_writer_destroy(sw)
+			return false, ferr
+		}
 		defer arrow.destroy_schema(&sc)
 		ok, err = arrow.stream_writer_begin_schema(&sw.ar, sink, target, opts, arrow.DEFAULT_ENCODE_OPTIONS, &sc, allocator)
 	case:
@@ -609,7 +602,7 @@ unmarshal :: proc(
 	owned := false
 	if decompress {
 		derr: tape.Error
-		eff, owned, derr = maybe_decompress_opt(src, spec, opts, allocator)
+		eff, owned, derr = maybe_decompress_opt(src, spec, opts, true, allocator)
 		if derr != nil { return derr }
 	}
 	defer if owned { delete(eff, allocator) }
@@ -650,66 +643,57 @@ unmarshal :: proc(
 	return err
 }
 
-@(require_results)
-marshal :: proc(
+@(private = "file", require_results)
+marshal_any :: proc(
+	want_sink: bool,
+	sink: io.Writer,
 	value: ^$T,
 	to: Spec,
-	opts := ops_write.Options{},
-	plan: ^ops_typed.Plan = nil,
-	allocator := context.allocator,
-) -> (
-	text: []u8,
-	err: ops_write.Error,
-) {
+	opts: ops_write.Options,
+	plan: ^ops_typed.Plan,
+	allocator: runtime.Allocator,
+) -> (text: []u8, err: ops_write.Error) {
+	m_std :: #force_inline proc(want_sink: bool, sink: io.Writer, value: ^$V, spec: $S, opts: ops_write.Options, plan: ^ops_typed.Plan, allocator: runtime.Allocator, m_fn: proc(^V, S, ops_write.Options, ^ops_typed.Plan, runtime.Allocator) -> ([]u8, ops_write.Error), mt_fn: proc(io.Writer, ^V, S, ops_write.Options, ^ops_typed.Plan, runtime.Allocator) -> ops_write.Error) -> ([]u8, ops_write.Error) {
+		if want_sink { return nil, mt_fn(sink, value, spec, opts, plan, allocator) }
+		return m_fn(value, spec, opts, plan, allocator)
+	}
 	switch s in to {
-	case json.Spec:    return json.marshal(value, normalize_json_write_opts(opts), plan, allocator)
-	case toml.Spec:    return toml.marshal(value, s, opts, plan, allocator)
-	case xml.Spec:     return xml.marshal(value, s, opts, plan, allocator)
-	case dsv.Spec:     return dsv.marshal(value, s, opts, plan, allocator)
-	case cbor.Spec:    return cbor.marshal(value, s, opts, plan, allocator)
-	case yaml.Spec:    return yaml.marshal(value, s, opts, plan, allocator)
-	case html.Spec:    return html.marshal(value, s, opts, plan, allocator)
-	case msgpack.Spec: return msgpack.marshal(value, s, opts, plan, allocator)
-	case arrow.Spec:   return arrow.marshal(value, s, opts, arrow.DEFAULT_ENCODE_OPTIONS, plan, allocator)
-	case parquet.Spec: return parquet.marshal(value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
-	case sheet.Spec:   return sheet.marshal(value, s, opts, plan, allocator)
-	case dotenv.Spec:  return dotenv.marshal(value, s, opts, plan, allocator)
-	case ini.Spec:     return ini.marshal(value, s, opts, plan, allocator)
-	case hcl.Spec:     return hcl.marshal(value, s, opts, plan, allocator)
-	case bstury.Spec:  return bstury_marshal(value, s, opts, plan, allocator)
+	case json.Spec:
+		jo := normalize_json_write_opts(opts)
+		if want_sink { return nil, json.marshal_to(sink, value, jo, plan, allocator) }
+		return json.marshal(value, jo, plan, allocator)
+	case toml.Spec:    return m_std(want_sink, sink, value, s, opts, plan, allocator, toml.marshal, toml.marshal_to)
+	case xml.Spec:     return m_std(want_sink, sink, value, s, opts, plan, allocator, xml.marshal, xml.marshal_to)
+	case dsv.Spec:     return m_std(want_sink, sink, value, s, opts, plan, allocator, dsv.marshal, dsv.marshal_to)
+	case cbor.Spec:    return m_std(want_sink, sink, value, s, opts, plan, allocator, cbor.marshal, cbor.marshal_to)
+	case yaml.Spec:    return m_std(want_sink, sink, value, s, opts, plan, allocator, yaml.marshal, yaml.marshal_to)
+	case html.Spec:    return m_std(want_sink, sink, value, s, opts, plan, allocator, html.marshal, html.marshal_to)
+	case msgpack.Spec: return m_std(want_sink, sink, value, s, opts, plan, allocator, msgpack.marshal, msgpack.marshal_to)
+	case arrow.Spec:
+		if want_sink { return nil, arrow.marshal_to(sink, value, s, opts, arrow.DEFAULT_ENCODE_OPTIONS, plan, allocator) }
+		return arrow.marshal(value, s, opts, arrow.DEFAULT_ENCODE_OPTIONS, plan, allocator)
+	case parquet.Spec:
+		if want_sink { return nil, parquet.marshal_to(sink, value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator) }
+		return parquet.marshal(value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
+	case sheet.Spec:   return m_std(want_sink, sink, value, s, opts, plan, allocator, sheet.marshal, sheet.marshal_to)
+	case dotenv.Spec:  return m_std(want_sink, sink, value, s, opts, plan, allocator, dotenv.marshal, dotenv.marshal_to)
+	case ini.Spec:     return m_std(want_sink, sink, value, s, opts, plan, allocator, ini.marshal, ini.marshal_to)
+	case hcl.Spec:     return m_std(want_sink, sink, value, s, opts, plan, allocator, hcl.marshal, hcl.marshal_to)
+	case bstury.Spec:  return m_std(want_sink, sink, value, s, opts, plan, allocator, bstury_marshal, bstury_marshal_to)
 	case nil:
 	}
 	return nil, tape.Bad_Option{"to"}
 }
 
 @(require_results)
-marshal_to :: proc(
-	sink: io.Writer,
-	value: ^$T,
-	to: Spec,
-	opts := ops_write.Options{},
-	plan: ^ops_typed.Plan = nil,
-	allocator := context.allocator,
-) -> ops_write.Error {
-	switch s in to {
-	case json.Spec:    return json.marshal_to(sink, value, normalize_json_write_opts(opts), plan, allocator)
-	case toml.Spec:    return toml.marshal_to(sink, value, s, opts, plan, allocator)
-	case xml.Spec:     return xml.marshal_to(sink, value, s, opts, plan, allocator)
-	case dsv.Spec:     return dsv.marshal_to(sink, value, s, opts, plan, allocator)
-	case cbor.Spec:    return cbor.marshal_to(sink, value, s, opts, plan, allocator)
-	case yaml.Spec:    return yaml.marshal_to(sink, value, s, opts, plan, allocator)
-	case html.Spec:    return html.marshal_to(sink, value, s, opts, plan, allocator)
-	case msgpack.Spec: return msgpack.marshal_to(sink, value, s, opts, plan, allocator)
-	case arrow.Spec:   return arrow.marshal_to(sink, value, s, opts, arrow.DEFAULT_ENCODE_OPTIONS, plan, allocator)
-	case parquet.Spec: return parquet.marshal_to(sink, value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
-	case sheet.Spec:   return sheet.marshal_to(sink, value, s, opts, plan, allocator)
-	case dotenv.Spec:  return dotenv.marshal_to(sink, value, s, opts, plan, allocator)
-	case ini.Spec:     return ini.marshal_to(sink, value, s, opts, plan, allocator)
-	case hcl.Spec:     return hcl.marshal_to(sink, value, s, opts, plan, allocator)
-	case bstury.Spec:  return bstury_marshal_to(sink, value, s, opts, plan, allocator)
-	case nil:
-	}
-	return tape.Bad_Option{"to"}
+marshal :: proc(value: ^$T, to: Spec, opts := ops_write.Options{}, plan: ^ops_typed.Plan = nil, allocator := context.allocator) -> ([]u8, ops_write.Error) {
+	return marshal_any(false, {}, value, to, opts, plan, allocator)
+}
+
+@(require_results)
+marshal_to :: proc(sink: io.Writer, value: ^$T, to: Spec, opts := ops_write.Options{}, plan: ^ops_typed.Plan = nil, allocator := context.allocator) -> ops_write.Error {
+	_, err := marshal_any(true, sink, value, to, opts, plan, allocator)
+	return err
 }
 
 @(private = "file")
@@ -738,7 +722,12 @@ parquet_preserved_encode :: proc(
 	enc = parquet.DEFAULT_ENCODE_OPTIONS
 	enc.runner = read.runner
 	enc.key_value_metadata = kvs
-	if opts.sort_keys || !parquet.schema_writable(elems, allocator) {
+	writable, werr := parquet.schema_writable(elems, allocator)
+	if werr != nil {
+		parquet.destroy_schema_elements(elems, allocator)
+		return {}, {}, false
+	}
+	if opts.sort_keys || !writable {
 		parquet.destroy_schema_elements(elems, allocator)
 		return pq_to, enc, true
 	}
@@ -754,7 +743,7 @@ format_any :: proc(to_sink: bool, sink: io.Writer, src: []u8, from, to: Spec, re
 	owned := false
 	if decompress {
 		derr: tape.Error
-		eff, owned, derr = maybe_decompress_opt(src, from, read, allocator)
+		eff, owned, derr = maybe_decompress_opt(src, from, read, true, allocator)
 		if derr != nil { return nil, {}, derr }
 	}
 	defer if owned { delete(eff, allocator) }
@@ -971,8 +960,10 @@ commit_same_family_any :: proc(want_doc: bool, ov: ^edit.Overlay, resolved: Spec
 			return {}, {}, tape.Bad_Option{"format"}
 		}
 	}
-	if _, is_sheet := resolved.(sheet.Spec); !is_sheet && overlay_has_formula_override(ov) {
-		return {}, {}, edit.refuse(.Fact_No_Place, "target format does not support formula facts")
+	if resolved != nil && overlay_has_formula_override(ov) {
+		if re, rok := entry_of_spec(resolved); !rok || re.format == nil || .Formula not_in re.format.facts {
+			return {}, {}, edit.refuse(.Fact_No_Place, "target format does not support formula facts")
+		}
 	}
 	switch s in resolved {
 	case json.Spec:    return commit_std(want_doc, ov, s, eff_opts, allocator, json.commit, json.commit_document)

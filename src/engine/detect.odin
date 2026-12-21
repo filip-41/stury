@@ -286,6 +286,9 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 
 	if first == '#' {
 		tried_toml = true
+		if prefer_dotenv_over_toml(src[p:]) && dotenv.validate(src, .Dotenv, {}, allocator) == nil {
+			return entry_of_detect(.Dotenv, .Single)
+		}
 		if e, fr, hit := detect_toml(src, allocator); hit {
 			return e, fr, true
 		}
@@ -300,6 +303,9 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 	}
 
 	if !tried_toml && looks_like_toml(src[p:]) {
+		if prefer_dotenv_over_toml(src[p:]) && dotenv.validate(src, .Dotenv, {}, allocator) == nil {
+			return entry_of_detect(.Dotenv, .Single)
+		}
 		if e, fr, hit := detect_toml(src, allocator); hit {
 			return e, fr, true
 		}
@@ -322,9 +328,11 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
-	if dsv_id, hit := detect_dsv_spec(src[p:]); hit {
-		if e, fr, ok_d := entry_of_detect(dsv_id, .Lines); ok_d && dsv.validate(src, e.spec.(dsv.Spec), {}, allocator) == nil {
-			return e, fr, true
+	if !(tried_json && (first == '[' || first == '{')) {
+		if dsv_id, hit := detect_dsv_spec(src[p:]); hit {
+			if e, fr, ok_d := entry_of_detect(dsv_id, .Lines); ok_d && dsv.validate(src, e.spec.(dsv.Spec), {}, allocator) == nil {
+				return e, fr, true
+			}
 		}
 	}
 
@@ -1229,24 +1237,21 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 	}
 
 	// 3. `[section]` / `key = ...` -> TOML candidate (verified by candidate parse).
-	if probe_looks_like_toml_section(body) || probe_looks_like_toml_kv_line(body) {
+	is_toml_section := probe_looks_like_toml_section(body)
+	if is_toml_section || probe_looks_like_toml_kv_line(body) {
 		cand := probe_trim_last_nl(win, p + 1) if truncated else win
 		if first == '[' && (json.validate(win, .Json, {}, allocator) == nil || valid_json_records(cand, .Lines, .Json, allocator)) {
 			return {}, .Single, false
 		}
-		// Prefer dotenv for `export KEY=...` lines (invalid in TOML).
-		if !probe_looks_like_toml_section(body) {
-			if e, fr, hit := detect_toml(cand, allocator); hit {
-				return e, fr, true
-			}
-			// 4. `KEY=value` / `export KEY=value` -> Dotenv candidate (when TOML rejects unquoted values).
-			if probe_looks_like_dotenv_line(body) && dotenv.validate(cand, .Dotenv, {}, allocator) == nil {
-				return entry_of_detect(.Dotenv, .Single)
-			}
-		} else {
-			if e, fr, hit := detect_toml(cand, allocator); hit {
-				return e, fr, true
-			}
+		if !is_toml_section && prefer_dotenv_over_toml(body) && dotenv.validate(cand, .Dotenv, {}, allocator) == nil {
+			return entry_of_detect(.Dotenv, .Single)
+		}
+		if e, fr, hit := detect_toml(cand, allocator); hit {
+			return e, fr, true
+		}
+		// Prefer dotenv for `export KEY=...` or unquoted `KEY=value` lines (invalid in TOML).
+		if !is_toml_section && probe_looks_like_dotenv_line(body) && dotenv.validate(cand, .Dotenv, {}, allocator) == nil {
+			return entry_of_detect(.Dotenv, .Single)
 		}
 	} else if probe_looks_like_dotenv_line(body) {
 		cand := probe_trim_last_nl(win, p + 1) if truncated else win
@@ -1256,6 +1261,71 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 	}
 
 	return {}, .Single, false
+}
+
+// True when a bounded prefix looks unambiguously like dotenv env assignments rather than typed TOML
+// (e.g. `DEBUG=true\nPORT=1`): no `[section]` header, every non-comment line is `[export ]UPPER_KEY=val`
+// with no whitespace around `=`, and no TOML-only value syntax (arrays, inline tables, triple quotes, dates/times).
+@(private = "file")
+prefer_dotenv_over_toml :: proc "contextless" (src: []u8) -> bool {
+	is_digit :: #force_inline proc "contextless" (c: u8) -> bool { return c >= '0' && c <= '9' }
+	has_toml_date_or_time :: proc "contextless" (v: []u8) -> bool {
+		// Unquoted ISO date `YYYY-MM-DD` or time `HH:MM` at value start.
+		if len(v) >= 10 && is_digit(v[0]) && is_digit(v[1]) && is_digit(v[2]) && is_digit(v[3]) &&
+		   v[4] == '-' && is_digit(v[5]) && is_digit(v[6]) && v[7] == '-' && is_digit(v[8]) && is_digit(v[9]) {
+			return true
+		}
+		if len(v) >= 5 && is_digit(v[0]) && is_digit(v[1]) && v[2] == ':' && is_digit(v[3]) && is_digit(v[4]) {
+			return true
+		}
+		return false
+	}
+	lim := min(len(src), 4096)
+	i := 0
+	n_assign := 0
+	for i < lim {
+		line_start := i
+		for i < lim && src[i] != '\n' { i += 1 }
+		line_end := i
+		if i < lim && src[i] == '\n' { i += 1 }
+		for line_end > line_start && src[line_end - 1] == '\r' { line_end -= 1 }
+		line := src[line_start:line_end]
+		j := 0
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') { j += 1 }
+		if j == len(line) || line[j] == '#' { continue }
+		if line[j] == '[' { return false }
+		if len(line) - j >= 7 && string(line[j:j + 6]) == "export" && (line[j + 6] == ' ' || line[j + 6] == '\t') {
+			j += 7
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t') { j += 1 }
+		}
+		if j >= len(line) { return false }
+		c0 := line[j]
+		if !((c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
+		has_upper := c0 >= 'A' && c0 <= 'Z'
+		k := j + 1
+		for k < len(line) && line[k] != '=' {
+			c := line[k]
+			if c >= 'A' && c <= 'Z' {
+				has_upper = true
+			} else if !((c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+			k += 1
+		}
+		if !has_upper || k >= len(line) || line[k] != '=' { return false }
+		val := line[k + 1:]
+		if len(val) > 0 && (val[0] == ' ' || val[0] == '\t' || val[0] == '[' || val[0] == '{') {
+			return false
+		}
+		if len(val) >= 3 && ((val[0] == '"' && val[1] == '"' && val[2] == '"') || (val[0] == '\'' && val[1] == '\'' && val[2] == '\'')) {
+			return false
+		}
+		if has_toml_date_or_time(val) {
+			return false
+		}
+		n_assign += 1
+	}
+	return n_assign > 0
 }
 
 @(private = "file")

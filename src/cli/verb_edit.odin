@@ -98,7 +98,7 @@ edit_is_empty_json :: proc(src: []u8, e: engine.Format_Entry, fr: engine.Framing
 }
 
 @(private)
-edit_overlay_from_doc :: proc(h: ^query.Heap, doc: tape.Document) -> (inp: query.Value, ov: type_of(query.Overlay_Block{}.ov), doc_inp: query.Value, ok: bool) {
+edit_overlay_from_doc :: proc(h: ^query.Heap, doc: tape.Document) -> (inp: query.Value, ov: ^stury.Overlay, doc_inp: query.Value, ok: bool) {
 	d := doc
 	ost: query.Status
 	inp, ov, ost = query.overlay_from_doc(h, d, doc_owned = true)
@@ -203,6 +203,8 @@ edit_options_for_spec :: proc "contextless" (o: ^Options, sp: engine.Spec) -> en
 			eopts.tolerate = o.xml_tolerate
 		} else if es.family == .Json {
 			eopts.tolerate = o.json_tolerate
+		} else if es.family == .Dsv {
+			eopts.tolerate = o.dsv_tolerate
 		}
 	}
 	return eopts
@@ -212,7 +214,7 @@ edit_options_for_spec :: proc "contextless" (o: ^Options, sp: engine.Spec) -> en
 edit_reconcile_bytes :: proc(
 	o: ^Options,
 	h: ^query.Heap,
-	ov: type_of(query.Overlay_Block{}.ov),
+	ov: ^stury.Overlay,
 	val: query.Value,
 	sp: engine.Spec,
 	eopts: engine.Edit_Options,
@@ -1090,16 +1092,7 @@ edit_write_extra_value :: proc(
 			pop(&buf)
 		}
 	}
-	if balloc == dst_alloc {
-		return buf[:], true
-	}
-	cloned, cerr := slice.clone(buf[:], dst_alloc)
-	delete(buf)
-	if cerr != nil {
-		edit_report_oom(ci_rep, stderr_w, display, o, bguard, true)
-		return nil, false
-	}
-	return cloned, true
+	return edit_transfer_bytes(buf[:], balloc, dst_alloc, o, display, stderr_w, ci_rep, bguard)
 }
 
 @(private = "file")
@@ -1494,6 +1487,15 @@ edit_markdown_finish :: proc(
 	bguard: ^Locked_Allocator,
 	balloc, alloc: runtime.Allocator,
 ) -> (code: int, io_fatal: bool) {
+	if base_o.in_place && !fm_same_fmt {
+		msg := "in-place edit (-i) of markdown frontmatter cannot convert format with --to (would discard body)"
+		if ci_rep != nil {
+			_ = ci_report_push(ci_rep, {code = "edit.error", rule_name = "Edit execution error", level = .Error, file = disp, detail_key = msg, message = msg, exit_code = EXIT_USAGE})
+		} else {
+			fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
+		}
+		return EXIT_USAGE, false
+	}
 	stripped_fm: []u8
 	stripped_owned := false
 	defer if stripped_owned { delete(stripped_fm, balloc) }
@@ -1869,7 +1871,18 @@ edit_one_file :: proc(
 		if !check_patch_doc_bounds(patch_doc_count, max(len(recs), 1), ci_rep, stderr_w, disp, alloc) {
 			return EXIT_RUNTIME, false, false, false
 		}
-		if len(recs) <= 1 {
+		if len(recs) == 0 && !(e.family == .Json && fr == .Single && is_empty_after_bom(src)) {
+			// Valid zero-doc stream (comment-only YAML, empty CBOR, etc.): emit empty output, or keep unchanged under -i.
+			in_doc_count, out_doc_count = 0, 0
+			if o.in_place && same_fmt {
+				cl_ed, cl_err := slice.clone(src, alloc)
+				if cl_err != nil {
+					edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+					return EXIT_RUNTIME, false, false, false
+				}
+				edited = cl_ed
+			}
+		} else if len(recs) <= 1 {
 			need_single_doc = true
 		} else {
 			in_doc_count = len(recs)
@@ -1980,14 +1993,13 @@ edit_join_multidoc_non_json :: proc(
 				return nil, false
 			}
 		}
-		sopts := stury.Bstury_Save_Opts {
+		blob, werr := engine.bstury_write_documents(docs[:], {
 			compression      = .Zstd if compress_zstd else .None,
 			origin_framing   = bstury_framing,
 			origin_format_id = bstury_origin_fmt_id,
 			preserve_styles  = true,
 			preserve_archive = true,
-		}
-		blob, werr := engine.bstury_write_documents(docs[:], sopts, alloc)
+		}, alloc)
 		if werr != nil { return nil, false }
 		return blob, true
 	}

@@ -14,7 +14,10 @@ Records :: struct {
 	spec:               Spec,
 	alloc:              runtime.Allocator,
 	inited:             bool,
+	dups_checked:       bool,
 	has_dup_cols:       bool,
+	meta_mem:           u64,
+	steps:              u64,
 	info:               File_Info,
 	col_offs:           []Col_Offsets,
 	batch_lo:           int,
@@ -77,20 +80,10 @@ free_loaded_batch :: proc(r: ^Records, retire_slab: bool) -> bool {
 }
 
 @(private = "file")
-free_retired_slabs :: proc(r: ^Records) {
-	for s in r.retired_slabs {
-		if raw_data(s) != nil {
-			free(raw_data(s), r.alloc)
-		}
-	}
-	clear(&r.retired_slabs)
-}
-
-@(private = "file")
 records_release :: proc(base: ^tape.Records) {
 	r := container_of(base, Records, "records")
 	_ = free_loaded_batch(r, false)
-	free_retired_slabs(r)
+	build.free_retired_slabs(&r.retired_slabs, r.alloc)
 	delete(r.retired_slabs)
 	delete(r.demand_keep_buf)
 	delete(r.demand_missing_buf)
@@ -110,7 +103,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Elements, spec := Spec.F
 	return r
 }
 
-// Opens a streaming row reader over RecordBatches `[b_lo, b_hi)` (exclusive) with an optional borrowed `tape.Col_Filter`.
+// Opens a streaming row reader over RecordBatches `[b_lo, b_hi)` (`b_hi < 0` = all batches) with an optional borrowed `tape.Col_Filter`.
 records_open_range :: proc(
 	src: []u8,
 	b_lo, b_hi: int,
@@ -132,13 +125,8 @@ records_total_rows :: proc "contextless" (r: ^Records) -> u64 {
 	if r == nil || !r.inited {
 		return 0
 	}
-	lo := clamp(r.batch_lo, 0, len(r.info.batches))
-	hi := clamp(r.batch_end, lo, len(r.info.batches))
-	total := u64(0)
-	for i in lo ..< hi {
-		total += u64(max(r.info.batches[i].length, 0))
-	}
-	return total
+	batch_len :: proc "contextless" (rb: ^Record_Batch_Meta) -> i64 { return rb.length }
+	return build.columnar_total_rows(r.info.batches, r.batch_lo, r.batch_end, batch_len)
 }
 
 // Returns the number of RecordBatches in `src` after running the same schema UTF-8 and duplicate-column checks as `records_scan`.
@@ -159,6 +147,25 @@ count_rows :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator :=
 }
 
 @(private)
+records_ensure_dups :: proc(r: ^Records) -> bool {
+	if r.dups_checked {
+		return true
+	}
+	dup_at, has_dup, derr := find_duplicate_column(&r.info.schema, r.opts.budget, &r.steps, r.opts.seed, r.alloc)
+	if derr != nil {
+		r.err, r.at = derr, .Done
+		return false
+	}
+	r.has_dup_cols = has_dup
+	r.dups_checked = true
+	if r.opts.dups == .Refuse && has_dup {
+		r.err, r.at = fault_at(dup_at, .Duplicate_Column), .Done
+		return false
+	}
+	return true
+}
+
+@(private)
 records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	if r.at == .Done {
 		return false
@@ -170,31 +177,20 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	r.retired_slabs.allocator = allocator
 	r.demand_keep_buf.allocator = allocator
 	r.demand_missing_buf.allocator = allocator
-	info, err := parse_metadata(r.src, r.spec, allocator, tape.read_depth(r.opts), r.opts.budget)
+	want_dups := r.opts.dups == .Refuse || r.opts.dups == .Group || r.filter != nil
+	dup_out: ^bool = &r.has_dup_cols if want_dups else nil
+	_, info, err := open_meta(r.src, r.spec, r.opts, allocator, tolerated = &r.schema_tolerated, mem_used_out = &r.meta_mem, steps = &r.steps, has_dup_out = dup_out)
 	if err != nil {
 		r.err, r.at = err, .Done
 		return false
 	}
-	if uerr := check_fields_utf8(info.schema.fields, .Invalid_Utf8 in r.opts.tolerate, &r.schema_tolerated); uerr != nil {
-		destroy_file_info(&info)
-		r.err, r.at = uerr, .Done
-		return false
-	}
-	dup_at, has_dup := find_duplicate_column(&info.schema)
-	if r.opts.dups == .Refuse && has_dup {
-		destroy_file_info(&info)
-		r.err, r.at = fault_at(dup_at, .Duplicate_Column), .Done
-		return false
-	}
-	r.has_dup_cols = has_dup
+	r.dups_checked = want_dups
 	end_b := len(info.batches) if r.batch_end < 0 else clamp(r.batch_end, 0, len(info.batches))
 	start_b := clamp(r.batch_idx, 0, end_b)
-	if end_b > start_b {
-		if rerr := reserve(&r.retired_slabs, end_b - start_b); rerr != nil {
-			destroy_file_info(&info)
-			r.err, r.at = rerr, .Done
-			return false
-		}
+	if cerr := tape.charge_meta_mem(&r.meta_mem, u64(len(info.schema.fields)) * size_of(Col_Offsets), r.opts.budget, 0); cerr != nil {
+		destroy_file_info(&info)
+		r.err, r.at = cerr, .Done
+		return false
 	}
 	offs, oerr := compute_col_offsets(&info.schema, allocator)
 	if oerr != nil {
@@ -225,43 +221,15 @@ records_load_batch :: proc(r: ^Records, bi: int, retire_prev: bool, keep_cols: [
 		return false
 	}
 	ncols := len(r.info.schema.fields)
-	saved_keep: []bool
-	saved_kept_indices: []int
-	kept_n := ncols
-	if !all_cols && len(keep_cols) > 0 {
-		sk, skerr := alloc_slice(bool, len(keep_cols), r.alloc)
-		if skerr != nil {
-			r.err, r.at = skerr, .Done
-			return false
-		}
-		copy(sk, keep_cols)
-		saved_keep = sk
-		kept_n = 0
-		for k in saved_keep {
-			if k { kept_n += 1 }
-		}
-		if kept_n > 0 {
-			ki, kierr := alloc_slice(int, kept_n, r.alloc)
-			if kierr != nil {
-				delete(saved_keep, r.alloc)
-				r.err, r.at = kierr, .Done
-				return false
-			}
-			w := 0
-			for k, ci in saved_keep {
-				if k {
-					ki[w] = ci
-					w += 1
-				}
-			}
-			saved_kept_indices = ki
-		}
+	saved_keep, saved_kept_indices, kept_n, skerr := build.save_keep_cols(keep_cols, all_cols, ncols, r.alloc)
+	if skerr != nil {
+		r.err, r.at = skerr, .Done
+		return false
 	}
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
-	steps := u64(0)
 	backing, owns_src, bdata, names, err := prepare_batches(
 		r.src, &r.info, r.col_offs, saved_keep, bi, bi + 1, r.opts.budget, r.alloc,
-		check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = r.opts.dups, steps = &steps,
+		check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = r.opts.dups, steps = &r.steps,
 	)
 	if err != nil {
 		delete(saved_keep, r.alloc)
@@ -290,14 +258,6 @@ records_advance_batch :: #force_inline proc "contextless" (r: ^Records) -> bool 
 	return r.batch_idx < r.batch_end
 }
 
-@(private, require_results)
-all_bools_true :: #force_inline proc "contextless" (s: []bool) -> bool {
-	for b in s {
-		if !b { return false }
-	}
-	return true
-}
-
 // Validates all rows across batches, recording any faulting record in `out` and counting every row in `r.index`.
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
@@ -305,7 +265,6 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 		return 0
 	}
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
-	steps := u64(0)
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
 	tmp := make([dynamic]u8, allocator)
@@ -316,7 +275,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	for r.batch_idx < r.batch_end {
 		rb := &r.info.batches[r.batch_idx]
 		for &fld, ci in r.info.schema.fields {
-			if err := validate_field_data(r.src, rb, &fld, r.col_offs[ci], lax_utf8, r.opts.budget, &steps, &scratch, &tmp, allocator, &zdec, r.opts.dups); err != nil {
+			if err := validate_field_data(r.src, rb, &fld, r.col_offs[ci], lax_utf8, r.opts.budget, &r.steps, &scratch, &tmp, allocator, &zdec, r.opts.dups, r.opts.seed); err != nil {
 				r.err, r.at = err, .Done
 				if len(out) > 0 {
 					out[0] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length, err = err}
@@ -338,11 +297,6 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 	if !records_ensure_init(r, allocator) {
 		return 0
 	}
-	f := &FORMATS[r.spec]
-	if !tape.validate_dups(f, r.opts) {
-		r.err, r.at = tape.Bad_Option{"dups"}, .Done
-		return 0
-	}
 	limit := len(out)
 	if limit == 0 {
 		return 0
@@ -362,6 +316,7 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 }
 
 // Streams row `tape.Document`s into `docs` (allocated inside `r.block`, valid until the next call or `tape.destroy_records`).
+// Retired slabs from the prior call are freed at entry even if this call returns 0.
 // When `demand` is non-nil, projects each row document through `demand` via `build.query`.
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> int {
@@ -378,8 +333,10 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	if limit == 0 {
 		return 0
 	}
-	free_retired_slabs(r)
+	build.free_retired_slabs(&r.retired_slabs, r.alloc)
+	r.block.chunk_cap = u32(max(r.opts.budget.memory / 4, u64(1024))) if (r.opts.budget.memory > 0 && r.opts.budget.memory < 64 * 1024) else 0
 	balloc := tape.record_block_batch(&r.block, allocator)
+	batch_mem := r.meta_mem
 
 	ncols := len(r.info.schema.fields)
 	keep_cols: []bool
@@ -395,8 +352,10 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		}
 		keep_cols = r.demand_keep_buf[:ncols]
 		runtime.mem_zero(raw_data(keep_cols), ncols * size_of(bool))
+		col_bad :: #force_inline proc "contextless" (s: ^Schema, ci: int) -> bool { return s.fields[ci].name_invalid_utf8 }
+		col_eq :: #force_inline proc "contextless" (s: ^Schema, ci: int, name: string) -> bool { return field_name_equals(&s.fields[ci], name) }
 		aerr: tape.Error
-		all_cols, aerr = analyze_row_demand(demand, &r.info.schema, keep_cols, &r.demand_missing_buf)
+		all_cols, aerr = build.analyze_row_demand(demand, &r.info.schema, keep_cols, &r.demand_missing_buf, col_bad, col_eq)
 		if aerr != nil {
 			r.err, r.at = aerr, .Done
 			return 0
@@ -421,7 +380,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		for rp in active_preds {
 			keep_cols[rp.col_idx] = true
 		}
-		all_cols = all_bools_true(keep_cols)
+		all_cols = build.all_bools_true(keep_cols)
 	}
 
 	if records_advance_batch(r) && r.loaded_batch == r.batch_idx && !build.keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
@@ -434,8 +393,8 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
 	max_nodes := tape.node_limit(r.opts)
 
-	if !r.info.schema.has_nested && demand != nil && !demand.deep && !demand.limited && !demand.facts && dups != .All && r.opts.budget.steps == 0 && tape.demand_is_flat_row_fields(demand, 0) {
-		return records_scan_fast_flat(r, f, demand, out[:limit], docs[:limit], keep_cols, all_cols, dups, lax_utf8, max_nodes, balloc, active_preds, filter_rows)
+	if !r.info.schema.has_nested && demand != nil && !demand.deep && !demand.limited && !demand.facts && !r.has_dup_cols && r.opts.budget.steps == 0 && tape.demand_is_flat_row_fields(demand, 0) {
+		return records_scan_fast_flat(r, f, demand, out[:limit], docs[:limit], keep_cols, all_cols, dups, lax_utf8, max_nodes, balloc, &batch_mem, active_preds, filter_rows)
 	}
 
 	max_depth := tape.read_depth(r.opts)
@@ -456,12 +415,18 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 			for rp in active_preds {
 				ci := rp.col_idx
 				fld := &r.info.schema.fields[ci]
+				if rp.pred.op == .Is_Null || rp.pred.op == .Is_Not_Null {
+					is_null := fld.kind == .Null || !bit_is_valid(r.cur_backing, bd.bufs[r.col_offs[ci].buf_lo], r.row_in_batch)
+					matched = is_null if rp.pred.op == .Is_Null else !is_null
+					if !matched { break }
+					continue
+				}
 				cell, _, cerr := scalar_node_for_cell(r.cur_backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, r.row_in_batch, lax_utf8)
 				if cerr != nil {
 					r.err, r.at = cerr, .Done
 					return filled
 				}
-				if !tape.col_cell_matches_pred(r.cur_backing, cell, rp.pred, number_value) {
+				if !tape.col_cell_matches_pred(r.cur_backing, cell, rp.pred, tape.binary_number_value) {
 					matched = false
 					break
 				}
@@ -473,14 +438,22 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 			}
 		}
 
-		row_doc, rerr := build_row_doc(r, f, r.row_in_batch, lax_utf8, max_nodes, max_depth, balloc)
+		row_doc, rerr := build_row_doc(r, f, r.row_in_batch, lax_utf8, max_nodes, max_depth, &batch_mem, balloc)
 		if rerr != nil {
 			r.err, r.at = rerr, .Done
 			return filled
 		}
 
 		if demand != nil {
-			qdoc, qerr := build.query(tape.Reader{doc = &row_doc}, demand, r.opts, balloc)
+			qopts := r.opts
+			if r.opts.budget.steps > 0 {
+				if r.steps >= r.opts.budget.steps {
+					r.err, r.at = tape.Exceeded{at = 0, kind = .Steps}, .Done
+					return filled
+				}
+				qopts.budget.steps = r.opts.budget.steps - r.steps
+			}
+			qdoc, qerr := build.query(tape.Reader{doc = &row_doc}, demand, qopts, balloc)
 			if qerr != nil {
 				r.err, r.at = qerr, .Done
 				return filled

@@ -32,6 +32,7 @@ Group_Result :: struct {
 	new_to_old: []tape.Node_Index,
 	ext:        ^tape.Doc_Ext,
 	present:    tape.Facts,
+	had_dup:    bool,
 }
 
 // Rebuilds the subtree at `opts.root` into `Group_Result` with repeated sibling keys grouped into synthetic `.Array`
@@ -158,7 +159,9 @@ group_members :: proc(
 
 			first_val_idx := st.vals_pool[g.vals_lo]
 			first_val_node := doc.nodes[first_val_idx]
-			should_wrap := g.vals_hi - g.vals_lo >= 2
+			dup := g.vals_hi - g.vals_lo >= 2
+			st.had_dup ||= dup
+			should_wrap := dup
 			if !should_wrap && !is_text && first_val_node.kind != .Array {
 				if opts.wrap_singles {
 					should_wrap = obj_depth >= 1
@@ -226,6 +229,7 @@ group_members :: proc(
 		new_to_old = st.new_to_old[:],
 		ext        = new_ext,
 		present    = present,
+		had_dup    = st.had_dup,
 	}
 	committed = true
 	return res, nil
@@ -284,6 +288,7 @@ Group_Build :: struct {
 	vals_pool:        [dynamic]tape.Node_Index,
 	sat_counts:       [dynamic]tape.Child_Count,
 	gs:               Group_Scratch,
+	had_dup:          bool,
 }
 
 @(private = "file")

@@ -17,8 +17,6 @@ Piece :: struct {
 	tree:            Html_Tree,
 	stream:          Stream_Pause,
 	val:             Validate_State,
-	tree_spec:       Tree_Spec,
-	error_mode:      Error_Mode,
 	tree_open:       bool,
 	tree_done:       bool,
 	release_src:     bool,
@@ -28,13 +26,18 @@ Piece :: struct {
 }
 
 @(private = "file")
-piece_free :: proc(p: ^tape.Pieces) {
-	s := (^Piece)(p.state)
-	validate_state_destroy(&s.val)
+piece_close_tree :: proc(s: ^Piece) {
 	if s.tree_open {
 		tree_destroy(&s.tree)
 		s.tree_open = false
 	}
+}
+
+@(private = "file")
+piece_free :: proc(p: ^tape.Pieces) {
+	s := (^Piece)(p.state)
+	validate_state_destroy(&s.val)
+	piece_close_tree(s)
 	hook.piece_release(p)
 }
 
@@ -46,10 +49,7 @@ piece_budget_err :: #force_inline proc "contextless" (s: ^Piece, err: tape.Error
 @(private = "file")
 piece_fail :: proc(p: ^tape.Pieces, s: ^Piece, err: tape.Error) -> (bool, tape.Error) {
 	validate_state_destroy(&s.val)
-	if s.tree_open {
-		tree_destroy(&s.tree)
-		s.tree_open = false
-	}
+	piece_close_tree(s)
 	p.more, p.open = false, nil
 	return false, piece_budget_err(s, err)
 }
@@ -93,8 +93,6 @@ piece_feed_tree :: proc(
 			return piece_fail(p, s, ierr)
 		}
 		s.tree_open = true
-		s.tree_spec = tree_spec
-		s.error_mode = error_mode
 		s.release_src = release_src
 		if release_src {
 			validate_state_init(&s.val, &s.tree, tree_spec, opts, true, nil, nil, lists)
@@ -244,12 +242,7 @@ piece_read :: proc(
 	ready, ferr := piece_feed_tree(p, s, text, to, tree_spec, opts, fopts, .None, false, allocator)
 	if ferr != nil { return 0, ferr, false }
 	if !ready { return 0, nil, false }
-	defer {
-		if s.tree_open {
-			tree_destroy(&s.tree)
-			s.tree_open = false
-		}
-	}
+	defer piece_close_tree(s)
 	context = ctx^
 	s.tree.src = text
 	r := stream_emit_eof(&s.tree, tree_spec, opts, h, regs, tape.read_steps(opts), keep_state, true, on)
@@ -271,10 +264,7 @@ validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Opti
 	if !ready { return nil }
 	defer {
 		validate_state_destroy(&s.val)
-		if s.tree_open {
-			tree_destroy(&s.tree)
-			s.tree_open = false
-		}
+		piece_close_tree(s)
 	}
 	return parse_error_fault(s.tree.errors[0]) if len(s.tree.errors) > 0 else nil
 }
@@ -289,9 +279,7 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options
 		if opts.pieces.last {
 			scratch := hook.piece_lists(opts.pieces)
 			bctx.scratch = scratch
-			xo, _ := opts.format.(tape.Xml_Options)
-			bctx.kept = Kept{infer = xo.infer}
-			bctx.kept.ends.allocator, bctx.kept.texts.allocator, bctx.kept.pieces.allocator, bctx.kept.open.allocator = scratch, scratch, scratch, scratch
+			bctx.kept = kept_init(opts, scratch, bctx.fopts.scripting)
 		}
 		return piece_read(src, S, opts, bctx.fopts, h, regs, a, ctx, build.builder_hook_facts, &bctx.kept if opts.pieces.last else nil)
 	}
@@ -308,9 +296,7 @@ scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_O
 		if opts.pieces.last {
 			scratch := hook.piece_lists(opts.pieces)
 			sctx.scratch = scratch
-			xo, _ := opts.format.(tape.Xml_Options)
-			sctx.kept = Kept{infer = xo.infer}
-			sctx.kept.ends.allocator, sctx.kept.texts.allocator, sctx.kept.pieces.allocator, sctx.kept.open.allocator = scratch, scratch, scratch, scratch
+			sctx.kept = kept_init(opts, scratch, sctx.fopts.scripting)
 		}
 		at, err, tol := piece_read(src, S, opts, sctx.fopts, h, regs, a, ctx, build.scanner_hook, &sctx.kept if opts.pieces.last else nil)
 		h.scattered = true

@@ -22,7 +22,7 @@ Row_Snapshot :: struct {
 @(private)
 snapshot_row :: proc(ctx: ^Eval_Ctx, keys: []query.Value, group_index := -1, seq: i64 = 0) -> (Row_Snapshot, query.Status) {
 	snap := Row_Snapshot{keys = keys, group_index = group_index, seq = seq}
-	if st := ctx_frame_save(ctx, &snap.frame); st != .Ok {
+	if st := ctx_frame_save(ctx, &snap.frame, save_seqs = false); st != .Ok {
 		return {}, st
 	}
 	return snap, .Ok
@@ -107,8 +107,14 @@ sort_snapshots :: proc(ctx: ^Eval_Ctx, snaps: []Row_Snapshot, items: []Order_Ite
 		}
 	}
 
+	work, werr := make([]Row_Snapshot, n, alloc)
+	if werr != nil { return query.fail_memory(ctx.h) }
+	defer delete(work, alloc)
+	copy(work, snaps)
 	sc := Snap_Sort_Ctx{ctx = ctx, items = items}
-	return base_sort.merge_sort_by(snaps, tmp, &sc, snap_less)
+	st := base_sort.merge_sort_by(work, tmp, &sc, snap_less)
+	if st == .Ok { copy(snaps, work) }
+	return st
 }
 
 @(private)
@@ -130,10 +136,10 @@ order_collector_init :: proc(oc: ^Order_Collector, ctx: ^Eval_Ctx, items: []Orde
 		if has_offset {
 			cap64 = max(i64) if offset > max(i64) - cap64 else cap64 + offset
 		}
-		if cap64 <= i64(max(int)) && cap64 <= 4096 {
+		if cap64 <= i64(max(int)) {
 			oc.top_k = true
 			oc.top_cap = int(cap64)
-			if oc.top_cap > 0 { reserve(&oc.snaps, oc.top_cap) }
+			if oc.top_cap > 0 { _ = reserve(&oc.snaps, min(oc.top_cap, 256)) }
 		}
 	}
 }
@@ -526,18 +532,26 @@ for_yield_value :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr)
 	return emit_single_value(ctx, v, sink, user)
 }
 
+@(private = "file")
+flow_take :: #force_inline proc "contextless" (row_count, taken: ^i64, has_offset: bool, offset: i64, has_limit: bool, limit: i64) -> (emit, stop: bool) {
+	if has_offset && row_count^ < offset {
+		row_count^ += 1
+		return false, false
+	}
+	row_count^ += 1
+	if has_limit && taken^ >= limit { return false, true }
+	taken^ += 1
+	return true, false
+}
+
 @(private)
 for_emit_row :: proc(st: ^For_Row_State) -> (bool, query.Status) {
-	if st.has_offset && st.row_count < st.offset {
-		st.row_count += 1
-		return true, .Ok
-	}
-	st.row_count += 1
-	if st.has_limit && st.taken >= st.limit {
+	emit, stop := flow_take(&st.row_count, &st.taken, st.has_offset, st.offset, st.has_limit, st.limit)
+	if stop {
 		st.limit_done = true
 		return false, .Ok
 	}
-	st.taken += 1
+	if !emit { return true, .Ok }
 	keep, est := for_terminal_emit(st)
 	if est != .Ok || !keep { return false, est }
 	if st.has_limit && st.taken >= st.limit {
@@ -691,6 +705,10 @@ eval_for_stream :: proc(ctx: ^Eval_Ctx, fb: ^For_Block, sink: Emit_Proc, user: r
 		return true, .Ok
 	}
 
+	if st.has_limit && st.limit == 0 {
+		if nested_engine_ptr != nil { return group_engine_emit(nested_engine_ptr, sink, user) }
+		return true, .Ok
+	}
 	oc: Order_Collector
 	order_collector_init(&oc, ctx, fb.clauses[fb.order_idx].order_items, st.has_limit, st.limit, st.has_offset, st.offset)
 	defer order_collector_destroy(&oc)
@@ -1360,13 +1378,9 @@ group_engine_emit :: proc(ge: ^Group_Engine, sink: Emit_Proc, user: rawptr) -> (
 		ok, wst := group_body_clause_let_where(ge, false)
 		if wst != .Ok { return false, wst }
 		if !ok { continue }
-		if ge.has_offset && row_count < ge.offset {
-			row_count += 1
-			continue
-		}
-		row_count += 1
-		if ge.has_limit && taken >= ge.limit { return true, .Ok }
-		taken += 1
+		emit, stop := flow_take(&row_count, &taken, ge.has_offset, ge.offset, ge.has_limit, ge.limit)
+		if stop { return true, .Ok }
+		if !emit { continue }
 		keep, est := group_terminal_emit(ge, sink, user)
 		if est != .Ok || !keep { return keep, est }
 		if ge.has_limit && taken >= ge.limit { return true, .Ok }

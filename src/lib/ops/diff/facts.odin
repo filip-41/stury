@@ -9,9 +9,6 @@ import "stury:lib/core/tape"
 // Fact diffing (comments, tags, anchors, attributes) when `Options.facts` is enabled and either document holds a given
 // `tape.Fact_Kind`.
 
-@(private = "file", rodata)
-FACT_KINDS := [?]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Attribute}
-
 @(private = "file")
 DIFF_FACT_MASK :: tape.Facts{.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Attribute}
 
@@ -125,7 +122,7 @@ diff_facts :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index) -> Error 
 		return nil
 	}
 	old_buf, new_buf: [8]string = ---, ---
-	for kind in FACT_KINDS {
+	for kind in tape.Fact_Kind {
 		if kind not_in kinds_here {
 			continue
 		}
@@ -161,29 +158,38 @@ diff_facts :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index) -> Error 
 	return nil
 }
 
+@(private = "file", cold, require_results)
+for_each_attr :: proc(d: ^Differ, doc: ^tape.Document, facts: []tape.Fact, $CLONE_ALIASED: bool, ctx: ^$C, $step: proc(d: ^Differ, ks, vs: string, ctx: ^C) -> Error) -> Error {
+	kb, vb: [256]u8 = ---, ---
+	for f in facts {
+		if f.kind != .Attribute { continue }
+		kt, vt := tape.attribute(doc, f)
+		ks, ko, okk := read_token_text(doc, kt, kb[:], d.scratch)
+		vs, vo, okv := read_token_text(doc, vt, vb[:], d.scratch)
+		if d.scratch_gate.refused { return .Out_Of_Memory }
+		if okk && okv {
+			when CLONE_ALIASED {
+				if ko == nil && tape.aliases_buf(ks, kb[:]) { ks = strings.clone(ks, d.scratch) or_return }
+				if vo == nil && tape.aliases_buf(vs, vb[:]) { vs = strings.clone(vs, d.scratch) or_return }
+			} else {
+				_, _ = ko, vo
+			}
+			step(d, ks, vs, ctx) or_return
+		}
+	}
+	return nil
+}
+
 // Cold delimiter-safe comparison for `.Attribute` sets when a key contains `'='` (e.g. `("a=b","c")` vs `("a","b=c")`).
 @(private = "file", cold, require_results)
 attr_pairs_equal :: #force_no_inline proc(d: ^Differ, da, db: ^tape.Document, fa, fb: []tape.Fact) -> (eq: bool, err: Error) {
 	read_pairs :: proc(d: ^Differ, doc: ^tape.Document, facts: []tape.Fact) -> (out: [][2]string, err: Error) {
 		ps: [dynamic][2]string
 		ps.allocator = d.scratch
-		kb, vb: [256]u8 = ---, ---
-		for f in facts {
-			if f.kind != .Attribute {
-				continue
-			}
-			kt, vt := tape.attribute(doc, f)
-			ks, ko, okk := read_token_text(doc, kt, kb[:], d.scratch)
-			vs, vo, okv := read_token_text(doc, vt, vb[:], d.scratch)
-			if d.scratch_gate.refused {
-				return nil, .Out_Of_Memory
-			}
-			if okk && okv {
-				if ko == nil && tape.aliases_buf(ks, kb[:]) { ks = strings.clone(ks, d.scratch) or_return }
-				if vo == nil && tape.aliases_buf(vs, vb[:]) { vs = strings.clone(vs, d.scratch) or_return }
-				append(&ps, [2]string{ks, vs}) or_return
-			}
-		}
+		for_each_attr(d, doc, facts, true, &ps, proc(_: ^Differ, ks, vs: string, out: ^[dynamic][2]string) -> Error {
+			append(out, [2]string{ks, vs}) or_return
+			return nil
+		}) or_return
 		if len(ps) > 1 {
 			base_sort.by(ps[:], proc(x, y: [2]string) -> bool {
 				return x[0] < y[0] || (x[0] == y[0] && x[1] < y[1])
@@ -263,30 +269,25 @@ fact_texts :: proc(
 			}
 		}
 	case .Attribute:
-		kb, vb: [256]u8 = ---, ---
-		for f in facts {
-			if f.kind != .Attribute {
-				continue
-			}
-			kt, vt := tape.attribute(doc, f)
-			ks, _, okk := read_token_text(doc, kt, kb[:], d.scratch)
-			vs, _, okv := read_token_text(doc, vt, vb[:], d.scratch)
-			if d.scratch_gate.refused {
-				return nil, false, .Out_Of_Memory
-			}
-			if okk && okv {
-				if strings.index_byte(ks, '=') >= 0 {
-					saw_eq = true
-				}
-				pair := strings.concatenate({ks, "=", vs}, d.scratch) or_return
-				push_fact_text(d, buf, &n, &spill, pair) or_return
-			}
+		Attr_Ctx :: struct {
+			buf:    []string,
+			n:      ^int,
+			spill:  ^[dynamic]string,
+			saw_eq: bool,
 		}
-		out := spill[:] if len(spill) > 0 else buf[:n]
-		if len(out) > 1 {
-			base_sort.ordered(out)
-		}
-		return out, saw_eq, nil
+		ctx := Attr_Ctx{buf = buf, n = &n, spill = &spill}
+		for_each_attr(d, doc, facts, false, &ctx, proc(d: ^Differ, ks, vs: string, c: ^Attr_Ctx) -> Error {
+			if strings.index_byte(ks, '=') >= 0 {
+				c.saw_eq = true
+			}
+			pair := strings.concatenate({ks, "=", vs}, d.scratch) or_return
+			return push_fact_text(d, c.buf, c.n, c.spill, pair)
+		}) or_return
+		saw_eq = ctx.saw_eq
 	}
-	return spill[:] if len(spill) > 0 else buf[:n], false, nil
+	out := spill[:] if len(spill) > 0 else buf[:n]
+	if kind == .Attribute && len(out) > 1 {
+		base_sort.ordered(out)
+	}
+	return out, saw_eq, nil
 }

@@ -19,16 +19,6 @@ SYNC_PROBE_ITEMS :: 4
 SYNC_MIN_CHUNK :: 4096
 
 @(private = "file")
-is_map_lead :: #force_inline proc "contextless" (b: u8) -> bool {
-	return (b >= 0x80 && b <= 0x8f) || b == 0xde || b == 0xdf
-}
-
-@(private = "file")
-is_arr_lead :: #force_inline proc "contextless" (b: u8) -> bool {
-	return (b >= 0x90 && b <= 0x9f) || b == 0xdc || b == 0xdd
-}
-
-@(private = "file")
 Concat_Chunk_Context :: struct {
 	src:       []u8,
 	opts:      Options,
@@ -36,54 +26,42 @@ Concat_Chunk_Context :: struct {
 }
 
 @(private)
-can_parallel_concat :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
-	return r.framing == .Concatenated && !r.skip_bad && r.opts.budget.memory == 0 && build.can_parallel_records(r, cap)
+can_parallel_concat :: #force_inline proc "contextless" (r: ^Records, cap: int, min_cap := build.PARALLEL_MIN_RECORDS) -> bool {
+	return r.framing == .Concatenated && !r.skip_bad && r.opts.budget.memory == 0 && build.can_parallel_records(r, cap, min_cap)
 }
 
-// Verifies `SYNC_PROBE_ITEMS` consecutive valid MessagePack items starting at `p` (matching `want_map`/`want_arr`).
+// Verifies `SYNC_PROBE_ITEMS` consecutive structurally valid MessagePack items at `p` via `skip_mp_item`
+// (arbitrary depth, zero stack array). Decoy seams are rejected by exact counting / `astray` fallback.
 @(private = "file")
-sync_probe :: proc "contextless" (src: []u8, p, lim: u64, opts: Options, want_map, want_arr: bool) -> bool #no_bounds_check {
-	stack: [64]Level = ---
-	h: hook.No_Hooks
-	regs: hook.Regs
-	w: Walk(.Msgpack, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
-	walk_init(&w, src[:lim], &h, raw_data(stack[:]), 64, 64, opts)
-	w.depth = 64
-
+sync_probe :: proc "contextless" (src: []u8, p, lim: u64, want_map, want_arr: bool) -> bool #no_bounds_check {
 	pos := p
 	for step in 0 ..< SYNC_PROBE_ITEMS {
 		if pos >= lim {
 			return step >= 2
 		}
 		b := src[pos]
-		if want_map && !is_map_lead(b) {
+		if (want_map && !is_map_lead(b)) || (want_arr && !is_arr_lead(b)) {
 			return false
 		}
-		if want_arr && !is_arr_lead(b) {
+		next, ok := skip_mp_item(src, pos, lim)
+		if !ok {
 			return false
 		}
-		res := run(&w, pos, 0, 0, &regs, hook.no_hook)
-		if u8(res) != 0 {
-			return false
-		}
-		pos = u64(res) >> 16
+		pos = next
 	}
 	return true
 }
 
 // Searches forward from `from` up to `min(lim, from + SYNC_SEARCH_MAX)` for a likely record boundary.
 @(private = "file")
-find_concat_seam :: proc "contextless" (src: []u8, from, lim: u64, opts: Options, want_map, want_arr: bool) -> (u64, bool) #no_bounds_check {
+find_concat_seam :: proc "contextless" (src: []u8, from, lim: u64, want_map, want_arr: bool) -> (u64, bool) #no_bounds_check {
 	stop := min(lim, from + SYNC_SEARCH_MAX)
 	for p := from; p < stop; p += 1 {
 		b := src[p]
-		if want_map && !is_map_lead(b) {
+		if (want_map && !is_map_lead(b)) || (want_arr && !is_arr_lead(b)) {
 			continue
 		}
-		if want_arr && !is_arr_lead(b) {
-			continue
-		}
-		if sync_probe(src, p, lim, opts, want_map, want_arr) {
+		if sync_probe(src, p, lim, want_map, want_arr) {
 			return p, true
 		}
 	}
@@ -92,9 +70,10 @@ find_concat_seam :: proc "contextless" (src: []u8, from, lim: u64, opts: Options
 
 // Cuts `src[pos:end]` into speculative record-aligned chunks. Snaps `win_end` to a synced boundary when `< len(src)`.
 @(private = "file")
-cut_concat_chunks :: proc "contextless" (src: []u8, pos, win_end: u64, runner: ^tape.Runner, opts: Options, chunks: []tape.Record_Chunk) -> int #no_bounds_check {
+cut_concat_chunks :: proc "contextless" (src: []u8, pos, win_end: u64, runner: ^tape.Runner, chunks: []tape.Record_Chunk) -> int #no_bounds_check {
 	n := u64(len(src))
-	if pos >= n || runner == nil || runner.threads <= 0 || len(chunks) < 2 {
+	threads, rok := tape.runner_ready(runner)
+	if pos >= n || !rok || len(chunks) < 2 {
 		return 0
 	}
 	lead := src[pos]
@@ -104,18 +83,18 @@ cut_concat_chunks :: proc "contextless" (src: []u8, pos, win_end: u64, runner: ^
 	if end < n {
 		if n - end <= SYNC_SEARCH_MAX {
 			end = n
-		} else if snapped, ok := find_concat_seam(src, end, n, opts, want_map, want_arr); ok {
+		} else if snapped, ok := find_concat_seam(src, end, n, want_map, want_arr); ok {
 			end = snapped
 		} else {
-			end = n
+			return 0
 		}
 	}
 	if end <= pos {
 		return 0
 	}
 	rem := end - pos
-	want_nc := min(max(runner.threads + 1, 2) * 2, len(chunks))
-	max_by_size := int(rem / SYNC_MIN_CHUNK)
+	want_nc := min((min(threads, max(int) / 2 - 1) + 1) * 2, len(chunks))
+	max_by_size := int(min(rem / SYNC_MIN_CHUNK, u64(len(chunks))))
 	nc := min(want_nc, max_by_size)
 	if nc < 2 {
 		return 0
@@ -128,7 +107,7 @@ cut_concat_chunks :: proc "contextless" (src: []u8, pos, win_end: u64, runner: ^
 		if search_from >= end {
 			break
 		}
-		if seam, ok := find_concat_seam(src, search_from, end, opts, want_map, want_arr); ok && seam > prev && seam < end {
+		if seam, ok := find_concat_seam(src, search_from, end, want_map, want_arr); ok && seam > prev && seam < end {
 			chunks[out_n] = {lo = prev, hi = seam}
 			out_n += 1
 			prev = seam
@@ -142,9 +121,9 @@ cut_concat_chunks :: proc "contextless" (src: []u8, pos, win_end: u64, runner: ^
 }
 
 @(private)
-records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> (int, bool) {
+records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, caller: runtime.Allocator) -> (int, bool) {
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := cut_concat_chunks(r.src, r.pos, u64(len(r.src)), r.opts.runner, r.opts, chunks[:])
+	nc := cut_concat_chunks(r.src, r.pos, u64(len(r.src)), r.opts.runner, chunks[:])
 	if nc < 2 {
 		return 0, false
 	}
@@ -154,16 +133,10 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 		h: hook.No_Hooks
 		regs: hook.Regs
 		rctx := context
-		w: Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)
-		limit := min(tape.read_depth(ctx.opts), MAX_LEVELS)
-		when LAX {
-			steps := tape.read_steps(ctx.opts)
-		}
-		base_depth := min(limit, WALK_LEVELS)
+		w: Walk(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
 		opts := ctx.opts
 		opts.runner, opts.scratch = nil, vw.scratch
-		walk_init(&w, ctx.src, &h, raw_data(stack[:]), limit, WALK_LEVELS, opts)
-		w.allocator, w.ctx, w.depth = vw.alloc, &rctx, base_depth
+		base_depth := validate_concat_walk_init(&w, ctx.src, &h, raw_data(stack[:]), opts, vw.alloc, &rctx)
 
 		for {
 			k, ok := build.worker_cursor_next(&vw.claim, len(vw.chunks))
@@ -172,41 +145,12 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 			}
 			chunk := &vw.chunks[k]
 			pos := chunk.lo
-			count := u64(0)
-			for pos < chunk.hi {
-				w.tolerated, w.has_ext = false, false
-				when LAX {
-					w.steps[0] = steps
-				}
-				res := run(&w, pos, 0, 0, &regs, hook.no_hook)
-				when LAX {
-					res = hook.steps_result(res, w.steps[0])
-				}
-				hook.levels_reset(&w, raw_data(stack[:]), WALK_LEVELS, base_depth)
-				if intrinsics.expect(u8(res) != 0, false) {
-					_, err, _ := hook.walk_error(res, &RULES)
-					chunk.count = count
-					chunk.end_pos = pos
-					chunk.fatal = err
-					break
-				}
-				end := u64(res) >> 16
-				if intrinsics.expect(end > chunk.hi, false) {
-					chunk.astray = true
-					break
-				}
-				if intrinsics.expect(ctx.max_bytes != 0 && end - pos > ctx.max_bytes, false) {
-					chunk.count = count
-					chunk.end_pos = pos
-					chunk.fatal = tape.Fault{at = pos, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
-					break
-				}
-				pos = end
-				count += 1
-			}
-			if !chunk.astray && chunk.fatal == nil {
-				chunk.count = count
-				chunk.end_pos = pos
+			count: u64
+			fatal, astray := validate_concat_span(&w, raw_data(stack[:]), base_depth, &regs, &pos, chunk.hi, ctx.max_bytes, &count, true)
+			if astray {
+				chunk.astray = true
+			} else {
+				chunk.count, chunk.end_pos, chunk.fatal = count, pos, fatal
 			}
 		}
 	}
@@ -237,13 +181,14 @@ PARALLEL_MIN_WINDOW :: u64(64 * 1024)
 
 // Bounded window planner for `.Concatenated` MessagePack streams (no byte delimiter).
 // Samples average item size to avoid O(N^2) full-tail scans on small `limit` batches; falls back to
-// serial immediately when the batch's estimated byte span is below `PARALLEL_MIN_WINDOW`.
+// serial immediately when the batch's estimated byte span is below `PARALLEL_MIN_WINDOW` or seam snap fails.
 @(private = "file", require_results)
 concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_Chunk, _: rawptr) -> (nc, active, total: int, ok: bool) {
 	src := r.src
 	n := u64(len(src))
 	pos := r.pos
-	if pos >= n || limit < build.PARALLEL_MIN_RECORDS || r.opts.runner == nil || r.opts.runner.threads <= 0 {
+	threads, rok := tape.runner_ready(r.opts.runner)
+	if pos >= n || !rok {
 		return 0, 0, 0, false
 	}
 	avg: u64
@@ -270,8 +215,8 @@ concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_C
 		return 0, 0, 0, false
 	}
 
-	nc = cut_concat_chunks(src, pos, win_end, r.opts.runner, r.opts, chunks)
-	if nc < 2 || nc > tape.MAX_RECORD_CHUNKS {
+	nc = cut_concat_chunks(src, pos, win_end, r.opts.runner, chunks)
+	if nc < 2 {
 		return 0, 0, 0, false
 	}
 	Count_Job :: struct {
@@ -280,7 +225,7 @@ concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_C
 		claim:  build.Worker_Cursor,
 	}
 	cj := Count_Job{src = src, chunks = chunks[:nc]}
-	workers := min(r.opts.runner.threads, nc - 1) + 1
+	workers := min(threads, nc - 1) + 1
 	build.fan_workers(r.opts.runner, workers, &cj, proc(j: ^Count_Job, _: int) {
 		for {
 			k, claimed := build.worker_cursor_next(&j.claim, len(j.chunks))
@@ -304,17 +249,17 @@ concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_C
 }
 
 @(private)
-records_next_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, cap: int, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> (int, bool) {
+records_next_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, cap: int, $S: Spec, caller: runtime.Allocator) -> (int, bool) {
 	next_one :: #force_inline proc(lr: ^Records, out: []tape.Record, alloc: runtime.Allocator) -> int {
-		return records_next_one(lr, out, S, LAX, alloc)
+		return records_next_one(lr, out, S, false, alloc)
 	}
 	return binary.records_next_concat_parallel(r, &FORMATS[S], out, cap, S, caller, concat_plan_window, next_one)
 }
 
 @(private)
-records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
+records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, cap: int, $S: Spec, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
 	scan_one :: #force_inline proc(lr: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, backing, batch_alloc: runtime.Allocator, lent: ^[]tape.Node) -> int {
-		return records_scan_one(lr, demand, out, docs, S, LAX, read, backing, batch_alloc, true, lent)
+		return records_scan_one(lr, demand, out, docs, S, false, read, backing, batch_alloc, true, lent)
 	}
 	return binary.records_scan_concat_parallel(r, &FORMATS[S], demand, out, docs, cap, S, read, caller, concat_plan_window, scan_one)
 }

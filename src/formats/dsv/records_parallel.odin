@@ -22,30 +22,12 @@ Record_Run :: struct {
 	protocol: hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
 }
 
-// Keeps the line end `at` of the record of the text at `base` from `lo`, as the run goes on to its fault or its end.
+// Keeps the line end `at` of the record of the text at `base`, as the run goes on to its fault or its end.
 // A line holding only a CR is no record, so the byte before a record's line end is its own, which a CR of its CR LF is.
 @(private)
-record_run_add :: #force_inline proc "contextless" (h: ^Record_Run, base: [^]u8, lo, at: int) #no_bounds_check {
-	_ = lo
+record_run_add :: #force_inline proc "contextless" (h: ^Record_Run, base: [^]u8, at: int) #no_bounds_check {
 	h.ends[h.n & (RUN_ENDS - 1)] = u64(at - int(base[at - 1] == '\r'))
 	h.n += 1
-}
-
-// The first byte past the latest record of the run `h` over `src` that ended before the fault of `r`, else `lo`, the
-// run's start. The fault's place is found again from there, so no record before it is read twice.
-@(private)
-record_run_from :: proc "contextless" (h: ^Record_Run, src: []u8, lo: u64, r: hook.Walk_Result) -> u64 #no_bounds_check {
-	if u8(r) == 0 || u8(r) >= hook.WALK_MORE {
-		return lo
-	}
-	at := u64(r) >> 16
-	for k := h.n; k > 0 && h.n - k < RUN_ENDS; k -= 1 {
-		// A record's end is its line's LF or the CR before it, which the text holds.
-		if end := h.ends[(k - 1) & (RUN_ENDS - 1)]; end < at {
-			return end + 1 + u64(src[end] == '\r')
-		}
-	}
-	return lo
 }
 
 @(private = "file")
@@ -199,7 +181,7 @@ chunk_records_prepare :: #force_inline proc "contextless" (lr: ^Records, ctx: Ch
 		lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
 		lr.opts.runner, lr.opts.scratch = nil, scratch
 		lr.spec, lr.p, lr.width, lr.count = S, ctx.p, ctx.width, ctx.count
-		lr.refuse, lr.has_dup_headers, lr.fold, lr.clip, lr.comment_lo, lr.skip_lo = false, ctx.has_dup_headers, ctx.fold, 0, 0, 0
+		lr.has_dup_headers, lr.fold, lr.clip, lr.comment_lo, lr.skip_lo = ctx.has_dup_headers, ctx.fold, 0, 0, 0
 		lr.held, lr.head, lr.head_lo = ctx.held, ctx.head, 0
 		lr.frame, lr.scan = {}, {}
 		lr.open, lr.started, lr.carried = false, false, false
@@ -283,7 +265,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 	defer records_release(r, caller)
 	// The run's walk counts cells, which it does only in a text that fits `Token.n`.
 	// In pieces the run starts once a window has held the header.
-	if r.at == .Start && r.opts.pieces != nil || u64(len(r.src)) > u64(max(u32)) || !tape.validate_dups(nil, r.opts) || r.max_bytes != 0 || r.quarantine != nil {
+	if r.at == .Start && r.opts.pieces != nil || u64(len(r.src)) > u64(max(u32)) || r.max_bytes != 0 || r.quarantine != nil {
 		return build.records_validate(r, out, &FORMATS[S], &RULES, caller, frame, walk)
 	}
 	n: int
@@ -300,6 +282,31 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 			chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
 			nc := tape.cut_delim_chunks(r.src, r.pos, '\n', r.opts.runner, chunks[:]) when S == .Csv else plan_dsv_records_chunks(r.src, r.pos, S, r.p, r.opts.runner, chunks[:], caller)
 			if nc >= 2 {
+				reset_cursor :: proc "contextless" (lr: ^Records, pos: u64) {
+					lr.pos, lr.index, lr.err, lr.at, lr.open, lr.carried = pos, 0, nil, .Open, false, false
+				}
+				validate_step :: proc(lr: ^Records, full_src: []u8, check_quote: bool, alloc: runtime.Allocator) -> (rec: tape.Record, read: u64, got: int, quote_fault, open_quote, done: bool) {
+					if records_run(lr, S) || lr.at == .Done {
+						return {}, 0, 0, false, false, true
+					}
+					read = lr.index
+					buf: [1]tape.Record = ---
+					got = build.records_validate(lr, buf[:], &FORMATS[S], &RULES, alloc, frame, walk, true)
+					if lr.index == read {
+						return {}, read, got, false, false, true
+					}
+					if got == 1 {
+						rec = buf[0]
+						when S == .Csv {
+							if check_quote && is_quote_fault(full_src, rec) {
+								f, ok_f := rec.err.(tape.Fault)
+								open_quote = ok_f && f.kind == .Truncated && Detail(f.detail) == .Open_Quote
+								quote_fault = true
+							}
+						}
+					}
+					return
+				}
 				run_worker :: proc(data: rawptr, w: ^build.Validate_Worker) {
 					vj := (^Validate_Job)(data)
 					ctx := vj.ctx
@@ -318,25 +325,22 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 						}
 						chunk_records_prepare(&lr, ctx, chunk, &inited, S, w.scratch)
 						bad_out := &w.bads[k].entries
-						astray := false
-						split := false
+						when S == .Csv {
+							astray := false
+							split := false
+						}
 						for len(bad_out) < w.max_bad && lr.at != .Done {
-							if records_run(&lr, S) || lr.at == .Done {
-								break
-							}
-							read := lr.index
-							buf: [1]tape.Record = ---
-							got := build.records_validate(&lr, buf[:], &FORMATS[S], &RULES, w.alloc, frame, walk, true)
-							if lr.index == read {
+							rec, read, got, quote_fault, open_quote, done := validate_step(&lr, ctx.src, true, w.alloc)
+							if done {
 								break
 							}
 							if got == 1 {
 								when S == .Csv {
-									if is_quote_fault(ctx.src, buf[0]) {
-										if f, ok_f := buf[0].err.(tape.Fault); ok_f && f.kind == .Truncated && Detail(f.detail) == .Open_Quote && chunk.hi < u64(len(ctx.src)) {
+									if quote_fault {
+										if open_quote && chunk.hi < u64(len(ctx.src)) {
 											vj.split_quote[k] = true
 											chunk.count = read
-											chunk.end_pos = buf[0].lo
+											chunk.end_pos = rec.lo
 											split = true
 											break
 										}
@@ -344,20 +348,19 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 										astray = true
 										break
 									}
+								} else {
+									_, _, _ = read, quote_fault, open_quote
 								}
-								if _, err := append(bad_out, build.Bad_Entry{rec = buf[0], index_after = lr.index, pos_after = lr.pos}); err != nil {
+								if _, err := append(bad_out, build.Bad_Entry{rec = rec, index_after = lr.index, pos_after = lr.pos}); err != nil {
 									chunk.fatal = err
 									break
 								}
 							}
 						}
-						if astray || split {
-							when S != .Csv {
-								if astray {
-									return
-								}
+						when S == .Csv {
+							if astray || split {
+								continue
 							}
-							continue
 						}
 						chunk.count = lr.index
 						chunk.end_pos = lr.pos
@@ -399,54 +402,42 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 							return k, false, false
 						}
 						next_k = nxt
+						if next_k >= nc && target_hi == u64(len(full_src)) && target_hi - dr.pos > tape.PARALLEL_RECORDS_FROM {
+							return next_k, false, false
+						}
 
 						lr := dr^
 						lr.src = full_src[:target_hi]
 						lr.opts.runner = nil
-						lr.pos = dr.pos
-						lr.index = 0
-						lr.err = nil
-						lr.at = .Open
-						lr.open = false
-						lr.carried = false
+						reset_cursor(&lr, dr.pos)
 						lr.block = {}
 						for n^ < len(out) && lr.at != .Done {
-							if records_run(&lr, S) || lr.at == .Done {
-								break
-							}
-							read := lr.index
-							buf: [1]tape.Record = ---
-							got := build.records_validate(&lr, buf[:], &FORMATS[S], &RULES, vj.caller, frame, walk, true)
-							if lr.index == read {
+							rec, read, got, quote_fault, open_quote, done := validate_step(&lr, full_src, target_hi < u64(len(full_src)), vj.caller)
+							if done {
 								break
 							}
 							if got == 1 {
-								if target_hi < u64(len(full_src)) && is_quote_fault(full_src, buf[0]) {
-									if f, ok_f := buf[0].err.(tape.Fault); ok_f && f.kind == .Truncated && Detail(f.detail) == .Open_Quote {
+								if quote_fault {
+									if open_quote {
 										dr.index += read
-										dr.pos = buf[0].lo
+										dr.pos = rec.lo
 										new_hi, new_next, new_cur, adv_ok := advance_target(full_src, dr.pos, dr.p, chunks, cur_k)
-										if !adv_ok {
+										if !adv_ok || new_hi <= target_hi {
 											return next_k, false, false
 										}
 										target_hi = new_hi
 										next_k = new_next
 										cur_k = new_cur
 										lr.src = full_src[:target_hi]
-										lr.pos = dr.pos
-										lr.index = 0
-										lr.err = nil
-										lr.at = .Open
-										lr.open = false
-										lr.carried = false
+										reset_cursor(&lr, dr.pos)
 										continue
 									}
 									dr.index += read
-									dr.pos = buf[0].lo
+									dr.pos = rec.lo
 									return next_k, false, false
 								}
 								dr.index += read
-								dr.pos = buf[0].lo
+								dr.pos = rec.lo
 								dr.src = full_src[:target_hi]
 								dr.at = .Open
 								dr.open = false
@@ -460,12 +451,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 								if n^ == len(out) || dr.err != nil || dr.at == .Done {
 									return next_k, true, true
 								}
-								lr.pos = dr.pos
-								lr.index = 0
-								lr.err = nil
-								lr.at = .Open
-								lr.open = false
-								lr.carried = false
+								reset_cursor(&lr, dr.pos)
 							}
 						}
 						dr.index += lr.index
@@ -633,7 +619,9 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 			}
 			sd := Scan_Data{head = {ctx = chunk_context_of(r), pos = r.pos, out = out, read = read, caller = caller}, demand = demand, docs = docs, saved_width = saved_width}
 			if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, dsv_cut_window_for(S), dsv_count_chunk_for(S), run_worker); done {
-				dedup_scanned_rows(r, demand, out[:n], docs[:n], S, caller)
+				if !dedup_scanned_rows(r, demand, out[:n], docs[:n], S, caller) {
+					return 0
+				}
 				return n
 			}
 		}
@@ -643,248 +631,11 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 	if fb {
 		got += build.records_scan(r, demand, out[got:], docs[got:], &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk, {}, got > 0)
 	}
-	dedup_scanned_rows(r, demand, out[:got], docs[:got], S, caller)
+	if !dedup_scanned_rows(r, demand, out[:got], docs[:got], S, caller) {
+		return 0
+	}
 	if p := r.opts.pieces; p != nil && r.skip_lo != 0 && r.at != .Done {
 		p.keep = min(p.keep, u64(r.skip_lo - 1))
 	}
 	return got
-}
-
-@(private = "file")
-dup_slots_pow2 :: proc "contextless" (n: int) -> int {
-	s := 2
-	for s < 2 * n {
-		s *= 2
-	}
-	return s
-}
-
-// O(W) header duplicate detection run once per `Records` when parsing the header.
-@(private)
-detect_dup_headers :: proc(head: []u8, $S: Spec, keys: []tape.Token, alloc: runtime.Allocator, seed: u64 = 0) -> bool #no_bounds_check {
-	if len(keys) < 2 {
-		return false
-	}
-	f := &FORMATS[S]
-	stack_slots: [256]u32
-	slots: []u32
-	slots_heap: []u32
-	need := dup_slots_pow2(len(keys))
-	if need <= len(stack_slots) {
-		slots = stack_slots[:need]
-	} else {
-		slots_heap, _ = make([]u32, need, alloc)
-		slots = slots_heap
-	}
-	defer if slots_heap != nil {
-		delete(slots_heap, alloc)
-	}
-	if len(slots) == 0 {
-		for k, i in keys {
-			if k.spelling & tape.SPELLING_PLACED != 0 { continue }
-			for o in keys[:i] {
-				if o.spelling & tape.SPELLING_PLACED == 0 && same_key(f, head, k, o) { return true }
-			}
-		}
-		return false
-	}
-	mask := u32(len(slots) - 1)
-	for k, col in keys {
-		if k.spelling & tape.SPELLING_PLACED != 0 {
-			continue
-		}
-		i := f.key_hash(head, k, seed) & mask
-		for ; slots[i] != 0; i = (i + 1) & mask {
-			if same_key(f, head, k, keys[slots[i] - 1]) {
-				return true
-			}
-		}
-		slots[i] = u32(col + 1)
-	}
-	return false
-}
-
-@(private = "file")
-dedup_scanned_rows :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, caller: runtime.Allocator) {
-	if len(out) == 0 || r.p.no_header || !r.has_dup_headers || !build.demand_is_whole(demand) {
-		return
-	}
-	resolved := tape.read_dups(&FORMATS[S], r.opts.dups)
-	if resolved != .First && resolved != .Last {
-		return
-	}
-	keys := r.held[:min(r.width, len(r.held))]
-	w := len(keys)
-	if w < 2 {
-		return
-	}
-
-	// Precompute per-column duplicate links once per batch in O(W):
-	// - `.First`: `link[col] = prev_col >= 0` when `col` repeats an earlier column.
-	// - `.Last`:  `link[col] = next_col >= 0` when a later column repeats `col`.
-	scratch := r.opts.scratch if r.opts.scratch.procedure != nil else caller
-	stack_links: [FRAME_KEYS]i32 = ---
-	stack_slots: [256]u32
-	links: []i32
-	links_heap: []i32
-	slots: []u32
-	slots_heap: []u32
-	if w <= len(stack_links) {
-		links = stack_links[:w]
-	} else {
-		links_heap, _ = make([]i32, w, scratch)
-		links = links_heap
-	}
-	defer if links_heap != nil {
-		delete(links_heap, scratch)
-	}
-	need := dup_slots_pow2(w)
-	if need <= len(stack_slots) {
-		slots = stack_slots[:need]
-	} else if len(links) == w {
-		slots_heap, _ = make([]u32, need, scratch)
-		slots = slots_heap
-	}
-	defer if slots_heap != nil {
-		delete(slots_heap, scratch)
-	}
-
-	if len(links) == w && len(slots) == need {
-		for j in 0 ..< w {
-			links[j] = -1
-		}
-		f := &FORMATS[S]
-		head := r.head
-		mask := u32(len(slots) - 1)
-		next_col: for k, col in keys {
-			if k.spelling & tape.SPELLING_PLACED != 0 {
-				continue
-			}
-			i := f.key_hash(head, k, r.opts.seed) & mask
-			for ; slots[i] != 0; i = (i + 1) & mask {
-				prev := int(slots[i] - 1)
-				if same_key(f, head, k, keys[prev]) {
-					if resolved == .First {
-						links[col] = i32(prev)
-					} else {
-						links[prev] = i32(col)
-					}
-					slots[i] = u32(col + 1)
-					continue next_col
-				}
-			}
-			slots[i] = u32(col + 1)
-		}
-		for i in 0 ..< len(out) {
-			if out[i].err == nil {
-				dedup_row_doc_indexed(&docs[i], resolved, links)
-			}
-		}
-		return
-	}
-
-	// OOM fallback for very wide headers when scratch cannot hold the link table.
-	for i in 0 ..< len(out) {
-		if out[i].err == nil {
-			dedup_row_doc_fallback(&docs[i], S, resolved)
-		}
-	}
-}
-
-@(private = "file")
-dedup_row_doc_finish :: #force_inline proc(doc: ^tape.Document, kept, cells: int) #no_bounds_check {
-	if kept == cells {
-		return
-	}
-	new_len := 1 + 2 * kept
-	doc.nodes[0].n = u32(new_len)
-	doc.nodes[0].spelling = (doc.nodes[0].spelling & ~tape.MAX_CHILDREN) | u16(min(kept, int(tape.MAX_CHILDREN)))
-	if len(doc.counts) > 0 && doc.counts[0].node == 0 {
-		if kept >= int(tape.MAX_CHILDREN) {
-			doc.counts[0].count = u32(kept)
-		} else {
-			if doc.allocator.procedure != nil {
-				delete(doc.counts, doc.allocator)
-			}
-			doc.counts = nil
-		}
-	}
-	doc.nodes = doc.nodes[:new_len]
-}
-
-// O(W) per-row deduplication using precomputed header `links` (zero `same_key` calls per row).
-@(private = "file")
-dedup_row_doc_indexed :: proc(doc: ^tape.Document, dups: tape.Duplicates, links: []i32) #no_bounds_check {
-	if len(doc.nodes) < 5 {
-		return
-	}
-	root := doc.nodes[0]
-	if root.kind != .Object || root.spelling & tape.CONTAINER_PARTIAL != 0 {
-		return
-	}
-	cells := (len(doc.nodes) - 1) / 2
-	if cells < 2 || 1 + 2 * cells != len(doc.nodes) {
-		return
-	}
-	kept := 0
-	for j in 0 ..< cells {
-		dropped := false
-		if j < len(links) {
-			ln := links[j]
-			if ln >= 0 {
-				dropped = (dups == .First) || (int(ln) < cells)
-			}
-		}
-		if !dropped {
-			if kept != j {
-				doc.nodes[1 + 2 * kept] = doc.nodes[1 + 2 * j]
-				doc.nodes[2 + 2 * kept] = doc.nodes[2 + 2 * j]
-			}
-			kept += 1
-		}
-	}
-	dedup_row_doc_finish(doc, kept, cells)
-}
-
-@(private = "file", cold)
-dedup_row_doc_fallback :: proc(doc: ^tape.Document, $S: Spec, dups: tape.Duplicates) #no_bounds_check {
-	if len(doc.nodes) < 5 {
-		return
-	}
-	root := doc.nodes[0]
-	if root.kind != .Object || root.spelling & tape.CONTAINER_PARTIAL != 0 {
-		return
-	}
-	cells := (len(doc.nodes) - 1) / 2
-	if cells < 2 || 1 + 2 * cells != len(doc.nodes) {
-		return
-	}
-	f := &FORMATS[S]
-	src := doc.src
-	kept := 0
-	for j in 0 ..< cells {
-		k := doc.nodes[1 + 2 * j]
-		dropped := false
-		if k.spelling & tape.SPELLING_PLACED == 0 {
-			lo, hi := 0, j
-			if dups == .Last {
-				lo, hi = j + 1, cells
-			}
-			for o in lo ..< hi {
-				ot := doc.nodes[1 + 2 * o]
-				if ot.spelling & tape.SPELLING_PLACED == 0 && same_key(f, src, k, ot) {
-					dropped = true
-					break
-				}
-			}
-		}
-		if !dropped {
-			if kept != j {
-				doc.nodes[1 + 2 * kept] = k
-				doc.nodes[2 + 2 * kept] = doc.nodes[2 + 2 * j]
-			}
-			kept += 1
-		}
-	}
-	dedup_row_doc_finish(doc, kept, cells)
 }

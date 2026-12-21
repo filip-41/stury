@@ -25,7 +25,7 @@ native_multi_source_joins_and_hash_joins :: proc(t: ^testing.T) {
 	testing.expect_value(t, jres.err, stury.Query_Error.None)
 	assert_items_equal(t, col.items[:], {`[{"order":10,"user":"Ada"},{"order":12,"user":"Bob"}]`})
 
-	// 2. `load_aux_sources` + `aux_binding_for` + `aux_binding_to_value` + `query.hash_index_build_field`.
+	// 2. `load_aux_sources` + `aux_binding_for` + `aux_binding_to_value` + `query.hash_index_build`.
 	users_csv := transmute([]u8)string("id,name\n1,Ada\n2,Bob\n")
 	aux_sources := [?]stury.Aux_Source{{name = "users", src = users_csv, spec = dsv.Spec.Csv}}
 
@@ -44,7 +44,12 @@ native_multi_source_joins_and_hash_joins :: proc(t: ^testing.T) {
 	testing.expect_value(t, rvs, query.Status.Ok)
 	defer query.release(&h, rval)
 
-	ridx, is := query.hash_index_build_field(&h, rval, "id")
+	field_id_key :: proc(_: rawptr, h: ^query.Heap, row: query.Value) -> (key: query.Value, ok: bool, status: query.Status) {
+		if query.type_of(row) != .Object { return query.ABSENT, false, .Ok }
+		v := query.member(h, row, "id") or_return
+		return v, v.kind != .Absent, .Ok
+	}
+	ridx, is := query.hash_index_build(&h, rval, field_id_key)
 	testing.expect_value(t, is, query.Status.Ok)
 	defer query.hash_index_destroy(&ridx)
 

@@ -266,13 +266,24 @@ initial :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 
 @(private)
 doctype :: proc(t: ^Html_Tree, tok: ^Html_Token) {
-	name := decoded(t, tok.name, 0)
+	r0, r1, r2 := decode_room_needed(tok.name), decode_room_needed(tok.system_id), decode_room_needed(tok.public_id)
+	if r0 < 0 || r1 < 0 || r2 < 0 || r0 > max(int) - r1 || r0 + r1 > max(int) - r2 {
+		t.oom = true
+		return
+	}
+	if total := r0 + r1 + r2; total > 0 {
+		if err := resize(&t.scratch, total); err != nil {
+			t.oom = true
+			return
+		}
+	}
+	name, _ := decode(span_src(t, tok.name), tok.name, t.scratch[0:])
 	public_missing, system_missing := .Missing in tok.public_id.flags, .Missing in tok.system_id.flags
-	system := decoded(t, tok.system_id, len(name))
+	system, _ := decode(span_src(t, tok.system_id), tok.system_id, t.scratch[r0:])
 	if name != "html" || !public_missing || !system_missing && system != "about:legacy-compat" { misplaced(t, .Bad_Doctype) }
 	if n := new_node(t, make_node(.Doctype, tok.lo, tok.hi, tok.name)); n != 0 { link(t, DOCUMENT, n, 0) }
 	t.public_id, t.system_id = tok.public_id, tok.system_id
-	public := decoded(t, tok.public_id, len(name) + len(system))
+	public, _ := decode(span_src(t, tok.public_id), tok.public_id, t.scratch[r0 + r1:])
 	switch {
 	case .Force_Quirks in tok.flags || name != "html" || quirks_ids(public, system, system_missing):
 		t.quirks = .Quirks
@@ -285,7 +296,7 @@ doctype :: proc(t: ^Html_Tree, tok: ^Html_Token) {
 quirks_ids :: proc "contextless" (public, system: string, system_missing: bool) -> bool {
 	for id in QUIRKS_PUBLIC { if ascii_fold_equal(public, id) { return true } }
 	if ascii_fold_equal(system, QUIRKS_SYSTEM) { return true }
-	return has_prefix_in(public, QUIRKS_PREFIXES[:]) || (system_missing || len(system) == 0) && has_prefix_in(public, HTML401_PREFIXES[:])
+	return has_prefix_in(public, QUIRKS_PREFIXES[:]) || system_missing && has_prefix_in(public, HTML401_PREFIXES[:])
 }
 
 @(private)

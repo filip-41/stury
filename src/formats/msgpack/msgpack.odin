@@ -1,6 +1,5 @@
 package msgpack
 
-import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -8,7 +7,7 @@ import ops_build "stury:lib/ops/build"
 
 // Wire-format rules a MessagePack item is read by:
 // - `.Msgpack`: standard MessagePack (rejecting never-used `0xc1`, invalid UTF-8 unless `.Invalid_Utf8` tolerated,
-//   malformed Timestamp `ext -1`, truncated payloads, trailing bytes, and non-scalar keys).
+//   malformed Timestamp `ext -1`, truncated payloads, trailing bytes, and keys other than integers, strings, or binary).
 // - `.Compact`: canonical shortest encoding (shortest integer, binary, string, array, map, ext head,
 //   binary64->binary32 narrowing when lossless, and shortest 32/64/96-bit Timestamp encoding).
 Spec :: enum u8 {
@@ -16,6 +15,7 @@ Spec :: enum u8 {
 	Compact,
 }
 
+// Read/validate options passed to MessagePack readers (alias of `tape.Options`).
 Options :: tape.Options
 
 @(private)
@@ -82,9 +82,12 @@ FORMATS := [Spec]tape.Format {
 }
 
 // Marks `doc` with `.Dates` (for `tape.date_kind`) and adds `.Tag` to `doc.present` if any surviving
-// `.Tag_Number` fact is a MessagePack Timestamp (`ext -1`).
+// `.Tag_Number` fact is a MessagePack Timestamp (`ext -1`). No-op on error or empty document.
 @(private)
-mark_dates :: proc "contextless" (doc: ^tape.Document) {
+finish_dates :: proc "contextless" (doc: ^tape.Document, err: tape.Error) {
+	if err != nil || doc.format == nil {
+		return
+	}
 	doc.flags += {.Dates}
 	if .Tag_Number in doc.present {
 		for f in doc.facts {
@@ -169,7 +172,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(hook.READ_STACK)
-	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
+	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
 		switch spec {
 		case .Msgpack:
 			return build_parallel(src, .Msgpack, opts, allocator)
@@ -205,23 +208,6 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Msgpack
 	return {}, tape.Bad_Option{"spec"}
 }
 
-// Walks `src` as `S` for hook `h` from initial registers `regs`.
-walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	hook.probe_stack(hook.READ_STACK)
-	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
-	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
-		return 0, e, false
-	}
-	ctx := context
-	if opts.pieces != nil {
-		return piece_read(src, S, opts, h, regs, allocator, &ctx, on)
-	}
-	if opts.budget.steps != 0 {
-		return walk_text(src, S, true, opts, h, regs, allocator, &ctx, on)
-	}
-	return walk_text(src, S, false, opts, h, regs, allocator, &ctx, on)
-}
-
 @(private)
 validate_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	when LAX {
@@ -240,20 +226,23 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 	when LAX {
 		if opts.pieces != nil {
 			doc, err := build_pieces(src, S, opts, caller)
-			if err == nil && doc.format != nil {
-				mark_dates(&doc)
-			}
+			finish_dates(&doc, err)
 			return doc, err
 		}
 	}
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
-	doc, err := ops_build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk_fn, ops_build.builder_finish_dups)
-	if err == nil && doc.format != nil {
-		mark_dates(&doc)
-	}
+	doc, err := ops_build.read_build(src, &FORMATS[S], &RULES, opts, caller, ops_build.default_node_bound, walk_fn, ops_build.builder_finish_dups)
+	finish_dates(&doc, err)
 	return doc, err
+}
+
+@(private)
+scanner_rewalk :: #force_inline proc "contextless" ($S: Spec, $LAX: bool) -> proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
+	return proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
+		return walk_again((^Walk(S, ops_build.Scanner, LAX, ops_build.SCANNER_CAPS))(h.walk), lo, regs, ops_build.scanner_hook)
+	}
 }
 
 @(private)
@@ -261,21 +250,14 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 	when LAX {
 		if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) {
 			doc, err := scan_pieces(src, demand, S, read, opts, caller)
-			if err == nil && doc.format != nil {
-				mark_dates(&doc)
-			}
+			finish_dates(&doc, err)
 			return doc, err
 		}
-	}
-	rewalk :: proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, ops_build.Scanner, LAX, ops_build.SCANNER_CAPS))(h.walk), lo, regs, ops_build.scanner_hook)
 	}
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.scanner_hook)
 	}
-	doc, err := ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, rewalk, node_bound, walk_fn)
-	if err == nil && doc.format != nil {
-		mark_dates(&doc)
-	}
+	doc, err := ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, scanner_rewalk(S, LAX), ops_build.default_node_bound, walk_fn)
+	finish_dates(&doc, err)
 	return doc, err
 }

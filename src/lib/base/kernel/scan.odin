@@ -37,6 +37,109 @@ prefix_xor :: #force_inline proc "contextless" ($T: Tier, x: u64) -> u64 {
 	}
 }
 
+// Copies clean ASCII bytes `src[:n]` to `p` (caller guarantees `n > 0` and `>= max(n, 16)` writable bytes at `p`).
+// Uses 16-byte SIMD chunks when available (with `pad` filling masked tail lanes), falling back to SWAR (`dirty8`,
+// little-endian) and byte checks (`dirty_byte`). Returns `n` if clean, or `0` to delegate.
+@(require_results)
+copy_clean_ascii_inline :: #force_inline proc "contextless" (
+	p, src: [^]u8,
+	n: int,
+	pad: V,
+	$dirty16: proc "contextless" (v: V) -> V,
+	$dirty8: proc "contextless" (w: u64) -> bool,
+	$dirty_byte: proc "contextless" (c: u8) -> bool,
+	$EARLY_EXIT: bool,
+) -> int #no_bounds_check {
+	when !NO_SIMD && ODIN_ENDIAN == .Little {
+		if n < 16 {
+			v, live, ok := head16(src, n)
+			if ok {
+				v = simd.select(simd.lanes_ne(live, V(0)), v, pad)
+				if !any_lane16(dirty16(v)) {
+					store16(p, v)
+					return n
+				}
+				return 0
+			}
+			if n >= 8 {
+				a := intrinsics.unaligned_load((^u64)(src))
+				b := intrinsics.unaligned_load((^u64)(src[n - 8:]))
+				if !dirty8(a) && !dirty8(b) {
+					intrinsics.unaligned_store((^u64)(p), a)
+					intrinsics.unaligned_store((^u64)(p[n - 8:]), b)
+					return n
+				}
+				return 0
+			}
+			for i in 0 ..< n {
+				c := src[i]
+				if dirty_byte(c) {
+					return 0
+				}
+				p[i] = c
+			}
+			return n
+		}
+		if n <= 32 {
+			v0 := load16(src)
+			v1 := load16(src[n - 16:])
+			if !any_lane16(dirty16(v0) | dirty16(v1)) {
+				store16(p, v0)
+				store16(p[n - 16:], v1)
+				return n
+			}
+			return 0
+		}
+		when EARLY_EXIT {
+			i := 0
+			for ; i + 16 < n; i += 16 {
+				v := load16(src[i:])
+				if any_lane16(dirty16(v)) {
+					return 0
+				}
+				store16(p[i:], v)
+			}
+			tail := load16(src[n - 16:])
+			if any_lane16(dirty16(tail)) {
+				return 0
+			}
+			store16(p[n - 16:], tail)
+			return n
+		} else {
+			dirty := V(0)
+			i := 0
+			for ; i + 16 < n; i += 16 {
+				v := load16(src[i:])
+				store16(p[i:], v)
+				dirty |= dirty16(v)
+			}
+			tail := load16(src[n - 16:])
+			store16(p[n - 16:], tail)
+			dirty |= dirty16(tail)
+			return n if !any_lane16(dirty) else 0
+		}
+	} else {
+		i := 0
+		when ODIN_ENDIAN == .Little {
+			for ; i + 8 <= n; i += 8 {
+				w := intrinsics.unaligned_load((^u64)(src[i:]))
+				if dirty8(w) {
+					return 0
+				}
+				intrinsics.unaligned_store((^u64)(p[i:]), w)
+			}
+		}
+		for ; i < n; i += 1 {
+			c := src[i]
+			if dirty_byte(c) {
+				return 0
+			}
+			p[i] = c
+		}
+		return n
+	}
+}
+
 // Dummy 16-byte predicate for `clean_prefix` callers compiling under `NO_SIMD`.
 no_hits16 :: #force_inline proc "contextless" (v: V) -> bool {
 	_ = v

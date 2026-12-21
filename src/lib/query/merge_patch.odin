@@ -50,7 +50,7 @@ pop_merge_frame :: proc(h: ^Heap, stack: ^[dynamic]Merge_Patch_Frame) -> (root: 
 @(private = "file")
 push_merge_frame :: proc(h: ^Heap, stack: ^[dynamic]Merge_Patch_Frame, f: Merge_Patch_Frame) -> Status {
 	f := f
-	if len(stack) > depth_limit(h) {
+	if len(stack) >= depth_limit(h) {
 		drop_merge_frame(h, &f)
 		return fail(h, .Depth, .Merge)
 	}
@@ -90,7 +90,7 @@ apply_merge_patch :: proc(h: ^Heap, target, patch: Value) -> (res: Value, status
 	defer drop_merge_stack(h, &stack)
 
 	open_merge(h, &stack, target, patch) or_return
-	for len(stack) > 0 {
+	for {
 		f := &stack[len(stack) - 1]
 		key, pv, more := cursor_next(h, &f.c) or_return
 		if !more {
@@ -127,7 +127,6 @@ apply_merge_patch :: proc(h: ^Heap, target, patch: Value) -> (res: Value, status
 		}
 		object_put(h, &f.out, key, pv) or_return
 	}
-	return NULL, .Ok
 }
 
 // Opens the frame that diffs object `va` against object `vb`, with a null for every member of `va` that `vb` lacks.
@@ -173,7 +172,7 @@ diff_merge_patch :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) 
 	defer drop_merge_stack(h, &stack)
 
 	open_diff(h, &stack, a if type_of(a) == .Object else empty, b) or_return
-	for len(stack) > 0 {
+	for {
 		f := &stack[len(stack) - 1]
 		key, bv, more := cursor_next(h, &f.c) or_return
 		if !more {
@@ -218,5 +217,4 @@ diff_merge_patch :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) 
 		release(h, av)
 		object_put(h, &f.out, key, bv) or_return
 	}
-	return NULL, .Ok
 }

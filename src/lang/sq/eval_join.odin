@@ -11,11 +11,9 @@ Join_Cache :: struct {
 	h:               ^query.Heap,
 	clause:          ^Clause,
 	hashable:        bool,
-	persistent:      bool,
 	single_eq:       bool,
 	has_pattern_key: bool,
 	index:           query.Hash_Index,
-	right_key_expr:  ^Expr,
 	probe_key_expr:  ^Expr,
 }
 
@@ -31,7 +29,7 @@ join_cache_safe_visit :: proc(e: ^Expr, user: rawptr) -> Walk_Action {
 	case .Call:
 		if !e.call_is_builtin { return .Stop }
 		#partial switch e.call_builtin {
-		case .Loc, .Source_Format, .Search, .Raw, .Host_Input, .Host_Inputs, .Invalid:
+		case .Loc, .Source_Format, .Search, .Raw, .Uuid_V7, .Invalid:
 			return .Stop
 		}
 	}
@@ -44,6 +42,27 @@ join_cache_safe_visit :: proc(e: ^Expr, user: rawptr) -> Walk_Action {
 join_expr_cache_safe :: proc(e: ^Expr, allowed_slots: []int) -> bool {
 	slots := allowed_slots
 	return expr_walk(e, join_cache_safe_visit, &slots, 1024) == .Done
+}
+
+@(private = "file")
+collect_pure_top_slots :: proc(prog: ^Program, out: ^[dynamic]int) -> bool {
+	if prog == nil { return true }
+	for &d in prog.decls {
+		#partial switch d.kind {
+		case .Source:
+			if d.slot >= 0 {
+				if _, err := append(out, d.slot); err != nil { return false }
+			}
+		case .Let:
+			if !join_expr_cache_safe(d.expr, out[:]) { continue }
+			if d.pattern != nil && d.pattern.kind != .Bind {
+				if !collect_pattern_slots(d.pattern, out) { return false }
+			} else if d.slot >= 0 {
+				if _, err := append(out, d.slot); err != nil { return false }
+			}
+		}
+	}
+	return true
 }
 
 @(private)
@@ -217,9 +236,17 @@ try_build_join_cache :: proc(st: ^For_Row_State, cl: ^Clause) -> (cache: ^Join_C
 	if right_key == nil || probe_key == nil {
 		return make_join_cache_sentinel(st, cl)
 	}
-	persistent := ctx.run != nil &&
-		join_expr_cache_safe(cl.expr, nil) &&
-		join_expr_cache_safe(right_key, right_slots[:])
+	persistent := false
+	if ctx.run != nil {
+		safe_slots: [dynamic]int
+		safe_slots.allocator = alloc
+		defer delete(safe_slots)
+		if collect_pure_top_slots(ctx.prog, &safe_slots) && join_expr_cache_safe(cl.expr, safe_slots[:]) {
+			if _, aerr := append(&safe_slots, ..right_slots[:]); aerr == nil {
+				persistent = join_expr_cache_safe(right_key, safe_slots[:])
+			}
+		}
+	}
 	single_eq := cl.on != nil && cl.on.kind == .Binary && cl.on.op == .Eq
 	c := new(Join_Cache, alloc)
 	if c == nil { return nil, query.fail_memory(h) }
@@ -227,9 +254,7 @@ try_build_join_cache :: proc(st: ^For_Row_State, cl: ^Clause) -> (cache: ^Join_C
 		h              = h,
 		clause         = cl,
 		hashable       = true,
-		persistent     = persistent,
 		single_eq      = single_eq,
-		right_key_expr = right_key,
 		probe_key_expr = probe_key,
 	}
 	query.hash_index_init(&c.index, h, SQ_KEY_MODE)

@@ -7,13 +7,15 @@ import "stury:lib/query"
 
 @(private)
 Destruct_Work :: struct {
-	p:    ^Pattern,
-	v:    query.Value, // held
-	next: int, // an object pattern's next member
+	p:      ^Pattern,
+	v:      query.Value, // held
+	next:   int, // an object pattern's next member
+	locked: u64, // single-pattern object slots already bound (first binding wins)
 }
 
 @(private)
 Destruct_Mode :: enum u8 {
+	Sync,
 	Bind,
 	Reduce,
 	Foreach,
@@ -30,8 +32,41 @@ Destruct_Frame :: struct {
 	cur_p:       ^Pattern,
 	cur_v:       query.Value,
 	cur_i:       int,
+	cur_locked:  u64,
 	rest:        []Destruct_Work,
 	mode:        Destruct_Mode,
+}
+
+@(private = "file")
+pat_slot_mask :: proc(p: ^Pattern) -> u64 {
+	if p == nil {
+		return 0
+	}
+	switch p.kind {
+	case .Var:
+		return (u64(1) << p.slot) if p.slot < 64 else 0
+	case .Array:
+		mask: u64
+		for sub in p.elems {
+			mask |= pat_slot_mask(sub)
+		}
+		return mask
+	case .Object:
+		mask: u64
+		for m in p.members {
+			if m.var != "" && m.slot < 64 {
+				mask |= u64(1) << m.slot
+			}
+			mask |= pat_slot_mask(m.pattern)
+		}
+		return mask
+	}
+	return 0
+}
+
+@(private = "file")
+slot_is_locked :: #force_inline proc "contextless" (locked: u64, slot: u16) -> bool {
+	return slot < 64 && (locked & (u64(1) << slot)) != 0
 }
 
 @(private = "file")
@@ -171,19 +206,50 @@ destruct_array_check :: proc(h: ^query.Heap, v: query.Value, n_elems: int) -> qu
 	return .Ok
 }
 
+@(private = "file")
+push_work :: proc(h: ^query.Heap, inline_buf: ^[8]Destruct_Work, sp: ^int, dyn: ^[dynamic]Destruct_Work, w: Destruct_Work) -> query.Status {
+	if len(dyn^) == 0 && sp^ < len(inline_buf) {
+		inline_buf[sp^] = w
+		sp^ += 1
+		return .Ok
+	}
+	if dyn.allocator.procedure == nil {
+		dyn^ = make([dynamic]Destruct_Work, 0, 16, h.allocator)
+	}
+	if _, err := append(dyn, w); err != nil {
+		query.release(h, w.v)
+		return query.fail(h, .Memory, .None)
+	}
+	return .Ok
+}
+
 // Binds `x` by pattern `p` into the slots of `e` synchronously (all key expressions must be `.Native`).
 @(private)
 destructure_sync :: proc(m: ^Machine, p: ^Pattern, x: query.Value, e: ^Env, input: query.Value) -> (matched: bool, status: query.Status) {
-	h := m.h
 	if p.kind == .Var {
 		env_set(m, e, p.slot, query.retain(x))
 		return true, .Ok
 	}
+	init := [1]Destruct_Work{{p = p, v = query.retain(x)}}
+	return destructure_exec(m, nil, nil, e, input, query.ABSENT, nil, false, nil, .Sync, init[:])
+}
+
+// Runs destructuring work `init` (takes ownership of `e` and all `.v` in `init`), pausing onto a `Destruct_Frame`
+// whenever a pattern key expression is not `.Native`, then dispatching to `mode` once all work items complete.
+@(private)
+destructure_run :: proc(m: ^Machine, r: ^Regs, n: ^Node, e: ^Env, input, path: query.Value, k: ^Frame, track: bool, owner: ^Input_Frame, mode: Destruct_Mode, init: []Destruct_Work) {
+	_, _ = destructure_exec(m, r, n, e, input, path, k, track, owner, mode, init)
+}
+
+@(private = "file")
+destructure_exec :: proc(m: ^Machine, r: ^Regs, n: ^Node, e: ^Env, input, path: query.Value, k: ^Frame, track: bool, owner: ^Input_Frame, mode: Destruct_Mode, init: []Destruct_Work) -> (matched: bool, status: query.Status) {
+	h := m.h
+	sync := mode == .Sync
 	inline_buf: [8]Destruct_Work
-	sp := 1
-	inline_buf[0] = {p = p, v = query.retain(x)}
+	sp := 0
 	dyn: [dynamic]Destruct_Work
-	defer {
+	finished := false
+	defer if !finished {
 		for w in inline_buf[:sp] {
 			query.release(h, w.v)
 		}
@@ -191,22 +257,23 @@ destructure_sync :: proc(m: ^Machine, p: ^Pattern, x: query.Value, e: ^Env, inpu
 			query.release(h, w.v)
 		}
 		delete(dyn)
+		if !sync {
+			env_release(m, e)
+		}
 	}
-	push_w :: proc(h: ^query.Heap, inline_buf: ^[8]Destruct_Work, sp: ^int, dyn: ^[dynamic]Destruct_Work, w: Destruct_Work) -> query.Status {
-		if len(dyn^) == 0 && sp^ < len(inline_buf) {
-			inline_buf[sp^] = w
-			sp^ += 1
-			return .Ok
+	fail_out :: #force_inline proc(r: ^Regs, sync: bool, sig: Signal, s: query.Status) -> (bool, query.Status) {
+		if !sync {
+			r.sig, r.mode = sig, .Ret
 		}
-		if dyn.allocator.procedure == nil {
-			dyn^ = make([dynamic]Destruct_Work, 0, 16, h.allocator)
-		}
-		if _, err := append(dyn, w); err != nil {
-			query.release(h, w.v)
-			return query.fail(h, .Memory, .None)
-		}
-		return .Ok
+		return false, s
 	}
+	for w in init {
+		if s := push_work(h, &inline_buf, &sp, &dyn, w); s != .Ok {
+			return fail_out(r, sync, .Fail, s)
+		}
+	}
+	key_env := e if (!sync && len(n.patterns) > 1) else e.parent
+	first_obj := sync || len(n.patterns) == 1
 	for sp > 0 || len(dyn) > 0 {
 		w: Destruct_Work
 		if len(dyn) > 0 {
@@ -215,165 +282,109 @@ destructure_sync :: proc(m: ^Machine, p: ^Pattern, x: query.Value, e: ^Env, inpu
 			sp -= 1
 			w = inline_buf[sp]
 		}
-		defer query.release(h, w.v)
 		switch w.p.kind {
 		case .Var:
-			env_set(m, e, w.p.slot, query.retain(w.v))
+			if first_obj && slot_is_locked(w.locked, w.p.slot) {
+				query.release(h, w.v)
+			} else {
+				env_set(m, e, w.p.slot, w.v)
+			}
 		case .Array:
-			destruct_array_check(h, w.v, len(w.p.elems)) or_return
+			defer query.release(h, w.v)
+			if as := destruct_array_check(h, w.v, len(w.p.elems)); as != .Ok {
+				return fail_out(r, sync, .Fail, as)
+			}
 			#reverse for sub, i in w.p.elems {
-				v := query.get(h, w.v, query.int_value(i64(i))) or_return
-				push_w(h, &inline_buf, &sp, &dyn, {p = sub, v = v}) or_return
+				v, vs := query.get(h, w.v, query.int_value(i64(i)))
+				if vs != .Ok {
+					return fail_out(r, sync, .Fail, vs)
+				}
+				if ps := push_work(h, &inline_buf, &sp, &dyn, {p = sub, v = v, locked = w.locked}); ps != .Ok {
+					return fail_out(r, sync, .Fail, ps)
+				}
 			}
 		case .Object:
+			locked := w.locked
 			for i in w.next ..< len(w.p.members) {
 				mem := w.p.members[i]
-				key, found := eval_native(m, mem.key, query.retain(input), e.parent) or_return
-				if !found {
-					return false, .Ok
+				if !sync && .Native not_in mem.key.flags {
+					df, ps := push(m, Destruct_Frame, .Destruct, k)
+					if ps != .Ok {
+						query.release(h, w.v)
+						return fail_out(r, sync, .Fail, ps)
+					}
+					rest: []Destruct_Work
+					total := sp + len(dyn)
+					if total > 0 {
+						aerr: runtime.Allocator_Error
+						rest, aerr = make([]Destruct_Work, total, h.allocator)
+						if aerr != nil {
+							pop_frame(m)
+							query.release(h, w.v)
+							ms := query.fail(h, .Memory, .None)
+							return fail_out(r, sync, .Fail, ms)
+						}
+						copy(rest[:sp], inline_buf[:sp])
+						copy(rest[sp:], dyn[:])
+					}
+					delete(dyn)
+					finished = true
+					df.track = track
+					df.n, df.env, df.input, df.path, df.owner, df.mode = n, e, query.retain(input), query.retain(path), owner, mode
+					df.cur_p, df.cur_v, df.cur_i, df.cur_locked, df.rest = w.p, w.v, i, locked, rest
+					r.n, r.input, r.path, r.env, r.k, r.track, r.mode = mem.key, query.retain(w.v), query.ABSENT, env_retain(key_env), df, false, .Eval
+					return true, .Ok
+				}
+				key, found, s := eval_native(m, mem.key, query.retain(w.v), key_env)
+				if s != .Ok || !found {
+					query.release(h, w.v)
+					return fail_out(r, sync, fail_status(s), s)
 				}
 				v, vs := destruct_lookup_member(h, w.v, key)
 				query.release(h, key)
 				if vs != .Ok {
-					return false, vs
+					query.release(h, w.v)
+					return fail_out(r, sync, .Fail, vs)
 				}
+				child_locked := locked
 				if mem.var != "" {
-					env_set(m, e, mem.slot, query.retain(v))
+					if !(first_obj && slot_is_locked(locked, mem.slot)) {
+						env_set(m, e, mem.slot, query.retain(v))
+					}
+					if first_obj && mem.slot < 64 {
+						child_locked |= u64(1) << mem.slot
+					}
 				}
 				if mem.pattern == nil {
+					locked = child_locked
 					query.release(h, v)
 					continue
 				}
 				if i + 1 < len(w.p.members) {
-					push_w(h, &inline_buf, &sp, &dyn, {p = w.p, v = query.retain(w.v), next = i + 1}) or_return
-				}
-				push_w(h, &inline_buf, &sp, &dyn, {p = mem.pattern, v = v}) or_return
-				break
-			}
-		}
-	}
-	return true, .Ok
-}
-
-// Runs destructuring work `init` (takes ownership of `e` and all `.v` in `init`), pausing onto a `Destruct_Frame`
-// whenever a pattern key expression is not `.Native`, then dispatching to `mode` once all work items complete.
-@(private)
-destructure_run :: proc(m: ^Machine, r: ^Regs, n: ^Node, e: ^Env, input, path: query.Value, k: ^Frame, track: bool, owner: ^Input_Frame, mode: Destruct_Mode, init: []Destruct_Work) {
-	h := m.h
-	stack := make([dynamic]Destruct_Work, 0, max(len(init), 4), h.allocator)
-	finished := false
-	defer if !finished {
-		for w in stack {
-			query.release(h, w.v)
-		}
-		delete(stack)
-		env_release(m, e)
-	}
-	push_s :: proc(h: ^query.Heap, stack: ^[dynamic]Destruct_Work, w: Destruct_Work) -> bool {
-		if _, err := append(stack, w); err != nil {
-			query.release(h, w.v)
-			_ = query.fail(h, .Memory, .None)
-			return false
-		}
-		return true
-	}
-	for w in init {
-		if !push_s(h, &stack, w) {
-			r.sig, r.mode = .Fail, .Ret
-			return
-		}
-	}
-	key_env := e if len(n.patterns) > 1 else e.parent
-	for len(stack) > 0 {
-		w := pop(&stack)
-		switch w.p.kind {
-		case .Var:
-			env_set(m, e, w.p.slot, w.v)
-		case .Array:
-			defer query.release(h, w.v)
-			if destruct_array_check(h, w.v, len(w.p.elems)) != .Ok {
-				r.sig, r.mode = .Fail, .Ret
-				return
-			}
-			#reverse for sub, i in w.p.elems {
-				v, vs := query.get(h, w.v, query.int_value(i64(i)))
-				if vs != .Ok || !push_s(h, &stack, {p = sub, v = v}) {
-					r.sig, r.mode = .Fail, .Ret
-					return
-				}
-			}
-		case .Object:
-			for i in w.next ..< len(w.p.members) {
-				mem := w.p.members[i]
-				if .Native not_in mem.key.flags {
-					df, ps := push(m, Destruct_Frame, .Destruct, k)
-					if ps != .Ok {
+					next_locked := (child_locked | pat_slot_mask(mem.pattern)) if first_obj else 0
+					if ps := push_work(h, &inline_buf, &sp, &dyn, {p = w.p, v = query.retain(w.v), next = i + 1, locked = next_locked}); ps != .Ok {
+						query.release(h, v)
 						query.release(h, w.v)
-						r.sig, r.mode = .Fail, .Ret
-						return
+						return fail_out(r, sync, .Fail, ps)
 					}
-					rest: []Destruct_Work
-					if len(stack) > 0 {
-						aerr: runtime.Allocator_Error
-						rest, aerr = make([]Destruct_Work, len(stack), h.allocator)
-						if aerr != nil {
-							pop_frame(m)
-							query.release(h, w.v)
-							_ = query.fail(h, .Memory, .None)
-							r.sig, r.mode = .Fail, .Ret
-							return
-						}
-						copy(rest, stack[:])
-					}
-					delete(stack)
-					finished = true
-					df.track = track
-					df.n, df.env, df.input, df.path, df.owner, df.mode = n, e, query.retain(input), query.retain(path), owner, mode
-					df.cur_p, df.cur_v, df.cur_i, df.rest = w.p, w.v, i, rest
-					r.n, r.input, r.path, r.env, r.k, r.track, r.mode = mem.key, query.retain(input), query.ABSENT, env_retain(key_env), df, false, .Eval
-					return
 				}
-				key, found, s := eval_native(m, mem.key, query.retain(input), key_env)
-				if s != .Ok || !found {
+				if ps := push_work(h, &inline_buf, &sp, &dyn, {p = mem.pattern, v = v, locked = child_locked}); ps != .Ok {
 					query.release(h, w.v)
-					r.sig, r.mode = fail_status(s), .Ret
-					return
-				}
-				v, vs := destruct_lookup_member(h, w.v, key)
-				query.release(h, key)
-				if vs != .Ok {
-					query.release(h, w.v)
-					r.sig, r.mode = .Fail, .Ret
-					return
-				}
-				if mem.var != "" {
-					env_set(m, e, mem.slot, query.retain(v))
-				}
-				if mem.pattern == nil {
-					query.release(h, v)
-					continue
-				}
-				if i + 1 < len(w.p.members) && !push_s(h, &stack, {p = w.p, v = query.retain(w.v), next = i + 1}) {
-					query.release(h, v)
-					query.release(h, w.v)
-					r.sig, r.mode = .Fail, .Ret
-					return
-				}
-				if !push_s(h, &stack, {p = mem.pattern, v = v}) {
-					query.release(h, w.v)
-					r.sig, r.mode = .Fail, .Ret
-					return
+					return fail_out(r, sync, .Fail, ps)
 				}
 				break
 			}
 			query.release(h, w.v)
 		}
 	}
-	delete(stack)
+	delete(dyn)
 	finished = true
+	if sync {
+		return true, .Ok
+	}
 	if mode == .Bind {
 		r.n, r.input, r.path, r.env, r.k, r.track, r.mode = n.b, query.retain(input), query.retain(path), e, k, track, .Eval
-		return
+		return true, .Ok
 	}
 	run := owner
 	if owner != nil && owner.kind == .Alternative {
@@ -381,6 +392,7 @@ destructure_run :: proc(m: ^Machine, r: ^Regs, n: ^Node, e: ^Env, input, path: q
 		run = (^Input_Frame)(owner.owner)
 	}
 	run_fold_update(m, r, run, e)
+	return true, .Ok
 }
 
 @(private)
@@ -402,8 +414,15 @@ emit_destruct :: proc(m: ^Machine, r: ^Regs, df: ^Destruct_Frame) {
 		return
 	}
 	mem := df.cur_p.members[df.cur_i]
+	first_obj := len(df.n.patterns) == 1
+	child_locked := df.cur_locked
 	if mem.var != "" {
-		env_set(m, e, mem.slot, query.retain(v))
+		if !(first_obj && slot_is_locked(df.cur_locked, mem.slot)) {
+			env_set(m, e, mem.slot, query.retain(v))
+		}
+		if first_obj && mem.slot < 64 {
+			child_locked |= u64(1) << mem.slot
+		}
 	}
 	has_next := df.cur_i + 1 < len(df.cur_p.members)
 	work, err := make([]Destruct_Work, len(df.rest) + int(has_next) + int(mem.pattern != nil), h.allocator)
@@ -417,15 +436,16 @@ emit_destruct :: proc(m: ^Machine, r: ^Regs, df: ^Destruct_Frame) {
 	defer delete(work, h.allocator)
 	idx := 0
 	for w in df.rest {
-		work[idx] = {p = w.p, v = query.retain(w.v), next = w.next}
+		work[idx] = {p = w.p, v = query.retain(w.v), next = w.next, locked = w.locked}
 		idx += 1
 	}
 	if has_next {
-		work[idx] = {p = df.cur_p, v = query.retain(df.cur_v), next = df.cur_i + 1}
+		next_locked := (child_locked | pat_slot_mask(mem.pattern)) if first_obj else 0
+		work[idx] = {p = df.cur_p, v = query.retain(df.cur_v), next = df.cur_i + 1, locked = next_locked}
 		idx += 1
 	}
 	if mem.pattern != nil {
-		work[idx] = {p = mem.pattern, v = v}
+		work[idx] = {p = mem.pattern, v = v, locked = child_locked}
 		idx += 1
 	} else {
 		query.release(h, v)

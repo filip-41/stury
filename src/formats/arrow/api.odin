@@ -13,8 +13,8 @@ Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
 plan_destroy :: typed.plan_destroy
 
-error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
-	return tape.error_message(buf, err, src, as(.File))
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8, spec := Spec.File) -> string {
+	return tape.error_message(buf, err, src, as(spec))
 }
 
 @(private = "file")
@@ -49,7 +49,7 @@ unmarshal :: proc(
 	opts := Options{},
 	allocator := context.allocator,
 ) -> tape.Error {
-	return typed.read_via_build(src, target, T, spec, &FORMATS, tape.FORMAT_ID_ARROW, TAG, read, opts, allocator, build, number_value)
+	return typed.read_via_build(src, target, T, spec, &FORMATS, tape.FORMAT_ID_ARROW, TAG, read, opts, allocator, build, tape.binary_number_value)
 }
 
 @(private = "file")
@@ -58,6 +58,7 @@ marshal_emit :: proc(w: ^ops_write.Token_Tape, v: rawptr, Ti: typeid, p: ^Plan, 
 }
 
 // Marshals an Odin slice/array of structs or maps into Arrow IPC File or Stream bytes.
+// Note: default `enc := Encode_Options{}` writes uncompressed `.None`; CLI/engine passes `DEFAULT_ENCODE_OPTIONS` (`.LZ4_Frame`).
 @(require_results)
 marshal :: proc(
 	value: ^$T,
@@ -71,6 +72,7 @@ marshal :: proc(
 }
 
 // Marshals an Odin value into Arrow IPC File or Stream and writes to `sink`.
+// Note: default `enc := Encode_Options{}` writes uncompressed `.None`; CLI/engine passes `DEFAULT_ENCODE_OPTIONS` (`.LZ4_Frame`).
 @(require_results)
 marshal_to :: proc(
 	sink: io.Writer,

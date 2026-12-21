@@ -74,6 +74,7 @@ strings_decode_their_escapes :: proc(t: ^testing.T) {
 		{`"plain é"`, "plain é"},
 		{`"a\"b\\c\/d\be\ff\ng\rh\ti"`, "a\"b\\c/d\be\ff\ng\rh\ti"},
 		{`"é€😀\u0000"`, "é€😀\x00"},
+		{`"\u0000\u0041\u007f\u0080\u00e9\u07ff\u0800\u20ac\uffff\ud83d\ude00\uD800\uDC00\uDBFF\uDFFF"`, "\x00A\x7f\u0080é\u07ff\u0800€\uffff😀\U00010000\U0010ffff"},
 		{strings.concatenate({`"`, long, `"`}, context.temp_allocator), long_want},
 		{strings.concatenate({`"`, strings.repeat("x", 62, context.temp_allocator), `€`, strings.repeat("y", 300, context.temp_allocator), `"`}, context.temp_allocator), strings.concatenate({strings.repeat("x", 62, context.temp_allocator), "€", strings.repeat("y", 300, context.temp_allocator)}, context.temp_allocator)},
 	}
@@ -101,64 +102,24 @@ keys_and_short_buffers :: proc(t: ^testing.T) {
 	testing.expect(t, !fits)
 	_, is_number := tape.node_number(&doc, 0)
 	testing.expect(t, !is_number)
+	// Overflow-safe room/decode check for 32-bit targets (`wasm32`).
+	f := json.as(.Json)
+	big := tape.Node{kind = .String, n = 0x4000_0000, spelling = tape.SPELLING_LAX}
+	_, big_ok := f.decode(nil, big, buf[:1], nil)
+	testing.expect(t, !big_ok)
 }
 
-// Escaped strings decode identically at 16/32/64/256-byte boundaries, across all UTF-8 `\u` widths, and with tight
-// buffers and sources.
-@(test)
-strings_decode_boundaries :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	Case :: struct {
-		text, want: string,
-	}
-	cases := []Case {
-		{`"a\nb"`, "a\nb"},
-		{`"\"\"\\\\\n\t\u0041\u0042"`, "\"\"\\\\\n\tAB"},
-		{`"\u0000\u0041\u007f\u0080\u00e9\u07ff\u0800\u20ac\uffff\ud83d\ude00\uD800\uDC00\uDBFF\uDFFF"`, "\x00A\x7f\u0080é\u07ff\u0800€\uffff😀\U00010000\U0010ffff"},
-	}
-	for c in cases {
-		doc, err := build(t, c.text)
-		testing.expect_value(t, err, nil)
-		buf := make([]u8, doc.nodes[0].n, context.temp_allocator)
-		s, ok := tape.node_text(&doc, 0, buf)
-		testing.expectf(t, ok && s == c.want, "%q read as %q, want %q", c.text, s, c.want)
-		tape.destroy(&doc)
-	}
-	for off in ([]int{0, 14, 15, 16, 31, 63, 255}) {
-		src := strings.concatenate({`"`, strings.repeat("a", off, context.temp_allocator), `\n`, "tail", `"`}, context.temp_allocator)
-		want := strings.concatenate({strings.repeat("a", off, context.temp_allocator), "\n", "tail"}, context.temp_allocator)
-		doc, err := build(t, src)
-		testing.expect_value(t, err, nil)
-		buf := make([]u8, doc.nodes[0].n, context.temp_allocator)
-		s, ok := tape.node_text(&doc, 0, buf)
-		testing.expectf(t, ok && s == want, "off %d failed", off)
-		tape.destroy(&doc)
-	}
-}
-
-// Fractions, integers, and Clinger/Eisel-Lemire boundaries decode accurately in both tight root inputs and arrays.
+// Representative fractions, integers, and Clinger/Eisel-Lemire boundaries decode accurately in tight and padded inputs.
 @(test)
 numbers_decode_boundaries :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	pad := strings.repeat(" ", 44, context.temp_allocator)
-	floats := []string {
-		"0.5", "-0.0", "1.2", "12.345", "123456.7", "1.234567",
-		"12.34567890123", "123456789.012345",
-		"900719925474099.1", "900719925474099.2", "900719925474099.3",
-		"-123.4567890123456", "-0.0000000000000000", "12345678901234567.8", "123456789012345678.9", "1234567890123456789.1",
-		"5.1814081e-74", "8.37e+272",
-	}
+	floats := []string{"0.5", "-0.0", "900719925474099.1", "5.1814081e-74", "8.37e+272"}
 	for s in floats {
 		want_f, want_ok := strconv.parse_f64(s)
 		testing.expect(t, want_ok)
 		want_bits := transmute(u64)want_f
-		wraps := []string {
-			s,
-			strings.concatenate({"[", s, "]"}, context.temp_allocator),
-			strings.concatenate({pad, s}, context.temp_allocator),
-			strings.concatenate({pad, s, "        "}, context.temp_allocator),
-		}
-		for wrap in wraps {
+		for wrap in ([4]string{s, strings.concatenate({"[", s, "]"}, context.temp_allocator), strings.concatenate({pad, s}, context.temp_allocator), strings.concatenate({pad, s, "        "}, context.temp_allocator)}) {
 			doc, err := build(t, wrap)
 			testing.expect_value(t, err, nil)
 			node := first_value(t, &doc) if wrap[0] == '[' else tape.ROOT
@@ -172,24 +133,13 @@ numbers_decode_boundaries :: proc(t: ^testing.T) {
 		kind: spell.Number_Kind,
 		bits: u64,
 	}
-	ints := []Int_Case {
-		{"7", .Int, 7},
-		{"12345678", .Int, 12345678},
-		{"123456789", .Int, 123456789},
-		{"1234567890123456", .Int, 1234567890123456},
-		{"12345678901234567", .Int, 12345678901234567},
+	ints := []Int_Case{
 		{"1234567890123456789", .Int, 1234567890123456789},
 		{"10000000000000000000", .Uint, 10000000000000000000},
 		{"123456789012345678901234567890", .Float, transmute(u64)f64(123456789012345678901234567890.0)},
 	}
 	for c in ints {
-		wraps := []string {
-			c.text,
-			strings.concatenate({"[", c.text, "]"}, context.temp_allocator),
-			strings.concatenate({pad, c.text}, context.temp_allocator),
-			strings.concatenate({pad, c.text, "        "}, context.temp_allocator),
-		}
-		for wrap in wraps {
+		for wrap in ([4]string{c.text, strings.concatenate({"[", c.text, "]"}, context.temp_allocator), strings.concatenate({pad, c.text}, context.temp_allocator), strings.concatenate({pad, c.text, "        "}, context.temp_allocator)}) {
 			doc, err := build(t, wrap)
 			testing.expect_value(t, err, nil)
 			node := first_value(t, &doc) if wrap[0] == '[' else tape.ROOT

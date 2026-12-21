@@ -10,30 +10,14 @@ import "stury:lib/query"
 // Execution of `PIVOT`, `UNPIVOT`, `DESCRIBE`, and `SUMMARIZE` table operators.
 
 @(private = "file")
-pivot_agg_spec :: proc "contextless" (e: ^Expr) -> Agg_Spec {
-	spec := Agg_Spec{is_distinct = e.is_distinct, filter = e.filter}
-	#partial switch e.func_kind {
-	case .Count:
-		if e.star {
-			spec.kind = .Count_Star
-		} else {
-			spec.kind = .Count
-			spec.arg = e.list[0]
-		}
-	case .Sum:         spec.kind, spec.arg = .Sum, e.list[0]
-	case .Avg:         spec.kind, spec.arg = .Avg, e.list[0]
-	case .Min:         spec.kind, spec.arg = .Min, e.list[0]
-	case .Max:         spec.kind, spec.arg = .Max, e.list[0]
-	case .Array_Agg:   spec.kind, spec.arg = .Array_Agg, e.list[0]
-	case .String_Agg:  spec.kind, spec.arg, spec.delim = .String_Agg, e.list[0], e.list[1]
-	case .Median:      spec.kind, spec.arg = .Median, e.list[0]
-	case .Stddev_Samp: spec.kind, spec.arg = .Stddev_Samp, e.list[0]
-	case .Stddev_Pop:  spec.kind, spec.arg = .Stddev_Pop, e.list[0]
-	case .Var_Samp:    spec.kind, spec.arg = .Var_Samp, e.list[0]
-	case .Var_Pop:     spec.kind, spec.arg = .Var_Pop, e.list[0]
-	case .Quantile:    spec.kind, spec.arg, spec.delim = .Quantile, e.list[0], e.list[1]
-	}
-	return spec
+pivot_oom :: proc "contextless" (run: ^Run) -> query.Run_End {
+	run.err_msg = "memory budget exceeded"
+	return .Exceeded
+}
+
+@(private = "file")
+pivot_agg_spec :: #force_inline proc "contextless" (e: ^Expr) -> Agg_Spec {
+	return agg_spec_from_call(e.func_kind, e.list, e.star, e.is_distinct, e.filter)
 }
 
 @(private = "file")
@@ -98,8 +82,7 @@ sort_pivot_values :: proc(run: ^Run, pvals: []query.Value) -> query.Run_End {
 	if oerr != nil || serr != nil {
 		delete(order, alloc)
 		delete(sorted, alloc)
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	defer {
 		delete(order, alloc)
@@ -150,30 +133,28 @@ pivot_resolve_values :: proc(
 			lbl: string
 			if ii.has_alias {
 				cl, cerr := clone_str(ii.alias, alloc)
-				if cerr != nil { query.release(h, v); run.err_msg = "memory budget exceeded"; return .Exceeded }
+				if cerr != nil { query.release(h, v); return pivot_oom(run) }
 				lbl = cl
 			} else if is_sql_null(v) {
 				cl, cerr := clone_str("null", alloc)
-				if cerr != nil { query.release(h, v); run.err_msg = "memory budget exceeded"; return .Exceeded }
+				if cerr != nil { query.release(h, v); return pivot_oom(run) }
 				lbl = cl
 			} else {
 				tv, tok := value_to_text(&run.ec, v)
 				if !tok { query.release(h, v); return run.ec.end }
 				cl, cerr := clone_str(query.text_of(tv), alloc)
 				query.release(h, tv)
-				if cerr != nil { query.release(h, v); run.err_msg = "memory budget exceeded"; return .Exceeded }
+				if cerr != nil { query.release(h, v); return pivot_oom(run) }
 				lbl = cl
 			}
 			if _, e1 := append(pvals, v); e1 != nil {
 				query.release(h, v)
 				delete(lbl, alloc)
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
+				return pivot_oom(run)
 			}
 			if _, e2 := append(plabels, lbl); e2 != nil {
 				delete(lbl, alloc)
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
+				return pivot_oom(run)
 			}
 		}
 		return .Done
@@ -201,8 +182,7 @@ pivot_resolve_values :: proc(
 		pv := query.retain(entry.val)
 		if _, aerr := append(pvals, pv); aerr != nil {
 			query.release(h, pv)
-			run.err_msg = "memory budget exceeded"
-			return .Exceeded
+			return pivot_oom(run)
 		}
 	}
 	if send := sort_pivot_values(run, pvals[:]); send != .Done {
@@ -216,8 +196,7 @@ pivot_resolve_values :: proc(
 		if cerr != nil { run.err_msg = "memory budget exceeded"; return .Exceeded }
 		if _, aerr := append(plabels, cl); aerr != nil {
 			delete(cl, alloc)
-			run.err_msg = "memory budget exceeded"
-			return .Exceeded
+			return pivot_oom(run)
 		}
 	}
 	return .Done
@@ -299,8 +278,7 @@ pivot_resolve_group_cols :: proc(
 			if cerr != nil { run.err_msg = "memory budget exceeded"; return .Exceeded }
 			if _, aerr := append(group_col_names, cl); aerr != nil {
 				delete(cl, alloc)
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
+				return pivot_oom(run)
 			}
 		}
 		return .Done
@@ -308,18 +286,15 @@ pivot_resolve_group_cols :: proc(
 
 	excluded, ex_err := make([dynamic]string, 0, 8, alloc)
 	if ex_err != nil {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	defer delete(excluded)
 	if collect_expr_top_cols(spec.on_expr, &excluded, run.ec.max_depth) != nil {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	for pa in spec.aggs {
 		if collect_expr_top_cols(pa.expr, &excluded, run.ec.max_depth) != nil {
-			run.err_msg = "memory budget exceeded"
-			return .Exceeded
+			return pivot_oom(run)
 		}
 	}
 	for row in src_rows {
@@ -349,14 +324,12 @@ pivot_resolve_group_cols :: proc(
 				query.release(h, k)
 				if cerr != nil {
 					query.cursor_close(&cur)
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
+					return pivot_oom(run)
 				}
 				if _, aerr := append(group_col_names, cl); aerr != nil {
 					delete(cl, alloc)
 					query.cursor_close(&cur)
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
+					return pivot_oom(run)
 				}
 			} else {
 				query.release(h, k)
@@ -454,8 +427,7 @@ pivot_emit_rows :: proc(
 	n_gcols := len(group_col_names)
 	total_piv_cols := len(piv_col_names)
 	if i64(n_gcols) + i64(total_piv_cols) > i64(max(int)) {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	for &g in gt.entries {
 		if !tick_step(&run.ec) { return run.ec.end }
@@ -464,7 +436,7 @@ pivot_emit_rows :: proc(
 		for gi in 0 ..< n_gcols {
 			kv, kst := query.text_value(h, group_col_names[gi])
 			if kst != .Ok { query.release(h, obj); return map_heap_end(h) }
-			if query.object_put(h, &obj, kv, query.retain(g.keys[gi])) != .Ok {
+			if object_put_unique(h, &obj, kv, query.retain(g.keys[gi])) != .Ok {
 				query.release(h, obj)
 				return map_heap_end(h)
 			}
@@ -481,15 +453,14 @@ pivot_emit_rows :: proc(
 				query.release(h, obj)
 				return map_heap_end(h)
 			}
-			if query.object_put(h, &obj, kv, av) != .Ok {
+			if object_put_unique(h, &obj, kv, av) != .Ok {
 				query.release(h, obj)
 				return map_heap_end(h)
 			}
 		}
 		if _, aerr := append(out, obj); aerr != nil {
 			query.release(h, obj)
-			run.err_msg = "memory budget exceeded"
-			return .Exceeded
+			return pivot_oom(run)
 		}
 	}
 	return .Done
@@ -508,8 +479,7 @@ eval_pivot_table :: proc(
 
 	src_rows, sr_err := make([dynamic]query.Value, 0, 32, alloc)
 	if sr_err != nil {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	defer {
 		for r in src_rows { query.release(h, r) }
@@ -538,8 +508,7 @@ eval_pivot_table :: proc(
 	if pv_err != nil || pl_err != nil {
 		delete(pvals)
 		delete(plabels)
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	defer {
 		for pv in pvals { query.release(h, pv) }
@@ -560,8 +529,7 @@ eval_pivot_table :: proc(
 
 	group_col_names, gcn_err := make([dynamic]string, 0, 8, alloc)
 	if gcn_err != nil {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	defer {
 		for gn in group_col_names { delete(gn, alloc) }
@@ -578,7 +546,7 @@ eval_pivot_table :: proc(
 	n_aggs := len(spec.aggs)
 	total_piv_cols := len(piv_col_names)
 	agg_specs, as_err := make([]Agg_Spec, total_piv_cols, alloc)
-	if as_err != nil { run.err_msg = "memory budget exceeded"; return .Exceeded }
+	if as_err != nil { return pivot_oom(run) }
 	defer delete(agg_specs, alloc)
 	for pi in 0 ..< n_pvals {
 		for ai in 0 ..< n_aggs {
@@ -595,7 +563,7 @@ eval_pivot_table :: proc(
 	query.value_set_init(&pval_set, h)
 	defer query.value_set_destroy(&pval_set)
 	pval_pi, ppi_err := make([]int, n_pvals, alloc)
-	if ppi_err != nil { run.err_msg = "memory budget exceeded"; return .Exceeded }
+	if ppi_err != nil { return pivot_oom(run) }
 	defer delete(pval_pi, alloc)
 	for pv, pi in pvals {
 		if !tick_step(&run.ec) { return run.ec.end }
@@ -603,12 +571,15 @@ eval_pivot_table :: proc(
 		if vst != .Ok { return map_heap_end(h) }
 		if added {
 			pval_pi[idx] = pi
+		} else {
+			run.err_msg = "duplicate value in PIVOT IN list"
+			return .Failed
 		}
 	}
 
 	n_gcols := len(group_col_names)
 	key_scratch, kserr := make([]query.Value, max(n_gcols, 1), alloc)
-	if kserr != nil { run.err_msg = "memory budget exceeded"; return .Exceeded }
+	if kserr != nil { return pivot_oom(run) }
 	defer delete(key_scratch, alloc)
 
 	for row in src_rows {
@@ -697,8 +668,7 @@ eval_unpivot_table :: proc(
 
 	src_rows, sr_err := make([dynamic]query.Value, 0, 32, alloc)
 	if sr_err != nil {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	defer {
 		for r in src_rows { query.release(h, r) }
@@ -839,8 +809,7 @@ eval_unpivot_table :: proc(
 			}
 			if _, aerr := append(out, obj); aerr != nil {
 				query.release(h, obj)
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
+				return pivot_oom(run)
 			}
 		}
 	}
@@ -1048,8 +1017,7 @@ eval_meta_table :: proc(
 
 	src_rows, sr_err := make([dynamic]query.Value, 0, 32, alloc)
 	if sr_err != nil {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	defer {
 		for r in src_rows { query.release(h, r) }
@@ -1064,8 +1032,7 @@ eval_meta_table :: proc(
 	if c_err != nil || ci_err != nil {
 		delete(cols)
 		delete(col_idx)
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
+		return pivot_oom(run)
 	}
 	defer {
 		for &cs in cols {
@@ -1089,8 +1056,7 @@ eval_meta_table :: proc(
 		if !has_star {
 			for item in src_tbl.subquery.items {
 				if _, ok := get_or_add_meta_col(h, &cols, &col_idx, item.alias, is_summarize); !ok {
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
+					return pivot_oom(run)
 				}
 			}
 		}
@@ -1122,8 +1088,7 @@ eval_meta_table :: proc(
 				if !cok {
 					query.release(h, fv)
 					query.cursor_close(&cur)
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
+					return pivot_oom(run)
 				}
 				fend := feed_col_stat(run, &cols[ci], fv, is_summarize, row_idx)
 				query.release(h, fv)
@@ -1136,8 +1101,7 @@ eval_meta_table :: proc(
 		} else {
 			ci, cok := get_or_add_meta_col(h, &cols, &col_idx, "value", is_summarize)
 			if !cok {
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
+				return pivot_oom(run)
 			}
 			if fend := feed_col_stat(run, &cols[ci], row, is_summarize, row_idx); fend != .Done {
 				return fend
@@ -1166,8 +1130,7 @@ eval_meta_table :: proc(
 			}
 			if _, aerr := append(out, obj); aerr != nil {
 				query.release(h, obj)
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
+				return pivot_oom(run)
 			}
 			continue
 		}
@@ -1220,8 +1183,7 @@ eval_meta_table :: proc(
 		}
 		if _, aerr := append(out, obj); aerr != nil {
 			query.release(h, obj)
-			run.err_msg = "memory budget exceeded"
-			return .Exceeded
+			return pivot_oom(run)
 		}
 	}
 	return .Done

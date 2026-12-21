@@ -224,6 +224,37 @@ eval_borrowed_leaf :: #force_inline proc(ctx: ^Eval_Ctx, e: ^Expr) -> (val: quer
 	return v, true, st
 }
 
+@(private = "file")
+eval_comparison :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (bool, query.Status) {
+	a, oa, ast := eval_borrowed_leaf(ctx, e.a)
+	if ast != .Ok { return false, ast }
+	b, ob, bst := eval_borrowed_leaf(ctx, e.b)
+	if bst != .Ok {
+		if oa { query.release(ctx.h, a) }
+		return false, bst
+	}
+	defer {
+		if oa { query.release(ctx.h, a) }
+		if ob { query.release(ctx.h, b) }
+	}
+	if a.mark == SQ_PATTERN_MARK || b.mark == SQ_PATTERN_MARK {
+		return false, ctx_raise(ctx, "pattern values cannot be operated on")
+	}
+	#partial switch e.op {
+	case .Eq, .Ne:
+		eq, est := fast_scalar_or_key_equal(ctx, a, b)
+		if est != .Ok { return false, est }
+		return (!eq if e.op == .Ne else eq), .Ok
+	case .Lt, .Le, .Gt, .Ge:
+		return eval_ordering(ctx, a, b, e.op)
+	case .In, .Not_In:
+		ins, ist := eval_in_operator(ctx, a, b)
+		if ist != .Ok { return false, ist }
+		return (!ins if e.op == .Not_In else ins), .Ok
+	}
+	return false, .Ok
+}
+
 @(private)
 eval_condition_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (bool, query.Status) {
 	if e == nil { return false, .Ok }
@@ -256,32 +287,7 @@ eval_condition_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (bool, query.Status) {
 			prev_off := ctx.cur_offset
 			ctx.cur_offset = e.offset
 			defer ctx.cur_offset = prev_off
-			a, oa, ast := eval_borrowed_leaf(ctx, e.a)
-			if ast != .Ok { return false, ast }
-			b, ob, bst := eval_borrowed_leaf(ctx, e.b)
-			if bst != .Ok {
-				if oa { query.release(ctx.h, a) }
-				return false, bst
-			}
-			defer {
-				if oa { query.release(ctx.h, a) }
-				if ob { query.release(ctx.h, b) }
-			}
-			if a.mark == SQ_PATTERN_MARK || b.mark == SQ_PATTERN_MARK {
-				return false, ctx_raise(ctx, "pattern values cannot be operated on")
-			}
-			#partial switch e.op {
-			case .Eq, .Ne:
-				eq, est := fast_scalar_or_key_equal(ctx, a, b)
-				if est != .Ok { return false, est }
-				return (!eq if e.op == .Ne else eq), .Ok
-			case .Lt, .Le, .Gt, .Ge:
-				return eval_ordering(ctx, a, b, e.op)
-			case .In, .Not_In:
-				ins, ist := eval_in_operator(ctx, a, b)
-				if ist != .Ok { return false, ist }
-				return (!ins if e.op == .Not_In else ins), .Ok
-			}
+			return eval_comparison(ctx, e)
 		}
 	case .Member, .Opt_Member, .Ident:
 		prev_off := ctx.cur_offset
@@ -456,34 +462,9 @@ eval_binary :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status) {
 		if rst != .Ok { return query.ABSENT, rst }
 		return query.bool_value(rb), .Ok
 	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .In, .Not_In:
-		a, oa, ast := eval_borrowed_leaf(ctx, e.a)
-		if ast != .Ok { return query.ABSENT, ast }
-		b, ob, bst := eval_borrowed_leaf(ctx, e.b)
-		if bst != .Ok {
-			if oa { query.release(ctx.h, a) }
-			return query.ABSENT, bst
-		}
-		defer {
-			if oa { query.release(ctx.h, a) }
-			if ob { query.release(ctx.h, b) }
-		}
-		if a.mark == SQ_PATTERN_MARK || b.mark == SQ_PATTERN_MARK {
-			return query.ABSENT, ctx_raise(ctx, "pattern values cannot be operated on")
-		}
-		#partial switch e.op {
-		case .Eq, .Ne:
-			eq, est := fast_scalar_or_key_equal(ctx, a, b)
-			if est != .Ok { return query.ABSENT, est }
-			return query.bool_value(!eq if e.op == .Ne else eq), .Ok
-		case .Lt, .Le, .Gt, .Ge:
-			ord, ost := eval_ordering(ctx, a, b, e.op)
-			if ost != .Ok { return query.ABSENT, ost }
-			return query.bool_value(ord), .Ok
-		case .In, .Not_In:
-			ins, ist := eval_in_operator(ctx, a, b)
-			if ist != .Ok { return query.ABSENT, ist }
-			return query.bool_value(!ins if e.op == .Not_In else ins), .Ok
-		}
+		res, rst := eval_comparison(ctx, e)
+		if rst != .Ok { return query.ABSENT, rst }
+		return query.bool_value(res), .Ok
 	}
 	a, ast := eval_value_expr(ctx, e.a)
 	if ast != .Ok { return query.ABSENT, ast }
@@ -873,7 +854,7 @@ eval_access_args :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (aa: Access_Args, status: 
 }
 
 @(private)
-access_integer :: proc(ctx: ^Eval_Ctx, v: query.Value) -> (int, bool) {
+access_integer :: proc(v: query.Value) -> (int, bool) {
 	if v.kind == .Absent || !query.is_number(v) { return 0, false }
 	if i, ok := query.as_i64(v); ok {
 		if i < i64(min(int)) { return min(int), true }
@@ -883,7 +864,7 @@ access_integer :: proc(ctx: ^Eval_Ctx, v: query.Value) -> (int, bool) {
 	f := query.as_f64(v)
 	if math.is_nan(f) || math.is_inf(f, 0) || math.trunc(f) != f { return 0, false }
 	if f < f64(min(int)) { return min(int), true }
-	if f > f64(max(int)) { return max(int), true }
+	if f >= f64(max(int)) { return max(int), true }
 	return int(f), true
 }
 
@@ -908,8 +889,6 @@ apply_access_value :: proc(ctx: ^Eval_Ctx, e: ^Expr, base: query.Value, aa: Acce
 			return query.ABSENT, ctx_raise(ctx, "cannot access member '", e.name, "' of ", type_name_of(ctx, base))
 		}
 		return query.member(h, base, e.name)
-	case .Fact, .Attr:
-		return sq_fact_read(ctx, base, e.name, e.kind == .Attr)
 	case .Index, .Opt_Index:
 		idx := aa.idx
 		if idx.kind == .Absent {
@@ -925,7 +904,7 @@ apply_access_value :: proc(ctx: ^Eval_Ctx, e: ^Expr, base: query.Value, aa: Acce
 			return query.member(h, base, query.text_of(idx))
 		}
 		if bt == .Array {
-			i, ok := access_integer(ctx, idx)
+			i, ok := access_integer(idx)
 			if !ok {
 				if opt { return query.ABSENT, .Ok }
 				return query.ABSENT, ctx_raise(ctx, "array index must be an integer")

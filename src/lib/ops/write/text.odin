@@ -211,3 +211,18 @@ scalar_text :: #force_inline proc(w: ^Tree, at: tape.Node_Index, buf: ^[NUMBER_R
 comment_body :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (body: []u8, line: bool) {
 	return tape.fact_body(doc, f), tape.fact_tail(f.spelling) == 0
 }
+
+// Splits the next `\r`, `\n`, or `\r\n`-delimited line from `rem` (preserving a trailing empty line after EOL).
+@(require_results)
+next_comment_line :: proc "contextless" (rem: []u8) -> (line, rest: []u8, more: bool) #no_bounds_check {
+	end := 0
+	for end < len(rem) && rem[end] != '\n' && rem[end] != '\r' {
+		end += 1
+	}
+	line = rem[:end]
+	if end >= len(rem) {
+		return line, nil, false
+	}
+	skip := 2 if rem[end] == '\r' && end + 1 < len(rem) && rem[end + 1] == '\n' else 1
+	return line, rem[end + skip:], true
+}

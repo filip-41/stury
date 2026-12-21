@@ -1,5 +1,6 @@
 package arrow
 
+import "base:runtime"
 import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
 
@@ -42,7 +43,7 @@ scan :: proc(
 	defer destroy_file_info(&info)
 
 	ncols := len(info.schema.fields)
-	keep_cols, kerr := alloc_slice(bool, ncols, allocator)
+	keep_cols, kerr := tape.alloc_slice(bool, ncols, allocator)
 	if kerr != nil {
 		return {}, kerr
 	}
@@ -52,30 +53,35 @@ scan :: proc(
 	col_offs := compute_col_offsets(&info.schema, allocator) or_return
 	defer delete(col_offs, allocator)
 
-	use_fast := !info.schema.has_nested && !demand.deep && !demand.limited && !demand.facts && tape.read_dups(f, opts.dups) != .All && is_fast_flat_demand(demand)
+	use_fast := !info.schema.has_nested && ops_build.is_flat_table_demand(demand, tape.read_dups(f, opts.dups), ncols, false)
 	if use_fast {
 		batch_lo, batch_hi := len(info.batches), 0
-		batch_starts, bserr := alloc_slice(i64, len(info.batches), allocator)
-		if bserr != nil {
-			return {}, bserr
+		batch_starts: []i64
+		if plan.row_lo < plan.row_hi {
+			bserr: runtime.Allocator_Error
+			batch_starts, bserr = tape.alloc_slice(i64, len(info.batches), allocator)
+			if bserr != nil {
+				return {}, bserr
+			}
+			cur_row := i64(0)
+			for &rb, bi in info.batches {
+				batch_starts[bi] = cur_row
+				b_end := cur_row + rb.length
+				if b_end > plan.row_lo && cur_row < plan.row_hi {
+					if bi < batch_lo { batch_lo = bi }
+					if bi + 1 > batch_hi { batch_hi = bi + 1 }
+				}
+				cur_row = b_end
+			}
 		}
 		defer delete(batch_starts, allocator)
-		cur_row := i64(0)
-		for &rb, bi in info.batches {
-			batch_starts[bi] = cur_row
-			b_end := cur_row + rb.length
-			if b_end > plan.row_lo && cur_row < plan.row_hi {
-				if bi < batch_lo { batch_lo = bi }
-				if bi + 1 > batch_hi { batch_hi = bi + 1 }
-			}
-			cur_row = b_end
-		}
 		if batch_lo >= batch_hi {
 			batch_lo, batch_hi = 0, 0
 		}
 
 		lax_utf8 := .Invalid_Utf8 in opts.tolerate
-		backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, keep_cols, batch_lo, batch_hi, opts.budget, allocator, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups) or_return
+		steps := u64(0)
+		backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, keep_cols, batch_lo, batch_hi, opts.budget, allocator, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps) or_return
 		defer {
 			for bd in bdata {
 				delete(bd.bufs, allocator)
@@ -86,8 +92,9 @@ scan :: proc(
 				free(raw_data(backing), allocator)
 			}
 		}
-		return scan_fast_flat(backing, owns_src, f, &info, col_offs, bdata, batch_starts[batch_lo:batch_hi], name_spans, demand, plan, opts, schema_tolerated, allocator)
+		bstarts := batch_starts[batch_lo:batch_hi] if batch_starts != nil else nil
+		return scan_fast_flat(backing, owns_src, f, &info, col_offs, bdata, bstarts, name_spans, demand, plan, opts, schema_tolerated, allocator, steps)
 	}
 
-	return scan_via_read_scan(src, demand, f, &info, keep_cols, col_offs, schema_tolerated, read, opts, allocator)
+	return scan_via_read_scan(src, demand, f, &info, keep_cols, col_offs, plan, schema_tolerated, read, opts, allocator)
 }

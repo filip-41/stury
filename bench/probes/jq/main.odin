@@ -206,7 +206,7 @@ bench_hash_join :: proc(c: ^Join_Case) -> u64 {
 		query.release(h, v)
 		return true
 	}
-	globals := [1]query.Value{c.services}
+	globals := [3]query.Value{query.NULL, query.NULL, c.services}
 	run: jq.Run
 	jq.run_init(&run, c.prog, c.h, globals[:])
 	defer jq.run_destroy(&run)

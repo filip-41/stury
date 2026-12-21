@@ -24,21 +24,16 @@ too_wide :: #force_inline proc "contextless" (p, q: [^]u8) -> bool {
 when !NO_SIMD {
 	// The lanes of `v` holding the closing quote `quote`, `\`, a control byte or a byte past 0x7F.
 	@(private = "file", require_results)
-	string_stops :: #force_inline proc "contextless" (v: V, $quote: u8) -> V {
-		return simd.bit_or(simd.bit_or(simd.lanes_eq(v, V(quote)), simd.lanes_eq(v, V('\\'))), kernel.control_or_high(v, false))
-	}
-
-	@(private = "file", require_results)
-	string_stops32 :: #force_inline proc "contextless" (v: #simd[32]u8, $quote: u8) -> #simd[32]u8 {
-		H :: #simd[32]u8
-		return simd.bit_or(simd.bit_or(simd.lanes_eq(v, H(quote)), simd.lanes_eq(v, H('\\'))), kernel.control_or_high(v, false))
+	string_stops :: #force_inline proc "contextless" (v: #simd[$N]u8, $quote: u8) -> #simd[N]u8 {
+		V_N :: #simd[N]u8
+		return simd.bit_or(simd.bit_or(simd.lanes_eq(v, V_N(quote)), simd.lanes_eq(v, V_N('\\'))), kernel.control_or_high(v, false))
 	}
 
 	@(private = "file", require_results)
 	string_stops_block :: #force_inline proc "contextless" ($T: kernel.Tier, b: kernel.Block, $quote: u8) -> kernel.Block {
 		when ODIN_ARCH == .amd64 && T != STATE_TIER {
 			h := transmute([2]#simd[32]u8)b
-			return transmute(kernel.Block)[2]#simd[32]u8{string_stops32(h[0], quote), string_stops32(h[1], quote)}
+			return transmute(kernel.Block)[2]#simd[32]u8{string_stops(h[0], quote), string_stops(h[1], quote)}
 		} else {
 			return {string_stops(b[0], quote), string_stops(b[1], quote), string_stops(b[2], quote), string_stops(b[3], quote)}
 		}
@@ -60,6 +55,17 @@ when !NO_SIMD {
 	}
 }
 
+when NO_SIMD {
+	@(private = "file", require_results)
+	is_string_stop :: #force_inline proc "contextless" (c: u8, $quote: u8) -> bool {
+		when quote == '"' {
+			return STOP[c] != 0
+		} else {
+			return c == quote || c == '\\' || c < 0x20 || c >= 0x80
+		}
+	}
+}
+
 // One past the closing quote of the string at `p`, which closes at `quote`, when it closes within 32 bytes as
 // printable ASCII (`ok == true`). Otherwise `escaped` tells whether a backslash came first, with `stop` at it, or else
 // `stop` is at the control or non-ASCII byte, or nil when no stop appeared within 32 bytes.
@@ -71,25 +77,16 @@ string_short :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8
 	when NO_SIMD {
 		for k in 1 ..= 32 {
 			c := p[k]
-			when quote == '"' {
-				if STOP[c] != 0 {
-					if c == '"' {
-						return p[k + 1:], nil, true, false
-					}
-					return nil, p[k:], false, c == '\\'
+			if is_string_stop(c, quote) {
+				if c == quote {
+					return p[k + 1:], nil, true, false
 				}
-			} else {
-				if c == quote || c == '\\' || c < 0x20 || c >= 0x80 {
-					if c == quote {
-						return p[k + 1:], nil, true, false
-					}
-					return nil, p[k:], false, c == '\\'
-				}
+				return nil, p[k:], false, c == '\\'
 			}
 		}
 		return nil, nil, false, false
 	} else when ODIN_ARCH == .amd64 && T != STATE_TIER {
-		bits := transmute(u32)simd.extract_msbs(string_stops32(kernel.load32(p[1:]), quote))
+		bits := transmute(u32)simd.extract_msbs(string_stops(kernel.load32(p[1:]), quote))
 		if bits == 0 {
 			return nil, nil, false, false
 		}
@@ -244,26 +241,14 @@ string_lean :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8,
 	when NO_SIMD {
 		for bs < end {
 			c := bs[0]
-			when quote == '"' {
-				if STOP[c] != 0 {
-					if c == '"' {
-						return bs[1:], nil, true, false
-					}
-					if c == '\\' {
-						return nil, bs, false, true
-					}
-					return nil, nil, false, false
+			if is_string_stop(c, quote) {
+				if c == quote {
+					return bs[1:], nil, true, false
 				}
-			} else {
-				if c == quote || c == '\\' || c < 0x20 || c >= 0x80 {
-					if c == quote {
-						return bs[1:], nil, true, false
-					}
-					if c == '\\' {
-						return nil, bs, false, true
-					}
-					return nil, nil, false, false
+				if c == '\\' {
+					return nil, bs, false, true
 				}
+				return nil, nil, false, false
 			}
 			bs = bs[1:]
 		}
@@ -388,7 +373,7 @@ string_escaped_scan :: #force_inline proc "contextless" ($T: kernel.Tier, bs, en
 
 when !NO_SIMD {
 	// Validates the single-block UTF-8 escaped tail from `bs` (where `end - bs >= 64`, every byte before `bs` is
-	// printable ASCII, and `string_escaped` already proved every escape before the closing quote is valid and every
+	// printable ASCII, and `string_escaped_scan` with `first_slash == true` already proved every escape before the closing quote is valid and every
 	// `\u` has 4 hex digits, so `quotes &~ escaped` finds the exact same closing quote index `k`).
 	@(private, require_results)
 	string_escaped_utf8 :: #force_inline proc "contextless" ($T: kernel.Tier, bs: [^]u8) -> (q: [^]u8, ok: bool) #no_bounds_check {

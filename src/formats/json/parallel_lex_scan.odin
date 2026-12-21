@@ -58,23 +58,12 @@ lex_block :: #force_inline proc "contextless" (run: ^Lex_Run, src: []u8, lo, bas
 					pops += 1
 				}
 				when COUNT {
-					when S == .Json {
-						if intrinsics.expect(k > lo, true) {
-							c := src[k - 1]
-							if intrinsics.expect(c > ' ', true) {
-								if (c & ~u8(0x20)) == '[' || c == ',' {
-									p.nodes -= 1
-								}
-								break
-							}
-						}
-					}
 					switch lex_follows_open(src, lo, base, k, run, comments, S) {
 					case .Open:
 						p.nodes -= 1
 					case .Chunk:
 						run.lead_close = true
-					case .Unknown, .Other:
+					case .Other:
 					}
 				}
 			case !has_seam && seam_at(src, lo, base, k, run, comments, S):
@@ -144,19 +133,6 @@ lex_on :: #force_inline proc "contextless" (run: ^Lex_Run, src: []u8, lo, hi, ba
 	}
 }
 
-@(private)
-lex_on_tier :: #force_inline proc "contextless" ($T: kernel.Tier, run: ^Lex_Run, src: []u8, lo, hi, base: int, odd: u64, $S: Spec, $COUNT: bool) {
-	when ODIN_ARCH == .amd64 {
-		when T == .V3 {
-			lex_on_v3(run, src, lo, hi, base, odd, S, COUNT)
-		} else {
-			lex_on_v2(run, src, lo, hi, base, odd, S, COUNT)
-		}
-	} else {
-		lex_on_base(run, src, lo, hi, base, odd, S, COUNT)
-	}
-}
-
 when ODIN_ARCH == .amd64 {
 	@(private = "file", enable_target_feature = kernel.FEATURES[.V2])
 	lex_on_v2 :: #force_no_inline proc "contextless" (run: ^Lex_Run, src: []u8, lo, hi, base: int, odd: u64, $S: Spec, $COUNT: bool) {
@@ -183,9 +159,7 @@ lex_on_impl :: #force_inline proc "contextless" ($T: kernel.Tier, run: ^Lex_Run,
 			in_carry := max(u64) if run.end == .Double else 0
 			when COUNT {
 				if run.end == .Out {
-					if first := kernel.skip_ws(raw_data(src)[lo:], raw_data(src)[hi:]); first < raw_data(src)[hi:] && (first[0] == ']' || first[0] == '}') {
-						run.lead_close = true
-					}
+					run.lead_close = lex_lead_close(src, lo, hi)
 				}
 			}
 			fast := Lex_Fast{
@@ -199,10 +173,7 @@ lex_on_impl :: #force_inline proc "contextless" ($T: kernel.Tier, run: ^Lex_Run,
 				for ; base < hi; base += 64 {
 					b := kernel.load_block(text, base)
 					prev_odd, prev_in := odd, in_carry
-					qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-					q := qb[0] &~ kernel.escaped(qb[1], &odd)
-					inside := kernel.prefix_xor(T, q) ~ in_carry
-					in_carry = u64(i64(inside) >> 63)
+					inside := lex_quotes(T, b, &odd, &in_carry)
 					m := lex_brackets(b, true)
 					oc := m[0] | m[2]
 					prev_oc := (oc << 1) | prev_oc_bit
@@ -212,18 +183,7 @@ lex_on_impl :: #force_inline proc "contextless" ($T: kernel.Tier, run: ^Lex_Run,
 					}
 					out := ~inside
 					if intrinsics.expect(run.seam < 0 && (m[2] & out) != 0, false) {
-						lex_fast_flush(T, src, &fast, &run.pre, SEAM_OPENS + 64)
-						lex_block(run, src, lo, base, m, out, 0, 0, .Json, true)
-						p := &run.post
-						fast = {
-							depth      = p.n - p.pops,
-							low        = -p.pops,
-							peak       = p.peak,
-							nodes      = p.nodes,
-							tail_base  = run.seam,
-							tail_mark  = max(run.seam, hi - 16384),
-							last_br_hi = min(base + 64, hi),
-						}
+						lex_fast_seam(T, src, &fast, run, lo, base, hi, m, out, true)
 						continue
 					}
 					fast.nodes += int(intrinsics.count_ones((m[0] | m[2] | m[3]) & out))
@@ -238,28 +198,14 @@ lex_on_impl :: #force_inline proc "contextless" ($T: kernel.Tier, run: ^Lex_Run,
 				for ; base < hi && run.seam < 0; base += 64 {
 					b := kernel.load_block(text, base)
 					prev_odd, prev_in := odd, in_carry
-					qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-					q := qb[0] &~ kernel.escaped(qb[1], &odd)
-					inside := kernel.prefix_xor(T, q) ~ in_carry
-					in_carry = u64(i64(inside) >> 63)
+					inside := lex_quotes(T, b, &odd, &in_carry)
 					m := lex_brackets(b, false)
 					out := ~inside
 					if (m[0] | m[1] | m[2]) & out == 0 {
 						continue
 					}
 					if intrinsics.expect((m[2] & out) != 0, false) {
-						lex_fast_flush(T, src, &fast, &run.pre, SEAM_OPENS + 64)
-						lex_block(run, src, lo, base, m, out, 0, 0, .Json, false)
-						p := &run.post
-						fast = {
-							depth      = p.n - p.pops,
-							low        = -p.pops,
-							peak       = p.peak,
-							nodes      = p.nodes,
-							tail_base  = run.seam,
-							tail_mark  = max(run.seam, hi - 16384),
-							last_br_hi = min(base + 64, hi),
-						}
+						lex_fast_seam(T, src, &fast, run, lo, base, hi, m, out, false)
 						continue
 					}
 					lex_fast_brackets(&fast, m[0] & out, m[1] & out, base, hi, prev_in, in_carry, prev_odd, odd)
@@ -267,10 +213,7 @@ lex_on_impl :: #force_inline proc "contextless" ($T: kernel.Tier, run: ^Lex_Run,
 				for ; base < hi; base += 64 {
 					b := kernel.load_block(text, base)
 					prev_odd, prev_in := odd, in_carry
-					qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-					q := qb[0] &~ kernel.escaped(qb[1], &odd)
-					inside := kernel.prefix_xor(T, q) ~ in_carry
-					in_carry = u64(i64(inside) >> 63)
+					inside := lex_quotes(T, b, &odd, &in_carry)
 					m := kernel.pack_n([2]kernel.Block{kernel.either(kernel.eq(b, '['), kernel.eq(b, '{')), kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}'))})
 					out := ~inside
 					if (m[0] | m[1]) & out != 0 {
@@ -443,7 +386,7 @@ lex_events :: proc "contextless" (run: ^Lex_Run, src: []u8, hi, base: int, b: ke
 	return
 }
 
-// A mask of the bits `lo` to `hi`, both included. `hi` may be 64.
+// A mask of the bits `lo` to `hi`, both included. `hi` may be 63 or 64.
 @(private = "file")
 lex_span :: #force_inline proc "contextless" (lo, hi: int) -> u64 {
 	return (max(u64) << uint(lo)) & ~(max(u64) << uint(hi + 1)) if hi < 63 else max(u64) << uint(lo)
@@ -466,7 +409,6 @@ lex_in_comment :: #force_inline proc "contextless" (y, base: int, run: ^Lex_Run,
 // What the last byte before a position is to a chunk's reading, past white space and comments.
 @(private)
 Lex_Before :: enum u8 {
-	Unknown, // a byte that may lie in a comment the reading has passed
 	Chunk, // the search reached the chunk's start
 	Open, // an open bracket or a comma, which a close bracket at `k` follows with no node between
 	Other,
@@ -488,7 +430,7 @@ lex_follows_open :: #force_inline proc "contextless" (src: []u8, lo, base, k: in
 				return .Open if (c & ~u8(0x20)) == '[' || c == ',' else .Other
 			}
 			if y < base - 64 {
-				return .Unknown
+				return .Other
 			}
 		}
 	}
@@ -513,36 +455,8 @@ seam_at :: #force_inline proc "contextless" (src: []u8, lo, base, k: int, run: ^
 
 // Reconstructs the `want_n` net open brackets left at the end of `src[lo:hi]` from place `from` after `pops` closes,
 // when a stretch opens more than `SEAM_OPENS` brackets without exceeding `SEAM_LEVELS`.
-@(private, cold)
-lex_stretch_opens :: proc(src: []u8, lo, hi: int, from: Lex, $S: Spec, open: ^[dynamic]u8, pops, want_n: int) -> bool {
-	when ODIN_ARCH == .amd64 {
-		if kernel.tier() == .V3 {
-			return lex_stretch_opens_v3(src, lo, hi, from, S, open, pops, want_n)
-		}
-		return lex_stretch_opens_v2(src, lo, hi, from, S, open, pops, want_n)
-	} else {
-		return lex_stretch_opens_base(src, lo, hi, from, S, open, pops, want_n)
-	}
-}
-
-when ODIN_ARCH == .amd64 {
-	@(private = "file", cold, enable_target_feature = kernel.FEATURES[.V2])
-	lex_stretch_opens_v2 :: #force_no_inline proc(src: []u8, lo, hi: int, from: Lex, $S: Spec, open: ^[dynamic]u8, pops, want_n: int) -> bool {
-		return lex_stretch_opens_impl(.V2, src, lo, hi, from, S, open, pops, want_n)
-	}
-	@(private = "file", cold, enable_target_feature = kernel.FEATURES[.V3])
-	lex_stretch_opens_v3 :: #force_no_inline proc(src: []u8, lo, hi: int, from: Lex, $S: Spec, open: ^[dynamic]u8, pops, want_n: int) -> bool {
-		return lex_stretch_opens_impl(.V3, src, lo, hi, from, S, open, pops, want_n)
-	}
-} else {
-	@(private = "file", cold, enable_target_feature = STATE_FEATURES)
-	lex_stretch_opens_base :: #force_no_inline proc(src: []u8, lo, hi: int, from: Lex, $S: Spec, open: ^[dynamic]u8, pops, want_n: int) -> bool {
-		return lex_stretch_opens_impl(STATE_TIER, src, lo, hi, from, S, open, pops, want_n)
-	}
-}
-
-@(private = "file")
-lex_stretch_opens_impl :: #force_inline proc($T: kernel.Tier, src: []u8, lo, hi: int, from: Lex, $S: Spec, open: ^[dynamic]u8, pops, want_n: int) -> bool #no_bounds_check {
+@(private, cold, enable_target_feature = STATE_FEATURES)
+lex_stretch_opens :: proc(src: []u8, lo, hi: int, from: Lex, $S: Spec, open: ^[dynamic]u8, pops, want_n: int) -> bool #no_bounds_check {
 	local: [dynamic]u8
 	local.allocator = open.allocator
 	defer delete(local)
@@ -552,7 +466,7 @@ lex_stretch_opens_impl :: #force_inline proc($T: kernel.Tier, src: []u8, lo, hi:
 	run := Lex_Run{seam = -1, end = from, read = true, at = lo, comment_end = -1, comment_from = lo}
 	odd: u64
 	for base := lo; base < hi; base += 64 {
-		m, outside, comments, _ := lex_step_block(T, &run, src, hi, base, &odd, S, false)
+		m, outside, comments, _ := lex_step_block(STATE_TIER, &run, src, hi, base, &odd, S, false)
 		run.comment_bytes = comments
 		opens, closes := m[0] & outside, m[1] & outside
 		for bits := opens | closes; bits != 0; bits &= bits - 1 {

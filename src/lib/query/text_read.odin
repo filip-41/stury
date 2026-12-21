@@ -15,6 +15,7 @@ put_text :: proc(h: ^Heap, o: ^Value, key: string, s: Maybe(string)) -> Status {
 	return object_put(h, o, text_borrowed(key), x)
 }
 
+// Caller invariant: limit <= (max(i64) - 9) / 10 so n * 10 + d cannot overflow.
 @(private)
 decimal_below :: proc "contextless" (s: string, limit: i64) -> (n: i64, ok: bool) {
 	if len(s) == 0 {
@@ -221,39 +222,58 @@ parse_logfmt :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		value: Value
 		if i < len(line) && line[i] == '"' {
 			i += 1
-			alloc := heap_allocator(h)
-			text, terr := make([dynamic]u8, 0, 16, alloc)
-			if terr != nil {
-				return NULL, fail_memory(h)
+			q_start := i
+			for i < len(line) && line[i] != '"' && line[i] != '\\' {
+				i += 1
 			}
-			defer delete(text)
-			closed := false
-			for ; i < len(line) && !closed; i += 1 {
-				b: u8
-				switch c := line[i]; c {
-				case '"':
-					closed = true
-					continue
-				case '\\':
-					i += 1
-					switch escaped := line[i] if i < len(line) else 0; escaped {
-					case '"', '\\': b = escaped
-					case 'n':       b = '\n'
-					case 'r':       b = '\r'
-					case 't':       b = '\t'
-					case:           return NULL, fault(h, v, start, "unknown escape")
-					}
-				case:
-					b = c
+			if i < len(line) && line[i] == '"' {
+				q_end := i
+				i += 1
+				if i < len(line) && !kernel.is_ws(line[i]) {
+					return NULL, fault(h, v, i, "unexpected")
 				}
-				if _, aerr := append(&text, b); aerr != nil {
+				value = text_value(h, line[q_start:q_end]) or_return
+			} else {
+				alloc := heap_allocator(h)
+				text, terr := make([dynamic]u8, 0, max(16, (i - q_start) + 16), alloc)
+				if terr != nil {
 					return NULL, fail_memory(h)
 				}
+				defer delete(text)
+				if _, aerr := append(&text, line[q_start:i]); aerr != nil {
+					return NULL, fail_memory(h)
+				}
+				closed := false
+				for ; i < len(line) && !closed; i += 1 {
+					b: u8
+					switch c := line[i]; c {
+					case '"':
+						closed = true
+						continue
+					case '\\':
+						i += 1
+						switch escaped := line[i] if i < len(line) else 0; escaped {
+						case '"', '\\': b = escaped
+						case 'n':       b = '\n'
+						case 'r':       b = '\r'
+						case 't':       b = '\t'
+						case:           return NULL, fault(h, v, start, "unknown escape")
+						}
+					case:
+						b = c
+					}
+					if _, aerr := append(&text, b); aerr != nil {
+						return NULL, fail_memory(h)
+					}
+				}
+				if !closed {
+					return NULL, fault(h, v, start, "unclosed")
+				}
+				if i < len(line) && !kernel.is_ws(line[i]) {
+					return NULL, fault(h, v, i, "unexpected")
+				}
+				value = text_lossy(h, text[:]) or_return
 			}
-			if !closed {
-				return NULL, fault(h, v, start, "unclosed")
-			}
-			value = text_lossy(h, text[:]) or_return
 		} else {
 			from := i
 			for i < len(line) && !kernel.is_ws(line[i]) {
@@ -279,8 +299,24 @@ pointer_tokens :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	if !is_text(v) {
 		return NULL, fail(h, .Parse, .Pointer, v)
 	}
+	s := text_of(v)
+	if len(s) > 0 {
+		if s[0] != '/' {
+			return NULL, fail(h, .Parse, .Pointer, v)
+		}
+		limit := depth_limit(h)
+		slashes := 0
+		for c in transmute([]u8)s {
+			if c == '/' {
+				slashes += 1
+				if slashes > limit {
+					return NULL, fail(h, .Depth, .Pointer)
+				}
+			}
+		}
+	}
 	alloc := heap_allocator(h)
-	parts, perr := spell.pointer_split(text_of(v), alloc)
+	parts, perr := spell.pointer_split(s, alloc)
 	switch perr {
 	case .None:
 		if len(parts.tokens) > depth_limit(h) {

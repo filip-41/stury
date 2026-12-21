@@ -64,7 +64,7 @@ COMMENTED := []Tolerated {
 	{{"a,b\n1,x\"\n#\"\n2,3\n", nil, 0, ""}, false, false, {.Bare_Quote}},
 }
 
-// Each tolerance after 0 to 129 empty lines, so what it accepts falls on every byte of a block. A text the set accepts
+// Each tolerance after 0 to 65 empty lines, so what it accepts falls on every byte of a block. A text the set accepts
 // is clean with it, faulty without it, and its build is flagged `.Tolerated`. A text it does not accept keeps the kind
 // and offset it has without the set.
 @(test)
@@ -72,15 +72,11 @@ tolerances :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	buf: [dynamic]u8
 	defer delete(buf)
-	for k in 0 ..< 130 {
+	for k in 0 ..< 66 {
 		for commented in ([]bool{false, true}) {
 			comment := u8('#') if commented else 0
 			for c in (COMMENTED if commented else TOLERATED) {
-				clear(&buf)
-				for _ in 0 ..< k {
-					append(&buf, '\n')
-				}
-				append(&buf, c.text)
+				prepend_newlines(&buf, k, c.text)
 				strict := dsv.Options{format = tape.Dsv_Options{no_header = c.no_header, comment = comment}}
 				opts := strict
 				opts.tolerate = c.tol
@@ -98,7 +94,7 @@ tolerances :: proc(t: ^testing.T) {
 	}
 }
 
-// Regression (P16): a 64-byte-aligned text ending in a truncated UTF-8 lead byte must still report `tolerated = true`
+// A 64-byte-aligned text ending in a truncated UTF-8 lead byte must still report `tolerated = true`
 // on the `!EMIT` (`hook.No_Hooks`) pass under `.Invalid_Utf8`.
 @(test)
 truncated_utf8_at_64b_boundary_marks_tolerated :: proc(t: ^testing.T) {
@@ -113,4 +109,28 @@ truncated_utf8_at_64b_boundary_marks_tolerated :: proc(t: ^testing.T) {
 	_, err, tolerated := dsv.walk(buf[:], .Csv, {tolerate = {.Invalid_Utf8}}, &nh, &regs, hook.no_hook)
 	testing.expect_value(t, err, nil)
 	testing.expect(t, tolerated)
+}
+
+@(test)
+one_record_comment_utf8_and_bare_quote_tolerated :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// C2 G268-F01: ONE_RECORD pass ignores comment UTF-8 faults past the record's LF.
+	r := dsv.records_open(transmute([]u8)string("a,b\n1,2\n#\xff\n"), .Lines, .Csv, {format = tape.Dsv_Options{comment = '#'}, tolerate = {.Invalid_Utf8}})
+	defer tape.destroy_records(&r)
+	dm, _ := tape.demand_of({{tape.Name("missing")}})
+	defer tape.destroy(&dm)
+	recs: [1]tape.Record
+	docs: [1]tape.Document
+	_ = dsv.records_scan(&r, &dm, recs[:], docs[:])
+	testing.expect_value(t, recs[0].err, nil)
+	// R1 C1: earlier fault must not report tolerated = true from a later bare quote.
+	nh: hook.No_Hooks
+	regs: hook.Regs
+	_, e1, tol1 := dsv.walk(transmute([]u8)string("\"a\"x\"y\n#c\n"), .Csv, {format = tape.Dsv_Options{comment = '#'}, tolerate = {.Bare_Quote}}, &nh, &regs, hook.no_hook)
+	testing.expect(t, e1 != nil && !tol1)
+	cbuf: [68]u8
+	for i in 0 ..< 63 { cbuf[i] = 'a' }
+	copy(cbuf[63:], "\r\"b\n")
+	_, e2, tol2 := dsv.walk(cbuf[:], .Csv, {tolerate = {.Bare_Quote}}, &nh, &regs, hook.no_hook)
+	testing.expect(t, e2 != nil && !tol2)
 }

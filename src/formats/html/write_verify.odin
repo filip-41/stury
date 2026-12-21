@@ -76,16 +76,7 @@ stream_verify_html_tree :: proc(
 	if int(orig_root) + int(count) > len(orig_doc.nodes) { return false, nil }
 
 	fa := orig_doc.facts
-	facts_cur, facts_end := len(fa), len(fa)
-	if len(fa) > 0 {
-		end_a := orig_root + count
-		if orig_root == 0 && int(count) == len(orig_doc.nodes) {
-			facts_cur, facts_end = 0, len(fa)
-		} else if fa[0].node < end_a && fa[len(fa) - 1].node >= orig_root {
-			facts_cur = tape.facts_from(fa, orig_root)
-			facts_end = tape.facts_from(fa, end_a)
-		}
-	}
+	facts_cur, facts_end := facts_range(orig_doc, orig_root, count)
 
 	inline_stack: [VERIFY_INLINE]Verify_Frame = ---
 	kept: Kept
@@ -120,10 +111,11 @@ stream_verify_html_tree :: proc(
 	}
 
 	tree_spec := Tree_Spec.Fragment if spec == .Fragment else .Document
+	fopts := Fragment_Options{scripting = doc_scripting(orig_doc)}
 	regs := hook.Regs{a = 0, b = u64(facts_cur), c = 0}
 	merged := false
 	res, terr := stream_tree_walk(
-		text, tree_spec, build_opts, {}, 0,
+		text, tree_spec, build_opts, fopts, 0,
 		&vh, &regs, tape.read_steps(build_opts), &kept, nil, false, false,
 		verify_hook_on, allocator, &merged,
 	)
@@ -138,30 +130,28 @@ stream_verify_html_tree :: proc(
 	return true, nil
 }
 
+// Fact index bounds `[cur, end)` for subtree `[root, root + count)`.
+@(private)
+facts_range :: proc "contextless" (doc: ^tape.Document, root, count: tape.Node_Index) -> (cur, end: int) {
+	fa := doc.facts
+	if len(fa) == 0 { return 0, 0 }
+	end_a := root + count
+	if root == 0 && int(count) == len(doc.nodes) { return 0, len(fa) }
+	if fa[0].node < end_a && fa[len(fa) - 1].node >= root {
+		return tape.facts_from(fa, root), tape.facts_from(fa, end_a)
+	}
+	return len(fa), len(fa)
+}
+
 // Inline short-slice byte equality avoiding `memcmp` call overhead for tag names, attributes, and short text.
 @(private)
 bytes_eq_fast :: #force_inline proc "contextless" (a, b: [^]u8, n: u32) -> bool #no_bounds_check {
-	if n <= 16 {
-		if n >= 8 {
-			return intrinsics.unaligned_load((^u64)(a)) == intrinsics.unaligned_load((^u64)(b)) &&
-				intrinsics.unaligned_load((^u64)(a[n - 8:])) == intrinsics.unaligned_load((^u64)(b[n - 8:]))
-		}
-		if n >= 4 {
-			return intrinsics.unaligned_load((^u32)(a)) == intrinsics.unaligned_load((^u32)(b)) &&
-				intrinsics.unaligned_load((^u32)(a[n - 4:])) == intrinsics.unaligned_load((^u32)(b[n - 4:]))
-		}
-		if n >= 2 {
-			return intrinsics.unaligned_load((^u16)(a)) == intrinsics.unaligned_load((^u16)(b)) &&
-				a[n - 1] == b[n - 1]
-		}
-		return n == 0 || a[0] == b[0]
-	}
-	return string(a[:n]) == string(b[:n])
+	return tape.raw_key_eq_short(a, b, int(n)) if n <= 16 else string(a[:n]) == string(b[:n])
 }
 
 @(private = "file")
 verify_kinds_match :: #force_inline proc "contextless" (ka, kb: tape.Kind) -> bool {
-	return ka == kb || (ka <= .Plain && ka != .Null && kb <= .Plain && kb != .Null)
+	return kinds_match(ka, kb, true)
 }
 
 @(private = "file")

@@ -1,6 +1,5 @@
 package json
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import "core:unicode/utf8"
@@ -16,15 +15,15 @@ import "stury:lib/ops/write"
 
 Write_Options :: write.Options
 Write_Error :: write.Error
-Record_Framing :: write.Record_Framing
-Refused :: write.Refused
 
 // Writes value `opts.node` of `doc`, a document of any format, as a text of `spec`, in a buffer from `allocator` that
 // the caller owns. Returns the kinds of the facts `doc` holds that the text does not: every fact for `.Json`, and the
 // facts other than comments, and comments with no place, for `.Jsonc` and `.Json5`. A value JSON cannot spell is
-// `Refused` with its node, and no text: a non-finite number, a key that is a container, a number with no decimal text,
-// a container a path read kept part of. A byte string is a string of its payload's base64, and a number of a binary
-// format is written by its value in decimal, exactly.
+// `Refused` with its node, and no text: a non-finite number (unless `opts.non_finite` maps `NaN` -> `null` and
+// `±Inf` -> `±DBL_MAX` when `!opts.jcs`), a key that is a container, a number with no decimal text, a container a path
+// read kept part of. `opts.jcs` emits strict RFC 8785 JSON and refuses `opts.non_finite`. `opts.framing` wraps `.Lines`
+// or `.Seq`. A byte string is a string of its payload's base64, and a number of a binary format is written by its value
+// in decimal, exactly.
 write :: proc(doc: ^tape.Document, spec := Spec.Json, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	return write.to_buffer(doc, u8(spec), opts, allocator, write_out)
 }
@@ -35,8 +34,9 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Json, opts :
 	return write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
 }
 
-// Writes every top-level element of an array document into `sink` as `.Lines` / `.Seq` records,
-// reusing a single `write.SINK_BYTES` buffer across all elements instead of reallocating per row.
+// Writes every element of array `opts.node` into `sink` as `.Lines` / `.Seq` records, reusing one buffer.
+// Non-array targets fall back to `write_to` with the same normalized `row_opts`. Refuses `.Cut`/`CONTAINER_PARTIAL`,
+// groups repeated sibling keys under `.Group`, and reports facts on the array container node in `dropped`.
 write_array_records_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Json, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
 	if sink.procedure == nil {
 		return {}, tape.Bad_Option{"sink"}
@@ -55,36 +55,48 @@ write_array_records_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spe
 	if cerr := check_write_opts(row_opts); cerr != nil {
 		return {}, cerr
 	}
-	if len(doc.nodes) == 0 || doc.nodes[0].kind != .Array {
-		return write_to(sink, doc, spec, opts, allocator)
+	if rerr := write.tree_check_root(doc, opts.node); rerr != nil {
+		return {}, rerr
 	}
-	out: write.Out
-	if serr := write.out_start(&out, allocator, sink, 0); serr != nil {
-		return {}, serr
+	if doc.nodes[opts.node].kind != .Array {
+		return write_to(sink, doc, spec, row_opts, allocator)
+	}
+	if doc.nodes[opts.node].spelling & tape.CONTAINER_PARTIAL != 0 {
+		return {}, write.Refused{opts.node, .Partial}
+	}
+	return write.to_sink(sink, doc, u8(spec), row_opts, allocator, write_records_out)
+}
+
+@(private = "file")
+write_records_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (dropped: tape.Facts, err: write.Error) {
+	target := opts.node
+	for k := tape.facts_from(doc.facts, target); k < len(doc.facts) && doc.facts[k].node == target; k += 1 {
+		dropped += {doc.facts[k].kind}
 	}
 	r := tape.Reader{doc = doc}
-	it, _, it_err := tape.children(r, tape.ROOT, allocator)
+	it, _, it_err := tape.children(r, target, allocator)
 	if it_err != nil {
-		write.out_drop(&out)
 		return {}, it_err
 	}
 	defer tape.destroy_children(&it)
+	row_opts := opts
 	for {
 		_, elem, p := tape.next_child(r, &it, .All)
 		if p != .Found {
 			break
 		}
 		row_opts.node = elem
-		dr, werr := write_out(&out, doc, u8(spec), row_opts, allocator)
+		if row_opts.framing == .Seq {
+			write.put_byte(out, RECORD_SEPARATOR)
+		}
+		dr, werr := write_spec(out, doc, Spec(spec), row_opts, allocator)
 		if werr != nil {
-			write.out_drop(&out)
-			return dropped, werr
+			return {}, werr
+		}
+		if row_opts.framing != .None {
+			write.put_byte(out, '\n')
 		}
 		dropped += dr
-	}
-	_, ferr := write.out_finish(&out)
-	if ferr != nil {
-		return {}, ferr
 	}
 	return dropped, nil
 }
@@ -147,17 +159,17 @@ Layout :: struct {
 
 // `write_rows` for the text the document holds: its own quotes when it is JSON5, the ASCII bytes when `ascii`.
 @(private = "file")
-write_rows_of_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $WIDTH: int, facts: bool, $T: Spec) {
+write_rows_of_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $WIDTH: int, $T: Spec) {
 	when T == .Json5 {
 		if l.json5 {
-			write_rows(out, w, l, PRETTY, WIDTH, .Json5, facts, T)
+			write_rows(out, w, l, PRETTY, WIDTH, .Json5)
 			return
 		}
 	}
 	if l.ascii {
-		write_rows(out, w, l, PRETTY, WIDTH, .Ascii, facts, T)
+		write_rows(out, w, l, PRETTY, WIDTH, .Ascii)
 	} else {
-		write_rows(out, w, l, PRETTY, WIDTH, .Json, facts, T)
+		write_rows(out, w, l, PRETTY, WIDTH, .Json)
 	}
 }
 
@@ -188,20 +200,20 @@ write_walked :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: 
 	}
 	whole := .Held not_in doc.flags && !opts.jcs
 	l.jcs = opts.jcs
-	l.non_finite = opts.non_finite && !opts.jcs
+	l.non_finite = opts.non_finite
 	l.ascii = opts.ascii
 	l.copy_text = whole && (doc.format == &FORMATS[.Json] || doc.format == &FORMATS[.Jsonc])
 	l.json5 = whole && doc.format == &FORMATS[.Json5]
 	l.numbers = !opts.jcs && doc.format != nil && .Json_Numbers in doc.format.caps
 	facts, tables := write.tree_facts(&w), write.tree_tables(&w)
-	if !tables && (l.copy_text || l.json5 && T == .Json5 && !l.ascii) && !opts.sort_keys && .Tolerated not_in doc.flags {
+	if !facts && !tables && (l.copy_text || l.json5 && T == .Json5 && !l.ascii) && !opts.sort_keys && .Tolerated not_in doc.flags {
 		switch {
 		case write.compact(opts):
-			write_rows_of_text(out, &w, &l, false, 0, facts, T)
+			write_rows_of_text(out, &w, &l, false, 0, T)
 		case l.width == 2:
-			write_rows_of_text(out, &w, &l, true, 2, facts, T)
+			write_rows_of_text(out, &w, &l, true, 2, T)
 		case:
-			write_rows_of_text(out, &w, &l, true, 0, facts, T)
+			write_rows_of_text(out, &w, &l, true, 0, T)
 		}
 	} else if write.compact(opts) {
 		write_tree_for(out, &w, &l, T, facts, tables, false)
@@ -344,14 +356,6 @@ line_indent :: #force_inline proc(out: ^write.Out, l: ^Layout, depth: int) #no_b
 	write.line_indent(out, l.width, l.fill, depth)
 }
 
-// The word of each literal's bytes, which `false`'s five take eight bytes of.
-@(private = "file")
-NULL_TEXT :: u32le('n') | u32le('u') << 8 | u32le('l') << 16 | u32le('l') << 24
-@(private = "file")
-TRUE_TEXT :: u32le('t') | u32le('r') << 8 | u32le('u') << 16 | u32le('e') << 24
-@(private = "file")
-FALSE_TEXT :: u64le('f') | u64le('a') << 8 | u64le('l') << 16 | u64le('s') << 24 | u64le('e') << 32
-
 // Writes scalar node `at`, false with `w.err` set for one JSON cannot spell.
 @(private)
 put_scalar :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: tape.Node_Index, $T: Spec) -> bool #no_bounds_check {
@@ -362,21 +366,21 @@ put_scalar :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at
 		if p == nil {
 			return false
 		}
-		intrinsics.unaligned_store((^u32le)(p), NULL_TEXT)
+		_ = write.fast_put_null(p)
 		out.cursor += 4
 	case .True:
-		p := write.room(out, 4)
+		p := write.room(out, 8)
 		if p == nil {
 			return false
 		}
-		intrinsics.unaligned_store((^u32le)(p), TRUE_TEXT)
+		_ = write.fast_put_bool(p, true)
 		out.cursor += 4
 	case .False:
 		p := write.room(out, 8)
 		if p == nil {
 			return false
 		}
-		intrinsics.unaligned_store((^u64le)(p), FALSE_TEXT)
+		_ = write.fast_put_bool(p, false)
 		out.cursor += 5
 	case .Number:
 		if l.jcs {
@@ -421,7 +425,7 @@ put_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: 
 		}
 		if l.json5 {
 			// The quote bytes on each side of the string, none for a key written bare.
-			head, _ := quotes(src, t)
+			head, _ := tape.bounds_string_quoted(src, t)
 			when T == .Json5 {
 				span := src[t.lo - u64(head):][:t.n + 2 * u32(head)]
 				// A bare key's `\u` escapes cannot spell a pair past the BMP, so under `ascii` it is quoted.
@@ -493,34 +497,29 @@ put_string_of :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout,
 	return true
 }
 
-// Writes the text of scalar node `at` as a JSON string, false with `w.err` set when it cannot be read.
+// Writes the text of scalar node `at` or table cell key as a JSON string, false with `w.err` set when refused.
 @(private = "file")
-put_text_of :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: tape.Node_Index) -> bool #no_bounds_check {
-	t := w.nodes[at]
-	if l.jcs && (t.kind == .String || t.kind == .Plain) && t.spelling & tape.SPELLING_LAX != 0 {
+put_token_text :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: tape.Node_Index, kind: tape.Kind, spelling: u16, s: string, ok: bool) -> bool {
+	if l.jcs && (kind == .String || kind == .Plain) && spelling & tape.SPELLING_LAX != 0 {
 		w.err = write.Refused{at, .No_Spelling}
 		return false
 	}
+	return ok && put_string_of(out, w, l, at, s)
+}
+
+@(private = "file")
+put_text_of :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: tape.Node_Index) -> bool #no_bounds_check {
+	t := w.nodes[at]
 	s, ok := write.text_of(w, at)
-	if ok {
-		return put_string_of(out, w, l, at, s)
-	}
-	return false
+	return put_token_text(out, w, l, at, t.kind, t.spelling, s, ok)
 }
 
 // Writes the key of a table's row's cell, which has no node, as a JSON string of its text.
 @(private = "file")
 put_cell_key :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout) -> bool {
 	node := w.frames[w.depth - 1].node if w.depth > 0 else tape.ROOT
-	if l.jcs && (w.cell.kind == .String || w.cell.kind == .Plain) && w.cell.spelling & tape.SPELLING_LAX != 0 {
-		w.err = write.Refused{node, .No_Spelling}
-		return false
-	}
 	s, ok := write.text_of_token(w, w.cell)
-	if ok {
-		return put_string_of(out, w, l, node, s)
-	}
-	return false
+	return put_token_text(out, w, l, node, w.cell.kind, w.cell.spelling, s, ok)
 }
 
 // Writes the colon after a key, with a space after it under `PRETTY`.
@@ -601,17 +600,22 @@ put_decoded :: #force_inline proc "contextless" (p: [^]u8, d: []u8, ascii: bool)
 	case len(d) == 0:
 		return 0
 	case len(d) == 1:
-		if needs_escape(d[0], true) {
-			return escape_into(p, d[0])
-		}
-		p[0] = d[0]
-		return 1
+		return escape_into(p, d[0])
 	case ascii:
 		r, _ := utf8.decode_rune(d)
 		return rune_units(p, r)
 	}
 	p[0], p[1] = d[0], d[1]
 	return 2
+}
+
+@(private = "file")
+put_non_finite :: #force_inline proc(out: ^write.Out, is_nan, neg: bool, $T: Spec) {
+	when T == .Json5 {
+		write.put(out, transmute([]u8)string("NaN" if is_nan else "-Infinity" if neg else "Infinity"))
+	} else {
+		write.put(out, transmute([]u8)string("null" if is_nan else "-1.7976931348623157e+308" if neg else "1.7976931348623157e+308"))
+	}
 }
 
 // Writes a number whose text is not JSON's: a JSON5 number, or one a JSON read took under `.Non_Finite`, in JSON's
@@ -626,13 +630,8 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 			return true
 		} else {
 			if non_finite {
-				if kind == .Nan {
-					write.put(out, transmute([]u8)string("null"))
-				} else {
-					raw := tape.span_bytes(w.doc, t.lo, t.n)
-					neg := len(raw) > 0 && raw[0] == '-'
-					write.put(out, transmute([]u8)string("-1.7976931348623157e+308" if neg else "1.7976931348623157e+308"))
-				}
+				raw := tape.span_bytes(w.doc, t.lo, t.n)
+				put_non_finite(out, kind == .Nan, len(raw) > 0 && raw[0] == '-', T)
 				return true
 			}
 		}
@@ -642,36 +641,11 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 			write.put(out, transmute([]u8)s)
 			return true
 		}
-		if nv, nok := tape.node_number(w.doc, at); nok && nv.kind == .Float {
+		if nv, nok := tape.node_number(w.doc, at); nok && nv.kind == .Float && (T == .Json5 || non_finite) {
 			f := transmute(f64)nv.bits
-			when T == .Json5 {
-				if f != f {
-					write.put(out, transmute([]u8)string("NaN"))
-					return true
-				}
-				if f > 0 && f * 2 == f {
-					write.put(out, transmute([]u8)string("Infinity"))
-					return true
-				}
-				if f < 0 && f * 2 == f {
-					write.put(out, transmute([]u8)string("-Infinity"))
-					return true
-				}
-			} else {
-				if non_finite {
-					if f != f {
-						write.put(out, transmute([]u8)string("null"))
-						return true
-					}
-					if f > 0 && f * 2 == f {
-						write.put(out, transmute([]u8)string("1.7976931348623157e+308"))
-						return true
-					}
-					if f < 0 && f * 2 == f {
-						write.put(out, transmute([]u8)string("-1.7976931348623157e+308"))
-						return true
-					}
-				}
+			if f != f || f * 2 == f && f != 0 {
+				put_non_finite(out, f != f, f < 0, T)
+				return true
 			}
 		}
 	}
@@ -686,36 +660,14 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 put_number_jcs :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape.Node) -> bool {
 	doc := w.doc
 	buf: [write.NUMBER_ROOM]u8
-	f: f64
 	if num, nok := tape.node_number(doc, at); nok {
-		switch num.kind {
-		case .Int:
-			iv := i64(num.bits)
-			if iv >= -(1 << 53) && iv <= (1 << 53) {
-				if p := write.room(out, 24); p != nil {
-					out.cursor += spell.put_i64(p, iv)
-					return true
-				}
-				return false
-			}
-			f = f64(iv)
-		case .Uint:
-			if num.bits <= (1 << 53) {
-				if p := write.room(out, 24); p != nil {
-					out.cursor += spell.put_u64(p, num.bits)
-					return true
-				}
-				return false
-			}
-			f = f64(num.bits)
-		case .Float:
-			f = transmute(f64)num.bits
-		case .Wide:
+		raw: []u8
+		if num.kind == .Wide {
 			if doc.format != nil && .Binary in doc.format.caps && t.spelling & tape.BINARY_NUM_TEXT == 0 {
 				w.err = write.Refused{at, .No_Spelling}
 				return false
 			}
-			raw := tape.span_bytes(doc, t.lo, t.n)
+			raw = tape.span_bytes(doc, t.lo, t.n)
 			if !tape.is_json_number(raw) {
 				dbuf: [write.NUMBER_ROOM]u8
 				s, ok := write.number_text(w, at, &dbuf)
@@ -727,9 +679,8 @@ put_number_jcs :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tap
 				}
 				raw = transmute([]u8)s
 			}
-			f = spell.wide_double(raw)
 		}
-		if s, ok := spell.format_f64_jcs(f, buf[:]); ok {
+		if s, ok := format_number_jcs(num, raw, &buf); ok {
 			write.put(out, transmute([]u8)s)
 			return true
 		}

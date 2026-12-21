@@ -34,7 +34,7 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 	if spec > max(Spec) {
 		return tape.Bad_Option{"spec"}
 	}
-	return unmarshal_as(src, target, T, true, read, opts, allocator) if opts.budget.steps != 0 else unmarshal_as(src, target, T, false, read, opts, allocator)
+	return unmarshal_as(src, target, T, true, read, opts, allocator) if tape.read_lax(opts) else unmarshal_as(src, target, T, false, read, opts, allocator)
 }
 
 @(private = "file")
@@ -67,15 +67,8 @@ marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Hcl, opts := Write_
 @(private = "file")
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
 	write_check(u8(spec), opts, allow_node = false) or_return
-	w: write.Tape_Writer
-	write.tape_writer_start(&w, u8(spec), opts, sink, allocator, write_out) or_return
-	take :: proc(tw: ^write.Tape_Writer, kind: write.Token_Kind, text := "") -> Write_Error {
-		return write.token_tape_take(&tw.tokens, kind, text)
+	emit :: proc(w: ^write.Tape_Writer, v: rawptr, Ti: typeid, p: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+		return typed.marshal(v, Ti, TAG, p, w, write.tape_writer_take, a)
 	}
-	werr, terr := typed.marshal(value, T, TAG, plan, &w, take, allocator)
-	if werr != nil || terr != nil {
-		write.tape_writer_drop(&w)
-		return nil, werr if werr != nil else write.typed_error(terr)
-	}
-	return write.tape_writer_end(&w)
+	return write.marshal_via_tape_writer(u8(spec), opts, sink, allocator, write_out, value, T, plan, emit)
 }

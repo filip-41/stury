@@ -47,7 +47,7 @@ MP_FAST_KEY_MAX :: 248
 #assert(2 + MP_FAST_KEY_MAX <= int(max(u8)))
 #assert((2 + MP_FAST_KEY_MAX) + (2 + MP_INLINE_STR_MAX) <= MP_SLOP)
 #assert(2 * (2 + MP_INLINE_STR_MAX) <= MP_SLOP)
-#assert((2 + 252) + (2 + MP_INLINE_STR_MAX) <= MP_SLOP)
+#assert((2 + 252) + (2 + MP_INLINE_STR_MAX) <= MP_SLOP) // `model.clean_wire_key` max is 252 B.
 
 // Pre-encodes a valid UTF-8 struct member key (`<= MP_FAST_KEY_MAX` B) as MessagePack `fixstr`/`str 8` + bytes.
 @(private)
@@ -117,10 +117,6 @@ marshal_mode :: #force_no_inline proc(
 	put_sort_key :: #force_inline proc(fm: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^typed.Text_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		return put_member_key(fm, {}, buf, p, limit, aux, depth, typed.text_sort_key_str(k), 0)
 	}
-	noop_prep :: #force_inline proc(_: ^write.Fast_Out, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
-		return {}, nil, nil
-	}
-	noop_unprep :: #force_inline proc(_: ^write.Fast_Out) {}
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fm,
@@ -130,7 +126,7 @@ marshal_mode :: #force_no_inline proc(
 		mp_put_string_inline, mp_put_string_sync,
 		mp_open_container, write.fast_noop_close, write.fast_noop_sep, write.fast_noop_sep, typed.marshal_noop_after,
 		put_fast_key, put_member_key,
-		noop_prep, noop_unprep, typed.marshal_noop_order,
+		typed.marshal_noop_prep, typed.marshal_noop_unprep, typed.marshal_noop_order,
 		typed.make_text_sort_key, typed.text_sort_key_less, put_sort_key,
 		allocator,
 		keys = msgpack_key,
@@ -187,8 +183,7 @@ mp_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scala
 			sec -= 1
 			rem += 1_000_000_000
 		}
-		total, _ := encode_timestamp(p, sec, u32(rem))
-		return p[total:], true
+		return p[encode_timestamp(p, sec, u32(rem)):], true
 	case .Key_Int:
 		n := spell.put_i64(p[1:], i64(s.raw))
 		p[0] = 0xa0 | u8(n)
@@ -202,7 +197,7 @@ mp_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scala
 }
 
 // Requires >= 5 writable bytes at `p`.
-@(private = "file")
+@(private)
 mp_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
 	_ = empty
 	return p[encode_container_head(p, is_obj, u32(count)):], 0
@@ -213,10 +208,6 @@ mp_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, c
 @(private, require_results)
 mp_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
 	n := len(s)
-	if n == 0 {
-		p[0] = 0xa0
-		return 1
-	}
 	if n > MP_INLINE_STR_MAX {
 		return 0
 	}

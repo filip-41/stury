@@ -67,6 +67,10 @@ test_html_check_fragment_and_dups_refuse :: proc(t: ^testing.T) {
 	tr_drop := html.check_fragment(transmute([]u8)string(`<td>Hello</td>`), &plan_tr)
 	defer check.result_destroy(&tr_drop)
 	testing.expect_value(t, tr_drop.valid, false)
+
+	tr_dup := html.check_fragment(transmute([]u8)string(`<td>a</td><td>b</td>`), &plan_tr, {context_name = "tr"}, {dups = .Refuse})
+	defer check.result_destroy(&tr_dup)
+	testing.expect(t, !tr_dup.valid && tr_dup.err.kind == .Duplicate_Key && tr_dup.err.keyword == "duplicateKey")
 }
 
 @(test)

@@ -130,20 +130,11 @@ fd_identity :: proc(f: ^os.File) -> File_Identity {
 
 @(private, optimization_mode = "favor_size")
 path_identity :: proc(path: string, alloc: runtime.Allocator) -> File_Identity {
-	if path == "" || strings.index_byte(path, 0) >= 0 { return {} }
 	buf: [4096]u8 = ---
-	if len(path) < len(buf) {
-		copy(buf[:], path)
-		buf[len(path)] = 0
-		if st, ok := unix_stat_info(cstring(&buf[0])); ok {
-			return {dev = st.dev, ino = st.ino, valid = true}
-		}
-		return {}
-	}
-	cpath, cerr := strings.clone_to_cstring(path, alloc)
-	if cerr != nil { return {} }
-	defer delete(cpath, alloc)
-	if st, ok := unix_stat_info(cpath); ok {
+	cpath, owned, ok := path_cstring_stack(path, buf[:], alloc)
+	if !ok { return {} }
+	defer if owned { delete(cpath, alloc) }
+	if st, sok := unix_stat_info(cpath); sok {
 		return {dev = st.dev, ino = st.ino, valid = true}
 	}
 	return {}

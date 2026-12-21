@@ -2,6 +2,7 @@ package toml_tests
 
 import "base:runtime"
 import "core:fmt"
+import "core:io"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -33,6 +34,8 @@ json_objects_write_as_toml_that_reads_back :: proc(t: ^testing.T) {
 		doc, err := json.build(transmute([]u8)src)
 		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%s: %v", src, err)
+		want, _, _ := json.write(&doc, .Json, {sort_keys = true})
+		defer delete(want)
 		for spec in toml.Spec {
 			text, _, werr := toml.write(&doc, spec)
 			defer delete(text)
@@ -47,8 +50,6 @@ json_objects_write_as_toml_that_reads_back :: proc(t: ^testing.T) {
 			// Back through JSON, the values are the document's.
 			as_json, _, jerr := json.write(&back, .Json, {sort_keys = true})
 			defer delete(as_json)
-			want, _, _ := json.write(&doc, .Json, {sort_keys = true})
-			defer delete(want)
 			testing.expectf(t, jerr == nil && string(as_json) == string(want), "%d: %s\nwant %s", k, as_json, want)
 		}
 	}
@@ -189,8 +190,6 @@ values_with_no_toml_spelling_are_refused :: proc(t: ^testing.T) {
 	defer tape.destroy(&doc)
 	_, _, err := toml.write(&doc, .Toml_1_0, {framing = .Lines})
 	testing.expect(t, err != nil)
-	_ = tape.ROOT
-	_ = testkit.deadline
 }
 
 @(test)
@@ -384,6 +383,8 @@ ascii_option_escapes_non_ascii_strings_and_keys :: proc(t: ^testing.T) {
 	jdoc, jerr := json.build(transmute([]u8)string(`{"b":"xé","a":1,"emoji":"🚀","café":"ok"}`))
 	defer tape.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
+	j_want, _, _ := json.write(&jdoc, .Json, {sort_keys = true})
+	defer delete(j_want)
 	for spec in toml.Spec {
 		text, dropped, werr := toml.write(&jdoc, spec, {sort_keys = true, ascii = true})
 		defer delete(text)
@@ -398,8 +399,6 @@ ascii_option_escapes_non_ascii_strings_and_keys :: proc(t: ^testing.T) {
 		testing.expect_value(t, berr, nil)
 		j_back, _, _ := json.write(&back, .Json, {sort_keys = true})
 		defer delete(j_back)
-		j_want, _, _ := json.write(&jdoc, .Json, {sort_keys = true})
-		defer delete(j_want)
 		testing.expect_value(t, string(j_back), string(j_want))
 	}
 
@@ -512,27 +511,6 @@ yaml_and_cbor_to_toml_inf_nan_styles_and_datetimes :: proc(t: ^testing.T) {
 }
 
 @(test)
-msgpack_timestamp_writes_valid_toml_datetime :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	// Map `{"t": timestamp32(1704067200)}` -> `2024-01-01T00:00:00Z`.
-	mp := []u8{0x81, 0xa1, 't', 0xd6, 0xff, 0x65, 0x92, 0x00, 0x80}
-	doc, berr := msgpack.build(mp)
-	defer tape.destroy(&doc)
-	testing.expect_value(t, berr, nil)
-
-	out, _, werr := toml.write(&doc)
-	defer delete(out)
-	testing.expectf(t, werr == nil && string(out) == "t = 2024-01-01T00:00:00Z\n", "msgpack timestamp -> toml: err=%v out=%q", werr, out)
-
-	chk, chk_err := toml.build(out)
-	defer tape.destroy(&chk)
-	testing.expect_value(t, chk_err, nil)
-	tn, tp := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "t")
-	testing.expect_value(t, tp, tape.Presence.Found)
-	testing.expect_value(t, tape.date_kind(&chk, tn), tape.Date_Kind.Datetime)
-}
-
-@(test)
 cbor_tag1_and_msgpack_ext_timestamp_to_toml :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
@@ -586,7 +564,12 @@ cbor_tag1_and_msgpack_ext_timestamp_to_toml :: proc(t: ^testing.T) {
 		defer delete(out)
 		want := "t32 = 2023-11-14T22:13:20Z\nt64 = 2023-11-14T22:13:20.123456Z\nt96 = 1969-12-31T00:00:00.5Z\n"
 		testing.expectf(t, werr == nil && drop == {} && string(out) == want, "msgpack ts->toml: err=%v drop=%v out=%q", werr, drop, string(out))
-		testing.expect_value(t, toml.validate(out), nil)
+		chk, chk_err := toml.build(out)
+		defer tape.destroy(&chk)
+		testing.expect_value(t, chk_err, nil)
+		tn, tp := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "t32")
+		testing.expect_value(t, tp, tape.Presence.Found)
+		testing.expect_value(t, tape.date_kind(&chk, tn), tape.Date_Kind.Datetime)
 	}
 
 	// 4. MsgPack doc with BOTH `ext -1` timestamp and custom `ext 42` still reports `.Tag_Number` for `ext 42`.
@@ -665,7 +648,7 @@ token_tape_extended_nonfinite_refused_by_json_accepted_by_toml :: proc(t: ^testi
 	// Strict JSON MUST refuse non-finite numbers from `TOKEN_FORMAT_EXTENDED` (never emit raw `NaN`).
 	jout, _, jerr := json.write(&doc, .Json)
 	defer delete(jout)
-	jref, is_jref := jerr.(json.Refused)
+	jref, is_jref := jerr.(write.Refused)
 	testing.expectf(t, is_jref && jref.why == .No_Spelling, "expected JSON refusal for Token_Tape NaN, got err=%v out=%q", jerr, jout)
 
 	// TOML succeeds and emits native `nan`, `inf`, `-inf`.
@@ -673,6 +656,51 @@ token_tape_extended_nonfinite_refused_by_json_accepted_by_toml :: proc(t: ^testi
 	defer delete(tout)
 	testing.expectf(t, terr == nil && string(tout) == "a = nan\nb = inf\nc = -inf\n", "toml.write: err=%v out=%q", terr, tout)
 	testing.expect_value(t, toml.validate(tout), nil)
+
+	// BUG-1/2/4/6: Token_Tape lone-\r comments, `.Key` comment, root `.Comment_Inline`, and canonical `"datetime"` tag.
+	ft: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&ft, false, 0, context.allocator), nil)
+	defer write.token_tape_drop(&ft)
+	_ = write.token_tape_fact(&ft, .Comment_Inline, "root-in")
+	_ = write.token_tape_take(&ft, .Object, "")
+	_ = write.token_tape_fact(&ft, .Comment, "k-cmt")
+	_ = write.token_tape_take(&ft, .Key, "a")
+	_ = write.token_tape_fact(&ft, .Comment, "a\rb")
+	_ = write.token_tape_fact(&ft, .Comment_Inline, "x\ry")
+	_ = write.token_tape_take(&ft, .Number, "1")
+	_ = write.token_tape_take(&ft, .Key, "d")
+	_ = write.token_tape_fact(&ft, .Tag, "datetime")
+	_ = write.token_tape_take(&ft, .String, "2024-01-01T00:00:00Z")
+	_ = write.token_tape_take(&ft, .Close, "")
+	fdoc, _ := write.token_tape_document(&ft)
+	for sort in ([?]bool{false, true}) {
+		fo, fd, fe := toml.write(&fdoc, .Toml_1_1, {sort_keys = sort})
+		defer delete(fo)
+		testing.expectf(t, fe == nil && (.Comment in fd) && (.Comment_Inline in fd) && (.Tag not_in fd) && toml.validate(fo) == nil, "sort=%v err=%v drop=%v %q", sort, fe, fd, fo)
+	}
+	// BUG-3: AoT element styled `.Implicit` keeps `[[arr]]`; `.Implicit` table with `.Comment` keeps `[t]`.
+	isrc := "[[arr]]\nx = 1\n[t]\n[t.u]\ny = 1\n"
+	idoc, _ := toml.build(transmute([]u8)isrc)
+	defer tape.destroy(&idoc)
+	arr_n, _ := tape.member(tape.Reader{doc = &idoc}, tape.ROOT, "arr")
+	arr_el, _ := tape.element(tape.Reader{doc = &idoc}, arr_n, 0)
+	idoc.nodes[arr_el].spelling |= tape.CONTAINER_STYLE
+	idoc.present += {.Style}
+	io_out, _, io_err := toml.write(&idoc)
+	defer delete(io_out)
+	testing.expectf(t, io_err == nil && strings.contains(string(io_out), "[[arr]]") && toml.validate(io_out) == nil, "BUG-3: %v %q", io_err, io_out)
+	// BUG-7: overflowing TOML `.Decimal` floats with underscores round-trip cleanly.
+	odoc, _ := toml.build(transmute([]u8)string("a = 1_0e400\nb = -1_0e400\n"))
+	defer tape.destroy(&odoc)
+	oo, _, oe := toml.write(&odoc)
+	defer delete(oo)
+	testing.expectf(t, oe == nil && string(oo) == "a = 10e400\nb = -10e400\n" && toml.validate(oo) == nil, "BUG-7: %v %q", oe, oo)
+	// BUG-8: `write_to` propagates failing sink error.
+	fail_w := io.Writer{procedure = proc(_: rawptr, mode: io.Stream_Mode, _: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		return 0, .Short_Write if mode == .Write else .Unsupported
+	}}
+	_, ferr := toml.write_to(fail_w, &odoc)
+	testing.expect_value(t, ferr, write.Error(io.Error.Short_Write))
 }
 
 @(test)

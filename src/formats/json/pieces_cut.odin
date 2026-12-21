@@ -21,13 +21,13 @@ Cut_Token :: struct {
 // The parts of a token a window cut short, `Cut_Token.part`.
 @(private)
 CUT_STRING :: u8(0)
-@(private)
+@(private = "file")
 CUT_INT :: u8(1) // a number's integer digits
-@(private)
+@(private = "file")
 CUT_FRAC :: u8(2) // its fraction digits
-@(private)
+@(private = "file")
 CUT_EXP :: u8(3) // its exponent digits
-@(private)
+@(private = "file")
 CUT_HEX :: u8(4) // a JSON5 number's hex digits
 @(private)
 CUT_IDENT :: u8(5) // a JSON5 unquoted key
@@ -141,7 +141,7 @@ piece_resume :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C),
 // window's end cuts short again is kept for the next window and answers `Truncated`, so each window after one that cut
 // a number reads on from bytes past the last window's. Past its run of digits, the grammar reads on from the run's last
 // digit, which gives the same spelling as the whole run would.
-@(private)
+@(private = "file")
 piece_number_on :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, c: Cut_Token, end: [^]u8) -> (q: [^]u8, spelling: u16, kind: tape.Fault_Kind) #no_bounds_check {
 	c := c
 	p := w.base[c.on:]
@@ -162,7 +162,7 @@ piece_number_on :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Wa
 			q, tail, kind = number5(run[-1:], end)
 		} else {
 			wide: u64
-			q, wide, kind = tape.number_scan(run[-1:], end, true, S == .Json5)
+			q, wide, kind = tape.number_scan(run[-1:], end, true, false)
 			tail = u16(wide)
 		}
 		if kind == .Truncated && pw.more {
@@ -199,19 +199,18 @@ piece_number_on :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Wa
 // A key whose first character is cut is not recorded, because that character may be white space, which the walk of the
 // next window reads from the last token.
 @(private, cold)
-piece_cut_ident :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8) {
+piece_cut_ident :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, esc: bool) {
 	lo := at(w, p)
 	on := piece_ident_cut(w, lo, end)
 	if on == lo {
 		return
 	}
-	_, esc, _ := ident5_on(p, p, end, false)
 	w.piece[0].s.cut = {lo = lo, on = on, spelling = tape.SPELLING_DECODE if esc else 0, part = CUT_IDENT}
 }
 
 // The offset of the first byte of the `\u` escape or UTF-8 sequence that the window's `end` cuts in an identifier read
 // on from `on`. It is the last `\` or lead byte, since a hex digit or continuation byte is neither.
-@(private)
+@(private = "file")
 piece_ident_cut :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), on: u64, end: [^]u8) -> u64 #no_bounds_check {
 	e := at(w, end)
 	for k := e; k > on && k + 6 > e; k -= 1 {

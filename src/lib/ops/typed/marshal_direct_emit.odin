@@ -20,17 +20,18 @@ plan_meta_count :: proc "contextless" (plan: ^Plan) -> int {
 // Invariant: struct records carry valid `first` and `meta` indices from `plan_make`.
 @(require_results)
 plan_for_each_struct :: proc(plan: ^Plan, ctx: ^$C, $on_struct: proc(ctx: ^C, plan: ^Plan, st: Plan_Struct, struct_id: u32, count: int, ti: ^runtime.Type_Info) -> $E) -> E #no_bounds_check {
+	zero: E
 	for &rec in plan.records {
 		if rec.kind != .Struct && rec.kind != .Required {
 			continue
 		}
 		scount := int(plan.meta[rec.meta].count)
 		struct_id := intrinsics.ptr_offset(rec.first, scount).meta
-		if err := on_struct(ctx, plan, Plan_Struct(rec.first), struct_id, scount, type_info_of(plan.meta[struct_id].type)); err != nil {
+		if err := on_struct(ctx, plan, Plan_Struct(rec.first), struct_id, scount, type_info_of(plan.meta[struct_id].type)); err != zero {
 			return err
 		}
 	}
-	return nil
+	return zero
 }
 
 // Compact 24-byte sorted map key for formats sorting map keys by decimal/text spelling (`json`, `yaml`, `msgpack`).
@@ -76,32 +77,7 @@ text_sort_key_str :: #force_inline proc "contextless" (k: ^Text_Sort_Key) -> str
 
 // Byte-lexicographic comparator for `Text_Sort_Key` using 8-byte big-endian word loads on long keys.
 text_sort_key_less :: #force_inline proc "contextless" (a, b: ^Text_Sort_Key) -> bool #no_bounds_check {
-	sa := a.text.s if a.text.dec_len == 0 else string(a.dec.buf[:a.dec.dec_len])
-	sb := b.text.s if b.text.dec_len == 0 else string(b.dec.buf[:b.dec.dec_len])
-	na, nb := len(sa), len(sb)
-	n := min(na, nb)
-	pa, pb := raw_data(sa), raw_data(sb)
-	if n >= 8 {
-		for i := 0; i + 8 < n; i += 8 {
-			wa := u64(intrinsics.unaligned_load((^u64be)(pa[i:])))
-			wb := u64(intrinsics.unaligned_load((^u64be)(pb[i:])))
-			if wa != wb {
-				return wa < wb
-			}
-		}
-		wa := u64(intrinsics.unaligned_load((^u64be)(pa[n - 8:])))
-		wb := u64(intrinsics.unaligned_load((^u64be)(pb[n - 8:])))
-		if wa != wb {
-			return wa < wb
-		}
-		return na < nb
-	}
-	for i in 0 ..< n {
-		if pa[i] != pb[i] {
-			return pa[i] < pb[i]
-		}
-	}
-	return na < nb
+	return direct_str_tail_less(text_sort_key_str(a), text_sort_key_str(b), 0)
 }
 
 // Returns the serialized key name of member `field_idx` (`0 <= field_idx < count`) in `st`.
@@ -109,6 +85,23 @@ text_sort_key_less :: #force_inline proc "contextless" (a, b: ^Text_Sort_Key) ->
 @(require_results)
 struct_member_info :: #force_inline proc "contextless" (plan: ^Plan, st: Plan_Struct, field_idx: int) -> string #no_bounds_check {
 	return plan.meta[intrinsics.ptr_offset((^Record)(st), field_idx).meta].name
+}
+
+// Returns the child struct's `struct_id` (`< plan_meta_count(plan)`) and whether it is a list element
+// (`.Slice`, `.Dynamic`, `.Array`) for member `field_idx` of `st`.
+@(require_results)
+struct_member_child_struct :: #force_inline proc "contextless" (plan: ^Plan, st: Plan_Struct, field_idx: int) -> (child_struct_id: u32, is_list: bool, ok: bool) #no_bounds_check {
+	r := intrinsics.ptr_offset((^Record)(st), field_idx)
+	#partial switch r.kind {
+	case .Struct, .Required:
+		return intrinsics.ptr_offset(r.first, plan.meta[r.meta].count).meta, false, true
+	case .Slice, .Dynamic, .Array:
+		elem := intrinsics.ptr_offset(r.first, -1)
+		if elem.kind == .Struct || elem.kind == .Required {
+			return intrinsics.ptr_offset(elem.first, plan.meta[elem.meta].count).meta, true, true
+		}
+	}
+	return 0, false, false
 }
 
 // Shared no-op callbacks for `marshal_direct` emitters without key-after delimiters, plan prep, or map sorting.
@@ -119,6 +112,12 @@ marshal_noop_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_b
 marshal_noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
 	return 0
 }
+
+marshal_noop_prep :: #force_inline proc(_: ^$F, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
+	return {}, nil, nil
+}
+
+marshal_noop_unprep :: #force_inline proc(_: ^$F) {}
 
 marshal_noop_sort_key :: #force_inline proc "contextless" (_: Direct_Key) -> (struct{}, bool) {
 	return {}, false
@@ -187,6 +186,7 @@ direct_put_prim_list :: #force_no_inline proc(
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
 	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
+	put_nonfinite: proc "contextless" (w: ^W, p: [^]u8, f: f64) -> ([^]u8, bool) = nil,
 ) -> ([^]u8, [^]u8, [^]u8, int) #no_bounds_check {
 	buf, p, limit := buf0, p0, limit0
 	p, _ = open_container(p, false, u64(n), false)
@@ -206,8 +206,14 @@ direct_put_prim_list :: #force_no_inline proc(
 		}
 		when T == f64 {
 			fok: bool
-			if p, fok = put_f64(p, (^f64)(ea)^); !fok {
-				return buf, p, limit, i
+			f := (^f64)(ea)^
+			if p, fok = put_f64(p, f); !fok {
+				if put_nonfinite == nil {
+					return buf, p, limit, i
+				}
+				if p, fok = put_nonfinite(w, p, f); !fok {
+					return buf, p, limit, i
+				}
 			}
 		} else {
 			_ = i
@@ -442,6 +448,28 @@ direct_put_enum_scalar :: proc(
 
 // Emits cold scalar kinds (plus `.String`/`.I64`/`.F64`/`.Bool` when unwrapped from a wrapper).
 // Invariant: caller guarantees `>= SLOP` writable bytes at `p` (`SLOP >= 64` covers every formatted scalar/timestamp).
+// Writes quote-wrapped `.Time`, `.Key_Int`, or `.Key_Uint` scalar using quote byte `Q`.
+put_quoted_rare :: #force_inline proc "contextless" (p: [^]u8, s: Direct_Scalar, $Q: u8) -> ([^]u8, bool) #no_bounds_check {
+	#partial switch s.kind {
+	case .Time:
+		p[0] = Q
+		intrinsics.mem_copy_non_overlapping(p[1:], raw_data(s.text), len(s.text))
+		p[1 + len(s.text)] = Q
+		return p[len(s.text) + 2:], true
+	case .Key_Int:
+		p[0] = Q
+		n := spell.put_i64(p[1:], i64(s.raw))
+		p[1 + n] = Q
+		return p[n + 2:], true
+	case .Key_Uint:
+		p[0] = Q
+		n := spell.put_u64(p[1:], s.raw)
+		p[1 + n] = Q
+		return p[n + 2:], true
+	}
+	return p, false
+}
+
 @(private, cold, require_results)
 direct_put_rare_scalar :: #force_no_inline proc(
 	$RAW_TIME: bool, plan: ^Plan, vf: ^Record, va: uintptr, w: ^$W, buf, p, limit: [^]u8, slop: int,
@@ -452,6 +480,7 @@ direct_put_rare_scalar :: #force_no_inline proc(
 	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
 	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	put_nonfinite: proc "contextless" (w: ^W, p: [^]u8, f: f64) -> ([^]u8, bool) = nil,
 ) -> ([^]u8, [^]u8, [^]u8, Marshal_Refusal, tape.Error) #no_bounds_check {
 	p := p
 	m := &plan.meta[vf.meta]
@@ -462,9 +491,15 @@ direct_put_rare_scalar :: #force_no_inline proc(
 	case .I64:
 		p = put_i64(p, (^i64)(va)^)
 	case .F64:
-		np, ok := put_f64(p, (^f64)(va)^)
+		f := (^f64)(va)^
+		np, ok := put_f64(p, f)
 		if !ok {
-			return buf, np, limit, .No_Spelling, nil
+			if put_nonfinite == nil {
+				return buf, np, limit, .No_Spelling, nil
+			}
+			if np, ok = put_nonfinite(w, np, f); !ok {
+				return buf, np, limit, .No_Spelling, nil
+			}
 		}
 		p = np
 	case .Bool:
@@ -479,9 +514,15 @@ direct_put_rare_scalar :: #force_no_inline proc(
 		}
 		p = np
 	case .F32:
-		np, ok := put_rare(p, {.F32, u64(transmute(u32)(^f32)(va)^), ""})
+		f := (^f32)(va)^
+		np, ok := put_rare(p, {.F32, u64(transmute(u32)f), ""})
 		if !ok {
-			return buf, np, limit, .No_Spelling, nil
+			if put_nonfinite == nil {
+				return buf, np, limit, .No_Spelling, nil
+			}
+			if np, ok = put_nonfinite(w, np, f64(f)); !ok {
+				return buf, np, limit, .No_Spelling, nil
+			}
 		}
 		p = np
 	case .Bool_Wide:

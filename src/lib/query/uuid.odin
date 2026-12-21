@@ -1,14 +1,16 @@
 package query
 
+import "core:math"
 import "stury:lib/base/spell"
 
 // RFC 9562 UUID generation (v4 and v7), freestanding_wasm32-safe via `Embed_Host` callbacks.
 
+@(private = "file")
 UUID_V7_MAX_MS :: i64(0xFFFF_FFFF_FFFF)
 
 // An RFC 9562 identifier from 16 random bytes, version 4, or version 7 when `unix_ms` is not negative,
 // which takes the first six bytes for the Unix time in milliseconds.
-@(require_results)
+@(private, require_results)
 uuid_text :: proc(h: ^Heap, random: [16]u8, unix_ms := i64(-1)) -> (res: Value, status: Status) {
 	id := random
 	version := u8(0x40)
@@ -47,15 +49,25 @@ uuid_v4 :: proc(h: ^Heap, host: ^Embed_Host) -> (res: Value, ok: bool, status: S
 	return v, true, .Ok
 }
 
-// Generates an RFC 9562 UUIDv7 using `host.random` and either explicit `unix_ms` (when `has_ms`)
-// or `host.now` (when `!has_ms`). Returns `ok = false` (without raising) when required host hooks
-// are unavailable.
+// Generates an RFC 9562 UUIDv7 using `host.random` and either explicit `unix_ms`
+// or `host.now` (when `nil`). Returns `ok = false` (without raising) when required host hooks
+// are unavailable; out-of-range, NaN, or infinite timestamps fail with `.Range`.
 @(require_results)
-uuid_v7 :: proc(h: ^Heap, host: ^Embed_Host, unix_ms := i64(-1), has_ms := false) -> (res: Value, ok: bool, status: Status) {
+uuid_v7 :: proc(h: ^Heap, host: ^Embed_Host, unix_ms: Maybe(i64) = nil) -> (res: Value, ok: bool, status: Status) {
+	explicit_ms, has_ms := unix_ms.?
 	if host == nil || host.random == nil || (!has_ms && host.now == nil) {
 		return NULL, false, .Ok
 	}
-	ms := unix_ms if has_ms else i64(host.now(host.data) * 1000)
+	ms: i64
+	if has_ms {
+		ms = explicit_ms
+	} else {
+		f := host.now(host.data) * 1000
+		if math.is_nan(f) || math.is_inf(f, 0) || f < 0 || f > f64(UUID_V7_MAX_MS) {
+			return NULL, true, fail(h, .Range, .Encode, detail = "uuid_v7 timestamp must be in [0, 2^48 - 1]")
+		}
+		ms = i64(f)
+	}
 	if ms < 0 || ms > UUID_V7_MAX_MS {
 		return NULL, true, fail(h, .Range, .Encode, int_value(ms), detail = "uuid_v7 timestamp must be in [0, 2^48 - 1]")
 	}

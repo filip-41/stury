@@ -97,6 +97,7 @@ write_conversion :: proc(h: ^Heap, out: ^[dynamic]u8, spec: string, x, whole_spe
 		}
 	}
 	width, precision := 0, 6
+	has_precision := false
 	for ; used < len(spec) && spec[used] >= '0' && spec[used] <= '9'; used += 1 {
 		width = width * 10 + int(spec[used] - '0')
 		if width > MOST_WIDTH {
@@ -106,6 +107,7 @@ write_conversion :: proc(h: ^Heap, out: ^[dynamic]u8, spec: string, x, whole_spe
 	if used < len(spec) && spec[used] == '.' {
 		used += 1
 		precision = 0
+		has_precision = true
 		for ; used < len(spec) && spec[used] >= '0' && spec[used] <= '9'; used += 1 {
 			precision = precision * 10 + int(spec[used] - '0')
 			if precision > MOST_PRECISION {
@@ -125,11 +127,21 @@ write_conversion :: proc(h: ^Heap, out: ^[dynamic]u8, spec: string, x, whole_spe
 	}
 	negative: bool
 	text: string
+	extra_zeros := 0
 	switch conversion {
 	case 'd':
 		negative, text, owned_text, status = format_decimal_int(h, x, spelled[:], out.allocator)
 		if status != .Ok {
 			return 0, status
+		}
+		if has_precision {
+			zero_pad = false
+			if precision == 0 && text == "0" {
+				text = ""
+				negative = false
+			} else if len(text) < precision {
+				extra_zeros = precision - len(text)
+			}
 		}
 	case 'f', 'e':
 		f := as_f64(x)
@@ -144,35 +156,47 @@ write_conversion :: proc(h: ^Heap, out: ^[dynamic]u8, spec: string, x, whole_spe
 		return 0, fail(h, .Parse, .Number_Format, whole_spec)
 	}
 	sign := "-" if negative else ""
-	grouped := make([dynamic]u8, 0, 0, out.allocator)
-	defer delete(grouped)
-	if thousands && conversion != 'e' {
-		point := strings.index_byte(text, '.')
-		whole := text if point < 0 else text[:point]
-		for c, k in transmute([]u8)whole {
-			if k > 0 && (len(whole) - k) % 3 == 0 {
-				if _, err := append(&grouped, ','); err != nil {
-					return 0, fail_memory(h)
-				}
-			}
-			if _, err := append(&grouped, c); err != nil {
-				return 0, fail_memory(h)
-			}
-		}
-		if !put(&grouped, text[len(whole):]) {
-			return 0, fail_memory(h)
-		}
-		text = string(grouped[:])
-	}
-	pad := max(0, width - len(sign) - len(text))
+	point := strings.index_byte(text, '.') if (thousands && conversion != 'e') else -1
+	whole := text if point < 0 else text[:point]
+	whole_len := extra_zeros + len(whole)
+	do_group := thousands && conversion != 'e' && whole_len > 3
+	commas := (whole_len - 1) / 3 if do_group else 0
+	pad := max(0, width - len(sign) - len(text) - extra_zeros - commas)
 	room: bool
 	switch {
 	case left:
-		room = put(out, sign) && put(out, text) && put_fill(out, ' ', pad)
+		room = put(out, sign)
 	case zero_pad:
-		room = put(out, sign) && put_fill(out, '0', pad) && put(out, text)
+		room = put(out, sign) && put_fill(out, '0', pad)
 	case:
-		room = put_fill(out, ' ', pad) && put(out, sign) && put(out, text)
+		room = put_fill(out, ' ', pad) && put(out, sign)
+	}
+	if room {
+		if do_group {
+			for k in 0 ..< whole_len {
+				if k > 0 && (whole_len - k) % 3 == 0 {
+					room = put(out, ",")
+					if !room { break }
+				}
+				c := u8('0') if k < extra_zeros else whole[k - extra_zeros]
+				_, err := append(out, c)
+				room = err == nil
+				if !room { break }
+			}
+			if room {
+				room = put(out, text[len(whole):])
+			}
+		} else {
+			if extra_zeros > 0 {
+				room = put_fill(out, '0', extra_zeros)
+			}
+			if room {
+				room = put(out, text)
+			}
+		}
+	}
+	if room && left {
+		room = put_fill(out, ' ', pad)
 	}
 	if !room {
 		return 0, fail_memory(h)

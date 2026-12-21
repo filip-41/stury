@@ -73,13 +73,8 @@ diff_patch_move_relocates_commented_yaml_and_jsonc_intact :: proc(t: ^testing.T)
 	testkit.deadline(t)
 
 	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer {
-		testing.expect_value(t, len(track.allocation_map), 0)
-		testing.expect_value(t, len(track.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&track)
-	}
-	alloc := mem.tracking_allocator(&track)
+	alloc := tracking_init(&track)
+	defer tracking_done(t, &track)
 
 	// 1. Commented YAML object subtree move (`/old_service` -> `/new_service`).
 	{
@@ -224,13 +219,8 @@ diff_patch_multi_move_path_order_and_high_fanout_roundtrip :: proc(t: ^testing.T
 	testkit.deadline(t)
 
 	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer {
-		testing.expect_value(t, len(track.allocation_map), 0)
-		testing.expect_value(t, len(track.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&track)
-	}
-	alloc := mem.tracking_allocator(&track)
+	alloc := tracking_init(&track)
+	defer tracking_done(t, &track)
 
 	verify_roundtrip := proc(t: ^testing.T, src_a, src_b: []u8, alloc: mem.Allocator, seed: u64 = 0, loc := #caller_location) -> []diff.Patch_Op_Kind {
 		da, ea := engine.build(src_a, json.Spec.Json, {}, alloc)

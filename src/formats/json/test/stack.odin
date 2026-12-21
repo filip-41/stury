@@ -24,7 +24,7 @@ nested_nodes :: proc(n: int, objects: bool) -> (all, value: int) {
 	return value + 2, value
 }
 
-READS_DEPTHS := [?]int{json.WALK_LEVELS, json.WALK_LEVELS + 1, 2 * json.WALK_LEVELS, 4 * json.WALK_LEVELS, 10_001, 20_001, 40_001, 100_001}
+READS_DEPTHS := [?]int{json.WALK_LEVELS, json.WALK_LEVELS + 1, 4 * json.WALK_LEVELS, 100_001}
 
 // Every read nests past the levels a walk's frame holds, arrays and objects, a replay of a value nesting as deep
 // included, and gives back every byte it took.
@@ -91,38 +91,27 @@ refused_levels_are_out_of_memory :: proc(t: ^testing.T) {
 	text := transmute([]u8)nested_in_root(4 * json.WALK_LEVELS, false)
 	testing.expect_value(t, json.validate(text, opts = opts, allocator = {}), runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, json.validate(transmute([]u8)nested_in_root(json.WALK_LEVELS, false), allocator = {}), nil)
+	Cx :: struct { text: []u8, opts: json.Options, read: int }
 	for read in 0 ..< 3 {
-		for left := 0; ; left += 1 {
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			defer mem.tracking_allocator_destroy(&track)
-			f := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = left, sticky = true}
-			allocator := testkit.failing_allocator(&f)
-			err: tape.Error
-			switch read {
+		cx := Cx{text, opts, read}
+		expect_oom_clean(t, 1, 100, proc(a: mem.Allocator, data: rawptr) -> tape.Error {
+			c := (^Cx)(data)
+			switch c.read {
 			case 0:
-				err = json.validate(text, opts = opts, allocator = allocator)
+				return json.validate(c.text, opts = c.opts, allocator = a)
 			case 1:
-				doc: tape.Document
-				doc, err = json.build(text, opts = opts, allocator = allocator)
+				doc, err := json.build(c.text, opts = c.opts, allocator = a)
 				tape.destroy(&doc)
+				return err
 			case 2:
 				d, _ := tape.demand_of({{tape.Index(-2), tape.Index(0)}})
-				r: tape.Document
-				r, err = json.scan(text, &d, opts = opts, allocator = allocator)
+				defer tape.destroy(&d)
+				r, err := json.scan(c.text, &d, opts = c.opts, allocator = a)
 				tape.destroy(&r)
-				tape.destroy(&d)
+				return err
 			}
-			testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "read %d: %d blocks live after %d allocations", read, len(track.allocation_map), left)
-			if err == nil {
-				testing.expectf(t, left > 0, "read %d allocated nothing", read)
-				break
-			}
-			testing.expectf(t, err == runtime.Allocator_Error.Out_Of_Memory, "read %d, %d allocations: %v", read, left, err)
-			if left > 100 || len(track.allocation_map) != 0 {
-				break
-			}
-		}
+			return nil
+		}, &cx)
 	}
 }
 

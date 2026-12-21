@@ -122,21 +122,6 @@ member_val :: proc(d: ^Differ, side: int, obj: tape.Node_Index, name: string, ma
 	if p != .Found {
 		return {}, false, nil
 	}
-	next_matching :: #force_inline proc "contextless" (r: tape.Reader, doc: ^tape.Document, c: ^tape.Children, match_kind: bool, kind: Class) -> (tape.Node_Index, bool) #no_bounds_check {
-		for {
-			kn, vn, pn := tape.next_child(r, c, .Group)
-			if pn != .Found {
-				return tape.NO_NODE, false
-			}
-			if match_kind {
-				kk := class_of(doc, kn) if kn != tape.NO_NODE else Class.String
-				if kk != kind {
-					continue
-				}
-			}
-			return vn, true
-		}
-	}
 	first, ok1 := next_matching(d.readers[side], doc, &c, match_kind, kind)
 	if !ok1 {
 		return {}, false, nil
@@ -157,6 +142,23 @@ member_val :: proc(d: ^Differ, side: int, obj: tape.Node_Index, name: string, ma
 	return {node = tape.NO_NODE, group = items[:]}, true, nil
 }
 
+@(private = "file")
+next_matching :: #force_inline proc "contextless" (r: tape.Reader, doc: ^tape.Document, c: ^tape.Children, match_kind: bool, kind: Class) -> (tape.Node_Index, bool) #no_bounds_check {
+	for {
+		kn, vn, pn := tape.next_child(r, c, .Group)
+		if pn != .Found {
+			return tape.NO_NODE, false
+		}
+		if match_kind {
+			kk := class_of(doc, kn) if kn != tape.NO_NODE else Class.String
+			if kk != kind {
+				continue
+			}
+		}
+		return vn, true
+	}
+}
+
 // Cold fallback for non-grouped objects when `tape.member` matched a different key class (e.g. YAML `{1: a, "1": b}`).
 @(private = "file", cold, require_results)
 member_val_by_kind :: #force_no_inline proc "contextless" (d: ^Differ, side: int, obj: tape.Node_Index, name: string, kind: Class) -> (Val, bool) #no_bounds_check {
@@ -168,13 +170,9 @@ member_val_by_kind :: #force_no_inline proc "contextless" (d: ^Differ, side: int
 	first := doc.format != nil && tape.read_dups(doc.format, .Default) != .Last
 	best := tape.NO_NODE
 	for {
-		kn, vn, pn := tape.next_child(d.readers[side], &c, .Group)
-		if pn != .Found {
+		vn, ok := next_matching(d.readers[side], doc, &c, true, kind)
+		if !ok {
 			break
-		}
-		kk := class_of(doc, kn) if kn != tape.NO_NODE else Class.String
-		if kk != kind {
-			continue
 		}
 		best = vn
 		if first {
@@ -591,14 +589,8 @@ pair_ensure_hashes :: proc(p: ^Pair) -> Error {
 	if p.hashes_ready {
 		return nil
 	}
-	a, b := p.d.docs[0], p.d.docs[1]
-	if len(a.nodes) > 0 && len(b.nodes) > 0 {
-		p.d.hashes[0] = make([]u64, len(a.nodes), p.d.scratch) or_return
-		if a == b {
-			p.d.hashes[1] = p.d.hashes[0]
-		} else {
-			p.d.hashes[1] = make([]u64, len(b.nodes), p.d.scratch) or_return
-		}
+	if len(p.d.docs[0].nodes) > 0 && len(p.d.docs[1].nodes) > 0 {
+		alloc_hashes_slices(&p.d) or_return
 	}
 	p.hashes_ready = true
 	return nil

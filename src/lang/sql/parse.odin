@@ -523,22 +523,40 @@ wrap_stmt_as_subquery :: proc(p: ^Parser, inner: ^Select_Stmt) -> ^Select_Stmt {
 		p_fail(p, .Memory, "out of memory", p.cur)
 		return nil
 	}
-	has_star := false
-	for item in inner.items {
-		if item.kind != .Expr {
-			has_star = true
-			break
-		}
-	}
-	if !has_star && len(inner.items) > 0 {
+	if !items_have_star(inner.items) && len(inner.items) > 0 {
 		items, ierr := make([]Select_Item, len(inner.items), p.alloc)
 		if ierr != nil {
 			p_fail(p, .Memory, "out of memory", p.cur)
 			return nil
 		}
+		seen_names := make([dynamic]string, 0, len(inner.items), p.alloc)
 		for it, idx in inner.items {
-			cname, cerr := default_col_name(it, idx, p.alloc)
+			base_name, cerr := default_col_name(it, idx, p.alloc)
 			if cerr != nil {
+				p_fail(p, .Memory, "out of memory", p.cur)
+				return nil
+			}
+			cname := base_name
+			if in_name_list_fold(seen_names[:], cname) {
+				for suffix := 2; ; suffix += 1 {
+					sbuf: [32]u8
+					sstr := strconv.write_int(sbuf[:], i64(suffix), 10)
+					cand_buf, cerr2 := make([]u8, len(base_name) + 1 + len(sstr), p.alloc)
+					if cerr2 != nil {
+						p_fail(p, .Memory, "out of memory", p.cur)
+						return nil
+					}
+					copy(cand_buf, base_name)
+					cand_buf[len(base_name)] = '_'
+					copy(cand_buf[len(base_name) + 1:], sstr)
+					cand := string(cand_buf)
+					if !in_name_list_fold(seen_names[:], cand) {
+						cname = cand
+						break
+					}
+				}
+			}
+			if _, serr := append(&seen_names, cname); serr != nil {
 				p_fail(p, .Memory, "out of memory", p.cur)
 				return nil
 			}
@@ -583,17 +601,11 @@ attach_set_branches :: proc(p: ^Parser, first: ^Select_Stmt, first_paren: bool, 
 		lead = wrap
 	} else if len(lead.set_branches) > 0 {
 		merged := make([dynamic]Set_Branch, 0, len(lead.set_branches) + len(branches), p.alloc)
-		for b in lead.set_branches {
-			if _, aerr := append(&merged, b); aerr != nil {
-				p_fail(p, .Memory, "out of memory", p.cur)
-				return nil
-			}
-		}
-		for b in branches {
-			if _, aerr := append(&merged, b); aerr != nil {
-				p_fail(p, .Memory, "out of memory", p.cur)
-				return nil
-			}
+		_, e1 := append(&merged, ..lead.set_branches)
+		_, e2 := append(&merged, ..branches)
+		if e1 != nil || e2 != nil {
+			p_fail(p, .Memory, "out of memory", p.cur)
+			return nil
 		}
 		lead.set_branches = merged[:]
 		return lead

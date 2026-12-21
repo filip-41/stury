@@ -38,7 +38,6 @@ st_skip_open :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, in
 	hs := hook.Regs{s0, s1, s2}
 	r := pass_over(w, p, end, d, ind, hs, m, true)
 	if u8(r) != 0 {
-		w.regs^ = hs
 		return r
 	}
 	q := w.base[u64(r) >> 16:]
@@ -144,13 +143,12 @@ st_skip_pass :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, in
 	hs := hook.Regs{s0, s1, s2}
 	r := pass_over(w, p, end, d, ind, hs, m, false)
 	if u8(r) != 0 {
-		w.regs^ = hs
 		return r
 	}
 	return #must_tail go_after(w.base[u64(r) >> 16:], end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
-// The skipped-string counterpart of `st_string`, judging the string without emitting a token or storing a stack frame.
+// The skipped-string counterpart of `st_string`, judging the string without emitting a token or pushing a container level.
 @(private, enable_target_feature = STATE_FEATURES)
 st_skip_string :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	return #must_tail do_skip_string(p, end, d, ind, w, s0, s1, s2, m, on, T)
@@ -178,7 +176,7 @@ do_skip_string :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind
 	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
-// The skipped-string counterpart of `st_string_escaped`, judging escapes from `w.resume` with no stack frame.
+// The skipped-string counterpart of `st_string_escaped`, judging escapes from `w.resume` without pushing a container level.
 @(private, enable_target_feature = STATE_FEATURES)
 st_skip_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	return #must_tail do_skip_string_escaped(p, end, d, ind, w, s0, s1, s2, m, on, T)
@@ -189,11 +187,7 @@ do_skip_string_escaped :: #force_inline proc "preserve/none" (p, end: [^]u8, d: 
 	hs := hook.Regs{s0, s1, s2}
 	q: [^]u8
 	ok, utf8_tail: bool
-	when S == .Json5 {
-		if w.refused < BLOCK_RETIRE {
-			q, ok, utf8_tail = string_escaped_scan(T, w.resume, end, '"', true)
-		}
-	} else {
+	if S != .Json5 || w.refused < BLOCK_RETIRE {
 		q, ok, utf8_tail = string_escaped_scan(T, w.resume, end, '"', true)
 	}
 	if !ok {

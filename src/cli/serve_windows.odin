@@ -37,8 +37,6 @@ SERVE_WIN_PIPE_BUF_SIZE :: windows.DWORD(65536)
 SERVE_WIN_PIPE_UNLIMITED_INSTANCES :: windows.DWORD(255)
 @(private = "file")
 SERVE_WIN_SDDL_REVISION_1 :: windows.DWORD(1)
-@(private = "file")
-SERVE_WIN_ERROR_OPERATION_ABORTED :: windows.DWORD(995)
 
 @(private = "file", optimization_mode = "favor_size")
 serve_win_ctrl_handler :: proc "system" (kind: windows.DWORD) -> windows.BOOL {
@@ -425,7 +423,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 				if windows.GetOverlappedResult(listen_h, &connect_ov, &transferred, false) {
 					connected = true
 				} else {
-					if windows.GetLastError() == SERVE_WIN_ERROR_OPERATION_ABORTED {
+					if windows.GetLastError() == windows.ERROR_OPERATION_ABORTED {
 						break
 					}
 					windows.CloseHandle(listen_h)

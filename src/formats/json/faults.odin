@@ -56,7 +56,7 @@ RULES := tape.Rules{"json", {
 	{"unmatched_brace", "Unmatched '}'"},
 	{"single_quote", "Invalid string literal, expected \" but got '"},
 	{"control_char", "Unescaped control character"},
-	{"invalid_utf8", "Invalid UTF-8"},
+	tape.RULE_INVALID_UTF8,
 	{"leading_zero", "Leading zero in a number"},
 	{"leading_dot", "A number cannot start with '.'"},
 	{"leading_plus", "A number cannot start with '+'"},

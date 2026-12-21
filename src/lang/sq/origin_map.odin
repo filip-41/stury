@@ -738,7 +738,7 @@ build_origin_spans_for_token :: proc(
 	switch fmt_name {
 	case "json", "jsonc", "json5":
 		scanned = scan_escaped_spans(&b, raw_lo, raw_hi, .Json5 if fmt_name == "json5" else .Json, t.spelling & tape.SPELLING_LAX != 0)
-	case "toml", "toml-1.1":
+	case "toml", "toml1.0":
 		scanned = scan_escaped_spans(&b, raw_lo, raw_hi, .Toml, false)
 	case "yaml", "yaml-1.1", "yaml-merge":
 		if style == .Literal || style == .Folded {
@@ -837,7 +837,7 @@ peg_origin_spans_for_value :: proc(
 			}
 		}
 	}
-	if place, ok := query.value_place(ctx.h, v); ok && place.ok {
+	if place, ok := query.value_place(v); ok && place.ok {
 		return place_to_origin(place), nil, true
 	}
 	if v.kind == .String && v.mark == SQ_RAW_INPUT_MARK {

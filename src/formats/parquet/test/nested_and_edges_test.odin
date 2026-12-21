@@ -6,6 +6,7 @@ import "core:strings"
 import "core:testing"
 import "stury:host"
 import "stury:formats/json"
+import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/check"
@@ -17,53 +18,23 @@ import "stury:testkit"
 // Minimal Pure-Odin Parquet Page Builders (ZSTD, Snappy, V2, Delta, Nested)
 // ============================================================================
 
-// Encodes `raw` as a valid single-frame RFC 8878 Zstandard stream (Raw_Block + optional RLE_Block).
+// Compresses `raw` using `codec`; returns `raw, false` for `.Uncompressed`.
 @(private = "file")
-make_zstd_frame :: proc(raw: []u8, use_rle_if_uniform := false, alloc := context.allocator) -> []u8 {
-	out := make([dynamic]u8, alloc)
-	// Magic: 28 B5 2F FD
-	append(&out, 0x28, 0xB5, 0x2F, 0xFD)
-	// Frame_Header: Single_Segment_Flag=1 (0x20), FCS_Field_Size=2 (4B u32le => 0x80) -> 0xA0
-	append(&out, 0xA0)
-	fcs: [4]u8
-	intrinsics.unaligned_store((^u32le)(&fcs[0]), u32le(u32(len(raw))))
-	append(&out, ..fcs[:])
-
-	if len(raw) == 0 {
-		// Last_Block=1, Raw_Block (type=0), size=0 -> 3 bytes: 0x01, 0x00, 0x00
-		append(&out, 0x01, 0x00, 0x00)
-		return out[:]
+test_compress_payload :: proc(raw: []u8, codec: parquet.Compression_Codec, alloc := context.allocator) -> (out: []u8, owns: bool) {
+	#partial switch codec {
+	case .Uncompressed:
+		return raw, false
+	case .Zstd:
+		comp, _ := zstd.compress(raw, {level = 1}, alloc)
+		return comp, true
+	case .Snappy:
+		return make_snappy_block(raw, alloc), true
+	case .Gzip:
+		tmp := make([dynamic]u8, alloc)
+		_ = deflate.compress_gzip(&tmp, raw, allocator = alloc)
+		return tmp[:], true
 	}
-
-	if use_rle_if_uniform {
-		b0 := raw[0]
-		uniform := true
-		for b in raw[1:] {
-			if b != b0 { uniform = false; break }
-		}
-		if uniform {
-			pos := 0
-			for pos < len(raw) {
-				chunk := min(len(raw) - pos, 128 * 1024)
-				last := u32(1) if pos + chunk >= len(raw) else u32(0)
-				bh := last | (u32(1) << 1) | (u32(chunk) << 3) // type 1 = RLE_Block
-				append(&out, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF), b0)
-				pos += chunk
-			}
-			return out[:]
-		}
-	}
-
-	pos := 0
-	for pos < len(raw) {
-		chunk := min(len(raw) - pos, 128 * 1024)
-		last := u32(1) if pos + chunk >= len(raw) else u32(0)
-		bh := last | (u32(0) << 1) | (u32(chunk) << 3) // type 0 = Raw_Block
-		append(&out, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF))
-		append(&out, ..raw[pos:][:chunk])
-		pos += chunk
-	}
-	return out[:]
+	return raw, false
 }
 
 // Encodes `raw` as a valid Snappy raw block using literals (with optional back-reference copy).
@@ -111,28 +82,12 @@ make_page_v1 :: proc(
 	rep_enc := parquet.Encoding.Rle,
 	alloc := context.allocator,
 ) -> []u8 {
-	comp: []u8
-	owns_comp := false
-	#partial switch codec {
-	case .Uncompressed:
-		comp = payload
-	case .Zstd:
-		comp = make_zstd_frame(payload, true, alloc)
-		owns_comp = true
-	case .Snappy:
-		comp = make_snappy_block(payload, alloc)
-		owns_comp = true
-	case .Gzip:
-		tmp := make([dynamic]u8, alloc)
-		_ = deflate.compress_gzip(&tmp, payload, allocator = alloc)
-		comp = tmp[:]
-		owns_comp = true
-	}
+	comp, owns_comp := test_compress_payload(payload, codec, alloc)
 	defer if owns_comp { delete(comp, alloc) }
 
 	out := make([dynamic]u8, alloc)
 	last := i16(0)
-	tw_i32(&out, &last, 1, i32(parquet.Page_Type.Data_Page))
+	tw_i32(&out, &last, 1, 0) // DATA_PAGE
 	tw_i32(&out, &last, 2, i32(len(payload)))
 	tw_i32(&out, &last, 3, i32(len(comp)))
 	tw_fh(&out, &last, 5, 12)
@@ -159,17 +114,9 @@ make_page_v2 :: proc(
 	is_compressed := true,
 	alloc := context.allocator,
 ) -> []u8 {
-	comp_vals := val_bytes
-	owns_comp := false
-	if is_compressed && codec != .Uncompressed {
-		#partial switch codec {
-		case .Zstd:
-			comp_vals = make_zstd_frame(val_bytes, false, alloc)
-			owns_comp = true
-		case .Snappy:
-			comp_vals = make_snappy_block(val_bytes, alloc)
-			owns_comp = true
-		}
+	comp_vals, owns_comp := val_bytes, false
+	if is_compressed {
+		comp_vals, owns_comp = test_compress_payload(val_bytes, codec, alloc)
 	}
 	defer if owns_comp { delete(comp_vals, alloc) }
 
@@ -178,7 +125,7 @@ make_page_v2 :: proc(
 
 	out := make([dynamic]u8, alloc)
 	last := i16(0)
-	tw_i32(&out, &last, 1, i32(parquet.Page_Type.Data_Page_V2))
+	tw_i32(&out, &last, 1, 3) // DATA_PAGE_V2
 	tw_i32(&out, &last, 2, i32(uncomp_sz))
 	tw_i32(&out, &last, 3, i32(comp_sz))
 	tw_fh(&out, &last, 8, 12)
@@ -199,20 +146,12 @@ make_page_v2 :: proc(
 
 @(private = "file")
 make_dict_page :: proc(payload: []u8, codec: parquet.Compression_Codec, num_values: i32, alloc := context.allocator) -> []u8 {
-	comp := payload
-	owns_comp := false
-	if codec == .Zstd {
-		comp = make_zstd_frame(payload, false, alloc)
-		owns_comp = true
-	} else if codec == .Snappy {
-		comp = make_snappy_block(payload, alloc)
-		owns_comp = true
-	}
+	comp, owns_comp := test_compress_payload(payload, codec, alloc)
 	defer if owns_comp { delete(comp, alloc) }
 
 	out := make([dynamic]u8, alloc)
 	last := i16(0)
-	tw_i32(&out, &last, 1, i32(parquet.Page_Type.Dictionary_Page))
+	tw_i32(&out, &last, 1, 2) // DICTIONARY_PAGE
 	tw_i32(&out, &last, 2, i32(len(payload)))
 	tw_i32(&out, &last, 3, i32(len(comp)))
 	tw_fh(&out, &last, 7, 12)
@@ -805,6 +744,47 @@ parquet_adversarial_truncated_and_bombs :: proc(t: ^testing.T) {
 	testing.expect(t, parquet.validate(bad_pq[:]) != nil)
 	_, bad_berr := parquet.build(bad_pq[:])
 	testing.expect(t, bad_berr != nil)
+
+	// 6. B165 C1/C2/G015-F04: gzip trailing garbage & declared-size overrun -> Bad_Compression (not Memory Exceeded).
+	gz_raw: [dynamic]u8; defer delete(gz_raw)
+	_ = deflate.compress_gzip(&gz_raw, big_raw[:200])
+	gz_pg_ov := make_page_v1_raw(gz_raw[:], 1, .Plain, uncomp_size = 10); defer delete(gz_pg_ov)
+	gz_pg_z := make_page_v1_raw(gz_raw[:], 1, .Plain, uncomp_size = 0); defer delete(gz_pg_z)
+	append(&gz_raw, 0x42)
+	gz_pg_tr := make_page_v1_raw(gz_raw[:], 1, .Plain, uncomp_size = 200); defer delete(gz_pg_tr)
+	for pg in ([][]u8{gz_pg_tr, gz_pg_ov, gz_pg_z}) {
+		f := assemble_parquet_file(bomb_schema, 1, {{elem = bomb_schema[1], path = {"x"}, codec = .Gzip, num_values = 1, pages = pg}})
+		defer delete(f)
+		fe, is_f := parquet.validate(f).(tape.Fault)
+		testing.expectf(t, is_f && fe.detail == 6, "expected Bad_Compression, got %v", parquet.validate(f))
+	}
+	// 7. B165 C3: 5-byte Snappy bomb claiming 200 MiB -> Bad_Compression.
+	sn_bomb := make_page_v1_raw([]u8{0x80, 0x80, 0x80, 0x64, 0x00}, 1, .Plain, uncomp_size = 200 * 1024 * 1024); defer delete(sn_bomb)
+	sn_pq := assemble_parquet_file(bomb_schema, 1, {{elem = bomb_schema[1], path = {"x"}, codec = .Snappy, num_values = 1, pages = sn_bomb}})
+	defer delete(sn_pq)
+	sn_f, is_sn := parquet.validate(sn_pq).(tape.Fault)
+	testing.expect(t, is_sn && sn_f.detail == 6)
+	// 8. B165 C4: RLE boolean value 0x02 > mask(1) -> Bad_Rle.
+	b_schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+		{name = "b", has_type = true, phys_type = .Boolean, repetition = .Required, converted = .None},
+	}
+	b_pg := make_page_v1([]u8{2, 0, 0, 0, 0x02, 0x02}, .Uncompressed, 1, .Rle); defer delete(b_pg)
+	b_pq := assemble_parquet_file(b_schema, 1, {{elem = b_schema[1], path = {"b"}, codec = .Uncompressed, num_values = 1, pages = b_pg}})
+	defer delete(b_pq)
+	bf, is_bf := parquet.validate(b_pq).(tape.Fault)
+	testing.expect(t, is_bf && bf.detail == 10)
+	// 9. B165 C6: DELTA_BINARY_PACKED is_32=true with out-of-i32 first_val / min_delta -> Bad_Data.
+	d_bad1 := []u8{0x80, 0x01, 0x04, 0x01, 0x80, 0x80, 0x80, 0x80, 0x10} // first_val = 2^31
+	d_bad2 := []u8{0x80, 0x01, 0x04, 0x02, 0x00, 0x81, 0x80, 0x80, 0x80, 0x10, 0, 0, 0, 0} // min_delta = -2^31-1
+	for d in ([][]u8{d_bad1, d_bad2}) {
+		nv := i32(2) if len(d) > 10 else i32(1)
+		pg := make_page_v1(d, .Uncompressed, nv, .Delta_Binary_Packed); defer delete(pg)
+		f := assemble_parquet_file(bomb_schema, i64(nv), {{elem = bomb_schema[1], path = {"x"}, codec = .Uncompressed, num_values = i64(nv), pages = pg}})
+		defer delete(f)
+		df, is_df := parquet.validate(f).(tape.Fault)
+		testing.expect(t, is_df && df.detail == 11)
+	}
 }
 
 @(test)
@@ -867,6 +847,23 @@ parquet_safety_filter_stats_and_schema_regressions :: proc(t: ^testing.T) {
 		elems, serr := parquet.from_rules_description(&d)
 		testing.expect_value(t, serr, rules.Schema_Map_Error.Unsupported_Rule)
 		testing.expect(t, elems == nil)
+		// B163 G072-F01/R1-C9/G072-F02: oob object/array, Node_Index(-2), invalid Decimal p/sc -> Unsupported_Rule.
+		mems[0].node = rules.Node_Index(-2)
+		e_neg, s_neg := parquet.from_rules_description(&d)
+		testing.expect(t, e_neg == nil && s_neg == .Unsupported_Rule)
+		append(&d.nodes, rules.Node{})
+		mems[0].node = 1
+		for bad_n in ([]rules.Node{
+			{kinds = {.Object}, object = 99, array = -1},
+			{kinds = {.Array}, object = -1, array = 99},
+			{kinds = {.Number}, scalar = {kind = .Decimal, precision = 0, scale = 0}, object = -1, array = -1},
+			{kinds = {.Number}, scalar = {kind = .Decimal, precision = 77, scale = 0}, object = -1, array = -1},
+			{kinds = {.Number}, scalar = {kind = .Decimal, precision = 10, scale = 77}, object = -1, array = -1},
+		}) {
+			d.nodes[1] = bad_n
+			e2, s2 := parquet.from_rules_description(&d)
+			testing.expect(t, e2 == nil && s2 == .Unsupported_Rule)
+		}
 	}
 
 	// 7. Unfiltered `parquet.scan` Case C row-index preservation (`[5]` and multi-path `[1].a`, `[8].b`) across RowGroups.
@@ -1217,111 +1214,86 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, i64(rn7.bits), i64(207))
 	}
 
-	// 4. Case C column-pruned scan with duplicate kept column names (`[a, a, b]` and 64-col `[a, a, c2..c63]`) under .First & .Last.
+	// 4. Case C column-pruned scan with duplicate kept column names (3-col `[a, a, b]` and 64-col `[a, a, c2..c63]`) under .First, .Last, and .Group.
 	{
-		// 4a: 3-column `[a, a, b]` with 3 rows; demand `[0].a` and `[1].a` prunes `b` and compacts duplicate `a`.
-		schema := [4]parquet.Schema_Element{
-			{name = "schema", repetition = .None, converted = .None, num_children = 3, has_children = true},
-			{name = "a", has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
-			{name = "a", has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
-			{name = "b", has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
-		}
 		a0_raw := transmute([12]u8)[3]i32le{1, 2, 3}
 		a1_raw := transmute([12]u8)[3]i32le{10, 20, 30}
 		b_raw := transmute([12]u8)[3]i32le{100, 200, 300}
 		pa0 := make_page_v1(a0_raw[:], .Uncompressed, 3, .Plain); defer delete(pa0)
 		pa1 := make_page_v1(a1_raw[:], .Uncompressed, 3, .Plain); defer delete(pa1)
 		pb := make_page_v1(b_raw[:], .Uncompressed, 3, .Plain); defer delete(pb)
-		p_a := [1]string{"a"}
-		p_b := [1]string{"b"}
-		pq := assemble_parquet_file(schema[:], 3, {
-			{elem = schema[1], path = p_a[:], codec = .Uncompressed, num_values = 3, pages = pa0},
-			{elem = schema[2], path = p_a[:], codec = .Uncompressed, num_values = 3, pages = pa1},
-			{elem = schema[3], path = p_b[:], codec = .Uncompressed, num_values = 3, pages = pb},
-		})
-		defer delete(pq)
-
 		p0 := []tape.Step{tape.Index(0), tape.Name("a")}
 		p1 := []tape.Step{tape.Index(1), tape.Name("a")}
 		dem, derr := tape.demand_of({p0, p1})
 		testing.expect_value(t, derr, nil)
 		defer tape.destroy_demand(&dem)
 
-		Case_Dup :: struct {
-			dups:  tape.Duplicates,
-			want0: i64,
-			want1: i64,
-		}
-		for tc in ([2]Case_Dup{{.First, 1, 2}, {.Last, 10, 20}}) {
-			sdoc, serr := parquet.scan(pq, &dem, .Parquet, {}, {dups = tc.dups})
-			testing.expect_value(t, serr, nil)
-			defer tape.destroy(&sdoc)
-
-			a0, pr0, ok0 := tape.answer({doc = &sdoc}, 0, 0)
-			testing.expect(t, ok0 && pr0 == .Found)
-			n0, _ := tape.node_number(&sdoc, a0)
-			testing.expect_value(t, i64(n0.bits), tc.want0)
-
-			a1, pr1, ok1 := tape.answer({doc = &sdoc}, 1, 0)
-			testing.expect(t, ok1 && pr1 == .Found)
-			n1, _ := tape.node_number(&sdoc, a1)
-			testing.expect_value(t, i64(n1.bits), tc.want1)
-
-			// Every row object must have CONTAINER_PARTIAL, raw count 3, and .Not_Loaded on pruned `b`.
-			for r in 0 ..< 3 {
-				row_n, rpr := tape.element({doc = &sdoc}, tape.ROOT, r)
-				testing.expect_value(t, rpr, tape.Presence.Found)
-				testing.expect(t, (sdoc.nodes[row_n].spelling & tape.CONTAINER_PARTIAL) != 0)
-				testing.expect_value(t, sdoc.nodes[row_n].spelling & tape.MAX_CHILDREN, u16(3))
-				_, bpr := tape.member({doc = &sdoc}, row_n, "b")
-				testing.expect_value(t, bpr, tape.Presence.Not_Loaded)
+		Case_Dup :: struct { dups: tape.Duplicates, want0, want1: i64 }
+		for ncols in ([2]int{3, 64}) {
+			sch := make([]parquet.Schema_Element, 1 + ncols); defer delete(sch)
+			sch[0] = {name = "schema", num_children = i32(ncols), has_children = true}
+			names := make([]string, ncols); defer { for nm in names { delete(nm) }; delete(names) }
+			paths := make([][1]string, ncols); defer delete(paths)
+			specs := make([]Raw_Column_Spec, ncols); defer delete(specs)
+			for i in 0 ..< ncols {
+				if i < 2 {
+					names[i] = strings.clone("a")
+				} else {
+					tmp: [dynamic]u8; defer delete(tmp)
+					append(&tmp, 'c'); append_int(&tmp, i)
+					names[i] = strings.clone(string(tmp[:]))
+				}
+				sch[1 + i] = {name = names[i], has_type = true, phys_type = .Int32, repetition = .Required}
+				paths[i] = {names[i]}
+				specs[i] = {elem = sch[1 + i], path = paths[i][:], codec = .Uncompressed, num_values = 3, pages = pa0 if i == 0 else pa1 if i == 1 else pb}
+			}
+			pq := assemble_parquet_file(sch, 3, specs); defer delete(pq)
+			for tc in ([2]Case_Dup{{.First, 1, 2}, {.Last, 10, 20}}) {
+				sdoc, serr := parquet.scan(pq, &dem, .Parquet, {}, {dups = tc.dups})
+				testing.expect_value(t, serr, nil); defer tape.destroy(&sdoc)
+				a0, pr0, ok0 := tape.answer({doc = &sdoc}, 0, 0)
+				testing.expect(t, ok0 && pr0 == .Found)
+				n0, _ := tape.node_number(&sdoc, a0); testing.expect_value(t, i64(n0.bits), tc.want0)
+				a1, pr1, ok1 := tape.answer({doc = &sdoc}, 1, 0)
+				testing.expect(t, ok1 && pr1 == .Found)
+				n1, _ := tape.node_number(&sdoc, a1); testing.expect_value(t, i64(n1.bits), tc.want1)
+				for r in 0 ..< 3 {
+					row_n, rpr := tape.element({doc = &sdoc}, tape.ROOT, r)
+					testing.expect_value(t, rpr, tape.Presence.Found)
+					testing.expect(t, (sdoc.nodes[row_n].spelling & tape.CONTAINER_PARTIAL) != 0)
+					testing.expect_value(t, sdoc.nodes[row_n].spelling & tape.MAX_CHILDREN, u16(ncols))
+					_, cpr := tape.member({doc = &sdoc}, row_n, names[ncols - 1])
+					testing.expect_value(t, cpr, tape.Presence.Not_Loaded)
+				}
+			}
+			if ncols == 3 {
+				// G016-F02 / G017-F01: .Group keeps both duplicate `a` occurrences in document order.
+				gdem, gderr := tape.demand_of({{tape.All{}, tape.Name("a")}}); testing.expect_value(t, gderr, nil); defer tape.destroy_demand(&gdem)
+				gdoc, gerr := parquet.scan(pq, &gdem, .Parquet, {}, {dups = .Group})
+				testing.expect_value(t, gerr, nil); defer tape.destroy(&gdoc)
+				gn0, gp0, go0 := tape.answer({doc = &gdoc}, 0, 0)
+				gn1, gp1, go1 := tape.answer({doc = &gdoc}, 0, 1)
+				gv0, _ := tape.node_number(&gdoc, gn0)
+				gv1, _ := tape.node_number(&gdoc, gn1)
+				testing.expect(t, go0 && gp0 == .Found && i64(gv0.bits) == 1 && go1 && gp1 == .Found && i64(gv1.bits) == 10, "G016-F02 .Group order")
+				// G016-F03: serial scan rejects slab bytes past mem_limit even when value nodes fill it exactly.
+				_, m_err := parquet.scan(pq, &gdem, .Parquet, {}, {budget = {memory = 3 * 16}})
+				mex, is_mex := m_err.(tape.Exceeded)
+				testing.expect(t, is_mex && mex.kind == .Memory, "G016-F03 exact node mem")
 			}
 		}
-
-		// 4b: 64-column `[a, a, c2..c63]` with 3 rows; verify compaction + partial stamping across wide schema.
-		ncols64 :: 64
-		sch64 := make([]parquet.Schema_Element, 1 + ncols64); defer delete(sch64)
-		sch64[0] = {name = "schema", repetition = .None, converted = .None, num_children = ncols64, has_children = true}
-		names64 := make([]string, ncols64)
-		defer {
-			for nm in names64 { delete(nm) }
-			delete(names64)
+		// R1 C6: [d (Date), d (Int32)] with dups=.Last must not leave .Tag set.
+		dsch := [3]parquet.Schema_Element{
+			{name = "schema", num_children = 2, has_children = true},
+			{name = "d", has_type = true, phys_type = .Int32, repetition = .Required, converted = .Date},
+			{name = "d", has_type = true, phys_type = .Int32, repetition = .Required},
 		}
-		paths64 := make([][1]string, ncols64); defer delete(paths64)
-		specs64 := make([]Raw_Column_Spec, ncols64); defer delete(specs64)
-		for i in 0 ..< ncols64 {
-			if i == 0 || i == 1 {
-				names64[i] = strings.clone("a")
-			} else {
-				tmp: [dynamic]u8; defer delete(tmp)
-				append(&tmp, 'c')
-				append_int(&tmp, i)
-				names64[i] = strings.clone(string(tmp[:]))
-			}
-			sch64[1 + i] = {name = names64[i], has_type = true, phys_type = .Int32, repetition = .Required, converted = .None}
-			paths64[i] = {names64[i]}
-			pg := pa0 if i == 0 else pa1 if i == 1 else pb
-			specs64[i] = {elem = sch64[1 + i], path = paths64[i][:], codec = .Uncompressed, num_values = 3, pages = pg}
-		}
-		pq64 := assemble_parquet_file(sch64, 3, specs64)
-		defer delete(pq64)
-		for tc in ([2]Case_Dup{{.First, 1, 2}, {.Last, 10, 20}}) {
-			sdoc, serr := parquet.scan(pq64, &dem, .Parquet, {}, {dups = tc.dups})
-			testing.expect_value(t, serr, nil)
-			defer tape.destroy(&sdoc)
-			a0, pr0, ok0 := tape.answer({doc = &sdoc}, 0, 0)
-			testing.expect(t, ok0 && pr0 == .Found)
-			n0, _ := tape.node_number(&sdoc, a0)
-			testing.expect_value(t, i64(n0.bits), tc.want0)
-			for r in 0 ..< 3 {
-				row_n, rpr := tape.element({doc = &sdoc}, tape.ROOT, r)
-				testing.expect_value(t, rpr, tape.Presence.Found)
-				testing.expect(t, (sdoc.nodes[row_n].spelling & tape.CONTAINER_PARTIAL) != 0)
-				testing.expect_value(t, sdoc.nodes[row_n].spelling & tape.MAX_CHILDREN, u16(ncols64))
-				_, cpr := tape.member({doc = &sdoc}, row_n, "c63")
-				testing.expect_value(t, cpr, tape.Presence.Not_Loaded)
-			}
-		}
+		pd := [1]string{"d"}
+		dpq := assemble_parquet_file(dsch[:], 3, {{elem = dsch[1], path = pd[:], codec = .Uncompressed, num_values = 3, pages = pa0}, {elem = dsch[2], path = pd[:], codec = .Uncompressed, num_values = 3, pages = pa1}})
+		defer delete(dpq)
+		ddoc, dderr := parquet.build(dpq, .Parquet, {dups = .Last})
+		testing.expect_value(t, dderr, nil); defer tape.destroy(&ddoc)
+		testing.expect(t, .Tag not_in ddoc.present, "R1 C6 dropped Date column tag")
 	}
 
 	// 5. Parquet nested MAP duplicate-key parity (validate, records_validate, build, filtered scan_nested) & SPELLING_LAX filter matching.
@@ -2496,4 +2468,45 @@ parquet_decimal128_and_decimal256_exact_json_and_query_write :: proc(t: ^testing
 	testing.expect_value(t, rt[1].phys_type, parquet.Physical_Type.Int64) // p=17 <= 18 -> Int64
 	testing.expect_value(t, rt[2].phys_type, parquet.Physical_Type.Fixed_Len_Byte_Array)
 	testing.expect_value(t, rt[2].type_length, i32(32)) // p=45 > 38 -> FLBA(32)
+
+	// B166 G044-F01: Float & Boolean annotated logical.kind = .Null decode to null.
+	nf_sc := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 2, has_children = true},
+		{name = "f", has_type = true, phys_type = .Float, repetition = .Required, converted = .None, logical = {kind = .Null}},
+		{name = "b", has_type = true, phys_type = .Boolean, repetition = .Required, converted = .None, logical = {kind = .Null}},
+	}
+	f_pg := make_page_v1([]u8{0,0,0,0, 0,0,0,0}, .Uncompressed, 2, .Plain); defer delete(f_pg)
+	b_pg := make_page_v1([]u8{0x03}, .Uncompressed, 2, .Plain); defer delete(b_pg)
+	nf_pq := assemble_parquet_file(nf_sc, 2, {
+		{elem = nf_sc[1], path = {"f"}, codec = .Uncompressed, num_values = 2, pages = f_pg},
+		{elem = nf_sc[2], path = {"b"}, codec = .Uncompressed, num_values = 2, pages = b_pg},
+	})
+	defer delete(nf_pq)
+	nf_doc, nf_err := parquet.build(nf_pq); testing.expect_value(t, nf_err, nil); defer tape.destroy(&nf_doc)
+	testing.expect(t, nf_doc.nodes[3].kind == .Null && nf_doc.nodes[5].kind == .Null)
+	// B166 C3/C4/C5: step budget per value, all-null invalid enc, V2 mismatched num_nulls/rep_len.
+	i32_sc := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+		{name = "x", has_type = true, phys_type = .Int32, repetition = .Optional, converted = .None},
+	}
+	raw40: [46]u8; raw40[0] = 2; raw40[4] = 20; raw40[5] = 1
+	p10_ok := make_page_v1(raw40[:], .Uncompressed, 10, .Plain); defer delete(p10_ok)
+	p10_pq := assemble_parquet_file(i32_sc, 10, {{elem = i32_sc[1], path = {"x"}, codec = .Uncompressed, num_values = 10, pages = p10_ok}})
+	defer delete(p10_pq)
+	c3e, is_c3 := parquet.validate(p10_pq, .Parquet, {budget = {steps = 5}}).(tape.Exceeded)
+	testing.expect(t, is_c3 && c3e.kind == .Steps)
+	an_def := make_rle_u32({0, 0}, 1); defer delete(an_def)
+	an_pay: [dynamic]u8; defer delete(an_pay); append_u32le(&an_pay, u32(len(an_def))); append(&an_pay, ..an_def)
+	for bad_enc in ([]parquet.Encoding{.Rle, parquet.Encoding(999)}) {
+		bp := make_page_v1(an_pay[:], .Uncompressed, 2, bad_enc); defer delete(bp)
+		bf := assemble_parquet_file(i32_sc, 2, {{elem = i32_sc[1], path = {"x"}, codec = .Uncompressed, num_values = 2, pages = bp}})
+		defer delete(bf)
+		bfe, is_bf := parquet.validate(bf).(tape.Fault)
+		testing.expect(t, is_bf && bfe.detail == 8)
+	}
+	v2_bad := make_page_v2(nil, an_def, nil, .Uncompressed, 2, 1, 2, .Plain, false); defer delete(v2_bad)
+	v2_pq := assemble_parquet_file(i32_sc, 2, {{elem = i32_sc[1], path = {"x"}, codec = .Uncompressed, num_values = 2, pages = v2_bad}})
+	defer delete(v2_pq)
+	v2f, is_v2 := parquet.validate(v2_pq).(tape.Fault)
+	testing.expect(t, is_v2 && v2f.detail == 5)
 }

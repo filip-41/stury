@@ -40,6 +40,11 @@ wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocato
 	w.allocator = allocator
 	if len(errors) == 0 {
 		w.plan = jq.analyze(inner, {materialize_each = true}, allocator)
+		if w.plan.contract.allocator.procedure == nil {
+			jq.destroy_program(inner)
+			free(w, allocator)
+			return nil, OOM_JQ_ERRORS[:]
+		}
 		w.has_plan = true
 	}
 	return w, errors
@@ -87,17 +92,26 @@ jq_compile_error_message :: proc(errors: []jq.Compile_Error, allocator := contex
 		return ""
 	}
 	b := strings.builder_make(0, 128, allocator)
+	last_src := ""
+	last_off, line, col := 0, 1, 1
 	for e, i in errors {
 		if i > 0 {
 			strings.write_string(&b, "; ")
 		}
-		if len(src) > 0 && e.kind == .Located && e.loc.start >= 0 {
-			off := min(e.loc.start, len(src))
-			line, col := 1, 1
-			for j in 0 ..< off {
-				if src[j] == '\n' { line += 1; col = 1 } else { col += 1 }
+		esrc := e.src if len(e.src) > 0 else src
+		if len(esrc) > 0 && e.kind == .Located && e.loc.start >= 0 {
+			off := min(e.loc.start, len(esrc))
+			if raw_data(esrc) != raw_data(last_src) || len(esrc) != len(last_src) || off < last_off {
+				last_src, last_off, line, col = esrc, 0, 1, 1
 			}
+			for j in last_off ..< off {
+				if esrc[j] == '\n' { line += 1; col = 1 } else { col += 1 }
+			}
+			last_off = off
+			if len(e.file) > 0 { fmt.sbprintf(&b, "%s:", e.file) }
 			fmt.sbprintf(&b, "%d:%d: ", line, col)
+		} else if len(e.file) > 0 {
+			fmt.sbprintf(&b, "%s: ", e.file)
 		}
 		strings.write_string(&b, e.msg)
 	}

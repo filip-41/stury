@@ -309,7 +309,7 @@ scaled_workers :: #force_inline proc "contextless" (threads, mult: int) -> int {
 	return min(threads, max(int) / mult - 1) + 1
 }
 
-@(private = "file", require_results)
+@(require_results)
 chunk_want :: proc "contextless" (runner: ^Runner, n: u64, per_thread, min_from: int) -> int {
 	threads, ok := runner_ready(runner)
 	if !ok || n == 0 {
@@ -360,6 +360,46 @@ record_chunk_count :: proc "contextless" (runner: ^Runner, n, limit: int) -> int
 	return want
 }
 
+// Splits `src[pos:limit_end]` into up to `want` chunks (capped by `len(chunks)`), snapping each interior cut
+// forward via `snap(src, target, limit_end, ctx)`. Returns `nc` (`nc < 2` falls back to serial).
+@(require_results)
+cut_chunks_with :: #force_inline proc "contextless" (
+	src: []u8, pos, limit_end: u64, chunks: []Record_Chunk, want_in: int, ctx: $C,
+	$snap: proc "contextless" (src: []u8, target, limit_end: u64, ctx: C) -> (u64, bool),
+) -> (nc: int) {
+	want := min(want_in, len(chunks))
+	if limit_end <= pos || want < 2 {
+		return 0
+	}
+	rem := limit_end - pos
+	step, extra := rem / u64(want), rem % u64(want)
+	lo, target := pos, pos
+	// Invariants: `want <= rem` so `step >= 1` and `target < limit_end` for all `k < want - 1`; `nc <= k < want <= len(chunks)`.
+	#no_bounds_check for k in 0 ..< want {
+		hi := limit_end
+		if k < want - 1 {
+			target += step + u64(u64(k) < extra)
+			if target <= lo {
+				continue
+			}
+			if cut, found := snap(src, target, limit_end, ctx); found {
+				hi = cut
+			} else {
+				hi = limit_end
+			}
+		}
+		if hi > lo {
+			chunks[nc] = {lo = lo, hi = hi, end_pos = hi}
+			nc += 1
+			lo = hi
+		}
+		if lo >= limit_end {
+			break
+		}
+	}
+	return nc
+}
+
 // Cuts `src[pos:]` into non-empty chunks separated at `delim`. Every chunk `k > 0` starts 1 byte past `delim`, so
 // `src[chunks[k].lo - 1] == delim` (relied upon by `.Seq` framing). `limit <= 0` sizes for unbounded validation
 // (`VALIDATE_CHUNKS_PER_THREAD`, `PARALLEL_FROM / 16`); `limit > 0` sizes for bounded batches via `record_chunk_count`.
@@ -377,34 +417,11 @@ cut_delim_chunks :: proc "contextless" (src: []u8, pos: u64, delim: u8, runner: 
 	} else {
 		want = chunk_want(runner, rem, VALIDATE_CHUNKS_PER_THREAD, PARALLEL_FROM)
 	}
-	want = min(want, len(chunks))
-	if want < 2 {
-		return 0
+	snap_delim :: proc "contextless" (s: []u8, target, lim: u64, d: u8) -> (u64, bool) #no_bounds_check {
+		if i := kernel.index_byte(s[target:lim], d); i >= 0 {
+			return target + u64(i) + 1, true
+		}
+		return 0, false
 	}
-	step, extra := rem / u64(want), rem % u64(want)
-	lo, target := pos, pos
-	// Invariants: `want <= rem` so `step >= 1` and `target < n` for all `k < want - 1`; `nc <= k < want <= len(chunks)`.
-	#no_bounds_check for k in 0 ..< want {
-		hi := n
-		if k < want - 1 {
-			target += step + u64(u64(k) < extra)
-			if target <= lo {
-				continue
-			}
-			if i := kernel.index_byte(src[target:], delim); i >= 0 {
-				hi = target + u64(i) + 1
-			} else {
-				hi = n
-			}
-		}
-		if hi > lo {
-			chunks[nc] = {lo = lo, hi = hi, end_pos = hi}
-			nc += 1
-			lo = hi
-		}
-		if lo >= n {
-			break
-		}
-	}
-	return nc
+	return cut_chunks_with(src, pos, n, chunks, want, delim, snap_delim)
 }

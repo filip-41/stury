@@ -132,7 +132,7 @@ number_blocks_run :: #force_inline proc "contextless" (p, end: [^]u8, dep, floor
 			// `dot_at` is nil. When this block starts with `,`, advance `start` past it (`q[1:]`) branchlessly.
 			start = start[(pk >> 63) & comma & 1:]
 			// A number's end is the byte after its last, a comma or a close. The end at `p` is the number the hook was
-			// given before this state.
+			// given before this state. `~u64(q == p)` clears bit 0 on the entry block (`u64(bool)` is 0 or 1).
 			t := Block_Tokens{q, after_num & ~num & ~u64(q == p), dot, open | comma, open, close}
 			when !LAX && H == build.Builder {
 				if on == build.builder_hook {

@@ -1,5 +1,6 @@
 package sq_tests
 
+import "core:fmt"
 import "core:testing"
 import "stury:lang/sq"
 import "stury:testkit"
@@ -44,6 +45,12 @@ closed_shape_field_reads_checked_at_compile_time :: proc(t: ^testing.T) {
 	expect_field_err(t, SVC + `input: Service; match input { s -> s.nmae }`, "shape 'Service' has no field 'nmae'; did you mean 'name'?")
 	expect_field_err(t, SVC + `input: Service; match input { ~p{ owner } -> owner.idd }`, "type has no field 'idd'; did you mean 'id'?")
 	expect_field_err(t, SVC + `source svcs: [Service] = 's.json'; sources["svcs"][0].nmae`, "shape 'Service' has no field 'nmae'; did you mean 'name'?")
+	expect_field_err(t, SVC + `input: { flag: bool, a: Service, b: Service }; (if input.flag then input.a else input.b).nmae`, "shape 'Service' has no field 'nmae'; did you mean 'name'?")
+	expect_field_err(t, SVC + `input: { k: int, a: Service, b: Service }; (if input.k == 1 then input.a elif input.k == 2 then input.b else input.a).nmae`, "shape 'Service' has no field 'nmae'; did you mean 'name'?")
+	expect_field_err(t, SVC + `input: { k: int, a: Service, b: Service }; (match input.k { 1 -> input.a, _ -> input.b }).nmae`, "shape 'Service' has no field 'nmae'; did you mean 'name'?")
+	expect_field_err(t, SVC + `input: Service; (match input { s -> s }).nmae`, "shape 'Service' has no field 'nmae'; did you mean 'name'?")
+	expect_field_err(t, SVC + `def pick(x): Service = x; pick(input).nmae`, "shape 'Service' has no field 'nmae'; did you mean 'name'?")
+	expect_field_err(t, SVC + `def get_svc(s: Service) = s; get_svc(input).nmae`, "shape 'Service' has no field 'nmae'; did you mean 'name'?")
 
 	// Declared, open, map, any, unknown, facts, attributes, heterogeneous `??`, and update targets never error.
 	ok_srcs := [?]string{
@@ -62,4 +69,12 @@ closed_shape_field_reads_checked_at_compile_time :: proc(t: ^testing.T) {
 		`input: { a: int }; for x in [input] { yield x.b }`,
 	}
 	for src in ok_srcs { expect_compiles(t, src) }
+
+	// G110-F01: 30-deep diamond shape compiles cleanly via named-shape memoization.
+	diamond: [dynamic]u8; defer delete(diamond)
+	append(&diamond, ..transmute([]u8)string("shape S0 { v: int } "))
+	buf: [64]u8
+	for i in 1 ..= 30 { append(&diamond, ..transmute([]u8)fmt.bprintf(buf[:], "shape S%d {{ a: S%d, b: S%d }} ", i, i - 1, i - 1)) }
+	append(&diamond, ..transmute([]u8)string("input: S30; input.a.a"))
+	expect_compiles(t, string(diamond[:]))
 }

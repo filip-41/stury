@@ -1,7 +1,6 @@
 package dsv
 
 import "base:runtime"
-import "core:bytes"
 import "core:slice"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -19,10 +18,11 @@ import "stury:lib/ops/write"
 @(private, require_results)
 table :: proc(out: ^write.Out, doc: ^tape.Document, target: ^tape.Format, cells: Cells, d: tape.Dsv_Options, verbatim: bool, opts: write.Options, allocator: runtime.Allocator) -> (dropped: tape.Facts, err: write.Error) {
 	holds := target.facts if d.comment != 0 else {}
-	t := Table_Write{out = out, cells = cells, d = d, native = doc.format.options == .Dsv, whole = .Held not_in doc.flags}
+	tables: Cell_Tables
+	t := Table_Write{out = out, cells = cells, d = d, tables = &tables, native = doc.format != nil && doc.format.options == .Dsv, whole = .Held not_in doc.flags}
 	t.verbatim = verbatim && t.native && t.whole && .Tolerated not_in doc.flags
 	t.translate = !t.verbatim && t.native && t.whole && !d.infer
-	init_cell_tables(&t.tables, cells, d)
+	init_cell_tables(&tables, cells, d)
 	return table_run(&t, doc, holds, opts, opts.sort_keys, allocator)
 }
 
@@ -70,13 +70,13 @@ Table_Write :: struct {
 	// The document is a delimited text read whole under other options, with no `infer`, so a run of its plain cells
 	// is its source bytes with the delimiters replaced where they hold no byte the target must quote or escape.
 	translate:   bool,
-	tables:      Cell_Tables,
+	tables:      ^Cell_Tables,
 	keys_at:     [dynamic]tape.Node_Index, // the key of each column of the header
 	// Kept column indices in output order under `sort_keys` or duplicate-header drops, else nil for `0 ..< width`.
 	order:       []int,
 	col_names:   [dynamic]string, // object header names in output order (non-delimited, non-stream tables)
 	owned_names: [dynamic]string, // cloned header names backed by `w.scratch` to free in `table_run`
-	col_slots:   []u32, // open-addressing hash map `name -> col + 1` when `width > HEADER_HASH_MIN`
+	col_slots:   []u32, // open-addressing hash map `name -> col + 1` when `width > tape.SMALL_OBJECT`
 	row_vals:    []tape.Node_Index, // reusable per-row value slots for slow-path object rows
 }
 
@@ -101,10 +101,11 @@ row_facts :: #force_inline proc "contextless" (w: ^write.Tree, at: tape.Node_Ind
 	return w.facts[lo:w.fact]
 }
 
-// Ends a line, with CR LF under `crlf`.
+// Ends a line, with CR LF under `crlf`, marking the output as started.
 @(private = "file")
 put_line_end :: #force_inline proc(t: ^Table_Write) {
 	put_line_end_out(t.out, t.d.crlf)
+	t.started = true
 }
 
 // Writes the table at `w.i`: its comment lines, its header and its records, the columns by their names under
@@ -165,7 +166,6 @@ table_rows :: proc(t: ^Table_Write, sort_keys: bool) {
 				return
 			}
 			put_line_end(t)
-			t.started = true
 		}
 	} else if header.delimited || header.node == tape.NO_NODE {
 		for at := first; at < end && t.out.err == nil; at = tape.node_after(doc, at) {
@@ -233,7 +233,6 @@ table_header_line :: #force_no_inline proc(t: ^Table_Write, h: Header) -> bool {
 		}
 	}
 	put_line_end(t)
-	t.started = true
 	return true
 }
 
@@ -290,24 +289,17 @@ table_record_object_slow :: #force_no_inline proc(t: ^Table_Write, at: tape.Node
 		t.row_vals = rv
 	}
 	use_stream := t.stream != nil && t.stream.known
-	if use_stream && h.width > HEADER_HASH_MIN && len(t.col_slots) == 0 {
-		n := 32
-		for n < 2 * h.width {
-			n *= 2
-		}
-		sl, serr := make([]u32, n, w.allocator)
-		if serr = hook.took(serr, raw_data(sl), n); serr != nil {
+	if use_stream && h.width > tape.SMALL_OBJECT && len(t.col_slots) == 0 {
+		if serr := slots_grow(&t.col_slots, t.stream.names[:], w.allocator); serr != nil {
 			w.err = serr
 			return false
 		}
-		slots_insert_strings(sl, t.stream.names[:])
-		t.col_slots = sl
 	}
 	vals := t.row_vals[:h.width]
 	slice.fill(vals, tape.NO_NODE)
 	names := t.stream.names[:] if use_stream else t.col_names[:]
 	record_end := at + tape.Node_Index(node.n)
-	keep_first := doc.format.dups == .First
+	keep_first := doc.format != nil && doc.format.dups == .First
 	extra := false
 	for k := at + 1; k < record_end; {
 		kn := doc.nodes[k]
@@ -344,6 +336,10 @@ table_record_object_slow :: #force_no_inline proc(t: ^Table_Write, at: tape.Node
 		}
 		k = next_k
 	}
+	// A stream's header is its first row's, so a key it lacks has no column, and a key repeated has none for its second.
+	if t.stream != nil && extra {
+		return table_refuse(w, at, .Row_Keys)
+	}
 	if h.width == 1 && (vals[0] == tape.NO_NODE || doc.nodes[vals[0]].kind == .Null) {
 		return table_refuse(w, at, .No_Spelling)
 	}
@@ -359,10 +355,6 @@ table_record_object_slow :: #force_no_inline proc(t: ^Table_Write, at: tape.Node
 		if !put_cell_of(t, value, j) {
 			return false
 		}
-	}
-	// A stream's header is its first row's, so a key it lacks has no column, and a key repeated has none for its second.
-	if t.stream != nil && extra {
-		return table_refuse(w, at, .Row_Keys)
 	}
 	return true
 }
@@ -382,7 +374,6 @@ write_delimited_row :: proc(t: ^Table_Write, at: tape.Node_Index, h: Header) -> 
 			return false
 		}
 		put_line_end(t)
-		t.started = true
 		return true
 	}
 	if t.order == nil {
@@ -394,7 +385,6 @@ write_delimited_row :: proc(t: ^Table_Write, at: tape.Node_Index, h: Header) -> 
 				return false
 			}
 			put_line_end(t)
-			t.started = true
 			return true
 		}
 		for j in 0 ..< count {
@@ -419,7 +409,6 @@ write_delimited_row :: proc(t: ^Table_Write, at: tape.Node_Index, h: Header) -> 
 		}
 	}
 	put_line_end(t)
-	t.started = true
 	return true
 }
 
@@ -457,7 +446,6 @@ write_object_row :: proc(t: ^Table_Write, at: tape.Node_Index, h: Header) -> boo
 				}
 			}
 			put_line_end(t)
-			t.started = true
 			return true
 		}
 	}
@@ -465,7 +453,6 @@ write_object_row :: proc(t: ^Table_Write, at: tape.Node_Index, h: Header) -> boo
 		return false
 	}
 	put_line_end(t)
-	t.started = true
 	return true
 }
 
@@ -474,28 +461,28 @@ write_object_row :: proc(t: ^Table_Write, at: tape.Node_Index, h: Header) -> boo
 // dropped.
 @(private = "file")
 put_comments :: proc(t: ^Table_Write, facts: []tape.Fact, kind: tape.Fact_Kind, drop: tape.Facts) {
-	LINE_ENDS :: []u8{'\r', '\n'}
 	w := t.w
 	if t.d.comment == 0 {
 		return
 	}
 	for f in facts {
+		if t.out.err != nil {
+			return
+		}
 		if f.kind != kind {
 			w.dropped += {f.kind} & drop & w.holds
 			continue
 		}
 		body, _ := write.comment_body(w.doc, f)
-		for {
-			line := bytes.index_any(body, LINE_ENDS)
+		for rem := body; t.out.err == nil; {
+			line, rest, more := write.next_comment_line(rem)
 			write.put_byte(t.out, t.d.comment)
-			write.put(t.out, body[:line] if line >= 0 else body)
+			write.put(t.out, line)
 			put_line_end(t)
-			if line < 0 {
+			if !more {
 				break
 			}
-			skip := 2 if body[line] == '\r' && line + 1 < len(body) && body[line + 1] == '\n' else 1
-			body = body[line + skip:]
+			rem = rest
 		}
-		t.started = true
 	}
 }

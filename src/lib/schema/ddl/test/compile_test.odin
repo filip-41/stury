@@ -6,7 +6,6 @@ import "core:fmt"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
-import "stury:lib/schema/ddl"
 import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 import "stury:testkit/util"
@@ -148,11 +147,6 @@ test_check_expressions_under_three_valued_logic :: proc(t: ^testing.T) {
 	for f in fails {
 		expect_row(t, c, fmt.tprintf("{{%s,%s}}", PRODUCT, f), false)
 	}
-
-	strict := compile_error(t, PRODUCTS, {strict_checks = true})
-	testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
-	testing.expect_value(t, strict.table, "products")
-	ddl.error_destroy(&strict)
 }
 
 @(private = "file")
@@ -469,10 +463,6 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 		testing.expect_value(t, sql_ext(c).uncompiled_checks, 1)
 		expect_row(t, c, `{"a": 5, "b": 1}`, false)
 		expect_row(t, c, `{"a": 1, "b": 5}`, true)
-
-		strict := compile_error(t, sql, {strict_checks = true})
-		testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
-		ddl.error_destroy(&strict)
 	}
 
 	// Negated cross-column comparison: `CHECK (NOT (a >= b))` lowers to `a < b`.

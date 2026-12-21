@@ -51,6 +51,22 @@ hex4_value :: #force_inline proc "contextless" (h: [^]u8) -> u32 {
 	return ((p >> 8) | p) & 0xFFFF
 }
 
+// Parses `count` hexadecimal digits at `s[lo:]`, returning the value, failing byte index `at`, and `ok`.
+@(require_results)
+hex_run :: #force_inline proc "contextless" (s: []u8, lo, count: int) -> (r: u32, at: int, ok: bool) #no_bounds_check {
+	if lo < 0 || count < 0 || lo > len(s) || count > len(s) - lo {
+		return 0, lo, false
+	}
+	for k in lo ..< lo + count {
+		d := HEX_NIBBLE[s[k]]
+		if d > 15 {
+			return 0, k, false
+		}
+		r = (r << 4) | u32(d)
+	}
+	return r, lo + count, true
+}
+
 // Decodes a JSON escape starting at `\` (`e`), with `room` bytes left. Returns `n = 0` on error.
 @(require_results)
 string_escape :: #force_inline proc "contextless" (e: [^]u8, room: int) -> (r: rune, n: int) #no_bounds_check {

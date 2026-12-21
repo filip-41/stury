@@ -12,8 +12,20 @@ same_attrs :: proc(t: ^Html_Tree, x, y: ^Tree_Node) -> bool {
 			if !names_equal_tree(t, a.name, b.name) {
 				continue
 			}
-			va := decoded(t, a.value, 0)
-			if va == decoded(t, b.value, len(va)) {
+			ra, rb := decode_room_needed(a.value), decode_room_needed(b.value)
+			if ra < 0 || rb < 0 || ra > max(int) - rb {
+				t.oom = true
+				return false
+			}
+			if total := ra + rb; total > 0 {
+				if err := resize(&t.scratch, total); err != nil {
+					t.oom = true
+					return false
+				}
+			}
+			va, _ := decode(span_src(t, a.value), a.value, t.scratch[0:])
+			vb, _ := decode(span_src(t, b.value), b.value, t.scratch[ra:])
+			if va == vb {
 				continue outer
 			}
 			return false
@@ -88,13 +100,18 @@ clear_to_marker :: proc(t: ^Html_Tree) {
 }
 
 @(private)
-active_index :: proc(t: ^Html_Tree, n: u32) -> int {
-	#reverse for e, i in t.active {
+index_of :: #force_inline proc "contextless" (xs: []u32, n: u32) -> int {
+	#reverse for e, i in xs {
 		if e == n {
 			return i
 		}
 	}
 	return -1
+}
+
+@(private)
+active_index :: #force_inline proc(t: ^Html_Tree, n: u32) -> int {
+	return index_of(t.active[:], n)
 }
 
 @(private)

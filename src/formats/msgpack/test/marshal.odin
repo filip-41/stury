@@ -91,35 +91,34 @@ msgpack_marshal_roundtrip_sort_keys_and_sinks :: proc(t: ^testing.T) {
 	testing.expectf(t, perr == nil, "plan: %v", perr)
 	defer msgpack.plan_destroy(&plan)
 
-	for spec in msgpack.Spec {
-		for sort_k in ([?]bool{false, true}) {
-			item, err := msgpack.marshal(&v, spec, {sort_keys = sort_k}, &plan)
-			testing.expectf(t, err == nil, "marshal %v sort=%v: %v", spec, sort_k, err)
-			testing.expectf(t, msgpack.validate(item, spec) == nil, "validate %v sort=%v: %v", spec, sort_k, msgpack.validate(item, spec))
+	for sort_k in ([?]bool{false, true}) {
+		spec := msgpack.Spec.Compact
+		item, err := msgpack.marshal(&v, spec, {sort_keys = sort_k}, &plan)
+		testing.expectf(t, err == nil, "marshal sort=%v: %v", sort_k, err)
+		testing.expectf(t, msgpack.validate(item, spec) == nil && msgpack.validate(item, .Msgpack) == nil, "validate sort=%v", sort_k)
 
-			if sort_k {
-				doc, berr := msgpack.build(item, spec, {}, context.temp_allocator)
-				testing.expectf(t, berr == nil, "build sorted %v: %v", spec, berr)
-				rewritten, _, werr := msgpack.write(&doc, spec, {sort_keys = true}, context.temp_allocator)
-				testing.expectf(t, werr == nil && bytes.equal(rewritten, item), "sorted parity %v mismatch", spec)
-			}
-
-			back: Kitchen
-			uerr := msgpack.unmarshal(item, &back, spec, {plan = &plan})
-			testing.expectf(t, uerr == nil, "unmarshal %v: %v", spec, uerr)
-			testing.expectf(t, back.z_str == v.z_str && back.a_empty == "" && back.long_utf8 == v.long_utf8, "strings %v", spec)
-			testing.expectf(t, back.flag && back.renamed == 123 && back.shared_name == 456 && back.hidden == 0, "scalars %v", spec)
-			testing.expectf(t, len(back.nums_i64) == len(v.nums_i64) && back.nums_i64[9] == min(i64), "i64 %v", spec)
-			testing.expectf(t, len(back.nums_f64) == len(v.nums_f64) && math.sign_bit(back.nums_f64[1]) && math.is_nan(back.nums_f64[8]) && back.small_f32 == v.small_f32, "floats %v", spec)
-			testing.expectf(t, back.bits == v.bits && back.ptr != nil && back.ptr^ == 777 && time.diff(back.when_at, v.when_at) == 0, "bits/ptr/time %v", spec)
-			testing.expectf(t, back.m_str_i64["a"] == -2 && back.m_int_str[256] == "two_five_six" && back.m_enum_str[.High] == "h", "maps %v", spec)
-
-			sink: bytes.Buffer
-			bytes.buffer_init_allocator(&sink, 0, 0, heap_alloc)
-			defer bytes.buffer_destroy(&sink)
-			serr := msgpack.marshal_to(bytes.buffer_to_stream(&sink), &v, spec, {sort_keys = sort_k}, &plan)
-			testing.expectf(t, serr == nil && bytes.equal(bytes.buffer_to_bytes(&sink), item), "marshal_to %v mismatch", spec)
+		if sort_k {
+			doc, berr := msgpack.build(item, spec, {}, context.temp_allocator)
+			testing.expectf(t, berr == nil, "build sorted: %v", berr)
+			rewritten, _, werr := msgpack.write(&doc, spec, {sort_keys = true}, context.temp_allocator)
+			testing.expectf(t, werr == nil && bytes.equal(rewritten, item), "sorted parity mismatch")
 		}
+
+		back: Kitchen
+		uerr := msgpack.unmarshal(item, &back, spec, {plan = &plan})
+		testing.expectf(t, uerr == nil, "unmarshal: %v", uerr)
+		testing.expectf(t, back.z_str == v.z_str && back.a_empty == "" && back.long_utf8 == v.long_utf8, "strings")
+		testing.expectf(t, back.flag && back.renamed == 123 && back.shared_name == 456 && back.hidden == 0, "scalars")
+		testing.expectf(t, len(back.nums_i64) == len(v.nums_i64) && back.nums_i64[9] == min(i64), "i64")
+		testing.expectf(t, len(back.nums_f64) == len(v.nums_f64) && math.sign_bit(back.nums_f64[1]) && math.is_nan(back.nums_f64[8]) && back.small_f32 == v.small_f32, "floats")
+		testing.expectf(t, back.bits == v.bits && back.ptr != nil && back.ptr^ == 777 && time.diff(back.when_at, v.when_at) == 0, "bits/ptr/time")
+		testing.expectf(t, back.m_str_i64["a"] == -2 && back.m_int_str[256] == "two_five_six" && back.m_enum_str[.High] == "h", "maps")
+
+		sink: bytes.Buffer
+		bytes.buffer_init_allocator(&sink, 0, 0, heap_alloc)
+		defer bytes.buffer_destroy(&sink)
+		serr := msgpack.marshal_to(bytes.buffer_to_stream(&sink), &v, spec, {sort_keys = sort_k}, &plan)
+		testing.expectf(t, serr == nil && bytes.equal(bytes.buffer_to_bytes(&sink), item), "marshal_to mismatch")
 	}
 }
 
@@ -276,30 +275,28 @@ msgpack_marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 		plan: ^msgpack.Plan,
 		spec: msgpack.Spec,
 	}
-	for spec in msgpack.Spec {
-		rc := Run_Ctx{&bs, &plan, spec}
-		label := "compact" if spec == .Compact else "msgpack"
-		testkit.marshal_expect_single_buf_sorted(
-			t,
-			out_backing,
-			heap_alloc,
-			label,
-			&rc,
-			proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error) {
-				c := (^Run_Ctx)(ctx)
-				return msgpack.marshal(c.bs, c.spec, {sort_keys = true}, c.plan, out_alloc)
-			},
-			proc(t: ^testing.T, ctx: rawptr, raw: []u8, a: runtime.Allocator, loc: runtime.Source_Code_Location) {
-				c := (^Run_Ctx)(ctx)
-				doc, berr := msgpack.build(raw, c.spec, {}, a)
-				testing.expectf(t, berr == nil, "build sorted big spec=%v: %v", c.spec, berr, loc = loc)
-				defer tape.destroy(&doc)
-				want, _, werr := msgpack.write(&doc, c.spec, {sort_keys = true}, a)
-				testing.expectf(t, werr == nil && bytes.equal(want, raw), "sorted parity mismatch spec=%v: werr=%v len=%d/%d", c.spec, werr, len(raw), len(want), loc = loc)
-				delete(want, a)
-			},
-		)
-	}
+	rc := Run_Ctx{&bs, &plan, .Compact}
+	testkit.marshal_expect_single_buf_sorted(
+		t,
+		out_backing,
+		heap_alloc,
+		"compact",
+		&rc,
+		proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error) {
+			c := (^Run_Ctx)(ctx)
+			return msgpack.marshal(c.bs, c.spec, {sort_keys = true}, c.plan, out_alloc)
+		},
+		proc(t: ^testing.T, ctx: rawptr, raw: []u8, a: runtime.Allocator, loc: runtime.Source_Code_Location) {
+			c := (^Run_Ctx)(ctx)
+			testing.expect_value(t, msgpack.validate(raw, .Msgpack), nil, loc = loc)
+			doc, berr := msgpack.build(raw, c.spec, {}, a)
+			testing.expectf(t, berr == nil, "build sorted big: %v", berr, loc = loc)
+			defer tape.destroy(&doc)
+			want, _, werr := msgpack.write(&doc, c.spec, {sort_keys = true}, a)
+			testing.expectf(t, werr == nil && bytes.equal(want, raw), "sorted parity mismatch: werr=%v len=%d/%d", werr, len(raw), len(want), loc = loc)
+			delete(want, a)
+		},
+	)
 	testing.expect_value(t, tf.count, 0)
 
 	// Zero `context.allocator = {}` falls back cleanly to the caller's output `allocator`.

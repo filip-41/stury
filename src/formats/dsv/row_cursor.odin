@@ -18,12 +18,12 @@ Cell :: struct {
 	has_esc: bool,
 }
 
-// One row returned by `row_cursor_next` / `row_cursor_next_plain`.
+// One row returned by `row_cursor_next`.
 // `lo..hi` is the row span without its trailing LF or CRLF.
 Row :: struct {
 	lo, hi:     int,
 	had_quoted: bool,
-	plain:      bool, // set by `row_cursor_next_plain`: unquoted and free of `< 0x20`, `0x7f`, `"` and `\`
+	plain:      bool, // set when `CHECK_PLAIN` is true: unquoted and free of `< 0x20`, `0x7f`, `"` and `\`
 }
 
 // Stateful 64-byte SIMD cursor scanning strict delimited rows in monotonic text order.
@@ -44,6 +44,9 @@ row_cursor_init :: #force_inline proc "contextless" () -> Row_Cursor {
 }
 
 // Scans the next non-empty row in `src[pos^:end]` under `spec` and `delim`, filling `cells[:len(cells)]`.
+// When `CHECK_PLAIN` is true, also computes `row.plain` (unquoted and free of `< 0x20`, `0x7f`, `"` and `\`) in the
+// same 64-byte SIMD block load.
+// Precondition: `delim` must not be `'\r'`, `'\n'`, `'"'` (for `.Csv`), or `'\\'` (for `.Tsv`).
 // Returns `ok = false, astray = false` at EOF, or `astray = true` on any strict syntax, quote, escape, or width fault.
 @(require_results)
 row_cursor_next :: #force_inline proc "contextless" (
@@ -54,31 +57,12 @@ row_cursor_next :: #force_inline proc "contextless" (
 	spec: Spec,
 	delim: u8,
 	cells: []Cell,
+	$CHECK_PLAIN: bool,
 ) -> (row: Row, ok, astray: bool) #no_bounds_check {
 	switch spec {
-	case .Csv:   return scan_row_as(cur, src, pos, end, .Csv, delim, cells, false)
-	case .Tsv:   return scan_row_as(cur, src, pos, end, .Tsv, delim, cells, false)
-	case .Plain: return scan_row_as(cur, src, pos, end, .Plain, delim, cells, false)
-	}
-	return {}, false, true
-}
-
-// Like `row_cursor_next`, also computing `row.plain` (true iff every cell in the row is unquoted and contains
-// no control bytes `< 0x20`, `0x7f`, `"` or `\`) in the same 64-byte SIMD block load.
-@(require_results)
-row_cursor_next_plain :: #force_inline proc "contextless" (
-	cur: ^Row_Cursor,
-	src: []u8,
-	pos: ^int,
-	end: int,
-	spec: Spec,
-	delim: u8,
-	cells: []Cell,
-) -> (row: Row, ok, astray: bool) #no_bounds_check {
-	switch spec {
-	case .Csv:   return scan_row_as(cur, src, pos, end, .Csv, delim, cells, true)
-	case .Tsv:   return scan_row_as(cur, src, pos, end, .Tsv, delim, cells, true)
-	case .Plain: return scan_row_as(cur, src, pos, end, .Plain, delim, cells, true)
+	case .Csv:   return scan_row_as(cur, src, pos, end, .Csv, delim, cells, CHECK_PLAIN)
+	case .Tsv:   return scan_row_as(cur, src, pos, end, .Tsv, delim, cells, CHECK_PLAIN)
+	case .Plain: return scan_row_as(cur, src, pos, end, .Plain, delim, cells, CHECK_PLAIN)
 	}
 	return {}, false, true
 }
@@ -103,12 +87,7 @@ cell_decode :: #force_inline proc "contextless" (src: []u8, spec: Spec, c: Cell,
 		kind     = .String,
 		spelling = tape.SPELLING_DECODE | (tape.SPELLING_QUOTED if c.quoted else 0),
 	}
-	switch spec {
-	case .Csv:   return decode_cell(src, t, buf, .Csv)
-	case .Tsv:   return decode_cell(src, t, buf, .Tsv)
-	case .Plain: return string(src[c.lo:c.hi]), true
-	}
-	return "", false
+	return FORMATS[spec].decode(src, t, buf, nil)
 }
 
 when !kernel.NO_SIMD {
@@ -167,6 +146,8 @@ when !kernel.NO_SIMD {
 			} else {
 				cur.blk_ctrl = kernel.any_lane(ctrl_b)
 			}
+		} else {
+			cur.blk_ctrl = true
 		}
 	}
 }
@@ -195,9 +176,6 @@ scan_quoted_csv_cell :: #force_no_inline proc "contextless" (
 		break
 	}
 	content_hi := p
-	if intrinsics.expect(u64(content_hi - content_lo) > u64(max(u32)), false) {
-		return {}, 0, 0, false, false
-	}
 	p += 1 // past closing quote
 	cell = {lo = content_lo, hi = content_hi, quoted = true, has_esc = has_esc}
 	if p == end {

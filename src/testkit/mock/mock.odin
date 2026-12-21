@@ -1,6 +1,7 @@
 package mock
 
 import "base:runtime"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -177,7 +178,7 @@ text_token :: proc(w: ^Text_Out, kind: write.Token_Kind, text: string) -> write.
 		if w.levels[n - 1].filled { strings.write_byte(&w.b, ',') }
 		w.levels[n - 1].filled = true
 	}
-	switch kind {
+	#partial switch kind {
 	case .Object:
 		strings.write_byte(&w.b, '{')
 		append(&w.levels, Text_Level{close = '}'})
@@ -198,7 +199,6 @@ text_token :: proc(w: ^Text_Out, kind: write.Token_Kind, text: string) -> write.
 		strings.write_string(&w.b, "false")
 	case .Null:
 		strings.write_string(&w.b, "null")
-	case .Close:
 	}
 	return nil
 }
@@ -236,50 +236,38 @@ text_of :: proc(doc: ^tape.Document, allocator := context.allocator) -> string {
 }
 
 @(private = "file")
-build_mock :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return build.read_build(src, &FMT, &RULES, opts, a, bound, walk_builder, build.builder_finish_dups, reserve = false)
+build_for :: proc(f: ^tape.Format, src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+	return build.read_build(src, f, &RULES, opts, a, bound, walk_builder, build.builder_finish_dups, reserve = false)
 }
 
 @(private = "file")
-build_group :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return build.read_build(src, &GROUP_FMT, &RULES, opts, a, bound, walk_builder, build.builder_finish_dups, reserve = false)
-}
-
-@(private = "file")
-build_binary :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return build.read_build(src, &BINARY_FMT, &RULES, opts, a, bound, walk_builder, build.builder_finish_dups, reserve = false)
-}
-
-@(private = "file")
-build_names :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return build.read_build(src, &NAMES_FMT, &RULES, opts, a, bound, walk_builder, build.builder_finish_dups, reserve = false)
-}
-
-// Streams `text` as `format` reads it into `check.check_stream`, as a format's `check` does.
-check_text :: proc(text: string, plan: ^check.Plan, format: ^tape.Format = nil, opts := check.Options{}, sink: ^check.Sink = nil, allocator := context.allocator) -> check.Result {
+check_text_impl :: proc(text: string, plan: ^check.Plan, format: ^tape.Format, opts: check.Options, sink: ^check.Sink, allocator: runtime.Allocator, with_build: bool) -> check.Result {
 	src := transmute([]u8)text
 	f := format if format != nil else &FMT
 	walk_opts := tape.Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
-	if opts.dups == .Refuse {
+	if with_build && opts.dups == .Refuse {
 		return check.check_stream(src, plan, f, opts, walk_opts, sink, allocator, check.Refusing_Checker, walk_refusing)
 	}
-	last := build_mock
-	if f == &GROUP_FMT {
-		last = build_group
-	} else if f == &BINARY_FMT {
-		last = build_binary
-	} else if f == &NAMES_FMT {
-		last = build_names
+	last: proc([]u8, tape.Options, runtime.Allocator) -> (tape.Document, tape.Error)
+	if with_build {
+		switch f {
+		case &GROUP_FMT:  last = proc(s: []u8, o: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) { return build_for(&GROUP_FMT, s, o, a) }
+		case &BINARY_FMT: last = proc(s: []u8, o: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) { return build_for(&BINARY_FMT, s, o, a) }
+		case &NAMES_FMT:  last = proc(s: []u8, o: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) { return build_for(&NAMES_FMT, s, o, a) }
+		case:             last = proc(s: []u8, o: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) { return build_for(&FMT, s, o, a) }
+		}
 	}
 	return check.check_stream(src, plan, f, opts, walk_opts, sink, allocator, check.Checker, walk_checker, last)
 }
 
+// Streams `text` as `format` reads it into `check.check_stream`, as a format's `check` does.
+check_text :: proc(text: string, plan: ^check.Plan, format: ^tape.Format = nil, opts := check.Options{}, sink: ^check.Sink = nil, allocator := context.allocator) -> check.Result {
+	return check_text_impl(text, plan, format, opts, sink, allocator, true)
+}
+
 // Streams `text` with no `build_last`, so a duplicate-triggered re-read has no document to adjudicate with.
 check_text_nil_build :: proc(text: string, plan: ^check.Plan, format: ^tape.Format = nil, opts := check.Options{}, sink: ^check.Sink = nil, allocator := context.allocator) -> check.Result {
-	src := transmute([]u8)text
-	f := format if format != nil else &FMT
-	walk_opts := tape.Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
-	return check.check_stream(src, plan, f, opts, walk_opts, sink, allocator, check.Checker, walk_checker)
+	return check_text_impl(text, plan, format, opts, sink, allocator, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -313,27 +301,28 @@ make_node :: proc(kinds := rules.EVERY_KIND, r := rules.Rules{}) -> rules.Node {
 	return rules.Node{kinds = kinds, rules = r, array = -1, object = -1}
 }
 
+@(private = "file")
+clone_slice :: proc(s: []$T, a: runtime.Allocator) -> []T {
+	if len(s) == 0 {
+		return nil
+	}
+	out := make([]T, len(s), a)
+	copy(out, s)
+	return out
+}
+
 db_obj :: proc(b: ^Desc_Builder, o: rules.Object) -> i32 {
 	cp := o
 	a := b.d.allocator
-	if len(o.members) > 0 {
-		cp.members = make([]rules.Member, len(o.members), a)
-		copy(cp.members, o.members)
-	}
-	if len(o.patterns) > 0 {
-		cp.patterns = make([]rules.Pattern, len(o.patterns), a)
-		copy(cp.patterns, o.patterns)
-	}
+	cp.members = clone_slice(o.members, a)
+	cp.patterns = clone_slice(o.patterns, a)
 	if len(o.dependents) > 0 {
 		cp.dependents = make([]rules.Dependent, len(o.dependents), a)
 		for dep, i in o.dependents {
-			req: []string
-			if len(dep.required) > 0 {
-				req = make([]string, len(dep.required), a)
-				copy(req, dep.required)
-			}
-			cp.dependents[i] = {name = dep.name, required = req, node = dep.node}
+			cp.dependents[i] = {name = dep.name, required = clone_slice(dep.required, a), node = dep.node}
 		}
+	} else {
+		cp.dependents = nil
 	}
 	idx := i32(len(b.d.objects))
 	append(&b.d.objects, cp)
@@ -349,9 +338,15 @@ db_object :: proc(b: ^Desc_Builder, o: rules.Object, r := rules.Rules{}, kinds :
 
 db_arr :: proc(b: ^Desc_Builder, a: rules.Array) -> i32 {
 	cp := a
-	if len(a.prefix) > 0 {
-		cp.prefix = make([]rules.Node_Index, len(a.prefix), b.d.allocator)
-		copy(cp.prefix, a.prefix)
+	al := b.d.allocator
+	cp.prefix = clone_slice(a.prefix, al)
+	if len(a.keys) > 0 {
+		cp.keys = make([]rules.Key_Constraint, len(a.keys), al)
+		for k, i in a.keys {
+			cp.keys[i] = {members = clone_slice(k.members, al), primary = k.primary}
+		}
+	} else {
+		cp.keys = nil
 	}
 	idx := i32(len(b.d.arrays))
 	append(&b.d.arrays, cp)
@@ -380,20 +375,22 @@ db_compile :: proc(t: ^testing.T, b: ^Desc_Builder, loc := #caller_location) -> 
 
 // A description read from IR text (see `tools/check_ir`), whose `const` and `enum` values are views into `doc`.
 Loaded :: struct {
-	d:   rules.Description,
-	doc: ^tape.Document,
+	d:         rules.Description,
+	doc:       ^tape.Document,
+	allocator: runtime.Allocator,
 }
 
 loaded_destroy :: proc(l: ^Loaded) {
 	rules.description_destroy(&l.d)
 	tape.destroy(l.doc)
-	free(l.doc)
+	free(l.doc, l.allocator)
 }
 
 @(private = "file")
 Ir :: struct {
 	doc: ^tape.Document,
 	r:   tape.Reader,
+	tmp: runtime.Allocator,
 	ok:  bool,
 }
 
@@ -434,9 +431,9 @@ ir_text :: proc(ir: ^Ir, at: tape.Node_Index, d: ^rules.Description) -> string {
 
 @(private = "file")
 ir_items :: proc(ir: ^Ir, at: tape.Node_Index) -> [dynamic]tape.Node_Index {
-	out := make([dynamic]tape.Node_Index, context.temp_allocator)
+	out := make([dynamic]tape.Node_Index, ir.tmp)
 	if at == tape.NO_NODE { return out }
-	it, p, _ := tape.children(ir.r, at, context.temp_allocator)
+	it, p, _ := tape.children(ir.r, at, ir.tmp)
 	defer tape.destroy_children(&it)
 	if p != .Found { return out }
 	for {
@@ -578,6 +575,10 @@ ir_object :: proc(ir: ^Ir, at: tape.Node_Index, d: ^rules.Description) -> (o: ru
 		o.patterns = make([]rules.Pattern, len(ps), a)
 		for p, i in ps {
 			pair := ir_items(ir, p)
+			if len(pair) != 2 {
+				ir.ok = false
+				continue
+			}
 			o.patterns[i] = {expression = ir_text(ir, pair[0], d), node = rules.Node_Index(ir_int(ir, pair[1]))}
 		}
 	}
@@ -600,9 +601,13 @@ ir_object :: proc(ir: ^Ir, at: tape.Node_Index, d: ^rules.Description) -> (o: ru
 load_ir :: proc(text: string, allocator := context.allocator) -> (l: Loaded, ok: bool) {
 	doc, err := build_text(text, allocator = allocator)
 	if err != nil { return {}, false }
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, allocator, allocator)
+	defer mem.dynamic_arena_destroy(&arena)
 	l.doc = new_clone(doc, allocator)
+	l.allocator = allocator
 	l.d = db_init(allocator).d
-	ir := Ir{doc = l.doc, r = tape.Reader{doc = l.doc}, ok = true}
+	ir := Ir{doc = l.doc, r = tape.Reader{doc = l.doc}, tmp = mem.dynamic_arena_allocator(&arena), ok = true}
 	d := &l.d
 	d.root = ir_index(&ir, tape.ROOT, "root", 0)
 	d.uri = ir_text(&ir, ir_get(&ir, tape.ROOT, "uri"), d)
@@ -622,10 +627,18 @@ load_ir :: proc(text: string, allocator := context.allocator) -> (l: Loaded, ok:
 	for n in ir_items(&ir, ir_get(&ir, tape.ROOT, "objects")) { append(&d.objects, ir_object(&ir, n, d)) }
 	for n in ir_items(&ir, ir_get(&ir, tape.ROOT, "anchors")) {
 		parts := ir_items(&ir, n)
+		if len(parts) != 3 {
+			ir.ok = false
+			continue
+		}
 		append(&d.anchors, rules.Anchor{name = ir_text(&ir, parts[0], d), resource = rules.Node_Index(ir_int(&ir, parts[1])), node = rules.Node_Index(ir_int(&ir, parts[2]))})
 	}
 	for n in ir_items(&ir, ir_get(&ir, tape.ROOT, "names")) {
 		parts := ir_items(&ir, n)
+		if len(parts) != 2 {
+			ir.ok = false
+			continue
+		}
 		d.names[rules.Node_Index(ir_int(&ir, parts[0]))] = ir_text(&ir, parts[1], d)
 	}
 	for n in ir_items(&ir, ir_get(&ir, tape.ROOT, "bases")) {
@@ -640,7 +653,6 @@ load_ir :: proc(text: string, allocator := context.allocator) -> (l: Loaded, ok:
 		}
 		append(&d.bases, rules.Base{steps = out, uri = ir_text(&ir, ir_get(&ir, n, "uri"), d)})
 	}
-	free_all(context.temp_allocator)
 	return l, ir.ok
 }
 

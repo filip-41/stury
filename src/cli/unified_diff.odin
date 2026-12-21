@@ -18,32 +18,24 @@ Diff_Line :: struct {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-split_diff_lines :: proc(data: []u8, alloc: runtime.Allocator) -> ([dynamic]Diff_Line, runtime.Allocator_Error) {
-	lines, err := make([dynamic]Diff_Line, 0, 16, alloc)
-	if err != nil { return nil, err }
-	pos := 0
-	for pos < len(data) {
-		nl := bytes.index_byte(data[pos:], '\n')
-		if nl >= 0 {
-			if _, aerr := append(&lines, Diff_Line{text = string(data[pos:pos + nl]), has_nl = true}); aerr != nil {
-				delete(lines)
-				return nil, aerr
-			}
-			pos += nl + 1
-		} else {
-			if _, aerr := append(&lines, Diff_Line{text = string(data[pos:]), has_nl = false}); aerr != nil {
-				delete(lines)
-				return nil, aerr
-			}
-			break
-		}
-	}
-	return lines, nil
+diff_count_lines :: proc "contextless" (data: []u8) -> int {
+	if len(data) == 0 { return 0 }
+	cnt := 0
+	for b in data { if b == '\n' { cnt += 1 } }
+	return cnt if data[len(data) - 1] == '\n' else cnt + 1
 }
 
 @(private = "file", optimization_mode = "favor_size")
-diff_line_equal :: proc "contextless" (a, b: Diff_Line) -> bool {
-	return a.has_nl == b.has_nl && a.text == b.text
+diff_next_line :: proc "contextless" (data: []u8, pos: ^int) -> (ln: Diff_Line, ok: bool) {
+	p := pos^
+	if p >= len(data) { return {}, false }
+	nl := bytes.index_byte(data[p:], '\n')
+	if nl >= 0 {
+		pos^ = p + nl + 1
+		return {text = string(data[p:p + nl]), has_nl = true}, true
+	}
+	pos^ = len(data)
+	return {text = string(data[p:]), has_nl = false}, true
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -191,25 +183,26 @@ write_unified_diff :: proc(
 		}
 	}
 
-	// Streaming single-hunk fallback when `core:diff` exceeds `budget_bytes` or OOMs.
-	a, aerr := split_diff_lines(orig, alloc)
-	if aerr != nil { return false }
-	defer delete(a)
-	b, berr := split_diff_lines(data, alloc)
-	if berr != nil { return false }
-	defer delete(b)
-
-	prefix := 0
-	for prefix < len(a) && prefix < len(b) && diff_line_equal(a[prefix], b[prefix]) {
-		prefix += 1
+	// Streaming O(1)-memory single-hunk fallback when `core:diff` exceeds `budget_bytes` or OOMs.
+	prefix_bytes, prefix_lines := 0, 0
+	common := min(len(orig), len(data))
+	for i := 0; i < common && orig[i] == data[i]; i += 1 {
+		if orig[i] == '\n' {
+			prefix_bytes = i + 1
+			prefix_lines += 1
+		}
 	}
-	suffix := 0
-	for prefix + suffix < len(a) && prefix + suffix < len(b) && diff_line_equal(a[len(a) - 1 - suffix], b[len(b) - 1 - suffix]) {
-		suffix += 1
+	suf_max := min(len(orig) - prefix_bytes, len(data) - prefix_bytes)
+	suf_bytes := 0
+	for k := 0; k < suf_max && orig[len(orig) - 1 - k] == data[len(data) - 1 - k]; k += 1 {
+		ai, bi := len(orig) - 1 - k, len(data) - 1 - k
+		if (ai == prefix_bytes || orig[ai - 1] == '\n') && (bi == prefix_bytes || data[bi - 1] == '\n') {
+			suf_bytes = k + 1
+		}
 	}
-
-	a_mid := a[prefix:len(a) - suffix]
-	b_mid := b[prefix:len(b) - suffix]
+	a_mid := orig[prefix_bytes : len(orig) - suf_bytes]
+	b_mid := data[prefix_bytes : len(data) - suf_bytes]
+	suf_slice := orig[len(orig) - suf_bytes:]
 
 	if !write_all_to(w, transmute([]u8)string("--- ")) ||
 		!write_all_to(w, transmute([]u8)display) ||
@@ -219,26 +212,45 @@ write_unified_diff :: proc(
 		return false
 	}
 
-	pre_ctx := min(prefix, UNIFIED_CONTEXT)
-	suf_ctx := min(suffix, UNIFIED_CONTEXT)
-	old_cnt := pre_ctx + len(a_mid) + suf_ctx
-	new_cnt := pre_ctx + len(b_mid) + suf_ctx
-	old_start := (prefix - pre_ctx) + 1 if old_cnt > 0 else (prefix - pre_ctx)
-	new_start := (prefix - pre_ctx) + 1 if new_cnt > 0 else (prefix - pre_ctx)
+	pre_ctx := min(prefix_lines, UNIFIED_CONTEXT)
+	pre_off := prefix_bytes
+	if pre_ctx > 0 {
+		seen_nl := 0
+		for pre_off > 0 {
+			pre_off -= 1
+			if orig[pre_off] == '\n' {
+				seen_nl += 1
+				if seen_nl > pre_ctx {
+					pre_off += 1
+					break
+				}
+			}
+		}
+	}
+	a_mid_cnt := diff_count_lines(a_mid)
+	b_mid_cnt := diff_count_lines(b_mid)
+	suf_ctx := min(diff_count_lines(suf_slice), UNIFIED_CONTEXT)
+	old_cnt := pre_ctx + a_mid_cnt + suf_ctx
+	new_cnt := pre_ctx + b_mid_cnt + suf_ctx
+	old_start := (prefix_lines - pre_ctx) + 1 if old_cnt > 0 else (prefix_lines - pre_ctx)
+	new_start := (prefix_lines - pre_ctx) + 1 if new_cnt > 0 else (prefix_lines - pre_ctx)
 
 	if !write_hunk_header(w, old_start, old_cnt, new_start, new_cnt) { return false }
-	for k in (prefix - pre_ctx) ..< prefix {
-		if !write_diff_line(w, ' ', a[k]) { return false }
+	for p := pre_off; p < prefix_bytes; {
+		ln, ok := diff_next_line(orig[:prefix_bytes], &p)
+		if !ok || !write_diff_line(w, ' ', ln) { return false }
 	}
-	for ln in a_mid {
-		if !write_diff_line(w, '-', ln) { return false }
+	for p := 0; p < len(a_mid); {
+		ln, ok := diff_next_line(a_mid, &p)
+		if !ok || !write_diff_line(w, '-', ln) { return false }
 	}
-	for ln in b_mid {
-		if !write_diff_line(w, '+', ln) { return false }
+	for p := 0; p < len(b_mid); {
+		ln, ok := diff_next_line(b_mid, &p)
+		if !ok || !write_diff_line(w, '+', ln) { return false }
 	}
-	suf_start := len(a) - suffix
-	for k in 0 ..< suf_ctx {
-		if !write_diff_line(w, ' ', a[suf_start + k]) { return false }
+	for p, emitted := 0, 0; emitted < suf_ctx && p < len(suf_slice); emitted += 1 {
+		ln, ok := diff_next_line(suf_slice, &p)
+		if !ok || !write_diff_line(w, ' ', ln) { return false }
 	}
 	return color_diff_finish(&cs, true) if color else !osink.failed
 }

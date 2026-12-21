@@ -17,9 +17,19 @@ check_stream :: proc(
 	$H: typeid,
 	walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
 	build_last: proc(src: []u8, opts: tape.Options, allocator: runtime.Allocator) -> (tape.Document, tape.Error) = nil,
+	refuse_all_dups := false,
 ) -> Result {
+	hook.probe_stack(hook.READ_STACK)
 	if plan == nil || len(plan.records) == 0 {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "plan"}}
+	}
+	if opts.dups > max(tape.Duplicates) || (refuse_all_dups && opts.dups == .All) {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "dups", walk_err = tape.Error(tape.Bad_Option{"dups"})}}
+	}
+	if format != nil {
+		if e := tape.options_refused(format, {format = opts.format}); e != nil {
+			return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = e}}
+		}
 	}
 
 	t_opts := walk_opts

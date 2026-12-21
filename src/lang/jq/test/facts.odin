@@ -172,7 +172,7 @@ facts_computed_paths_demands_and_write_seam :: proc(t: ^testing.T) {
 
 		_, end_bad, msg_bad, _ := eval_doc(t, `path(.a.@comment[0])`, doc)
 		testing.expect_value(t, end_bad, jq.Run_End.Failed)
-		testing.expect_value(t, msg_bad, "A comment step must be the last step of a path")
+		testing.expect_value(t, msg_bad, "A fact step must be the last step of a path")
 
 		_, end_unk, msg_unk, _ := eval_doc(t, `.a.@("nope")`, doc)
 		testing.expect_value(t, end_unk, jq.Run_End.Failed)

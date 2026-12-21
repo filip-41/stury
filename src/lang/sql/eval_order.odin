@@ -48,12 +48,9 @@ expr_is_flat_col_path :: proc "contextless" (e: ^Expr) -> bool {
 }
 
 @(private = "file")
-expr_safe_to_defer :: proc(e: ^Expr, depth := 0) -> bool {
+expr_safe_to_defer :: proc(e: ^Expr) -> bool {
 	if e == nil {
 		return true
-	}
-	if depth > 16 {
-		return false
 	}
 	#partial switch e.kind {
 	case .Literal:
@@ -444,35 +441,18 @@ buffer_output_row :: proc(
 		seq := run.order_seq
 		run.order_seq += 1
 		cand := Output_Row{val = out_val, keys = keys, orig_idx = seq}
-		if len(dst^) < run.topk_cap {
-			if cap(dst^) == 0 {
-				if rerr := reserve(dst, min(run.topk_cap, 256)); rerr != nil {
-					release_output_row_parts(h, out_val, keys)
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
-				}
-			}
-			if _, aerr := append(dst, cand); aerr != nil {
+		if len(dst^) >= run.topk_cap {
+			cmp, cend := compare_output_rows_stable(run, s.order_by, cand, dst[0])
+			if cend != .Done {
 				release_output_row_parts(h, out_val, keys)
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
+				return cend
 			}
-			hctx := Topk_Heap_Ctx{run = run, order_by = s.order_by}
-			return base_sort.heap_sift_up_by(dst[:], len(dst^) - 1, &hctx, topk_row_less)
+			if cmp >= 0 {
+				release_output_row_parts(h, out_val, keys)
+				return .Done
+			}
 		}
-		cmp, cend := compare_output_rows_stable(run, s.order_by, cand, dst[0])
-		if cend != .Done {
-			release_output_row_parts(h, out_val, keys)
-			return cend
-		}
-		if cmp >= 0 {
-			release_output_row_parts(h, out_val, keys)
-			return .Done
-		}
-		release_output_row_parts(h, dst[0].val, dst[0].keys)
-		dst[0] = cand
-		hctx := Topk_Heap_Ctx{run = run, order_by = s.order_by}
-		return base_sort.heap_sift_down_by(dst[:], 0, &hctx, topk_row_less)
+		return topk_heap_insert(run, s.order_by, dst, cand)
 	}
 
 	if _, aerr := append(dst, Output_Row{val = out_val, keys = keys, orig_idx = len(dst^)}); aerr != nil {
@@ -481,6 +461,29 @@ buffer_output_row :: proc(
 		return .Exceeded
 	}
 	return .Done
+}
+
+@(private = "file")
+topk_heap_insert :: #force_inline proc(run: ^Run, order_by: []Order_Item, dst: ^[dynamic]Output_Row, cand: Output_Row) -> query.Run_End {
+	hctx := Topk_Heap_Ctx{run = run, order_by = order_by}
+	if len(dst^) < run.topk_cap {
+		if cap(dst^) == 0 {
+			if rerr := reserve(dst, min(run.topk_cap, 256)); rerr != nil {
+				release_output_row_parts(run.h, cand.val, cand.keys)
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+		}
+		if _, aerr := append(dst, cand); aerr != nil {
+			release_output_row_parts(run.h, cand.val, cand.keys)
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		return base_sort.heap_sift_up_by(dst[:], len(dst^) - 1, &hctx, topk_row_less)
+	}
+	release_output_row_parts(run.h, dst[0].val, dst[0].keys)
+	dst[0] = cand
+	return base_sort.heap_sift_down_by(dst[:], 0, &hctx, topk_row_less)
 }
 
 @(private = "file")
@@ -627,7 +630,7 @@ topk_merge_into :: proc(dst, src: ^Run) -> query.Run_End {
 		return .Failed
 	}
 	if src.h.tainted || src.h.err.kind != .None {
-		propagate_src_err(dst.h, src.h)
+		query.propagate_err(dst.h, src.h)
 		return map_heap_end(dst.h)
 	}
 	n := len(src.out_rows)
@@ -674,7 +677,7 @@ topk_merge_into :: proc(dst, src: ^Run) -> query.Run_End {
 		}
 		k_ok := true
 		for ki in 0 ..< nk {
-			kv, kst := copy_value_to_heap(dh, sh, srow.keys[ki])
+			kv, kst := query.copy_to_heap(dh, sh, srow.keys[ki])
 			if kst != .Ok {
 				for j in 0 ..< ki { query.release(dh, ckeys[j]) }
 				delete(ckeys, dalloc)
@@ -705,7 +708,7 @@ topk_merge_into :: proc(dst, src: ^Run) -> query.Run_End {
 			}
 		}
 
-		cval, vst := copy_value_to_heap(dh, sh, srow.val)
+		cval, vst := query.copy_to_heap(dh, sh, srow.val)
 		if vst != .Ok {
 			for kv in ckeys { query.release(dh, kv) }
 			delete(ckeys, dalloc)
@@ -713,30 +716,8 @@ topk_merge_into :: proc(dst, src: ^Run) -> query.Run_End {
 		}
 
 		cand := Output_Row{val = cval, keys = ckeys, orig_idx = seq}
-		if len(dst.out_rows) < dst.topk_cap {
-			if cap(dst.out_rows) == 0 {
-				if rerr := reserve(&dst.out_rows, min(dst.topk_cap, 256)); rerr != nil {
-					release_output_row_parts(dh, cval, ckeys)
-					dst.err_msg = "memory budget exceeded"
-					return .Exceeded
-				}
-			}
-			if _, aerr := append(&dst.out_rows, cand); aerr != nil {
-				release_output_row_parts(dh, cval, ckeys)
-				dst.err_msg = "memory budget exceeded"
-				return .Exceeded
-			}
-			hctx := Topk_Heap_Ctx{run = dst, order_by = order_by}
-			if uend := base_sort.heap_sift_up_by(dst.out_rows[:], len(dst.out_rows) - 1, &hctx, topk_row_less); uend != .Done {
-				return uend
-			}
-		} else {
-			release_output_row_parts(dh, dst.out_rows[0].val, dst.out_rows[0].keys)
-			dst.out_rows[0] = cand
-			hctx := Topk_Heap_Ctx{run = dst, order_by = order_by}
-			if dend := base_sort.heap_sift_down_by(dst.out_rows[:], 0, &hctx, topk_row_less); dend != .Done {
-				return dend
-			}
+		if iend := topk_heap_insert(dst, order_by, &dst.out_rows, cand); iend != .Done {
+			return iend
 		}
 	}
 	return .Done

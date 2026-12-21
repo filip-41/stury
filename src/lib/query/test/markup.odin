@@ -185,7 +185,7 @@ object_put_short_long_keys_partial_taint_numbers_and_shallow_all_plan :: proc(t:
 
 	// Cost rule `shallow_all_too_wide`: 5 shallow leaves directly past unbounded `All` degrades to `.Whole (.Too_Wide)`,
 	// while 4 shallow leaves, deep subtree leaves, `.Keys` grain leaves, or limited paths remain `.Partial`.
-	mk_paths :: proc(names: []string, extra_deep := "", keys_first := false, limit := 0) -> []query.Demand_Path {
+	mk_paths :: proc(names: []string, extra_deep := "", first_grain := tape.Grain.Whole, limit := 0) -> []query.Demand_Path {
 		out := make([]query.Demand_Path, len(names), context.temp_allocator)
 		for nm, idx in names {
 			if idx == len(names) - 1 && extra_deep != "" {
@@ -195,7 +195,7 @@ object_put_short_long_keys_partial_taint_numbers_and_shallow_all_plan :: proc(t:
 			} else {
 				steps := make([]tape.Step, 3, context.temp_allocator)
 				steps[0], steps[1], steps[2] = tape.Name("rows"), tape.All{}, tape.Name(nm)
-				g := tape.Grain.Keys if (keys_first && idx == 0) else tape.Grain.Whole
+				g := first_grain if idx == 0 else tape.Grain.Whole
 				out[idx] = {steps = steps, grain = g, limit = limit}
 			}
 		}
@@ -212,8 +212,10 @@ object_put_short_long_keys_partial_taint_numbers_and_shallow_all_plan :: proc(t:
 	d_deep := query.finalize_source_demand(mk_paths(five[:], extra_deep = "sub"), false, context.temp_allocator)
 	testing.expect_value(t, d_deep.mode, query.Demand_Mode.Partial)
 
-	d_keys := query.finalize_source_demand(mk_paths(five[:], keys_first = true), false, context.temp_allocator)
+	d_keys := query.finalize_source_demand(mk_paths(five[:], first_grain = .Keys), false, context.temp_allocator)
 	testing.expect_value(t, d_keys.mode, query.Demand_Mode.Partial)
+	d_exists := query.finalize_source_demand(mk_paths(five[:], first_grain = .Exists), false, context.temp_allocator)
+	testing.expect_value(t, d_exists.mode, query.Demand_Mode.Partial)
 
 	d_lim := query.finalize_source_demand(mk_paths(five[:], limit = 10), false, context.temp_allocator)
 	testing.expect_value(t, d_lim.mode, query.Demand_Mode.Partial)

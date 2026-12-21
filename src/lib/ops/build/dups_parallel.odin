@@ -79,17 +79,6 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 		}
 	}
 	if crossing > 1 && err == nil {
-		if crossing <= len(Small_Crossing{}) {
-			small: Small_Crossing = ---
-			at := 0
-			for p in parts {
-				copy(small[at:], p.keys[:])
-				at += len(p.keys)
-			}
-			none: [dynamic]Dup_Slot
-			err = repeats_in(doc, small[:crossing], dups, &r, &none)
-			return dups_end(doc, &r, err, rules)
-		}
 		if j.keys, err = tape.alloc_slice(Hashed_Key, crossing, allocator, zero = false); err != nil {
 			return dups_end(doc, &r, err, rules)
 		}
@@ -134,10 +123,6 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 	return dups_end(doc, &r, err, rules)
 }
 
-// The most keys of objects crossing seams that are checked together on the stack.
-@(private = "file")
-Small_Crossing :: [16]Hashed_Key
-
 @(private = "file")
 Dup_Part :: struct #align(tape.CACHE_LINE) {
 	r:       Repeats,
@@ -158,9 +143,7 @@ Dup_Job :: struct {
 	worker_alloc: runtime.Allocator,
 	seed:         u64,
 	b_ends:       [DUP_BUCKETS + 1]u32,
-	_pad_bucket:  [tape.CACHE_LINE]u8,
-	next_bucket:  int,
-	_pad_tail:    [tape.CACHE_LINE - size_of(int)]u8,
+	claim:        Worker_Cursor,
 	refuse_limit: u32, // relaxed-atomic min `Node_Index` under `.Refuse`
 	dropped:      u32, // relaxed-atomic flag (non-zero if any worker marked a drop)
 	err:          u32, // relaxed-atomic `runtime.Allocator_Error` (0 for nil)
@@ -266,8 +249,8 @@ dup_check_buckets :: proc(arg: rawptr) #no_bounds_check {
 		if intrinsics.atomic_load_explicit(&j.err, .Relaxed) != 0 {
 			return
 		}
-		b := intrinsics.atomic_add_explicit(&j.next_bucket, 1, .Relaxed)
-		if b >= DUP_BUCKETS {
+		b, ok := worker_cursor_next(&j.claim, DUP_BUCKETS)
+		if !ok {
 			return
 		}
 		lo, hi := int(j.b_ends[b]), int(j.b_ends[b + 1])

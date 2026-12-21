@@ -4,13 +4,12 @@ import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
-import "stury:formats/json"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
 
-@(private = "file")
+@(private)
 analyze_src :: proc(t: ^testing.T, src: string, opts := jq.Analyze_Options{}) -> (^jq.Program, jq.Plan) {
 	prog, errs := jq.compile(src)
 	testing.expectf(t, len(errs) == 0, "compile %q failed: %v", src, errs)
@@ -34,18 +33,10 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 	defer mem.dynamic_arena_destroy(&arena)
 	context.allocator = mem.dynamic_arena_allocator(&arena)
 
-	Path_Expect :: struct {
-		steps: []tape.Step,
-		grain: tape.Grain,
-		limit: int,
-	}
+	Path_Expect :: struct { steps: []tape.Step, grain: tape.Grain, limit: int }
 	Demand_Case :: struct {
-		src:        string,
-		opts:       jq.Analyze_Options,
-		mode:       query.Demand_Mode,
-		reason:     query.Whole_Reason,
-		path_count: int, // >0 to assert exact count
-		paths:      []Path_Expect,
+		src: string, opts: jq.Analyze_Options, mode: query.Demand_Mode,
+		reason: query.Whole_Reason, path_count: int, paths: []Path_Expect,
 	}
 	for tc in ([?]Demand_Case{
 		{src = `42`, mode = .None},
@@ -210,6 +201,8 @@ plan_heap_allocator_no_leaks :: proc(t: ^testing.T) {
 @(test)
 plan_postfix_splits_identity_and_run_count :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	arena: mem.Dynamic_Arena; testing.expect(t, suite_arena(&arena) == nil); defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. `is_identity` accurately distinguishes `.` from any other program.
 	for tc in ([?]struct{ src: string, want: bool }{{`.`, true}, {`42`, false}, {`.a`, false}}) {
@@ -247,12 +240,12 @@ plan_postfix_splits_identity_and_run_count :: proc(t: ^testing.T) {
 		jq.run_init(&run_cnt, &each_prog, &h, nil); defer jq.run_destroy(&run_cnt)
 		jq.run_init(&run_val, &each_prog, &h, nil); defer jq.run_destroy(&run_val)
 
-		inp1, ok1 := read_owned_json(&h, `{"msg":"alpha beta  gamma"}`); testing.expect(t, ok1)
+		inp1, ok1 := read_value(&h, `{"msg":"alpha beta  gamma"}`); testing.expect(t, ok1)
 		cnt, end1 := jq.run_count(&run_cnt, inp1)
 		testing.expect_value(t, end1, jq.Run_End.Done)
 		testing.expect_value(t, cnt, u64(3))
 
-		inp2, ok2 := read_owned_json(&h, `{"msg":"alpha beta  gamma"}`); testing.expect(t, ok2)
+		inp2, ok2 := read_value(&h, `{"msg":"alpha beta  gamma"}`); testing.expect(t, ok2)
 		outs := Outputs{h = &h, vals = make([dynamic]query.Value, context.allocator)}
 		defer { for v in outs.vals { query.release(&h, v) }; delete(outs.vals) }
 		testing.expect_value(t, jq.run_value(&run_val, inp2, collect, &outs), jq.Run_End.Done)
@@ -263,28 +256,8 @@ plan_postfix_splits_identity_and_run_count :: proc(t: ^testing.T) {
 @(test)
 jq_fast_paths_sub_group_by_and_tally_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	eval_oracle :: proc(t: ^testing.T, filter, input_json: string, steps_budget := 0) -> (string, jq.Run_End) {
-		prog, errs := jq.compile(filter)
-		testing.expectf(t, len(errs) == 0, "compile %q failed: %v", filter, errs)
-		defer jq.destroy_program(prog)
-
-		h: query.Heap; query.heap_init(&h, context.allocator); defer query.heap_destroy(&h)
-		inp, ok := read_owned_json(&h, input_json); testing.expect(t, ok)
-
-		run: jq.Run; jq.run_init(&run, prog, &h, nil, {steps = steps_budget}); defer jq.run_destroy(&run)
-		outs := Outputs{h = &h, vals = make([dynamic]query.Value, context.allocator)}
-		defer { for v in outs.vals { query.release(&h, v) }; delete(outs.vals) }
-		end := jq.run_value(&run, inp, collect, &outs)
-		if end != .Done { return "", end }
-		sb := strings.builder_make(); defer strings.builder_destroy(&sb)
-		for v, i in outs.vals {
-			if i > 0 { strings.write_byte(&sb, '\n') }
-			s := show(&h, v); defer delete(s)
-			strings.write_string(&sb, s)
-		}
-		return strings.clone(strings.to_string(sb)), end
-	}
+	arena: mem.Dynamic_Arena; testing.expect(t, suite_arena(&arena) == nil); defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. Differential parity for `eval_sub_fast` (`steps = 0`) vs VM `def sub`/`gsub` (`steps = 1_000_000`).
 	for sc in ([?][2]string{
@@ -300,10 +273,10 @@ jq_fast_paths_sub_group_by_and_tally_parity :: proc(t: ^testing.T) {
 		{`gsub("a"; "X"; "Q")`, `"banana"`},
 		{`gsub("a"; "b")`, `123`},
 	}) {
-		fast_out, fast_end := eval_oracle(t, sc[0], sc[1], 0); defer delete(fast_out)
-		vm_out, vm_end := eval_oracle(t, sc[0], sc[1], 1_000_000); defer delete(vm_out)
-		testing.expect_value(t, fast_end, vm_end)
-		testing.expectf(t, fast_out == vm_out, "%s on %s: fast=%q != vm=%q", sc[0], sc[1], fast_out, vm_out)
+		fast := eval_jq(t, sc[0], {input_json = sc[1]})
+		vm := eval_jq(t, sc[0], {input_json = sc[1], steps = 1_000_000})
+		testing.expect_value(t, fast.end, vm.end)
+		testing.expectf(t, fast.out == vm.out, "%s on %s: fast=%q != vm=%q", sc[0], sc[1], fast.out, vm.out)
 	}
 
 	// 2. Differential parity for `group_by_string_keys`: low-cardinality, high-cardinality, mixed types.
@@ -331,21 +304,21 @@ jq_fast_paths_sub_group_by_and_tally_parity :: proc(t: ^testing.T) {
 			{`group_by(.k) | length`, `_group_by_impl(map([.k])) | length`, strings.to_string(mb)},
 			{`group_by(.k) | map(length)`, `_group_by_impl(map([.k])) | map(length)`, strings.to_string(xb)},
 		}) {
-			of, ef := eval_oracle(t, gc[0], gc[2]); defer delete(of)
-			or_, er := eval_oracle(t, gc[1], gc[2]); defer delete(or_)
-			testing.expect_value(t, ef, jq.Run_End.Done)
-			testing.expect_value(t, ef, er)
-			testing.expect_value(t, of, or_)
+			of := eval_jq(t, gc[0], {input_json = gc[2]})
+			or_ := eval_jq(t, gc[1], {input_json = gc[2]})
+			testing.expect_value(t, of.end, jq.Run_End.Done)
+			testing.expect_value(t, of.end, or_.end)
+			testing.expect_value(t, of.out, or_.out)
 		}
 	}
 
 	// 3. Differential parity for `tally_container_length`.
 	tally_doc := `{"features":[{"coords":[[[1,2],[3,4]],[[5,6]]]},{"coords":[[[7,8]]]}]}`
 	for expr in ([?]string{`[.features[].coords[][]] | length`, `[.features[].coords[][]?] | length`, `[(1, 2, 3) | .[]?] | length`, `[(1, empty) | .[]] | length`}) {
-		tf, te := eval_oracle(t, expr, tally_doc, 0); defer delete(tf)
-		tv, tve := eval_oracle(t, expr, tally_doc, 100_000); defer delete(tv)
-		testing.expect_value(t, te, tve)
-		testing.expectf(t, tf == tv, "tally %s: fast=%q != vm=%q", expr, tf, tv)
+		tf := eval_jq(t, expr, {input_json = tally_doc})
+		tv := eval_jq(t, expr, {input_json = tally_doc, steps = 100_000})
+		testing.expect_value(t, tf.end, tv.end)
+		testing.expectf(t, tf.out == tv.out, "tally %s: fast=%q != vm=%q", expr, tf.out, tv.out)
 	}
 
 	// 4. B5: `eval_sub_fast` must not UAF `re` when `rep_node` compiles >= 64 regexes.
@@ -360,12 +333,12 @@ jq_fast_paths_sub_group_by_and_tally_parity :: proc(t: ^testing.T) {
 		rep := strings.to_string(rb)
 		for pat in ([?]string{`"a"`, `"(?<x>a)"`}) {
 			f := fmt.aprintf(`gsub(%s; %s)`, pat, rep); defer delete(f)
-			of, ef := eval_oracle(t, f, `"aa"`, 0); defer delete(of)
-			ov, ev := eval_oracle(t, f, `"aa"`, 1_000_000); defer delete(ov)
-			testing.expect_value(t, ef, jq.Run_End.Done)
-			testing.expect_value(t, ev, jq.Run_End.Done)
-			testing.expect_value(t, of, `"cc"`)
-			testing.expect_value(t, of, ov)
+			of := eval_jq(t, f, {input_json = `"aa"`})
+			ov := eval_jq(t, f, {input_json = `"aa"`, steps = 1_000_000})
+			testing.expect_value(t, of.end, jq.Run_End.Done)
+			testing.expect_value(t, ov.end, jq.Run_End.Done)
+			testing.expect_value(t, of.out, `"cc"`)
+			testing.expect_value(t, of.out, ov.out)
 		}
 	}
 }
@@ -460,16 +433,6 @@ plan_conditional_numeric_pred_from_ast :: proc(t: ^testing.T) {
 		defer jq.destroy_program(prog); defer jq.destroy_plan(&plan)
 		testing.expectf(t, !plan.hints.conditional.num_pred.active, "unexpected num_pred for %q", src)
 	}
-}
-
-@(private = "file")
-read_owned_json :: proc(h: ^query.Heap, text: string) -> (query.Value, bool) {
-	src := transmute([]u8)strings.clone(text)
-	doc, err := json.build(src, .Json, {}, context.allocator)
-	if err != nil { delete(src); return query.NULL, false }
-	doc.flags += {.Owns_Src}
-	v, s := query.document_value(h, doc, true)
-	return v, s == .Ok
 }
 
 @(test)

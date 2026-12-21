@@ -70,15 +70,75 @@ hash_u64_key :: #force_inline proc "contextless" (v: u64) -> u32 {
 	return u32(x)
 }
 
+@(private = "file", require_results)
+dict_reset_slots :: proc(ds: ^Dict_Scratch, cap_slots: int) -> runtime.Allocator_Error {
+	if cap_slots > cap(ds.slots) {
+		non_zero_reserve(&ds.slots, cap_slots) or_return
+	}
+	non_zero_resize(&ds.slots, cap_slots) or_return
+	runtime.mem_zero(raw_data(ds.slots), cap_slots * size_of(u32))
+	return nil
+}
+
+@(private = "file", require_results)
+dict_over_cardinality :: #force_inline proc "contextless" (cur_dict, vi: int) -> bool {
+	return cur_dict > MAX_DICT_ENTRIES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3)
+}
+
+@(private = "file", require_results)
+dict_beats_plain :: #force_inline proc "contextless" (dict_buf_len, nvals, ndict: int, plain_bytes: u64) -> bool {
+	bw := dict_index_bit_width(ndict)
+	return u64(dict_buf_len) + 1 + ((u64(nvals) * u64(bw) + 7) >> 3) < plain_bytes
+}
+
+@(private = "file", require_results)
+dict_int_stats :: proc(buf_p: [^]u8, ndict: int, $T: typeid, $TLE: typeid, st: ^Statistics, a: runtime.Allocator) -> runtime.Allocator_Error #no_bounds_check {
+	mn, mx := max(T), min(T)
+	for i in 0 ..< ndict {
+		x := T(intrinsics.unaligned_load((^TLE)(buf_p[i * size_of(T):])))
+		if x < mn { mn = x }
+		if x > mx { mx = x }
+	}
+	when size_of(T) == 4 {
+		return set_le32_stats(st, u32(mn), u32(mx), a)
+	}
+	return set_le64_stats(st, u64(mn), u64(mx), a)
+}
+
+@(private = "file", require_results)
+dict_float_stats :: proc(buf_p: [^]u8, ndict: int, $F: typeid, $U: typeid, $ULE: typeid, $NEG_ZERO: U, st: ^Statistics, a: runtime.Allocator) -> (distinct_ok: bool, err: runtime.Allocator_Error) #no_bounds_check {
+	has_mm, has_nan, has_pos0, has_neg0 := false, false, false, false
+	mn, mx: F
+	for i in 0 ..< ndict {
+		bits := U(intrinsics.unaligned_load((^ULE)(buf_p[i * size_of(U):])))
+		if bits == 0 { has_pos0 = true }
+		if bits == NEG_ZERO { has_neg0 = true }
+		fv := transmute(F)bits
+		if math.is_nan(fv) {
+			has_nan = true
+		} else if !has_mm {
+			mn, mx, has_mm = fv, fv, true
+		} else {
+			if fv < mn { mn = fv }
+			if fv > mx { mx = fv }
+		}
+	}
+	distinct_ok = !has_nan && !(has_pos0 && has_neg0)
+	if has_mm && !has_nan {
+		when size_of(F) == 4 {
+			err = set_f32_stats(st, mn, mx, a)
+		} else {
+			err = set_f64_stats(st, mn, mx, a)
+		}
+	}
+	return distinct_ok, err
+}
+
 // Invariant for `#no_bounds_check` on `dict_scratch_*`: `len(ds.slots)` is always a non-zero power of two
 // and load factor stays <= 0.5, guaranteeing open-addressed linear probes terminate in-bounds.
 @(private = "file")
 dict_scratch_rehash :: proc(ds: ^Dict_Scratch, new_cap: int) -> runtime.Allocator_Error #no_bounds_check {
-	if new_cap > cap(ds.slots) {
-		non_zero_reserve(&ds.slots, new_cap) or_return
-	}
-	non_zero_resize(&ds.slots, new_cap) or_return
-	runtime.mem_zero(raw_data(ds.slots), new_cap * size_of(u32))
+	dict_reset_slots(ds, new_cap) or_return
 
 	mask := u32(new_cap - 1)
 	slots := raw_data(ds.slots)
@@ -99,11 +159,7 @@ dict_scratch_rehash :: proc(ds: ^Dict_Scratch, new_cap: int) -> runtime.Allocato
 
 @(private = "file")
 dict_scratch_rehash_fixed :: proc(ds: ^Dict_Scratch, new_cap: int, width: int) -> runtime.Allocator_Error #no_bounds_check {
-	if new_cap > cap(ds.slots) {
-		non_zero_reserve(&ds.slots, new_cap) or_return
-	}
-	non_zero_resize(&ds.slots, new_cap) or_return
-	runtime.mem_zero(raw_data(ds.slots), new_cap * size_of(u32))
+	dict_reset_slots(ds, new_cap) or_return
 
 	mask := u32(new_cap - 1)
 	slots := raw_data(ds.slots)
@@ -226,11 +282,7 @@ dict_prepare_slots :: proc(ds: ^Dict_Scratch, nvals: int) -> runtime.Allocator_E
 	if init_slots > 65536 {
 		init_slots = 1024
 	}
-	if init_slots > cap(ds.slots) {
-		non_zero_reserve(&ds.slots, init_slots) or_return
-	}
-	non_zero_resize(&ds.slots, init_slots) or_return
-	runtime.mem_zero(raw_data(ds.slots), init_slots * size_of(u32))
+	dict_reset_slots(ds, init_slots) or_return
 	non_zero_resize(&ds.indices, nvals) or_return
 	return nil
 }
@@ -267,10 +319,12 @@ try_build_dictionary :: proc(
 		is_dec := is_decimal_col(se)
 		plain_bytes := u64(0)
 		intern_ba :: #force_inline proc(ds: ^Dict_Scratch, idx_dst: [^]u32, vi: int, s: string, plain_bytes: ^u64) -> (exceeded: bool, err: Write_Error) {
+			if u64(len(s)) > MAX_DICT_BYTES - 4 || u64(len(ds.buf)) + 4 + u64(len(s)) > MAX_DICT_BYTES || len(ds.offs) >= MAX_DICT_ENTRIES {
+				return true, nil
+			}
 			plain_bytes^ += 4 + u64(len(s))
 			idx_dst[vi] = dict_scratch_intern(ds, s) or_return
-			cur_dict := len(ds.offs)
-			return cur_dict > MAX_DICT_ENTRIES || len(ds.buf) > MAX_DICT_BYTES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3), nil
+			return dict_over_cardinality(len(ds.offs), vi), nil
 		}
 		if is_dec {
 			dec_buf: [32]u8 = ---
@@ -292,9 +346,7 @@ try_build_dictionary :: proc(
 		if ndict == 0 || ndict >= nvals {
 			return 0, false, nil
 		}
-		bw := dict_index_bit_width(ndict)
-		est := u64(len(ds.buf)) + 1 + ((u64(nvals) * u64(bw) + 7) >> 3)
-		if est >= plain_bytes {
+		if !dict_beats_plain(len(ds.buf), nvals, ndict, plain_bytes) {
 			return 0, false, nil
 		}
 		if !is_dec {
@@ -329,8 +381,7 @@ try_build_dictionary :: proc(
 		int_bw := int_logical_bit_width(se)
 		intern_fixed :: #force_inline proc(ds: ^Dict_Scratch, idx_dst: [^]u32, vi: int, key: u64, width: int) -> (exceeded: bool, err: Write_Error) {
 			idx_dst[vi] = dict_scratch_intern_fixed(ds, key, width) or_return
-			cur_dict := len(ds.buf) / width
-			return cur_dict > MAX_DICT_ENTRIES || (vi >= 4096 && u64(cur_dict) * 4 > u64(vi + 1) * 3), nil
+			return dict_over_cardinality(len(ds.buf) / width, vi), nil
 		}
 		#partial switch se.phys_type {
 		case .Int32:
@@ -373,9 +424,7 @@ try_build_dictionary :: proc(
 			return 0, false, nil
 		}
 		plain_bytes := u64(nvals) * u64(width)
-		bw := dict_index_bit_width(ndict)
-		est := u64(len(ds.buf)) + 1 + ((u64(nvals) * u64(bw) + 7) >> 3)
-		if est >= plain_bytes {
+		if !dict_beats_plain(len(ds.buf), nvals, ndict, plain_bytes) {
 			return 0, false, nil
 		}
 		// Compute min/max statistics from dictionary entries.
@@ -383,83 +432,15 @@ try_build_dictionary :: proc(
 		distinct_ok := true
 		#partial switch se.phys_type {
 		case .Int32:
-			if unsigned {
-				mn, mx := max(u32), u32(0)
-				for i in 0 ..< ndict {
-					x := u32(intrinsics.unaligned_load((^u32le)(buf_p[i * 4:])))
-					if x < mn { mn = x }
-					if x > mx { mx = x }
-				}
-				set_le32_stats(st, mn, mx, a) or_return
-			} else {
-				mn, mx := max(i32), min(i32)
-				for i in 0 ..< ndict {
-					x := i32(intrinsics.unaligned_load((^i32le)(buf_p[i * 4:])))
-					if x < mn { mn = x }
-					if x > mx { mx = x }
-				}
-				set_le32_stats(st, u32(mn), u32(mx), a) or_return
-			}
+			if unsigned { dict_int_stats(buf_p, ndict, u32, u32le, st, a) or_return }
+			else        { dict_int_stats(buf_p, ndict, i32, i32le, st, a) or_return }
 		case .Int64:
-			if unsigned {
-				mn, mx := max(u64), u64(0)
-				for i in 0 ..< ndict {
-					x := u64(intrinsics.unaligned_load((^u64le)(buf_p[i * 8:])))
-					if x < mn { mn = x }
-					if x > mx { mx = x }
-				}
-				set_le64_stats(st, mn, mx, a) or_return
-			} else {
-				mn, mx := max(i64), min(i64)
-				for i in 0 ..< ndict {
-					x := i64(intrinsics.unaligned_load((^i64le)(buf_p[i * 8:])))
-					if x < mn { mn = x }
-					if x > mx { mx = x }
-				}
-				set_le64_stats(st, u64(mn), u64(mx), a) or_return
-			}
+			if unsigned { dict_int_stats(buf_p, ndict, u64, u64le, st, a) or_return }
+			else        { dict_int_stats(buf_p, ndict, i64, i64le, st, a) or_return }
 		case .Float:
-			has_mm, has_nan, has_pos0, has_neg0 := false, false, false, false
-			mn, mx: f32
-			for i in 0 ..< ndict {
-				bits := u32(intrinsics.unaligned_load((^u32le)(buf_p[i * 4:])))
-				if bits == 0 { has_pos0 = true }
-				if bits == 0x8000_0000 { has_neg0 = true }
-				fv := transmute(f32)bits
-				if math.is_nan(fv) {
-					has_nan = true
-				} else if !has_mm {
-					mn, mx, has_mm = fv, fv, true
-				} else {
-					if fv < mn { mn = fv }
-					if fv > mx { mx = fv }
-				}
-			}
-			if has_nan || (has_pos0 && has_neg0) { distinct_ok = false }
-			if has_mm && !has_nan {
-				set_f32_stats(st, mn, mx, a) or_return
-			}
+			distinct_ok = dict_float_stats(buf_p, ndict, f32, u32, u32le, 0x8000_0000, st, a) or_return
 		case .Double:
-			has_mm, has_nan, has_pos0, has_neg0 := false, false, false, false
-			mn, mx: f64
-			for i in 0 ..< ndict {
-				bits := u64(intrinsics.unaligned_load((^u64le)(buf_p[i * 8:])))
-				if bits == 0 { has_pos0 = true }
-				if bits == 0x8000_0000_0000_0000 { has_neg0 = true }
-				fv := transmute(f64)bits
-				if math.is_nan(fv) {
-					has_nan = true
-				} else if !has_mm {
-					mn, mx, has_mm = fv, fv, true
-				} else {
-					if fv < mn { mn = fv }
-					if fv > mx { mx = fv }
-				}
-			}
-			if has_nan || (has_pos0 && has_neg0) { distinct_ok = false }
-			if has_mm && !has_nan {
-				set_f64_stats(st, mn, mx, a) or_return
-			}
+			distinct_ok = dict_float_stats(buf_p, ndict, f64, u64, u64le, 0x8000_0000_0000_0000, st, a) or_return
 		}
 		if distinct_ok {
 			st.has_distinct = true
@@ -571,7 +552,7 @@ encode_int_delta_or_plain :: proc(
 		return .Plain, runtime.Allocator_Error.Out_Of_Memory
 	}
 	plain_bytes := nvals * elem_bytes
-	if len(ds.delta_buf) <= plain_bytes {
+	if len(ds.delta_buf) < plain_bytes {
 		append(page_buf, ..ds.delta_buf[:]) or_return
 		return .Delta_Binary_Packed, nil
 	}
@@ -601,7 +582,7 @@ encode_int_delta_or_plain :: proc(
 @(private = "file", require_results)
 append_v1_rle_levels :: proc(page_buf: ^[dynamic]u8, level_rle: ^[dynamic]u8, levels: []u32, max_level: u32) -> Write_Error {
 	clear(level_rle)
-	rle_encode(level_rle, levels, bit_width_for(max_level)) or_return
+	rle_encode(level_rle, levels, bit_width_for_u64(u64(max_level))) or_return
 	if len(level_rle^) > int(max(i32)) {
 		return ops_write.Refused{0, .No_Spelling}
 	}
@@ -666,6 +647,9 @@ write_leaf_chunk :: proc(
 	}
 
 	if len(vals) > 0 {
+		if se.logical.kind == .Null {
+			return {}, ops_write.Refused{vals[0], .No_Spelling}
+		}
 		encoded := false
 		if use_dictionary {
 			ndict, dict_ok := try_build_dictionary(doc, vals, se, ds, &st, text_scratch, a) or_return
@@ -689,6 +673,7 @@ write_leaf_chunk :: proc(
 				has_dict = true
 				ops_write.put(out, tw.buf[:])
 				ops_write.put(out, dict_comp)
+				if out.err != nil { return {}, out.err }
 				file_pos^ += i64(len(tw.buf)) + i64(len(dict_comp))
 				total_uncomp += i64(len(tw.buf)) + i64(len(ds.buf))
 				total_comp += i64(len(tw.buf)) + i64(len(dict_comp))

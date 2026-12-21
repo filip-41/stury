@@ -53,19 +53,20 @@ expect_yaml_edit_parity :: proc(
 	return res, true
 }
 
+@(private = "file")
+parse_index :: proc "contextless" (s: string) -> (n: int, ok: bool) {
+	if len(s) == 0 || s[0] < '0' || s[0] > '9' { return 0, false }
+	for b in transmute([]u8)s { n = n * 10 + int(b - '0') }
+	return n, true
+}
+
 @(private)
 path_steps :: proc(path: string) -> []tape.Step {
 	if path == "" { return nil }
 	parts := strings.split(path, ".", context.temp_allocator)
 	out := make([]tape.Step, len(parts), context.temp_allocator)
 	for p, i in parts {
-		if len(p) > 0 && p[0] >= '0' && p[0] <= '9' {
-			n := 0
-			for b in transmute([]u8)p { n = n * 10 + int(b - '0') }
-			out[i] = tape.Index(n)
-		} else {
-			out[i] = tape.Name(p)
-		}
+		if n, ok := parse_index(p); ok { out[i] = tape.Index(n) } else { out[i] = tape.Name(p) }
 	}
 	return out
 }
@@ -77,13 +78,7 @@ base_at :: proc(doc: ^tape.Document, path: string) -> tape.Node_Index {
 	r := tape.Reader{doc, nil}
 	for p in strings.split(path, ".", context.temp_allocator) {
 		if p == "@key" { return cur - 1 }
-		if len(p) > 0 && p[0] >= '0' && p[0] <= '9' {
-			n := 0
-			for b in transmute([]u8)p { n = n * 10 + int(b - '0') }
-			cur, _ = tape.element(r, cur, n)
-		} else {
-			cur, _ = tape.member(r, cur, p)
-		}
+		if n, ok := parse_index(p); ok { cur, _ = tape.element(r, cur, n) } else { cur, _ = tape.member(r, cur, p) }
 	}
 	return cur
 }
@@ -112,7 +107,7 @@ Edit_Rule :: struct {
 }
 
 @(private)
-run_rule :: proc(r: Edit_Rule, spec := yaml.Spec.Yaml_1_2, edit_opts := yaml.Edit_Options{}) -> (out: string, err: yaml.Edit_Error) {
+run_rule :: proc(r: Edit_Rule, spec := yaml.Spec.Yaml_1_2, edit_opts := edit.Options{}) -> (out: string, err: edit.Error) {
 	doc, berr := yaml.build(transmute([]u8)r.src, spec, {}, context.temp_allocator)
 	if berr != nil {
 		if f, is_f := berr.(tape.Fault); is_f { return "", f }
@@ -143,8 +138,7 @@ run_rule :: proc(r: Edit_Rule, spec := yaml.Spec.Yaml_1_2, edit_opts := yaml.Edi
 		if doc.nodes[pnode].kind == .Object {
 			edit.del_member(&ov, ph, step) or_return
 		} else {
-			idx := 0
-			for b in transmute([]u8)step { idx = idx * 10 + int(b - '0') }
+			idx, _ := parse_index(step)
 			edit.del_element(&ov, ph, idx) or_return
 		}
 	case .Fact:

@@ -2,6 +2,7 @@ package query
 
 import "base:runtime"
 import "core:strconv"
+import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -180,7 +181,19 @@ write_fact_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, eh: edit.Handle, kind:
 		edit_err = edit.set_fact(ov, eh, kind, vals[:])
 	case kind == .Style:
 		style, sok := style_named(text_of(nv))
-		if !sok { return raise_text(h, "unknown style, the styles are " + STYLE_LIST) }
+		if !sok {
+			sb := strings.builder_make(heap_allocator(h))
+			defer strings.builder_destroy(&sb)
+			strings.write_string(&sb, "unknown style, the styles are ")
+			first := true
+			for name, st in tape.STYLE_NAMES {
+				if st == .None { continue }
+				if !first { strings.write_string(&sb, ", ") }
+				strings.write_string(&sb, name)
+				first = false
+			}
+			return raise_text(h, strings.to_string(sb))
+		}
 		edit_err = edit.set_style(ov, eh, style)
 	case:
 		vals := [1]string{text_of(nv)}
@@ -197,7 +210,12 @@ overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_
 	defer release(h, nv)
 	cur_v := v
 	defer if status != .Ok { release(h, cur_v) }
-	cur_v = ensure_unique_overlay(h, cur_v, overlay_depth) or_return
+	cloned, cs := ensure_unique_overlay(h, cur_v, overlay_depth)
+	if cs != .Ok {
+		cur_v = NULL
+		return NULL, cs
+	}
+	cur_v = cloned
 	ob, eh, _, ok := resolve_overlay(cur_v)
 	if !ok { return NULL, raise_text(h, "invalid overlay handle for fact write") }
 	write_fact_to_handle(h, ob.ov, eh, kind, attr, is_attr, nv) or_return
@@ -205,28 +223,21 @@ overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_
 	return cur_v, .Ok
 }
 
-Fact_Copy_Mode :: enum u8 {
-	None,
-	Explicit_Overlay,
-	All,
-}
-
+// Writes `root_v` onto `target` inside `ov`. When `copy_all_facts` is true, copies both base document
+// facts and explicit overlay overrides from `root_v` (and clears stale overrides on `target` when
+// assigning a distinct same-base node); when false, copies only explicit overlay fact overrides.
 @(require_results)
 write_value_to_handle :: proc(
 	h: ^Heap,
 	ov: ^edit.Overlay,
 	target: edit.Handle,
 	root_v: Value,
-	fact_mode: Fact_Copy_Mode = .All,
-	preserve_target_facts := false,
+	copy_all_facts := true,
 ) -> edit.Error {
-	if preserve_target_facts {
-		preserve_target_base_facts(ov, target) or_return
-	}
-	if done, err := try_set_leaf_or_ref(h, ov, target, root_v, fact_mode); done || err != nil {
+	if done, err := try_set_leaf_or_ref(h, ov, target, root_v, copy_all_facts); done || err != nil {
 		return err
 	}
-	return write_container_to_handle(h, ov, target, root_v, fact_mode)
+	return write_container_to_handle(h, ov, target, root_v, copy_all_facts)
 }
 
 @(private)
@@ -252,8 +263,8 @@ overlay_same_base_ref :: proc "contextless" (ov: ^edit.Overlay, v: Value) -> (ba
 }
 
 @(private)
-is_leaf_or_provenance :: proc "contextless" (ov: ^edit.Overlay, v: Value, fact_mode: Fact_Copy_Mode = .All) -> bool {
-	if fact_mode == .All {
+is_leaf_or_provenance :: proc "contextless" (ov: ^edit.Overlay, v: Value, copy_all_facts := true) -> bool {
+	if copy_all_facts {
 		if _, src_n, ok := overlay_same_base_ref(ov, v); ok && (src_n == nil || len(src_n.facts) == 0) {
 			return true
 		}
@@ -282,22 +293,10 @@ copy_overlay_node_facts :: proc(ov: ^edit.Overlay, dst: edit.Handle, src_n: ^edi
 }
 
 @(private = "file")
-preserve_target_base_facts :: proc(ov: ^edit.Overlay, target: edit.Handle) -> edit.Error {
-	n, ok := edit.get_node(ov, target)
-	if !ok || n.state != .Ancestor || n.base == tape.NO_NODE || ov.base == nil {
-		return nil
-	}
-	return edit.copy_doc_facts(ov, target, ov.base, n.base, skip_existing = true)
-}
-
-@(private = "file")
-copy_value_facts :: proc(ov: ^edit.Overlay, dst: edit.Handle, v: Value, mode: Fact_Copy_Mode) -> edit.Error {
-	if mode == .None {
-		return nil
-	}
+copy_value_facts :: proc(ov: ^edit.Overlay, dst: edit.Handle, v: Value, copy_all_facts: bool) -> edit.Error {
 	if v.kind == .Overlay {
 		if ob, eh, sn, sok := resolve_overlay(v); sok {
-			if mode == .All {
+			if copy_all_facts {
 				if bn := edit.node_base_container(sn); bn != tape.NO_NODE && ob.doc_block != nil {
 					edit.copy_doc_facts(ov, dst, &ob.doc_block.doc, bn, skip_existing = false) or_return
 				}
@@ -308,7 +307,7 @@ copy_value_facts :: proc(ov: ^edit.Overlay, dst: edit.Handle, v: Value, mode: Fa
 		}
 		return nil
 	}
-	if mode == .All {
+	if copy_all_facts {
 		if d, at, from_doc := value_doc_origin(v, allow_synthetic = true); from_doc && d != nil {
 			return edit.copy_doc_facts(ov, dst, &d.doc, at, skip_existing = false)
 		}
@@ -322,22 +321,46 @@ is_neg_zero :: #force_inline proc(v: Value) -> bool {
 }
 
 @(private = "file")
+doc_node_is_float :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index) -> bool {
+	n, nok := tape.node_number(doc, at)
+	if !nok || n.kind != .Float { return false }
+	if form, fok := tape.number_form(doc, at); fok && is_plain_int_form(form) {
+		return false
+	}
+	return true
+}
+
+@(private = "file")
 node_is_float :: #force_inline proc(v: Value) -> bool {
-	if v.kind != .Node { return false }
-	n, nok := tape.node_number(&(^Doc_Block)(v.p).doc, tape.Node_Index(v.n))
-	return nok && n.kind == .Float
+	return v.kind == .Node && doc_node_is_float(&(^Doc_Block)(v.p).doc, tape.Node_Index(v.n))
+}
+
+@(private = "file")
+overlay_base_is_float :: #force_inline proc(v: Value) -> bool {
+	if ob, _, sn, sok := resolve_overlay(v); sok && ob.doc_block != nil {
+		if bn := edit.node_base_container(sn); bn != tape.NO_NODE {
+			return doc_node_is_float(&ob.doc_block.doc, bn)
+		}
+	}
+	return false
 }
 
 @(private)
-try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v: Value, fact_mode: Fact_Copy_Mode = .All) -> (done: bool, err: edit.Error) {
-	if fact_mode == .All {
+try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v: Value, copy_all_facts := true) -> (done: bool, err: edit.Error) {
+	if copy_all_facts {
 		if base, src_n, ok := overlay_same_base_ref(ov, v); ok {
-			if tn, tok := edit.get_node(ov, target); tok && tn.state == .Ancestor && tn.base == base {
+			tn, tok := edit.get_node(ov, target)
+			if tok && (src_n == nil || src_n != tn) && len(tn.facts) > 0 {
+				edit.clear_facts(ov, target)
+			}
+			if tok && tn.state == .Ancestor && tn.base == base {
 				if src_n != nil && src_n != tn { copy_overlay_node_facts(ov, target, src_n) or_return }
 				return true, nil
 			}
 			edit.set(ov, target, edit.val_base_ref(base)) or_return
-			if src_n != nil { copy_overlay_node_facts(ov, target, src_n) or_return }
+			if src_n != nil && len(src_n.facts) > 0 {
+				copy_overlay_node_facts(ov, target, src_n) or_return
+			}
 			return true, nil
 		}
 	}
@@ -346,7 +369,7 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 	case .False:         edit.set(ov, target, edit.val_bool(false)) or_return
 	case .True:          edit.set(ov, target, edit.val_bool(true)) or_return
 	case .Number:
-		preserve_float := ov.base != nil && ov.base.format != nil && (ov.base.format.options == .Yaml || (len(ov.base.format.name) >= 4 && ov.base.format.name[:4] == "toml"))
+		preserve_float := ov.base != nil && ov.base.format != nil && .Preserve_Float in ov.base.format.caps
 		if preserve_float && v.kind == .Overlay {
 			if _, _, sn, sok := resolve_overlay(v); sok && sn.state == .Replaced {
 				#partial switch sn.val.kind {
@@ -356,7 +379,7 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 				case .Number_Text: edit.set(ov, target, edit.val_number_text(sn.val.text)) or_return
 				case:              edit.set(ov, target, edit.val_float(as_f64(v))) or_return
 				}
-				copy_value_facts(ov, target, v, fact_mode) or_return
+				copy_value_facts(ov, target, v, copy_all_facts) or_return
 				return true, nil
 			}
 		}
@@ -372,10 +395,10 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 			}
 			if iok {
 				edit.set(ov, target, edit.val_int(i)) or_return
-			} else if v.kind == .Big || ((!preserve_float || (v.kind != .Double && v.kind != .Overlay && !node_is_float(v))) && is_integer(v)) {
+			} else if v.kind == .Big || ((!preserve_float || (v.kind != .Double && !overlay_base_is_float(v) && !node_is_float(v))) && is_integer(v)) {
 				buf := make([dynamic]u8, 0, 32, heap_allocator(h))
 				defer delete(buf)
-				if write_json(h, &buf, v) != .Ok { return true, runtime.Allocator_Error.Out_Of_Memory }
+				if write_json(h, &buf, v) != .Ok { return true, status_to_edit_err(h) }
 				edit.set(ov, target, edit.val_number_text(string(buf[:]))) or_return
 			} else {
 				edit.set(ov, target, edit.val_float(as_f64(v))) or_return
@@ -385,12 +408,12 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 	case .Bytes:         edit.set(ov, target, edit.val_bytes(bytes_of(v))) or_return
 	case .Array, .Object: return false, nil
 	}
-	copy_value_facts(ov, target, v, fact_mode) or_return
+	copy_value_facts(ov, target, v, copy_all_facts) or_return
 	return true, nil
 }
 
 @(private)
-write_container_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, root_v: Value, fact_mode: Fact_Copy_Mode = .All) -> edit.Error {
+write_container_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, root_v: Value, copy_all_facts := true) -> edit.Error {
 	alloc := heap_allocator(h)
 	Frame :: struct {
 		v:               Value,
@@ -413,7 +436,7 @@ write_container_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Hand
 		if s != .Ok {
 			release(h, v)
 			if has_key { delete(key, alloc) }
-			return runtime.Allocator_Error.Out_Of_Memory
+			return status_to_edit_err(h)
 		}
 		f := Frame{v = v, c = c, is_obj = type_of(v) == .Object, elems = make([dynamic]edit.Handle, alloc), entries = make([dynamic]edit.Object_Entry, alloc), key = key, has_key = has_key}
 		if _, aerr := append(stack, f); aerr != nil {
@@ -444,13 +467,13 @@ write_container_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Hand
 	for len(stack) > 0 {
 		f := &stack[len(stack) - 1]
 		k, x, more, ns := cursor_next(h, &f.c)
-		if ns != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
+		if ns != .Ok { return status_to_edit_err(h) }
 		if !more {
 			is_root := len(stack) == 1
 			val := edit.val_object(f.entries[:]) if f.is_obj else edit.val_array(f.elems[:])
 			nh := target
 			if is_root { edit.set(ov, target, val) or_return } else { nh = edit.new_node(ov, val) or_return }
-			copy_value_facts(ov, nh, f.v, fact_mode) or_return
+			copy_value_facts(ov, nh, f.v, copy_all_facts) or_return
 			pk, has_pk := f.key, f.has_key
 			f.has_key = false
 			drop_frame(h, alloc, f)
@@ -467,22 +490,25 @@ write_container_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Hand
 			ks = string(ks_buf)
 			release(h, k)
 		}
-		if is_leaf_or_provenance(ov, x, fact_mode) {
-			ch, ch_err := edit.new_node(ov, edit.val_null())
-			if ch_err != nil {
-				if f.is_obj { delete(ks, alloc) }
-				release(h, x)
-				return ch_err
-			}
-			_, lerr := try_set_leaf_or_ref(h, ov, ch, x, fact_mode)
+		ch, ch_err := edit.new_node(ov, edit.val_null())
+		if ch_err != nil {
+			if f.is_obj { delete(ks, alloc) }
 			release(h, x)
-			if lerr != nil {
-				if f.is_obj { delete(ks, alloc) }
-				return lerr
-			}
+			return ch_err
+		}
+		done, lerr := try_set_leaf_or_ref(h, ov, ch, x, copy_all_facts)
+		if lerr != nil {
+			edit.discard_node(ov, ch)
+			if f.is_obj { delete(ks, alloc) }
+			release(h, x)
+			return lerr
+		}
+		if done {
+			release(h, x)
 			attach_child(alloc, f, ks, f.is_obj, ch) or_return
 			continue
 		}
+		edit.discard_node(ov, ch)
 		push_frame(h, alloc, &stack, x, ks, f.is_obj) or_return
 	}
 	return nil
@@ -498,16 +524,12 @@ write_handle_via_tmp :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, x
 
 @(private)
 collapse_grouped_xml_member :: proc(h: ^Heap, ov: ^edit.Overlay, parent_h: edit.Handle, key: string, first_base_idx: int, has_base: bool, target_h: edit.Handle, xv: Value) -> edit.Error {
-	if !has_base { return write_handle_via_tmp(h, ov, target_h, xv) }
+	if !has_base && target_h != edit.NO_HANDLE { return write_handle_via_tmp(h, ov, target_h, xv) }
 	tmp_h := edit.new_node(ov, edit.val_null()) or_return
 	ok := false
 	defer if !ok { edit.discard_node(ov, tmp_h) }
 	write_value_to_handle(h, ov, tmp_h, xv) or_return
-	for {
-		_, _, found := edit.lookup_member(ov, parent_h, key)
-		if !found { break }
-		edit.del_member(ov, parent_h, key) or_return
-	}
+	edit.del_all_members(ov, parent_h, key) or_return
 	ih := edit.insert_member(ov, parent_h, first_base_idx, key, edit.val_null()) or_return
 	edit.move_node_payload(ov, ih, tmp_h) or_return
 	ok = true
@@ -591,9 +613,6 @@ overlay_del_members :: #force_no_inline proc(h: ^Heap, t: Value, keys: []Value) 
 	defer if status != .Ok { release(h, t) }
 	ob, eh, _, ok := resolve_overlay(t)
 	if !ok { return NULL, raise_text(h, "invalid overlay handle") }
-	for k in keys {
-		if type_of(k) != .String { return NULL, fail(h, .Types, .Delete_Paths, t, k, "field of object") }
-	}
 	for k in keys {
 		if derr := edit.del_member(ob.ov, eh, text_of(k)); derr != nil { return NULL, overlay_fail_edit(h, derr) }
 	}

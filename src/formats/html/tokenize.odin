@@ -101,6 +101,69 @@ Token_Action :: enum u8 {
 }
 
 @(private)
+tokenizer_run :: #force_inline proc(
+	t: ^Tokenizer($H, $STREAM),
+	src: []u8,
+	h: ^H,
+	ctx: runtime.Context,
+	start_at, end_at: u64,
+	judged: u64,
+	in_foreign: bool,
+	last: []u8,
+	last_set, last_plain: bool,
+	start: Content,
+	allocator: runtime.Allocator,
+	$on: proc "contextless" (h: ^H, tok: ^Html_Token) -> Token_Action,
+) -> u64 {
+	t.ctx = ctx
+	t.h = h
+	t.base = raw_data(src)
+	t.text_lo = start_at
+	t.judged = judged
+	t.in_foreign = in_foreign
+	t.attrs = t.inline[:]
+	t.allocator = allocator
+	t.last = last
+	t.last_set = last_set
+	t.last_plain = last_plain
+	t.content = start
+	t.text_mode = content_mode(start)
+	t.tier = kernel.tier()
+	p := t.base[start_at:]
+	end := t.base[end_at:]
+	r: u64
+	switch start {
+	case .Data:          r = st_data(p, end, t, on)
+	case .Rcdata:        r = st_rcdata(p, end, t, on)
+	case .Rawtext:       r = st_rawtext(p, end, t, on)
+	case .Script_Data:   r = st_script(p, end, t, on)
+	case .Plaintext:     r = st_plaintext(p, end, t, on)
+	case .Cdata_Section: r = st_cdata(p, end, t, on)
+	}
+	delete(t.heap, t.allocator)
+	delete(t.hash, t.allocator)
+	return r
+}
+
+@(private)
+tokenize_raw :: proc(
+	src: []u8,
+	h: ^$H,
+	$on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action,
+	start := Content.Data,
+	last_start_tag := "",
+	from := u64(0),
+	in_foreign := false,
+	allocator := context.allocator,
+	ctx: ^runtime.Context = nil,
+) -> hook.Walk_Result {
+	t: Tokenizer(H, false)
+	start_at := min(from, u64(len(src)))
+	r := tokenizer_run(&t, src, h, ctx^ if ctx != nil else context, start_at, u64(len(src)), start_at, in_foreign, transmute([]u8)last_start_tag, len(last_start_tag) > 0, true, start, allocator, on)
+	return hook.Walk_Result(r)
+}
+
+@(private)
 tokenize :: proc(
 	src: []u8,
 	h: ^$H,
@@ -111,47 +174,18 @@ tokenize :: proc(
 	in_foreign := false,
 	allocator := context.allocator,
 	ctx: ^runtime.Context = nil,
-) -> (
-	hi: u64,
-	err: tape.Error,
-	stopped: bool,
-) {
-	t: Tokenizer(H, false)
-	local := context
-	t.ctx = ctx^ if ctx != nil else local
-	t.h = h
-	t.base = raw_data(src)
-	start_at := min(from, u64(len(src)))
-	t.text_lo = start_at
-	t.judged = start_at
-	t.in_foreign = in_foreign
-	t.attrs = t.inline[:]
-	t.allocator = allocator
-	t.last = transmute([]u8)last_start_tag
-	t.last_set = len(last_start_tag) > 0
-	t.last_plain = true
-	t.content = start
-	t.text_mode = content_mode(start)
-	t.tier = kernel.tier()
-	p := raw_data(src)[start_at:]
-	end := raw_data(src)[len(src):]
-	r: u64
-	switch start {
-	case .Data:          r = st_data(p, end, &t, on)
-	case .Rcdata:        r = st_rcdata(p, end, &t, on)
-	case .Rawtext:       r = st_rawtext(p, end, &t, on)
-	case .Script_Data:   r = st_script(p, end, &t, on)
-	case .Plaintext:     r = st_plaintext(p, end, &t, on)
-	case .Cdata_Section: r = st_cdata(p, end, &t, on)
-	}
-	delete(t.heap, t.allocator)
-	delete(t.hash, t.allocator)
-	return hook.walk_error(hook.Walk_Result(r), &RULES)
+) -> tape.Error {
+	_, err, _ := hook.walk_error(tokenize_raw(src, h, on, start, last_start_tag, from, in_foreign, allocator, ctx), &RULES)
+	return err
 }
 
 @(private)
 decode_room :: proc "contextless" (s: Span) -> int {
-	return int(s.n) * 3
+	room := u64(s.n) * 3
+	if room > u64(max(int)) {
+		return -1
+	}
+	return int(room)
 }
 
 @(private)
@@ -322,13 +356,13 @@ when !kernel.NO_SIMD {
 		return simd.lanes_ne(simd.bit_and(lo, hi), V(0))
 	}
 
-	@(private, require_results, enable_target_feature = STATE_FEATURES)
-	stop_at_bulk :: #force_no_inline proc "contextless" (p, end: [^]u8, table: kernel.Nibble_Table) -> [^]u8 #no_bounds_check {
+	@(private, require_results)
+	stop_loop :: #force_inline proc "contextless" (p, end: [^]u8, table: kernel.Nibble_Table, $T: kernel.Tier) -> [^]u8 #no_bounds_check {
 		q := p
 		for {
 			live := int(intrinsics.ptr_sub(end, q))
 			if live >= 64 {
-				m := kernel.pack(kernel.has(kernel.classes(STATE_TIER, kernel.load(q), table), 0xFF))
+				m := kernel.pack(kernel.has(kernel.classes(T, kernel.load(q), table), 0xFF))
 				if m != 0 {
 					return q[intrinsics.count_trailing_zeros(m):]
 				}
@@ -339,9 +373,14 @@ when !kernel.NO_SIMD {
 				return end
 			}
 			b := kernel.load_padded(q[:live], 0)
-			m := kernel.pack(kernel.has(kernel.classes(STATE_TIER, b, table), 0xFF)) & (u64(1) << uint(live) - 1)
+			m := kernel.pack(kernel.has(kernel.classes(T, b, table), 0xFF)) & (u64(1) << uint(live) - 1)
 			return q[intrinsics.count_trailing_zeros(m):] if m != 0 else end
 		}
+	}
+
+	@(private, require_results, enable_target_feature = STATE_FEATURES)
+	stop_at_bulk :: #force_no_inline proc "contextless" (p, end: [^]u8, table: kernel.Nibble_Table) -> [^]u8 #no_bounds_check {
+		return stop_loop(p, end, table, STATE_TIER)
 	}
 }
 

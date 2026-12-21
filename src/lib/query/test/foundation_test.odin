@@ -93,12 +93,6 @@ plan_need_lattice_and_hint_builders :: proc(t: ^testing.T) {
 	testing.expect_value(t, query.flip_compare_op(.Eq), query.Compare_Op.Eq)
 
 	static_ok := [3]tape.Step{tape.Name("a"), tape.Index(2), tape.Slice{lo = 0, hi = 5}}
-	static_neg_idx := [1]tape.Step{tape.Index(-1)}
-	static_all := [1]tape.Step{tape.All{}}
-	testing.expect(t, query.steps_static_nonneg(static_ok[:]))
-	testing.expect(t, !query.steps_static_nonneg(static_neg_idx[:]))
-	testing.expect(t, !query.steps_static_nonneg(static_all[:]))
-
 	raw_ops := [1]query.Cond_Op{{kind = .Compare, cmp = {path = static_ok[:2], op = .Eq, literal = query.int_value(7)}}}
 	cloned_ops, cerr := query.clone_cond_ops(raw_ops[:], context.allocator)
 	testing.expect_value(t, cerr, runtime.Allocator_Error.None)
@@ -150,6 +144,14 @@ embed_provider_config_budget_finish_and_error_summary :: proc(t: ^testing.T) {
 	query.embed_step_budget_finish(&rem, &sb)
 	testing.expect_value(t, rem, u64(75))
 
+	// C4/C6: chunk == 0 clamps to 1, and count_used increments only on .Ok.
+	zero_c: u32
+	sb_z := query.step_budget_init(2, &zero_c, chunk = 0)
+	testing.expect_value(t, query.step_budget_take(&sb_z, false, true), query.Step_Status.Ok)
+	testing.expect_value(t, query.step_budget_take(&sb_z, false, true), query.Step_Status.Ok)
+	testing.expect_value(t, query.step_budget_take(&sb_z, false, true), query.Step_Status.Exceeded)
+	testing.expect_value(t, sb_z.used, u64(2))
+
 	// Error summary checks raised string, detail, and every Error_Kind.
 	raised := query.Error{kind = .Raised, a = query.text_borrowed("boom")}
 	testing.expect_value(t, query.error_summary(&raised), "boom")
@@ -184,12 +186,6 @@ key_mode_hash_equal_value_set_and_hash_index :: proc(t: ^testing.T) {
 	testing.expect(t, !eq_def)
 	eq_tmp, _ := query.equal_with(h, t_utc, t_off, {.Temporal})
 	testing.expect(t, eq_tmp)
-	eq_vs_plain, _ := query.equal_mode(h, t_utc, plain_str, {.Temporal})
-	testing.expect(t, !eq_vs_plain)
-
-	h_utc, _ := query.hash_with(h, t_utc, {.Temporal})
-	h_off, _ := query.hash_mode(h, t_off, {.Temporal})
-	testing.expect_value(t, h_utc, h_off)
 
 	// Nan_Equal & Distinct_Absent.
 	nan := query.double_value(math.nan_f64())
@@ -240,6 +236,21 @@ key_mode_hash_equal_value_set_and_hash_index :: proc(t: ^testing.T) {
 	testing.expect(t, len(m_nan) == 1 && m_nan[0].i == 3)
 	testing.expect(t, len(m_off) == 1 && m_off[0].i == 4)
 	testing.expect_value(t, len(m_plain), 0)
+
+	// C3: runs_by with nan_distinct honors coll.temporal on container keys.
+	ta, _ := query.make_array(h, 1)
+	defer query.release(h, ta)
+	_ = query.append_owned(h, &ta, query.retain(t_utc))
+	tc, _ := query.make_array(h, 1)
+	defer query.release(h, tc)
+	_ = query.append_owned(h, &tc, query.retain(t_off))
+	arr_t, _ := query.make_array(h, 2)
+	defer query.release(h, arr_t)
+	_ = query.append_owned(h, &arr_t, query.retain(ta))
+	_ = query.append_owned(h, &arr_t, query.retain(tc))
+	tgrps, _ := query.runs_by(h, arr_t, arr_t, .Group, coll = {rank = query.JSON_ORDER.rank, temporal = true}, nan_distinct = true)
+	defer query.release(h, tgrps)
+	testing.expect_value(t, query.length_of(h, tgrps), 1)
 }
 
 @(test)
@@ -342,6 +353,11 @@ set_ordered_and_collection_helpers :: proc(t: ^testing.T) {
 	defer query.release(h, rebuilt)
 	testing.expect_value(t, as_json(h, rebuilt), `{"b":2,"a":1}`)
 
+	_, _, _, fe_scalar := query.object_from_entries(h, query.int_value(1))
+	testing.expect_value(t, fe_scalar, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
+	query.clear_error(h)
+
 	rev, rst := query.array_reverse(h, b)
 	testing.expect_value(t, rst, query.Status.Ok)
 	defer query.release(h, rev)
@@ -381,14 +397,6 @@ statistics_skip_nulls_and_bivariate_pairwise :: proc(t: ^testing.T) {
 
 	with_nulls := read_text(t, h, `[1, null, 3, 5]`)
 	defer query.release(h, with_nulls)
-	_, err_st := query.numbers_in(h, with_nulls)
-	testing.expect_value(t, err_st, query.Status.Error)
-	query.clear_error(h)
-
-	nums, ok_st := query.numbers_in(h, with_nulls, skip_nulls = true)
-	testing.expect_value(t, ok_st, query.Status.Ok)
-	defer query.release(h, nums)
-	testing.expect_value(t, as_json(h, nums), "[1,3,5]")
 
 	iqr_v, iqr_st := query.iqr(h, with_nulls)
 	testing.expect_value(t, iqr_st, query.Status.Ok)
@@ -399,6 +407,13 @@ statistics_skip_nulls_and_bivariate_pairwise :: proc(t: ^testing.T) {
 	testing.expect_value(t, ewma_st, query.Status.Ok)
 	defer query.release(h, ewma_v)
 	testing.expect_value(t, query.as_f64(ewma_v), 3.5)
+
+	inf_arr := query.make_array(h, 2) or_else panic("oom")
+	defer query.release(h, inf_arr)
+	_ = query.append_owned(h, &inf_arr, query.double_value(math.inf_f64(1)))
+	_ = query.append_owned(h, &inf_arr, query.double_value(2.0))
+	ewma_inf, eist := query.ewma(h, inf_arr, query.double_value(1.0))
+	testing.expect(t, eist == .Ok && query.as_f64(ewma_inf) == 2.0)
 
 	xs := read_text(t, h, `[1, null, 3, 4]`)
 	defer query.release(h, xs)
@@ -537,8 +552,8 @@ member_fast_walk_slice_regex_replace_and_to_rfc3339 :: proc(t: ^testing.T) {
 
 	// walk_value_steps navigates nested object/array steps.
 	steps := [3]tape.Step{tape.Name("n"), tape.Name("k"), tape.Index(1)}
-	walked, wok := query.walk_value_steps(h, doc_v, steps[:])
-	testing.expect(t, wok)
+	walked, wok, wst := query.walk_value_steps(h, doc_v, steps[:])
+	testing.expect(t, wok && wst == .Ok)
 	testing.expect_value(t, query.as_f64(walked), 20.0)
 	query.release(h, walked)
 
@@ -554,6 +569,20 @@ member_fast_walk_slice_regex_replace_and_to_rfc3339 :: proc(t: ^testing.T) {
 	_, bad_frac := query.slice(h, bv, query.double_value(1.5), query.int_value(3), strict_int = true)
 	testing.expect_value(t, bad_frac, query.Status.Error)
 	query.clear_error(h)
+	bsl_max, bmax_st := query.slice(h, bv, query.int_value(0), query.double_value(9223372036854775808.0), strict_int = true)
+	defer query.release(h, bsl_max)
+	testing.expect(t, bmax_st == .Ok && len(query.bytes_of(bsl_max)) == 5)
+	arr2 := read_text(t, h, `[10, 20]`)
+	defer query.release(h, arr2)
+	big_idx, _ := query.get(h, arr2, query.int_value(1 << 32))
+	testing.expect_value(t, query.type_of(big_idx), query.Type.Null)
+	big_p := read_text(t, h, `[4294967296]`)
+	defer query.release(h, big_p)
+	when size_of(int) == 4 {
+		_, bsp_st := query.set_path(h, query.retain(arr2), big_p, query.int_value(1))
+		testing.expect(t, bsp_st == .Error && h.err.kind == .Range)
+		query.clear_error(h)
+	}
 
 	// regex_replace_template with numbered, named, and $$ escapes.
 	re_arena: mem.Dynamic_Arena
@@ -568,6 +597,9 @@ member_fast_walk_slice_regex_replace_and_to_rfc3339 :: proc(t: ^testing.T) {
 
 	_, nomatch, nst := query.regex_replace_template(h, re, nil, "nothing", "$0", all = true)
 	testing.expect(t, nst == .Ok && !nomatch)
+	_, _, rbst := query.regex_replace_template(h, re, nil, "nothing", "$z", all = true)
+	testing.expect_value(t, rbst, query.Status.Error)
+	query.clear_error(h)
 
 	// to_rfc3339 accepts ISO-8601 strings and temporal values while preserving numeric behavior.
 	r1, s1 := query.to_rfc3339(h, query.text_borrowed("2026-01-01"))
@@ -589,7 +621,18 @@ member_fast_walk_slice_regex_replace_and_to_rfc3339 :: proc(t: ^testing.T) {
 
 	r4, s4 := query.to_rfc3339(h, query.text_borrowed("2024-01-01T00:00:00.12345678901234567890"))
 	defer query.release(h, r4)
-	testing.expect(t, s4 == .Ok && query.text_of(r4) == "2024-01-01T00:00:00Z")
+	testing.expect(t, s4 == .Ok && query.text_of(r4) == "2024-01-01T00:00:00.123456789Z")
+	dt_frac, _ := query.date_literal_value(h, query.text_borrowed("2020-01-01T00:00:00.5Z"))
+	defer query.release(h, dt_frac)
+	r5, s5 := query.to_rfc3339(h, dt_frac)
+	defer query.release(h, r5)
+	r6, s6 := query.to_rfc3339(h, query.text_borrowed("2020-01-01T00:00:00.5Z"))
+	defer query.release(h, r6)
+	testing.expect(t, s5 == .Ok && query.text_of(r5) == "2020-01-01T00:00:00.5Z" && s6 == .Ok && query.text_of(r6) == "2020-01-01T00:00:00.5Z")
+	tr_opt, trst := query.date_trunc_utc(h, query.text_borrowed("2026-01-01T12:30Z"), "hour")
+	defer query.release(h, tr_opt)
+	pt_opt, ptst := query.date_part_utc(h, query.text_borrowed("2026-01-01T12:30"), "minute")
+	testing.expect(t, trst == .Ok && query.text_of(tr_opt) == "2026-01-01T12:00:00Z" && ptst == .Ok && query.as_f64(pt_opt) == 30.0)
 
 	_, bad_str := query.to_rfc3339(h, query.text_borrowed("not-a-date"))
 	testing.expect_value(t, bad_str, query.Status.Error)

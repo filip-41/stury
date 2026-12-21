@@ -51,11 +51,7 @@ do_string_escaped :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, 
 	hs := hook.Regs{s0, s1, s2}
 	q: [^]u8
 	ok, utf8_tail: bool
-	when S == .Json5 {
-		if w.refused < BLOCK_RETIRE {
-			q, ok, utf8_tail = string_escaped_scan(T, w.resume, end, '"', true)
-		}
-	} else {
+	if S != .Json5 || w.refused < BLOCK_RETIRE {
 		q, ok, utf8_tail = string_escaped_scan(T, w.resume, end, '"', true)
 	}
 	if !ok {

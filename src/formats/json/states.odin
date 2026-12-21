@@ -12,6 +12,15 @@ import "stury:lib/ops/build"
 // `w` the rest of the walk, `s0`, `s1` and `s2` the hook's registers, `m` the open object's gap slot, dormant or past
 // the table where it matches no gaps, and `$T` the kernel tier.
 
+@(private, require_results)
+number_allows_non_finite :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) -> bool {
+	when S == .Json5 {
+		return true
+	} else {
+		return .Non_Finite in w.tolerate
+	}
+}
+
 // The state at the start of a value, past white space.
 @(private, enable_target_feature = STATE_FEATURES)
 st_value :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
@@ -50,12 +59,8 @@ do_value :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Inde
 	case .Number:
 		q, spelling, kind := hook_number(p, end, H, C, S)
 		if kind != .None {
-			when S == .Json5 {
+			if number_allows_non_finite(w) {
 				return #must_tail st_number5(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-			} else {
-				if .Non_Finite in w.tolerate {
-					return #must_tail st_number5(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-				}
 			}
 			return fault(w, hs, q, kind)
 		}

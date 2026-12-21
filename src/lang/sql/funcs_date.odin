@@ -8,35 +8,22 @@ import "stury:lib/query"
 // Built-in ISO-8601 date/time SQL functions (`DATE`, `DATE_PART`, `DATE_TRUNC`,
 // `DATE_DIFF`, `STRFTIME`, `EPOCH_SECONDS`, `TO_TIMESTAMP`), zero OS calls.
 
-// Extracts an explicit trailing `±HH:MM` or `±HHMM` timezone offset from an ISO-8601 string,
+// Extracts an explicit trailing `±HH:MM` timezone offset from an ISO-8601 string,
 // returning `(offset_seconds, raw_suffix, true)` when present (and `0, "", false` for `Z` or local).
 @(private = "file")
 extract_iso_tz_offset :: proc "contextless" (s: string) -> (off_sec: i64, suffix: string, has_off: bool) {
 	n := len(s)
-	if n >= 16 && (s[n - 6] == '+' || s[n - 6] == '-') && s[n - 3] == ':' {
-		h1, h2 := s[n - 5], s[n - 4]
-		m1, m2 := s[n - 2], s[n - 1]
-		if h1 >= '0' && h1 <= '9' && h2 >= '0' && h2 <= '9' && m1 >= '0' && m1 <= '9' && m2 >= '0' && m2 <= '9' {
-			hh := i64(h1 - '0') * 10 + i64(h2 - '0')
-			mm := i64(m1 - '0') * 10 + i64(m2 - '0')
-			if hh <= 23 && mm <= 59 {
-				sec := hh * 3600 + mm * 60
-				if s[n - 6] == '-' { sec = -sec }
-				return sec, s[n - 6:], true
-			}
-		}
+	if n < 16 || (s[n - 6] != '+' && s[n - 6] != '-') || s[n - 3] != ':' {
+		return 0, "", false
 	}
-	if n >= 15 && (s[n - 5] == '+' || s[n - 5] == '-') {
-		h1, h2 := s[n - 4], s[n - 3]
-		m1, m2 := s[n - 2], s[n - 1]
-		if h1 >= '0' && h1 <= '9' && h2 >= '0' && h2 <= '9' && m1 >= '0' && m1 <= '9' && m2 >= '0' && m2 <= '9' {
-			hh := i64(h1 - '0') * 10 + i64(h2 - '0')
-			mm := i64(m1 - '0') * 10 + i64(m2 - '0')
-			if hh <= 23 && mm <= 59 {
-				sec := hh * 3600 + mm * 60
-				if s[n - 5] == '-' { sec = -sec }
-				return sec, s[n - 5:], true
-			}
+	suf := s[n - 6:]
+	h1, h2, m1, m2 := suf[1], suf[2], suf[4], suf[5]
+	if h1 >= '0' && h1 <= '9' && h2 >= '0' && h2 <= '9' && m1 >= '0' && m1 <= '9' && m2 >= '0' && m2 <= '9' {
+		hh := i64(h1 - '0') * 10 + i64(h2 - '0')
+		mm := i64(m1 - '0') * 10 + i64(m2 - '0')
+		if hh <= 23 && mm <= 59 {
+			sec := hh * 3600 + mm * 60
+			return -sec if suf[0] == '-' else sec, suf, true
 		}
 	}
 	return 0, "", false
@@ -87,15 +74,16 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if !dok || sec < spell.MIN_YEAR0_SEC || sec > spell.MAX_YEAR9999_SEC {
 			return ec_fail(ec, .Failed, "invalid ISO-8601 date/timestamp string")
 		}
+		tz_off, tz_suf, has_off := extract_iso_tz_offset(raw)
+		eff_sec := sec + tz_off if has_off else sec
 		if e.func_kind == .Date_Part {
-			val, pok := query.date_part_sec(sec, part)
+			part_sec := sec if ascii_eq_fold(part, "epoch") else eff_sec
+			val, pok := query.date_part_sec(part_sec, part)
 			if !pok {
 				return ec_fail(ec, .Failed, "unsupported DATE_PART unit (supported: year, month, day, dow, doy, hour, minute, second, epoch)")
 			}
 			return query.int_value(val), true
 		}
-		tz_off, tz_suf, has_off := extract_iso_tz_offset(raw)
-		eff_sec := sec + tz_off if has_off else sec
 		trunc_sec, tok := query.date_trunc_sec(eff_sec, part)
 		if !tok {
 			return ec_fail(ec, .Failed, "unsupported DATE_TRUNC unit (supported: year, month, week, day, hour, minute, second)")
@@ -182,14 +170,13 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		}
 		tz_off, tz_suf, has_off := extract_iso_tz_offset(ts_s)
 		local_sec := sec + tz_off if has_off else sec
-		yr, _ := query.date_part_sec(local_sec, "year")
-		mo, _ := query.date_part_sec(local_sec, "month")
-		dy, _ := query.date_part_sec(local_sec, "day")
-		hr, _ := query.date_part_sec(local_sec, "hour")
-		mi, _ := query.date_part_sec(local_sec, "minute")
-		sc, _ := query.date_part_sec(local_sec, "second")
-		dw, _ := query.date_part_sec(local_sec, "dow")
-		dj, _ := query.date_part_sec(local_sec, "doy")
+		days, sod := spell.split_utc_days(local_sec)
+		yr, mo, dy := spell.civil_from_days_i64(days)
+		hr := sod / 3600
+		mi := (sod % 3600) / 60
+		sc := sod % 60
+		dw := ((days + 4) % 7 + 7) % 7
+		dj := days - spell.days_from_civil_i64(yr, 1, 1) + 1
 		iso_dw := i64(7) if dw == 0 else dw
 		sb: strings.Builder
 		strings.builder_init(&sb, query.heap_allocator(h))

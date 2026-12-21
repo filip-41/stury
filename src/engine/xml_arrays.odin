@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:lib/schema/rules"
 import "stury:formats/xml"
 
@@ -20,16 +21,11 @@ MAX_SCHEMA_STATES :: 64
 Schema_State :: [dynamic]rules.Node_Index
 
 @(private = "file", require_results)
-schema_expects_array_cached :: proc(desc: ^rules.Description, path: []string, cache: ^Regex_Cache, allocator: runtime.Allocator) -> bool {
-	if desc == nil || desc.root < 0 || int(desc.root) >= len(desc.nodes) {
+schema_expects_array_cached :: proc(desc: ^rules.Description, path: []string, cache: ^query.Regex_Cache, visited: []bool, allocator: runtime.Allocator) -> bool {
+	if desc == nil || desc.root < 0 || int(desc.root) >= len(desc.nodes) || len(visited) < len(desc.nodes) {
 		return false
 	}
-	node_count := len(desc.nodes)
-	visited, verr := make([]bool, node_count, allocator)
-	if verr != nil {
-		return false
-	}
-	defer delete(visited, allocator)
+	slice.zero(visited)
 
 	states, next_states: [dynamic]Schema_State
 	states.allocator, next_states.allocator = allocator, allocator
@@ -62,7 +58,7 @@ schema_expects_array_cached :: proc(desc: ^rules.Description, path: []string, ca
 			}
 			child: Schema_State
 			child.allocator = allocator
-			if resolve_branch_member(desc, st[:], seg, cache, &child, fail_open = false, strict_dependents = false) {
+			if resolve_branch_member(desc, st[:], seg, cache, allocator, &child, fail_open = false, strict_dependents = false) {
 				delete(child)
 				continue
 			}
@@ -140,15 +136,20 @@ apply_xml_arrays :: proc(
 	}
 	Pred_Ctx :: struct {
 		desc:      ^rules.Description,
-		cache:     Regex_Cache,
+		cache:     query.Regex_Cache,
+		visited:   []bool,
 		allocator: runtime.Allocator,
 	}
-	ctx := Pred_Ctx{desc = desc, allocator = allocator}
-	regex_cache_init(&ctx.cache, allocator)
-	defer regex_cache_destroy(&ctx.cache)
+	visited, verr := make([]bool, len(desc.nodes), allocator)
+	if verr != nil {
+		return verr
+	}
+	defer delete(visited, allocator)
+	ctx := Pred_Ctx{desc = desc, visited = visited, allocator = allocator}
+	defer query.regex_cache_destroy(&ctx.cache)
 	return xml.normalize_arrays(doc, .Schema, proc(raw: rawptr, path: []string) -> bool {
 		c := (^Pred_Ctx)(raw)
-		return schema_expects_array_cached(c.desc, path, &c.cache, c.allocator)
+		return schema_expects_array_cached(c.desc, path, &c.cache, c.visited, c.allocator)
 	}, &ctx, allocator)
 }
 

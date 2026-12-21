@@ -113,92 +113,45 @@ pieces_open_inside_skipped_and_kept_containers :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	// 1. `.Skip` in `scan` (`[[{"deep":[{"leaf":"hello"}]}], {"target":42}]`, path `{Index(1), Name("target")}`):
-	//    Element 0 is skipped wholesale; cutting inside `"hello"` must record the exact open path with no duplicate levels.
-	{
-		// [[{"deep":[{"leaf":"hello"}]}], {"target":42}]
-		src := testkit.hex("92 91 81 a4 64656570 91 81 a4 6c656166 a5 68656c6c6f 81 a6 746172676574 2a")
-		p := tape.Pieces{allocator = context.allocator}
-		defer tape.destroy(&p)
-		d, _ := tape.demand_of({{tape.Index(1), tape.Name("target")}}, allocator = context.temp_allocator)
-		// Cut inside `"hello"` (`len = 22`, cuts 2 bytes before `"target"` key -> right inside `"hello"`).
-		doc1, serr1 := msgpack.scan(src[:19], &d, .Msgpack, {}, {pieces = &p})
-		tape.destroy(&doc1)
-		testing.expect_value(t, serr1, nil)
-		testing.expect(t, p.more)
-		want_open := []tape.Step{tape.Index(0), tape.Index(0), tape.Name("deep"), tape.Index(0), tape.Name("leaf")}
-		testing.expectf(t, slice.equal(p.open, want_open), "scan skip open=%v, want %v", p.open, want_open)
-
-		p.from, p.last = p.keep, true
-		doc2, serr2 := msgpack.scan(src[p.keep:], &d, .Msgpack, {}, {pieces = &p})
-		defer tape.destroy(&doc2)
-		testing.expect_value(t, serr2, nil)
-		ans, pres, _ := tape.answer({doc = &doc2}, 0, 0)
-		testing.expect(t, !p.more && len(p.open) == 0 && pres == .Found && doc2.nodes[ans].lo == u64(len(src) - 1))
+	// Exercises `.Skip`, `.Rest`, `.Keep`, and `.Keep_Stubs` cuts inside nested `"hello"` values.
+	keep_src :: "83 a1 6b 92 01 81 a4 6e657374 91 81 a4 6c656166 a5 68656c6c6f a5 7374756273 82 a1 61 01 a1 62 81 a4 6c656166 a5 68656c6c6f a1 7a 09"
+	cases := [?]struct {
+		name:    string,
+		hex:     string,
+		cut_end: int, // if > 0, slice `src[:cut_end]`; if < 0, slice `src[:len(src) + cut_end]`
+		path:    []tape.Step,
+		grains:  []tape.Grain,
+		open:    []tape.Step,
+		ans_lo:  int, // >= 0 checks `answer.lo`; -1 checks `len(doc2.nodes) == len(whole.nodes)`
+	}{
+		{"skip", "92 91 81 a4 64656570 91 81 a4 6c656166 a5 68656c6c6f 81 a6 746172676574 2a", 19, {tape.Index(1), tape.Name("target")}, {}, {tape.Index(0), tape.Index(0), tape.Name("deep"), tape.Index(0), tape.Name("leaf")}, -2},
+		{"rest", "92 81 a6 746172676574 2a 81 a4 7461696c 81 a3 737562 92 09 81 a4 6c656166 a5 68656c6c6f", -1, {tape.Index(0), tape.Name("target")}, {}, {tape.Index(1), tape.Name("tail"), tape.Name("sub"), tape.Index(1), tape.Name("leaf")}, 9},
+		{"keep", keep_src, 21, {tape.Name("k")}, {}, {tape.Name("k"), tape.Index(1), tape.Name("nest"), tape.Index(0), tape.Name("leaf")}, -1},
+		{"keep_stubs", keep_src, -4, {tape.Name("stubs")}, {tape.Grain.Keys}, {tape.Name("stubs"), tape.Name("b"), tape.Name("leaf")}, -3},
 	}
-
-	// 2. `.Rest` in `scan` (`[{"target":42}, {"tail":{"sub":[9, {"leaf":"hello"}]}}]`, path `{Index(0), Name("target")}`):
-	//    After element 0 settles, `scan` answers `.Rest` on element 1; cutting inside `"hello"` must keep exact `open`,
-	//    and completing must leave `open` empty (not leaked from `.Rest`).
-	{
-		src := testkit.hex("92 81 a6 746172676574 2a 81 a4 7461696c 81 a3 737562 92 09 81 a4 6c656166 a5 68656c6c6f")
+	for c in cases {
+		src := testkit.hex(c.hex)
+		cut := c.cut_end if c.cut_end > 0 else len(src) + c.cut_end
 		p := tape.Pieces{allocator = context.allocator}
 		defer tape.destroy(&p)
-		d, _ := tape.demand_of({{tape.Index(0), tape.Name("target")}}, allocator = context.temp_allocator)
-		doc1, serr1 := msgpack.scan(src[:len(src) - 1], &d, .Msgpack, {}, {pieces = &p})
+		d, _ := tape.demand_of({c.path}, grains = c.grains, allocator = context.temp_allocator)
+		doc1, serr1 := msgpack.scan(src[:cut], &d, .Msgpack, {}, {pieces = &p})
 		tape.destroy(&doc1)
-		testing.expect_value(t, serr1, nil)
-		testing.expect(t, p.more)
-		want_open := []tape.Step{tape.Index(1), tape.Name("tail"), tape.Name("sub"), tape.Index(1), tape.Name("leaf")}
-		testing.expectf(t, slice.equal(p.open, want_open), "scan rest open=%v, want %v", p.open, want_open)
+		testing.expectf(t, serr1 == nil && p.more && slice.equal(p.open, c.open), "%s open=%v, want %v (err=%v)", c.name, p.open, c.open, serr1)
 
 		p.from, p.last = p.keep, true
 		doc2, serr2 := msgpack.scan(src[p.keep:], &d, .Msgpack, {}, {pieces = &p})
 		defer tape.destroy(&doc2)
-		testing.expect_value(t, serr2, nil)
-		ans, pres, _ := tape.answer({doc = &doc2}, 0, 0)
-		testing.expect(t, !p.more && len(p.open) == 0 && pres == .Found && doc2.nodes[ans].lo == 9)
-	}
-
-	// 3. `.Keep` and `.Keep_Stubs` in `scan`:
-	//    `{"k":[1, {"nest":[{"leaf":"hello"}]}], "stubs":{"a":1, "b":{"leaf":"hello"}}, "z":9}`
-	{
-		src := testkit.hex("83 a1 6b 92 01 81 a4 6e657374 91 81 a4 6c656166 a5 68656c6c6f a5 7374756273 82 a1 61 01 a1 62 81 a4 6c656166 a5 68656c6c6f a1 7a 09")
-		// Cut inside `"leaf":"hello"` inside `"nest"` (byte 22): `"k"` is `.Keep`.
-		p := tape.Pieces{allocator = context.allocator}
-		defer tape.destroy(&p)
-		d, _ := tape.demand_of({{tape.Name("k")}}, allocator = context.temp_allocator)
-		doc1, serr1 := msgpack.scan(src[:21], &d, .Msgpack, {}, {pieces = &p})
-		tape.destroy(&doc1)
-		testing.expect_value(t, serr1, nil)
-		testing.expect(t, p.more)
-		want_keep_open := []tape.Step{tape.Name("k"), tape.Index(1), tape.Name("nest"), tape.Index(0), tape.Name("leaf")}
-		testing.expectf(t, slice.equal(p.open, want_keep_open), "scan keep open=%v, want %v", p.open, want_keep_open)
-
-		p.from, p.last = p.keep, true
-		doc2, serr2 := msgpack.scan(src[p.keep:], &d, .Msgpack, {}, {pieces = &p})
-		defer tape.destroy(&doc2)
-		testing.expect_value(t, serr2, nil)
-		testing.expect(t, !p.more && len(p.open) == 0)
-
-		whole, _ := msgpack.scan(src, &d, .Msgpack, {}, {}, context.temp_allocator)
-		testing.expect_value(t, len(doc2.nodes), len(whole.nodes))
-
-		// Test `.Keep_Stubs` on `"stubs"` (`Grain.Keys`) cutting inside `"b"` -> `"leaf":"hello"` (2 bytes before `a1 7a 09`).
-		p2 := tape.Pieces{allocator = context.allocator}
-		defer tape.destroy(&p2)
-		d_stubs, _ := tape.demand_of({{tape.Name("stubs")}}, grains = {tape.Grain.Keys}, allocator = context.temp_allocator)
-		sd1, sserr1 := msgpack.scan(src[:len(src) - 4], &d_stubs, .Msgpack, {}, {pieces = &p2})
-		tape.destroy(&sd1)
-		testing.expect_value(t, sserr1, nil)
-		testing.expect(t, p2.more)
-		want_stubs_open := []tape.Step{tape.Name("stubs"), tape.Name("b"), tape.Name("leaf")}
-		testing.expectf(t, slice.equal(p2.open, want_stubs_open), "scan keep_stubs open=%v, want %v", p2.open, want_stubs_open)
-
-		p2.from, p2.last = p2.keep, true
-		sd2, sserr2 := msgpack.scan(src[p2.keep:], &d_stubs, .Msgpack, {}, {pieces = &p2})
-		defer tape.destroy(&sd2)
-		testing.expect_value(t, sserr2, nil)
-		testing.expect(t, !p2.more && len(p2.open) == 0)
+		testing.expectf(t, serr2 == nil && !p.more && len(p.open) == 0, "%s finish: err=%v more=%v open=%v", c.name, serr2, p.more, p.open)
+		if c.ans_lo >= 0 {
+			ans, pres, _ := tape.answer({doc = &doc2}, 0, 0)
+			testing.expectf(t, pres == .Found && doc2.nodes[ans].lo == u64(c.ans_lo), "%s ans", c.name)
+		} else if c.ans_lo == -2 {
+			ans, pres, _ := tape.answer({doc = &doc2}, 0, 0)
+			testing.expectf(t, pres == .Found && doc2.nodes[ans].lo == u64(len(src) - 1), "%s ans", c.name)
+		} else if c.ans_lo == -1 {
+			whole, _ := msgpack.scan(src, &d, .Msgpack, {}, {}, context.temp_allocator)
+			testing.expect_value(t, len(doc2.nodes), len(whole.nodes))
+		}
 	}
 }

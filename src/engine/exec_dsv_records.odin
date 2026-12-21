@@ -533,7 +533,7 @@ exec_dsv_fast_json_parallel :: proc(
 		stack_dec: [256]u8 = ---
 		cur := dsv.row_cursor_init()
 		for pos < stop_at {
-			row, ok, astray := dsv.row_cursor_next_plain(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
+			row, ok, astray := dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells, true)
 			if astray {
 				slot.end_pos = u64(pos)
 				slot.astray = true

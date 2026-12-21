@@ -176,13 +176,8 @@ dsv_is_csv :: #force_inline proc "contextless" (spec: Spec) -> bool {
 
 @(private = "file")
 dsv_effective_delim :: #force_inline proc "contextless" (spec: Spec, opts: Frame_Options) -> u8 {
-	if opts.delim != 0 {
-		return opts.delim
-	}
-	if s, ok := spec.(dsv.Spec); ok && s == .Tsv {
-		return '\t'
-	}
-	return ','
+	s, ok := spec.(dsv.Spec)
+	return dsv.spec_delimiter(s if ok else .Csv, opts.delim)
 }
 
 @(private = "file")

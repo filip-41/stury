@@ -219,9 +219,9 @@ cfg_dir_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
 }
 
 @(private, optimization_mode = "favor_size")
-cfg_glob_list_matches :: proc(globs: []Glob, cfg_rel: string, fallback: bool) -> bool {
+cfg_glob_list_matches :: proc(globs: []Glob, cfg_rel: string, fallback: bool, outside_explicit := false) -> bool {
 	#reverse for g in globs {
-		if cfg_glob_matches_path(g, cfg_rel, false) { return !g.negated }
+		if cfg_glob_matches_path(g, cfg_rel, outside_explicit) { return !g.negated }
 	}
 	return fallback
 }

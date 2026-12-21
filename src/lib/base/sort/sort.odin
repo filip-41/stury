@@ -1,6 +1,7 @@
 package base_sort
 
 import "base:intrinsics"
+import "base:runtime"
 
 // Compact, allocation-free, type-erased sorting helpers.
 //
@@ -384,4 +385,50 @@ merge_sort :: proc(base: [^]u8, lo, hi, size: int, less: Compare_Proc, user: raw
 	merge_sort(base, lo, mid, size, less, user)
 	merge_sort(base, mid, hi, size, less, user)
 	merge_in_place(base, lo, mid, hi, size, less, user)
+}
+
+// O(M log M) Patience LIS over non-negative entries of `values` (entries `< 0` are ignored).
+// Writes the increasing subsequence of indices into `out_k`.
+@(require_results)
+lis_indices :: proc(values: []int, tails, prev_k, out_k: ^[dynamic]int) -> runtime.Allocator_Error #no_bounds_check {
+	clear(tails)
+	clear(prev_k)
+	clear(out_k)
+	if len(values) == 0 {
+		return nil
+	}
+	resize(prev_k, len(values)) or_return
+	for v, k in values {
+		prev_k[k] = -1
+		if v < 0 {
+			continue
+		}
+		lo, hi := 0, len(tails)
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			if values[tails[mid]] < v {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo > 0 {
+			prev_k[k] = tails[lo - 1]
+		}
+		if lo == len(tails) {
+			append(tails, k) or_return
+		} else {
+			tails[lo] = k
+		}
+	}
+	if len(tails) == 0 {
+		return nil
+	}
+	for cur := tails[len(tails) - 1]; cur >= 0; cur = prev_k[cur] {
+		append(out_k, cur) or_return
+	}
+	for i, j := 0, len(out_k) - 1; i < j; i, j = i + 1, j - 1 {
+		out_k[i], out_k[j] = out_k[j], out_k[i]
+	}
+	return nil
 }

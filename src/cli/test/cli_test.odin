@@ -14,32 +14,14 @@ import "stury:testkit"
 @(test)
 parses_args_help_version_and_errors :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	{
-		r := invoke({"--help"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "--jsonpath"), r.stdout)
-	}
+	expect_cli(t, {"--help"}, stdout_contains = "--jsonpath")
 	for sub in ([]string{"check", "fmt", "edit", "diff", "schema"}) {
-		r := invoke({sub, "--help"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, sub), r.stdout)
+		expect_cli(t, {sub, "--help"}, stdout_contains = sub)
 	}
-	{
-		r := invoke({"--version"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.has_prefix(r.stdout, "stury-"), r.stdout)
-	}
-	{
-		r := invoke({"--build-configuration"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "odin "), r.stdout)
-	}
-	{
-		r := invoke(nil, nil, true, true); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "Usage:"), r.stderr)
-	}
-	bad_cases := [][]string {
+	expect_cli(t, {"--version"}, stdout_contains = "stury-")
+	expect_cli(t, {"--build-configuration"}, stdout_contains = "odin ")
+	expect_cli(t, nil, want_code = 2, stderr_contains = "Usage:", stdout_tty = true, stdin_tty = true)
+	for bc in ([][]string{
 		{"--unknown-flag", "."},
 		{"--from", "bogusfmt", "."},
 		{"--to", "bogusfmt", "."},
@@ -53,11 +35,8 @@ parses_args_help_version_and_errors :: proc(t: ^testing.T) {
 		{"--no-filename", ".a"},
 		{"diff", "--set", "--position", "a", "b"},
 		{"check", "--jsonpath", "."},
-	}
-	for bc in bad_cases {
-		r := invoke_str(bc, "{}"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, len(r.stderr) > 0, fmt.tprintf("expected stderr for %v", bc))
+	}) {
+		expect_cli(t, bc, stdin_text = "{}", want_code = 2, stderr_contains = "stury")
 	}
 }
 
@@ -130,17 +109,12 @@ jq_files_modules_rawfile_slurpfile_and_each :: proc(t: ^testing.T) {
 engine_features_explain_where_threads_dups_and_quarantine :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	{
-		r := invoke_str({"--explain", "-c", ".a"}, `{"a":1,"b":2}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "1\n")
-		testing.expect(t, strings.contains(r.stderr, "route:"), r.stderr)
+		expect_cli(t, {"--explain", "-c", ".a"}, stdin_text = `{"a":1,"b":2}`, want_stdout = "1\n", stderr_contains = "route:")
 	}
 	{
 		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 		p := write_tmp_file(t, dir, "w.json", transmute([]u8)string("{\n  \"a\": {\n    \"b\": 42\n  }\n}\n")); defer delete(p)
-		r := invoke({"--where", "-c", ".a.b", p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, ":3:10: 42\n"), r.stdout)
+		expect_cli(t, {"--where", "-c", ".a.b", p}, stdout_contains = ":3:10: 42\n")
 	}
 	{
 		doc, berr := engine.build(transmute([]u8)string(`{"k":99}`), engine.spec_of_id(.Json), {})
@@ -154,8 +128,7 @@ engine_features_explain_where_threads_dups_and_quarantine :: proc(t: ^testing.T)
 		testing.expect(t, strings.contains(r.stdout, "byte ") && strings.contains(r.stdout, ": 99\n"), r.stdout)
 	}
 	{
-		r := invoke_str({"--dups", "refuse", ".a"}, `{"a":1,"a":2}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
+		expect_cli(t, {"--dups", "refuse", ".a"}, stdin_text = `{"a":1,"a":2}`, want_code = 5)
 	}
 	{
 		rl := invoke_str({"--dups", "last", "-c", ".a"}, `{"a":1,"a":2}`); defer run_out_destroy(&rl)
@@ -167,17 +140,13 @@ engine_features_explain_where_threads_dups_and_quarantine :: proc(t: ^testing.T)
 		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 		qp := join_path(t, dir, "bad.ndjson"); defer delete(qp)
 		dp := write_tmp_file(t, dir, "in.ndjson", transmute([]u8)string("{\"a\":1}\n{bad\n{\"a\":3}\n")); defer delete(dp)
-		r := invoke({"--from", "ndjson", "--skip-bad", "--quarantine", qp, "-c", ".a", dp}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect_value(t, r.stdout, "1\n3\n")
+		expect_cli(t, {"--from", "ndjson", "--skip-bad", "--quarantine", qp, "-c", ".a", dp}, want_code = 5, want_stdout = "1\n3\n")
 		qdata, qerr := os.read_entire_file_from_path(qp, context.allocator); testing.expect(t, qerr == nil, "read quarantine")
 		defer delete(qdata)
 		testing.expect(t, strings.contains(string(qdata), "{bad"), string(qdata))
 	}
 	{
-		r := invoke_str({"--max-depth", "2", "."}, `[[[1]]]`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, "Exceeds the depth limit"), r.stderr)
+		expect_cli(t, {"--max-depth", "2", "."}, stdin_text = `[[[1]]]`, want_code = 5, stderr_contains = "Exceeds the depth limit")
 	}
 	{
 		r := invoke_str({"--threads", "2", "--from", "ndjson", "-c", ".x"}, "{\"x\":1}\n{\"x\":2}\n{\"x\":3}\n"); defer run_out_destroy(&r)
@@ -221,10 +190,7 @@ jsonpath_queries_and_options :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.stdout, "\"A\"\n")
 	}
 	{
-		r := invoke_str({"--jsonpath", "--explain", "-c", "$..x"}, `{"a":{"x":1},"b":{"x":2}}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "1\n2\n")
-		testing.expect(t, strings.contains(r.stderr, "route:"), r.stderr)
+		expect_cli(t, {"--jsonpath", "--explain", "-c", "$..x"}, stdin_text = `{"a":{"x":1},"b":{"x":2}}`, want_stdout = "1\n2\n", stderr_contains = "route:")
 	}
 	{
 		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
@@ -349,10 +315,7 @@ engine_fast_paths_spine_pred_proj_files :: proc(t: ^testing.T) {
 	p1 := write_tmp_file(t, dir, "f1.ndjson", transmute([]u8)string("{\"k\":1}\n{\"k\":2}\n")); defer delete(p1)
 	p2 := write_tmp_file(t, dir, "f2.ndjson", transmute([]u8)string("{\"k\":3}\n")); defer delete(p2)
 	p3 := write_tmp_file(t, dir, "f3.ndjson", transmute([]u8)string("{\"k\":4}\n{\"k\":5}\n")); defer delete(p3)
-	rfp := invoke({"--threads", "4", "--explain", "-c", ".k", p1, p2, p3}); defer run_out_destroy(&rfp)
-	testing.expect_value(t, rfp.code, 0)
-	testing.expect(t, strings.contains(rfp.stderr, "files_parallel"), rfp.stderr)
-	testing.expect_value(t, rfp.stdout, "1\n2\n3\n4\n5\n")
+	expect_cli(t, {"--threads", "4", "--explain", "-c", ".k", p1, p2, p3}, want_stdout = "1\n2\n3\n4\n5\n", stderr_contains = "files_parallel")
 }
 
 @(private = "file")
@@ -434,14 +397,8 @@ stdout_errors_unbuffered_and_one_doc :: proc(t: ^testing.T) {
 
 	// `--to toml` and `--to xml` refuse a second document with exit 5 and zero partial stdout.
 	{
-		rt := invoke_str({"--to", "toml", ".[]"}, `[{"a":1},{"a":2}]`); defer run_out_destroy(&rt)
-		testing.expect_value(t, rt.code, 5)
-		testing.expect_value(t, rt.stdout, "")
-		testing.expect(t, strings.contains(rt.stderr, "--to toml writes one document"), rt.stderr)
-		rx := invoke_str({"--to", "xml", ".[]"}, `[{"r":1},{"r":2}]`); defer run_out_destroy(&rx)
-		testing.expect_value(t, rx.code, 5)
-		testing.expect_value(t, rx.stdout, "")
-		testing.expect(t, strings.contains(rx.stderr, "--to xml writes one document"), rx.stderr)
+		expect_cli(t, {"--to", "toml", ".[]"}, stdin_text = `[{"a":1},{"a":2}]`, want_code = 5, want_stdout = "", stderr_contains = "--to toml writes one document")
+		expect_cli(t, {"--to", "xml", ".[]"}, stdin_text = `[{"r":1},{"r":2}]`, want_code = 5, want_stdout = "", stderr_contains = "--to xml writes one document")
 	}
 }
 
@@ -524,12 +481,8 @@ parallel_streaming_and_seq_behavior :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_ok.code, 0)
 		testing.expect(t, strings.has_prefix(r_ok.stdout, "1\n2\n") && strings.has_suffix(r_ok.stdout, "599\n600\n"), "parallel records order")
 
-		r_err := invoke({"--threads", "4", "-c", "if .i == 300 then error(\"boom\") else .i end", nd_p}); defer run_out_destroy(&r_err)
-		testing.expect_value(t, r_err.code, 0)
-		testing.expect(t, strings.contains(r_err.stderr, "boom"), r_err.stderr)
-		r_err_last := invoke({"--threads", "4", "-c", "if .i == 599 then error(\"boom\") else .i end", nd_p}); defer run_out_destroy(&r_err_last)
-		testing.expect_value(t, r_err_last.code, 5)
-		testing.expect(t, strings.contains(r_err_last.stderr, "boom"), r_err_last.stderr)
+		expect_cli(t, {"--threads", "4", "-c", "if .i == 300 then error(\"boom\") else .i end", nd_p}, stderr_contains = "boom")
+		expect_cli(t, {"--threads", "4", "-c", "if .i == 599 then error(\"boom\") else .i end", nd_p}, want_code = 5, stderr_contains = "boom")
 
 		// Hint 1 `.Collect` (`[.[].x] | input_filename`) keeps real filename & locked allocs cleanly.
 		sp_sb := strings.builder_make(); defer strings.builder_destroy(&sp_sb)
@@ -575,8 +528,7 @@ parallel_streaming_and_seq_behavior :: proc(t: ^testing.T) {
 		testing.expect_value(t, rsort.code, 0)
 		testing.expect_value(t, rsort.stdout, "{\"a\":1,\"z\":2}\n{\"a\":1,\"z\":2}\n")
 
-		rexit := invoke({"--threads", "4", "-e", ".missing", bf1, bf2}); defer run_out_destroy(&rexit)
-		testing.expect_value(t, rexit.code, 1)
+		expect_cli(t, {"--threads", "4", "-e", ".missing", bf1, bf2}, want_code = 1)
 	}
 
 	// 3. Concatenated JSON under `-S`/`--explain` avoids `.Single` double-scan (`framing: concatenated`).
@@ -595,9 +547,7 @@ parallel_streaming_and_seq_behavior :: proc(t: ^testing.T) {
 		rj := invoke({"--to", "csv", "{a, b}", t1, t2}); defer run_out_destroy(&rj)
 		testing.expect_value(t, rj.code, 0)
 		testing.expect_value(t, rj.stdout, "a,b\n1,x\n2,y\n")
-		rjp := invoke({"--jsonpath", "--to", "csv", "$", t1, t2}); defer run_out_destroy(&rjp)
-		testing.expect_value(t, rjp.code, 0)
-		testing.expect_value(t, rjp.stdout, "a,b\n1,x\n2,y\n")
+		expect_cli(t, {"--jsonpath", "--to", "csv", "$", t1, t2}, want_stdout = "a,b\n1,x\n2,y\n")
 	}
 
 	// 5. `-n --stream` emits `tostream` events cleanly for `inputs` / `fromstream` / `--stream-errors` and releases on early stop.
@@ -638,19 +588,12 @@ parallel_streaming_and_seq_behavior :: proc(t: ^testing.T) {
 		testing.expect_value(t, rseq_ok.code, 0)
 		testing.expect_value(t, rseq_ok.stdout, "\x1e{\"a\":1}\n\x1e{\"a\":2}\n")
 
-		rseq_err := invoke_str({"--seq", "-c", `if . == 1 then error("boom") else . end`}, "\x1e1\n\x1e2\n"); defer run_out_destroy(&rseq_err)
-		testing.expect_value(t, rseq_err.code, 0)
-		testing.expect_value(t, rseq_err.stdout, "\x1e2\n")
-		testing.expect(t, strings.contains(rseq_err.stderr, "boom"), rseq_err.stderr)
-		rseq_err_last := invoke_str({"--seq", "-c", `if . == 2 then error("boom") else . end`}, "\x1e1\n\x1e2\n"); defer run_out_destroy(&rseq_err_last)
-		testing.expect_value(t, rseq_err_last.code, 5)
-		testing.expect_value(t, rseq_err_last.stdout, "\x1e1\n")
+		expect_cli(t, {"--seq", "-c", `if . == 1 then error("boom") else . end`}, stdin_text = "\x1e1\n\x1e2\n", want_stdout = "\x1e2\n", stderr_contains = "boom")
+		expect_cli(t, {"--seq", "-c", `if . == 2 then error("boom") else . end`}, stdin_text = "\x1e1\n\x1e2\n", want_code = 5, want_stdout = "\x1e1\n")
 
 		// `-f` with NUL byte rejected with exit 2.
 		nul_f := write_tmp_file(t, dir, "bad.jq", []u8{'.', 0, 'a'}); defer delete(nul_f)
-		rnul := invoke_str({"-f", nul_f}, `{}`); defer run_out_destroy(&rnul)
-		testing.expect_value(t, rnul.code, 2)
-		testing.expect(t, strings.contains(rnul.stderr, "NUL"), rnul.stderr)
+		expect_cli(t, {"-f", nul_f}, stdin_text = `{}`, want_code = 2, stderr_contains = "NUL")
 
 		// `-R` `input_line_number` counts newlines seen rather than unterminated EOF segments.
 		rr1 := invoke_str({"-Rc", "[., input_line_number]"}, "a"); defer run_out_destroy(&rr1)
@@ -692,14 +635,10 @@ parallel_streaming_and_seq_behavior :: proc(t: ^testing.T) {
 		gf2_b := write_tmp_file(t, dir, "gf2_b.json", transmute([]u8)string(`{"b":2}`)); defer delete(gf2_b)
 
 		// Multi-file `--grow-header` hitting parse error on file 2 flushes buffered rows and does not leak `worker.tw`.
-		r_ge := invoke({"--to", "csv", "--grow-header", ".", gf1, gf2_bad}); defer run_out_destroy(&r_ge)
-		testing.expect_value(t, r_ge.code, 5)
-		testing.expect_value(t, r_ge.stdout, "a\n1\n")
+		expect_cli(t, {"--to", "csv", "--grow-header", ".", gf1, gf2_bad}, want_code = 5, want_stdout = "a\n1\n")
 
 		// Multi-file `--grow-header` hitting `halt_error(1)` on file 2 flushes buffered rows and frees cleanly.
-		r_gh := invoke({"--to", "csv", "--grow-header", `if has("b") then halt_error(1) else . end`, gf1, gf2_b}); defer run_out_destroy(&r_gh)
-		testing.expect_value(t, r_gh.code, 1)
-		testing.expect_value(t, r_gh.stdout, "a\n1\n")
+		expect_cli(t, {"--to", "csv", "--grow-header", `if has("b") then halt_error(1) else . end`, gf1, gf2_b}, want_code = 1, want_stdout = "a\n1\n")
 
 		// Single-doc `Projection_Direct` fallback (`null.x` triggers `.Wrong_Kind` -> `eval_jq_doc`).
 		// 1-column lone-null rows are refused by DSV (a blank line reads back as no record).
@@ -952,49 +891,38 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 
 	{
 		// check on YAML, HTML
-		rv := invoke({"check", yaml_file}); defer run_out_destroy(&rv)
-		testing.expect_value(t, rv.code, 0)
-		rh := invoke({"check", html_file}); defer run_out_destroy(&rh)
-		testing.expect_value(t, rh.code, 0)
+		expect_cli(t, {"check", yaml_file})
+		expect_cli(t, {"check", html_file})
 
 		// fmt YAML -> JSON and JSON -> YAML
 		rf1 := invoke({"fmt", "--to", "json", "-c", yaml_file}); defer run_out_destroy(&rf1)
 		testing.expect_value(t, rf1.code, 0)
 		testing.expect_value(t, rf1.stdout, "{\"user\":{\"name\":\"ada\",\"age\":36}}\n")
 
-		rf2 := invoke_str({"fmt", "--from", "json", "--to", "yaml"}, `{"user":{"name":"ada","age":36}}`); defer run_out_destroy(&rf2)
-		testing.expect_value(t, rf2.code, 0)
-		testing.expect(t, strings.contains(rf2.stdout, "name: ada"), rf2.stdout)
+		expect_cli(t, {"fmt", "--from", "json", "--to", "yaml"}, stdin_text = `{"user":{"name":"ada","age":36}}`, stdout_contains = "name: ada")
 
 		// fmt HTML -> JSON
-		rfh := invoke({"fmt", "--to", "json", "-c", html_file}); defer run_out_destroy(&rfh)
-		testing.expect_value(t, rfh.code, 0)
-		testing.expect(t, strings.contains(rfh.stdout, `"hello"`), rfh.stdout)
+		expect_cli(t, {"fmt", "--to", "json", "-c", html_file}, stdout_contains = `"hello"`)
 
 		// fmt JSON -> MessagePack -> JSON + validate MessagePack
 		rfm := invoke_str({"fmt", "--from", "json", "--to", "msgpack:compact"}, `{"a":1,"b":"ok"}`); defer run_out_destroy(&rfm)
 		testing.expect_value(t, rfm.code, 0)
 		mp_file := write_tmp_file(t, dir, "data.mpk", transmute([]u8)rfm.stdout); defer delete(mp_file)
 
-		rvm := invoke({"check", mp_file}); defer run_out_destroy(&rvm)
-		testing.expect_value(t, rvm.code, 0)
+		expect_cli(t, {"check", mp_file})
 
 		rmj := invoke({"fmt", "--to", "json", "-c", mp_file}); defer run_out_destroy(&rmj)
 		testing.expect_value(t, rmj.code, 0)
 		testing.expect_value(t, rmj.stdout, "{\"a\":1,\"b\":\"ok\"}\n")
 
 		// query (jq & JSONPath) over YAML, HTML, MessagePack
-		rqy := invoke({"-r", ".user.name", yaml_file}); defer run_out_destroy(&rqy)
-		testing.expect_value(t, rqy.code, 0)
-		testing.expect_value(t, rqy.stdout, "ada\n")
+		expect_cli(t, {"-r", ".user.name", yaml_file}, want_stdout = "ada\n")
 
 		rqh := invoke({"--jsonpath", "-c", "$.html.body.p", html_file}); defer run_out_destroy(&rqh)
 		testing.expect_value(t, rqh.code, 0)
 		testing.expect_value(t, rqh.stdout, "\"hello\"\n")
 
-		rqm := invoke({"-r", ".b", mp_file}); defer run_out_destroy(&rqm)
-		testing.expect_value(t, rqm.code, 0)
-		testing.expect_value(t, rqm.stdout, "ok\n")
+		expect_cli(t, {"-r", ".b", mp_file}, want_stdout = "ok\n")
 
 		// edit YAML preserving comment
 		rey := invoke({"edit", ".user.age = 37", yaml_file}); defer run_out_destroy(&rey)
@@ -1003,8 +931,7 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 
 		// diff YAML vs JSON (identical -> exit 0)
 		j_same := write_tmp_file(t, dir, "same.json", transmute([]u8)string(`{"user":{"name":"ada","age":36}}`)); defer delete(j_same)
-		rdy := invoke({"diff", yaml_file, j_same}); defer run_out_destroy(&rdy)
-		testing.expect_value(t, rdy.code, 0)
+		expect_cli(t, {"diff", yaml_file, j_same})
 	}
 
 	// 2. `--to table` and `--to markdown` on both `fmt` and query output.
@@ -1035,23 +962,16 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 		sql_v1 := write_tmp_file(t, dir, "users_v1.sql", transmute([]u8)string(ddl_v1)); defer delete(sql_v1)
 		sql_v2 := write_tmp_file(t, dir, "users_v2.sql", transmute([]u8)string(ddl_v2)); defer delete(sql_v2)
 
-		rc_ok := invoke_str({"check", "--schema", sql_v1}, `{"name":"ada","age":36}`); defer run_out_destroy(&rc_ok)
-		testing.expect_value(t, rc_ok.code, 0)
+		expect_cli(t, {"check", "--schema", sql_v1}, stdin_text = `{"name":"ada","age":36}`)
 
-		rc_bad := invoke_str({"check", "--schema", sql_v1}, `{"name":"ada","age":-3}`); defer run_out_destroy(&rc_bad)
-		testing.expect_value(t, rc_bad.code, 1)
+		expect_cli(t, {"check", "--schema", sql_v1}, stdin_text = `{"name":"ada","age":-3}`, want_code = 1)
 
 		// `--redact` masks error details on sensitive fields in `--report json`.
-		rc_red := invoke_str({"check", "--schema", sql_v1, "--report", "json", "--redact", "/age"}, `{"name":"ada","age":-3}`); defer run_out_destroy(&rc_red)
-		testing.expect_value(t, rc_red.code, 1)
-		testing.expect(t, strings.contains(rc_red.stdout, "[REDACTED]"), rc_red.stdout)
+		expect_cli(t, {"check", "--schema", sql_v1, "--report", "json", "--redact", "/age"}, stdin_text = `{"name":"ada","age":-3}`, want_code = 1, stdout_contains = "[REDACTED]")
 
-		rd_ddl := invoke({"schema", "diff", "--compat", "backward", sql_v1, sql_v2}); defer run_out_destroy(&rd_ddl)
-		testing.expect_value(t, rd_ddl.code, 0)
+		expect_cli(t, {"schema", "diff", "--compat", "backward", sql_v1, sql_v2})
 
-		rs_ddl := invoke({"schema", "sample", sql_v1}); defer run_out_destroy(&rs_ddl)
-		testing.expect_value(t, rs_ddl.code, 0)
-		testing.expect(t, strings.contains(rs_ddl.stdout, `"name"`), rs_ddl.stdout)
+		expect_cli(t, {"schema", "sample", sql_v1}, stdout_contains = `"name"`)
 	}
 
 	// 4. `--yaml-schema core|json|failsafe`, `--from yaml:merge`, `--alias-limit` + usage error validation.
@@ -1179,8 +1099,7 @@ cli_with_relational_joins_and_aux_demand :: proc(t: ^testing.T) {
 			testing.expectf(t, r.code == 2, "expected exit 2 for %v, got %d (stderr=%q)", bc, r.code, r.stderr)
 		}
 
-		rbad := invoke_str({"--with", w_bad, "$users"}, `{}`); defer run_out_destroy(&rbad)
-		testing.expect_value(t, rbad.code, 5)
+		expect_cli(t, {"--with", w_bad, "$users"}, stdin_text = `{}`, want_code = 5)
 	}
 
 	// 6. Relative Unix paths containing colons (`dir:1/users.json` and `v1:users.json`) resolve when existing on disk.
@@ -1252,16 +1171,11 @@ cli_yaml_query_flags_and_in_place_preflight :: proc(t: ^testing.T) {
 		merge_yml :: "base: &b\n  x: 1\nchild:\n  <<: *b\n  y: 2\n"
 		mf := write_tmp_file(t, dir, "merge.yaml", transmute([]u8)string(merge_yml)); defer delete(mf)
 
-		rm := invoke({"--from", "yaml:merge", "-c", ".child.x", mf}); defer run_out_destroy(&rm)
-		testing.expect_value(t, rm.code, 0)
-		testing.expect_value(t, rm.stdout, "1\n")
+		expect_cli(t, {"--from", "yaml:merge", "-c", ".child.x", mf}, want_stdout = "1\n")
 
-		rm_jp := invoke({"--jsonpath", "--from", "yaml:merge", "-c", "$.child.x", mf}); defer run_out_destroy(&rm_jp)
-		testing.expect_value(t, rm_jp.code, 0)
-		testing.expect_value(t, rm_jp.stdout, "1\n")
+		expect_cli(t, {"--jsonpath", "--from", "yaml:merge", "-c", "$.child.x", mf}, want_stdout = "1\n")
 
-		rfi := invoke({"fmt", "-i", "--from", "yaml:merge", "--to", "yaml:merge", mf}); defer run_out_destroy(&rfi)
-		testing.expect_value(t, rfi.code, 0)
+		expect_cli(t, {"fmt", "-i", "--from", "yaml:merge", "--to", "yaml:merge", mf})
 		saved, rerr := os.read_entire_file_from_path(mf, context.allocator)
 		testing.expect(t, rerr == nil)
 		defer delete(saved)
@@ -1313,19 +1227,11 @@ cli_unified_table_markdown_html_one_doc_and_tsan_parallel :: proc(t: ^testing.T)
 
 	// 2. `--to html` refuses 2+ emitted values with exit `5` (`one_doc`).
 	{
-		rh1 := invoke_str({"--to", "html", "."}, `{"html":{"head":{},"body":{"p":"ok"}}}`); defer run_out_destroy(&rh1)
-		testing.expect_value(t, rh1.code, 0)
-		testing.expect(t, strings.contains(rh1.stdout, "<p>ok</p>"), rh1.stdout)
+		expect_cli(t, {"--to", "html", "."}, stdin_text = `{"html":{"head":{},"body":{"p":"ok"}}}`, stdout_contains = "<p>ok</p>")
 
-		rh2 := invoke_str({"--to", "html", ".[]"}, `[{"html":{"head":{},"body":{"p":"a"}}},{"html":{"head":{},"body":{"p":"b"}}}]`); defer run_out_destroy(&rh2)
-		testing.expect_value(t, rh2.code, 5)
-		testing.expect_value(t, rh2.stdout, "")
-		testing.expect(t, strings.contains(rh2.stderr, "--to html writes one document"), rh2.stderr)
+		expect_cli(t, {"--to", "html", ".[]"}, stdin_text = `[{"html":{"head":{},"body":{"p":"a"}}},{"html":{"head":{},"body":{"p":"b"}}}]`, want_code = 5, want_stdout = "", stderr_contains = "--to html writes one document")
 
-		rh2_jp := invoke_str({"--jsonpath", "--to", "html", "$[*]"}, `[{"html":{"head":{},"body":{"p":"a"}}},{"html":{"head":{},"body":{"p":"b"}}}]`); defer run_out_destroy(&rh2_jp)
-		testing.expect_value(t, rh2_jp.code, 5)
-		testing.expect_value(t, rh2_jp.stdout, "")
-		testing.expect(t, strings.contains(rh2_jp.stderr, "--to html writes one document"), rh2_jp.stderr)
+		expect_cli(t, {"--jsonpath", "--to", "html", "$[*]"}, stdin_text = `[{"html":{"head":{},"body":{"p":"a"}}},{"html":{"head":{},"body":{"p":"b"}}}]`, want_code = 5, want_stdout = "", stderr_contains = "--to html writes one document")
 	}
 
 	// 3. `--threads 2` across multiple files for `--to markdown|table|yaml|msgpack|html` (TSan race regression test!).
@@ -1353,10 +1259,7 @@ cli_unified_table_markdown_html_one_doc_and_tsan_parallel :: proc(t: ^testing.T)
 		testing.expect_value(t, rmp.code, 0)
 		testing.expect(t, len(rmp.stdout) > 0, "expected msgpack bytes")
 
-		rhp := invoke({"--threads", "2", "--to", "html", ".", h1, h2}); defer run_out_destroy(&rhp)
-		testing.expect_value(t, rhp.code, 5)
-		testing.expect_value(t, rhp.stdout, "")
-		testing.expect(t, strings.contains(rhp.stderr, "--to html writes one document"), rhp.stderr)
+		expect_cli(t, {"--threads", "2", "--to", "html", ".", h1, h2}, want_code = 5, want_stdout = "", stderr_contains = "--to html writes one document")
 	}
 
 	// 4. `Render_Table_Writer` error suppression (no spurious `"malformed output sequence"`) and no partial table flush on error.
@@ -1377,13 +1280,9 @@ cli_unified_table_markdown_html_one_doc_and_tsan_parallel :: proc(t: ^testing.T)
 		testing.expect_value(t, r_part.stdout, "")
 		testing.expect(t, len(r_part.stderr) > 0, "expected parse error on stderr")
 
-		r_jp_part := invoke({"--jsonpath", "--to", "markdown", "$", good_f, bad_f}); defer run_out_destroy(&r_jp_part)
-		testing.expect_value(t, r_jp_part.code, 5)
-		testing.expect_value(t, r_jp_part.stdout, "")
+		expect_cli(t, {"--jsonpath", "--to", "markdown", "$", good_f, bad_f}, want_code = 5, want_stdout = "")
 
-		r_open := invoke({"--to", "table", ".", good_f, miss_f}); defer run_out_destroy(&r_open)
-		testing.expect_value(t, r_open.code, 2)
-		testing.expect_value(t, r_open.stdout, "")
+		expect_cli(t, {"--to", "table", ".", good_f, miss_f}, want_code = 2, want_stdout = "")
 	}
 }
 
@@ -1433,23 +1332,16 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 		testing.expectf(t, r.code == 0, "stderr=%q", r.stderr)
 		testing.expect_value(t, r.stdout, "a: '1'\nb: 'true'\n")
 
-		r_num := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe"}, `{"a":1}`); defer run_out_destroy(&r_num)
-		testing.expect_value(t, r_num.code, 5)
+		expect_cli(t, {"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe"}, stdin_text = `{"a":1}`, want_code = 5)
 	}
 
 	// 2. `--redact` rejected outside `check` / `schema check`, and `-0` / `-r0` rejected as unknown short flags.
 	{
-		r1 := invoke_str({"--redact", "/a", "."}, `{"a":1}`); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 2)
-		testing.expect(t, strings.contains(r1.stderr, "--redact only applies to check"), r1.stderr)
+		expect_cli(t, {"--redact", "/a", "."}, stdin_text = `{"a":1}`, want_code = 2, stderr_contains = "--redact only applies to check")
 
-		r2 := invoke_str({"inspect", "--redact", "/a"}, `{"a":1}`); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 2)
-		testing.expect(t, strings.contains(r2.stderr, "--redact only applies to check"), r2.stderr)
+		expect_cli(t, {"inspect", "--redact", "/a"}, stdin_text = `{"a":1}`, want_code = 2, stderr_contains = "--redact only applies to check")
 
-		r3 := invoke_str({"-r0", ".a"}, `{"a":"hi"}`); defer run_out_destroy(&r3)
-		testing.expect_value(t, r3.code, 2)
-		testing.expect(t, strings.contains(r3.stderr, "Unknown option -0"), r3.stderr)
+		expect_cli(t, {"-r0", ".a"}, stdin_text = `{"a":"hi"}`, want_code = 2, stderr_contains = "Unknown option -0")
 	}
 
 	// 3. Command-specific flags rejected on incompatible commands.
@@ -1487,9 +1379,7 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(rm.stdout, "--redact"), rm.stdout)
 		testing.expect(t, strings.contains(rm.stdout, "--each") && strings.contains(rm.stdout, "--build-configuration"), rm.stdout)
 
-		rc := invoke({"check", "--help"}); defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 0)
-		testing.expect(t, strings.contains(rc.stdout, "--redact"), rc.stdout)
+		expect_cli(t, {"check", "--help"}, stdout_contains = "--redact")
 
 		for pair in ([?][2]string{
 			{"infer", "--ranges"},
@@ -1582,11 +1472,9 @@ cli_yaml_1_1_mode :: proc(t: ^testing.T) {
 		testing.expectf(t, rk.code == 0, "stderr=%q", rk.stderr)
 		testing.expect_value(t, rk.stdout, "{\"true\":\"push\",\"on\":\"literal\"}\n")
 
-		rl := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--expansion-limit", "32", "--to", "json"}, "a: &a [1, 2, 3, 4]\nb: &b [*a, *a, *a, *a]\nc: [*b, *b, *b, *b]\n"); defer run_out_destroy(&rl)
-		testing.expect_value(t, rl.code, 5)
+		expect_cli(t, {"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--expansion-limit", "32", "--to", "json"}, stdin_text = "a: &a [1, 2, 3, 4]\nb: &b [*a, *a, *a, *a]\nc: [*b, *b, *b, *b]\n", want_code = 5)
 
-		rbad := invoke_str({"fmt", "--from", "json", "--yaml-schema", "1.1"}, `{"a":1}`); defer run_out_destroy(&rbad)
-		testing.expect_value(t, rbad.code, 2)
+		expect_cli(t, {"fmt", "--from", "json", "--yaml-schema", "1.1"}, stdin_text = `{"a":1}`, want_code = 2)
 	}
 }
 
@@ -1612,16 +1500,12 @@ cli_where_markup_attributes_and_jq_where :: proc(t: ^testing.T) {
 
 	// jq `where` builtin returns the exact attribute value position (not the parent `<a>` element).
 	{
-		r := invoke({"-c", `css("a") | .&href | where`, html_f}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, `"line":3,"column":12`), r.stdout)
+		expect_cli(t, {"-c", `css("a") | .&href | where`, html_f}, stdout_contains = `"line":3,"column":12`)
 	}
 
 	// Parent element facts do NOT leak onto the extracted attribute string.
 	{
-		r := invoke({"-c", `css("a") | .&href | [.@attrs, .@name]`, html_f}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "[null,null]\n")
+		expect_cli(t, {"-c", `css("a") | .&href | [.@attrs, .@name]`, html_f}, want_stdout = "[null,null]\n")
 	}
 
 	// XML attribute provenance via `--where` and `where`.
@@ -1751,9 +1635,7 @@ cli_flag_wiring_and_rejections :: proc(t: ^testing.T) {
 
 	// 4. `diff --schema-draft` does not hijack plain data diff into 2-schema compare.
 	{
-		rd := invoke({"diff", "--schema-draft", "2020-12", ja, jb}); defer run_out_destroy(&rd)
-		testing.expect_value(t, rd.code, 1)
-		testing.expect(t, strings.contains(rd.stdout, ".a"), rd.stdout)
+		expect_cli(t, {"diff", "--schema-draft", "2020-12", ja, jb}, want_code = 1, stdout_contains = ".a")
 	}
 
 	// 5. `schema diff --from yaml:merge` honors `--from` on non-`.yaml` schema filenames, and merge keys work on YAML schemas.
@@ -1946,8 +1828,7 @@ jq_parity_raw_pretty_inputs_flags_and_routes :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_ok.code, 0); testing.expect_value(t, r_ok.stdout, "42\n")
 		r_null := invoke_str({"-n", "-f", "-"}, "2 + 3\n"); defer run_out_destroy(&r_null)
 		testing.expect_value(t, r_null.code, 0); testing.expect_value(t, r_null.stdout, "5\n")
-		r_bad := invoke_str({"-f", "-"}, ".\n"); defer run_out_destroy(&r_bad)
-		testing.expect_value(t, r_bad.code, 2)
+		expect_cli(t, {"-f", "-"}, stdin_text = ".\n", want_code = 2)
 
 		qjp := write_tmp_file(t, dir, "q.jp", transmute([]u8)string("$.a.b\n")); defer delete(qjp)
 		rjp := invoke_str({"--jsonpath", "-f", qjp}, `{"a":{"b":42}}`); defer run_out_destroy(&rjp)
@@ -1986,8 +1867,7 @@ jq_parity_raw_pretty_inputs_flags_and_routes :: proc(t: ^testing.T) {
 		r_ln := invoke_str({"-c", "input_line_number"}, "1 2\n3\n"); defer run_out_destroy(&r_ln)
 		testing.expect_value(t, r_ln.code, 0); testing.expect_value(t, r_ln.stdout, "1\n1\n2\n")
 
-		rpa := invoke({"-nc", "$__prog_args"}); defer run_out_destroy(&rpa)
-		testing.expect_value(t, rpa.code, 3)
+		expect_cli(t, {"-nc", "$__prog_args"}, want_code = 3)
 
 		rbuild := invoke({"-nc", "--arg", "JQ_BUILD_CONFIGURATION", "custom", "$JQ_BUILD_CONFIGURATION"}); defer run_out_destroy(&rbuild)
 		testing.expect_value(t, rbuild.code, 0); testing.expect_value(t, rbuild.stdout, "\"custom\"\n")
@@ -2026,9 +1906,7 @@ jq_parity_raw_pretty_inputs_flags_and_routes :: proc(t: ^testing.T) {
 		testing.expect_value(t, rnum.code, 0)
 		testing.expect_value(t, rnum.stdout, "{\"name\":\"steak\",\"unit price\":\"25.0\"}\n{\"name\":\"bread\",\"unit price\":\"4.0\"}\n")
 
-		rnum_csv := invoke({"--to", "csv", "-f", jq_path, csv_path}); defer run_out_destroy(&rnum_csv)
-		testing.expect_value(t, rnum_csv.code, 0)
-		testing.expect_value(t, rnum_csv.stdout, "name,unit price\nsteak,25.0\nbread,4.0\n")
+		expect_cli(t, {"--to", "csv", "-f", jq_path, csv_path}, want_stdout = "name,unit price\nsteak,25.0\nbread,4.0\n")
 
 		rshad := invoke({"-c", `def tonumber: 999; select(.["unit price"] | tonumber >= 4)`, csv_path}); defer run_out_destroy(&rshad)
 		testing.expect_value(t, rshad.code, 0)
@@ -2048,9 +1926,7 @@ jq_parity_raw_pretty_inputs_flags_and_routes :: proc(t: ^testing.T) {
 		testing.expect_value(t, ry.code, 0)
 		testing.expect(t, strings.contains(ry.stderr, "route: records_serial") && !strings.contains(ry.stderr, "route: records_parallel"), ry.stderr)
 
-		rcsv_all := invoke_str({"--explain", "--from", "csv", "--dups", "all", "-c", `.`}, "x,x\n1,2\n"); defer run_out_destroy(&rcsv_all)
-		testing.expect_value(t, rcsv_all.code, 2)
-		testing.expect(t, strings.contains(rcsv_all.stderr, "--dups all"), rcsv_all.stderr)
+		expect_cli(t, {"--explain", "--from", "csv", "--dups", "all", "-c", `.`}, stdin_text = "x,x\n1,2\n", want_code = 2, stderr_contains = "--dups all")
 
 		rcsv_proj := invoke_str({"--explain", "--from", "csv", "--dups", "all", `{a: .x}`}, "x,x\n1,2\n"); defer run_out_destroy(&rcsv_proj)
 		testing.expect_value(t, rcsv_proj.code, 2)

@@ -71,12 +71,8 @@ ddl_compile_with_table_meta :: proc(t: ^testing.T) {
 	testing.expect(t, bad_compiled == nil && bad_err.kind == .No_Table)
 	stury.destroy(&bad_err)
 
-	// Uncompiled CHECKs report in `Sql_Table_Ext.uncompiled_checks` by default and fail closed under `strict_checks = true`.
+	// Uncompiled CHECKs report in `Sql_Table_Ext.uncompiled_checks`.
 	uncomp_ddl := transmute([]u8)string("CREATE TABLE t (a INT, b INT, CHECK (a + b > 0));")
-	uc_sc, uc_err := stury.schema_compile_ddl(uncomp_ddl, {strict_checks = true})
-	testing.expect(t, uc_sc == nil && uc_err.kind == .Bad_Check)
-	stury.destroy(&uc_err)
-
 	uc_m_sc, uc_m_err := stury.schema_compile_ddl(uncomp_ddl)
 	testing.expect(t, uc_m_sc != nil && uc_m_err.kind == .None)
 	uc_ext, uc_is_sql := uc_m_sc.description.ext.(rules.Sql_Table_Ext)
@@ -172,4 +168,11 @@ ddl_self_fk_wide_dups_and_nil_sink :: proc(t: ^testing.T) {
 	defer stury.destroy(&dup_doc)
 	v_dup, o_dup := stury.check_ddl_foreign_keys(&dup_doc, emp_sc.description, nil, context.allocator)
 	testing.expect(t, !o_dup && v_dup == 0)
+
+	// G235-F01: canonical decimal equality (1 vs 1.0/1e0, 0 vs -0.0).
+	num_doc, num_err := stury.build(transmute([]u8)string(`[{"id":1},{"id":0},{"id":2,"manager_id":1.0},{"id":3,"manager_id":1e0},{"id":4,"manager_id":-0.0}]`), json.Spec.Json)
+	testing.expect_value(t, num_err, stury.Error(nil))
+	defer stury.destroy(&num_doc)
+	v_num, o_num := stury.check_ddl_foreign_keys(&num_doc, emp_sc.description, nil, context.allocator)
+	testing.expect(t, !o_num && v_num == 0)
 }

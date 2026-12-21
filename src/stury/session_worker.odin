@@ -133,7 +133,7 @@ session_build_globals :: proc(h: ^query.Heap, prog: ^jq.Program, s: ^Query_Sessi
 			}
 		}
 		globals[0] = env_obj
-	} else if global_needed(s.used_globals, 0) && len(s.env_entries) == 0 && s.build_config != "" {
+	} else if global_needed(s.used_globals, 0) && len(s.env_entries) == 0 {
 		env_obj, eok := query.make_object(h, 0)
 		if eok != .Ok { return nil, false }
 		globals[0] = env_obj
@@ -246,16 +246,19 @@ session_build_globals :: proc(h: ^query.Heap, prog: ^jq.Program, s: ^Query_Sessi
 }
 
 @(private = "file")
+free_sql_worker_tables :: proc(w: ^Query_Worker, a: runtime.Allocator) {
+	for aux_t in w.sql_aux { query.release(&w.h, aux_t.value) }
+	delete(w.sql_aux, a)
+	w.sql_aux = nil
+	for p in w.sql_params { query.release(&w.h, p.value) }
+	delete(w.sql_params, a)
+	w.sql_params = nil
+}
+
+@(private = "file")
 init_sql_worker :: proc(w: ^Query_Worker, s: ^Query_Session, alloc: runtime.Allocator) -> bool {
 	ok := false
-	defer if !ok {
-		for a in w.sql_aux { query.release(&w.h, a.value) }
-		delete(w.sql_aux, alloc)
-		w.sql_aux = nil
-		for p in w.sql_params { query.release(&w.h, p.value) }
-		delete(w.sql_params, alloc)
-		w.sql_params = nil
-	}
+	defer if !ok { free_sql_worker_tables(w, alloc) }
 
 	if nv := len(s.vars); nv > 0 {
 		params, perr := make([]query.Embed_Var, nv, alloc)
@@ -284,12 +287,7 @@ init_sql_worker :: proc(w: ^Query_Worker, s: ^Query_Session, alloc: runtime.Allo
 		msg := sql.run_error_message(&w.sql_run)
 		sync.mutex_lock(&s.merge_lock)
 		if !s.merge.has_err {
-			s.merge.has_err = true
-			s.merge.err_kind = .Failed
-			s.merge.err_query_kind = .Exceeded if end == .Exceeded else .Failed
-			if msg != "" {
-				s.merge.err_msg = strings.clone(msg, s.locked_alloc)
-			}
+			session_set_merge_err_locked(s, {}, .Failed, .Exceeded if end == .Exceeded else .Failed, msg, "", false, 0)
 		}
 		sync.mutex_unlock(&s.merge_lock)
 		sql.run_destroy(&w.sql_run)
@@ -404,10 +402,7 @@ session_free_worker :: proc(w: ^Query_Worker) {
 			jsonpath.run_destroy(&w.jp_run)
 		case .Sql:
 			sql.run_destroy(&w.sql_run)
-			for aux_t in w.sql_aux { query.release(&w.h, aux_t.value) }
-			delete(w.sql_aux, a)
-			for p in w.sql_params { query.release(&w.h, p.value) }
-			delete(w.sql_params, a)
+			free_sql_worker_tables(w, a)
 		case .Jq:
 			if w.has_each_run { jq.run_destroy(&w.each_run) }
 			if w.has_pred_run { jq.run_destroy(&w.pred_run) }
@@ -421,8 +416,7 @@ session_free_worker :: proc(w: ^Query_Worker) {
 		}
 	}
 	delete(w.buf)
-	if len(w.err_msg) > 0 { delete(w.err_msg, a) }
-	if len(w.halt_msg) > 0 { delete(w.halt_msg, a) }
+	free_worker_err_msgs(w)
 	query.heap_destroy(&w.h)
 	free(w, a)
 }
@@ -475,9 +469,9 @@ session_release_worker :: proc(s: ^Query_Session, w: ^Query_Worker) {
 		s.hooks.worker_reset(s.hooks.ctx, w)
 	}
 	sync.mutex_lock(&s.pool_lock)
-	n, aerr := append(&s.free_workers, w)
+	_, aerr := append(&s.free_workers, w)
 	sync.mutex_unlock(&s.pool_lock)
-	if aerr != nil || n == 0 {
+	if aerr != nil {
 		session_free_worker(w)
 	}
 }
@@ -558,24 +552,40 @@ prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 }
 
 @(private)
+run_session_pred :: proc(
+	s: ^Query_Session,
+	has_prog: bool,
+	doc: ^tape.Document,
+	meta: engine.Record_Meta,
+	eval_fn: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta) -> (bool, engine.Exec_Error),
+) -> (matched: bool, err: engine.Exec_Error) {
+	if s == nil || !has_prog { return false, .Unsupported }
+	w, ok := session_acquire_worker(s)
+	if !ok { return false, .No_Memory }
+	defer session_release_worker(s, w)
+	return eval_fn(w, doc, meta)
+}
+
+@(private)
 open_worker_doc :: proc(
 	w: ^Query_Worker,
 	doc: ^tape.Document,
 	meta: engine.Record_Meta,
 	track_last: bool,
+	empty_val := query.NULL,
 ) -> (inp: query.Value, release_inp: bool, err: engine.Exec_Error) {
 	s := w.session
 	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
 		session_merge_outcome(s, w, order_key_of(meta), perr, track_last)
-		return query.NULL, false, perr
+		return empty_val, false, perr
 	}
 	if doc != nil && len(doc.nodes) > 0 {
 		st: query.Status
 		inp, st = query.document_value(&w.h, doc^, owned = false)
 		if st != .Ok {
-			return query.NULL, false, doc_value_fail(s, w, order_key_of(meta), track_last)
+			return empty_val, false, doc_value_fail(s, w, order_key_of(meta), track_last)
 		}
 		return inp, true, .None
 	}
-	return query.NULL, false, .None
+	return empty_val, false, .None
 }

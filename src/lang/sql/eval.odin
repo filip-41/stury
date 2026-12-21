@@ -33,6 +33,7 @@ eval_where :: proc(
 	h: ^query.Heap,
 	row: query.Value,
 	opts := Eval_Options{},
+	param_str_num_mask: ^u64 = nil,
 ) -> (matched: bool, end: query.Run_End) {
 	if prog == nil || prog.stmt == nil || prog.stmt.where_expr == nil {
 		return true, .Done
@@ -49,6 +50,9 @@ eval_where :: proc(
 	row_arr := [1]query.Value{row}
 	ec.rows = row_arr[:]
 	tb, ok := eval_predicate(&ec, prog.stmt.where_expr)
+	if param_str_num_mask != nil {
+		param_str_num_mask^ |= ec.param_str_num_mask
+	}
 	if !ok {
 		return false, ec.end
 	}
@@ -76,7 +80,6 @@ Run :: struct {
 	ec:                      Eval_Ctx,
 	aux:                     []Aux_Table,
 	joins:                   []Prepared_Join,
-	joins_ready:             bool,
 	// Streaming LIMIT/OFFSET & max_outputs counters
 	stream_limit:            bool,
 	eff_limit:               i64,
@@ -123,19 +126,16 @@ run_saw_str_num_cmp :: proc "contextless" (run: ^Run) -> bool {
 	return run != nil && run.ec.saw_str_num_cmp
 }
 
+// Bitmask over `opts.params` indices (0..63) where a string-valued `$param` was compared against a number.
+run_param_str_num_mask :: proc "contextless" (run: ^Run) -> u64 {
+	return run.ec.param_str_num_mask if run != nil else 0
+}
+
 run_error_message :: proc "contextless" (run: ^Run) -> string {
 	if run == nil {
 		return ""
 	}
 	return run.err_msg if run.err_msg != "" else run.ec.err_msg
-}
-
-@(private)
-run_steps_remaining :: proc "contextless" (run: ^Run) -> (rem: u64, limited: bool) {
-	if run == nil {
-		return 0, false
-	}
-	return ec_total_steps_left(&run.ec)
 }
 
 @(private)
@@ -229,30 +229,6 @@ static_select_columns :: proc(prog: ^Program, alloc: runtime.Allocator) -> (cols
 	return out, true
 }
 
-// True when `prog` is an ungrouped, unfiltered `SELECT COUNT(*) ... FROM input` query that reads no row fields
-// and can be answered directly from columnar row-count metadata.
-is_metadata_count_star :: proc(prog: ^Program) -> bool {
-	if prog == nil || prog.stmt == nil || prog.exec_mode != .Pipeline || prog.uses_facts {
-		return false
-	}
-	if stmt_is_deferred(prog) || prog.plan.main.mode != .None {
-		return false
-	}
-	s := prog.stmt
-	if s.where_expr != nil || len(s.group_by) > 0 || s.having != nil || len(s.joins) > 0 {
-		return false
-	}
-	if !s.has_from || s.from.source != .Main || len(s.from.path) > 0 || !s.has_aggregates || len(s.aggregates) == 0 {
-		return false
-	}
-	for spec in s.aggregates {
-		if spec.kind != .Count_Star || spec.is_distinct {
-			return false
-		}
-	}
-	return true
-}
-
 // Feeds `n` empty rows directly into an ungrouped `COUNT(*)` `Group_Table` without materializing row documents.
 run_feed_count_star :: proc(run: ^Run, n: u64) -> query.Run_End {
 	if run == nil || run.h == nil || run.prog == nil || run.prog.stmt == nil || !run.use_groups {
@@ -317,6 +293,7 @@ run_merge_topk :: proc(dst, src: ^Run) -> query.Run_End {
 	if src.ec.saw_str_num_cmp {
 		dst.ec.saw_str_num_cmp = true
 	}
+	dst.ec.param_str_num_mask |= src.ec.param_str_num_mask
 	return topk_merge_into(dst, src)
 }
 
@@ -435,6 +412,7 @@ run_merge_groups :: proc(dst, src: ^Run) -> query.Run_End {
 	if src.ec.saw_str_num_cmp {
 		dst.ec.saw_str_num_cmp = true
 	}
+	dst.ec.param_str_num_mask |= src.ec.param_str_num_mask
 	end := group_table_merge(&dst.groups, &src.groups, &dst.err_msg)
 	if end == .Exceeded && dst.err_msg == "" {
 		dst.err_msg = "memory budget exceeded"
@@ -471,6 +449,7 @@ run_reset_groups :: proc(run: ^Run) {
 	run.parallel_worker_emitted = 0
 	run.total_emitted = 0
 	run.ec.saw_str_num_cmp = false
+	run.ec.param_str_num_mask = 0
 	run.ec.join_expanded = 0
 	run.err_msg = ""
 	eval_ctx_destroy_err(&run.ec)
@@ -616,7 +595,6 @@ run_init :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, aux: []Aux_Table = n
 		if jend != .Done {
 			return jend
 		}
-		run.joins_ready = true
 	}
 	return .Done
 }

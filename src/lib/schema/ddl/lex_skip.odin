@@ -53,17 +53,11 @@ skip_statement_blocks :: #force_no_inline proc "contextless" (src: []u8, start_p
 			}
 			open := kernel.pack(kernel.has(cls, SKIP_LP)) & outside
 			close := kernel.pack(kernel.has(cls, SKIP_RP)) & outside
-			if close == 0 {
-				depth += int(intrinsics.count_ones(open))
-			} else if open == 0 {
-				depth = max(depth - int(intrinsics.count_ones(close)), 0)
-			} else {
-				for bits := open | close; bits != 0; bits &= bits - 1 {
-					if open & (bits & -bits) != 0 {
-						depth += 1
-					} else {
-						depth = max(depth - 1, 0)
-					}
+			for bits := open | close; bits != 0; bits &= bits - 1 {
+				if open & (bits & -bits) != 0 {
+					depth += 1
+				} else {
+					depth = max(depth - 1, 0)
 				}
 			}
 			if true_open := sq & span &~ ((sq << 1) | prev_was_sq); true_open != 0 {
@@ -165,16 +159,6 @@ lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int, statement: ^k
 				}
 			}
 		}
-	}
-}
-
-// Skips to the start of the next line.
-@(private)
-lexer_skip_line :: proc "contextless" (l: ^Lexer) {
-	if i := kernel.index_byte(l.src[l.pos:], '\n'); i >= 0 {
-		l.pos += i + 1
-	} else {
-		l.pos = len(l.src)
 	}
 }
 

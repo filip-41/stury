@@ -251,7 +251,7 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 			if b.err.kind != .None { return nil, false }
 			if leaf_id == 0 { continue }
 			l := &b.leaves[leaf_id - 1]
-			is_disc := l.flags & {.Has_Enum, .Xsd_Calendar, .Integer_Spelled, .Xsd_Decimal, .Xml_Id, .Xml_Idref} == {.Has_Enum} && !l.minimum.set && !l.maximum.set && !l.multiple_of.set && l.pattern == nil && l.formats == {} && l.min_length == 0 && l.max_length == max(u64) && l.min_items == 0 && l.max_items == max(u64) && l.min_members == 0 && l.max_members == max(u64) && (disc_parts & bit) == 0 && enum_keys_fit_kinds(l)
+			is_disc := l.flags & {.Has_Enum, .Xsd_Calendar, .Integer_Spelled, .Xsd_Decimal, .Xml_Id, .Xml_Idref} == {.Has_Enum} && !l.minimum.set && !l.maximum.set && !l.multiple_of.set && l.pattern == nil && l.formats == {} && l.min_length == 0 && l.max_length == max(u64) && l.min_items == 0 && l.max_items == max(u64) && l.min_members == 0 && l.max_members == max(u64) && (disc_parts & bit) == 0 && rules.enum_keys_fit_kinds(l)
 			if is_disc && len(l.enum_keys) > 0 {
 				disc_parts |= bit
 				for k in l.enum_keys {
@@ -469,23 +469,6 @@ const_member_node :: proc(b: ^Builder, d: ^rules.Description, tables: runtime.Al
 	}
 	n := rules.Node{kinds = rules.EVERY_KIND, const_of = val, array = -1, object = -1}
 	return idx if push_checked(b, &d.nodes, n) else rules.NONE
-}
-
-@(private = "file")
-enum_keys_fit_kinds :: proc "contextless" (l: ^rules.Leaf) -> bool {
-	if l.kinds == rules.EVERY_KIND { return true }
-	for k in l.enum_keys {
-		if len(k) == 0 { return false }
-		switch k[0] {
-		case 's':      if .String not_in l.kinds { return false }
-		case 'b':      if .Bytes not_in l.kinds { return false }
-		case 't', 'f': if .Bool not_in l.kinds { return false }
-		case 'z':      if .Null not_in l.kinds { return false }
-		case 'n':      if .Number not_in l.kinds { return false }
-		case:          return false
-		}
-	}
-	return true
 }
 
 @(private = "file")

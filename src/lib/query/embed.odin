@@ -2,6 +2,7 @@ package query
 
 import "base:runtime"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Cross-language query composition contract (`~sql(...)`, `~jq(...)`, `~jsonpath(...)`, `~css(...)`, `~xpath(...)`, `~sq(...)`, `~peg(...)`).
@@ -40,9 +41,9 @@ Compile_Error_Kind :: enum u8 {
 
 Compile_Error :: struct {
 	kind:          Compile_Error_Kind,
+	message_owned: bool,
 	offset:        int,    // byte offset inside the query string
 	message:       string, // owned by compile allocator when `message_owned`
-	message_owned: bool,
 	allocator:     runtime.Allocator,
 }
 
@@ -125,11 +126,11 @@ Embed_Compile_Request :: struct {
 	registry:        ^Embed_Registry, // valid ONLY during compile(); never retained
 	embed_depth:     u8,
 	max_embed_depth: u8,              // 0 => DEFAULT_MAX_EMBED_DEPTH
+	has_dynamic_aux: bool,            // true when 2nd-arg binding object keys are dynamic at compile time
+	provider_config: u32,             // forwarded from `Embed_Provider.config`
 	max_depth:       int,             // AST depth limit (0 => frontend default)
 	aux_names:       []string,        // visible outer `--with` aux source names
 	visible_vars:    []string,        // visible outer lexical/global `$var` names (jq -> ~sql)
-	has_dynamic_aux: bool,            // true when 2nd-arg binding object keys are dynamic at compile time
-	provider_config: u32,             // forwarded from `Embed_Provider.config`
 	allocator:       runtime.Allocator,
 }
 
@@ -200,12 +201,12 @@ Embed_Registry :: struct {
 // Copies `Embed_Provider` by value so outer programs never hold a dangling pointer to a stack `Embed_Registry`.
 Embed_Program :: struct {
 	lang:            Embed_Lang,
+	uses_where:      bool,
+	uses_facts:      bool,
 	provider:        Embed_Provider,
 	handle:          rawptr,
 	src_brief:       string,   // single-line truncated preview (<= 60 bytes) for `--explain`
 	referenced_vars: []string, // owned by `allocator`
-	uses_where:      bool,
-	uses_facts:      bool,
 	allocator:       runtime.Allocator,
 }
 
@@ -248,22 +249,7 @@ embed_role_name :: proc "contextless" (role: Embed_Role) -> string {
 // When `is_format` is true, `tag` is a known data format name and callers should report the targeted guardrail error.
 embed_lang_from_tag :: proc "contextless" (tag: string, case_insensitive := false) -> (lang: Embed_Lang, is_format: bool, ok: bool) {
 	eq :: #force_inline proc "contextless" (a, b: string, ci: bool) -> bool {
-		if len(a) != len(b) {
-			return false
-		}
-		if !ci {
-			return a == b
-		}
-		for i in 0 ..< len(a) {
-			ca := a[i]
-			if ca >= 'A' && ca <= 'Z' {
-				ca += 'a' - 'A'
-			}
-			if ca != b[i] {
-				return false
-			}
-		}
-		return true
+		return spell.ascii_eq_fold(a, b) if ci else a == b
 	}
 
 	if eq(tag, "jq", case_insensitive) {
@@ -293,7 +279,9 @@ embed_lang_from_tag :: proc "contextless" (tag: string, case_insensitive := fals
 	   eq(tag, "ndjson", true) || eq(tag, "yaml", true) || eq(tag, "yml", true) ||
 	   eq(tag, "toml", true) || eq(tag, "xml", true) || eq(tag, "html", true) ||
 	   eq(tag, "csv", true) || eq(tag, "tsv", true) || eq(tag, "cbor", true) ||
-	   eq(tag, "msgpack", true) || eq(tag, "parquet", true) || eq(tag, "arrow", true) {
+	   eq(tag, "msgpack", true) || eq(tag, "parquet", true) || eq(tag, "arrow", true) ||
+	   eq(tag, "dotenv", true) || eq(tag, "hcl", true) || eq(tag, "ini", true) ||
+	   eq(tag, "xlsx", true) || eq(tag, "ods", true) {
 		return .Jq, true, false
 	}
 	return .Jq, false, false
@@ -325,7 +313,7 @@ clone_strings :: proc(src: []string, allocator: runtime.Allocator) -> (out: []st
 
 // Returns a single-line preview of `src` truncated to <= 60 bytes for `--explain`, allocated exact-size,
 // never splitting a multi-byte UTF-8 sequence.
-@(private)
+@(private = "file")
 embed_brief :: proc(src: string, allocator: runtime.Allocator) -> (brief: string, err: runtime.Allocator_Error) {
 	MAX_BRIEF :: 60
 	buf: [MAX_BRIEF]u8
@@ -401,27 +389,22 @@ compile_embed :: proc(
 	if cerr.kind != .None {
 		return {}, cerr
 	}
-	brief, berr := embed_brief(req.src, req.allocator)
-	if berr != nil {
-		if prov.destroy != nil && cres.handle != nil {
-			prov.destroy(cres.handle, req.allocator)
-		}
-		for v in cres.referenced_vars {
-			delete(v, req.allocator)
-		}
-		delete(cres.referenced_vars, req.allocator)
-		return {}, {kind = .Memory, message = "out of memory"}
-	}
-	return {
+	out := Embed_Program{
 		lang            = lang,
-		provider        = prov,
-		handle          = cres.handle,
-		src_brief       = brief,
-		referenced_vars = cres.referenced_vars,
 		uses_where      = cres.uses_where,
 		uses_facts      = cres.uses_facts,
+		provider        = prov,
+		handle          = cres.handle,
+		referenced_vars = cres.referenced_vars,
 		allocator       = req.allocator,
-	}, {}
+	}
+	brief, berr := embed_brief(req.src, req.allocator)
+	if berr != nil {
+		destroy_embed_program(&out)
+		return {}, {kind = .Memory, message = "out of memory"}
+	}
+	out.src_brief = brief
+	return out, {}
 }
 
 destroy_embed_program :: proc(ep: ^Embed_Program) {
@@ -487,14 +470,6 @@ clone_embed_plan_summary :: proc(src: ^Embed_Plan_Summary, allocator: runtime.Al
 		dst.children = clone_embed_summaries(src.children, allocator) or_return
 	}
 	return dst, nil
-}
-
-// Clones a `Source_Demand` into `allocator` (copying path steps when `.Partial`).
-clone_source_demand :: proc(src: Source_Demand, allocator: runtime.Allocator) -> Source_Demand {
-	if src.mode == .Partial {
-		return finalize_source_demand(src.paths, src.facts, allocator)
-	}
-	return {mode = src.mode, facts = src.facts, reason = src.reason, allocator = allocator}
 }
 
 // Clones a slice of `Embed_Plan_Summary` trees into `allocator` with all-or-nothing cleanup on OOM.

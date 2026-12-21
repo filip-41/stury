@@ -44,17 +44,20 @@ agg_scan_batches :: #force_no_inline proc(
 		}
 		return true, nil
 	}
+	if !records_ensure_dups(&r) {
+		return true, tape.error_detached(r.err)
+	}
 	if r.info.schema.has_nested || r.has_dup_cols || r.opts.budget.steps != 0 || .Invalid_Utf8 in r.opts.tolerate {
 		return false, nil
 	}
 	f := &FORMATS[spec]
 	ncols_schema := len(r.info.schema.fields)
-	resolved, rerr := alloc_slice(int, len(cols), allocator)
+	resolved, rerr := tape.alloc_slice(int, len(cols), allocator, zero = false)
 	if rerr != nil {
 		return true, rerr
 	}
 	defer delete(resolved, allocator)
-	keep_cols, kerr := alloc_slice(bool, ncols_schema, allocator)
+	keep_cols, kerr := tape.alloc_slice(bool, ncols_schema, allocator)
 	if kerr != nil {
 		return true, kerr
 	}
@@ -108,12 +111,12 @@ agg_scan_batches :: #force_no_inline proc(
 		if k { nf += 1 }
 	}
 	all_cols := nf == ncols_schema
-	col_slot, cserr := alloc_slice(int, ncols_schema, allocator)
+	col_slot, cserr := tape.alloc_slice(int, ncols_schema, allocator, zero = false)
 	if cserr != nil {
 		return true, cserr
 	}
 	defer delete(col_slot, allocator)
-	decode_ci, dcerr := alloc_slice(int, nf, allocator)
+	decode_ci, dcerr := tape.alloc_slice(int, nf, allocator, zero = false)
 	if dcerr != nil {
 		return true, dcerr
 	}
@@ -129,7 +132,7 @@ agg_scan_batches :: #force_no_inline proc(
 		}
 	}
 
-	names, nerr := alloc_slice(string, len(cols), allocator)
+	names, nerr := tape.alloc_slice(string, len(cols), allocator, zero = false)
 	if nerr != nil {
 		return true, nerr
 	}
@@ -139,14 +142,14 @@ agg_scan_batches :: #force_no_inline proc(
 	}
 	mem_limit := tape.effective_decomp_limit(opts.budget)
 	if nf > 0 && (u64(chunk_rows) > u64(max(int)) / u64(nf) || u64(nf) * u64(chunk_rows) > mem_limit / size_of(tape.Node)) {
-		return true, tape.Exceeded{at = 0, kind = .Memory}
+		return false, nil
 	}
-	node_pool, perr := alloc_slice(tape.Node, nf * chunk_rows, allocator)
+	node_pool, perr := tape.alloc_slice(tape.Node, nf * chunk_rows, allocator, zero = false)
 	if perr != nil {
 		return true, perr
 	}
 	defer delete(node_pool, allocator)
-	batch_cols, bcerr := alloc_slice([]tape.Node, len(cols), allocator)
+	batch_cols, bcerr := tape.alloc_slice([]tape.Node, len(cols), allocator, zero = false)
 	if bcerr != nil {
 		return true, bcerr
 	}
@@ -154,7 +157,7 @@ agg_scan_batches :: #force_no_inline proc(
 	row_mask_buf: []bool
 	if filter_rows {
 		merr: runtime.Allocator_Error
-		row_mask_buf, merr = alloc_slice(bool, chunk_rows, allocator)
+		row_mask_buf, merr = tape.alloc_slice(bool, chunk_rows, allocator, zero = false)
 		if merr != nil {
 			return true, merr
 		}
@@ -189,7 +192,7 @@ agg_scan_batches :: #force_no_inline proc(
 					matched := true
 					for rp in active_preds {
 						cell := node_pool[col_slot[rp.col_idx] * chunk_rows + row]
-						if !tape.col_cell_matches_pred(backing, cell, rp.pred, number_value) {
+						if !tape.col_cell_matches_pred(backing, cell, rp.pred, tape.binary_number_value) {
 							matched = false
 							break
 						}

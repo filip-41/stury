@@ -40,6 +40,11 @@ binary_dump :: proc(b: ^strings.Builder, doc: ^tape.Document, i: tape.Node_Index
 		}
 	}
 	node := doc.nodes[i]
+	if node.role == .Key && node.kind <= .Plain {
+		s, _ := node_text_temp(doc, i)
+		fmt.sbprintf(b, "%q", s)
+		return i + 1
+	}
 	switch node.kind {
 	case .Null:
 		if opts.show_cbor_simple && node.spelling != 0 {
@@ -52,11 +57,6 @@ binary_dump :: proc(b: ^strings.Builder, doc: ^tape.Document, i: tape.Node_Index
 	case .True:
 		strings.write_string(b, "true")
 	case .Number:
-		if node.role == .Key {
-			s, _ := node_text_temp(doc, i)
-			fmt.sbprintf(b, "%q", s)
-			break
-		}
 		n, _ := tape.node_number(doc, i)
 		switch n.kind {
 		case .Int:
@@ -74,11 +74,6 @@ binary_dump :: proc(b: ^strings.Builder, doc: ^tape.Document, i: tape.Node_Index
 			strings.write_string(b, "wide")
 		}
 	case .Bytes:
-		if node.role == .Key {
-			s, _ := node_text_temp(doc, i)
-			fmt.sbprintf(b, "%q", s)
-			break
-		}
 		strings.write_string(b, "h:")
 		payload := tape.span_bytes(doc, node.lo, node.n)
 		if opts.decode_bytes && node.spelling & tape.SPELLING_DECODE != 0 {
@@ -277,6 +272,7 @@ binary_expect_records_at_generated :: proc(
 @(private = "file", rodata) BINARY_P8 := [2]tape.Step{tape.All{}, tape.Index(-1)}
 
 // Standard probe paths for binary piece-streaming tests.
+@(private)
 binary_piece_paths :: proc() -> [9][]tape.Step {
 	return {nil, BINARY_P1[:], BINARY_P2[:], BINARY_P3[:], BINARY_P4[:], BINARY_P5[:], BINARY_P6[:], BINARY_P7[:], BINARY_P8[:]}
 }
@@ -347,24 +343,30 @@ binary_expect_pieces_keep_cut_item :: proc(t: ^testing.T, s: Binary_Spec, src: [
 	testing.expect(t, !p.more, loc = loc)
 }
 
+@(private = "file")
+binary_cut_schedules :: proc(n, max_window: int) -> [][]int {
+	singles := make([]int, n + 1, context.temp_allocator)
+	cuts_list := make([dynamic][]int, 0, n + 1 + max_window, context.temp_allocator)
+	for k in 0 ..= n {
+		singles[k] = k
+		append(&cuts_list, singles[k:k + 1])
+	}
+	for size in 1 ..= max_window {
+		append(&cuts_list, cuts_by(n, size))
+	}
+	return cuts_list[:]
+}
+
 binary_expect_records_pieces_cuts :: proc(t: ^testing.T, specs: []Binary_Spec, texts: [][]u8, max_window := 40) {
 	paths := binary_piece_paths()
 	d, _ := tape.demand_of(paths[:], allocator = context.temp_allocator)
 	options := []tape.Options{{}, {tolerate = {.Invalid_Utf8}}, {budget = {steps = 3}}, {budget = {depth = 2}}}
 	for src in texts {
-		singles := make([]int, len(src) + 1, context.temp_allocator)
-		cuts_list := make([dynamic][]int, 0, len(src) + 1 + max_window, context.temp_allocator)
-		for k in 0 ..= len(src) {
-			singles[k] = k
-			append(&cuts_list, singles[k:k + 1])
-		}
-		for size in 1 ..= max_window {
-			append(&cuts_list, cuts_by(len(src), size))
-		}
+		cuts_list := binary_cut_schedules(len(src), max_window)
 		for s in specs {
 			for opts in options {
 				run := Piece_Run{src, s.reads, s.format, opts, nil}
-				if !records_pieces_agree_cuts(t, run, cuts_list[:], .Concatenated, paths[:], &d, "sequence") {
+				if !records_pieces_agree_cuts(t, run, cuts_list, .Concatenated, paths[:], &d, "sequence") {
 					return
 				}
 			}
@@ -378,21 +380,13 @@ binary_expect_container_records_pieces :: proc(t: ^testing.T, specs: []Binary_Sp
 	options := []tape.Options{{}, {tolerate = {.Invalid_Utf8}}, {budget = {steps = 3}}, {budget = {depth = 2}}}
 	for h in hexes {
 		src := hex(h)
-		singles := make([]int, len(src) + 1, context.temp_allocator)
-		cuts_list := make([dynamic][]int, 0, len(src) + 1 + 12, context.temp_allocator)
-		for k in 0 ..= len(src) {
-			singles[k] = k
-			append(&cuts_list, singles[k:k + 1])
-		}
-		for size in 1 ..= 12 {
-			append(&cuts_list, cuts_by(len(src), size))
-		}
+		cuts_list := binary_cut_schedules(len(src), 12)
 		for s in specs {
 			for opts in options {
 				run := Piece_Run{src, s.reads, s.format, opts, nil}
 				for at in ats {
 					for framing in ([]tape.Framing{.Elements, .Members}) {
-						if !records_pieces_agree_cuts(t, run, cuts_list[:], framing, paths[:], &d, h, at) {
+						if !records_pieces_agree_cuts(t, run, cuts_list, framing, paths[:], &d, h, at) {
 							return
 						}
 					}
@@ -427,7 +421,8 @@ binary_expect_records_refuse_bad_opts :: proc(t: ^testing.T, s: Binary_Spec, src
 binary_expect_records_alone :: proc(
 	t: ^testing.T, specs: []Binary_Spec, items, elements, members: []u8,
 ) {
-	paths := [][]tape.Step{{}, {tape.Index(0)}, {tape.Index(-1)}, {tape.All{}}, {tape.Name("a")}, {tape.Name("b"), tape.Name("d")}}
+	all_paths := binary_piece_paths()
+	paths := [6][]tape.Step{all_paths[0], all_paths[1], all_paths[2], all_paths[4], all_paths[5], all_paths[6]}
 	texts := [?]struct {
 		src:     []u8,
 		framing: tape.Framing,
@@ -438,7 +433,7 @@ binary_expect_records_alone :: proc(
 				for cuts in ([][]int{nil, {len(text.src) / 2}, {1, 2, 3}, cuts_by(len(text.src), 3), cuts_by(len(text.src), 17)}) {
 					run := Piece_Run{text.src, s.reads, s.format, opts, cuts}
 					name := fmt.tprintf("%v %s", text.framing, s.format.name)
-					if !records_alone_agree(t, run, {framing = text.framing}, paths, name) {
+					if !records_alone_agree(t, run, {framing = text.framing}, paths[:], name) {
 						return
 					}
 				}

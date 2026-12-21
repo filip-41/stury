@@ -43,7 +43,7 @@ string_long :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, 
 
 // `Walk.refused` counts the strings the block reader of `string_long` refused, less the strings it read. A JSON or
 // JSONC text is refused only at a fault or a tolerated byte, so only a JSON5 walk keeps the count, raised by JSON5's
-// own escapes. From `BLOCK_RETIRE` on, `string_long` and `st_string_escaped` leave double-quoted value strings to the
+// own escapes. From `BLOCK_RETIRE` on, `string_long`, `st_string_escaped`, and `st_skip_string_escaped` leave double-quoted value strings to the
 // byte reader (single-quoted JSON5 strings and escaped keys do not consult `w.refused`), and each such string counts
 // on, until `BLOCK_RETRY` of them have passed and the next string tries the block reader again.
 @(private)
@@ -313,7 +313,7 @@ escape_exact :: #force_inline proc "contextless" (e, end: [^]u8, tol: tape.Toler
 	}
 	if spell.high_surrogate(unit) {
 		// `\`, `u` and a low half's four digits in turn, each refused at its own byte, so a text cut inside them gives
-		// `Truncated` where a wrong byte gives `Bad_Escape`.
+		// `Truncated` where a wrong byte gives `Bad_Escape` at `e` (the high surrogate's `\`).
 		for i in 0 ..< 6 {
 			if q[i:] >= end {
 				return end, .Truncated, false

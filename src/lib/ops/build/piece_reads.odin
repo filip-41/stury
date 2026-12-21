@@ -117,6 +117,11 @@ read_build_pieces :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, o
 			err = so_far(&doc, opts, rules)
 		}
 		err = read_end(&doc, err, budget_ref, tolerated, caller)
+		if err != nil {
+			build_piece_free(blk, p.allocator)
+			s.hook = nil
+			p.more, p.open = false, nil
+		}
 		return doc, err
 	}
 	defer {
@@ -177,7 +182,7 @@ read_scan_pieces :: proc(src: []u8, demand: ^tape.Demand, format: ^tape.Format, 
 	blk.h.b.ctx = context
 	regs := s.regs
 	root_close, werr, tolerated := walk(src, opts, &blk.h, &regs, blk.h.b.doc.allocator, &blk.h.b.ctx)
-	if werr == nil {
+	if werr == nil && blk.h.hold_from != max(u64) {
 		if e := scanner_hold(&blk.h, regs, text); e != nil {
 			werr = e
 		}
@@ -191,6 +196,11 @@ read_scan_pieces :: proc(src: []u8, demand: ^tape.Demand, format: ^tape.Format, 
 		so_far_alloc, budget_ref := so_far_budget_init((^hook.Memory_Budget)(rawptr(&so_far_budget)), &s.blocks, opts.budget.memory, caller)
 		doc, err = scanner_so_far(&blk.h, regs, p.at, so_far_alloc)
 		err = read_end(&doc, err, budget_ref, tolerated, caller)
+		if err != nil {
+			scan_piece_free(blk, p.allocator)
+			s.hook = nil
+			p.more, p.open = false, nil
+		}
 		return doc, err
 	}
 	defer {

@@ -406,8 +406,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 3-6 & 13: LATERAL reading `_`, CTE FROM UNNEST, lazy HAVING short-circuit, GROUP BY alias shadowing,
-	// HAVING without GROUP BY, SUBSTR/CAST/ABS/ORDINALITY/MIN-MAX mixed types/SELECT * on [null].
+	// 3-6 & 13: LATERAL, CTE UNNEST, HAVING, GROUP BY alias, SUBSTR/CAST/ABS/ORDINALITY, and W8 Chunk 1 regressions.
 	expect_sql_cases(t, []Sql_Case{
 		{sql = `SELECT u.id, sub.n FROM _ u CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM _ m WHERE m.id > u.id) AS sub ORDER BY u.id`, doc = `[{"id":1},{"id":2},{"id":3}]`, want = {`{"id":1,"n":2}`, `{"id":2,"n":1}`, `{"id":3,"n":0}`}},
 		{sql = `WITH t AS (SELECT x FROM UNNEST(tags) AS x) SELECT u.id, t.x FROM _ u JOIN t ON t.x = u.want ORDER BY u.id`, doc = `[{"id":1,"want":"b","tags":["a","b"]},{"id":2,"want":"c","tags":["c"]}]`, want = {`{"id":1,"x":"b"}`, `{"id":2,"x":"c"}`}},
@@ -428,15 +427,26 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		{sql = `SELECT MIN(v) AS mn, MAX(v) AS mx FROM _`, doc = `[{"v":"a"},{"v":true},{"v":2},{"v":10}]`, want_end = .Failed},
 		{sql = `SELECT * FROM _`, doc = `[null]`, want = {`{"value":null}`}},
 		{sql = `SELECT *, 1 AS k FROM _`, doc = `[null]`, want = {`{"value":null,"k":1}`}},
+		{sql = `WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT n FROM r LIMIT 3`, doc = `null`, want = {`{"n":1}`, `{"n":2}`, `{"n":3}`}},
+		{sql = `SELECT COUNT(*) FILTER (WHERE a > 1) AS n FROM _`, doc = `[{"a":1},{"a":2},{"a":3}]`, want = {`{"n":2}`}},
+		{sql = `SELECT PERCENTILE_CONT(0.5, v) AS p50 FROM _`, doc = `[{"v":10},{"v":20},{"v":30}]`, want = {`{"p50":20}`}},
+		{sql = `SELECT DATE_PART('hour', '2026-01-02T23:30:00+02:00') AS h, DATE_PART('day', '2026-01-02T23:30:00+02:00') AS d, DATE_PART('epoch', '1970-01-01T01:00:00+01:00') AS ep`, doc = `null`, want = {`{"h":23,"d":2,"ep":0}`}},
+		{sql = `SELECT ROUND(1e308, 2) AS r, FLOOR(9223372036854775807) AS f, CEIL(9223372036854775807) AS c`, doc = `null`, want = {`{"r":1e+308,"f":9223372036854775807,"c":9223372036854775807}`}},
+		{sql = `SELECT * FROM (SELECT 1 AS k, 'a' AS p) PIVOT (COUNT(*) FOR p IN ('k', 'k'))`, doc = `null`, want_end = .Failed},
+		{sql = `SELECT * FROM (SELECT 'x' AS k, 'k' AS p, 5 AS v) PIVOT (SUM(v) FOR p IN ('k'))`, doc = `null`, want = {`{"k":"x","k_2":5}`}},
+		{sql = `SELECT v, VAR_POP(v) OVER (ORDER BY v) AS vp FROM _ ORDER BY v`, doc = `[{"v":1},{"v":3}]`, want = {`{"v":1,"vp":0}`, `{"v":3,"vp":1}`}},
+		{sql = `SELECT QUANTILE(v, 0.5) AS q, MEDIAN(v) AS m FROM _`, doc = `[{"v":1},{"v":2}]`, want = {`{"q":1.5,"m":1.5}`}},
 	})
 
-	// Semantic errors: compound GROUP BY alias, HAVING without GROUP BY, blocked_outer nested non-LATERAL subqueries.
+	// Semantic errors: compound GROUP BY alias, HAVING without GROUP BY, blocked_outer, duplicate CTE aliases, no-FROM sub GROUP BY.
 	expect_sql_compile_err(t, {
 		`SELECT dept AS d, COUNT(*) FROM _ GROUP BY LOWER(d)`,
 		`SELECT a FROM _ HAVING TRUE`,
 		`SELECT * FROM users JOIN (SELECT users.id AS x FROM orders) AS s ON s.x = users.id`,
 		`SELECT * FROM _ a JOIN (SELECT * FROM _ b JOIN (SELECT a.id FROM _ c) AS s2 ON TRUE) AS s1 ON TRUE`,
 		`SELECT * FROM _ o, UNNEST(o.tags) AS t JOIN (SELECT t FROM _ x) AS s ON TRUE`,
+		`WITH c(a, A) AS (SELECT 1, 2) SELECT * FROM c`,
+		`SELECT a, (SELECT b) FROM _ GROUP BY a`,
 	}, .Semantic, {aux_names = {"users", "orders"}})
 
 	// 7. Streaming LIMIT returns `.Done`, while caller stop returns `.Stopped`.
@@ -667,7 +677,7 @@ test_like_round_ordinal_merge_and_join_pushdown_edges :: proc(t: ^testing.T) {
 	// 3. 32-bit-safe GROUP BY / ORDER BY ordinals.
 	expect_sql_compile_err(t, {`SELECT a FROM _ GROUP BY 4294967297`, `SELECT a FROM _ ORDER BY 4294967297`}, .Semantic)
 
-	// 4. Iterative `sql_group_equal` & `copy_value_to_heap` on deeply nested values (depth 200) across `run_merge_groups`.
+	// 4. Iterative `sql_group_equal` & `query.copy_to_heap` on deeply nested values (depth 200) across `run_merge_groups`.
 	{
 		depth :: 200
 		sb := strings.builder_make()
@@ -890,6 +900,32 @@ sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
 			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
 			testing.expect_value(t, sql.run_saw_str_num_cmp(&run), tc.want_saw)
 		}
+	}
+
+	// 3. String-valued `$param` vs numeric column records `run_param_str_num_mask` (without breaking valid comparisons).
+	for tc in ([?]struct{q, param_json: string, want_mask: u64}{
+		{`SELECT * FROM _ WHERE qty >= $minqty`, `"10"`, 1},
+		{`SELECT * FROM _ WHERE $minqty <= qty`, `"notanumber"`, 1},
+		{`SELECT * FROM _ WHERE qty = $minqty`, `"10"`, 1},
+		{`SELECT * FROM _ WHERE qty >= $minqty`, `10`, 0},
+		{`SELECT * FROM _ WHERE name = $minqty`, `"10"`, 0},
+	}) {
+		p, ce := sql.compile(tc.q)
+		defer query.destroy_compile_error(&ce); defer sql.destroy_program(p)
+		h: query.Heap; query.heap_init(&h, context.allocator)
+		defer { testing.expect_value(t, query.heap_live(&h), u64(0)); query.heap_destroy(&h) }
+		d, _ := json.build(transmute([]u8)string(`[{"qty":12,"name":"10"}]`), .Json)
+		v, _ := query.document_value(&h, d, true); defer query.release(&h, v)
+		pd, _ := json.build(transmute([]u8)tc.param_json, .Json)
+		pv, _ := query.document_value(&h, pd, true); defer query.release(&h, pv)
+		params := [1]query.Embed_Var{{name = "minqty", value = pv}}
+		run: sql.Run
+		testing.expect_value(t, sql.run_init(&run, p, &h, nil, {params = params[:]}), query.Run_End.Done)
+		defer sql.run_destroy(&run)
+		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
+		testing.expect_value(t, sql.run_doc(&run, v, false, collect_cb, &col), query.Run_End.Done)
+		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
+		testing.expect_value(t, sql.run_param_str_num_mask(&run), tc.want_mask)
 	}
 
 	// 4. Cross-worker group merge detects mixed types too.

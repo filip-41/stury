@@ -158,7 +158,27 @@ exprs_structurally_equal :: proc(a, b: ^Expr, depth, max_depth: int) -> bool {
 			return false
 		}
 		if a.over != nil {
-			return a.over == b.over
+			aw, bw := a.over, b.over
+			if aw.frame_mode != bw.frame_mode ||
+			   aw.frame_start.kind != bw.frame_start.kind || aw.frame_end.kind != bw.frame_end.kind ||
+			   len(aw.partition_by) != len(bw.partition_by) || len(aw.order_by) != len(bw.order_by) ||
+			   !ascii_eq_fold(aw.ref_name, bw.ref_name) ||
+			   !exprs_structurally_equal(aw.frame_start.expr, bw.frame_start.expr, depth + 1, max_depth) ||
+			   !exprs_structurally_equal(aw.frame_end.expr, bw.frame_end.expr, depth + 1, max_depth) {
+				return false
+			}
+			for i in 0 ..< len(aw.partition_by) {
+				if !exprs_structurally_equal(aw.partition_by[i], bw.partition_by[i], depth + 1, max_depth) {
+					return false
+				}
+			}
+			for i in 0 ..< len(aw.order_by) {
+				ao, bo := aw.order_by[i], bw.order_by[i]
+				if ao.desc != bo.desc || ao.nulls_first != bo.nulls_first || ao.ordinal != bo.ordinal ||
+				   !exprs_structurally_equal(ao.expr, bo.expr, depth + 1, max_depth) {
+					return false
+				}
+			}
 		}
 		for i in 0 ..< len(a.list) {
 			if !exprs_structurally_equal(a.list[i], b.list[i], depth + 1, max_depth) {
@@ -306,7 +326,7 @@ validate_grouped_subquery_expr :: proc(a: ^Analyzer, grp, sub: ^Select_Stmt, e: 
 		c := (^Sub_Check_Ctx)(raw)
 		#partial switch node.kind {
 		case .Path:
-			if !node.is_outer {
+			if !node.is_outer && !(c.sub != nil && !c.sub.has_from && node.table_idx < 0 && node.alias_ref < 0) {
 				return false, false
 			}
 			lo := c.grp.outer_table_count
@@ -319,7 +339,7 @@ validate_grouped_subquery_expr :: proc(a: ^Analyzer, grp, sub: ^Select_Stmt, e: 
 					a_fail(c.a, .Semantic, node.offset, "column must appear in GROUP BY or be used in an aggregate function")
 					return true, true
 				}
-			} else if node.table_idx < 0 && c.grp.outer_table_count == 0 && (c.sub == nil || c.sub.outer_table_count <= c.grp.table_count) {
+			} else if node.table_idx < 0 && c.grp.outer_table_count == 0 && (c.sub == nil || !c.sub.has_from || c.sub.outer_table_count <= c.grp.table_count) {
 				matched := false
 				for ge in c.grp.group_by {
 					if ge != nil && ge.kind == .Path && !ge.is_outer && sql_steps_equal(ge.steps, ge.step_ci, node.steps, node.step_ci) {
@@ -578,18 +598,24 @@ desugar_using_join :: proc(a: ^Analyzer, prev_joins: []Join_Clause, j: ^Join_Cla
 	if len(j.using_cols) == 0 {
 		return
 	}
+	ekeys, kerr := make([]Equi_Key, len(j.using_cols), a.prog.allocator)
+	if kerr != nil {
+		a_fail(a, .Memory, j.offset, "out of memory")
+		return
+	}
 	cur: ^Expr
-	for col in j.using_cols {
+	for col, ci in j.using_cols {
+		quoted := ci < len(j.using_quoted) && j.using_quoted[ci]
 		lparts, lerr := make([]Path_Part, 1, a.prog.allocator)
 		rparts, rerr := make([]Path_Part, 1, a.prog.allocator)
 		if lerr != nil || rerr != nil {
 			a_fail(a, .Memory, j.offset, "out of memory")
 			return
 		}
-		lparts[0] = {kind = .Name, name = col}
-		rparts[0] = {kind = .Name, name = col}
-		lsteps, lserr := parts_to_steps(lparts, a.prog.allocator)
-		rsteps, rserr := parts_to_steps(rparts, a.prog.allocator)
+		lparts[0] = {kind = .Name, name = col, quoted = quoted}
+		rparts[0] = {kind = .Name, name = col, quoted = quoted}
+		lsteps, lci, lserr := parts_to_steps_ci(lparts, a.prog.allocator)
+		rsteps, rci, rserr := parts_to_steps_ci(rparts, a.prog.allocator)
 		if lserr != nil || rserr != nil {
 			a_fail(a, .Memory, j.offset, "out of memory")
 			return
@@ -611,9 +637,10 @@ desugar_using_join :: proc(a: ^Analyzer, prev_joins: []Join_Clause, j: ^Join_Cla
 				}
 			}
 		}
-		le^ = {kind = .Path, offset = j.offset, parts = lparts, table_idx = left_ti, using_mask = left_umask, steps = lsteps, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
-		re^ = {kind = .Path, offset = j.offset, parts = rparts, table_idx = right_idx, steps = rsteps, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
+		le^ = {kind = .Path, offset = j.offset, parts = lparts, table_idx = left_ti, using_mask = left_umask, steps = lsteps, step_ci = lci, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
+		re^ = {kind = .Path, offset = j.offset, parts = rparts, table_idx = right_idx, steps = rsteps, step_ci = rci, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
 		eq^ = {kind = .Binary, offset = j.offset, binary_op = .Eq, a = le, b = re, table_idx = -1, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
+		ekeys[ci] = {left_expr = le, right_expr = re}
 		if cur == nil {
 			cur = eq
 		} else {
@@ -627,24 +654,6 @@ desugar_using_join :: proc(a: ^Analyzer, prev_joins: []Join_Clause, j: ^Join_Cla
 		}
 	}
 	j.on = cur
-	// Also populate `equi_keys` directly so USING joins always use O(1) Hash_Index.
-	ekeys, kerr := make([]Equi_Key, len(j.using_cols), a.prog.allocator)
-	if kerr != nil {
-		a_fail(a, .Memory, j.offset, "out of memory")
-		return
-	}
-	terms, terr := make([dynamic]^Expr, 0, len(j.using_cols), a.prog.allocator)
-	if terr != nil {
-		a_fail(a, .Memory, j.offset, "out of memory")
-		return
-	}
-	if ferr := flatten_and(j.on, &terms, 0, a.max_depth); ferr != nil {
-		a_fail(a, .Memory, j.offset, "out of memory")
-		return
-	}
-	for t, i in terms {
-		ekeys[i] = {left_expr = t.a, right_expr = t.b}
-	}
 	j.equi_keys = ekeys
 	j.residual = nil
 }

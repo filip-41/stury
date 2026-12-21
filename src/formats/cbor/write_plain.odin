@@ -11,9 +11,18 @@ import "stury:lib/ops/write"
 // non-held documents without kept tags.
 
 @(private)
-PREORDER_SLOP :: 512
-
-#assert(PREORDER_SLOP <= write.ROOM_MAX)
+ensure_preorder_room :: #force_inline proc(out: ^write.Out, buf0, p0, limit0: [^]u8) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	if intrinsics.expect(uintptr(p0) > uintptr(limit0), false) {
+		out.cursor = int(intrinsics.ptr_sub(p0, buf0))
+		q := write.room(out, write.FAST_WRITE_SLOP)
+		if intrinsics.expect(q == nil || out.err != nil, false) {
+			return buf0, p0, limit0, false
+		}
+		nb := out.buf
+		return nb, q, nb[max(out.size - write.FAST_WRITE_SLOP, 0):], true
+	}
+	return buf0, p0, limit0, true
+}
 
 // Length of the shortest CBOR head for argument `n`.
 @(private = "file")
@@ -79,6 +88,17 @@ cbor_int_head :: #force_inline proc "contextless" (sp: [^]u8, n: u32) -> (major:
 	}
 }
 
+@(private)
+resync_preorder_room :: #force_inline proc(out: ^write.Out, buf0, p0, limit0: [^]u8) -> (buf, p, limit: [^]u8, err: write.Error) #no_bounds_check {
+	if out.err != nil {
+		return buf0, p0, limit0, out.err
+	}
+	buf = out.buf
+	p = buf[out.cursor:]
+	limit = buf[max(out.size - write.FAST_WRITE_SLOP, 0):]
+	return
+}
+
 // Writes one scalar node `n` at `j` into register-cached `(buf, p, limit)`. Requires `uintptr(p) <= uintptr(limit)`.
 @(private)
 write_plain_scalar :: #force_inline proc(
@@ -90,7 +110,7 @@ write_plain_scalar :: #force_inline proc(
 	#partial switch n.kind {
 	case .String, .Plain, .Bytes:
 		clean := n.spelling & (tape.SPELLING_DECODE | STR_INDEF | tape.SPELLING_LAX) == 0 when IS_CBOR else n.spelling & tape.SPELLING_DECODE == 0
-		if intrinsics.expect(clean && int(n.n) <= PREORDER_SLOP - 9, true) {
+		if intrinsics.expect(clean && n.n <= write.FAST_WRITE_SLOP - 9, true) {
 			when IS_CBOR {
 				head := int(head_of_spelling(n.spelling))
 				if intrinsics.expect(head > 0 && (!STRICT || head == 1 || head == head_length(n.n)) && n.lo >= u64(head), true) {
@@ -127,7 +147,7 @@ write_plain_scalar :: #force_inline proc(
 		}
 		buf = out.buf
 		p = buf[out.cursor:]
-		limit = buf[max(out.size - PREORDER_SLOP, 0):]
+		limit = buf[max(out.size - write.FAST_WRITE_SLOP, 0):]
 	case .Number:
 		when IS_CBOR {
 			nk := n.spelling & tape.NUMBER_KIND
@@ -157,12 +177,7 @@ write_plain_scalar :: #force_inline proc(
 			} else {
 				put_cbor_folded(out, span, nk)
 			}
-			if out.err != nil {
-				return buf, p, limit, out.err
-			}
-			buf = out.buf
-			p = buf[out.cursor:]
-			limit = buf[max(out.size - PREORDER_SLOP, 0):]
+			return resync_preorder_room(out, buf, p, limit)
 		} else {
 			num := doc.format.number(doc.src, n)
 			switch num.kind {
@@ -174,30 +189,22 @@ write_plain_scalar :: #force_inline proc(
 				if intrinsics.expect(n.n < 19, true) {
 					return buf, p[cbor_put_f64(p, transmute(f64)num.bits):], limit, nil
 				}
-				out.cursor = int(intrinsics.ptr_sub(p, buf))
-				if cerr := preorder_put_wide_number(out, doc, j, num, scratch); cerr != nil {
-					return buf, p, limit, cerr
-				}
-				if out.err != nil {
-					return buf, p, limit, out.err
-				}
-				buf = out.buf
-				p = buf[out.cursor:]
-				limit = buf[max(out.size - PREORDER_SLOP, 0):]
+				fallthrough
 			case .Wide:
 				out.cursor = int(intrinsics.ptr_sub(p, buf))
 				if cerr := preorder_put_wide_number(out, doc, j, num, scratch); cerr != nil {
 					return buf, p, limit, cerr
 				}
-				if out.err != nil {
-					return buf, p, limit, out.err
-				}
-				buf = out.buf
-				p = buf[out.cursor:]
-				limit = buf[max(out.size - PREORDER_SLOP, 0):]
+				return resync_preorder_room(out, buf, p, limit)
 			}
 		}
 	case .Null:
+		when IS_CBOR {
+			if intrinsics.expect(n.spelling != 0, false) {
+				p = p[cbor_put_head(p, 7, u64((n.spelling >> 1) - 1)):]
+				break
+			}
+		}
 		p[0] = 0xF6
 		p = p[1:]
 	case .False:
@@ -230,18 +237,18 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 
 	buf := out.buf
 	p := buf[out.cursor:]
-	limit := buf[max(out.size - PREORDER_SLOP, 0):]
+	limit := buf[max(out.size - write.FAST_WRITE_SLOP, 0):]
 
 	for j := root; j < end; j += 1 {
 		if intrinsics.expect(uintptr(p) > uintptr(limit), false) {
 			out.cursor = int(intrinsics.ptr_sub(p, buf))
-			q := write.room(out, PREORDER_SLOP)
+			q := write.room(out, write.FAST_WRITE_SLOP)
 			if intrinsics.expect(q == nil || out.err != nil, false) {
 				return dropped, out.err
 			}
 			buf = out.buf
 			p = q
-			limit = buf[max(out.size - PREORDER_SLOP, 0):]
+			limit = buf[max(out.size - write.FAST_WRITE_SLOP, 0):]
 		}
 		n := nodes[j]
 		#partial switch n.kind {
@@ -254,13 +261,10 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 				out.cursor = int(intrinsics.ptr_sub(p, buf))
 				return dropped, write.Refused{j, .Partial}
 			}
-			count := int(n.spelling & tape.MAX_CHILDREN)
-			if intrinsics.expect(count == int(tape.MAX_CHILDREN), false) {
-				count = tape.child_count(doc, j, n)
-				if count < 0 {
-					out.cursor = int(intrinsics.ptr_sub(p, buf))
-					return dropped, write.Refused{j, .Partial}
-				}
+			count := tape.child_count(doc, j, n)
+			if intrinsics.expect(count < 0, false) {
+				out.cursor = int(intrinsics.ptr_sub(p, buf))
+				return dropped, write.Refused{j, .Partial}
 			}
 			p = p[cbor_put_head(p, 5 if n.kind == .Object else 4, u64(count)):]
 		case .String, .Plain, .Bytes, .Number, .Null, .False, .True:
@@ -309,6 +313,7 @@ preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Docu
 	return nil
 }
 
+// Handles both `.Wide` and `.Float` numbers with `n.n >= 19` (possible wide decimal integers).
 @(private = "file", cold)
 preorder_put_wide_number :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, num: spell.Number, scratch: ^[dynamic]u8) -> write.Error {
 	buf: [write.NUMBER_ROOM]u8 = ---

@@ -53,7 +53,6 @@ Fast_Frame :: struct {
 	prev_mode:    Fast_Mode,
 	is_marker:    bool,
 	seen_elem:    bool,
-	prev_elem:    bool,
 	text_seen:    bool,
 	next_line:    bool,
 	ws_seen:      bool,
@@ -117,18 +116,39 @@ fast_is_html_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 	return c == ' ' || c == '\n' || c == '\t' || c == '\f'
 }
 
-// Validates a non-ASCII UTF-8 sequence starting at `p`, rejecting ill-formed UTF-8 and C1 controls (`U+0080..U+009F`).
+// Validates a non-ASCII UTF-8 sequence starting at `p[pos^:]`, rejecting ill-formed UTF-8, C1 controls, and noncharacters.
 @(private = "file")
-fast_utf8_step :: #force_inline proc "contextless" (p, end: [^]u8) -> (next: [^]u8, ok: bool) #no_bounds_check {
-	q, step := kernel.utf8_step(p, end)
-	if step != .Ok { return p, false }
-	// Reject C1 controls (`U+0080..U+009F`, UTF-8 `C2 80..9F`) and noncharacters (`EF BF BE/BF`, `EF B7 90..AF`).
-	if p[0] == 0xC2 && p[1] <= 0x9F { return p, false }
-	if p[0] == 0xEF {
-		if p[1] == 0xBF && p[2] >= 0xBE { return p, false }
-		if p[1] == 0xB7 && p[2] >= 0x90 && p[2] <= 0xAF { return p, false }
+fast_advance_utf8 :: #force_inline proc "contextless" (p, end: [^]u8, pos: ^int) -> bool #no_bounds_check {
+	s := p[pos^:]
+	q, step := kernel.utf8_step(s, end)
+	if step != .Ok { return false }
+	if s[0] == 0xC2 && s[1] <= 0x9F { return false }
+	if s[0] == 0xEF {
+		if s[1] == 0xBF && s[2] >= 0xBE { return false }
+		if s[1] == 0xB7 && s[2] >= 0x90 && s[2] <= 0xAF { return false }
 	}
-	return q, true
+	pos^ = int(intrinsics.ptr_sub(q, p))
+	return true
+}
+
+@(private = "file")
+fast_mark_parent_elem :: #force_inline proc "contextless" (stack: []Fast_Frame, stack_n: int) {
+	if stack_n > 0 {
+		pf := &stack[stack_n - 1]
+		pf.seen_elem, pf.text_seen, pf.next_line, pf.ws_seen = true, false, false, false
+	}
+}
+
+@(private = "file")
+fast_consume_node_facts :: #force_inline proc "contextless" (
+	orig_facts: [^]tape.Fact, f_cur: ^int, f_end: int, val_idx: tape.Node_Index, has_close: bool,
+) -> (lo, hi: int, ok: bool) #no_bounds_check {
+	lo = f_cur^
+	if intrinsics.expect(f_cur^ < f_end && orig_facts[f_cur^].node == val_idx, false) {
+		if !has_close { return 0, 0, false }
+		for f_cur^ < f_end && orig_facts[f_cur^].node == val_idx { f_cur^ += 1 }
+	}
+	return lo, f_cur^, true
 }
 
 @(private = "file")
@@ -219,16 +239,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 	}
 
 	fa := orig_doc.facts
-	f_cur, f_end := len(fa), len(fa)
-	if len(fa) > 0 {
-		end_a := orig_root + count
-		if orig_root == 0 && int(count) == len(orig_doc.nodes) {
-			f_cur, f_end = 0, len(fa)
-		} else if fa[0].node < end_a && fa[len(fa) - 1].node >= orig_root {
-			f_cur = tape.facts_from(fa, orig_root)
-			f_end = tape.facts_from(fa, end_a)
-		}
-	}
+	f_cur, f_end := facts_range(orig_doc, orig_root, count)
 
 	orig_nodes := raw_data(orig_doc.nodes)
 	orig_src := raw_data(orig_doc.src)
@@ -313,11 +324,9 @@ fast_verify_html_tree :: #force_no_inline proc(
 					}
 					pos += 1
 				} else {
-					q, uok := fast_utf8_step(p[pos:], end_p)
-					if !uok { return false }
+					if !fast_advance_utf8(p, end_p, &pos) { return false }
 					has_non_ws = true
 					has_literal_char = true
-					pos = int(intrinsics.ptr_sub(q, p))
 				}
 			}
 
@@ -410,14 +419,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 			mode = prev_mode
 			pending_cur, pending_end = top.fact_cur, top.fact_end
 			stack_n -= 1
-			if stack_n > 0 {
-				pf := &stack[stack_n - 1]
-				pf.seen_elem = true
-				pf.prev_elem = true
-				pf.text_seen = false
-				pf.next_line = false
-				pf.ws_seen = false
-			}
+			fast_mark_parent_elem(stack[:], stack_n)
 			continue
 		}
 
@@ -440,9 +442,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 				} else if ch == 0x7F {
 					return false
 				} else if ch >= 0x80 {
-					q, uok := fast_utf8_step(p[pos:], end_p)
-					if !uok { return false }
-					pos = int(intrinsics.ptr_sub(q, p))
+					if !fast_advance_utf8(p, end_p, &pos) { return false }
 					continue
 				}
 				pos += 1
@@ -454,7 +454,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 			c_n := u32(pos - c_lo)
 
 			pf := &stack[stack_n - 1]
-			if pf.prev_elem && !pf.text_seen && !pf.next_line {
+			if pf.seen_elem && !pf.text_seen && !pf.next_line {
 				if pending_cur >= pending_end { return false }
 				fx := orig_facts[pending_cur]
 				if fx.kind != .Comment_Inline || fx.n != c_n || !bytes_eq_fast(orig_src[fx.lo:], p[c_lo:], c_n) {
@@ -730,9 +730,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 						} else if ch == 0x7F {
 							return false
 						} else if ch >= 0x80 {
-							qu, uok := fast_utf8_step(p[pos:], end_p)
-							if !uok { return false }
-							pos = int(intrinsics.ptr_sub(qu, p))
+							if !fast_advance_utf8(p, end_p, &pos) { return false }
 							continue
 						}
 						pos += 1
@@ -750,9 +748,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 							return false
 						}
 						if ch >= 0x80 {
-							qu, uok := fast_utf8_step(p[pos:], end_p)
-							if !uok { return false }
-							pos = int(intrinsics.ptr_sub(qu, p))
+							if !fast_advance_utf8(p, end_p, &pos) { return false }
 							continue
 						}
 						pos += 1
@@ -803,21 +799,11 @@ fast_verify_html_tree :: #force_no_inline proc(
 		// 4a. Void element (`<meta>`, `<link>`, `<br>`, `<img>`, `<input>`, ...).
 		if is_void {
 			if na.kind != .Null { return false }
-			pending_cur = f_cur
-			if intrinsics.expect(f_cur < f_end && orig_facts[f_cur].node == val_idx, false) {
-				if !has_close { return false }
-				for f_cur < f_end && orig_facts[f_cur].node == val_idx { f_cur += 1 }
-			}
-			pending_end = f_cur
+			fok: bool
+			pending_cur, pending_end, fok = fast_consume_node_facts(orig_facts, &f_cur, f_end, val_idx, has_close)
+			if !fok { return false }
 			cursor += 1
-			if stack_n > 0 {
-				pf := &stack[stack_n - 1]
-				pf.seen_elem = true
-				pf.prev_elem = true
-				pf.text_seen = false
-				pf.next_line = false
-				pf.ws_seen = false
-			}
+			fast_mark_parent_elem(stack[:], stack_n)
 			continue
 		}
 
@@ -835,21 +821,11 @@ fast_verify_html_tree :: #force_no_inline proc(
 					body_was_obj = false
 				}
 			}
-			pending_cur = f_cur
-			if intrinsics.expect(f_cur < f_end && orig_facts[f_cur].node == val_idx, false) {
-				if !has_close { return false }
-				for f_cur < f_end && orig_facts[f_cur].node == val_idx { f_cur += 1 }
-			}
-			pending_end = f_cur
+			fok: bool
+			pending_cur, pending_end, fok = fast_consume_node_facts(orig_facts, &f_cur, f_end, val_idx, has_close)
+			if !fok { return false }
 			cursor += 1
-			if stack_n > 0 {
-				pf := &stack[stack_n - 1]
-				pf.seen_elem = true
-				pf.prev_elem = true
-				pf.text_seen = false
-				pf.next_line = false
-				pf.ws_seen = false
-			}
+			fast_mark_parent_elem(stack[:], stack_n)
 			continue
 		}
 
@@ -888,9 +864,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 						}
 						pos += 1
 					} else {
-						q, uok := fast_utf8_step(p[pos:], end_p)
-						if !uok { return false }
-						pos = int(intrinsics.ptr_sub(q, p))
+						if !fast_advance_utf8(p, end_p, &pos) { return false }
 					}
 				}
 			case .Rawtext, .Script:
@@ -915,9 +889,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 						}
 						pos += 1
 					} else {
-						q, uok := fast_utf8_step(p[pos:], end_p)
-						if !uok { return false }
-						pos = int(intrinsics.ptr_sub(q, p))
+						if !fast_advance_utf8(p, end_p, &pos) { return false }
 					}
 				}
 			}
@@ -936,32 +908,20 @@ fast_verify_html_tree :: #force_no_inline proc(
 				mode = .After_Body
 				body_was_obj = false
 			}
-			pending_cur = f_cur
-			if intrinsics.expect(f_cur < f_end && orig_facts[f_cur].node == val_idx, false) {
-				if !has_close { return false }
-				for f_cur < f_end && orig_facts[f_cur].node == val_idx { f_cur += 1 }
-			}
-			pending_end = f_cur
+			fok: bool
+			pending_cur, pending_end, fok = fast_consume_node_facts(orig_facts, &f_cur, f_end, val_idx, has_close)
+			if !fok { return false }
 			cursor += 1
-			if stack_n > 0 {
-				pf := &stack[stack_n - 1]
-				pf.seen_elem = true
-				pf.prev_elem = true
-				pf.text_seen = false
-				pf.next_line = false
-				pf.ws_seen = false
-			}
+			fast_mark_parent_elem(stack[:], stack_n)
 			continue
 		}
 
 		// 4d. Container `.Object` element.
 		if na.kind != .Object || content_kind != .Normal || stack_n >= FAST_STACK_MAX { return false }
 
-		f_lo := f_cur
-		if intrinsics.expect(f_cur < f_end && orig_facts[f_cur].node == val_idx, false) {
-			if !has_close { return false }
-			for f_cur < f_end && orig_facts[f_cur].node == val_idx { f_cur += 1 }
-		}
+		f_lo, f_hi, fok := fast_consume_node_facts(orig_facts, &f_cur, f_end, val_idx, has_close)
+		if !fok { return false }
+		_ = f_hi
 		saved_active := active_fmt
 		if is_marker { active_fmt = {} }
 		if is_formatting { active_fmt += {tag} }

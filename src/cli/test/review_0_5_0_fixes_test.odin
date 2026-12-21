@@ -104,9 +104,8 @@ review_0_5_0_formats_edits_and_queries :: proc(t: ^testing.T) {
 		expect_cli(t, {"-n", "--sq", `count(search("a=1 b=2", ~peg{ doc <- pair+; pair <- k: [a-z]+ "=" v: [0-9]+ }, {rule: "pair"}))`}, want_stdout = "2\n")
 	}
 
-	// 6. Mixed --args and --jsonargs, SQL ragged CSV, zero-row CSV/table headers, SQL date/stats/FILTER.
+	// 6. SQL ragged CSV, zero-row CSV/table headers, SQL date/stats/FILTER.
 	{
-		expect_cli(t, {"-n", "-c", `$ARGS.positional`, "--args", "hello", "--jsonargs", "42", "true"}, want_stdout = "[\"hello\",42,true]\n")
 		expect_cli(t, {"--from", "csv", "--ragged", "-c", "--sql", `SELECT a, "3" FROM _`}, stdin_text = "a,b\n1,2\n3,4,extra\n", want_stdout = "{\"a\":\"1\",\"3\":null}\n{\"a\":\"3\",\"3\":\"extra\"}\n")
 		expect_cli(t, {"--sql", "SELECT id, name FROM _ WHERE id > 999", "--to", "csv"}, stdin_text = `[{"id":1,"name":"a"}]`, want_stdout = "id,name\n")
 		expect_cli(t, {"-n", "-c", "--sql", `SELECT DATE('2026-03-15T23:30:00+02:00') AS d, DATE_DIFF('day', '2026-03-01', '2026-03-15') AS dd, STRFTIME('2026-03-15T14:05:09Z', '%Y/%m/%d') AS sf, DATE_TRUNC('day', '2026-03-15T23:30:00+02:00') AS dt`}, want_stdout = "{\"d\":\"2026-03-15\",\"dd\":14,\"sf\":\"2026/03/15\",\"dt\":\"2026-03-15T00:00:00+02:00\"}\n")

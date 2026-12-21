@@ -11,31 +11,27 @@ import "stury:lib/core/tape"
 @(private)
 opened :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, a: hook.Action, start, at, d, top: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, done: bool) {
 	when .Skips in C {
-		#partial switch a {
-		case .Skip:
+		mark_skip :: #force_inline proc "contextless" (w: ^Walk(S, H, LAX, C), end: bool) {
 			when .Windows in C {
 				if s := w.piece[0]; s != nil {
-					s.skip_open, s.skip_end = true, true
+					s.skip_open = true
+					if end { s.skip_end = true }
 				}
 			}
+		}
+		#partial switch a {
+		case .Skip:
+			mark_skip(w, true)
 			r = pass_over(w, start, d)
 		case .Rest:
 			#assert(size_of(Walk(S, H, LAX, C)) == size_of(Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS | C & WINDOWS)))
 			binary.step_again(w)
-			when .Windows in C {
-				if s := w.piece[0]; s != nil {
-					s.skip_open = true
-				}
-			}
+			mark_skip(w, false)
 			none: hook.Regs
 			return run((^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS | C & WINDOWS))(w), start, d, top, &none, hook.no_hook), true
 		case .Keep, .Keep_Stubs:
 			when .Keeps in C {
-				when .Windows in C {
-					if s := w.piece[0]; s != nil {
-						s.skip_open, s.skip_end = true, true
-					}
-				}
+				mark_skip(w, true)
 				r = keep_over(w, start, d, hs, false) if a == .Keep else keep_over(w, start, d, hs, true)
 			} else {
 				return hook.walk_result(at, hook.WALK_STOPPED), true

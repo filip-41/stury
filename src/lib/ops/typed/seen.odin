@@ -2,7 +2,6 @@ package typed
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -85,30 +84,9 @@ member_index :: proc "contextless" (h: ^Reader, owner: ^Record, m: ^Meta, t: tap
 	}
 	members := ([^]Record)(owner.first)
 	if plain && m.count <= SCAN_MEMBERS {
-		when ODIN_ENDIAN != .Little {
-			#panic("member_index assumes little-endian Token layout")
-		}
-		t_word := (transmute([2]u64)t)[1] & hook.KEY_MASK
-		if t.n <= 8 {
-			if t.lo + 8 <= h.len {
-				w := kernel.load8(h.base[t.lo:])
-				for i in 0 ..< int(m.count) {
-					r := &members[i]
-					if r.word == t_word && (w ~ r.head) & r.tail == 0 {
-						return i
-					}
-				}
-			}
-		} else {
-			p := h.base[t.lo:]
-			n := u64(t.n)
-			head := kernel.load8(p)
-			tail := kernel.load8(p[n - 8:])
-			for i in 0 ..< int(m.count) {
-				r := &members[i]
-				if r.word == t_word && head == r.head && tail == r.tail && (n <= 16 || key_rest(h, r, p, n)) {
-					return i
-				}
+		for i in 0 ..< int(m.count) {
+			if hook.expected_hit(h, &members[i], t, h.base, h.len, key_rest) {
+				return i
 			}
 		}
 		if .Unspelled not_in m.flags && (t.n > 8 || t.lo + 8 <= h.len) {

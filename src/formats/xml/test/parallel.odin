@@ -420,5 +420,9 @@ parts_validate_declared_encodings :: proc(t: ^testing.T) {
 	transcoded := make_doc(`<?xml version="1.0" encoding="ISO-8859-1"?><root>`, `<tail>café</tail>`)
 	topts := xml.Options{format = tape.Xml_Options{transcoded = true}}
 	testing.expect_value(t, expect_validate_agrees(t, transcoded, topts, &r, "iso8859-1-utf8"), nil)
+	// G083-F01: parallel part starting at seam depth >= 16 must agree with serial build.
+	deep := strings.concatenate({strings.repeat("<d>", 20, context.temp_allocator), strings.repeat("<x>1</x>", 4000, context.temp_allocator), strings.repeat("</d>", 20, context.temp_allocator)}, context.temp_allocator)
+	ok_d, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), transmute([]u8)deep, {}, &r, "seam-depth-20")
+	testing.expect(t, ok_d)
 	free_all(context.temp_allocator)
 }

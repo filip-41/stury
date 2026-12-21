@@ -1,55 +1,30 @@
 package query
 
-import "core:net"
 import "core:strings"
+import "stury:lib/base/spell"
 
-// IP address texts: IPv4 in dotted decimal and IPv6 by RFC 4291 section 2.2, with no zone and no brackets, read and
-// written by `core:net`. Every `v` below is a string, which the caller checked.
+// IP address texts: IPv4 in dotted decimal and IPv6 by RFC 4291 section 2.2, with no zone and no brackets.
+// Every `v` below is a string, which the caller checked.
 
-// Whether `s` may go to `core:net` as an address with nothing but its digits: that package reads `a.b.c.d:port` and
-// `[a]:port` as an address with a port, an IPv4 address of fewer than four parts, and one with an empty part at its
-// end. A leading zero in a part it refuses itself.
 @(private = "file")
-bare_address :: proc(s: string) -> bool {
-	colons := strings.count(s, ":")
-	if len(s) == 0 || colons == 1 || strings.contains_any(s, "[]%") {
-		return false
-	}
-	if s[len(s) - 1] == '.' || s[len(s) - 1] == ':' && !strings.has_suffix(s, "::") || s[0] == ':' && !strings.has_prefix(s, "::") {
-		return false
-	}
-	dotted := s[strings.last_index_byte(s, ':') + 1:]
-	if colons > 0 && !strings.contains_rune(dotted, '.') {
-		return true
-	}
-	return strings.count(dotted, ".") == 3 && !strings.has_prefix(dotted, ".") && !strings.has_suffix(dotted, ".") &&
-		!strings.contains(dotted, "..")
+Address :: union {
+	[4]u8,
+	[16]u8,
 }
 
 @(private = "file")
-parse_address :: proc(s: string) -> (a: net.Address, ok: bool) {
-	if !bare_address(s) {
-		return nil, false
+parse_address :: proc "contextless" (s: string) -> (a: Address, ok: bool) {
+	if ip4, ok4 := spell.parse_ip4(s); ok4 {
+		return ip4, true
 	}
-	// `core:net` takes at most six colons before a dotted tail, which a leading `::` and five groups pass. That `::`
-	// stands for one zero group there, so the address reads the same with it written `0:`. Reject `:::` and a second
-	// `::`, which stripping one leading `:` would otherwise turn into a valid address.
-	if strings.has_prefix(s, "::") && len(s) > 2 && s[2] != ':' && !strings.contains(s[2:], "::") && strings.count(s, ":") == 7 && strings.contains_rune(s, '.') {
-		buf: [64]u8
-		if len(s) >= len(buf) {
-			return nil, false
-		}
-		buf[0] = '0'
-		n := copy(buf[1:], s[1:])
-		a = net.parse_address(string(buf[:n + 1]))
-		return a, a != nil
+	if ip6, ok6 := spell.parse_ip6(s); ok6 {
+		return ip6, true
 	}
-	a = net.parse_address(s)
-	return a, a != nil
+	return nil, false
 }
 
 @(private = "file", require_results)
-address_of :: proc(h: ^Heap, v: Value) -> (a: net.Address, status: Status) {
+address_of :: proc(h: ^Heap, v: Value) -> (a: Address, status: Status) {
 	ok: bool
 	if a, ok = parse_address(text_of(v)); !ok {
 		return nil, fail(h, .Parse, .Address, v, detail = "is not an IP address")
@@ -76,11 +51,20 @@ ip_class :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 }
 
 @(private = "file")
-class_of :: proc(a: net.Address) -> string {
+unmap_ip4 :: proc "contextless" (b: [16]u8) -> (out: [4]u8, ok: bool) {
+	for i in 0 ..< 10 {
+		if b[i] != 0 { return {}, false }
+	}
+	if b[10] != 0xFF || b[11] != 0xFF { return {}, false }
+	return {b[12], b[13], b[14], b[15]}, true
+}
+
+@(private = "file")
+class_of :: proc(a: Address) -> string {
 	switch v in a {
-	case net.IP4_Address:
+	case [4]u8:
 		switch {
-		case v == net.IP4_Address{}:
+		case v == {}:
 			return "unspecified"
 		case v[0] == 127:
 			return "loopback"
@@ -91,11 +75,11 @@ class_of :: proc(a: net.Address) -> string {
 		case v[0] & 0xF0 == 224:
 			return "multicast"
 		}
-	case net.IP6_Address:
-		if mapped, ok := net.unmap_ip4(v); ok {
+	case [16]u8:
+		if mapped, ok := unmap_ip4(v); ok {
 			return class_of(mapped)
 		}
-		b := transmute([16]u8)v
+		b := v
 		zeros := true
 		for c in b[:15] {
 			zeros &&= c == 0
@@ -116,6 +100,32 @@ class_of :: proc(a: net.Address) -> string {
 	return "global"
 }
 
+@(private = "file")
+write_ip4 :: proc "contextless" (dst: []u8, pos: ^int, ip: [4]u8) {
+	for oct, i in ip {
+		if i > 0 { dst[pos^] = '.'; pos^ += 1 }
+		pos^ += spell.put_u64(&dst[pos^], u64(oct))
+	}
+}
+
+@(private = "file")
+write_hex_u16 :: proc "contextless" (dst: []u8, pos: ^int, val: u16) {
+	hex := "0123456789abcdef"
+	tmp: [4]u8
+	n := 0
+	x := val
+	for {
+		tmp[n] = hex[x & 0xF]
+		n += 1
+		x >>= 4
+		if x == 0 { break }
+	}
+	for i := n - 1; i >= 0; i -= 1 {
+		dst[pos^] = tmp[i]
+		pos^ += 1
+	}
+}
+
 // The canonical text of address `v`: dotted decimal, or RFC 5952 for IPv6, which is lowercase hex without leading
 // zeros, the longest run of two or more zero groups (the first of equals) written `::`, and an IPv4-mapped address
 // with its IPv4 part dotted (section 5).
@@ -124,8 +134,47 @@ ip_canonical :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	a := address_of(h, v) or_return
 	// The longest text is an IPv6 address of eight four-digit groups.
 	buf: [40]u8
-	b := strings.builder_from_bytes(buf[:])
-	return text_value(h, net.address_to_string_builder(a, &b))
+	n := 0
+	switch val in a {
+	case [4]u8:
+		write_ip4(buf[:], &n, val)
+	case [16]u8:
+		if mapped, ok := unmap_ip4(val); ok {
+			copy(buf[:], "::ffff:")
+			n = 7
+			write_ip4(buf[:], &n, mapped)
+		} else {
+			words: [8]u16
+			for i in 0 ..< 8 {
+				words[i] = (u16(val[i * 2]) << 8) | u16(val[i * 2 + 1])
+			}
+			best_start, best_len := -1, 0
+			for i := 0; i < 8; {
+				if words[i] != 0 { i += 1; continue }
+				j := i + 1
+				for j < 8 && words[j] == 0 { j += 1 }
+				if j - i >= 2 && j - i > best_len {
+					best_start, best_len = i, j - i
+				}
+				i = j
+			}
+			for i := 0; i < 8; {
+				if i == best_start {
+					buf[n] = ':'; buf[n + 1] = ':'
+					n += 2
+					i += best_len
+					continue
+				}
+				if i > 0 && !(best_start >= 0 && i == best_start + best_len) {
+					buf[n] = ':'
+					n += 1
+				}
+				write_hex_u16(buf[:], &n, words[i])
+				i += 1
+			}
+		}
+	}
+	return text_value(h, string(buf[:n]))
 }
 
 // Whether address `v` is in the network `cidr`, `address/length`. An address of the other family is not.
@@ -145,7 +194,7 @@ ip_in_cidr :: proc(h: ^Heap, v, cidr: Value) -> (res: bool, status: Status) {
 		return bad_cidr(h, cidr)
 	}
 	plen_str := text_string[slash + 1:]
-	if len(plen_str) > 3 || (len(plen_str) > 1 && plen_str[0] == '0') {
+	if len(plen_str) > 1 && plen_str[0] == '0' {
 		return bad_cidr(h, cidr)
 	}
 	plen, pok := decimal_below(plen_str, 1000)
@@ -153,19 +202,19 @@ ip_in_cidr :: proc(h: ^Heap, v, cidr: Value) -> (res: bool, status: Status) {
 		return bad_cidr(h, cidr)
 	}
 	switch n in net_addr {
-	case net.IP4_Address:
+	case [4]u8:
 		if plen > 32 {
 			return bad_cidr(h, cidr)
 		}
-		b, same := a.(net.IP4_Address)
+		b, same := a.([4]u8)
 		nb, bb := n, b
 		return same && bytes_match_prefix(nb[:], bb[:], int(plen)), .Ok
-	case net.IP6_Address:
+	case [16]u8:
 		if plen > 128 {
 			return bad_cidr(h, cidr)
 		}
-		b, same := a.(net.IP6_Address)
-		nb, bb := transmute([16]u8)n, transmute([16]u8)b
+		b, same := a.([16]u8)
+		nb, bb := n, b
 		return same && bytes_match_prefix(nb[:], bb[:], int(plen)), .Ok
 	}
 	return false, .Ok

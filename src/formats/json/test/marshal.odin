@@ -240,22 +240,7 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 	heap_alloc := context.allocator
 	context.allocator = context.temp_allocator
 
-	// Invalid UTF-8 refused across short (<16B), mid (16..4000B with clean prefix), long (>4096B), map keys, and struct keys.
-	bad_strings := [?]string{
-		"\xff",
-		"abc\x80def",
-		"0123456789abcdef\xff",
-		"0123456789abcdef0123456789abcdef\xc3\x28",
-		strings.concatenate({strings.repeat("a", 5000), "\xff"}),
-	}
-	for s in bad_strings {
-		val := s
-		for opts in ([?]json.Write_Options{{}, {ascii = true}}) {
-			_, err := json.marshal(&val, opts)
-			r, ok := err.(write.Refused)
-			testing.expectf(t, ok && r.why == .No_Spelling, "bad utf8 len=%d opts=%v: %v", len(s), opts, err)
-		}
-	}
+	// Invalid UTF-8 across map keys and string map values (short/mid/long swept in `marshal_sort_keys_fast_paths_and_edges`).
 	bad_flat_map: map[string]i64
 	bad_flat_map["ok_key_12345"] = 1
 	bad_flat_map["bad\xffkey"] = 2
@@ -309,15 +294,15 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 		tape.destroy(&doc)
 	}
 
-	// Float formatting matches `strconv.write_float(..., 'g', -1, 64, {})` + `.0` across fast-path boundaries.
-	floats := [?]f64{
-		0.0, -0.0, 0.001, -0.001, 0.0001, 0.00009, 0.1, 0.2, 0.29, 0.3, 1.0, -1.0,
-		190.476, 414.941, 456.867, 999999.999, 999999.9999, 1000000.0, -65.61361699999998,
-		1e-5, 1e20, math.F64_MAX, math.F64_MIN,
-	}
-	for fv in floats {
-		expect_float_parity(t, fv, 64, "float")
-	}
+	// C2: DEL (0x7f) in struct key is escaped as \u007f; C4: `non_finite` rejected.
+	Del_Key :: struct { k: i64 "json:\"a\x7fb\"" }
+	dk := Del_Key{k = 1}
+	dk_text, dk_ok := marshal_text(t, &dk)
+	testing.expect(t, dk_ok && strings.contains(dk_text, `"a\u007fb"`))
+	_, nfe := json.marshal(&dk, {non_finite = true})
+	testing.expect_value(t, nfe, write.Error(tape.Bad_Option{"options"}))
+
+	// Float formatting & non-finite refusals (full f64/f32 parity table in `marshal_sort_keys_fast_paths_and_edges`).
 	for bad_f in ([?]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
 		v := bad_f
 		_, err := json.marshal(&v)
@@ -356,24 +341,14 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 
 	// Failing allocator sweep: zero leaks and zero context.temp_allocator usage.
 	context.allocator = heap_alloc
-	Sweep_Data :: struct {
-		k:    ^Tricky_Strings,
-		opts: json.Write_Options,
-	}
-	sweep_marshal :: proc(data: rawptr, a: runtime.Allocator) {
-		d := (^Sweep_Data)(data)
-		context.allocator = a
-		out, err := json.marshal(d.k, d.opts, nil, a)
-		if err == nil {
-			delete(out, a)
-		} else {
-			_ = err.(runtime.Allocator_Error)
-		}
+	Ts_Sweep :: struct { k: ^Tricky_Strings, opts: json.Write_Options }
+	sweep_ts :: proc(data: rawptr, out_a: runtime.Allocator) -> ([]u8, write.Error) {
+		sd := (^Ts_Sweep)(data)
+		return json.marshal(sd.k, sd.opts, nil, out_a)
 	}
 	for opts in ([?]json.Write_Options{{}, {indent = 2}, {ascii = true}}) {
-		sd := Sweep_Data{&ts, opts}
-		s := testkit.sweep_failures(sweep_marshal, &sd)
-		testing.expectf(t, s.bad == 0 && s.refused >= 1, "marshal sweep %v: %v", opts, s)
+		sd := Ts_Sweep{&ts, opts}
+		testkit.marshal_expect_oom_sweep(t, "marshal", &sd, sweep_ts)
 	}
 	// Verify zero context.temp_allocator usage on marshal.
 	tf := testkit.Failing{backing = context.temp_allocator, fail_at = -1}
@@ -481,17 +456,25 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 			testing.expectf(t, sok && sr.why == .No_Spelling, "bad utf8 @%d opts=%v: %v", bad_off, opts, serr)
 		}
 	}
-	for lead_case in ([?]string{"0123456789abcde\xe3x", "0123456789abcde\xe3"}) {
+	for lead_case in ([?]string{
+		"0123456789abcde\xe3x",
+		"0123456789abcde\xe3",
+		"0123456789abcdef0123456789abcdef\xc3\x28",
+		strings.concatenate({strings.repeat("a", 5000), "\xff"}),
+	}) {
 		lc := lead_case
 		_, lerr := json.marshal(&lc)
 		lr, lok := lerr.(write.Refused)
 		testing.expectf(t, lok && lr.why == .No_Spelling, "truncated utf8 %q: %v", lc, lerr)
 	}
 
-	// `zmij` edge-case parity against `strconv.write_float` + `.0` for both f64 and f32.
+	// `zmij` + `strconv.write_float` + `.0` parity for both f64 and f32 across fast-path boundaries.
 	f64_edges := [?]f64{
-		5e-324, 2.2250738585072009e-308, 2.2250738585072014e-308, 1e-4, 9.999999999999999e-5,
-		0.5, 0.25, 1e-1, 1e5, 999999.0, 999999.5, 999999.9999999999, 1000000.0, 1e6, 1e23, 1.7976931348623157e308,
+		0.0, -0.0, 5e-324, 2.2250738585072009e-308, 2.2250738585072014e-308, 1e-5, 9.999999999999999e-5,
+		0.0001, 0.001, -0.001, 0.1, 0.2, 0.25, 0.29, 0.3, 0.5, 1.0, -1.0,
+		190.476, 414.941, 456.867, -65.61361699999998, 1e5,
+		999999.0, 999999.5, 999999.999, 999999.9999, 999999.9999999999, 1000000.0,
+		1e6, 1e20, 1e23, math.F64_MIN, 1.7976931348623157e308,
 	}
 	for fv in f64_edges {
 		expect_float_parity(t, fv, 64, "zmij f64")

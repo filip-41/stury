@@ -16,7 +16,6 @@ Text_Run :: struct {
 	last:     u64,
 	mode:     Text_Mode,
 	scratch:  [24]u8,
-	given:    bool, // with `.Digits`, the digits were given
 }
 
 @(private = "file")
@@ -28,14 +27,14 @@ Text_Mode :: enum u8 {
 }
 
 // The reader of the text of scalar token `t` of `src`, whose text `tape.text_decodes` says is not its bytes.
+// Expects integer `.Number` tokens (map keys), not floats or folded numbers.
 @(private)
 text_run :: proc "contextless" (src: []u8, t: tape.Token) -> (r: Text_Run) {
 	r.src = src
 	if t.kind == .Number {
 		r.mode = .Digits
 		digits := integer_text(src[t.lo:t.lo + u64(t.n)], r.scratch[:])
-		r.pos = u64(uintptr(raw_data(digits)) - uintptr(&r.scratch[0]))
-		r.end = r.pos + u64(len(digits))
+		r.pos, r.end = 0, u64(len(digits))
 		return
 	}
 	if t.spelling & STR_INDEF != 0 {
@@ -58,7 +57,16 @@ chunk_next :: proc "contextless" (r: ^Text_Run) -> bool {
 		if r.next >= r.last {
 			return false
 		}
-		arg, hl, _ := read_head(r.src, r.next, r.src[r.next] & 31)
+		b := r.src[r.next]
+		if b == 0xff {
+			r.next = r.last
+			return false
+		}
+		arg, hl, ok := read_head(r.src, r.next, b & 31)
+		if !ok || b & 31 > 27 || arg > r.last - r.next - hl {
+			r.next = r.last
+			return false
+		}
 		r.pos, r.end = r.next + hl, r.next + hl + arg
 		r.next = r.end
 	}
@@ -70,21 +78,28 @@ chunk_next :: proc "contextless" (r: ^Text_Run) -> bool {
 text_next :: proc "contextless" (r: ^Text_Run) -> ([]u8, bool) #no_bounds_check {
 	switch r.mode {
 	case .Digits:
-		if r.given {
+		if r.pos == r.end {
 			return nil, false
 		}
-		r.given = true
-		return r.scratch[r.pos:r.end], true
+		piece := r.scratch[r.pos:r.end]
+		r.pos = r.end
+		return piece, true
 	case .Base64:
+		if !chunk_next(r) {
+			return nil, false
+		}
+		if avail := r.end - r.pos; avail >= 3 {
+			take := (min(avail, 18) / 3) * 3
+			chunk := r.src[r.pos:][:take]
+			r.pos += take
+			return spell.base64_encode(r.scratch[:], chunk), true
+		}
 		group: [3]u8
 		k := 0
 		for k < 3 && chunk_next(r) {
 			group[k] = r.src[r.pos]
 			r.pos += 1
 			k += 1
-		}
-		if k == 0 {
-			return nil, false
 		}
 		return spell.base64_encode(r.scratch[:4], group[:k]), true
 	case .Bytes:
@@ -124,10 +139,8 @@ decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext)
 	case t.kind == .Bytes && t.role == .Key:
 		room, ok := spell.base64_room(int(t.n))
 		return room if ok else 0
-	case t.spelling & tape.SPELLING_LAX != 0:
-		return 0 if u64(t.n) > u64(max(int)) / 3 else 3 * int(t.n)
 	}
-	return 0 if u64(t.n) > u64(max(int)) else int(t.n)
+	return tape.room_lax(src, t, nil)
 }
 
 // Whether scalar `t` of `src` and scalar `o` of `other` read as the same text, whatever their kinds.
@@ -146,7 +159,7 @@ key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 
 @(private)
 string_run :: proc "contextless" (span: []u8) -> Text_Run {
 	if span[0] & 31 == 31 {
-		return {src = span, pos = 1, end = 1, next = 1, last = u64(len(span)) - 1}
+		return {src = span, pos = 1, end = 1, next = 1, last = u64(len(span))}
 	}
 	_, arg, hl := head_of(span)
 	return {src = span, pos = hl, end = hl + arg, next = hl + arg, last = hl + arg}

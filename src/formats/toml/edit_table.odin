@@ -8,21 +8,55 @@ import "stury:lib/ops/edit"
 // Structural table and dotted-key editing for TOML 1.0 and 1.1.
 
 @(private = "file")
+is_section_or_dotted :: proc "contextless" (vnode: tape.Node, st: tape.Style) -> bool {
+	return (vnode.kind == .Object || vnode.kind == .Array) && (st == .Block || st == .None || st == .Implicit || (vnode.kind == .Object && st == .Dotted))
+}
+
+@(private = "file")
+append_section_ranges :: proc(cx: ^Section_Cx, path: string, span_lo, span_hi: u64, ranges: ^[dynamic]Member_Range) -> edit.Error {
+	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+		if sec.head_lo >= span_hi {
+			break
+		}
+		if sec.body_hi <= span_hi && path_matches_or_child(sec.path, path) {
+			append(ranges, Member_Range{lo = sec.head_lo, hi = sec.body_hi, key_lo = sec.header_lo, is_section = true}) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+advance_toml_key_seg :: proc "contextless" (src: []u8, p0, n: u64, stop_at_eq: bool) -> (seg_lo, seg_hi, next: u64, ok: bool) {
+	p := edit.skip_hws(src, p0, n)
+	if p >= n || src[p] == '\n' || src[p] == '\r' || src[p] == '#' || (stop_at_eq && src[p] == '=') {
+		return 0, 0, p, false
+	}
+	seg_lo = p
+	if src[p] == '\'' || src[p] == '"' {
+		p = skip_toml_quoted(src, p, n)
+	} else {
+		for p < n && src[p] != '.' && src[p] != ' ' && src[p] != '\t' && src[p] != '\n' && src[p] != '\r' && (!stop_at_eq || src[p] != '=') {
+			p += 1
+		}
+	}
+	seg_hi = p
+	p = edit.skip_hws(src, p, n)
+	if p < n && src[p] == '.' {
+		p += 1
+	} else {
+		p = n
+	}
+	return seg_lo, seg_hi, p, seg_hi > seg_lo
+}
+
+@(private = "file")
 leaf_line_range :: proc(cx: ^Section_Cx, kn, vn: tape.Node_Index) -> (Member_Range, bool) {
 	klo, _, kok := edit.node_byte_span(cx.doc, kn)
 	_, vhi, vok := edit.node_byte_span(cx.doc, vn)
 	if !kok || !vok {
 		return {}, false
 	}
-	ls := edit.line_start(cx.src, klo)
-	#reverse for f in tape.facts_of(cx.doc, vn) {
-		if f.kind == .Comment {
-			fls := edit.line_start(cx.src, f.lo)
-			if fls < ls && edit.next_line(cx.src, f.lo + u64(f.n)) == ls {
-				ls = fls
-			}
-		}
-	}
+	ls := edit.leading_comment_line_lo(cx.doc, vn, edit.line_start(cx.src, klo), 0)
 	return {lo = ls, hi = edit.next_line(cx.src, vhi), key_lo = klo, is_section = false}, true
 }
 
@@ -50,7 +84,7 @@ collect_dotted_member_ranges :: proc(cx: ^Section_Cx, base_d: tape.Node_Index, b
 				}
 				vnode := cx.doc.nodes[vn]
 				st := tape.style(cx.doc, vn)
-				if (vnode.kind == .Object || vnode.kind == .Array) && (st == .Block || st == .None || st == .Implicit || (vnode.kind == .Object && st == .Dotted)) {
+				if is_section_or_dotted(vnode, st) {
 					tk, derr := edit.decode_node_text_tmp(cx.doc, kn, cx.allocator)
 					if derr != nil {
 						tape.destroy_children(&c)
@@ -67,18 +101,9 @@ collect_dotted_member_ranges :: proc(cx: ^Section_Cx, base_d: tape.Node_Index, b
 							tape.destroy_children(&c)
 							return aerr
 						}
-					} else {
-						for sec in cx.sections[sections_from_lo(cx, span_lo):] {
-							if sec.head_lo >= span_hi {
-								break
-							}
-							if sec.body_hi <= span_hi && path_matches_or_child(sec.path, cp) {
-								if _, aerr := append(ranges, Member_Range{lo = sec.head_lo, hi = sec.body_hi, key_lo = sec.header_lo, is_section = true}); aerr != nil {
-									tape.destroy_children(&c)
-									return aerr
-								}
-							}
-						}
+					} else if serr := append_section_ranges(cx, cp, span_lo, span_hi, ranges); serr != nil {
+						tape.destroy_children(&c)
+						return serr
 					}
 					continue
 				}
@@ -103,46 +128,29 @@ collect_dotted_member_ranges :: proc(cx: ^Section_Cx, base_d: tape.Node_Index, b
 toml_dotted_segment_span :: proc "contextless" (src: []u8, key_token_lo: u64, seg_idx: int) -> (lo, hi: u64, ok: bool) {
 	p, n := edit.line_start(src, key_token_lo), u64(len(src))
 	for s := 0; s <= seg_idx; s += 1 {
-		p = edit.skip_hws(src, p, n)
-		if p >= n || src[p] == '=' || src[p] == '\n' || src[p] == '\r' || src[p] == '#' {
+		slo, shi, next, sok := advance_toml_key_seg(src, p, n, true)
+		if !sok {
 			return 0, 0, false
-		}
-		seg_lo := p
-		if src[p] == '\'' || src[p] == '"' {
-			p = skip_toml_quoted(src, p, n)
-		} else {
-			for p < n && src[p] != '.' && src[p] != '=' && src[p] != ' ' && src[p] != '\t' && src[p] != '\n' && src[p] != '\r' {
-				p += 1
-			}
 		}
 		if s == seg_idx {
-			return seg_lo, p, p > seg_lo
+			return slo, shi, true
 		}
-		p = edit.skip_hws(src, p, n)
-		if p >= n || src[p] != '.' {
-			return 0, 0, false
-		}
-		p += 1
+		p = next
 	}
 	return 0, 0, false
 }
 
-@(private)
+@(private = "file")
 toml_dotted_depth :: proc "contextless" (dot_pref: string) -> int {
-	if len(dot_pref) == 0 {
-		return 0
-	}
-	count := 1
-	b := transmute([]u8)dot_pref
-	for i, n := u64(0), u64(len(b)); i < n; {
-		if b[i] == '"' || b[i] == '\'' {
-			i = skip_toml_quoted(b, i, n)
-		} else {
-			if b[i] == '.' {
-				count += 1
-			}
-			i += 1
+	b, n := transmute([]u8)dot_pref, u64(len(dot_pref))
+	count := 0
+	for p := u64(0); p < n; {
+		_, _, next, ok := advance_toml_key_seg(b, p, n, false)
+		if !ok {
+			break
 		}
+		count += 1
+		p = next
 	}
 	return count
 }
@@ -165,14 +173,7 @@ toml_member_ranges :: proc(
 	}
 	vnode, st := cx.doc.nodes[vn], tape.style(cx.doc, vn)
 	if (vnode.kind == .Object || vnode.kind == .Array) && (st == .Block || st == .None || st == .Implicit) {
-		for sec in cx.sections[sections_from_lo(cx, span_lo):] {
-			if sec.head_lo >= span_hi {
-				break
-			}
-			if sec.body_hi <= span_hi && path_matches_or_child(sec.path, full_path) {
-				append(&ranges, Member_Range{lo = sec.head_lo, hi = sec.body_hi, key_lo = sec.header_lo, is_section = true}) or_return
-			}
-		}
+		append_section_ranges(cx, full_path, span_lo, span_hi, &ranges) or_return
 		if len(ranges) > 0 {
 			return ranges, true, false, nil
 		}
@@ -293,7 +294,7 @@ collect_toml_table_members :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, d: 
 		}
 		vnode := cx.doc.nodes[vn]
 		st := tape.style(cx.doc, vn)
-		is_sec_or_dot := (vnode.kind == .Object || vnode.kind == .Array) && (st == .Block || st == .None || st == .Implicit || (vnode.kind == .Object && st == .Dotted))
+		is_sec_or_dot := is_section_or_dotted(vnode, st)
 		need_ranges := need_all_ranges || is_del || is_insert_target(d.inserted_members[:], idx) || (len(ren_to) > 0 && is_sec_or_dot)
 		fp := ""
 		ranges: [dynamic]Member_Range
@@ -428,29 +429,33 @@ emit_toml_table_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_F
 			_, found_sec := toml_table_insert_pos_ex(cx, fr.path_pref, fr.span_lo, fr.span_hi, allow_array = allow_arr_owner)
 			need_impl_hdr = !found_sec
 		}
-		push_deleted_section_splices(cx, del_secs[:], fr.span_lo, base_c, !need_impl_hdr) or_return
+		impl_pos := u64(0)
 		if need_impl_hdr {
-			impl_pos := toml_implicit_insert_pos(cx, fr.path_pref, fr.span_lo, fr.span_hi)
-			hb := make([dynamic]u8, 0, len(fr.out_path_pref) + 4, cx.allocator) or_return
-			append_toml_header(&hb, fr.out_path_pref, false, cx.eol) or_return
-			need_nl := impl_pos > 0 && impl_pos <= u64(len(cx.src)) && cx.src[impl_pos - 1] != '\n'
-			if need_nl {
-				for m in members {
-					if !m.deleted { continue }
-					for r in m.ranges {
-						if r.hi == impl_pos && (r.lo == 0 || cx.src[r.lo - 1] == '\n') {
-							need_nl = false
-						}
-					}
+			impl_pos = toml_implicit_insert_pos(cx, fr.path_pref, fr.span_lo, fr.span_hi)
+			for &sp in del_secs {
+				if sp[0] < impl_pos && impl_pos < sp[1] {
+					sp[1] = impl_pos
 				}
 			}
-			if need_nl {
-				append_toml_line_splice(cx, impl_pos, hb[:], base_c, end_insert = true) or_return
-			} else {
-				edit.push_splice(cx.splices, impl_pos, impl_pos, hb[:], base_c, full_rewalk = true, end_insert = true) or_return
-			}
+		}
+		push_deleted_section_splices(cx, del_secs[:], fr.span_lo, base_c, !need_impl_hdr) or_return
+		if need_impl_hdr {
+			hb := make([dynamic]u8, 0, len(fr.out_path_pref) + 4, cx.allocator) or_return
+			append_toml_header(&hb, fr.out_path_pref, false, cx.eol) or_return
+			append_toml_line_splice(cx, impl_pos, hb[:], base_c, end_insert = true) or_return
 		}
 		return nil
+	}
+	if len(fr.dot_pref) == 0 && len(fr.path_pref) > 0 {
+		_, found_sec := toml_table_insert_pos_ex(cx, fr.path_pref, fr.span_lo, fr.span_hi, allow_array = allow_arr_owner)
+		if !found_sec {
+			impl_pos := toml_implicit_insert_pos(cx, fr.path_pref, fr.span_lo, fr.span_hi)
+			for &sp in del_secs {
+				if sp[0] < impl_pos && impl_pos < sp[1] {
+					sp[1] = impl_pos
+				}
+			}
+		}
 	}
 	trim_tail := true
 	for ins in d.inserted_members {

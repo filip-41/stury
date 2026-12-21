@@ -1,5 +1,6 @@
 package engine_tests
 
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -28,9 +29,8 @@ tb :: #force_inline proc "contextless" (s: string) -> []u8 {
 merge_json_jsonc_and_strategies :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	alloc := mem.tracking_allocator(&track)
+	alloc := tracking_init(&track)
+	defer tracking_done(t, &track)
 
 	// Fast paths.
 	{
@@ -54,46 +54,37 @@ merge_json_jsonc_and_strategies :: proc(t: ^testing.T) {
 
 	// Clean JSONC merge preserving comments and adjacent additions.
 	{
-		base := tb("{\n  // keep me\n  \"a\": 1,\n  \"b\": 2\n}\n")
-		ours := tb("{\n  // keep me\n  \"a\": 10,\n  \"b\": 2,\n  \"c\": 3\n}\n")
-		theirs := tb("{\n  // keep me\n  \"a\": 1,\n  \"b\": 20,\n  \"d\": 4\n}\n")
-		mr := engine.merge_bytes(base, ours, theirs, json.Spec.Jsonc, {fallback_diff3 = true}, alloc)
+		mr := engine.merge_bytes(
+			tb("{\n  // keep me\n  \"a\": 1,\n  \"b\": 2\n}\n"),
+			tb("{\n  // keep me\n  \"a\": 10,\n  \"b\": 2,\n  \"c\": 3\n}\n"),
+			tb("{\n  // keep me\n  \"a\": 1,\n  \"b\": 20,\n  \"d\": 4\n}\n"),
+			json.Spec.Jsonc, {fallback_diff3 = true}, alloc,
+		)
 		defer engine.merge_result_destroy(&mr)
 		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
 		testing.expect_value(t, len(mr.conflicts), 0)
 		s := string(mr.bytes)
-		testing.expect(t, strings.contains(s, "// keep me"), s)
-		testing.expect(t, strings.contains(s, `"a": 10`), s)
-		testing.expect(t, strings.contains(s, `"b": 20`), s)
-		testing.expect(t, strings.contains(s, `"c": 3`), s)
-		testing.expect(t, strings.contains(s, `"d": 4`), s)
+		for want in ([?]string{"// keep me", `"a": 10`, `"b": 20`, `"c": 3`, `"d": 4`}) {
+			testing.expect(t, strings.contains(s, want), s)
+		}
 	}
 
 	// Pinpoint conflict marker on /b while /a merges cleanly.
 	{
-		base := tb("{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n")
-		ours := tb("{\n  \"a\": 1,\n  \"b\": 20,\n  \"c\": 3\n}\n")
-		theirs := tb("{\n  \"a\": 10,\n  \"b\": 200,\n  \"c\": 3\n}\n")
-		mr := engine.merge_bytes(base, ours, theirs, json.Spec.Json, {
-			diff3_markers  = true,
-			ours_label     = "HEAD",
-			base_label     = "BASE",
-			theirs_label   = "feat",
-			fallback_diff3 = true,
-		}, alloc)
+		mr := engine.merge_bytes(
+			tb("{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n"),
+			tb("{\n  \"a\": 1,\n  \"b\": 20,\n  \"c\": 3\n}\n"),
+			tb("{\n  \"a\": 10,\n  \"b\": 200,\n  \"c\": 3\n}\n"),
+			json.Spec.Json, {diff3_markers = true, ours_label = "HEAD", base_label = "BASE", theirs_label = "feat", fallback_diff3 = true}, alloc,
+		)
 		defer engine.merge_result_destroy(&mr)
 		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Conflict)
 		testing.expect_value(t, len(mr.conflicts), 1)
 		testing.expect_value(t, mr.conflicts[0].path, "/b")
 		s := string(mr.bytes)
-		testing.expect(t, strings.contains(s, `"a": 10`), s)
-		testing.expect(t, strings.contains(s, "<<<<<<< HEAD"), s)
-		testing.expect(t, strings.contains(s, "||||||| BASE"), s)
-		testing.expect(t, strings.contains(s, "======="), s)
-		testing.expect(t, strings.contains(s, ">>>>>>> feat"), s)
-		testing.expect(t, strings.contains(s, "20"), s)
-		testing.expect(t, strings.contains(s, "200"), s)
-		testing.expect(t, strings.contains(s, `"c": 3`), s)
+		for want in ([?]string{`"a": 10`, "<<<<<<< HEAD", "||||||| BASE", "=======", ">>>>>>> feat", "20", "200", `"c": 3`}) {
+			testing.expect(t, strings.contains(s, want), s)
+		}
 	}
 
 	// Strategy .Ours and .Theirs resolve conflicts silently.
@@ -112,16 +103,14 @@ merge_json_jsonc_and_strategies :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(mt.bytes), "3"))
 	}
 
-	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
 @(test)
 merge_yaml_toml_hcl_xml_ini_dotenv :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	alloc := mem.tracking_allocator(&track)
+	alloc := tracking_init(&track)
+	defer tracking_done(t, &track)
 
 	// YAML single-doc with comments.
 	{
@@ -240,16 +229,14 @@ merge_yaml_toml_hcl_xml_ini_dotenv :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(s, "PORT=9090"), s)
 	}
 
-	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
 @(test)
 merge_arrays_facts_schema_and_fallback :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	alloc := mem.tracking_allocator(&track)
+	alloc := tracking_init(&track)
+	defer tracking_done(t, &track)
 
 	// Keyed array merge: ours updates web, theirs adds worker & updates db -> clean!
 	{
@@ -443,16 +430,14 @@ merge_arrays_facts_schema_and_fallback :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(mj), `"a":10`) && strings.contains(string(mj), `"b":20`), string(mj))
 	}
 
-	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
 @(test)
 merge_review_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	alloc := mem.tracking_allocator(&track)
+	alloc := tracking_init(&track)
+	defer tracking_done(t, &track)
 
 	// 1. String value pinpoint conflict preserves quotes on ours, base, and theirs + escaped key.
 	{
@@ -584,27 +569,10 @@ merge_review_regressions :: proc(t: ^testing.T) {
 		strings.write_string(&o_sb, "{\n")
 		strings.write_string(&t_sb, "{\n")
 		for i in 0 ..< 300 {
-			comma := "," if i < 299 else ""
-			strings.write_string(&b_sb, "  \"k")
-			strings.write_int(&b_sb, i)
-			strings.write_string(&b_sb, "\": ")
-			strings.write_int(&b_sb, i)
-			strings.write_string(&b_sb, comma)
-			strings.write_byte(&b_sb, '\n')
-
-			strings.write_string(&o_sb, "  \"k")
-			strings.write_int(&o_sb, i)
-			strings.write_string(&o_sb, "\": ")
-			strings.write_int(&o_sb, i + 1000 if i == 10 else i)
-			strings.write_string(&o_sb, comma)
-			strings.write_byte(&o_sb, '\n')
-
-			strings.write_string(&t_sb, "  \"k")
-			strings.write_int(&t_sb, i)
-			strings.write_string(&t_sb, "\": ")
-			strings.write_int(&t_sb, i + 2000 if i == 250 else i)
-			strings.write_string(&t_sb, comma)
-			strings.write_byte(&t_sb, '\n')
+			c := "," if i < 299 else ""
+			fmt.sbprintf(&b_sb, "  \"k%d\": %d%s\n", i, i, c)
+			fmt.sbprintf(&o_sb, "  \"k%d\": %d%s\n", i, i + 1000 if i == 10 else i, c)
+			fmt.sbprintf(&t_sb, "  \"k%d\": %d%s\n", i, i + 2000 if i == 250 else i, c)
 		}
 		strings.write_string(&b_sb, "}\n")
 		strings.write_string(&o_sb, "}\n")
@@ -647,5 +615,27 @@ merge_review_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, ia >= 0 && ib > ia && ic > ib, s)
 	}
 
-	testing.expect_value(t, len(track.allocation_map), 0)
+	// 11. Prepend in keyed array + conflict on element 0 remaps path to /services/1/port.
+	{
+		base := tb("{\n  \"services\": [\n    {\n      \"name\": \"a\",\n      \"port\": 1\n    }\n  ]\n}\n")
+		ours := tb("{\n  \"services\": [\n    {\n      \"name\": \"a\",\n      \"port\": 10\n    }\n  ]\n}\n")
+		theirs := tb("{\n  \"services\": [\n    {\n      \"name\": \"z\",\n      \"port\": 9\n    },\n    {\n      \"name\": \"a\",\n      \"port\": 20\n    }\n  ]\n}\n")
+		steps := [?]tape.Step{tape.Name("services")}
+		rules := [?]diff.Key_Rule{{at = steps[:], member = "name"}}
+		mr := engine.merge_bytes(base, ours, theirs, json.Spec.Json, {keys = rules[:], fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Conflict)
+		testing.expect_value(t, mr.conflicts[0].path, "/services/1/port")
+	}
+
+	// 12. Escaped >256B string merged from theirs has exact length (no trailing garbage bytes).
+	{
+		long_esc := strings.repeat("\\n", 150, alloc); defer delete(long_esc, alloc)
+		theirs_s := fmt.aprintf("{\n  \"a\": \"%s\"\n}\n", long_esc, allocator = alloc); defer delete(theirs_s, alloc)
+		mr := engine.merge_bytes(tb("{\n  \"a\": \"x\"\n}\n"), tb("{\n  \"a\": \"x\"\n}\n"), tb(theirs_s), json.Spec.Json, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
+		testing.expect_value(t, string(mr.bytes), theirs_s)
+	}
+
 }

@@ -6,13 +6,6 @@ import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/schema/rules"
 
-// Returns the URI scheme and whether `uri` has an explicit scheme (RFC 3986 Appendix B split, without validating scheme characters).
-@(require_results)
-uri_scheme :: proc(uri: string) -> (scheme: string, has_scheme: bool) {
-	u := rules.uri_split(uri)
-	return u.scheme, u.has_scheme
-}
-
 // The reference `ref` resolved against `base`, normalized so equal URIs compare equal as strings: lower-case scheme and
 // host, upper-case percent escapes, unreserved bytes unescaped and dot segments removed.
 @(require_results)

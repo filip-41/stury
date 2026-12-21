@@ -11,7 +11,8 @@ import "stury:lib/ops/build"
 
 // Walks the window `src` of the text in pieces `opts.pieces` for hook `h` from its registers `regs`, and updates
 // `opts.pieces` (`more`, `at`, `keep`, `open`) for the next window. A window must start at or before `keep` and end at
-// or after `at`, and the first window must start the text.
+// or after `at`, and the first window must start the text. `opts.budget.memory` is captured on window 1 and must
+// stay constant across all windows of the stream.
 @(private)
 piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	p := opts.pieces
@@ -26,7 +27,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	}
 	pw := Piece_Walk{s = s, from = p.from, end = to, more = !p.last, ctx = ctx}
 	start := raw_data(text)
-	if s.place == PLACE_ROOT && s.last == 0 && s.cut.on == 0 && s.run.state == 0 {
+	if piece_at_start(s) {
 		if pw.more && piece_bom_open(src) {
 			p.more, p.at, p.keep, p.open = true, to, 0, nil
 			return 0, nil, false
@@ -51,8 +52,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk :: proc(src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		root_close, err, tolerated := piece_read(src, S, opts, h, regs, a, ctx, hook.no_hook)
-		// No later read needs the bytes of a token the window cut short that lie before the point where its read
-		// continues.
+		// Drop bytes of a cut token before its resume point.
 		p := opts.pieces
 		if s := (^Piece)(p.state); p.more && s.cut.on != 0 {
 			p.keep = max(p.keep, piece_cut_keep(s.cut))

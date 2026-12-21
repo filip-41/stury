@@ -26,8 +26,8 @@ plan_make :: proc($T: typeid, opts := typed.Plan_Options{}, allocator := context
 }
 
 // Reads `src`, a text of `spec`, into `target`, a list of records, or one record, which reads the first and refuses a
-// second as `.Too_Many`, as `typed.read` reads, a cell taking a value's place. A member a new record does not hold
-// keeps its zero value.
+// second as `.Too_Many`, as `typed.read` reads, a cell taking a value's place. An absent member keeps the destination's
+// value on a single-struct target (zero value only for newly appended slice elements).
 @(require_results)
 unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Csv, read := Unmarshal_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	return unmarshal_type(src, target, T, spec, read, opts, allocator)
@@ -54,13 +54,24 @@ unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: 
 		d.no_header = true
 		o.format = d
 	}
-	refuse_repeat(src, S, o, allocator) or_return
+	if e := typed.check_read_opts(target, T, &FORMATS[S], TAG, o, read); e != nil {
+		return e
+	}
+	rb: hook.Read_Budget
+	_, scratch := hook.read_budget(&rb, o, allocator)
+	if e := refuse_repeat(src, S, o, scratch); e != nil {
+		return hook.memory_budget_error(&rb.main, e) if o.budget.memory > 0 else e
+	}
 	if o.runner != nil && o.runner.threads > 0 && o.pieces == nil && o.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM {
 		if unmarshal_parallel(src, target, T, S, read, o, allocator) {
 			return nil
 		}
 	}
-	return unmarshal_walk(src, target, T, S, true, read, o, allocator) if o.budget.steps != 0 else unmarshal_walk(src, target, T, S, false, read, o, allocator)
+	when S == .Plain {
+		return unmarshal_walk(src, target, T, S, true, read, o, allocator)
+	} else {
+		return unmarshal_walk(src, target, T, S, true, read, o, allocator) if o.budget.steps != 0 else unmarshal_walk(src, target, T, S, false, read, o, allocator)
+	}
 }
 
 // Whether `T` is a list of rows that are lists of cells, which take the header's line as a record.

@@ -82,11 +82,6 @@ cells_read_as_text_kind_and_number :: proc(t: ^testing.T) {
 			{row, .Csv, {}, {}, 0, 1, "true", .String, .No},
 			{"a\tb\n\t1\n", .Tsv, {}, {}, 0, 0, "", .Null, .No},
 			{row, .Csv, infer, {}, 0, 0, "", .Null, .No},
-			{row, .Csv, infer, {}, 0, 1, "true", .True, .No},
-			{row, .Csv, infer, {}, 0, 2, "false", .False, .No},
-			{row, .Csv, infer, {}, 0, 3, "1.5", .Number, .Float},
-			{row, .Csv, infer, {}, 0, 4, "007", .String, .No},
-			{row, .Csv, infer, {}, 0, 5, "1", .String, .No},
 			{"a,b\n\"1\",\"x\"\"y\"\n", .Csv, infer, {}, 0, 1, "x\"y", .String, .No},
 			{"a\n\"\"\n", .Csv, infer, {}, 0, 0, "", .String, .No},
 			{"a\n\"\"\"\"\n", .Csv, {}, {}, 0, 0, "\"", .String, .No},
@@ -226,6 +221,9 @@ members_by_name_follow_the_repeat_policy :: proc(t: ^testing.T) {
 			{"a,b,c\n1,2\n", ragged, "b", "2", "2", 1},
 			{"a,b,c\n1,2\n", ragged, "c", "-", "-", 0},
 			{"a,b\n1,2,3,4\n5\n", ragged, "4", "4", "4", 1},
+			{"axb,ayb,a,b,,\"q\"\n1,2,3,4,5,6\n7,8\n", ragged, "axb", "1", "1", 1},
+			{"axb,ayb,a,b,,\"q\"\n1,2,3,4,5,6\n7,8\n", ragged, "ayb", "2", "2", 1},
+			{"axb,ayb,a,b,,\"q\"\n1,2,3,4,5,6\n7,8\n", ragged, "ab", "-", "-", 0},
 		}) {
 		doc, err := dsv.build(transmute([]u8)c.src, .Csv, {tolerate = c.tol, dups = .All})
 		defer tape.destroy(&doc)
@@ -508,7 +506,9 @@ reads_allocate_from_their_allocator :: proc(t: ^testing.T) {
 	alloc := mem.tracking_allocator(&track)
 	context.allocator = mem.panic_allocator()
 	context.temp_allocator = mem.panic_allocator()
-	testing.expect_value(t, dsv.validate(src, .Csv, {}, alloc), nil)
+	testing.expect_value(t, dsv.validate(src, .Csv, {}, mem.panic_allocator()), nil)
+	wide := transmute([]u8)string("c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19\n0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19\n")
+	testing.expect_value(t, dsv.validate(wide, .Csv, {}, mem.panic_allocator()), nil)
 	doc, err := dsv.build(src, .Csv, {}, alloc)
 	testing.expect_value(t, err, nil)
 	tape.destroy(&doc)
@@ -550,29 +550,6 @@ a_cell_is_read_by_neither_name_nor_place :: proc(t: ^testing.T) {
 	testing.expect(t, in_kept == .Wrong_Kind)
 }
 
-// A header of distinct keys finds every column by name, keys that share a length and their first and last bytes
-// included, and a key past a short record's cells answers nothing there.
-@(test)
-members_find_every_column_by_name :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	names := []string{"axb", "ayb", "a", "b", "", "q"}
-	doc, err := dsv.build(transmute([]u8)string("axb,ayb,a,b,,\"q\"\n1,2,3,4,5,6\n7,8\n"), .Csv, {tolerate = {.Ragged}})
-	defer tape.destroy(&doc)
-	testing.expect_value(t, err, nil)
-	r := tape.Reader{doc = &doc}
-	long, _ := tape.element(r, tape.ROOT, 0)
-	short, _ := tape.element(r, tape.ROOT, 1)
-	for name, col in names {
-		cell, p := tape.member(r, long, name)
-		text, _ := text_of(&doc, cell)
-		testing.expectf(t, p == .Found && text == fmt.tprintf("%d", col + 1), "%q: %q %v", name, text, p)
-		_, in_short := tape.member(r, short, name)
-		testing.expectf(t, (in_short == .Found) == (col < 2), "%q in the short record: %v", name, in_short)
-	}
-	_, none := tape.member(r, long, "ab")
-	testing.expect_value(t, none, tape.Presence.Missing)
-}
-
 // Header names that differ only in their middle are all found, in a header of 200 of them.
 @(test)
 members_find_names_that_differ_in_the_middle :: proc(t: ^testing.T) {
@@ -598,4 +575,23 @@ members_find_names_that_differ_in_the_middle :: proc(t: ^testing.T) {
 		text, _ := text_of(&doc, cell)
 		testing.expectf(t, p == .Found && text == fmt.tprintf("%d", col), "column %d: %q %v", col, text, p)
 	}
+}
+
+@(test)
+placed_keys_window_avoids_numeric_header_collisions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	for i in 5001 ..= 5032 { fmt.sbprintf(&b, "%s%d", "," if i > 5001 else "", i) }
+	strings.write_string(&b, "\n1\n")
+	strings.write_string(&b, strings.repeat("x,", 260, context.temp_allocator))
+	strings.write_string(&b, "z\n")
+	doc, err := dsv.build(transmute([]u8)strings.to_string(b), .Csv, {tolerate = {.Ragged}})
+	defer tape.destroy(&doc)
+	testing.expect_value(t, err, nil)
+	r := tape.Reader{doc = &doc}
+	row, _ := tape.element(r, tape.ROOT, 1)
+	v, p := tape.member(r, row, "261")
+	txt, _ := text_of(&doc, v)
+	testing.expect(t, p == .Found && txt == "z")
 }

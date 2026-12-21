@@ -553,7 +553,12 @@ case_merge :: proc(d: ^Data) -> u64 {
 
 // `JOIN(INDEX($services[]; .service); .logs[]; .service)`.
 case_join :: proc(d: ^Data) -> u64 {
-	idx, s := query.hash_index_build_field(&d.h, d.services, "service")
+	field_service_key :: proc(_: rawptr, h: ^query.Heap, row: query.Value) -> (key: query.Value, ok: bool, status: query.Status) {
+		if query.type_of(row) != .Object { return query.ABSENT, false, .Ok }
+		v := query.member(h, row, "service") or_return
+		return v, v.kind != .Absent, .Ok
+	}
+	idx, s := query.hash_index_build(&d.h, d.services, field_service_key)
 	check(s, "INDEX")
 	defer query.hash_index_destroy(&idx)
 	sum: u64

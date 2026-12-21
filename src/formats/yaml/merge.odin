@@ -12,7 +12,7 @@ Merge_Run :: struct {
 
 @(private)
 merge_starts :: #force_inline proc "contextless" (p: ^Parser, t: tape.Token) -> bool #no_bounds_check {
-	return p.merge_keys && p.sink_data != nil && !p.holding && !p.replaying && t.n == 2 && (t.kind == .Plain || t.kind == .String) && text_style_of(t.spelling) == .Plain && p.src[t.lo] == '<' && p.src[t.lo + 1] == '<'
+	return p.merge_keys && p.sink_data != nil && !p.holding && !p.replaying && t.n == 2 && (t.kind == .Plain || t.kind == .String) && tape.text_style(t.spelling) == .Plain && p.src[t.lo] == '<' && p.src[t.lo + 1] == '<'
 }
 
 @(private)
@@ -29,12 +29,10 @@ merge_hold :: proc(p: ^Parser, t: tape.Token) -> bool {
 		complete_anchor(p, p.pend_anch)
 		p.pend_anch = -1
 	}
-	f := &p.keys.frames[len(p.keys.frames) - 1]
 	run_lo := u32(len(p.merges))
 	if _, err := append(&p.merge_runs, Merge_Run{lo = run_lo, hi = run_lo}); err != nil {
 		return oom_fault(p, t.lo)
 	}
-	f.runs_hi = u32(len(p.merge_runs))
 	if _, err := append(&p.merges, t); err != nil {
 		return oom_fault(p, t.lo)
 	}
@@ -116,7 +114,7 @@ reverse_tokens :: proc "contextless" (s: []tape.Token) #no_bounds_check {
 	}
 }
 
-@(private)
+@(private = "file")
 emit_merged :: #force_inline proc(p: ^Parser, t: tape.Token) -> bool {
 	if p.needs_log && (t.role <= .Key || t.role == .Tag || t.role == .Alias) && len(p.open) > 0 {
 		if _, err := append(&p.log, t); err != nil {
@@ -126,34 +124,60 @@ emit_merged :: #force_inline proc(p: ^Parser, t: tape.Token) -> bool {
 	return sink_give(p, t)
 }
 
+@(private = "file")
+merge_sources_of :: proc(held: []tape.Token, value: int, stack_buf: []int, scratch: ^[dynamic]int) -> (sources: []int, valid: bool, oom: bool) {
+	if value < len(held) && held[value].kind == .Object {
+		stack_buf[0] = value
+		return stack_buf[:1], true, false
+	}
+	if value < len(held) && held[value].kind == .Array {
+		cnt := 0
+		for i := past_facts(held, value + 1); i < len(held) && held[i].kind != .End; i = past_facts(held, subtree_end(held, i)) {
+			if held[i].kind != .Object {
+				return nil, false, false
+			}
+			if cnt < len(stack_buf) {
+				stack_buf[cnt] = i
+			} else {
+				if cnt == len(stack_buf) {
+					if _, err := append(scratch, ..stack_buf); err != nil { return nil, false, true }
+				}
+				if _, err := append(scratch, i); err != nil { return nil, false, true }
+			}
+			cnt += 1
+		}
+		if cnt <= len(stack_buf) {
+			return stack_buf[:cnt], true, false
+		}
+		return scratch[:], true, false
+	}
+	return nil, false, false
+}
+
 @(private)
 merge_apply :: proc(p: ^Parser, f: Key_Frame) -> bool {
-	runs := p.merge_runs[f.runs_lo:f.runs_hi]
+	runs := p.merge_runs[f.runs_lo:]
 	base_lo := runs[0].lo
 	defer {
 		resize(&p.merges, int(base_lo))
 		resize(&p.merge_runs, int(f.runs_lo))
 	}
+	extra: [dynamic]int
+	extra.allocator = p.scratch
+	defer delete(extra)
 	for run in runs {
 		held := p.merges[run.lo:run.hi]
 		if len(held) == 0 {
 			continue
 		}
 		value := past_facts(held, 1)
-		sources := 0
-		switch {
-		case value < len(held) && held[value].kind == .Object:
-			sources = 1
-		case value < len(held) && held[value].kind == .Array:
-			for i := past_facts(held, value + 1); i < len(held) && held[i].kind != .End; i = past_facts(held, subtree_end(held, i)) {
-				if held[i].kind != .Object {
-					sources = 0
-					break
-				}
-				sources += 1
-			}
+		buf: [16]int = ---
+		clear(&extra)
+		sources, valid, oom := merge_sources_of(held, value, buf[:], &extra)
+		if oom {
+			return oom_fault(p, held[0].lo)
 		}
-		if sources == 0 {
+		if !valid {
 			// Record literal non-merge `<<` key so a subsequent valid `<<:` won't overwrite it, then emit held tokens.
 			if _, ok := key_enter(&p.keys, held[0], p.src); !ok {
 				return oom_fault(p, held[0].lo)
@@ -163,19 +187,36 @@ merge_apply :: proc(p: ^Parser, f: Key_Frame) -> bool {
 			}
 			continue
 		}
-		if held[value].kind == .Object {
-			merge_members(p, held, value) or_return
-		} else {
-			for i := past_facts(held, value + 1); i < len(held) && held[i].kind != .End; i = past_facts(held, subtree_end(held, i)) {
-				merge_members(p, held, i) or_return
-			}
+		for src_open in sources {
+			merge_members(p, held, src_open, 0) or_return
 		}
 	}
 	return true
 }
 
-@(private)
-merge_members :: proc(p: ^Parser, held: []tape.Token, open: int) -> bool #no_bounds_check {
+@(private = "file")
+is_plain_merge_key :: #force_inline proc "contextless" (p: ^Parser, held: []tape.Token, lo, key: int) -> bool #no_bounds_check {
+	t := held[key]
+	if t.n != 2 || (t.kind != .Plain && t.kind != .String) || tape.text_style(t.spelling) != .Plain || p.src[t.lo] != '<' || p.src[t.lo + 1] != '<' {
+		return false
+	}
+	for k in lo ..< key {
+		if held[k].role == .Tag {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+merge_members :: proc(p: ^Parser, held: []tape.Token, open: int, depth: u32) -> bool #no_bounds_check {
+	if depth > p.max_depth {
+		return depth_fault(p, held[open].lo)
+	}
+	src_first := u32(len(p.keys.keys))
+	nested: [dynamic]int
+	nested.allocator = p.scratch
+	defer delete(nested)
 	i := open + 1
 	for i < len(held) && held[i].kind != .End {
 		if held[i].role == .Comment_Foot {
@@ -195,21 +236,41 @@ merge_members :: proc(p: ^Parser, held: []tape.Token, open: int) -> bool #no_bou
 		for end < len(held) && held[end].role == .Comment_Inline {
 			end += 1
 		}
-		repeated, ok := key_enter(&p.keys, held[key], p.src)
+		if is_plain_merge_key(p, held, lo, key) {
+			nbuf: [16]int = ---
+			nextra: [dynamic]int
+			nextra.allocator = p.scratch
+			defer delete(nextra)
+			nsources, nvalid, noom := merge_sources_of(held, val_start, nbuf[:], &nextra)
+			if noom {
+				return oom_fault(p, held[key].lo)
+			}
+			if nvalid {
+				if _, err := append(&nested, ..nsources); err != nil {
+					return oom_fault(p, held[key].lo)
+				}
+				i = end
+				continue
+			}
+		}
+		hit, ok := key_enter(&p.keys, held[key], p.src)
 		if !ok {
 			return oom_fault(p, held[key].lo)
 		}
-		if !repeated {
+		if hit == NO_KEY || hit >= src_first {
 			for t in held[lo:end] {
 				emit_merged(p, t) or_return
 			}
 		}
 		i = end
 	}
+	for n_open in nested {
+		merge_members(p, held, n_open, depth + 1) or_return
+	}
 	return true
 }
 
-@(private)
+@(private = "file")
 past_facts :: proc "contextless" (held: []tape.Token, i: int) -> int {
 	k := i
 	for k < len(held) && held[k].role > .Key {
@@ -218,7 +279,7 @@ past_facts :: proc "contextless" (held: []tape.Token, i: int) -> int {
 	return k
 }
 
-@(private)
+@(private = "file")
 subtree_end :: proc "contextless" (held: []tape.Token, i: int) -> int {
 	if i >= len(held) {
 		return len(held)

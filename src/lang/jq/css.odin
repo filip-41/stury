@@ -70,8 +70,17 @@ compiled_selector :: proc(m: ^Machine, text: query.Value) -> (sel: ^css.Selector
 		css.destroy(&made)
 		return nil, query.fail(m.h, .Memory, .None)
 	}
-	append(&c.texts, own)
-	append(&c.selectors, made)
+	if _, err := append(&c.texts, own); err != nil {
+		delete(own, c.allocator)
+		css.destroy(&made)
+		return nil, query.fail(m.h, .Memory, .None)
+	}
+	if _, err := append(&c.selectors, made); err != nil {
+		pop(&c.texts)
+		delete(own, c.allocator)
+		css.destroy(&made)
+		return nil, query.fail(m.h, .Memory, .None)
+	}
 	return &c.selectors[len(c.selectors) - 1], .Ok
 }
 
@@ -116,14 +125,12 @@ start_css :: proc(m: ^Machine, r: ^Regs, sel_val: query.Value) {
 	if r.input.kind == .Node {
 		d, start_node = (^query.Doc_Block)(r.input.p), tape.Node_Index(r.input.n)
 	} else if r.input.kind == .Overlay {
-		mv, bd, bn, has_mat, oms := query.overlay_css_origin(h, r.input)
+		mv, bd, bn, oms := query.overlay_doc_origin(h, r.input)
 		if oms != .Ok {
 			finish(m, r, .Fail)
 			return
 		}
-		if has_mat {
-			mat_val = mv
-		}
+		mat_val = mv
 		if bd != nil && bn != tape.NO_NODE {
 			d, start_node = bd, bn
 		}
@@ -219,7 +226,7 @@ drop_css :: proc(m: ^Machine, f: ^Css_Frame) {
 @(private = "file")
 path_value :: proc(h: ^query.Heap, d: ^query.Doc_Block, prefix: query.Value, steps: []css.Step) -> (res: query.Value, status: query.Status) {
 	base_n := path_len(prefix)
-	path := query.make_array(h, base_n + len(steps)) or_return
+	path := query.make_array(h, base_n + 2 * len(steps)) or_return
 	defer if status != .Ok {
 		query.release(h, path)
 	}

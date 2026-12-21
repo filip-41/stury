@@ -436,23 +436,17 @@ note_obj_cm :: #force_no_inline proc(b: ^Builder, obj: i32, rec_at: i32) {
 	}
 }
 
+@(private = "file")
+Plan_Keep_Ctx :: struct {
+	b:     ^Builder,
+	arena: runtime.Allocator,
+}
+
 @(private = "file", cold)
-clone_plan_wildcard :: proc(b: ^Builder, arena: runtime.Allocator, src: rules.Xml_Wildcard) -> rules.Xml_Wildcard {
-	dst := src
-	dst.ns_list = nil
-	if len(src.ns_list) > 0 {
-		sl, err := make([]string, len(src.ns_list), arena)
-		if err != nil {
-			refuse_plan(b, .No_Memory)
-			return {}
-		}
-		for ns, i in src.ns_list {
-			sl[i] = clone_str(b, arena, ns)
-			if b.err.kind != .None { return {} }
-		}
-		dst.ns_list = sl
-	}
-	return dst
+plan_keep_str :: proc(ctx: rawptr, s: string) -> (string, bool) {
+	c := (^Plan_Keep_Ctx)(ctx)
+	out := clone_str(c.b, c.arena, s)
+	return out, c.b.err.kind == .None
 }
 
 @(private, cold)
@@ -464,28 +458,15 @@ init_plan_content_models :: #force_no_inline proc(b: ^Builder, arena: runtime.Al
 		refuse_plan(b, .No_Memory)
 		return
 	}
+	kctx := Plan_Keep_Ctx{b, arena}
 	for cm, i in src {
 		dst := cm
-		dst.particles = nil
-		if len(cm.particles) > 0 {
-			ps, perr := make([]rules.Xml_Particle, len(cm.particles), arena)
-			if perr != nil {
-				refuse_plan(b, .No_Memory)
-				return
-			}
-			for pt, j in cm.particles {
-				ps[j] = pt
-				ps[j].wildcard.ns_list = nil
-				if !pt.is_any {
-					ps[j].name = clone_str(b, arena, pt.name)
-					if b.err.kind != .None { return }
-				} else {
-					ps[j].wildcard = clone_plan_wildcard(b, arena, pt.wildcard)
-					if b.err.kind != .None { return }
-				}
-			}
-			dst.particles = ps
+		ps, ok := rules.clone_xml_particles_with(arena, cm.particles, &kctx, plan_keep_str)
+		if !ok {
+			if b.err.kind == .None { refuse_plan(b, .No_Memory) }
+			return
 		}
+		dst.particles = ps
 		cms[i] = dst
 		if !put_checked(b, &b.obj_cms, cm.object, i32(i) + 1) { return }
 	}
@@ -501,9 +482,14 @@ init_plan_attr_wildcards :: #force_no_inline proc(b: ^Builder, arena: runtime.Al
 		refuse_plan(b, .No_Memory)
 		return
 	}
+	kctx := Plan_Keep_Ctx{b, arena}
 	for aw, i in src {
-		wcs[i] = clone_plan_wildcard(b, arena, aw.wildcard)
-		if b.err.kind != .None { return }
+		wc, ok := rules.clone_xml_wildcard_with(arena, aw.wildcard, &kctx, plan_keep_str)
+		if !ok {
+			if b.err.kind == .None { refuse_plan(b, .No_Memory) }
+			return
+		}
+		wcs[i] = wc
 		if !put_checked(b, &b.obj_attr_wcs, aw.object, i32(i) + 1) { return }
 	}
 	b.p.attr_wildcards = wcs

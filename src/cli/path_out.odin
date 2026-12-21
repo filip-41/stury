@@ -128,7 +128,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			switch seg.kind {
 			case .Key:
 				k := tape.node_path_seg_key(path, seg)
-				if engine.is_simple_ident(k) {
+				if spell.is_simple_ident(k) {
 					strings.write_byte(b, '.')
 					strings.write_string(b, k)
 				} else {
@@ -153,7 +153,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			case .Attribute:
 				a := tape.node_path_seg_key(path, seg)
 				strings.write_string(b, ".&")
-				if engine.is_simple_ident(a) {
+				if spell.is_simple_ident(a) {
 					strings.write_string(b, a)
 				} else {
 					strings.write_byte(b, '[')
@@ -170,7 +170,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			switch seg.kind {
 			case .Key:
 				k := tape.node_path_seg_key(path, seg)
-				if engine.is_simple_ident(k) {
+				if spell.is_simple_ident(k) {
 					strings.write_byte(b, '.')
 					strings.write_string(b, k)
 				} else {
@@ -526,7 +526,7 @@ build_provenance_prefix :: proc(
 		}
 		if coord, cok := value_sheet_coord(v, &val_coord_sb); cok {
 			write_coord(prefix_sb, disp_file, coord)
-		} else if pl, pok := query.value_place(h, v); pok {
+		} else if pl, pok := query.value_place(v); pok {
 			if line_offset != 0 && pl.line > 0 {
 				pl.line = u64(max(i64(pl.line) + line_offset, 1))
 			}

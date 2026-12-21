@@ -245,4 +245,26 @@ dtd_entity_closing_outer_element_faults_cleanly :: proc(t: ^testing.T) {
 			expect_entity_fault(t, fmt.tprintf("%s pieces scan", c.name), err, want_at)
 		}
 	}
+	// G053-F02: balanced respelled markup entity validates in pieces; unbalanced faults cleanly; build refuses safely.
+	for rc in ([?]struct{ src: string, want_ok: bool }{
+		{`<!DOCTYPE r [<!ENTITY e '&#60;b&#62;x&#60;/b&#62;'>]><r>&e;</r>`, true},
+		{`<!DOCTYPE r [<!ENTITY e '&#60;b&#62;'>]><r>&e;</r>`, false},
+	}) {
+		p := tape.Pieces{allocator = context.allocator}; defer tape.destroy(&p); err: tape.Error
+		for hi := min(16, len(rc.src)); ; hi = min(hi + 16, len(rc.src)) {
+			p.from, p.last = p.keep, hi == len(rc.src)
+			win := copy_win(transmute([]u8)rc.src, p.keep, u64(hi)); err = xml.validate(win, .Xml, {pieces = &p}); delete(win)
+			if err != nil || !p.more { break }
+		}
+		testing.expectf(t, (err == nil) == rc.want_ok, "G053-F02 validate %s: %v", rc.src, err)
+	}
+	// G053-F01: default expansion limit tracks cumulative bytes seen across piece windows.
+	e_src := strings.concatenate({`<!DOCTYPE r [<!ENTITY e "`, strings.repeat("x", 10000, context.temp_allocator), `">]><r>`, strings.repeat(" ", 12000, context.temp_allocator), strings.repeat("&e;", 150, context.temp_allocator), `</r>`}, context.temp_allocator)
+	ep := tape.Pieces{allocator = context.allocator}; defer tape.destroy(&ep); eerr: tape.Error
+	for hi := 4096; ; hi = min(hi + 4096, len(e_src)) {
+		ep.from, ep.last = ep.keep, hi == len(e_src)
+		win := copy_win(transmute([]u8)e_src, ep.keep, u64(hi)); eerr = xml.validate(win, .Xml, {pieces = &ep}); delete(win)
+		if eerr != nil || !ep.more { break }
+	}
+	testing.expect_value(t, eerr, nil)
 }

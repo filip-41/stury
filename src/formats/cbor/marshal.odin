@@ -36,16 +36,10 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 		return nil, err
 	}
 	fc: write.Fast_Out
-	oom_buf: [CBOR_SLOP]u8 = ---
+	oom_buf: [write.FAST_WRITE_SLOP]u8 = ---
 	scratch := write.fast_start(&fc, &oom_buf[0], allocator, sink) or_return
 	return write.fast_finish(&fc, marshal_out(&fc, value, T, spec, opts, plan, scratch))
 }
-
-// Free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)` (covers pre-encoded keys <= 255 B + 16 B copy pad + leaf).
-@(private)
-CBOR_SLOP :: 512
-
-#assert(CBOR_SLOP <= write.ROOM_MAX)
 
 // A CBOR text-string key (`head || name`) for a valid UTF-8 name whose encoded form fits in `u8` (<= 255 bytes),
 // passed as `Plan_Options.keys` so `typed.plan_make` pre-encodes non-omittable struct keys into `Plan.strings`.
@@ -127,7 +121,7 @@ cbor_close_container :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [
 	when INDEFINITE {
 		buf, p, limit := buf, p, limit
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = write.fast_grow(fc, buf, p, CBOR_SLOP, CBOR_SLOP)
+			buf, p, limit = write.fast_grow(fc, buf, p, write.FAST_WRITE_SLOP, write.FAST_WRITE_SLOP)
 		}
 		p[0] = 0xFF
 		return buf, p[1:], limit
@@ -161,22 +155,8 @@ cbor_marshal_mode :: #force_no_inline proc(
 	}
 	put_member_key :: #force_inline proc(fc: ^write.Fast_Out, pv: struct{}, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		_, _, _, _ = pv, aux, depth, member_id
-		if wrote := cbor_put_text_inline(p, name); wrote > 0 {
-			return buf, p[wrote:], limit, true
-		}
-		nbuf, np, nlimit, ok := cbor_put_string_sync(fc, buf, p, limit, name, CBOR_SLOP)
-		if !ok {
-			return nbuf, np, nlimit, false
-		}
-		if uintptr(np) > uintptr(nlimit) {
-			nbuf, np, nlimit = write.fast_grow(fc, nbuf, np, CBOR_SLOP, CBOR_SLOP)
-		}
-		return nbuf, np, nlimit, true
+		return cbor_put_member_key(fc, buf, p, limit, name, true)
 	}
-	noop_prep :: #force_inline proc(_: ^write.Fast_Out, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
-		return {}, nil, nil
-	}
-	noop_unprep :: #force_inline proc(_: ^write.Fast_Out) {}
 
 	Sort_Key :: Cbor_Text_Sort_Key when KEY_ORDER == .Text else Cbor_Sort_Key
 	make_sort_key :: #force_inline proc "contextless" (dk: typed.Direct_Key) -> (Sort_Key, bool) {
@@ -207,13 +187,13 @@ cbor_marshal_mode :: #force_no_inline proc(
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fc,
-		CBOR_SLOP, KEY_ORDER, NEEDS_COUNT, true, false, false,
+		write.FAST_WRITE_SLOP, KEY_ORDER, NEEDS_COUNT, true, false, false,
 		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, cbor_put_f64_ptr, cbor_put_rare,
 		cbor_put_text_inline, cbor_put_string_sync,
 		open_container, close_container, write.fast_noop_sep, write.fast_noop_sep, typed.marshal_noop_after,
 		put_fast_key, put_member_key,
-		noop_prep, noop_unprep, typed.marshal_noop_order,
+		typed.marshal_noop_prep, typed.marshal_noop_unprep, typed.marshal_noop_order,
 		make_sort_key, sort_key_less, put_sort_key,
 		allocator,
 		keys = cbor_key,
@@ -443,7 +423,7 @@ cbor_put_head_and_text :: #force_inline proc(fc: ^write.Fast_Out, buf0, p0, limi
 		} else {
 			for at := 0; at < n; {
 				chunk := min(4096, n - at)
-				buf, p, limit = write.fast_grow(fc, buf, p, chunk, CBOR_SLOP)
+				buf, p, limit = write.fast_grow(fc, buf, p, chunk, write.FAST_WRITE_SLOP)
 				if write.fast_has_err(fc) {
 					break
 				}
@@ -452,11 +432,28 @@ cbor_put_head_and_text :: #force_inline proc(fc: ^write.Fast_Out, buf0, p0, limi
 				at += chunk
 			}
 			if uintptr(p) > uintptr(limit) {
-				buf, p, limit = write.fast_grow(fc, buf, p, CBOR_SLOP, CBOR_SLOP)
+				buf, p, limit = write.fast_grow(fc, buf, p, write.FAST_WRITE_SLOP, write.FAST_WRITE_SLOP)
 			}
 		}
 	}
 	return buf, p, limit, true
+}
+
+@(private)
+cbor_put_member_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, name: string, $CHECK_GROW: bool) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	if wrote := cbor_put_text_inline(p, name); wrote > 0 {
+		return buf, p[wrote:], limit, true
+	}
+	nbuf, np, nlimit, ok := cbor_put_string_sync(fc, buf, p, limit, name, write.FAST_WRITE_SLOP)
+	when CHECK_GROW {
+		if !ok {
+			return nbuf, np, nlimit, false
+		}
+		if uintptr(np) > uintptr(nlimit) {
+			nbuf, np, nlimit = write.fast_grow(fc, nbuf, np, write.FAST_WRITE_SLOP, write.FAST_WRITE_SLOP)
+		}
+	}
+	return nbuf, np, nlimit, ok
 }
 
 @(private)

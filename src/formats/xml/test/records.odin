@@ -292,4 +292,16 @@ records_scan_and_scan_refuse_nil_demand_without_crashing :: proc(t: ^testing.T) 
 	n := xml.records_scan(&r, nil, out[:], docs[:])
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, r.err, tape.Error(tape.Bad_Option{"demand"}))
+	// G055-F01: stale inner offset must not clobber root frame on .Members resume.
+	msrc := transmute([]u8)string("<r><a></a><a><c/>e</a></r>")
+	mpath := [?]tape.Step{tape.Name("a")}
+	for win := 1; win <= len(msrc); win += 1 {
+		mp := tape.Pieces{allocator = context.allocator}; defer tape.destroy(&mp)
+		mr := xml.records_open(msrc[:win], .Members, opts = {pieces = &mp}, path = mpath[:]); defer tape.destroy_records(&mr)
+		for { _ = xml.records_next(&mr, out[:]); if !mp.more || mp.last || mr.err != nil { break }
+			e := min(max(int(mp.keep) + win, int(mp.at) + 1), len(msrc))
+			mp.from, mp.last = mp.keep, e == len(msrc)
+			testing.expect_value(t, tape.records_window(&mr, msrc[mp.keep:e]), nil) }
+		testing.expectf(t, mr.err == nil, "G055-F01 win %d: %v", win, mr.err)
+	}
 }

@@ -12,7 +12,7 @@ import "stury:lib/ops/build"
 @(private = "file")
 YAML_CHUNK_MIN_BYTES :: 1024
 
-@(private)
+@(private = "file")
 Chunk_Context :: struct {
 	src:       []u8,
 	opts:      Options,
@@ -42,29 +42,6 @@ chunk_records_prepare :: #force_inline proc "contextless" (
 	return false
 }
 
-// Finds the next safe column-0 `\n---` document boundary in `src[from:hi]`, returning the byte offset of `---`.
-@(private = "file", require_results)
-find_yaml_cut :: proc "contextless" (src: []u8, from, hi: u64) -> (u64, bool) #no_bounds_check {
-	lim := min(hi, u64(len(src)))
-	if from >= lim {
-		return 0, false
-	}
-	i := from
-	for i < lim {
-		k := kernel.index_byte(src[i:lim], '\n')
-		if k < 0 {
-			break
-		}
-		lf := i + u64(k)
-		next := lf + 1
-		if next + 3 <= lim && src[next] == '-' && marker_slice_at(src, next) == '-' && opens_past(src, lf) {
-			return next, true
-		}
-		i = next
-	}
-	return 0, false
-}
-
 // Estimates a byte window covering ~`cap` YAML documents starting at `pos` when `delim_window_end` sampled lines.
 @(private = "file", require_results)
 yaml_initial_window :: proc "contextless" (src: []u8, pos: u64, cap: int) -> u64 #no_bounds_check {
@@ -75,7 +52,7 @@ yaml_initial_window :: proc "contextless" (src: []u8, pos: u64, cap: int) -> u64
 	cur := pos
 	samples: u64
 	for samples < 4 {
-		cut, found := find_yaml_cut(src, cur, n)
+		cut, found := next_yaml_cut(src, 0, cur, n, false)
 		if !found {
 			return n
 		}
@@ -83,17 +60,13 @@ yaml_initial_window :: proc "contextless" (src: []u8, pos: u64, cap: int) -> u64
 		samples += 1
 	}
 	avg := max((cur - pos) / samples, 64)
-	est := u64(cap) * avg
-	pad := est / 4
-	if est >= n - pos - pad {
-		return n
-	}
-	return pos + est + pad
+	end, _ := build.window_end(pos, n, 0, avg, cap)
+	return end
 }
 
 // Cuts `src[pos:limit_end]` into parallel chunks on safe `\n---` document boundaries, snapping `win_end < len(src)`
 // forward to the next document boundary so no chunk ends mid-document.
-@(private, require_results)
+@(private = "file", require_results)
 cut_yaml_chunks :: proc "contextless" (
 	full_src: []u8, pos, win_end: u64, runner: ^tape.Runner, chunks: []tape.Record_Chunk, cap := 0,
 ) -> (nc: int) #no_bounds_check {
@@ -103,7 +76,7 @@ cut_yaml_chunks :: proc "contextless" (
 	}
 	limit_end := min(win_end, n)
 	if limit_end < n {
-		if snapped, found := find_yaml_cut(full_src, limit_end, n); found {
+		if snapped, found := next_yaml_cut(full_src, 0, limit_end, n, false); found {
 			limit_end = snapped
 		} else {
 			limit_end = n
@@ -114,51 +87,20 @@ cut_yaml_chunks :: proc "contextless" (
 	}
 	rem := limit_end - pos
 	want: int
-	if runner != nil && runner.threads > 0 {
-		if cap > 0 {
-			workers := runner.threads + 1
-			want = min(workers, cap / 8, int(rem) / YAML_CHUNK_MIN_BYTES)
-		} else {
-			CHUNKS_PER_THREAD :: 4
-			workers := min(runner.threads, max(int) / CHUNKS_PER_THREAD - 1) + 1
-			min_bytes := max(tape.PARALLEL_FROM / 16, 1)
-			want = min(workers * CHUNKS_PER_THREAD, int(rem) / min_bytes)
-		}
+	if cap > 0 {
+		want = min(tape.chunk_want(runner, rem, 1, 16 * YAML_CHUNK_MIN_BYTES), cap / 8)
+	} else {
+		want = tape.chunk_want(runner, rem, 4, tape.PARALLEL_FROM)
 	}
-	want = min(want, len(chunks))
-	if want < 2 {
-		return 0
+	snap_yaml :: proc "contextless" (s: []u8, target, lim: u64, _: struct{}) -> (u64, bool) {
+		return next_yaml_cut(s, 0, target, lim, false)
 	}
-	step, extra := rem / u64(want), rem % u64(want)
-	lo := pos
-	for k in 0 ..< want {
-		hi := limit_end
-		if k < want - 1 {
-			target := pos + step * u64(k + 1) + extra * u64(k + 1) / u64(want)
-			if target <= lo {
-				continue
-			}
-			if cut, found := find_yaml_cut(full_src, target, limit_end); found {
-				hi = cut
-			} else {
-				hi = limit_end
-			}
-		}
-		if hi > lo {
-			chunks[nc] = {lo = lo, hi = hi, end_pos = hi}
-			nc += 1
-			lo = hi
-		}
-		if lo >= limit_end {
-			break
-		}
-	}
-	return nc
+	return tape.cut_chunks_with(full_src, pos, limit_end, chunks, want, struct{}{}, snap_yaml)
 }
 
 // Counts YAML documents in `src[lo:hi]` aligned on document boundaries. Any mismatch caused by malformed syntax or
 // non-LF breaks is caught by the worker's `astray` check and retried serially.
-@(private, require_results)
+@(private = "file", require_results)
 count_yaml_docs :: proc "contextless" (src: []u8, lo, hi: u64) -> (count: u64) #no_bounds_check {
 	lim := min(hi, u64(len(src)))
 	i := lo
@@ -227,18 +169,18 @@ has_more_yaml_content :: proc "contextless" (src: []u8, lo, hi: u64) -> bool #no
 
 @(private = "file")
 Yaml_Batch_Head :: struct {
-	ctx:  Chunk_Context,
-	pos:  u64,
-	seen: u64,
-	out:  []tape.Record,
-	read: tape.Read_Options,
+	ctx:            Chunk_Context,
+	pos:            u64,
+	out:            []tape.Record,
+	read:           tape.Read_Options,
+	initial_window: bool,
 }
 
 @(private = "file")
 yaml_cut_window :: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int {
 	d := (^Yaml_Batch_Head)(data)
 	end := win_end
-	if d.seen < 16 && end < u64(len(d.ctx.src)) {
+	if d.initial_window && end < u64(len(d.ctx.src)) {
 		end = max(end, yaml_initial_window(d.ctx.src, d.pos, cap))
 	}
 	return cut_yaml_chunks(d.ctx.src, d.pos, end, d.ctx.opts.runner, chunks, cap)
@@ -250,21 +192,14 @@ yaml_count_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, _: int) {
 	chunk.count = count_yaml_docs(d.ctx.src, chunk.lo, chunk.hi)
 }
 
-@(private = "file")
-can_parallel_batch :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
-	return r.framing == .Concatenated && !r.skip_line && build.can_parallel_records(r, cap)
-}
-
 @(private)
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
-	n := 0
 	if r.framing == .Concatenated && !r.skip_line && build.can_parallel_records(r, len(out), 1, allow_quarantine = true) && tape.validate_dups(&FORMATS[S], r.opts) {
-		done: bool
-		if n, done = records_validate_parallel(r, out, S, LAX, caller); done {
+		if n, done := records_validate_parallel(r, out, S, LAX, caller); done {
 			return n
 		}
 	}
-	return n + records_validate_one(r, out[n:], S, LAX, caller)
+	return records_validate_one(r, out, S, LAX, caller)
 }
 
 @(private = "file")
@@ -303,7 +238,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 @(private)
 records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	cap := len(out)
-	if can_parallel_batch(r, cap) && tape.validate_dups(&FORMATS[S], r.opts) {
+	if r.framing == .Concatenated && !r.skip_line && build.can_parallel_records(r, cap) && tape.validate_dups(&FORMATS[S], r.opts) {
 		if n, done := records_next_parallel(r, out, cap, S, LAX, caller); done {
 			return n
 		}
@@ -340,14 +275,14 @@ records_next_parallel :: #force_no_inline proc(
 			chunk.end_pos = chunk.hi if chunk.limit == int(chunk.count) else lr.pos
 		}
 	}
-	hd := Yaml_Batch_Head{chunk_context_of(r), r.pos, r.index, out, {}}
-	return build.records_next_chunks(r, &FORMATS[S], '\n', cap, caller, &hd, yaml_cut_window, yaml_count_chunk, run_worker)
+	hd := Yaml_Batch_Head{ctx = chunk_context_of(r), pos = r.pos, out = out, initial_window = r.index < 16}
+	return build.records_next_chunks(r, &FORMATS[S], '\n', cap, caller, &hd, yaml_cut_window, yaml_count_chunk, run_worker, skip_delim_est = hd.initial_window)
 }
 
 @(private)
 records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
 	cap := min(len(out), len(docs))
-	if can_parallel_batch(r, cap) {
+	if r.framing == .Concatenated && !r.skip_line && build.can_parallel_records(r, cap) {
 		if n, done := records_scan_parallel(r, demand, out, docs, cap, S, LAX, read, caller); done {
 			return n
 		}
@@ -396,6 +331,6 @@ records_scan_parallel :: #force_no_inline proc(
 			chunk.end_pos = chunk.hi if chunk.limit == int(chunk.count) else lr.pos
 		}
 	}
-	sd := Scan_Data{head = {chunk_context_of(r), r.pos, r.index, out, read}, demand = demand, docs = docs}
-	return build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, yaml_cut_window, yaml_count_chunk, run_worker)
+	sd := Scan_Data{head = {ctx = chunk_context_of(r), pos = r.pos, out = out, read = read, initial_window = r.index < 16}, demand = demand, docs = docs}
+	return build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, yaml_cut_window, yaml_count_chunk, run_worker, skip_delim_est = sd.initial_window)
 }

@@ -93,7 +93,7 @@ program_extract_each_subprog :: proc(prog: ^Program, plan: ^query.Plan) -> Resid
 		if fb != nil { bind_loop_info(&info, fb, with_pred = false) } else { info.identity_emit = true }
 		return info
 	}
-	if split.kind == .Stream || split.kind == .Collect || split.kind == .Length {
+	if split.kind == .Stream {
 		if fb != nil {
 			bind_loop_info(&info, fb)
 		} else if top, stop := sq_find_projection_stop(prog); stop != nil {
@@ -105,13 +105,56 @@ program_extract_each_subprog :: proc(prog: ^Program, plan: ^query.Plan) -> Resid
 		return info
 	}
 	if plan.hints.conditional.active {
-		if fb != nil {
-			bind_loop_info(&info, fb)
-		} else if top := sq_resolve_top_alias(prog, prog.body); top != nil && top.kind == .If {
+		if top := sq_resolve_top_alias(prog, prog.body); top != nil && top.kind == .If {
 			info.predicate = top.cond
 		}
 	}
 	return info
+}
+
+@(private = "file")
+decls_host_dep_visit :: proc(e: ^Expr, _: rawptr) -> Walk_Action {
+	if e.kind == .Ident && e.is_builtin { return .Stop }
+	if e.kind == .Call && (!e.call_is_builtin || e.call_builtin == .Loc || e.call_builtin == .Source_Format || e.call_builtin == .Raw || e.call_builtin == .Uuid_V7) { return .Stop }
+	return .Continue
+}
+
+@(private = "file")
+residual_prepare_decls :: proc(ctx: ^Eval_Ctx, run: ^Run) -> query.Status {
+	prog := run.prog
+	if !run.decls_checked {
+		run.decls_checked = true
+		pure := true
+		for &d in prog.decls {
+			if d.kind == .Source { pure = false; break }
+			if d.kind == .Let && expr_walk(d.expr, decls_host_dep_visit, nil, DEFAULT_MAX_DEPTH) != .Done { pure = false; break }
+		}
+		run.decls_pure = pure
+	}
+	if !run.decls_pure { return eval_declarations(ctx) }
+	if !run.decls_cached {
+		if st := eval_declarations(ctx); st != .Ok { return st }
+		if prog.slot_count > 0 {
+			ds, derr := make([]query.Value, prog.slot_count, run.allocator)
+			dq, qerr := make([]^Expr, prog.slot_count, run.allocator)
+			if derr != nil || qerr != nil {
+				delete(ds, run.allocator)
+				delete(dq, run.allocator)
+				return .Ok
+			}
+			for v, i in ctx.slots {
+				if v.kind != .Absent { ds[i] = query.retain(v) }
+			}
+			copy(dq, ctx.seq_exprs)
+			run.decls_slots, run.decls_seq, run.decls_cached = ds, dq, true
+		}
+		return .Ok
+	}
+	for v, i in run.decls_slots {
+		if v.kind != .Absent { ctx.slots[i] = query.retain(v) }
+	}
+	copy(ctx.seq_exprs, run.decls_seq)
+	return .Ok
 }
 
 @(private = "file")
@@ -127,7 +170,7 @@ residual_open :: proc(
 	o.input = elem
 	if st := ctx_init_run(ctx, run, h, o); st != .Ok { return st }
 	if len(run.prog.decls) > 0 {
-		if st := eval_declarations(ctx); st != .Ok { return st }
+		if st := residual_prepare_decls(ctx, run); st != .Ok { return st }
 	}
 	if info != nil && info.loop != nil && info.pattern != nil {
 		if info.pattern.kind == .Bind {

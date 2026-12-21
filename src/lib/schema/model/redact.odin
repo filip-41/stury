@@ -33,15 +33,20 @@ redact_match :: proc(patterns: []string, items: $T, count: int, prefix: bool, $e
 	return false
 }
 
+@(private)
+step_seg_eq :: proc(step: tape.Step, seg: string) -> bool {
+	#partial switch v in step {
+	case tape.Name:  return pointer_segment_equals(seg, string(v))
+	case tape.Index: buf: [24]u8 = ---; return seg == strconv.write_int(buf[:], i64(v), 10)
+	}
+	return false
+}
+
 // A dumped value is redacted by its exact path.
 @(private)
 redact_steps_match :: proc(steps: []tape.Step, patterns: []string) -> bool {
 	return redact_match(patterns, steps, len(steps), false, proc(steps: []tape.Step, i: int, seg: string) -> bool {
-		#partial switch v in steps[i] {
-		case tape.Name:  return pointer_segment_equals(seg, string(v))
-		case tape.Index: buf: [24]u8 = ---; return seg == strconv.write_int(buf[:], i64(v), 10)
-		}
-		return false
+		return step_seg_eq(steps[i], seg)
 	})
 }
 

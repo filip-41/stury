@@ -125,7 +125,7 @@ authority_valid :: proc "contextless" (a: string, iri: bool) -> bool {
 			v := inner[1:]
 			dot := strings.index_byte(v, '.')
 			if dot < 1 || !all_hex(v[:dot]) || dot + 1 == len(v) || !uri_part_valid(v[dot + 1:], UB_COLON, false, false, false) { return false }
-		} else if !ipv6_valid(inner) {
+		} else if _, ip6_ok := spell.parse_ip6(inner); !ip6_ok {
 			return false
 		}
 		if port != "" && port[0] != ':' { return false }

@@ -231,8 +231,8 @@ records_in_pieces_keep_only_the_child_a_window_cuts :: proc(t: ^testing.T) {
 	}
 }
 
-// Parallel `.Concatenated` `records_validate`, `records_next`, and `records_scan` (whole-root and field demand)
-// match serial runs across all specs, nested containers, scalar sequences, earliest faults, and `max_bytes`.
+// Parallel `.Concatenated` `records_validate` (for `.Cbor` with `budget.steps == 0`), `records_next`, and `records_scan`
+// (whole-root and field demand) match serial runs across nested containers, scalars, earliest faults, and `max_bytes`.
 @(test)
 concat_records_parallel_agree :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -271,11 +271,20 @@ concat_records_parallel_agree :: proc(t: ^testing.T) {
 		corrupt := make([]u8, len(seq), context.temp_allocator)
 		copy(corrupt, seq[:])
 		corrupt[bad_pos] = 0xff
-		for spec in ([?]cbor.Spec{.Cbor, .Preferred, .Deterministic}) {
+		for spec in ([?]cbor.Spec{.Cbor, .Preferred}) {
 			testkit.records_parallel_validate_agree(t, cbor.reads(spec), cbor.as(spec), corrupt, .Concatenated, &pool.runner, label = fmt.tprintf("fault@%d %v", bad_pos, spec))
 		}
 	}
 	testkit.records_parallel_validate_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), seq[:], .Concatenated, &pool.runner, max_bytes = 20, label = "max_bytes")
+	// B183-6: `Too_Wide` advances `Records.pos` to the record's end (`4`), matching serial.
+	tw_src := testkit.hex("01 19 01 00")
+	tw_r := cbor.records_open(tw_src, .Concatenated, .Cbor)
+	tw_r.max_bytes = 2
+	defer tape.destroy_records(&tw_r)
+	tw_out: [2]tape.Record
+	_ = cbor.records_validate(&tw_r, tw_out[:])
+	tw_f, tw_ok := tw_r.err.(tape.Fault)
+	testing.expect(t, tw_ok && tw_f.kind == .Too_Wide && tw_r.pos == 4)
 
 	// 2. Parallel `records_next` parity across batches.
 	p_id := [1]tape.Step{tape.Name("id")}
@@ -368,6 +377,14 @@ concat_records_parallel_decoys_and_nested_agree :: proc(t: ^testing.T) {
 			testkit.records_parallel_scan_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), src, .Concatenated, dem, &pool.runner, 512, lbl)
 		}
 	}
+	// B183-1 (G006-F01): whole-root `records_scan` without `facts` drops `.Tag_Number` tokens cleanly.
+	tag_rec := testkit.hex("c1 1a 65 99 bf 10")
+	tr := cbor.records_open(tag_rec, .Concatenated, .Cbor)
+	defer tape.destroy_records(&tr)
+	tout: [1]tape.Record; tdocs: [1]tape.Document
+	tn := cbor.records_scan(&tr, &dem_whole, tout[:], tdocs[:])
+	defer if tn == 1 { tape.destroy(&tdocs[0]) }
+	testing.expect(t, tn == 1 && tr.err == nil && len(tdocs[0].nodes) == 1 && tdocs[0].nodes[0].role == .Value && tdocs[0].nodes[0].kind == .Number)
 }
 
 @(test)

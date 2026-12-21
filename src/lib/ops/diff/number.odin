@@ -88,6 +88,22 @@ plain_decimal_node :: proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runt
 	return v, true, ok
 }
 
+@(private = "file", cold, require_results)
+raw_bytes_val :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> Num_Val #no_bounds_check {
+	t := doc.nodes[at]
+	return {kind = .Raw_Bytes, raw = string(tape.span_bytes(doc, t.lo, t.n))}
+}
+
+@(private = "file", cold, require_results)
+decode_decimal_node :: proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8, alloc: runtime.Allocator) -> (v: Num_Val, s: string, decoded, parsed: bool) #no_bounds_check {
+	owned: []u8
+	s, owned, decoded = decode_number_text(doc, at, buf, alloc)
+	if decoded {
+		v, parsed = parse_decimal_val(s, owned, buf, alloc)
+	}
+	return
+}
+
 // Normalizes a `.Float` node by exact decimal text when available, falling back to IEEE `±Inf` / `NaN` or shortest
 // round-trip decimal for binary floats.
 // Invariant: `at` is a valid index in `doc.nodes`.
@@ -102,10 +118,8 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 		}
 	} else {
 		buf: [256]u8 = ---
-		if s, owned, sok := decode_number_text(doc, at, buf[:], alloc); sok {
-			if dv, dok := parse_decimal_val(s, owned, buf[:], alloc); dok {
-				return dv
-			}
+		if dv, _, _, dok := decode_decimal_node(doc, at, buf[:], alloc); dok {
+			return dv
 		}
 	}
 	if math.is_inf(f) {
@@ -119,8 +133,7 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 			}
 		}
 	}
-	t := doc.nodes[at]
-	return {kind = .Raw_Bytes, raw = string(tape.span_bytes(doc, t.lo, t.n))}
+	return raw_bytes_val(doc, at)
 }
 
 // Decodes a `.Wide` number node into a decimal (or `±Inf`/`NaN`/`.Raw_Bytes`) value.
@@ -130,13 +143,12 @@ node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index,
 	if v, _, ok := plain_decimal_node(doc, at, alloc); ok {
 		return v
 	}
-	t := doc.nodes[at]
 	buf: [256]u8 = ---
-	s, owned, decoded := decode_number_text(doc, at, buf[:], alloc)
+	v, s, decoded, parsed := decode_decimal_node(doc, at, buf[:], alloc)
 	if !decoded {
-		return {kind = .Raw_Bytes, raw = string(tape.span_bytes(doc, t.lo, t.n))}
+		return raw_bytes_val(doc, at)
 	}
-	if v, ok := parse_decimal_val(s, owned, buf[:], alloc); ok {
+	if parsed {
 		return v
 	}
 	f := spell.wide_double(transmute([]u8)s)
@@ -146,7 +158,7 @@ node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index,
 	if math.is_inf(f) {
 		return {kind = .Neg_Inf if math.sign_bit(f) else .Pos_Inf}
 	}
-	return {kind = .Raw_Bytes, raw = string(tape.span_bytes(doc, t.lo, t.n))}
+	return raw_bytes_val(doc, at)
 }
 
 @(private = "file", cold, require_results)

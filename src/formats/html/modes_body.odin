@@ -119,7 +119,7 @@ body_start_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 	case .Noscript:
 		if t.scripting { text_element(t, tok, .Rawtext) } else { reconstruct(t); insert_for(t, tok) }
 	case .Selectedcontent:
-		reconstruct(t); insert_for(t, tok); t.selected = true
+		reconstruct(t); insert_for(t, tok); t.selected = true; t.sel_cache.sel = 0
 	case .Select:
 		if in_select_context(t) { misplaced(t, .Unexpected_Start_Tag); return false }
 		if in_scope(t, {.Select}) { misplaced(t, .Unexpected_Start_Tag); pop_until(t, {.Select}); return false }

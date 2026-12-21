@@ -17,40 +17,27 @@ no_text_err :: #force_no_inline proc "contextless" (w: ^write.Tree, at: tape.Nod
 }
 
 @(private, require_results)
-bytes_push :: #force_inline proc(dst: ^[dynamic]u8, raw: []u8) -> runtime.Allocator_Error #no_bounds_check {
-	n := len(raw)
+push_slice :: #force_inline proc(dst: ^[dynamic]$T, items: []T) -> runtime.Allocator_Error #no_bounds_check {
+	n := len(items)
 	if n == 0 {
 		return nil
 	}
 	cur := len(dst^)
 	if cap(dst^) - cur >= n {
-		kernel.copy_short(raw_data(dst^)[cur:], raw_data(raw), n)
+		when T == u8 {
+			kernel.copy_short(raw_data(dst^)[cur:], raw_data(items), n)
+		} else {
+			copy(raw_data(dst^)[cur:cur + n], items)
+		}
 		(^runtime.Raw_Dynamic_Array)(dst).len = cur + n
 		return nil
 	}
-	return bytes_push_slow(dst, raw)
+	return push_slice_slow(dst, items)
 }
 
 @(private = "file", cold, require_results)
-bytes_push_slow :: #force_no_inline proc(dst: ^[dynamic]u8, raw: []u8) -> runtime.Allocator_Error {
-	append(dst, ..raw) or_return
-	return nil
-}
-
-@(private = "file", require_results)
-span_push :: #force_inline proc(dst: ^[dynamic]Cell_Span, sp: Cell_Span) -> runtime.Allocator_Error #no_bounds_check {
-	cur := len(dst^)
-	if cur < cap(dst^) {
-		raw_data(dst^)[cur] = sp
-		(^runtime.Raw_Dynamic_Array)(dst).len = cur + 1
-		return nil
-	}
-	return span_push_slow(dst, sp)
-}
-
-@(private = "file", cold, require_results)
-span_push_slow :: #force_no_inline proc(dst: ^[dynamic]Cell_Span, sp: Cell_Span) -> runtime.Allocator_Error {
-	append(dst, sp) or_return
+push_slice_slow :: #force_no_inline proc(dst: ^[dynamic]$T, items: []T) -> runtime.Allocator_Error {
+	append(dst, ..items) or_return
 	return nil
 }
 
@@ -58,7 +45,8 @@ span_push_slow :: #force_no_inline proc(dst: ^[dynamic]Cell_Span, sp: Cell_Span)
 append_escaped_span :: proc(b: ^Grid_Builder, dst: ^[dynamic]Cell_Span, raw: string, kind: Cell_Kind = .Text) -> write.Error {
 	lo := len(b.grid.text_buf)
 	width := append_escaped(&b.grid.text_buf, transmute([]u8)raw, b.mode) or_return
-	span_push(dst, Cell_Span{lo = lo, n = len(b.grid.text_buf) - lo, width = width, kind = kind}) or_return
+	sp := [1]Cell_Span{{lo = lo, n = len(b.grid.text_buf) - lo, width = width, kind = kind}}
+	push_slice(dst, sp[:]) or_return
 	return nil
 }
 
@@ -66,14 +54,16 @@ append_escaped_span :: proc(b: ^Grid_Builder, dst: ^[dynamic]Cell_Span, raw: str
 @(private, require_results)
 append_raw_span :: proc(b: ^Grid_Builder, dst: ^[dynamic]Cell_Span, raw: string, kind: Cell_Kind = .Text) -> write.Error {
 	lo := len(b.grid.text_buf)
-	bytes_push(&b.grid.text_buf, transmute([]u8)raw) or_return
-	span_push(dst, Cell_Span{lo = lo, n = len(raw), width = len(raw), kind = kind}) or_return
+	push_slice(&b.grid.text_buf, transmute([]u8)raw) or_return
+	sp := [1]Cell_Span{{lo = lo, n = len(raw), width = len(raw), kind = kind}}
+	push_slice(dst, sp[:]) or_return
 	return nil
 }
 
 @(private, require_results)
 append_absent_cell :: proc(b: ^Grid_Builder) -> write.Error {
-	span_push(&b.grid.cells, Cell_Span{kind = .Empty}) or_return
+	sp := [1]Cell_Span{{kind = .Empty}}
+	push_slice(&b.grid.cells, sp[:]) or_return
 	return nil
 }
 
@@ -277,25 +267,16 @@ append_json_raw_quoted :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocato
 	return nil
 }
 
-@(private = "file")
-any_bad_lane :: #force_inline proc "contextless" (v: #simd[16]u8) -> bool {
-	when ODIN_ARCH == .arm64 {
-		return simd.reduce_max(v) != 0
-	} else {
-		return transmute(u16)simd.extract_msbs(v) != 0
-	}
-}
-
 // Returns the first index in `p[:n]` needing escaping (or `< 0` if all bytes are clean printable ASCII).
 // Invariant: `n > 0`; `i + 16 <= n` and `n >= 16` bound all 16-byte SIMD loads.
 @(private = "file", require_results)
 find_escape_byte :: #force_inline proc "contextless" (p: [^]u8, n: int, $MD: bool) -> int #no_bounds_check {
 	bad_vec :: #force_inline proc "contextless" (v: #simd[16]u8) -> bool {
-		bad := simd.lanes_ge(v - 0x20, 0x5F)
+		bad := kernel.control_or_high(v, true)
 		when MD {
 			bad = simd.bit_or(bad, simd.lanes_eq(simd.bit_or(v, 0x20), 0x7C))
 		}
-		return any_bad_lane(bad)
+		return !kernel.all_zero(bad)
 	}
 	if n >= 16 {
 		i := 0
@@ -339,7 +320,7 @@ append_escaped :: proc(dst: ^[dynamic]u8, raw: []u8, mode: Mode) -> (width: int,
 	if first >= 0 {
 		return append_escaped_slow(dst, raw, first, is_md)
 	}
-	bytes_push(dst, raw) or_return
+	push_slice(dst, raw) or_return
 	return n, nil
 }
 

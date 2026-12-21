@@ -172,6 +172,15 @@ extract_slurp_fold_hint :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocato
 }
 
 @(private = "file")
+clone_steps :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> (out: []tape.Step, ok: bool) {
+	if len(steps) == 0 {
+		return nil, true
+	}
+	cloned, cerr := slice.clone(steps, allocator)
+	return cloned, cerr == nil
+}
+
+@(private = "file")
 extract_array_fold_hint :: proc(a: ^Analyzer, root: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
 	steps := make([dynamic]tape.Step, 0, 4, a.scratch)
 	c := root
@@ -179,15 +188,9 @@ extract_array_fold_hint :: proc(a: ^Analyzer, root: ^Node, plan: ^Plan, allocato
 		c = c.b
 	}
 	if is_length_call(c) {
-		pfx: []tape.Step
-		if len(steps) > 0 {
-			cloned, cerr := slice.clone(steps[:], allocator)
-			if cerr != nil {
-				return
-			}
-			pfx = cloned
+		if pfx, ok := clone_steps(steps[:], allocator); ok {
+			plan.hints.fold = {kind = .Count, source = .Array_Prefix, prefix = pfx}
 		}
-		plan.hints.fold = {kind = .Count, source = .Array_Prefix, prefix = pfx}
 		return
 	}
 	if c != nil && c.kind == .Pipe && is_length_call(c.b) && c.a != nil {
@@ -195,13 +198,9 @@ extract_array_fold_hint :: proc(a: ^Analyzer, root: ^Node, plan: ^Plan, allocato
 		if !ok {
 			return
 		}
-		pfx: []tape.Step
-		if len(steps) > 0 {
-			cloned, cerr := slice.clone(steps[:], allocator)
-			if cerr != nil {
-				return
-			}
-			pfx = cloned
+		pfx, pok := clone_steps(steps[:], allocator)
+		if !pok {
+			return
 		}
 		if kind == .Count {
 			plan.hints.fold = {kind = .Count, source = .Array_Prefix, prefix = pfx}
@@ -234,18 +233,16 @@ extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool,
 	}
 	if body.kind == .Pipe && is_length_call(body.b) {
 		if collect_static_steps(body.a, &steps, .Names) && len(steps) > 0 {
-			prefix, perr := slice.clone(steps[:], allocator)
-			if perr != nil {
-				return
+			if prefix, pok := clone_steps(steps[:], allocator); pok {
+				plan.hints.split = {kind = .Length, prefix = prefix}
 			}
-			plan.hints.split = {kind = .Length, prefix = prefix}
 			return
 		}
 		clear(&steps)
 		if body.a.kind == .Array && body.a.a != nil {
 			if each, borrowed, ok := split_iterate_prefix(a, body.a.a, &steps, owned, allocator); ok {
-				prefix, perr := slice.clone(steps[:], allocator)
-				if perr != nil {
+				prefix, pok := clone_steps(steps[:], allocator)
+				if !pok {
 					return
 				}
 				each_d := finalize_need(a, demand_node(a, each, {}, nil), allocator) if each != nil else query.Source_Demand{}
@@ -257,8 +254,8 @@ extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool,
 	}
 	clear(&steps)
 	if each, tail, borrowed, ok := split_collect(a, body, &steps, owned, allocator); ok {
-		prefix, perr := slice.clone(steps[:], allocator)
-		if perr != nil {
+		prefix, pok := clone_steps(steps[:], allocator)
+		if !pok {
 			return
 		}
 		tail_elem := unwrap_container_need(a, demand_node(a, tail, whole_need(.Identity), nil), false, "") if tail != nil else whole_need(.Identity)
@@ -269,8 +266,8 @@ extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool,
 	}
 	clear(&steps)
 	if each, borrowed, ok := split_iterate_prefix(a, body, &steps, owned, allocator); ok {
-		prefix, perr := slice.clone(steps[:], allocator)
-		if perr != nil {
+		prefix, pok := clone_steps(steps[:], allocator)
+		if !pok {
 			return
 		}
 		each_d := finalize_need(a, demand_node(a, each, whole_need(.Identity), nil), allocator) if each != nil else query.whole_demand(false, .Identity)
@@ -816,10 +813,9 @@ collect_jq_column_preds :: proc "contextless" (pred: ^Node, out: []query.Column_
 			lhs != nil && lhs.kind == .Field && (.Opt not_in lhs.flags) &&
 			lhs.a != nil && lhs.a.kind == .Identity && (.Opt not_in lhs.a.flags) {
 			out[n_out^] = query.Column_Pred{
-				column    = lhs.name,
-				op        = op,
-				sql_nulls = false,
-				literal   = pred.b.value,
+				column  = lhs.name,
+				op      = op,
+				literal = pred.b.value,
 			}
 			n_out^ += 1
 			return true
@@ -865,14 +861,8 @@ extract_column_preds :: proc(body: ^Node, plan: ^Plan, allocator: runtime.Alloca
 
 @(private = "file")
 is_direct_field_expr :: proc "contextless" (n: ^Node) -> bool {
-	if n == nil {
-		return false
-	}
-	if n.kind == .Field {
-		return n.a != nil && n.a.kind == .Identity
-	}
-	if n.kind == .Index && n.a != nil && n.a.kind == .Identity && n.b != nil && n.b.kind == .Literal {
-		return query.type_of(n.b.value) == .String
+	if _, ok := single_root_field(n); ok {
+		return true
 	}
 	return false
 }

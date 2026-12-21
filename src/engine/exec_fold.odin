@@ -13,8 +13,14 @@ import "stury:lib/query"
 // Every mode validates the bytes it reads before emitting; unless `stop_early`, trailing records are validated too.
 
 @(private = "file")
+fold_is_records :: #force_inline proc "contextless" (fold: ^query.Fold_Hint, dec: ^Decision) -> bool {
+	return (fold.source == .Records && dec.framing != .Single) ||
+		(fold.source == .Array_Prefix && len(fold.prefix) == 0 && dec.slurp && dec.framing != .Single)
+}
+
+@(private = "file")
 fold_root_array_prefix :: #force_inline proc "contextless" (fold: ^query.Fold_Hint, dec: ^Decision) -> bool {
-	return fold.source == .Array_Prefix || (fold.source == .Records && dec.framing == .Single)
+	return !fold_is_records(fold, dec)
 }
 
 @(private)
@@ -87,24 +93,18 @@ open_fold_records :: proc(
 ) {
 	tf: tape.Framing
 	path: []tape.Step
-	switch fold.source {
-	case .Array_Prefix:
+	if fold_is_records(fold, dec) {
+		framed: bool
+		tf, framed = to_tape_framing(dec.framing)
+		if !framed {
+			return nil, {}, true, false
+		}
+	} else {
+		if fold.source == .Records && len(fold.prefix) != 0 {
+			return nil, {}, true, false
+		}
 		tf = .Elements
 		path = fold.prefix
-	case .Records:
-		if dec.framing == .Single {
-			if len(fold.prefix) != 0 {
-				return nil, {}, true, false
-			}
-			tf = .Elements
-			path = nil
-		} else {
-			framed: bool
-			tf, framed = to_tape_framing(dec.framing)
-			if !framed {
-				return nil, {}, true, false
-			}
-		}
 	}
 	r, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, ro, path, opts)
 	if !open_ok {
@@ -234,6 +234,25 @@ eval_fold_pred_record :: proc(
 // ---- `.Count`
 
 @(private = "file")
+fold_prefix_end :: proc(
+	recs: ^tape.Records,
+	dec: ^Decision,
+	plan: ^query.Plan,
+	fold: ^query.Fold_Hint,
+	src: []u8,
+	opts: ^Exec_Options,
+	count: u64,
+	res: ^Exec_Result,
+) -> (handled: bool, out: Exec_Result) {
+	if fb, herr := check_prefix_records_end(recs, dec, src, fold_root_array_prefix(fold, dec), fold.prefix, opts, count, res); fb {
+		return true, fold_fallback(plan, dec, src, opts)
+	} else if herr {
+		return true, res^
+	}
+	return false, {}
+}
+
+@(private = "file")
 exec_fold_count :: proc(
 	plan: ^query.Plan,
 	dec: ^Decision,
@@ -247,7 +266,7 @@ exec_fold_count :: proc(
 	track_stats := opts.stats != nil
 
 	// O(1) columnar metadata count (Parquet footer / Arrow IPC batches) for both SQL and slurp count.
-	if fold.source == .Records && dec.framing == .Elements && !opts.skip_bad && opts.read.budget == {} && opts.read.pieces == nil {
+	if fold_is_records(fold, dec) && dec.framing == .Elements && !opts.skip_bad && opts.read.budget == {} && opts.read.pieces == nil {
 		t_parse := stats_tick_now() if track_stats else {}
 		n, supported, cerr := count_rows(src, dec.spec, opts.read, opts.allocator)
 		if supported {
@@ -266,7 +285,7 @@ exec_fold_count :: proc(
 		}
 	}
 
-	if fold.source == .Records && dec.parallel && opts.read.pieces == nil {
+	if fold_is_records(fold, dec) && dec.parallel && opts.read.pieces == nil {
 		if pres, handled := exec_fold_json_parallel(plan, dec, src, fold, nil, opts); handled {
 			return pres
 		}
@@ -284,11 +303,7 @@ exec_fold_count :: proc(
 		return res
 	}
 	total_recs := u64(recs.index)
-	if fb, herr := check_prefix_records_end(recs, dec, src, fold_root_array_prefix(fold, dec), fold.prefix, opts, total_recs, &res); fb {
-		return fold_fallback(plan, dec, src, opts)
-	} else if herr {
-		return res
-	}
+	if done, fout := fold_prefix_end(recs, dec, plan, fold, src, opts, total_recs, &res); done { return fout }
 	good_count := total_recs - res.bad_records if total_recs >= res.bad_records else 0
 	res.records = total_recs
 	finish_emit_total(good_count, opts, &res)
@@ -323,7 +338,7 @@ exec_fold_count_if :: proc(
 		tape.destroy_demand(&dem)
 	}
 
-	if fold.source == .Records && dec.parallel && opts.read.pieces == nil {
+	if fold_is_records(fold, dec) && dec.parallel && opts.read.pieces == nil {
 		if pres, handled := exec_fold_json_parallel(plan, dec, src, fold, &dem, opts); handled {
 			return pres
 		}
@@ -374,11 +389,7 @@ exec_fold_count_if :: proc(
 		}
 	}
 
-	if fb, herr := check_prefix_records_end(recs, dec, src, fold_root_array_prefix(fold, dec), fold.prefix, opts, res.records, &res); fb {
-		return fold_fallback(plan, dec, src, opts)
-	} else if herr {
-		return res
-	}
+	if done, fout := fold_prefix_end(recs, dec, plan, fold, src, opts, res.records, &res); done { return fout }
 	finish_emit_total(matched_count, opts, &res)
 	if track_stats {
 		stats_flush(opts.stats, tot_nodes, res.records, matched_count, res.records - matched_count if res.records >= matched_count else 0)
@@ -798,11 +809,7 @@ exec_fold_select :: proc(
 		}
 	}
 	total_recs := u64(recs.index)
-	if fb, herr := check_prefix_records_end(recs, dec, src, fold_root_array_prefix(fold, dec), fold.prefix, opts, total_recs, &res); fb {
-		return fold_fallback(plan, dec, src, opts)
-	} else if herr {
-		return res
-	}
+	if done, fout := fold_prefix_end(recs, dec, plan, fold, src, opts, total_recs, &res); done { return fout }
 	res.records = total_recs
 
 	// Clean EOF reached: now build/emit the single selected record (or `nil` -> `null` when empty/out-of-range).
@@ -987,11 +994,7 @@ exec_fold_first_if :: proc(
 		}
 	}
 
-	if fb, herr := check_prefix_records_end(recs, dec, src, fold_root_array_prefix(fold, dec), fold.prefix, opts, res.records, &res); fb {
-		return fold_fallback(plan, dec, src, opts)
-	} else if herr {
-		return res
-	}
+	if done, fout := fold_prefix_end(recs, dec, plan, fold, src, opts, res.records, &res); done { return fout }
 	if fold.absent_on_empty {
 		if track_stats {
 			stats_add_records(opts.stats, res.records, 0, 0)
@@ -1291,11 +1294,7 @@ exec_fold_aggregate :: proc(
 		}
 	}
 
-	if fb, herr := check_prefix_records_end(recs, dec, src, fold_root_array_prefix(fold, dec), fold.prefix, opts, res.records, &res); fb {
-		return fold_fallback(plan, dec, src, opts)
-	} else if herr {
-		return res
-	}
+	if done, fout := fold_prefix_end(recs, dec, plan, fold, src, opts, res.records, &res); done { return fout }
 
 	has_value := acc.count > 0 if is_sum_avg else ext.has
 	if !has_value && fold.absent_on_empty {

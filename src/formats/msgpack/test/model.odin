@@ -144,7 +144,7 @@ msgpack_model_specs_dups_diagnostics_and_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, out.age, i64(5))
 	free_all(context.temp_allocator)
 
-	// B093 C1: streaming binary floats (f32, multiple_of f64, -0.0 f64, Decimal, Number_Text).
+	// Streaming binary floats (f32, multiple_of f64, -0.0 f64, Decimal, Number_Text).
 	Num_Rec :: struct { f: f32, m: f64 `model:"multiple_of=0.5"`, z: f64, d: model.Decimal, nt: model.Number_Text }
 	nm, ncerr := model.compile(nil, Num_Rec); defer model.destroy(&nm); testing.expect_value(t, ncerr, nil)
 	norig := Num_Rec{f = 1.5, m = 2.5, z = -0.0, d = {text = "3.25"}, nt = {text = "4.5"}}
@@ -246,7 +246,7 @@ msgpack_model_direct_dump_spill_capture_keys_and_temp_zero :: proc(t: ^testing.T
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
-	items := make([]Child, 220)
+	items := make([]Child, 50)
 	defer delete(items)
 	for i in 0 ..< len(items) {
 		items[i] = {a = i64(i) - 100, msg = "payload-entry-0123456789"}

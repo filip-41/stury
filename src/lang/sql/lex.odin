@@ -5,10 +5,8 @@ import "core:slice"
 import "stury:lib/base/spell"
 import "stury:lib/query"
 
-// Zero-allocation stateless SQL lexer.
-// Supports case-insensitive ASCII keywords, `--` line comments, nested `/* ... */` block comments,
-// `'...'` single-quoted string literals (`''` escape), `"..."` / `` `...` `` quoted identifiers,
-// integer/float numbers (including scientific notation), and SQL operators.
+// SQL query lexer wrapper over `stury:lib/base/spell`'s shared SQL lexer (`Strict` dialect)
+// plus `~<lang>{...}` embedded-query scanning and owned quote decoding.
 
 @(private)
 Token_Kind :: enum u8 {
@@ -45,133 +43,38 @@ Token_Kind :: enum u8 {
 
 @(private)
 Token :: struct {
-	lo:    u32,
-	hi:    u32,
-	kind:  Token_Kind,
-	quote: u8,
+	lo:      u32,
+	hi:      u32,
+	tag_hi:  u32,
+	body_lo: u32,
+	body_hi: u32,
+	kind:    Token_Kind,
+	quote:   u8,
 }
 
 @(private)
 Lexer :: struct {
-	src:     []u8,
-	pos:     int,
-	err_msg: string,
+	using inner: spell.Sql_Lexer,
 }
 
 @(private)
-lexer_init :: proc "contextless" (l: ^Lexer, src: []u8) {
-	l^ = {src = src}
-}
-
-@(private = "file")
-is_ident_start :: #force_inline proc "contextless" (c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
-}
-
-@(private = "file")
-is_digit :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c >= '0' && c <= '9'
-}
-
-@(private = "file")
-is_ident_cont :: #force_inline proc "contextless" (c: u8) -> bool {
-	return is_ident_start(c) || is_digit(c)
-}
-
-@(private = "file")
-skip_ws_and_comments :: proc "contextless" (l: ^Lexer) -> int {
-	for l.pos < len(l.src) {
-		c := l.src[l.pos]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v' {
-			l.pos += 1
-			continue
-		}
-		if l.pos == 0 && spell.bom_length(l.src) > 0 {
-			l.pos += 3
-			continue
-		}
-		if c == '-' && l.pos + 1 < len(l.src) && l.src[l.pos + 1] == '-' {
-			l.pos += 2
-			for l.pos < len(l.src) && l.src[l.pos] != '\n' {
-				l.pos += 1
-			}
-			continue
-		}
-		if c == '/' && l.pos + 1 < len(l.src) && l.src[l.pos + 1] == '*' {
-			start := l.pos
-			l.pos += 2
-			depth := 1
-			for l.pos < len(l.src) && depth > 0 {
-				if l.pos + 1 < len(l.src) && l.src[l.pos] == '/' && l.src[l.pos + 1] == '*' {
-					depth += 1
-					l.pos += 2
-				} else if l.pos + 1 < len(l.src) && l.src[l.pos] == '*' && l.src[l.pos + 1] == '/' {
-					depth -= 1
-					l.pos += 2
-				} else {
-					l.pos += 1
-				}
-			}
-			if depth > 0 {
-				l.err_msg = "unterminated block comment"
-				return start
-			}
-			continue
-		}
-		break
-	}
-	return -1
+lexer_init :: #force_inline proc "contextless" (l: ^Lexer, src: []u8) {
+	spell.sql_lexer_init(&l.inner, src, .Strict)
 }
 
 @(private)
 lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
-	if fail_at := skip_ws_and_comments(l); fail_at >= 0 {
-		return {kind = .Error, lo = u32(fail_at), hi = u32(l.pos)}
-	}
-	if l.pos >= len(l.src) {
-		return {kind = .Eof, lo = u32(l.pos), hi = u32(l.pos)}
-	}
-
 	pos := l.pos
-	c := l.src[pos]
-	has_next := pos + 1 < len(l.src)
-
-	if c == '\'' {
-		return scan_quoted(l, '\'', pos, .String)
+	n := len(l.src)
+	for pos < n && spell.sql_is_ws(l.src[pos]) {
+		pos += 1
 	}
-	if c == '"' || c == '`' {
-		return scan_quoted(l, c, pos, .Quoted_Ident)
-	}
-	if is_digit(c) || (c == '.' && has_next && is_digit(l.src[pos + 1])) {
-		return scan_number(l, pos)
-	}
-	if is_ident_start(c) {
-		end := pos + 1
-		for end < len(l.src) && is_ident_cont(l.src[end]) {
-			end += 1
-		}
-		l.pos = end
-		return {kind = .Ident, lo = u32(pos), hi = u32(end)}
-	}
-
-	l.pos += 1
-	switch c {
-	case '(': return {kind = .LParen, lo = u32(pos), hi = u32(l.pos)}
-	case ')': return {kind = .RParen, lo = u32(pos), hi = u32(l.pos)}
-	case '[': return {kind = .LBracket, lo = u32(pos), hi = u32(l.pos)}
-	case ']': return {kind = .RBracket, lo = u32(pos), hi = u32(l.pos)}
-	case ',': return {kind = .Comma, lo = u32(pos), hi = u32(l.pos)}
-	case ';': return {kind = .Semi, lo = u32(pos), hi = u32(l.pos)}
-	case '.': return {kind = .Dot, lo = u32(pos), hi = u32(l.pos)}
-	case '+': return {kind = .Plus, lo = u32(pos), hi = u32(l.pos)}
-	case '-': return {kind = .Minus, lo = u32(pos), hi = u32(l.pos)}
-	case '*': return {kind = .Star, lo = u32(pos), hi = u32(l.pos)}
-	case '/': return {kind = .Slash, lo = u32(pos), hi = u32(l.pos)}
-	case '%': return {kind = .Percent, lo = u32(pos), hi = u32(l.pos)}
-	case '~':
-		if l.pos < len(l.src) && query.is_embed_tag_start(l.src[l.pos]) {
+	l.pos = pos
+	if pos < n && l.src[pos] == '~' {
+		l.pos = pos + 1
+		if l.pos < n && query.is_embed_tag_start(l.src[l.pos]) {
 			tag_end := l.pos + 1
-			for tag_end < len(l.src) && query.is_embed_tag_byte(l.src[tag_end]) {
+			for tag_end < n && query.is_embed_tag_byte(l.src[tag_end]) {
 				tag_end += 1
 			}
 			tag := string(l.src[l.pos:tag_end])
@@ -179,120 +82,61 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 				l.pos = res.end_pos
 				if res.err == .Unterminated {
 					l.err_msg = "unterminated ~<lang>{...} embedded query"
-					return {kind = .Error, lo = u32(pos), hi = u32(min(tag_end + 1, len(l.src)))}
+					return {kind = .Error, lo = u32(pos), hi = u32(min(tag_end + 1, n))}
 				}
 				if res.err == .Depth_Exceeded {
 					l.err_msg = "embedded query nesting exceeds depth limit"
 					return {kind = .Error, lo = u32(pos), hi = u32(res.end_pos)}
 				}
-				return {kind = .Embed_Raw, lo = u32(pos), hi = u32(res.end_pos)}
+				return {kind = .Embed_Raw, lo = u32(pos), hi = u32(res.end_pos), tag_hi = u32(tag_end), body_lo = u32(res.body_lo), body_hi = u32(res.body_hi)}
 			}
 		}
 		return {kind = .Tilde, lo = u32(pos), hi = u32(l.pos)}
-	case '=':
-		return {kind = .Eq, lo = u32(pos), hi = u32(l.pos)}
-	case '<':
-		if l.pos < len(l.src) && l.src[l.pos] == '=' {
-			l.pos += 1
-			return {kind = .Le, lo = u32(pos), hi = u32(l.pos)}
-		}
-		if l.pos < len(l.src) && l.src[l.pos] == '>' {
-			l.pos += 1
-			return {kind = .Ne, lo = u32(pos), hi = u32(l.pos)}
-		}
-		return {kind = .Lt, lo = u32(pos), hi = u32(l.pos)}
-	case '>':
-		if l.pos < len(l.src) && l.src[l.pos] == '=' {
-			l.pos += 1
-			return {kind = .Ge, lo = u32(pos), hi = u32(l.pos)}
-		}
-		return {kind = .Gt, lo = u32(pos), hi = u32(l.pos)}
-	case '!':
-		if l.pos < len(l.src) && l.src[l.pos] == '=' {
-			l.pos += 1
-			return {kind = .Ne, lo = u32(pos), hi = u32(l.pos)}
-		}
-		l.err_msg = "unexpected '!'"
-		return {kind = .Error, lo = u32(pos), hi = u32(l.pos)}
-	case '|':
-		if l.pos < len(l.src) && l.src[l.pos] == '|' {
-			l.pos += 1
-			return {kind = .Concat, lo = u32(pos), hi = u32(l.pos)}
-		}
-		l.err_msg = "unexpected '|' (use '||' for string concatenation)"
-		return {kind = .Error, lo = u32(pos), hi = u32(l.pos)}
-	case ':':
-		if l.pos < len(l.src) && l.src[l.pos] == ':' {
-			l.pos += 1
-			return {kind = .Cast, lo = u32(pos), hi = u32(l.pos)}
-		}
-		l.err_msg = "unexpected ':'"
-		return {kind = .Error, lo = u32(pos), hi = u32(l.pos)}
 	}
-	l.err_msg = "unexpected character"
-	return {kind = .Error, lo = u32(pos), hi = u32(l.pos)}
-}
-
-@(private = "file")
-scan_quoted :: proc "contextless" (l: ^Lexer, q: u8, pos: int, kind: Token_Kind) -> Token {
-	l.pos = pos + 1
-	content_lo := u32(l.pos)
-	for l.pos < len(l.src) {
-		ch := l.src[l.pos]
-		l.pos += 1
-		if ch == q {
-			if l.pos < len(l.src) && l.src[l.pos] == q {
-				l.pos += 1
-				continue
-			}
-			return {kind = kind, lo = content_lo, hi = u32(l.pos - 1), quote = q}
+	st := spell.sql_lexer_next_dialect(&l.inner, .Strict)
+	kind: Token_Kind
+	switch st.kind {
+	case .Eof:          kind = .Eof
+	case .Error:        kind = .Error
+	case .Ident:        kind = .Ident
+	case .Quoted_Ident: kind = .Quoted_Ident
+	case .String:       kind = .String
+	case .Number:       kind = .Float if st.is_float else .Int
+	case .LParen:       kind = .LParen
+	case .RParen:       kind = .RParen
+	case .LBracket:     kind = .LBracket
+	case .RBracket:     kind = .RBracket
+	case .Comma:        kind = .Comma
+	case .Semi:         kind = .Semi
+	case .Dot:          kind = .Dot
+	case .Eq:           kind = .Eq
+	case .Neq:          kind = .Ne
+	case .Lt:           kind = .Lt
+	case .Lte:          kind = .Le
+	case .Gt:           kind = .Gt
+	case .Gte:          kind = .Ge
+	case .Plus:         kind = .Plus
+	case .Minus:        kind = .Minus
+	case .Star:         kind = .Star
+	case .Slash:        kind = .Slash
+	case .Percent:      kind = .Percent
+	case .Concat:       kind = .Concat
+	case .Cast:         kind = .Cast
+	case .Empty_Brackets, .Op:
+		switch l.src[st.lo] {
+		case '!': l.err_msg = "unexpected '!'"
+		case '|': l.err_msg = "unexpected '|' (use '||' for string concatenation)"
+		case ':': l.err_msg = "unexpected ':'"
+		case:     l.err_msg = "unexpected character"
 		}
+		return {kind = .Error, lo = st.lo, hi = st.hi}
 	}
-	l.err_msg = "unterminated string literal" if kind == .String else "unterminated quoted identifier"
-	return {kind = .Error, lo = u32(pos), hi = u32(l.pos)}
-}
-
-@(private = "file")
-scan_number :: proc "contextless" (l: ^Lexer, pos: int) -> Token {
-	is_float := false
-	for l.pos < len(l.src) && is_digit(l.src[l.pos]) {
-		l.pos += 1
-	}
-	if l.pos < len(l.src) && l.src[l.pos] == '.' {
-		is_float = true
-		l.pos += 1
-		for l.pos < len(l.src) && is_digit(l.src[l.pos]) {
-			l.pos += 1
-		}
-	}
-	if l.pos < len(l.src) && (l.src[l.pos] == 'e' || l.src[l.pos] == 'E') {
-		is_float = true
-		l.pos += 1
-		if l.pos < len(l.src) && (l.src[l.pos] == '+' || l.src[l.pos] == '-') {
-			l.pos += 1
-		}
-		exp_start := l.pos
-		for l.pos < len(l.src) && is_digit(l.src[l.pos]) {
-			l.pos += 1
-		}
-		if l.pos == exp_start {
-			l.err_msg = "malformed numeric exponent"
-			return {kind = .Error, lo = u32(pos), hi = u32(l.pos)}
-		}
-	}
-	return {kind = .Float if is_float else .Int, lo = u32(pos), hi = u32(l.pos)}
+	return {kind = kind, lo = st.lo, hi = st.hi, quote = st.quote}
 }
 
 @(private)
 token_raw :: #force_inline proc "contextless" (src: []u8, tok: Token) -> string {
 	return string(src[tok.lo:tok.hi])
-}
-
-// Extracts the language tag token and raw body token from a `.Embed_Raw` token (`~lang{...}` or `~lang#{...}#`).
-@(private)
-embed_raw_parts :: proc "contextless" (src: []u8, tok: Token) -> (tag_tok: Token, body_tok: Token) {
-	tag_lo, tag_hi, body_lo, body_hi := query.embed_raw_parts(src, int(tok.lo), int(tok.hi), case_insensitive = true)
-	return {kind = .Ident, lo = u32(tag_lo), hi = u32(tag_hi)}, {kind = .Embed_Raw, lo = u32(body_lo), hi = u32(body_hi)}
 }
 
 @(private)

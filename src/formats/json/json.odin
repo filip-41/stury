@@ -28,9 +28,9 @@ CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Json_Numbers}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
-	.Json  = {name = "json", id = tape.FORMAT_ID_JSON, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
-	.Jsonc = {name = "jsonc", id = tape.FORMAT_ID_JSON + 1, facts = tape.COMMENTS, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
-	.Json5 = {name = "json5", id = tape.FORMAT_ID_JSON + 2, facts = tape.COMMENTS, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Json  = {name = "json", id = tape.FORMAT_ID_JSON, caps = CAPS, dups = .Last, bounds = tape.bounds_string_quoted, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Jsonc = {name = "jsonc", id = tape.FORMAT_ID_JSON + 1, facts = tape.COMMENTS, caps = CAPS, dups = .Last, bounds = tape.bounds_string_quoted, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Json5 = {name = "json5", id = tape.FORMAT_ID_JSON + 2, facts = tape.COMMENTS, caps = CAPS, dups = .Last, bounds = tape.bounds_string_quoted, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
 }
 
 // The format handle of `spec`, to read nodes of a text of `spec` with `tape.node_text` and `tape.node_number`, and to
@@ -41,13 +41,6 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 
 // Writes the message of `err`, an error of a read of `src`, into `buf` and returns it.
 error_message :: tape.error_message
-
-// The quote bytes around token `t`: 1 on each side of a quoted string, 0 around any other scalar.
-@(private)
-quotes :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
-	q := u8(t.kind == .String && t.spelling & tape.SPELLING_QUOTED != 0)
-	return q, q
-}
 
 // Returns the error in `src`, or nil when `src` is one text of `spec`. Only a text nesting past `WALK_LEVELS`
 // allocates, for its open levels. Needs `hook.READ_STACK` bytes of stack and faults on a thread with less. An optimized
@@ -77,9 +70,10 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, 
 build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(hook.READ_STACK)
 	// A text with foreign options takes the whole-text build, which refuses them.
-	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && len(src) >= tape.PARALLEL_FROM {
+	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && opts.budget.nodes == 0 && len(src) >= tape.PARALLEL_FROM {
 		return build_on_threads(src, spec, opts, allocator)
 	}
+	// `build` uses `tape.read_lax` instead of `json_lax` because `Builder` enforces `Budget.nodes` directly.
 	lax := tape.read_lax(opts)
 	switch spec {
 	case .Json:  if lax { return build_as(src, .Json, true, opts, allocator) }; return build_as(src, .Json, false, opts, allocator)
@@ -100,8 +94,8 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Json, r
 	lax := json_lax(opts)
 	switch spec {
 	case .Json:  if lax { return scan_as(src, demand, .Json, true, read, opts, allocator) }; return scan_as(src, demand, .Json, false, read, opts, allocator)
-	case .Jsonc: return scan_as(src, demand, .Jsonc, true, read, opts, allocator)
-	case .Json5: return scan_as(src, demand, .Json5, true, read, opts, allocator)
+	case .Jsonc: if lax { return scan_as(src, demand, .Jsonc, true, read, opts, allocator) }; return scan_as(src, demand, .Jsonc, false, read, opts, allocator)
+	case .Json5: if lax { return scan_as(src, demand, .Json5, true, read, opts, allocator) }; return scan_as(src, demand, .Json5, false, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{option = "spec"}
 }
@@ -120,7 +114,7 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	if opts.pieces != nil {
 		return piece_read(src, S, opts, h, regs, allocator, &ctx, on)
 	}
-	if opts.budget.steps != 0 || opts.budget.nodes != 0 {
+	if json_lax(opts) {
 		return walk_text(src, S, true, opts, h, regs, allocator, &ctx, on)
 	}
 	return walk_text(src, S, false, opts, h, regs, allocator, &ctx, on)

@@ -52,7 +52,7 @@ compile_dtd :: proc(
 		elem_done   = make([]bool, len(parsed.elements), sess.scratch),
 		pcdata_node = rules.NONE,
 	}
-	db_init(&c.b, &d, sess.out_alloc, allocator, sess.scratch, opts.budget, sess.budget_at, len(parsed.elements) + 32)
+	db_init(&c.b, &d, &sess, opts.budget, len(parsed.elements) + 32)
 	if len(parsed.elements) > 0 && (c.elem_nodes == nil || c.elem_done == nil) {
 		db_note_alloc_fail(&c.b)
 		return {}, db_final_error(&c.b)

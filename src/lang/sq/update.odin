@@ -2,7 +2,6 @@ package sq
 
 import "base:runtime"
 import "core:mem"
-import "core:slice"
 import "core:strings"
 import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
@@ -102,6 +101,27 @@ node_key_missing_from :: proc "contextless" (base_key: Node_Key, steps: []tape.S
 }
 
 @(private = "file")
+doc_step_node :: proc(doc: ^tape.Document, idx: int, step: tape.Step) -> (tape.Node_Index, tape.Presence) {
+	r := tape.Reader{doc = doc, index = doc_index_of(doc)}
+	#partial switch s in step {
+	case tape.Name:  return tape.member(r, tape.Node_Index(idx), string(s))
+	case tape.Index: return tape.element(r, tape.Node_Index(idx), int(s))
+	}
+	return tape.NO_NODE, .Missing
+}
+
+@(private = "file")
+canonical_missing_key :: proc(base_key: Node_Key, steps: []tape.Step) -> Node_Key {
+	cur, i := base_key, 0
+	for cur.kind == .Doc && cur.doc != nil && i < len(steps) {
+		next, pres := doc_step_node(cur.doc, cur.idx, steps[i])
+		if pres != .Found || next == tape.NO_NODE { break }
+		cur, i = node_key_doc(cur.doc, int(next)), i + 1
+	}
+	return node_key_missing_from(cur, steps[i:])
+}
+
+@(private = "file")
 doc_is_ancestor :: proc "contextless" (a, b: Node_Key) -> bool {
 	if a.kind != .Doc || b.kind != .Doc || a.doc == nil || a.doc != b.doc || a.idx == b.idx { return false }
 	if uint(a.idx) >= uint(len(a.doc.nodes)) || uint(b.idx) >= uint(len(b.doc.nodes)) { return false }
@@ -161,6 +181,8 @@ Update_Builder :: struct {
 	steps_used:        int,
 	intents:           Small_Vec(Update_Intent, 4),
 	doc:               ^tape.Document,
+	input_doc:         ^tape.Document,
+	has_input_doc:     bool,
 	parents:           []tape.Node_Index,
 	existing_keys:     map[Sibling_Key]bool,
 	repeated_keys:     map[Sibling_Key]bool,
@@ -354,7 +376,7 @@ resolved_destroy :: proc(ctx: ^Eval_Ctx, rv: ^Resolved_LValue) {
 @(private = "file")
 resolved_target_key :: proc(rv: ^Resolved_LValue) -> Node_Key {
 	if k, ok := node_key_value(rv.value); ok { return k }
-	if rv.has_base_key { return node_key_missing_from(rv.base_key, rv.steps) }
+	if rv.has_base_key { return canonical_missing_key(rv.base_key, rv.steps) }
 	return {kind = .Missing, hash = tape.text_hash64(nil)}
 }
 
@@ -420,9 +442,12 @@ resolve_lvalue :: proc(b: ^Update_Builder, lv: ^LValue) -> (rv: Resolved_LValue,
 	}
 
 	if doc, at, dok := query.value_origin_doc(current); dok && doc != nil {
+		if !b.has_input_doc || doc != b.input_doc {
+			return rv, ctx_raise(ctx, "update target is not in the input document")
+		}
 		rv.base_idx, rv.base_key, rv.has_base_key = int(at), node_key_doc(doc, int(at)), true
 		if b.doc == nil { b.doc = doc }
-	} else if rv.root_is_input || current.kind == .Absent {
+	} else if rv.root_is_input {
 		rv.base_idx, rv.base_key, rv.has_base_key = -1, {kind = .Root}, true
 	} else {
 		return rv, ctx_raise(ctx, "update target is not document-backed")
@@ -457,7 +482,7 @@ resolve_lvalue :: proc(b: ^Update_Builder, lv: ^LValue) -> (rv: Resolved_LValue,
 					if ct == .Object { next = query.member(h, current, key_cl) or_return }
 					rv.last_name = key_cl
 				} else if it == .Number {
-					iv, iok := access_integer(ctx, idxv)
+					iv, iok := access_integer(idxv)
 					if !iok && (ct == .Array || ct == .Null || ct == .Absent) {
 						return rv, ctx_raise(ctx, "array index lvalue must be an integer")
 					}
@@ -465,6 +490,7 @@ resolve_lvalue :: proc(b: ^Update_Builder, lv: ^LValue) -> (rv: Resolved_LValue,
 					if ct == .Array {
 						ln = query.length_of(h, current)
 						if norm < 0 { norm += ln }
+						if norm < 0 { return rv, ctx_raise(ctx, "negative array index out of bounds") }
 					}
 					if !small_vec_push(&steps_vec, tape.Step(tape.Index(norm)), alloc) { return rv, query.fail_memory(h) }
 					if ct == .Array && norm >= 0 && norm < ln { next = query.element(h, current, norm) or_return }
@@ -619,7 +645,8 @@ collect_change :: proc(b: ^Update_Builder, ch: ^Change) -> query.Status {
 		resolve_doc_parent_if_needed(b, &rv)
 		if rv.has_parent_container && (rv.container_idx >= 0 || len(rv.steps) > 0) && (rv.last_is_index || rv.last_is_member) {
 			it := Update_Intent{
-				kind = .Drop, is_member = rv.last_is_member, target_key = resolved_target_key(&rv),
+				kind = .Drop, is_member = rv.last_is_member, base_idx = rv.base_idx, steps = rv.steps,
+				base_key = rv.base_key, has_base_key = rv.has_base_key, target_key = resolved_target_key(&rv),
 				container_key = rv.container_key, elem_index = rv.last_index, old_key = rv.last_name,
 			}
 			if rv.last_is_member && rv.container_idx >= 0 {
@@ -760,20 +787,8 @@ update_for_elem_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Statu
 	b, ctx, item := uf.b, uf.b.ctx, uf.item
 	if uf.depth > ctx.max_depth { return false, query.fail(ctx.h, .Depth, .None) }
 	if st := ctx_step(ctx); st != .Ok { return false, st }
-	ok, mst := match_pattern(ctx, item.pattern, elem, 0, true)
-	if mst != .Ok { return false, mst }
-	if !ok { return false, ctx_raise(ctx, "update pattern did not match row value") }
-	for &cl in item.clauses {
-		if st := ctx_step(ctx); st != .Ok { return false, st }
-		#partial switch cl.kind {
-		case .Let:
-			if lst := eval_let_clause(ctx, &cl); lst != .Ok { return false, lst }
-		case .Where:
-			cond, cst := eval_condition_value(ctx, cl.expr)
-			if cst != .Ok { return false, cst }
-			if !cond { return true, .Ok }
-		}
-	}
+	skip, pst := for_row_preamble(ctx, item.pattern, elem, item.clauses, false, "update pattern did not match row value")
+	if pst != .Ok || skip { return skip, pst }
 	for &sub in item.items {
 		if st := collect_update_item(b, &sub, uf.depth); st != .Ok { return false, st }
 	}
@@ -847,13 +862,22 @@ validate_small_value_intents :: proc(ctx: ^Eval_Ctx, intents: []Update_Intent) -
 			is_anc := doc_is_ancestor(anc.target_key, other.target_key) ||
 				(other.has_base_key && len(other.steps) > 0 && node_key_eq_or_ancestor(anc.target_key, other.base_key)) ||
 				(anc.has_base_key && other.has_base_key && anc.base_key == other.base_key &&
-					len(anc.steps) < len(other.steps) && slice.equal(anc.steps, other.steps[:len(anc.steps)]))
+					len(anc.steps) < len(other.steps) && steps_prefix_equal(anc.steps, other.steps[:len(anc.steps)]))
 			if is_anc {
 				return true, ctx_raise(ctx, "edit conflicts with an enclosing merge target" if (anc.kind == .Merge && other.kind != .Merge) else "edit conflicts with a replaced ancestor value")
 			}
 		}
 	}
 	return true, .Ok
+}
+
+@(private = "file")
+steps_prefix_equal :: proc "contextless" (a, b: []tape.Step) -> bool {
+	if len(a) != len(b) { return false }
+	for s, i in a {
+		if s != b[i] { return false }
+	}
+	return true
 }
 
 @(private = "file")
@@ -900,9 +924,9 @@ validate_intents :: proc(b: ^Update_Builder) -> query.Status {
 	for &it, i in intents {
 		ctx.cur_offset = it.offset
 		ctx_step(ctx) or_return
-		if it.has_base_key && (it.kind == .Set || it.kind == .Merge || it.kind == .Move) {
+		if it.has_base_key && (it.kind == .Set || it.kind == .Merge || it.kind == .Move || it.kind == .Drop) {
 			if !ensure_map(&path_targets, alloc, M) { return query.fail_memory(ctx.h) }
-			path_targets[node_key_missing_from(it.base_key, it.steps)] = i
+			path_targets[canonical_missing_key(it.base_key, it.steps)] = i
 		}
 		switch it.kind {
 		case .Set, .Merge:
@@ -913,9 +937,23 @@ validate_intents :: proc(b: ^Update_Builder) -> query.Status {
 			if it.kind == .Merge { e.flags += {.Merge} }
 			if !ensure_map(&nodes, alloc, M) { return query.fail_memory(ctx.h) }
 			nodes[it.target_key] = e
-			if (it.kind == .Set || (it.kind == .Merge && it.autovivify)) && len(it.steps) > 0 && (it.container_key.doc != nil || it.container_key.kind == .Root || it.container_key.kind == .Ptr) {
-				if last_name, is_n := it.steps[len(it.steps) - 1].(tape.Name); is_n {
-					if !mark_member(&members, alloc, M, it.container_key, string(last_name), .Set_Dest, it.offset) { return query.fail_memory(ctx.h) }
+			if (it.kind == .Set || (it.kind == .Merge && it.autovivify)) && len(it.steps) > 0 {
+				if it.container_key.doc != nil || it.container_key.kind == .Root || it.container_key.kind == .Ptr {
+					if last_name, is_n := it.steps[len(it.steps) - 1].(tape.Name); is_n {
+						if !mark_member(&members, alloc, M, it.container_key, string(last_name), .Set_Dest, it.offset) { return query.fail_memory(ctx.h) }
+					}
+				}
+				if it.has_base_key && (it.base_key.doc != nil || it.base_key.kind == .Root) {
+					cur := it.base_key
+					for k in 0 ..< len(it.steps) - 1 {
+						if s, is_n := it.steps[k].(tape.Name); is_n {
+							if !mark_member(&members, alloc, M, cur, string(s), .Set_Dest, it.offset) { return query.fail_memory(ctx.h) }
+						}
+						if cur.kind != .Doc || cur.doc == nil { break }
+						next, pres := doc_step_node(cur.doc, cur.idx, it.steps[k])
+						if pres != .Found || next == tape.NO_NODE { break }
+						cur = node_key_doc(cur.doc, int(next))
+					}
 				}
 			}
 		case .Fact_Set, .Fact_Drop:
@@ -1050,9 +1088,10 @@ validate_intents :: proc(b: ^Update_Builder) -> query.Status {
 			steps := it.container_steps if is_autoviv else it.steps
 			for k in 0 ..< len(steps) {
 				ctx_step(ctx) or_return
-				if j, ok := path_targets[node_key_missing_from(it.base_key, steps[:k])]; ok && j != i {
+				if j, ok := path_targets[canonical_missing_key(it.base_key, steps[:k])]; ok && j != i {
 					anc := intents[j]
 					if anc.kind == .Move { return ctx_raise(ctx, "edit conflicts with a moved element") }
+					if anc.kind == .Drop { return ctx_raise(ctx, "edit inside a dropped node") }
 					return ctx_raise(ctx, "edit conflicts with an enclosing merge target" if (anc.kind == .Merge && it.kind != .Merge) else "edit conflicts with a replaced ancestor value")
 				}
 			}
@@ -1088,8 +1127,8 @@ apply_fact_edit :: proc(ctx: ^Eval_Ctx, ov: ^edit.Overlay, target_h: edit.Handle
 		k, kok := fact_kind_for_name(name)
 		if !kok { return query.fail_unknown_fact(h, name) }
 		info, ok := query.fact_info(k)
-		if !ok || info.read_only || (info.class != .Comment && info.class != .Property) { return ctx_raise(ctx, "fact .@", name, " is read-only") }
-		if info.class == .Comment {
+		if !ok || info.read_only || k == .Attribute { return ctx_raise(ctx, "fact .@", name, " is read-only") }
+		if info.is_comment {
 			if vt == .Array {
 				c := query.cursor_open(h, val) or_return
 				defer query.cursor_close(&c)
@@ -1122,7 +1161,7 @@ write_semantic :: proc(h: ^query.Heap, ov: ^edit.Overlay, target_h: edit.Handle,
 	if tn, ok := edit.get_node(ov, target_h); ok && tn.state == .Ancestor && tn.base != tape.NO_NODE {
 		base_node = tn.base
 	}
-	if err := query.write_value_to_handle(h, ov, target_h, rhs, fact_mode = .Explicit_Overlay, preserve_target_facts = false); err != nil {
+	if err := query.write_value_to_handle(h, ov, target_h, rhs, copy_all_facts = false); err != nil {
 		return query.overlay_fail_edit(h, err)
 	}
 	if base_node != tape.NO_NODE {
@@ -1212,6 +1251,7 @@ apply_container_group :: proc(ctx: ^Eval_Ctx, ov: ^edit.Overlay, alloc: runtime.
 	h := ctx.h
 	container_h := resolve_group_container(ctx, ov, grp) or_return
 	if grp.is_object && edit.node_kind(ov, container_h) != .Object { return ctx_raise(ctx, "object insert/move requires an object container") }
+	if !grp.is_object && edit.node_kind(ov, container_h) != .Array { return ctx_raise(ctx, "append/prepend target is not an array") }
 
 	eff_members: []edit.Effective_Member
 	owned_keys: string
@@ -1385,7 +1425,9 @@ eval_update_block :: proc(ctx: ^Eval_Ctx, ub: ^Update_Block, emit: Emit_Proc, us
 	mem.dynamic_arena_init(&b.arena, alloc, alloc, block_size = 512)
 	b.arena_alloc = mem.dynamic_arena_allocator(&b.arena)
 	defer builder_destroy(&b)
-	if db, _, dok := query.value_origin_doc(ctx.opts.input); dok && db != nil { b.doc = db }
+	if db, _, dok := query.value_origin_doc(ctx.opts.input); dok && db != nil {
+		b.input_doc, b.has_input_doc, b.doc = db, true, db
+	}
 
 	if ub != nil {
 		for &item in ub.items { collect_update_item(&b, &item, 0) or_return }

@@ -6,8 +6,21 @@ import "stury:lib/schema/rules"
 
 // Maps tabular stury `rules.Description` (flat or nested Struct/List/Map) into Parquet `[]Schema_Element`.
 
+@(private, require_results)
+push_schema_elem :: proc(out: ^[dynamic]Schema_Element, name: string, se: Schema_Element, a: runtime.Allocator) -> runtime.Allocator_Error {
+	cp := strings.clone(name, a) or_return
+	elem := se
+	elem.name = cp
+	if _, aerr := append(out, elem); aerr != nil {
+		delete(cp, a)
+		return aerr
+	}
+	return nil
+}
+
 // Converts a tabular `rules.Description` (flat or nested Struct/List/Map) into a Parquet `[]Schema_Element`
-// (index 0 = root `schema` group). Free with `destroy_schema_elements`.
+// (index 0 = root `schema` group). Supported `Decimal` bounds: `1 <= precision <= 76`, `0 <= scale <= 76`.
+// An `Object` with both `members` and `additional` emits a closed Struct. Free with `destroy_schema_elements`.
 @(require_results)
 from_rules_description :: proc(
 	d: ^rules.Description,
@@ -18,25 +31,14 @@ from_rules_description :: proc(
 ) {
 	row_idx, obj, ok := rules.tabular_row_object(d)
 	if !ok { return nil, .Not_A_Table }
+	if len(obj.members) > int(max(i32)) { return nil, .Unsupported_Rule }
 
 	list := make([dynamic]Schema_Element, allocator)
 	defer if err != .None {
-		for se in list {
-			delete(se.name, allocator)
-		}
-		delete(list)
+		destroy_schema_elements(list[:], allocator)
 	}
 
-	root_name, rnerr := strings.clone("schema", allocator)
-	if rnerr != nil { return nil, .Out_Of_Memory }
-	if _, aerr := append(&list, Schema_Element{
-		name         = root_name,
-		repetition   = .None,
-		converted    = .None,
-		num_children = i32(len(obj.members)),
-		has_children = true,
-	}); aerr != nil {
-		delete(root_name, allocator)
+	if push_schema_elem(&list, "schema", {repetition = .None, converted = .None, num_children = i32(len(obj.members)), has_children = true}, allocator) != nil {
 		return nil, .Out_Of_Memory
 	}
 
@@ -63,17 +65,10 @@ append_rule_schema_elements :: proc(
 	out: ^[dynamic]Schema_Element,
 	allocator: runtime.Allocator,
 ) -> rules.Schema_Map_Error {
-	if depth > 64 {
+	id, ok := rules.enter_rule_node(d, node_ref, depth, visited)
+	if !ok {
 		return .Unsupported_Rule
 	}
-	id := rules.ref_end(d, node_ref)
-	if id == rules.NONE || int(id) >= len(d.nodes) {
-		return .Unsupported_Rule
-	}
-	if visited[id] {
-		return .Unsupported_Rule
-	}
-	visited[id] = true
 	defer visited[id] = false
 	n := &d.nodes[id]
 	nullable := !required || (.Null in n.kinds)
@@ -81,19 +76,11 @@ append_rule_schema_elements :: proc(
 	non_null := n.kinds - {.Null}
 
 	// Nested Struct (`Object` with explicit `members`).
-	if non_null == {.Object} && n.object >= 0 {
+	if non_null == {.Object} && n.object >= 0 && int(n.object) < len(d.objects) {
 		obj := &d.objects[n.object]
 		if len(obj.members) > 0 {
-			cname, cerr := strings.clone(name, allocator)
-			if cerr != nil { return .Out_Of_Memory }
-			if _, aerr := append(out, Schema_Element{
-				name         = cname,
-				repetition   = rep,
-				converted    = .None,
-				num_children = i32(len(obj.members)),
-				has_children = true,
-			}); aerr != nil {
-				delete(cname, allocator)
+			if len(obj.members) > int(max(i32)) { return .Unsupported_Rule }
+			if push_schema_elem(out, name, {repetition = rep, converted = .None, num_children = i32(len(obj.members)), has_children = true}, allocator) != nil {
 				return .Out_Of_Memory
 			}
 			for cm in obj.members {
@@ -103,97 +90,32 @@ append_rule_schema_elements :: proc(
 		}
 		// String-keyed Map (`Object` with `additional` value rule).
 		if obj.additional != rules.NONE {
-			mname, merr := strings.clone(name, allocator)
-			if merr != nil { return .Out_Of_Memory }
-			if _, aerr := append(out, Schema_Element{
-				name         = mname,
-				repetition   = rep,
-				converted    = .Map,
-				logical      = {kind = .Map},
-				num_children = 1,
-				has_children = true,
-			}); aerr != nil {
-				delete(mname, allocator)
+			if push_schema_elem(out, name, {repetition = rep, converted = .Map, logical = {kind = .Map}, num_children = 1, has_children = true}, allocator) != nil ||
+			   push_schema_elem(out, "key_value", {repetition = .Repeated, converted = .Map_Key_Value, num_children = 2, has_children = true}, allocator) != nil ||
+			   push_schema_elem(out, "key", {has_type = true, phys_type = .Byte_Array, repetition = .Required, converted = .Utf8, logical = {kind = .String}}, allocator) != nil {
 				return .Out_Of_Memory
 			}
-			kvname, kverr := strings.clone("key_value", allocator)
-			if kverr != nil { return .Out_Of_Memory }
-			if _, aerr := append(out, Schema_Element{
-				name         = kvname,
-				repetition   = .Repeated,
-				converted    = .Map_Key_Value,
-				num_children = 2,
-				has_children = true,
-			}); aerr != nil {
-				delete(kvname, allocator)
-				return .Out_Of_Memory
-			}
-			kname, kerr := strings.clone("key", allocator)
-			if kerr != nil { return .Out_Of_Memory }
-			if _, aerr := append(out, Schema_Element{
-				name       = kname,
-				has_type   = true,
-				phys_type  = .Byte_Array,
-				repetition = .Required,
-				converted  = .Utf8,
-				logical    = {kind = .String},
-			}); aerr != nil {
-				delete(kname, allocator)
-				return .Out_Of_Memory
-			}
-			append_rule_schema_elements(d, "value", obj.additional, true, depth + 1, visited, out, allocator) or_return
-			return .None
+			return append_rule_schema_elements(d, "value", obj.additional, true, depth + 1, visited, out, allocator)
 		}
 	}
 
 	// Nested 3-level LIST (`Array` with `items`).
-	if non_null == {.Array} && n.array >= 0 {
+	if non_null == {.Array} && n.array >= 0 && int(n.array) < len(d.arrays) {
 		arr := &d.arrays[n.array]
 		if arr.items != rules.NONE {
-			lname, lerr := strings.clone(name, allocator)
-			if lerr != nil { return .Out_Of_Memory }
-			if _, aerr := append(out, Schema_Element{
-				name         = lname,
-				repetition   = rep,
-				converted    = .List,
-				logical      = {kind = .List},
-				num_children = 1,
-				has_children = true,
-			}); aerr != nil {
-				delete(lname, allocator)
+			if push_schema_elem(out, name, {repetition = rep, converted = .List, logical = {kind = .List}, num_children = 1, has_children = true}, allocator) != nil ||
+			   push_schema_elem(out, "list", {repetition = .Repeated, converted = .None, num_children = 1, has_children = true}, allocator) != nil {
 				return .Out_Of_Memory
 			}
-			wname, werr := strings.clone("list", allocator)
-			if werr != nil { return .Out_Of_Memory }
-			if _, aerr := append(out, Schema_Element{
-				name         = wname,
-				repetition   = .Repeated,
-				converted    = .None,
-				num_children = 1,
-				has_children = true,
-			}); aerr != nil {
-				delete(wname, allocator)
-				return .Out_Of_Memory
-			}
-			append_rule_schema_elements(d, "element", arr.items, true, depth + 1, visited, out, allocator) or_return
-			return .None
+			return append_rule_schema_elements(d, "element", arr.items, true, depth + 1, visited, out, allocator)
 		}
 	}
 
-	cname, cerr := strings.clone(name, allocator)
-	if cerr != nil { return .Out_Of_Memory }
-	se := Schema_Element{
-		name       = cname,
-		has_type   = true,
-		repetition = rep,
-		converted  = .None,
-	}
+	se := Schema_Element{has_type = true, repetition = rep, converted = .None}
 	if !map_rule_to_parquet_type(n, &se) {
-		delete(cname, allocator)
 		return .Unsupported_Rule
 	}
-	if _, aerr := append(out, se); aerr != nil {
-		delete(cname, allocator)
+	if push_schema_elem(out, name, se, allocator) != nil {
 		return .Out_Of_Memory
 	}
 	return .None
@@ -209,8 +131,7 @@ destroy_schema_elements :: proc(elems: []Schema_Element, allocator := context.al
 @(private = "file", require_results)
 map_rule_to_parquet_type :: proc "contextless" (n: ^rules.Node, se: ^Schema_Element) -> bool {
 	if n.scalar.kind != .None {
-		switch n.scalar.kind {
-		case .None:
+		#partial switch n.scalar.kind {
 		case .Int8:
 			se.phys_type, se.converted, se.logical = .Int32, .Int_8, {kind = .Integer, bit_width = 8, is_signed = true}
 			return true
@@ -244,6 +165,7 @@ map_rule_to_parquet_type :: proc "contextless" (n: ^rules.Node, se: ^Schema_Elem
 		case .Decimal:
 			p := i32(n.scalar.precision)
 			sc := i32(n.scalar.scale)
+			if p <= 0 || p > 76 || sc > 76 { return false }
 			se.phys_type = .Int32 if p <= 9 else .Int64 if p <= 18 else .Fixed_Len_Byte_Array
 			if se.phys_type == .Fixed_Len_Byte_Array { se.type_length = 32 if p > 38 else 16 }
 			se.converted = .Decimal

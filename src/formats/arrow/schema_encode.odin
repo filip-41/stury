@@ -1,6 +1,7 @@
 package arrow
 
 import "base:runtime"
+import "stury:lib/core/tape"
 
 // Flatbuffers encoding for Apache Arrow IPC Schema, RecordBatch Message, and File Footer.
 
@@ -9,7 +10,7 @@ encode_field_vector :: proc(b: ^Fb_Builder, fields: []Field, allocator: runtime.
 	if len(fields) == 0 {
 		return fbb_create_offset_vector(b, nil)
 	}
-	offs, aerr := alloc_slice(Fb_Offset, len(fields), allocator)
+	offs, aerr := tape.alloc_slice(Fb_Offset, len(fields), allocator)
 	if aerr != nil {
 		b.err = aerr
 		return 0
@@ -66,7 +67,7 @@ encode_field :: proc(b: ^Fb_Builder, f: ^Field, allocator: runtime.Allocator) ->
 		fbb_slot(b, 0, f.bit_width)
 		type_off = fbb_end_table(b)
 	case:
-		// Null, Bool, Utf8, Binary, List, Struct, Map, Large_Utf8, Large_Binary: empty table
+		// Null, Bool, Utf8, Binary, List, Large_List, Struct, Map, Large_Utf8, Large_Binary: empty table
 		fbb_start_table(b, 0)
 		type_off = fbb_end_table(b)
 	}
@@ -111,7 +112,12 @@ encode_record_batch_message :: proc(
 	compression: Compression_Codec,
 ) -> runtime.Allocator_Error {
 	// Vector of `Buffer` structs (each 16 bytes: offset i64, length i64).
+	if len(buffers) > MAX_FB_BYTES / 16 {
+		b.err = .Out_Of_Memory
+		return b.err
+	}
 	fbb_prep(b, 8, len(buffers) * 16)
+	if b.err != nil { return b.err }
 	for i := len(buffers) - 1; i >= 0; i -= 1 {
 		fbb_put(b, buffers[i].length)
 		fbb_put(b, buffers[i].offset)
@@ -120,7 +126,12 @@ encode_record_batch_message :: proc(
 	bufs_off := fbb_offset(b)
 
 	// Vector of `FieldNode` structs (each 16 bytes: length i64, null_count i64).
+	if len(nodes) > MAX_FB_BYTES / 16 {
+		b.err = .Out_Of_Memory
+		return b.err
+	}
 	fbb_prep(b, 8, len(nodes) * 16)
+	if b.err != nil { return b.err }
 	for i := len(nodes) - 1; i >= 0; i -= 1 {
 		fbb_put(b, nodes[i].null_count)
 		fbb_put(b, nodes[i].length)
@@ -157,7 +168,12 @@ encode_record_batch_message :: proc(
 @(private, require_results)
 encode_footer :: proc(b: ^Fb_Builder, s: ^Schema, blocks: []Block_Desc, allocator: runtime.Allocator) -> runtime.Allocator_Error {
 	// Vector of `Block` structs (each 24 bytes: offset i64, metaDataLength i32, pad i32, bodyLength i64).
+	if len(blocks) > MAX_FB_BYTES / 24 {
+		b.err = .Out_Of_Memory
+		return b.err
+	}
 	fbb_prep(b, 8, len(blocks) * 24)
+	if b.err != nil { return b.err }
 	for i := len(blocks) - 1; i >= 0; i -= 1 {
 		fbb_put(b, blocks[i].body_length)
 		fbb_put(b, i32(0)) // struct alignment padding

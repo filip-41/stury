@@ -106,7 +106,7 @@ json_streamer_next :: proc(
 			js.eof = true
 			return query.ABSENT, false, false
 		}
-		if b0 == 0xEF {
+		if b0 == 0xEF && !js.seq {
 			b1, ok1 := js_next_byte(js)
 			b2, ok2 := js_next_byte(js)
 			if ok1 && ok2 && b1 == 0xBB && b2 == 0xBF {
@@ -115,16 +115,11 @@ json_streamer_next :: proc(
 			} else {
 				// Malformed BOM.
 				if osink != nil { _ = out_stream_flush(osink) }
-				if js.seq && js.stream_errors {
-					// `--stream-errors --seq`: skip malformed BOM prefix up to first valid token.
-					if ok2 { js_unread_byte(js, b2) }
-				} else {
-					if stderr_w.procedure != nil {
-						fmt.wprintf(stderr_w, "stury: parse error: %s:1:1: Malformed BOM\n", js.display)
-					}
-					js.had_err, js.eof = true, true
-					return query.NULL, false, true
+				if stderr_w.procedure != nil {
+					fmt.wprintf(stderr_w, "stury: parse error: %s:1:1: Malformed BOM\n", js.display)
 				}
+				js.had_err, js.eof = true, true
+				return query.NULL, false, true
 			}
 		} else {
 			js_unread_byte(js, b0)

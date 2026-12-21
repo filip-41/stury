@@ -17,6 +17,7 @@ Walk_Hook :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	mute:       u64,
 	keep_depth: u64,
 	steps:      [int(LAX)]u64,
+	nodes:      [int(LAX)]u64,
 	last_at:    u64,
 	skip_value: bool,
 	mute_end:   bool,
@@ -25,6 +26,7 @@ Walk_Hook :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	bad_hook:   bool,
 	stopped:    bool,
 	out_steps:  bool,
+	out_nodes:  bool,
 }
 
 @(private)
@@ -34,12 +36,15 @@ Walk :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
 }
 
 @(private)
-walk_hook_init :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), h: ^H, regs: ^hook.Regs, steps: u64, at := u64(0)) {
+walk_hook_init :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), h: ^H, regs: ^hook.Regs, steps: u64, nodes := u64(0), at := u64(0)) {
 	wh.hooks = h
 	wh.regs = regs^ if regs != nil else {}
 	wh.last_at = at
 	when .Rooms in C { if h != nil { wh.rooms = hook.rooms_end(h) } }
-	when LAX { wh.steps[0] = steps }
+	when LAX {
+		wh.steps[0] = steps
+		when .Rooms not_in C { wh.nodes[0] = nodes }
+	}
 }
 
 @(private)
@@ -50,7 +55,7 @@ reset_document :: proc(p: ^Parser) {
 	p.indexed, p.holding, p.hold_open_n, p.hold_anch_lo, p.hold_log_lo = 0, false, 0, 0, 0
 	p.next, p.staging, p.stage_alias, p.pend_anch, p.expanded, p.tok_count = .After, false, false, -1, 0, 0
 	p.depth, p.tdepth, p.open_roots, p.root_close = 0, 0, 0, 0
-	p.saw_node, p.has_yaml, p.directives, p.tag.n, p.skip_mode, p.emit_slow = false, false, false, 0, 0, p.merge_keys
+	p.saw_node, p.has_yaml, p.directives, p.tag.n, p.skip_mode, p.emit_slow, p.nl_valid = false, false, false, 0, 0, p.merge_keys, false
 }
 
 // Reads the next YAML document from `p.pos`, returning `found = false` when only comments/blanks/`...` remain.
@@ -112,10 +117,38 @@ end_document :: proc(p: ^Parser) -> bool {
 	return true
 }
 
-// Validates the entire YAML stream (`0` or more documents).
-@(private)
-validate_stream :: proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	return validate_stream_from(src, 0, tape.read_steps(opts), S, LAX, opts, h, regs, allocator, ctx)
+@(private = "file")
+init_parser_opts :: #force_inline proc(
+	p: ^Parser,
+	src: []u8,
+	lo: u64,
+	opts: Options,
+	scratch: runtime.Allocator,
+	sink: Token_Sink,
+	sink_data: rawptr,
+	inline_blocks: [^]Block,
+	inline_flows: [^]Flow,
+	merge_keys, allow_complex, needs_log, resolve_scalars: bool,
+) {
+	parser_init(p, {
+		src                = src,
+		lo                 = lo,
+		depth              = opts.budget.depth,
+		expansion          = opts.budget.expansion,
+		mem_limit          = opts.budget.memory,
+		seed               = opts.seed,
+		scratch            = scratch,
+		sink               = sink,
+		sink_data          = sink_data,
+		inline_blocks      = inline_blocks,
+		inline_flows       = inline_flows,
+		dialect            = dialect_of(opts),
+		merge_keys         = merge_keys,
+		allow_complex_keys = allow_complex,
+		needs_log          = needs_log,
+		resolve_scalars    = resolve_scalars,
+	})
+	p.pos, p.ls, p.start = lo, lo, lo
 }
 
 // Validates all remaining YAML documents starting at byte offset `lo` with carried step budget `steps`.
@@ -130,10 +163,8 @@ validate_stream_from :: proc "contextless" (src: []u8, lo, steps: u64, $S: Spec,
 	sink_data: rawptr = &w when LAX else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, opts.budget.memory, S == .Yaml_Merge && sink != nil, true, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
+	init_parser_opts(&w.p, src, lo, opts, scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], S == .Yaml_Merge && sink != nil, true, LAX, S == .Yaml_Merge && sink != nil)
 	defer parser_destroy(&w.p)
-	w.p.pos = lo
-	w.p.ls, w.p.start = lo, lo
 	for w.p.pos < u64(len(src)) {
 		found, ok := read_document(&w.p)
 		if !ok {
@@ -161,7 +192,7 @@ probe_sealed_doc :: proc(
 	allow_complex: bool,
 	allocator: runtime.Allocator,
 	ctx: ^runtime.Context,
-) -> (sealed, found: bool, end_pos, steps_out: u64) #no_bounds_check {
+) -> (sealed, found, curable: bool, end_pos, steps_out: u64) #no_bounds_check {
 	context = ctx^ if ctx != nil else runtime.default_context()
 	local: hook.Memory_Budget
 	scratch := hook.scratch(opts, allocator, &local)
@@ -171,32 +202,35 @@ probe_sealed_doc :: proc(
 	sink_data: rawptr = &w when LAX else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, opts.budget.memory, S == .Yaml_Merge && sink != nil, allow_complex, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
+	init_parser_opts(&w.p, src, lo, opts, scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], S == .Yaml_Merge && sink != nil, allow_complex, LAX, S == .Yaml_Merge && sink != nil)
 	defer parser_destroy(&w.p)
-	w.p.pos, w.p.ls, w.p.start = lo, lo, lo
 	ok: bool
 	found, ok = read_document(&w.p)
-	if !ok { return false, false, lo, steps_in }
 	to := u64(len(src))
+	if !ok {
+		fault_at := u64(w.p.fail) >> 16
+		kind := tape.Fault_Kind(u8(w.p.fail))
+		return false, false, kind == .Truncated || fault_at + 4 >= to, lo, steps_in
+	}
 	when LAX { steps_out = w.wh.steps[0] } else { steps_out = steps_in }
 	if !found {
 		// Bare `...` / comments only: sealed if terminated by `\n` (and no pending directives).
-		if !w.p.directives && w.p.pos > lo && w.p.pos <= to && src[w.p.pos - 1] == '\n' {
-			return true, false, w.p.pos, steps_out
+		if !w.p.directives && w.p.pos > lo && src[w.p.pos - 1] == '\n' {
+			return true, false, true, w.p.pos, steps_out
 		}
-		return false, false, lo, steps_in
+		return false, false, true, lo, steps_in
 	}
 	l := w.p.nl
 	if l.kind == .Marker {
 		b := src[l.pos]
-		if b == '.' && w.p.pos > lo && w.p.pos <= to && src[w.p.pos - 1] == '\n' {
-			return true, true, w.p.pos, steps_out
+		if b == '.' && w.p.pos > lo && src[w.p.pos - 1] == '\n' {
+			return true, true, true, w.p.pos, steps_out
 		}
 		if b == '-' && l.pos + 3 < to {
-			return true, true, w.p.pos, steps_out
+			return true, true, true, w.p.pos, steps_out
 		}
 	}
-	return false, true, lo, steps_in
+	return false, true, true, lo, steps_in
 }
 
 // Runs `tail_fault` starting at `lo` on `src` (for single-document piece readers after document 1 has finished).
@@ -209,7 +243,7 @@ check_tail_from :: proc(src: []u8, lo: u64, $S: Spec, opts: Options, allow_compl
 	p: Parser
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&p, src, opts.budget.depth, opts.budget.expansion, opts.budget.memory, false, allow_complex, false, false, dialect_of(opts), scratch, nil, nil, &inline_blocks[0], &inline_flows[0])
+	init_parser_opts(&p, src, 0, opts, scratch, nil, nil, &inline_blocks[0], &inline_flows[0], false, allow_complex, false, false)
 	defer parser_destroy(&p)
 	if tf := tail_fault(&p, lo); tf != 0 {
 		_, werr, _ := hook.walk_error(tf, &RULES)
@@ -244,15 +278,13 @@ walk_text :: proc "contextless" (
 	local: hook.Memory_Budget
 	scratch := hook.scratch(opts, allocator, &local)
 	w: Walk(H, LAX, C)
-	walk_hook_init(&w.wh, h, regs, tape.read_steps(opts))
-	sink: Token_Sink = walk_sink(H, LAX, C, on) if H != hook.No_Hooks else (walk_sink(H, LAX, C, on) when LAX else nil)
+	walk_hook_init(&w.wh, h, regs, tape.read_steps(opts), tape.steps_left(u64(opts.budget.nodes)))
+	sink: Token_Sink = walk_sink(H, LAX, C, on) when H != hook.No_Hooks || LAX else nil
 	sink_data: rawptr = &w if sink != nil else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, opts.budget.memory, S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
+	init_parser_opts(&w.p, src, lo, opts, scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks || (S == .Yaml_Merge && sink != nil))
 	defer parser_destroy(&w.p)
-	w.p.pos = lo
-	w.p.ls, w.p.start = lo, lo
 	found, ok := read_document(&w.p)
 	if end_pos != nil { end_pos^ = w.p.pos }
 	if found_out != nil { found_out^ = found }
@@ -310,10 +342,25 @@ walk_sink :: proc "contextless" ($H: typeid, $LAX: bool, $C: hook.Capabilities, 
 			return true
 		}
 		when LAX {
-			if w.wh.out_steps { w.p.fail = hook.walk_result(t.lo, hook.WALK_STEPS) }
+			if w.wh.out_nodes {
+				w.p.fail = hook.walk_result(t.lo, hook.WALK_NODES)
+			} else if w.wh.out_steps {
+				w.p.fail = hook.walk_result(t.lo, hook.WALK_STEPS)
+			}
 		}
 		return false
 	}
+}
+
+@(private = "file")
+node_budget :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.Token) -> bool {
+	when LAX && .Rooms not_in C {
+		if t.kind != .End && t.role <= .Key {
+			wh.nodes[0] -= 1
+			if wh.nodes[0] == 0 { wh.out_nodes = true; return false }
+		}
+	}
+	return true
 }
 
 @(private = "file")
@@ -335,6 +382,7 @@ walk_hook_deliver :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.T
 	unmuted := false
 	when .Skips in C {
 		if wh.mute != 0 {
+			node_budget(wh, t) or_return
 			step_budget(wh, container) or_return
 			if t.kind == .End {
 				wh.open_depth -= 1
@@ -345,6 +393,7 @@ walk_hook_deliver :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.T
 			}
 			if !unmuted { return true }
 		} else if wh.skip_value && t.role <= .Key {
+			node_budget(wh, t) or_return
 			wh.skip_value = false
 			if container {
 				step_budget(wh, true) or_return
@@ -358,7 +407,7 @@ walk_hook_deliver :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.T
 			wh.open_depth -= 1
 			when .Keeps in C {
 				if wh.keep_depth != 0 && wh.open_depth + 1 == wh.keep_depth {
-					walk_hook_inner(wh, t) or_return
+					walk_hook_inner(wh, t, container) or_return
 					wh.keep_depth = 0
 					when .Rooms in C { wh.rooms = hook.rooms_end(wh.hooks) }
 				}
@@ -366,8 +415,9 @@ walk_hook_deliver :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.T
 		}
 		when .Keeps in C {
 			if wh.keep_depth != 0 {
+				node_budget(wh, t) or_return
 				step_budget(wh, container) or_return
-				return walk_hook_inner(wh, t)
+				return walk_hook_inner(wh, t, container)
 			}
 		}
 	}
@@ -382,6 +432,7 @@ walk_hook_outer :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C
 			wh.rooms = hook.rooms_end(wh.hooks)
 		}
 	}
+	node_budget(wh, t) or_return
 	if container {
 		when .Levels in C {
 			held := hook.levels_held(wh.hooks)
@@ -417,7 +468,7 @@ walk_hook_outer :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C
 				when .Keeps in C {
 					if !container { wh.bad_hook = true; return false }
 					wh.keep_depth, wh.keep_stubs = wh.open_depth, act == .Keep_Stubs
-					return walk_hook_inner(wh, t)
+					return walk_hook_inner(wh, t, container)
 				}
 			}
 			wh.bad_hook = true
@@ -427,13 +478,12 @@ walk_hook_outer :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C
 }
 
 @(private = "file")
-walk_hook_inner :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.Token) -> bool {
+walk_hook_inner :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.Token, container: bool) -> bool {
 	when .Keeps in C {
 		K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
 		Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
 		IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
 		inner := (^Inner)(hook.keeps_inner(wh.hooks))
-		container := t.kind > .Plain && t.kind != .End
 		when .Rooms in IC {
 			if t.kind != .End && t.role <= .Key && uintptr(wh.regs.a) >= hook.rooms_end(inner) {
 				if !hook.rooms_grow(inner, &wh.regs, t.lo) { wh.failed_mem = true; return false }

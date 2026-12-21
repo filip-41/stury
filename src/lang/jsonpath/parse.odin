@@ -143,7 +143,7 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	defer compile_scratch_destroy(&scratch_state)
 
 	max_depth := opts.max_depth if opts.max_depth > 0 else tape.DEFAULT_DEPTH
-	p := Parser{src = src, prog = prog, arena = arena, scratch = scratch, max_depth = max_depth}
+	p := Parser{src = src, arena = arena, scratch = scratch, max_depth = max_depth}
 	root_q, perr := parse_root(&p)
 	if perr.kind != .None {
 		destroy_program(prog)
@@ -198,7 +198,6 @@ Parse_Frame :: struct {
 Parser :: struct {
 	src:          string,
 	i:            int,
-	prog:         ^Program,
 	arena:        runtime.Allocator,
 	scratch:      runtime.Allocator,
 	max_depth:    int,

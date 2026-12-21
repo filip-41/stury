@@ -163,13 +163,13 @@ BLOCK_STATES :: bit_set[Unit_State]{.Text, .End_Tag, .Tag}
 // Frames the units of `base` from `u.at` up to `to`, with `BLOCKS` a block at a time where `units_block` takes one, and
 // otherwise byte by byte, as the test of the two compares them.
 @(private, enable_target_feature = STATE_FEATURES)
-units_frame :: proc "contextless" (u: ^Units, base: [^]u8, to: u64, $BLOCKS: bool) #no_bounds_check {
+units_frame :: proc "contextless" (u: ^Units, base: [^]u8, to: u64, $BLOCKS: bool, from: u64 = 0) #no_bounds_check {
 	i := u.at
 	// The byte machine below reads on past a block `units_block` failed to take, for as many blocks as its failures in a
 	// row, up to `MAX_BACKOFF`, so a text of quotes in every block pays for few attempts.
 	retry, backoff := u64(0), u64(1)
 	for i < to {
-		if BLOCKS && i >= retry && i > 0 && to - i >= 64 && u.state in BLOCK_STATES {
+		if BLOCKS && i >= retry && i > from && to - i >= 64 && u.state in BLOCK_STATES {
 			if units_block(u, base, i) {
 				i += 64
 				backoff = 1

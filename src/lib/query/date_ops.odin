@@ -27,7 +27,7 @@ parse_local_time_key :: proc "contextless" (s: string) -> (sec: i64, nsec: u32, 
 	if len(s) < 8 || s[len(s) - 1] == 'Z' || s[len(s) - 1] == 'z' {
 		return 0, 0, false
 	}
-	val, _, tok := spell.parse_time_of_day(s, 9)
+	val, _, tok := spell.parse_time_of_day(s, 9, allow_leap = true)
 	if !tok { return 0, 0, false }
 	return val / 1_000_000_000, u32(val % 1_000_000_000), true
 }
@@ -54,7 +54,7 @@ parse_temporal_key :: proc "contextless" (s: string, dk: tape.Date_Kind) -> (key
 			return {}, false
 		}
 		date_s := s[:10]
-		if !spell.is_full_date(date_s) {
+		if date_s[0] == '-' {
 			return {}, false
 		}
 		time_sec, nsec, tok := parse_local_time_key(s[11:])
@@ -100,14 +100,8 @@ temporal_compare :: proc "contextless" (a, b: Temporal_Key) -> (cmp: int, ok: bo
 	return 0, true
 }
 
-@(require_results)
-temporal_equal :: proc "contextless" (a, b: Temporal_Key) -> bool {
-	cmp, ok := temporal_compare(a, b)
-	return ok && cmp == 0
-}
-
 // Stable domain-separated hash of a canonical temporal key; equal instants hash identically.
-@(require_results)
+@(private, require_results)
 temporal_hash :: proc "contextless" (k: Temporal_Key) -> u64 {
 	h := spell.mix64(u64(k.kind) ~ 0x9E3779B97F4A7C15)
 	h = spell.mix64(h ~ u64(k.sec))
@@ -115,85 +109,97 @@ temporal_hash :: proc "contextless" (k: Temporal_Key) -> u64 {
 	return h
 }
 
-// Parses `YYYY-MM-DD`, RFC 3339 `YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|±HH:MM]`, or naive UTC
-// `YYYY-MM-DD[T| ]HH:MM:SS[.frac]` into Unix epoch seconds.
-parse_iso8601_utc_sec :: proc "contextless" (s: string) -> (sec: i64, ok: bool) {
+// Parses `YYYY-MM-DD`, RFC 3339 `YYYY-MM-DD[T| ]HH:MM[:SS[.frac]][Z|±HH:MM]`, or naive UTC
+// `YYYY-MM-DD[T| ]HH:MM[:SS[.frac]]` into Unix epoch seconds and nanoseconds (`0..=999_999_999`).
+@(private)
+parse_iso8601_utc_sec_nsec :: proc "contextless" (s: string) -> (sec: i64, nsec: u32, ok: bool) {
 	if len(s) == 10 {
 		if d, dok := spell.parse_date_days(s); dok {
-			return d * 86400, true
+			return d * 86400, 0, true
 		}
-		return 0, false
+		return 0, 0, false
 	}
-	if u_sec, _, uok := spell.date_time_utc(s); uok {
-		return u_sec, true
+	if u_sec, u_nsec, uok := spell.date_time_utc(s, optional_seconds = true); uok {
+		return u_sec, u_nsec, true
 	}
-	if len(s) >= 19 && s[4] == '-' && s[7] == '-' && (s[10] == 'T' || s[10] == 't' || s[10] == ' ') && s[16] == ':' {
+	if len(s) >= 16 && s[4] == '-' && s[7] == '-' && (s[10] == 'T' || s[10] == 't' || s[10] == ' ') && s[13] == ':' {
+		if ts, has_off, tok := spell.parse_timestamp(s, 9); tok && !has_off {
+			sec = ts / 1_000_000_000
+			rem := ts % 1_000_000_000
+			if rem < 0 {
+				rem += 1_000_000_000
+				sec -= 1
+			}
+			return sec, u32(rem), true
+		}
 		if ts, has_off, tok := spell.parse_timestamp(s, 0); tok && !has_off {
-			return ts, true
+			return ts, 0, true
 		}
 	}
-	return 0, false
+	return 0, 0, false
+}
+
+// Parses `YYYY-MM-DD`, RFC 3339 `YYYY-MM-DD[T| ]HH:MM[:SS[.frac]][Z|±HH:MM]`, or naive UTC
+// `YYYY-MM-DD[T| ]HH:MM[:SS[.frac]]` into Unix epoch seconds.
+parse_iso8601_utc_sec :: proc "contextless" (s: string) -> (sec: i64, ok: bool) {
+	sec, _, ok = parse_iso8601_utc_sec_nsec(s)
+	return
 }
 
 @(private = "file")
-extract_utc_sec :: proc(h: ^Heap, v: Value, op_name: string) -> (sec: i64, ok: bool, status: Status) {
+extract_utc_sec :: proc(h: ^Heap, v: Value, op_name: string) -> (sec: i64, status: Status) {
 	t := type_of(v)
 	if t == .String {
-		s, dok := parse_iso8601_utc_sec(text_of(v))
-		if !dok || s < spell.MIN_YEAR0_SEC || s > spell.MAX_YEAR9999_SEC {
-			return 0, false, raise_text(h, op_name, ": invalid ISO-8601/RFC 3339 timestamp")
+		dok: bool
+		sec, dok = parse_iso8601_utc_sec(text_of(v))
+		if !dok {
+			return 0, raise_text(h, op_name, ": invalid ISO-8601/RFC 3339 timestamp")
 		}
-		return s, true, .Ok
-	}
-	if t == .Number {
+	} else if t == .Number {
 		if iv, exact := as_exact_i64(v); exact {
-			if iv < spell.MIN_YEAR0_SEC || iv > spell.MAX_YEAR9999_SEC {
-				return 0, false, raise_text(h, op_name, ": timestamp out of supported range (0000..9999)")
+			sec = iv
+		} else {
+			fv := as_f64(v)
+			if math.is_nan(fv) || math.is_inf(fv, 0) {
+				return 0, raise_text(h, op_name, ": timestamp must be finite")
 			}
-			return iv, true, .Ok
+			fl := math.floor(fv)
+			if fl < f64(spell.MIN_YEAR0_SEC) || fl > f64(spell.MAX_YEAR9999_SEC) {
+				return 0, raise_text(h, op_name, ": timestamp out of supported range (0000..9999)")
+			}
+			return i64(fl), .Ok
 		}
-		fv := as_f64(v)
-		if math.is_nan(fv) || math.is_inf(fv, 0) {
-			return 0, false, raise_text(h, op_name, ": timestamp must be finite")
-		}
-		fl := math.floor(fv)
-		if fl < f64(spell.MIN_YEAR0_SEC) || fl > f64(spell.MAX_YEAR9999_SEC) {
-			return 0, false, raise_text(h, op_name, ": timestamp out of supported range (0000..9999)")
-		}
-		return i64(fl), true, .Ok
+	} else {
+		return 0, raise_text(h, op_name, ": expected ISO-8601 string or numeric Unix epoch")
 	}
-	return 0, false, raise_text(h, op_name, ": expected ISO-8601 string or numeric Unix epoch")
+	if sec < spell.MIN_YEAR0_SEC || sec > spell.MAX_YEAR9999_SEC {
+		msg := ": invalid ISO-8601/RFC 3339 timestamp" if t == .String else ": timestamp out of supported range (0000..9999)"
+		return 0, raise_text(h, op_name, msg)
+	}
+	return sec, .Ok
 }
 
 // Truncates UTC epoch seconds `sec` to `unit` (`year`, `month`, `week`, `day`, `hour`, `minute`, `second`).
 // Returns `ok = false` for an unsupported unit.
 date_trunc_sec :: proc "contextless" (sec: i64, unit: string) -> (trunc_sec: i64, ok: bool) {
-	days := sec / 86400
-	sod := sec % 86400
-	if sod < 0 {
-		sod += 86400
-		days -= 1
-	}
-	year, month, _ := spell.civil_from_days_i64(days)
-	second := sod % 60
+	days, sod := spell.split_utc_days(sec)
 	switch {
 	case spell.ascii_eq_fold(unit, "year"):
+		year, _, _ := spell.civil_from_days_i64(days)
 		return spell.days_from_civil_i64(year, 1, 1) * 86400, true
 	case spell.ascii_eq_fold(unit, "month"):
+		year, month, _ := spell.civil_from_days_i64(days)
 		return spell.days_from_civil_i64(year, month, 1) * 86400, true
 	case spell.ascii_eq_fold(unit, "week"):
 		// 1970-01-01 was Thursday (ISO weekday index 3 where Mon=0..Sun=6).
-		wday := (days + 3) % 7
-		if wday < 0 {
-			wday += 7
-		}
+		wday := ((days + 3) % 7 + 7) % 7
 		return (days - wday) * 86400, true
 	case spell.ascii_eq_fold(unit, "day"):
 		return days * 86400, true
 	case spell.ascii_eq_fold(unit, "hour"):
 		return sec - sod % 3600, true
 	case spell.ascii_eq_fold(unit, "minute"):
-		return sec - second, true
+		return sec - sod % 60, true
 	case spell.ascii_eq_fold(unit, "second"):
 		return sec, true
 	}
@@ -203,32 +209,27 @@ date_trunc_sec :: proc "contextless" (sec: i64, unit: string) -> (trunc_sec: i64
 // Extracts an integer calendar part from UTC epoch seconds `sec` (`year`, `month`, `day`, `dow`, `doy`,
 // `hour`, `minute`, `second`, `epoch`). Returns `ok = false` for an unsupported unit.
 date_part_sec :: proc "contextless" (sec: i64, unit: string) -> (val: i64, ok: bool) {
-	days := sec / 86400
-	sod := sec % 86400
-	if sod < 0 {
-		sod += 86400
-		days -= 1
-	}
-	year, month, day := spell.civil_from_days_i64(days)
-	hour := sod / 3600
-	rem := sod % 3600
-	minute := rem / 60
-	second := rem % 60
+	days, sod := spell.split_utc_days(sec)
 	switch {
-	case spell.ascii_eq_fold(unit, "year"):   return year, true
-	case spell.ascii_eq_fold(unit, "month"):  return month, true
-	case spell.ascii_eq_fold(unit, "day"):    return day, true
+	case spell.ascii_eq_fold(unit, "year"):
+		year, _, _ := spell.civil_from_days_i64(days)
+		return year, true
+	case spell.ascii_eq_fold(unit, "month"):
+		_, month, _ := spell.civil_from_days_i64(days)
+		return month, true
+	case spell.ascii_eq_fold(unit, "day"):
+		_, _, day := spell.civil_from_days_i64(days)
+		return day, true
 	case spell.ascii_eq_fold(unit, "dow"):
 		// 1970-01-01 was Thursday (4 where Sun=0..Sat=6).
-		dow := (days + 4) % 7
-		if dow < 0 { dow += 7 }
-		return dow, true
+		return ((days + 4) % 7 + 7) % 7, true
 	case spell.ascii_eq_fold(unit, "doy"):
+		year, _, _ := spell.civil_from_days_i64(days)
 		jan1 := spell.days_from_civil_i64(year, 1, 1)
 		return days - jan1 + 1, true
-	case spell.ascii_eq_fold(unit, "hour"):   return hour, true
-	case spell.ascii_eq_fold(unit, "minute"): return minute, true
-	case spell.ascii_eq_fold(unit, "second"): return second, true
+	case spell.ascii_eq_fold(unit, "hour"):   return sod / 3600, true
+	case spell.ascii_eq_fold(unit, "minute"): return (sod % 3600) / 60, true
+	case spell.ascii_eq_fold(unit, "second"): return sod % 60, true
 	case spell.ascii_eq_fold(unit, "epoch"):  return sec, true
 	}
 	return 0, false
@@ -239,10 +240,7 @@ date_part_sec :: proc "contextless" (sec: i64, unit: string) -> (val: i64, ok: b
 // Returns a UTC RFC 3339 string.
 @(require_results)
 date_trunc_utc :: proc(h: ^Heap, v: Value, unit: string) -> (res: Value, status: Status) {
-	sec, ok, st := extract_utc_sec(h, v, "date_trunc")
-	if !ok {
-		return NULL, st
-	}
+	sec := extract_utc_sec(h, v, "date_trunc") or_return
 	trunc_sec, tok := date_trunc_sec(sec, unit)
 	if !tok {
 		return NULL, raise_text(h, "date_trunc: unsupported unit '", unit, "' (supported: year, month, week, day, hour, minute, second)")
@@ -260,10 +258,7 @@ date_trunc_utc :: proc(h: ^Heap, v: Value, unit: string) -> (res: Value, status:
 // `"hour"`, `"minute"`, `"second"`, `"epoch"`.
 @(require_results)
 date_part_utc :: proc(h: ^Heap, v: Value, unit: string) -> (res: Value, status: Status) {
-	sec, ok, st := extract_utc_sec(h, v, "date_part")
-	if !ok {
-		return NULL, st
-	}
+	sec := extract_utc_sec(h, v, "date_part") or_return
 	val, pok := date_part_sec(sec, unit)
 	if !pok {
 		return NULL, raise_text(h, "date_part: unsupported unit '", unit, "' (supported: year, month, day, dow, doy, hour, minute, second, epoch)")
@@ -275,10 +270,12 @@ date_part_utc :: proc(h: ^Heap, v: Value, unit: string) -> (res: Value, status: 
 // into seconds (exact `.Int` when whole, `.Double` when fractional).
 @(require_results)
 parse_duration :: proc(h: ^Heap, raw: string) -> (res: Value, status: Status) {
-	// Trim ASCII whitespace.
+	is_ascii_ws :: #force_inline proc "contextless" (b: u8) -> bool {
+		return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+	}
 	lo, hi := 0, len(raw)
-	for lo < hi && (raw[lo] == ' ' || raw[lo] == '\t' || raw[lo] == '\r' || raw[lo] == '\n') { lo += 1 }
-	for hi > lo && (raw[hi - 1] == ' ' || raw[hi - 1] == '\t' || raw[hi - 1] == '\r' || raw[hi - 1] == '\n') { hi -= 1 }
+	for lo < hi && is_ascii_ws(raw[lo]) { lo += 1 }
+	for hi > lo && is_ascii_ws(raw[hi - 1]) { hi -= 1 }
 	s := raw[lo:hi]
 	if len(s) == 0 {
 		return NULL, raise_text(h, "parse_duration: empty duration string")
@@ -297,39 +294,37 @@ parse_duration :: proc(h: ^Heap, raw: string) -> (res: Value, status: Status) {
 	}
 
 	total_f := f64(0)
-	total_i := i64(0)
-	exact := true
+	total_ns := i128(0)
+	exact_ns := true
 	terms := 0
 	for i < len(s) {
-		for i < len(s) && s[i] == ' ' { i += 1 }
+		for i < len(s) && is_ascii_ws(s[i]) { i += 1 }
 		if i >= len(s) { break }
 		num_lo := i
-		has_dot := false
-		for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || (s[i] == '.' && !has_dot)) {
-			if s[i] == '.' { has_dot = true }
+		dot := -1
+		for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || (s[i] == '.' && dot < 0)) {
+			if s[i] == '.' { dot = i - num_lo }
 			i += 1
 		}
-		if i == num_lo || (i == num_lo + 1 && has_dot) {
+		num_str := s[num_lo:i]
+		if len(num_str) == 0 || num_str[len(num_str) - 1] == '.' {
 			return NULL, raise_text(h, "parse_duration: invalid duration '", raw, "'")
 		}
-		num_str := s[num_lo:i]
 		unit_lo := i
-		for i < len(s) && !((s[i] >= '0' && s[i] <= '9') || s[i] == '.' || s[i] == ' ') {
+		for i < len(s) && !((s[i] >= '0' && s[i] <= '9') || s[i] == '.' || is_ascii_ws(s[i])) {
 			i += 1
 		}
 		unit := s[unit_lo:i]
-		scale_i: i64 = 0
-		scale_f: f64 = 0
-		is_subsec := false
+		unit_ns: i64
 		switch unit {
-		case "w":  scale_i = 7 * 86400; scale_f = 7 * 86400
-		case "d":  scale_i = 86400;     scale_f = 86400
-		case "h":  scale_i = 3600;      scale_f = 3600
-		case "m":  scale_i = 60;        scale_f = 60
-		case "s":  scale_i = 1;         scale_f = 1
-		case "ms": scale_f = 1e-3;      is_subsec = true
-		case "us", "µs": scale_f = 1e-6; is_subsec = true
-		case "ns": scale_f = 1e-9;      is_subsec = true
+		case "w":        unit_ns = 7 * 86400 * 1_000_000_000
+		case "d":        unit_ns = 86400 * 1_000_000_000
+		case "h":        unit_ns = 3600 * 1_000_000_000
+		case "m":        unit_ns = 60 * 1_000_000_000
+		case "s":        unit_ns = 1_000_000_000
+		case "ms":       unit_ns = 1_000_000
+		case "us", "µs": unit_ns = 1_000
+		case "ns":       unit_ns = 1
 		case:
 			return NULL, raise_text(h, "parse_duration: unknown unit '", unit, "' in '", raw, "'")
 		}
@@ -338,32 +333,70 @@ parse_duration :: proc(h: ^Heap, raw: string) -> (res: Value, status: Status) {
 		if !fok || math.is_nan(fv) || math.is_inf(fv, 0) {
 			return NULL, raise_text(h, "parse_duration: invalid number in '", raw, "'")
 		}
-		scaled := fv * scale_f
+		scaled := fv * (f64(unit_ns) / 1e9)
 		if math.is_inf(scaled, 0) || math.is_inf(total_f + scaled, 0) {
 			return NULL, raise_text(h, "parse_duration: duration overflows finite range in '", raw, "'")
 		}
 		total_f += scaled
-		if exact && !has_dot && !is_subsec {
-			if iv, iok := strconv.parse_i64_of_base(num_str, 10); iok && iv >= 0 && iv <= max(i64) / scale_i {
-				part := iv * scale_i
-				if total_i <= max(i64) - part {
-					total_i += part
-				} else {
-					exact = false
-				}
-			} else {
-				exact = false
+		if exact_ns {
+			whole_str := num_str if dot < 0 else num_str[:dot]
+			frac_str := "" if dot < 0 else num_str[dot + 1:]
+			for len(frac_str) > 0 && frac_str[len(frac_str) - 1] == '0' {
+				frac_str = frac_str[:len(frac_str) - 1]
 			}
-		} else {
-			exact = false
+			part_ns := i128(0)
+			u_ns := i128(unit_ns)
+			if len(whole_str) > 0 {
+				w := i128(0)
+				limit_w := max(i128) / u_ns
+				for b in transmute([]u8)whole_str {
+					d := i128(b - '0')
+					if w > (limit_w - d) / 10 {
+						exact_ns = false
+						break
+					}
+					w = w * 10 + d
+				}
+				part_ns = w * u_ns
+			}
+			if exact_ns && len(frac_str) > 0 {
+				step := u_ns
+				for b in transmute([]u8)frac_str {
+					if step % 10 != 0 {
+						exact_ns = false
+						break
+					}
+					step /= 10
+					add := i128(b - '0') * step
+					if part_ns > max(i128) - add {
+						exact_ns = false
+						break
+					}
+					part_ns += add
+				}
+			}
+			if exact_ns {
+				if total_ns <= max(i128) - part_ns {
+					total_ns += part_ns
+				} else {
+					exact_ns = false
+				}
+			}
 		}
 		terms += 1
 	}
 	if terms == 0 {
 		return NULL, raise_text(h, "parse_duration: invalid duration '", raw, "'")
 	}
-	if exact {
-		return int_value(-total_i if neg else total_i), .Ok
+	if exact_ns {
+		if neg { total_ns = -total_ns }
+		if total_ns % 1_000_000_000 == 0 {
+			secs := total_ns / 1_000_000_000
+			if secs >= i128(min(i64)) && secs <= i128(max(i64)) {
+				return int_value(i64(secs)), .Ok
+			}
+		}
+		return double_value(f64(total_ns) / 1e9), .Ok
 	}
 	if neg {
 		total_f = -total_f
@@ -422,9 +455,6 @@ format_duration :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	}
 	if abs(fv) > 9.0e15 {
 		return NULL, raise_text(h, "format_duration: duration out of supported range")
-	}
-	if fv == 0 {
-		return text_value(h, "0s")
 	}
 	neg := fv < 0
 	total_ms := u64(math.round(abs(fv) * 1000.0))

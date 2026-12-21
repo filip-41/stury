@@ -362,7 +362,9 @@ exec_direct_coarse_parallel :: proc(
 							finish_projected_error(r, herr, false)
 							return false, false
 						}
-						sub := exec_single_record_whole(j.dec, raw, make_record_meta(o, rec_idx, ev.rec, raw), o)
+						fb_opts := o^
+						fb_opts.allocator = hook.locked_allocator(&j.alloc_wrap)
+						sub := exec_single_record_whole(j.dec, raw, make_record_meta(&fb_opts, rec_idx, ev.rec, raw), &fb_opts)
 						merge_result(r, sub)
 						if sub.err != .None {
 							return false, false

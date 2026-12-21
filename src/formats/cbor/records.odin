@@ -86,7 +86,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 			if r.at == .Done || len(out) == 0 {
 				return 0
 			}
-			if r.opts.runner != nil && r.opts.runner.threads > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM {
+			if build.can_parallel_records(r, len(out), 1) {
 				if records_validate_parallel(r, S, caller) {
 					return 0
 				}
@@ -175,14 +175,14 @@ records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: [
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, build.scanner_hook)
 	}
-	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, scanner_rewalk(S, LAX), node_bound, frame, walk, doc_alloc, keep_block, lent_inout)
+	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, scanner_rewalk(S, LAX), build.default_node_bound, frame, walk, doc_alloc, keep_block, lent_inout)
 }
 
 // Fast path for whole-root `.Concatenated` `records_scan` without memory budget: keeps `stack`, `Walk`, and `Builder`
 // alive across the batch, writes nodes directly into the unused tail of `rb.chunk`, and shares one immutable `Partial`
 // block across the batch.
 @(private = "file")
-records_scan_whole_concat :: #force_no_inline proc(r: ^Records, rb: ^tape.Record_Block, out: []tape.Record, docs: []tape.Document, $S: Spec, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}, keep_block := false) -> (n: int) #no_bounds_check {
+records_scan_whole_concat :: #force_no_inline proc(r: ^Records, rb: ^tape.Record_Block, out: []tape.Record, docs: []tape.Document, $S: Spec, caller: runtime.Allocator) -> (n: int) #no_bounds_check {
 	if refused := tape.options_refused(&FORMATS[S], r.opts); refused != nil {
 		r.err, r.at = refused, .Done
 		return 0
@@ -192,8 +192,8 @@ records_scan_whole_concat :: #force_no_inline proc(r: ^Records, rb: ^tape.Record
 		return 0
 	}
 	limit_out := min(len(out), len(docs))
-	block := tape.record_block_allocator(rb) if keep_block else tape.record_block_batch(rb, caller)
-	owner := doc_alloc if doc_alloc.procedure != nil else block
+	block := tape.record_block_batch(rb, caller)
+	owner := block
 	if r.at == .Done || limit_out == 0 {
 		return 0
 	}
@@ -268,15 +268,13 @@ records_scan_whole_chunks :: #force_no_inline proc(
 			}
 			if intrinsics.expect(shared_partial == nil, false) {
 				perr: runtime.Allocator_Error
-				shared_partial, perr = tape.partial_block(1, 1, 0, 0, 0, dups, block)
+				shared_partial, perr = tape.partial_whole(dups, false, block)
 				if perr != nil {
 					fatal = perr
 					break
 				}
-				shared_partial.answers[0] = {tape.ROOT, .Found}
-				shared_partial.starts[1] = 1
 			}
-			most := tape.node_most(node_bound(src_chunk[pos:src_end], min(max_depth, src_end - pos)), opts)
+			most := tape.node_most(build.default_node_bound(src_chunk[pos:src_end], min(max_depth, src_end - pos)), opts)
 			aligned_off, inplace, perr := build.lines_builder_prepare(b, rb, block, most, frames[:], counts_buf[:], true)
 			if intrinsics.expect(perr != nil, false) {
 				fatal = perr
@@ -288,33 +286,30 @@ records_scan_whole_chunks :: #force_no_inline proc(
 			w.depth = base_depth
 			w.tolerated = false
 
-			res := run(&w, pos, 0, 0, &regs, build.builder_hook)
+			res := run(&w, pos, 0, 0, &regs, builder_hook_drop_facts)
 			hook.levels_reset(&w, raw_data(stack[:]), WALK_LEVELS, base_depth)
 			end := res
 			tolerated := w.tolerated
 			if intrinsics.expect(u8(res) == hook.WALK_STOPPED, false) {
-				none: hook.No_Hooks
-				none_regs: hook.Regs
-				end2, took2, _ := walk_item(src_chunk, pos, S, false, opts, max_depth, 0, &none, &none_regs, scratch, &b.ctx, hook.no_hook)
+				end2, took2 := rewalk_item_end(src_chunk, pos, S, opts, max_depth, scratch, &b.ctx)
 				end = end2
 				tolerated ||= took2
 			}
 			stayed_inplace := inplace && uintptr(raw_data(b.doc.nodes)) == aligned_ptr
-			if intrinsics.expect(u8(end) != 0, false) {
-				if stayed_inplace {
-					rb.used = aligned_off
-				}
-				_, _ = build.lines_builder_finish(b, rb, regs, 0, runtime.Allocator_Error.Out_Of_Memory, aligned_off, false, shared_partial, false, owner, frames[:], counts_buf[:])
-				_, fatal, _ = hook.walk_error(end, &RULES)
-				break
-			}
 			hi := u64(end) >> 16
-			if intrinsics.expect(max_bytes != 0 && hi - pos > max_bytes, false) {
+			too_wide := u8(end) == 0 && max_bytes != 0 && hi - pos > max_bytes
+			if intrinsics.expect(u8(end) != 0 || too_wide, false) {
 				if stayed_inplace {
 					rb.used = aligned_off
 				}
-				_, _ = build.lines_builder_finish(b, rb, regs, 0, runtime.Allocator_Error.Out_Of_Memory, aligned_off, false, shared_partial, false, owner, frames[:], counts_buf[:])
-				fatal = tape.Fault{at = pos, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
+				_, _ = build.lines_builder_finish(b, rb, regs, 0, nil, aligned_off, false, shared_partial, false, owner, frames[:], counts_buf[:])
+				if too_wide {
+					err_at := pos
+					pos = hi
+					fatal = tape.Fault{at = err_at, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
+				} else {
+					_, fatal, _ = hook.walk_error(end, &RULES)
+				}
 				break
 			}
 			root_close, werr, _ := hook.walk_error(res, &RULES)
@@ -333,4 +328,20 @@ records_scan_whole_chunks :: #force_no_inline proc(
 		}
 		chunk.done, chunk.end_pos, chunk.fatal = n, pos, fatal
 	}
+}
+
+@(private = "file")
+builder_hook_drop_facts :: #force_inline proc "contextless" (h: ^build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	if intrinsics.expect(t.role > .Key, false) {
+		return s, .Next
+	}
+	return build.builder_hook(h, s, t)
+}
+
+@(private, cold)
+rewalk_item_end :: #force_no_inline proc "contextless" (src: []u8, pos: u64, $S: Spec, opts: Options, max_depth: u64, alloc: runtime.Allocator, ctx: ^runtime.Context) -> (hook.Walk_Result, bool) {
+	none: hook.No_Hooks
+	none_regs: hook.Regs
+	end, took, _ := walk_item(src, pos, S, false, opts, max_depth, 0, &none, &none_regs, alloc, ctx, hook.no_hook)
+	return end, took
 }

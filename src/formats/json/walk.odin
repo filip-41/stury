@@ -26,9 +26,6 @@ MAX_LEVELS :: u64(max(int) / size_of(u32))
 // state.
 #assert(size_of(Walk(.Json, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)) + WALK_LEVELS * size_of(u32) <= 24 * 1024)
 
-// The stack each read needs below its caller's frame, from its entry to its deepest call, with room for an allocator's
-// calls. A thread with less faults on its guard page, as a read first reads this much of it a page at a time.
-
 // A walk's state outside its registers, for hook type `H` of capabilities `C`, its protocol's. A walk with `LAX` counts
 // its containers within `Budget.steps` and reads a text in pieces, and one without counts nothing and reads a whole
 // text, with neither in its code. Every walk takes the rules of `tolerate`, which it tests only at a byte it would
@@ -354,54 +351,46 @@ when kernel.ASAN {
 	}
 }
 
-@(private = "file")
-enter_tier :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+@(private)
+call_dispatch :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $dispatch: proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk(S, H, LAX, C), s0, s1, s2, m: u64) -> hook.Walk_Result) -> hook.Walk_Result {
 	when kernel.ASAN {
 		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+			return dispatch(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m)
+		}
+		return call_state(thunk, p, end, d, ind, w, s0, s1, s2, m)
+	} else {
+		return dispatch(p, end, d, ind, w, s0, s1, s2, m)
+	}
+}
+
+@(private = "file")
+enter_tier :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier, $MEMBER: bool) -> hook.Walk_Result {
+	dispatch :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk(S, H, LAX, C), s0, s1, s2, m: u64) -> hook.Walk_Result {
+		when MEMBER {
 			when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
-				return st_value_v3(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
+				return st_member_ws_v3(p, end, d, ind, w, s0, s1, s2, m, on, T)
 			} else {
-				return st_value(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
+				return st_member_ws(p, end, d, ind, w, s0, s1, s2, m, on, T)
+			}
+		} else {
+			when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
+				return st_value_v3(p, end, d, ind, w, s0, s1, s2, m, on, T)
+			} else {
+				return st_value(p, end, d, ind, w, s0, s1, s2, m, on, T)
 			}
 		}
-		return call_state(thunk, p, end, 0, ind, w, s0, s1, s2, m)
-	} else {
-		when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
-			return st_value_v3(p, end, 0, ind, w, s0, s1, s2, m, on, T)
-		} else {
-			return st_value(p, end, 0, ind, w, s0, s1, s2, m, on, T)
-		}
 	}
+	return call_dispatch(p, end, d, ind, w, s0, s1, s2, m, dispatch)
 }
 
 @(private)
 enter :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	when ODIN_ARCH == .amd64 && !LAX {
 		if w.tier == .V3 {
-			return enter_tier(p, end, ind, w, s0, s1, s2, m, on, .V3)
+			return enter_tier(p, end, 0, ind, w, s0, s1, s2, m, on, .V3, false)
 		}
 	}
-	return enter_tier(p, end, ind, w, s0, s1, s2, m, on, STATE_TIER)
-}
-
-@(private = "file")
-enter_member_tier :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
-	when kernel.ASAN {
-		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-			when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
-				return st_member_ws_v3(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
-			} else {
-				return st_member_ws(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
-			}
-		}
-		return call_state(thunk, p, end, d, ind, w, s0, s1, s2, m)
-	} else {
-		when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
-			return st_member_ws_v3(p, end, d, ind, w, s0, s1, s2, m, on, T)
-		} else {
-			return st_member_ws(p, end, d, ind, w, s0, s1, s2, m, on, T)
-		}
-	}
+	return enter_tier(p, end, 0, ind, w, s0, s1, s2, m, on, STATE_TIER, false)
 }
 
 // `enter` past a comma in the container `d` names, as a walk of a seam starts.
@@ -409,10 +398,10 @@ enter_member_tier :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, in
 enter_member :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	when ODIN_ARCH == .amd64 && !LAX {
 		if w.tier == .V3 {
-			return enter_member_tier(p, end, d, ind, w, s0, s1, s2, m, on, .V3)
+			return enter_tier(p, end, d, ind, w, s0, s1, s2, m, on, .V3, true)
 		}
 	}
-	return enter_member_tier(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER)
+	return enter_tier(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER, true)
 }
 
 // Judges the value at `p`, opened in the level `d` names with gap slot `m`, with no hooks, as the root of the same
@@ -559,7 +548,7 @@ grows :: #force_inline proc "contextless" ($C: hook.Capabilities, a: hook.Action
 grow_room :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs) -> bool {
 	when LAX && .Keeps in C {
 		if piece_keeps(w) {
-			return piece_grow_inner(w, hs)
+			return piece_inner_rooms(w, hs, w.grow, true, .Grow)
 		}
 	}
 	when .Rooms in C {

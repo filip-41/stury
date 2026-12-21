@@ -17,51 +17,10 @@ SANITIZER_STACK :: 32 * 1024 when ODIN_SANITIZER_FLAGS != {} else 0
 
 Stack_Read :: #type proc(read: int, text: []u8) -> bool
 
-// The reads of a nested text past those every format's own deep test makes, `read` 0 to `DEEP_READS - 1`: a query of
-// `paths` over its document, a scan of `paths`, the records of the container `at` reaches under `framing`, and a
-// clone of its document. `paths` descend, so each read visits every level.
-@(private = "file")
-deep_read :: proc(read: int, reads: ^tape.Reads, f: ^tape.Format, text: []u8, opts: tape.Options, paths: [][]tape.Step, framing: tape.Framing, at: []tape.Step) -> bool {
-	d, derr := tape.demand_of(paths)
-	defer tape.destroy(&d)
-	doc: tape.Document
-	err: tape.Error
-	if read == 0 || read == 3 {
-		doc, err = reads.build(f, text, opts, context.allocator)
-	}
-	defer tape.destroy(&doc)
-	if derr != nil || err != nil {
-		return false
-	}
-	switch read {
-	case 0:
-		q, qerr := build.query({&doc, nil}, &d, opts)
-		defer tape.destroy(&q)
-		return qerr == nil && q.partial != nil && len(q.partial.answers) > 0
-	case 1:
-		s, serr := reads.scan(f, text, &d, {}, opts, context.allocator)
-		defer tape.destroy(&s)
-		return serr == nil
-	case 2:
-		r, rerr := reads.records(f, text, framing, opts, at, context.allocator)
-		if rerr != nil {
-			return false
-		}
-		defer tape.destroy_records(r)
-		out: [4]tape.Record
-		for tape.records_validate(r, out[:]) == len(out) {}
-		return r.err == nil && r.index > 0
-	case:
-		c, cerr := tape.clone_document(&doc)
-		defer tape.destroy(&c)
-		return cerr == nil && len(c.nodes) == len(doc.nodes)
-	}
-}
-
 DEEP_READS :: 4
 
 // Runs the 3 basic reads (0: validate, 1: build, 2: scan `scan_paths`) followed by
-// `deep_read` (3..6: query, scan `deep_paths`, records at `at`, clone).
+// query (3), scan `deep_paths` (4), records at `at` (5), and clone (6).
 deep_core_read :: proc(
 	read: int, reads: ^tape.Reads, f: ^tape.Format, text: []u8, opts: tape.Options,
 	scan_paths, deep_paths: [][]tape.Step, framing: tape.Framing, at: []tape.Step,
@@ -73,8 +32,9 @@ deep_core_read :: proc(
 		doc, err := reads.build(f, text, opts, context.allocator)
 		tape.destroy(&doc)
 		return err == nil
-	case 2:
-		d, derr := tape.demand_of(scan_paths)
+	case 2, 4:
+		paths := scan_paths if read == 2 else deep_paths
+		d, derr := tape.demand_of(paths)
 		defer tape.destroy(&d)
 		if derr != nil {
 			return false
@@ -82,8 +42,35 @@ deep_core_read :: proc(
 		r, err := reads.scan(f, text, &d, {}, opts, context.allocator)
 		tape.destroy(&r)
 		return err == nil
+	case 3:
+		d, derr := tape.demand_of(deep_paths)
+		defer tape.destroy(&d)
+		doc, err := reads.build(f, text, opts, context.allocator)
+		defer tape.destroy(&doc)
+		if derr != nil || err != nil {
+			return false
+		}
+		q, qerr := build.query({&doc, nil}, &d, opts)
+		defer tape.destroy(&q)
+		return qerr == nil && q.partial != nil && len(q.partial.answers) > 0
+	case 5:
+		r, rerr := reads.records(f, text, framing, opts, at, context.allocator)
+		if rerr != nil {
+			return false
+		}
+		defer tape.destroy_records(r)
+		out: [4]tape.Record
+		for tape.records_validate(r, out[:]) == len(out) {}
+		return r.err == nil && r.index > 0
 	case:
-		return deep_read(read - 3, reads, f, text, opts, deep_paths, framing, at)
+		doc, err := reads.build(f, text, opts, context.allocator)
+		defer tape.destroy(&doc)
+		if err != nil {
+			return false
+		}
+		c, cerr := tape.clone_document(&doc)
+		defer tape.destroy(&c)
+		return cerr == nil && len(c.nodes) == len(doc.nodes)
 	}
 }
 
@@ -113,7 +100,7 @@ deep_nested_byte_prefix :: proc(depth: int, prefix_byte: u8) -> []u8 {
 }
 
 // Runs `deep_core_read` for nested 1-element binary arrays (e.g. CBOR `0x81`, MsgPack `0x91`), delegating
-// `read == DEEP_CORE_READS` to `unmarshal_fn`.
+// `read >= DEEP_CORE_READS` to `unmarshal_fn`.
 deep_read_binary_nested :: proc(
 	read: int,
 	reads: ^tape.Reads,
@@ -125,7 +112,7 @@ deep_read_binary_nested :: proc(
 	if read < DEEP_CORE_READS {
 		at: []tape.Step
 		if read == 5 {
-			at = make([]tape.Step, len(text) - 2, context.temp_allocator)
+			at = make([]tape.Step, max(len(text) - 2, 0), context.temp_allocator)
 			for &step in at {
 				step = tape.Index(0)
 			}
@@ -161,7 +148,13 @@ deep_read_markup_nested :: proc(read: int, reads: ^tape.Reads, f: ^tape.Format, 
 	}
 	doc, err := reads.build(f, text, opts, context.allocator)
 	defer tape.destroy(&doc)
-	d, _ := tape.member({&doc, nil}, tape.ROOT, tag)
+	if err != nil {
+		return false
+	}
+	d, p := tape.member({&doc, nil}, tape.ROOT, tag)
+	if p != .Found {
+		return false
+	}
 	end, ok := doc.format.close_end(&doc, d)
-	return err == nil && ok && end == u64(len(text))
+	return ok && end == u64(len(text))
 }

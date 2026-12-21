@@ -1,6 +1,7 @@
 package typed
 
 import "base:runtime"
+import "stury:lib/base/spell"
 
 // Struct-member tag lookup, flag parsing, and Odin-name case renaming shared across formats and `lib/schema/model`.
 
@@ -8,7 +9,6 @@ import "base:runtime"
 SHARED_TAG :: "stury"
 
 // Parsed struct-member tag metadata without allocation (escaped names keep raw `head` with `escaped = true`).
-@(private)
 Tag_Info :: struct {
 	head:       string,
 	refused:    string,
@@ -163,7 +163,7 @@ rename_member :: proc(out: ^[dynamic]u8, name: string, style: Rename) -> runtime
 			}
 			continue
 		}
-		word_start := i > 0 && is_upper(c) && is_lower(name[i - 1])
+		word_start := i > 0 && spell.ascii_is_upper(c) && spell.ascii_is_lower(name[i - 1])
 		if word_start {
 			switch style {
 			case .Kebab:
@@ -177,13 +177,13 @@ rename_member :: proc(out: ^[dynamic]u8, name: string, style: Rename) -> runtime
 		}
 		switch style {
 		case .Camel:
-			c = to_upper(c) if upper_next else to_lower(c)
+			c = spell.ascii_to_upper(c) if upper_next else spell.ascii_to_lower(c)
 		case .Pascal:
-			c = to_upper(c) if upper_next || first else to_lower(c)
+			c = spell.ascii_to_upper(c) if upper_next || first else spell.ascii_to_lower(c)
 		case .Kebab, .Snake:
-			c = to_lower(c)
+			c = spell.ascii_to_lower(c)
 		case .Screaming:
-			c = to_upper(c)
+			c = spell.ascii_to_upper(c)
 		case .None:
 		}
 		append(out, c) or_return
@@ -191,12 +191,3 @@ rename_member :: proc(out: ^[dynamic]u8, name: string, style: Rename) -> runtime
 	}
 	return nil
 }
-
-@(private = "file")
-is_upper :: #force_inline proc "contextless" (c: u8) -> bool {return c >= 'A' && c <= 'Z'}
-@(private = "file")
-is_lower :: #force_inline proc "contextless" (c: u8) -> bool {return c >= 'a' && c <= 'z'}
-@(private = "file")
-to_upper :: #force_inline proc "contextless" (c: u8) -> u8 {return c - 32 if is_lower(c) else c}
-@(private = "file")
-to_lower :: #force_inline proc "contextless" (c: u8) -> u8 {return c + 32 if is_upper(c) else c}

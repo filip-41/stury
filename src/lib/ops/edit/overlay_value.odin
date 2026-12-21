@@ -238,6 +238,28 @@ put_fact_override :: proc(ov: ^Overlay, target: Handle, from: Fact_Override, str
 	return nil
 }
 
+// Clears fact overrides on `target` (all overrides when `only_kind` is nil, else only matching kinds).
+clear_facts :: proc(ov: ^Overlay, target: Handle, only_kind: Maybe(tape.Fact_Kind) = nil) {
+	n, ok := get_node(ov, target)
+	if !ok || len(n.facts) == 0 { return }
+	kind, filtered := only_kind.?
+	if !filtered {
+		for &f in n.facts { free_fact_override(ov, &f) }
+		clear(&n.facts)
+		return
+	}
+	w := 0
+	for &f in n.facts {
+		if f.kind == kind {
+			free_fact_override(ov, &f)
+			continue
+		}
+		n.facts[w] = f
+		w += 1
+	}
+	resize(&n.facts, w)
+}
+
 // Copies existing facts from `doc` at `at` onto `target`. When `skip_existing` is true, skips any fact
 // kind/attribute already overridden on `target`. When `preserved` is true, copied entries are marked
 // `preserved = true` so overlay reads keep seeing them after a value replacement while text composers

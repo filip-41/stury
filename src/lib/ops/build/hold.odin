@@ -63,6 +63,14 @@ scanner_hold :: proc(h: ^Scanner, regs: hook.Regs, text: []u8) -> runtime.Alloca
 	return nil
 }
 
+// Holds bytes up to `text`'s end and seals `h.hold_from = max(u64)` so trailing windows do not copy tail bytes into `h.bytes`.
+@(require_results)
+scanner_hold_upto :: proc(h: ^Scanner, regs: hook.Regs, text: []u8) -> runtime.Allocator_Error {
+	scanner_hold(h, regs, text) or_return
+	h.hold_from = max(u64)
+	return nil
+}
+
 @(private = "file", require_results)
 hold_append_bytes :: proc(h: ^Scanner, src: []u8) -> runtime.Allocator_Error {
 	if len(src) == 0 {

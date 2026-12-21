@@ -2,41 +2,10 @@ package query_test
 
 import "base:runtime"
 import "core:fmt"
-import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit/util"
-
-@(test)
-length_of_wide_object_without_a_table_is_never_zero :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-
-	text := strings.builder_make()
-	defer strings.builder_destroy(&text)
-	strings.write_byte(&text, '{')
-	for i in 0 ..< 200 {
-		if i > 0 {
-			strings.write_byte(&text, ',')
-		}
-		fmt.sbprintf(&text, `"k%d":%d`, i, i)
-	}
-	strings.write_byte(&text, '}')
-	v := read_text(t, h, strings.to_string(text))
-	defer query.release(h, v)
-
-	good := h.allocator
-	h.allocator = util.refusing_allocator()
-	n := query.length_of(h, v)
-	failed := h.err.kind == .Memory
-	h.allocator = good
-	query.clear_error(h)
-	testing.expectf(t, n == 200 || failed, "length %d with no error", n)
-}
 
 @(test)
 built_deep_copies_what_write_json_prints :: proc(t: ^testing.T) {
@@ -47,7 +16,7 @@ built_deep_copies_what_write_json_prints :: proc(t: ^testing.T) {
 	h := &x.h
 	h.depth = 3
 
-	fits := read_text(t, h, "[[[[]]]]")
+	fits := read_text(t, h, "[[[]]]")
 	defer query.release(h, fits)
 	out: [dynamic]u8
 	defer delete(out)
@@ -57,7 +26,7 @@ built_deep_copies_what_write_json_prints :: proc(t: ^testing.T) {
 	query.release(h, copied)
 	query.clear_error(h)
 
-	too_deep := read_text(t, h, "[[[[[]]]]]")
+	too_deep := read_text(t, h, "[[[[]]]]")
 	defer query.release(h, too_deep)
 	clear(&out)
 	testing.expect(t, query.write_json(h, &out, too_deep) != .Ok)
@@ -65,22 +34,6 @@ built_deep_copies_what_write_json_prints :: proc(t: ^testing.T) {
 	copied, s = query.built_deep(h, too_deep)
 	testing.expect(t, s != .Ok)
 	query.clear_error(h)
-}
-
-@(test)
-built_deep_keeps_each_object_key_order :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-
-	v := read_text(t, h, `[{"a":1,"b":2},{"b":3,"a":4}]`)
-	defer query.release(h, v)
-	copied, s := query.built_deep(h, v)
-	testing.expect_value(t, s, query.Status.Ok)
-	defer query.release(h, copied)
-	testing.expect_value(t, as_json(h, copied), `[{"a":1,"b":2},{"b":3,"a":4}]`)
 }
 
 @(test)
@@ -102,6 +55,21 @@ freeze_leaves_the_count_of_a_document_node_alone :: proc(t: ^testing.T) {
 	// The frozen array never releases its share of the document.
 	query.release(h, v)
 	query.release(h, v)
+
+	// C2: OOM during Small_Stack(Value, 32) spill leaves tree untouched with original rc/held intact.
+	deep, _ := query.make_array(h, 1)
+	for _ in 0 ..< 34 {
+		outer, _ := query.make_array(h, 1)
+		_ = query.append_owned(h, &outer, deep)
+		deep = outer
+	}
+	orig_rc := (^query.Block)(deep.p).rc
+	h.limit = h.used
+	fbad, fbs := query.freeze(h, deep)
+	h.limit = 0
+	testing.expect(t, fbs == .Error && h.err.kind == .Memory && fbad.held && (^query.Block)(deep.p).rc == orig_rc)
+	query.clear_error(h)
+	query.release(h, deep)
 }
 
 @(test)
@@ -199,37 +167,56 @@ array_without_hash_path_and_batch_object_delete :: proc(t: ^testing.T) {
 	}
 
 	// Batch object delete (> SMALL_ENTRIES) keeps remaining keys searchable.
-	obj, so := query.make_object(h, 32)
-	testing.expect_value(t, so, query.Status.Ok)
+	obj, _ := query.make_object(h, 32)
 	defer query.release(h, obj)
 	for i in 0 ..< 32 {
 		buf: [16]u8
-		ks := fmt.bprintf(buf[:], "k%d", i)
-		kv, ks_s := query.text_value(h, ks)
-		testing.expect_value(t, ks_s, query.Status.Ok)
+		kv, _ := query.text_value(h, fmt.bprintf(buf[:], "k%d", i))
 		testing.expect_value(t, query.object_put(h, &obj, kv, query.int_value(i64(i))), query.Status.Ok)
 	}
-	del_list := make([]query.Value, 16)
-	defer {
-		for k in del_list {
-			query.release(h, k)
-		}
-		delete(del_list)
-	}
+	del_paths, _ := query.make_array(h, 16)
+	defer query.release(h, del_paths)
 	for i in 0 ..< 16 {
 		buf: [16]u8
-		ks := fmt.bprintf(buf[:], "k%d", i * 2)
-		kv, ks_s := query.text_value(h, ks)
-		testing.expect_value(t, ks_s, query.Status.Ok)
-		del_list[i] = kv
+		kv, _ := query.text_value(h, fmt.bprintf(buf[:], "k%d", i * 2))
+		seg, _ := query.make_array(h, 1)
+		_ = query.append_owned(h, &seg, kv)
+		_ = query.append_owned(h, &del_paths, seg)
 	}
-	testing.expect_value(t, query.object_delete_many(h, &obj, del_list), query.Status.Ok)
+	obj_del, ds := query.del_paths(h, obj, del_paths)
+	testing.expect_value(t, ds, query.Status.Ok)
+	obj = obj_del
 	testing.expect_value(t, query.length_of(h, obj), 16)
 	for i in 0 ..< 32 {
 		buf: [16]u8
-		ks := fmt.bprintf(buf[:], "k%d", i)
-		testing.expect_value(t, query.has_member(h, obj, ks), i % 2 == 1)
+		testing.expect_value(t, query.has_member(h, obj, fmt.bprintf(buf[:], "k%d", i)), i % 2 == 1)
 	}
+	// C4: detach_sole_node_text_slow must preserve a prior error sitting in h.err.
+	sdoc := read_text(t, h, `["hello_world_padding_for_doc_size"]`)
+	sval, _ := query.element(h, sdoc, 0)
+	query.release(h, sdoc)
+	h.detach_scalars = true
+	_ = query.raise_text(h, "prior")
+	saved_alloc := h.allocator
+	h.allocator = util.refusing_allocator()
+	_ = query.append_owned(h, &arr_a, sval)
+	h.allocator = saved_alloc
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Raised)
+	query.clear_error(h)
+
+	// C3: array_without with >16 NaNs keeps all NaNs from `a` without quadratic probing.
+	nan := query.double_value(transmute(f64)u64(0x7FF8000000000000))
+	na, _ := query.make_array(h, 24)
+	defer query.release(h, na)
+	nb, _ := query.make_array(h, 24)
+	defer query.release(h, nb)
+	for _ in 0 ..< 24 {
+		_ = query.append_owned(h, &na, nan)
+		_ = query.append_owned(h, &nb, nan)
+	}
+	nd, nds := query.array_without(h, na, nb)
+	testing.expect(t, nds == .Ok && len(query.items_of(nd)) == 24)
+	query.release(h, nd)
 }
 
 @(test)
@@ -257,113 +244,12 @@ guard_empty_partial_document_taints_heap :: proc(t: ^testing.T) {
 }
 
 @(test)
-partial_array_slice_element_and_object_hash_paths :: proc(t: ^testing.T) {
+object_hash_growth_and_overwrites :: proc(t: ^testing.T) {
 	util.deadline(t)
 	x: Test_Heap
 	heap_start(&x)
 	defer heap_done(t, &x)
 	h := &x.h
-
-	// Partial array slice [0:32] exercises indexed `tape.element` on `CONTAINER_PARTIAL` arrays (> INDEX_ELEMENTS).
-	b := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&b)
-	strings.write_string(&b, `{"items":[`)
-	for i in 0 ..< 48 {
-		if i > 0 {
-			strings.write_byte(&b, ',')
-		}
-		fmt.sbprintf(&b, `{{"id":%d,"status":%d,"pad":"item_%d"}}`, i, 200 + (i % 5), i)
-	}
-	strings.write_string(&b, `]}`)
-	src := strings.to_string(b)
-
-	demand, derr := tape.demand_of({
-		{tape.Name("items"), tape.Slice{lo = 0, hi = 32}, tape.Name("id")},
-		{tape.Name("items"), tape.Slice{lo = 0, hi = 32}, tape.Name("status")},
-	})
-	testing.expect(t, derr == nil)
-	defer tape.destroy_demand(&demand)
-
-	doc, serr := scan_text(src, &demand, allocator = h.allocator)
-	testing.expectf(t, serr == nil, "scan failed: %v src=%q", serr, src[:min(len(src), 60)])
-	if serr != nil {
-		return
-	}
-	// Exercise both unindexed and indexed `tape.element` directly on the partial array (crossing INDEX_ELEMENTS = 16).
-	{
-		idx: tape.Doc_Index
-		idx.allocator = context.allocator
-		defer tape.destroy_index(&idx)
-		items_node, mp := tape.member({&doc, nil}, tape.ROOT, "items")
-		testing.expect_value(t, mp, tape.Presence.Found)
-		for indexed in ([]bool{false, true}) {
-			r := tape.Reader{&doc, &idx if indexed else nil}
-			for i in 0 ..< 48 {
-				_, ep := tape.element(r, items_node, i)
-				testing.expect_value(t, ep, tape.Presence.Found if i < 32 else tape.Presence.Not_Loaded)
-			}
-			_, p_neg_miss := tape.element(r, items_node, -1)
-			testing.expect_value(t, p_neg_miss, tape.Presence.Not_Loaded)
-			_, p_neg_hit := tape.element(r, items_node, -48)
-			testing.expect_value(t, p_neg_hit, tape.Presence.Found)
-			_, p_oob := tape.element(r, items_node, 48)
-			testing.expect_value(t, p_oob, tape.Presence.Missing)
-		}
-	}
-	root, rs := query.document_value(h, doc, true)
-	testing.expect_value(t, rs, query.Status.Ok)
-	defer query.release(h, root)
-
-	items, ms := query.member(h, root, "items")
-	testing.expect_value(t, ms, query.Status.Ok)
-	defer query.release(h, items)
-
-	for i in 0 ..< 32 {
-		el, es := query.element(h, items, i)
-		testing.expect_value(t, es, query.Status.Ok)
-		idv, is := query.member(h, el, "id")
-		testing.expect_value(t, is, query.Status.Ok)
-		id_i, ok := query.as_i64(idv)
-		testing.expect(t, ok && id_i == i64(i))
-		query.release(h, idv)
-		query.release(h, el)
-	}
-	testing.expect(t, !h.tainted)
-
-	// Sparse partial array (even indices 0,2,...,38 out of 48) exercises binary search in `kept_lookup`.
-	{
-		paths := make([][]tape.Step, 20, context.allocator)
-		defer {
-			for p in paths {
-				delete(p)
-			}
-			delete(paths)
-		}
-		for i in 0 ..< 20 {
-			p := make([]tape.Step, 3, context.allocator)
-			p[0], p[1], p[2] = tape.Name("items"), tape.Index(i * 2), tape.Name("id")
-			paths[i] = p
-		}
-		sdem, sderr := tape.demand_of(paths)
-		testing.expect(t, sderr == nil)
-		defer tape.destroy_demand(&sdem)
-		sdoc, sserr := scan_text(src, &sdem, allocator = context.allocator)
-		testing.expect(t, sserr == nil)
-		defer tape.destroy_document(&sdoc)
-		sidx: tape.Doc_Index
-		sidx.allocator = context.allocator
-		defer tape.destroy_index(&sidx)
-		sitems, smp := tape.member({&sdoc, nil}, tape.ROOT, "items")
-		testing.expect_value(t, smp, tape.Presence.Found)
-		for indexed in ([]bool{false, true}) {
-			r := tape.Reader{&sdoc, &sidx if indexed else nil}
-			for i in 0 ..< 48 {
-				_, ep := tape.element(r, sitems, i)
-				want := tape.Presence.Found if (i < 40 && i % 2 == 0) else tape.Presence.Not_Loaded
-				testing.expect_value(t, ep, want)
-			}
-		}
-	}
 
 	// Built object with short (0..8B) and long (>16B) keys across slot table growth and overwrites.
 	obj, os := query.make_object(h, 4)

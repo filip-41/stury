@@ -131,11 +131,13 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 
 @(private)
 parse_expr_embed :: proc(p: ^Parser, kind: Expr_Kind) -> ^Expr {
-	if p.cur.kind == .Embed_Raw {
-		raw_tok := p_advance(p)
-		lang_tok, body_tok := embed_raw_parts(p.src, raw_tok)
-		target: ^Expr
-		if p.cur.kind == .LParen && p.cur.lo == raw_tok.hi {
+	tilde_tok, lang_tok, lit_tok, decoded, is_raw, hok := parse_embed_head(p)
+	if !hok {
+		return nil
+	}
+	target: ^Expr
+	if is_raw {
+		if p.cur.kind == .LParen && p.cur.lo == tilde_tok.hi {
 			p_advance(p)
 			target = parse_expr(p)
 			if p.err.kind != .None {
@@ -145,48 +147,17 @@ parse_expr_embed :: proc(p: ^Parser, kind: Expr_Kind) -> ^Expr {
 				return nil
 			}
 		}
-		eidx, eok := compile_sql_embed(p, raw_tok, lang_tok, body_tok, token_raw(p.src, body_tok))
-		if !eok {
+	} else {
+		if p.cur.kind == .Comma {
+			p_advance(p)
+			target = parse_expr(p)
+			if p.err.kind != .None {
+				return nil
+			}
+		}
+		if !p_expect(p, .RParen, "expected ')' to close embedded query call") {
 			return nil
 		}
-		return p_new_expr(p, {
-			kind      = kind,
-			offset    = int(raw_tok.lo),
-			a         = target,
-			embed_idx = eidx,
-		})
-	}
-	tilde_tok := p_advance(p) // '~'
-	lang_tok := p.cur
-	if lang_tok.kind != .Ident || lang_tok.lo != tilde_tok.hi {
-		p_fail(p, .Syntax, "unary '~' is reserved for embedded ~<lang>(...) queries", tilde_tok)
-		return nil
-	}
-	p_advance(p)
-	if !p_expect(p, .LParen, "expected '(' after embedded query language tag") {
-		return nil
-	}
-	lit_tok := p.cur
-	if lit_tok.kind != .String {
-		p_fail(p, .Syntax, "embedded query must be a constant single-quoted string literal", lit_tok)
-		return nil
-	}
-	p_advance(p)
-	decoded, derr := decode_quoted_owned(p.src, lit_tok, p.alloc)
-	if derr != nil {
-		p_fail(p, .Memory, "out of memory", lit_tok)
-		return nil
-	}
-	target: ^Expr
-	if p.cur.kind == .Comma {
-		p_advance(p)
-		target = parse_expr(p)
-		if p.err.kind != .None {
-			return nil
-		}
-	}
-	if !p_expect(p, .RParen, "expected ')' to close embedded query call") {
-		return nil
 	}
 	eidx, eok := compile_sql_embed(p, tilde_tok, lang_tok, lit_tok, decoded)
 	if !eok {
@@ -236,7 +207,6 @@ parse_extract_expr :: proc(p: ^Parser) -> ^Expr {
 	return p_new_expr(p, {
 		kind      = .Call,
 		offset    = int(tok.lo),
-		func_name = "extract",
 		func_kind = .Date_Part,
 		list      = args,
 	})
@@ -412,10 +382,13 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 	if !validate_func_arity(p, name, fk, len(args), star, tok) {
 		return nil
 	}
+	// Standard SQL `PERCENTILE_CONT(fraction, value)` takes fraction first; `.Quantile` expects `(value, fraction)`.
+	if fk == .Quantile && len(args) == 2 && ascii_eq_fold(name, "PERCENTILE_CONT") {
+		args[0], args[1] = args[1], args[0]
+	}
 	return p_new_expr(p, {
 		kind        = .Call,
 		offset      = int(tok.lo),
-		func_name   = name,
 		func_kind   = fk,
 		list        = args[:],
 		is_distinct = is_distinct,

@@ -105,7 +105,7 @@ aux_loading_partial_pruning_and_cross_format :: proc(t: ^testing.T) {
 		testing.expect(t, uok && ub.kind == .None)
 	}
 
-	// 3. CSV (infer numbers) joined with CBOR aux via `query.hash_index_build_field` (`1 == 1.0`).
+	// 3. CSV (infer numbers) joined with CBOR aux via `query.hash_index_build` (`1 == 1.0`).
 	{
 		cbor_users := []u8{
 			0x82,
@@ -138,7 +138,12 @@ aux_loading_partial_pruning_and_cross_format :: proc(t: ^testing.T) {
 		tval, tvs := engine.aux_binding_to_value(tb, &h)
 		testing.expect_value(t, tvs, query.Status.Ok)
 		defer query.release(&h, tval)
-		idx, is := query.hash_index_build_field(&h, tval, "id")
+		field_id_key :: proc(_: rawptr, h: ^query.Heap, row: query.Value) -> (key: query.Value, ok: bool, status: query.Status) {
+			if query.type_of(row) != .Object { return query.ABSENT, false, .Ok }
+			v := query.member(h, row, "id") or_return
+			return v, v.kind != .Absent, .Ok
+		}
+		idx, is := query.hash_index_build(&h, tval, field_id_key)
 		testing.expect_value(t, is, query.Status.Ok)
 		defer query.hash_index_destroy(&idx)
 

@@ -1,5 +1,6 @@
 package query
 
+import "base:intrinsics"
 import "core:math"
 
 // Shared time-series and sliding-window operations over `Value`:
@@ -15,10 +16,10 @@ Moving_Sum_Mode :: enum u8 {
 Moving_Avg_State :: struct {
 	width:       int,
 	float_count: int,
-	steps_since: u32,
 	sum_int:     i64,
 	sum_f64:     f64,
 	sum_exact:   Value,
+	steps_since: u32,
 	mode:        Moving_Sum_Mode,
 }
 
@@ -42,22 +43,6 @@ is_finite_f64 :: #force_inline proc "contextless" (x: f64) -> bool {
 	return !math.is_nan(x) && !math.is_inf(x, 0)
 }
 
-@(private = "file")
-i64_add_checked :: #force_inline proc "contextless" (a, b: i64) -> (i64, bool) {
-	if (b > 0 && a > max(i64) - b) || (b < 0 && a < min(i64) - b) {
-		return 0, false
-	}
-	return a + b, true
-}
-
-@(private = "file")
-i64_sub_checked :: #force_inline proc "contextless" (a, b: i64) -> (i64, bool) {
-	if (b < 0 && a > max(i64) + b) || (b > 0 && a < min(i64) + b) {
-		return 0, false
-	}
-	return a - b, true
-}
-
 // Recomputes the exact sum of `slice_v` into the tightest lossless mode (`.Int` if all elements
 // are `.Int` and sum fits `i64`; `.Exact` otherwise).
 @(private = "file")
@@ -66,7 +51,7 @@ recompute_exact_sum :: proc(h: ^Heap, slice_v: []Value) -> (mode: Moving_Sum_Mod
 	acc_i := i64(0)
 	for it in slice_v {
 		if it.kind == .Int {
-			if nxt, ok := i64_add_checked(acc_i, it.i); ok {
+			if nxt, over := intrinsics.overflow_add(acc_i, it.i); !over {
 				acc_i = nxt
 				continue
 			}
@@ -139,10 +124,11 @@ moving_avg_step :: proc(
 			cur_i := st.sum_int
 			ok1 := true
 			if has_leaving {
-				cur_i, ok1 = i64_sub_checked(cur_i, leaving.i)
+				tmp, over := intrinsics.overflow_sub(cur_i, leaving.i)
+				cur_i, ok1 = tmp, !over
 			}
 			if ok1 {
-				if nxt, ok2 := i64_add_checked(cur_i, entering.i); ok2 {
+				if nxt, over2 := intrinsics.overflow_add(cur_i, entering.i); !over2 {
 					st.sum_int = nxt
 					return .Ok
 				}
@@ -152,7 +138,7 @@ moving_avg_step :: proc(
 		if entering.kind == .Double {
 			if has_leaving {
 				// Subtract `leaving.i` in exact `i64` before casting to `f64` to prevent >2^53 cancellation.
-				if tmp, ok1 := i64_sub_checked(st.sum_int, leaving.i); ok1 {
+				if tmp, over := intrinsics.overflow_sub(st.sum_int, leaving.i); !over {
 					st.sum_f64 = f64(tmp) + entering.f
 				} else {
 					st.sum_f64 = recompute_f64_sum(window)
@@ -184,6 +170,7 @@ moving_avg_step :: proc(
 		st.steps_since += 1
 		need_recomp := (has_leaving && st.float_count == 0 && leaving.kind == .Double) ||
 			(has_leaving && leaving.kind == .Double && !is_finite_f64(leaving.f)) ||
+			(has_leaving && leaving.kind == .Big && st.sum_exact.kind != .Big) ||
 			(st.sum_exact.kind == .Double && (!is_finite_f64(st.sum_exact.f) || st.steps_since >= MOVING_AVG_REFRESH_EVERY))
 		if need_recomp {
 			return moving_avg_recompute(h, st, window)
@@ -207,6 +194,9 @@ moving_avg_step :: proc(
 
 @(require_results)
 moving_avg_emit :: proc(h: ^Heap, st: ^Moving_Avg_State) -> (Value, Status) {
+	if st.width < 1 {
+		return NULL, fail(h, .Range, .Aggregate, int_value(i64(st.width)), detail = "moving_avg")
+	}
 	w := st.width
 	switch st.mode {
 	case .Int:
@@ -224,7 +214,7 @@ moving_avg_emit :: proc(h: ^Heap, st: ^Moving_Avg_State) -> (Value, Status) {
 
 // Single-step update shared by array and streaming forms of `cumsum`, `cummin`, `cummax`, `pct_change`, and `deltas`.
 // Takes ownership of `nv`.
-series_scan_step :: #force_inline proc(
+series_scan_step :: proc(
 	h: ^Heap,
 	op: Series_Scan_Op,
 	has_prev: ^bool,
@@ -247,7 +237,7 @@ series_scan_step :: #force_inline proc(
 	case .Deltas:
 		diff: Value
 		if nv.kind == .Int && p.kind == .Int {
-			if d, ok := i64_sub_checked(nv.i, p.i); ok {
+			if d, over := intrinsics.overflow_sub(nv.i, p.i); !over {
 				diff = int_value(d)
 			} else {
 				dv, dst := num_sub(h, nv, p)
@@ -272,9 +262,40 @@ series_scan_step :: #force_inline proc(
 		return diff, true, .Ok
 
 	case .Pct_Change:
-		pf := as_f64(p)
-		nf := as_f64(nv)
-		out_v := NULL if pf == 0 else double_value((nf - pf) / pf)
+		out_v: Value
+		if nv.kind == .Double && p.kind == .Double {
+			out_v = NULL if p.f == 0 else double_value((nv.f - p.f) / p.f)
+		} else if (p.kind == .Int && p.i == 0) || (p.kind == .Double && p.f == 0) {
+			out_v = NULL
+		} else {
+			diff: Value
+			if nv.kind == .Int && p.kind == .Int {
+				if d, over := intrinsics.overflow_sub(nv.i, p.i); !over {
+					diff = int_value(d)
+				} else {
+					dv, dst := num_sub(h, nv, p)
+					if dst != .Ok {
+						release(h, nv)
+						return ABSENT, false, dst
+					}
+					diff = dv
+				}
+			} else {
+				dv, dst := num_sub(h, nv, p)
+				if dst != .Ok {
+					release(h, nv)
+					return ABSENT, false, dst
+				}
+				diff = dv
+			}
+			qv, qst := num_div(h, diff, p)
+			release(h, diff)
+			if qst != .Ok {
+				release(h, nv)
+				return ABSENT, false, qst
+			}
+			out_v = qv
+		}
 		release(h, p)
 		prev^ = nv
 		return out_v, true, .Ok
@@ -282,7 +303,7 @@ series_scan_step :: #force_inline proc(
 	case .Cumsum:
 		next: Value
 		if nv.kind == .Int && p.kind == .Int {
-			if s, ok := i64_add_checked(p.i, nv.i); ok {
+			if s, over := intrinsics.overflow_add(p.i, nv.i); !over {
 				next = int_value(s)
 			} else {
 				sv, sst := num_add(h, p, nv)
@@ -309,7 +330,7 @@ series_scan_step :: #force_inline proc(
 
 	case .Cummin:
 		cmp := compare_numbers(h, nv, p)
-		if h.err.kind != .None {
+		if h.err.kind == .Memory {
 			release(h, nv)
 			return ABSENT, false, .Error
 		}
@@ -323,7 +344,7 @@ series_scan_step :: #force_inline proc(
 
 	case .Cummax:
 		cmp := compare_numbers(h, nv, p)
-		if h.err.kind != .None {
+		if h.err.kind == .Memory {
 			release(h, nv)
 			return ABSENT, false, .Error
 		}
@@ -358,21 +379,25 @@ windows :: proc(h: ^Heap, v: Value, width: int, tick: Series_Tick = nil, tick_da
 	count := n - width + 1
 	out := make_array(h, count) or_return
 	defer if status != .Ok { release(h, out) }
+	src_blk := (^Array_Block)(xs.p)
 	for i in 0 ..< count {
 		if tick != nil && !tick(tick_data) {
 			return NULL, .Error
 		}
 		win := make_array(h, width) or_return
+		wblk := (^Array_Block)(win.p)
+		wdst := ([^]Value)(uintptr(wblk) + size_of(Array_Block))
 		for j in 0 ..< width {
 			if (j & 63) == 63 && tick != nil && !tick(tick_data) {
+				wblk.len = u32(j)
+				wblk.flags = src_blk.flags
 				release(h, win)
 				return NULL, .Error
 			}
-			if ast := append_owned(h, &win, retain(items[i + j])); ast != .Ok {
-				release(h, win)
-				return NULL, ast
-			}
+			wdst[j] = retain(items[i + j])
 		}
+		wblk.len = u32(width)
+		wblk.flags = src_blk.flags
 		append_owned(h, &out, win) or_return
 	}
 	return out, .Ok
@@ -386,6 +411,14 @@ moving_avg :: proc(h: ^Heap, v: Value, width: int, tick: Series_Tick = nil, tick
 	}
 	xs := numbers_in(h, v) or_return
 	if width == 1 {
+		if tick != nil {
+			for _ in 0 ..< length_of(h, xs) {
+				if !tick(tick_data) {
+					release(h, xs)
+					return NULL, .Error
+				}
+			}
+		}
 		// Fast path: moving_avg(1) is the validated numeric array itself (zero precision loss).
 		return xs, .Ok
 	}
@@ -405,6 +438,9 @@ moving_avg :: proc(h: ^Heap, v: Value, width: int, tick: Series_Tick = nil, tick
 
 	// Build initial window `[0 ..< width]`.
 	for j in 0 ..< width {
+		if tick != nil && !tick(tick_data) {
+			return NULL, .Error
+		}
 		moving_avg_step(h, &st, items[j], false, ABSENT, items[:j + 1]) or_return
 	}
 
@@ -422,7 +458,7 @@ moving_avg :: proc(h: ^Heap, v: Value, width: int, tick: Series_Tick = nil, tick
 }
 
 // Single-pass cursor scan specialized per `$op`: zero intermediate array allocation on `.Node` arrays.
-@(require_results)
+@(private = "file", require_results)
 series_scan :: proc(h: ^Heap, v: Value, $op: Series_Scan_Op, tick: Series_Tick = nil, tick_data: rawptr = nil) -> (res: Value, status: Status) {
 	if type_of(v) != .Array {
 		return NULL, fail(h, .Types, .Iterate, v)

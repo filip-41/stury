@@ -1,6 +1,7 @@
 package rules
 
 import "base:runtime"
+import "core:mem"
 import "stury:lib/core/tape"
 
 Kind :: enum u8 { Null, Bool, Integer, Number, String, Bytes, Array, Object }
@@ -137,6 +138,20 @@ tabular_row_object :: proc "contextless" (d: ^Description) -> (row_idx: Node_Ind
 		return NONE, nil, false
 	}
 	return row_idx, &d.objects[row_node.object], true
+}
+
+// Validates depth, bounds, and cycle safety before entering a `rules.Description` node.
+@(require_results)
+enter_rule_node :: proc "contextless" (d: ^Description, node_ref: Node_Index, depth: int, visited: []bool, max_depth := 64) -> (id: Node_Index, ok: bool) {
+	if depth > max_depth {
+		return NONE, false
+	}
+	id = ref_end(d, node_ref)
+	if id < 0 || int(id) >= len(d.nodes) || visited[id] {
+		return NONE, false
+	}
+	visited[id] = true
+	return id, true
 }
 
 // Returns the raw index into `Description.objects` for `n`'s XML attribute object block, if present.
@@ -412,18 +427,21 @@ Description :: struct {
 	allocator:    runtime.Allocator,
 }
 
-// Rebinds every container allocator in `d` to `allocator`.
-description_set_allocator :: proc(d: ^Description, allocator: runtime.Allocator) {
-	d.nodes.allocator = allocator
-	d.arrays.allocator = allocator
-	d.objects.allocator = allocator
-	d.texts.allocator = allocator
-	d.anchors.allocator = allocator
-	d.names.allocator = allocator
-	d.roots.allocator = allocator
-	d.bases.allocator = allocator
-	d.owned_values.allocator = allocator
-	d.allocator = allocator
+// Rebinds every container allocator in `d` to `allocator` (only unset ones when `only_if_nil`).
+description_set_allocator :: proc(d: ^Description, allocator: runtime.Allocator, only_if_nil := false) {
+	set :: #force_inline proc "contextless" (dst: ^runtime.Allocator, a: runtime.Allocator, only_nil: bool) {
+		if !only_nil || dst.procedure == nil { dst^ = a }
+	}
+	set(&d.nodes.allocator, allocator, only_if_nil)
+	set(&d.arrays.allocator, allocator, only_if_nil)
+	set(&d.objects.allocator, allocator, only_if_nil)
+	set(&d.texts.allocator, allocator, only_if_nil)
+	set(&d.anchors.allocator, allocator, only_if_nil)
+	set(&d.names.allocator, allocator, only_if_nil)
+	set(&d.roots.allocator, allocator, only_if_nil)
+	set(&d.bases.allocator, allocator, only_if_nil)
+	set(&d.owned_values.allocator, allocator, only_if_nil)
+	set(&d.allocator, allocator, only_if_nil)
 }
 
 // Initializes an empty `Description` bound to `allocator` with `root = NONE`.
@@ -434,7 +452,7 @@ description_init :: proc(allocator := context.allocator) -> (d: Description) {
 	return d
 }
 
-@(private, require_results)
+@(require_results)
 make_slice_checked :: #force_inline proc($T: typeid, n: int, a: runtime.Allocator) -> ([]T, runtime.Allocator_Error) {
 	if n == 0 { return nil, nil }
 	out, err := make([]T, n, a)
@@ -477,6 +495,23 @@ node_destroy_slices :: proc(n: ^Node, allocator: runtime.Allocator) {
 	n.any_of, n.enum_of, n.examples, n.all_of, n.one_of = nil, nil, nil, nil, nil
 }
 
+// Frees owned slice fields on `arr` using `allocator` and resets them to `nil`.
+array_destroy_slices :: proc(arr: ^Array, allocator: runtime.Allocator) {
+	delete(arr.prefix, allocator)
+	for k in arr.keys { delete(k.members, allocator) }
+	delete(arr.keys, allocator)
+	arr.prefix, arr.keys = nil, nil
+}
+
+// Frees owned slice fields on `o` using `allocator` and resets them to `nil`.
+object_destroy_slices :: proc(o: ^Object, allocator: runtime.Allocator) {
+	delete(o.members, allocator)
+	delete(o.patterns, allocator)
+	for x in o.dependents { delete(x.required, allocator) }
+	delete(o.dependents, allocator)
+	o.members, o.patterns, o.dependents = nil, nil, nil
+}
+
 description_destroy :: proc(d: ^Description) {
 	if d == nil { return }
 	a := d.allocator
@@ -484,15 +519,10 @@ description_destroy :: proc(d: ^Description) {
 		node_destroy_slices(&n, a)
 	}
 	for &arr in d.arrays {
-		delete(arr.prefix, a)
-		for k in arr.keys { delete(k.members, a) }
-		delete(arr.keys, a)
+		array_destroy_slices(&arr, a)
 	}
 	for &o in d.objects {
-		delete(o.members, a)
-		delete(o.patterns, a)
-		for x in o.dependents { delete(x.required, a) }
-		delete(o.dependents, a)
+		object_destroy_slices(&o, a)
 	}
 	for t in d.texts { delete(t, a) }
 	for x in d.bases {
@@ -537,4 +567,33 @@ description_destroy :: proc(d: ^Description) {
 	if cap(d.anchors) > 0 { delete(d.anchors) }
 	delete(d.names)
 	d^ = {}
+}
+
+// Shared arena and allocator state embedded by `check.Sink` and `model.Sink`.
+Sink_Base :: struct {
+	allocator:   runtime.Allocator,
+	arena:       mem.Dynamic_Arena,
+	arena_ready: bool,
+	oom:         bool,
+}
+
+sink_base_ensure :: proc(b: ^Sink_Base, fallback: runtime.Allocator) -> (arena_alloc: runtime.Allocator, bound: bool) {
+	if b.allocator.procedure == nil {
+		b.allocator = fallback
+		bound = true
+	}
+	if !b.arena_ready {
+		mem.dynamic_arena_init(&b.arena, b.allocator, b.allocator)
+		b.arena_ready = true
+	}
+	return mem.dynamic_arena_allocator(&b.arena), bound
+}
+
+sink_base_destroy :: proc(b: ^Sink_Base) {
+	if b.arena_ready { mem.dynamic_arena_destroy(&b.arena) }
+}
+
+sink_base_reset :: proc(b: ^Sink_Base) {
+	if b.arena_ready { mem.dynamic_arena_reset(&b.arena) }
+	b.oom = false
 }

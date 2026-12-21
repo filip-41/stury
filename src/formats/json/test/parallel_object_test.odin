@@ -74,6 +74,10 @@ parallel_object_shapes_and_pool_sizes :: proc(t: ^testing.T) {
 	}
 
 	// Large (> max(BUILD_PARALLEL_FROM, 640 KiB)) top-level and nested bulk objects across 1/4/8 threads.
+	worker_counts := [?]int{1, 4, 8}
+	pools: [len(worker_counts)]host.Pool
+	for w, wi in worker_counts { testing.expect(t, host.pool_init(&pools[wi], w) == nil) }
+	defer for &p in pools { host.pool_destroy(&p) }
 	target_size := max(tape.PARALLEL_FROM, 64 << 10) + 64 << 10
 	for spec in json.Spec {
 		flat := build_large_flat_object(target_size, spec, context.temp_allocator)
@@ -96,12 +100,9 @@ parallel_object_shapes_and_pool_sizes :: proc(t: ^testing.T) {
 			testing.expectf(t, ok_fan && built_fan, "%s %v failed agree", pair.name, spec)
 			testing.expectf(t, tasks >= 2, "%s %v did not run in parallel: tasks=%d", pair.name, spec, tasks)
 
-			for workers in ([]int{1, 4, 8}) {
-				pool: host.Pool
-				testing.expect(t, host.pool_init(&pool, workers) == nil)
-				defer host.pool_destroy(&pool)
+			for &pool, wi in pools {
 				ok, built := testkit.threads_agree(t, json.reads(spec), json.as(spec), pair.src, {}, &pool.runner, pair.name)
-				testing.expectf(t, ok && built, "%s %v w=%d", pair.name, spec, workers)
+				testing.expectf(t, ok && built, "%s %v w=%d", pair.name, spec, worker_counts[wi])
 			}
 		}
 
@@ -197,10 +198,12 @@ parallel_object_duplicates_policies :: proc(t: ^testing.T) {
 	fault_earlier_src := transmute([]u8)strings.to_string(fb)
 
 	policies := [?]tape.Duplicates{.Default, .All, .Last, .First, .Refuse}
-	for workers in ([]int{1, 4, 8}) {
-		pool: host.Pool
-		testing.expect(t, host.pool_init(&pool, workers) == nil)
-		defer host.pool_destroy(&pool)
+	worker_counts := [?]int{1, 4, 8}
+	pools: [len(worker_counts)]host.Pool
+	for w, wi in worker_counts { testing.expect(t, host.pool_init(&pools[wi], w) == nil) }
+	defer for &p in pools { host.pool_destroy(&p) }
+	for &pool, wi in pools {
+		workers := worker_counts[wi]
 		for src_item in ([]struct {
 			name: string,
 			src:  []u8,
@@ -223,9 +226,7 @@ parallel_object_duplicates_policies :: proc(t: ^testing.T) {
 	arena: mem.Arena
 	mem.arena_init(&arena, scratch_buf)
 	scratch := mem.arena_allocator(&arena)
-	pool: host.Pool
-	testing.expect(t, host.pool_init(&pool, 4) == nil)
-	defer host.pool_destroy(&pool)
+	pool := &pools[1]
 
 	for pol in ([]tape.Duplicates{.Default, .Last, .Refuse}) {
 		mem.arena_free_all(&arena)
@@ -357,6 +358,10 @@ parallel_object_deep_opens_and_budgets :: proc(t: ^testing.T) {
 		ok_d, _ := testkit.threads_agree(t, json.reads(.Json), json.as(.Json), bsrc, {budget = {depth = lim}}, &pool.runner, "depth")
 		testing.expect(t, ok_d)
 	}
+	hi_tasks := 0
+	hi_cr := testkit.counting_runner(4, &hi_tasks)
+	ok_hi, built_hi := testkit.threads_agree(t, json.reads(.Json), json.as(.Json), bsrc, {budget = {depth = 0x8000_0000}}, &hi_cr, "depth_u32_high")
+	testing.expect(t, ok_hi && built_hi && hi_tasks >= 2)
 	for nodes in ([]u32{1, 10, 100, 1500, 3500}) {
 		ok_n, _ := testkit.threads_agree(t, json.reads(.Json), json.as(.Json), bsrc, {budget = {nodes = nodes}}, &sr8, "nodes")
 		testing.expect(t, ok_n)
@@ -389,87 +394,39 @@ parallel_object_deep_opens_and_budgets :: proc(t: ^testing.T) {
 parallel_object_comments_jsonc_json5_and_block_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Force a chunk cut WITHOUT a nearby '\n' (padding > 4096 bytes of spaces around cut)
-	// and align `//\n` and `/**/` at bytes 62..65 within chunk `k > 0` to verify `lex_comments`
-	// marks bits 62..63 properly at 64-byte SIMD block boundaries!
-	// Use 2 chunks on a runner with threads=1? chunk_count checks min((threads+1)*4, ...); with 25 KB and serial_runner(1),
-	// 8 chunks -> each chunk ~3 KB, wait: use 12 KB so CUT_LINE=4096 checks hi+4096. To avoid line cut, put > 4500 spaces after cut,
-	// and place the comment at exact offsets around chunk 1's blocks [62..65], [126..129], etc.
+	// Force chunk cuts without nearby `\n` (>4500 spaces around cut) and place `//\n` and `/**/`
+	// across every alignment mod 64 to exercise `lex_comments` block edges.
+	build_edge_object :: proc(size: int, spec: json.Spec) -> []u8 {
+		b := strings.builder_make(0, size + 16384, context.temp_allocator)
+		strings.write_string(&b, `{"k0":1`)
+		for len_i := 0; strings.builder_len(b) < size / 2 - 4096; len_i += 1 {
+			fmt.sbprintf(&b, `,"p_%d":%d`, len_i, len_i)
+		}
+		strings.write_byte(&b, ',')
+		for _ in 0 ..< 9000 { strings.write_byte(&b, ' ') }
+		strings.write_string(&b, `"probe":[1`)
+		for shift in 0 ..< 68 {
+			strings.write_string(&b, `,`)
+			for _ in 0 ..< shift { strings.write_byte(&b, ' ') }
+			strings.write_string(&b, "[//]\n],[/*\n*/],//\n")
+			for _ in 0 ..< shift { strings.write_byte(&b, ' ') }
+			fmt.sbprintf(&b, "%d", shift)
+		}
+		strings.write_string(&b, `]`)
+		for shift in 0 ..< 68 {
+			strings.write_string(&b, `,`)
+			for _ in 0 ..< shift { strings.write_byte(&b, ' ') }
+			fmt.sbprintf(&b, `/*}},]*/"c_%d":%d%s`, shift, shift, "/*tail*///\n" if spec == .Json5 else "")
+		}
+		if spec == .Json5 {
+			for i in 0 ..< 400 { fmt.sbprintf(&b, ",\u00a0k5_%d\u2028:'hello \\' [,:] \\\\ world %d'", i, i) }
+		}
+		strings.write_string(&b, `,}`)
+		return transmute([]u8)strings.to_string(b)
+	}
 	size := max(tape.PARALLEL_FROM, 64 << 10)
-	b := strings.builder_make(0, size + 16384, context.temp_allocator)
-	strings.write_string(&b, `{"k0":1`)
-	// Fill to ~30 KiB without any `\n` near chunk boundaries, then place `// \n` and `/* */` right across
-	// every alignment mod 64 (0..63) before commas and closing braces inside objects/arrays!
-	for len_i := 0; strings.builder_len(b) < size / 2 - 4096; len_i += 1 {
-		fmt.sbprintf(&b, `,"p_%d":%d`, len_i, len_i)
-	}
-	// Long single-line space run so chunk boundaries inside the middle region have NO `\n` within 4096 bytes.
-	strings.write_byte(&b, ',')
-	for _ in 0 ..< 9000 {
-		strings.write_byte(&b, ' ')
-	}
-	strings.write_string(&b, `"probe":[1`)
-	for shift in 0 ..< 68 {
-		strings.write_string(&b, `,`)
-		for _ in 0 ..< shift {
-			strings.write_byte(&b, ' ')
-		}
-		fmt.sbprintf(&b, "[//]\n],[/*\n*/],")
-		strings.write_string(&b, `//` + "\n")
-		for _ in 0 ..< shift {
-			strings.write_byte(&b, ' ')
-		}
-		fmt.sbprintf(&b, "%d", shift)
-	}
-	strings.write_string(&b, `]`)
-	for shift in 0 ..< 68 {
-		strings.write_string(&b, `,`)
-		for _ in 0 ..< shift {
-			strings.write_byte(&b, ' ')
-		}
-		fmt.sbprintf(&b, `/*}},]*/"c_%d":%d/*tail*/`, shift, shift)
-		strings.write_string(&b, `//` + "\n")
-	}
-	// JSON5 Unicode whitespace + unquoted keys + single quotes + trailing commas.
-	for i in 0 ..< 400 {
-		fmt.sbprintf(&b, ",\u00a0k5_%d\u2028:'hello \\' [,:] \\\\ world %d'", i, i)
-	}
-	strings.write_string(&b, `,}`)
-	src5 := transmute([]u8)strings.to_string(b)
-
-	// JSONC variant without unquoted keys / single quotes / U+2028.
-	cb := strings.builder_make(0, size + 16384, context.temp_allocator)
-	strings.write_string(&cb, `{"k0":1`)
-	for len_i := 0; strings.builder_len(cb) < size / 2 - 4096; len_i += 1 {
-		fmt.sbprintf(&cb, `,"p_%d":%d`, len_i, len_i)
-	}
-	strings.write_byte(&cb, ',')
-	for _ in 0 ..< 9000 {
-		strings.write_byte(&cb, ' ')
-	}
-	strings.write_string(&cb, `"probe":[1`)
-	for shift in 0 ..< 68 {
-		strings.write_string(&cb, `,`)
-		for _ in 0 ..< shift {
-			strings.write_byte(&cb, ' ')
-		}
-		fmt.sbprintf(&cb, "[//]\n],[/*\n*/],")
-		strings.write_string(&cb, `//` + "\n")
-		for _ in 0 ..< shift {
-			strings.write_byte(&cb, ' ')
-		}
-		fmt.sbprintf(&cb, "%d", shift)
-	}
-	strings.write_string(&cb, `]`)
-	for shift in 0 ..< 68 {
-		strings.write_string(&cb, `,`)
-		for _ in 0 ..< shift {
-			strings.write_byte(&cb, ' ')
-		}
-		fmt.sbprintf(&cb, `/*}},]*/"c_%d":%d`, shift, shift)
-	}
-	strings.write_string(&cb, `,}`)
-	srcc := transmute([]u8)strings.to_string(cb)
+	src5 := build_edge_object(size, .Json5)
+	srcc := build_edge_object(size, .Jsonc)
 
 	pool: host.Pool
 	testing.expect(t, host.pool_init(&pool, 4) == nil)

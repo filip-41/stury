@@ -26,22 +26,14 @@ type_name :: proc(v: query.Value) -> string {
 	return "null"
 }
 
-// `v` as jq's messages show a value (jv_dump_string_trunc into `size` bytes): compact JSON, cut to fit with "..." and
-// the closing quote or bracket, a long string first cut to `size` characters. In the heap's allocator.
-@(private)
-brief :: proc(h: ^query.Heap, v: query.Value, size := 30) -> string {
-	out := make([dynamic]u8, h.allocator)
-	write_brief(h, &out, v, size)
-	return string(out[:])
-}
-
-// Appends `v` as `brief` spells it to `out`.
+// Appends `v` as jq's messages show a value (jv_dump_string_trunc into `size` bytes): compact JSON, cut to fit with "..." and
+// the closing quote or bracket, a long string first cut to `size` characters.
 @(private)
 write_brief :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value, size := 30) {
 	from := len(out)
 	if query.is_text(v) && len(query.text_of(v)) > size {
 		s := query.text_of(v)
-		_ = query.write_text(h, out, s[:codepoint_bytes(s, size)])
+		_ = query.write_text(h, out, s[:query.codepoint_offset(s, size)])
 	} else if query.write_json(h, out, v, {double = jq_double, too_deep = TOO_DEEP}) != .Ok {
 		query.clear_error(h)
 	}
@@ -61,12 +53,6 @@ write_brief :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value, size := 3
 	resize(out, from + spell.char_start(s, size - 4 - len(close)))
 	append(out, "...")
 	append(out, close)
-}
-
-// The bytes of the first `n` code points of `s`.
-@(private)
-codepoint_bytes :: proc(s: string, n: int) -> int {
-	return query.codepoint_offset(s, n)
 }
 
 // What jq writes in place of a container past the depth budget.

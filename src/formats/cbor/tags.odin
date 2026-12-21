@@ -12,32 +12,59 @@ NO_FAULT :: max(u64)
 // A number folded from a tag: where it ends, its spelling, or the fault.
 @(private = "file")
 Folded :: struct {
-	end:      u64,
-	spelling: u16,
-	fault:    hook.Walk_Result,
+	end:       u64,
+	spelling:  u16,
+	fault:     hook.Walk_Result,
+	resume_at: u64,
+	resume:    u64,
 }
 
 // Reads the content of tag 2 to 5 at `i`, a byte string or a pair of an exponent and a mantissa.
 @(private)
-folded :: proc "contextless" (src: []u8, i: u64, tag: u64, strict: bool) -> (r: Folded) {
+folded :: proc "contextless" (src: []u8, i: u64, tag: u64, strict: bool, from_at: u64 = 0, from_pos: u64 = 0) -> (r: Folded) {
 	switch tag {
 	case 2, 3:
-		if src[i] >> 5 != 2 {
+		b := src[i]
+		if b >> 5 != 2 {
 			r.fault = fault(i, .Bad_Char, .Bad_Tag_Content)
 			return
 		}
-		s := string_item(src, i, 2, false)
-		if s.fault != 0 {
-			r.fault = s.fault
-			return
+		ai := b & 31
+		if ai == 31 {
+			from := from_pos if from_at == i && from_pos > i else i + 1
+			s := string_item(src, i, 2, false, from)
+			if s.fault != 0 {
+				r.fault, r.resume_at, r.resume = s.fault, i, s.resume
+				return
+			}
+			if strict {
+				r.fault = fault(i, .Bad_Char, .Not_Preferred)
+				return
+			}
+			r.end, r.spelling = s.end, NUMBER_BIG_NEGATIVE if tag == 3 else NUMBER_BIG
+		} else {
+			if ai > 27 {
+				r.fault = fault(i, .Bad_Char, .Reserved_Info)
+				return
+			}
+			arg, hl, ok := read_head(src, i, ai)
+			if !ok || arg > u64(len(src)) - i - hl {
+				r.fault = fault(u64(len(src)), .Truncated)
+				return
+			}
+			if arg > u64(max(u32)) {
+				r.fault = fault(i, .Too_Wide)
+				return
+			}
+			lo := i + hl
+			if strict && (arg <= 8 || src[lo] == 0 || !shortest(ai, arg)) {
+				r.fault = fault(i, .Bad_Char, .Not_Preferred)
+				return
+			}
+			r.end, r.spelling = lo + arg, NUMBER_BIG_NEGATIVE if tag == 3 else NUMBER_BIG
 		}
-		if strict && (s.spelling & STR_INDEF != 0 || s.n <= 8 || src[s.lo] == 0 || !shortest(src[i] & 31, s.n)) {
-			r.fault = fault(i, .Bad_Char, .Not_Preferred)
-			return
-		}
-		r.end, r.spelling = s.end, NUMBER_BIG_NEGATIVE if tag == 3 else NUMBER_BIG
 	case 4, 5:
-		r.end, r.fault = decimal_item(src, i, strict)
+		r.end, r.fault, r.resume_at, r.resume = decimal_item(src, i, strict, from_at, from_pos)
 		r.spelling = NUMBER_BIGFLOAT if tag == 5 else NUMBER_DECIMAL
 	}
 	if r.fault == 0 && r.end - i > u64(max(u32)) {
@@ -48,32 +75,32 @@ folded :: proc "contextless" (src: []u8, i: u64, tag: u64, strict: bool) -> (r: 
 
 // Reads the array of an exponent and a mantissa at `i` for tags 4 and 5.
 @(private = "file")
-decimal_item :: proc "contextless" (src: []u8, i: u64, strict: bool) -> (end: u64, f: hook.Walk_Result) {
+decimal_item :: proc "contextless" (src: []u8, i: u64, strict: bool, from_at: u64 = 0, from_pos: u64 = 0) -> (end: u64, f: hook.Walk_Result, resume_at, resume: u64) {
 	n := u64(len(src))
 	b := src[i]
 	if b >> 5 != 4 || b & 31 > 27 && b & 31 != 31 {
-		return 0, fault(i, .Bad_Char, .Bad_Tag_Content)
+		return 0, fault(i, .Bad_Char, .Bad_Tag_Content), 0, 0
 	}
 	pos := i + 1
 	indefinite := b & 31 == 31
 	if !indefinite {
 		arg, hl, ok := read_head(src, i, b & 31)
 		if !ok {
-			return 0, fault(n, .Truncated)
+			return 0, fault(n, .Truncated), 0, 0
 		}
 		if arg != 2 {
-			return 0, fault(i, .Bad_Char, .Bad_Tag_Content)
+			return 0, fault(i, .Bad_Char, .Bad_Tag_Content), 0, 0
 		}
 		if strict && !shortest(b & 31, arg) {
-			return 0, fault(i, .Bad_Char, .Not_Preferred)
+			return 0, fault(i, .Bad_Char, .Not_Preferred), 0, 0
 		}
 		pos = i + hl
 	} else if strict {
-		return 0, fault(i, .Bad_Char, .Not_Preferred)
+		return 0, fault(i, .Bad_Char, .Not_Preferred), 0, 0
 	}
 	for part in 0 ..< 2 {
 		if pos >= n {
-			return 0, fault(n, .Truncated)
+			return 0, fault(n, .Truncated), 0, 0
 		}
 		c := src[pos]
 		mj := c >> 5
@@ -81,45 +108,45 @@ decimal_item :: proc "contextless" (src: []u8, i: u64, strict: bool) -> (end: u6
 		case mj <= 1 && c & 31 <= 27:
 			arg, hl, ok := read_head(src, pos, c & 31)
 			if !ok {
-				return 0, fault(n, .Truncated)
+				return 0, fault(n, .Truncated), 0, 0
 			}
 			if strict && !shortest(c & 31, arg) {
-				return 0, fault(pos, .Bad_Char, .Not_Preferred)
+				return 0, fault(pos, .Bad_Char, .Not_Preferred), 0, 0
 			}
 			pos += hl
 		case mj == 6 && part == 1 && c & 31 <= 27:
 			tag, hl, ok := read_head(src, pos, c & 31)
 			if !ok {
-				return 0, fault(n, .Truncated)
+				return 0, fault(n, .Truncated), 0, 0
 			}
 			if tag != 2 && tag != 3 {
-				return 0, fault(pos, .Bad_Char, .Bad_Tag_Content)
+				return 0, fault(pos, .Bad_Char, .Bad_Tag_Content), 0, 0
 			}
 			if strict && !shortest(c & 31, tag) {
-				return 0, fault(pos, .Bad_Char, .Not_Preferred)
+				return 0, fault(pos, .Bad_Char, .Not_Preferred), 0, 0
 			}
 			if pos + hl >= n {
-				return 0, fault(n, .Truncated)
+				return 0, fault(n, .Truncated), 0, 0
 			}
-			big := folded(src, pos + hl, tag, strict)
+			big := folded(src, pos + hl, tag, strict, from_at, from_pos)
 			if big.fault != 0 {
-				return 0, big.fault
+				return 0, big.fault, big.resume_at, big.resume
 			}
 			pos = big.end
 		case:
-			return 0, fault(pos, .Bad_Char, .Bad_Tag_Content)
+			return 0, fault(pos, .Bad_Char, .Bad_Tag_Content), 0, 0
 		}
 	}
 	if indefinite {
 		if pos >= n {
-			return 0, fault(n, .Truncated)
+			return 0, fault(n, .Truncated), 0, 0
 		}
 		if src[pos] != 0xff {
-			return 0, fault(pos, .Bad_Char, .Bad_Tag_Content)
+			return 0, fault(pos, .Bad_Char, .Bad_Tag_Content), 0, 0
 		}
 		pos += 1
 	}
-	return pos, 0
+	return pos, 0, 0, 0
 }
 
 // Judges the content at `i` of a tag the walk reads as a fact before its content. Returns the offset of the first byte
@@ -172,22 +199,7 @@ date_fault :: #force_no_inline proc "contextless" (src: []u8, i: u64) -> u64 {
 DATE_HEAD :: 32
 @(private = "file")
 DATE_TAIL :: 8
-
-// Steps over one definite text chunk of an indefinite major-3 string at `pos^`.
-// Returns st = 1 (chunk), 0 (break/done), -1 (truncated), -2 (malformed chunk).
-@(private = "file")
-next_text_chunk :: #force_inline proc "contextless" (src: []u8, pos: ^u64) -> (chunk: []u8, st: i8) {
-	n := u64(len(src))
-	p := pos^
-	if p >= n { return nil, -1 }
-	if src[p] == 0xff { return nil, 0 }
-	cai := src[p] & 31
-	if src[p] >> 5 != 3 || cai > 27 { return nil, -2 }
-	arg, hl, ok := read_head(src, p, cai)
-	if !ok || arg > n - p - hl { return nil, -1 }
-	pos^ = p + hl + arg
-	return src[p + hl:][:arg], 1
-}
+#assert(DATE_TAIL & (DATE_TAIL - 1) == 0)
 
 // `tag_content_fault` for tag 0 over the indefinite text at `i`: the chunks joined are judged as a definite text is,
 // whatever their length. A chunk the item reader refuses, or a text that runs past the bytes, gives no fault here.
@@ -195,11 +207,11 @@ next_text_chunk :: #force_inline proc "contextless" (src: []u8, pos: ^u64) -> (c
 date_chunks_fault :: proc "contextless" (src: []u8, i: u64) -> u64 {
 	head: [DATE_HEAD]u8 = ---
 	tail: [DATE_TAIL]u8 = ---
-	n := 0 // the bytes joined
+	n: u64 = 0 // the bytes joined
 	between := true // the bytes past the head and before the tail are all digits
 	pos := i + 1
 	for {
-		chunk, st := next_text_chunk(src, &pos)
+		chunk, st := next_chunk(src, u64(len(src)), &pos, 3)
 		if st == 0 { break }
 		if st < 0 { return NO_FAULT }
 		for b in chunk {
@@ -208,10 +220,10 @@ date_chunks_fault :: proc "contextless" (src: []u8, i: u64) -> u64 {
 			} else {
 				// The byte that leaves the tail is one of the bytes between.
 				if n >= DATE_HEAD + DATE_TAIL {
-					out := tail[n % DATE_TAIL]
+					out := tail[n & (DATE_TAIL - 1)]
 					between &&= out >= '0' && out <= '9'
 				}
-				tail[n % DATE_TAIL] = b
+				tail[n & (DATE_TAIL - 1)] = b
 			}
 			n += 1
 		}
@@ -223,7 +235,7 @@ date_chunks_fault :: proc "contextless" (src: []u8, i: u64) -> u64 {
 	if n > DATE_HEAD {
 		kept := min(n - DATE_HEAD, DATE_TAIL)
 		for k in 0 ..< kept {
-			joined[m + k] = tail[(n - kept + k) % DATE_TAIL]
+			joined[m + k] = tail[(n - kept + k) & (DATE_TAIL - 1)]
 		}
 		m += kept
 	}
@@ -233,20 +245,22 @@ date_chunks_fault :: proc "contextless" (src: []u8, i: u64) -> u64 {
 // Whether the definite or chunked date text at `q` runs past the window so the tag must wait for a later window.
 // Any malformed head/chunk is returned as `false` so the item reader reports its fault now.
 @(private)
-date_open :: proc "contextless" (src: []u8, q: u64) -> bool {
+date_open :: proc "contextless" (src: []u8, q: u64, from: u64 = 0) -> (open: bool, resume: u64) {
 	n := u64(len(src))
 	b := src[q]
 	ai := b & 31
 	if b >> 5 != 3 || (ai > 27 && ai != 31) {
-		return false
+		return false, 0
 	}
 	if ai != 31 {
 		arg, hl, ok := read_head(src, q, ai)
-		return !ok || arg > n - q - hl
+		return !ok || arg > n - q - hl, 0
 	}
-	pos := q + 1
+	pos := max(from, q + 1)
 	for {
-		_, st := next_text_chunk(src, &pos)
-		if st <= 0 { return st == -1 }
+		_, st := next_chunk(src, n, &pos, 3)
+		if st <= 0 {
+			return st == -1, pos
+		}
 	}
 }

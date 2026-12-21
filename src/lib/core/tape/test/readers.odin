@@ -957,12 +957,12 @@ markup_content_pure_guards :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	empty_doc := tape.Document{}
-	s0, ok0 := tape.markup_content(&empty_doc, tape.ROOT, context.allocator)
-	testing.expect(t, ok0 && s0 == "")
-	s1, ok1 := tape.markup_content(&empty_doc, tape.NO_NODE, context.allocator)
-	testing.expect(t, ok1 && s1 == "")
-	s2, ok2 := tape.markup_content(&empty_doc, tape.Node_Index(99), context.allocator)
-	testing.expect(t, ok2 && s2 == "")
+	s0, st0 := tape.markup_content(&empty_doc, tape.ROOT, context.allocator)
+	testing.expect(t, st0 == .Ok && s0 == "")
+	s1, st1 := tape.markup_content(&empty_doc, tape.NO_NODE, context.allocator)
+	testing.expect(t, st1 == .Ok && s1 == "")
+	s2, st2 := tape.markup_content(&empty_doc, tape.Node_Index(99), context.allocator)
+	testing.expect(t, st2 == .Ok && s2 == "")
 
 	ovf_fmt := tape.Format {
 		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return max(int) },
@@ -974,8 +974,8 @@ markup_content_pure_guards :: proc(t: ^testing.T) {
 	}
 	ovf_src := []u8{'x'}
 	ovf_doc := tape.Document{src = ovf_src, nodes = ovf_nodes[:], format = &ovf_fmt}
-	s_ovf, ok_ovf := tape.markup_content(&ovf_doc, tape.ROOT, context.allocator)
-	testing.expect(t, !ok_ovf && s_ovf == "")
+	s_ovf, st_ovf := tape.markup_content(&ovf_doc, tape.ROOT, context.allocator)
+	testing.expect(t, st_ovf == .Out_Of_Memory && s_ovf == "")
 
 	fail_fmt := tape.Format {
 		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return 4 },
@@ -985,13 +985,13 @@ markup_content_pure_guards :: proc(t: ^testing.T) {
 		{lo = 0, n = 1, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE},
 	}
 	fail_doc := tape.Document{src = ovf_src, nodes = fail_nodes[:], format = &fail_fmt}
-	s_fail, ok_fail := tape.markup_content(&fail_doc, tape.ROOT, context.allocator)
-	testing.expect(t, !ok_fail && s_fail == "")
+	s_fail, st_fail := tape.markup_content(&fail_doc, tape.ROOT, context.allocator)
+	testing.expect(t, st_fail == .Undecodable && s_fail == "")
 	bin_bool_fmt := tape.Format{caps = {.Binary}}
 	bin_bool_nodes := [1]tape.Node{{lo = 0, n = 1, kind = .True, role = .Value}}
 	bin_bool_doc := tape.Document{src = []u8{0xF5}, nodes = bin_bool_nodes[:], format = &bin_bool_fmt}
-	bb_s, bb_ok := tape.markup_content(&bin_bool_doc, tape.ROOT, context.allocator)
-	testing.expect(t, bb_ok && bb_s == "true")
+	bb_s, bb_st := tape.markup_content(&bin_bool_doc, tape.ROOT, context.allocator)
+	testing.expect(t, bb_st == .Ok && bb_s == "true")
 	delete(bb_s, context.allocator)
 }
 
@@ -1100,8 +1100,8 @@ token_fact_and_read_edges :: proc(t: ^testing.T) {
 	}
 	bin_nodes := [1]tape.Node{{lo = 0, n = 1, kind = .Number, role = .Value}}
 	bin_doc := tape.Document{src = []u8{0x2A}, nodes = bin_nodes[:], format = &bin_dec_fmt}
-	mc, mc_ok := tape.markup_content(&bin_doc, 0, alloc)
-	testing.expect(t, mc_ok && mc == "42")
+	mc, mc_st := tape.markup_content(&bin_doc, 0, alloc)
+	testing.expect(t, mc_st == .Ok && mc == "42")
 	delete(mc, alloc)
 
 	// Cold readers on empty `Document{}`, nil format, and `.Held` with `ext == nil`.
@@ -1121,8 +1121,30 @@ token_fact_and_read_edges :: proc(t: ^testing.T) {
 	// `shrink_string` fallback under a sized non-resizing allocator frees exact bytes allocated.
 	nr := testkit.Sized_Alloc{backing = alloc, no_resize = true}
 	nr_alloc := testkit.sized_allocator(&nr)
-	mc_nr, mc_nr_ok := tape.markup_content(&bin_doc, 0, nr_alloc)
-	testing.expect(t, mc_nr_ok && mc_nr == "42")
+	mc_nr, mc_nr_st := tape.markup_content(&bin_doc, 0, nr_alloc)
+	testing.expect(t, mc_nr_st == .Ok && mc_nr == "42")
 	delete(mc_nr, nr_alloc)
 	testing.expect_value(t, nr.held, 0)
+
+	// Sparse partial array (even indices 0,2,...,38 out of 48) exercises binary search in `kept_lookup`.
+	snodes := make([]tape.Node, 21, alloc)
+	defer delete(snodes, alloc)
+	snodes[0] = {lo = 0, n = 21, kind = .Array, spelling = 48 | tape.CONTAINER_PARTIAL}
+	kept := make(type_of(tape.Partial{}.kept), 20, alloc)
+	defer delete(kept, alloc)
+	for i in 0 ..< 20 {
+		snodes[1 + i] = scalar(0, 1, .Number)
+		kept[i] = {index = u32(i * 2), node = tape.Node_Index(1 + i)}
+	}
+	spartial := tape.Partial{starts = []u32{0}, kept = kept}
+	sdoc := tape.Document{src = transmute([]u8)string("0"), nodes = snodes, partial = &spartial}
+	sidx := tape.Doc_Index{allocator = alloc}
+	defer tape.destroy_index(&sidx)
+	for indexed in ([]bool{false, true}) {
+		sr := tape.Reader{&sdoc, &sidx if indexed else nil}
+		for i in 0 ..< 48 {
+			_, ep := tape.element(sr, tape.ROOT, i)
+			testing.expect_value(t, ep, tape.Presence.Found if (i < 40 && i % 2 == 0) else tape.Presence.Not_Loaded)
+		}
+	}
 }

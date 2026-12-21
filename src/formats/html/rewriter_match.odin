@@ -4,28 +4,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 
-// Streaming CSS selector validation, element stack management, and HTML void/rawtext classification
-// for `html.Rewriter`.
-
-@(private)
-rw_is_void_tag :: proc "contextless" (tag: string) -> bool {
-	#partial switch tag_of(transmute([]u8)tag, Span{n = u32(len(tag))}) {
-	case .Area, .Base, .Br, .Col, .Embed, .Hr, .Img, .Input, .Link, .Meta, .Param, .Source, .Track, .Wbr:
-		return true
-	}
-	return false
-}
-
-@(private)
-rw_content_mode_for_tag :: proc "contextless" (tag: string) -> Content {
-	#partial switch tag_of(transmute([]u8)tag, Span{n = u32(len(tag))}) {
-	case .Xmp, .Style, .Iframe, .Noembed, .Noframes: return .Rawtext
-	case .Title, .Textarea:                          return .Rcdata
-	case .Script:                                    return .Script_Data
-	case .Plaintext:                                 return .Plaintext
-	}
-	return .Data
-}
+// Streaming CSS selector validation and element stack management for `html.Rewriter`.
 
 @(private)
 rw_compile_stream_selector :: proc(r: ^Rewriter, selector: string) -> (sel: css.Selector, err: Rewriter_Error) {

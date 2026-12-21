@@ -47,83 +47,33 @@ eval_sq_items :: proc(
 @(test)
 sq_facade_eval_across_formats :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	// JSON
-	{
-		prog := compile_ok(t, `input.user.name`)
-		defer stury.sq_destroy(prog)
-		items, res := eval_sq_items(t, prog, transmute([]u8)string(`{"user":{"name":"ada"}}`), json.Spec.Json)
-		defer delete(items)
-		defer stury.query_result_destroy(&res)
-		assert_items_equal(t, items, {`"ada"`})
+	blob, _, ferr := stury.format(transmute([]u8)string(`{"user":{"name":"ada"}}`), json.Spec.Json, bstury.Spec.Bstury)
+	testing.expect_value(t, ferr, stury.Format_Error(nil))
+	defer delete(blob)
+	cases := [?]struct {
+		query, src: string,
+		raw:        []u8,
+		spec:       engine.Spec,
+		framing:    engine.Framing,
+		want:       []string,
+	}{
+		{`input.user.name`, `{"user":{"name":"ada"}}`, nil, json.Spec.Json, .Single, {`"ada"`}},
+		{`input.name`, "{\"name\":\"ada\"}\n{\"name\":\"bob\"}\n", nil, json.Spec.Json, .Lines, {`"ada"`, `"bob"`}},
+		{`input.user.name`, "user:\n  name: ada\n  score: 99\n", nil, yaml.Spec.Yaml_1_2, .Single, {`"ada"`}},
+		{`input.user.name`, "[user]\nname = \"ada\"\nscore = 99\n", nil, toml.Spec.Toml_1_0, .Single, {`"ada"`}},
+		{`input.root.user.name`, `<root><user><name>ada</name></user></root>`, nil, xml.Spec.Xml, .Single, {`"ada"`}},
+		{`input.html.body.div.p`, `<!DOCTYPE html><html><body><div><p>ada</p></div></body></html>`, nil, html.Spec.Html, .Single, {`"ada"`}},
+		{`input[0].name`, "name,score\nada,99\n", nil, dsv.Spec.Csv, .Single, {`"ada"`}},
+		{`input.user.name`, "", blob, bstury.Spec.Bstury, .Single, {`"ada"`}},
 	}
-	// NDJSON
-	{
-		prog := compile_ok(t, `input.name`)
+	for c in cases {
+		prog := compile_ok(t, c.query)
 		defer stury.sq_destroy(prog)
-		src := transmute([]u8)string("{\"name\":\"ada\"}\n{\"name\":\"bob\"}\n")
-		items, res := eval_sq_items(t, prog, src, json.Spec.Json, {framing = .Lines})
+		src := c.raw if c.raw != nil else transmute([]u8)c.src
+		items, res := eval_sq_items(t, prog, src, c.spec, {framing = c.framing})
 		defer delete(items)
 		defer stury.query_result_destroy(&res)
-		assert_items_equal(t, items, {`"ada"`, `"bob"`})
-	}
-	// YAML
-	{
-		prog := compile_ok(t, `input.user.name`)
-		defer stury.sq_destroy(prog)
-		items, res := eval_sq_items(t, prog, transmute([]u8)string("user:\n  name: ada\n  score: 99\n"), yaml.Spec.Yaml_1_2)
-		defer delete(items)
-		defer stury.query_result_destroy(&res)
-		assert_items_equal(t, items, {`"ada"`})
-	}
-	// TOML
-	{
-		prog := compile_ok(t, `input.user.name`)
-		defer stury.sq_destroy(prog)
-		items, res := eval_sq_items(t, prog, transmute([]u8)string("[user]\nname = \"ada\"\nscore = 99\n"), toml.Spec.Toml_1_0)
-		defer delete(items)
-		defer stury.query_result_destroy(&res)
-		assert_items_equal(t, items, {`"ada"`})
-	}
-	// XML
-	{
-		prog := compile_ok(t, `input.root.user.name`)
-		defer stury.sq_destroy(prog)
-		items, res := eval_sq_items(t, prog, transmute([]u8)string(`<root><user><name>ada</name></user></root>`), xml.Spec.Xml)
-		defer delete(items)
-		defer stury.query_result_destroy(&res)
-		assert_items_equal(t, items, {`"ada"`})
-	}
-	// HTML
-	{
-		prog := compile_ok(t, `input.html.body.div.p`)
-		defer stury.sq_destroy(prog)
-		items, res := eval_sq_items(t, prog, transmute([]u8)string(`<!DOCTYPE html><html><body><div><p>ada</p></div></body></html>`), html.Spec.Html)
-		defer delete(items)
-		defer stury.query_result_destroy(&res)
-		assert_items_equal(t, items, {`"ada"`})
-	}
-	// CSV
-	{
-		prog := compile_ok(t, `input[0].name`)
-		defer stury.sq_destroy(prog)
-		items, res := eval_sq_items(t, prog, transmute([]u8)string("name,score\nada,99\n"), dsv.Spec.Csv)
-		defer delete(items)
-		defer stury.query_result_destroy(&res)
-		assert_items_equal(t, items, {`"ada"`})
-	}
-	// .bstury
-	{
-		jbytes := transmute([]u8)string(`{"user":{"name":"ada"}}`)
-		blob, _, ferr := stury.format(jbytes, json.Spec.Json, bstury.Spec.Bstury)
-		testing.expect_value(t, ferr, stury.Format_Error(nil))
-		defer delete(blob)
-		prog := compile_ok(t, `input.user.name`)
-		defer stury.sq_destroy(prog)
-		items, res := eval_sq_items(t, prog, blob, bstury.Spec.Bstury)
-		defer delete(items)
-		defer stury.query_result_destroy(&res)
-		assert_items_equal(t, items, {`"ada"`})
+		assert_items_equal(t, items, c.want)
 	}
 }
 
@@ -235,6 +185,19 @@ sq_route_decisions :: proc(t: ^testing.T) {
 		prog := compile_ok(t, `count(input)`)
 		defer stury.sq_destroy(prog)
 		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Single, nil, 128), engine.Route_Kind.Fold)
+		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128, slurp = true), engine.Route_Kind.Fold)
+		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128), engine.Route_Kind.Records_Serial)
+	}
+	{
+		prog := compile_ok(t, `first(input)`)
+		defer stury.sq_destroy(prog)
+		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128, slurp = true), engine.Route_Kind.Fold)
+		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128), engine.Route_Kind.Records_Serial)
+	}
+	{
+		prog := compile_ok(t, `first(for o in input { where o.id == 42; yield o })`)
+		defer stury.sq_destroy(prog)
+		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128, slurp = true), engine.Route_Kind.Fold)
 		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128), engine.Route_Kind.Records_Serial)
 	}
 	// `.Fold` array sum over slurped records or root array.
@@ -312,6 +275,26 @@ sq_eval_routes_execute_correctly :: proc(t: ^testing.T) {
 		defer stury.query_result_destroy(&res)
 		assert_items_equal(t, items, {`{"id":42}`})
 	}
+	{
+		prog := compile_ok(t, `first(input)`)
+		defer stury.sq_destroy(prog)
+		items, res := eval_sq_items(t, prog, transmute([]u8)string("{\"id\":1}\n{\"id\":2}\n"), json.Spec.Json, {framing = .Lines, slurp = true})
+		defer delete(items)
+		defer stury.query_result_destroy(&res)
+		assert_items_equal(t, items, {`{"id":1}`})
+		empty, eres := eval_sq_items(t, prog, nil, json.Spec.Json, {framing = .Lines, slurp = true})
+		defer delete(empty)
+		defer stury.query_result_destroy(&eres)
+		testing.expect_value(t, len(empty), 0)
+	}
+	{
+		prog := compile_ok(t, `first(for o in input { where o.id == 42; yield o })`)
+		defer stury.sq_destroy(prog)
+		items, res := eval_sq_items(t, prog, transmute([]u8)string("{\"id\":1}\n{\"id\":42}\n{\"id\":43}\n"), json.Spec.Json, {framing = .Lines, slurp = true})
+		defer delete(items)
+		defer stury.query_result_destroy(&res)
+		assert_items_equal(t, items, {`{"id":42}`})
+	}
 	// Complex predicate routes through residual `.Eval_Pred`.
 	{
 		prog := compile_ok(t, `first(for o in inputs { where lower(o.name) == "bob"; yield o })`)
@@ -354,6 +337,7 @@ sq_absent_ordering_raises_on_every_route :: proc(t: ^testing.T) {
 		{`count(for o in input { where o.x > 1; yield o })`, `[{"x":5},{"y":1}]`, "1:34: absent is not allowed in comparison '>'", {}},
 		{`first(for o in input { where o.x > 6; yield o })`, `[{"x":5},{"y":1},{"x":7}]`, "1:34: absent is not allowed in comparison '>'", {}},
 		{`first(for o in inputs { where o.x > 6; yield o })`, rows, "1:35: absent is not allowed in comparison '>'", {framing = .Lines, slurp = true}},
+		{`first(for o in input { where o.x > 6; yield o })`, rows, "1:34: absent is not allowed in comparison '>'", {framing = .Lines, slurp = true}},
 		{`for o in input { where o.x > 1; yield o }`, `[{"x":5},{"y":1}]`, "1:28: absent is not allowed in comparison '>'", {}},
 		{`count([for o in input { where o.x > 1; yield o }])`, `[{"x":5},{"y":1}]`, "1:35: absent", {}},
 		{`if input.x > 1 then input`, `{}`, "1:12: absent is not allowed in comparison '>'", {}},
@@ -1169,5 +1153,26 @@ sq_edit_options_target_spec_and_session_workers :: proc(t: ^testing.T) {
 		testing.expect_value(t, r1.err, stury.Query_Error.None)
 		testing.expect_value(t, len(f1), 1)
 		testing.expect_value(t, f1[0].message, "non-positive")
+	}
+	// G210-F01: sq max-steps is cumulative across framed records (non-leaf expr ticks ctx_step).
+	{
+		p_step := compile_ok(t, `input.a + 1`)
+		defer stury.sq_destroy(p_step)
+		nd := strings.repeat("{\"a\":1}\n", 40)
+		defer delete(nd)
+		col: Test_Collect; defer test_collect_destroy(&col)
+		r := stury.sq_eval(p_step, transmute([]u8)nd, json.Spec.Json, test_emit, &col, {framing = .Lines, budget = {steps = 2}})
+		defer stury.query_result_destroy(&r)
+		testing.expect_value(t, r.err, stury.Query_Error.Exceeded)
+		testing.expect(t, len(col.items) < 40)
+	}
+	// G236-F01: RS-separated single-line stream computes accurate loc(input) origins.
+	{
+		p_loc := compile_ok(t, `loc(input).column`)
+		defer stury.sq_destroy(p_loc)
+		rs_src := "\x1e{\"a\":1}\n\x1e{\"a\":2}\n"
+		items, r := eval_sq_items(t, p_loc, transmute([]u8)rs_src, json.Spec.Json, {framing = .Seq})
+		defer delete(items); defer stury.query_result_destroy(&r)
+		assert_items_equal(t, items, {`2`, `2`})
 	}
 }

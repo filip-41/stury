@@ -100,8 +100,10 @@ commit_document :: proc(
 		return {}, {}, tape.Bad_Option{"spec"}
 	}
 	res = commit(ov, spec, opts, allocator) or_return
+	// Keep a copy of `res` because `return {}, {}, e` zeroes named `res` before `defer` runs (G047-F01).
+	res_keep := res
 	defer if err != nil {
-		edit.destroy_commit_result(&res)
+		edit.destroy_commit_result(&res_keep)
 	}
 
 	sm_view, sm_ok := tape.sheet_map_view(&ov.base.ext.sheet)
@@ -127,6 +129,7 @@ commit_document :: proc(
 	if opts.own_src {
 		if tape.adopt_src(&d, res.bytes) {
 			res.bytes = nil
+			res_keep.bytes = nil
 		} else {
 			tape.clear_borrowed_archive(&d, res.bytes)
 		}
@@ -419,16 +422,89 @@ extract_cell_patch :: proc(
 	return cp, nil
 }
 
+@(private = "file", require_results, optimization_mode = "favor_size")
+pool_clone_append :: proc(pool: ^[dynamic]string, s: string, allocator: runtime.Allocator) -> (cp: string, err: runtime.Allocator_Error) {
+	cp = strings.clone(s, allocator) or_return
+	if _, aerr := append(pool, cp); aerr != nil {
+		delete(cp, allocator)
+		return "", aerr
+	}
+	return cp, nil
+}
+
+@(private = "file", optimization_mode = "favor_size")
+make_sheet_patch_plan :: proc(sm: ^tape.Sheet_Map_View, entry: ^tape.Sheet_Map_Entry, allocator: runtime.Allocator) -> Sheet_Patch_Plan {
+	return Sheet_Patch_Plan{
+		target         = sm_str(sm, entry.target_lo, entry.target_n),
+		table_target   = sm_str(sm, entry.table_target_lo, entry.table_target_n),
+		is_table_slice = entry.table_target_n > 0,
+		table_col_lo   = entry.col_offset,
+		table_col_hi   = entry.col_offset + entry.col_limit - 1 if entry.col_limit > 0 else max(u32),
+		formulas       = sm.formulas[entry.formula_lo:][:entry.formula_n],
+		merges         = sm.merges[entry.merge_lo:][:entry.merge_n],
+		cell_edits     = make([dynamic]Cell_Patch, allocator),
+		deleted_rows   = make([dynamic]u32, allocator),
+		appended_rows  = make([dynamic]Row_Append_Patch, allocator),
+	}
+}
+
+@(private = "file", require_results, optimization_mode = "favor_size")
+part_bytes_or_extract :: proc(
+	z: ^Zip_Archive,
+	entry: ^Zip_Entry,
+	patched_parts: ^map[string][]u8,
+	entry_buf: ^[dynamic]u8,
+	budget: tape.Budget,
+	inflated: ^u64,
+	msg: string,
+	allocator: runtime.Allocator,
+) -> ([]u8, edit.Error) {
+	if prev, ok := patched_parts^[entry.name]; ok {
+		return prev, nil
+	}
+	return extract_zip_part(z, entry, entry_buf, budget, inflated, msg, allocator)
+}
+
+@(private = "file", require_results, optimization_mode = "favor_size")
+add_comments_part_and_override :: proc(
+	z: ^Zip_Archive,
+	comments: []Xlsx_Write_Comment,
+	added_parts: ^[dynamic]Added_Zip_Part,
+	added_overrides: ^[dynamic]Added_Override,
+	str_pool: ^[dynamic]string,
+	allocator: runtime.Allocator,
+) -> (cpath: string, ov_part: string, err: edit.Error) {
+	cpath = pick_unused_zip_part(z, added_parts[:], "xl/comments", ".xml", allocator) or_return
+	cxml := make([dynamic]u8, 0, 512, allocator)
+	if cerr := xlsx_encode_comments_xml(&cxml, comments); cerr != nil {
+		delete(cpath, allocator)
+		delete(cxml)
+		return "", "", cerr
+	}
+	if _, aerr := append(added_parts, Added_Zip_Part{name = cpath, data = cxml[:]}); aerr != nil {
+		delete(cpath, allocator)
+		delete(cxml)
+		return "", "", aerr
+	}
+	ov_part = strings.concatenate({"/", cpath}, allocator) or_return
+	if _, aerr := append(str_pool, ov_part); aerr != nil {
+		delete(ov_part, allocator)
+		return "", "", aerr
+	}
+	append(added_overrides, Added_Override{
+		part_name    = ov_part,
+		content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
+	}) or_return
+	return cpath, ov_part, nil
+}
+
 @(private = "file", optimization_mode = "favor_size")
 collect_sheet_headers :: proc(
-	doc: ^tape.Document,
 	sm: ^tape.Sheet_Map_View,
-	sheet_node: tape.Node_Index,
 	entry: ^tape.Sheet_Map_Entry,
 	headers: ^[dynamic]string,
 	allocator: runtime.Allocator,
 ) -> (err: edit.Error) {
-	_, _ = doc, sheet_node
 	clear(headers)
 	if .No_Header in sm.flags {
 		return nil
@@ -583,7 +659,7 @@ plan_sheet_edits :: proc(
 		delete(headers)
 	}
 	if !no_header {
-		collect_sheet_headers(ov.base, sm, sheet_node, entry, &headers, allocator) or_return
+		collect_sheet_headers(sm, entry, &headers, allocator) or_return
 	}
 	orig_ncols := len(headers)
 	can_add_cols := !no_header && entry.table_target_n == 0 && !skip_hidden_cols && (.Skip_Hidden_Rows not_in sm.flags) && entry.header_row_num > 0 && !sheet_row_overlaps_merge(merges, entry.header_row_num)
@@ -730,6 +806,9 @@ plan_sheet_edits :: proc(
 						return edit.refuse(.Bad_Position, "cell append exceeds selected table/range width")
 					}
 					pcol := tape.sheet_entry_phys_col(sm, entry, ci)
+					if pcol >= u32(MAX_SHEET_COLS) {
+						return edit.refuse(.Bad_Position, "new column exceeds spreadsheet column limit")
+					}
 					cp := extract_cell_patch(ov, row_elems[ci].handle, rnum, pcol, false, str_pool, allocator) or_return
 					append(&plan.cell_edits, cp) or_return
 				}
@@ -839,6 +918,9 @@ plan_sheet_edits :: proc(
 						return edit.refuse(.Bad_Position, "appended row exceeds selected table/range width")
 					}
 					pcol := tape.sheet_entry_phys_col(sm, entry, ci)
+					if pcol >= u32(MAX_SHEET_COLS) {
+						return edit.refuse(.Bad_Position, "new column exceeds spreadsheet column limit")
+					}
 					cp := extract_cell_patch(ov, cel.handle, next_rnum, pcol, true, str_pool, allocator) or_return
 					if cp.val.kind == .Clear && cp.formula_kind != .Set && cp.comment_kind != .Set { continue }
 					append(&row_cells, cp) or_return
@@ -997,20 +1079,9 @@ patch_xlsx_sheet_comments :: proc(
 
 	srels_entry, has_srels := zip_find(z, rels_path)
 	if has_srels {
-		srels_bytes: []u8
-		if prev, has_prev := patched_parts^[srels_entry.name]; has_prev {
-			srels_bytes = prev
-		} else {
-			srels_bytes = extract_zip_part(z, srels_entry, entry_buf, budget, inflated, "failed to extract worksheet rels", allocator) or_return
-		}
+		srels_bytes := part_bytes_or_extract(z, srels_entry, patched_parts, entry_buf, budget, inflated, "failed to extract worksheet rels", allocator) or_return
 		srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
-		defer {
-			for sr in srels {
-				delete(sr.id, allocator)
-				delete(sr.target, allocator)
-			}
-			delete(srels)
-		}
+		defer xlsx_destroy_sheet_rels(&srels, allocator)
 		if _, perr := xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(sheet_target), &srels, 64, true, nil, 0, allocator); perr != nil {
 			return edit.refuse(.Invalid_Result, "malformed worksheet rels")
 		}
@@ -1086,28 +1157,7 @@ patch_xlsx_sheet_comments :: proc(
 			return nil
 		}
 
-		cpath := pick_unused_zip_part(z, added_parts[:], "xl/comments", ".xml", allocator) or_return
-		cxml := make([dynamic]u8, 0, 512, allocator)
-		if cerr := xlsx_encode_comments_xml(&cxml, new_comments[:]); cerr != nil {
-			delete(cpath, allocator)
-			delete(cxml)
-			return cerr
-		}
-		if _, aerr := append(added_parts, Added_Zip_Part{name = cpath, data = cxml[:]}); aerr != nil {
-			delete(cpath, allocator)
-			delete(cxml)
-			return aerr
-		}
-
-		ov_part := strings.concatenate({"/", cpath}, allocator) or_return
-		if _, aerr := append(str_pool, ov_part); aerr != nil {
-			delete(ov_part, allocator)
-			return aerr
-		}
-		append(added_overrides, Added_Override{
-			part_name    = ov_part,
-			content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
-		}) or_return
+		cpath, ov_part := add_comments_part_and_override(z, new_comments[:], added_parts, added_overrides, str_pool, allocator) or_return
 
 		rel_target: string
 		if xlsx_dir_of(sheet_target) == "xl/worksheets" && strings.has_prefix(cpath, "xl/") {
@@ -1221,13 +1271,7 @@ xlsx_sheet_has_unsafe_compact_rels :: proc(
 	}
 	srels_bytes := extract_zip_part(z, srels_entry, entry_buf, budget, inflated, "failed to extract worksheet rels", allocator) or_return
 	srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
-	defer {
-		for sr in srels {
-			delete(sr.id, allocator)
-			delete(sr.target, allocator)
-		}
-		delete(srels)
-	}
+	defer xlsx_destroy_sheet_rels(&srels, allocator)
 	if _, perr := xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(sheet_target), &srels, 64, true, nil, 0, allocator); perr != nil {
 		return false, edit.refuse(.Invalid_Result, "malformed worksheet rels")
 	}
@@ -1319,7 +1363,6 @@ build_sheet_patch_plans :: proc(
 			seen_base[m.base_idx] = true
 			entry := &sm.sheets[m.base_idx]
 			orig_name := sm_str(sm, entry.name_lo, entry.name_n)
-			orig_target := sm_str(sm, entry.target_lo, entry.target_n)
 
 			if m.renamed && m.key != orig_name {
 				validate_edit_sheet_name(spec, m.key) or_return
@@ -1331,23 +1374,10 @@ build_sheet_patch_plans :: proc(
 				append(&wb_edits.renames, Sheet_Rename{
 					old_name = orig_name,
 					new_name = kcp,
-					target   = orig_target,
 				}) or_return
 			}
 
-			pl := Sheet_Patch_Plan{
-				name           = orig_name,
-				target         = orig_target,
-				table_target   = sm_str(sm, entry.table_target_lo, entry.table_target_n),
-				is_table_slice = entry.table_target_n > 0,
-				table_col_lo   = entry.col_offset,
-				table_col_hi   = entry.col_offset + entry.col_limit - 1 if entry.col_limit > 0 else max(u32),
-				formulas       = sm.formulas[entry.formula_lo:][:entry.formula_n],
-				merges         = sm.merges[entry.merge_lo:][:entry.merge_n],
-				cell_edits     = make([dynamic]Cell_Patch, allocator),
-				deleted_rows   = make([dynamic]u32, allocator),
-				appended_rows  = make([dynamic]Row_Append_Patch, allocator),
-			}
+			pl := make_sheet_patch_plan(sm, entry, allocator)
 			plan_err := plan_sheet_edits(ov, sm, m.handle, m.base_val, entry, opts, &pl, str_pool, allocator)
 			if plan_err != nil {
 				sheet_patch_plan_destroy(&pl, allocator)
@@ -1373,19 +1403,7 @@ build_sheet_patch_plans :: proc(
 			return false, edit.refuse(.Unsupported, "no target worksheet mapped for surgical edit")
 		}
 		entry := &sm.sheets[0]
-		pl := Sheet_Patch_Plan{
-			name           = sm_str(sm, entry.name_lo, entry.name_n),
-			target         = sm_str(sm, entry.target_lo, entry.target_n),
-			table_target   = sm_str(sm, entry.table_target_lo, entry.table_target_n),
-			is_table_slice = entry.table_target_n > 0,
-			table_col_lo   = entry.col_offset,
-			table_col_hi   = entry.col_offset + entry.col_limit - 1 if entry.col_limit > 0 else max(u32),
-			formulas       = sm.formulas[entry.formula_lo:][:entry.formula_n],
-			merges         = sm.merges[entry.merge_lo:][:entry.merge_n],
-			cell_edits     = make([dynamic]Cell_Patch, allocator),
-			deleted_rows   = make([dynamic]u32, allocator),
-			appended_rows  = make([dynamic]Row_Append_Patch, allocator),
-		}
+		pl := make_sheet_patch_plan(sm, entry, allocator)
 		plan_err := plan_sheet_edits(ov, sm, root_h, tape.ROOT, entry, opts, &pl, str_pool, allocator)
 		if plan_err != nil {
 			sheet_patch_plan_destroy(&pl, allocator)
@@ -1765,11 +1783,7 @@ commit_xlsx :: proc(
 							return {}, edit.refuse(.Bad_Order, "cannot delete worksheet containing a pivot table")
 						case .Table, .Comments, .Threaded_Comments, .Vml_Drawing:
 							if len(sr.target) > 0 {
-								tcp := strings.clone(sr.target, allocator) or_return
-								if _, aerr := append(str_pool, tcp); aerr != nil {
-									delete(tcp, allocator)
-									return {}, aerr
-								}
+								tcp := pool_clone_append(str_pool, sr.target, allocator) or_return
 								append(&dropped_parts, tcp) or_return
 							}
 						}
@@ -1817,28 +1831,7 @@ commit_xlsx :: proc(
 			}) or_return
 
 			if len(sheet_comments) > 0 {
-				cpath := pick_unused_zip_part(z, added_parts[:], "xl/comments", ".xml", allocator) or_return
-				cxml := make([dynamic]u8, 0, 512, allocator)
-				if cerr := xlsx_encode_comments_xml(&cxml, sheet_comments[:]); cerr != nil {
-					delete(cpath, allocator)
-					delete(cxml)
-					return {}, cerr
-				}
-				if _, aerr := append(&added_parts, Added_Zip_Part{name = cpath, data = cxml[:]}); aerr != nil {
-					delete(cpath, allocator)
-					delete(cxml)
-					return {}, aerr
-				}
-				cov_part := strings.concatenate({"/", cpath}, allocator) or_return
-				if _, aerr := append(str_pool, cov_part); aerr != nil {
-					delete(cov_part, allocator)
-					return {}, aerr
-				}
-				append(&added_overrides, Added_Override{
-					part_name    = cov_part,
-					content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
-				}) or_return
-
+				cpath, _ := add_comments_part_and_override(z, sheet_comments[:], &added_parts, &added_overrides, str_pool, allocator) or_return
 				rpath := xlsx_rels_path_for(spath, allocator) or_return
 				rxml := make([dynamic]u8, 0, 256, allocator)
 				crel_tgt := cpath[3:] if strings.has_prefix(cpath, "xl/") else cpath

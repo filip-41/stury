@@ -178,7 +178,7 @@ stream_give_open :: #force_inline proc(
 		if d.late != nil && parent != d.top {
 			if intrinsics.expect(parent == d.late.targets[0].tree_node || parent == d.late.targets[1].tree_node, false) {
 				val := stream_open_val(e.h, e.regs, prev_c, prev_cursor)
-				_ = late_attrs_note_open(d.late, parent, val)
+				late_attrs_note_open(d.late, parent, val)
 				if d.t.merged_attrs {
 					fault_at, wide, oom := late_attrs_drain(d.t, d.late)
 					if wide {
@@ -277,26 +277,20 @@ stream_emit_content :: proc(
 						role = .Comment_Inline
 					}
 				}
-				n_hi := node_hi(n)
-				nm := node_name(n)
-				if give_fact(e, on, .Plain, role, n.lo, n_hi - n.lo, markers(n.lo, n_hi, nm.lo, nm.lo + u64(nm.n))) == .Stop {
+				if !stream_misc_fact(e, on, t, n, role) {
 					return true
 				}
-				if has_newline(t.src[n.lo:n_hi]) {
+				if has_newline(t.src[n.lo:node_hi(n)]) {
 					next_line = true
 				}
 			case .Instruction:
 				foot := end == 0 && seen && !opening
 				role := tape.Role.Instruction_Foot if foot else .Instruction
-				data := t.pieces[n.a].span
-				n_hi := node_hi(n)
-				nm := node_name(n)
-				body_end := data.lo + u64(data.n) if data.n > 0 else nm.lo + u64(nm.n)
-				if give_fact(e, on, .Plain, role, n.lo, n_hi - n.lo, markers(n.lo, n_hi, nm.lo, body_end)) == .Stop {
+				if !stream_misc_fact(e, on, t, n, role) {
 					return true
 				}
 			case .Doctype:
-				if give_fact(e, on, .Plain, .Doctype, n.lo, node_hi(n) - n.lo) == .Stop {
+				if give(e, on, .Plain, .Doctype, n.lo, node_hi(n) - n.lo) == .Stop {
 					return true
 				}
 			case .Document, .Element:
@@ -367,7 +361,7 @@ stream_emit_element_head :: #force_inline proc(
 					e.stopped = true
 					return false
 				}
-				if give_fact(e, on, tok.kind, tok.role, tok.lo, u64(tok.n), tok.spelling) == .Stop {
+				if give(e, on, tok.kind, tok.role, tok.lo, u64(tok.n), tok.spelling) == .Stop {
 					return false
 				}
 			}
@@ -375,7 +369,7 @@ stream_emit_element_head :: #force_inline proc(
 		emitted_ns := false
 		if at_root || node.ns != parent_ns || has_xmlns || (node.tag == .Other && name_has_colon(t, node)) {
 			emitted_ns = true
-			if give_fact(e, on, .Plain, .Namespace, node.lo, 0, u16(node.ns)) == .Stop {
+			if give(e, on, .Plain, .Namespace, node.lo, 0, u16(node.ns)) == .Stop {
 				return false
 			}
 		}
@@ -502,6 +496,25 @@ stream_emit_element :: #force_inline proc(
 	return false, stream_emit_leaf_multi(d, on, n, node, !EOF)
 }
 
+@(private = "file")
+stream_misc_fact :: #force_inline proc(
+	e: ^Emitter($H, $LAX),
+	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+	t: ^Html_Tree,
+	n: ^Tree_Node,
+	role: tape.Role,
+) -> bool {
+	n_hi := node_hi(n)
+	nm := node_name(n)
+	body_end := nm.lo + u64(nm.n)
+	if n.kind == .Instruction {
+		if data := t.pieces[n.a].span; data.n > 0 {
+			body_end = data.lo + u64(data.n)
+		}
+	}
+	return give(e, on, .Plain, role, n.lo, n_hi - n.lo, markers(n.lo, n_hi, nm.lo, body_end)) != .Stop
+}
+
 @(private = "file", cold)
 stream_emit_leaf_multi :: #force_no_inline proc(
 	d: ^Stream_Driver($H, $LAX),
@@ -518,18 +531,9 @@ stream_emit_leaf_multi :: #force_no_inline proc(
 		for c := node.first; c != 0; c = tree_node(t, c).next {
 			child := tree_node(t, c)
 			#partial switch child.kind {
-			case .Comment:
-				c_hi := node_hi(child)
-				cn := node_name(child)
-				if give_fact(e, on, .Plain, .Comment_Foot, child.lo, c_hi - child.lo, markers(child.lo, c_hi, cn.lo, cn.lo + u64(cn.n))) == .Stop {
-					return false
-				}
-			case .Instruction:
-				data := t.pieces[child.a].span
-				c_hi := node_hi(child)
-				cn := node_name(child)
-				body_end := data.lo + u64(data.n) if data.n > 0 else cn.lo + u64(cn.n)
-				if give_fact(e, on, .Plain, .Instruction_Foot, child.lo, c_hi - child.lo, markers(child.lo, c_hi, cn.lo, body_end)) == .Stop {
+			case .Comment, .Instruction:
+				role := tape.Role.Comment_Foot if child.kind == .Comment else .Instruction_Foot
+				if !stream_misc_fact(e, on, t, child, role) {
 					return false
 				}
 			}

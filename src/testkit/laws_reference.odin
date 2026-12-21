@@ -171,10 +171,12 @@ Ref_Cache :: struct {
 	starts:  [3][]int,
 }
 
+@(private, rodata)
+DUP_POLICIES := [3]tape.Duplicates{.Last, .First, .Group}
+
 @(private)
 ref_cache_init :: proc(doc: ^tape.Document, paths: [][]tape.Step) -> (c: Ref_Cache) {
-	policies := [3]tape.Duplicates{.Last, .First, .Group}
-	for dups, di in policies {
+	for dups, di in DUP_POLICIES {
 		c.starts[di] = make([]int, len(paths) + 1)
 		for path, pi in paths {
 			c.starts[di][pi] = len(c.answers[di])
@@ -241,18 +243,24 @@ ref_all_takes :: proc "contextless" (limit: i32, index: u64, object: bool, dups:
 	return limit <= 0 || index < u64(limit) || object && dups != .First
 }
 
+@(private)
+slice_window :: proc "contextless" (s: tape.Slice, count: int) -> (from, to: int) {
+	n := i64(count)
+	lo := max(i64(s.lo) + n if s.lo < 0 else i64(s.lo), 0)
+	hi := n
+	if bound, bounded := s.hi.?; bounded {
+		hi = i64(bound) + n if bound < 0 else min(i64(bound), n)
+	}
+	if s.limit > 0 && hi - lo > i64(s.limit) {
+		hi = lo + i64(s.limit)
+	}
+	return int(lo), int(hi)
+}
+
 @(private = "file")
 ref_slice_takes :: proc "contextless" (s: tape.Slice, e, count: u64) -> bool {
-	n := i64(count)
-	from := max(i64(s.lo) + n if s.lo < 0 else i64(s.lo), 0)
-	to := n
-	if hi, bounded := s.hi.?; bounded {
-		to = i64(hi) + n if hi < 0 else min(i64(hi), n)
-	}
-	if s.limit > 0 && to - from > i64(s.limit) {
-		to = from + i64(s.limit)
-	}
-	return i64(e) >= from && i64(e) < to
+	from, to := slice_window(s, int(count))
+	return int(e) >= from && int(e) < to
 }
 
 @(private = "file")
@@ -288,14 +296,13 @@ deep_back :: proc(path: []tape.Step) -> bool {
 // a query of the build `doc` answers it as the reference does.
 @(private)
 deep_back_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, doc: ^tape.Document, path: []tape.Step, path_idx: int, cache: ^Ref_Cache, name: string) {
-	policies := [3]tape.Duplicates{.Last, .First, .Group}
 	for limit in 0 ..= 2 {
 		d, derr := tape.demand_of({path}, nil, {limit})
 		if !testing.expect(t, derr == nil) {
 			return
 		}
 		defer tape.destroy(&d)
-		for dups, di in policies {
+		for dups, di in DUP_POLICIES {
 			o := opts
 			o.dups = dups
 			r, serr := reads.scan(f, src, &d, {}, o, context.allocator)
@@ -313,10 +320,9 @@ deep_back_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src:
 	}
 }
 
-// The query law over the build `doc` of `src`: a query of `d`, a demand of `set`, answers as the reference does.
+// The query law over the build `doc`: a query of `d`, a demand of `set`, answers as the reference does.
 @(private)
-build_query_agrees :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, doc: ^tape.Document, d: ^tape.Demand, set: [][]tape.Step, idxs: []int, cache: ^Ref_Cache, di: int, limits: []int, single: bool, name: string, a: ^Agreement) {
-	_, _, _ = reads, src, single
+build_query_agrees :: proc(t: ^testing.T, f: ^tape.Format, opts: tape.Options, doc: ^tape.Document, d: ^tape.Demand, set: [][]tape.Step, idxs: []int, cache: ^Ref_Cache, di: int, limits: []int, name: string, a: ^Agreement) {
 	dups := opts.dups
 	q, err := build.query({doc, nil}, d, {dups = dups})
 	defer tape.destroy(&q)

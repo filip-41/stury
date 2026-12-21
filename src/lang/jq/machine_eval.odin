@@ -59,18 +59,11 @@ eval_once :: #force_inline proc(m: ^Machine, r: ^Regs) {
 	case .Var:
 		value_out(m, r, var_value(m, n, r.env))
 	case .Field, .Index, .Slice, .Iterate:
-		if n.kind == .Iterate && !r.track && m.steps < 0 && n.a.kind == .Identity &&
-		   ((r.k != nil && r.k.kind == .Tally) || (r.k == nil && m.count_mode)) {
-			if cnt, ok := tally_container_length(m, n, r.input); ok {
-				env_release(m, r.env)
-				r.env = nil
-				query.release(h, r.input)
-				query.release(h, r.path)
-				r.input, r.path = query.ABSENT, query.ABSENT
-				add_tally_count(m, r.k, cnt)
-				r.sig, r.mode = .Go, .Ret
-				return
-			}
+		if n.kind == .Iterate && n.a.kind == .Identity && try_tally_iterate(m, r, n, r.k, r.track, r.input, r.path) {
+			env_release(m, r.env)
+			r.env = nil
+			r.input, r.path = query.ABSENT, query.ABSENT
+			return
 		}
 		eval_step(m, r)
 	case .Pipe:

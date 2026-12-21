@@ -166,48 +166,28 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if st != .Ok { return ec_fail_heap(ec) }
 		return out, true
 
-	case .Concat:
-		sb, berr := strings.builder_make(0, 32, query.heap_allocator(h))
-		if berr != nil {
-			return ec_fail(ec, .Exceeded, "memory budget exceeded")
+	case .Concat, .Concat_Ws:
+		has_sep := e.func_kind == .Concat_Ws
+		sep := ""
+		sep_t := query.ABSENT
+		if has_sep {
+			sep_v, sok := eval_expr(ec, e.list[0])
+			if !sok { return query.ABSENT, false }
+			defer query.release(h, sep_v)
+			if is_sql_null(sep_v) { return query.NULL, true }
+			stok: bool
+			sep_t, stok = value_to_text(ec, sep_v)
+			if !stok { return query.ABSENT, false }
+			sep = query.text_of(sep_t)
 		}
-		defer strings.builder_destroy(&sb)
-		for arg in e.list {
-			av, ok := eval_expr(ec, arg)
-			if !ok { return query.ABSENT, false }
-			if is_sql_null(av) {
-				query.release(h, av)
-				continue
-			}
-			tv, tok := value_to_text(ec, av)
-			query.release(h, av)
-			if !tok { return query.ABSENT, false }
-			_, werr := strings.write_string(&sb, query.text_of(tv))
-			query.release(h, tv)
-			if werr != .None {
-				return ec_fail(ec, .Exceeded, "memory budget exceeded")
-			}
-		}
-		out, st := query.text_value(h, strings.to_string(sb))
-		if st != .Ok { return ec_fail_heap(ec) }
-		return out, true
-
-	case .Concat_Ws:
-		sep_v, sok := eval_expr(ec, e.list[0])
-		if !sok { return query.ABSENT, false }
-		defer query.release(h, sep_v)
-		if is_sql_null(sep_v) { return query.NULL, true }
-		sep_t, stok := value_to_text(ec, sep_v)
-		if !stok { return query.ABSENT, false }
-		defer query.release(h, sep_t)
-		sep := query.text_of(sep_t)
+		defer if has_sep { query.release(h, sep_t) }
 		sb, berr := strings.builder_make(0, 32, query.heap_allocator(h))
 		if berr != nil {
 			return ec_fail(ec, .Exceeded, "memory budget exceeded")
 		}
 		defer strings.builder_destroy(&sb)
 		first := true
-		for arg in e.list[1:] {
+		for arg in e.list[1 if has_sep else 0:] {
 			av, ok := eval_expr(ec, arg)
 			if !ok { return query.ABSENT, false }
 			if is_sql_null(av) {
@@ -217,7 +197,7 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			tv, tok := value_to_text(ec, av)
 			query.release(h, av)
 			if !tok { return query.ABSENT, false }
-			if !first {
+			if has_sep && !first {
 				if _, werr := strings.write_string(&sb, sep); werr != .None {
 					query.release(h, tv)
 					return ec_fail(ec, .Exceeded, "memory budget exceeded")
@@ -325,31 +305,9 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		txt := query.text_of(sv)
 		total := i64(utf8.rune_count_in_string(txt))
 		n := query.trunc_i64(nv)
-		lo_r, hi_r: int
-		if n >= 0 {
-			keep := int(min(n, total))
-			if e.func_kind == .Left_Str {
-				lo_r = 0
-				hi_r = keep
-			} else {
-				hi_r = int(total)
-				lo_r = int(total) - keep
-			}
-		} else {
-			// Negative length: drop `|n|` runes from the opposite end
-			// (LEFT keeps all but the last, RIGHT keeps all but the first).
-			drop := int(total)
-			if n >= -total {
-				drop = int(-n)
-			}
-			if e.func_kind == .Left_Str {
-				lo_r = 0
-				hi_r = int(total) - drop
-			} else {
-				lo_r = drop
-				hi_r = int(total)
-			}
-		}
+		keep := int(min(n, total)) if n >= 0 else int(total + n if n >= -total else 0)
+		lo_r := 0 if e.func_kind == .Left_Str else int(total) - keep
+		hi_r := keep if e.func_kind == .Left_Str else int(total)
 		lo_b, hi_b := query.rune_byte_range(txt, lo_r, hi_r)
 		out, st := query.text_value(h, txt[lo_b:hi_b])
 		if st != .Ok { return ec_fail_heap(ec) }

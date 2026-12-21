@@ -6,16 +6,6 @@ import "stury:lang/jq"
 import "stury:lib/query"
 import "stury:testkit"
 
-@(private = "file")
-run_native_join :: proc(t: ^testing.T, src, input_json: string, steps := 0, want_end := jq.Run_End.Done, loc := #caller_location) -> string {
-	r := eval_jq(t, src, {
-		input_json = input_json,
-		steps      = steps,
-	}, loc = loc)
-	testing.expect_value(t, r.end, want_end, loc = loc)
-	return r.out
-}
-
 @(test)
 jq_native_hash_join_semantics_and_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -24,86 +14,23 @@ jq_native_hash_join_semantics_and_edge_cases :: proc(t: ^testing.T) {
 	defer mem.dynamic_arena_destroy(&arena)
 	context.allocator = mem.dynamic_arena_allocator(&arena)
 
-	// 1. Numeric normalization (`0 == -0.0 == 0.0`, `1 == 1.0`, `"1" != 1`), `+Inf` vs `-Inf`, `null == null`, `NaN` skipped.
-	testing.expect_value(
-		t,
-		run_native_join(
-			t,
-			`([{"id":0,"l":"z"},{"id":(-0.0),"l":"nz"},{"id":infinite,"l":"pinf"},{"id":(-infinite),"l":"ninf"},{"id":null,"l":"n"},{"id":nan,"l":"nan"},{"id":"0","l":"str0"}]) as $l |
-			 ([{"id":0.0,"r":"Z"},{"id":infinite,"r":"PINF"},{"id":(-infinite),"r":"NINF"},{"id":null,"r":"N"},{"id":nan,"r":"NAN"},{"id":"0","r":"STR0"}]) as $r |
-			 $l | hash_join($r; .id; .id) | map("\(.[0].l):\(.[1].r)")`,
-			`null`,
-		),
-		`["z:Z","nz:Z","pinf:PINF","ninf:NINF","n:N","str0:STR0"]`,
-	)
-
-	// 2. `(nan, .k)` skips leading NaN (`first(f | _join_key) // null`), `empty` skipped, canonical object & array keys.
-	testing.expect_value(
-		t,
-		run_native_join(
-			t,
-			`([{"k":{"b":2,"a":1},"id":1},{"skip":true,"id":2},{"k":[1,2.0],"id":3}]) as $l |
-			 ([{"k":{"a":1,"b":2},"r":"obj"},{"skip":true,"r":"skip"},{"k":[1.0,2],"r":"arr"}]) as $r |
-			 {
-			   hj: ($l | hash_join($r; (if .skip then empty else (nan, .k) end); (if .skip then empty else (nan, .k) end)) | map([.[0].id, .[1].r])),
-			   lj: ($l | left_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map([.[0].id, (.[1].r // null)])),
-			   sj: ($l | semi_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map(.id)),
-			   aj: ($l | anti_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map(.id))
-			 }`,
-			`null`,
-		),
-		`{"hj":[[1,"obj"],[3,"arr"]],"lj":[[1,"obj"],[2,null],[3,"arr"]],"sj":[1,3],"aj":[2]}`,
-	)
-
-	// 3. Array vs single non-array left input (`_join_rows`), 1-to-many order, and `limit(1; ...)` streaming break.
-	testing.expect_value(
-		t,
-		run_native_join(
-			t,
-			`([{"id":1,"v":"r1"},{"id":1,"v":"r2"},{"id":2,"v":"r3"}]) as $r |
-			 [
-			   [({"id":1,"l":"s"} | hash_join($r; .id; .id)) | [.[0].l, .[1].v]],
-			   [first({"id":1,"l":"s"} | hash_join($r; .id; .id)) | .[1].v],
-			   [({"id":9,"l":"miss"} | left_join($r; .id; .id))],
-			   [({"id":1,"l":"s"} | semi_join($r; .id; .id)) | .l],
-			   [({"id":9,"l":"miss"} | anti_join($r; .id; .id)) | .l],
-			   [(null | left_join([null]; .; .))],
-			   [([] | hash_join($r; .id; .id))]
-			 ]`,
-			`null`,
-		),
-		`[[["s","r1"],["s","r2"]],["r1"],[[{"id":9,"l":"miss"},null]],["s"],["miss"],[[null,null]],[[]]]`,
-	)
-
-	// 4. `$right` as object, closure over outer `$off`, and generator `$right` fallback.
-	testing.expect_value(
-		t,
-		run_native_join(
-			t,
-			`10 as $off | ({"a":{"id":11,"t":"A"},"b":{"id":12,"t":"B"}}) as $robj |
-			 [
-			   ([{"k":1},{"k":2}] | hash_join($robj; .k + $off; .id) | map(.[1].t)),
-			   ([{"k":1}] | hash_join(([[{"id":1,"v":"x"}], [{"id":1,"v":"y"}]])[]; .k; .id))
-			 ]`,
-			`null`,
-		),
-		`[["A","B"],[[{"k":1},{"id":1,"v":"x"}]],[[{"k":1},{"id":1,"v":"y"}]]]`,
-	)
-
-	// 5. Errors (`try ... catch`) and invalid `$right` even on empty array left input.
-	testing.expect_value(
-		t,
-		run_native_join(
-			t,
-			`[
-			   (try ([] | hash_join(null; .; .)) catch "bad-right"),
-			   (try ([1] | left_join([1]; error("boom"); .)) catch .),
-			   (try ([1] | semi_join([1]; .; error("rboom"))) catch .)
-			 ]`,
-			`null`,
-		),
-		`["bad-right","boom","rboom"]`,
-	)
+	for c in ([?][3]string{
+		// 1. Numeric normalization (`0 == -0.0 == 0.0`, `2^60`, `"1" != 1`), `+Inf` vs `-Inf`, `null == null`, `NaN` skipped.
+		{`([{"id":0,"l":"z"},{"id":(-0.0),"l":"nz"},{"id":1152921504606846976.0,"l":"b60"},{"id":infinite,"l":"pinf"},{"id":(-infinite),"l":"ninf"},{"id":null,"l":"n"},{"id":nan,"l":"nan"},{"id":"0","l":"str0"}]) as $l | ([{"id":0.0,"r":"Z"},{"id":1152921504606846976,"r":"B60"},{"id":infinite,"r":"PINF"},{"id":(-infinite),"r":"NINF"},{"id":null,"r":"N"},{"id":nan,"r":"NAN"},{"id":"0","r":"STR0"}]) as $r | $l | hash_join($r; .id; .id) | map("\(.[0].l):\(.[1].r)")`, `null`, `["z:Z","nz:Z","b60:B60","pinf:PINF","ninf:NINF","n:N","str0:STR0"]`},
+		{`[-0.0] | [(hash_join([range(1)|0]; .; .) | length), (.[0] | _join_num_key)]`, `null`, `[1,"n:0"]`},
+		// 2. `(nan, .k)` skips leading NaN (`first(f | _join_key) // null`), `empty` skipped, canonical object & array keys.
+		{`([{"k":{"b":2,"a":1},"id":1},{"skip":true,"id":2},{"k":[1,2.0],"id":3}]) as $l | ([{"k":{"a":1,"b":2},"r":"obj"},{"skip":true,"r":"skip"},{"k":[1.0,2],"r":"arr"}]) as $r | {hj: ($l | hash_join($r; (if .skip then empty else (nan, .k) end); (if .skip then empty else (nan, .k) end)) | map([.[0].id, .[1].r])), lj: ($l | left_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map([.[0].id, (.[1].r // null)])), sj: ($l | semi_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map(.id)), aj: ($l | anti_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map(.id))}`, `null`, `{"hj":[[1,"obj"],[3,"arr"]],"lj":[[1,"obj"],[2,null],[3,"arr"]],"sj":[1,3],"aj":[2]}`},
+		// 3. Array vs single non-array left input (`_join_rows`), 1-to-many order, and `limit(1; ...)` streaming break.
+		{`([{"id":1,"v":"r1"},{"id":1,"v":"r2"},{"id":2,"v":"r3"}]) as $r | [[({"id":1,"l":"s"} | hash_join($r; .id; .id)) | [.[0].l, .[1].v]], [first({"id":1,"l":"s"} | hash_join($r; .id; .id)) | .[1].v], [({"id":9,"l":"miss"} | left_join($r; .id; .id))], [({"id":1,"l":"s"} | semi_join($r; .id; .id)) | .l], [({"id":9,"l":"miss"} | anti_join($r; .id; .id)) | .l], [(null | left_join([null]; .; .))], [([] | hash_join($r; .id; .id))]]`, `null`, `[[["s","r1"],["s","r2"]],["r1"],[[{"id":9,"l":"miss"},null]],["s"],["miss"],[[null,null]],[[]]]`},
+		// 4. `$right` as object, closure over outer `$off`, and generator `$right` fallback.
+		{`10 as $off | ({"a":{"id":11,"t":"A"},"b":{"id":12,"t":"B"}}) as $robj | [([{"k":1},{"k":2}] | hash_join($robj; .k + $off; .id) | map(.[1].t)), ([{"k":1}] | hash_join(([[{"id":1,"v":"x"}], [{"id":1,"v":"y"}]])[]; .k; .id))]`, `null`, `[["A","B"],[[{"k":1},{"id":1,"v":"x"}]],[[{"k":1},{"id":1,"v":"y"}]]]`},
+		// 5. Errors (`try ... catch`) and invalid `$right` even on empty array left input.
+		{`[(try ([] | hash_join(null; .; .)) catch "bad-right"), (try ([1] | left_join([1]; error("boom"); .)) catch .), (try ([1] | semi_join([1]; .; error("rboom"))) catch .)]`, `null`, `["bad-right","boom","rboom"]`},
+	}) {
+		r := eval_jq(t, c[0], {input_json = c[1]})
+		testing.expect_value(t, r.end, jq.Run_End.Done)
+		testing.expect_value(t, r.out, c[2])
+	}
 }
 
 @(test)

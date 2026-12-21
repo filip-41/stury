@@ -205,7 +205,7 @@ parquet_corrupt_num_rows_bounded_before_row_mask_alloc :: proc(t: ^testing.T) {
 
 	// Corrupt `num_rows = 1_000_000_000` with a tiny 4-byte page and 1 MiB budget must fail
 	// cleanly with `tape.Exceeded{.Memory}` BEFORE allocating a 1 GB `row_mask` in both
-	// `scan_filtered` (`keep_cols` empty / missing-col `Is_Null`) and filter-only `agg_scan_rgs` (`cols = nil`).
+	// `scan` (`keep_cols` empty / missing-col `Is_Null`) and filter-only `agg_scan_rgs` (`cols = nil`).
 	pay := [4]u8{1, 0, 0, 0}
 	pg := make_page_v1_raw(pay[:], 1, .Plain); defer delete(pg)
 	elem := parquet.Schema_Element{name = "k", has_type = true, phys_type = .Int32, repetition = .Required}
@@ -225,6 +225,10 @@ parquet_corrupt_num_rows_bounded_before_row_mask_alloc :: proc(t: ^testing.T) {
 	handled, aerr := parquet.agg_scan_rgs(pq, 0, -1, &flt_agg, .Parquet, tight_opts, nil, noop_sink, nil)
 	testing.expect(t, handled)
 	testing.expect(t, aerr == tape.Error(tape.Exceeded{at = 0, kind = .Memory}))
+	bcols := []tape.Batch_Col{{name = "k"}}
+	h2, e2 := parquet.agg_scan_rgs(pq, 0, 1, &flt_agg, .Parquet, {}, bcols, noop_sink, nil)
+	testing.expect(t, h2)
+	testing.expect(t, e2 == tape.Error(tape.Exceeded{at = 0, kind = .Memory}))
 }
 
 @(test)
@@ -251,4 +255,20 @@ parquet_page_crc32_verification_via_core_hash :: proc(t: ^testing.T) {
 	defer tape.destroy(&bad_doc)
 	bf, is_bf := bad_berr.(tape.Fault)
 	testing.expect(t, is_bf && bf.detail == 5) // Bad_Page
+
+	// G016-F01: corrupt null_count > num_rows and inverted min > max must not prune RowGroup.
+	val50 := [4]u8{50, 0, 0, 0}
+	pg50 := make_page_v1_raw(val50[:], 1, .Plain); defer delete(pg50)
+	mn99 := [4]u8{99, 0, 0, 0}
+	mx1 := [4]u8{1, 0, 0, 0}
+	el_k := parquet.Schema_Element{name = "k", has_type = true, phys_type = .Int32, repetition = .Required}
+	sch_k := [2]parquet.Schema_Element{{name = "schema", num_children = 1, has_children = true}, el_k}
+	pk := [1]string{"k"}
+	pq_st := assemble_parquet_file(sch_k[:], 1, {{elem = el_k, path = pk[:], codec = .Uncompressed, num_values = 1, pages = pg50, stats = {present = true, min_bytes = mn99[:], max_bytes = mx1[:], null_count = 5}}})
+	defer delete(pq_st)
+	flt_st := tape.Col_Filter{preds = {{column = "k", op = .Eq, value = i64(50)}}, filter_rows = true}
+	st_seen := 0
+	st_sink :: proc(ctx: rawptr, b: ^tape.Column_Batch) -> bool { for r in 0 ..< b.nrows { if b.row_mask == nil || b.row_mask[r] { (^int)(ctx)^ += 1 } }; return true }
+	sh, se := parquet.agg_scan_rgs(pq_st, 0, 1, &flt_st, .Parquet, {}, {{name = "k"}}, st_sink, &st_seen)
+	testing.expect(t, sh && se == nil && st_seen == 1, "G016-F01 corrupt stats must not prune")
 }

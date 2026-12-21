@@ -198,7 +198,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			}
 			if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
 				byte_stream_close(&bs)
-				_ = report_stdin_read_err(hc.osink, hc.stderr_w, berr)
+				report_stdin_read_error(hc.osink, hc.stderr_w, berr)
 				hc.has_open_err = true
 				continue
 			}

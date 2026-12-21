@@ -3,6 +3,7 @@ package ops_diff
 import "base:intrinsics"
 import "core:mem"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -584,39 +585,6 @@ seq_middle :: proc(s: ^Sequence, x0, x1, y0, y1: int) -> (x, y: int, ok: bool) #
 	return 0, 0, false
 }
 
-// O(M log M) Patience LIS over `cand_i` (corresponding to sorted `j` positions).
-@(private = "file", require_results)
-lis_indices :: proc(cand_i: []int, tails, prev_k, out_k: ^[dynamic]int) -> Error #no_bounds_check {
-	clear(tails)
-	clear(prev_k)
-	clear(out_k)
-	if len(cand_i) == 0 {
-		return nil
-	}
-	for v, k in cand_i {
-		lo, hi := 0, len(tails)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			if cand_i[tails[mid]] < v {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		append(prev_k, tails[lo - 1] if lo > 0 else -1) or_return
-		if lo == len(tails) {
-			append(tails, k) or_return
-		} else {
-			tails[lo] = k
-		}
-	}
-	for cur := tails[len(tails) - 1]; cur >= 0; cur = prev_k[cur] {
-		append(out_k, cur) or_return
-	}
-	slice.reverse(out_k[:])
-	return nil
-}
-
 @(private = "file")
 init_hist_scratch :: proc(d: ^Differ, hs: ^Hist_Scratch) {
 	hs.spans.allocator = d.scratch
@@ -790,7 +758,7 @@ histogram_align :: proc(
 		}
 
 		if len(hs.cand_p) > 0 {
-			lis_indices(hs.cand_p[:], &hs.tails, &hs.prev_k, &hs.out_k) or_return
+			base_sort.lis_indices(hs.cand_p[:], &hs.tails, &hs.prev_k, &hs.out_k) or_return
 			prev_p, prev_q := sx0, sy0
 			base := len(hs.spans)
 			for k in hs.out_k {
@@ -1175,6 +1143,63 @@ recover_gap :: proc(
 	return nil
 }
 
+// Visits up to `LCSE_CHILD_CAP` children of container `node`, handling `d.work`, `grouped`/`dups`, and `member_key_hash`.
+@(private = "file")
+visit_capped_children :: proc(
+	d: ^Differ,
+	side: int,
+	node: tape.Node_Index,
+	is_obj: bool,
+	ctx: ^$C,
+	$step: proc(d: ^Differ, side: int, doc: ^tape.Document, is_obj: bool, kh: u64, mok: bool, vn: tape.Node_Index, ctx: ^C) -> (stop: bool, err: Error),
+) -> (found: bool, err: Error) #no_bounds_check {
+	doc := d.docs[side]
+	c, p := tape.children(d.readers[side], node, d.scratch) or_return
+	if p != .Found {
+		return false, nil
+	}
+	defer tape.destroy_children(&c)
+	grouped := is_grouped(doc)
+	plain_doc := .Held not_in doc.flags
+	dups := tape.Duplicates.First if (is_obj && grouped) else tape.Duplicates.Default
+	for _ in 0 ..< LCSE_CHILD_CAP {
+		if d.work <= 0 {
+			break
+		}
+		kn, vn, np := tape.next_child(d.readers[side], &c, dups)
+		if np != .Found {
+			break
+		}
+		d.work -= 1
+		kh, mok := u64(0), false
+		if is_obj {
+			kh, mok = member_key_hash(d, side, c, kn, grouped, plain_doc)
+			if d.scratch_gate.refused {
+				return true, .Out_Of_Memory
+			}
+		}
+		if step(d, side, doc, is_obj, kh, mok, vn, ctx) or_return {
+			break
+		}
+	}
+	return true, nil
+}
+
+@(private = "file", require_results)
+commit_lis_pairs :: proc(rem_x, rem_y: []int, res: ^Sequence_Align, hs: ^Hist_Scratch) -> Error #no_bounds_check {
+	if len(hs.cand_p) == 0 {
+		return nil
+	}
+	base_sort.lis_indices(hs.cand_p[:], &hs.tails, &hs.prev_k, &hs.out_k) or_return
+	for k in hs.out_k {
+		xi, yj := rem_x[hs.cand_p[k]], rem_y[hs.cand_q[k]]
+		res.pair_y[xi] = yj
+		res.pair_x[yj] = xi
+		res.exact[yj] = false
+	}
+	return nil
+}
+
 // Collects up to `LCSE_CHILD_CAP` unique child signature hashes for a container node
 // (mixing per-node occurrence count so multiset overlap never inflates Dice past 1.0).
 @(private = "file", require_results)
@@ -1186,71 +1211,43 @@ collect_child_sigs :: proc(
 	out: ^[dynamic]u64,
 ) -> Error #no_bounds_check {
 	clear(out)
-	doc := d.docs[side]
-	k := doc.nodes[node].kind
+	k := d.docs[side].nodes[node].kind
 	if k != .Object && k != .Array {
 		return nil
 	}
-	c, p := tape.children(d.readers[side], node, d.scratch) or_return
-	if p != .Found {
-		return nil
+	Sig_Ctx :: struct {
+		depth:    int,
+		out:      ^[dynamic]u64,
+		raw_sigs: [LCSE_CHILD_CAP]u64,
+		raw_n:    int,
 	}
-	defer tape.destroy_children(&c)
-
-	grouped := is_grouped(doc)
-	plain_doc := .Held not_in doc.flags
-	is_obj := k == .Object
-	dups := tape.Duplicates.First if (is_obj && grouped) else tape.Duplicates.Default
-	raw_sigs: [LCSE_CHILD_CAP]u64 = ---
-	raw_n := 0
-
-	for raw_n < LCSE_CHILD_CAP {
-		kn, vn, np := tape.next_child(d.readers[side], &c, dups)
-		if np != .Found {
-			break
-		}
-		if d.work <= 0 {
-			break
-		}
-		d.work -= 1
-
-		kh := u64(0x517CC1B727220A95) ~ d.opts.seed
-		if is_obj {
-			mk, mok := member_key_hash(d, side, c, kn, grouped, plain_doc)
-			if d.scratch_gate.refused {
-				return .Out_Of_Memory
-			}
-			if mok {
-				kh = mk
-			}
-		}
-
+	ctx := Sig_Ctx{depth = depth, out = out}
+	_, err := visit_capped_children(d, side, node, k == .Object, &ctx, proc(d: ^Differ, side: int, _: ^tape.Document, is_obj: bool, kh: u64, mok: bool, vn: tape.Node_Index, c: ^Sig_Ctx) -> (stop: bool, err: Error) {
+		eff_kh := kh if (is_obj && mok) else (u64(0x517CC1B727220A95) ~ d.opts.seed)
 		vh := d.hashes[side][vn]
 		if vh == 0 {
-			vh = hash_node(d, side, vn, depth + 1)
+			vh = hash_node(d, side, vn, c.depth + 1)
 			if d.scratch_gate.refused {
-				return .Out_Of_Memory
+				return true, .Out_Of_Memory
 			}
 			if d.too_deep {
-				return nil
+				return true, nil
 			}
 		}
-		base := spell.mix64(kh ~ vh)
+		base := spell.mix64(eff_kh ~ vh)
 		occ := u64(0)
-		for prev_i in 0 ..< raw_n {
-			if raw_sigs[prev_i] == base {
+		for prev_i in 0 ..< c.raw_n {
+			if c.raw_sigs[prev_i] == base {
 				occ += 1
 			}
 		}
-		raw_sigs[raw_n] = base
-		raw_n += 1
+		c.raw_sigs[c.raw_n] = base
+		c.raw_n += 1
 		sig := base if occ == 0 else spell.mix64(base ~ occ)
-		if sig == 0 {
-			sig = 1
-		}
-		append(out, sig) or_return
-	}
-	return nil
+		append(c.out, sig if sig != 0 else 1) or_return
+		return false, nil
+	})
+	return err
 }
 
 @(private = "file")
@@ -1427,66 +1424,36 @@ recover_lcse :: proc(
 			append(&hs.cand_q, q) or_return
 		}
 	}
-	if len(hs.cand_p) == 0 {
-		return nil
-	}
-
-	lis_indices(hs.cand_p[:], &hs.tails, &hs.prev_k, &hs.out_k) or_return
-	for k in hs.out_k {
-		xi, yj := rem_x[hs.cand_p[k]], rem_y[hs.cand_q[k]]
-		res.pair_y[xi] = yj
-		res.pair_x[yj] = xi
-		res.exact[yj] = false
-	}
-	return nil
+	return commit_lis_pairs(rem_x, rem_y, res, hs)
 }
 
 // Shallow structure-hash for GumTree `lcss` (container kind + member keys / element classes).
 @(private = "file", require_results)
 struct_hash :: proc(d: ^Differ, side: int, node: tape.Node_Index) -> u64 #no_bounds_check {
-	doc := d.docs[side]
-	cls := class_of(doc, node)
+	cls := class_of(d.docs[side], node)
 	if cls != .Object && cls != .Array {
 		h := spell.mix64(u64(cls) ~ d.opts.seed ~ 0x9E3779B97F4A7C15)
 		return h if h != 0 else 1
 	}
-	c, p, err := tape.children(d.readers[side], node, d.scratch)
-	if err != nil || p != .Found {
-		h := spell.mix64(u64(cls) ~ d.opts.seed)
-		return h if h != 0 else 1
-	}
-	defer tape.destroy_children(&c)
-
 	is_obj := cls == .Object
-	acc := (HASH_SEED_OBJ if is_obj else HASH_SEED_ARR) ~ d.opts.seed
-	grouped := is_grouped(doc)
-	plain_doc := .Held not_in doc.flags
-	dups := tape.Duplicates.First if (is_obj && grouped) else tape.Duplicates.Default
-	count := 0
-	for count < LCSE_CHILD_CAP {
-		if d.work <= 0 {
-			break
-		}
-		d.work -= 1
-		kn, vn, np := tape.next_child(d.readers[side], &c, dups)
-		if np != .Found {
-			break
-		}
-		if is_obj {
-			kh, mok := member_key_hash(d, side, c, kn, grouped, plain_doc)
-			if d.scratch_gate.refused {
-				return 1
-			}
-			if !mok {
-				kh = 1
-			}
-			acc += spell.mix64(kh ~ u64(class_of(doc, vn)))
-		} else {
-			acc = spell.mix64(acc ~ u64(class_of(doc, vn)))
-		}
-		count += 1
+	Sh_Ctx :: struct {
+		acc:   u64,
+		count: int,
 	}
-	h := spell.mix64(acc ~ u64(min(count, 4)))
+	ctx := Sh_Ctx{acc = (HASH_SEED_OBJ if is_obj else HASH_SEED_ARR) ~ d.opts.seed}
+	found, err := visit_capped_children(d, side, node, is_obj, &ctx, proc(_: ^Differ, _: int, doc: ^tape.Document, is_obj: bool, kh: u64, mok: bool, vn: tape.Node_Index, c: ^Sh_Ctx) -> (bool, Error) {
+		if is_obj {
+			c.acc += spell.mix64((kh if mok else 1) ~ u64(class_of(doc, vn)))
+		} else {
+			c.acc = spell.mix64(c.acc ~ u64(class_of(doc, vn)))
+		}
+		c.count += 1
+		return false, nil
+	})
+	if err != nil {
+		return 1
+	}
+	h := spell.mix64((ctx.acc ~ u64(min(ctx.count, 4))) if found else (u64(cls) ~ d.opts.seed))
 	return h if h != 0 else 1
 }
 
@@ -1558,26 +1525,12 @@ recover_unique_type :: proc(
 			append(&hs.cand_q, q) or_return
 		}
 	}
-	if len(hs.cand_p) == 0 {
-		return nil
-	}
-	lis_indices(hs.cand_p[:], &hs.tails, &hs.prev_k, &hs.out_k) or_return
-	for k in hs.out_k {
-		xi, yj := rem_x[hs.cand_p[k]], rem_y[hs.cand_q[k]]
-		res.pair_y[xi] = yj
-		res.pair_x[yj] = xi
-		res.exact[yj] = false
-	}
-	return nil
+	return commit_lis_pairs(rem_x, rem_y, res, hs)
 }
 
-// Aligns elements of array `arr_a` in `a` with array `arr_b` in `b`.
-// Returns newly allocated `pair_b` (len of `arr_a`: paired index in `arr_b` or `-1`) and
-// `pair_a` (len of `arr_b`: paired index in `arr_a` or `-1`), allocated with `allocator`.
-// When `key_member` is non-empty, pairs elements by matching decoded `key_member` values.
-@(require_results)
 // Aligns array `arr_a` in `p.d.docs[0]` with array `arr_b` in `p.d.docs[1]`, reusing `p`'s memoized
 // node hashes and document indexes. Returns `ok = false` when alignment hits work/edit/depth limits.
+@(require_results)
 pair_align_arrays :: proc(
 	p: ^Pair,
 	arr_a, arr_b: tape.Node_Index,
@@ -1621,7 +1574,7 @@ pair_align_arrays :: proc(
 	add_buf: [HIGH_FANOUT_CUTOFF]bool
 	removed, added, seq, has_seq, seq_ok := sequence_edits(&p.d, xs, ys, 0, rem_buf[:], add_buf[:]) or_return
 	if !seq_ok || p.d.too_deep {
-		return nil, nil, false, nil
+		return pair_b, pair_a, false, nil
 	}
 	if has_seq {
 		for i in 0 ..< na {
@@ -1649,20 +1602,4 @@ pair_align_arrays :: proc(
 		}
 	}
 	return pair_b, pair_a, true, nil
-}
-
-@(require_results)
-align_arrays :: proc(
-	a, b: ^tape.Document,
-	arr_a, arr_b: tape.Node_Index,
-	opts := Options{},
-	allocator := context.allocator,
-) -> (pair_b: []int, pair_a: []int, ok: bool, err: Error) {
-	if a == nil || b == nil || uint(arr_a) >= uint(len(a.nodes)) || uint(arr_b) >= uint(len(b.nodes)) {
-		return nil, nil, false, nil
-	}
-	p: Pair
-	pair_init(&p, a, b, opts, allocator) or_return
-	defer pair_destroy(&p)
-	return pair_align_arrays(&p, arr_a, arr_b, allocator)
 }

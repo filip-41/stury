@@ -18,6 +18,10 @@ import "stury:lib/core/tape"
 @(private) DOC_HEADER_SIZE :: 64
 @(private) STREAM_ENTRY_SIZE :: 24
 
+// File header flags (`file[10:12]`, little-endian u16).
+@(private) FILE_FLAG_BODY_ZSTD :: u16(1 << 0) // body at `[64:]` is `[raw_body_len:u64][zstd_frame]` covering dir + doc blocks
+@(private) FILE_FLAGS_KNOWN    :: FILE_FLAG_BODY_ZSTD
+
 // Per-document semantic flags (`Doc_Header.doc_flags`).
 @(private) DOC_FLAG_DATES                   :: u32(1 << 0)
 @(private) DOC_FLAG_TEMPLATES               :: u32(1 << 1)

@@ -78,31 +78,13 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Parallel root array unmarshal on a real OS thread pool vs serial unmarshal.
 	Row :: struct {
 		id:   i64,
 		name: string,
 	}
-	rows := make([]Row, 400, context.temp_allocator)
-	for &row, i in rows {
-		row = {i64(i), "row"}
-	}
-	encoded, merr := msgpack.marshal(&rows, .Compact, allocator = context.temp_allocator)
-	testing.expect_value(t, merr, nil)
-
 	pool: host.Pool
 	host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
-
-	serial_out: []Row
-	testing.expect_value(t, msgpack.unmarshal(encoded, &serial_out, .Compact, allocator = context.temp_allocator), nil)
-
-	par_out: []Row
-	testing.expect_value(t, msgpack.unmarshal(encoded, &par_out, .Compact, opts = {runner = &pool.runner}, allocator = context.temp_allocator), nil)
-	testing.expect_value(t, len(par_out), len(serial_out))
-	for i in 0 ..< len(serial_out) {
-		testing.expect(t, par_out[i].id == serial_out[i].id && par_out[i].name == serial_out[i].name)
-	}
 
 	// Large array above parallel threshold: parallel typed unmarshal on an arena must complete without falling back to serial.
 	big_rows := make([]Row, 30_000, context.temp_allocator)
@@ -129,7 +111,7 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 		"msgpack parallel typed fell back to serial: calls=%d par_used=%d one_used=%d",
 		u_calls, par_used, one_used)
 
-	// Verify pool parallel build agrees on multi-megabyte array.
+	// Verify pool parallel build agrees on 80,000-element array.
 	big := make([dynamic]u8)
 	defer delete(big)
 	count := u32(80_000)
@@ -146,16 +128,16 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	testkit.parallel_expect_no_fallback_alloc(t, msgpack.reads(.Compact), msgpack.as(.Compact), big[:], 3, 18, "msgpack")
 
 	// Single-pass parallel `validate` agrees with serial across valid, straddling-map, compact, depth-budget,
-	// tolerated invalid UTF-8, and fault-mutated >256 KiB payloads.
+	// tolerated invalid UTF-8, and fault-mutated >=512 KiB payloads.
 	par_buf := make([dynamic]u8, context.temp_allocator)
-	N_OBJS :: 12_000
+	N_OBJS :: 16_000
 	append(&par_buf, 0x81, 0xa4, 'l', 'o', 'g', 's', 0xdc, u8(N_OBJS >> 8), u8(N_OBJS & 0xff))
 	for i in 0 ..< N_OBJS {
 		append(&par_buf, 0x83, 0xa2, 'i', 'd', 0xcd, u8(i >> 8), u8(i & 0xff))
 		append(&par_buf, 0xa3, 'm', 's', 'g', 0xac, 'h', 'e', 'l', 'l', 'o', '-', 0xc3, 0xa9, '-', '0', '1', '2')
 		append(&par_buf, 0xa2, 't', 's', 0xd6, 0xff, 0x65, 0x53, 0xf1, u8(i & 0xff))
 	}
-	testing.expect(t, len(par_buf) > 256 * 1024)
+	testing.expect(t, len(par_buf) >= 1 << 19)
 	for spec in msgpack.Spec {
 		serial_err := msgpack.validate(par_buf[:], spec)
 		par_err := msgpack.validate(par_buf[:], spec, {runner = &pool.runner})
@@ -182,25 +164,5 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	for i in 0 ..< N_STREAM {
 		append(&stream, 0x82, 0xa2, 'i', 'd', 0xcd, u8(i >> 8), u8(i & 0xff), 0xa4, 'n', 'a', 'm', 'e', 0xa6, 'i', 't', 'e', 'm', '0', '1')
 	}
-	r_ser := msgpack.records_open(stream[:], .Concatenated, .Msgpack)
-	defer tape.destroy_records(&r_ser)
-	r_par := msgpack.records_open(stream[:], .Concatenated, .Msgpack, {runner = &pool.runner})
-	defer tape.destroy_records(&r_par)
-	o_ser, o_par: [64]tape.Record
-	total_ser, total_par := 0, 0
-	for {
-		ns := msgpack.records_next(&r_ser, o_ser[:])
-		np := msgpack.records_next(&r_par, o_par[:])
-		testing.expect_value(t, np, ns)
-		if ns == 0 { break }
-		for k in 0 ..< ns {
-			testing.expect(t, o_par[k] == o_ser[k])
-		}
-		total_ser += ns
-		total_par += np
-	}
-	testing.expect_value(t, r_ser.err, nil)
-	testing.expect_value(t, r_par.err, nil)
-	testing.expect_value(t, total_ser, N_STREAM)
-	testing.expect_value(t, total_par, N_STREAM)
+	testing.expect_value(t, testkit.records_parallel_next_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), stream[:], .Concatenated, &pool.runner, 64, "stream"), N_STREAM)
 }

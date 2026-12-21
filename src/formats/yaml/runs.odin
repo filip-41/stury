@@ -35,9 +35,9 @@ masks_at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> ^Masks {
 classify_block :: proc "contextless" (p: ^Parser, at: u64) {
 	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
 		if kernel.tier() == .V3 {
-			classify_block_v3(p, at, .V3)
+			classify_block_v3(p, at)
 		} else {
-			classify_block_v2(p, at, .V2)
+			classify_block_v2(p, at)
 		}
 	} else {
 		classify_block_body(p, at)
@@ -80,50 +80,14 @@ classify_block_body :: #force_inline proc "contextless" (p: ^Parser, at: u64) #n
 	}
 }
 
-// Line breaks (plus past-end lanes) and colons in the 64-byte block starting at `at`.
-@(private)
-breaks_and_colons :: proc "contextless" (src: []u8, at: u64) -> (brk, colon: u64) {
-	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
-		if kernel.tier() == .V3 {
-			return breaks_and_colons_v3(src, at, .V3)
-		}
-		return breaks_and_colons_v2(src, at, .V2)
-	} else {
-		return breaks_and_colons_body(src, at)
-	}
-}
-
-@(private = "file")
-breaks_and_colons_body :: #force_inline proc "contextless" (src: []u8, at: u64) -> (brk, colon: u64) #no_bounds_check {
-	n := u64(len(src))
-	b: kernel.Block
-	end: u64
-	if at + 64 <= n {
-		b = kernel.load(raw_data(src)[at:])
-	} else {
-		b = kernel.load_padded(src, int(at))
-		end = max(u64) << (n - at)
-	}
-	m := kernel.pack_n([2]kernel.Block{kernel.either(kernel.eq(b, '\n'), kernel.eq(b, '\r')), kernel.eq(b, ':')})
-	return m[0] | end, m[1] &~ end
-}
-
 when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
 	@(private, enable_target_feature = kernel.FEATURES[.V2])
-	classify_block_v2 :: #force_no_inline proc "contextless" (p: ^Parser, at: u64, $T: kernel.Tier) {
+	classify_block_v2 :: #force_no_inline proc "contextless" (p: ^Parser, at: u64) {
 		classify_block_body(p, at)
 	}
 	@(private, enable_target_feature = kernel.FEATURES[.V3])
-	classify_block_v3 :: #force_no_inline proc "contextless" (p: ^Parser, at: u64, $T: kernel.Tier) {
+	classify_block_v3 :: #force_no_inline proc "contextless" (p: ^Parser, at: u64) {
 		classify_block_body(p, at)
-	}
-	@(private, enable_target_feature = kernel.FEATURES[.V2])
-	breaks_and_colons_v2 :: #force_no_inline proc "contextless" (src: []u8, at: u64, $T: kernel.Tier) -> (u64, u64) {
-		return breaks_and_colons_body(src, at)
-	}
-	@(private, enable_target_feature = kernel.FEATURES[.V3])
-	breaks_and_colons_v3 :: #force_no_inline proc "contextless" (src: []u8, at: u64, $T: kernel.Tier) -> (u64, u64) {
-		return breaks_and_colons_body(src, at)
 	}
 }
 
@@ -170,16 +134,11 @@ line_end :: proc "contextless" (p: ^Parser, i: u64) -> (u64, bool) {
 }
 
 @(private)
-quote_end :: proc "contextless" (p: ^Parser, i: u64) -> (u64, bool, bool) {
-	return run_to(p, i, proc "contextless" (m: ^Masks) -> u64 {return m.quote | m.brk})
-}
-
-@(private)
-past_quoted :: proc "contextless" (p: ^Parser, i: u64) -> (at: u64, ascii, ok: bool) #no_bounds_check {
-	lead_ascii := p.src[i] < 0x80
-	j := step(p, i) or_return
+past_quoted :: #force_inline proc "contextless" (p: ^Parser, i: u64, b: u8) -> (at: u64, ascii, ok: bool) #no_bounds_check {
+	lead_ascii := b >= 0x20 && b < 0x7f || b == '\t'
+	j := (i + 1) if lead_ascii else (step(p, i) or_return)
 	tail_ascii: bool
-	at, tail_ascii, ok = quote_end(p, j)
+	at, tail_ascii, ok = run_to(p, j, proc "contextless" (m: ^Masks) -> u64 {return m.quote | m.brk})
 	return at, lead_ascii && tail_ascii, ok
 }
 
@@ -195,45 +154,37 @@ skip_spaces :: proc "contextless" (p: ^Parser, i: u64) -> u64 #no_bounds_check {
 		}
 		i = base + 64
 	}
-	return min(i, n)
-}
-
-@(private)
-plain_word :: #force_inline proc "contextless" (p: ^Parser, from: u64, flow: bool) -> (at: u64, eol, ends: bool) #no_bounds_check {
-	src := p.src
-	n := u64(len(src))
-	for i := from; i < n; i += 1 {
-		c := src[i]
-		if c > ' ' && c < 0x7f && c != ':' && !(flow && is_flow_indicator(c)) {
-			continue
-		}
-		switch {
-		case is_break(c):
-			return i, true, true
-		case c == ':':
-			if is_space_at(p, i + 1) || flow && is_flow_indicator(src[i + 1]) {
-				return i, false, true
-			}
-		case flow && is_flow_indicator(c):
-			return i, false, true
-		case:
-			return i, false, false
-		}
-	}
-	return n, true, true
+	return n
 }
 
 @(private)
 scan_plain_line :: proc "contextless" (p: ^Parser, from: u64, flow: bool) -> (stop, last: u64, eol, ascii, ok: bool) #no_bounds_check {
-	i := from
-	last = from
-	if at, at_eol, ends := plain_word(p, from, flow); ends {
-		return at, at, at_eol, true, true
-	} else if at > from {
-		i, last = at, at
-	}
 	src := p.src
 	n := u64(len(src))
+	i := from
+	last = from
+	word: {
+		for j := from; j < n; j += 1 {
+			c := src[j]
+			if c > ' ' && c < 0x7f && c != ':' && !(flow && is_flow_indicator(c)) {
+				continue
+			}
+			switch {
+			case is_break(c):
+				return j, j, true, true, true
+			case c == ':':
+				if colon_ends_plain(p, j, flow) {
+					return j, j, false, true, true
+				}
+			case flow && is_flow_indicator(c):
+				return j, j, false, true, true
+			case:
+				i, last = j, j
+				break word
+			}
+		}
+		return n, n, true, true, true
+	}
 	ascii = true
 	for i < n {
 		base := i &~ 63

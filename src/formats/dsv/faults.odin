@@ -25,11 +25,11 @@ RULES := tape.Rules{"dsv", {
 	{"too_many_fields", "Record has more fields than the first record"},
 	{"too_few_fields", "Record has fewer fields than the first record"},
 	{"bare_quote", "Quote inside an unquoted field"},
-	{"invalid_utf8", "Invalid UTF-8"},
-	{"lone_cr", "Carriage return not before a line feed"},
+	tape.RULE_INVALID_UTF8,
+	tape.RULE_LONE_CR,
 	{"after_quote", "Character after a closing quote"},
 	{"open_quote", "Unfinished quoted field"},
-	{"cut_utf8", "Unfinished UTF-8 sequence"},
+	tape.RULE_CUT_UTF8,
 }}
 
 // Where a block's bytes break a rule the masks cannot judge: a backslash that opens no escape, an ill-formed UTF-8 sequence,
@@ -66,18 +66,24 @@ utf8_fault :: #force_no_inline proc "contextless" (src: []u8, floor, pos: int) -
 	return span_fault(src, i, min(pos + 64, len(src)))
 }
 
+// Maps a `first_ill_formed` result to the fault offset, kind, and detail.
+@(private, cold)
+utf8_fault_of :: proc "contextless" (k: tape.Fault_Kind, at, end: int) -> (fault: int, kind: tape.Fault_Kind, detail: Detail) {
+	if k == .Truncated {
+		return end, .Truncated, .Cut_Utf8
+	}
+	return at, .Bad_Char, .Invalid_Utf8
+}
+
 // Finds the first malformed UTF-8 sequence led in `[lo, hi)` of `src`, read to the text's end, and returns it as
 // `utf8_fault` does.
-@(private = "file", cold)
+@(private, cold)
 span_fault :: proc "contextless" (src: []u8, lo, hi: int) -> (fault: int, kind: tape.Fault_Kind, detail: Detail) {
 	at, k := first_ill_formed(raw_data(src), lo, hi, len(src))
 	if at < 0 {
 		return -1, .Bad_Char, .None
 	}
-	if k == .Truncated {
-		return len(src), .Truncated, .Cut_Utf8
-	}
-	return at, .Bad_Char, .Invalid_Utf8
+	return utf8_fault_of(k, at, len(src))
 }
 
 // Finds the first ill-formed UTF-8 sequence of the block at `pos` whose lead is in a comment line, and returns it as
@@ -144,19 +150,11 @@ sequence_lead :: #force_inline proc "contextless" (base: [^]u8, floor, pos: int)
 // its fault kind, `Truncated` when `end` cuts a sequence that is valid so far. Returns -1 when there is none.
 @(private)
 first_ill_formed :: #force_inline proc "contextless" (base: [^]u8, lo, hi, end: int) -> (at: int, kind: tape.Fault_Kind) {
-	i := lo
-	for i < hi {
-		if base[i] < 0x80 {
-			i += 1
-			continue
-		}
-		q, step := kernel.utf8_step(base[i:], base[end:])
-		if step != .Ok {
-			return i, .Truncated if step == .Truncated else .Bad_Char
-		}
-		i = int(intrinsics.ptr_sub(q, base))
+	pos, step := kernel.utf8_first_bad(base, lo, hi, end)
+	if pos < 0 {
+		return -1, .None
 	}
-	return -1, .None
+	return pos, .Truncated if step == .Truncated else .Bad_Char
 }
 
 // Whether the first separator in `seps` at or after `pos` ends the cell that starts at `lo` more than `max(u32)` bytes

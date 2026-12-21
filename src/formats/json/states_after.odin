@@ -16,10 +16,36 @@ st_after :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: I
 }
 
 @(private)
-do_after :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+after_delim :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	ind := ind
 	pind := indent_ptr(w, &ind)
+	q := indent_fast(T, p, end, pind, .Close)
+	if q == nil {
+		return #must_tail go_after_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+	}
+	if q[0] == ',' {
+		r := indent_fast(T, q[1:], end, pind, .Member)
+		if r == nil {
+			return #must_tail go_member_ws(q[1:], end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+		}
+		if d & 1 != 0 {
+			return #must_tail go_key(r, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+		}
+		return #must_tail go_value(r, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+	}
+	if q[0] == ']' | u8(d & 1) << 5 {
+		return #must_tail st_close(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+	}
+	when S != .Json {
+		return #must_tail st_spec_after(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+	}
+	return #must_tail st_bad_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+}
+
+@(private)
+do_after :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	hs := hook.Regs{s0, s1, s2}
 	if d < 2 {
 		return done(w, hs, p)
 	}
@@ -51,27 +77,7 @@ do_after :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Inde
 			w.gap_lo = at(w, p)
 		}
 	}
-	q := indent_fast(T, p, end, pind, .Close)
-	if q == nil {
-		return #must_tail go_after_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-	}
-	if q[0] == ',' {
-		r := indent_fast(T, q[1:], end, pind, .Member)
-		if r == nil {
-			return #must_tail go_member_ws(q[1:], end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-		}
-		if d & 1 != 0 {
-			return #must_tail go_key(r, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-		}
-		return #must_tail go_value(r, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-	}
-	if q[0] == ']' | u8(d & 1) << 5 {
-		return #must_tail st_close(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-	}
-	when S != .Json {
-		return #must_tail st_spec_after(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-	}
-	return #must_tail st_bad_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+	return #must_tail after_delim(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // `st_after` where white space follows the value.
@@ -237,12 +243,8 @@ st_number_run :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, i
 		kind: tape.Fault_Kind
 		q, spelling, kind = hook_number(p, end, H, C, S)
 		if kind != .None {
-			when S == .Json5 {
+			if number_allows_non_finite(w) {
 				return #must_tail st_number5(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-			} else {
-				if .Non_Finite in w.tolerate {
-					return #must_tail st_number5(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-				}
 			}
 			return fault(w, hs, q, kind)
 		}
@@ -257,9 +259,9 @@ st_number_run :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, i
 			return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 		}
 		if intrinsics.ptr_sub(end, q) <= 2 || q[0] != ',' {
-			// A walk with no hook gives no tokens, so only a strict one, which tracks no pieces and counts no steps, reads blocks.
+			// No_Hooks skips token/budget/piece hooks, so it enters blocks only when !LAX.
 			when .Number_Blocks in C && (H != hook.No_Hooks || !LAX) {
-				if intrinsics.ptr_sub(end, q) > 2 && q[2] == '[' && q[0] == ']' && q[1] == ',' {
+				if intrinsics.ptr_sub(end, q) >= 64 && q[2] == '[' && q[0] == ']' && q[1] == ',' {
 					return #must_tail st_number_blocks(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 				}
 			}
@@ -358,12 +360,8 @@ do_member_run :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 			if skip {
 				return #must_tail go_skip_value(r, end, d, ind, w, hs.a, hs.b, hs.c, value, on, T)
 			}
-			when S == .Json5 {
+			if number_allows_non_finite(w) {
 				return #must_tail st_number5(r, end, d, ind, w, hs.a, hs.b, hs.c, value, on, T)
-			} else {
-				if .Non_Finite in w.tolerate {
-					return #must_tail st_number5(r, end, d, ind, w, hs.a, hs.b, hs.c, value, on, T)
-				}
 			}
 			return fault(w, hs, n, kind)
 		}

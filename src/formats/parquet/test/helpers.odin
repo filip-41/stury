@@ -4,23 +4,17 @@ import "base:intrinsics"
 import "core:hash"
 import "core:strings"
 import "stury:formats/parquet"
+import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 
 // ============================================================================
 // Shared Thrift Compact Encoders, LE / Int Formatting, and Parquet Assemblers
 // ============================================================================
 
 tw_uvarint :: proc(buf: ^[dynamic]u8, v: u64) {
-	u := v
-	for {
-		b := u8(u & 0x7F)
-		u >>= 7
-		if u != 0 {
-			append(buf, b | 0x80)
-		} else {
-			append(buf, b)
-			return
-		}
-	}
+	tmp: [10]u8 = ---
+	n := kernel.write_uvarint_raw(&tmp[0], v)
+	append(buf, ..tmp[:n])
 }
 
 tw_zz32 :: proc(buf: ^[dynamic]u8, v: i32) {
@@ -109,12 +103,15 @@ make_page_v1_raw :: proc(
 	enc: parquet.Encoding,
 	with_crc := false,
 	crc_xor: u32 = 0,
+	uncomp_size := -1,
+	def_enc := parquet.Encoding.Rle,
+	rep_enc := parquet.Encoding.Rle,
 	alloc := context.allocator,
 ) -> []u8 {
 	out := make([dynamic]u8, alloc)
 	last := i16(0)
-	tw_i32(&out, &last, 1, i32(parquet.Page_Type.Data_Page))
-	tw_i32(&out, &last, 2, i32(len(payload)))
+	tw_i32(&out, &last, 1, 0) // DATA_PAGE
+	tw_i32(&out, &last, 2, i32(uncomp_size if uncomp_size >= 0 else len(payload)))
 	tw_i32(&out, &last, 3, i32(len(payload)))
 	if with_crc {
 		tw_i32(&out, &last, 4, i32(hash.crc32(payload) ~ crc_xor))
@@ -123,25 +120,62 @@ make_page_v1_raw :: proc(
 	dl := i16(0)
 	tw_i32(&out, &dl, 1, num_values)
 	tw_i32(&out, &dl, 2, i32(enc))
-	tw_i32(&out, &dl, 3, i32(parquet.Encoding.Rle))
-	tw_i32(&out, &dl, 4, i32(parquet.Encoding.Rle))
+	tw_i32(&out, &dl, 3, i32(def_enc))
+	tw_i32(&out, &dl, 4, i32(rep_enc))
 	append(&out, 0, 0)
 	append(&out, ..payload)
 	return out[:]
 }
 
-make_dict_page_raw :: proc(payload: []u8, num_values: i32, alloc := context.allocator) -> []u8 {
+make_dict_page_raw :: proc(
+	payload: []u8,
+	num_values: i32,
+	enc := parquet.Encoding.Plain,
+	uncomp_size := -1,
+	alloc := context.allocator,
+) -> []u8 {
 	out := make([dynamic]u8, alloc)
 	last := i16(0)
-	tw_i32(&out, &last, 1, i32(parquet.Page_Type.Dictionary_Page))
-	tw_i32(&out, &last, 2, i32(len(payload)))
+	tw_i32(&out, &last, 1, 2) // DICTIONARY_PAGE
+	tw_i32(&out, &last, 2, i32(uncomp_size if uncomp_size >= 0 else len(payload)))
 	tw_i32(&out, &last, 3, i32(len(payload)))
 	tw_fh(&out, &last, 7, 12)
 	dl := i16(0)
 	tw_i32(&out, &dl, 1, num_values)
-	tw_i32(&out, &dl, 2, i32(parquet.Encoding.Plain))
+	tw_i32(&out, &dl, 2, i32(enc))
 	append(&out, 0, 0)
 	append(&out, ..payload)
+	return out[:]
+}
+
+make_page_v2_raw :: proc(
+	rep_bytes, def_bytes, val_bytes: []u8,
+	num_values, num_nulls, num_rows: i32,
+	enc: parquet.Encoding,
+	is_compressed := false,
+	uncomp_size := -1,
+	alloc := context.allocator,
+) -> []u8 {
+	comp_sz := i32(len(rep_bytes) + len(def_bytes) + len(val_bytes))
+	uncomp_sz := i32(uncomp_size) if uncomp_size >= 0 else comp_sz
+	out := make([dynamic]u8, alloc)
+	last := i16(0)
+	tw_i32(&out, &last, 1, 3) // DATA_PAGE_V2
+	tw_i32(&out, &last, 2, uncomp_sz)
+	tw_i32(&out, &last, 3, comp_sz)
+	tw_fh(&out, &last, 8, 12)
+	dl := i16(0)
+	tw_i32(&out, &dl, 1, num_values)
+	tw_i32(&out, &dl, 2, num_nulls)
+	tw_i32(&out, &dl, 3, num_rows)
+	tw_i32(&out, &dl, 4, i32(enc))
+	tw_i32(&out, &dl, 5, i32(len(def_bytes)))
+	tw_i32(&out, &dl, 6, i32(len(rep_bytes)))
+	tw_bool(&out, &dl, 7, is_compressed)
+	append(&out, 0, 0)
+	append(&out, ..rep_bytes)
+	append(&out, ..def_bytes)
+	append(&out, ..val_bytes)
 	return out[:]
 }
 
@@ -178,34 +212,16 @@ append_bitpack_run_u32 :: proc(out: ^[dynamic]u8, vals: []u32, bw: u8) {
 	}
 }
 
-@(private = "file")
-format_int_buf :: proc(digits: ^[24]u8, v: int) -> []u8 {
-	neg := v < 0
-	x := u64(-i64(v)) if neg else u64(v)
-	k := len(digits)
-	for {
-		k -= 1
-		digits[k] = u8('0' + x % 10)
-		x /= 10
-		if x == 0 {
-			break
-		}
-	}
-	if neg {
-		k -= 1
-		digits[k] = '-'
-	}
-	return digits[k:]
-}
-
 append_int_bytes :: proc(buf: ^[dynamic]u8, v: int) {
-	digits: [24]u8
-	append(buf, ..format_int_buf(&digits, v))
+	digits: [24]u8 = ---
+	n := spell.put_i64(&digits[0], i64(v))
+	append(buf, ..digits[:n])
 }
 
 append_int_sb :: proc(sb: ^strings.Builder, v: int) {
-	digits: [24]u8
-	strings.write_bytes(sb, format_int_buf(&digits, v))
+	digits: [24]u8 = ---
+	n := spell.put_i64(&digits[0], i64(v))
+	strings.write_bytes(sb, digits[:n])
 }
 
 append_int :: proc {append_int_bytes, append_int_sb}

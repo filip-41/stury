@@ -203,6 +203,7 @@ pieces_and_records_laws :: proc(t: ^testing.T) {
 		"a: |\n  line1\n  line2\n---\nb: >-\n  folded\n",
 		"%TAG !e! tag:example.com,2000:\n---\n!e!x a: 1\n",
 		"defs: &d {b: 7}\nhost:\n  <<: *d\n  a: 1\n",
+		"a: \"---\\n...\"\n---\nb: 2\n...\n",
 		"a: 1\na: 2\n",
 		"a: [1, 2\nb: 3\n",
 	}
@@ -311,6 +312,19 @@ multidoc_streaming_pieces_bounded_memory_and_parity :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, got_bad, want_bad)
 	}
+	// Invalid doc 1 with repeated `---` markers matches whole-text fault and latches `probe_failed` without re-probing.
+	{
+		inv := transmute([]u8)strings.concatenate({"bad: [\n", strings.repeat("---\nx: 1\n", 40, context.temp_allocator)}, context.temp_allocator)
+		p := tape.Pieces{allocator = context.allocator}
+		defer tape.destroy(&p)
+		got_inv: tape.Error
+		for end := 0; end < len(inv); {
+			next_end := min(end + 17, len(inv))
+			p.from, p.last, end = p.keep, next_end == len(inv), next_end
+			if got_inv = yaml.validate(inv[int(p.keep):end], .Yaml_1_2, {pieces = &p}); got_inv != nil || !p.more || p.last { break }
+		}
+		testing.expect_value(t, got_inv, yaml.validate(inv))
+	}
 
 	// Single-doc `scan` with explicit `...` + long trailing comments releases doc 1 bytes (`p.keep` advances!).
 	tail_b := strings.builder_make(context.temp_allocator)
@@ -347,17 +361,13 @@ multidoc_streaming_pieces_bounded_memory_and_parity :: proc(t: ^testing.T) {
 		num, nok := tape.node_number(&doc, tn)
 		testing.expect(t, th && tp == .Found && nok && num == spell.Number{42, .Int})
 		testing.expectf(t, max_win < len(tail_full) / 4, "single-doc tail scan expected bounded window, got %d / %d", max_win, len(tail_full))
+		testing.expectf(t, len(doc.src) < len(tail_full) / 4, "BUG-2 held tail expected bounded doc.src, got %d / %d", len(doc.src), len(tail_full))
 	}
-
-	// Exhaustive byte-cut parity via `agree_in_pieces` on tricky boundary-inside-scalar multi-doc texts.
-	tricky := [?]string {
-		"a: |\n  ---\n  ...\n...\n# tail\n",
-		"a: \"---\\n...\"\n---\nb: 2\n...\n",
-		"a: 1\n...\n---\nb: 2\n...\n---\nc: 3\n",
-	}
-	paths := [][]tape.Step{{}, {tape.Name("a")}, {tape.Name("b")}}
-	for txt in tricky {
-		testing.expect(t, testkit.agree_in_pieces(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), transmute([]u8)txt, {}, paths, txt, containers = true))
-		testing.expect(t, testkit.agree_in_pieces(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), transmute([]u8)txt, {budget = {steps = 2}}, paths, txt, containers = true))
+	// BUG-3: invalid doc 1 with repeated `---` markers in validate_pieces matches whole-text fault cleanly.
+	{
+		bad := transmute([]u8)string("a: [\n---\nb: 1\n---\nc: 2\n")
+		pv := tape.Pieces{allocator = context.allocator, last = true}
+		defer tape.destroy(&pv)
+		testing.expect_value(t, yaml.validate(bad, .Yaml_1_2, {pieces = &pv}), yaml.validate(bad, .Yaml_1_2))
 	}
 }

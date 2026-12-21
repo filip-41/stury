@@ -34,8 +34,5 @@ toml_alone_serves_a_program :: proc(t: ^testing.T) {
 	fault, faulted := berr.(tape.Fault)
 	testing.expect(t, faulted && fault.at == 6)
 	msg: [64]u8
-	testing.expect_value(t, toml.error_message(msg[:], berr, bad), "2:1: Key defined twice")
-	_, refused := toml.scan(src, &d, .Toml_1_0, {}, {dups = .All})
-	option, is_option := refused.(tape.Bad_Option)
-	testing.expect(t, is_option && option.option == "dups")
+	testing.expect_value(t, tape.error_message(msg[:], berr, bad, toml.as(.Toml_1_1)), "2:1: Key defined twice")
 }

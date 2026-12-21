@@ -37,43 +37,39 @@ parse_expr :: proc(p: ^Parser) -> ^Expr {
 }
 
 @(private = "file")
-parse_or :: proc(p: ^Parser) -> ^Expr {
-	lhs := parse_and(p)
+parse_left_binop :: proc(p: ^Parser, next: proc(p: ^Parser) -> ^Expr, match: proc(p: ^Parser) -> (Binary_Op, bool)) -> ^Expr {
+	lhs := next(p)
 	added := 0
 	defer p.depth -= added
-	for p.err.kind == .None && p_is_kw(p, "OR") {
+	for p.err.kind == .None {
+		op, ok := match(p)
+		if !ok {
+			break
+		}
 		tok := p_advance(p)
 		if !p_enter(p) {
 			return nil
 		}
 		added += 1
-		rhs := parse_and(p)
+		rhs := next(p)
 		if p.err.kind != .None {
 			return nil
 		}
-		lhs = p_new_expr(p, {kind = .Binary, offset = int(tok.lo), binary_op = .Or, a = lhs, b = rhs})
+		lhs = p_new_expr(p, {kind = .Binary, offset = int(tok.lo), binary_op = op, a = lhs, b = rhs})
 	}
 	return lhs
 }
 
 @(private = "file")
+parse_or :: proc(p: ^Parser) -> ^Expr {
+	match :: proc(p: ^Parser) -> (Binary_Op, bool) { return .Or, p_is_kw(p, "OR") }
+	return parse_left_binop(p, parse_and, match)
+}
+
+@(private = "file")
 parse_and :: proc(p: ^Parser) -> ^Expr {
-	lhs := parse_not(p)
-	added := 0
-	defer p.depth -= added
-	for p.err.kind == .None && p_is_kw(p, "AND") {
-		tok := p_advance(p)
-		if !p_enter(p) {
-			return nil
-		}
-		added += 1
-		rhs := parse_not(p)
-		if p.err.kind != .None {
-			return nil
-		}
-		lhs = p_new_expr(p, {kind = .Binary, offset = int(tok.lo), binary_op = .And, a = lhs, b = rhs})
-	}
-	return lhs
+	match :: proc(p: ^Parser) -> (Binary_Op, bool) { return .And, p_is_kw(p, "AND") }
+	return parse_left_binop(p, parse_not, match)
 }
 
 @(private = "file")
@@ -261,64 +257,29 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 
 @(private)
 parse_concat :: proc(p: ^Parser) -> ^Expr {
-	lhs := parse_additive(p)
-	added := 0
-	defer p.depth -= added
-	for p.err.kind == .None && p.cur.kind == .Concat {
-		tok := p_advance(p)
-		if !p_enter(p) {
-			return nil
-		}
-		added += 1
-		rhs := parse_additive(p)
-		if p.err.kind != .None {
-			return nil
-		}
-		lhs = p_new_expr(p, {kind = .Binary, offset = int(tok.lo), binary_op = .Concat, a = lhs, b = rhs})
-	}
-	return lhs
+	match :: proc(p: ^Parser) -> (Binary_Op, bool) { return .Concat, p.cur.kind == .Concat }
+	return parse_left_binop(p, parse_additive, match)
 }
 
 @(private = "file")
 parse_additive :: proc(p: ^Parser) -> ^Expr {
-	lhs := parse_multiplicative(p)
-	added := 0
-	defer p.depth -= added
-	for p.err.kind == .None && (p.cur.kind == .Plus || p.cur.kind == .Minus) {
-		tok := p_advance(p)
-		if !p_enter(p) {
-			return nil
-		}
-		added += 1
-		op: Binary_Op = .Add if tok.kind == .Plus else .Sub
-		rhs := parse_multiplicative(p)
-		if p.err.kind != .None {
-			return nil
-		}
-		lhs = p_new_expr(p, {kind = .Binary, offset = int(tok.lo), binary_op = op, a = lhs, b = rhs})
+	match :: proc(p: ^Parser) -> (Binary_Op, bool) {
+		if p.cur.kind == .Plus { return .Add, true }
+		if p.cur.kind == .Minus { return .Sub, true }
+		return .Add, false
 	}
-	return lhs
+	return parse_left_binop(p, parse_multiplicative, match)
 }
 
 @(private = "file")
 parse_multiplicative :: proc(p: ^Parser) -> ^Expr {
-	lhs := parse_unary(p)
-	added := 0
-	defer p.depth -= added
-	for p.err.kind == .None && (p.cur.kind == .Star || p.cur.kind == .Slash || p.cur.kind == .Percent) {
-		tok := p_advance(p)
-		if !p_enter(p) {
-			return nil
-		}
-		added += 1
-		op: Binary_Op = .Mul if tok.kind == .Star else (.Div if tok.kind == .Slash else .Mod)
-		rhs := parse_unary(p)
-		if p.err.kind != .None {
-			return nil
-		}
-		lhs = p_new_expr(p, {kind = .Binary, offset = int(tok.lo), binary_op = op, a = lhs, b = rhs})
+	match :: proc(p: ^Parser) -> (Binary_Op, bool) {
+		if p.cur.kind == .Star { return .Mul, true }
+		if p.cur.kind == .Slash { return .Div, true }
+		if p.cur.kind == .Percent { return .Mod, true }
+		return .Mul, false
 	}
-	return lhs
+	return parse_left_binop(p, parse_unary, match)
 }
 
 @(private = "file")

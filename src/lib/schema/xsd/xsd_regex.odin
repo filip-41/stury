@@ -1,7 +1,6 @@
 package xsd
 
 import "base:runtime"
-import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/regex"
@@ -134,39 +133,24 @@ ac_emit :: proc(w: ^Regex_Writer, c: Ascii_Class) {
 }
 
 @(private = "file")
-is_xsd_single_char_esc :: proc "contextless" (c: u8) -> bool {
-	switch c {
-	case 'n', 'r', 't', '\\', '|', '.', '-', '^', '?', '*', '+', '{', '}', '(', ')', '[', ']': return true
-	}
-	return false
-}
-
-@(private = "file")
-xsd_single_esc_byte :: proc "contextless" (c: u8) -> u8 {
-	switch c {
-	case 'n': return '\n'
-	case 'r': return '\r'
-	case 't': return '\t'
-	}
-	return c
-}
-
-@(private = "file")
-parse_prop_escape :: proc "contextless" (pat: string, i: int) -> (cat: string, next_i: int, ok: bool) {
-	if i >= len(pat) || pat[i] != '{' { return "", i, false }
-	close := strings.index_byte(pat[i + 1:], '}')
-	if close <= 0 { return "", i, false }
-	cat = pat[i + 1 : i + 1 + close]
-	if !regex.is_unicode_category(cat) { return "", i, false }
-	return cat, i + 1 + close + 1, true
-}
-
-@(private = "file")
 Class_Status :: enum u8 {
 	Ok,
 	Non_Ascii,
 	Invalid,
 	Unsupported,
+}
+
+@(private = "file")
+read_ascii_byte :: proc "contextless" (pat: string, i: int) -> (ch: u8, next_i: int, st: Class_Status) {
+	if pat[i] == '\\' {
+		if i + 1 >= len(pat) { return 0, i, .Invalid }
+		if pat[i + 1] >= 0x80 { return 0, i, .Non_Ascii }
+		b, ok := regex.single_char_esc(pat[i + 1])
+		if !ok { return 0, i, .Invalid }
+		return b, i + 2, .Ok
+	}
+	if pat[i] >= 0x80 { return 0, i, .Non_Ascii }
+	return pat[i], i + 1, .Ok
 }
 
 // Single-pass recursive parser for ASCII XSD `[...]` character classes (with `^`, ranges, shorthands, and nested `-[sub]`).
@@ -207,34 +191,21 @@ parse_ascii_class_expr :: proc "contextless" (pat: string, start, depth: int) ->
 			if sc, sc_ok := ac_shorthand(nx); sc_ok {
 				is_short, short_cls = true, sc
 				i += 2
-			} else if is_xsd_single_char_esc(nx) {
-				atom_ch = xsd_single_esc_byte(nx)
-				i += 2
-			} else {
-				return {}, start, .Invalid
 			}
-		} else {
-			if c >= 0x80 { return {}, start, .Non_Ascii }
-			atom_ch = c
-			i += 1
+		}
+		if !is_short {
+			rst: Class_Status
+			atom_ch, i, rst = read_ascii_byte(pat, i)
+			if rst != .Ok { return {}, start, rst }
 		}
 		has_any = true
 
 		if i < n && pat[i] == '-' && i + 1 < n && pat[i + 1] != ']' && pat[i + 1] != '[' {
 			if is_short { return {}, start, .Invalid }
-			i += 1
-			hi_ch: u8 = 0
-			if pat[i] == '\\' {
-				if i + 1 >= n { return {}, start, .Invalid }
-				if pat[i + 1] >= 0x80 { return {}, start, .Non_Ascii }
-				if !is_xsd_single_char_esc(pat[i + 1]) { return {}, start, .Invalid }
-				hi_ch = xsd_single_esc_byte(pat[i + 1])
-				i += 2
-			} else {
-				if pat[i] >= 0x80 { return {}, start, .Non_Ascii }
-				hi_ch = pat[i]
-				i += 1
-			}
+			hi_ch: u8
+			rst: Class_Status
+			hi_ch, i, rst = read_ascii_byte(pat, i + 1)
+			if rst != .Ok { return {}, start, rst }
 			if hi_ch < atom_ch { return {}, start, .Invalid }
 			res.bits |= ac_range(atom_ch, hi_ch)
 		} else if is_short {
@@ -249,9 +220,11 @@ parse_ascii_class_expr :: proc "contextless" (pat: string, start, depth: int) ->
 @(private = "file")
 read_unicode_class_rune :: proc(pat: string, i: int, emit: bool, w: ^Regex_Writer) -> (r: rune, next_i: int, ok: bool) {
 	if pat[i] == '\\' {
-		if i + 1 >= len(pat) || !is_xsd_single_char_esc(pat[i + 1]) { return 0, i, false }
+		if i + 1 >= len(pat) { return 0, i, false }
+		b, bok := regex.single_char_esc(pat[i + 1])
+		if !bok { return 0, i, false }
 		if emit { rw_byte(w, '\\'); rw_byte(w, pat[i + 1]) }
-		return rune(xsd_single_esc_byte(pat[i + 1])), i + 2, true
+		return rune(b), i + 2, true
 	}
 	if pat[i] == '[' { return 0, i, false }
 	dr, sz := utf8.decode_rune_in_string(pat[i:])
@@ -304,7 +277,7 @@ translate_unicode_class :: proc(pat: string, start: int, w: ^Regex_Writer, depth
 			case 'W': if emit { rw_str(w, `\p{P}\p{Z}\p{C}`) }; is_short = true; i += 2
 			case 'S', 'w', 'I', 'C': has_unsupported, is_short = true, true; i += 2
 			case 'p', 'P':
-				cat, after, pok := parse_prop_escape(pat, i + 2)
+				cat, after, pok := regex.parse_prop_escape(pat, i + 2)
 				if !pok { return start, .Invalid }
 				if emit { rw_byte(w, '\\'); rw_byte(w, nx); rw_byte(w, '{'); rw_str(w, cat); rw_byte(w, '}') }
 				is_short, i = true, after
@@ -331,39 +304,25 @@ translate_unicode_class :: proc(pat: string, start: int, w: ^Regex_Writer, depth
 	return start, .Invalid
 }
 
+// Translates a single W3C XSD regular expression into an unanchored ECMA-262 fragment into `w`
+// and reports whether the pattern matches the empty string `""`.
 @(private = "file")
-parse_quantifier_brace :: proc(pat: string, start: int) -> (next_i: int, lo: u64, ok: bool) {
-	n := len(pat)
-	i := start + 1
-	d1 := i
-	for i < n && pat[i] >= '0' && pat[i] <= '9' { i += 1 }
-	if i == d1 || i >= n { return start, 0, false }
-	lo_v, lo_ok := strconv.parse_u64_of_base(pat[d1:i], 10)
-	if !lo_ok || lo_v > MAX_REGEX_REPEAT { return start, 0, false }
-	if pat[i] == '}' { return i + 1, lo_v, true }
-	if pat[i] != ',' { return start, 0, false }
-	i += 1
-	if i < n && pat[i] == '}' { return i + 1, lo_v, true }
-	d2 := i
-	for i < n && pat[i] >= '0' && pat[i] <= '9' { i += 1 }
-	if i == d2 || i >= n || pat[i] != '}' { return start, 0, false }
-	hi_v, hi_ok := strconv.parse_u64_of_base(pat[d2:i], 10)
-	if !hi_ok || hi_v < lo_v || hi_v > MAX_REGEX_REPEAT { return start, 0, false }
-	return i + 1, lo_v, true
-}
-
-// Translates a single W3C XSD regular expression into an unanchored ECMA-262 fragment into `w`.
-@(private = "file")
-translate_xsd_body :: proc(pat: string, w: ^Regex_Writer) -> Regex_Status {
+translate_xsd_body :: proc(pat: string, w: ^Regex_Writer) -> (st: Regex_Status, nullable: bool) {
+	frames: [MAX_REGEX_PAREN_DEPTH + 1]struct{alt, seq: bool}
+	frames[0].seq = true
 	paren_depth := 0
-	can_quantify := false
+	can_quantify, has_atom, atom_nullable := false, false, false
+	commit := #force_inline proc "contextless" (f: ^struct{alt, seq: bool}, has_atom, atom_nullable: ^bool) {
+		if has_atom^ { f.seq &&= atom_nullable^; has_atom^, atom_nullable^ = false, false }
+	}
 	i := 0
 	n := len(pat)
 	for i < n && !w.oom {
 		c := pat[i]
 		switch c {
 		case '\\':
-			if i + 1 >= n { return .Invalid }
+			commit(&frames[paren_depth], &has_atom, &atom_nullable)
+			if i + 1 >= n { return .Invalid, false }
 			nx := pat[i + 1]
 			switch nx {
 			case '-': rw_byte(w, '-') // `\-` outside `[...]` is illegal in ECMA-262 `u` mode
@@ -378,68 +337,81 @@ translate_xsd_body :: proc(pat: string, w: ^Regex_Writer) -> Regex_Status {
 			case 'w': rw_str(w, `[^\p{P}\p{Z}\p{C}]`)
 			case 'W': rw_str(w, `[\p{P}\p{Z}\p{C}]`)
 			case 'p', 'P':
-				cat, after, pok := parse_prop_escape(pat, i + 2)
-				if !pok { return .Invalid }
+				cat, after, pok := regex.parse_prop_escape(pat, i + 2)
+				if !pok { return .Invalid, false }
 				rw_byte(w, '\\'); rw_byte(w, nx); rw_byte(w, '{'); rw_str(w, cat); rw_byte(w, '}')
-				can_quantify = true
+				has_atom, can_quantify = true, true
 				i = after
 				continue
 			case:
-				if !is_xsd_single_char_esc(nx) { return .Invalid }
+				if _, ok := regex.single_char_esc(nx); !ok { return .Invalid, false }
 				rw_byte(w, '\\'); rw_byte(w, nx)
 			}
-			can_quantify = true
+			has_atom, can_quantify = true, true
 			i += 2
 
 		case '^', '$':
+			commit(&frames[paren_depth], &has_atom, &atom_nullable)
 			rw_byte(w, '\\'); rw_byte(w, c)
-			can_quantify = true
+			has_atom, can_quantify = true, true
 			i += 1
 
 		case '.':
+			commit(&frames[paren_depth], &has_atom, &atom_nullable)
 			// W3C XSD `.` matches any character except `\r` and `\n` (unlike ECMA-262 `.`, it matches `\u2028`/`\u2029`).
 			rw_str(w, `[^\r\n]`)
-			can_quantify = true
+			has_atom, can_quantify = true, true
 			i += 1
 
 		case '(':
+			commit(&frames[paren_depth], &has_atom, &atom_nullable)
 			paren_depth += 1
-			if paren_depth > MAX_REGEX_PAREN_DEPTH { return .Invalid }
+			if paren_depth > MAX_REGEX_PAREN_DEPTH { return .Invalid, false }
+			frames[paren_depth] = {seq = true}
 			// Non-capturing group: XSD regex has no backreferences and ECMA `MAX_CAPTURES` caps capturing groups at 32,767.
 			rw_str(w, "(?:")
 			can_quantify = false
 			i += 1
 
 		case ')':
-			if paren_depth == 0 { return .Invalid }
+			if paren_depth == 0 { return .Invalid, false }
+			commit(&frames[paren_depth], &has_atom, &atom_nullable)
+			grp := frames[paren_depth].alt || frames[paren_depth].seq
 			paren_depth -= 1
 			rw_byte(w, ')')
-			can_quantify = true
+			atom_nullable, has_atom, can_quantify = grp, true, true
 			i += 1
 
 		case '|':
+			f := &frames[paren_depth]
+			commit(f, &has_atom, &atom_nullable)
+			f.alt ||= f.seq
+			f.seq = true
 			rw_byte(w, '|')
 			can_quantify = false
 			i += 1
 
 		case '*', '+', '?':
-			if !can_quantify { return .Invalid }
+			if !can_quantify { return .Invalid, false }
+			if c != '+' { atom_nullable = true }
 			rw_byte(w, c)
 			can_quantify = false
 			i += 1
 
 		case '{':
-			if !can_quantify { return .Invalid }
-			after, _, qok := parse_quantifier_brace(pat, i)
-			if !qok { return .Invalid }
+			if !can_quantify { return .Invalid, false }
+			after, lo, qok := regex.parse_quantifier_brace(pat, i, MAX_REGEX_REPEAT)
+			if !qok { return .Invalid, false }
+			if lo == 0 { atom_nullable = true }
 			rw_str(w, pat[i:after])
 			can_quantify = false
 			i = after
 
 		case '}', ']':
-			return .Invalid
+			return .Invalid, false
 
 		case '[':
+			commit(&frames[paren_depth], &has_atom, &atom_nullable)
 			cls, after, cst := parse_ascii_class_expr(pat, i, 0)
 			#partial switch cst {
 			case .Ok:
@@ -447,123 +419,48 @@ translate_xsd_body :: proc(pat: string, w: ^Regex_Writer) -> Regex_Status {
 				i = after
 			case .Non_Ascii:
 				u_after, ust := translate_unicode_class(pat, i, w)
-				if w.oom { return .Oom }
-				if ust == .Unsupported { return .Unsupported }
-				if ust != .Ok { return .Invalid }
+				if w.oom { return .Oom, false }
+				if ust == .Unsupported { return .Unsupported, false }
+				if ust != .Ok { return .Invalid, false }
 				i = u_after
-			case .Invalid:     return .Invalid
+			case .Invalid:     return .Invalid, false
 			}
-			can_quantify = true
+			has_atom, can_quantify = true, true
 
 		case:
+			commit(&frames[paren_depth], &has_atom, &atom_nullable)
 			if c >= 0x80 {
 				dr, sz := utf8.decode_rune_in_string(pat[i:])
-				if sz == 0 || (dr == utf8.RUNE_ERROR && sz == 1) { return .Invalid }
+				if sz == 0 || (dr == utf8.RUNE_ERROR && sz == 1) { return .Invalid, false }
 				rw_str(w, pat[i : i + sz])
 				i += sz
 			} else {
 				rw_byte(w, c)
 				i += 1
 			}
-			can_quantify = true
+			has_atom, can_quantify = true, true
 		}
 	}
-	if w.oom { return .Oom }
-	return .Ok if paren_depth == 0 else .Invalid
-}
-
-@(private = "file")
-skip_xsd_class :: proc "contextless" (pat: string, start: int) -> int {
-	cd, j, n := 1, start + 1, len(pat)
-	for j < n && cd > 0 {
-		if pat[j] == '\\' { j += 2; continue }
-		if pat[j] == '-' && j + 1 < n && pat[j + 1] == '[' { cd += 1; j += 2; continue }
-		if pat[j] == ']' { cd -= 1 }
-		j += 1
-	}
-	return j
-}
-
-// Whether a valid W3C XSD regular expression matches the empty string `""`.
-@(private)
-xsd_pattern_matches_empty :: proc(pat: string, depth := 0) -> bool {
-	if depth > MAX_REGEX_PAREN_DEPTH { return false }
-	n := len(pat)
-	if n == 0 { return true }
-	branch_nullable := true
-	for i := 0; i < n; {
-		c := pat[i]
-		if c == '|' {
-			if branch_nullable { return true }
-			branch_nullable = true
-			i += 1
-			continue
-		}
-		atom_nullable := false
-		switch c {
-		case '(':
-			d, j := 1, i + 1
-			for j < n && d > 0 {
-				switch pat[j] {
-				case '\\': j += 2
-				case '[':  j = skip_xsd_class(pat, j)
-				case '(':  d += 1; j += 1
-				case ')':  d -= 1; j += 1
-				case:      j += 1
-				}
-			}
-			atom_nullable = xsd_pattern_matches_empty(pat[i + 1 : j - 1], depth + 1)
-			i = j
-		case '[':
-			i = skip_xsd_class(pat, i)
-		case '\\':
-			if i + 1 < n && (pat[i + 1] == 'p' || pat[i + 1] == 'P') {
-				if _, after, pok := parse_prop_escape(pat, i + 2); pok { i = after } else { i += 2 }
-			} else {
-				i += 2
-			}
-		case:
-			_, sz := utf8.decode_rune_in_string(pat[i:])
-			i += max(sz, 1)
-		}
-		if i < n {
-			switch pat[i] {
-			case '*', '?': atom_nullable = true; i += 1
-			case '+':      i += 1
-			case '{':
-				if after, lo, qok := parse_quantifier_brace(pat, i); qok {
-					if lo == 0 { atom_nullable = true }
-					i = after
-				}
-			}
-		}
-		if !atom_nullable { branch_nullable = false }
-	}
-	return branch_nullable
+	if w.oom { return .Oom, false }
+	if paren_depth != 0 { return .Invalid, false }
+	commit(&frames[0], &has_atom, &atom_nullable)
+	return .Ok, frames[0].alt || frames[0].seq
 }
 
 // Translates one or more XSD `<xs:pattern>` facets (OR'd within a single restriction step per W3C XSD)
-// into an anchored ECMA-262 regular expression.
+// into an anchored ECMA-262 regular expression (or unanchored fragment when `anchored == false`).
 @(private)
-compile_xsd_patterns :: proc(pats: []string, scratch: runtime.Allocator) -> (ecma: string, st: Regex_Status) {
-	if len(pats) == 0 { return "", .Ok }
+compile_xsd_patterns :: proc(pats: []string, scratch: runtime.Allocator, anchored := true) -> (ecma: string, st: Regex_Status, any_nullable: bool) {
+	if len(pats) == 0 { return "", .Ok, false }
 	w := Regex_Writer{sb = strings.builder_make(0, 64, scratch)}
-	rw_str(&w, "^(?:")
+	if anchored { rw_str(&w, "^(?:") }
 	for p, idx in pats {
 		if idx > 0 { rw_byte(&w, '|') }
-		bst := translate_xsd_body(p, &w)
-		if bst != .Ok { return "", bst }
+		bst, nul := translate_xsd_body(p, &w)
+		if bst != .Ok { return "", bst, false }
+		any_nullable ||= nul
 	}
-	rw_str(&w, ")$")
-	if w.oom { return "", .Oom }
-	return strings.to_string(w.sb), .Ok
-}
-
-// Translates a single XSD `<xs:pattern>` into an unanchored ECMA-262 fragment (for `xs:list` itemTypes).
-@(private)
-compile_xsd_fragment :: proc(pat: string, scratch: runtime.Allocator) -> (ecma: string, st: Regex_Status) {
-	w := Regex_Writer{sb = strings.builder_make(0, len(pat) + 8, scratch)}
-	bst := translate_xsd_body(pat, &w)
-	if bst != .Ok { return "", bst }
-	return strings.to_string(w.sb), .Ok
+	if anchored { rw_str(&w, ")$") }
+	if w.oom { return "", .Oom, false }
+	return strings.to_string(w.sb), .Ok, any_nullable
 }

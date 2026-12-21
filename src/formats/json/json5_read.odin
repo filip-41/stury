@@ -30,27 +30,33 @@ hex5_digits_start :: proc "contextless" (b: []u8) -> int #no_bounds_check {
 	return at
 }
 
+@(private = "file")
+hex5_room :: proc "contextless" (b: []u8) -> (at, digits, need: int) #no_bounds_check {
+	at = hex5_digits_start(b)
+	if at < 0 {
+		return -1, 0, 0
+	}
+	digits = len(b) - at
+	if digits <= MAX_HEX_DIGITS_U64 {
+		return at, digits, 24
+	}
+	if digits <= MAX_HEX_DIGITS {
+		return at, digits, digits * 5 / 4 + 4
+	}
+	return at, digits, 0
+}
+
 // Buffer bytes required by `number5_text` to respell JSON5 number `t` as RFC 8259 decimal, or 0 if unspellable.
 @(private)
 number5_room :: proc "contextless" (src: []u8, t: tape.Node) -> int #no_bounds_check {
 	#partial switch Number_Spelling(t.spelling & tape.NUMBER_KIND) {
 	case .Json:
-		return int(t.n)
+		return int(t.n) if u64(t.n) <= u64(max(int)) else 0
 	case .Decimal:
-		return int(t.n) + 2 if int(t.n) <= max(int) - 2 else 0
+		return int(t.n) + 2 if u64(t.n) <= u64(max(int) - 2) else 0
 	case .Hex:
-		b := src[t.lo:][:t.n]
-		at := hex5_digits_start(b)
-		if at < 0 {
-			return 0
-		}
-		digits := len(b) - at
-		if digits <= MAX_HEX_DIGITS_U64 {
-			return 24
-		}
-		if digits <= MAX_HEX_DIGITS {
-			return digits * 5 / 4 + 4
-		}
+		_, _, need := hex5_room(src[t.lo:][:t.n])
+		return need
 	}
 	return 0
 }
@@ -68,20 +74,14 @@ number5_text :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, bu
 		}
 		return string(buf[:respell_decimal5(buf, b)]), true
 	case .Hex:
-		at := hex5_digits_start(b)
-		if at < 0 {
+		at, digits, need := hex5_room(b)
+		if need == 0 || len(buf) < need {
 			return "", false
 		}
-		digits := len(b) - at
 		if digits <= MAX_HEX_DIGITS_U64 {
-			if len(buf) < 24 {
-				return "", false
-			}
 			return hex5_u64_text(buf, b, at), true
 		}
-		if digits <= MAX_HEX_DIGITS && len(buf) >= digits * 5 / 4 + 4 {
-			return string(buf[:decimal_of_hex5(buf, b, at)]), true
-		}
+		return string(buf[:decimal_of_hex5(buf, b, at)]), true
 	}
 	return "", false
 }
@@ -127,9 +127,9 @@ hex5_u64_text :: proc "contextless" (dst, b: []u8, at: int) -> string #no_bounds
 }
 
 // Converts hex integer `b[at:]` (<= `MAX_HEX_DIGITS`) to decimal limbs in `dst` (`len(dst) >= (len(b) - at) * 5 / 4 + 4`).
-@(private = "file")
-decimal_of_hex5 :: proc "contextless" (dst, b: []u8, at: int) -> int #no_bounds_check {
-	limbs: [MAX_HEX_DIGITS / 7 + 2]u32 = ---
+@(private = "file", cold)
+decimal_of_hex5 :: #force_no_inline proc "contextless" (dst, b: []u8, at: int) -> int #no_bounds_check {
+	limbs: [(MAX_HEX_DIGITS * 1205 + 8999) / 9000]u32 = ---
 	d := spell.Dec_Limbs{limbs = limbs[:]}
 	for i := at; i < len(b); i += 1 {
 		_ = spell.dec_limbs_mul_add(&d, 16, u64(spell.HEX_NIBBLE[b[i]]))
@@ -167,7 +167,7 @@ number_hex :: proc "contextless" (digits: []u8, neg: bool) -> spell.Number #no_b
 	}
 	mant: u64
 	n := 0
-	for ; i < len(digits) && n < 16; i += 1 {
+	for ; i < len(digits) && n < MAX_HEX_DIGITS_U64; i += 1 {
 		mant = mant << 4 | u64(spell.HEX_NIBBLE[digits[i]])
 		n += 1
 	}
@@ -244,7 +244,7 @@ decode5_escape :: proc "contextless" (base: [^]u8, p, end: u64, out: [^]u8, w: i
 		return w, p + 2
 	case e == '\r':
 		return w, p + 3 if p + 2 < end && base[p + 2] == '\n' else p + 2
-	case e == 0xE2 && p + 3 < end && base[p + 2] == 0x80 && base[p + 3] | 1 == 0xA9:
+	case e == 0xE2 && line_sep5(base[p + 1:], base[end:]):
 		return w, p + 4
 	}
 	// The escaped character itself. A character past ASCII is read from its lead on, as a lax read judges it whole.

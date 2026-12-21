@@ -10,9 +10,9 @@ import "stury:lib/schema/rules"
 
 // Strings that `Checker.arr_uniq_strs` holds before a `uniqueItems` array spills into a table, and the open-addressed
 // slots over them.
-@(private = "file")
+@(private)
 INLINE_UNIQUE_STRINGS :: 32
-@(private = "file")
+@(private)
 INLINE_UNIQUE_SLOTS :: 2 * INLINE_UNIQUE_STRINGS
 
 #assert(len(Checker{}.arr_uniq_strs) == INLINE_UNIQUE_STRINGS && len(Checker{}.arr_uniq_slots) == INLINE_UNIQUE_SLOTS)
@@ -329,24 +329,33 @@ uniq_bucket_check :: proc(h: ^Checker, st: ^Arr_Open_State, val: rules.Value) ->
 	return hv, false, true
 }
 
+@(private)
+inline_uniq_insert :: #force_inline proc "contextless" (slots: []u8, strs: []string, n: ^u8, s: string) -> (idx: u8, added: bool) #no_bounds_check {
+	hv := member_hash(s) & (INLINE_UNIQUE_SLOTS - 1)
+	for {
+		slot := slots[hv]
+		if slot == 0 {
+			idx = n^
+			slots[hv] = idx + 1
+			strs[idx] = s
+			n^ += 1
+			return idx, true
+		}
+		if strs[slot - 1] == s { return 0, false }
+		hv = (hv + 1) & (INLINE_UNIQUE_SLOTS - 1)
+	}
+}
+
 @(private = "file")
 check_arr_unique_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> bool #no_bounds_check {
 	if fo.using_inline_uniq && (t.kind == .String && (t.spelling & tape.SPELLING_DECODE == 0)) && int(h.arr_uniq_n & ~ARR_UNIQ_IN_USE) < INLINE_UNIQUE_STRINGS {
 		s := string(h.src[t.lo:][:t.n])
-		hv := member_hash(s) & (INLINE_UNIQUE_SLOTS - 1)
-		for {
-			slot := h.arr_uniq_slots[hv]
-			if slot == 0 {
-				idx := h.arr_uniq_n & ~ARR_UNIQ_IN_USE
-				h.arr_uniq_slots[hv] = idx + 1
-				h.arr_uniq_spells[idx] = t.spelling
-				h.arr_uniq_strs[idx] = s
-				h.arr_uniq_n += 1
-				return true
-			}
-			if h.arr_uniq_strs[slot - 1] == s { return false }
-			hv = (hv + 1) & (INLINE_UNIQUE_SLOTS - 1)
-		}
+		count := h.arr_uniq_n & ~ARR_UNIQ_IN_USE
+		idx, added := inline_uniq_insert(h.arr_uniq_slots[:], h.arr_uniq_strs[:], &count, s)
+		if !added { return false }
+		h.arr_uniq_spells[idx] = t.spelling
+		h.arr_uniq_n += 1
+		return true
 	}
 	st := spill_inline_unique(h, fo)
 	if st == nil { return false }

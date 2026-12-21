@@ -112,19 +112,35 @@ zone_at :: proc(zones: Zones, secs: i64) -> (Zone, bool) {
 	return zones.at(zones.data, secs)
 }
 
-// The instant of wall-clock time `c` in the zone of `zones`, with the zone in force then, as mktime finds it: the
-// offset at the wall time read as UTC, unless the zone changes between the two.
+// The instant of wall-clock time `c` in the zone of `zones`, with the zone in force then, as mktime finds it:
+// probes ±12h around `t0`, validates each candidate offset, picks the later instant on a fold, and advances on a gap.
 @(private)
 local_instant :: proc(zones: Zones, c: Civil) -> (t: i64, z: Zone, ok: bool) {
 	wall := c
 	t0 := civil_normalize(&wall) or_return
-	z = zone_at(zones, t0) or_return
-	t = t0 - z.offset
-	if again, found := zone_at(zones, t); found && again.offset != z.offset {
-		z = again
-		t = t0 - z.offset
+	z_pre := zone_at(zones, t0 - 12 * 3600) or_return
+	z_post := zone_at(zones, t0 + 12 * 3600) or_return
+	t_pre, t_post := t0 - z_pre.offset, t0 - z_post.offset
+	v_pre, ok_pre := zone_at(zones, t_pre)
+	v_post, ok_post := zone_at(zones, t_post)
+	pre_ok := ok_pre && v_pre.offset == z_pre.offset
+	post_ok := ok_post && v_post.offset == z_post.offset
+	switch {
+	case pre_ok && post_ok:
+		if t_post >= t_pre {
+			return t_post, v_post, true
+		}
+		return t_pre, v_pre, true
+	case pre_ok:
+		return t_pre, v_pre, true
+	case post_ok:
+		return t_post, v_post, true
 	}
-	return t, z, true
+	if ok_pre {
+		return t_pre, v_pre, true
+	}
+	z = zone_at(zones, t0) or_return
+	return t0 - z.offset, z, true
 }
 
 // Broken-down time as its array value: the second carries `frac`, the fraction of the input.

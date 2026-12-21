@@ -166,4 +166,14 @@ toml_model_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 		model.error_destroy(err)
 	}, &lctx)
 	testing.expect_value(t, sw.bad, 0)
+
+	// G018-F01: `budget.nodes = 2` counts root + value (not key+value separately) on `"a = 1\n"`.
+	Tiny :: struct { a: i64 }
+	treg: model.Registry
+	defer model.destroy(&treg)
+	tm, _ := model.compile(&treg, Tiny)
+	defer model.destroy(&tm)
+	tout: Tiny
+	defer model.free_value(&tout, type_info_of(Tiny), context.allocator)
+	testing.expect_value(t, toml.load(&tm, transmute([]u8)string("a = 1\n"), &tout, .Toml_1_1, nil, {budget = {nodes = 2}}), nil)
 }

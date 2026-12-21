@@ -13,26 +13,7 @@ rle_decode :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8) -> bool 
 	return ok
 }
 
-@(private, require_results)
-rle_read_hdr :: #force_inline proc "contextless" (src_p: [^]u8, src_len: int, pos: ^int) -> (hdr: u64, ok: bool) #no_bounds_check {
-	shift := uint(0)
-	p := pos^
-	for {
-		if p >= src_len || shift >= 64 || (shift == 63 && src_p[p] > 1) {
-			return 0, false
-		}
-		b := src_p[p]
-		p += 1
-		hdr |= u64(b & 0x7F) << shift
-		if b & 0x80 == 0 {
-			pos^ = p
-			return hdr, true
-		}
-		shift += 7
-	}
-}
-
-@(private, require_results)
+@(private = "file", require_results)
 rle_read_val :: #force_inline proc "contextless" (src_p: [^]u8, src_len: int, pos: ^int, byte_width: int) -> (val: u32, ok: bool) #no_bounds_check {
 	p := pos^
 	if byte_width > src_len - p {
@@ -43,6 +24,75 @@ rle_read_val :: #force_inline proc "contextless" (src_p: [^]u8, src_len: int, po
 	}
 	pos^ = p + byte_width
 	return val, true
+}
+
+@(private = "file", require_results)
+bit_unpack_next :: #force_inline proc "contextless" (
+	src_p: [^]u8,
+	bp: ^int,
+	bp_end: int,
+	bit_buf: ^u64,
+	bits_in: ^uint,
+	bw: uint,
+	mask: u64,
+) -> (val: u64, ok: bool) #no_bounds_check {
+	for bits_in^ < bw {
+		if bp^ >= bp_end { return 0, false }
+		bit_buf^ |= u64(src_p[bp^]) << bits_in^
+		bp^ += 1
+		bits_in^ += 8
+	}
+	val = bit_buf^ & mask
+	bit_buf^ >>= bw
+	bits_in^ -= bw
+	return val, true
+}
+
+@(private = "file")
+bit_pack_put :: #force_inline proc "contextless" (
+	dst: [^]u8,
+	w: ^int,
+	bit_buf: ^u64,
+	bits_in: ^uint,
+	val: u64,
+	bw: uint,
+) #no_bounds_check {
+	bit_buf^ |= val << bits_in^
+	bits_in^ += bw
+	for bits_in^ >= 8 {
+		dst[w^] = u8(bit_buf^ & 0xFF)
+		w^ += 1
+		bit_buf^ >>= 8
+		bits_in^ -= 8
+	}
+}
+
+@(private = "file", require_results)
+rle_next_run :: #force_inline proc "contextless" (
+	src: []u8,
+	pos: ^int,
+	rem: int,
+	bw: uint,
+	mask: u64,
+	byte_width: int,
+) -> (is_rle: bool, take: int, val: u32, bp_start: int, bp_end: int, ok: bool) #no_bounds_check {
+	hdr := kernel.read_uvarint(src, pos) or_return
+	if hdr & 1 == 0 {
+		run_u64 := hdr >> 1
+		if run_u64 == 0 { return }
+		v := rle_read_val(raw_data(src), len(src), pos, byte_width) or_return
+		if u64(v) > mask { return }
+		return true, int(min(run_u64, u64(rem))), v, 0, 0, true
+	}
+	groups_u64 := hdr >> 1
+	if groups_u64 == 0 || groups_u64 > max(u64) / 8 || groups_u64 > u64(len(src) - pos^) / u64(bw) {
+		return
+	}
+	need_bytes := int(groups_u64 * u64(bw))
+	bp_start = pos^
+	bp_end = bp_start + need_bytes
+	pos^ = bp_end
+	return false, int(min(groups_u64 * 8, u64(rem))), 0, bp_start, bp_end, true
 }
 
 @(private, require_results)
@@ -64,56 +114,25 @@ rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8)
 	mask := u64(0xFFFF_FFFF) if bw == 32 else (u64(1) << bw) - 1
 	byte_width := int((bw + 7) >> 3)
 	src_p := raw_data(src)
-	src_len := len(src)
 
 	pos := 0
 	out := 0
 	for out < count {
-		hdr := rle_read_hdr(src_p, src_len, &pos) or_return
-		if hdr & 1 == 0 {
-			// RLE run: `hdr >> 1` repetitions of `byte_width` little-endian bytes.
-			run_u64 := hdr >> 1
-			if run_u64 == 0 {
-				return 0, false
-			}
-			val := rle_read_val(src_p, src_len, &pos, byte_width) or_return
-			take := int(min(run_u64, u64(count - out)))
+		is_rle, take, val, bp, bp_end, rok := rle_next_run(src, &pos, count - out, bw, mask, byte_width)
+		if !rok { return 0, false }
+		if is_rle {
 			for i in 0 ..< take {
 				dst[out + i] = val
 			}
-			out += take
 		} else {
-			// Bit-packed run: `(hdr >> 1) * 8` values packed LSB-first.
-			groups_u64 := hdr >> 1
-			if groups_u64 == 0 || groups_u64 > max(u64) / 8 {
-				return 0, false
-			}
-			if groups_u64 > u64(src_len - pos) / u64(bw) {
-				return 0, false
-			}
-			need_bytes := int(groups_u64 * u64(bw))
-			total_vals_u64 := groups_u64 * 8
-			take := int(min(total_vals_u64, u64(count - out)))
 			bit_buf := u64(0)
 			bits_in := uint(0)
-			bp := pos
-			bp_end := pos + need_bytes
 			for i in 0 ..< take {
-				for bits_in < bw {
-					if bp >= bp_end {
-						return 0, false
-					}
-					bit_buf |= u64(src_p[bp]) << bits_in
-					bp += 1
-					bits_in += 8
-				}
-				dst[out + i] = u32(bit_buf & mask)
-				bit_buf >>= bw
-				bits_in -= bw
+				v := bit_unpack_next(src_p, &bp, bp_end, &bit_buf, &bits_in, bw, mask) or_return
+				dst[out + i] = u32(v)
 			}
-			out += take
-			pos += need_bytes
 		}
+		out += take
 	}
 	return pos, true
 }
@@ -131,25 +150,23 @@ rle_filter_dict_stream :: proc "contextless" (
 	out_pass: []bool,
 	and_pass: bool,
 	out_ids: []u32,
-) -> (bad_rle: bool, bad_dict: bool) #no_bounds_check {
+) -> (consumed: int, bad_rle: bool, bad_dict: bool) #no_bounds_check {
 	if count == 0 {
-		return false, false
+		return 0, false, false
 	}
 	d_len := u32(len(dict_pass))
 	if d_len == 0 {
-		return false, true
+		return 0, false, true
 	}
 	if bit_width == 0 {
 		p := dict_pass[0]
-		if out_pass != nil {
-			if !and_pass {
-				for i in 0 ..< count {
-					out_pass[i] = p
-				}
-			} else if !p {
-				for i in 0 ..< count {
-					out_pass[i] = false
-				}
+		if !and_pass {
+			for i in 0 ..< count {
+				out_pass[i] = p
+			}
+		} else if !p {
+			for i in 0 ..< count {
+				out_pass[i] = false
 			}
 		}
 		if out_ids != nil {
@@ -157,116 +174,71 @@ rle_filter_dict_stream :: proc "contextless" (
 				out_ids[i] = 0
 			}
 		}
-		return false, false
+		return 0, false, false
 	}
 	if bit_width > 32 {
-		return true, false
+		return 0, true, false
 	}
 	bw := uint(bit_width)
 	mask := u64(0xFFFF_FFFF) if bw == 32 else (u64(1) << bw) - 1
 	byte_width := int((bw + 7) >> 3)
 	write_ids := out_ids != nil
-	write_pass := out_pass != nil
 
 	pos := 0
 	out := 0
 	src_p := raw_data(src)
-	src_len := len(src)
 	for out < count {
-		hdr, hok := rle_read_hdr(src_p, src_len, &pos)
-		if !hok {
-			return true, false
-		}
-		if hdr & 1 == 0 {
-			// RLE run: validate and check predicate ONCE before expanding `take` rows.
-			run_u64 := hdr >> 1
-			if run_u64 == 0 {
-				return true, false
-			}
-			val, vok := rle_read_val(src_p, src_len, &pos, byte_width)
-			if !vok {
-				return true, false
-			}
-			if u32(val) >= d_len {
-				return false, true
-			}
-			take := int(min(run_u64, u64(count - out)))
-			if write_pass {
-				p := dict_pass[val]
-				if !and_pass {
-					for i in 0 ..< take {
-						out_pass[out + i] = p
-					}
-				} else if !p {
-					for i in 0 ..< take {
-						out_pass[out + i] = false
-					}
-				}
+		is_rle, take, val, bp, bp_end, rok := rle_next_run(src, &pos, count - out, bw, mask, byte_width)
+		if !rok { return 0, true, false }
+		if is_rle {
+			if u32(val) >= d_len { return 0, false, true }
+			p := dict_pass[val]
+			if !and_pass {
+				for i in 0 ..< take { out_pass[out + i] = p }
+			} else if !p {
+				for i in 0 ..< take { out_pass[out + i] = false }
 			}
 			if write_ids {
-				for i in 0 ..< take {
-					out_ids[out + i] = val
-				}
+				for i in 0 ..< take { out_ids[out + i] = val }
 			}
-			out += take
 		} else {
-			groups_u64 := hdr >> 1
-			if groups_u64 == 0 || groups_u64 > max(u64) / 8 || groups_u64 > u64(src_len - pos) / u64(bw) {
-				return true, false
-			}
-			need_bytes := int(groups_u64 * u64(bw))
-			take := int(min(groups_u64 * 8, u64(count - out)))
 			bit_buf := u64(0)
 			bits_in := uint(0)
-			bp := pos
-			bp_end := pos + need_bytes
 			for i in 0 ..< take {
-				for bits_in < bw {
-					if bp >= bp_end {
-						return true, false
-					}
-					bit_buf |= u64(src_p[bp]) << bits_in
-					bp += 1
-					bits_in += 8
+				v, vok := bit_unpack_next(src_p, &bp, bp_end, &bit_buf, &bits_in, bw, mask)
+				if !vok { return 0, true, false }
+				id := u32(v)
+				if id >= d_len { return 0, false, true }
+				if !and_pass {
+					out_pass[out + i] = dict_pass[id]
+				} else if !dict_pass[id] {
+					out_pass[out + i] = false
 				}
-				id := u32(bit_buf & mask)
-				bit_buf >>= bw
-				bits_in -= bw
-				if id >= d_len {
-					return false, true
-				}
-				if write_pass {
-					if !and_pass {
-						out_pass[out + i] = dict_pass[id]
-					} else if !dict_pass[id] {
-						out_pass[out + i] = false
-					}
-				}
-				if write_ids {
-					out_ids[out + i] = id
-				}
+				if write_ids { out_ids[out + i] = id }
 			}
-			out += take
-			pos += need_bytes
 		}
+		out += take
 	}
-	return false, false
+	return pos, false, false
 }
 
 // Decodes Parquet's deprecated `BIT_PACKED` (MSB-first) encoding for definition/repetition levels.
 @(private, require_results)
 bit_packed_decode :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8) -> (consumed: int, ok: bool) #no_bounds_check {
 	count := len(dst)
+	if bit_width > 32 {
+		return 0, false
+	}
 	if count == 0 || bit_width == 0 {
 		for i in 0 ..< count {
 			dst[i] = 0
 		}
 		return 0, true
 	}
-	if bit_width > 32 {
+	bw := u64(bit_width)
+	if u64(count) > (max(u64) - 7) / bw {
 		return 0, false
 	}
-	bw := u64(bit_width)
 	total_bits := u64(count) * bw
 	need_bytes_u64 := (total_bits + 7) >> 3
 	if need_bytes_u64 > u64(len(src)) {
@@ -287,6 +259,24 @@ bit_packed_decode :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8) -
 	return need_bytes, true
 }
 
+// Reserves space for `extra` more bytes with geometric growth (clamped to `max_cap` when non-zero).
+@(private, require_results)
+ensure_reserve :: proc(out: ^[dynamic]u8, extra: int, max_cap: u64 = 0) -> runtime.Allocator_Error {
+	base := len(out^)
+	if extra > max(int) - base {
+		return .Out_Of_Memory
+	}
+	want := base + extra
+	if want > cap(out^) {
+		grow := max(want, cap(out^) * 2) if cap(out^) <= max(int) / 2 else want
+		if max_cap > 0 && u64(grow) > max_cap {
+			grow = want
+		}
+		non_zero_reserve(out, grow) or_return
+	}
+	return nil
+}
+
 // Encodes `vals` with `bit_width` bits (`0..=32`) using Parquet's RLE/Bit-Packed hybrid format into `out`.
 // Precondition: every `vals[i] < (1 << bit_width)` (no masking is applied during packing).
 @(private, require_results)
@@ -304,14 +294,10 @@ rle_encode :: proc(out: ^[dynamic]u8, vals: []u32, bit_width: u8) -> runtime.All
 	// Per 8-value group: bit-packed emits at most `1 + bw` bytes (`groups <= 63` => 1-byte header), RLE at most 14 bytes.
 	groups_max := int((u64(n) + 7) >> 3)
 	max_per_group := max(1 + int(bw), 14)
-	if groups_max > (max(int) - 16 - len(out^)) / max_per_group {
+	if groups_max > (max(int) - 16) / max_per_group {
 		return .Out_Of_Memory
 	}
-	worst := len(out^) + groups_max * max_per_group + 16
-	if worst > cap(out^) {
-		grow := max(worst, cap(out^) * 2) if cap(out^) <= max(int) / 2 else worst
-		non_zero_reserve(out, grow) or_return
-	}
+	ensure_reserve(out, groups_max * max_per_group + 16) or_return
 
 	dst := raw_data(out^)
 	w := len(out^)
@@ -325,19 +311,7 @@ rle_encode :: proc(out: ^[dynamic]u8, vals: []u32, bit_width: u8) -> runtime.All
 			run += 1
 		}
 		if run >= 8 {
-			u := u64(run) << 1
-			for {
-				b := u8(u & 0x7F)
-				u >>= 7
-				if u != 0 {
-					dst[w] = b | 0x80
-					w += 1
-				} else {
-					dst[w] = b
-					w += 1
-					break
-				}
-			}
+			w += kernel.write_uvarint_raw(dst[w:], u64(run) << 1)
 			for k in 0 ..< byte_width {
 				dst[w] = u8((v0 >> uint(8 * k)) & 0xFF)
 				w += 1
@@ -371,46 +345,21 @@ rle_encode :: proc(out: ^[dynamic]u8, vals: []u32, bit_width: u8) -> runtime.All
 		total_slots := groups * 8
 		full_slots := min(total_slots, n - start)
 		for k in 0 ..< full_slots {
-			bit_buf |= u64(vp[start + k]) << bits_in
-			bits_in += bw
-			for bits_in >= 8 {
-				dst[w] = u8(bit_buf & 0xFF)
-				w += 1
-				bit_buf >>= 8
-				bits_in -= 8
-			}
+			bit_pack_put(dst, &w, &bit_buf, &bits_in, u64(vp[start + k]), bw)
 		}
 		for k := full_slots; k < total_slots; k += 1 {
-			bits_in += bw
-			for bits_in >= 8 {
-				dst[w] = u8(bit_buf & 0xFF)
-				w += 1
-				bit_buf >>= 8
-				bits_in -= 8
-			}
-		}
-		if bits_in > 0 {
-			dst[w] = u8(bit_buf & 0xFF)
-			w += 1
+			bit_pack_put(dst, &w, &bit_buf, &bits_in, 0, bw)
 		}
 	}
 	non_zero_resize(out, w) or_return
 	return nil
 }
 
-@(private, require_results)
-bit_width_for :: proc "contextless" (max_val: u32) -> u8 {
-	if max_val == 0 {
-		return 0
-	}
-	return u8(32 - intrinsics.count_leading_zeros(max_val))
-}
-
 // Bit width for `RLE_DICTIONARY` indices. A single-entry dictionary still needs one bit: readers
 // (DuckDB, Arrow) reject a zero-width index stream, which carries no RLE/bit-packed payload.
 @(private, require_results)
 dict_index_bit_width :: proc "contextless" (ndict: int) -> u8 {
-	return max(bit_width_for(u32(max(ndict - 1, 0))), u8(1))
+	return max(bit_width_for_u64(u64(max(ndict - 1, 0))), u8(1))
 }
 
 @(private, require_results)
@@ -421,7 +370,7 @@ bit_width_for_u64 :: proc "contextless" (max_val: u64) -> u8 {
 	return u8(64 - intrinsics.count_leading_zeros(max_val))
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 write_uleb128 :: proc(out: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error {
 	tmp: [10]u8 = ---
 	n := kernel.write_uvarint_raw(&tmp[0], v)
@@ -429,7 +378,7 @@ write_uleb128 :: proc(out: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error {
 	return err
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 write_zigzag_i64 :: proc(out: ^[dynamic]u8, v: i64) -> runtime.Allocator_Error {
 	u := (u64(v) << 1) ~ u64(v >> 63)
 	return write_uleb128(out, u)
@@ -522,13 +471,7 @@ delta_binary_packed_encode :: proc(
 			}
 			mb_bytes := (VALS_PER_MB >> 3) * int(bw) // 4 * bw
 			base := len(out^)
-			if mb_bytes > max(int) - base {
-				return .Out_Of_Memory
-			}
-			if base + mb_bytes > cap(out^) {
-				grow := max(base + mb_bytes, cap(out^) * 2) if cap(out^) <= max(int) / 2 else base + mb_bytes
-				non_zero_reserve(out, grow) or_return
-			}
+			ensure_reserve(out, mb_bytes) or_return
 			non_zero_resize(out, base + mb_bytes) or_return
 			dst := raw_data(out^)[base:]
 			w := 0
@@ -538,14 +481,7 @@ delta_binary_packed_encode :: proc(
 				bit_buf := u64(0)
 				bits_in := uint(0)
 				for k in 0 ..< VALS_PER_MB {
-					bit_buf |= rels[lo + k] << bits_in
-					bits_in += bw
-					for bits_in >= 8 {
-						dst[w] = u8(bit_buf & 0xFF)
-						w += 1
-						bit_buf >>= 8
-						bits_in -= 8
-					}
+					bit_pack_put(dst, &w, &bit_buf, &bits_in, rels[lo + k], bw)
 				}
 			} else {
 				// 57..64 bits: emit in two chunks (low 32 bits, then remaining high bits) to avoid >=64-bit shift.
@@ -554,22 +490,8 @@ delta_binary_packed_encode :: proc(
 				hi_bw := bw - 32
 				for k in 0 ..< VALS_PER_MB {
 					v := rels[lo + k]
-					bit_buf |= (v & 0xFFFF_FFFF) << bits_in
-					bits_in += 32
-					for bits_in >= 8 {
-						dst[w] = u8(bit_buf & 0xFF)
-						w += 1
-						bit_buf >>= 8
-						bits_in -= 8
-					}
-					bit_buf |= (v >> 32) << bits_in
-					bits_in += hi_bw
-					for bits_in >= 8 {
-						dst[w] = u8(bit_buf & 0xFF)
-						w += 1
-						bit_buf >>= 8
-						bits_in -= 8
-					}
+					bit_pack_put(dst, &w, &bit_buf, &bits_in, v & 0xFFFF_FFFF, 32)
+					bit_pack_put(dst, &w, &bit_buf, &bits_in, v >> 32, hi_bw)
 				}
 			}
 		}
@@ -579,13 +501,8 @@ delta_binary_packed_encode :: proc(
 }
 
 @(private = "file", require_results)
-read_uleb128 :: #force_inline proc "contextless" (src: []u8, pos: ^int) -> (v: u64, ok: bool) {
-	return kernel.read_uvarint(src, pos)
-}
-
-@(private = "file", require_results)
 read_zigzag_i64 :: proc "contextless" (src: []u8, pos: ^int) -> (v: i64, ok: bool) {
-	u := read_uleb128(src, pos) or_return
+	u := kernel.read_uvarint(src, pos) or_return
 	return zigzag_decode_64(u), true
 }
 
@@ -599,9 +516,9 @@ delta_binary_packed_decode :: proc "contextless" (
 	is_32: bool,
 ) -> (consumed: int, ok: bool) #no_bounds_check {
 	pos := 0
-	block_size := read_uleb128(src, &pos) or_return
-	miniblocks_per_block := read_uleb128(src, &pos) or_return
-	total_count := read_uleb128(src, &pos) or_return
+	block_size := kernel.read_uvarint(src, &pos) or_return
+	miniblocks_per_block := kernel.read_uvarint(src, &pos) or_return
+	total_count := kernel.read_uvarint(src, &pos) or_return
 	first_val := read_zigzag_i64(src, &pos) or_return
 
 	if block_size == 0 || (block_size & 127) != 0 || miniblocks_per_block == 0 || miniblocks_per_block > block_size {
@@ -622,12 +539,18 @@ delta_binary_packed_decode :: proc "contextless" (
 	}
 
 	max_bw := u8(32) if is_32 else u8(64)
-	cur := i64(i32(first_val)) if is_32 else first_val
+	if is_32 && (first_val < i64(min(i32)) || first_val > i64(max(i32))) {
+		return 0, false
+	}
+	cur := first_val
 	dst[0] = cur
 	out := 1
 
 	for out < len(dst) {
 		min_delta := read_zigzag_i64(src, &pos) or_return
+		if is_32 && (min_delta < i64(min(i32)) || min_delta > i64(max(i32))) {
+			return 0, false
+		}
 		if miniblocks_per_block > u64(len(src) - pos) {
 			return 0, false
 		}
@@ -667,15 +590,7 @@ delta_binary_packed_decode :: proc "contextless" (
 				for _ in 0 ..< take {
 					delta: u64
 					if bw_u <= 56 {
-						for bits_in < bw_u {
-							if bp >= bp_end { return 0, false }
-							bit_buf |= u64(src[bp]) << bits_in
-							bp += 1
-							bits_in += 8
-						}
-						delta = bit_buf & mask
-						bit_buf >>= bw_u
-						bits_in -= bw_u
+						delta = bit_unpack_next(raw_data(src), &bp, bp_end, &bit_buf, &bits_in, bw_u, mask) or_return
 					} else {
 						// 57..64 bits: read in two pieces to avoid >64-bit shift.
 						rem := bw_u

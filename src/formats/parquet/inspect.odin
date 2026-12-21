@@ -26,7 +26,7 @@ Column_Info :: struct {
 	total_compressed_bytes:   i64,
 	total_uncompressed_bytes: i64,
 	encodings:                []Encoding,
-	codec:                    Compression_Codec,
+	codec:                    Compression_Codec, // first row group's codec when row groups use mixed codecs
 	has_min:                  bool,
 	min_value:                string,
 	has_max:                  bool,
@@ -108,11 +108,6 @@ Inspect_Ctx :: struct {
 }
 
 @(private = "file", require_results)
-bump_inspect_steps :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx, n: u64 = 1) -> tape.Error {
-	return tape.step_charge(&ctx.steps, ctx.budget.steps, n)
-}
-
-@(private = "file", require_results)
 charge_inspect_mem :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx, add: u64) -> tape.Error {
 	return tape.charge_meta_mem(&ctx.mem_used, add, ctx.budget, 0)
 }
@@ -163,6 +158,9 @@ inspect :: proc(
 	if e := tape.options_refused(f, opts); e != nil {
 		return {}, e
 	}
+	if !tape.validate_dups(f, opts) {
+		return {}, tape.Bad_Option{"dups"}
+	}
 	if opts.pieces != nil {
 		return {}, tape.Bad_Option{"pieces"}
 	}
@@ -170,14 +168,12 @@ inspect :: proc(
 	max_depth := tape.read_depth(opts)
 	ctx := Inspect_Ctx{budget = opts.budget, allocator = allocator}
 
-	meta := parse_footer(src, allocator, opts.budget, &ctx.mem_used) or_return
+	meta, tree, _, _, _ := open_validated_meta(src, opts, max_depth, allocator, &ctx.mem_used, &ctx.steps) or_return
 	defer destroy_file_meta(&meta)
-
-	tree := build_schema_tree(&meta, max_depth, allocator) or_return
 	defer destroy_schema_tree(&tree)
 
 	n_leaves := len(tree.leaves)
-	leaf_paths := build_leaf_paths(meta.schema, n_leaves, allocator, opts.budget, &ctx.mem_used) or_return
+	leaf_paths := build_leaf_dotted_paths(meta.schema, n_leaves, &ctx) or_return
 	defer {
 		for p in leaf_paths { delete(p, allocator) }
 		delete(leaf_paths, allocator)
@@ -192,9 +188,7 @@ inspect :: proc(
 		inspect_destroy(&info)
 	}
 
-	if len(meta.created_by) > 0 {
-		info.created_by = clone_budgeted_str(&ctx, meta.created_by) or_return
-	}
+	info.created_by = clone_budgeted_str(&ctx, meta.created_by) or_return
 
 	if len(meta.key_value_metadata) > 0 {
 		charge_inspect_mem(&ctx, u64(len(meta.key_value_metadata)) * size_of(Key_Value)) or_return
@@ -202,13 +196,9 @@ inspect :: proc(
 		if kerr != nil { return {}, kerr }
 		info.key_value_metadata = kvs
 		for kv, i in meta.key_value_metadata {
-			bump_inspect_steps(&ctx) or_return
-			if len(kv.key) > 0 {
-				kvs[i].key = clone_budgeted_str(&ctx, kv.key) or_return
-			}
-			if len(kv.value) > 0 {
-				kvs[i].value = clone_budgeted_str(&ctx, kv.value) or_return
-			}
+			tape.step_charge(&ctx.steps, ctx.budget.steps) or_return
+			kvs[i].key = clone_budgeted_str(&ctx, kv.key) or_return
+			kvs[i].value = clone_budgeted_str(&ctx, kv.value) or_return
 		}
 	}
 
@@ -218,11 +208,41 @@ inspect :: proc(
 	return info, nil
 }
 
+@(private = "file")
+merge_stat_bound :: proc "contextless" (
+	se: ^Schema_Element,
+	is_legacy: bool,
+	raw: []u8,
+	has_in: bool,
+	unsafe_stat: bool,
+	best: ^[]u8,
+	has_best: ^bool,
+	failed: ^bool,
+	is_max: bool,
+) {
+	if failed^ { return }
+	if !has_in || unsafe_stat || !stat_valid(se, raw) {
+		failed^ = true
+		return
+	}
+	if !has_best^ {
+		best^ = raw
+		has_best^ = true
+		return
+	}
+	cmp, ok := compare_stat_bytes(se, is_legacy, raw, best^)
+	if !ok {
+		failed^ = true
+	} else if (cmp > 0 if is_max else cmp < 0) {
+		best^ = raw
+	}
+}
+
 @(private = "file", require_results, optimization_mode = "favor_size")
 inspect_build_columns :: proc(
 	meta: ^File_Meta_Data,
 	tree: ^Schema_Tree,
-	leaf_paths: [][]string,
+	leaf_paths: []string,
 	info: ^Inspect_Info,
 	ctx: ^Inspect_Ctx,
 ) -> tape.Error {
@@ -234,38 +254,42 @@ inspect_build_columns :: proc(
 	if cerr != nil { return cerr }
 	info.columns = cols
 
-	enc_seen := make([dynamic]Encoding, ctx.allocator)
-	defer delete(enc_seen)
-	unknown_enc := make(map[Encoding]struct{}, 0, ctx.allocator)
+	single_rg := len(meta.row_groups) == 1
+	enc_stack: [64]Encoding = ---
+	enc_spill: [dynamic]Encoding
+	enc_spill.allocator = ctx.allocator
+	defer delete(enc_spill)
+	unknown_enc: map[Encoding]struct{}
+	unknown_enc.allocator = ctx.allocator
 	defer delete(unknown_enc)
 
+	lt_buf: [64]u8 = ---
 	for &lf, li in tree.leaves {
-		bump_inspect_steps(ctx) or_return
+		tape.step_charge(&ctx.steps, ctx.budget.steps) or_return
 		se := lf.elem
 		col := &cols[li]
-		col.path = join_dotted_path(ctx, leaf_paths[li]) or_return
+		col.path = clone_budgeted_str(ctx, leaf_paths[li]) or_return
 		col.phys_type = se.phys_type
-		col.logical_type = format_logical_type(ctx, se) or_return
+		col.logical_type = clone_budgeted_str(ctx, format_logical_type(se, &lt_buf)) or_return
 		col.nullable = lf.max_def > 0
 		col.repeated = lf.max_rep > 0
 		col.max_def = lf.max_def
 		col.max_rep = lf.max_rep
 
-		clear(&enc_seen)
+		enc_len := 0
+		clear(&enc_spill)
 		clear(&unknown_enc)
 		enc_mask := u64(0)
 		got_codec := false
 		saw_any_chunk := false
 		all_have_null_count := true
-		min_raw: []u8
-		max_raw: []u8
-		has_min := false
-		has_max := false
-		min_failed := false
-		max_failed := false
+		min_raw, max_raw: []u8
+		has_min, has_max, min_failed, max_failed := false, false, false, false
+		col_order := meta.column_orders[li] if li < len(meta.column_orders) else Column_Order.Unknown
+		unsafe_order := col_order != .Type_Defined && (se.phys_type == .Float || se.phys_type == .Double || se.phys_type == .Byte_Array || ((se.phys_type == .Int32 || se.phys_type == .Int64) && is_unsigned_column(se)))
 
 		for &rg in meta.row_groups {
-			bump_inspect_steps(ctx) or_return
+			tape.step_charge(&ctx.steps, ctx.budget.steps) or_return
 			cc := &rg.columns[li]
 			if !cc.has_meta {
 				if rg.num_rows > 0 {
@@ -291,19 +315,20 @@ inspect_build_columns :: proc(
 			col.total_uncompressed_bytes = us_sum
 
 			for e in cm.encodings {
-				bump_inspect_steps(ctx) or_return
+				tape.step_charge(&ctx.steps, ctx.budget.steps) or_return
 				ev := i32(e)
 				if ev >= 0 && ev < 64 {
 					bit := u64(1) << uint(ev)
 					if enc_mask & bit == 0 {
 						enc_mask |= bit
-						append(&enc_seen, e) or_return
+						enc_stack[enc_len] = e
+						enc_len += 1
 					}
 				} else if !(e in unknown_enc) {
-					charge_inspect_mem(ctx, size_of(Encoding) * 2) or_return
+					charge_inspect_mem(ctx, max(u64(size_of(Encoding) * 8), 64)) or_return
 					reserve(&unknown_enc, len(unknown_enc) + 1) or_return
 					unknown_enc[e] = {}
-					append(&enc_seen, e) or_return
+					append(&enc_spill, e) or_return
 				}
 			}
 
@@ -323,49 +348,12 @@ inspect_build_columns :: proc(
 			} else {
 				all_have_null_count = false
 			}
-			all_null := st.has_null_count && st.null_count == cm.num_values
-			if all_null {
+			if st.has_null_count && st.null_count == cm.num_values {
 				continue
 			}
-			unsafe_legacy := st.is_legacy && legacy_stat_unsafe(se)
-			if !min_failed {
-				if !st.has_min || unsafe_legacy {
-					min_failed = true
-				} else if !has_min {
-					if !stat_valid(se, st.min_value) {
-						min_failed = true
-					} else {
-						min_raw = st.min_value
-						has_min = true
-					}
-				} else {
-					cmp, ok := compare_stat_bytes(se, st.is_legacy, st.min_value, min_raw)
-					if !ok {
-						min_failed = true
-					} else if cmp < 0 {
-						min_raw = st.min_value
-					}
-				}
-			}
-			if !max_failed {
-				if !st.has_max || unsafe_legacy {
-					max_failed = true
-				} else if !has_max {
-					if !stat_valid(se, st.max_value) {
-						max_failed = true
-					} else {
-						max_raw = st.max_value
-						has_max = true
-					}
-				} else {
-					cmp, ok := compare_stat_bytes(se, st.is_legacy, st.max_value, max_raw)
-					if !ok {
-						max_failed = true
-					} else if cmp > 0 {
-						max_raw = st.max_value
-					}
-				}
-			}
+			unsafe_stat := (st.is_legacy && legacy_stat_unsafe(se)) || (!st.is_legacy && unsafe_order)
+			merge_stat_bound(se, st.is_legacy, st.min_value, st.has_min, unsafe_stat, &min_raw, &has_min, &min_failed, false)
+			merge_stat_bound(se, st.is_legacy, st.max_value, st.has_max, unsafe_stat, &max_raw, &has_max, &max_failed, true)
 		}
 
 		if saw_any_chunk && all_have_null_count {
@@ -373,23 +361,27 @@ inspect_build_columns :: proc(
 		} else {
 			col.null_count = 0
 		}
-		if len(enc_seen) > 0 {
-			charge_inspect_mem(ctx, u64(len(enc_seen)) * size_of(Encoding)) or_return
-			encs, eerr := make([]Encoding, len(enc_seen), ctx.allocator)
+		total_encs := enc_len + len(enc_spill)
+		if total_encs > 0 {
+			charge_inspect_mem(ctx, u64(total_encs) * size_of(Encoding)) or_return
+			encs, eerr := make([]Encoding, total_encs, ctx.allocator)
 			if eerr != nil { return eerr }
-			copy(encs, enc_seen[:])
+			copy(encs, enc_stack[:enc_len])
+			if len(enc_spill) > 0 { copy(encs[enc_len:], enc_spill[:]) }
 			col.encodings = encs
 		}
-		if has_min && !min_failed {
-			if s, ok := format_stat_value(ctx, se, min_raw) or_return; ok {
-				col.min_value = s
-				col.has_min = true
+		if !single_rg {
+			if has_min && !min_failed {
+				if s, ok := format_stat_value(ctx, se, min_raw) or_return; ok {
+					col.min_value = s
+					col.has_min = true
+				}
 			}
-		}
-		if has_max && !max_failed {
-			if s, ok := format_stat_value(ctx, se, max_raw) or_return; ok {
-				col.max_value = s
-				col.has_max = true
+			if has_max && !max_failed {
+				if s, ok := format_stat_value(ctx, se, max_raw) or_return; ok {
+					col.max_value = s
+					col.has_max = true
+				}
 			}
 		}
 	}
@@ -404,6 +396,7 @@ inspect_build_row_groups :: proc(
 	ctx: ^Inspect_Ctx,
 ) -> tape.Error {
 	if len(meta.row_groups) == 0 { return nil }
+	single_rg := len(meta.row_groups) == 1
 
 	charge_inspect_mem(ctx, u64(len(meta.row_groups)) * size_of(Row_Group_Info)) or_return
 	rgs, rerr := make([]Row_Group_Info, len(meta.row_groups), ctx.allocator)
@@ -411,20 +404,19 @@ inspect_build_row_groups :: proc(
 	info.row_groups = rgs
 
 	for &rg, rgi in meta.row_groups {
-		bump_inspect_steps(ctx) or_return
+		tape.step_charge(&ctx.steps, ctx.budget.steps) or_return
 		rgi_out := &rgs[rgi]
 		rgi_out.num_rows = rg.num_rows
 		rgi_out.total_byte_size = rg.total_byte_size
 
-		rg_comp := i64(0)
-		rg_uncomp := i64(0)
+		rg_comp, rg_uncomp := i64(0), i64(0)
 		if len(rg.columns) > 0 {
 			charge_inspect_mem(ctx, u64(len(rg.columns)) * size_of(Column_Chunk_Info)) or_return
 			chunks, ch_err := make([]Column_Chunk_Info, len(rg.columns), ctx.allocator)
 			if ch_err != nil { return ch_err }
 			rgi_out.columns = chunks
 			for &cc, ci in rg.columns {
-				bump_inspect_steps(ctx) or_return
+				tape.step_charge(&ctx.steps, ctx.budget.steps) or_return
 				out_cc := &chunks[ci]
 				if !cc.has_meta { continue }
 				cm := &cc.meta_data
@@ -455,17 +447,27 @@ inspect_build_row_groups :: proc(
 					out_cc.has_null_count = st.has_null_count
 					out_cc.null_count = st.null_count
 					se := tree.leaves[ci].elem
-					if !(st.is_legacy && legacy_stat_unsafe(se)) {
+					col_order := meta.column_orders[ci] if ci < len(meta.column_orders) else Column_Order.Unknown
+					unsafe_order := col_order != .Type_Defined && (se.phys_type == .Float || se.phys_type == .Double || se.phys_type == .Byte_Array || ((se.phys_type == .Int32 || se.phys_type == .Int64) && is_unsigned_column(se)))
+					if !(st.is_legacy && legacy_stat_unsafe(se)) && !(!st.is_legacy && unsafe_order) {
 						if st.has_min && stat_valid(se, st.min_value) {
 							if s, ok := format_stat_value(ctx, se, st.min_value) or_return; ok {
 								out_cc.min_value = s
 								out_cc.has_min = true
+								if single_rg && cm.num_values > 0 && !(st.has_null_count && st.null_count == cm.num_values) {
+									info.columns[ci].min_value = clone_budgeted_str(ctx, s) or_return
+									info.columns[ci].has_min = true
+								}
 							}
 						}
 						if st.has_max && stat_valid(se, st.max_value) {
 							if s, ok := format_stat_value(ctx, se, st.max_value) or_return; ok {
 								out_cc.max_value = s
 								out_cc.has_max = true
+								if single_rg && cm.num_values > 0 && !(st.has_null_count && st.null_count == cm.num_values) {
+									info.columns[ci].max_value = clone_budgeted_str(ctx, s) or_return
+									info.columns[ci].has_max = true
+								}
 							}
 						}
 					}
@@ -479,149 +481,123 @@ inspect_build_row_groups :: proc(
 		tc_sum, tc_ok := checked_add_i64(info.total_compressed_bytes, rgi_out.compressed_size)
 		if !tc_ok { return fault_at(0, .Bad_Thrift) }
 		info.total_compressed_bytes = tc_sum
-		rg_u := rg_uncomp if rg_uncomp > 0 else rgi_out.total_byte_size
-		tu_sum, tu_ok := checked_add_i64(info.total_uncompressed_bytes, rg_u)
+		tu_sum, tu_ok := checked_add_i64(info.total_uncompressed_bytes, rgi_out.total_byte_size)
 		if !tu_ok { return fault_at(0, .Bad_Thrift) }
 		info.total_uncompressed_bytes = tu_sum
 	}
 	return nil
 }
 
+// Single-pass dotted path builder for `inspect` (avoids `n_leaves` transient `[]string` allocations).
 @(private = "file", require_results, optimization_mode = "favor_size")
-join_dotted_path :: proc(ctx: ^Inspect_Ctx, parts: []string) -> (out: string, err: tape.Error) {
-	if len(parts) == 0 {
-		return "", nil
+build_leaf_dotted_paths :: proc(schema: []Schema_Element, n_leaves: int, ctx: ^Inspect_Ctx) -> (paths: []string, err: tape.Error) {
+	a := ctx.allocator
+	charge_inspect_mem(ctx, u64(n_leaves) * size_of(string)) or_return
+	paths = make([]string, n_leaves, a) or_return
+	defer if err != nil {
+		for p in paths { delete(p, a) }
+		delete(paths, a)
 	}
-	if len(parts) == 1 {
-		return clone_budgeted_str(ctx, parts[0])
+	if n_leaves == 0 || len(schema) == 0 {
+		return paths, nil
 	}
-	total_u64 := u64(len(parts) - 1)
-	for p in parts {
-		if u64(len(p)) > max(u64) - total_u64 {
-			return "", tape.Exceeded{at = 0, kind = .Memory}
+	Frame :: struct { rem: int }
+	stack := make([dynamic]Frame, 0, 16, a) or_return
+	defer delete(stack)
+	cur := make([dynamic]string, 0, 16, a) or_return
+	defer delete(cur)
+	append(&stack, Frame{rem = int(schema[0].num_children)}) or_return
+	li := 0
+	for idx in 1 ..< len(schema) {
+		tape.step_charge(&ctx.steps, ctx.budget.steps) or_return
+		for len(stack) > 0 && stack[len(stack) - 1].rem == 0 {
+			pop(&stack)
+			if len(cur) > 0 { pop(&cur) }
 		}
-		total_u64 += u64(len(p))
-	}
-	if total_u64 > u64(max(int)) {
-		return "", tape.Exceeded{at = 0, kind = .Memory}
-	}
-	charge_inspect_mem(ctx, total_u64) or_return
-	buf, aerr := make([]u8, int(total_u64), ctx.allocator)
-	if aerr != nil { return "", aerr }
-	w := 0
-	for p, i in parts {
-		if i > 0 {
-			buf[w] = '.'
-			w += 1
+		if len(stack) == 0 { break }
+		stack[len(stack) - 1].rem -= 1
+		se := &schema[idx]
+		if se.has_type && !se.has_children {
+			if li < n_leaves {
+				total := u64(len(se.name))
+				for p in cur {
+					if u64(len(p)) + 1 > max(u64) - total { return nil, tape.Exceeded{at = 0, kind = .Memory} }
+					total += u64(len(p)) + 1
+				}
+				if total > u64(max(int)) { return nil, tape.Exceeded{at = 0, kind = .Memory} }
+				charge_inspect_mem(ctx, total) or_return
+				buf, berr := make([]u8, int(total), a)
+				if berr != nil { return nil, berr }
+				w := 0
+				for p in cur {
+					copy(buf[w:], p); w += len(p)
+					buf[w] = '.'; w += 1
+				}
+				copy(buf[w:], se.name)
+				paths[li] = string(buf)
+				li += 1
+			}
+		} else {
+			append(&cur, se.name) or_return
+			append(&stack, Frame{rem = int(se.num_children)}) or_return
 		}
-		copy(buf[w:], p)
-		w += len(p)
 	}
-	return string(buf), nil
+	return paths, nil
 }
 
+@(private = "file", rodata)
+LOGICAL_NAMES := [Logical_Kind]string{
+	.None = "", .String = "STRING", .Map = "MAP", .List = "LIST", .Enum = "ENUM",
+	.Decimal = "", .Date = "DATE", .Time = "", .Timestamp = "", .Integer = "",
+	.Null = "NULL", .Json = "JSON", .Bson = "BSON", .Uuid = "UUID",
+}
+
+@(private = "file", rodata)
+CONVERTED_NAMES := [22]string{
+	"UTF8", "MAP", "MAP_KEY_VALUE", "LIST", "ENUM", "", "DATE",
+	"TIME_MILLIS", "TIME_MICROS", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS",
+	"UINT_8", "UINT_16", "UINT_32", "UINT_64", "INT_8", "INT_16", "INT_32", "INT_64",
+	"JSON", "BSON", "INTERVAL",
+}
+
+@(private = "file", rodata)
+TIME_UNIT_LABELS := [Time_Unit]string{.Millis = "MILLIS", .Micros = "MICROS", .Nanos = "NANOS"}
+
 @(private = "file", require_results, optimization_mode = "favor_size")
-format_logical_type :: proc(ctx: ^Inspect_Ctx, se: ^Schema_Element) -> (string, tape.Error) {
+format_logical_type :: proc "contextless" (se: ^Schema_Element, buf: ^[64]u8) -> string {
+	put_dec :: proc "contextless" (buf: ^[64]u8, prec, sc: i32) -> string {
+		w := copy(buf[:], "DECIMAL(")
+		w += spell.put_i64(raw_data(buf[w:]), i64(prec))
+		w += copy(buf[w:], ", ")
+		w += spell.put_i64(raw_data(buf[w:]), i64(sc))
+		buf[w] = ')'
+		return string(buf[:w + 1])
+	}
 	if se.logical.kind != .None {
-		switch se.logical.kind {
-		case .None:      return "", nil
-		case .String:    return clone_budgeted_str(ctx, "STRING")
-		case .Map:       return clone_budgeted_str(ctx, "MAP")
-		case .List:      return clone_budgeted_str(ctx, "LIST")
-		case .Enum:      return clone_budgeted_str(ctx, "ENUM")
-		case .Decimal:   return format_decimal_type(ctx, se.logical.precision, se.logical.scale)
-		case .Date:      return clone_budgeted_str(ctx, "DATE")
-		case .Time:      return format_time_type(ctx, "TIME", se.logical.time_unit, se.logical.is_utc)
-		case .Timestamp: return format_time_type(ctx, "TIMESTAMP", se.logical.time_unit, se.logical.is_utc)
-		case .Integer:   return format_int_type(ctx, se.logical.bit_width, se.logical.is_signed)
-		case .Null:      return clone_budgeted_str(ctx, "NULL")
-		case .Json:      return clone_budgeted_str(ctx, "JSON")
-		case .Bson:      return clone_budgeted_str(ctx, "BSON")
-		case .Uuid:      return clone_budgeted_str(ctx, "UUID")
+		#partial switch se.logical.kind {
+		case .Decimal: return put_dec(buf, se.logical.precision, se.logical.scale)
+		case .Time, .Timestamp:
+			prefix := "TIME(" if se.logical.kind == .Time else "TIMESTAMP("
+			w := copy(buf[:], prefix)
+			w += copy(buf[w:], TIME_UNIT_LABELS[se.logical.time_unit])
+			w += copy(buf[w:], ", UTC)" if se.logical.is_utc else ", LOCAL)")
+			return string(buf[:w])
+		case .Integer:
+			w := copy(buf[:], "INT(" if se.logical.is_signed else "UINT(")
+			w += spell.put_i64(raw_data(buf[w:]), i64(se.logical.bit_width))
+			buf[w] = ')'
+			return string(buf[:w + 1])
+		case:
+			return LOGICAL_NAMES[se.logical.kind]
 		}
 	}
-	switch se.converted {
-	case .None:             return "", nil
-	case .Utf8:             return clone_budgeted_str(ctx, "UTF8")
-	case .Map:              return clone_budgeted_str(ctx, "MAP")
-	case .Map_Key_Value:    return clone_budgeted_str(ctx, "MAP_KEY_VALUE")
-	case .List:             return clone_budgeted_str(ctx, "LIST")
-	case .Enum:             return clone_budgeted_str(ctx, "ENUM")
-	case .Decimal:          return format_decimal_type(ctx, se.precision, se.scale)
-	case .Date:             return clone_budgeted_str(ctx, "DATE")
-	case .Time_Millis:      return clone_budgeted_str(ctx, "TIME_MILLIS")
-	case .Time_Micros:      return clone_budgeted_str(ctx, "TIME_MICROS")
-	case .Timestamp_Millis: return clone_budgeted_str(ctx, "TIMESTAMP_MILLIS")
-	case .Timestamp_Micros: return clone_budgeted_str(ctx, "TIMESTAMP_MICROS")
-	case .Uint_8:           return clone_budgeted_str(ctx, "UINT_8")
-	case .Uint_16:          return clone_budgeted_str(ctx, "UINT_16")
-	case .Uint_32:          return clone_budgeted_str(ctx, "UINT_32")
-	case .Uint_64:          return clone_budgeted_str(ctx, "UINT_64")
-	case .Int_8:            return clone_budgeted_str(ctx, "INT_8")
-	case .Int_16:           return clone_budgeted_str(ctx, "INT_16")
-	case .Int_32:           return clone_budgeted_str(ctx, "INT_32")
-	case .Int_64:           return clone_budgeted_str(ctx, "INT_64")
-	case .Json:             return clone_budgeted_str(ctx, "JSON")
-	case .Bson:             return clone_budgeted_str(ctx, "BSON")
-	case .Interval:         return clone_budgeted_str(ctx, "INTERVAL")
+	if se.converted == .Decimal {
+		return put_dec(buf, se.precision, se.scale)
 	}
-	return "", nil
-}
-
-@(private = "file", require_results, optimization_mode = "favor_size")
-format_decimal_type :: proc(ctx: ^Inspect_Ctx, prec, sc: i32) -> (string, tape.Error) {
-	buf: [64]u8
-	w := 0
-	copy(buf[w:], "DECIMAL(")
-	w += 8
-	w += spell.put_i64(raw_data(buf[w:]), i64(prec))
-	copy(buf[w:], ", ")
-	w += 2
-	w += spell.put_i64(raw_data(buf[w:]), i64(sc))
-	buf[w] = ')'
-	w += 1
-	return clone_budgeted_str(ctx, string(buf[:w]))
-}
-
-@(private = "file", require_results, optimization_mode = "favor_size")
-format_time_type :: proc(ctx: ^Inspect_Ctx, prefix: string, unit: Time_Unit, is_utc: bool) -> (string, tape.Error) {
-	u_str := "MILLIS"
-	switch unit {
-	case .Millis: u_str = "MILLIS"
-	case .Micros: u_str = "MICROS"
-	case .Nanos:  u_str = "NANOS"
+	if ci := int(se.converted); ci >= 0 && ci < len(CONVERTED_NAMES) {
+		return CONVERTED_NAMES[ci]
 	}
-	tz_str := "UTC" if is_utc else "LOCAL"
-	buf: [64]u8
-	w := 0
-	copy(buf[w:], prefix)
-	w += len(prefix)
-	buf[w] = '('
-	w += 1
-	copy(buf[w:], u_str)
-	w += len(u_str)
-	copy(buf[w:], ", ")
-	w += 2
-	copy(buf[w:], tz_str)
-	w += len(tz_str)
-	buf[w] = ')'
-	w += 1
-	return clone_budgeted_str(ctx, string(buf[:w]))
-}
-
-@(private = "file", require_results, optimization_mode = "favor_size")
-format_int_type :: proc(ctx: ^Inspect_Ctx, bit_width: i8, is_signed: bool) -> (string, tape.Error) {
-	prefix := "INT" if is_signed else "UINT"
-	buf: [32]u8
-	w := 0
-	copy(buf[w:], prefix)
-	w += len(prefix)
-	buf[w] = '('
-	w += 1
-	w += spell.put_i64(raw_data(buf[w:]), i64(bit_width))
-	buf[w] = ')'
-	w += 1
-	return clone_budgeted_str(ctx, string(buf[:w]))
+	return ""
 }
 
 @(private = "file", require_results, optimization_mode = "favor_size")
@@ -638,14 +614,11 @@ stat_bytes_len_ok :: proc "contextless" (se: ^Schema_Element, raw: []u8) -> bool
 
 @(private = "file", require_results, optimization_mode = "favor_size")
 stat_is_nan :: proc "contextless" (se: ^Schema_Element, raw: []u8) -> bool #no_bounds_check {
-	// Invariant: exact length checks (`== 4` / `== 8`) dominate the unaligned loads below.
 	#partial switch se.phys_type {
 	case .Float:
-		if len(raw) != 4 { return false }
-		return math.is_nan(transmute(f32)u32(intrinsics.unaligned_load((^u32le)(raw_data(raw)))))
+		return len(raw) == 4 && math.is_nan(transmute(f32)u32(intrinsics.unaligned_load((^u32le)(raw_data(raw)))))
 	case .Double:
-		if len(raw) != 8 { return false }
-		return math.is_nan(transmute(f64)u64(intrinsics.unaligned_load((^u64le)(raw_data(raw)))))
+		return len(raw) == 8 && math.is_nan(transmute(f64)u64(intrinsics.unaligned_load((^u64le)(raw_data(raw)))))
 	}
 	return false
 }
@@ -654,7 +627,24 @@ stat_is_nan :: proc "contextless" (se: ^Schema_Element, raw: []u8) -> bool #no_b
 @(private = "file", require_results, optimization_mode = "favor_size")
 compare_stat_bytes :: proc "contextless" (se: ^Schema_Element, is_legacy: bool, a_b, b_b: []u8) -> (cmp: int, ok: bool) #no_bounds_check {
 	if is_decimal_col(se) && (se.phys_type == .Byte_Array || se.phys_type == .Fixed_Len_Byte_Array) {
-		return 0, false
+		if is_legacy || len(a_b) == 0 || len(b_b) == 0 || len(a_b) > 32 || len(b_b) > 32 { return 0, false }
+		if se.phys_type == .Fixed_Len_Byte_Array && (se.type_length <= 0 || len(a_b) != int(se.type_length) || len(b_b) != int(se.type_length)) {
+			return 0, false
+		}
+		a_neg := a_b[0] & 0x80 != 0
+		b_neg := b_b[0] & 0x80 != 0
+		if a_neg != b_neg { return -1 if a_neg else 1, true }
+		n := max(len(a_b), len(b_b))
+		a_fill := u8(0xFF) if a_neg else 0x00
+		b_fill := u8(0xFF) if b_neg else 0x00
+		a_pad := n - len(a_b)
+		b_pad := n - len(b_b)
+		for i in 0 ..< n {
+			av := a_fill if i < a_pad else a_b[i - a_pad]
+			bv := b_fill if i < b_pad else b_b[i - b_pad]
+			if av != bv { return -1 if av < bv else 1, true }
+		}
+		return 0, true
 	}
 	#partial switch se.phys_type {
 	case .Boolean:
@@ -686,20 +676,26 @@ compare_stat_bytes :: proc "contextless" (se: ^Schema_Element, is_legacy: bool, 
 		return -1 if av < bv else (1 if av > bv else 0), true
 	case .Float:
 		if is_legacy || len(a_b) != 4 || len(b_b) != 4 { return 0, false }
-		av := transmute(f32)u32(intrinsics.unaligned_load((^u32le)(raw_data(a_b))))
-		bv := transmute(f32)u32(intrinsics.unaligned_load((^u32le)(raw_data(b_b))))
+		ab := u32(intrinsics.unaligned_load((^u32le)(raw_data(a_b))))
+		bb := u32(intrinsics.unaligned_load((^u32le)(raw_data(b_b))))
+		av, bv := transmute(f32)ab, transmute(f32)bb
 		if math.is_nan(av) || math.is_nan(bv) { return 0, false }
-		return -1 if av < bv else (1 if av > bv else 0), true
+		if av == bv { return 0 if ab == bb else (-1 if ab > bb else 1), true }
+		return -1 if av < bv else 1, true
 	case .Double:
 		if is_legacy || len(a_b) != 8 || len(b_b) != 8 { return 0, false }
-		av := transmute(f64)u64(intrinsics.unaligned_load((^u64le)(raw_data(a_b))))
-		bv := transmute(f64)u64(intrinsics.unaligned_load((^u64le)(raw_data(b_b))))
+		ab := u64(intrinsics.unaligned_load((^u64le)(raw_data(a_b))))
+		bb := u64(intrinsics.unaligned_load((^u64le)(raw_data(b_b))))
+		av, bv := transmute(f64)ab, transmute(f64)bb
 		if math.is_nan(av) || math.is_nan(bv) { return 0, false }
-		return -1 if av < bv else (1 if av > bv else 0), true
+		if av == bv { return 0 if ab == bb else (-1 if ab > bb else 1), true }
+		return -1 if av < bv else 1, true
 	case .Byte_Array, .Fixed_Len_Byte_Array:
 		if is_legacy { return 0, false }
-		sa := string(a_b)
-		sb := string(b_b)
+		if se.phys_type == .Fixed_Len_Byte_Array && (se.type_length <= 0 || len(a_b) != int(se.type_length) || len(b_b) != int(se.type_length)) {
+			return 0, false
+		}
+		sa, sb := string(a_b), string(b_b)
 		return -1 if sa < sb else (1 if sa > sb else 0), true
 	}
 	return 0, false
@@ -714,8 +710,7 @@ format_hex_bytes :: proc(ctx: ^Inspect_Ctx, raw: []u8) -> (out: string, err: tap
 	charge_inspect_mem(ctx, u64(nbytes)) or_return
 	buf, aerr := make([]u8, nbytes, ctx.allocator)
 	if aerr != nil { return "", aerr }
-	buf[0] = '0'
-	buf[1] = 'x'
+	buf[0], buf[1] = '0', 'x'
 	for b, i in raw {
 		buf[2 + i * 2] = spell.HEX_LOWER[b >> 4]
 		buf[2 + i * 2 + 1] = spell.HEX_LOWER[b & 0x0F]
@@ -736,74 +731,29 @@ format_stat_value :: proc(
 	#partial switch se.phys_type {
 	case .Boolean:
 		if len(raw) != 1 { return "", false, nil }
-		out := clone_budgeted_str(ctx, "true" if raw[0] != 0 else "false") or_return
-		return out, true, nil
-	case .Int32:
-		if len(raw) != 4 { return "", false, nil }
-		val := i32(intrinsics.unaligned_load((^i32le)(raw_data(raw))))
-		if is_date_col(se) {
-			tmp: [48]u8
-			if k, dok := spell.format_date_days(i64(val), tmp[:]); dok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
+		return clone_budgeted_str(ctx, "true" if raw[0] != 0 else "false") or_return, true, nil
+	case .Int32, .Int64:
+		val: i64
+		uval: u64
+		is_64 := se.phys_type == .Int64
+		if is_64 {
+			if len(raw) != 8 { return "", false, nil }
+			val = i64(intrinsics.unaligned_load((^i64le)(raw_data(raw))))
+			uval = u64(val)
+		} else {
+			if len(raw) != 4 { return "", false, nil }
+			v32 := i32(intrinsics.unaligned_load((^i32le)(raw_data(raw))))
+			val = i64(v32)
+			uval = u64(u32(v32))
 		}
-		if is_time_col(se) {
-			unit, is_utc := effective_time_unit(se)
-			tmp: [32]u8
-			if k, tok := spell.format_time_of_day(i64(val), time_unit_frac_digits(unit), is_utc, tmp[:]); tok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
+		tmp: [192]u8
+		k, _, _, matched, fok := format_logical_int(val, !is_64, se, tmp[:])
+		if !matched {
+			k = spell.put_u64(raw_data(tmp[:]), uval) if is_unsigned_column(se) else spell.put_i64(raw_data(tmp[:]), val)
+			fok = true
 		}
-		if is_decimal_col(se) {
-			tmp: [192]u8
-			if k, dok := spell.format_decimal_i64(i64(val), effective_decimal_scale(se), tmp[:]); dok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
-		}
-		tmp: [32]u8
-		k := spell.put_u64(raw_data(tmp[:]), u64(u32(val))) if is_unsigned_column(se) else spell.put_i64(raw_data(tmp[:]), i64(val))
-		out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-		return out, true, nil
-
-	case .Int64:
-		if len(raw) != 8 { return "", false, nil }
-		val := i64(intrinsics.unaligned_load((^i64le)(raw_data(raw))))
-		if is_timestamp_col(se) {
-			unit, is_utc := effective_time_unit(se)
-			tmp: [64]u8
-			if k, tok := spell.format_timestamp(val, time_unit_frac_digits(unit), is_utc, tmp[:]); tok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
-		}
-		if is_time_col(se) {
-			unit, is_utc := effective_time_unit(se)
-			tmp: [32]u8
-			if k, tok := spell.format_time_of_day(val, time_unit_frac_digits(unit), is_utc, tmp[:]); tok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
-		}
-		if is_decimal_col(se) {
-			tmp: [192]u8
-			if k, dok := spell.format_decimal_i64(val, effective_decimal_scale(se), tmp[:]); dok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
-		}
-		tmp: [32]u8
-		k := spell.put_u64(raw_data(tmp[:]), u64(val)) if is_unsigned_column(se) else spell.put_i64(raw_data(tmp[:]), val)
-		out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-		return out, true, nil
+		if !fok { return "", false, nil }
+		return clone_budgeted_str(ctx, string(tmp[:k])) or_return, true, nil
 
 	case .Float, .Double:
 		fv: f64
@@ -814,56 +764,24 @@ format_stat_value :: proc(
 			if len(raw) != 8 { return "", false, nil }
 			fv = transmute(f64)u64(intrinsics.unaligned_load((^u64le)(raw_data(raw))))
 		}
-		if math.is_nan(fv) {
-			out := clone_budgeted_str(ctx, "NaN") or_return
-			return out, true, nil
-		}
-		if math.is_inf(fv, 0) {
-			out := clone_budgeted_str(ctx, "-Infinity" if fv < 0 else "Infinity") or_return
-			return out, true, nil
-		}
+		if math.is_nan(fv) { return clone_budgeted_str(ctx, "NaN") or_return, true, nil }
+		if math.is_inf(fv, 0) { return clone_budgeted_str(ctx, "-Infinity" if fv < 0 else "Infinity") or_return, true, nil }
 		tmp: [48]u8
 		if fs, fok := spell.float64_text(fv, tmp[:]); fok {
-			out := clone_budgeted_str(ctx, fs) or_return
-			return out, true, nil
+			return clone_budgeted_str(ctx, fs) or_return, true, nil
 		}
 		return "", false, nil
 
-	case .Byte_Array:
-		if is_decimal_col(se) {
-			tmp: [256]u8
-			if k, dok := spell.format_decimal_bytes(raw, effective_decimal_scale(se), true, tmp[:]); dok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
+	case .Byte_Array, .Fixed_Len_Byte_Array:
+		tmp: [256]u8
+		if k, _, _, matched, lok := format_logical_bytes(raw, se, tmp[:]); matched {
+			if !lok { return "", false, nil }
+			return clone_budgeted_str(ctx, string(tmp[:k])) or_return, true, nil
 		}
-		if schema_element_is_utf8(se) && (len(raw) == 0 || kernel.utf8_valid(raw)) {
-			out := clone_budgeted_str(ctx, string(raw)) or_return
-			return out, true, nil
+		if se.phys_type == .Byte_Array && schema_element_is_utf8(se) && (len(raw) == 0 || kernel.utf8_valid(raw)) {
+			return clone_budgeted_str(ctx, string(raw)) or_return, true, nil
 		}
-		out := format_hex_bytes(ctx, raw) or_return
-		return out, true, nil
-
-	case .Fixed_Len_Byte_Array:
-		if is_decimal_col(se) {
-			tmp: [256]u8
-			if k, dok := spell.format_decimal_bytes(raw, effective_decimal_scale(se), true, tmp[:]); dok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
-		}
-		if is_uuid_col(se) {
-			tmp: [36]u8
-			if k, uok := format_uuid(raw, tmp[:]); uok {
-				out := clone_budgeted_str(ctx, string(tmp[:k])) or_return
-				return out, true, nil
-			}
-			return "", false, nil
-		}
-		out := format_hex_bytes(ctx, raw) or_return
-		return out, true, nil
+		return format_hex_bytes(ctx, raw) or_return, true, nil
 	}
 	return "", false, nil
 }

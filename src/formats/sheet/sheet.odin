@@ -43,8 +43,7 @@ Detail :: enum u8 {
 	Bad_Cell           = 11,
 	Bad_Attribute      = 12,
 	Duplicate_Key       = 13,
-	Not_Addressable     = 14,
-	Encrypted_Or_Legacy = 15,
+	Encrypted_Or_Legacy = 14,
 }
 
 @(private, rodata)
@@ -63,7 +62,6 @@ RULES := tape.Rules{"sheet", {
 	{"bad_cell", "Malformed spreadsheet cell reference, type, or value"},
 	{"bad_attribute", "Malformed spreadsheet XML attribute value"},
 	{"duplicate_key", "Duplicate column header or sheet name"},
-	{"not_addressable", "Compressed spreadsheet entry cannot return a zero-copy source span"},
 	{"encrypted_or_legacy", "OLE2 compound binary file (password-protected/encrypted workbook or legacy .xls format is not supported)"},
 }}
 
@@ -81,36 +79,8 @@ ID :: tape.FORMAT_ID_SHEET
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format{
-	.Xlsx = {
-		name      = "xlsx",
-		id        = ID + 0,
-		caps      = CAPS,
-		facts     = {.Tag, .Formula, .Comment, .Link}, // native dates, formulas, cell comments, and hyperlinks
-		options   = .Sheet,
-		dups      = .Last,
-		bounds    = bounds,
-		decode    = text_decoded,
-		room      = decode_room,
-		number    = number_value,
-		same_text = tape.lax_same_text,
-		key_hash  = tape.lax_key_hash,
-		close_end = close_end,
-	},
-	.Ods = {
-		name      = "ods",
-		id        = ID + 1,
-		caps      = CAPS,
-		facts     = {.Tag, .Formula, .Comment, .Link}, // native dates, formulas, cell comments, and hyperlinks
-		options   = .Sheet,
-		dups      = .Last,
-		bounds    = bounds,
-		decode    = text_decoded,
-		room      = decode_room,
-		number    = number_value,
-		same_text = tape.lax_same_text,
-		key_hash  = tape.lax_key_hash,
-		close_end = close_end,
-	},
+	.Xlsx = {name = "xlsx", id = ID + 0, caps = CAPS, facts = {.Tag, .Formula, .Comment, .Link}, options = .Sheet, dups = .Last, bounds = bounds, decode = text_decoded, room = decode_room, number = number_value, same_text = tape.lax_same_text, key_hash = tape.lax_key_hash, close_end = close_end},
+	.Ods  = {name = "ods",  id = ID + 1, caps = CAPS, facts = {.Tag, .Formula, .Comment, .Link}, options = .Sheet, dups = .Last, bounds = bounds, decode = text_decoded, room = decode_room, number = number_value, same_text = tape.lax_same_text, key_hash = tape.lax_key_hash, close_end = close_end},
 }
 
 // Returns the static `^tape.Format` handle for `spec`.

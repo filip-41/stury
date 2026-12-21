@@ -303,8 +303,8 @@ process_seg_work :: proc(c: ^Demand_Collector, w: Seg_Work) {
 		case .Wildcard, .Filter:
 		case .Slice:
 			if c.static_mode {
-				lo := i32(sel.start) if (sel.has_start && fits_i32(sel.start)) else i32(0)
-				hi := Maybe(i32)(i32(sel.end)) if (sel.has_end && fits_i32(sel.end)) else nil
+				lo := i32(sel.start) if (sel.has_start && sel.step > 0 && fits_i32(sel.start)) else i32(0)
+				hi := Maybe(i32)(i32(sel.end)) if (sel.has_end && sel.step > 0 && fits_i32(sel.end)) else nil
 				step = tape.Slice{lo = lo, hi = hi}
 			} else {
 				emit_path(c, w.prefix, .Keys)

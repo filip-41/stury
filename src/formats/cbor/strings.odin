@@ -19,68 +19,69 @@ Str :: struct {
 	lax:      bool,
 }
 
-// Reads the byte or text string of `major` at `i`, definite or in chunks, and judges its text. The chunks are read from
-// the one at `from`, after `lax` chunks that took a tolerance, as a read in pieces goes on past the chunks it judged.
+// Steps over one definite chunk of an indefinite string of `major` at `pos^` within `src[:lim]`.
+// Returns st = 1 (chunk), 0 (break/done), -1 (truncated), -2 (malformed chunk).
+@(private)
+next_chunk :: #force_inline proc "contextless" (src: []u8, lim: u64, pos: ^u64, major: u8) -> (chunk: []u8, st: i8) {
+	p := pos^
+	if p >= lim {
+		return nil, -1
+	}
+	if src[p] == 0xff {
+		return nil, 0
+	}
+	cai := src[p] & 31
+	if src[p] >> 5 != major || cai > 27 {
+		return nil, -2
+	}
+	arg, hl, ok := read_head(src[:lim], p, cai)
+	if !ok || arg > lim - p - hl {
+		return nil, -1
+	}
+	pos^ = p + hl + arg
+	return src[p + hl:][:arg], 1
+}
+
+// Reads the indefinite byte or text string of `major` at `i`, and judges its text. The chunks are read from the one at
+// `from`, after `lax` chunks that took a tolerance, as a read in pieces goes on past the chunks it judged. Definite
+// bytes are handled inline in `folded`.
 @(private)
 string_item :: proc "contextless" (src: []u8, i: u64, major: u8, tolerate: bool, from: u64 = 0, lax0 := false) -> (s: Str) {
 	n := u64(len(src))
-	ai := src[i] & 31
-	if ai == 31 {
-		pos := max(from, i + 1)
-		lax := lax0
-		for {
-			if pos >= n {
-				s.fault, s.resume, s.lax = fault(n, .Truncated), pos, lax
-				return
-			}
-			if src[pos] == 0xff {
-				break
-			}
-			cai := src[pos] & 31
-			if src[pos] >> 5 != major || cai > 27 {
-				s.fault = fault(pos, .Bad_Char, .Bad_Chunk)
-				return
-			}
-			arg, hl, ok := read_head(src, pos, cai)
-			if !ok || arg > n - pos - hl {
-				s.fault, s.resume, s.lax = fault(n, .Truncated), pos, lax
-				return
-			}
-			if major == 3 && !spell.ascii_16(src, pos + hl, arg) {
-				bad, tolerated := spell.text_scan(src, pos + hl, arg, tolerate)
-				if bad >= 0 {
-					s.fault = fault(pos + hl + u64(bad), .Bad_Char, .Invalid_Utf8)
-					return
-				}
-				lax ||= tolerated
-			}
-			pos += hl + arg
+	pos := max(from, i + 1)
+	lax := lax0
+	for {
+		chunk, st := next_chunk(src, n, &pos, major)
+		if st == 0 {
+			break
 		}
-		if pos - (i + 1) > u64(max(u32)) {
-			s.fault = fault(i, .Too_Wide)
+		if st == -1 {
+			s.fault, s.resume, s.lax = fault(n, .Truncated), pos, lax
 			return
 		}
-		s.lo, s.n, s.end = i + 1, pos - i - 1, pos + 1
-		s.spelling = tape.SPELLING_DECODE | STR_INDEF | head_spelling(1)
-		if lax {
-			s.spelling |= tape.SPELLING_LAX
+		if st == -2 {
+			s.fault = fault(pos, .Bad_Char, .Bad_Chunk)
+			return
 		}
-		return
+		if major == 3 && !spell.ascii_16(chunk, 0, u64(len(chunk))) {
+			bad, tolerated := spell.text_scan(chunk, 0, u64(len(chunk)), tolerate)
+			if bad >= 0 {
+				lo := pos - u64(len(chunk))
+				s.fault = fault(lo + u64(bad), .Bad_Char, .Invalid_Utf8)
+				return
+			}
+			lax ||= tolerated
+		}
 	}
-	if ai > 27 {
-		s.fault = fault(i, .Bad_Char, .Reserved_Info)
-		return
-	}
-	arg, hl, ok := read_head(src, i, ai)
-	if !ok || arg > n - i - hl {
-		s.fault = fault(n, .Truncated)
-		return
-	}
-	if arg > u64(max(u32)) {
+	if pos - (i + 1) > u64(max(u32)) {
 		s.fault = fault(i, .Too_Wide)
 		return
 	}
-	s.lo, s.n, s.end, s.spelling = i + hl, arg, i + hl + arg, head_spelling(hl)
+	s.lo, s.n, s.end = i + 1, pos - i - 1, pos + 1
+	s.spelling = tape.SPELLING_DECODE | STR_INDEF | head_spelling(1)
+	if lax {
+		s.spelling |= tape.SPELLING_LAX
+	}
 	return
 }
 
@@ -108,20 +109,12 @@ one_chunk :: #force_no_inline proc "contextless" (src: []u8, i: u64, major: u8) 
 skip_indef_string :: #force_inline proc "contextless" (src: []u8, i, lim: u64, major: u8) -> (end: u64, ok: bool) {
 	pos := i + 1
 	for {
-		if pos >= lim {
-			return 0, false
-		}
-		if src[pos] == 0xff {
+		_, st := next_chunk(src, lim, &pos, major)
+		if st == 0 {
 			return pos + 1, true
 		}
-		cai := src[pos] & 31
-		if src[pos] >> 5 != major || cai > 27 {
+		if st < 0 {
 			return 0, false
 		}
-		arg, hl, rok := read_head(src[:lim], pos, cai)
-		if !rok || arg > lim - pos - hl {
-			return 0, false
-		}
-		pos += hl + arg
 	}
 }

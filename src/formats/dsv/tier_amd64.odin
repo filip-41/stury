@@ -132,22 +132,22 @@ read_chunk_v3 :: #force_no_inline proc "contextless" (src: []u8, c: ^Chunk, $S: 
 		}
 		if intrinsics.expect(q == 0, true) {
 			if r0.in_quote == 0 {
-				read_plain_block(&r0, src, base, d, nl, COUNT)
+				read_quoted_block(&r0, src, base, 0, d, nl, COUNT, false)
 			} else {
 				r0.line = nl >> 63
 			}
 			if both {
 				if r1.in_quote == 0 {
-					read_plain_block(&r1, src, base, d, nl, COUNT)
+					read_quoted_block(&r1, src, base, 0, d, nl, COUNT, false)
 				} else {
 					r1.line = nl >> 63
 				}
 			}
 		} else {
 			px := kernel.prefix_xor(.V3, q)
-			read_quoted_block(&r0, src, base, px, d, nl, COUNT)
+			read_quoted_block(&r0, src, base, px, d, nl, COUNT, true)
 			if both {
-				read_quoted_block(&r1, src, base, px, d, nl, COUNT)
+				read_quoted_block(&r1, src, base, px, d, nl, COUNT, true)
 			}
 		}
 	}

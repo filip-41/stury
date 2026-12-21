@@ -75,12 +75,7 @@ case_data :: proc(name: string) -> (data: []u8, ok: bool) {
 tokens_of :: proc(text: string, spec := toml.Spec.Toml_1_1, skip := "", stop := 0, opts := toml.Options{}) -> (tokens: string, hi: u64, err: tape.Error) {
 	r := testkit.token_log_make(text, .Toml, skip, stop)
 	regs: hook.Regs
-	switch spec {
-	case .Toml_1_0:
-		hi, err, _ = toml.walk(r.text, .Toml_1_0, opts, &r, &regs, testkit.log_token)
-	case .Toml_1_1:
-		hi, err, _ = toml.walk(r.text, .Toml_1_1, opts, &r, &regs, testkit.log_token)
-	}
+	hi, err, _ = toml.walk(r.text, spec, opts, &r, &regs, testkit.log_token)
 	return strings.to_string(r.out), hi, err
 }
 

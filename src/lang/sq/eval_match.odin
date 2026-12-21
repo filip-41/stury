@@ -163,7 +163,11 @@ regex_search_typed :: proc(
 	capture_types: []Capture_Type,
 	overlap := false,
 ) -> (bool, query.Status) {
-	if len(capture_types) == 0 {
+	has_typed := false
+	for kind in capture_types {
+		if kind != .String { has_typed = true; break }
+	}
+	if !has_typed {
 		return regex_search_for_pattern(ctx, re, s, start, found)
 	}
 	for at := start; at <= len(s); {
@@ -207,6 +211,27 @@ regex_capture_value :: proc(
 	return query.ABSENT, .Ok
 }
 
+@(private)
+for_each_named_capture :: proc(
+	ctx: ^Eval_Ctx,
+	names: []string,
+	s: string,
+	found: []int,
+	capture_types: []Capture_Type,
+	missing_as_null: bool,
+	user: rawptr,
+	fn: proc(ctx: ^Eval_Ctx, name: string, val: query.Value, user: rawptr) -> query.Status,
+) -> query.Status {
+	for g in 1 ..< len(names) {
+		if names[g] == "" || g != query.regex_find_capture_group(names, names[g], found) { continue }
+		cv, cst := regex_capture_value(ctx.h, s, found, g, capture_type_at(capture_types, g))
+		if cst != .Ok { return cst }
+		if missing_as_null && cv.kind == .Absent { cv = query.NULL }
+		if st := fn(ctx, names[g], cv, user); st != .Ok { return st }
+	}
+	return .Ok
+}
+
 // Appends every named capture of `re` from `found` into `caps`, coalescing duplicate Oniguruma names.
 @(private)
 collect_regex_captures :: proc(
@@ -217,13 +242,9 @@ collect_regex_captures :: proc(
 	capture_types: []Capture_Type,
 	caps: ^Pattern_Caps,
 ) -> query.Status {
-	for g in 1 ..< len(names) {
-		if names[g] == "" || g != query.regex_find_capture_group(names, names[g], found) { continue }
-		cv, cst := regex_capture_value(ctx.h, s, found, g, capture_type_at(capture_types, g))
-		if cst != .Ok { return cst }
-		if cs := pattern_caps_put(ctx, caps, names[g], cv); cs != .Ok { return cs }
-	}
-	return .Ok
+	return for_each_named_capture(ctx, names, s, found, capture_types, false, caps, proc(ctx: ^Eval_Ctx, name: string, val: query.Value, user: rawptr) -> query.Status {
+		return pattern_caps_put(ctx, (^Pattern_Caps)(user), name, val)
+	})
 }
 
 @(private = "file")

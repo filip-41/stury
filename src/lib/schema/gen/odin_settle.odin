@@ -29,9 +29,7 @@ widened :: proc "contextless" (kinds: rules.Kinds) -> rules.Kinds {
 
 @(private, optimization_mode = "favor_size")
 is_plain_node :: proc "contextless" (x: ^rules.Node) -> bool {
-	return x.rules == {} && x.array < 0 && x.object < 0 && !x.integer_spelled && !x.has_enum && x.const_of == nil &&
-		len(x.any_of) == 0 && len(x.all_of) == 0 && len(x.one_of) == 0 && x.not == nil && x.cond == {} &&
-		x.ref == nil && x.dynamic_ref == nil && x.unevaluated_items == nil && x.unevaluated_properties == nil
+	return rules.node_bare(x) && !x.integer_spelled && x.ref == nil && x.dynamic_ref == nil
 }
 
 @(private, optimization_mode = "favor_size")
@@ -141,8 +139,9 @@ dynamic_end :: proc(s: ^Source, n: ^rules.Node) -> rules.Node_Index {
 	end := n.dynamic_ref.?
 	if .Dynamic_Static in n.spelled { return end }
 	for a in s.d.anchors {
+		if a.node != end { continue }
 		for b in s.d.anchors {
-			if a.node == end && b.name == a.name && b.node != end {
+			if b.name == a.name && b.node != end {
 				odin_refuse(s, rules.dynamic_keyword(n))
 				return rules.NONE
 			}
@@ -205,11 +204,17 @@ joined_node :: proc(s: ^Source, top: rules.Node_Index, conjuncts: []rules.Node_I
 	if keyword != "" && (len(out.any_of) > 0 || len(out.one_of) > 0 || out.cond != {} || out.not != nil) { odin_refuse(s, keyword); return top }
 	if u, has := t.unevaluated_properties.?; has && .Object in out.kinds {
 		o := s.d.objects[out.object] if out.object >= 0 else rules.Object{additional = rules.NONE, keys = rules.NONE}
-		if o.additional == rules.NONE { o.additional = u; out.object = add_block(&s.d.objects, o) }
+		if o.additional == rules.NONE {
+			for dep in o.dependents { if dep.node != nil { odin_refuse(s, "unevaluatedProperties"); return top } }
+			o.additional = u; out.object = add_block(&s.d.objects, o)
+		}
 	}
 	if u, has := t.unevaluated_items.?; has && .Array in out.kinds {
 		a := s.d.arrays[out.array] if out.array >= 0 else rules.Array{items = rules.NONE}
-		if a.items == rules.NONE { a.items = u; out.array = add_block(&s.d.arrays, a) }
+		if a.items == rules.NONE {
+			if a.contains != nil { odin_refuse(s, "unevaluatedItems"); return top }
+			a.items = u; out.array = add_block(&s.d.arrays, a)
+		}
 	}
 	idx := node_added(s, out)
 	if idx != rules.NONE { if name, named := s.d.names[top]; named { s.d.names[idx] = name } }

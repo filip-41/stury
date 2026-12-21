@@ -15,28 +15,13 @@ FAST_INLINE_FRAMES :: 64
 @(private = "file")
 FAST_INLINE_LABELS :: 16
 
-@(private = "file", rodata)
-FAST_SPACES := "                                                                "
-@(private = "file", rodata)
-FAST_TABS := "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
-
-@(private = "file")
-Fast_Kind :: enum u8 {
-	Body,
-	Literal_Object,
-	Literal_Array,
-	Implicit_Labels,
-	Implicit_Array,
-}
-
 @(private = "file")
 Fast_Frame :: struct {
-	node:     tape.Node_Index,
 	cur:      tape.Node_Index,
 	end:      tape.Node_Index,
 	depth:    int,
 	label_lo: int,
-	kind:     Fast_Kind,
+	kind:     Frame_Kind,
 }
 
 @(private = "file")
@@ -53,7 +38,7 @@ fast_put_indent :: #force_inline proc(out: ^write.Out, oom, buf0, p0, limit0: [^
 				return buf, p, limit, false
 			}
 		}
-		src_p := raw_data(FAST_TABS) if tab else raw_data(FAST_SPACES)
+		src_p := raw_data(INDENT_TABS) if tab else raw_data(INDENT_SPACES)
 		intrinsics.mem_copy_non_overlapping(p, src_p, total)
 		return buf, p[total:], limit, true
 	}
@@ -63,7 +48,7 @@ fast_put_indent :: #force_inline proc(out: ^write.Out, oom, buf0, p0, limit0: [^
 @(private = "file", cold)
 fast_put_indent_wide :: #force_no_inline proc(out: ^write.Out, oom, buf0, p0, limit0: [^]u8, total_in: int, tab: bool) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
-	src_p := raw_data(FAST_TABS) if tab else raw_data(FAST_SPACES)
+	src_p := raw_data(INDENT_TABS) if tab else raw_data(INDENT_SPACES)
 	rem := total_in
 	for rem > 0 {
 		if uintptr(p) > uintptr(limit) {
@@ -122,6 +107,39 @@ fast_put_quoted_key :: #force_inline proc(
 }
 
 @(private = "file", cold)
+fast_decode_node_text :: #force_no_inline proc(
+	doc: ^tape.Document,
+	out: ^write.Out,
+	node: tape.Node_Index,
+	stack_buf: []u8,
+	allocator: runtime.Allocator,
+) -> (s: string, heap_buf: []u8, ok: bool) #no_bounds_check {
+	room := tape.text_room(doc, node)
+	if room <= 0 {
+		s, ok = tape.node_text(doc, node, nil)
+	} else if room <= len(stack_buf) {
+		s, ok = tape.node_text(doc, node, stack_buf[:room])
+	} else {
+		err: runtime.Allocator_Error
+		heap_buf, err = make([]u8, room, allocator)
+		if err != nil {
+			out.err = err
+			return "", nil, false
+		}
+		s, ok = tape.node_text(doc, node, heap_buf)
+	}
+	if !ok {
+		if len(heap_buf) > 0 {
+			delete(heap_buf, allocator)
+			heap_buf = nil
+		}
+		out.err = write.Refused{node, .No_Spelling}
+		return "", nil, false
+	}
+	return s, heap_buf, true
+}
+
+@(private = "file", cold)
 fast_put_string_slow :: #force_no_inline proc(
 	doc: ^tape.Document,
 	out: ^write.Out,
@@ -134,29 +152,16 @@ fast_put_string_slow :: #force_no_inline proc(
 	allocator: runtime.Allocator,
 ) -> (buf, p, limit: [^]u8, ends_hd: bool, ok: bool) #no_bounds_check {
 	write.fast_buf_sync(out, buf0, p0)
-	room := tape.text_room(doc, node)
 	stack_buf: [512]u8 = ---
-	s: string
-	tok_ok: bool
-	if room <= 0 {
-		s, tok_ok = tape.node_text(doc, node, nil)
-	} else if room <= len(stack_buf) {
-		s, tok_ok = tape.node_text(doc, node, stack_buf[:room])
-	} else {
-		heap_buf, err := make([]u8, room, allocator)
-		if err != nil {
-			out.err = err
-			return oom, oom, oom, false, false
-		}
-		defer delete(heap_buf, allocator)
-		s, tok_ok = tape.node_text(doc, node, heap_buf)
-	}
+	s, heap_buf, tok_ok := fast_decode_node_text(doc, out, node, stack_buf[:], allocator)
 	if !tok_ok {
-		out.err = write.Refused{node, .No_Spelling}
 		return oom, oom, oom, false, false
 	}
+	defer if len(heap_buf) > 0 {
+		delete(heap_buf, allocator)
+	}
 	if allow_heredoc && (doc.nodes[node].spelling & SPELLING_HEREDOC_MASK) != 0 {
-		if write_heredoc(out, doc, opts, node, s, depth, .Literal, true, true) {
+		if write_heredoc(out, doc, opts, node, s, depth, .Literal, true) {
 			buf, p, limit = write.fast_buf_reload(out, oom)
 			return buf, p, limit, true, out.err == nil
 		}
@@ -167,6 +172,33 @@ fast_put_string_slow :: #force_no_inline proc(
 	config.write_double_quoted(out, s, false, escape_hcl_templates = true)
 	buf, p, limit = write.fast_buf_reload(out, oom)
 	return buf, p, limit, false, out.err == nil
+}
+
+@(private = "file", cold)
+fast_put_obj_key_slow :: #force_no_inline proc(
+	doc: ^tape.Document,
+	out: ^write.Out,
+	oom: [^]u8,
+	key: tape.Node_Index,
+	buf0, p0: [^]u8,
+	allocator: runtime.Allocator,
+) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
+	write.fast_buf_sync(out, buf0, p0)
+	stack_buf: [512]u8 = ---
+	s, heap_buf, tok_ok := fast_decode_node_text(doc, out, key, stack_buf[:], allocator)
+	if !tok_ok {
+		return oom, oom, oom, false
+	}
+	defer if len(heap_buf) > 0 {
+		delete(heap_buf, allocator)
+	}
+	if is_hcl_ident(s) {
+		write.put(out, transmute([]u8)s)
+	} else {
+		config.write_double_quoted(out, s, false, escape_hcl_templates = true)
+	}
+	buf, p, limit = write.fast_buf_reload(out, oom)
+	return buf, p, limit, out.err == nil
 }
 
 @(private = "file")
@@ -196,50 +228,25 @@ fast_put_obj_key :: #force_inline proc(
 				klen := int(kn.n)
 				intrinsics.mem_copy_non_overlapping(p, src[kn.lo:], klen)
 				p = p[klen:]
-				p[0], p[1], p[2] = ' ', '=', ' '
-				return buf, p[3:], limit, true
+			} else {
+				write.fast_buf_sync(out, buf, p)
+				write.put(out, doc.src[kn.lo:][:kn.n])
+				buf, p, limit = write.fast_buf_reload(out, oom)
+				if out.err != nil {
+					return buf, p, limit, false
+				}
 			}
-			write.fast_buf_sync(out, buf, p)
-			write.put(out, doc.src[kn.lo:][:kn.n])
-			write.put(out, transmute([]u8)string(" = "))
-			buf, p, limit = write.fast_buf_reload(out, oom)
-			return buf, p, limit, out.err == nil
+		} else {
+			buf, p, limit, ok = fast_put_quoted_key(doc, out, oom, nodes, src, key, buf, p, limit, allocator)
+			if !ok {
+				return buf, p, limit, false
+			}
 		}
 	} else {
-		write.fast_buf_sync(out, buf, p)
-		room := tape.text_room(doc, key)
-		stack_buf: [512]u8 = ---
-		s: string
-		tok_ok: bool
-		if room <= 0 {
-			s, tok_ok = tape.node_text(doc, key, nil)
-		} else if room <= len(stack_buf) {
-			s, tok_ok = tape.node_text(doc, key, stack_buf[:room])
-		} else {
-			heap_buf, err := make([]u8, room, allocator)
-			if err != nil {
-				out.err = err
-				return oom, oom, oom, false
-			}
-			defer delete(heap_buf, allocator)
-			s, tok_ok = tape.node_text(doc, key, heap_buf)
+		buf, p, limit, ok = fast_put_obj_key_slow(doc, out, oom, key, buf, p, allocator)
+		if !ok {
+			return buf, p, limit, false
 		}
-		if !tok_ok {
-			out.err = write.Refused{key, .No_Spelling}
-			return oom, oom, oom, false
-		}
-		if is_hcl_ident(s) {
-			write.put(out, transmute([]u8)s)
-		} else {
-			config.write_double_quoted(out, s, false, escape_hcl_templates = true)
-		}
-		write.put(out, transmute([]u8)string(" = "))
-		buf, p, limit = write.fast_buf_reload(out, oom)
-		return buf, p, limit, out.err == nil
-	}
-	buf, p, limit, ok = fast_put_quoted_key(doc, out, oom, nodes, src, key, buf, p, limit, allocator)
-	if !ok {
-		return buf, p, limit, false
 	}
 	if uintptr(p) > uintptr(limit) {
 		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
@@ -446,13 +453,62 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 		return nil
 	}
 
+	fast_open_block :: #force_inline proc(
+		doc: ^tape.Document, out: ^write.Out, oom: [^]u8, nodes: [^]tape.Node, src: [^]u8,
+		labels: [^]tape.Node_Index, llo, l_hi: int, extra_label: tape.Node_Index,
+		val: tape.Node_Index, vn: ^tape.Node, cur_depth: int, tab: bool, unit: int,
+		frames: ^[^]Fast_Frame, f_sp, f_cap: ^int, f_heap: ^bool,
+		buf0, p0, limit0: [^]u8, a: runtime.Allocator,
+	) -> (buf, p, limit: [^]u8, err: write.Error, ok: bool) #no_bounds_check {
+		is_empty := vn.n <= 1
+		buf, p, limit, ok = fast_put_block_header(doc, out, oom, nodes, src, labels, llo, l_hi, extra_label, cur_depth, tab, unit, is_empty, buf0, p0, limit0, a)
+		if !ok {
+			return buf, p, limit, nil, false
+		}
+		if !is_empty {
+			if perr := push_inline(frames, f_sp, f_cap, f_heap, Fast_Frame{
+				cur   = val + 1,
+				end   = val + tape.Node_Index(vn.n),
+				depth = cur_depth + 1,
+				kind  = .Body,
+			}, a); perr != nil {
+				write.fast_buf_sync(out, buf, p)
+				return buf, p, limit, perr, false
+			}
+		}
+		return buf, p, limit, nil, true
+	}
+
+	fast_push_implicit :: #force_inline proc(
+		out: ^write.Out, key, val: tape.Node_Index, vn: ^tape.Node, cur_depth, llo: int,
+		labels: ^[^]tape.Node_Index, l_sp, l_cap: ^int, l_heap: ^bool,
+		frames: ^[^]Fast_Frame, f_sp, f_cap: ^int, f_heap: ^bool,
+		buf, p: [^]u8, a: runtime.Allocator,
+	) -> write.Error #no_bounds_check {
+		if perr := push_inline(labels, l_sp, l_cap, l_heap, key, a); perr != nil {
+			write.fast_buf_sync(out, buf, p)
+			return perr
+		}
+		next_kind := Frame_Kind.Implicit_Labels if vn.kind == .Object else .Implicit_Array
+		if perr := push_inline(frames, f_sp, f_cap, f_heap, Fast_Frame{
+			cur      = val + 1,
+			end      = val + tape.Node_Index(vn.n),
+			depth    = cur_depth,
+			label_lo = llo,
+			kind     = next_kind,
+		}, a); perr != nil {
+			write.fast_buf_sync(out, buf, p)
+			return perr
+		}
+		return nil
+	}
+
 	root := opts.node
 	rn := &nodes[root]
 	if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
 		return write.Refused{root, .Partial}
 	}
 	frames[0] = {
-		node  = root,
 		cur   = root + 1,
 		end   = root + tape.Node_Index(rn.n),
 		depth = 0,
@@ -511,22 +567,13 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 				write.fast_buf_sync(out, buf, p)
 				return write.Refused{elem, .Partial}
 			}
-			is_empty := en.n <= 1
-			buf, p, limit, ok = fast_put_block_header(doc, out, oom, nodes, src, labels, f.label_lo, l_sp, tape.NO_NODE, cur_depth, tab, unit, is_empty, buf, p, limit, allocator)
+			perr: write.Error
+			buf, p, limit, perr, ok = fast_open_block(doc, out, oom, nodes, src, labels, f.label_lo, l_sp, tape.NO_NODE, elem, en, cur_depth, tab, unit, &frames, &f_sp, &f_cap, &f_heap, buf, p, limit, allocator)
+			if perr != nil {
+				return perr
+			}
 			if !ok {
 				break
-			}
-			if !is_empty {
-				if err := push_inline(&frames, &f_sp, &f_cap, &f_heap, Fast_Frame{
-					node  = elem,
-					cur   = elem + 1,
-					end   = elem + tape.Node_Index(en.n),
-					depth = cur_depth + 1,
-					kind  = .Body,
-				}, allocator); err != nil {
-					write.fast_buf_sync(out, buf, p)
-					return err
-				}
 			}
 			continue
 		}
@@ -542,42 +589,19 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 			}
 			st := vn.spelling & tape.CONTAINER_STYLE
 			if vn.kind == .Object && st == STYLE_BLOCK {
-				is_empty := vn.n <= 1
-				buf, p, limit, ok = fast_put_block_header(doc, out, oom, nodes, src, labels, f.label_lo, l_sp, key, cur_depth, tab, unit, is_empty, buf, p, limit, allocator)
+				perr: write.Error
+				buf, p, limit, perr, ok = fast_open_block(doc, out, oom, nodes, src, labels, f.label_lo, l_sp, key, val, vn, cur_depth, tab, unit, &frames, &f_sp, &f_cap, &f_heap, buf, p, limit, allocator)
+				if perr != nil {
+					return perr
+				}
 				if !ok {
 					break
-				}
-				if !is_empty {
-					if err := push_inline(&frames, &f_sp, &f_cap, &f_heap, Fast_Frame{
-						node  = val,
-						cur   = val + 1,
-						end   = val + tape.Node_Index(vn.n),
-						depth = cur_depth + 1,
-						kind  = .Body,
-					}, allocator); err != nil {
-						write.fast_buf_sync(out, buf, p)
-						return err
-					}
 				}
 				continue
 			}
 			// Nested implicit label map or promoted block array.
-			llo := f.label_lo
-			if err := push_inline(&labels, &l_sp, &l_cap, &l_heap, key, allocator); err != nil {
-				write.fast_buf_sync(out, buf, p)
-				return err
-			}
-			next_kind := Fast_Kind.Implicit_Labels if vn.kind == .Object else .Implicit_Array
-			if err := push_inline(&frames, &f_sp, &f_cap, &f_heap, Fast_Frame{
-				node     = val,
-				cur      = val + 1,
-				end      = val + tape.Node_Index(vn.n),
-				depth    = cur_depth,
-				label_lo = llo,
-				kind     = next_kind,
-			}, allocator); err != nil {
-				write.fast_buf_sync(out, buf, p)
-				return err
+			if perr := fast_push_implicit(out, key, val, vn, cur_depth, f.label_lo, &labels, &l_sp, &l_cap, &l_heap, &frames, &f_sp, &f_cap, &f_heap, buf, p, allocator); perr != nil {
+				return perr
 			}
 			continue
 		}
@@ -604,48 +628,25 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 			}
 			st := vn.spelling & tape.CONTAINER_STYLE
 			if vn.kind == .Object && st == STYLE_BLOCK {
-				is_empty := vn.n <= 1
 				llo := l_sp
 				if err := push_inline(&labels, &l_sp, &l_cap, &l_heap, key, allocator); err != nil {
 					write.fast_buf_sync(out, buf, p)
 					return err
 				}
-				buf, p, limit, ok = fast_put_block_header(doc, out, oom, nodes, src, labels, llo, l_sp, tape.NO_NODE, cur_depth, tab, unit, is_empty, buf, p, limit, allocator)
+				perr: write.Error
+				buf, p, limit, perr, ok = fast_open_block(doc, out, oom, nodes, src, labels, llo, l_sp, tape.NO_NODE, val, vn, cur_depth, tab, unit, &frames, &f_sp, &f_cap, &f_heap, buf, p, limit, allocator)
 				l_sp = llo
+				if perr != nil {
+					return perr
+				}
 				if !ok {
 					break
-				}
-				if !is_empty {
-					if err := push_inline(&frames, &f_sp, &f_cap, &f_heap, Fast_Frame{
-						node  = val,
-						cur   = val + 1,
-						end   = val + tape.Node_Index(vn.n),
-						depth = cur_depth + 1,
-						kind  = .Body,
-					}, allocator); err != nil {
-						write.fast_buf_sync(out, buf, p)
-						return err
-					}
 				}
 				continue
 			}
 			if st == STYLE_IMPLICIT {
-				llo := l_sp
-				if err := push_inline(&labels, &l_sp, &l_cap, &l_heap, key, allocator); err != nil {
-					write.fast_buf_sync(out, buf, p)
-					return err
-				}
-				next_kind := Fast_Kind.Implicit_Labels if vn.kind == .Object else .Implicit_Array
-				if err := push_inline(&frames, &f_sp, &f_cap, &f_heap, Fast_Frame{
-					node     = val,
-					cur      = val + 1,
-					end      = val + tape.Node_Index(vn.n),
-					depth    = cur_depth,
-					label_lo = llo,
-					kind     = next_kind,
-				}, allocator); err != nil {
-					write.fast_buf_sync(out, buf, p)
-					return err
+				if perr := fast_push_implicit(out, key, val, vn, cur_depth, l_sp, &labels, &l_sp, &l_cap, &l_heap, &frames, &f_sp, &f_cap, &f_heap, buf, p, allocator); perr != nil {
+					return perr
 				}
 				continue
 			}
@@ -719,7 +720,6 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 		p[1] = '\n'
 		p = p[2:]
 		if err := push_inline(&frames, &f_sp, &f_cap, &f_heap, Fast_Frame{
-			node  = val,
 			cur   = val + 1,
 			end   = val + tape.Node_Index(vn.n),
 			depth = cur_depth + 1,

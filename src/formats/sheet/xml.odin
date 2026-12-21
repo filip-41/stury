@@ -55,7 +55,6 @@ Xml_Reader :: struct {
 	max_depth:      int,
 	depth:          int,
 	n_attrs:        int,
-	lax_utf8:       bool,
 	tolerated:      bool,
 	saw_root:       bool,
 	closed_root:    bool,
@@ -110,7 +109,6 @@ xml_reader_init :: proc(
 	r.max_depth = cap_d
 	r.depth = 0
 	r.n_attrs = 0
-	r.lax_utf8 = lax_utf8
 	r.tolerated = tolerated
 	r.saw_root = false
 	r.closed_root = false
@@ -131,8 +129,6 @@ xml_reader_destroy :: proc(r: ^Xml_Reader) {
 	delete(r.overflow_attrs)
 	r.overflow_stack = {}
 	r.overflow_attrs = {}
-	r.depth = 0
-	r.n_attrs = 0
 }
 
 @(private)

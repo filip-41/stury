@@ -12,7 +12,6 @@ import "stury:lib/ops/write"
 
 Write_Options :: write.Options
 Write_Error :: write.Error
-Token_Kind :: write.Token_Kind
 Refused :: write.Refused
 
 // Writes value `opts.node` of `doc` as MessagePack of `spec` in a buffer from `allocator`.
@@ -36,13 +35,13 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		return {}, err
 	}
 	strict := Spec(spec) == .Compact
-	if !strict || doc.format == as(.Compact) {
+	is_msgpack := read_as_msgpack(doc)
+	if is_msgpack && (!strict || doc.format == as(.Compact)) {
 		if text, whole := verbatim_item(doc, opts); whole {
 			write.put(out, text)
 			return doc.present - {.Tag, .Tag_Number}, out.err
 		}
 	}
-	is_msgpack := read_as_msgpack(doc)
 	tabular := doc.ext != nil && doc.ext.format != nil
 	has_facts := doc.present & {.Tag, .Tag_Number} != {} || (!is_msgpack && .Dates in doc.flags)
 	if !opts.sort_keys && !tabular && .Held not_in doc.flags && (opts.node == tape.ROOT || doc.present == {}) && (is_msgpack || (doc.format != nil && doc.format.number != nil)) {
@@ -81,7 +80,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 
 @(private = "file")
 verbatim_item :: proc "contextless" (doc: ^tape.Document, opts: Write_Options) -> (text: []u8, whole: bool) {
-	if !read_as_msgpack(doc) || opts.node != tape.ROOT || opts.sort_keys || len(doc.nodes) == 0 {
+	if opts.node != tape.ROOT || opts.sort_keys || len(doc.nodes) == 0 {
 		return nil, false
 	}
 	root := doc.nodes[0]
@@ -171,7 +170,7 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 			w.err = err
 			return true, false
 		}
-		if perr := put_mp_ext_out(out, doc, s.node, t, tag_fact, ext_type, is_msgpack && !strict); perr != nil {
+		if perr := put_mp_ext_out(out, doc, s.node, tape.span_bytes(doc, t.lo, t.n), tag_fact, ext_type, is_msgpack && !strict); perr != nil {
 			w.err = perr
 			return true, false
 		}
@@ -230,7 +229,6 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 				return true, true
 			}
 		}
-		unknown += {.Tag_Number}
 	}
 	if (is_dt_tag || is_dt_num) && (t.kind == .String || t.kind == .Plain) {
 		if text, tok := write.text_of(w, s.node); tok {
@@ -252,22 +250,30 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 		} else {
 			return true, false
 		}
-		if is_dt_tag {
-			unknown += {.Tag}
-		}
-		if is_dt_num {
-			unknown += {.Tag_Number}
-		}
-	} else {
-		if is_dt_tag {
-			unknown += {.Tag}
-		}
-		if is_dt_num || epoch_num {
-			unknown += {.Tag_Number}
-		}
+	}
+	if is_dt_tag {
+		unknown += {.Tag}
+	}
+	if is_dt_num || epoch_num {
+		unknown += {.Tag_Number}
 	}
 	lost^ += unknown
 	return false, true
+}
+
+@(private = "file")
+put_blob :: #force_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, data: []u8, $IS_BYTES: bool) -> bool {
+	if u64(len(data)) > u64(max(u32)) {
+		w.err = write.Refused{at, .No_Spelling}
+		return false
+	}
+	when IS_BYTES {
+		put_bin_head(out, u32(len(data)))
+	} else {
+		put_str_head(out, u32(len(data)))
+	}
+	write.put(out, data)
+	return true
 }
 
 @(private = "file")
@@ -276,14 +282,7 @@ put_cell_key :: proc(out: ^write.Out, w: ^write.Tree) -> bool {
 	if !ok {
 		return false
 	}
-	if u64(len(s)) > u64(max(u32)) {
-		at := write.tree_parent(w)
-		w.err = write.Refused{at, .No_Spelling}
-		return false
-	}
-	put_str_head(out, u32(len(s)))
-	write.put(out, transmute([]u8)s)
-	return true
+	return put_blob(out, w, write.tree_parent(w), transmute([]u8)s, false)
 }
 
 @(private = "file")
@@ -291,28 +290,7 @@ put_key :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, strict, is
 	t := w.nodes[at]
 	#partial switch t.kind {
 	case .Number:
-		if is_msgpack && !strict {
-			write.put(out, tape.span_bytes(w.doc, t.lo, t.n))
-			return true
-		}
-		n, ok := tape.node_number(w.doc, at)
-		if !ok {
-			if w.err == nil {
-				w.err = write.Refused{at, .No_Spelling}
-			}
-			return false
-		}
-		#partial switch n.kind {
-		case .Int:
-			put_i64(out, i64(n.bits))
-			return true
-		case .Uint:
-			put_u64(out, n.bits)
-			return true
-		case:
-			w.err = write.Refused{at, .No_Spelling}
-			return false
-		}
+		return put_number(out, w, at, t, strict, is_msgpack, false)
 	case .Bytes, .String, .Plain:
 		return put_scalar(out, w, at, strict, is_msgpack)
 	case:
@@ -332,13 +310,14 @@ put_scalar :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, strict,
 	case .True:
 		write.put_byte(out, 0xc3)
 	case .Number:
-		return put_number(out, w, at, t, strict, is_msgpack)
+		return put_number(out, w, at, t, strict, is_msgpack, true)
 	case .Bytes:
-		// Read raw binary payload directly so `.Bytes` map keys (whose `decode` emits base64) preserve raw bytes;
-		// foreign chunked binary values (`SPELLING_DECODE`) decode through `write.text_of`.
+		// Decode foreign chunked `.Bytes` with `role = .Value` so CBOR indefinite keys strip chunk headers without base64.
 		raw: []u8
-		if t.role == .Value && !is_msgpack && t.spelling & tape.SPELLING_DECODE != 0 {
-			s, ok := write.text_of(w, at)
+		if !is_msgpack && t.spelling & tape.SPELLING_DECODE != 0 {
+			vt := t
+			vt.role = .Value
+			s, ok := write.text_of_token(w, vt)
 			if !ok {
 				return false
 			}
@@ -346,23 +325,13 @@ put_scalar :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, strict,
 		} else {
 			raw = tape.span_bytes(w.doc, t.lo, t.n)
 		}
-		if u64(len(raw)) > u64(max(u32)) {
-			w.err = write.Refused{at, .No_Spelling}
-			return false
-		}
-		put_bin_head(out, u32(len(raw)))
-		write.put(out, raw)
+		return put_blob(out, w, at, raw, true)
 	case .String, .Plain:
 		s, ok := write.text_of(w, at)
 		if !ok {
 			return false
 		}
-		if u64(len(s)) > u64(max(u32)) {
-			w.err = write.Refused{at, .No_Spelling}
-			return false
-		}
-		put_str_head(out, u32(len(s)))
-		write.put(out, transmute([]u8)s)
+		return put_blob(out, w, at, transmute([]u8)s, false)
 	case:
 		w.err = write.Refused{at, .No_Spelling}
 		return false
@@ -371,7 +340,7 @@ put_scalar :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, strict,
 }
 
 @(private = "file")
-put_number :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape.Node, strict, is_msgpack: bool) -> bool {
+put_number :: #force_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape.Node, strict, is_msgpack: bool, $ALLOW_FLOAT: bool) -> bool {
 	if is_msgpack && !strict {
 		write.put(out, tape.span_bytes(w.doc, t.lo, t.n))
 		return true
@@ -391,8 +360,10 @@ put_number :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape
 		put_u64(out, n.bits)
 		return true
 	case .Float:
-		put_float_bits(out, n.bits)
-		return true
+		when ALLOW_FLOAT {
+			put_float_bits(out, n.bits)
+			return true
+		}
 	}
 	if w.err == nil {
 		w.err = write.Refused{at, .No_Spelling}

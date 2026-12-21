@@ -370,77 +370,28 @@ apply_set_op :: proc(
 		seen: query.Value_Set
 		query.value_set_init(&seen, h)
 		defer query.value_set_destroy(&seen)
-		for i in 0 ..< len(acc^) {
-			if !tick_step(&run.ec) {
-				run.err_msg = run.ec.err_msg
-				return run.ec.end
-			}
-			r := acc[i]
-			_, added, st := query.value_set_add(&seen, r)
-			if st != .Ok {
-				return map_heap_end(h)
-			}
-			if added {
-				if _, aerr := append(&next, r); aerr != nil {
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
+		for src in ([2]^[dynamic]query.Value{acc, rhs}) {
+			for i in 0 ..< len(src^) {
+				if !tick_step(&run.ec) {
+					run.err_msg = run.ec.err_msg
+					return run.ec.end
 				}
-				acc[i] = query.ABSENT
-			}
-		}
-		for i in 0 ..< len(rhs^) {
-			if !tick_step(&run.ec) {
-				run.err_msg = run.ec.err_msg
-				return run.ec.end
-			}
-			r := rhs[i]
-			_, added, st := query.value_set_add(&seen, r)
-			if st != .Ok {
-				return map_heap_end(h)
-			}
-			if added {
-				if _, aerr := append(&next, r); aerr != nil {
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
+				r := src[i]
+				_, added, st := query.value_set_add(&seen, r)
+				if st != .Ok {
+					return map_heap_end(h)
 				}
-				rhs[i] = query.ABSENT
+				if added {
+					if _, aerr := append(&next, r); aerr != nil {
+						run.err_msg = "memory budget exceeded"
+						return .Exceeded
+					}
+					src[i] = query.ABSENT
+				}
 			}
 		}
 
-	case .Except:
-		rhs_set: query.Value_Set
-		query.value_set_init(&rhs_set, h)
-		defer query.value_set_destroy(&rhs_set)
-		for r in rhs^ {
-			if !tick_step(&run.ec) {
-				run.err_msg = run.ec.err_msg
-				return run.ec.end
-			}
-			if _, _, st := query.value_set_add(&rhs_set, r); st != .Ok {
-				return map_heap_end(h)
-			}
-		}
-		for i in 0 ..< len(acc^) {
-			if !tick_step(&run.ec) {
-				run.err_msg = run.ec.err_msg
-				return run.ec.end
-			}
-			r := acc[i]
-			// Inserting `r` into `rhs_set` both rejects rows present in `rhs` and deduplicates `acc`.
-			_, added, st := query.value_set_add(&rhs_set, r)
-			if st != .Ok {
-				return map_heap_end(h)
-			}
-			if added {
-				if _, aerr := append(&next, r); aerr != nil {
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
-				}
-				acc[i] = query.ABSENT
-			}
-		}
-
-	case .Intersect, .Intersect_All, .Except_All:
+	case .Except, .Intersect, .Intersect_All, .Except_All:
 		rhs_set: query.Value_Set
 		query.value_set_init(&rhs_set, h)
 		defer query.value_set_destroy(&rhs_set)
@@ -461,29 +412,37 @@ apply_set_op :: proc(
 				return run.ec.end
 			}
 			r := acc[i]
-			idx, found, st := query.value_set_find(&rhs_set, r)
-			if st != .Ok {
-				return map_heap_end(h)
-			}
 			keep := false
-			switch op {
-			case .Intersect:
-				if found && rhs_set.entries[idx].count > 0 {
-					rhs_set.entries[idx].count = 0
-					keep = true
+			if op == .Except {
+				// Inserting `r` into `rhs_set` both rejects rows present in `rhs` and deduplicates `acc`.
+				_, added, st := query.value_set_add(&rhs_set, r)
+				if st != .Ok {
+					return map_heap_end(h)
 				}
-			case .Intersect_All:
-				if found && rhs_set.entries[idx].count > 0 {
-					rhs_set.entries[idx].count -= 1
-					keep = true
+				keep = added
+			} else {
+				idx, found, st := query.value_set_find(&rhs_set, r)
+				if st != .Ok {
+					return map_heap_end(h)
 				}
-			case .Except_All:
-				if found && rhs_set.entries[idx].count > 0 {
-					rhs_set.entries[idx].count -= 1
-				} else {
-					keep = true
+				#partial switch op {
+				case .Intersect:
+					if found && rhs_set.entries[idx].count > 0 {
+						rhs_set.entries[idx].count = 0
+						keep = true
+					}
+				case .Intersect_All:
+					if found && rhs_set.entries[idx].count > 0 {
+						rhs_set.entries[idx].count -= 1
+						keep = true
+					}
+				case .Except_All:
+					if found && rhs_set.entries[idx].count > 0 {
+						rhs_set.entries[idx].count -= 1
+					} else {
+						keep = true
+					}
 				}
-			case .None, .Union, .Union_All, .Except:
 			}
 			if keep {
 				if _, aerr := append(&next, r); aerr != nil {
@@ -649,23 +608,9 @@ exec_union_stmt :: proc(
 		}
 	}
 
-	eff_set_limit := s.set_limit
-	if s.has_set_limit {
-		v, ok := resolve_limit_param_val(&run.ec, s.set_limit_param, s.set_limit, true)
-		if !ok {
-			run.err_msg = run.ec.err_msg
-			return .Failed
-		}
-		eff_set_limit = v
-	}
-	eff_set_offset := s.set_offset
-	if s.has_set_offset {
-		v, ok := resolve_limit_param_val(&run.ec, s.set_offset_param, s.set_offset, false)
-		if !ok {
-			run.err_msg = run.ec.err_msg
-			return .Failed
-		}
-		eff_set_offset = v
+	eff_set_limit, eff_set_offset, lok := resolve_set_limit_offset(run, s)
+	if !lok {
+		return .Failed
 	}
 
 	uc := Union_Ctx{
@@ -708,14 +653,7 @@ exec_union_stmt :: proc(
 	}
 
 	// Pre-populate `lead_cols` and borrowed `lead_key_vals` when lead branch has no `*`/`t.*`.
-	lead_has_star := false
-	for item in s.items {
-		if item.kind != .Expr {
-			lead_has_star = true
-			break
-		}
-	}
-	if !lead_has_star && len(s.items) > 0 {
+	if !items_have_star(s.items) && len(s.items) > 0 {
 		if reserve(&uc.lead_cols, len(s.items)) != nil || reserve(&uc.lead_key_vals, len(s.items)) != nil {
 			run.err_msg = "memory budget exceeded"
 			return .Exceeded

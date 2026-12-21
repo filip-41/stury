@@ -220,8 +220,8 @@ an_element_names_its_namespace_and_content :: proc(t: ^testing.T) {
 	}
 	p, _ := testkit.member_at(&doc, {"p"})
 	testing.expect_value(t, testkit.scalar_text(&doc, p - 1), "p")
-	content_str, has_content := tape.markup_content(&doc, p, context.temp_allocator)
-	testing.expect(t, has_content)
+	content_str, content_st := tape.markup_content(&doc, p, context.temp_allocator)
+	testing.expect_value(t, content_st, tape.Text_Decode_Status.Ok)
 	testing.expect_value(t, content_str, "abcd")
 	ns, has_ns := tape.namespace(&doc, p)
 	testing.expect_value(t, has_ns, tape.Presence.Found)
@@ -281,6 +281,17 @@ every_entry_point_and_fragment_options :: proc(t: ^testing.T) {
 	txt, has_t := testkit.member_at(&d_frag, {"#text"})
 	testing.expect(t, has_t)
 	testing.expect_value(t, testkit.scalar_text(&d_frag, txt), "<p>12</p>")
+
+	for ns_in in ([?]string{"<noscript><p>12</p></noscript>", `<noscript class="x"><p>12</p></noscript>`}) {
+		d_ns, ns_err := html.build_fragment(transmute([]u8)ns_in, {scripting = true}, {}, context.temp_allocator)
+		testing.expect_value(t, ns_err, nil)
+		he, has_he := tape.Html_Ext{}, false
+		if d_ns.ext != nil { he, has_he = d_ns.ext.format.(tape.Html_Ext) }
+		testing.expect(t, has_he && he.scripting)
+		ns_out, _, ns_werr := html.write(&d_ns, .Fragment, {}, context.temp_allocator)
+		testing.expect_value(t, ns_werr, nil)
+		testing.expect_value(t, string(ns_out), ns_in)
+	}
 
 	// `dups = .Refuse` on repeated siblings.
 	rep := transmute([]u8)string("<a>1</a><a>2</a>")

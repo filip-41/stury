@@ -74,6 +74,7 @@ Compression_Codec :: enum i32 {
 	Lz4_Raw      = 7,
 }
 
+@(private)
 Page_Type :: enum i32 {
 	Data_Page       = 0,
 	Index_Page      = 1,
@@ -114,36 +115,41 @@ Logical_Type :: struct {
 	time_unit:  Time_Unit, // Time / Timestamp
 }
 
+@(private)
+Column_Order :: enum u8 {
+	Unknown,
+	Type_Defined,
+}
+
 Schema_Element :: struct {
-	name:              string,
-	name_invalid_utf8: bool,
-	has_type:          bool,
-	phys_type:         Physical_Type,
-	type_length:       i32,
-	repetition:        Repetition_Type,
-	num_children:      i32,
-	has_children:      bool,
-	converted:         Converted_Type,
-	scale:             i32,
-	precision:         i32,
-	field_id:          i32,
-	has_field_id:      bool,
-	logical:           Logical_Type,
+	name:         string,
+	has_type:     bool,
+	phys_type:    Physical_Type,
+	type_length:  i32,
+	repetition:   Repetition_Type,
+	num_children: i32,
+	has_children: bool,
+	converted:    Converted_Type,
+	scale:        i32,
+	precision:    i32,
+	logical:      Logical_Type,
 }
 
+@(private)
 Statistics :: struct {
-	has_min:         bool,
-	has_max:         bool,
-	has_null_count:  bool,
-	has_distinct:    bool,
-	is_legacy:       bool, // true when populated from deprecated `min`/`max` (fields 2/1) rather than `min_value`/`max_value` (6/5)
-	legacy_minmax:   bool, // writer flag: also emit legacy `max`/`min` (fields 1/2) alongside `max_value`/`min_value` (omitted for unsigned ints)
-	min_value:       []u8,
-	max_value:       []u8,
-	null_count:      i64,
-	distinct_count:  i64,
+	has_min:        bool,
+	has_max:        bool,
+	has_null_count: bool,
+	has_distinct:   bool,
+	is_legacy:      bool, // reader flag: true when populated from deprecated `min`/`max` (fields 2/1) rather than `min_value`/`max_value` (6/5)
+	legacy_minmax:  bool, // writer flag: also emit legacy `max`/`min` (fields 1/2) alongside `max_value`/`min_value` (omitted for unsigned ints)
+	min_value:      []u8,
+	max_value:      []u8,
+	null_count:     i64,
+	distinct_count: i64,
 }
 
+@(private)
 Column_Meta_Data :: struct {
 	phys_type:               Physical_Type,
 	encodings:               []Encoding,
@@ -153,14 +159,13 @@ Column_Meta_Data :: struct {
 	total_uncompressed_size: i64,
 	total_compressed_size:   i64,
 	data_page_offset:        i64,
-	index_page_offset:       i64,
-	has_index_page:          bool,
 	dictionary_page_offset:  i64,
 	has_dictionary_page:     bool,
 	statistics:              Statistics,
 	has_statistics:          bool,
 }
 
+@(private)
 Column_Chunk :: struct {
 	file_path:   string,
 	file_offset: i64,
@@ -168,6 +173,7 @@ Column_Chunk :: struct {
 	has_meta:    bool,
 }
 
+@(private)
 Row_Group :: struct {
 	columns:               []Column_Chunk,
 	total_byte_size:       i64,
@@ -189,6 +195,7 @@ File_Meta_Data :: struct {
 	row_groups:         []Row_Group,
 	key_value_metadata: []Key_Value,
 	created_by:         string,
+	column_orders:      []Column_Order,
 	allocator:          runtime.Allocator,
 }
 
@@ -204,7 +211,6 @@ Data_Page_Header :: struct {
 Dictionary_Page_Header :: struct {
 	num_values: i32,
 	encoding:   Encoding,
-	is_sorted:  bool,
 }
 
 @(private)
@@ -301,6 +307,7 @@ destroy_file_meta :: proc(m: ^File_Meta_Data) {
 	delete(m.row_groups, a)
 	destroy_key_value_metadata(m.key_value_metadata, a)
 	delete(m.created_by, a)
+	delete(m.column_orders, a)
 	m^ = {}
 }
 

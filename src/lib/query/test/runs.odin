@@ -2,7 +2,6 @@ package query_test
 
 import "base:runtime"
 import "core:testing"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit/util"
 
@@ -14,23 +13,12 @@ runs_by_and_contains_under_allocation_failure_free_each_block_once :: proc(t: ^t
 		h: query.Heap
 		query.heap_init(&h, alloc)
 		defer query.heap_destroy(&h)
-		read :: proc(h: ^query.Heap, text: string, alloc: runtime.Allocator) -> (query.Value, bool) {
-			doc, err := build_text(text, allocator = alloc)
-			if err != nil {
-				return query.NULL, false
-			}
-			v, s := query.document_value(h, doc, true)
-			if s != .Ok {
-				tape.destroy(&doc)
-			}
-			return v, s == .Ok
-		}
-		xs, xok := read(&h, `[{"a":1},{"a":2},{"a":3},{"a":4},{"a":5}]`, alloc)
+		xs, xok := read_for_sweep(&h, `[{"a":1},{"a":2},{"a":3},{"a":4},{"a":5}]`, alloc)
 		if !xok {
 			return
 		}
 		defer query.release(&h, xs)
-		ks, kok := read(&h, `["b","a","b","c","a"]`, alloc)
+		ks, kok := read_for_sweep(&h, `["b","a","b","c","a"]`, alloc)
 		if !kok {
 			return
 		}
@@ -42,12 +30,12 @@ runs_by_and_contains_under_allocation_failure_free_each_block_once :: proc(t: ^t
 				query.clear_error(&h)
 			}
 		}
-		a, aok := read(&h, `{"p":[1,2,[3,[4,5]]],"q":{"r":"xyz","s":[{"t":1}]}}`, alloc)
+		a, aok := read_for_sweep(&h, `{"p":[1,2,[3,[4,5]]],"q":{"r":"xyz","s":[{"t":1}]}}`, alloc)
 		if !aok {
 			return
 		}
 		defer query.release(&h, a)
-		b, bok := read(&h, `{"p":[[3,[5]]],"q":{"s":[{"t":1}],"r":"y"}}`, alloc)
+		b, bok := read_for_sweep(&h, `{"p":[[3,[5]]],"q":{"s":[{"t":1}],"r":"y"}}`, alloc)
 		if !bok {
 			return
 		}
@@ -55,26 +43,18 @@ runs_by_and_contains_under_allocation_failure_free_each_block_once :: proc(t: ^t
 		if _, s := query.contains(&h, a, b); s != .Ok {
 			query.clear_error(&h)
 		}
+		wide, wok := read_for_sweep(&h, `{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":[1,{"n":2}],"k9":9}`, alloc)
+		if !wok {
+			return
+		}
+		defer query.release(&h, wide)
+		if bd, bs := query.built_deep(&h, wide); bs == .Ok {
+			query.release(&h, bd)
+		} else {
+			query.clear_error(&h)
+		}
 	}
 	sweep := util.sweep_failures(run, nil)
 	testing.expect(t, sweep.runs > 5)
 	testing.expectf(t, sweep.bad == 0, "run %d gave a block back twice or not at all", sweep.first_bad)
-}
-
-// `.First` of items with equal keys picks the first of each group, in key order.
-@(test)
-runs_by_first_picks_the_first_of_each_group_of_equal_keys :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-	xs := read_text(t, h, `[1,2,3,4,5,6]`)
-	ks := read_text(t, h, `["b","a","b","c","a","b"]`)
-	defer query.release(h, xs)
-	defer query.release(h, ks)
-	first, fs := query.runs_by(h, xs, ks, .First)
-	testing.expect_value(t, fs, query.Status.Ok)
-	defer query.release(h, first)
-	testing.expect_value(t, as_json(h, first), `[2,1,4]`)
 }

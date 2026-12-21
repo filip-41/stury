@@ -42,7 +42,7 @@ text_decoded :: #force_inline proc "contextless" (src: []u8, t: tape.Node, buf: 
 		return number5_text(src, t, buf)
 	}
 	// An escape decodes to no more bytes than it spells, so a buffer as long as the span holds the text.
-	if int(t.n) > len(buf) {
+	if u64(t.n) > u64(len(buf)) {
 		return "", false
 	}
 	if t.spelling & (SPELLING_JSON5 | tape.SPELLING_LAX) != 0 {
@@ -63,7 +63,7 @@ text_decoded :: #force_inline proc "contextless" (src: []u8, t: tape.Node, buf: 
 // Decodes the text of a `SPELLING_LAX` string node, reading each maximal subpart of an ill-formed sequence as U+FFFD.
 @(private = "file", cold)
 text_lax :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: string, ok: bool) {
-	if decode_room(src, t, nil) > len(buf) {
+	if r := decode_room(src, t, nil); r < 0 || r > len(buf) {
 		return "", false
 	}
 	lo, hi := t.lo, t.lo + u64(t.n)
@@ -106,7 +106,7 @@ decode_bytes :: #force_inline proc "contextless" (dst: []u8, w: int, src: []u8, 
 // Copies the character whose lead `base[p]` is past ASCII to `out[w:]`, or writes U+FFFD for the maximal subpart of an
 // ill-formed sequence, and returns the ends in `out` and in `base`. `out` has room for three bytes per byte of `base`
 // read.
-@(private, cold)
+@(private = "file", cold)
 decode_lax_char :: #force_no_inline proc "contextless" (base: [^]u8, p, end: u64, out: [^]u8, w: int) -> (int, u64) #no_bounds_check {
 	n, q := spell.utf8_lax(base[p:], base[end:], out[w:])
 	return w + n, u64(intrinsics.ptr_sub(q, base))
@@ -114,7 +114,7 @@ decode_lax_char :: #force_no_inline proc "contextless" (base: [^]u8, p, end: u64
 
 // Decodes the escape at `base[p]` into `out[w:]` and returns the ends in `out` and in `base`. A backslash that ends
 // the text spells itself.
-@(private)
+@(private = "file")
 decode_escape :: #force_inline proc "contextless" (base: [^]u8, p, end: u64, out: [^]u8, w: int) -> (int, u64) #no_bounds_check {
 	if p + 1 >= end {
 		out[w] = '\\'
@@ -149,28 +149,20 @@ decode_vec16 :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (stri
 			continue
 		}
 		w, p = decode_escape(base, p + k, end, out, w + int(k))
-		// Drain consecutive escapes and short 1..3 byte literal runs inline to avoid overlapping 16-byte
+		// Drain consecutive escapes and short 0..3 byte literal runs inline to avoid overlapping 16-byte
 		// load/store-forwarding stalls on dense escape runs.
-		for p < end {
-			c := base[p]
-			if c == '\\' {
-				w, p = decode_escape(base, p, end, out, w)
-				continue
-			}
-			if p + 1 < end && base[p + 1] == '\\' {
-				out[w] = c
-				w, p = decode_escape(base, p + 1, end, out, w + 1)
-				continue
-			}
-			if p + 2 < end && base[p + 2] == '\\' {
-				out[w], out[w + 1] = c, base[p + 1]
-				w, p = decode_escape(base, p + 2, end, out, w + 2)
-				continue
-			}
-			if p + 3 < end && base[p + 3] == '\\' {
-				out[w], out[w + 1], out[w + 2] = c, base[p + 1], base[p + 2]
-				w, p = decode_escape(base, p + 3, end, out, w + 3)
-				continue
+		drain: for p < end {
+			lim := min(p + 4, end)
+			for j := p; j < lim; j += 1 {
+				if base[j] == '\\' {
+					for p < j {
+						out[w] = base[p]
+						w += 1
+						p += 1
+					}
+					w, p = decode_escape(base, p, end, out, w)
+					continue drain
+				}
 			}
 			break
 		}
@@ -201,7 +193,7 @@ decode_blocks :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (str
 		rem := end - p
 		if m == 0 {
 			if rem < 64 {
-				copy_run(buf, w, base, int(p), int(rem))
+				kernel.copy_short(out[w:], base[p:], int(rem))
 				w += int(rem)
 				break
 			}
@@ -220,7 +212,7 @@ decode_blocks :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (str
 				break
 			}
 			if k > cur {
-				copy_run(buf, w, base, int(p + cur), int(k - cur))
+				kernel.copy_short(out[w:], base[p + cur:], int(k - cur))
 				w += int(k - cur)
 			}
 			next: u64
@@ -239,7 +231,7 @@ decode_blocks :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (str
 		}
 		take := min(u64(64), rem)
 		if cur < take {
-			copy_run(buf, w, base, int(p + cur), int(take - cur))
+			kernel.copy_short(out[w:], base[p + cur:], int(take - cur))
 			w += int(take - cur)
 		}
 		p += take
@@ -294,35 +286,6 @@ decode_lone_surrogate :: #force_no_inline proc "contextless" (out: [^]u8, w: int
 	return w + 3, p + 6
 }
 
-// Copies `n` bytes from `src[p:]` to `dst[w:]`, 16 bytes per store while they fit.
-@(private = "file")
-copy_run :: #force_inline proc "contextless" (dst: []u8, w: int, src: [^]u8, p, n: int) #no_bounds_check {
-	i := 0
-	for i + 16 <= n {
-		kernel.store16(raw_data(dst)[w + i:], kernel.load16(src[p + i:]))
-		i += 16
-	}
-	copy_short(dst, w + i, src, p + i, n - i)
-}
-
-// Copies `n` bytes, fewer than 16, from `src[p:]` to `dst[w:]` with two overlapping stores where `n` is at least 2.
-@(private = "file")
-copy_short :: #force_inline proc "contextless" (dst: []u8, w: int, src: [^]u8, p, n: int) #no_bounds_check {
-	switch {
-	case n >= 8:
-		intrinsics.unaligned_store((^u64)(&dst[w]), intrinsics.unaligned_load((^u64)(&src[p])))
-		intrinsics.unaligned_store((^u64)(&dst[w + n - 8]), intrinsics.unaligned_load((^u64)(&src[p + n - 8])))
-	case n >= 4:
-		intrinsics.unaligned_store((^u32)(&dst[w]), intrinsics.unaligned_load((^u32)(&src[p])))
-		intrinsics.unaligned_store((^u32)(&dst[w + n - 4]), intrinsics.unaligned_load((^u32)(&src[p + n - 4])))
-	case n >= 2:
-		intrinsics.unaligned_store((^u16)(&dst[w]), intrinsics.unaligned_load((^u16)(&src[p])))
-		intrinsics.unaligned_store((^u16)(&dst[w + n - 2]), intrinsics.unaligned_load((^u16)(&src[p + n - 2])))
-	case n == 1:
-		dst[w] = src[p]
-	}
-}
-
 // Length of the unescaped plain prefix starting at `k.p` (requires `k.at == k.n`).
 @(private = "file")
 plain_run_len :: #force_inline proc "contextless" (k: ^Key_Reader) -> u64 #no_bounds_check {
@@ -347,32 +310,7 @@ plain_run_len :: #force_inline proc "contextless" (k: ^Key_Reader) -> u64 #no_bo
 // directly and decoding escapes as needed.
 @(private)
 same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool #no_bounds_check {
-	if (t.spelling | o.spelling) & tape.SPELLING_DECODE == 0 {
-		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
-	}
-	a, b := key_reader(src, t), key_reader(other, o)
-	for {
-		if a.at == a.n && b.at == b.n {
-			if run := min(plain_run_len(&a), plain_run_len(&b)); run > 0 {
-				if string(a.base[a.p:][:run]) != string(b.base[b.p:][:run]) {
-					return false
-				}
-				a.p += run
-				b.p += run
-				if a.p == a.end && b.p == b.end {
-					return true
-				}
-			}
-		}
-		x, more := key_byte(&a)
-		y, other_more := key_byte(&b)
-		if more != other_more || x != y {
-			return false
-		}
-		if !more {
-			return true
-		}
-	}
+	return tape.stream_same_text(src, t, other, o, key_reader, key_piece)
 }
 
 // `tape.text_hash` of the text that string `t` of `src` reads as, decoding escapes as needed.
@@ -387,49 +325,17 @@ key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 
 
 // `key_hash` of a key that decodes an escape, out of line so a plain key's hash takes no frame.
 @(private = "file", cold)
-key_hash_decoded :: #force_no_inline proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 #no_bounds_check {
+key_hash_decoded :: #force_no_inline proc "contextless" (src: []u8, t: tape.Token, seed: u64) -> u32 #no_bounds_check {
 	buf: [256]u8 = ---
-	if t.spelling & tape.SPELLING_LAX == 0 {
-		if t.n <= len(buf) {
-			if t.spelling & SPELLING_JSON5 != 0 {
-				w := decode5(buf[:], src, t.lo, t.lo + u64(t.n))
-				return tape.text_hash(buf[:w], seed)
-			}
-			if t.n >= 16 {
-				s, _ := decode_vec16(src, t, buf[:])
-				return tape.text_hash(transmute([]u8)s, seed)
-			}
-			w := decode_bytes(buf[:], 0, src, t.lo, t.lo + u64(t.n), false, false)
-			return tape.text_hash(buf[:w], seed)
-		}
-	} else if t.n <= len(buf) / 3 {
-		if s, ok := text_lax(src, t, buf[:]); ok {
+	if (t.spelling & tape.SPELLING_LAX == 0 && t.n <= len(buf)) || t.n <= len(buf) / 3 {
+		if s, ok := text_decoded(src, t, buf[:], nil); ok {
 			return tape.text_hash(transmute([]u8)s, seed)
 		}
 	}
-	x := tape.text_hasher(seed)
-	k := key_reader(src, t)
-	for {
-		if k.at == k.n {
-			if run := plain_run_len(&k); run > 0 {
-				for c in k.base[k.p:][:run] {
-					tape.text_hash_byte(&x, c)
-				}
-				k.p += run
-				if k.p == k.end {
-					return tape.text_hasher_end(&x)
-				}
-			}
-		}
-		b, more := key_byte(&k)
-		if !more {
-			return tape.text_hasher_end(&x)
-		}
-		tape.text_hash_byte(&x, b)
-	}
+	return tape.stream_key_hash(src, t, key_reader, key_piece, seed)
 }
 
-// The read position in the bytes a key token reads as, for `key_byte`.
+// The read position in the bytes a key token reads as, for `key_piece`.
 @(private = "file")
 Key_Reader :: struct {
 	base:   [^]u8,
@@ -438,7 +344,6 @@ Key_Reader :: struct {
 	decode: bool,
 	lax:    bool,
 	one:    [4]u8, // the bytes of the escape or character last decoded, at most four
-	at, n:  int,
 }
 
 @(private = "file")
@@ -446,27 +351,27 @@ key_reader :: #force_inline proc "contextless" (src: []u8, t: tape.Token) -> Key
 	return {base = raw_data(src), p = t.lo, end = t.lo + u64(t.n), json5 = t.spelling & SPELLING_JSON5 != 0, decode = t.spelling & tape.SPELLING_DECODE != 0, lax = t.spelling & tape.SPELLING_LAX != 0}
 }
 
-// The next byte key `k` reads as, false past its end. A JSON5 line continuation reads as no byte.
+// Next plain run or decoded escape/char piece of key `k`, false past its end.
 @(private = "file")
-key_byte :: proc "contextless" (k: ^Key_Reader) -> (u8, bool) #no_bounds_check {
-	for k.at == k.n {
-		if k.p >= k.end {
-			return 0, false
+key_piece :: proc "contextless" (k: ^Key_Reader) -> ([]u8, bool) #no_bounds_check {
+	for k.p < k.end {
+		if run := plain_run_len(k); run > 0 {
+			s := k.base[k.p:][:run]
+			k.p += run
+			return s, true
 		}
 		c := k.base[k.p]
-		if !k.decode || c != '\\' && (c < 0x80 || !k.lax) {
-			k.p += 1
-			return c, true
-		}
-		k.at = 0
+		n: int
 		if c != '\\' {
-			k.n, k.p = decode_lax_char(k.base, k.p, k.end, raw_data(k.one[:]), 0)
+			n, k.p = decode_lax_char(k.base, k.p, k.end, raw_data(k.one[:]), 0)
 		} else if k.json5 {
-			k.n, k.p = decode5_escape(k.base, k.p, k.end, raw_data(k.one[:]), 0)
+			n, k.p = decode5_escape(k.base, k.p, k.end, raw_data(k.one[:]), 0)
 		} else {
-			k.n, k.p = decode_escape(k.base, k.p, k.end, raw_data(k.one[:]), 0)
+			n, k.p = decode_escape(k.base, k.p, k.end, raw_data(k.one[:]), 0)
+		}
+		if n > 0 {
+			return k.one[:n], true
 		}
 	}
-	k.at += 1
-	return k.one[k.at - 1], true
+	return nil, false
 }

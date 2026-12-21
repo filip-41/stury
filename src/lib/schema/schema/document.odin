@@ -63,6 +63,44 @@ doc_node_number_text :: proc(doc: ^tape.Document, at: tape.Node_Index, allocator
 	return cp, true
 }
 
+// Probes `index` for `key` under precomputed hash `h`. When `add && !exists`, inserts `item` without rehashing.
+@(private, require_results)
+hash_bucket_step :: proc(
+	index: ^map[u64][dynamic]$T,
+	h: u64,
+	key: rules.Value,
+	item: T,
+	dups: tape.Duplicates,
+	scratch: runtime.Allocator,
+	add: bool,
+	doc: ^tape.Document = nil,
+) -> (exists, ok: bool) {
+	to_val :: #force_inline proc "contextless" (x: T, d: ^tape.Document) -> rules.Value {
+		when T == rules.Value {
+			return x
+		} else {
+			return rules.Node_Ref{d, x}
+		}
+	}
+	bucket, had := index^[h]
+	for prev in bucket {
+		eq, eerr := rules.value_equal(to_val(prev, doc), key, dups, scratch)
+		if eerr != nil { return false, false }
+		if eq { return true, true }
+	}
+	if !add { return false, true }
+	if !had { bucket.allocator = scratch }
+	if _, aerr := append(&bucket, item); aerr != nil {
+		if !had { delete(bucket) }
+		return false, false
+	}
+	if _, ierr := map_insert(index, h, bucket); ierr != nil {
+		if !had { delete(bucket) }
+		return false, false
+	}
+	return false, true
+}
+
 // Whether the elements of the array at `at` are pairwise different, and whether the answer is known: false for both
 // when the comparison ran out of memory or budget.
 @(private, require_results)
@@ -86,21 +124,9 @@ doc_array_unique :: proc(doc: ^tape.Document, at: tape.Node_Index, dups: tape.Du
 		v := rules.Node_Ref{doc, idx}
 		h, herr := rules.value_hash(v, dups, scratch)
 		if herr != nil { return false, false }
-		bucket, had := seen[h]
-		if !had { bucket.allocator = scratch }
-		for prev in bucket {
-			eq, eerr := rules.value_equal(rules.Node_Ref{doc, prev}, v, dups, scratch)
-			if eerr != nil { return false, false }
-			if eq { return false, true }
-		}
-		if _, aerr := append(&bucket, idx); aerr != nil {
-			if !had { delete(bucket) }
-			return false, false
-		}
-		if _, ierr := map_insert(&seen, h, bucket); ierr != nil {
-			if !had { delete(bucket) }
-			return false, false
-		}
+		exists, ok := hash_bucket_step(&seen, h, v, idx, dups, scratch, true, doc)
+		if !ok { return false, false }
+		if exists { return false, true }
 	}
 	return true, true
 }

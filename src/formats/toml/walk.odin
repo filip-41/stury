@@ -2,6 +2,7 @@ package toml
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/codec/config"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -35,77 +36,6 @@ Frame :: struct {
 
 @(private)
 INLINE_WALK_FRAMES :: 64
-
-// Hybrid inline/heap stack of `Frame`s: uses a stack `[64]Frame` buffer for whole-text walks and member walks,
-// falling back to heap allocation only past 64 nesting levels, or wraps a persistent `[dynamic]Frame` in `pieces.odin`.
-@(private)
-Frame_Stack :: struct {
-	data:  [^]Frame,
-	len:   int,
-	cap:   int,
-	heap:  bool,
-	dyn:   ^[dynamic]Frame,
-	alloc: runtime.Allocator,
-}
-
-@(private)
-frame_stack_inline :: #force_inline proc "contextless" (buf: []Frame, alloc: runtime.Allocator) -> Frame_Stack {
-	return {data = raw_data(buf), len = 0, cap = len(buf), alloc = alloc}
-}
-
-@(private)
-frame_stack_dyn :: #force_inline proc "contextless" (dyn: ^[dynamic]Frame) -> Frame_Stack {
-	return {data = raw_data(dyn^), len = len(dyn^), cap = cap(dyn^), dyn = dyn}
-}
-
-@(private)
-frame_stack_sync_dyn :: #force_inline proc "contextless" (fs: ^Frame_Stack) {
-	if fs.dyn != nil {
-		(^runtime.Raw_Dynamic_Array)(fs.dyn).len = fs.len
-	}
-}
-
-@(private)
-frame_stack_destroy :: proc(fs: ^Frame_Stack) {
-	if fs.heap {
-		delete(fs.data[:fs.cap], fs.alloc)
-	}
-}
-
-@(private)
-frame_push :: #force_inline proc(fs: ^Frame_Stack, f: Frame) -> bool #no_bounds_check {
-	if intrinsics.expect(fs.len < fs.cap, true) {
-		fs.data[fs.len] = f
-		fs.len += 1
-		return true
-	}
-	return frame_push_grow(fs, f)
-}
-
-@(private = "file", cold)
-frame_push_grow :: #force_no_inline proc(fs: ^Frame_Stack, f: Frame) -> bool #no_bounds_check {
-	if fs.dyn != nil {
-		(^runtime.Raw_Dynamic_Array)(fs.dyn).len = fs.len
-		if n, err := append(fs.dyn, f); err != nil || n == 0 {
-			return false
-		}
-		fs.data, fs.len, fs.cap = raw_data(fs.dyn^), len(fs.dyn^), cap(fs.dyn^)
-		return true
-	}
-	new_cap := max(fs.cap * 2, 128)
-	grown, err := make([]Frame, new_cap, fs.alloc)
-	if err != nil || len(grown) < new_cap {
-		return false
-	}
-	intrinsics.mem_copy_non_overlapping(raw_data(grown), fs.data, fs.len * size_of(Frame))
-	if fs.heap {
-		delete(fs.data[:fs.cap], fs.alloc)
-	}
-	fs.data, fs.cap, fs.heap = raw_data(grown), new_cap, true
-	fs.data[fs.len] = f
-	fs.len += 1
-	return true
-}
 
 // The frame of container node `id` opened in the container of frame `up`, its token at `lo`.
 @(private)
@@ -147,7 +77,7 @@ Walk :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	hooks:    ^H,
 	// The address one past the hook's room for nodes, for a hook with `.Rooms`.
 	rooms:    uintptr,
-	frames:   ^Frame_Stack,
+	frames:   ^config.Frame_Stack(Frame),
 	// The most levels the hook needs, its open containers before the walk and the levels of the text.
 	levels:   int,
 	floor:    int,
@@ -167,13 +97,13 @@ Walk :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
 // returns. Returns the end of the text, or the error, and whether the walk took a rule of `opts.tolerate`, which TOML
 // has none of. The tree and the walk's levels come from `hook.scratch(opts, allocator)`, called in `ctx`.
 @(private)
-walk_text :: proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+walk_text :: proc "contextless" (src: []u8, spec: Spec, $LAX: bool, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	hook.check(H)
 	context = ctx^
 	context.allocator = allocator
 	local: hook.Memory_Budget
 	tree_allocator := hook.scratch(opts, allocator, &local)
-	r := walk_tree(src, S == .Toml_1_1, LAX, opts, h, regs, tree_allocator, on)
+	r := walk_tree(src, spec == .Toml_1_1, LAX, opts, h, regs, tree_allocator, on)
 	if u8(r) == 0 {
 		return u64(len(src)), nil, false
 	}
@@ -190,21 +120,15 @@ walk_tree :: proc(src: []u8, v11: bool, $LAX: bool, opts: Options, h: ^$H, regs:
 	defer parser_destroy(&p)
 	whole := reads_whole_text(h, LAX, C)
 	init_cap := VALIDATE_INIT_NODES when VALIDATE else (0 if whole else SMALL_INIT_NODES)
-	if !parser_init(&p, src, v11, tape.read_depth(opts), u64(opts.budget.nodes), init_cap, tree_allocator) {
+	if !parser_init(&p, src, v11, tape.read_depth(opts), u64(opts.budget.nodes), init_cap, tree_allocator, u64(opts.budget.memory), opts.seed) {
 		return hook.walk_result(0, hook.WALK_NO_MEMORY)
 	}
-	p.pos = text_start(src, 0)
 	when VALIDATE {
 		if opts.budget.nodes == 0 {
-			if !parse_rest(&p, true) {
-				return p.fail
-			}
-			return 0
+			return 0 if parse_rest(&p, true) else p.fail
 		}
-		if !parse_rest(&p, false) {
-			return p.fail
-		}
-		return 0
+		p.skip_notes = true
+		return 0 if parse_rest(&p, false) else p.fail
 	}
 	if whole && !parse_rest(&p, false) {
 		return p.fail
@@ -212,13 +136,11 @@ walk_tree :: proc(src: []u8, v11: bool, $LAX: bool, opts: Options, h: ^$H, regs:
 	if !p.done && !statement(&p, false, true) {
 		return p.fail
 	}
-	frames_buf: [INLINE_WALK_FRAMES]Frame = ---
-	frames := frame_stack_inline(frames_buf[:], tree_allocator)
-	defer frame_stack_destroy(&frames)
+	hs := regs^
+	defer regs^ = hs
 	w := Walk(H, LAX, C) {
-		p      = &p,
-		hooks  = h,
-		frames = &frames,
+		p     = &p,
+		hooks = h,
 	}
 	when LAX {
 		w.steps[0] = tape.read_steps(opts)
@@ -226,18 +148,37 @@ walk_tree :: proc(src: []u8, v11: bool, $LAX: bool, opts: Options, h: ^$H, regs:
 	when .Rooms in C {
 		w.rooms = hook.rooms_end(h)
 	}
-	hs := regs^
-	defer regs^ = hs
+	when H == build.Builder && !LAX {
+		if p.done {
+			w.levels = int(hs.c) + int(p.tree.deepest) + 1
+			total_nodes := len(p.tree.nodes) + p.tree.keyed
+			hs = build.builder_room(w.hooks, hs, total_nodes)
+			w.rooms = hook.rooms_end(w.hooks)
+			if len(w.hooks.stack) < w.levels && !deepen(&w, &hs, 0) {
+				return hook.walk_result(0, hook.WALK_NO_MEMORY)
+			}
+			have_nodes := int((uintptr(w.hooks.end) - uintptr(hs.a)) / size_of(tape.Node))
+			if have_nodes >= total_nodes && len(w.hooks.stack) >= w.levels && w.hooks.err == nil {
+				r := emit_builder(&w, &hs, false, on) if len(p.tree.notes) == 0 else emit_builder(&w, &hs, true, on)
+				spelled_into(&w)
+				return hook.walk_finish(r, w.failed, 0, false)
+			}
+		}
+	}
+	frames_buf: [INLINE_WALK_FRAMES]Frame = ---
+	frames := config.frame_stack_inline(frames_buf[:], tree_allocator)
+	defer config.frame_stack_destroy(&frames)
+	w.frames = &frames
 	r := walk_root(&w, &hs, on)
 	spelled_into(&w)
-	return walk_end(&w, r)
+	return hook.walk_finish(r, w.failed, w.steps[0] when LAX else 0, LAX)
 }
 
 // Whether a whole-text walk reads the entire text before emitting tokens:
 // - Any non-skipping hook (`Builder`, `No_Hooks`, `Checker`)
 // - Under `!LAX`: `typed.Text_Reader` (`unmarshal`) and non-`stop_early` `Scanner`
 //   (parsing the whole buffer before walking while preserving early stop).
-@(private = "file")
+@(private)
 reads_whole_text :: #force_inline proc "contextless" (h: ^$H, $LAX: bool, $C: hook.Capabilities) -> bool {
 	when .Skips not_in C {
 		return true
@@ -252,55 +193,18 @@ reads_whole_text :: #force_inline proc "contextless" (h: ^$H, $LAX: bool, $C: ho
 	}
 }
 
-// Piece-mode `reads_whole` (used by `pieces.odin` so incremental window `keep` behavior stays unchanged).
-@(private)
-reads_whole :: #force_inline proc "contextless" (h: ^$H, $C: hook.Capabilities) -> bool {
-	when .Skips not_in C {
-		return true
-	} else when H == build.Scanner {
-		return h.facts
-	} else {
-		return false
-	}
-}
-
-// The result of a walk that ended in `r`, which says a stop for the step budget or for a level the hook could not hold.
-@(private)
-walk_end :: proc "contextless" (w: ^Walk($H, $LAX, $C), r: hook.Walk_Result) -> hook.Walk_Result {
-	r := r
-	when LAX {
-		r = hook.steps_result(r, w.steps[0])
-	}
-	if u8(r) == hook.WALK_STOPPED && w.failed {
-		return hook.walk_result(u64(r) >> 16, hook.WALK_NO_MEMORY)
-	}
-	return r
-}
-
 // Gives the text's head comments and its root table, and runs the walk to the root's `End`.
 @(private)
 walk_root :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result #no_bounds_check {
 	p := w.p
 	w.levels = int(hs.c) + int(p.tree.deepest) + 1
-	when H == build.Builder {
+	when H == build.Builder && LAX {
 		// A document of the whole tree holds a node for each node of the tree and one for each key.
 		if p.done {
 			total_nodes := len(p.tree.nodes) + p.tree.keyed
 			hs^ = build.builder_room(w.hooks, hs^, total_nodes)
 			when .Rooms in C {
 				w.rooms = hook.rooms_end(w.hooks)
-			}
-			when !LAX {
-				if len(w.hooks.stack) < w.levels {
-					_ = deepen(w, hs, 0)
-				}
-				have_nodes := int((uintptr(w.hooks.end) - uintptr(hs.a)) / size_of(tape.Node))
-				if have_nodes >= total_nodes && len(w.hooks.stack) >= w.levels && w.hooks.err == nil {
-					if len(p.tree.notes) == 0 {
-						return emit_builder(w, hs, false, on)
-					}
-					return emit_builder(w, hs, true, on)
-				}
 			}
 		}
 	}
@@ -310,7 +214,7 @@ walk_root :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, $on: proc "contextless
 	}
 	t := tape.Token{kind = .Object}
 	a := give(w, hs, t, on)
-	if !frame_push(w.frames, Frame{node = 0, last = NIL}) {
+	if !config.frame_push(w.frames, Frame{node = 0, last = NIL}) {
 		return hook.walk_result(0, hook.WALK_NO_MEMORY)
 	}
 	if a != .Next {
@@ -413,20 +317,22 @@ end_token :: #force_inline proc "contextless" (p: ^Parser, f: Frame) -> tape.Tok
 @(private)
 give :: #force_inline proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, t: tape.Token, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Action {
 	when .Rooms in C {
-		if t.kind != .End && t.role <= .Key && uintptr(hs.a) == w.rooms && !grow_room(w, hs, t.lo) {
+		if t.kind != .End && t.role <= .Key && uintptr(hs.a) == w.rooms && !hook.rooms_need(w, hs, t.lo) {
 			return .Stop
 		}
 	}
-	if t.kind > .Plain && t.kind != .End {
-		when .Levels in C {
-			if hook.levels_held(w.hooks) <= int(hs.c) && !deepen(w, hs, t.lo) {
-				return .Stop
+	when .Levels in C || LAX {
+		if t.kind > .Plain && t.kind != .End {
+			when .Levels in C {
+				if hook.levels_held(w.hooks) <= int(hs.c) && !deepen(w, hs, t.lo) {
+					return .Stop
+				}
 			}
-		}
-		when LAX {
-			w.steps[0] -= 1
-			if w.steps[0] == 0 {
-				return .Stop
+			when LAX {
+				w.steps[0] -= 1
+				if w.steps[0] == 0 {
+					return .Stop
+				}
 			}
 		}
 	}
@@ -437,17 +343,6 @@ give :: #force_inline proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, t: tape.Token
 		hs^, a = on(w.hooks, hs^, t)
 		return a
 	}
-}
-
-@(private = "file", cold)
-grow_room :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
-	when .Rooms in C {
-		if !hook.rooms_grow(w.hooks, hs, at) {
-			return false
-		}
-		w.rooms = hook.rooms_end(w.hooks)
-	}
-	return true
 }
 
 // Doubles the levels the hook holds, up to the levels it can need, for the container at `at`.

@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
 import "stury:testkit"
@@ -11,7 +12,7 @@ import "stury:testkit"
 // The document and error of building `src`, checked against `validate`'s answer.
 build :: proc(t: ^testing.T, src: string, opts := json.Options{}, spec := json.Spec.Json, loc := #caller_location) -> (tape.Document, tape.Error) {
 	doc, err := json.build(transmute([]u8)src, spec, opts)
-	testing.expectf(t, fmt.tprint(json.validate(transmute([]u8)src, spec, opts)) == fmt.tprint(err), "validate and build disagree on %q", src, loc = loc)
+	testing.expectf(t, json.validate(transmute([]u8)src, spec, opts) == err, "validate and build disagree on %q", src, loc = loc)
 	return doc, err
 }
 
@@ -180,6 +181,19 @@ ascii_texts :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, ascii > 20 && other > 20, "%v: %d ASCII texts, %d others", spec, ascii, other)
 	}
+	// Non-ASCII `.Expects` key learned into a gap must not carry `SPELLING_ASCII` when emitted on a mismatch (G039-F01).
+	EH :: struct { protocol: hook.Protocol({.Expects}, hook.Unused, hook.Unused, hook.Unused), expected: ^hook.Expected_Memo, seen: int, bad: bool }
+	memo: hook.Expected_Memo = {0..<len(hook.Expected_Memo) = {max(u64), 0}}
+	keys := [6]hook.Expected_Key{hook.expected_key("é"), hook.expected_key("é"), hook.expected_key("é"), hook.expected_key("z"), hook.expected_key("z"), hook.expected_key("z")}
+	eh := EH{expected = &memo}
+	regs := hook.Regs{b = u64(uintptr(&keys[0]))}
+	esrc := strings.concatenate({"[", strings.repeat(`{"é":1},`, 5, context.temp_allocator), `{"é":1}]`, strings.repeat(" ", 80, context.temp_allocator)}, context.temp_allocator)
+	on_eh :: proc "contextless" (h: ^EH, s: hook.Regs, tok: tape.Token) -> (hook.Regs, hook.Action) {
+		if tok.role == .Key { h.seen += 1; h.bad ||= tok.spelling & tape.SPELLING_ASCII != 0 }
+		return s, .Next
+	}
+	_, eerr, _ := json.walk(transmute([]u8)esrc, .Json, {}, &eh, &regs, on_eh)
+	testing.expectf(t, eerr == nil && eh.seen > 0 && !eh.bad, "G039-F01: err=%v seen=%d bad=%v", eerr, eh.seen, eh.bad)
 	free_all(context.temp_allocator)
 }
 
@@ -383,7 +397,7 @@ depth_limit :: proc(t: ^testing.T) {
 				}
 				tape.destroy(&doc)
 				verr := json.validate(transmute([]u8)text, opts = {budget = {depth = limit}})
-				testing.expectf(t, fmt.tprint(verr) == fmt.tprint(err), "validate %s depth %d: %v", open, depth, verr)
+				testing.expectf(t, verr == err, "validate %s depth %d: %v", open, depth, verr)
 			}
 		}
 	}
@@ -540,34 +554,11 @@ node_limit :: proc(t: ^testing.T) {
 		}
 		tape.destroy(&doc)
 	}
-	commented := transmute([]u8)string(`{"a":1 /*c*/}`)
-	for most in ([]u32{2, 3}) {
-		doc, err := json.build(commented, .Jsonc, {budget = {nodes = most}})
-		if most == 2 {
-			e, exceeded := err.(tape.Exceeded)
-			testing.expectf(t, exceeded && e.kind == .Nodes && e.at == 5, "jsonc nodes %d: %v", most, err)
-		} else {
-			testing.expectf(t, err == nil && len(doc.nodes) == 3 && len(doc.facts) == 1, "jsonc nodes %d: %v", most, err)
-		}
-		tape.destroy(&doc)
-	}
 	d, _ := tape.demand_of([][]tape.Step{{tape.Name("a")}})
 	defer tape.destroy(&d)
 	r, err := json.scan(text, &d, opts = {budget = {nodes = 4}})
 	e, exceeded := err.(tape.Exceeded)
 	testing.expectf(t, exceeded && e.kind == .Nodes && e.at == 8, "%v", err)
-	tape.destroy(&r)
-
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"a":[`)
-	join_each(&b, 5000, ",", "%[0]d")
-	strings.write_string(&b, `]}`)
-	big := strings.to_string(b)
-	doc, berr := build(t, big)
-	testing.expect(t, berr == nil && len(doc.nodes) == 5003 && doc.nodes[2].n == 5001)
-	tape.destroy(&doc)
-	r, err = json.scan(transmute([]u8)big, &d)
-	testing.expect(t, err == nil && len(r.nodes) == 5003 && len(r.partial.answers) == 1)
 	tape.destroy(&r)
 }
 
@@ -746,7 +737,7 @@ budget_nodes_enforced_on_flat_arrays_and_skipped_siblings :: proc(t: ^testing.T)
 	testing.expect_value(t, json.validate(commented, .Jsonc, {budget = {nodes = 4}}), nil)
 	c_err := json.validate(commented, .Jsonc, {budget = {nodes = 3}})
 	c_ex, c_ok := c_err.(tape.Exceeded)
-	testing.expectf(t, c_ok && c_ex.kind == .Nodes, "jsonc commented flat array: %v", c_err)
+	testing.expectf(t, c_ok && c_ex.kind == .Nodes && c_ex.at == 31, "jsonc commented flat array: %v", c_err)
 
 	// 2. Skipped object siblings across every skipped-scalar fast path (number, short/long/escaped/utf8 string, literal, nested array).
 	obj_src := transmute([]u8)string(

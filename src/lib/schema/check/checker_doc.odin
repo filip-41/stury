@@ -314,15 +314,13 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 				wc_ok, wc_rec := xml_check_pending_wc(h, n.lo)
 				if !wc_ok {
 					h.failed = true
-					xml_clear_pending_attrs(h)
-					xml_pop_ns(h)
+					xml_drop_pending(h)
 					if h.fatal != .None || can_stop_early(h) { return true, false }
 					return false, false
 				}
 				if wc_rec != nil {
 					if h.sp > 0 && .Is_Factored in h.frames[h.sp - 1].flags {
-						xml_clear_pending_attrs(h)
-						xml_pop_ns(h)
+						xml_drop_pending(h)
 						fo := factored_at(h, h.nf - 1)
 						if !subcheck_node(h, cur_doc, node, i32(wc_rec.meta), nil, fo.owner, h.quiet, merge_ids = !xml_in_speculative_scope(h)) {
 							fo.failed = fo.factor.all_parts
@@ -352,8 +350,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					fo := factored_at(h, fo_idx)
 					when XML {
 						if !xml_check_pending_ns(h, n.lo) {
-							xml_clear_pending_attrs(h)
-							xml_pop_ns(h)
+							xml_drop_pending(h)
 							fo.failed = fo.factor.all_parts
 							fail_doomed_factored(h, fo)
 							return true, false
@@ -368,16 +365,16 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						choice_rec, use_fork, skip, doomed = factored_container(h, fo, tok)
 					}
 					if h.fatal != .None {
-						when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
+						when XML { xml_drop_pending(h) }
 						return true, false
 					}
 					if doomed {
-						when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
+						when XML { xml_drop_pending(h) }
 						fail_doomed_factored(h, fo)
 						return true, false
 					}
 					if skip {
-						when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
+						when XML { xml_drop_pending(h) }
 						return false, false
 					}
 					if for_elem {
@@ -408,7 +405,8 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					use_xsi_subcheck := false
 					when XML {
 						is_abs := len(h.plan.xml_rec_info) > 0 && .Abstract in h.plan.xml_rec_info[cr.meta].flags
-						use_xsi_subcheck = is_abs || xml_has_pending_xsi(h, cur_doc)
+						has_t, _, _, _, has_n, _, _, _, _, sok := xml_scan_pending_xsi(h, cur_doc, probe_only = true)
+						use_xsi_subcheck = is_abs || !sok || has_t || has_n
 					}
 					if use_xsi_subcheck || (.Held in cr.flags && !factor_active(h, cr, n.kind)) {
 						when XML {
@@ -419,8 +417,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 							choice_sink_enter_open(h, fo, fo_idx)
 							if h.fatal != .None {
 								when XML {
-									if use_xsi_subcheck { xml_clear_pending_attrs(h) }
-									xml_pop_ns(h)
+									if use_xsi_subcheck { xml_drop_pending(h) } else { xml_pop_ns(h) }
 								}
 								return true, false
 							}
@@ -431,11 +428,8 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						when XML {
 							if use_xsi_subcheck {
 								mark := xml_staged_mark(h)
-								merge_ids := !xml_in_speculative_scope(h)
-								passed = subcheck_node(h, cur_doc, node, i32(cr.meta), nil, cr, h.quiet, skip_root_xsi = false, merge_ids = merge_ids)
-								if !passed || h.fatal != .None {
-									xml_staged_rollback(h, mark)
-								}
+								passed = subcheck_node(h, cur_doc, node, i32(cr.meta), nil, cr, h.quiet, skip_root_xsi = false, merge_ids = !xml_in_speculative_scope(h))
+								if !passed || h.fatal != .None { xml_staged_rollback(h, mark) }
 							} else {
 								passed = eval_held_node_xml_scoped(h, cur_doc, node, cr, n.lo)
 							}
@@ -444,8 +438,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						}
 						choice_sink_leave(h, guard)
 						when XML {
-							if use_xsi_subcheck { xml_clear_pending_attrs(h) }
-							xml_pop_ns(h)
+							if use_xsi_subcheck { xml_drop_pending(h) } else { xml_pop_ns(h) }
 						}
 						if h.fatal != .None { return true, false }
 						fo = factored_at(h, fo_idx)
@@ -713,26 +706,22 @@ check_document_node :: proc(doc: ^tape.Document, node: tape.Node_Index, plan: ^P
 		return {valid = false, err = {kind = .Walk}}
 	}
 
-	t_opts := tape.Options{budget = opts.budget, scratch = opts.scratch}
 	rb: hook.Read_Budget = ---
-	scratch, mem_b := init_check_scratch(&rb, t_opts, allocator)
-
 	h: Checker = ---
 	memo: hook.Expected_Memo = ---
 	ctx := context
-	_ = checker_start(&h, plan, doc.src, doc.format, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
+	scratch, from := checker_init_env(&h, &rb, &memo, &ctx, plan, doc.src, doc.format, opts, sink, allocator)
 	h.xml_ext, h.hash_track = doc.ext, true
 	verdicts := Verdict_Memo{input = doc.src}
 	defer verdict_memo_end(&verdicts, scratch)
 	verdict_memo_start(&h, &verdicts, opts.budget)
-	from := len(sink.entries) if sink != nil else 0
 	defer checker_cleanup(&h)
 
 	ok := walk_document_node(&h, doc, node, &plan.records[0])
 	if !ok && h.need_reread && !h.reread_runs && h.fatal == .None {
 		sink_restore(sink, from)
 		checker_cleanup(&h)
-		_ = checker_start(&h, plan, doc.src, doc.format, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
+		_, _ = checker_init_env(&h, &rb, &memo, &ctx, plan, doc.src, doc.format, opts, sink, allocator)
 		h.xml_ext, h.no_factor, h.judge_dups = doc.ext, true, true
 		verdict_memo_start(&h, &verdicts, opts.budget)
 		ok = walk_document_node(&h, doc, node, &plan.records[0])

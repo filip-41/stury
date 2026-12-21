@@ -3,6 +3,7 @@ package query_test
 import "core:math"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit/util"
 
@@ -29,9 +30,41 @@ integers_stay_exact_past_i64 :: proc(t: ^testing.T) {
 	testing.expect_value(t, as_json(h, big_neg), "9223372036854775808")
 	back, _ := query.num_add(h, big_neg, query.int_value(-1))
 	testing.expect(t, back.kind == .Int && back.i == max(i64))
-	for v in ([]query.Value{p, q, d, big_neg}) {
+	hi, lo := query.int_value(max(i64)), query.int_value(min(i64))
+	one := query.int_value(1)
+	sum, _ := query.num_add(h, hi, one)
+	diff, _ := query.num_sub(h, lo, one)
+	testing.expect_value(t, as_json(h, sum), "9223372036854775808")
+	testing.expect_value(t, as_json(h, diff), "-9223372036854775809")
+	for v in ([]query.Value{p, q, d, big_neg, sum, diff}) {
 		query.release(h, v)
 	}
+	for tc in ([?]struct { a, b: query.Value, rem: bool }{
+		{one, query.int_value(0), false}, {query.double_value(1.5), query.double_value(0), false}, {one, query.int_value(0), true},
+	}) {
+		st: query.Status
+		if tc.rem {
+			_, st = query.num_rem(h, tc.a, tc.b, true)
+		} else {
+			_, st = query.num_div(h, tc.a, tc.b)
+		}
+		testing.expect_value(t, st, query.Status.Error)
+		testing.expect_value(t, h.err.kind, query.Error_Kind.Zero_Divisor)
+		query.clear_error(h)
+	}
+	for tc in ([?]struct { a, b: string, want: f64 }{{"5.0", "2", 1.0}, {"-5.0", "2", -1.0}, {"1e300", "3", math.mod(f64(1e300), f64(3))}, {"9007199254740993", "2.0", 0.0}}) {
+		va, vb := read_text(t, h, tc.a), read_text(t, h, tc.b)
+		defer query.release(h, va)
+		defer query.release(h, vb)
+		r, st := query.num_rem(h, va, vb, truncate = false)
+		testing.expect_value(t, st, query.Status.Ok)
+		testing.expect(t, r.kind == .Double && r.f == tc.want)
+		query.release(h, r)
+	}
+	_, fzs := query.num_rem(h, query.double_value(1.5), query.int_value(0), truncate = false)
+	testing.expect_value(t, fzs, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Zero_Divisor)
+	query.clear_error(h)
 }
 
 @(test)
@@ -51,6 +84,32 @@ integers_and_doubles_meet_by_value :: proc(t: ^testing.T) {
 	nan := query.double_value(transmute(f64)u64(0x7FF8000000000000))
 	testing.expect(t, !query.numbers_equal(h, nan, nan))
 	testing.expect_value(t, query.compare_numbers(h, nan, query.int_value(min(i64))), -1)
+	testing.expect(t, query.compare_numbers(h, query.text_borrowed("x"), one) != 0)
+	str_node := read_text(t, h, `"abc"`)
+	defer query.release(h, str_node)
+	nv, nst := query.number_of(h, str_node)
+	testing.expect(t, nst == .Ok && nv.kind == .Null && !query.is_integer(str_node))
+	for bad in ([]string{"0h3ff00000_00000000", "0x1.8p+1", "nan(1)"}) {
+		_, ok, ps := query.parse_number(h, bad, true)
+		testing.expect(t, ps == .Ok && !ok)
+	}
+	v7, ok7, ps7 := query.parse_number(h, "007", true)
+	testing.expect(t, ps7 == .Ok && ok7 && v7.kind == .Int && v7.i == 7)
+	// Exact single-rounding 1024+ bit big_div_f64: (2^1030 + 1) / 2^1030 rounds to 1.0, (2^1030 + 2^978) / 2^1030 > 1.0.
+	bx_s := strings.concatenate({"1", strings.repeat("0", 310, context.temp_allocator)}, context.temp_allocator)
+	bx_n, bx_o, _ := query.parse_number(h, bx_s, false)
+	defer query.release(h, bx_n)
+	bd, bds := query.num_div(h, bx_n, bx_n)
+	testing.expect(t, bx_o && bds == .Ok && bd.kind == .Int && bd.i == 1)
+	// (2 * 10^310 + 1) / (10^310 + 1) stays exact under single rounding.
+	num_s := strings.concatenate({"2", strings.repeat("0", 309, context.temp_allocator), "1"}, context.temp_allocator)
+	den_s := strings.concatenate({"1", strings.repeat("0", 309, context.temp_allocator), "1"}, context.temp_allocator)
+	bn, _, _ := query.parse_number(h, num_s, false)
+	dn, _, _ := query.parse_number(h, den_s, false)
+	defer query.release(h, bn)
+	defer query.release(h, dn)
+	bq, bqs := query.num_div(h, bn, dn)
+	testing.expect(t, bqs == .Ok && bq.kind == .Double && bq.f == 2.0)
 }
 
 @(test)
@@ -101,7 +160,9 @@ built_values_change_in_place_when_held_once :: proc(t: ^testing.T) {
 	}
 	v, _ := query.member(h, o, "kz0")
 	testing.expect_value(t, v.i, 25)
-	testing.expect(t, query.object_delete(h, &o, "kz0") == .Ok)
+	o_del, ds := query.del_one(h, o, query.text_borrowed("kz0"))
+	testing.expect_value(t, ds, query.Status.Ok)
+	o = o_del
 	testing.expect(t, !query.has_member(h, o, "kz0"))
 	testing.expect_value(t, query.length_of(h, o), 39)
 	acc := query.text_borrowed("")
@@ -223,6 +284,27 @@ deep_copies_read_no_document :: proc(t: ^testing.T) {
 	defer query.release(h, flat)
 	scalar := query.built_deep(h, query.int_value(3)) or_else query.NULL
 	testing.expect_value(t, as_json(h, scalar), "3")
+	// G204-F01: nested container crossing SMALL_ENTRIES inside fast object path must keep slot table valid.
+	nested := read_text(t, h, `{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":{"n":1},"k9":9,"k10":10}`)
+	defer query.release(h, nested)
+	nf, ns := query.built_deep(h, nested)
+	testing.expect_value(t, ns, query.Status.Ok)
+	defer query.release(h, nf)
+	k9, _ := query.member(h, nf, "k9")
+	k10, _ := query.member(h, nf, "k10")
+	testing.expect(t, query.has_member(h, nf, "k9") && k9.i == 9 && query.has_member(h, nf, "k10") && k10.i == 10)
+	// C2: fast object path must use tape.span_bytes on .Held documents.
+	hnodes := []tape.Node{{n = 3, kind = .Object, spelling = 1}, {lo = 1000, n = 1, kind = .String, role = .Key}, {lo = 1004, n = 1, kind = .String}}
+	hspans := []tape.Held_Span{{1000, 0}, {1004, 1}}
+	hext := tape.Doc_Ext{held = hspans}
+	hdoc := tape.Document{src = transmute([]u8)string("kv"), nodes = hnodes, ext = &hext, flags = {.Held}}
+	hv, hvs := query.document_value(h, hdoc, false)
+	testing.expect_value(t, hvs, query.Status.Ok)
+	defer query.release(h, hv)
+	hf, hfs := query.built_deep(h, hv)
+	testing.expect_value(t, hfs, query.Status.Ok)
+	defer query.release(h, hf)
+	testing.expect_value(t, as_json(h, hf), `{"k":"v"}`)
 }
 
 // A custom `query.Collation` (e.g. SQL NULLS LAST) orders values consistently across `compare`, `sort_values`,
@@ -280,67 +362,6 @@ runs_pick_the_first_of_equal_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, fs, query.Status.Ok)
 	defer query.release(h, first)
 	testing.expect_value(t, as_json(h, first), `[{"k":1,"v":"a"},{"k":2,"v":"b"},{"k":3,"v":"e"}]`)
-}
-
-@(test)
-integer_arithmetic_overflows_into_big_and_refuses_zero :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-	hi, lo := query.int_value(max(i64)), query.int_value(min(i64))
-	one := query.int_value(1)
-
-	sum, s1 := query.num_add(h, hi, one)
-	testing.expect_value(t, s1, query.Status.Ok)
-	testing.expect_value(t, as_json(h, sum), "9223372036854775808")
-	diff, s2 := query.num_sub(h, lo, one)
-	testing.expect_value(t, s2, query.Status.Ok)
-	testing.expect_value(t, as_json(h, diff), "-9223372036854775809")
-	back, s3 := query.num_sub(h, sum, one)
-	testing.expect_value(t, s3, query.Status.Ok)
-	testing.expect(t, back.kind == .Int && back.i == max(i64))
-	for v in ([]query.Value{sum, diff}) {
-		query.release(h, v)
-	}
-
-	_, zs := query.num_div(h, one, query.int_value(0))
-	testing.expect_value(t, zs, query.Status.Error)
-	testing.expect_value(t, h.err.kind, query.Error_Kind.Zero_Divisor)
-	query.clear_error(h)
-	_, fs := query.num_div(h, query.double_value(1.5), query.double_value(0))
-	testing.expect_value(t, fs, query.Status.Error)
-	testing.expect_value(t, h.err.kind, query.Error_Kind.Zero_Divisor)
-	query.clear_error(h)
-	_, rs := query.num_rem(h, one, query.int_value(0), true)
-	testing.expect_value(t, rs, query.Status.Error)
-	testing.expect_value(t, h.err.kind, query.Error_Kind.Zero_Divisor)
-	query.clear_error(h)
-
-	// `.Node` integral floats take the float branch when `!truncate`.
-	for tc in ([?]struct {
-		a, b: string,
-		want: f64,
-	}{
-		{"5.0", "2", 1.0},
-		{"-5.0", "2", -1.0},
-		{"1e300", "3", math.mod(f64(1e300), f64(3))},
-		{"9007199254740993", "2.0", 0.0},
-	}) {
-		va := read_text(t, h, tc.a)
-		vb := read_text(t, h, tc.b)
-		defer query.release(h, va)
-		defer query.release(h, vb)
-		r, st := query.num_rem(h, va, vb, truncate = false)
-		testing.expect_value(t, st, query.Status.Ok)
-		testing.expect(t, r.kind == .Double && r.f == tc.want)
-		query.release(h, r)
-	}
-	_, fzs := query.num_rem(h, query.double_value(1.5), query.int_value(0), truncate = false)
-	testing.expect_value(t, fzs, query.Status.Error)
-	testing.expect_value(t, h.err.kind, query.Error_Kind.Zero_Divisor)
-	query.clear_error(h)
 }
 
 @(test)
@@ -648,6 +669,19 @@ compare_and_write_json_budget_and_bounds :: proc(t: ^testing.T) {
 	ws := query.write_json(h, &buf, a)
 	testing.expect_value(t, ws, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+	h.limit = 0
+
+	// C1: compare_walk must release f.a's element when reading f.b's escaped element hits OOM.
+	ea, _ := query.make_array(h, 1)
+	defer query.release(h, ea)
+	es_str, _ := query.text_value(h, "a\nb")
+	_ = query.append_owned(h, &ea, es_str)
+	eb := read_text(t, h, `["a\nc_pad_to_exceed_any_cached_small_string_block_size_1234567890_1234567890_1234567890_1234567890_1234567890"]`)
+	defer query.release(h, eb)
+	h.limit = h.used
+	_, ecs := query.compare(h, ea, eb)
+	testing.expect(t, ecs == .Error && h.err.kind == .Memory)
 	query.clear_error(h)
 	h.limit = 0
 }

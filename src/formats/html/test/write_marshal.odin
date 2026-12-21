@@ -122,26 +122,16 @@ pretty_write_formats_and_round_trips_trailing_newline :: proc(t: ^testing.T) {
 	for text in ([]string{"tail\n", "tail", "tail\n\n", "  tail  \n"}) {
 		src := strings.concatenate({"<!DOCTYPE html><body><p>a</p>", text, "</body>"}, context.temp_allocator)
 		doc, err := html.build(transmute([]u8)src, .Html, {}, context.temp_allocator)
-		testing.expect_value(t, err, nil)
 		written, _, werr := html.write(&doc, .Html, {indent = 2}, context.temp_allocator)
-		testing.expect_value(t, werr, nil)
 		back, berr := html.build(written, .Html, {}, context.temp_allocator)
-		testing.expect_value(t, berr, nil)
-		testing.expectf(t, markup_shape(&doc) == markup_shape(&back), "%q: %q -> %q", text, markup_shape(&doc), markup_shape(&back))
+		testing.expectf(t, err == nil && werr == nil && berr == nil && markup_shape(&doc) == markup_shape(&back), "%q: %q -> %q", text, markup_shape(&doc), markup_shape(&back))
 	}
-
 	doc, err := html.build(transmute([]u8)string("<div><p>1</p>\n<!-- n --></div><pre><b>x</b><!-- z --></pre>"), .Html, {}, context.temp_allocator)
-	testing.expect_value(t, err, nil)
 	written, _, werr := html.write(&doc, .Html, {indent = 2}, context.temp_allocator)
-	testing.expect_value(t, werr, nil)
-	testing.expect_value(t, string(written), "<!DOCTYPE html>\n<html>\n  <head></head>\n  <body>\n    <div>\n      <p>1</p>\n      <!-- n -->\n    </div>\n    <pre><b>x</b><!-- z --></pre>\n  </body>\n</html>")
-
-	// Trailing `\n` after `</html>` preserves via `s.line_end` / `s.glued` and re-formats idempotently.
+	testing.expect(t, err == nil && werr == nil && string(written) == "<!DOCTYPE html>\n<html>\n  <head></head>\n  <body>\n    <div>\n      <p>1</p>\n      <!-- n -->\n    </div>\n    <pre><b>x</b><!-- z --></pre>\n  </body>\n</html>")
 	lined, lerr := html.build(transmute([]u8)string("<!DOCTYPE html><html><head></head><body><p>a</p>tail</body></html>\n"), .Html, {}, context.temp_allocator)
-	testing.expect_value(t, lerr, nil)
 	lout, _, lwerr := html.write(&lined, .Html, {indent = 2}, context.temp_allocator)
-	testing.expect_value(t, lwerr, nil)
-	testing.expect(t, strings.has_suffix(string(lout), "</html>\n"))
+	testing.expect(t, lerr == nil && lwerr == nil && strings.has_suffix(string(lout), "</html>\n"))
 }
 
 @(test)
@@ -912,59 +902,25 @@ unmarshal_large_table_bounded_memory_and_scratch_oom :: proc(t: ^testing.T) {
 @(test)
 html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 
 	// 1. HTML -> XML preserves attributes (including decoded entities & boolean attrs) and comments.
-	{
-		src := `<html><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled></body></html>`
-		hdoc, herr := html.build(transmute([]u8)src, .Html)
-		defer tape.destroy(&hdoc)
-		testing.expect_value(t, herr, nil)
-		xtxt, dropped, xerr := xml.write(&hdoc, .Xml)
-		defer delete(xtxt)
-		testing.expect_value(t, xerr, nil)
-		testing.expect_value(t, dropped, tape.Facts{})
-		testing.expect_value(t, string(xtxt), `<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled=""/></body></html>`)
-		testing.expect_value(t, xml.validate(xtxt), nil)
-	}
-
+	hdoc, herr := html.build(transmute([]u8)string(`<html><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled></body></html>`), .Html, {}, context.temp_allocator)
+	xtxt, dropped, xerr := xml.write(&hdoc, .Xml, {}, context.temp_allocator)
+	testing.expect(t, herr == nil && xerr == nil && dropped == {} && string(xtxt) == `<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled=""/></body></html>` && xml.validate(xtxt) == nil)
 	// 2. XML -> HTML preserves attributes and comments.
-	{
-		src := `<r><!-- c --><a k="1">1</a><!-- i --><b>2</b><d><x>1</x></d></r>`
-		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
-		defer tape.destroy(&xdoc)
-		testing.expect_value(t, xerr, nil)
-		htxt, _, herr := html.write(&xdoc, .Fragment)
-		defer delete(htxt)
-		testing.expect_value(t, herr, nil)
-		testing.expect_value(t, string(htxt), `<r><!-- c --><a k="1">1</a><!-- i --><b>2</b><d><x>1</x></d></r>`)
-	}
-
+	xdoc, xerr2 := xml.build(transmute([]u8)string(`<r><!-- c --><a k="1">1</a><!-- i --><b>2</b><d><x>1</x></d></r>`), .Xml, {}, context.temp_allocator)
+	htxt, _, herr2 := html.write(&xdoc, .Fragment, {}, context.temp_allocator)
+	testing.expect(t, xerr2 == nil && herr2 == nil && string(htxt) == `<r><!-- c --><a k="1">1</a><!-- i --><b>2</b><d><x>1</x></d></r>`)
 	// 3. HTML `ascii = true` escapes non-ASCII text and attribute values as `&#x...;` (keeping foreign camelCase attrs).
-	{
-		src := `<html><body><p title="café">xé</p><svg viewBox="0 0 1 1"></svg></body></html>`
-		hdoc, herr := html.build(transmute([]u8)src, .Html)
-		defer tape.destroy(&hdoc)
-		testing.expect_value(t, herr, nil)
-		htxt, _, werr := html.write(&hdoc, .Html, {ascii = true})
-		defer delete(htxt)
-		testing.expect_value(t, werr, nil)
-		testing.expect_value(t, string(htxt), `<!DOCTYPE html><html><head></head><body><p title="caf&#xe9;">x&#xe9;</p><svg viewBox="0 0 1 1"></svg></body></html>`)
-		for c in htxt {
-			testing.expect(t, c < 0x80)
-		}
-	}
-
+	hdoc3, herr3 := html.build(transmute([]u8)string(`<html><body><p title="café">xé</p><svg viewBox="0 0 1 1"></svg></body></html>`), .Html, {}, context.temp_allocator)
+	htxt3, _, werr3 := html.write(&hdoc3, .Html, {ascii = true}, context.temp_allocator)
+	testing.expect(t, herr3 == nil && werr3 == nil && string(htxt3) == `<!DOCTYPE html><html><head></head><body><p title="caf&#xe9;">x&#xe9;</p><svg viewBox="0 0 1 1"></svg></body></html>`)
+	for c in htxt3 { testing.expect(t, c < 0x80) }
 	// 4. HTML -> JSON groups repeated sibling elements and `#text` runs into arrays.
-	{
-		src := `<div>hello <b>1</b> tail<b>2</b></div>`
-		hdoc, herr := html.build(transmute([]u8)src, .Fragment)
-		defer tape.destroy(&hdoc)
-		testing.expect_value(t, herr, nil)
-		jtxt, _, werr := json.write(&hdoc, .Json)
-		defer delete(jtxt)
-		testing.expect_value(t, werr, nil)
-		testing.expect_value(t, string(jtxt), `{"div":{"#text":["hello "," tail"],"b":["1","2"]}}`)
-	}
+	hdoc4, herr4 := html.build(transmute([]u8)string(`<div>hello <b>1</b> tail<b>2</b></div>`), .Fragment, {}, context.temp_allocator)
+	jtxt, _, werr4 := json.write(&hdoc4, .Json, {}, context.temp_allocator)
+	testing.expect(t, herr4 == nil && werr4 == nil && string(jtxt) == `{"div":{"#text":["hello "," tail"],"b":["1","2"]}}`)
 }
 
 @(test)
@@ -1611,35 +1567,26 @@ write_full_document_doctype_and_materialized_attrs :: proc(t: ^testing.T) {
 	{
 		ddoc, derr := dsv.build(transmute([]u8)string("p\nhello\n"), .Csv, {}, context.temp_allocator)
 		testing.expect_value(t, derr, nil)
-		tab_ext := ddoc.ext.format.(tape.Tabular_Ext)
-		wsrc := strings.concatenate({string(ddoc.src), "div"}, context.temp_allocator)
-		wnodes := make([]tape.Node, 2 + len(ddoc.nodes), context.temp_allocator)
-		wnodes[0] = tape.Node{kind = .Object, role = .Value, n = u32(len(wnodes)), spelling = 1}
-		wnodes[1] = tape.Node{kind = .String, role = .Key, lo = u64(len(ddoc.src)), n = 3, spelling = tape.SPELLING_ASCII}
-		copy(wnodes[2:], ddoc.nodes)
-		wtables := make([]tape.Table, len(tab_ext.tables), context.temp_allocator)
-		copy(wtables, tab_ext.tables)
-		for &tb in wtables {
-			tb.node += 2
-			tb.first_row += 2
-		}
-		wext := tape.Doc_Ext{
-			format = tape.Tabular_Ext{
-				tables  = wtables,
-				keys    = tab_ext.keys,
-				slots   = tab_ext.slots,
-				dups    = tab_ext.dups,
-				options = tab_ext.options,
-			},
-		}
-		wdoc := tape.Document{
-			src    = transmute([]u8)wsrc,
-			nodes  = wnodes,
-			format = ddoc.format,
-			ext    = &wext,
-		}
+		te := ddoc.ext.format.(tape.Tabular_Ext)
+		wn := make([]tape.Node, 2 + len(ddoc.nodes), context.temp_allocator)
+		wn[0], wn[1] = {kind = .Object, role = .Value, n = u32(len(wn)), spelling = 1}, {kind = .String, role = .Key, lo = u64(len(ddoc.src)), n = 3, spelling = tape.SPELLING_ASCII}
+		copy(wn[2:], ddoc.nodes)
+		wt := make([]tape.Table, len(te.tables), context.temp_allocator)
+		copy(wt, te.tables)
+		for &tb in wt { tb.node += 2; tb.first_row += 2 }
+		wext := tape.Doc_Ext{format = tape.Tabular_Ext{tables = wt, keys = te.keys, slots = te.slots, dups = te.dups, options = te.options}}
+		wdoc := tape.Document{src = transmute([]u8)strings.concatenate({string(ddoc.src), "div"}, context.temp_allocator), nodes = wn, format = ddoc.format, ext = &wext}
 		wout, _, wwerr := html.write(&wdoc, .Fragment, {}, context.temp_allocator)
-		testing.expect_value(t, wwerr, nil)
-		testing.expect_value(t, string(wout), "<div><p>hello</p></div>")
+		testing.expect(t, wwerr == nil && string(wout) == "<div><p>hello</p></div>")
 	}
+
+	// Quirks-mode doctype-less HTML writes cleanly (G066-F01) and dropped XML doctype synthesizes `<!DOCTYPE html>` (G065-F01).
+	qdoc, qerr := html.build(transmute([]u8)string("<p><table></table>"), .Html, {}, context.temp_allocator)
+	testing.expect_value(t, qerr, nil)
+	qout, _, qwerr := html.write(&qdoc, .Html, {}, context.temp_allocator)
+	testing.expect(t, qwerr == nil && len(qout) > 0)
+	xdoc, xerr := xml.build(transmute([]u8)string("<!DOCTYPE html><a>x</a>"), .Xml, {}, context.temp_allocator)
+	testing.expect_value(t, xerr, nil)
+	xout, _, xwerr := html.write(&xdoc, .Html, {}, context.temp_allocator)
+	testing.expect(t, xwerr == nil && strings.has_prefix(string(xout), "<!DOCTYPE html>") && html.validate(xout, .Html) == nil)
 }

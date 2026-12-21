@@ -139,7 +139,7 @@ dump_mode :: #force_no_inline proc(
 
 	return model.dump_direct_raw(
 		mv, v, opts, sink, allocator, fc, err_out,
-		CBOR_SLOP, .Wire, true, NEEDS_COUNT,
+		write.FAST_WRITE_SLOP, .Wire, true, NEEDS_COUNT,
 		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, dump_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
 		cbor_put_text_inline, cbor_put_string_sync,
@@ -169,7 +169,7 @@ dump_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, b
 	return p[cbor_put_f32(p, f):], true
 }
 
-// Emits a pre-validated ASCII struct field key from `plan.wire_keys` (`1 <= size <= 252`, padded by 16 trailing bytes).
+// Emits a pre-validated ASCII struct field key from `plan.wire_keys` (`0 <= size <= 255`, padded by 16 trailing bytes).
 @(private = "file")
 dump_put_fast_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	_, _, _ = fc, aux, depth
@@ -184,10 +184,7 @@ dump_put_fast_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u
 @(private = "file")
 dump_put_member_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	_, _ = aux, depth
-	if wrote := cbor_put_text_inline(p, name); wrote > 0 {
-		return buf, p[wrote:], limit, true
-	}
-	return cbor_put_string_sync(fc, buf, p, limit, name, CBOR_SLOP)
+	return cbor_put_member_key(fc, buf, p, limit, name, false)
 }
 
 @(private = "file", cold)

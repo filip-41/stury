@@ -84,6 +84,24 @@ cbor_edit_group1_invalid_tag_refusal :: proc(t: ^testing.T) {
 		root_h, _ := edit.ensure_root(ov)
 		testing.expect(t, edit.set_tag_number(ov, root_h, -1) == nil)
 	}, .Format_Impossible, .None, {reflow = true})
+	// B185 C1: editing/deleting tag 2..5 on folded numbers refuses `.Fact_No_Place`; replacing with container drops tag.
+	for fsrc in ([?][]u8{{0xC2, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0}, {0xC4, 0x82, 0x21, 0x05}}) {
+		for spec in ([?]cbor.Spec{.Cbor, .Preferred}) {
+			for mode in 0 ..< 3 {
+				doc, berr := cbor.build(fsrc, .Cbor); testing.expect_value(t, berr, nil)
+				ov: edit.Overlay; _ = cbor.edit_init(&ov, &doc)
+				rh: edit.Handle
+				if mode == 2 { rh, _ = edit.set_path(&ov, {}, edit.val_base_ref(0)) } else { rh, _ = edit.ensure_root(&ov) }
+				_ = edit.del_fact(&ov, rh, .Tag_Number) if mode == 1 else edit.set_tag_number(&ov, rh, 99)
+				_, cerr := cbor.commit(&ov, spec); ref, rok := cerr.(edit.Refusal)
+				testing.expectf(t, rok && ref.kind == .Fact_No_Place && ref.group == .Format_Impossible, "mode=%d %v: %v", mode, spec, cerr)
+				cbor.edit_destroy(&ov); tape.destroy(&doc)
+			}
+		}
+	}
+	cbor_expect_doc(t, {0xC2, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0}, {0x80}, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, _ = edit.set_path(ov, {}, edit.val_array({}))
+	})
 }
 
 @(test)

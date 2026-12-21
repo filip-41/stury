@@ -2,6 +2,7 @@ package toml
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 
 // The tables of a text, in the order the text defines them. A TOML text names a member where it is written, and a
@@ -141,6 +142,7 @@ Table_Tree :: struct {
 	inlines:     int,          // the comments set on a value's line, which may replace one another
 	max_depth:   u32,
 	max_nodes:   u64,
+	seed:        u64,
 	deepest:     u32,          // the depth of the deepest container node, 0 for the root alone
 	extended:    u32,          // the array of tables a header last added an element to, `NIL` once the walk took it
 	last_aot:    u32,          // 1-entry cache of the last root-level `[[header]]` array node (`NIL` if none)
@@ -164,14 +166,19 @@ Tree_Refusal :: enum u8 {
 }
 
 @(private)
-tree_init :: proc(t: ^Table_Tree, src: []u8, max_depth: u32, max_nodes: u64, init_cap: int, allocator: runtime.Allocator) -> bool {
+tree_init :: proc(t: ^Table_Tree, src: []u8, max_depth: u32, max_nodes: u64, init_cap: int, allocator: runtime.Allocator, mem_budget: u64 = 0, seed: u64 = 0) -> bool {
 	t.allocator = allocator
 	t.src = src
 	t.max_depth = max_depth
 	t.max_nodes = max_nodes
+	t.seed = seed
 	t.extended = NIL
 	t.last_aot = NIL
 	cap_nodes := init_cap if init_cap > 0 else min(len(src) / NODE_BYTES, MAX_RESERVED_NODES) + 16
+	if mem_budget > 0 {
+		mem_cap := int(min(mem_budget / (4 * size_of(Table_Node)), u64(max(int)) - 16)) + 16
+		cap_nodes = min(cap_nodes, mem_cap)
+	}
 	// A finite node budget also bounds the initial reservation: without this a small --max-nodes on a large
 	// input still reserves up to MAX_RESERVED_NODES nodes (tens of MiB) before the limit is ever checked.
 	if max_nodes > 0 {
@@ -198,6 +205,7 @@ tree_destroy :: proc(t: ^Table_Tree) {
 	delete(t.index, t.allocator)
 	delete(t.owned, t.allocator)
 	runtime.arena_destroy(&t.names)
+	t^ = {}
 }
 
 // Returns the decoded key name of node `id`: a zero-copy slice of `t.src` unless `meta.owned_name` is set.
@@ -228,24 +236,11 @@ owned_name_get :: #force_no_inline proc "contextless" (t: ^Table_Tree, id: u32) 
 @(private, cold)
 owned_name_put :: #force_no_inline proc(t: ^Table_Tree, id: u32, name: string) -> bool #no_bounds_check {
 	if 4 * (t.owned_len + 1) > 3 * len(t.owned) {
-		old := t.owned
-		size := 2 * len(old) if len(old) > 0 else 32
-		grown, err := make([]Owned_Slot, size, t.allocator)
-		if err != nil || len(grown) < size {
+		slot_hash :: #force_inline proc "contextless" (s: Owned_Slot) -> u32 { return (s.id_plus1 - 1) * 0x9e3779b1 }
+		slot_empty :: #force_inline proc "contextless" (s: Owned_Slot) -> bool { return s.id_plus1 == 0 }
+		if !config.open_slot_grow(&t.owned, 32, t.allocator, slot_hash, slot_empty) {
 			return false
 		}
-		mask := size - 1
-		for s in old {
-			if s.id_plus1 != 0 {
-				i := int((s.id_plus1 - 1) * 0x9e3779b1) & mask
-				for grown[i].id_plus1 != 0 {
-					i = (i + 1) & mask
-				}
-				grown[i] = s
-			}
-		}
-		delete(old, t.allocator)
-		t.owned = grown
 	}
 	mask := len(t.owned) - 1
 	i := int(id * 0x9e3779b1) & mask
@@ -257,58 +252,10 @@ owned_name_put :: #force_no_inline proc(t: ^Table_Tree, id: u32, name: string) -
 	return true
 }
 
-// 2-bit per-key Bloom mask for fast negative child-lookup filtering on small and medium tables.
-@(private)
-bloom_bits :: #force_inline proc "contextless" (name: string) -> u64 #no_bounds_check {
-	n := len(name)
-	p := raw_data(name)
-	h: u64
-	if n >= 4 {
-		h = u64(intrinsics.unaligned_load((^u32)(p))) | (u64(intrinsics.unaligned_load((^u32)(p[n - 4:]))) << 32)
-	} else if n > 0 {
-		h = u64(p[0]) | (u64(p[n >> 1]) << 8) | (u64(p[n - 1]) << 16)
-	}
-	h = (h ~ u64(n)) * 0x9e3779b97f4a7c15
-	return (u64(1) << (h >> 58)) | (u64(1) << ((h >> 52) & 63))
-}
-
-// The hash of member `name` of table `parent`: the name read as up to two overlapping words a call, or sixteen bytes a
-// round for a longer one, folded by a full multiply.
-@(private = "file")
-name_hash :: #force_inline proc "contextless" (parent: u32, name: string) -> u64 #no_bounds_check {
-	fold :: #force_inline proc "contextless" (x, y: u64) -> u64 {
-		product := u128(x) * u128(y)
-		return u64(product) ~ u64(product >> 64)
-	}
-	word :: #force_inline proc "contextless" (p: [^]u8, $T: typeid) -> u64 {
-		return u64(intrinsics.unaligned_load((^T)(p)))
-	}
-	n := len(name)
-	p := raw_data(name)
-	h := u64(parent) * 0x9e3779b97f4a7c15 + u64(n)
-	a, b: u64
-	switch {
-	case n > 16:
-		i := 0
-		for ; n - i > 16; i += 16 {
-			h = fold(word(p[i:], u64) ~ 0xa0761d6478bd642f, word(p[i + 8:], u64) ~ h)
-		}
-		a, b = word(p[n - 16:], u64), word(p[n - 8:], u64)
-	case n >= 8:
-		a, b = word(p, u64), word(p[n - 8:], u64)
-	case n >= 4:
-		a, b = word(p, u32), word(p[n - 4:], u32)
-	case n > 0:
-		a = u64(p[0]) << 16 | u64(p[n >> 1]) << 8 | u64(p[n - 1])
-	}
-	return fold(a ~ 0xe7037ed1a0b428db, b ~ h ~ 0x8ebc6af09c88c6e3)
-}
-
 @(private)
 find_child :: proc "contextless" (t: ^Table_Tree, parent: u32, name: string) -> u32 #no_bounds_check {
-	p := &t.nodes[parent]
-	bits := bloom_bits(name)
-	if (p.bloom & bits) != bits {
+	bits := config.bloom_bits(name)
+	if (t.nodes[parent].bloom & bits) != bits {
 		return NIL
 	}
 	return find_child_hit(t, parent, name)
@@ -317,23 +264,17 @@ find_child :: proc "contextless" (t: ^Table_Tree, parent: u32, name: string) -> 
 // Scans `parent`'s child list or index after a Bloom filter hit.
 @(private)
 find_child_hit :: proc "contextless" (t: ^Table_Tree, parent: u32, name: string) -> u32 #no_bounds_check {
-	if t.nodes[parent].count <= INDEXED_AFTER {
-		for id := t.nodes[parent].first; id != NIL; id = t.nodes[id].next {
-			// The length and the first byte part most names without a call.
-			m := node_name(t, id)
+	p := &t.nodes[parent]
+	if p.count <= INDEXED_AFTER {
+		for cid := p.first; cid != NIL; cid = t.nodes[cid].next {
+			m := node_name(t, cid)
 			if len(m) == len(name) && (len(m) == 0 || m[0] == name[0]) && m == name {
-				return id
+				return cid
 			}
 		}
 		return NIL
 	}
-	return index_find(t, parent, name)
-}
-
-// The member `name` of `parent` in the index, or NIL.
-@(private = "file")
-index_find :: proc "contextless" (t: ^Table_Tree, parent: u32, name: string) -> u32 #no_bounds_check {
-	tag := u32(name_hash(parent, name) >> 32)
+	tag := u32(config.name_hash(parent, name, t.seed) >> 32)
 	mask := len(t.index) - 1
 	for i := int(tag) & mask;; i = (i + 1) & mask {
 		slot := t.index[i]
@@ -341,9 +282,9 @@ index_find :: proc "contextless" (t: ^Table_Tree, parent: u32, name: string) -> 
 			return NIL
 		}
 		if u32(slot >> 32) == tag {
-			id := u32(slot) - 1
-			if t.nodes[id].parent == parent && node_name(t, id) == name {
-				return id
+			cid := u32(slot) - 1
+			if t.nodes[cid].parent == parent && node_name(t, cid) == name {
+				return cid
 			}
 		}
 	}
@@ -352,40 +293,6 @@ index_find :: proc "contextless" (t: ^Table_Tree, parent: u32, name: string) -> 
 // Adds member `id` of `parent` to the index, which doubles when three slots in four are in use.
 @(private)
 index_insert :: proc(t: ^Table_Tree, parent, id: u32) -> bool #no_bounds_check {
-	if 4 * (t.indexed + 1) > 3 * len(t.index) && !index_grow(t) {
-		return false
-	}
-	tag := u32(name_hash(parent, node_name(t, id)) >> 32)
-	mask := len(t.index) - 1
-	i := int(tag) & mask
-	for t.index[i] != 0 {
-		i = (i + 1) & mask
-	}
-	t.index[i] = u64(tag) << 32 | u64(id + 1)
-	t.indexed += 1
-	return true
-}
-
-// Makes the index twice as large, or `INDEX_SLOTS` when it is the first.
-@(private = "file")
-index_grow :: #force_no_inline proc(t: ^Table_Tree) -> bool #no_bounds_check {
-	old := t.index
-	size := 2 * len(old) if len(old) > 0 else INDEX_SLOTS
-	grown, err := make([]u64, size, t.allocator)
-	if err != nil || len(grown) < size {
-		return false
-	}
-	mask := size - 1
-	for slot in old {
-		if slot != 0 {
-			i := int(u32(slot >> 32)) & mask
-			for grown[i] != 0 {
-				i = (i + 1) & mask
-			}
-			grown[i] = slot
-		}
-	}
-	delete(old, t.allocator)
-	t.index = grown
-	return true
+	tag := u32(config.name_hash(parent, node_name(t, id), t.seed) >> 32)
+	return config.tag_index_put(&t.index, &t.indexed, id, tag, INDEX_SLOTS, t.allocator)
 }

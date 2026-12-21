@@ -74,7 +74,6 @@ Expr :: struct {
 	literals:    []Literal,
 	pattern:     string,
 	escape:      u8,
-	offset:      u32,
 }
 
 @(private)
@@ -150,20 +149,27 @@ parsed_destroy :: proc(p: ^Parsed) {
 	p^ = {}
 }
 
+// Lower-cased `schema_name.name` (or `name` when `schema_name` is empty) in `buf`, or `false` if it does not fit.
+@(private)
+qual_key :: proc(buf: []u8, schema_name, name: string) -> (string, bool) {
+	need := len(name) + (len(schema_name) + 1 if schema_name != "" else 0)
+	if need > len(buf) { return "", false }
+	n := 0
+	if schema_name != "" {
+		n = copy(buf, schema_name)
+		buf[n] = '.'
+		n += 1
+	}
+	n += copy(buf[n:], name)
+	k, _ := folded(string(buf[:n]), buf, {})
+	return k, true
+}
+
 // The enum type `schema_name.name` names in any case, or `name` alone when `schema_name` is empty.
 @(private)
 find_enum :: proc(parsed: ^Parsed, schema_name, name: string) -> (values: []string, found: bool) {
 	buf: [256]u8 = ---
-	need := len(name) + (len(schema_name) + 1 if schema_name != "" else 0)
-	if need <= len(buf) {
-		n := 0
-		if schema_name != "" {
-			n = copy(buf[:], schema_name)
-			buf[n] = '.'
-			n += 1
-		}
-		n += copy(buf[n:], name)
-		key, _ := folded(string(buf[:n]), buf[:], {})
+	if key, ok := qual_key(buf[:], schema_name, name); ok {
 		i := parsed.enum_index[key] or_return
 		return parsed.enums[i].values, true
 	}
@@ -176,14 +182,21 @@ find_enum :: proc(parsed: ^Parsed, schema_name, name: string) -> (values: []stri
 }
 
 // The table `schema_name.name` names in any case. When `allow_bare` is set and no exact schema match exists,
-// falls back to the first table declared without a schema.
+// falls back to the first table declared without a schema. When `schema_name` is empty and `prefer_schema` is set,
+// prefers a table in `prefer_schema` before falling back to the first match.
 @(private)
-find_table :: proc(tables: []Table_Def, schema_name, name: string, allow_bare := false) -> ^Table_Def {
+find_table :: proc(tables: []Table_Def, schema_name, name: string, allow_bare := false, prefer_schema := "") -> ^Table_Def {
 	loose: ^Table_Def
 	for &t in tables {
 		if !ascii_eq_fold(t.name, name) { continue }
-		if schema_name == "" || ascii_eq_fold(t.schema_name, schema_name) { return &t }
-		if allow_bare && t.schema_name == "" && loose == nil { loose = &t }
+		if schema_name == "" {
+			if prefer_schema == "" || ascii_eq_fold(t.schema_name, prefer_schema) { return &t }
+			if loose == nil { loose = &t }
+		} else if ascii_eq_fold(t.schema_name, schema_name) {
+			return &t
+		} else if allow_bare && t.schema_name == "" && loose == nil {
+			loose = &t
+		}
 	}
 	return loose
 }
@@ -209,11 +222,7 @@ column_index :: proc(tbl: ^Table_Def, name: string) -> int {
 folded :: proc(s: string, buf: []u8, a: runtime.Allocator) -> (out_s: string, err: runtime.Allocator_Error) {
 	out := buf[:len(s)] if len(s) <= len(buf) else nil
 	if out == nil && len(s) > 0 {
-		out = make([]u8, len(s), a) or_return
-		if len(out) < len(s) {
-			delete(out, a)
-			return "", .Out_Of_Memory
-		}
+		out = rules.make_slice_checked(u8, len(s), a) or_return
 	}
 	for c, i in transmute([]u8)s {
 		out[i] = c + 32 if c >= 'A' && c <= 'Z' else c

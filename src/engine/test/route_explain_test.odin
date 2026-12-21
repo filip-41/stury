@@ -87,6 +87,13 @@ route_decisions_all_kinds_and_whys :: proc(t: ^testing.T) {
 		testing.expect_value(t, df_lines.kind, engine.Route_Kind.Records_Parallel)
 		testing.expect_value(t, df_lines.demand_mode, query.Demand_Mode.Whole)
 		testing.expect(t, .Force_Whole in df_lines.whys)
+		// G225-F01: `dups == .Group` disables projection_direct, conditional_whole, and fold fast paths.
+		testing.expect_value(t, engine.decide(&plan.contract, json.Spec.Json, .Lines, {dups = .Group}).kind, engine.Route_Kind.Records_Serial)
+		testing.expect_value(t, engine.decide(&xpl.contract, json.Spec.Json, .Lines, {dups = .Group}).kind, engine.Route_Kind.Records_Serial)
+		fp_c, fpl_c := plan_for(t, `length`)
+		defer jq.destroy_program(fp_c)
+		defer jq.destroy_plan(&fpl_c)
+		testing.expect(t, engine.decide(&fpl_c.contract, json.Spec.Json, .Lines, {dups = .Group}).kind != .Fold)
 	}
 
 	// 3. TOML forces `.Whole` with `.Format_No_Scan`.

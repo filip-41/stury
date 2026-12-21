@@ -14,7 +14,9 @@ import ops_write "stury:lib/ops/write"
 // comments (`.Comment`, `.Comment_Inline`, `.Comment_Foot`), optional key sorting, and minimal quoting.
 
 Write_Options :: ops_write.Options
+@(private)
 Write_Error :: ops_write.Error
+@(private)
 Refused :: ops_write.Refused
 
 @(private)
@@ -42,51 +44,19 @@ Member :: struct {
 	key_node: tape.Node_Index,
 	val_node: tape.Node_Index,
 	name:     string, // borrowed directly from `doc.src` when `name_lo < 0`
-	name_lo:  int,    // `>= 0` indexes `names[name_lo : name_lo + name_len]` (scratch-decoded keys only)
-	name_len: int,
+	name_lo:  i32,    // `>= 0` indexes `names[name_lo : name_lo + name_len]` (scratch-decoded keys only)
+	name_len: u32,
 	hash:     u32,
 }
 
 @(private = "file")
 member_name :: #force_inline proc "contextless" (m: Member, names: []u8) -> string #no_bounds_check {
-	return m.name if m.name_lo < 0 else string(names[m.name_lo : m.name_lo + m.name_len])
+	return m.name if m.name_lo < 0 else string(names[int(m.name_lo) : int(m.name_lo) + int(m.name_len)])
 }
 
-@(private = "file")
-put_str :: #force_inline proc(out: ^ops_write.Out, s: string) {
-	ops_write.put(out, transmute([]u8)s)
-}
-
-// Validates whether `key` is a valid INI key name (non-empty UTF-8, no `=`, `:`, controls other than internal `\t`,
-// `0x7F`, outer hws, leading UTF-8 BOM, or `[`/`#`/`;` lead).
+// Validates an INI key (`is_section == false`) or section header (`is_section == true`).
 @(private)
-is_valid_ini_key :: proc "contextless" (key: string) -> bool #no_bounds_check {
-	n := len(key)
-	if n == 0 {
-		return false
-	}
-	b := transmute([]u8)key
-	if config.is_hws(b[0]) || config.is_hws(b[n - 1]) {
-		return false
-	}
-	if b[0] == '[' || b[0] == '#' || b[0] == ';' {
-		return false
-	}
-	if spell.bom_length(b[:n]) > 0 {
-		return false
-	}
-	for ch in b {
-		if (ch < 0x20 && ch != '\t') || ch == 0x7F || ch == '=' || ch == ':' {
-			return false
-		}
-	}
-	return utf8.valid_string(key)
-}
-
-// Validates whether `name` is a valid INI section header name (non-empty UTF-8, no `]`, controls other than internal `\t`,
-// `0x7F`, or outer hws).
-@(private)
-is_valid_ini_section :: proc "contextless" (name: string) -> bool #no_bounds_check {
+is_valid_ini_name :: proc "contextless" (name: string, is_section: bool) -> bool #no_bounds_check {
 	n := len(name)
 	if n == 0 {
 		return false
@@ -95,8 +65,16 @@ is_valid_ini_section :: proc "contextless" (name: string) -> bool #no_bounds_che
 	if config.is_hws(b[0]) || config.is_hws(b[n - 1]) {
 		return false
 	}
+	if !is_section {
+		if b[0] == '[' || b[0] == '#' || b[0] == ';' || spell.bom_length(b[:n]) > 0 {
+			return false
+		}
+	}
 	for ch in b {
-		if (ch < 0x20 && ch != '\t') || ch == 0x7F || ch == ']' {
+		if (ch < 0x20 && ch != '\t') || ch == 0x7F {
+			return false
+		}
+		if is_section ? ch == ']' : (ch == '=' || ch == ':') {
 			return false
 		}
 	}
@@ -151,36 +129,46 @@ can_single_quote_ini :: proc "contextless" (s: string, ascii: bool) -> bool #no_
 	return true
 }
 
+// Classifies how `stxt` should be serialized under `st` and `ascii`.
+@(private)
+Ini_String_Form :: enum u8 {
+	Empty,
+	Plain,
+	Single,
+	Double,
+}
+
+@(private)
+ini_string_form :: proc "contextless" (stxt: string, st: tape.Style, ascii: bool) -> Ini_String_Form {
+	if st == .Single && can_single_quote_ini(stxt, ascii) {
+		return .Single
+	}
+	if st == .Double {
+		return .Double
+	}
+	if len(stxt) == 0 {
+		return .Empty
+	}
+	return .Double if needs_ini_quoting(stxt, ascii) else .Plain
+}
+
 // Writes ` = ...` (or ` =` for unquoted empty strings) honoring `.Single` / `.Double` / `.Plain` styles.
 @(private)
 write_ini_string_styled :: proc(out: ^ops_write.Out, stxt: string, st: tape.Style, ascii: bool) {
-	if st == .Single && can_single_quote_ini(stxt, ascii) {
-		put_str(out, " = '")
-		put_str(out, stxt)
+	switch ini_string_form(stxt, st, ascii) {
+	case .Single:
+		ops_write.put_str(out, " = '")
+		ops_write.put_str(out, stxt)
 		ops_write.put_byte(out, '\'')
-		return
-	}
-	if st == .Double {
-		put_str(out, " = ")
+	case .Double:
+		ops_write.put_str(out, " = ")
 		config.write_double_quoted(out, stxt, ascii)
-		return
+	case .Empty:
+		ops_write.put_str(out, " =")
+	case .Plain:
+		ops_write.put_str(out, " = ")
+		ops_write.put_str(out, stxt)
 	}
-	if len(stxt) == 0 {
-		put_str(out, " =")
-		return
-	}
-	put_str(out, " = ")
-	if needs_ini_quoting(stxt, ascii) {
-		config.write_double_quoted(out, stxt, ascii)
-	} else {
-		put_str(out, stxt)
-	}
-}
-
-@(private = "file")
-Section_Slot :: struct {
-	hash: u32,
-	idx:  u32, // 1-based index into `sections`
 }
 
 // Rejects duplicate `[section]` names and any global scalar key sharing a name with a `[section]`.
@@ -195,59 +183,47 @@ check_section_collisions :: proc(
 	if ns == 0 {
 		return nil
 	}
-	if ns < 32 {
-		for i in 1 ..< ns {
-			si := sections[i]
-			ni := member_name(si, names)
-			for j in 0 ..< i {
-				sj := sections[j]
-				if si.hash == sj.hash && si.name_len == sj.name_len && ni == member_name(sj, names) {
-					return Refused{si.key_node, .No_Spelling}
-				}
-			}
-		}
-		for g in scalars {
-			ng := member_name(g, names)
-			for s in sections {
-				if g.hash == s.hash && g.name_len == s.name_len && ng == member_name(s, names) {
-					return Refused{s.key_node, .No_Spelling}
-				}
-			}
-		}
-		return nil
-	}
-	if ns > max(int) / 4 {
+	if ns > max(int) / 4 || u64(ns) >= u64(max(u32)) {
 		return .Out_Of_Memory
 	}
-	size := 64
-	for size < ns * 2 {
-		size *= 2
+	small_slots: [64]u32
+	slots: []u32
+	if ns <= 32 {
+		slots = small_slots[:]
+	} else {
+		size := 64
+		for size < ns * 2 {
+			size *= 2
+		}
+		aerr: runtime.Allocator_Error
+		slots, aerr = make([]u32, size, allocator)
+		if aerr != nil || len(slots) < size {
+			delete(slots, allocator)
+			return aerr if aerr != nil else .Out_Of_Memory
+		}
 	}
-	slots, aerr := make([]Section_Slot, size, allocator)
-	if aerr != nil || len(slots) < size {
+	defer if ns > 32 {
 		delete(slots, allocator)
-		return aerr if aerr != nil else .Out_Of_Memory
 	}
-	defer delete(slots, allocator)
-	mask := u32(size - 1)
+	mask := u32(len(slots) - 1)
 	for sec, i in sections {
 		ns_name := member_name(sec, names)
 		p := sec.hash & mask
-		for slots[p].idx != 0 {
-			prev := sections[slots[p].idx - 1]
-			if prev.hash == sec.hash && prev.name_len == sec.name_len && ns_name == member_name(prev, names) {
+		for slots[p] != 0 {
+			prev := sections[slots[p] - 1]
+			if prev.hash == sec.hash && ns_name == member_name(prev, names) {
 				return Refused{sec.key_node, .No_Spelling}
 			}
 			p = (p + 1) & mask
 		}
-		slots[p] = {hash = sec.hash, idx = u32(i + 1)}
+		slots[p] = u32(i + 1)
 	}
 	for g in scalars {
 		ng := member_name(g, names)
 		p := g.hash & mask
-		for slots[p].idx != 0 {
-			sec := sections[slots[p].idx - 1]
-			if sec.hash == g.hash && sec.name_len == g.name_len && ng == member_name(sec, names) {
+		for slots[p] != 0 {
+			sec := sections[slots[p] - 1]
+			if sec.hash == g.hash && ng == member_name(sec, names) {
 				return Refused{sec.key_node, .No_Spelling}
 			}
 			p = (p + 1) & mask
@@ -310,18 +286,15 @@ collect_object :: proc(
 		if !kok {
 			return w.err if w.err != nil else Refused{ref_node, .No_Spelling}
 		}
-		if vkind == .Object {
-			if !is_valid_ini_section(ktxt) {
-				return Refused{ref_node, .No_Spelling}
-			}
-		} else {
-			if !is_valid_ini_key(ktxt) {
-				return Refused{ref_node, .No_Spelling}
-			}
+		if !is_valid_ini_name(ktxt, vkind == .Object) {
+			return Refused{ref_node, .No_Spelling}
 		}
-		lo := -1
+		lo := i32(-1)
 		if ops_write.in_scratch(w, ktxt) {
-			lo = len(names)
+			if len(names) > int(max(i32)) || u64(len(ktxt)) > u64(max(u32)) {
+				return .Out_Of_Memory
+			}
+			lo = i32(len(names))
 			if _, aerr := append(names, ktxt); aerr != nil {
 				return aerr
 			}
@@ -331,8 +304,8 @@ collect_object :: proc(
 			val_node = vn,
 			name     = ktxt if lo < 0 else "",
 			name_lo  = lo,
-			name_len = len(ktxt),
-			hash     = tape.text_hash(transmute([]u8)ktxt),
+			name_len = u32(len(ktxt)),
+			hash     = tape.text_hash(transmute([]u8)ktxt) if sections != nil else 0,
 		}
 		dst := sections if vkind == .Object else scalars
 		if _, aerr := append(dst, m); aerr != nil {
@@ -359,6 +332,94 @@ sort_members :: proc(list: []Member, names: []u8) {
 	}, &names_ref)
 }
 
+// Writes the scalar value of `vn` from `doc` (or `w` when non-nil) as ` = ...`.
+@(private, cold)
+write_ini_scalar_value :: proc(
+	out: ^ops_write.Out,
+	doc: ^tape.Document,
+	vn: tape.Node_Index,
+	w: ^ops_write.Tree,
+	styled, ascii: bool,
+	dec_buf: ^[]u8,
+	allocator: runtime.Allocator,
+) -> Write_Error {
+	node := doc.nodes[vn]
+	switch node.kind {
+	case .True:
+		ops_write.put_str(out, " = true")
+	case .False:
+		ops_write.put_str(out, " = false")
+	case .Number:
+		ntxt: string
+		nbuf: [ops_write.NUMBER_ROOM]u8 = ---
+		if w != nil {
+			ok: bool
+			ntxt, ok = ops_write.number_text(w, vn, &nbuf)
+			if !ok {
+				return w.err if w.err != nil else Refused{vn, .No_Spelling}
+			}
+		} else {
+			ntxt = string(doc.src[node.lo:][:node.n])
+		}
+		if ntxt == "-0" {
+			ntxt = "0"
+		}
+		ops_write.put_str(out, " = ")
+		ops_write.put_str(out, ntxt)
+	case .String, .Plain:
+		stxt: string
+		if w != nil {
+			ok: bool
+			stxt, ok = ops_write.text_of(w, vn)
+			if !ok {
+				return w.err if w.err != nil else Refused{vn, .No_Spelling}
+			}
+		} else if node.spelling & tape.SPELLING_DECODE == 0 {
+			stxt = string(doc.src[node.lo:][:node.n])
+		} else {
+			if u64(node.n) > u64(max(int)) {
+				return .Out_Of_Memory
+			}
+			need := int(node.n)
+			if len(dec_buf^) < need {
+				grow := min(max(need, 256), max(int))
+				if len(dec_buf^) <= max(int) / 2 {
+					grow = max(grow, len(dec_buf^) * 2)
+				}
+				nb, aerr := make([]u8, grow, allocator)
+				if aerr != nil || len(nb) < need {
+					delete(nb, allocator)
+					return aerr if aerr != nil else runtime.Allocator_Error.Out_Of_Memory
+				}
+				delete(dec_buf^, allocator)
+				dec_buf^ = nb
+			}
+			ok: bool
+			stxt, ok = text_decoded(doc.src, node, dec_buf^, nil)
+			if !ok {
+				return Refused{vn, .No_Spelling}
+			}
+		}
+		if !utf8.valid_string(stxt) {
+			return Refused{vn, .No_Spelling}
+		}
+		st := tape.style(doc, vn) if styled else tape.Style.None
+		write_ini_string_styled(out, stxt, st, ascii)
+	case .Bytes:
+		if w == nil {
+			return Refused{vn, .No_Spelling}
+		}
+		b64, ok := ops_write.bytes_base64(w, vn)
+		if !ok {
+			return w.err if w.err != nil else Refused{vn, .No_Spelling}
+		}
+		write_ini_string_styled(out, b64, .None, false)
+	case .Null, .Array, .Object, .End:
+		return Refused{vn, .No_Spelling}
+	}
+	return out.err
+}
+
 @(private = "file")
 write_scalar_entry :: proc(
 	w: ^ops_write.Tree,
@@ -370,58 +431,11 @@ write_scalar_entry :: proc(
 ) -> Write_Error {
 	_ = config.write_comments(w, out, m.val_node, indent, preserve_semi = true)
 	if len(indent) > 0 {
-		put_str(out, indent)
+		ops_write.put_str(out, indent)
 	}
-	put_str(out, member_name(m, names))
-
-	vn := m.val_node
-	vkind := w.doc.nodes[vn].kind
-	switch vkind {
-	case .True:
-		put_str(out, " = true")
-	case .False:
-		put_str(out, " = false")
-	case .Number:
-		nbuf: [ops_write.NUMBER_ROOM]u8 = ---
-		ntxt, ok := ops_write.number_text(w, vn, &nbuf)
-		if !ok {
-			return w.err if w.err != nil else Refused{vn, .No_Spelling}
-		}
-		if ntxt == "-0" {
-			ntxt = "0"
-		}
-		put_str(out, " = ")
-		put_str(out, ntxt)
-	case .String, .Plain:
-		stxt, ok := ops_write.text_of(w, vn)
-		if !ok {
-			return w.err if w.err != nil else Refused{vn, .No_Spelling}
-		}
-		if !utf8.valid_string(stxt) {
-			return Refused{vn, .No_Spelling}
-		}
-		st := tape.style(w.doc, vn) if .Style in w.doc.present else tape.Style.None
-		write_ini_string_styled(out, stxt, st, ascii)
-	case .Bytes:
-		b64, ok := ops_write.bytes_base64(w, vn)
-		if !ok {
-			return w.err if w.err != nil else Refused{vn, .No_Spelling}
-		}
-		if len(b64) == 0 {
-			put_str(out, " =")
-		} else {
-			put_str(out, " = ")
-			if needs_ini_quoting(b64, false) {
-				config.write_double_quoted(out, b64, false)
-			} else {
-				put_str(out, b64)
-			}
-		}
-	case .Null, .Array, .Object, .End:
-		return Refused{vn, .No_Spelling}
-	}
-
-	_ = config.write_inline_comment(w, out, vn, preserve_semi = true)
+	ops_write.put_str(out, member_name(m, names))
+	write_ini_scalar_value(out, w.doc, m.val_node, w, .Style in w.doc.present, ascii, nil, {}) or_return
+	_ = config.write_inline_comment(w, out, m.val_node, preserve_semi = true)
 	ops_write.put_byte(out, '\n')
 	return out.err
 }
@@ -452,6 +466,7 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 	   opts.indent == 0 &&
 	   !opts.tab &&
 	   doc.present & tape.COMMENTS == {} &&
+	   (doc.present & ~HELD) == {} &&
 	   doc.nodes[root].spelling & tape.CONTAINER_PARTIAL == 0 {
 		return write_ini_fast(out, doc, root, styled, allocator)
 	}
@@ -503,6 +518,9 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 	if config.write_comments(&w, out, root, "", preserve_semi = true) && (len(scalars) > 0 || len(sections) > 0) {
 		ops_write.put_byte(out, '\n')
 	}
+	if out.err != nil {
+		return {}, out.err
+	}
 
 	wrote := false
 	for m in scalars {
@@ -529,7 +547,7 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 		}
 		_ = config.write_comments(&w, out, s.val_node, "", preserve_semi = true)
 		ops_write.put_byte(out, '[')
-		put_str(out, member_name(s, root_names[:]))
+		ops_write.put_str(out, member_name(s, root_names[:]))
 		ops_write.put_byte(out, ']')
 		_ = config.write_inline_comment(&w, out, s.val_node, preserve_semi = true)
 		ops_write.put_byte(out, '\n')
@@ -540,28 +558,16 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 			}
 		}
 		_ = config.write_comments(&w, out, s.val_node, sec_indent, kind = .Comment_Foot, preserve_semi = true)
+		if out.err != nil {
+			return {}, out.err
+		}
 		wrote = true
 	}
 
 	_ = config.write_comments(&w, out, root, "", kind = .Comment_Foot, preserve_semi = true)
 
 	// Report key-attached comments and any unemitted comment placements as dropped.
-	if ops_write.tree_facts(&w) {
-		for k := w.first; k < len(w.facts) && w.facts[k].node < w.end; k += 1 {
-			f := w.facts[k]
-			if f.kind not_in w.holds {
-				continue
-			}
-			nd := w.nodes[f.node]
-			if nd.role == .Key {
-				w.dropped += {f.kind}
-			} else if f.node == root && f.kind == .Comment_Inline {
-				w.dropped += {.Comment_Inline}
-			} else if nd.kind < .Array && f.kind == .Comment_Foot {
-				w.dropped += {.Comment_Foot}
-			}
-		}
-	}
+	config.drop_unplaced_comments(&w, root)
 
 	w.fact = len(w.facts)
 	dropped := ops_write.tree_end(&w)

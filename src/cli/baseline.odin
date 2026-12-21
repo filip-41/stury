@@ -30,35 +30,6 @@ baseline_destroy :: proc(b: ^Baseline) {
 	b^ = {}
 }
 
-@(private = "file")
-Baseline_Filter :: struct {
-	rem: map[string]int,
-}
-
-@(private = "file", optimization_mode = "favor_size")
-baseline_filter_init :: proc(bf: ^Baseline_Filter, b: ^Baseline, alloc: runtime.Allocator) -> bool {
-	rem, merr := make(map[string]int, len(b.counts), alloc)
-	if merr != nil { return false }
-	for k, v in b.counts { rem[k] = v }
-	bf^ = {rem = rem}
-	return true
-}
-
-@(private = "file", optimization_mode = "favor_size")
-baseline_filter_destroy :: proc(bf: ^Baseline_Filter) {
-	if bf == nil { return }
-	delete(bf.rem)
-	bf^ = {}
-}
-
-@(private = "file", optimization_mode = "favor_size")
-baseline_filter_take :: proc(bf: ^Baseline_Filter, fp: string) -> (suppressed: bool) {
-	if ptr, found := &bf.rem[fp]; found && ptr^ > 0 {
-		ptr^ -= 1
-		return true
-	}
-	return false
-}
 
 @(private = "file")
 exact_i64 :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (v: i64, ok: bool) {
@@ -212,10 +183,6 @@ baseline_apply :: proc(
 	alloc: runtime.Allocator,
 	max_errors := 0,
 ) -> (baselined, active, worst_active: int, truncated: bool, ok: bool) {
-	bf: Baseline_Filter
-	if !baseline_filter_init(&bf, b, alloc) { return 0, 0, EXIT_RUNTIME, false, false }
-	defer baseline_filter_destroy(&bf)
-
 	per_file: map[string]int
 	if max_errors > 0 {
 		pf, pferr := make(map[string]int, max(len(r.targets), 4), alloc)
@@ -226,7 +193,8 @@ baseline_apply :: proc(
 
 	worst_active = EXIT_OK
 	for &f in r.findings {
-		if baseline_filter_take(&bf, f.fingerprint) {
+		if ptr, found := &b.counts[f.fingerprint]; found && ptr^ > 0 {
+			ptr^ -= 1
 			f.baselined = true
 			f.truncated_out = false
 			baselined += 1

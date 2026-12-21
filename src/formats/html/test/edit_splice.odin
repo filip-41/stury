@@ -385,6 +385,17 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		nd_td1, _ := nth_member(&nd2, tr_nd, "td", 1)
 		testing.expect_value(t, testkit.scalar_text(&nd2, nd_td0), "X")
 		testing.expect_value(t, testkit.scalar_text(&nd2, nd_td1), "ZZZ")
+		// Failing-allocator sweep over read-on edit (G033-F01/F02).
+		for k in 0 ..< 40 {
+			fail := testkit.Failing{backing = alloc, fail_at = k, sticky = true}
+			fa := testkit.failing_allocator(&fail)
+			fov: html.Overlay
+			if html.edit_init(&fov, &doc2, fa) != nil { continue }
+			defer html.edit_destroy(&fov)
+			_, ferr := edit.set_path(&fov, {tape.Name("html"), tape.Name("body"), tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")}, edit.val_string("Y"))
+			if ferr != nil { continue }
+			if fres, fcerr := html.commit(&fov, nil, {}, fa); fcerr == nil { edit.destroy_commit_result(&fres) }
+		}
 	}
 
 	// 4. `.Base_Ref` container deltas & fact checks via `edit.node_base_container(n)`.

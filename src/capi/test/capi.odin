@@ -43,20 +43,11 @@ test_overlay_new :: proc(t: ^testing.T, a: ^capi.Arena, doc: ^tape.Document) -> 
 }
 
 @(private = "package")
-test_jq_compile :: proc(t: ^testing.T, a: ^capi.Arena, q: string) -> ^capi.Query_Handle {
+test_query_compile :: proc(t: ^testing.T, a: ^capi.Arena, q: string, lang: u32, loc := #caller_location) -> ^capi.Query_Handle {
 	p, n := c_slice(q)
 	prog: ^capi.Query_Handle
-	testing.expect_value(t, capi.stury_query_compile(a, p, n, capi.STURY_QUERY_JQ, &prog).code, capi.Err_Code.Ok)
-	testing.expect(t, prog != nil)
-	return prog
-}
-
-@(private = "package")
-test_sql_compile :: proc(t: ^testing.T, a: ^capi.Arena, q: string) -> ^capi.Query_Handle {
-	p, n := c_slice(q)
-	prog: ^capi.Query_Handle
-	testing.expect_value(t, capi.stury_query_compile(a, p, n, capi.STURY_QUERY_SQL, &prog).code, capi.Err_Code.Ok)
-	testing.expect(t, prog != nil)
+	testing.expect_value(t, capi.stury_query_compile(a, p, n, lang, &prog).code, capi.Err_Code.Ok, loc = loc)
+	testing.expect(t, prog != nil, loc = loc)
 	return prog
 }
 
@@ -67,15 +58,6 @@ test_schema_compile :: proc(t: ^testing.T, a: ^capi.Arena, src: string, kind: u3
 	testing.expect_value(t, capi.stury_schema_compile(a, p, n, kind, &sc).code, capi.Err_Code.Ok, loc = loc)
 	testing.expect(t, sc != nil, loc = loc)
 	return sc
-}
-
-@(private = "package")
-test_jsonpath_compile :: proc(t: ^testing.T, a: ^capi.Arena, q: string, loc := #caller_location) -> ^capi.Query_Handle {
-	p, n := c_slice(q)
-	prog: ^capi.Query_Handle
-	testing.expect_value(t, capi.stury_query_compile(a, p, n, capi.STURY_QUERY_JSONPATH, &prog).code, capi.Err_Code.Ok, loc = loc)
-	testing.expect(t, prog != nil, loc = loc)
-	return prog
 }
 
 @(private = "package")
@@ -533,7 +515,7 @@ capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	defer capi.stury_arena_free(a)
 
 	// jq compile + eval over JSON and TOML + early stop.
-	jqp := test_jq_compile(t, a, ".items[]")
+	jqp := test_query_compile(t, a, ".items[]", capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(jqp)
 
 	in_json := `{"items":[10,20,30]}`
@@ -573,7 +555,7 @@ capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	testing.expect(t, bad_lang_p == nil)
 
 	// JSONPath compile + eval with STURY_EVAL_WHERE normalized paths over TOML.
-	prog := test_jsonpath_compile(t, a, "$.items[*]")
+	prog := test_query_compile(t, a, "$.items[*]", capi.STURY_QUERY_JSONPATH)
 	defer capi.stury_query_free(prog)
 
 	in_toml := "items = [10, 20, 30]\n"
@@ -607,7 +589,7 @@ capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	testing.expect(t, bad_jp == nil && jbe.message != nil)
 
 	// jq query over YAML and MessagePack.
-	name_jqp := test_jq_compile(t, a, ".name")
+	name_jqp := test_query_compile(t, a, ".name", capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(name_jqp)
 
 	yp, yn := c_slice("# hdr\nname: ada\nage: 36\n")
@@ -691,19 +673,19 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testing.expect(t, doc == nil)
 
 	// Step budget in jq evaluator.
-	jqp := test_jq_compile(t, a, "range(10000)")
+	jqp := test_query_compile(t, a, "range(10000)", capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(jqp)
 	steps_b := capi.Eval_Opts{budget = {steps = 5}}
 	nul_p, nul_n := c_slice("null")
 	testing.expect_value(t, capi.stury_query_eval(a, jqp, nul_p, nul_n, u32(engine.Format_Id.Json), &steps_b, nil, nil).code, capi.Err_Code.Budget)
 
 	// Evaluator memory budget returns `.Budget` (not `.No_Memory`) in both jq and JSONPath.
-	grow_prog := test_jq_compile(t, a, "[range(500)]")
+	grow_prog := test_query_compile(t, a, "[range(500)]", capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(grow_prog)
 	mem_b := capi.Eval_Opts{budget = {memory = 512}}
 	testing.expect_value(t, capi.stury_query_eval(a, grow_prog, nul_p, nul_n, u32(engine.Format_Id.Json), &mem_b, nil, nil).code, capi.Err_Code.Budget)
 
-	jp_prog := test_jsonpath_compile(t, a, "$.a")
+	jp_prog := test_query_compile(t, a, "$.a", capi.STURY_QUERY_JSONPATH)
 	defer capi.stury_query_free(jp_prog)
 	tiny_mem := capi.Eval_Opts{budget = {memory = 16}}
 	jp_mem_err := capi.stury_query_eval(a, jp_prog, jp, jn, u32(engine.Format_Id.Json), &tiny_mem, nil, nil)
@@ -711,7 +693,7 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testing.expect(t, jp_mem_err.message != nil && strings.contains(string(jp_mem_err.message), "memory"))
 
 	// JSONPath step budget exhaustion preserves specific step-budget detail.
-	jp_desc_prog := test_jsonpath_compile(t, a, "$..*")
+	jp_desc_prog := test_query_compile(t, a, "$..*", capi.STURY_QUERY_JSONPATH)
 	defer capi.stury_query_free(jp_desc_prog)
 	jp_steps := capi.Eval_Opts{budget = {steps = 1}}
 	jp_wide_p, jp_wide_n := c_slice(`{"a":[1,2,3,4,5],"b":[6,7,8,9,10]}`)
@@ -730,7 +712,7 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testing.expect(t, !sc_valid)
 
 	// jq `halt` maps to `.Halted` (distinct from callback `.Stopped`).
-	halt_prog := test_jq_compile(t, a, "halt")
+	halt_prog := test_query_compile(t, a, "halt", capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(halt_prog)
 	testing.expect_value(t, capi.stury_query_eval(a, halt_prog, nul_p, nul_n, u32(engine.Format_Id.Json), nil, nil, nil).code, capi.Err_Code.Halted)
 }
@@ -846,13 +828,13 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 	schema := test_schema_compile(t, nil, schema_src)
 	defer capi.stury_schema_free(schema)
 
-	jqp := test_jq_compile(t, nil, `.items[] | . + 1`)
+	jqp := test_query_compile(t, nil, `.items[] | . + 1`, capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(jqp)
 
-	jpp := test_jsonpath_compile(t, nil, jp_src)
+	jpp := test_query_compile(t, nil, jp_src, capi.STURY_QUERY_JSONPATH)
 	defer capi.stury_query_free(jpp)
 
-	sqlp := test_sql_compile(t, nil, `SELECT svc, COUNT(*) AS n FROM input WHERE status >= 400 GROUP BY svc ORDER BY svc`)
+	sqlp := test_query_compile(t, nil, `SELECT svc, COUNT(*) AS n FROM input WHERE status >= 400 GROUP BY svc ORDER BY svc`, capi.STURY_QUERY_SQL)
 	defer capi.stury_query_free(sqlp)
 
 	Worker_Ctx :: struct {
@@ -997,10 +979,10 @@ capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	schema := test_schema_compile(t, a, `{"type":"object","required":["name","n"],"properties":{"name":{"type":"string"},"n":{"type":"integer"}}}`)
 	defer capi.stury_schema_free(schema)
 
-	jqp := test_jq_compile(t, a, `.name`)
+	jqp := test_query_compile(t, a, `.name`, capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(jqp)
 
-	jpp := test_jsonpath_compile(t, a, `$.n`)
+	jpp := test_query_compile(t, a, `$.n`, capi.STURY_QUERY_JSONPATH)
 	defer capi.stury_query_free(jpp)
 
 	payloads := [2][]u8{gz, zs}
@@ -1067,7 +1049,7 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 
 	// 1. Valid SELECT / WHERE / GROUP BY / ORDER BY / LIMIT.
 	{
-		prog := test_sql_compile(t, a, `SELECT svc, COUNT(*) AS cnt, SUM(bytes) AS total FROM input WHERE status >= 400 GROUP BY svc ORDER BY total DESC LIMIT 2`)
+		prog := test_query_compile(t, a, `SELECT svc, COUNT(*) AS cnt, SUM(bytes) AS total FROM input WHERE status >= 400 GROUP BY svc ORDER BY total DESC LIMIT 2`, capi.STURY_QUERY_SQL)
 		defer capi.stury_query_free(prog)
 
 		col := C_Emit_Collector{ctx = context}
@@ -1134,7 +1116,7 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 
 	// 3. Runtime error (`1 / 0`) yields `.Query_Runtime` with message and zero leaks.
 	{
-		div_prog := test_sql_compile(t, a, `SELECT 1 / 0 AS bad FROM input`)
+		div_prog := test_query_compile(t, a, `SELECT 1 / 0 AS bad FROM input`, capi.STURY_QUERY_SQL)
 		defer capi.stury_query_free(div_prog)
 
 		re := capi.stury_query_eval(a, div_prog, rp, rn, capi.STURY_FORMAT_JSON, nil, nil, nil)
@@ -1144,7 +1126,7 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 
 	// 4. Step budget exhaustion yields `.Budget`; overflow/invalid args yield `.Invalid_Arg`.
 	{
-		step_prog := test_sql_compile(t, a, `SELECT svc, bytes + 1 AS b FROM input`)
+		step_prog := test_query_compile(t, a, `SELECT svc, bytes + 1 AS b FROM input`, capi.STURY_QUERY_SQL)
 		defer capi.stury_query_free(step_prog)
 
 		sb := capi.Eval_Opts{budget = {steps = 2}}
@@ -1222,7 +1204,7 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 
 		testing.expect_value(t, test_write(t, a, doc, capi.STURY_FORMAT_JSON), rows)
 
-		sprog := test_sql_compile(t, a, `SELECT city FROM input WHERE id = 2`)
+		sprog := test_query_compile(t, a, `SELECT city FROM input WHERE id = 2`, capi.STURY_QUERY_SQL)
 		defer capi.stury_query_free(sprog)
 		col := C_Emit_Collector{ctx = context}
 		defer free_c_collector(&col)
@@ -1241,7 +1223,7 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 			{`error("\u0000boom")`, "?boom"},
 			{`error("left\u0000right")`, "left?right"},
 		}) {
-			prog := test_jq_compile(t, a, tc.q)
+			prog := test_query_compile(t, a, tc.q, capi.STURY_QUERY_JQ)
 			defer capi.stury_query_free(prog)
 			ev := capi.stury_query_eval(a, prog, np, nn, capi.STURY_FORMAT_JSON, nil, nil, nil)
 			testing.expect_value(t, ev.code, capi.Err_Code.Query_Runtime)
@@ -1333,6 +1315,11 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, test_set_int(a, ov, pneg, pnegn, 1).code, capi.Err_Code.Edit_Refused)
 		poob, poobn := c_slice("/arr/999")
 		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, poob, poobn).code, capi.Err_Code.Ok)
+		// G211-F01: delete through a scalar is a STURY_OK no-op and must not delete the parent scalar.
+		pscalar, pscalarn := c_slice("/k75/sub")
+		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, pscalar, pscalarn).code, capi.Err_Code.Ok)
+		pnonidx, pnonidxn := c_slice("/arr/foo")
+		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, pnonidx, pnonidxn).code, capi.Err_Code.Ok)
 		root_buf := [1]u8{0}
 		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, &root_buf[0], 0).code, capi.Err_Code.Edit_Refused)
 		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, nil, 0).code, capi.Err_Code.Invalid_Arg)
@@ -1375,7 +1362,7 @@ capi_overlay_set_json_rejects_sibling_injection_and_dag_output_respects_budget :
 
 	// 3. Shared-DAG jq output expansion must trip `budget.memory` instead of OOMing.
 	{
-		jqp := test_jq_compile(t, a, `[0] | reduce range(24) as $_ (.; [., .])`)
+		jqp := test_query_compile(t, a, `[0] | reduce range(24) as $_ (.; [., .])`, capi.STURY_QUERY_JQ)
 		defer capi.stury_query_free(jqp)
 		ip, in_ := c_slice("0")
 		b := capi.Eval_Opts{budget = {depth = 64, memory = 65536, steps = 1000}}
@@ -1663,7 +1650,7 @@ capi_sq_query_and_overlay :: proc(t: ^testing.T) {
 	testing.expect_value(t, capi.stury_overlay_apply_sq(a, ov, prog, nil).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_query_eval(a, uprog, yp, yn, u32(engine.Format_Id.Yaml), nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
 
-	jq_prog := test_jq_compile(t, a, ".")
+	jq_prog := test_query_compile(t, a, ".", capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(jq_prog)
 	testing.expect_value(t, capi.stury_overlay_apply_sq(a, ov, jq_prog, nil).code, capi.Err_Code.Invalid_Arg)
 }

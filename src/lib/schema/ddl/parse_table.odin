@@ -1,6 +1,8 @@
 // SQL `CREATE TABLE`, table constraint, and column definition parsing.
 package ddl
 
+import "stury:lib/schema/rules"
+
 @(private)
 parse_create_table :: proc(p: ^Parser) {
 	if p_eat_kw(p, "IF") && (!p_eat_kw(p, "NOT") || !p_eat_kw(p, "EXISTS")) {
@@ -476,8 +478,8 @@ parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 				return {}, false
 			}
 		} else if p_eat_kw(p, "REFERENCES") {
-			local_cols, rerr := make([]string, 1, p.a)
-			if rerr != nil || len(local_cols) < 1 {
+			local_cols, rerr := rules.make_slice_checked(string, 1, p.a)
+			if rerr != nil {
 				p_oom(p)
 				return {}, false
 			}

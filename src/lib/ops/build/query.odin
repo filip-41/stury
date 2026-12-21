@@ -24,7 +24,7 @@ query :: proc(r: tape.Reader, demand: ^tape.Demand, opts := tape.Options{}, allo
 	m: hook.Read_Budget
 	a, scratch := hook.read_budget(&m, opts, allocator)
 	room: Query_Room = ---
-	dups := tape.read_dups(format, opts.dups) if format != nil else (opts.dups if opts.dups != .Default else .Last)
+	dups := tape.read_dups(format, opts.dups)
 	simple_mode := len(demand.paths) == 1 && !demand.deep
 	q := Query{
 		r           = r,

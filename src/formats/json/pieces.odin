@@ -38,6 +38,7 @@ PLACE_KEY :: u8(7) // before an object key, past a held comment run
 PLACE_AFTER_WS :: u8(8) // past a value and its held comment run (without a comma)
 
 // What JSON's walk keeps from one piece to the next.
+// `opts.budget.memory` is captured on window 1 (`s.opened.allocator`) and must stay constant across all windows.
 @(private)
 Piece :: struct {
 	using state: hook.Piece_State,
@@ -60,7 +61,7 @@ piece_free :: proc(p: ^tape.Pieces) {
 	s := (^Piece)(p.state)
 	delete(s.levels)
 	delete(s.comments)
-	free(s.gaps, hook.piece_lists(p))
+	free(s.gaps, s.opened.allocator)
 	hook.piece_release(p)
 }
 
@@ -134,47 +135,20 @@ give_piece :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: 
 @(private = "file")
 piece_track :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, t: tape.Token) -> bool #no_bounds_check {
 	s := pw.s
-	opened := (^runtime.Raw_Dynamic_Array)(&s.opened)
-	levels := ([^]hook.Open_Level)(opened.data)
-	n := opened.len
 	if t.role > .Key {
 		piece_fact(w, pw, t)
 		return true
 	}
-	if t.kind == .End {
-		opened.len = n - 1
-		if n > 1 {
-			levels[n - 2].key.kind = .End
+	if t.kind == .End || t.kind > .Plain {
+		if !hook.piece_track_container(pw.ctx, &s.state, &pw.refused, t) {
+			return false
 		}
-		s.place, s.last = PLACE_AFTER, t.lo + 1
+		s.place, s.last = PLACE_AFTER if t.kind == .End else PLACE_OPEN, t.lo + 1
 		return true
 	}
-	if n > 0 && t.role == .Value {
-		levels[n - 1].count += 1
-	}
-	if t.kind > .Plain {
-		if n == opened.cap {
-			if !piece_open_grow(pw) {
-				pw.refused = true
-				return false
-			}
-			levels = ([^]hook.Open_Level)(opened.data)
-		}
-		levels[n] = {key = {kind = .End}, object = t.kind == .Object, name = -1}
-		opened.len = n + 1
-		s.place, s.last = PLACE_OPEN, t.lo + 1
-		return true
-	}
+	_ = hook.piece_track_scalar(&s.state, t)
 	s.last = t.lo + u64(t.n) + u64(t.kind == .String && t.spelling & tape.SPELLING_QUOTED != 0)
-	if t.role == .Key {
-		levels[n - 1].key, levels[n - 1].name = t, -1
-		s.place = PLACE_COLON
-	} else {
-		if n > 0 {
-			levels[n - 1].key.kind = .End
-		}
-		s.place = PLACE_AFTER
-	}
+	s.place = PLACE_COLON if t.role == .Key else PLACE_AFTER
 	return true
 }
 
@@ -191,13 +165,6 @@ piece_fact :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p
 		}
 	}
 	s.last = t.lo + u64(t.n)
-}
-
-@(private = "file", cold)
-piece_open_grow :: #force_no_inline proc "contextless" (pw: ^Piece_Walk) -> bool {
-	context = pw.ctx^
-	want := max(2 * cap(pw.s.opened), 16)
-	return reserve(&pw.s.opened, want) == nil && cap(pw.s.opened) >= want
 }
 
 // Applies the hook's action `a` for the container that token `t` opens. The walk reads the container in the same
@@ -279,27 +246,15 @@ piece_nested :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk,
 // open bracket of the kept container, and the walk's room check moves to the inner hook's room.
 @(private = "file")
 piece_keep :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, t: tape.Token, nest: hook.Nest, opens: bool) -> hook.Action {
-	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-	when .Rooms in IC {
-		inner := (^Inner)(hook.keeps_inner(w.hooks))
-		if t.kind != .End && t.role <= .Key && uintptr(hs.a) == hook.rooms_end(inner) && !hook.rooms_grow(inner, hs, t.lo) {
-			w.piece[0].refused = true
+	if t.kind != .End && t.role <= .Key {
+		if !piece_inner_rooms(w, hs, t.lo, opens, .Check) {
 			return .Stop
 		}
-		when .Rooms in C {
-			if opens {
-				w.rooms = hook.rooms_end(inner)
-			}
-		}
+	} else if opens {
+		_ = piece_inner_rooms(w, nil, 0, true, .Sync)
 	}
 	a: hook.Action
-	if nest == .Keep_Stubs {
-		hs^, a = hook.keeps_give(w.hooks, hs^, t, true)
-	} else {
-		hs^, a = hook.keeps_give(w.hooks, hs^, t, false)
-	}
+	hs^, a = hook.keeps_give_dyn(w.hooks, hs^, t, nest == .Keep_Stubs)
 	return a
 }
 
@@ -313,13 +268,19 @@ piece_more :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) -> b
 	}
 }
 
+// Whether `c` begins a multi-byte JSON5 whitespace sequence cut short by `rem` bytes remaining in the window.
+@(private)
+json5_ws_cut :: #force_inline proc "contextless" (c: u8, rem: u64) -> bool {
+	return c >= 0xc2 && rem < 3
+}
+
 // Returns `Truncated` for fault `kind` at `q` when bytes may follow the window and `q` may be the start of a longer
 // token: a `/` that may open a comment, or in JSON5 a lead byte of non-ASCII white space whose next bytes the window
 // does not hold. Returns `kind` otherwise.
 @(private)
 piece_short :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), q, end: [^]u8, kind: tape.Fault_Kind) -> tape.Fault_Kind {
 	when LAX && S != .Json {
-		if kind == .Bad_Char && piece_more(w) && q < end && (q[0] == '/' && q[1:] == end || S == .Json5 && q[0] >= 0xc2 && intrinsics.ptr_sub(end, q) < 3) {
+		if kind == .Bad_Char && piece_more(w) && q < end && (q[0] == '/' && q[1:] == end || S == .Json5 && json5_ws_cut(q[0], u64(intrinsics.ptr_sub(end, q)))) {
 			return .Truncated
 		}
 	}
@@ -347,29 +308,53 @@ piece_keeps :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) -> 
 	}
 }
 
-// Grows the room of the inner hook that receives a kept container's tokens, after the hook answered `Grow`.
+@(private = "file")
+Inner_Room_Op :: enum u8 {
+	Sync,
+	Check,
+	Grow,
+}
+
+// Syncs, checks, or grows the room of the inner hook that receives a kept container's tokens.
 @(private, cold)
-piece_grow_inner :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs) -> bool {
+piece_inner_rooms :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, at: u64, sync: bool, $OP: Inner_Room_Op) -> bool {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
 	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
 	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-	when .Rooms in IC {
+	when .Rooms in IC && (OP != .Sync || .Rooms in C) {
 		inner := (^Inner)(hook.keeps_inner(w.hooks))
-		if !hook.rooms_grow(inner, hs, w.grow) {
-			return false
+		when OP == .Grow {
+			if !hook.rooms_grow(inner, hs, at) {
+				return false
+			}
+			w.rooms = hook.rooms_end(inner)
+		} else when OP == .Check {
+			if uintptr(hs.a) == hook.rooms_end(inner) && !hook.rooms_grow(inner, hs, at) {
+				w.piece[0].refused = true
+				return false
+			}
 		}
-		w.rooms = hook.rooms_end(inner)
+		when .Rooms in C && OP != .Grow {
+			if sync {
+				w.rooms = hook.rooms_end(inner)
+			}
+		}
 	}
 	return true
+}
+
+@(private)
+piece_at_start :: #force_inline proc "contextless" (s: ^Piece) -> bool {
+	return s.place == PLACE_ROOT && s.last == 0 && s.cut.on == 0 && s.run.state == 0
 }
 
 // Walks the window of a text in pieces from its place. For a window that starts the text, `p` is past the root's white
 // space. The walk continues with the levels, gaps, budget and nest the last window left. The containers still open
 // have no gaps, because their slots were in registers.
-@(private)
+@(private, cold)
 piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p, end: [^]u8, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result #no_bounds_check {
 	s := pw.s
-	if !s.started || s.place == PLACE_ROOT && s.last == 0 && s.cut.on == 0 && s.run.state == 0 {
+	if !s.started || piece_at_start(s) {
 		regs := w.regs^
 		return enter(p, end, indent_start(w), w, regs.a, regs.b, regs.c, GAP_START, on)
 	}
@@ -383,7 +368,7 @@ piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p
 	}
 	w.tolerated, w.steps[0], w.nodes[0] = s.tolerated, s.steps, s.nodes
 	if s.gaps != nil {
-		w.gaps = s.gaps^
+		gaps_copy(&w.gaps, s.gaps)
 		gaps_drop(&w.gaps, pw.from)
 	}
 	open := u64(len(s.opened))
@@ -395,11 +380,11 @@ piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p
 	}
 	w.depth = min(w.room, w.limit)
 	when .Levels in C {
-		w.depth = min(w.depth, open + u64(hook.levels_held(w.hooks)) - w.regs.c)
+		w.depth = min(w.depth, open + hook.held_depth(w.hooks, w.regs, w.depth))
 	}
 	when .Keeps in C {
 		if s.nest == .Keep || s.nest == .Keep_Stubs {
-			piece_keep_rooms(w)
+			_ = piece_inner_rooms(w, nil, 0, true, .Sync)
 		}
 	}
 	if s.cut.on != 0 {
@@ -425,33 +410,8 @@ piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p
 	return enter_place(s.place, q, end, d, w, regs.a, regs.b, regs.c, on)
 }
 
-// Drops the gaps recorded before offset `from`, the first byte of a window, as a gap is matched against the bytes it
-// was recorded from.
-@(private, cold)
-gaps_drop :: proc "contextless" (gaps: ^Gaps, from: u64) {
-	for bits := gaps.live; bits != 0; bits &= bits - 1 {
-		row := u64(intrinsics.count_trailing_zeros(bits))
-		for &g in gaps.slots[row * GAP_MEMBERS:(row + 1) * GAP_MEMBERS] {
-			if g.n != GAP_DEAD && u64(g.lo) < from {
-				g.n = 0
-			}
-		}
-	}
-}
-
-// Moves the walk's room check to the room of the inner hook a kept container's tokens go to.
-@(private = "file")
-piece_keep_rooms :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) {
-	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-	when .Rooms in IC && .Rooms in C {
-		w.rooms = hook.rooms_end((^Inner)(hook.keeps_inner(w.hooks)))
-	}
-}
-
 // Enters the walk at `place` of container `d` at `p`.
-@(private)
+@(private, cold)
 enter_place :: #force_no_inline proc "contextless" (place: u8, p, end: [^]u8, d: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	ind := indent_start(w)
 	switch place {
@@ -476,14 +436,7 @@ enter_state :: #force_inline proc "contextless" ($P: u8, p, end: [^]u8, d: u64, 
 		else when P == PLACE_AFTER_WS { return st_after_ws(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
 		else { return st_after(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
 	}
-	when kernel.ASAN {
-		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-			return dispatch(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m)
-		}
-		return call_state(thunk, p, end, d, ind, w, s0, s1, s2, GAP_OFF)
-	} else {
-		return dispatch(p, end, d, ind, w, s0, s1, s2, GAP_OFF)
-	}
+	return call_dispatch(p, end, d, ind, w, s0, s1, s2, GAP_OFF, dispatch)
 }
 
 // The result of a walk of a window that ended as `r`. When more bytes may follow the window and the walk ended inside
@@ -514,14 +467,16 @@ piece_end :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 	if open > 0 {
 		intrinsics.mem_copy_non_overlapping(raw_data(s.levels), w.stack, open * size_of(u32))
 	}
-	if s.gaps == nil {
-		gaps, err := new(Gaps, s.opened.allocator)
-		if err != nil || gaps == nil {
-			return hook.walk_result(s.last, hook.WALK_NO_MEMORY)
+	if s.gaps != nil || w.gaps.rows != 1 || w.gaps.live != 0 || w.gaps.misses != 0 {
+		if s.gaps == nil {
+			gaps, err := new(Gaps, s.opened.allocator)
+			if err != nil || gaps == nil {
+				return hook.walk_result(s.last, hook.WALK_NO_MEMORY)
+			}
+			s.gaps = gaps
 		}
-		s.gaps = gaps
+		gaps_copy(s.gaps, &w.gaps)
 	}
-	s.gaps^ = w.gaps
 	s.regs, s.steps, s.nodes, s.tolerated = w.regs^, w.steps[0], w.nodes[0], w.tolerated
 	when .Skips in C {
 		s.rested = w.rested

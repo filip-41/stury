@@ -1,6 +1,7 @@
 package xml
 
 import "base:intrinsics"
+import "core:strconv"
 import "core:unicode/utf8"
 import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
@@ -11,27 +12,12 @@ import "stury:lib/ops/write"
 
 @(private = "file", cold)
 put_xml_hex_ref :: #force_no_inline proc(out: ^write.Out, r: rune) #no_bounds_check {
-	buf: [12]u8 = ---
-	v := u32(r)
-	n := 0
-	for {
-		d := u8(v & 0xF)
-		buf[11 - n] = '0' + d if d < 10 else 'a' + (d - 10)
-		n += 1
-		v >>= 4
-		if v == 0 {
-			break
-		}
-	}
-	buf[11 - n] = 'x'; n += 1
-	buf[11 - n] = '#'; n += 1
-	buf[11 - n] = '&'; n += 1
-	p := write.room(out, n + 1)
-	if p != nil {
-		intrinsics.mem_copy_non_overlapping(p, &buf[12 - n], n)
-		p[n] = ';'
-		out.cursor += n + 1
-	}
+	buf: [16]u8 = ---
+	buf[0] = '&'; buf[1] = '#'; buf[2] = 'x'
+	digits := strconv.write_uint(buf[3:], u64(u32(r)), 16)
+	n := 3 + len(digits)
+	buf[n] = ';'
+	write.put(out, buf[:n + 1])
 }
 
 @(private, cold)
@@ -138,30 +124,15 @@ put_attr_value :: proc(s: ^Writing, node: tape.Node_Index, ascii: bool, forbid_e
 	if node == tape.NO_NODE || uint(node) >= uint(len(s.doc.nodes)) {
 		return false
 	}
-	switch s.doc.nodes[node].kind {
-	case .String, .Plain:
-		text, ok := write.text_of(s.w, node)
-		if !ok || (forbid_empty && len(text) == 0) {
-			return false
-		}
-		return put_xml_escaped(s.out, text, true, '"', ascii)
-	case .Number:
-		buf: [write.NUMBER_ROOM]u8 = ---
-		text, ok := write.number_text(s.w, node, &buf)
-		if !ok || (forbid_empty && len(text) == 0) {
-			return false
-		}
-		return put_xml_escaped(s.out, text, true, '"', ascii)
-	case .True:
-		return put_xml_escaped(s.out, "true", true, '"', ascii)
-	case .False:
-		return put_xml_escaped(s.out, "false", true, '"', ascii)
-	case .Null:
+	if s.doc.nodes[node].kind == .Null {
 		return !forbid_empty
-	case .Bytes, .Array, .Object, .End:
+	}
+	buf: [write.NUMBER_ROOM]u8 = ---
+	text, ok := write.scalar_text(s.w, node, &buf)
+	if !ok || (forbid_empty && len(text) == 0) {
 		return false
 	}
-	return false
+	return put_xml_escaped(s.out, text, true, '"', ascii)
 }
 
 @(private = "file")

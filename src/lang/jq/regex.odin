@@ -80,6 +80,18 @@ jq_regex_search_bounded :: #force_no_inline proc(m: ^Machine, re: ^query.Regex, 
 	return hit, status
 }
 
+@(private = "file")
+found_scratch :: proc(h: ^query.Heap, width: int, stack_buf: ^[32]int) -> (found: []int, heap_buf: []int, ok: bool) {
+	if width <= len(stack_buf) {
+		return stack_buf[:width], nil, true
+	}
+	buf, aerr := make([]int, width, query.heap_allocator(h))
+	if aerr != nil {
+		return nil, nil, false
+	}
+	return buf, buf, true
+}
+
 @(private)
 v_match_impl :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	h := m.h
@@ -96,22 +108,13 @@ v_match_impl :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Val
 		hit := jq_regex_search(m, re, s, 0, nil) or_return
 		return query.bool_value(hit), .Ok
 	}
-	width := 2 * (query.regex_groups(re) + 1)
+	width := 2 * len(re.names)
 	found_stack: [32]int
-	found_heap: []int
-	found: []int
-	alloc := query.heap_allocator(h)
-	if width <= len(found_stack) {
-		found = found_stack[:width]
-	} else {
-		aerr: runtime.Allocator_Error
-		found_heap, aerr = make([]int, width, alloc)
-		if aerr != nil {
-			return query.NULL, query.fail_memory(h)
-		}
-		found = found_heap
+	found, found_heap, fok := found_scratch(h, width, &found_stack)
+	if !fok {
+		return query.NULL, query.fail_memory(h)
 	}
-	defer delete(found_heap, alloc)
+	defer delete(found_heap, query.heap_allocator(h))
 	out := query.make_array(h, 1) or_return
 	defer if status != .Ok {
 		query.release(h, out)
@@ -170,11 +173,12 @@ match_object :: proc(h: ^query.Heap, re: ^query.Regex, s: string, found: []int, 
 	put(h, &o, "offset", query.int_value(i64(off))) or_return
 	put(h, &o, "length", query.int_value(i64(length))) or_return
 	put(h, &o, "string", span_text(h, s, found[0], found[1]) or_return) or_return
-	caps := query.make_array(h, query.regex_groups(re)) or_return
+	groups := len(re.names) - 1
+	caps := query.make_array(h, groups) or_return
 	defer if status != .Ok {
 		query.release(h, caps)
 	}
-	for g in 1 ..= query.regex_groups(re) {
+	for g in 1 ..= groups {
 		query.append_owned(h, &caps, capture_object(h, re, s, found, g, off, w) or_return) or_return
 	}
 	c := caps
@@ -207,7 +211,7 @@ capture_object :: proc(h: ^query.Heap, re: ^query.Regex, s: string, found: []int
 		put(h, &c, "string", span_text(h, s, lo, hi) or_return) or_return
 	}
 	name := query.NULL
-	if n := query.regex_group_name(re, g); n != "" {
+	if n := re.names[g]; n != "" {
 		name = query.text_value(h, n) or_return
 	}
 	put(h, &c, "name", name) or_return
@@ -317,22 +321,14 @@ eval_sub_fast :: proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^Node) -> (ok: bool) 
 	}
 
 	s := query.text_of(r.input)
-	groups := query.regex_groups(re)
+	groups := len(re.names) - 1
 	width := 2 * (groups + 1)
 	found_stack: [32]int
-	found_heap: []int
-	found: []int
-	if width <= len(found_stack) {
-		found = found_stack[:width]
-	} else {
-		aerr: runtime.Allocator_Error
-		found_heap, aerr = make([]int, width, h.allocator)
-		if aerr != nil {
-			return false
-		}
-		found = found_heap
+	found, found_heap, fok := found_scratch(h, width, &found_stack)
+	if !fok {
+		return false
 	}
-	defer delete(found_heap, h.allocator)
+	defer delete(found_heap, query.heap_allocator(h))
 
 	is_rune_bound :: #force_inline proc "contextless" (s: string, at: int) -> bool #no_bounds_check {
 		return at <= len(s) && (at == len(s) || s[at] & 0xC0 != 0x80)
@@ -346,7 +342,7 @@ eval_sub_fast :: proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^Node) -> (ok: bool) 
 	named_groups := 0
 	if !rep_is_lit {
 		for g in 1 ..= groups {
-			named_groups += int(query.regex_group_name(re, g) != "")
+			named_groups += int(re.names[g] != "")
 		}
 	}
 	lit_rep := query.text_of(rep_node.value) if rep_is_lit else ""
@@ -404,7 +400,7 @@ eval_sub_fast :: proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^Node) -> (ok: bool) 
 			}
 			if named_groups > 0 {
 				for g in 1 ..= groups {
-					gname := query.regex_group_name(re, g)
+					gname := re.names[g]
 					if gname == "" {
 						continue
 					}

@@ -15,13 +15,25 @@ PASS_COLUMN_BITS :: 255
 // The bit of column `c` in the 64-bit narrow mask: its own below `hook.COLUMN_BITS` (63), and bit 63 for >= 63.
 @(private = "file")
 column_bit :: #force_inline proc "contextless" (c: int) -> u64 {
-	return u64(1) << (u64(min(c, hook.COLUMN_BITS)) & 63)
+	return u64(1) << u64(min(uint(c), uint(hook.COLUMN_BITS)))
+}
+
+@(private = "file")
+hi_index :: #force_inline proc "contextless" (c: int) -> int {
+	return min(c, PASS_COLUMN_BITS) - 64
+}
+
+// Appends a value token for a replayed record's cell to `w.h.replay.cells`.
+@(private)
+replay_cell :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), base: [^]u8, field_lo, hi: int, esc, lax, quoted: bool) #no_bounds_check {
+	w.h.replay.cells[w.h.replay.given] = cell_token(S, base, field_lo, hi, esc, lax, .Value, false, quoted)
+	w.h.replay.given += 1
 }
 
 // Cold out-of-line lookup for columns >= 64 in wide masked passes (`columns_hi` holds bits 64..255).
 @(private = "file", cold)
 column_has_hi :: #force_no_inline proc "contextless" (hi: ^[3]u64, c: int) -> bool #no_bounds_check {
-	idx := min(c, PASS_COLUMN_BITS) - 64
+	idx := hi_index(c)
 	return (hi[idx >> 6] >> (u64(idx) & 63)) & 1 != 0
 }
 
@@ -39,37 +51,25 @@ column_all_taken :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C)
 @(private)
 column_passes :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), base: [^]u8, c, field_lo, hi: int, esc, lax, quoted: bool) -> (passes, value: bool) #no_bounds_check {
 	when .Columns in C {
+		has: bool
 		when MASK_COLUMNS <= C || LAX {
-			has := ((w.columns >> u64(c)) & 1 != 0) if intrinsics.expect(uint(c) < 64, true) else column_has_hi(&w.columns_hi, c)
-			if !has && w.keep == .None {
-				return true, false
-			}
-			if !w.h.replay.replays {
-				return false, false
-			}
-			when .Cell_Values in C {
-				return true, has
-			} else {
-				w.h.replay.cells[w.h.replay.given] = cell_token(S, base, field_lo, hi, esc, lax, .Value, false, quoted)
-				w.h.replay.given += 1
-				return true, false
-			}
+			has = ((w.columns >> u64(c)) & 1 != 0) if intrinsics.expect(uint(c) < 64, true) else column_has_hi(&w.columns_hi, c)
 		} else {
-			if w.columns & column_bit(c) == 0 && w.keep == .None {
-				return true, false
-			}
-			if !w.h.replay.replays {
-				return false, false
-			}
-			when .Cell_Values in C {
-				return true, w.columns & column_bit(c) != 0
-			} else {
-				// A replayed record has the first record's width, at most `hook.COLUMN_BITS`, the length of `cells`, and a
-				// wider one gives no cell past that width (`read_wide`).
-				w.h.replay.cells[w.h.replay.given] = cell_token(S, base, field_lo, hi, esc, lax, .Value, false, quoted)
-				w.h.replay.given += 1
-				return true, false
-			}
+			has = (w.columns >> u64(min(uint(c), uint(hook.COLUMN_BITS)))) & 1 != 0
+		}
+		if !has && w.keep == .None {
+			return true, false
+		}
+		if !w.h.replay.replays {
+			return false, false
+		}
+		when .Cell_Values in C {
+			return true, has
+		} else {
+			// A replayed record has the first record's width, at most `hook.COLUMN_BITS`, the length of `cells`, and a
+			// wider one gives no cell past that width (`read_wide`).
+			replay_cell(w, base, field_lo, hi, esc, lax, quoted)
+			return true, false
 		}
 	} else {
 		return false, false
@@ -100,7 +100,7 @@ column_taken :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), c:
 				if intrinsics.expect(uint(c) < 64, true) {
 					w.taken |= u64(1) << u64(c)
 				} else {
-					idx := min(c, PASS_COLUMN_BITS) - 64
+					idx := hi_index(c)
 					w.taken_hi[idx >> 6] |= u64(1) << (u64(idx) & 63)
 				}
 			} else {
@@ -135,7 +135,7 @@ columns_close :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), o
 						passed = int(intrinsics.count_ones(~w.columns & mask))
 					} else {
 						passed = int(intrinsics.count_ones(~w.columns))
-						limit := min(cells, PASS_COLUMN_BITS) - 64
+						limit := hi_index(cells)
 						full := limit >> 6
 						for i in 0 ..< full {
 							passed += int(intrinsics.count_ones(~w.columns_hi[i]))
@@ -181,7 +181,7 @@ columns_close :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), o
 			}
 			// A hook whose steps differ from record to record takes every column of every record.
 			if hook_alike(w.h) {
-				w.columns = w.taken | ~(column_bit(cells) - 1) if cells < hook.COLUMN_BITS else w.taken
+				w.columns = w.taken | ~(column_bit(cells) - 1) if cells <= hook.COLUMN_BITS else w.taken
 			}
 			w.learnt = true
 		}

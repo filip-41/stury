@@ -3,6 +3,7 @@ package toml
 import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
+import "stury:lib/codec/config"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -23,7 +24,7 @@ import "stury:lib/ops/build"
 // from its second table on.
 
 @(private = "file")
-Tree_Budget :: hook.Memory_Budget
+Tree_Budget :: hook.Memory_Budget // avoids shadowing by `Piece_State.hook`
 
 // What a read of a text in pieces keeps from one window to the next, besides the state `hook.Piece_State` holds.
 @(private)
@@ -37,8 +38,11 @@ Piece :: struct {
 	begun:       bool, // the parser is made
 	first:       bool, // the first statement is read, which a hook that can stop is given the root after
 	rooted:      bool, // the root's tokens were given
-	counts:      bool, // the walk counts `Budget.steps`
-	tree_budget: Tree_Budget, // counts `opts.scratch` against `Budget.memory`
+	counts:       bool, // the walk counts `Budget.steps`
+	open_cur:     u32, // last `s.parser.cur` stored in `s.steps_buf` (`NIL` before first)
+	open_aot_id:  u32, // cached AoT element id for incremental index counting (`NIL` if none)
+	open_aot_idx: u32, // 0-based index of `open_aot_id` inside its parent AoT
+	tree_budget:  Tree_Budget, // counts `opts.scratch` against `Budget.memory`
 }
 
 // Where the search for a statement's end is. A statement ends at a line end outside a comment, a string and a bracket.
@@ -99,7 +103,7 @@ statement_ends :: proc "contextless" (s: ^Piece, p: ^Parser) -> bool #no_bounds_
 			case '"':      state = .Quote
 			case '\'':     state = .Literal_Quote
 			case '#':      state = .Body_Comment
-			case '[', '{': depth += 1
+			case '[', '{': if depth < max(u32) { depth += 1 }
 			case ']', '}': depth -= 1 if depth > 0 else 0
 			case '\n':
 				if depth == 0 { state, done = .Blank, true }
@@ -166,7 +170,7 @@ piece_free :: proc(p: ^tape.Pieces) {
 // or after `at`, and the first window must start the text. A hook that can stop is given the tokens the walk reaches
 // in the statements the window holds, and any other none before the last window.
 @(private)
-piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+piece_read :: proc(src: []u8, spec: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	hook.check(H)
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	context = ctx^
@@ -184,19 +188,19 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 			return 0, nil, false
 		}
 		tree_allocator := hook.scratch(opts, lists, &s.tree_budget)
-		if !parser_init(&s.parser, text, S == .Toml_1_1, tape.read_depth(opts), u64(opts.budget.nodes), 0, tree_allocator) {
+		if !parser_init(&s.parser, text, spec == .Toml_1_1, tape.read_depth(opts), u64(opts.budget.nodes), 0, tree_allocator, u64(opts.budget.memory), opts.seed) {
 			return 0, hook.memory_budget_error(&s.tree_budget, runtime.Allocator_Error.Out_Of_Memory), false
 		}
 		s.begun = true
 		s.frames.allocator, s.steps_buf.allocator = lists, lists
 		s.parser.own = true
-		s.parser.pos = text_start(text, 0)
 		s.ending.at = s.parser.pos
 		s.steps, s.counts = tape.read_steps(opts), opts.budget.steps != 0
+		s.open_cur, s.open_aot_id, s.open_aot_idx = NIL, NIL, 0
 	}
 	pa := &s.parser
 	pa.src, pa.tree.src, pa.final = text, text, p.last
-	fs := frame_stack_dyn(&s.frames)
+	fs := config.frame_stack_dyn(&s.frames)
 	w := Walk(H, true, C) {
 		p      = pa,
 		hooks  = h,
@@ -211,14 +215,14 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 		w.rooms = hook.rooms_end(h)
 	}
 	hs := regs^
-	r := walk_end(&w, piece_walk(&w, &hs, s, on))
-	frame_stack_sync_dyn(&fs)
+	r := hook.walk_finish(piece_walk(&w, &hs, s, on), w.failed, w.steps[0], true)
+	config.frame_stack_sync_dyn(&fs)
 	spelled_into(&w)
 	regs^ = hs
 	s.steps, s.nest, s.floor, s.base, s.regs = w.steps[0], w.nest, w.floor, w.levels, hs
 	if u8(r) == hook.WALK_MORE {
 		// A hook that can stop is given the root, whose span starts at the text's first byte, with the first statement.
-		keep := min(u64(pa.pos), held_from(&w))
+		keep := min(u64(pa.pos), held_from(pa, &fs))
 		when .Skips in C {
 			if !s.rooted {
 				keep = 0
@@ -226,6 +230,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 		}
 		p.more, p.at, p.keep = true, to, max(p.keep, keep)
 		if e := piece_open(p, s); e != nil {
+			p.more, p.open = false, nil
 			return 0, e, false
 		}
 		return 0, nil, false
@@ -243,7 +248,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 piece_walk :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, s: ^Piece, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	pa := w.p
 	if !s.rooted {
-		whole := reads_whole(w.hooks, C)
+		whole := reads_whole_text(w.hooks, true, C)
 		for !pa.done && (whole || !s.first) {
 			if !pa.final && !statement_ends(s, pa) {
 				return hook.walk_result(u64(pa.pos), hook.WALK_MORE)
@@ -267,10 +272,9 @@ piece_walk :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, s: ^Piece, $on: proc 
 // The first byte of what the walk has read and not given, the lowest offset the next window's walk needs, with the room
 // before it that a multi-line string's quotes need.
 @(private = "file")
-held_from :: proc "contextless" (w: ^Walk($H, $LAX, $C)) -> u64 {
-	p := w.p
+held_from :: proc "contextless" (p: ^Parser, frames: ^config.Frame_Stack(Frame)) -> u64 {
 	lo := max(u64)
-	for f in w.frames.data[:w.frames.len] {
+	for f in frames.data[:frames.len] {
 		if next := p.tree.nodes[f.node].first if f.last == NIL else p.tree.nodes[f.last].next; next != NIL {
 			x := notes_of(&p.tree, next)
 			n := &p.tree.nodes[next]
@@ -298,14 +302,33 @@ held_from :: proc "contextless" (w: ^Walk($H, $LAX, $C)) -> u64 {
 // the root, and the index of each element of an array of tables.
 @(private = "file")
 piece_open :: proc(p: ^tape.Pieces, s: ^Piece) -> runtime.Allocator_Error {
+	if s.parser.cur == s.open_cur {
+		p.open = s.steps_buf[:]
+		return nil
+	}
 	clear(&s.steps_buf)
 	tree := &s.parser.tree
 	for id := s.parser.cur; id != 0; id = tree.nodes[id].parent {
 		parent := &tree.nodes[tree.nodes[id].parent]
 		if parent.meta.kind == .Array {
-			index := 0
-			for k := parent.first; k != NIL && k != id; k = tree.nodes[k].next {
+			index := u32(0)
+			k := parent.first
+			if s.open_aot_id != NIL && tree.nodes[s.open_aot_id].parent == tree.nodes[id].parent {
+				k = s.open_aot_id
+				index = s.open_aot_idx
+			}
+			for k != NIL && k != id {
+				k = tree.nodes[k].next
 				index += 1
+			}
+			if k == id {
+				s.open_aot_id, s.open_aot_idx = id, index
+			} else {
+				index = 0
+				for k = parent.first; k != NIL && k != id; k = tree.nodes[k].next {
+					index += 1
+				}
+				s.open_aot_id, s.open_aot_idx = id, index
 			}
 			append(&s.steps_buf, tape.Step(tape.Index(index))) or_return
 		} else {
@@ -313,6 +336,7 @@ piece_open :: proc(p: ^tape.Pieces, s: ^Piece) -> runtime.Allocator_Error {
 		}
 	}
 	slice.reverse(s.steps_buf[:])
+	s.open_cur = s.parser.cur
 	p.open = s.steps_buf[:]
 	return nil
 }
@@ -321,7 +345,7 @@ piece_open :: proc(p: ^tape.Pieces, s: ^Piece) -> runtime.Allocator_Error {
 @(private)
 validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk :: proc(src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, a, ctx, hook.no_hook)
+		return piece_read(src, S, opts, h, regs, ctx, hook.no_hook)
 	}
 	return build.read_validate_pieces(src, &FORMATS[S], opts, allocator, Piece, walk)
 }
@@ -329,7 +353,7 @@ validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.A
 @(private)
 build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	walk :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, a, ctx, build.builder_hook_facts)
+		return piece_read(src, S, opts, h, regs, ctx, build.builder_hook_facts)
 	}
 	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, nil)
 }
@@ -338,10 +362,10 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	// The scan holds the bytes it keeps out of each window, which the walk gives out of text order. A window may end
 	// between a key and its value, so the scan of a text in pieces skips no member at its key, and its walk takes the
-	// plain scanner hook.
+	// plain scanner hook. `demand.facts == true` triggers whole-input buffering until EOF.
 	walk :: proc(src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		h.scattered = true
-		return piece_read(src, S, opts, h, regs, a, ctx, build.scanner_hook)
+		return piece_read(src, S, opts, h, regs, ctx, build.scanner_hook)
 	}
 	return spelled_present(build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk))
 }

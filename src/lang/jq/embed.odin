@@ -62,8 +62,6 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 
 	aux_names := make([dynamic]string, 0, 8)
 	defer delete(aux_names)
-	arg2_static_keys := make([dynamic]string, 0, 8)
-	defer delete(arg2_static_keys)
 	has_arg2 := len(n.args) == 2
 	arg2_is_static_obj := false
 	if has_arg2 && n.args[1] != nil && n.args[1].kind == .Object {
@@ -73,9 +71,6 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 			if k != nil && k.kind == .Literal && k.value.kind == .String {
 				ks := query.text_of(k.value)
 				if ks != "" {
-					if !slice.contains(arg2_static_keys[:], ks) {
-						append(&arg2_static_keys, ks)
-					}
 					if !slice.contains(aux_names[:], ks) {
 						append(&aux_names, ks)
 					}
@@ -119,7 +114,7 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 	ok_binds := true
 	for rv in ep.referenced_vars {
 		// If provided by static arg-2 bindings object, arg 2 supplies it at runtime.
-		if has_arg2 && slice.contains(arg2_static_keys[:], rv) {
+		if has_arg2 && slice.contains(aux_names[:], rv) {
 			continue
 		}
 		if e := lookup(w.scope, .Var, rv, 0); e != nil {
@@ -488,7 +483,6 @@ resume_embed :: proc(m: ^Machine, r: ^Regs, f: ^Embed_Frame) {
 		return
 	}
 	v := f.results[f.i]
-	f.results[f.i] = query.ABSENT
 	f.i += 1
 	r.v, r.vpath, r.k, r.mode = v, query.ABSENT, f.k, .Emit
 }

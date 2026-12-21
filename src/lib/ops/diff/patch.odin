@@ -18,6 +18,16 @@ Patch_Op_Kind :: enum u8 {
 	Test,
 }
 
+@(rodata)
+PATCH_OP_NAMES := [Patch_Op_Kind]string{
+	.Add     = "add",
+	.Remove  = "remove",
+	.Replace = "replace",
+	.Move    = "move",
+	.Copy    = "copy",
+	.Test    = "test",
+}
+
 // One RFC 6902 JSON Patch operation.
 // For `.Add`, `.Replace`, and `.Test`, `(doc, node)` references a single value in a `tape.Document`, or `(doc, nodes)`
 // references a virtual grouped array of 2+ nodes (XML `.Group` repeated elements) backed by `Patch.arena`.
@@ -348,11 +358,7 @@ push_patch_object :: proc(d: ^Differ, stack: ^[dynamic]Patch_Task, a, b: tape.No
 	return nil
 }
 
-// Live array position tracker: inline flat array for `<= 128` total elements,
-// O(log N) iterative parent/size implicit treap for larger arrays.
-@(private = "file")
-LIVE_INLINE_CAP :: 128
-
+// Live array position tracker backed by an O(log N) iterative parent/size implicit treap.
 @(private = "file")
 LIVE_FINALIZED :: -1
 
@@ -369,12 +375,10 @@ Treap_Node :: struct {
 
 @(private = "file")
 Live_Seq :: struct {
-	small:     [LIVE_INLINE_CAP]int,
-	nodes:     [dynamic]Treap_Node,
-	node_of:   []i32,
-	root:      i32,
-	total:     int,
-	use_treap: bool,
+	nodes:   [dynamic]Treap_Node,
+	node_of: []i32,
+	root:    i32,
+	total:   int,
 }
 
 @(private = "file")
@@ -465,11 +469,6 @@ treap_extract :: proc "contextless" (nodes: []Treap_Node, root: ^i32, pos: int) 
 live_init :: proc(d: ^Differ, n, m: int) -> (l: Live_Seq, err: Error) #no_bounds_check {
 	l.root = TREAP_NIL
 	l.total = n
-	if n + m <= LIVE_INLINE_CAP {
-		for i in 0 ..< n { l.small[i] = i }
-		return l, nil
-	}
-	l.use_treap = true
 	l.nodes = make([dynamic]Treap_Node, n, n + m, d.scratch) or_return
 	l.node_of = make([]i32, n, d.scratch) or_return
 	last := TREAP_NIL
@@ -495,17 +494,11 @@ live_init :: proc(d: ^Differ, n, m: int) -> (l: Live_Seq, err: Error) #no_bounds
 
 @(private = "file")
 live_at :: proc "contextless" (l: ^Live_Seq, pos: int) -> int #no_bounds_check {
-	return int(l.nodes[treap_at_node(l.nodes[:], l.root, pos)].id) if l.use_treap else l.small[pos]
+	return int(l.nodes[treap_at_node(l.nodes[:], l.root, pos)].id)
 }
 
 @(private = "file")
 live_pos_of :: proc "contextless" (l: ^Live_Seq, id: int) -> int #no_bounds_check {
-	if !l.use_treap {
-		for k in 0 ..< l.total {
-			if l.small[k] == id { return k }
-		}
-		return l.total
-	}
 	u := l.node_of[id]
 	if u < 0 {
 		return l.total
@@ -521,10 +514,6 @@ live_pos_of :: proc "contextless" (l: ^Live_Seq, id: int) -> int #no_bounds_chec
 
 @(private = "file")
 live_finalize_at :: proc "contextless" (l: ^Live_Seq, pos: int) #no_bounds_check {
-	if !l.use_treap {
-		l.small[pos] = LIVE_FINALIZED
-		return
-	}
 	u := treap_at_node(l.nodes[:], l.root, pos)
 	if old := l.nodes[u].id; old >= 0 { l.node_of[old] = TREAP_NIL }
 	l.nodes[u].id = LIVE_FINALIZED
@@ -533,22 +522,12 @@ live_finalize_at :: proc "contextless" (l: ^Live_Seq, pos: int) #no_bounds_check
 @(private = "file")
 live_remove_at :: proc "contextless" (l: ^Live_Seq, pos: int) #no_bounds_check {
 	l.total -= 1
-	if !l.use_treap {
-		if pos < l.total { copy(l.small[pos:l.total], l.small[pos + 1:l.total + 1]) }
-		return
-	}
 	mid := treap_extract(l.nodes[:], &l.root, pos)
 	if mid >= 0 && l.nodes[mid].id >= 0 { l.node_of[l.nodes[mid].id] = TREAP_NIL }
 }
 
 @(private = "file", require_results)
 live_insert_finalized :: proc(l: ^Live_Seq, pos: int) -> Error #no_bounds_check {
-	if !l.use_treap {
-		if pos < l.total { copy(l.small[pos + 1:l.total + 1], l.small[pos:l.total]) }
-		l.small[pos] = LIVE_FINALIZED
-		l.total += 1
-		return nil
-	}
 	u := i32(len(l.nodes))
 	append(&l.nodes, Treap_Node{left = TREAP_NIL, right = TREAP_NIL, parent = TREAP_NIL, size = 1, id = LIVE_FINALIZED, prio = treap_prio(u)}) or_return
 	ns := l.nodes[:]
@@ -560,16 +539,6 @@ live_insert_finalized :: proc(l: ^Live_Seq, pos: int) -> Error #no_bounds_check 
 
 @(private = "file")
 live_move :: proc "contextless" (l: ^Live_Seq, from_pos, to_pos: int) #no_bounds_check {
-	if !l.use_treap {
-		id := l.small[from_pos]
-		if from_pos < to_pos {
-			copy(l.small[from_pos:to_pos], l.small[from_pos + 1:to_pos + 1])
-		} else if to_pos < from_pos {
-			copy(l.small[to_pos + 1:from_pos + 1], l.small[to_pos:from_pos])
-		}
-		l.small[to_pos] = id
-		return
-	}
 	ns := l.nodes[:]
 	mid := treap_extract(ns, &l.root, from_pos)
 	l2, r2 := treap_split(ns, l.root, to_pos)

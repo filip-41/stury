@@ -51,6 +51,11 @@ Xlsx_Stream :: struct {
 
 	width:            int,
 	virtual_headers:  bool,
+	range_no_header_if_solo: bool,
+	emitted_data_row: bool,
+	hdr_row_num:      u32,
+	hdr_hidden:       bool,
+	hdr_formulas:     []Stream_Owned_Formula,
 	hdr_cells:        [dynamic]Cell,
 	hdr_str_mark:     int,
 	hdr_slab_bytes:   u64,
@@ -118,6 +123,8 @@ xlsx_stream_destroy :: proc(s: ^Xlsx_Stream) {
 	delete(s.ws_buf)
 	delete(s.sheet_name, a)
 	delete(s.hdr_cells)
+	for hf in s.hdr_formulas { delete(hf.text, a) }
+	delete(s.hdr_formulas, a)
 	for _, sm in s.shared_masters {
 		delete(sm.text, a)
 	}
@@ -387,6 +394,7 @@ xlsx_stream_try_open :: proc(
 	st.no_header = sopts.no_header
 	st.skip_hidden_rows = .Skip_Hidden_Rows in sopts.flags
 	st.header_row = sopts.header_row
+	st.range_no_header_if_solo = !sopts.no_header && sopts.header_row == 0 && (sopts.selector == .Range || sopts.selector == .Defined_Name)
 	st.steps = ctx.steps
 	st.step_limit = ctx.step_limit
 	st.budget = opts.budget
@@ -554,6 +562,21 @@ xlsx_stream_try_open :: proc(
 			st.saw_any_row = true
 			st.virtual_headers = false
 			append(&st.hdr_cells, ..st.row_cells[:]) or_return
+			st.hdr_row_num = rnum
+			st.hdr_hidden = rhidden
+			if st.range_no_header_if_solo && len(st.row_formulas) > 0 {
+				fl := make([]Stream_Owned_Formula, len(st.row_formulas), st.allocator) or_return
+				for rf, fi in st.row_formulas {
+					cp, cerr := strings.clone(wb_str(&st.wb, rf.text_lo, rf.text_n), st.allocator)
+					if cerr != nil {
+						for j in 0 ..< fi { delete(fl[j].text, st.allocator) }
+						delete(fl, st.allocator)
+						return nil, false, cerr
+					}
+					fl[fi] = {col = rf.col, text = cp}
+				}
+				st.hdr_formulas = fl
+			}
 			st.width = len(st.hdr_cells)
 			st.hdr_str_mark = len(st.wb.strings)
 			clear(&st.row_cells)
@@ -943,6 +966,13 @@ xlsx_stream_build_row_doc :: proc(
 	if s.col_limit > 0 {
 		ncols = min(ncols, int(s.col_limit))
 	}
+	if !s.no_header && ncols > s.width {
+		hdr_scratch: [64]u8
+		for ci in s.width ..< ncols {
+			s.hdr_slab_bytes += u64(len(stream_header_name(s, ci, hdr_scratch[:])))
+		}
+		s.width = ncols
+	}
 	spec := Single_Row_Spec{
 		wb                = &s.wb,
 		stream            = s,
@@ -990,6 +1020,7 @@ xlsx_stream_next_doc :: proc(
 			return d, true, nil
 		}
 		s.has_deferred_row = false
+		s.emitted_data_row = true
 		d := xlsx_stream_build_row_doc(s, s.deferred_row_num, s.row_cells[:], s.deferred_hidden, nil, f, keep_origins, balloc) or_return
 		return d, true, nil
 	}
@@ -1004,6 +1035,14 @@ xlsx_stream_next_doc :: proc(
 		if !got {
 			// Trailing blank rows (including any past MAX_SHEET_ROWS) are dropped at EOF.
 			stream_clear_pending_blanks(s)
+			if !s.emitted_data_row && s.range_no_header_if_solo && len(s.hdr_cells) > 0 {
+				s.range_no_header_if_solo = false
+				s.emitted_data_row = true
+				s.virtual_headers = true
+				clear(&s.row_formulas)
+				d := xlsx_stream_build_row_doc(s, s.hdr_row_num, s.hdr_cells[:], s.hdr_hidden, s.hdr_formulas, f, keep_origins, balloc) or_return
+				return d, true, nil
+			}
 			return {}, false, nil
 		}
 		if s.no_header && s.header_row > 0 && rnum_u64 < u64(s.header_row) {
@@ -1060,6 +1099,7 @@ xlsx_stream_next_doc :: proc(
 			return d, true, nil
 		}
 		d := xlsx_stream_build_row_doc(s, rnum, s.row_cells[:], rhidden, nil, f, keep_origins, balloc) or_return
+		s.emitted_data_row = true
 		return d, true, nil
 	}
 }

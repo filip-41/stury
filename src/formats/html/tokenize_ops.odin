@@ -100,40 +100,21 @@ emit_at_end :: proc "contextless" (t: ^Tokenizer($H, $STREAM), $on: proc "contex
 }
 
 @(private)
-eof_in_tag :: proc "contextless" (t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action, end: [^]u8) -> u64 {
-	when STREAM {
-		return stream_pause_tag(t)
-	}
-	if report(t, on, end, .Eof_In_Tag) {
-		return halt(t, end)
-	}
-	return finish(t, on, end, t.text_hi)
-}
-
-@(private)
-eof_in_pi :: proc "contextless" (t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action, end: [^]u8) -> u64 {
-	when STREAM {
-		return stream_pause_tag(t)
-	}
-	q := end
-	if name := t.tok.name; name.n > 0 {
-		q = t.base[name.lo + u64(name.n):]
-	}
-	if report(t, on, q, .Eof_In_Processing_Instruction) {
-		return halt(t, end)
-	}
-	return finish(t, on, end, t.text_hi)
-}
-
-@(private)
 eof_error :: proc "contextless" (t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action, end: [^]u8, d: Detail) -> u64 {
 	when STREAM {
 		return stream_pause_tag(t)
 	}
-	if report(t, on, end, d) {
+	q, hi := end, at(t, end)
+	if d == .Eof_In_Tag || d == .Eof_In_Processing_Instruction {
+		hi = t.text_hi
+		if d == .Eof_In_Processing_Instruction && t.tok.name.n > 0 {
+			q = t.base[t.tok.name.lo + u64(t.tok.name.n):]
+		}
+	}
+	if report(t, on, q, d) {
 		return halt(t, end)
 	}
-	return finish(t, on, end, at(t, end))
+	return finish(t, on, end, hi)
 }
 
 @(private)
@@ -242,13 +223,13 @@ judge :: proc "contextless" (t: ^Tokenizer($H, $STREAM), $on: proc "contextless"
 	case c < 0x80:
 		n = 1
 	case:
+		r, step := kernel.utf8_step(q, end)
 		when STREAM {
-			if is_truncated_utf8(q, end) {
+			if step == .Truncated {
 				t.need_more = true
 				return 0, true
 			}
 		}
-		r, step := kernel.utf8_step(q, end)
 		if step != .Ok {
 			flags^ += {.Invalid}
 			return int(intrinsics.ptr_sub(r, q)), false
@@ -373,7 +354,7 @@ repeated :: proc "contextless" (t: ^Tokenizer($H, $STREAM), name: Span) -> bool 
 	src := t.base
 	if t.attr_n <= ATTRS_INLINE {
 		for a in t.attrs[:t.attr_n] {
-			if names_equal(src, a.name, name) {
+			if names_equal_two(src, a.name, src, name) {
 				return true
 			}
 		}
@@ -381,7 +362,7 @@ repeated :: proc "contextless" (t: ^Tokenizer($H, $STREAM), name: Span) -> bool 
 	}
 	mask := u32(len(t.hash) - 1)
 	for i := name_hash(src, name) & mask; t.hash[i] != 0; i = (i + 1) & mask {
-		if names_equal(src, t.attrs[t.hash[i] - 1].name, name) {
+		if names_equal_two(src, t.attrs[t.hash[i] - 1].name, src, name) {
 			return true
 		}
 	}
@@ -449,11 +430,6 @@ hash_attr :: proc "contextless" (t: ^Tokenizer($H, $STREAM), i: int) {
 		k = (k + 1) & mask
 	}
 	t.hash[k] = u32(i + 1)
-}
-
-@(private)
-names_equal :: #force_inline proc "contextless" (src: [^]u8, a, b: Span) -> bool {
-	return names_equal_two(src, a, src, b)
 }
 
 @(private)

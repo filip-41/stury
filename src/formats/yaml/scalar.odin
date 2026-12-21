@@ -7,26 +7,6 @@ import "stury:lib/core/tape"
 // Quoted scalars set `SPELLING_DECODE` and `SPELLING_ASCII` so single-line strings without escapes
 // or folded breaks need no decoding.
 
-// Reads exactly `digits` hexadecimal characters from `s[at:]`, returning the codepoint and `true` iff all digits are valid.
-@(private)
-yaml_hex_run :: proc "contextless" (s: []u8, at, digits: int) -> (cp: u32, ok: bool) #no_bounds_check {
-	if at < 0 || digits < 0 || at + digits > len(s) {
-		return 0, false
-	}
-	for k in 0 ..< digits {
-		d := spell.HEX_NIBBLE[s[at + k]]
-		if d > 15 {
-			return 0, false
-		}
-		cp = (cp << 4) | u32(d)
-	}
-	return cp, true
-}
-
-// Maximum byte length of an implicit YAML key.
-@(private)
-KEY_MAX :: 1024
-
 @(private)
 plain_first :: proc "contextless" (p: ^Parser, flow: bool) -> bool {
 	b := at(p, p.pos)
@@ -52,7 +32,7 @@ scan_plain :: proc "contextless" (p: ^Parser, n: int, flow, multiline: bool) -> 
 			break
 		}
 		c := p.src[w]
-		if c == '#' || flow && is_flow_indicator(c) || c == ':' && (is_space_at(p, w + 1) || flow && is_flow_indicator(at(p, w + 1))) {
+		if c == '#' || flow && is_flow_indicator(c) || c == ':' && colon_ends_plain(p, w, flow) {
 			break
 		}
 		p.ls = line
@@ -81,12 +61,15 @@ blank_lines_end :: proc "contextless" (p: ^Parser, line: u64) -> (start, m, w: u
 	}
 }
 
-@(private)
-scan_double :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bool) #no_bounds_check {
+@(private = "file")
+scan_quoted :: #force_inline proc "contextless" (p: ^Parser, n: int, $DOUBLE: bool) -> (spelling: u16, ok: bool) #no_bounds_check {
+	quote :: u8('"') when DOUBLE else u8('\'')
+	style :: tape.Style.Double when DOUBLE else tape.Style.Single
 	start := p.pos
 	i := start + 1
 	needs_decode := false
 	lax := false
+	when !DOUBLE { _ = lax }
 	ascii := true
 	for {
 		if i >= u64(len(p.src)) {
@@ -94,55 +77,83 @@ scan_double :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bo
 		}
 		b := p.src[i]
 		switch {
-		case b == '"':
+		case b == quote:
+			when !DOUBLE {
+				if at(p, i + 1) == '\'' {
+					needs_decode = true
+					i += 2
+					continue
+				}
+			}
 			p.pos = i + 1
-			sp := tape.SPELLING_QUOTED | tape.text_style_bits(.Double)
+			sp := tape.SPELLING_QUOTED | tape.text_style_bits(style)
 			if needs_decode {
 				sp |= tape.SPELLING_DECODE
-				if lax {
-					sp |= tape.SPELLING_LAX
+				when DOUBLE {
+					if lax {
+						sp |= tape.SPELLING_LAX
+					}
 				}
 			} else if ascii {
 				sp |= tape.SPELLING_ASCII
 			}
 			return sp, true
-		case b == '\\':
-			needs_decode = true
-			c := at(p, i + 1)
-			switch c {
-			case '0', 'a', 'b', 't', '\t', 'n', 'v', 'f', 'r', 'e', ' ', '"', '/', '\\', 'N', '_':
-				i += 2
-			case 'L', 'P':
-				lax = true
-				i += 2
-			case 'x', 'u', 'U':
-				digits := u64(2 if c == 'x' else 4 if c == 'u' else 8)
-				cp, hex := yaml_hex_run(p.src, int(i) + 2, int(digits))
-				if !hex {
+		case DOUBLE && b == '\\':
+			when DOUBLE {
+				needs_decode = true
+				c := at(p, i + 1)
+				if cp1 := YAML_ESCAPE_CP1[c]; cp1 != 0 {
+					if cp1 >= 0x2029 { lax = true }
+					i += 2
+				} else if c == 'x' || c == 'u' || c == 'U' {
+					digits := u64(2 if c == 'x' else 4 if c == 'u' else 8)
+					cp, _, hex := spell.hex_run(p.src, int(i) + 2, int(digits))
+					if !hex {
+						return 0, fault(p, i, .Bad_Escape)
+					}
+					if cp > 0x10ffff || cp >= 0xd800 && cp <= 0xdfff {
+						return 0, fault(p, i, .Bad_Escape, .Bad_Codepoint)
+					}
+					i += 2 + digits
+				} else if c == '\n' || c == '\r' {
+					i += 1
+					i = fold_to_next_line(p, i, n) or_return
+				} else {
 					return 0, fault(p, i, .Bad_Escape)
 				}
-				if cp > 0x10ffff || cp >= 0xd800 && cp <= 0xdfff {
-					return 0, fault(p, i, .Bad_Escape, .Bad_Codepoint)
-				}
-				i += 2 + digits
-			case '\n', '\r':
-				i += 1
-				i = fold_to_next_line(p, i, n) or_return
-			case:
-				return 0, fault(p, i, .Bad_Escape)
 			}
 		case is_break(b):
 			needs_decode = true
 			i = fold_to_next_line(p, i, n) or_return
 		case:
-			next, pq_ascii := past_quoted(p, i) or_return
+			next, pq_ascii := past_quoted(p, i, b) or_return
 			ascii &&= pq_ascii
 			i = next
 		}
 	}
 }
 
+// Maps a YAML double-quoted escape byte to `codepoint + 1` (`0` = invalid).
+// `\L` (U+2028) and `\P` (U+2029) are the only entries expanding 2 -> 3 UTF-8 bytes (`SPELLING_LAX`).
+@(private, rodata)
+YAML_ESCAPE_CP1 := [256]u16 {
+	'0' = 1, 'a' = 8, 'b' = 9, 't' = 10, '\t' = 10, 'n' = 11,
+	'v' = 12, 'f' = 13, 'r' = 14, 'e' = 28,
+	' ' = ' ' + 1, '"' = '"' + 1, '/' = '/' + 1, '\\' = '\\' + 1,
+	'N' = 0x86, '_' = 0xa1, 'L' = 0x2029, 'P' = 0x202a,
+}
+
 @(private)
+scan_double :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bool) {
+	return scan_quoted(p, n, true)
+}
+
+@(private)
+scan_single :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bool) {
+	return scan_quoted(p, n, false)
+}
+
+@(private = "file")
 fold_to_next_line :: proc "contextless" (p: ^Parser, i: u64, n: int) -> (u64, bool) #no_bounds_check {
 	line, m, w := blank_lines_end(p, break_end(p, i))
 	if w >= u64(len(p.src)) {
@@ -158,44 +169,7 @@ fold_to_next_line :: proc "contextless" (p: ^Parser, i: u64, n: int) -> (u64, bo
 	return w, true
 }
 
-@(private)
-scan_single :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bool) #no_bounds_check {
-	start := p.pos
-	i := start + 1
-	needs_decode := false
-	ascii := true
-	for {
-		if i >= u64(len(p.src)) {
-			return 0, fault(p, start, .Truncated, .Open_String)
-		}
-		b := p.src[i]
-		switch {
-		case b == '\'':
-			if at(p, i + 1) == '\'' {
-				needs_decode = true
-				i += 2
-				continue
-			}
-			p.pos = i + 1
-			sp := tape.SPELLING_QUOTED | tape.text_style_bits(.Single)
-			if needs_decode {
-				sp |= tape.SPELLING_DECODE
-			} else if ascii {
-				sp |= tape.SPELLING_ASCII
-			}
-			return sp, true
-		case is_break(b):
-			needs_decode = true
-			i = fold_to_next_line(p, i, n) or_return
-		case:
-			next, pq_ascii := past_quoted(p, i) or_return
-			ascii &&= pq_ascii
-			i = next
-		}
-	}
-}
-
-@(private)
+@(private = "file")
 tab_only_line :: proc "contextless" (p: ^Parser, m: u64) -> bool #no_bounds_check {
 	if p.src[m] != '\t' {
 		return false
@@ -280,19 +254,13 @@ scan_block :: proc(p: ^Parser, n: int) -> (spelling: u16, ok: bool) #no_bounds_c
 			line = after
 			continue
 		}
-		if ci < 0 {
-			if ind <= n {
-				if tab_only_line(p, m) {
-					return 0, fault(p, m, .Bad_Char, .Tab_Indent)
-				}
-				break
-			}
+		if ci < 0 && ind > n {
 			ci = ind
 			if lead_blank > ci {
 				return 0, fault(p, line, .Bad_Char, .Bad_Indent)
 			}
 		}
-		if ind < ci || ind == 0 && marker_at(p, line) != 0 {
+		if ci < 0 || ind < ci || ind == 0 && marker_at(p, line) != 0 {
 			if tab_only_line(p, m) {
 				return 0, fault(p, m, .Bad_Char, .Tab_Indent)
 			}

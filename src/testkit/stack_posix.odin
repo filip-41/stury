@@ -28,10 +28,11 @@ stack_job :: proc "c" (arg: rawptr) -> rawptr {
 // boundary, and a sanitizer's build adds `SANITIZER_STACK`. `what` names the text in a failure.
 expect_reads_on_thread :: proc(t: ^testing.T, stack: uint, reads: int, text: []u8, what: string, run: Stack_Read, loc := #caller_location) {
 	page := uint(mem.PAGE_SIZE)
-	size := stack + SANITIZER_STACK
+	size := stack
 	if least := posix.sysconf(._THREAD_STACK_MIN); least > 0 {
 		size = max(size, uint(least))
 	}
+	size += SANITIZER_STACK
 	size = (size + page - 1) & ~(page - 1)
 	attr: posix.pthread_attr_t
 	if !testing.expect_value(t, posix.pthread_attr_init(&attr), posix.Errno.NONE, loc = loc) {

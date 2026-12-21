@@ -1,6 +1,5 @@
 package dotenv
 
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // dotenv's detail of a fault, in `tape.Fault.detail`.
@@ -21,8 +20,8 @@ Detail :: enum u8 {
 @(private, rodata)
 RULES := tape.Rules{"dotenv", {
 	{},
-	{"cut_utf8", "Unfinished UTF-8 sequence"},
-	{"invalid_utf8", "Invalid UTF-8"},
+	tape.RULE_CUT_UTF8,
+	tape.RULE_INVALID_UTF8,
 	{"open_string", "Unfinished quoted value"},
 	{"bad_escape", "Invalid escape sequence"},
 	{"expected_key", "Expected a variable name"},
@@ -30,12 +29,3 @@ RULES := tape.Rules{"dotenv", {
 	{"expected_equals", "Expected ="},
 	{"after_value", "Unexpected text after quoted value"},
 }}
-
-// A scanner's verdict on what it read, a walk result: 0 for none, else the fault.
-@(private)
-Verdict :: hook.Walk_Result
-
-@(private)
-bad :: #force_inline proc "contextless" (at: int, kind: tape.Fault_Kind, detail: Detail) -> Verdict {
-	return hook.walk_result(u64(at), u8(kind), u8(detail))
-}

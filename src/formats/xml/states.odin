@@ -271,10 +271,10 @@ st_open_done :: #force_no_inline proc "preserve/none" (p, end: [^]u8, e: u64, w:
 // A call in `st_closed` itself would cost every close.
 @(private = "file", cold, enable_target_feature = STATE_FEATURES)
 st_unbind :: #force_no_inline proc "preserve/none" (p, end: [^]u8, e: u64, w: ^Walk($H, $LAX), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> u64 {
-	for w.ns_len > 0 && w.ns[w.ns_len - 1].depth == e {
-		w.ns_len -= 1
-		ungrab(walk_grab(w), w.ns[w.ns_len].uri.p, w.ns[w.ns_len].owned)
-	}
+	start := w.ns_len
+	for start > 0 && w.ns[start - 1].depth == e { start -= 1 }
+	ns_release(w, w.ns[start:w.ns_len])
+	w.ns_len = start
 	return #must_tail st_closed(p, end, e, w, s0, s1, s2, on)
 }
 

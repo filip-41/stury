@@ -36,10 +36,9 @@ Str_Span :: struct {
 
 @(private)
 Shared_Strings :: struct {
-	bytes:     [dynamic]u8,
-	spans:     [dynamic]Str_Span,
-	present:   bool,
-	allocator: runtime.Allocator,
+	bytes:   [dynamic]u8,
+	spans:   [dynamic]Str_Span,
+	present: bool,
 }
 
 @(private)
@@ -427,31 +426,12 @@ xlsx_open_ctx :: proc(
 			if !rok {
 				return {}, tape.Bad_Option{"sheet"}
 			}
-			idx := -1
-			ok := false
-			if has_sh {
-				idx, ok = select_sheet_index(names, sh_name)
-			} else if skip_hidden_sheets {
-				for ref, i in ctx.refs {
-					if ref.state == .Visible {
-						idx, ok = i, true
-						break
-					}
-				}
-			} else {
-				idx, ok = 0, true
-			}
-			if !ok || (skip_hidden_sheets && ctx.refs[idx].state != .Visible) {
+			idx, ok := pick_sheet_index(names, ctx.refs[:], sh_name, has_sh, -1, skip_hidden_sheets)
+			if !ok {
 				return {}, fault_at(0, .Sheet_Not_Found)
 			}
 			col_lim := u32(chi - clo + 1) if chi >= clo else u32(0)
-			append(&ctx.selected, Xlsx_Selected_Target{
-				sheet_idx  = idx,
-				col_offset = u32(clo),
-				col_limit  = col_lim,
-				row_lo     = rlo,
-				row_hi     = rhi,
-			}) or_return
+			append(&ctx.selected, Xlsx_Selected_Target{sheet_idx = idx, col_offset = u32(clo), col_limit = col_lim, row_lo = rlo, row_hi = rhi}) or_return
 
 		case .Defined_Name:
 			if len(sopts.sheet) == 0 {
@@ -461,33 +441,15 @@ xlsx_open_ctx :: proc(
 			sh_buf := make([dynamic]u8, allocator)
 			defer delete(sh_buf)
 			for dn in local_wb_meta.defined_names {
-				if !spell.ascii_eq_fold(dn.name, sopts.sheet) {
-					continue
-				}
+				if !spell.ascii_eq_fold(dn.name, sopts.sheet) { continue }
 				sh_name, has_sh, clo, chi, rlo, rhi, rok := parse_a1_range(dn.value, &sh_buf, allow_open = true)
-				if !rok {
-					continue
-				}
-				idx := -1
-				ok := false
-				if has_sh {
-					idx, ok = select_sheet_index(names, sh_name)
-				} else if dn.local_sheet_id >= 0 && dn.local_sheet_id < len(ctx.refs) {
-					idx, ok = dn.local_sheet_id, true
-				} else {
-					idx, ok = 0, true
-				}
-				if !ok || (skip_hidden_sheets && ctx.refs[idx].state != .Visible) {
+				if !rok { continue }
+				idx, ok := pick_sheet_index(names, ctx.refs[:], sh_name, has_sh, dn.local_sheet_id, skip_hidden_sheets)
+				if !ok {
 					return {}, fault_at(0, .Sheet_Not_Found)
 				}
 				col_lim := u32(chi - clo + 1) if chi >= clo else u32(0)
-				append(&ctx.selected, Xlsx_Selected_Target{
-					sheet_idx  = idx,
-					col_offset = u32(clo),
-					col_limit  = col_lim,
-					row_lo     = rlo,
-					row_hi     = rhi,
-				}) or_return
+				append(&ctx.selected, Xlsx_Selected_Target{sheet_idx = idx, col_offset = u32(clo), col_limit = col_lim, row_lo = rlo, row_hi = rhi}) or_return
 				found_dn = true
 				break
 			}
@@ -499,9 +461,8 @@ xlsx_open_ctx :: proc(
 
 	// 5. Load optional shared strings table.
 	ctx.ss = Shared_Strings{
-		bytes     = make([dynamic]u8, allocator),
-		spans     = make([dynamic]Str_Span, allocator),
-		allocator = allocator,
+		bytes = make([dynamic]u8, allocator),
+		spans = make([dynamic]Str_Span, allocator),
 	}
 	ss_entry: ^Zip_Entry
 	has_ss: bool
@@ -786,9 +747,6 @@ xlsx_parse_workbook_xml :: proc(
 					ds := xml_attr_value(d_attr, &scratch) or_return
 					if ds == "1" || ds == "true" || ds == "TRUE" {
 						date_1904^ = true
-						if meta != nil {
-							meta.date_1904 = true
-						}
 					}
 				}
 			} else if meta != nil && loc == "calcPr" && (xr.depth + (1 if tok.self_closing else 0)) == 2 {
@@ -929,66 +887,28 @@ xlsx_parse_rels_xml :: proc(
 	step_limit: u64,
 	allocator: runtime.Allocator,
 ) -> (tolerated: bool, err: tape.Error) {
-	xr: Xml_Reader
-	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
-	defer xml_reader_destroy(&xr)
-
-	scratch := make([dynamic]u8, allocator)
-	defer delete(scratch)
-
-	for {
-		tok := xml_next(&xr) or_return
-		if tok.kind == .Eof {
-			return xr.tolerated, nil
+	on_rel :: proc(user: rawptr, attrs: []Xml_Attr, id_s, tgt_s, ts, tm: string, allocator: runtime.Allocator) -> tape.Error {
+		_ = attrs; _ = tm
+		rels := (^[dynamic]Xlsx_Rel)(user)
+		id_copy := strings.clone(id_s, allocator) or_return
+		tgt_copy, tcerr := strings.clone(tgt_s, allocator)
+		if tcerr != nil { delete(id_copy, allocator); return tcerr }
+		if _, aerr := append(rels, Xlsx_Rel{
+			id                 = id_copy,
+			target             = tgt_copy,
+			is_shared_strings  = strings.has_suffix(ts, "/sharedStrings"),
+			is_styles          = strings.has_suffix(ts, "/styles"),
+			is_calc_chain      = strings.has_suffix(ts, "/calcChain"),
+			is_vba_project     = strings.has_suffix(ts, "/vbaProject"),
+			is_pivot_cache_def = strings.has_suffix(ts, "/pivotCacheDefinition"),
+		}); aerr != nil {
+			delete(id_copy, allocator)
+			delete(tgt_copy, allocator)
+			return aerr
 		}
-		if tok.kind == .Start_Elem && xml_local_name(tok.name) == "Relationship" {
-			attrs := xml_attrs(&xr)
-			id_attr, has_id := xml_find_attr(attrs, "Id")
-			tgt_attr, has_tgt := xml_find_attr(attrs, "Target")
-			if !has_id || !has_tgt {
-				continue
-			}
-			is_ss := false
-			is_st := false
-			is_cc := false
-			is_vba := false
-			is_pc := false
-			if type_attr, has_type := xml_find_attr(attrs, "Type"); has_type {
-				ts := xml_attr_value(type_attr, &scratch) or_return
-				is_ss = strings.has_suffix(ts, "/sharedStrings")
-				is_st = strings.has_suffix(ts, "/styles")
-				is_cc = strings.has_suffix(ts, "/calcChain")
-				is_vba = strings.has_suffix(ts, "/vbaProject")
-				is_pc = strings.has_suffix(ts, "/pivotCacheDefinition")
-			}
-			id_s := xml_attr_value(id_attr, &scratch) or_return
-			id_copy, ierr := strings.clone(id_s, allocator)
-			if ierr != nil { return false, ierr }
-			tgt_s, terr := xml_attr_value(tgt_attr, &scratch)
-			if terr != nil {
-				delete(id_copy, allocator)
-				return false, terr
-			}
-			tgt_copy, tcerr := strings.clone(tgt_s, allocator)
-			if tcerr != nil {
-				delete(id_copy, allocator)
-				return false, tcerr
-			}
-			if _, aerr := append(rels, Xlsx_Rel{
-				id                 = id_copy,
-				target             = tgt_copy,
-				is_shared_strings  = is_ss,
-				is_styles          = is_st,
-				is_calc_chain      = is_cc,
-				is_vba_project     = is_vba,
-				is_pivot_cache_def = is_pc,
-			}); aerr != nil {
-				delete(id_copy, allocator)
-				delete(tgt_copy, allocator)
-				return false, aerr
-			}
-		}
+		return nil
 	}
+	return xlsx_walk_rels_xml(xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator, rels, on_rel)
 }
 
 // Resolves a relationship target relative to `xl/` and normalizes `/` + `..` segments.

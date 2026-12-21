@@ -149,50 +149,56 @@ build_finish :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) -> 
 	return nil
 }
 
+@(private = "file")
+walk_into :: #force_inline proc "contextless" (
+	src: []u8, opts: Options, h: ^$H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context,
+	$WHOLE: bool, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+) -> (u64, tape.Error, bool) {
+	context = ctx^
+	bctx := (^Build_Ctx)(ctx.user_ptr)
+	tree_local: hook.Memory_Budget
+	tree_scratch := hook.scratch(opts, a, &tree_local)
+	tree_spec := Tree_Spec.Fragment if bctx.spec == .Fragment else .Document
+	steps := tape.read_steps(opts)
+	r: hook.Walk_Result
+	terr: tape.Error
+	when WHOLE && (ODIN_TEST || INTERNALS) {
+		t: Html_Tree
+		t, terr = build_tree(src, tree_spec, opts, bctx.fopts, 0, tree_scratch, .None)
+		if terr == nil {
+			defer tree_destroy(&t)
+			if tape.read_lax(opts) {
+				r = stream_emit_eof(&t, tree_spec, opts, h, regs, steps, &bctx.kept, true, on)
+			} else {
+				r = stream_emit_eof(&t, tree_spec, opts, h, regs, steps, &bctx.kept, false, on)
+			}
+		}
+	} else {
+		la := &bctx.late_attrs if (H == Build_Hook || bctx.want_facts) else nil
+		if tape.read_lax(opts) {
+			r, terr = stream_tree_walk(src, tree_spec, opts, bctx.fopts, 0, h, regs, steps, &bctx.kept, la, bctx.stop_early, true, on, tree_scratch)
+		} else {
+			r, terr = stream_tree_walk(src, tree_spec, opts, bctx.fopts, 0, h, regs, steps, &bctx.kept, la, bctx.stop_early, false, on, tree_scratch)
+		}
+	}
+	if terr != nil {
+		return 0, hook.memory_budget_error(&bctx.scratch_local, hook.memory_budget_error(&tree_local, terr)), false
+	}
+	root_close, werr, _ := hook.walk_error(r, &RULES)
+	return root_close, hook.memory_budget_error(&bctx.scratch_local, hook.memory_budget_error(&tree_local, werr)), false
+}
+
 @(private)
 build_doc_with :: proc(src: []u8, spec: Spec, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator, $WHOLE: bool) -> (tape.Document, tape.Error) {
 	bctx := Build_Ctx{spec = spec, fopts = fopts}
 	bctx.scratch = hook.scratch(opts, caller, &bctx.scratch_local)
-	xo, _ := opts.format.(tape.Xml_Options)
-	bctx.kept = Kept{infer = xo.infer}
-	bctx.kept.ends.allocator, bctx.kept.texts.allocator, bctx.kept.pieces.allocator, bctx.kept.open.allocator = bctx.scratch, bctx.scratch, bctx.scratch, bctx.scratch
+	bctx.kept = kept_init(opts, bctx.scratch, fopts.scripting)
 	late_attrs_init(&bctx.late_attrs, bctx.scratch)
 	defer kept_destroy(&bctx.kept)
 	defer late_attrs_destroy(&bctx.late_attrs)
 	context.user_ptr = &bctx
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		context = ctx^
-		bctx := (^Build_Ctx)(ctx.user_ptr)
-		tree_local: hook.Memory_Budget
-		tree_scratch := hook.scratch(opts, a, &tree_local)
-		tree_spec := Tree_Spec.Fragment if bctx.spec == .Fragment else .Document
-		steps := tape.read_steps(opts)
-		r: hook.Walk_Result
-		terr: tape.Error
-		when WHOLE && (ODIN_TEST || INTERNALS) {
-			t: Html_Tree
-			t, terr = build_tree(src, tree_spec, opts, bctx.fopts, 0, tree_scratch, .None)
-			if terr != nil {
-				return 0, hook.memory_budget_error(&bctx.scratch_local, hook.memory_budget_error(&tree_local, terr)), false
-			}
-			defer tree_destroy(&t)
-			if tape.read_lax(opts) {
-				r = stream_emit_eof(&t, tree_spec, opts, h, regs, steps, &bctx.kept, true, build.builder_hook_facts)
-			} else {
-				r = stream_emit_eof(&t, tree_spec, opts, h, regs, steps, &bctx.kept, false, build.builder_hook_facts)
-			}
-		} else {
-			if tape.read_lax(opts) {
-				r, terr = stream_tree_walk(src, tree_spec, opts, bctx.fopts, 0, h, regs, steps, &bctx.kept, &bctx.late_attrs, false, true, build.builder_hook_facts, tree_scratch)
-			} else {
-				r, terr = stream_tree_walk(src, tree_spec, opts, bctx.fopts, 0, h, regs, steps, &bctx.kept, &bctx.late_attrs, false, false, build.builder_hook_facts, tree_scratch)
-			}
-			if terr != nil {
-				return 0, hook.memory_budget_error(&bctx.scratch_local, hook.memory_budget_error(&tree_local, terr)), false
-			}
-		}
-		root_close, werr, _ := hook.walk_error(r, &RULES)
-		return root_close, hook.memory_budget_error(&bctx.scratch_local, hook.memory_budget_error(&tree_local, werr)), false
+		return walk_into(src, opts, h, regs, a, ctx, WHOLE, build.builder_hook_facts)
 	}
 	return build.read_build(src, &FORMATS[spec], &RULES, opts, caller, node_bound, walk, build_finish, bytes_per_node = 10, reserve = true)
 }
@@ -222,7 +228,7 @@ finish_scan_doc :: proc(doc: ^tape.Document, opts: Options, kept: ^Kept, late: ^
 		return hook.memory_budget_error(scratch_budget, runtime.Allocator_Error.Out_Of_Memory)
 	}
 	need_late := late != nil && late_attrs_has(late)
-	need_seal := kept != nil && (len(kept.ends) > 0 || len(kept.texts) > 0 || kept.infer)
+	need_seal := kept != nil && (len(kept.ends) > 0 || len(kept.texts) > 0 || kept.infer || kept.scripting)
 	if !need_late && !need_seal {
 		return nil
 	}
@@ -256,33 +262,13 @@ finish_scan_doc :: proc(doc: ^tape.Document, opts: Options, kept: ^Kept, late: ^
 build_scan_once :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read: tape.Read_Options, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	sctx := Build_Ctx{spec = spec, fopts = fopts, want_facts = demand != nil && demand.facts, stop_early = read.stop_early}
 	sctx.scratch = hook.scratch(opts, caller, &sctx.scratch_local)
-	xo, _ := opts.format.(tape.Xml_Options)
-	sctx.kept = Kept{infer = xo.infer}
-	sctx.kept.ends.allocator, sctx.kept.texts.allocator, sctx.kept.pieces.allocator, sctx.kept.open.allocator = sctx.scratch, sctx.scratch, sctx.scratch, sctx.scratch
+	sctx.kept = kept_init(opts, sctx.scratch, fopts.scripting)
 	late_attrs_init(&sctx.late_attrs, sctx.scratch)
 	defer kept_destroy(&sctx.kept)
 	defer late_attrs_destroy(&sctx.late_attrs)
 	context.user_ptr = &sctx
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		context = ctx^
-		sctx := (^Build_Ctx)(ctx.user_ptr)
-		tree_local: hook.Memory_Budget
-		tree_scratch := hook.scratch(opts, a, &tree_local)
-		tree_spec := Tree_Spec.Fragment if sctx.spec == .Fragment else .Document
-		steps := tape.read_steps(opts)
-		la := &sctx.late_attrs if sctx.want_facts else nil
-		r: hook.Walk_Result
-		terr: tape.Error
-		if tape.read_lax(opts) {
-			r, terr = stream_tree_walk(src, tree_spec, opts, sctx.fopts, 0, h, regs, steps, &sctx.kept, la, sctx.stop_early, true, build.scanner_key_skip_hook, tree_scratch)
-		} else {
-			r, terr = stream_tree_walk(src, tree_spec, opts, sctx.fopts, 0, h, regs, steps, &sctx.kept, la, sctx.stop_early, false, build.scanner_key_skip_hook, tree_scratch)
-		}
-		if terr != nil {
-			return 0, hook.memory_budget_error(&sctx.scratch_local, hook.memory_budget_error(&tree_local, terr)), false
-		}
-		root_close, werr, _ := hook.walk_error(r, &RULES)
-		return root_close, hook.memory_budget_error(&sctx.scratch_local, hook.memory_budget_error(&tree_local, werr)), false
+		return walk_into(src, opts, h, regs, a, ctx, false, build.scanner_key_skip_hook)
 	}
 	doc, err := build.read_scan(src, demand, &FORMATS[spec], read, opts, caller, nil, node_bound, walk)
 	if err == nil {

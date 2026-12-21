@@ -67,14 +67,9 @@ write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_In
 
 @(private = "file")
 write_comment_body :: proc(doc: ^tape.Document, f: tape.Fact, out: ^write.Out, indent: string, prefix: u8) {
-	body := string(tape.fact_body(doc, f))
-	i := 0
+	rem := tape.fact_body(doc, f)
 	for {
-		start := i
-		for i < len(body) && body[i] != '\n' && body[i] != '\r' {
-			i += 1
-		}
-		seg := body[start:i]
+		seg, rest, more := write.next_comment_line(rem)
 		if len(indent) > 0 {
 			put_str(out, indent)
 		}
@@ -82,15 +77,12 @@ write_comment_body :: proc(doc: ^tape.Document, f: tape.Fact, out: ^write.Out, i
 		if len(seg) > 0 && seg[0] != ' ' && seg[0] != '\t' {
 			write.put_byte(out, ' ')
 		}
-		put_str(out, seg)
+		write.put(out, seg)
 		write.put_byte(out, '\n')
-		if i >= len(body) {
+		if !more || len(rest) == 0 {
 			break
 		}
-		i = step_eol(transmute([]u8)body, i)
-		if i >= len(body) {
-			break
-		}
+		rem = rest
 	}
 }
 
@@ -113,67 +105,95 @@ write_double_quoted :: proc(out: ^write.Out, s: string, ascii: bool, escape_hcl_
 	write.put_byte(out, '"')
 }
 
-// Writes the escaped interior of a double-quoted string (without surrounding quotes) into `out`.
-// When `hcl_ctrl` is true, `\b`/`\f` use `\u0008`/`\u000c` (HCL2); when `escape_hcl_templates` is true, `${`/`%{` double to `$${`/`%%{`.
-write_double_quoted_body :: proc(out: ^write.Out, s: string, ascii: bool, escape_hcl_templates := false, hcl_ctrl := false) #no_bounds_check {
+// Marks key-attached comments and unplaceable comment facts (root inline, scalar foot) as dropped.
+drop_unplaced_comments :: proc(w: ^write.Tree, root: tape.Node_Index) {
+	if !write.tree_facts(w) {
+		return
+	}
+	for k := w.first; k < len(w.facts) && w.facts[k].node < w.end; k += 1 {
+		f := w.facts[k]
+		if f.kind not_in w.holds || f.kind not_in tape.COMMENTS {
+			continue
+		}
+		nd := w.nodes[f.node]
+		if nd.role == .Key {
+			w.dropped += {f.kind}
+		} else if f.node == root && f.kind == .Comment_Inline {
+			w.dropped += {.Comment_Inline}
+		} else if nd.kind < .Array && f.kind == .Comment_Foot {
+			w.dropped += {.Comment_Foot}
+		}
+	}
+}
+
+@(private = "file")
+dst_put_bytes :: #force_inline proc(dst: $D, b: []u8) -> runtime.Allocator_Error {
+	when D == ^write.Out { write.put(dst, b); return nil } else { _, err := append(dst, ..b); return err }
+}
+
+@(private = "file")
+dst_put_byte :: #force_inline proc(dst: $D, b: u8) -> runtime.Allocator_Error {
+	when D == ^write.Out { write.put_byte(dst, b); return nil } else { _, err := append(dst, b); return err }
+}
+
+@(private = "file")
+emit_double_quoted_body :: #force_inline proc(dst: $D, s: string, ascii, escape_hcl_templates, hcl_ctrl: bool) -> runtime.Allocator_Error #no_bounds_check {
 	raw := transmute([]u8)s
-	n := len(raw)
-	i := 0
+	n, i := len(raw), 0
 	for i < n {
 		run := clean_hcl_quoted_ascii(raw[i:]) if escape_hcl_templates else clean_quoted_ascii(raw[i:])
 		if run > 0 {
-			put_str(out, s[i : i + run])
+			dst_put_bytes(dst, raw[i : i + run]) or_return
 			i += run
-			if i >= n {
-				break
-			}
+			if i >= n { break }
 		}
 		b := raw[i]
 		if b >= 0x80 {
 			if !ascii {
 				start := i
-				i += 1
-				for i < n && raw[i] >= 0x80 {
-					i += 1
-				}
-				put_str(out, s[start:i])
+				for i += 1; i < n && raw[i] >= 0x80; i += 1 {}
+				dst_put_bytes(dst, raw[start:i]) or_return
 				continue
 			}
 			r, rlen := utf8.decode_rune_in_string(s[i:])
-			if rlen <= 0 {
-				rlen = 1
-			}
+			if rlen <= 0 { rlen = 1 }
 			esc_buf: [12]u8 = ---
-			write.put(out, unicode_escape_bytes(r, &esc_buf, hcl_ctrl))
+			dst_put_bytes(dst, unicode_escape_bytes(r, &esc_buf, hcl_ctrl)) or_return
 			i += rlen
 			continue
 		}
 		if escape_hcl_templates && (b == '$' || b == '%') {
 			if i + 1 < n && raw[i + 1] == '{' {
-				write.put_byte(out, b)
-				write.put_byte(out, b)
-				write.put_byte(out, '{')
+				seq := [3]u8{b, b, '{'}
+				dst_put_bytes(dst, seq[:]) or_return
 				i += 2
 				continue
 			}
-			write.put_byte(out, b)
+			dst_put_byte(dst, b) or_return
 			i += 1
 			continue
 		}
 		switch b {
-		case '"':  put_str(out, `\"`)
-		case '\\': put_str(out, `\\`)
-		case '\n': put_str(out, `\n`)
-		case '\r': put_str(out, `\r`)
-		case '\t': put_str(out, `\t`)
-		case '\b': put_str(out, `\u0008` if hcl_ctrl else `\b`)
-		case '\f': put_str(out, `\u000c` if hcl_ctrl else `\f`)
+		case '"':  dst_put_bytes(dst, transmute([]u8)string(`\"`)) or_return
+		case '\\': dst_put_bytes(dst, transmute([]u8)string(`\\`)) or_return
+		case '\n': dst_put_bytes(dst, transmute([]u8)string(`\n`)) or_return
+		case '\r': dst_put_bytes(dst, transmute([]u8)string(`\r`)) or_return
+		case '\t': dst_put_bytes(dst, transmute([]u8)string(`\t`)) or_return
+		case '\b': dst_put_bytes(dst, transmute([]u8)(string(`\u0008`) if hcl_ctrl else string(`\b`))) or_return
+		case '\f': dst_put_bytes(dst, transmute([]u8)(string(`\u000c`) if hcl_ctrl else string(`\f`))) or_return
 		case:
 			esc := [6]u8{'\\', 'u', '0', '0', spell.HEX_LOWER[b >> 4], spell.HEX_LOWER[b & 0x0F]}
-			write.put(out, esc[:])
+			dst_put_bytes(dst, esc[:]) or_return
 		}
 		i += 1
 	}
+	return nil
+}
+
+// Writes the escaped interior of a double-quoted string (without surrounding quotes) into `out`.
+// When `hcl_ctrl` is true, `\b`/`\f` use `\u0008`/`\u000c` (HCL2); when `escape_hcl_templates` is true, `${`/`%{` double to `$${`/`%%{`.
+write_double_quoted_body :: proc(out: ^write.Out, s: string, ascii: bool, escape_hcl_templates := false, hcl_ctrl := false) #no_bounds_check {
+	_ = emit_double_quoted_body(out, s, ascii, escape_hcl_templates, hcl_ctrl)
 }
 
 // Appends `s` as a double-quoted string into dynamic byte buffer `out` (cold editor path).
@@ -186,62 +206,7 @@ append_double_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool, escape_h
 	}
 	non_zero_reserve(out, len(out) + len(s) + 2) or_return
 	append(out, '"') or_return
-	raw := transmute([]u8)s
-	n := len(raw)
-	i := 0
-	for i < n {
-		run := clean_hcl_quoted_ascii(raw[i:]) if escape_hcl_templates else clean_quoted_ascii(raw[i:])
-		if run > 0 {
-			append(out, ..raw[i : i + run]) or_return
-			i += run
-			if i >= n {
-				break
-			}
-		}
-		b := raw[i]
-		if b >= 0x80 {
-			if !ascii {
-				start := i
-				i += 1
-				for i < n && raw[i] >= 0x80 {
-					i += 1
-				}
-				append(out, ..raw[start:i]) or_return
-				continue
-			}
-			r, rlen := utf8.decode_rune_in_string(s[i:])
-			if rlen <= 0 {
-				rlen = 1
-			}
-			esc_buf: [12]u8 = ---
-			append(out, ..unicode_escape_bytes(r, &esc_buf, escape_hcl_templates)) or_return
-			i += rlen
-			continue
-		}
-		if escape_hcl_templates && (b == '$' || b == '%') {
-			if i + 1 < n && raw[i + 1] == '{' {
-				append(out, b, b, '{') or_return
-				i += 2
-				continue
-			}
-			append(out, b) or_return
-			i += 1
-			continue
-		}
-		switch b {
-		case '"':  append(out, `\"`) or_return
-		case '\\': append(out, `\\`) or_return
-		case '\n': append(out, `\n`) or_return
-		case '\r': append(out, `\r`) or_return
-		case '\t': append(out, `\t`) or_return
-		case '\b': append(out, `\u0008` if escape_hcl_templates else `\b`) or_return
-		case '\f': append(out, `\u000c` if escape_hcl_templates else `\f`) or_return
-		case:
-			esc := [6]u8{'\\', 'u', '0', '0', spell.HEX_LOWER[b >> 4], spell.HEX_LOWER[b & 0x0F]}
-			append(out, ..esc[:]) or_return
-		}
-		i += 1
-	}
+	emit_double_quoted_body(out, s, ascii, escape_hcl_templates, escape_hcl_templates) or_return
 	append(out, '"') or_return
 	return nil
 }
@@ -281,34 +246,118 @@ unicode_escape_bytes :: #force_no_inline proc "contextless" (r: rune, buf: ^[12]
 	return buf[:12]
 }
 
-// Writes a balanced `${...}` / `%{...}` live template span, escaping non-ASCII code points inside nested
-// string literals when `ascii` is true while preserving comments and nested heredocs intact.
-write_hcl_template_span :: proc(out: ^write.Out, span: string, ascii: bool) #no_bounds_check {
+@(private = "file")
+emit_hcl_template_span :: #force_inline proc(dst: $D, span: string, ascii: bool) -> runtime.Allocator_Error #no_bounds_check {
 	raw := transmute([]u8)span
 	if !ascii || len(raw) < 2 || kernel.ascii_prefix(raw) == len(raw) {
-		put_str(out, span)
-		return
+		return dst_put_bytes(dst, raw)
 	}
 	st := Hcl_Template_State{sp = 1, i = 2}
 	seg := 0
 	for {
 		pos, paused, _ := step_hcl_template_span(raw, &st, true)
-		if !paused {
-			break
-		}
-		if pos > seg {
-			put_str(out, span[seg:pos])
-		}
+		if !paused { break }
+		if pos > seg { dst_put_bytes(dst, raw[seg:pos]) or_return }
 		r, rlen := utf8.decode_rune_in_string(span[pos:])
-		if rlen <= 0 {
-			rlen = 1
-		}
+		if rlen <= 0 { rlen = 1 }
 		esc_buf: [12]u8 = ---
-		write.put(out, unicode_escape_bytes(r, &esc_buf, true))
+		dst_put_bytes(dst, unicode_escape_bytes(r, &esc_buf, true)) or_return
 		st.i = pos + rlen
 		seg = st.i
 	}
-	if seg < len(span) {
-		put_str(out, span[seg:])
+	if seg < len(span) { dst_put_bytes(dst, raw[seg:]) or_return }
+	return nil
+}
+
+// Writes a balanced `${...}` / `%{...}` live template span, escaping non-ASCII code points inside nested
+// string literals when `ascii` is true while preserving comments and nested heredocs intact.
+write_hcl_template_span :: proc(out: ^write.Out, span: string, ascii: bool) #no_bounds_check {
+	_ = emit_hcl_template_span(out, span, ascii)
+}
+
+// Emits an HCL double-quoted string with live `${...}` / `%{...}` template spans preserved into `dst`.
+emit_hcl_quoted_template :: proc(dst: $D, s: string, ascii: bool) -> runtime.Allocator_Error #no_bounds_check {
+	emit_body :: #force_inline proc(dst: D, s: string, ascii: bool) -> runtime.Allocator_Error {
+		when D == ^write.Out {
+			write_double_quoted_body(dst, s, ascii, true, true)
+			return nil
+		} else {
+			return emit_double_quoted_body(dst, s, ascii, true, true)
+		}
+	}
+	dst_put_byte(dst, '"') or_return
+	raw := transmute([]u8)s
+	seg, i, n := 0, 0, len(raw)
+	for i < n {
+		b := raw[i]
+		if b == '$' || b == '%' {
+			if i + 2 < n && raw[i + 1] == b && raw[i + 2] == '{' {
+				emit_body(dst, s[seg:i], ascii) or_return
+				dst_put_bytes(dst, raw[i : i + 3]) or_return
+				i += 3
+				seg = i
+				continue
+			}
+			if i + 1 < n && raw[i + 1] == '{' {
+				if end, ok := skip_hcl_template_span(raw, i); ok {
+					emit_body(dst, s[seg:i], ascii) or_return
+					emit_hcl_template_span(dst, s[i:end], ascii) or_return
+					i = end
+					seg = i
+					continue
+				}
+			}
+		}
+		i += 1
+	}
+	emit_body(dst, s[seg:], ascii) or_return
+	return dst_put_byte(dst, '"')
+}
+
+// Writes raw HCL double-quoted template interior `raw` into `out`, escaping only non-ASCII code points
+// (as `\uXXXX` / `\UXXXXXXXX`) while preserving existing escapes, `$${`/`%%{`, and live `${...}`/`%{...}` spans.
+write_hcl_raw_quoted_ascii :: proc(out: ^write.Out, raw: string) #no_bounds_check {
+	raw_b := transmute([]u8)raw
+	n := len(raw_b)
+	if kernel.ascii_prefix(raw_b) == n {
+		write.put(out, raw_b)
+		return
+	}
+	seg, i := 0, 0
+	for i < n {
+		b := raw_b[i]
+		if b >= 0x80 {
+			if i > seg {
+				write.put(out, raw_b[seg:i])
+			}
+			r, rlen := utf8.decode_rune_in_string(raw[i:])
+			if rlen <= 0 { rlen = 1 }
+			esc_buf: [12]u8 = ---
+			write.put(out, unicode_escape_bytes(r, &esc_buf, true))
+			i += rlen
+			seg = i
+			continue
+		}
+		if b == '$' || b == '%' {
+			if i + 2 < n && raw_b[i + 1] == b && raw_b[i + 2] == '{' {
+				i += 3
+				continue
+			}
+			if i + 1 < n && raw_b[i + 1] == '{' {
+				if end, ok := skip_hcl_template_span(raw_b, i); ok {
+					if i > seg {
+						write.put(out, raw_b[seg:i])
+					}
+					_ = emit_hcl_template_span(out, raw[i:end], true)
+					i = end
+					seg = i
+					continue
+				}
+			}
+		}
+		i += 1
+	}
+	if seg < n {
+		write.put(out, raw_b[seg:])
 	}
 }

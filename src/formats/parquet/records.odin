@@ -40,6 +40,8 @@ Records :: struct {
 	demand_missing_buf: [dynamic]string,
 	// Retired slabs kept alive until the next `records_scan` call (when one call spans RowGroups).
 	retired_slabs:      [dynamic][]u8,
+	// Reusable page decode scratch across RowGroups.
+	page_scratch:       Parquet_Page_Scratch,
 }
 
 #assert(offset_of(Records, records) == 0)
@@ -83,23 +85,14 @@ free_loaded_rg :: proc(r: ^Records, retire_slab: bool) -> bool {
 }
 
 @(private = "file")
-free_retired_slabs :: proc(r: ^Records) {
-	for s in r.retired_slabs {
-		if raw_data(s) != nil {
-			free(raw_data(s), r.alloc)
-		}
-	}
-	clear(&r.retired_slabs)
-}
-
-@(private = "file")
 records_release :: proc(base: ^tape.Records) {
 	r := container_of(base, Records, "records")
 	_ = free_loaded_rg(r, false)
-	free_retired_slabs(r)
+	build.free_retired_slabs(&r.retired_slabs, r.alloc)
 	delete(r.retired_slabs)
 	delete(r.demand_keep_buf)
 	delete(r.demand_missing_buf)
+	destroy_parquet_page_scratch(&r.page_scratch)
 	destroy_schema_tree(&r.tree)
 	destroy_file_meta(&r.meta)
 	r.inited = false
@@ -115,7 +108,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Elements, spec := Spec.P
 	return r
 }
 
-// Opens a streaming row reader over RowGroups `[rg_lo, rg_hi)` (exclusive) with an optional borrowed `tape.Col_Filter`.
+// Opens a streaming row reader over RowGroups `[rg_lo, rg_hi)` (`rg_hi < 0` = all RowGroups) with an optional borrowed `tape.Col_Filter`.
 records_open_range :: proc(
 	src: []u8,
 	rg_lo, rg_hi: int,
@@ -137,39 +130,34 @@ records_total_rows :: proc "contextless" (r: ^Records) -> u64 {
 	if r == nil || !r.inited {
 		return 0
 	}
-	lo := clamp(r.rg_lo, 0, len(r.meta.row_groups))
-	hi := clamp(r.rg_end, lo, len(r.meta.row_groups))
-	total := u64(0)
-	for i in lo ..< hi {
-		total += u64(max(r.meta.row_groups[i].num_rows, 0))
+	rg_len :: proc "contextless" (rg: ^Row_Group) -> i64 { return rg.num_rows }
+	return build.columnar_total_rows(r.meta.row_groups, r.rg_lo, r.rg_end, rg_len)
+}
+
+@(private = "file")
+rg_byte_span :: #force_inline proc "contextless" (rg: ^Row_Group) -> tape.Record {
+	lo := u64(max(rg.file_offset, 0))
+	return {lo = lo, hi = lo + u64(max(rg.total_compressed_size, 0))}
+}
+
+@(private = "file")
+advance_empty_rgs :: #force_inline proc "contextless" (r: ^Records) {
+	for r.rg_idx < r.rg_end && r.row_in_rg >= int(r.meta.row_groups[r.rg_idx].num_rows) {
+		r.rg_idx += 1
+		r.row_in_rg = 0
 	}
-	return total
 }
 
 // Returns the number of RowGroups in `src` after running the same footer, schema UTF-8,
 // schema tree, and duplicate-column checks as `records_scan`.
 @(require_results)
 row_group_count :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := context.allocator) -> (count: int, err: tape.Error) {
-	if u8(spec) > u8(max(Spec)) {
-		return 0, tape.Bad_Option{"spec"}
-	}
-	meta, merr := parse_footer(src, allocator, opts.budget)
-	if merr != nil {
-		return 0, merr
-	}
+	if u8(spec) > u8(max(Spec)) { return 0, tape.Bad_Option{"spec"} }
+	if e := tape.options_refused(&FORMATS[spec], opts); e != nil { return 0, e }
+	if opts.pieces != nil { return 0, tape.Bad_Option{"pieces"} }
+	meta, tree, _, _, _ := open_validated_meta(src, opts, tape.read_depth(opts), allocator) or_return
 	defer destroy_file_meta(&meta)
-	tolerated := false
-	if uerr := check_schema_utf8(meta.schema, .Invalid_Utf8 in opts.tolerate, &tolerated); uerr != nil {
-		return 0, uerr
-	}
-	tree, terr := build_schema_tree(&meta, tape.read_depth(opts), allocator)
-	if terr != nil {
-		return 0, terr
-	}
 	defer destroy_schema_tree(&tree)
-	if opts.dups == .Refuse && tree_has_duplicate_column(&tree) {
-		return 0, fault_at(0, .Duplicate_Column)
-	}
 	return len(meta.row_groups), nil
 }
 
@@ -177,33 +165,13 @@ row_group_count :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allo
 // schema tree, and duplicate-column checks as `records_scan`.
 @(require_results)
 count_rows :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := context.allocator) -> (count: u64, err: tape.Error) {
-	if u8(spec) > u8(max(Spec)) {
-		return 0, tape.Bad_Option{"spec"}
-	}
-	meta, merr := parse_footer(src, allocator, opts.budget)
-	if merr != nil {
-		return 0, merr
-	}
+	if u8(spec) > u8(max(Spec)) { return 0, tape.Bad_Option{"spec"} }
+	if e := tape.options_refused(&FORMATS[spec], opts); e != nil { return 0, e }
+	if opts.pieces != nil { return 0, tape.Bad_Option{"pieces"} }
+	meta, tree, _, _, _ := open_validated_meta(src, opts, tape.read_depth(opts), allocator) or_return
 	defer destroy_file_meta(&meta)
-	tolerated := false
-	if uerr := check_schema_utf8(meta.schema, .Invalid_Utf8 in opts.tolerate, &tolerated); uerr != nil {
-		return 0, uerr
-	}
-	tree, terr := build_schema_tree(&meta, tape.read_depth(opts), allocator)
-	if terr != nil {
-		return 0, terr
-	}
 	defer destroy_schema_tree(&tree)
-	if opts.dups == .Refuse && tree_has_duplicate_column(&tree) {
-		return 0, fault_at(0, .Duplicate_Column)
-	}
-	for &rg in meta.row_groups {
-		if rg.num_rows < 0 || u64(rg.num_rows) > max(u64) - count {
-			return 0, fault_at(0, .Bad_Footer)
-		}
-		count += u64(rg.num_rows)
-	}
-	return count, nil
+	return u64(meta.num_rows), nil
 }
 
 @(private)
@@ -218,40 +186,16 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	r.retired_slabs.allocator = allocator
 	r.demand_keep_buf.allocator = allocator
 	r.demand_missing_buf.allocator = allocator
-	meta, merr := parse_footer(r.src, allocator, r.opts.budget)
-	if merr != nil {
-		r.err, r.at = merr, .Done
+	init_parquet_page_scratch(&r.page_scratch, allocator)
+	meta, tree, schema_tol, has_dup, _, oerr := open_validated_meta(r.src, r.opts, tape.read_depth(r.opts), allocator)
+	if oerr != nil {
+		r.err, r.at = oerr, .Done
 		return false
 	}
-	if uerr := check_schema_utf8(meta.schema, .Invalid_Utf8 in r.opts.tolerate, &r.schema_tolerated); uerr != nil {
-		destroy_file_meta(&meta)
-		r.err, r.at = uerr, .Done
-		return false
-	}
-	tree, terr := build_schema_tree(&meta, tape.read_depth(r.opts), allocator)
-	if terr != nil {
-		destroy_file_meta(&meta)
-		r.err, r.at = terr, .Done
-		return false
-	}
-	has_dup := tree_has_duplicate_column(&tree)
-	if r.opts.dups == .Refuse && has_dup {
-		destroy_schema_tree(&tree)
-		destroy_file_meta(&meta)
-		r.err, r.at = fault_at(0, .Duplicate_Column), .Done
-		return false
-	}
+	r.schema_tolerated = schema_tol
 	r.has_dup_cols = has_dup
 	end_rg := len(meta.row_groups) if r.rg_end < 0 else clamp(r.rg_end, 0, len(meta.row_groups))
 	start_rg := clamp(r.rg_idx, 0, end_rg)
-	if end_rg > start_rg {
-		if rerr := reserve(&r.retired_slabs, end_rg - start_rg); rerr != nil {
-			destroy_schema_tree(&tree)
-			destroy_file_meta(&meta)
-			r.err, r.at = rerr, .Done
-			return false
-		}
-	}
 	r.meta = meta
 	r.tree = tree
 	r.rg_idx = start_rg
@@ -270,8 +214,8 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 record_rg_error :: proc(r: ^Records, rg: ^Row_Group, out: []tape.Record, err: tape.Error) -> int {
 	r.err, r.at = err, .Done
 	if len(out) > 0 {
-		lo := u64(max(rg.file_offset, 0))
-		out[0] = {lo = lo, hi = lo + u64(max(rg.total_compressed_size, 0)), err = err}
+		rec := rg_byte_span(rg)
+		out[0] = {lo = rec.lo, hi = rec.hi, err = err}
 		return 1
 	}
 	return 0
@@ -283,40 +227,33 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	if !records_ensure_init(r, allocator) {
 		return 0
 	}
+	nodes_tmp := make([dynamic]tape.Node, allocator)
+	defer delete(nodes_tmp)
+	counts_tmp := make([dynamic]tape.Child_Count, allocator)
+	defer delete(counts_tmp)
+	dup_spill := make([dynamic]build.Dup_Slot, allocator)
+	defer delete(dup_spill)
+	check_map_dups := r.opts.dups == .Refuse && tree_has_str_map(&r.tree)
+	max_nodes := tape.node_limit(r.opts)
+	max_depth := tape.read_depth(r.opts)
 	for r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
+		rem_rows := max(int(rg.num_rows) - r.row_in_rg, 0)
 		if !records_load_rg(r, r.rg_idx, false) {
 			return record_rg_error(r, rg, out, r.err)
 		}
 		if !r.tree.is_flat {
-			// Verify Dremel assembly across all rows in this RowGroup.
-			nodes_tmp := make([dynamic]tape.Node, allocator)
-			defer delete(nodes_tmp)
-			counts_tmp := make([dynamic]tape.Child_Count, allocator)
-			defer delete(counts_tmp)
-			check_map_dups := r.opts.dups == .Refuse && tree_has_str_map(&r.tree)
-			dup_spill := make([dynamic]build.Dup_Slot, allocator)
-			defer delete(dup_spill)
-			max_nodes := tape.node_limit(r.opts)
-			max_depth := tape.read_depth(r.opts)
-			for _ in 0 ..< int(rg.num_rows) {
-				clear(&nodes_tmp)
-				clear(&counts_tmp)
-				if aerr := emit_nested_row(&r.tree, r.cur_names, r.cur_streams, &nodes_tmp, &counts_tmp, max_nodes, max_depth, &r.steps, r.opts.budget.steps); aerr != nil {
-					return record_rg_error(r, rg, out, aerr)
-				}
-				if check_map_dups {
-					if derr := validate_row_no_dup_keys(r.cur_slab, nodes_tmp[:], &r.steps, r.opts.budget, &dup_spill); derr != nil {
-						return record_rg_error(r, rg, out, derr)
-					}
-				}
-			}
-			if verr := verify_streams_consumed(r.cur_streams); verr != nil {
+			if verr := validate_nested_rg_streams(
+				&r.tree, r.cur_names, r.cur_streams, rem_rows, r.cur_slab,
+				max_nodes, max_depth, &r.steps, r.opts.budget.steps, check_map_dups, r.opts.budget, r.opts.seed,
+				&nodes_tmp, &counts_tmp, &dup_spill,
+			); verr != nil {
 				return record_rg_error(r, rg, out, verr)
 			}
 		}
-		r.index += u64(rg.num_rows)
+		r.index += u64(rem_rows)
 		r.rg_idx += 1
+		r.row_in_rg = 0
 	}
 	r.at = .Done
 	return 0
@@ -328,26 +265,16 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 	if !records_ensure_init(r, allocator) {
 		return 0
 	}
-	f := &FORMATS[r.spec]
-	if !tape.validate_dups(f, r.opts) {
-		r.err, r.at = tape.Bad_Option{"dups"}, .Done
-		return 0
-	}
 	limit := len(out)
 	if limit == 0 {
 		return 0
 	}
 	filled := 0
 	for filled < limit && r.rg_idx < r.rg_end {
+		advance_empty_rgs(r)
+		if r.rg_idx >= r.rg_end { break }
 		rg := &r.meta.row_groups[r.rg_idx]
-		if r.row_in_rg >= int(rg.num_rows) {
-			r.rg_idx += 1
-			r.row_in_rg = 0
-			continue
-		}
-		lo := u64(max(rg.file_offset, 0))
-		hi := lo + u64(max(rg.total_compressed_size, 0))
-		out[filled] = {lo = lo, hi = hi}
+		out[filled] = rg_byte_span(rg)
 		filled += 1
 		r.row_in_rg += 1
 		r.index += 1
@@ -358,7 +285,7 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 	return filled
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 skip_nested_row_streams :: proc "contextless" (streams: []Leaf_Stream) -> tape.Error #no_bounds_check {
 	for &ls in streams {
 		if ls.vals == nil { continue }
@@ -397,7 +324,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	if limit == 0 {
 		return 0
 	}
-	free_retired_slabs(r)
+	build.free_retired_slabs(&r.retired_slabs, r.alloc)
 	balloc := tape.record_block_batch(&r.block, allocator)
 
 	ncols_total := len(r.tree.nodes[r.tree.root].children)
@@ -443,19 +370,12 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		for rp in active_preds {
 			keep_cols[rp.col_idx] = true
 		}
-		all_kept := true
-		for k in keep_cols {
-			if !k { all_kept = false; break }
-		}
-		if all_kept {
+		if build.all_bools_true(keep_cols) {
 			all_cols = true
 		}
 	}
 
-	for r.rg_idx < r.rg_end && r.row_in_rg >= int(r.meta.row_groups[r.rg_idx].num_rows) {
-		r.rg_idx += 1
-		r.row_in_rg = 0
-	}
+	advance_empty_rgs(r)
 	if r.rg_idx < r.rg_end && r.loaded_rg == r.rg_idx && !build.keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		if !records_load_rg(r, r.rg_idx, false, keep_cols, all_cols) {
 			return 0
@@ -467,7 +387,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	max_depth := tape.read_depth(r.opts)
 	filled := 0
 
-	if demand != nil && r.tree.is_flat && !r.has_dup_cols && r.opts.budget.steps == 0 && can_fast_project_flat_row(demand, ncols_total, dups) {
+	if demand != nil && r.tree.is_flat && !r.has_dup_cols && r.opts.budget.steps == 0 && can_fast_project_flat_row(demand, ncols_total) {
 		if n_preds == 0 {
 			return records_scan_flat_fast(r, f, demand, out, docs, limit, ncols_total, keep_cols, all_cols, dups, max_nodes, balloc)
 		}
@@ -475,13 +395,10 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	}
 
 	for filled < limit && r.rg_idx < r.rg_end {
+		advance_empty_rgs(r)
+		if r.rg_idx >= r.rg_end { break }
 		rg := &r.meta.row_groups[r.rg_idx]
-		if r.row_in_rg >= int(rg.num_rows) {
-			r.rg_idx += 1
-			r.row_in_rg = 0
-			continue
-		}
-		if r.row_in_rg == 0 && n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds, .Invalid_Utf8 in r.opts.tolerate) {
+		if r.row_in_rg == 0 && n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds, .Invalid_Utf8 in r.opts.tolerate, r.meta.column_orders) {
 			r.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 			r.rg_idx += 1
 			continue
@@ -496,7 +413,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 			matched := true
 			if r.tree.is_flat {
 				for rp in active_preds {
-					if !tape.col_cell_matches_pred(r.cur_slab, r.cur_flat_cols[rp.col_idx][r.row_in_rg], rp.pred, number_value) {
+					if !tape.col_cell_matches_pred(r.cur_slab, r.cur_flat_cols[rp.col_idx][r.row_in_rg], rp.pred, tape.binary_number_value) {
 						matched = false
 						break
 					}
@@ -504,7 +421,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 			} else {
 				for rp in active_preds {
 					ls := &r.cur_streams[rp.leaf_idx]
-					if ls.cursor >= len(ls.vals) || !tape.col_cell_matches_pred(r.cur_slab, ls.vals[ls.cursor], rp.pred, number_value) {
+					if ls.cursor >= len(ls.vals) || !tape.col_cell_matches_pred(r.cur_slab, ls.vals[ls.cursor], rp.pred, tape.binary_number_value) {
 						matched = false
 						break
 					}
@@ -551,8 +468,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		} else {
 			docs[filled] = row_doc
 		}
-		lo := u64(max(rg.file_offset, 0))
-		out[filled] = {lo = lo, hi = lo + u64(max(rg.total_compressed_size, 0))}
+		out[filled] = rg_byte_span(rg)
 		filled += 1
 		r.row_in_rg += 1
 		r.index += 1

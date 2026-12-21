@@ -39,7 +39,6 @@ tape_array_count :: #force_inline proc "contextless" (ref: Node_Ref) -> int {
 	return tape.child_count(ref.doc, ref.node, ref.doc.nodes[ref.node])
 }
 
-@(private)
 Flat_Member :: struct {
 	key:       string,
 	owned_buf: []u8,
@@ -47,7 +46,6 @@ Flat_Member :: struct {
 	group:     [dynamic]Value,
 }
 
-@(private)
 free_members :: proc(list: []Flat_Member, scratch: runtime.Allocator) {
 	free_members_ex(list, true, scratch)
 }
@@ -91,6 +89,44 @@ insert_member :: proc(out: ^[dynamic]Flat_Member, seen: ^map[string]int, key: st
 		return false
 	}
 	return true
+}
+
+// Deduplicates `raw` according to `policy` (`.First`, `.Last`, or `.Group`).
+// Returns `use_raw = true` without allocating `out` when all keys are distinct.
+@(require_results)
+resolve_member_values :: proc(raw: []Member_Value, policy: tape.Duplicates, scratch: runtime.Allocator) -> (out: []Flat_Member, use_raw: bool, ok: bool) {
+	if len(raw) <= 1 { return nil, true, true }
+	eff := tape.Duplicates.Last if policy == .Default || policy == .All || policy == .Refuse else policy
+	seen, serr := make(map[string]int, len(raw), scratch)
+	if serr != nil { return nil, false, false }
+	defer delete(seen)
+	buf: [dynamic]Flat_Member
+	has_out := false
+	for m, i in raw {
+		if _, dup := seen[m.key]; dup {
+			if !has_out {
+				oerr: runtime.Allocator_Error
+				buf, oerr = make([dynamic]Flat_Member, 0, len(raw), scratch)
+				if oerr != nil { return nil, false, false }
+				has_out = true
+				for prev in raw[:i] {
+					if push_one(&buf, Flat_Member{key = prev.key, val = prev.value}) != nil {
+						free_members(buf[:], scratch)
+						return nil, false, false
+					}
+				}
+			}
+		} else if !has_out {
+			if ptr, merr := map_insert(&seen, m.key, i); merr != nil || ptr == nil { return nil, false, false }
+			continue
+		}
+		if !insert_member(&buf, &seen, m.key, nil, m.value, eff, scratch) {
+			free_members(buf[:], scratch)
+			return nil, false, false
+		}
+	}
+	if !has_out { return nil, true, true }
+	return buf[:], false, true
 }
 
 @(private, require_results)
@@ -406,82 +442,68 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 
 	push_container(v, k0, dups, scratch, &inline_buf, &sp, &overflow) or_return
 
+	step_hash_elem :: #force_inline proc(
+		top: ^Frame,
+		val: Value,
+		kh: u64,
+		$IS_OBJ: bool,
+		dups: tape.Duplicates,
+		buf: []u8,
+		scratch: runtime.Allocator,
+		inline_buf: ^[16]Frame,
+		sp: ^int,
+		overflow: ^[dynamic]Frame,
+	) -> (pushed: bool, err: runtime.Allocator_Error) {
+		k := value_kind(val)
+		if k != .Array && k != .Object {
+			h := hash_scalar(val, k, buf, scratch) or_return
+			when IS_OBJ {
+				top.acc += spell.hash_mix(kh, h)
+			} else {
+				top.acc = spell.hash_mix(top.acc, h)
+			}
+			return false, nil
+		}
+		when IS_OBJ { top.key_h = kh }
+		push_container(val, k, dups, scratch, inline_buf, sp, overflow) or_return
+		return true, nil
+	}
+
 	result, has_result := u64(0), false
 	buf: [128]u8 = ---
 	for sp > 0 || len(overflow) > 0 {
 		top := &overflow[len(overflow) - 1] if len(overflow) > 0 else &inline_buf[sp - 1]
+		pushed := false
 		switch top.kind {
 		case .Array_Slice:
 			if has_result { top.acc = spell.hash_mix(top.acc, result); has_result = false }
-			pushed := false
 			for top.idx < len(top.u.elems) {
 				elem := top.u.elems[top.idx]
 				top.idx += 1
-				ek := value_kind(elem)
-				if ek != .Array && ek != .Object {
-					h := hash_scalar(elem, ek, buf[:], scratch) or_return
-					top.acc = spell.hash_mix(top.acc, h)
-				} else {
-					push_container(elem, ek, dups, scratch, &inline_buf, &sp, &overflow) or_return
-					pushed = true
-					break
-				}
-			}
-			if !pushed {
-				result, has_result = top.acc, true
-				destroy_frame(top, scratch)
-				if len(overflow) > 0 { pop(&overflow) } else { sp -= 1 }
+				pushed = step_hash_elem(top, elem, 0, false, dups, buf[:], scratch, &inline_buf, &sp, &overflow) or_return
+				if pushed { break }
 			}
 		case .Array_Tape:
 			if has_result { top.acc = spell.hash_mix(top.acc, result); has_result = false }
 			r := tape.Reader{doc = top.doc}
-			pushed := false
 			for {
 				_, val_idx, cp := tape.next_child(r, &top.u.it)
 				if cp != .Found { break }
-				elem := Value(Node_Ref{top.doc, val_idx})
-				ek := value_kind(elem)
-				if ek != .Array && ek != .Object {
-					h := hash_scalar(elem, ek, buf[:], scratch) or_return
-					top.acc = spell.hash_mix(top.acc, h)
-				} else {
-					push_container(elem, ek, dups, scratch, &inline_buf, &sp, &overflow) or_return
-					pushed = true
-					break
-				}
-			}
-			if !pushed {
-				result, has_result = top.acc, true
-				destroy_frame(top, scratch)
-				if len(overflow) > 0 { pop(&overflow) } else { sp -= 1 }
+				pushed = step_hash_elem(top, Node_Ref{top.doc, val_idx}, 0, false, dups, buf[:], scratch, &inline_buf, &sp, &overflow) or_return
+				if pushed { break }
 			}
 		case .Object_Flat:
 			if has_result { top.acc += spell.hash_mix(top.key_h, result); has_result = false }
-			pushed := false
 			for top.idx < len(top.u.members) {
 				m := top.u.members[top.idx]
 				top.idx += 1
 				kh := hash_bytes(spell.DECIMAL_HASH_SEED, transmute([]u8)m.key)
-				vk := value_kind(m.val)
-				if vk != .Array && vk != .Object {
-					h := hash_scalar(m.val, vk, buf[:], scratch) or_return
-					top.acc += spell.hash_mix(kh, h)
-				} else {
-					top.key_h = kh
-					push_container(m.val, vk, dups, scratch, &inline_buf, &sp, &overflow) or_return
-					pushed = true
-					break
-				}
-			}
-			if !pushed {
-				result, has_result = top.acc, true
-				destroy_frame(top, scratch)
-				if len(overflow) > 0 { pop(&overflow) } else { sp -= 1 }
+				pushed = step_hash_elem(top, m.val, kh, true, dups, buf[:], scratch, &inline_buf, &sp, &overflow) or_return
+				if pushed { break }
 			}
 		case .Object_Tape:
 			if has_result { top.acc += spell.hash_mix(top.key_h, result); has_result = false }
 			r := tape.Reader{doc = top.doc}
-			pushed := false
 			for {
 				k_idx, val_idx, cp := tape.next_child(r, &top.u.it, top.policy)
 				if cp != .Found { break }
@@ -492,23 +514,14 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				}
 				kh := hash_bytes(spell.DECIMAL_HASH_SEED, transmute([]u8)key_s)
 				if key_buf != nil { delete(key_buf, scratch) }
-				val := Value(Node_Ref{top.doc, val_idx})
-				vk := value_kind(val)
-				if vk != .Array && vk != .Object {
-					h := hash_scalar(val, vk, buf[:], scratch) or_return
-					top.acc += spell.hash_mix(kh, h)
-				} else {
-					top.key_h = kh
-					push_container(val, vk, dups, scratch, &inline_buf, &sp, &overflow) or_return
-					pushed = true
-					break
-				}
+				pushed = step_hash_elem(top, Node_Ref{top.doc, val_idx}, kh, true, dups, buf[:], scratch, &inline_buf, &sp, &overflow) or_return
+				if pushed { break }
 			}
-			if !pushed {
-				result, has_result = top.acc, true
-				destroy_frame(top, scratch)
-				if len(overflow) > 0 { pop(&overflow) } else { sp -= 1 }
-			}
+		}
+		if !pushed {
+			result, has_result = top.acc, true
+			destroy_frame(top, scratch)
+			if len(overflow) > 0 { pop(&overflow) } else { sp -= 1 }
 		}
 	}
 	return result, nil

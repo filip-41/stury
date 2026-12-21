@@ -1003,7 +1003,7 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	case "query":
 		handle_query(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case "check":
-		handle_check(srv, &doc, w, id_raw, alloc)
+		handle_check(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case "fmt":
 		handle_fmt(srv, &doc, w, id_raw, alloc)
 	case "inspect":
@@ -1347,7 +1347,6 @@ serve_extract_id_prefix :: proc(a: []u8, b: []u8 = nil) -> (out: [256]u8, n: int
 	i := skip_ws(a, b, 0, total)
 	if i >= total || byte_at(a, b, i) != '{' { return }
 	i += 1
-	depth := 1
 	for i < total {
 		i = skip_ws(a, b, i, total)
 		if i >= total { return }
@@ -1355,11 +1354,10 @@ serve_extract_id_prefix :: proc(a: []u8, b: []u8 = nil) -> (out: [256]u8, n: int
 		if c == '}' { return }
 		if c == ',' { i += 1; continue }
 		if c != '"' { return }
-		// Scan object key string at depth == 1.
-		key_start := i
+		// Scan top-level object key string.
 		i += 1
 		is_id := false
-		if depth == 1 && i + 2 < total && byte_at(a, b, i) == 'i' && byte_at(a, b, i + 1) == 'd' && byte_at(a, b, i + 2) == '"' {
+		if i + 2 < total && byte_at(a, b, i) == 'i' && byte_at(a, b, i + 1) == 'd' && byte_at(a, b, i + 2) == '"' {
 			is_id = true
 			i += 3
 		} else {
@@ -1373,7 +1371,6 @@ serve_extract_id_prefix :: proc(a: []u8, b: []u8 = nil) -> (out: [256]u8, n: int
 				}
 			}
 		}
-		_ = key_start
 		i = skip_ws(a, b, i, total)
 		if i >= total || byte_at(a, b, i) != ':' { return }
 		i = skip_ws(a, b, i + 1, total)
@@ -1387,8 +1384,23 @@ serve_extract_id_prefix :: proc(a: []u8, b: []u8 = nil) -> (out: [256]u8, n: int
 				for i < total {
 					ch := byte_at(a, b, i)
 					i += 1
+					if ch < 0x20 { return }
 					if ch == '\\' {
-						if i < total { i += 1 }
+						if i >= total { return }
+						esc := byte_at(a, b, i)
+						i += 1
+						switch esc {
+						case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+						case 'u':
+							if i + 4 > total { return }
+							for j in 0 ..< 4 {
+								h := byte_at(a, b, i + j)
+								if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) { return }
+							}
+							i += 4
+						case:
+							return
+						}
 					} else if ch == '"' {
 						closed = true
 						break

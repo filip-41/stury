@@ -1,9 +1,57 @@
 package jq
 
 import "base:intrinsics"
+import "core:math"
+import "core:strconv"
 import "stury:lib/query"
 
 // Native fast path for prelude `hash_join/3`, `left_join/3`, `semi_join/3`, `anti_join/3`.
+
+@(private)
+Join_Kind :: enum u8 {
+	Inner,
+	Left,
+	Semi,
+	Anti,
+}
+
+// Canonical numeric join key matching `query.Hash_Index` (`-0.0` -> `"n:0"`, integral f64 in `i64` range -> exact `i64`).
+@(private)
+v_join_num_key :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
+	if query.is_nan_value(x) {
+		return query.NULL, .Ok
+	}
+	if iv, ok := query.as_i64(x); ok {
+		buf: [24]u8
+		buf[0], buf[1] = 'n', ':'
+		s := strconv.write_int(buf[2:], iv, 10)
+		return query.text_value(m.h, string(buf[:2 + len(s)]))
+	}
+	if x.kind != .Big && !((x.kind == .Node || x.kind == .Overlay) && query.is_integer(x)) {
+		if f := query.as_f64(x); math.is_inf(f, 0) {
+			return query.text_borrowed("n:inf" if f > 0 else "n:-inf"), .Ok
+		}
+	}
+	out := make([dynamic]u8, 0, 32, m.h.allocator)
+	defer delete(out)
+	append(&out, "n:")
+	if query.write_json(m.h, &out, x, {double = jq_double, too_deep = TOO_DEEP}) != .Ok {
+		return query.NULL, .Error
+	}
+	return query.text_value(m.h, string(out[:]))
+}
+
+// Builds `[left, right]` (or `[left, null]` when `!has_right` under a left outer join).
+@(private, require_results)
+join_pair :: #force_inline proc(h: ^query.Heap, left, right: query.Value, has_right: bool) -> (res: query.Value, status: query.Status) {
+	arr := query.make_array(h, 2) or_return
+	defer if status != .Ok {
+		query.release(h, arr)
+	}
+	query.append_owned(h, &arr, query.retain(left)) or_return
+	query.append_owned(h, &arr, query.retain(right) if has_right else query.NULL) or_return
+	return arr, .Ok
+}
 
 @(private)
 Join_Emit_Frame :: struct {
@@ -40,7 +88,7 @@ resume_join_emit :: #force_no_inline proc(m: ^Machine, r: ^Regs, f: ^Join_Emit_F
 	}
 	rrow := items[f.idx]
 	f.idx += 1
-	pair, pst := query.join_pair(m.h, f.left, rrow, true)
+	pair, pst := join_pair(m.h, f.left, rrow, true)
 	if pst != .Ok {
 		drop_join_emit(m, f)
 		pop_frame(m)
@@ -78,7 +126,6 @@ eval_jq_join_key :: proc(m: ^Machine, key_node: ^Node, key_env: ^Env, row: query
 		h:       ^query.Heap,
 		key:     query.Value,
 		has_key: bool,
-		err:     bool,
 	}
 	ctx := Key_Ctx{h = h, key = query.ABSENT}
 	on_key_cb :: proc(data: rawptr, v: query.Value, hp: ^query.Heap) -> bool {
@@ -110,7 +157,7 @@ eval_jq_join_key :: proc(m: ^Machine, key_node: ^Node, key_env: ^Env, row: query
 		query.release(h, ctx.key)
 		return query.ABSENT, false, .Halt
 	}
-	if dsig == .Fail || ctx.err {
+	if dsig == .Fail {
 		query.release(h, ctx.key)
 		return query.ABSENT, false, .Fail
 	}
@@ -162,7 +209,7 @@ jq_join_lookup :: proc(m: ^Machine, idx: ^query.Hash_Index, lk_node: ^Node, lk_e
 }
 
 @(private = "file")
-jq_join_append_matches :: proc(m: ^Machine, out: ^query.Value, kind: query.Join_Kind, lrow: query.Value, matches: []query.Value) -> Signal {
+jq_join_append_matches :: proc(m: ^Machine, out: ^query.Value, kind: Join_Kind, lrow: query.Value, matches: []query.Value) -> Signal {
 	h := m.h
 	if kind == .Semi || kind == .Anti {
 		if (len(matches) > 0) == (kind == .Semi) {
@@ -174,7 +221,7 @@ jq_join_append_matches :: proc(m: ^Machine, out: ^query.Value, kind: query.Join_
 	}
 	if len(matches) == 0 {
 		if kind == .Left {
-			pair, pst := query.join_pair(h, lrow, query.ABSENT, false)
+			pair, pst := join_pair(h, lrow, query.ABSENT, false)
 			if pst != .Ok || query.append_owned(h, out, pair) != .Ok {
 				return .Taint if h.tainted else .Fail
 			}
@@ -185,7 +232,7 @@ jq_join_append_matches :: proc(m: ^Machine, out: ^query.Value, kind: query.Join_
 		if (mi & 63) == 63 && !step_tick(m) {
 			return .Halt
 		}
-		pair, pst := query.join_pair(h, lrow, rrow, true)
+		pair, pst := join_pair(h, lrow, rrow, true)
 		if pst != .Ok || query.append_owned(h, out, pair) != .Ok {
 			return .Taint if h.tainted else .Fail
 		}
@@ -199,7 +246,7 @@ eval_join_fast :: #force_no_inline proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^No
 	if r.track || m.track_origin || len(n.args) != 3 || .Native not_in n.args[0].flags {
 		return false
 	}
-	kind: query.Join_Kind
+	kind: Join_Kind
 	switch fn.name {
 	case "hash_join": kind = .Inner
 	case "left_join": kind = .Left
@@ -312,7 +359,7 @@ eval_join_fast :: #force_no_inline proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^No
 			return true
 		}
 		matched := len(matches) == 1
-		pair, pst := query.join_pair(h, r.input, matches[0] if matched else query.ABSENT, matched)
+		pair, pst := join_pair(h, r.input, matches[0] if matched else query.ABSENT, matched)
 		if pst != .Ok {
 			finish(m, r, .Taint if h.tainted else .Fail)
 		} else {

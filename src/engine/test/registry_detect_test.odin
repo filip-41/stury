@@ -386,6 +386,11 @@ detect_content_all_formats_and_framings :: proc(t: ^testing.T) {
 		{"dotenv brace comment", transmute([]u8)string("ENV=production\n# payload {\"a\":1}\n"), .Dotenv, .Single, true},
 		{"dotenv brace string", transmute([]u8)string("URL=\"https://example.com/{id}\"\nENV=prod\n"), .Dotenv, .Single, true},
 		{"dotenv var interp", transmute([]u8)string("MSG=\"hi ${USER}\"\nENV=prod\n"), .Dotenv, .Single, true},
+		{"dotenv bool and int", transmute([]u8)string("DEBUG=true\nPORT=1\n"), .Dotenv, .Single, true},
+		{"dotenv commented bool", transmute([]u8)string("# env\nDEBUG=true\nPORT=8080\n"), .Dotenv, .Single, true},
+		{"toml spaced caps", transmute([]u8)string("DEBUG = true\nPORT = 1\n"), .Toml_1_1, .Single, true},
+		{"toml caps array", transmute([]u8)string("PORTS=[1,2]\n"), .Toml_1_1, .Single, true},
+		{"toml caps date", transmute([]u8)string("CREATED=2026-01-01\n"), .Toml_1_1, .Single, true},
 		{"hcl resource", transmute([]u8)string("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n}\n"), .Hcl, .Single, true},
 		{"hcl slash comment", transmute([]u8)string("// tfvars\nregion = \"us-east-1\"\n"), .Hcl, .Single, true},
 		{"hcl null", transmute([]u8)string("x = null\n"), .Hcl, .Single, true},
@@ -603,4 +608,7 @@ engine_jsonc_json5_concat_promote_capability :: proc(t: ^testing.T) {
 		testing.expect(t, .Concat_Promote in e.caps)
 		testing.expect(t, .Concat_Try_Single in e.caps)
 	}
+	// G259-F05: truncated JSON array/object must not fall through to DSV.
+	_, _, bad_j := engine.detect_format(transmute([]u8)string("[1, 2"))
+	testing.expect(t, !bad_j)
 }

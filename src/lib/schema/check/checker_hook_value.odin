@@ -38,12 +38,6 @@ start_capture_and_feed :: proc(h: ^Checker, s: hook.Regs, t: tape.Token, owner: 
 }
 
 @(private = "file")
-xml_drop_pending :: #force_inline proc(h: ^Checker) {
-	xml_clear_pending_attrs(h)
-	xml_pop_ns(h)
-}
-
-@(private = "file")
 doom_factored :: proc(h: ^Checker, fo: ^Factored_Open) {
 	fo.failed = fo.factor.all_parts
 	fail_doomed_factored(h, fo)

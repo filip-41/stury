@@ -1,13 +1,11 @@
 package stury
 
 import "base:intrinsics"
-import "base:runtime"
 import "core:bytes"
 import "core:sync"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lang/sql"
-import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -20,7 +18,6 @@ Route_Request :: struct {
 	runner:                    ^tape.Runner,
 	dups:                      tape.Duplicates,
 	where_mode:                bool,
-	comments_out:              bool,
 	facts:                     bool,
 	force_whole:               bool,
 	slurp:                     bool,
@@ -39,7 +36,6 @@ build_route_options :: proc "contextless" (req: Route_Request) -> engine.Route_O
 	return {
 		runner                    = runner,
 		where_mode                = req.where_mode,
-		comments_out              = req.comments_out,
 		facts                     = req.facts,
 		force_whole               = req.force_whole,
 		slurp                     = req.slurp,
@@ -48,7 +44,7 @@ build_route_options :: proc "contextless" (req: Route_Request) -> engine.Route_O
 		input_bytes               = req.input_bytes,
 		serial_eval_ctx           = req.serial_eval_ctx,
 		allow_rerun_whole         = true,
-		disable_projection_direct = req.disable_projection_direct || budget.steps > 0 || (budget.memory > 0 && budget.memory < MEM_PARALLEL_MIN),
+		disable_projection_direct = req.disable_projection_direct || budget_blocks_parallel(budget),
 		disable_fold              = req.disable_fold || budget.steps > 0,
 		avail_callbacks           = req.avail_callbacks,
 	}
@@ -80,17 +76,26 @@ jq_avail_from_flags :: proc "contextless" (
 	return avail
 }
 
+@(private)
+jq_plan_needs :: proc "contextless" (plan: ^jq.Plan) -> (has_each, has_tail, has_pred, fold_pred: bool) {
+	if plan == nil {
+		return
+	}
+	sp := &plan.hints.split
+	fold := &plan.hints.fold
+	need_fold_each := fold.kind == .First || fold.kind == .Last || fold.kind == .Index
+	has_each = ((sp.kind == .Stream || sp.kind == .Collect || (sp.kind == .Length && sp.has_each)) && (!sp.has_each || plan.each_body != nil)) || need_fold_each
+	has_tail = sp.kind == .Collect && (!sp.has_tail || plan.tail_body != nil)
+	fold_pred = fold.kind == .Count_If && !query.conditional_has_fast_pred(fold.pred)
+	has_pred = plan.pred_body != nil && plan_needs_pred_eval(&plan.contract)
+	return
+}
+
 jq_avail_callbacks :: proc "contextless" (plan: ^jq.Plan, compact_collect := false) -> engine.Avail_Callbacks {
 	if plan == nil {
 		return engine.AVAIL_EVAL_ONLY
 	}
-	sp := &plan.hints.split
-	fold := &plan.hints.fold
-	has_each := ((sp.kind == .Stream || sp.kind == .Collect || (sp.kind == .Length && sp.has_each)) && (!sp.has_each || plan.each_body != nil)) ||
-		fold.kind == .First || fold.kind == .Last || fold.kind == .Index
-	has_tail := sp.kind == .Collect && (!sp.has_tail || plan.tail_body != nil)
-	has_pred := plan.pred_body != nil && ((plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)) ||
-		(fold.kind == .Count_If && !query.conditional_has_fast_pred(fold.pred)))
+	has_each, has_tail, has_pred, _ := jq_plan_needs(plan)
 	return jq_avail_from_flags(&plan.contract, has_each, has_tail, has_pred, compact_collect)
 }
 
@@ -168,12 +173,17 @@ session_is_pipeline :: proc(s: ^Query_Session) -> bool {
 @(private = "file")
 MEM_PARALLEL_MIN :: u64(16 << 20)
 
+@(private = "file")
+budget_blocks_parallel :: #force_inline proc "contextless" (budget: tape.Budget) -> bool {
+	return budget.steps > 0 || (budget.memory > 0 && budget.memory < MEM_PARALLEL_MIN)
+}
+
 session_needs_serial_eval :: proc "contextless" (s: ^Query_Session, budget: tape.Budget) -> bool {
-	return s != nil && s.lang == .Sql && (budget.steps > 0 || (budget.memory > 0 && budget.memory < MEM_PARALLEL_MIN))
+	return s != nil && s.lang == .Sql && budget_blocks_parallel(budget)
 }
 
 session_needs_serial_pipeline :: proc "contextless" (s: ^Query_Session, budget: tape.Budget) -> bool {
-	return s != nil && s.lang == .Sql && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline && (budget.steps > 0 || (budget.memory > 0 && budget.memory < MEM_PARALLEL_MIN))
+	return session_needs_serial_eval(s, budget) && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline
 }
 
 Session_Exec_Options :: struct {
@@ -246,8 +256,7 @@ session_make_exec_opts :: proc(
 		has_each := s.sql_prog != nil && s.sql_prog.doc_plan.hints.split.kind == .Stream
 		fold_h := &plan.hints.fold if plan != nil else nil
 		has_fold_total := fold_h != nil && (fold_h.kind == .Count || fold_h.kind == .Count_If)
-		has_pred := plan != nil && ((plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)) ||
-			(fold_h != nil && fold_h.kind == .Count_If && !query.conditional_has_fast_pred(fold_h.pred)))
+		has_pred := plan_needs_pred_eval(plan)
 		is_par_grp := s.sql_prog != nil && sql.is_parallel_algebraic_group(s.sql_prog) && !opts.disable_workers
 		is_par_topk := s.sql_prog != nil && sql.is_parallel_topk(s.sql_prog) && !opts.disable_workers
 		is_par_lim := s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers
@@ -385,21 +394,19 @@ sql_parallel_limit_cap_for :: proc "contextless" (run: ^sql.Run) -> (cap_rows: i
 
 @(private = "file")
 Sql_Limit_Guard :: struct {
-	active:       bool,
-	already_done: bool,
-	prev_mode:    bool,
-	worker:       ^Query_Worker,
-	prev_cap:     i64,
-	lim_ctx:      Sql_Limit_Emit_Ctx,
+	active:    bool,
+	prev_mode: bool,
+	worker:    ^Query_Worker,
+	prev_cap:  i64,
+	lim_ctx:   Sql_Limit_Emit_Ctx,
 }
 
 @(private = "file")
-sql_limit_guard_begin :: proc(g: ^Sql_Limit_Guard, worker: ^Query_Worker, eff_opts: ^Session_Exec_Options) {
+sql_limit_guard_begin :: proc(g: ^Sql_Limit_Guard, worker: ^Query_Worker, eff_opts: ^Session_Exec_Options) -> bool {
 	cap_rows, already_done := sql_parallel_limit_cap_for(&worker.sql_run)
 	if already_done {
 		worker.sql_run.limit_reached = true
-		g.already_done = true
-		return
+		return false
 	}
 	g.active = true
 	g.worker = worker
@@ -410,6 +417,7 @@ sql_limit_guard_begin :: proc(g: ^Sql_Limit_Guard, worker: ^Query_Worker, eff_op
 	worker.sql_run.parallel_worker_emitted = 0
 	g.lim_ctx = {run = &worker.sql_run, inner = eff_opts.emit}
 	eff_opts.emit = {fn = sql_limit_emit_fn, data = &g.lim_ctx}
+	return true
 }
 
 @(private = "file")
@@ -454,27 +462,53 @@ exec_sq_raw_only :: proc(
 	return res
 }
 
-@(private)
-SQ_LINE_BLOCK :: 4096
+@(private = "file")
+session_check_cancelled :: proc(s: ^Query_Session) -> bool {
+	if s.cancel != nil && intrinsics.atomic_load_explicit(s.cancel, .Relaxed) != 0 {
+		sync.mutex_lock(&s.merge_lock)
+		s.merge.cancelled = true
+		sync.mutex_unlock(&s.merge_lock)
+		return true
+	}
+	return false
+}
 
 @(private = "file")
-sq_build_line_blocks :: proc(src: []u8, alloc: runtime.Allocator) -> []u64 {
-	if len(src) < SQ_LINE_BLOCK {
-		return nil
-	}
-	n_blocks := len(src) / SQ_LINE_BLOCK + 1
-	blocks, err := make([]u64, n_blocks, alloc)
-	if err != nil {
-		return nil
-	}
-	acc: u64
-	for b in 0 ..< n_blocks - 1 {
-		blocks[b] = acc
-		lo := b * SQ_LINE_BLOCK
-		acc += u64(kernel.count_byte(src[lo : lo + SQ_LINE_BLOCK], '\n'))
-	}
-	blocks[n_blocks - 1] = acc
-	return blocks
+sql_par_limit_eligible :: proc(s: ^Query_Session, opts: Session_Exec_Options, may_run_par: bool) -> bool {
+	return s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && may_run_par
+}
+
+@(private = "file")
+Sq_Origin_Scope :: struct {
+	s:         ^Query_Session,
+	prev_src:  []u8,
+	prev_fins: []engine.File_Input,
+	prev_fidx: int,
+	prev_has:  bool,
+}
+
+@(private = "file")
+sq_origin_begin :: proc(s: ^Query_Session, src: []u8, finputs: []engine.File_Input, file_idx: int, eopts: ^engine.Exec_Options) -> (sc: Sq_Origin_Scope) {
+	sc = {s = s, prev_src = s.sq_exec_src, prev_fins = s.sq_exec_finputs, prev_fidx = s.sq_exec_file_idx, prev_has = s.sq_has_origin}
+	// Prefix bytes must stay readable while workers resolve chunk-start line/column origins.
+	eopts.release_input = nil
+	eopts.release_input_ctx = nil
+	s.sq_exec_src = src
+	s.sq_exec_finputs = finputs
+	s.sq_exec_file_idx = file_idx
+	s.sq_has_origin = true
+	s.sq_exec_gen += 1
+	return sc
+}
+
+@(private = "file")
+sq_origin_end :: proc(sc: ^Sq_Origin_Scope) {
+	s := sc.s
+	if s == nil { return }
+	s.sq_exec_src = sc.prev_src
+	s.sq_exec_finputs = sc.prev_fins
+	s.sq_exec_file_idx = sc.prev_fidx
+	s.sq_has_origin = sc.prev_has
 }
 
 // Executes a planned query over `src`.
@@ -489,10 +523,7 @@ session_execute_bytes :: proc(
 	if s == nil || worker == nil || dec == nil {
 		return {err = .Unsupported}
 	}
-	if s.cancel != nil && intrinsics.atomic_load_explicit(s.cancel, .Relaxed) != 0 {
-		sync.mutex_lock(&s.merge_lock)
-		s.merge.cancelled = true
-		sync.mutex_unlock(&s.merge_lock)
+	if session_check_cancelled(s) {
 		return {err = .Stopped}
 	}
 	if s.lang == .Sq && s.sq_prog != nil && s.sq_prog.raw_only {
@@ -505,7 +536,7 @@ session_execute_bytes :: proc(
 		worker.sql_run.topk_verified_partial = nil
 		worker.sql_run.topk_verified_format = nil
 	}
-	is_par_lim := s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && dec.parallel && dec.kind == .Records_Parallel
+	is_par_lim := sql_par_limit_eligible(s, opts, dec.parallel && dec.kind == .Records_Parallel)
 	if is_par_lim && s.track_exit_status {
 		eff_dec.parallel = false
 		eff_dec.kind = .Records_Serial
@@ -517,11 +548,8 @@ session_execute_bytes :: proc(
 	}
 
 	lim_guard: Sql_Limit_Guard
-	if is_par_lim {
-		sql_limit_guard_begin(&lim_guard, worker, &eff_opts)
-		if lim_guard.already_done {
-			return {err = .Stopped}
-		}
+	if is_par_lim && !sql_limit_guard_begin(&lim_guard, worker, &eff_opts) {
+		return {err = .Stopped}
 	}
 	defer sql_limit_guard_end(&lim_guard)
 
@@ -529,32 +557,11 @@ session_execute_bytes :: proc(
 	sq_needs_origin := s.lang == .Sq && s.sq_prog != nil && s.sq_prog.prog != nil &&
 		(s.sq_prog.prog.uses_provenance || len(s.sq_prog.prog.pegs) > 0) &&
 		eff_dec.framing != .Single && len(src) > 0
+	sq_scope: Sq_Origin_Scope
 	if sq_needs_origin {
-		// Prefix bytes must stay readable while workers resolve chunk-start line/column origins.
-		eopts.release_input = nil
-		eopts.release_input_ctx = nil
+		sq_scope = sq_origin_begin(s, src, nil, opts.file_index, &eopts)
 	}
-	prev_sq_src, prev_sq_blocks, prev_sq_finputs, prev_sq_fidx, prev_sq_has_origin := s.sq_exec_src, s.sq_exec_line_blocks, s.sq_exec_finputs, s.sq_exec_file_idx, s.sq_has_origin
-	cur_blocks: []u64
-	if sq_needs_origin {
-		if eff_dec.parallel || s.sq_prog.prog.uses_provenance {
-			cur_blocks = sq_build_line_blocks(src, s.alloc)
-		}
-		s.sq_exec_src = src
-		s.sq_exec_line_blocks = cur_blocks
-		s.sq_exec_finputs = nil
-		s.sq_exec_file_idx = opts.file_index
-		s.sq_has_origin = true
-		s.sq_exec_gen += 1
-	}
-	defer {
-		s.sq_exec_src = prev_sq_src
-		s.sq_exec_line_blocks = prev_sq_blocks
-		s.sq_exec_finputs = prev_sq_finputs
-		s.sq_exec_file_idx = prev_sq_fidx
-		s.sq_has_origin = prev_sq_has_origin
-		if cur_blocks != nil { delete(cur_blocks, s.alloc) }
-	}
+	defer sq_origin_end(&sq_scope)
 	res = engine.execute(plan, &eff_dec, src, eopts)
 	if lim_guard.active {
 		res.emitted = lim_guard.lim_ctx.emitted_to_caller
@@ -590,10 +597,7 @@ session_execute_files :: proc(
 	if s == nil || worker == nil {
 		return {err = .Unsupported}
 	}
-	if s.cancel != nil && intrinsics.atomic_load_explicit(s.cancel, .Relaxed) != 0 {
-		sync.mutex_lock(&s.merge_lock)
-		s.merge.cancelled = true
-		sync.mutex_unlock(&s.merge_lock)
+	if session_check_cancelled(s) {
 		return {err = .Stopped}
 	}
 	if s.lang == .Sq && s.sq_prog != nil && s.sq_prog.raw_only {
@@ -601,8 +605,9 @@ session_execute_files :: proc(
 	}
 	eff_route := route_opts
 	eff_opts := opts
-	may_run_par := len(finputs) > 1 || (len(finputs) == 1 && finputs[0].framing != .Single)
-	is_par_lim := s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && may_run_par && (opts.runner != nil || route_opts.runner != nil || opts.read.runner != nil)
+	may_run_par := (len(finputs) > 1 || (len(finputs) == 1 && finputs[0].framing != .Single)) &&
+		(opts.runner != nil || route_opts.runner != nil || opts.read.runner != nil)
+	is_par_lim := sql_par_limit_eligible(s, opts, may_run_par)
 	if is_par_lim && s.track_exit_status {
 		eff_route.serial_eval_ctx = true
 		eff_opts.disable_workers = true
@@ -613,40 +618,32 @@ session_execute_files :: proc(
 	}
 
 	lim_guard: Sql_Limit_Guard
-	if is_par_lim {
-		sql_limit_guard_begin(&lim_guard, worker, &eff_opts)
-		if lim_guard.already_done {
-			return {err = .Stopped}
-		}
+	if is_par_lim && !sql_limit_guard_begin(&lim_guard, worker, &eff_opts) {
+		return {err = .Stopped}
 	}
 	defer sql_limit_guard_end(&lim_guard)
 
 	eopts := session_make_exec_opts(s, worker, plan, eff_opts)
 	sq_needs_origin := s.lang == .Sq && s.sq_prog != nil && s.sq_prog.prog != nil &&
 		(s.sq_prog.prog.uses_provenance || len(s.sq_prog.prog.pegs) > 0) && len(finputs) > 0
+	sq_scope: Sq_Origin_Scope
 	if sq_needs_origin {
-		eopts.release_input = nil
-		eopts.release_input_ctx = nil
+		sq_scope = sq_origin_begin(s, nil, finputs, -1, &eopts)
 	}
-	prev_sq_src, prev_sq_blocks, prev_sq_finputs, prev_sq_fidx, prev_sq_has_origin := s.sq_exec_src, s.sq_exec_line_blocks, s.sq_exec_finputs, s.sq_exec_file_idx, s.sq_has_origin
-	if sq_needs_origin {
-		s.sq_exec_src = nil
-		s.sq_exec_line_blocks = nil
-		s.sq_exec_finputs = finputs
-		s.sq_exec_file_idx = -1
-		s.sq_has_origin = true
-		s.sq_exec_gen += 1
-	}
-	defer {
-		s.sq_exec_src = prev_sq_src
-		s.sq_exec_line_blocks = prev_sq_blocks
-		s.sq_exec_finputs = prev_sq_finputs
-		s.sq_exec_file_idx = prev_sq_fidx
-		s.sq_has_origin = prev_sq_has_origin
-	}
+	defer sq_origin_end(&sq_scope)
 	res = engine.execute_files(plan, finputs, eff_route, eopts)
 	if lim_guard.active {
 		res.emitted = lim_guard.lim_ctx.emitted_to_caller
+	}
+	if res.err == .None || res.err == .Stopped {
+		sync.mutex_lock(&s.merge_lock)
+		if s.merge.has_err && s.merge.err_kind == .Failed && s.merge.err_query_kind == .Failed && s.merge.has_last_rec && !s.merge.last_was_err && order_key_lt(s.merge.err_key, s.merge.last_rec_key) {
+			session_clear_merge_err(s)
+		}
+		if res.emitted > 0 && s.merge.has_last_rec && s.merge.last_was_err && len(finputs) > 0 && s.merge.last_rec_key.file_idx < len(finputs) - 1 {
+			s.merge.last_was_err = false
+		}
+		sync.mutex_unlock(&s.merge_lock)
 	}
 	return res
 }

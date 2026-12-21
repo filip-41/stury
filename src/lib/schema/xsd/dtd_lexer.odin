@@ -40,21 +40,22 @@ Dtd_Attr_Kind :: enum u8 {
 
 @(private)
 Dtd_Attr_Info :: struct {
+	name:    string,
 	pattern: string,
 	id_role: rules.Xml_Id_Role,
 }
 
 @(private, rodata)
 DTD_ATTR_INFO := [Dtd_Attr_Kind]Dtd_Attr_Info{
-	.Cdata       = {},
-	.Id          = {pattern = PAT_NCNAME,      id_role = .Id},
-	.Idref       = {pattern = PAT_NCNAME,      id_role = .Idref},
-	.Idrefs      = {pattern = PAT_NCNAME_LIST, id_role = .Idrefs},
-	.Entity      = {pattern = PAT_NCNAME},
-	.Entities    = {pattern = PAT_NCNAME_LIST},
-	.Nmtoken     = {pattern = PAT_NMTOKEN},
-	.Nmtokens    = {pattern = PAT_NMTOKEN_LIST},
-	.Notation    = {},
+	.Cdata       = {name = "CDATA"},
+	.Id          = {name = "ID",       pattern = PAT_NCNAME,      id_role = .Id},
+	.Idref       = {name = "IDREF",    pattern = PAT_NCNAME,      id_role = .Idref},
+	.Idrefs      = {name = "IDREFS",   pattern = PAT_NCNAME_LIST, id_role = .Idrefs},
+	.Entity      = {name = "ENTITY",   pattern = PAT_NCNAME},
+	.Entities    = {name = "ENTITIES", pattern = PAT_NCNAME_LIST},
+	.Nmtoken     = {name = "NMTOKEN",  pattern = PAT_NMTOKEN},
+	.Nmtokens    = {name = "NMTOKENS", pattern = PAT_NMTOKEN_LIST},
+	.Notation    = {name = "NOTATION"},
 	.Enumeration = {},
 }
 
@@ -265,24 +266,16 @@ dp_scan_ref_name :: proc(p: ^Dtd_Parser, data: []u8, pos: int, off: u64, msg_unt
 	return string(data[pos:i]), i + 1, true
 }
 
-// Reads a `Name;` reference after `%` or `&` has already been consumed from the top frame.
-@(private = "file")
-dp_read_ref_name :: proc(p: ^Dtd_Parser, off: u64, msg_unterm, msg_invalid: string) -> (name: string, ok: bool) {
-	if len(p.frames) == 0 { dp_fail(p, .Syntax, msg_unterm, off); return "", false }
-	f := &p.frames[len(p.frames) - 1]
-	if f.pad_lead { dp_fail(p, .Syntax, msg_invalid, off); return "", false }
-	next_pos: int
-	name, next_pos, ok = dp_scan_ref_name(p, f.data, f.pos, off, msg_unterm, msg_invalid)
-	if ok { f.pos = next_pos }
-	return name, ok
-}
-
 @(private = "file")
 dp_expand_pe_in_stream :: proc(p: ^Dtd_Parser) {
 	off := dp_offset(p)
 	_, _ = dp_next_raw(p) // consume '%'
-	name, nok := dp_read_ref_name(p, off, "unterminated parameter entity reference", "invalid character in parameter entity reference")
+	if len(p.frames) == 0 { dp_fail(p, .Syntax, "unterminated parameter entity reference", off); return }
+	f := &p.frames[len(p.frames) - 1]
+	if f.pad_lead { dp_fail(p, .Syntax, "invalid character in parameter entity reference", off); return }
+	name, next_pos, nok := dp_scan_ref_name(p, f.data, f.pos, off, "unterminated parameter entity reference", "invalid character in parameter entity reference")
 	if !nok { return }
+	f.pos = next_pos
 	if p.active_pe[name] { dp_fail(p, .Cycle, "circular DTD parameter entity reference", off, name); return }
 	val, found := p.param_entities[name]
 	if !found { dp_fail(p, .Unresolved_Ref, "unresolved DTD parameter entity", off, name); return }
@@ -534,6 +527,13 @@ dp_parse_external_id :: proc(p: ^Dtd_Parser, off: u64, allow_public_single: bool
 	return had_ws, true
 }
 
+@(private)
+dp_set_insert :: proc(p: ^Dtd_Parser, set: ^map[string]struct{}, key: string) -> bool {
+	if set^ == nil { set^ = make(map[string]struct{}, 16, p.a) }
+	if _, merr := map_insert(set, key, struct{}{}); merr != nil { p.oom = true; return false }
+	return true
+}
+
 // Shared `|`-separated list parser (after opening `(` has been consumed); rejects duplicate entries per XML 1.0.
 @(private)
 dp_parse_pipe_list :: proc(p: ^Dtd_Parser, off: u64, names_only: bool, msg: string) -> []string {
@@ -547,17 +547,14 @@ dp_parse_pipe_list :: proc(p: ^Dtd_Parser, off: u64, names_only: bool, msg: stri
 		if !vok { dp_fail(p, .Syntax, msg, item_off); return nil }
 		if seen != nil {
 			if v in seen { dp_fail(p, .Syntax, "duplicate entry in DTD '|' list", item_off, v); return nil }
-			if _, merr := map_insert(&seen, v, struct{}{}); merr != nil { p.oom = true; return nil }
+			if !dp_set_insert(p, &seen, v) { return nil }
 		} else {
 			for prev in vals {
 				if prev == v { dp_fail(p, .Syntax, "duplicate entry in DTD '|' list", item_off, v); return nil }
 			}
 			if len(vals) >= 8 {
-				seen = make(map[string]struct{}, 16, p.a)
-				for prev in vals {
-					if _, merr := map_insert(&seen, prev, struct{}{}); merr != nil { p.oom = true; return nil }
-				}
-				if _, merr := map_insert(&seen, v, struct{}{}); merr != nil { p.oom = true; return nil }
+				for prev in vals { if !dp_set_insert(p, &seen, prev) { return nil } }
+				if !dp_set_insert(p, &seen, v) { return nil }
 			}
 		}
 		if _, err := append(&vals, v); err != nil { p.oom = true; return nil }

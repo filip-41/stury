@@ -13,22 +13,24 @@ Overlay_Group_Key :: struct {
 	key:    string,
 }
 
+@(private)
 Overlay_Block :: struct {
 	using block: Block,
 	ov:          ^edit.Overlay,
 	doc_block:   ^Doc_Block,
-	owned:       bool,
 	synthetic:   bool, // true when wrapping a constructed (non-document) value
-	group_cache: map[Overlay_Group_Key][]tape.Node_Index,
+	group_cache:  map[Overlay_Group_Key][]tape.Node_Index,
+	decoded_refs: map[tape.Node_Index]string,
 }
 
 @(private = "file", require_results)
-alloc_overlay_block :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned: bool) -> (ob: ^Overlay_Block, status: Status) {
+alloc_overlay_block :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block) -> (ob: ^Overlay_Block, status: Status) {
 	ob_raw := alloc_block(h, size_of(Overlay_Block)) or_return
 	db.rc += 1
 	ob = (^Overlay_Block)(ob_raw)
-	ob.ov, ob.doc_block, ob.owned, ob.synthetic = ov, db, owned, false
+	ob.ov, ob.doc_block, ob.synthetic = ov, db, false
 	ob.group_cache = {}
+	ob.decoded_refs = {}
 	return ob, .Ok
 }
 
@@ -47,7 +49,10 @@ overlay_group_nodes :: proc(h: ^Heap, ob: ^Overlay_Block, parent: tape.Node_Inde
 		note_presence(h, p)
 		return nil, .Ok
 	}
-	dyn := make([dynamic]tape.Node_Index, 0, 4, alloc)
+	dyn, dyn_err := make([dynamic]tape.Node_Index, 0, 4, alloc)
+	if dyn_err != nil {
+		return nil, fail_memory(h)
+	}
 	for {
 		_, node, q := tape.next_child(reader(ob.doc_block), &c, .Group)
 		if q != .Found {
@@ -58,6 +63,10 @@ overlay_group_nodes :: proc(h: ^Heap, ob: ^Overlay_Block, parent: tape.Node_Inde
 			delete(dyn)
 			return nil, fail_memory(h)
 		}
+	}
+	if len(dyn) == 0 {
+		delete(dyn)
+		return nil, .Ok
 	}
 	key_copy, kerr := strings.clone(key, alloc)
 	if kerr != nil {
@@ -73,18 +82,18 @@ overlay_group_nodes :: proc(h: ^Heap, ob: ^Overlay_Block, parent: tape.Node_Inde
 }
 
 @(private = "file", require_results)
-overlay_value :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned: bool) -> (res: Value, status: Status) {
+overlay_value :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block) -> (res: Value, status: Status) {
 	root_h, rerr := edit.ensure_root(ov)
 	if rerr != nil {
 		return NULL, overlay_fail_edit(h, rerr)
 	}
-	ob, s := alloc_overlay_block(h, ov, db, owned)
+	ob, s := alloc_overlay_block(h, ov, db)
 	if s != .Ok {
 		return NULL, s
 	}
 	res = Value{p = ob, n = root_h.idx, kind = .Overlay, held = true}
 	if es := ensure_overlay_decoded_scalar(h, ob, root_h); es != .Ok {
-		ob.owned = false
+		ob.ov = nil
 		release(h, res)
 		return NULL, es
 	}
@@ -92,12 +101,12 @@ overlay_value :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned: bool) 
 }
 
 @(private)
-base_needs_decode :: #force_inline proc "contextless" (doc: ^tape.Document, base: tape.Node_Index) -> (bt: tape.Node, needed: bool) {
+base_needs_decode :: #force_inline proc "contextless" (doc: ^tape.Document, base: tape.Node_Index) -> bool {
 	if base == tape.NO_NODE || int(base) >= len(doc.nodes) {
-		return {}, false
+		return false
 	}
-	bt = doc.nodes[base]
-	return bt, (bt.kind == .String || bt.kind == .Plain || bt.kind == .Bytes) && bt.spelling & tape.SPELLING_DECODE != 0
+	bt := doc.nodes[base]
+	return (bt.kind == .String || bt.kind == .Plain || bt.kind == .Bytes) && bt.spelling & tape.SPELLING_DECODE != 0
 }
 
 @(private)
@@ -105,19 +114,56 @@ ensure_overlay_decoded_scalar :: proc(h: ^Heap, ob: ^Overlay_Block, eh: edit.Han
 	if ob == nil || ob.ov == nil || ob.ov.base == nil || eh == edit.NO_HANDLE {
 		return .Ok
 	}
-	n, ok := edit.get_node(ob.ov, eh)
-	if !ok || n.state != .Ancestor || n.val.kind != .None {
+	ov := ob.ov
+	n, ok := edit.get_node(ov, eh)
+	if !ok {
 		return .Ok
 	}
-	if _, needed := base_needs_decode(ob.ov.base, n.base); needed {
-		alloc := heap_allocator(h)
-		tk, derr := edit.decode_node_text_tmp(ob.ov.base, n.base, alloc)
-		if derr != nil {
-			return overlay_fail_edit(h, derr)
+	alloc := heap_allocator(h)
+	if n.state == .Ancestor && n.val.kind == .None {
+		if base_needs_decode(ov.base, n.base) {
+			tk, derr := edit.decode_node_text_tmp(ov.base, n.base, alloc)
+			if derr != nil {
+				return overlay_fail_edit(h, derr)
+			}
+			defer edit.free_tmp_text(tk, alloc)
+			if cerr := edit.cache_ancestor_text(ov, eh, tk.text); cerr != nil {
+				return overlay_fail_edit(h, cerr)
+			}
 		}
-		defer edit.free_tmp_text(tk, alloc)
-		if cerr := edit.cache_ancestor_text(ob.ov, eh, tk.text); cerr != nil {
-			return overlay_fail_edit(h, cerr)
+	} else if n.state == .Replaced && n.val.kind == .Base_Ref && n.val.base_ref != tape.NO_NODE && len(n.facts) > 0 && base_needs_decode(ov.base, n.val.base_ref) {
+		ref_node := n.val.base_ref
+		if n.base == ref_node {
+			tk, derr := edit.decode_node_text_tmp(ov.base, ref_node, alloc)
+			if derr != nil {
+				return overlay_fail_edit(h, derr)
+			}
+			defer edit.free_tmp_text(tk, alloc)
+			n.state = .Ancestor
+			n.val = {}
+			n.base_ref = tape.NO_NODE
+			if cerr := edit.cache_ancestor_text(ov, eh, tk.text); cerr != nil {
+				return overlay_fail_edit(h, cerr)
+			}
+		} else if _, cached := ob.decoded_refs[ref_node]; !cached {
+			// Preserve `n.val == .Base_Ref` so format composers keep verbatim spelling (e.g. XML CDATA).
+			ref_alloc := ov.allocator
+			tk, derr := edit.decode_node_text_tmp(ov.base, ref_node, ref_alloc)
+			if derr != nil {
+				return overlay_fail_edit(h, derr)
+			}
+			defer edit.free_tmp_text(tk, ref_alloc)
+			if ob.decoded_refs.allocator.procedure == nil {
+				ob.decoded_refs.allocator = ref_alloc
+			}
+			cloned, cerr := strings.clone(tk.text, ref_alloc)
+			if cerr != nil {
+				return fail_memory(h)
+			}
+			if _, merr := map_insert(&ob.decoded_refs, ref_node, cloned); merr != nil {
+				delete(cloned, ref_alloc)
+				return fail_memory(h)
+			}
 		}
 	}
 	return .Ok
@@ -144,7 +190,7 @@ overlay_clone_value :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value,
 		return NULL, fail_memory(h)
 	}
 	ov_ptr^ = cloned_ov
-	new_ob, s := alloc_overlay_block(h, ov_ptr, ob.doc_block, owned = true)
+	new_ob, s := alloc_overlay_block(h, ov_ptr, ob.doc_block)
 	if s != .Ok {
 		edit.destroy(ov_ptr)
 		free(ov_ptr, alloc)
@@ -160,6 +206,21 @@ ensure_unique_overlay :: proc(h: ^Heap, v: Value, extra_refs := 0) -> (Value, St
 		return v, .Ok
 	}
 	return overlay_clone_value(h, v)
+}
+
+@(private = "file", require_results)
+finalize_overlay_doc :: proc(h: ^Heap, db: ^Doc_Block, ov_ptr: ^edit.Overlay, doc_owned: bool) -> (val: Value, status: Status) {
+	v, vs := overlay_value(h, ov_ptr, db)
+	if vs != .Ok {
+		edit.destroy(ov_ptr)
+		free(ov_ptr, heap_allocator(h))
+		free_one(h, .Node, db)
+		return NULL, vs
+	}
+	// The block `alloc_block` made holds the one reference its overlay block took over.
+	db.rc -= 1
+	db.owned = doc_owned
+	return v, .Ok
 }
 
 @(require_results)
@@ -178,17 +239,8 @@ overlay_from_doc :: proc(h: ^Heap, doc: tape.Document, doc_owned: bool) -> (val:
 		free_one(h, .Node, db)
 		return NULL, nil, overlay_fail_edit(h, ierr)
 	}
-	v, vs := overlay_value(h, ov_ptr, db, owned = true)
-	if vs != .Ok {
-		edit.destroy(ov_ptr)
-		free(ov_ptr, alloc)
-		free_one(h, .Node, db)
-		return NULL, nil, vs
-	}
-	// The block `alloc_block` made holds the one reference its overlay block took over.
-	db.rc -= 1
-	db.owned = doc_owned
-	return v, ov_ptr, .Ok
+	val, status = finalize_overlay_doc(h, db, ov_ptr, doc_owned)
+	return val, (ov_ptr if status == .Ok else nil), status
 }
 
 // Clones an existing `edit.Overlay` into a heap-owned `.Overlay` value backed by a borrowed `Doc_Block`
@@ -216,15 +268,8 @@ overlay_from_existing :: proc(h: ^Heap, ov: ^edit.Overlay) -> (val: Value, base_
 		return NULL, nil, fail_memory(h)
 	}
 	ov_ptr^ = cloned
-	v, vs := overlay_value(h, ov_ptr, db, owned = true)
-	if vs != .Ok {
-		edit.destroy(ov_ptr)
-		free(ov_ptr, alloc)
-		free_one(h, .Node, db)
-		return NULL, nil, vs
-	}
-	db.rc -= 1
-	return v, &db.doc, .Ok
+	val, status = finalize_overlay_doc(h, db, ov_ptr, false)
+	return val, (&db.doc if status == .Ok else nil), status
 }
 
 // Wraps a document-origin value `v` (taking ownership) in a fresh Overlay over `d.doc` pointing at `at`.
@@ -246,7 +291,7 @@ overlay_from_doc_origin :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: ta
 		free(ov_ptr, alloc)
 		return NULL, overlay_fail_edit(h, herr)
 	}
-	ob, s := alloc_overlay_block(h, ov_ptr, d, owned = true)
+	ob, s := alloc_overlay_block(h, ov_ptr, d)
 	if s != .Ok {
 		edit.destroy(ov_ptr)
 		free(ov_ptr, alloc)
@@ -259,6 +304,9 @@ overlay_from_doc_origin :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: ta
 	}
 	return res, .Ok
 }
+
+@(private = "file", rodata)
+SYNTH_NULL_BYTES := [4]u8{'n', 'u', 'l', 'l'}
 
 // Wraps a non-overlay value (taking ownership) in a fresh Overlay so fact writes work on both
 // document-origin values (preserving base document provenance and facts) and constructed values.
@@ -276,18 +324,11 @@ overlay_wrap_value :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		release(h, v)
 		return NULL, fail_memory(h)
 	}
-	src, serr := make([]u8, 4, alloc)
-	if serr != nil {
-		delete(nodes, alloc)
-		release(h, v)
-		return NULL, fail_memory(h)
-	}
-	copy(src, "null")
 	nodes[0] = tape.Node{kind = .Null, role = .Value, lo = 0, n = 4}
 	doc := tape.Document {
-		src        = src,
+		src        = SYNTH_NULL_BYTES[:],
 		nodes      = nodes,
-		flags      = {.Owns_Src},
+		flags      = {},
 		root_close = 4,
 		allocator  = alloc,
 	}
@@ -345,6 +386,17 @@ date_tagged_value :: proc(h: ^Heap, s: string, dk: tape.Date_Kind) -> (res: Valu
 	return fact_write(h, ov_v, .Tag, "", false, text_borrowed(tape.DATE_NAMES[dk]))
 }
 
+@(private)
+status_to_edit_err :: proc(h: ^Heap) -> edit.Error {
+	if h.err.kind == .Memory {
+		return runtime.Allocator_Error.Out_Of_Memory
+	}
+	if h.err.kind == .Budget {
+		return tape.Exceeded{}
+	}
+	return edit.refuse(.Invalid_Result, text_of(h.err.a))
+}
+
 @(cold)
 overlay_fail_edit :: proc(h: ^Heap, err: edit.Error) -> Status {
 	switch e in err {
@@ -371,12 +423,6 @@ resolve_overlay :: #force_inline proc "contextless" (v: Value) -> (ob: ^Overlay_
 	return ob, (n.handle if ok else edit.NO_HANDLE), n, ok
 }
 
-// Returns the backing `edit.Overlay` if `v` is a valid overlay value.
-value_overlay :: proc "contextless" (v: Value) -> (ov: ^edit.Overlay, ok: bool) {
-	ob, _, _, valid := resolve_overlay(v)
-	return (ob.ov if valid else nil), valid
-}
-
 // Returns a retained `.Node` view over the base document root of overlay value `v`.
 overlay_base_root :: proc "contextless" (v: Value) -> (res: Value, ok: bool) {
 	ob, _, _, valid := resolve_overlay(v)
@@ -391,18 +437,18 @@ overlay_handle :: proc "contextless" (v: Value) -> (ov: ^edit.Overlay, h: edit.H
 	return (ob.ov if valid else nil), eh, valid
 }
 
-overlay_css_origin :: proc(h: ^Heap, v: Value) -> (mat: Value, d: ^Doc_Block, at: tape.Node_Index, need_release: bool, status: Status) {
+overlay_doc_origin :: proc(h: ^Heap, v: Value) -> (mat: Value, d: ^Doc_Block, at: tape.Node_Index, status: Status) {
 	ob, eh, n, valid := resolve_overlay(v)
 	if !valid || ob.doc_block == nil {
-		return ABSENT, nil, tape.NO_NODE, false, .Ok
+		return ABSENT, nil, tape.NO_NODE, .Ok
 	}
 	if !ob.ov.dirty {
 		bn := edit.node_base_container(n)
-		return ABSENT, (ob.doc_block if bn != tape.NO_NODE else nil), bn, false, .Ok
+		return ABSENT, (ob.doc_block if bn != tape.NO_NODE else nil), bn, .Ok
 	}
 	root_h, rerr := edit.ensure_root(ob.ov)
 	if rerr != nil {
-		return ABSENT, nil, tape.NO_NODE, false, overlay_fail_edit(h, rerr)
+		return ABSENT, nil, tape.NO_NODE, overlay_fail_edit(h, rerr)
 	}
 	mat_node := tape.NO_NODE
 	mat_doc, merr := edit.materialize_subtree(ob.ov, root_h, tape.ROOT, {
@@ -410,32 +456,31 @@ overlay_css_origin :: proc(h: ^Heap, v: Value) -> (mat: Value, d: ^Doc_Block, at
 		target_format = ob.doc_block.doc.format, track_handle = eh, tracked_node = &mat_node,
 	}, heap_allocator(h))
 	if merr != nil {
-		return ABSENT, nil, tape.NO_NODE, false, overlay_fail_edit(h, merr)
+		return ABSENT, nil, tape.NO_NODE, overlay_fail_edit(h, merr)
 	}
 	dv, ds := document_value(h, mat_doc, owned = true)
 	if ds != .Ok {
 		tape.destroy_document(&mat_doc)
-		return ABSENT, nil, tape.NO_NODE, false, ds
+		return ABSENT, nil, tape.NO_NODE, ds
 	}
 	if dv.kind != .Node {
 		release(h, dv)
-		return ABSENT, nil, tape.NO_NODE, false, .Ok
+		return ABSENT, nil, tape.NO_NODE, .Ok
 	}
 	if mat_node == tape.NO_NODE && eh == root_h {
 		mat_node = tape.ROOT
 	}
-	return dv, (^Doc_Block)(dv.p), mat_node, true, .Ok
+	return dv, (^Doc_Block)(dv.p), mat_node, .Ok
 }
 
 @(private = "file")
-overlay_is_unique :: #force_inline proc "contextless" (v: Value, depth := 0) -> bool {
+overlay_is_unique :: #force_inline proc "contextless" (v: Value, depth: int) -> bool {
 	return v.kind == .Overlay && v.held && v.p != nil && (^Overlay_Block)(v.p).rc <= u32(1 + depth)
 }
 
 @(private)
 overlay_child_ref :: #force_inline proc "contextless" (ob: ^Overlay_Block, eh: edit.Handle) -> Value {
-	ob.rc += 1
-	return Value{p = ob, n = eh.idx, kind = .Overlay, held = true}
+	return retain(Value{p = ob, n = eh.idx, kind = .Overlay, held = true})
 }
 
 @(private)

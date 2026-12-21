@@ -56,27 +56,9 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 // parent containers `opens`, through `walk_tail`.
 @(private = "file")
 walk_json_suffix :: proc "contextless" (src: []u8, from: int, opens: []tape.Kind, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (u64, tape.Error, bool) {
-	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	stack: [WALK_LEVELS]u32 = ---
-	w: Walk(S, H, false, C) = ---
-	walk_init(&w, src, raw_data(stack[:]), h, regs, allocator, ctx, tape.read_depth(opts), opts.tolerate, 0)
-	w.gaps.misses = u64(from) / GAP_MISS_BYTES
-	w.depth = min(w.limit, u64(hook.levels_held(h))) when .Levels in C else min(w.limit, WALK_LEVELS)
-	end := raw_data(src)[len(src):]
-	r: hook.Walk_Result
-	if len(opens) == 0 {
-		r = walk_tail(&w, hook.walk_result(u64(from), 0), end, on)
-	} else {
-		d := init_open_stack(stack[:], opens)
-		w.gap_lo = GAP_UNLEARNABLE
-		r = enter_place(PLACE_AFTER, raw_data(src)[from:], end, d, &w, regs.a, regs.b, regs.c, on)
-		r = walk_tail(&w, r, end, on)
-	}
-	if w.owned {
-		hook.levels_free(&w)
-	}
+	r, tolerated := walk_from_opens(src, from, opens, S, opts.tolerate, tape.read_depth(opts), h, regs, allocator, ctx, true, on)
 	at, err, _ := hook.walk_error(r, &RULES)
-	return at, err, w.tolerated
+	return at, err, tolerated
 }
 
 // Splits the JSON array whose `[` was at `open - 1` into `n_parts` element-aligned chunks and locates its matching `]`
@@ -116,7 +98,7 @@ split_json_list :: proc(src: []u8, open: int, $S: Spec, opts: Options, parts: []
 		}
 		state = r.end
 	}
-	if last_chunk < 0 {
+	if last_chunk < 1 {
 		return 0, 0, false
 	}
 	Seam_Job :: struct {

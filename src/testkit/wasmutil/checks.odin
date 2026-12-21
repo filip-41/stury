@@ -12,10 +12,9 @@ Validate_Case :: struct($Spec: typeid) {
 	spec: Spec,
 	ok:   bool,
 	opts: tape.Options,
-	code: i32,
 }
 
-// Runs a table of `validate` cases, returning the first failing case's `code` (or `base_code + i32(i)`), or 0.
+// Runs a table of `validate` cases, returning `base_code + i32(i)` for the first failure, or 0.
 check_validate :: proc(
 	validate_fn: proc([]u8, $Spec, tape.Options, runtime.Allocator) -> tape.Error,
 	cases: []Validate_Case(Spec),
@@ -23,7 +22,7 @@ check_validate :: proc(
 ) -> i32 {
 	for c, i in cases {
 		if (validate_fn(c.src, c.spec, c.opts, context.allocator) == nil) != c.ok {
-			return c.code if c.code != 0 else base_code + i32(i)
+			return base_code + i32(i)
 		}
 	}
 	return 0
@@ -57,14 +56,14 @@ check_scan :: proc(
 	scan_fn: proc([]u8, ^tape.Demand, $Spec, tape.Read_Options, tape.Options, runtime.Allocator) -> (tape.Document, tape.Error),
 	src: []u8, spec: Spec, steps: []tape.Step, base_code: i32,
 	hit := 0, want_int: Maybe(u64) = nil, want_text: Maybe(string) = nil,
-	opts := tape.Options{}, read := tape.Read_Options{},
+	opts := tape.Options{},
 ) -> i32 {
 	dem, derr := demand_for(..steps)
 	if derr != nil {
 		return base_code
 	}
 	defer tape.destroy(&dem)
-	doc, err := scan_fn(src, &dem, spec, read, opts, context.allocator)
+	doc, err := scan_fn(src, &dem, spec, {}, opts, context.allocator)
 	if err != nil {
 		return base_code + 1
 	}
@@ -133,17 +132,9 @@ check_write :: proc(
 	if werr != nil || (no_drop && dropped != {}) {
 		return base_code + 1
 	}
-	if want_eq != nil {
-		if !bytes_eq(out, want_eq) {
-			return base_code + 1
-		}
-	} else if needles == nil && validate_fn == nil && !bytes_eq(out, src) {
+	eq_want := want_eq if want_eq != nil else (src if needles == nil && validate_fn == nil else nil)
+	if !matches_bytes(out, eq_want, needles) {
 		return base_code + 1
-	}
-	for needle in needles {
-		if !bytes_contains_str(out, needle) {
-			return base_code + 1
-		}
 	}
 	if validate_fn != nil && validate_fn(out, out_spec, val_opts, context.allocator) != nil {
 		return base_code + 1
@@ -179,12 +170,30 @@ apply_edit_ops :: proc(ov: ^edit.Overlay, doc: ^tape.Document, ops: []Edit_Op, b
 }
 
 @(private = "file")
-verify_edit_bytes :: proc(res_bytes: []u8, exp: Edit_Expect) -> bool {
-	if exp.want_bytes != nil && !bytes_eq(res_bytes, exp.want_bytes) {
+prepare_edit :: proc(
+	doc: ^tape.Document, ov: ^edit.Overlay,
+	build_fn: proc([]u8, $Spec, tape.Options, runtime.Allocator) -> (tape.Document, tape.Error),
+	src: []u8, in_spec: Spec, ops: []Edit_Op, base_code: i32, in_opts: tape.Options,
+) -> i32 {
+	err: tape.Error
+	doc^, err = build_fn(src, in_spec, in_opts, context.allocator)
+	if err != nil {
+		return base_code
+	}
+	if rc := apply_edit_ops(ov, doc, ops, base_code); rc != 0 {
+		tape.destroy(doc)
+		return rc
+	}
+	return 0
+}
+
+@(private = "file")
+matches_bytes :: proc "contextless" (got, want: []u8, needles: []string) -> bool {
+	if want != nil && !bytes_eq(got, want) {
 		return false
 	}
-	for needle in exp.want_contains {
-		if !bytes_contains_str(res_bytes, needle) {
+	for needle in needles {
+		if !bytes_contains_str(got, needle) {
 			return false
 		}
 	}
@@ -193,16 +202,20 @@ verify_edit_bytes :: proc(res_bytes: []u8, exp: Edit_Expect) -> bool {
 
 @(private = "file")
 verify_edit_splice :: proc(spliced: ^tape.Document, res_bytes: []u8, exp: Edit_Expect, base_code: i32) -> i32 {
-	if !verify_edit_bytes(res_bytes, exp) {
+	if !matches_bytes(res_bytes, exp.want_bytes, exp.want_contains) {
 		return base_code
 	}
-	if exp.check_path != nil {
-		if v, ok := exp.want_int.?; ok && !path_int_eq(spliced, v, ..exp.check_path) {
+	if exp.check_path == nil {
+		if exp.want_int != nil || exp.want_text != nil {
 			return base_code + 1
 		}
-		if s, ok := exp.want_text.?; ok && !path_text_eq(spliced, s, ..exp.check_path) {
-			return base_code + 1
-		}
+		return 0
+	}
+	if v, ok := exp.want_int.?; ok && !path_int_eq(spliced, v, ..exp.check_path) {
+		return base_code + 1
+	}
+	if s, ok := exp.want_text.?; ok && !path_text_eq(spliced, s, ..exp.check_path) {
+		return base_code + 1
 	}
 	return 0
 }
@@ -215,15 +228,12 @@ check_edit_splice :: proc(
 	src: []u8, in_spec: Spec, out_spec: Maybe(Spec), ops: []Edit_Op, exp: Edit_Expect, base_code: i32,
 	in_opts := tape.Options{}, eopts := edit.Options{},
 ) -> i32 {
-	doc, err := build_fn(src, in_spec, in_opts, context.allocator)
-	if err != nil {
-		return base_code
-	}
-	defer tape.destroy(&doc)
+	doc: tape.Document
 	ov: edit.Overlay
-	if rc := apply_edit_ops(&ov, &doc, ops, base_code); rc != 0 {
+	if rc := prepare_edit(&doc, &ov, build_fn, src, in_spec, ops, base_code, in_opts); rc != 0 {
 		return rc
 	}
+	defer tape.destroy(&doc)
 	defer edit.destroy(&ov)
 	n := i32(len(ops))
 	spliced, res, derr := commit_doc_fn(&ov, out_spec, eopts, context.allocator)
@@ -244,15 +254,12 @@ check_edit_commit :: proc(
 	in_opts := tape.Options{}, eopts := edit.Options{},
 	validate_fn: proc([]u8, Spec, tape.Options, runtime.Allocator) -> tape.Error = nil,
 ) -> i32 {
-	doc, err := build_fn(src, in_spec, in_opts, context.allocator)
-	if err != nil {
-		return base_code
-	}
-	defer tape.destroy(&doc)
+	doc: tape.Document
 	ov: edit.Overlay
-	if rc := apply_edit_ops(&ov, &doc, ops, base_code); rc != 0 {
+	if rc := prepare_edit(&doc, &ov, build_fn, src, in_spec, ops, base_code, in_opts); rc != 0 {
 		return rc
 	}
+	defer tape.destroy(&doc)
 	defer edit.destroy(&ov)
 	n := i32(len(ops))
 	res, cerr := commit_fn(&ov, out_spec, eopts, context.allocator)
@@ -260,7 +267,7 @@ check_edit_commit :: proc(
 		return base_code + 2 + n
 	}
 	defer edit.destroy_commit_result(&res)
-	if !verify_edit_bytes(res.bytes, exp) {
+	if exp.want_int != nil || exp.want_text != nil || !matches_bytes(res.bytes, exp.want_bytes, exp.want_contains) {
 		return base_code + 3 + n
 	}
 	if validate_fn != nil && validate_fn(res.bytes, out_spec, {}, context.allocator) != nil {
@@ -274,9 +281,9 @@ check_records_count :: proc(
 	open_fn: proc([]u8, tape.Framing, $Spec, tape.Options, []tape.Step) -> $Rec,
 	validate_fn: proc(^Rec, []tape.Record, runtime.Allocator) -> int,
 	src: []u8, framing: tape.Framing, spec: Spec, want_count: u64, code: i32,
-	path: []tape.Step = nil, opts := tape.Options{},
+	path: []tape.Step = nil,
 ) -> i32 {
-	r := open_fn(src, framing, spec, opts, path)
+	r := open_fn(src, framing, spec, {}, path)
 	defer tape.destroy(&r)
 	recs: [8]tape.Record
 	n := validate_fn(&r, recs[:], context.allocator)

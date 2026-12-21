@@ -31,10 +31,15 @@ Format_Ext :: union {
 // Per-document state of an HTML5 document: element closing offsets, multi-piece text spans (merged across comments or
 // foster-parented runs), and whether scalar type inference was enabled.
 Html_Ext :: struct {
-	ends:   []Html_End, // sorted by node
-	texts:  []Html_Text, // sorted by lo
-	pieces: []Html_Span,
-	infer:  bool,
+	ends:      []Html_End, // sorted by node
+	texts:     []Html_Text, // sorted by lo
+	pieces:    []Html_Span,
+	infer:     bool,
+	scripting: bool,
+}
+
+when size_of(rawptr) == 8 {
+	#assert(size_of(Html_Ext) == 56)
 }
 
 // An HTML element container's closing offset in the document's source: `node` is its `.Object` node index, and `end`
@@ -240,6 +245,17 @@ ext_list :: proc "contextless" (size: ^int, base: [^]u8, list: []$T) -> []T {
 	placed := ([^]T)(base[at:])[:len(list)]
 	copy(placed, list)
 	return placed
+}
+
+// Returns the contiguous allocation size in bytes of `ext` (matching `ext_make`), or 0 when `ext == nil` or on overflow.
+@(require_results)
+ext_bytes :: proc "contextless" (ext: ^Doc_Ext) -> u64 {
+	if ext == nil {
+		return 0
+	}
+	sized := ext^
+	size := ext_lists(nil, &sized)
+	return u64(size) if size > 0 else 0
 }
 
 // Clones `src` and all owned lists into `allocator`, normalizing `.Heap` sheet archives to `.Inline`

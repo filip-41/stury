@@ -115,27 +115,26 @@ Desc_Builder :: struct {
 db_init :: proc(
 	b: ^Desc_Builder,
 	d: ^rules.Description,
-	out_alloc, err_alloc, scratch: runtime.Allocator,
+	sess: ^Compile_Session,
 	budget: tape.Budget,
-	mem_budget: ^hook.Memory_Budget,
 	intern_cap := 32,
 ) {
 	cap_n := clamp(intern_cap, 32, 2048)
-	if mem_budget != nil && mem_budget.limit > 0 {
-		cap_n = min(cap_n, int(mem_budget.limit / 128))
+	if sess.budget_at != nil && sess.budget_at.limit > 0 {
+		cap_n = min(cap_n, int(sess.budget_at.limit / 128))
 	}
 	b^ = {
 		d                  = d,
-		allocator          = out_alloc,
-		err_alloc          = err_alloc,
-		scratch            = scratch,
+		allocator          = sess.out_alloc,
+		err_alloc          = sess.backing,
+		scratch            = sess.scratch,
 		budget             = budget,
-		mem_budget         = mem_budget,
+		mem_budget         = sess.budget_at,
 		max_depth          = budget_max_depth(budget),
 		text_node          = rules.NONE,
 		closed_empty_attrs = -1,
 	}
-	intern, merr := make(map[string]string, cap_n, scratch)
+	intern, merr := make(map[string]string, cap_n, sess.scratch)
 	b.text_intern = intern
 	if merr != nil { b.oom = true }
 	for &slot in b.builtin_nodes { slot = rules.NONE }
@@ -157,18 +156,10 @@ db_clone_slice :: proc(b: ^Desc_Builder, src: []$T) -> (dst: []T, ok: bool) {
 }
 
 @(private = "file")
-db_clone_wildcard :: proc(b: ^Desc_Builder, wc: rules.Xml_Wildcard) -> (out: rules.Xml_Wildcard, ok: bool) {
-	out = wc
-	out.ns_list = nil
-	if len(wc.ns_list) == 0 { return out, true }
-	sl, err := make([]string, len(wc.ns_list), b.allocator)
-	if err != nil { db_note_alloc_fail(b); return {}, false }
-	for ns, i in wc.ns_list {
-		sl[i] = db_keep(b, ns)
-		if db_failed(b) { delete(sl, b.allocator); return {}, false }
-	}
-	out.ns_list = sl
-	return out, true
+db_keep_str :: proc(ctx: rawptr, s: string) -> (string, bool) {
+	b := (^Desc_Builder)(ctx)
+	kept := db_keep(b, s)
+	return kept, !db_failed(b)
 }
 
 @(private)
@@ -188,25 +179,11 @@ db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns, root_element: string, roo
 		if cerr != nil { db_note_alloc_fail(b); return }
 		ext.content_models = cms
 		for cm, i in b.cm_buf {
+			ps, pok := rules.clone_xml_particles_with(b.allocator, cm.particles, b, db_keep_str)
+			if !pok { db_note_alloc_fail(b); return }
 			dst := cm
-			dst.particles = nil
-			if len(cm.particles) > 0 {
-				ps, perr := make([]rules.Xml_Particle, len(cm.particles), b.allocator)
-				if perr != nil { db_note_alloc_fail(b); return }
-				dst.particles = ps
-				cms[i] = dst
-				for pt, j in cm.particles {
-					ps[j] = pt
-					ps[j].wildcard.ns_list = nil
-					if pt.is_any {
-						wc, wok := db_clone_wildcard(b, pt.wildcard)
-						if !wok { return }
-						ps[j].wildcard = wc
-					}
-				}
-			} else {
-				cms[i] = dst
-			}
+			dst.particles = ps
+			cms[i] = dst
 		}
 	}
 	if len(b.attr_wc_buf) > 0 {
@@ -214,8 +191,8 @@ db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns, root_element: string, roo
 		if aerr != nil { db_note_alloc_fail(b); return }
 		ext.attr_wildcards = awcs
 		for aw, i in b.attr_wc_buf {
-			wc, wok := db_clone_wildcard(b, aw.wildcard)
-			if !wok { return }
+			wc, wok := rules.clone_xml_wildcard_with(b.allocator, aw.wildcard, b, db_keep_str)
+			if !wok { db_note_alloc_fail(b); return }
 			awcs[i] = {object = aw.object, wildcard = wc}
 		}
 	}
@@ -324,7 +301,8 @@ db_scalar :: proc(b: ^Desc_Builder, n: rules.Node) -> rules.Node_Index {
 @(private)
 db_add_object :: proc(b: ^Desc_Builder, o: rules.Object) -> i32 {
 	if db_failed(b) || !db_push(b, &b.d.objects, o) {
-		delete(o.members, b.allocator)
+		o := o
+		rules.object_destroy_slices(&o, b.allocator)
 		return -1
 	}
 	return i32(len(b.d.objects) - 1)

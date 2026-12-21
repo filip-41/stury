@@ -80,7 +80,7 @@ eval_win_nonneg_num :: proc(ec: ^Eval_Ctx, e: ^Expr, err_msg: string) -> (val: q
 
 @(private = "file")
 win_effective_frame :: proc "contextless" (over: ^Window_Spec) -> (mode: Frame_Mode, start, end: Frame_Bound) {
-	if over.has_frame {
+	if over.frame_mode != .None {
 		return over.frame_mode, over.frame_start, over.frame_end
 	}
 	if len(over.order_by) > 0 {
@@ -285,30 +285,8 @@ win_rows_are_peers :: proc(
 }
 
 @(private = "file")
-win_build_agg_spec :: proc "contextless" (spec: Win_Call_Spec) -> Agg_Spec {
-	aspec := Agg_Spec{is_distinct = spec.is_distinct, filter = spec.filter}
-	#partial switch spec.func_kind {
-	case .Count:
-		if spec.star {
-			aspec.kind = .Count_Star
-		} else {
-			aspec.kind = .Count
-			aspec.arg = spec.args[0]
-		}
-	case .Sum:         aspec.kind, aspec.arg = .Sum, spec.args[0]
-	case .Avg:         aspec.kind, aspec.arg = .Avg, spec.args[0]
-	case .Min:         aspec.kind, aspec.arg = .Min, spec.args[0]
-	case .Max:         aspec.kind, aspec.arg = .Max, spec.args[0]
-	case .Array_Agg:   aspec.kind, aspec.arg = .Array_Agg, spec.args[0]
-	case .String_Agg:  aspec.kind, aspec.arg, aspec.delim = .String_Agg, spec.args[0], spec.args[1]
-	case .Median:      aspec.kind, aspec.arg = .Median, spec.args[0]
-	case .Stddev_Samp: aspec.kind, aspec.arg = .Stddev_Samp, spec.args[0]
-	case .Stddev_Pop:  aspec.kind, aspec.arg = .Stddev_Pop, spec.args[0]
-	case .Var_Samp:    aspec.kind, aspec.arg = .Var_Samp, spec.args[0]
-	case .Var_Pop:     aspec.kind, aspec.arg = .Var_Pop, spec.args[0]
-	case .Quantile:    aspec.kind, aspec.arg, aspec.delim = .Quantile, spec.args[0], spec.args[1]
-	}
-	return aspec
+win_build_agg_spec :: #force_inline proc "contextless" (spec: Win_Call_Spec) -> Agg_Spec {
+	return agg_spec_from_call(spec.func_kind, spec.args, spec.star, spec.is_distinct, spec.filter)
 }
 
 @(private = "file")
@@ -475,7 +453,8 @@ eval_win_agg_partition :: proc(
 	// Fast path 2: cumulative `UNBOUNDED PRECEDING AND CURRENT ROW` for non-destructive algebraic aggs.
 	can_running := fstart.kind == .Unbounded_Preceding && fend.kind == .Current_Row &&
 		!aspec.is_distinct &&
-		(aspec.kind == .Count_Star || aspec.kind == .Count || aspec.kind == .Sum || aspec.kind == .Avg || aspec.kind == .Min || aspec.kind == .Max)
+		(aspec.kind == .Count_Star || aspec.kind == .Count || aspec.kind == .Sum || aspec.kind == .Avg || aspec.kind == .Min || aspec.kind == .Max ||
+		 aspec.kind == .Stddev_Samp || aspec.kind == .Stddev_Pop || aspec.kind == .Var_Samp || aspec.kind == .Var_Pop)
 	if can_running {
 		acc := Agg_Acc{spec = aspec}
 		defer destroy_agg_acc(h, &acc)
@@ -874,6 +853,10 @@ emit_windowed_rows :: proc(
 	alloc := query.heap_allocator(h)
 	n := len(inputs)
 	nw := len(s.windows)
+	need_buf := s.is_distinct || len(s.order_by) > 0
+	if !need_buf && s.has_limit && run.eff_limit == 0 {
+		return .Done
+	}
 
 	win_vals, werr := make([][]query.Value, n, alloc)
 	if werr != nil {
@@ -905,10 +888,6 @@ emit_windowed_rows :: proc(
 		return wend
 	}
 
-	need_buf := s.is_distinct || len(s.order_by) > 0
-	if !need_buf && s.has_limit && run.eff_limit == 0 {
-		return .Done
-	}
 	out_buf, berr := make([dynamic]Output_Row, 0, n if need_buf else 0, alloc)
 	if berr != nil {
 		run.err_msg = "memory budget exceeded"

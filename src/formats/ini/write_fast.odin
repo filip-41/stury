@@ -40,16 +40,16 @@ put_entry_slow :: #force_no_inline proc(
 
 	switch vn.kind {
 	case .True:
-		ops_write.put(out, transmute([]u8)string(" = true\n"))
+		ops_write.put_str(out, " = true\n")
 	case .False:
-		ops_write.put(out, transmute([]u8)string(" = false\n"))
+		ops_write.put_str(out, " = false\n")
 	case .Number:
 		raw := string(doc.src[vn.lo:][:vn.n])
 		if raw == "-0" {
 			raw = "0"
 		}
-		ops_write.put(out, transmute([]u8)string(" = "))
-		ops_write.put(out, transmute([]u8)raw)
+		ops_write.put_str(out, " = ")
+		ops_write.put_str(out, raw)
 		ops_write.put_byte(out, '\n')
 	case .String, .Plain:
 		stxt: string
@@ -84,6 +84,18 @@ put_entry_slow :: #force_no_inline proc(
 }
 
 @(private = "file")
+copy_kv :: #force_inline proc "contextless" (p: [^]u8, src: [^]u8, kn: ^tape.Node, val: [^]u8, vlen: int) -> [^]u8 #no_bounds_check {
+	klen := int(kn.n)
+	intrinsics.mem_copy_non_overlapping(p, src[kn.lo:], klen)
+	q := p[klen:]
+	q[0], q[1], q[2] = ' ', '=', ' '
+	q = q[3:]
+	intrinsics.mem_copy_non_overlapping(q, val, vlen)
+	q[vlen] = '\n'
+	return q[vlen + 1:]
+}
+
+@(private = "file")
 put_entry_fast :: #force_inline proc(
 	out: ^ops_write.Out,
 	oom: [^]u8,
@@ -110,29 +122,23 @@ put_entry_fast :: #force_inline proc(
 		if vkind == .String {
 			vsp := vn.spelling
 			if intrinsics.expect((vsp & SPELLING_CLEAN_PLAIN) != 0 && vn.n <= 240, true) {
-				klen := int(kn.n)
-				intrinsics.mem_copy_non_overlapping(p, src[kn.lo:], klen)
-				p = p[klen:]
-				p[0], p[1], p[2] = ' ', '=', ' '
-				p = p[3:]
-				vlen := int(vn.n)
-				intrinsics.mem_copy_non_overlapping(p, src[vn.lo:], vlen)
-				p = p[vlen:]
-				p[0] = '\n'
-				return buf, p[1:], limit, nil
+				return buf, copy_kv(p, src, kn, src[vn.lo:], int(vn.n)), limit, nil
 			}
-			// Preserve unescaped `'...'` / `"..."` verbatim when `.Style` is present.
+			// Preserve unescaped `'...'` / `"..."` verbatim when `.Style` is present,
+			// except double-quoted strings containing literal `\t` (which `write_double_quoted` escapes).
 			if styled && (vsp & (tape.SPELLING_QUOTED | tape.SPELLING_DECODE)) == tape.SPELLING_QUOTED && vn.n <= 238 {
-				klen := int(kn.n)
-				intrinsics.mem_copy_non_overlapping(p, src[kn.lo:], klen)
-				p = p[klen:]
-				p[0], p[1], p[2] = ' ', '=', ' '
-				p = p[3:]
-				vlen := int(vn.n) + 2
-				intrinsics.mem_copy_non_overlapping(p, src[vn.lo - 1:], vlen)
-				p = p[vlen:]
-				p[0] = '\n'
-				return buf, p[1:], limit, nil
+				has_dq_tab := false
+				if src[vn.lo - 1] == '"' {
+					for i in 0 ..< int(vn.n) {
+						if src[vn.lo + u64(i)] == '\t' {
+							has_dq_tab = true
+							break
+						}
+					}
+				}
+				if !has_dq_tab {
+					return buf, copy_kv(p, src, kn, src[vn.lo - 1:], int(vn.n) + 2), limit, nil
+				}
 			}
 			if vn.n == 0 && (vsp & tape.SPELLING_QUOTED) == 0 {
 				klen := int(kn.n)
@@ -143,16 +149,7 @@ put_entry_fast :: #force_inline proc(
 			}
 		} else if vkind == .Number {
 			if intrinsics.expect(vn.n <= 240 && !(vn.n == 2 && src[vn.lo] == '-' && src[vn.lo + 1] == '0'), true) {
-				klen := int(kn.n)
-				intrinsics.mem_copy_non_overlapping(p, src[kn.lo:], klen)
-				p = p[klen:]
-				p[0], p[1], p[2] = ' ', '=', ' '
-				p = p[3:]
-				vlen := int(vn.n)
-				intrinsics.mem_copy_non_overlapping(p, src[vn.lo:], vlen)
-				p = p[vlen:]
-				p[0] = '\n'
-				return buf, p[1:], limit, nil
+				return buf, copy_kv(p, src, kn, src[vn.lo:], int(vn.n)), limit, nil
 			}
 		} else if vkind == .True {
 			klen := int(kn.n)
@@ -171,6 +168,8 @@ put_entry_fast :: #force_inline proc(
 	return put_entry_slow(out, oom, doc, nodes, key, val, styled, dec_buf, allocator, buf, p, limit)
 }
 
+// Precondition: caller (`write_out`) verified `doc` is a native un-held, un-sorted, un-indented,
+// comment-free `.Ini` document whose `root` is a non-partial `.Object` with only held fact kinds.
 @(private)
 write_ini_fast :: proc(
 	out: ^ops_write.Out,
@@ -188,7 +187,7 @@ write_ini_fast :: proc(
 	dec_buf: []u8
 	defer delete(dec_buf, allocator)
 
-	root_end := root + tape.Node_Index(nodes[root].n)
+	root_end := tape.node_after(doc, root)
 	wrote := false
 
 	// Phase 1: Global scalar entries (in native INI, all global scalars precede `[section]` objects).
@@ -221,7 +220,7 @@ write_ini_fast :: proc(
 		if sn.spelling & tape.CONTAINER_PARTIAL != 0 {
 			return {}, Refused{sec_val, .Partial}
 		}
-		sec_end := sec_val + tape.Node_Index(sn.n)
+		sec_end := tape.node_after(doc, sec_val)
 		k = sec_end
 
 		skn := &nodes[sec_key]

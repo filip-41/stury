@@ -74,7 +74,7 @@ v_text_code :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Valu
 	}
 	v, fault := query.decode_base(m.h, s, .Base64_Url) or_return
 	if fault != .None {
-		return query.NULL, raise_typed(m, x, base_fault_text(fault, "base64"))
+		return query.NULL, raise_typed(m, x, base_fault_text(fault, "base64url"))
 	}
 	return v, .Ok
 }
@@ -171,11 +171,7 @@ v_grapheme :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 	case "grapheme_length":
 		return query.int_value(i64(query.grapheme_count(s))), .Ok
 	case "graphemes":
-		v, ok := query.grapheme_split(m.h, s)
-		if !ok {
-			return query.NULL, .Error
-		}
-		return v, .Ok
+		return query.grapheme_split(m.h, s)
 	}
 	// grapheme_slice(from) / grapheme_slice(from; to)
 	lo, ok_lo := grapheme_bound(args[0], 0, false)

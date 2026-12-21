@@ -59,6 +59,7 @@ Json_Streamer :: struct {
 	pending_byte:  u8,
 	eof:           bool,
 	had_err:       bool,
+	err_cnt:       u64,
 	last_was_error: bool,
 	framing_err:   bool,
 	oom:           bool,
@@ -364,8 +365,7 @@ js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: i
 	}
 	fmt_full :: proc(js: ^Json_Streamer, raw_msg: string, l, c: i64, at_eof: bool) -> string {
 		eof_s := " at EOF" if at_eof else ""
-		suffix := " (need RS to resync)" if js.seq else ""
-		return fmt.aprintf("%s%s at line %d, column %d%s", raw_msg, eof_s, l, c, suffix, allocator = js.alloc)
+		return fmt.aprintf("%s%s at line %d, column %d", raw_msg, eof_s, l, c, allocator = js.alloc)
 	}
 	if js.stream_errors {
 		js.last_was_error = true
@@ -388,6 +388,7 @@ js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: i
 		}
 	}
 	js.had_err = true
+	js.err_cnt += 1
 	if ignoring {
 		resync(js)
 		return query.ABSENT, false, false

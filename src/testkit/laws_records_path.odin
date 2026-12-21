@@ -23,44 +23,11 @@ records_at_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src
 	every.dups = .All
 	doc, err := reads.build(f, src, every, context.allocator)
 	defer tape.destroy(&doc)
-	whole := tape.Demand{}
-	derr: runtime.Allocator_Error
-	if whole, derr = tape.demand_of({{}}); derr != nil {
+	whole, derr := tape.demand_of({{}})
+	if !testing.expectf(t, derr == nil, "%s %v: demand_of: %v", name, f.name, derr) {
 		return
 	}
 	defer tape.destroy(&whole)
-	Got :: struct {
-		lo, hi: u64,
-		key:    tape.Token,
-		doc:    tape.Document,
-	}
-	records_of :: proc(reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, framing: tape.Framing, path: []tape.Step, demand: ^tape.Demand) -> (got: [dynamic]Got, end: tape.Error) {
-		got = make([dynamic]Got, context.temp_allocator)
-		r, e := reads.records(f, src, framing, opts, path, context.allocator)
-		if e != nil {
-			return got, e
-		}
-		defer tape.destroy_records(r)
-		out: [2]tape.Record
-		docs: [2]tape.Document
-		for {
-			n := tape.records_scan(r, demand, out[:], docs[:])
-			for k in 0 ..< n {
-				c, err := tape.clone_document(&docs[k])
-				assert(err == nil, "a clone of a record's document was refused")
-				append(&got, Got{out[k].lo, out[k].hi, out[k].key, c})
-			}
-			if n < len(out) {
-				break
-			}
-		}
-		return got, r.err
-	}
-	free_got :: proc(got: [dynamic]Got) {
-		for &g in got {
-			tape.destroy(&g.doc)
-		}
-	}
 	refusal :: proc(e: tape.Error) -> bool {
 		x, fault := e.(tape.Fault)
 		return e == tape.Error(tape.Bad_Option{"framing"}) || fault && x.kind == .Duplicate_Key
@@ -71,30 +38,44 @@ records_at_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src
 		verdict := reads.validate(f, src, o, context.allocator)
 		if !tape.path_dups(f, o) {
 			for path in ([][]tape.Step{{tape.Name("a")}, {tape.Index(0)}}) {
-				got, end := records_of(reads, f, src, o, .Elements, path, &whole)
-				free_got(got)
-				testing.expectf(t, len(got) == 0 && end == tape.Error(tape.Bad_Option{"dups"}), "%s %v: records at %v under %v: %d records, %v", name, f.name, path, dups, len(got), end)
+				got := records_at_of(reads, f, src, o, .Elements, path, &whole)
+				defer records_got_free(&got)
+				testing.expectf(t, len(got.records) == 0 && got.err == tape.Error(tape.Bad_Option{"dups"}), "%s %v: records at %v under %v: %d records, %v", name, f.name, path, dups, len(got.records), got.err)
 			}
 			continue
 		}
 		if err != nil {
 			for path in ([][]tape.Step{{tape.Name("a")}, {tape.Index(0)}, {tape.Index(0), tape.Index(0)}}) {
 				for framing in ([]tape.Framing{.Elements, .Members}) {
-					got, end := records_of(reads, f, src, o, framing, path, &whole)
-					free_got(got)
-					testing.expectf(t, same_refusal(end, verdict) || refusal(end), "%s %v: records at %v %v under %v: %v, validate %v", name, f.name, path, framing, dups, end, verdict)
+					got := records_at_of(reads, f, src, o, framing, path, &whole)
+					defer records_got_free(&got)
+					testing.expectf(t, same_refusal(got.err, verdict) || refusal(got.err), "%s %v: records at %v %v under %v: %v, validate %v", name, f.name, path, framing, dups, got.err, verdict)
 				}
 			}
 			continue
 		}
-		read += records_at_policy(t, reads, f, src, o, &doc, &whole, name, records_of, free_got)
+		read += records_at_policy(t, reads, f, src, o, &doc, &whole, name)
 	}
+	return
+}
+
+@(private = "file")
+records_at_of :: proc(reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, framing: tape.Framing, path: []tape.Step, demand: ^tape.Demand) -> (got: Records_Got) {
+	r, e := reads.records(f, src, framing, opts, path, context.allocator)
+	if e != nil {
+		got.err = e
+		return
+	}
+	defer tape.destroy_records(r)
+	how := Records_Read{how = .Scan, demand = demand}
+	for records_batch(r, how, &got) == 3 {}
+	got.err = r.err
 	return
 }
 
 // `records_at_agree` under the policy of `opts` over a valid `src`, whose build keeps every member in `doc`.
 @(private = "file")
-records_at_policy :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, doc: ^tape.Document, whole: ^tape.Demand, name: string, records_of: proc(reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, framing: tape.Framing, path: []tape.Step, demand: ^tape.Demand) -> (got: [dynamic]$G, end: tape.Error), free_got: proc(got: [dynamic]G)) -> (read: int) {
+records_at_policy :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, doc: ^tape.Document, whole: ^tape.Demand, name: string) -> (read: int) {
 	dups := f.dups if opts.dups == .Default else opts.dups
 	r := tape.Reader{doc, nil}
 	reached := make([dynamic][]tape.Step, context.temp_allocator)
@@ -219,27 +200,25 @@ records_at_policy :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 	}
 	for path in reached {
 		for framing in ([]tape.Framing{.Elements, .Members}) {
-			got, end := records_of(reads, f, src, opts, framing, path, whole)
-			defer free_got(got)
+			got := records_at_of(reads, f, src, opts, framing, path, whole)
+			defer records_got_free(&got)
 			want := Want{children = make([dynamic][2]tape.Node_Index, context.temp_allocator)}
 			visit(r, f, src, tape.ROOT, path, framing, dups, &want)
 			if !want.done && want.pending {
 				want.end = tape.Bad_Option{"framing"}
 			}
-			ok := len(got) == len(want.children) && same_refusal(end, want.end)
-			if !testing.expectf(t, ok, "%s %v: records at %v %v under %v: %d records ending %v, want %d ending %v", name, f.name, path, framing, dups, len(got), end, len(want.children), want.end) {
+			ok := len(got.records) == len(want.children) && same_refusal(got.err, want.end)
+			if !testing.expectf(t, ok, "%s %v: records at %v %v under %v: %d records ending %v, want %d ending %v", name, f.name, path, framing, dups, len(got.records), got.err, len(want.children), want.end) {
 				continue
 			}
 			read += int(len(want.children) > 0)
 			for kv, k in want.children {
-				g := got[k]
+				g := got.records[k]
 				key, value := kv[0], kv[1]
 				node := doc.nodes[value]
 				lo, hi := node.lo, node.lo + u64(node.n)
 				if node.kind > .Plain {
-					if f.close_end != nil {
-						hi, _ = f.close_end(doc, value)
-					}
+					hi = tape.node_end(doc, value)
 				} else if f.bounds != nil {
 					head, tail := f.bounds(src, node)
 					lo, hi = lo - u64(head), hi + u64(tail)
@@ -251,9 +230,11 @@ records_at_policy :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 				}
 				want_doc := strings.builder_make(context.temp_allocator)
 				render_node(&want_doc, doc, int(value))
-				ok = g.lo == lo && g.hi == hi && render_doc(&g.doc) == strings.to_string(want_doc)
+				got_str := render_doc(&got.docs[k])
+				want_str := strings.to_string(want_doc)
+				ok = g.lo == lo && g.hi == hi && got_str == want_str
 				ok &&= key == tape.NO_NODE || g.key.lo == doc.nodes[key].lo && g.key.n == doc.nodes[key].n
-				testing.expectf(t, ok, "%s %v: records at %v %v under %v: record %d %v..%v %s, child %v..%v %s", name, f.name, path, framing, dups, k, g.lo, g.hi, render_doc(&g.doc), lo, hi, strings.to_string(want_doc))
+				testing.expectf(t, ok, "%s %v: records at %v %v under %v: record %d %v..%v %s, child %v..%v %s", name, f.name, path, framing, dups, k, g.lo, g.hi, got_str, lo, hi, want_str)
 			}
 		}
 	}

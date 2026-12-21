@@ -7,58 +7,44 @@ import "stury:lib/ops/edit"
 // `.@name`, `.@namespace`, `.@content`, `.@pi`, `.@doctype`, `.@directives`, `.@attrs`, and `.&attr`.
 // In a path, a fact step is `{"fact": "<name>"}` or `{"fact": "attribute", "name": "<attr>"}` and must be last.
 
-Fact_Class :: enum u8 {
-	Comment,
-	Property,
-	Markup,
-}
-
 Fact_Info :: struct {
-	name:      string,
-	kind:      tape.Fact_Kind,
-	read_only: bool,
-	class:     Fact_Class,
+	name:       string,
+	kind:       tape.Fact_Kind,
+	read_only:  bool,
+	is_comment: bool,
 }
 
 // Fact catalogue; order determines the error-message listing.
-@(rodata)
+@(private, rodata)
 FACT_CATALOG := [?]Fact_Info {
-	{"comment",        .Comment,        false, .Comment},
-	{"comment_inline", .Comment_Inline, false, .Comment},
-	{"comment_foot",   .Comment_Foot,   false, .Comment},
-	{"tag",            .Tag,            false, .Property},
-	{"anchor",         .Anchor,         false, .Property},
-	{"alias",          .Alias,          false, .Property},
-	{"template_syntax", .Template_Syntax, false, .Property},
-	{"style",          .Style,          false, .Property},
-	{"name",           .Name,           true,  .Property},
-	{"namespace",      .Namespace,      true,  .Property},
-	{"content",        .Content,        true,  .Property},
-	{"pi",             .Instruction,    true,  .Markup},
-	{"doctype",        .Doctype,        true,  .Markup},
-	{"directives",     .Directive,      true,  .Markup},
-	{"attrs",          .Attribute,      false, .Markup},
-	{"formula",        .Formula,        false, .Property},
-	{"merge",          .Merge,          true,  .Property},
-	{"link",           .Link,           false, .Property},
+	{"comment",         .Comment,         false, true},
+	{"comment_inline",  .Comment_Inline,  false, true},
+	{"comment_foot",    .Comment_Foot,    false, true},
+	{"tag",             .Tag,             false, false},
+	{"anchor",          .Anchor,          false, false},
+	{"alias",           .Alias,           false, false},
+	{"template_syntax", .Template_Syntax, false, false},
+	{"style",           .Style,           false, false},
+	{"name",            .Name,            true,  false},
+	{"namespace",       .Namespace,       true,  false},
+	{"content",         .Content,         true,  false},
+	{"pi",              .Instruction,     true,  false},
+	{"doctype",         .Doctype,         true,  false},
+	{"directives",      .Directive,       true,  false},
+	{"attrs",           .Attribute,       false, false},
+	{"formula",         .Formula,         false, false},
+	{"merge",           .Merge,           true,  false},
+	{"link",            .Link,            false, false},
 }
 
-FACT_LIST :: "comment, comment_inline, comment_foot, tag, anchor, alias, template_syntax, style, name, namespace, content, pi, doctype, directives, attrs, formula, merge, link, comment_head, head_comment, inline_comment, foot_comment"
+FACT_LIST :: "comment, comment_inline, comment_foot, tag, anchor, alias, template_syntax, style, name, namespace, content, pi, doctype, directives, attrs, formula, merge, link, comment_head, head_comment, inline_comment, foot_comment, tag_number"
 
-@(private = "file")
-catalog_kind :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
+// Looks up `.@name` (without `@`) in the fact catalogue, including comment aliases.
+fact_named :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
 	for info in FACT_CATALOG {
 		if info.name == name {
 			return info.kind, true
 		}
-	}
-	return .Comment, false
-}
-
-// Looks up `.@name` (without `@`) in the fact catalogue, including comment aliases.
-fact_named :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
-	if kind, ok := catalog_kind(name); ok {
-		return kind, true
 	}
 	switch name {
 	case "comment_head", "head_comment":
@@ -72,8 +58,6 @@ fact_named :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
 	}
 	return .Comment, false
 }
-
-STYLE_LIST :: "plain, single, double, literal, folded, multiline-double, multiline-single, hex, octal, binary, block, flow, dotted, implicit"
 
 // The style named `name` in `tape.STYLE_NAMES`.
 style_named :: proc "contextless" (name: string) -> (tape.Style, bool) {
@@ -93,12 +77,13 @@ fact_info :: proc "contextless" (kind: tape.Fact_Kind) -> (Fact_Info, bool) {
 		}
 	}
 	if kind == .Tag_Number {
-		return {"tag_number", .Tag_Number, false, .Property}, true
+		return {"tag_number", .Tag_Number, false, false}, true
 	}
 	return {}, false
 }
 
 // Path-step name for `kind`.
+@(private)
 fact_step_name :: proc "contextless" (kind: tape.Fact_Kind) -> string {
 	if info, ok := fact_info(kind); ok {
 		return info.name
@@ -132,7 +117,7 @@ attribute_key :: proc(h: ^Heap, attr: string) -> (res: Value, status: Status) {
 
 // Classifies a compile-time literal `.Object` value as a fact step without touching a `Heap`.
 @(private = "file")
-classify_literal_fact :: proc "contextless" (key: Value) -> (kind: tape.Fact_Kind, is_attr, known, unknown: bool) {
+classify_literal_fact :: proc "contextless" (key: Value) -> (kind: tape.Fact_Kind, attr_name: string, is_attr, known, unknown: bool) {
 	if key.kind != .Object {
 		return
 	}
@@ -153,97 +138,91 @@ classify_literal_fact :: proc "contextless" (key: Value) -> (kind: tape.Fact_Kin
 		}
 		ni := find_key(ob, "name")
 		if ni >= 0 && entries[ni].value.kind == .String {
-			return .Attribute, true, true, false
+			return .Attribute, text_of(entries[ni].value), true, true, false
 		}
 		return
 	}
 	if fk, ok := fact_named(fname); ok {
-		return fk, false, true, false
+		return fk, "", false, true, false
 	}
-	return .Comment, false, false, true
+	return .Comment, "", false, false, true
 }
 
 // Read-only `fact_step` for compile-time literal `.Object` values without touching a `Heap` (safe across threads on a
 // shared immutable `Program`).
 fact_step_literal :: proc "contextless" (key: Value) -> (kind: tape.Fact_Kind, is_attr: bool, ok: bool) {
-	kind, is_attr, ok, _ = classify_literal_fact(key)
+	kind, _, is_attr, ok, _ = classify_literal_fact(key)
 	return
 }
 
 // Read-only attribute name extractor for a compile-time literal `.Attribute` fact step `{"fact":"attribute","name":"..."}`.
 fact_step_attr_literal :: proc "contextless" (key: Value) -> (name: string, ok: bool) {
-	if key.kind != .Object { return "", false }
-	ob := (^Object_Block)(key.p)
-	if int(ob.len) != 2 { return "", false }
-	entries := object_entries(ob)
-	fi := find_key(ob, "fact")
-	if fi < 0 || entries[fi].value.kind != .String || text_of(entries[fi].value) != "attribute" { return "", false }
-	ni := find_key(ob, "name")
-	if ni < 0 || entries[ni].value.kind != .String { return "", false }
-	return text_of(entries[ni].value), true
+	_, name, ok, _, _ = classify_literal_fact(key)
+	return
 }
 
 // Read-only `unknown_fact_step` for compile-time literal `.Object` values without touching a `Heap`.
 is_unknown_fact_step_literal :: proc "contextless" (key: Value) -> bool {
-	_, _, _, unknown := classify_literal_fact(key)
+	_, _, _, _, unknown := classify_literal_fact(key)
 	return unknown
 }
 
-// Whether `key` is a known fact path step (`{"fact": "<name>"}` or `{"fact": "attribute", "name": "<attr>"}`).
-fact_step :: proc(h: ^Heap, key: Value) -> (kind: tape.Fact_Kind, is_attr: bool, ok: bool) {
+@(private)
+Fact_Step_State :: enum u8 {
+	None,
+	Known,
+	Unknown,
+}
+
+// Classifies `key` in a single lookup as a known fact step, an unknown `{"fact": "<name>"}` step, or neither.
+// When `state == .Unknown`, `unknown` is an owned string value for the unknown fact name.
+@(private)
+classify_fact_step :: proc(h: ^Heap, key: Value) -> (kind: tape.Fact_Kind, is_attr: bool, unknown: Value, state: Fact_Step_State) {
 	if type_of(key) != .Object {
-		return
+		return .Comment, false, ABSENT, .None
 	}
 	n := length_of(h, key)
 	if n < 1 || n > 2 {
-		return
+		return .Comment, false, ABSENT, .None
 	}
 	fv, fs := member(h, key, "fact")
-	defer release(h, fv)
 	if fs != .Ok || !is_text(fv) {
-		return
+		release(h, fv)
+		return .Comment, false, ABSENT, .None
 	}
-	fname := text_of(fv)
 	if n == 2 {
-		if fname != "attribute" {
-			return
+		defer release(h, fv)
+		if text_of(fv) != "attribute" {
+			return .Comment, false, ABSENT, .None
 		}
 		nv, ns := member(h, key, "name")
 		defer release(h, nv)
 		if ns == .Ok && is_text(nv) {
-			return .Attribute, true, true
+			return .Attribute, true, ABSENT, .Known
 		}
-		return
+		return .Comment, false, ABSENT, .None
 	}
-	if fk, found := fact_named(fname); found {
-		return fk, false, true
+	if fk, found := fact_named(text_of(fv)); found {
+		release(h, fv)
+		return fk, false, ABSENT, .Known
 	}
-	return
+	return .Comment, false, fv, .Unknown
+}
+
+// Whether `key` is a known fact path step (`{"fact": "<name>"}` or `{"fact": "attribute", "name": "<attr>"}`).
+fact_step :: proc(h: ^Heap, key: Value) -> (kind: tape.Fact_Kind, is_attr: bool, ok: bool) {
+	var_unk: Value
+	state: Fact_Step_State
+	kind, is_attr, var_unk, state = classify_fact_step(h, key)
+	release(h, var_unk)
+	return kind, is_attr, state == .Known
 }
 
 // Reads the `"name"` field of an attribute fact step `key` (whose `fact_step` returned `is_attr = true`).
 // The returned string value is owned by the caller.
-@(require_results)
+@(private, require_results)
 fact_step_attr :: proc(h: ^Heap, key: Value) -> (res: Value, status: Status) {
 	return member(h, key, "name")
-}
-
-// Whether `key` is a 1-entry object `{"fact": "<unknown>"}` naming an unknown fact.
-// Returns the owned string value for the unknown name.
-unknown_fact_step :: proc(h: ^Heap, key: Value) -> (name: Value, unknown: bool) {
-	if type_of(key) != .Object || length_of(h, key) != 1 {
-		return ABSENT, false
-	}
-	fv, fs := member(h, key, "fact")
-	if fs != .Ok || !is_text(fv) {
-		release(h, fv)
-		return ABSENT, false
-	}
-	if _, ok := fact_named(text_of(fv)); ok {
-		release(h, fv)
-		return ABSENT, false
-	}
-	return fv, true
 }
 
 // Raises `unknown fact .@<name>, the facts are ...` on `h`.
@@ -252,15 +231,17 @@ fail_unknown_fact :: proc(h: ^Heap, name: string) -> Status {
 }
 
 // Validates that no fact step in `keys` is unknown or appears before the last step.
+@(private)
 validate_path_facts :: proc(h: ^Heap, keys: []Value) -> Status {
 	for k, i in keys {
-		if _, _, is_fact := fact_step(h, k); is_fact {
+		_, _, unk, state := classify_fact_step(h, k)
+		switch state {
+		case .None:
+		case .Known:
 			if i + 1 < len(keys) {
-				return raise_text(h, "A comment step must be the last step of a path")
+				return raise_text(h, "A fact step must be the last step of a path")
 			}
-			continue
-		}
-		if unk, is_unk := unknown_fact_step(h, k); is_unk {
+		case .Unknown:
 			defer release(h, unk)
 			return fail_unknown_fact(h, text_of(unk))
 		}
@@ -366,7 +347,7 @@ read_base_node_fact :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, kind: 
 }
 
 // Validates a fact write (`set_path` / `del_paths` on a fact step) and dispatches to `overlay_write_fact`.
-@(require_results)
+@(private, require_results)
 fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_attr: bool, nv: Value, overlay_depth := 0) -> (res: Value, status: Status) {
 	err_msg := ""
 	info, ok := fact_info(kind)
@@ -377,7 +358,7 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 		if t := type_of(nv); t != .String && t != .Null && t != .Absent {
 			err_msg = "an attribute is a string or null"
 		}
-	case info.class == .Comment:
+	case info.is_comment:
 		valid, vs := valid_comment_value(h, nv)
 		if vs != .Ok {
 			release(h, v)
@@ -387,7 +368,7 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 		if !valid {
 			err_msg = "a comment is a string, an array of strings, or null"
 		}
-	case info.read_only || info.class != .Property:
+	case info.read_only || kind == .Attribute:
 		err_msg = "A markup name, namespace, content, instruction, doctype, document marker or merge cannot be written"
 	case kind == .Template_Syntax:
 		t := type_of(nv)
@@ -538,6 +519,10 @@ read_tag :: proc(h: ^Heap, doc: ^tape.Document, at: tape.Node_Index) -> (res: Va
 @(private)
 read_attributes :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, name: string, one: bool) -> (res: Value, status: Status) {
 	doc := &d.doc
+	if doc.partial != nil && !doc.partial.facts {
+		h.tainted = true
+		return NULL, .Ok
+	}
 	if .Attribute not_in doc.present {
 		return NULL, .Ok
 	}
@@ -580,7 +565,7 @@ read_attributes :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, name: stri
 			release(h, val)
 			continue
 		}
-		object_put(h, &out, kv, val) or_return
+		object_put_fresh(h, &out, kv, val) or_return
 	}
 	return out if out.kind != .Absent else NULL, .Ok
 }
@@ -604,8 +589,12 @@ read_content :: proc(h: ^Heap, doc: ^tape.Document, at: tape.Node_Index) -> (res
 		h.tainted = true
 		return NULL, .Ok
 	}
-	text, ok := tape.markup_content(doc, at, heap_allocator(h))
-	if !ok {
+	text, mst := tape.markup_content(doc, at, heap_allocator(h))
+	switch mst {
+	case .Ok:
+	case .Undecodable:
+		return NULL, fail(h, .Parse, .None, detail = "undecodable markup content")
+	case .Out_Of_Memory:
 		return NULL, fail_memory(h)
 	}
 	defer delete(text, heap_allocator(h))
@@ -650,15 +639,7 @@ value_date_kind :: proc(h: ^Heap, v: Value) -> tape.Date_Kind {
 	if !value_may_have_facts(v) {
 		return .None
 	}
-	prev_tainted := h.tainted
-	defer if h.tainted && !prev_tainted {
-		h.tainted = prev_tainted
-	}
 	tv, st := fact_read(h, v, .Tag)
-	if h.tainted && !prev_tainted {
-		if st == .Ok { release(h, tv) }
-		return .None
-	}
 	if st != .Ok {
 		clear_error(h)
 		return .None
@@ -744,18 +725,24 @@ fact_copy_all :: proc(h: ^Heap, dst, src: Value) -> (res: Value, status: Status)
 	return base, .Ok
 }
 
+@(private = "file")
+has_attr_format :: proc "contextless" (v: Value) -> bool {
+	if doc, _, dok := value_origin_doc(v); dok && doc != nil && doc.format != nil && .Attribute in doc.format.facts {
+		return true
+	}
+	if v.kind == .Overlay {
+		if ob := (^Overlay_Block)(v.p); ob != nil && ob.doc_block != nil && ob.doc_block.doc.format != nil && .Attribute in ob.doc_block.doc.format.facts {
+			return true
+		}
+	}
+	return false
+}
+
 // Lists the facts attached to `v` as an array of `{kind, name?, value}` objects, omitting synthesized defaults
 // (`template_syntax: false` unless explicitly set on an overlay) and non-markup `@name`/`@content`.
 @(require_results)
 fact_entries :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Value, status: Status) {
-	is_markup := false
-	if doc, _, dok := value_origin_doc(v); dok && doc != nil && doc.format != nil && .Attribute in doc.format.facts {
-		is_markup = true
-	} else if v.kind == .Overlay {
-		if ob := (^Overlay_Block)(v.p); ob != nil && ob.doc_block != nil && ob.doc_block.doc.format != nil && .Attribute in ob.doc_block.doc.format.facts {
-			is_markup = true
-		}
-	}
+	is_markup := has_attr_format(v)
 	if !value_may_have_facts(v) && !is_markup {
 		return make_array(h, 0)
 	}
@@ -792,6 +779,16 @@ fact_entries :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Val
 		return o, .Ok
 	}
 
+	emit_rec :: proc(h: ^Heap, out: ^Value, steps: ^Step_Budget, kind_name: string, attr_key: Value, has_attr: bool, val: Value) -> Status {
+		if sst := step_budget_charge(h, steps, .None); sst != .Ok {
+			if has_attr { release(h, attr_key) }
+			release(h, val)
+			return sst
+		}
+		rec := make_rec(h, kind_name, attr_key, has_attr, val) or_return
+		return append_owned(h, out, rec)
+	}
+
 	for info in FACT_CATALOG {
 		if (info.kind == .Name || info.kind == .Content) && !is_markup && !overlay_has_explicit_fact(v, info.kind) {
 			continue
@@ -808,18 +805,9 @@ fact_entries :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Val
 		if info.kind == .Attribute {
 			if type_of(val) == .Object {
 				for e in entries_of(val) {
-					if sst := step_budget_charge(h, steps, .None); sst != .Ok {
+					if es := emit_rec(h, &out, steps, "attribute", retain(e.key), true, retain(e.value)); es != .Ok {
 						release(h, val)
-						return NULL, sst
-					}
-					arec, arst := make_rec(h, "attribute", retain(e.key), true, retain(e.value))
-					if arst != .Ok {
-						release(h, val)
-						return NULL, arst
-					}
-					if ap := append_owned(h, &out, arec); ap != .Ok {
-						release(h, val)
-						return NULL, ap
+						return NULL, es
 					}
 				}
 			}
@@ -829,23 +817,14 @@ fact_entries :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Val
 		if fact_is_repeated_kind(info.kind) && type_of(val) == .Array {
 			n := length_of(h, val)
 			for i in 0 ..< n {
-				if sst := step_budget_charge(h, steps, .None); sst != .Ok {
-					release(h, val)
-					return NULL, sst
-				}
 				elem, est := element(h, val, i)
 				if est != .Ok {
 					release(h, val)
 					return NULL, est
 				}
-				rec, rst := make_rec(h, info.name, ABSENT, false, elem)
-				if rst != .Ok {
+				if es := emit_rec(h, &out, steps, info.name, ABSENT, false, elem); es != .Ok {
 					release(h, val)
-					return NULL, rst
-				}
-				if ap := append_owned(h, &out, rec); ap != .Ok {
-					release(h, val)
-					return NULL, ap
+					return NULL, es
 				}
 			}
 			release(h, val)

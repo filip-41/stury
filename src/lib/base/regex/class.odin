@@ -340,24 +340,10 @@ less_run :: proc(a, b: [2]rune) -> bool {
 // Sorts `runs` and joins the runs that overlap or touch, strictly in place. Returns the shortened slice.
 merge_runs :: proc(runs: [][2]rune) -> [][2]rune {
 	if len(runs) <= 1 { return runs }
-	less :: #force_inline proc "contextless" (a, b: [2]rune) -> bool {
-		return a[0] < b[0] || a[0] == b[0] && a[1] < b[1]
-	}
 	i := 1
-	for i < len(runs) && !less(runs[i], runs[i - 1]) { i += 1 }
+	for i < len(runs) && !less_run(runs[i], runs[i - 1]) { i += 1 }
 	if i < len(runs) {
-		if len(runs) <= 32 {
-			for k in i ..< len(runs) {
-				x, j := runs[k], k
-				for j > 0 && less(x, runs[j - 1]) {
-					runs[j] = runs[j - 1]
-					j -= 1
-				}
-				runs[j] = x
-			}
-		} else {
-			base_sort.by(runs, less_run)
-		}
+		base_sort.by(runs, less_run)
 	}
 	n := 0
 	for g in runs {

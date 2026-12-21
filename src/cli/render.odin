@@ -49,12 +49,14 @@ Render_Config :: struct {
 	to_name:      string,
 	write_opts:          engine.Write_Options,
 	docs_emitted:        u64,
+	yaml_docs_emitted:   u64,
 	non_clamping_json:   bool,
 	guard_non_finite:    bool,
 	target_facts:        tape.Facts,
 	watch_dropped_facts: tape.Facts,
 	dropped_facts_bits:  u32,
-	sql_saw_str_num_cmp: i32,
+	sql_saw_str_num_cmp:    i32,
+	sql_param_str_num_mask: u64,
 }
 
 @(private = "file")

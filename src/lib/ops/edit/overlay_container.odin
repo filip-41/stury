@@ -409,6 +409,62 @@ del_member :: proc(ov: ^Overlay, obj: Handle, key: string) -> Error {
 	return nil
 }
 
+// Deletes every member occurrence matching `key` (inserted, renamed, and base duplicates) in one pass.
+del_all_members :: proc(ov: ^Overlay, obj: Handle, key: string) -> Error {
+	n := require_container(ov, obj, .Object, "del_all_members requires an object") or_return
+	changed := false
+	if n.state == .Replaced && n.val.kind == .Object {
+		#reverse for m, i in n.members {
+			if m.key == key {
+				delete(m.key, ov.allocator)
+				ordered_remove(&n.members, i)
+				changed = true
+			}
+		}
+		if changed { mark_edited(ov, obj) }
+		return nil
+	}
+	base_obj := node_base_container(n)
+	if d := n.delta; d != nil {
+		bc := 0
+		has_bc := false
+		#reverse for ins, ii in d.inserted_members {
+			if ins.key != key { continue }
+			if !has_bc && base_obj != tape.NO_NODE {
+				bc = base_child_count(ov, n) or_return
+				has_bc = true
+			}
+			delete(ins.key, ov.allocator)
+			ordered_remove(&d.inserted_members, ii)
+			if base_obj != tape.NO_NODE {
+				order_on_delete(d, u32(bc + ii), true)
+			}
+			changed = true
+		}
+		#reverse for r, ri in d.renamed_members {
+			if r.new_key != key { continue }
+			_, _ = delete_renamed_to_base(ov, base_obj, d, ri) or_return
+			changed = true
+		}
+		if find_rename(d, key, false) >= 0 || slice.contains(d.deleted_keys[:], key) {
+			if changed { mark_edited(ov, obj) }
+			return nil
+		}
+	}
+	d_pre := n.delta
+	bidx, _, _, found := scan_base_member(ov, base_obj, key, d_pre) or_return
+	if found {
+		d := enter_container_delta(ov, n) or_return
+		ov_append_str(ov, &d.deleted_keys, key) or_return
+		if d_pre == nil && len(d.order) > 0 && bidx >= 0 {
+			order_on_delete(d, u32(bidx), false)
+		}
+		changed = true
+	}
+	if changed { mark_edited(ov, obj) }
+	return nil
+}
+
 // Deletes a single base member occurrence identified by its base value node index (for containers
 // with repeated keys such as XML sibling elements).
 @(private)

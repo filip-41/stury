@@ -63,7 +63,7 @@ drop_line :: #force_inline proc "contextless" (m, lf: ^u64, d: u64) {
 // record that makes no tokens keeps no position for the fault, so the scan reads its separators.
 @(private = "file", cold)
 wide_fault :: #force_no_inline proc "contextless" (src: []u8, lo, width: int, $S: Spec, delim: u8) -> hook.Walk_Result {
-	return fault_at(u64(scan_record(src, lo, width, S, delim).wide_at), .Bad_Width, .Too_Many)
+	return hook.bad(scan_record(src, lo, width, S, delim).wide_at, .Bad_Width, Detail.Too_Many)
 }
 
 // The token reader's state that a pass carries from one block to the next: the open cell's first byte and number,
@@ -94,7 +94,7 @@ block_tokens :: #force_inline proc "contextless" ($LAX_UTF8: bool, comments: boo
 	// Every cell that the block ends, except the one open at its start, is shorter than 64 bytes. That cell can
 	// exceed `max(u32)` only if it opened more than `max(u32) - 64` bytes before `pos`, so the test runs only then.
 	if u64(pos - field_lo) > u64(max(u32)) - 64 && cell_too_wide(base, field_lo, pos, seps) {
-		return fault_at(u64(field_lo), .Too_Wide), true
+		return hook.bad(field_lo, .Too_Wide, Detail.None), true
 	}
 	when !LAX_UTF8 && .Skips not_in C {
 		// No cell or record ends in the block, so no token is made, and the open cell holds an escape if it did or
@@ -116,9 +116,11 @@ block_tokens :: #force_inline proc "contextless" ($LAX_UTF8: bool, comments: boo
 	run := Cell_Run{base = base, pos = pos}
 	if marked {
 		run.esc_ends = ends_marked(seps, bs, carry)
-		run.lax_ends = ends_marked(seps, ill, ill_carry)
+		when LAX_UTF8 {
+			run.lax_ends = ends_marked(seps, ill, ill_carry)
+		}
 	}
-	plain_block := !LAX_UTF8 && run.esc_ends | run.lax_ends == 0
+	plain_block := !LAX_UTF8 && run.esc_ends == 0
 	m, lf := seps, lfs
 	for m != 0 {
 		// `k` is the block's next LF, or 64 when the rest of the block holds none. The separators below `k` are
@@ -241,7 +243,7 @@ block_tokens :: #force_inline proc "contextless" ($LAX_UTF8: bool, comments: boo
 			if wide {
 				return wide_fault(src, w.rec_lo, w.width, S, w.delim), true
 			}
-			return fault_at(u64(hi), .Bad_Width, .Too_Few), true
+			return hook.bad(hi, .Bad_Width, Detail.Too_Few), true
 		}
 		if !w.in_header && !w.muted && !no_header {
 			columns_close(w, opts, base, cells)
@@ -254,11 +256,6 @@ block_tokens :: #force_inline proc "contextless" ($LAX_UTF8: bool, comments: boo
 		}
 		if !w.in_header && !close_record(w, hs, hi, line_n, on) {
 			return stopped(u64(hi), line_n), true
-		}
-		when .Walk in C {
-			if w.again {
-				return hook.walk_result(u64(at + 1), 0), true
-			}
 		}
 		when ONE_RECORD <= C {
 			return hook.walk_result(u64(at + 1), 0), true
@@ -322,7 +319,7 @@ read_last_tokens :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C)
 		}
 	}
 	if fault, _ := record_width(w, w.cells + 1, &w.width); fault {
-		return fault_at(u64(hi), .Bad_Width, .Too_Few), true
+		return hook.bad(hi, .Bad_Width, Detail.Too_Few), true
 	}
 	if !w.muted && !opts.no_header {
 		columns_close(w, opts, base, w.cells + 1)

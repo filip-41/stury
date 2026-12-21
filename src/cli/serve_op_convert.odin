@@ -141,11 +141,19 @@ handle_fmt :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_
 	rendered := make([dynamic]u8, 0, init_cap, balloc)
 	defer delete(rendered)
 
-	out_cap, _ := fmt_output_cap_bytes(eff_budget.memory, u64(raw_len))
+	out_cap, cap_from_mem := fmt_output_cap_bytes(eff_budget.memory, u64(raw_len))
 	cap_w := Cap_Writer{dst = dyn_bytes_writer(&rendered), limit = out_cap, armed = true}
 	dst_w := cap_writer(&cap_w)
 
+	from_e, _ := engine.entry_of_spec(from_spec)
+	guard_yaml_fmt := to_render == .None && from_e.family == .Yaml && te.family == .Yaml
+	if guard_yaml_fmt && doc_has_yaml_key_fact(in_doc) {
+		serve_write_error(w, id_raw, "RUNTIME_ERROR", "YAML formatting would drop a key tag, anchor, or alias; refusing (use `edit` or an explicit conversion to drop it)", alloc = alloc)
+		return
+	}
+
 	werr: engine.Write_Error
+	dropped: tape.Facts
 	if to_render != .None {
 		werr = write_doc_render_to(dst_w, in_doc, to_render, {sort_keys = sort_keys, compact = compact}, balloc)
 	} else {
@@ -154,19 +162,28 @@ handle_fmt :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_
 		if serve_no_indent_family(te.family) && !has_indent && !tab {
 			eff_indent = 0
 		}
+		need_tab_recs := (from_e.tabular || .Columnar_Buffered_Write in from_e.caps) && te.family == .Json && (to_framing == .Lines || to_framing == .Seq) && len(in_doc.nodes) > 0 && in_doc.nodes[0].kind == .Array
 		wopts := engine.Write_Options{
-			indent    = 0 if to_jcs else eff_indent,
-			tab       = false if to_jcs else eff_tab,
+			indent    = 0 if (to_jcs || need_tab_recs) else eff_indent,
+			tab       = false if (to_jcs || need_tab_recs) else eff_tab,
 			sort_keys = sort_keys || to_jcs,
 			ascii     = false if to_jcs else ascii,
 			framing   = write_framing_of(to_spec, to_framing),
 			jcs       = to_jcs,
 		}
-		_, werr = engine.write_to(dst_w, in_doc, to_spec, wopts, balloc)
+		if need_tab_recs {
+			dropped, werr = engine.write_json_array_records_to(dst_w, in_doc, to_spec, wopts, balloc)
+		} else {
+			dropped, werr = engine.write_to(dst_w, in_doc, to_spec, wopts, balloc)
+		}
+	}
+	if guard_yaml_fmt && werr == nil && dropped & FMT_YAML_DATA_FACTS != {} {
+		serve_write_error(w, id_raw, "RUNTIME_ERROR", "YAML formatting would drop comments, tags, anchors, or aliases; refusing (use `edit` or an explicit conversion to drop them)", alloc = alloc)
+		return
 	}
 	if werr != nil || cap_w.exceeded || locked_allocator_exceeded(&bguard) {
 		if cap_w.exceeded {
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "output exceeds amplification limit", alloc = alloc)
+			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", query_output_cap_msg(cap_from_mem), alloc = alloc)
 		} else if locked_allocator_exceeded(&bguard) {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 		} else {

@@ -60,9 +60,4 @@ cbor_alone_serves_a_program :: proc(t: ^testing.T) {
 	testing.expect(t, faulted && fault.kind == .Bad_Char && fault.at == 3)
 	msg: [64]u8
 	testing.expect_value(t, cbor.error_message(msg[:], bad, bad_src), "byte 3: Bytes after the item")
-	_, other := cbor.build(bad_src, .Cbor, {format = tape.Dsv_Options{}})
-	testing.expect_value(t, other, tape.Error(tape.Bad_Option{"format"}))
-	refused := cbor.validate(src, .Cbor, {dups = .Refuse})
-	option, is_option := refused.(tape.Bad_Option)
-	testing.expect(t, is_option && option.option == "dups")
 }

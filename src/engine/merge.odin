@@ -377,21 +377,15 @@ read_k8s_doc_key :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (key:
 		if p != .Found || uint(vn) >= uint(len(doc.nodes)) || doc.nodes[vn].kind >= .Array {
 			return "", false
 		}
-		scratch: [128]u8 = ---
-		s, own, st := tape.decode_text(doc, doc.nodes[vn], scratch[:], alloc)
-		if st != .Ok { return "", false }
-		if len(own) > 0 { return string(own), true }
-		cp, err := make([]u8, len(s), alloc)
-		if err != nil { return "", false }
-		copy(cp, s)
-		return string(cp), true
+		s, ok, err := decode_token_owned(doc, doc.nodes[vn], alloc)
+		return s, err == nil && ok
 	}
 	api, aok := get_str(doc, r, tape.ROOT, "apiVersion", alloc)
 	defer if aok { delete(api, alloc) }
 	kind, kok := get_str(doc, r, tape.ROOT, "kind", alloc)
 	defer if kok { delete(kind, alloc) }
 	meta, mp := tape.member(r, tape.ROOT, "metadata")
-	if !aok || !kok || mp != .Found || doc.nodes[meta].kind != .Object {
+	if !aok || !kok || mp != .Found || uint(meta) >= uint(len(doc.nodes)) || doc.nodes[meta].kind != .Object {
 		return "", false
 	}
 	name, nok := get_str(doc, r, meta, "name", alloc)
@@ -453,6 +447,18 @@ split_yaml_docs :: proc(src: []u8, spec: Spec, ro: tape.Options, alloc: runtime.
 }
 
 @(private = "file")
+append_cloned_conflicts :: proc(dst: ^[dynamic]Merge_Conflict, src: []Merge_Conflict, alloc: runtime.Allocator) {
+	for c in src {
+		p := clone_str_opt(c.path, alloc)
+		d := clone_str_opt(c.detail, alloc)
+		if _, err := append(dst, Merge_Conflict{path = p, kind = c.kind, detail = d}); err != nil {
+			if len(p) > 0 { delete(p, alloc) }
+			if len(d) > 0 { delete(d, alloc) }
+		}
+	}
+}
+
+@(private = "file")
 check_single_yaml_doc_schema :: proc(
 	doc_bytes: []u8,
 	spec: Spec,
@@ -468,13 +474,7 @@ check_single_yaml_doc_schema :: proc(
 	run_schema_post_check(&tmp, spec, opts, alloc, allow_multidoc = false)
 	if tmp.outcome == .Conflict {
 		any_conflict^ = true
-		for c in tmp.conflicts {
-			_, _ = append(all_conflicts, Merge_Conflict{
-				path   = clone_str_opt(c.path, alloc),
-				kind   = c.kind,
-				detail = clone_str_opt(c.detail, alloc),
-			})
-		}
+		append_cloned_conflicts(all_conflicts, tmp.conflicts, alloc)
 		tmp.bytes = nil // caller owns doc_bytes
 		merge_result_destroy(&tmp)
 	}
@@ -499,19 +499,15 @@ emit_k8s_conflict_block :: proc(
 		}
 		return nil
 	}
-	for _ in 0 ..< ms { append(out, '<') or_return }
-	append(out, ' ') or_return; append(out, olbl) or_return; append(out, eol) or_return
+	write_marker_line(out, '<', ms, olbl, eol) or_return
 	write_side(out, ours_src, eol) or_return
 	if opts.diff3_markers {
-		for _ in 0 ..< ms { append(out, '|') or_return }
-		append(out, ' ') or_return; append(out, blbl) or_return; append(out, eol) or_return
+		write_marker_line(out, '|', ms, blbl, eol) or_return
 		write_side(out, base_src, eol) or_return
 	}
-	for _ in 0 ..< ms { append(out, '=') or_return }
-	append(out, eol) or_return
+	write_marker_line(out, '=', ms, "", eol) or_return
 	write_side(out, theirs_src, eol) or_return
-	for _ in 0 ..< ms { append(out, '>') or_return }
-	append(out, ' ') or_return; append(out, tlbl) or_return; append(out, eol) or_return
+	write_marker_line(out, '>', ms, tlbl, eol) or_return
 	return nil
 }
 
@@ -533,9 +529,12 @@ merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, op
 
 	// Check if all docs carry unique Kubernetes identity keys.
 	all_k8s := true
-	bk := make([]string, len(bd), alloc); defer { for s in bk { delete(s, alloc) }; delete(bk, alloc) }
-	ok_keys := make([]string, len(od), alloc); defer { for s in ok_keys { delete(s, alloc) }; delete(ok_keys, alloc) }
-	tk := make([]string, len(td), alloc); defer { for s in tk { delete(s, alloc) }; delete(tk, alloc) }
+	bk, bk_err := make([]string, len(bd), alloc); if bk_err != nil { return {}, false }
+	defer { for s in bk { delete(s, alloc) }; delete(bk, alloc) }
+	ok_keys, ok_err := make([]string, len(od), alloc); if ok_err != nil { return {}, false }
+	defer { for s in ok_keys { delete(s, alloc) }; delete(ok_keys, alloc) }
+	tk, tk_err := make([]string, len(td), alloc); if tk_err != nil { return {}, false }
+	defer { for s in tk { delete(s, alloc) }; delete(tk, alloc) }
 	for &d, i in bd { k, has := read_k8s_doc_key(&d, alloc); if !has { all_k8s = false; break }; bk[i] = k }
 	if all_k8s {
 		for &d, i in od { k, has := read_k8s_doc_key(&d, alloc); if !has { all_k8s = false; break }; ok_keys[i] = k }
@@ -544,7 +543,8 @@ merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, op
 		for &d, i in td { k, has := read_k8s_doc_key(&d, alloc); if !has { all_k8s = false; break }; tk[i] = k }
 	}
 
-	out := make([dynamic]u8, 0, max(len(ours_src), len(theirs_src)) + 64, alloc)
+	out, out_err := make([dynamic]u8, 0, max(len(ours_src), len(theirs_src)) + 64, alloc)
+	if out_err != nil { return {}, false }
 	all_conflicts: [dynamic]Merge_Conflict
 	all_conflicts.allocator = alloc
 	any_conflict := false
@@ -579,15 +579,15 @@ merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, op
 
 	out_n := 0
 	if all_k8s {
-		bm := make(map[string]int, len(bd), alloc); defer delete(bm)
-		om := make(map[string]int, len(od), alloc); defer delete(om)
-		tm := make(map[string]int, len(td), alloc); defer delete(tm)
+		bm, bm_err := make(map[string]int, len(bd), alloc); if bm_err != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; defer delete(bm)
+		om, om_err := make(map[string]int, len(od), alloc); if om_err != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; defer delete(om)
+		tm, tm_err := make(map[string]int, len(td), alloc); if tm_err != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; defer delete(tm)
 		for k, i in bk { if k in bm { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; bm[k] = i }
 		for k, i in ok_keys { if k in om { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; om[k] = i }
 		for k, i in tk { if k in tm { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; tm[k] = i }
 
-		seen := make(map[string]struct{}, len(od) + len(td), alloc); defer delete(seen)
-		order := make([dynamic]string, 0, len(od) + len(td), alloc); defer delete(order)
+		seen, sn_err := make(map[string]struct{}, len(od) + len(td), alloc); if sn_err != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; defer delete(seen)
+		order, or_err := make([dynamic]string, 0, len(od) + len(td), alloc); if or_err != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; defer delete(order)
 		for k in ok_keys { if k not_in seen { seen[k] = {}; if _, e := append(&order, k); e != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false } } }
 		for k in tk { if k not_in seen { seen[k] = {}; if _, e := append(&order, k); e != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false } } }
 
@@ -605,13 +605,7 @@ merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, op
 				}
 				if mr.outcome == .Conflict || mr.outcome == .Fallback_Conflict {
 					any_conflict = true
-					for c in mr.conflicts {
-						_, _ = append(&all_conflicts, Merge_Conflict{
-							path   = clone_str_opt(c.path, alloc),
-							kind   = c.kind,
-							detail = clone_str_opt(c.detail, alloc),
-						})
-					}
+					append_cloned_conflicts(&all_conflicts, mr.conflicts, alloc)
 				}
 				if append_doc_bytes(&out, mr.bytes, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
 				out_n += 1
@@ -695,13 +689,7 @@ merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, op
 			}
 			if mr.outcome == .Conflict || mr.outcome == .Fallback_Conflict {
 				any_conflict = true
-				for c in mr.conflicts {
-					_, _ = append(&all_conflicts, Merge_Conflict{
-						path   = clone_str_opt(c.path, alloc),
-						kind   = c.kind,
-						detail = clone_str_opt(c.detail, alloc),
-					})
-				}
+				append_cloned_conflicts(&all_conflicts, mr.conflicts, alloc)
 			}
 			if append_doc_bytes(&out, mr.bytes, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
 			out_n += 1
@@ -732,15 +720,9 @@ merge_bytes :: proc(
 	}
 
 	// Fast paths: identical sides.
-	if bytes.equal(ours_src, theirs_src) || bytes.equal(base_src, theirs_src) {
-		out, berr := clone_bytes(ours_src, allocator)
-		if berr != nil { return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator} }
-		res := Merge_Result{bytes = out, outcome = .Clean, allocator = allocator}
-		run_schema_post_check(&res, spec, opts, allocator)
-		return res
-	}
-	if bytes.equal(base_src, ours_src) {
-		out, berr := clone_bytes(theirs_src, allocator)
+	if same_ours := bytes.equal(ours_src, theirs_src) || bytes.equal(base_src, theirs_src); same_ours || bytes.equal(base_src, ours_src) {
+		winner := ours_src if same_ours else theirs_src
+		out, berr := clone_bytes(winner, allocator)
 		if berr != nil { return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator} }
 		res := Merge_Result{bytes = out, outcome = .Clean, allocator = allocator}
 		run_schema_post_check(&res, spec, opts, allocator)

@@ -7,6 +7,7 @@ import "core:testing"
 import "core:time"
 import "stury:formats/cbor"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 import "stury:testkit"
 
 // Typed reads of CBOR items: values read whole, raw items, date-times, numbers read by value and unions.
@@ -20,12 +21,12 @@ holding :: proc(item: string) -> []u8 {
 }
 
 // Expects `e` to be a refusal `want`.
-expect_refusal_of :: proc(t: ^testing.T, e: tape.Error, want: cbor.Typed_Refusal, what: string, loc := #caller_location) {
+expect_refusal_of :: proc(t: ^testing.T, e: tape.Error, want: typed.Typed_Refusal, what: string, loc := #caller_location) {
 	f, is_fault := e.(tape.Fault)
 	if !testing.expectf(t, is_fault && f.kind == .Refused, "%s: got %v, wanted %v", what, e, want, loc = loc) {
 		return
 	}
-	testing.expectf(t, cbor.Typed_Refusal(f.detail) == want, "%s: got %v, wanted %v", what, cbor.Typed_Refusal(f.detail), want, loc = loc)
+	testing.expectf(t, typed.Typed_Refusal(f.detail) == want, "%s: got %v, wanted %v", what, typed.Typed_Refusal(f.detail), want, loc = loc)
 }
 
 // A value read whole is the bytes of its item: a string with its head, and a string in chunks with its break. The tags
@@ -178,7 +179,7 @@ numbers_read_by_value :: proc(t: ^testing.T) {
 	}
 	refused := [?]struct {
 		hex:  string,
-		want: cbor.Typed_Refusal,
+		want: typed.Typed_Refusal,
 	} {
 		{"c2 49 010000000000000000", .Above_Maximum},
 		{"c3 49 010000000000000000", .Below_Minimum},
@@ -315,7 +316,7 @@ tags_read_as_the_item_they_hold :: proc(t: ^testing.T) {
 	}
 	refused := [?]struct {
 		hex:  string,
-		want: cbor.Typed_Refusal,
+		want: typed.Typed_Refusal,
 	} {
 		{"6a 323031332d30332d3231", .Bad_Date_Time},
 		{"f5", .Expected_Date_Time},

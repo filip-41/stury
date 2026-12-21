@@ -111,10 +111,13 @@ format_value :: proc(m: ^Machine, name: string, v: query.Value) -> (res: query.V
 
 @(private)
 base_fault_text :: proc(fault: query.Decode_Fault, base: string) -> string {
-	if fault == .Lone_Digit {
-		return " trailing base64 byte found"
+	switch base {
+	case "base32":
+		return " trailing base32 byte found" if fault == .Lone_Digit else " is not valid base32 data"
+	case "base64url":
+		return " trailing base64url byte found" if fault == .Lone_Digit else " is not valid base64url data"
 	}
-	return " is not valid base64 data" if base == "base64" else " is not valid base32 data"
+	return " trailing base64 byte found" if fault == .Lone_Digit else " is not valid base64 data"
 }
 
 @(private = "file")

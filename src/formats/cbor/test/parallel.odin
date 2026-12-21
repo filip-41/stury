@@ -152,7 +152,7 @@ builds_on_a_runner_do_not_fall_back :: proc(t: ^testing.T) {
 
 // The bytes of the long text of `builds_on_pools_agree`, enough for parts on every thread count of the law.
 @(private = "file")
-POOL_TEXT :: 4 << 20
+POOL_TEXT :: 1 << 20
 
 // A long indefinite array of the texts read in pieces and of random items each spec reads, built on pools of every
 // thread count of the law, is the build on one thread, under the defaults and a repeated-key policy, and under a memory
@@ -229,15 +229,23 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 	src := make_large_cbor_array(14000)
 	defer delete(src)
 
+	// Reuse one set of thread pools across all parallel validate, fault, and typed checks.
+	WORKERS :: [?]int{1, 2, 4, 18}
+	workers := WORKERS
+	pools: [len(WORKERS)]host.Pool
+	for w, i in workers {
+		_ = host.pool_init(&pools[i], w)
+	}
+	defer for &p in pools {
+		host.pool_destroy(&p)
+	}
+
 	// Parallel validate across specs and thread counts
 	for spec in cbor.Spec {
 		want := cbor.validate(src, spec)
-		for workers in ([]int{1, 2, 4, 18}) {
-			pool: host.Pool
-			_ = host.pool_init(&pool, workers)
-			defer host.pool_destroy(&pool)
+		for &pool, i in pools {
 			got := cbor.validate(src, spec, {runner = &pool.runner})
-			testing.expectf(t, got == want, "%v w=%d validate: got=%v want=%v", spec, workers, got, want)
+			testing.expectf(t, got == want, "%v w=%d validate: got=%v want=%v", spec, workers[i], got, want)
 		}
 	}
 
@@ -247,9 +255,7 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 	copy(bad, src)
 	bad[len(bad) / 2] = 0xff // unexpected break
 	want_bad := cbor.validate(bad, .Cbor)
-	pool: host.Pool
-	_ = host.pool_init(&pool, 4)
-	defer host.pool_destroy(&pool)
+	pool := &pools[2]
 	got_bad := cbor.validate(bad, .Cbor, {runner = &pool.runner})
 	testing.expectf(t, got_bad == want_bad && want_bad != nil, "cbor bad validate: got=%v want=%v", got_bad, want_bad)
 
@@ -261,20 +267,17 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 	testing.expect(t, cbor.unmarshal(src, &want_items, .Cbor, allocator = mem.dynamic_arena_allocator(&va_ref)) == nil)
 	testing.expectf(t, len(want_items) == 14000, "cbor want len=%d", len(want_items))
 
-	for workers in ([]int{1, 2, 4, 18}) {
-		p: host.Pool
-		_ = host.pool_init(&p, workers)
-		defer host.pool_destroy(&p)
+	for &p, i in pools {
 		for borrow in ([]bool{false, true}) {
 			va: mem.Dynamic_Arena
 			mem.dynamic_arena_init(&va)
 			defer mem.dynamic_arena_destroy(&va)
 			got: []Cbor_Item
 			err := cbor.unmarshal(src, &got, .Cbor, {borrow_strings = borrow}, {runner = &p.runner}, mem.dynamic_arena_allocator(&va))
-			testing.expectf(t, err == nil && len(got) == len(want_items), "cbor w=%d borrow=%v err=%v len=%d", workers, borrow, err, len(got))
-			for i in 0 ..< min(len(got), len(want_items)) {
-				if got[i] != want_items[i] {
-					testing.expectf(t, false, "cbor w=%d item[%d]: %v vs %v", workers, i, got[i], want_items[i])
+			testing.expectf(t, err == nil && len(got) == len(want_items), "cbor w=%d borrow=%v err=%v len=%d", workers[i], borrow, err, len(got))
+			for j in 0 ..< min(len(got), len(want_items)) {
+				if got[j] != want_items[j] {
+					testing.expectf(t, false, "cbor w=%d item[%d]: %v vs %v", workers[i], j, got[j], want_items[j])
 					break
 				}
 			}

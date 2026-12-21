@@ -97,13 +97,17 @@ concatenated_streams_skip_bad_documents_and_window_pieces :: proc(t: ^testing.T)
 	_ = yaml.records_validate(&mb, recs[:])
 	testing.expect(t, mb.err != nil)
 
-	// Pieces windowed concatenated stream across bad & good docs.
+	// Pieces windowed concatenated stream (separately allocated windows with `skip_bad` for BUG-1/BUG-5).
 	b := strings.builder_make(context.temp_allocator)
 	for i in 0 ..< 40 {
 		if i > 0 {
 			strings.write_string(&b, "---\n")
 		}
-		fmt.sbprintf(&b, "idx: %d\npayload: \"val-%d\"\n", i, i)
+		if i == 10 {
+			strings.write_string(&b, "\xef\xbb\xbfbad: \"\x01\"\n")
+		} else {
+			fmt.sbprintf(&b, "idx: %d\npayload: \"val-%d\"\n", i, i)
+		}
 	}
 	full := transmute([]u8)strings.to_string(b)
 	p := tape.Pieces{allocator = context.allocator}
@@ -111,24 +115,48 @@ concatenated_streams_skip_bad_documents_and_window_pieces :: proc(t: ^testing.T)
 	step := 37
 	end := min(step, len(full))
 	p.last = end == len(full)
-	rp := yaml.records_open(full[:end], .Concatenated, .Yaml_1_2, {pieces = &p})
+	win0 := make([]u8, end, context.temp_allocator)
+	copy(win0, full[:end])
+	rp := yaml.records_open(win0, .Concatenated, .Yaml_1_2, {pieces = &p})
+	rp.skip_bad = true
 	defer tape.destroy(&rp)
 	total := 0
 	for {
 		chunk: [4]tape.Record
 		k := yaml.records_next(&rp, chunk[:])
 		total += k
-		if !p.more || p.last {
+		if k == 0 && (!p.more || p.last) {
 			break
+		}
+		if !p.more && !p.last {
+			continue
+		}
+		if p.last {
+			if k == 0 { break }
+			continue
 		}
 		start := int(p.keep)
 		next_end := min(end + step, len(full))
 		p.from, p.last = p.keep, next_end == len(full)
 		end = next_end
-		expect_nil(t, tape.records_window(&rp, full[start:end]))
+		win := make([]u8, end - start, context.temp_allocator)
+		copy(win, full[start:end])
+		expect_nil(t, tape.records_window(&rp, win))
 	}
 	expect_nil(t, rp.err)
 	testing.expect_value(t, total, 40)
+	// BUG-5: BOM-prefixed faulting doc 1 recovers doc 2 under skip_bad.
+	bom_r := yaml.records_open(transmute([]u8)string("\xef\xbb\xbfa: [unclosed\n---\nb: 2\n"), .Concatenated)
+	bom_r.skip_bad = true
+	defer tape.destroy(&bom_r)
+	testing.expect_value(t, yaml.records_next(&bom_r, recs[:]), 2)
+	testing.expect(t, recs[0].err != nil && recs[1].err == nil)
+	// BUG-4: members_open uses caller allocator and maps memory budget error.
+	m_r := yaml.records_open(transmute([]u8)string("a: {x: 1}\nb: {y: 2}\n"), .Members, .Yaml_1_2, {budget = {memory = 1}})
+	defer tape.destroy(&m_r)
+	testing.expect_value(t, yaml.records_next(&m_r, recs[:], context.allocator), 0)
+	_, m_ok := m_r.err.(tape.Exceeded)
+	testing.expect(t, m_ok)
 }
 
 @(test)
@@ -191,28 +219,18 @@ elements_and_members_records_at_paths :: proc(t: ^testing.T) {
 	testing.expect_value(t, yaml.records_scan(&rf_ref, &dk, recs[:], docs[:]), 0)
 	testing.expect_value(t, rf_ref.err, tape.Error(tape.Bad_Option{"dups"}))
 
-	rf_first := yaml.records_open(dup_mem, .Members, .Yaml_1_2, {dups = .First}, {tape.Name("m")})
-	defer tape.destroy(&rf_first)
-	nf := yaml.records_scan(&rf_first, &dk, recs[:], docs[:])
-	testing.expect_value(t, nf, 1)
-	expect_nil(t, rf_first.err)
-	kn0, kp0, _ := tape.answer({&docs[0], nil}, 0, 0)
-	kv0, kok0 := tape.node_number(&docs[0], kn0)
-	testing.expect(t, kp0 == .Found && kok0 && kv0 == spell.Number{1, .Int})
-	for &sd in docs[:nf] {
-		tape.destroy(&sd)
-	}
-
-	rf_last := yaml.records_open(dup_mem, .Members, .Yaml_1_2, {dups = .Last}, {tape.Name("m")})
-	defer tape.destroy(&rf_last)
-	nl := yaml.records_scan(&rf_last, &dk, recs[:], docs[:])
-	testing.expect_value(t, nl, 1)
-	expect_nil(t, rf_last.err)
-	kn1, kp1, _ := tape.answer({&docs[0], nil}, 0, 0)
-	kv1, kok1 := tape.node_number(&docs[0], kn1)
-	testing.expect(t, kp1 == .Found && kok1 && kv1 == spell.Number{2, .Int})
-	for &sd in docs[:nl] {
-		tape.destroy(&sd)
+	for tc in ([?]struct{ dups: tape.Duplicates, want: u64 }{{.First, 1}, {.Last, 2}}) {
+		rf := yaml.records_open(dup_mem, .Members, .Yaml_1_2, {dups = tc.dups}, {tape.Name("m")})
+		defer tape.destroy(&rf)
+		nr := yaml.records_scan(&rf, &dk, recs[:], docs[:])
+		testing.expect_value(t, nr, 1)
+		expect_nil(t, rf.err)
+		kn, kp, _ := tape.answer({&docs[0], nil}, 0, 0)
+		kv, kok := tape.node_number(&docs[0], kn)
+		testing.expect(t, kp == .Found && kok && kv == spell.Number{tc.want, .Int})
+		for &sd in docs[:nr] {
+			tape.destroy(&sd)
+		}
 	}
 }
 
@@ -257,8 +275,7 @@ parallel_concatenated_streams_agree_with_serial :: proc(t: ^testing.T) {
 	// 3. Scan: batched parallel vs serial agreement on every document.
 	{
 		p_id := []tape.Step{tape.Name("id")}
-		p_svc := []tape.Step{tape.Name("service")}
-		demand, derr := tape.demand_of({p_id, p_svc})
+		demand, derr := tape.demand_of({p_id})
 		testing.expect(t, derr == nil)
 		defer tape.destroy(&demand)
 		rs := yaml.records_open(src, .Concatenated)
@@ -294,7 +311,7 @@ parallel_concatenated_streams_agree_with_serial :: proc(t: ^testing.T) {
 		bad_sb: strings.Builder
 		strings.builder_init_len_cap(&bad_sb, 0, 260 * 1024)
 		defer strings.builder_destroy(&bad_sb)
-		for i in 0 ..< 1400 {
+		for i in 0 ..< 1550 {
 			strings.write_string(&bad_sb, "---\n")
 			if i == 700 {
 				strings.write_string(&bad_sb, "broken: \"unclosed quote\n")

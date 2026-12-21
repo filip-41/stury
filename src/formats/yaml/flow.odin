@@ -55,25 +55,25 @@ flow_lines :: proc(p: ^Parser, n: int, after_value: bool) -> bool #no_bounds_che
 
 @(private)
 flow_is_key :: proc "contextless" (p: ^Parser, block: bool) -> bool #no_bounds_check {
-	if !closer_then_colon(p) {
-		return false
-	}
+	n := u64(len(p.src))
 	i := p.pos
 	depth := 0
-	prev := u8('[')
-	for i < u64(len(p.src)) && i - p.pos <= KEY_MAX && !is_break(p.src[i]) {
+	quote_ok := true
+	for i < n && i - p.pos <= KEY_MAX && !is_break(p.src[i]) {
 		b := p.src[i]
 		switch b {
 		case '[', '{':
 			depth += 1
+			quote_ok = true
+			i += 1
 		case ']', '}':
 			depth -= 1
+			i += 1
 			if depth == 0 {
-				i += 1
 				if i - p.pos > KEY_MAX {
 					return false
 				}
-				for i < u64(len(p.src)) && is_white(p.src[i]) {
+				for i < n && is_white(p.src[i]) {
 					i += 1
 				}
 				if at(p, i) != ':' {
@@ -81,59 +81,34 @@ flow_is_key :: proc "contextless" (p: ^Parser, block: bool) -> bool #no_bounds_c
 				}
 				return !block || is_space_at(p, i + 1)
 			}
-		case '"', '\'':
-			if prev == '[' || prev == '{' || prev == ',' || prev == ':' || prev == '?' {
+			quote_ok = false
+		case ',', ':', '?', ' ', '\t':
+			quote_ok = true
+			i += 1
+		case '!', '&':
+			if quote_ok {
 				i += 1
-				for i < u64(len(p.src)) && !is_break(p.src[i]) && p.src[i] != b {
-					if b == '"' && p.src[i] == '\\' {
-						i += 1
-					}
+				for i < n && !is_white(p.src[i]) && !is_break(p.src[i]) && !is_flow_indicator(p.src[i]) {
 					i += 1
 				}
-				if i >= u64(len(p.src)) || is_break(p.src[i]) {
+			} else {
+				i += 1
+			}
+		case '"', '\'':
+			if quote_ok {
+				next, ok := flow_skip_quoted(p.src, i, n, true)
+				if !ok {
 					return false
 				}
+				i = next
+				quote_ok = false
+			} else {
+				i += 1
 			}
+		case:
+			quote_ok = false
+			i += 1
 		}
-		if !is_white(b) {
-			prev = b
-		}
-		i += 1
-	}
-	return false
-}
-
-@(private)
-closer_then_colon :: proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
-	n := u64(len(p.src))
-	i := p.pos
-	for i < n {
-		if i - p.pos > KEY_MAX {
-			return false
-		}
-		base := i &~ 63
-		brk, colon: u64
-		if i == p.pos {
-			m := masks_at(p, i)
-			brk, colon = m.brk | m.end, m.colon
-		} else {
-			brk, colon = breaks_and_colons(p.src, base)
-		}
-		live := ~u64(0) << (i - base)
-		stop := brk & live
-		for colons := colon & live & before_first(stop); colons != 0; colons &= colons - 1 {
-			j := base + lane(colons)
-			for j > p.pos && is_white(p.src[j - 1]) {
-				j -= 1
-			}
-			if j > p.pos && (p.src[j - 1] == ']' || p.src[j - 1] == '}') {
-				return true
-			}
-		}
-		if stop != 0 {
-			return false
-		}
-		i = base + 64
 	}
 	return false
 }
@@ -224,7 +199,8 @@ read_flow :: proc(p: ^Parser) -> bool #no_bounds_check {
 			flow_space(p, n, false) or_return
 			step_kind = flow_pair_end(p, n, true) or_return
 		case .Pair_Value:
-			step_kind = flow_pair_close(p) or_return
+			step_kind = .Entry_Done
+			emit(p, tape.Token{p.last_end, 0, .End, .Value, 0}) or_return
 		case .Map_Key:
 			step_kind = flow_map_value(p, n, f.explicit, true) or_return
 		}
@@ -239,12 +215,13 @@ flow_done :: proc(p: ^Parser) -> bool {
 	case .Key_Line:
 		return finish_line(p, false)
 	case .Key:
+		check_staged_key(p, p.flow_key_lo, p.flow_key_ls, false) or_return
 		return key_colon(p, p.flow_n)
 	case .Known_Key:
 		skip_ws(p)
 		return map_value(p, p.flow_n)
 	}
-	return true
+	unreachable()
 }
 
 @(private)
@@ -265,8 +242,13 @@ flow_nest :: proc(p: ^Parser, role: tape.Role, then: Flow_Step) -> bool #no_boun
 }
 
 @(private)
+colon_ends_plain :: #force_inline proc "contextless" (p: ^Parser, i: u64, flow: bool) -> bool #no_bounds_check {
+	return is_space_at(p, i + 1) || flow && is_flow_indicator(at(p, i + 1))
+}
+
+@(private)
 flow_colon :: #force_inline proc "contextless" (p: ^Parser, json_like: bool) -> bool {
-	return at(p, p.pos) == ':' && (json_like || is_space_at(p, p.pos + 1) || is_flow_indicator(at(p, p.pos + 1)))
+	return at(p, p.pos) == ':' && (json_like || colon_ends_plain(p, p.pos, true))
 }
 
 @(private)
@@ -369,21 +351,11 @@ flow_seq_entry :: proc(p: ^Parser, n: int) -> (next_step: Flow_Step, ok: bool) {
 		return .Entry_Done, emit(p, empty_plain_token(p.pos, .Value))
 	}
 	line := p.ls
-	clear(&p.stage)
-	p.staging = true
-	emit_props(p, &props) or_return
-	key_idx := len(p.stage)
-	node_lo := p.pos
-	lines := parse_scalar_node(p, n, .Value, true, true) or_return
+	node_lo, key_idx, lines := stage_scalar_key(p, n, &props, true) or_return
 	json_like := c == '"' || c == '\''
 	skip_ws(p)
 	if flow_colon(p, json_like) {
-		if lines || p.ls != line {
-			return .Entry, fault(p, node_lo, .Bad_Char, .Multiline_Key)
-		}
-		if p.pos - node_lo > KEY_MAX {
-			return .Entry, fault(p, node_lo, .Bad_Char, .Key_Too_Long)
-		}
+		check_staged_key(p, node_lo, line, lines) or_return
 		p.staging = false
 		emit(p, tape.Token{lo, 0, .Object, .Value, 0}) or_return
 		flush_stage(p, key_idx) or_return
@@ -398,11 +370,6 @@ flow_pair_end :: proc(p: ^Parser, n: int, json_like: bool) -> (next_step: Flow_S
 	if nested {
 		return .Entry, true
 	}
-	return flow_pair_close(p)
-}
-
-@(private)
-flow_pair_close :: proc(p: ^Parser) -> (next_step: Flow_Step, ok: bool) {
 	return .Entry_Done, emit(p, tape.Token{p.last_end, 0, .End, .Value, 0})
 }
 

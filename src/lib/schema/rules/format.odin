@@ -60,8 +60,8 @@ format_valid :: proc(fmt: String_Format, s: string, scratch := context.allocator
 	case .Idn_Email:             return mailbox_valid(s, true), false
 	case .Hostname:              return domain_valid(s, false), false
 	case .Idn_Hostname:          return domain_valid(s, true), false
-	case .Ipv4:                  return ipv4_valid(s), false
-	case .Ipv6:                  return ipv6_valid(s), false
+	case .Ipv4:                  _, ok = spell.parse_ip4(s); return ok, false
+	case .Ipv6:                  _, ok = spell.parse_ip6(s); return ok, false
 	case .Uri:                   return uri_valid(s, false, false), false
 	case .Uri_Reference:         return uri_valid(s, false, true), false
 	case .Iri:                   return uri_valid(s, true, false), false
@@ -131,66 +131,6 @@ duration_units :: proc "contextless" (r: ^string, order: string) -> bool {
 		}
 	}
 	return false
-}
-
-// RFC 2673 §3.2 dotted-quad IPv4 address (`7..=15` bytes, no leading zeros).
-@(private, require_results)
-ipv4_valid :: proc "contextless" (s: string) -> bool {
-	if len(s) < 7 || len(s) > 15 { return false }
-	i := 0
-	for part in 0 ..< 4 {
-		if part > 0 {
-			if i >= len(s) || s[i] != '.' { return false }
-			i += 1
-		}
-		start := i
-		val := 0
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			val = val * 10 + int(s[i] - '0')
-			i += 1
-			if i - start > 3 || val > 255 { return false }
-		}
-		if i == start || (i - start > 1 && s[start] == '0') { return false }
-	}
-	return i == len(s)
-}
-
-// RFC 4291 §2.2 IPv6 address (`2..=45` bytes, no zone IDs).
-@(private, require_results)
-ipv6_valid :: proc "contextless" (s: string) -> bool {
-	if len(s) < 2 || len(s) > 45 { return false }
-	groups := 0
-	has_gap := false
-	i := 0
-	if s[0] == ':' {
-		if s[1] != ':' { return false }
-		has_gap = true
-		i = 2
-		if i == len(s) { return true }
-	}
-	for i < len(s) {
-		if groups == 8 { return false }
-		start := i
-		for i < len(s) && spell.HEX_NIBBLE[s[i]] < 16 { i += 1 }
-		if i < len(s) && s[i] == '.' {
-			if !ipv4_valid(s[start:]) { return false }
-			groups += 2
-			break
-		}
-		if i == start || i - start > 4 { return false }
-		groups += 1
-		if i == len(s) { break }
-		if s[i] != ':' { return false }
-		i += 1
-		if i == len(s) { return false }
-		if s[i] == ':' {
-			if has_gap { return false }
-			has_gap = true
-			i += 1
-			if i == len(s) { break }
-		}
-	}
-	return groups <= 7 if has_gap else groups == 8
 }
 
 // RFC 4122 / 9562 syntax-only UUID (`8-4-4-4-12` ASCII hex).

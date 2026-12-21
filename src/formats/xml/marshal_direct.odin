@@ -216,17 +216,22 @@ marshal_direct_mode :: #force_no_inline proc(
 			return buf, p, limit
 		}
 		fx.has_leaf_tag = false
-		if uintptr(p) > uintptr(buf) && p[-1] == 0 {
-			fx.refused = true
-			return buf, p, limit
-		}
-		if uintptr(p) >= uintptr(buf) + 2 && p[-2] == '/' && p[-1] == '>' {
+		if _, hit := check_leaf_sentinel(fx, buf, p); hit {
 			return buf, p, limit
 		}
 		tag := fx.leaf_tag
 		need := int(tag.size) + 1 if tag.bracketed else int(tag.size) + 3
 		nbuf, np, nlimit := xml_ensure(fx, buf, p, limit, need + 16)
 		return nbuf, xml_write_close(np, tag), nlimit
+	}
+
+	begin_leaf :: #force_inline proc(fx: ^Fast_Xml, buf, p, limit: [^]u8, aux: ^u32) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+		if aux^ == 0 {
+			aux^ = 1
+			fx.has_leaf_tag = false
+			return buf, p, limit
+		}
+		return close_leaf(fx, buf, p, limit)
 	}
 
 	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
@@ -274,20 +279,14 @@ marshal_direct_mode :: #force_no_inline proc(
 	}
 
 	put_fast_key :: #force_inline proc(fx: ^Fast_Xml, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		buf, p, limit := buf, p, limit
-		if aux^ == 0 {
-			aux^ = 1
-			fx.has_leaf_tag = false
-		} else {
-			buf, p, limit = close_leaf(fx, buf, p, limit)
-		}
-		p = p[typed.put_fast_bytes(p, src, size):]
+		nbuf, np, nlimit := begin_leaf(fx, buf, p, limit, aux)
+		np = np[typed.put_fast_bytes(np, src, size):]
 		tag := Xml_Tag{data = src, size = u32(size), bracketed = true}
 		fx.tag_stack[depth] = tag
 		fx.tag_stack[depth + 1] = tag
 		fx.leaf_tag = tag
 		fx.has_leaf_tag = true
-		return buf, p, limit
+		return nbuf, np, nlimit
 	}
 
 	put_member_key :: #force_inline proc(fx: ^Fast_Xml, pv: struct{}, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
@@ -296,24 +295,18 @@ marshal_direct_mode :: #force_no_inline proc(
 		if len(name) == 0 || name == tape.TEXT_KEY || !is_name(name) {
 			return buf, p, limit, false
 		}
-		buf, p, limit := buf, p, limit
-		if aux^ == 0 {
-			aux^ = 1
-			fx.has_leaf_tag = false
-		} else {
-			buf, p, limit = close_leaf(fx, buf, p, limit)
-			if fx.refused {
-				return buf, p, limit, false
-			}
+		nbuf, np, nlimit := begin_leaf(fx, buf, p, limit, aux)
+		if fx.refused {
+			return nbuf, np, nlimit, false
 		}
 		tag := Xml_Tag{data = raw_data(name), size = u32(len(name)), bracketed = false}
-		buf, p, limit = xml_ensure(fx, buf, p, limit, len(name) + 2 + 16)
-		p = xml_write_open(p, tag)
+		nbuf, np, nlimit = xml_ensure(fx, nbuf, np, nlimit, len(name) + 2 + 16)
+		np = xml_write_open(np, tag)
 		fx.tag_stack[depth] = tag
 		fx.tag_stack[depth + 1] = tag
 		fx.leaf_tag = tag
 		fx.has_leaf_tag = true
-		return buf, p, limit, true
+		return nbuf, np, nlimit, true
 	}
 
 	put_key_lead :: #force_inline proc(_: ^Fast_Xml, buf, p, limit: [^]u8, _: ^u32, _: int) -> ([^]u8, [^]u8, [^]u8, bool) { return buf, p, limit, false }
@@ -349,15 +342,24 @@ xml_sync_cursor :: #force_inline proc "contextless" (fx: ^Fast_Xml, buf, p: [^]u
 // self-closing null tag) while `p` still points into the pre-flush bytes; otherwise a sink flush resets `p == buf`
 // and `close_leaf` would miss the sentinel.
 @(private = "file")
+check_leaf_sentinel :: #force_inline proc "contextless" (fx: ^Fast_Xml, buf, p: [^]u8) -> ([^]u8, bool) #no_bounds_check {
+	if uintptr(p) > uintptr(buf) && p[-1] == 0 {
+		fx.refused = true
+		return p[-1:], true
+	}
+	if uintptr(p) >= uintptr(buf) + 2 && p[-2] == '/' && p[-1] == '>' {
+		return p, true
+	}
+	return p, false
+}
+
+@(private = "file")
 xml_grow :: #force_inline proc(fx: ^Fast_Xml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	p := p
 	if fx.has_leaf_tag {
-		if uintptr(p) > uintptr(buf) && p[-1] == 0 {
-			fx.refused = true
+		if np, hit := check_leaf_sentinel(fx, buf, p); hit {
 			fx.has_leaf_tag = false
-			p = p[-1:]
-		} else if uintptr(p) >= uintptr(buf) + 2 && p[-2] == '/' && p[-1] == '>' {
-			fx.has_leaf_tag = false
+			p = np
 		}
 	}
 	return write.fast_grow(&fx.fast, buf, p, need, slop)
@@ -417,78 +419,21 @@ xml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) 
 	if n == 0 || n > XML_INLINE_STR_MAX {
 		return 0
 	}
-	src := raw_data(s)
-	when !kernel.NO_SIMD && ODIN_ENDIAN == .Little {
-		if n < 16 {
-			v, live, ok := kernel.head16(src, n)
-			if ok {
-				v = simd.select(simd.lanes_ne(live, XML_V(0)), v, XML_PAD)
-				if !kernel.any_lane16(xml_dirty16(v)) {
-					kernel.store16(p, v)
-					return n
-				}
-				return 0
-			}
-			if n >= 8 {
-				a := intrinsics.unaligned_load((^u64)(src))
-				b := intrinsics.unaligned_load((^u64)(src[n - 8:]))
-				if !xml_swar_dirty(a) && !xml_swar_dirty(b) {
-					intrinsics.unaligned_store((^u64)(p), a)
-					intrinsics.unaligned_store((^u64)(p[n - 8:]), b)
-					return n
-				}
-				return 0
-			}
-			for i in 0 ..< n {
-				c := src[i]
-				if c < 0x20 || c >= 0x80 || c == '&' || c == '<' || c == '>' {
-					return 0
-				}
-				p[i] = c
-			}
-			return n
-		}
-		if n <= 32 {
-			v0 := kernel.load16(src)
-			v1 := kernel.load16(src[n - 16:])
-			if !kernel.any_lane16(xml_dirty16(v0) | xml_dirty16(v1)) {
-				kernel.store16(p, v0)
-				kernel.store16(p[n - 16:], v1)
-				return n
-			}
-			return 0
-		}
-		dirty := XML_V(0)
-		i := 0
-		for ; i + 16 < n; i += 16 {
-			v := kernel.load16(src[i:])
-			kernel.store16(p[i:], v)
-			dirty |= xml_dirty16(v)
-		}
-		tail := kernel.load16(src[n - 16:])
-		kernel.store16(p[n - 16:], tail)
-		dirty |= xml_dirty16(tail)
-		return n if !kernel.any_lane16(dirty) else 0
-	} else {
-		i := 0
-		when ODIN_ENDIAN == .Little {
-			for ; i + 8 <= n; i += 8 {
-				w := intrinsics.unaligned_load((^u64)(src[i:]))
-				if xml_swar_dirty(w) {
-					return 0
-				}
-				intrinsics.unaligned_store((^u64)(p[i:]), w)
-			}
-		}
-		for ; i < n; i += 1 {
-			c := src[i]
-			if c < 0x20 || c >= 0x80 || c == '&' || c == '<' || c == '>' {
-				return 0
-			}
-			p[i] = c
-		}
-		return n
+	pad: #simd[16]u8
+	when !kernel.NO_SIMD {
+		pad = XML_PAD
 	}
+	dirty16 :: #force_inline proc "contextless" (v: #simd[16]u8) -> #simd[16]u8 {
+		when !kernel.NO_SIMD {
+			return xml_dirty16(v)
+		} else {
+			return v
+		}
+	}
+	dirty_byte :: #force_inline proc "contextless" (c: u8) -> bool {
+		return c < 0x20 || c >= 0x80 || c == '&' || c == '<' || c == '>'
+	}
+	return kernel.copy_clean_ascii_inline(p, raw_data(s), n, pad, dirty16, xml_swar_dirty, dirty_byte, false)
 }
 
 // Validates UTF-8, rejects forbidden XML 1.0 control chars and U+FFFE/U+FFFF noncharacters, and writes `s` with XML

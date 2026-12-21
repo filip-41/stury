@@ -442,6 +442,8 @@ unmarshal_agrees_with_the_build :: proc(t: ^testing.T) {
 		.Toml_1_1 = LIST_1_1,
 	}
 	a: testkit.Typed_Agreement
+	src: [dynamic]u8
+	defer delete(src)
 	for list, spec in lists {
 		rest := list
 		for name in strings.split_lines_iterator(&rest) {
@@ -452,10 +454,9 @@ unmarshal_agrees_with_the_build :: proc(t: ^testing.T) {
 			if !found {
 				continue
 			}
-			src := make([]u8, len(data))
-			defer delete(src)
-			copy(src, data)
-			testkit.unmarshal_agrees(t, toml.reads(spec), toml.as(spec), read_value, src, {}, name, &a)
+			resize(&src, len(data))
+			copy(src[:], data)
+			testkit.unmarshal_agrees(t, toml.reads(spec), toml.as(spec), read_value, src[:], {}, name, &a)
 		}
 	}
 	testing.expectf(t, a.read > 400 && a.refused > 400, "%v", a)

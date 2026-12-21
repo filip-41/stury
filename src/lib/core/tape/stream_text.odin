@@ -196,3 +196,111 @@ lax_key_hash :: proc "contextless" (src: []u8, t: Token, seed: u64 = 0) -> u32 {
 	t_lax := Token{lo = t.lo, n = t.n, kind = .String, spelling = t.spelling | SPELLING_DECODE}
 	return stream_key_hash(src, t_lax, lax_text_run, lax_text_next, seed)
 }
+
+// Shared little-endian binary numeric kind packed into `tape.Node.spelling & NUMBER_KIND` (4 bits, 0..15).
+BIN_NUM_I8   :: u16(0)
+BIN_NUM_I16  :: u16(1)
+BIN_NUM_I32  :: u16(2)
+BIN_NUM_I64  :: u16(3)
+BIN_NUM_U8   :: u16(4)
+BIN_NUM_U16  :: u16(5)
+BIN_NUM_U32  :: u16(6)
+BIN_NUM_U64  :: u16(7)
+BIN_NUM_F16  :: u16(8)
+BIN_NUM_F32  :: u16(9)
+BIN_NUM_F64  :: u16(10)
+BIN_NUM_TEXT :: u16(11) // ASCII decimal number stored in decoded slab (Decimal128/256)
+
+@(private = "file", rodata)
+BIN_NUM_WIDTHS := [BIN_NUM_TEXT]u8{1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8}
+
+zero_bounds :: proc "contextless" (src: []u8, t: Token) -> (head, tail: u8) {
+	_, _ = src, t
+	return 0, 0
+}
+
+root_close_end :: proc "contextless" (doc: ^Document, at: Node_Index) -> (u64, bool) {
+	if at == ROOT {
+		return doc.root_close, true
+	}
+	return 0, false
+}
+
+// Zero-copy little-endian decode of a binary numeric node directly from `doc.src`.
+binary_number_value :: proc "contextless" (src: []u8, t: Node) -> spell.Number #no_bounds_check {
+	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
+		return {}
+	}
+	p := raw_data(src)[t.lo:]
+	switch t.spelling & NUMBER_KIND {
+	case BIN_NUM_I32:
+		if t.n < 4 { return {} }
+		return {u64(i64(intrinsics.unaligned_load((^i32le)(p)))), .Int}
+	case BIN_NUM_I64:
+		if t.n < 8 { return {} }
+		return {u64(i64(intrinsics.unaligned_load((^i64le)(p)))), .Int}
+	case BIN_NUM_U32:
+		if t.n < 4 { return {} }
+		return {u64(u32(intrinsics.unaligned_load((^u32le)(p)))), .Int}
+	case BIN_NUM_U64:
+		if t.n < 8 { return {} }
+		u := u64(intrinsics.unaligned_load((^u64le)(p)))
+		return {u, .Int if u <= u64(max(i64)) else .Uint}
+	case BIN_NUM_F32:
+		if t.n < 4 { return {} }
+		bits := u32(intrinsics.unaligned_load((^u32le)(p)))
+		return {transmute(u64)f64(transmute(f32)bits), .Float}
+	case BIN_NUM_F64:
+		if t.n < 8 { return {} }
+		bits := u64(intrinsics.unaligned_load((^u64le)(p)))
+		return {bits, .Float}
+	case BIN_NUM_I8:
+		if t.n < 1 { return {} }
+		return {u64(i64(i8(p[0]))), .Int}
+	case BIN_NUM_I16:
+		if t.n < 2 { return {} }
+		return {u64(i64(intrinsics.unaligned_load((^i16le)(p)))), .Int}
+	case BIN_NUM_U8:
+		if t.n < 1 { return {} }
+		return {u64(p[0]), .Int}
+	case BIN_NUM_U16:
+		if t.n < 2 { return {} }
+		return {u64(u16(intrinsics.unaligned_load((^u16le)(p)))), .Int}
+	case BIN_NUM_F16:
+		if t.n < 2 { return {} }
+		bits := u16(intrinsics.unaligned_load((^u16le)(p)))
+		return {transmute(u64)f64(transmute(f16)bits), .Float}
+	case BIN_NUM_TEXT:
+		num, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
+		return num
+	}
+	return {}
+}
+
+binary_text_decoded :: proc "contextless" (src: []u8, t: Node, buf: []u8, _: ^Format_Ext) -> (s: string, ok: bool) #no_bounds_check {
+	if t.kind == .Number {
+		if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
+			return "", false
+		}
+		nk := t.spelling & NUMBER_KIND
+		if nk == BIN_NUM_TEXT {
+			return string(src[t.lo:][:t.n]), true
+		}
+		if nk >= BIN_NUM_TEXT || u64(t.n) < u64(BIN_NUM_WIDTHS[nk]) {
+			return "", false
+		}
+		return spell.format_number_text(binary_number_value(src, t), buf)
+	}
+	return lax_text_decode(src, t, buf)
+}
+
+binary_decode_room :: proc "contextless" (src: []u8, t: Node, _: ^Format_Ext) -> int {
+	if t.kind == .Number {
+		nk := t.spelling & NUMBER_KIND
+		if nk == BIN_NUM_TEXT {
+			return -1 if u64(t.n) > u64(max(int)) else int(t.n)
+		}
+		return 40 if nk >= BIN_NUM_F16 else 24
+	}
+	return room_lax(src, t, nil)
+}

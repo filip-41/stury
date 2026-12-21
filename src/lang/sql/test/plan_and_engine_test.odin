@@ -266,28 +266,26 @@ engine_route_decisions_and_explain :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+feed_json_lines :: proc(t: ^testing.T, r: ^sql.Run, h: ^query.Heap, lines: []string, col: ^Collected) {
+	for line in lines {
+		doc, derr := json.build(transmute([]u8)line, .Json)
+		testing.expect(t, derr == nil)
+		row, _ := query.document_value(h, doc, true)
+		end := sql.run_doc(r, row, true, collect_cb, col)
+		query.release(h, row)
+		testing.expect_value(t, end, query.Run_End.Done)
+	}
+}
+
 @(test)
 budgets_cancel_compile_errors_and_reusable_run :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Compile errors: syntax, aggregate in WHERE, unknown table qualifier in table.*, excessive depth.
-	{
-		p1, e1 := sql.compile(`SELECT FROM`)
-		defer sql.destroy_program(p1)
-		testing.expect_value(t, e1.kind, query.Compile_Error_Kind.Syntax)
-
-		p2, e2 := sql.compile(`SELECT id FROM _ WHERE COUNT(*) > 1`)
-		defer sql.destroy_program(p2)
-		testing.expect_value(t, e2.kind, query.Compile_Error_Kind.Semantic)
-
-		p3, e3 := sql.compile(`SELECT ghost.* FROM _ a`)
-		defer sql.destroy_program(p3)
-		testing.expect_value(t, e3.kind, query.Compile_Error_Kind.Semantic)
-
-		p4, e4 := sql.compile(`SELECT (((((1))))) FROM _`, {max_depth = 3})
-		defer sql.destroy_program(p4)
-		testing.expect_value(t, e4.kind, query.Compile_Error_Kind.Depth)
-	}
+	expect_sql_compile_err(t, {`SELECT FROM`}, .Syntax)
+	expect_sql_compile_err(t, {`SELECT id FROM _ WHERE COUNT(*) > 1`, `SELECT ghost.* FROM _ a`}, .Semantic)
+	expect_sql_compile_err(t, {`SELECT (((((1))))) FROM _`}, .Depth, {max_depth = 3})
 
 	// Step budget exhaustion and cooperative cancel flag.
 	{
@@ -342,14 +340,7 @@ budgets_cancel_compile_errors_and_reusable_run :: proc(t: ^testing.T) {
 		defer destroy_collected(&col)
 
 		lines := [?]string{`{"k":"b","v":10}`, `{"k":"a","v":3}`, `{"k":"b","v":5}`}
-		for line in lines {
-			doc, derr := json.build(transmute([]u8)line, .Json)
-			testing.expect(t, derr == nil)
-			row, _ := query.document_value(&h, doc, true)
-			end := sql.run_doc(&run, row, true, collect_cb, &col)
-			query.release(&h, row)
-			testing.expect_value(t, end, query.Run_End.Done)
-		}
+		feed_json_lines(t, &run, &h, lines[:], &col)
 		fin := sql.run_finish(&run, collect_cb, &col)
 		testing.expect_value(t, fin, query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
@@ -364,9 +355,9 @@ budgets_cancel_compile_errors_and_reusable_run :: proc(t: ^testing.T) {
 group_table_merge_cross_heap_order_and_overflow_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Cross-heap algebraic merge preserves insertion order, NULL skipping, MIN/MAX, and AVG exact parity with serial.
+	// 1. Cross-heap algebraic merge preserves insertion order, NULL skipping, MIN/MAX, AVG, and Welford STDDEV/VAR parity.
 	{
-		prog, cerr := sql.compile(`SELECT k, COUNT(*) AS n, COUNT(v) AS nv, SUM(v) AS s, AVG(v) AS avg_v, MIN(v) AS mn, MAX(v) AS mx FROM _ GROUP BY k`)
+		prog, cerr := sql.compile(`SELECT k, COUNT(*) AS n, COUNT(v) AS nv, SUM(v) AS s, AVG(v) AS avg_v, MIN(v) AS mn, MAX(v) AS mx, STDDEV_SAMP(v) AS sd, VAR_POP(v) AS vp FROM _ GROUP BY k`)
 		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
@@ -387,19 +378,9 @@ group_table_merge_cross_heap_order_and_overflow_parity :: proc(t: ^testing.T) {
 		col_ser := Collected{h = &h_ser, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected(&col_ser)
 
-		feed_lines :: proc(t: ^testing.T, r: ^sql.Run, h: ^query.Heap, lines: []string, col: ^Collected) {
-			for line in lines {
-				doc, derr := json.build(transmute([]u8)line, .Json)
-				testing.expect(t, derr == nil)
-				row, _ := query.document_value(h, doc, true)
-				end := sql.run_doc(r, row, true, collect_cb, col)
-				query.release(h, row)
-				testing.expect_value(t, end, query.Run_End.Done)
-			}
-		}
-		feed_lines(t, &r_ser, &h_ser, chunk0[:], &col_ser)
-		feed_lines(t, &r_ser, &h_ser, chunk1[:], &col_ser)
-		feed_lines(t, &r_ser, &h_ser, chunk2[:], &col_ser)
+		feed_json_lines(t, &r_ser, &h_ser, chunk0[:], &col_ser)
+		feed_json_lines(t, &r_ser, &h_ser, chunk1[:], &col_ser)
+		feed_json_lines(t, &r_ser, &h_ser, chunk2[:], &col_ser)
 		testing.expect_value(t, sql.run_finish(&r_ser, collect_cb, &col_ser), query.Run_End.Done)
 
 		// Three separate worker heaps merged in order into destination heap `h_dst`.
@@ -421,7 +402,7 @@ group_table_merge_cross_heap_order_and_overflow_parity :: proc(t: ^testing.T) {
 			query.heap_init(&hw, context.allocator)
 			rw: sql.Run
 			testing.expect_value(t, sql.run_init(&rw, prog, &hw), query.Run_End.Done)
-			feed_lines(t, &rw, &hw, ch, &col_par)
+			feed_json_lines(t, &rw, &hw, ch, &col_par)
 			testing.expect_value(t, sql.run_merge_groups(&r_dst, &rw), query.Run_End.Done)
 			sql.run_destroy(&rw)
 			testing.expect_value(t, query.heap_live(&hw), u64(0))
@@ -451,12 +432,7 @@ group_table_merge_cross_heap_order_and_overflow_parity :: proc(t: ^testing.T) {
 		defer sql.run_destroy(&r_ser)
 		col_ser := Collected{h = &h_ser, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected(&col_ser)
-		for line in big_lines {
-			d, _ := json.build(transmute([]u8)line, .Json)
-			v, _ := query.document_value(&h_ser, d, true)
-			testing.expect_value(t, sql.run_doc(&r_ser, v, true, collect_cb, &col_ser), query.Run_End.Done)
-			query.release(&h_ser, v)
-		}
+		feed_json_lines(t, &r_ser, &h_ser, big_lines[:], &col_ser)
 		testing.expect_value(t, sql.run_finish(&r_ser, collect_cb, &col_ser), query.Run_End.Done)
 
 		h_dst: query.Heap
@@ -584,7 +560,6 @@ sql_fold_hints_and_stream_limit :: proc(t: ^testing.T) {
 		defer sql.destroy_program(prog)
 
 		testing.expect_value(t, prog.plan.hints.fold.kind, query.Fold_Kind.None)
-		testing.expect(t, !sql.is_metadata_count_star(prog))
 		dec := engine.decide(&prog.plan, engine.spec_of_id(.Json), .Lines, {avail_callbacks = {.Specified, .Emit_Total}})
 		testing.expect(t, dec.kind != .Fold)
 
@@ -602,18 +577,18 @@ sql_fold_hints_and_stream_limit :: proc(t: ^testing.T) {
 		defer destroy_collected(&col)
 
 		lines := [3]string{`{"id":1}`, `{"id":2}`, `{"id":3}`}
-		for line in lines {
-			doc, derr := json.build(transmute([]u8)line, .Json)
-			testing.expect(t, derr == nil)
-			row, _ := query.document_value(&h, doc, true)
-			end := sql.run_doc(&run, row, true, collect_cb, &col)
-			query.release(&h, row)
-			testing.expect_value(t, end, query.Run_End.Done)
-		}
+		feed_json_lines(t, &run, &h, lines[:], &col)
 		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 1)
 		if len(col.rows) == 1 {
 			testing.expect_value(t, col.rows[0], `{"count":1}`)
 		}
+	}
+	// 6. COUNT(*) FILTER (WHERE ...) must NOT emit `.Fold`.
+	{
+		pf, fe := sql.compile(`SELECT COUNT(*) FILTER (WHERE a > 0) AS n FROM _`)
+		testing.expect_value(t, fe.kind, query.Compile_Error_Kind.None)
+		defer sql.destroy_program(pf)
+		testing.expect_value(t, pf.plan.hints.fold.kind, query.Fold_Kind.None)
 	}
 }

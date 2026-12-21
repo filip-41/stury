@@ -192,26 +192,27 @@ probe_inner :: proc "contextless" (h: rawptr) -> rawptr {
 }
 
 @(private = "file")
-probe_kept :: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+probe_kept_impl :: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token, stubs: bool) -> (hook.Regs, hook.Action) {
 	i := (^Probe_Inner)(h)
 	context = i.outer.ctx
 	i.kept += 1
-	i.stubs = false
+	i.stubs = stubs
 	return probe_store(i.outer, s, t, inner_rooms_end(h)), .Next
+}
+
+@(private = "file")
+probe_kept :: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	return probe_kept_impl(h, s, t, false)
 }
 
 @(private = "file")
 probe_kept_stubs :: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-	i := (^Probe_Inner)(h)
-	context = i.outer.ctx
-	i.kept += 1
-	i.stubs = true
-	return probe_store(i.outer, s, t, inner_rooms_end(h)), .Next
+	return probe_kept_impl(h, s, t, true)
 }
 
 @(private = "file")
 inner_levels_held :: proc "contextless" (h: rawptr) -> int {
-	return (^Probe_Inner)(h).outer.levels
+	return probe_levels_held((^Probe_Inner)(h).outer)
 }
 
 @(private = "file")
@@ -301,6 +302,11 @@ key_skip :: proc(t: ^testing.T, walk: Probe_Walk, src: []u8, want: []tape.Token,
 	}
 }
 
+@(private = "file")
+is_node :: proc(tok: tape.Token) -> int {
+	return int(tok.role <= .Key && tok.kind != .End)
+}
+
 // Checks that `walk` keeps the hook protocol over each text of `texts`, which it reads: `Stop`, `Skip`, `Rest`,
 // `Keep` and `Keep_Stubs` at every token, `Skip` at every key, a room that starts full or grows at every node, a stack
 // that grows from one level or is refused, and `Budget.steps` at every count of containers.
@@ -317,8 +323,10 @@ hook_protocol :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
 		nodes := 0
 		containers := 0
 		for tok in want {
-			nodes += int(tok.role <= .Key && tok.kind != .End)
-			containers += int(tok.role <= .Key && tok.kind > .Plain && tok.kind != .End)
+			if is_node(tok) != 0 {
+				nodes += 1
+				containers += int(tok.kind > .Plain)
+			}
 		}
 		for i in 0 ..< len(want) {
 			container := want[i].role <= .Key && want[i].kind > .Plain && want[i].kind != .End
@@ -352,7 +360,7 @@ hook_protocol :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
 				// The inner room is full where the kept container goes, so the inner walk grows it.
 				before := 1
 				for tok in want[:i] {
-					before += int(tok.role <= .Key && tok.kind != .End)
+					before += is_node(tok)
 				}
 				k, ke := probe_run(walk, src, {}, before, 1024, i, action)
 				testing.expectf(t, ke == nil, "%v at %d of %q: %v", action, i, text, ke)
@@ -374,7 +382,7 @@ hook_protocol :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
 			testing.expectf(t, (h.grows > 0) == (room < nodes), "room %d of %q: %d growths for %d nodes", room, text, h.grows, nodes)
 			used := 0
 			for tok in h.tokens {
-				if tok.role <= .Key && tok.kind != .End {
+				if is_node(tok) != 0 {
 					testing.expectf(t, h.nodes[used] == tok, "room %d of %q: node %d is %v, want %v", room, text, used, h.nodes[used], tok)
 					used += 1
 				}
@@ -409,7 +417,7 @@ hook_protocol :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
 				testing.expectf(t, ok && x.kind == .Steps, "%d steps of %q: %v", steps, text, e)
 				opened := 0
 				for tok in h.tokens {
-					opened += int(tok.role <= .Key && tok.kind > .Plain && tok.kind != .End)
+					opened += int(is_node(tok) != 0 && tok.kind > .Plain)
 				}
 				testing.expectf(t, opened == steps, "%d steps of %q: %d containers given", steps, text, opened)
 			} else {
@@ -444,9 +452,6 @@ hook_inner_rooms :: proc(t: ^testing.T, walk: Bare_Walk, texts: []string) {
 			continue
 		}
 		want := whole.probe.tokens[:]
-		is_node :: proc(tok: tape.Token) -> int {
-			return int(tok.role <= .Key && tok.kind != .End)
-		}
 		nodes := 0
 		for tok in want {
 			nodes += is_node(tok)

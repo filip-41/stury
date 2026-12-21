@@ -131,16 +131,6 @@ valid_xml_declaration :: proc "contextless" (span: []u8) -> bool #no_bounds_chec
 }
 
 @(private = "file")
-ascii_eq_ci :: proc "contextless" (a: [^]u8, word: string) -> bool #no_bounds_check {
-	for i in 0 ..< len(word) {
-		if a[i] | 0x20 != word[i] {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
 Xml_Doctype_Parts :: struct {
 	verbatim: []u8,
 	name:     []u8,
@@ -156,7 +146,7 @@ parse_xml_doctype :: proc(s: ^Writing, span: []u8) -> Xml_Doctype_Parts #no_boun
 		return {}
 	}
 	base := raw_data(span)
-	if !ascii_eq_ci(base[2:], "doctype") {
+	if !spell.ascii_eq_fold(string(base[2:9]), "doctype") {
 		return {}
 	}
 	end := intrinsics.ptr_offset(base, len(span) - 1)
@@ -178,7 +168,7 @@ parse_xml_doctype :: proc(s: ^Writing, span: []u8) -> Xml_Doctype_Parts #no_boun
 		return {}
 	}
 	rem := intrinsics.ptr_sub(end, q)
-	if rem >= 6 && (ascii_eq_ci(q, "system") || ascii_eq_ci(q, "public")) {
+	if rem >= 6 && (spell.ascii_eq_fold(string(q[:6]), "system") || spell.ascii_eq_fold(string(q[:6]), "public")) {
 		is_public := q[0] | 0x20 == 'p'
 		q2 := kernel.skip_ws(q[6:], end)
 		if q2 == q[6:] || q2 >= end {
@@ -255,55 +245,38 @@ xml_pi_inner :: proc "contextless" (span: []u8) -> (inner: []u8, ok: bool) #no_b
 	if !kernel.is_ws(t[0]) {
 		return nil, false
 	}
+	return inner, body_valid(t, end, false)
+}
+
+@(private = "file")
+body_valid :: proc "contextless" (start, end: [^]u8, is_comment: bool) -> bool #no_bounds_check {
 	prev := u8(0)
-	for q := t; q < end; {
+	for q := start; q < end; {
 		c := q[0]
 		if c >= 0x80 {
 			nq, step := kernel.utf8_step(q, end)
 			if step != .Ok || (c == 0xef && spell.xml_non_char(q, end)) {
-				return nil, false
+				return false
 			}
 			prev = 0
 			q = nq
 			continue
 		}
-		if spell.xml_is_illegal_ctrl(c) {
-			return nil, false
-		}
-		if prev == '?' && c == '>' {
-			return nil, false
+		if spell.xml_is_illegal_ctrl(c) || (c == '-' && prev == '-' && is_comment) || (c == '>' && prev == '?' && !is_comment) {
+			return false
 		}
 		prev = c
 		q = q[1:]
 	}
-	return inner, true
+	return !is_comment || prev != '-'
 }
 
 // Whether `body` can stand in an XML comment: valid UTF-8, no U+FFFE/U+FFFF noncharacter, no `--`, no trailing `-`,
 // and no control character but tab and the line ends.
 @(private)
 comment_holds :: proc "contextless" (body: []u8) -> bool #no_bounds_check {
-	prev := u8(0)
 	p := raw_data(body)
-	end := intrinsics.ptr_offset(p, len(body))
-	for i := 0; i < len(body); {
-		c := body[i]
-		if c >= 0x80 {
-			q, step := kernel.utf8_step(p[i:], end)
-			if step != .Ok || c == 0xef && spell.xml_non_char(p[i:], end) {
-				return false
-			}
-			prev = 0
-			i = intrinsics.ptr_sub(q, p)
-			continue
-		}
-		if spell.xml_is_illegal_ctrl(c) || c == '-' && prev == '-' {
-			return false
-		}
-		prev = c
-		i += 1
-	}
-	return prev != '-'
+	return body_valid(p, intrinsics.ptr_offset(p, len(body)), true)
 }
 
 // Whether `facts` hold a comment or instruction that ends its element.

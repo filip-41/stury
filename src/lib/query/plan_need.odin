@@ -61,16 +61,7 @@ need_join :: proc(scratch: runtime.Allocator, x, y: Need, max_paths := MAX_DEMAN
 		}
 	}
 	for p in y.paths {
-		merged := false
-		for &k in out {
-			if tape.steps_equal(k.steps, p.steps) {
-				k.grain = broader_grain(k.grain, p.grain)
-				k.limit = merge_limit(k.limit, p.limit)
-				merged = true
-				break
-			}
-		}
-		if !merged {
+		if !merge_path_into(out[:], p) {
 			if max_paths > 0 && len(out) >= max_paths {
 				return whole_need(.Analysis_Cap, facts)
 			}
@@ -108,23 +99,8 @@ need_prepend :: proc(
 		ps[0] = {steps = steps, grain = .Whole if child.whole else min_grain}
 		return {facts = child.facts, paths = ps}
 	}
-	ps, ep := make([]Demand_Path, len(child.paths), scratch)
-	if ep != nil || len(ps) < len(child.paths) {
-		return whole_need(.Analysis_Cap, child.facts)
-	}
-	for p, i in child.paths {
-		if max_depth > 0 && len(p.steps) + 1 > max_depth {
-			return whole_need(.Analysis_Cap, child.facts)
-		}
-		steps, es := make([]tape.Step, len(p.steps) + 1, scratch)
-		if es != nil || len(steps) < len(p.steps) + 1 {
-			return whole_need(.Analysis_Cap, child.facts)
-		}
-		steps[0] = step
-		copy(steps[1:], p.steps)
-		ps[i] = {steps = steps, grain = p.grain, limit = 0 if step_repeats(step) else p.limit, attr = p.attr}
-	}
-	return {facts = child.facts, paths = ps}
+	prefix := [1]tape.Step{step}
+	return need_prefix(scratch, prefix[:], child, max_depth)
 }
 
 need_prefix :: proc(scratch: runtime.Allocator, prefix: []tape.Step, n: Need, max_depth := 32) -> Need {
@@ -165,7 +141,7 @@ need_prefix :: proc(scratch: runtime.Allocator, prefix: []tape.Step, n: Need, ma
 		}
 		copy(steps[:len(prefix)], prefix)
 		copy(steps[len(prefix):], p.steps)
-		pd[i] = {steps = steps, grain = p.grain, limit = 0 if clears_limit else p.limit, attr = p.attr}
+		pd[i] = {steps = steps, grain = p.grain, limit = 0 if clears_limit else p.limit}
 	}
 	return {facts = n.facts, paths = pd}
 }
@@ -180,7 +156,10 @@ need_unwrap_container :: proc(
 	if out.whole {
 		return whole_need(out.reason, out.facts)
 	}
-	acc: Need
+	acc, aerr := make([dynamic]Demand_Path, 0, len(out.paths), scratch)
+	if aerr != nil {
+		return whole_need(.Analysis_Cap, out.facts)
+	}
 	for p in out.paths {
 		if len(p.steps) == 0 {
 			if p.grain == .Whole {
@@ -202,14 +181,20 @@ need_unwrap_container :: proc(
 		if len(rest) == 0 && p.grain == .Whole {
 			return whole_need(.Identity, out.facts)
 		}
-		sub, serr := make([]Demand_Path, 1, scratch)
-		if serr != nil || len(sub) == 0 {
-			return whole_need(.Analysis_Cap, out.facts)
+		sub := Demand_Path{steps = rest, grain = p.grain}
+		if !merge_path_into(acc[:], sub) {
+			if max_paths > 0 && len(acc) >= max_paths {
+				return whole_need(.Analysis_Cap, out.facts)
+			}
+			if _, perr := append(&acc, sub); perr != nil {
+				return whole_need(.Analysis_Cap, out.facts)
+			}
 		}
-		sub[0] = {steps = rest, grain = p.grain}
-		acc = need_join(scratch, acc, {facts = out.facts, paths = sub}, max_paths)
 	}
-	return acc
+	if len(acc) == 0 {
+		return {}
+	}
+	return {facts = out.facts, paths = acc[:]}
 }
 
 need_from_source_demand :: proc(scratch: runtime.Allocator, sd: Source_Demand) -> Need {
@@ -235,7 +220,7 @@ need_from_source_demand :: proc(scratch: runtime.Allocator, sd: Source_Demand) -
 					return whole_need(.Analysis_Cap, sd.facts)
 				}
 			}
-			ps[i] = {steps = st, grain = p.grain, limit = p.limit, attr = p.attr}
+			ps[i] = {steps = st, grain = p.grain, limit = p.limit}
 		}
 		return {facts = sd.facts, paths = ps}
 	}

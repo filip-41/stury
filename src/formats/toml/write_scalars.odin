@@ -58,16 +58,6 @@ check_no_dups :: proc(t: ^Writing, at: tape.Node_Index, lo, hi: int) -> bool {
 		}
 		entries[i] = {name = s, key = k, owned = owned}
 	}
-	if n <= 12 {
-		for i in 0 ..< n {
-			for j in i + 1 ..< n {
-				if entries[i].name == entries[j].name {
-					return refuse(t, entries[j].key)
-				}
-			}
-		}
-		return true
-	}
 	base_sort.by(entries, proc(a, b: Key_Entry) -> bool {return a.name < b.name})
 	for i in 1 ..< n {
 		if entries[i].name == entries[i - 1].name {
@@ -96,18 +86,6 @@ put_datetime :: proc(t: ^Writing, span: []u8, dk: tape.Date_Kind) {
 	write.put(t.out, span)
 }
 
-// Matches a `.Tag` fact name against TOML datetime tag names and aliases.
-@(private)
-tag_date_kind :: proc "contextless" (tag: string) -> tape.Date_Kind {
-	switch tag {
-	case "datetime", "date-time", "offset-date-time":          return .Datetime
-	case "datetime-local", "local-date-time", "local-datetime": return .Local_Datetime
-	case "date-local", "local-date", "date":                   return .Local_Date
-	case "time-local", "local-time", "time":                   return .Local_Time
-	}
-	return .None
-}
-
 // Checks explicit `.Tag` / `.Tag_Number` facts on node `at` (e.g. from materialized reflow docs, YAML `!!timestamp`,
 // or CBOR tags 0 / 1004) for a valid TOML date-time tag and payload. Returns the parsed `tape.Date_Kind` and true if
 // `s` should be emitted unquoted.
@@ -116,26 +94,24 @@ fact_datetime :: proc(t: ^Writing, at: tape.Node_Index, s: string) -> (dk: tape.
 	if !t.has_fact_tags {
 		return .None, false
 	}
-	b := transmute([]u8)s
+	#assert(int(spell.Toml_Date_Kind.None) == int(tape.Date_Kind.None))
+	#assert(int(spell.Toml_Date_Kind.Datetime) == int(tape.Date_Kind.Datetime))
+	#assert(int(spell.Toml_Date_Kind.Local_Datetime) == int(tape.Date_Kind.Local_Datetime))
+	#assert(int(spell.Toml_Date_Kind.Local_Date) == int(tape.Date_Kind.Local_Date))
+	#assert(int(spell.Toml_Date_Kind.Local_Time) == int(tape.Date_Kind.Local_Time))
 	for f in tape.facts_of(t.w.doc, at) {
 		#partial switch f.kind {
 		case .Tag:
-			tag := string(tape.span_bytes(t.w.doc, f.lo, f.n))
-			if want := tag_date_kind(tag); want != .None {
-				if datetime_starts(b, 0) {
-					end, got, v := scan_datetime(b, 0, true)
-					if v == 0 && end == len(b) && got == want {
-						t.tag_used += 1
-						return got, true
-					}
+			tag := string(tape.fact_body(t.w.doc, f))
+			if want := tape.date_kind_from_tag(tag, true); want != .None {
+				if got := tape.Date_Kind(spell.classify_toml_datetime(s, true)); got == want {
+					t.tag_used += 1
+					return got, true
 				}
 			} else if tape.is_yaml_timestamp_tag(tag) {
-				if datetime_starts(b, 0) {
-					end, got, v := scan_datetime(b, 0, true)
-					if v == 0 && end == len(b) && got != .Local_Time {
-						t.tag_used += 1
-						return got, true
-					}
+				if got := tape.Date_Kind(spell.classify_toml_datetime(s, true)); got != .None && got != .Local_Time {
+					t.tag_used += 1
+					return got, true
 				}
 			}
 		case .Tag_Number:
@@ -149,12 +125,9 @@ fact_datetime :: proc(t: ^Writing, at: tape.Node_Index, s: string) -> (dk: tape.
 			case 1004: want = .Local_Date
 			case:      continue
 			}
-			if datetime_starts(b, 0) {
-				end, got, v := scan_datetime(b, 0, true)
-				if v == 0 && end == len(b) && got == want {
-					t.tag_num_used += 1
-					return got, true
-				}
+			if got := tape.Date_Kind(spell.classify_toml_datetime(s, true)); got == want {
+				t.tag_num_used += 1
+				return got, true
 			}
 		}
 	}
@@ -192,6 +165,23 @@ put_epoch_datetime :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 	return false
 }
 
+// Accounts `.Tag`/`.Tag_Number` facts on a date-time node that TOML spells natively.
+@(private = "file")
+account_date_tags :: proc(t: ^Writing, at: tape.Node_Index, dk: tape.Date_Kind) {
+	for f in tape.facts_of(t.w.doc, at) {
+		if f.kind == .Tag_Number {
+			if num, nok := tape.fact_number(t.w.doc, f); nok && num.kind == .Int && i64(num.bits) == -1 {
+				t.tag_num_used += 1
+			}
+		} else if f.kind == .Tag {
+			body := string(tape.fact_body(t.w.doc, f))
+			if tape.is_yaml_timestamp_tag(body) || tape.date_kind_from_tag(body, true) == dk {
+				t.tag_used += 1
+			}
+		}
+	}
+}
+
 // Writes the scalar at `at`. False with `w.err` set when TOML has no spelling for it.
 @(private)
 put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
@@ -204,10 +194,10 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 	case .Number:
 		if t.toml && (n.spelling & tape.NUMBER_KIND) == u16(Number_Spelling.Plain) && !t.has_fact_tags && .Held not_in t.w.doc.flags {
 			write.put(t.out, t.w.doc.src[n.lo:][:n.n])
-			return t.w.err == nil
+			return t.w.err == nil && t.out.err == nil
 		}
 		if t.has_fact_tags && put_epoch_datetime(t, at) {
-			return t.w.err == nil
+			return t.w.err == nil && t.out.err == nil
 		}
 		return put_number(t, at)
 	case .Bytes:
@@ -219,7 +209,7 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 	case .String, .Plain:
 		if t.toml && (n.spelling & SPELLING_CLEAN_QUOTED) == SPELLING_CLEAN_QUOTED && !t.has_fact_tags && .Held not_in t.w.doc.flags {
 			write.put(t.out, t.w.doc.src[n.lo - 1 : n.lo + u64(n.n) + 1])
-			return t.w.err == nil
+			return t.w.err == nil && t.out.err == nil
 		}
 		if dk := tape.date_kind(t.w.doc, at); dk != .None {
 			s, ok := write.text_of(&t.w, at)
@@ -228,16 +218,15 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 			}
 			b := transmute([]u8)s
 			if t.toml {
+				if t.has_fact_tags {
+					account_date_tags(t, at, dk)
+				}
 				put_datetime(t, b, dk)
-				return t.w.err == nil
+				return t.w.err == nil && t.out.err == nil
 			}
 			out_b := b
 			norm_buf: [128]u8 = ---
-			valid := false
-			if datetime_starts(b, 0) {
-				end, got, v := scan_datetime(b, 0, true)
-				valid = v == 0 && end == len(b) && got == dk
-			}
+			valid := tape.Date_Kind(spell.classify_toml_datetime(s, true)) == dk
 			if !valid {
 				if nn, ht, ho, nok := spell.normalize_yaml_timestamp(norm_buf[:], s); nok {
 					got := tape.Date_Kind.Local_Date if !ht else (.Datetime if ho else .Local_Datetime)
@@ -249,18 +238,10 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 			}
 			if valid {
 				if t.has_fact_tags {
-					for f in tape.facts_of(t.w.doc, at) {
-						if f.kind == .Tag_Number {
-							if num, nok := tape.fact_number(t.w.doc, f); nok && num.kind == .Int && i64(num.bits) == -1 {
-								t.tag_num_used += 1
-							}
-						} else if f.kind == .Tag && tape.is_yaml_timestamp_tag(string(tape.fact_body(t.w.doc, f))) {
-							t.tag_used += 1
-						}
-					}
+					account_date_tags(t, at, dk)
 				}
 				put_datetime(t, out_b, dk)
-				return t.w.err == nil
+				return t.w.err == nil && t.out.err == nil
 			}
 			t.skipped += {.Tag}
 			return put_string(t, s, tape.style(t.w.doc, at) if t.styled else .None)
@@ -272,14 +253,14 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 		if t.has_fact_tags {
 			if dk, is_dt := fact_datetime(t, at, s); is_dt {
 				put_datetime(t, transmute([]u8)s, dk)
-				return true
+				return t.w.err == nil && t.out.err == nil
 			}
 		}
 		return put_string(t, s, tape.style(t.w.doc, at) if t.styled else .None)
 	case:
 		return refuse(t, at)
 	}
-	return t.w.err == nil
+	return t.w.err == nil && t.out.err == nil
 }
 
 // Writes the number at `at`: in the base a TOML document wrote it in, and an infinite or not-a-number float as `inf`
@@ -289,20 +270,19 @@ put_number :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 	buf: [write.NUMBER_ROOM]u8 = ---
 	base := 0
 	value: spell.Number
+	need_val := true
 	if t.toml {
 		#partial switch Number_Spelling(t.w.nodes[at].spelling & tape.NUMBER_KIND) {
-		case .Plain, .Decimal:
-		case .Hex:    base = 16
-		case .Octal:  base = 8
-		case .Binary: base = 2
-		case:         value, _ = tape.node_number(t.w.doc, at)
-		}
-		if base != 0 {
-			value, _ = tape.node_number(t.w.doc, at)
+		case .Plain, .Decimal: need_val = false
+		case .Hex:             base = 16
+		case .Octal:           base = 8
+		case .Binary:          base = 2
 		}
 	} else {
 		st := tape.style(t.w.doc, at) if t.styled else .None
 		base = 16 if st == .Hex else 8 if st == .Octal else 2 if st == .Binary else 0
+	}
+	if need_val {
 		value, _ = tape.node_number(t.w.doc, at)
 	}
 	if value.kind == .Float {
@@ -328,6 +308,23 @@ put_number :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 		return true
 	}
 	s, ok := write.number_text(&t.w, at, &buf)
+	if !ok && t.toml && Number_Spelling(t.w.nodes[at].spelling & tape.NUMBER_KIND) == .Decimal {
+		raw := tape.span_bytes(t.w.doc, t.w.nodes[at].lo, t.w.nodes[at].n)
+		clear(&t.tmp)
+		for c, i in raw {
+			if c == '_' || (i == 0 && c == '+') {
+				continue
+			}
+			if !push_val(t, &t.tmp, c) {
+				return false
+			}
+		}
+		if strings.contains_any(string(t.tmp[:]), ".eE") {
+			write.put(t.out, t.tmp[:])
+			return t.w.err == nil && t.out.err == nil
+		}
+		return refuse(t, at)
+	}
 	if !ok || !t.toml && (!tape.is_json_number(transmute([]u8)s) || value.kind != .Int && !strings.contains_any(s, ".eE")) {
 		return refuse(t, at)
 	}

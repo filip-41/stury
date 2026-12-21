@@ -58,7 +58,7 @@ emit :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), $on: proc "context
 			}
 		}
 		when .Rooms in C {
-			if kind != .End && role <= .Key && uintptr(hs.a) == w.rooms && !grow_room(w, hs, lo) {
+			if kind != .End && role <= .Key && uintptr(hs.a) == w.rooms && !hook.rooms_need(w, hs, lo) {
 				return .Stop
 			}
 		}
@@ -120,26 +120,8 @@ answered :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), hs: ^hook.R
 // Gives token `t` to the inner hook of the hook's `Keeps`, growing its room first for a node it has no place for.
 @(private = "file", cold)
 emit_kept :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), hs: ^hook.Regs, t: tape.Token) -> Emitted {
-	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	when .Keeps in C {
-		K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-		Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-		when .Rooms in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0) {
-			inner := (^Inner)(hook.keeps_inner(w.hooks))
-			if t.kind != .End && t.role <= .Key && uintptr(hs.a) == hook.rooms_end(inner) && !hook.rooms_grow(inner, hs, t.lo) {
-				return .Stop
-			}
-		}
-		a: hook.Action
-		if w.keep_stubs {
-			hs^, a = hook.keeps_give(w.hooks, hs^, t, true)
-		} else {
-			hs^, a = hook.keeps_give(w.hooks, hs^, t, false)
-		}
-		return .Stop if a == .Stop else .Next
-	} else {
-		return .Next
-	}
+	_, ok := hook.kept_emit(w.hooks, hs, t, w.keep_stubs)
+	return .Next if ok else .Stop
 }
 
 @(private = "file", cold)
@@ -149,11 +131,6 @@ emit_keep_end :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), $on: p
 	}
 	w.keep = 0
 	return .Next
-}
-
-@(private, cold)
-emit_mute_end :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), hs: ^hook.Regs, lo: u64, n: int) -> Emitted {
-	return emit(w, on, hs, .End, .Value, lo, n)
 }
 
 // Gives the `End` that closes the container of the element with `open` open elements, or the document's for
@@ -181,17 +158,6 @@ emit_close :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), $on: proc "c
 	return emit(w, on, hs, .End, .Value, lo, n)
 }
 
-@(private = "file", cold)
-grow_room :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), hs: ^hook.Regs, at: u64) -> bool {
-	when .Rooms in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0) {
-		if !hook.rooms_grow(w.hooks, hs, at) {
-			return false
-		}
-		w.rooms = hook.rooms_end(w.hooks)
-	}
-	return true
-}
-
 // The result for the token that `emit` refused: a stop of the walk, or a token wider than `Token.n` holds.
 @(private, cold)
 refused :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), hs: hook.Regs, e: Emitted, p: [^]u8) -> u64 {
@@ -199,12 +165,6 @@ refused :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), hs: hook.Reg
 		return fault(w, hs, p, .Too_Wide)
 	}
 	return stopped(w, hs, p)
-}
-
-// The spelling of a text that the format decodes: a decode that reads the DTD under `dtd`.
-@(private = "file")
-text_spelling :: #force_inline proc "contextless" (decode, dtd: bool) -> u16 {
-	return (tape.SPELLING_DECODE if decode else 0) | (SPELLING_DTD if dtd else 0)
 }
 
 // Gives the text of `n` bytes at `lo` of the element whose frame is `f` as its value, or as the value of a `#text`
@@ -236,7 +196,7 @@ emit_text :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), $on: proc "co
 		}
 		kind, spelling = t.kind, t.spelling
 	} else {
-		spelling = text_spelling(decode, .Dtd in f.flags)
+		spelling = (tape.SPELLING_DECODE if decode else 0) | (SPELLING_DTD if .Dtd in f.flags else 0)
 	}
 	return emit(w, on, hs, kind, .Value, lo, n, spelling)
 }

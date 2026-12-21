@@ -45,9 +45,91 @@ detect :: proc(src: []u8, allocator := context.allocator) -> (spec: Spec, ok: bo
 	return {}, false
 }
 
+@(private)
+pick_sheet_index :: proc(names: []string, refs: []Xlsx_Sheet_Ref, sh_name: string, has_sh: bool, fallback_idx: int, skip_hidden: bool) -> (idx: int, ok: bool) {
+	if has_sh {
+		idx, ok = select_sheet_index(names, sh_name)
+	} else if fallback_idx >= 0 && fallback_idx < len(refs) {
+		idx, ok = fallback_idx, true
+	} else if skip_hidden {
+		for ref, i in refs {
+			if ref.state == .Visible { return i, true }
+		}
+		return -1, false
+	} else if len(names) > 0 {
+		return 0, true
+	}
+	if !ok || (skip_hidden && refs[idx].state != .Visible) {
+		return -1, false
+	}
+	return idx, true
+}
+
+@(private)
+pick_sheet_state :: proc(names: []string, states: []Sheet_State, sh_name: string, has_sh: bool, skip_hidden: bool) -> (idx: int, ok: bool) {
+	if has_sh {
+		idx, ok = select_sheet_index(names, sh_name)
+	} else if skip_hidden {
+		for stt, i in states {
+			if stt == .Visible { return i, true }
+		}
+		return -1, false
+	} else if len(names) > 0 {
+		return 0, true
+	}
+	if !ok || (skip_hidden && states[idx] != .Visible) {
+		return -1, false
+	}
+	return idx, true
+}
+
+@(private)
+u32_contains_sorted :: proc "contextless" (cols: []u32, target: u32) -> bool {
+	if len(cols) == 0 { return false }
+	lo, hi := 0, len(cols)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if cols[mid] < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(cols) && cols[lo] == target
+}
+
+@(private = "file")
+is_xlsx_preserved_part :: proc(name: string) -> bool {
+	if len(name) == 0 || name[len(name) - 1] == '/' {
+		return true
+	}
+	switch name {
+	case "[Content_Types].xml", "_rels/.rels",
+		"xl/workbook.xml", "xl/_rels/workbook.xml.rels",
+		"xl/styles.xml", "xl/sharedStrings.xml":
+		return true
+	}
+	is_num_part :: proc(s, prefix, suffix: string) -> bool {
+		if !strings.has_prefix(s, prefix) || !strings.has_suffix(s, suffix) {
+			return false
+		}
+		mid := s[len(prefix):len(s) - len(suffix)]
+		if len(mid) == 0 {
+			return false
+		}
+		for b in transmute([]u8)mid {
+			if b < '0' || b > '9' { return false }
+		}
+		return true
+	}
+	return is_num_part(name, "xl/worksheets/sheet", ".xml") ||
+		is_num_part(name, "xl/worksheets/_rels/sheet", ".xml.rels") ||
+		is_num_part(name, "xl/comments", ".xml")
+}
+
 // Inspects a spreadsheet archive's ZIP central directory to detect VBA macros or
 // workbook extras (drawings, charts, pivots, tables, external links, threaded comments,
-// media, or ODS scripts/embedded objects) that a full rewrite (`fmt -i`) would strip.
+// embeddings, activeX, media, or ODS scripts/embedded objects) that a full rewrite (`fmt -i`) would strip.
 lossy_extras :: proc(src: []u8, spec: Spec, allocator := context.allocator) -> (has_vba, has_extras: bool) {
 	if len(src) < 22 || src[0] != 'P' || src[1] != 'K' {
 		return false, false
@@ -65,13 +147,7 @@ lossy_extras :: proc(src: []u8, spec: Spec, allocator := context.allocator) -> (
 			if name == "xl/vbaProject.bin" {
 				has_vba = true
 				has_extras = true
-			} else if strings.has_prefix(name, "xl/drawings/") ||
-				strings.has_prefix(name, "xl/charts/") ||
-				strings.has_prefix(name, "xl/pivotTables/") ||
-				strings.has_prefix(name, "xl/tables/") ||
-				strings.has_prefix(name, "xl/externalLinks/") ||
-				strings.has_prefix(name, "xl/threadedComments/") ||
-				strings.has_prefix(name, "xl/media/") {
+			} else if !is_xlsx_preserved_part(name) {
 				has_extras = true
 			}
 		case .Ods:
@@ -339,20 +415,15 @@ apply_hidden_filters :: proc(wb: ^Parsed_Workbook, sopts: Sheet_Options) -> (err
 			if len(ps.formulas) == 0 { continue }
 			for pf in ps.formulas {
 				if !pf.missing_value { continue }
-				// Check row survived.
-				row_ok := false
-				for r in ps.rows {
-					if r.row_num == pf.row_num { row_ok = true; break }
+				// Binary search sorted `ps.rows` by `row_num`.
+				lo, hi := 0, len(ps.rows)
+				for lo < hi {
+					mid := lo + (hi - lo) / 2
+					if ps.rows[mid].row_num < pf.row_num { lo = mid + 1 } else { hi = mid }
 				}
-				if !row_ok { continue }
-				// Check col survived when col_map was built.
-				if len(ps.col_map) > 0 {
-					col_ok := false
-					for phys in ps.col_map {
-						if phys == pf.col { col_ok = true; break }
-					}
-					if !col_ok { continue }
-				}
+				if lo >= len(ps.rows) || ps.rows[lo].row_num != pf.row_num { continue }
+				// Binary search sorted `ps.col_map` by `phys` when present.
+				if len(ps.col_map) > 0 && !u32_contains_sorted(ps.col_map[:], pf.col) { continue }
 				any_missing = true
 				break
 			}
@@ -522,88 +593,60 @@ sheet_header_slab_bytes :: proc "contextless" (wb: ^Parsed_Workbook, ps: ^Parsed
 }
 
 @(private = "file")
-estimate_document_footprint :: proc "contextless" (wb: ^Parsed_Workbook, sopts: Sheet_Options) -> (total_nodes: u64, total_slab: u64) {
-	if sopts.all_sheets {
-		total_nodes = 1
-		for &ps in wb.sheets {
-			has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
-			total_nodes += 2 // sheet key + sheet array
-			total_slab += u64(ps.name_n)
-			if sopts.no_header {
-				start := sheet_no_header_start(&ps, sopts.header_row)
-				for r in ps.rows[start:] {
-					total_nodes += 1 + u64(r.cell_n)
-					rcells := ps.cells[r.cell_lo:][:r.cell_n]
-					for c, ci in rcells {
-						total_slab += cell_slab_bytes(c)
-						if has_facts {
-							total_slab += cell_facts_slab_bytes(&ps, r.row_num, sheet_phys_col(&ps, ci))
-						}
-					}
-				}
-			} else {
-				hdr_idx, data_start, virtual := sheet_data_rows(&ps, sopts.header_row)
-				if data_start < len(ps.rows) {
-					ncols := sheet_effective_width(&ps, hdr_idx)
-					nrows := u64(len(ps.rows) - data_start)
-					total_nodes += nrows * (1 + 2 * u64(ncols))
-					total_slab += sheet_header_slab_bytes(wb, &ps, hdr_idx, virtual, ncols)
-					for r in ps.rows[data_start:] {
-						rcells := ps.cells[r.cell_lo:][:r.cell_n]
-						limit := min(len(rcells), ncols)
-						for ci in 0 ..< limit {
-							total_slab += cell_slab_bytes(rcells[ci])
-						}
-						if has_facts {
-							for ci in 0 ..< ncols {
-								total_slab += cell_facts_slab_bytes(&ps, r.row_num, sheet_phys_col(&ps, ci))
-							}
-						}
-					}
-				}
-			}
-		}
-		return total_nodes, total_slab
-	}
-	if len(wb.sheets) == 0 {
-		return 1, 0
-	}
-	ps := &wb.sheets[0]
+sheet_document_footprint :: proc "contextless" (wb: ^Parsed_Workbook, ps: ^Parsed_Sheet, sopts: Sheet_Options) -> (nodes: u64, slab: u64) {
 	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
 	if sopts.no_header {
-		total_nodes = 1
 		start := sheet_no_header_start(ps, sopts.header_row)
 		for r in ps.rows[start:] {
-			total_nodes += 1 + u64(r.cell_n)
+			nodes += 1 + u64(r.cell_n)
 			rcells := ps.cells[r.cell_lo:][:r.cell_n]
 			for c, ci in rcells {
-				total_slab += cell_slab_bytes(c)
+				slab += cell_slab_bytes(c)
 				if has_facts {
-					total_slab += cell_facts_slab_bytes(ps, r.row_num, sheet_phys_col(ps, ci))
+					slab += cell_facts_slab_bytes(ps, r.row_num, sheet_phys_col(ps, ci))
 				}
 			}
 		}
-		return total_nodes, total_slab
+		return nodes, slab
 	}
 	hdr_idx, data_start, virtual := sheet_data_rows(ps, sopts.header_row)
 	if data_start >= len(ps.rows) {
-		return 1, 0
+		return 0, 0
 	}
 	ncols := sheet_effective_width(ps, hdr_idx)
 	nrows := u64(len(ps.rows) - data_start)
-	total_nodes = 1 + nrows * (1 + u64(ncols))
-	total_slab = sheet_header_slab_bytes(wb, ps, hdr_idx, virtual, ncols)
+	nodes = nrows * (1 + 2 * u64(ncols))
+	slab = sheet_header_slab_bytes(wb, ps, hdr_idx, virtual, ncols)
 	for r in ps.rows[data_start:] {
 		rcells := ps.cells[r.cell_lo:][:r.cell_n]
 		limit := min(len(rcells), ncols)
 		for ci in 0 ..< limit {
-			total_slab += cell_slab_bytes(rcells[ci])
+			slab += cell_slab_bytes(rcells[ci])
 		}
 		if has_facts {
 			for ci in 0 ..< ncols {
-				total_slab += cell_facts_slab_bytes(ps, r.row_num, sheet_phys_col(ps, ci))
+				slab += cell_facts_slab_bytes(ps, r.row_num, sheet_phys_col(ps, ci))
 			}
 		}
+	}
+	return nodes, slab
+}
+
+@(private = "file")
+estimate_document_footprint :: proc "contextless" (wb: ^Parsed_Workbook, sopts: Sheet_Options) -> (total_nodes: u64, total_slab: u64) {
+	total_nodes = 1
+	if sopts.all_sheets {
+		for &ps in wb.sheets {
+			n, s := sheet_document_footprint(wb, &ps, sopts)
+			total_nodes += 2 + n // sheet key + sheet array + rows
+			total_slab += u64(ps.name_n) + s
+		}
+		return total_nodes, total_slab
+	}
+	if len(wb.sheets) > 0 {
+		n, s := sheet_document_footprint(wb, &wb.sheets[0], sopts)
+		total_nodes += n
+		total_slab += s
 	}
 	return total_nodes, total_slab
 }

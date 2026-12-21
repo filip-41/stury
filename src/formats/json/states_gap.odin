@@ -29,7 +29,7 @@ st_gap_learn :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, in
 	r := colon_fast(p, end)
 	if gap_learn(w, m, w.resume, p, r) {
 		stop_gaps(w, p, d)
-		return #must_tail go_colon(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on, T)
+		return #must_tail go_value(r, end, d, ind, w, s0, s1, s2, GAP_OFF, on, T)
 	}
 	return #must_tail go_value(r, end, d, ind, w, s0, s1, s2, gap_next(m), on, T)
 }
@@ -40,7 +40,7 @@ st_gap_learn_skip :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u6
 	r := colon_fast(p, end)
 	if gap_learn(w, m, w.resume, p, r) {
 		stop_gaps(w, p, d)
-		return #must_tail st_skip_colon(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on, T)
+		return #must_tail go_skip_value(r, end, d, ind, w, s0, s1, s2, GAP_OFF, on, T)
 	}
 	return #must_tail go_skip_value(r, end, d, ind, w, s0, s1, s2, gap_next(m), on, T)
 }
@@ -91,30 +91,7 @@ st_after_unmatched :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u
 
 @(private)
 do_after_unmatched :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
-	hs := hook.Regs{s0, s1, s2}
-	ind := ind
-	pind := indent_ptr(w, &ind)
-	q := indent_fast(T, p, end, pind, .Close)
-	if q == nil {
-		return #must_tail go_after_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-	}
-	if q[0] == ',' {
-		r := indent_fast(T, q[1:], end, pind, .Member)
-		if r == nil {
-			return #must_tail go_member_ws(q[1:], end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-		}
-		if d & 1 != 0 {
-			return #must_tail go_key(r, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-		}
-		return #must_tail go_value(r, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-	}
-	if q[0] == ']' | u8(d & 1) << 5 {
-		return #must_tail st_close(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-	}
-	when S != .Json {
-		return #must_tail st_spec_after(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-	}
-	return #must_tail st_bad_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
+	return #must_tail after_delim(p, end, d, ind, w, s0, s1, s2, m, on, T)
 }
 
 // The state at a string value whose member's gap matched, which matches the gap after it too.
@@ -183,12 +160,8 @@ do_hit_number :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 	hs := hook.Regs{s0, s1, s2}
 	q, spelling, kind := hook_number(p, end, H, C, S)
 	if kind != .None {
-		when S == .Json5 {
+		if number_allows_non_finite(w) {
 			return #must_tail st_number5(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-		} else {
-			if .Non_Finite in w.tolerate {
-				return #must_tail st_number5(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
-			}
 		}
 		return fault(w, hs, q, kind)
 	}

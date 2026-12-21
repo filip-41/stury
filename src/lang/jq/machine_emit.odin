@@ -3,12 +3,26 @@ package jq
 import "base:intrinsics"
 import "stury:lib/query"
 
+@(private)
+try_tally_iterate :: #force_inline proc(m: ^Machine, r: ^Regs, n: ^Node, k: ^Frame, track: bool, v, vp: query.Value) -> bool {
+	if !track && m.steps < 0 && ((k != nil && k.kind == .Tally) || (k == nil && m.count_mode)) {
+		if cnt, ok := tally_container_length(m, n, v); ok {
+			query.release(m.h, v)
+			query.release(m.h, vp)
+			add_tally_count(m, k, cnt)
+			r.sig, r.mode = .Go, .Ret
+			return true
+		}
+	}
+	return false
+}
+
 // A frame's handling of output `r.v`.
 @(private)
 step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 	h := m.h
 	f := r.k
-	switch f.kind {
+	#partial switch f.kind {
 	case .Pipe:
 		p := (^Input_Frame)(f)
 		tail := f == m.stack.top
@@ -169,16 +183,9 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		}
 	case .Step:
 		p := (^Step_Frame)(f)
-		if p.n.kind == .Iterate && !p.track && m.steps < 0 &&
-		   ((p.k != nil && p.k.kind == .Tally) || (p.k == nil && m.count_mode)) {
-			if cnt, ok := tally_container_length(m, p.n, r.v); ok {
-				query.release(h, r.v)
-				query.release(h, r.vpath)
-				r.v, r.vpath = query.ABSENT, query.ABSENT
-				add_tally_count(m, p.k, cnt)
-				r.sig, r.mode = .Go, .Ret
-				return
-			}
+		if p.n.kind == .Iterate && try_tally_iterate(m, r, p.n, p.k, p.track, r.v, r.vpath) {
+			r.v, r.vpath = query.ABSENT, query.ABSENT
+			return
 		}
 		tail := f == m.stack.top
 		pn, pk, ptrack, pkey, pfrom, pto := p.n, p.k, p.track, p.key, p.from, p.to
@@ -209,8 +216,6 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		r.k = f.k
 	case .Try:
 		pass_through(m, r, f)
-	case .Alternative:
-		r.k = f.k
 	case .Bind:
 		emit_bind(m, r, (^Input_Frame)(f))
 	case .Destruct:
@@ -259,7 +264,7 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			query.release(h, vp)
 		}
 		r.v = query.ABSENT
-	case .Label, .Out, .Comma, .Iter, .Range, .Cut, .Gen, .Css, .Embed, .Args, .Origin, .Join_Emit, .Tostream:
+	case .Label, .Alternative, .Comma, .Iter, .Range, .Cut, .Gen, .Css, .Embed, .Args, .Origin, .Join_Emit, .Tostream:
 		// These frames give their outputs straight to `k`: none is a `k` itself.
 		r.k = f.k
 	case .Limit:

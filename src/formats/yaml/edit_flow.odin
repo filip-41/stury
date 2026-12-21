@@ -1,5 +1,6 @@
 package yaml
 
+import "base:runtime"
 import "core:bytes"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
@@ -7,7 +8,7 @@ import "stury:lib/ops/edit"
 
 // YAML flow container deltas, inline formatting, comment scanning, and subtree reflow.
 
-@(private = "file")
+@(private)
 has_yaml_comment :: proc "contextless" (t: []u8) -> bool #no_bounds_check {
 	in_single, in_double := false, false
 	for i := 0; i < len(t); i += 1 {
@@ -45,7 +46,7 @@ has_yaml_comment :: proc "contextless" (t: []u8) -> bool #no_bounds_check {
 }
 
 @(private)
-rewrite_flow_fragment :: proc(cx: ^Cx, t: []u8, sh: Text_Shape, spell_string := false, trim_cutset := " \t") -> (out: []u8, rewritten: bool, err: Edit_Error) {
+rewrite_flow_fragment :: proc(cx: ^Cx, t: []u8, sh: Text_Shape, spell_string := false, trim_cutset := " \t") -> (out: []u8, rewritten: bool, err: edit.Error) {
 	parse_src := t
 	if sh.head > 0 {
 		pb := make([dynamic]u8, 0, len(t) + 4, cx.a) or_return
@@ -59,7 +60,10 @@ rewrite_flow_fragment :: proc(cx: ^Cx, t: []u8, sh: Text_Shape, spell_string := 
 		doc.facts = orig_facts
 		tape.destroy_document(&doc)
 	}
-	if berr != nil { return t, false, nil }
+	if berr != nil {
+		if berr == runtime.Allocator_Error.Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
+		return t, false, nil
+	}
 	if sh.head > 0 && len(orig_facts) > 0 {
 		w := 0
 		for f in orig_facts {
@@ -72,17 +76,22 @@ rewrite_flow_fragment :: proc(cx: ^Cx, t: []u8, sh: Text_Shape, spell_string := 
 	if spell_string {
 		if root := doc.nodes[tape.ROOT]; root.kind == .String && len(doc.facts) == 0 {
 			tk_tmp := edit.decode_node_text_tmp(&doc, tape.ROOT, cx.a) or_return
-			if spelled, ok := spell_scalar_bytes(tk_tmp.text, Place{flow = true}, cx.a); ok { return spelled, false, nil }
+			spelled, ok, serr := spell_scalar_bytes(tk_tmp.text, Place{flow = true}, cx.a)
+			if serr != nil { return nil, false, serr }
+			if ok { return spelled, false, nil }
 		}
 	}
 	text, dropped, werr := write(&doc, cx.spec, {format = cx.yaml_opts}, cx.a)
-	if werr != nil { return t, false, nil }
+	if werr != nil {
+		if werr == runtime.Allocator_Error.Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
+		return t, false, nil
+	}
 	cx.dropped += dropped
 	return bytes.trim_right(text, transmute([]u8)trim_cutset), true, nil
 }
 
 @(private)
-flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err: Edit_Error) {
+flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err: edit.Error) {
 	if (sh.form == .Inline || sh.form == .Lines) &&
 		!has_yaml_comment(t) &&
 		(len(t) == 0 || bytes.index_byte(transmute([]u8)string("\"'[{*"), t[0]) >= 0 || bytes.index_any(t, transmute([]u8)string(",[]{}")) < 0) {
@@ -91,7 +100,7 @@ flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err:
 	text, wrote := rewrite_flow_fragment(cx, t, sh, spell_string = true) or_return
 	if !wrote || bytes.index_byte(text, '\n') < 0 { return text, nil }
 	top := at
-	for p := cx.parent[top]; p != NIL && (.Flow in cx.flags[p]); p = cx.parent[p] { top = p }
+	for p := cx.parent[top]; p != u32(tape.NO_NODE) && (.Flow in cx.flags[p]); p = cx.parent[p] { top = p }
 	from := yaml_line_start(cx.src, cx.lo[top])
 	ind := 0
 	for from + u64(ind) < u64(len(cx.src)) && cx.src[from + u64(ind)] == ' ' { ind += 1 }
@@ -102,10 +111,11 @@ flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err:
 }
 
 @(private)
-pair_text :: proc(cx: ^Cx, v: u32, t: []u8) -> (inner_out: []u8, ok: bool, err: Edit_Error) {
+pair_text :: proc(cx: ^Cx, v: u32, t: []u8) -> (inner_out: []u8, ok: bool, err: edit.Error) {
 	if cx.doc.nodes[v].kind != .Object || cx.flags[v] & {.Flow, .Bracket} != {.Flow} || has_yaml_comment(t) { return nil, false, nil }
 	pair, perr := build(t, cx.spec, {format = cx.yaml_opts}, cx.a)
 	defer tape.destroy_document(&pair)
+	if perr == runtime.Allocator_Error.Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
 	if perr != nil || pair.nodes[tape.ROOT].kind != .Object || tape.child_count(&pair, tape.ROOT, pair.nodes[tape.ROOT]) != 1 {
 		return nil, false, nil
 	}
@@ -114,16 +124,18 @@ pair_text :: proc(cx: ^Cx, v: u32, t: []u8) -> (inner_out: []u8, ok: bool, err: 
 	append(&wrapped, '[') or_return; append(&wrapped, ..inner) or_return; append(&wrapped, ']') or_return
 	seq, serr := build(wrapped[:], cx.spec, {format = cx.yaml_opts}, cx.a)
 	defer tape.destroy_document(&seq)
+	if serr == runtime.Allocator_Error.Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
 	if serr != nil || tape.child_count(&seq, tape.ROOT, seq.nodes[tape.ROOT]) != 1 { return nil, false, nil }
 	first, _ := tape.element(tape.Reader{doc = &seq}, tape.ROOT, 0)
 	pa, _, ea := write(&pair, cx.spec, {format = cx.yaml_opts}, cx.a)
+	if ea == runtime.Allocator_Error.Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
 	pb, _, eb := write(&seq, cx.spec, {node = first, format = cx.yaml_opts}, cx.a)
+	if eb == runtime.Allocator_Error.Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
 	return inner, ea == nil && eb == nil && string(pa) == string(pb), nil
 }
 
-
-@(private)
-flow_eol_comment_end :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, from, bound: u64, allow_eol: bool) -> (end_pos: u64, reflowed: bool, err: Edit_Error) {
+@(private = "file")
+flow_eol_comment_end :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, from, bound: u64, allow_eol: bool) -> (end_pos: u64, reflowed: bool, err: edit.Error) {
 	src := cx.src
 	q := from
 	for q < bound && (src[q] == ' ' || src[q] == '\t') { q += 1 }
@@ -139,7 +151,7 @@ flow_eol_comment_end :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, fro
 }
 
 @(private)
-regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta, has_order: bool) -> Edit_Error {
+regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta, has_order: bool) -> edit.Error {
 	src, c_lo, c_hi := cx.src, cx.lo[c], cx.hi[c]
 	if c_hi < c_lo + 2 { return edit.refuse(.Bad_Handle, "cannot locate flow container bounds", c_lo) }
 	is_obj, num_base := cx.doc.nodes[c].kind == .Object, len(items)
@@ -168,17 +180,31 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 	}
 
 	multiline := bytes.index_byte(src[c_lo:c_hi], '\n') >= 0
-	left := num_base
-	for r in removed { left -= int(r) }
-	if left == 0 && ins_n == 0 {
-		if scan_hash_comment(src, inner_lo, inner_hi) >= 0 {
+	last_surv := -1
+	for r, k in removed { if !r { last_surv = k } }
+	if last_surv < 0 && ins_n == 0 {
+		has_comment := false
+		if num_base == 0 {
+			has_comment = scan_hash_comment(src, inner_lo, inner_hi) >= 0
+		} else {
+			has_comment = scan_hash_comment(src, inner_lo, items[0].start) >= 0
+			for k := 0; !has_comment && k < num_base; k += 1 {
+				next_lo := items[k + 1].start if k + 1 < num_base else inner_hi
+				has_comment = scan_hash_comment(src, items[k].end, next_lo) >= 0
+			}
+		}
+		if has_comment {
 			if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "clearing commented flow collection requires reflow", c_lo) }
 			return emit_yaml_reflow(cx, h, c)
 		}
-		return add_splice(cx, inner_lo, inner_hi, nil, tape.Node_Index(c), false)
+		edit.push_splice(cx.splices, inner_lo, inner_hi, nil, tape.Node_Index(c)) or_return; return nil
 	}
 
 	if num_base == 0 {
+		if scan_hash_comment(src, inner_lo, inner_hi) >= 0 {
+			if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "inserting into commented flow collection requires reflow", c_lo) }
+			return emit_yaml_reflow(cx, h, c)
+		}
 		emit_texts := ins_texts
 		if has_order {
 			ordered := make([][]u8, len(d.order), cx.a) or_return
@@ -195,7 +221,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 			append(&b, ..txt) or_return
 		}
 		if multiline { append(&b, cx.eol) or_return; append(&b, close_indent) or_return }
-		return add_splice(cx, inner_lo, inner_hi, b[:], tape.Node_Index(c), false)
+		edit.push_splice(cx.splices, inner_lo, inner_hi, b[:], tape.Node_Index(c)) or_return; return nil
 	}
 
 	sep := detect_flow_sep(src, items)
@@ -221,17 +247,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 				continue
 			}
 			bound := edit.next_line(src, items[k - 1].end) if k > 0 else open_next
-			item_ls := yaml_line_start(src, it.start)
-			head_lo := item_ls
-			for head_lo > bound {
-				prev_ls := yaml_line_start(src, head_lo - 1)
-				if prev_ls < bound { break }
-				if pq := edit.skip_hws(src, prev_ls, head_lo); pq < head_lo && src[pq] == '#' {
-					head_lo = prev_ls
-				} else {
-					break
-				}
-			}
+			head_lo, _ := edit.comment_head(src, yaml_line_start(src, it.start), bound)
 			item_lo[k] = head_lo
 		}
 		for it, k in items {
@@ -255,8 +271,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		}
 
 		moves := make([dynamic]edit.Move, 0, len(d.order) * 3, cx.a) or_return
-		comma_slice := make([]u8, 1, cx.a) or_return
-		comma_slice[0] = ','
+		comma_slice := transmute([]u8)string(",")
 		for raw, pos in d.order {
 			k := int(raw)
 			if pos > 0 {
@@ -309,8 +324,6 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		return nil
 	}
 
-	last_surv := -1
-	for r, k in removed { if !r { last_surv = k } }
 	slots := make([][dynamic]int, num_base + 1, cx.a) or_return
 	for ins_i in 0 ..< ins_n {
 		slot := num_base
@@ -330,28 +343,15 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		is_after_last := k == last_surv + 1 && !has_tail_ins
 		if is_after_last {
 			if cp := scan_flow_comma(src, items[last_surv].end, it.start); cp >= 0 {
-				add_splice(cx, u64(cp), u64(cp) + 1, nil, tape.Node_Index(c), false) or_return
+				edit.push_splice(cx.splices, u64(cp), u64(cp) + 1, nil, tape.Node_Index(c)) or_return
 			}
 		}
 		del_lo, del_hi := it.start, it.end
-		// Include leading `#` comment lines owned by this flow item when siblings survive
-		// (so deleted item comments never reattach to the next sibling).
 		if last_surv >= 0 && item_lines && yaml_first_on_line(src, del_lo) {
-			head_ls := yaml_line_start(src, del_lo)
-			for head_ls > prev_bound {
-				prev_ls := yaml_line_start(src, head_ls - 1)
-				if prev_ls < prev_bound { break }
-				pq := prev_ls
-				for pq < head_ls && (src[pq] == ' ' || src[pq] == '\t') { pq += 1 }
-				if pq < head_ls && src[pq] == '#' {
-					head_ls = prev_ls
-					del_lo = pq
-				} else {
-					break
-				}
-			}
+			head_lo, head_hash := edit.comment_head(src, yaml_line_start(src, del_lo), prev_bound)
+			if head_lo < yaml_line_start(src, del_lo) { del_lo = head_hash }
 		}
-		if k < last_surv || has_tail_ins {
+		if k < last_surv || has_tail_ins || (!has_tail_ins && last_surv >= 0 && k > last_surv && k < num_base - 1) {
 			if cp := scan_flow_comma(src, del_hi, bound); cp >= 0 {
 				if scan_hash_comment(src, del_hi, u64(cp)) >= 0 {
 					if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow deletion hits comment before comma", del_hi) }
@@ -363,7 +363,6 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		if item_lines && yaml_first_on_line(src, del_lo) {
 			q := del_hi
 			for q < bound && (src[q] == ' ' || src[q] == '\t') { q += 1 }
-			// Include inline `#` comment on the deleted item's line.
 			if q < bound && src[q] == '#' {
 				for q < bound && src[q] != '\n' && src[q] != '\r' { q += 1 }
 			}
@@ -385,7 +384,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 				}
 			}
 		}
-		add_splice(cx, del_lo, del_hi, nil, tape.Node_Index(c), false) or_return
+		edit.push_splice(cx.splices, del_lo, del_hi, nil, tape.Node_Index(c)) or_return
 	}
 
 	for k in 0 ..< num_base {
@@ -395,54 +394,81 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 			append(&b, ..ins_texts[ins_i]) or_return
 			if item_lines { append(&b, ',') or_return; append(&b, cx.eol) or_return; append(&b, item_indent) or_return } else { append(&b, sep) or_return }
 		}
-		add_splice(cx, items[k].start, items[k].start, b[:], tape.Node_Index(c), false) or_return
+		edit.push_splice(cx.splices, items[k].start, items[k].start, b[:], tape.Node_Index(c)) or_return
 	}
 
-	if has_tail_ins && last_surv >= 0 {
-		ls := items[last_surv]
-		next_bound := items[last_surv + 1].start if last_surv + 1 < num_base else inner_hi
-		existing_comma := scan_flow_comma(src, ls.end, next_bound)
+	if has_tail_ins {
 		b := make([dynamic]u8, 0, 64, cx.a) or_return
-		ins_pos := ls.end
-		if existing_comma >= 0 {
-			ins_pos = edit.next_line(src, u64(existing_comma) + 1) if item_lines else u64(existing_comma) + 1
-			for ins_i, idx in slots[num_base] {
+		ins_pos := inner_hi
+		use_lines := item_lines
+		lead_comma := false
+		first_sep := sep
+		trail_eol := false
+		if last_surv >= 0 {
+			ls := items[last_surv]
+			next_bound := items[last_surv + 1].start if last_surv + 1 < num_base else inner_hi
+			existing_comma := scan_flow_comma(src, ls.end, next_bound)
+			if existing_comma >= 0 {
 				if item_lines {
-					if idx > 0 { append(&b, ',') or_return; append(&b, cx.eol) or_return }
-					append(&b, item_indent) or_return
+					next_nl := edit.next_line(src, u64(existing_comma) + 1)
+					if next_nl <= inner_hi {
+						ins_pos = next_nl
+						trail_eol = true
+					} else {
+						use_lines = false
+						ins_pos = u64(existing_comma) + 1
+						first_sep = " "
+					}
 				} else {
-					append(&b, sep if idx > 0 else " ") or_return
+					ins_pos = u64(existing_comma) + 1
+					first_sep = " "
 				}
-				append(&b, ..ins_texts[ins_i]) or_return
+			} else if item_lines && scan_hash_comment(src, ls.end, next_bound) >= 0 {
+				next_nl := edit.next_line(src, ls.end)
+				if next_nl <= inner_hi {
+					edit.push_splice(cx.splices, ls.end, ls.end, transmute([]u8)string(","), tape.Node_Index(c)) or_return
+					ins_pos = next_nl
+					trail_eol = true
+				} else {
+					if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow tail insert hits inline comment", ls.end) }
+					return emit_yaml_reflow(cx, h, c)
+				}
+			} else {
+				ins_pos = ls.end
+				lead_comma = true
 			}
-			if item_lines { append(&b, cx.eol) or_return }
 		} else {
-			for ins_i in slots[num_base] {
-				if item_lines { append(&b, ',') or_return; append(&b, cx.eol) or_return; append(&b, item_indent) or_return } else { append(&b, sep) or_return }
-				append(&b, ..ins_texts[ins_i]) or_return
-			}
+			use_lines = item_lines && yaml_first_on_line(src, inner_hi)
+			ins_pos = yaml_line_start(src, inner_hi) if use_lines else inner_hi
+			first_sep = ""
+			trail_eol = use_lines
 		}
-		add_splice(cx, ins_pos, ins_pos, b[:], tape.Node_Index(c), false) or_return
-	} else if has_tail_ins {
-		b := make([dynamic]u8, 0, 64, cx.a) or_return
-		use_lines := item_lines && yaml_first_on_line(src, inner_hi)
-		ins_pos := yaml_line_start(src, inner_hi) if use_lines else inner_hi
 		for ins_i, idx in slots[num_base] {
 			if use_lines {
-				if idx > 0 { append(&b, ',') or_return; append(&b, cx.eol) or_return }
+				if lead_comma {
+					append(&b, ',') or_return; append(&b, cx.eol) or_return
+				} else if idx > 0 {
+					append(&b, ',') or_return; append(&b, cx.eol) or_return
+				}
 				append(&b, item_indent) or_return
-			} else if idx > 0 {
-				append(&b, sep) or_return
+			} else {
+				if lead_comma {
+					append(&b, sep) or_return
+				} else if idx > 0 {
+					append(&b, sep) or_return
+				} else if len(first_sep) > 0 {
+					append(&b, first_sep) or_return
+				}
 			}
 			append(&b, ..ins_texts[ins_i]) or_return
 		}
-		if use_lines { append(&b, cx.eol) or_return }
-		add_splice(cx, ins_pos, ins_pos, b[:], tape.Node_Index(c), false) or_return
+		if trail_eol { append(&b, cx.eol) or_return }
+		edit.push_splice(cx.splices, ins_pos, ins_pos, b[:], tape.Node_Index(c)) or_return
 	}
 	return nil
 }
 
-@(private)
+@(private = "file")
 detect_flow_sep :: proc(src: []u8, items: []Item) -> string {
 	if len(items) >= 2 {
 		gap := src[items[0].end:items[1].start]
@@ -451,7 +477,7 @@ detect_flow_sep :: proc(src: []u8, items: []Item) -> string {
 	return ", "
 }
 
-@(private)
+@(private = "file")
 scan_flow_comma :: proc "contextless" (src: []u8, lo, hi: u64) -> i64 #no_bounds_check {
 	for p := lo; p < hi; {
 		if src[p] == ',' { return i64(p) }
@@ -467,13 +493,13 @@ scan_flow_comma :: proc "contextless" (src: []u8, lo, hi: u64) -> i64 #no_bounds
 @(private)
 scan_hash_comment :: proc "contextless" (src: []u8, lo, hi: u64) -> i64 #no_bounds_check {
 	for p := lo; p < hi; p += 1 {
-		if src[p] == '#' && (p == 0 || kernel.is_ws(src[p - 1]) || is_flow_indicator(src[p - 1])) { return i64(p) }
+		if src[p] == '#' && (p == lo || p == 0 || kernel.is_ws(src[p - 1])) { return i64(p) }
 	}
 	return -1
 }
 
 @(private)
-emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit_Error {
+emit_yaml_reflow :: proc(cx: ^Cx, h: edit.Handle, c: u32, keep_flow := false) -> edit.Error {
 	if _, merr := map_insert(&cx.reflowed, c, struct{}{}); merr != nil { return merr }
 	mark_dead_subtree(cx, c)
 	tmp_doc := edit.materialize_subtree(cx.ov, h, tape.NO_NODE, {flags = {.Dedup_Keys, .Include_Root_Comments} if (c == u32(tape.ROOT)) else {.Dedup_Keys}}, cx.a) or_return
@@ -482,10 +508,6 @@ emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit
 		tmp_doc.facts = orig_facts
 		tape.destroy_document(&tmp_doc)
 	}
-	// Non-root `place(cx, c, ...)` splices at `cx.lo[c]` (after any existing `&anchor`/`!tag` in `cx.src`),
-	// and unshared anchors already stripped `&anchor` from `cx.src`; strip root `.Anchor`/`.Tag` from `tmp_doc`
-	// when `c` already had that base fact so `write(&tmp_doc)` never duplicates or re-emits it, while keeping
-	// any newly added `.Anchor`/`.Tag` on a propless reflowed container.
 	if c != u32(tape.ROOT) && (.Alias not_in cx.flags[c]) && len(orig_facts) > 0 {
 		strip_anchor, strip_tag := false, false
 		for bf in tape.facts_of(cx.doc, tape.Node_Index(c)) {
@@ -508,9 +530,8 @@ emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit
 	if werr != nil { return convert_write_error(werr) }
 	cx.dropped += dropped
 
-	if c == u32(tape.ROOT) && cx.parent[c] == NIL {
-		edit.push_splice(cx.splices, 0, u64(len(cx.src)), encoded, tape.ROOT, full_rewalk = true, rewritten = true) or_return
-		return nil
+	if c == u32(tape.ROOT) && cx.parent[c] == u32(tape.NO_NODE) {
+		edit.push_splice(cx.splices, 0, u64(len(cx.src)), encoded, tape.ROOT, full_rewalk = true, rewritten = true) or_return; return nil
 	}
 	t := trim_break(encoded)
 	if len(t) >= 4 && string(t[:3]) == "---" && (t[3] == ' ' || t[3] == '\n') {
@@ -518,10 +539,7 @@ emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit
 	}
 	before_len := len(cx.splices)
 	place(cx, c, t, shape_text(cx, t), false) or_return
-	for i in before_len ..< len(cx.splices) {
-		cx.splices[i].flags += {.Rewritten}
-		cx.splices[i].flags -= {.Subtree_Only}
-	}
+	mark_splices_rewritten(cx, before_len, clear_subtree = true)
 	return nil
 }
 

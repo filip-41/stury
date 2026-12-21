@@ -9,6 +9,7 @@ import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/ddl"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:lib/schema/xsd"
 import "stury:stury"
@@ -40,7 +41,7 @@ build_schema_opts_key :: proc(
 	sfmt: Serve_Schema_Fmt,
 	draft: Maybe(schema.Draft),
 	format_assert: bool,
-	skip_formats: schema.String_Formats,
+	skip_formats: rules.String_Formats,
 	dups: tape.Duplicates,
 	budget: tape.Budget,
 	allow_files: bool,
@@ -133,20 +134,41 @@ serve_compile_or_get_jq :: proc(
 	opts_key := build_jq_opts_key(sorted_vars, srv.allow_files, srv.root_dir, req_alloc)
 	defer delete(opts_key, req_alloc)
 	if hit, ok := serve_cache_get(&srv.cache, .Jq, opts_key, source); ok {
-		return hit, true, "", "", 0, 0
+		if len(hit.deps) == 0 || serve_deps_fresh(hit.deps, req_alloc) {
+			return hit, true, "", "", 0, 0
+		}
+		serve_cache_remove(&srv.cache, hit)
+		serve_cache_entry_release(hit)
 	}
 
 	ca := srv.cache.s3.alloc
+	// G218-F03: jq.compile stores opts.variables without cloning; own variable names in cache allocator `ca`.
+	owned_vars := make([dynamic]string, 0, len(sorted_vars), ca)
+	keep_owned := false
+	defer if !keep_owned {
+		for ov in owned_vars { delete(ov, ca) }
+		delete(owned_vars)
+	}
 	all_vars := make([dynamic]string, 0, len(sorted_vars) + 2, req_alloc)
 	defer delete(all_vars)
 	append(&all_vars, "ARGS", "JQ_BUILD_CONFIGURATION")
 	for v in sorted_vars {
 		if !slice.contains(all_vars[:], v) {
-			append(&all_vars, v)
+			cv, cerr := strings.clone(v, ca)
+			if cerr != nil {
+				return nil, false, "INTERNAL_ERROR", strings.clone("out of memory compiling jq filter", req_alloc), 0, 0
+			}
+			append(&owned_vars, cv)
+			append(&all_vars, cv)
 		}
 	}
 
-	mod_ctx := Serve_Mod_Compile_Ctx{srv = srv}
+	mod_ctx := Serve_Mod_Compile_Ctx{srv = srv, dep_alloc = ca}
+	mod_ctx.deps.allocator = ca
+	defer if !keep_owned {
+		for d in mod_ctx.deps { delete(d.canon_path, ca) }
+		delete(mod_ctx.deps)
+	}
 	deny_search := [1]string{"."}
 	compile_search := srv.mod_search_dirs[:] if srv.allow_files else deny_search[:]
 	mods := jq.Modules{
@@ -189,7 +211,8 @@ serve_compile_or_get_jq :: proc(
 		prog.prog.modules = {}
 	}
 
-	return serve_cache_finish_entry(srv, {kind = .Jq, jq_prog = prog}, opts_key, source, req_alloc)
+	keep_owned = true
+	return serve_cache_finish_entry(srv, {kind = .Jq, jq_prog = prog, owned_vars = owned_vars[:], deps = mod_ctx.deps[:]}, opts_key, source, req_alloc)
 }
 
 @(private, optimization_mode = "favor_size")

@@ -16,7 +16,6 @@ import "stury:lib/ops/build"
 // `records_next` or `records_scan` reads in batches, as `tape.Records` says.
 Records :: struct {
 	using records: tape.Records,
-	spec:          Spec,
 	// What the walk learned, kept from record to record. A walk of any spec and hook is laid out as this one, or as its
 	// front when it has no `LAX`.
 	walk:          Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS),
@@ -32,28 +31,10 @@ Records :: struct {
 	seq_rs:        bool,
 	seq_unframed:  bool,
 	skip_line:     bool,
-	// The reads of the spec and `LAX` the records were opened with, which `records_open` picks, so that a caller of one
-	// spec links the walks of that spec alone.
-	validate_as:   Records_Validate,
-	next_as:       Records_Next,
-	scan_as:       Records_Scan,
-}
-
-// The batch reads one spec and `LAX` give, each an instance of `records_validate_as` and its kin, which `records_open`
-// picks.
-@(private = "file")
-Records_Validate :: #type proc(r: ^Records, out: []tape.Record, allocator: runtime.Allocator) -> int
-@(private = "file")
-Records_Next :: #type proc(r: ^Records, out: []tape.Record, allocator: runtime.Allocator) -> int
-@(private = "file")
-Records_Scan :: #type proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, allocator: runtime.Allocator) -> int
-
-// The three batch reads of one spec and `LAX`, which `records_open` picks.
-@(private = "file")
-Records_Reads :: struct {
-	validate: Records_Validate,
-	next:     Records_Next,
-	scan:     Records_Scan,
+	// Spec, lax mode, and open flag picked by `records_open`.
+	spec:          Spec,
+	lax:           bool,
+	ready:         bool,
 }
 
 #assert(size_of(Walk(.Json5, build.Scanner, false, build.SCANNER_CAPS)) <= size_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)))
@@ -76,7 +57,6 @@ RECORD_AHEAD :: 256
 // with `tape.Bad_Option` before any is read, as `tape.records_path_refused` says. A text in pieces opens with its
 // first window, as `tape.Records` says.
 records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Json, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	r.spec = spec
 	if !build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, build.ALL_FRAMINGS, build.ALL_FRAMINGS, records_release) {
 		return
 	}
@@ -86,36 +66,15 @@ records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spe
 	if framing == .Elements || framing == .Members {
 		if fe := build.frame_init(&r.frame, path); fe != nil {
 			r.err, r.at = fe, .Done
+			return
 		}
 	}
 	if framing == .Concatenated {
 		r.skip = records_skip_proc
 	}
 	walk_init(&r.walk, src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(opts), opts.tolerate, opts.budget.steps)
-	lax := json_lax(opts)
-	chosen: Records_Reads
-	switch spec {
-	case .Json:  chosen = records_reads_of(.Json, true) if lax else records_reads_of(.Json, false)
-	case .Jsonc: chosen = records_reads_of(.Jsonc, true)
-	case .Json5: chosen = records_reads_of(.Json5, true)
-	}
-	r.validate_as, r.next_as, r.scan_as = chosen.validate, chosen.next, chosen.scan
+	r.spec, r.lax, r.ready = spec, json_lax(opts), true
 	return
-}
-
-@(private = "file")
-records_reads_of :: #force_inline proc "contextless" ($S: Spec, $LAX: bool) -> Records_Reads {
-	return {
-		validate = proc(r: ^Records, out: []tape.Record, allocator: runtime.Allocator) -> int {
-			return records_validate_as(r, out, S, LAX, allocator)
-		},
-		next = proc(r: ^Records, out: []tape.Record, allocator: runtime.Allocator) -> int {
-			return records_next_as(r, out, S, LAX, allocator)
-		},
-		scan = proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, allocator: runtime.Allocator) -> int {
-			return records_scan_as(r, demand, out, docs, S, LAX, read, allocator)
-		},
-	}
 }
 
 // Reads the next records of `r` and judges each, as `validate` judges its bytes alone, keeping in `out` those that do
@@ -124,11 +83,16 @@ records_reads_of :: #force_inline proc "contextless" ($S: Spec, $LAX: bool) -> R
 // of stack and faults on a thread with less.
 @(require_results)
 records_validate :: #force_inline proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	if r.validate_as == nil {
+	if !r.ready {
 		return 0
 	}
 	hook.probe_stack(hook.READ_STACK)
-	return r.validate_as(r, out, allocator)
+	switch r.spec {
+	case .Json:  return records_validate_as(r, out, .Json, true, allocator) if r.lax else records_validate_as(r, out, .Json, false, allocator)
+	case .Jsonc: return records_validate_as(r, out, .Jsonc, true, allocator)
+	case .Json5: return records_validate_as(r, out, .Json5, true, allocator)
+	}
+	return 0
 }
 
 // Reads the next records of `r` into `out`, with every offset from the text's first byte. Returns how many it filled,
@@ -136,11 +100,16 @@ records_validate :: #force_inline proc(r: ^Records, out: []tape.Record, allocato
 // with less.
 @(require_results)
 records_next :: #force_inline proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	if r.next_as == nil {
+	if !r.ready {
 		return 0
 	}
 	hook.probe_stack(hook.READ_STACK)
-	return r.next_as(r, out, allocator)
+	switch r.spec {
+	case .Json:  return records_next_as(r, out, .Json, true, allocator) if r.lax else records_next_as(r, out, .Json, false, allocator)
+	case .Jsonc: return records_next_as(r, out, .Jsonc, true, allocator)
+	case .Json5: return records_next_as(r, out, .Json5, true, allocator)
+	}
+	return 0
 }
 
 // Reads the next records of `r` into `out`, and for each the document of its nodes the paths of `demand` reach into the
@@ -150,19 +119,57 @@ records_next :: #force_inline proc(r: ^Records, out: []tape.Record, allocator :=
 // records hold is bounded by the slices a call is given. Under `.Elements` and `.Members` the walk reads each value to
 // its end whatever `read.stop_early` says, as the next starts there. Needs `hook.READ_STACK` bytes of stack and faults on a
 // thread with less.
+// Indirect table keeps Odin's conservative escape analysis from assuming stack-local `Records` escape into `docs`.
+@(private = "file")
+Records_Scan_Proc :: #type proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, caller: runtime.Allocator) -> int
+
+@(private = "file")
+records_scan_json_strict :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+	return records_scan_as(r, demand, out, docs, .Json, false, read, caller)
+}
+
+@(private = "file")
+records_scan_json_lax :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+	return records_scan_as(r, demand, out, docs, .Json, true, read, caller)
+}
+
+@(private = "file")
+records_scan_jsonc :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+	return records_scan_as(r, demand, out, docs, .Jsonc, true, read, caller)
+}
+
+@(private = "file")
+records_scan_json5 :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+	return records_scan_as(r, demand, out, docs, .Json5, true, read, caller)
+}
+
+@(private = "file", rodata)
+RECORDS_SCAN_PROCS := [4]Records_Scan_Proc{
+	0 = records_scan_json_strict,
+	1 = records_scan_json_lax,
+	2 = records_scan_jsonc,
+	3 = records_scan_json5,
+}
+
 @(require_results)
 records_scan :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
-	if r.scan_as == nil {
+	if !r.ready {
 		return 0
 	}
 	hook.probe_stack(hook.READ_STACK)
-	return r.scan_as(r, demand, out, docs, read, allocator)
+	idx := int(r.spec) + 1 if r.spec != .Json else (1 if r.lax else 0)
+	return RECORDS_SCAN_PROCS[idx](r, demand, out, docs, read, allocator)
+}
+
+@(private = "file")
+is_plain_lines :: #force_inline proc "contextless" (r: ^Records) -> bool {
+	return r.framing == .Lines && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.quarantine == nil
 }
 
 @(private)
 records_validate_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	when !LAX {
-		if r.framing == .Lines && r.opts.pieces == nil && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.quarantine == nil {
+		if is_plain_lines(r) {
 			return records_validate_lines(r, out, S, caller)
 		}
 	}
@@ -174,7 +181,7 @@ records_validate_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: 
 @(private)
 records_next_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	when !LAX {
-		if r.framing == .Lines && r.opts.pieces == nil && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.quarantine == nil {
+		if is_plain_lines(r) {
 			return records_next_lines(r, out, S, caller)
 		}
 	}
@@ -186,7 +193,7 @@ records_next_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec
 @(private)
 records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc: runtime.Allocator, $KEEP_BLOCK: bool, lent_inout: ^[]tape.Node = nil) -> int {
 	when !LAX {
-		if r.framing == .Lines && r.opts.pieces == nil && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.quarantine == nil {
+		if is_plain_lines(r) {
 			if !read.stop_early && build.demand_is_whole(demand) && (S == .Json || !demand.facts) {
 				return records_scan_whole_lines(r, demand, out, docs, S, caller, doc_alloc, KEEP_BLOCK)
 			}
@@ -238,15 +245,13 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 		when S == .Json && LAX {
 			left := w.steps[0]
 		}
-		res = record_walk(r, w, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), h, regs, allocator, ctx, false, on, r.opts.budget.nodes)
+		res = record_walk(r, w, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), h, regs, allocator, ctx, false, on, r.opts.budget.steps, r.opts.budget.nodes)
 		when S == .Json {
-			// RFC 7464 prefix recovery: a complete leading value in an RS span is its own record even when
-			// abandoned text (or a further value with no RS) follows it in the same span, as jq emits it
-			// before reporting the bad tail. Rewinding `pos` to the value's end reframes the remainder of
-			// the span as the next record (same `cut`), whose walk then faults or yields the next value.
-			// Strict JSON only: other specs may judge comments past the value as the record's tail.
+			// RFC 7464 prefix recovery (whole-text and streaming): a complete leading value in an RS span is its own
+			// record even when abandoned text or a further value without RS follows (as jq emits it before reporting
+			// the bad tail). Rewinding `pos` reframes the remainder as the next record. Strict JSON only;
 			// `concat_runs_on` keeps maximal-munch scalars (`truefalse`, `1x`) a single bad record.
-			if r.framing == .Seq && r.opts.pieces == nil && (u8(res) == 0 || u8(res) == hook.WALK_STOPPED) {
+			if r.framing == .Seq && (u8(res) == 0 || u8(res) == hook.WALK_STOPPED) {
 				end := res
 				if u8(res) == hook.WALK_STOPPED {
 					tol := w.tolerated
@@ -256,12 +261,12 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 					plain := (^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w)
 					none: hook.No_Hooks
 					none_regs: hook.Regs
-					end = record_walk(r, plain, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), &none, &none_regs, allocator, ctx, false, hook.no_hook, 0)
+					end = record_walk(r, plain, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), &none, &none_regs, allocator, ctx, false, hook.no_hook, 0, 0)
 					w.tolerated = tol
 				}
 				if u8(end) == 0 {
 					hi_val := u64(end) >> 16
-					if hi_val > lo && hi_val < cut && !line_read(r.src, end, cut, true) && !concat_runs_on(r.src, lo, hi_val, S) {
+					if hi_val > lo && hi_val < cut && !line_read(r.src, end, cut, true) && !concat_runs_on(r.src, lo, hi_val, S, true) {
 						r.pos = hi_val
 						return res, hi_val, false, true
 					}
@@ -274,7 +279,7 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 		left := w.steps[0]
 	}
 	depth := tape.read_depth(r.opts) if r.framing == .Concatenated else tape.read_depth(r.opts) - 1 - u64(len(r.path))
-	res = record_walk(r, w, lo, base[n:], depth, h, regs, allocator, ctx, false, on, r.opts.budget.nodes)
+	res = record_walk(r, w, lo, base[n:], depth, h, regs, allocator, ctx, false, on, r.opts.budget.steps, r.opts.budget.nodes)
 	end := res
 	if u8(res) == hook.WALK_STOPPED || u8(res) == hook.WALK_NODES {
 		// The hook or node budget refused the value, which leaves the walk short of its end, so a walk with no hook finds it.
@@ -285,10 +290,10 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 		plain := (^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w)
 		none: hook.No_Hooks
 		none_regs: hook.Regs
-		end = record_walk(r, plain, lo, base[n:], depth, &none, &none_regs, allocator, ctx, false, hook.no_hook, 0)
+		end = record_walk(r, plain, lo, base[n:], depth, &none, &none_regs, allocator, ctx, false, hook.no_hook, r.opts.budget.steps, 0)
 	}
 	if r.framing == .Concatenated && u8(end) == 0 && !(tape.window_more(r) && u64(end) >> 16 == n) {
-		if concat_runs_on(r.src, lo, u64(end) >> 16, S) {
+		if concat_runs_on(r.src, lo, u64(end) >> 16, S, false) {
 			end = hook.walk_result(u64(end) >> 16, u8(tape.Fault_Kind.Bad_Char), u8(Detail.Trailing))
 		}
 	}
@@ -307,7 +312,7 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 // Walks the record from `lo` to `cut` as a text of those bytes alone, and returns the walk's result.
 @(private = "file", cold)
 record_alone :: #force_no_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, cut: u64, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	return record_walk(r, w, lo, raw_data(r.src)[cut:], tape.read_depth(r.opts), h, regs, allocator, ctx, true, on, r.opts.budget.nodes)
+	return record_walk(r, w, lo, raw_data(r.src)[cut:], tape.read_depth(r.opts), h, regs, allocator, ctx, true, on, r.opts.budget.steps, r.opts.budget.nodes)
 }
 
 // Whether the walk in the whole text with result `res` read the record that ends at `cut` as a walk of its bytes alone
@@ -359,23 +364,35 @@ seq_cut_number :: #force_inline proc "contextless" (text: []u8, $S: Spec) -> boo
 	return true
 }
 
-// Whether a scalar value under `.Concatenated` from `lo` to `hi` runs on into a byte that cannot follow a concatenated
-// value (e.g. `1x`, `1,2`, `truefalse`), matching jq's concatenated JSON stream rules.
+// Whether a scalar value under `.Concatenated` or `.Seq` prefix recovery from `lo` to `hi` runs on into a byte that
+// cannot follow it (e.g. `1x`, `1,2`, `1'x'` outside `.Json5`, lone `/` outside a comment, `1\x1e2` outside `.Seq`).
 @(private = "file")
-concat_runs_on :: #force_inline proc "contextless" (src: []u8, lo, hi: u64, $S: Spec) -> bool #no_bounds_check {
+concat_runs_on :: #force_inline proc "contextless" (src: []u8, lo, hi: u64, $S: Spec, $SEQ: bool) -> bool #no_bounds_check {
 	if hi >= u64(len(src)) {
 		return false
 	}
 	switch src[lo] {
-	case '[', '{', '"', '\'':
+	case '[', '{', '"':
 		return false
+	case '\'':
+		if S == .Json5 {
+			return false
+		}
 	}
 	switch src[hi] {
 	case ',', ':', ']', '}':
 		return true
 	case '/':
-		return S == .Json
-	case ' ', '\t', '\r', '\n', 0x1e, '[', '{', '"', '\'':
+		when S == .Json {
+			return true
+		} else {
+			return !(hi + 1 < u64(len(src)) && (src[hi + 1] == '/' || src[hi + 1] == '*'))
+		}
+	case 0x1e:
+		return !SEQ
+	case '\'':
+		return S != .Json5
+	case ' ', '\t', '\r', '\n', '[', '{', '"':
 		return false
 	}
 	when S == .Json5 {
@@ -391,17 +408,15 @@ concat_runs_on :: #force_inline proc "contextless" (src: []u8, lo, hi: u64, $S: 
 @(private = "file")
 records_skip_proc :: proc(base_r: ^tape.Records) -> (bad: tape.Bad_Record, ok: bool) #no_bounds_check {
 	r := container_of(base_r, Records, "records")
-	if r.framing != .Concatenated {
-		return
-	}
 	f, is_fault := r.err.(tape.Fault)
 	if !is_fault || f.rules == &tape.RECORDS_RULES || f.kind == .Too_Wide {
 		return
 	}
 	src := r.src
 	n := u64(len(src))
-	from := min(f.at, n)
-	lo := min(r.pos, from)
+	min_lo := r.opts.pieces.from if r.opts.pieces != nil else 0
+	from := clamp(f.at, min_lo, n)
+	lo := clamp(r.pos, min_lo, from)
 	// Find the first non-ws byte of the record to check if `from` starts a fresh line.
 	first := lo
 	for first < n && kernel.is_ws(src[first]) {
@@ -440,12 +455,12 @@ records_skip_proc :: proc(base_r: ^tape.Records) -> (bad: tape.Bad_Record, ok: b
 // Walks the value at `lo` to `end` for hook `h` from registers `regs`, in the walk of `r` with its gap table, within
 // `limit` levels. With `TAIL` what follows the value up to `end` is judged as a text's tail.
 @(private)
-record_walk :: #force_inline proc "contextless" (r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo: u64, end: [^]u8, limit: u64, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $TAIL: bool, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), nodes: u32 = 0) -> hook.Walk_Result {
+record_walk :: #force_inline proc "contextless" (r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo: u64, end: [^]u8, limit: u64, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $TAIL: bool, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), steps: u64, nodes: u32 = 0) -> hook.Walk_Result {
 	stack: [WALK_LEVELS]u32 = ---
 	when LAX {
 		left := w.steps[0]
 	}
-	walk_start(w, r.src, raw_data(stack[:]), h, regs, allocator, ctx, limit, r.opts.tolerate, r.opts.budget.steps, nodes)
+	walk_start(w, r.src, raw_data(stack[:]), h, regs, allocator, ctx, limit, r.opts.tolerate, steps, nodes)
 	when LAX {
 		w.piece[0] = nil
 		if r.framing == .Elements || r.framing == .Members {

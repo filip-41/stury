@@ -462,6 +462,16 @@ byte_stream_replace_buf :: proc(bs: ^Byte_Stream, data: [dynamic]u8) {
 	bs.budget_exceeded = false
 }
 
+@(private = "file", optimization_mode = "favor_size")
+report_bs_read_err :: proc(bs: ^Byte_Stream, disp: string, stderr_w: io.Writer) {
+	if bs.err == nil { return }
+	if disp == "<stdin>" {
+		report_stdin_read_error(bs.flush_before_read, stderr_w, bs.err)
+	} else if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: error: Could not read %s: %s\n", disp, format_os_error(bs.err))
+	}
+}
+
 @(private)
 byte_stream_decompress_if_needed :: proc(
 	bs: ^Byte_Stream,
@@ -519,7 +529,10 @@ byte_stream_decompress_if_needed :: proc(
 			pctx := Peek_Ctx{bs, read_lim, path_comp != .None}
 			io_err: bool
 			comp, io_err = probe_compression_with(peek_stream, &pctx, allow_weak = path_comp != .None)
-			if io_err { return false, false }
+			if io_err {
+				report_bs_read_err(bs, disp, stderr_w)
+				return false, false
+			}
 			if comp == .None { comp = path_comp }
 		}
 		if comp != .None {
@@ -557,6 +570,7 @@ byte_stream_decompress_if_needed :: proc(
 		}
 	}
 	if bs.err != nil {
+		report_bs_read_err(bs, disp, stderr_w)
 		return false, false
 	}
 	rem0 := byte_stream_unread(bs)
@@ -597,13 +611,13 @@ byte_stream_decompress_if_needed :: proc(
 			}
 		}
 		if bs.err != nil {
+			report_bs_read_err(bs, disp, stderr_w)
 			return false, false
 		}
 		rem0 = byte_stream_unread(bs)
 		decl_enc, has_decl = engine.detect_declared_encoding(rem0, eff_spec)
 	}
-	need_transcode := enc != .Auto || lossy || (bom_len > 0 && bom_enc != .Utf_8) || (has_decl && decl_enc != .Utf_8)
-	if !need_transcode {
+	if !transcode_needed(bom_enc, bom_len, has_decl, decl_enc, enc, lossy, is_raw) {
 		return true, false
 	}
 	if dok, derr := byte_stream_drain(bs, disp, read_lim, stderr_w); !dok {

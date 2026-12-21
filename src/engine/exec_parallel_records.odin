@@ -219,6 +219,7 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 					}
 				}
 				fb_opts := opts^
+				fb_opts.allocator = hook.locked_allocator(&j.alloc_wrap)
 				fb_opts.fast_json = .None
 				sub := exec_single_record_whole(j.dec, raw, make_record_meta(opts, rec_idx, ev.rec, raw), &fb_opts)
 				merge_result(res, sub)
@@ -237,6 +238,7 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 	if tainted_reran {
 		if tainted_rec.hi < c.hi {
 			tail_opts := opts^
+			tail_opts.allocator = hook.locked_allocator(&j.alloc_wrap)
 			tail_opts.runner = nil
 			tail_opts.read.runner = nil
 			tail_dec := j.dec^

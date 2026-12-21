@@ -171,7 +171,6 @@ find_unique_table :: proc "contextless" (doc: ^Document, root: Node_Index) -> (t
 
 // Finds the table whose subtree contains `at` (tables are sorted by node and never nest).
 // Invariant: every `t` in `ext.tables` has `t.node < Node_Index(len(doc.nodes))`.
-@(private = "file")
 table_around :: proc "contextless" (ext: ^Tabular_Ext, doc: ^Document, at: Node_Index) -> (Table, bool) #no_bounds_check {
 	lo, hi := 0, len(ext.tables)
 	for lo < hi {
@@ -453,41 +452,48 @@ cell_key :: proc "contextless" (r: Reader, c: Children) -> Token #no_bounds_chec
 	return table_keys_at(r.doc, c.keys_lo, c.keys_n)[c.next - c.container - 2]
 }
 
-// Builds a single-table `Tabular_Ext` (with a linear-probing hash table for >= `SMALL_OBJECT` columns)
-// from pre-built header `keys` whose byte spans lie in `backing`.
-// Preconditions: `keys` are raw byte spans or `SPELLING_DECODE | SPELLING_LAX` (tolerated UTF-8; format-escaped
-// keys are not decoded here); `sheet.archive_mode` must not be `.Heap` when `sheet != nil`. Records `dups` and `unique_keys`, but does not enforce `.Refuse` (callers check beforehand).
+// Allocates a single-table `Doc_Ext` sized for `ncols` header keys (with overflow, alignment, and `u32` guards)
+// and an optional inline `sheet` map. Callers populate `ext.format.(Tabular_Ext).keys`, call `fill_tabular_slots`,
+// and finalize `tables[0]` / `dups` / `seed`.
+// Exact byte size of a single-table `Tabular_Ext` allocation for `ncols` columns.
 @(require_results)
-make_tabular_ext :: proc(
-	backing: []u8,
-	keys: []Node,
-	dups: Duplicates,
-	nrows: int,
-	allocator: runtime.Allocator,
-	sheet: ^Sheet_Map = nil,
-	seed: u64 = 0,
-) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
-	ncols := len(keys)
-	if u64(ncols) > u64(max(u32)) {
-		return nil, .Out_Of_Memory
+tabular_ext_bytes :: proc "contextless" (ncols: int) -> (bytes: u64, ok: bool) {
+	if ncols < 0 || u64(ncols) > u64(max(u32)) {
+		return 0, false
 	}
 	slots_len, sok := tabular_slots_len(ncols)
 	if !sok {
-		return nil, .Out_Of_Memory
+		return 0, false
 	}
 	#assert(align_of(Node) >= align_of(Table) && align_of(Table) >= align_of(u32))
 	#assert(size_of(Node) % align_of(Table) == 0 && size_of(Table) % align_of(u32) == 0)
-	align := max(align_of(Doc_Ext), align_of(Node))
 	keys_at := (size_of(Doc_Ext) + align_of(Node) - 1) & ~int(align_of(Node) - 1)
 	if ncols > (max(int) - keys_at - size_of(Table)) / size_of(Node) {
+		return 0, false
+	}
+	slots_at := keys_at + ncols * size_of(Node) + size_of(Table)
+	if slots_len > (max(int) - slots_at) / size_of(u32) {
+		return 0, false
+	}
+	return u64(slots_at + slots_len * size_of(u32)), true
+}
+
+@(require_results)
+alloc_tabular_ext :: proc(
+	ncols: int,
+	allocator: runtime.Allocator,
+	sheet: ^Sheet_Map = nil,
+) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
+	ext_bytes, eok := tabular_ext_bytes(ncols)
+	if !eok {
 		return nil, .Out_Of_Memory
 	}
+	slots_len, _ := tabular_slots_len(ncols)
+	align := max(align_of(Doc_Ext), align_of(Node))
+	keys_at := (size_of(Doc_Ext) + align_of(Node) - 1) & ~int(align_of(Node) - 1)
 	table_at := keys_at + ncols * size_of(Node)
 	slots_at := table_at + size_of(Table)
-	if slots_len > (max(int) - slots_at) / size_of(u32) {
-		return nil, .Out_Of_Memory
-	}
-	size := slots_at + slots_len * size_of(u32)
+	size := int(ext_bytes)
 	sheet_start := size
 	if sheet != nil {
 		assert(sheet.archive_mode != .Heap)
@@ -508,35 +514,53 @@ make_tabular_ext :: proc(
 	placed_keys: []Node
 	if ncols > 0 {
 		placed_keys = ([^]Node)(base[keys_at:])[:ncols]
-		copy(placed_keys, keys)
 	}
 	placed_slots: []u32
 	if slots_len > 0 {
 		placed_slots = ([^]u32)(base[slots_at:])[:slots_len]
 		runtime.mem_zero(raw_data(placed_slots), slots_len * size_of(u32))
 	}
-
-	@(static, rodata) lax_fmt := Format{same_text = lax_same_text, key_hash = lax_key_hash}
-	unique := fill_tabular_slots(backing, &lax_fmt, placed_keys, placed_slots, seed) < 0
-
 	placed_tables := ([^]Table)(base[table_at:])[:1]
 	placed_tables[0] = Table{
-		node        = ROOT,
-		keys_lo     = 0,
-		keys_n      = u32(ncols),
-		first_row   = 1,
-		width       = u32(ncols) if nrows > 0 else 0,
-		slots_lo    = 0,
-		slots_len   = u32(slots_len),
-		unique_keys = b32(ncols > 0 && unique),
+		node      = ROOT,
+		keys_n    = u32(ncols),
+		slots_len = u32(slots_len),
 	}
 	ext.format = Tabular_Ext{
 		tables = placed_tables,
 		keys   = placed_keys,
 		slots  = placed_slots,
-		dups   = dups,
-		seed   = seed,
 	}
+	return ext, nil
+}
+
+// Builds a single-table `Tabular_Ext` (with a linear-probing hash table for >= `SMALL_OBJECT` columns)
+// from pre-built header `keys` whose byte spans lie in `backing`.
+// Preconditions: `keys` are raw byte spans or `SPELLING_DECODE | SPELLING_LAX` (tolerated UTF-8; format-escaped
+// keys are not decoded here); `sheet.archive_mode` must not be `.Heap` when `sheet != nil`. Records `dups` and `unique_keys`, but does not enforce `.Refuse` (callers check beforehand).
+@(require_results)
+make_tabular_ext :: proc(
+	backing: []u8,
+	keys: []Node,
+	dups: Duplicates,
+	nrows: int,
+	allocator: runtime.Allocator,
+	sheet: ^Sheet_Map = nil,
+	seed: u64 = 0,
+) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
+	ncols := len(keys)
+	ext = alloc_tabular_ext(ncols, allocator, sheet) or_return
+	te := &ext.format.(Tabular_Ext)
+	if ncols > 0 {
+		copy(te.keys, keys)
+	}
+	@(static, rodata) lax_fmt := Format{same_text = lax_same_text, key_hash = lax_key_hash}
+	unique := fill_tabular_slots(backing, &lax_fmt, te.keys, te.slots, seed) < 0
+	te.tables[0].first_row = 1
+	te.tables[0].width = u32(ncols) if nrows > 0 else 0
+	te.tables[0].unique_keys = b32(ncols > 0 && unique)
+	te.dups = dups
+	te.seed = seed
 	return ext, nil
 }
 

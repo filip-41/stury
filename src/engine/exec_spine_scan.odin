@@ -21,6 +21,7 @@ spine_quote_run_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: 
 		return
 	}
 	odd, parity := u64(0), u64(0)
+	tail_odd := false
 	d0, low0, d1, low1 := 0, 0, 0, 0
 	for base := 0; base < n; base += 64 {
 		rem := min(64, n - base)
@@ -49,12 +50,9 @@ spine_quote_run_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: 
 			}
 		}
 		parity = ~u64(0) if ((in0 >> uint(rem - 1)) & 1) != 0 else 0
+		tail_odd = (odd != 0) if rem == 64 else ((esc >> uint(rem)) & 1) != 0
 	}
-	bs := 0
-	for k := n - 1; k >= 0 && src[k] == '\\'; k -= 1 {
-		bs += 1
-	}
-	return {quoted = parity != 0, odd = (bs & 1) != 0, depth = {d0, d1}, low = {low0, low1}}
+	return {quoted = parity != 0, odd = tail_odd, depth = {d0, d1}, low = {low0, low1}}
 }
 
 @(private = "file")

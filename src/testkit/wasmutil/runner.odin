@@ -40,17 +40,10 @@ run_probe :: proc "contextless" (body: Check_Proc) -> i32 {
 // Initializes freestanding linear-memory arenas for `context.allocator` and `context.temp_allocator`,
 // runs each check in order, and resets both arenas between checks. Returns 0 on pass or the first non-zero code.
 run_checks :: proc "contextless" (checks: ..Check_Proc) -> i32 {
-	context = runtime.default_context()
-	mem.arena_init(&_heap_arena, _heap_buf[:])
-	mem.arena_init(&_temp_arena, _temp_buf[:])
-	context.allocator = mem.arena_allocator(&_heap_arena)
-	context.temp_allocator = mem.arena_allocator(&_temp_arena)
-
 	for check in checks {
-		if rc := check(); rc != 0 {
+		if rc := run_probe(check); rc != 0 {
 			return rc
 		}
-		reset()
 	}
 	return 0
 }
@@ -80,25 +73,14 @@ bytes_with_byte :: proc "contextless" (dst: []u8, prefix: string, mid: u8, suffi
 }
 
 bytes_eq :: proc "contextless" (a, b: []u8) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return len(a) == len(b) && (len(a) == 0 || mem.compare(a, b) == 0)
 }
 
 bytes_eq_str :: proc "contextless" (a: []u8, b: string) -> bool {
 	return bytes_eq(a, transmute([]u8)b)
 }
 
-eq :: proc {
-	bytes_eq,
-	bytes_eq_str,
-}
+eq :: bytes_eq_str
 
 @(private)
 bytes_contains :: proc "contextless" (hay, needle: []u8) -> bool {

@@ -5,52 +5,35 @@ import "core:fmt"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-@(private)
-ec_fail_unknown_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (query.Value, bool) {
+@(private = "file")
+ec_fail_msg :: #force_no_inline proc(ec: ^Eval_Ctx, fmt_str, arg, fallback: string) -> (query.Value, bool) {
 	if ec.end == .Done {
 		eval_ctx_destroy_err(ec)
 		ec.end = .Failed
-		msg := fmt.aprintf("unknown column: %s (pass --null-missing-columns to treat missing fields as NULL)", col, allocator = query.heap_allocator(ec.h))
+		msg := fmt.aprintf(fmt_str, arg, allocator = query.heap_allocator(ec.h))
 		if len(msg) > 0 {
 			ec.err_msg = msg
 			ec.err_msg_owned = true
 		} else {
-			ec.err_msg = "unknown column"
+			ec.err_msg = fallback
 		}
 	}
 	return query.ABSENT, false
+}
+
+@(private)
+ec_fail_unknown_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (query.Value, bool) {
+	return ec_fail_msg(ec, "unknown column: %s (pass --null-missing-columns to treat missing fields as NULL)", col, "unknown column")
 }
 
 @(private)
 ec_fail_unbound_param :: #force_no_inline proc(ec: ^Eval_Ctx, name: string) -> (query.Value, bool) {
-	if ec.end == .Done {
-		eval_ctx_destroy_err(ec)
-		ec.end = .Failed
-		msg := fmt.aprintf("unbound SQL parameter '$%s'", name, allocator = query.heap_allocator(ec.h))
-		if len(msg) > 0 {
-			ec.err_msg = msg
-			ec.err_msg_owned = true
-		} else {
-			ec.err_msg = "unbound SQL parameter"
-		}
-	}
-	return query.ABSENT, false
+	return ec_fail_msg(ec, "unbound SQL parameter '$%s'", name, "unbound SQL parameter")
 }
 
 @(private = "file")
 ec_fail_ambiguous_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (query.Value, bool) {
-	if ec.end == .Done {
-		eval_ctx_destroy_err(ec)
-		ec.end = .Failed
-		msg := fmt.aprintf("ambiguous column: %s (qualify with table alias)", col, allocator = query.heap_allocator(ec.h))
-		if len(msg) > 0 {
-			ec.err_msg = msg
-			ec.err_msg_owned = true
-		} else {
-			ec.err_msg = "ambiguous column (qualify with table alias)"
-		}
-	}
-	return query.ABSENT, false
+	return ec_fail_msg(ec, "ambiguous column: %s (qualify with table alias)", col, "ambiguous column (qualify with table alias)")
 }
 
 // Row path navigation (with O(1) `Tabular_Ext` column-offset cache) and embedded `~<lang>(...)` execution.
@@ -523,6 +506,9 @@ eval_path_on_row :: proc(ec: ^Eval_Ctx, row: query.Value, steps: []tape.Step, st
 					if !tab_found {
 						return query.NULL, false, name, true
 					}
+					if cell_at == tape.NO_NODE {
+						return query.NULL, true, "", true
+					}
 					v, vok := node_as_value(ec, d, cell_at, borrow = false)
 					return v, vok, "", vok
 				}
@@ -647,6 +633,28 @@ eval_path_on_row :: proc(ec: ^Eval_Ctx, row: query.Value, steps: []tape.Step, st
 	return cur, true, "", true
 }
 
+search_outer_rows :: proc(ec: ^Eval_Ctx, e: ^Expr, miss: string, saw_null_row: bool) -> (query.Value, bool) {
+	m := miss
+	sn := saw_null_row
+	for i := len(ec.outer_rows) - 1; i >= 0; i -= 1 {
+		rt := query.type_of(ec.outer_rows[i])
+		if rt == .Null || rt == .Absent { sn = true }
+		val, found, missing_col, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps, e.step_ci)
+		if !ok {
+			return query.ABSENT, false
+		}
+		if found {
+			return val, true
+		}
+		if m == "" && missing_col != "" { m = missing_col }
+		query.release(ec.h, val)
+	}
+	if !ec.permissive && !sn && m != "" {
+		return ec_fail_unknown_col(ec, m)
+	}
+	return query.NULL, true
+}
+
 @(private)
 eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	if e.alias_ref >= 0 {
@@ -699,25 +707,7 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	}
 	// Unqualified outer-only lookup (e.g. `FROM UNNEST(items)` inside nested LATERAL).
 	if e.is_outer {
-		miss := ""
-		saw_null_row := false
-		for i := len(ec.outer_rows) - 1; i >= 0; i -= 1 {
-			rt := query.type_of(ec.outer_rows[i])
-			if rt == .Null || rt == .Absent { saw_null_row = true }
-			val, found, missing_col, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps, e.step_ci)
-			if !ok {
-				return query.ABSENT, false
-			}
-			if found {
-				return val, true
-			}
-			if miss == "" && missing_col != "" { miss = missing_col }
-			query.release(ec.h, val)
-		}
-		if !ec.permissive && !saw_null_row && miss != "" {
-			return ec_fail_unknown_col(ec, miss)
-		}
-		return query.NULL, true
+		return search_outer_rows(ec, e, "", false)
 	}
 	// Unqualified lookup: search all local tables (rejecting multi-table ambiguity unless USING-coalesced),
 	// then fall back to outer LATERAL scopes innermost-first.
@@ -765,23 +755,7 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	if hit_tables > 0 {
 		return found_val, true
 	}
-	for i := len(ec.outer_rows) - 1; i >= 0; i -= 1 {
-		rt := query.type_of(ec.outer_rows[i])
-		if rt == .Null || rt == .Absent { saw_null_row = true }
-		val, found, missing_col, ok := eval_path_on_row(ec, ec.outer_rows[i], e.steps, e.step_ci)
-		if !ok {
-			return query.ABSENT, false
-		}
-		if found {
-			return val, true
-		}
-		if miss == "" && missing_col != "" { miss = missing_col }
-		query.release(ec.h, val)
-	}
-	if !ec.permissive && !saw_null_row && miss != "" {
-		return ec_fail_unknown_col(ec, miss)
-	}
-	return query.NULL, true
+	return search_outer_rows(ec, e, miss, saw_null_row)
 }
 
 // Fast read-only operand evaluation for predicates and `GROUP BY` / algebraic aggregates.

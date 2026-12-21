@@ -213,88 +213,32 @@ jq_join_nan_empty_inf_compound_and_preamble_edges :: proc(t: ^testing.T) {
 	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. NaN (`nan`) and `empty` keys NEVER wipe `reduce` accumulators or drop `left_join` rows.
-	testing.expect_value(
-		t,
-		run_join_expr(t, `index_by(.id)`, `[{"id":1},{"id":null},{"id":2}]`),
-		`{"n:1":{"id":1},"u:null":{"id":null},"n:2":{"id":2}}`,
-	)
-	testing.expect_value(
-		t,
-		run_join_expr(t, `[{"id":1},{"id":nan},{"id":2}] | index_by(.id)`, `null`),
-		`{"n:1":{"id":1},"n:2":{"id":2}}`,
-	)
-	testing.expect_value(
-		t,
-		run_join_expr(t, `[{"id":1},{"id":nan}] | index_by(.id)`, `null`),
-		`{"n:1":{"id":1}}`,
-	)
-	testing.expect_value(
-		t,
-		run_join_expr(t, `[{"id":1},{"skip":true},{"id":2}] | index_by(if .skip then empty else .id end)`, `null`),
-		`{"n:1":{"id":1},"n:2":{"id":2}}`,
-	)
-	testing.expect_value(
-		t,
-		run_join_expr(t, `[{"id":1},{"id":nan},{"id":1.0},{"skip":true}] | group_by_key(if .skip then empty else .id end)`, `null`),
-		`{"n:1":[{"id":1},{"id":1}]}`,
-	)
-	testing.expect_value(
-		t,
-		run_join_expr(
-			t,
-			`([{"k":1},{"k":nan},{"k":2},{"skip":true}]) as $l | ([{"k":1},{"k":nan},{"skip":true}]) as $r | ($l | left_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end))) | length`,
-			`null`,
-		),
-		`4`,
-	)
-	testing.expect_value(
-		t,
-		run_join_expr(
-			t,
-			`([{"oid":1,"k":1},{"oid":2,"k":nan},{"oid":3,"skip":true},{"oid":4,"k":9}]) as $l | ([{"k":1},{"k":nan},{"skip":true}]) as $r | {semi: ($l | semi_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map(.oid)), anti: ($l | anti_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map(.oid))}`,
-			`null`,
-		),
-		`{"semi":[1],"anti":[2,3,4]}`,
-	)
-
-	// 2. `+Inf`, `-Inf`, `null`, and sorted compound object keys.
-	testing.expect_value(
-		t,
-		run_join_expr(
-			t,
-			`([{"k":infinite,"tag":"pos"},{"k":(-infinite),"tag":"neg"},{"k":null,"tag":"null"}] | index_by(.k)) as $idx | [lookup($idx; infinite).tag, lookup($idx; (-infinite)).tag, lookup($idx; null).tag, lookup($idx; nan)]`,
-			`null`,
-		),
-		`["pos","neg","null",null]`,
-	)
-	testing.expect_value(
-		t,
-		run_join_expr(
-			t,
-			`([{"k":{"b":2,"a":1},"v":"hit"}] | hash_join([{"k":{"a":1,"b":2},"v":"r"}]; .k; .k)) | length`,
-			`null`,
-		),
-		`1`,
-	)
+	for c in ([?][3]string{
+		{`index_by(.id)`, `[{"id":1},{"id":null},{"id":2}]`, `{"n:1":{"id":1},"u:null":{"id":null},"n:2":{"id":2}}`},
+		{`[{"id":1},{"id":nan},{"id":2}] | index_by(.id)`, `null`, `{"n:1":{"id":1},"n:2":{"id":2}}`},
+		{`[{"id":1},{"id":nan}] | index_by(.id)`, `null`, `{"n:1":{"id":1}}`},
+		{`[{"id":1},{"skip":true},{"id":2}] | index_by(if .skip then empty else .id end)`, `null`, `{"n:1":{"id":1},"n:2":{"id":2}}`},
+		{`[{"id":1},{"id":nan},{"id":1.0},{"skip":true}] | group_by_key(if .skip then empty else .id end)`, `null`, `{"n:1":[{"id":1},{"id":1}]}`},
+		// C1 parity: composite [nan] must not match [nan] or [null] on prelude fallback or native fast path.
+		{`[[nan], [null]] as $r | [[nan]] | hash_join($r; .; .) | length`, `null`, `0`},
+		{`([{"k":1},{"k":nan},{"k":2},{"skip":true}]) as $l | ([{"k":1},{"k":nan},{"skip":true}]) as $r | ($l | left_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end))) | length`, `null`, `4`},
+		{`([{"oid":1,"k":1},{"oid":2,"k":nan},{"oid":3,"skip":true},{"oid":4,"k":9}]) as $l | ([{"k":1},{"k":nan},{"skip":true}]) as $r | {semi: ($l | semi_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map(.oid)), anti: ($l | anti_join($r; (if .skip then empty else .k end); (if .skip then empty else .k end)) | map(.oid))}`, `null`, `{"semi":[1],"anti":[2,3,4]}`},
+		// 2. `+Inf`, `-Inf`, `null`, and sorted compound object keys.
+		{`([{"k":infinite,"tag":"pos"},{"k":(-infinite),"tag":"neg"},{"k":null,"tag":"null"}] | index_by(.k)) as $idx | [lookup($idx; infinite).tag, lookup($idx; (-infinite)).tag, lookup($idx; null).tag, lookup($idx; nan)]`, `null`, `["pos","neg","null",null]`},
+		{`([{"k":{"b":2,"a":1},"v":"hit"}] | hash_join([{"k":{"a":1,"b":2},"v":"r"}]; .k; .k)) | length`, `null`, `1`},
+	}) {
+		testing.expect_value(t, run_join_expr(t, c[0], c[1]), c[2])
+	}
 
 	// 3. `find_preamble_end` ignores `import1` / `moduleA` identifiers and handles `#...\<newline>` continuations.
-	{
-		p_id, e1 := jq.compile("def import1: 7; import1")
-		testing.expectf(t, len(e1) == 0, "import1 errors: %v", e1)
-		if p_id != nil {
-			jq.destroy_program(p_id)
-		}
-
-		p_mod, e2 := jq.compile("def moduleA: 9; moduleA")
-		testing.expectf(t, len(e2) == 0, "moduleA errors: %v", e2)
-		if p_mod != nil {
-			jq.destroy_program(p_mod)
-		}
-		p_cont, e3 := jq.compile("# header \\\nstill comment with fake ; here\nmodule {};\ndef moduleA: . + 1; moduleA")
-		testing.expectf(t, len(e3) == 0, "comment continuation errors: %v", e3)
-		if p_cont != nil {
-			jq.destroy_program(p_cont)
-		}
+	for src in ([?]string{
+		`def import1: 7; import1`,
+		`def moduleA: 9; moduleA`,
+		"# header \\\nstill comment with fake ; here\nmodule {};\ndef moduleA: . + 1; moduleA",
+	}) {
+		p, errs := jq.compile(src)
+		testing.expectf(t, len(errs) == 0, "%s: %v", src, errs)
+		if p != nil { jq.destroy_program(p) }
 	}
 
 	// 5. `--stream` preserves `needs_facts` on reachable aux sources.
@@ -322,16 +266,11 @@ analyze_with_vars_does_not_leak_sources :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	alloc := mem.tracking_allocator(&track)
 
-	Case :: struct {
-		expr: string,
-		opts: jq.Analyze_Options,
-	}
-	cases := [?]Case{
+	for c in ([?]struct{ expr: string, opts: jq.Analyze_Options }{
 		{`[inputs | .a] + [$users.x]`, {ext_vars = {"users"}}},
 		{`[.[].a] + [$users.x]`, {slurp = true, ext_vars = {"users"}}},
 		{`. + $users.x`, {raw_input = true, ext_vars = {"users"}}},
-	}
-	for c in cases {
+	}) {
 		prog, errs := jq.compile(c.expr, {variables = {"users"}})
 		testing.expectf(t, len(errs) == 0, "%s: %v", c.expr, errs)
 		defer jq.destroy_program(prog)

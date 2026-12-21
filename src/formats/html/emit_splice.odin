@@ -101,7 +101,7 @@ late_attrs_note_head :: #force_no_inline proc "contextless" (l: ^Late_Attrs, t: 
 }
 
 @(private, cold)
-late_attrs_note_open :: #force_no_inline proc "contextless" (l: ^Late_Attrs, parent: u32, val: tape.Node_Index) -> bool {
+late_attrs_note_open :: #force_no_inline proc "contextless" (l: ^Late_Attrs, parent: u32, val: tape.Node_Index) {
 	for i in 0 ..< 2 {
 		if parent == l.targets[i].tree_node && l.targets[i].val_node == tape.NO_NODE {
 			if val != tape.NO_NODE {
@@ -109,10 +109,9 @@ late_attrs_note_open :: #force_no_inline proc "contextless" (l: ^Late_Attrs, par
 			} else {
 				l.targets[i].tree_node = 0
 			}
-			return true
+			return
 		}
 	}
-	return false
 }
 
 @(private, cold)
@@ -140,14 +139,7 @@ late_attrs_drain :: #force_no_inline proc(t: ^Html_Tree, l: ^Late_Attrs) -> (fau
 			if !aok {
 				return a.name.lo, true, false
 			}
-			f := tape.Fact {
-				lo       = tok.lo,
-				node     = tgt.val_node,
-				n        = tok.n,
-				kind     = .Attribute,
-				marks    = tape.token_marks(tok),
-				spelling = tok.spelling,
-			}
+			f, _ := tape.attribute_fact(tgt.val_node, tok.lo, u32(tok.spelling), tok.lo + u64(tok.n), tape.token_marks(tok))
 			if _, err := append(&l.attrs[i], f); err != nil {
 				return tok.lo, false, true
 			}
@@ -258,20 +250,12 @@ foster_hold_begin :: proc(
 		}
 		f.opening = false
 	}
+	d.hold = Foster_Hold{table_node = tbl, parent_node = parent}
 	when H == Build_Hook {
-		d.hold = Foster_Hold {
-			cp          = ops_build.builder_checkpoint(e.h, e.regs),
-			steps_at    = e.steps,
-			ends_at     = len(e.keep_state.ends) if e.keep_state != nil else 0,
-			table_node  = tbl,
-			parent_node = parent,
-			prev        = f.prev,
-		}
-	} else {
-		d.hold = Foster_Hold {
-			table_node  = tbl,
-			parent_node = parent,
-		}
+		d.hold.cp = ops_build.builder_checkpoint(e.h, e.regs)
+		d.hold.steps_at = e.steps
+		d.hold.ends_at = len(e.keep_state.ends) if e.keep_state != nil else 0
+		d.hold.prev = f.prev
 	}
 	d.has_hold = true
 	if !stream_emit_element_head(d, on, tbl, tbl_node, parent == d.top, tree_node(t, parent).ns, false) {

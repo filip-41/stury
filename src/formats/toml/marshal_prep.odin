@@ -2,7 +2,6 @@ package toml
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:unicode/utf8"
 import "stury:lib/ops/typed"
 
 // Struct prep for direct TOML marshaling: inline-before-section field ordering and path-specific header tables.
@@ -49,7 +48,6 @@ Field_Class :: enum u8 {
 Toml_Node :: struct {
 	inline_count: u32,
 	sec_lo:       u32,
-	sec_count:    u32,
 }
 
 // One section (`[path]`) or array-of-tables (`[[path]]`) child of a `Toml_Node`.
@@ -62,12 +60,9 @@ Toml_Sec :: struct {
 }
 
 // One distinct struct `typeid` recorded while tracing `T` in `plan.records` order.
-@(private = "file")
+@(private)
 Trace_Struct :: struct {
-	ti:         ^runtime.Type_Info,
-	st_info:    ^runtime.Type_Info_Struct,
 	plan_st:    typed.Plan_Struct,
-	struct_id:  u32,
 	sidx_lo:    u32,
 	scount:     u32,
 	inline_cnt: u32,
@@ -82,17 +77,22 @@ TOML_INLINE_HDR :: 512
 
 @(private)
 Toml_Prep :: struct {
-	root_ti:      ^runtime.Type_Info,
 	sort_keys:    bool,
+	reorder:      bool,
+	has_section:  bool,
 	ascii:        bool,
 	bad_key:      bool,
 	inline_base:  []u32,
+	inline_u_sid: []u32,
 	inline_sidx:  []u32,
 	inline_nodes: []Toml_Node,
 	inline_secs:  []Toml_Sec,
+	inline_uniq:  []Trace_Struct,
 	inline_hdr:   []u8,
 	order_base:   []u32,
 	base_heap:    bool,
+	u_by_sid:     []u32,
+	u_sid_heap:   bool,
 	sidx_slice:   []u32,
 	sidx_len:     int,
 	sidx_dyn:     [dynamic]u32,
@@ -102,58 +102,28 @@ Toml_Prep :: struct {
 	secs_slice:   []Toml_Sec,
 	secs_len:     int,
 	secs_dyn:     [dynamic]Toml_Sec,
+	uniq_slice:   []Trace_Struct,
+	uniq_len:     int,
+	uniq_dyn:     [dynamic]Trace_Struct,
 	hdr_slice:    []u8,
 	hdr_len:      int,
 	hdr_dyn:      [dynamic]u8,
-	// Unique struct types gathered directly from `typed.plan_for_each_struct`.
-	uniq_structs: [dynamic]Trace_Struct,
 	root_u:       u32,
 	allocator:    runtime.Allocator,
 }
 
-@(private = "file")
-struct_field_class :: proc "contextless" (st: ^runtime.Type_Info_Struct, target_fi: int) -> (cls: Field_Class, elem_ti: ^runtime.Type_Info) {
-	fi := 0
-	for i in 0 ..< int(st.field_count) {
-		if st.names[i] == "_" {
-			continue
-		}
-		if tag_info, _ := typed.tag_parse(st.tags[i], TAG); tag_info.skip {
-			continue
-		}
-		if fi == target_fi {
-			fti := st.types[i]
-			if _, is_sub := as_direct_struct(fti); is_sub {
-				return .Sub_Struct, fti
-			}
-			base := runtime.type_info_base(fti)
-			et: ^runtime.Type_Info
-			#partial switch v in base.variant {
-			case ^runtime.Type_Info_Slice:            et = v.elem
-			case ^runtime.Type_Info_Dynamic_Array:    et = v.elem
-			case ^runtime.Type_Info_Array:            et = v.elem
-			case ^runtime.Type_Info_Enumerated_Array: et = v.elem
-			}
-			if et != nil {
-				if _, is_sub := as_direct_struct(et); is_sub {
-					return .Aot, et
-				}
-			}
-			return .Inline, nil
-		}
-		fi += 1
-	}
-	return .Inline, nil
-}
-
 @(private, require_results)
 toml_prep_init :: proc(ft: ^Fast_Toml, prep: ^Toml_Prep, plan: ^Plan, allocator: runtime.Allocator) -> ([^]u32, [^]u32, runtime.Allocator_Error) #no_bounds_check {
+	if !prep.sort_keys && !prep.reorder && !prep.has_section {
+		ft.inline_count[1] = max(u32)
+		return nil, nil, nil
+	}
 	prep.allocator = allocator
 	prep.sidx_dyn.allocator = allocator
 	prep.nodes_dyn.allocator = allocator
 	prep.secs_dyn.allocator = allocator
+	prep.uniq_dyn.allocator = allocator
 	prep.hdr_dyn.allocator = allocator
-	prep.uniq_structs.allocator = allocator
 
 	n_meta := typed.plan_meta_count(plan)
 	if n_meta > len(prep.inline_base) {
@@ -164,17 +134,21 @@ toml_prep_init :: proc(ft: ^Fast_Toml, prep: ^Toml_Prep, plan: ^Plan, allocator:
 		if err != nil || len(mem) < n_meta || raw_data(mem) == nil {
 			return nil, nil, err if err != nil else .Out_Of_Memory
 		}
+		umem, uerr := make([]u32, n_meta, allocator)
+		if uerr != nil || len(umem) < n_meta || raw_data(umem) == nil {
+			delete(mem, allocator)
+			return nil, nil, uerr if uerr != nil else .Out_Of_Memory
+		}
 		prep.order_base, prep.base_heap = mem, true
+		prep.u_by_sid, prep.u_sid_heap = umem, true
 	} else {
 		prep.order_base = prep.inline_base[:n_meta]
+		prep.u_by_sid = prep.inline_u_sid[:n_meta]
 	}
 	for i in 0 ..< n_meta {
 		prep.order_base[i] = max(u32)
+		prep.u_by_sid[i] = 0
 	}
-	prep.sidx_slice = prep.inline_sidx
-	prep.nodes_slice = prep.inline_nodes
-	prep.secs_slice = prep.inline_secs
-	prep.hdr_slice = prep.inline_hdr
 
 	if err := typed.plan_for_each_struct(plan, prep, toml_prep_struct); err != nil {
 		return nil, nil, err
@@ -209,7 +183,6 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 	if prep.order_base[struct_id] != max(u32) {
 		return nil
 	}
-	st_info, _ := as_direct_struct(ti)
 
 	lo := prep.sidx_len
 	err: runtime.Allocator_Error
@@ -219,75 +192,58 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 	sub := prep.sidx_slice[lo:lo + scount]
 	prep.sidx_len += scount
 
-	// Inline fields first, section/AoT fields second.
+	// Single O(F) pass: inline fields fill from front, section/AoT fields fill from back (then reverse).
 	inline_n := 0
+	sec_back := scount
 	for fi in 0 ..< scount {
-		cls, _ := struct_field_class(st_info, fi)
-		if cls == .Inline {
+		_, _, is_sec := typed.struct_member_child_struct(plan, st, fi)
+		if !is_sec {
 			sub[inline_n] = u32(fi)
 			inline_n += 1
+		} else {
+			sec_back -= 1
+			sub[sec_back] = u32(fi)
 		}
 	}
-	sec_pos := inline_n
-	for fi in 0 ..< scount {
-		cls, _ := struct_field_class(st_info, fi)
-		if cls != .Inline {
-			sub[sec_pos] = u32(fi)
-			sec_pos += 1
-		}
+	for a, b := inline_n, scount - 1; a < b; a, b = a + 1, b - 1 {
+		sub[a], sub[b] = sub[b], sub[a]
 	}
 	if prep.sort_keys {
-		sort_group :: proc(plan: ^Plan, st: typed.Plan_Struct, g: []u32) #no_bounds_check {
-			for a in 1 ..< len(g) {
-				cur_idx := g[a]
-				na := typed.struct_member_info(plan, st, int(cur_idx))
-				j := a - 1
-				for j >= 0 {
-					nb := typed.struct_member_info(plan, st, int(g[j]))
-					if !(na < nb) {
-						break
-					}
-					g[j + 1] = g[j]
-					j -= 1
-				}
-				g[j + 1] = cur_idx
-			}
+		Member_Sort_Cx :: struct {
+			plan: ^Plan,
+			st:   typed.Plan_Struct,
 		}
-		sort_group(plan, st, sub[:inline_n])
-		sort_group(plan, st, sub[inline_n:])
+		member_less :: proc "contextless" (cx: Member_Sort_Cx, a, b: ^u32) -> bool {
+			return typed.struct_member_info(cx.plan, cx.st, int(a^)) < typed.struct_member_info(cx.plan, cx.st, int(b^))
+		}
+		scx := Member_Sort_Cx{plan = plan, st = st}
+		if inline_n > 1 {
+			typed.direct_insertion_sort(sub[:inline_n], 0, inline_n - 1, scx, member_less)
+		}
+		if scount - inline_n > 1 {
+			typed.direct_insertion_sort(sub[inline_n:], 0, scount - inline_n - 1, scx, member_less)
+		}
 	}
-	if ti.id == prep.root_ti.id {
-		prep.root_u = u32(len(prep.uniq_structs))
-	}
-	append(&prep.uniq_structs, Trace_Struct{
-		ti         = ti,
-		st_info    = st_info,
+	u_idx := u32(prep.uniq_len)
+	prep.uniq_slice = inline_buf_grow(prep.inline_uniq, &prep.uniq_dyn, prep.uniq_len, prep.uniq_len + 1) or_return
+	prep.uniq_len += 1
+	prep.uniq_slice[u_idx] = Trace_Struct{
 		plan_st    = st,
-		struct_id  = struct_id,
 		sidx_lo    = u32(lo),
 		scount     = u32(scount),
 		inline_cnt = u32(inline_n),
-	}) or_return
+	}
+	prep.u_by_sid[struct_id] = u_idx
+	if ti.id == plan.type {
+		prep.root_u = u_idx
+	}
 	prep.order_base[struct_id] = u32(lo)
 	return nil
 }
 
 @(private = "file", require_results)
-append_header_segment :: proc(dst: ^[dynamic]u8, name: string, ascii: bool, bad_key: ^bool) -> runtime.Allocator_Error {
-	if is_bare_key(name) {
-		append(dst, name) or_return
-		return nil
-	}
-	if !utf8.valid_string(name) {
-		bad_key^ = true
-		return nil
-	}
-	return spell_basic_out(nil, dst, name, false, ascii, false)
-}
-
-@(private = "file", require_results)
 toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[dynamic]u8) -> (node_id: u32, err: runtime.Allocator_Error) #no_bounds_check {
-	u := prep.uniq_structs[u_idx]
+	u := prep.uniq_slice[u_idx]
 	node_id = u32(prep.nodes_len)
 	prep.nodes_slice = inline_buf_grow(prep.inline_nodes, &prep.nodes_dyn, prep.nodes_len, prep.nodes_len + 1) or_return
 	prep.nodes_len += 1
@@ -301,25 +257,34 @@ toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[d
 	prep.nodes_slice[node_id] = Toml_Node{
 		inline_count = u.inline_cnt,
 		sec_lo       = sec_lo,
-		sec_count    = u32(sec_count),
 	}
 
 	base_path_len := len(path_tmp^)
 	for k in 0 ..< sec_count {
 		fi := int(prep.sidx_slice[int(u.sidx_lo) + int(u.inline_cnt) + k])
 		name := typed.struct_member_info(plan, u.plan_st, fi)
-		cls, elem_ti := struct_field_class(u.st_info, fi)
-		is_aot := cls == .Aot
+		child_sid, is_aot, _ := typed.struct_member_child_struct(plan, u.plan_st, fi)
 
 		resize(path_tmp, base_path_len)
 		if base_path_len > 0 {
 			append(path_tmp, '.') or_return
 		}
-		append_header_segment(path_tmp, name, prep.ascii, &prep.bad_key) or_return
+		bad_utf8, kerr := append_key_segment(path_tmp, name, prep.ascii)
+		if kerr != nil {
+			return 0, kerr
+		}
+		if bad_utf8 {
+			prep.bad_key = true
+			return 0, nil
+		}
 
 		brackets := 2 if is_aot else 1
 		hlen := 2 + brackets + len(path_tmp^) + brackets
 		hoff := prep.hdr_len
+		max_hdr := min(u64(max(u32)), u64(max(int))) - 16
+		if hlen < 0 || u64(hlen) > max_hdr - u64(hoff) {
+			return 0, .Out_Of_Memory
+		}
 		prep.hdr_slice = inline_buf_grow(prep.inline_hdr, &prep.hdr_dyn, hoff, hoff + hlen) or_return
 		prep.hdr_len += hlen
 		hp := prep.hdr_slice[hoff:]
@@ -339,14 +304,7 @@ toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[d
 			hp[pos] = ']'
 		}
 
-		child_u := u32(0)
-		for &cand, ci in prep.uniq_structs {
-			if cand.ti.id == elem_ti.id {
-				child_u = u32(ci)
-				break
-			}
-		}
-		child_node := toml_build_node(prep, plan, child_u, path_tmp) or_return
+		child_node := toml_build_node(prep, plan, prep.u_by_sid[child_sid], path_tmp) or_return
 		prep.secs_slice[int(sec_lo) + k] = Toml_Sec{
 			hdr_off    = u32(hoff),
 			hdr_len    = u32(hlen),
@@ -363,9 +321,12 @@ toml_prep_destroy :: proc(prep: ^Toml_Prep) {
 	if prep.base_heap {
 		delete(prep.order_base, prep.allocator)
 	}
+	if prep.u_sid_heap {
+		delete(prep.u_by_sid, prep.allocator)
+	}
 	delete(prep.sidx_dyn)
 	delete(prep.nodes_dyn)
 	delete(prep.secs_dyn)
+	delete(prep.uniq_dyn)
 	delete(prep.hdr_dyn)
-	delete(prep.uniq_structs)
 }

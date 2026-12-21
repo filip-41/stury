@@ -2,6 +2,7 @@ package dsv
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -22,12 +23,10 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 	base := raw_data(src)
 	n := len(src)
 	delim := w.delim
-	comment := opts.comment
-	_ = comment
 
 	pos, resumed := piece_resumes(w, PIECE)
 	if !resumed {
-		pos = int(text_start(src, lo))
+		pos = int(spell.text_start(src, lo))
 		w.rec_lo, w.field_lo = pos, pos
 		when EMIT {
 			// The text's opening `Array` token, at `lo` with `n` 0. Kept inline in `pass_default` (`!COMMENTS`) so no
@@ -157,7 +156,7 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 					// A comment line's bytes are text: they make no separator, open no quoted cell and hold no CR, and its
 					// LF still ends the line. Each run is cleared from `q`, `d` and `crm` before the next line start is
 					// judged, so a quote in a comment line does not flip the quoted-cell state.
-					if intrinsics.expect(comment != 0, false) {
+					if intrinsics.expect(opts.comment != 0, false) {
 						if w.in_comment != 0 {
 							run, lf := comment_span(nl, 0, true)
 							cb |= run
@@ -166,20 +165,14 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 							d &= ~run
 							crm &= ~run
 						}
-						remaining := ((nl << 1) | w.line) & kernel.pack(kernel.eq(b, comment))
+						cleared_bare: u64
+						remaining := ((nl << 1) | w.line) & kernel.pack(kernel.eq(b, opts.comment))
 						for remaining != 0 {
 							s := remaining & -remaining
 							remaining &~= s
 							if quoted || q != 0 {
 								if .Bare_Quote in opts.tolerate {
-									for {
-										_, _, _, bare := quote_masks(T, q, d | nl, in_quote, start, close)
-										if bare &= s - 1; bare == 0 {
-											break
-										}
-										q &~= bare & -bare
-										w.tolerated = true
-									}
+									cleared_bare |= clear_bare_before(T, &q, d | nl, in_quote, start, close, s)
 								}
 								if s & (kernel.prefix_xor(T, q) ~ in_quote) != 0 {
 									continue
@@ -194,21 +187,24 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 						}
 						w.in_comment = cb >> 63
 						w.line = nl >> 63
-					}
-					if !quoted && q == 0 {
-						when PIECE && H == hook.No_Hooks {
-							blk_cr = crm
+						if !quoted && q == 0 {
+							seps, lfs, start, last_cr, fault = csv_unquoted_block(d, nl, crm, last_cr, pos)
+						} else {
+							quoted = true
+							cr: u64
+							seps, lfs, cr, bs, in_quote, start, close, last_cr, fault = csv_quoted_block(T, EMIT, q, d, nl, crm, valid, in_quote, start, close, last_cr, pos, opts.tolerate, &w.tolerated)
+							_ = cr
 						}
+						if cleared_bare != 0 && (fault < 0 || pos + int(intrinsics.count_trailing_zeros(cleared_bare)) < fault) {
+							w.tolerated = true
+						}
+					} else if !quoted && q == 0 {
 						seps, lfs, start, last_cr, fault = csv_unquoted_block(d, nl, crm, last_cr, pos)
 					} else {
 						quoted = true
 						cr: u64
 						seps, lfs, cr, bs, in_quote, start, close, last_cr, fault = csv_quoted_block(T, EMIT, q, d, nl, crm, valid, in_quote, start, close, last_cr, pos, opts.tolerate, &w.tolerated)
-						when PIECE && H == hook.No_Hooks {
-							blk_cr = cr
-						} else {
-							_ = cr
-						}
+						_ = cr
 					}
 				}
 			} else {
@@ -233,8 +229,8 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 				lfs = nl
 				// A comment line's bytes are text, its LF ends the line, and a backslash in it opens no escape.
 				when COMMENTS {
-					if intrinsics.expect(comment != 0, false) {
-						starts := ((nl << 1) | w.line) & kernel.pack(kernel.eq(b, comment))
+					if intrinsics.expect(opts.comment != 0, false) {
+						starts := ((nl << 1) | w.line) & kernel.pack(kernel.eq(b, opts.comment))
 						cb, clfs = comment_span(nl, starts, w.in_comment != 0)
 						d &= ~cb
 						crm &= ~cb
@@ -298,7 +294,7 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 						ill, ill_back = ill_leads(base, int(lo), pos, n)
 					}
 					when COMMENTS {
-						if at, k, dd := comment_utf8_fault(src, pos, ill, ill_back, cb | clfs); at >= 0 && (fault < 0 || at < fault) {
+						if at, k, dd := comment_utf8_fault(src, pos, ill, ill_back, cb | clfs); at >= 0 && (fault < 0 || at < fault) && (one_end < 0 || at <= one_end) {
 							fault, kind, detail = at, k, dd
 						}
 					}
@@ -379,6 +375,12 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 					break
 				}
 			}
+			when size_of(int) == 4 {
+				if rem < 64 {
+					pos = n
+					break
+				}
+			}
 			pos += 64
 		}
 		when EMIT {
@@ -394,7 +396,7 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 			if kind == .Bad_Char && detail == .None {
 				detail = .Bare_Quote if base[fault] == '"' else .Lone_Cr if base[fault] == '\r' else .After_Quote
 			}
-			return fault_at(u64(fault), kind, detail)
+			return hook.bad(fault, kind, detail)
 		}
 		when ONE_RECORD <= C {
 			if one_end >= 0 {
@@ -424,11 +426,11 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 	// Faults that only the text's end shows, in text order: a CR or backslash left open by the last block, a quoted
 	// cell never closed, a UTF-8 sequence left open, then the last cell's width.
 	if w.cr != 0 {
-		return fault_at(u64(n - 1), .Bad_Char, .Lone_Cr)
+		return hook.bad(n - 1, .Bad_Char, Detail.Lone_Cr)
 	}
 	when S == .Tsv {
 		if w.esc != 0 {
-			return fault_at(u64(n - 1), .Bad_Escape)
+			return hook.bad(n - 1, .Bad_Escape, Detail.None)
 		}
 	}
 	// An unclosed quoted cell is a `Truncated` fault at its opening quote. A sequence ill-formed before the end, as a
@@ -437,10 +439,10 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 		if w.in_quote != 0 {
 			if w.prev_high && !kernel.utf8_ok(w.utf8) && .Invalid_Utf8 not_in w.tolerate {
 				if at, k, d := utf8_fault(src, int(lo), n); at >= 0 && k != .Truncated {
-					return fault_at(u64(at), k, d)
+					return hook.bad(at, k, d)
 				}
 			}
-			return fault_at(u64(scan_record(src, w.rec_lo, 0, S, delim).quote), .Truncated, .Open_Quote)
+			return hook.bad(scan_record(src, w.rec_lo, 0, S, delim).quote, .Truncated, Detail.Open_Quote)
 		}
 	}
 	if w.prev_high && !kernel.utf8_ok(w.utf8) {
@@ -450,7 +452,7 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 		}
 		if .Invalid_Utf8 not_in w.tolerate || comment_open {
 			if at, k, d := utf8_fault(src, int(lo), n); at >= 0 {
-				return fault_at(u64(at), k, d)
+				return hook.bad(at, k, d)
 			}
 		}
 		w.tolerated = true
@@ -463,7 +465,7 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 	}
 	when EMIT {
 		if u64(n - w.field_lo) > u64(max(u32)) {
-			return fault_at(u64(w.field_lo), .Too_Wide)
+			return hook.bad(w.field_lo, .Too_Wide, Detail.None)
 		}
 	}
 
@@ -499,7 +501,7 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 				}
 			}
 			if fault, wide := record_width(w, w.cells + 1, &w.width); fault {
-				return fault_at(u64(w.rec_lo), .Bad_Width, .Too_Many if wide else .Too_Few)
+				return hook.bad(w.rec_lo, .Bad_Width, Detail.Too_Many if wide else Detail.Too_Few)
 			}
 		}
 	}

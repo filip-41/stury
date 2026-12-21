@@ -517,6 +517,21 @@ node_after :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) 
 	return at + Node_Index(n.n) if n.kind > .Plain else at + 1
 }
 
+// The last direct child of non-empty container `at` (whose subtree ends at `at + doc.nodes[at].n`).
+// Caller guarantees `doc.nodes[at].kind > .Plain && doc.nodes[at].n > 1`.
+@(require_results)
+last_child :: proc "contextless" (doc: ^Document, at: Node_Index) -> Node_Index #no_bounds_check {
+	end := at + Node_Index(doc.nodes[at].n)
+	k := at + 1
+	for {
+		after := node_after(doc, k)
+		if after == end {
+			return k
+		}
+		k = after
+	}
+}
+
 // Whether `from` or any container inside its subtree was kept only in part by a path read.
 // Invariant: `doc.nodes` is a valid preorder tape where every container's `node_after` is `<= len(doc.nodes)`.
 @(require_results)

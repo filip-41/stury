@@ -1,6 +1,7 @@
 package query
 
 import "base:runtime"
+import "stury:lib/base/stack"
 import "stury:lib/core/tape"
 
 // Order and structural equality of values, with no recursion over their depth.
@@ -42,9 +43,10 @@ compare_bytes :: #force_inline proc "contextless" (a, b: []u8) -> int {
 
 @(private = "file")
 Compare_Frame :: struct {
-	a, b: Value,
-	i:    int,
-	keys: [dynamic]Value,
+	a, b:   Value,
+	i:      int,
+	na, nb: int,
+	keys:   [dynamic]Value,
 }
 
 @(require_results)
@@ -93,35 +95,32 @@ compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int, steps: 
 			return 0, .Error
 		}
 	}
-	stack, serr := make([dynamic]Compare_Frame, 0, 8, heap_allocator(h))
-	if serr != nil {
-		return 0, fail_memory(h)
-	}
-	defer {
-		for &f in stack {
-			drop_frame(h, &f)
-		}
-		delete(stack)
-	}
-	push_frame(h, &stack, retain(a), retain(b)) or_return
-	for len(stack) > 0 {
+	st: stack.Small_Stack(Compare_Frame, 8)
+	defer stack.drain(&st, h, drop_frame)
+	push_frame(h, &st, retain(a), retain(b)) or_return
+	limit := depth_limit(h)
+	for stack.len(&st) > 0 {
 		if steps != nil && steps.active {
 			step_budget_charge(h, steps, .Compare) or_return
 		}
-		f := &stack[len(stack) - 1]
+		f := stack.top(&st)
 		x, y: Value
 		if type_of(f.a) == .Array {
-			na, nb := length_of(h, f.a), length_of(h, f.b)
-			if f.i >= min(na, nb) {
-				if na != nb {
-					return int(na > nb) - int(na < nb), .Ok
+			if f.i >= min(f.na, f.nb) {
+				if f.na != f.nb {
+					return int(f.na > f.nb) - int(f.na < f.nb), .Ok
 				}
 				drop_frame(h, f)
-				pop(&stack)
+				stack.pop(&st)
 				continue
 			}
 			x = element(h, f.a, f.i) or_return
-			y = element(h, f.b, f.i) or_return
+			ys: Status
+			y, ys = element(h, f.b, f.i)
+			if ys != .Ok {
+				release(h, x)
+				return 0, ys
+			}
 		} else {
 			if f.i == 0 {
 				if r = compare_keys(h, f) or_return; r != 0 {
@@ -130,12 +129,17 @@ compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int, steps: 
 			}
 			if f.i >= len(f.keys) {
 				drop_frame(h, f)
-				pop(&stack)
+				stack.pop(&st)
 				continue
 			}
 			k := text_of(f.keys[f.i])
 			x = member(h, f.a, k) or_return
-			y = member(h, f.b, k) or_return
+			ys: Status
+			y, ys = member(h, f.b, k)
+			if ys != .Ok {
+				release(h, x)
+				return 0, ys
+			}
 		}
 		f.i += 1
 		r, open = compare_head(h, x, y, coll)
@@ -145,12 +149,12 @@ compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int, steps: 
 				release(h, y)
 				return 0, .Error
 			}
-			if len(stack) + below > depth_limit(h) {
+			if stack.len(&st) + below > limit {
 				release(h, x)
 				release(h, y)
 				return 0, fail(h, .Depth, .Compare)
 			}
-			push_frame(h, &stack, x, y) or_return
+			push_frame(h, &st, x, y) or_return
 			continue
 		}
 		release(h, x)
@@ -181,15 +185,26 @@ compare_flat :: proc(h: ^Heap, a, b: Value, coll: Collation) -> (int, bool) #no_
 }
 
 @(private = "file", cold)
+resolve_temporal_pair :: #force_no_inline proc(h: ^Heap, a, b: Value) -> (dka, dkb: tape.Date_Kind, ka, kb: Temporal_Key, oka, okb: bool) {
+	dka = value_date_kind(h, a) if value_may_have_facts(a) else .None
+	dkb = value_date_kind(h, b) if value_may_have_facts(b) else .None
+	if dka != .None && dka == dkb {
+		ka, oka = parse_temporal_key(text_of(a), dka)
+		kb, okb = parse_temporal_key(text_of(b), dkb)
+	}
+	return
+}
+
+@(private = "file", cold)
 compare_temporal_strings :: #force_no_inline proc(h: ^Heap, a, b: Value) -> int {
-	dka := value_date_kind(h, a) if value_may_have_facts(a) else .None
-	dkb := value_date_kind(h, b) if value_may_have_facts(b) else .None
+	dka, dkb, ka, kb, oka, okb := resolve_temporal_pair(h, a, b)
 	isa, isb := dka != .None, dkb != .None
 	if isa || isb {
 		if isa && isb && dka == dkb {
-			ka, oka := parse_temporal_key(text_of(a), dka)
-			kb, okb := parse_temporal_key(text_of(b), dkb)
-			if oka && okb {
+			if oka != okb {
+				return int(oka) - int(okb)
+			}
+			if oka {
 				if cmp, ok := temporal_compare(ka, kb); ok {
 					return cmp
 				}
@@ -250,12 +265,37 @@ compare_head :: proc(h: ^Heap, a, b: Value, coll: Collation) -> (int, bool) {
 	return 0, false
 }
 
+@(private)
+node_next_at :: #force_inline proc "contextless" (val_at: tape.Node_Index, vt: tape.Node) -> tape.Node_Index {
+	return val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
+}
+
+@(private)
+compare_key_lists :: #force_inline proc(a, b: []Value) -> int {
+	for i in 0 ..< min(len(a), len(b)) {
+		x, y := text_of(a[i]), text_of(b[i])
+		if x != y {
+			return int(x > y) - int(x < y)
+		}
+	}
+	return int(len(a) > len(b)) - int(len(a) < len(b))
+}
+
 @(private = "file")
-push_frame :: proc(h: ^Heap, stack: ^[dynamic]Compare_Frame, a, b: Value) -> Status {
-	if _, err := append(stack, Compare_Frame{a = a, b = b}); err != nil {
+push_frame :: proc(h: ^Heap, st: ^stack.Small_Stack(Compare_Frame, 8), a, b: Value) -> Status {
+	na, nb := 0, 0
+	if type_of(a) == .Array {
+		na, nb = length_of(h, a), length_of(h, b)
+		if h.err.kind == .Memory {
+			release(h, a)
+			release(h, b)
+			return .Error
+		}
+	}
+	if s := small_stack_push(h, st, Compare_Frame{a = a, b = b, na = na, nb = nb}); s != .Ok {
 		release(h, a)
 		release(h, b)
-		return fail_memory(h)
+		return s
 	}
 	return .Ok
 }
@@ -270,16 +310,17 @@ drop_frame :: proc(h: ^Heap, f: ^Compare_Frame) {
 
 @(private = "file")
 compare_keys :: proc(h: ^Heap, f: ^Compare_Frame) -> (res: int, status: Status) {
+	na, nb := length_of(h, f.a), length_of(h, f.b)
+	if h.err.kind == .Memory {
+		return 0, .Error
+	}
+	if na == 0 || nb == 0 {
+		return int(na > nb) - int(na < nb), .Ok
+	}
 	f.keys = sorted_keys(h, f.a) or_return
 	bk := sorted_keys(h, f.b) or_return
 	defer drop_values(h, &bk)
-	for i in 0 ..< min(len(f.keys), len(bk)) {
-		x, y := text_of(f.keys[i]), text_of(bk[i])
-		if x != y {
-			return int(x > y) - int(x < y), .Ok
-		}
-	}
-	return int(len(f.keys) > len(bk)) - int(len(f.keys) < len(bk)), .Ok
+	return compare_key_lists(f.keys[:], bk[:]), .Ok
 }
 
 @(require_results)
@@ -296,11 +337,11 @@ equal_group :: #force_inline proc(h: ^Heap, a, b: Value) -> (res: bool, status: 
 // Compile-time-specialized structural equality parameterized by `Key_Mode`.
 @(require_results)
 equal_with :: #force_inline proc(h: ^Heap, a, b: Value, $mode: Key_Mode) -> (res: bool, status: Status) {
-	return equal_impl(h, a, b, false, mode)
+	return equal_impl(h, a, b, false, mode - {.Distinct_Absent})
 }
 
 // Runtime-dispatched structural equality parameterized by `Key_Mode`.
-@(require_results)
+@(private, require_results)
 equal_mode :: proc(h: ^Heap, a, b: Value, mode: Key_Mode) -> (res: bool, status: Status) {
 	if .Temporal in mode {
 		if .Nan_Equal in mode {
@@ -345,16 +386,7 @@ equal_impl :: #force_inline proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: 
 equal_after_error :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (res: bool, status: Status) {
 	earlier := take_error(h)
 	defer keep_earlier_error(h, &earlier)
-	res, status = equal_walk(h, a, b, group_eq, mode)
-	when group_eq {
-		if h.tainted {
-			return false, .Error
-		}
-	}
-	if status == .Ok && h.err.kind == .Memory {
-		return false, .Error
-	}
-	return
+	return equal_impl(h, a, b, group_eq, mode)
 }
 
 @(private = "file")
@@ -410,7 +442,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (
 		release(h, f.b)
 		f^ = {}
 	}
-	push_eq :: proc(h: ^Heap, st: ^Small_Stack(Eq_Frame, 8), a, b: Value) -> Status {
+	push_eq :: proc(h: ^Heap, st: ^stack.Small_Stack(Eq_Frame, 8), a, b: Value) -> Status {
 		f := Eq_Frame{a = a, b = b, n = length_of(h, a)}
 		if (a.kind == .Node || a.kind == .Overlay) && type_of(a) == .Object {
 			c, s := cursor_open(h, a)
@@ -427,25 +459,17 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (
 		}
 		return .Ok
 	}
-	st: Small_Stack(Eq_Frame, 8)
-	defer {
-		for k in 0 ..< st.sp {
-			drop_eq(h, &st.buf[k])
-		}
-		for &f in st.dyn {
-			drop_eq(h, &f)
-		}
-		delete(st.dyn)
-	}
+	st: stack.Small_Stack(Eq_Frame, 8)
+	defer stack.drain(&st, h, drop_eq)
 	limit := depth_limit(h)
 	push_eq(h, &st, retain(a), retain(b)) or_return
-	for small_stack_len(&st) > 0 {
-		f := small_stack_top(&st)
+	for stack.len(&st) > 0 {
+		f := stack.top(&st)
 		x, y: Value
 		if type_of(f.a) == .Array {
 			if f.i >= f.n {
 				drop_eq(h, f)
-				small_stack_pop(&st)
+				stack.pop(&st)
 				continue
 			}
 			x = retain(items_of(f.a)[f.i]) if f.a.kind == .Array else (element(h, f.a, f.i) or_return)
@@ -463,7 +487,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (
 		} else if f.a.kind == .Object {
 			if f.i >= f.n {
 				drop_eq(h, f)
-				small_stack_pop(&st)
+				stack.pop(&st)
 				continue
 			}
 			e := entries_of(f.a)[f.i]
@@ -480,7 +504,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (
 					if idx < 0 {
 						return false, .Ok
 					}
-					if small_stack_len(&st) > limit {
+					if stack.len(&st) > limit {
 						return false, fail(h, .Depth, .Equal)
 					}
 					same, open = equal_head(h, e.value, eb[idx].value, group_eq, mode)
@@ -505,88 +529,70 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (
 				}
 				x = retain(e.value)
 			}
-		} else if f.b.kind == .Object && f.c.of.kind == .Node && f.c.children.once && f.c.children.keys_n == 0 {
+		} else if f.b.kind == .Object && f.c.of.kind == .Node && f.c.children.once && f.c.children.keys_n == 0 &&
+			(^Doc_Block)(f.c.of.p).doc.nodes[f.c.children.container].spelling & tape.CONTAINER_PARTIAL == 0 &&
+			.Held not_in (^Doc_Block)(f.c.of.p).doc.flags {
 			d := (^Doc_Block)(f.c.of.p)
 			nodes := raw_data(d.doc.nodes)
 			cont := nodes[f.c.children.container]
-			if cont.spelling & tape.CONTAINER_PARTIAL == 0 {
-				end := f.c.children.container + tape.Node_Index(cont.n)
-				ob := (^Object_Block)(f.b.p)
-				eb := object_entries(ob)
-				pushed := false
-				for f.c.children.next < end {
-					if small_stack_len(&st) > limit {
-						return false, fail(h, .Depth, .Equal)
-					}
-					at := f.c.children.next
-					kt, vt := nodes[at], nodes[at + 1]
-					val_at := at + 1
-					f.c.children.next = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
-					f.c.children.place += 1
-					pos := f.i
-					f.i += 1
-					ks: string
-					k_owned := ABSENT
-					if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
-						ks = string(d.doc.src[kt.lo:][:kt.n])
-					} else {
-						k_owned = key_value(h, d, at) or_return
-						ks = text_of(k_owned)
-					}
-					idx := pos if pos < len(eb) && text_of(eb[pos].key) == ks else find_key(ob, ks)
-					release(h, k_owned)
-					if idx < 0 {
-						return false, .Ok
-					}
-					yv := eb[idx].value
-					if vt.kind <= .Plain && vt.spelling & tape.SPELLING_DECODE == 0 {
-						same, _ = equal_head(h, Value{p = d, n = u32(val_at), kind = .Node}, yv, group_eq, mode)
-						if !same {
-							return false, .Ok
-						}
-						continue
-					}
-					xv := node_value(h, d, val_at) or_return
-					same, open = equal_head(h, xv, yv, group_eq, mode)
-					if open {
-						push_eq(h, &st, xv, retain(yv)) or_return
-						pushed = true
-						break
-					}
-					release(h, xv)
+			end := f.c.children.container + tape.Node_Index(cont.n)
+			ob := (^Object_Block)(f.b.p)
+			eb := object_entries(ob)
+			pushed := false
+			for f.c.children.next < end {
+				if stack.len(&st) > limit {
+					return false, fail(h, .Depth, .Equal)
+				}
+				at := f.c.children.next
+				kt, vt := nodes[at], nodes[at + 1]
+				val_at := at + 1
+				f.c.children.next = node_next_at(val_at, vt)
+				f.c.children.place += 1
+				pos := f.i
+				f.i += 1
+				ks: string
+				k_owned := ABSENT
+				if is_plain_key_token(kt) {
+					ks = string(d.doc.src[kt.lo:][:kt.n])
+				} else {
+					k_owned = key_value(h, d, at) or_return
+					ks = text_of(k_owned)
+				}
+				idx := pos if pos < len(eb) && text_of(eb[pos].key) == ks else find_key(ob, ks)
+				release(h, k_owned)
+				if idx < 0 {
+					return false, .Ok
+				}
+				yv := eb[idx].value
+				if vt.kind <= .Plain && vt.spelling & tape.SPELLING_DECODE == 0 {
+					same, _ = equal_head(h, Value{p = d, n = u32(val_at), kind = .Node}, yv, group_eq, mode)
 					if !same {
 						return false, .Ok
 					}
+					continue
 				}
-				if !pushed {
-					drop_eq(h, f)
-					small_stack_pop(&st)
+				xv := node_at(h, d, val_at) or_return
+				same, open = equal_head(h, xv, yv, group_eq, mode)
+				if open {
+					push_eq(h, &st, xv, retain(yv)) or_return
+					pushed = true
+					break
 				}
-				continue
+				release(h, xv)
+				if !same {
+					return false, .Ok
+				}
 			}
-			k, vx, more := cursor_next(h, &f.c) or_return
-			if !more {
+			if !pushed {
 				drop_eq(h, f)
-				small_stack_pop(&st)
-				continue
+				stack.pop(&st)
 			}
-			ys: Status
-			y, ys = member(h, f.b, text_of(k))
-			release(h, k)
-			if ys != .Ok {
-				release(h, vx)
-				return false, ys
-			}
-			if y.kind == .Absent {
-				release(h, vx)
-				return false, .Ok
-			}
-			x = vx
+			continue
 		} else {
 			k, vx, more := cursor_next(h, &f.c) or_return
 			if !more {
 				drop_eq(h, f)
-				small_stack_pop(&st)
+				stack.pop(&st)
 				continue
 			}
 			ys: Status
@@ -602,7 +608,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (
 			}
 			x = vx
 		}
-		if small_stack_len(&st) > limit {
+		if stack.len(&st) > limit {
 			release(h, x)
 			release(h, y)
 			return false, fail(h, .Depth, .Equal)
@@ -630,19 +636,14 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (
 
 @(private = "file", cold)
 temporal_strings_equal :: #force_no_inline proc(h: ^Heap, a, b: Value) -> bool {
-	dka := value_date_kind(h, a) if value_may_have_facts(a) else .None
-	dkb := value_date_kind(h, b) if value_may_have_facts(b) else .None
+	dka, dkb, ka, kb, oka, okb := resolve_temporal_pair(h, a, b)
 	if dka != .None || dkb != .None {
-		if dka != dkb {
-			return false
-		}
-		ka, oka := parse_temporal_key(text_of(a), dka)
-		kb, okb := parse_temporal_key(text_of(b), dkb)
-		if oka != okb {
+		if dka != dkb || oka != okb {
 			return false
 		}
 		if oka {
-			return temporal_equal(ka, kb)
+			cmp, cok := temporal_compare(ka, kb)
+			return cok && cmp == 0
 		}
 	}
 	return text_of(a) == text_of(b)

@@ -22,15 +22,11 @@ extract_html_xml_opts :: #force_inline proc "contextless" (f: tape.Format_Option
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Html, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(hook.READ_STACK)
-	xml_opts, fmt_ok := extract_html_xml_opts(opts.format)
-	if !fmt_ok {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
-	}
 	switch spec {
 	case .Html:
-		return check_dispatch(src, plan, .Html, {}, opts, xml_opts, sink, allocator)
+		return check_dispatch(src, plan, .Html, {}, opts, sink, allocator)
 	case .Fragment:
-		return check_dispatch(src, plan, .Fragment, {}, opts, xml_opts, sink, allocator)
+		return check_dispatch(src, plan, .Fragment, {}, opts, sink, allocator)
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 }
@@ -39,15 +35,15 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Ht
 @(require_results)
 check_fragment :: proc(src: []u8, plan: ^schema_check.Plan, fopts := Fragment_Options{}, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(hook.READ_STACK)
+	return check_dispatch(src, plan, .Fragment, fopts, opts, sink, allocator)
+}
+
+@(private = "file")
+check_dispatch :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
 	xml_opts, fmt_ok := extract_html_xml_opts(opts.format)
 	if !fmt_ok {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
 	}
-	return check_dispatch(src, plan, .Fragment, fopts, opts, xml_opts, sink, allocator)
-}
-
-@(private = "file")
-check_dispatch :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, opts: schema_check.Options, xml_opts: tape.Xml_Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
 	if opts.dups == .Refuse {
 		return check_as(src, plan, S, fopts, true, true, opts, xml_opts, sink, allocator)
 	}
@@ -83,6 +79,10 @@ check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec,
 					at = e.at
 				case tape.Fault:
 					at = e.at
+					if e.kind == .Duplicate_Key {
+						kind = .Duplicate_Key
+						kw = "duplicateKey"
+					}
 				case tape.Piece_Gap:
 					kind = .Walk
 				}

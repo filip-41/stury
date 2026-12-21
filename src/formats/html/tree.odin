@@ -183,6 +183,15 @@ Error_Mode :: enum u8 {
 }
 
 @(private)
+Select_Cache :: struct {
+	sel:      u32,
+	content:  u32,
+	first:    u32,
+	chosen:   u32,
+	multiple: bool,
+}
+
+@(private)
 Html_Tree :: struct {
 	src:             []u8,
 	src_from:        u64,
@@ -218,6 +227,7 @@ Html_Tree :: struct {
 	scripting:       bool,
 	in_foreign:      bool,
 	selected:        bool,
+	sel_cache:       Select_Cache,
 	tentative:       bool,
 	misread:         bool,
 	seen_high:       bool,
@@ -433,7 +443,7 @@ when ODIN_TEST || INTERNALS {
 		err: tape.Error,
 	) {
 		from, start := tree_start_sniff(&t, src, tree_spec, opts, fopts, lo, error_mode, allocator) or_return
-		_, tok_err, _ := tokenize(src, &t, on_token, start, from = from, in_foreign = t.in_foreign, allocator = allocator, ctx = &t.ctx)
+		tok_err := tokenize(src, &t, on_token, start, from = from, in_foreign = t.in_foreign, allocator = allocator, ctx = &t.ctx)
 		err = tree_finish(&t, u64(len(src)), tok_err)
 		if err != nil {
 			tree_destroy(&t)
@@ -472,13 +482,18 @@ begin_fragment :: proc(t: ^Html_Tree, c: Context) -> (start: Content) {
 	if t.in_foreign {
 		return .Data
 	}
+	return content_mode_for_tag(tag, t.scripting)
+}
+
+@(private)
+content_mode_for_tag :: proc "contextless" (tag: Tag, scripting: bool) -> Content {
 	#partial switch tag {
 	case .Title, .Textarea:
 		return .Rcdata
 	case .Style, .Xmp, .Iframe, .Noembed, .Noframes:
 		return .Rawtext
 	case .Noscript:
-		return .Rawtext if t.scripting else .Data
+		return .Rawtext if scripting else .Data
 	case .Script:
 		return .Script_Data
 	case .Plaintext:

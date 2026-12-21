@@ -46,15 +46,19 @@ Context :: enum u8 { Root, Key, Dash }
 
 @(private)
 Members :: struct {
-	Direct: struct { c: tape.Children, scalar: bool },
-	Sorted: struct { lo, hi, at: int },
+	using _: struct #raw_union {
+		Direct: struct { c: tape.Children, scalar: bool },
+		Sorted: struct { lo, hi, at: int },
+	},
 	direct: bool,
 }
 
 @(private)
 Put_Open :: struct {
-	members:     Members,
-	elements:    tape.Children,
+	using _: struct #raw_union {
+		members:  Members,
+		elements: tape.Children,
+	},
 	node:        tape.Node_Index,
 	ind:         int,
 	object:      bool,
@@ -122,10 +126,11 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	l.plain_fast = l.own && l.dialect != .Yaml_1_1
 	l.fast_core = l.own && l.dialect == .Core && .Dates not_in doc.flags
 
-	put_root(&l, opts.node)
+	ok := put_root(&l, opts.node)
 	l.w.fact = len(l.w.facts)
 	dropped := write.tree_end(&l.w) + l.skipped
 	if l.w.err == nil { l.w.err = out.err }
+	if !ok && l.w.err == nil { l.w.err = write.Refused{opts.node, .Malformed} }
 	if l.w.err != nil { return {}, l.w.err }
 	return dropped, nil
 }
@@ -143,12 +148,12 @@ refuse :: proc(l: ^Layout, at: tape.Node_Index, why := write.Refusal.No_Spelling
 
 @(private = "file")
 put_root :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
-	if len(l.w.doc.nodes) == 0 { return true }
 	pr := props_of(l, node) or_return
 	before := l.out.cursor
 	put_comments(l, node, .Comment, 0)
 	wrote_comment := l.out.cursor != before
-	directives := node == tape.ROOT && put_directives(l)
+	directives, explicit := false, false
+	if node == tape.ROOT { directives, explicit = put_directives(l) }
 	n := l.w.nodes[node]
 	if n.kind >= .Array && n.spelling & tape.CONTAINER_PARTIAL != 0 { return refuse(l, node, .Partial) }
 	non_empty := (n.kind == .Object || n.kind == .Array) && container_non_empty(l, node, n)
@@ -165,7 +170,7 @@ put_root :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 			put_comments(l, node, .Comment_Inline, 0)
 		}
 	}
-	if node == tape.ROOT && ends_explicitly(l) { put_str(l.out, "...\n" if l.pretty else "\n...") }
+	if explicit { put_str(l.out, "...\n" if l.pretty else "\n...") }
 	return true
 }
 
@@ -227,7 +232,19 @@ open_container :: proc(l: ^Layout, node: tape.Node_Index, flow: bool, ind: int, 
 	if l.w.nodes[node].kind == .Object {
 		if flow { write.put_byte(l.out, '{') }
 		o.object = true
-		m, mok := members_of(l, node)
+		m: Members
+		mok: bool
+		if !l.sort {
+			if !write.tree_tables(&l.w) && l.w.nodes[node].spelling & tape.CONTAINER_PARTIAL == 0 {
+				m, mok = Members{direct = true, Direct = {c = {container = node, next = node + 1}, scalar = true}}, true
+			} else {
+				c: tape.Children
+				c, mok = yaml_children(l, node)
+				m = Members{direct = true, Direct = {c = c}}
+			}
+		} else {
+			m, mok = members_of(l, node)
+		}
 		if !mok { o.object, o.elem_scalar = false, true; l.open_n -= 1; return false }
 		o.members = m
 	} else {
@@ -265,27 +282,49 @@ put_node :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int) -> b
 	return l.w.err == nil
 }
 
-@(private = "file")
-put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int) -> bool {
-	pr := props_of(l, node) or_return
-	space := ctx != .Root
-	if pr.alias != "" {
-		if !l.sort && (pr.alias in l.defined) {
-			put_token(l, &space, "*")
-			put_str(l.out, pr.alias)
+@(private = "file", cold)
+put_alias :: #force_no_inline proc(l: ^Layout, node: tape.Node_Index, pr: Properties, space: ^bool, flow: bool) -> bool {
+	if !l.sort && (pr.alias in l.defined) {
+		if flow { write.put_byte(l.out, '*') } else { put_token(l, space, "*") }
+		put_str(l.out, pr.alias)
+		if !flow {
 			put_inline_comment(l, node)
 			put_line_end(l)
-			return true
 		}
-		if !l.own { l.skipped += {.Alias} }
+		return true
 	}
+	l.skipped += {.Alias}
+	return false
+}
+
+@(private = "file")
+put_node_start :: #force_no_inline proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int) -> bool {
+	pr := props_of(l, node) or_return
+	space := ctx != .Root
+	if pr.alias != "" && put_alias(l, node, pr, &space, false) { return true }
 	n := l.w.nodes[node]
 	k := n.kind
 	#partial switch k {
 	case .Object, .Array:
 		if n.spelling & tape.CONTAINER_PARTIAL != 0 { return refuse(l, node, .Partial) }
 		non_empty := l.pretty && container_non_empty(l, node, n)
-		if non_empty && !kept_flow(l, node) { return put_block_open(l, node, pr, ctx, ind) }
+		if non_empty && !kept_flow(l, node) {
+			can_compact := ctx == .Dash && pr.tag == "" && pr.anchor == "" && !has_fact(l, node, .Comment_Inline)
+			if intrinsics.expect(can_compact && l.sort && l.commented && k == .Object, false) {
+				return put_block_open_sorted_dash(l, node, pr, ind)
+			}
+			compact := can_compact && !first_headed(l, node)
+			if compact {
+				write.put_byte(l.out, ' ')
+			} else {
+				put_props(l, &space, pr) or_return
+				if ctx != .Root {
+					put_inline_comment(l, node)
+					write.put_byte(l.out, '\n')
+				}
+			}
+			return open_container(l, node, false, ind, compact, false)
+		}
 		put_props(l, &space, pr) or_return
 		if space { write.put_byte(l.out, ' ') }
 		if l.pretty && l.commented && !non_empty && has_fact(l, node, .Comment_Foot) {
@@ -304,7 +343,7 @@ put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int
 	if space { write.put_byte(l.out, ' ') }
 	if intrinsics.expect(l.tagged && pr.epoch_ts_len > 0, false) {
 		put_str(l.out, string(l.epoch_ts[:pr.epoch_ts_len]))
-	} else if put_leaf(l, node, k, false, false, ind, pr.tag != "" || pr.spelled) or_return {
+	} else if put_leaf(l, node, k, false, ind, pr.tag != "" || pr.spelled) or_return {
 		return true
 	}
 	if ctx == .Root && !l.pretty {
@@ -321,20 +360,22 @@ put_line_end :: #force_inline proc(l: ^Layout) {
 	if l.pretty { write.put_byte(l.out, '\n') }
 }
 
-@(private = "file")
-put_block_open :: proc(l: ^Layout, node: tape.Node_Index, pr: Properties, ctx: Context, ind: int) -> bool {
-	space := ctx != .Root
-	compact := ctx == .Dash && pr.tag == "" && pr.anchor == "" && !has_fact(l, node, .Comment_Inline) && !first_headed(l, node)
+@(private = "file", cold)
+put_block_open_sorted_dash :: #force_no_inline proc(l: ^Layout, node: tape.Node_Index, pr: Properties, ind: int) -> bool {
+	space := true
+	m := members_of(l, node) or_return
+	compact := m.direct || m.Sorted.at >= m.Sorted.hi || !has_fact(l, l.members[m.Sorted.at].value, .Comment)
 	if compact {
 		write.put_byte(l.out, ' ')
 	} else {
 		put_props(l, &space, pr) or_return
-		if ctx != .Root {
-			put_inline_comment(l, node)
-			write.put_byte(l.out, '\n')
-		}
+		put_inline_comment(l, node)
+		write.put_byte(l.out, '\n')
 	}
-	return open_container(l, node, false, ind, compact, false)
+	o, ok := push_open_ptr(l)
+	if !ok { release_members(l, m.Sorted.lo); return false }
+	o^ = {node = node, ind = ind, flow = false, first = true, compact = compact, tail = false, object = true, members = m}
+	return true
 }
 
 @(private = "file")
@@ -344,16 +385,16 @@ put_block_next :: proc(l: ^Layout) -> bool {
 	if o.object {
 		m, more := members_next(l, o)
 		if !more { return put_block_close(l) }
-		if !(o.first && o.compact) { put_comments(l, m.value, .Comment, ind); put_run(l.out, ind, ' ') }
+		if !(o.first && o.compact) { put_comments(l, m.value, .Comment, ind); put_spaces(l.out, ind) }
 		o.first = false
 		if intrinsics.expect(l.foreign_key_facts, false) { skip_foreign_key_facts(l, m.key) }
-		if put_key(l, m.key, m.value, false) or_return { write.put_byte(l.out, '\n'); put_run(l.out, ind, ' ') }
+		if put_key(l, m.key, m.value, false) or_return { write.put_byte(l.out, '\n'); put_spaces(l.out, ind) }
 		write.put_byte(l.out, ':')
 		return put_node_start(l, m.value, .Key, ind + l.step)
 	}
 	element, more := next_element(l, o)
 	if !more { return put_block_close(l) }
-	if !(o.first && o.compact) { put_comments(l, element, .Comment, ind); put_run(l.out, ind, ' ') }
+	if !(o.first && o.compact) { put_comments(l, element, .Comment, ind); put_spaces(l.out, ind) }
 	o.first = false
 	write.put_byte(l.out, '-')
 	return put_node_start(l, element, .Dash, ind + 2)
@@ -369,7 +410,6 @@ put_block_close :: proc(l: ^Layout) -> bool {
 
 @(private = "file")
 put_flow_open :: proc(l: ^Layout, node: tape.Node_Index, tail: bool) -> bool {
-	if l.w.nodes[node].spelling & tape.CONTAINER_PARTIAL != 0 { return refuse(l, node, .Partial) }
 	return open_container(l, node, true, 0, false, tail)
 }
 
@@ -406,7 +446,7 @@ put_flow_next :: proc(l: ^Layout) -> bool {
 @(private = "file")
 put_flow_close :: proc(l: ^Layout) -> bool {
 	o := pop_open(l)
-	if !o.tail { put_flow_inline(l, o.node) } else { put_inline_comment(l, o.node); put_line_end(l) }
+	if !o.tail || !l.pretty { put_flow_inline(l, o.node) } else { put_inline_comment(l, o.node); put_line_end(l) }
 	close_open(&o)
 	return true
 }
@@ -414,15 +454,8 @@ put_flow_close :: proc(l: ^Layout) -> bool {
 @(private = "file")
 put_flow_start :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	pr := props_of(l, node) or_return
-	if pr.alias != "" {
-		if !l.sort && (pr.alias in l.defined) {
-			write.put_byte(l.out, '*')
-			put_str(l.out, pr.alias)
-			return true
-		}
-		if !l.own { l.skipped += {.Alias} }
-	}
 	space := false
+	if pr.alias != "" && put_alias(l, node, pr, &space, true) { return true }
 	put_props(l, &space, pr) or_return
 	if space { write.put_byte(l.out, ' ') }
 	k := l.w.nodes[node].kind
@@ -430,7 +463,7 @@ put_flow_start :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	if intrinsics.expect(l.tagged && pr.epoch_ts_len > 0, false) {
 		put_str(l.out, string(l.epoch_ts[:pr.epoch_ts_len]))
 	} else {
-		put_leaf(l, node, k, true, false, 0, pr.tag != "" || pr.spelled) or_return
+		put_leaf(l, node, k, true, 0, pr.tag != "" || pr.spelled) or_return
 	}
 	put_flow_inline(l, node)
 	return true

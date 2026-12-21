@@ -56,14 +56,19 @@ v_add :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> 
 }
 
 @(private)
-v_length :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (query.Value, query.Status) {
+v_length :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	switch query.type_of(x) {
 	case .Absent, .Null:
 		return query.int_value(0), .Ok
 	case .False, .True:
 		return query.NULL, raise_typed(m, x, " has no length")
 	case .Number:
-		return query.num_abs(m.h, x)
+		v := query.num_abs(m.h, x) or_return
+		if v.kind == .Node || v.kind == .Overlay {
+			defer query.release(m.h, v)
+			return query.number_of(m.h, v)
+		}
+		return v, .Ok
 	case .String:
 		return query.int_value(i64(query.codepoint_count_of(x))), .Ok
 	case .Bytes:
@@ -71,7 +76,7 @@ v_length :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	case .Array, .Object:
 		return query.int_value(i64(query.length_of(m.h, x))), .Ok
 	}
-	return query.NULL, .Ok
+	unreachable()
 }
 
 @(private)
@@ -97,7 +102,8 @@ v_has :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> 
 	case t == .Object && k == .String:
 		return query.bool_value(query.has_member(m.h, x, query.text_of(args[0]))), .Ok
 	case t == .Array && k == .Number:
-		f := query.as_f64(args[0])
+		idx, _ := trunc_index_key(args[0])
+		f := query.as_f64(idx)
 		return query.bool_value(f >= 0 && f < f64(query.length_of(m.h, x))), .Ok
 	case t == .Null:
 		return query.FALSE, .Ok
@@ -107,10 +113,6 @@ v_has :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> 
 
 @(private)
 v_contains :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
-	ta, tb := query.type_of(x), query.type_of(args[0])
-	if (ta == .True && tb == .False) || (ta == .False && tb == .True) {
-		return query.NULL, query.fail(m.h, .Types, .Contains, x, args[0])
-	}
 	ok := query.contains(m.h, x, args[0]) or_return
 	return query.bool_value(ok), .Ok
 }
@@ -139,34 +141,12 @@ v_tonumber :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 	case .Number:
 		return query.retain(x), .Ok
 	case .String:
-		s := query.text_of(x)
-		if number_text(s) || query.is_named_nonfinite(s) {
-			v, ok := query.parse_number(m.h, s, true) or_return
-			if ok {
-				return v, .Ok
-			}
+		v, ok := query.parse_number(m.h, query.text_of(x), true) or_return
+		if ok {
+			return v, .Ok
 		}
 	}
 	return query.NULL, raise_typed(m, x, " cannot be parsed as a number")
-}
-
-@(private)
-number_text :: proc(s: string) -> bool {
-	digits := false
-	for c, i in transmute([]u8)s {
-		switch c {
-		case '0' ..= '9':
-			digits = true
-		case '+', '-':
-			if i > 0 && s[i - 1] != 'e' && s[i - 1] != 'E' {
-				return false
-			}
-		case '.', 'e', 'E':
-		case:
-			return false
-		}
-	}
-	return digits
 }
 
 @(private)
@@ -401,7 +381,7 @@ v_where :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -
 	if m.hooks != nil && m.hooks.place != nil {
 		file, place, ok = m.hooks.place(m.hooks.data, at, h)
 	} else {
-		place, ok = query.value_place(h, at)
+		place, ok = query.value_place(at)
 		if ok && m.hooks != nil && m.hooks.input_filename != nil {
 			file_val = m.hooks.input_filename(m.hooks.data, h) or_return
 			if query.is_text(file_val) {
@@ -530,21 +510,6 @@ raise_owned_text :: proc(m: ^Machine, text: string) -> query.Status {
 	}
 	defer query.release(m.h, t)
 	return raise(m.h, t)
-}
-
-@(private)
-round_even :: proc(a: f64) -> f64 {
-	if math.is_inf(a) || math.is_nan(a) {
-		return a
-	}
-	f := math.floor(a)
-	switch d := a - f; {
-	case d > 0.5:
-		return f + 1
-	case d < 0.5:
-		return f
-	}
-	return f if math.floor(f / 2) * 2 == f else f + 1
 }
 
 // bsearch: the index of the target in the sorted input, or minus one minus where it would go.

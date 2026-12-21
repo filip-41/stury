@@ -117,7 +117,6 @@ inline_call :: proc(u: ^Unit, call: ^Node) {
 			}
 		}
 		w.to^ = dst
-		append(&u.order, dst)
 	}
 	loc, name := call.loc, call.name
 	call^ = root^

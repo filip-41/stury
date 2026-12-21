@@ -465,11 +465,7 @@ string_of :: #force_inline proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_In
 
 @(private)
 keep :: proc(r: ^Reader, s: string) -> string {
-	t := strings.clone(s, r.d.allocator)
-	if _, aerr := append(&r.d.texts, t); aerr != nil {
-		delete(t, r.d.allocator)
-		return ""
-	}
+	t, _ := rules.keep_text(r.d, s)
 	return t
 }
 

@@ -35,7 +35,6 @@ Added_Rel :: struct {
 Sheet_Rename :: struct {
 	old_name: string,
 	new_name: string,
-	target:   string,
 }
 
 @(private)
@@ -143,11 +142,11 @@ xlsx_compact_rows_xml :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	sl: Xml_Splice_List
-	xml_splice_init(&sl, allocator)
-	defer xml_splice_destroy(&sl)
-	rbuf := make([dynamic]u8, allocator)
-	defer delete(rbuf)
+	out_buf := make([dynamic]u8, 0, len(ws_bytes), allocator)
+	defer if err != nil { delete(out_buf) }
+	copy_from := 0
+	changed := false
+	rbuf: [72]u8
 
 	in_sd := false
 	sd_depth := 0
@@ -174,20 +173,19 @@ xlsx_compact_rows_xml :: proc(
 								s_hi := count_deleted_before(deleted_rows, rhi)
 								new_rlo := rlo - s_lo if rlo > s_lo else 1
 								new_rhi := rhi - s_hi if rhi > s_hi else 1
-								if new_rhi < new_rlo {
-									new_rhi = new_rlo
-								}
+								if new_rhi < new_rlo { new_rhi = new_rlo }
 								if new_rlo != rlo || new_rhi != rhi {
 									b1, b2: [32]u8
 									s1 := format_a1_ref(u32(clo), new_rlo, &b1)
-									s2 := format_a1_ref(u32(chi), new_rhi, &b2)
-									clear(&rbuf)
-									append(&rbuf, ..transmute([]u8)s1) or_return
+									rk := copy(rbuf[:], s1)
 									if clo != chi || new_rlo != new_rhi {
-										append(&rbuf, ':') or_return
-										append(&rbuf, ..transmute([]u8)s2) or_return
+										rbuf[rk] = ':'; rk += 1
+										rk += copy(rbuf[rk:], format_a1_ref(u32(chi), new_rhi, &b2))
 									}
-									xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, rbuf[:]) or_return
+									append(&out_buf, ..ws_bytes[copy_from:bom + ra.val_lo]) or_return
+									append(&out_buf, ..rbuf[:rk]) or_return
+									copy_from = bom + ra.val_hi
+									changed = true
 								}
 							}
 						}
@@ -207,9 +205,11 @@ xlsx_compact_rows_xml :: proc(
 							if rnum, rok := parse_uint_range(rv, 1, u64(MAX_SHEET_ROWS)); rok {
 								sh := count_deleted_before(deleted_rows, u32(rnum))
 								if sh > 0 {
-									nbuf: [24]u8
-									nk := spell.put_i64(raw_data(nbuf[:]), i64(u32(rnum) - sh))
-									xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, nbuf[:nk]) or_return
+									nk := spell.put_i64(raw_data(rbuf[:]), i64(u32(rnum) - sh))
+									append(&out_buf, ..ws_bytes[copy_from:bom + ra.val_lo]) or_return
+									append(&out_buf, ..rbuf[:nk]) or_return
+									copy_from = bom + ra.val_hi
+									changed = true
 								}
 							}
 						}
@@ -222,7 +222,10 @@ xlsx_compact_rows_xml :: proc(
 								if sh > 0 {
 									cbuf: [32]u8
 									ref := format_a1_ref(u32(c), u32(rnum) - sh, &cbuf)
-									xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, transmute([]u8)ref) or_return
+									append(&out_buf, ..ws_bytes[copy_from:bom + ra.val_lo]) or_return
+									append(&out_buf, ..transmute([]u8)ref) or_return
+									copy_from = bom + ra.val_hi
+									changed = true
 								}
 							}
 						}
@@ -236,12 +239,131 @@ xlsx_compact_rows_xml :: proc(
 		}
 	}
 
-	return xml_splice_apply_or_clone(&sl, ws_bytes)
+	if !changed {
+		delete(out_buf)
+		cloned, cerr := slice.clone(ws_bytes, allocator)
+		return cloned, cerr
+	}
+	append(&out_buf, ..ws_bytes[copy_from:]) or_return
+	return out_buf[:], nil
 }
 
 // Patches an OOXML `.rels` file: removes `/calcChain` (if `drop_calc_chain`), removes any
 // `<Relationship>` whose `Id` is in `drop_ids`, and appends `adds` with freshly allocated `rId<K>`
 // values (stored into `adds[i].out_id`, owned by `allocator`).
+@(private = "file", optimization_mode = "favor_size")
+check_unique_sheet_name :: proc(seen: ^map[string]struct{}, name: string, fold: bool, alloc: runtime.Allocator) -> edit.Error {
+	key: string
+	kerr: runtime.Allocator_Error
+	if fold {
+		key, kerr = strings.to_lower(name, alloc)
+	} else {
+		key, kerr = strings.clone(name, alloc)
+	}
+	if kerr != nil { return kerr }
+	if key in seen^ {
+		delete(key, alloc)
+		return edit.refuse(.Bad_Name, "duplicate worksheet name")
+	}
+	if rerr := reserve(seen, len(seen^) + 1); rerr != nil {
+		delete(key, alloc)
+		return rerr
+	}
+	seen^[key] = {}
+	return nil
+}
+
+// Rewrites sheet-qualified references (`OldSheet!` / `'Old Sheet'!` or ODF `OldSheet.` / `$'Old Sheet'.`)
+// inside a formula or defined-name expression. Also reports whether any deleted sheet name was referenced.
+@(private = "file", require_results, optimization_mode = "favor_size")
+rewrite_sheet_refs_in_expr :: proc(
+	expr: string,
+	renames: []Sheet_Rename,
+	deletes: []Sheet_Delete,
+	sep: u8,
+	dst: ^[dynamic]u8,
+	allocator: runtime.Allocator,
+) -> (changed: bool, hits_deleted: bool, err: runtime.Allocator_Error) {
+	clear(dst)
+	if len(expr) == 0 || (len(renames) == 0 && len(deletes) == 0) {
+		return false, false, nil
+	}
+	sheet_buf: [dynamic]u8
+	sheet_buf.allocator = allocator
+	defer delete(sheet_buf)
+	b := transmute([]u8)expr
+	n := len(b)
+	i := 0
+	for i < n {
+		c := b[i]
+		if c == '"' {
+			end := skip_quoted_bytes(b, i, '"')
+			append(dst, ..b[i:end]) or_return
+			i = end
+			continue
+		}
+		if c == '\'' {
+			end := skip_quoted_bytes(b, i, '\'')
+			if end < n && b[end] == sep {
+				if sn, _, qok := parse_quoted_sheet_prefix(string(b[i:end + 1]), sep, &sheet_buf); qok {
+					for d in deletes {
+						if d.name == sn || (sep == '!' && spell.ascii_eq_fold(d.name, sn)) {
+							hits_deleted = true
+						}
+					}
+					for r in renames {
+						if r.old_name == sn || (sep == '!' && spell.ascii_eq_fold(r.old_name, sn)) {
+							append_quoted_sheet_name(dst, r.new_name) or_return
+							append(dst, sep) or_return
+							changed = true
+							i = end + 1
+							break
+						}
+					}
+					if i == end + 1 { continue }
+				}
+			}
+			append(dst, ..b[i:end]) or_return
+			i = end
+			continue
+		}
+		// Unquoted sheet identifier before `sep` (`Sheet1!` or `$Sheet1.`).
+		if (c == '$' || is_formula_ident_byte(c)) && (i == 0 || !is_formula_ident_byte(b[i - 1])) {
+			p := i + 1 if (c == '$' && sep == '.') else i
+			ns := p
+			for p < n && b[p] != sep && b[p] != '\'' && b[p] != '"' && b[p] != ':' && b[p] != ',' && b[p] != ';' &&
+				b[p] != '(' && b[p] != ')' && b[p] != '[' && b[p] != ']' && b[p] != ' ' && b[p] != '+' && b[p] != '-' &&
+				b[p] != '*' && b[p] != '/' && b[p] != '=' && b[p] != '<' && b[p] != '>' && b[p] != '&' {
+				p += 1
+			}
+			if p > ns && p < n && b[p] == sep {
+				sn := string(b[ns:p])
+				for d in deletes {
+					if d.name == sn || (sep == '!' && spell.ascii_eq_fold(d.name, sn)) {
+						hits_deleted = true
+					}
+				}
+				matched := false
+				for r in renames {
+					if r.old_name == sn || (sep == '!' && spell.ascii_eq_fold(r.old_name, sn)) {
+						if ns > i { append(dst, '$') or_return }
+						append_quoted_sheet_name(dst, r.new_name) or_return
+						append(dst, sep) or_return
+						changed = true
+						matched = true
+						i = p + 1
+						break
+					}
+				}
+				if matched { continue }
+			}
+		}
+		append(dst, c) or_return
+		i += 1
+	}
+	return changed, hits_deleted, nil
+}
+
 @(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_rels_multi_xml :: proc(
 	rels_bytes: []u8,
@@ -521,18 +643,7 @@ xlsx_patch_workbook_sheets_xml :: proc(
 	}
 
 	check_unique_name :: proc(seen: ^map[string]struct{}, name: string, alloc: runtime.Allocator) -> edit.Error {
-		low, lerr := strings.to_lower(name, alloc)
-		if lerr != nil { return lerr }
-		if low in seen^ {
-			delete(low, alloc)
-			return edit.refuse(.Bad_Name, "duplicate worksheet name")
-		}
-		if rerr := reserve(seen, len(seen^) + 1); rerr != nil {
-			delete(low, alloc)
-			return rerr
-		}
-		seen^[low] = {}
-		return nil
+		return check_unique_sheet_name(seen, name, true, alloc)
 	}
 
 	has_sheets := false
@@ -559,7 +670,9 @@ xlsx_patch_workbook_sheets_xml :: proc(
 	}
 	Defined_Name_Span :: struct {
 		elem_lo, elem_hi:         int,
+		body_lo, body_hi:         int,
 		attr_val_lo, attr_val_hi: int,
+		has_local_id:             bool,
 		local_sheet_id:           u64,
 	}
 	old_to_new := make([dynamic]int, allocator)
@@ -617,25 +730,28 @@ xlsx_patch_workbook_sheets_xml :: proc(
 				in_def_names = true
 				def_names_depth = xr.depth
 			} else if in_def_names && !in_def_name && cur_d == def_names_depth + 1 && loc == "definedName" {
+				span := Defined_Name_Span{
+					elem_lo = tok.lo,
+					elem_hi = tok.hi,
+					body_lo = tok.hi,
+					body_hi = tok.hi,
+				}
 				if ls_a, has_ls := xml_find_attr(xml_attrs(&xr), "localSheetId"); has_ls {
 					if lsv, verr := xml_attr_value(ls_a, &scratch); verr == nil {
 						if ls_idx, ok := parse_uint_range(lsv, 0, max(u64)); ok {
-							span := Defined_Name_Span{
-								elem_lo        = tok.lo,
-								elem_hi        = tok.hi,
-								attr_val_lo    = ls_a.val_lo,
-								attr_val_hi    = ls_a.val_hi,
-								local_sheet_id = ls_idx,
-							}
-							if tok.self_closing {
-								append(&defined_names, span) or_return
-							} else {
-								in_def_name = true
-								def_name_depth = xr.depth
-								cur_dn = span
-							}
+							span.has_local_id = true
+							span.attr_val_lo = ls_a.val_lo
+							span.attr_val_hi = ls_a.val_hi
+							span.local_sheet_id = ls_idx
 						}
 					}
+				}
+				if tok.self_closing {
+					append(&defined_names, span) or_return
+				} else {
+					in_def_name = true
+					def_name_depth = xr.depth
+					cur_dn = span
 				}
 			} else if !has_sheets && cur_d == 2 && loc == "sheets" {
 				has_sheets = true
@@ -746,6 +862,7 @@ xlsx_patch_workbook_sheets_xml :: proc(
 			} else if in_book_views && xr.depth < book_views_depth {
 				in_book_views = false
 			} else if in_def_name && xr.depth < def_name_depth {
+				cur_dn.body_hi = tok.lo
 				cur_dn.elem_hi = tok.hi
 				append(&defined_names, cur_dn) or_return
 				in_def_name = false
@@ -783,14 +900,34 @@ xlsx_patch_workbook_sheets_xml :: proc(
 			}
 		}
 		for dn in defined_names {
-			if dn.local_sheet_id < u64(len(old_to_new)) {
+			if dn.has_local_id && dn.local_sheet_id < u64(len(old_to_new)) {
 				mapped := old_to_new[int(dn.local_sheet_id)]
 				if mapped < 0 {
 					xml_splice_push(&sl, bom + dn.elem_lo, bom + dn.elem_hi) or_return
+					continue
 				} else if u64(mapped) != dn.local_sheet_id {
 					nbuf: [24]u8
 					nk := spell.put_u64(raw_data(nbuf[:]), u64(mapped))
 					xml_splice_push_copy(&sl, bom + dn.attr_val_lo, bom + dn.attr_val_hi, nbuf[:nk]) or_return
+				}
+			}
+			if len(renames) > 0 && dn.body_hi > dn.body_lo {
+				body_s := string(wb_bytes[bom + dn.body_lo:bom + dn.body_hi])
+				if rchg, _, rerr := rewrite_sheet_refs_in_expr(body_s, renames, nil, '!', &ebuf, allocator); rerr != nil {
+					return nil, false, rerr
+				} else if rchg {
+					xml_splice_push_copy(&sl, bom + dn.body_lo, bom + dn.body_hi, ebuf[:]) or_return
+				}
+			}
+		}
+	} else if len(renames) > 0 {
+		for dn in defined_names {
+			if dn.body_hi > dn.body_lo {
+				body_s := string(wb_bytes[bom + dn.body_lo:bom + dn.body_hi])
+				if rchg, _, rerr := rewrite_sheet_refs_in_expr(body_s, renames, nil, '!', &ebuf, allocator); rerr != nil {
+					return nil, false, rerr
+				} else if rchg {
+					xml_splice_push_copy(&sl, bom + dn.body_lo, bom + dn.body_hi, ebuf[:]) or_return
 				}
 			}
 		}
@@ -1117,16 +1254,7 @@ ods_patch_workbook_tables :: proc(
 		delete(final_names)
 	}
 	check_unique :: proc(seen: ^map[string]struct{}, name: string, alloc: runtime.Allocator) -> edit.Error {
-		if name in seen^ {
-			return edit.refuse(.Bad_Name, "duplicate worksheet name")
-		}
-		cp := strings.clone(name, alloc) or_return
-		if rerr := reserve(seen, len(seen^) + 1); rerr != nil {
-			delete(cp, alloc)
-			return rerr
-		}
-		seen^[cp] = {}
-		return nil
+		return check_unique_sheet_name(seen, name, false, alloc)
 	}
 
 	has_doc_root := false
@@ -1145,7 +1273,14 @@ ods_patch_workbook_tables :: proc(
 	in_del_tbl := false
 	del_tbl_depth := 0
 	del_tbl_lo := 0
+	in_named_exprs := false
+	named_exprs_depth := 0
+	in_del_ne := false
+	del_ne_depth := 0
+	del_ne_lo := 0
 	surviving_count := 0
+	rbuf := make([dynamic]u8, allocator)
+	defer delete(rbuf)
 
 	for {
 		tok, terr := xml_next(&xr)
@@ -1178,10 +1313,44 @@ ods_patch_workbook_tables :: proc(
 					ss_depth = xr.depth
 				}
 			} else if in_ss && !in_del_tbl && cur_d == ss_depth + 1 &&
-				insert_before_lo < 0 &&
 				(loc == "named-expressions" || loc == "database-ranges" ||
 					loc == "data-pilot-tables" || loc == "consolidation" || loc == "dde-links") {
-				insert_before_lo = tok.lo
+				if insert_before_lo < 0 { insert_before_lo = tok.lo }
+				if loc == "named-expressions" && !tok.self_closing {
+					in_named_exprs = true
+					named_exprs_depth = xr.depth
+				}
+			} else if in_named_exprs && !in_del_ne && cur_d == named_exprs_depth + 1 &&
+				(loc == "named-range" || loc == "named-expression") &&
+				(len(wb_edits.renames) > 0 || len(wb_edits.deletes) > 0) {
+				attrs := xml_attrs(&xr)
+				drop_ne := false
+				for a in attrs {
+					al := xml_attr_local(a)
+					if al != "cell-range-address" && al != "expression" && al != "base-cell-address" { continue }
+					av, averr := xml_attr_value(a, &scratch)
+					if averr != nil { continue }
+					rchg, hits_del, rerr := rewrite_sheet_refs_in_expr(av, wb_edits.renames[:], wb_edits.deletes[:], '.', &rbuf, allocator)
+					if rerr != nil { return nil, rerr }
+					if hits_del {
+						drop_ne = true
+						break
+					}
+					if rchg {
+						clear(&ebuf)
+						xml_append_attr_escaped(&ebuf, string(rbuf[:])) or_return
+						xml_splice_push_copy(&sl, bom + a.val_lo, bom + a.val_hi, ebuf[:]) or_return
+					}
+				}
+				if drop_ne {
+					if tok.self_closing {
+						xml_splice_push(&sl, bom + tok.lo, bom + tok.hi) or_return
+					} else {
+						in_del_ne = true
+						del_ne_depth = xr.depth
+						del_ne_lo = tok.lo
+					}
+				}
 			} else if in_ss && !in_del_tbl && cur_d == ss_depth + 1 && loc == "table" {
 				attrs := xml_attrs(&xr)
 				name_a: Xml_Attr
@@ -1240,7 +1409,12 @@ ods_patch_workbook_tables :: proc(
 				}
 			}
 		case .End_Elem:
-			if in_del_tbl && xr.depth < del_tbl_depth {
+			if in_del_ne && xr.depth < del_ne_depth {
+				xml_splice_push(&sl, bom + del_ne_lo, bom + tok.hi) or_return
+				in_del_ne = false
+			} else if in_named_exprs && xr.depth < named_exprs_depth {
+				in_named_exprs = false
+			} else if in_del_tbl && xr.depth < del_tbl_depth {
 				xml_splice_push(&sl, bom + del_tbl_lo, bom + tok.hi) or_return
 				in_del_tbl = false
 			} else if in_ss && xr.depth < ss_depth {

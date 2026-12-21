@@ -5,24 +5,66 @@ import "stury:lib/base/spell"
 import "stury:lib/query"
 
 // Parallel algebraic `Group_Table` cross-heap reduction (`group_table_merge`).
-// Uses an explicit heap stack in `copy_value_to_heap` and propagates `src_h` taint, budget, and depth errors onto `dst_h`.
-
-@(private)
-propagate_src_err :: proc(dst_h, src_h: ^query.Heap) {
-	if src_h.tainted {
-		dst_h.tainted = true
-	} else if dst_h.err.kind == .None && src_h.err.kind != .None {
-		_ = query.fail(dst_h, src_h.err.kind, src_h.err.op)
-	}
-}
-
-// Iterative deep copy of `v` from `src_h` onto `dst_h`.
-@(private)
-copy_value_to_heap :: #force_inline proc(dst_h, src_h: ^query.Heap, v: query.Value) -> (out: query.Value, st: query.Status) {
-	return query.copy_to_heap(dst_h, src_h, v)
-}
+// Uses an explicit heap stack in `query.copy_to_heap` and propagates `src_h` taint, budget, and depth errors onto `dst_h`.
 
 @(private = "file")
+merge_median_state :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc) -> query.Run_End {
+	dms, dok := ensure_median_state(dst_h, dacc)
+	if !dok {
+		return .Exceeded
+	}
+	sms := sacc.med
+	alloc := query.heap_allocator(dst_h)
+	if sms.has_q_p && !dms.has_q_p {
+		dms.q_p, dms.has_q_p = sms.q_p, true
+	}
+	if !dms.use_exact && !sms.use_exact {
+		dms.not_int = dms.not_int || sms.not_int
+		dms.has_nan = dms.has_nan || sms.has_nan
+		if dms.f64s.allocator.procedure == nil {
+			dms.f64s.allocator = alloc
+		}
+		if _, aerr := append(&dms.f64s, ..sms.f64s[:]); aerr != nil {
+			return .Exceeded
+		}
+		dacc.has_val = true
+		return .Done
+	}
+	if !spill_median_to_exact(dst_h, dacc) {
+		return .Exceeded
+	}
+	dms.not_int = dms.not_int || sms.not_int
+	dms.has_nan = dms.has_nan || sms.has_nan
+	if sms.use_exact {
+		if rerr := reserve(&dms.exact, len(dms.exact) + len(sms.exact)); rerr != nil {
+			return .Exceeded
+		}
+		for sv in sms.exact {
+			dv, cst := query.copy_to_heap(dst_h, src_h, sv)
+			if cst != .Ok {
+				return map_heap_end(dst_h)
+			}
+			if _, aerr := append(&dms.exact, dv); aerr != nil {
+				query.release(dst_h, dv)
+				return .Exceeded
+			}
+		}
+	} else {
+		if rerr := reserve(&dms.exact, len(dms.exact) + len(sms.f64s)); rerr != nil {
+			return .Exceeded
+		}
+		for x in sms.f64s {
+			dv := query.int_value(i64(x)) if !sms.not_int else query.double_value(x)
+			if _, aerr := append(&dms.exact, dv); aerr != nil {
+				return .Exceeded
+			}
+		}
+	}
+	dacc.has_val = true
+	return .Done
+}
+
+@(private)
 merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err_msg: ^string = nil) -> query.Run_End {
 	if dacc.spec.kind != sacc.spec.kind || dacc.spec.is_distinct || sacc.spec.is_distinct {
 		return .Failed
@@ -42,7 +84,7 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 			dacc.sum_dbl = sacc.sum_dbl
 			dacc.sum_is_dbl = sacc.sum_is_dbl
 			if sacc.sum_is_big {
-				sv, sst := copy_value_to_heap(dst_h, src_h, sacc.sum_big)
+				sv, sst := query.copy_to_heap(dst_h, src_h, sacc.sum_big)
 				if sst != .Ok {
 					return map_heap_end(dst_h)
 				}
@@ -72,7 +114,7 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 			sv: query.Value
 			if sacc.sum_is_big {
 				sst: query.Status
-				sv, sst = copy_value_to_heap(dst_h, src_h, sacc.sum_big)
+				sv, sst = query.copy_to_heap(dst_h, src_h, sacc.sum_big)
 				if sst != .Ok { return map_heap_end(dst_h) }
 			} else {
 				sst: query.Status
@@ -106,7 +148,7 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 		if !sacc.has_val {
 			return .Done
 		}
-		sv, sst := copy_value_to_heap(dst_h, src_h, sacc.ext_val)
+		sv, sst := query.copy_to_heap(dst_h, src_h, sacc.ext_val)
 		if sst != .Ok {
 			return map_heap_end(dst_h)
 		}
@@ -147,59 +189,7 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 		if !sacc.has_val || sacc.med == nil {
 			return .Done
 		}
-		alloc := query.heap_allocator(dst_h)
-		dms, dok := ensure_median_state(dst_h, dacc)
-		if !dok {
-			return .Exceeded
-		}
-		sms := sacc.med
-		if sms.has_q_p && !dms.has_q_p {
-			dms.q_p, dms.has_q_p = sms.q_p, true
-		}
-		if !dms.use_exact && !sms.use_exact {
-			dms.not_int = dms.not_int || sms.not_int
-			dms.has_nan = dms.has_nan || sms.has_nan
-			if dms.f64s.allocator.procedure == nil {
-				dms.f64s.allocator = alloc
-			}
-			if _, aerr := append(&dms.f64s, ..sms.f64s[:]); aerr != nil {
-				return .Exceeded
-			}
-			dacc.has_val = true
-			return .Done
-		}
-		if !spill_median_to_exact(dst_h, dacc) {
-			return .Exceeded
-		}
-		dms.not_int = dms.not_int || sms.not_int
-		dms.has_nan = dms.has_nan || sms.has_nan
-		if sms.use_exact {
-			if rerr := reserve(&dms.exact, len(dms.exact) + len(sms.exact)); rerr != nil {
-				return .Exceeded
-			}
-			for sv in sms.exact {
-				dv, cst := copy_value_to_heap(dst_h, src_h, sv)
-				if cst != .Ok {
-					return map_heap_end(dst_h)
-				}
-				if _, aerr := append(&dms.exact, dv); aerr != nil {
-					query.release(dst_h, dv)
-					return .Exceeded
-				}
-			}
-		} else {
-			if rerr := reserve(&dms.exact, len(dms.exact) + len(sms.f64s)); rerr != nil {
-				return .Exceeded
-			}
-			for x in sms.f64s {
-				dv := query.int_value(i64(x)) if !sms.not_int else query.double_value(x)
-				if _, aerr := append(&dms.exact, dv); aerr != nil {
-					return .Exceeded
-				}
-			}
-		}
-		dacc.has_val = true
-		return .Done
+		return merge_median_state(dst_h, src_h, dacc, sacc)
 	case .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop:
 		if !sacc.has_val || sacc.count == 0 {
 			return .Done
@@ -246,15 +236,10 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> que
 		dst_keys: []query.Value
 		heap_keys: []query.Value
 		if n_keys > 0 {
-			if n_keys <= len(key_stack) {
-				dst_keys = key_stack[:n_keys]
-			} else {
-				ks, kerr := make([]query.Value, n_keys, alloc)
-				if kerr != nil {
-					return .Exceeded
-				}
-				heap_keys = ks
-				dst_keys = heap_keys
+			kerr: runtime.Allocator_Error
+			dst_keys, heap_keys, kerr = batch_scratch(key_stack[:], n_keys, alloc)
+			if kerr != nil {
+				return .Exceeded
 			}
 		}
 		filled_keys := 0
@@ -268,7 +253,7 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> que
 		}
 
 		for sk, i in se.keys {
-			dk, dst_st := copy_value_to_heap(dst_h, src_h, sk)
+			dk, dst_st := query.copy_to_heap(dst_h, src_h, sk)
 			if dst_st != .Ok {
 				release_tmp_keys(dst_h, dst_keys, heap_keys, filled_keys, alloc)
 				return map_heap_end(dst_h)
@@ -353,7 +338,7 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> que
 			}
 			entry.sample_rows = srows
 			for sr, i in se.sample_rows {
-				dr, rst := copy_value_to_heap(dst_h, src_h, sr)
+				dr, rst := query.copy_to_heap(dst_h, src_h, sr)
 				if rst != .Ok {
 					destroy_one_group_entry(dst_h, &entry)
 					return map_heap_end(dst_h)
@@ -378,11 +363,13 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> que
 					count      = sacc.count,
 					sum_int    = sacc.sum_int,
 					sum_dbl    = sacc.sum_dbl,
+					w_mean     = sacc.w_mean,
+					w_m2       = sacc.w_m2,
 					sum_is_dbl = sacc.sum_is_dbl,
 					has_val    = sacc.has_val,
 				}
 				if sacc.has_val && sacc.sum_is_big {
-					sv, sst := copy_value_to_heap(dst_h, src_h, sacc.sum_big)
+					sv, sst := query.copy_to_heap(dst_h, src_h, sacc.sum_big)
 					if sst != .Ok {
 						destroy_one_group_entry(dst_h, &entry)
 						return map_heap_end(dst_h)
@@ -391,48 +378,17 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> que
 					entry.aggs[ai].sum_is_big = true
 				}
 				if sacc.has_val && (sacc.spec.kind == .Min || sacc.spec.kind == .Max) {
-					ev, est := copy_value_to_heap(dst_h, src_h, sacc.ext_val)
+					ev, est := query.copy_to_heap(dst_h, src_h, sacc.ext_val)
 					if est != .Ok {
 						destroy_one_group_entry(dst_h, &entry)
 						return map_heap_end(dst_h)
 					}
 					entry.aggs[ai].ext_val = ev
 				} else if sacc.has_val && (sacc.spec.kind == .Median || sacc.spec.kind == .Quantile) && sacc.med != nil {
-					dms, dok := ensure_median_state(dst_h, &entry.aggs[ai])
-					if !dok {
+					entry.aggs[ai].has_val = false
+					if mend := merge_median_state(dst_h, src_h, &entry.aggs[ai], &sacc); mend != .Done {
 						destroy_one_group_entry(dst_h, &entry)
-						return .Exceeded
-					}
-					sms := sacc.med
-					dms.not_int = sms.not_int
-					dms.has_nan = sms.has_nan
-					dms.q_p = sms.q_p
-					dms.has_q_p = sms.has_q_p
-					if !sms.use_exact {
-						dms.f64s.allocator = alloc
-						if _, maerr := append(&dms.f64s, ..sms.f64s[:]); maerr != nil {
-							destroy_one_group_entry(dst_h, &entry)
-							return .Exceeded
-						}
-					} else {
-						dms.use_exact = true
-						dms.exact.allocator = alloc
-						if rerr := reserve(&dms.exact, len(sms.exact)); rerr != nil {
-							destroy_one_group_entry(dst_h, &entry)
-							return .Exceeded
-						}
-						for sv in sms.exact {
-							dv, cst := copy_value_to_heap(dst_h, src_h, sv)
-							if cst != .Ok {
-								destroy_one_group_entry(dst_h, &entry)
-								return map_heap_end(dst_h)
-							}
-							if _, maerr := append(&dms.exact, dv); maerr != nil {
-								query.release(dst_h, dv)
-								destroy_one_group_entry(dst_h, &entry)
-								return .Exceeded
-							}
-						}
+						return mend
 					}
 				}
 			}

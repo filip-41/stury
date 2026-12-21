@@ -51,6 +51,8 @@ STURY_CAP_FOLD_CSS     :: u32(1) << 5
 STURY_CAP_EXT_TAGS     :: u32(1) << 6
 STURY_CAP_PLAIN_EXPRS          :: u32(1) << 7
 STURY_CAP_BINARY_TYPED_NUMBERS :: u32(1) << 8
+STURY_CAP_PRESERVE_FLOAT       :: u32(1) << 9
+STURY_CAP_DSV_TEXT_COERCE      :: u32(1) << 10
 
 STURY_FACT_COMMENT          :: u32(1) << 0
 STURY_FACT_COMMENT_INLINE   :: u32(1) << 1
@@ -116,7 +118,7 @@ Arena :: struct {
 Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
 
 #assert(len(engine.Format_Id) == 28)
-#assert(len(tape.Cap) == 9)
+#assert(len(tape.Cap) == 11)
 #assert(len(tape.Fact_Kind) == 25)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
 #assert(transmute(u32)tape.COMMENTS == STURY_FACTS_COMMENTS)
@@ -190,7 +192,9 @@ parse_input_and_format :: proc "contextless" (src: [^]u8, n: c.size_t, fmt_id: u
 	(u32(1) << u32(tape.Cap.Binary)) == STURY_CAP_BINARY && (u32(1) << u32(tape.Cap.Json_Numbers)) == STURY_CAP_JSON_NUMBERS &&
 	(u32(1) << u32(tape.Cap.Walks_Alone)) == STURY_CAP_WALKS_ALONE && (u32(1) << u32(tape.Cap.Fold_Css)) == STURY_CAP_FOLD_CSS &&
 	(u32(1) << u32(tape.Cap.Ext_Tags)) == STURY_CAP_EXT_TAGS && (u32(1) << u32(tape.Cap.Plain_Exprs)) == STURY_CAP_PLAIN_EXPRS &&
-	(u32(1) << u32(tape.Cap.Binary_Typed_Numbers)) == STURY_CAP_BINARY_TYPED_NUMBERS,
+	(u32(1) << u32(tape.Cap.Binary_Typed_Numbers)) == STURY_CAP_BINARY_TYPED_NUMBERS &&
+	(u32(1) << u32(tape.Cap.Preserve_Float)) == STURY_CAP_PRESERVE_FLOAT &&
+	(u32(1) << u32(tape.Cap.Dsv_Text_Coerce)) == STURY_CAP_DSV_TEXT_COERCE,
 )
 #assert(
 	(u32(1) << u32(tape.Fact_Kind.Comment)) == STURY_FACT_COMMENT && (u32(1) << u32(tape.Fact_Kind.Comment_Inline)) == STURY_FACT_COMMENT_INLINE &&

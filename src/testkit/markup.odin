@@ -73,7 +73,6 @@ Token_Log :: struct {
 	skip:     string,
 	stop:     int,
 	tokens:   int,
-	last:     string,
 	skipping: bool,
 	mode:     Token_Log_Mode,
 	ctx:      runtime.Context,
@@ -83,89 +82,66 @@ Token_Log :: struct {
 @(private = "file", rodata)
 TOKEN_LOG_ROLE_NAMES := [tape.Role]string{
 	.Value            = "",
-	.Key              = "Key:",
-	.Comment          = "Comment:",
-	.Comment_Inline   = "Inline:",
-	.Comment_Foot     = "Foot:",
-	.Tag              = "Tag:",
-	.Tag_Number       = "Tag_Number:",
-	.Anchor           = "Anchor:",
-	.Alias            = "Alias:",
-	.Instruction      = "Instruction:",
-	.Instruction_Foot = "Instruction_Foot:",
-	.Doctype          = "Doctype:",
-	.Directive        = "Directive:",
-	.Attribute        = "Attribute:",
-	.Namespace        = "Namespace:",
+	.Key              = "Key",
+	.Comment          = "Comment",
+	.Comment_Inline   = "Inline",
+	.Comment_Foot     = "Foot",
+	.Tag              = "Tag",
+	.Tag_Number       = "Tag_Number",
+	.Anchor           = "Anchor",
+	.Alias            = "Alias",
+	.Instruction      = "Instruction",
+	.Instruction_Foot = "Instruction_Foot",
+	.Doctype          = "Doctype",
+	.Directive        = "Directive",
+	.Attribute        = "Attribute",
+	.Namespace        = "Namespace",
 }
 
 log_token :: proc "contextless" (h: ^Token_Log, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	context = h.ctx if h.ctx.allocator.procedure != nil else runtime.default_context()
 	span := string(h.text[t.lo:][:t.n])
-	if h.mode == .Markup {
-		name: string
-		switch t.role {
-		case .Value:
-			name = fmt.tprint(t.kind)
-		case .Key:
-			name = "Key"
-		case .Comment:
-			name = "Comment"
-		case .Comment_Inline:
-			name = "Inline"
-		case .Comment_Foot:
-			name = "Foot"
-		case .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute, .Tag, .Tag_Number, .Anchor, .Alias, .Namespace:
-			name = fmt.tprint(t.role)
-		}
-		if t.spelling & tape.SPELLING_DECODE != 0 && t.role == .Value {
-			name = fmt.tprintf("%s*", name)
-		}
-		if span != "" {
-			fmt.sbprintf(&h.out, "%s:%s ", name, span)
-		} else {
-			fmt.sbprintf(&h.out, "%s ", name)
-		}
-		h.tokens += 1
-		if h.stop != 0 && h.tokens >= h.stop {
-			return s, .Stop
-		}
-		if t.role == .Key {
-			h.last = span
-		}
-		if t.role == .Value && t.kind >= .Array && t.kind != .End && h.skip != "" && h.last == h.skip {
-			h.last = ""
-			return s, .Skip
-		}
-		return s, .Next
-	}
 	if h.out.buf != nil && len(h.out.buf) > 0 {
 		strings.write_byte(&h.out, ' ')
 	}
 	h.tokens += 1
-	switch {
-	case t.role != .Value:
-		fmt.sbprintf(&h.out, "%s%s", TOKEN_LOG_ROLE_NAMES[t.role], span)
-	case t.kind > .Plain:
-		fmt.sbprintf(&h.out, "%v", t.kind)
-		if h.mode == .Toml && t.kind != .End {
-			switch (t.spelling & tape.CONTAINER_STYLE) >> 13 {
-			case 1:
-				strings.write_string(&h.out, "~")
-			case 2:
-				strings.write_string(&h.out, ".")
-			}
+	if h.mode == .Markup {
+		name := fmt.tprint(t.kind) if t.role == .Value else TOKEN_LOG_ROLE_NAMES[t.role]
+		if t.spelling & tape.SPELLING_DECODE != 0 && t.role == .Value {
+			fmt.sbprintf(&h.out, "%s*", name)
+		} else {
+			strings.write_string(&h.out, name)
 		}
-	case:
-		star := "*" if h.mode == .Yaml && t.spelling & tape.SPELLING_QUOTED != 0 else ""
-		fmt.sbprintf(&h.out, "%v%s:%s", t.kind, star, span)
+		if span != "" {
+			fmt.sbprintf(&h.out, ":%s", span)
+		}
+	} else {
+		switch {
+		case t.role != .Value:
+			fmt.sbprintf(&h.out, "%s:%s", TOKEN_LOG_ROLE_NAMES[t.role], span)
+		case t.kind > .Plain:
+			fmt.sbprintf(&h.out, "%v", t.kind)
+			if h.mode == .Toml && t.kind != .End {
+				switch (t.spelling & tape.CONTAINER_STYLE) >> 13 {
+				case 1:
+					strings.write_string(&h.out, "~")
+				case 2:
+					strings.write_string(&h.out, ".")
+				}
+			}
+		case:
+			star := "*" if h.mode == .Yaml && t.spelling & tape.SPELLING_QUOTED != 0 else ""
+			fmt.sbprintf(&h.out, "%v%s:%s", t.kind, star, span)
+		}
 	}
 	a := hook.Action.Next
-	if h.skipping && t.kind > .Plain && t.kind != .End {
-		h.skipping, a = false, .Skip
-	}
-	if t.role == .Key && span == h.skip && h.skip != "" {
-		h.skipping = true
+	if t.role == .Key {
+		h.skipping = h.skip != "" && span == h.skip
+	} else if t.role == .Value {
+		if h.skipping && t.kind > .Plain && t.kind != .End {
+			a = .Skip
+		}
+		h.skipping = false
 	}
 	if h.stop != 0 && h.tokens == h.stop {
 		a = .Stop
@@ -328,9 +304,8 @@ markup_expect_records_bad_options :: proc(
 	bad_member_paths: [][]tape.Step,
 	loc := #caller_location,
 ) {
-	out: [1]tape.Record
-	check_bad :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, framing: tape.Framing, opts: tape.Options, path: []tape.Step, want_opt: string, loc: runtime.Source_Code_Location) {
-		r, err := reads.records(f, src, framing, opts, path, context.allocator)
+	check_bad :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, framing: tape.Framing, path: []tape.Step, want_opt: string, loc: runtime.Source_Code_Location) {
+		r, err := reads.records(f, src, framing, {}, path, context.allocator)
 		testing.expect_value(t, err, nil, loc = loc)
 		if err != nil {
 			return
@@ -339,14 +314,13 @@ markup_expect_records_bad_options :: proc(
 		out: [1]tape.Record
 		testing.expect(t, tape.records_validate(r, out[:]) == 0 && r.err == tape.Error(tape.Bad_Option{want_opt}), loc = loc)
 	}
-	_ = out
 	for framing in bad_framings {
-		check_bad(t, reads, doc_fmt, src, framing, {}, nil, "framing", loc)
+		check_bad(t, reads, doc_fmt, src, framing, nil, "framing", loc)
 	}
 	for path in bad_member_paths {
-		check_bad(t, reads, members_fmt, src, .Members, {}, path, "path", loc)
+		check_bad(t, reads, members_fmt, src, .Members, path, "path", loc)
 	}
-	check_bad(t, reads, members_fmt, src, .Concatenated, {}, {tape.Name("a")}, "path", loc)
+	check_bad(t, reads, members_fmt, src, .Concatenated, {tape.Name("a")}, "path", loc)
 }
 
 // Formats `.Members` records of markup `src` as `<lo>-<hi> <key> <doc><err>` lines plus `end <err>`.

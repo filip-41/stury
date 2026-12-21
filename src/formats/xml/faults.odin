@@ -73,7 +73,7 @@ RULES := tape.Rules {
 		{"comment_dashes", "-- inside a comment"},
 		{"cdata_end", "]]> in character data"},
 		{"control_char", "Control character"},
-		{"invalid_utf8", "Invalid UTF-8"},
+		tape.RULE_INVALID_UTF8,
 		{"non_char", "U+FFFE or U+FFFF"},
 		{"reference", "Invalid reference"},
 		{"char_reference", "Reference to a code point that is not a character"},

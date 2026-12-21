@@ -232,8 +232,9 @@ dead_regs :: #force_inline proc "contextless" () -> hook.Regs {
 // back. Any fields, strings, slices, maps, or pointers already written into `target` remain structurally valid and are
 // owned by `caller`. Callers using a general-purpose allocator must free partial allocations in `target` on error, or
 // pass an arena that can be reset or destroyed wholesale.
+// Validates common typed-read options, clearing `uopts.path` when provided.
 @(require_results)
-read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: string, opts: tape.Options, uopts: Unmarshal_Options, caller: runtime.Allocator, $H: typeid, $walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool), optional_seconds := false) -> tape.Error {
+check_read_opts :: proc(target: rawptr, T: typeid, format: ^tape.Format, tag: string, opts: tape.Options, uopts: Unmarshal_Options) -> tape.Error {
 	if uopts.path != nil {
 		clear(uopts.path)
 	}
@@ -250,10 +251,17 @@ read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: st
 	if dups == .All || dups == .Group {
 		return tape.Bad_Option{"dups"}
 	}
-	plan := uopts.plan
-	if plan != nil && !plan_matches(plan, T, tag) {
+	if uopts.plan != nil && !plan_matches(uopts.plan, T, tag) {
 		return tape.Bad_Option{"plan"}
 	}
+	return nil
+}
+
+@(require_results)
+read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: string, opts: tape.Options, uopts: Unmarshal_Options, caller: runtime.Allocator, $H: typeid, $walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool), optional_seconds := false) -> tape.Error {
+	check_read_opts(target, T, format, tag, opts, uopts) or_return
+	dups := format.dups if opts.dups == .Default else opts.dups
+	plan := uopts.plan
 	m_buf: [size_of(hook.Read_Budget) / size_of(u64)]u64 = ---
 	#assert(size_of(m_buf) == size_of(hook.Read_Budget))
 	#assert(align_of(hook.Read_Budget) <= align_of(u64))
@@ -294,10 +302,12 @@ read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: st
 	// Only `.Last` (and refusing walks that still overwrite during the walk) can call `reset` on a repeated key.
 	// `.First` skips repeats, and DSV `.Refuse` rejects duplicate headers before entering `read`.
 	if dups != .First && !(H == Cells_Reader && dups == .Refuse) {
-		if !snapshot_before(h, target, before[:]) {
+		before_slice, _, sok := snapshot_bytes(target, int(h.plan.size), before[:], h.scratch)
+		if !sok {
 			err := tape.Error(runtime.Allocator_Error.Out_Of_Memory)
 			return hook.memory_budget_error(&m.main, err) if opts.budget.memory != 0 else err
 		}
+		h.before = before_slice
 	}
 	regs := hook.Regs{NO_LIMIT, u64(uintptr(plan.root)), u64(uintptr(target))}
 	_, err, _ := walk(src, opts, &hk, &regs, scratch, &h.ctx)
@@ -327,7 +337,6 @@ destroy_temp_plan :: #force_no_inline proc(plan: ^Plan) {
 	plan_destroy(plan)
 }
 
-@(private)
 plan_matches :: #force_inline proc "contextless" (plan: ^Plan, T: typeid, tag: string) -> bool {
 	return plan.type == T && len(plan.tag) == len(tag) && (raw_data(plan.tag) == raw_data(tag) || plan.tag == tag)
 }
@@ -398,25 +407,25 @@ init_reader :: #force_inline proc(
 	}
 }
 
-@(private)
-snapshot_before :: #force_inline proc(h: ^Reader, target: rawptr, before_buf: []u8) -> bool {
-	size := uint(h.plan.size)
-	if size <= uint(len(before_buf)) {
-		#no_bounds_check h.before = before_buf[:size]
+snapshot_bytes :: #force_inline proc(target: rawptr, size: int, before_buf: []u8, alloc: runtime.Allocator) -> (before: []u8, heap: bool, ok: bool) {
+	if size <= 0 {
+		return nil, false, true
+	}
+	if size <= len(before_buf) {
+		#no_bounds_check before = before_buf[:size]
 	} else {
-		block, berr := runtime.mem_alloc_non_zeroed(int(size), 1, h.scratch)
-		if berr != nil || len(block) < int(size) {
+		block, berr := runtime.mem_alloc_non_zeroed(size, 1, alloc)
+		if berr != nil || len(block) < size {
 			if raw_data(block) != nil {
-				runtime.mem_free_with_size(raw_data(block), len(block), h.scratch)
+				runtime.mem_free_with_size(raw_data(block), len(block), alloc)
 			}
-			return false
+			return nil, false, false
 		}
-		#no_bounds_check h.before = block[:size]
+		#no_bounds_check before = block[:size]
+		heap = true
 	}
-	if size > 0 {
-		intrinsics.mem_copy_non_overlapping(raw_data(h.before), target, int(size))
-	}
-	return true
+	intrinsics.mem_copy_non_overlapping(raw_data(before), target, size)
+	return before, heap, true
 }
 
 @(private, cold)

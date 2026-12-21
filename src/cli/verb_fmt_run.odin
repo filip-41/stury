@@ -37,7 +37,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	to_one_doc := false
 	if o.has_to && !o.in_place && !o.check && !o.diff_preview && o.to_render == .None {
 		to_e, has_to_e = engine.entry_of_spec(o.to_spec)
-		if has_to_e && (o.to_jcs || .Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps || to_e.family == .Bstury) {
+		if has_to_e && is_single_doc_target(o, to_e) {
 			to_one_doc = true
 		}
 	}
@@ -53,8 +53,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 
 	osink: Out_Stream
 	out_stream_init_stdout(&osink, stdout_w, o, rctx)
-	one_doc_buf: bytes.Buffer
-	one_doc_osink: Out_Stream
+	stage: One_Doc_Stage
 	target_osink := &osink
 	has_rules := has_project_rules(o)
 	// Streaming columnar output (Parquet/Arrow) to a regular file bypasses
@@ -66,13 +65,10 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	// second-text error ordering.
 	stream_to_file := to_one_doc && len(paths) == 1 && has_to_e && fmt_can_stream_columnar_opts(o, to_e, has_rules) && out_stream_is_regular_file(&osink, alloc)
 	if to_one_doc && !stream_to_file {
-		init_cap := int(min(u64(256), o.budget.memory)) if o.budget.memory > 0 else 256
-		bytes.buffer_init_allocator(&one_doc_buf, 0, init_cap, vci.budget.alloc)
-		out_stream_init(&one_doc_osink, bytes.buffer_to_stream(&one_doc_buf), false, false)
-		one_doc_osink.budget_exceeded = &vci.budget.guard.exceeded if vci.budget.active else nil
-		target_osink = &one_doc_osink
+		exc := &vci.budget.guard.exceeded if vci.budget.active else nil
+		target_osink = one_doc_stage_init(&stage, vci.budget.alloc, o.budget.memory, exc, false)
 	}
-	defer if to_one_doc && !stream_to_file && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
+	defer one_doc_stage_destroy(&stage, fast_exit)
 	has_open_err, worst := false, EXIT_OK
 	docs_written, changed_count, total_bad := 0, 0, 0
 	qw: Quarantine_Writer
@@ -132,14 +128,11 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		in_place_batch_finish(&ip_batch, !has_open_err && worst == EXIT_OK && !qw.write_failed, &worst, &changed_count, stderr_w, alloc)
 	}
 	print_bad_records_skipped(&osink, stderr_w, u64(total_bad))
-	if to_one_doc && !stream_to_file {
+	if stage.active {
 		if worst == EXIT_OK && !has_open_err && !qw.write_failed {
-			if !out_stream_flush(&one_doc_osink) { return report_out_stream_error(&one_doc_osink, stderr_w) }
-			if bytes.buffer_length(&one_doc_buf) > 0 && !out_stream_bytes(&osink, bytes.buffer_to_bytes(&one_doc_buf)) {
-				return report_stdout_error(stderr_w, osink.io_err)
-			}
-		} else if one_doc_osink.budget_exceeded != nil && sync.atomic_load(one_doc_osink.budget_exceeded) != 0 && worst == EXIT_OK {
-			return report_out_stream_error(&one_doc_osink, stderr_w)
+			if fcode, ok := one_doc_stage_flush_to(&stage, &osink, false, stderr_w, use_stdout_err = true); !ok { return fcode }
+		} else if stage.osink.budget_exceeded != nil && sync.atomic_load(stage.osink.budget_exceeded) != 0 && worst == EXIT_OK {
+			return report_out_stream_error(&stage.osink, stderr_w)
 		}
 	}
 	if vci.use_ci && !has_open_err {

@@ -413,9 +413,9 @@ exec_dsv_conditional_parallel :: proc(
 			row: dsv.Row
 			ok, astray: bool
 			if j.direct_tab {
-				row, ok, astray = dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
+				row, ok, astray = dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells, false)
 			} else {
-				row, ok, astray = dsv.row_cursor_next_plain(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
+				row, ok, astray = dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells, true)
 			}
 			if astray {
 				slot.end_pos = u64(pos)

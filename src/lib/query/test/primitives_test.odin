@@ -28,11 +28,8 @@ temporal_keys_compare_across_offsets_and_nanoseconds :: proc(t: ^testing.T) {
 
 	cmp, cok := query.temporal_compare(z, off)
 	testing.expect(t, cok && cmp == 0)
-	testing.expect(t, query.temporal_equal(z, off))
-	testing.expect_value(t, query.temporal_hash(z), query.temporal_hash(off))
 	cmp, cok = query.temporal_compare(neg, z)
 	testing.expect(t, cok && cmp == 0)
-	testing.expect_value(t, query.temporal_hash(neg), query.temporal_hash(z))
 
 	ns1, ns1ok := query.parse_temporal_key("2026-01-01T00:00:00.000000001Z", .Datetime)
 	ns2, ns2ok := query.parse_temporal_key("2026-01-01T00:00:00.000000002Z", .Datetime)
@@ -44,17 +41,15 @@ temporal_keys_compare_across_offsets_and_nanoseconds :: proc(t: ^testing.T) {
 	testing.expect(t, cok && cmp == -1)
 	cmp, cok = query.temporal_compare(ns2, ns1)
 	testing.expect(t, cok && cmp == 1)
-	testing.expect(t, !query.temporal_equal(ns1, ns2))
 	cmp, cok = query.temporal_compare(ns1, ns1_off)
 	testing.expect(t, cok && cmp == 0)
-	testing.expect_value(t, query.temporal_hash(ns1), query.temporal_hash(ns1_off))
 
 	half, halfok := query.parse_temporal_key("2026-01-01T00:00:00.5Z", .Datetime)
 	padded, paddedok := query.parse_temporal_key("2026-01-01T00:00:00.500000000Z", .Datetime)
 	testing.expect(t, halfok && paddedok)
 	testing.expect_value(t, half.nsec, u32(500_000_000))
-	testing.expect(t, query.temporal_equal(half, padded))
-	testing.expect_value(t, query.temporal_hash(half), query.temporal_hash(padded))
+	cmp, cok = query.temporal_compare(half, padded)
+	testing.expect(t, cok && cmp == 0)
 }
 
 @(test)
@@ -80,10 +75,8 @@ temporal_keys_keep_local_kinds_and_reject_cross_kind :: proc(t: ^testing.T) {
 
 	_, cok := query.temporal_compare(ld, ldt)
 	testing.expect(t, !cok)
-	testing.expect(t, !query.temporal_equal(ld, ldt))
 	_, cok = query.temporal_compare(ldt, lt)
 	testing.expect(t, !cok)
-	testing.expect(t, !query.temporal_equal(ldt, lt))
 
 	bad := [?]struct {
 		s:  string,
@@ -123,8 +116,12 @@ fact_write_any_wraps_synthetic_values_and_keeps_them_synthetic :: proc(t: ^testi
 	testing.expect_value(t, query.object_put(h, &built, key, query.int_value(1)), query.Status.Ok)
 	testing.expect(t, query.value_is_synthetic(built))
 
-	// Existing `fact_write` still refuses a constructed value.
-	_, fs := query.fact_write(h, built, .Tag, "", false, query.text_borrowed("t"))
+	// `set_path` with a fact step still refuses a constructed value.
+	fk, _ := query.fact_key(h, .Tag)
+	fp, _ := query.make_array(h, 1)
+	defer query.release(h, fp)
+	testing.expect_value(t, query.append_owned(h, &fp, fk), query.Status.Ok)
+	_, fs := query.set_path(h, built, fp, query.text_borrowed("t"))
 	testing.expect_value(t, fs, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Raised)
 	testing.expect_value(t, query.text_of(h.err.a), "cannot edit attribute or fact on a missing or restructured node")
@@ -503,12 +500,12 @@ glob_to_regex_rejects_excessive_brace_nesting :: proc(t: ^testing.T) {
 		return string(out)
 	}
 
-	at_limit := build_nested(query.MAX_GLOB_BRACE_DEPTH)
+	at_limit := build_nested(64)
 	defer delete(transmute([]u8)at_limit)
 	_, ok := query.glob_to_regex(at_limit, alloc)
 	testing.expect(t, ok)
 
-	over := build_nested(query.MAX_GLOB_BRACE_DEPTH + 1)
+	over := build_nested(65)
 	defer delete(transmute([]u8)over)
 	_, over_ok := query.glob_to_regex(over, alloc)
 	testing.expect(t, !over_ok)
@@ -885,6 +882,19 @@ values_same_partial_facts_overlay_and_tag_number_and_check_partial :: proc(t: ^t
 	testing.expect(t, !same && sst == .Error && h.tainted)
 	h.tainted = false
 
+	// B7: read_attributes must taint on partial doc without facts.
+	_, arst := query.fact_read(h, pov, .Attribute)
+	testing.expect(t, arst == .Ok && h.tainted)
+	h.tainted = false
+	_, aidst := query.fact_read(h, pov, .Attribute, "id", true)
+	testing.expect(t, aidst == .Ok && h.tainted)
+	h.tainted = false
+
+	// B8: check_query_value on partial container overlay taints and returns .Error.
+	_, cst = query.check_query_value(h, pov, &plan)
+	testing.expect(t, cst == .Error && h.tainted)
+	h.tainted = false
+
 	_, cst = query.check_query_value(h, s_ov, &plan)
 	testing.expect(t, cst == .Error && h.tainted)
 	h.tainted = false
@@ -967,6 +977,7 @@ glob_to_regex_unicode_character_classes :: proc(t: ^testing.T) {
 
 	check_glob(t, h, &rc, "[α-ω]", {"α", "μ", "ω"}, {"a", "Ω", ""})
 	check_glob(t, h, &rc, "[a-é]", {"a", "z", "é"}, {"ê", "A", ""})
+	check_glob(t, h, &rc, "[]-a]", {"]", "^", "a"}, {"b", ""})
 
 	// Reversed Unicode range must be rejected.
 	_, bad_ok := query.glob_to_regex("[ω-α]", h.allocator)
@@ -976,22 +987,33 @@ glob_to_regex_unicode_character_classes :: proc(t: ^testing.T) {
 @(test)
 temporal_keys_optional_seconds_and_long_fractional_digits :: proc(t: ^testing.T) {
 	util.deadline(t)
+	eq :: proc(a, b: query.Temporal_Key) -> bool { c, ok := query.temporal_compare(a, b); return ok && c == 0 }
 	lt1, ok1 := query.parse_temporal_key("12:30", .Local_Time)
 	lt2, ok2 := query.parse_temporal_key("12:30:00", .Local_Time)
-	testing.expect(t, ok1 && ok2 && query.temporal_equal(lt1, lt2))
+	testing.expect(t, ok1 && ok2 && eq(lt1, lt2))
 
 	ldt1, ok3 := query.parse_temporal_key("2026-01-01T12:30", .Local_Datetime)
 	ldt2, ok4 := query.parse_temporal_key("2026-01-01T12:30:00", .Local_Datetime)
-	testing.expect(t, ok3 && ok4 && query.temporal_equal(ldt1, ldt2))
+	testing.expect(t, ok3 && ok4 && eq(ldt1, ldt2))
 
 	dt1, ok5 := query.parse_temporal_key("2026-01-01T12:30Z", .Datetime)
 	dt2, ok6 := query.parse_temporal_key("2026-01-01T12:30:00Z", .Datetime)
-	testing.expect(t, ok5 && ok6 && query.temporal_equal(dt1, dt2))
+	testing.expect(t, ok5 && ok6 && eq(dt1, dt2))
 
 	long1, ok7 := query.parse_temporal_key("2026-01-01 12:00:00.123456789012", .Local_Datetime)
 	long2, ok8 := query.parse_temporal_key("2026-01-01T12:00:00.123456789012", .Local_Datetime)
-	testing.expect(t, ok7 && ok8 && query.temporal_equal(long1, long2))
+	testing.expect(t, ok7 && ok8 && eq(long1, long2))
 	testing.expect_value(t, long1.nsec, u32(123_456_789))
+
+	lp1, lok1 := query.parse_temporal_key("23:59:60", .Local_Time)
+	lp2, lok2 := query.parse_temporal_key("23:59:60.0", .Local_Time)
+	lp0, lok0 := query.parse_temporal_key("23:59:59", .Local_Time)
+	testing.expect(t, lok1 && lok2 && lok0 && eq(lp1, lp2))
+	lcmp, lcok := query.temporal_compare(lp0, lp1)
+	testing.expect(t, lcok && lcmp < 0)
+	lpd1, ldok1 := query.parse_temporal_key("2026-01-01T23:59:60", .Local_Datetime)
+	lpd2, ldok2 := query.parse_temporal_key("2026-01-02T00:00:00", .Local_Datetime)
+	testing.expect(t, ldok1 && ldok2 && eq(lpd1, lpd2))
 }
 
 @(test)
@@ -1025,6 +1047,14 @@ value_date_kind_node_tag_num_round_decimal_and_split_max_int :: proc(t: ^testing
 	testing.expect_value(t, tvst, query.Status.Ok)
 	defer query.release(h, tv)
 	testing.expect_value(t, query.value_date_kind(h, tv), tape.Date_Kind.Local_Date)
+	// B9: value_date_kind must leave h.tainted == true on partial doc without facts.
+	pinfo9: tape.Partial
+	(^query.Doc_Block)(tv.p).doc.partial = &pinfo9
+	h.tainted = false
+	testing.expect_value(t, query.value_date_kind(h, tv), tape.Date_Kind.None)
+	testing.expect(t, h.tainted)
+	(^query.Doc_Block)(tv.p).doc.partial = nil
+	h.tainted = false
 
 	// 2. `num_round(1.00, 0)` normalizes integer-valued decimal `.Node` to `.Int(1)`.
 	ndoc, nderr := build_text(`1.00`, allocator = h.allocator)

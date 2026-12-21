@@ -81,14 +81,6 @@ try_compile_cross_col_check :: proc(c: ^Compiler, idx: Expr_Index) -> (rules.Sql
 }
 
 @(private)
-mark_uncompiled :: proc(c: ^Compiler, e: Expr, msg: string) {
-	c.uncompiled += 1
-	if c.strict_checks && c.err.kind == .None {
-		c.err = make_error(.Bad_Check, msg, c.allocator, c.parsed.src, e.offset, c.tbl.name)
-	}
-}
-
-@(private)
 Null_Eval :: enum u8 { False, Unknown, True }
 
 @(private = "file")
@@ -122,23 +114,16 @@ wrap_allow_null :: proc(c: ^Compiler, raw_node: rules.Node_Index) -> (rules.Node
 	}
 	rn = &c.d.nodes[raw_node]
 	if is_pure_any_of(rn) {
-		want := len(rn.any_of) + 1
-		arms, aerr := make([]rules.Node_Index, want, c.allocator)
-		if aerr != nil || len(arms) < want {
-			c.oom = true
-			return rules.NONE, false
-		}
+		arms, ok := c_make(c, rules.Node_Index, len(rn.any_of) + 1)
+		if !ok { return rules.NONE, false }
 		copy(arms, rn.any_of)
 		arms[len(rn.any_of)] = null_arm
 		delete(rn.any_of, c.allocator)
 		rn.any_of = arms
 		return raw_node, true
 	}
-	arms, aerr := make([]rules.Node_Index, 2, c.allocator)
-	if aerr != nil || len(arms) < 2 {
-		c.oom = true
-		return rules.NONE, false
-	}
+	arms, ok := c_make(c, rules.Node_Index, 2)
+	if !ok { return rules.NONE, false }
 	arms[0], arms[1] = raw_node, null_arm
 	wrap := c_scalar(c, rules.Node{kinds = rules.EVERY_KIND, any_of = arms})
 	return wrap, !c.oom
@@ -239,7 +224,7 @@ compile_bool_expr :: proc(
 compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_true, top: bool) -> Eval_Result {
 	ci, is_single := check_single_column(c, expr_idx)
 	if !is_single {
-		mark_uncompiled(c, e, "cross-column CHECK predicate cannot be represented in rules.Description")
+		c.uncompiled += 1
 		return {node = rules.NONE}
 	}
 	col_pred, pok, atom_ne := compile_col_atom(c, ci, e, c.col_non_null_k[ci], top)
@@ -267,11 +252,8 @@ compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_t
 			}
 		}
 	}
-	mems, merr := make([]rules.Member, 1, c.allocator)
-	if merr != nil || len(mems) < 1 {
-		c.oom = true
-		return {node = rules.NONE}
-	}
+	mems, ok := c_make(c, rules.Member, 1)
+	if !ok { return {node = rules.NONE} }
 	mems[0] = {name = c_keep(c, c.tbl.columns[ci].name), node = col_pred, required = req}
 	if c.oom {
 		delete(mems, c.allocator)
@@ -290,7 +272,7 @@ compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.
 
 	switch a.kind {
 	case .Unsupported:
-		mark_uncompiled(c, e, a.err_msg)
+		c.uncompiled += 1
 		return rules.NONE, false, .Unknown
 
 	case .True_Noop:
@@ -343,7 +325,7 @@ compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.
 		}
 		n := rules.Node{kinds = {.String}}
 		if !apply_length_cmp(&n.rules, a.op, a.lit.int_val) {
-			mark_uncompiled(c, e, "unsatisfiable LENGTH comparison in CHECK")
+			c.uncompiled += 1
 			return rules.NONE, false, .Unknown
 		}
 		return c_scalar(c, n), !c.oom, .Unknown
@@ -373,11 +355,8 @@ combine_logic :: proc(c: ^Compiler, a, b: rules.Node_Index, is_all: bool) -> rul
 	a_list := na.all_of if is_all else na.any_of
 	b_list := nb.all_of if is_all else nb.any_of
 	want := (len(a_list) if a_flat else 1) + (len(b_list) if b_flat else 1)
-	list, err := make([]rules.Node_Index, want, c.allocator)
-	if err != nil || len(list) < want {
-		c.oom = true
-		return rules.NONE
-	}
+	list, ok := c_make(c, rules.Node_Index, want)
+	if !ok { return rules.NONE }
 	pos := 0
 	if a_flat {
 		copy(list[pos:], a_list)

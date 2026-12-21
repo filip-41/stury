@@ -28,20 +28,24 @@ Jcs_Hook :: struct {
 	err:         tape.Error,
 	ctx:         runtime.Context,
 	prev_end:    u64,
-	depth:       u64,
-	inline_objs: [JCS_INLINE_OBJS]Jcs_Obj,
-	objs_len:    int,
-	objs_heap:   [dynamic]Jcs_Obj,
-	key_buf:     [dynamic]u8,
+	depth:    u64,
+	stack:    [^]Jcs_Obj,
+	held:     int,
+	objs_len: int,
+	key_buf:  [dynamic]u8,
 }
 
 // Validates that `src` is a strict RFC 8785 JCS canonical JSON document.
 // Refuses BOM, insignificant whitespace, non-canonical escapes, non-ES6/non-finite/overflow numbers,
 // invalid UTF-8, lone surrogates, duplicate keys, and object keys out of UTF-16 code-unit order.
+// Runs single-threaded (`opts.runner` ignored) and rejects `opts.dups` other than `.Default`/`.Refuse`.
 @(require_results)
 validate_jcs :: proc(src: []u8, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	if e := tape.options_refused(&FORMATS[.Json], opts); e != nil {
 		return e
+	}
+	if opts.dups != .Default && opts.dups != .Refuse {
+		return tape.Bad_Option{"dups"}
 	}
 	if opts.tolerate != {} {
 		return tape.Bad_Option{"tolerate"}
@@ -54,11 +58,12 @@ validate_jcs :: proc(src: []u8, opts := Options{}, allocator := context.allocato
 	}
 	m: hook.Read_Budget
 	a, _ := hook.read_budget(&m, opts, allocator)
-	h := Jcs_Hook{src = src, ctx = context}
+	local: [JCS_INLINE_OBJS]Jcs_Obj = ---
+	h := Jcs_Hook{src = src, ctx = context, stack = &local[0], held = JCS_INLINE_OBJS}
 	h.ctx.allocator = a
 	defer {
+		hook.free_stack(h.stack, h.held, JCS_INLINE_OBJS, a)
 		context = h.ctx
-		delete(h.objs_heap)
 		delete(h.key_buf)
 	}
 	regs: hook.Regs
@@ -125,57 +130,32 @@ jcs_hook :: #force_inline proc "contextless" (h: ^Jcs_Hook, s: hook.Regs, t: tap
 
 @(private = "file")
 jcs_push_obj :: #force_no_inline proc "contextless" (h: ^Jcs_Hook) -> bool {
-	obj := Jcs_Obj{depth = h.depth, key_buf_mark = len(h.key_buf)}
-	if len(h.objs_heap) == 0 && h.objs_len < JCS_INLINE_OBJS {
-		h.inline_objs[h.objs_len] = obj
-		h.objs_len += 1
-		return true
-	}
-	context = h.ctx
-	if len(h.objs_heap) == 0 {
-		if _, err := append(&h.objs_heap, ..h.inline_objs[:h.objs_len]); err != nil {
+	if h.objs_len == h.held {
+		context = h.ctx
+		if err := hook.grow_stack(&h.stack, &h.held, JCS_INLINE_OBJS, h.ctx.allocator); err != nil {
 			h.err = err
 			return false
 		}
-		h.objs_len = 0
 	}
-	if _, err := append(&h.objs_heap, obj); err != nil {
-		h.err = err
-		return false
-	}
+	h.stack[h.objs_len] = {depth = h.depth, key_buf_mark = len(h.key_buf)}
+	h.objs_len += 1
 	return true
 }
 
 @(private = "file")
 jcs_top_obj :: #force_inline proc "contextless" (h: ^Jcs_Hook) -> ^Jcs_Obj {
-	if len(h.objs_heap) > 0 {
-		return &h.objs_heap[len(h.objs_heap) - 1]
-	}
-	return &h.inline_objs[h.objs_len - 1]
+	return &h.stack[h.objs_len - 1]
 }
 
 @(private = "file")
 jcs_pop_obj :: #force_inline proc "contextless" (h: ^Jcs_Hook) {
-	if len(h.objs_heap) > 0 {
-		top := &h.objs_heap[len(h.objs_heap) - 1]
-		if top.depth == h.depth {
+	if h.objs_len > 0 && h.stack[h.objs_len - 1].depth == h.depth {
+		top := &h.stack[h.objs_len - 1]
+		if len(h.key_buf) != top.key_buf_mark {
 			context = h.ctx
-			if len(h.key_buf) != top.key_buf_mark {
-				resize(&h.key_buf, top.key_buf_mark)
-			}
-			pop(&h.objs_heap)
+			resize(&h.key_buf, top.key_buf_mark)
 		}
-		return
-	}
-	if h.objs_len > 0 {
-		top := &h.inline_objs[h.objs_len - 1]
-		if top.depth == h.depth {
-			if len(h.key_buf) != top.key_buf_mark {
-				context = h.ctx
-				resize(&h.key_buf, top.key_buf_mark)
-			}
-			h.objs_len -= 1
-		}
+		h.objs_len -= 1
 	}
 }
 
@@ -232,51 +212,42 @@ hex_nibble_lower :: #force_inline proc "contextless" (c: u8) -> (int, bool) {
 	return 0, false
 }
 
-// Verifies that JSON number token `t` matches ES6 `Number::toString` byte-for-byte.
-@(private = "file")
-jcs_check_number :: #force_no_inline proc "contextless" (h: ^Jcs_Hook, t: tape.Token) -> bool {
-	raw := h.src[t.lo:][:t.n]
-	num, nok := spell.number_strict(h.src, t.lo, t.lo + u64(t.n))
-	if !nok {
-		jcs_fault(h, t.lo, .Bad_Number, .Jcs_Number)
-		return false
-	}
-	buf: [40]u8
-	canon: string
-	have_canon := false
+// Formats parsed number `num` (or wide decimal `raw`) in RFC 8785 ES6 `Number::toString` form.
+@(private, cold)
+format_number_jcs :: proc "contextless" (num: spell.Number, raw: []u8, buf: ^[write.NUMBER_ROOM]u8) -> (string, bool) {
 	f: f64
 	switch num.kind {
 	case .Int:
-		v := i64(num.bits)
-		abs := 0 - u64(v) if v < 0 else u64(v)
-		if abs <= (1 << 53) {
-			canon = string(buf[:spell.put_i64(&buf[0], v)])
-			have_canon = true
-		} else {
-			f = f64(v)
+		iv := i64(num.bits)
+		if iv >= -(1 << 53) && iv <= (1 << 53) {
+			return string(buf[:spell.put_i64(&buf[0], iv)]), true
 		}
+		f = f64(iv)
 	case .Uint:
-		v := num.bits
-		if v <= (1 << 53) {
-			canon = string(buf[:spell.put_u64(&buf[0], v)])
-			have_canon = true
-		} else {
-			f = f64(v)
+		if num.bits <= (1 << 53) {
+			return string(buf[:spell.put_u64(&buf[0], num.bits)]), true
 		}
+		f = f64(num.bits)
 	case .Float:
 		f = transmute(f64)num.bits
 	case .Wide:
 		f = spell.wide_double(raw)
 	}
-	if !have_canon {
-		ok: bool
-		canon, ok = spell.format_f64_jcs(f, buf[:])
-		if !ok {
-			jcs_fault(h, t.lo, .Bad_Number, .Jcs_Number)
-			return false
-		}
+	return spell.format_f64_jcs(f, buf[:])
+}
+
+// Verifies that JSON number token `t` matches ES6 `Number::toString` byte-for-byte.
+@(private = "file")
+jcs_check_number :: #force_no_inline proc "contextless" (h: ^Jcs_Hook, t: tape.Token) -> bool {
+	raw := h.src[t.lo:][:t.n]
+	num, nok := spell.number_strict(h.src, t.lo, t.lo + u64(t.n))
+	buf: [write.NUMBER_ROOM]u8
+	canon: string
+	ok: bool
+	if nok {
+		canon, ok = format_number_jcs(num, raw, &buf)
 	}
-	if canon != string(raw) {
+	if !ok || canon != string(raw) {
 		jcs_fault(h, t.lo, .Bad_Number, .Jcs_Number)
 		return false
 	}
@@ -294,8 +265,12 @@ jcs_check_key :: #force_no_inline proc "contextless" (h: ^Jcs_Hook, t: tape.Toke
 		cur_str = string(h.src[t.lo:][:t.n])
 	} else {
 		context = h.ctx
-		if resize(&h.key_buf, cur_off + int(t.n)) != nil {
+		if u64(t.n) > u64(max(int) - cur_off) {
 			h.err = runtime.Allocator_Error.Out_Of_Memory
+			return false
+		}
+		if err := resize(&h.key_buf, cur_off + int(t.n)); err != nil {
+			h.err = err
 			return false
 		}
 		node := tape.Node{lo = t.lo, n = t.n, kind = t.kind, role = t.role, spelling = t.spelling}

@@ -101,9 +101,14 @@ value_has_partial :: #force_inline proc "contextless" (v: Value) -> bool {
 	return b != nil && b.flags & BLOCK_HAS_PARTIAL != 0
 }
 
-@(private)
+// Whether a tape token can be returned directly as a `.Node` value without decoding or detaching.
 token_is_direct_node :: #force_inline proc "contextless" (t: tape.Node) -> bool {
-	return t.kind == .Number || t.kind >= .Array || (u8(t.kind) - u8(tape.Kind.Bytes) <= 2 && t.role != .Key && t.spelling & tape.SPELLING_DECODE == 0)
+	return t.kind <= .Number || t.kind >= .Array || (u8(t.kind) - u8(tape.Kind.Bytes) <= 2 && t.role != .Key && t.spelling & tape.SPELLING_DECODE == 0)
+}
+
+@(private)
+is_plain_key_token :: #force_inline proc "contextless" (kt: tape.Token) -> bool {
+	return kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0
 }
 
 @(private = "file")
@@ -197,7 +202,7 @@ detach_sole_node_text :: #force_inline proc(h: ^Heap, x: Value) -> Value {
 @(private = "file", cold)
 detach_sole_node_text_slow :: #force_no_inline proc(h: ^Heap, x: Value) -> Value #no_bounds_check {
 	d := (^Doc_Block)(x.p)
-	if d.rc != 1 || !d.owned || !doc_can_detach(d) {
+	if h.err.kind != .None || d.rc != 1 || !d.owned || !doc_can_detach(d) {
 		return x
 	}
 	t := d.doc.nodes[x.n]
@@ -218,16 +223,10 @@ detach_sole_node_text_slow :: #force_no_inline proc(h: ^Heap, x: Value) -> Value
 	return tv
 }
 
-// The value of node `at` of document block `d`. A scalar keeps its document origin when `detach_scalars` is false,
-// so every fact and source location of its node reads from it.
-@(private, require_results)
-node_value :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
-	if dv, ok := detach_scalar_node(h, d, at); ok {
-		return dv, .Ok
-	}
+@(private = "file", require_results)
+node_value_raw :: #force_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, keep_doc: bool) -> (res: Value, status: Status) #no_bounds_check {
 	t := d.doc.nodes[at]
 	if !intrinsics.expect(token_is_direct_node(t), true) {
-		keep_doc := !h.detach_scalars || !doc_can_detach(d)
 		#partial switch t.kind {
 		case .String, .Plain:
 			return decoded_text(h, d, at, t.role != .Key && keep_doc)
@@ -242,29 +241,20 @@ node_value :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value,
 	return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
 }
 
-// Like `node_value`, but always preserves document-origin provenance (used by overlay reads).
-@(private, cold, require_results)
-node_value_pinned :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
-	t := d.doc.nodes[at]
-	if !intrinsics.expect(token_is_direct_node(t), true) {
-		#partial switch t.kind {
-		case .String, .Plain:
-			return decoded_text(h, d, at, t.role != .Key)
-		case .Bytes:
-			if t.role == .Key {
-				return decoded_text(h, d, at, false)
-			}
-			return decoded_bytes(h, d, at, true)
-		}
+// The value of node `at` of document block `d`, retaining `d` when a node value is returned.
+// A scalar keeps its document origin when `detach_scalars` is false, so every fact and source location reads from it.
+@(require_results)
+node_at :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
+	if dv, ok := detach_scalar_node(h, d, at); ok {
+		return dv, .Ok
 	}
-	d.rc += 1
-	return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
+	return node_value_raw(h, d, at, !h.detach_scalars || !doc_can_detach(d))
 }
 
-// The value of node `at` inside the document of `d`, retaining `d` when a node value is returned.
-@(require_results)
-node_at :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (Value, Status) {
-	return node_value(h, d, at)
+// Like `node_at`, but always preserves document-origin provenance (used by overlay reads).
+@(private, cold, require_results)
+node_value_pinned :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
+	return node_value_raw(h, d, at, true)
 }
 
 // A copy of `s` owned by `h`, retaining document-node origin `(d, at)` for `--where` and `--path-out`
@@ -314,7 +304,7 @@ token_text_origin :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, origin_flag: u
 			return v, .Ok
 		}
 		release(h, v)
-		return copy_text_with_origin(h, d, origin_idx, s if len(s) > 0 else "", origin_flag)
+		return copy_text_with_origin(h, d, origin_idx, s, origin_flag)
 	}
 	v.n = u32(len(s))
 	return v, .Ok
@@ -377,7 +367,7 @@ element :: proc(h: ^Heap, v: Value, i: int) -> (res: Value, status: Status) #no_
 		note_presence(h, p)
 		return ABSENT, .Ok
 	}
-	return node_value(h, d, at)
+	return node_at(h, d, at)
 }
 
 // The value of member `key` of an object, `.Absent` when it has none.
@@ -407,7 +397,7 @@ member :: proc(h: ^Heap, v: Value, key: string) -> (res: Value, status: Status) 
 		d.rc += 1
 		return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
 	}
-	return node_value(h, d, at)
+	return node_at(h, d, at)
 }
 
 // Hot-path object-member lookup parameterized by `$retain_node`. When `$retain_node == false`,
@@ -456,7 +446,7 @@ member_fast :: #force_inline proc(
 			d.rc += 1
 			return {p = d, n = u32(at), kind = .Node, held = true}, true, .Ok
 		}
-		v, s := node_value(h, d, at)
+		v, s := node_at(h, d, at)
 		return v, s == .Ok, s
 	} else {
 		if token_is_direct_node(t) {
@@ -467,7 +457,7 @@ member_fast :: #force_inline proc(
 		case .False: return FALSE, false, .Ok
 		case .True:  return TRUE, false, .Ok
 		}
-		v, s := node_value(h, d, at)
+		v, s := node_at(h, d, at)
 		return v, s == .Ok, s
 	}
 }
@@ -478,9 +468,15 @@ groups_names :: #force_inline proc "contextless" (d: ^Doc_Block, at: u32) -> boo
 	return d.flags & BLOCK_GROUPS_NAMES != 0 && d.doc.nodes[at].kind == .Object
 }
 
-// Member `key` of the markup element at `at` of `d`.
-@(private = "file", cold)
-group_member :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, key: string) -> (res: Value, status: Status) {
+@(private)
+walk_group_member :: proc(
+	h: ^Heap,
+	d: ^Doc_Block,
+	at: tape.Node_Index,
+	key: string,
+	ctx: $C,
+	on_node: proc(h: ^Heap, ctx: C, node: tape.Node_Index, out: Value) -> (val: Value, done: bool, status: Status),
+) -> (res: Value, status: Status) {
 	c, p := tape.named(reader(d), at, key)
 	if p != .Found {
 		note_presence(h, p)
@@ -493,13 +489,25 @@ group_member :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Ind
 			note_presence(h, q)
 			return out, .Ok
 		}
-		x, s := node_value(h, d, node)
+		x, done, s := on_node(h, ctx, node, out)
 		if s != .Ok {
 			release(h, out)
 			return ABSENT, s
 		}
+		if done {
+			return x, .Ok
+		}
 		out = append_grouped(h, out, x) or_return
 	}
+}
+
+// Member `key` of the markup element at `at` of `d`.
+@(private = "file", cold)
+group_member :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, key: string) -> (res: Value, status: Status) {
+	return walk_group_member(h, d, at, key, d, proc(h: ^Heap, d: ^Doc_Block, node: tape.Node_Index, _: Value) -> (Value, bool, Status) {
+		x, s := node_at(h, d, node)
+		return x, false, s
+	})
 }
 
 // Whether an object has member `key`.
@@ -508,7 +516,7 @@ has_member :: proc(h: ^Heap, v: Value, key: string) -> bool {
 		return find_key((^Object_Block)(v.p), key) >= 0
 	}
 	if intrinsics.expect(v.kind == .Overlay, false) {
-		return overlay_has_member(h, v, key)
+		return overlay_has_member(v, key)
 	}
 	d := (^Doc_Block)(v.p)
 	_, p := tape.member(reader(d), tape.Node_Index(v.n), key)

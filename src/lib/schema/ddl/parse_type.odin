@@ -130,7 +130,7 @@ lookup_sql_type :: proc "contextless" (s: string) -> (Type_Spec, bool) {
 	}
 	r := SQL_TYPE_BUCKETS[c - 'A']
 	for i := int(r[0]); i < int(r[1]); i += 1 {
-		if ascii_eq_upper(s, SQL_TYPES[i].name) {
+		if ascii_eq_fold(s, SQL_TYPES[i].name) {
 			return SQL_TYPES[i], true
 		}
 	}
@@ -238,7 +238,7 @@ parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) 
 		if .Time_Zone in spec.flags {
 			t.zoned = skip_time_zone(p) || .Zoned in spec.flags
 		}
-	} else if ascii_eq_upper(first_raw, "INTERVAL") {
+	} else if ascii_eq_fold(first_raw, "INTERVAL") {
 		t = {kind = .Named, named = first_name}
 		if p_eat_any_kw(p, "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND") {
 			skip_balanced_parens(p)
@@ -248,12 +248,12 @@ parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) 
 		} else {
 			skip_balanced_parens(p)
 		}
-	} else if leading_unsigned && ascii_eq_upper(first_raw, "BIG") && p_eat_kw(p, "INT") {
+	} else if leading_unsigned && ascii_eq_fold(first_raw, "BIG") && p_eat_kw(p, "INT") {
 		t = {kind = .BigInt}
-	} else if ascii_eq_upper(first_raw, "VARYING") && p_eat_kw(p, "CHARACTER") {
+	} else if ascii_eq_fold(first_raw, "VARYING") && p_eat_kw(p, "CHARACTER") {
 		t = {kind = .Varchar}
 		parse_type_params(p, &t)
-	} else if ascii_eq_upper(first_raw, "NATIVE") && p_eat_kw(p, "CHARACTER") {
+	} else if ascii_eq_fold(first_raw, "NATIVE") && p_eat_kw(p, "CHARACTER") {
 		t = {kind = .Char}
 		parse_type_params(p, &t)
 	} else {

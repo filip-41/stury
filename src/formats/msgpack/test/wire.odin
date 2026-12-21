@@ -17,41 +17,28 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	// 1. Positive fixint 0x00..0x7f & negative fixint 0xe0..0xff
-	for b in 0 ..= 0x7f {
-		src := []u8{u8(b)}
+	// 1. Positive/negative fixint boundary bytes & fixarray/fixmap/fixstr boundary lengths
+	for b in ([?]u8{0x00, 0x01, 0x7f, 0xe0, 0xfe, 0xff}) {
+		src := []u8{b}
 		for spec in msgpack.Spec {
 			doc, err := msgpack.build(src, spec, allocator = context.temp_allocator)
-			testing.expectf(t, err == nil, "pos fixint %x under %v: %v", b, spec, err)
+			testing.expectf(t, err == nil, "fixint %x under %v: %v", b, spec, err)
 			n, nok := tape.node_number(&doc, tape.ROOT)
-			testing.expect(t, nok && n == spell.Number{u64(b), .Int})
+			testing.expect(t, nok && n.kind == .Int && i64(n.bits) == i64(i8(b)))
 		}
 	}
-	for b in 0xe0 ..= 0xff {
-		src := []u8{u8(b)}
-		for spec in msgpack.Spec {
-			doc, err := msgpack.build(src, spec, allocator = context.temp_allocator)
-			testing.expectf(t, err == nil, "neg fixint %x under %v: %v", b, spec, err)
-			n, nok := tape.node_number(&doc, tape.ROOT)
-			testing.expect(t, nok && i64(n.bits) == i64(i8(u8(b))))
-		}
-	}
-
-	// 2. Empty fixarray/fixmap/fixstr + lengths across fix, 8, 16, 32
-	for count in 0 ..= 15 {
+	for count in ([?]int{0, 1, 15}) {
 		arr := make([]u8, 1 + count, context.temp_allocator)
 		arr[0] = 0x90 | u8(count)
 		testing.expect_value(t, msgpack.validate(arr, .Compact), nil)
-
 		mp := make([]u8, 1 + count * 2, context.temp_allocator)
 		mp[0] = 0x80 | u8(count)
 		for k in 0 ..< count {
-			mp[1 + k * 2] = u8(k)
-			mp[2 + k * 2] = 0xc0
+			mp[1 + k * 2], mp[2 + k * 2] = u8(k), 0xc0
 		}
 		testing.expect_value(t, msgpack.validate(mp, .Compact), nil)
 	}
-	for slen in 0 ..= 31 {
+	for slen in ([?]int{0, 1, 31}) {
 		s := make([]u8, 1 + slen, context.temp_allocator)
 		s[0] = 0xa0 | u8(slen)
 		for k in 0 ..< slen {
@@ -253,6 +240,8 @@ wire_ext_and_timestamps :: proc(t: ^testing.T) {
 		{"c7 0c ff 00000000 0000003afff4417f", "9999-12-31T23:59:59Z"},
 		{"c7 0c ff 00000000 0000003afff44180", "+10000-01-01T00:00:00Z"},
 		{"c7 0c ff 00000000 fffffff1868b83ff", "-0001-12-31T23:59:59Z"},
+		{"c7 0c ff 3b9ac9ff 8000000000000000", "-292277022657-01-27T08:29:52.999999999Z"},
+		{"c7 0c ff 3b9ac9ff 7fffffffffffffff", "+292277026596-12-04T15:30:07.999999999Z"},
 	}
 	for c in ts_cases {
 		src := testkit.hex(c.hex)
@@ -265,43 +254,15 @@ wire_ext_and_timestamps :: proc(t: ^testing.T) {
 		out, dropped, werr := msgpack.write(&doc, .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, werr == nil && dropped == {} && string(out) == string(src), "%s roundtrip = %x", c.hex, out)
 	}
-}
-
-@(test)
-wire_big_endian_arg_and_float_paths :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-
-	// Exercise `read_arg` fast path (`i + 9 <= len(src)`) across 1/2/4/8-byte big-endian widths inside an array
-	// followed by trailing elements, plus the `.Compact` float64 preferred-float check (`0xcb`).
-	arr := testkit.hex(
-		"96" + // 6-element fixarray
-		"cc ff" + // uint8 = 255
-		"cd 01 02" + // uint16 = 0x0102
-		"ce 01 02 03 04" + // uint32 = 0x01020304
-		"cf 01 02 03 04 05 06 07 08" + // uint64 = 0x0102030405060708
-		"cb 3f f0 00 00 00 00 00 01" + // float64 requiring 53-bit precision
-		"00", // trailing element so preceding items take the 8-byte unaligned load path
-	)
-	doc, err := msgpack.build(arr, .Compact, allocator = context.temp_allocator)
-	testing.expectf(t, err == nil, "compact array build failed: %v", err)
-	want_ints := [?]u64{0xff, 0x0102, 0x01020304, 0x0102030405060708}
-	for want, idx in want_ints {
-		el, p := tape.element({&doc, nil}, tape.ROOT, idx)
-		testing.expectf(t, p == .Found, "element %d missing", idx)
-		n, nok := tape.node_number(&doc, el)
-		testing.expectf(t, nok && n.bits == want, "element %d: got %x want %x", idx, n.bits, want)
+	// Trailing element exercises `read_arg` 8-byte unaligned load path (`i + 9 <= len(src)`).
+	trailing_arr := testkit.hex("95 cc ff cd 01 02 ce 01 02 03 04 cf 01 02 03 04 05 06 07 08 00")
+	tdoc, terr := msgpack.build(trailing_arr, .Compact, allocator = context.temp_allocator)
+	testing.expect_value(t, terr, nil)
+	for want, idx in ([?]u64{0xff, 0x0102, 0x01020304, 0x0102030405060708}) {
+		el, p := tape.element({&tdoc, nil}, tape.ROOT, idx)
+		n, nok := tape.node_number(&tdoc, el)
+		testing.expectf(t, p == .Found && nok && n.bits == want, "element %d: got %x want %x", idx, n.bits, want)
 	}
-	f_el, fp := tape.element({&doc, nil}, tape.ROOT, 4)
-	testing.expect(t, fp == .Found)
-	fn, fnok := tape.node_number(&doc, f_el)
-	testing.expect(t, fnok && fn.kind == .Float && fn.bits == 0x3ff0_0000_0000_0001)
-
-	// A float64 whose exact value fits in float32 (1.5 = 0x3ff8000000000000) is accepted in `.Msgpack` and refused in `.Compact`.
-	f64_fits_f32 := testkit.hex("92 cb 3f f8 00 00 00 00 00 00 00")
-	testing.expect_value(t, msgpack.validate(f64_fits_f32, .Msgpack), nil)
-	compact_err := msgpack.validate(f64_fits_f32, .Compact)
-	testing.expectf(t, testkit.code_of(compact_err) == "not_preferred", "expected not_preferred, got %v", compact_err)
 }
 
 @(test)

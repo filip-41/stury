@@ -132,14 +132,8 @@ run_xpath_css_query :: proc(
 	}
 	sh.session.serial_worker = &w
 	defer if !fast_exit {
-		drop_query_writers(&w, alloc)
-		render_scratch_destroy(&ex.render_scratch)
+		cli_worker_extra_destroy(&w, &ex, free_ex = false)
 		delete(w.buf)
-		strings.builder_destroy(&ex.where_sb)
-		strings.builder_destroy(&ex.path_sb)
-		tape.destroy_node_path(&ex.path_scratch)
-		for hname in ex.pipe_tab_header { delete(hname, alloc) }
-		delete(ex.pipe_tab_header)
 		if w.err_msg != "" { delete(w.err_msg, alloc) }
 	}
 
@@ -215,23 +209,26 @@ run_xpath_css_query :: proc(
 			if !o.each { break }
 			continue
 		}
+		defer tape.destroy_document(&doc)
 
 		query.heap_init(&w.h, alloc, memory_limit = file_o.budget.memory, depth = int(file_o.budget.depth), seed = tape.random_seed())
-		doc_val, dst := query.document_value(&w.h, doc, owned = true)
+		doc_val, dst := query.document_value(&w.h, doc, owned = false)
 		if dst != .Ok {
-			tape.destroy_document(&doc)
 			query.heap_destroy(&w.h)
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			has_exec_err = true
 			break
 		}
-		d_block := (^query.Doc_Block)(doc_val.p)
+		d_block: ^query.Doc_Block
+		if doc_val.kind == .Node {
+			d_block = (^query.Doc_Block)(doc_val.p)
+		}
 
 		sh.o = &file_o
 		defer sh.o = o
 		sh.session.budget = file_o.budget
 		ex.file_name = disp
-		ex.rec_place = tape.node_place(&d_block.doc, &d_block.index, tape.ROOT) if needs_provenance(&file_o) else {}
+		ex.rec_place = tape.node_place(&d_block.doc, &d_block.index, tape.ROOT) if d_block != nil && needs_provenance(&file_o) else {}
 		ectx.meta = {file_path = disp}
 		ectx.emitted, ectx.failed, ectx.budget_exceeded = 0, false, false
 		w.nul_err = false
@@ -245,7 +242,7 @@ run_xpath_css_query :: proc(
 		eval_err_msg := ""
 		eval_err_owned := false
 		if o.xpath {
-			qerr, emsg := stury.xpath_eval_doc(xp_prog, &w.h, &d_block.doc, d_block, xc_emit_value, &ectx, {
+			qerr, emsg := stury.xpath_eval_doc(xp_prog, &w.h, &doc, d_block, xc_emit_value, &ectx, {
 				namespaces = file_o.xpath_ns[:],
 				budget     = file_o.budget,
 			})

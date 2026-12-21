@@ -33,7 +33,12 @@ read_small_file :: proc(path: string, buf: []u8) -> (string, bool) {
 			return "", false
 		}
 	}
-	return string(buf[:total]), true
+	extra: [1]u8
+	extra_n, extra_err := os.read(f, extra[:])
+	if extra_n == 0 && (extra_err == io.Error.EOF || extra_err == nil) {
+		return string(buf[:total]), true
+	}
+	return "", false
 }
 
 @(private = "file")
@@ -76,26 +81,34 @@ cgroup_v2_path :: proc(buf: []u8) -> (string, bool) {
 	return "", false
 }
 
-// Returns the number of CPU cores available to this process, clamped by any Linux cgroup v2 `cpu.max` quota
-// (always >= 1). Checks the process's own `/proc/self/cgroup` v2 path before `/sys/fs/cgroup/cpu.max`.
+// Returns the number of CPU cores available to this process, clamped by the minimum finite Linux cgroup v2 `cpu.max`
+// quota along the process's `/proc/self/cgroup` directory hierarchy up to `/sys/fs/cgroup` (always >= 1).
 effective_core_count :: proc() -> int {
 	host_cores := max(os.get_processor_core_count(), 1)
+	best := host_cores
 	cg_buf: [4096]u8
 	if v2_path, ok := cgroup_v2_path(cg_buf[:]); ok {
 		PREFIX :: "/sys/fs/cgroup"
 		SUFFIX :: "/cpu.max"
 		path_buf: [4096]u8
-		if len(PREFIX) + len(v2_path) + len(SUFFIX) <= len(path_buf) {
-			n := copy(path_buf[:], PREFIX)
-			n += copy(path_buf[n:], v2_path)
-			n += copy(path_buf[n:], SUFFIX)
-			if cores, cok := read_cpu_max_cores(string(path_buf[:n]), host_cores); cok {
-				return cores
+		for dir := v2_path; len(dir) > 0; {
+			if len(PREFIX) + len(dir) + len(SUFFIX) <= len(path_buf) {
+				n := copy(path_buf[:], PREFIX)
+				n += copy(path_buf[n:], dir)
+				n += copy(path_buf[n:], SUFFIX)
+				if cores, cok := read_cpu_max_cores(string(path_buf[:n]), host_cores); cok {
+					best = min(best, cores)
+				}
 			}
+			slash := strings.last_index_byte(dir, '/')
+			if slash <= 0 {
+				break
+			}
+			dir = dir[:slash]
 		}
 	}
 	if cores, ok := read_cpu_max_cores("/sys/fs/cgroup/cpu.max", host_cores); ok {
-		return cores
+		best = min(best, cores)
 	}
-	return host_cores
+	return max(best, 1)
 }

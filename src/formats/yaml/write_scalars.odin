@@ -36,12 +36,17 @@ DOUBLE_ESC := [128]u8 {
 }
 
 @(private)
-put_str :: #force_inline proc(out: ^write.Out, s: string) { write.put(out, transmute([]u8)s) }
+put_str :: #force_inline proc(out: ^write.Out, s: string) { write.put_str(out, s) }
 
 @(private)
-put_run :: #force_inline proc(out: ^write.Out, n: int, c: u8) #no_bounds_check {
+yaml_nonfinite_text :: #force_inline proc "contextless" (f: f64) -> string {
+	return ".nan" if f != f else ("-.inf" if f < 0 else ".inf")
+}
+
+@(private)
+put_spaces :: #force_inline proc(out: ^write.Out, n: int) #no_bounds_check {
 	if n <= 0 { return }
-	if c == ' ' && n + 7 <= write.ROOM_MAX {
+	if n + 7 <= write.ROOM_MAX {
 		if p := write.room(out, n + 7); p != nil {
 			SPACES :: u64(0x2020_2020_2020_2020)
 			for at := 0; at < n; at += 8 { intrinsics.unaligned_store((^u64)(p[at:]), SPACES) }
@@ -49,12 +54,12 @@ put_run :: #force_inline proc(out: ^write.Out, n: int, c: u8) #no_bounds_check {
 		}
 		return
 	}
-	put_run_slow(out, n, c)
+	put_spaces_slow(out, n)
 }
 
 @(private = "file", cold)
-put_run_slow :: #force_no_inline proc(out: ^write.Out, n: int, c: u8) {
-	buf: [128]u8 = c
+put_spaces_slow :: #force_no_inline proc(out: ^write.Out, n: int) {
+	buf: [128]u8 = ' '
 	left := n
 	for left > len(buf) { write.put(out, buf[:]); left -= len(buf) }
 	write.put(out, buf[:left])
@@ -71,9 +76,7 @@ put_hex_escape :: proc(out: ^write.Out, prefix: string, code: u32, digits: int) 
 
 @(private)
 printable :: #force_inline proc "contextless" (r: rune) -> bool {
-	if r < 0xa0 { return r >= 0x20 && r < 0x7f }
-	if r == 0x2028 || r == 0x2029 || r == 0xfeff { return false }
-	return r <= 0xd7ff || r >= 0xe000 && r <= 0xfffd || r >= 0x10000
+	return yaml_printable(r, true)
 }
 
 @(private)
@@ -114,6 +117,33 @@ plain_safe_bytes :: proc "contextless" (b: []u8, flow, is_key: bool, ascii := fa
 	return text_printable(b, ascii) && plain_fits(s, flow) && !reads_as_other_fast(s)
 }
 
+// Bitmask classes for `plain_body_scan`: 1 = `\t`; 2 = `:`; 4 = flow indicator; 8 = UTF-8 special lead; 16 = `#`.
+@(private, rodata)
+PLAIN_BODY_CLASS := [256]u8 {
+	'\t' = 1, '#' = 16,
+	':' = 2,
+	',' = 4, '[' = 4, ']' = 4, '{' = 4, '}' = 4,
+	0xc2 = 8, 0xe2 = 8, 0xef = 8,
+}
+
+@(private)
+plain_body_scan :: #force_inline proc "contextless" (s: string, flow, ban_tab, ban_hash, ban_special: bool) -> bool #no_bounds_check {
+	mask := u8(2) | (u8(1) if ban_tab else 0) | (u8(4) if flow else 0) | (u8(8) if ban_special else 0) | u8(16)
+	for b, i in transmute([]u8)s {
+		if c := PLAIN_BODY_CLASS[b] & mask; c != 0 {
+			switch c {
+			case 2:
+				if i + 1 == len(s) || s[i + 1] == ' ' || (flow && is_flow_indicator(s[i + 1])) { return false }
+			case 16:
+				if ban_hash || (i > 0 && s[i - 1] == ' ') { return false }
+			case:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 @(private)
 plain_fits :: proc "contextless" (s: string, flow: bool) -> bool #no_bounds_check {
 	if len(s) == 0 || s[0] == ' ' || s[len(s) - 1] == ' ' || s[len(s) - 1] == ':' { return false }
@@ -123,14 +153,7 @@ plain_fits :: proc "contextless" (s: string, flow: bool) -> bool #no_bounds_chec
 		if len(s) == 1 || s[1] == ' ' || flow && is_flow_indicator(s[1]) { return false }
 	}
 	if len(s) >= 3 && (s[:3] == "---" || s[:3] == "...") { return false }
-	for i in 0 ..< len(s) {
-		switch s[i] {
-		case ':':                   if i + 1 < len(s) && (s[i + 1] == ' ' || flow && is_flow_indicator(s[i + 1])) { return false }
-		case '#':                   if s[i - 1] == ' ' { return false }
-		case ',', '[', ']', '{', '}': if flow { return false }
-		}
-	}
-	return true
+	return plain_body_scan(s, flow, false, false, false)
 }
 
 @(private)
@@ -339,12 +362,13 @@ put_scalar :: proc(out: ^write.Out, s: string, shape: Shape, ascii: bool) {
 }
 
 @(private)
-put_block :: proc(out: ^write.Out, s: string, shape: Shape, ind: int) {
+put_block :: proc(out: ^write.Out, s: string, shape: Shape, ind: int, l: ^Layout = nil, node: tape.Node_Index = 0) {
 	body := s
 	for len(body) > 0 && body[len(body) - 1] == '\n' { body = body[:len(body) - 1] }
 	ends := len(s) - len(body)
 	write.put_byte(out, '>' if shape == .Folded else '|')
 	if ends == 0 { write.put_byte(out, '-') } else if ends > 1 { write.put_byte(out, '+') }
+	if l != nil { put_inline_comment(l, node) }
 	write.put_byte(out, '\n')
 	rest, spaced := body, true
 	for {
@@ -355,7 +379,7 @@ put_block :: proc(out: ^write.Out, s: string, shape: Shape, ind: int) {
 				if !spaced && line[0] != ' ' && line[0] != '\t' { write.put_byte(out, '\n') }
 				spaced = line[0] == ' ' || line[0] == '\t'
 			}
-			put_run(out, ind, ' ')
+			put_spaces(out, ind)
 			put_str(out, line)
 		}
 		write.put_byte(out, '\n')

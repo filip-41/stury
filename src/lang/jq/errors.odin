@@ -27,10 +27,10 @@ error_value :: proc(m: ^Machine) -> (res: query.Value, status: query.Status) {
 error_message :: proc(h: ^query.Heap, e: ^query.Error, allocator := context.allocator) -> string {
 	out := make([dynamic]u8, allocator)
 	if e.kind == .Raised && e.detail == "" && !query.is_text(e.a) {
+		append(&out, "(not a string): ")
 		if query.write_json(h, &out, e.a, {double = jq_double, too_deep = TOO_DEEP}) != .Ok {
 			query.clear_error(h)
 		}
-		append(&out, " (not a string)")
 		return string(out[:])
 	}
 	write_error(h, &out, e)
@@ -61,9 +61,6 @@ write_error :: proc(h: ^query.Heap, out: ^[dynamic]u8, e: ^query.Error) {
 			append(out, e.detail)
 		} else if query.is_text(e.a) {
 			append(out, query.text_of(e.a))
-		} else {
-			write_brief(h, out, e.a)
-			append(out, " (not a string)")
 		}
 	case .Zero_Divisor:
 		pair(h, out, e, " cannot be divided (remainder) because the divisor is zero" if e.op == .Remainder else " cannot be divided because the divisor is zero")
@@ -136,6 +133,15 @@ write_error :: proc(h: ^query.Heap, out: ^[dynamic]u8, e: ^query.Error) {
 		}
 	case .Range, .Parse, .Pattern:
 		if e.op == .Aggregate {
+			if e.detail == "windows" || e.detail == "moving_avg" {
+				append(out, e.detail)
+				append(out, " width must be a positive integer")
+				return
+			}
+			if e.detail != "" && e.detail != "quantile" {
+				append(out, e.detail)
+				return
+			}
 			append(out, "quantile ")
 			write_brief(h, out, e.a)
 			append(out, " must be a number from 0 to 1")
@@ -164,7 +170,7 @@ write_error :: proc(h: ^query.Heap, out: ^[dynamic]u8, e: ^query.Error) {
 			append(out, "Object merge too deep")
 		case .Equal:
 			append(out, "Equality check too deep")
-		case .Compare, .Sort, .Group:
+		case .Compare, .Sort:
 			append(out, "Comparison too deep")
 		case .Contains:
 			append(out, "Containment check too deep")

@@ -261,16 +261,8 @@ dp_parse_cp_group :: proc(p: ^Dtd_Parser, off: u64, depth: int) -> (grp: Compile
 
 @(private = "file")
 dtd_attr_kind_of :: proc "contextless" (name: string) -> (Dtd_Attr_Kind, bool) {
-	switch name {
-	case "CDATA":    return .Cdata, true
-	case "ID":       return .Id, true
-	case "IDREF":    return .Idref, true
-	case "IDREFS":   return .Idrefs, true
-	case "ENTITY":   return .Entity, true
-	case "ENTITIES": return .Entities, true
-	case "NMTOKEN":  return .Nmtoken, true
-	case "NMTOKENS": return .Nmtokens, true
-	case "NOTATION": return .Notation, true
+	for info, kind in DTD_ATTR_INFO {
+		if info.name != "" && info.name == name { return kind, true }
 	}
 	return .Cdata, false
 }
@@ -360,9 +352,9 @@ dp_parse_attlist_decl :: proc(p: ^Dtd_Parser, off: u64) {
 				if p.schema.all_attrs[cur].name == attr.name { dup = true; break }
 			}
 			if !dup && count >= 8 {
-				s := make(map[string]struct{}, 16, p.a)
+				s: map[string]struct{}
 				for cur := span[0]; cur >= 0; cur = p.schema.all_attrs[cur].next {
-					if _, merr := map_insert(&s, p.schema.all_attrs[cur].name, struct{}{}); merr != nil { p.oom = true; return }
+					if !dp_set_insert(p, &s, p.schema.all_attrs[cur].name) { return }
 				}
 				if p.big_attr_sets == nil { p.big_attr_sets = make(map[string]map[string]struct{}, 4, p.a) }
 				if _, merr := map_insert(&p.big_attr_sets, elem_name, s); merr != nil { p.oom = true; return }
@@ -370,15 +362,20 @@ dp_parse_attlist_decl :: proc(p: ^Dtd_Parser, off: u64) {
 			}
 		}
 		if !dup {
-			if set_ptr != nil {
-				if _, merr := map_insert(set_ptr, attr.name, struct{}{}); merr != nil { p.oom = true; return }
-			}
+			if set_ptr != nil && !dp_set_insert(p, set_ptr, attr.name) { return }
 			new_idx := i32(len(p.schema.all_attrs))
 			if _, err := append(&p.schema.all_attrs, attr); err != nil { p.oom = true; return }
 			if has_span { p.schema.all_attrs[span[1]].next = new_idx; span[1] = new_idx } else { span, has_span = {new_idx, new_idx}, true }
 			span_dirty = true
 		}
 	}
+}
+
+@(private = "file")
+dp_record_general_entity :: proc(p: ^Dtd_Parser, name: string, ent: Dtd_Entity) {
+	if name in p.general_entities { return }
+	if p.general_entities == nil { p.general_entities = make(map[string]Dtd_Entity, 8, p.a) }
+	if _, merr := map_insert(&p.general_entities, name, ent); merr != nil { p.oom = true }
 }
 
 @(private = "file")
@@ -403,9 +400,8 @@ dp_parse_entity_decl :: proc(p: ^Dtd_Parser, off: u64) {
 			if name not_in p.param_entities {
 				if _, merr := map_insert(&p.param_entities, name, transmute([]u8)val); merr != nil { p.oom = true }
 			}
-		} else if name not_in p.general_entities {
-			if p.general_entities == nil { p.general_entities = make(map[string]Dtd_Entity, 8, p.a) }
-			if _, merr := map_insert(&p.general_entities, name, Dtd_Entity{val = transmute([]u8)val}); merr != nil { p.oom = true }
+		} else {
+			dp_record_general_entity(p, name, {val = transmute([]u8)val})
 		}
 		return
 	}
@@ -436,10 +432,7 @@ dp_parse_entity_decl :: proc(p: ^Dtd_Parser, off: u64) {
 		dp_skip_ws(p)
 	}
 	if !dp_expect_byte(p, '>', "expected '>' to close <!ENTITY>") { return }
-	if name not_in p.general_entities {
-		if p.general_entities == nil { p.general_entities = make(map[string]Dtd_Entity, 8, p.a) }
-		if _, merr := map_insert(&p.general_entities, name, Dtd_Entity{external = true, unparsed = unparsed}); merr != nil { p.oom = true }
-	}
+	dp_record_general_entity(p, name, {external = true, unparsed = unparsed})
 }
 
 @(private = "file")

@@ -27,7 +27,6 @@ MAX_NUMBER_DIGITS :: 4096
 FOLDED_DIGITS :: 19
 @(private = "file")
 OVERFLOW_ORDER :: 310
-@(private = "file")
 UNDERFLOW_ORDER :: -324
 @(private = "file")
 SCALE_CLAMP :: 1000

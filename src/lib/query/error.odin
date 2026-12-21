@@ -33,7 +33,6 @@ Op :: enum u8 {
 	Index, // a member or element of `a` by `b`
 	Slice,
 	Iterate,
-	Length,
 	Keys,
 	Contains,
 	To_Text,
@@ -42,8 +41,6 @@ Op :: enum u8 {
 	Delete_Paths,
 	Get_Path,
 	Sort,
-	Group,
-	Range,
 	Match,
 	Format,
 	Time,
@@ -70,7 +67,7 @@ Error :: struct {
 	kind:   Error_Kind,
 	op:     Op,
 	budget: tape.Budget_Kind,
-	sub:    u8, // frontend-specific fault sub-code (e.g. jq `Time_Fault` when `op == .Time`)
+	sub:    u8, // frontend-specific fault sub-code (e.g. jq `Time_Fault` when `op == .Time`, `Codec_Fault` when `op == .Format`)
 	a, b:   Value, // held
 	detail: string, // borrowed, rodata or the run's
 }
@@ -98,4 +95,54 @@ error_summary :: proc "contextless" (e: ^Error, fallback := "query failed") -> s
 	case .Raised, .None:
 	}
 	return fallback
+}
+
+// Sets `Heap.err` and returns `.Error`. The operands are retained, as the error outlives them.
+fail :: proc(h: ^Heap, kind: Error_Kind, op: Op, a := ABSENT, b := ABSENT, detail := "") -> Status {
+	clear_error(h)
+	h.err = {kind = kind, op = op, a = retain(a), b = retain(b), detail = detail}
+	return .Error
+}
+
+@(cold)
+fail_memory :: proc(h: ^Heap) -> Status {
+	return fail(h, .Memory, .None)
+}
+
+// Raises a user-visible string error on `Heap.err` (concatenating `parts`), returning `.Error`.
+@(cold)
+raise_text :: proc(h: ^Heap, parts: ..string) -> Status {
+	total := 0
+	for p in parts {
+		total += len(p)
+	}
+	tv, buf, st := make_text(h, total)
+	if st != .Ok {
+		return st
+	}
+	off := 0
+	for p in parts {
+		copy(buf[off:off + len(p)], p)
+		off += len(p)
+	}
+	defer release(h, tv)
+	return fail(h, .Raised, .None, tv)
+}
+
+// Gives up the error `Heap.err` holds, and leaves none.
+clear_error :: proc(h: ^Heap) {
+	destroy_error(h, &h.err)
+}
+
+// The error `Heap.err` holds, which the caller now owns, leaving none.
+take_error :: proc(h: ^Heap) -> Error {
+	e := h.err
+	h.err = {}
+	return e
+}
+
+destroy_error :: proc(h: ^Heap, e: ^Error) {
+	release(h, e.a)
+	release(h, e.b)
+	e^ = {}
 }

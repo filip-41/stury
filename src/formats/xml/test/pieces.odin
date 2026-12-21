@@ -135,4 +135,11 @@ pieces_agree_on_the_conformance_cases :: proc(t: ^testing.T) {
 			return
 		}
 	}
+	// G084-F01: >=64-byte window starting at keep == prev_at must not read base[i - 1] before p.from.
+	gsrc := strings.concatenate({"<!--", strings.repeat("a", 40, context.temp_allocator), "--><r>", strings.repeat("<b>1</b>", 16, context.temp_allocator), "</r>"}, context.temp_allocator)
+	gp := tape.Pieces{allocator = context.allocator}; defer tape.destroy(&gp)
+	w1 := make([]u8, 40); copy(w1, gsrc[:40]); defer delete(w1)
+	gp.from, gp.last = 0, false; _ = xml.validate(w1, .Xml, {pieces = &gp})
+	w2 := make([]u8, len(gsrc) - int(gp.keep)); copy(w2, gsrc[gp.keep:]); defer delete(w2)
+	gp.from, gp.last = gp.keep, true; testing.expect_value(t, xml.validate(w2, .Xml, {pieces = &gp}), nil)
 }

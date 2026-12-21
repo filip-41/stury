@@ -7,10 +7,11 @@ import "stury:lib/ops/typed"
 import ops_write "stury:lib/ops/write"
 import schema_check "stury:lib/schema/check"
 
-// Format-surface helpers: `error_message`, `check`, `plan_make`, and `unmarshal`/`marshal`/`marshal_to`.
+// Format-surface helpers: `error_message`, `check`, `plan_make`/`plan_destroy`, and `unmarshal`/`marshal`/`marshal_to`.
 
 Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
+plan_destroy :: typed.plan_destroy
 
 error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
 	return tape.error_message(buf, err, src, as(.Parquet))
@@ -48,7 +49,7 @@ unmarshal :: proc(
 	opts := Options{},
 	allocator := context.allocator,
 ) -> tape.Error {
-	return typed.read_via_build(src, target, T, spec, &FORMATS, tape.FORMAT_ID_PARQUET, TAG, read, opts, allocator, build, number_value)
+	return typed.read_via_build(src, target, T, spec, &FORMATS, tape.FORMAT_ID_PARQUET, TAG, read, opts, allocator, build, tape.binary_number_value)
 }
 
 @(private = "file")

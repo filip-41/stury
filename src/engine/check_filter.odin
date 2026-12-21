@@ -117,7 +117,7 @@ Filter_Checker :: struct {
 	truncated:    bool,
 	out_alloc:    runtime.Allocator,
 	scratch:      runtime.Allocator,
-	regex_cache:  Regex_Cache,
+	regex_cache:  query.Regex_Cache,
 	errors:       [dynamic]Filter_Error,
 	err:          runtime.Allocator_Error,
 }
@@ -151,10 +151,9 @@ check_filter_paths :: proc(
 		scratch      = scratch,
 		errors       = make([dynamic]Filter_Error, 0, 4, allocator) or_return,
 	}
-	regex_cache_init(&fc.regex_cache, allocator)
 	ok := false
 	defer {
-		regex_cache_destroy(&fc.regex_cache)
+		query.regex_cache_destroy(&fc.regex_cache)
 		if !ok {
 			tmp := Filter_Check_Result{errors = fc.errors[:], allocator = allocator}
 			filter_check_result_destroy(&tmp)
@@ -312,7 +311,7 @@ step_name :: proc(fc: ^Filter_Checker, st: Filter_State, key: string, prefix: []
 		has_object = true
 
 		clear(&child_ids)
-		rejected := resolve_branch_member(d, br, key, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true)
+		rejected := resolve_branch_member(d, br, key, &fc.regex_cache, fc.out_alloc, &child_ids, fail_open = true, strict_dependents = true)
 		if rejected && fc.opts.lang == .Sql {
 			// Unquoted SQL identifiers match schema property names case-insensitively.
 			ci_key := ""
@@ -330,7 +329,7 @@ step_name :: proc(fc: ^Filter_Checker, st: Filter_State, key: string, prefix: []
 			}
 			if ci_key != "" {
 				clear(&child_ids)
-				rejected = resolve_branch_member(d, br, ci_key, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true)
+				rejected = resolve_branch_member(d, br, ci_key, &fc.regex_cache, fc.out_alloc, &child_ids, fail_open = true, strict_dependents = true)
 			}
 		}
 		if rejected {
@@ -445,9 +444,7 @@ step_slice :: proc(fc: ^Filter_Checker, st: Filter_State, sl: tape.Slice, prefix
 	}
 
 	all_kinds: rules.Kinds
-	matched, any_open, any_in_bounds := false, false, false
-	max_tuple_len := -1
-	check_lo_oob := sl.lo >= 0
+	matched, any_open := false, false
 	next_branches := make([dynamic]Filter_Branch, 0, 8, fc.scratch)
 	for br in st.branches {
 		if fc.steps_used >= fc.max_steps { fc.truncated = true; return {kind = .Any}, true }
@@ -457,13 +454,6 @@ step_slice :: proc(fc: ^Filter_Checker, st: Filter_State, sl: tape.Slice, prefix
 		all_kinds |= bk
 		if bk & allowed == {} { continue }
 		matched = true
-		if check_lo_oob && .Array in bk && !(allow_string && .String in bk) {
-			if max_len, bounded := filter_branch_max_len(fc.desc, br); bounded && int(sl.lo) >= max_len {
-				max_tuple_len = max(max_tuple_len, max_len)
-				continue
-			}
-		}
-		any_in_bounds = true
 		if fc.opts.lang == .Jsonpath && .Array in bk {
 			elem_open, _ := filter_collect_branch_array_elements(fc, br, &next_branches)
 			any_open ||= elem_open
@@ -473,10 +463,6 @@ step_slice :: proc(fc: ^Filter_Checker, st: Filter_State, sl: tape.Slice, prefix
 	}
 	if !matched {
 		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, sl), expected, filter_format_kinds(fc, all_kinds))
-		return {}, false
-	}
-	if !any_in_bounds {
-		filter_emit_oob(fc, prefix, int(sl.lo), max(max_tuple_len, 0))
 		return {}, false
 	}
 	if st.csv_row && fc.opts.lang == .Jsonpath { return {kind = .Kinds, kinds = {.String}}, true }

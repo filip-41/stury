@@ -164,7 +164,7 @@ read_obj_int :: proc(h: ^query.Heap, obj: query.Value, key: string) -> (int, boo
 @(private = "file")
 fill_loc_from_origin :: proc(ctx: ^Eval_Ctx, f: ^Check_Finding, target: query.Value, keep: ^Check_Loc_Keep = nil) -> bool {
 	h := ctx.h
-	place, ok := query.value_place(h, target)
+	place, ok := query.value_place(target)
 	if !ok {
 		return false
 	}
@@ -372,6 +372,41 @@ Check_For_Ctx :: struct {
 }
 
 @(private)
+for_row_preamble :: proc(
+	ctx: ^Eval_Ctx,
+	pattern: ^Pattern,
+	elem: query.Value,
+	clauses: []Clause,
+	tolerate_type_err: bool,
+	mismatch_msg: string,
+) -> (skip: bool, status: query.Status) {
+	ok, mst := match_pattern(ctx, pattern, elem, 0, true)
+	if mst != .Ok { return false, mst }
+	if !ok {
+		if tolerate_type_err { return true, .Ok }
+		return false, ctx_raise(ctx, mismatch_msg)
+	}
+	for &cl in clauses {
+		if st := ctx_step(ctx); st != .Ok { return false, st }
+		#partial switch cl.kind {
+		case .Let:
+			if lst := eval_let_clause(ctx, &cl); lst != .Ok { return false, lst }
+		case .Where:
+			cond, cst := eval_condition_value(ctx, cl.expr)
+			if cst != .Ok {
+				if tolerate_type_err && !is_fatal_query_err(ctx.h) {
+					query.clear_error(ctx.h)
+					return true, .Ok
+				}
+				return false, cst
+			}
+			if !cond { return true, .Ok }
+		}
+	}
+	return false, .Ok
+}
+
+@(private)
 check_for_elem_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status) {
 	cc := (^Check_For_Ctx)(raw)
 	run := cc.run
@@ -381,30 +416,8 @@ check_for_elem_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status
 		return false, query.fail(ctx.h, .Depth, .None)
 	}
 	if st := ctx_step(ctx); st != .Ok { return false, st }
-	ok, mst := match_pattern(ctx, item.pattern, elem, 0, true)
-	if mst != .Ok { return false, mst }
-	if !ok {
-		if ctx.check_had_type_err { return true, .Ok }
-		return false, ctx_raise(ctx, "check pattern did not match row value")
-	}
-	for &cl in item.clauses {
-		if st := ctx_step(ctx); st != .Ok { return false, st }
-		#partial switch cl.kind {
-		case .Let:
-			if lst := eval_let_clause(ctx, &cl); lst != .Ok { return false, lst }
-		case .Where:
-			cond, cst := eval_condition_value(ctx, cl.expr)
-			if cst != .Ok {
-				if ctx.check_had_type_err && !is_fatal_query_err(ctx.h) {
-					query.clear_error(ctx.h)
-					return true, .Ok
-				}
-				return false, cst
-			}
-			if !cond { return true, .Ok }
-		case:
-		}
-	}
+	skip, pst := for_row_preamble(ctx, item.pattern, elem, item.clauses, ctx.check_had_type_err, "check pattern did not match row value")
+	if pst != .Ok || skip { return skip, pst }
 	old_default := ctx.check_default_target
 	new_default := query.retain(elem)
 	ctx.check_default_target = new_default

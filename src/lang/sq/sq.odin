@@ -27,13 +27,25 @@ make_error :: proc(allocator: runtime.Allocator, src: string, kind: Compile_Erro
 	return {kind = kind, offset = offset, line = line, col = col, message = cloned, message_owned = true}
 }
 
+@(rodata)
+@(private = "file")
+OOM_ERROR := [1]Compile_Error{{kind = .Memory, message = "out of memory", message_owned = false}}
+
+@(private = "file")
+oom_error_slice :: proc(allocator: runtime.Allocator, src: string) -> []Compile_Error {
+	out := make([]Compile_Error, 1, allocator)
+	if out == nil { return OOM_ERROR[:] }
+	out[0] = make_error(allocator, src, .Memory, 0, "out of memory")
+	return out
+}
+
 @(private)
 build_errors :: proc(allocator: runtime.Allocator, src: string, raw: []Raw_Error) -> []Compile_Error {
 	n := len(raw)
 	if n == 0 { return nil }
 	out := make([]Compile_Error, n, allocator)
 	if out == nil {
-		return nil
+		return oom_error_slice(allocator, src)
 	}
 	for r, i in raw {
 		out[i] = make_error(allocator, src, r.kind, r.offset, r.message)
@@ -42,8 +54,8 @@ build_errors :: proc(allocator: runtime.Allocator, src: string, raw: []Raw_Error
 }
 
 // Compiles sq source into an immutable Program. Static lexical, scope, category, pattern,
-// and shape errors are returned as a caller-owned slice freed with destroy_errors.
-// On any error the returned Program is nil.
+// and shape errors are returned as a caller-owned slice freed with destroy_errors (using
+// the same allocator passed here). On any error the returned Program is nil and errs is non-empty.
 @(require_results)
 compile :: proc(src: string, opts := Compile_Options{}, allocator := context.allocator) -> (prog: ^Program, errs: []Compile_Error) {
 	max_depth := opts.max_depth
@@ -51,11 +63,7 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 
 	p_obj, aerr := new(Program, allocator)
 	if aerr != nil || p_obj == nil {
-		e := make_error(allocator, src, .Memory, 0, "out of memory")
-		out := make([]Compile_Error, 1, allocator)
-		if out == nil { return nil, nil }
-		out[0] = e
-		return nil, out
+		return nil, oom_error_slice(allocator, src)
 	}
 	prog = p_obj
 	prog.backing = allocator
@@ -63,9 +71,12 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	prog.arena_ready = true
 	prog.allocator = mem.dynamic_arena_allocator(&prog.arena)
 	if len(src) > 0 {
-		if sc, serr := strings.clone(src, prog.allocator); serr == nil {
-			prog.source = sc
+		sc, serr := strings.clone(src, prog.allocator)
+		if serr != nil {
+			destroy_program(prog)
+			return nil, oom_error_slice(allocator, src)
 		}
+		prog.source = sc
 	}
 
 	parser: Parser
@@ -130,14 +141,13 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	prog.warnings = checker.warnings[:]
 	prog.slot_count = checker.next_slot
 	prog.max_depth = max_depth
+	prog.args_whole_used = checker.args_uses > checker.args_static_uses
+	prog.sources_whole_used = checker.sources_uses > checker.sources_static_uses
 
 	if len(checker.errors) > 0 || checker.had_error {
 		out := build_errors(allocator, src, checker.errors[:])
-		if out == nil {
-			if fallback := make([]Compile_Error, 1, allocator); fallback != nil {
-				fallback[0] = make_error(allocator, src, .Memory, 0, "out of memory")
-				out = fallback
-			}
+		if len(out) == 0 {
+			out = oom_error_slice(allocator, src)
 		}
 		destroy_program(prog)
 		return nil, out
@@ -163,8 +173,10 @@ destroy_program :: proc(prog: ^Program) {
 	free(prog, backing)
 }
 
-// Frees an error slice returned by compile.
+// Frees an error slice returned by compile. Must receive the same allocator passed to
+// compile (matching destroy_program's backing allocator). Safe on nil and static OOM slices.
 destroy_errors :: proc(errs: []Compile_Error, allocator := context.allocator) {
+	if len(errs) == 0 || raw_data(errs) == raw_data(OOM_ERROR[:]) { return }
 	for e in errs {
 		if e.message_owned && len(e.message) > 0 {
 			delete(e.message, allocator)

@@ -2,6 +2,12 @@ package html
 
 // HTML5 tokenizer comment, DOCTYPE, CDATA, processing instruction, and character reference states.
 
+@(private = "file", enable_target_feature = STATE_FEATURES)
+emit_and_content :: #force_inline proc "contextless" (q, end: [^]u8, t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action) -> u64 {
+	if emit(t, on, q) { return halt(t, q) }
+	return #must_tail st_content(q, end, t, on)
+}
+
 @(private, enable_target_feature = STATE_FEATURES)
 st_bogus_comment :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action) -> u64 {
 	q := p
@@ -14,8 +20,7 @@ st_bogus_comment :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Toke
 		switch q[0] {
 		case '>':
 			t.tok.data = span_of(t, t.lo, at(t, q), .Raw, t.flags)
-			if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-			return #must_tail st_content(q[1:], end, t, on)
+			return emit_and_content(q[1:], end, t, on)
 		case 0:
 			t.flags += {.Nul}
 			if report(t, on, q, .Unexpected_Null_Character) { return halt(t, q) }
@@ -76,16 +81,16 @@ st_comment :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer(
 	if q < end {
 		if q[0] == '>' {
 			t.tok.data = span_of(t, t.lo, t.lo, .Raw, {})
-			if report(t, on, q, .Abrupt_Closing_Of_Empty_Comment) || emit(t, on, q[1:]) { return halt(t, q[1:]) }
-			return #must_tail st_content(q[1:], end, t, on)
+			if report(t, on, q, .Abrupt_Closing_Of_Empty_Comment) { return halt(t, q[1:]) }
+			return emit_and_content(q[1:], end, t, on)
 		}
 		if q[0] == '-' {
 			q = q[1:]
 			if q >= end { t.mark = t.lo; return eof_in_comment(t, on, end) }
 			if q[0] == '>' {
 				t.tok.data = span_of(t, t.lo, t.lo, .Raw, {})
-				if report(t, on, q, .Abrupt_Closing_Of_Empty_Comment) || emit(t, on, q[1:]) { return halt(t, q[1:]) }
-				return #must_tail st_content(q[1:], end, t, on)
+				if report(t, on, q, .Abrupt_Closing_Of_Empty_Comment) { return halt(t, q[1:]) }
+				return emit_and_content(q[1:], end, t, on)
 			}
 			if q[0] == '-' { t.mark = t.lo; q = q[1:]; in_end = true }
 		}
@@ -96,16 +101,15 @@ st_comment :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer(
 			if q >= end { return eof_in_comment(t, on, end) }
 			if q[0] == '>' {
 				t.tok.data = span_of(t, t.lo, t.mark, .Raw, t.flags)
-				if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-				return #must_tail st_content(q[1:], end, t, on)
+				return emit_and_content(q[1:], end, t, on)
 			}
 			if q[0] == '!' {
 				q = q[1:]
 				if q >= end { return eof_in_comment(t, on, end) }
 				if q[0] == '>' {
 					t.tok.data = span_of(t, t.lo, t.mark, .Raw, t.flags)
-					if report(t, on, q, .Incorrectly_Closed_Comment) || emit(t, on, q[1:]) { return halt(t, q[1:]) }
-					return #must_tail st_content(q[1:], end, t, on)
+					if report(t, on, q, .Incorrectly_Closed_Comment) { return halt(t, q[1:]) }
+					return emit_and_content(q[1:], end, t, on)
 				}
 				if q[0] == '-' {
 					t.mark = at(t, q)
@@ -166,8 +170,8 @@ st_doctype :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer(
 	if q >= end { return eof_in_doctype(t, on, end) }
 	if q[0] == '>' {
 		t.tok.flags += {.Force_Quirks}
-		if report(t, on, q, .Missing_Doctype_Name) || emit(t, on, q[1:]) { return halt(t, q[1:]) }
-		return #must_tail st_content(q[1:], end, t, on)
+		if report(t, on, q, .Missing_Doctype_Name) { return halt(t, q[1:]) }
+		return emit_and_content(q[1:], end, t, on)
 	}
 	t.lo, t.flags = at(t, q), {}
 	for {
@@ -181,8 +185,7 @@ st_doctype :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer(
 			break
 		case c == '>':
 			t.tok.name = span_of(t, t.lo, at(t, q), .Name, t.flags)
-			if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-			return #must_tail st_content(q[1:], end, t, on)
+			return emit_and_content(q[1:], end, t, on)
 		case c == 0:
 			t.flags += {.Nul}
 			if report(t, on, q, .Unexpected_Null_Character) { return halt(t, q) }
@@ -202,8 +205,7 @@ st_doctype :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer(
 	}
 	if q >= end { return eof_in_doctype(t, on, end) }
 	if q[0] == '>' {
-		if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-		return #must_tail st_content(q[1:], end, t, on)
+		return emit_and_content(q[1:], end, t, on)
 	}
 	bogus := false
 	left := int(at(t, end) - at(t, q))
@@ -251,17 +253,13 @@ st_doctype :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer(
 			if q[0] == '>' {
 				t.tok.flags += {.Force_Quirks}
 				if report(t, on, q, .Abrupt_Doctype_System_Identifier if t.system else .Abrupt_Doctype_Public_Identifier) { return halt(t, q) }
-				if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-				return #must_tail st_content(q[1:], end, t, on)
+				return emit_and_content(q[1:], end, t, on)
 			}
 			q = q[1:]
 			if t.system {
 				q = skip_ws(q, end)
 				if q >= end { return eof_in_doctype(t, on, end) }
-				if q[0] == '>' {
-					if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-					return #must_tail st_content(q[1:], end, t, on)
-				}
+				if q[0] == '>' { return emit_and_content(q[1:], end, t, on) }
 				if judge_first(t, on, q, end) || report(t, on, q, .Unexpected_Character_After_Doctype_System_Identifier) { return halt(t, q) }
 				bogus = true; break
 			}
@@ -269,13 +267,9 @@ st_doctype :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer(
 			if CLASS[q[0]] & C_WS != 0 {
 				q = skip_ws(q[1:], end)
 				if q >= end { return eof_in_doctype(t, on, end) }
-				if q[0] == '>' {
-					if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-					return #must_tail st_content(q[1:], end, t, on)
-				}
+				if q[0] == '>' { return emit_and_content(q[1:], end, t, on) }
 			} else if q[0] == '>' {
-				if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-				return #must_tail st_content(q[1:], end, t, on)
+				return emit_and_content(q[1:], end, t, on)
 			} else if q[0] == '"' || q[0] == '\'' {
 				if report(t, on, q, .Missing_Whitespace_Between_Doctype_Public_And_System_Identifiers) { return halt(t, q) }
 			}
@@ -290,8 +284,7 @@ st_doctype :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer(
 			for q < end && q[0] != '>' && q[0] != 0 && CLASS[q[0]] & C_JUDGE == 0 { q = q[1:] }
 			if q >= end { return emit_at_end(t, on, end) }
 			if q[0] == '>' {
-				if emit(t, on, q[1:]) { return halt(t, q[1:]) }
-				return #must_tail st_content(q[1:], end, t, on)
+				return emit_and_content(q[1:], end, t, on)
 			}
 			if q[0] == 0 {
 				if report(t, on, q, .Unexpected_Null_Character) { return halt(t, q) }
@@ -359,7 +352,7 @@ st_cdata :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H
 
 @(private, enable_target_feature = STATE_FEATURES)
 st_pi :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action) -> u64 {
-	if p >= end { return eof_in_pi(t, on, end) }
+	if p >= end { return eof_error(t, on, end, .Eof_In_Processing_Instruction) }
 	if CLASS[p[0]] & C_ALPHA == 0 && p[0] != '_' {
 		if judge_first(t, on, p, end) || report(t, on, p, .Invalid_First_Character_Of_Processing_Instruction_Target) { return halt(t, p) }
 		open_comment(t, t.tok.lo, t.base[t.mark:])
@@ -368,7 +361,7 @@ st_pi :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, $
 	t.lo = at(t, p)
 	q := p
 	for q < end && (CLASS[q[0]] & C_ALNUM != 0 || q[0] == '-' || q[0] == '_') { q = q[1:] }
-	if q >= end { return eof_in_pi(t, on, end) }
+	if q >= end { return eof_error(t, on, end, .Eof_In_Processing_Instruction) }
 	c := q[0]
 	if CLASS[c] & C_WS == 0 && c != '?' && c != '>' {
 		if judge_first(t, on, q, end) || report(t, on, q, .Invalid_Processing_Instruction_Target) { return halt(t, q) }
@@ -387,12 +380,12 @@ st_pi :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, $
 	t.lo, t.flags = at(t, q), {}
 	for {
 		q = stop_at(q, end, STOP_PI, t.tier)
-		if q >= end { return eof_in_pi(t, on, end) }
+		if q >= end { return eof_error(t, on, end, .Eof_In_Processing_Instruction) }
 		switch q[0] {
 		case '?':
 			t.mark = at(t, q)
 			q = q[1:]
-			if q >= end { return eof_in_pi(t, on, end) }
+			if q >= end { return eof_error(t, on, end, .Eof_In_Processing_Instruction) }
 			if q[0] == '>' {
 				t.tok.data = span_of(t, t.lo, t.mark, .Verbatim, t.flags)
 				if emit(t, on, q[1:]) { return halt(t, q[1:]) }

@@ -313,8 +313,8 @@ serial_why_tokens :: proc(t: ^testing.T) {
 		{`distinct(input.nums)`, "distinct"},
 		{`sort(input.nums)`, "sort"},
 		{`reverse(input.nums)`, "reverse"},
-		{`first(input)`, "first"},
-		{`last(input)`, "last"},
+		{`first(for x in input { where x > 0; yield x + 1 })`, "first"},
+		{`last(for x in input { where x > 0; yield x + 1 })`, "last"},
 		{`cumsum(input.nums[*])`, "cumsum"},
 		{`cummin(input.nums[*])`, "cummin"},
 		{`cummax(input.nums[*])`, "cummax"},
@@ -563,8 +563,8 @@ conditional_whole_bytecode :: proc(t: ^testing.T) {
 	}
 	destroy_plan_prog(prog, &plan)
 
-	// Compound And/Or/Not with `==`/`!=` non-string scalar literals and flipped operands.
-	prog, plan = plan_of(t, `if (input.a == 1 or input.b != false) and not 5 == input.c then input`)
+	// Compound And/Or/Not with `==` non-string scalar literals and flipped operands (`!=` stays off fast path).
+	prog, plan = plan_of(t, `if (input.a == 1 or input.b == true) and not 5 == input.c then input`)
 	cw = &plan.hints.conditional
 	testing.expect(t, cw.active)
 	testing.expect(t, query.conditional_has_fast_pred(cw))
@@ -647,19 +647,18 @@ column_preds_and_column_agg :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Single-row framed `for o in [input]` emits column_preds.
-	prog, plan := plan_of(t, `for o in [input] { where o.x == 100 and o.ok != false; yield o }`)
+	prog, plan := plan_of(t, `for o in [input] { where o.x == 100 and o.ok == true; yield o }`)
 	testing.expect_value(t, len(plan.hints.column_preds), 2)
 	if len(plan.hints.column_preds) == 2 {
 		p0 := plan.hints.column_preds[0]
 		testing.expect_value(t, p0.column, "x")
 		testing.expect_value(t, p0.op, query.Compare_Op.Eq)
-		testing.expect_value(t, p0.sql_nulls, false)
 		iv, iok := query.as_i64(p0.literal)
 		testing.expect(t, iok && iv == 100)
 		p1 := plan.hints.column_preds[1]
 		testing.expect_value(t, p1.column, "ok")
-		testing.expect_value(t, p1.op, query.Compare_Op.Ne)
-		testing.expect_value(t, p1.literal.kind, query.Kind.False)
+		testing.expect_value(t, p1.op, query.Compare_Op.Eq)
+		testing.expect_value(t, p1.literal.kind, query.Kind.True)
 	}
 	destroy_plan_prog(prog, &plan)
 
@@ -814,6 +813,12 @@ review_fixes_planner_hints_and_residual :: proc(t: ^testing.T) {
 	testing.expect_value(t, plan.hints.split.kind, query.Split_Kind.None)
 	destroy_plan_prog(prog, &plan)
 	prog, plan = plan_of(t, `for r in input.items { yield { x: input.other } }`)
+	testing.expect_value(t, plan.hints.split.kind, query.Split_Kind.None)
+	destroy_plan_prog(prog, &plan)
+	prog, plan = plan_of(t, `for r in input.a[2][:5] { yield r }`)
+	testing.expect_value(t, plan.hints.split.kind, query.Split_Kind.Stream)
+	destroy_plan_prog(prog, &plan)
+	prog, plan = plan_of(t, `for r in input[-1] { yield r }`)
 	testing.expect_value(t, plan.hints.split.kind, query.Split_Kind.None)
 	destroy_plan_prog(prog, &plan)
 
@@ -1280,9 +1285,9 @@ header_where_matches_body_where_plan_and_pushdown :: proc(t: ^testing.T) {
 
 	// Single-row framed `for o in [input] where ...` emits identical `column_preds` pushdown.
 	{
-		p_hdr, pl_hdr := plan_of(t, `for o in [input] where o.x == 100 and o.ok != false { yield o.id }`)
+		p_hdr, pl_hdr := plan_of(t, `for o in [input] where o.x == 100 and o.ok == true { yield o.id }`)
 		defer destroy_plan_prog(p_hdr, &pl_hdr)
-		p_body, pl_body := plan_of(t, `for o in [input] { where o.x == 100 and o.ok != false; yield o.id }`)
+		p_body, pl_body := plan_of(t, `for o in [input] { where o.x == 100 and o.ok == true; yield o.id }`)
 		defer destroy_plan_prog(p_body, &pl_body)
 
 		testing.expect_value(t, len(pl_hdr.hints.column_preds), len(pl_body.hints.column_preds))
@@ -1391,4 +1396,8 @@ typed_unused_def_params_and_mapped_facts_demand :: proc(t: ^testing.T) {
 			testing.expect_value(t, plan.aux[0].demand.facts, true)
 		}
 	}
+	// G116-F02: top-level host-input let suppresses split; G116-F01: `!=` emits no column preds; G109-F01: whole `args` exposes visible vars.
+	{ p, pl := plan_of(t, `let a = input.items; for x in a { yield x }`); testing.expect_value(t, pl.hints.split.kind, query.Split_Kind.None); destroy_plan_prog(p, &pl) }
+	{ p, pl := plan_of(t, `for r in input { where r.a != 1; yield r }`); testing.expect_value(t, len(pl.hints.column_preds), 0); destroy_plan_prog(p, &pl) }
+	{ res, cerr := sq.embed_provider().compile({src = `[args, args.min]`, visible_vars = []string{"min", "other"}, allocator = context.allocator}); testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None); testing.expect_value(t, len(res.referenced_vars), 2); sq.embed_provider().destroy(res.handle, context.allocator); for v in res.referenced_vars { delete(v, context.allocator) }; delete(res.referenced_vars, context.allocator) }
 }

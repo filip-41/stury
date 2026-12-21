@@ -18,7 +18,6 @@ Xlsx_Defined_Name :: struct {
 
 @(private)
 Xlsx_Workbook_Meta :: struct {
-	date_1904:         bool,
 	full_calc_on_load: bool,
 	defined_names:     [dynamic]Xlsx_Defined_Name,
 	allocator:         runtime.Allocator,
@@ -204,114 +203,66 @@ xlsx_resolve_rel_target :: proc(base_dir: string, raw_target: string, allocator:
 	return string(out), nil
 }
 
-// Parses an A1 cell reference with optional `$` absolute anchors (`A1`, `$A1`, `A$1`, `$AA$123`).
-@(private)
-parse_a1_ref_abs :: proc "contextless" (s: string) -> (col: int, row: u32, col_abs, row_abs, ok: bool) #no_bounds_check {
-	n := len(s)
-	if n < 2 {
-		return 0, 0, false, false, false
-	}
-	i := 0
-	if s[i] == '$' {
-		col_abs = true
-		i += 1
-	}
-	col_start := i
+@(private = "file")
+parse_a1_col_letters :: #force_inline proc "contextless" (s: string, start: int) -> (col: int, end: int, ok: bool) #no_bounds_check {
+	i := start
 	acc := 0
-	for i < n {
+	for i < len(s) {
 		c := s[i]
-		if c >= 'a' && c <= 'z' {
-			c -= 'a' - 'A'
-		}
-		if c < 'A' || c > 'Z' {
-			break
-		}
-		if i - col_start >= 3 {
-			return 0, 0, false, false, false
-		}
+		if c >= 'a' && c <= 'z' { c -= 'a' - 'A' }
+		if c < 'A' || c > 'Z' { break }
+		if i - start >= 3 { return 0, 0, false }
 		acc = acc * 26 + int(c - 'A' + 1)
 		i += 1
 	}
-	if i == col_start || i >= n {
-		return 0, 0, false, false, false
-	}
-	if s[i] == '$' {
-		row_abs = true
-		i += 1
-	}
-	if i >= n {
-		return 0, 0, false, false, false
-	}
-	racc := u64(0)
-	for j in i ..< n {
-		c := s[j]
-		if c < '0' || c > '9' {
-			return 0, 0, false, false, false
-		}
-		d := u64(c - '0')
-		if racc > u64(MAX_SHEET_ROWS) {
-			return 0, 0, false, false, false
-		}
-		racc = racc * 10 + d
-	}
-	if racc < 1 || racc > u64(MAX_SHEET_ROWS) {
-		return 0, 0, false, false, false
-	}
+	if i == start { return 0, 0, false }
 	col = acc - 1
-	if col < 0 || col >= MAX_SHEET_COLS {
-		return 0, 0, false, false, false
+	if col < 0 || col >= MAX_SHEET_COLS { return 0, 0, false }
+	return col, i, true
+}
+
+@(private = "file")
+parse_a1_row_digits :: #force_inline proc "contextless" (s: string, start: int) -> (row: u32, ok: bool) #no_bounds_check {
+	if start >= len(s) { return 0, false }
+	racc := u64(0)
+	for j in start ..< len(s) {
+		c := s[j]
+		if c < '0' || c > '9' || racc > u64(MAX_SHEET_ROWS) { return 0, false }
+		racc = racc * 10 + u64(c - '0')
 	}
-	return col, u32(racc), col_abs, row_abs, true
+	if racc < 1 || racc > u64(MAX_SHEET_ROWS) { return 0, false }
+	return u32(racc), true
+}
+
+// Parses an A1 cell reference with optional `$` absolute anchors (`A1`, `$A1`, `A$1`, `$AA$123`).
+@(private)
+parse_a1_ref_abs :: #force_inline proc "contextless" (s: string) -> (col: int, row: u32, col_abs, row_abs, ok: bool) #no_bounds_check {
+	n := len(s)
+	if n < 2 { return 0, 0, false, false, false }
+	i := 0
+	if s[i] == '$' { col_abs = true; i += 1 }
+	c_idx, next, cok := parse_a1_col_letters(s, i)
+	if !cok || next >= n { return 0, 0, false, false, false }
+	i = next
+	if s[i] == '$' { row_abs = true; i += 1 }
+	r_num, rok := parse_a1_row_digits(s, i)
+	if !rok { return 0, 0, false, false, false }
+	return c_idx, r_num, col_abs, row_abs, true
 }
 
 @(private = "file")
 parse_a1_col_only :: proc "contextless" (s: string) -> (col: int, ok: bool) {
-	n := len(s)
-	if n == 0 { return 0, false }
-	i := 0
-	if s[i] == '$' {
-		i += 1
-		if i >= n { return 0, false }
-	}
-	col_start := i
-	acc := 0
-	for i < n {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			acc = acc * 26 + int(c - 'A' + 1)
-		} else if c >= 'a' && c <= 'z' {
-			acc = acc * 26 + int(c - 'a' + 1)
-		} else {
-			return 0, false
-		}
-		i += 1
-		if i - col_start > 3 { return 0, false }
-	}
-	if i == col_start { return 0, false }
-	col = acc - 1
-	if col < 0 || col >= MAX_SHEET_COLS { return 0, false }
-	return col, true
+	if len(s) == 0 { return 0, false }
+	i := 1 if s[0] == '$' else 0
+	c_idx, end, cok := parse_a1_col_letters(s, i)
+	return c_idx, cok && end == len(s)
 }
 
 @(private = "file")
 parse_a1_row_only :: proc "contextless" (s: string) -> (row: u32, ok: bool) {
-	n := len(s)
-	if n == 0 { return 0, false }
-	i := 0
-	if s[i] == '$' {
-		i += 1
-		if i >= n { return 0, false }
-	}
-	racc := u64(0)
-	for i < n {
-		c := s[i]
-		if c < '0' || c > '9' { return 0, false }
-		if racc > u64(MAX_SHEET_ROWS) { return 0, false }
-		racc = racc * 10 + u64(c - '0')
-		i += 1
-	}
-	if racc < 1 || racc > u64(MAX_SHEET_ROWS) { return 0, false }
-	return u32(racc), true
+	if len(s) == 0 { return 0, false }
+	i := 1 if s[0] == '$' else 0
+	return parse_a1_row_digits(s, i)
 }
 
 // Parses the cell/col/row bounds portion (after any sheet prefix) of an A1 range.
@@ -363,6 +314,48 @@ parse_a1_bounds :: proc "contextless" (
 // whole-column (`A:D`), whole-row (`2:100`), and bottom-open (`A2:D`) ranges
 // (signaling unbounded columns with `col_hi = -1` and unbounded rows with `row_hi = 0`).
 // When a quoted sheet name contains `''`, unescapes into `sheet_buf` if non-nil.
+// Parses a single-quoted sheet name prefix ending in `sep` (`!` for A1, `.` for ODF), unescaping `''`.
+@(private)
+parse_quoted_sheet_prefix :: proc(s: string, sep: u8, sheet_buf: ^[dynamic]u8) -> (name, rest: string, ok: bool) {
+	if len(s) < 3 || s[0] != '\'' { return "", "", false }
+	i := 1
+	has_escaped := false
+	found_end := false
+	for i < len(s) {
+		if s[i] == '\'' {
+			if i + 1 < len(s) && s[i + 1] == '\'' {
+				has_escaped = true
+				i += 2
+				continue
+			}
+			found_end = true
+			break
+		}
+		i += 1
+	}
+	if !found_end || i + 1 >= len(s) || s[i + 1] != sep {
+		return "", "", false
+	}
+	inner := s[1:i]
+	if has_escaped && sheet_buf != nil {
+		clear(sheet_buf)
+		k := 0
+		for k < len(inner) {
+			if inner[k] == '\'' && k + 1 < len(inner) && inner[k + 1] == '\'' {
+				if _, aerr := append(sheet_buf, '\''); aerr != nil { return "", "", false }
+				k += 2
+			} else {
+				if _, aerr := append(sheet_buf, inner[k]); aerr != nil { return "", "", false }
+				k += 1
+			}
+		}
+		name = string(sheet_buf[:])
+	} else {
+		name = inner
+	}
+	return name, s[i + 2:], true
+}
+
 @(private)
 parse_a1_range :: proc(
 	raw: string,
@@ -380,47 +373,9 @@ parse_a1_range :: proc(
 	// Optional sheet prefix before `!`.
 	rest := s
 	if s[0] == '\'' {
-		i := 1
-		has_escaped := false
-		found_end := false
-		for i < len(s) {
-			if s[i] == '\'' {
-				if i + 1 < len(s) && s[i + 1] == '\'' {
-					has_escaped = true
-					i += 2
-					continue
-				}
-				found_end = true
-				break
-			}
-			i += 1
-		}
-		if !found_end || i + 1 >= len(s) || s[i + 1] != '!' {
-			return "", false, 0, 0, 0, 0, false
-		}
-		inner := s[1:i]
-		if has_escaped && sheet_buf != nil {
-			clear(sheet_buf)
-			k := 0
-			for k < len(inner) {
-				if inner[k] == '\'' && k + 1 < len(inner) && inner[k + 1] == '\'' {
-					if _, aerr := append(sheet_buf, '\''); aerr != nil {
-						return "", false, 0, 0, 0, 0, false
-					}
-					k += 2
-				} else {
-					if _, aerr := append(sheet_buf, inner[k]); aerr != nil {
-						return "", false, 0, 0, 0, 0, false
-					}
-					k += 1
-				}
-			}
-			sheet_name = string(sheet_buf[:])
-		} else {
-			sheet_name = inner
-		}
-		has_sheet = true
-		rest = s[i + 2:]
+		sn, r, qok := parse_quoted_sheet_prefix(s, '!', sheet_buf)
+		if !qok { return "", false, 0, 0, 0, 0, false }
+		sheet_name, has_sheet, rest = sn, true, r
 	} else {
 		bang := strings.index_byte(s, '!')
 		if bang >= 0 {
@@ -447,7 +402,7 @@ is_valid_a1_range :: proc(raw: string) -> bool {
 	return ok
 }
 
-@(private = "file")
+@(private)
 is_formula_ident_byte :: #force_inline proc "contextless" (c: u8) -> bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
 }
@@ -473,40 +428,11 @@ translate_shared_formula :: proc(
 	i := 0
 	for i < n {
 		c := b[i]
-		// Double-quoted string literal (`"..."` with `""` escape).
-		if c == '"' {
-			start := i
-			i += 1
-			for i < n {
-				if b[i] == '"' {
-					i += 1
-					if i < n && b[i] == '"' {
-						i += 1
-						continue
-					}
-					break
-				}
-				i += 1
-			}
-			append(dst, ..b[start:i]) or_return
-			continue
-		}
-		// Single-quoted sheet name (`'...'` with `''` escape).
-		if c == '\'' {
-			start := i
-			i += 1
-			for i < n {
-				if b[i] == '\'' {
-					i += 1
-					if i < n && b[i] == '\'' {
-						i += 1
-						continue
-					}
-					break
-				}
-				i += 1
-			}
-			append(dst, ..b[start:i]) or_return
+		// Double-quoted string literal (`"..."` with `""` escape) or single-quoted sheet name.
+		if c == '"' || c == '\'' {
+			end := skip_quoted_bytes(b, i, c)
+			append(dst, ..b[i:end]) or_return
+			i = end
 			continue
 		}
 		// Structured table reference `[...]` (may nest brackets).
@@ -530,51 +456,24 @@ translate_shared_formula :: proc(
 		can_start := (c == '$' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) &&
 			(i == 0 || !is_formula_ident_byte(b[i - 1]))
 		if can_start {
-			p := i
-			if p < n && b[p] == '$' {
-				p += 1
-			}
-			col_s := p
-			for p < n && ((b[p] >= 'A' && b[p] <= 'Z') || (b[p] >= 'a' && b[p] <= 'z')) && p - col_s < 4 {
-				p += 1
-			}
-			col_len := p - col_s
-			if col_len >= 1 && col_len <= 3 {
-				if p < n && b[p] == '$' {
-					p += 1
-				}
-				row_s := p
-				for p < n && b[p] >= '0' && b[p] <= '9' && p - row_s < 8 {
-					p += 1
-				}
-				row_len := p - row_s
-				if row_len >= 1 && row_len <= 7 {
-					// Not a cell ref if followed by identifier char, `(`, or `!` (function or sheet name).
-					next_ok := p == n || (!is_formula_ident_byte(b[p]) && b[p] != '(' && b[p] != '!')
-					if next_ok {
-						if col, row, col_abs, row_abs, rok := parse_a1_ref_abs(string(b[i:p])); rok {
-							nc := col if col_abs else col + dcol
-							nr := i64(row) if row_abs else i64(row) + i64(drow)
-							if nc < 0 || nc >= MAX_SHEET_COLS || nr < 1 || nr > i64(MAX_SHEET_ROWS) {
-								append(dst, ..transmute([]u8)string("#REF!")) or_return
-							} else {
-								if col_abs {
-									append(dst, '$') or_return
-								}
-								cbuf: [8]u8
-								letters := col_index_to_letters(nc, cbuf[:])
-								append(dst, ..transmute([]u8)letters) or_return
-								if row_abs {
-									append(dst, '$') or_return
-								}
-								rbuf: [24]u8
-								rn := spell.put_i64(raw_data(rbuf[:]), nr)
-								append(dst, ..rbuf[:rn]) or_return
-							}
-							i = p
-							continue
-						}
+			if p, rok := scan_a1_ref_at(b, i); rok {
+				if col, row, col_abs, row_abs, pok := parse_a1_ref_abs(string(b[i:p])); pok {
+					nc := col if col_abs else col + dcol
+					nr := i64(row) if row_abs else i64(row) + i64(drow)
+					if nc < 0 || nc >= MAX_SHEET_COLS || nr < 1 || nr > i64(MAX_SHEET_ROWS) {
+						append(dst, ..transmute([]u8)string("#REF!")) or_return
+					} else {
+						if col_abs { append(dst, '$') or_return }
+						cbuf: [8]u8
+						letters := col_index_to_letters(nc, cbuf[:])
+						append(dst, ..transmute([]u8)letters) or_return
+						if row_abs { append(dst, '$') or_return }
+						rbuf: [24]u8
+						rn := spell.put_i64(raw_data(rbuf[:]), nr)
+						append(dst, ..rbuf[:rn]) or_return
 					}
+					i = p
+					continue
 				}
 			}
 		}
@@ -691,6 +590,369 @@ translate_ods_formula :: proc(
 	return nil
 }
 
+@(private)
+skip_quoted_bytes :: #force_inline proc "contextless" (b: []u8, start: int, q: u8) -> int #no_bounds_check {
+	i := start + 1
+	n := len(b)
+	for i < n {
+		if b[i] == q {
+			i += 1
+			if i < n && b[i] == q { i += 1; continue }
+			break
+		}
+		i += 1
+	}
+	return i
+}
+
+@(private = "file")
+needs_sheet_name_quoting :: proc "contextless" (name: string) -> bool #no_bounds_check {
+	if len(name) == 0 { return true }
+	for i in 0 ..< len(name) {
+		c := name[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return true
+		}
+	}
+	return name[0] >= '0' && name[0] <= '9'
+}
+
+@(private, require_results)
+append_quoted_sheet_name :: proc(dst: ^[dynamic]u8, name: string) -> runtime.Allocator_Error {
+	if !needs_sheet_name_quoting(name) {
+		return append_str(dst, name)
+	}
+	append(dst, '\'') or_return
+	for i in 0 ..< len(name) {
+		if name[i] == '\'' { append(dst, '\'') or_return }
+		append(dst, name[i]) or_return
+	}
+	_, err := append(dst, '\'')
+	return err
+}
+
+@(private = "file")
+is_a1_ref_token :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	if _, _, _, _, ok := parse_a1_ref_abs(s); ok { return true }
+	// Accept whole-column (`$A` / `A`) or whole-row (`$1` / `1`) endpoints for ranges/links.
+	p := 1 if (len(s) > 0 && s[0] == '$') else 0
+	if p >= len(s) { return false }
+	rem := s[p:]
+	if len(rem) <= 3 && ((rem[0] >= 'A' && rem[0] <= 'Z') || (rem[0] >= 'a' && rem[0] <= 'z')) {
+		for i in 1 ..< len(rem) {
+			c := rem[i]
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return false }
+		}
+		return true
+	}
+	if len(rem) <= 7 && rem[0] >= '0' && rem[0] <= '9' {
+		for i in 1 ..< len(rem) {
+			if rem[i] < '0' || rem[i] > '9' { return false }
+		}
+		return true
+	}
+	return false
+}
+
+// Parses one ODF bracket endpoint `[ [$] ( 'Sheet ''Name''' | Sheet ) ] . <ref>`.
+@(private = "file")
+split_odf_endpoint :: proc(ep: string, sheet_buf: ^[dynamic]u8) -> (sh: string, has_sh: bool, ref: string, ok: bool) {
+	if len(ep) < 2 { return "", false, "", false }
+	if ep[0] == '.' {
+		r := ep[1:]
+		return "", false, r, is_a1_ref_token(r)
+	}
+	start := 1 if ep[0] == '$' else 0
+	if start >= len(ep) { return "", false, "", false }
+	if ep[start] == '\'' {
+		sn, r, qok := parse_quoted_sheet_prefix(ep[start:], '.', sheet_buf)
+		if !qok || !is_a1_ref_token(r) { return "", false, "", false }
+		return sn, len(sn) > 0, r, true
+	}
+	dot := strings.index_byte(ep[start:], '.')
+	if dot <= 0 { return "", false, "", false }
+	sn := ep[start:start + dot]
+	r := ep[start + dot + 1:]
+	if !is_a1_ref_token(r) { return "", false, "", false }
+	return sn, true, r, true
+}
+
+@(private = "file")
+split_colon_outside_quotes :: proc "contextless" (b: []u8) -> int #no_bounds_check {
+	i := 0
+	for i < len(b) {
+		if b[i] == '\'' {
+			i = skip_quoted_bytes(b, i, '\'')
+			continue
+		}
+		if b[i] == ':' { return i }
+		i += 1
+	}
+	return -1
+}
+
+@(private = "file", require_results)
+try_emit_odf_ref_as_xlsx :: proc(inner: string, dst: ^[dynamic]u8, sheet_buf: ^[dynamic]u8) -> (ok: bool, err: runtime.Allocator_Error) {
+	colon := split_colon_outside_quotes(transmute([]u8)inner)
+	ep1 := inner if colon < 0 else inner[:colon]
+	sh1, has_sh1, r1, ok1 := split_odf_endpoint(ep1, sheet_buf)
+	if !ok1 { return false, nil }
+	sh1_owned := ""
+	if has_sh1 && len(sheet_buf^) > 0 && raw_data(sh1) == raw_data(sheet_buf^) {
+		// Copy unescaped sheet1 before ep2 can reuse sheet_buf.
+		sh1_owned = strings.clone(sh1, sheet_buf.allocator) or_return
+		sh1 = sh1_owned
+	}
+	defer if len(sh1_owned) > 0 { delete(sh1_owned, sheet_buf.allocator) }
+
+	sh2, r2 := "", ""
+	has_sh2 := false
+	if colon >= 0 {
+		ep2 := inner[colon + 1:]
+		ok2: bool
+		sh2, has_sh2, r2, ok2 = split_odf_endpoint(ep2, sheet_buf)
+		if !ok2 { return false, nil }
+	}
+	if has_sh1 {
+		append_quoted_sheet_name(dst, sh1) or_return
+		append(dst, '!') or_return
+	}
+	append_str(dst, r1) or_return
+	if colon >= 0 {
+		append(dst, ':') or_return
+		if has_sh2 && (!has_sh1 || sh2 != sh1) {
+			append_quoted_sheet_name(dst, sh2) or_return
+			append(dst, '!') or_return
+		}
+		append_str(dst, r2) or_return
+	}
+	return true, nil
+}
+
+// Translates ODF bracketed references (`[.A1]`, `[.A1:.B2]`, `[Sheet2.A1]`) to Excel A1 syntax.
+// Returns `changed = false` with untouched `dst` when `formula` has no ODF bracketed refs.
+@(private, require_results)
+formula_odf_to_xlsx :: proc(formula: string, dst: ^[dynamic]u8) -> (out: string, changed: bool, err: runtime.Allocator_Error) {
+	if strings.index_byte(formula, '[') < 0 {
+		return formula, false, nil
+	}
+	clear(dst)
+	sheet_buf: [dynamic]u8
+	sheet_buf.allocator = dst.allocator
+	defer delete(sheet_buf)
+	b := transmute([]u8)formula
+	n := len(b)
+	i := 0
+	for i < n {
+		c := b[i]
+		if c == '"' {
+			end := skip_quoted_bytes(b, i, '"')
+			append(dst, ..b[i:end]) or_return
+			i = end
+			continue
+		}
+		if c == '[' {
+			end := i + 1
+			for end < n && b[end] != ']' {
+				if b[end] == '\'' {
+					end = skip_quoted_bytes(b, end, '\'')
+					continue
+				}
+				end += 1
+			}
+			if end < n && b[end] == ']' {
+				before := len(dst)
+				ok, eerr := try_emit_odf_ref_as_xlsx(string(b[i + 1:end]), dst, &sheet_buf)
+				if eerr != nil { return "", false, eerr }
+				if ok {
+					changed = true
+					i = end + 1
+					continue
+				}
+				resize(dst, before) or_return
+				append(dst, ..b[i:end + 1]) or_return
+				i = end + 1
+				continue
+			}
+		}
+		append(dst, c) or_return
+		i += 1
+	}
+	if !changed { return formula, false, nil }
+	return string(dst[:]), true, nil
+}
+
+@(private = "file")
+scan_a1_ref_at :: proc "contextless" (b: []u8, start: int) -> (end: int, ok: bool) #no_bounds_check {
+	n := len(b)
+	p := start
+	if p < n && b[p] == '$' { p += 1 }
+	col_s := p
+	for p < n && ((b[p] >= 'A' && b[p] <= 'Z') || (b[p] >= 'a' && b[p] <= 'z')) && p - col_s < 4 {
+		p += 1
+	}
+	col_len := p - col_s
+	if col_len < 1 || col_len > 3 { return start, false }
+	if p < n && b[p] == '$' { p += 1 }
+	row_s := p
+	for p < n && b[p] >= '0' && b[p] <= '9' && p - row_s < 8 {
+		p += 1
+	}
+	row_len := p - row_s
+	if row_len < 1 || row_len > 7 { return start, false }
+	if p < n && (is_formula_ident_byte(b[p]) || b[p] == '(' || b[p] == '!') {
+		return start, false
+	}
+	if _, _, _, _, rok := parse_a1_ref_abs(string(b[start:p])); !rok {
+		return start, false
+	}
+	return p, true
+}
+
+@(private = "file", require_results)
+append_odf_ref_at :: proc(dst: ^[dynamic]u8, b: []u8, sheet_bytes: []u8, ref_start: int, r1_end: int) -> (next: int, err: runtime.Allocator_Error) {
+	append(dst, '[') or_return
+	if len(sheet_bytes) > 0 { append(dst, ..sheet_bytes) or_return }
+	append(dst, '.') or_return
+	append(dst, ..b[ref_start:r1_end]) or_return
+	next = r1_end
+	if next < len(b) && b[next] == ':' {
+		if r2_end, ok2 := scan_a1_ref_at(b, next + 1); ok2 {
+			append(dst, ':') or_return
+			append(dst, '.') or_return
+			append(dst, ..b[next + 1:r2_end]) or_return
+			next = r2_end
+		}
+	}
+	append(dst, ']') or_return
+	return next, nil
+}
+
+// Translates Excel A1 references (`A2`, `$A$2`, `A2:B2`, `Sheet2!A2`, `'My Sheet'!A2:B5`)
+// to OpenFormula bracketed syntax (`[.A2]`, `[.$A$2]`, `[.A2:.B2]`, `[Sheet2.A2]`, `['My Sheet'.A2:.B5]`).
+@(private, require_results)
+formula_xlsx_to_odf :: proc(formula: string, dst: ^[dynamic]u8) -> (out: string, changed: bool, err: runtime.Allocator_Error) {
+	clear(dst)
+	b := transmute([]u8)formula
+	n := len(b)
+	i := 0
+	for i < n {
+		c := b[i]
+		if c == '"' {
+			end := skip_quoted_bytes(b, i, '"')
+			append(dst, ..b[i:end]) or_return
+			i = end
+			continue
+		}
+		if c == '[' {
+			end := i + 1
+			depth := 1
+			for end < n && depth > 0 {
+				if b[end] == '\'' { end = skip_quoted_bytes(b, end, '\''); continue }
+				if b[end] == '[' { depth += 1 } else if b[end] == ']' { depth -= 1 }
+				end += 1
+			}
+			append(dst, ..b[i:end]) or_return
+			i = end
+			continue
+		}
+		if c == '\'' {
+			end := skip_quoted_bytes(b, i, '\'')
+			if end < n && b[end] == '!' {
+				if r1_end, ok1 := scan_a1_ref_at(b, end + 1); ok1 {
+					i = append_odf_ref_at(dst, b, b[i:end], end + 1, r1_end) or_return
+					changed = true
+					continue
+				}
+			}
+			append(dst, ..b[i:end]) or_return
+			i = end
+			continue
+		}
+		if (c == '$' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') &&
+		   (i == 0 || !is_formula_ident_byte(b[i - 1])) {
+			if c != '$' {
+				p := i
+				for p < n && is_formula_ident_byte(b[p]) && b[p] != '.' { p += 1 }
+				if p > i && p < n && b[p] == '!' {
+					if r1_end, ok1 := scan_a1_ref_at(b, p + 1); ok1 {
+						i = append_odf_ref_at(dst, b, b[i:p], p + 1, r1_end) or_return
+						changed = true
+						continue
+					}
+				}
+			}
+			if c != '_' && !(c >= '0' && c <= '9') {
+				if r1_end, ok1 := scan_a1_ref_at(b, i); ok1 {
+					i = append_odf_ref_at(dst, b, nil, i, r1_end) or_return
+					changed = true
+					continue
+				}
+			}
+		}
+		append(dst, c) or_return
+		i += 1
+	}
+	if !changed { return formula, false, nil }
+	return string(dst[:]), true, nil
+}
+
+// Translates an internal hyperlink target between ODF (`#Sheet.A1`) and Excel (`Sheet!A1`).
+@(private, require_results)
+translate_internal_link :: proc(link: string, to_ods: bool, dst: ^[dynamic]u8) -> (out: string, translated: bool, err: runtime.Allocator_Error) {
+	if len(link) == 0 || link[0] != '#' {
+		return link, false, nil
+	}
+	body := link[1:]
+	if len(body) == 0 {
+		return "" if !to_ods else link, false, nil
+	}
+	clear(dst)
+	sheet_buf: [dynamic]u8
+	sheet_buf.allocator = dst.allocator
+	defer delete(sheet_buf)
+	if !to_ods {
+		if strings.index_byte(body, '!') >= 0 || strings.index_byte(body, '.') < 0 {
+			return body, false, nil
+		}
+		ok := try_emit_odf_ref_as_xlsx(body, dst, &sheet_buf) or_return
+		if !ok { return body, false, nil }
+		return string(dst[:]), true, nil
+	}
+	// to_ods == true: convert `#Sheet!A1[:B2]` -> `#Sheet.A1[:B2]`
+	if strings.index_byte(body, '!') < 0 {
+		return link, false, nil
+	}
+	sn, has_sh, rest := "", false, body
+	if body[0] == '\'' {
+		s, r, qok := parse_quoted_sheet_prefix(body, '!', &sheet_buf)
+		if !qok { return link, false, nil }
+		sn, has_sh, rest = s, true, r
+	} else {
+		bang := strings.index_byte(body, '!')
+		if bang <= 0 { return link, false, nil }
+		sn, has_sh, rest = body[:bang], true, body[bang + 1:]
+	}
+	colon := strings.index_byte(rest, ':')
+	r1 := rest if colon < 0 else rest[:colon]
+	r2 := "" if colon < 0 else rest[colon + 1:]
+	if !is_a1_ref_token(r1) || (colon >= 0 && !is_a1_ref_token(r2)) {
+		return link, false, nil
+	}
+	append(dst, '#') or_return
+	if has_sh {
+		append_quoted_sheet_name(dst, sn) or_return
+	}
+	append(dst, '.') or_return
+	append_str(dst, r1) or_return
+	if colon >= 0 {
+		append(dst, ':') or_return
+		append(dst, '.') or_return
+		append_str(dst, r2) or_return
+	}
+	return string(dst[:]), true, nil
+}
+
 // Computes the `(dcol, drow)` shift between a cell's source worksheet coordinate (from `doc.ext.sheet`)
 // and its destination `(out_col, out_row)` during spreadsheet writing.
 @(private)
@@ -715,6 +977,57 @@ sheet_cell_shift :: proc "contextless" (
 	return dcol, drow
 }
 
+// Shared OPC `_rels/*.rels` XML walker invoking `on_rel` for each `<Relationship>` with `Id` and `Target`.
+@(private, require_results)
+xlsx_walk_rels_xml :: proc(
+	xml_bytes: []u8,
+	max_depth: u64,
+	lax_utf8: bool,
+	steps: ^u64,
+	step_limit: u64,
+	allocator: runtime.Allocator,
+	user: rawptr,
+	on_rel: proc(user: rawptr, attrs: []Xml_Attr, id_s, tgt_s, type_s, target_mode: string, allocator: runtime.Allocator) -> tape.Error,
+) -> (tolerated: bool, err: tape.Error) {
+	xr: Xml_Reader
+	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
+	defer xml_reader_destroy(&xr)
+
+	scratch := make([dynamic]u8, allocator)
+	defer delete(scratch)
+	id_buf := make([dynamic]u8, allocator)
+	defer delete(id_buf)
+	tgt_buf := make([dynamic]u8, allocator)
+	defer delete(tgt_buf)
+	type_buf := make([dynamic]u8, allocator)
+	defer delete(type_buf)
+
+	for {
+		tok := xml_next(&xr) or_return
+		if tok.kind == .Eof {
+			return xr.tolerated, nil
+		}
+		if tok.kind != .Start_Elem || xml_tok_local(tok) != "Relationship" {
+			continue
+		}
+		attrs := xml_attrs(&xr)
+		id_attr, has_id := xml_find_attr(attrs, "Id")
+		tgt_attr, has_tgt := xml_find_attr(attrs, "Target")
+		if !has_id || !has_tgt { continue }
+		type_s := ""
+		if type_attr, has_type := xml_find_attr(attrs, "Type"); has_type {
+			type_s = xml_attr_value(type_attr, &type_buf) or_return
+		}
+		tm_s := ""
+		if tm_attr, has_tm := xml_find_attr(attrs, "TargetMode"); has_tm {
+			tm_s = xml_attr_value(tm_attr, &scratch) or_return
+		}
+		id_s := xml_attr_value(id_attr, &id_buf) or_return
+		tgt_s := xml_attr_value(tgt_attr, &tgt_buf) or_return
+		on_rel(user, attrs, id_s, tgt_s, type_s, tm_s, allocator) or_return
+	}
+}
+
 // Parses a worksheet's `_rels/*.rels` XML to locate linked tables, comments, drawings, and pivot tables.
 @(private, require_results)
 xlsx_parse_sheet_rels_xml :: proc(
@@ -727,86 +1040,51 @@ xlsx_parse_sheet_rels_xml :: proc(
 	step_limit: u64,
 	allocator: runtime.Allocator,
 ) -> (tolerated: bool, err: tape.Error) {
-	xr: Xml_Reader
-	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
-	defer xml_reader_destroy(&xr)
-
-	scratch := make([dynamic]u8, allocator)
-	defer delete(scratch)
-
-	for {
-		tok := xml_next(&xr) or_return
-		if tok.kind == .Eof {
-			return xr.tolerated, nil
-		}
-		if tok.kind == .Start_Elem && xml_tok_local(tok) == "Relationship" {
-			attrs := xml_attrs(&xr)
-			id_attr, has_id := xml_find_attr(attrs, "Id")
-			tgt_attr, has_tgt := xml_find_attr(attrs, "Target")
-			if !has_id || !has_tgt {
-				continue
-			}
-			is_external := false
-			if tm_attr, has_tm := xml_find_attr(attrs, "TargetMode"); has_tm {
-				tm := xml_attr_value(tm_attr, &scratch) or_return
-				is_external = spell.ascii_eq_fold(tm, "External")
-			}
-			kind := Xlsx_Sheet_Rel_Kind.Other
-			if type_attr, has_type := xml_find_attr(attrs, "Type"); has_type {
-				ts := xml_attr_value(type_attr, &scratch) or_return
-				switch {
-				case strings.has_suffix(ts, "/table"):
-					kind = .Table
-				case strings.has_suffix(ts, "/comments"):
-					kind = .Comments
-				case strings.has_suffix(ts, "/threadedComment"):
-					kind = .Threaded_Comments
-				case strings.has_suffix(ts, "/drawing"):
-					kind = .Drawing
-				case strings.has_suffix(ts, "/vmlDrawing"):
-					kind = .Vml_Drawing
-				case strings.has_suffix(ts, "/pivotTable"):
-					kind = .Pivot_Table
-				case strings.has_suffix(ts, "/hyperlink"):
-					kind = .Hyperlink
-				}
-			}
-			if kind == .Other || (is_external && kind != .Hyperlink) {
-				continue
-			}
-			id_s := xml_attr_value(id_attr, &scratch) or_return
-			id_copy := strings.clone(id_s, allocator) or_return
-			tgt_s, terr := xml_attr_value(tgt_attr, &scratch)
-			if terr != nil {
-				delete(id_copy, allocator)
-				return false, terr
-			}
-			resolved: string
-			if kind == .Hyperlink {
-				rcopy, cerr := strings.clone(tgt_s, allocator)
-				if cerr != nil {
-					delete(id_copy, allocator)
-					return false, cerr
-				}
-				resolved = rcopy
-			} else {
-				rres, rerr := xlsx_resolve_rel_target(base_dir, tgt_s, allocator)
-				if rerr != nil {
-					delete(id_copy, allocator)
-					if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
-						return false, ae
-					}
-					continue
-				}
-				resolved = rres
-			}
-			if _, aerr := append(rels, Xlsx_Sheet_Rel{id = id_copy, target = resolved, kind = kind}); aerr != nil {
-				delete(id_copy, allocator)
-				delete(resolved, allocator)
-				return false, aerr
-			}
-		}
+	Ctx :: struct {
+		base_dir: string,
+		rels:     ^[dynamic]Xlsx_Sheet_Rel,
 	}
+	c := Ctx{base_dir = base_dir, rels = rels}
+	on_rel :: proc(user: rawptr, attrs: []Xml_Attr, id_s, tgt_s, ts, tm: string, allocator: runtime.Allocator) -> tape.Error {
+		_ = attrs
+		c := (^Ctx)(user)
+		is_external := len(tm) > 0 && spell.ascii_eq_fold(tm, "External")
+		kind := Xlsx_Sheet_Rel_Kind.Other
+		switch {
+		case strings.has_suffix(ts, "/table"):           kind = .Table
+		case strings.has_suffix(ts, "/comments"):        kind = .Comments
+		case strings.has_suffix(ts, "/threadedComment"): kind = .Threaded_Comments
+		case strings.has_suffix(ts, "/drawing"):         kind = .Drawing
+		case strings.has_suffix(ts, "/vmlDrawing"):      kind = .Vml_Drawing
+		case strings.has_suffix(ts, "/pivotTable"):      kind = .Pivot_Table
+		case strings.has_suffix(ts, "/hyperlink"):       kind = .Hyperlink
+		}
+		if kind == .Other || (is_external && kind != .Hyperlink) {
+			return nil
+		}
+		id_copy := strings.clone(id_s, allocator) or_return
+		resolved: string
+		if kind == .Hyperlink {
+			rcopy, cerr := strings.clone(tgt_s, allocator)
+			if cerr != nil { delete(id_copy, allocator); return cerr }
+			resolved = rcopy
+		} else {
+			rres, rerr := xlsx_resolve_rel_target(c.base_dir, tgt_s, allocator)
+			if rerr != nil {
+				delete(id_copy, allocator)
+				if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae { return ae }
+				return nil
+			}
+			resolved = rres
+		}
+		if _, aerr := append(c.rels, Xlsx_Sheet_Rel{id = id_copy, target = resolved, kind = kind}); aerr != nil {
+			delete(id_copy, allocator)
+			delete(resolved, allocator)
+			return aerr
+		}
+		return nil
+	}
+	return xlsx_walk_rels_xml(xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator, &c, on_rel)
 }
 
 // Parses an Excel Table definition (`xl/tables/table*.xml`).
@@ -899,11 +1177,13 @@ xlsx_parse_table_xml :: proc(
 	}
 }
 
-// Parses legacy Excel cell notes (`xl/comments*.xml`) into `out`.
-@(private, require_results)
-xlsx_parse_comments_xml :: proc(
+// Shared parser for legacy comments (`xl/comments*.xml`) and threaded comments (`threadedComment*.xml`).
+@(private = "file", require_results)
+xlsx_parse_comments_common :: proc(
 	xml_bytes: []u8,
 	out: ^[dynamic]Xlsx_Comment_Item,
+	item_tag: string,
+	need_t: bool,
 	budget: tape.Budget,
 	max_depth: u64,
 	lax_utf8: bool,
@@ -921,15 +1201,10 @@ xlsx_parse_comments_xml :: proc(
 	defer delete(txt_buf)
 
 	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
-	in_comment := false
-	comment_depth := 0
-	in_text := false
-	text_depth := 0
-	in_t := false
-	t_depth := 0
+	in_item, in_text, in_t, cur_valid := false, false, false, false
+	item_depth, text_depth, t_depth := 0, 0, 0
 	cur_col := 0
 	cur_row := u32(0)
-	cur_valid := false
 
 	for {
 		tok := xml_next(&xr) or_return
@@ -939,44 +1214,33 @@ xlsx_parse_comments_xml :: proc(
 		#partial switch tok.kind {
 		case .Start_Elem:
 			loc := xml_tok_local(tok)
-			if !in_comment {
-				if loc == "comment" && !tok.self_closing {
-					in_comment = true
-					comment_depth = xr.depth
-					in_text = false
-					in_t = false
-					cur_valid = false
+			if !in_item {
+				if loc == item_tag && !tok.self_closing {
+					in_item, item_depth = true, xr.depth
+					in_text, in_t, cur_valid = false, false, false
 					clear(&txt_buf)
 					if ref_a, has_ref := xml_find_attr(xml_attrs(&xr), "ref"); has_ref {
 						rv := xml_attr_value(ref_a, &scratch) or_return
 						if c, r, rok := parse_cell_ref(rv); rok && r <= u64(MAX_SHEET_ROWS) {
-							cur_col = c
-							cur_row = u32(r)
-							cur_valid = true
+							cur_col, cur_row, cur_valid = c, u32(r), true
 						}
 					}
 				}
 			} else if !in_text {
-				if loc == "text" && !tok.self_closing && xr.depth == comment_depth + 1 {
-					in_text = true
-					text_depth = xr.depth
+				if loc == "text" && !tok.self_closing && xr.depth == item_depth + 1 {
+					in_text, text_depth = true, xr.depth
 				}
-			} else if !in_t {
+			} else if need_t && !in_t {
 				if loc == "t" && !tok.self_closing {
-					in_t = true
-					t_depth = xr.depth
+					in_t, t_depth = true, xr.depth
 				}
 			}
 		case .End_Elem:
-			if in_comment {
-				if in_t && xr.depth < t_depth {
-					in_t = false
-				}
-				if in_text && xr.depth < text_depth {
-					in_text = false
-				}
-				if xr.depth < comment_depth {
-					in_comment = false
+			if in_item {
+				if in_t && xr.depth < t_depth { in_t = false }
+				if in_text && xr.depth < text_depth { in_text = false }
+				if xr.depth < item_depth {
+					in_item = false
 					if cur_valid && len(txt_buf) > 0 {
 						cp := strings.clone(string(txt_buf[:]), allocator) or_return
 						if _, aerr := append(out, Xlsx_Comment_Item{col = cur_col, row = cur_row, text = cp}); aerr != nil {
@@ -987,7 +1251,7 @@ xlsx_parse_comments_xml :: proc(
 				}
 			}
 		case .Text:
-			if in_comment && in_text && in_t && cur_valid {
+			if in_item && in_text && (!need_t || in_t) && cur_valid {
 				if u64(len(txt_buf)) + u64(len(tok.text)) > mem_limit {
 					return false, tape.Exceeded{at = 0, kind = .Memory}
 				}
@@ -995,6 +1259,21 @@ xlsx_parse_comments_xml :: proc(
 			}
 		}
 	}
+}
+
+// Parses legacy Excel cell notes (`xl/comments*.xml`) into `out`.
+@(private, require_results)
+xlsx_parse_comments_xml :: proc(
+	xml_bytes: []u8,
+	out: ^[dynamic]Xlsx_Comment_Item,
+	budget: tape.Budget,
+	max_depth: u64,
+	lax_utf8: bool,
+	steps: ^u64,
+	step_limit: u64,
+	allocator: runtime.Allocator,
+) -> (tolerated: bool, err: tape.Error) {
+	return xlsx_parse_comments_common(xml_bytes, out, "comment", true, budget, max_depth, lax_utf8, steps, step_limit, allocator)
 }
 
 // Parses modern Excel threaded comments (`xl/threadedComments/threadedComment*.xml`) into `out`.
@@ -1009,77 +1288,5 @@ xlsx_parse_threaded_comments_xml :: proc(
 	step_limit: u64,
 	allocator: runtime.Allocator,
 ) -> (tolerated: bool, err: tape.Error) {
-	xr: Xml_Reader
-	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
-	defer xml_reader_destroy(&xr)
-
-	scratch := make([dynamic]u8, allocator)
-	defer delete(scratch)
-	txt_buf := make([dynamic]u8, allocator)
-	defer delete(txt_buf)
-
-	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
-	in_tc := false
-	tc_depth := 0
-	in_text := false
-	text_depth := 0
-	cur_col := 0
-	cur_row := u32(0)
-	cur_valid := false
-
-	for {
-		tok := xml_next(&xr) or_return
-		if tok.kind == .Eof {
-			return xr.tolerated, nil
-		}
-		#partial switch tok.kind {
-		case .Start_Elem:
-			loc := xml_tok_local(tok)
-			if !in_tc {
-				if loc == "threadedComment" && !tok.self_closing {
-					in_tc = true
-					tc_depth = xr.depth
-					in_text = false
-					cur_valid = false
-					clear(&txt_buf)
-					if ref_a, has_ref := xml_find_attr(xml_attrs(&xr), "ref"); has_ref {
-						rv := xml_attr_value(ref_a, &scratch) or_return
-						if c, r, rok := parse_cell_ref(rv); rok && r <= u64(MAX_SHEET_ROWS) {
-							cur_col = c
-							cur_row = u32(r)
-							cur_valid = true
-						}
-					}
-				}
-			} else if !in_text {
-				if loc == "text" && !tok.self_closing && xr.depth == tc_depth + 1 {
-					in_text = true
-					text_depth = xr.depth
-				}
-			}
-		case .End_Elem:
-			if in_tc {
-				if in_text && xr.depth < text_depth {
-					in_text = false
-				}
-				if xr.depth < tc_depth {
-					in_tc = false
-					if cur_valid && len(txt_buf) > 0 {
-						cp := strings.clone(string(txt_buf[:]), allocator) or_return
-						if _, aerr := append(out, Xlsx_Comment_Item{col = cur_col, row = cur_row, text = cp}); aerr != nil {
-							delete(cp, allocator)
-							return false, aerr
-						}
-					}
-				}
-			}
-		case .Text:
-			if in_tc && in_text && cur_valid {
-				if u64(len(txt_buf)) + u64(len(tok.text)) > mem_limit {
-					return false, tape.Exceeded{at = 0, kind = .Memory}
-				}
-				xml_unescape_append(&txt_buf, tok.text, tok.is_cdata, tok.has_amp) or_return
-			}
-		}
-	}
+	return xlsx_parse_comments_common(xml_bytes, out, "threadedComment", false, budget, max_depth, lax_utf8, steps, step_limit, allocator)
 }

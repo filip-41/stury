@@ -5,7 +5,6 @@ import "base:runtime"
 import "core:strings"
 import "core:time"
 import "stury:engine"
-import "stury:lang/jq"
 import "stury:lib/core/tape"
 import ops_edit "stury:lib/ops/edit"
 import "stury:lib/query"
@@ -38,11 +37,8 @@ Query_Options :: struct {
 	vars:            []Session_Var,
 	pos:             []Session_Pos,
 	aux:             []engine.Aux_Source,
-	preloaded_aux:   ^engine.Aux_Set, // optional pre-parsed aux sources reused across framed records
 	build_config:    string,
-	embed_host:      ^query.Embed_Host,
 	namespaces:      []Xpath_Ns_Binding,
-	fold:            bool,
 	hooks:           Session_Hooks,
 	stats:           ^engine.Exec_Stats,
 	source_file:     string,
@@ -117,7 +113,6 @@ extract_query_outcome :: proc(
 	eres: engine.Exec_Result,
 	budget: tape.Budget,
 	allocator: runtime.Allocator,
-	want_msg := true,
 ) -> (qerr: Query_Error, read_err: tape.Error, msg: string, msg_owned: bool) {
 	eff_res := eres
 	if eff_res.read_err == nil && s.merge.read_err != nil {
@@ -126,7 +121,7 @@ extract_query_outcome :: proc(
 	read_err = eff_res.read_err
 	inner_kind := (s.merge.err_query_kind if s.merge.has_err else w.err_query_kind) if (eff_res.err == .Failed || eff_res.err == .Write_Error) else Query_Error.None
 	qerr = map_exec_error(eff_res, inner_kind, budget)
-	if want_msg && (eff_res.err == .Failed || eff_res.err == .Write_Error) {
+	if eff_res.err == .Failed || eff_res.err == .Write_Error {
 		err_msg := s.merge.err_msg if s.merge.err_msg != "" else w.err_msg
 		if len(err_msg) > 0 {
 			if cl, cerr := strings.clone(err_msg, allocator); cerr == nil && len(cl) > 0 {
@@ -445,7 +440,6 @@ sql_eval :: proc(
 		budget_exceeded = opts.budget_exceeded,
 		vars            = opts.vars,
 		cancel          = opts.cancel,
-		embed_host      = opts.embed_host,
 		hooks           = opts.hooks,
 		want_paths      = opts.want_paths,
 		seed            = opts.read.seed,
@@ -462,7 +456,7 @@ sql_eval :: proc(
 		t_read               = t_read,
 		load_aux             = true,
 		disable_direct_extra = opts.want_paths || opts.cancel != nil || opts.hooks.value_emit != nil,
-		serial_eval          = opts.want_paths || (prog.exec_mode == .Pipeline && !can_par_pipe) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0,
+		serial_eval          = opts.want_paths || (prog.exec_mode == .Pipeline && !can_par_pipe) || merged_budget.memory > 0 || merged_budget.steps > 0,
 		emit                 = {fn = emit, data = emit_ctx},
 		sql_prog             = prog,
 		sql_framed           = is_framed,
@@ -530,15 +524,7 @@ xpath_eval :: proc(
 	doc, berr := engine.build(eff_src, spec, eff_read, allocator)
 	if berr != nil {
 		res.read_err = berr
-		_, is_exc := berr.(tape.Exceeded)
-		_, is_mem := berr.(runtime.Allocator_Error)
-		if is_exc {
-			res.err = .Exceeded
-		} else if is_mem {
-			res.err = .Exceeded if merged_budget.memory > 0 else .No_Memory
-		} else {
-			res.err = .Read_Error
-		}
+		res.err = map_exec_error({err = .Read_Error, read_err = berr}, .None, merged_budget)
 		return res
 	}
 	defer tape.destroy_document(&doc)
@@ -564,7 +550,6 @@ xpath_eval :: proc(
 	defer delete(bridge.buf)
 
 	qerr, emsg := xpath_eval_doc(prog, &h, &doc, d_block, xpath_api_cb, &bridge, {
-		fold       = opts.fold,
 		namespaces = opts.namespaces,
 		budget     = merged_budget,
 		cancel     = opts.cancel,
@@ -603,7 +588,6 @@ xpath_eval_doc :: proc(
 		return .Bad_Option, "invalid xpath evaluation arguments"
 	}
 	end, emsg := xpath.eval(prog, h, doc, d_block, tape.ROOT, emit, emit_ctx, {
-		fold       = opts.fold,
 		namespaces = opts.namespaces,
 		budget     = opts.budget,
 		cancel     = opts.cancel,
@@ -671,171 +655,15 @@ map_exec_error :: proc "contextless" (eres: engine.Exec_Result, inner: Query_Err
 	case .No_Memory:   return .Exceeded if budget.memory > 0 else .No_Memory
 	case .Unsupported: return .Bad_Option
 	case .Read_Error:
-		_, is_exc := eres.read_err.(tape.Exceeded)
-		return .Exceeded if is_exc else .Read_Error
+		#partial switch _ in eres.read_err {
+		case tape.Exceeded:           return .Exceeded
+		case runtime.Allocator_Error: return .Exceeded if budget.memory > 0 else .No_Memory
+		}
+		return .Read_Error
 	case .Failed:
 		return inner if (inner != .None && inner != .Stopped) else .Failed
 	case .Write_Error:
 		return inner if (inner != .None && inner != .Stopped) else .Write_Error
 	}
 	return .Failed
-}
-
-// Evaluates compiled jq update program `prog` against the current state of `ov` (preserving document-origin
-// provenance) and reconciles the single resulting value back onto `ov`.
-@(require_results)
-overlay_apply_jq :: proc(
-	ov: ^ops_edit.Overlay,
-	prog: ^Jq_Program,
-	budget := tape.Budget{},
-	allocator := context.allocator,
-) -> (res: Query_Result) {
-	res.allocator = allocator
-	if ov == nil || ov.base == nil {
-		res.err, res.message = .Bad_Option, "overlay_apply_jq requires an initialized overlay"
-		return res
-	}
-	if prog == nil || prog.prog == nil {
-		res.err, res.message = .Bad_Option, "nil jq program"
-		return res
-	}
-
-	h: query.Heap
-	query.heap_init(&h, allocator, budget.memory, clamp_depth(budget.depth))
-	defer query.heap_destroy(&h)
-
-	orig_base := ov.base
-	if len(orig_base.nodes) == 0 {
-		res.err, res.message = .Failed, "overlay base document is empty"
-		return res
-	}
-
-	// Build an evaluation view backed by a heap `Doc_Block` copy of `ov.base^` and keep that
-	// `Doc_Block` alive through `reconcile_overlay`. Binding `ov.base = reconcile_base` for the
-	// reconciliation call preserves base-document provenance (`&db.doc == ov.base`) for untouched
-	// nodes (Excel formulas, scalar formatting, YAML comments, and array LCS anchors).
-	reconcile_base: ^tape.Document
-	inp: query.Value
-	keep_ref := query.ABSENT
-	defer if keep_ref.kind != .Absent { query.release(&h, keep_ref) }
-
-	if ov.dirty {
-		ov_val, bdoc, ost := query.overlay_from_existing(&h, ov)
-		if ost != .Ok {
-			e := query.take_error(&h)
-			defer query.destroy_error(&h, &e)
-			res.err = .Exceeded if (e.kind == .Memory && budget.memory > 0) else (.No_Memory if e.kind == .Memory else .Failed)
-			return res
-		}
-		db_keep, dok := query.overlay_base_root(ov_val)
-		if !dok {
-			query.release(&h, ov_val)
-			res.err, res.message = .Failed, "failed to prepare overlay evaluation view"
-			return res
-		}
-		keep_ref = db_keep
-		inp = ov_val
-		reconcile_base = bdoc
-	} else {
-		ov_val, tmp_ov, ost := query.overlay_from_doc(&h, orig_base^, doc_owned = false)
-		if ost != .Ok {
-			res.err = .Exceeded if budget.memory > 0 else .No_Memory
-			return res
-		}
-		keep_ref = ov_val
-		doc_inp, dok := query.overlay_base_root(ov_val)
-		if !dok {
-			res.err, res.message = .Failed, "failed to prepare base document view"
-			return res
-		}
-		inp = doc_inp
-		reconcile_base = tmp_ov.base
-	}
-
-	Collect_Ctx :: struct {
-		outs: [dynamic]query.Value,
-		oom:  bool,
-	}
-	cctx := Collect_Ctx{outs = make([dynamic]query.Value, 0, 2, allocator)}
-	defer {
-		for v in cctx.outs { query.release(&h, v) }
-		delete(cctx.outs)
-	}
-
-	collect_cb :: proc(data: rawptr, v: query.Value, heap: ^query.Heap) -> bool {
-		c := (^Collect_Ctx)(data)
-		if len(c.outs) >= 2 {
-			query.release(heap, v)
-			return false
-		}
-		if _, aerr := append(&c.outs, v); aerr != nil {
-			query.release(heap, v)
-			c.oom = true
-			return false
-		}
-		return true
-	}
-
-	run: jq.Run
-	steps := int(min(budget.steps, u64(max(int)))) if budget.steps > 0 else 0
-	jq.run_init(&run, prog.prog, &h, nil, jq.Run_Options{steps = steps, keep_origins = true})
-	defer jq.run_destroy(&run)
-
-	end := jq.run_value(&run, inp, collect_cb, &cctx)
-	if cctx.oom {
-		res.err = .No_Memory
-		return res
-	}
-	switch end {
-	case .Done:
-	case .Stopped:
-		if len(cctx.outs) > 1 {
-			res.err, res.message = .Failed, "jq update filter must produce exactly 1 output"
-			return res
-		}
-		res.err = .Stopped
-		return res
-	case .Halted:
-		res.err = .Halted
-		hs := jq.run_halt(&run)
-		if msg := session_format_halt_text(&h, hs, allocator); len(msg) > 0 {
-			res.message, res.message_owned = msg, true
-		} else {
-			res.message = "jq update program halted"
-		}
-		return res
-	case .Tainted:
-		res.err, res.message = .Tainted, "partial document read miss"
-		return res
-	case .Failed:
-		e := query.take_error(&h)
-		defer query.destroy_error(&h, &e)
-		if e.kind == .Budget || e.kind == .Depth || (e.kind == .Memory && budget.memory > 0) {
-			res.err = .Exceeded
-		} else if e.kind == .Memory {
-			res.err = .No_Memory
-		} else {
-			res.err = .Failed
-		}
-		if msg := jq.error_message(&h, &e, allocator); len(msg) > 0 {
-			res.message, res.message_owned = msg, true
-		} else if len(e.detail) > 0 {
-			if cl, cerr := strings.clone(e.detail, allocator); cerr == nil && len(cl) > 0 {
-				res.message, res.message_owned = cl, true
-			}
-		}
-		return res
-	}
-
-	if len(cctx.outs) != 1 {
-		res.err, res.message = .Failed, "jq update filter must produce exactly 1 output"
-		return res
-	}
-	ov.base = reconcile_base
-	defer ov.base = orig_base
-	if rerr := query.reconcile_overlay(&h, ov, cctx.outs[0]); rerr != nil {
-		res.edit_err = rerr
-		return res
-	}
-	return res
 }

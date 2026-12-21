@@ -53,7 +53,7 @@ walk_tree :: proc(
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	when H == build.Builder {
 		if regs.c == 0 && opts.budget.nodes == 0 && opts.budget.memory == 0 && opts.dups != .Refuse && len(src) < 0x3FFF_FFFF {
-			v: Verdict
+			v: hook.Walk_Result
 			mdups, fb: bool
 			if opts.dups == .Last || opts.dups == .First {
 				v, mdups, fb = parse_ini_direct(h, regs, src, opts, tree_alloc, true)
@@ -64,14 +64,7 @@ walk_tree :: proc(
 				if v != 0 {
 					return v
 				}
-				h.doc.flags += {.Styles}
-				if len(h.doc.nodes) > 0 {
-					h.doc.present += {.Style}
-				}
-				if mdups {
-					h.doc.flags += {.Dropped}
-				}
-				return 0
+				return finish_builder_flags(h, mdups)
 			}
 			clear(&h.counts)
 			regs.a = u64(uintptr(raw_data(h.doc.nodes)))
@@ -79,19 +72,13 @@ walk_tree :: proc(
 	}
 
 	t: Ini_Tree
-	tree_init(&t, src, tree_alloc, pre_size = (H != hook.No_Hooks && opts.budget.memory == 0))
+	tree_init(&t, src, tree_alloc, pre_size = (H != hook.No_Hooks && opts.budget.memory == 0 && opts.budget.nodes == 0))
 	defer tree_destroy(&t)
 
-	// Partial `.Rooms` hooks (e.g. `Scanner`) enforce `Budget.nodes` on kept nodes themselves;
-	// `validate`, `build`, and non-`.Rooms` hooks enforce it during parse after `.Refuse` duplicate checks.
-	parse_opts := opts
-	when .Rooms in C && H != build.Builder {
-		parse_opts.budget.nodes = 0
-	}
 	when H == hook.No_Hooks {
-		return parse_ini(&t, src, parse_opts, true)
+		return parse_ini(&t, src, opts, true)
 	}
-	if v := parse_ini(&t, src, parse_opts, false); v != 0 {
+	if v := parse_ini(&t, src, opts, false); v != 0 {
 		return v
 	}
 
@@ -107,13 +94,7 @@ walk_tree :: proc(
 
 	r := emit_root(&w, &hs, on)
 	when H == build.Builder {
-		h.doc.flags += {.Styles}
-		if len(h.doc.nodes) > 0 {
-			h.doc.present += {.Style}
-		}
-		if t.maybe_dups {
-			h.doc.flags += {.Dropped}
-		}
+		_ = finish_builder_flags(h, t.maybe_dups)
 	}
 	if u8(r) == hook.WALK_STOPPED && w.failed {
 		return hook.walk_result(u64(r) >> 16, hook.WALK_NO_MEMORY)
@@ -122,13 +103,20 @@ walk_tree :: proc(
 }
 
 @(private = "file")
-stopped :: #force_inline proc "contextless" (at: u64) -> hook.Walk_Result {
-	return hook.walk_result(at, hook.WALK_STOPPED)
+finish_builder_flags :: #force_inline proc "contextless" (h: ^build.Builder, maybe_dups: bool) -> hook.Walk_Result {
+	h.doc.flags += {.Styles}
+	if len(h.doc.nodes) > 0 {
+		h.doc.present += {.Style}
+	}
+	if maybe_dups {
+		h.doc.flags += {.Dropped}
+	}
+	return 0
 }
 
 @(private = "file")
 comment_token :: #force_inline proc "contextless" (c: Comment, role: tape.Role) -> tape.Token {
-	return {lo = c.lo, n = c.n, kind = .Plain, role = role, spelling = tape.fact_spelling(1, 0)}
+	return {lo = u64(c.lo), n = c.n, kind = .Plain, role = role, spelling = tape.fact_spelling(1, 0)}
 }
 
 @(private)
@@ -139,7 +127,7 @@ give :: #force_inline proc(
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> hook.Action {
 	when .Rooms in C {
-		if t.kind != .End && t.role <= .Key && uintptr(hs.a) == w.rooms && !grow_room(w, hs, t.lo) {
+		if t.kind != .End && t.role <= .Key && uintptr(hs.a) == w.rooms && !hook.rooms_need(w, hs, t.lo) {
 			return .Stop
 		}
 	}
@@ -153,17 +141,6 @@ give :: #force_inline proc(
 	a: hook.Action
 	hs^, a = on(w.hooks, hs^, t)
 	return a
-}
-
-@(private = "file", cold)
-grow_room :: #force_no_inline proc "contextless" (w: ^Walk($H, $C), hs: ^hook.Regs, at: u64) -> bool {
-	when .Rooms in C {
-		if !hook.rooms_grow(w.hooks, hs, at) {
-			return false
-		}
-		w.rooms = hook.rooms_end(w.hooks)
-	}
-	return true
 }
 
 @(private = "file", cold)
@@ -183,11 +160,18 @@ give_comments :: #force_inline proc(
 	from, count: u32,
 	role: tape.Role,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+	$CHECKED: bool,
 ) -> (hook.Walk_Result, bool) #no_bounds_check {
 	for k in 0 ..< count {
 		c := w.tree.comments[from + k]
-		if give(w, hs, comment_token(c, role), on) == .Stop {
-			return stopped(c.lo + u64(c.n)), true
+		when CHECKED {
+			a := give(w, hs, comment_token(c, role), on)
+		} else {
+			a: hook.Action
+			hs^, a = on(w.hooks, hs^, comment_token(c, role))
+		}
+		if a == .Stop {
+			return hook.walk_result(u64(c.lo) + u64(c.n), hook.WALK_STOPPED), true
 		}
 	}
 	return 0, false
@@ -199,9 +183,18 @@ give_inline :: #force_inline proc(
 	hs: ^hook.Regs,
 	c: Comment,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+	$CHECKED: bool,
 ) -> (hook.Walk_Result, bool) {
-	if c.n != 0 && give(w, hs, comment_token(c, .Comment_Inline), on) == .Stop {
-		return stopped(c.lo + u64(c.n)), true
+	if c.n != 0 {
+		when CHECKED {
+			a := give(w, hs, comment_token(c, .Comment_Inline), on)
+		} else {
+			a: hook.Action
+			hs^, a = on(w.hooks, hs^, comment_token(c, .Comment_Inline))
+		}
+		if a == .Stop {
+			return hook.walk_result(u64(c.lo) + u64(c.n), hook.WALK_STOPPED), true
+		}
 	}
 	return 0, false
 }
@@ -235,7 +228,7 @@ emit_root :: proc(
 
 	if t.root_notes != 0 {
 		rn := t.notes[t.root_notes - 1]
-		if r, stop := give_comments(w, hs, rn.head, rn.heads, .Comment, on); stop {
+		if r, stop := give_comments(w, hs, rn.head, rn.heads, .Comment, on, true); stop {
 			return r
 		}
 	}
@@ -260,7 +253,7 @@ handle_root_action :: proc(
 		case .Skip:
 			end_tok := tape.Token{lo = u64(len(w.tree.src)), kind = .End}
 			if give(w, hs, end_tok, on) == .Stop {
-				return stopped(end_tok.lo)
+				return hook.walk_result(end_tok.lo, hook.WALK_STOPPED)
 			}
 			return 0
 		case .Rest:
@@ -277,7 +270,7 @@ handle_root_action :: proc(
 			}
 		}
 	}
-	return stopped(root_tok.lo)
+	return hook.walk_result(root_tok.lo, hook.WALK_STOPPED)
 }
 
 @(private = "file")
@@ -298,23 +291,18 @@ emit_root_body :: proc(
 		sec := &t.sections[sec_i]
 		if sec.notes != 0 {
 			sn := t.notes[sec.notes - 1]
-			if r, stop := give_comments(w, hs, sn.head, sn.heads, .Comment, on); stop {
+			if r, stop := give_comments(w, hs, sn.head, sn.heads, .Comment, on, true); stop {
 				return r
 			}
 		}
 		ka := give(w, hs, sec.key, on)
 		if ka == .Stop {
-			return stopped(sec.key.lo + u64(sec.key.n))
+			return hook.walk_result(sec.key.lo + u64(sec.key.n), hook.WALK_STOPPED)
 		}
 		if ka == .Skip {
-			if sec.notes != 0 {
-				if r, stop := give_inline(w, hs, t.notes[sec.notes - 1].inline, on); stop {
-					return r
-				}
-			}
 			continue
 		}
-		sec_tok := tape.Token{lo = sec.open_lo, kind = .Object, role = .Value}
+		sec_tok := tape.Token{lo = u64(sec.open_lo), kind = .Object, role = .Value}
 		sa := give(w, hs, sec_tok, on)
 		if sa != .Next {
 			r, done := handle_section_action(w, hs, sa, u32(sec_i), sec_tok, on)
@@ -327,25 +315,25 @@ emit_root_body :: proc(
 			}
 		}
 		if sec.notes != 0 {
-			if r, stop := give_inline(w, hs, t.notes[sec.notes - 1].inline, on); stop {
+			if r, stop := give_inline(w, hs, t.notes[sec.notes - 1].inline, on, true); stop {
 				return r
 			}
 		}
 	}
 	// 3. Root foot comments and close
 	if t.root_foot_n > 0 {
-		if r, stop := give_comments(w, hs, t.root_foot_lo, t.root_foot_n, .Comment_Foot, on); stop {
+		if r, stop := give_comments(w, hs, t.root_foot_lo, t.root_foot_n, .Comment_Foot, on, true); stop {
 			return r
 		}
 	}
 	end_tok := tape.Token{lo = u64(len(t.src)), kind = .End}
 	if give(w, hs, end_tok, on) == .Stop {
-		return stopped(end_tok.lo)
+		return hook.walk_result(end_tok.lo, hook.WALK_STOPPED)
 	}
 	return 0
 }
 
-@(private = "file")
+@(private)
 handle_section_action :: proc(
 	w: ^Walk($H, $C),
 	hs: ^hook.Regs,
@@ -357,24 +345,24 @@ handle_section_action :: proc(
 	when .Skips in C {
 		#partial switch a {
 		case .Skip:
-			end_tok := tape.Token{lo = w.tree.sections[sec_idx].close_hi, kind = .End}
+			end_tok := tape.Token{lo = u64(w.tree.sections[sec_idx].close_hi), kind = .End}
 			if give(w, hs, end_tok, on) == .Stop {
-				return stopped(end_tok.lo), true
+				return hook.walk_result(end_tok.lo, hook.WALK_STOPPED), true
 			}
 			return 0, false
 		case .Rest:
 			return 0, true
 		case .Keep:
 			when .Keeps in C {
-				return keep_section(w, hs, sec_idx, sec_tok, false, on)
+				return keep_container(w, hs, sec_idx, sec_tok, false, false, on)
 			}
 		case .Keep_Stubs:
 			when .Keeps in C {
-				return keep_section(w, hs, sec_idx, sec_tok, true, on)
+				return keep_container(w, hs, sec_idx, sec_tok, false, true, on)
 			}
 		}
 	}
-	return stopped(sec_tok.lo), true
+	return hook.walk_result(sec_tok.lo, hook.WALK_STOPPED), true
 }
 
 @(private)
@@ -391,9 +379,9 @@ emit_section_body :: proc(
 			return r, true
 		}
 	}
-	end_tok := tape.Token{lo = sec.close_hi, kind = .End}
+	end_tok := tape.Token{lo = u64(sec.close_hi), kind = .End}
 	if give(w, hs, end_tok, on) == .Stop {
-		return stopped(end_tok.lo), true
+		return hook.walk_result(end_tok.lo, hook.WALK_STOPPED), true
 	}
 	return 0, false
 }
@@ -409,29 +397,29 @@ emit_entry :: #force_inline proc(
 	ent := &t.entries[e_idx]
 	if ent.notes != 0 {
 		en := t.notes[ent.notes - 1]
-		if r, stop := give_comments(w, hs, en.head, en.heads, .Comment, on); stop {
+		if r, stop := give_comments(w, hs, en.head, en.heads, .Comment, on, true); stop {
 			return r, true
 		}
 	}
 	ka := give(w, hs, ent.key, on)
 	if ka == .Stop {
-		return stopped(ent.key.lo + u64(ent.key.n)), true
+		return hook.walk_result(ent.key.lo + u64(ent.key.n), hook.WALK_STOPPED), true
 	}
 	if ka != .Skip {
 		if give(w, hs, ent.val, on) == .Stop {
-			return stopped(ent.val.lo + u64(ent.val.n)), true
+			return hook.walk_result(ent.val.lo + u64(ent.val.n), hook.WALK_STOPPED), true
 		}
-	}
-	if ent.notes != 0 {
-		if r, stop := give_inline(w, hs, t.notes[ent.notes - 1].inline, on); stop {
-			return r, true
+		if ent.notes != 0 {
+			if r, stop := give_inline(w, hs, t.notes[ent.notes - 1].inline, on, true); stop {
+				return r, true
+			}
 		}
 	}
 	return 0, false
 }
 
 // Handles `.Keep` / `.Keep_Stubs` on the root or a section object.
-@(private = "file")
+@(private)
 keep_container :: #force_inline proc(
 	w: ^Walk($H, $C),
 	hs: ^hook.Regs,
@@ -448,18 +436,6 @@ keep_container :: #force_inline proc(
 	} else {
 		return keep_container_walk(Inner, intrinsics.type_polymorphic_record_parameter_value(K, 1), intrinsics.type_polymorphic_record_parameter_value(K, 2), w, hs, sec_idx, open_tok, IS_ROOT, on)
 	}
-}
-
-@(private)
-keep_section :: #force_inline proc(
-	w: ^Walk($H, $C),
-	hs: ^hook.Regs,
-	sec_idx: u32,
-	sec_tok: tape.Token,
-	$STUBS: bool,
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> (r: hook.Walk_Result, done: bool) {
-	return keep_container(w, hs, sec_idx, sec_tok, false, STUBS, on)
 }
 
 @(private = "file")
@@ -487,7 +463,7 @@ keep_container_walk :: proc(
 	}
 	stop := false
 	if give(&iw, hs, open_tok, inner_on) == .Stop {
-		r, stop = stopped(open_tok.lo), true
+		r, stop = hook.walk_result(open_tok.lo, hook.WALK_STOPPED), true
 	} else {
 		when IS_ROOT {
 			r = emit_root_body(&iw, hs, inner_on)
@@ -505,10 +481,10 @@ keep_container_walk :: proc(
 	if stop {
 		return r, true
 	}
-	end_lo := u64(len(w.tree.src)) when IS_ROOT else w.tree.sections[sec_idx].close_hi
+	end_lo := u64(len(w.tree.src)) when IS_ROOT else u64(w.tree.sections[sec_idx].close_hi)
 	end_tok := tape.Token{lo = end_lo, kind = .End}
 	if give(w, hs, end_tok, on) == .Stop {
-		return stopped(end_tok.lo), true
+		return hook.walk_result(end_tok.lo, hook.WALK_STOPPED), true
 	}
 	return 0, false
 }
@@ -537,7 +513,7 @@ emit_builder_direct :: proc(t: ^Ini_Tree, hs: ^hook.Regs, total_nodes: int) -> h
 		sec := &sections[sec_i]
 		dst[di] = sec.key
 		dst[di + 1] = tape.Node{
-			lo       = sec.open_lo,
+			lo       = u64(sec.open_lo),
 			n        = 1 + 2 * sec.count,
 			kind     = .Object,
 			role     = .Value,
@@ -555,43 +531,6 @@ emit_builder_direct :: proc(t: ^Ini_Tree, hs: ^hook.Regs, total_nodes: int) -> h
 	return 0
 }
 
-@(private = "file")
-fast_give_comments :: #force_inline proc "contextless" (
-	h: ^build.Builder,
-	s: ^hook.Regs,
-	comments: [^]Comment,
-	from, count: u32,
-	role: tape.Role,
-	$on: proc "contextless" (h: ^build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> (hook.Walk_Result, bool) #no_bounds_check {
-	for k in 0 ..< count {
-		c := comments[from + k]
-		a: hook.Action
-		s^, a = on(h, s^, comment_token(c, role))
-		if a == .Stop {
-			return stopped(c.lo + u64(c.n)), true
-		}
-	}
-	return 0, false
-}
-
-@(private = "file")
-fast_give_inline :: #force_inline proc "contextless" (
-	h: ^build.Builder,
-	s: ^hook.Regs,
-	ic: Comment,
-	$on: proc "contextless" (h: ^build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> (hook.Walk_Result, bool) {
-	if ic.n != 0 {
-		a: hook.Action
-		s^, a = on(h, s^, comment_token(ic, .Comment_Inline))
-		if a == .Stop {
-			return stopped(ic.lo + u64(ic.n)), true
-		}
-	}
-	return 0, false
-}
-
 // Pre-sized fast emitter for `build.Builder` (no per-token room or level checks).
 @(private = "file")
 emit_builder_fast :: proc(
@@ -606,7 +545,6 @@ emit_builder_fast :: proc(
 	sections := raw_data(t.sections)
 	when HAS_NOTES {
 		notes := raw_data(t.notes)
-		comments := raw_data(t.comments)
 	}
 	s := hs^
 	defer hs^ = s
@@ -614,7 +552,7 @@ emit_builder_fast :: proc(
 	when HAS_NOTES {
 		if t.root_notes != 0 {
 			rn := notes[t.root_notes - 1]
-			if r, stop := fast_give_comments(h, &s, comments, rn.head, rn.heads, .Comment, on); stop {
+			if r, stop := give_comments(w, &s, rn.head, rn.heads, .Comment, on, false); stop {
 				return r
 			}
 		}
@@ -626,7 +564,7 @@ emit_builder_fast :: proc(
 		when HAS_NOTES {
 			if ent.notes != 0 {
 				en := notes[ent.notes - 1]
-				if r, stop := fast_give_comments(h, &s, comments, en.head, en.heads, .Comment, on); stop {
+				if r, stop := give_comments(w, &s, en.head, en.heads, .Comment, on, false); stop {
 					return r
 				}
 			}
@@ -635,7 +573,7 @@ emit_builder_fast :: proc(
 		s, _ = on(h, s, ent.val)
 		when HAS_NOTES {
 			if ent.notes != 0 {
-				if r, stop := fast_give_inline(h, &s, notes[ent.notes - 1].inline, on); stop {
+				if r, stop := give_inline(w, &s, notes[ent.notes - 1].inline, on, false); stop {
 					return r
 				}
 			}
@@ -647,19 +585,19 @@ emit_builder_fast :: proc(
 		when HAS_NOTES {
 			if sec.notes != 0 {
 				sn := notes[sec.notes - 1]
-				if r, stop := fast_give_comments(h, &s, comments, sn.head, sn.heads, .Comment, on); stop {
+				if r, stop := give_comments(w, &s, sn.head, sn.heads, .Comment, on, false); stop {
 					return r
 				}
 			}
 		}
 		s, _ = on(h, s, sec.key)
-		s, _ = on(h, s, tape.Token{lo = sec.open_lo, kind = .Object, role = .Value})
+		s, _ = on(h, s, tape.Token{lo = u64(sec.open_lo), kind = .Object, role = .Value})
 		for e := sec.first; e != NIL; e = entries[e].next {
 			ent := &entries[e]
 			when HAS_NOTES {
 				if ent.notes != 0 {
 					en := notes[ent.notes - 1]
-					if r, stop := fast_give_comments(h, &s, comments, en.head, en.heads, .Comment, on); stop {
+					if r, stop := give_comments(w, &s, en.head, en.heads, .Comment, on, false); stop {
 						return r
 					}
 				}
@@ -668,16 +606,16 @@ emit_builder_fast :: proc(
 			s, _ = on(h, s, ent.val)
 			when HAS_NOTES {
 				if ent.notes != 0 {
-					if r, stop := fast_give_inline(h, &s, notes[ent.notes - 1].inline, on); stop {
+					if r, stop := give_inline(w, &s, notes[ent.notes - 1].inline, on, false); stop {
 						return r
 					}
 				}
 			}
 		}
-		s, _ = on(h, s, tape.Token{lo = sec.close_hi, kind = .End})
+		s, _ = on(h, s, tape.Token{lo = u64(sec.close_hi), kind = .End})
 		when HAS_NOTES {
 			if sec.notes != 0 {
-				if r, stop := fast_give_inline(h, &s, notes[sec.notes - 1].inline, on); stop {
+				if r, stop := give_inline(w, &s, notes[sec.notes - 1].inline, on, false); stop {
 					return r
 				}
 			}
@@ -686,7 +624,7 @@ emit_builder_fast :: proc(
 
 	when HAS_NOTES {
 		if t.root_foot_n > 0 {
-			if r, stop := fast_give_comments(h, &s, comments, t.root_foot_lo, t.root_foot_n, .Comment_Foot, on); stop {
+			if r, stop := give_comments(w, &s, t.root_foot_lo, t.root_foot_n, .Comment_Foot, on, false); stop {
 				return r
 			}
 		}

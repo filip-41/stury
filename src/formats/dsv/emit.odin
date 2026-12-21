@@ -1,6 +1,7 @@
 package dsv
 
 import "base:intrinsics"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -28,15 +29,8 @@ emit :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.
 		}
 	}
 	when .Rooms in C {
-		if kind != .End && role <= .Key && (role != .Key || .Unkeyed not_in C) && uintptr(hs.a) == w.rooms {
-			// The growth takes a copy of the registers, so their address reaches no call.
-			grown := hs^
-			ok := hook.rooms_grow(w.h, &grown, lo)
-			hs^ = grown
-			if !ok {
-				return .Stop
-			}
-			w.rooms = hook.rooms_end(w.h)
+		if !hook.room_ensure(w.h, hs, t, &w.rooms, .Unkeyed in C) {
+			return .Stop
 		}
 	}
 	a: hook.Action
@@ -48,29 +42,13 @@ emit :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.
 @(private = "file")
 give_kept :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.Regs, t: tape.Token) -> hook.Action {
 	when .Keeps in C {
-		K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-		Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-		IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-		when .Rooms in IC {
-			inner := (^Inner)(hook.keeps_inner(w.h))
-			if t.kind != .End && t.role <= .Key && uintptr(hs.a) == hook.rooms_end(inner) {
-				grown := hs^
-				ok := hook.rooms_grow(inner, &grown, t.lo)
-				hs^ = grown
-				if !ok {
-					return .Stop
-				}
-				when .Rooms in C {
-					// The inner hook's room may be the hook's own.
-					w.rooms = hook.rooms_end(w.h)
-				}
-			}
+		a, ok := hook.kept_emit(w.h, hs, t, w.keep == .Stubs)
+		if !ok {
+			return .Stop
 		}
-		a: hook.Action
-		if w.keep == .Stubs {
-			hs^, a = hook.keeps_give(w.h, hs^, t, true)
-		} else {
-			hs^, a = hook.keeps_give(w.h, hs^, t, false)
+		when .Rooms in C {
+			// The inner hook's room may be the hook's own.
+			w.rooms = hook.rooms_end(w.h)
 		}
 		return a
 	} else {
@@ -91,7 +69,7 @@ open_text :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: 
 			return
 		}
 	}
-	if !level_room(w, hs, lo) {
+	if !hook.levels_ensure(w.h, int(hs.c) + 1, hs, lo, &w.rooms) {
 		return hook.walk_result(lo, hook.WALK_NO_MEMORY), true
 	}
 	a := emit(w, hs, lo, 0, .Array, .Value, 0, on)
@@ -115,27 +93,6 @@ open_text :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: 
 		return stopped(lo, 0), true
 	}
 	return 0, false
-}
-
-// Grows the levels of a hook with `.Levels` to hold the level of a container opened at `at`. False when the growth is
-// refused.
-@(private = "file")
-level_room :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
-	when .Levels in C {
-		if hook.levels_held(w.h) <= int(hs.c) {
-			grown := hs^
-			ok := hook.levels_grow(w.h, int(hs.c) + 1, &grown, at)
-			hs^ = grown
-			if !ok {
-				return false
-			}
-			when .Rooms in C {
-				// Growing the hook's levels may have grown its room.
-				w.rooms = hook.rooms_end(w.h)
-			}
-		}
-	}
-	return true
 }
 
 // Out-of-line `open_text` for `pass_with`, keeping comment/options setup out of every `pass_with` body.
@@ -212,9 +169,18 @@ give_comments :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C)
 // given so the pass holds none of them. A text with no record after its header holds them as its foot.
 @(private = "file", cold)
 give_head_comments :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, comment: u8, hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, done: bool) {
-	start := int(text_start(src, 0))
+	start := int(spell.text_start(src, 0))
 	header := record_start(src, start, comment)
-	if header == len(src) || record_start(src, scan_record(src, header, 0, S, w.delim).line_end + 1, comment) >= len(src) {
+	next_rec := record_start(src, scan_record(src, header, 0, S, w.delim).line_end + 1, comment) if header < len(src) else len(src)
+	if header == len(src) || next_rec >= len(src) || (src[next_rec] == '\r' && next_rec + 1 == len(src)) {
+		return 0, false
+	}
+	for i := start; i < header; i += 1 {
+		if src[i] == '\r' && (i + 1 >= len(src) || src[i + 1] != '\n') {
+			return 0, false
+		}
+	}
+	if at, _, _ := span_fault(src, start, header); at >= 0 {
 		return 0, false
 	}
 	w.held, w.given = start + 1, header
@@ -238,7 +204,7 @@ open_record :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src
 	when .Levels in C {
 		// The first record opens the walk's deepest level.
 		if !w.leveled {
-			if !level_room(w, hs, u64(rec_lo)) {
+			if !hook.levels_ensure(w.h, int(hs.c) + 1, hs, u64(rec_lo), &w.rooms) {
 				return hook.walk_result(u64(rec_lo), hook.WALK_NO_MEMORY), true
 			}
 			w.leveled = true

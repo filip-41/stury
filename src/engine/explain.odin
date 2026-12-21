@@ -3,6 +3,7 @@ package engine
 import "core:fmt"
 import "core:strings"
 import "core:time"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -337,7 +338,7 @@ format_source_demand :: proc(b: ^strings.Builder, s: ^query.Source_Demand) {
 append_step_text :: proc(b: ^strings.Builder, s: tape.Step, bracket_quote := false, show_bounds := true) {
 	switch step in s {
 	case tape.Name:
-		if is_simple_ident(string(step)) {
+		if spell.is_simple_ident(string(step)) {
 			strings.write_byte(b, '.')
 			strings.write_string(b, string(step))
 		} else if bracket_quote {

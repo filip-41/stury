@@ -73,6 +73,22 @@ format_finds_a_close_end :: proc(t: ^testing.T) {
 		end, ok := doc.format.close_end(&doc, at)
 		testing.expectf(t, ok && c.src[:end] == c.closed, "%q: %q", c.src, c.src[:end])
 	}
+	drop_doc, _ := json.build(transmute([]u8)string(`{"o":{"a":1,"b":2,"a":"]"},"z":3}`), .Json, {dups = .First})
+	defer tape.destroy(&drop_doc)
+	dlo, dhi, dok := tape.node_raw_span(&drop_doc, 2)
+	testing.expectf(t, dok && string(drop_doc.src[dlo:dhi]) == `{"a":1,"b":2,"a":"]"}`, "dropped: %v %q", dok, drop_doc.src[dlo:dhi])
+	d_part, _ := tape.demand_of([][]tape.Step{{tape.Name("a"), tape.Index(0)}}, allocator = context.temp_allocator)
+	part_doc, _ := json.scan(transmute([]u8)string(`{"a":[1,2,{"x":[3]},4],"b":9}`), &d_part)
+	defer tape.destroy(&part_doc)
+	plo, phi, pok := tape.node_raw_span(&part_doc, 2)
+	testing.expectf(t, pok && string(part_doc.src[plo:phi]) == `[1,2,{"x":[3]},4]`, "partial: %v %q", pok, part_doc.src[plo:phi])
+	stop_doc := drop_doc
+	stop_doc.root_close = 0
+	_, stop_ok := stop_doc.format.close_end(&stop_doc, tape.ROOT)
+	testing.expect(t, !stop_ok)
+	when size_of(int) == 4 {
+		testing.expect_value(t, drop_doc.format.room(nil, tape.Node{kind = .String, n = 0x4000_0000, spelling = tape.SPELLING_LAX}, nil), -1)
+	}
 }
 
 // The node readers of a binding: a key's span and escape, a number's form and exact value, and whether a text is
@@ -192,23 +208,19 @@ write_rows_deep_nesting_past_stack_limit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	depth :: 150
-	b := strings.builder_make(context.temp_allocator)
-	for lvl in 0 ..< depth {
-		if lvl % 2 == 0 {
-			strings.write_string(&b, `{"k":`)
-		} else {
-			strings.write_byte(&b, '[')
+	build_deep := proc(depth: int, lead, tail: string) -> string {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, lead)
+		for lvl in 0 ..< depth {
+			strings.write_string(&b, `{"k":` if lvl % 2 == 0 else "[")
 		}
-	}
-	strings.write_string(&b, `"leaf"`)
-	for lvl := depth - 1; lvl >= 0; lvl -= 1 {
-		if lvl % 2 == 0 {
-			strings.write_byte(&b, '}')
-		} else {
-			strings.write_byte(&b, ']')
+		strings.write_string(&b, tail)
+		for lvl := depth - 1; lvl >= 0; lvl -= 1 {
+			strings.write_byte(&b, '}' if lvl % 2 == 0 else ']')
 		}
+		return strings.to_string(b)
 	}
-	src := strings.to_string(b)
+	src := build_deep(depth, "", `"leaf"`)
 	doc, berr := json.build(transmute([]u8)src)
 	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
@@ -231,26 +243,8 @@ write_rows_deep_nesting_past_stack_limit :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Same deep nesting with comments so `rows_fact_value` and `rows_fact_close` also exercise stack growth past 64.
-	bc := strings.builder_make(context.temp_allocator)
-	strings.write_string(&bc, "/* lead */\n")
-	for lvl in 0 ..< depth {
-		if lvl % 2 == 0 {
-			strings.write_string(&bc, `{"k":`)
-		} else {
-			strings.write_byte(&bc, '[')
-		}
-	}
-	strings.write_string(&bc, `"leaf" // inline`)
-	strings.write_byte(&bc, '\n')
-	for lvl := depth - 1; lvl >= 0; lvl -= 1 {
-		if lvl % 2 == 0 {
-			strings.write_byte(&bc, '}')
-		} else {
-			strings.write_byte(&bc, ']')
-		}
-	}
-	csrc := strings.to_string(bc)
+	// Same deep nesting with comments so `write_tree_for` also exercises stack growth past 64.
+	csrc := build_deep(depth, "/* lead */\n", "\"leaf\" // inline\n")
 	cdoc, cberr := json.build(transmute([]u8)csrc, .Jsonc)
 	defer tape.destroy(&cdoc)
 	testing.expect_value(t, cberr, nil)
@@ -325,7 +319,10 @@ write_held_span_ascii_and_comments :: proc(t: ^testing.T) {
 	c5_out, c5_dropped, c5_werr := json.write(&c5_doc, .Json5, {ascii = true})
 	defer delete(c5_out)
 	testing.expect_value(t, c5_werr, nil)
-	testing.expect(t, .Comment_Inline in c5_dropped, "expected U+2028 block inline comment before second inline comment to be dropped")
+	testing.expect(t, .Comment_Inline not_in c5_dropped, "G068-F02: ascii json5 escapes U+2028 so inline comment stays")
+	c5_no, c5_nd, c5_nerr := json.write(&c5_doc, .Json5)
+	defer delete(c5_no)
+	testing.expect(t, c5_nerr == nil && .Comment_Inline in c5_nd)
 	c5_back, c5_berr := json.build(c5_out, .Json5)
 	defer tape.destroy(&c5_back)
 	testing.expectf(t, c5_berr == nil, "ascii json5 comments did not roundtrip: %v in %s", c5_berr, c5_out)
@@ -372,7 +369,7 @@ write_dense_bypass_and_refusals :: proc(t: ^testing.T) {
 }
 
 // Exercises `write.room` returning `nil` (via a short-returning resize allocator) across `write_dense`, `write_rows`,
-// `write_tree`, `put_ascii_text`, `put_json5_as_json`, `put_ascii_comment`, and `json.token` single-pass UTF-8 rollback.
+// `write_tree`, `put_ascii_span`, and `put_json5_as_json`.
 @(test)
 write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -384,12 +381,7 @@ write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
 	strings.builder_init(&sb)
 	defer strings.builder_destroy(&sb)
 	strings.write_string(&sb, `{"items":[`)
-	for i in 0 ..< 400 {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
-		strings.write_string(&sb, `{"k":"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀","n":123,"b":true,"f":false,"z":null}`)
-	}
+	strings.write_string(&sb, strings.repeat(`,{"k":"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀","n":123,"b":true,"f":false,"z":null}`, 400, context.temp_allocator)[1:])
 	strings.write_string(&sb, `]}`)
 	src := transmute([]u8)strings.to_string(sb)
 
@@ -422,16 +414,9 @@ write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
 	strings.builder_init(&sb5)
 	defer strings.builder_destroy(&sb5)
 	strings.write_string(&sb5, "/* ")
-	for _ in 0 ..< 1200 {
-		strings.write_string(&sb5, "😀")
-	}
+	strings.write_string(&sb5, strings.repeat("😀", 1200, context.temp_allocator))
 	strings.write_string(&sb5, " */\n[")
-	for i in 0 ..< 400 {
-		if i > 0 {
-			strings.write_byte(&sb5, ',')
-		}
-		strings.write_string(&sb5, `'😀😀😀😀😀😀😀😀\v\x41"q"'`)
-	}
+	strings.write_string(&sb5, strings.repeat(`,'😀😀😀😀😀😀😀😀\v\x41"q"'`, 400, context.temp_allocator)[1:])
 	strings.write_byte(&sb5, ']')
 	doc5, b5err := json.build(transmute([]u8)strings.to_string(sb5), .Json5)
 	defer tape.destroy(&doc5)
@@ -515,6 +500,15 @@ json5_writer_preserves_lead_comments_and_non_finite_from_non_json5_docs :: proc(
 	defer delete(out5, alloc)
 	testing.expect_value(t, drop5, tape.Facts{})
 	testing.expect_value(t, string(out5), "{\n  // note\n  \"a\": 1,\n  \"inf\": Infinity,\n  \"nan\": NaN\n}")
+	// C9/C10: dropped key comment leaves single space; dropped root foot after `//` leaves single trailing `\n`.
+	c9_h, _ := edit.set_member(&ov, root_h, "k", edit.val_int(2))
+	testing.expect_value(t, edit.set_fact(&ov, c9_h, .Comment, {"x\n*/y"}), nil)
+	testing.expect_value(t, edit.set_fact(&ov, root_h, .Comment_Foot, {"f1", "f2\n*/z"}), nil)
+	mat2, _ := edit.materialize_subtree(&ov, root_h, tape.ROOT, {flags = {.Include_Root_Comments}}, alloc)
+	defer tape.destroy_document(&mat2)
+	o2, d2, e2 := json.write(&mat2, .Json5, {indent = 2}, alloc)
+	defer delete(o2, alloc)
+	testing.expectf(t, e2 == nil && .Comment_Foot in d2 && !strings.contains(string(o2), "\n\n"), "C9/C10: %v %q", e2, string(o2))
 }
 
 @(test)
@@ -526,7 +520,7 @@ write_rows_facts_nil_allocator_no_crash :: proc(t: ^testing.T) {
 	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 
-	// Sink writer with `mem.nil_allocator()` must fail cleanly with OOM without corrupting `f.frames`.
+	// Sink writer with `mem.nil_allocator()` must fail cleanly with OOM on commented docs.
 	sb: strings.Builder
 	defer strings.builder_destroy(&sb)
 	_, werr := json.write_to(strings.to_writer(&sb), &doc, .Jsonc, {indent = 2}, mem.nil_allocator())

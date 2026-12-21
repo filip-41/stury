@@ -6,7 +6,6 @@ import "core:fmt"
 import "core:strings"
 import "stury:engine"
 import "stury:lang/sq"
-import "stury:lib/base/kernel"
 import ops_edit "stury:lib/ops/edit"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -341,8 +340,7 @@ sq_eval_doc_inner :: proc(
 		sq_release_sources_map(&sources, &source_files, &h)
 		if has_aux { engine.destroy_aux_set(&aux_set) }
 	}
-	active_aux := opts.preloaded_aux
-	if active_aux == nil && len(opts.aux) > 0 {
+	if len(opts.aux) > 0 {
 		lres: engine.Aux_Load_Result
 		aux_set, lres = engine.load_aux_sources(&prog.plan, opts.aux, allocator)
 		if lres.err != .None {
@@ -350,16 +348,14 @@ sq_eval_doc_inner :: proc(
 			res.err = map_exec_error({err = lres.err, read_err = lres.read_err}, .None, merged_budget)
 			return
 		}
-		has_aux, active_aux = true, &aux_set
-	}
-	if active_aux != nil {
+		has_aux = true
 		sok: bool
-		sources, source_files, sok = sq_build_sources_map(active_aux, &h)
+		sources, source_files, sok = sq_build_sources_map(&aux_set, &h)
 		if !sok { res.err = .No_Memory; return }
 	}
 
 	sb := query.step_budget_init(merged_budget.steps, opts.cancel)
-	host := default_embed_host(opts.embed_host)
+	host := default_embed_host(nil)
 	eo := sq.Eval_Options{
 		input = inp, inputs = inp if opts.slurp else query.ABSENT,
 		args = args, sources = sources, source_files = source_files,
@@ -394,11 +390,11 @@ sq_eval :: proc(prog: ^Sq_Program, src: []u8, spec: Spec, emit: Query_Emit_Proc,
 	if !ok { return res }
 	defer if owned_src { delete(eff_src, allocator) }
 
-	serial_eval := opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0 || opts.hooks.value_emit != nil || opts.embed_host != nil
+	serial_eval := opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0 || opts.hooks.value_emit != nil
 	s: Query_Session
 	session_init_sq(&s, prog, {
 		budget = merged_budget, budget_exceeded = opts.budget_exceeded, vars = opts.vars, pos = opts.pos,
-		cancel = opts.cancel, embed_host = opts.embed_host, hooks = opts.hooks, want_paths = opts.want_paths,
+		cancel = opts.cancel, hooks = opts.hooks, want_paths = opts.want_paths,
 		seed = opts.read.seed, sq_slurp = opts.slurp, sq_source_file = opts.source_file,
 	}, allocator)
 	defer session_destroy(&s)
@@ -519,12 +515,11 @@ sq_check_doc :: proc(prog: ^Sq_Program, doc: ^tape.Document, opts := Query_Optio
 // ---- Query_Session integration (`.Sq`)
 
 @(private = "file")
-sq_eval_opts_for :: proc(w: ^Query_Worker, input, inputs: query.Value, raw_source: string, sb: ^query.Step_Budget, meta: engine.Record_Meta, has_raw_source := false) -> sq.Eval_Options {
+sq_eval_opts_for :: proc(w: ^Query_Worker, input, inputs: query.Value, raw_source: string, meta: engine.Record_Meta, has_raw_source := false) -> sq.Eval_Options {
 	s := w.session
 	steps: ^query.Step_Budget
 	if s != nil && (s.budget.steps > 0 || s.cancel != nil) {
-		sb^ = query.step_budget_init(s.budget.steps, s.cancel)
-		steps = sb
+		steps = &w.sq_steps
 	}
 	file_path := meta.file_path if meta.file_path != "" else (s.sq_source_file if s != nil else "")
 	return {
@@ -577,9 +572,8 @@ session_sq_edit_doc :: proc(
 	inp, release_inp, ok := sq_open_worker_doc_input(w, doc, tape.ROOT, &res)
 	if !ok { return }
 	defer if release_inp { query.release(&w.h, inp) }
-	sb: query.Step_Budget
 	raw := raw_source if len(raw_source) > 0 else string(doc.src)
-	eo := sq_eval_opts_for(w, inp, inp if s.sq_slurp else query.ABSENT, raw, &sb, {file_path = source_file}, has_raw_source = true)
+	eo := sq_eval_opts_for(w, inp, inp if s.sq_slurp else query.ABSENT, raw, {file_path = source_file}, has_raw_source = true)
 	cres, _ = sq_run_update_commit(s.sq_prog.prog, &w.sq_run, &w.h, eo, target_spec, eopts, s.budget, s.cancel, is_budget_exceeded(s), allocator, &res)
 	return
 }
@@ -600,9 +594,8 @@ session_sq_check_doc :: proc(
 	inp, release_inp, ok := sq_open_worker_doc_input(w, doc, node, &res)
 	if !ok { return }
 	defer if release_inp { query.release(&w.h, inp) }
-	sb: query.Step_Budget
 	raw := raw_source if len(raw_source) > 0 else string(doc.src)
-	eo := sq_eval_opts_for(w, inp, inp if (slurp || s.sq_slurp) else query.ABSENT, raw, &sb, {file_path = source_file}, has_raw_source = true)
+	eo := sq_eval_opts_for(w, inp, inp if (slurp || s.sq_slurp) else query.ABSENT, raw, {file_path = source_file}, has_raw_source = true)
 	findings = sq_run_check_with(s.sq_prog.prog, &w.sq_run, &w.h, eo, s.budget.memory, s.cancel, is_budget_exceeded(s), allocator, &res)
 	return
 }
@@ -634,8 +627,7 @@ session_sq_check_raw :: proc(
 		inp, release_inp = sv, true
 	}
 	defer if release_inp { query.release(&w.h, inp) }
-	sb: query.Step_Budget
-	eo := sq_eval_opts_for(w, inp, inp if (as_string && (slurp || s.sq_slurp)) else query.ABSENT, raw_source, &sb, {file_path = source_file}, has_raw_source = true)
+	eo := sq_eval_opts_for(w, inp, inp if (as_string && (slurp || s.sq_slurp)) else query.ABSENT, raw_source, {file_path = source_file}, has_raw_source = true)
 	findings = sq_run_check_with(s.sq_prog.prog, &w.sq_run, &w.h, eo, s.budget.memory, s.cancel, is_budget_exceeded(s), allocator, &res)
 	return
 }
@@ -676,8 +668,7 @@ sq_session_sink :: proc(user: rawptr, v: query.Value) -> (bool, query.Status) {
 sq_run_with_worker :: proc(w: ^Query_Worker, inp, inputs: query.Value, raw: string, meta: engine.Record_Meta, emit: engine.Emitter, use_each: bool, has_raw_source := false) -> engine.Exec_Error {
 	s := w.session
 	was_unwritten := s.hooks.pre_eval_mark(s.hooks.ctx, w) if s.hooks.pre_eval_mark != nil else false
-	sb: query.Step_Budget
-	eo := sq_eval_opts_for(w, inp, inputs, raw, &sb, meta, has_raw_source = has_raw_source)
+	eo := sq_eval_opts_for(w, inp, inputs, raw, meta, has_raw_source = has_raw_source)
 	sink := Eval_Bridge{w = w, meta = meta, emit = emit}
 	status: query.Status
 	if use_each {
@@ -691,22 +682,6 @@ sq_run_with_worker :: proc(w: ^Query_Worker, inp, inputs: query.Value, raw: stri
 	if s.hooks.post_eval != nil { s.hooks.post_eval(s.hooks.ctx, w, was_unwritten, &ret) }
 	record_eval_outcome(s, w, meta, ret, true)
 	return ret
-}
-
-@(private = "file")
-sq_origin_from_blocks :: proc "contextless" (full_src: []u8, blocks: []u64, off: u64) -> tape.Origin {
-	b := int(off / SQ_LINE_BLOCK)
-	blk_lo := u64(b) * SQ_LINE_BLOCK
-	nl := blocks[b] + u64(kernel.count_byte(full_src[blk_lo:off], '\n'))
-	col := u64(0)
-	if off > 0 && full_src[off - 1] != '\n' {
-		line_lo := off
-		for line_lo > 0 && full_src[line_lo - 1] != '\n' {
-			line_lo -= 1
-		}
-		col = u64(kernel.count_chars(full_src[line_lo:off]))
-	}
-	return tape.Origin{byte = off, line = nl, col = col}
 }
 
 // When framed/parallel execution slices `doc.src` from the full file buffer (e.g. `records_parallel`
@@ -723,10 +698,8 @@ sq_rebase_chunk_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.
 	s := w.session
 	if s == nil { return doc }
 	full_src: []u8
-	blocks: []u64
 	if len(s.sq_exec_src) > 0 && meta.file_index == s.sq_exec_file_idx {
 		full_src = s.sq_exec_src
-		blocks = s.sq_exec_line_blocks
 	} else if meta.file_index >= 0 && meta.file_index < len(s.sq_exec_finputs) {
 		full_src = s.sq_exec_finputs[meta.file_index].src
 	} else {
@@ -746,19 +719,15 @@ sq_rebase_chunk_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.
 	   w.sq_chunk_ptr == rawptr(raw_data(doc.src)) && w.sq_chunk_len == len(doc.src) {
 		orig = w.sq_chunk_origin
 	} else {
-		if len(blocks) > 0 {
-			orig = sq_origin_from_blocks(full_src, blocks, chunk_byte)
-		} else {
-			if w.sq_chunk_gen != s.sq_exec_gen || w.sq_chunk_file_idx != meta.file_index {
-				tape.destroy_line_index(&w.sq_src_lines)
-			}
-			pl := tape.offset_place(full_src, &w.sq_src_lines, chunk_byte, 0, 1, w.alloc)
-			if !pl.ok { return doc }
-			orig = tape.Origin{
-				byte = pl.byte,
-				line = pl.line - 1 if pl.line > 0 else 0,
-				col  = pl.col - 1 if pl.col > 0 else 0,
-			}
+		if w.sq_chunk_gen != s.sq_exec_gen || w.sq_chunk_file_idx != meta.file_index {
+			tape.destroy_line_index(&w.sq_src_lines)
+		}
+		pl := tape.offset_place(full_src, &w.sq_src_lines, chunk_byte, 0, 1, w.alloc)
+		if !pl.ok { return doc }
+		orig = tape.Origin{
+			byte = pl.byte,
+			line = pl.line - 1 if pl.line > 0 else 0,
+			col  = pl.col - 1 if pl.col > 0 else 0,
 		}
 		w.sq_chunk_gen = s.sq_exec_gen
 		w.sq_chunk_file_idx = meta.file_index
@@ -814,9 +783,8 @@ sq_eval_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Re
 	inp, release_inp, oerr := open_worker_doc(w, eff_doc, meta, false)
 	if oerr != .None { return false, oerr }
 	defer if release_inp { query.release(&w.h, inp) }
-	sb: query.Step_Budget
 	raw := string(doc.src) if doc != nil else ""
-	eo := sq_eval_opts_for(w, inp, query.ABSENT, raw, &sb, meta, has_raw_source = doc != nil)
+	eo := sq_eval_opts_for(w, inp, query.ABSENT, raw, meta, has_raw_source = doc != nil)
 	ok, status := sq.residual_eval_pred_with_run(&w.sq_run, &s.sq_prog.info, &w.h, inp, eo)
 	if status == .Ok {
 		if w.h.tainted { return false, .Tainted }
@@ -830,11 +798,7 @@ sq_eval_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Re
 @(private)
 session_eval_sq_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
 	s := (^Query_Session)(ctx)
-	if s == nil || s.sq_prog == nil { return false, .Unsupported }
-	w, ok := session_acquire_worker(s)
-	if !ok { return false, .No_Memory }
-	defer session_release_worker(s, w)
-	return sq_eval_pred_with(w, doc, meta)
+	return run_session_pred(s, s != nil && s.sq_prog != nil, doc, meta, sq_eval_pred_with)
 }
 
 @(private)
@@ -878,6 +842,7 @@ init_sq_worker :: proc(w: ^Query_Worker, s: ^Query_Session) -> bool {
 	if s.sq_prog != nil && s.sq_prog.prog != nil {
 		if !sq.run_init(&w.sq_run, s.sq_prog.prog, query.heap_allocator(&w.h)) { return false }
 	}
+	w.sq_steps = query.step_budget_init(s.budget.steps, s.cancel)
 	ok = true
 	return true
 }

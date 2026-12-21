@@ -3,6 +3,18 @@ package jq
 import "base:intrinsics"
 import "stury:lib/query"
 
+@(private = "file")
+tick_step :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) -> bool {
+	if r.sig == .Go && intrinsics.expect(steps^ >= 0, false) {
+		if steps^ == 0 && !step_refill(m, steps) {
+			over_budget(m, r)
+			return false
+		}
+		steps^ -= 1
+	}
+	return true
+}
+
 // What the top frame does with signal `r.sig` from what ran above it.
 @(private)
 step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
@@ -16,9 +28,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 	case .Comma:
 		p := (^Comma_Frame)(f)
 		if sig != .Go {
-			env_release(m, p.env)
-			query.release(h, p.input)
-			path_release(m, p.path)
+			drop_frame(m, f)
 			pop_frame(m)
 			return
 		}
@@ -30,7 +40,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		arr, k, track := c.arr, c.k, c.track
 		pop_frame(m)
 		if sig != .Go {
-			query.release(h, arr)
+			drop_frame(m, f)
 			return
 		}
 		r.v, r.vpath, r.k, r.mode = arr, not_path_marker(m, arr) if track else query.ABSENT, k, .Emit
@@ -41,22 +51,10 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			r.v, r.k, r.mode = query.int_value(count), k, .Emit
 		}
 	case .Iter:
-		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
-			if steps^ == 0 && !step_refill(m, steps) {
-				over_budget(m, r)
-				return
-			}
-			steps^ -= 1
-		}
+		if !tick_step(m, r, steps) { return }
 		resume_iter(m, r, (^Iter_Frame)(f))
 	case .Range:
-		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
-			if steps^ == 0 && !step_refill(m, steps) {
-				over_budget(m, r)
-				return
-			}
-			steps^ -= 1
-		}
+		if !tick_step(m, r, steps) { return }
 		resume_range(m, r, (^Range_Frame)(f))
 	case .Step:
 		p := (^Step_Frame)(f)
@@ -94,7 +92,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		if sig == .Break && m.brk == f {
 			r.sig = .Go
 		}
-	case .Skip, .Arg:
+	case .Skip, .Arg, .Reduce_Update:
 		pop_frame(m)
 	case .Origin:
 		of := (^Origin_Frame)(f)
@@ -102,31 +100,13 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		m.origin = of.prev
 		pop_frame(m)
 	case .Gen:
-		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
-			if steps^ == 0 && !step_refill(m, steps) {
-				over_budget(m, r)
-				return
-			}
-			steps^ -= 1
-		}
+		if !tick_step(m, r, steps) { return }
 		resume_gen(m, r, f)
 	case .Css:
-		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
-			if steps^ == 0 && !step_refill(m, steps) {
-				over_budget(m, r)
-				return
-			}
-			steps^ -= 1
-		}
+		if !tick_step(m, r, steps) { return }
 		resume_css(m, r, (^Css_Frame)(f))
 	case .Embed:
-		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
-			if steps^ == 0 && !step_refill(m, steps) {
-				over_budget(m, r)
-				return
-			}
-			steps^ -= 1
-		}
+		if !tick_step(m, r, steps) { return }
 		resume_embed(m, r, (^Embed_Frame)(f))
 	case .Cut:
 		c := (^Input_Frame)(f)
@@ -149,8 +129,6 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		resume_alternative(m, r, (^Input_Frame)(f))
 	case .Destruct:
 		drop_destruct(m, (^Destruct_Frame)(f))
-		pop_frame(m)
-	case .Reduce_Update:
 		pop_frame(m)
 	case .Foreach:
 		resume_fold(m, r, (^Input_Frame)(f))
@@ -187,13 +165,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 	case .Join_Emit:
 		resume_join_emit(m, r, (^Join_Emit_Frame)(f), steps)
 	case .Tostream:
-		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
-			if steps^ == 0 && !step_refill(m, steps) {
-				over_budget(m, r)
-				return
-			}
-			steps^ -= 1
-		}
+		if !tick_step(m, r, steps) { return }
 		resume_tostream(m, r, (^Tostream_Frame)(f), steps)
 	}
 }
@@ -224,9 +196,6 @@ drop_frame :: proc(m: ^Machine, f: ^Frame) {
 		drop_css(m, (^Css_Frame)(f))
 	case .Embed:
 		drop_embed(m, (^Embed_Frame)(f))
-	case .Origin:
-		of := (^Origin_Frame)(f)
-		query.release(h, of.prev)
 	case .Windows:
 		drop_windows_frame(m, (^Window_Frame)(f))
 	case .Moving_Avg:

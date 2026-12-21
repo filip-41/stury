@@ -45,7 +45,7 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 
 @(private = "file")
 unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
-	lax := opts.budget.steps != 0
+	lax := tape.read_lax(opts) || opts.budget.nodes != 0
 	if opts.dups == .Refuse {
 		return unmarshal_as(src, target, T, S, true, true, read, opts, allocator) if lax else unmarshal_as(src, target, T, S, false, true, read, opts, allocator)
 	}

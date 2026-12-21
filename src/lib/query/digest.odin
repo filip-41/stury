@@ -76,30 +76,6 @@ crc32 :: proc "contextless" (s: string) -> u32 {
 	return hashing.crc32(transmute([]u8)s)
 }
 
-// Value-level digest accepting text or bytes inputs.
-@(require_results)
-digest_value :: proc(h: ^Heap, v: Value, kind: Digest) -> (res: Value, status: Status) {
-	if is_text(v) {
-		return digest_hex(h, text_of(v), kind)
-	}
-	if is_bytes(v) {
-		return digest_hex(h, string(bytes_of(v)), kind)
-	}
-	return NULL, fail(h, .Types, .Encode, v)
-}
-
-// Value-level HMAC accepting text inputs (`kind` is `.Sha256` or `.Sha512`).
-@(require_results)
-hmac_value :: proc(h: ^Heap, v, key: Value, kind: Digest) -> (res: Value, status: Status) {
-	if !is_text(v) {
-		return NULL, fail(h, .Types, .Encode, v)
-	}
-	if !is_text(key) {
-		return NULL, fail(h, .Types, .Encode, key)
-	}
-	return hmac_hex(h, text_of(v), text_of(key), kind)
-}
-
 @(private = "file")
 hmac_sha2 :: proc($Ctx: typeid, $BLOCK, $DIGEST: int, $init: proc(ctx: ^Ctx), msg, kb, out: []u8) -> int {
 	k0, pad: [BLOCK]u8

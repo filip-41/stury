@@ -2,6 +2,7 @@ package xml
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -32,9 +33,6 @@ doctype :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, q, end: [^]u8, sta
 	external := false
 	public: []u8
 	if keyword(p, end, "SYSTEM") || keyword(p, end, "PUBLIC") {
-		if p == n {
-			return q, p, .Bad_Char, .Doctype
-		}
 		external = true
 		ef: Dtd_Fault
 		p, public, ef = external_id(p, end, .Doctype)
@@ -153,9 +151,6 @@ skip_external_only_doctype :: proc "contextless" (q, end: [^]u8) -> (next: [^]u8
 		return q, false
 	}
 	if keyword(p, end, "SYSTEM") {
-		if p == n {
-			return q, false
-		}
 		p = kernel.skip_ws(p[6:], end)
 		if p >= end || (p[0] != '"' && p[0] != '\'') {
 			return q, false
@@ -181,7 +176,7 @@ skip_external_only_doctype :: proc "contextless" (q, end: [^]u8) -> (next: [^]u8
 prolog_doctype_kind :: proc "contextless" (src: []u8) -> Doctype_Kind #no_bounds_check {
 	p := raw_data(src)
 	end := p[len(src):]
-	q := p[text_start(src, 0):]
+	q := p[spell.text_start(src, 0):]
 	seen := Doctype_Kind.None
 	for {
 		q = kernel.skip_ws(q, end)

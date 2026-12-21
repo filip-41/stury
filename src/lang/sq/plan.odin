@@ -384,6 +384,24 @@ sq_is_slot_ident :: #force_inline proc "contextless" (e: ^Expr, slot: int) -> bo
 // Peels static postfix steps (`.field`, `?.field`, `[lit]`, `?[lit]`, and optionally slices)
 // from `e`, returning the root expression and reversing appended steps to root-first order.
 @(private)
+MAX_STATIC_INDEX :: i64(1 << 30)
+
+@(private = "file")
+sq_static_slice_bounds :: proc(e: ^Expr) -> (lo: i32, hi: Maybe(i32), ok: bool) {
+	if e.lo != nil {
+		iv, iok := sq_static_int_expr(e.lo)
+		if !iok || iv < -MAX_STATIC_INDEX || iv > MAX_STATIC_INDEX { return 0, nil, false }
+		lo = i32(iv)
+	}
+	if e.hi != nil {
+		iv, iok := sq_static_int_expr(e.hi)
+		if !iok || iv < -MAX_STATIC_INDEX || iv > MAX_STATIC_INDEX { return 0, nil, false }
+		hi = i32(iv)
+	}
+	return lo, hi, true
+}
+
+@(private)
 sq_peel_postfix_steps :: proc(
 	e: ^Expr,
 	steps: ^[dynamic]tape.Step,
@@ -398,7 +416,7 @@ sq_peel_postfix_steps :: proc(
 			cur = cur.base
 		case .Index, .Opt_Index:
 			v, vok := sq_static_literal_value(cur.lo)
-			if !vok || (v.kind != .String && v.kind != .Int) {
+			if !vok || (v.kind != .String && v.kind != .Int) || (v.kind == .Int && (v.i < -MAX_STATIC_INDEX || v.i > MAX_STATIC_INDEX)) {
 				if steps != nil { resize(steps, at) }
 				return nil, false
 			}
@@ -412,23 +430,10 @@ sq_peel_postfix_steps :: proc(
 				if steps != nil { resize(steps, at) }
 				return nil, false
 			}
-			lo := i32(0)
-			if cur.lo != nil {
-				iv, iok := sq_static_int_expr(cur.lo)
-				if !iok || iv < -(1 << 30) || iv > (1 << 30) {
-					if steps != nil { resize(steps, at) }
-					return nil, false
-				}
-				lo = i32(iv)
-			}
-			hi: Maybe(i32)
-			if cur.hi != nil {
-				iv, iok := sq_static_int_expr(cur.hi)
-				if !iok || iv < -(1 << 30) || iv > (1 << 30) {
-					if steps != nil { resize(steps, at) }
-					return nil, false
-				}
-				hi = i32(iv)
+			lo, hi, bok := sq_static_slice_bounds(cur)
+			if !bok {
+				if steps != nil { resize(steps, at) }
+				return nil, false
 			}
 			if steps != nil { append(steps, tape.Slice{lo = lo, hi = hi}) }
 			cur = cur.base
@@ -768,9 +773,6 @@ sq_demand_builtin :: proc(a: ^Sq_Analyzer, e: ^Expr, out: query.Need, env: ^Sq_E
 	if id == .Invalid {
 		return query.whole_need(.Dynamic_Call, out.facts)
 	}
-	if id <= .Host_Sources {
-		return {}
-	}
 	meta := BUILTINS[id]
 	flags := meta.flags
 	args := e.args
@@ -1036,8 +1038,10 @@ sq_demand_expr :: proc(a: ^Sq_Analyzer, e: ^Expr, out: query.Need, env: ^Sq_Env)
 				child := query.need_prepend(a.scratch, tape.Name(query.text_of(v)), out, .Exists, MAX_SQ_ANALYSIS_DEPTH)
 				return sq_demand_expr(a, e.base, child, env)
 			case .Int:
-				child := query.need_prepend(a.scratch, tape.Index(int(v.i)), out, .Exists, MAX_SQ_ANALYSIS_DEPTH)
-				return sq_demand_expr(a, e.base, child, env)
+				if v.i >= -MAX_STATIC_INDEX && v.i <= MAX_STATIC_INDEX {
+					child := query.need_prepend(a.scratch, tape.Index(int(v.i)), out, .Exists, MAX_SQ_ANALYSIS_DEPTH)
+					return sq_demand_expr(a, e.base, child, env)
+				}
 			}
 		}
 		key_need := sq_demand_expr(a, e.lo, query.whole_need(.Whole_Op), env)
@@ -1046,27 +1050,13 @@ sq_demand_expr :: proc(a: ^Sq_Analyzer, e: ^Expr, out: query.Need, env: ^Sq_Env)
 
 	case .Slice, .Opt_Slice:
 		bounds: query.Need
-		lo := i32(0)
-		hi: Maybe(i32)
-		static := true
 		if e.lo != nil {
 			bounds = query.need_join(a.scratch, bounds, sq_demand_expr(a, e.lo, query.whole_need(.Whole_Op), env))
-			iv, ok := sq_static_int_expr(e.lo)
-			if !ok || iv < -(1 << 30) || iv > (1 << 30) {
-				static = false
-			} else {
-				lo = i32(iv)
-			}
 		}
 		if e.hi != nil {
 			bounds = query.need_join(a.scratch, bounds, sq_demand_expr(a, e.hi, query.whole_need(.Whole_Op), env))
-			iv, ok := sq_static_int_expr(e.hi)
-			if !ok || iv < -(1 << 30) || iv > (1 << 30) {
-				static = false
-			} else {
-				hi = i32(iv)
-			}
 		}
+		lo, hi, static := sq_static_slice_bounds(e)
 		if !static {
 			base_need := sq_demand_expr(a, e.base, query.whole_need(.Dynamic_Step, out.facts), env)
 			return query.need_join(a.scratch, bounds, base_need)
@@ -1303,19 +1293,20 @@ analyze_plan :: proc(
 		sq_extract_hints(&a, prog, &plan)
 	}
 
-	skip_first := plan.hints.fold.kind == .First_If
+	skip_first := plan.hints.fold.kind == .First_If || (plan.hints.fold.kind == .First && plan.hints.fold.source == .Array_Prefix)
+	skip_last := plan.hints.fold.kind == .Last && plan.hints.fold.source == .Array_Prefix
 	skip_inputs := plan.hints.fold.kind != .None && plan.hints.fold.slurp_only
 	if len(a.serial) > 0 {
 		kept := 0
 		for s in a.serial {
-			if (skip_first && s == "first") || (skip_inputs && s == query.SERIAL_WHY_INPUTS) { continue }
+			if (skip_first && s == "first") || (skip_last && s == "last") || (skip_inputs && s == query.SERIAL_WHY_INPUTS) { continue }
 			kept += 1
 		}
 		if kept > 0 {
 			if sw, err := make([]string, kept, allocator); err == nil {
 				n := 0
 				for s in a.serial {
-					if (skip_first && s == "first") || (skip_inputs && s == query.SERIAL_WHY_INPUTS) { continue }
+					if (skip_first && s == "first") || (skip_last && s == "last") || (skip_inputs && s == query.SERIAL_WHY_INPUTS) { continue }
 					sw[n] = s
 					n += 1
 				}

@@ -22,4 +22,10 @@ cli_inspect_malformed_ndjson_exits_nonzero :: proc(t: ^testing.T) {
 	bad_seq := invoke_str({"inspect", "--from", "json-seq"}, "\x1e{\"a\":1}\n\x1e{bad}\n")
 	defer run_out_destroy(&bad_seq)
 	testing.expect_value(t, bad_seq.code, 5)
+
+	// G240-F01: multi-input inspect --to bstury refuses exit 2. G240-F05: --indent 0 emits newline-separated JSON without leading spaces.
+	mb := invoke({"inspect", "--to", "bstury", "a.json", "b.json"}); defer run_out_destroy(&mb)
+	testing.expect_value(t, mb.code, 2)
+	zi := invoke_str({"inspect", "--from", "ndjson", "--indent", "0"}, "{\"a\":1}\n"); defer run_out_destroy(&zi)
+	testing.expect(t, zi.code == 0 && strings.contains(zi.stdout, "\n\"num_documents\": 1") && !strings.contains(zi.stdout, "\n  \""), zi.stdout)
 }

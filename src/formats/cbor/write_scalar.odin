@@ -23,6 +23,16 @@ put_float :: #force_inline proc(out: ^write.Out, f: f64) #no_bounds_check {
 	}
 }
 
+// Total decoded byte length of an indefinite CBOR byte string payload `span`.
+@(private)
+indef_bytes_len :: proc "contextless" (span: []u8) -> (total: u64) {
+	r := Text_Run{src = span, next = 0, last = u64(len(span))}
+	for chunk in text_next(&r) {
+		total += u64(len(chunk))
+	}
+	return total
+}
+
 // Writes a CBOR `.Bytes` payload `span` (definite or indefinite) as one definite byte string, preserving raw bytes even for
 // map keys whose `node_text` reads as base64.
 @(private)
@@ -32,14 +42,9 @@ put_cbor_bytes :: proc(out: ^write.Out, span: []u8, indef: bool) {
 		write.put(out, span)
 		return
 	}
-	r := Text_Run{src = span, next = 0, last = u64(len(span)), mode = .Bytes}
-	total: u64
+	put_head(out, 2, indef_bytes_len(span))
+	r := Text_Run{src = span, next = 0, last = u64(len(span))}
 	for chunk in text_next(&r) {
-		total += u64(len(chunk))
-	}
-	put_head(out, 2, total)
-	r2 := Text_Run{src = span, next = 0, last = u64(len(span)), mode = .Bytes}
-	for chunk in text_next(&r2) {
 		write.put(out, chunk)
 	}
 }
@@ -50,7 +55,11 @@ put_scalar :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, strict,
 	t := w.nodes[at]
 	#partial switch t.kind {
 	case .Null:
-		write.put_byte(out, 0xF6)
+		if read_as_cbor(w.doc) && t.spelling != 0 {
+			put_head(out, 7, u64((t.spelling >> 1) - 1))
+		} else {
+			write.put_byte(out, 0xF6)
+		}
 	case .False:
 		write.put_byte(out, 0xF4)
 	case .True:
@@ -62,24 +71,19 @@ put_scalar :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, strict,
 			put_cbor_bytes(out, tape.span_bytes(w.doc, t.lo, t.n), t.spelling & STR_INDEF != 0)
 			return true
 		}
-		if t.role == .Value && t.spelling & tape.SPELLING_DECODE != 0 {
-			s, ok := write.text_of(w, at)
-			if !ok {
-				return false
-			}
-			put_head(out, 2, u64(len(s)))
-			write.put(out, transmute([]u8)s)
+		if t.role != .Value || t.spelling & tape.SPELLING_DECODE == 0 {
+			span := tape.span_bytes(w.doc, t.lo, t.n)
+			put_head(out, 2, u64(len(span)))
+			write.put(out, span)
 			return true
 		}
-		span := tape.span_bytes(w.doc, t.lo, t.n)
-		put_head(out, 2, u64(len(span)))
-		write.put(out, span)
+		fallthrough
 	case .String, .Plain:
 		s, ok := write.text_of(w, at)
 		if !ok {
 			return false
 		}
-		put_head(out, 3, u64(len(s)))
+		put_head(out, 2 if t.kind == .Bytes else 3, u64(len(s)))
 		write.put(out, transmute([]u8)s)
 	}
 	return true
@@ -89,7 +93,6 @@ put_scalar :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, strict,
 @(private)
 folded_tag_of :: #force_inline proc "contextless" (kind: u16) -> u64 {
 	switch kind {
-	case NUMBER_BIG:          return 2
 	case NUMBER_BIG_NEGATIVE: return 3
 	case NUMBER_DECIMAL:      return 4
 	case NUMBER_BIGFLOAT:     return 5
@@ -202,21 +205,19 @@ put_number :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape
 			put_head(out, 0, n.bits)
 			return true
 		case .Float:
-			// A whole number past 64 bits (>= 19 decimal digits) reads as the nearest float, and is written by its text.
-			if t.n >= 19 {
-				buf: [write.NUMBER_ROOM]u8
-				if text, spelled := write.number_text(w, at, &buf); spelled && is_integer_text(text) && put_bignum(out, text) {
-					return true
-				}
+			if t.n < 19 {
+				put_float(out, transmute(f64)n.bits)
+				return true
 			}
-			put_float(out, transmute(f64)n.bits)
-			return true
 		case .Wide:
 		}
 	}
 	buf: [write.NUMBER_ROOM]u8
-	text, spelled := write.number_text(w, at, &buf)
-	if spelled && is_integer_text(text) && put_bignum(out, text) {
+	if text, spelled := write.number_text(w, at, &buf); spelled && is_integer_text(text) && put_bignum(out, text) {
+		return true
+	}
+	if ok && n.kind == .Float {
+		put_float(out, transmute(f64)n.bits)
 		return true
 	}
 	if w.err == nil {
@@ -309,9 +310,10 @@ put_bignum :: proc(out: ^write.Out, text: string) -> bool {
 	}
 	put_head(out, 6, 3 if negative else 2)
 	put_head(out, 2, u64(k))
-	for i := k - 1; i >= 0; i -= 1 {
-		write.put_byte(out, bytes[i])
+	for l, hi := 0, k - 1; l < hi; l, hi = l + 1, hi - 1 {
+		bytes[l], bytes[hi] = bytes[hi], bytes[l]
 	}
+	write.put(out, bytes[:k])
 	return true
 }
 
@@ -368,35 +370,31 @@ text_tag_of :: proc(name: string) -> (t: Text_Tag, ok: bool) {
 	return {kind = .Number, number = n}, parsed && len(name) > 0
 }
 
-// Writes the heads of `tags`, in order, before the value whose text is `text`, the heads that value takes. Returns how
-// many it wrote.
+// Writes the head of `t` before the value whose text is `text`, if that value takes it.
 @(private)
-put_text_tags :: proc(out: ^write.Out, tags: []Text_Tag, text: string) -> (written: int) {
-	for t in tags {
-		number: u64
-		switch t.kind {
-		case .Number:
-			number = t.number
-		case .Date_Time:
-			if !spell.is_date_time(text) {
-				continue
-			}
-		case .Full_Date:
-			if !spell.is_full_date(text) {
-				continue
-			}
-			number = FULL_DATE_TAG
-		case .Timestamp:
-			switch {
-			case spell.is_date_time(text):
-			case spell.is_full_date(text):
-				number = FULL_DATE_TAG
-			case:
-				continue
-			}
+put_text_tag :: proc(out: ^write.Out, t: Text_Tag, text: string) -> bool {
+	number: u64
+	switch t.kind {
+	case .Number:
+		number = t.number
+	case .Date_Time:
+		if !spell.is_date_time(text) {
+			return false
 		}
-		put_head(out, 6, number)
-		written += 1
+	case .Full_Date:
+		if !spell.is_full_date(text) {
+			return false
+		}
+		number = FULL_DATE_TAG
+	case .Timestamp:
+		switch {
+		case spell.is_date_time(text):
+		case spell.is_full_date(text):
+			number = FULL_DATE_TAG
+		case:
+			return false
+		}
 	}
-	return
+	put_head(out, 6, number)
+	return true
 }

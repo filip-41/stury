@@ -26,9 +26,6 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Html, opts :
 }
 
 @(private = "file")
-HELD_HTML :: tape.COMMENTS + {.Doctype, .Attribute, .Namespace, .Instruction, .Instruction_Foot}
-
-@(private = "file")
 Ending :: enum u8 { None, Chain, Text }
 
 @(private = "file")
@@ -37,7 +34,7 @@ Write_Frame :: struct {
 	name_str:   string,
 	name_buf:   [24]u8,
 	name_len:   u8,
-	name_owned, array, root, pretty, text, in_foreign, keeps, void, raw, closing: bool,
+	name_owned, array, root, pretty, text, keeps, void, raw, closing: bool,
 	level:      int,
 	ending:     Ending,
 	ns:         Namespace,
@@ -49,8 +46,20 @@ frame_name :: #force_inline proc "contextless" (fr: ^Write_Frame) -> string {
 }
 
 @(private = "file")
+store_frame_name :: proc(fr: ^Write_Frame, name: string, allocator: runtime.Allocator) -> bool {
+	if len(name) <= len(fr.name_buf) {
+		copy(fr.name_buf[:len(name)], name)
+		fr.name_len = u8(len(name))
+		return true
+	}
+	cl, aerr := strings.clone(name, allocator)
+	if aerr != nil { return false }
+	fr.name_str, fr.name_owned = cl, true
+	return true
+}
+
+@(private = "file")
 OPEN_INLINE :: 64
-#assert(OPEN_INLINE > 0)
 
 @(private)
 Writing :: struct {
@@ -65,7 +74,7 @@ Writing :: struct {
 	attr_pairs: [dynamic]markup.Attr_Pair,
 	width:      int,
 	fill:       u64,
-	html, has_lead_misc, has_foot_misc, has_inline_comment, has_doctype, synth_doctype, may_have_pairs, escape_attrs, is_doc, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
+	html, scripting, has_lead_misc, has_foot_misc, has_inline_comment, has_doctype, synth_doctype, escape_attrs, is_doc, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
 	start_ns:   Namespace,
 	allocator:  runtime.Allocator,
 }
@@ -86,7 +95,17 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 
 	dropped, err := serialize_into(dst, doc, opts, allocator, Spec(spec))
 	if err != nil { return {}, err }
-	if rerr := read_back(dst.buf[:dst.cursor], doc, opts.node, opts, allocator, Spec(spec)); rerr != nil { return {}, rerr }
+	rerr := read_back(dst.buf[:dst.cursor], doc, opts.node, opts, allocator, Spec(spec))
+	if rerr != nil {
+		// Doctype-less HTML parsed in quirks mode can disagree once `<!DOCTYPE html>` is synthesized (G066-F01).
+		if ref, is_ref := rerr.(Refused); is_ref && ref.why == .No_Spelling && Spec(spec) == .Html && .Doctype not_in doc.present && (doc.format == &FORMATS[.Html] || doc.format == &FORMATS[.Fragment]) {
+			dst.cursor = 0
+			dropped, err = serialize_into(dst, doc, opts, allocator, .Html, allow_synth = false)
+			if err != nil { return {}, err }
+			rerr = read_back(dst.buf[:dst.cursor], doc, opts.node, opts, allocator, .Html, allow_synth = false)
+		}
+		if rerr != nil { return {}, rerr }
+	}
 	if out.sink.procedure != nil {
 		ops_write.put(out, buf_out.buf[:buf_out.cursor])
 		return dropped, out.err
@@ -109,18 +128,18 @@ write_unverified :: proc(doc: ^tape.Document, opts: Write_Options, allocator: ru
 }
 
 @(private = "file")
-serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator, want := Spec.Fragment, escape_attrs := false, start_ns := Namespace.Html) -> (tape.Facts, Write_Error) {
+serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator, want := Spec.Fragment, escape_attrs := false, start_ns := Namespace.Html, allow_synth := true) -> (tape.Facts, Write_Error) {
 	w: ops_write.Tree
 	frames: ops_write.Tree_Frames = ---
 	is_own := doc.format == &FORMATS[.Html] || doc.format == &FORMATS[.Fragment]
-	if e := ops_write.tree_start(&w, doc, opts, HELD_HTML, allocator, frames[:]); e != nil { return {}, e }
+	if e := ops_write.tree_start(&w, doc, opts, FACTS, allocator, frames[:]); e != nil { return {}, e }
 	inline_stack: [OPEN_INLINE]Write_Frame = ---
 	facts, tables := ops_write.tree_facts(&w), ops_write.tree_tables(&w)
 	is_doc := is_document_root(doc, opts.node)
 	has_doctype := .Doctype in doc.present
-	// A root document written as `.Html` carries a canonical doctype even when the
-	// source document had none, so the text passes strict full-document `check`.
-	synth_doctype := want == .Html && !has_doctype && (opts.node == tape.ROOT || is_doc)
+	// A root document written as `.Html` carries a canonical doctype when no kept source
+	// doctype will be emitted, so the text passes strict full-document `check`.
+	synth_doctype := allow_synth && want == .Html && (opts.node == tape.ROOT || is_doc) && !has_kept_doctype(doc, opts.node, is_own, is_doc)
 	// An unmaterialized HTML document spells attributes as facts (or borrows source directly without
 	// `materialize_attrs`, which sets `.Owns_Src`); tabular documents store row cells rather than key/value pairs.
 	may_have_pairs := (!is_own || (.Attribute not_in doc.present && doc.flags & {.Owns_Src, .Borrowed} != {})) && !tables
@@ -130,10 +149,11 @@ serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Opt
 		width = 1 if opts.tab else int(opts.indent),
 		fill = u64(0x0909090909090909) if opts.tab else u64(0x2020202020202020),
 		html = is_own,
+		scripting = is_own && doc_scripting(doc),
 		has_lead_misc = doc.present & {.Comment, .Instruction} != {},
 		has_foot_misc = doc.present & {.Comment_Foot, .Instruction_Foot} != {},
 		has_inline_comment = .Comment_Inline in doc.present,
-		has_doctype = has_doctype, synth_doctype = synth_doctype, may_have_pairs = may_have_pairs,
+		has_doctype = has_doctype, synth_doctype = synth_doctype,
 		escape_attrs = escape_attrs, is_doc = is_doc, pretty = !ops_write.compact(opts), ascii = opts.ascii, start_ns = start_ns, allocator = allocator,
 	}
 	s.attr_buf.allocator = allocator
@@ -278,7 +298,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 					}
 				}
 			}
-			_ = push_write_frame(s, Write_Frame{root = true, pretty = s.pretty, level = -1, ending = .Chain if s.is_doc else .None, in_foreign = s.start_ns != .Html, ns = s.start_ns})
+			_ = push_write_frame(s, Write_Frame{root = true, pretty = s.pretty, level = -1, ending = .Chain if s.is_doc else .None, ns = s.start_ns})
 			continue
 		}
 		parent := &s.stack[s.stack_n - 1]
@@ -291,17 +311,9 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 			arr_ok: bool
 			if is_cell { arr_name_raw, arr_ok = ops_write.text_of_token(w, w.cell) } else { arr_name_raw, arr_ok = ops_write.text_of(w, name_node) }
 			if !arr_ok { return }
-			if !s.html && !is_html_name(arr_name_raw, parent.in_foreign) { fail_node(w, name_node if name_node != tape.NO_NODE else step.node); return }
-			fr := Write_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level, in_foreign = parent.in_foreign, ns = parent.ns}
-			if len(arr_name_raw) <= len(fr.name_buf) {
-				copy(fr.name_buf[:len(arr_name_raw)], arr_name_raw)
-				fr.name_len = u8(len(arr_name_raw))
-			} else {
-				aerr: runtime.Allocator_Error
-				fr.name_str, aerr = strings.clone(arr_name_raw, s.allocator)
-				if aerr != nil { w.err = aerr; return }
-				fr.name_owned = true
-			}
+			if !s.html && !is_html_name(arr_name_raw, parent.ns != .Html) { fail_node(w, name_node if name_node != tape.NO_NODE else step.node); return }
+			fr := Write_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level, ns = parent.ns}
+			if !store_frame_name(&fr, arr_name_raw, s.allocator) { w.err = runtime.Allocator_Error.Out_Of_Memory; return }
 			when FACTS {
 				if len(step.facts) != 0 {
 					drop_facts_mask(w, step.facts, {.Attribute, .Doctype})
@@ -336,7 +348,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 			if parent.ending == .Text && is_last {
 				if s.pretty { text = apply_end_text(s, text) } else { s.glued = true }
 			}
-			if !parent.in_foreign && parent.raw { ops_write.put(out, transmute([]u8)text) } else if !put_escaped_text(out, text, s.ascii) { fail_node(w, step.node); return }
+			if parent.ns == .Html && parent.raw { ops_write.put(out, transmute([]u8)text) } else if !put_escaped_text(out, text, s.ascii) { fail_node(w, step.node); return }
 			s.wrote, s.tail_elem = true, false
 			continue
 		}
@@ -389,7 +401,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 		// always scan (their content check needs it); other elements take a cheap raw
 		// pre-check first so ordinary documents skip the decoded member scan.
 		when PAIRS {
-			void := !parent.in_foreign && is_void_name(name)
+			void := parent.ns == .Html && is_void_name(name)
 			pair_name_mark := len(s.attr_names)
 			pair_mark := len(s.attr_pairs)
 			has_non_attr := false
@@ -463,7 +475,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 					continue
 				}
 			} else {
-				if !parent.in_foreign && is_void_name(name) {
+				if parent.ns == .Html && is_void_name(name) {
 					if tape.child_count(doc, step.node, w.nodes[step.node]) != 0 {
 						if name_owned { delete(open_name, s.allocator) }
 						fail_node(w, step.node)
@@ -494,21 +506,15 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 			frame := Write_Frame{
 				name = name_node, level = level,
 				pretty = parent.pretty && !has_txt && !keeps, text = has_txt,
-				in_foreign = next_ns != .Html, keeps = keeps,
-				raw = !parent.in_foreign && is_raw_name(name), closing = parent.pretty && !has_txt && !keeps, ending = child_ending,
+				keeps = keeps,
+				raw = parent.ns == .Html && is_raw_name(name, s.scripting), closing = parent.pretty && !has_txt && !keeps, ending = child_ending,
 				ns = next_ns,
 			}
-			if !name_owned && len(name) <= len(frame.name_buf) {
-				copy(frame.name_buf[:len(name)], name)
-				frame.name_len = u8(len(name))
-			} else if name_owned {
-				frame.name_str = open_name
-				frame.name_owned = true
-			} else {
-				aerr: runtime.Allocator_Error
-				frame.name_str, aerr = strings.clone(name, s.allocator)
-				if aerr != nil { w.err = aerr; return }
-				frame.name_owned = true
+			if name_owned {
+				frame.name_str, frame.name_owned = open_name, true
+			} else if !store_frame_name(&frame, name, s.allocator) {
+				w.err = runtime.Allocator_Error.Out_Of_Memory
+				return
 			}
 			if !push_write_frame(s, frame) {
 				if frame.name_owned { delete(frame.name_str, s.allocator) }
@@ -517,7 +523,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 			continue
 		}
 
-		is_void := void when PAIRS else (!parent.in_foreign && is_void_name(name))
+		is_void := void when PAIRS else (parent.ns == .Html && is_void_name(name))
 		if w.nodes[step.node].kind != .Null {
 			if is_void {
 				if name_owned { delete(open_name, s.allocator) }
@@ -534,7 +540,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 				if s.pretty { text = apply_end_text(s, text) } else { s.glued = true }
 			}
 			if keeps_space_name(name) && strings.has_prefix(text, "\n") { ops_write.put_byte(out, '\n') }
-			if !parent.in_foreign && is_raw_name(name) {
+			if parent.ns == .Html && is_raw_name(name, s.scripting) {
 				ops_write.put(out, transmute([]u8)text)
 			} else if !put_escaped_text(out, text, s.ascii) {
 				if name_owned { delete(open_name, s.allocator) }
@@ -613,6 +619,8 @@ put_attributes :: #force_inline proc(s: ^Writing, facts: []tape.Fact, is_foreign
 @(private = "file")
 collect_pairs :: proc(s: ^Writing, obj: tape.Node_Index, has_non_attr: ^bool) -> bool #no_bounds_check {
 	w, doc := s.w, s.doc
+	seen: [dynamic]u32
+	defer delete(seen)
 	end := tape.node_after(doc, obj)
 	for k := obj + 1; k < end; {
 		val := tape.node_after(doc, k)
@@ -624,7 +632,7 @@ collect_pairs :: proc(s: ^Writing, obj: tape.Node_Index, has_non_attr: ^bool) ->
 		if len(name) == 0 || name[0] != '@' {
 			has_non_attr^ = true
 		} else {
-			dup, aerr := markup.attr_pair_push(&s.attr_names, &s.attr_pairs, name[1:], val)
+			dup, aerr := markup.attr_pair_push(&s.attr_names, &s.attr_pairs, name[1:], val, &seen)
 			if aerr != nil { w.err = aerr; return false }
 			if dup { fail_node(w, val); return false }
 		}

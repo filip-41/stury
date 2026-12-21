@@ -91,6 +91,18 @@ format_time_of_day :: proc "contextless" (val: i64, frac_digits: int, is_utc: bo
 	return format_time_parts(u32(secs), u32(frac), frac_digits, is_utc, buf)
 }
 
+// Splits signed Unix epoch seconds into floor-divided `(days, second_of_day)` with `0 <= sod < 86400`.
+@(require_results)
+split_utc_days :: #force_inline proc "contextless" (sec: i64) -> (days, sod: i64) {
+	days = sec / 86400
+	sod = sec % 86400
+	if sod < 0 {
+		sod += 86400
+		days -= 1
+	}
+	return
+}
+
 // Formats a signed epoch timestamp `val` in units of `10^-frac_digits` seconds (`0 <= frac_digits <= 9`) as ISO-8601.
 @(require_results)
 format_timestamp :: proc "contextless" (val: i64, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
@@ -107,12 +119,7 @@ format_timestamp :: proc "contextless" (val: i64, frac_digits: int, is_utc: bool
 			secs -= 1
 		}
 	}
-	days := secs / 86400
-	rem := secs % 86400
-	if rem < 0 {
-		rem += 86400
-		days -= 1
-	}
+	days, rem := split_utc_days(secs)
 	dn, dok := format_date_days(days, buf)
 	if !dok || dn >= len(buf) {
 		return 0, false
@@ -189,7 +196,7 @@ parse_frac_digits :: proc "contextless" (s: string, p: ^int, want: int) -> (frac
 // Parses an ISO-8601 time-of-day `HH:MM:SS[.frac][Z]` into units of `10^-frac_digits` seconds (`0 <= frac_digits <= 9`).
 // Fractional digits past `frac_digits` are silently truncated.
 @(require_results)
-parse_time_of_day :: proc "contextless" (s: string, frac_digits: int) -> (val: i64, is_utc: bool, ok: bool) #no_bounds_check {
+parse_time_of_day :: proc "contextless" (s: string, frac_digits: int, allow_leap := false) -> (val: i64, is_utc: bool, ok: bool) #no_bounds_check {
 	if frac_digits < 0 || frac_digits > 9 {
 		return 0, false, false
 	}
@@ -200,7 +207,8 @@ parse_time_of_day :: proc "contextless" (s: string, frac_digits: int) -> (val: i
 	h, hok := digits2(s[0], s[1])
 	mi, miok := digits2(s[3], s[4])
 	sec, sok := digits2(s[6], s[7])
-	if !hok || !miok || !sok || h > 23 || mi > 59 || sec > 59 {
+	max_sec := 60 if allow_leap else 59
+	if !hok || !miok || !sok || h > 23 || mi > 59 || sec > max_sec {
 		return 0, false, false
 	}
 	p := 8

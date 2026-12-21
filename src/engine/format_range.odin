@@ -148,7 +148,7 @@ reindent_lines :: proc(out: ^[dynamic]u8, fam: Family, text, base_indent: []u8, 
 		if (line_idx > 0 || indent_first) && !in_blk && !in_verbatim && len(line) > 0 && len(base_indent) > 0 {
 			append(out, ..base_indent) or_return
 		}
-		append(out, ..line) or_return
+		append(out, ..(text[i:line_end] if in_verbatim else line)) or_return
 		if c_comments || fam == .Toml {
 			j := max(0, verbatim_until - i) if in_verbatim else 0
 			for j < len(line) {
@@ -204,7 +204,7 @@ reindent_lines :: proc(out: ^[dynamic]u8, fam: Family, text, base_indent: []u8, 
 			}
 		}
 		if nl < 0 { break }
-		append(out, eol) or_return
+		append(out, "\n" if in_verbatim else eol) or_return
 		i = line_end + 1
 		line_idx += 1
 	}
@@ -391,7 +391,24 @@ fact_outside_value_span :: proc "contextless" (bf: tape.Fact, it: Range_Item) ->
 @(private = "file")
 build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Family, it: Range_Item, eff_lo: u64, cur_in_flow: bool, wopts: ops_write.Options, style: Range_Style, splices: ^[dynamic]edit.Splice, owned: ^[dynamic][dynamic]u8, dropped: ^tape.Facts, scratch: runtime.Allocator) -> (ok: bool, err: Format_Error) {
 	src := doc.src
-	base_indent := transmute([]u8)edit.line_indent(src, it.k_lo if it.is_member else it.v_lo)
+	col_buf: [256]u8 = ---
+	base_indent: []u8
+	base_indent_heap: []u8
+	defer if len(base_indent_heap) > 0 { delete(base_indent_heap, scratch) }
+	if it.is_member {
+		base_indent = transmute([]u8)edit.line_indent(src, it.k_lo)
+	} else {
+		col := int(it.v_lo - edit.line_start(src, it.v_lo))
+		if col <= len(col_buf) {
+			base_indent = col_buf[:col]
+		} else {
+			bi, berr := make([]u8, col, scratch)
+			if berr != nil { return false, ops_write.Error(berr) }
+			base_indent_heap = bi
+			base_indent = bi
+		}
+		for &c in base_indent { c = ' ' }
+	}
 	sub_wopts := make_sub_wopts(wopts, it.vn, style)
 
 	// Suppress facts in `[it.vn ..< node_after(it.vn))` that lie outside `[it.v_lo, it.v_hi)` (kept in `src`).
@@ -430,7 +447,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 	dropped^ += sub_drop
 
 	if (id == .Json5 || fam == .Yaml) && (style.quote != .Default || style.key_quote != .Default) {
-		if qerr := normalize_quotes(&fmt_buf, id, fam, style, wopts.ascii, cur_in_flow, scratch); qerr != nil {
+		if qerr := normalize_quotes(&fmt_buf, id, fam, style, wopts.ascii, cur_in_flow, scratch, doc.nodes[it.vn].kind < .Array); qerr != nil {
 			return false, ops_write.Error(qerr)
 		}
 	}
@@ -802,15 +819,10 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 					}
 				}
 			}
-			if it.is_member && it.kn != tape.NO_NODE && eff_lo <= it.k_lo {
-				for f in tape.facts_of(&doc, it.kn) {
-					if f.kind in KEY_FACTS { dropped += {f.kind} }
-				}
-			}
 		}
 	}
 
-	cur_in_flow := e.family == .Yaml && cur != tape.ROOT && tape.style(&doc, cur) == .Flow
+	cur_in_flow := e.family == .Yaml && tape.style(&doc, cur) == .Flow
 	all_spliced := true
 	for it in targets {
 		sok: bool
@@ -845,13 +857,13 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 			}
 		}
 	}
-	if !all_spliced || len(splices) == 0 { return clone_src(src, dropped, allocator) }
-	for s in splices { if s.lo < env_lo || s.hi > env_hi || s.lo > s.hi { return clone_src(src, dropped, allocator) } }
+	if !all_spliced || len(splices) == 0 { return clone_src(src, {}, allocator) }
+	for s in splices { if s.lo < env_lo || s.hi > env_hi || s.lo > s.hi { return clone_src(src, {}, allocator) } }
 
 	spliced, recs, rewr, aerr := edit.apply_splices(src, splices[:], allocator)
 	if aerr != nil {
 		if _, is_oom := aerr.(runtime.Allocator_Error); is_oom { return nil, dropped, .None, ops_write.Error(runtime.Allocator_Error.Out_Of_Memory) }
-		return clone_src(src, dropped, allocator)
+		return clone_src(src, {}, allocator)
 	}
 	delete(recs, allocator)
 	delete(rewr, allocator)

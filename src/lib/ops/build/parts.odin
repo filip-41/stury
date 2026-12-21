@@ -214,7 +214,8 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 			return {}, nil, false
 		}
 		// Under `.Refuse` a repeated key before the fault comes first, which the build on one thread judges.
-		if _, is_fault := p.err.(tape.Fault); is_fault && opts.dups == .Refuse {
+		dups := format.dups if opts.dups == .Default else opts.dups
+		if _, is_fault := p.err.(tape.Fault); is_fault && dups == .Refuse {
 			return {}, nil, false
 		}
 		return {}, p.err, true

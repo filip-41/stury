@@ -559,16 +559,11 @@ begin_matcher_budget :: #force_inline proc "contextless" (m: ^Matcher) -> (sb: S
 }
 
 @(private = "file", cold, require_results)
-try_skip_limited :: #force_no_inline proc "contextless" (m: ^Matcher, re: ^Regex, s: string, at: int, is_set: bool) -> (next: int, stop: bool) {
+try_head_limited :: #force_no_inline proc "contextless" (m: ^Matcher, h: ^Search_Opt, s: string, at: int, is_set: bool) -> (next: int, stop: bool) {
 	sb, rem, ok := begin_matcher_budget(m)
-	if !ok {
-		return -1, true
-	}
-	k := skip_exact_budget(s[at:], re.head.exact, &sb) if re.head.kind == .Exact else skip_teddy_budget(re.head.teddy, s[at:], &sb)
-	next = at + k if k >= 0 else -1
-	if charge_matcher_skip(m, &sb, rem, is_set) {
-		return -1, true
-	}
+	if !ok { return -1, true }
+	next = skip_head(h, s, at, &sb)
+	if charge_matcher_skip(m, &sb, rem, is_set) { return -1, true }
 	return next, next < 0
 }
 
@@ -592,32 +587,6 @@ try_window_limited :: #force_no_inline proc "contextless" (m: ^Matcher, o: ^Sear
 		return -1, true
 	}
 	next = next_window(o, s, at, limit, high, &sb)
-	if charge_matcher_skip(m, &sb, rem, is_set) {
-		return -1, true
-	}
-	return next, next < 0
-}
-
-@(private = "file", cold, require_results)
-try_map_limited :: #force_no_inline proc "contextless" (m: ^Matcher, h: ^Search_Opt, s: string, at: int, is_set: bool) -> (next: int, stop: bool) {
-	sb, rem, ok := begin_matcher_budget(m)
-	if !ok {
-		return -1, true
-	}
-	max_work, work_ok := budget_max_work(&sb)
-	if !work_ok {
-		m.err = STEPS_OUT
-		return -1, true
-	}
-	scan_end := at + int(min(max_work, u64(len(s) - at)))
-	res := next_head_byte(h, s[:scan_end], at)
-	if res >= 0 {
-		charge_skip_bytes(&sb, u64(res - at + 1))
-		next = res
-	} else {
-		charge_skip_bytes(&sb, u64(scan_end - at))
-		next = -1
-	}
 	if charge_matcher_skip(m, &sb, rem, is_set) {
 		return -1, true
 	}
@@ -671,25 +640,15 @@ try_starts_in :: #force_inline proc(m: ^Matcher, first_start, last_start: int, $
 		}
 		for at <= end {
 			when LIMITED {
-				if re.head.kind == .Exact || re.head.kind == .Teddy {
+				if re.head.kind != .None {
 					stop: bool
-					if at, stop = try_skip_limited(m, re, s, at, SET); stop {
-						if m.err.kind != .None {
-							return false
-						}
-						break starts
-					}
-				} else if re.head.kind == .Map {
-					stop: bool
-					if at, stop = try_map_limited(m, re.head, s, at, SET); stop {
-						if m.err.kind != .None {
-							return false
-						}
+					if at, stop = try_head_limited(m, re.head, s, at, SET); stop {
+						if m.err.kind != .None { return false }
 						break starts
 					}
 				}
 			} else {
-				if at = skip_head(re.head, s, at, nil, true); at < 0 {
+				if at = skip_head(re.head, s, at, nil); at < 0 {
 					break starts
 				}
 			}

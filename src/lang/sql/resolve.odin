@@ -245,14 +245,13 @@ validate_cte_col_aliases :: proc(a: ^Analyzer, cte: ^Cte) {
 	if len(cte.col_aliases) == 0 || cte.query == nil {
 		return
 	}
-	has_star := false
-	for item in cte.query.items {
-		if item.kind != .Expr {
-			has_star = true
-			break
+	for alias, i in cte.col_aliases {
+		if in_name_list_fold(cte.col_aliases[:i], alias) {
+			a_fail(a, .Semantic, cte.offset, "duplicate CTE column alias")
+			return
 		}
 	}
-	if !has_star && len(cte.query.items) != len(cte.col_aliases) {
+	if !items_have_star(cte.query.items) && len(cte.query.items) != len(cte.col_aliases) {
 		a_fail(a, .Semantic, cte.offset, "CTE column alias count does not match query columns")
 	}
 }
@@ -437,48 +436,23 @@ synthesize_select_aliases :: proc(a: ^Analyzer, stmt: ^Select_Stmt) {
 				return
 			}
 			if !item.has_alias && in_name_list(used_names[:], name) {
-				suffix := 2
-				for {
+				for suffix := 2; ; suffix += 1 {
 					num_buf: [24]u8
 					num_s := strconv.write_int(num_buf[:], i64(suffix), 10)
-					need := len(name) + 1 + len(num_s)
-					stack_buf: [64]u8
-					cand: string
-					heap_buf: []u8
-					if need <= len(stack_buf) {
-						copy(stack_buf[:len(name)], name)
-						stack_buf[len(name)] = '_'
-						copy(stack_buf[len(name) + 1:need], num_s)
-						cand = string(stack_buf[:need])
-					} else {
-						cerr: runtime.Allocator_Error
-						heap_buf, cerr = make([]u8, need, a.prog.allocator)
-						if cerr != nil {
-							a_fail(a, .Memory, item.offset, "out of memory")
-							return
-						}
-						copy(heap_buf[:len(name)], name)
-						heap_buf[len(name)] = '_'
-						copy(heap_buf[len(name) + 1:], num_s)
-						cand = string(heap_buf)
+					cand_buf, cerr := make([]u8, len(name) + 1 + len(num_s), a.prog.allocator)
+					if cerr != nil {
+						a_fail(a, .Memory, item.offset, "out of memory")
+						return
 					}
+					copy(cand_buf, name)
+					cand_buf[len(name)] = '_'
+					copy(cand_buf[len(name) + 1:], num_s)
+					cand := string(cand_buf)
 					if !in_name_list(used_names[:], cand) {
-						if heap_buf != nil {
-							name = string(heap_buf)
-						} else {
-							cloned, cerr := clone_str(cand, a.prog.allocator)
-							if cerr != nil {
-								a_fail(a, .Memory, item.offset, "out of memory")
-								return
-							}
-							name = cloned
-						}
+						name = cand
 						break
 					}
-					if heap_buf != nil {
-						delete(heap_buf, a.prog.allocator)
-					}
-					suffix += 1
+					delete(cand_buf, a.prog.allocator)
 				}
 			}
 			item.alias = name
@@ -822,14 +796,7 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 	}
 
 	if stmt.is_distinct && len(stmt.order_by) > 0 {
-		has_star := false
-		for item in stmt.items {
-			if item.kind == .Star {
-				has_star = true
-				break
-			}
-		}
-		if !has_star {
+		if !items_have_star(stmt.items, any_star = false) {
 			for oi in stmt.order_by {
 				if oi.ordinal == 0 {
 					validate_distinct_order_expr(a, stmt, oi.expr, 0)
@@ -848,13 +815,7 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 
 	// Analyze compound `UNION [ALL]` branches and compound `ORDER BY`.
 	if len(stmt.set_branches) > 0 {
-		lead_has_star := false
-		for item in stmt.items {
-			if item.kind != .Expr {
-				lead_has_star = true
-				break
-			}
-		}
+		lead_has_star := items_have_star(stmt.items)
 		if !lead_has_star && !stmt.select_aliases_unique {
 			off := stmt.items[0].offset if len(stmt.items) > 0 else 0
 			a_fail(a, .Semantic, off, "UNION branch has duplicate output column alias")

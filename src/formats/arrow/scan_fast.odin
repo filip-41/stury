@@ -4,43 +4,7 @@ import "base:runtime"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Fast column-major flat-table demand projection for `scan` / `scan_with_stats`.
-
-@(private, require_results)
-is_fast_flat_demand :: proc "contextless" (demand: ^tape.Demand) -> bool {
-	if demand == nil || len(demand.nodes) == 0 {
-		return false
-	}
-	root := &demand.nodes[0]
-	if root.n_edges != 1 || root.n_ends != 0 || root.descend != 0 {
-		return false
-	}
-	re := demand.edges[root.edges]
-	#partial switch _ in re.step {
-	case tape.All, tape.Index, tape.Slice:
-	case:
-		return false
-	}
-	return tape.demand_is_flat_row_fields(demand, re.to)
-}
-
-@(private)
-Flat_Pick :: struct {
-	name:    string,
-	col_idx: int,
-	path_lo: u32,
-	path_n:  u32,
-}
-
-@(private)
-Flat_Pick_Summary :: struct {
-	kept_cols:          int,
-	missing_cols:       int,
-	missing_name_bytes: int,
-	ans_per_row:        int,
-	has_dates:          bool,
-	row_sp:             u16,
-}
+// Fast column-major flat-table demand projection for `scan`.
 
 @(private, require_results)
 resolve_flat_picks :: proc "contextless" (
@@ -48,23 +12,28 @@ resolve_flat_picks :: proc "contextless" (
 	node_idx: u32,
 	fields: []Field,
 	dups: tape.Duplicates,
-	picks: []Flat_Pick,
-) -> (s: Flat_Pick_Summary) {
+	picks: []build.Flat_Pick,
+) -> (s: build.Flat_Pick_Summary, err: tape.Error) {
 	node := &demand.nodes[node_idx]
 	for i in 0 ..< int(node.n_edges) {
 		ce := demand.edges[node.edges + u32(i)]
 		cname := string(ce.step.(tape.Name))
 		to := &demand.nodes[ce.to]
 		found_ci := find_field_index(fields, cname, dups)
-		picks[i] = {name = cname, col_idx = found_ci, path_lo = to.ends, path_n = to.n_ends}
+		mname_lo := u32(0)
 		s.ans_per_row += int(to.n_ends)
 		if found_ci >= 0 {
 			s.kept_cols += 1
 			s.has_dates ||= arrow_field_date_kind(&fields[found_ci]) != .None
 		} else {
+			if len(cname) > max(int) - s.missing_name_bytes || u64(s.missing_name_bytes) + u64(len(cname)) > u64(max(u32)) {
+				return {}, tape.Exceeded{at = 0, kind = .Memory}
+			}
+			mname_lo = u32(s.missing_name_bytes)
 			s.missing_cols += 1
 			s.missing_name_bytes += len(cname)
 		}
+		picks[i] = {name = cname, col_idx = found_ci, path_lo = to.ends, path_n = to.n_ends, mname_lo = mname_lo}
 	}
 	in_schema_order := s.kept_cols == len(fields)
 	if in_schema_order {
@@ -80,29 +49,7 @@ resolve_flat_picks :: proc "contextless" (
 	}
 	row_partial_flag := tape.CONTAINER_PARTIAL if !in_schema_order else u16(0)
 	s.row_sp = u16(min(len(fields), int(tape.MAX_CHILDREN))) | row_partial_flag
-	return s
-}
-
-@(private)
-init_partial_starts :: proc "contextless" (
-	demand: ^tape.Demand,
-	picks: []Flat_Pick,
-	ans_rows: u32,
-	partial: ^tape.Partial,
-	path_counts: []u32,
-) {
-	for pk in picks {
-		for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
-			path_counts[demand.ends[pi]] += ans_rows
-		}
-	}
-	acc := u32(0)
-	for p in 0 ..< len(path_counts) {
-		partial.starts[p] = acc
-		acc += path_counts[p]
-		path_counts[p] = partial.starts[p]
-	}
-	partial.starts[len(path_counts)] = acc
+	return s, nil
 }
 
 @(private, require_results)
@@ -120,26 +67,21 @@ scan_fast_flat :: proc(
 	opts: Options,
 	schema_tolerated: bool,
 	allocator: runtime.Allocator,
+	steps_in: u64 = 0,
 ) -> (doc: tape.Document, err: tape.Error) {
 	root := &demand.nodes[0]
 	re := demand.edges[root.edges]
-	row_partial := false
-	#partial switch s in re.step {
-	case tape.All:
-		row_partial = s.limit > 0 && i64(s.limit) < info.num_rows
-	case tape.Index, tape.Slice:
-		row_partial = true
-	}
+	row_partial, is_index_step := build.flat_row_partial(re.step, info.num_rows)
 	rn := &demand.nodes[re.to]
 
-	picks, perr := alloc_slice(Flat_Pick, int(rn.n_edges), allocator)
+	picks, perr := tape.alloc_slice(build.Flat_Pick, int(rn.n_edges), allocator)
 	if perr != nil {
 		return {}, perr
 	}
 	defer delete(picks, allocator)
 
 	dups := tape.read_dups(f, opts.dups)
-	ps := resolve_flat_picks(demand, re.to, info.schema.fields, dups, picks)
+	ps := resolve_flat_picks(demand, re.to, info.schema.fields, dups, picks) or_return
 	kept_cols := ps.kept_cols
 	missing_cols := ps.missing_cols
 	missing_name_bytes := ps.missing_name_bytes
@@ -147,24 +89,22 @@ scan_fast_flat :: proc(
 	row_sp := ps.row_sp
 
 	sel_rows_i64 := max(plan.row_hi - plan.row_lo, 0)
-	if info.num_rows > i64(max(int)) {
+	if info.num_rows < 0 || info.num_rows > i64(max(int)) || info.num_rows > i64(max(u32)) {
 		return {}, tape.Exceeded{at = 0, kind = .Nodes}
 	}
 	sel_rows, total_nodes_u64 := build.check_flat_nodes(sel_rows_i64, u64(1) + 2 * u64(kept_cols), opts.budget) or_return
 
 	n_paths := len(demand.paths)
-	_, is_index_step := re.step.(tape.Index)
 	oob_index := is_index_step && sel_rows == 0
 	ans_per_row := ps.ans_per_row
 	if (ans_per_row > 0 && u64(sel_rows) > u64(max(int)) / u64(ans_per_row)) ||
-	   (missing_cols > 0 && u64(sel_rows) > u64(max(int)) / u64(missing_cols)) ||
-	   (missing_name_bytes > 0 && u64(sel_rows) > u64(max(int)) / u64(missing_name_bytes)) {
+	   (missing_cols > 0 && u64(sel_rows) > u64(max(int)) / u64(missing_cols)) {
 		return {}, tape.Exceeded{at = 0, kind = .Memory}
 	}
 	total_answers := ans_per_row if oob_index else sel_rows * ans_per_row
 	total_kept := sel_rows if row_partial else 0
 	total_missing := sel_rows * missing_cols
-	total_mnames := sel_rows * missing_name_bytes
+	total_mnames := missing_name_bytes if sel_rows > 0 else 0
 
 	nrows_total := int(info.num_rows)
 	ncols_total := len(info.schema.fields)
@@ -174,6 +114,8 @@ scan_fast_flat :: proc(
 		need_mem := (u64(len(backing)) if owns_src else 0) +
 			total_nodes_u64 * size_of(tape.Node) +
 			u64(need_counts) * size_of(tape.Child_Count) +
+			size_of(tape.Partial) +
+			u64(n_paths + 1) * size_of(u32) +
 			u64(total_answers) * size_of(p_dummy.answers[0]) +
 			u64(total_kept) * size_of(p_dummy.kept[0]) +
 			u64(total_missing) * size_of(p_dummy.missing[0]) +
@@ -199,6 +141,13 @@ scan_fast_flat :: proc(
 	}
 	defer if err != nil {
 		free(partial, allocator)
+	}
+	if sel_rows > 0 && missing_name_bytes > 0 {
+		for pk in picks {
+			if pk.col_idx < 0 {
+				copy(partial.names[pk.mname_lo:], pk.name)
+			}
+		}
 	}
 
 	counts: []tape.Child_Count
@@ -230,27 +179,21 @@ scan_fast_flat :: proc(
 	}
 	nodes[0] = {n = u32(total_nodes), kind = .Array, role = .Value, spelling = root_sp}
 
-	path_counts, pcerr := alloc_slice(u32, n_paths, allocator)
+	path_counts, pcerr := tape.alloc_slice(u32, n_paths, allocator)
 	if pcerr != nil {
 		return {}, pcerr
 	}
 	defer delete(path_counts, allocator)
 	ans_rows := u32(1) if oob_index else u32(sel_rows)
-	init_partial_starts(demand, picks, ans_rows, partial, path_counts)
+	build.init_partial_starts(demand, picks, ans_rows, partial, path_counts)
 
 	if oob_index {
-		for pk in picks {
-			for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
-				p := demand.ends[pi]
-				partial.answers[path_counts[p]] = {node = tape.ROOT, outcome = .Missing}
-				path_counts[p] += 1
-			}
-		}
+		build.fill_oob_missing(demand, picks, partial, path_counts)
 	}
 
 	lax_utf8 := .Invalid_Utf8 in opts.tolerate
 	tolerated := schema_tolerated
-	steps := u64(0)
+	steps := steps_in
 	max_steps := opts.budget.steps
 	row_stride := 1 + 2 * kept_cols
 
@@ -266,7 +209,6 @@ scan_fast_flat :: proc(
 	w := 1
 	kept_w := 0
 	miss_w := 0
-	mname_w := 0
 
 	#no_bounds_check for &bd, bi in bdata {
 		b_start := batch_starts[bi]
@@ -352,9 +294,7 @@ scan_fast_flat :: proc(
 					ki = 0
 					for pk in picks {
 						if pk.col_idx < 0 {
-							copy(partial.names[mname_w:], pk.name)
-							partial.missing[miss_w] = {node = row_node, lo = u32(mname_w), n = u32(len(pk.name))}
-							mname_w += len(pk.name)
+							partial.missing[miss_w] = {node = row_node, lo = pk.mname_lo, n = u32(len(pk.name))}
 							miss_w += 1
 							for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
 								p := demand.ends[pi]

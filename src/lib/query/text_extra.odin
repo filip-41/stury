@@ -2,6 +2,8 @@ package query
 
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 
 // Shared text, case conversion, padding, and iterative scalar type-inference helpers.
 
@@ -24,80 +26,91 @@ replace_literal :: proc(h: ^Heap, v: Value, old, repl: string, limit := -1) -> (
 	if first < 0 {
 		return retain(v), .Ok
 	}
-	alloc := heap_allocator(h)
-	out := make([dynamic]u8, 0, len(s), alloc)
-	defer delete(out)
-	if _, err := append(&out, s[:first]); err != nil { return NULL, fail_memory(h) }
-	if len(repl) > max(int) - len(out) { return NULL, fail_memory(h) }
-	if _, err := append(&out, repl); err != nil { return NULL, fail_memory(h) }
+	hits := 1
 	rest := s[first + len(old):]
-	done := 1
-	for limit < 0 || done < limit {
+	for limit < 0 || hits < limit {
 		idx := strings.index(rest, old)
 		if idx < 0 {
 			break
 		}
-		if _, err := append(&out, rest[:idx]); err != nil { return NULL, fail_memory(h) }
-		if len(repl) > max(int) - len(out) { return NULL, fail_memory(h) }
-		if _, err := append(&out, repl); err != nil { return NULL, fail_memory(h) }
 		rest = rest[idx + len(old):]
-		done += 1
+		hits += 1
 	}
-	if _, err := append(&out, rest); err != nil { return NULL, fail_memory(h) }
-	return text_value(h, string(out[:]))
+	out_len := u64(len(s))
+	if len(repl) >= len(old) {
+		grow := u64(len(repl) - len(old))
+		if out_len > u64(max(u32)) - 7 || (grow > 0 && u64(hits) > (u64(max(u32)) - 7 - out_len) / grow) {
+			return NULL, fail(h, .Range, .To_Text)
+		}
+		out_len += u64(hits) * grow
+	} else {
+		out_len -= u64(hits) * u64(len(old) - len(repl))
+	}
+	tv, dst := make_text(h, int(out_len)) or_return
+	off := copy(dst[:out_len], s[:first])
+	off += copy(dst[off:out_len], repl)
+	rest = s[first + len(old):]
+	for _ in 1 ..< hits {
+		idx := strings.index(rest, old)
+		off += copy(dst[off:out_len], rest[:idx])
+		off += copy(dst[off:out_len], repl)
+		rest = rest[idx + len(old):]
+	}
+	copy(dst[off:out_len], rest)
+	return tv, .Ok
 }
 
 @(private = "file")
 is_ascii_ws :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'
+	return kernel.is_ws(c) || c == '\f' || c == '\v'
 }
 
 // Trims leading/trailing ASCII whitespace and collapses internal runs of ASCII whitespace to `' '`.
 @(require_results)
 clean_whitespace :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	s := text_of(v)
-	// Fast check: if already clean (no leading/trailing ws, no non-space ws, no double space), return `retain(v)`.
-	clean := true
-	if len(s) > 0 && (is_ascii_ws(s[0]) || is_ascii_ws(s[len(s) - 1])) {
-		clean = false
-	} else {
-		prev_sp := false
-		for i in 0 ..< len(s) {
-			c := s[i]
-			if is_ascii_ws(c) {
-				if c != ' ' || prev_sp {
-					clean = false
-					break
-				}
-				prev_sp = true
-			} else {
-				prev_sp = false
-			}
-		}
-	}
-	if clean {
-		return retain(v), .Ok
-	}
-
-	alloc := heap_allocator(h)
-	out := make([dynamic]u8, 0, len(s), alloc)
-	defer delete(out)
+	tv := ABSENT
+	dst: [^]u8
+	off := 0
 	in_ws := false
 	for i in 0 ..< len(s) {
 		c := s[i]
 		if is_ascii_ws(c) {
-			if len(out) > 0 {
+			if tv.kind == .Absent && (c != ' ' || off == 0 || in_ws) {
+				tv, dst = make_text(h, len(s)) or_return
+				copy(dst[:off], s[:off])
+			}
+			if off > 0 {
 				in_ws = true
 			}
 			continue
 		}
 		if in_ws {
-			if _, err := append(&out, ' '); err != nil { return NULL, fail_memory(h) }
+			if tv.kind != .Absent {
+				dst[off] = ' '
+			}
+			off += 1
 			in_ws = false
 		}
-		if _, err := append(&out, c); err != nil { return NULL, fail_memory(h) }
+		if tv.kind != .Absent {
+			dst[off] = c
+		}
+		off += 1
 	}
-	return text_value(h, string(out[:]))
+	if tv.kind == .Absent {
+		if in_ws {
+			tv, dst = make_text(h, off) or_return
+			copy(dst[:off], s[:off])
+			return tv, .Ok
+		}
+		return retain(v), .Ok
+	}
+	if off == 0 {
+		release(h, tv)
+		return text_borrowed(""), .Ok
+	}
+	tv.n = u32(off)
+	return tv, .Ok
 }
 
 // Codepoint-aware left or right padding of `v` to `width` codepoints using `pad` (defaults to `" "` if empty).
@@ -114,9 +127,6 @@ pad_string :: proc(h: ^Heap, v: Value, width: int, pad: string, left: bool) -> (
 	}
 	fill := pad if len(pad) > 0 else " "
 	fill_runes := utf8.rune_count_in_string(fill)
-	if fill_runes <= 0 {
-		return retain(v), .Ok
-	}
 	need := width - cur_len
 	full_reps := need / fill_runes
 	rem_runes := need % fill_runes
@@ -131,14 +141,11 @@ pad_string :: proc(h: ^Heap, v: Value, width: int, pad: string, left: bool) -> (
 			}
 			rc += 1
 		}
-		if tail_bytes == 0 {
-			tail_bytes = len(fill)
-		}
 	}
 
 	// Overflow-safe total byte calculation.
 	max_bytes := max(int) - len(s) - tail_bytes
-	if max_bytes < 0 || (len(fill) > 0 && full_reps > max_bytes / len(fill)) {
+	if max_bytes < 0 || full_reps > max_bytes / len(fill) {
 		return NULL, fail_memory(h)
 	}
 	pad_bytes := full_reps * len(fill) + tail_bytes
@@ -171,83 +178,100 @@ pad_string :: proc(h: ^Heap, v: Value, width: int, pad: string, left: bool) -> (
 // Splits on `_`, `-`, whitespace, and camelCase/acronym transitions (`HTTPServer` -> `http_server`).
 @(require_results)
 convert_case :: proc(h: ^Heap, s: string, style: Case_Style) -> (res: Value, status: Status) {
-	is_upper :: #force_inline proc "contextless" (c: u8) -> bool { return c >= 'A' && c <= 'Z' }
-	is_lower :: #force_inline proc "contextless" (c: u8) -> bool { return c >= 'a' && c <= 'z' }
 	is_digit :: #force_inline proc "contextless" (c: u8) -> bool { return c >= '0' && c <= '9' }
 	is_sep   :: #force_inline proc "contextless" (c: u8) -> bool { return c == '_' || c == '-' || c == ' ' || c == '\t' || c == '\r' || c == '\n' }
-	to_low   :: #force_inline proc "contextless" (c: u8) -> u8   { return c + ('a' - 'A') if is_upper(c) else c }
-	to_up    :: #force_inline proc "contextless" (c: u8) -> u8   { return c - ('a' - 'A') if is_lower(c) else c }
 
-	alloc := heap_allocator(h)
-	out := make([dynamic]u8, 0, len(s) + 8, alloc)
-	defer delete(out)
-
-	word_idx := 0
-	i := 0
-	for i < len(s) {
+	next_word :: #force_inline proc "contextless" (s: string, from: int) -> (w_start, w_end: int, ok: bool) {
+		i := from
 		for i < len(s) && is_sep(s[i]) {
 			i += 1
 		}
 		if i >= len(s) {
-			break
+			return 0, 0, false
 		}
-		w_start := i
+		w_start = i
 		i += 1
 		for i < len(s) && !is_sep(s[i]) {
 			prev := s[i - 1]
 			cur := s[i]
 			next: u8 = s[i + 1] if i + 1 < len(s) else 0
-			if (is_lower(prev) || is_digit(prev)) && is_upper(cur) {
+			if (spell.ascii_is_lower(prev) || is_digit(prev)) && spell.ascii_is_upper(cur) {
 				break
 			}
-			if is_upper(prev) && is_upper(cur) && is_lower(next) {
+			if spell.ascii_is_upper(prev) && spell.ascii_is_upper(cur) && spell.ascii_is_lower(next) {
 				break
 			}
 			i += 1
 		}
-		word := s[w_start:i]
-		switch style {
-		case .Snake, .Kebab:
+		return w_start, i, true
+	}
+
+	has_sep := style == .Snake || style == .Kebab
+	total := 0
+	word_idx := 0
+	for i := 0; i < len(s); {
+		ws, we, ok := next_word(s, i)
+		if !ok {
+			break
+		}
+		if word_idx > 0 && has_sep {
+			total += 1
+		}
+		total += we - ws
+		word_idx += 1
+		i = we
+	}
+	if total == 0 {
+		return text_borrowed(""), .Ok
+	}
+	tv, dst := make_text(h, total) or_return
+	off := 0
+	word_idx = 0
+	sep: u8 = '_' if style == .Snake else '-'
+	for i := 0; i < len(s); {
+		ws, we, ok := next_word(s, i)
+		if !ok {
+			break
+		}
+		word := s[ws:we]
+		if has_sep {
 			if word_idx > 0 {
-				sep: u8 = '_' if style == .Snake else '-'
-				if _, err := append(&out, sep); err != nil { return NULL, fail_memory(h) }
+				dst[off] = sep
+				off += 1
 			}
 			for k in 0 ..< len(word) {
-				if _, err := append(&out, to_low(word[k])); err != nil { return NULL, fail_memory(h) }
+				dst[off] = spell.ascii_to_lower(word[k])
+				off += 1
 			}
-		case .Camel, .Pascal:
+		} else {
 			cap_first := style == .Pascal || word_idx > 0
 			for k in 0 ..< len(word) {
-				ch := to_up(word[k]) if (k == 0 && cap_first) else to_low(word[k])
-				if _, err := append(&out, ch); err != nil { return NULL, fail_memory(h) }
+				dst[off] = spell.ascii_to_upper(word[k]) if (k == 0 && cap_first) else spell.ascii_to_lower(word[k])
+				off += 1
 			}
 		}
 		word_idx += 1
+		i = we
 	}
-	return text_value(h, string(out[:]))
+	return tv, .Ok
 }
 
 // Iteratively infers JSON scalar types (`null`, `true`, `false`, strict RFC 8259 numbers) from string values,
 // walking nested arrays and objects on an explicit heap stack bounded by `depth_limit(h)`.
 @(require_results)
 infer_type :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	return rebuild_tree(h, v, drop_nulls = false, drop_empty = false, map_scalar = infer_scalar_value)
-}
-
-@(private = "file")
-infer_scalar_value :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	if type_of(v) != .String {
-		return retain(v), .Ok
-	}
-	return infer_scalar_string(h, v)
+	return rebuild_tree(h, v, drop_nulls = false, drop_empty = false, map_scalar = infer_scalar_string)
 }
 
 @(private = "file")
 infer_scalar_string :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+	if type_of(v) != .String {
+		return retain(v), .Ok
+	}
 	raw := text_of(v)
 	lo, hi := 0, len(raw)
-	for lo < hi && (raw[lo] == ' ' || raw[lo] == '\t' || raw[lo] == '\r' || raw[lo] == '\n') { lo += 1 }
-	for hi > lo && (raw[hi - 1] == ' ' || raw[hi - 1] == '\t' || raw[hi - 1] == '\r' || raw[hi - 1] == '\n') { hi -= 1 }
+	for lo < hi && kernel.is_ws(raw[lo]) { lo += 1 }
+	for hi > lo && kernel.is_ws(raw[hi - 1]) { hi -= 1 }
 	s := raw[lo:hi]
 	if len(s) == 0 {
 		return retain(v), .Ok

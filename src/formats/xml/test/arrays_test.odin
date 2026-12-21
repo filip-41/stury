@@ -166,52 +166,41 @@ xml_arrays_preserves_facts_attributes_dtd_and_namespaces :: proc(t: ^testing.T) 
 	testing.expect(t, strings.contains(x, `<!DOCTYPE root`), x)
 }
 
+@(private = "file")
+expect_arrays_json :: proc(t: ^testing.T, src: []u8, opts: xml.Options, want: string, loc := #caller_location) {
+	doc, err := xml.build(src, .Xml, opts)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, err, tape.Error(nil), loc = loc)
+	if err != nil { return }
+	j := to_json_str(t, &doc, loc = loc)
+	defer delete(j)
+	testing.expect_value(t, j, want, loc = loc)
+}
+
+@(private = "file")
+expect_build_err :: proc(t: ^testing.T, src: []u8, opts: xml.Options, want: tape.Error, loc := #caller_location) {
+	doc, err := xml.build(src, .Xml, opts)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, err, want, loc = loc)
+}
+
 @(test)
 xml_arrays_dups_policies_and_invalid_option :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
 	src := transmute([]u8)string(`<root><a>1</a><a>2</a></root>`)
-
-	// `.First` keeps first `a` and `.Always` wraps it as `["1"]`.
-	{
-		doc, err := xml.build(src, .Xml, {dups = .First, format = tape.Xml_Options{arrays = .Always}})
-		testing.expect_value(t, err, tape.Error(nil))
-		defer tape.destroy(&doc)
-		j := to_json_str(t, &doc)
-		defer delete(j)
-		testing.expect_value(t, j, `{"root":{"a":["1"]}}`)
-	}
-
-	// `.Last` keeps last `a` and `.Always` wraps it as `["2"]`.
-	{
-		doc, err := xml.build(src, .Xml, {dups = .Last, format = tape.Xml_Options{arrays = .Always}})
-		testing.expect_value(t, err, tape.Error(nil))
-		defer tape.destroy(&doc)
-		j := to_json_str(t, &doc)
-		defer delete(j)
-		testing.expect_value(t, j, `{"root":{"a":["2"]}}`)
-	}
-
-	// `.Refuse` still rejects repeated sibling elements with `.Duplicate_Key`.
+	expect_arrays_json(t, src, {dups = .First, format = tape.Xml_Options{arrays = .Always}}, `{"root":{"a":["1"]}}`)
+	expect_arrays_json(t, src, {dups = .Last, format = tape.Xml_Options{arrays = .Always}}, `{"root":{"a":["2"]}}`)
 	{
 		doc, err := xml.build(src, .Xml, {dups = .Refuse, format = tape.Xml_Options{arrays = .Always}})
 		defer tape.destroy(&doc)
 		f, is_f := err.(tape.Fault)
 		testing.expect(t, is_f && f.kind == .Duplicate_Key, "expected Duplicate_Key fault")
 	}
-
-	// Invalid enum value `Xml_Arrays(99)` rejected by `options_refused` and `normalize_arrays`.
-	{
-		doc, err := xml.build(src, .Xml, {format = tape.Xml_Options{arrays = tape.Xml_Arrays(99)}})
-		defer tape.destroy(&doc)
-		testing.expect_value(t, err, tape.Error(tape.Bad_Option{"format"}))
-	}
-	{
-		doc, err := xml.build(src, .Xml)
-		testing.expect_value(t, err, tape.Error(nil))
-		defer tape.destroy(&doc)
-		testing.expect_value(t, xml.normalize_arrays(&doc, tape.Xml_Arrays(99)), tape.Error(tape.Bad_Option{"format"}))
-	}
+	expect_build_err(t, src, {format = tape.Xml_Options{arrays = tape.Xml_Arrays(99)}}, tape.Bad_Option{"format"})
+	doc, err := xml.build(src, .Xml)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, err, tape.Error(nil))
+	testing.expect_value(t, xml.normalize_arrays(&doc, tape.Xml_Arrays(99)), tape.Error(tape.Bad_Option{"format"}))
 }
 
 @(test)
@@ -535,35 +524,36 @@ xml_arrays_budget_enforcement_and_unsupported_reads :: proc(t: ^testing.T) {
 		testing.expectf(t, is_ex && ex.kind == .Memory, "expected Exceeded{.Memory}, got %v", nerr)
 		check_doc_invariants(t, &doc)
 	}
+	// G052-F01: `normalize_arrays` charges `doc.ext` (e.g. DTD tables) against `budget.memory`.
+	{
+		dtd_src := transmute([]u8)string(`<!DOCTYPE r [<!ENTITY a "1234567890"><!ENTITY b "1234567890">]><r><a>&a;</a><b>&b;</b></r>`)
+		doc, err := xml.build(dtd_src, .Xml)
+		testing.expect_value(t, err, tape.Error(nil))
+		defer tape.destroy(&doc)
+		base := u64(len(doc.nodes)) * u64(size_of(tape.Node)) + u64(len(doc.facts)) * u64(size_of(tape.Fact)) + u64(len(doc.counts)) * u64(size_of(tape.Child_Count))
+		ext_sz := tape.ext_bytes(doc.ext)
+		testing.expect(t, ext_sz > 0)
+		nerr := xml.normalize_arrays(&doc, .Always, nil, nil, context.allocator, {memory = base + ext_sz - 1})
+		ex, is_ex := nerr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Memory, "expected Exceeded{.Memory} with doc.ext, got %v", nerr)
+	}
 
 	// `build` refuses `.Schema`; `scan` and `records_open` refuse `arrays != .Auto`.
-	{
-		doc, err := xml.build(src, .Xml, {format = tape.Xml_Options{arrays = .Schema}})
-		defer tape.destroy(&doc)
-		testing.expect_value(t, err, tape.Error(tape.Bad_Option{"format"}))
-	}
-	{
-		steps := [?]tape.Step{tape.Name("root"), tape.Name("a")}
-		paths := [?][]tape.Step{steps[:]}
-		dem, derr := tape.demand_of(paths[:])
-		testing.expect_value(t, derr, nil)
-		defer tape.destroy_demand(&dem)
-		sdoc, serr := xml.scan(src, &dem, .Xml, opts = {format = tape.Xml_Options{arrays = .Always}})
-		defer tape.destroy(&sdoc)
-		testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"format"}))
-	}
-	{
-		recs := xml.records_open(src, .Concatenated, .Xml, {format = tape.Xml_Options{arrays = .Always}})
-		defer tape.destroy_records(&recs)
-		testing.expect_value(t, recs.err, tape.Error(tape.Bad_Option{"format"}))
-	}
-	// `validate` accepts `.Always` and rejects `.Schema`; `walk` rejects any `arrays != .Auto`.
-	{
-		testing.expect_value(t, xml.validate(src, .Xml, {format = tape.Xml_Options{arrays = .Always}}), tape.Error(nil))
-		testing.expect_value(t, xml.validate(src, .Xml, {format = tape.Xml_Options{arrays = .Schema}}), tape.Error(tape.Bad_Option{"format"}))
-		_, _, werr1 := tokens_of(string(src), {format = tape.Xml_Options{arrays = .Always}})
-		testing.expect_value(t, werr1, tape.Error(tape.Bad_Option{"format"}))
-		_, _, werr2 := tokens_of(string(src), {format = tape.Xml_Options{arrays = .Schema}})
-		testing.expect_value(t, werr2, tape.Error(tape.Bad_Option{"format"}))
-	}
+	expect_build_err(t, src, {format = tape.Xml_Options{arrays = .Schema}}, tape.Bad_Option{"format"})
+	steps := [?]tape.Step{tape.Name("root"), tape.Name("a")}
+	dem, derr := tape.demand_of({steps[:]})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy_demand(&dem)
+	sdoc, serr := xml.scan(src, &dem, .Xml, opts = {format = tape.Xml_Options{arrays = .Always}})
+	defer tape.destroy(&sdoc)
+	testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"format"}))
+	recs := xml.records_open(src, .Concatenated, .Xml, {format = tape.Xml_Options{arrays = .Always}})
+	defer tape.destroy_records(&recs)
+	testing.expect_value(t, recs.err, tape.Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, xml.validate(src, .Xml, {format = tape.Xml_Options{arrays = .Always}}), tape.Error(nil))
+	testing.expect_value(t, xml.validate(src, .Xml, {format = tape.Xml_Options{arrays = .Schema}}), tape.Error(tape.Bad_Option{"format"}))
+	_, _, werr1 := tokens_of(string(src), {format = tape.Xml_Options{arrays = .Always}})
+	testing.expect_value(t, werr1, tape.Error(tape.Bad_Option{"format"}))
+	_, _, werr2 := tokens_of(string(src), {format = tape.Xml_Options{arrays = .Schema}})
+	testing.expect_value(t, werr2, tape.Error(tape.Bad_Option{"format"}))
 }

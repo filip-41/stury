@@ -14,29 +14,26 @@ import "stury:lib/ops/write"
 // Fast flat-struct DSV marshaling emitter: register-hoisted scalar/string emission with 16-byte SIMD inline ASCII
 // fast paths and fused single-pass CSV quoting/UTF-8 validation.
 
-// Compile-time stop tables for `<= 32` B ASCII inline string writes under default delimiter and `!infer`.
-// Marks spec-special bytes and all non-ASCII bytes (`0x80..0xFF`, which need UTF-8 validation and BOM checks).
-@(private = "file", rodata)
-CSV_FAST_STOP := [256]u8 {
-	',' = 1, '"' = 1, '\r' = 1, '\n' = 1,
-	0x80 ..= 0xFF = 1,
-}
+@(private = "file")
+DSV_FLAT_STR_MAX :: 256
 
-@(private = "file", rodata)
-TSV_FAST_STOP := [256]u8 {
-	'\t' = 1, '\\' = 1, '\r' = 1, '\n' = 1, 0 = 1,
-	0x80 ..= 0xFF = 1,
-}
-
-@(private = "file", rodata)
-PLAIN_FAST_STOP := [256]u8 {
-	',' = 1, '\r' = 1, '\n' = 1,
-	0x80 ..= 0xFF = 1,
+@(private = "file")
+dsv_dirty_byte :: #force_inline proc "contextless" (c: u8, $MODE: Inline_Mode) -> bool {
+	if c >= 0x80 || c == '\r' || c == '\n' {
+		return true
+	}
+	when MODE == .Csv {
+		return c == ',' || c == '"'
+	} else when MODE == .Tsv {
+		return c == '\t' || c == '\\' || c == 0
+	} else {
+		return c == ','
+	}
 }
 
 when !kernel.NO_SIMD {
 	@(private = "file")
-	dsv_dirty16 :: #force_inline proc "contextless" (v: #simd[16]u8, $MODE: Inline_Mode) -> bool {
+	dsv_dirty16 :: #force_inline proc "contextless" (v: #simd[16]u8, $MODE: Inline_Mode) -> #simd[16]u8 {
 		V :: #simd[16]u8
 		when MODE == .Csv {
 			sp := simd.lanes_eq(v, V(',')) | simd.lanes_eq(v, V('"')) | simd.lanes_eq(v, V('\r')) | simd.lanes_eq(v, V('\n'))
@@ -46,75 +43,49 @@ when !kernel.NO_SIMD {
 			sp := simd.lanes_eq(v, V(',')) | simd.lanes_eq(v, V('\r')) | simd.lanes_eq(v, V('\n'))
 		}
 		// High bit of `v` itself flags any non-ASCII byte (>= 0x80) alongside `sp`'s 0xFF lanes.
-		return kernel.any_lane16(v | sp)
+		return v | sp
 	}
 }
 
-// Copies clean ASCII `s` (`1 <= len(s) <= MAX_LEN`) at `p` using 16-byte SIMD chunks (needs `>= max(len(s), 16)`
+@(private = "file")
+dsv_dirty8 :: #force_inline proc "contextless" (x: u64, $MODE: Inline_Mode) -> bool {
+	d := x & kernel.SWAR_HIGH
+	d |= kernel.swar_has_zero(x ~ '\r' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '\n' * kernel.SWAR_ONES)
+	when MODE == .Csv {
+		d |= kernel.swar_has_zero(x ~ ',' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '"' * kernel.SWAR_ONES)
+	} else when MODE == .Tsv {
+		d |= kernel.swar_has_zero(x ~ '\t' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '\\' * kernel.SWAR_ONES) | kernel.swar_has_zero(x)
+	} else {
+		d |= kernel.swar_has_zero(x ~ ',' * kernel.SWAR_ONES)
+	}
+	return d != 0
+}
+
+// Copies clean ASCII `s` (`1 <= len(s) <= DSV_FLAT_STR_MAX`) at `p` using 16-byte SIMD chunks (needs `>= max(len(s), 16)`
 // writable bytes); returns bytes written or 0 to delegate.
 @(private = "file")
-put_dsv_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string, $MODE: Inline_Mode, $MAX_LEN: int) -> int #no_bounds_check {
+put_dsv_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string, $MODE: Inline_Mode) -> int #no_bounds_check {
 	when MODE == .None {
 		return 0
 	} else {
-		n := len(s)
-		if n == 0 || n > MAX_LEN {
-			return 0
-		}
-		src := raw_data(s)
+		pad: #simd[16]u8
 		when !kernel.NO_SIMD {
-			V :: #simd[16]u8
-			if n < 16 {
-				v, live, ok := kernel.head16(src, n)
-				if ok {
-					v = simd.select(simd.lanes_ne(live, V(0)), v, V('a'))
-					if !dsv_dirty16(v, MODE) {
-						kernel.store16(p, v)
-						return n
-					}
-					return 0
-				}
-			} else if n <= 32 {
-				v0 := kernel.load16(src)
-				v1 := kernel.load16(src[n - 16:])
-				if !dsv_dirty16(v0, MODE) && !dsv_dirty16(v1, MODE) {
-					kernel.store16(p, v0)
-					kernel.store16(p[n - 16:], v1)
-					return n
-				}
-				return 0
+			pad = (#simd[16]u8)('a')
+		}
+		dirty16 :: #force_inline proc "contextless" (v: #simd[16]u8) -> #simd[16]u8 {
+			when !kernel.NO_SIMD {
+				return dsv_dirty16(v, MODE)
 			} else {
-				i := 0
-				for ; i + 16 < n; i += 16 {
-					v := kernel.load16(src[i:])
-					if dsv_dirty16(v, MODE) {
-						return 0
-					}
-					kernel.store16(p[i:], v)
-				}
-				v := kernel.load16(src[n - 16:])
-				if dsv_dirty16(v, MODE) {
-					return 0
-				}
-				kernel.store16(p[n - 16:], v)
-				return n
+				return v
 			}
 		}
-		when MODE == .Csv {
-			stop := &CSV_FAST_STOP
-		} else when MODE == .Tsv {
-			stop := &TSV_FAST_STOP
-		} else {
-			stop := &PLAIN_FAST_STOP
+		dirty8 :: #force_inline proc "contextless" (x: u64) -> bool {
+			return dsv_dirty8(x, MODE)
 		}
-		for i in 0 ..< n {
-			c := src[i]
-			if stop[c] != 0 {
-				return 0
-			}
-			p[i] = c
+		dirty_byte :: #force_inline proc "contextless" (c: u8) -> bool {
+			return dsv_dirty_byte(c, MODE)
 		}
-		return n
+		return kernel.copy_clean_ascii_inline(p, raw_data(s), len(s), pad, dirty16, dirty8, dirty_byte, true)
 	}
 }
 
@@ -373,7 +344,7 @@ marshal_flat_emit :: #force_no_inline proc(
 						}
 					}
 					if wrote == 0 && n > 0 && n <= DSV_FLAT_STR_MAX && uintptr(p) + uintptr(n) <= uintptr(limit) {
-						wrote = put_dsv_string_inline(p, s, MODE, DSV_FLAT_STR_MAX)
+						wrote = put_dsv_string_inline(p, s, MODE)
 					}
 				}
 				if wrote > 0 {

@@ -636,4 +636,20 @@ xml_edit_grouped_replace_drops_stale_attrs_and_fact_only_cdata :: proc(t: ^testi
 			testing.expect_value(t, serr, nil)
 		},
 	)
+	// G084-F03: attr update and delete round-trip without end_tag_end OOB panic.
+	testkit.expect_edit(t, XML_EDIT_OPS, `<r a="1">x</r>`, `<r a="xy">x</r>`, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		hr, _ := edit.handle_for_base(ov, xml_node(doc, "r"))
+		testing.expect_value(t, edit.set_fact(ov, hr, .Attribute, {"xy"}, "a"), nil)
+	})
+	testkit.expect_edit(t, XML_EDIT_OPS, `<r a="1">x</r>`, `<r>x</r>`, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		hr, _ := edit.handle_for_base(ov, xml_node(doc, "r"))
+		testing.expect_value(t, edit.del_fact(ov, hr, .Attribute, "a"), nil)
+	})
+	// G175-F02: #text runs separated by a grouped-array element are not coalesced across the group.
+	testkit.expect_edit(t, XML_EDIT_OPS, `<r>text<a>1</a>tail</r>`, `<r>text<a>x</a><a>y</a>tail</r>`, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		ha, _ := edit.handle_for_base(ov, xml_node(doc, "r", "a"))
+		ex, _ := edit.new_node(ov, edit.val_string("x"))
+		ey, _ := edit.new_node(ov, edit.val_string("y"))
+		testing.expect_value(t, edit.set(ov, ha, edit.val_array({ex, ey})), nil)
+	})
 }

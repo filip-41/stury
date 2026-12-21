@@ -276,7 +276,7 @@ exec_dsv_projection_direct_parallel :: proc(
 	) #no_bounds_check {
 		cur := dsv.row_cursor_init()
 		for pos^ < stop_at {
-			row, ok, astray := dsv.row_cursor_next_plain(&cur, j.src, pos, end, j.dspec, j.delim, cells)
+			row, ok, astray := dsv.row_cursor_next(&cur, j.src, pos, end, j.dspec, j.delim, cells, true)
 			if astray {
 				slot.end_pos = u64(pos^)
 				slot.astray = true
@@ -316,7 +316,7 @@ exec_dsv_projection_direct_parallel :: proc(
 		}
 		cur := dsv.row_cursor_init()
 		for pos < stop_at {
-			row, ok, astray := dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
+			row, ok, astray := dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells, false)
 			if astray {
 				slot.end_pos = u64(pos)
 				slot.astray = true

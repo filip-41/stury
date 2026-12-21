@@ -31,6 +31,47 @@ is_unicode_category :: proc "contextless" (name: string) -> bool {
 	return false
 }
 
+// Decodes an RFC 9485 / W3C XSD single-character escape byte (the character after `\`).
+@(require_results)
+single_char_esc :: proc "contextless" (c: u8) -> (b: u8, ok: bool) {
+	switch c {
+	case 'n': return '\n', true
+	case 'r': return '\r', true
+	case 't': return '\t', true
+	case '\\', '|', '.', '-', '^', '?', '*', '+', '{', '}', '(', ')', '[', ']':
+		return c, true
+	}
+	return 0, false
+}
+
+// Parses a `{Cat}` Unicode general category escape starting at `{`.
+@(require_results)
+parse_prop_escape :: proc "contextless" (pat: string, i: int) -> (cat: string, next_i: int, ok: bool) {
+	if i >= len(pat) || pat[i] != '{' { return "", i, false }
+	close := strings.index_byte(pat[i + 1:min(len(pat), i + 4)], '}')
+	if close <= 0 { return "", i, false }
+	cat = pat[i + 1:i + 1 + close]
+	if !is_unicode_category(cat) { return "", i, false }
+	return cat, i + 1 + close + 1, true
+}
+
+// Parses `{n}`, `{n,}`, or `{n,m}` starting at `{` with `n <= m <= max_repeat`.
+@(require_results)
+parse_quantifier_brace :: proc "contextless" (pat: string, start, max_repeat: int) -> (next_i, lo: int, ok: bool) {
+	i, n := start + 1, len(pat)
+	min_val, min_digits, _ := number(pat, &i, max_repeat + 1)
+	if min_digits == 0 || min_val > max_repeat || i >= n { return start, 0, false }
+	if pat[i] == ',' {
+		i += 1
+		if i < n && pat[i] != '}' {
+			max_val, max_digits, _ := number(pat, &i, max_repeat + 1)
+			if max_digits == 0 || max_val > max_repeat || max_val < min_val { return start, 0, false }
+		}
+	}
+	if i >= n || pat[i] != '}' { return start, 0, false }
+	return i + 1, min_val, true
+}
+
 // Reports whether `r` belongs to the Unicode property `prop`.
 @(require_results)
 in_property :: proc "contextless" (prop: Property, r: rune) -> bool {

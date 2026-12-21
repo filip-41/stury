@@ -7,6 +7,31 @@ import "stury:lib/ops/edit"
 
 // Inline container editing (arrays and `{ ... }` inline tables) for TOML 1.0 and 1.1.
 
+@(private = "file")
+Toml_Inline_Item :: struct {
+	vn:                tape.Node_Index,
+	head_lo, lo, hi:   u64,
+	key_lo, key_hi:    u64,
+	renamed_to:        string,
+	deleted, has_head: bool,
+}
+
+@(private = "file")
+inline_item_span :: proc(doc: ^tape.Document, kn, vn: tape.Node_Index, is_obj: bool) -> (ilo, vhi, klo, khi: u64, ok: bool) {
+	vlo: u64
+	vlo, vhi, ok = edit.node_byte_span(doc, vn)
+	if !ok {
+		return
+	}
+	ilo = vlo
+	if is_obj && kn != tape.NO_NODE {
+		if lo_k, hi_k, kok := edit.node_byte_span(doc, kn); kok {
+			ilo, klo, khi = lo_k, lo_k, hi_k
+		}
+	}
+	return
+}
+
 // Checks whether an inline container `[c_lo, c_hi)` has any structural newline outside item spans.
 // TOML 1.0 forbids newlines inside inline tables (`is_obj`) outside multiline strings.
 @(private)
@@ -24,29 +49,21 @@ detect_inline_multiline_spans :: proc(cx: ^Section_Cx, c_lo, c_hi: u64, is_obj: 
 		return false, nil
 	}
 	prev_hi := c_lo + 1
-	has_any := false
 	for {
 		kn, vn, np := tape.next_child(rd, &c)
 		if np != .Found {
 			break
 		}
-		vlo, vhi, vok := edit.node_byte_span(cx.doc, vn)
+		ilo, vhi, _, _, vok := inline_item_span(cx.doc, kn, vn, is_obj)
 		if !vok {
 			return false, nil
-		}
-		ilo := vlo
-		if is_obj && kn != tape.NO_NODE {
-			if lo_k, _, kok := edit.node_byte_span(cx.doc, kn); kok {
-				ilo = lo_k
-			}
 		}
 		if ilo > prev_hi && bytes.index_byte(cx.src[prev_hi:ilo], '\n') >= 0 {
 			return true, nil
 		}
 		prev_hi = vhi
-		has_any = true
 	}
-	if has_any && c_hi > 1 && prev_hi < c_hi - 1 && bytes.index_byte(cx.src[prev_hi : c_hi - 1], '\n') >= 0 {
+	if prev_hi > c_lo + 1 && c_hi > 1 && prev_hi < c_hi - 1 && bytes.index_byte(cx.src[prev_hi : c_hi - 1], '\n') >= 0 {
 		return true, nil
 	}
 	return false, nil
@@ -67,30 +84,26 @@ collect_toml_inline_items :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, d: ^
 	if p != .Found {
 		return items, nil
 	}
+	check_delta_keys := is_obj && (len(d.deleted_keys) > 0 || len(d.renamed_members) > 0)
+	check_delta_idx := len(d.deleted_indices) > 0
 	for idx := u32(0); ; idx += 1 {
 		kn, vn, np := tape.next_child(rd, &c)
 		if np != .Found {
 			break
 		}
-		vlo, vhi, vok := edit.node_byte_span(cx.doc, vn)
+		ilo, vhi, klo, khi, vok := inline_item_span(cx.doc, kn, vn, is_obj)
 		if !vok {
 			return nil, edit.refuse(.Bad_Handle, "cannot locate inline item span")
 		}
-		ilo, klo, khi := vlo, u64(0), u64(0)
-		if is_obj && kn != tape.NO_NODE {
-			if lo_k, hi_k, kok := edit.node_byte_span(cx.doc, kn); kok {
-				ilo, klo, khi = lo_k, lo_k, hi_k
-			}
-		}
 		is_del, ren_to := false, ""
-		if is_obj {
+		if check_delta_keys {
 			k := edit.decode_node_text_tmp(cx.doc, kn, cx.allocator) or_return
 			is_del, ren_to, _ = edit.base_delta_status(d, k.text, idx, true)
 			edit.free_tmp_text(k, cx.allocator)
-		} else {
+		} else if check_delta_idx {
 			is_del, _, _ = edit.base_delta_status(d, "", idx, false)
 		}
-		append(&items, Toml_Inline_Item{kn = kn, vn = vn, head_lo = ilo, lo = ilo, hi = vhi, key_lo = klo, key_hi = khi, renamed_to = ren_to, deleted = is_del}) or_return
+		append(&items, Toml_Inline_Item{vn = vn, head_lo = ilo, lo = ilo, hi = vhi, key_lo = klo, key_hi = khi, renamed_to = ren_to, deleted = is_del}) or_return
 	}
 	return items, nil
 }
@@ -193,18 +206,7 @@ detect_toml_inline_layout :: proc(cx: ^Section_Cx, c_lo, c_hi: u64, is_obj: bool
 		}
 		bound := edit.next_line(cx.src, items[idx - 1].hi) if idx > 0 else open_next
 		item_ls := edit.line_start(cx.src, it.lo)
-		head_lo := item_ls
-		for head_lo > bound {
-			prev_ls := edit.line_start(cx.src, head_lo - 1)
-			if prev_ls < bound {
-				break
-			}
-			if pq := edit.skip_hws(cx.src, prev_ls, head_lo); pq < head_lo && cx.src[pq] == '#' {
-				head_lo = prev_ls
-			} else {
-				break
-			}
-		}
+		head_lo, _ := edit.comment_head(cx.src, item_ls, bound)
 		if head_lo < item_ls {
 			it.head_lo = head_lo
 			it.has_head = true
@@ -221,16 +223,24 @@ detect_toml_inline_layout :: proc(cx: ^Section_Cx, c_lo, c_hi: u64, is_obj: bool
 }
 
 @(private = "file")
-spell_toml_inline_inserts :: proc(cx: ^Section_Cx, d: ^edit.Container_Delta, is_obj: bool, ins_count: int) -> (ins_texts: [][]u8, err: edit.Error) {
+Inline_Insert :: struct {
+	head, body, inline: []u8,
+}
+
+@(private = "file")
+spell_toml_inline_inserts :: proc(cx: ^Section_Cx, d: ^edit.Container_Delta, is_obj, allow_comments: bool, ins_count: int) -> (ins_texts: []Inline_Insert, err: edit.Error) {
 	if ins_count == 0 {
 		return nil, nil
 	}
-	ins_texts = make([][]u8, ins_count, cx.allocator) or_return
+	ins_texts = make([]Inline_Insert, ins_count, cx.allocator) or_return
 	defer if err != nil {
 		delete(ins_texts, cx.allocator)
 	}
 	for i in 0 ..< ins_count {
 		b := make([dynamic]u8, 0, 32, cx.allocator) or_return
+		hb: [dynamic]u8
+		ib: [dynamic]u8
+		hb.allocator, ib.allocator = cx.allocator, cx.allocator
 		vh: edit.Handle
 		if is_obj {
 			toml_spell_key(d.inserted_members[i].key, &b) or_return
@@ -239,24 +249,20 @@ spell_toml_inline_inserts :: proc(cx: ^Section_Cx, d: ^edit.Container_Delta, is_
 		} else {
 			vh = d.inserted_elems[i].value
 		}
+		if vn, vok := edit.get_node(cx.ov, vh); vok && len(vn.facts) > 0 {
+			for f in vn.facts {
+				if !f.deleted && (f.kind == .Comment || f.kind == .Comment_Inline) && !allow_comments {
+					msg := "cannot place comment inside TOML 1.0 inline table" if (is_obj && cx.spec != .Toml_1_1) else "cannot place comment inside single-line TOML inline container"
+					return nil, edit.refuse(.Fact_No_Place, msg)
+				}
+			}
+			emit_inserted_head_comments(cx, vn, &hb) or_return
+			emit_inserted_inline_comments(cx, vn, &ib) or_return
+		}
 		spell_toml_val(cx, vh, &b) or_return
-		ins_texts[i] = b[:]
+		ins_texts[i] = {head = hb[:], body = b[:], inline = ib[:]}
 	}
 	return ins_texts, nil
-}
-
-@(private = "file")
-make_sep_bytes :: proc(parts: []string, allocator: runtime.Allocator) -> (out: []u8, err: runtime.Allocator_Error) {
-	total := 0
-	for p in parts {
-		total += len(p)
-	}
-	b := make([]u8, total, allocator) or_return
-	w := 0
-	for p in parts {
-		w += copy(b[w:], p)
-	}
-	return b, nil
 }
 
 @(private)
@@ -278,6 +284,7 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 	multiline, item_indent, splice_lo, gaps := detect_toml_inline_layout(cx, c_lo, c_hi, is_obj, items[:]) or_return
 	defer delete(gaps, cx.allocator)
 
+	allow_comments := multiline && !(is_obj && cx.spec != .Toml_1_1)
 	for it in items {
 		if !it.deleted {
 			if ch, _, ed := edit.find_edited_child(cx.ov, it.vn); ed {
@@ -288,13 +295,14 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 					in_inline        = true,
 					inline_multiline = multiline,
 					inline_is_obj    = is_obj,
+					in_inline_delta  = true,
 				}) or_return
 			}
 		}
 	}
 
 	ins_count := len(d.inserted_members) if is_obj else len(d.inserted_elems)
-	ins_texts := spell_toml_inline_inserts(cx, d, is_obj, ins_count) or_return
+	ins_texts := spell_toml_inline_inserts(cx, d, is_obj, allow_comments, ins_count) or_return
 	defer delete(ins_texts, cx.allocator)
 
 	deleted_flags := edit.make_deleted_flags(items[:], cx.allocator) or_return
@@ -312,13 +320,24 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 
 	nl_only, comma_nl, nl_indent, comma_nl_indent, inline_sep, comma_tok: []u8
 	if multiline {
-		nl_only = make_sep_bytes({cx.eol}, cx.allocator) or_return
-		comma_nl = make_sep_bytes({",", cx.eol}, cx.allocator) or_return
-		nl_indent = make_sep_bytes({cx.eol, item_indent}, cx.allocator) or_return
-		comma_nl_indent = make_sep_bytes({",", cx.eol, item_indent}, cx.allocator) or_return
-		comma_tok = make_sep_bytes({","}, cx.allocator) or_return
+		nl_only = transmute([]u8)cx.eol
+		comma_nl = transmute([]u8)string(",\r\n" if cx.eol == "\r\n" else ",\n")
+		comma_tok = transmute([]u8)string(",")
+		if len(item_indent) > 0 {
+			b1 := make([]u8, len(cx.eol) + len(item_indent), cx.allocator) or_return
+			copy(b1, cx.eol)
+			copy(b1[len(cx.eol):], item_indent)
+			nl_indent = b1
+			b2 := make([]u8, 1 + len(b1), cx.allocator) or_return
+			b2[0] = ','
+			copy(b2[1:], b1)
+			comma_nl_indent = b2
+		} else {
+			nl_indent = nl_only
+			comma_nl_indent = comma_nl
+		}
 	} else {
-		inline_sep = make_sep_bytes({", "}, cx.allocator) or_return
+		inline_sep = transmute([]u8)string(", ")
 	}
 
 	moves := make([dynamic]edit.Move, 0, len(order) * 4 + len(gaps) * 3 + 4, cx.allocator) or_return
@@ -391,7 +410,41 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 				next_gap += 1
 			}
 		}
-		item_has_head := k < len(items) && items[k].has_head
+		item_has_head := (k < len(items) && items[k].has_head) || (k >= len(items) && len(ins_texts[k - len(items)].head) > 0)
+		// Check child comment overrides on surviving base items so comments are not lost during reorder/delta.
+		has_head_ov, del_head_ov := false, false
+		has_in_ov, del_in_ov := false, false
+		head_ov, in_ov: edit.Fact_Override
+		if k < len(items) {
+			if ch, _, ed := edit.find_edited_child(cx.ov, items[k].vn); ed {
+				if cn, cnok := edit.get_node(cx.ov, ch); cnok {
+					for cf in cn.facts {
+						if cf.kind == .Comment {
+							if cf.deleted || len(cf.values) == 0 {
+								del_head_ov = true
+							} else {
+								if !allow_comments {
+									msg := "cannot place comment inside TOML 1.0 inline table" if (is_obj && cx.spec != .Toml_1_1) else "cannot place comment inside single-line TOML inline container"
+									return edit.refuse(.Fact_No_Place, msg, items[k].lo)
+								}
+								head_ov, has_head_ov = cf, true
+								item_has_head = true
+							}
+						} else if cf.kind == .Comment_Inline {
+							if cf.deleted || len(cf.values) == 0 {
+								del_in_ov = true
+							} else {
+								if !allow_comments {
+									msg := "cannot place comment inside TOML 1.0 inline table" if (is_obj && cx.spec != .Toml_1_1) else "cannot place comment inside single-line TOML inline container"
+									return edit.refuse(.Fact_No_Place, msg, items[k].hi)
+								}
+								in_ov, has_in_ov = cf, true
+							}
+						}
+					}
+				}
+			}
+		}
 		if .At_Line_Start in gs {
 			if !item_has_head && len(item_indent) > 0 {
 				edit.push_move_str(&moves, item_indent, cx.allocator) or_return
@@ -412,8 +465,20 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 		gs = gs + {.Emitted} - {.At_Line_Start, .Last_Blank, .Prev_Comma}
 		if k < len(items) {
 			it := items[k]
+			emit_base_head := it.has_head && !has_head_ov && !del_head_ov
+			if has_head_ov {
+				hb := make([dynamic]u8, 0, 32, cx.allocator) or_return
+				edit.validate_comment_lines(head_ov.values, false, at = it.lo) or_return
+				edit.append_comment_lines(&hb, head_ov.values, head_ov.padded, "#", transmute([]u8)item_indent, cx.eol) or_return
+				append(&moves, edit.Move{text = hb[:], written = true}) or_return
+				if len(item_indent) > 0 {
+					edit.push_move_str(&moves, item_indent, cx.allocator) or_return
+				}
+			} else if del_head_ov && it.has_head && len(item_indent) > 0 {
+				edit.push_move_str(&moves, item_indent, cx.allocator) or_return
+			}
 			if len(it.renamed_to) > 0 && it.key_hi > it.key_lo {
-				if it.has_head {
+				if emit_base_head {
 					append(&moves, edit.Move{lo = it.head_lo, hi = it.key_lo}) or_return
 				}
 				kb := make([dynamic]u8, 0, len(it.renamed_to) + 2, cx.allocator) or_return
@@ -421,7 +486,7 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 				append(&moves, edit.Move{text = kb[:], written = true}) or_return
 				append(&moves, edit.Move{lo = it.key_hi, hi = it.hi}) or_return
 			} else {
-				append(&moves, edit.Move{lo = it.head_lo if it.has_head else it.lo, hi = it.hi}) or_return
+				append(&moves, edit.Move{lo = it.head_lo if emit_base_head else it.lo, hi = it.hi}) or_return
 			}
 			if multiline {
 				next_b := items[k + 1].head_lo if k + 1 < len(items) else c_hi - 1
@@ -429,7 +494,16 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 				for q < next_b && (cx.src[q] == ' ' || cx.src[q] == '\t' || cx.src[q] == ',') {
 					q += 1
 				}
-				if q < next_b && cx.src[q] == '#' {
+				if has_in_ov {
+					if pos + 1 < len(order) {
+						append(&moves, edit.Move{text = comma_tok, written = true}) or_return
+						gs += {.Prev_Comma}
+					}
+					ib := make([dynamic]u8, 0, 32, cx.allocator) or_return
+					edit.validate_comment_lines(in_ov.values, true, at = it.hi) or_return
+					edit.append_comment_lines(&ib, in_ov.values, in_ov.padded, " #", nil, cx.eol, ended = false) or_return
+					append(&moves, edit.Move{text = ib[:], written = true}) or_return
+				} else if !del_in_ov && q < next_b && cx.src[q] == '#' {
 					end_c := q
 					for end_c < next_b && cx.src[end_c] != '\n' && cx.src[end_c] != '\r' {
 						end_c += 1
@@ -444,7 +518,21 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 				}
 			}
 		} else {
-			append(&moves, edit.Move{text = ins_texts[k - len(items)], written = true}) or_return
+			ins := ins_texts[k - len(items)]
+			if len(ins.head) > 0 {
+				append(&moves, edit.Move{text = ins.head, written = true}) or_return
+				if len(item_indent) > 0 {
+					edit.push_move_str(&moves, item_indent, cx.allocator) or_return
+				}
+			}
+			append(&moves, edit.Move{text = ins.body, written = true}) or_return
+			if len(ins.inline) > 0 {
+				if pos + 1 < len(order) {
+					append(&moves, edit.Move{text = comma_tok, written = true}) or_return
+					gs += {.Prev_Comma}
+				}
+				append(&moves, edit.Move{text = ins.inline, written = true}) or_return
+			}
 		}
 	}
 	if multiline {

@@ -151,29 +151,27 @@ glushkov_build_particle :: proc(
 			return first, .Ok
 		}
 		if p.min_occ > MAX_GLUSHKOV_STATES { return {}, .Overflow }
-		acc := first
-		for _ in 1 ..< p.min_occ - 1 {
-			sub, sst := glushkov_build_inner(b, p, particles, depth)
-			if sst != .Ok { return {}, sst }
-			acc = glushkov_concat(particles^[:], acc, sub)
-		}
+	} else if p.max_occ > MAX_GLUSHKOV_STATES {
+		return {}, .Overflow
+	}
+	// Shared `req_n` required-copy loop for both unbounded (`min_occ - 1` + looping tail) and finite repetition.
+	req_n := p.min_occ - 1 if p.max_occ == UNBOUNDED else p.min_occ
+	acc := Glushkov_Frag{nullable = true}
+	req_done := u64(0)
+	if req_n > 0 {
+		acc = first
+		req_done = 1
+	}
+	for _ in req_done ..< req_n {
+		sub, sst := glushkov_build_inner(b, p, particles, depth)
+		if sst != .Ok { return {}, sst }
+		acc = glushkov_concat(particles^[:], acc, sub)
+	}
+	if p.max_occ == UNBOUNDED {
 		tail, tst := glushkov_build_inner(b, p, particles, depth)
 		if tst != .Ok { return {}, tst }
 		glushkov_add_follow(particles^[:], tail.last, tail.first)
 		return glushkov_concat(particles^[:], acc, tail), .Ok
-	}
-	// Finite bounded repetition `E{min_occ, max_occ}`: `min_occ` required copies + nested optional suffix `(E (E ...)?)?`.
-	if p.max_occ > MAX_GLUSHKOV_STATES { return {}, .Overflow }
-	acc := Glushkov_Frag{nullable = true}
-	req_done := u64(0)
-	if p.min_occ > 0 {
-		acc = first
-		req_done = 1
-	}
-	for _ in req_done ..< p.min_occ {
-		sub, sst := glushkov_build_inner(b, p, particles, depth)
-		if sst != .Ok { return {}, sst }
-		acc = glushkov_concat(particles^[:], acc, sub)
 	}
 	opt_n := p.max_occ - p.min_occ
 	if opt_n > 0 {

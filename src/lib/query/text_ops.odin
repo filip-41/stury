@@ -33,7 +33,7 @@ utf8_sequence :: proc "contextless" (s: string, i: int) -> (r: rune, w: int, ok:
 	w = min(announced, len(s) - i)
 	if w == announced {
 		for k in 1 ..< announced {
-			if s[i + k] & 0xC0 != 0x80 {
+			if !spell.is_continuation(s[i + k]) {
 				w = k
 				break
 			}
@@ -177,51 +177,28 @@ grapheme_slice :: proc(s: string, lo, hi: int) -> string {
 }
 
 // The extended grapheme clusters of `s` per UAX #29 as an array of strings.
-// Returns `(NULL, false)` on allocation failure (recording `.Memory` on `h`).
 @(require_results)
-grapheme_split :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool) {
+grapheme_split :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
 	if len(s) == 0 {
-		a, st := make_array(h, 0)
-		if st != .Ok {
-			return NULL, false
-		}
-		return a, true
+		return make_array(h, 0)
 	}
 	if is_plain_ascii(s) {
-		a, st := make_array(h, len(s))
-		if st != .Ok {
-			return NULL, false
-		}
+		a := make_array(h, len(s)) or_return
+		defer if status != .Ok { release(h, a) }
 		for i in 0 ..< len(s) {
-			part, pst := text_value(h, s[i:i + 1])
-			if pst != .Ok {
-				release(h, a)
-				return NULL, false
-			}
-			if ast := append_owned(h, &a, part); ast != .Ok {
-				release(h, a)
-				return NULL, false
-			}
+			part := text_value(h, s[i:i + 1]) or_return
+			append_owned(h, &a, part) or_return
 		}
-		return a, true
+		return a, .Ok
 	}
-	a, st := make_array(h, 0)
-	if st != .Ok {
-		return NULL, false
-	}
+	a := make_array(h, 0) or_return
+	defer if status != .Ok { release(h, a) }
 	it := utf8.decode_grapheme_iterator_make(s)
 	for cluster, _ in utf8.decode_grapheme_iterate(&it) {
-		part, pst := text_value(h, cluster)
-		if pst != .Ok {
-			release(h, a)
-			return NULL, false
-		}
-		if ast := append_owned(h, &a, part); ast != .Ok {
-			release(h, a)
-			return NULL, false
-		}
+		part := text_value(h, cluster) or_return
+		append_owned(h, &a, part) or_return
 	}
-	return a, true
+	return a, .Ok
 }
 
 // The code points of `s`, each ill-formed sequence U+FFFD, as an array of integers.
@@ -304,6 +281,9 @@ text_slice :: proc(h: ^Heap, v: Value, from, to: int) -> (res: Value, status: St
 
 // Byte range `[lo_b, hi_b)` covering runes `[lo_r, hi_r)` of UTF-8 string `s`, clamped to `len(s)`.
 rune_byte_range :: proc "contextless" (s: string, lo_r, hi_r: int) -> (lo_b, hi_b: int) {
+	if lo_r >= hi_r {
+		return len(s), len(s)
+	}
 	idx := 0
 	lo_b = len(s)
 	hi_b = len(s)
@@ -320,23 +300,29 @@ rune_byte_range :: proc "contextless" (s: string, lo_r, hi_r: int) -> (lo_b, hi_
 	return lo_b, hi_b
 }
 
-// `s` repeated `n` times, `n` at least 1.
+// `s` repeated `n` times, `n` non-negative.
 @(require_results)
 text_repeat :: proc(h: ^Heap, v: Value, n: int) -> (res: Value, status: Status) {
+	if n == 0 {
+		return text_borrowed(""), .Ok
+	}
 	s := text_of(v)
 	if n == 1 || len(s) == 0 {
 		return retain(v), .Ok
 	}
 	total := len(s) * n
-	if n != 0 && total / n != len(s) || u64(total) > u64(max(u32)) {
+	if total / n != len(s) || u64(total) > u64(max(u32)) {
 		return NULL, fail(h, .Range, .Repeat, v)
 	}
 	w, p, st := make_text(h, total)
 	if st != .Ok {
 		return NULL, st
 	}
-	for i in 0 ..< n {
-		runtime.mem_copy_non_overlapping(p[i * len(s):], raw_data(s), len(s))
+	runtime.mem_copy_non_overlapping(p, raw_data(s), len(s))
+	for copied := len(s); copied < total; {
+		step := min(copied, total - copied)
+		runtime.mem_copy_non_overlapping(p[copied:], p, step)
+		copied += step
 	}
 	return w, .Ok
 }
@@ -359,7 +345,7 @@ text_split :: proc(h: ^Heap, v: Value, sep: string, max_splits := -1, keep_empty
 		// jq splits the text its ill-formed sequences are replaced in, so a separator never matches inside one.
 		lossy := text_lossy(h, transmute([]u8)s) or_return
 		defer release(h, lossy)
-		return text_split(h, lossy, sep, max_splits)
+		return text_split(h, lossy, sep, max_splits, keep_empty)
 	}
 	if len(s) == 0 {
 		return make_array(h, 0)
@@ -443,7 +429,7 @@ text_split :: proc(h: ^Heap, v: Value, sep: string, max_splits := -1, keep_empty
 			i += 1
 		}
 	}
-	part := text_value(h, s[at:]) or_return
+	part := retain(v) if at == 0 else (text_value(h, s[at:]) or_return)
 	append_owned(h, &a, part) or_return
 	return a, .Ok
 }

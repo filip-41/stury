@@ -1,6 +1,7 @@
 package cli
 
 import "base:runtime"
+import "core:bytes"
 import "core:fmt"
 import "core:io"
 import base_sort "stury:lib/base/sort"
@@ -110,7 +111,7 @@ build_diff_array_doc :: proc(
 }
 
 @(private, optimization_mode = "favor_size")
-build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, stderr_w: io.Writer, alloc: runtime.Allocator, force_array := false) -> (res: Diff_Doc, ok: bool) {
+build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, stderr_w: io.Writer, alloc: runtime.Allocator, force_array := false, place_src: []u8 = nil, place_off: u64 = 0) -> (res: Diff_Doc, ok: bool) {
 	no_snip := len(o.redact_paths) > 0
 	e, _ := engine.entry_of_spec(sp)
 	if !e.tabular && (fr == .Lines || fr == .Seq) {
@@ -129,7 +130,7 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 			return arr, true
 		}
 	}
-	_ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip)
+	_ = print_tape_error(stderr_w, display, berr, src, sp, place_src = place_src if place_src != nil else src, place_off = place_off, no_snippet = no_snip)
 	return {}, false
 }
 
@@ -156,6 +157,30 @@ collect_record_docs :: proc(
 	for &d in docs { tape.destroy_document(&d) }
 	delete(docs)
 	return {}, false
+}
+
+@(private = "file")
+resolve_diff_side :: proc(
+	file_o: ^Options, path: string, raw: []u8, explicit: bool,
+	sp0: engine.Spec, fr0: engine.Framing, e0: engine.Format_Entry, alloc: runtime.Allocator,
+) -> (src: []u8, sp: engine.Spec, fr: engine.Framing, e: engine.Format_Entry, body: []u8, has_fm: bool, place_off: u64) {
+	src, sp, fr, e = raw, sp0, fr0, e0
+	if explicit { return }
+	if is_markdown_path(path) {
+		if fm, fm_ok := detect_markdown_frontmatter(raw); fm_ok {
+			src = raw[fm.fm_lo:fm.fm_hi]
+			sp = promote_yaml_spec(file_o, engine.spec_of_id(.Toml_1_1 if fm.kind == .Toml else .Yaml))
+			fr = .Single
+			e, _ = engine.entry_of_spec(sp)
+			tail := raw[fm.fm_hi:]
+			nl := bytes.index_byte(tail, '\n')
+			body = tail[nl + 1:] if nl >= 0 else nil
+			return src, sp, fr, e, body, true, u64(fm.fm_lo)
+		}
+	}
+	sp, fr, _ = resolve_input_spec(file_o, path, raw, alloc)
+	e, _ = engine.entry_of_spec(sp)
+	return src, sp, fr, e, nil, false, 0
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -269,37 +294,15 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	vb, ok_b := read_input_view(path_b, stdin_override, stderr_w, alloc, max_memory = file_ob.budget.memory, is_binary = entry_skips_magic_decomp(eb), opts = &file_ob, spec_hint = sp_b if explicit_b else nil)
 	if !ok_b { return EXIT_RUNTIME if vb.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&vb) }
-	src_a, src_b := va.data, vb.data
-	if !explicit_a {
-		if is_markdown_path(path_a) {
-			if fm, fm_ok := detect_markdown_frontmatter(src_a); fm_ok {
-				src_a = src_a[fm.fm_lo:fm.fm_hi]
-				sp_a, fr_a = engine.spec_of_id(.Toml_1_0 if fm.kind == .Toml else .Yaml), .Single
-				ea, _ = engine.entry_of_spec(sp_a)
-			} else {
-				sp_a, fr_a, _ = resolve_input_spec(&file_oa, path_a, src_a, alloc)
-				ea, _ = engine.entry_of_spec(sp_a)
-			}
-		} else {
-			sp_a, fr_a, _ = resolve_input_spec(&file_oa, path_a, src_a, alloc)
-			ea, _ = engine.entry_of_spec(sp_a)
-		}
-	}
-	if !explicit_b {
-		if is_markdown_path(path_b) {
-			if fm, fm_ok := detect_markdown_frontmatter(src_b); fm_ok {
-				src_b = src_b[fm.fm_lo:fm.fm_hi]
-				sp_b, fr_b = engine.spec_of_id(.Toml_1_0 if fm.kind == .Toml else .Yaml), .Single
-				eb, _ = engine.entry_of_spec(sp_b)
-			} else {
-				sp_b, fr_b, _ = resolve_input_spec(&file_ob, path_b, src_b, alloc)
-				eb, _ = engine.entry_of_spec(sp_b)
-			}
-		} else {
-			sp_b, fr_b, _ = resolve_input_spec(&file_ob, path_b, src_b, alloc)
-			eb, _ = engine.entry_of_spec(sp_b)
-		}
-	}
+	src_a, body_a: []u8
+	has_fm_a: bool
+	off_a: u64
+	src_a, sp_a, fr_a, ea, body_a, has_fm_a, off_a = resolve_diff_side(&file_oa, path_a, va.data, explicit_a, sp_a, fr_a, ea, alloc)
+	src_b, body_b: []u8
+	has_fm_b: bool
+	off_b: u64
+	src_b, sp_b, fr_b, eb, body_b, has_fm_b, off_b = resolve_diff_side(&file_ob, path_b, vb.data, explicit_b, sp_b, fr_b, eb, alloc)
+	body_diff := has_fm_a && has_fm_b && !bytes.equal(body_a, body_b)
 
 	// Sheet-to-sheet diff without an explicit per-side sheet selector diffs all worksheets
 	// (matching sheet-to-sheet `fmt`), rather than silently ignoring Sheet2+.
@@ -349,7 +352,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		any_ops := false
 		warned_attrs := false
 		for i in 0 ..< len(ads) {
-			if markup_attrs && !warned_attrs {
+			if markup_attrs && !warned_attrs && ((.Attribute in ads[i].present) || (.Attribute in bds[i].present)) {
 				adopts := dopts
 				adopts.attributes = true
 				if adiff, aderr := engine.diff_documents(&ads[i], &bds[i], adopts, alloc); aderr == nil {
@@ -381,10 +384,10 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		return EXIT_FALSY if any_ops else EXIT_OK
 	}
 
-	da, build_a := build_diff_document(&file_oa, src_a, disp_a, sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner, xml_transcoded = va.transcoded), stderr_w, alloc)
+	da, build_a := build_diff_document(&file_oa, src_a, disp_a, sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner, xml_transcoded = va.transcoded), stderr_w, alloc, place_src = va.data, place_off = off_a)
 	if !build_a { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&da) }
-	db, build_b := build_diff_document(&file_ob, src_b, disp_b, sp_b, fr_b, read_opts_of(&file_ob, sp_b, runner, xml_transcoded = vb.transcoded), stderr_w, alloc)
+	db, build_b := build_diff_document(&file_ob, src_b, disp_b, sp_b, fr_b, read_opts_of(&file_ob, sp_b, runner, xml_transcoded = vb.transcoded), stderr_w, alloc, place_src = vb.data, place_off = off_b)
 	if !build_b { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&db) }
 	if o.emit_merge_patch {
@@ -431,10 +434,17 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	}
 	defer delete(filtered_changes)
 	use_color := o.color_mode == .Always && o.report != .Json
-	if !print_diff_changes(&osink, &da.doc, &db.doc, changes, o.report == .Json, "", alloc, inferred_a = inferred_a, inferred_b = inferred_b, color = use_color) || !out_stream_flush(&osink) {
+	if !print_diff_changes(&osink, &da.doc, &db.doc, changes, o.report == .Json, "", alloc, inferred_a = inferred_a, inferred_b = inferred_b, color = use_color) {
 		return report_stdout_error(stderr_w, osink.io_err)
 	}
-	return EXIT_FALSY if len(changes) > 0 else EXIT_OK
+	if body_diff {
+		note := "{\"path\":[],\"op\":\"changed\",\"part\":\"body\"}\n" if o.report == .Json else ("~ @body: markdown body differs\n" if !use_color else "\x1b[33m~ @body: markdown body differs\x1b[0m\n")
+		if !out_stream_write(&osink, transmute([]u8)note) { return report_stdout_error(stderr_w, osink.io_err) }
+	}
+	if !out_stream_flush(&osink) {
+		return report_stdout_error(stderr_w, osink.io_err)
+	}
+	return EXIT_FALSY if (len(changes) > 0 || body_diff) else EXIT_OK
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -475,13 +485,15 @@ print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, o: ^O
 }
 
 @(private, optimization_mode = "favor_size")
-node_json_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fallback: string, alloc: runtime.Allocator) -> (string, bool) {
-	if doc == nil || node == tape.NO_NODE { return fallback if fallback != "" else "null", false }
+node_json_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fallback: string, alloc: runtime.Allocator, json_safe := false) -> (string, bool) {
+	if doc == nil || node == tape.NO_NODE { return fallback if (fallback != "" && !json_safe) else "null", false }
 	if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = node}, alloc); werr == nil {
 		return string(txt), true
 	}
-	if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json5), {node = node}, alloc); werr == nil {
-		return string(txt), true
+	if !json_safe {
+		if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json5), {node = node}, alloc); werr == nil {
+			return string(txt), true
+		}
 	}
 	return "null", false
 }
@@ -614,11 +626,11 @@ write_diff_change_json :: proc(
 }
 
 @(private, optimization_mode = "favor_size")
-diff_change_texts :: proc(doc_a, doc_b: ^tape.Document, c: engine.Diff_Change, alloc: runtime.Allocator) -> (ot: string, ow: bool, nt: string, nw: bool) {
+diff_change_texts :: proc(doc_a, doc_b: ^tape.Document, c: engine.Diff_Change, alloc: runtime.Allocator, json_safe := false) -> (ot: string, ow: bool, nt: string, nw: bool) {
 	ot, nt = c.old_text, c.new_text
 	if c.op != .Fact {
-		if c.op != .Added { ot, ow = node_json_text(doc_a, c.old_node, c.old_text, alloc) }
-		if c.op != .Removed { nt, nw = node_json_text(doc_b, c.new_node, c.new_text, alloc) }
+		if c.op != .Added { ot, ow = node_json_text(doc_a, c.old_node, c.old_text, alloc, json_safe = json_safe) }
+		if c.op != .Removed { nt, nw = node_json_text(doc_b, c.new_node, c.new_text, alloc, json_safe = json_safe) }
 	}
 	return
 }
@@ -640,7 +652,7 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 	}
 	for c in changes {
 		strings.builder_reset(&sb)
-		ot, ow, nt, nw := diff_change_texts(doc_a, doc_b, c, alloc)
+		ot, ow, nt, nw := diff_change_texts(doc_a, doc_b, c, alloc, json_safe = as_json)
 		defer {
 			if ow { delete(ot, alloc) }
 			if nw { delete(nt, alloc) }

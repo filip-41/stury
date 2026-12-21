@@ -35,7 +35,6 @@ Gen :: struct {
 	state:      u64,
 	extra:      int,
 	room:       int,
-	culprit:    rules.Node_Index,
 	is_xml:     bool,
 	xml_attrs:  map[rules.Node_Index]string,
 	xml_id_seq: u64,
@@ -101,7 +100,7 @@ sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Si
 		mem.dynamic_arena_reset(&arena)
 		mem.dynamic_arena_reset(&eval_arena)
 		g.xml_attrs = {}
-		if !draw_verified(&g, &plan, opts) { return no_sample_error(&g, .No_Invalid_Sample if opts.invalid else .No_Sample, allocator) }
+		if !draw_verified(&g, &plan, opts) { return no_sample_error(.No_Invalid_Sample if opts.invalid else .No_Sample, allocator) }
 		if opts.comments && !attach_comments(&g) { return make_error(.No_Memory, "sample", "out of memory", allocator = allocator) }
 		if !sink(&g.doc, user) { break }
 	}
@@ -132,72 +131,8 @@ sample :: proc(d: ^rules.Description, opts := Sample_Options{}, allocator := con
 }
 
 @(private = "file")
-no_sample_error :: proc(g: ^Gen, kind: Error_Kind, allocator: runtime.Allocator) -> Error {
-	at := g.culprit if g.culprit != rules.NONE else g.d.root
-	steps := make([dynamic]tape.Step, g.scratch)
-	seen, serr := make([]bool, len(g.d.nodes), g.scratch)
-	if serr != nil || len(seen) < len(g.d.nodes) {
-		return make_error(kind, "sample", "no sample found", allocator = allocator)
-	}
-	ps := Path_Search{d = g.d, target = at, steps = &steps, seen = seen}
-	return make_error(kind, "sample", "no sample found", 0, steps[:] if reaches_node(&ps, g.d.root, 0) else nil, allocator)
-}
-
-@(private = "file")
-Path_Search :: struct {
-	d:      ^rules.Description,
-	target: rules.Node_Index,
-	steps:  ^[dynamic]tape.Step,
-	seen:   []bool,
-}
-
-@(private = "file", rodata) ARM_WORDS := [3]string{"allOf", "anyOf", "oneOf"}
-@(private = "file", rodata) SINGLE_WORDS := [6]string{"not", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties"}
-
-@(private = "file")
-reaches_node :: proc(s: ^Path_Search, at: rules.Node_Index, depth: int) -> bool {
-	if at == s.target { return true }
-	if at == rules.NONE || s.seen[at] || depth > 64 { return false }
-	s.seen[at] = true
-	n := &s.d.nodes[at]
-	if r, ok := n.ref.?; ok && through_node(s, r, depth + 1, tape.Name(rules.ref_keyword(n))) { return true }
-	if r, ok := n.dynamic_ref.?; ok && through_node(s, r, depth + 1, tape.Name(rules.dynamic_keyword(n))) { return true }
-	for arms, word in ([3][]rules.Node_Index{n.all_of, n.any_of, n.one_of}) {
-		for x, i in arms { if through_node(s, x, depth + 1, tape.Name(ARM_WORDS[word]), tape.Index(i)) { return true } }
-	}
-	for x, word in ([?]Maybe(rules.Node_Index){n.not, n.cond.test, n.cond.then, n.cond.other, n.unevaluated_items, n.unevaluated_properties}) {
-		if id, ok := x.?; ok && through_node(s, id, depth + 1, tape.Name(SINGLE_WORDS[word])) { return true }
-	}
-	if n.array >= 0 {
-		a := &s.d.arrays[n.array]
-		for x, i in a.prefix { if through_node(s, x, depth + 1, tape.Name("items" if a.tuple else "prefixItems"), tape.Index(i)) { return true } }
-		if through_node(s, a.items, depth + 1, tape.Name("additionalItems" if a.tuple else "items")) { return true }
-		if c, ok := a.contains.?; ok && through_node(s, c, depth + 1, tape.Name("contains")) { return true }
-	}
-	if n.object >= 0 {
-		o := &s.d.objects[n.object]
-		for m in o.members { if through_node(s, m.node, depth + 1, tape.Name("properties"), tape.Name(m.name)) { return true } }
-		for p in o.patterns { if through_node(s, p.node, depth + 1, tape.Name("patternProperties"), tape.Name(p.expression)) { return true } }
-		dep_kw := "dependencies" if o.dependencies else "dependentSchemas"
-		for dep in o.dependents { if dn, ok := dep.node.?; ok && through_node(s, dn, depth + 1, tape.Name(dep_kw), tape.Name(dep.name)) { return true } }
-		if through_node(s, o.additional, depth + 1, tape.Name("additionalProperties")) || through_node(s, o.keys, depth + 1, tape.Name("propertyNames")) { return true }
-	}
-	if ao, has := rules.node_attributes(n); has {
-		for m in s.d.objects[ao].members {
-			if through_node(s, m.node, depth + 1, tape.Name("attributes"), tape.Name(m.name)) { return true }
-		}
-	}
-	return false
-}
-
-@(private = "file")
-through_node :: proc(s: ^Path_Search, node: rules.Node_Index, depth: int, steps: ..tape.Step) -> bool {
-	if node == rules.NONE { return false }
-	before := len(s.steps)
-	if _, aerr := append(s.steps, ..steps); aerr != nil { return false }
-	if reaches_node(s, node, depth) { return true }
-	resize(s.steps, before)
-	return false
+no_sample_error :: proc(kind: Error_Kind, allocator: runtime.Allocator) -> Error {
+	return make_error(kind, "sample", "no sample found", allocator = allocator)
 }
 
 // Token-tape format tagged with `FORMAT_ID_XML` so `check.check_document` activates XML attribute,
@@ -369,7 +304,7 @@ draw_verified :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> bool 
 		sql_checks = sext.checks
 	}
 	for attempt in 0 ..< tries {
-		g.extra, g.room, g.culprit = min(attempt / 4, 16), opts.size if opts.size > 0 else 1 << 16, rules.NONE
+		g.extra, g.room = min(attempt / 4, 16), opts.size if opts.size > 0 else 1 << 16
 		clear(&g.xml_attrs)
 		v, drawn := draw_value(g, {g.d.root}, depth)
 		if !drawn { continue }
@@ -384,7 +319,17 @@ draw_verified :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> bool 
 			}
 		}
 	}
-	return opts.invalid && break_value(g, plan, rules.Null{})
+	if !opts.invalid {
+		return false
+	}
+	rn := &g.d.nodes[g.d.root]
+	if rn.array >= 0 && break_value(g, plan, []rules.Value{}) {
+		return true
+	}
+	if rn.object >= 0 && break_value(g, plan, []rules.Member_Value{}) {
+		return true
+	}
+	return break_value(g, plan, rules.Null{})
 }
 
 @(private)
@@ -434,9 +379,6 @@ flatten_parts :: proc(g: ^Gen, out: ^[dynamic]rules.Node_Index, seen: ^map[rules
 
 @(private)
 draw_value :: proc(g: ^Gen, given: []rules.Node_Index, depth: int, only_string := false) -> (v: rules.Value, ok: bool) {
-	defer if !ok && g.culprit == rules.NONE {
-		for p in given { if p != rules.NONE { g.culprit = p } }
-	}
 	if depth < -6 || !spend(g, 1) { return }
 	all: []rules.Node_Index
 	single_rule: [1]^rules.Rules
@@ -641,7 +583,7 @@ draw_object :: proc(g: ^Gen, parts: []rules.Node_Index, list: []^rules.Rules, de
 					if flatten_parts(g, &dep_parts, &dep_seen, dn, 0) {
 						for dp in dep_parts {
 							if dp == rules.NONE { continue }
-							if !takes(g.d.nodes[dp].kinds, .Object) { g.culprit = dp; return }
+							if !takes(g.d.nodes[dp].kinds, .Object) { return }
 							if g.d.nodes[dp].object >= 0 {
 								db := &g.d.objects[g.d.nodes[dp].object]
 								append(&blocks, db)

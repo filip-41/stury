@@ -793,7 +793,7 @@ run_write_group :: proc() {
 Edit_Case :: struct {
 	doc:       tape.Document,
 	ov:        yaml.Overlay,
-	opts:      yaml.Edit_Options,
+	opts:      edit.Options,
 	do_splice: bool,
 }
 

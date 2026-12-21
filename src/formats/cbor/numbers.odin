@@ -7,13 +7,14 @@ import "stury:lib/core/tape"
 
 // The values of CBOR's number tokens: integers, floats widened to binary64, bignums, decimal fractions and bigfloats,
 // and a tag's number, each read as `spell.Number` reads a decimal of its value: an integer when `i64` or `u64` holds
-// it, else a binary64 when it holds the value exactly, else `Wide`, whose digits `node_text` gives. So a bignum or an
-// integer past `u64`, a decimal fraction and a bigfloat read as a float only when it is one exactly.
+// it, else a binary64 when it holds the value exactly, else `Wide`, whose digits `node_text` gives. Decimal fractions
+// and bigfloats return `.Float` even for small exact integers (and `.Wide` for `4([0, max(u64)])`).
 
 // The most payload bytes of a bignum, or of the mantissa of a decimal fraction or a bigfloat, whose text a number node
 // gives, and the largest exponent of a bigfloat whose text it gives. A number past either has no text, and `text_room`
 // says so by giving 0. They bound the work a hostile item asks for, as the digits of a bignum take time quadratic in
 // its size.
+// Note: `number_value` accepts leading-zero-padded bignums past `BIGNUM_BYTES_MAX`, while `number_room`/`number_text` refuse them.
 @(private)
 BIGNUM_BYTES_MAX :: 8192
 @(private)
@@ -48,18 +49,7 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	case NUMBER_BIG, NUMBER_BIG_NEGATIVE:
 		return bignum(span, t.spelling & tape.NUMBER_KIND == NUMBER_BIG_NEGATIVE)
 	case NUMBER_DECIMAL:
-		if !decimal_exact(span) {
-			return wide_signed(fraction_negative(span))
-		}
-		// A decimal fraction whose text is longer than this reads as `Wide`.
-		stack: [192]u8
-		limbs: [24]u32 = ---
-		text, ok := fraction_text(span, stack[:], limbs[:], false)
-		if !ok {
-			return wide_signed(fraction_negative(span))
-		}
-		n, valid := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
-		return n if valid else wide_signed(fraction_negative(span))
+		return decimal_number(span)
 	case NUMBER_BIGFLOAT:
 		return bigfloat(span)
 	}
@@ -162,23 +152,19 @@ bignum :: proc "contextless" (span: []u8, negative: bool) -> spell.Number {
 		from = min(k, 1)
 	}
 	mag := digits[from:n]
-	if len(mag) <= 8 {
-		m: u64
-		for b in mag {
-			m = m << 8 | u64(b)
-		}
-		if !negative {
-			return {m, .Int if m <= u64(max(i64)) else .Uint}
-		}
-		if m - 1 <= u64(max(i64)) {
-			return {u64(-i64(m - 1) - 1), .Int}
-		}
-	}
-	// The top 64 bits, with their lowest set for any bit past them, round to binary64 as the whole magnitude does.
 	top: u64
 	for b in mag[:min(8, len(mag))] {
 		top = top << 8 | u64(b)
 	}
+	if len(mag) <= 8 {
+		if !negative {
+			return {top, .Int if top <= u64(max(i64)) else .Uint}
+		}
+		if top - 1 <= u64(max(i64)) {
+			return {u64(-i64(top - 1) - 1), .Int}
+		}
+	}
+	// The top 64 bits fit binary64 exactly only when no lower byte is non-zero and `top` holds <= 53 significant bits.
 	sticky := false
 	for b in mag[min(8, len(mag)):] {
 		sticky ||= b != 0
@@ -196,7 +182,10 @@ bignum :: proc "contextless" (span: []u8, negative: bool) -> spell.Number {
 // Splits a tag 4/5 fraction array into its exponent head `(emajor, earg)` and exponent/mantissa slices.
 @(private)
 fraction_parts :: #force_inline proc "contextless" (span: []u8) -> (exp_span, mantissa: []u8, emajor: u8, earg: u64) {
-	pos := array_body(span)
+	pos: u64 = 1
+	if span[0] & 31 != 31 {
+		_, _, pos = head_of(span)
+	}
 	exp_span = span[pos:]
 	ehl: u64
 	emajor, earg, ehl = head_of(exp_span)
@@ -209,62 +198,65 @@ fraction_parts :: #force_inline proc "contextless" (span: []u8) -> (exp_span, ma
 bigfloat :: proc "contextless" (span: []u8) -> spell.Number {
 	_, mantissa, emajor, earg := fraction_parts(span)
 	mmajor, marg, _ := head_of(mantissa)
+	if mmajor == 0 && marg == 0 {
+		return {0, .Float}
+	}
 	if earg > EXPONENT_MAX || mmajor > 1 || marg >= 1 << 53 {
 		return wide_signed(fraction_negative(span))
 	}
 	exp := int(earg) if emajor == 0 else -1 - int(earg)
 	m := f64(marg) if mmajor == 0 else -1 - f64(marg)
 	f := math.ldexp(m, exp)
-	// A value past binary64's range, or that rounds to zero or into the subnormals, binary64 holds inexactly.
-	if m != 0 && (math.is_inf(f) || abs(f) < 0h0010_0000_0000_0000) {
+	// Reject overflow, underflow to zero, and any subnormal rounding.
+	if m != 0 && (f == 0 || math.is_inf(f) || math.ldexp(f, -exp) != m) {
 		return wide_signed(fraction_negative(span))
 	}
 	return {transmute(u64)f, .Float}
 }
 
-// Whether binary64 holds the decimal fraction whose array is `span` exactly: a mantissa and an exponent that a few
-// digits spell, `m * 10^e` for an `e` in `-27..=22`, whose integer or whose quotient by `5^-e` has 53 bits.
-// A longer one, and a bignum mantissa, read as `Wide` though binary64 may hold them.
+// Exact binary64 value of decimal fraction `m * 10^e` for `e` in `-27..=22` whose reduced mantissa has <= 53 bits.
+// Longer exponents and bignum mantissas return `.Wide` with their sign.
 @(private = "file")
-decimal_exact :: proc "contextless" (span: []u8) -> bool {
+decimal_number :: proc "contextless" (span: []u8) -> spell.Number {
 	_, mantissa, emajor, earg := fraction_parts(span)
 	if mantissa[0] >> 5 > 1 {
-		return false
+		return wide_signed(fraction_negative(span))
 	}
 	mmajor, marg, _ := head_of(mantissa)
 	m := u128(marg) + u128(mmajor)
 	if m == 0 {
-		return true
+		return {0, .Float}
 	}
-	m >>= intrinsics.count_trailing_zeros(m)
+	tz := intrinsics.count_trailing_zeros(m)
+	m >>= tz
+	shift: int
 	if emajor == 0 {
 		if earg > 22 || m >= u128(1) << 53 {
-			return false
+			return wide_signed(mmajor == 1)
 		}
 		for _ in 0 ..< earg {
 			m *= 5
 		}
-		return m < u128(1) << 53
-	}
-	// The exponent is -1 - earg (`5^28 > 2^64 >= m`, so `earg > 26` can never divide `m`).
-	if earg > 26 {
-		return false
-	}
-	for _ in 0 ..= earg {
-		if m % 5 != 0 {
-			return false
+		if m >= u128(1) << 53 {
+			return wide_signed(mmajor == 1)
 		}
-		m /= 5
+		shift = int(tz) + int(earg)
+	} else {
+		// The exponent is -1 - earg (`5^28 > 2^64 >= m`, so `earg > 26` can never divide `m`).
+		if earg > 26 {
+			return wide_signed(mmajor == 1)
+		}
+		for _ in 0 ..= earg {
+			if m % 5 != 0 {
+				return wide_signed(mmajor == 1)
+			}
+			m /= 5
+		}
+		if m >= u128(1) << 53 {
+			return wide_signed(mmajor == 1)
+		}
+		shift = int(tz) - 1 - int(earg)
 	}
-	return m < u128(1) << 53
-}
-
-// The offset of the first item of the array `span` starts with.
-@(private)
-array_body :: #force_inline proc "contextless" (span: []u8) -> u64 {
-	if span[0] & 31 == 31 {
-		return 1
-	}
-	_, _, hl := head_of(span)
-	return hl
+	f := math.ldexp(f64(m), shift)
+	return {transmute(u64)(-f if mmajor == 1 else f), .Float}
 }

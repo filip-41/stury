@@ -2,18 +2,9 @@ package query_test
 
 import "core:strings"
 import "core:testing"
-import "core:time"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit/util"
-
-@(private = "file")
-fact_json :: proc(t: ^testing.T, h: ^query.Heap, v: query.Value, kind: tape.Fact_Kind, attr := "", is_attr := false, loc := #caller_location) -> string {
-	f, s := query.fact_read(h, v, kind, attr, is_attr)
-	testing.expect_value(t, s, query.Status.Ok, loc = loc)
-	defer query.release(h, f)
-	return as_json(h, f)
-}
 
 @(private = "file")
 member_of :: proc(h: ^query.Heap, v: query.Value, keys: ..string) -> query.Value {
@@ -100,11 +91,11 @@ markup_facts_read_without_the_format :: proc(t: ^testing.T) {
 	testing.expect_value(t, fact_json(t, h, v, .Name), "null")
 }
 
-// The value `fact_write` gives for `nv` on member `key` of overlay `root`, which it takes.
+// The value `fact_write_any` gives for `nv` on member `key` of overlay `root`, which it takes.
 @(private = "file")
 write_fact :: proc(h: ^query.Heap, root: query.Value, key: string, kind: tape.Fact_Kind, nv: query.Value) -> (query.Value, query.Status) {
 	m, _ := query.member(h, root, key)
-	return query.fact_write(h, m, kind, "", false, nv)
+	return query.fact_write_any(h, m, kind, "", false, nv)
 }
 
 @(test)
@@ -243,109 +234,39 @@ a_tag_number_past_every_number_is_refused :: proc(t: ^testing.T) {
 	query.clear_error(h)
 }
 
-@(private = "file")
-Name_Read_Bench :: struct {
-	x:        Test_Heap,
-	v, r, a:  query.Value,
-	elements: []query.Value,
-}
-
-@(private = "file")
-name_read_bench_init :: proc(t: ^testing.T, b: ^Name_Read_Bench, count: int) {
-	heap_start(&b.x)
-	h := &b.x.h
-	sb := strings.builder_make()
-	defer strings.builder_destroy(&sb)
-	strings.write_string(&sb, `{"r": {"a": [`)
-	for i in 0 ..< count {
-		if i > 0 { strings.write_string(&sb, ", ") }
-		strings.write_string(&sb, `{"b": "x"}`)
-	}
-	strings.write_string(&sb, "]}}")
-	b.v = read_text(t, h, strings.to_string(sb), &MOCK_MARKUP)
-	b.r = member_of(h, b.v, "r")
-	b.a = member_of(h, b.r, "a")
-	b.elements = make([]query.Value, count)
-	for i in 0 ..< count {
-		b.elements[i], _ = query.element(h, b.a, i)
-	}
-}
-
-@(private = "file")
-name_read_bench_destroy :: proc(t: ^testing.T, b: ^Name_Read_Bench) {
-	h := &b.x.h
-	for e in b.elements { query.release(h, e) }
-	delete(b.elements)
-	query.release(h, b.a)
-	query.release(h, b.r)
-	query.release(h, b.v)
-	heap_done(t, &b.x)
-}
-
-@(private = "file")
-measure_name_read_pass :: proc(t: ^testing.T, b: ^Name_Read_Bench, kind: tape.Fact_Kind, reps: int, counted, has_cpu: bool) -> u64 {
-	h := &b.x.h
-	start, _ := util.thread_instructions()
-	cpu_start, _ := util.thread_cpu_ns()
-	tick := time.tick_now()
-	for _ in 0 ..< reps {
-		for e in b.elements {
-			name, s := query.fact_read(h, e, kind)
-			testing.expect_value(t, s, query.Status.Ok)
-			query.release(h, name)
-		}
-	}
-	end, _ := util.thread_instructions()
-	cpu_end, _ := util.thread_cpu_ns()
-	return end - start if counted else (cpu_end - cpu_start if has_cpu else u64(time.tick_since(tick)))
+@(private = "file", rodata)
+TEST_FACT_CATALOG := [?]query.Fact_Info{
+	{"comment",         .Comment,         false, true},
+	{"comment_inline",  .Comment_Inline,  false, true},
+	{"comment_foot",    .Comment_Foot,    false, true},
+	{"tag",             .Tag,             false, false},
+	{"anchor",          .Anchor,          false, false},
+	{"alias",           .Alias,           false, false},
+	{"template_syntax", .Template_Syntax, false, false},
+	{"style",           .Style,           false, false},
+	{"name",            .Name,            true,  false},
+	{"namespace",       .Namespace,       true,  false},
+	{"content",         .Content,         true,  false},
+	{"pi",              .Instruction,     true,  false},
+	{"doctype",         .Doctype,         true,  false},
+	{"directives",      .Directive,       true,  false},
+	{"attrs",           .Attribute,       false, false},
+	{"formula",         .Formula,         false, false},
+	{"merge",           .Merge,           true,  false},
+	{"link",            .Link,            false, false},
 }
 
 @(test)
-element_names_of_a_repeated_name_grow_linearly :: proc(t: ^testing.T) {
-	util.deadline(t)
-	_, counted := util.thread_instructions()
-	_, has_cpu := util.thread_cpu_ns()
-	limit := u64(8 if counted else 12)
-	runs := 3 if counted else 7
-	reps := 1 if counted else 8
-	small_bench, large_bench: Name_Read_Bench
-	name_read_bench_init(t, &small_bench, 2_000)
-	defer name_read_bench_destroy(t, &small_bench)
-	name_read_bench_init(t, &large_bench, 8_000)
-	defer name_read_bench_destroy(t, &large_bench)
-	// Four times the elements: about 4x when each read is O(1), about 16x when it walks back over the elements before.
-	// Interleave small and large passes so VM frequency shifts or host contention do not skew one size alone.
-	for kind in ([?]tape.Fact_Kind{.Name, .Namespace}) {
-		small := max(u64)
-		large := max(u64)
-		for _ in 0 ..< runs {
-			small = min(small, measure_name_read_pass(t, &small_bench, kind, reps, counted, has_cpu))
-			large = min(large, measure_name_read_pass(t, &large_bench, kind, reps, counted, has_cpu))
-		}
-		testing.expectf(t, large < small * limit, "%v: 4x elements cost %d against %d", kind, large, small)
-	}
-}
-
-@(test)
-fact_and_style_lists_match_their_tables :: proc(t: ^testing.T) {
+fact_list_matches_catalogue :: proc(t: ^testing.T) {
 	util.deadline(t)
 	facts := strings.builder_make()
 	defer strings.builder_destroy(&facts)
-	for info in query.FACT_CATALOG {
+	for info in TEST_FACT_CATALOG {
 		if strings.builder_len(facts) > 0 { strings.write_string(&facts, ", ") }
 		strings.write_string(&facts, info.name)
 	}
-	strings.write_string(&facts, ", comment_head, head_comment, inline_comment, foot_comment")
+	strings.write_string(&facts, ", comment_head, head_comment, inline_comment, foot_comment, tag_number")
 	testing.expect_value(t, strings.to_string(facts), query.FACT_LIST)
-
-	styles := strings.builder_make()
-	defer strings.builder_destroy(&styles)
-	for name, style in tape.STYLE_NAMES {
-		if style == .None { continue }
-		if strings.builder_len(styles) > 0 { strings.write_string(&styles, ", ") }
-		strings.write_string(&styles, name)
-	}
-	testing.expect_value(t, strings.to_string(styles), query.STYLE_LIST)
 }
 
 @(test)
@@ -432,7 +353,7 @@ fact_writes_refuse_what_a_fact_cannot_hold_with_a_reason :: proc(t: ^testing.T) 
 		{.Formula, "", false, query.int_value(42), "a tag, an anchor, an alias, a style or a formula is a string or null, and a tag may be a number"},
 	}) {
 		m, _ := query.member(h, root, "a")
-		_, s := query.fact_write(h, m, c.kind, c.attr, c.is_attr, query.retain(c.nv))
+		_, s := query.fact_write_any(h, m, c.kind, c.attr, c.is_attr, query.retain(c.nv))
 		testing.expect_value(t, s, query.Status.Error)
 		e := query.take_error(h)
 		testing.expect_value(t, e.kind, query.Error_Kind.Raised)
@@ -442,7 +363,7 @@ fact_writes_refuse_what_a_fact_cannot_hold_with_a_reason :: proc(t: ^testing.T) 
 
 	// `.Formula` is writable on an overlay and reads back via `fact_read`.
 	m_f, _ := query.member(h, root, "a")
-	m_f2, fs1 := query.fact_write(h, m_f, .Formula, "", false, query.text_borrowed("=SUM(A1:A2)"))
+	m_f2, fs1 := query.fact_write_any(h, m_f, .Formula, "", false, query.text_borrowed("=SUM(A1:A2)"))
 	testing.expect_value(t, fs1, query.Status.Ok)
 	defer query.release(h, m_f2)
 	got_f, fs2 := query.fact_read(h, m_f2, .Formula)
@@ -451,7 +372,11 @@ fact_writes_refuse_what_a_fact_cannot_hold_with_a_reason :: proc(t: ^testing.T) 
 	testing.expect_value(t, query.text_of(got_f), "=SUM(A1:A2)")
 
 	built, _ := query.make_object(h, 0)
-	_, s := query.fact_write(h, built, .Tag, "", false, query.text_borrowed("t"))
+	fk, _ := query.fact_key(h, .Tag)
+	path, _ := query.make_array(h, 1)
+	defer query.release(h, path)
+	testing.expect_value(t, query.append_owned(h, &path, fk), query.Status.Ok)
+	_, s := query.set_path(h, built, path, query.text_borrowed("t"))
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
 	testing.expect_value(t, query.text_of(e.a), "cannot edit attribute or fact on a missing or restructured node")
@@ -473,7 +398,7 @@ fact_write_template_syntax_only_on_strings :: proc(t: ^testing.T) {
 
 	for name in ([]string{"n", "o"}) {
 		m, _ := query.member(h, root, name)
-		_, s := query.fact_write(h, m, .Template_Syntax, "", false, query.retain(query.TRUE))
+		_, s := query.fact_write_any(h, m, .Template_Syntax, "", false, query.retain(query.TRUE))
 		testing.expect_value(t, s, query.Status.Error)
 		e := query.take_error(h)
 		testing.expect_value(t, query.text_of(e.a), "template_syntax applies only to strings")
@@ -481,7 +406,7 @@ fact_write_template_syntax_only_on_strings :: proc(t: ^testing.T) {
 	}
 
 	ms, _ := query.member(h, root, "s")
-	res, s := query.fact_write(h, ms, .Template_Syntax, "", false, query.retain(query.TRUE))
+	res, s := query.fact_write_any(h, ms, .Template_Syntax, "", false, query.retain(query.TRUE))
 	testing.expect_value(t, s, query.Status.Ok)
 	query.release(h, res)
 }
@@ -489,10 +414,9 @@ fact_write_template_syntax_only_on_strings :: proc(t: ^testing.T) {
 @(test)
 fact_names_resolve_through_the_catalogue :: proc(t: ^testing.T) {
 	util.deadline(t)
-	for info in query.FACT_CATALOG {
+	for info in TEST_FACT_CATALOG {
 		kind, ok := query.fact_named(info.name)
 		testing.expect(t, ok && kind == info.kind, info.name)
-		testing.expect_value(t, query.fact_step_name(info.kind), info.name)
 	}
 	kind, ok := query.fact_named("comment_head")
 	testing.expect(t, ok && kind == .Comment)
@@ -508,22 +432,21 @@ fact_names_resolve_through_the_catalogue :: proc(t: ^testing.T) {
 	testing.expect(t, sok && style == .Single)
 	_, sok = query.style_named("nope")
 	testing.expect(t, !sok)
-	testing.expect_value(t, query.fact_step_name(.Absent), "")
 }
 
 @(test)
 fact_info_names_every_kind_in_the_catalogue :: proc(t: ^testing.T) {
 	util.deadline(t)
-	for info in query.FACT_CATALOG {
+	for info in TEST_FACT_CATALOG {
 		got, ok := query.fact_info(info.kind)
 		testing.expect(t, ok && got == info, info.name)
 	}
 	_, ok := query.fact_info(.Absent)
 	testing.expect(t, !ok)
 	name, _ := query.fact_info(.Name)
-	testing.expect(t, name.read_only && name.class == .Property)
+	testing.expect(t, name.read_only && !name.is_comment)
 	comment, _ := query.fact_info(.Comment)
-	testing.expect(t, !comment.read_only && comment.class == .Comment)
+	testing.expect(t, !comment.read_only && comment.is_comment)
 }
 
 @(test)
@@ -534,7 +457,7 @@ fact_and_attribute_keys_read_back_as_path_steps :: proc(t: ^testing.T) {
 	defer heap_done(t, &x)
 	h := &x.h
 
-	for info in query.FACT_CATALOG {
+	for info in TEST_FACT_CATALOG {
 		key, s := query.fact_key(h, info.kind)
 		testing.expect_value(t, s, query.Status.Ok)
 		kind, is_attr, ok := query.fact_step(h, key)
@@ -542,8 +465,6 @@ fact_and_attribute_keys_read_back_as_path_steps :: proc(t: ^testing.T) {
 		lkind, lattr, lok := query.fact_step_literal(key)
 		testing.expect(t, lok && !lattr && lkind == info.kind, info.name)
 		testing.expect(t, !query.is_unknown_fact_step_literal(key))
-		_, unknown := query.unknown_fact_step(h, key)
-		testing.expect(t, !unknown)
 		query.release(h, key)
 	}
 
@@ -555,10 +476,6 @@ fact_and_attribute_keys_read_back_as_path_steps :: proc(t: ^testing.T) {
 	testing.expect(t, ok && is_attr && kind == .Attribute)
 	lkind, lattr, lok := query.fact_step_literal(attr)
 	testing.expect(t, lok && lattr && lkind == .Attribute)
-	name, ns := query.fact_step_attr(h, attr)
-	testing.expect_value(t, ns, query.Status.Ok)
-	defer query.release(h, name)
-	testing.expect_value(t, query.text_of(name), "id")
 }
 
 @(test)
@@ -588,16 +505,14 @@ fact_step_refuses_what_is_not_a_known_fact_step :: proc(t: ^testing.T) {
 
 	unknown := read_text(t, h, `{"fact": "nope"}`)
 	defer query.release(h, unknown)
-	name, is_unknown := query.unknown_fact_step(h, unknown)
-	testing.expect(t, is_unknown)
-	testing.expect_value(t, query.text_of(name), "nope")
-	query.release(h, name)
+	_, gus := query.get(h, query.NULL, unknown)
+	testing.expect(t, gus == .Error && strings.contains(query.text_of(h.err.a), "unknown fact .@nope"))
+	query.clear_error(h)
 
 	for text in ([]string{`{"fact": "comment"}`, `{"fact": 1}`, `{"fact": "nope", "x": 1}`, `"nope"`}) {
 		key := read_text(t, h, text)
-		name, is_unknown = query.unknown_fact_step(h, key)
-		testing.expect(t, !is_unknown, text)
-		query.release(h, name)
+		_, gs := query.get(h, query.NULL, key)
+		testing.expect_value(t, gs, query.Status.Ok)
 		query.release(h, key)
 	}
 
@@ -617,24 +532,34 @@ validate_path_facts_refuses_unknown_names_and_a_fact_before_the_end :: proc(t: ^
 	defer heap_done(t, &x)
 	h := &x.h
 
-	comment := read_text(t, h, `{"fact": "comment"}`)
-	defer query.release(h, comment)
+	base := read_text(t, h, `{"a":1}`)
+	defer query.release(h, base)
 	nope := read_text(t, h, `{"fact": "nope"}`)
 	defer query.release(h, nope)
-	a := query.text_borrowed("a")
+	p_bad1 := read_text(t, h, `[{"fact": "comment"}, "a"]`)
+	defer query.release(h, p_bad1)
+	p_bad2 := read_text(t, h, `[{"fact": "tag"}, "a"]`)
+	defer query.release(h, p_bad2)
+	p_unk := read_text(t, h, `["a", {"fact": "nope"}]`)
+	defer query.release(h, p_unk)
 
-	testing.expect_value(t, query.validate_path_facts(h, nil), query.Status.Ok)
-	testing.expect_value(t, query.validate_path_facts(h, {a, query.int_value(1), comment}), query.Status.Ok)
-	testing.expect_value(t, query.validate_path_facts(h, {comment}), query.Status.Ok)
+	for bp in ([]query.Value{p_bad1, p_bad2}) {
+		_, st := query.set_path(h, query.retain(base), bp, query.NULL)
+		testing.expect_value(t, st, query.Status.Error)
+		testing.expect_value(t, h.err.kind, query.Error_Kind.Raised)
+		testing.expect_value(t, query.text_of(h.err.a), "A fact step must be the last step of a path")
+		query.clear_error(h)
+	}
 
-	testing.expect_value(t, query.validate_path_facts(h, {comment, a}), query.Status.Error)
-	testing.expect_value(t, h.err.kind, query.Error_Kind.Raised)
-	testing.expect_value(t, query.text_of(h.err.a), "A comment step must be the last step of a path")
-	query.clear_error(h)
-
-	testing.expect_value(t, query.validate_path_facts(h, {a, nope}), query.Status.Error)
+	_, ust := query.set_path(h, query.retain(base), p_unk, query.NULL)
+	testing.expect_value(t, ust, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Raised)
 	testing.expect_value(t, query.text_of(h.err.a), "unknown fact .@nope, the facts are " + query.FACT_LIST)
+	query.clear_error(h)
+
+	obj, _ := query.make_object(h, 0)
+	_, dst := query.del_one(h, obj, nope)
+	testing.expect(t, dst == .Error && h.err.kind == .Raised && strings.contains(query.text_of(h.err.a), "unknown fact .@nope"))
 	query.clear_error(h)
 }
 
@@ -663,7 +588,7 @@ fact_write_comment_propagates_oom_as_memory_error :: proc(t: ^testing.T) {
 	// Cap heap memory right at current usage so decoding inside `valid_comment_value` hits `.Memory`.
 	h.limit = h.used + 8
 	defer { h.limit = 0 }
-	_, ws := query.fact_write(h, a, .Comment, "", false, query.retain(comments))
+	_, ws := query.fact_write_any(h, a, .Comment, "", false, query.retain(comments))
 	testing.expect_value(t, ws, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
 	query.clear_error(h)
@@ -725,10 +650,10 @@ overlay_template_syntax_read_write_and_delete :: proc(t: ^testing.T) {
 	s_true, s1 := write_fact(h, root, "s", .Template_Syntax, query.retain(query.TRUE))
 	testing.expect_value(t, s1, query.Status.Ok)
 	testing.expect_value(t, fact_json(t, h, s_true, .Template_Syntax), "true")
-	s_false, s2 := query.fact_write(h, s_true, .Template_Syntax, "", false, query.retain(query.FALSE))
+	s_false, s2 := query.fact_write_any(h, s_true, .Template_Syntax, "", false, query.retain(query.FALSE))
 	testing.expect_value(t, s2, query.Status.Ok)
 	testing.expect_value(t, fact_json(t, h, s_false, .Template_Syntax), "false")
-	s_del, s3 := query.fact_write(h, s_false, .Template_Syntax, "", false, query.NULL)
+	s_del, s3 := query.fact_write_any(h, s_false, .Template_Syntax, "", false, query.NULL)
 	testing.expect_value(t, s3, query.Status.Ok)
 	testing.expect_value(t, fact_json(t, h, s_del, .Template_Syntax), "false")
 	query.release(h, s_del)

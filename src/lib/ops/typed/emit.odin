@@ -51,6 +51,16 @@ emit_doc_subtree :: proc(
 		hook.free_stack(frames, room, EMIT_INLINE, a)
 	}
 
+	emit_end :: #force_inline proc "contextless" (doc: ^tape.Document, h: ^Text_Reader, regs: ^hook.Regs, at: tape.Node_Index, lo: u64, $num_fn: proc "contextless" ([]u8, tape.Node) -> spell.Number, check_raw: bool, err_out: ^tape.Error) -> bool {
+		end_lo, exact := emit_end_lo(doc, at, lo)
+		if check_raw && !exact && h.sp > 1 && frame_owner(&h.frames[h.sp - 1]).kind == .Raw {
+			err_out^ = tape.Bad_Option{"raw"}
+			return true
+		}
+		regs^, _ = text_hook(h, regs^, {lo = end_lo, n = 0, kind = .End, role = .Value}, num_fn)
+		return .Dead in h.flags
+	}
+
 	cur := tape.ROOT
 	act: hook.Action
 	for {
@@ -61,13 +71,7 @@ emit_doc_subtree :: proc(
 				return
 			}
 			if act == .Skip {
-				end_lo, exact := emit_end_lo(doc, cur, n.lo)
-				if !exact && h.sp > 1 && frame_owner(&h.frames[h.sp - 1]).kind == .Raw {
-					err_out^ = tape.Bad_Option{"raw"}
-					return
-				}
-				regs^, act = text_hook(h, regs^, {lo = end_lo, n = 0, kind = .End, role = .Value}, num_fn)
-				if .Dead in h.flags {
+				if emit_end(doc, h, regs, cur, n.lo, num_fn, true, err_out) {
 					return
 				}
 			} else {
@@ -77,9 +81,7 @@ emit_doc_subtree :: proc(
 					return
 				}
 				if p != .Found {
-					end_lo, _ := emit_end_lo(doc, cur, n.lo)
-					regs^, act = text_hook(h, regs^, {lo = end_lo, n = 0, kind = .End, role = .Value}, num_fn)
-					if .Dead in h.flags {
+					if emit_end(doc, h, regs, cur, n.lo, num_fn, false, err_out) {
 						return
 					}
 				} else {
@@ -125,39 +127,18 @@ emit_doc_subtree :: proc(
 				cur = child
 				break advance
 			}
-			end_lo, _ := emit_end_lo(doc, top.it.container, top.lo)
+			end_at, end_lo := top.it.container, top.lo
 			tape.destroy_children(&top.it)
 			sp -= 1
-			regs^, act = text_hook(h, regs^, {lo = end_lo, n = 0, kind = .End, role = .Value}, num_fn)
-			if .Dead in h.flags {
+			if emit_end(doc, h, regs, end_at, end_lo, num_fn, false, err_out) {
 				return
 			}
 		}
 	}
 }
 
-// Replays a materialized `tape.Document` into a `Text_Reader` hook, returning the walk tuple
-// expected by `read`.
-@(private, require_results)
-unmarshal_doc_walk :: proc(
-	doc: ^tape.Document,
-	h: ^Text_Reader,
-	regs: ^hook.Regs,
-	a: runtime.Allocator,
-	$num_fn: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number,
-) -> (u64, tape.Error, bool) {
-	h.base = raw_data(doc.src)
-	h.len = u64(len(doc.src))
-	emit_err: tape.Error
-	emit_doc_subtree(doc, h, regs, num_fn, a, &emit_err)
-	if emit_err != nil {
-		return 0, emit_err, false
-	}
-	return u64(len(doc.src)), nil, .Tolerated in doc.flags
-}
-
 // Unmarshals `src` into `target` by building a temporary `tape.Document` via `build_fn`
-// and replaying it through `unmarshal_doc_walk`. Forces `borrow_strings = false` because the
+// and replaying it through `emit_doc_subtree`. Forces `borrow_strings = false` because the
 // temporary document owns its backing buffer and is destroyed on return.
 @(require_results)
 read_via_build :: proc(
@@ -195,7 +176,14 @@ read_via_build :: proc(
 			return 0, berr, false
 		}
 		defer tape.destroy(&doc)
-		at, uerr, tol := unmarshal_doc_walk(&doc, h, regs, a, num_fn)
+		h.base = raw_data(doc.src)
+		h.len = u64(len(doc.src))
+		emit_err: tape.Error
+		emit_doc_subtree(&doc, h, regs, num_fn, a, &emit_err)
+		at, uerr, tol := u64(0), emit_err, false
+		if emit_err == nil {
+			at, tol = u64(len(doc.src)), .Tolerated in doc.flags
+		}
 		if .Owns_Src in doc.flags && h.path != nil && len(doc.src) > 0 {
 			for &step in h.path^ {
 				if nm, is_name := step.(tape.Name); is_name && len(nm) > 0 && !outside_text(&h.reader, raw_data(string(nm))) {

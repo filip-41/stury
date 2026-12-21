@@ -49,13 +49,18 @@ num_div :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
 	return num_slow(h, .Divide, a, b)
 }
 
+@(private = "file")
+int_rem :: #force_inline proc(h: ^Heap, a, b: i64, orig_a, orig_b: Value) -> (Value, Status) {
+	if b == 0 {
+		return NULL, fail(h, .Zero_Divisor, .Remainder, orig_a, orig_b)
+	}
+	return int_value(0 if b == -1 else a % b), .Ok
+}
+
 @(require_results)
 num_rem :: proc(h: ^Heap, a, b: Value, truncate: bool) -> (res: Value, status: Status) {
 	if a.kind == .Int && b.kind == .Int {
-		if b.i == 0 {
-			return NULL, fail(h, .Zero_Divisor, .Remainder, a, b)
-		}
-		return int_value(0 if b.i == -1 else a.i % b.i), .Ok
+		return int_rem(h, a.i, b.i, a, b)
 	}
 	na := number_of(h, a) or_return
 	defer release(h, na)
@@ -78,10 +83,7 @@ num_rem :: proc(h: ^Heap, a, b: Value, truncate: bool) -> (res: Value, status: S
 	ib := integer_part(h, nb) or_return
 	defer release(h, ib)
 	if ia.kind == .Int && ib.kind == .Int {
-		if ib.i == 0 {
-			return NULL, fail(h, .Zero_Divisor, .Remainder, a, b)
-		}
-		return int_value(0 if ib.i == -1 else ia.i % ib.i), .Ok
+		return int_rem(h, ia.i, ib.i, a, b)
 	}
 	return big_op(h, .Remainder, ia, ib, a, b)
 }
@@ -90,9 +92,6 @@ num_rem :: proc(h: ^Heap, a, b: Value, truncate: bool) -> (res: Value, status: S
 integer_part :: proc(h: ^Heap, x: Value) -> (res: Value, status: Status) {
 	if x.kind != .Double {
 		return retain(x), .Ok
-	}
-	if math.is_nan(x.f) {
-		return int_value(0), .Ok
 	}
 	f := math.trunc(x.f)
 	if f >= -TWO_63 && f < TWO_63 {
@@ -119,7 +118,7 @@ num_neg :: proc(h: ^Heap, a: Value) -> (res: Value, status: Status) {
 		return int_value(-x.i), .Ok
 	}
 	if x.kind == .Int {
-		return big_op(h, .Subtract, int_value(0), x, a, a)
+		return big_from_u64(h, u64(1) << 63)
 	}
 	r := alloc_big(h) or_return
 	if big.int_neg(&(^Big_Block)(r.p).value, &(^Big_Block)(x.p).value, heap_allocator(h)) != nil {
@@ -194,8 +193,12 @@ big_op :: proc(h: ^Heap, op: Op, x, y: Value, a, b: Value) -> (res: Value, statu
 		err = big.int_divmod(dst, &rem, px, py, alloc)
 		if err == nil {
 			if zero, _ := big.int_is_zero(&rem); !zero {
+				f, ok := big_div_f64(px, py, alloc)
 				release(h, r)
-				return double_value(big_div_f64(px, py)), .Ok
+				if !ok {
+					return NULL, fail_memory(h)
+				}
+				return double_value(f), .Ok
 			}
 		}
 	case .Remainder:
@@ -215,26 +218,46 @@ big_op :: proc(h: ^Heap, op: Op, x, y: Value, a, b: Value) -> (res: Value, statu
 }
 
 @(private = "file")
-big_div_f64 :: proc(px, py: ^big.Int) -> f64 {
+big_div_f64 :: proc(px, py: ^big.Int, alloc := context.allocator) -> (f64, bool) {
 	bx, _ := big.count_bits(px)
 	by, _ := big.count_bits(py)
 	neg := (px.sign == .Negative) != (py.sign == .Negative)
 	if bx == 0 || by - bx > 1080 {
-		return -0.0 if neg else 0.0
+		return (-0.0 if neg else 0.0), true
 	}
 	if bx - by > 1025 {
-		return math.inf_f64(-1 if neg else 1)
+		return math.inf_f64(-1 if neg else 1), true
 	}
 	if bx <= 1020 && by <= 1020 {
 		fx, _ := big.int_get_float(px)
 		fy, _ := big.int_get_float(py)
-		return fx / fy
+		return fx / fy, true
 	}
-	cx, cy := min(bx, 60), min(by, 60)
-	tx, _ := big_extract_top(px, bx, cx)
-	ty, _ := big_extract_top(py, by, cy)
-	r := math.ldexp(f64(tx) / f64(ty), (bx - cx) - (by - cy))
-	return -r if neg else r
+	// Exact single-rounding scaled division: normal quotients land in (2^54, 2^56) so bit 0 is strictly sticky;
+	// subnormal-boundary quotients (bx - by <= -1022) scale to 2^-1074 and apply round-to-nearest-even directly.
+	sub := bx - by <= -1022
+	shift := 1074 if sub else (55 - (bx - by))
+	num, den, q, rem: big.Int
+	defer big.int_destroy(&num, &den, &q, &rem)
+	err := big.int_abs(&num, px, alloc)
+	if err == nil { err = big.int_abs(&den, py, alloc) }
+	if err == nil && shift > 0 { err = big.int_shl(&num, &num, shift, alloc) }
+	if err == nil && shift < 0 { err = big.int_shl(&den, &den, -shift, alloc) }
+	if err == nil { err = big.int_divmod(&q, &rem, &num, &den, alloc) }
+	if err != nil { return 0, false }
+	q64, qerr := big.int_get_u64(&q)
+	if qerr != nil { return 0, false }
+	r: f64
+	if sub {
+		if err = big.int_shl(&rem, &rem, 1, alloc); err != nil { return 0, false }
+		cmp, _ := big.int_compare(&rem, &den)
+		if cmp > 0 || (cmp == 0 && (q64 & 1) == 1) { q64 += 1 }
+		r = math.ldexp(f64(q64), -1074)
+	} else {
+		rem_zero, _ := big.int_is_zero(&rem)
+		r = math.ldexp(f64(q64 | u64(!rem_zero)), -shift)
+	}
+	return (-r if neg else r), true
 }
 
 @(private = "file")
@@ -295,24 +318,11 @@ big_clone :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 @(private = "file")
 normal_big :: proc(h: ^Heap, r: Value) -> Value {
 	x := &(^Big_Block)(r.p).value
-	if i, err := big.int_get_i64(x); err == nil && (i < 0) == (x.sign == .Negative) && fits_i64(x) {
+	if i, err := big.int_get_i64(x); err == nil {
 		release(h, r)
 		return int_value(i)
 	}
 	return r
-}
-
-@(private = "file")
-fits_i64 :: proc(x: ^big.Int) -> bool {
-	bits, _ := big.count_bits(x)
-	if bits < 64 {
-		return true
-	}
-	if bits > 64 || x.sign != .Negative {
-		return false
-	}
-	n, _ := big.int_count_lsb(x)
-	return n == 63
 }
 
 @(private)
@@ -350,13 +360,18 @@ big_from_text :: proc(h: ^Heap, text: string) -> (res: Value, status: Status) {
 	return normal_big(h, r), .Ok
 }
 
+@(private = "file")
+compare_f64 :: #force_inline proc "contextless" (a, b: f64) -> int {
+	an, bn := a != a, b != b
+	return (int(bn) - int(an)) if (an || bn) else (int(a > b) - int(a < b))
+}
+
 compare_numbers :: proc(h: ^Heap, a, b: Value) -> int {
 	if a.kind == .Int && b.kind == .Int {
 		return int(a.i > b.i) - int(a.i < b.i)
 	}
 	if a.kind == .Double && b.kind == .Double {
-		an, bn := a.f != a.f, b.f != b.f
-		return (int(bn) - int(an)) if (an || bn) else (int(a.f > b.f) - int(a.f < b.f))
+		return compare_f64(a.f, b.f)
 	}
 	if a.kind == .Int && b.kind == .Double { return -int_against_double(b.f, a.i) }
 	if a.kind == .Double && b.kind == .Int { return int_against_double(a.f, b.i) }
@@ -414,7 +429,7 @@ node_big_int :: proc(v: Value) -> (u: u64, is_uint: bool, dec: string, ok: bool)
 	}
 	if (n.kind == .Float || n.kind == .Wide) && (d.doc.format == nil || .Binary not_in d.doc.format.caps) {
 		form, _ := tape.number_form(&d.doc, at)
-		if form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0 {
+		if is_plain_int_form(form) {
 			return 0, false, string(node_bytes(v)), true
 		}
 	}
@@ -489,7 +504,12 @@ compare_node_big_against_big :: proc(h: ^Heap, a: Value, y: ^big.Int) -> int {
 compare_wide :: proc(h: ^Heap, a, b: Value) -> int {
 	x, y := settle(a), settle(b)
 	xw, yw := x.kind == .Node || x.kind == .Overlay, y.kind == .Node || y.kind == .Overlay
-	if x.kind != .Big && y.kind != .Big && !xw && !yw { return compare_numbers(h, x, y) }
+	if x.kind != .Big && y.kind != .Big && !xw && !yw {
+		if (x.kind != .Int && x.kind != .Double) || (y.kind != .Int && y.kind != .Double) {
+			return int(x.kind > y.kind) - int(x.kind < y.kind)
+		}
+		return compare_numbers(h, x, y)
+	}
 	if x.kind == .Big && y.kind == .Big {
 		c, _ := big.int_compare(&(^Big_Block)(x.p).value, &(^Big_Block)(y.p).value)
 		return c
@@ -519,9 +539,9 @@ settle :: proc(v: Value) -> Value {
 		d, at := (^Doc_Block)(v.p), tape.Node_Index(v.n)
 		if n, ok := tape.node_number(&d.doc, at); ok {
 			if n.kind == .Int { return int_value(i64(n.bits)) }
-			if n.kind == .Float {
+			if n.kind == .Float && (d.doc.format == nil || .Binary not_in d.doc.format.caps) {
 				form, _ := tape.number_form(&d.doc, at)
-				if form.frac_digits != 0 || form.exponent || form.point || form.kind != 0 {
+				if !is_plain_int_form(form) {
 					return double_value(transmute(f64)n.bits)
 				}
 			}
@@ -575,6 +595,7 @@ hash_number :: proc(v: Value, seed: u64 = 0) -> u64 {
 }
 
 // Shared numeric rounding with `digits` decimal places (negative rounds left of the decimal point).
+// Negative `digits` operate in `f64` (lossy for large `.Big` integers).
 // When `js_int_cap` is true (jq), integer results stay within `±2^53`; otherwise `[-2^63, 2^63)` (sq).
 @(require_results)
 num_round :: proc(x: Value, digits: i64, js_int_cap := false) -> Value {
@@ -625,7 +646,7 @@ num_round :: proc(x: Value, digits: i64, js_int_cap := false) -> Value {
 		return double_value(0 if r == 0 else r)
 	}
 	if digits < -308 {
-		return int_value(0)
+		return retain(x) if (x.kind == .Big && math.is_inf(a, 0)) else int_value(0)
 	}
 	scale := math.pow10_f64(f64(-digits))
 	r := math.round(a / scale) * scale
@@ -726,6 +747,7 @@ num_accum_neumaier :: #force_inline proc "contextless" (a: ^Num_Accum, x: f64) {
 	a.sum_f = t
 }
 
+@(private = "file")
 num_accum_add_i64 :: proc "contextless" (a: ^Num_Accum, v: i64) {
 	if a.count == 0 {
 		a.count, a.is_float, a.sum_i = 1, false, v
@@ -745,6 +767,7 @@ num_accum_add_i64 :: proc "contextless" (a: ^Num_Accum, v: i64) {
 	num_accum_neumaier(a, f64(v))
 }
 
+@(private = "file")
 num_accum_add_f64 :: proc "contextless" (a: ^Num_Accum, x: f64) {
 	if a.count == 0 {
 		a.count, a.is_float, a.sum_f, a.comp_f = 1, true, x, 0
@@ -850,9 +873,7 @@ compare_spell_numbers :: proc "contextless" (a, b: spell.Number) -> int {
 		case .Int:   return int_against_double(af, i64(b.bits))
 		case .Uint:  return -uint_against_double(b.bits, af)
 		case .Float:
-			bf := transmute(f64)b.bits
-			an, bn := af != af, bf != bf
-			return (int(bn) - int(an)) if (an || bn) else (int(af > bf) - int(af < bf))
+			return compare_f64(af, transmute(f64)b.bits)
 		}
 	case .Wide:
 	}

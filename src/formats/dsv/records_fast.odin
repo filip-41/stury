@@ -18,7 +18,7 @@ FAST_STACK_COLS :: 64
 @(private = "file")
 can_fast_records :: #force_inline proc "contextless" (r: ^Records, read: tape.Read_Options) -> bool {
 	return r.opts.pieces == nil &&
-		(r.opts.budget.memory == 0 || r.opts.budget.memory >= 1 << 20) &&
+		r.opts.budget.memory == 0 &&
 		r.opts.budget.nodes == 0 &&
 		r.opts.budget.steps == 0 &&
 		r.p.limit >= RECORD_DEPTH &&
@@ -58,16 +58,7 @@ cell_node :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, c: Cell, i
 				return {u64(c.lo), 0, .Null, .Value, 0}
 			}
 		}
-		ch := base[c.lo]
-		if ch - '0' <= 9 || ch == '-' {
-			return infer_cell(base, u64(c.lo), u32(n))
-		}
-		if ch == 't' && n == 4 && intrinsics.unaligned_load((^u32le)(base[c.lo:])) == 0x65757274 {
-			return {u64(c.lo), 4, .True, .Value, 0}
-		}
-		if ch == 'f' && n == 5 && intrinsics.unaligned_load((^u32le)(base[c.lo:])) == 0x736c6166 && base[c.lo + 4] == 'e' {
-			return {u64(c.lo), 5, .False, .Value, 0}
-		}
+		return tape.infer_token_out(base, u64(c.lo), u32(n))
 	}
 	return {u64(c.lo), u32(n), .String, .Value, spelling}
 }
@@ -194,19 +185,22 @@ records_scan_fast :: #force_no_inline proc(
 	// Reset or continue `r.block` only once we are committed to running the fast batch.
 	block := tape.record_block_allocator(&r.block) when KEEP_BLOCK else tape.record_block_batch(&r.block, caller)
 	owner := doc_alloc when KEEP_BLOCK else block
+	when KEEP_BLOCK {
+		saved_raw := raw_data(r.block.chunk)
+		saved_used := r.block.used
+		saved_last := r.block.last
+		saved_out := len(r.block.outgrown)
+	}
 
 	// Allocate one immutable `tape.Partial` shared by every document in this batch.
 	shared_partial: ^tape.Partial
 	perr: runtime.Allocator_Error
 	if whole {
-		shared_partial, perr = tape.partial_block(1, 1, 0, 0, 0, resolved_dups, block)
+		shared_partial, perr = tape.partial_whole(resolved_dups, false, block)
 		if perr != nil {
 			r.err, r.at = perr, .Done
 			return 0, false
 		}
-		shared_partial.facts = false
-		shared_partial.answers[0] = {0, .Found}
-		shared_partial.starts[1] = 1
 	} else {
 		n_paths := len(demand.paths)
 		shared_partial, perr = tape.partial_block(n_paths, n_paths, 0, n_missing, missing_bytes, resolved_dups, block)
@@ -241,7 +235,14 @@ records_scan_fast :: #force_no_inline proc(
 		}
 	}
 
-	return records_scan_fast_loop(r, out[:limit], docs[:limit], cells, kept_buf[:kept_n], whole, shared_partial, block, owner, S)
+	n, fallback = records_scan_fast_loop(r, out[:limit], docs[:limit], cells, kept_buf[:kept_n], whole, shared_partial, block, owner, S)
+	when KEEP_BLOCK {
+		if fallback && n == 0 && raw_data(r.block.chunk) == saved_raw && len(r.block.outgrown) == saved_out {
+			r.block.used = saved_used
+			r.block.last = saved_last
+		}
+	}
+	return n, fallback
 }
 
 @(private = "file")

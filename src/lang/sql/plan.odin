@@ -121,7 +121,6 @@ add_serial_why :: proc(ds: ^Demand_Set, why: string) {
 // Per-table scratch demand collector for statements with joins, UNNEST, LATERAL, or embedded tables.
 @(private)
 Table_Need_Map :: struct {
-	stmt:          ^Select_Stmt,
 	outer_map:     ^Table_Need_Map,
 	slots:         []Source_Collector,
 	visible_slots: int, // number of leading slots visible to the currently analyzed LATERAL child
@@ -459,7 +458,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 	for &sc in slots {
 		sc.paths.allocator = ds.scratch
 	}
-	tmap := Table_Need_Map{stmt = stmt, outer_map = outer_map, slots = slots, visible_slots = len(slots) if stmt.has_from else 0}
+	tmap := Table_Need_Map{outer_map = outer_map, slots = slots, visible_slots = len(slots) if stmt.has_from else 0}
 
 	// Register every referenced aux / URI source even if only COUNT(*) touches it.
 	for i in 0 ..< stmt.table_count {
@@ -518,12 +517,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 		slot := &tmap.slots[i]
 		// Snapshot this slot's exact row-relative demand into the arena before flushing it backward.
 		if ds.capture_slots && i < len(stmt.slot_demands) {
-			dem, derr := finalize_collector(slot, ds.prog.allocator)
-			if derr != nil {
-				ds.err = derr
-				return
-			}
-			stmt.slot_demands[i] = dem
+			stmt.slot_demands[i] = finalize_collector(slot, ds.prog.allocator)
 		}
 
 		switch tbl.source {
@@ -613,8 +607,8 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 }
 
 @(private)
-finalize_collector :: proc(sc: ^Source_Collector, out_alloc: runtime.Allocator) -> (res: query.Source_Demand, err: runtime.Allocator_Error) {
-	return query.finalize_need({whole = sc.whole, facts = sc.facts, reason = sc.reason, paths = sc.paths[:]}, out_alloc, facts_only_whole = false), nil
+finalize_collector :: proc(sc: ^Source_Collector, out_alloc: runtime.Allocator) -> query.Source_Demand {
+	return query.finalize_need({whole = sc.whole, facts = sc.facts, reason = sc.reason, paths = sc.paths[:]}, out_alloc, facts_only_whole = false)
 }
 
 @(private = "file")
@@ -732,7 +726,7 @@ install_aux_demands :: proc(plan: ^query.Plan, ds: ^Demand_Set, scratch, out_all
 	}
 	entries := make([]query.Named_Demand, len(ds.aux), scratch) or_return
 	for &sc, i in ds.aux {
-		dem := finalize_collector(&sc, out_alloc) or_return
+		dem := finalize_collector(&sc, out_alloc)
 		has_cap := sc.has_bound && sc.ref_count > 0 && sc.bounded_refs == sc.ref_count
 		entries[i] = {
 			name            = sc.name,
@@ -788,7 +782,7 @@ build_plans :: proc(prog: ^Program) -> runtime.Allocator_Error {
 	defer if !rec_ok {
 		query.destroy_plan(&rec_plan)
 	}
-	rec_plan.main = finalize_collector(&ds.main, prog.backing) or_return
+	rec_plan.main = finalize_collector(&ds.main, prog.backing)
 	install_aux_demands(&rec_plan, &ds, scratch, prog.backing) or_return
 	rec_plan.embeds = query.clone_embed_summaries(ds.embeds[:], prog.backing) or_return
 	rec_plan.serial_why = build_serial_whys(prog, &ds, prog.backing) or_return
@@ -800,7 +794,7 @@ build_plans :: proc(prog: ^Program) -> runtime.Allocator_Error {
 	defer if !doc_ok {
 		query.destroy_plan(&doc_plan)
 	}
-	doc_plan.main = finalize_collector(&ds.main_doc, prog.backing) or_return
+	doc_plan.main = finalize_collector(&ds.main_doc, prog.backing)
 	install_aux_demands(&doc_plan, &ds, scratch, prog.backing) or_return
 	doc_plan.embeds = query.clone_embed_summaries(ds.embeds[:], prog.backing) or_return
 	doc_plan.serial_why = build_serial_whys(prog, &ds, prog.backing) or_return

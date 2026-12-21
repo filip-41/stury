@@ -10,6 +10,22 @@ need_from_source_demand :: #force_inline proc(a: ^Analyzer, sd: query.Source_Dem
 	return query.need_from_source_demand(a.scratch, sd)
 }
 
+@(private = "file")
+join_binding_need :: proc(a: ^Analyzer, b: Embed_Var_Binding, env: ^Var_Frame, need: Need) {
+	#partial switch b.ref.kind {
+	case .Var:
+		if f := var_frame_up(env, b.ref.hops); f != nil && int(b.ref.slot) < len(f.slots) {
+			f.slots[b.ref.slot] = need_join(a, f.slots[b.ref.slot], need)
+		}
+	case .Global:
+		if int(b.ref.slot) < len(a.global_to_ext) {
+			if ext_i := a.global_to_ext[b.ref.slot]; ext_i >= 0 {
+				a.ext_needs[ext_i] = need_join(a, a.ext_needs[ext_i], need)
+			}
+		}
+	}
+}
+
 @(private)
 demand_embed :: proc(a: ^Analyzer, n: ^Node, out: Need, env: ^Var_Frame) -> Need {
 	if int(n.slots) >= len(a.prog.embeds) {
@@ -86,20 +102,8 @@ demand_embed :: proc(a: ^Analyzer, n: ^Node, out: Need, env: ^Var_Frame) -> Need
 		}
 		// Fall back to matching captured lexical `$var` or global slot (e.g. `[{...}] as $t | ~sql("FROM t")`).
 		for b in slot.bindings {
-			if b.name != au.name {
-				continue
-			}
-			#partial switch b.ref.kind {
-			case .Var:
-				if f := var_frame_up(env, b.ref.hops); f != nil && int(b.ref.slot) < len(f.slots) {
-					f.slots[b.ref.slot] = need_join(a, f.slots[b.ref.slot], au_need)
-				}
-			case .Global:
-				if int(b.ref.slot) < len(a.global_to_ext) {
-					if ext_i := a.global_to_ext[b.ref.slot]; ext_i >= 0 {
-						a.ext_needs[ext_i] = need_join(a, a.ext_needs[ext_i], au_need)
-					}
-				}
+			if b.name == au.name {
+				join_binding_need(a, b, env, au_need)
 			}
 		}
 	}
@@ -122,20 +126,8 @@ demand_embed :: proc(a: ^Analyzer, n: ^Node, out: Need, env: ^Var_Frame) -> Need
 				}
 			}
 		}
-		if in_lex_aux {
-			continue
-		}
-		#partial switch b.ref.kind {
-		case .Var:
-			if f := var_frame_up(env, b.ref.hops); f != nil && int(b.ref.slot) < len(f.slots) {
-				f.slots[b.ref.slot] = need_join(a, f.slots[b.ref.slot], whole_need(.Whole_Op))
-			}
-		case .Global:
-			if int(b.ref.slot) < len(a.global_to_ext) {
-				if ext_i := a.global_to_ext[b.ref.slot]; ext_i >= 0 {
-					a.ext_needs[ext_i] = need_join(a, a.ext_needs[ext_i], whole_need(.Whole_Op))
-				}
-			}
+		if !in_lex_aux {
+			join_binding_need(a, b, env, whole_need(.Whole_Op))
 		}
 	}
 	if arg2_static_obj {
@@ -205,6 +197,16 @@ walk_embed_static :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: 
 	if !cur.known {
 		return {}
 	}
+	join_steps :: proc(c: ^Static_Collector, a, b: []tape.Step) -> ([]tape.Step, bool) {
+		comb, aerr := make([]tape.Step, len(a) + len(b), c.scratch)
+		if aerr != nil {
+			c.err = aerr
+			return nil, false
+		}
+		copy(comb, a)
+		copy(comb[len(a):], b)
+		return comb, true
+	}
 	if ep.provider.static_paths != nil {
 		if cpaths, err := ep.provider.static_paths(ep.handle, c.scratch); err == nil {
 			for cp in cpaths {
@@ -212,13 +214,10 @@ walk_embed_static :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: 
 					c.truncated = true
 					continue
 				}
-				comb, aerr := make([]tape.Step, len(cur.steps) + len(cp.steps), c.scratch)
-				if aerr != nil {
-					c.err = aerr
+				comb, ok := join_steps(c, cur.steps, cp.steps)
+				if !ok {
 					return {}
 				}
-				copy(comb, cur.steps)
-				copy(comb[len(cur.steps):], cp.steps)
 				record_path(c, comb, cp.attr)
 			}
 		}
@@ -226,14 +225,9 @@ walk_embed_static :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: 
 	if ep.provider.output_prefix != nil {
 		if pref, exact, err := ep.provider.output_prefix(ep.handle, c.scratch); err == nil && exact {
 			if len(cur.steps) + len(pref) <= MAX_STATIC_DEPTH {
-				comb, aerr := make([]tape.Step, len(cur.steps) + len(pref), c.scratch)
-				if aerr != nil {
-					c.err = aerr
-					return {}
+				if comb, ok := join_steps(c, cur.steps, pref); ok {
+					return {known = true, steps = comb}
 				}
-				copy(comb, cur.steps)
-				copy(comb[len(cur.steps):], pref)
-				return {known = true, steps = comb}
 			}
 		}
 	}

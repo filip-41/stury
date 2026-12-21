@@ -58,6 +58,8 @@ SERIES_CASES := [?][3]string {
 
 	// Error cases.
 	{`try ([1,2] | windows(0)) catch (type == "string")`, `null`, `true`},
+	{`try ([1,2] | windows(0)) catch .`, `null`, `"windows width must be a positive integer"`},
+	{`[moving_avg(2; 9223372036854775295, 1, 9223372036854775295, 1)]`, `null`, `[4611686018427387648,4611686018427387648,4611686018427387648]`},
 	{`try ([1,2] | windows(-1)) catch (type == "string")`, `null`, `true`},
 	{`try ([1,2] | windows(1.5)) catch (type == "string")`, `null`, `true`},
 	{`try ([windows(0; range(5))]) catch (type == "string")`, `null`, `true`},

@@ -71,35 +71,11 @@ is_safe_bare_value :: proc "contextless" (s: string, ascii: bool) -> bool #no_bo
 	return true
 }
 
-// Leading and trailing delimiter lengths around scalar token `t` (`1, 1` for quoted values, `0, 0` for bare/keys).
-@(private, require_results)
-bounds :: proc "contextless" (_: []u8, t: tape.Token) -> (head, tail: u8) {
-	if t.spelling & tape.SPELLING_QUOTED != 0 {
-		return 1, 1
-	}
-	return 0, 0
-}
-
-// Upper bound in bytes required to decode scalar `t`.
-@(private, require_results)
-decode_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	if t.spelling & tape.SPELLING_LAX != 0 {
-		if u64(t.n) > u64(max(int) / 3) {
-			return -1
-		}
-		return int(t.n) * 3
-	}
-	if u64(t.n) > u64(max(int)) {
-		return -1
-	}
-	return int(t.n)
-}
-
 // Decodes scalar token `t` from `src` into `buf` without allocating.
 // Handles double-quoted backslash escapes via `config.decode_quoted_into` and tolerated invalid UTF-8 (`SPELLING_LAX`).
 @(private, require_results)
 text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (s: string, ok: bool) #no_bounds_check {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
+	if !tape.token_in_bounds(src, t) {
 		return "", false
 	}
 	raw := src[t.lo:][:t.n]
@@ -140,7 +116,7 @@ Dotenv_Stream :: struct {
 
 @(private = "file")
 dotenv_stream_init :: proc "contextless" (src: []u8, t: tape.Token) -> Dotenv_Stream {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
+	if !tape.token_in_bounds(src, t) {
 		return {}
 	}
 	raw := src[t.lo:][:t.n]
@@ -232,7 +208,7 @@ dotenv_stream_next :: proc "contextless" (r: ^Dotenv_Stream) -> ([]u8, bool) #no
 
 @(private, require_results)
 same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo || o.lo > u64(len(other)) || u64(o.n) > u64(len(other)) - o.lo {
+	if !tape.token_in_bounds(src, t) || !tape.token_in_bounds(other, o) {
 		return false
 	}
 	if (t.spelling | o.spelling) & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 {
@@ -266,8 +242,8 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 
 @(private, require_results)
 key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return 0
+	if !tape.token_in_bounds(src, t) {
+		return tape.text_hash(nil, seed)
 	}
 	if t.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 {
 		return tape.text_hash(src[t.lo:][:t.n], seed)

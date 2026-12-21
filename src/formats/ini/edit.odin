@@ -13,14 +13,10 @@ import ops_write "stury:lib/ops/write"
 // - Modified scalar values (global or inside `[section]`) -> minimal byte splice preserving
 //   indentation, `:` vs `=` separator, comments, blank lines, and all untouched sections byte-for-byte.
 // - Key rename, delete, or append-insert (in root or inside `[section]`) -> minimal byte splice.
-// - Section insert/delete/reorder, positional insert, fact edits, cross-format, or `--reflow` ->
-//   clean full-document spell via `edit.materialize_subtree` + `ini.write`.
+// - Section delete/reorder, positional insert, fact edits, cross-format, or `--reflow` ->
+//   surgical byte splices where uniform/clean, else full-document spell via `edit.materialize_subtree` + `ini.write`.
 
 Overlay :: edit.Overlay
-Handle :: edit.Handle
-Edit_Options :: edit.Options
-Edit_Error :: edit.Error
-Commit_Result :: edit.Commit_Result
 
 edit_init :: edit.init
 edit_destroy :: edit.destroy
@@ -30,22 +26,22 @@ edit_destroy :: edit.destroy
 commit :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
-) -> (res: Commit_Result, err: Edit_Error) {
-	resolved := edit.resolve_spec(ov, spec, opts, ID, Spec.Ini) or_return
+) -> (res: edit.Commit_Result, err: edit.Error) {
+	resolved := edit.resolve_spec(ov, spec, opts, tape.FORMAT_ID_INI, Spec.Ini) or_return
 	return commit_ini(ov, resolved, opts, allocator)
 }
 
-// Commits `ov` and returns both the new `tape.Document` and the `Commit_Result`.
+// Commits `ov` and returns both the new `tape.Document` and the `edit.Commit_Result`.
 @(require_results)
 commit_document :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
-) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
-	resolved := edit.resolve_spec(ov, spec, opts, ID, Spec.Ini) or_return
+) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
+	resolved := edit.resolve_spec(ov, spec, opts, tape.FORMAT_ID_INI, Spec.Ini) or_return
 	res = commit_ini(ov, resolved, opts, allocator) or_return
 	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = opts.budget}, wrap_prefix = "v = ", strip_nodes = 2) or_return
 	return doc, res, nil
@@ -53,8 +49,34 @@ commit_document :: proc(
 
 @(private = "file")
 Ini_Edit_Cx :: struct {
+	spec:         Spec,
+	opts:         edit.Options,
+	nonmonotonic: bool,
+}
+
+@(private = "file")
+ini_write_opts :: proc "contextless" (opts: edit.Options) -> Write_Options {
+	return {indent = opts.indent if opts.indent <= 8 else 2, tab = opts.tab}
+}
+
+@(private = "file")
+ini_materialize_and_write :: proc(
+	ov: ^Overlay,
+	h: edit.Handle,
+	base: tape.Node_Index,
+	mopts: edit.Materialize_Options,
 	spec: Spec,
-	opts: Edit_Options,
+	wopts: Write_Options,
+	scratch: runtime.Allocator,
+) -> (encoded: []u8, dropped: tape.Facts, err: edit.Error) {
+	tmp_doc := edit.materialize_subtree(ov, h, base, mopts, scratch) or_return
+	defer tape.destroy_document(&tmp_doc)
+	werr: Write_Error
+	encoded, dropped, werr = write(&tmp_doc, spec, wopts, scratch)
+	if werr != nil {
+		return nil, {}, edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in INI", "INI write failed")
+	}
+	return encoded, dropped, nil
 }
 
 @(private = "file")
@@ -65,16 +87,15 @@ ini_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator)
 
 @(private = "file")
 ini_value_span :: proc "contextless" (src: []u8, tok: tape.Token) -> (lo, hi: u64) {
-	head, tail := bounds(src, tok)
-	return tok.lo - u64(head), tok.lo + u64(tok.n) + u64(tail)
+	return edit.token_raw_span(src, tok, tape.bounds_string_quoted)
 }
 
 @(private = "file")
-ini_spell_key :: proc(key: string, out: ^[dynamic]u8) -> edit.Error {
-	if !is_valid_ini_key(key) {
-		return edit.refuse(.Bad_Name, "invalid INI key name")
+ini_spell_name :: proc(name: string, is_section: bool, out: ^[dynamic]u8) -> edit.Error {
+	if !is_valid_ini_name(name, is_section) {
+		return edit.refuse(.Bad_Name, "invalid INI section name" if is_section else "invalid INI key name")
 	}
-	append(out, key) or_return
+	append(out, name) or_return
 	return nil
 }
 
@@ -82,39 +103,20 @@ ini_spell_key :: proc(key: string, out: ^[dynamic]u8) -> edit.Error {
 @(private = "file")
 ini_spell_section :: proc(
 	ov: ^Overlay,
-	h: Handle,
+	h: edit.Handle,
 	key: string,
 	spec: Spec,
 	eol: string,
-	ascii: bool,
+	opts: edit.Options,
 	scratch: runtime.Allocator,
 	out: ^[dynamic]u8,
 ) -> edit.Error {
-	if !is_valid_ini_key(key) {
+	if !is_valid_ini_name(key, true) {
 		return edit.refuse(.Bad_Name, "invalid INI section name")
 	}
-	tmp_doc := edit.materialize_subtree(ov, h, tape.NO_NODE, {wrap_key = key}, scratch) or_return
-	defer tape.destroy_document(&tmp_doc)
-	encoded, _, werr := write(&tmp_doc, spec, {ascii = ascii}, scratch)
-	if werr != nil {
-		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in INI", "INI write failed")
-	}
+	encoded, _ := ini_materialize_and_write(ov, h, tape.NO_NODE, {wrap_key = key}, spec, ini_write_opts(opts), scratch) or_return
 	defer delete(encoded, scratch)
-	if eol == "\n" {
-		append(out, ..encoded) or_return
-	} else {
-		start := 0
-		for i in 0 ..< len(encoded) {
-			if encoded[i] == '\n' {
-				append(out, ..encoded[start:i]) or_return
-				append(out, eol) or_return
-				start = i + 1
-			}
-		}
-		if start < len(encoded) {
-			append(out, ..encoded[start:]) or_return
-		}
-	}
+	edit.append_reflow_lines(out, encoded, eol, nil) or_return
 	return nil
 }
 
@@ -123,11 +125,10 @@ ini_spell_section :: proc(
 @(private = "file")
 ini_spell_scalar :: proc(
 	ov: ^Overlay,
-	h: Handle,
+	h: edit.Handle,
 	spec: Spec,
 	budget: tape.Budget,
 	out: ^[dynamic]u8,
-	ascii: bool,
 	scratch: runtime.Allocator,
 ) -> (is_scalar: bool, err: edit.Error) {
 	n, ok := edit.get_node(ov, h)
@@ -153,7 +154,7 @@ ini_spell_scalar :: proc(
 				return false, edit.refuse(.Unspellable_Value, "INI string must be valid UTF-8")
 			}
 			eff_style := edit.inherited_style(ov, n)
-			append_ini_string(out, n.val.text, eff_style, ascii) or_return
+			append_ini_string(out, n.val.text, eff_style) or_return
 			return true, nil
 		case .Bytes, .Base_Ref:
 			// Fall through to `materialize_subtree` (without root comments) + `ini.write`.
@@ -167,93 +168,38 @@ ini_spell_scalar :: proc(
 	}
 
 	// Untouched base scalar or `.Bytes`/`.Base_Ref`: materialize without root comments via `ini.write`.
-	tmp_doc := edit.materialize_subtree(ov, h, ref_base, {wrap_key = "v"}, scratch) or_return
-	defer tape.destroy_document(&tmp_doc)
-	encoded, _, werr := write(&tmp_doc, .Ini, {ascii = ascii}, scratch)
-	if werr != nil {
-		return false, edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in INI", "INI write failed")
-	}
+	encoded, _ := ini_materialize_and_write(ov, h, ref_base, {wrap_key = "v"}, spec, {}, scratch) or_return
 	defer delete(encoded, scratch)
-	val_bytes := encoded
-	if len(val_bytes) >= 4 && string(val_bytes[:4]) == "v = " {
-		val_bytes = val_bytes[4:]
-	} else if len(val_bytes) >= 3 && string(val_bytes[:3]) == "v =" {
-		val_bytes = val_bytes[3:]
-	}
-	if len(val_bytes) > 0 && val_bytes[len(val_bytes) - 1] == '\n' {
-		val_bytes = val_bytes[:len(val_bytes) - 1]
+	val_bytes, vok := edit.strip_wrapped_kv(encoded, allow_no_space = true)
+	if !vok {
+		return false, edit.refuse(.Unspellable_Value, "value cannot be spelled in INI")
 	}
 	append(out, ..val_bytes) or_return
 	return true, nil
 }
 
 @(private = "file")
-append_ini_string :: proc(out: ^[dynamic]u8, s: string, style: tape.Style, ascii: bool) -> runtime.Allocator_Error {
-	if style == .Single && can_single_quote_ini(s, ascii) {
+append_ini_string :: proc(out: ^[dynamic]u8, s: string, style: tape.Style) -> runtime.Allocator_Error {
+	switch ini_string_form(s, style, false) {
+	case .Single:
 		append(out, '\'') or_return
 		append(out, s) or_return
 		append(out, '\'') or_return
-		return nil
-	}
-	if style == .Double {
-		return config.append_double_quoted(out, s, ascii)
-	}
-	if len(s) == 0 {
-		return nil
-	}
-	if !needs_ini_quoting(s, ascii) {
+	case .Double:
+		return config.append_double_quoted(out, s, false)
+	case .Empty:
+	case .Plain:
 		append(out, s) or_return
-		return nil
 	}
-	return config.append_double_quoted(out, s, ascii)
+	return nil
 }
 
 @(private = "file")
-ini_spell_document :: proc(spec: Spec, ov: ^Overlay, out: ^[dynamic]u8, opts: Edit_Options, scratch: runtime.Allocator) -> (dropped: tape.Facts, err: edit.Error) {
-	tmp_doc := edit.materialize_subtree(ov, ov.root, tape.ROOT, {flags = {.Include_Root_Comments}}, scratch) or_return
-	defer tape.destroy_document(&tmp_doc)
-	wopts := Write_Options{
-		indent = opts.indent,
-		tab    = opts.tab,
-	}
-	encoded, w_dropped, werr := write(&tmp_doc, spec, wopts, scratch)
-	if werr != nil {
-		return {}, edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in INI", "INI write failed")
-	}
+ini_spell_document :: proc(spec: Spec, ov: ^Overlay, out: ^[dynamic]u8, opts: edit.Options, scratch: runtime.Allocator) -> (dropped: tape.Facts, err: edit.Error) {
+	encoded, w_dropped := ini_materialize_and_write(ov, ov.root, tape.ROOT, {flags = {.Include_Root_Comments}}, spec, ini_write_opts(opts), scratch) or_return
 	defer delete(encoded, scratch)
 	append(out, ..encoded) or_return
 	return w_dropped, nil
-}
-
-@(private = "file")
-Base_Member :: struct {
-	kn, vn: tape.Node_Index,
-	is_obj: bool,
-}
-
-@(private = "file")
-collect_base_members :: proc(doc: ^tape.Document, container: tape.Node_Index, scratch: runtime.Allocator) -> (list: [dynamic]Base_Member, has_dups: bool, err: edit.Error) {
-	list.allocator = scratch
-	r := tape.Reader{doc = doc}
-	c, p, cerr := tape.children(r, container, scratch)
-	if cerr != nil {
-		return nil, false, cerr
-	}
-	if p != .Found {
-		return list, false, nil
-	}
-	defer tape.destroy_children(&c)
-	if !c.once {
-		return list, true, nil
-	}
-	for {
-		kn, vn, np := tape.next_child(r, &c)
-		if np != .Found {
-			break
-		}
-		append(&list, Base_Member{kn = kn, vn = vn, is_obj = doc.nodes[vn].kind == .Object}) or_return
-	}
-	return list, false, nil
 }
 
 @(private = "file")
@@ -262,6 +208,7 @@ ini_nonmonotonic :: proc "contextless" (doc: ^tape.Document) -> bool {
 }
 
 // Returns the earliest line start among `kind` comment facts on `node`, clamped by `cur`.
+// Crosses blank lines, unlike `edit.leading_comment_line_lo`.
 @(private = "file")
 earliest_comment_line :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, kind: tape.Fact_Kind, cur: u64) -> u64 #no_bounds_check {
 	if kind not_in doc.present || node == tape.NO_NODE {
@@ -279,9 +226,20 @@ earliest_comment_line :: proc "contextless" (doc: ^tape.Document, node: tape.Nod
 	return lo
 }
 
+// Reports whether offset `pos` falls strictly inside any `.String` token span in `doc` (handles `\`-continuation lines).
+@(private = "file")
+in_string_token :: proc "contextless" (doc: ^tape.Document, pos: u64) -> bool #no_bounds_check {
+	for nd in doc.nodes {
+		if nd.kind == .String && nd.role == .Value && pos > nd.lo && pos < nd.lo + u64(nd.n) {
+			return true
+		}
+	}
+	return false
+}
+
 // Reports whether `doc.src` contains reopened `[section]` blocks (interleaved `[a]..[b]..[a]` or consecutive `[a]..[a]`).
 @(private = "file")
-doc_has_reopened_sections :: proc(doc: ^tape.Document, base_list: []Base_Member, bom_len: u64) -> bool #no_bounds_check {
+doc_has_reopened_sections :: proc(doc: ^tape.Document, base_list: []edit.Base_Member, bom_len: u64, nonmonotonic: bool) -> bool #no_bounds_check {
 	sec_count := 0
 	for bm in base_list {
 		if bm.is_obj {
@@ -296,12 +254,12 @@ doc_has_reopened_sections :: proc(doc: ^tape.Document, base_list: []Base_Member,
 		for q < n && config.is_hws(src[q]) {
 			q += 1
 		}
-		if q < n && src[q] == '[' {
+		if q < n && src[q] == '[' && !in_string_token(doc, q) {
 			hdr_count += 1
 		}
 		p = edit.next_line(src, q)
 	}
-	return hdr_count != sec_count || ini_nonmonotonic(doc)
+	return hdr_count != sec_count || nonmonotonic
 }
 
 @(private = "file")
@@ -312,7 +270,8 @@ INI_COMMENT_SPEC :: edit.Line_Comment_Spec{
 }
 
 @(private = "file")
-section_has_header_between :: proc "contextless" (src: []u8, lo, hi: u64) -> bool #no_bounds_check {
+section_has_header_between :: proc "contextless" (doc: ^tape.Document, lo, hi: u64) -> bool #no_bounds_check {
+	src := doc.src
 	a := min(lo, u64(len(src)))
 	b := min(hi, u64(len(src)))
 	p := a
@@ -321,7 +280,7 @@ section_has_header_between :: proc "contextless" (src: []u8, lo, hi: u64) -> boo
 		for q < b && config.is_hws(src[q]) {
 			q += 1
 		}
-		if q < b && src[q] == '[' {
+		if q < b && src[q] == '[' && !in_string_token(doc, q) {
 			return true
 		}
 		nl := edit.next_line(src, q)
@@ -334,6 +293,29 @@ section_has_header_between :: proc "contextless" (src: []u8, lo, hi: u64) -> boo
 }
 
 @(private = "file")
+has_non_root_foot :: proc "contextless" (facts: []edit.Fact_Override) -> bool {
+	for f in facts {
+		if f.kind == .Comment_Foot && !f.deleted {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+section_header_end :: proc "contextless" (src: []u8, open_lo: u64) -> u64 #no_bounds_check {
+	n := u64(len(src))
+	p := min(open_lo, n)
+	for p < n && src[p] != '\n' && src[p] != '\r' && src[p] != '#' && src[p] != ';' {
+		if src[p] == ']' {
+			return p + 1
+		}
+		p += 1
+	}
+	return edit.trim_left_hws(src, p)
+}
+
+@(private = "file")
 Ini_Sec_Item :: struct {
 	head_lo:     u64,
 	body_hi:     u64,
@@ -343,23 +325,23 @@ Ini_Sec_Item :: struct {
 
 @(private = "file")
 emit_container_splices :: proc(
+	cx: ^Ini_Edit_Cx,
 	ov: ^Overlay,
 	doc: ^tape.Document,
-	container_handle: Handle,
+	container_handle: edit.Handle,
 	base_container: tape.Node_Index,
 	is_root: bool,
-	spec: Spec,
-	budget: tape.Budget,
 	eol: string,
-	ascii: bool,
 	splices: ^[dynamic]edit.Splice,
 	scratch: runtime.Allocator,
 	out_tail_append: ^[dynamic]u8 = nil,
 ) -> (need_full: bool, err: edit.Error) {
+	spec := cx.spec
+	budget := cx.opts.budget
 	members, owned_keys := edit.effective_members(ov, container_handle, scratch) or_return
 	defer edit.destroy_effective_members(members, owned_keys, scratch)
 
-	base_list, has_dups := collect_base_members(doc, base_container, scratch) or_return
+	base_list, has_dups := edit.collect_base_members(doc, base_container, scratch, bail_on_dups = true) or_return
 	if has_dups {
 		return true, nil
 	}
@@ -430,8 +412,8 @@ emit_container_splices :: proc(
 	// Track logical order for scalar entries and sections separately so either or both can reorder surgically via `edit.Move`.
 	scalar_slots := make([dynamic]edit.Move_Slot, scratch)
 	sec_slots := make([dynamic]edit.Move_Slot, scratch)
-	ins_scalar_texts := make([dynamic][]u8, 0, 4, scratch)
-	ins_sec_texts := make([dynamic][]u8, 0, 4, scratch)
+	ins_scalar_texts := make([dynamic][]u8, scratch)
+	ins_sec_texts := make([dynamic][]u8, scratch)
 
 	reopened_checked, reopened := false, false
 	prev_scalar_idx := -1
@@ -443,16 +425,19 @@ emit_container_splices :: proc(
 
 	for m in members {
 		if m.is_inserted {
+			mkind := edit.node_kind(ov, m.handle)
 			if cn, cok := edit.get_node(ov, m.handle); cok && len(cn.facts) > 0 {
-				return true, nil
+				if mkind >= .Array || len(cn.facts) != 1 || cn.facts[0].kind != .Style {
+					return true, nil
+				}
 			}
-			if edit.node_kind(ov, m.handle) >= .Array {
-				if !is_root {
+			if mkind >= .Array {
+				if !is_root || mkind != .Object {
 					return true, nil
 				}
 				saw_section_insert = true
 				sline := make([dynamic]u8, scratch)
-				ini_spell_section(ov, m.handle, m.key, spec, eol, ascii, scratch, &sline) or_return
+				ini_spell_section(ov, m.handle, m.key, spec, eol, cx.opts, scratch, &sline) or_return
 				ins_i := len(ins_sec_texts)
 				append(&ins_sec_texts, sline[:]) or_return
 				append(&sec_slots, edit.Move_Slot{is_ins = true, ins_idx = ins_i}) or_return
@@ -469,7 +454,7 @@ emit_container_splices :: proc(
 			}
 			saw_scalar_insert = true
 			vbuf := make([dynamic]u8, scratch)
-			is_sc := ini_spell_scalar(ov, m.handle, spec, budget, &vbuf, ascii, scratch) or_return
+			is_sc := ini_spell_scalar(ov, m.handle, spec, budget, &vbuf, scratch) or_return
 			if !is_sc {
 				return true, nil
 			}
@@ -477,7 +462,7 @@ emit_container_splices :: proc(
 			if len(ins_indent) > 0 {
 				append(&line, ins_indent) or_return
 			}
-			ini_spell_key(m.key, &line) or_return
+			ini_spell_name(m.key, false, &line) or_return
 			if len(vbuf) == 0 {
 				append(&line, " =") or_return
 			} else {
@@ -516,7 +501,7 @@ emit_container_splices :: proc(
 		for bm, idx in base_list {
 			if bm.is_obj && (!survived[idx] || sec_need_move) {
 				if !reopened_checked {
-					reopened = doc_has_reopened_sections(doc, base_list[:], bom_len)
+					reopened = doc_has_reopened_sections(doc, base_list[:], bom_len, cx.nonmonotonic)
 					reopened_checked = true
 				}
 				if reopened {
@@ -529,14 +514,15 @@ emit_container_splices :: proc(
 
 	// Build physical scalar item table when scalar reordering is needed, verifying clean gaps before mutating `splices`.
 	scalar_items := make([dynamic]edit.Byte_Range, scratch)
-	base_to_scalar := make([]int, len(base_list), scratch)
-	for i in 0 ..< len(base_to_scalar) {
-		base_to_scalar[i] = -1
-	}
+	base_to_scalar: []int
 	last_scalar_bm := -1
 	if scalar_need_move {
-		if !is_root && ini_nonmonotonic(doc) {
+		if !is_root && cx.nonmonotonic {
 			return true, nil
+		}
+		base_to_scalar = make([]int, len(base_list), scratch)
+		for i in 0 ..< len(base_to_scalar) {
+			base_to_scalar[i] = -1
 		}
 		for bm, idx in base_list {
 			if bm.is_obj {
@@ -548,9 +534,12 @@ emit_container_splices :: proc(
 			line_lo := max(edit.line_start(doc.src, kt.lo), bom_len)
 			head_lo := max(earliest_comment_line(doc, bm.vn, .Comment, line_lo), bom_len)
 			item_hi := edit.next_line(doc.src, val_hi)
+			if !survived[idx] && head_lo < line_lo {
+				return true, nil
+			}
 			if len(scalar_items) > 0 {
 				prev_it := scalar_items[len(scalar_items) - 1]
-				if head_lo < prev_it.hi || !edit.range_only_ws(doc.src, prev_it.hi, head_lo) {
+				if prev_it.hi < head_lo || head_lo < prev_it.hi {
 					return true, nil
 				}
 			} else if !is_root {
@@ -564,7 +553,7 @@ emit_container_splices :: proc(
 			append(&scalar_items, edit.Byte_Range{lo = head_lo, hi = item_hi}) or_return
 		}
 		if !is_root && len(scalar_items) > 0 {
-			if section_has_header_between(doc.src, scalar_items[0].lo, scalar_items[len(scalar_items) - 1].hi) {
+			if section_has_header_between(doc, scalar_items[0].lo, scalar_items[len(scalar_items) - 1].hi) {
 				return true, nil
 			}
 		}
@@ -572,14 +561,15 @@ emit_container_splices :: proc(
 
 	// Build physical section table when section reordering is needed.
 	sec_items := make([dynamic]Ini_Sec_Item, scratch)
-	base_to_sec := make([]int, len(base_list), scratch)
-	for i in 0 ..< len(base_to_sec) {
-		base_to_sec[i] = -1
-	}
+	base_to_sec: []int
 	last_sec_bm := -1
 	if is_root && sec_need_move {
-		if ini_nonmonotonic(doc) {
+		if cx.nonmonotonic {
 			return true, nil
+		}
+		base_to_sec = make([]int, len(base_list), scratch)
+		for i in 0 ..< len(base_to_sec) {
+			base_to_sec[i] = -1
 		}
 		sec_bm_indices := make([dynamic]int, scratch)
 		for bm, idx in base_list {
@@ -615,6 +605,14 @@ emit_container_splices :: proc(
 				gap     = doc.src[body_hi:raw_hi],
 			}) or_return
 		}
+		if len(sec_items) > 1 {
+			first_gap := sec_items[0].gap
+			for si in sec_items[1 : len(sec_items) - 1] {
+				if string(si.gap) != string(first_gap) {
+					return true, nil
+				}
+			}
+		}
 	}
 
 	// Emit inner edits (renames, comment edits, value replacements, and recursion into sections).
@@ -626,14 +624,14 @@ emit_container_splices :: proc(
 		if bm.is_obj {
 			if m.renamed {
 				if !reopened_checked {
-					reopened = doc_has_reopened_sections(doc, base_list[:], bom_len)
+					reopened = doc_has_reopened_sections(doc, base_list[:], bom_len, cx.nonmonotonic)
 					reopened_checked = true
 				}
 				if reopened {
 					return true, nil
 				}
 				kbuf := make([dynamic]u8, scratch)
-				ini_spell_key(m.key, &kbuf) or_return
+				ini_spell_name(m.key, true, &kbuf) or_return
 				kt := doc.nodes[bm.kn]
 				edit.push_splice(splices, kt.lo, kt.lo + u64(kt.n), kbuf[:], bm.kn) or_return
 			}
@@ -648,11 +646,14 @@ emit_container_splices :: proc(
 				return true, nil
 			}
 			if len(child.facts) > 0 {
+				if has_non_root_foot(child.facts[:]) {
+					return false, edit.refuse(.Fact_No_Place, "INI only supports foot comments on the root")
+				}
 				if !edit.facts_only_comments(child.facts[:], true) {
 					return true, nil
 				}
 				sec_lo := doc.nodes[bm.kn].lo
-				hdr_hi := doc.nodes[bm.vn].lo
+				hdr_hi := section_header_end(doc.src, doc.nodes[bm.vn].lo)
 				edit.emit_line_comment_splices(doc, bm.vn, child.facts[:], sec_lo, hdr_hi, false, eol, INI_COMMENT_SPEC, splices, scratch) or_return
 			}
 			sec_tail: ^[dynamic]u8 = nil
@@ -663,7 +664,7 @@ emit_container_splices :: proc(
 					sec_tail = &sec_items[si].tail_append
 				}
 			}
-			sub_full := emit_container_splices(ov, doc, m.handle, bm.vn, false, spec, budget, eol, ascii, splices, scratch, sec_tail) or_return
+			sub_full := emit_container_splices(cx, ov, doc, m.handle, bm.vn, false, eol, splices, scratch, sec_tail) or_return
 			if sub_full {
 				return true, nil
 			}
@@ -673,20 +674,25 @@ emit_container_splices :: proc(
 		// Surviving scalar member (global or inside a section).
 		if m.renamed {
 			kbuf := make([dynamic]u8, scratch)
-			ini_spell_key(m.key, &kbuf) or_return
+			ini_spell_name(m.key, false, &kbuf) or_return
 			kt := doc.nodes[bm.kn]
 			edit.push_splice(splices, kt.lo, kt.lo + u64(kt.n), kbuf[:], bm.kn) or_return
 		}
 
 		if m.handle != edit.NO_HANDLE {
 			if child, cok := edit.get_node(ov, m.handle); cok {
-				if len(child.facts) > 0 && !edit.facts_only_comments(child.facts[:], true) {
-					return true, nil
+				if len(child.facts) > 0 {
+					if has_non_root_foot(child.facts[:]) {
+						return false, edit.refuse(.Fact_No_Place, "INI only supports foot comments on the root")
+					}
+					if !edit.facts_only_comments(child.facts[:], true) {
+						return true, nil
+					}
 				}
 				// Emit value replacement before inline comment splices so equal-offset empty-value EOF splices order value first.
 				if child.state == .Replaced || (child.has_edits && len(child.facts) == 0) {
 					vbuf := make([dynamic]u8, scratch)
-					is_sc := ini_spell_scalar(ov, m.handle, spec, budget, &vbuf, ascii, scratch) or_return
+					is_sc := ini_spell_scalar(ov, m.handle, spec, budget, &vbuf, scratch) or_return
 					if !is_sc {
 						return true, nil
 					}
@@ -744,13 +750,7 @@ emit_container_splices :: proc(
 	}
 
 	if is_root && sec_need_move && len(sec_items) > 0 {
-		has_blank_sep := false
-		for si in sec_items[:len(sec_items) - 1] {
-			if len(si.gap) > 0 {
-				has_blank_sep = true
-				break
-			}
-		}
+		sep := sec_items[0].gap if len(sec_items) > 1 && len(sec_items[0].gap) > 0 else transmute([]u8)eol
 		move_hi := sec_items[len(sec_items) - 1].body_hi
 		eof_buf := make([dynamic]u8, scratch)
 		has_eof := false
@@ -782,10 +782,10 @@ emit_container_splices :: proc(
 					append(&moves, edit.Move{text = transmute([]u8)eol, written = true}) or_return
 					prev_no_nl = false
 				}
-				if pos - 1 < len(sec_items) && len(sec_items[pos - 1].gap) > 0 {
-					append(&moves, edit.Move{text = sec_items[pos - 1].gap, written = true}) or_return
-				} else if sr.is_ins || sec_slots[pos - 1].is_ins || has_blank_sep {
-					append(&moves, edit.Move{text = transmute([]u8)eol, written = true}) or_return
+				if len(sec_items) > 1 && len(sec_items[0].gap) == 0 && !sr.is_ins && !sec_slots[pos - 1].is_ins {
+					// Uniform tight layout between existing sections.
+				} else {
+					append(&moves, edit.Move{text = sep, written = true}) or_return
 				}
 			}
 			if sr.is_ins {
@@ -857,24 +857,42 @@ emit_container_splices :: proc(
 	}
 	if len(section_buf) > 0 {
 		eof := u64(len(doc.src))
+		sec_ins_pos := max(earliest_comment_line(doc, tape.ROOT, .Comment_Foot, eof), bom_len)
 		full_sec := make([dynamic]u8, scratch)
 		scalar_at_eof := len(insert_buf) > 0 && ins_pos == eof && !ins_before_section
-		if scalar_at_eof {
-			if !(len(section_buf) > 0 && (section_buf[0] == '\n' || section_buf[0] == '\r')) {
+		eof_nl := false
+		for sp in splices^ {
+			if .End_Insert in sp.flags && sp.lo == eof && len(sp.text) > 0 {
+				b := sp.text[len(sp.text) - 1]
+				if b == '\n' || b == '\r' {
+					eof_nl = true
+					break
+				}
+			}
+		}
+		if !eof_nl && (scalar_at_eof || edit.need_leading_eol(doc.src, splices^[:], sec_ins_pos, bom_len)) {
+			if section_buf[0] != '\n' && section_buf[0] != '\r' {
 				append(&full_sec, eol) or_return
 			}
-		} else if edit.need_leading_eol(doc.src, splices^[:], eof, bom_len) {
-			append(&full_sec, eol) or_return
 		}
 		append(&full_sec, ..section_buf[:]) or_return
-		edit.push_splice(splices, eof, eof, full_sec[:], end_insert = true) or_return
+		if sec_ins_pos < eof {
+			append(&full_sec, eol) or_return
+		}
+		edit.push_splice(splices, sec_ins_pos, sec_ins_pos, full_sec[:], end_insert = sec_ins_pos == eof) or_return
 	}
 
 	return false, nil
 }
 
+@(private = "file")
+ini_spell_cb :: proc(user: rawptr, ov: ^Overlay, out: ^[dynamic]u8, scratch: runtime.Allocator) -> (tape.Facts, edit.Error) {
+	cx := (^Ini_Edit_Cx)(user)
+	return ini_spell_document(cx.spec, ov, out, cx.opts, scratch)
+}
+
 @(private = "file", require_results)
-ini_reflow_or_refuse :: proc(
+ini_reflow_or_refuse :: #force_inline proc(
 	cx: ^Ini_Edit_Cx,
 	ov: ^Overlay,
 	doc: ^tape.Document,
@@ -883,15 +901,8 @@ ini_reflow_or_refuse :: proc(
 	splices: ^[dynamic]edit.Splice,
 	dropped: ^tape.Facts,
 	scratch: runtime.Allocator,
-) -> Edit_Error {
-	if !cx.opts.reflow && same_format {
-		return edit.refuse(.Layout_Reflow_Needed, msg)
-	}
-	clear(splices)
-	buf := make([dynamic]u8, scratch)
-	dropped^ = ini_spell_document(cx.spec, ov, &buf, cx.opts, scratch) or_return
-	edit.push_splice(splices, 0, u64(len(doc.src)), buf[:], tape.ROOT, full_rewalk = true, rewritten = true) or_return
-	return nil
+) -> edit.Error {
+	return edit.reflow_or_refuse(cx.opts.reflow, ov, doc, same_format, msg, splices, dropped, scratch, cx, ini_spell_cb)
 }
 
 @(private = "file")
@@ -903,20 +914,19 @@ ini_struct_emit :: proc(
 	splices: ^[dynamic]edit.Splice,
 	dropped: ^tape.Facts,
 	scratch: runtime.Allocator,
-) -> Edit_Error {
+) -> edit.Error {
 	cx := (^Ini_Edit_Cx)(user)
-	same_format := doc.format == as(cx.spec)
-	root_node, has_root := edit.get_node(ov, ov.root)
-	if cx.opts.reflow || !same_format || !has_root || root_node.state == .Replaced || (len(root_node.facts) > 0 && !edit.facts_only_comments(root_node.facts[:], false)) ||
-	   len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object ||
-	   .Held in doc.flags || .Dropped in doc.flags {
+	cx.nonmonotonic = ini_nonmonotonic(doc)
+	same_format, need_reflow := edit.struct_root_needs_reflow(ov, doc, as(cx.spec), cx.opts.reflow)
+	if need_reflow {
 		return ini_reflow_or_refuse(cx, ov, doc, same_format, "INI edit requires --reflow", splices, dropped, scratch)
 	}
 
+	root_node, _ := edit.get_node(ov, ov.root)
 	if len(root_node.facts) > 0 {
 		edit.emit_line_comment_splices(doc, tape.ROOT, root_node.facts[:], 0, u64(len(doc.src)), true, eol, INI_COMMENT_SPEC, splices, scratch) or_return
 	}
-	need_full := emit_container_splices(ov, doc, ov.root, tape.ROOT, true, cx.spec, cx.opts.budget, eol, false, splices, scratch) or_return
+	need_full := emit_container_splices(cx, ov, doc, ov.root, tape.ROOT, true, eol, splices, scratch) or_return
 	if need_full {
 		return ini_reflow_or_refuse(cx, ov, doc, same_format, "INI structural edit requires --reflow", splices, dropped, scratch)
 	}
@@ -928,7 +938,7 @@ ini_struct_emit :: proc(
 			break
 		}
 	}
-	if has_subtree_only && ini_nonmonotonic(doc) {
+	if has_subtree_only && cx.nonmonotonic {
 		for &sp in splices^ {
 			sp.flags -= {.Subtree_Only}
 		}
@@ -940,9 +950,9 @@ ini_struct_emit :: proc(
 commit_ini :: proc(
 	ov: ^Overlay,
 	spec: Spec,
-	opts: Edit_Options,
+	opts: edit.Options,
 	allocator: runtime.Allocator,
-) -> (res: Commit_Result, err: Edit_Error) {
+) -> (res: edit.Commit_Result, err: edit.Error) {
 	cx := Ini_Edit_Cx{spec = spec, opts = opts}
 	tc := edit.Text_Composer{
 		target        = as(spec),

@@ -4,8 +4,6 @@ package schema
 import "base:runtime"
 import "core:strconv"
 import "core:strings"
-import "stury:lib/base/spell"
-import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
@@ -252,14 +250,8 @@ dynamic_anchor_name :: proc(w: ^Schema_Writer, x: rules.Anchor, buf: []u8) -> st
 @(private)
 sw_put_number :: proc(w: ^Schema_Writer, name, text: string) {
 	sw_key(w, name)
-	if tape.is_json_number(transmute([]u8)text) {
-		tw_number(&w.tw, text)
-		return
-	}
-	if spell.valid_decimal_text(text) {
-		strings.builder_reset(&w.num_buf)
-		rules.write_decimal(&w.num_buf, spell.decimal_parse(text))
-		tw_number(&w.tw, strings.to_string(w.num_buf))
+	if num, ok := canonical_number(text, &w.num_buf); ok {
+		tw_number(&w.tw, num)
 		return
 	}
 	sw_refuse(w, name)

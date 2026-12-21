@@ -268,30 +268,29 @@ Implied_Tag :: enum u8 {
 }
 
 @(private, rodata)
-IMPLIED_TAG_NAMES := [Implied_Tag]string {
-	.Html     = "html",
-	.Head     = "head",
-	.Body     = "body",
-	.P        = "p",
-	.Br       = "br",
-	.Colgroup = "colgroup",
-	.Tbody    = "tbody",
-	.Tr       = "tr",
+IMPLIED_TAGS := [Implied_Tag]Tag {
+	.Html     = .Html,
+	.Head     = .Head,
+	.Body     = .Body,
+	.P        = .P,
+	.Br       = .Br,
+	.Colgroup = .Colgroup,
+	.Tbody    = .Tbody,
+	.Tr       = .Tr,
 }
 
 @(private)
-implied_of :: proc "contextless" (tag: Tag) -> (Implied_Tag, bool) {
+implied_of :: proc "contextless" (tag: Tag) -> Implied_Tag {
 	#partial switch tag {
-	case .Html:     return .Html, true
-	case .Head:     return .Head, true
-	case .Body:     return .Body, true
-	case .P:        return .P, true
-	case .Br:       return .Br, true
-	case .Colgroup: return .Colgroup, true
-	case .Tbody:    return .Tbody, true
-	case .Tr:       return .Tr, true
+	case .Head:     return .Head
+	case .Body:     return .Body
+	case .P:        return .P
+	case .Br:       return .Br
+	case .Colgroup: return .Colgroup
+	case .Tbody:    return .Tbody
+	case .Tr:       return .Tr
 	}
-	return .Html, false
+	return .Html
 }
 
 @(private)

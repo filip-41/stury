@@ -558,22 +558,26 @@ pieces_hand_a_text_over_once :: proc(t: ^testing.T) {
 	}
 	src := transmute([]u8)strings.to_string(b)
 	WINDOW :: 64
-	for spec in ([]dsv.Spec{.Csv}) {
-		p := tape.Pieces{allocator = context.allocator}
-		defer tape.destroy(&p)
-		handed, windows := 0, 0
-		for end := WINDOW; ; end += WINDOW {
-			p.from, p.last = p.keep, end >= len(src)
-			window := src[p.from:min(end, len(src))]
-			handed += len(window)
-			windows += 1
-			testing.expect_value(t, dsv.validate(window, spec, {pieces = &p}), nil)
-			if p.last || !p.more {
-				break
-			}
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
+	handed, windows := 0, 0
+	for end := WINDOW; ; end += WINDOW {
+		p.from, p.last = p.keep, end >= len(src)
+		window := src[p.from:min(end, len(src))]
+		handed += len(window)
+		windows += 1
+		testing.expect_value(t, dsv.validate(window, .Csv, {pieces = &p, seed = 42}), nil)
+		if p.last || !p.more {
+			break
 		}
-		testing.expectf(t, handed <= len(src) + windows * 2 * PIECE_BYTES_KEPT, "%v: %d bytes handed over for a text of %d, in %d windows", spec, handed, len(src), windows)
 	}
+	testing.expectf(t, handed <= len(src) + windows * 2 * PIECE_BYTES_KEPT, ".Csv: %d bytes handed over for a text of %d, in %d windows", handed, len(src), windows)
+	// Streaming validate under `.Refuse` accepts non-zero `opts.seed` cleanly and catches dup headers.
+	dp := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&dp)
+	dup_err := dsv.validate(transmute([]u8)string("a,b,a\n1,2,3\n"), .Csv, {pieces = &dp, dups = .Refuse, seed = 0x1234})
+	df, dok := dup_err.(tape.Fault)
+	testing.expect(t, dok && df.kind == .Duplicate_Key)
 }
 
 // The most a window may hold again from the last: the open record, here a line and a half, and the bytes a sequence at a

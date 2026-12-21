@@ -252,6 +252,30 @@ text_room_slow :: #force_no_inline proc "contextless" (doc: ^Document, t: Token)
 	return doc.format.room(src, at, format_ext(doc))
 }
 
+// Format `room` callback for formats whose decoded text never exceeds the token's raw source byte span.
+room_span :: proc "contextless" (_: []u8, t: Node, _: ^Format_Ext) -> int {
+	return int(t.n)
+}
+
+// Format `bounds` callback for tokens wrapped in 1-byte quotes whenever `SPELLING_QUOTED` is set.
+bounds_quoted :: proc "contextless" (_: []u8, t: Token) -> (head, tail: u8) {
+	q := u8(t.spelling & SPELLING_QUOTED != 0)
+	return q, q
+}
+
+// Format `bounds` callback for `.String` tokens wrapped in 1-byte quotes whenever `SPELLING_QUOTED` is set.
+bounds_string_quoted :: proc "contextless" (_: []u8, t: Token) -> (head, tail: u8) {
+	q := u8(t.kind == .String && t.spelling & SPELLING_QUOTED != 0)
+	return q, q
+}
+
+// Upper bound in bytes required to decode token `t` (`3 * t.n` when `SPELLING_LAX` is set, else `t.n`), or `-1` on overflow.
+room_lax :: proc "contextless" (_: []u8, t: Node, _: ^Format_Ext) -> int {
+	mul := u64(3) if t.spelling & SPELLING_LAX != 0 else u64(1)
+	need := u64(t.n) * mul
+	return -1 if need > u64(max(int)) else int(need)
+}
+
 // `text_room_of` for node `at` of `doc`, 0 for `NO_NODE` or an out-of-range index.
 @(private = "file", require_results)
 text_room_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> int #no_bounds_check {

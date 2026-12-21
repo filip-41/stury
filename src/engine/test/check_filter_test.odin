@@ -496,6 +496,7 @@ check_filter_jq_and_jsonpath_constructs_and_guards :: proc(t: ^testing.T) {
 		`has("maybe_missing")`,
 		`{foo: 1} | .foo`,
 		`[1, 2] | .[0]`,
+		`[1, 2] | .[2:]`,
 		`del(.deprecated)`,
 		`del(.user.deprecated)`,
 		`.total = .user.score + 1`,

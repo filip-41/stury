@@ -213,7 +213,7 @@ parse_with_clause :: proc(p: ^Parser, lhs: ^Expr) -> ^Expr {
 		val := parse_expr(p)
 		if p.has_err { return nil }
 		entry.value = val
-		append(&entries, entry)
+		if !p_append(p, &entries, entry) { return nil }
 		if p_eat_kind(p, .Comma) {
 			if p.cur.kind == .RBrace { break }
 			continue
@@ -253,7 +253,7 @@ parse_unary :: proc(p: ^Parser) -> ^Expr {
 	}
 	// `-9223372036854775808` is the one negative i64 literal whose magnitude does
 	// not fit in i64 on its own; fold the unary minus into min(i64) directly.
-	if count > 0 && p.cur.kind == .Int && token_text(p.src, p.cur) == "9223372036854775808" {
+	if count > 0 && min_i64_literal(p, p.cur) {
 		tok := p.cur
 		if count != 1 {
 			p_fail(p, .Syntax, "integer literal out of range", tok)
@@ -286,9 +286,15 @@ parse_postfix :: proc(p: ^Parser) -> ^Expr {
 @(private)
 parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 	e := initial
+	chain_depth := 0
 	for !p.has_err {
 		#partial switch p.cur.kind {
 		case .Dot, .Opt_Dot, .Dot_Fact:
+			if p.depth + chain_depth >= p.max_depth {
+				p_fail(p, .Depth, "nesting too deep", p.cur)
+				return nil
+			}
+			chain_depth += 1
 			tok_kind := p.cur.kind
 			dot := p_advance(p)
 			msg := "expected field name immediately after '.'" if tok_kind == .Dot else (
@@ -302,6 +308,11 @@ parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 			ne.name = fname
 			e = ne
 		case .Dot_Attr:
+			if p.depth + chain_depth >= p.max_depth {
+				p_fail(p, .Depth, "nesting too deep", p.cur)
+				return nil
+			}
+			chain_depth += 1
 			dot := p_advance(p)
 			aname, ok := p_parse_dot_attr_name(p, dot)
 			if !ok { return nil }
@@ -311,6 +322,11 @@ parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 			ne.name = aname
 			e = ne
 		case .Star_Bracket:
+			if p.depth + chain_depth >= p.max_depth {
+				p_fail(p, .Depth, "nesting too deep", p.cur)
+				return nil
+			}
+			chain_depth += 1
 			tok := p_advance(p)
 			ne := p_new_expr(p, .Projection, tok.lo)
 			if ne == nil { return nil }
@@ -318,6 +334,11 @@ parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 			e = ne
 		case .LBracket, .Opt_Bracket:
 			if p.cur.newline_before { return e }
+			if p.depth + chain_depth >= p.max_depth {
+				p_fail(p, .Depth, "nesting too deep", p.cur)
+				return nil
+			}
+			chain_depth += 1
 			btok := p_advance(p)
 			opt := btok.kind == .Opt_Bracket
 			lo: ^Expr
@@ -384,14 +405,7 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		case "if":
 			p_fail(p, .Syntax, "if expression must be parenthesized when used as an operand", tok)
 			return nil
-		case "update":
-			p_fail(p, .Syntax, "update blocks are only allowed at the top level of a program", tok)
-			return nil
-		case "check":
-			p_fail(p, .Syntax, "check blocks are only allowed at the top level of a program", tok)
-			return nil
 		}
-		if p_reject_misplaced_verb(p) { return nil }
 		p_fail_parts(p, .Syntax, tok, "unexpected keyword", "unexpected keyword '", word, "'")
 		return nil
 
@@ -510,12 +524,10 @@ parse_array_literal :: proc(p: ^Parser) -> ^Expr {
 		if p.cur.kind == .Ellipsis {
 			p_advance(p)
 			e := parse_expr(p)
-			if p.has_err { return nil }
-			append(&items, Array_Item{expr = e, spread = true})
+			if p.has_err || !p_append(p, &items, Array_Item{expr = e, spread = true}) { return nil }
 		} else {
 			e := parse_expr(p)
-			if p.has_err { return nil }
-			append(&items, Array_Item{expr = e})
+			if p.has_err || !p_append(p, &items, Array_Item{expr = e}) { return nil }
 		}
 		if p_eat_kind(p, .Comma) {
 			if p.cur.kind == .RBracket { break }
@@ -541,8 +553,7 @@ parse_object_literal :: proc(p: ^Parser) -> ^Expr {
 		if p.cur.kind == .Ellipsis {
 			p_advance(p)
 			val := parse_expr(p)
-			if p.has_err { return nil }
-			append(&fields, Object_Field{spread = true, value = val})
+			if p.has_err || !p_append(p, &fields, Object_Field{spread = true, value = val}) { return nil }
 		} else if p.cur.kind == .LBracket {
 			p_advance(p)
 			ke := parse_expr(p)
@@ -550,23 +561,20 @@ parse_object_literal :: proc(p: ^Parser) -> ^Expr {
 			if !p_expect_kind(p, .RBracket, "expected ']' after computed object key") { return nil }
 			if !p_expect_kind(p, .Colon, "expected ':' after computed object key") { return nil }
 			val := parse_expr(p)
-			if p.has_err { return nil }
-			append(&fields, Object_Field{key_expr = ke, value = val})
+			if p.has_err || !p_append(p, &fields, Object_Field{key_expr = ke, value = val}) { return nil }
 		} else if p.cur.kind == .String && p_peek(p).kind == .Colon {
 			ktok := p_advance(p)
 			key := p_decode_string(p, ktok)
 			if p.has_err { return nil }
 			p_advance(p) // ':'
 			val := parse_expr(p)
-			if p.has_err { return nil }
-			append(&fields, Object_Field{key = key, value = val})
+			if p.has_err || !p_append(p, &fields, Object_Field{key = key, value = val}) { return nil }
 		} else if p_is_word_token(p.cur.kind) && p_peek(p).kind == .Colon {
 			ktok := p_advance(p)
 			key := p_clone(p, token_text(p.src, ktok))
 			p_advance(p) // ':'
 			val := parse_expr(p)
-			if p.has_err { return nil }
-			append(&fields, Object_Field{key = key, value = val})
+			if p.has_err || !p_append(p, &fields, Object_Field{key = key, value = val}) { return nil }
 		} else {
 			sh := parse_postfix(p)
 			if p.has_err { return nil }
@@ -579,7 +587,7 @@ parse_object_literal :: proc(p: ^Parser) -> ^Expr {
 				p_fail(p, .Syntax, "object shorthand must be an identifier or field path", p.cur)
 				return nil
 			}
-			append(&fields, Object_Field{key = key, value = sh})
+			if !p_append(p, &fields, Object_Field{key = key, value = sh}) { return nil }
 		}
 		if p_eat_kind(p, .Comma) {
 			if p.cur.kind == .RBrace { break }
@@ -606,8 +614,7 @@ parse_interp_expr :: proc(p: ^Parser) -> ^Expr {
 			tok := p_advance(p)
 			raw := string(p.src[tok.lo:tok.hi])
 			text := p_decode_text_span(p, raw, tok.quote, true, tok)
-			if p.has_err { return nil }
-			append(&parts, Interp_Part{text = text})
+			if p.has_err || !p_append(p, &parts, Interp_Part{text = text}) { return nil }
 			continue
 		}
 		if p.cur.kind == .FStr_Expr_Start {
@@ -619,7 +626,7 @@ parse_interp_expr :: proc(p: ^Parser) -> ^Expr {
 				return nil
 			}
 			p_advance(p)
-			append(&parts, Interp_Part{expr = e})
+			if !p_append(p, &parts, Interp_Part{expr = e}) { return nil }
 			continue
 		}
 		p_fail(p, .Syntax, "unexpected token in interpolated string", p.cur)
@@ -658,8 +665,7 @@ parse_match_expr :: proc(p: ^Parser) -> ^Expr {
 		}
 		if !p_expect_kind(p, .Arrow, "expected '->' in match arm") { return nil }
 		body := parse_expr(p)
-		if p.has_err { return nil }
-		append(&arms, Match_Arm{pattern = pat, guard = guard, has_guard = has_guard, body = body, offset = arm_offset})
+		if p.has_err || !p_append(p, &arms, Match_Arm{pattern = pat, guard = guard, has_guard = has_guard, body = body, offset = arm_offset}) { return nil }
 		if p_eat_kind(p, .Comma) { continue }
 		if p.cur.kind == .RBrace { break }
 		p_fail(p, .Syntax, "expected ',' or '}' between match arms", p.cur)

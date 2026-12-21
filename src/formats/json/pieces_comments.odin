@@ -36,11 +36,11 @@ RUN_AFTER :: u8(4)
 RUN_FOOT :: u8(5)
 
 // The parts of a run that `Cut_Run.on` can be in: between its comments, in a `//` comment or in a `/* */` comment.
-@(private)
+@(private = "file")
 RUN_GAP :: u8(0)
-@(private)
+@(private = "file")
 RUN_LINE :: u8(1)
-@(private)
+@(private = "file")
 RUN_BLOCK :: u8(2)
 
 // Handles the bytes after the root value ending at `p`, in a window that more bytes may follow. A run of comments is
@@ -108,7 +108,8 @@ piece_run :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 				return fault(w, hs, c, .Too_Wide)
 			}
 			when H != hook.No_Hooks {
-				if !piece_passes(w) {
+				// With `.Pass` and `nest_open == 0`, facts before the skipped member's colon or value belong to the hook (`pieces.odin`).
+				if !piece_passes(w) || s.nest == .Pass && s.nest_open == 0 {
 					role := tape.Role.Comment if r.line else .Comment_Inline
 					spelling := BLOCK_COMMENT if r.part == RUN_BLOCK else LINE_COMMENT
 					t := tape.Token{r.lo, u32(intrinsics.ptr_sub(q, c)), .Plain, role, spelling}
@@ -211,13 +212,8 @@ piece_run_end :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk
 	object := open > 0 && s.opened[open - 1].object
 	d := open << 1 | u64(object)
 	when H != hook.No_Hooks {
-		rest := tape.Role.Comment
-		switch state {
-		case RUN_VALUE: rest = .Comment_Foot if !object && open > 0 && q < end && q[0] == ']' else .Comment
-		case RUN_KEY:   rest = .Comment_Foot if q < end && q[0] == '}' else .Comment
-		case RUN_AFTER: rest = .Comment if crossed && q < end && q[0] != ']' | u8(object) << 5 else .Comment_Foot
-		case RUN_FOOT:  rest = .Comment_Foot
-		}
+		close := u8(']') if state == RUN_VALUE && !object && open > 0 else u8('}') if state == RUN_KEY else (u8(']') | u8(object) << 5) if state == RUN_AFTER else u8(0)
+		rest := comment_rest_role(state, close, crossed, q, end)
 		for t, i in s.comments {
 			t := t
 			if t.role != .Comment_Inline {
@@ -242,7 +238,7 @@ piece_run_end :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk
 
 // The offset of the first byte of the comments that run `s.run` holds back, which a hook that reads a comment's bytes
 // needs in the window that gives it the comment. `max(u64)` when the run holds none.
-@(private)
+@(private, cold)
 piece_run_facts :: proc "contextless" (s: ^Piece) -> u64 {
 	r := &s.run
 	if r.state == 0 { return max(u64) }
@@ -254,7 +250,7 @@ piece_run_facts :: proc "contextless" (s: ^Piece) -> u64 {
 // held as a run of comments is, and read on in the next window. Otherwise the place stays, and in a spec with comments
 // the next read continues from the run's last line end, which tells a comment past the run whether a line ended before
 // it.
-@(private)
+@(private, cold)
 piece_pass_white :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk) #no_bounds_check {
 	s := pw.s
 	p, end := w.base[s.last:], w.base[pw.end:]

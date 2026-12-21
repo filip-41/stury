@@ -1,6 +1,7 @@
 package rules
 
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 
 @(private = "file") MAX_LABEL :: 63
 @(private = "file") MAX_NAME  :: 253
@@ -52,7 +53,12 @@ mailbox_valid :: proc "contextless" (s: string, idn: bool) -> bool {
 	if len(domain) >= 2 && domain[0] == '[' && domain[len(domain) - 1] == ']' {
 		lit := domain[1:len(domain) - 1]
 		is_ipv6 := len(lit) > 5 && (lit[0] | 0x20) == 'i' && (lit[1] | 0x20) == 'p' && (lit[2] | 0x20) == 'v' && lit[3] == '6' && lit[4] == ':'
-		return ipv4_valid(lit) || is_ipv6 && ipv6_valid(lit[5:])
+		if _, ok4 := spell.parse_ip4(lit); ok4 { return true }
+		if is_ipv6 {
+			_, ok6 := spell.parse_ip6(lit[5:])
+			return ok6
+		}
+		return false
 	}
 	return domain_valid(domain, idn)
 }

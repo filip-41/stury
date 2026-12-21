@@ -111,12 +111,15 @@ v_data_stats :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Val
 		}
 		return query.histogram(h, x, bins)
 	case "_bivariate_impl":
-		op_s := query.text_of(args[0])
-		op: query.Bivariate_Op = .Corr
-		switch op_s {
+		if !query.is_text(args[0]) {
+			return query.NULL, raise_text(m, "_bivariate_impl: op must be a string")
+		}
+		op: query.Bivariate_Op
+		switch query.text_of(args[0]) {
 		case "corr":   op = .Corr
 		case "cov":    op = .Cov
 		case "linreg": op = .Linreg
+		case:          return query.NULL, raise_joined(m, "_bivariate_impl: unknown op ", query.text_of(args[0]))
 		}
 		return query.bivariate(h, args[1], args[2], op)
 	case "fractions":

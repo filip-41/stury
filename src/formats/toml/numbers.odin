@@ -1,6 +1,8 @@
 package toml
 
+import "base:runtime"
 import "stury:lib/base/spell"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // The numbers of a TOML text. The number kinds in a number token's `tape.NUMBER_KIND` bits: a decimal that is also a
@@ -39,16 +41,6 @@ TERM_BYTES := [256]u8 {
 @(private)
 terminator :: #force_inline proc "contextless" (b: u8) -> bool {
 	return TERM_BYTES[b] != 0
-}
-
-// The end of the run of bytes that is no terminator from `i`.
-@(private = "file")
-run_end :: #force_inline proc "contextless" (src: []u8, i: int) -> int #no_bounds_check {
-	k := i
-	for k < len(src) && !terminator(src[k]) {
-		k += 1
-	}
-	return k
 }
 
 @(private = "file")
@@ -95,14 +87,13 @@ digit_group :: proc "contextless" (src: []u8, i, end: int, base: u64, value: ^u6
 	return k, count, underscore
 }
 
-// Judges a number (or, when `ALLOW_DT` is true, a date-time) starting at `i` (sign, digit, `i`, or `n`). Scans digits
-// once before dispatching to `scan_datetime` only when `ALLOW_DT && !neg` and digits stop on `'-'` at 4 digits or `':'`
-// at 2 digits (including leading-zero dates/times such as `0001-01-01` or `07:32:00`). Holds
-// `end == len(src) || terminator(src[end])` for numbers. Common base-10 integers and floats (no `+`, no `_`, <= 18
-// integer digits) finish in one pass; prefixed bases, underscores, `+`, `inf`/`nan`, 19+ digit integers, and faults fall
-// back to `scan_number_slow`.
+// Judges a number or date-time starting at `i` (sign, digit, `i`, or `n`). Scans digits once before dispatching to
+// `scan_datetime` only when `!neg` and digits stop on `'-'` at 4 digits or `':'` at 2 digits (including leading-zero
+// dates/times such as `0001-01-01` or `07:32:00`). Holds `end == len(src) || terminator(src[end])` for numbers. Common
+// base-10 integers and floats (no `+`, no `_`, <= 18 integer digits) finish in one pass; prefixed bases, underscores,
+// `+`, `inf`/`nan`, 19+ digit integers, and faults fall back to `scan_number_slow`.
 @(private)
-scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool, $ALLOW_DT: bool) -> (end: int, kind: tape.Kind, spelling: u16, is_dt: bool, v: Verdict) #no_bounds_check {
+scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int, kind: tape.Kind, spelling: u16, is_dt: bool, v: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	k := i
 	neg := src[k] == '-'
@@ -126,11 +117,9 @@ scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool
 			form := Number_Spelling.Decimal if neg else .Plain
 			return k, .Number, tape.number_spelling(u16(form), 1, 0), false, 0
 		}
-		when ALLOW_DT {
-			if !neg && src[k] >= '0' && src[k] <= '9' && datetime_starts(src, i) {
-				de, dk, dv := scan_datetime(src, i, v11)
-				return de, .String, tape.date_bits(dk), true, dv
-			}
+		if !neg && src[k] >= '0' && src[k] <= '9' && ((i + 4 < n && src[i + 4] == '-' && src[i + 2] >= '0' && src[i + 2] <= '9' && src[i + 3] >= '0' && src[i + 3] <= '9') || (i + 2 < n && src[i + 2] == ':')) {
+			de, dk, dv := scan_datetime(src, i, v11)
+			return de, .String, tape.date_bits(dk), true, dv
 		}
 	} else {
 		k += 1
@@ -150,11 +139,9 @@ scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool
 		if k == n || terminator(src[k]) {
 			return k, .Number, tape.number_spelling(u16(Number_Spelling.Plain), u64(int_digits), 0), false, 0
 		}
-		when ALLOW_DT {
-			if !neg && ((int_digits == 4 && src[k] == '-') || (int_digits == 2 && src[k] == ':')) {
-				de, dk, dv := scan_datetime(src, i, v11)
-				return de, .String, tape.date_bits(dk), true, dv
-			}
+		if !neg && ((int_digits == 4 && src[k] == '-') || (int_digits == 2 && src[k] == ':')) {
+			de, dk, dv := scan_datetime(src, i, v11)
+			return de, .String, tape.date_bits(dk), true, dv
 		}
 	}
 	frac_digits := 0
@@ -198,8 +185,11 @@ scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool
 }
 
 @(private = "file", cold)
-scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (end: int, spelling: u16, v: Verdict) #no_bounds_check {
-	e := run_end(src, i)
+scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (end: int, spelling: u16, v: hook.Walk_Result) #no_bounds_check {
+	e := i
+	for e < len(src) && !terminator(src[e]) {
+		e += 1
+	}
 	k := i
 	plus, neg := false, false
 	if src[k] == '+' || src[k] == '-' {
@@ -207,7 +197,7 @@ scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (
 		k += 1
 	}
 	if k >= e {
-		return k, 0, bad(k, .Bad_Number, .None)
+		return k, 0, hook.bad(k, .Bad_Number, Detail.None)
 	}
 	if src[k] == 'i' || src[k] == 'n' {
 		switch string(src[k:e]) {
@@ -216,7 +206,7 @@ scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (
 		case "nan":
 			return e, u16(Number_Spelling.Nan), 0
 		}
-		return k, 0, bad(k, .Bad_Number, .None)
+		return k, 0, hook.bad(k, .Bad_Number, Detail.None)
 	}
 	value: u64
 	over: bool
@@ -225,24 +215,24 @@ scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (
 		form := Number_Spelling.Hex if base == 16 else .Octal if base == 8 else .Binary
 		next, count, _ := digit_group(src, k + 2, e, base, &value, &over)
 		if count == 0 {
-			return k + 2, 0, bad(k + 2, .Bad_Number, .None)
+			return k + 2, 0, hook.bad(k + 2, .Bad_Number, Detail.None)
 		}
 		if next != e {
-			return next, 0, bad(next, .Bad_Number, .Bad_Underscore if src[next] == '_' else .None)
+			return next, 0, hook.bad(next, .Bad_Number, Detail.Bad_Underscore if src[next] == '_' else Detail.None)
 		}
 		if over || value > u64(max(i64)) {
-			return e, 0, bad(i, .Bad_Number, .Out_Of_Range)
+			return e, 0, hook.bad(i, .Bad_Number, Detail.Out_Of_Range)
 		}
 		return e, u16(form), 0
 	}
-	if _, digit_next := digit(src[:e], k + 1); src[k] == '0' && (digit_next || k + 1 < e && src[k + 1] == '_') {
-		return k + 1, 0, bad(k + 1, .Bad_Number, .Leading_Zero)
+	if src[k] == '0' && k + 1 < e && ((src[k + 1] >= '0' && src[k + 1] <= '9') || src[k + 1] == '_') {
+		return k + 1, 0, hook.bad(k + 1, .Bad_Number, Detail.Leading_Zero)
 	}
 	underscore: bool
 	int_digits, frac_digits, count: int
 	k, int_digits, underscore = digit_group(src, k, e, 10, &value, &over)
 	if int_digits == 0 {
-		return k, 0, bad(k, .Bad_Number, .None)
+		return k, 0, hook.bad(k, .Bad_Number, Detail.None)
 	}
 	is_float, exp := false, false
 	scratch: u64
@@ -253,7 +243,7 @@ scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (
 		k, frac_digits, us = digit_group(src, k + 1, e, 10, &scratch, &scratch_over)
 		underscore ||= us
 		if frac_digits == 0 {
-			return k, 0, bad(k, .Bad_Number, .None)
+			return k, 0, hook.bad(k, .Bad_Number, Detail.None)
 		}
 	}
 	if k < e && (src[k] == 'e' || src[k] == 'E') {
@@ -266,16 +256,16 @@ scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (
 		k, count, us = digit_group(src, k, e, 10, &scratch, &scratch_over)
 		underscore ||= us
 		if count == 0 {
-			return k, 0, bad(k, .Bad_Number, .None)
+			return k, 0, hook.bad(k, .Bad_Number, Detail.None)
 		}
 	}
 	if k != e {
-		return k, 0, bad(k, .Bad_Number, .Bad_Underscore if src[k] == '_' else .None)
+		return k, 0, hook.bad(k, .Bad_Number, Detail.Bad_Underscore if src[k] == '_' else Detail.None)
 	}
 	if !is_float && (over || value > (u64(1) << 63 if neg else u64(max(i64)))) {
-		return e, 0, bad(i, .Bad_Number, .Out_Of_Range)
+		return e, 0, hook.bad(i, .Bad_Number, Detail.Out_Of_Range)
 	}
-	// An integer zero written with a sign is 0, which a plain JSON number is not when it is `-0`.
+	// Mark `-0` integer as `.Decimal` to bypass `toml.write`'s verbatim copy path (it evaluates to `{0, .Int}`).
 	form := Number_Spelling.Decimal if plus || underscore || neg && !is_float && value == 0 else .Plain
 	spelling = tape.number_spelling(u16(form), u64(int_digits), u64(frac_digits))
 	if exp {
@@ -311,20 +301,65 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 // frame's buffer reads as `Wide`, as a decimal of more than `spell`'s digit bound does.
 @(private = "file")
 decimal_value :: proc "contextless" (text: []u8) -> spell.Number {
+	context = runtime.default_context()
 	stack: [DECIMAL_ROOM]u8 = ---
-	k := 0
-	for b, i in text {
-		if b == '_' || b == '+' && i == 0 {
-			continue
-		}
-		if k == len(stack) {
-			return {kind = .Wide}
-		}
-		stack[k] = b
-		k += 1
+	out, _, status := spell.normalize_decimal_text(string(text), stack[:], {})
+	if status == .Ok {
+		num, _ := spell.number_strict(transmute([]u8)out, 0, u64(len(out)))
+		return num
 	}
-	num, _ := spell.number_strict(stack[:k], 0, u64(k))
-	return num
+	if num, underflow := decimal_underflow(text); underflow {
+		return num
+	}
+	return {kind = .Wide}
+}
+
+@(private = "file", cold)
+decimal_underflow :: proc "contextless" (text: []u8) -> (spell.Number, bool) #no_bounds_check {
+	if len(text) == 0 {
+		return {}, false
+	}
+	neg := text[0] == '-'
+	i := int(neg || text[0] == '+')
+	int_digits, first_int_nz, first_frac_nz := 0, -1, -1
+	for ; i < len(text) && text[i] != '.' && text[i] != 'e' && text[i] != 'E'; i += 1 {
+		if text[i] == '_' { continue }
+		if first_int_nz < 0 && text[i] != '0' { first_int_nz = int_digits }
+		int_digits += 1
+	}
+	if i < len(text) && text[i] == '.' {
+		i += 1
+		frac_digits := 0
+		for ; i < len(text) && text[i] != 'e' && text[i] != 'E'; i += 1 {
+			if text[i] == '_' { continue }
+			if first_frac_nz < 0 && text[i] != '0' { first_frac_nz = frac_digits }
+			frac_digits += 1
+		}
+	}
+	EXP_SAT :: i64(1) << 50
+	exp := i64(0)
+	if i < len(text) {
+		i += 1
+		exp_neg := i < len(text) && text[i] == '-'
+		if i < len(text) && (text[i] == '+' || text[i] == '-') { i += 1 }
+		for ; i < len(text); i += 1 {
+			if text[i] == '_' { continue }
+			if exp < EXP_SAT { exp = min(exp * 10 + i64(text[i] - '0'), EXP_SAT) }
+		}
+		if exp_neg { exp = -exp }
+	}
+	order: i64
+	if first_int_nz >= 0 {
+		order = i64(int_digits - first_int_nz) + exp
+	} else if first_frac_nz >= 0 {
+		order = exp - i64(first_frac_nz)
+	} else {
+		return {u64(neg) << 63, .Float}, true
+	}
+	if order <= spell.UNDERFLOW_ORDER {
+		return {u64(neg) << 63, .Float}, true
+	}
+	return {}, false
 }
 
 // The bytes of a decimal's digits and signs that `decimal_value` reads in its frame: the 4096 digits past which

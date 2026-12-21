@@ -163,7 +163,7 @@ collect_write_sheets :: proc(
 			write_sheet_destroy(&ws, allocator)
 			return aerr
 		}
-		if err := collect_object_headers(doc, ws.rows[:], sort_keys, &ws.headers, &scratch, allocator); err != nil {
+		if err := collect_object_headers(doc, ws.rows[:], sort_keys, &ws.headers, &ws.has_dup_headers, &scratch, allocator); err != nil {
 			write_sheet_destroy(&ws, allocator)
 			return err
 		}
@@ -272,7 +272,7 @@ collect_table_array :: proc(
 	}
 
 	if ws.kind == .Objects {
-		collect_object_headers(doc, ws.rows[:], sort_keys, &ws.headers, scratch, allocator) or_return
+		collect_object_headers(doc, ws.rows[:], sort_keys, &ws.headers, &ws.has_dup_headers, scratch, allocator) or_return
 	} else if ws.kind == .Arrays {
 		if len(ws.rows) > MAX_SHEET_ROWS {
 			return ops_write.Refused{arr_node, .No_Spelling}
@@ -304,6 +304,7 @@ collect_object_headers :: proc(
 	rows: []tape.Node_Index,
 	sort_keys: bool,
 	headers: ^[dynamic]string,
+	has_dup_headers: ^bool,
 	scratch: ^[dynamic]u8,
 	allocator: runtime.Allocator,
 ) -> Write_Error {
@@ -311,19 +312,28 @@ collect_object_headers :: proc(
 	seen, serr := make(map[string]int, 16, allocator)
 	if serr != nil { return serr }
 	defer delete(seen)
+	hdr_stamp := make([dynamic]int, 0, 16, allocator)
+	defer delete(hdr_stamp)
+	dup_seen: map[Dup_Col_Key]int
+	defer delete(dup_seen)
+	row_dup_occ: map[string]int
+	defer delete(row_dup_occ)
 
-	for row_at in rows {
-		c, p, cerr := tape.children(r, row_at, allocator)
+	for row_at, ri in rows {
+		stamp := ri + 1
+		if row_dup_occ != nil { clear(&row_dup_occ) }
+		c, p, cerr := tape.children(r, row_at, allocator, .Group)
 		if cerr != nil { return cerr }
 		if p != .Found { return ops_write.Refused{row_at, .Partial} }
 		defer tape.destroy_children(&c)
 		for {
-			key_n, val_n, cp := tape.next_child(r, &c)
+			key_n, val_n, cp := tape.next_child(r, &c, .Group)
 			if cp == .Missing { break }
 			if cp != .Found { return ops_write.Refused{row_at, .Partial} }
 			kstr := decode_key_text_temp(doc, r, c, key_n, row_at, scratch) or_return
-			validate_scalar_cell(doc, val_n, scratch) or_return
-			if _, exists := seen[kstr]; !exists {
+			// Lookup and clone `kstr` BEFORE `validate_scalar_cell` so decoding a string value
+			// never clobbers or reallocates `scratch` behind `kstr` (G078-F01).
+			if ci, exists := seen[kstr]; !exists {
 				if len(headers) >= MAX_SHEET_COLS {
 					return ops_write.Refused{row_at, .No_Spelling}
 				}
@@ -337,8 +347,39 @@ collect_object_headers :: proc(
 					delete(cloned, allocator)
 					return aerr
 				}
+				append(&hdr_stamp, stamp) or_return
 				seen[cloned] = idx
+			} else if hdr_stamp[ci] != stamp {
+				hdr_stamp[ci] = stamp
+			} else {
+				// Duplicate key within the same object row: keep a separate column (G078-F03).
+				if row_dup_occ == nil {
+					row_dup_occ = make(map[string]int, 4, allocator) or_return
+				}
+				if dup_seen == nil {
+					dup_seen = make(map[Dup_Col_Key]int, 4, allocator) or_return
+				}
+				stable_k := headers[ci]
+				occ := row_dup_occ[stable_k] + 1
+				row_dup_occ[stable_k] = occ
+				dk := Dup_Col_Key{name = stable_k, occ = occ}
+				if _, dex := dup_seen[dk]; !dex {
+					if len(headers) >= MAX_SHEET_COLS {
+						return ops_write.Refused{row_at, .No_Spelling}
+					}
+					cloned, clerr := strings.clone(stable_k, allocator)
+					if clerr != nil { return clerr }
+					idx := len(headers)
+					if _, aerr := append(headers, cloned); aerr != nil {
+						delete(cloned, allocator)
+						return aerr
+					}
+					append(&hdr_stamp, stamp) or_return
+					dup_seen[Dup_Col_Key{name = cloned, occ = occ}] = idx
+					has_dup_headers^ = true
+				}
 			}
+			validate_scalar_cell(doc, val_n, scratch) or_return
 		}
 	}
 	if sort_keys && len(headers) > 1 {

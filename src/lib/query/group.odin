@@ -1,16 +1,18 @@
 package query
 
 import "core:math"
+import base_sort "stury:lib/base/sort"
 
 // Keyed sorting, grouping, deduplication (`sort_by`, `runs_by`, `extreme_by`), and hash-bucketed string ordering.
 
 @(private = "file")
 keyed :: proc(h: ^Heap, v, keys: Value, move := false) -> (xs, ks: Value, status: Status) {
 	if type_of(v) != .Array {
+		s := fail(h, .Types, .Sort, v)
 		if move {
 			release(h, v)
 		}
-		return NULL, NULL, fail(h, .Types, .Sort, v)
+		return NULL, NULL, s
 	}
 	if move && v.kind == .Array {
 		xs = v
@@ -147,10 +149,18 @@ runs_by :: proc(h: ^Heap, v: Value, keys: Value, pick: Run_Pick, coll := JSON_OR
 					ties[k] = false
 				}
 			case .Array, .Object, .Overlay:
-				ties[k] = equal(h, a, b) or_return
+				if coll.temporal {
+					ties[k] = equal_mode(h, a, b, {.Temporal}) or_return
+				} else {
+					ties[k] = equal(h, a, b) or_return
+				}
 			case .Node:
 				if type_of(a) in (CONTAINERS | {.Number}) {
-					ties[k] = equal(h, a, b) or_return
+					if coll.temporal {
+						ties[k] = equal_mode(h, a, b, {.Temporal}) or_return
+					} else {
+						ties[k] = equal(h, a, b) or_return
+					}
 				}
 			}
 		}
@@ -237,52 +247,23 @@ String_Group :: struct {
 }
 
 @(private = "file")
-sort_group_perm :: proc(groups: []String_Group, perm: []int, descending := false) #no_bounds_check {
-	n := len(perm)
-	if n <= 32 {
-		for i in 1 ..< n {
-			k := perm[i]
-			ks := groups[k].key
-			j := i
-			for j > 0 && (groups[perm[j - 1]].key < ks if descending else groups[perm[j - 1]].key > ks) {
-				perm[j] = perm[j - 1]
-				j -= 1
-			}
-			perm[j] = k
-		}
-		return
+sort_group_perm :: proc(groups: []String_Group, perm: []int, descending := false) {
+	Perm_Ctx :: struct {
+		groups:     []String_Group,
+		descending: bool,
 	}
-	sift :: proc(groups: []String_Group, perm: []int, root, end: int, descending: bool) #no_bounds_check {
-		r := root
-		for child := 2 * r + 1; child < end; child = 2 * r + 1 {
-			if child + 1 < end {
-				a, b := groups[perm[child]].key, groups[perm[child + 1]].key
-				if descending ? a > b : a < b {
-					child += 1
-				}
-			}
-			a, b := groups[perm[r]].key, groups[perm[child]].key
-			if descending ? a <= b : a >= b {
-				return
-			}
-			perm[r], perm[child] = perm[child], perm[r]
-			r = child
-		}
-	}
-	for start := (n - 2) / 2; start >= 0; start -= 1 {
-		sift(groups, perm, start, n, descending)
-	}
-	for end := n - 1; end > 0; end -= 1 {
-		perm[0], perm[end] = perm[end], perm[0]
-		sift(groups, perm, 0, end, descending)
-	}
+	ctx := Perm_Ctx{groups = groups, descending = descending}
+	base_sort.by_with_data(perm, proc(a, b: int, data: rawptr) -> bool {
+		c := (^Perm_Ctx)(data)
+		ka, kb := c.groups[a].key, c.groups[b].key
+		return ka > kb if c.descending else ka < kb
+	}, &ctx)
 }
 
 // Buckets plain-string `keys` into distinct groups in first-appearance order. When `chain` is true, links each group's
-// indices through `next_idx`. Returns `ok = false, status = .Ok` if any key is not a plain string or distinct groups
-// reach `max_groups` (when `max_groups > 0`).
+// indices through `next_idx`. Returns `ok = false, status = .Ok` if any key is not a plain string.
 @(private = "file", require_results)
-bucket_strings :: proc(h: ^Heap, keys: []Value, max_groups: int, chain: bool) -> (groups: [dynamic]String_Group, next_idx: []i32, ok: bool, status: Status) #no_bounds_check {
+bucket_strings :: proc(h: ^Heap, keys: []Value, chain: bool) -> (groups: [dynamic]String_Group, next_idx: []i32, ok: bool, status: Status) #no_bounds_check {
 	n, alloc := len(keys), heap_allocator(h)
 	table := make([]u32, 128, alloc)
 	if table == nil {
@@ -342,10 +323,10 @@ bucket_strings :: proc(h: ^Heap, keys: []Value, max_groups: int, chain: bool) ->
 			}
 			continue
 		}
-		if max_groups > 0 && len(gs) >= max_groups {
-			return nil, nil, false, .Ok
-		}
-		if (len(gs) + 1) * 2 > len(table) {
+		if len(gs) >= len(table) / 2 {
+			if len(table) > max(int) / 2 {
+				return nil, nil, false, fail_memory(h)
+			}
 			new_tbl := make([]u32, len(table) * 2, alloc)
 			if new_tbl == nil {
 				return nil, nil, false, fail_memory(h)
@@ -366,7 +347,7 @@ bucket_strings :: proc(h: ^Heap, keys: []Value, max_groups: int, chain: bool) ->
 	return gs, nxt, true, .Ok
 }
 
-// Fast O(n + G log G) path for `runs_by` when all keys are flat plain strings with low/medium cardinality.
+// Fast O(n + G log G) path for `runs_by` when all keys are flat plain strings.
 @(private = "file", require_results)
 runs_by_strings :: proc(h: ^Heap, xs: Value, ks: ^Value, pick: Run_Pick) -> (res: Value, ok: bool, status: Status) #no_bounds_check {
 	kitems := items_of(ks^)
@@ -378,7 +359,7 @@ runs_by_strings :: proc(h: ^Heap, xs: Value, ks: ^Value, pick: Run_Pick) -> (res
 		return NULL, false, .Ok
 	}
 	alloc := heap_allocator(h)
-	groups, next_idx, bok := bucket_strings(h, kitems, max(n / 2, GROUP_MIN), pick == .Group) or_return
+	groups, next_idx, bok := bucket_strings(h, kitems, pick == .Group) or_return
 	if !bok {
 		return NULL, false, .Ok
 	}
@@ -439,10 +420,9 @@ runs_by_strings :: proc(h: ^Heap, xs: Value, ks: ^Value, pick: Run_Pick) -> (res
 @(private, require_results)
 group_order :: proc(h: ^Heap, by: []Value, out: []int, descending: bool, ties: []bool) -> Status #no_bounds_check {
 	alloc := heap_allocator(h)
-	groups, next_idx, ok := bucket_strings(h, by, 0, true) or_return
+	groups, next_idx, _ := bucket_strings(h, by, true) or_return
 	defer delete(groups)
 	defer delete(next_idx, alloc)
-	assert(ok)
 	ng := len(groups)
 	perm := make([]int, ng, alloc)
 	if perm == nil {

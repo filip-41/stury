@@ -383,14 +383,7 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 @(private, require_results)
 store_union_scalar :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, rec: ^Record, dest: uintptr, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number, $IS_STRING: bool) -> bool #no_bounds_check {
 	m := &h.plan.meta[rec.meta]
-	want :: Class.String when IS_STRING else Class.Number
-	arm: ^Arm
-	for &a in h.plan.arms[m.arms:][:m.count] {
-		if want in a.classes {
-			arm = &a
-			break
-		}
-	}
+	arm := pick_arm_class(.String when IS_STRING else .Number, h.plan.arms[m.arms:][:m.count])
 	if arm == nil {
 		return false
 	}
@@ -399,13 +392,7 @@ store_union_scalar :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.T
 		if elem.kind != .String {
 			return false
 		}
-		if t.spelling & tape.SPELLING_DECODE == 0 {
-			if h.borrow {
-				(^runtime.Raw_String)(dest)^ = {h.base[t.lo:], int(t.n)}
-			} else if !copy_span(h, dest, t.lo, int(t.n)) {
-				return false
-			}
-		} else if _, ok := store_text(h, t, dest, false); !ok {
+		if _, ok := store_text(h, t, dest, false); !ok {
 			return false
 		}
 	} else {
@@ -424,6 +411,16 @@ store_union_scalar :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.T
 		write_size(dest + uintptr(m.tag), u64(arm.tag), int(m.tag_size))
 	}
 	return true
+}
+
+@(private = "file")
+pick_arm_class :: #force_inline proc "contextless" (class: Class, arms: []Arm) -> ^Arm {
+	for &arm in arms {
+		if class in arm.classes {
+			return &arm
+		}
+	}
+	return nil
 }
 
 // The arm of a union that takes a value of token `t`'s class, nil for none. A delimited text's cell is a string, and a
@@ -447,10 +444,5 @@ pick_arm :: proc "contextless" (t: tape.Token, arms: []Arm) -> ^Arm {
 	case:
 		return nil
 	}
-	for &arm in arms {
-		if class in arm.classes {
-			return &arm
-		}
-	}
-	return nil
+	return pick_arm_class(class, arms)
 }

@@ -98,20 +98,8 @@ UNQUOTED_BUILD_STOP: [256]bool = {
 }
 
 @(private = "file")
-V16 :: #simd[16]u8
-
-@(private = "file")
-single_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
-	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, V16(0x80))
-		ctrl := simd.lanes_lt(v, V16(0x20))
-		del := simd.lanes_eq(v, V16(0x7F))
-		sq := simd.lanes_eq(v, V16('\''))
-		return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(sq, del)))
-	} else {
-		_ = v
-		return false
-	}
+single_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
+	return kernel.any_lane16(simd.bit_or(kernel.control_or_high(v, true), simd.lanes_eq(v, config.V16('\''))))
 }
 
 @(private = "file")
@@ -120,19 +108,9 @@ single_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
 }
 
 @(private = "file")
-unquoted_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
-	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, V16(0x80))
-		ctrl := simd.lanes_lt(v, V16(0x20))
-		del := simd.lanes_eq(v, V16(0x7F))
-		hash := simd.lanes_eq(v, V16('#'))
-		semi := simd.lanes_eq(v, V16(';'))
-		m := simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(hash, semi))
-		return kernel.any_lane16(simd.bit_or(m, del))
-	} else {
-		_ = v
-		return false
-	}
+unquoted_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
+	sep := simd.bit_or(simd.lanes_eq(v, config.V16('#')), simd.lanes_eq(v, config.V16(';')))
+	return kernel.any_lane16(simd.bit_or(kernel.control_or_high(v, true), sep))
 }
 
 @(private = "file")
@@ -141,23 +119,10 @@ unquoted_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
 }
 
 @(private = "file")
-unquoted_build_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
-	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, V16(0x80))
-		ctrl := simd.lanes_lt(v, V16(0x20))
-		del := simd.lanes_eq(v, V16(0x7F))
-		hash := simd.lanes_eq(v, V16('#'))
-		semi := simd.lanes_eq(v, V16(';'))
-		dq := simd.lanes_eq(v, V16('"'))
-		sq := simd.lanes_eq(v, V16('\''))
-		bs := simd.lanes_eq(v, V16('\\'))
-		m1 := simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(hash, semi))
-		m2 := simd.bit_or(simd.bit_or(dq, sq), simd.bit_or(bs, del))
-		return kernel.any_lane16(simd.bit_or(m1, m2))
-	} else {
-		_ = v
-		return false
-	}
+unquoted_build_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
+	m1 := simd.bit_or(simd.lanes_eq(v, config.V16('#')), simd.lanes_eq(v, config.V16(';')))
+	m2 := simd.bit_or(simd.lanes_eq(v, config.V16('"')), simd.bit_or(simd.lanes_eq(v, config.V16('\'')), simd.lanes_eq(v, config.V16('\\'))))
+	return kernel.any_lane16(simd.bit_or(kernel.control_or_high(v, true), simd.bit_or(m1, m2)))
 }
 
 @(private = "file")
@@ -174,7 +139,7 @@ unquoted_build_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
 
 @(private)
 Comment :: struct {
-	lo: u64,
+	lo: u32,
 	n:  u32,
 }
 
@@ -196,9 +161,9 @@ Entry :: struct {
 @(private)
 Section :: struct {
 	key:      tape.Token,
-	open_lo:  u64,
-	close_hi: u64,
-	bloom:    u64, // 2-bit-per-key bloom filter to avoid 3rd-pass `builder_finish_dups` on unique sections
+	open_lo:  u32,
+	close_hi: u32,
+	bloom:    u64, // 64-bit bloom filter (2 hash bits per key) to avoid 3rd-pass `builder_finish_dups` on unique sections
 	first:    u32,
 	last:     u32,
 	count:    u32,
@@ -221,28 +186,33 @@ Sec_Key_Slot :: struct {
 // Compact flat representation of a parsed INI document.
 @(private)
 Ini_Tree :: struct {
-	src:           []u8,
-	allocator:     runtime.Allocator,
-	entries:       [dynamic]Entry,
-	sections:      [dynamic]Section,
-	comments:      [dynamic]Comment,
-	notes:         [dynamic]Notes,
-	root_first:    u32,
-	root_last:     u32,
-	root_count:    u32,
-	root_notes:    u32, // 0 = none, else `notes[root_notes - 1]`
-	root_foot_lo:  u32,
-	root_foot_n:   u32,
-	maybe_dups:    bool,
-	wide_sec:      bool, // true if any section reached `tape.MAX_CHILDREN` entries
+	src:             []u8,
+	allocator:       runtime.Allocator,
+	budget:          hook.Memory_Budget,
+	seed:            u64,
+	entries:         [dynamic]Entry,
+	sections:        [dynamic]Section,
+	comments:        [dynamic]Comment,
+	notes:           [dynamic]Notes,
+	root_first:      u32,
+	root_last:       u32,
+	root_count:      u32,
+	root_notes:      u32, // 0 = none, else `notes[root_notes - 1]`
+	root_foot_lo:    u32,
+	root_foot_n:     u32,
+	maybe_dups:      bool,
+	wide_sec:        bool, // true if any section reached `tape.MAX_CHILDREN` entries
+	validate_inline: bool,
+	val_global_n:    u32,
+	val_global_keys: [HASH_THRESHOLD][2]u32, // {lo, n} inline spans for zero-alloc VALIDATE
 	// Adaptive packed root name index: `(u64(hash) << 32) | (u64(idx + 1) << 1) | u64(kind)`.
 	// Fits inline in `root_small` up to `HASH_THRESHOLD` entries (0 heap allocs), then spills to `root_slots`.
-	root_n:        u32,
-	root_slots:    []u64,
-	root_small:    [HASH_THRESHOLD]u64,
+	root_n:          u32,
+	root_slots:      []u64,
+	root_small:      [HASH_THRESHOLD]u64,
 	// Flat open-addressed table for per-section `.Refuse` duplicate checking (allocated only under `.Refuse`).
-	sec_key_slots: []Sec_Key_Slot,
-	sec_key_count: int,
+	sec_key_slots:   []Sec_Key_Slot,
+	sec_key_count:   int,
 }
 
 @(private)
@@ -273,6 +243,8 @@ tree_init :: proc(t: ^Ini_Tree, src: []u8, allocator: runtime.Allocator, pre_siz
 			}
 			if slots, err := make([]u64, slot_cap, allocator); err == nil && len(slots) == slot_cap {
 				t.root_slots = slots
+			} else {
+				delete(slots, allocator)
 			}
 		}
 	}
@@ -334,9 +306,45 @@ pack_root_slot :: #force_inline proc "contextless" (hash: u32, idx: u32, kind: R
 root_slot_key :: #force_inline proc "contextless" (t: ^Ini_Tree, packed: u64) -> tape.Token #no_bounds_check {
 	idx := u32((packed & 0xFFFF_FFFF) >> 1) - 1
 	if Root_Kind(packed & 1) == .Global {
+		if t.validate_inline && idx < t.val_global_n {
+			sp := t.val_global_keys[idx]
+			return {lo = u64(sp[0]), n = sp[1], kind = .String, role = .Key}
+		}
 		return t.entries[idx].key
 	}
 	return t.sections[idx].key
+}
+
+@(private = "file")
+spill_val_globals :: proc(t: ^Ini_Tree) -> bool #no_bounds_check {
+	for i in 0 ..< t.val_global_n {
+		sp := t.val_global_keys[i]
+		kt := tape.Token{lo = u64(sp[0]), n = sp[1], kind = .String, role = .Key}
+		if tape.try_append(&t.entries, Entry{key = kt, next = NIL}) != nil {
+			return false
+		}
+	}
+	t.validate_inline = false
+	return true
+}
+
+@(private = "file")
+bump_nodes :: #force_inline proc "contextless" (nodes_used: ^u64, max_nodes: u64, check_nodes: bool) -> bool {
+	if !check_nodes {
+		return true
+	}
+	nodes_used^ += 2
+	return nodes_used^ <= max_nodes
+}
+
+@(private = "file")
+append_entry_list :: #force_inline proc "contextless" (t: ^Ini_Tree, first, last: ^u32, idx: u32) #no_bounds_check {
+	if first^ == NIL {
+		first^ = idx
+	} else {
+		t.entries[last^].next = idx
+	}
+	last^ = idx
 }
 
 @(private)
@@ -475,7 +483,7 @@ sec_key_grow :: proc(t: ^Ini_Tree, min_slots: int) -> bool #no_bounds_check {
 		for &sec, sec_i in t.sections {
 			for e := sec.first; e != NIL; e = t.entries[e].next {
 				kt := t.entries[e].key
-				h := tape.text_hash(t.src[kt.lo:][:kt.n])
+				h := tape.text_hash(t.src[kt.lo:][:kt.n], t.seed)
 				s := sec_key_mix(u32(sec_i), h) & mask
 				for slots[s].entry != 0 {
 					s = (s + 1) & mask
@@ -521,7 +529,7 @@ sec_key_check_and_insert :: proc(t: ^Ini_Tree, sec_idx: u32, name: []u8, entry_i
 			return false, true
 		}
 	}
-	h := tape.text_hash(name)
+	h := tape.text_hash(name, t.seed)
 	mask := u32(len(t.sec_key_slots) - 1)
 	s := sec_key_mix(sec_idx, h) & mask
 	for {
@@ -550,37 +558,29 @@ sec_key_check_and_insert :: proc(t: ^Ini_Tree, sec_idx: u32, name: []u8, entry_i
 }
 
 @(private = "file")
-step_utf8 :: #force_inline proc "contextless" (base, end_ptr: [^]u8, p: int) -> (next_p: int, v: Verdict) #no_bounds_check {
-	q, st := kernel.utf8_step(base[p:], end_ptr)
-	switch st {
-	case .Ok:
-		return intrinsics.ptr_sub(q, base), 0
-	case .Truncated:
-		return p, bad(p, .Truncated, .Cut_Utf8)
-	case .Ill:
-		return p, bad(p, .Bad_Char, .Invalid_Utf8)
-	}
-	return p, 0
-}
-
-@(private = "file")
-scan_line_tail :: #force_inline proc "contextless" (src: []u8, from: int, after_reason: Detail, $VALIDATE: bool) -> (line_end: int, inline_c: Comment, v: Verdict) #no_bounds_check {
+scan_line_tail :: #force_inline proc "contextless" (src: []u8, from: int, after_reason: Detail, $VALIDATE: bool) -> (line_end: int, inline_c: Comment, v: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	after := config.skip_hws(src, from, n)
 	if after < n && src[after] != '\n' && src[after] != '\r' {
 		if src[after] == '#' || src[after] == ';' {
 			cend, bad_at, trunc, _, cok := config.scan_comment_line(src, after, false)
 			if !cok {
-				return bad_at, {}, bad(bad_at, .Truncated if trunc else .Bad_Char, .Cut_Utf8 if trunc else .Invalid_Utf8)
+				return bad_at, {}, hook.bad(bad_at, .Truncated if trunc else .Bad_Char, Detail.Cut_Utf8 if trunc else Detail.Invalid_Utf8)
 			}
 			when !VALIDATE {
-				inline_c = Comment{lo = u64(after), n = u32(cend - after)}
+				inline_c = Comment{lo = u32(after), n = u32(cend - after)}
 			}
 			return cend, inline_c, 0
 		}
-		return after, {}, bad(after, .Bad_Char, after_reason)
+		c := src[after]
+		return after, {}, hook.bad(after, .Bad_Char, Detail.Control_Char if (c < 0x20 || c == 0x7F) else after_reason)
 	}
 	return after, {}, 0
+}
+
+@(private = "file")
+ini_text_hash :: #force_no_inline proc "contextless" (b: []u8, seed: u64) -> u32 {
+	return tape.text_hash(b, seed)
 }
 
 // Parses `src` into `t`, validating UTF-8, escapes, section headers, separators, global/section collisions,
@@ -588,7 +588,7 @@ scan_line_tail :: #force_inline proc "contextless" (src: []u8, from: int, after_
 // Under `$VALIDATE == true`, skips comment/note recording and scalar inference, and avoids allocating
 // section/entry storage whenever `opts.dups != .Refuse && opts.budget.nodes == 0`.
 @(private)
-parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Verdict #no_bounds_check {
+parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> hook.Walk_Result #no_bounds_check {
 	when size_of(int) > size_of(u32) {
 		if len(src) > int(max(u32)) {
 			return hook.walk_result(u64(max(u32)), hook.WALK_NO_MEMORY)
@@ -596,6 +596,8 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 	}
 	n := len(src)
 	pos := spell.bom_length(src)
+	t.seed = opts.seed
+	t.validate_inline = VALIDATE
 	refuse_dups := opts.dups == .Refuse
 	check_bloom := !VALIDATE && (opts.dups == .Last || opts.dups == .First)
 	max_depth := tape.read_depth(opts)
@@ -652,13 +654,13 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 		if c == '#' || c == ';' {
 			line_end, bad_at, trunc, _, ok := config.scan_comment_line(src, p, false)
 			if !ok {
-				return bad(bad_at, .Truncated if trunc else .Bad_Char, .Cut_Utf8 if trunc else .Invalid_Utf8)
+				return hook.bad(bad_at, .Truncated if trunc else .Bad_Char, Detail.Cut_Utf8 if trunc else Detail.Invalid_Utf8)
 			}
 			when !VALIDATE {
 				if pending_n == 0 {
 					pending_lo = u32(len(t.comments))
 				}
-				if tape.try_append(&t.comments, Comment{lo = u64(p), n = u32(line_end - p)}) != nil {
+				if tape.try_append(&t.comments, Comment{lo = u32(p), n = u32(line_end - p)}) != nil {
 					return hook.walk_result(u64(p), hook.WALK_NO_MEMORY)
 				}
 				pending_n += 1
@@ -678,7 +680,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					p += 1
 				}
 				if p >= n {
-					return bad(n, .Truncated, .Open_Section)
+					return hook.bad(n, .Truncated, Detail.Open_Section)
 				}
 				ch := src[p]
 				if ch == ']' {
@@ -686,30 +688,26 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					break
 				}
 				if ch == '\n' || ch == '\r' {
-					return bad(p, .Bad_Char, .Open_Section)
+					return hook.bad(p, .Bad_Char, Detail.Open_Section)
 				}
 				if ch < 0x20 || ch == 0x7F {
-					if ch == '\t' {
-						p += 1
-						continue
-					}
-					return bad(p, .Bad_Char, .Control_Char)
+					return hook.bad(p, .Bad_Char, Detail.Control_Char)
 				}
 				// ch >= 0x80
 				is_ascii = false
-				next_p, uv := step_utf8(base, end_ptr, p)
+				next_p, uv := config.step_utf8_verdict(base, end_ptr, p, 0, false, nil, Detail.Cut_Utf8, Detail.Invalid_Utf8, false)
 				if uv != 0 {
 					return uv
 				}
 				p = next_p
 			}
 			if close_pos < 0 {
-				return bad(n, .Truncated, .Open_Section)
+				return hook.bad(n, .Truncated, Detail.Open_Section)
 			}
 			trimmed_lo := config.skip_hws(src, name_lo, close_pos)
 			trimmed_hi := config.trim_right_hws(src, trimmed_lo, close_pos)
 			if trimmed_hi <= trimmed_lo {
-				return bad(close_pos, .Bad_Char, .Empty_Section)
+				return hook.bad(close_pos, .Bad_Char, Detail.Empty_Section)
 			}
 			// Check trailing text after `]`
 			line_end, inline_c, tv := scan_line_tail(src, close_pos + 1, .After_Section, VALIDATE)
@@ -724,10 +722,10 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 			sec_name := src[trimmed_lo:trimmed_hi]
 			sec_hash := u32(0)
 			if track_sections || t.root_n > 0 {
-				sec_hash = tape.text_hash(sec_name)
+				sec_hash = ini_text_hash(sec_name, t.seed)
 				if ex_idx, ex_kind, found := root_lookup(t, sec_name, sec_hash); found {
 					if ex_kind == .Global {
-						return bad(sec_open, .Duplicate_Key, .Duplicate_Key)
+						return hook.bad(sec_open, .Duplicate_Key, Detail.Duplicate_Key)
 					}
 					// Reopened section still consumes a container step.
 					steps_left -= 1
@@ -737,7 +735,16 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					cur_sec = ex_idx
 					when !VALIDATE {
 						if inline_c.n > 0 {
-							if !attach_inline(t, &t.sections[cur_sec].notes, inline_c) {
+							sn := t.sections[cur_sec].notes
+							if sn != 0 && t.notes[sn - 1].inline.n != 0 {
+								if pending_n == 0 {
+									pending_lo = u32(len(t.comments))
+								}
+								if tape.try_append(&t.comments, inline_c) != nil {
+									return hook.walk_result(u64(sec_open), hook.WALK_NO_MEMORY)
+								}
+								pending_n += 1
+							} else if !attach_inline(t, &t.sections[cur_sec].notes, inline_c) {
 								return hook.walk_result(u64(sec_open), hook.WALK_NO_MEMORY)
 							}
 						}
@@ -755,11 +762,8 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 			if steps_left == 0 {
 				return hook.walk_result(u64(sec_open), hook.WALK_STEPS)
 			}
-			if check_nodes {
-				nodes_used += 2
-				if nodes_used > max_nodes {
-					return hook.walk_result(u64(sec_open), hook.WALK_NODES)
-				}
+			if !bump_nodes(&nodes_used, max_nodes, check_nodes) {
+				return hook.walk_result(u64(sec_open), hook.WALK_NODES)
 			}
 
 			if track_sections {
@@ -773,8 +777,8 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 				}
 				sec := Section{
 					key      = key_tok,
-					open_lo  = u64(sec_open),
-					close_hi = u64(close_pos + 1),
+					open_lo  = u32(sec_open),
+					close_hi = u32(close_pos + 1),
 					first    = NIL,
 					last     = NIL,
 				}
@@ -807,7 +811,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 
 		// Control character (or DEL) at start of line
 		if c < 0x20 || c == 0x7F {
-			return bad(p, .Bad_Char, .Control_Char)
+			return hook.bad(p, .Bad_Char, Detail.Control_Char)
 		}
 
 		// Key-value line: scan bare key up to first `=` or `:`
@@ -819,7 +823,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 				p += 1
 			}
 			if p >= n {
-				return bad(n, .Truncated, .Expected_Separator)
+				return hook.bad(n, .Truncated, Detail.Expected_Separator)
 			}
 			ch := src[p]
 			if ch == '=' || ch == ':' {
@@ -827,29 +831,25 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 				break
 			}
 			if ch == '\n' || ch == '\r' {
-				return bad(p, .Bad_Char, .Expected_Separator)
+				return hook.bad(p, .Bad_Char, Detail.Expected_Separator)
 			}
 			if ch < 0x20 || ch == 0x7F {
-				if ch == '\t' {
-					p += 1
-					continue
-				}
-				return bad(p, .Bad_Char, .Control_Char)
+				return hook.bad(p, .Bad_Char, Detail.Control_Char)
 			}
 			// ch >= 0x80
 			key_ascii = false
-			next_p, uv := step_utf8(base, end_ptr, p)
+			next_p, uv := config.step_utf8_verdict(base, end_ptr, p, 0, false, nil, Detail.Cut_Utf8, Detail.Invalid_Utf8, false)
 			if uv != 0 {
 				return uv
 			}
 			p = next_p
 		}
 		if sep_pos < 0 {
-			return bad(n, .Truncated, .Expected_Separator)
+			return hook.bad(n, .Truncated, Detail.Expected_Separator)
 		}
 		key_hi := config.trim_right_hws(src, key_lo, sep_pos)
 		if key_hi <= key_lo {
-			return bad(sep_pos, .Bad_Char, .Empty_Key)
+			return hook.bad(sep_pos, .Bad_Char, Detail.Empty_Key)
 		}
 
 		// Scan value after separator
@@ -861,20 +861,20 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 
 		if val_lo < n && (src[val_lo] == '"' || src[val_lo] == '\'') {
 			if src[val_lo] == '"' {
-				tok, ic, next_pos, v := scan_double_quoted(src, val_lo, VALIDATE)
+				tok, ic, next_pos, v := scan_quoted(src, val_lo, true, VALIDATE)
 				if v != 0 {
 					return v
 				}
 				val_tok, inline_c, val_end_pos = tok, ic, next_pos
 			} else {
-				tok, ic, next_pos, v := scan_single_quoted(src, val_lo, VALIDATE)
+				tok, ic, next_pos, v := scan_quoted(src, val_lo, false, VALIDATE)
 				if v != 0 {
 					return v
 				}
 				val_tok, inline_c, val_end_pos = tok, ic, next_pos
 			}
 		} else {
-			// Inlined common single-line unquoted ASCII fast path: tight 16-byte scalar prefix avoids SIMD setup
+			// Inlined common single-line unquoted ASCII fast path: tight 32-byte scalar prefix avoids SIMD setup
 			// on short values, falling back to SIMD `clean_prefix` only on long runs and `scan_unquoted_value_slow`
 			// only on comments, quotes, continuations, controls, or non-ASCII bytes.
 			p_val := val_lo
@@ -884,7 +884,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					p_val += 1
 				}
 				if p_val == stop_lim && p_val < n {
-					p_val += kernel.clean_prefix(src[p_val:n], &UNQUOTED_STOP, unquoted_hits16, unquoted_hits8)
+					p_val += config.clean_prefix_simd(src[p_val:n], &UNQUOTED_STOP, unquoted_hits16, unquoted_hits8)
 				}
 				if p_val >= n || ((src[p_val] == '\n' || src[p_val] == '\r') && (p_val == val_lo || src[p_val - 1] != '\\')) {
 					val_end_pos = config.step_eol(src, p_val)
@@ -900,7 +900,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					p_val += 1
 				}
 				if p_val == stop_lim && p_val < n {
-					p_val += kernel.clean_prefix(src[p_val:n], &UNQUOTED_BUILD_STOP, unquoted_build_hits16, unquoted_build_hits8)
+					p_val += config.clean_prefix_simd(src[p_val:n], &UNQUOTED_BUILD_STOP, unquoted_build_hits16, unquoted_build_hits8)
 				}
 				if p_val >= n || src[p_val] == '\n' || src[p_val] == '\r' {
 					val_hi := config.trim_right_hws(src, val_lo, p_val)
@@ -931,35 +931,44 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 			if cur_sec == NIL {
 				// Global key: record so later `[section]` collisions (and `.Refuse` global dups) are caught.
 				key_bytes := src[key_lo:key_hi]
-				kh := tape.text_hash(key_bytes)
+				kh := ini_text_hash(key_bytes, t.seed)
 				if _, ex_kind, found := root_lookup(t, key_bytes, kh); found {
 					if ex_kind == .Section || refuse_dups {
-						return bad(key_lo, .Duplicate_Key, .Duplicate_Key)
+						return hook.bad(key_lo, .Duplicate_Key, Detail.Duplicate_Key)
 					}
-					if check_nodes {
-						nodes_used += 2
-						if nodes_used > max_nodes {
-							return hook.walk_result(u64(key_lo), hook.WALK_NODES)
-						}
+					if !bump_nodes(&nodes_used, max_nodes, check_nodes) {
+						return hook.walk_result(u64(key_lo), hook.WALK_NODES)
 					}
 				} else {
-					if check_nodes {
-						nodes_used += 2
-						if nodes_used > max_nodes {
-							return hook.walk_result(u64(key_lo), hook.WALK_NODES)
+					if !bump_nodes(&nodes_used, max_nodes, check_nodes) {
+						return hook.walk_result(u64(key_lo), hook.WALK_NODES)
+					}
+					if t.validate_inline && t.val_global_n < HASH_THRESHOLD {
+						entry_idx := t.val_global_n
+						t.val_global_keys[entry_idx] = {u32(key_lo), u32(key_hi - key_lo)}
+						t.val_global_n = entry_idx + 1
+						if !root_insert(t, kh, entry_idx, .Global) {
+							return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 						}
-					}
-					entry_idx := u32(len(t.entries))
-					key_tok := tape.Token{lo = u64(key_lo), n = u32(key_hi - key_lo), kind = .String, role = .Key}
-					if tape.try_append(&t.entries, Entry{key = key_tok, next = NIL}) != nil {
-						return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
-					}
-					if !root_insert(t, kh, entry_idx, .Global) {
-						return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
+					} else {
+						if t.validate_inline && !spill_val_globals(t) {
+							return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
+						}
+						entry_idx := u32(len(t.entries))
+						key_tok := tape.Token{lo = u64(key_lo), n = u32(key_hi - key_lo), kind = .String, role = .Key}
+						if tape.try_append(&t.entries, Entry{key = key_tok, next = NIL}) != nil {
+							return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
+						}
+						if !root_insert(t, kh, entry_idx, .Global) {
+							return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
+						}
 					}
 					t.root_count += 1
 				}
 			} else if refuse_dups {
+				if t.validate_inline && !spill_val_globals(t) {
+					return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
+				}
 				key_bytes := src[key_lo:key_hi]
 				entry_idx := u32(len(t.entries))
 				dup, oom := sec_key_check_and_insert(t, cur_sec, key_bytes, entry_idx)
@@ -967,31 +976,20 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 				}
 				if dup {
-					return bad(key_lo, .Duplicate_Key, .Duplicate_Key)
+					return hook.bad(key_lo, .Duplicate_Key, Detail.Duplicate_Key)
 				}
-				if check_nodes {
-					nodes_used += 2
-					if nodes_used > max_nodes {
-						return hook.walk_result(u64(key_lo), hook.WALK_NODES)
-					}
+				if !bump_nodes(&nodes_used, max_nodes, check_nodes) {
+					return hook.walk_result(u64(key_lo), hook.WALK_NODES)
 				}
 				key_tok := tape.Token{lo = u64(key_lo), n = u32(key_hi - key_lo), kind = .String, role = .Key}
 				if tape.try_append(&t.entries, Entry{key = key_tok, next = NIL}) != nil {
 					return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 				}
 				sec := &t.sections[cur_sec]
-				if sec.first == NIL {
-					sec.first = entry_idx
-				} else {
-					t.entries[sec.last].next = entry_idx
-				}
-				sec.last = entry_idx
+				append_entry_list(t, &sec.first, &sec.last, entry_idx)
 				sec.count += 1
-			} else if check_nodes {
-				nodes_used += 2
-				if nodes_used > max_nodes {
-					return hook.walk_result(u64(key_lo), hook.WALK_NODES)
-				}
+			} else if !bump_nodes(&nodes_used, max_nodes, check_nodes) {
+				return hook.walk_result(u64(key_lo), hook.WALK_NODES)
 			}
 			has_any_item = true
 			continue
@@ -1007,26 +1005,20 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 			entry_idx := u32(len(t.entries))
 			if cur_sec == NIL {
 				// Global key
-				kh := tape.text_hash(key_bytes)
+				kh := ini_text_hash(key_bytes, t.seed)
 				if _, ex_kind, found := root_lookup(t, key_bytes, kh); found {
 					if ex_kind == .Section || refuse_dups {
-						return bad(key_lo, .Duplicate_Key, .Duplicate_Key)
+						return hook.bad(key_lo, .Duplicate_Key, Detail.Duplicate_Key)
 					}
 					if check_bloom {
 						t.maybe_dups = true
 					}
-					if check_nodes {
-						nodes_used += 2
-						if nodes_used > max_nodes {
-							return hook.walk_result(u64(key_lo), hook.WALK_NODES)
-						}
+					if !bump_nodes(&nodes_used, max_nodes, check_nodes) {
+						return hook.walk_result(u64(key_lo), hook.WALK_NODES)
 					}
 				} else {
-					if check_nodes {
-						nodes_used += 2
-						if nodes_used > max_nodes {
-							return hook.walk_result(u64(key_lo), hook.WALK_NODES)
-						}
+					if !bump_nodes(&nodes_used, max_nodes, check_nodes) {
+						return hook.walk_result(u64(key_lo), hook.WALK_NODES)
 					}
 					if !root_insert(t, kh, entry_idx, .Global) {
 						return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
@@ -1035,12 +1027,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 				if tape.try_append(&t.entries, Entry{key = key_tok, val = val_tok, next = NIL}) != nil {
 					return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 				}
-				if t.root_first == NIL {
-					t.root_first = entry_idx
-				} else {
-					t.entries[t.root_last].next = entry_idx
-				}
-				t.root_last = entry_idx
+				append_entry_list(t, &t.root_first, &t.root_last, entry_idx)
 				t.root_count += 1
 			} else {
 				// Section key
@@ -1050,11 +1037,11 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 						return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 					}
 					if dup {
-						return bad(key_lo, .Duplicate_Key, .Duplicate_Key)
+						return hook.bad(key_lo, .Duplicate_Key, Detail.Duplicate_Key)
 					}
 				} else if check_bloom && !t.maybe_dups {
 					sec := &t.sections[cur_sec]
-					kh := tape.text_hash(key_bytes)
+					kh := ini_text_hash(key_bytes, t.seed)
 					bits := (u64(1) << (kh & 63)) | (u64(1) << ((kh >> 6) & 63))
 					if sec.bloom & bits == bits {
 						// Confirm against existing entries in small sections to avoid false-positive 3rd pass.
@@ -1072,28 +1059,20 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 						sec.bloom |= bits
 					}
 				}
-				if check_nodes {
-					nodes_used += 2
-					if nodes_used > max_nodes {
-						return hook.walk_result(u64(key_lo), hook.WALK_NODES)
-					}
+				if !bump_nodes(&nodes_used, max_nodes, check_nodes) {
+					return hook.walk_result(u64(key_lo), hook.WALK_NODES)
 				}
 				if tape.try_append(&t.entries, Entry{key = key_tok, val = val_tok, next = NIL}) != nil {
 					return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 				}
 				sec := &t.sections[cur_sec]
-				if sec.first == NIL {
-					sec.first = entry_idx
-				} else {
-					t.entries[sec.last].next = entry_idx
-				}
-				sec.last = entry_idx
+				append_entry_list(t, &sec.first, &sec.last, entry_idx)
 				sec.count += 1
 				if sec.count >= u32(tape.MAX_CHILDREN) {
 					t.wide_sec = true
 				}
-				tail := u64(1) if val_tok.kind == .String && val_tok.spelling & tape.SPELLING_QUOTED != 0 else u64(0)
-				end_off := val_tok.lo + u64(val_tok.n) + tail
+				tail := u32(1) if val_tok.kind == .String && val_tok.spelling & tape.SPELLING_QUOTED != 0 else u32(0)
+				end_off := u32(val_tok.lo) + val_tok.n + tail
 				if end_off > sec.close_hi {
 					sec.close_hi = end_off
 				}
@@ -1125,7 +1104,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 }
 
 @(private = "file")
-scan_double_quoted :: proc "contextless" (src: []u8, quote_lo: int, $VALIDATE: bool) -> (tok: tape.Token, inline_c: Comment, next_pos: int, verdict: Verdict) #no_bounds_check {
+scan_quoted :: proc "contextless" (src: []u8, quote_lo: int, $DOUBLE, $VALIDATE: bool) -> (tok: tape.Token, inline_c: Comment, next_pos: int, verdict: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	base := raw_data(src)
 	end_ptr := base[n:]
@@ -1134,49 +1113,58 @@ scan_double_quoted :: proc "contextless" (src: []u8, quote_lo: int, $VALIDATE: b
 	has_escape := false
 	is_ascii := true
 	close_pos := -1
+	quote: u8 : '"' when DOUBLE else '\''
 
 	for p < n {
-		p += config.clean_quoted_ascii(src[p:n])
+		when DOUBLE {
+			p += config.clean_quoted_ascii(src[p:n])
+		} else {
+			p += config.clean_prefix_simd(src[p:n], &SINGLE_STOP, single_hits16, single_hits8)
+		}
 		if p >= n {
-			return {}, {}, n, bad(n, .Truncated, .Open_String)
+			return {}, {}, n, hook.bad(n, .Truncated, Detail.Open_String)
 		}
 		ch := src[p]
-		if ch == '"' {
+		if ch == quote {
 			close_pos = p
 			break
 		}
-		if ch == '\\' {
-			has_escape = true
-			if p + 1 >= n {
-				return {}, {}, n, bad(n, .Truncated, .Open_String)
-			}
-			_, step := config.decode_escape(base[p:], n - p, .Ini)
-			if step == 0 {
-				return {}, {}, p, bad(p, .Bad_Escape, .Bad_Escape)
-			}
-			p += step
-			continue
-		}
-		if ch < 0x20 || ch == 0x7F {
-			if ch == '\t' {
-				p += 1
+		when DOUBLE {
+			if ch == '\\' {
+				has_escape = true
+				if p + 1 >= n {
+					return {}, {}, n, hook.bad(n, .Truncated, Detail.Open_String)
+				}
+				_, step := config.decode_escape(base[p:], n - p, .Ini)
+				if step == 0 {
+					return {}, {}, p, hook.bad(p, .Bad_Escape, Detail.Bad_Escape)
+				}
+				p += step
 				continue
 			}
-			if ch == '\n' || ch == '\r' {
-				return {}, {}, p, bad(p, .Bad_Char, .Line_End_In_String)
+		}
+		if ch < 0x20 || ch == 0x7F {
+			when DOUBLE {
+				if ch == '\t' {
+					p += 1
+					continue
+				}
 			}
-			return {}, {}, p, bad(p, .Bad_Char, .Control_Char)
+			if ch == '\n' || ch == '\r' {
+				return {}, {}, p, hook.bad(p, .Bad_Char, Detail.Line_End_In_String)
+			}
+			return {}, {}, p, hook.bad(p, .Bad_Char, Detail.Control_Char)
 		}
 		// ch >= 0x80
 		is_ascii = false
-		next_p, uv := step_utf8(base, end_ptr, p)
+		next_p, uv := config.step_utf8_verdict(base, end_ptr, p, 0, false, nil, Detail.Cut_Utf8, Detail.Invalid_Utf8, false)
 		if uv != 0 {
 			return {}, {}, p, uv
 		}
 		p = next_p
 	}
 	if close_pos < 0 {
-		return {}, {}, n, bad(n, .Truncated, .Open_String)
+		return {}, {}, n, hook.bad(n, .Truncated, Detail.Open_String)
 	}
 
 	line_end, ic, tv := scan_line_tail(src, close_pos + 1, .After_Value, VALIDATE)
@@ -1186,79 +1174,21 @@ scan_double_quoted :: proc "contextless" (src: []u8, quote_lo: int, $VALIDATE: b
 	inline_c = ic
 
 	when VALIDATE {
+		_ = has_escape
 		return {}, {}, config.step_eol(src, line_end), 0
 	} else {
-		sp := tape.SPELLING_QUOTED | tape.text_style_bits(.Double)
-		if has_escape {
-			sp |= tape.SPELLING_DECODE
-		} else if is_ascii {
-			sp |= tape.SPELLING_ASCII
-		}
-		tok = tape.Token{
-			lo       = u64(body_lo),
-			n        = u32(close_pos - body_lo),
-			kind     = .String,
-			role     = .Value,
-			spelling = sp,
-		}
-		return tok, inline_c, config.step_eol(src, line_end), 0
-	}
-}
-
-@(private = "file")
-scan_single_quoted :: proc "contextless" (src: []u8, quote_lo: int, $VALIDATE: bool) -> (tok: tape.Token, inline_c: Comment, next_pos: int, verdict: Verdict) #no_bounds_check {
-	n := len(src)
-	base := raw_data(src)
-	end_ptr := base[n:]
-	body_lo := quote_lo + 1
-	p := body_lo
-	is_ascii := true
-	close_pos := -1
-
-	for p < n {
-		p += kernel.clean_prefix(src[p:n], &SINGLE_STOP, single_hits16, single_hits8)
-		if p >= n {
-			return {}, {}, n, bad(n, .Truncated, .Open_String)
-		}
-		ch := src[p]
-		if ch == '\'' {
-			close_pos = p
-			break
-		}
-		if ch < 0x20 || ch == 0x7F {
-			if ch == '\t' {
-				p += 1
-				continue
+		sp := tape.SPELLING_QUOTED | tape.text_style_bits(.Double if DOUBLE else .Single)
+		when DOUBLE {
+			if has_escape {
+				sp |= tape.SPELLING_DECODE
+			} else if is_ascii {
+				sp |= tape.SPELLING_ASCII
 			}
-			if ch == '\n' || ch == '\r' {
-				return {}, {}, p, bad(p, .Bad_Char, .Line_End_In_String)
+		} else {
+			_ = has_escape
+			if is_ascii {
+				sp |= tape.SPELLING_ASCII
 			}
-			return {}, {}, p, bad(p, .Bad_Char, .Control_Char)
-		}
-		// ch >= 0x80
-		is_ascii = false
-		next_p, uv := step_utf8(base, end_ptr, p)
-		if uv != 0 {
-			return {}, {}, p, uv
-		}
-		p = next_p
-	}
-	if close_pos < 0 {
-		return {}, {}, n, bad(n, .Truncated, .Open_String)
-	}
-
-	line_end, ic, tv := scan_line_tail(src, close_pos + 1, .After_Value, VALIDATE)
-	if tv != 0 {
-		return {}, {}, line_end, tv
-	}
-	inline_c = ic
-
-	when VALIDATE {
-		return {}, {}, config.step_eol(src, line_end), 0
-	} else {
-		sp := tape.SPELLING_QUOTED | tape.text_style_bits(.Single)
-		if is_ascii {
-			sp |= tape.SPELLING_ASCII
 		}
 		tok = tape.Token{
 			lo       = u64(body_lo),
@@ -1272,7 +1202,7 @@ scan_single_quoted :: proc "contextless" (src: []u8, quote_lo: int, $VALIDATE: b
 }
 
 @(private = "file", cold)
-scan_unquoted_value_slow :: #force_no_inline proc "contextless" (src: []u8, val_lo, start_p: int, preceded_by_ws: bool, $VALIDATE: bool) -> (tok: tape.Token, inline_c: Comment, next_pos: int, verdict: Verdict) #no_bounds_check {
+scan_unquoted_value_slow :: #force_no_inline proc "contextless" (src: []u8, val_lo, start_p: int, preceded_by_ws: bool, $VALIDATE: bool) -> (tok: tape.Token, inline_c: Comment, next_pos: int, verdict: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	base := raw_data(src)
 	end_ptr := base[n:]
@@ -1295,11 +1225,11 @@ scan_unquoted_value_slow :: #force_no_inline proc "contextless" (src: []u8, val_
 		for p < n {
 			when VALIDATE {
 				if !UNQUOTED_STOP[src[p]] {
-					p += kernel.clean_prefix(src[p:n], &UNQUOTED_STOP, unquoted_hits16, unquoted_hits8)
+					p += config.clean_prefix_simd(src[p:n], &UNQUOTED_STOP, unquoted_hits16, unquoted_hits8)
 				}
 			} else {
 				if !UNQUOTED_BUILD_STOP[src[p]] {
-					p += kernel.clean_prefix(src[p:n], &UNQUOTED_BUILD_STOP, unquoted_build_hits16, unquoted_build_hits8)
+					p += config.clean_prefix_simd(src[p:n], &UNQUOTED_BUILD_STOP, unquoted_build_hits16, unquoted_build_hits8)
 				}
 			}
 			if p >= n {
@@ -1322,10 +1252,10 @@ scan_unquoted_value_slow :: #force_no_inline proc "contextless" (src: []u8, val_
 				if is_comment {
 					cend, bad_at, trunc, _, cok := config.scan_comment_line(src, p, false)
 					if !cok {
-						return {}, {}, bad_at, bad(bad_at, .Truncated if trunc else .Bad_Char, .Cut_Utf8 if trunc else .Invalid_Utf8)
+						return {}, {}, bad_at, hook.bad(bad_at, .Truncated if trunc else .Bad_Char, Detail.Cut_Utf8 if trunc else Detail.Invalid_Utf8)
 					}
 					when !VALIDATE {
-						inline_c = Comment{lo = u64(p), n = u32(cend - p)}
+						inline_c = Comment{lo = u32(p), n = u32(cend - p)}
 						val_hi = config.trim_right_hws(src, cur_line_start, p)
 					}
 					line_end = cend
@@ -1344,16 +1274,18 @@ scan_unquoted_value_slow :: #force_no_inline proc "contextless" (src: []u8, val_
 				}
 			}
 			if ch < 0x20 || ch == 0x7F {
-				if ch == '\t' {
-					clean_plain = false
-					p += 1
-					continue
+				when !VALIDATE {
+					if ch == '\t' {
+						clean_plain = false
+						p += 1
+						continue
+					}
 				}
-				return {}, {}, p, bad(p, .Bad_Char, .Control_Char)
+				return {}, {}, p, hook.bad(p, .Bad_Char, Detail.Control_Char)
 			}
 			// ch >= 0x80
 			is_ascii = false
-			next_p, uv := step_utf8(base, end_ptr, p)
+			next_p, uv := config.step_utf8_verdict(base, end_ptr, p, 0, false, nil, Detail.Cut_Utf8, Detail.Invalid_Utf8, false)
 			if uv != 0 {
 				return {}, {}, p, uv
 			}
@@ -1486,20 +1418,17 @@ continuation_trimmed_end :: proc "contextless" (raw: []u8) -> int #no_bounds_che
 @(private)
 decode_continuation_into :: proc "contextless" (raw: []u8, buf: []u8) -> (s: string, ok: bool) #no_bounds_check {
 	trimmed := raw[:continuation_trimmed_end(raw)]
-	n := len(trimmed)
-	i, w := 0, 0
-	for i < n {
-		if trimmed[i] == '\\' && i + 1 < n && (trimmed[i + 1] == '\n' || trimmed[i + 1] == '\r') {
-			i = config.step_eol(trimmed, i + 1)
-			i = config.skip_hws(trimmed, i, n)
-			continue
+	pos, w := 0, 0
+	for {
+		piece, more := next_continuation_piece(trimmed, &pos)
+		if !more {
+			break
 		}
-		if w >= len(buf) {
+		if len(piece) > len(buf) - w {
 			return "", false
 		}
-		buf[w] = trimmed[i]
-		w += 1
-		i += 1
+		intrinsics.mem_copy_non_overlapping(&buf[w], raw_data(piece), len(piece))
+		w += len(piece)
 	}
 	return string(buf[:w]), true
 }
@@ -1631,7 +1560,7 @@ parse_ini_direct :: proc(
 	opts: Options,
 	tree_alloc: runtime.Allocator,
 	$CHECK_BLOOM: bool,
-) -> (verdict: Verdict, maybe_dups: bool, fallback: bool) #no_bounds_check {
+) -> (verdict: hook.Walk_Result, maybe_dups: bool, fallback: bool) #no_bounds_check {
 	n := len(src)
 	pos := spell.bom_length(src)
 	max_depth := tape.read_depth(opts)
@@ -1722,7 +1651,7 @@ parse_ini_direct :: proc(
 						p += 1
 					}
 					if p >= n {
-						return bad(n, .Truncated, .Open_Section), false, false
+						return hook.bad(n, .Truncated, Detail.Open_Section), false, false
 					}
 					ch := src[p]
 					if ch == ']' {
@@ -1730,44 +1659,44 @@ parse_ini_direct :: proc(
 						break
 					}
 					if ch == '\n' || ch == '\r' {
-						return bad(p, .Bad_Char, .Open_Section), false, false
+						return hook.bad(p, .Bad_Char, Detail.Open_Section), false, false
 					}
 					if ch < 0x20 || ch == 0x7F {
 						if ch == '\t' {
 							p += 1
 							continue
 						}
-						return bad(p, .Bad_Char, .Control_Char), false, false
+						return hook.bad(p, .Bad_Char, Detail.Control_Char), false, false
 					}
 					is_ascii = false
-					next_p, uv := step_utf8(base, end_ptr, p)
+					next_p, uv := config.step_utf8_verdict(base, end_ptr, p, 0, false, nil, Detail.Cut_Utf8, Detail.Invalid_Utf8, false)
 					if uv != 0 {
 						return uv, false, false
 					}
 					p = next_p
 				}
 				if close_pos < 0 {
-					return bad(n, .Truncated, .Open_Section), false, false
+					return hook.bad(n, .Truncated, Detail.Open_Section), false, false
 				}
 				trimmed_lo := config.skip_hws(src, name_lo, close_pos)
 				trimmed_hi := config.trim_right_hws(src, trimmed_lo, close_pos)
 				if trimmed_hi <= trimmed_lo {
-					return bad(close_pos, .Bad_Char, .Empty_Section), false, false
+					return hook.bad(close_pos, .Bad_Char, Detail.Empty_Section), false, false
 				}
 				after := config.skip_hws(src, close_pos + 1, n)
 				if after < n && src[after] != '\n' && src[after] != '\r' {
 					if src[after] == '#' || src[after] == ';' {
 						return 0, false, true
 					}
-					return bad(after, .Bad_Char, .After_Section), false, false
+					return hook.bad(after, .Bad_Char, Detail.After_Section), false, false
 				}
 				pos = config.step_eol(src, after)
 
 				sec_name := src[trimmed_lo:trimmed_hi]
-				sec_hash := tape.text_hash(sec_name)
+				sec_hash := tape.text_hash(sec_name, opts.seed)
 				if ex_kind, found := direct_root_lookup(src, dst, root_slots, &root_small, root_n, sec_name, sec_hash); found {
 					if ex_kind == .Global {
-						return bad(sec_open, .Duplicate_Key, .Duplicate_Key), false, false
+						return hook.bad(sec_open, .Duplicate_Key, Detail.Duplicate_Key), false, false
 					}
 					return 0, false, true
 				}
@@ -1826,7 +1755,7 @@ parse_ini_direct :: proc(
 				continue
 			}
 			if c < 0x20 || c == 0x7F {
-				return bad(p, .Bad_Char, .Control_Char), false, false
+				return hook.bad(p, .Bad_Char, Detail.Control_Char), false, false
 			}
 		}
 
@@ -1838,7 +1767,7 @@ parse_ini_direct :: proc(
 				p += 1
 			}
 			if p >= n {
-				return bad(n, .Truncated, .Expected_Separator), false, false
+				return hook.bad(n, .Truncated, Detail.Expected_Separator), false, false
 			}
 			ch := src[p]
 			if ch == '=' || ch == ':' {
@@ -1846,28 +1775,28 @@ parse_ini_direct :: proc(
 				break
 			}
 			if ch == '\n' || ch == '\r' {
-				return bad(p, .Bad_Char, .Expected_Separator), false, false
+				return hook.bad(p, .Bad_Char, Detail.Expected_Separator), false, false
 			}
 			if ch < 0x20 || ch == 0x7F {
 				if ch == '\t' {
 					p += 1
 					continue
 				}
-				return bad(p, .Bad_Char, .Control_Char), false, false
+				return hook.bad(p, .Bad_Char, Detail.Control_Char), false, false
 			}
 			key_ascii = false
-			next_p, uv := step_utf8(base, end_ptr, p)
+			next_p, uv := config.step_utf8_verdict(base, end_ptr, p, 0, false, nil, Detail.Cut_Utf8, Detail.Invalid_Utf8, false)
 			if uv != 0 {
 				return uv, false, false
 			}
 			p = next_p
 		}
 		if sep_pos < 0 {
-			return bad(n, .Truncated, .Expected_Separator), false, false
+			return hook.bad(n, .Truncated, Detail.Expected_Separator), false, false
 		}
 		key_hi := config.trim_right_hws(src, key_lo, sep_pos)
 		if key_hi <= key_lo {
-			return bad(sep_pos, .Bad_Char, .Empty_Key), false, false
+			return hook.bad(sep_pos, .Bad_Char, Detail.Empty_Key), false, false
 		}
 
 		val_lo := config.skip_hws(src, sep_pos + 1, n)
@@ -1878,7 +1807,7 @@ parse_ini_direct :: proc(
 			p_val += 1
 		}
 		if intrinsics.expect(p_val == stop_lim && p_val < n, false) {
-			p_val += kernel.clean_prefix(src[p_val:n], &UNQUOTED_BUILD_STOP, unquoted_build_hits16, unquoted_build_hits8)
+			p_val += config.clean_prefix_simd(src[p_val:n], &UNQUOTED_BUILD_STOP, unquoted_build_hits16, unquoted_build_hits8)
 		}
 		if intrinsics.expect(p_val >= n || src[p_val] == '\n' || src[p_val] == '\r', true) {
 			val_hi := config.trim_right_hws(src, val_lo, p_val)
@@ -1897,12 +1826,12 @@ parse_ini_direct :: proc(
 		} else {
 			ic: Comment
 			next_pos: int
-			v: Verdict
+			v: hook.Walk_Result
 			if p_val == val_lo && (src[val_lo] == '"' || src[val_lo] == '\'') {
 				if src[val_lo] == '"' {
-					val_tok, ic, next_pos, v = scan_double_quoted(src, val_lo, false)
+					val_tok, ic, next_pos, v = scan_quoted(src, val_lo, true, false)
 				} else {
-					val_tok, ic, next_pos, v = scan_single_quoted(src, val_lo, false)
+					val_tok, ic, next_pos, v = scan_quoted(src, val_lo, false, false)
 				}
 			} else {
 				val_tok, ic, next_pos, v = scan_unquoted_value_slow(src, val_lo, p_val, val_lo > sep_pos + 1, false)
@@ -1937,7 +1866,7 @@ parse_ini_direct :: proc(
 			when CHECK_BLOOM {
 				if !maybe_dups {
 					key_bytes := src[key_lo:key_hi]
-					kh := tape.text_hash(key_bytes)
+					kh := tape.text_hash(key_bytes, opts.seed)
 					bits := (u64(1) << (kh & 63)) | (u64(1) << ((kh >> 6) & 63))
 					if cur_sec_bloom & bits == bits {
 						if cur_sec_count <= 24 {
@@ -1961,10 +1890,10 @@ parse_ini_direct :: proc(
 			cur_sec_count += 1
 		} else {
 			key_bytes := src[key_lo:key_hi]
-			kh := tape.text_hash(key_bytes)
+			kh := tape.text_hash(key_bytes, opts.seed)
 			if ex_kind, found := direct_root_lookup(src, dst, root_slots, &root_small, root_n, key_bytes, kh); found {
 				if ex_kind == .Section {
-					return bad(key_lo, .Duplicate_Key, .Duplicate_Key), false, false
+					return hook.bad(key_lo, .Duplicate_Key, Detail.Duplicate_Key), false, false
 				}
 				when CHECK_BLOOM {
 					maybe_dups = true

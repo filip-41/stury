@@ -20,12 +20,12 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, $S: Spec, caller
 	n := u64(len(r.src))
 	pos := r.pos
 	rem := n - pos
-	workers := min(r.opts.runner.threads, max(int) / CONCAT_VALIDATE_CHUNKS_PER_WORKER - 1) + 1
 	min_bytes := max(tape.PARALLEL_RECORDS_FROM / 16, 1)
-	nc := min(workers * CONCAT_VALIDATE_CHUNKS_PER_WORKER, int(min(rem / u64(min_bytes), u64(tape.MAX_RECORD_CHUNKS))))
+	nc := min(tape.chunk_want(r.opts.runner, rem, CONCAT_VALIDATE_CHUNKS_PER_WORKER, min_bytes), tape.MAX_RECORD_CHUNKS)
 	if nc < 2 {
 		return false
 	}
+	workers := min(r.opts.runner.threads, nc - 1) + 1
 
 	hint := sample_concat_hint(r.src, pos, S)
 
@@ -64,7 +64,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, $S: Spec, caller
 		alloc     = alloc,
 		chunks    = chunks[:nc],
 	}
-	build.fan_workers(r.opts.runner, min(workers, nc), &job, proc(j: ^Job, _: int) {
+	build.fan_workers(r.opts.runner, workers, &job, proc(j: ^Job, _: int) {
 		stack: [WALK_LEVELS]Level(S) = ---
 		h: hook.No_Hooks
 		regs: hook.Regs
@@ -188,7 +188,9 @@ validate_concat_span :: #force_inline proc(
 		}
 		hi := u64(res) >> 16
 		if intrinsics.expect(max_bytes != 0 && hi - cur^ > max_bytes, false) {
-			return tape.Fault{at = cur^, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
+			lo := cur^
+			cur^ = hi
+			return tape.Fault{at = lo, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
 		}
 		cur^ = hi
 		count^ += 1

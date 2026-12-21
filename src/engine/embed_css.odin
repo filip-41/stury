@@ -720,13 +720,11 @@ css_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_
 		d = (^query.Doc_Block)(req.input.p)
 		start_node = tape.Node_Index(req.input.n)
 	} else if req.input.kind == .Overlay {
-		mv, bd, bn, has_mat, oms := query.overlay_css_origin(h, req.input)
+		mv, bd, bn, oms := query.overlay_doc_origin(h, req.input)
 		if oms != .Ok {
 			return embed_status_end(h)
 		}
-		if has_mat {
-			mat_val = mv
-		}
+		mat_val = mv
 		if bd != nil && bn != tape.NO_NODE {
 			d = bd
 			start_node = bn
@@ -749,6 +747,9 @@ css_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_
 	}
 	if req.cancel != nil {
 		opts.cancel = req.cancel
+	}
+	if req.steps_remaining != nil {
+		opts.budget.steps = req.steps_remaining^
 	}
 	opts.no_paths = true
 
@@ -784,31 +785,33 @@ css_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_
 
 	is_html := d.doc.format != nil && d.doc.format.options == .Html
 	wrap := query.Embed_Emit_Limit{emit = emit, emit_data = emit_data, max_outputs = req.max_outputs}
-	for match in found.matches {
+	emit_match_node :: proc(
+		node: tape.Node_Index, h: ^query.Heap, d: ^query.Doc_Block, prog: ^Css_Embed_Program,
+		opts: css.Options, is_html: bool, req: query.Embed_Run_Request, wrap: ^query.Embed_Emit_Limit,
+		scratch_k, scratch_v, html_buf: ^[dynamic]u8,
+	) -> query.Run_End {
 		if step_end := embed_check_step(req); step_end != .Done {
 			return step_end
 		}
-
 		v: query.Value
 		st: query.Status
 		emit_this := true
-
 		switch prog.display.kind {
 		case .Default:
-			v, st = query.node_at(h, d, match.value)
+			v, st = query.node_at(h, d, node)
 		case .Text:
-			txt, ok := tape.markup_content(&d.doc, match.value, alloc)
-			if !ok { return fail_mem(h) }
-			v, st = query.copy_text_origin(h, d, match.value, txt)
-			delete(txt, alloc)
+			txt, mst := tape.markup_content(&d.doc, node, query.heap_allocator(h))
+			if mst != .Ok { return fail_mem(h) }
+			v, st = query.copy_text_origin(h, d, node, txt)
+			delete(txt, query.heap_allocator(h))
 		case .Attr:
 			emit_this = false
-			facts_slice := tape.facts_of(&d.doc, match.value)
+			facts_slice := tape.facts_of(&d.doc, node)
 			base_fi := tape.facts_base_index(&d.doc, facts_slice)
 			for f, f_off in facts_slice {
 				if f.kind != .Attribute { continue }
 				kt, vt := tape.attribute(&d.doc, f)
-				aname, nst := tape.decode_text_into(&d.doc, kt, &scratch_k)
+				aname, nst := tape.decode_text_into(&d.doc, kt, scratch_k)
 				if nst != .Ok { return fail_mem(h) }
 				matched := spell.ascii_eq_fold(aname, prog.display.attr) if opts.fold else aname == prog.display.attr
 				if matched {
@@ -818,36 +821,35 @@ css_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_
 				}
 			}
 		case .Json:
-			key_idx, kok := tape.element_key(&d.doc, match.value)
-			if !kok {
-				return .Failed
-			}
+			key_idx, kok := tape.element_key(&d.doc, node)
+			if !kok { return .Failed }
 			jend: query.Run_End
-			v, jend = css_pup_json_elem(h, &d.doc, key_idx, match.value, &scratch_k, &scratch_v, req)
-			if jend != .Done {
-				return jend
-			}
+			v, jend = css_pup_json_elem(h, &d.doc, key_idx, node, scratch_k, scratch_v, req)
+			if jend != .Done { return jend }
 			st = .Ok
 		case .Html:
-			key_idx, kok := tape.element_key(&d.doc, match.value)
-			if !kok {
-				return .Failed
-			}
-			clear(&html_buf)
-			if hend := serialize_elem_markup(&html_buf, h, &d.doc, key_idx, match.value, is_html, &scratch_k, &scratch_v, req); hend != .Done {
+			key_idx, kok := tape.element_key(&d.doc, node)
+			if !kok { return .Failed }
+			clear(html_buf)
+			if hend := serialize_elem_markup(html_buf, h, &d.doc, key_idx, node, is_html, scratch_k, scratch_v, req); hend != .Done {
 				return hend
 			}
-			v, st = query.copy_text_origin(h, d, match.value, string(html_buf[:]))
+			v, st = query.copy_text_origin(h, d, node, string(html_buf[:]))
 		}
-
-		if !emit_this {
-			continue
-		}
-		if st != .Ok {
-			return embed_status_end(h)
-		}
-		if !query.embed_emit_limited(&wrap, v) {
-			return .Stopped
+		if !emit_this { return .Done }
+		if st != .Ok { return embed_status_end(h) }
+		return .Done if query.embed_emit_limited(wrap, v) else .Stopped
+	}
+	for match in found.matches {
+		if d.doc.nodes[match.value].kind == .Array {
+			end_n := tape.node_after(&d.doc, match.value)
+			for elem := match.value + 1; elem < end_n; elem = tape.node_after(&d.doc, elem) {
+				if r := emit_match_node(elem, h, d, prog, opts, is_html, req, &wrap, &scratch_k, &scratch_v, &html_buf); r != .Done {
+					return r
+				}
+			}
+		} else if r := emit_match_node(match.value, h, d, prog, opts, is_html, req, &wrap, &scratch_k, &scratch_v, &html_buf); r != .Done {
+			return r
 		}
 	}
 	return .Done

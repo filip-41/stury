@@ -1157,7 +1157,7 @@ columnar_infer_oom_and_sort_edges :: proc(t: ^testing.T) {
 	dscratch: [dynamic]u8
 	dscratch.allocator = mem.nil_allocator()
 	defer delete(dscratch)
-	_, _, derr := write.columnar_node_date_kind(&ddoc, dn, &dscratch)
+	_, derr := write.columnar_node_date_kind(&ddoc, dn, &dscratch)
 	testing.expect_value(t, derr, runtime.Allocator_Error.Out_Of_Memory)
 
 	// R1-C3: `columnar_accum_add` returns `(false, .Out_Of_Memory)` under failing allocator.
@@ -1169,7 +1169,7 @@ columnar_infer_oom_and_sort_edges :: proc(t: ^testing.T) {
 
 	// G131-F01: DSV doc with mixed `"x"` and `5` widens column to `.Utf8` (`date_kind == .None`).
 	dsv_fmt := MOCK_TEXT_FMT
-	dsv_fmt.options = .Dsv
+	dsv_fmt.caps += {.Dsv_Text_Coerce}
 	db_dsv: Doc_Builder
 	db_init(&db_dsv, &dsv_fmt)
 	defer db_destroy(&db_dsv)

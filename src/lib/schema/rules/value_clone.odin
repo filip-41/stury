@@ -11,20 +11,17 @@ import "core:slice"
 // leaks nested subtrees.
 value_destroy :: proc(v: ^Value, allocator := context.allocator) {
 	if v == nil { return }
-	#partial switch x in v^ {
-	case nil, Null, bool, i64, u64, f64, Node_Ref:
-		v^ = nil
-		return
-	case string:
-		delete(x, allocator)
-		v^ = nil
-		return
-	case Bytes:
-		delete(([]u8)(x), allocator)
-		v^ = nil
-		return
-	case Number_Text:
-		delete(x.text, allocator)
+	free_scalar :: #force_inline proc(val: Value, allocator: runtime.Allocator) {
+		#partial switch x in val {
+		case string:      delete(x, allocator)
+		case Bytes:       delete(([]u8)(x), allocator)
+		case Number_Text: delete(x.text, allocator)
+		}
+	}
+
+	#partial switch _ in v^ {
+	case nil, Null, bool, i64, u64, f64, Node_Ref, string, Bytes, Number_Text:
+		free_scalar(v^, allocator)
 		v^ = nil
 		return
 	}
@@ -40,14 +37,6 @@ value_destroy :: proc(v: ^Value, allocator := context.allocator) {
 		case []Member_Value: return Destroy_Frame{container = x}, true
 		}
 		return {}, false
-	}
-
-	free_scalar :: #force_inline proc(val: Value, allocator: runtime.Allocator) {
-		#partial switch x in val {
-		case string:      delete(x, allocator)
-		case Bytes:       delete(([]u8)(x), allocator)
-		case Number_Text: delete(x.text, allocator)
-		}
 	}
 
 	root_fr, ok := make_frame(v^)
@@ -171,6 +160,24 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 
 	stack_push(&inline_buf, &sp, &heap_stack, Frame{src = v, dst = &root_out}) or_return
 
+	push_child :: proc(
+		src: Value,
+		dst: ^Value,
+		group: [dynamic]Value,
+		inline_buf: ^[16]Frame,
+		sp: ^int,
+		heap_stack: ^[dynamic]Frame,
+		allocator: runtime.Allocator,
+	) -> (took_group: bool, err: runtime.Allocator_Error) {
+		if sv, is_s, serr := clone_scalar(src, allocator); is_s {
+			if serr != nil { return false, serr }
+			dst^ = sv
+			return false, nil
+		}
+		stack_push(inline_buf, sp, heap_stack, Frame{src = src, dst = dst, group = group}) or_return
+		return true, nil
+	}
+
 	buf: [256]u8 = ---
 	for len(heap_stack) > 0 || sp > 0 {
 		delete(cur_group)
@@ -192,39 +199,23 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 
 		#partial switch x in fr.src {
 		case []Value:
-			if len(x) == 0 {
-				fr.dst^ = ([]Value)(nil)
-				continue
-			}
+			if len(x) == 0 { fr.dst^ = ([]Value)(nil); continue }
 			arr := make_slice_checked(Value, len(x), allocator) or_return
 			fr.dst^ = arr
 			for i := len(x) - 1; i >= 0; i -= 1 {
-				if sv, is_s, serr := clone_scalar(x[i], allocator); is_s {
-					if serr != nil { return nil, serr }
-					arr[i] = sv
-				} else {
-					stack_push(&inline_buf, &sp, &heap_stack, Frame{src = x[i], dst = &arr[i]}) or_return
-				}
+				_, perr := push_child(x[i], &arr[i], nil, &inline_buf, &sp, &heap_stack, allocator)
+				if perr != nil { return nil, perr }
 			}
 		case []Member_Value:
-			if len(x) == 0 {
-				fr.dst^ = ([]Member_Value)(nil)
-				continue
-			}
+			if len(x) == 0 { fr.dst^ = ([]Member_Value)(nil); continue }
 			obj := make_slice_checked(Member_Value, len(x), allocator) or_return
 			fr.dst^ = obj
 			for m, i in x {
-				if len(m.key) > 0 {
-					obj[i].key = clone_str_checked(m.key, allocator) or_return
-				}
+				if len(m.key) > 0 { obj[i].key = clone_str_checked(m.key, allocator) or_return }
 			}
 			for i := len(x) - 1; i >= 0; i -= 1 {
-				if sv, is_s, serr := clone_scalar(x[i].value, allocator); is_s {
-					if serr != nil { return nil, serr }
-					obj[i].value = sv
-				} else {
-					stack_push(&inline_buf, &sp, &heap_stack, Frame{src = x[i].value, dst = &obj[i].value}) or_return
-				}
+				_, perr := push_child(x[i].value, &obj[i].value, nil, &inline_buf, &sp, &heap_stack, allocator)
+				if perr != nil { return nil, perr }
 			}
 		case Node_Ref:
 			switch value_kind(x) {
@@ -289,19 +280,13 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 				arr, aerr := make_slice_checked(Value, len(elems), allocator)
 				if aerr != nil {
 					if owned { delete(elems, scratch) }
-					return nil, .Out_Of_Memory
+					return nil, aerr
 				}
 				fr.dst^ = arr
 				for i := len(elems) - 1; i >= 0; i -= 1 {
-					if sv, is_s, serr := clone_scalar(elems[i], allocator); is_s {
-						if serr != nil {
-							if owned { delete(elems, scratch) }
-							return nil, serr
-						}
-						arr[i] = sv
-					} else if perr := stack_push(&inline_buf, &sp, &heap_stack, Frame{src = elems[i], dst = &arr[i]}); perr != nil {
+					if _, perr := push_child(elems[i], &arr[i], nil, &inline_buf, &sp, &heap_stack, allocator); perr != nil {
 						if owned { delete(elems, scratch) }
-						return nil, .Out_Of_Memory
+						return nil, perr
 					}
 				}
 				if owned { delete(elems, scratch) }
@@ -316,7 +301,7 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 				obj, oerr := make_slice_checked(Member_Value, len(members), allocator)
 				if oerr != nil {
 					free_members(members, scratch)
-					return nil, .Out_Of_Memory
+					return nil, oerr
 				}
 				fr.dst^ = obj
 				for &m, i in members {
@@ -324,24 +309,18 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 						cp, cerr := clone_str_checked(m.key, allocator)
 						if cerr != nil {
 							free_members(members, scratch)
-							return nil, .Out_Of_Memory
+							return nil, cerr
 						}
 						obj[i].key = cp
 					}
 				}
 				for i := len(members) - 1; i >= 0; i -= 1 {
-					if sv, is_s, serr := clone_scalar(members[i].val, allocator); is_s {
-						if serr != nil {
-							free_members(members, scratch)
-							return nil, serr
-						}
-						obj[i].value = sv
-					} else if perr := stack_push(&inline_buf, &sp, &heap_stack, Frame{src = members[i].val, dst = &obj[i].value, group = members[i].group}); perr != nil {
+					took, perr := push_child(members[i].val, &obj[i].value, members[i].group, &inline_buf, &sp, &heap_stack, allocator)
+					if perr != nil {
 						free_members(members, scratch)
-						return nil, .Out_Of_Memory
-					} else {
-						members[i].group = nil
+						return nil, perr
 					}
+					if took { members[i].group = nil }
 				}
 				free_members(members, scratch)
 			}

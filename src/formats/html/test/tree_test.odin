@@ -405,6 +405,19 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		}
 	}
 
+	expect_tree_eq :: proc(t: ^testing.T, label, data: string, want: string, spec := html.Spec.Html) {
+		context.allocator = context.temp_allocator
+		tree, fault := html.internal_build(transmute([]u8)data, spec)
+		if !testing.expectf(t, fault == nil, "%s: %v", label, fault) {
+			return
+		}
+		defer html.internal_tree_destroy(&tree)
+		b := strings.builder_make(context.temp_allocator)
+		print_tree(&b, &tree, html.internal_node(&tree, 1).first if spec == .Fragment else 1, 0)
+		got := strings.trim_right(strings.to_string(b), "\n")
+		testing.expectf(t, got == want, "%s:\n got\n%s\nwant\n%s", label, got, want)
+	}
+
 	@(test)
 	tree_faults :: proc(t: ^testing.T) {
 		testkit.deadline(t)
@@ -429,6 +442,22 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			dex, is_dex := derr.(tape.Exceeded)
 			testing.expect(t, is_dex && dex.kind == .Depth)
 		}
+
+		// Regressions: doctype scratch realloc (G067-F01), empty system ID quirks (G067-F02),
+		// same_attrs scratch realloc (G036-F01), selectedcontent self-clone (G273-F01) & O(N) options (G273-F02).
+		expect_tree_eq(t, "G067-F01", "<!DOCTYPE HTML PUBLIC \"a\rb\" \"c\rd\">", "| <!DOCTYPE html \"a\nb\" \"c\nd\">\n| <html>\n|   <head>\n|   <body>")
+		dt_lim, _ := html.internal_build(transmute([]u8)string("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"\"><p>x<table><tr><td>y"))
+		defer html.internal_tree_destroy(&dt_lim)
+		testing.expect_value(t, dt_lim.quirks, .Limited)
+		bs := strings.repeat("B", 128, context.temp_allocator)
+		expect_tree_eq(t, "G036-F01", fmt.tprintf("<b title=\"&amp;A\"><b title=\"&amp;%s\">", bs), fmt.tprintf("| <html>\n|   <head>\n|   <body>\n|     <b>\n|       title=\"&A\"\n|       <b>\n|         title=\"&%s\"", bs))
+		sc_self, sc_err := html.internal_build(transmute([]u8)string("<select><option><selectedcontent>"))
+		defer html.internal_tree_destroy(&sc_self)
+		testing.expect(t, sc_err == nil && sc_self.count < 32)
+		many_opt := strings.repeat("<option>x", 5000, context.temp_allocator)
+		sc_big, sc_berr := html.internal_build(transmute([]u8)fmt.tprintf("<select><selectedcontent></selectedcontent>%s</select><select>%s</select>", many_opt, many_opt))
+		defer html.internal_tree_destroy(&sc_big)
+		testing.expect_value(t, sc_berr, nil)
 
 		// OOM during `adoption_agency` and foreign content cleans up cleanly without panicking or leaking.
 		alloc := runtime.heap_allocator()

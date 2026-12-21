@@ -2,7 +2,6 @@
 package ddl
 
 import "base:runtime"
-import "core:slice"
 import "stury:lib/base/spell"
 import "stury:lib/schema/rules"
 
@@ -13,31 +12,15 @@ import "stury:lib/schema/rules"
 @(private = "file")
 ref_pk_columns :: proc(parsed: ^Parsed, ref, src_schema: string, a: runtime.Allocator, oom: ^bool) -> []string {
 	rs, rt := fk_ref_parts(ref)
-	best, loose: ^Table_Def
-	for &t in parsed.tables {
-		if !ascii_eq_fold(t.name, rt) { continue }
-		if rs == "" {
-			if ascii_eq_fold(t.schema_name, src_schema) {
-				best = &t
-				break
-			}
-			if loose == nil { loose = &t }
-		} else if ascii_eq_fold(t.schema_name, rs) {
-			best = &t
-			break
-		} else if t.schema_name == "" && loose == nil {
-			loose = &t
-		}
-	}
-	tbl := best if best != nil else loose
+	tbl := find_table(parsed.tables, rs, rt, allow_bare = true, prefer_schema = src_schema)
 	if tbl == nil { return nil }
 	if len(tbl.primary_key) > 0 {
-		out, err := slice.clone(tbl.primary_key, a)
-		if err != nil || len(out) < len(tbl.primary_key) {
-			delete(out, a)
+		out, err := rules.make_slice_checked(string, len(tbl.primary_key), a)
+		if err != nil {
 			oom^ = true
 			return nil
 		}
+		copy(out, tbl.primary_key)
 		return out
 	}
 	dyn := make([dynamic]string, a)
@@ -65,12 +48,8 @@ ref_pk_columns :: proc(parsed: ^Parsed, ref, src_schema: string, a: runtime.Allo
 @(private)
 ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string, uniq: [][]string, fks: []rules.Sql_Foreign_Key) {
 	canon_cols :: proc(c: ^Compiler, names: []string, members: []rules.Member = nil, drop_unknown := false) -> ([]string, bool) {
-		out, err := make([]string, len(names), c.allocator)
-		if err != nil || len(out) < len(names) {
-			delete(out, c.allocator)
-			c.oom = true
-			return nil, false
-		}
+		out, ok := c_make(c, string, len(names))
+		if !ok { return nil, false }
 		for n, i in names {
 			name := n
 			if members != nil {
@@ -136,12 +115,10 @@ ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string
 		}
 	}
 	if !c.oom && len(uniq_dyn) > 0 {
-		if sl, serr := slice.clone(uniq_dyn[:], c.allocator); serr != nil || len(sl) < len(uniq_dyn) {
-			delete(sl, c.allocator)
-			for g in uniq_dyn { delete(g, c.allocator) }
-			c.oom = true
-		} else {
+		if sl, ok := c_clone(c, uniq_dyn[:]); ok {
 			uniq = sl
+		} else {
+			for g in uniq_dyn { delete(g, c.allocator) }
 		}
 	} else if c.oom {
 		for g in uniq_dyn { delete(g, c.allocator) }
@@ -216,15 +193,13 @@ ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string
 		push_fk(c, &fk_dyn, fk, members)
 	}
 	if !c_failed(c) && len(fk_dyn) > 0 {
-		if sl, serr := slice.clone(fk_dyn[:], c.allocator); serr != nil || len(sl) < len(fk_dyn) {
-			delete(sl, c.allocator)
+		if sl, ok := c_clone(c, fk_dyn[:]); ok {
+			fks = sl
+		} else {
 			for fk in fk_dyn {
 				delete(fk.columns, c.allocator)
 				delete(fk.ref_columns, c.allocator)
 			}
-			c.oom = true
-		} else {
-			fks = sl
 		}
 	} else if c_failed(c) {
 		for fk in fk_dyn {
@@ -394,12 +369,8 @@ build_numeric_type :: proc(c: ^Compiler, t: Sql_Type, n: ^rules.Node) {
 build_value_slice :: proc(c: ^Compiler, strs: []string, lits: []Literal, add_null: bool) -> ([]rules.Value, bool) {
 	src_len := len(strs) if strs != nil else len(lits)
 	total := src_len + (1 if add_null else 0)
-	out, err := make([]rules.Value, total, c.allocator)
-	if err != nil || len(out) < total {
-		delete(out, c.allocator)
-		c.oom = true
-		return nil, false
-	}
+	out, ok := c_make(c, rules.Value, total)
+	if !ok { return nil, false }
 	for i in 0 ..< src_len {
 		if strs != nil {
 			out[i] = rules.Value(c_keep(c, strs[i]))

@@ -52,8 +52,11 @@ reread_verify :: proc(ov: ^Overlay, spec: Spec, build_opts: Options, out: []u8, 
 	}
 	defer tape.destroy(&built)
 	if len(ov.base.nodes) == 0 || len(built.nodes) == 0 { return edit.refuse(.Invalid_Result, "edited output produced empty HTML tree") }
-	if spec == .Html && (count_elem_children(&built, tape.ROOT) != 1 || count_elem_children(&built, tape.ROOT) != count_elem_children(ov.base, tape.ROOT)) {
-		return edit.refuse(.Invalid_Result, "edited document root does not hold single html element")
+	if spec == .Html {
+		n_elems := count_elem_children(&built, tape.ROOT)
+		if n_elems != 1 || n_elems != count_elem_children(ov.base, tape.ROOT) {
+			return edit.refuse(.Invalid_Result, "edited document root does not hold single html element")
+		}
 	}
 
 	arena, ar_err := new(runtime.Arena, allocator)
@@ -77,10 +80,10 @@ Verify_Item :: struct {
 	seq:         int,
 	base_k:      tape.Node_Index,
 	base_v:      tape.Node_Index,
-	edit_h:      Handle,
+	edit_h:      edit.Handle,
 	is_inserted: bool,
 	is_arr_rep:  bool,
-	arr_elems:   []Handle,
+	arr_elems:   []edit.Handle,
 }
 
 @(private = "file")
@@ -91,10 +94,9 @@ Verify_Work_Kind :: enum u8 {
 
 @(private = "file")
 Verify_Work :: struct {
-	kind:      Verify_Work_Kind,
-	a, b:      tape.Node_Index,
-	h:         Handle,
-	follow_ov: bool,
+	kind: Verify_Work_Kind,
+	a, b: tape.Node_Index,
+	h:    edit.Handle,
 }
 
 @(private = "file")
@@ -141,7 +143,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 	if !dirty_ok { return false }
 	stack, serr := make([dynamic]Verify_Work, 0, 16, sc)
 	if serr != nil { return false }
-	if _, aerr := append(&stack, Verify_Work{kind = .Pair, a = a, b = b, follow_ov = true}); aerr != nil { return false }
+	if _, aerr := append(&stack, Verify_Work{kind = .Pair, a = a, b = b}); aerr != nil { return false }
 
 	for len(stack) > 0 {
 		work := pop(&stack)
@@ -150,11 +152,9 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 			base_n, built_n := ov.base.nodes[work.a], built.nodes[work.b]
 			cn: ^edit.Edit_Node
 			has_cn := false
-			if work.follow_ov {
-				if ch, has := ov.by_base[work.a]; has { cn, has_cn = edit.get_node(ov, ch) }
-			}
+			if ch, has := ov.by_base[work.a]; has { cn, has_cn = edit.get_node(ov, ch) }
 			if !(has_cn && edit_node_dirty(cn)) {
-				if !work.follow_ov || !has_dirty_in_range(unlinked_dirty, work.a, tape.node_after(ov.base, work.a)) {
+				if !has_dirty_in_range(unlinked_dirty, work.a, tape.node_after(ov.base, work.a)) {
 					if !same_untouched_subtree(ov.base, work.a, built, work.b, sc) { return false }
 					continue
 				}
@@ -165,7 +165,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 			}
 			if has_cn && cn.has_edits && has_attr_fact(cn) {
 				if !verify_edited_attributes(ov.base, attr_base, cn, built, work.b, sc) { return false }
-			} else if !same_attributes(ov.base, attr_base, built, work.b) {
+			} else if !same_facts_range(ov.base, attr_base, built, work.b, 1, true) {
 				return false
 			}
 			if has_cn && cn.has_edits && cn.state == .Replaced {
@@ -201,9 +201,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 				}
 				child_cn: ^edit.Edit_Node
 				child_has := false
-				if work.follow_ov {
-					if ch, h_ok := ov.by_base[va]; h_ok { child_cn, child_has = edit.get_node(ov, ch) }
-				}
+				if ch, h_ok := ov.by_base[va]; h_ok { child_cn, child_has = edit.get_node(ov, ch) }
 				if child_has && child_cn.has_edits && child_cn.state == .Replaced && child_cn.val.kind == .Array && !is_txt {
 					if array_rep.allocator.procedure == nil {
 						ar_err: runtime.Allocator_Error
@@ -224,11 +222,11 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 				if kb >= end_b { return false }
 				vb := tape.node_after(built, kb)
 				if !same_key(ov.base, ka, built, kb, sc) { return false }
-				child_dirty := (child_has && edit_node_dirty(child_cn)) || (work.follow_ov && has_dirty_in_range(unlinked_dirty, va, next_ka))
+				child_dirty := (child_has && edit_node_dirty(child_cn)) || has_dirty_in_range(unlinked_dirty, va, next_ka)
 				if !child_dirty {
 					if !same_untouched_subtree(ov.base, va, built, vb, sc) { return false }
 				} else {
-					if _, aerr := append(&stack, Verify_Work{kind = .Pair, a = va, b = vb, follow_ov = work.follow_ov}); aerr != nil { return false }
+					if _, aerr := append(&stack, Verify_Work{kind = .Pair, a = va, b = vb}); aerr != nil { return false }
 				}
 				ka = next_ka
 				kb = tape.node_after(built, vb)
@@ -272,6 +270,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 					}
 					if bi != len(cb) { return false }
 				case .Array:
+					return false
 				case:
 					if bn.kind == .Object { return false }
 					buf: [64]u8 = ---
@@ -283,7 +282,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 				if base_c == tape.NO_NODE { return false }
 				if has_attr_fact(n) {
 					if !verify_edited_attributes(ov.base, base_c, n, built, nb, sc) { return false }
-				} else if !same_attributes(ov.base, base_c, built, nb) {
+				} else if !same_facts_range(ov.base, base_c, built, nb, 1, true) {
 					return false
 				}
 				if !verify_container_delta(ov, built, base_c, nb, n.delta, &stack, unlinked_dirty, n.base != tape.NO_NODE, sc) { return false }
@@ -295,7 +294,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 
 @(private = "file")
 expected_html_text_item :: proc(ov: ^Overlay, it: Verify_Item, follow_by_base: bool, sc: runtime.Allocator) -> (txt: string, is_raw, ok: bool) {
-	read_handle :: proc(ov: ^Overlay, h: Handle, sc: runtime.Allocator) -> (string, bool, bool) {
+	read_handle :: proc(ov: ^Overlay, h: edit.Handle, sc: runtime.Allocator) -> (string, bool, bool) {
 		n, nok := edit.get_node(ov, h)
 		if !nok { return "", false, false }
 		if n.state == .Replaced {
@@ -490,6 +489,17 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 			continue
 		}
 		if it.is_inserted {
+			if edit.node_kind(ov, it.edit_h) == .Array {
+				eff, eerr := edit.effective_elements(ov, it.edit_h, sc)
+				if eerr != nil { return false }
+				for el in eff {
+					if bi >= len(cb) || scalar_sc(built, cb[bi].k, sc) != it.key_name { return false }
+					if _, aerr := append(stack, Verify_Work{kind = .Handle, h = el.handle, b = cb[bi].v}); aerr != nil { return false }
+					bi += 1
+				}
+				ii += 1
+				continue
+			}
 			if scalar_sc(built, cb[bi].k, sc) != it.key_name { return false }
 			if _, aerr := append(stack, Verify_Work{kind = .Handle, h = it.edit_h, b = cb[bi].v}); aerr != nil { return false }
 			bi += 1
@@ -508,7 +518,7 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 			if !child_dirty {
 				if !same_untouched_subtree(ov.base, it.base_v, built, cb[bi].v, sc) { return false }
 			} else {
-				if _, aerr := append(stack, Verify_Work{kind = .Pair, a = it.base_v, b = cb[bi].v, follow_ov = true}); aerr != nil { return false }
+				if _, aerr := append(stack, Verify_Work{kind = .Pair, a = it.base_v, b = cb[bi].v}); aerr != nil { return false }
 			}
 		}
 		bi += 1
@@ -615,11 +625,6 @@ same_key :: proc(x: ^tape.Document, ka: tape.Node_Index, y: ^tape.Document, kb: 
 	a_str, _ := key_name_temp(x, ka, buf_a[:], sc)
 	b_str, _ := key_name_temp(y, kb, buf_b[:], sc)
 	return a_str == b_str
-}
-
-@(private = "file")
-same_attributes :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index) -> bool {
-	return same_facts_range(x, a, y, b, 1, true)
 }
 
 @(private = "file")

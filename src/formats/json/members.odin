@@ -23,14 +23,14 @@ GAP_ROWS :: 64
 @(private)
 GAP_MEMBERS :: 32
 // The longest gap learned.
-@(private)
+@(private = "file")
 GAP_MAX :: 64
 // Relearns of a slot with no match between them, after which the slot is retired.
-@(private)
+@(private = "file")
 GAP_RELEARNS :: 8
 @(private)
 GAP_MISS_BYTES :: 64 // text read per miss a walk allows before it stops matching gaps
-@(private)
+@(private = "file")
 GAP_MISS_FLOOR :: 512 // misses a walk allows on top of those
 
 #assert(GAP_MEMBERS & (GAP_MEMBERS - 1) == 0)
@@ -163,6 +163,32 @@ gap_next :: #force_inline proc "contextless" (m: u64) -> u64 {
 	return m + u64((m + 1) & (GAP_MEMBERS - 1) != 0)
 }
 
+// Drops the gaps recorded before offset `from`, the first byte of a window, as a gap is matched against the bytes it
+// was recorded from.
+@(private, cold)
+gaps_drop :: proc "contextless" (gaps: ^Gaps, from: u64) {
+	for bits := gaps.live; bits != 0; bits &= bits - 1 {
+		row := u64(intrinsics.count_trailing_zeros(bits))
+		for &g in gaps.slots[row * GAP_MEMBERS:(row + 1) * GAP_MEMBERS] {
+			if g.n != GAP_DEAD && u64(g.lo) < from {
+				g.n = 0
+			}
+		}
+	}
+}
+
+// Copies initialized gap state from `src` to `dst`, skipping unused rows and slots.
+@(private, cold)
+gaps_copy :: proc "contextless" (dst, src: ^Gaps) {
+	dst.rows, dst.live, dst.misses = src.rows, src.live, src.misses
+	intrinsics.mem_copy_non_overlapping(&dst.child[0], &src.child[0], int(src.rows) * GAP_MEMBERS)
+	for bits := src.live; bits != 0; bits &= bits - 1 {
+		row := u64(intrinsics.count_trailing_zeros(bits))
+		lo := row * GAP_MEMBERS
+		intrinsics.mem_copy_non_overlapping(&dst.slots[lo], &src.slots[lo], GAP_MEMBERS * size_of(Gap))
+	}
+}
+
 // The start of the value after `p` when the text at `p` repeats slot `m`'s gap, with the key token the gap holds, else
 // nil.
 @(private)
@@ -210,22 +236,14 @@ gap_key :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $on: pr
 }
 
 // The slot of an entry of an `Expected_Memo` that holds none.
-@(private)
+@(private = "file")
 NO_SLOT :: max(u64)
 
 // Whether `key`, a plain key of a gap, is the one a hook with `.Expects` expects at `b`. The gap leaves eight bytes to
 // read past the key.
 @(private)
 expects :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), b: u64, key: tape.Token) -> bool #no_bounds_check {
-	e := (^hook.Expected_Key)(uintptr(b))
-	if e.word != tape.key_word(u64(key.n)) {
-		return false
-	}
-	p := w.base[key.lo:]
-	if key.n <= 8 {
-		return (kernel.load8(p) ~ e.head) & e.tail == 0
-	}
-	return key.n <= 16 && kernel.load8(p) == e.head && kernel.load8(p[key.n - 8:]) == e.tail
+	return hook.expected_text_match(b, w.base, 0, key.lo, u64(key.n), false)
 }
 
 // One past the closing quote of the key quoted at `p` when it is the one a hook with `.Expects` expects at `b`, its
@@ -247,8 +265,8 @@ expected_at :: #force_inline proc "contextless" (b: u64, p, end: [^]u8) -> [^]u8
 // One past the `n`-byte gap at `p` matching `e` followed by a value-start byte, or nil on mismatch. Both `p` and `e`
 // have over `GAP_MAX + 8` readable bytes ahead (`gap_match`).
 // On AMD64 `.V3` (AVX2), one 32-byte masked compare covers 3..32-byte gaps without length branches or `%rcx` shifts,
-// and two overlapping 32-byte loads cover 33..64 bytes. On AMD64 `.V2`, a 4-bucket overlap compare keeps code size
-// small; on ARM64 and WASM32, an exact-width jump table avoids bucket branch mispredictions on mixed-length keys.
+// and two overlapping 32-byte loads cover 33..64 bytes. On AMD64 `.V2`, `gap_equal` compares 4 overlap buckets to keep
+// code size small; on ARM64 and WASM32, an exact-width jump table avoids bucket branch mispredictions on mixed-length keys.
 @(private)
 gap_match_len :: #force_inline proc "contextless" ($T: kernel.Tier, p, e: [^]u8, n: int) -> [^]u8 #no_bounds_check {
 	when ODIN_ARCH == .amd64 && T != STATE_TIER {
@@ -270,46 +288,10 @@ gap_match_len :: #force_inline proc "contextless" ($T: kernel.Tier, p, e: [^]u8,
 		}
 		return nil
 	} else when ODIN_ARCH == .amd64 {
-		when ODIN_ENDIAN != .Little {
-			#panic("json: gap_match_len requires a little-endian target")
+		if n < 3 || n > GAP_MAX || !gap_equal(p, e, n) || p[n] <= ' ' {
+			return nil
 		}
-		k := u64(n)
-		if k <= 16 {
-			if k >= 8 {
-				if ((kernel.load8(p) ~ kernel.load8(e)) | (kernel.load8(p[k - 8:]) ~ kernel.load8(e[k - 8:]))) != 0 || p[k] <= ' ' {
-					return nil
-				}
-				return p[k:]
-			}
-			if k < 3 {
-				return nil
-			}
-			wp := kernel.load8(p)
-			mask := (~u64(0)) >> (((8 - k) << 3) & 63)
-			if ((wp ~ kernel.load8(e)) & mask) != 0 || u8(wp >> ((k << 3) & 63)) <= ' ' {
-				return nil
-			}
-			return p[k:]
-		}
-		if k <= 32 {
-			a := simd.bit_xor(kernel.load16(p), kernel.load16(e))
-			b := simd.bit_xor(kernel.load16(p[k - 16:]), kernel.load16(e[k - 16:]))
-			if !kernel.all_zero(simd.bit_or(a, b)) || p[k] <= ' ' {
-				return nil
-			}
-			return p[k:]
-		}
-		if k <= GAP_MAX {
-			a := simd.bit_xor(kernel.load16(p), kernel.load16(e))
-			b := simd.bit_xor(kernel.load16(p[16:]), kernel.load16(e[16:]))
-			c := simd.bit_xor(kernel.load16(p[k - 32:]), kernel.load16(e[k - 32:]))
-			d := simd.bit_xor(kernel.load16(p[k - 16:]), kernel.load16(e[k - 16:]))
-			if !kernel.all_zero(simd.bit_or(simd.bit_or(a, b), simd.bit_or(c, d))) || p[k] <= ' ' {
-				return nil
-			}
-			return p[k:]
-		}
-		return nil
+		return p[n:]
 	} else {
 		#unroll for k in 3 ..= GAP_MAX {
 			if n == k {
@@ -382,9 +364,18 @@ gap_learn :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), m: u6
 	lo := w.gap_lo
 	n := at(w, r) - lo
 	if n <= GAP_MAX && lo <= u64(max(u32)) {
+		key_n := intrinsics.ptr_sub(q, p) - 2
+		// `expected_at` accepts non-ASCII UTF-8 keys; skip learning them so `gap_match` always emits `SPELLING_ASCII`.
+		when .Expects in C {
+			for b in p[1:1 + key_n] {
+				if b >= 0x80 {
+					return
+				}
+			}
+		}
 		key_off := at(w, p) - lo
 		nl := key_off > 0 && (w.base[lo] == '\n' || (key_off >= 2 && w.base[lo] == '\r' && w.base[lo + 1] == '\n'))
-		s^ = {u32(lo), u8(n), {offset = u8(key_off), newline = nl}, u8(intrinsics.ptr_sub(q, p) - 2), {relearns = s.miss.relearns + 1}}
+		s^ = {u32(lo), u8(n), {offset = u8(key_off), newline = nl}, u8(key_n), {relearns = s.miss.relearns + 1}}
 		when .Expects in C {
 			if e := &w.hooks.expected[m & (len(hook.Expected_Memo) - 1)]; e[0] == m {
 				e[0] = NO_SLOT

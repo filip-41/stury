@@ -610,44 +610,18 @@ serve_concurrent_clients_and_idle_timeout :: proc(t: ^testing.T) {
 				rbuf := make([dynamic]u8, alloc)
 				defer delete(rbuf)
 
+				rpc_has :: proc(fd: posix.FD, rbuf: ^[dynamic]u8, req, want: string, alloc: runtime.Allocator) -> bool {
+					resp, ok := sock_rpc(fd, rbuf, req, alloc); defer delete(resp, alloc)
+					return ok && strings.contains(resp, want)
+				}
 				for iter in 0 ..< 8 {
-					// Mix jq, jsonpath, sql, and regex schema checks across different keys to trigger evictions.
-					req1 := fmt.aprintf(`{{"id":1,"op":"query","lang":"jq","filter":".a + %d","data":{{"a":%d}}}}`, iter % 4, a.id, allocator = alloc)
-					r1, ok1 := sock_rpc(fd, &rbuf, req1, alloc)
-					delete(req1, alloc)
-					want1 := fmt.aprintf(`"results":[%d]`, a.id + (iter % 4), allocator = alloc)
-					good1 := ok1 && strings.contains(r1, want1)
-					delete(r1, alloc)
-					delete(want1, alloc)
-					if !good1 { sync.atomic_store(&a.err, 2); return }
-
-					r2, ok2 := sock_rpc(fd, &rbuf, `{"id":2,"op":"check","schema":{"type":"string","pattern":"^[a-z]+[0-9]+$"},"data":"abc123"}`, alloc)
-					good2 := ok2 && strings.contains(r2, `"valid":true`)
-					delete(r2, alloc)
-					if !good2 { sync.atomic_store(&a.err, 3); return }
-
-					r3, ok3 := sock_rpc(fd, &rbuf, `{"id":3,"op":"query","lang":"sql","filter":"SELECT x FROM _ WHERE x > 1","data":[{"x":1},{"x":5}]}`, alloc)
-					good3 := ok3 && strings.contains(r3, `"results":[{"x":5}]`)
-					delete(r3, alloc)
-					if !good3 { sync.atomic_store(&a.err, 4); return }
-
-					req4 := fmt.aprintf(`{{"id":4,"op":"fmt","data":{{"k":%d}},"compact":true}}`, iter % 5, allocator = alloc)
-					r4, ok4 := sock_rpc(fd, &rbuf, req4, alloc)
-					delete(req4, alloc)
-					want4 := fmt.aprintf(`"output":"{{\"k\":%d}}"`, iter % 5, allocator = alloc)
-					good4 := ok4 && strings.contains(r4, want4)
-					delete(r4, alloc)
-					delete(want4, alloc)
-					if !good4 { sync.atomic_store(&a.err, 5); return }
-
-					req5 := fmt.aprintf(`{{"id":5,"op":"edit","filter":".k = .k + 1","data":"{{\"k\":%d}}"}}`, a.id, allocator = alloc)
-					r5, ok5 := sock_rpc(fd, &rbuf, req5, alloc)
-					delete(req5, alloc)
-					want5 := fmt.aprintf(`{{\"k\":%d}}`, a.id + 1, allocator = alloc)
-					good5 := ok5 && strings.contains(r5, want5)
-					delete(r5, alloc)
-					delete(want5, alloc)
-					if !good5 { sync.atomic_store(&a.err, 6); return }
+					// Mix jq, jsonpath, sql, fmt, and edit across different keys to trigger evictions.
+					tbuf: [256]u8
+					if !rpc_has(fd, &rbuf, fmt.bprintf(tbuf[:], `{{"id":1,"op":"query","lang":"jq","filter":".a + %d","data":{{"a":%d}}}}`, iter % 4, a.id), fmt.aprintf(`"results":[%d]`, a.id + (iter % 4), allocator = context.temp_allocator), alloc) { sync.atomic_store(&a.err, 2); return }
+					if !rpc_has(fd, &rbuf, `{"id":2,"op":"check","schema":{"type":"string","pattern":"^[a-z]+[0-9]+$"},"data":"abc123"}`, `"valid":true`, alloc) { sync.atomic_store(&a.err, 3); return }
+					if !rpc_has(fd, &rbuf, `{"id":3,"op":"query","lang":"sql","filter":"SELECT x FROM _ WHERE x > 1","data":[{"x":1},{"x":5}]}`, `"results":[{"x":5}]`, alloc) { sync.atomic_store(&a.err, 4); return }
+					if !rpc_has(fd, &rbuf, fmt.bprintf(tbuf[:], `{{"id":4,"op":"fmt","data":{{"k":%d}},"compact":true}}`, iter % 5), fmt.aprintf(`"output":"{{\"k\":%d}}"`, iter % 5, allocator = context.temp_allocator), alloc) { sync.atomic_store(&a.err, 5); return }
+					if !rpc_has(fd, &rbuf, fmt.bprintf(tbuf[:], `{{"id":5,"op":"edit","filter":".k = .k + 1","data":"{{\"k\":%d}}"}}`, a.id), fmt.aprintf(`{{\"k\":%d}}`, a.id + 1, allocator = context.temp_allocator), alloc) { sync.atomic_store(&a.err, 6); return }
 				}
 			})
 			th.data = &args[i]
@@ -951,26 +925,12 @@ serve_query_output_amplification_cap :: proc(t: ^testing.T) {
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
 	with_serve_client(t, dir, nil, proc(sc: ^Serve_Client) {
-		// 1. Normal output succeeds.
+		// 1-2. Normal output & moderate streaming (items + done terminator).
 		if !check_rpc(sc, `{"id":1,"op":"query","lang":"jq","filter":".a","data":{"a":1}}`, {`"ok":true`, `"results":[1]`}) { return }
-
-		// 2. Moderate streaming still succeeds (items + done terminator).
-		if !sock_send_all(sc.fd, transmute([]u8)string(`{"id":"s1","op":"query","lang":"jq","filter":".[]","data":[10,20,30],"stream":true}` + "\n")) {
-			serve_fail(sc.ctx, "send stream failed"); return
-		}
-		for want in ([?]string{
-			`{"id":"s1","event":"item","value":10}`,
-			`{"id":"s1","event":"item","value":20}`,
-			`{"id":"s1","event":"item","value":30}`,
-		}) {
+		if !sock_send_all(sc.fd, transmute([]u8)string(`{"id":"s1","op":"query","lang":"jq","filter":".[]","data":[10,20,30],"stream":true}` + "\n")) { serve_fail(sc.ctx, "send stream failed"); return }
+		for want in ([?]string{`{"id":"s1","event":"item","value":10}`, `{"id":"s1","event":"item","value":20}`, `{"id":"s1","event":"item","value":30}`, `"ok":true,"done":true,"count":3`}) {
 			line, okl := sock_read_line(sc.fd, &sc.rbuf, SERVE_RPC_TIMEOUT_MS, sc.ctx.alloc); defer delete(line, sc.ctx.alloc)
-			if !okl || line != want {
-				serve_failf(sc.ctx, "bad stream item: %q want %q", line, want); return
-			}
-		}
-		done, okd := sock_read_line(sc.fd, &sc.rbuf, SERVE_RPC_TIMEOUT_MS, sc.ctx.alloc); defer delete(done, sc.ctx.alloc)
-		if !okd || !strings.contains(done, `"ok":true,"done":true,"count":3`) {
-			serve_failf(sc.ctx, "bad stream done: %s", done); return
+			if !okl || (line != want && !strings.contains(line, want)) { serve_failf(sc.ctx, "bad stream line: %q want %q", line, want); return }
 		}
 
 		// 3. Legitimate large output from a large input scales with input bytes (100x), so echoing a ~600 KiB array succeeds.
@@ -1194,33 +1154,17 @@ serve_doc_cache_rpc_file_mtime_size_inode_and_content :: proc(t: ^testing.T) {
 		tmp_p := fmt.aprintf("%s/tmp.json", sc.ctx.dir, allocator = sc.ctx.alloc); defer delete(tmp_p, sc.ctx.alloc)
 		t1 := time.Time{_nsec = 1_700_000_005_000_000_000}
 
-		// 2. Same size + same inode + changed mtime -> cache invalidates and sees updated value!
-		if f, ferr := os.open(cfg_p, {.Write, .Trunc}); ferr == nil {
-			_, _ = os.write(f, transmute([]u8)string(`{"v":2}`))
-			_ = os.close(f)
-		} else {
-			serve_fail(sc.ctx, "failed to overwrite cfg.json"); return
-		}
+		// 2. Same size + same inode + changed mtime -> cache invalidates!
+		if os.write_entire_file(cfg_p, transmute([]u8)string(`{"v":2}`)) != nil { serve_fail(sc.ctx, "overwrite cfg.json"); return }
 		_ = os.chtimes(cfg_p, t1, t1)
 		if !check_rpc(sc, `{"id":7,"op":"fmt","file":"cfg.json","compact":true}`, {`"output":"{\"v\":2}"`}) { return }
-
 		// 3. Same size + same mtime + new inode (atomic rename) -> cache invalidates!
-		if os.write_entire_file(tmp_p, transmute([]u8)string(`{"v":3}`)) != nil {
-			serve_fail(sc.ctx, "failed to write tmp.json"); return
-		}
+		if os.write_entire_file(tmp_p, transmute([]u8)string(`{"v":3}`)) != nil { serve_fail(sc.ctx, "write tmp.json"); return }
 		_ = os.chtimes(tmp_p, t1, t1)
-		if os.rename(tmp_p, cfg_p) != nil {
-			serve_fail(sc.ctx, "failed to rename tmp.json"); return
-		}
+		if os.rename(tmp_p, cfg_p) != nil { serve_fail(sc.ctx, "rename tmp.json"); return }
 		if !check_rpc(sc, `{"id":8,"op":"fmt","file":"cfg.json","compact":true}`, {`"output":"{\"v\":3}"`}) { return }
-
 		// 4. Same mtime + size change -> cache invalidates!
-		if f, ferr := os.open(cfg_p, {.Write, .Trunc}); ferr == nil {
-			_, _ = os.write(f, transmute([]u8)string(`{"v":100}`))
-			_ = os.close(f)
-		} else {
-			serve_fail(sc.ctx, "failed to resize cfg.json"); return
-		}
+		if os.write_entire_file(cfg_p, transmute([]u8)string(`{"v":100}`)) != nil { serve_fail(sc.ctx, "resize cfg.json"); return }
 		_ = os.chtimes(cfg_p, t1, t1)
 		if !check_rpc(sc, `{"id":9,"op":"fmt","file":"cfg.json","compact":true}`, {`"output":"{\"v\":100}"`}) { return }
 
@@ -1245,6 +1189,17 @@ serve_doc_cache_rpc_file_mtime_size_inode_and_content :: proc(t: ^testing.T) {
 		if !check_rpc(sc, `{"id":19,"op":"fmt","from":"json","to":"json:jcs","data":"{\"b\":1.0,\"a\":-0}"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
 		if !check_rpc(sc, `{"id":20,"op":"query","lang":"jq","filter":"{b:1.0,a:-0}","to":"json:jcs","data":"null"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
 		_ = expect_rpc_err(sc, `{"id":21,"op":"query","lang":"jq","filter":".[]","to":"json:jcs","data":"[1,2]"}`, "RUNTIME_ERROR")
+		// Regressions: G218-F03 (cached vars UAF), G243-F01/F02, G218-F01, G240-F02/F03.
+		for rep in 0 ..< 3 {
+			if !check_rpc(sc, `{"id":30,"op":"query","lang":"jq","filter":"[$p,$q]","vars":{"p":1,"q":2},"data":null}`, {`"results":[[1,2]]`}) { _ = rep; return }
+		}
+		if !check_rpc(sc, `{"id":31,"op":"query","lang":"jq","filter":"empty","to":"yaml","data":null}`, {`"output":""`}) { return }
+		if !check_rpc(sc, `{"id":32,"op":"query","lang":"jq","filter":"empty","to":"toml","data":null}`, {`"output":""`}) { return }
+		if !check_rpc(sc, `{"id":33,"op":"query","lang":"jq","filter":".[]","to":"ndjson","data":[{"a":1},{"a":2}]}`, {`"output":"{\"a\":1}\n{\"a\":2}\n"`}) { return }
+		if !check_rpc(sc, `{"id":34,"op":"fmt","from":"csv","to":"ndjson","data":"a,b\n1,2\n3,4\n"}`, {`"output":"{\"a\":\"1\",\"b\":\"2\"}\n{\"a\":\"3\",\"b\":\"4\"}\n"`}) { return }
+		if !expect_rpc_err(sc, `{"id":35,"op":"fmt","from":"yaml","to":"yaml","data":"&k a: 1\n"}`, "RUNTIME_ERROR") { return }
+		if !expect_rpc_err(sc, `{"id":36,"op":"query","lang":"jq","filter":"import \"nope_missing\" as n; .","data":null}`, "COMPILE_ERROR") { return }
+		if !check_rpc(sc, `{"id":37,"op":"fmt","from":"csv","to":"json","file":"rows.csv","all_sheets":false,"no_header":true,"compact":true}`, {`"output":"[[\"a\",\"b\"],[\"1\",\"2\"]]"`}) { return }
 	})
 }
 

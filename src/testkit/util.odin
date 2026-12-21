@@ -6,7 +6,6 @@ import "stury:testkit/util"
 Failing :: util.Failing
 failing_allocator :: util.failing_allocator
 unknown_allocator :: util.unknown_allocator
-Sweep :: util.Sweep
 sweep_failures :: util.sweep_failures
 Poisoning :: util.Poisoning
 POISON :: util.POISON

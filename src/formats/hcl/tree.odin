@@ -16,7 +16,7 @@ NIL :: u32(max(u32))
 @(private = "file")
 NODE_BYTES :: 20
 @(private = "file")
-MAX_RESERVED_NODES :: 1 << 20
+MAX_RESERVED_NODES :: 1 << 16 when size_of(int) == 4 else 1 << 20
 @(private)
 INDEXED_AFTER :: 16
 @(private = "file")
@@ -42,7 +42,7 @@ Node_Meta :: bit_field u8 {
 
 @(private)
 Comment :: struct {
-	lo:       u64,
+	lo:       u32,
 	n:        u32,
 	spelling: u16, // `tape.fact_spelling(lead, tail)`: `#`=(1,0), `//`=(2,0), `/* */`=(2,2)
 }
@@ -77,14 +77,15 @@ Hcl_Node :: struct {
 
 @(private)
 Key_Span :: struct {
-	lo:       u64,
+	lo:       u32,
 	n:        u32,
 	spelling: u16,
 }
 
 @(private)
 key_token :: #force_inline proc "contextless" (n: ^Hcl_Node) -> tape.Token {
-	return {lo = n.key_lo, n = n.key_n, kind = .String, role = .Key, spelling = n.key_spelling}
+	kind := tape.Kind.Plain if (n.key_spelling & SPELLING_EXPR_KEY) != 0 else tape.Kind.String
+	return {lo = n.key_lo, n = n.key_n, kind = kind, role = .Key, spelling = n.key_spelling}
 }
 
 @(private)
@@ -109,20 +110,22 @@ Hcl_Tree :: struct {
 	keyed:     int,
 	max_depth: u64,
 	max_nodes: u64,
+	seed:      u64,
 	deepest:   u32,
 }
 
 @(private)
-tree_init :: proc(t: ^Hcl_Tree, src: []u8, max_depth, max_nodes: u64, allocator: runtime.Allocator, pre_size := true) -> bool {
+tree_init :: proc(t: ^Hcl_Tree, src: []u8, max_depth, max_nodes, seed: u64, allocator: runtime.Allocator, pre_size := true) -> bool {
 	t^ = {
 		allocator = allocator,
 		src       = src,
 		max_depth = max_depth,
 		max_nodes = max_nodes,
+		seed      = seed,
 	}
 	cap_nodes := (min(len(src) / NODE_BYTES, MAX_RESERVED_NODES) + 16) if pre_size else 16
-	if max_nodes > 0 && u64(cap_nodes) > max_nodes + 16 {
-		cap_nodes = int(min(max_nodes + 16, u64(MAX_RESERVED_NODES)))
+	if max_nodes > 0 && max_nodes < u64(MAX_RESERVED_NODES) && u64(cap_nodes) > max_nodes + 16 {
+		cap_nodes = int(max_nodes + 16)
 	}
 	err: runtime.Allocator_Error
 	t.nodes, err = runtime.non_zero_make_dynamic_array_len_cap([dynamic]Hcl_Node, 0, cap_nodes, allocator)
@@ -151,63 +154,17 @@ tree_destroy :: proc(t: ^Hcl_Tree) {
 	t^ = {}
 }
 
-// 2-bit per-key Bloom mask for fast negative child-lookup filtering on small and medium objects.
-@(private = "file")
-bloom_bits :: #force_inline proc "contextless" (name: string) -> u64 #no_bounds_check {
-	n := len(name)
-	p := raw_data(name)
-	h: u64
-	if n >= 4 {
-		h = u64(intrinsics.unaligned_load((^u32)(p))) | (u64(intrinsics.unaligned_load((^u32)(p[n - 4:]))) << 32)
-	} else if n > 0 {
-		h = u64(p[0]) | (u64(p[n >> 1]) << 8) | (u64(p[n - 1]) << 16)
-	}
-	h = (h ~ u64(n)) * 0x9e3779b97f4a7c15
-	return (u64(1) << (h >> 58)) | (u64(1) << ((h >> 52) & 63))
-}
-
-// Word-at-a-time multiplicative hash of `(parent, name)` matching `toml/tree.odin`.
-@(private = "file")
-name_hash :: #force_inline proc "contextless" (parent: u32, name: string) -> u64 #no_bounds_check {
-	fold :: #force_inline proc "contextless" (x, y: u64) -> u64 {
-		product := u128(x) * u128(y)
-		return u64(product) ~ u64(product >> 64)
-	}
-	word :: #force_inline proc "contextless" (p: [^]u8, $T: typeid) -> u64 {
-		return u64(intrinsics.unaligned_load((^T)(p)))
-	}
-	n := len(name)
-	p := raw_data(name)
-	h := u64(parent) * 0x9e3779b97f4a7c15 + u64(n)
-	a, b: u64
-	switch {
-	case n > 16:
-		i := 0
-		for ; n - i > 16; i += 16 {
-			h = fold(word(p[i:], u64) ~ 0xa0761d6478bd642f, word(p[i + 8:], u64) ~ h)
-		}
-		a, b = word(p[n - 16:], u64), word(p[n - 8:], u64)
-	case n >= 8:
-		a, b = word(p, u64), word(p[n - 8:], u64)
-	case n >= 4:
-		a, b = word(p, u32), word(p[n - 4:], u32)
-	case n > 0:
-		a = u64(p[0]) << 16 | u64(p[n >> 1]) << 8 | u64(p[n - 1])
-	}
-	return fold(a ~ 0xe7037ed1a0b428db, b ~ h ~ 0x8ebc6af09c88c6e3)
-}
-
 @(private = "file")
 key_bloom_bits :: #force_inline proc "contextless" (t: ^Hcl_Tree, k: Key_Span) -> u64 #no_bounds_check {
 	if intrinsics.expect((k.spelling & tape.SPELLING_DECODE) == 0, true) {
-		return bloom_bits(string(t.src[k.lo:][:k.n]))
+		return config.bloom_bits(string(t.src[k.lo:][:k.n]), t.seed)
 	}
 	return key_bloom_bits_decoded(t, k)
 }
 
 @(private = "file", cold)
 key_bloom_bits_decoded :: #force_no_inline proc "contextless" (t: ^Hcl_Tree, k: Key_Span) -> u64 #no_bounds_check {
-	st := config.quoted_stream_init(t.src, {lo = k.lo, n = k.n, kind = .String, spelling = k.spelling}, .Hcl)
+	st := config.quoted_stream_init(t.src, {lo = u64(k.lo), n = k.n, kind = .String, spelling = k.spelling}, .Hcl)
 	first: [4]u8
 	tail: [4]u8
 	total := 0
@@ -232,14 +189,14 @@ key_bloom_bits_decoded :: #force_no_inline proc "contextless" (t: ^Hcl_Tree, k: 
 	} else if total > 0 {
 		h = u64(first[0]) | (u64(first[total >> 1]) << 8) | (u64(first[total - 1]) << 16)
 	}
-	h = (h ~ u64(total)) * 0x9e3779b97f4a7c15
+	h = (h ~ u64(total) ~ t.seed) * 0x9e3779b97f4a7c15
 	return (u64(1) << (h >> 58)) | (u64(1) << ((h >> 52) & 63))
 }
 
 @(private = "file")
 key_tag :: #force_inline proc "contextless" (t: ^Hcl_Tree, parent: u32, k: Key_Span) -> u32 #no_bounds_check {
 	if intrinsics.expect((k.spelling & tape.SPELLING_DECODE) == 0, true) {
-		return u32(name_hash(parent, string(t.src[k.lo:][:k.n])) >> 32)
+		return u32(config.name_hash(parent, string(t.src[k.lo:][:k.n]), t.seed) >> 32)
 	}
 	return key_tag_decoded(t, parent, k)
 }
@@ -254,7 +211,7 @@ key_tag_decoded :: #force_no_inline proc "contextless" (t: ^Hcl_Tree, parent: u3
 	word :: #force_inline proc "contextless" (p: [^]u8) -> u64 {
 		return intrinsics.unaligned_load((^u64)(p))
 	}
-	tok := tape.Token{lo = k.lo, n = k.n, kind = .String, spelling = k.spelling}
+	tok := tape.Token{lo = u64(k.lo), n = k.n, kind = .String, spelling = k.spelling}
 	st := config.quoted_stream_init(t.src, tok, .Hcl)
 	small: [16]u8 = ---
 	total := 0
@@ -272,9 +229,9 @@ key_tag_decoded :: #force_no_inline proc "contextless" (t: ^Hcl_Tree, parent: u3
 		total += len(piece)
 	}
 	if total <= 16 {
-		return u32(name_hash(parent, string(small[:total])) >> 32)
+		return u32(config.name_hash(parent, string(small[:total]), t.seed) >> 32)
 	}
-	h := u64(parent) * 0x9e3779b97f4a7c15 + u64(total)
+	h := (u64(parent) * 0x9e3779b97f4a7c15 + u64(total)) ~ t.seed
 	st2 := config.quoted_stream_init(t.src, tok, .Hcl)
 	blk: [16]u8 = ---
 	last16: [16]u8 = ---
@@ -309,7 +266,7 @@ same_key_str :: #force_inline proc "contextless" (t: ^Hcl_Tree, k: Key_Span, nam
 	if intrinsics.expect((k.spelling & tape.SPELLING_DECODE) == 0, true) {
 		return int(k.n) == len(name) && string(t.src[k.lo:][:k.n]) == name
 	}
-	st := config.quoted_stream_init(t.src, {lo = k.lo, n = k.n, kind = .String, spelling = k.spelling}, .Hcl)
+	st := config.quoted_stream_init(t.src, {lo = u64(k.lo), n = k.n, kind = .String, spelling = k.spelling}, .Hcl)
 	pos := 0
 	for {
 		piece, ok := config.quoted_stream_next(&st)
@@ -337,54 +294,15 @@ same_key_span :: #force_inline proc "contextless" (t: ^Hcl_Tree, a, b: Key_Span)
 		return a.n == 0 || (sa[0] == sb[0] && string(sa) == string(sb))
 	}
 	return config.stream_quoted_same_text(
-		t.src, {lo = a.lo, n = a.n, kind = .String, spelling = a.spelling},
-		t.src, {lo = b.lo, n = b.n, kind = .String, spelling = b.spelling},
+		t.src, {lo = u64(a.lo), n = a.n, kind = .String, spelling = a.spelling},
+		t.src, {lo = u64(b.lo), n = b.n, kind = .String, spelling = b.spelling},
 		.Hcl,
 	)
 }
 
-@(private = "file", cold)
-index_grow :: #force_no_inline proc(t: ^Hcl_Tree, need: int) -> bool #no_bounds_check {
-	old := t.index
-	target := max(len(old) * 2, INDEX_SLOTS)
-	for 4 * (t.indexed + need) > 3 * target {
-		target *= 2
-	}
-	grown, err := make([]u64, target, t.allocator)
-	if err != nil || len(grown) < target {
-		delete(grown, t.allocator)
-		return false
-	}
-	mask := target - 1
-	for slot in old {
-		if slot != 0 {
-			i := int(u32(slot >> 32)) & mask
-			for grown[i] != 0 {
-				i = (i + 1) & mask
-			}
-			grown[i] = slot
-		}
-	}
-	delete(old, t.allocator)
-	t.index = grown
-	return true
-}
-
 @(private = "file")
 index_put_tag :: #force_inline proc(t: ^Hcl_Tree, child_id, tag: u32) -> bool #no_bounds_check {
-	if len(t.index) == 0 || 4 * (t.indexed + 1) > 3 * len(t.index) {
-		if !index_grow(t, 1) {
-			return false
-		}
-	}
-	mask := len(t.index) - 1
-	i := int(tag) & mask
-	for t.index[i] != 0 {
-		i = (i + 1) & mask
-	}
-	t.index[i] = (u64(tag) << 32) | u64(child_id + 1)
-	t.indexed += 1
-	return true
+	return config.tag_index_put(&t.index, &t.indexed, child_id, tag, INDEX_SLOTS, t.allocator)
 }
 
 @(private = "file")
@@ -405,6 +323,17 @@ index_replace :: proc "contextless" (t: ^Hcl_Tree, old_id, new_id, tag: u32) #no
 	}
 }
 
+@(private = "file")
+tag_slot_insert :: #force_inline proc "contextless" (index: []u64, indexed: ^int, id, tag: u32) #no_bounds_check {
+	mask := len(index) - 1
+	i := int(tag) & mask
+	for index[i] != 0 {
+		i = (i + 1) & mask
+	}
+	index[i] = (u64(tag) << 32) | u64(id + 1)
+	indexed^ += 1
+}
+
 @(private = "file", cold)
 promote_parent_index :: #force_no_inline proc(t: ^Hcl_Tree, parent_id: u32) -> bool #no_bounds_check {
 	p := &t.nodes[parent_id]
@@ -413,21 +342,15 @@ promote_parent_index :: #force_no_inline proc(t: ^Hcl_Tree, parent_id: u32) -> b
 	}
 	need := int(p.count)
 	if len(t.index) == 0 || 4 * (t.indexed + need) > 3 * len(t.index) {
-		if !index_grow(t, need) {
+		if !config.tag_index_grow(&t.index, t.indexed, need, INDEX_SLOTS, t.allocator) {
 			return false
 		}
 	}
-	mask := len(t.index) - 1
 	cid := p.first
 	for cid != NIL {
 		nd := &t.nodes[cid]
-		tag := key_tag(t, parent_id, {nd.key_lo, nd.key_n, nd.key_spelling})
-		i := int(tag) & mask
-		for t.index[i] != 0 {
-			i = (i + 1) & mask
-		}
-		t.index[i] = (u64(tag) << 32) | u64(cid + 1)
-		t.indexed += 1
+		tag := key_tag(t, parent_id, {u32(nd.key_lo), nd.key_n, nd.key_spelling})
+		tag_slot_insert(t.index, &t.indexed, cid, tag)
 		cid = nd.next
 	}
 	p.meta.indexed = true
@@ -447,7 +370,7 @@ find_child_for_insert :: proc(t: ^Hcl_Tree, parent_id: u32, k: Key_Span) -> (cid
 		cur := p.first
 		for cur != NIL {
 			nd := &t.nodes[cur]
-			if same_key_span(t, {nd.key_lo, nd.key_n, nd.key_spelling}, k) {
+			if same_key_span(t, {u32(nd.key_lo), nd.key_n, nd.key_spelling}, k) {
 				return cur, bits, 0, false
 			}
 			cur = nd.next
@@ -464,7 +387,7 @@ find_child_for_insert :: proc(t: ^Hcl_Tree, parent_id: u32, k: Key_Span) -> (cid
 		if u32(slot >> 32) == tag {
 			id := u32(slot) - 1
 			nd := &t.nodes[id]
-			if nd.parent == parent_id && same_key_span(t, {nd.key_lo, nd.key_n, nd.key_spelling}, k) {
+			if nd.parent == parent_id && same_key_span(t, {u32(nd.key_lo), nd.key_n, nd.key_spelling}, k) {
 				return id, bits, tag, true
 			}
 		}
@@ -472,36 +395,48 @@ find_child_for_insert :: proc(t: ^Hcl_Tree, parent_id: u32, k: Key_Span) -> (cid
 }
 
 // Looks up a direct keyed child of `parent_id` by decoded string `name` (used by `records` path lookup).
+// Prefers a literal key over a `SPELLING_EXPR_KEY` match when both share the same text.
 @(private)
 find_child_str :: proc "contextless" (t: ^Hcl_Tree, parent_id: u32, name: string) -> u32 #no_bounds_check {
 	p := &t.nodes[parent_id]
-	bits := bloom_bits(name)
+	bits := config.bloom_bits(name, t.seed)
 	if (p.bloom & bits) != bits {
 		return NIL
 	}
+	expr_hit := NIL
 	if !p.meta.indexed {
 		cid := p.first
 		for cid != NIL {
 			nd := &t.nodes[cid]
-			if same_key_str(t, {nd.key_lo, nd.key_n, nd.key_spelling}, name) {
-				return cid
+			if same_key_str(t, {u32(nd.key_lo), nd.key_n, nd.key_spelling}, name) {
+				if (nd.key_spelling & SPELLING_EXPR_KEY) == 0 {
+					return cid
+				}
+				if expr_hit == NIL {
+					expr_hit = cid
+				}
 			}
 			cid = nd.next
 		}
-		return NIL
+		return expr_hit
 	}
-	tag := u32(name_hash(parent_id, name) >> 32)
+	tag := u32(config.name_hash(parent_id, name, t.seed) >> 32)
 	mask := len(t.index) - 1
 	for i := int(tag) & mask;; i = (i + 1) & mask {
 		slot := t.index[i]
 		if slot == 0 {
-			return NIL
+			return expr_hit
 		}
 		if u32(slot >> 32) == tag {
 			cid := u32(slot) - 1
 			nd := &t.nodes[cid]
-			if nd.parent == parent_id && same_key_str(t, {nd.key_lo, nd.key_n, nd.key_spelling}, name) {
-				return cid
+			if nd.parent == parent_id && same_key_str(t, {u32(nd.key_lo), nd.key_n, nd.key_spelling}, name) {
+				if (nd.key_spelling & SPELLING_EXPR_KEY) == 0 {
+					return cid
+				}
+				if expr_hit == NIL {
+					expr_hit = cid
+				}
 			}
 		}
 	}
@@ -549,7 +484,7 @@ link_child :: #force_inline proc(t: ^Hcl_Tree, parent_id, child_id: u32, keyed: 
 	if keyed {
 		p.bloom |= bits
 		if p.meta.indexed {
-			use_tag := tag if has_tag else key_tag(t, parent_id, {c.key_lo, c.key_n, c.key_spelling})
+			use_tag := tag if has_tag else key_tag(t, parent_id, {u32(c.key_lo), c.key_n, c.key_spelling})
 			if !index_put_tag(t, child_id, use_tag) {
 				return .No_Memory
 			}
@@ -576,7 +511,7 @@ insert_member :: proc(t: ^Hcl_Tree, parent_id: u32, key: Key_Span, val: tape.Tok
 	}
 	id, ref = alloc_node(t, Hcl_Node{
 		value        = val,
-		key_lo       = key.lo,
+		key_lo       = u64(key.lo),
 		key_n        = key.n,
 		key_spelling = key.spelling,
 		parent       = parent_id,
@@ -692,8 +627,8 @@ insert_block :: proc(t: ^Hcl_Tree, body_id: u32, type_key: Key_Span, labels: []K
 		if existing == NIL {
 			wrapper_depth := t.nodes[cur_parent].depth + 1
 			wid, wref := alloc_node(t, Hcl_Node{
-				value        = {lo = cur_key.lo, n = rem, kind = .Object, spelling = STYLE_IMPLICIT},
-				key_lo       = cur_key.lo,
+				value        = {lo = u64(cur_key.lo), n = rem, kind = .Object, spelling = STYLE_IMPLICIT},
+				key_lo       = u64(cur_key.lo),
 				key_n        = cur_key.n,
 				key_spelling = cur_key.spelling,
 				parent       = cur_parent,
@@ -728,7 +663,7 @@ insert_block :: proc(t: ^Hcl_Tree, body_id: u32, type_key: Key_Span, labels: []K
 	if existing == NIL {
 		bid, bref := alloc_node(t, Hcl_Node{
 			value        = {lo = open_brace_lo, kind = .Object, spelling = STYLE_BLOCK},
-			key_lo       = cur_key.lo,
+			key_lo       = u64(cur_key.lo),
 			key_n        = cur_key.n,
 			key_spelling = cur_key.spelling,
 			parent       = cur_parent,
@@ -781,19 +716,15 @@ insert_block :: proc(t: ^Hcl_Tree, body_id: u32, type_key: Key_Span, labels: []K
 
 	// First repeat of a single block: promote `existing` in-place to an `.Array` node `arr_id`
 	// WITHOUT changing `existing`'s ID so all of `existing`'s children & index entries remain valid!
-	if u64(ex.depth) + 1 > t.max_depth {
-		return NIL, .Too_Deep
-	}
 	if dref := bump_subtree_depth(t, existing); dref != .None {
 		return NIL, dref
 	}
 
 	arr_depth := t.nodes[cur_parent].depth + 1
-	ex_key := Key_Span{t.nodes[existing].key_lo, t.nodes[existing].key_n, t.nodes[existing].key_spelling}
+	ex_key := Key_Span{u32(t.nodes[existing].key_lo), t.nodes[existing].key_n, t.nodes[existing].key_spelling}
 	ex_next := t.nodes[existing].next
 	ex_lo := t.nodes[existing].value.lo
 
-	// Walk `cur_parent.first` on this rare promotion path to locate `existing`'s predecessor.
 	ex_prev := NIL
 	for cur := t.nodes[cur_parent].first; cur != NIL && cur != existing; cur = t.nodes[cur].next {
 		ex_prev = cur
@@ -801,7 +732,7 @@ insert_block :: proc(t: ^Hcl_Tree, body_id: u32, type_key: Key_Span, labels: []K
 
 	arr_id, aref := alloc_node(t, Hcl_Node{
 		value        = {lo = ex_lo, kind = .Array, spelling = STYLE_IMPLICIT},
-		key_lo       = ex_key.lo,
+		key_lo       = u64(ex_key.lo),
 		key_n        = ex_key.n,
 		key_spelling = ex_key.spelling,
 		parent       = cur_parent,
@@ -866,7 +797,6 @@ tree_rebuild_index_before :: proc(t: ^Hcl_Tree, limit: u32) #no_bounds_check {
 		t.index[i] = 0
 	}
 	t.indexed = 0
-	mask := len(t.index) - 1
 	for id := u32(0); id < limit; id += 1 {
 		nd := &t.nodes[id]
 		if !nd.meta.indexed {
@@ -876,13 +806,8 @@ tree_rebuild_index_before :: proc(t: ^Hcl_Tree, limit: u32) #no_bounds_check {
 		for cid != NIL {
 			if cid < limit {
 				c := &t.nodes[cid]
-				tag := key_tag(t, id, {c.key_lo, c.key_n, c.key_spelling})
-				i := int(tag) & mask
-				for t.index[i] != 0 {
-					i = (i + 1) & mask
-				}
-				t.index[i] = (u64(tag) << 32) | u64(cid + 1)
-				t.indexed += 1
+				tag := key_tag(t, id, {u32(c.key_lo), c.key_n, c.key_spelling})
+				tag_slot_insert(t.index, &t.indexed, cid, tag)
 			}
 			cid = t.nodes[cid].next
 		}
@@ -903,7 +828,7 @@ ensure_notes :: proc(t: ^Hcl_Tree, id: u32) -> (u32, bool) #no_bounds_check {
 }
 
 @(private)
-attach_heads :: proc(t: ^Hcl_Tree, id: u32, start, count: u32) -> bool #no_bounds_check {
+attach_range :: proc(t: ^Hcl_Tree, id: u32, start, count: u32, $FOOT: bool) -> bool #no_bounds_check {
 	if count == 0 {
 		return true
 	}
@@ -911,25 +836,16 @@ attach_heads :: proc(t: ^Hcl_Tree, id: u32, start, count: u32) -> bool #no_bound
 	if !ok {
 		return false
 	}
-	if t.notes[ni].heads == 0 {
-		t.notes[ni].head = start
-		t.notes[ni].heads = count
-	}
-	return true
-}
-
-@(private)
-attach_foots :: proc(t: ^Hcl_Tree, id: u32, start, count: u32) -> bool #no_bounds_check {
-	if count == 0 {
-		return true
-	}
-	ni, ok := ensure_notes(t, id)
-	if !ok {
-		return false
-	}
-	if t.notes[ni].foots == 0 {
-		t.notes[ni].foot = start
-		t.notes[ni].foots = count
+	when FOOT {
+		if t.notes[ni].foots == 0 {
+			t.notes[ni].foot = start
+			t.notes[ni].foots = count
+		}
+	} else {
+		if t.notes[ni].heads == 0 {
+			t.notes[ni].head = start
+			t.notes[ni].heads = count
+		}
 	}
 	return true
 }

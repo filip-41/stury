@@ -44,9 +44,13 @@ emit_inspect_json :: proc(
 	if emitted_docs^ > 0 && to_e.family == .Yaml {
 		if !out_stream_bytes(osink, transmute([]u8)string("---\n")) { return EXIT_USAGE }
 	}
-	wopts := make_write_opts(o, to_sp, 0 if o.compact else o.indent)
+	use_zero_indent := !o.compact && o.indent_set && o.indent == 0 && !o.tab && to_e.id == .Json && !o.to_jcs
+	wopts := make_write_opts(o, to_sp, 0 if o.compact else (1 if use_zero_indent else o.indent))
+	dst_w := out_stream_writer(osink)
+	zw := Zero_Indent_Writer{dst = dst_w}
+	if use_zero_indent { dst_w = zero_indent_writer(&zw) }
 	before := osink.total_written
-	_, ferr := engine.format_to(out_stream_writer(osink), json_bytes, json_sp, to_sp, {}, wopts, alloc)
+	_, ferr := engine.format_to(dst_w, json_bytes, json_sp, to_sp, {}, wopts, alloc)
 	if ferr != nil {
 		return report_format_error(ferr, disp, json_bytes, json_sp, osink, stderr_w, alloc, to_sp = to_sp)
 	}
@@ -73,7 +77,7 @@ run_inspect :: proc(
 	paths := input_paths_or_stdin(o)
 	multi := len(paths) > 1
 	if multi && o.has_to && o.to_render == .None {
-		if to_e, tok := engine.entry_of_spec(o.to_spec); tok && (o.to_jcs || to_e.tabular || .Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps) {
+		if to_e, tok := engine.entry_of_spec(o.to_spec); tok && is_single_doc_target(o, to_e, include_tabular = true) {
 			fmt.wprintf(stderr_w, "stury: error: --to %s can only hold one document (cannot emit multiple inspect outputs)\n", "json:jcs" if o.to_jcs else to_e.name)
 			return EXIT_USAGE
 		}

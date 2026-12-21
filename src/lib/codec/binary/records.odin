@@ -19,37 +19,13 @@ Detail_Codes :: struct {
 // Whether the text string key of `n` bytes at `q` of `src` matches the expected key at `b` for a `.Expects` hook.
 // Precondition: `q + n <= u64(len(src))`.
 expected_text :: #force_inline proc "contextless" (b: u64, src: []u8, q, n: u64) -> bool #no_bounds_check {
-	e := (^hook.Expected_Key)(uintptr(b))
-	if e.word != tape.key_word(n) || q + 8 > u64(len(src)) {
-		return false
-	}
-	p := raw_data(src)[q:]
-	if n <= 8 {
-		return (kernel.load8(p) ~ e.head) & e.tail == 0
-	}
-	return n <= 16 && kernel.load8(p) == e.head && kernel.load8(p[n - 8:]) == e.tail
+	return hook.expected_text_match(b, raw_data(src), u64(len(src)), q, n, true)
 }
 
 // Loads `n` (`0 < n < 16`) bytes within `src[:n]` and zero-pads remaining lanes. Little-endian only.
 @(require_results)
 short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> #simd[16]u8 #no_bounds_check {
-	when ODIN_ENDIAN != .Little {
-		#panic("binary.short_block requires little-endian")
-	}
-	low, high := u64(0), u64(0)
-	switch {
-	case n > 8:
-		low = u64(intrinsics.unaligned_load((^u64le)(src)))
-		high = u64(intrinsics.unaligned_load((^u64le)(src[n - 8:]))) >> (8 * u64(16 - n))
-	case n == 8:
-		low = u64(intrinsics.unaligned_load((^u64le)(src)))
-	case n >= 4:
-		low = u64(intrinsics.unaligned_load((^u32le)(src))) | u64(intrinsics.unaligned_load((^u32le)(src[n - 4:]))) << (8 * u64(n - 4))
-	case n > 0:
-		mid := n / 2
-		low = u64(src[0]) | u64(src[mid]) << (8 * u64(mid)) | u64(src[n - 1]) << (8 * u64(n - 1))
-	}
-	return transmute(#simd[16]u8)[2]u64{low, high}
+	return kernel.short_block16(src, n, 0)
 }
 
 // Walks `src` as a single binary item, refusing empty input and trailing bytes with `codes`.
@@ -121,6 +97,9 @@ walk_item :: #force_inline proc "contextless" (
 // Handles an oversized container count in a window (deferring to `s.claims` for whole-text parity) or parallel part (`whole`).
 count_short :: proc "contextless" (s: ^Piece, whole, i, hl, arg, pair: u64, codes: Detail_Codes) -> hook.Walk_Result {
 	if s != nil && s.more {
+		if s.skip_open {
+			return 0
+		}
 		need := max(u64) if arg > (max(u64) - i - hl) >> pair else i + hl + (arg << pair)
 		context = runtime.Context{allocator = s.claims.allocator}
 		if tape.try_append(&s.claims, [2]u64{i, need}) != nil {

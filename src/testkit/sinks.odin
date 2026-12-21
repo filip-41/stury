@@ -2,6 +2,7 @@ package testkit
 
 import "base:runtime"
 import "core:io"
+import "core:mem"
 
 // A sink that takes at most `limit` bytes of each write, which a writer that streams must go on writing from where it
 // stopped, and keeps what it took.
@@ -73,12 +74,22 @@ short_resize_allocator :: proc(s: ^Short_Resize_Alloc) -> runtime.Allocator {
 			s := (^Short_Resize_Alloc)(data)
 			if mode == .Resize || mode == .Resize_Non_Zeroed {
 				s.resizes += 1
-				if s.resizes > s.fail_after {
+				if s.resizes > s.fail_after && size > 64 {
+					tiny, err := runtime.mem_alloc_non_zeroed(64, max(alignment, 1), s.backing, loc)
+					if err != nil {
+						return nil, err
+					}
+					kept := min(old_size, 64)
 					if old_memory != nil {
+						if kept > 0 {
+							mem.copy(raw_data(tiny), old_memory, kept)
+						}
 						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
 					}
-					tiny, err := runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
-					return tiny, err
+					if mode == .Resize && kept < 64 {
+						mem.zero(&tiny[kept], 64 - kept)
+					}
+					return tiny, nil
 				}
 			}
 			return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)

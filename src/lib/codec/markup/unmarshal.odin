@@ -73,18 +73,9 @@ unmarshal_document :: proc(
 ) -> (err: tape.Error) {
 	ti := type_info_of(T)
 	before_buf: [BEFORE_ROOM]u8 = ---
-	before: []u8
-	before_heap := false
-	if ti.size > 0 {
-		if ti.size <= BEFORE_ROOM {
-			before = before_buf[:ti.size]
-		} else {
-			before = make([]u8, ti.size, tmp) or_return
-			before_heap = true
-		}
-		intrinsics.mem_copy_non_overlapping(raw_data(before), target, ti.size)
-	}
-	defer if before_heap { delete(before, tmp) }
+	before, before_heap, before_ok := typed.snapshot_bytes(target, ti.size, before_buf[:], tmp)
+	if !before_ok { return runtime.Allocator_Error.Out_Of_Memory }
+	defer if before_heap { runtime.mem_free_with_size(raw_data(before), len(before), tmp) }
 
 	cx := Doc_Cx{doc = doc, read = read, opts = opts, cfg = cfg, caller = caller, alloc = alloc, tmp = tmp, root_alloc = {backing = alloc}}
 	if .Owns_Src in doc.flags { cx.read.borrow_strings = false }

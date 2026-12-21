@@ -17,9 +17,7 @@ Key_Table :: struct {
 @(private)
 Key_Frame :: struct {
 	first:   u32,
-	object:  bool,
 	runs_lo: u32,
-	runs_hi: u32,
 }
 
 @(private = "file")
@@ -29,7 +27,7 @@ Key_Entry :: struct {
 	next: u32,
 }
 
-@(private = "file")
+@(private)
 NO_KEY :: max(u32)
 
 @(private = "file")
@@ -58,15 +56,15 @@ keys_reset :: proc(k: ^Key_Table) {
 }
 
 @(private)
-keys_open :: proc(k: ^Key_Table, object: bool, runs_lo: u32) -> bool {
-	n, err := append(&k.frames, Key_Frame{first = u32(len(k.keys)), object = object, runs_lo = runs_lo, runs_hi = runs_lo})
+keys_open :: proc(k: ^Key_Table, runs_lo: u32) -> bool {
+	n, err := append(&k.frames, Key_Frame{first = u32(len(k.keys)), runs_lo = runs_lo})
 	return err == nil && n == 1
 }
 
 @(private)
 keys_close :: proc(k: ^Key_Table) {
 	f := pop(&k.frames)
-	if !f.object || int(f.first) == len(k.keys) {
+	if int(f.first) == len(k.keys) {
 		return
 	}
 	mask := u32(len(k.heads) - 1)
@@ -98,16 +96,17 @@ keys_grow :: proc(k: ^Key_Table) -> bool {
 	return true
 }
 
-// Enters key `t` into the innermost mapping table, returning `(repeated, ok)`.
+// Enters key `t` into the innermost mapping table, returning `(hit, ok)` where `hit == NO_KEY` if newly inserted,
+// or the matched entry index in `k.keys` if already present.
 @(private)
-key_enter :: proc(k: ^Key_Table, t: tape.Token, src: []u8) -> (repeated, ok: bool) {
+key_enter :: proc(k: ^Key_Table, t: tape.Token, src: []u8) -> (hit: u32, ok: bool) {
 	f := k.frames[len(k.frames) - 1]
-	if !f.object || t.kind > .Plain {
-		return false, true
+	if t.kind > .Plain {
+		return NO_KEY, true
 	}
 	if 2 * (len(k.keys) + 2) > len(k.heads) {
 		if !keys_grow(k) {
-			return false, false
+			return NO_KEY, false
 		}
 	}
 	h := key_hash(src, t, k.seed)
@@ -115,15 +114,15 @@ key_enter :: proc(k: ^Key_Table, t: tape.Token, src: []u8) -> (repeated, ok: boo
 	for i := k.heads[h & mask]; i != NO_KEY && i >= f.first; i = k.keys[i].next {
 		e := k.keys[i]
 		if e.hash == h && tape.same_keys(&FORMATS[.Yaml_Merge], src, e.tok, src, t) {
-			return true, true
+			return i, true
 		}
 	}
 	slot := h & mask
 	idx := u32(len(k.keys))
 	entry := Key_Entry{tok = t, hash = h, next = k.heads[slot]}
 	if n, err := append(&k.keys, entry); err != nil || n != 1 {
-		return false, false
+		return NO_KEY, false
 	}
 	k.heads[slot] = idx
-	return false, true
+	return NO_KEY, true
 }

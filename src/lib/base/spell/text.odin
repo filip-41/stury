@@ -3,6 +3,17 @@ package spell
 import "base:intrinsics"
 import "stury:lib/base/kernel"
 
+// Whether `s` reads back as a bare `.name` identifier: ASCII letter or `_` first, then letters, digits, or `_`.
+@(require_results)
+is_simple_ident :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 { return false }
+	for c, i in transmute([]u8)s {
+		letter := (c | 0x20 >= 'a' && c | 0x20 <= 'z') || c == '_'
+		if !letter && (i == 0 || c - '0' >= 10) { return false }
+	}
+	return true
+}
+
 // UTF-8 bytes of U+FFFD.
 @(rodata)
 REPLACEMENT := [3]u8{0xEF, 0xBF, 0xBD}
@@ -43,6 +54,15 @@ ascii_eq_fold :: #force_inline proc "contextless" (a, b: string) -> bool #no_bou
 	return true
 }
 
+@(require_results)
+ascii_is_upper :: #force_inline proc "contextless" (c: u8) -> bool { return c >= 'A' && c <= 'Z' }
+@(require_results)
+ascii_is_lower :: #force_inline proc "contextless" (c: u8) -> bool { return c >= 'a' && c <= 'z' }
+@(require_results)
+ascii_to_upper :: #force_inline proc "contextless" (c: u8) -> u8 { return c - 32 if ascii_is_lower(c) else c }
+@(require_results)
+ascii_to_lower :: #force_inline proc "contextless" (c: u8) -> u8 { return c + 32 if ascii_is_upper(c) else c }
+
 // UTF-8 bytes of the leading BOM (U+FEFF).
 UTF8_BOM :: [3]u8{0xEF, 0xBB, 0xBF}
 
@@ -50,6 +70,12 @@ UTF8_BOM :: [3]u8{0xEF, 0xBB, 0xBF}
 @(require_results)
 bom_length :: #force_inline proc "contextless" (src: []u8) -> int {
 	return 3 if len(src) >= 3 && src[0] == UTF8_BOM[0] && src[1] == UTF8_BOM[1] && src[2] == UTF8_BOM[2] else 0
+}
+
+// First byte of `src` at or after `lo`, skipping a leading UTF-8 BOM only when `lo == 0`.
+@(require_results)
+text_start :: #force_inline proc "contextless" (src: []u8, lo: u64) -> u64 {
+	return u64(bom_length(src)) if lo == 0 else min(lo, u64(len(src)))
 }
 
 // End of the run of ASCII decimal digits at `p` (`p <= end`).
@@ -159,19 +185,6 @@ text_scan :: #force_no_inline proc "contextless" (src: []u8, q, n: u64, tolerate
 	if tolerate {
 		return -1, true
 	}
-	p := raw_data(text)
-	end := p[len(text):]
-	j := 0
-	for j < len(text) {
-		if text[j] < 0x80 {
-			j += 1
-			continue
-		}
-		r, step := kernel.utf8_step(p[j:], end)
-		if step != .Ok {
-			return j, false
-		}
-		j = int(intrinsics.ptr_sub(r, p))
-	}
-	return -1, false
+	at, _ := kernel.utf8_first_bad(raw_data(text), 0, len(text), len(text))
+	return at, false
 }

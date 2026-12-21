@@ -17,12 +17,12 @@ Dsv_Compose_Cx :: struct {
 	ov:              ^Overlay,
 	doc:             ^tape.Document,
 	src:             []u8,
-	opts:            Edit_Options,
+	opts:            edit.Options,
 	eol:             string,
 	splices:         ^[dynamic]edit.Splice,
 	allocator:       runtime.Allocator,
 	hdr_keys:        []string,
-	hdr_slots:       []u32, // open-addressing hash index over unique `hdr_keys` when `len(hdr_keys) > HEADER_HASH_MIN`
+	hdr_slots:       []u32, // open-addressing hash index over unique `hdr_keys` when `len(hdr_keys) > tape.SMALL_OBJECT`
 	row_cols:        []int, // reusable column->member index map for wide object rows
 	dopts:           tape.Dsv_Options,
 	tables:          Cell_Tables,
@@ -40,21 +40,16 @@ Row_Item :: struct {
 }
 
 @(private, require_results)
-commit_dsv :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runtime.Allocator) -> (Commit_Result, Edit_Error) {
-	table_cells := [Spec]Cells{.Csv = .Quoted, .Tsv = .Escaped, .Plain = .Bare}
+commit_dsv :: proc(ov: ^Overlay, spec: Spec, opts: edit.Options, allocator: runtime.Allocator) -> (edit.Commit_Result, Edit_Error) {
 	cx := Dsv_Compose_Cx {
 		ov    = ov,
-		doc   = ov.base if ov != nil else nil,
-		src   = ov.base.src if ov != nil && ov.base != nil else nil,
+		doc   = ov.base,
+		src   = ov.base.src,
 		spec  = spec,
-		cells = table_cells[spec],
+		cells = SPEC_CELLS[spec],
 		opts  = opts,
 	}
-	if ov != nil && ov.base != nil {
-		cx.dopts = dsv_options_of(ov.base, spec)
-	} else {
-		cx.dopts.delimiter = spec_delimiter(spec, 0)
-	}
+	cx.dopts = dsv_options_of(ov.base, spec)
 	init_cell_tables(&cx.tables, cx.cells, cx.dopts)
 	tc := edit.Text_Composer {
 		target        = as(spec),
@@ -74,7 +69,7 @@ commit_dsv :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runt
 @(private = "file")
 dsv_compose_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
 	cx := (^Dsv_Compose_Cx)(data)
-	return validate(src, cx.spec, {format = cx.dopts, dups = dsv_dups_of(cx.doc)}, allocator)
+	return validate(src, cx.spec, {format = cx.dopts, dups = dsv_dups_of(cx.doc), tolerate = cx.opts.tolerate}, allocator)
 }
 
 @(private = "file")
@@ -116,18 +111,28 @@ dsv_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, _: r
 }
 
 @(private = "file")
-emit_cell_replace :: proc(cx: ^Dsv_Compose_Cx, cell_node: tape.Node_Index, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
+emit_cell_replace :: proc(cx: ^Dsv_Compose_Cx, cell_node: tape.Node_Index, h: edit.Handle, n: ^edit.Edit_Node) -> Edit_Error {
 	clo, chi, clok := edit.node_byte_span(cx.doc, cell_node)
 	if !clok {
 		return edit.refuse(.Bad_Handle, "cannot locate cell span")
 	}
+	col := 1
+	single_col := false
+	if cell_node > 0 && cx.doc.nodes[cell_node - 1].kind >= .Array {
+		col = 0
+		single_col = tape.child_count(cx.doc, cell_node - 1, cx.doc.nodes[cell_node - 1]) == 1
+	} else if cell_node >= 2 && cx.doc.nodes[cell_node - 1].role == .Key && cx.doc.nodes[cell_node - 2].kind >= .Array {
+		col = 0
+		single_col = tape.child_count(cx.doc, cell_node - 2, cx.doc.nodes[cell_node - 2]) == 1
+	}
 	text: []u8
 	if n.val.kind == .Raw {
+		check_raw_cell(cx, n.val.text, col, single_col) or_return
 		text = transmute([]u8)n.val.text
 	} else {
-		col := 0 if (cell_node == 0 || cx.doc.nodes[cell_node - 1].kind >= .Array || (cell_node >= 2 && cx.doc.nodes[cell_node - 1].role == .Key && cx.doc.nodes[cell_node - 2].kind >= .Array)) else 1
+		started := !cx.dopts.no_header || clo > u64(spell.bom_length(cx.src))
 		buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
-		dsv_spell_cell(cx, h, col, &buf) or_return
+		dsv_spell_cell(cx, h, col, single_col, started, &buf) or_return
 		text = buf[:]
 	}
 	edit.push_splice(cx.splices, clo, chi, text, cell_node, subtree_only = true) or_return
@@ -157,7 +162,7 @@ row_item_at :: proc(cx: ^Dsv_Compose_Cx, vn: tape.Node_Index, bom: u64, has_comm
 @(private = "file", require_results)
 inspect_row_schema :: proc(
 	cx: ^Dsv_Compose_Cx,
-	row_h: Handle,
+	row_h: edit.Handle,
 	hdr_keys: []string,
 	seen_cols: []bool,
 	has_new_col: ^bool,
@@ -242,7 +247,27 @@ has_deleted :: #force_inline proc(dels: []u32, idx: u32) -> bool {
 }
 
 @(private = "file", require_results)
-needs_tabular_schema_reflow :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node) -> (reflow: bool, err: Edit_Error) {
+tail_pos_nl :: #force_inline proc "contextless" (src: []u8, tail_pos, bom: u64) -> bool #no_bounds_check {
+	return tail_pos <= bom || src[tail_pos - 1] == '\n'
+}
+
+@(private = "file", require_results)
+spell_row_line :: proc(cx: ^Dsv_Compose_Cx, h: edit.Handle, started: bool, buf: ^[dynamic]u8) -> Edit_Error {
+	spell_tabular_row(cx, h, started, buf) or_return
+	append(buf, cx.eol) or_return
+	return nil
+}
+
+@(private = "file", require_results)
+needs_tabular_schema_reflow :: proc(
+	cx: ^Dsv_Compose_Cx,
+	rn: ^edit.Edit_Node,
+	uniform: bool,
+	t: tape.Table,
+	n_rows: int,
+	dels: []u32,
+	rows: []Row_Item,
+) -> (reflow: bool, err: Edit_Error) {
 	if cx.dopts.no_header {
 		return false, nil
 	}
@@ -273,19 +298,6 @@ needs_tabular_schema_reflow :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node) ->
 	has_new_col := false
 	all_reordered := true
 	n_surviving := 0
-	del_stack: [64]u32 = ---
-	dels, dels_heap := unique_sorted_deletes(d, del_stack[:], cx.allocator) or_return
-	defer delete(dels_heap, cx.allocator)
-
-	uniform := false
-	t: tape.Table
-	n_rows := tape.child_count(cx.doc, tape.ROOT, cx.doc.nodes[tape.ROOT])
-	if cx.doc.ext != nil {
-		if ext, is_tab := cx.doc.ext.format.(tape.Tabular_Ext); is_tab && len(ext.tables) == 1 && ext.tables[0].width != 0 && n_rows > 0 {
-			uniform = true
-			t = ext.tables[0]
-		}
-	}
 
 	if uniform {
 		stride := tape.Node_Index(t.width + 1)
@@ -320,34 +332,21 @@ needs_tabular_schema_reflow :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node) ->
 		}
 		n_surviving = n_surv_base
 	} else {
-		c, p, cerr := tape.children(edit.base_reader(cx.ov), tape.ROOT, cx.allocator)
-		if cerr != nil {
-			return false, cerr
-		}
-		defer tape.destroy_children(&c)
-		if p == .Found {
-			del_pos := 0
-			for idx := u32(0); ; idx += 1 {
-				_, vn, np := tape.next_child(edit.base_reader(cx.ov), &c)
-				if np != .Found {
-					break
+		for row in rows {
+			if row.deleted {
+				continue
+			}
+			n_surviving += 1
+			if rh, rown, ed := edit.find_edited_child(cx.ov, row.node); ed && (rown.state == .Container_Delta || rown.state == .Replaced) {
+				is_obj := inspect_row_schema(cx, rh, hdr_keys, seen_cols, &has_new_col, &all_reordered) or_return
+				if !is_obj {
+					return false, nil
 				}
-				if del_pos < len(dels) && dels[del_pos] == idx {
-					del_pos += 1
-					continue
-				}
-				n_surviving += 1
-				if rh, rown, ed := edit.find_edited_child(cx.ov, vn); ed && (rown.state == .Container_Delta || rown.state == .Replaced) {
-					is_obj := inspect_row_schema(cx, rh, hdr_keys, seen_cols, &has_new_col, &all_reordered) or_return
-					if !is_obj {
-						return false, nil
-					}
-				} else {
-					all_reordered = false
-					cnt := min(tape.child_count(cx.doc, vn, cx.doc.nodes[vn]), len(hdr_keys))
-					for ci in 0 ..< cnt {
-						seen_cols[ci] = true
-					}
+			} else {
+				all_reordered = false
+				cnt := min(tape.child_count(cx.doc, row.node, cx.doc.nodes[row.node]), len(hdr_keys))
+				for ci in 0 ..< cnt {
+					seen_cols[ci] = true
 				}
 			}
 		}
@@ -380,29 +379,45 @@ needs_tabular_schema_reflow :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node) ->
 }
 
 @(private = "file")
-compose_tabular_root :: proc(cx: ^Dsv_Compose_Cx, root_h: Handle) -> Edit_Error {
+compose_tabular_root :: proc(cx: ^Dsv_Compose_Cx, root_h: edit.Handle) -> Edit_Error {
 	rn, ok := edit.get_node(cx.ov, root_h)
 	if !ok || !rn.has_edits {
 		return nil
 	}
 	bom := u64(spell.bom_length(cx.src))
-	if rn.state == .Replaced || (needs_tabular_schema_reflow(cx, rn) or_return) {
+	if rn.state == .Replaced {
+		return emit_tabular_root_replace(cx, root_h, bom)
+	}
+
+	uniform := false
+	t: tape.Table
+	n_rows := tape.child_count(cx.doc, tape.ROOT, cx.doc.nodes[tape.ROOT])
+	if ext, is_tab := tabular_ext_of(cx.doc); is_tab && len(ext.tables) == 1 && ext.tables[0].width != 0 && n_rows > 0 {
+		uniform = true
+		t = ext.tables[0]
+	}
+
+	del_stack: [64]u32 = ---
+	dels, dels_heap := unique_sorted_deletes(rn.delta, del_stack[:], cx.allocator) or_return
+	defer delete(dels_heap, cx.allocator)
+
+	rows: [dynamic]Row_Item
+	if !uniform {
+		rows = collect_tabular_rows(cx, dels, bom) or_return
+	}
+	defer delete(rows)
+
+	if needs_tabular_schema_reflow(cx, rn, uniform, t, n_rows, dels, rows[:]) or_return {
 		return emit_tabular_root_replace(cx, root_h, bom)
 	}
 
 	// Uniform-width tables without reorder resolve touched/deleted/inserted rows in O(edits) via table stride.
-	if d := rn.delta; (d == nil || (len(d.order) == 0 && len(d.deleted_indices) <= 64)) && cx.doc.ext != nil {
-		if ext, is_tab := cx.doc.ext.format.(tape.Tabular_Ext); is_tab && len(ext.tables) == 1 {
-			t := ext.tables[0]
-			n_rows := tape.child_count(cx.doc, tape.ROOT, cx.doc.nodes[tape.ROOT])
-			if t.width != 0 && n_rows > 0 {
-				return compose_tabular_root_uniform(cx, rn, t, n_rows, bom)
-			}
-		}
+	if uniform && (rn.delta == nil || len(rn.delta.order) == 0) {
+		return compose_tabular_root_uniform(cx, rn, t, n_rows, dels, bom)
 	}
-
-	rows := collect_tabular_rows(cx, rn.delta, bom) or_return
-	defer delete(rows)
+	if uniform {
+		rows = collect_tabular_rows(cx, dels, bom) or_return
+	}
 
 	if len(rn.facts) > 0 {
 		emit_tabular_facts(cx, tape.ROOT, rn, bom, bom, foot_only = false, eof_ends_nl = true) or_return
@@ -431,13 +446,10 @@ compose_tabular_root :: proc(cx: ^Dsv_Compose_Cx, root_h: Handle) -> Edit_Error 
 }
 
 @(private = "file")
-compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t: tape.Table, n_rows: int, bom: u64) -> Edit_Error {
+compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t: tape.Table, n_rows: int, dels: []u32, bom: u64) -> Edit_Error {
 	stride := tape.Node_Index(t.width + 1)
 	has_comments := .Comment in cx.doc.present
 	d := rn.delta
-	del_stack: [64]u32 = ---
-	dels, dels_heap := unique_sorted_deletes(d, del_stack[:], cx.allocator) or_return
-	defer delete(dels_heap, cx.allocator)
 
 	if len(rn.facts) > 0 {
 		emit_tabular_facts(cx, tape.ROOT, rn, bom, bom, foot_only = false, eof_ends_nl = true) or_return
@@ -482,7 +494,7 @@ compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t
 			tail_pos = r.head_lo
 		}
 	}
-	tail_nl := tail_pos <= bom || cx.src[tail_pos - 1] == '\n'
+	tail_nl := tail_pos_nl(cx.src, tail_pos, bom)
 	eof_ends_nl := tail_nl
 
 	if d != nil {
@@ -501,7 +513,7 @@ compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t
 }
 
 @(private = "file")
-emit_tabular_root_replace :: proc(cx: ^Dsv_Compose_Cx, root_h: Handle, bom: u64) -> Edit_Error {
+emit_tabular_root_replace :: proc(cx: ^Dsv_Compose_Cx, root_h: edit.Handle, bom: u64) -> Edit_Error {
 	mat_opts := edit.Materialize_Options{flags = {.Include_Root_Comments, .Include_Root_Foot}}
 	tmp_doc := edit.materialize_subtree(cx.ov, root_h, tape.NO_NODE, mat_opts, cx.allocator) or_return
 	defer tape.destroy_document(&tmp_doc)
@@ -517,7 +529,7 @@ emit_tabular_root_replace :: proc(cx: ^Dsv_Compose_Cx, root_h: Handle, bom: u64)
 }
 
 @(private = "file", require_results)
-collect_tabular_rows :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, bom: u64) -> (rows: [dynamic]Row_Item, err: Edit_Error) {
+collect_tabular_rows :: proc(cx: ^Dsv_Compose_Cx, dels: []u32, bom: u64) -> (rows: [dynamic]Row_Item, err: Edit_Error) {
 	n_est := max(16, tape.child_count(cx.doc, tape.ROOT, cx.doc.nodes[tape.ROOT]))
 	rows = make([dynamic]Row_Item, 0, n_est, cx.allocator) or_return
 	defer if err != nil {
@@ -532,9 +544,6 @@ collect_tabular_rows :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, bom:
 		return rows, nil
 	}
 	has_comments := .Comment in cx.doc.present
-	del_stack: [64]u32 = ---
-	dels, dels_heap := unique_sorted_deletes(d, del_stack[:], cx.allocator) or_return
-	defer delete(dels_heap, cx.allocator)
 	del_pos := 0
 	for idx := u32(0); ; idx += 1 {
 		_, vn, np := tape.next_child(edit.base_reader(cx.ov), &c)
@@ -553,7 +562,7 @@ collect_tabular_rows :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, bom:
 }
 
 @(private = "file")
-compose_tabular_row_node :: proc(cx: ^Dsv_Compose_Cx, row: Row_Item, rh: Handle, rown: ^edit.Edit_Node, bom: u64) -> Edit_Error {
+compose_tabular_row_node :: proc(cx: ^Dsv_Compose_Cx, row: Row_Item, rh: edit.Handle, rown: ^edit.Edit_Node, bom: u64) -> Edit_Error {
 	if len(rown.facts) > 0 {
 		emit_tabular_facts(cx, row.node, rown, row.lo, bom, foot_only = false, eof_ends_nl = true) or_return
 	}
@@ -561,7 +570,7 @@ compose_tabular_row_node :: proc(cx: ^Dsv_Compose_Cx, row: Row_Item, rh: Handle,
 		if rown.state == .Container_Delta && rown.delta != nil && len(rown.delta.order) > 0 && cx.doc.nodes[row.node].kind == .Array {
 			validate_row_array_order(cx, row.node, rown.delta) or_return
 		}
-		return emit_row_rewrite(cx, row, rh)
+		return emit_row_rewrite(cx, row, rh, bom)
 	}
 	rc, rp, rcerr := tape.children(edit.base_reader(cx.ov), row.node, cx.allocator)
 	if rcerr != nil {
@@ -601,9 +610,9 @@ validate_row_array_order :: proc(cx: ^Dsv_Compose_Cx, row_node: tape.Node_Index,
 }
 
 @(private = "file")
-emit_row_rewrite :: proc(cx: ^Dsv_Compose_Cx, row: Row_Item, row_h: Handle) -> Edit_Error {
+emit_row_rewrite :: proc(cx: ^Dsv_Compose_Cx, row: Row_Item, row_h: edit.Handle, bom: u64) -> Edit_Error {
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-	spell_tabular_row(cx, row_h, &buf) or_return
+	spell_tabular_row(cx, row_h, !cx.dopts.no_header || row.lo > bom, &buf) or_return
 	row_end := row.hi
 	if row_end > row.lo && cx.src[row_end - 1] == '\n' {
 		row_end -= 1
@@ -658,7 +667,7 @@ tail_ends_with_nl :: proc "contextless" (cx: ^Dsv_Compose_Cx, rows: []Row_Item, 
 		}
 		tail_pos = rows[i].head_lo
 	}
-	return tail_pos <= bom || cx.src[tail_pos - 1] == '\n'
+	return tail_pos_nl(cx.src, tail_pos, bom)
 }
 
 // Emits in-place and EOF row insertions for both uniform-stride (`rows == nil`) and collected-row root deltas.
@@ -679,8 +688,7 @@ emit_tail_inserts :: proc(
 				pos = r.head_lo
 			}
 			b := make([dynamic]u8, 0, 64, cx.allocator) or_return
-			spell_tabular_row(cx, ins.value, &b) or_return
-			append(&b, cx.eol) or_return
+			spell_row_line(cx, ins.value, !cx.dopts.no_header || pos > bom, &b) or_return
 			edit.push_splice(cx.splices, pos, pos, b[:], tape.ROOT, full_rewalk = true) or_return
 		} else {
 			if eof_buf.allocator.procedure == nil {
@@ -689,8 +697,7 @@ emit_tail_inserts :: proc(
 					append(&eof_buf, cx.eol) or_return
 				}
 			}
-			spell_tabular_row(cx, ins.value, &eof_buf) or_return
-			append(&eof_buf, cx.eol) or_return
+			spell_row_line(cx, ins.value, !cx.dopts.no_header || eof_pos > bom || len(eof_buf) > 0, &eof_buf) or_return
 		}
 	}
 	if len(eof_buf) > 0 {
@@ -716,9 +723,7 @@ compose_tabular_root_delta :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta
 
 @(private = "file", require_results)
 compose_tabular_reorder :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, rows: []Row_Item, bom, eof_pos: u64) -> (eof_ends_nl: bool, err: Edit_Error) {
-	deleted_flags := edit.make_deleted_flags(rows, cx.allocator) or_return
-	defer delete(deleted_flags, cx.allocator)
-	edit.validate_order(d.order[:], deleted_flags, len(d.inserted_elems), cx.allocator) or_return
+	edit.validate_delta_order(d.order[:], rows, len(d.inserted_elems), cx.allocator) or_return
 
 	if len(rows) == 0 {
 		eof_buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
@@ -727,15 +732,14 @@ compose_tabular_reorder :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, r
 		}
 		for raw in d.order {
 			ins := d.inserted_elems[int(raw)]
-			spell_tabular_row(cx, ins.value, &eof_buf) or_return
-			append(&eof_buf, cx.eol) or_return
+			spell_row_line(cx, ins.value, !cx.dopts.no_header || len(eof_buf) > 0, &eof_buf) or_return
 		}
 		edit.push_splice(cx.splices, eof_pos, eof_pos, eof_buf[:], tape.ROOT, full_rewalk = true) or_return
 		return true, nil
 	}
 
 	moves := make([dynamic]edit.Move, 0, len(d.order) * 2, cx.allocator) or_return
-	for raw in d.order {
+	for raw, out_i in d.order {
 		k := int(raw)
 		if k < len(rows) {
 			r := rows[k]
@@ -746,8 +750,7 @@ compose_tabular_reorder :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, r
 		} else {
 			ins := d.inserted_elems[k - len(rows)]
 			b := make([dynamic]u8, 0, 64, cx.allocator) or_return
-			spell_tabular_row(cx, ins.value, &b) or_return
-			append(&b, cx.eol) or_return
+			spell_row_line(cx, ins.value, !cx.dopts.no_header || rows[0].head_lo > bom || out_i > 0, &b) or_return
 			append(&moves, edit.Move{text = b[:], written = true}) or_return
 		}
 	}

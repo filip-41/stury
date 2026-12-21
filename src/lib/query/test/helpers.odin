@@ -271,3 +271,26 @@ as_json :: proc(h: ^query.Heap, v: query.Value, opts := query.Json_Options{}) ->
 	}
 	return string(out[:])
 }
+
+@(private)
+fact_json :: proc(t: ^testing.T, h: ^query.Heap, v: query.Value, kind: tape.Fact_Kind, attr := "", is_attr := false, loc := #caller_location) -> string {
+	f, s := query.fact_read(h, v, kind, attr, is_attr)
+	testing.expect_value(t, s, query.Status.Ok, loc = loc)
+	defer query.release(h, f)
+	return as_json(h, f)
+}
+
+@(private)
+read_for_sweep :: proc(h: ^query.Heap, text: string, alloc: runtime.Allocator) -> (query.Value, bool) {
+	doc, err := build_text(text, allocator = alloc)
+	if err != nil {
+		return query.ABSENT, false
+	}
+	v, s := query.document_value(h, doc, true)
+	if s != .Ok {
+		tape.destroy_document(&doc)
+		query.clear_error(h)
+		return query.ABSENT, false
+	}
+	return v, true
+}

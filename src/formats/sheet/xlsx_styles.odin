@@ -217,12 +217,9 @@ xlsx_parse_styles_xml :: proc(
 		return rx, nil
 	}
 
-	in_num_fmts := false
-	num_fmts_depth := 0
-	in_style_xfs := false
-	style_xfs_depth := 0
-	in_cell_xfs := false
-	cell_xfs_depth := 0
+	Section :: enum u8 { None, Num_Fmts, Style_Xfs, Cell_Xfs }
+	section := Section.None
+	sec_depth := 0
 
 	for {
 		tok := xml_next(&xr) or_return
@@ -264,22 +261,24 @@ xlsx_parse_styles_xml :: proc(
 		#partial switch tok.kind {
 		case .Start_Elem:
 			loc := xml_local_name(tok.name)
-			if !in_num_fmts && !in_style_xfs && !in_cell_xfs {
-				if loc == "numFmts" && !tok.self_closing && xr.depth == 2 {
-					in_num_fmts = true
-					num_fmts_depth = xr.depth
-				} else if loc == "cellStyleXfs" && !tok.self_closing && xr.depth == 2 {
-					in_style_xfs = true
-					style_xfs_depth = xr.depth
-				} else if loc == "cellXfs" && !tok.self_closing && xr.depth == 2 {
-					in_cell_xfs = true
-					cell_xfs_depth = xr.depth
+			if section == .None {
+				if !tok.self_closing && xr.depth == 2 {
+					switch loc {
+					case "numFmts":      section = .Num_Fmts;  sec_depth = xr.depth
+					case "cellStyleXfs": section = .Style_Xfs; sec_depth = xr.depth
+					case "cellXfs":      section = .Cell_Xfs;  sec_depth = xr.depth
+					}
 				}
-			} else if in_num_fmts && loc == "numFmt" {
-				cur_depth := xr.depth + (1 if tok.self_closing else 0)
-				if cur_depth != num_fmts_depth + 1 {
-					continue
-				}
+				continue
+			}
+			cur_depth := xr.depth + (1 if tok.self_closing else 0)
+			if cur_depth != sec_depth + 1 {
+				continue
+			}
+			switch section {
+			case .None:
+			case .Num_Fmts:
+				if loc != "numFmt" { continue }
 				attrs := xml_attrs(&xr)
 				id_attr, has_id := xml_find_attr(attrs, "numFmtId")
 				code_attr, has_code := xml_find_attr(attrs, "formatCode")
@@ -293,36 +292,18 @@ xlsx_parse_styles_xml :: proc(
 						custom[id_val] = xlsx_classify_format_code(code_s)
 					}
 				}
-			} else if in_style_xfs && loc == "xf" {
-				cur_depth := xr.depth + (1 if tok.self_closing else 0)
-				if cur_depth != style_xfs_depth + 1 {
-					continue
-				}
-				if len(raw_style_xfs) >= 65_536 {
+			case .Style_Xfs, .Cell_Xfs:
+				if loc != "xf" { continue }
+				dst := &raw_style_xfs if section == .Style_Xfs else &raw_cell_xfs
+				if len(dst) >= 65_536 {
 					return false, tape.Exceeded{at = 0, kind = .Memory}
 				}
 				rx := parse_xf_attrs(xml_attrs(&xr), &scratch) or_return
-				append(&raw_style_xfs, rx) or_return
-			} else if in_cell_xfs && loc == "xf" {
-				cur_depth := xr.depth + (1 if tok.self_closing else 0)
-				if cur_depth != cell_xfs_depth + 1 {
-					continue
-				}
-				if len(raw_cell_xfs) >= 65_536 {
-					return false, tape.Exceeded{at = 0, kind = .Memory}
-				}
-				rx := parse_xf_attrs(xml_attrs(&xr), &scratch) or_return
-				append(&raw_cell_xfs, rx) or_return
+				append(dst, rx) or_return
 			}
 		case .End_Elem:
-			if in_num_fmts && xr.depth < num_fmts_depth {
-				in_num_fmts = false
-			}
-			if in_style_xfs && xr.depth < style_xfs_depth {
-				in_style_xfs = false
-			}
-			if in_cell_xfs && xr.depth < cell_xfs_depth {
-				in_cell_xfs = false
+			if section != .None && xr.depth < sec_depth {
+				section = .None
 			}
 		}
 	}

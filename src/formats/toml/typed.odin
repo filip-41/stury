@@ -3,6 +3,7 @@ package toml
 import "base:runtime"
 import "core:io"
 import "core:time"
+import "core:unicode/utf8"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
@@ -13,7 +14,6 @@ import "stury:lib/ops/write"
 
 Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
-Raw :: typed.Raw
 plan_destroy :: typed.plan_destroy
 
 @(private)
@@ -61,12 +61,14 @@ unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: 
 // caller owns. `plan` is the plan of `T` that `plan_make` made, which a call that writes many values of one type makes
 // once, else nil. A `Raw` member or a `time.Time` outside years 0 to 9999 is `Bad_Option` naming it, and a value with no
 // TOML spelling, such as a null or an unsigned integer past `max(i64)`, is `Refused`.
+@(require_results)
 marshal :: proc(value: ^$T, spec := Spec.Toml_1_1, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> (text: []u8, err: Write_Error) {
 	return marshal_run({}, value, T, spec, opts, plan, allocator)
 }
 
 // `marshal` into `sink`, through a buffer of `write.SINK_BYTES` from `allocator`. On a refusal or a failed sink the
 // sink may hold a prefix of the text.
+@(require_results)
 marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Toml_1_1, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> Write_Error {
 	if sink.procedure == nil {
 		return tape.Bad_Option{"sink"}
@@ -84,25 +86,18 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 		return nil, tape.Bad_Option{"node"}
 	}
 	needs_reorder := false
-	if can_direct_marshal(T, value, opts, plan, &needs_reorder) {
+	has_section := false
+	if can_direct_marshal(T, value, opts, plan, &needs_reorder, &has_section) {
 		ft: Fast_Toml
 		ft.ascii = opts.ascii
 		oom_buf: [TOML_SLOP]u8 = ---
 		scratch := write.fast_start(&ft.fast, &oom_buf[0], allocator, sink) or_return
-		return write.fast_finish(&ft.fast, marshal_out(&ft, value, T, opts, plan, needs_reorder, scratch))
+		return write.fast_finish(&ft.fast, marshal_out(&ft, value, T, opts, plan, needs_reorder, has_section, scratch))
 	}
-	w: write.Tape_Writer
-	write.tape_writer_start(&w, u8(spec), opts, sink, allocator, write_out) or_return
-	w.tokens.allow_nonfinite = true
-	take :: proc(tw: ^write.Tape_Writer, kind: write.Token_Kind, text := "") -> Write_Error {
-		return write.token_tape_take(&tw.tokens, kind, text)
+	emit :: proc(w: ^write.Tape_Writer, v: rawptr, Ti: typeid, p: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+		return typed.marshal(v, Ti, TAG, p, w, write.tape_writer_take, a)
 	}
-	werr, terr := typed.marshal(value, T, TAG, plan, &w, take, allocator)
-	if werr != nil || terr != nil {
-		write.tape_writer_drop(&w)
-		return nil, werr if werr != nil else write.typed_error(terr)
-	}
-	return write.tape_writer_end(&w)
+	return write.marshal_via_tape_writer(u8(spec), opts, sink, allocator, write_out, value, T, plan, emit, allow_nonfinite = true)
 }
 
 @(private = "file")
@@ -110,7 +105,7 @@ is_direct_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 	if ti.id == time.Time {
 		return true
 	}
-	if ti.id == Raw {
+	if ti.id == typed.Raw {
 		return false
 	}
 	base := runtime.type_info_base(ti)
@@ -128,12 +123,7 @@ is_direct_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 	case ^runtime.Type_Info_String:
 		return typed.is_utf8_string(v)
 	case ^runtime.Type_Info_Enum:
-		eb := runtime.type_info_base(v.base)
-		if ei, ok := eb.variant.(^runtime.Type_Info_Integer); ok {
-			if typed.is_platform_int(ei) {
-				return eb.size == 1 || eb.size == 2 || eb.size == 4 || eb.size == 8
-			}
-		}
+		return is_direct_scalar(v.base)
 	}
 	return false
 }
@@ -141,7 +131,7 @@ is_direct_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 // Plain struct excluding `time.Time` and `Raw`.
 @(private)
 as_direct_struct :: proc "contextless" (ti: ^runtime.Type_Info) -> (^runtime.Type_Info_Struct, bool) {
-	if ti.id == time.Time || ti.id == Raw {
+	if ti.id == time.Time || ti.id == typed.Raw {
 		return nil, false
 	}
 	base := runtime.type_info_base(ti)
@@ -152,23 +142,42 @@ as_direct_struct :: proc "contextless" (ti: ^runtime.Type_Info) -> (^runtime.Typ
 }
 
 @(private = "file")
+TOML_MAX_DIRECT_NODES :: 4096
+
+@(private = "file")
+list_elem_ti :: proc "contextless" (ti: ^runtime.Type_Info, field_ptr: rawptr) -> (elem: ^runtime.Type_Info, non_empty_for_aot: bool, ok: bool) {
+	base := runtime.type_info_base(ti)
+	#partial switch v in base.variant {
+	case ^runtime.Type_Info_Slice:
+		if v.elem.size > 0 {
+			return v.elem, field_ptr != nil && (^runtime.Raw_Slice)(field_ptr).len > 0, true
+		}
+	case ^runtime.Type_Info_Dynamic_Array:
+		if v.elem.size > 0 {
+			return v.elem, field_ptr != nil && (^runtime.Raw_Dynamic_Array)(field_ptr).len > 0, true
+		}
+	case ^runtime.Type_Info_Array:
+		if v.elem.size > 0 {
+			return v.elem, v.count > 0, true
+		}
+	case ^runtime.Type_Info_Enumerated_Array:
+		if !v.is_sparse && v.elem.size > 0 {
+			return v.elem, v.count > 0, true
+		}
+	}
+	return nil, false, false
+}
+
+@(private = "file")
 is_direct_inline_array :: proc "contextless" (ti: ^runtime.Type_Info, depth: int) -> bool {
 	if depth >= TOML_MAX_DIRECT_DEPTH {
 		return false
 	}
-	base := runtime.type_info_base(ti)
-	#partial switch v in base.variant {
-	case ^runtime.Type_Info_Slice:
-		return v.elem.size > 0 && (is_direct_scalar(v.elem) || is_direct_inline_array(v.elem, depth + 1))
-	case ^runtime.Type_Info_Dynamic_Array:
-		return v.elem.size > 0 && (is_direct_scalar(v.elem) || is_direct_inline_array(v.elem, depth + 1))
-	case ^runtime.Type_Info_Array:
-		return v.elem.size > 0 && (is_direct_scalar(v.elem) || is_direct_inline_array(v.elem, depth + 1))
-	case ^runtime.Type_Info_Enumerated_Array:
-		return !v.is_sparse && v.elem.size > 0 && (is_direct_scalar(v.elem) || is_direct_inline_array(v.elem, depth + 1))
-	case ^runtime.Type_Info_Bit_Set:
-		eb := runtime.type_info_base(v.elem)
-		#partial switch _ in eb.variant {
+	if elem, _, ok := list_elem_ti(ti, nil); ok {
+		return is_direct_scalar(elem) || is_direct_inline_array(elem, depth + 1)
+	}
+	if v, ok := runtime.type_info_base(ti).variant.(^runtime.Type_Info_Bit_Set); ok {
+		#partial switch _ in runtime.type_info_base(v.elem).variant {
 		case ^runtime.Type_Info_Enum, ^runtime.Type_Info_Integer, ^runtime.Type_Info_Rune:
 			return true
 		}
@@ -184,50 +193,21 @@ classify_field :: proc "contextless" (ti: ^runtime.Type_Info, field_ptr: rawptr,
 	if _, is_st := as_direct_struct(ti); is_st {
 		return .Sub_Struct, ti, true
 	}
-	base := runtime.type_info_base(ti)
-	#partial switch v in base.variant {
-	case ^runtime.Type_Info_Slice:
-		if v.elem.size == 0 {
-			return .Inline, nil, false
-		}
-		if _, is_st := as_direct_struct(v.elem); is_st {
+	if elem, non_empty, lok := list_elem_ti(ti, field_ptr); lok {
+		if _, is_st := as_direct_struct(elem); is_st {
 			// Empty slice-of-structs writes inline `key = []` before sections; fall back to `Tape_Writer`.
 			// Nested slice-of-structs inside an AoT would need an O(N) scan for emptiness, so fall back there too.
-			if in_aot || field_ptr == nil || (^runtime.Raw_Slice)(field_ptr).len == 0 {
+			if in_aot || !non_empty {
 				return .Inline, nil, false
 			}
-			return .Aot, v.elem, true
-		}
-	case ^runtime.Type_Info_Dynamic_Array:
-		if v.elem.size == 0 {
-			return .Inline, nil, false
-		}
-		if _, is_st := as_direct_struct(v.elem); is_st {
-			if in_aot || field_ptr == nil || (^runtime.Raw_Dynamic_Array)(field_ptr).len == 0 {
-				return .Inline, nil, false
-			}
-			return .Aot, v.elem, true
-		}
-	case ^runtime.Type_Info_Array:
-		if v.elem.size == 0 || v.count == 0 {
-			return .Inline, nil, false
-		}
-		if _, is_st := as_direct_struct(v.elem); is_st {
-			return .Aot, v.elem, true
-		}
-	case ^runtime.Type_Info_Enumerated_Array:
-		if v.is_sparse || v.elem.size == 0 || v.count == 0 {
-			return .Inline, nil, false
-		}
-		if _, is_st := as_direct_struct(v.elem); is_st {
-			return .Aot, v.elem, true
+			return .Aot, elem, true
 		}
 	}
 	return .Inline, nil, false
 }
 
 @(private = "file")
-can_direct_marshal :: proc(T: typeid, value: rawptr, opts: Write_Options, plan: ^Plan, needs_reorder: ^bool) -> bool {
+can_direct_marshal :: proc(T: typeid, value: rawptr, opts: Write_Options, plan: ^Plan, needs_reorder, any_section: ^bool) -> bool {
 	if value == nil || opts.indent != 0 || opts.tab {
 		return false
 	}
@@ -247,12 +227,14 @@ can_direct_marshal :: proc(T: typeid, value: rawptr, opts: Write_Options, plan: 
 		return false
 	}
 	ancestors: [TOML_MAX_DIRECT_DEPTH]typeid = ---
-	return check_direct_struct(ti, value, false, 0, ancestors[:], needs_reorder)
+	nodes_left := TOML_MAX_DIRECT_NODES
+	return check_direct_struct(ti, value, false, 0, ancestors[:], needs_reorder, any_section, &nodes_left)
 }
 
 @(private = "file")
-check_direct_struct :: proc(ti: ^runtime.Type_Info, val_ptr: rawptr, in_aot: bool, depth: int, ancestors: []typeid, needs_reorder: ^bool) -> bool #no_bounds_check {
-	if depth >= TOML_MAX_DIRECT_DEPTH {
+check_direct_struct :: proc(ti: ^runtime.Type_Info, val_ptr: rawptr, in_aot: bool, depth: int, ancestors: []typeid, needs_reorder, any_section: ^bool, nodes_left: ^int) -> bool #no_bounds_check {
+	nodes_left^ -= 1
+	if nodes_left^ < 0 || depth >= TOML_MAX_DIRECT_DEPTH {
 		return false
 	}
 	for i in 0 ..< depth {
@@ -295,13 +277,21 @@ check_direct_struct :: proc(ti: ^runtime.Type_Info, val_ptr: rawptr, in_aot: boo
 				needs_reorder^ = true
 			}
 		case .Sub_Struct:
+			if tag_info.found && !is_bare_key(tag_info.head) && (tag_info.escaped || !utf8.valid_string(tag_info.head)) {
+				return false
+			}
 			has_section = true
-			if !check_direct_struct(elem_ti, field_ptr, in_aot, depth + 1, ancestors, needs_reorder) {
+			any_section^ = true
+			if !check_direct_struct(elem_ti, field_ptr, in_aot, depth + 1, ancestors, needs_reorder, any_section, nodes_left) {
 				return false
 			}
 		case .Aot:
+			if tag_info.found && !is_bare_key(tag_info.head) && (tag_info.escaped || !utf8.valid_string(tag_info.head)) {
+				return false
+			}
 			has_section = true
-			if !check_direct_struct(elem_ti, nil, true, depth + 2, ancestors, needs_reorder) {
+			any_section^ = true
+			if !check_direct_struct(elem_ti, nil, true, depth + 2, ancestors, needs_reorder, any_section, nodes_left) {
 				return false
 			}
 		}

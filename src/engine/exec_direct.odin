@@ -356,13 +356,21 @@ Direct_Emit_State :: struct {
 }
 
 @(private = "file")
+projected_field :: #force_inline proc "contextless" (r: tape.Reader, pr: ^query.Projection_Template, i: int) -> (node: tape.Node_Index, wrong: bool) {
+	n, p, has := tape.answer(r, i, 0)
+	if has && (p == .Wrong_Kind || p == .Not_Loaded) {
+		return tape.NO_NODE, true
+	}
+	if (!has || p != .Found) && (pr.strict_columns || pr.fields[i].ci) {
+		return tape.NO_NODE, true
+	}
+	return n if (has && p == .Found) else tape.NO_NODE, false
+}
+
+@(private = "file")
 has_wrong_projected_field :: proc "contextless" (r: tape.Reader, pr: ^query.Projection_Template) -> bool {
 	for i in 0 ..< len(pr.fields) {
-		_, p, has := tape.answer(r, i, 0)
-		if has && (p == .Wrong_Kind || p == .Not_Loaded) {
-			return true
-		}
-		if (!has || p != .Found) && (pr.strict_columns || pr.fields[i].ci) {
+		if _, wrong := projected_field(r, pr, i); wrong {
 			return true
 		}
 	}
@@ -537,14 +545,11 @@ format_projected_row :: proc(
 	use_cached := n_fields <= len(nodes_buf)
 	if use_cached {
 		for i in 0 ..< n_fields {
-			node, p, has := tape.answer(r, i, 0)
-			if has && (p == .Wrong_Kind || p == .Not_Loaded) {
+			node, wrong := projected_field(r, pr, i)
+			if wrong {
 				return true, nil
 			}
-			if (!has || p != .Found) && (pr.strict_columns || pr.fields[i].ci) {
-				return true, nil
-			}
-			nodes_buf[i] = node if (has && p == .Found) else tape.NO_NODE
+			nodes_buf[i] = node
 		}
 	} else if has_wrong_projected_field(r, pr) {
 		return true, nil

@@ -2,6 +2,7 @@ package arrow
 
 import "base:runtime"
 import "core:strings"
+import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
 // Schema mapping from stury's `rules.Description` to Apache Arrow `Schema`.
@@ -14,7 +15,7 @@ from_rules_description :: proc(d: ^rules.Description, allocator := context.alloc
 		return {}, .Not_A_Table
 	}
 	s := Schema{allocator = allocator}
-	fields, aerr := alloc_slice(Field, len(obj.members), allocator)
+	fields, aerr := tape.alloc_slice(Field, len(obj.members), allocator)
 	if aerr != nil {
 		return {}, .Out_Of_Memory
 	}
@@ -23,7 +24,7 @@ from_rules_description :: proc(d: ^rules.Description, allocator := context.alloc
 	defer if !ok_ret {
 		destroy_schema(&s)
 	}
-	visited, verr := alloc_slice(bool, len(d.nodes), allocator)
+	visited, verr := tape.alloc_slice(bool, len(d.nodes), allocator)
 	if verr != nil {
 		return {}, .Out_Of_Memory
 	}
@@ -34,9 +35,7 @@ from_rules_description :: proc(d: ^rules.Description, allocator := context.alloc
 		if ferr != .None {
 			return {}, ferr
 		}
-		if f.kind == .List || f.kind == .Struct {
-			s.has_nested = true
-		}
+		set_schema_flags(&s, &f)
 		s.fields[i] = f
 	}
 	ok_ret = true
@@ -45,17 +44,10 @@ from_rules_description :: proc(d: ^rules.Description, allocator := context.alloc
 
 @(private = "file", require_results)
 field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Node_Index, optional: bool, visited: []bool, depth: int, a: runtime.Allocator) -> (Field, rules.Schema_Map_Error) {
-	if depth > 64 {
+	id, ok := rules.enter_rule_node(d, node_idx, depth, visited, max_depth = 63)
+	if !ok {
 		return {}, .Unsupported_Rule
 	}
-	id := rules.ref_end(d, node_idx)
-	if id == rules.NONE || int(id) >= len(d.nodes) {
-		return {}, .Unsupported_Rule
-	}
-	if visited[id] {
-		return {}, .Unsupported_Rule
-	}
-	visited[id] = true
 	defer visited[id] = false
 	n := &d.nodes[id]
 	name_copy: string
@@ -70,7 +62,6 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 	ok_ret := false
 	defer if !ok_ret {
 		if f.name_owned { delete(f.name, a) }
-		if len(f.timezone) > 0 { delete(f.timezone, a) }
 		destroy_fields(f.children, a)
 	}
 
@@ -89,6 +80,9 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 		case .F32:    f.kind, f.precision = .Floating_Point, .Single
 		case .F64:    f.kind, f.precision = .Floating_Point, .Double
 		case .Decimal:
+			if n.scalar.precision < 1 || n.scalar.precision > 76 || n.scalar.scale > 76 {
+				return {}, .Unsupported_Rule
+			}
 			f.kind = .Decimal
 			f.dec_prec = i32(n.scalar.precision)
 			f.dec_scale = i32(n.scalar.scale)
@@ -104,12 +98,10 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 			f.kind = .Timestamp
 			f.time_unit = .Microsecond
 			if n.scalar.with_tz {
-				tz, terr := strings.clone("UTC", a)
-				if terr != nil {
-					return {}, .Out_Of_Memory
-				}
-				f.timezone = tz
+				f.timezone = "UTC"
 			}
+		case:
+			return {}, .Unsupported_Rule
 		}
 		ok_ret = true
 		return f, .None
@@ -133,11 +125,7 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 		case "date-time":
 			f.kind = .Timestamp
 			f.time_unit = .Microsecond
-			tz, terr := strings.clone("UTC", a)
-			if terr != nil {
-				return {}, .Out_Of_Memory
-			}
-			f.timezone = tz
+			f.timezone = "UTC"
 		case "time":
 			f.kind = .Time
 			f.time_unit = .Microsecond
@@ -158,7 +146,7 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 		if arr.items == rules.NONE {
 			return {}, .Unsupported_Rule
 		}
-		children, cerr := alloc_slice(Field, 1, a)
+		children, cerr := tape.alloc_slice(Field, 1, a)
 		if cerr != nil { return {}, .Out_Of_Memory }
 		f.children = children
 		cf, cferr := field_from_rule(d, "item", arr.items, false, visited, depth + 1, a)
@@ -167,7 +155,10 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 	case non_null == {.Object} && n.object >= 0 && int(n.object) < len(d.objects):
 		f.kind = .Struct
 		obj := &d.objects[n.object]
-		children, cerr := alloc_slice(Field, len(obj.members), a)
+		if obj.additional != rules.NONE {
+			return {}, .Unsupported_Rule
+		}
+		children, cerr := tape.alloc_slice(Field, len(obj.members), a)
 		if cerr != nil { return {}, .Out_Of_Memory }
 		f.children = children
 		for cm, ci in obj.members {

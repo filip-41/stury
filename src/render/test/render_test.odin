@@ -95,42 +95,32 @@ MOCK_NONSTR_FMT := tape.Format {
 @(test)
 render_table_styles_and_alignment :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	doc, berr := json.build(transmute([]u8)string(`[{"name":"alice","age":30,"active":true},{"name":"bob","age":7,"active":false}]`))
-	defer tape.destroy(&doc)
-	testing.expect_value(t, berr, nil)
-
-	expect_tbl(t, &doc, "name   age  active\n-----  ---  ------\nalice   30  true\nbob      7  false\n")
-	expect_tbl(t, &doc, "name   age  active\nalice   30  true\nbob      7  false\n", {compact = true})
-	expect_tbl(t, &doc, "alice  30  true\nbob     7  false\n", {no_header = true})
+	src := `[{"name":"alice","age":30,"active":true},{"name":"bob","age":7,"active":false}]`
+	expect_json_tbl(t, src, "name   age  active\n-----  ---  ------\nalice   30  true\nbob      7  false\n")
+	expect_json_tbl(t, src, "name   age  active\nalice   30  true\nbob      7  false\n", {compact = true})
+	expect_json_tbl(t, src, "alice  30  true\nbob     7  false\n", {no_header = true})
 
 	// Numeric column with null: numbers right-align while null left-aligns under auto alignment.
-	null_doc, _ := json.build(transmute([]u8)string(`[{"k":"a","v":10000},{"k":"b","v":null},{"k":"c","v":7}]`))
-	defer tape.destroy(&null_doc)
-	expect_tbl(t, &null_doc, "k      v\n-  -----\na  10000\nb  null\nc      7\n")
-	expect_tbl(t, &null_doc, "k      v\na  10000\nb  null\nc      7\n", {compact = true})
+	expect_json_tbl(t, `[{"k":"a","v":10000},{"k":"b","v":null},{"k":"c","v":7}]`, "k      v\n-  -----\na  10000\nb  null\nc      7\n")
+	expect_json_tbl(t, `[{"k":"a","v":10000},{"k":"b","v":null},{"k":"c","v":7}]`, "k      v\na  10000\nb  null\nc      7\n", {compact = true})
 }
 
 @(test)
 render_markdown_tables_and_escaping :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	doc, berr := json.build(transmute([]u8)string(`[{"col1":"val","col2":42},{"col1":"a|b\\c\nd\r\ne","col2":7}]`))
-	defer tape.destroy(&doc)
-	testing.expect_value(t, berr, nil)
-
-	expect_md(t, &doc, "| col1 | col2 |\n| --- | ---: |\n| val | 42 |\n| a\\|b\\\\c<br>d<br>e | 7 |\n", {compact = true})
-	expect_md(t, &doc, "| col1              | col2 |\n| ----------------- | ---: |\n| val               |   42 |\n| a\\|b\\\\c<br>d<br>e |    7 |\n")
+	src := `[{"col1":"val","col2":42},{"col1":"a|b\\c\nd\r\ne","col2":7}]`
+	expect_json_md(t, src, "| col1 | col2 |\n| --- | ---: |\n| val | 42 |\n| a\\|b\\\\c<br>d<br>e | 7 |\n", {compact = true})
+	expect_json_md(t, src, "| col1              | col2 |\n| ----------------- | ---: |\n| val               |   42 |\n| a\\|b\\\\c<br>d<br>e |    7 |\n")
 	// `no_header` is ignored on Markdown so GFM tables always retain their header and divider rows.
-	expect_md(t, &doc, "| col1 | col2 |\n| --- | ---: |\n| val | 42 |\n| a\\|b\\\\c<br>d<br>e | 7 |\n", {compact = true, no_header = true})
+	expect_json_md(t, src, "| col1 | col2 |\n| --- | ---: |\n| val | 42 |\n| a\\|b\\\\c<br>d<br>e | 7 |\n", {compact = true, no_header = true})
 }
 
 @(test)
 render_shapes_heterogeneous_nested_and_empty :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	het_doc, _ := json.build(transmute([]u8)string(`[{"z":1,"a":"x"},{"a":"y","m":true},{"z":3,"b":null}]`))
-	defer tape.destroy(&het_doc)
-	expect_md(t, &het_doc, "| z | a | m | b |\n| ---: | --- | --- | --- |\n| 1 | x |  |  |\n|  | y | true |  |\n| 3 |  |  | null |\n", {compact = true})
-	expect_md(t, &het_doc, "| a | b | m | z |\n| --- | --- | --- | ---: |\n| x |  |  | 1 |\n| y |  | true |  |\n|  | null |  | 3 |\n", {compact = true, sort_keys = true})
+	het := `[{"z":1,"a":"x"},{"a":"y","m":true},{"z":3,"b":null}]`
+	expect_json_md(t, het, "| z | a | m | b |\n| ---: | --- | --- | --- |\n| 1 | x |  |  |\n|  | y | true |  |\n| 3 |  |  | null |\n", {compact = true})
+	expect_json_md(t, het, "| a | b | m | z |\n| --- | --- | --- | ---: |\n| x |  |  | 1 |\n| y |  | true |  |\n|  | null |  | 3 |\n", {compact = true, sort_keys = true})
 
 	expect_json_tbl(t, `[[1,"x"],[2,"y",true]]`, "0  1  2\n1  x\n2  y  true\n", {compact = true})
 	expect_json_tbl(t, `{"b":2,"a":"hi"}`, "key  value\na    hi\nb    2\n", {compact = true, sort_keys = true})
@@ -625,11 +615,21 @@ render_container_keys_unicode_and_wide_regressions :: proc(t: ^testing.T) {
 	expect_md(t, &mix_doc, "| [1,2] | b |\n| --- | ---: |\n| arr | 42 |\n", {compact = true})
 
 	// Japanese NFD combining marks (`か\u3099`, `U+302A`) have display width 0.
-	jp_doc, jp_err := json.build(transmute([]u8)string("[{\"s\":\"か\u3099\"},{\"s\":\"x\u302ay\"}]"))
-	defer tape.destroy(&jp_doc)
-	testing.expect_value(t, jp_err, nil)
-	expect_tbl(t, &jp_doc, "s\n--\nか\u3099\nx\u302ay\n")
-	expect_md(t, &jp_doc, "| s   |\n| --- |\n| か\u3099  |\n| x\u302ay  |\n")
+	expect_json_tbl(t, "[{\"s\":\"か\u3099\"},{\"s\":\"x\u302ay\"}]", "s\n--\nか\u3099\nx\u302ay\n")
+	expect_json_md(t, "[{\"s\":\"か\u3099\"},{\"s\":\"x\u302ay\"}]", "| s   |\n| --- |\n| か\u3099  |\n| x\u302ay  |\n")
+
+	// G233-F01: Markdown `max_width` must terminate when a right-aligned column sits at width 4 alongside another width-4 column.
+	mw_doc, mw_err := json.build(transmute([]u8)string(`[{"name":"abcd","n":1234}]`))
+	defer tape.destroy(&mw_doc)
+	testing.expect_value(t, mw_err, nil)
+	for mw in 1 ..= 14 {
+		md, err := render.write(&mw_doc, .Markdown, {max_width = mw})
+		delete(md)
+		testing.expect_value(t, err, nil)
+		tb, terr := render.write(&mw_doc, .Table, {max_width = mw, no_header = true})
+		delete(tb)
+		testing.expect_value(t, terr, nil)
+	}
 
 	// Raw invalid UTF-8 byte `0x9B` (8-bit C1 CSI) escapes as `\x9b` (width 4).
 	raw_src := []u8{'a', 0x9B, 'b'}

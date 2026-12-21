@@ -208,6 +208,25 @@ utf8_step :: #force_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, step
 	return p[need:], .Ok
 }
 
+// Scans `[lo, hi)` of `base` (each sequence read up to `end`) for the first ill-formed or truncated UTF-8 sequence.
+// Returns `(-1, .Ok)` when all bytes starting in `[lo, hi)` are well-formed.
+@(require_results)
+utf8_first_bad :: #force_inline proc "contextless" (base: [^]u8, lo, hi, end: int) -> (at: int, step: Utf8_Step) #no_bounds_check {
+	i := lo
+	for i < hi {
+		i += ascii_prefix(base[i:hi])
+		if i >= hi {
+			return -1, .Ok
+		}
+		q, s := utf8_step(base[i:], base[end:])
+		if s != .Ok {
+			return i, s
+		}
+		i = intrinsics.ptr_sub(q, base)
+	}
+	return -1, .Ok
+}
+
 when NO_SIMD {
 	// Scalar RFC 3629 check; avoids 16-lane shuffle blowup without hardware SIMD.
 	@(private = "file")

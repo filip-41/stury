@@ -67,6 +67,15 @@ p_clone :: proc(p: ^Parser, s: string) -> string {
 }
 
 @(private)
+p_append :: proc(p: ^Parser, arr: ^[dynamic]$T, elem: T) -> bool {
+	if _, err := append(arr, elem); err != nil {
+		p_fail(p, .Memory, "out of memory", p.cur)
+		return false
+	}
+	return true
+}
+
+@(private)
 p_new_expr :: proc(p: ^Parser, kind: Expr_Kind, offset: int) -> ^Expr {
 	e := p_new(p, Expr)
 	if e == nil { return nil }
@@ -248,8 +257,7 @@ parse_call_args :: proc(p: ^Parser, close_msg: string) -> ([]^Expr, bool) {
 	args.allocator = p.alloc
 	for !p.has_err && p.cur.kind != .RParen {
 		e := parse_expr(p)
-		if p.has_err { return nil, false }
-		append(&args, e)
+		if p.has_err || !p_append(p, &args, e) { return nil, false }
 		if p_eat_kind(p, .Comma) {
 			if p.cur.kind == .RParen { break }
 			continue
@@ -454,8 +462,7 @@ parse_program :: proc(p: ^Parser) -> (decls: []Decl, body_kind: Body_Kind, body:
 		} else {
 			break decl_loop
 		}
-		if p.has_err { break }
-		append(&list, d)
+		if p.has_err || !p_append(p, &list, d) { break }
 		block_mark(&loop)
 	}
 	decls = list[:]
@@ -586,8 +593,7 @@ parse_shape_fields :: proc(p: ^Parser, close_msg: string) -> (fields: []Shape_Fi
 		optional := p_eat_kind(p, .Question)
 		if !p_expect_kind(p, .Colon, "expected ':' after shape field name") { return nil, false, false }
 		te := parse_type_expr(p)
-		if p.has_err { return nil, false, false }
-		append(&list, Shape_Field{name = fname, optional = optional, type_expr = te, offset = ftok.lo})
+		if p.has_err || !p_append(p, &list, Shape_Field{name = fname, optional = optional, type_expr = te, offset = ftok.lo}) { return nil, false, false }
 		if p_eat_kind(p, .Comma) { continue }
 		if p.cur.kind == .RBrace { break }
 		p_fail(p, .Syntax, "expected ',' or '}' in shape", p.cur)
@@ -674,7 +680,7 @@ parse_def_decl :: proc(p: ^Parser) -> Decl {
 			}
 			param.label = label
 		}
-		append(&params, param)
+		if !p_append(p, &params, param) { return {} }
 		if p_eat_kind(p, .Comma) {
 			if p.cur.kind == .RParen { break }
 			continue
@@ -682,10 +688,16 @@ parse_def_decl :: proc(p: ^Parser) -> Decl {
 		break
 	}
 	if !p_expect_kind(p, .RParen, "expected ')' after def parameters") { return {} }
+	ret_type: ^Type_Expr
+	has_ret_type := p_eat_kind(p, .Colon)
+	if has_ret_type {
+		ret_type = parse_type_expr(p)
+		if p.has_err { return {} }
+	}
 	if !p_expect_kind(p, .Assign, "expected '=' in def declaration") { return {} }
 	body := parse_expr(p)
 	if p.has_err { return {} }
-	return {kind = .Def, offset = tok.lo, name = name, name_offset = ntok.lo, params = params[:], expr = body}
+	return {kind = .Def, offset = tok.lo, name = name, name_offset = ntok.lo, type_expr = ret_type, has_type = has_ret_type, params = params[:], expr = body}
 }
 
 @(private)
@@ -761,8 +773,13 @@ parse_type_expr :: proc(p: ^Parser) -> ^Type_Expr {
 // ---------------------------------------------------------------------------
 
 @(private)
+min_i64_literal :: proc(p: ^Parser, tok: Token) -> bool {
+	return tok.kind == .Int && token_text(p.src, tok) == "9223372036854775808"
+}
+
+@(private)
 p_number_pattern :: proc(p: ^Parser, offset: int, ntok: Token, neg: bool) -> ^Pattern {
-	if neg && ntok.kind == .Int && token_text(p.src, ntok) == "9223372036854775808" {
+	if neg && min_i64_literal(p, ntok) {
 		p_advance(p)
 		pat := p_new_pattern(p, .Int, offset)
 		if pat != nil { pat.int_val = min(i64) }
@@ -804,12 +821,11 @@ parse_pattern :: proc(p: ^Parser) -> ^Pattern {
 	}
 	alts: [dynamic]^Pattern
 	alts.allocator = p.alloc
-	append(&alts, first)
+	if !p_append(p, &alts, first) { return nil }
 	for !p.has_err && p_kw(p, "or") {
 		p_advance(p)
 		nxt := parse_pattern_atom(p)
-		if p.has_err { return nil }
-		append(&alts, nxt)
+		if p.has_err || !p_append(p, &alts, nxt) { return nil }
 	}
 	pat := p_new_pattern(p, .Or, first.offset)
 	if pat != nil { pat.alts = alts[:] }
@@ -906,8 +922,7 @@ parse_pattern_atom :: proc(p: ^Parser) -> ^Pattern {
 				break
 			}
 			item := parse_pattern(p)
-			if p.has_err { return nil }
-			append(&items, item)
+			if p.has_err || !p_append(p, &items, item) { return nil }
 			if !p_eat_kind(p, .Comma) { break }
 		}
 		if !p_expect_kind(p, .RBracket, "expected ']' to close array pattern") { return nil }
@@ -933,8 +948,7 @@ parse_pattern_atom :: proc(p: ^Parser) -> ^Pattern {
 			if !kok { return nil }
 			if p_eat_kind(p, .Colon) {
 				valpat := parse_pattern(p)
-				if p.has_err { return nil }
-				append(&fields, Pattern_Field{key = var_key, pattern = valpat})
+				if p.has_err || !p_append(p, &fields, Pattern_Field{key = var_key, pattern = valpat}) { return nil }
 			} else {
 				if ktok.kind != .Ident {
 					p_fail(p, .Syntax, "record pattern keyword field requires ':' and a subpattern", ktok)
@@ -943,7 +957,7 @@ parse_pattern_atom :: proc(p: ^Parser) -> ^Pattern {
 				shorthand := p_new_pattern(p, .Bind, ktok.lo)
 				if shorthand == nil { return nil }
 				shorthand.name = var_key
-				append(&fields, Pattern_Field{key = var_key, pattern = shorthand})
+				if !p_append(p, &fields, Pattern_Field{key = var_key, pattern = shorthand}) { return nil }
 			}
 			if !p_eat_kind(p, .Comma) { break }
 		}
@@ -1091,14 +1105,15 @@ parse_flow_body :: proc(
 	list: [dynamic]Clause
 	list.allocator = p.alloc
 	if has_header_where {
-		append(&list, header_where)
+		if !p_append(p, &list, header_where) { return }
 	}
 	loop := block_begin()
 	for !p.has_err && p.cur.kind != .RBrace {
 		if !block_sep(p, &loop) { return }
 		if p.cur.kind == .RBrace { break }
 		if p_kw(p, "let") {
-			append(&list, parse_let_clause(p))
+			lc := parse_let_clause(p)
+			if p.has_err || !p_append(p, &list, lc) { return }
 			block_mark(&loop)
 			continue
 		}
@@ -1107,13 +1122,13 @@ parse_flow_body :: proc(
 			w := token_text(p.src, ktok)
 			kind: Clause_Kind = .Where if w == "where" else (.Limit if w == "limit" else .Offset)
 			ce := parse_expr(p)
-			if p.has_err { return }
-			append(&list, Clause{kind = kind, offset = ktok.lo, expr = ce})
+			if p.has_err || !p_append(p, &list, Clause{kind = kind, offset = ktok.lo, expr = ce}) { return }
 			block_mark(&loop)
 			continue
 		}
 		if p_is_contextual(p, "order") {
-			append(&list, parse_order_clause(p))
+			oc := parse_order_clause(p)
+			if p.has_err || !p_append(p, &list, oc) { return }
 			block_mark(&loop)
 			continue
 		}
@@ -1122,7 +1137,8 @@ parse_flow_body :: proc(
 				p_fail(p, .Syntax, "joins are not allowed in group blocks", p.cur)
 				return
 			}
-			append(&list, parse_join_clause(p))
+			jc := parse_join_clause(p)
+			if p.has_err || !p_append(p, &list, jc) { return }
 			block_mark(&loop)
 			continue
 		}
@@ -1233,7 +1249,7 @@ parse_order_clause :: proc(p: ^Parser) -> Clause {
 				return {}
 			}
 		}
-		append(&items, item)
+		if !p_append(p, &items, item) { return {} }
 		if p_eat_kind(p, .Comma) {
 			if p.cur.kind == .RBrace || p.cur.kind == .Semi ||
 			   (p.cur.kind == .Keyword && p_is_clause_start(p)) ||
@@ -1262,8 +1278,7 @@ parse_group_keys :: proc(p: ^Parser) -> []Group_Key {
 		} else {
 			gk.expr = parse_expr(p)
 		}
-		if p.has_err { return nil }
-		append(&keys, gk)
+		if p.has_err || !p_append(p, &keys, gk) { return nil }
 		if p_eat_kind(p, .Comma) {
 			if p_is_contextual(p, "into") || p.cur.kind == .RBrace || p.cur.kind == .Semi ||
 			   (p.cur.kind == .Keyword && p_is_clause_start(p)) {
@@ -1350,9 +1365,15 @@ parse_lvalue :: proc(p: ^Parser) -> ^LValue {
 	lv.name = name
 	lv.slot = -1
 	cur := lv
+	chain_depth := 0
 	for !p.has_err {
 		#partial switch p.cur.kind {
 		case .Dot, .Dot_Fact:
+			if p.depth + chain_depth >= p.max_depth {
+				p_fail(p, .Depth, "nesting too deep", p.cur)
+				return nil
+			}
+			chain_depth += 1
 			is_dot := p.cur.kind == .Dot
 			dot := p_advance(p)
 			msg := "expected field name immediately after '.'" if is_dot else "expected fact name immediately after '.@'"
@@ -1366,6 +1387,11 @@ parse_lvalue :: proc(p: ^Parser) -> ^LValue {
 			seg.name = fname
 			cur = seg
 		case .Dot_Attr:
+			if p.depth + chain_depth >= p.max_depth {
+				p_fail(p, .Depth, "nesting too deep", p.cur)
+				return nil
+			}
+			chain_depth += 1
 			dot := p_advance(p)
 			aname, ok := p_parse_dot_attr_name(p, dot)
 			if !ok { return nil }
@@ -1377,6 +1403,11 @@ parse_lvalue :: proc(p: ^Parser) -> ^LValue {
 			seg.name = aname
 			cur = seg
 		case .LBracket:
+			if p.depth + chain_depth >= p.max_depth {
+				p_fail(p, .Depth, "nesting too deep", p.cur)
+				return nil
+			}
+			chain_depth += 1
 			btok := p_advance(p)
 			idx := parse_expr(p)
 			if p.has_err { return nil }
@@ -1501,9 +1532,10 @@ parse_stmt_for_clause :: proc(p: ^Parser, clauses: ^[dynamic]Clause, has_items: 
 	if p_kw(p, "where") {
 		wtok := p_advance(p)
 		we := parse_expr(p)
-		if !p.has_err { append(clauses, Clause{kind = .Where, offset = wtok.lo, expr = we}) }
+		if !p.has_err { _ = p_append(p, clauses, Clause{kind = .Where, offset = wtok.lo, expr = we}) }
 	} else {
-		append(clauses, parse_let_clause(p))
+		lc := parse_let_clause(p)
+		if !p.has_err { _ = p_append(p, clauses, lc) }
 	}
 	return true
 }
@@ -1521,7 +1553,7 @@ p_parse_stmt_body :: proc(
 	cl_list: [dynamic]Clause
 	cl_list.allocator = p.alloc
 	if has_header_where {
-		append(&cl_list, header_where)
+		if !p_append(p, &cl_list, header_where) { return }
 	}
 	it_list: [dynamic]Item
 	it_list.allocator = p.alloc
@@ -1563,7 +1595,7 @@ p_parse_stmt_body :: proc(
 					return
 				}
 				cls[0] = cl
-				append(&it_list, Check_Item{kind = .For, is_let = true, offset = cl.offset, clauses = cls})
+				if !p_append(p, &it_list, Check_Item{kind = .For, is_let = true, offset = cl.offset, clauses = cls}) { return }
 				block_mark(&loop)
 				continue
 			}
@@ -1575,8 +1607,7 @@ p_parse_stmt_body :: proc(
 			} else {
 				it := parse_check_item(p)
 			}
-			if p.has_err { return }
-			append(&it_list, it)
+			if p.has_err || !p_append(p, &it_list, it) { return }
 			block_mark(&loop)
 			continue
 		}

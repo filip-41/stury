@@ -14,8 +14,6 @@ import "stury:lib/ops/write"
 Same :: struct {
 	// Numbers compare by their value, kind and bits, where a write may respell them. Without it their bytes compare.
 	number_values: bool,
-	// Scalars of other kinds compare as their text: a target with no booleans or numbers reads them back as strings.
-	scalars_as_text: bool,
 	// The fact kinds that read back: compared as their kinds and values on each value, in order.
 	facts: tape.Facts,
 }
@@ -64,12 +62,6 @@ agree_value :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^ta
 		return fail(t, path, name, fmt.tprintf("facts %v, read back %v", facts_on(x, a, same.facts), facts_on(y, b, same.facts)), loc)
 	}
 	if p.kind <= .Plain || q.kind <= .Plain {
-		if same.scalars_as_text && p.kind != .Null && q.kind != .Null && p.kind <= .Plain && q.kind <= .Plain {
-			if scalar_text(x, a) != scalar_text(y, b) {
-				return fail(t, path, name, fmt.tprintf("text %q, read back %q", scalar_text(x, a), scalar_text(y, b)), loc)
-			}
-			return true
-		}
 		text_kind :: proc(k: tape.Kind) -> tape.Kind {
 			return .String if k == .Plain else k
 		}
@@ -84,16 +76,16 @@ agree_value :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^ta
 				if m != n && !(m.kind == .Wide && n.kind == .Wide) {
 					return fail(t, path, name, fmt.tprintf("number %v, read back %v", m, n), loc)
 				}
-			} else if scalar_text(x, a) != scalar_text(y, b) {
-				return fail(t, path, name, fmt.tprintf("number %s, read back %s", scalar_text(x, a), scalar_text(y, b)), loc)
+				return true
 			}
-		case .Bytes:
-			if scalar_text(x, a) != scalar_text(y, b) {
-				return fail(t, path, name, fmt.tprintf("bytes %x, read back %x", transmute([]u8)scalar_text(x, a), transmute([]u8)scalar_text(y, b)), loc)
-			}
-		case .String, .Plain:
-			if scalar_text(x, a) != scalar_text(y, b) {
-				return fail(t, path, name, fmt.tprintf("text %q, read back %q", scalar_text(x, a), scalar_text(y, b)), loc)
+			fallthrough
+		case .Bytes, .String, .Plain:
+			sa, sb := scalar_text(x, a), scalar_text(y, b)
+			if sa != sb {
+				if p.kind == .Bytes {
+					return fail(t, path, name, fmt.tprintf("bytes %x, read back %x", transmute([]u8)sa, transmute([]u8)sb), loc)
+				}
+				return fail(t, path, name, fmt.tprintf("%v %q, read back %q", p.kind, sa, sb), loc)
 			}
 		}
 		return true
@@ -107,14 +99,14 @@ agree_value :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^ta
 	for k := 0; ; k += 1 {
 		ka, va, pa := tape.next_child(r, &c, .Group)
 		kb, vb, pb := tape.next_child(s, &d, .Group)
-		named, keyed := member_key(x, c, ka)
-		other, _ := member_key(y, d, kb)
 		if pa != pb {
 			return fail(t, path, name, fmt.tprintf("child %d is %v, read back %v", k, pa, pb), loc)
 		}
 		if pa != .Found {
 			return true
 		}
+		named, keyed := member_key(x, c, ka)
+		other, _ := member_key(y, d, kb)
 		step := Value_Path{prev = path, index = k, keyed = keyed}
 		if keyed {
 			ktext := token_text(x, named)
@@ -137,7 +129,7 @@ scalar_text :: proc(doc: ^tape.Document, at: tape.Node_Index) -> string {
 // The text of scalar token `t` of `doc`, its decode or its bytes.
 token_text :: proc(doc: ^tape.Document, t: tape.Token) -> string {
 	room := tape.text_room(doc, t)
-	if room == 0 {
+	if room <= 0 {
 		return string(tape.span_bytes(doc, t.lo, t.n))
 	}
 	buf := make([]u8, room, context.temp_allocator)

@@ -29,12 +29,12 @@ operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string
 	leaf: rules.Leaf
 	lerr: runtime.Allocator_Error
 	if leaf, refused, lerr = rules.leaf_of(&judged, {}, s.a, nil, s.backing); refused != "" { return }
-	if lerr != nil { refused = "out of memory"; return }
+	if lerr != nil { s.memory.refused = true; return }
 	rs: regex.Scratch
 	has_rs := false
 	if leaf.pattern != nil {
 		rserr: regex.Error
-		if rs, rserr = regex.scratch_make(s.backing); rserr.kind != .None { refused = "out of memory"; return }
+		if rs, rserr = regex.scratch_make(s.backing); rserr.kind != .None { s.memory.refused = true; return }
 		has_rs = true
 	}
 	defer if has_rs { regex.scratch_destroy(&rs) }
@@ -49,17 +49,17 @@ operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string
 		case .True, .False:
 			o.truth[int(rules.value_kind(v) == .True)] ||= .Bool in kinds
 		case .String:
-			if text, owned, sok := rules.value_string(v, buf[:], s.a); sok {
-				if !owned && tape.aliases_buf(text, buf[:]) { text = strings.clone(text, s.a) }
-				fails, _ := rules.judge_string(&leaf, text, &rs, 0, s.backing)
-				if .String in kinds && fails == {} {
-					if dedup {
-						if listed_texts == nil { listed_texts = make(map[string]struct{}, len(values), s.a) }
-						if text in listed_texts { continue }
-						listed_texts[text] = {}
-					}
-					append(&o.texts, text)
+			text, owned, sok := rules.value_string(v, buf[:], s.a)
+			if !sok { o.kinds += {.String}; o.unspelled += {.String}; continue }
+			if !owned && tape.aliases_buf(text, buf[:]) { text = strings.clone(text, s.a) }
+			fails, _ := rules.judge_string(&leaf, text, &rs, 0, s.backing)
+			if .String in kinds && fails == {} {
+				if dedup {
+					if listed_texts == nil { listed_texts = make(map[string]struct{}, len(values), s.a) }
+					if text in listed_texts { continue }
+					listed_texts[text] = {}
 				}
+				append(&o.texts, text)
 			}
 		case .Number:
 			digits, _, nok := rules.value_number_text(v, buf[:], s.a)
@@ -67,10 +67,11 @@ operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string
 			d := spell.decimal_parse(digits)
 			whole := spell.decimal_integral(d)
 			x, fits := spell.decimal_i64(d)
+			fits_i64 := fits
 			fits &&= x >= -(1 << 53) && x <= 1 << 53
 			if rules.judge_number(&leaf, digits, x if fits else nil) != {} || .Integer not_in kinds || (!whole && .Number not_in kinds) { continue }
 			if !whole || !fits {
-				o.kinds += {.Integer if whole else .Number}
+				o.kinds += {.Integer if whole && fits_i64 else .Number}
 				o.unspelled += {.Number}
 			} else {
 				if dedup {
@@ -142,16 +143,19 @@ enum_declared :: proc(s: ^Source, part: Odin_Part, description: string, texts: [
 	odin_comment(&b, "", description)
 	odin_put(&b, name, " :: enum i64 {\n" if len(numbers) > 0 else " :: enum {\n")
 	literals := make(map[string]string, len(texts) + len(numbers), s.a)
-	renames := strings.builder_make(s.a)
-	ibuf, ubuf: [24]u8 = ---, ---
-	for x in numbers {
-		member := strings.concatenate({"V", "M" if x < 0 else "", strconv.write_uint(ubuf[:], u64(-x) if x < 0 else u64(x), 10)}, s.a)
-		xs := strconv.write_int(ibuf[:], x, 10)
-		odin_put(&b, "\t", member, " = ", xs, ",\n")
-		literals[strings.concatenate({"n", xs}, s.a)] = strings.concatenate({name, ".", member}, s.a)
+	if len(numbers) > 0 {
+		ibuf: [24]u8 = ---
+		for x in numbers {
+			xs := strconv.write_int(ibuf[:], x, 10)
+			member := strings.concatenate({"V", "M" if x < 0 else "", xs[1:] if x < 0 else xs}, s.a)
+			odin_put(&b, "\t", member, " = ", xs, ",\n")
+			literals[strings.concatenate({"n", xs}, s.a)] = strings.concatenate({name, ".", member}, s.a)
+		}
 	}
+	renames_text := ""
 	if len(texts) > 0 {
-		members := make(map[string]bool, len(texts), s.a)
+		renames := strings.builder_make(s.a)
+		members := make(map[string]int, len(texts), s.a)
 		for x in texts {
 			sp := spelled_as_is(x, true, s.a)
 			member := odin_unique(&members, "Empty" if sp == "" else sp, s.a)
@@ -165,15 +169,16 @@ enum_declared :: proc(s: ^Source, part: Odin_Part, description: string, texts: [
 				strings.write_string(&renames, "}")
 			}
 		}
+		renames_text = strings.to_string(renames)
 	}
 	strings.write_string(&b, "}\n")
 	s.decls[k].text, s.decls[k].open, s.decls[k].literals = strings.to_string(b), false, literals
-	if len(numbers) > 0 || strings.builder_len(renames) > 0 {
+	if len(numbers) > 0 || renames_text != "" {
 		odin_put(&s.registers, "\tmodel.register_enum(reg, {", name)
 		if len(numbers) > 0 {
 			strings.write_string(&s.registers, ", true, nil")
 		} else {
-			odin_put(&s.registers, ", false, []model.Enum_Rename{", strings.to_string(renames), "}")
+			odin_put(&s.registers, ", false, []model.Enum_Rename{", renames_text, "}")
 		}
 		strings.write_string(&s.registers, "}) or_return\n")
 	}

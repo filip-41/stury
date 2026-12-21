@@ -159,7 +159,8 @@ scratch_respects_memory_budget_and_leaves_caller_budget_alone :: proc(t: ^testin
 		testing.expect_value(t, uerr, exceeded)
 
 		for framing in ([]tape.Framing{.Concatenated, .Members}) {
-			r := toml.records_open(src, framing, opts = {budget = {memory = 4096}, scratch = sc})
+			lim := u64(1024) if framing == .Concatenated else u64(4096)
+			r := toml.records_open(src, framing, opts = {budget = {memory = lim}, scratch = sc})
 			recs: [4]tape.Record
 			n := toml.records_validate(&r, recs[:])
 			testing.expect_value(t, n, 0)
@@ -250,4 +251,28 @@ nil_allocator_fails_cleanly_without_crash :: proc(t: ^testing.T) {
 	testing.expect_value(t, gerr, nil)
 	wbytes, _, werr := toml.write(&good_doc, .Toml_1_1, {}, nil_alloc)
 	testing.expect(t, werr != nil && len(wbytes) == 0)
+
+	// C1: partial `parser_init` failure sweep on `.Members`.
+	swp := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+		s := (^[]u8)(data)^
+		rr := toml.records_open(s, .Members, .Toml_1_1, {scratch = a})
+		defer tape.destroy(&rr)
+		buf: [4]tape.Record
+		_ = toml.records_validate(&rr, buf[:], a)
+	}, &src)
+	testing.expectf(t, swp.bad == 0 && swp.refused >= 1, "members OOM sweep: %v", swp)
+
+	// C2/C6: peered `local` budget in `member_walk` reports `Exceeded{.Memory}` on >64-level frame growth.
+	deep := transmute([]u8)strings.concatenate({"a = ", strings.repeat("[", 80, context.temp_allocator), strings.repeat("]", 80, context.temp_allocator), "\n"}, context.temp_allocator)
+	defer free_all(context.temp_allocator)
+	mem_hit := false
+	for limit in ([]u64{1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384}) {
+		dr := toml.records_open(deep, .Members, .Toml_1_1, {budget = {memory = limit}})
+		_ = toml.records_validate(&dr, recs[:])
+		if e, ok := dr.err.(tape.Exceeded); ok && e.kind == .Memory {
+			mem_hit = true
+		}
+		tape.destroy(&dr)
+	}
+	testing.expect(t, mem_hit)
 }

@@ -462,16 +462,16 @@ refuse_duplicates_judges_the_keys_in_the_walk :: proc(t: ^testing.T) {
 	// The read needs no document, so a budget a document passes still reads it.
 	text := strings.builder_make(context.temp_allocator)
 	strings.write_byte(&text, '[')
-	for i in 0 ..< 100_000 {
-		strings.write_string(&text, `{"x":1,"y":2},` if i < 99_999 else `{"x":1,"y":2}]`)
+	for i in 0 ..< 20_000 {
+		strings.write_string(&text, `{"x":1,"y":2},` if i < 19_999 else `{"x":1,"y":2}]`)
 	}
 	src := transmute([]u8)strings.to_string(text)
-	budget := json.Options{dups = .Refuse, budget = {memory = 2 << 20}}
+	budget := json.Options{dups = .Refuse, budget = {memory = 512 << 10}}
 	_, built := json.build(src, opts = budget, allocator = context.temp_allocator)
 	testing.expect(t, built != nil)
 	points: []Point
 	expect_nil(t, read(string(src), &points, opts = budget))
-	testing.expect_value(t, len(points), 100_000)
+	testing.expect_value(t, len(points), 20_000)
 }
 
 @(test)

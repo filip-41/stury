@@ -4,16 +4,14 @@ import "base:intrinsics"
 import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/ops/write"
 
 // Unified JSON string escaping and quoting for `write`, `tokens`, `marshal`, and `dump`.
 // Uses 16-byte SIMD fast paths on little-endian SIMD targets and falls back to SWAR-8 / scalar loops elsewhere.
 
 @(private)
-JSON_V :: #simd[16]u8
-
-@(private)
-JSON_PAD :: JSON_V(0x61)
+JSON_PAD :: V(0x61)
 
 @(private)
 JSON_PAD_WORD :: u64(0x6161616161616161)
@@ -27,9 +25,6 @@ JSON_SEGMENT :: 512
 // The high bit of each of eight bytes, set for bytes past 0x7F.
 @(private)
 ASCII_BYTES :: u64(0x8080808080808080)
-
-@(private, rodata)
-HEX_DIGITS := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'}
 
 // Branchless JSON escape table: low bytes hold the escaped ASCII sequence, high byte holds its length (1, 2, or 6).
 @(private, rodata)
@@ -92,7 +87,7 @@ rune_units :: #force_inline proc "contextless" (p: [^]u8, r: rune) -> int #no_bo
 @(private)
 u_escape :: #force_inline proc "contextless" (p: [^]u8, unit: u32) -> int #no_bounds_check {
 	p[0], p[1] = '\\', 'u'
-	p[2], p[3], p[4], p[5] = HEX_DIGITS[unit >> 12 & 15], HEX_DIGITS[unit >> 8 & 15], HEX_DIGITS[unit >> 4 & 15], HEX_DIGITS[unit & 15]
+	p[2], p[3], p[4], p[5] = spell.HEX_LOWER[unit >> 12 & 15], spell.HEX_LOWER[unit >> 8 & 15], spell.HEX_LOWER[unit >> 4 & 15], spell.HEX_LOWER[unit & 15]
 	return 6
 }
 
@@ -134,48 +129,50 @@ escape_from :: #force_inline proc "contextless" (s: []u8, i: int, past_ascii: u6
 	return i
 }
 
-// Nibble-lookup tables for JSON escape classification on arm64 (`tbl` avoids a 4th compare for 0x7f).
-// Bit 0: control (< 0x20, plus >= 0x80 in `JSON_DIRTY_HI`), bit 1: '"', bit 2: '\\', bit 3: 0x7f.
-@(private)
-JSON_ESC_LO :: JSON_V{
-	0x01, 0x01, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
-	0x01, 0x01, 0x01, 0x01, 0x05, 0x01, 0x01, 0x09,
-}
+when ODIN_ARCH == .arm64 {
+	// Nibble-lookup tables for JSON escape classification on arm64 (`tbl` avoids a 4th compare for 0x7f).
+	// Bit 0: control (< 0x20, plus >= 0x80 in `JSON_DIRTY_HI`), bit 1: '"', bit 2: '\\', bit 3: 0x7f.
+	@(private)
+	JSON_ESC_LO :: V{
+		0x01, 0x01, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
+		0x01, 0x01, 0x01, 0x01, 0x05, 0x01, 0x01, 0x09,
+	}
 
-@(private)
-JSON_ESC_HI :: JSON_V{
-	0x01, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x08,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-}
+	@(private)
+	JSON_ESC_HI :: V{
+		0x01, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x08,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
 
-@(private)
-JSON_DIRTY_HI :: JSON_V{
-	0x01, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x08,
-	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+	@(private)
+	JSON_DIRTY_HI :: V{
+		0x01, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x08,
+		0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+	}
 }
 
 // Whether any lane in `v` (masked by `live`, 0xFF/0x00 per lane) needs escaping (`< 0x20`, `"`, `\`, `0x7f`) or is non-ASCII (`>= 0x80`).
 // On arm64, `v - 0x20` maps clean printable ASCII (`0x20..0x7e`) to `0x00..0x5e` and maps `< 0x20` and `>= 0x7f` to `>= 0x5f`,
 // avoiding an extra `+ 1` vector op before `umaxv`.
 @(private)
-json_dirty16_masked :: #force_inline proc "contextless" (v, live: JSON_V) -> bool {
+json_dirty16_masked :: #force_inline proc "contextless" (v, live: V) -> bool {
 	when ODIN_ARCH == .arm64 {
-		m := ((v - JSON_V(0x20)) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))) & live
+		m := ((v - V(0x20)) | simd.lanes_eq(v, V('"')) | simd.lanes_eq(v, V('\\'))) & live
 		return simd.reduce_max(m) >= 0x5f
 	} else {
-		m := (kernel.control_or_high(v, true) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))) & live
+		m := (kernel.control_or_high(v, true) | simd.lanes_eq(v, V('"')) | simd.lanes_eq(v, V('\\'))) & live
 		return kernel.any_lane16(m)
 	}
 }
 
 // Whether any lane in `v` needs escaping (`< 0x20`, `"`, `\`, `0x7f`) or is non-ASCII (`>= 0x80`).
 @(private)
-json_dirty16 :: #force_inline proc "contextless" (v: JSON_V) -> bool {
+json_dirty16 :: #force_inline proc "contextless" (v: V) -> bool {
 	when ODIN_ARCH == .arm64 {
-		hit := simd.runtime_swizzle(JSON_ESC_LO, v & JSON_V(0x0f)) & simd.runtime_swizzle(JSON_DIRTY_HI, simd.shr(v, JSON_V(4)))
+		hit := simd.runtime_swizzle(JSON_ESC_LO, v & V(0x0f)) & simd.runtime_swizzle(JSON_DIRTY_HI, simd.shr(v, V(4)))
 		return !kernel.all_zero(hit)
 	} else {
-		return kernel.any_lane16(kernel.control_or_high(v, true) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\')))
+		return kernel.any_lane16(kernel.control_or_high(v, true) | simd.lanes_eq(v, V('"')) | simd.lanes_eq(v, V('\\')))
 	}
 }
 
@@ -194,7 +191,7 @@ fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 		if n < 16 {
 			v, live, ok := kernel.head16(src, n)
 			if !ok {
-				v, live = json_short_block(src, n), JSON_V(0xFF)
+				v, live = json_short_block(src, n), V(0xFF)
 			}
 			if !json_dirty16_masked(v, live) {
 				p[0] = '"'
@@ -206,12 +203,12 @@ fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 			v0 := kernel.load16(src)
 			v1 := kernel.load16(src[n - 16:])
 			when ODIN_ARCH == .arm64 {
-				eq := (simd.lanes_eq(v0, JSON_V('"')) | simd.lanes_eq(v0, JSON_V('\\'))) |
-					(simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\')))
-				clean := simd.reduce_max(simd.max(v0 - JSON_V(0x20), v1 - JSON_V(0x20)) | eq) < 0x5f
+				eq := (simd.lanes_eq(v0, V('"')) | simd.lanes_eq(v0, V('\\'))) |
+					(simd.lanes_eq(v1, V('"')) | simd.lanes_eq(v1, V('\\')))
+				clean := simd.reduce_max(simd.max(v0 - V(0x20), v1 - V(0x20)) | eq) < 0x5f
 			} else {
-				d0 := kernel.control_or_high(v0, true) | simd.lanes_eq(v0, JSON_V('"')) | simd.lanes_eq(v0, JSON_V('\\'))
-				d1 := kernel.control_or_high(v1, true) | simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\'))
+				d0 := kernel.control_or_high(v0, true) | simd.lanes_eq(v0, V('"')) | simd.lanes_eq(v0, V('\\'))
+				d1 := kernel.control_or_high(v1, true) | simd.lanes_eq(v1, V('"')) | simd.lanes_eq(v1, V('\\'))
 				clean := !kernel.any_lane16(d0 | d1)
 			}
 			if clean {
@@ -226,41 +223,41 @@ fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 	}
 }
 
-// Writes valid UTF-8 `s` per RFC 8785 §3.2.2.2 (shortest escapes, raw U+007F and non-ASCII UTF-8); false on invalid UTF-8.
-@(private, require_results)
-put_string_jcs :: proc(out: ^write.Out, s: string) -> bool {
+@(private = "file")
+try_put_string_inline :: #force_inline proc(out: ^write.Out, s: string) -> bool {
 	if out.err != nil {
 		return true
 	}
-	if p := write.room(out, 64); p != nil {
-		if wrote := fast_put_string_inline(p, s); wrote > 0 {
-			out.cursor += wrote
-			return true
-		}
-	} else {
+	p := write.room(out, 64)
+	if p == nil {
 		return true
 	}
-	return put_string_slow(out, s, 0, false, true, false)
+	if wrote := fast_put_string_inline(p, s); wrote > 0 {
+		out.cursor += wrote
+		return true
+	}
+	return false
+}
+
+// Writes valid UTF-8 `s` per RFC 8785 §3.2.2.2 (shortest escapes, raw U+007F and non-ASCII UTF-8); false on invalid UTF-8.
+@(private, require_results)
+put_string_jcs :: proc(out: ^write.Out, s: string) -> bool {
+	if try_put_string_inline(out, s) {
+		return true
+	}
+	return put_string_long_fast(out, s, false, true, false)
 }
 
 // Writes valid UTF-8 `s` as a JSON string, escaping non-ASCII code points under `ascii`.
 @(private)
 put_string :: #force_inline proc(out: ^write.Out, ascii: bool, s: string) {
-	if out.err != nil {
-		return
-	}
-	if p := write.room(out, 64); p != nil {
-		if wrote := fast_put_string_inline(p, s); wrote > 0 {
-			out.cursor += wrote
-			return
-		}
-	} else {
+	if try_put_string_inline(out, s) {
 		return
 	}
 	if ascii {
-		_ = put_string_long_fast(out, s, true, false)
+		_ = put_string_long_fast(out, s, true, false, true)
 	} else {
-		_ = put_string_long_fast(out, s, false, false)
+		_ = put_string_long_fast(out, s, false, false, true)
 	}
 }
 
@@ -293,9 +290,9 @@ put_clean_ascii_mid :: #force_inline proc "contextless" (p: [^]u8, s: string) ->
 // Writes strings via 16-byte SIMD copies while pure ASCII; falls back to `put_string_mixed` (UTF-8)
 // or `put_string_slow` (ASCII / scalar WASM / big-endian), reusing any clean prefix already copied.
 @(private)
-put_string_long_fast :: #force_no_inline proc(out: ^write.Out, s: string, $ASCII, $VALIDATE_UTF8: bool) -> bool #no_bounds_check {
+put_string_long_fast :: #force_no_inline proc(out: ^write.Out, s: string, $ASCII, $VALIDATE_UTF8, $ESCAPE_DEL: bool) -> bool #no_bounds_check {
 	i := 0
-	when !NO_SIMD {
+	when !NO_SIMD && ODIN_ENDIAN == .Little {
 		n := len(s)
 		if n >= 16 && n <= JSON_MID_MAX && raw_data(s)[0] < 0x80 {
 			p := write.room(out, n + 18)
@@ -310,9 +307,9 @@ put_string_long_fast :: #force_no_inline proc(out: ^write.Out, s: string, $ASCII
 		}
 	}
 	when !ASCII && !NO_SIMD && ODIN_ENDIAN == .Little {
-		return put_string_mixed(out, s, i, VALIDATE_UTF8)
+		return put_string_mixed(out, s, i, VALIDATE_UTF8, ESCAPE_DEL)
 	} else {
-		return put_string_slow(out, s, i, ASCII, VALIDATE_UTF8, true)
+		return put_string_slow(out, s, i, ASCII, VALIDATE_UTF8, ESCAPE_DEL)
 	}
 }
 
@@ -320,7 +317,7 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 	// Writes escaped and/or non-ASCII strings in 16-byte SIMD blocks using `JSON_ESC_SEQ`.
 	// When `VALIDATE_UTF8` is true, validates UTF-8 inline via `kernel.utf8_window` on already-loaded vectors.
 	@(private, enable_target_feature = STATE_FEATURES)
-	put_string_mixed :: #force_no_inline proc(out: ^write.Out, s: string, i0: int, $VALIDATE_UTF8: bool) -> bool #no_bounds_check {
+	put_string_mixed :: #force_no_inline proc(out: ^write.Out, s: string, i0: int, $VALIDATE_UTF8, $ESCAPE_DEL: bool) -> bool #no_bounds_check {
 		n := len(s)
 		src := raw_data(s)
 		if i0 > 0 {
@@ -329,7 +326,7 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 			out.cursor += 1 + i0
 		}
 		when VALIDATE_UTF8 {
-			prev, bad: JSON_V
+			prev, bad: V
 			high := false
 		}
 		for i := i0; i < n; {
@@ -358,14 +355,20 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 					prev, high = v, h
 				}
 				when ODIN_ARCH == .arm64 {
-					esc := simd.runtime_swizzle(JSON_ESC_LO, v & JSON_V(0x0f)) & simd.runtime_swizzle(JSON_ESC_HI, simd.shr(v, JSON_V(4)))
+					esc := simd.runtime_swizzle(JSON_ESC_LO, v & V(0x0f)) & simd.runtime_swizzle(JSON_ESC_HI, simd.shr(v, V(4)))
+					when !ESCAPE_DEL {
+						esc &~= simd.lanes_eq(v, V(0x7f))
+					}
 					has_esc := !kernel.all_zero(esc)
 				} else {
-					esc := simd.lanes_lt(v, JSON_V(0x20)) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\')) | simd.lanes_eq(v, JSON_V(0x7f))
+					esc := simd.lanes_lt(v, V(0x20)) | simd.lanes_eq(v, V('"')) | simd.lanes_eq(v, V('\\'))
+					when ESCAPE_DEL {
+						esc |= simd.lanes_eq(v, V(0x7f))
+					}
 					has_esc := kernel.any_lane16(esc)
 				}
 				if has_esc {
-					o = json_put_esc16(base[o:], v) + o - (16 - take)
+					o = json_put_esc16(base[o:], v, ESCAPE_DEL) + o - (16 - take)
 				} else {
 					kernel.store16(base[o:], v)
 					o += take
@@ -391,34 +394,23 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 
 	// Loads `n` (`0 < n < 16`) bytes from `src` within `[0, n)` and pads remaining lanes with `'a'`.
 	@(private)
-	json_short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> JSON_V #no_bounds_check {
-		low, high := JSON_PAD_WORD, JSON_PAD_WORD
-		switch {
-		case n > 8:
-			low = kernel.load8(src)
-			last := kernel.load8(src[n - 8:])
-			high = last >> (8 * u64(16 - n)) | JSON_PAD_WORD << (8 * u64(n - 8))
-		case n == 8:
-			low = kernel.load8(src)
-		case n >= 4:
-			first := u64(intrinsics.unaligned_load((^u32le)(src)))
-			last := u64(intrinsics.unaligned_load((^u32le)(src[n - 4:])))
-			low = first | last << (8 * u64(n - 4)) | JSON_PAD_WORD << (8 * u64(n))
-		case n > 0:
-			mid := n / 2
-			low = u64(src[0]) | u64(src[mid]) << (8 * u64(mid)) | u64(src[n - 1]) << (8 * u64(n - 1)) | JSON_PAD_WORD << (8 * u64(n))
-		}
-		return transmute(JSON_V)[2]u64{low, high}
+	json_short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> V #no_bounds_check {
+		return kernel.short_block16(src, n, JSON_PAD_WORD)
 	}
 
 	@(private)
-	json_put_esc16 :: #force_inline proc "contextless" (dst: [^]u8, v: JSON_V) -> int #no_bounds_check {
+	json_put_esc16 :: #force_inline proc "contextless" (dst: [^]u8, v: V, $ESCAPE_DEL: bool) -> int #no_bounds_check {
 		pos := 0
 		blk := transmute([16]u8)v
 		for c in blk {
-			seq := JSON_ESC_SEQ[c]
-			intrinsics.unaligned_store((^u64le)(dst[pos:]), seq)
-			pos += int(seq >> 56)
+			when !ESCAPE_DEL {
+				if c == 0x7f {
+					dst[pos] = 0x7f
+					pos += 1
+					continue
+				}
+			}
+			pos += escape_into(dst[pos:], c)
 		}
 		return pos
 	}
@@ -434,11 +426,8 @@ put_string_slow :: #force_no_inline proc(out: ^write.Out, s: string, i0: int, $A
 		}
 	}
 	if i0 > 0 {
-		p := write.room(out, 1)
-		if p == nil {
-			return true
-		}
-		p[0] = '"'
+		// Caller (`put_string_long_fast`) already reserved `n + 18` bytes and copied `s[:i0]` at `out.buf[out.cursor + 1:]`.
+		out.buf[out.cursor] = '"'
 		out.cursor += 1 + i0
 	} else {
 		write.put_byte(out, '"')
@@ -522,7 +511,7 @@ put_ascii_span :: proc(out: ^write.Out, s: []u8, $UNESCAPE_LS: bool) #no_bounds_
 			}
 			if back & 1 == 1 {
 				end -= 1
-				if is_line_separator(s[i:]) {
+				if line_sep5(raw_data(s)[i:], raw_data(s)[len(s):]) {
 					i += 3
 				}
 			}

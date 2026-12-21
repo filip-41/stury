@@ -17,7 +17,7 @@ Place :: enum u8 {
 
 // Counts for the bytes of a chunk before or from its seam: at least the nodes their records make, and their comment
 // lines.
-@(private)
+@(private = "file")
 Tally :: struct {
 	nodes, comments: int,
 }
@@ -62,18 +62,6 @@ alloc_chunks :: proc(want: int, buf: []Chunk, allocator: runtime.Allocator) -> (
 	return chunks, true, true
 }
 
-// Returns the parallel chunk count for an `n`-byte DSV span at `mult` chunks per worker (< 2 stays single-threaded).
-@(private)
-dsv_chunk_count :: proc "contextless" (runner: ^tape.Runner, n, mult: int) -> int {
-	base := tape.chunk_count(runner, n)
-	if base < 2 {
-		return base
-	}
-	workers := min(runner.threads, max(int) / mult - 1) + 1
-	min_bytes := max(tape.PARALLEL_FROM / 16, 1)
-	return min(workers * mult, max(n / min_bytes, base))
-}
-
 // Cuts and scans `chunks` of `src` from `start` under `S` on `runner`.
 @(private)
 scan_csv_chunks_into :: proc(src: []u8, start: int, $S: Spec, p: Pass_Options, runner: ^tape.Runner, chunks: []Chunk, $COUNT: bool) {
@@ -86,23 +74,6 @@ scan_csv_chunks_into :: proc(src: []u8, start: int, $S: Spec, p: Pass_Options, r
 	}
 	cj := Chunk_Job{src = src, chunks = chunks, p = p}
 	tape.fan_each(runner, len(chunks), read, &cj)
-}
-
-// Plans record-boundary chunks over `src[lo:]` on `runner` without splitting multi-line quoted CSV cells.
-// Returns the number of chunks written into `chunks` (< 2 means caller should process serially).
-// When `partial` is true (`src` is a prefix window of a larger input) and CSV ends inside a quoted cell,
-// omits the trailing open chunk so the next pass resumes from the last verified seam.
-@(require_results)
-plan_chunks :: proc(src: []u8, lo: u64, spec: Spec, runner: ^tape.Runner, chunks: []tape.Record_Chunk, partial := false, opts := Options{}, allocator := context.allocator) -> int {
-	if spec > max(Spec) || runner == nil || runner.threads <= 0 || lo >= u64(len(src)) || len(chunks) < 2 {
-		return 0
-	}
-	switch spec {
-	case .Csv:   return plan_dsv_records_chunks(src, lo, .Csv, options_resolved(.Csv, opts), runner, chunks, allocator, 0, partial)
-	case .Tsv:   return plan_dsv_records_chunks(src, lo, .Tsv, options_resolved(.Tsv, opts), runner, chunks, allocator, 0, partial)
-	case .Plain: return plan_dsv_records_chunks(src, lo, .Plain, options_resolved(.Plain, opts), runner, chunks, allocator, 0, partial)
-	}
-	return 0
 }
 
 // Plans record-boundary chunks for parallel `records_*` starting from `pos` (past the header). When `partial` is true
@@ -118,7 +89,7 @@ plan_dsv_records_chunks :: proc(src: []u8, pos: u64, $S: Spec, p: Pass_Options, 
 		if cap > 0 {
 			want = tape.record_chunk_count(runner, rem, cap)
 		} else {
-			want = dsv_chunk_count(runner, rem, tape.VALIDATE_CHUNKS_PER_THREAD)
+			want = tape.chunk_want(runner, u64(max(rem, 0)), tape.VALIDATE_CHUNKS_PER_THREAD, tape.PARALLEL_FROM)
 		}
 		want = min(want, len(chunks))
 		if want < 2 {
@@ -353,100 +324,75 @@ read_chunk_in :: #force_inline proc "contextless" (src: []u8, c: ^Chunk, $S: Spe
 				break
 			}
 		}
-		b := kernel.load_block(text, base)
-		q, d, nl: u64
-		when S == .Csv {
-			when COUNT {
-				m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, p.delim), kernel.eq(b, '\n')})
-				q, d, nl = m[0], m[1], m[2]
-			} else {
-				m := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\n')})
-				q, nl = m[0], m[1]
-			}
-		} else {
-			when COUNT {
-				m := kernel.pack_n([2]kernel.Block{kernel.eq(b, p.delim), kernel.eq(b, '\n')})
-				d, nl = m[0], m[1]
-			} else {
-				nl = kernel.pack(kernel.eq(b, '\n'))
-			}
-		}
-		if intrinsics.expect(q == 0, true) {
-			if r0.in_quote == 0 {
-				read_plain_block(&r0, src, base, d, nl, COUNT)
-			} else {
-				r0.line = nl >> 63
-			}
-			if both {
-				if r1.in_quote == 0 {
-					read_plain_block(&r1, src, base, d, nl, COUNT)
-				} else {
-					r1.line = nl >> 63
-				}
-			}
-		} else {
-			px := kernel.prefix_xor(T, q)
-			read_quoted_block(&r0, src, base, px, d, nl, COUNT)
-			if both {
-				read_quoted_block(&r1, src, base, px, d, nl, COUNT)
-			}
-		}
+		scan_seam_block(&r0, &r1, src, text, base, p, both, COUNT, S, T)
 	}
 	c.runs[.Line] = r0
 	c.runs[.Quoted] = r1
 }
 
-@(private)
-read_plain_block :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, d, nl: u64, $COUNT: bool) #no_bounds_check {
-	line := r.line
-	r.line = nl >> 63
-	if intrinsics.expect(r.seam >= 0, true) {
+// Loads the 64-byte block at `base` of `text`, computes quote/delimiter/LF masks, and advances `r0` (and `r1` when `both`).
+@(private = "file")
+scan_seam_block :: #force_inline proc "contextless" (r0, r1: ^Reading, src, text: []u8, base: int, p: Pass_Options, both: bool, $COUNT: bool, $S: Spec, $T: kernel.Tier) #no_bounds_check {
+	b := kernel.load_block(text, base)
+	q, d, nl: u64
+	when S == .Csv {
 		when COUNT {
-			records := nl &~ ((nl << 1) | line)
-			r.post.nodes += int(intrinsics.count_ones(d) + 2 * intrinsics.count_ones(records))
+			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, p.delim), kernel.eq(b, '\n')})
+			q, d, nl = m[0], m[1], m[2]
+		} else {
+			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\n')})
+			q, nl = m[0], m[1]
 		}
-		return
+	} else {
+		when COUNT {
+			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, p.delim), kernel.eq(b, '\n')})
+			d, nl = m[0], m[1]
+		} else {
+			nl = kernel.pack(kernel.eq(b, '\n'))
+		}
 	}
-	records := nl &~ ((nl << 1) | line)
-	tally_fast(r, src, base, nl, records, d, COUNT)
+	if intrinsics.expect(q == 0, true) {
+		if r0.in_quote == 0 {
+			read_quoted_block(r0, src, base, 0, d, nl, COUNT, false)
+		} else {
+			r0.line = nl >> 63
+		}
+		if both {
+			if r1.in_quote == 0 {
+				read_quoted_block(r1, src, base, 0, d, nl, COUNT, false)
+			} else {
+				r1.line = nl >> 63
+			}
+		}
+	} else {
+		px := kernel.prefix_xor(T, q)
+		read_quoted_block(r0, src, base, px, d, nl, COUNT, true)
+		if both {
+			read_quoted_block(r1, src, base, px, d, nl, COUNT, true)
+		}
+	}
 }
 
 @(private)
-read_quoted_block :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, px, d, nl: u64, $COUNT: bool) #no_bounds_check {
-	outside := ~(px ~ r.in_quote)
-	r.in_quote = u64(0) - (~outside >> 63)
+read_quoted_block :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, px, d, nl: u64, $COUNT, $QUOTED: bool) #no_bounds_check {
+	outside := ~u64(0)
+	when QUOTED {
+		outside = ~(px ~ r.in_quote)
+		r.in_quote = u64(0) - (~outside >> 63)
+	}
 	line := r.line
 	r.line = nl >> 63
 	lfs := nl & outside
+	ds := d & outside
 	if intrinsics.expect(r.seam >= 0, true) {
 		when COUNT {
 			records := lfs &~ ((nl << 1) | line)
-			r.post.nodes += int(intrinsics.count_ones(d & outside) + 2 * intrinsics.count_ones(records))
+			r.post.nodes += int(intrinsics.count_ones(ds) + 2 * intrinsics.count_ones(records))
 		}
 		return
 	}
 	records := lfs &~ ((nl << 1) | line)
-	tally_fast(r, src, base, lfs, records, d & outside, COUNT)
-}
-
-@(private = "file")
-tally_fast :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, lfs, records, ds: u64, $COUNT: bool) #no_bounds_check {
-	before := max(u64)
-	for m := lfs; m != 0; m &= m - 1 {
-		k := uint(intrinsics.count_trailing_zeros(m))
-		at := base + int(k)
-		lo := r.line_lo
-		r.line_lo = at + 1
-		if lo < 0 || at > lo && !(at == lo + 1 && src[lo] == '\r') {
-			r.seam = at + 1
-			before = (u64(2) << k) - 1
-			break
-		}
-	}
-	when COUNT {
-		r.pre.nodes += int(intrinsics.count_ones(ds & before) + 2 * intrinsics.count_ones(records & before))
-		r.post.nodes += int(intrinsics.count_ones(ds &~ before) + 2 * intrinsics.count_ones(records &~ before))
-	}
+	tally(r, src, base, lfs, records, ds, 0, 0, COUNT, false)
 }
 
 // Reads the block at `base` for reading `r`, from the masks of its quotes `q`, delimiters `d`, LFs `nl` and comment
@@ -467,13 +413,7 @@ read_block :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: in
 			s := left & -left
 			left &~= s
 			if bare {
-				for {
-					_, _, _, b := quote_masks(T, q, d | nl, r.in_quote, r.start, r.close)
-					if b &= s - 1; b == 0 {
-						break
-					}
-					q &~= b & -b
-				}
+				_ = clear_bare_before(T, &q, d | nl, r.in_quote, r.start, r.close, s)
 			}
 			if s & (kernel.prefix_xor(T, q) ~ r.in_quote) != 0 {
 				continue
@@ -504,7 +444,7 @@ read_block :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: in
 	line := r.line
 	r.line = nl >> 63
 	// An LF at a line's first byte ends an empty line, no record.
-	tally(r, src, base, lfs, lfs &~ ends &~ ((nl << 1) | line), d & outside, ends, starts)
+	tally(r, src, base, lfs, lfs &~ ends &~ ((nl << 1) | line), d & outside, ends, starts, true, true)
 }
 
 // Counts into `r` the nodes and comment lines of the block at `base`, those before the seam into `pre` and those from
@@ -514,9 +454,9 @@ read_block :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: in
 // a node and one per cell, and its cells end at its delimiters and its LF, so twice its LFs and once its delimiters
 // are its nodes. The count is exact for a text with no line holding only a CR.
 @(private = "file")
-tally :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, lfs, records, ds, ends, starts: u64) #no_bounds_check {
+tally :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, lfs, records, ds, ends, starts: u64, $COUNT, $COMMENTS: bool) #no_bounds_check {
 	before := u64(0)
-	if r.seam < 0 {
+	if !COMMENTS || r.seam < 0 {
 		before = max(u64)
 		for m := lfs; m != 0; m &= m - 1 {
 			k := uint(intrinsics.count_trailing_zeros(m))
@@ -524,17 +464,26 @@ tally :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, lf
 			lo := r.line_lo
 			r.line_lo = at + 1
 			// An empty line, a line holding only a CR, and a comment line are no records.
-			if lo < 0 || at > lo && !(at == lo + 1 && src[lo] == '\r') && (ends >> k) & 1 == 0 {
+			comment_end := false
+			when COMMENTS {
+				comment_end = (ends >> k) & 1 != 0
+			}
+			if lo < 0 || at > lo && !(at == lo + 1 && src[lo] == '\r') && !comment_end {
 				r.seam = at + 1
+				// k in 0..=63; u64(2) << 63 wraps to 0 so 0 - 1 yields max(u64).
 				before = (u64(2) << k) - 1
 				break
 			}
 		}
 	}
-	r.pre.nodes += int(intrinsics.count_ones(ds & before) + 2 * intrinsics.count_ones(records & before))
-	r.pre.comments += int(intrinsics.count_ones(starts & before))
-	r.post.nodes += int(intrinsics.count_ones(ds &~ before) + 2 * intrinsics.count_ones(records &~ before))
-	r.post.comments += int(intrinsics.count_ones(starts &~ before))
+	when COUNT {
+		r.pre.nodes += int(intrinsics.count_ones(ds & before) + 2 * intrinsics.count_ones(records & before))
+		r.post.nodes += int(intrinsics.count_ones(ds &~ before) + 2 * intrinsics.count_ones(records &~ before))
+		when COMMENTS {
+			r.pre.comments += int(intrinsics.count_ones(starts & before))
+			r.post.comments += int(intrinsics.count_ones(starts &~ before))
+		}
+	}
 }
 
 // Finds the first clean unquoted CSV record seam strictly past `pos` (given `in_quote` at `pos` right after an LF),
@@ -545,24 +494,13 @@ find_csv_seam_from :: #force_no_inline proc "contextless" (src: []u8, pos: int, 
 	n := len(src)
 	bare := .Bare_Quote in p.tolerate
 	for base := pos; base < n; base += 64 {
-		b := kernel.load_block(src, base)
 		if p.comment != 0 || bare {
+			b := kernel.load_block(src, base)
 			m := kernel.pack_n([4]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, p.delim), kernel.eq(b, '\n'), kernel.eq(b, p.comment)})
 			marks := m[3] if p.comment != 0 else 0
 			read_block(&r, src, base, m[0], m[1], m[2], marks, bare, PASS_FLOOR)
 		} else {
-			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\n')})
-			q, nl := m[0], m[1]
-			if intrinsics.expect(q == 0, true) {
-				if r.in_quote == 0 {
-					read_plain_block(&r, src, base, 0, nl, false)
-				} else {
-					r.line = nl >> 63
-				}
-			} else {
-				px := kernel.prefix_xor(PASS_FLOOR, q)
-				read_quoted_block(&r, src, base, px, 0, nl, false)
-			}
+			scan_seam_block(&r, nil, src, src, base, p, false, false, .Csv, PASS_FLOOR)
 		}
 		if r.seam >= 0 {
 			return r.seam

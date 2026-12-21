@@ -143,9 +143,9 @@ cbor_marshal_specs_roundtrip_and_order :: proc(t: ^testing.T) {
 
 		for limit in ([?]int{1, 7, 19}) {
 			ch: testkit.Chunked
-			defer testkit.chunked_destroy(&ch)
 			cerr := cbor.marshal_to(testkit.chunked_sink(&ch, limit), &v, spec, {}, &plan)
 			testing.expectf(t, cerr == nil && string(ch.taken[:]) == string(item), "chunked %v %d: %v", spec, limit, cerr)
+			testkit.chunked_destroy(&ch)
 		}
 	}
 

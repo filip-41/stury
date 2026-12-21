@@ -29,11 +29,8 @@ write_ods_zip :: proc(
 	scratch, scerr := make([dynamic]u8, 0, 256, allocator)
 	if scerr != nil { return scerr }
 	defer delete(scratch)
-	f_scratch, fserr := make([dynamic]u8, 0, 64 if len(doc.facts) > 0 else 0, allocator)
-	if fserr != nil { return fserr }
-	defer delete(f_scratch)
-	c_scratch, cserr := make([dynamic]u8, 0, 64 if len(doc.facts) > 0 else 0, allocator)
-	if cserr != nil { return cserr }
+	c_scratch: [dynamic]u8
+	c_scratch.allocator = allocator
 	defer delete(c_scratch)
 
 	append_str(&xml_buf, `<?xml version="1.0" encoding="UTF-8"?>` +
@@ -58,7 +55,7 @@ write_ods_zip :: proc(
 		}
 	}
 	for &ws, si in sheets {
-		ods_encode_table(&xml_buf, doc, &ws, si, sm_ptr, no_header, &scratch, &f_scratch, &c_scratch, dropped_date_tag, allocator) or_return
+		ods_encode_table(&xml_buf, doc, &ws, si, sm_ptr, no_header, &scratch, &c_scratch, dropped_date_tag, allocator) or_return
 	}
 	append_str(&xml_buf, `</office:spreadsheet></office:body></office:document-content>`) or_return
 
@@ -90,7 +87,7 @@ ods_encode_table :: proc(
 	sheet_idx: int,
 	sm: ^tape.Sheet_Map_View,
 	no_header: bool,
-	scratch, f_scratch, c_scratch: ^[dynamic]u8,
+	scratch, c_scratch: ^[dynamic]u8,
 	dropped_date_tag: ^bool,
 	allocator: runtime.Allocator,
 ) -> Write_Error {
@@ -98,109 +95,41 @@ ods_encode_table :: proc(
 	xml_append_attr_escaped(dst, ws.name) or_return
 	append_str(dst, `">`) or_return
 
-	r := tape.Reader{doc = doc}
-	has_facts := len(doc.facts) > 0
-	row_num := 1
-	switch ws.kind {
-	case .Empty:
-	case .Tabular:
-		if !no_header && len(ws.headers) > 0 {
-			append_str(dst, `<table:table-row>`) or_return
-			for h in ws.headers {
-				ods_append_str_cell(dst, h, "", false, "", false, "", false) or_return
-			}
-			append_str(dst, `</table:table-row>`) or_return
-			row_num += 1
-		}
-		stride := ws.ncols + 1
-		for ri in 0 ..< ws.nrows {
-			row_at := ws.first_row + tape.Node_Index(ri * stride)
-			if doc.nodes[row_at].kind != .Object {
-				return ops_write.Refused{row_at, .Not_A_Table}
-			}
-			if doc.nodes[row_at].spelling & tape.CONTAINER_PARTIAL != 0 {
-				return ops_write.Refused{row_at, .Partial}
-			}
-			append_str(dst, `<table:table-row>`) or_return
-			for ci in 0 ..< ws.ncols {
-				vn := row_at + 1 + tape.Node_Index(ci)
-				if !has_facts {
-					if doc.nodes[vn].kind == .Null {
-						append_str(dst, `<table:table-cell/>`) or_return
-					} else {
-						ods_append_node_cell_plain(dst, doc, vn, scratch, dropped_date_tag) or_return
-					}
-				} else {
-					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
-					ods_append_node_cell(dst, doc, vn, scratch, f_scratch, c_scratch, dropped_date_tag, allocator, dcol, drow) or_return
-				}
-			}
-			append_str(dst, `</table:table-row>`) or_return
-			row_num += 1
-		}
-
-	case .Objects:
-		if !no_header && len(ws.headers) > 0 {
-			append_str(dst, `<table:table-row>`) or_return
-			for h in ws.headers {
-				ods_append_str_cell(dst, h, "", false, "", false, "", false) or_return
-			}
-			append_str(dst, `</table:table-row>`) or_return
-			row_num += 1
-		}
-		col_map, cmerr := make_col_map(ws.headers[:], allocator)
-		if cmerr != nil { return cmerr }
-		defer delete(col_map)
-		row_vals, rverr := make([]tape.Node_Index, len(ws.headers), allocator)
-		if rverr != nil { return rverr }
-		defer delete(row_vals, allocator)
-
-		for row_at, ri in ws.rows {
-			fill_object_row_vals(doc, row_at, col_map, row_vals, scratch, allocator) or_return
-
-			append_str(dst, `<table:table-row>`) or_return
-			for vn, ci in row_vals {
-				if vn == tape.NO_NODE || (!has_facts && doc.nodes[vn].kind == .Null) {
-					append_str(dst, `<table:table-cell/>`) or_return
-				} else if !has_facts {
-					ods_append_node_cell_plain(dst, doc, vn, scratch, dropped_date_tag) or_return
-				} else {
-					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
-					ods_append_node_cell(dst, doc, vn, scratch, f_scratch, c_scratch, dropped_date_tag, allocator, dcol, drow) or_return
-				}
-			}
-			append_str(dst, `</table:table-row>`) or_return
-			row_num += 1
-		}
-
-	case .Arrays:
-		for row_at, ri in ws.rows {
-			append_str(dst, `<table:table-row>`) or_return
-			c, p, cerr := tape.children(r, row_at, allocator)
-			if cerr != nil { return cerr }
-			if p != .Found { return ops_write.Refused{row_at, .Partial} }
-			defer tape.destroy_children(&c)
-			ci := 0
-			for {
-				_, val_n, cp := tape.next_child(r, &c)
-				if cp == .Missing { break }
-				if cp != .Found { return ops_write.Refused{row_at, .Partial} }
-				if !has_facts {
-					if doc.nodes[val_n].kind == .Null {
-						append_str(dst, `<table:table-cell/>`) or_return
-					} else {
-						ods_append_node_cell_plain(dst, doc, val_n, scratch, dropped_date_tag) or_return
-					}
-				} else {
-					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
-					ods_append_node_cell(dst, doc, val_n, scratch, f_scratch, c_scratch, dropped_date_tag, allocator, dcol, drow) or_return
-				}
-				ci += 1
-			}
-			append_str(dst, `</table:table-row>`) or_return
-			row_num += 1
-		}
+	Ods_Row_Ctx :: struct {
+		sheet_idx:        int,
+		sm:               ^tape.Sheet_Map_View,
+		scratch:          ^[dynamic]u8,
+		c_scratch:        ^[dynamic]u8,
+		dropped_date_tag: ^bool,
+		has_facts:        bool,
+		allocator:        runtime.Allocator,
 	}
+	rctx := Ods_Row_Ctx{
+		sheet_idx        = sheet_idx,
+		sm               = sm,
+		scratch          = scratch,
+		c_scratch        = c_scratch,
+		dropped_date_tag = dropped_date_tag,
+		has_facts        = len(doc.facts) > 0,
+		allocator        = allocator,
+	}
+	ods_row_open  :: #force_inline proc(d: ^[dynamic]u8, _: int) -> runtime.Allocator_Error { return append_str(d, `<table:table-row>`) }
+	ods_row_close :: #force_inline proc(d: ^[dynamic]u8) -> runtime.Allocator_Error { return append_str(d, `</table:table-row>`) }
+	ods_on_header :: #force_inline proc(d: ^[dynamic]u8, _, _: int, h: string, _: ^Ods_Row_Ctx) -> runtime.Allocator_Error {
+		return ods_append_str_cell(d, h, "", false, "", false, "", false)
+	}
+	ods_on_empty  :: #force_inline proc(d: ^[dynamic]u8) -> runtime.Allocator_Error { return append_str(d, `<table:table-cell/>`) }
+	ods_on_cell   :: #force_inline proc(d: ^[dynamic]u8, doc: ^tape.Document, ri, ci, rn: int, vn: tape.Node_Index, c: ^Ods_Row_Ctx) -> Write_Error {
+		if !c.has_facts {
+			return ods_append_node_cell_plain(d, doc, vn, c.scratch, c.dropped_date_tag)
+		}
+		dcol, drow := sheet_cell_shift(c.sm, c.sheet_idx, ri, rn, ci)
+		return ods_append_node_cell(d, doc, vn, c.scratch, c.c_scratch, c.dropped_date_tag, c.allocator, dcol, drow)
+	}
+	_, _ = walk_write_sheet_rows(
+		dst, doc, ws, no_header, true, scratch, &rctx, allocator,
+		ods_row_open, ods_row_close, ods_on_header, ods_on_empty, ods_on_cell,
+	) or_return
 
 	append_str(dst, `</table:table>`) or_return
 	return nil
@@ -416,22 +345,38 @@ ods_append_node_cell :: proc(
 	dst: ^[dynamic]u8,
 	doc: ^tape.Document,
 	node: tape.Node_Index,
-	scratch, f_scratch, c_scratch: ^[dynamic]u8,
+	scratch, c_scratch: ^[dynamic]u8,
 	dropped_date_tag: ^bool,
 	allocator: runtime.Allocator,
 	dcol := 0,
 	drow := 0,
 ) -> Write_Error {
-	formula, comment, link, has_f, has_c, has_l := node_cell_facts(doc, node, f_scratch, c_scratch) or_return
+	formula, comment, link, has_f, has_c, has_l := node_cell_facts(doc, node, c_scratch) or_return
 	if !has_f && !has_c && !has_l {
 		return ods_append_node_cell_plain(dst, doc, node, scratch, dropped_date_tag)
 	}
+	odf_f: [dynamic]u8
+	defer delete(odf_f)
 	shifted_f: [dynamic]u8
 	defer delete(shifted_f)
-	if has_f && (dcol != 0 || drow != 0) {
-		shifted_f.allocator = allocator
-		translate_ods_formula(formula, dcol, drow, &shifted_f) or_return
-		formula = string(shifted_f[:])
+	link_buf: [dynamic]u8
+	defer delete(link_buf)
+	if has_f {
+		odf_f.allocator = allocator
+		xf, changed, ferr := formula_xlsx_to_odf(formula, &odf_f)
+		if ferr != nil { return ferr }
+		if changed { formula = xf }
+		if dcol != 0 || drow != 0 {
+			shifted_f.allocator = allocator
+			translate_ods_formula(formula, dcol, drow, &shifted_f) or_return
+			formula = string(shifted_f[:])
+		}
+	}
+	if has_l && len(link) > 0 && link[0] == '#' {
+		link_buf.allocator = allocator
+		xl, lchanged, lerr := translate_internal_link(link, true, &link_buf)
+		if lerr != nil { return lerr }
+		if lchanged { link = xl }
 	}
 
 	t := doc.nodes[node]

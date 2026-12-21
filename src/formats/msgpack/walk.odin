@@ -6,7 +6,6 @@ import "stury:lib/base/spell"
 import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/typed"
 
 // Iterative zero-recursion walk of a MessagePack item, checking wire validity, UTF-8, `.Compact` rules,
 // timestamps, and depth/node/step budgets while feeding tokens to the hook.
@@ -27,7 +26,7 @@ give :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.
 		}
 	}
 	when .Windows in C {
-		if s := w.piece[0]; s != nil && !piece_track(w, s, t, d) {
+		if s := w.piece[0]; s != nil && !binary.piece_track(w.ctx, s, t, d) {
 			return .Stop
 		}
 	}
@@ -140,7 +139,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			if !ok {
 				return short(w, start, d, top, false)
 			}
-			if STRICT && !compact_int_ok(b, typed.sign_extend(arg, int(wlen))) {
+			if STRICT && !compact_int_ok(b, arg) {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
 			hl := u64(1 + wlen)
@@ -154,8 +153,8 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			if arg > n - q {
 				return short(w, start, d, top, false)
 			}
-			when .Expects in C {
-				if key_due && expected_ascii_text(hs.b, src, q, arg) {
+			when .Expects in C && .Windows not_in C {
+				if key_due && binary.expected_text(hs.b, src, q, arg) {
 					i = q + arg
 					hs.b += hook.EXPECTED_STRIDE
 					break
@@ -199,12 +198,6 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				}
 			}
 			i = q + arg
-			when .Expects in C {
-				if key_due && binary.expected_text(hs.b, src, q, arg) {
-					hs.b += hook.EXPECTED_STRIDE
-					break
-				}
-			}
 			if a = give(w, &hs, t, on); a == .Stop {
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
@@ -259,7 +252,6 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				vkind = .String
 				vspell = tape.SPELLING_DECODE | tape.SPELLING_LAX | tape.date_bits(.Datetime)
 			}
-			w.has_ext = true
 			i = q + arg
 			if give(w, &hs, {lo = start, n = u32(hl), kind = .Number, role = .Tag_Number}, on) == .Stop {
 				return hook.walk_result(q, hook.WALK_STOPPED)

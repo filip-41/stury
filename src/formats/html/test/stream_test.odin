@@ -89,6 +89,13 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 	}
 
 	@(private = "file")
+	expect_mem_ex :: proc(t: ^testing.T, label: string, err: tape.Error, lim: u64) {
+		if err == nil { return }
+		ex, ok := err.(tape.Exceeded)
+		testing.expectf(t, ok && ex.kind == .Memory, "%s budget=%d: got %v", label, lim, err)
+	}
+
+	@(private = "file")
 	check_stream_parity :: proc(
 		t: ^testing.T,
 		label: string,
@@ -809,39 +816,15 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			mem.tracking_allocator_init(&track, context.allocator)
 			ta := mem.tracking_allocator(&track)
 			opts := html.Options{budget = {memory = lim}, scratch = ta}
-
-			bdoc, berr := html.build(late_src, .Html, opts, ta)
-			if berr == nil {
-				tape.destroy(&bdoc)
-			} else {
-				ex, ok := berr.(tape.Exceeded)
-				testing.expectf(t, ok && ex.kind == .Memory, "build late_attrs budget=%d: got %v", lim, berr)
-			}
-
-			sdoc, serr := html.scan(late_src, &dem, .Html, {}, opts, ta)
-			if serr == nil {
-				tape.destroy(&sdoc)
-			} else {
-				ex, ok := serr.(tape.Exceeded)
-				testing.expectf(t, ok && ex.kind == .Memory, "scan late_attrs budget=%d: got %v", lim, serr)
-			}
-
+			if bdoc, berr := html.build(late_src, .Html, opts, ta); berr == nil { tape.destroy(&bdoc) } else { expect_mem_ex(t, "build", berr, lim) }
+			if sdoc, serr := html.scan(late_src, &dem, .Html, {}, opts, ta); serr == nil { tape.destroy(&sdoc) } else { expect_mem_ex(t, "scan", serr, lim) }
 			rr := html.records_open(late_src, .Concatenated, .Html, opts)
-			r_out: [1]tape.Record
-			r_doc: [1]tape.Document
-			n := html.records_scan(&rr, &dem, r_out[:], r_doc[:], {}, ta)
-			if n == 1 {
-				if r_out[0].err == nil {
-					tape.destroy(&r_doc[0])
-				} else {
-					ex, ok := r_out[0].err.(tape.Exceeded)
-					testing.expectf(t, ok && ex.kind == .Memory, "records_scan late_attrs budget=%d: got %v", lim, r_out[0].err)
-				}
+			r_out: [1]tape.Record; r_doc: [1]tape.Document
+			if html.records_scan(&rr, &dem, r_out[:], r_doc[:], {}, ta) == 1 {
+				if r_out[0].err == nil { tape.destroy(&r_doc[0]) } else { expect_mem_ex(t, "records_scan", r_out[0].err, lim) }
 			}
 			tape.destroy(&rr)
-
-			testing.expectf(t, track.current_memory_allocated == 0, "late_attrs budget=%d leaked %d bytes", lim, track.current_memory_allocated)
-			testing.expectf(t, len(track.bad_free_array) == 0, "late_attrs budget=%d had %d bad frees", lim, len(track.bad_free_array))
+			testing.expectf(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0, "late_attrs budget=%d leak/badfree", lim)
 			mem.tracking_allocator_destroy(&track)
 		}
 	}
@@ -855,35 +838,20 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		//    2,000 subsequent attributed elements stay < 64 KiB peak heap on `validate` and `walk`.
 		active_b := strings.builder_make(context.temp_allocator)
 		strings.write_string(&active_b, `<!DOCTYPE html><body><div><b id="x" class="fmt"></div>`)
-		for i in 0 ..< 2000 {
-			fmt.sbprintf(&active_b, `<p class="c" data-k="%d">item %d</p>`, i, i)
-		}
+		for i in 0 ..< 2000 { fmt.sbprintf(&active_b, `<p class="c" data-k="%d">item %d</p>`, i, i) }
 		strings.write_string(&active_b, `</body></html>`)
 		active_src := transmute([]u8)strings.to_string(active_b)
 		check_stream_parity(t, "closed_active_attrs_parity", active_src, .Html, {}, {budget = {memory = 8 << 20}})
-
-		{
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			defer mem.tracking_allocator_destroy(&track)
-			a := mem.tracking_allocator(&track)
-			verr := html.validate(active_src, .Html, {scratch = a}, a)
-			testing.expect(t, verr != nil && testkit.code_of(verr) == "unclosed_element")
-			testing.expectf(t, track.peak_memory_allocated < 64 * 1024, "validate(closed active <b>) peak=%d, expected < 64 KiB", track.peak_memory_allocated)
-			testing.expect_value(t, track.current_memory_allocated, 0)
-		}
-		{
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			defer mem.tracking_allocator_destroy(&track)
-			a := mem.tracking_allocator(&track)
-			nh: Noop_Walk_Hook
-			regs: hook.Regs
-			_, werr, _ := html.walk(active_src, .Html, {scratch = a}, &nh, &regs, noop_walk_on, a)
-			testing.expect_value(t, werr, nil)
-			testing.expectf(t, track.peak_memory_allocated < 64 * 1024, "walk(closed active <b>) peak=%d, expected < 64 KiB", track.peak_memory_allocated)
-			testing.expect_value(t, track.current_memory_allocated, 0)
-		}
+		context.user_ptr = &active_src
+		testing.expect(t, measure_peak(t, "validate_closed_active", proc(a: runtime.Allocator) {
+			err := html.validate((^[]u8)(context.user_ptr)^, .Html, {scratch = a}, a)
+			assert(err != nil && testkit.code_of(err) == "unclosed_element")
+		}) < 64 * 1024)
+		testing.expect(t, measure_peak(t, "walk_closed_active", proc(a: runtime.Allocator) {
+			nh: Noop_Walk_Hook; regs: hook.Regs
+			_, werr, _ := html.walk((^[]u8)(context.user_ptr)^, .Html, {scratch = a}, &nh, &regs, noop_walk_on, a)
+			assert(werr == nil)
+		}) < 64 * 1024)
 
 		// 2. 3-deep and 6-deep nested tables with fostered elements at every level: O(N) & exact parity.
 		rows := strings.repeat(`<tr class="r"><td>a</td><td>b</td></tr>`, 60, context.temp_allocator)
@@ -1104,21 +1072,14 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		for c in cases {
 			opts := html.Options{budget = {steps = c.steps}}
 			want := html.validate(c.src, .Html, opts, context.allocator)
-
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			ta := mem.tracking_allocator(&track)
-			got, max_ret := run_pieces_validate(c.src, 1024, opts, ta)
-			peak := track.peak_memory_allocated
-			leaked := track.current_memory_allocated
-			bad_frees := len(track.bad_free_array)
-			mem.tracking_allocator_destroy(&track)
-
-			testing.expectf(t, got == want, "pieces validate %s: got=%v want=%v", c.name, got, want)
-			testing.expectf(t, max_ret < 4096, "pieces validate %s: max_retained=%d, expected < 4096", c.name, max_ret)
-			testing.expectf(t, peak < 64 * 1024, "pieces validate %s: peak=%d bytes, expected < 64 KiB", c.name, peak)
-			testing.expectf(t, leaked == 0, "pieces validate %s: leaked %d bytes", c.name, leaked)
-			testing.expectf(t, bad_frees == 0, "pieces validate %s: %d bad frees", c.name, bad_frees)
+			PV_Arg :: struct { src: []u8, opts: html.Options, got: tape.Error, max_ret: u64 }
+			pva := PV_Arg{src = c.src, opts = opts}
+			context.user_ptr = &pva
+			peak := measure_peak(t, c.name, proc(a: runtime.Allocator) {
+				p := (^PV_Arg)(context.user_ptr)
+				p.got, p.max_ret = run_pieces_validate(p.src, 1024, p.opts, a)
+			})
+			testing.expectf(t, pva.got == want && pva.max_ret < 4096 && peak < 64 * 1024, "pieces validate %s: got=%v want=%v ret=%d peak=%d", c.name, pva.got, want, pva.max_ret, peak)
 		}
 
 		// 2. Fostered table parity in `validate` with `opts.pieces` (exercising `hold_spill` past entry 64).

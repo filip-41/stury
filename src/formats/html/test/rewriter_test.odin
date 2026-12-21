@@ -432,7 +432,6 @@ rewriter_script_escaped_comment_chunk_boundaries :: proc(t: ^testing.T) {
 		single := run_chunks(t, c.src, len(c.src), 0)
 		defer delete(single)
 		testing.expect_value(t, single, c.want)
-
 		for step in ([]int{1, 2, 3, 5, 7, 13}) {
 			got := run_chunks(t, c.src, step, 0)
 			defer delete(got)
@@ -443,6 +442,24 @@ rewriter_script_escaped_comment_chunk_boundaries :: proc(t: ^testing.T) {
 			defer delete(got)
 			testing.expectf(t, got == c.want, "split=%d: got %q want %q", sp, got, c.want)
 		}
+	}
+
+	// Foreign self-closing tags (G271-F02) and legacy void `<frame>` (G273-F04) do not exhaust max_depth.
+	for tc in ([?]struct{ src, want_sel, want_out: string }{
+		{strings.concatenate({"<svg>", strings.repeat(`<path d="M0 0"/>`, 600, context.temp_allocator), "</svg>"}, context.temp_allocator), "path", "!"},
+		{strings.concatenate({"<frameset>", strings.repeat("<frame>", 600, context.temp_allocator), "</frameset>"}, context.temp_allocator), "frame", ""},
+	}) {
+		out := strings.builder_make(context.temp_allocator)
+		rw, rerr := html.rewriter_new(rw_buf_sink, &out)
+		testing.expect_value(t, rerr.kind, html.Rewriter_Error_Kind.None)
+		defer html.rewriter_free(rw)
+		if tc.want_out != "" {
+			after_bang :: proc(_: rawptr, el: ^html.Rewriter_Element) -> bool { return html.element_after(el, "!").kind == .None }
+			testing.expect_value(t, html.rewriter_on_element(rw, tc.want_sel, after_bang).kind, html.Rewriter_Error_Kind.None)
+		}
+		testing.expect_value(t, html.rewriter_write(rw, transmute([]u8)tc.src).kind, html.Rewriter_Error_Kind.None)
+		testing.expect_value(t, html.rewriter_end(rw).kind, html.Rewriter_Error_Kind.None)
+		if tc.want_out != "" { testing.expect(t, strings.contains(strings.to_string(out), `d="M0 0"/>!`)) }
 	}
 }
 

@@ -20,7 +20,6 @@ Gen_Error :: struct {
 	pointer: string,
 	operand: string,
 	message: string,
-	owned:   bool,
 }
 
 Error :: union {
@@ -31,7 +30,7 @@ Error :: union {
 @(optimization_mode = "favor_size")
 error_destroy :: proc(err: Error, allocator := context.allocator) {
 	ge, ok := err.(Gen_Error)
-	if !ok || !ge.owned { return }
+	if !ok { return }
 	delete(ge.pointer, allocator)
 	delete(ge.operand, allocator)
 	delete(ge.message, allocator)
@@ -54,13 +53,18 @@ write_odin :: proc(d: ^rules.Description, package_name: string, format_assert :=
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
-	local, cerr := rules.clone_description_shallow(d, a, copy_meta = true)
-	if cerr != nil || watch.refused { return "", runtime.Allocator_Error.Out_Of_Memory }
-
-	s, root := root_spelled(&local, format_assert, "Root", a, backing, &watch)
-	alias := root.decl != 0 || root.null
-	if alias && s.taken["Root"] && s.refused.kind == .None && !watch.refused {
-		s, root = root_spelled(&local, format_assert, "Root_Value", a, backing, &watch)
+	local: rules.Description
+	s: Source
+	root: Spelled
+	alias: bool
+	for hint, pass in ([?]string{"Root", "Root_Value"}) {
+		if pass > 0 { mem.dynamic_arena_free_all(&arena) }
+		cerr: runtime.Allocator_Error
+		local, cerr = rules.clone_description_shallow(d, a, copy_meta = true)
+		if cerr != nil || watch.refused { return "", runtime.Allocator_Error.Out_Of_Memory }
+		s, root = root_spelled(&local, format_assert, hint, a, backing, &watch)
+		alias = root.decl != 0 || root.null
+		if !(alias && "Root" in s.taken && s.refused.kind == .None && !watch.refused) { break }
 	}
 	if watch.refused { return "", runtime.Allocator_Error.Out_Of_Memory }
 	if s.refused.kind != .None {
@@ -109,7 +113,7 @@ generated_error :: proc(kind: Error_Kind, keyword, message: string, path: []tape
 	if ptr, err = tape.pointer_of(path, allocator); err != nil || (len(path) > 0 && len(ptr) == 0) { err = .Out_Of_Memory; return err }
 	if len(keyword) > 0 { if op, err = strings.clone(keyword, allocator); err != nil || len(op) != len(keyword) { err = .Out_Of_Memory; return err } }
 	if len(message) > 0 { if msg, err = strings.clone(message, allocator); err != nil || len(msg) != len(message) { err = .Out_Of_Memory; return err } }
-	return Gen_Error{kind = kind, pointer = ptr, operand = op, message = msg, owned = true}
+	return Gen_Error{kind = kind, pointer = ptr, operand = op, message = msg}
 }
 
 @(private)
@@ -133,12 +137,12 @@ Odin_Part :: struct { node: rules.Node_Index, kind: Maybe(rules.Kind), whole: bo
 
 @(private)
 Decl :: struct {
-	name, text:  string,
-	open, null:  bool,
-	has_pending: bool,
-	pending:     rules.Rules,
-	literals:    map[string]string,
-	arms:        map[rules.Kind]Spelled,
+	name, text, base: string,
+	open, null:       bool,
+	has_pending:      bool,
+	pending:          rules.Rules,
+	literals:         map[string]string,
+	arms:             map[rules.Kind]Spelled,
 }
 
 @(private)
@@ -169,7 +173,7 @@ Odin_Frame :: struct {
 		one:    rules.Kind,
 		judged: struct { outer, inner: Odin_Part, saved_bind: Judged_Bind, keys_node: rules.Node_Index, enum_kinds: rules.Kinds, flags: Judged_Flags },
 		arr:    struct { element, element_type: string, idx: int, whole_inc: u8, tuple: bool },
-		obj:    struct { name: string, b: strings.Builder, fields: map[string]bool, k, idx: int, other: rules.Node_Index, forbids: bool },
+		obj:    struct { name: string, b: strings.Builder, fields: map[string]int, k, idx: int, other: rules.Node_Index, forbids: bool },
 		arms:   struct { name: string, arms: [dynamic]Odin_Arm, types: [dynamic]string, listed: map[string]struct{}, k, idx: int, overlap, null: bool },
 	},
 }
@@ -185,7 +189,7 @@ Source :: struct {
 	factories:     bool,
 	decls:         [dynamic]Decl,
 	of_node:       map[Odin_Part]int,
-	taken:         map[string]bool,
+	taken:         map[string]int,
 	spelling:      map[Odin_Part]bool,
 	joined:        map[string]rules.Node_Index,
 	settled_of:    map[rules.Node_Index]rules.Node_Index,
@@ -211,12 +215,12 @@ root_spelled :: proc(d: ^rules.Description, format_assert: bool, hint: string, a
 		d = d, format_assert = format_assert, has_bytes = rules.description_uses_bytes(d),
 		a = a, backing = backing, memory = memory,
 		decls = make([dynamic]Decl, a), of_node = make(map[Odin_Part]int, 16, a),
-		taken = make(map[string]bool, 32, a), spelling = make(map[Odin_Part]bool, 16, a),
+		taken = make(map[string]int, 32, a), spelling = make(map[Odin_Part]bool, 16, a),
 		joined = make(map[string]rules.Node_Index, 8, a), settled_of = make(map[rules.Node_Index]rules.Node_Index, 16, a),
 		nulls = make(map[rules.Node_Index]Null_State, 16, a), null_frames = make([dynamic]Null_Frame, a),
 		registers = strings.builder_make(a), path = make([dynamic]tape.Step, a), frames = make([dynamic]Odin_Frame, 0, 32, a),
 	}
-	s.taken["Maybe"] = true // a builtin the generated types use
+	s.taken["Maybe"] = 2 // a builtin the generated types use
 	append(&s.frames, Odin_Frame{kind = .Type, i = d.root, hint = hint, held = true})
 	odin_run(&s)
 	return s, s.res
@@ -291,26 +295,50 @@ odin_declare :: proc(s: ^Source, part: Odin_Part, hint: string) -> int {
 	}
 	idx := len(s.decls) - 1
 	s.of_node[part] = idx
-	if s.judged_bind.active && s.judged_bind.inner == part { s.of_node[s.judged_bind.outer] = idx }
+	if s.judged_bind.active && s.judged_bind.inner == part {
+		s.of_node[s.judged_bind.outer] = idx
+		whole_outer := Odin_Part{s.judged_bind.outer.node, s.judged_bind.outer.kind, true}
+		if whole_outer not_in s.of_node { s.of_node[whole_outer] = idx }
+	}
 	return idx
 }
 
 @(private, optimization_mode = "favor_size")
-odin_unique :: proc(taken: ^map[string]bool, name: string, a: runtime.Allocator) -> string {
-	out := name
-	ibuf: [24]u8 = ---
-	for k := 2; taken[out]; k += 1 {
-		next, err := strings.concatenate({name, "_", strconv.write_int(ibuf[:], i64(k), 10)}, a)
-		if err != nil { return name }
-		out = next
+odin_unique :: proc(taken: ^map[string]int, name: string, a: runtime.Allocator) -> string {
+	if name not_in taken^ {
+		taken[name] = 2
+		return name
 	}
-	taken[out] = true
-	return out
+	ibuf: [24]u8 = ---
+	sbuf: [128]u8 = ---
+	for k := max(taken[name], 2); ; k += 1 {
+		ns := strconv.write_int(ibuf[:], i64(k), 10)
+		if len(name) + 1 + len(ns) <= len(sbuf) {
+			copy(sbuf[:len(name)], name)
+			sbuf[len(name)] = '_'
+			copy(sbuf[len(name) + 1:], ns)
+			cand := string(sbuf[:len(name) + 1 + len(ns)])
+			if cand not_in taken^ {
+				out, cerr := strings.clone(cand, a)
+				if cerr != nil { return name }
+				taken[name] = k + 1
+				taken[out] = 2
+				return out
+			}
+		} else {
+			cand, err := strings.concatenate({name, "_", ns}, a)
+			if err != nil { return name }
+			if cand not_in taken^ {
+				taken[name] = k + 1
+				taken[cand] = 2
+				return cand
+			}
+		}
+	}
 }
 
-@(private, optimization_mode = "favor_size")
-spelled_as_is :: proc(text: string, type: bool, a: runtime.Allocator) -> string {
-	b := strings.builder_make(a)
+@(private = "file", optimization_mode = "favor_size")
+snake_case_into :: proc(b: ^strings.Builder, text: string, upper_words: bool) {
 	start, prev := true, u8(0)
 	for c in transmute([]u8)text {
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
@@ -319,10 +347,16 @@ spelled_as_is :: proc(text: string, type: bool, a: runtime.Allocator) -> string 
 		}
 		upper := c >= 'A' && c <= 'Z'
 		if upper && prev >= 'a' && prev <= 'z' { start = true }
-		if start && strings.builder_len(b) > 0 { strings.write_byte(&b, '_') }
-		strings.write_byte(&b, c - 32 if type && start && c >= 'a' && c <= 'z' else (c + 32 if !type && upper else c))
+		if start && strings.builder_len(b^) > 0 { strings.write_byte(b, '_') }
+		strings.write_byte(b, c - 32 if upper_words && start && c >= 'a' && c <= 'z' else (c + 32 if !upper_words && upper else c))
 		start, prev = false, c
 	}
+}
+
+@(private, optimization_mode = "favor_size")
+spelled_as_is :: proc(text: string, type: bool, a: runtime.Allocator) -> string {
+	b := strings.builder_make(a)
+	snake_case_into(&b, text, type)
 	out := strings.to_string(b)
 	if out == "" { return "" }
 	if out[0] >= '0' && out[0] <= '9' { out = strings.concatenate({"_", out}, a) }
@@ -331,7 +365,7 @@ spelled_as_is :: proc(text: string, type: bool, a: runtime.Allocator) -> string 
 
 // Sanitizes a schema filename stem into a valid Odin package name for `write_odin`.
 // Converts `stem` to ASCII snake_case keeping `[a-zA-Z0-9_]`, collapsing runs of non-alphanumeric bytes to `_`,
-// trimming edge `_`, falling back to `"schema_types"` if empty/`"_"`, prefixing `"pkg_"` if starting with a digit,
+// trimming edge `_`, falling back to `"schema_types"` if empty, prefixing `"pkg_"` if starting with a digit,
 // and appending `"_types"` when the candidate collides with an Odin keyword or linked package name.
 @(require_results, optimization_mode = "favor_size")
 default_package_name :: proc(stem: string, allocator := context.allocator) -> (out: string, err: runtime.Allocator_Error) {
@@ -339,27 +373,9 @@ default_package_name :: proc(stem: string, allocator := context.allocator) -> (o
 	if berr != nil { return "", berr }
 	defer strings.builder_destroy(&b)
 
-	need_sep := false
-	prev_lower := false
-	for c in transmute([]u8)stem {
-		is_lower := c >= 'a' && c <= 'z'
-		is_upper := c >= 'A' && c <= 'Z'
-		is_digit := c >= '0' && c <= '9'
-		if !is_lower && !is_upper && !is_digit {
-			if strings.builder_len(b) > 0 { need_sep = true }
-			prev_lower = false
-			continue
-		}
-		if is_upper && prev_lower { need_sep = true }
-		if need_sep && strings.builder_len(b) > 0 {
-			strings.write_byte(&b, '_')
-			need_sep = false
-		}
-		strings.write_byte(&b, c + 32 if is_upper else c)
-		prev_lower = is_lower
-	}
+	snake_case_into(&b, stem, false)
 	cand := strings.to_string(b)
-	if cand == "" || cand == "_" {
+	if cand == "" {
 		return strings.clone("schema_types", allocator)
 	}
 	full: string
@@ -387,16 +403,17 @@ package_spelled :: proc(name: string) -> bool {
 }
 
 // A package name is unique in a program, so a generated package takes none of the packages it links on any target:
-// those `model`, `rules`, `core:time` and `core:encoding/uuid` import, the compiler's own, and `css` and `diff`.
+// those `model`, `rules`, `core:time` and `core:encoding/uuid` import, the compiler's own, and reserved sibling packages `css` and `diff`.
 @(private = "file", rodata)
 ODIN_PACKAGES := [?]string {
-	"_blake2", "_sha3", "_subtle", "blake2b", "blake2s", "bufio", "build", "builtin", "bytes", "c", "check",
-	"container_handle_map", "container_queue", "container_xar", "crypto", "crypto_hash", "css", "darwin", "datetime",
-	"diff", "edit", "encoding_base64", "encoding_endian", "encoding_hex", "fmt", "hook", "intrinsics", "io", "keccak",
-	"kernel", "kqueue", "libc", "linux", "math", "math_bits", "md5", "mem", "model", "os", "posix", "rand", "reflect",
-	"regex", "rules", "runtime", "sanitizer", "schema", "sha1", "sha2", "sha3", "simd", "simd_arm", "simd_x86", "slice",
-	"sm3", "spell", "strconv", "strconv_decimal", "strings", "sync", "sys_valgrind", "sys_windows", "sysinfo", "tape",
-	"time", "typed", "unicode", "unix", "utf16", "utf8", "uuid", "write",
+	"_blake2", "_sha3", "_subtle", "android", "base_sort", "blake2b", "blake2s", "bufio", "build", "builtin", "bytes",
+	"c", "check", "container_handle_map", "container_queue", "container_xar", "crypto", "crypto_hash", "css",
+	"darwin", "datetime", "diff", "docbuf", "edit", "encoding_base64", "encoding_endian", "encoding_hex", "fmt",
+	"hook", "intrinsics", "io", "keccak", "kernel", "kqueue", "libc", "linux", "math", "math_bits", "md5", "mem",
+	"model", "orca", "os", "posix", "rand", "reflect", "regex", "rules", "runtime", "sanitizer", "schema", "sha1",
+	"sha2", "sha3", "simd", "simd_arm", "simd_x86", "slice", "sm3", "spell", "strconv", "strconv_decimal", "strings",
+	"sync", "sys_freebsd", "sys_uefi", "sys_valgrind", "sys_wasi", "sys_windows", "sysinfo", "tape", "time", "typed",
+	"unicode", "unix", "utf16", "utf8", "uuid", "write",
 }
 
 @(private = "file", rodata)

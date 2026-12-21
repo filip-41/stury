@@ -282,9 +282,11 @@ read_parallel_spine :: proc(
 	frames[0] = {b = u64(uintptr(&DEAD_BLOCK[1])), seen = SEEN_TARGET}
 	// Always snapshot `target` before the prefix walk so any parallel or suffix abort restores caller-filled targets cleanly.
 	before_buf: [BEFORE_ROOM]u8 = ---
-	if !snapshot_before(&probe.inner.reader, target, before_buf[:]) {
+	before_slice, _, sok := snapshot_bytes(target, int(probe.inner.plan.size), before_buf[:], probe.inner.scratch)
+	if !sok {
 		return false
 	}
+	probe.inner.before = before_slice
 	defer cleanup_reader(&probe.inner, len(before_buf))
 	when H == Refusing_Reader {
 		defer hook.open_keys_destroy(&probe.inner.keys)

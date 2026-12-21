@@ -18,7 +18,6 @@ counting_arena_init :: proc(ca: ^Counting_Arena, backing := context.allocator) {
 
 counting_arena_destroy :: proc(ca: ^Counting_Arena) {
 	mem.dynamic_arena_destroy(&ca.arena)
-	intrinsics.atomic_store_explicit(&ca.used, 0, .Relaxed)
 }
 
 @(require_results)
@@ -40,19 +39,13 @@ counting_arena_proc :: proc(
 	if err == nil {
 		#partial switch mode {
 		case .Alloc, .Alloc_Non_Zeroed:
-			if size > 0 {
-				intrinsics.atomic_add_explicit(&ca.used, uint(size), .Relaxed)
-			}
+			intrinsics.atomic_add_explicit(&ca.used, uint(size), .Relaxed)
 		case .Resize, .Resize_Non_Zeroed:
 			if raw_data(data) != old_memory {
-				if size > 0 {
-					intrinsics.atomic_add_explicit(&ca.used, uint(size), .Relaxed)
-				}
+				intrinsics.atomic_add_explicit(&ca.used, uint(size), .Relaxed)
 			} else if size > old_size {
 				intrinsics.atomic_add_explicit(&ca.used, uint(size - old_size), .Relaxed)
 			}
-		case .Free_All:
-			intrinsics.atomic_store_explicit(&ca.used, 0, .Relaxed)
 		}
 	}
 	return data, err

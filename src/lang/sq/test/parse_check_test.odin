@@ -1,5 +1,6 @@
 package sq_tests
 
+import "base:runtime"
 import "core:strings"
 import "core:testing"
 import "stury:lang/sq"
@@ -7,6 +8,7 @@ import "stury:lib/query"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:testkit"
+import "stury:testkit/util"
 
 @(private)
 expect_ok :: proc(t: ^testing.T, src: string, opts := sq.Compile_Options{}, loc := #caller_location) -> ^sq.Program {
@@ -2171,4 +2173,36 @@ top_level_statements_end_at_semicolon_or_newline :: proc(t: ^testing.T) {
 	expect_err_kind(t, "[1\n2]", .Syntax)
 	expect_err_kind(t, "{a: 1\nb: 2}", .Syntax)
 	expect_err_kind(t, "shape S { a: int\nb: int }; 1", .Syntax)
+}
+
+@(test)
+arity_messages_and_compile_oom_sweep :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	e1 := expect_err_kind(t, `def f(a, b) = a + b; f(1)`, .Type)
+	testing.expect_value(t, e1.message, "function 'f' expects 2 arguments, got 1")
+	e2 := expect_err_kind(t, `trim()`, .Type)
+	testing.expect_value(t, e2.message, "function 'trim' expects 1 to 2 arguments, got 0")
+	e3 := expect_err_kind(t, `zip()`, .Type)
+	testing.expect_value(t, e3.message, "function 'zip' expects at least 1 argument, got 0")
+	e4 := expect_err_kind(t, `lower(1, 2)`, .Type)
+	testing.expect_value(t, e4.message, "function 'lower' expects 1 argument, got 2")
+
+	// Refusing allocator never returns (nil, nil).
+	rp, re := sq.compile(`input.a + 1`, {}, util.refusing_allocator())
+	testing.expect(t, rp == nil && len(re) == 1 && re[0].kind == .Memory)
+	sq.destroy_errors(re, util.refusing_allocator())
+
+	// Full OOM sweep over sq.compile has zero leaks and never returns (nil, nil).
+	src := `shape S { name: string, xs: [int] }
+input: S
+let k = [1, 2, 3]
+def f(x: int): int = x + 1
+[for v in input.xs { where v > 0; yield { n: input.name, v: f(v), k: k[0] } }]`
+	sw := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+		s := (^string)(data)^
+		prog, errs := sq.compile(s, {}, a)
+		if prog != nil { sq.destroy_program(prog) }
+		if len(errs) > 0 { sq.destroy_errors(errs, a) }
+	}, &src)
+	testing.expectf(t, sw.bad == 0 && sw.refused > 0, "compile OOM sweep: runs=%d refused=%d bad=%d first_bad=%d", sw.runs, sw.refused, sw.bad, sw.first_bad)
 }

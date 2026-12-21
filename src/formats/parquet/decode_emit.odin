@@ -1,6 +1,7 @@
 package parquet
 
 import "base:intrinsics"
+import "core:encoding/uuid"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -24,21 +25,14 @@ time_unit_frac_digits :: #force_inline proc "contextless" (unit: Time_Unit) -> i
 }
 
 @(private, require_results)
-format_uuid :: proc "contextless" (raw16: []u8, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
+format_uuid :: proc(raw16: []u8, buf: []u8) -> (n: int, ok: bool) {
 	if len(raw16) != 16 || len(buf) < 36 {
 		return 0, false
 	}
-	p := 0
-	for b, i in raw16 {
-		if i == 4 || i == 6 || i == 8 || i == 10 {
-			buf[p] = '-'
-			p += 1
-		}
-		buf[p] = spell.HEX_LOWER[b >> 4]
-		buf[p + 1] = spell.HEX_LOWER[b & 0x0F]
-		p += 2
-	}
-	return p, true
+	id: uuid.Identifier
+	copy(id[:], raw16)
+	_ = uuid.to_string_buffer(id, buf)
+	return 36, true
 }
 
 @(private, require_results)
@@ -96,11 +90,6 @@ needs_logical_int_format :: #force_inline proc "contextless" (se: ^Schema_Elemen
 }
 
 @(private, require_results)
-is_temporal_col :: #force_inline proc "contextless" (se: ^Schema_Element) -> bool {
-	return is_date_col(se) || is_time_col(se) || is_timestamp_col(se)
-}
-
-@(private, require_results)
 is_dated_col :: #force_inline proc "contextless" (se: ^Schema_Element) -> bool {
 	if se.logical.kind == .Null {
 		return false
@@ -112,7 +101,7 @@ is_dated_col :: #force_inline proc "contextless" (se: ^Schema_Element) -> bool {
 @(private, require_results)
 tree_has_dates :: proc "contextless" (tree: ^Schema_Tree) -> bool {
 	for &lf in tree.leaves {
-		if is_temporal_col(lf.elem) {
+		if is_dated_col(lf.elem) {
 			return true
 		}
 	}
@@ -122,7 +111,7 @@ tree_has_dates :: proc "contextless" (tree: ^Schema_Tree) -> bool {
 @(private, require_results)
 cols_has_dates :: proc "contextless" (cols: []Schema_Element) -> bool {
 	for &se in cols {
-		if is_temporal_col(&se) {
+		if is_dated_col(&se) {
 			return true
 		}
 	}
@@ -151,6 +140,11 @@ mark_parquet_dates :: proc "contextless" (doc: ^tape.Document, has_dates: bool, 
 }
 
 @(private, require_results)
+remaining_budget :: #force_inline proc "contextless" (budget: tape.Budget, used: u64) -> u64 {
+	return budget.memory - min(used, budget.memory) if budget.memory > 0 else max(u64)
+}
+
+@(private, require_results)
 slab_append_checked :: proc(slab: ^[dynamic]u8, bytes: []u8, budget: tape.Budget, at: u64) -> (lo: u64, err: tape.Error) {
 	if budget.memory > 0 && (u64(len(slab^)) > budget.memory || u64(len(bytes)) > budget.memory - u64(len(slab^))) {
 		return 0, tape.Exceeded{at = at, kind = .Memory}
@@ -164,33 +158,59 @@ slab_append_checked :: proc(slab: ^[dynamic]u8, bytes: []u8, budget: tape.Budget
 	return lo, nil
 }
 
-// Emits a single `i32` physical value into `slab` applying logical formatting (`Date`, `Time`, `Decimal`, `Null`, or binary numeric).
+// Shared logical formatter for `Int32`/`Int64` values (`Date`, `Timestamp`, `Time`, `Decimal`).
 @(private, require_results)
-emit_int32_node :: proc(val: i32, se: ^Schema_Element, num_sp: u16, slab: ^[dynamic]u8, budget: tape.Budget, at: u64) -> (n: tape.Node, err: tape.Error) {
-	if se.logical.kind == .Null {
-		return {kind = .Null, role = .Value}, nil
+format_logical_int :: #force_inline proc "contextless" (
+	val: i64, is_32: bool, se: ^Schema_Element, buf: []u8,
+) -> (n: int, kind: tape.Kind, sp: u16, matched: bool, ok: bool) {
+	if is_32 && is_date_col(se) {
+		k, fok := spell.format_date_days(val, buf)
+		return k, .String, tape.date_bits(.Local_Date), true, fok
 	}
-	if is_date_col(se) {
-		tmp: [48]u8
-		k, ok := spell.format_date_days(i64(val), tmp[:])
-		if !ok { return {}, fault_at(at, .Bad_Data) }
-		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		return {lo = lo, n = u32(k), kind = .String, role = .Value, spelling = tape.date_bits(.Local_Date)}, nil
+	if !is_32 && is_timestamp_col(se) {
+		unit, is_utc := effective_time_unit(se)
+		k, fok := spell.format_timestamp(val, time_unit_frac_digits(unit), is_utc, buf)
+		dk := tape.Date_Kind.Datetime if is_utc else .Local_Datetime
+		return k, .String, tape.date_bits(dk), true, fok
 	}
 	if is_time_col(se) {
 		unit, is_utc := effective_time_unit(se)
-		tmp: [32]u8
-		k, ok := spell.format_time_of_day(i64(val), time_unit_frac_digits(unit), is_utc, tmp[:])
-		if !ok { return {}, fault_at(at, .Bad_Data) }
-		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		return {lo = lo, n = u32(k), kind = .String, role = .Value, spelling = tape.date_bits(.Local_Time)}, nil
+		k, fok := spell.format_time_of_day(val, time_unit_frac_digits(unit), is_utc, buf)
+		// Note: `tape.Date_Kind` has no UTC time variant; UTC `Time` appends `Z` while stamping `.Local_Time`.
+		return k, .String, tape.date_bits(.Local_Time), true, fok
 	}
 	if is_decimal_col(se) {
-		tmp: [192]u8
-		k, ok := spell.format_decimal_i64(i64(val), effective_decimal_scale(se), tmp[:])
+		k, fok := spell.format_decimal_i64(val, effective_decimal_scale(se), buf)
+		return k, .Number, tape.BIN_NUM_TEXT | tape.BINARY_NUM_TEXT, true, fok
+	}
+	return 0, .Null, 0, false, false
+}
+
+// Shared logical formatter for byte-backed values (`Decimal`, FLBA `UUID`).
+@(private, require_results)
+format_logical_bytes :: #force_inline proc(
+	raw: []u8, se: ^Schema_Element, buf: []u8,
+) -> (n: int, kind: tape.Kind, sp: u16, matched: bool, ok: bool) {
+	if is_decimal_col(se) {
+		k, dok := spell.format_decimal_bytes(raw, effective_decimal_scale(se), true, buf)
+		return k, .Number, tape.BIN_NUM_TEXT | tape.BINARY_NUM_TEXT, true, dok
+	}
+	if se.phys_type == .Fixed_Len_Byte_Array && is_uuid_col(se) {
+		k, uok := format_uuid(raw, buf)
+		return k, .String, 0, true, uok
+	}
+	return 0, .Null, 0, false, false
+}
+
+// Emits a single `i32` physical value into `slab` applying logical formatting (`Date`, `Time`, `Decimal`, `Null`, or binary numeric).
+@(private, require_results)
+emit_int32_node :: proc(val: i32, se: ^Schema_Element, num_sp: u16, slab: ^[dynamic]u8, budget: tape.Budget, at: u64) -> (n: tape.Node, err: tape.Error) {
+	if se.logical.kind == .Null { return {kind = .Null, role = .Value}, nil }
+	tmp: [192]u8
+	if k, kind, sp, matched, ok := format_logical_int(i64(val), true, se, tmp[:]); matched {
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		return {lo = lo, n = u32(k), kind = .Number, role = .Value, spelling = NUM_TEXT | tape.BINARY_NUM_TEXT}, nil
+		return {lo = lo, n = u32(k), kind = kind, role = .Value, spelling = sp}, nil
 	}
 	raw: [4]u8 = ---
 	intrinsics.unaligned_store((^i32le)(&raw[0]), i32le(val))
@@ -201,32 +221,12 @@ emit_int32_node :: proc(val: i32, se: ^Schema_Element, num_sp: u16, slab: ^[dyna
 // Emits a single `i64` physical value into `slab` applying logical formatting (`Timestamp`, `Time`, `Decimal`, `Null`, or binary numeric).
 @(private, require_results)
 emit_int64_node :: proc(val: i64, se: ^Schema_Element, num_sp: u16, slab: ^[dynamic]u8, budget: tape.Budget, at: u64) -> (n: tape.Node, err: tape.Error) {
-	if se.logical.kind == .Null {
-		return {kind = .Null, role = .Value}, nil
-	}
-	if is_timestamp_col(se) {
-		unit, is_utc := effective_time_unit(se)
-		tmp: [64]u8
-		k, ok := spell.format_timestamp(val, time_unit_frac_digits(unit), is_utc, tmp[:])
+	if se.logical.kind == .Null { return {kind = .Null, role = .Value}, nil }
+	tmp: [192]u8
+	if k, kind, sp, matched, ok := format_logical_int(val, false, se, tmp[:]); matched {
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		dk := tape.Date_Kind.Datetime if is_utc else .Local_Datetime
-		return {lo = lo, n = u32(k), kind = .String, role = .Value, spelling = tape.date_bits(dk)}, nil
-	}
-	if is_time_col(se) {
-		unit, is_utc := effective_time_unit(se)
-		tmp: [32]u8
-		k, ok := spell.format_time_of_day(val, time_unit_frac_digits(unit), is_utc, tmp[:])
-		if !ok { return {}, fault_at(at, .Bad_Data) }
-		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		return {lo = lo, n = u32(k), kind = .String, role = .Value, spelling = tape.date_bits(.Local_Time)}, nil
-	}
-	if is_decimal_col(se) {
-		tmp: [192]u8
-		k, ok := spell.format_decimal_i64(val, effective_decimal_scale(se), tmp[:])
-		if !ok { return {}, fault_at(at, .Bad_Data) }
-		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		return {lo = lo, n = u32(k), kind = .Number, role = .Value, spelling = NUM_TEXT | tape.BINARY_NUM_TEXT}, nil
+		return {lo = lo, n = u32(k), kind = kind, role = .Value, spelling = sp}, nil
 	}
 	raw: [8]u8 = ---
 	intrinsics.unaligned_store((^i64le)(&raw[0]), i64le(val))
@@ -234,31 +234,34 @@ emit_int64_node :: proc(val: i64, se: ^Schema_Element, num_sp: u16, slab: ^[dyna
 	return {lo = lo, n = 8, kind = .Number, role = .Value, spelling = num_sp}, nil
 }
 
-@(private, require_results)
-emit_byte_array_node :: proc(
-	bytes: []u8,
-	se: ^Schema_Element,
-	is_utf8: bool,
-	slab: ^[dynamic]u8,
-	lax_utf8: bool,
-	tolerated: ^bool,
-	budget: tape.Budget,
-	at: u64,
-) -> (n: tape.Node, err: tape.Error) {
-	if se.logical.kind == .Null {
-		return {kind = .Null, role = .Value}, nil
-	}
-	if is_decimal_col(se) {
-		tmp: [256]u8
-		k, ok := spell.format_decimal_bytes(bytes, effective_decimal_scale(se), true, tmp[:])
-		if !ok { return {}, fault_at(at, .Bad_Data) }
-		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		return {lo = lo, n = u32(k), kind = .Number, role = .Value, spelling = NUM_TEXT | tape.BINARY_NUM_TEXT}, nil
-	}
+@(private = "file", require_results)
+emit_logical_bytes_node :: proc(bytes: []u8, se: ^Schema_Element, slab: ^[dynamic]u8, budget: tape.Budget, at: u64) -> (n: tape.Node, matched: bool, err: tape.Error) {
+	tmp: [256]u8
+	k, kind, sp, m, ok := format_logical_bytes(bytes, se, tmp[:])
+	if !m { return {}, false, nil }
+	if !ok { return {}, true, fault_at(at, .Bad_Data) }
+	lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
+	return {lo = lo, n = u32(k), kind = kind, role = .Value, spelling = sp}, true, nil
+}
+
+@(private = "file", require_results)
+emit_bytes_tail :: proc(bytes: []u8, kind: tape.Kind, sp: u16, slab: ^[dynamic]u8, budget: tape.Budget, at: u64) -> (n: tape.Node, err: tape.Error) {
 	if u64(len(bytes)) > u64(max(u32)) {
 		return {}, fault_at(at, .Bad_Data)
 	}
 	lo := slab_append_checked(slab, bytes, budget, at) or_return
+	return {lo = lo, n = u32(len(bytes)), kind = kind, role = .Value, spelling = sp}, nil
+}
+
+@(private, require_results)
+emit_byte_array_node :: proc(
+	bytes: []u8, se: ^Schema_Element, is_utf8: bool, slab: ^[dynamic]u8,
+	lax_utf8: bool, tolerated: ^bool, budget: tape.Budget, at: u64,
+) -> (n: tape.Node, err: tape.Error) {
+	if se.logical.kind == .Null { return {kind = .Null, role = .Value}, nil }
+	if node, matched, lerr := emit_logical_bytes_node(bytes, se, slab, budget, at); matched {
+		return node, lerr
+	}
 	if is_utf8 {
 		sp := u16(0)
 		if len(bytes) > 0 && !kernel.utf8_valid(bytes) {
@@ -266,39 +269,18 @@ emit_byte_array_node :: proc(
 			sp = tape.SPELLING_DECODE | tape.SPELLING_LAX
 			tolerated^ = true
 		}
-		return {lo = lo, n = u32(len(bytes)), kind = .String, role = .Value, spelling = sp}, nil
+		return emit_bytes_tail(bytes, .String, sp, slab, budget, at)
 	}
-	return {lo = lo, n = u32(len(bytes)), kind = .Bytes, role = .Value}, nil
+	return emit_bytes_tail(bytes, .Bytes, 0, slab, budget, at)
 }
 
 @(private, require_results)
 emit_flba_node :: proc(
-	bytes: []u8,
-	se: ^Schema_Element,
-	slab: ^[dynamic]u8,
-	budget: tape.Budget,
-	at: u64,
+	bytes: []u8, se: ^Schema_Element, slab: ^[dynamic]u8, budget: tape.Budget, at: u64,
 ) -> (n: tape.Node, err: tape.Error) {
-	if se.logical.kind == .Null {
-		return {kind = .Null, role = .Value}, nil
+	if se.logical.kind == .Null { return {kind = .Null, role = .Value}, nil }
+	if node, matched, lerr := emit_logical_bytes_node(bytes, se, slab, budget, at); matched {
+		return node, lerr
 	}
-	if is_decimal_col(se) {
-		tmp: [256]u8
-		k, ok := spell.format_decimal_bytes(bytes, effective_decimal_scale(se), true, tmp[:])
-		if !ok { return {}, fault_at(at, .Bad_Data) }
-		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		return {lo = lo, n = u32(k), kind = .Number, role = .Value, spelling = NUM_TEXT | tape.BINARY_NUM_TEXT}, nil
-	}
-	if is_uuid_col(se) {
-		tmp: [36]u8
-		k, ok := format_uuid(bytes, tmp[:])
-		if !ok { return {}, fault_at(at, .Bad_Data) }
-		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
-		return {lo = lo, n = u32(k), kind = .String, role = .Value}, nil
-	}
-	if u64(len(bytes)) > u64(max(u32)) {
-		return {}, fault_at(at, .Bad_Data)
-	}
-	lo := slab_append_checked(slab, bytes, budget, at) or_return
-	return {lo = lo, n = u32(len(bytes)), kind = .Bytes, role = .Value}, nil
+	return emit_bytes_tail(bytes, .Bytes, 0, slab, budget, at)
 }

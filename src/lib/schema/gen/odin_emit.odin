@@ -2,7 +2,29 @@
 package gen
 
 import "core:strings"
+import "stury:lib/base/regex"
 import "stury:lib/schema/rules"
+
+@(private, optimization_mode = "favor_size")
+every_kind :: proc "contextless" (s: ^Source, kinds: rules.Kinds) -> bool {
+	return kinds == rules.EVERY_KIND || (!s.has_bytes && kinds == rules.EVERY_JSON_KIND)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+pattern_hits_member :: proc(s: ^Source, o: rules.Object) -> bool {
+	re, cerr := regex.compile(o.patterns[0].expression, .Ecma, {}, s.a, s.backing)
+	if cerr.kind == .Memory { s.memory.refused = true; return true }
+	if cerr.kind != .None { return true }
+	rs, rerr := regex.scratch_make(s.backing)
+	if rerr.kind != .None { s.memory.refused = true; return true }
+	defer regex.scratch_destroy(&rs)
+	for m in o.members {
+		if m.only_required { continue }
+		found, serr := regex.search(&re, m.name, 0, nil, &rs, 0)
+		if found || serr.kind != .None { return true }
+	}
+	return false
+}
 
 @(private, optimization_mode = "favor_size")
 step_type :: proc(s: ^Source, fi: int) {
@@ -26,7 +48,25 @@ step_type :: proc(s: ^Source, fi: int) {
 			pop(&s.frames)
 			return
 		}
-		if s.spelling[part] || s.refused.kind != .None { frame_refused(s, "$ref"); return }
+		if s.refused.kind != .None { frame_refused(s, "$ref"); return }
+		judged_self := s.judged_bind.active && s.judged_bind.outer.node == part.node && s.judged_bind.outer.kind == part.kind
+		if s.spelling[part] || judged_self {
+			target := s.judged_bind.inner if judged_self && !s.spelling[part] else part
+			for j := len(s.frames) - 2; j >= 0; j -= 1 {
+				fr := s.frames[j]
+				if (fr.kind != .Array && fr.kind != .Object) || fr.part != target { continue }
+				if (fr.kind == .Array && (fr.stage == 1 || fr.stage == 2)) || (fr.kind == .Object && fr.stage == 1) {
+					k := odin_declare(s, fr.part, fr.hint)
+					if k < 0 { pop(&s.frames); return }
+					s.res = {type = s.decls[k].name, decl = k, null = s.decls[k].null}
+					pop(&s.frames)
+					return
+				}
+				break
+			}
+			frame_refused(s, "$ref")
+			return
+		}
 		s.spelling[part] = true
 		f.part, f.stage = part, 1
 		hint, held := f.hint, f.held
@@ -53,6 +93,7 @@ step_node :: proc(s: ^Source, fi: int) {
 	}
 	if n.has_enum || n.const_of != nil {
 		o, refused := operands_of(s, n)
+		if s.memory.refused { return }
 		if refused != "" { frame_refused(s, refused); return }
 		if o.unspelled != {} || (n.has_enum && n.const_of != nil) {
 			s.frames[fi] = Odin_Frame{kind = .Judged, i = f.i, hint = f.hint, held = f.held, u = {judged = {enum_kinds = o.kinds, flags = {.Enums}}}}
@@ -73,7 +114,7 @@ step_node :: proc(s: ^Source, fi: int) {
 		pop(&s.frames)
 	case count == 0:
 		frame_refused(s, "false")
-	case (kinds >= rules.EVERY_JSON_KIND && (!s.has_bytes || kinds == rules.EVERY_KIND)) && n.rules == {} && n.array < 0 && n.object < 0:
+	case every_kind(s, kinds) && n.rules == {} && n.array < 0 && n.object < 0:
 		s.imports += {.Rules}
 		s.res = {type = "rules.Value", decl = -1}
 		pop(&s.frames)
@@ -94,10 +135,11 @@ step_judged :: proc(s: ^Source, fi: int) {
 		base.not, base.cond = nil, {}
 		flags, enum_kinds := f.u.judged.flags, f.u.judged.enum_kinds
 		if .Enums not_in flags && (n.has_enum || n.const_of != nil) {
-			if o, refused := operands_of(s, &n); refused == "" && (o.unspelled != {} || (n.has_enum && n.const_of != nil)) {
+			if o, refused := operands_of(s, &n); !s.memory.refused && refused == "" && (o.unspelled != {} || (n.has_enum && n.const_of != nil)) {
 				flags += {.Enums}
 				enum_kinds = o.kinds
 			}
+			if s.memory.refused { return }
 		}
 		if .Enums in flags { base.has_enum, base.enum_of, base.const_of, base.kinds = false, nil, nil, enum_kinds }
 		if .String in n.kinds && pattern_judged(n.rules.pattern) { flags += {.Pattern_Ws}; base.rules.pattern = "" }
@@ -112,8 +154,9 @@ step_judged :: proc(s: ^Source, fi: int) {
 			o := s.d.objects[n.object]
 			keys_node = o.keys
 			kinds, plain := kinds_only(s, o.additional)
-			pattern_extra := len(o.patterns) == 1 && o.keys == rules.NONE && o.additional != rules.NONE && plain && kinds == {}
-			pattern_other := len(o.patterns) > 0 && o.additional != rules.NONE && (!plain || (kinds != rules.EVERY_KIND && (s.has_bytes || kinds != rules.EVERY_JSON_KIND))) && !pattern_extra
+			pattern_extra := len(o.patterns) == 1 && o.keys == rules.NONE && o.additional != rules.NONE && plain && kinds == {} && !pattern_hits_member(s, o)
+			if s.memory.refused { pop(&s.frames); return }
+			pattern_other := len(o.patterns) > 0 && o.additional != rules.NONE && (!plain || !every_kind(s, kinds)) && !pattern_extra
 			x := o
 			x.keys, x.patterns, x.dependents = rules.NONE, nil, nil
 			if pattern_extra {
@@ -131,7 +174,7 @@ step_judged :: proc(s: ^Source, fi: int) {
 		if name, named := s.d.names[f.i]; named { s.d.names[at] = name }
 		s.whole += 1
 		inner := part_of(s, at)
-		f.u.judged = {outer = outer, inner = inner, saved_bind = s.judged_bind, keys_node = keys_node, enum_kinds = enum_kinds, flags = flags}
+		f.u.judged = {outer = outer, inner = inner, saved_bind = s.judged_bind, keys_node = keys_node, flags = flags}
 		f.stage = 1
 		s.judged_bind = {inner = inner, outer = outer, active = true}
 		hint, held := f.hint, f.held
@@ -152,11 +195,8 @@ step_judged :: proc(s: ^Source, fi: int) {
 	}
 	if s.refused.kind != .None { s.res = out; return }
 	if k, own := s.of_node[j.inner]; !own || k != out.decl {
-		k = odin_declare(s, j.inner, f.hint)
-		if k < 0 { s.res = out; return }
-		s.decls[k].text = strings.concatenate({s.decls[k].name, " :: distinct ", out.type, "\n"}, s.a)
-		s.decls[k].open = false
-		out.type, out.decl = s.decls[k].name, k
+		out = distinct_spelled(s, j.inner, out, f.hint, flush = false)
+		if out.decl < 0 { s.res = out; return }
 	}
 	if out.rules != {} { s.decls[out.decl].pending, s.decls[out.decl].has_pending = out.rules, true }
 	s.of_node[j.outer] = out.decl
@@ -171,9 +211,13 @@ step_judged :: proc(s: ^Source, fi: int) {
 			fr.array = add_block(&s.d.arrays, rules.Array{items = rules.NONE, contains = c, min_contains = a.min_contains, max_contains = a.max_contains})
 		}
 	}
+	obj_kw := "propertyNames"
 	if n.object >= 0 && .Object in n.kinds {
 		o := s.d.objects[n.object]
 		if j.keys_node != rules.NONE || len(o.patterns) > 0 || len(o.dependents) > 0 {
+			if j.keys_node == rules.NONE {
+				obj_kw = "patternProperties" if len(o.patterns) > 0 else "dependentRequired" if len(o.dependents[0].required) > 0 else "dependentSchemas"
+			}
 			x := rules.Object{additional = rules.NONE, keys = j.keys_node, patterns = nil if .Pattern_Extra in j.flags else o.patterns, dependents = o.dependents}
 			if .Pattern_Other in j.flags {
 				names := make([dynamic]rules.Member, s.a)
@@ -184,7 +228,7 @@ step_judged :: proc(s: ^Source, fi: int) {
 			fr.object = add_block(&s.d.objects, x)
 		}
 	}
-	first := "not" if n.not != nil else "if" if n.cond != {} else "enum" if n.has_enum else "const" if .Enums in j.flags else "pattern" if .Pattern_Ws in j.flags else "contains" if has_contains else "propertyNames"
+	first := "not" if n.not != nil else "if" if n.cond != {} else "enum" if n.has_enum else "const" if .Enums in j.flags else "pattern" if .Pattern_Ws in j.flags else "contains" if has_contains else obj_kw
 	fragment_registered(s, out.type, fr, first)
 	s.res = out
 }
@@ -238,7 +282,7 @@ step_kind :: proc(s: ^Source, fi: int) {
 	pop(&s.frames)
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 register_decl_rules :: proc(s: ^Source, k: int) {
 	d := &s.decls[k]
 	if items := tag_items(s, d.pending); items != "" {
@@ -250,13 +294,17 @@ register_decl_rules :: proc(s: ^Source, k: int) {
 }
 
 @(private, optimization_mode = "favor_size")
-distinct_spelled :: proc(s: ^Source, part: Odin_Part, spelled: Spelled, hint: string) -> Spelled {
+distinct_spelled :: proc(s: ^Source, part: Odin_Part, spelled: Spelled, hint: string, flush := true) -> Spelled {
 	k := odin_declare(s, part, hint)
 	if k < 0 { return {decl = -1} }
 	name := s.decls[k].name
 	s.decls[k].text = strings.concatenate({name, " :: distinct ", spelled.type, "\n"}, s.a)
+	s.decls[k].base = s.decls[spelled.decl].base if spelled.decl >= 0 && s.decls[spelled.decl].base != "" else spelled.type
 	s.decls[k].open = false
 	s.decls[k].pending = spelled.rules
-	register_decl_rules(s, k)
-	return {type = name, decl = k}
+	if flush {
+		register_decl_rules(s, k)
+		return {type = name, decl = k, null = spelled.null}
+	}
+	return {type = name, decl = k, null = spelled.null, rules = spelled.rules}
 }

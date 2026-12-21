@@ -26,7 +26,7 @@ try_node_field :: #force_inline proc(h: ^query.Heap, t: query.Value, name: strin
 				when consume { query.release(h, t) }
 				return dv, .Value, true
 			}
-			if token_is_direct_node(d.doc.nodes[next]) {
+			if query.token_is_direct_node(d.doc.nodes[next]) {
 				when !consume { d.rc += 1 }
 				return {p = d, n = u32(next), kind = .Node, held = true}, .Value, true
 			}
@@ -132,15 +132,16 @@ native_string :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value
 	return acc, .Value
 }
 
-@(private)
-native_slice :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: query.Value, got: Got) {
+@(private = "file")
+native_step_eval :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env, is_slice: bool) -> (res: query.Value, got: Got) {
 	h := m.h
-	bounds := [2]query.Value{query.NULL, query.NULL}
-	defer {
-		query.release(h, bounds[0])
-		query.release(h, bounds[1])
+	def := query.NULL if is_slice else query.ABSENT
+	args := [3]query.Value{query.ABSENT, def, def}
+	defer for a in args {
+		query.release(h, a)
 	}
-	for b, i in ([2]^Node{n.b, n.c}) {
+	nodes := [3]^Node{nil if is_slice else n.b, n.b if is_slice else nil, n.c if is_slice else nil}
+	for b, i in nodes {
 		if b == nil {
 			continue
 		}
@@ -149,31 +150,24 @@ native_slice :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value,
 			query.release(h, input)
 			return x, xg
 		}
-		bounds[i] = x
+		args[i] = x
 	}
 	t, tg := native(m, n.a, input, env)
 	if tg != .Value {
 		return t, tg
 	}
 	defer query.release(h, t)
-	return step_got(apply_step(m, n, t, query.ABSENT, bounds[0], bounds[1]))
+	return step_got(apply_step(m, n, t, args[0], args[1], args[2]))
 }
 
 @(private)
-native_index :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: query.Value, got: Got) {
-	h := m.h
-	key, kg := native(m, n.b, query.retain(input), env)
-	if kg != .Value {
-		query.release(h, input)
-		return key, kg
-	}
-	defer query.release(h, key)
-	t, tg := native(m, n.a, input, env)
-	if tg != .Value {
-		return t, tg
-	}
-	defer query.release(h, t)
-	return step_got(apply_step(m, n, t, key, query.ABSENT, query.ABSENT))
+native_slice :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (query.Value, Got) {
+	return native_step_eval(m, n, input, env, true)
+}
+
+@(private)
+native_index :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (query.Value, Got) {
+	return native_step_eval(m, n, input, env, false)
 }
 
 @(private)

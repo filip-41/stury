@@ -1,68 +1,12 @@
 package engine
 
 import "base:runtime"
-import "core:mem"
 import "core:slice"
-import "stury:lib/base/regex"
+import "stury:lib/query"
 import "stury:lib/schema/rules"
 
 // Shared schema description stepping helpers: cached ECMA pattern matching with a step cap,
 // false-node detection, and branch member lookup.
-
-@(private = "file")
-Regex_Entry :: struct { valid: bool, re: regex.Regex }
-
-@(private)
-Regex_Cache :: struct {
-	backing:    runtime.Allocator,
-	arena:      mem.Dynamic_Arena,
-	entries:    map[string]Regex_Entry,
-	re_scratch: regex.Scratch,
-	has_arena:  bool,
-	has_re_sc:  bool,
-}
-
-@(private)
-regex_cache_init :: proc(c: ^Regex_Cache, backing: runtime.Allocator) {
-	c^ = {backing = backing}
-}
-
-@(private)
-regex_cache_destroy :: proc(c: ^Regex_Cache) {
-	if c.has_re_sc { regex.scratch_destroy(&c.re_scratch) }
-	delete(c.entries)
-	if c.has_arena { mem.dynamic_arena_destroy(&c.arena) }
-	c^ = {}
-}
-
-// Matches `text` against ECMA regex `pat`, compiling and caching `pat` in `c` with a ReDoS step cap.
-// Borrowed map keys require every `pat` string to outlive `c`.
-// Returns `fail_open` on compile/scratch/search failure (never caching transient `.Memory` errors).
-@(private = "file", require_results)
-pattern_matches :: proc(c: ^Regex_Cache, pat, text: string, fail_open := false) -> bool {
-	if !c.has_arena {
-		mem.dynamic_arena_init(&c.arena, c.backing, c.backing, block_size = 4096, out_band_size = 1024)
-		c.has_arena = true
-		c.entries.allocator = c.backing
-	}
-	alloc := mem.dynamic_arena_allocator(&c.arena)
-	entry, found := &c.entries[pat]
-	if !found {
-		re, rerr := regex.compile(pat, .Ecma, {}, alloc, c.backing, automaton = false)
-		if rerr.kind == .Memory { return fail_open }
-		ptr, merr := map_insert(&c.entries, pat, Regex_Entry{valid = rerr.kind == .None, re = re})
-		if merr != nil || ptr == nil { return fail_open }
-		entry = ptr
-	}
-	if !entry.valid { return fail_open }
-	if !c.has_re_sc {
-		sc, serr := regex.scratch_make(c.backing)
-		if serr.kind != .None { return fail_open }
-		c.re_scratch, c.has_re_sc = sc, true
-	}
-	matched, serr := regex.search(&entry.re, text, 0, nil, &c.re_scratch, regex.STEP_LIMIT)
-	return fail_open if serr.kind != .None else matched
-}
 
 // Whether schema node `id` (following `$ref` chains) rejects every value (`kinds == {}`).
 @(private, require_results)
@@ -86,7 +30,8 @@ resolve_branch_member :: proc(
 	d: ^rules.Description,
 	br: []rules.Node_Index,
 	key: string,
-	cache: ^Regex_Cache,
+	cache: ^query.Regex_Cache,
+	backing: runtime.Allocator,
 	child_ids: ^[dynamic]rules.Node_Index,
 	fail_open := false,
 	strict_dependents := false,
@@ -112,7 +57,7 @@ resolve_branch_member :: proc(
 			}
 		}
 		for pat in o.patterns {
-			if pattern_matches(cache, pat.expression, key, fail_open) {
+			if query.regex_cache_matches(cache, backing, pat.expression, key, fail_open = fail_open) {
 				matched, evaluated = true, true
 				append_unique_node(child_ids, pat.node, node_count)
 			}

@@ -5,17 +5,15 @@ import "base:runtime"
 import "core:compress"
 import "core:compress/deflate"
 import "core:compress/lz4"
+import "stury:lib/base/kernel"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Parquet page decompression and compression (UNCOMPRESSED, SNAPPY, GZIP, LZ4_RAW, ZSTD).
 
-@(private, require_results)
-effective_decomp_limit :: #force_inline proc "contextless" (budget: tape.Budget) -> u64 {
-	return tape.effective_decomp_limit(budget)
-}
-
 // Decompresses a Parquet page payload into `out`, checking `uncomp_size` against `max_decomp`.
+// Precondition: `out.allocator` must match `allocator` (used by Snappy helpers).
 @(private, require_results)
 decompress_page :: proc(
 	out: ^[dynamic]u8,
@@ -41,12 +39,11 @@ decompress_page :: proc(
 		return src, nil
 	case .Gzip:
 		clear(out)
-		copts := compress.Options{
-			max_output_size = uncomp_size if uncomp_size > 0 else 1,
-			max_memory      = int(min(max_decomp, u64(max(int)))),
-		}
-		if derr := deflate.decompress_gzip_from_bytes(out, src, options = copts, allocator = allocator); derr != nil {
-			if ge, is_ge := derr.(compress.General_Error); is_ge && (ge == .Output_Too_Short || ge == .Memory_Limit_Exceeded) {
+		src_copy := src
+		ctx := compress.init_context_from_slice(&src_copy, output = out)
+		copts := compress.Options{max_output_size = uncomp_size if uncomp_size > 0 else 1}
+		if derr := deflate.decompress_gzip_from_context(&ctx, uncomp_size, copts, allocator); derr != nil {
+			if ge, is_ge := derr.(compress.General_Error); is_ge && ge == .Memory_Limit_Exceeded {
 				return nil, tape.Exceeded{at = at, kind = .Memory}
 			}
 			if _, is_oom := derr.(runtime.Allocator_Error); is_oom {
@@ -54,7 +51,7 @@ decompress_page :: proc(
 			}
 			return nil, fault_at(at, .Bad_Compression)
 		}
-		if len(out^) != uncomp_size {
+		if len(ctx.window) != 0 || len(out^) != uncomp_size {
 			return nil, fault_at(at, .Bad_Compression)
 		}
 		return out[:], nil
@@ -78,22 +75,12 @@ decompress_page :: proc(
 		return out[:], nil
 	case .Snappy:
 		clear(out)
-		if serr := snappy_decompress(out, src, uncomp_size, max_decomp, at); serr != nil {
+		if serr := snappy_decompress(out, src, u64(uncomp_size), max_decomp, at); serr != nil {
 			return nil, serr
 		}
 		return out[:], nil
 	case .Zstd:
-		zopts := zstd.Options{max_window_size = min(max_decomp, zstd.DEFAULT_MAX_WINDOW_SIZE)}
-		if zerr := zstd.decompress_exact_with(zdec, src, uncomp_size, out, allocator, zopts); zerr != .None {
-			if zerr == .Output_Limit_Exceeded || zerr == .Window_Too_Large {
-				return nil, tape.Exceeded{at = at, kind = .Memory}
-			}
-			if zerr == .Out_Of_Memory {
-				return nil, runtime.Allocator_Error.Out_Of_Memory
-			}
-			return nil, fault_at(at, .Bad_Compression)
-		}
-		return out[:], nil
+		return build.zstd_decompress_exact(zdec, src, uncomp_size, out, max_decomp, at, &RULES, u8(Detail.Bad_Compression), allocator)
 	case:
 		return nil, fault_at(at, .Unsupported_Compression)
 	}
@@ -135,24 +122,15 @@ compress_page :: proc(
 		}
 		return out[:], nil
 	}
-	return src, nil
+	return nil, .Invalid_Argument
 }
 
 // Snappy raw block compressor (hash-table LZ77 in 64 KiB blocks, matching Google Snappy format).
+// Precondition: `out.allocator` must match the caller's intended allocator.
 @(private = "file", require_results)
 snappy_compress :: proc(out: ^[dynamic]u8, src: []u8) -> runtime.Allocator_Error #no_bounds_check {
 	// Write uncompressed length varint.
-	u := u64(len(src))
-	for {
-		b := u8(u & 0x7F)
-		u >>= 7
-		if u != 0 {
-			append(out, b | 0x80) or_return
-		} else {
-			append(out, b) or_return
-			break
-		}
-	}
+	write_uleb128(out, u64(len(src))) or_return
 	if len(src) == 0 {
 		return nil
 	}
@@ -239,33 +217,26 @@ snappy_compress :: proc(out: ^[dynamic]u8, src: []u8) -> runtime.Allocator_Error
 
 // Snappy raw block decompressor with output cap and bounds checks.
 @(private = "file", require_results)
-snappy_decompress :: proc(out: ^[dynamic]u8, src: []u8, expected_len: int, max_decomp: u64, at: u64) -> tape.Error {
+snappy_decompress :: proc(out: ^[dynamic]u8, src: []u8, expected_len: u64, max_decomp: u64, at: u64) -> tape.Error {
 	pos := 0
-	u_len := u64(0)
-	shift := uint(0)
-	for {
-		if pos >= len(src) || shift >= 64 || (shift == 63 && src[pos] > 1) {
-			return fault_at(at, .Bad_Compression)
-		}
-		b := src[pos]
-		pos += 1
-		u_len |= u64(b & 0x7F) << shift
-		if b & 0x80 == 0 {
-			break
-		}
-		shift += 7
+	u_len, uok := kernel.read_uvarint(src, &pos)
+	if !uok {
+		return fault_at(at, .Bad_Compression)
 	}
 	if u_len > max_decomp {
 		return tape.Exceeded{at = at, kind = .Memory}
 	}
-	if expected_len >= 0 && u_len != u64(expected_len) {
+	if u_len != expected_len {
 		return fault_at(at, .Bad_Compression)
 	}
 	if u_len > u64(max(int)) {
 		return fault_at(at, .Bad_Compression)
 	}
 	if u_len > 0 {
-		if rerr := non_zero_reserve(out, int(u_len)); rerr != nil {
+		if (u_len - 1) / 22 >= u64(len(src) - pos) {
+			return fault_at(at, .Bad_Compression)
+		}
+		if rerr := non_zero_reserve(out, int(min(u_len, u64(16 * 1024 * 1024)))); rerr != nil {
 			return rerr
 		}
 	}
@@ -281,7 +252,7 @@ snappy_decompress :: proc(out: ^[dynamic]u8, src: []u8, expected_len: int, max_d
 				lit_len += 1
 			} else {
 				nbytes := int(lit_len - 59)
-				if pos + nbytes > len(src) {
+				if nbytes > len(src) - pos {
 					return fault_at(at, .Bad_Compression)
 				}
 				v := u64(0)
@@ -309,7 +280,7 @@ snappy_decompress :: proc(out: ^[dynamic]u8, src: []u8, expected_len: int, max_d
 			snappy_copy(out, offset, length, u_len, at) or_return
 		case 2:
 			// Copy with 2-byte offset
-			if pos + 2 > len(src) {
+			if len(src) - pos < 2 {
 				return fault_at(at, .Bad_Compression)
 			}
 			length := int(tag >> 2) + 1
@@ -318,15 +289,12 @@ snappy_decompress :: proc(out: ^[dynamic]u8, src: []u8, expected_len: int, max_d
 			snappy_copy(out, offset, length, u_len, at) or_return
 		case 3:
 			// Copy with 4-byte offset
-			if pos + 4 > len(src) {
+			if len(src) - pos < 4 {
 				return fault_at(at, .Bad_Compression)
 			}
 			length := int(tag >> 2) + 1
 			off32 := u32(intrinsics.unaligned_load((^u32le)(raw_data(src)[pos:])))
 			pos += 4
-			if u64(off32) > u64(len(out^)) {
-				return fault_at(at, .Bad_Compression)
-			}
 			snappy_copy(out, int(off32), length, u_len, at) or_return
 		}
 	}

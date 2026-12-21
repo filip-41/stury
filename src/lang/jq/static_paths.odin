@@ -397,12 +397,12 @@ walk_path_expr :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^St
 }
 
 @(private = "file")
-is_type_call :: proc "contextless" (n: ^Node) -> bool {
+is_pipe_type_call :: proc "contextless" (n: ^Node) -> bool {
 	cur := n
 	for cur != nil && cur.kind == .Pipe {
 		cur = cur.b
 	}
-	return cur != nil && cur.kind == .Call && cur.ref.kind == .None && cur.builtin != nil && cur.builtin.name == "type" && len(cur.args) == 0
+	return is_type_call(cur)
 }
 
 // True when `n` narrows the value's type or checks key presence (`type == "..."`, `has("k")`, `arrays`, etc.),
@@ -413,12 +413,12 @@ is_type_guard :: proc "contextless" (n: ^Node, depth := 0) -> bool {
 	#partial switch n.kind {
 	case .Binary:
 		if n.op == .Eq || n.op == .Ne {
-			return is_type_call(n.a) || is_type_call(n.b)
+			return is_pipe_type_call(n.a) || is_pipe_type_call(n.b)
 		}
 	case .And, .Or:
 		return is_type_guard(n.a, depth + 1) || is_type_guard(n.b, depth + 1)
 	case .Pipe:
-		if is_type_call(n.a) { return true }
+		if is_pipe_type_call(n.a) { return true }
 		if n.b != nil && n.b.kind == .Call && n.b.builtin != nil && n.b.builtin.name == "not" {
 			return is_type_guard(n.a, depth + 1)
 		}
@@ -481,8 +481,6 @@ walk_prelude_call :: proc(c: ^Static_Collector, fn: ^Func, args: []^Node, cur: P
 	case "debug":
 		if len(args) == 1 { _ = walk_node(c, args[0], cur, env) }
 		return cur
-	case "finites", "normals":
-		return {}
 	case "del", "recurse", "walk", "with_entries", "from_entries", "to_entries", "paths",
 	     "tostream", "fromstream", "combinations", "transpose", "until", "while", "repeat":
 		return {}

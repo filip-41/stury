@@ -131,7 +131,6 @@ parse_window_spec_body :: proc(p: ^Parser) -> (spec: Window_Spec, ok: bool) {
 	}
 	if p_is_kw(p, "ROWS") || p_is_kw(p, "RANGE") {
 		spec.frame_mode = .Rows if p_is_kw(p, "ROWS") else .Range
-		spec.has_frame = true
 		p_advance(p)
 		if p_eat_kw(p, "BETWEEN") {
 			sbound, sok := parse_frame_bound(p)
@@ -325,6 +324,22 @@ parse_pivot_suffix :: proc(p: ^Parser, base: Table_Ref) -> Table_Ref {
 		return {cte_idx = -1, embed_idx = -1}
 	}
 
+	return wrap_pivot_table(p, tok, base, on_expr, in_items, aggs, nil, false, alias, has_alias)
+}
+
+@(private = "file")
+wrap_pivot_table :: proc(
+	p: ^Parser,
+	tok: Token,
+	base: Table_Ref,
+	on_expr: ^Expr,
+	in_items: []Pivot_In_Item,
+	aggs: []Pivot_Agg,
+	group_by: []^Expr,
+	has_group_by: bool,
+	alias: string,
+	has_alias: bool,
+) -> Table_Ref {
 	inp, ierr := new(Table_Ref, p.alloc)
 	spec, serr := new(Pivot_Spec, p.alloc)
 	if ierr != nil || serr != nil {
@@ -333,11 +348,13 @@ parse_pivot_suffix :: proc(p: ^Parser, base: Table_Ref) -> Table_Ref {
 	}
 	inp^ = base
 	spec^ = {
-		input    = inp,
-		on_expr  = on_expr,
-		in_items = in_items,
-		aggs     = aggs,
-		offset   = int(tok.lo),
+		input        = inp,
+		on_expr      = on_expr,
+		in_items     = in_items,
+		aggs         = aggs,
+		group_by     = group_by,
+		has_group_by = has_group_by,
+		offset       = int(tok.lo),
 	}
 	return {
 		source    = .Pivot,
@@ -351,21 +368,92 @@ parse_pivot_suffix :: proc(p: ^Parser, base: Table_Ref) -> Table_Ref {
 	}
 }
 
+@(private = "file")
+wrap_unpivot_table :: proc(
+	p: ^Parser,
+	tok: Token,
+	base: Table_Ref,
+	val_col, name_col: string,
+	cols: []Unpivot_Col,
+	include_nulls: bool,
+	alias: string,
+	has_alias: bool,
+) -> Table_Ref {
+	inp, ierr := new(Table_Ref, p.alloc)
+	spec, serr := new(Unpivot_Spec, p.alloc)
+	if ierr != nil || serr != nil {
+		p_fail(p, .Memory, "out of memory", tok)
+		return {cte_idx = -1, embed_idx = -1}
+	}
+	inp^ = base
+	spec^ = {
+		input         = inp,
+		value_col     = val_col,
+		name_col      = name_col,
+		cols          = cols,
+		include_nulls = include_nulls,
+		offset        = int(tok.lo),
+	}
+	return {
+		source    = .Unpivot,
+		name      = alias if has_alias else "_unpivot",
+		alias     = alias if has_alias else "_unpivot",
+		has_alias = has_alias,
+		cte_idx   = -1,
+		embed_idx = -1,
+		unpivot   = spec,
+		offset    = int(tok.lo),
+	}
+}
+
+@(private = "file")
+finish_extended_stmt :: proc(p: ^Parser, tbl: Table_Ref) -> ^Select_Stmt {
+	stmt := wrap_table_as_select_star(p, tbl)
+	if stmt == nil {
+		return nil
+	}
+	if !parse_order_by_and_limit(p, &stmt.order_by, &stmt.limit, &stmt.limit_param, &stmt.has_limit, &stmt.offset, &stmt.offset_param, &stmt.has_offset) {
+		return nil
+	}
+	return stmt
+}
+
+@(private = "file")
+parse_unpivot_col_list :: proc(p: ^Parser, empty_msg: string) -> (cols: []Unpivot_Col, ok: bool) {
+	if p.cur.kind == .RParen {
+		p_fail(p, .Syntax, empty_msg, p.cur)
+		return nil, false
+	}
+	list := make([dynamic]Unpivot_Col, 0, 4, p.alloc)
+	for p.err.kind == .None {
+		ctok := p.cur
+		cname, cok := p_read_ident(p)
+		if !cok {
+			return nil, false
+		}
+		calias, has_ca := p_parse_optional_alias(p)
+		if p.err.kind != .None {
+			return nil, false
+		}
+		if _, aerr := append(&list, Unpivot_Col{col = cname, alias = calias, has_alias = has_ca, offset = int(ctok.lo)}); aerr != nil {
+			p_fail(p, .Memory, "out of memory", ctok)
+			return nil, false
+		}
+		if p.cur.kind == .Comma {
+			p_advance(p)
+			continue
+		}
+		break
+	}
+	return list[:], true
+}
+
 @(private)
 parse_unpivot_suffix :: proc(p: ^Parser, base: Table_Ref) -> Table_Ref {
 	tok := p_advance(p) // UNPIVOT
 	include_nulls := false
-	if p_eat_kw(p, "INCLUDE") {
-		if !p_eat_kw(p, "NULLS") {
-			p_fail(p, .Syntax, "expected NULLS after INCLUDE", p.cur)
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		include_nulls = true
-	} else if p_eat_kw(p, "EXCLUDE") {
-		if !p_eat_kw(p, "NULLS") {
-			p_fail(p, .Syntax, "expected NULLS after EXCLUDE", p.cur)
-			return {cte_idx = -1, embed_idx = -1}
-		}
+	if !eat_unpivot_nulls_opt(p, &include_nulls) {
+		return {cte_idx = -1, embed_idx = -1}
 	}
 	if !p_expect(p, .LParen, "expected '(' after UNPIVOT") {
 		return {cte_idx = -1, embed_idx = -1}
@@ -389,30 +477,9 @@ parse_unpivot_suffix :: proc(p: ^Parser, base: Table_Ref) -> Table_Ref {
 	if !p_expect(p, .LParen, "expected '(' after IN in UNPIVOT") {
 		return {cte_idx = -1, embed_idx = -1}
 	}
-	if p.cur.kind == .RParen {
-		p_fail(p, .Syntax, "UNPIVOT IN list cannot be empty", p.cur)
+	cols, cols_ok := parse_unpivot_col_list(p, "UNPIVOT IN list cannot be empty")
+	if !cols_ok {
 		return {cte_idx = -1, embed_idx = -1}
-	}
-	cols := make([dynamic]Unpivot_Col, 0, 4, p.alloc)
-	for p.err.kind == .None {
-		ctok := p.cur
-		cname, cok := p_read_ident(p)
-		if !cok {
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		calias, has_ca := p_parse_optional_alias(p)
-		if p.err.kind != .None {
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		if _, aerr := append(&cols, Unpivot_Col{col = cname, alias = calias, has_alias = has_ca, offset = int(ctok.lo)}); aerr != nil {
-			p_fail(p, .Memory, "out of memory", ctok)
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		if p.cur.kind == .Comma {
-			p_advance(p)
-			continue
-		}
-		break
 	}
 	if !p_expect(p, .RParen, "expected ')' after UNPIVOT IN list") {
 		return {cte_idx = -1, embed_idx = -1}
@@ -425,31 +492,7 @@ parse_unpivot_suffix :: proc(p: ^Parser, base: Table_Ref) -> Table_Ref {
 		return {cte_idx = -1, embed_idx = -1}
 	}
 
-	inp, ierr := new(Table_Ref, p.alloc)
-	spec, serr := new(Unpivot_Spec, p.alloc)
-	if ierr != nil || serr != nil {
-		p_fail(p, .Memory, "out of memory", tok)
-		return {cte_idx = -1, embed_idx = -1}
-	}
-	inp^ = base
-	spec^ = {
-		input         = inp,
-		value_col     = val_col,
-		name_col      = name_col,
-		cols          = cols[:],
-		include_nulls = include_nulls,
-		offset        = int(tok.lo),
-	}
-	return {
-		source    = .Unpivot,
-		name      = alias if has_alias else "_unpivot",
-		alias     = alias if has_alias else "_unpivot",
-		has_alias = has_alias,
-		cte_idx   = -1,
-		embed_idx = -1,
-		unpivot   = spec,
-		offset    = int(tok.lo),
-	}
+	return wrap_unpivot_table(p, tok, base, val_col, name_col, cols, include_nulls, alias, has_alias)
 }
 
 @(private = "file")
@@ -503,7 +546,7 @@ parse_pivot_stmt :: proc(p: ^Parser) -> ^Select_Stmt {
 		aggs = al
 	} else {
 		// Default to COUNT(*) when USING is omitted.
-		cnt := p_new_expr(p, {kind = .Call, offset = int(tok.lo), func_name = "count", func_kind = .Count, star = true})
+		cnt := p_new_expr(p, {kind = .Call, offset = int(tok.lo), func_kind = .Count, star = true})
 		al, aerr := make([]Pivot_Agg, 1, p.alloc)
 		if cnt == nil || aerr != nil {
 			p_fail(p, .Memory, "out of memory", tok)
@@ -539,39 +582,11 @@ parse_pivot_stmt :: proc(p: ^Parser) -> ^Select_Stmt {
 		group_by = gexprs[:]
 	}
 
-	inp, ierr := new(Table_Ref, p.alloc)
-	spec, serr := new(Pivot_Spec, p.alloc)
-	if ierr != nil || serr != nil {
-		p_fail(p, .Memory, "out of memory", tok)
+	tbl := wrap_pivot_table(p, tok, base, on_expr, in_items, aggs, group_by, has_group_by, "", false)
+	if p.err.kind != .None {
 		return nil
 	}
-	inp^ = base
-	spec^ = {
-		input        = inp,
-		on_expr      = on_expr,
-		in_items     = in_items,
-		aggs         = aggs,
-		group_by     = group_by,
-		has_group_by = has_group_by,
-		offset       = int(tok.lo),
-	}
-	tbl := Table_Ref{
-		source    = .Pivot,
-		name      = "_pivot",
-		alias     = "_pivot",
-		cte_idx   = -1,
-		embed_idx = -1,
-		pivot     = spec,
-		offset    = int(tok.lo),
-	}
-	stmt := wrap_table_as_select_star(p, tbl)
-	if stmt == nil {
-		return nil
-	}
-	if !parse_order_by_and_limit(p, &stmt.order_by, &stmt.limit, &stmt.limit_param, &stmt.has_limit, &stmt.offset, &stmt.offset_param, &stmt.has_offset) {
-		return nil
-	}
-	return stmt
+	return finish_extended_stmt(p, tbl)
 }
 
 @(private = "file")
@@ -672,38 +687,11 @@ parse_unpivot_stmt :: proc(p: ^Parser) -> ^Select_Stmt {
 			return nil
 		}
 	}
-	inp, ierr := new(Table_Ref, p.alloc)
-	spec, serr := new(Unpivot_Spec, p.alloc)
-	if ierr != nil || serr != nil {
-		p_fail(p, .Memory, "out of memory", tok)
+	tbl := wrap_unpivot_table(p, tok, base, val_col, name_col, cols[:], include_nulls, "", false)
+	if p.err.kind != .None {
 		return nil
 	}
-	inp^ = base
-	spec^ = {
-		input         = inp,
-		value_col     = val_col,
-		name_col      = name_col,
-		cols          = cols[:],
-		include_nulls = include_nulls,
-		offset        = int(tok.lo),
-	}
-	tbl := Table_Ref{
-		source    = .Unpivot,
-		name      = "_unpivot",
-		alias     = "_unpivot",
-		cte_idx   = -1,
-		embed_idx = -1,
-		unpivot   = spec,
-		offset    = int(tok.lo),
-	}
-	stmt := wrap_table_as_select_star(p, tbl)
-	if stmt == nil {
-		return nil
-	}
-	if !parse_order_by_and_limit(p, &stmt.order_by, &stmt.limit, &stmt.limit_param, &stmt.has_limit, &stmt.offset, &stmt.offset_param, &stmt.has_offset) {
-		return nil
-	}
-	return stmt
+	return finish_extended_stmt(p, tbl)
 }
 
 // `DESCRIBE [tbl | SELECT ...]` / `DESC [tbl | SELECT ...]` / `SUMMARIZE [tbl | SELECT ...]`

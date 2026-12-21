@@ -67,6 +67,28 @@ skip_comment :: #force_inline proc "contextless" (p, end: [^]u8, $S: Spec) -> (q
 	return p, false, .Bad_Char
 }
 
+@(private)
+skip_json_comment :: proc "contextless" (src: []u8, p, hi: u64, json5: bool) -> (end: u64, ok: bool) {
+	if p + 1 >= hi || src[p] != '/' {
+		return p, false
+	}
+	if src[p + 1] == '/' {
+		q := p + 2
+		for q < hi && src[q] != '\n' && src[q] != '\r' && !(json5 && line_sep5(raw_data(src)[q:], raw_data(src)[hi:])) {
+			q += 1
+		}
+		return q, true
+	}
+	if src[p + 1] == '*' {
+		q := p + 2
+		for q + 1 < hi && !(src[q] == '*' && src[q + 1] == '/') {
+			q += 1
+		}
+		return min(q + 2, hi), true
+	}
+	return p, false
+}
+
 // The end of a comment's text from `p`, one past `*/` when `star` and its line end otherwise, whether a `/* */`
 // comment holds a line end, or the fault.
 @(private)
@@ -129,15 +151,9 @@ opens_run :: #force_inline proc "contextless" (p, end: [^]u8, $S: Spec) -> bool 
 comment_run :: #force_inline proc "contextless" (p, end: [^]u8, comma: bool, $S: Spec) -> (q: [^]u8, crossed: bool, kind: tape.Fault_Kind) {
 	q = p
 	for {
-		q = kernel.skip_ws(q, end)
+		q = skip_white_spec(q, end, S)
 		if q >= end {
 			return
-		}
-		when S == .Json5 {
-			if n := ws5_len(q, end); n > 0 {
-				q = q[n:]
-				continue
-			}
 		}
 		if q[0] == '/' {
 			c := q
@@ -203,11 +219,12 @@ emit_comments :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $on: proc "cont
 // The start of the JSON white space that ends at `p`, and the byte before it, 0 at the text's start.
 @(private)
 ws_before :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p: [^]u8) -> (q: [^]u8, prev: u8) #no_bounds_check {
+	lo := walk_lo(w)
 	q = p
-	for q > w.base && kernel.is_ws(q[-1]) {
+	for q > lo && kernel.is_ws(q[-1]) {
 		q = q[-1:]
 	}
-	if q == w.base {
+	if q == lo {
 		return q, 0
 	}
 	return q, q[-1]
@@ -305,6 +322,18 @@ run_stray :: #force_inline proc "contextless" ($S: Spec, run: u8) -> Detail {
 	return .None
 }
 
+// Role for comments in a run given its `state`, closing bracket (0 if none), whether a comma was crossed, and next byte.
+@(private)
+comment_rest_role :: #force_inline proc "contextless" (state, close: u8, comma: bool, q, end: [^]u8) -> tape.Role #no_bounds_check {
+	if state == RUN_FOOT {
+		return .Comment_Foot
+	}
+	if state == RUN_AFTER {
+		return .Comment if comma && q < end && q[0] != close else .Comment_Foot
+	}
+	return .Comment_Foot if close != 0 && q < end && q[0] == close else .Comment
+}
+
 // Reads a run of comments up to the next token and emits each with its role. In `RUN_AFTER`, reads from `w.resume`
 // after the value ending at `p`, crossing one comma unless `crossed` is set; otherwise reads from `p`. Returns the
 // token's byte and whether a comma lies before it, or `done` with the result the state returns.
@@ -338,11 +367,7 @@ comments_read :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $
 	}
 	comma = crossed || more
 	when H != hook.No_Hooks {
-		when run == RUN_AFTER {
-			rest := tape.Role.Comment if comma && q < end && q[0] != close else .Comment_Foot
-		} else {
-			rest := tape.Role.Comment_Foot if close != 0 && q < end && q[0] == close else .Comment
-		}
+		rest := comment_rest_role(run, close, comma, q, end)
 		r, stop := emit_comments(w, on, hs, p, q, run == RUN_AFTER, rest)
 		if stop {
 			return q, false, true, stopped(w, hs^, r)

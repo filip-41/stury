@@ -29,13 +29,13 @@ chunk_context_of :: #force_inline proc "contextless" (r: ^Records) -> Chunk_Cont
 // subsequent chunks, preserving `lr.walk.gaps` (advancing `gaps.misses` across the skipped byte gap) and `lr.block`.
 // Returns `true` when `lr` was freshly initialized.
 @(private = "file")
-chunk_records_prepare :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, k: int, inited: ^bool, $S: Spec, $LAX: bool, scratch: runtime.Allocator) -> bool {
+chunk_records_prepare :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, k: int, inited: ^bool, scratch: runtime.Allocator) -> bool {
 	if !inited^ {
 		lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
 		lr.opts.runner, lr.opts.scratch = nil, scratch
-		lr.spec, lr.frame, lr.window, lr.seen, lr.open = S, {}, 0, 0, false
+		lr.frame, lr.window, lr.seen, lr.open = {}, 0, 0, false
 		lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
-		lr.validate_as, lr.next_as, lr.scan_as = nil, nil, nil
+		lr.ready = false
 		walk_init(&lr.walk, lr.src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(lr.opts), lr.opts.tolerate, lr.opts.budget.steps)
 		lr.walk.gaps.misses = chunk.lo / GAP_MISS_BYTES
 		inited^ = true
@@ -81,15 +81,10 @@ sync_seq_rs :: #force_inline proc "contextless" (r: ^Records) {
 	}
 }
 
-@(private = "file")
-cut_json_chunks :: proc "contextless" (r: ^Records, chunks: []tape.Record_Chunk) -> int {
-	return tape.cut_delim_chunks(r.src, r.pos, '\n' if r.framing == .Lines else 0x1e, r.opts.runner, chunks)
-}
-
 @(private)
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	n := 0
-	if (r.framing == .Lines || r.framing == .Seq) && build.can_parallel_records(r, len(out), 1, allow_quarantine = true) && tape.validate_dups(&FORMATS[S], r.opts) {
+	if can_parallel_batch(r, len(out), 1, true) && tape.validate_dups(&FORMATS[S], r.opts) {
 		done: bool
 		if n, done = records_validate_parallel(r, out, S, LAX, caller); done {
 			return n
@@ -101,7 +96,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 @(private = "file")
 records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> (int, bool) {
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := cut_json_chunks(r, chunks[:])
+	nc := tape.cut_delim_chunks(r.src, r.pos, '\n' if r.framing == .Lines else 0x1e, r.opts.runner, chunks[:])
 	if nc < 2 {
 		return 0, false
 	}
@@ -115,9 +110,13 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 				break
 			}
 			chunk := &w.chunks[k]
-			chunk_records_prepare(&lr, ctx, chunk, k, &inited, S, LAX, w.scratch)
+			chunk_records_prepare(&lr, ctx, chunk, k, &inited, w.scratch)
 			bad_out := &w.bads[k].entries
-			for len(bad_out) < w.max_bad && lr.at != .Done {
+			for lr.at != .Done {
+				if len(bad_out) >= w.max_bad {
+					chunk.astray = true
+					break
+				}
 				buf: [1]tape.Record = ---
 				if records_validate_one(&lr, buf[:], S, LAX, w.alloc) == 0 {
 					break
@@ -163,8 +162,8 @@ delim_count_chunk_for :: #force_inline proc "contextless" ($S: Spec) -> proc(raw
 }
 
 @(private = "file")
-can_parallel_batch :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
-	return (r.framing == .Lines || r.framing == .Seq) && build.can_parallel_records(r, cap)
+can_parallel_batch :: #force_inline proc "contextless" (r: ^Records, cap: int, min_cap := build.PARALLEL_MIN_RECORDS, allow_quarantine := false) -> bool {
+	return (r.framing == .Lines || r.framing == .Seq) && build.can_parallel_records(r, cap, min_cap, allow_quarantine = allow_quarantine)
 }
 
 @(private)
@@ -194,7 +193,7 @@ records_next_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, 
 				chunk.end_pos = chunk.lo
 				continue
 			}
-			chunk_records_prepare(&lr, d.ctx, chunk, k, &inited, S, LAX, w.scratch)
+			chunk_records_prepare(&lr, d.ctx, chunk, k, &inited, w.scratch)
 			chunk.done = records_next_one(&lr, d.out[chunk.offset:][:chunk.limit], S, LAX, w.alloc)
 			chunk.end_pos, chunk.fatal = lr.pos, lr.err
 			if chunk.done == chunk.limit && seq_chunk_pending(&lr, chunk) { chunk.astray = true }
@@ -243,7 +242,7 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 				chunk.end_pos = chunk.lo
 				continue
 			}
-			if chunk_records_prepare(&lr, d.ctx, chunk, k, &inited, S, LAX, w.scratch) {
+			if chunk_records_prepare(&lr, d.ctx, chunk, k, &inited, w.scratch) {
 				lr.block = block^
 			}
 			chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing, w.batch_alloc, true, &lent)
@@ -269,30 +268,30 @@ count_lines_records :: proc "contextless" (src: []u8, lo, hi: u64) -> u64 {
 	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
 		return count_lines_records_v3(src, lo, hi, .V3) if kernel.tier() == .V3 else count_lines_records_v2(src, lo, hi, .V2)
 	} else {
-		return count_lines_records_loop(src, lo, hi)
+		return count_lines_records_loop(kernel.Tier(0), src, lo, hi)
 	}
 }
 
 when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
-	// Polymorphic `$T` keeps the mangled symbol `json::count_lines_records_v3:...` matching `tier_check.py`'s `TIER_ROOTS`.
+	// `$T` feeds `kernel.skip_ws_tier(T, ...)`; `"json::count_lines_records_v3:"` lives in `test/runner/targets.py` (`inlined_skips`).
 	@(private, enable_target_feature = kernel.FEATURES[.V2])
 	count_lines_records_v2 :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64, $T: kernel.Tier) -> u64 {
-		return count_lines_records_loop(src, lo, hi)
+		return count_lines_records_loop(T, src, lo, hi)
 	}
 	@(private, enable_target_feature = kernel.FEATURES[.V3])
 	count_lines_records_v3 :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64, $T: kernel.Tier) -> u64 {
-		return count_lines_records_loop(src, lo, hi)
+		return count_lines_records_loop(T, src, lo, hi)
 	}
 }
 
 @(private = "file")
-count_lines_records_loop :: #force_inline proc "contextless" (src: []u8, lo, hi: u64) -> (count: u64) #no_bounds_check {
+count_lines_records_loop :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, lo, hi: u64) -> (count: u64) #no_bounds_check {
 	if lo >= hi {
 		return 0
 	}
 	base := raw_data(src)
 	end := base[hi:]
-	pos := u64(intrinsics.ptr_sub(kernel.skip_ws(base[lo:], end), base))
+	pos := u64(intrinsics.ptr_sub(kernel.skip_ws_tier(T, base[lo:], end), base))
 	if pos >= hi {
 		return 0
 	}
@@ -319,7 +318,7 @@ count_lines_records_loop :: #force_inline proc "contextless" (src: []u8, lo, hi:
 					if base[after] > ' ' {
 						continue
 					}
-					q := kernel.skip_ws(base[after:], end)
+					q := kernel.skip_ws_tier(T, base[after:], end)
 					pos = u64(intrinsics.ptr_sub(q, base))
 					if pos >= hi {
 						return count
@@ -339,7 +338,7 @@ count_lines_records_loop :: #force_inline proc "contextless" (src: []u8, lo, hi:
 		if i < 0 {
 			return count
 		}
-		q := kernel.skip_ws(base[pos + u64(i) + 1:], end)
+		q := kernel.skip_ws_tier(T, base[pos + u64(i) + 1:], end)
 		pos = u64(intrinsics.ptr_sub(q, base))
 	}
 	return count

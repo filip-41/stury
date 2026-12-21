@@ -92,55 +92,67 @@ fill_struct :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Ty
 	}
 }
 
-// Appends the members of struct `v` at `base` to `out`, flattening plain `using` structs unless skipped with `"-"`.
-@(private = "file")
-gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr, out: ^[dynamic]Member) {
+// Walks the non-skipped members of struct `v` at `base`, recursively flattening plain `using` structs
+// unless skipped with `"-"`. Stops immediately on the first non-zero error returned by `on_member`.
+struct_each_member :: proc(
+	v: ^runtime.Type_Info_Struct,
+	tag_key: string,
+	base: uintptr,
+	ctx: ^$C,
+	$on_member: proc(ctx: ^C, name: string, type: ^runtime.Type_Info, offset: uintptr, info: Tag_Info, tag_ok: bool) -> $E,
+) -> E {
+	zero: E
 	for i in 0 ..< int(v.field_count) {
 		name, tag, type, offset := v.names[i], v.tags[i], v.types[i], base + v.offsets[i]
 		if inner, ok := using_embedded_struct(v, i); ok {
-			tv, found := tag_lookup(tag, b.tag)
-			if !found && b.tag != SHARED_TAG { tv, found = tag_lookup(tag, SHARED_TAG) }
-			if found && tv == "-" {
+			if info, pok := tag_parse(tag, tag_key); pok && info.skip {
 				continue
 			}
-			gather_members(b, inner, offset, out)
-			if b.err != nil {
-				return
+			if err := struct_each_member(inner, tag_key, offset, ctx, on_member); err != zero {
+				return err
 			}
 			continue
 		}
 		if name == "_" {
 			continue
 		}
-		member, skip, ok := member_tag(b, name, type, offset, tag)
-		if !ok {
-			if b.err == nil {
-				b.err = tape.Bad_Option{name}
-			}
-			return
-		}
-		if skip {
+		info, tag_ok := tag_parse(tag, tag_key)
+		if tag_ok && info.skip {
 			continue
 		}
-		if !b_push(b, out, member) {
-			return
+		if err := on_member(ctx, name, type, offset, info, tag_ok); err != zero {
+			return err
 		}
 	}
+	return zero
 }
 
-// Reads the tag of member `name`: the value under the plan's tag key, or else under `stury`, is `name,flag,flag`, or `-`
-// to leave the member out. An empty name keeps the member's own, renamed by `Plan_Options.rename`. In the name a
-// backslash makes the byte after it literal. The flags are `required`, and `omitempty` and `omitunset`, which only a
-// write reads. False for any other flag (or OOM, with `b.err` set).
+// Appends the members of struct `v` at `base` to `out`, flattening plain `using` structs unless skipped with `"-"`.
 @(private = "file")
-member_tag :: proc(b: ^Builder, name: string, type: ^runtime.Type_Info, offset: uintptr, tag: string) -> (m: Member, skip: bool, ok: bool) {
-	info, pok := tag_parse(tag, b.tag)
-	if !pok {
-		return {}, false, false
+gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr, out: ^[dynamic]Member) {
+	Ctx :: struct {
+		b:   ^Builder,
+		out: ^[dynamic]Member,
 	}
-	if info.skip {
-		return {}, true, true
-	}
+	ctx := Ctx{b = b, out = out}
+	_ = struct_each_member(v, b.tag, base, &ctx, proc(c: ^Ctx, name: string, type: ^runtime.Type_Info, offset: uintptr, info: Tag_Info, tag_ok: bool) -> bool {
+		if !tag_ok {
+			if c.b.err == nil {
+				c.b.err = tape.Bad_Option{name}
+			}
+			return true
+		}
+		member, ok := member_from_tag(c.b, name, type, offset, info)
+		if !ok {
+			return true
+		}
+		return !b_push(c.b, c.out, member)
+	})
+}
+
+// Builds a `Member` from a pre-parsed non-skipped `Tag_Info`. Returns false on OOM (with `b.err` set).
+@(private = "file")
+member_from_tag :: proc(b: ^Builder, name: string, type: ^runtime.Type_Info, offset: uintptr, info: Tag_Info) -> (m: Member, ok: bool) {
 	m.field, m.type, m.offset = name, type, offset
 	if len(info.head) > 0 {
 		if !info.escaped {
@@ -149,7 +161,7 @@ member_tag :: proc(b: ^Builder, name: string, type: ^runtime.Type_Info, offset: 
 			m.lo, m.spelled = len(b.strings), true
 			if rerr := resize(&b.strings, m.lo + len(info.head)); rerr != nil {
 				b.err = rerr
-				return {}, false, false
+				return {}, false
 			}
 			n := tag_unescape(b.strings[m.lo:], info.head)
 			_ = resize(&b.strings, m.lo + n)
@@ -159,19 +171,35 @@ member_tag :: proc(b: ^Builder, name: string, type: ^runtime.Type_Info, offset: 
 		m.lo, m.spelled = len(b.strings), true
 		if err := rename_member(&b.strings, name, b.options.rename); err != nil {
 			b.err = err
-			return {}, false, false
+			return {}, false
 		}
 		m.name = string(b.strings[m.lo:])
 	} else {
 		m.name = name
 	}
 	m.required, m.omit_empty, m.omit_unset = info.required, info.omit_empty, info.omit_unset
-	return m, false, true
+	return m, true
 }
 
 // Validates member uniqueness, builds struct hash tables and expected keys, pre-encodes keys through
 // `b.options.keys`, appends solo pairs for out-of-order key matching, shrinks buffers into `p`, and resolves block
 // indices into record pointers.
+// Returns the linear-probing table slot matching `name` or the first empty slot (`empty`), over `tape.text_hash`.
+// `len(slots)` must be a power of two.
+slot_probe :: #force_inline proc "contextless" (
+	slots: []$S, name: string, empty: S, ctx: $C,
+	$key_of: proc "contextless" (ctx: C, slot_val: S) -> string,
+) -> (slot: u32, found: bool) #no_bounds_check {
+	mask := u32(len(slots) - 1)
+	at := tape.text_hash(transmute([]u8)name) & mask
+	for {
+		cur := slots[at]
+		if cur == empty { return at, false }
+		if key_of(ctx, cur) == name { return at, true }
+		at = (at + 1) & mask
+	}
+}
+
 @(private)
 plan_finish :: proc(b: ^Builder, p: ^Plan) -> tape.Error {
 	for s in b.spelled {
@@ -194,12 +222,12 @@ plan_finish :: proc(b: ^Builder, p: ^Plan) -> tape.Error {
 			if mm.flags & {.Omit_Empty, .Omit_Unset} != {} {
 				has_omit = true
 			}
-			at := tape.text_hash(transmute([]u8)name) & (m.slots_n - 1)
-			for table[at] != 0 {
-				if b.meta[b.records[block + int(table[at]) - 1].meta].name == name {
-					return tape.Bad_Option{mm.field}
-				}
-				at = (at + 1) & (m.slots_n - 1)
+			Probe_Ctx :: struct { b: ^Builder, block: int }
+			at, dup := slot_probe(table, name, u32(0), Probe_Ctx{b, block}, proc "contextless" (c: Probe_Ctx, v: u32) -> string {
+				return c.b.meta[c.b.records[c.block + int(v) - 1].meta].name
+			})
+			if dup {
+				return tape.Bad_Option{mm.field}
 			}
 			table[at] = u32(k + 1)
 		}

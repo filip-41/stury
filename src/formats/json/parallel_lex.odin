@@ -2,6 +2,7 @@ package json
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
+import "stury:lib/core/tape"
 
 // Parallel SIMD chunk lexer for JSON, JSONC, and JSON5: splits input into safe chunks and scans string/comment
 // states, bracket profiles, node estimates, and seam commas across 64-byte blocks.
@@ -45,22 +46,22 @@ Lex_Run :: struct {
 	// ends in.
 	lead_close:      bool,
 	tail:            Lex_Before,
+	fill_post:       bool,
 	// Deferred `lex_fill_opens` span for strict `.Json` fast scans, materialized lazily in `seam_plan` for the winning
 	// reading only.
 	fill_from:       int,
 	fill_to:         int,
 	fill_in:         u64,
 	fill_odd:        u64,
-	fill_post:       bool,
 }
 
-// A chunk and its readings from outside strings and comments and from inside a `"` string, and whether the chunk
-// after it starts past a line end.
+// A chunk and its cached readings for `.Out` (0) and `.Double` (1); rare states use stack `rare: Lex_Run`.
+// `line` is a hint validated lazily by `chunk_reading`.
 @(private)
-Lex_Chunk :: struct {
+Lex_Chunk :: struct #align(tape.CACHE_LINE) {
 	lo, hi: int,
-	runs:   [2]Lex_Run, // by `Lex`
 	line:   bool,
+	runs:   [2]Lex_Run, // by `Lex`
 }
 
 // The number of bytes past a cut in which `lex_cut` looks for a line end, to cut after it instead.
@@ -92,7 +93,7 @@ lex_cut :: proc "contextless" (src: []u8, start: int, chunks: []Lex_Chunk, $S: S
 				hi, c.line = hi + idx + 1, true
 			}
 		}
-		for !c.line && hi < len(src) && hi > lo && (src[hi - 1] == '\\' || src[hi - 1] == '/' || src[hi - 1] == '*' || src[hi] & 0xC0 == 0x80) {
+		for !c.line && hi < len(src) && hi > lo && (src[hi - 1] == '\\' || (S != .Json && (src[hi - 1] == '/' || src[hi - 1] == '*')) || src[hi] & 0xC0 == 0x80) {
 			hi += 1
 		}
 		c.lo, c.hi = lo, hi
@@ -108,7 +109,7 @@ lex_run :: proc "contextless" (src: []u8, lo, hi: int, from: Lex, $S: Spec, $COU
 	return
 }
 
-// Running bracket summary for one strict-JSON reading in `lex_pair`: net `depth` (`n - pops`), minimum `low` (`-pops`),
+// Running bracket summary for one strict-JSON reading in `lex_pair_impl` and `lex_on_impl`: net `depth` (`n - pops`), minimum `low` (`-pops`),
 // upper bound `peak`, and the latest offset `tail_base` (with string/escape carry `tail_in`/`tail_odd`) at or before the
 // last minimum, so `lex_fill_opens` reconstructs the surviving `opens` from `[tail_base:last_br_hi]` alone.
 @(private)
@@ -164,6 +165,33 @@ lex_fast_brackets :: #force_inline proc "contextless" (f: ^Lex_Fast, opens, clos
 
 // Populates `p.opens[:min(p.n, SEAM_OPENS)]` by scanning `[from:to]` from `(in_carry, odd)`.
 // `from` must lie at or before the last position in the stretch where depth reached its minimum `low`.
+@(private)
+lex_quotes :: #force_inline proc "contextless" ($T: kernel.Tier, b: kernel.Block, odd, in_carry: ^u64) -> u64 {
+	qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
+	q := qb[0] &~ kernel.escaped(qb[1], odd)
+	inside := kernel.prefix_xor(T, q) ~ in_carry^
+	in_carry^ = u64(i64(inside) >> 63)
+	return inside
+}
+
+@(private)
+lex_lead_close :: #force_inline proc "contextless" (src: []u8, lo, hi: int) -> bool #no_bounds_check {
+	first := kernel.skip_ws(raw_data(src)[lo:], raw_data(src)[hi:])
+	return first < raw_data(src)[hi:] && (first[0] == ']' || first[0] == '}')
+}
+
+@(private = "file")
+lex_pair_brackets :: #force_inline proc "contextless" (fast: ^[2]Lex_Fast, opens, closes, inside: u64, base, hi: int, prev_in, in_carry, prev_odd, odd: u64) {
+	if br := opens | closes; br != 0 {
+		if br &~ inside != 0 {
+			lex_fast_brackets(&fast[0], opens &~ inside, closes &~ inside, base, hi, prev_in, in_carry, prev_odd, odd)
+		}
+		if br & inside != 0 {
+			lex_fast_brackets(&fast[1], opens & inside, closes & inside, base, hi, ~prev_in, ~in_carry, prev_odd, odd)
+		}
+	}
+}
+
 @(private = "file")
 lex_fill_opens :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile) {
 	when ODIN_ARCH == .amd64 {
@@ -200,10 +228,7 @@ lex_fill_opens_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: [
 	n := 0
 	for base := from; base < to; base += 64 {
 		b := kernel.load_block(text, base)
-		qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-		q := qb[0] &~ kernel.escaped(qb[1], &od)
-		inside := kernel.prefix_xor(T, q) ~ in_c
-		in_c = u64(i64(inside) >> 63)
+		inside := lex_quotes(T, b, &od, &in_c)
 		out := ~inside
 		m := kernel.pack_n([2]kernel.Block{kernel.either(kernel.eq(b, '['), kernel.eq(b, '{')), kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}'))})
 		opens, closes := m[0] & out, m[1] & out
@@ -236,13 +261,30 @@ lex_fill_opens_run :: #force_inline proc "contextless" (src: []u8, from, to: int
 }
 
 @(private)
-lex_fast_flush :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, f: ^Lex_Fast, p: ^Lex_Profile, $MAX_OPENS: int) {
+lex_fast_flush :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, f: ^Lex_Fast, p: ^Lex_Profile) {
 	p.pops = -f.low
 	p.n = f.depth - f.low
 	p.peak = f.peak
 	p.nodes = f.nodes
-	if p.n > 0 && p.n <= MAX_OPENS && f.last_br_hi > f.tail_base {
+	// A close bracket before the seam comma can drop `pre.n` by up to 64 into `SEAM_OPENS`.
+	if p.n > 0 && p.n <= SEAM_OPENS + 64 && f.last_br_hi > f.tail_base {
 		lex_fill_opens(T, src, f.tail_base, f.last_br_hi, f.tail_in, f.tail_odd, p)
+	}
+}
+
+@(private)
+lex_fast_seam :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, f: ^Lex_Fast, run: ^Lex_Run, lo, base, hi: int, m: [4]u64, out: u64, $COUNT: bool) {
+	lex_fast_flush(T, src, f, &run.pre)
+	lex_block(run, src, lo, base, m, out, 0, 0, .Json, COUNT)
+	p := &run.post
+	f^ = {
+		depth      = p.n - p.pops,
+		low        = -p.pops,
+		peak       = p.peak,
+		nodes      = p.nodes,
+		tail_base  = run.seam,
+		tail_mark  = max(run.seam, hi - 16384),
+		last_br_hi = min(base + 64, hi),
 	}
 }
 
@@ -309,9 +351,7 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 	base := lo
 	when S == .Json {
 		when COUNT {
-			if first := kernel.skip_ws(raw_data(src)[lo:], raw_data(src)[hi:]); first < raw_data(src)[hi:] && (first[0] == ']' || first[0] == '}') {
-				runs[0].lead_close = true
-			}
+			runs[0].lead_close = lex_lead_close(src, lo, hi)
 		}
 		mark := max(lo, hi - 16384)
 		fast := [2]Lex_Fast{
@@ -323,10 +363,7 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 			for ; base < hi; base += 64 {
 				b := kernel.load_block(text, base)
 				prev_odd, prev_in := odd, in_carry
-				qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-				q := qb[0] &~ kernel.escaped(qb[1], &odd)
-				inside := kernel.prefix_xor(T, q) ~ in_carry
-				in_carry = u64(i64(inside) >> 63)
+				inside := lex_quotes(T, b, &odd, &in_carry)
 				m := lex_brackets(b, true)
 				oc := m[0] | m[2]
 				prev_oc := (oc << 1) | prev_oc_bit
@@ -341,19 +378,7 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 						out := ~inside if idx == 0 else inside
 						need := need0 if idx == 0 else need1
 						if need {
-							// A close bracket before the seam comma can drop `pre.n` by up to 64 into `SEAM_OPENS`.
-							lex_fast_flush(T, src, &fast[idx], &runs[idx].pre, SEAM_OPENS + 64)
-							lex_block(&runs[idx], src, lo, base, m, out, 0, 0, .Json, true)
-							p := &runs[idx].post
-							fast[idx] = {
-								depth      = p.n - p.pops,
-								low        = -p.pops,
-								peak       = p.peak,
-								nodes      = p.nodes,
-								tail_base  = runs[idx].seam,
-								tail_mark  = max(runs[idx].seam, hi - 16384),
-								last_br_hi = min(base + 64, hi),
-							}
+							lex_fast_seam(T, src, &fast[idx], &runs[idx], lo, base, hi, m, out, true)
 						} else {
 							fast[idx].nodes += int(intrinsics.count_ones((m[0] | m[2] | m[3]) & out))
 							if empty := prev_oc & m[1] & out; empty != 0 {
@@ -371,24 +396,14 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 					fast[0].nodes -= int(intrinsics.count_ones(empty &~ inside))
 					fast[1].nodes -= int(intrinsics.count_ones(empty & inside))
 				}
-				if br := m[0] | m[1]; br != 0 {
-					if br &~ inside != 0 {
-						lex_fast_brackets(&fast[0], m[0] &~ inside, m[1] &~ inside, base, hi, prev_in, in_carry, prev_odd, odd)
-					}
-					if br & inside != 0 {
-						lex_fast_brackets(&fast[1], m[0] & inside, m[1] & inside, base, hi, ~prev_in, ~in_carry, prev_odd, odd)
-					}
-				}
+				lex_pair_brackets(&fast, m[0], m[1], inside, base, hi, prev_in, in_carry, prev_odd, odd)
 			}
 		} else {
 			// Pre-seam loop: compute commas only until both readings locate their seam.
 			for ; base < hi && (runs[0].seam < 0 || runs[1].seam < 0); base += 64 {
 				b := kernel.load_block(text, base)
 				prev_odd, prev_in := odd, in_carry
-				qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-				q := qb[0] &~ kernel.escaped(qb[1], &odd)
-				inside := kernel.prefix_xor(T, q) ~ in_carry
-				in_carry = u64(i64(inside) >> 63)
+				inside := lex_quotes(T, b, &odd, &in_carry)
 				m := lex_brackets(b, false)
 				if (m[0] | m[1] | m[2]) == 0 {
 					continue
@@ -400,51 +415,22 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 						out := ~inside if idx == 0 else inside
 						need := need0 if idx == 0 else need1
 						if need {
-							// A close bracket before the seam comma can drop `pre.n` by up to 64 into `SEAM_OPENS`.
-							lex_fast_flush(T, src, &fast[idx], &runs[idx].pre, SEAM_OPENS + 64)
-							lex_block(&runs[idx], src, lo, base, m, out, 0, 0, .Json, false)
-							p := &runs[idx].post
-							fast[idx] = {
-								depth      = p.n - p.pops,
-								low        = -p.pops,
-								peak       = p.peak,
-								nodes      = p.nodes,
-								tail_base  = runs[idx].seam,
-								tail_mark  = max(runs[idx].seam, hi - 16384),
-								last_br_hi = min(base + 64, hi),
-							}
+							lex_fast_seam(T, src, &fast[idx], &runs[idx], lo, base, hi, m, out, false)
 						} else {
 							lex_fast_brackets(&fast[idx], m[0] & out, m[1] & out, base, hi, prev_in if idx == 0 else ~prev_in, in_carry if idx == 0 else ~in_carry, prev_odd, odd)
 						}
 					}
 					continue
 				}
-				if br := m[0] | m[1]; br != 0 {
-					if br &~ inside != 0 {
-						lex_fast_brackets(&fast[0], m[0] &~ inside, m[1] &~ inside, base, hi, prev_in, in_carry, prev_odd, odd)
-					}
-					if br & inside != 0 {
-						lex_fast_brackets(&fast[1], m[0] & inside, m[1] & inside, base, hi, ~prev_in, ~in_carry, prev_odd, odd)
-					}
-				}
+				lex_pair_brackets(&fast, m[0], m[1], inside, base, hi, prev_in, in_carry, prev_odd, odd)
 			}
 			// Post-seam bracket-only loop: commas are unused when `!COUNT`.
 			for ; base < hi; base += 64 {
 				b := kernel.load_block(text, base)
 				prev_odd, prev_in := odd, in_carry
-				qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-				q := qb[0] &~ kernel.escaped(qb[1], &odd)
-				inside := kernel.prefix_xor(T, q) ~ in_carry
-				in_carry = u64(i64(inside) >> 63)
+				inside := lex_quotes(T, b, &odd, &in_carry)
 				m := kernel.pack_n([2]kernel.Block{kernel.either(kernel.eq(b, '['), kernel.eq(b, '{')), kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}'))})
-				if br := m[0] | m[1]; br != 0 {
-					if br &~ inside != 0 {
-						lex_fast_brackets(&fast[0], m[0] &~ inside, m[1] &~ inside, base, hi, prev_in, in_carry, prev_odd, odd)
-					}
-					if br & inside != 0 {
-						lex_fast_brackets(&fast[1], m[0] & inside, m[1] & inside, base, hi, ~prev_in, ~in_carry, prev_odd, odd)
-					}
-				}
+				lex_pair_brackets(&fast, m[0], m[1], inside, base, hi, prev_in, in_carry, prev_odd, odd)
 			}
 		}
 		runs[0].end = .Double if in_carry != 0 else .Out
@@ -462,10 +448,7 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 			if lex_marks(b, S) != 0 {
 				break
 			}
-			qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-			q := qb[0] &~ kernel.escaped(qb[1], &odd)
-			inside := kernel.prefix_xor(T, q) ~ in_carry
-			in_carry = u64(i64(inside) >> 63)
+			inside := lex_quotes(T, b, &odd, &in_carry)
 			m := lex_brackets(b, COUNT)
 			lex_block(&runs[0], src, lo, base, m, ~inside, 0, 0, S, COUNT)
 			lex_block(&runs[1], src, lo, base, m, inside, 0, 0, S, COUNT)
@@ -473,9 +456,10 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 		runs[0].end = .Double if in_carry != 0 else .Out
 		runs[1].end = .Out if in_carry != 0 else .Double
 	}
+	// For `S == .Json && COUNT`, `base >= hi` so `lex_on` only computes `r.tail`.
 	for &r in runs {
 		r.at = base
-		lex_on_tier(T, &r, src, lo, hi, base, odd, S, COUNT)
+		lex_on(&r, src, lo, hi, base, odd, S, COUNT)
 	}
 	return
 }

@@ -3,6 +3,7 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
@@ -22,7 +23,7 @@ SERVE_CHECK_FIELDS := [?]Serve_Field_Bit{
 }
 
 @(private, optimization_mode = "favor_size")
-handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
+handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, alloc)
 	if !iok { return }
 	defer serve_obj_close(&it)
@@ -214,6 +215,14 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 
+	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
+		serve_write_error(w, id_raw, "TIMEOUT", "validation deadline exceeded", alloc = alloc)
+		return
+	}
+	if sync.atomic_load(&srv.cancel) != 0 || (req_cancel != nil && sync.atomic_load(req_cancel) != 0) {
+		serve_write_error(w, id_raw, "RUNTIME_ERROR", "request cancelled", alloc = alloc)
+		return
+	}
 	sb := serve_ok_begin(id_raw, 224, alloc)
 	fmt.sbprintf(&sb, `"valid":%s,"errors":[`, "true" if res.valid else "false")
 
@@ -226,27 +235,30 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 		from_e, from_e_ok := engine.entry_of_spec(from_spec)
 		emit_place := from_e_ok && !from_e.binary && len(raw_data) > 0
+		lidx := tape.Line_Index{allocator = balloc}
+		defer tape.destroy_line_index(&lidx)
 		for ce, idx in entries {
+			if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
+				strings.builder_destroy(&sb)
+				serve_write_error(w, id_raw, "TIMEOUT", "validation deadline exceeded", alloc = alloc)
+				return
+			}
+			if sync.atomic_load(&srv.cancel) != 0 || (req_cancel != nil && sync.atomic_load(req_cancel) != 0) {
+				strings.builder_destroy(&sb)
+				serve_write_error(w, id_raw, "RUNTIME_ERROR", "request cancelled", alloc = alloc)
+				return
+			}
 			if idx > 0 { strings.write_byte(&sb, ',') }
-			mk := model.map_rules_kind(ce.kind)
-			ptr, ptr_owned, ptr_ok := schema_problem_pointer(ce, mk, alloc)
-			if !ptr_ok {
+			d := format_schema_error_detail(ce, nil, alloc)
+			if !d.ok {
 				strings.builder_destroy(&sb)
 				serve_write_error(w, id_raw, "INTERNAL_ERROR", "out of memory formatting validation errors", alloc = alloc)
 				return
 			}
-			defer if ptr_owned { delete(ptr, alloc) }
-			msg, mok := schema_error_msg_for(ce, mk, ptr, nil, alloc)
-			if !mok {
-				strings.builder_destroy(&sb)
-				serve_write_error(w, id_raw, "INTERNAL_ERROR", "out of memory formatting validation errors", alloc = alloc)
-				return
-			}
-			defer delete(msg, alloc)
 			strings.write_string(&sb, `{"pointer":`)
-			write_json_escaped_string(&sb, ptr)
+			write_json_escaped_string(&sb, d.ptr)
 			strings.write_string(&sb, `,"code":`)
-			write_json_escaped_string(&sb, model.error_code(mk))
+			write_json_escaped_string(&sb, model.error_code(d.mk))
 			if ce.keyword != "" {
 				strings.write_string(&sb, `,"keyword":`)
 				write_json_escaped_string(&sb, ce.keyword)
@@ -256,9 +268,10 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 				write_json_escaped_string(&sb, ce.keyword_location)
 			}
 			strings.write_string(&sb, `,"message":`)
-			write_json_escaped_string(&sb, msg)
+			write_json_escaped_string(&sb, d.msg)
+			schema_error_detail_destroy(&d, alloc)
 			if emit_place && ce.at != tape.NO_BYTE {
-				pl := tape.offset_place(raw_data, nil, min(ce.at, u64(len(raw_data))))
+				pl := tape.offset_place(raw_data, &lidx, min(ce.at, u64(len(raw_data))))
 				if pl.line > 0 {
 					fmt.sbprintf(&sb, `,"line":%d,"col":%d`, pl.line, pl.col)
 				}

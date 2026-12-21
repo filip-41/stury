@@ -6,7 +6,6 @@ package model
 import "base:runtime"
 import "core:encoding/uuid"
 import "core:time"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
@@ -14,8 +13,8 @@ import "stury:lib/schema/rules"
 
 // Cold tail of `dump_direct_loop`: unwraps `.Maybe`/`.Ptr`/`.Union`/`.Custom`, opens containers, or emits rare scalars.
 // Takes `cur` by value and returns the updated `Dump_Frame` so `dump_direct_loop` never takes `&cur`.
-@(private, require_results)
-dump_direct_cold_value :: #force_inline proc(
+@(private, cold, require_results)
+dump_direct_cold_value :: #force_no_inline proc(
 	plan: ^Type_Plan,
 	opts: Dump_Opts,
 	sink: ^Sink,
@@ -30,7 +29,7 @@ dump_direct_cold_value :: #force_inline proc(
 	top, cap_frames: ^int,
 	scr: ^^Dump_Scratch,
 	buf0, p0, limit0: [^]u8,
-	exclude_opt, has_redact_paths: bool,
+	exclude_opt, has_redact_paths, has_keys: bool,
 	$SLOP: int,
 	$USE_ENCODED_SLAB: bool,
 	$HAS_FEATURES: bool,
@@ -94,7 +93,15 @@ dump_direct_cold_value :: #force_inline proc(
 		si := &structs[nodes[vf_node].struct_idx]
 		cnt, empty := u64(0), false
 		when NEEDS_COUNT {
-			cnt = dump_count_struct_fields(plan, si, va, opts, exclude_opt, pending_tag != nil, scr, allocator) when HAS_FEATURES else u64(len(si.dump_fields) - 1) + (1 if pending_tag != nil else 0)
+			when HAS_FEATURES {
+				cerr: runtime.Allocator_Error
+				cnt, cerr = dump_count_struct_fields(plan, si, va, opts, exclude_opt, pending_tag != nil, scr, allocator)
+				if cerr != nil {
+					return fail(cur, w, buf, p, limit, err_out, cerr, scr^, int(pending_rels))
+				}
+			} else {
+				cnt = u64(len(si.dump_fields) - 1) + (1 if pending_tag != nil else 0)
+			}
 			empty = cnt == 0
 		}
 		if empty {
@@ -105,7 +112,7 @@ dump_direct_cold_value :: #force_inline proc(
 		if cur.mode != .Root && !dump_push_frame(frames, top, cap_frames, cur, allocator) {
 			return fail(cur, w, buf, p, limit, err_out, runtime.Allocator_Error.Out_Of_Memory, scr^, int(pending_rels))
 		}
-		p, cur = dump_struct_frame(si, va, p, pending_rels, cnt, exclude_opt, opts.redact, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
+		p, cur = dump_struct_frame(si, va, p, pending_rels, cnt, exclude_opt, opts.redact, has_keys, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
 		if pending_tag != nil {
 			if uintptr(p) > uintptr(limit) {
 				buf, p, limit = grow(w, buf, p, SLOP, SLOP)
@@ -184,9 +191,11 @@ dump_direct_cold_value :: #force_inline proc(
 			p, _ = open_container(p, true, 0, true)
 			release(scr^, pending_rels)
 		} else {
-			entries, mbad, merr := dump_open_map_entries(scr, plan, tn, rawptr(va), opts, allocator)
-			if mbad || merr != nil {
-				return fail(cur, w, buf, p, limit, err_out, Model_Error{kind = .Not_A_Member} if mbad else merr, scr^, int(pending_rels))
+			entries, mok := dump_open_map_entries(scr, plan, tn, rawptr(va), opts, allocator, pending_rels, err_out)
+			if !mok {
+				release(scr^, pending_rels)
+				sync_cursor(w, buf, p)
+				return cur, buf, p, limit, false, true
 			}
 			if len(entries) == 0 {
 				p, _ = open_container(p, true, 0, true)
@@ -243,39 +252,15 @@ dump_format_carrier :: #force_no_inline proc(
 		return format_uuid((^uuid.Identifier)(ptr)^, (^[36]u8)(stack_buf)), {}, false, nil
 	case .Bytes, .Base64, .Hex:
 		b := (^[]u8)(ptr)^
-		if len(b) == 0 {
-			return "", {}, false, nil
+		if s, ok := format_carrier_bytes_stack(kind, b, stack_buf); ok {
+			return s, {}, false, nil
 		}
-		if kind == .Hex {
-			if len(b) <= 256 {
-				for x, i in b {
-					stack_buf[2 * i] = spell.HEX_LOWER[x >> 4]
-					stack_buf[2 * i + 1] = spell.HEX_LOWER[x & 0xF]
-				}
-				return string(stack_buf[:2 * len(b)]), {}, false, nil
-			}
-		} else if room, ok := spell.base64_room(len(b)); ok && room <= len(stack_buf) {
-			return string(spell.base64_encode(stack_buf[:room], b)), {}, false, nil
-		}
-		s, serr := dump_scratch_ensure(scr, plan, opts, allocator)
+		sc, serr := dump_scratch_ensure(scr, plan, opts, allocator)
 		if serr != nil {
 			return "", {}, false, serr
 		}
-		vals := dump_scratch_vals(s)
-		t := runtime.arena_temp_begin(vals)
-		va_alloc := runtime.arena_allocator(vals)
-		enc: string
-		eerr: runtime.Allocator_Error
-		if kind == .Hex {
-			enc, eerr = encode_hex((^Hex)(ptr)^, va_alloc)
-		} else {
-			enc, eerr = encode_base64(b, va_alloc)
-		}
-		if eerr != nil {
-			runtime.arena_temp_end(t)
-			return "", {}, false, eerr
-		}
-		return enc, t, true, nil
+		s, t, has_t, ferr := format_carrier_bytes(kind, b, stack_buf, &sc.vals)
+		return s, t, has_t, ferr if ferr != nil else nil
 	}
 	return "", {}, false, nil
 }
@@ -389,61 +374,67 @@ dump_put_cold_scalar :: #force_no_inline proc(
 		buf, p, limit, ok = put_raw_number(w, buf, p, limit, text, slop)
 		return buf, p, limit, nil if ok else dump_no_spelling()
 	case .Bit_Set:
-		if depth >= tape.DEFAULT_DEPTH {
+		when ODIN_ENDIAN != .Little {
+			#panic("bit_set byte indexing requires little-endian")
+		}
+		if depth >= DUMP_DEPTH_LIMIT {
 			return buf, p, limit, tape.Error(tape.Exceeded{kind = .Depth})
 		}
 		bytes := ([^]u8)(ptr)[:tn.size]
-		Bit_Item :: struct {
-			val:  i64,
-			slot: i32,
-		}
-		items: [128]Bit_Item = ---
-		n := 0
 		ei := &plan.enums[tn.enum_idx] if tn.enum_idx >= 0 else nil
-		for bit in 0 ..< min(tn.count, len(items)) {
+		bit_match :: #force_inline proc "contextless" (bytes: []u8, bit: int, bit_lower: i64, ei: ^Enum_Info) -> (val: i64, slot: int, ok: bool) #no_bounds_check {
 			if (bytes[bit / 8] >> uint(bit % 8)) & 1 == 0 {
-				continue
+				return 0, -1, false
 			}
-			val := tn.bit_lower + i64(bit)
-			slot := i32(-1)
-			if ei != nil {
-				for ev, i in ei.values {
-					if ev == val {
-						slot = i32(i)
-						break
-					}
-				}
-				if slot < 0 {
-					continue
+			val = bit_lower + i64(bit)
+			if ei == nil {
+				return val, -1, true
+			}
+			for ev, i in ei.values {
+				if ev == val {
+					return val, i, true
 				}
 			}
-			items[n] = {val, slot}
-			n += 1
+			return 0, -1, false
 		}
+		n := u64(0)
 		when NEEDS_COUNT {
+			for bit in 0 ..< tn.count {
+				if _, _, ok := bit_match(bytes, bit, tn.bit_lower, ei); ok {
+					n += 1
+				}
+			}
 			if n == 0 {
 				p, _ = open_container(p, false, 0, true)
 				return buf, p, limit, nil
 			}
 		}
-		p, _ = open_container(p, false, u64(n), false)
+		p, _ = open_container(p, false, n, false)
 		aux := u32(0)
-		for it in items[:n] {
+		for bit in 0 ..< tn.count {
+			val, slot, ok := bit_match(bytes, bit, tn.bit_lower, ei)
+			if !ok {
+				continue
+			}
 			if uintptr(p) > uintptr(limit) {
 				buf, p, limit = grow(w, buf, p, slop, slop)
 				if has_err(w) {
 					return buf, p, limit, nil
 				}
 			}
-			buf, p, limit, _ = put_sep(w, buf, p, limit, &aux, depth + 1)
+			grew: bool
+			buf, p, limit, grew = put_sep(w, buf, p, limit, &aux, depth + 1)
+			if grew && has_err(w) {
+				return buf, p, limit, nil
+			}
 			if ei != nil && ei.by_name {
 				err: Error
-				buf, p, limit, err = emit_str(w, buf, p, limit, ei.names[it.slot], slop)
+				buf, p, limit, err = emit_str(w, buf, p, limit, ei.names[slot], slop)
 				if err != nil {
 					return buf, p, limit, err
 				}
 			} else {
-				p = put_i64(p, it.val)
+				p = put_i64(p, val)
 			}
 		}
 		buf, p, limit = close_container(w, buf, p, limit, false, aux, depth)
@@ -493,7 +484,7 @@ dump_rules_value :: #force_no_inline proc(
 	if serr != nil {
 		return buf0, p0, limit0, serr
 	}
-	vals := dump_scratch_vals(s)
+	vals := &s.vals
 	temp := runtime.arena_temp_begin(vals)
 	defer runtime.arena_temp_end(temp)
 	va_alloc := runtime.arena_allocator(vals)
@@ -506,9 +497,10 @@ dump_rules_value :: #force_no_inline proc(
 	Tok_Adapter :: struct {
 		w:           ^W,
 		buf, p, lim: [^]u8,
-		base_depth:  int,
-		slop:        int,
-		levels:      [dynamic]Val_Level,
+		base_depth:     int,
+		slop:           int,
+		levels:         [dynamic]Val_Level,
+		depth_exceeded: bool,
 	}
 	take_tok :: proc(ad: ^Tok_Adapter, kind: write.Token_Kind, text: string, count: u64) -> write.Error {
 		if has_err(ad.w) {
@@ -539,11 +531,19 @@ dump_rules_value :: #force_no_inline proc(
 			if len(ad.levels) > 0 {
 				lvl := &ad.levels[len(ad.levels) - 1]
 				if !lvl.is_obj {
-					ad.buf, ad.p, ad.lim, _ = put_sep(ad.w, ad.buf, ad.p, ad.lim, &lvl.aux, ad.base_depth + len(ad.levels))
+					grew: bool
+					ad.buf, ad.p, ad.lim, grew = put_sep(ad.w, ad.buf, ad.p, ad.lim, &lvl.aux, ad.base_depth + len(ad.levels))
+					if grew && has_err(ad.w) {
+						return nil
+					}
 				}
 			}
 			switch kind {
 			case .Object, .Array:
+				if ad.base_depth + len(ad.levels) >= DUMP_DEPTH_LIMIT {
+					ad.depth_exceeded = true
+					return write.Refused{0, .No_Spelling}
+				}
 				is_obj := kind == .Object
 				empty := count == 0 when NEEDS_COUNT else false
 				init_aux: u32
@@ -582,6 +582,9 @@ dump_rules_value :: #force_no_inline proc(
 	ad.levels.allocator = va_alloc
 
 	if eerr := emit_rules_value_tokens_counted(&ad, take_tok, root_val, va_alloc, NEEDS_COUNT); eerr != nil {
+		if ad.depth_exceeded {
+			return ad.buf, ad.p, ad.lim, tape.Error(tape.Exceeded{kind = .Depth})
+		}
 		if me, is_me := eerr.(Model_Error); is_me && me.kind == .Non_Finite {
 			return ad.buf, ad.p, ad.lim, dump_fail(frames, cur, false, {}, sink, allocator, .Non_Finite)
 		}

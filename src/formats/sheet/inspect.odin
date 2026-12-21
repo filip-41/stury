@@ -64,8 +64,14 @@ Workbook_Info :: struct {
 	defined_names:     []Defined_Name_Info,
 }
 
-@(private = "file")
-MAX_HEADER_PREVIEW :: 128
+@(private = "file", optimization_mode = "favor_size")
+table_info_destroy :: proc(tbl: Table_Info, a: runtime.Allocator) {
+	delete(tbl.name, a)
+	delete(tbl.display_name, a)
+	delete(tbl.ref, a)
+	for c in tbl.columns { delete(c, a) }
+	delete(tbl.columns, a)
+}
 
 @(private = "file", optimization_mode = "favor_size")
 sheet_info_destroy :: proc(s: Sheet_Info, a: runtime.Allocator) {
@@ -75,15 +81,7 @@ sheet_info_destroy :: proc(s: Sheet_Info, a: runtime.Allocator) {
 	}
 	delete(s.headers, a)
 	delete(s.auto_filter_ref, a)
-	for tbl in s.tables {
-		delete(tbl.name, a)
-		delete(tbl.display_name, a)
-		delete(tbl.ref, a)
-		for c in tbl.columns {
-			delete(c, a)
-		}
-		delete(tbl.columns, a)
-	}
+	for tbl in s.tables { table_info_destroy(tbl, a) }
 	delete(s.tables, a)
 }
 
@@ -175,27 +173,13 @@ finalize_inspect_headers :: proc(
 	allocator: runtime.Allocator,
 	skip_hidden_cols: []u32 = nil,
 ) -> tape.Error {
-	n_hdr := min(row_max_col, MAX_HEADER_PREVIEW)
+	n_hdr := row_max_col
 	if n_hdr <= 0 {
 		return nil
 	}
-	is_hidden_col :: proc "contextless" (cols: []u32, ci: int) -> bool {
-		if len(cols) == 0 { return false }
-		target := u32(ci)
-		lo, hi := 0, len(cols)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			if cols[mid] < target {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		return lo < len(cols) && cols[lo] == target
-	}
 	vis_n := 0
 	for ci in 0 ..< n_hdr {
-		if !is_hidden_col(skip_hidden_cols, ci) {
+		if !u32_contains_sorted(skip_hidden_cols, u32(ci)) {
 			vis_n += 1
 		}
 	}
@@ -208,7 +192,7 @@ finalize_inspect_headers :: proc(
 	col_buf: [8]u8
 	out_i := 0
 	for ci in 0 ..< n_hdr {
-		if is_hidden_col(skip_hidden_cols, ci) {
+		if u32_contains_sorted(skip_hidden_cols, u32(ci)) {
 			continue
 		}
 		if ci < len(hdr_set) && hdr_set[ci] {
@@ -306,13 +290,7 @@ xlsx_inspect :: proc(
 		if has_srels, _ := xlsx_load_sheet_rels(&ctx.z, ref.target, &ctx.entry_buf, &srels, opts.budget, &ctx.inflated_total, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return; has_srels {
 			tbl_list := make([dynamic]Table_Info, allocator)
 			defer {
-				for tb in tbl_list {
-					delete(tb.name, allocator)
-					delete(tb.display_name, allocator)
-					delete(tb.ref, allocator)
-					for c in tb.columns { delete(c, allocator) }
-					delete(tb.columns, allocator)
-				}
+				for tb in tbl_list { table_info_destroy(tb, allocator) }
 				delete(tbl_list)
 			}
 			for sr in srels {
@@ -332,13 +310,7 @@ xlsx_inspect :: proc(
 						columns          = cols,
 					}
 					ti_kept := false
-					defer if !ti_kept {
-						delete(ti.name, allocator)
-						delete(ti.display_name, allocator)
-						delete(ti.ref, allocator)
-						for c in ti.columns { delete(c, allocator) }
-						delete(ti.columns, allocator)
-					}
+					defer if !ti_kept { table_info_destroy(ti, allocator) }
 					ti.name = sheet_clone_budgeted(td.name, &meta_mem, mem_limit, allocator) or_return
 					ti.display_name = sheet_clone_budgeted(td.display_name, &meta_mem, mem_limit, allocator) or_return
 					ti.ref = sheet_clone_budgeted(td.ref, &meta_mem, mem_limit, allocator) or_return
@@ -618,14 +590,11 @@ xlsx_inspect_worksheet :: proc(
 						si.error_cell_count += 1
 					}
 					if has_val || saw_f {
-						if cell_col >= MAX_SHEET_COLS {
-							return tape.Exceeded{at = 0, kind = .Memory}
-						}
 						if cell_col + 1 > row_max_col {
 							row_max_col = cell_col + 1
 						}
 						want_this_row := !captured_headers && ((want_hdr_row == 0 && (!cur_hidden || !skip_hidden_rows)) || (want_hdr_row > 0 && cur_row_num == want_hdr_row))
-						if want_this_row && has_val && cell_col < MAX_HEADER_PREVIEW {
+						if want_this_row && has_val {
 							clear(&cell_wb.strings)
 							cell := xlsx_finish_cell(&cell_wb, ss, styles, cell_type, cell_style, v_text, is_text, saw_v, saw_is, budget) or_return
 							if cell.kind != .Empty {
@@ -787,8 +756,8 @@ finish_ods_inspect_cell :: proc(
 	if end_col > row.max_col {
 		row.max_col = end_col
 	}
-	if !row.captured_headers && has_val && start_col < u64(MAX_HEADER_PREVIEW) {
-		fill_end := int(min(row.col_cursor, u64(MAX_HEADER_PREVIEW)))
+	if !row.captured_headers && has_val {
+		fill_end := int(row.col_cursor)
 		if fill_end > len(row.hdr_vals^) {
 			resize(row.hdr_vals, fill_end) or_return
 			resize(row.hdr_set, fill_end) or_return
@@ -840,6 +809,7 @@ ods_inspect_content_xml :: proc(
 	defer delete(val_attr_buf)
 
 	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
+	exp_limit := budget.expansion if budget.expansion > 0 else tape.default_expansion(u64(len(xml_bytes)))
 	meta_mem := u64(0)
 	text_expanded := u64(0)
 
@@ -1087,8 +1057,8 @@ ods_inspect_content_xml :: proc(
 						} else {
 							si2.hidden_col_count += int(add)
 						}
-						if skip_hidden_cols && ods_col_cursor < u64(MAX_HEADER_PREVIEW) {
-							end_c := min(ods_col_cursor + add, u64(MAX_HEADER_PREVIEW))
+						if skip_hidden_cols && ods_col_cursor < u64(MAX_SHEET_COLS) {
+							end_c := min(ods_col_cursor + add, u64(MAX_SHEET_COLS))
 							for ci := ods_col_cursor; ci < end_c; ci += 1 {
 								append(&ods_hidden_cols, u32(ci)) or_return
 							}
@@ -1180,7 +1150,7 @@ ods_inspect_content_xml :: proc(
 			}
 
 			if !in_annot && !cell_is_covered && !has_val_attr {
-				ods_cell_text_start(&cell_text, &xr, tok, loc, cell_depth, &scratch, &text_expanded, mem_limit, budget) or_return
+				ods_cell_text_start(&cell_text, &xr, tok, loc, cell_depth, &scratch, &text_expanded, mem_limit, exp_limit) or_return
 			}
 
 		case .End_Elem:

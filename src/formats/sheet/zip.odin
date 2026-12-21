@@ -56,7 +56,6 @@ Zip_Archive :: struct {
 	src:       []u8,
 	entries:   []Zip_Entry,
 	comment:   string,
-	is_zip64:  bool,
 	allocator: runtime.Allocator,
 }
 
@@ -90,6 +89,21 @@ wr_u64le :: #force_inline proc "contextless" (b: []u8, off: int, v: u64) #no_bou
 	intrinsics.unaligned_store((^u64le)(raw_data(b)[off:]), u64le(v))
 }
 
+@(private = "file")
+zip_next_extra :: #force_inline proc "contextless" (extra: []u8, pos: ^int) -> (id: u16, data_off: int, sz: int, ok: bool) {
+	if pos^ + 4 > len(extra) {
+		return 0, 0, 0, false
+	}
+	id = rd_u16le(extra, pos^)
+	sz = int(rd_u16le(extra, pos^ + 2))
+	data_off = pos^ + 4
+	if sz > len(extra) - data_off {
+		return 0, 0, 0, false
+	}
+	pos^ = data_off + sz
+	return id, data_off, sz, true
+}
+
 // Parses a ZIP64 extended information extra field (`0x0001`) from a Central Directory header.
 @(private = "file")
 zip_parse_cd_zip64_extra :: proc "contextless" (
@@ -100,36 +114,15 @@ zip_parse_cd_zip64_extra :: proc "contextless" (
 ) -> bool {
 	need_bytes := (8 if need_uncomp else 0) + (8 if need_comp else 0) + (8 if need_off else 0) + (4 if need_disk else 0)
 	pos := 0
-	for pos + 4 <= len(extra) {
-		id := rd_u16le(extra, pos)
-		sz := int(rd_u16le(extra, pos + 2))
-		pos += 4
-		if sz > len(extra) - pos {
-			return false
-		}
-		if id == ZIP_EXTRA_ZIP64 {
-			if sz < need_bytes {
-				return false
-			}
-			cur := pos
-			if need_uncomp {
-				uncomp^ = rd_u64le(extra, cur)
-				cur += 8
-			}
-			if need_comp {
-				comp^ = rd_u64le(extra, cur)
-				cur += 8
-			}
-			if need_off {
-				local_off^ = rd_u64le(extra, cur)
-				cur += 8
-			}
-			if need_disk {
-				disk_start^ = rd_u32le(extra, cur)
-			}
-			return true
-		}
-		pos += sz
+	for id, cur, sz in zip_next_extra(extra, &pos) {
+		if id != ZIP_EXTRA_ZIP64 { continue }
+		if sz < need_bytes { return false }
+		c := cur
+		if need_uncomp { uncomp^ = rd_u64le(extra, c); c += 8 }
+		if need_comp   { comp^ = rd_u64le(extra, c); c += 8 }
+		if need_off    { local_off^ = rd_u64le(extra, c); c += 8 }
+		if need_disk   { disk_start^ = rd_u32le(extra, c) }
+		return true
 	}
 	return false
 }
@@ -142,34 +135,26 @@ zip_parse_lfh_zip64_extra :: proc "contextless" (
 	uncomp, comp: ^u64,
 ) -> bool {
 	pos := 0
-	for pos + 4 <= len(extra) {
-		id := rd_u16le(extra, pos)
-		sz := int(rd_u16le(extra, pos + 2))
-		pos += 4
-		if sz > len(extra) - pos {
-			return false
+	for id, data_off, sz in zip_next_extra(extra, &pos) {
+		if id != ZIP_EXTRA_ZIP64 { continue }
+		// Per APPNOTE 4.5.3, LFH ZIP64 extra holds both uncomp and comp (16 B) when present.
+		// Some producers emit only the single sentinel field (8 B); accept both.
+		if sz >= 16 {
+			u := rd_u64le(extra, data_off)
+			c := rd_u64le(extra, data_off + 8)
+			if need_uncomp { uncomp^ = u } else if u != uncomp^ { return false }
+			if need_comp { comp^ = c } else if c != comp^ { return false }
+			return true
 		}
-		if id == ZIP_EXTRA_ZIP64 {
-			// Per APPNOTE 4.5.3, LFH ZIP64 extra holds both uncomp and comp (16 B) when present.
-			// Some producers emit only the single sentinel field (8 B); accept both.
-			if sz >= 16 {
-				u := rd_u64le(extra, pos)
-				c := rd_u64le(extra, pos + 8)
-				if need_uncomp { uncomp^ = u } else if u != uncomp^ { return false }
-				if need_comp { comp^ = c } else if c != comp^ { return false }
-				return true
-			}
-			if need_uncomp && !need_comp && sz >= 8 {
-				uncomp^ = rd_u64le(extra, pos)
-				return true
-			}
-			if !need_uncomp && need_comp && sz >= 8 {
-				comp^ = rd_u64le(extra, pos)
-				return true
-			}
-			return false
+		if need_uncomp && !need_comp && sz >= 8 {
+			uncomp^ = rd_u64le(extra, data_off)
+			return true
 		}
-		pos += sz
+		if !need_uncomp && need_comp && sz >= 8 {
+			comp^ = rd_u64le(extra, data_off)
+			return true
+		}
+		return false
 	}
 	return false
 }
@@ -178,16 +163,10 @@ zip_parse_lfh_zip64_extra :: proc "contextless" (
 @(private = "file", require_results)
 zip_append_non_zip64_extra :: proc(dst: ^[dynamic]u8, extra: []u8) -> runtime.Allocator_Error {
 	pos := 0
-	for pos + 4 <= len(extra) {
-		id := rd_u16le(extra, pos)
-		sz := int(rd_u16le(extra, pos + 2))
-		if sz > len(extra) - pos - 4 {
-			break
-		}
+	for id, data_off, sz in zip_next_extra(extra, &pos) {
 		if id != ZIP_EXTRA_ZIP64 {
-			append(dst, ..extra[pos:pos + 4 + sz]) or_return
+			append(dst, ..extra[data_off - 4:data_off + sz]) or_return
 		}
-		pos += 4 + sz
 	}
 	return nil
 }
@@ -227,8 +206,6 @@ zip_open :: proc(
 	entries_total := u64(0)
 	cd_size := u64(0)
 	cd_offset := u64(0)
-	cd_limit := u64(0)
-	is_zip64 := false
 
 	for p := len(src) - 22; p >= min_pos; p -= 1 {
 		if rd_u32le(src, p) != ZIP_SIG_EOCD {
@@ -287,8 +264,6 @@ zip_open :: proc(
 					entries_total = entries_tot64
 					cd_size = cd_size64
 					cd_offset = cd_off64
-					cd_limit = eocd64_off
-					is_zip64 = true
 					break
 				}
 			}
@@ -304,14 +279,6 @@ zip_open :: proc(
 				entries_total = u64(cand_entries)
 				cd_size = u64(cand_cd_size)
 				cd_offset = u64(cand_cd_off)
-				cd_limit = u64(p)
-				// Detect non-sentinel ZIP64 archives (producers that emit EOCD64 unconditionally).
-				if p >= 20 && rd_u32le(src, p - 20) == ZIP_SIG_LOC64 {
-					eocd64_off := rd_u64le(src, p - 20 + 8)
-					if eocd64_off <= u64(p - 20) && u64(p - 20) - eocd64_off >= 56 && rd_u32le(src, int(eocd64_off)) == ZIP_SIG_EOCD64 {
-						is_zip64 = true
-					}
-				}
 				break
 			}
 		}
@@ -319,7 +286,6 @@ zip_open :: proc(
 	if eocd_pos < 0 {
 		return {}, fault_at(0, .Bad_Zip)
 	}
-	_ = cd_limit
 
 	if entries_total > cd_size / 46 || entries_total > u64(max(int)) {
 		return {}, fault_at(cd_offset, .Bad_Zip)
@@ -399,7 +365,6 @@ zip_open :: proc(
 			if !zip_parse_cd_zip64_extra(cd_extra, need_uncomp, need_comp, need_off, need_disk, &uncomp_size, &comp_size, &local_off, &disk_start) {
 				return {}, fault_at(cd_pos, .Bad_Zip)
 			}
-			is_zip64 = true
 		}
 		if disk_start != 0 {
 			return {}, fault_at(cd_pos, .Bad_Zip)
@@ -505,7 +470,7 @@ zip_open :: proc(
 	}
 
 	archive_comment := string(src[eocd_pos + 22:])
-	return {src = src, entries = entries, comment = archive_comment, is_zip64 = is_zip64, allocator = allocator}, nil
+	return {src = src, entries = entries, comment = archive_comment, allocator = allocator}, nil
 }
 
 @(private)
@@ -635,7 +600,6 @@ Zip_Writer :: struct {
 	records:     [dynamic]Zip_Write_Rec,
 	comp_buf:    [dynamic]u8,
 	extra_buf:   [dynamic]u8,
-	force_zip64: bool,
 	allocator:   runtime.Allocator,
 }
 
@@ -690,7 +654,7 @@ zip_writer_emit_local :: proc(
 	if len(lfh_extra_src) > 0 {
 		zip_append_non_zip64_extra(&zw.extra_buf, lfh_extra_src) or_return
 	}
-	lfh_z64 := comp_size >= 0xFFFFFFFF || uncomp_size >= 0xFFFFFFFF || zw.force_zip64
+	lfh_z64 := comp_size >= 0xFFFFFFFF || uncomp_size >= 0xFFFFFFFF
 	if lfh_z64 {
 		z64_blk: [20]u8
 		wr_u16le(z64_blk[:], 0, ZIP_EXTRA_ZIP64)
@@ -836,9 +800,9 @@ zip_writer_finish :: proc(zw: ^Zip_Writer, comment := "") -> ops_write.Error {
 		if len(rec.cd_extra) > 0 {
 			zip_append_non_zip64_extra(&zw.extra_buf, rec.cd_extra) or_return
 		}
-		need_uncomp := rec.uncomp_size >= 0xFFFFFFFF || zw.force_zip64
-		need_comp := rec.comp_size >= 0xFFFFFFFF || zw.force_zip64
-		need_off := rec.local_offset >= 0xFFFFFFFF || zw.force_zip64
+		need_uncomp := rec.uncomp_size >= 0xFFFFFFFF
+		need_comp := rec.comp_size >= 0xFFFFFFFF
+		need_off := rec.local_offset >= 0xFFFFFFFF
 		if need_uncomp || need_comp || need_off {
 			z64_payload: [24]u8
 			k := 0
@@ -908,7 +872,7 @@ zip_writer_finish :: proc(zw: ^Zip_Writer, comment := "") -> ops_write.Error {
 
 	cd_size := zw.offset - cd_start
 	n_recs := u64(len(zw.records))
-	need_eocd64 := n_recs >= 0xFFFF || cd_size >= 0xFFFFFFFF || cd_start >= 0xFFFFFFFF || zw.force_zip64
+	need_eocd64 := n_recs >= 0xFFFF || cd_size >= 0xFFFFFFFF || cd_start >= 0xFFFFFFFF
 	if need_eocd64 {
 		eocd64_off := zw.offset
 		eocd64: [56]u8
@@ -933,9 +897,9 @@ zip_writer_finish :: proc(zw: ^Zip_Writer, comment := "") -> ops_write.Error {
 		zw.offset += 76
 	}
 
-	eocd_entries := u16(0xFFFF) if (n_recs >= 0xFFFF || zw.force_zip64) else u16(n_recs)
-	eocd_cd_size := u32(0xFFFFFFFF) if (cd_size >= 0xFFFFFFFF || zw.force_zip64) else u32(cd_size)
-	eocd_cd_start := u32(0xFFFFFFFF) if (cd_start >= 0xFFFFFFFF || zw.force_zip64) else u32(cd_start)
+	eocd_entries := u16(0xFFFF) if n_recs >= 0xFFFF else u16(n_recs)
+	eocd_cd_size := u32(0xFFFFFFFF) if cd_size >= 0xFFFFFFFF else u32(cd_size)
+	eocd_cd_start := u32(0xFFFFFFFF) if cd_start >= 0xFFFFFFFF else u32(cd_start)
 
 	eocd: [22]u8
 	wr_u32le(eocd[:], 0, ZIP_SIG_EOCD)

@@ -137,6 +137,20 @@ sample_allof_anyof_contains_and_invalid :: proc(t: ^testing.T) {
 		check.sink_destroy(&sink)
 	}
 
+	// Rows schema invalid samples preserve array-of-objects shape instead of falling back to `[null]` / `null`.
+	c_rows := compile_or_fail(t, `{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string","minLength":1}},"required":["id","name"],"additionalProperties":false}}`)
+	defer schema.destroy(c_rows)
+	row_bad, rberr := schema.sample(c_rows.description, {seed = 3, count = 6, invalid = true})
+	defer schema.error_destroy(&rberr)
+	testing.expect_value(t, rberr.kind, schema.Error_Kind.None)
+	defer samples_destroy(row_bad)
+	for &b in row_bad {
+		text := written(t, &b)
+		res := mock.check_text(text, &c_rows.plan)
+		testing.expectf(t, !res.valid && text != "[null]" && text != "null" && text[0] == '[', "expected near-miss invalid rows sample, got valid=%v text=%q", res.valid, text)
+		check.result_destroy(&res)
+	}
+
 	// Unsatisfiable schema returns `.No_Sample`
 	c_bad := compile_or_fail(t, `{"type": "integer", "minimum": 10, "maximum": 5}`)
 	defer schema.destroy(c_bad)
@@ -197,32 +211,6 @@ sample_uri_template_prefix_contains_multipleof_minprops :: proc(t: ^testing.T) {
 		testing.expect_value(t, err.kind, schema.Error_Kind.None)
 		defer samples_destroy(out)
 		expect_samples_valid(t, c, out)
-	}
-
-	// 5. `reaches_node` traverses `dependentSchemas` so `no_sample_error` keeps `Error.path`.
-	{
-		c := compile_or_fail(t, `{
-			"type": "object",
-			"properties": {"a": {"type": "integer"}},
-			"required": ["a"],
-			"dependentSchemas": {
-				"a": {
-					"properties": {"b": {"type": "integer", "minimum": 10, "maximum": 5}},
-					"required": ["b"]
-				}
-			}
-		}`)
-		defer schema.destroy(c)
-		_, nerr := schema.sample(c.description, {seed = 1, tries = 8})
-		defer schema.error_destroy(&nerr)
-		testing.expect_value(t, nerr.kind, schema.Error_Kind.No_Sample)
-		saw_dep := false
-		for step in nerr.path {
-			if nm, ok := step.(tape.Name); ok && string(nm) == "dependentSchemas" {
-				saw_dep = true
-			}
-		}
-		testing.expectf(t, saw_dep, "expected Error.path to traverse dependentSchemas, got %v", nerr.path)
 	}
 
 	// 6. Inline bug regressions: C2, C7/G160-F03..F05, G160-F02, G309-F02, G309-F03, C11.

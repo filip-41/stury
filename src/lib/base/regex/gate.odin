@@ -2,6 +2,7 @@
 package regex
 
 import "core:mem"
+import "stury:lib/base/stack"
 
 // Stack buffer that serves allocations during compile, automaton build, or sampling once the caller's allocator fails.
 SPARE_BYTES :: 8192
@@ -275,49 +276,10 @@ scratch_arena_proc :: proc(
 	return out, nil
 }
 
-// Inline-first work stack for iterative compile-time tree walks that follow `.Call`/`.Backref` chains up to
-// `MAX_CAPTURES` deep without risking call-stack overflow. Spills to `reuse` (if given) or `owned`.
-// Non-movable after `stack_init` (when `reuse == nil`, `spill` points into `owned`); abandon or re-init if
-// `stack_push` returns false.
-Small_Stack :: struct($T: typeid, $N: int) {
-	len:    int,
-	spill:  ^[dynamic]T,
-	inline: [N]T,
-	owned:  [dynamic]T,
-}
-
-stack_init :: #force_inline proc(s: ^Small_Stack($T, $N), reuse: ^[dynamic]T = nil) {
-	s.owned = {}
-	s.spill = reuse if reuse != nil else &s.owned
-	if reuse != nil {
-		clear(reuse)
-	}
-	s.len = 0
-}
-
-stack_destroy :: #force_inline proc(s: ^Small_Stack($T, $N)) {
-	delete(s.owned)
-}
-
 @(require_results)
-stack_push :: #force_inline proc(s: ^Small_Stack($T, $N), v: T) -> bool {
-	if s.len < N {
-		s.inline[s.len] = v
-		s.len += 1
-		return true
+stack_push :: #force_inline proc(s: ^stack.Small_Stack($T, $N), v: T) -> bool {
+	if stack.push_dyn(s, v, context.allocator, false) != nil {
+		return false
 	}
-	gate_append(s.spill, v) or_return
-	s.len += 1
-	return true
-}
-
-stack_top :: #force_inline proc(s: ^Small_Stack($T, $N)) -> ^T {
-	return &s.inline[s.len - 1] if s.len <= N else &s.spill[s.len - N - 1]
-}
-
-stack_pop :: #force_inline proc(s: ^Small_Stack($T, $N)) {
-	if s.len > N {
-		pop(s.spill)
-	}
-	s.len -= 1
+	return cap(s.dyn) == 0 || (!gate_failed(s.dyn.allocator) && !gate_failed(context.allocator))
 }

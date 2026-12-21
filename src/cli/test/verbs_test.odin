@@ -1172,4 +1172,26 @@ auxiliary_output_same_path_and_fmt_yaml_separator :: proc(t: ^testing.T) {
 	f1 := write_tmp_str(t, dir, "a.json", `{"a":1}`); defer delete(f1)
 	f2 := write_tmp_str(t, dir, "b.json", `{"a":2}`); defer delete(f2)
 	expect_cli(t, {"fmt", "--to", "yaml", f1, f2}, stdout_contains = "a: 1\n---\na: 2\n")
+
+	// G220-F01: `--xpath '.'` on escaped scalar JSON string does not crash.
+	expect_cli(t, {"--xpath", ".", "-c"}, stdin_text = `"a\nb"`, want_code = 0, stdout_contains = `a\nb`)
+	// G220-F03: `--xpath --each --to yaml` keeps `---` separator across files.
+	expect_cli(t, {"--xpath", "--each", "--no-filename", "--to", "yaml", ".", f1, f2}, want_code = 0, stdout_contains = "a: 1\n---\na: 2\n")
+	// G215-F01/F02: `--dups first --skip-bad --quarantine` on bad CSV uses bad_cb with real error line.
+	bad_csv := write_tmp_str(t, dir, "bad_dup.csv", "a,a\n1,2\n3,\"unclosed\n"); defer delete(bad_csv)
+	q_csv := join_path(t, dir, "q_dup.jsonl"); defer delete(q_csv)
+	expect_cli(t, {"--dups", "first", "--skip-bad", "--quarantine", q_csv, ".", bad_csv}, want_code = 5, stderr_contains = ":3:")
+	// G202-F02: empty SQL `--to table --out-no-header` emits no header or dash row.
+	expect_cli(t, {"--sql", "--to", "table", "--out-no-header", "SELECT a FROM _ WHERE 1 = 0"}, stdin_text = `{"a":1}`, want_code = 0, want_stdout = "")
+	// G242-F01: piped `--seq --skip-bad --sample` drops pre-RS text.
+	r_ss := invoke_pipe_stdin(t, {"--seq", "--skip-bad", "--sample", "5", "-c", "."}, transmute([]u8)string("junk\x1e{\"a\":1}\n")); defer run_out_destroy(&r_ss)
+	testing.expect(t, r_ss.code == 5 && !strings.contains(r_ss.stdout, "junk") && strings.contains(r_ss.stdout, "{\"a\":1}"), r_ss.stdout)
+	// G242-F03: wide built container (>64 keys) still reports dropped facts via --facts.
+	wf_sb := strings.builder_make(); defer strings.builder_destroy(&wf_sb)
+	strings.write_byte(&wf_sb, '{')
+	for i in 0 ..< 70 { if i > 0 { strings.write_byte(&wf_sb, ',') }; strings.write_string(&wf_sb, "\"k"); strings.write_int(&wf_sb, i); strings.write_string(&wf_sb, "\":1") }
+	strings.write_string(&wf_sb, ",\"tail\":.}")
+	expect_cli(t, {"--from", "yaml", "--to", "json", "--facts", strings.to_string(wf_sb)}, stdin_text = "a: 1 # note\n", want_code = 0, stderr_contains = "comment")
+	// G242-F06: YAML reconcile reports dropped facts when a commented node is replaced.
+	expect_cli(t, {"--from", "yaml", "--to", "yaml", "--facts", ".a = {x: 1}"}, stdin_text = "a: 1 # note\n", want_code = 0)
 }

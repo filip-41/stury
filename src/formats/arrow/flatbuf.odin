@@ -6,21 +6,6 @@ import "stury:lib/core/tape"
 
 // Minimal Flatbuffers reader and builder for Apache Arrow IPC (`Schema.fbs`, `Message.fbs`, `File.fbs`).
 
-// Allocates a zeroed slice of `n` elements of `T` in `allocator`, treating a nil or short allocation
-// (e.g. `runtime.nil_allocator()`) as `.Out_Of_Memory`.
-@(private, require_results)
-alloc_slice :: proc($T: typeid, n: int, allocator: runtime.Allocator) -> ([]T, runtime.Allocator_Error) {
-	if n <= 0 {
-		return nil, nil
-	}
-	s, err := make([]T, n, allocator)
-	if err != nil || len(s) < n || raw_data(s) == nil {
-		delete(s, allocator)
-		return nil, err if err != nil else .Out_Of_Memory
-	}
-	return s, nil
-}
-
 @(private)
 Fb_Table :: struct {
 	buf:        []u8,
@@ -129,7 +114,7 @@ fb_field_indirect :: proc "contextless" (t: Fb_Table, slot: u16) -> (target: u64
 		return 0, st
 	}
 	rel, rok := fb_read(u32, t.buf, p)
-	if !rok {
+	if !rok || rel < 4 {
 		return 0, .Corrupt
 	}
 	return p + u64(rel), .Present
@@ -182,6 +167,9 @@ fb_field_vector :: proc "contextless" (t: Fb_Table, slot: u16) -> (data_pos: u64
 fb_vec_table :: proc "contextless" (buf: []u8, data_pos: u64, i: u32) -> (out: Fb_Table, ok: bool) {
 	elem_pos := data_pos + u64(i) * 4
 	rel := fb_read(u32, buf, elem_pos) or_return
+	if rel < 4 {
+		return {}, false
+	}
 	return fb_table(buf, elem_pos + u64(rel))
 }
 
@@ -246,8 +234,8 @@ fbb_bytes :: #force_inline proc "contextless" (b: ^Fb_Builder) -> []u8 #no_bound
 }
 
 // Flatbuffers signed/unsigned 32-bit offsets cap a single message at `max(i32)` bytes.
-@(private = "file")
-MAX_FB_BYTES :: int(max(i32))
+@(private)
+MAX_FB_BYTES :: int(max(i32)) - 16
 
 @(private = "file")
 fbb_grow :: proc(b: ^Fb_Builder, need: int) {
@@ -259,7 +247,8 @@ fbb_grow :: proc(b: ^Fb_Builder, need: int) {
 		b.err = .Out_Of_Memory
 		return
 	}
-	want := min(used + need + 64, MAX_FB_BYTES)
+	slack := min(64, MAX_FB_BYTES - used - need)
+	want := used + need + slack
 	doubled := min(len(b.buf) * 2, MAX_FB_BYTES) if len(b.buf) <= MAX_FB_BYTES / 2 else MAX_FB_BYTES
 	new_cap := max(doubled, want)
 	raw, err := tape.alloc_exact(new_cap, 8, b.allocator)
@@ -339,6 +328,10 @@ fbb_put_uoffset :: proc(b: ^Fb_Builder, target: Fb_Offset) {
 fbb_create_string :: proc(b: ^Fb_Builder, s: string) -> Fb_Offset {
 	fbb_put(b, u8(0)) // NUL terminator
 	n := len(s)
+	if n > MAX_FB_BYTES - 4 {
+		b.err = .Out_Of_Memory
+		return 0
+	}
 	fbb_prep(b, 4, n + 4)
 	if b.err != nil { return 0 }
 	b.head -= n
@@ -352,6 +345,10 @@ fbb_create_string :: proc(b: ^Fb_Builder, s: string) -> Fb_Offset {
 
 @(private, require_results)
 fbb_create_offset_vector :: proc(b: ^Fb_Builder, items: []Fb_Offset) -> Fb_Offset {
+	if len(items) > (MAX_FB_BYTES - 4) / 4 {
+		b.err = .Out_Of_Memory
+		return 0
+	}
 	fbb_prep(b, 4, (len(items) + 1) * 4)
 	if b.err != nil { return 0 }
 	for i := len(items) - 1; i >= 0; i -= 1 {

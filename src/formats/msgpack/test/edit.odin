@@ -282,20 +282,22 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 			{lo = 8, n = 7, kind = .String, role = .Key}, {lo = 15, n = 3, kind = .Bytes, role = .Value, spelling = tape.SPELLING_DECODE},
 			{lo = 18, n = 1, kind = .String, role = .Key}, {lo = 19, n = 1, kind = .Number, role = .Value},
 		}
-		ffacts := [1]tape.Fact{{node = 4, value_at = 24, kind = .Tag_Number}}
-		fdoc := tape.Document{src = fsrc, nodes = fnodes[:], facts = ffacts[:], present = {.Tag_Number}, format = &SYNTH_FORMAT, root_close = u64(len(fsrc))}
+		ffacts := [2]tape.Fact{{node = 4, value_at = 24, kind = .Tag_Number}, {node = 6, kind = .Comment}}
+		fdoc := tape.Document{src = fsrc, nodes = fnodes[:], facts = ffacts[:], present = {.Tag_Number, .Comment}, format = &SYNTH_FORMAT, root_close = u64(len(fsrc))}
 		cov: msgpack.Overlay
 		testing.expect_value(t, msgpack.edit_init(&cov, &fdoc), nil)
 		defer msgpack.edit_destroy(&cov)
 		_, _ = edit.set_path(&cov, {tape.Name("c")}, edit.val_int(7))
 		ch_h, _ := edit.handle_for_base(&cov, 6)
 		testing.expect_value(t, edit.set_tag_number(&cov, ch_h, 9), nil)
+		br_h, _ := edit.set_path(&cov, {tape.Name("ref")}, edit.val_base_ref(6))
+		testing.expect_value(t, edit.set_tag_number(&cov, br_h, 9), nil)
 		cspliced, cres, ccerr := msgpack.commit_document(&cov, .Compact)
 		testing.expectf(t, ccerr == nil, "foreign->msgpack edit: %v", ccerr)
 		defer tape.destroy_document(&cspliced)
 		defer edit.destroy_commit_result(&cres)
 		testing.expect_value(t, msgpack.validate(cres.bytes, .Compact), nil)
-		testing.expect(t, .Tag_Number in cres.dropped)
+		testing.expect(t, .Tag_Number in cres.dropped && .Comment in cres.dropped)
 		n1, p1 := tape.member({&cspliced, nil}, tape.ROOT, "1")
 		nv1, _ := tape.node_number(&cspliced, n1)
 		testing.expect(t, p1 == .Found && nv1.bits == 100)
@@ -345,5 +347,23 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 		defer tape.destroy_document(&sdoc)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, tape.date_kind(&sdoc, 1), tape.Date_Kind.Datetime)
+	}
+
+	// B190 C1: deleting `.Tag_Number` on a foreign epoch-tagged `.Number` strips the tag.
+	{
+		nsrc := transmute([]u8)string("1700000000")
+		nnodes := [1]tape.Node{{lo = 0, n = 10, kind = .Number, role = .Value}}
+		nfacts := [1]tape.Fact{{node = 0, value_at = 1, kind = .Tag_Number}}
+		ndoc := tape.Document{src = nsrc, nodes = nnodes[:], facts = nfacts[:], present = {.Tag_Number}, format = &SYNTH_FORMAT, root_close = 10}
+		ov: msgpack.Overlay
+		testing.expect_value(t, msgpack.edit_init(&ov, &ndoc), nil)
+		defer msgpack.edit_destroy(&ov)
+		rh, _ := edit.handle_for_base(&ov, 0)
+		testing.expect_value(t, edit.del_fact(&ov, rh, .Tag_Number), nil)
+		sdoc, res, rerr := msgpack.commit_document(&ov, .Compact)
+		testing.expect_value(t, rerr, nil)
+		defer tape.destroy_document(&sdoc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, sdoc.nodes[0].kind == .Number && tape.date_kind(&sdoc, 0) == .None)
 	}
 }

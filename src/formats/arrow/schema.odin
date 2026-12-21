@@ -1,7 +1,6 @@
 package arrow
 
 import "base:runtime"
-import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
@@ -75,17 +74,19 @@ Message_Header :: enum u8 {
 	Record_Batch     = 3,
 }
 
-// One field in an Arrow `Schema` (recursive for `List` and `Struct`).
+// One field in an Arrow `Schema` (recursive for `List`, `Large_List`, `Fixed_Size_List`, `Struct`, and `Map`).
+// `name_lo`, `name_n`, `name_owned`, `name_invalid_utf8`, and `timezone_owned` are decoder-internal metadata.
 Field :: struct {
 	name:              string,
-	name_lo:           u64,  // byte offset of `name` inside original IPC `src` (0 when constructed synthetically)
-	name_n:            u32,
-	name_owned:        bool, // true iff `name` was heap-allocated and must be freed by `destroy_fields`
-	name_invalid_utf8: bool, // true when invalid UTF-8 in `name` was tolerated under `--lax`
+	name_lo:           u64,  // decoder-internal: byte offset of `name` inside original IPC `src` (0 if synthetic)
+	name_n:            u32,  // decoder-internal: byte length of `name`
+	name_owned:        bool, // decoder-internal: true iff `name` was heap-allocated
+	name_invalid_utf8: bool, // decoder-internal: true when invalid UTF-8 in `name` was tolerated under `--lax`
+	timezone_owned:    bool, // decoder-internal: true iff `timezone` was heap-allocated
 	nullable:          bool,
 	kind:              Type_Kind,
 	// Type-specific parameters:
-	bit_width:         i32, // Int (8/16/32/64), Time (32/64), Decimal (128/256), Fixed_Size_Bin (byte width)
+	bit_width:         i32, // Int (8/16/32/64), Time (32/64), Decimal (128/256), Fixed_Size_Bin/List
 	is_signed:         bool, // Int
 	precision:         Float_Precision, // Floating_Point
 	dec_prec:          i32, // Decimal
@@ -93,16 +94,16 @@ Field :: struct {
 	date_unit:         Date_Unit,
 	time_unit:         Time_Unit,
 	timezone:          string, // Timestamp
-	children:          []Field, // List (1 child) or Struct (N children)
+	children:          []Field, // List/Large_List/Fixed_Size_List (1 child), Struct (N children), or Map (1 entry struct)
 }
 
 Schema :: struct {
 	fields:        []Field,
 	big_endian:    bool,
-	has_nested:    bool, // true if any top-level column is List/Struct/Map/Union
-	has_formatted: bool, // true if any column needs slab formatting (Decimal/Date/Time/Timestamp)
-	has_dates:     bool, // true if any column carries Date/Time/Timestamp logical types
-	allocator:     runtime.Allocator,
+	has_nested:    bool, // decoder-internal: true if any top-level column is List/Large_List/Fixed_Size_List/Struct/Map
+	has_formatted: bool, // decoder-internal: true if any column needs slab formatting (Decimal/Date/Time/Timestamp)
+	has_dates:     bool, // decoder-internal: true if any column carries Date/Time/Timestamp logical types
+	allocator:     runtime.Allocator, // decoder-internal
 }
 
 // 16-byte Flatbuffers struct `org.apache.arrow.flatbuf.FieldNode`.
@@ -160,7 +161,7 @@ destroy_fields :: proc(fields: []Field, a: runtime.Allocator) {
 		if f.name_owned && len(f.name) > 0 {
 			delete(f.name, a)
 		}
-		if len(f.timezone) > 0 {
+		if f.timezone_owned && len(f.timezone) > 0 {
 			delete(f.timezone, a)
 		}
 		destroy_fields(f.children, a)
@@ -244,8 +245,47 @@ field_needs_format :: proc "contextless" (f: ^Field) -> bool {
 	return false
 }
 
+@(private, require_results)
+arrow_field_date_kind :: proc "contextless" (fld: ^Field) -> tape.Date_Kind {
+	#partial switch fld.kind {
+	case .Date:
+		return .Local_Date
+	case .Time:
+		return .Local_Time
+	case .Timestamp:
+		return .Datetime if len(fld.timezone) > 0 else .Local_Datetime
+	}
+	return .None
+}
+
+@(private, require_results)
+field_has_dates :: proc "contextless" (f: ^Field) -> bool {
+	if arrow_field_date_kind(f) != .None {
+		return true
+	}
+	for &c in f.children {
+		if field_has_dates(&c) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file")
 MAX_SCHEMA_FIELDS :: u64(65_536)
+
+@(private)
+set_schema_flags :: proc "contextless" (s: ^Schema, f: ^Field) {
+	if f.kind == .List || f.kind == .Large_List || f.kind == .Struct || f.kind == .Map || f.kind == .Fixed_Size_List {
+		s.has_nested = true
+	}
+	if field_needs_format(f) {
+		s.has_formatted = true
+		if !s.has_dates && field_has_dates(f) {
+			s.has_dates = true
+		}
+	}
+}
 
 @(private, require_results)
 decode_schema_table :: proc(
@@ -255,6 +295,7 @@ decode_schema_table :: proc(
 	budget: tape.Budget,
 	mem_used: ^u64,
 	allocator: runtime.Allocator,
+	steps: ^u64 = nil,
 ) -> (out: Schema, err: tape.Error) {
 	res := Schema{allocator = allocator}
 	endian := fb_field_scalar(st, 0, i16(0), base_off) or_return
@@ -277,7 +318,7 @@ decode_schema_table :: proc(
 		return {}, tape.Exceeded{at = base_off, kind = .Memory}
 	}
 	tape.charge_meta_mem(mem_used, u64(count) * size_of(Field), budget, base_off) or_return
-	fields, aerr := alloc_slice(Field, int(count), allocator)
+	fields, aerr := tape.alloc_slice(Field, int(count), allocator)
 	if aerr != nil {
 		return {}, aerr
 	}
@@ -287,23 +328,18 @@ decode_schema_table :: proc(
 		destroy_schema(&res)
 	}
 	for i in 0 ..< count {
+		if steps != nil {
+			tape.step_charge(steps, budget.steps, 1, base_off) or_return
+		}
 		ft, ok := fb_vec_table(st.buf, data_pos, i)
 		if !ok {
 			return {}, fault_at(base_off, .Bad_Flatbuffer)
 		}
-		f, ferr := decode_field_table(ft, base_off, 2, max_depth, budget, &total_fields, mem_used, allocator)
+		f, ferr := decode_field_table(ft, base_off, 2, max_depth, budget, &total_fields, mem_used, allocator, steps)
 		if ferr != nil {
 			return {}, ferr
 		}
-		if f.kind == .List || f.kind == .Large_List || f.kind == .Struct || f.kind == .Map || f.kind == .Fixed_Size_List {
-			res.has_nested = true
-		}
-		if field_needs_format(&f) {
-			res.has_formatted = true
-			if !res.has_dates && field_has_dates(&f) {
-				res.has_dates = true
-			}
-		}
+		set_schema_flags(&res, &f)
 		res.fields[i] = f
 	}
 	ok_ret = true
@@ -320,7 +356,11 @@ decode_field_table :: proc(
 	total_fields: ^u64,
 	mem_used: ^u64,
 	allocator: runtime.Allocator,
+	steps: ^u64 = nil,
 ) -> (out: Field, err: tape.Error) {
+	if steps != nil {
+		tape.step_charge(steps, budget.steps, 1, base_off) or_return
+	}
 	eff_depth := min(max_depth, u64(64)) if max_depth > 0 else u64(64)
 	if depth > eff_depth {
 		return {}, tape.Exceeded{at = base_off, kind = .Depth}
@@ -329,7 +369,7 @@ decode_field_table :: proc(
 	ok_ret := false
 	defer if !ok_ret {
 		destroy_fields(f.children, allocator)
-		if len(f.timezone) > 0 {
+		if f.timezone_owned && len(f.timezone) > 0 {
 			delete(f.timezone, allocator)
 		}
 	}
@@ -388,7 +428,8 @@ decode_field_table :: proc(
 			f.dec_prec = fb_field_scalar(tt, 0, i32(0), base_off) or_return
 			f.dec_scale = fb_field_scalar(tt, 1, i32(0), base_off) or_return
 			f.bit_width = fb_field_scalar(tt, 2, i32(128), base_off) or_return
-			if f.dec_prec <= 0 || f.dec_prec > 76 || f.dec_scale < -76 || f.dec_scale > 76 || (f.bit_width != 128 && f.bit_width != 256) {
+			max_prec := i32(38) if f.bit_width == 128 else i32(76)
+			if f.dec_prec <= 0 || f.dec_prec > max_prec || f.dec_scale < -76 || f.dec_scale > 76 || (f.bit_width != 128 && f.bit_width != 256) {
 				return {}, fault_at(base_off, .Unsupported_Type)
 			}
 		case .Date:
@@ -400,7 +441,8 @@ decode_field_table :: proc(
 		case .Time:
 			tu := fb_field_scalar(tt, 0, i16(1), base_off) or_return
 			f.bit_width = fb_field_scalar(tt, 1, i32(32), base_off) or_return
-			if tu < 0 || tu > 3 || (f.bit_width != 32 && f.bit_width != 64) {
+			want_w := i32(32) if (tu == 0 || tu == 1) else i32(64)
+			if tu < 0 || tu > 3 || f.bit_width != want_w {
 				return {}, fault_at(base_off, .Unsupported_Type)
 			}
 			f.time_unit = Time_Unit(tu)
@@ -415,8 +457,7 @@ decode_field_table :: proc(
 				return {}, fault_at(base_off, .Bad_Flatbuffer)
 			}
 			if tz_st == .Present && len(tz) > 0 {
-				tape.charge_meta_mem(mem_used, u64(len(tz)), budget, base_off) or_return
-				f.timezone = strings.clone(tz, allocator) or_return
+				f.timezone = tz
 			}
 		case .Fixed_Size_Bin, .Fixed_Size_List:
 			f.bit_width = fb_field_scalar(tt, 0, i32(0), base_off) or_return
@@ -426,7 +467,7 @@ decode_field_table :: proc(
 		}
 	} else {
 		#partial switch tk {
-		case .Int, .Decimal:
+		case .Int, .Decimal, .Fixed_Size_Bin, .Fixed_Size_List:
 			return {}, fault_at(base_off, .Unsupported_Type)
 		}
 	}
@@ -444,7 +485,7 @@ decode_field_table :: proc(
 		}
 		total_fields^ += u64(ccount)
 		tape.charge_meta_mem(mem_used, u64(ccount) * size_of(Field), budget, base_off) or_return
-		children, aerr := alloc_slice(Field, int(ccount), allocator)
+		children, aerr := tape.alloc_slice(Field, int(ccount), allocator)
 		if aerr != nil {
 			return {}, aerr
 		}
@@ -454,7 +495,7 @@ decode_field_table :: proc(
 			if !ok {
 				return {}, fault_at(base_off, .Bad_Flatbuffer)
 			}
-			cf, cerr := decode_field_table(ct, base_off, depth + 1, max_depth, budget, total_fields, mem_used, allocator)
+			cf, cerr := decode_field_table(ct, base_off, depth + 1, max_depth, budget, total_fields, mem_used, allocator, steps)
 			if cerr != nil {
 				return {}, cerr
 			}
@@ -491,6 +532,14 @@ check_fields_utf8 :: proc(fields: []Field, lax_utf8: bool, tolerated: ^bool) -> 
 				tolerated^ = true
 			}
 		}
+		if len(f.timezone) > 0 && !kernel.utf8_valid(transmute([]u8)f.timezone) {
+			if !lax_utf8 {
+				return fault_at(f.name_lo, .Invalid_Utf8)
+			}
+			if tolerated != nil {
+				tolerated^ = true
+			}
+		}
 		if len(f.children) > 0 {
 			check_fields_utf8(f.children, lax_utf8, tolerated) or_return
 		}
@@ -510,13 +559,21 @@ map_is_string_keyed :: #force_inline proc "contextless" (f: ^Field) -> bool {
 }
 
 @(private, require_results)
-field_name_equals :: proc "contextless" (fld: ^Field, name: string) -> bool {
-	if !fld.name_invalid_utf8 {
-		return fld.name == name
+raw_field_names_equal :: proc "contextless" (a: ^Field, b_name: string, b_invalid_utf8: bool) -> bool {
+	if !a.name_invalid_utf8 && !b_invalid_utf8 {
+		return a.name == b_name
 	}
-	t := tape.Token{lo = 0, n = u32(len(fld.name)), kind = .String, spelling = field_key_spelling(fld)}
-	o := tape.Token{lo = 0, n = u32(len(name)), kind = .String}
-	return tape.lax_same_text(transmute([]u8)fld.name, t, transmute([]u8)name, o)
+	if u64(len(a.name)) > u64(max(u32)) || u64(len(b_name)) > u64(max(u32)) {
+		return false
+	}
+	ta := tape.Token{lo = 0, n = u32(len(a.name)), kind = .String, spelling = field_key_spelling(a)}
+	tb := tape.Token{lo = 0, n = u32(len(b_name)), kind = .String, spelling = (tape.SPELLING_DECODE | tape.SPELLING_LAX) if b_invalid_utf8 else 0}
+	return tape.lax_same_text(transmute([]u8)a.name, ta, transmute([]u8)b_name, tb)
+}
+
+@(private, require_results)
+field_name_equals :: proc "contextless" (fld: ^Field, name: string) -> bool {
+	return raw_field_names_equal(fld, name, false)
 }
 
 @(private, require_results)

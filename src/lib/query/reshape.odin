@@ -55,7 +55,7 @@ flatten_keys :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: St
 		}
 
 		resize(&key_buf, top.prefix_len)
-		if top.prefix_len > 0 && len(sep) > 0 {
+		if len(stack) > 1 && len(sep) > 0 {
 			if _, aerr := append(&key_buf, sep); aerr != nil { return NULL, fail_memory(h) }
 		}
 		val: Value
@@ -75,7 +75,7 @@ flatten_keys :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: St
 			b := built(h, val) or_return
 			is_empty := len(items_of(b)) == 0 if vt == .Array else len(entries_of(b)) == 0
 			if !is_empty {
-				if len(stack) >= limit {
+				if len(stack) > limit {
 					release(h, b)
 					return NULL, fail(h, .Depth, .None)
 				}
@@ -137,7 +137,6 @@ unflatten_keys :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: 
 	new_uf_node :: proc(nodes: ^[dynamic]UF_Node, alloc: runtime.Allocator) -> (int, bool) {
 		nd := UF_Node{}
 		nd.children.allocator = alloc
-		nd.index.allocator = alloc
 		if _, err := append(nodes, nd); err != nil {
 			return -1, false
 		}
@@ -155,21 +154,42 @@ unflatten_keys :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: 
 		depth := 0
 		for {
 			depth += 1
-			if depth > dlimit {
+			if depth - 1 > dlimit {
 				return NULL, fail(h, .Depth, .Set_Path)
 			}
 			idx := strings.index(rem, sep)
 			part := rem if idx < 0 else rem[:idx]
 			is_last := idx < 0
 
-			child_idx, found := nodes[cur].index[part]
+			child_idx := -1
+			found := false
+			if nodes[cur].index != nil {
+				child_idx, found = nodes[cur].index[part]
+			} else {
+				for ch in nodes[cur].children {
+					if ch.key == part {
+						child_idx = ch.node
+						found = true
+						break
+					}
+				}
+			}
 			if !found {
 				ni, ok := new_uf_node(&nodes, alloc)
 				if !ok { return NULL, fail_memory(h) }
 				if _, aerr := append(&nodes[cur].children, UF_Child{key = part, node = ni}); aerr != nil {
 					return NULL, fail_memory(h)
 				}
-				nodes[cur].index[part] = ni
+				if nodes[cur].index != nil {
+					nodes[cur].index[part] = ni
+				} else if len(nodes[cur].children) > 8 {
+					m, merr := make(map[string]int, len(nodes[cur].children) * 2, alloc)
+					if merr != nil { return NULL, fail_memory(h) }
+					for ch in nodes[cur].children {
+						m[ch.key] = ch.node
+					}
+					nodes[cur].index = m
+				}
 				child_idx = ni
 			}
 			// If an intermediate node was previously a leaf and now gains children, drop the leaf.
@@ -304,10 +324,11 @@ parse_canonical_index :: proc "contextless" (s: string, limit: int) -> (int, boo
 		if c < '0' || c > '9' {
 			return 0, false
 		}
-		acc = acc * 10 + int(c - '0')
-		if acc >= limit {
+		d := int(c - '0')
+		if acc > (limit - 1 - d) / 10 {
 			return 0, false
 		}
+		acc = acc * 10 + d
 	}
 	return acc, true
 }
@@ -364,7 +385,8 @@ unsparsify :: proc(h: ^Heap, v: Value, def_val: Value) -> (res: Value, status: S
 				release(h, nobj)
 				return NULL, mst
 			}
-			put_v := retain(def_val) if val.kind == .Absent else val
+			fallback := NULL if def_val.kind == .Absent else def_val
+			put_v := retain(fallback) if val.kind == .Absent else val
 			if pst := object_put_fresh(h, &nobj, retain(ke.key), put_v); pst != .Ok {
 				release(h, nobj)
 				return NULL, pst
@@ -531,7 +553,7 @@ fill_missing :: proc(h: ^Heap, v: Value, backward: bool) -> (res: Value, status:
 		if backward {
 			val := detach_sole_node_text(h, filled)
 			out_slots[idx] = val
-			array_note_value(out_blk, val)
+			container_note_value(&out_blk.flags, val.held, val)
 		} else {
 			append_owned(h, &out, filled) or_return
 		}
@@ -764,7 +786,7 @@ chunk :: proc(h: ^Heap, v: Value, width: int) -> (res: Value, status: Status) {
 	if n == 0 {
 		return make_array(h, 0)
 	}
-	n_chunks := (n + width - 1) / width
+	n_chunks := (n - 1) / width + 1
 	out := make_array(h, n_chunks) or_return
 	defer if status != .Ok { release(h, out) }
 	for i := 0; i < n; i += width {

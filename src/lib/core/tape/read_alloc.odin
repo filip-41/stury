@@ -137,12 +137,12 @@ shrink_string :: proc(buf: []u8, w: int, allocator: runtime.Allocator) -> (strin
 
 // The string value of the markup element whose value is node `at` of `doc`: the text of each of the scalars in its
 // subtree (descending only `.Object` nodes, not `.Array`), in document order, made in `allocator`. Empty for `NO_NODE`,
-// an out-of-range index, or a null; false when memory is refused, the total size overflows `int`, or a node's text
-// cannot be decoded.
+// an out-of-range index, or a null; `.Out_Of_Memory` when memory is refused or the total size overflows `int`,
+// and `.Undecodable` when a node's text cannot be decoded.
 @(require_results)
-markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Allocator) -> (text: string, ok: bool) {
+markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Allocator) -> (text: string, status: Text_Decode_Status) {
 	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
-		return "", true
+		return "", .Ok
 	}
 	start := u64(at)
 	node := doc.nodes[start]
@@ -162,21 +162,21 @@ markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Alloca
 		} else if needs_decode(doc.format, t) {
 			room := text_room_token(doc, t)
 			if room < 0 {
-				return "", false
+				return "", .Undecodable
 			}
 			add = u64(room)
 		}
 		if add > u64(max(int)) - size {
-			return "", false
+			return "", .Out_Of_Memory
 		}
 		size += add
 	}
 	if size == 0 {
-		return "", true
+		return "", .Ok
 	}
 	buf, err := alloc_exact(int(size), 1, allocator)
 	if err != nil {
-		return "", false
+		return "", .Out_Of_Memory
 	}
 	w := 0
 	for t in nodes {
@@ -190,7 +190,7 @@ markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Alloca
 			s, read_ok := node_text_token(doc, t, dst)
 			if !read_ok || len(s) > len(dst) {
 				delete(buf, allocator)
-				return "", false
+				return "", .Undecodable
 			}
 			if len(s) > 0 && raw_data(s) != raw_data(dst) {
 				copy(dst, s)
@@ -203,7 +203,8 @@ markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Alloca
 	}
 	if w == 0 {
 		delete(buf, allocator)
-		return "", true
+		return "", .Ok
 	}
-	return shrink_string(buf, w, allocator)
+	out, ok := shrink_string(buf, w, allocator)
+	return out, .Ok if ok else .Out_Of_Memory
 }

@@ -43,10 +43,10 @@ vd_live_base :: proc "contextless" (v: query.Value) -> (base: ^tape.Document, bn
 			return &d.doc, tape.Node_Index(v.n), true
 		}
 	case .Overlay:
-		if ob := (^query.Overlay_Block)(v.p); ob != nil && ob.ov != nil && ob.ov.base != nil {
-			if en, nok := edit.get_node_by_idx(ob.ov, v.n); nok {
+		if ov, eh, valid := query.overlay_handle(v); valid && ov != nil && ov.base != nil {
+			if en, nok := edit.get_node(ov, eh); nok {
 				if idx := edit.node_base_container(en); idx != tape.NO_NODE {
-					return ob.ov.base, idx, true
+					return ov.base, idx, true
 				}
 			}
 		}
@@ -63,8 +63,8 @@ vd_non_finite_f64 :: proc "contextless" (v: query.Value) -> (f: f64, non_finite:
 		return 0, false
 	}
 	if v.kind == .Overlay {
-		if ob := (^query.Overlay_Block)(v.p); ob != nil && ob.ov != nil {
-			if en, ok := edit.get_node_by_idx(ob.ov, v.n); ok && en.state == .Replaced && en.val.kind == .Float {
+		if ov, eh, valid := query.overlay_handle(v); valid && ov != nil {
+			if en, ok := edit.get_node(ov, eh); ok && en.state == .Replaced && en.val.kind == .Float {
 				if math.is_nan(en.val.f) || math.is_inf(en.val.f) {
 					return en.val.f, true
 				}
@@ -91,8 +91,8 @@ vd_value_is_markup :: proc "contextless" (v: query.Value) -> bool {
 			return .Attribute in d.doc.format.facts
 		}
 	case .Overlay:
-		if ob := (^query.Overlay_Block)(v.p); ob != nil && ob.ov != nil && ob.ov.base != nil && ob.ov.base.format != nil {
-			return .Attribute in ob.ov.base.format.facts
+		if ov, _, valid := query.overlay_handle(v); valid && ov != nil && ov.base != nil && ov.base.format != nil {
+			return .Attribute in ov.base.format.facts
 		}
 	}
 	return false

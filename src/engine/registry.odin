@@ -346,3 +346,9 @@ is_binary_spec :: proc "contextless" (spec: Spec) -> bool {
 	e, ok := entry_of_spec(spec)
 	return ok && e.binary
 }
+
+// Effective delimiter byte for a delimited format (`\t` for `.Tsv`, `,` otherwise when `delimiter` is 0).
+@(require_results)
+dsv_delimiter :: proc "contextless" (id: Format_Id, delimiter: u8) -> u8 {
+	return dsv.spec_delimiter(.Tsv if id == .Tsv else .Csv, delimiter)
+}

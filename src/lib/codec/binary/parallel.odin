@@ -223,6 +223,52 @@ splice_rel_frames :: #force_inline proc "contextless" (
 	return true
 }
 
+@(private = "file")
+dispatch_rel_chunks :: proc(
+	$Abs_Pass, $Rel_Pass: typeid,
+	src: []u8, want: int, lax_utf8: bool, runner: ^tape.Runner,
+	st0: ^Abs_Pass, sums: []Rel_Pass, starts: []u64, ends: []Pass_End,
+	$SETTLE: bool,
+	$is_container: proc "contextless" (b: u8) -> bool,
+	$start_rel: proc "contextless" (st: ^Rel_Pass, i: u64),
+	$run_rel: proc(src: []u8, st: ^Rel_Pass, stop: u64, lax_utf8: bool, min_d: u64) -> Pass_End,
+	$start_abs: proc "contextless" (st: ^Abs_Pass, i: u64),
+	$run_abs: proc(src: []u8, st: ^Abs_Pass, stop: u64, lax_utf8: bool) -> Pass_End,
+) {
+	Job :: struct {
+		src:      []u8,
+		want:     int,
+		lax_utf8: bool,
+		st0:      ^Abs_Pass,
+		sums:     []Rel_Pass,
+		starts:   []u64,
+		ends:     []Pass_End,
+	}
+	job := Job{src = src, want = want, lax_utf8 = lax_utf8, st0 = st0, sums = sums, starts = starts, ends = ends}
+	tape.fan_job(runner, want, &job, proc(j: ^Job, k: int) {
+		cut := u64(len(j.src) / j.want * k)
+		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
+		sm := &j.sums[k]
+		if k == 0 {
+			when SETTLE {
+				start_abs(j.st0, 0)
+				j.ends[0] = run_abs(j.src, j.st0, stop, j.lax_utf8)
+				return
+			}
+			j.starts[0] = 0
+		} else {
+			start := guess_start(j.src, sm, cut, stop, j.lax_utf8, SETTLE, is_container, start_rel, run_rel)
+			j.starts[k] = start
+			if start == 0 {
+				when SETTLE { j.ends[k] = .Failed }
+				return
+			}
+		}
+		start_rel(sm, j.starts[k])
+		j.ends[k] = run_rel(j.src, sm, stop, j.lax_utf8, 0)
+	})
+}
+
 // Single-pass speculative parallel validator shared by binary formats: validates all chunks in one pass
 // and returns `true` only when every chunk reconciles to a valid whole item.
 // Any fault, depth-limit hit, or unverified seam returns `false` so the caller runs exact fault reporting.
@@ -270,43 +316,7 @@ validate_single_pass :: #force_no_inline proc(
 		delete(heap_ends, alloc)
 	}
 
-	Job :: struct {
-		src:      []u8,
-		want:     int,
-		lax_utf8: bool,
-		st0:      ^Abs_Pass,
-		sums:     []Rel_Pass,
-		starts:   []u64,
-		ends:     []Pass_End,
-	}
-	job := Job{
-		src      = src,
-		want     = want,
-		lax_utf8 = lax_utf8,
-		st0      = &st0,
-		sums     = sums,
-		starts   = starts,
-		ends     = ends,
-	}
-	tape.fan_each(opts.runner, want, proc(raw: rawptr, k: int) {
-		j := (^Job)(raw)
-		cut := u64(len(j.src) / j.want * k)
-		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
-		if k == 0 {
-			start_abs(j.st0, 0)
-			j.ends[0] = run_abs(j.src, j.st0, stop, j.lax_utf8)
-			return
-		}
-		sm := &j.sums[k]
-		start := guess_start(j.src, sm, cut, stop, j.lax_utf8, true, is_container, start_rel, run_rel)
-		j.starts[k] = start
-		if start == 0 {
-			j.ends[k] = .Failed
-			return
-		}
-		start_rel(sm, start)
-		j.ends[k] = run_rel(j.src, sm, stop, j.lax_utf8, 0)
-	}, &job)
+	dispatch_rel_chunks(Abs_Pass, Rel_Pass, src, want, lax_utf8, opts.runner, &st0, sums, starts, ends, true, is_container, start_rel, run_rel, start_abs, run_abs)
 
 	if u64(st0.c) > limit {
 		return false
@@ -457,13 +467,6 @@ plan_chunks :: proc(
 	if tape.try_append(&plan.parts, build.Part{}) != nil || tape.try_append(&plan.seams, Seam{}) != nil {
 		return false
 	}
-	Job :: struct {
-		src:    []u8,
-		want:   int,
-		sums:   []Rel_Pass,
-		starts: []u64,
-		ends:   []Pass_End,
-	}
 	n := len(src)
 	allocator := plan.parts.allocator
 	starts_buf: [INLINE_META]u64 = ---
@@ -477,24 +480,12 @@ plan_chunks :: proc(
 		delete(heap_starts, allocator)
 		delete(heap_ends, allocator)
 	}
-	starts[0] = 0
-	job := Job{src = src, want = want, sums = sums, starts = starts, ends = ends}
-	tape.fan_job(runner, want, &job, proc(j: ^Job, k: int) {
-		cut := u64(len(j.src) / j.want * k)
-		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
-		sm := &j.sums[k]
-		if k > 0 {
-			run_rel_wrap :: #force_inline proc(src: []u8, st: ^Rel_Pass, stop: u64, _: bool, _: u64) -> Pass_End {
-				return run_rel(src, st, stop)
-			}
-			j.starts[k] = guess_start(j.src, sm, cut, stop, false, false, is_container, start_rel, run_rel_wrap)
-			if j.starts[k] == 0 {
-				return
-			}
-		}
-		start_rel(sm, j.starts[k])
-		j.ends[k] = run_rel(j.src, sm, stop)
-	})
+	run_rel_wrap :: #force_inline proc(src: []u8, st: ^Rel_Pass, stop: u64, _: bool, _: u64) -> Pass_End {
+		return run_rel(src, st, stop)
+	}
+	noop_start_abs :: #force_inline proc "contextless" (_: ^Abs_Pass, _: u64) {}
+	noop_run_abs :: #force_inline proc(_: []u8, _: ^Abs_Pass, _: u64, _: bool) -> Pass_End { return .Failed }
+	dispatch_rel_chunks(Abs_Pass, Rel_Pass, src, want, false, runner, nil, sums, starts, ends, false, is_container, start_rel, run_rel_wrap, noop_start_abs, noop_run_abs)
 	st: Abs_Pass = ---
 	start_abs(&st, 0)
 	chunks: for k := 0; k < want; k += 1 {

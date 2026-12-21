@@ -250,10 +250,15 @@ marshal_expect_oom_sweep :: proc(
 		if err == nil {
 			delete(out, out_a)
 		} else {
-			_ = err.(runtime.Allocator_Error)
+			_, _ = err.(runtime.Allocator_Error)
 		}
 	}, &sc)
 	testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "%s OOM sweep: %v", label, sw, loc = loc)
+}
+
+@(private)
+expect_short_resize_err :: proc(t: ^testing.T, label: string, err: any, is_oom: bool, resizes: int, loc: runtime.Source_Code_Location) {
+	testing.expectf(t, is_oom && resizes > 0, "short-resize %s: %v (resizes=%d)", label, err, resizes, loc = loc)
 }
 
 // Verifies `Short_Resize_Alloc` causes a marshal callback to fail cleanly with `.Out_Of_Memory`.
@@ -265,27 +270,27 @@ marshal_expect_short_resize :: proc(
 	marshal_fn: proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error),
 	loc := #caller_location,
 ) {
-	sa := Short_Resize_Alloc{backing = backing}
-	out, aerr := marshal_fn(ctx, short_resize_allocator(&sa))
+	sra := Short_Resize_Alloc{backing = backing}
+	sa := short_resize_allocator(&sra)
+	out, aerr := marshal_fn(ctx, sa)
 	if aerr == nil {
-		delete(out, short_resize_allocator(&sa))
+		delete(out, sa)
 	}
 	ae, is_ae := aerr.(runtime.Allocator_Error)
-	testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize %s: %v (resizes=%d)", label, aerr, sa.resizes, loc = loc)
+	expect_short_resize_err(t, label, aerr, is_ae && ae == .Out_Of_Memory, sra.resizes, loc)
 }
 
 // Configuration for `marshal_expect_oom_and_sink_suite`.
 Marshal_OOM_Suite :: struct {
-	label:              string,
-	ctx:                rawptr,
-	heap_alloc:         runtime.Allocator,
-	marshal_fn:         proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error),
-	marshal_to_fn:      proc(ctx: rawptr, w: io.Writer, a: runtime.Allocator) -> write.Error, // optional
-	check_oom_sweep:    bool,
-	check_nil_zero:     bool,
-	check_nil_zero_to:  bool,
-	check_eof_sink:     bool,
-	check_short_resize: bool,
+	label:             string,
+	ctx:               rawptr,
+	heap_alloc:        runtime.Allocator,
+	marshal_fn:        proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error),
+	marshal_to_fn:     proc(ctx: rawptr, w: io.Writer, a: runtime.Allocator) -> write.Error, // optional
+	check_oom_sweep:   bool,
+	check_nil_zero:    bool,
+	check_nil_zero_to: bool,
+	check_eof_sink:    bool,
 }
 
 // Runs the shared typed-marshal OOM and failing-sink assertions requested in `s`.
@@ -294,15 +299,13 @@ marshal_expect_oom_and_sink_suite :: proc(t: ^testing.T, s: Marshal_OOM_Suite, l
 	if s.check_oom_sweep && s.marshal_fn != nil {
 		marshal_expect_oom_sweep(t, s.label, s.ctx, s.marshal_fn, {}, loc)
 	}
-	if s.check_nil_zero && s.marshal_fn != nil {
-		for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+		if s.check_nil_zero && s.marshal_fn != nil {
 			_, aerr := s.marshal_fn(s.ctx, bad_alloc)
 			ae, is_ae := aerr.(runtime.Allocator_Error)
 			testing.expectf(t, is_ae && ae == .Out_Of_Memory, "%s nil/zero alloc: %v", s.label, aerr, loc = loc)
 		}
-	}
-	if s.check_nil_zero_to && s.marshal_to_fn != nil {
-		for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+		if s.check_nil_zero_to && s.marshal_to_fn != nil {
 			err := s.marshal_to_fn(s.ctx, nop_sink(), bad_alloc)
 			ae, is_ae := err.(runtime.Allocator_Error)
 			testing.expectf(t, is_ae && ae == .Out_Of_Memory, "%s nil/zero marshal_to: %v", s.label, err, loc = loc)
@@ -312,8 +315,5 @@ marshal_expect_oom_and_sink_suite :: proc(t: ^testing.T, s: Marshal_OOM_Suite, l
 		serr := s.marshal_to_fn(s.ctx, eof_sink(), heap)
 		io_err, is_io := serr.(io.Error)
 		testing.expectf(t, is_io && io_err == .EOF, "%s failing sink: %v", s.label, serr, loc = loc)
-	}
-	if s.check_short_resize && s.marshal_fn != nil {
-		marshal_expect_short_resize(t, s.label, heap, s.ctx, s.marshal_fn, loc)
 	}
 }

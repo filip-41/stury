@@ -904,13 +904,8 @@ value_to_document_preserves_non_finite_dates_and_facts :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	ta: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&ta, context.allocator)
-	defer {
-		testing.expect_value(t, len(ta.allocation_map), 0)
-		testing.expect_value(t, len(ta.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&ta)
-	}
-	alloc := mem.tracking_allocator(&ta)
+	alloc := tracking_init(&ta)
+	defer tracking_done(t, &ta)
 
 	h: query.Heap
 	query.heap_init(&h, alloc)
@@ -1809,12 +1804,12 @@ value_doc_facts_and_materialized_bool_markup :: proc(t: ^testing.T) {
 	mr := tape.Reader{doc = &mdoc}
 	an, _ := tape.member(mr, tape.ROOT, "a")
 	bn, _ := tape.member(mr, tape.ROOT, "b")
-	atxt, aok := tape.markup_content(&mdoc, an, context.allocator)
-	btxt, bok := tape.markup_content(&mdoc, bn, context.allocator)
+	atxt, amst := tape.markup_content(&mdoc, an, context.allocator)
+	btxt, bmst := tape.markup_content(&mdoc, bn, context.allocator)
 	defer delete(atxt)
 	defer delete(btxt)
-	testing.expect(t, aok && atxt == "true", atxt)
-	testing.expect(t, bok && btxt == "false", btxt)
+	testing.expect(t, amst == .Ok && atxt == "true", atxt)
+	testing.expect(t, bmst == .Ok && btxt == "false", btxt)
 
 	// 3. `encode_hook("yaml:stream")` does not duplicate `---` when a YAML chunk already begins with `---` or `%YAML`.
 	arr, ast := query.make_array(&h, 2)
@@ -1834,4 +1829,19 @@ value_doc_facts_and_materialized_bool_markup :: proc(t: ^testing.T) {
 	ys := query.text_of(enc)
 	testing.expect(t, !strings.contains(ys, "---\n---"), ys)
 	testing.expect(t, strings.contains(ys, "a: 1") && strings.contains(ys, "b: 2"), ys)
+
+	// G226-F01: HCL root refusal message; G250-F01: XML repeated-name RFC 6902 patch value groups duplicates.
+	arr_doc, _ := json.build(transmute([]u8)string(`[1]`))
+	defer tape.destroy(&arr_doc)
+	_, _, hcl_err := hcl.write(&arr_doc, .Hcl)
+	testing.expect_value(t, engine.write_refusal_message(hcl_err.(write.Refused), &arr_doc, hcl.Spec.Hcl), "HCL root must be an object")
+	xd1, _ := xml.build(transmute([]u8)string(`<r><x>1</x></r>`))
+	xd2, _ := xml.build(transmute([]u8)string(`<r><x>1</x><y>a</y><y>b</y></r>`))
+	defer tape.destroy(&xd1)
+	defer tape.destroy(&xd2)
+	patch, _ := diff.diff_to_patch(&xd1, &xd2, {})
+	defer diff.destroy_patch(&patch)
+	pjson, _, _, pok := engine.write_rfc6902_patch_json(&patch, {}, context.allocator)
+	defer delete(pjson)
+	testing.expect(t, pok && strings.contains(string(pjson), `["a","b"]`), string(pjson))
 }

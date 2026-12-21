@@ -7,9 +7,10 @@ import "stury:lib/core/tape"
 // RowGroup min/max/null_count statistics pushdown and predicate resolution.
 
 @(private, require_results)
-column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statistics, num_rows: i64, pred: tape.Col_Pred, lax_utf8 := false) -> bool {
-	all_null := st.has_null_count && st.null_count >= num_rows
-	no_nulls := st.has_null_count && st.null_count == 0
+column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statistics, num_rows: i64, pred: tape.Col_Pred, lax_utf8 := false, col_order := Column_Order.Unknown) -> bool {
+	valid_nc := st.has_null_count && st.null_count >= 0 && st.null_count <= num_rows
+	all_null := valid_nc && st.null_count == num_rows
+	no_nulls := valid_nc && st.null_count == 0
 	if pred.op == .Is_Null {
 		return !no_nulls
 	}
@@ -24,7 +25,7 @@ column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statisti
 	}
 	// Formatted logical types (Date/Time/Timestamp/Decimal/UUID) are formatted into text;
 	// stay conservative unless comparing raw numeric/string physical values.
-	if needs_logical_int_format(se) || is_decimal_col(se) || is_uuid_col(se) {
+	if needs_logical_int_format(se) || is_uuid_col(se) {
 		return true
 	}
 
@@ -32,47 +33,47 @@ column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statisti
 	case .Int32:
 		if len(st.min_value) < 4 || len(st.max_value) < 4 { return true }
 		if is_unsigned_column(se) {
-			if st.is_legacy { return true }
+			if st.is_legacy || col_order != .Type_Defined { return true }
 			mn := u64(u32(intrinsics.unaligned_load((^u32le)(raw_data(st.min_value)))))
 			mx := u64(u32(intrinsics.unaligned_load((^u32le)(raw_data(st.max_value)))))
-			return eval_range_u64(mn, mx, no_nulls, pred.op, pred.value)
+			return eval_range_int(u64, mn, mx, no_nulls, pred.op, pred.value)
 		}
 		mn := i64(i32(intrinsics.unaligned_load((^i32le)(raw_data(st.min_value)))))
 		mx := i64(i32(intrinsics.unaligned_load((^i32le)(raw_data(st.max_value)))))
-		return eval_range_i64(mn, mx, no_nulls, pred.op, pred.value)
+		return eval_range_int(i64, mn, mx, no_nulls, pred.op, pred.value)
 	case .Int64:
 		if len(st.min_value) < 8 || len(st.max_value) < 8 { return true }
 		if is_unsigned_column(se) {
-			if st.is_legacy { return true }
+			if st.is_legacy || col_order != .Type_Defined { return true }
 			mn := u64(intrinsics.unaligned_load((^u64le)(raw_data(st.min_value))))
 			mx := u64(intrinsics.unaligned_load((^u64le)(raw_data(st.max_value))))
-			return eval_range_u64(mn, mx, no_nulls, pred.op, pred.value)
+			return eval_range_int(u64, mn, mx, no_nulls, pred.op, pred.value)
 		}
 		mn := i64(intrinsics.unaligned_load((^i64le)(raw_data(st.min_value))))
 		mx := i64(intrinsics.unaligned_load((^i64le)(raw_data(st.max_value))))
-		return eval_range_i64(mn, mx, no_nulls, pred.op, pred.value)
+		return eval_range_int(i64, mn, mx, no_nulls, pred.op, pred.value)
 	case .Float:
-		if st.is_legacy { return true }
+		if st.is_legacy || col_order != .Type_Defined { return true }
 		if len(st.min_value) < 4 || len(st.max_value) < 4 { return true }
 		mn := f64(transmute(f32)u32(intrinsics.unaligned_load((^u32le)(raw_data(st.min_value)))))
 		mx := f64(transmute(f32)u32(intrinsics.unaligned_load((^u32le)(raw_data(st.max_value)))))
-		return eval_range_f64(mn, mx, no_nulls, pred.op, pred.value)
+		return eval_range_f64(mn, mx, pred.op, pred.value)
 	case .Double:
-		if st.is_legacy { return true }
+		if st.is_legacy || col_order != .Type_Defined { return true }
 		if len(st.min_value) < 8 || len(st.max_value) < 8 { return true }
 		mn := transmute(f64)u64(intrinsics.unaligned_load((^u64le)(raw_data(st.min_value))))
 		mx := transmute(f64)u64(intrinsics.unaligned_load((^u64le)(raw_data(st.max_value))))
-		return eval_range_f64(mn, mx, no_nulls, pred.op, pred.value)
+		return eval_range_f64(mn, mx, pred.op, pred.value)
 	case .Boolean:
 		if len(st.min_value) < 1 || len(st.max_value) < 1 { return true }
 		mn := i64(1 if st.min_value[0] != 0 else 0)
 		mx := i64(1 if st.max_value[0] != 0 else 0)
 		if bv, ok := pred.value.(bool); ok {
-			return eval_range_i64(mn, mx, no_nulls, pred.op, i64(1 if bv else 0))
+			return eval_range_int(i64, mn, mx, no_nulls, pred.op, i64(1 if bv else 0))
 		}
 		return true
 	case .Byte_Array:
-		if st.is_legacy || (lax_utf8 && schema_element_is_utf8(se)) { return true }
+		if st.is_legacy || col_order != .Type_Defined || (lax_utf8 && schema_element_is_utf8(se)) { return true }
 		sv, ok := pred.value.(string)
 		if !ok { return true }
 		return eval_range_ord(string(st.min_value), string(st.max_value), sv, no_nulls, pred.op)
@@ -82,6 +83,7 @@ column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statisti
 
 @(private = "file", require_results)
 eval_range_ord :: #force_inline proc "contextless" (mn, mx, v: $T, no_nulls: bool, op: tape.Col_Op) -> bool {
+	if mn > mx { return true }
 	#partial switch op {
 	case .Eq: return v >= mn && v <= mx
 	case .Ne: return !(no_nulls && mn == mx && mn == v)
@@ -94,23 +96,40 @@ eval_range_ord :: #force_inline proc "contextless" (mn, mx, v: $T, no_nulls: boo
 }
 
 @(private = "file", require_results)
-eval_range_i64 :: proc "contextless" (mn, mx: i64, no_nulls: bool, op: tape.Col_Op, val: tape.Col_Value) -> bool {
-	v: i64
+eval_range_int :: proc "contextless" ($T: typeid, mn, mx: T, no_nulls: bool, op: tape.Col_Op, val: tape.Col_Value) -> bool {
+	Other :: u64 when T == i64 else i64
+	v: T
 	#partial switch x in val {
-	case i64: v = x
-	case u64:
-		if x > u64(max(i64)) {
-			#partial switch op {
-			case .Eq, .Gt, .Ge: return false
-			case .Ne, .Lt, .Le: return true
+	case T: v = x
+	case Other:
+		when T == u64 {
+			if x < 0 {
+				#partial switch op {
+				case .Eq, .Lt, .Le: return false
+				case .Ne, .Gt, .Ge: return true
+				}
+			}
+			v = u64(x)
+		} else {
+			if x > u64(max(i64)) {
+				#partial switch op {
+				case .Eq, .Gt, .Ge: return false
+				case .Ne, .Lt, .Le: return true
+				}
+			}
+			v = i64(x)
+		}
+	case f64:
+		when T == i64 {
+			if math.is_nan(x) || math.abs(x) >= 9_007_199_254_740_992.0 || mn <= -(i64(1) << 53) || mx >= (i64(1) << 53) {
+				return true
+			}
+		} else {
+			if math.is_nan(x) || math.abs(x) >= 9_007_199_254_740_992.0 || mx >= (u64(1) << 53) {
+				return true
 			}
 		}
-		v = i64(x)
-	case f64:
-		if math.is_nan(x) || math.abs(x) >= 9_007_199_254_740_992.0 || mn <= -(i64(1) << 53) || mx >= (i64(1) << 53) {
-			return true
-		}
-		return eval_range_f64(f64(mn), f64(mx), no_nulls, op, val)
+		return eval_range_f64(f64(mn), f64(mx), op, val, allow_nan = false, no_nulls = no_nulls)
 	case:
 		return true
 	}
@@ -118,32 +137,7 @@ eval_range_i64 :: proc "contextless" (mn, mx: i64, no_nulls: bool, op: tape.Col_
 }
 
 @(private = "file", require_results)
-eval_range_u64 :: proc "contextless" (mn, mx: u64, no_nulls: bool, op: tape.Col_Op, val: tape.Col_Value) -> bool {
-	v: u64
-	#partial switch x in val {
-	case u64: v = x
-	case i64:
-		if x < 0 {
-			#partial switch op {
-			case .Eq, .Lt, .Le: return false
-			case .Ne, .Gt, .Ge: return true
-			}
-		}
-		v = u64(x)
-	case f64:
-		if math.is_nan(x) || math.abs(x) >= 9_007_199_254_740_992.0 || mx >= (u64(1) << 53) {
-			return true
-		}
-		return eval_range_f64(f64(mn), f64(mx), no_nulls, op, val)
-	case:
-		return true
-	}
-	return eval_range_ord(mn, mx, v, no_nulls, op)
-}
-
-@(private = "file", require_results)
-eval_range_f64 :: proc "contextless" (mn, mx: f64, no_nulls: bool, op: tape.Col_Op, val: tape.Col_Value) -> bool {
-	_ = no_nulls
+eval_range_f64 :: proc "contextless" (mn, mx: f64, op: tape.Col_Op, val: tape.Col_Value, allow_nan := true, no_nulls := false) -> bool {
 	if math.is_nan(mn) || math.is_nan(mx) {
 		return true
 	}
@@ -165,10 +159,10 @@ eval_range_f64 :: proc "contextless" (mn, mx: f64, no_nulls: bool, op: tape.Col_
 	if math.is_nan(v) {
 		return true
 	}
-	if op == .Ne {
+	if op == .Ne && allow_nan {
 		return true // Parquet float/double min/max ignore NaN rows, which satisfy `NaN != v`.
 	}
-	return eval_range_ord(mn, mx, v, false, op)
+	return eval_range_ord(mn, mx, v, no_nulls && !allow_nan, op)
 }
 
 @(private)
@@ -179,13 +173,13 @@ Resolved_Pred :: struct {
 }
 
 // True iff `pred` can be evaluated soundly against `se` without type-mismatch or logical-formatting divergence.
-@(private, require_results)
+@(private = "file", require_results)
 pred_matches_schema_elem :: proc "contextless" (se: ^Schema_Element, pred: tape.Col_Pred) -> bool {
-	if needs_logical_int_format(se) || is_decimal_col(se) || is_uuid_col(se) {
-		return false
-	}
 	if pred.op == .Is_Null || pred.op == .Is_Not_Null {
 		return true
+	}
+	if needs_logical_int_format(se) || is_uuid_col(se) {
+		return false
 	}
 	kind: tape.Col_Scalar_Kind
 	#partial switch se.phys_type {
@@ -247,7 +241,7 @@ resolve_stat_preds :: #force_no_inline proc "contextless" (
 
 // Returns false iff `rg`'s column statistics prove no row in `rg` can satisfy `preds`.
 @(private, require_results)
-resolved_rg_may_match :: proc "contextless" (rg: ^Row_Group, tree: ^Schema_Tree, preds: []Resolved_Pred, lax_utf8 := false) -> bool {
+resolved_rg_may_match :: proc "contextless" (rg: ^Row_Group, tree: ^Schema_Tree, preds: []Resolved_Pred, lax_utf8 := false, column_orders: []Column_Order = nil) -> bool {
 	if len(preds) == 0 {
 		return true
 	}
@@ -262,7 +256,8 @@ resolved_rg_may_match :: proc "contextless" (rg: ^Row_Group, tree: ^Schema_Tree,
 		if !cc.has_meta || !cc.meta_data.has_statistics {
 			continue
 		}
-		if !column_stats_may_match(tree.leaves[rp.leaf_idx].elem, &cc.meta_data.statistics, rg.num_rows, rp.pred, lax_utf8) {
+		co := column_orders[rp.leaf_idx] if rp.leaf_idx < len(column_orders) else Column_Order.Unknown
+		if !column_stats_may_match(tree.leaves[rp.leaf_idx].elem, &cc.meta_data.statistics, rg.num_rows, rp.pred, lax_utf8, co) {
 			return false
 		}
 	}

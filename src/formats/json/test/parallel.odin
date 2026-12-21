@@ -202,7 +202,7 @@ parts_build_on_pools :: proc(t: ^testing.T) {
 	worker_counts := [?]int{1, 2, 3, 4, 8}
 	pools: [len(worker_counts)]host.Pool
 	for workers, wi in worker_counts {
-		host.pool_init(&pools[wi], workers)
+		testing.expect(t, host.pool_init(&pools[wi], workers) == nil)
 	}
 	defer for &pool in pools {
 		host.pool_destroy(&pool)
@@ -235,7 +235,7 @@ parts_allocate_on_the_calling_thread :: proc(t: ^testing.T) {
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 0xa11c)
 	pool: host.Pool
-	host.pool_init(&pool, 4)
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
 	defer host.pool_destroy(&pool)
 	for spec in json.Spec {
 		if !testkit.parallel_expect_caller_only(t, json.reads(spec), json.as(spec), seam_text(spec, int(spec), 300), {}, &pool.runner, 300) {
@@ -356,9 +356,7 @@ parts_of_a_seam_heavy_text_build_as_one_thread :: proc(t: ^testing.T) {
 segments_dups_parallel_with_budget_has_no_race :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	pool: host.Pool
-	if host.pool_init(&pool, 4) != nil {
-		return
-	}
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
 	defer host.pool_destroy(&pool)
 	b := strings.builder_make(context.temp_allocator)
 	defer free_all(context.temp_allocator)
@@ -502,17 +500,18 @@ free_items :: proc(items: []Log_Item, borrow: bool, a: runtime.Allocator) {
 @(test)
 parallel_json_validate_equals_serial :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	worker_counts := [?]int{1, 2, 4, 18}
+	pools: [len(worker_counts)]host.Pool
+	for w, wi in worker_counts { testing.expect(t, host.pool_init(&pools[wi], w) == nil) }
+	defer for &p in pools { host.pool_destroy(&p) }
 	for spec in json.Spec {
 		src := make_large_json_array(6000, spec, true)
 		defer delete(src)
 		want := json.validate(src, spec)
 		testing.expectf(t, want == nil, "%v valid serial err: %v", spec, want)
-		for workers in ([]int{1, 2, 4, 18}) {
-			pool: host.Pool
-			_ = host.pool_init(&pool, workers)
-			defer host.pool_destroy(&pool)
+		for &pool, wi in pools {
 			got := json.validate(src, spec, {runner = &pool.runner})
-			testing.expectf(t, got == want, "%v w=%d valid: got=%v want=%v", spec, workers, got, want)
+			testing.expectf(t, got == want, "%v w=%d valid: got=%v want=%v", spec, worker_counts[wi], got, want)
 		}
 		// Inject faults in early, middle, and late positions.
 		for frac in ([]int{10, 50, 90}) {
@@ -529,10 +528,7 @@ parallel_json_validate_equals_serial :: proc(t: ^testing.T) {
 			}
 			want_err := json.validate(bad, spec)
 			testing.expectf(t, want_err != nil, "%v frac=%d expected fault", spec, frac)
-			pool: host.Pool
-			_ = host.pool_init(&pool, 4)
-			defer host.pool_destroy(&pool)
-			got_err := json.validate(bad, spec, {runner = &pool.runner})
+			got_err := json.validate(bad, spec, {runner = &pools[2].runner})
 			testing.expectf(t, got_err == want_err, "%v frac=%d fault mismatch: got=%v want=%v", spec, frac, got_err, want_err)
 		}
 	}
@@ -541,6 +537,10 @@ parallel_json_validate_equals_serial :: proc(t: ^testing.T) {
 @(test)
 parallel_json_records_equal_serial :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	worker_counts := [?]int{1, 2, 4, 18}
+	pools: [len(worker_counts)]host.Pool
+	for w, wi in worker_counts { testing.expect(t, host.pool_init(&pools[wi], w) == nil) }
+	defer for &p in pools { host.pool_destroy(&p) }
 	path := []tape.Step{tape.Name("status")}
 	demand, _ := tape.demand_of({path, {tape.Name("service")}})
 	defer tape.destroy_demand(&demand)
@@ -573,10 +573,8 @@ parallel_json_records_equal_serial :: proc(t: ^testing.T) {
 			defer delete(ssdocs)
 			ssn := json.records_scan(&rss, &demand, ssout, ssdocs)
 
-			for workers in ([]int{1, 2, 4, 18}) {
-				pool: host.Pool
-				_ = host.pool_init(&pool, workers)
-				defer host.pool_destroy(&pool)
+			for &pool, wi in pools {
+				workers := worker_counts[wi]
 
 				// Parallel validate (both full batch and tiny batch of 2 to test partial-batch resume!)
 				for cap in ([]int{16, 2}) {
@@ -651,6 +649,10 @@ parallel_json_records_equal_serial :: proc(t: ^testing.T) {
 @(test)
 parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	worker_counts := [?]int{1, 2, 4, 18}
+	pools: [len(worker_counts)]host.Pool
+	for w, wi in worker_counts { testing.expect(t, host.pool_init(&pools[wi], w) == nil) }
+	defer for &p in pools { host.pool_destroy(&p) }
 	for spec in json.Spec {
 		// Both root array and nested envelope spine array (> 512 KiB so parallel triggers naturally).
 		root_src := make_large_json_array(5500, spec, false)
@@ -670,10 +672,8 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 		testing.expect(t, json.unmarshal(env_src, &want_env, spec, allocator = ref_alloc) == nil)
 
 		// Test thread counts 1, 2, 4, 18 across arena, heap, borrow & copy, and .Refuse!
-		for workers in ([]int{1, 2, 4, 18}) {
-			pool: host.Pool
-			_ = host.pool_init(&pool, workers)
-			defer host.pool_destroy(&pool)
+		for &pool, wi in pools {
+			workers := worker_counts[wi]
 			for borrow in ([]bool{false, true}) {
 				// 1. Virtual Arena (`.Blocks` class)
 				va: mem.Dynamic_Arena
@@ -707,9 +707,7 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 	// Test all remaining allocator classes: mem.Arena, temp_allocator, Tracking_Allocator, unknown custom allocator.
 	src := make_large_json_array(5500, .Json, true)
 	defer delete(src)
-	pool: host.Pool
-	_ = host.pool_init(&pool, 4)
-	defer host.pool_destroy(&pool)
+	pool := &pools[2]
 
 	// Tracking_Allocator (must fall back safely to serial with zero leaks / zero races)
 	{
@@ -844,22 +842,22 @@ parallel_records_scratch_oom_quarantine_and_json5_seq :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Build a large NDJSON payload with deep nesting (> WALK_LEVELS = 32) so workers allocate from `opts.scratch`.
+	// Build a large NDJSON payload with deep nesting (> WALK_LEVELS) so workers allocate from `opts.scratch`.
 	b := strings.builder_make()
 	defer strings.builder_destroy(&b)
 	for i in 0 ..< 1600 {
 		if i % 400 == 100 {
 			fmt.sbprintf(&b, "{{\"id\":%d,\"bad\":!!!}}\n", i)
 		} else if i % 40 == 0 {
-			// Deeply nested (40 levels) to force walk stack growth on `opts.scratch`.
+			// Deeply nested (WALK_LEVELS + 16 levels) to force walk stack growth on `opts.scratch`.
 			strings.write_string(&b, `{"id":`)
 			fmt.sbprintf(&b, "%d", i)
 			strings.write_string(&b, `,"deep":`)
-			for _ in 0 ..< 40 {
+			for _ in 0 ..< json.WALK_LEVELS + 16 {
 				strings.write_byte(&b, '[')
 			}
 			strings.write_byte(&b, '1')
-			for _ in 0 ..< 40 {
+			for _ in 0 ..< json.WALK_LEVELS + 16 {
 				strings.write_byte(&b, ']')
 			}
 			strings.write_string(&b, "}\n")
@@ -870,7 +868,7 @@ parallel_records_scratch_oom_quarantine_and_json5_seq :: proc(t: ^testing.T) {
 	src := transmute([]u8)strings.to_string(b)
 
 	pool: host.Pool
-	_ = host.pool_init(&pool, 4)
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
 	defer host.pool_destroy(&pool)
 
 	// Shared non-thread-safe `mem.Arena` as `opts.scratch` across parallel scan/next/validate (TSan-verified).
@@ -1014,7 +1012,7 @@ parallel_records_validate_mid_chunk_split :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	pool: host.Pool
-	host.pool_init(&pool, 4)
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
 	defer host.pool_destroy(&pool)
 
 	b := strings.builder_make(context.temp_allocator)
@@ -1023,13 +1021,10 @@ parallel_records_validate_mid_chunk_split :: proc(t: ^testing.T) {
 	n_lines :: 8000
 	for idx in 0 ..< n_lines {
 		switch idx {
-		case 10, 40, 80, 120, 200, 400, 700, 1000, 1300, 1600, 1900:
-			fmt.sbprintf(&b, "{{\"id\":%d,\"bad\":}}\n", idx)
-		case 2100, 2200, 2300, 2400, 2500, 2700, 2900, 3100, 3400, 3700, 3900:
-			fmt.sbprintf(&b, "{{\"id\":%d,\"bad\":}}\n", idx)
-		case 4200, 4500, 4800, 5100, 5400, 5700:
-			fmt.sbprintf(&b, "{{\"id\":%d,\"bad\":}}\n", idx)
-		case 6200, 6500, 6800, 7100, 7400, 7700:
+		case 10, 40, 80, 120, 200, 400, 700, 1000, 1300, 1600, 1900,
+		     2100, 2200, 2300, 2400, 2500, 2700, 2900, 3100, 3400, 3700, 3900,
+		     4200, 4500, 4800, 5100, 5400, 5700,
+		     6200, 6500, 6800, 7100, 7400, 7700:
 			fmt.sbprintf(&b, "{{\"id\":%d,\"bad\":}}\n", idx)
 		case:
 			fmt.sbprintf(&b, "{{\"id\":%d,\"ok\":true}}\n", idx)
@@ -1038,22 +1033,21 @@ parallel_records_validate_mid_chunk_split :: proc(t: ^testing.T) {
 	src := transmute([]u8)strings.to_string(b)
 	testing.expectf(t, len(src) >= 128 << 10, "expected >= 128 KiB input, got %d", len(src))
 
+	drain := proc(r: ^json.Records, dst: ^[dynamic]tape.Record) {
+		for {
+			buf: [4]tape.Record
+			n := json.records_validate(r, buf[:])
+			for rec in buf[:n] { append(dst, rec) }
+			if n < len(buf) { break }
+		}
+	}
 	// Serial reference (with quarantine enabled to compare both emitted records and Bad_Record payloads).
 	ser_q := make([dynamic]tape.Bad_Record, context.temp_allocator)
 	r_ser := json.records_open(src, .Lines, .Json)
 	defer tape.destroy_records(&r_ser)
 	r_ser.quarantine = &ser_q
 	ser_recs := make([dynamic]tape.Record, context.temp_allocator)
-	for {
-		buf: [4]tape.Record
-		n := json.records_validate(&r_ser, buf[:])
-		for rec in buf[:n] {
-			append(&ser_recs, rec)
-		}
-		if n < len(buf) {
-			break
-		}
-	}
+	drain(&r_ser, &ser_recs)
 	testing.expect_value(t, r_ser.err, nil)
 	testing.expect_value(t, len(ser_recs), 34)
 	testing.expect_value(t, len(ser_q), 34)
@@ -1067,16 +1061,7 @@ parallel_records_validate_mid_chunk_split :: proc(t: ^testing.T) {
 			r_par.quarantine = &par_q
 		}
 		par_recs := make([dynamic]tape.Record, context.temp_allocator)
-		for {
-			buf: [4]tape.Record
-			n := json.records_validate(&r_par, buf[:])
-			for rec in buf[:n] {
-				append(&par_recs, rec)
-			}
-			if n < len(buf) {
-				break
-			}
-		}
+		drain(&r_par, &par_recs)
 		testing.expectf(t, r_par.err == nil && r_par.index == r_ser.index && r_par.pos == r_ser.pos, "q=%v final cursor mismatch: err=%v idx=%d/%d pos=%d/%d", with_quarantine, r_par.err, r_par.index, r_ser.index, r_par.pos, r_ser.pos)
 		testing.expectf(t, len(par_recs) == len(ser_recs), "q=%v bad count mismatch: %d vs %d", with_quarantine, len(par_recs), len(ser_recs))
 		for k in 0 ..< min(len(par_recs), len(ser_recs)) {
@@ -1156,9 +1141,7 @@ parallel_nil_scratch_falls_back_cleanly :: proc(t: ^testing.T) {
 	payload := transmute([]u8)strings.to_string(sb)
 
 	pool: host.Pool
-	if host.pool_init(&pool, 2) != nil {
-		return
-	}
+	testing.expect(t, host.pool_init(&pool, 2) == nil)
 	defer host.pool_destroy(&pool)
 
 	verr := json.validate(payload, .Json, {runner = &pool.runner, scratch = mem.nil_allocator()})
@@ -1197,4 +1180,27 @@ json5_spine_unquoted_and_single_quoted_keys :: proc(t: ^testing.T) {
 			testing.expectf(t, levels >= 1, "%s: levels=%d", c.name, levels)
 		}
 	}
+}
+
+@(test)
+json_spine_finds_bulk_array :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	big := strings.repeat("1,", 3000, context.temp_allocator)
+	// Root array
+	at, levels, ok := json.spine(transmute([]u8)string("[1,2,3]"))
+	testing.expectf(t, ok && at == 0 && levels == 0, "root: %v %v %v", at, levels, ok)
+	// Nested spine past small side members
+	nested := fmt.tprintf(`{{"meta":{{"v":1}},"items":[%s0]}}`, big)
+	at, levels, ok = json.spine(transmute([]u8)nested)
+	testing.expectf(t, ok && levels == 1 && nested[at] == '[', "nested: at=%d levels=%d ok=%v", at, levels, ok)
+	// Small array inside object (< SIDE_BYTES) has no spine
+	_, _, ok = json.spine(transmute([]u8)string(`{"a":[1]}`))
+	testing.expectf(t, !ok, "small nested should not be spine")
+	// Scalar root has no spine
+	_, _, ok = json.spine(transmute([]u8)string(`42`))
+	testing.expectf(t, !ok, "scalar should not be spine")
+	// JSONC with comments
+	commented := fmt.tprintf(`/* hdr */ {{"k":"v", /* c */ "rows":[%s0]}}`, big)
+	at, levels, ok = json.spine(transmute([]u8)commented, .Jsonc)
+	testing.expectf(t, ok && levels == 1 && commented[at] == '[', "jsonc spine: %v %v %v", at, levels, ok)
 }

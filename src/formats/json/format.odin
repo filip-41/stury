@@ -17,28 +17,22 @@ reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
 @(private)
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	if at == tape.ROOT {
-		return doc.root_close, true
+		if len(doc.nodes) > 0 && doc.root_close > doc.nodes[at].lo && doc.root_close <= u64(len(doc.src)) {
+			return doc.root_close, true
+		}
+		return 0, false
 	}
-	if .Held in doc.flags {
+	if .Held in doc.flags || doc.flags & {.Cut, .Stopped} != {} {
 		return 0, false
 	}
 	closes := 1
 	last := at
 	for {
 		node := doc.nodes[last]
-		end := last + tape.Node_Index(node.n)
 		if node.kind < .Array || node.n == 1 {
 			break
 		}
-		k := last + 1
-		for {
-			after := tape.node_after(doc, k)
-			if after == end {
-				break
-			}
-			k = after
-		}
-		last = k
+		last = tape.last_child(doc, last)
 		if doc.nodes[last].kind > .Plain {
 			closes += 1
 		}
@@ -46,25 +40,43 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 	t := doc.nodes[last]
 	p := t.lo + 1
 	if t.kind <= .Plain {
-		_, tail := quotes(doc.src, t)
+		_, tail := tape.bounds_string_quoted(doc.src, t)
 		p = t.lo + u64(t.n) + u64(tail)
 	}
 	src := doc.src
+	json5 := doc.format == &FORMATS[.Json5]
+	extra := 0
 	for p < u64(len(src)) {
 		switch src[p] {
 		case ']', '}':
 			p += 1
-			if closes -= 1; closes == 0 {
+			if extra > 0 {
+				extra -= 1
+			} else if closes -= 1; closes == 0 {
 				return p, true
 			}
+		case '[', '{':
+			extra += 1
+			p += 1
+		case '"', '\'':
+			q := src[p]
+			p += 1
+			if q == '"' || json5 {
+				for p < u64(len(src)) && src[p] != q {
+					p += 2 if src[p] == '\\' else 1
+				}
+				if p < u64(len(src)) {
+					p += 1
+				}
+			}
 		case '/':
-			end, ok := skip_json_comment(src, p, u64(len(src)), doc.format == &FORMATS[.Json5])
+			end, ok := skip_json_comment(src, p, u64(len(src)), json5)
 			p = end if ok else p + 1
 		case:
 			p += 1
 		}
 	}
-	return u64(len(src)), true
+	return 0, false
 }
 
 // The size in bytes of a buffer that holds the decoded text of node `t`: its span, since an escape decodes to no more
@@ -74,5 +86,5 @@ decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext)
 	if t.kind == .Number {
 		return number5_room(src, t)
 	}
-	return int(t.n) * (3 if t.spelling & tape.SPELLING_LAX != 0 else 1)
+	return tape.room_lax(src, t, nil)
 }

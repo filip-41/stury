@@ -8,17 +8,17 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 import "stury:lib/ops/typed"
 
-// Multi-threaded `validate`, `build`, and root-array `unmarshal` over `Part_Plan`.
+// Multi-threaded `validate`, `build`, and root-array `unmarshal` over `binary.Plan`.
 
 @(private)
 validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> tape.Error {
 	if validate_single_pass(src, S, opts, caller) {
 		return nil
 	}
-	plan_fn :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
+	plan_fn :: proc(src: []u8, want: int, plan: ^binary.Plan, runner: ^tape.Runner) -> bool {
 		return plan_parts(src, S, want, plan, runner)
 	}
-	walk_fn :: proc "contextless" (src: []u8, from, to: int, opts: Options, plan: ^Part_Plan, k: int, h: ^hook.No_Hooks, regs: ^hook.Regs) -> (hook.Walk_Result, bool) {
+	walk_fn :: proc "contextless" (src: []u8, from, to: int, opts: Options, plan: ^binary.Plan, k: int, h: ^hook.No_Hooks, regs: ^hook.Regs) -> (hook.Walk_Result, bool) {
 		return walk_part(src, from, to, S, opts, plan, k, h, regs, hook.no_hook)
 	}
 	fallback_fn :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -> tape.Error {
@@ -35,10 +35,10 @@ val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true,
 	virtual := sm.top if sm.d == 0 else sm.stack[0].frame
 	tail_items := INDEF_COUNT - (virtual & COUNT_MASK)
 	breaks := sm.breaks[0]
+	run_stop :: proc(src: []u8, st: ^Pass(S, false, true), stop: u64, lax_utf8: bool, stop_below_d: u64) -> binary.Pass_End {
+		return pass_run(src, S, false, true, st, stop, lax_utf8 = lax_utf8, stop_below_d = stop_below_d, STOP_AT_ITEM = false)
+	}
 	if breaks == 0 {
-		run_stop :: proc(src: []u8, st: ^Pass(S, false, true), stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End {
-			return pass_run(src, S, false, true, st, stop, lax_utf8 = lax_utf8, stop_below_d = stop_below_d)
-		}
 		return binary.val_carry_definite(src, st, sm, tail_items, limit, lax_utf8, COUNT_MASK, FLAG_OBJECT | FLAG_TAG, FLAG_INDEF, FLAG_TAG, key_is_due, run_stop)
 	}
 	for k in 0 ..= breaks {
@@ -64,21 +64,18 @@ val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true,
 			}
 		}
 	}
-	if sm.d > 0 && (st.d == 0 || st.top & FLAG_TAG != 0 || key_is_due(st.top)) {
-		return false, false
-	}
-	return true, false
+	return binary.val_carry_definite(src, st, sm, 0, limit, lax_utf8, COUNT_MASK, FLAG_OBJECT | FLAG_TAG, FLAG_INDEF, FLAG_TAG, key_is_due, run_stop)
 }
 
 @(private = "file")
 validate_single_pass :: #force_inline proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> bool {
 	start_abs :: #force_inline proc "contextless" (st: ^Pass(S, false, true), i: u64) { pass_start(st, i) }
 	start_rel :: #force_inline proc "contextless" (st: ^Pass(S, true, true), i: u64) { pass_start(st, i) }
-	run_abs :: proc(src: []u8, st: ^Pass(S, false, true), stop: u64, lax_utf8: bool) -> Pass_End {
-		return pass_run(src, S, false, true, st, stop, lax_utf8 = lax_utf8)
+	run_abs :: proc(src: []u8, st: ^Pass(S, false, true), stop: u64, lax_utf8: bool) -> binary.Pass_End {
+		return pass_run(src, S, false, true, st, stop, lax_utf8 = lax_utf8, STOP_AT_ITEM = false)
 	}
-	run_rel :: proc(src: []u8, st: ^Pass(S, true, true), stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End {
-		return pass_run(src, S, true, true, st, stop, lax_utf8 = lax_utf8, stop_below_d = stop_below_d)
+	run_rel :: proc(src: []u8, st: ^Pass(S, true, true), stop: u64, lax_utf8: bool, stop_below_d: u64) -> binary.Pass_End {
+		return pass_run(src, S, true, true, st, stop, lax_utf8 = lax_utf8, stop_below_d = stop_below_d, STOP_AT_ITEM = false)
 	}
 	carry :: proc(src: []u8, st: ^Pass(S, false, true), sm: ^Pass(S, true, true), limit: u64, lax_utf8: bool) -> (bool, bool) {
 		return val_carry_safe(src, st, sm, limit, lax_utf8)
@@ -88,10 +85,10 @@ validate_single_pass :: #force_inline proc(src: []u8, $S: Spec, opts: Options, c
 
 @(private)
 build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
-	plan_fn :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
+	plan_fn :: proc(src: []u8, want: int, plan: ^binary.Plan, runner: ^tape.Runner) -> bool {
 		return plan_parts(src, S, want, plan, runner)
 	}
-	walk_fn :: proc "contextless" (src: []u8, from, to: int, opts: Options, plan: ^Part_Plan, k: int, h: ^build.Builder, regs: ^hook.Regs) -> (hook.Walk_Result, bool) {
+	walk_fn :: proc "contextless" (src: []u8, from, to: int, opts: Options, plan: ^binary.Plan, k: int, h: ^build.Builder, regs: ^hook.Regs) -> (hook.Walk_Result, bool) {
 		return walk_part(src, from, to, S, opts, plan, k, h, regs, build.builder_hook_facts)
 	}
 	fallback_fn :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
@@ -102,7 +99,7 @@ build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 }
 
 @(private = "file")
-walk_part :: proc "contextless" (src: []u8, from, to: int, $S: Spec, opts: Options, plan: ^Part_Plan, k: int, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
+walk_part :: proc "contextless" (src: []u8, from, to: int, $S: Spec, opts: Options, plan: ^binary.Plan, k: int, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	W :: Walk(S, H, false, C)
 	run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
@@ -126,17 +123,17 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		head_len = 1
 	} else {
 		arg, hl, ok := pass_head(src, 0, src[0] & 31, S != .Cbor)
-		if !ok || arg == 0 {
+		if !ok || arg == 0 || arg > u64(len(src)) - hl {
 			return false
 		}
 		head_len = hl
 	}
 	H :: typed.Refusing_Reader when REFUSE else typed.Text_Reader
-	plan_fn :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
+	plan_fn :: proc(src: []u8, want: int, plan: ^binary.Plan, runner: ^tape.Runner) -> bool {
 		return plan_parts(src, S, want, plan, runner)
 	}
-	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^Part_Plan) -> Pass_End {
-		return pass_run(src, S, false, false, st, stop, plan)
+	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^binary.Plan) -> binary.Pass_End {
+		return pass_run(src, S, false, false, st, stop, plan, STOP_AT_ITEM = false)
 	}
 	walk_fn :: #force_inline proc "contextless" (src: []u8, from, to: int, end: bool, last_top: u64, opts: Options, hk: ^H, regs: ^hook.Regs) -> (tape.Error, bool) {
 		C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
@@ -146,7 +143,7 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		}
 		W :: Walk(S, H, false, C)
 		run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
-		return binary.walk_part_typed(W, Level(S), WALK_LEVELS, MAX_LEVELS, src, from, to, end, last_top, indefinite_frame(0), opts, hk, regs, &hk.sp, &RULES, DETAILS, walk_init, run_fn)
+		return binary.walk_part_typed(W, Level(S), WALK_LEVELS, MAX_LEVELS, src, from, to, end, last_top, indefinite_frame(0) if src[0] == 0x9f else INDEF_COUNT, opts, hk, regs, &hk.sp, &RULES, DETAILS, walk_init, run_fn)
 	}
 	return binary.unmarshal_parallel_list(src, target, T, &FORMATS[S], &RULES, TAG, head_len, H, Level(S), Pass(S, false), FLAG_OBJECT | FLAG_TAG, read, opts, caller, plan_fn, run_abs, walk_fn)
 }

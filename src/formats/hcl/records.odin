@@ -2,6 +2,7 @@ package hcl
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/codec/config"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -13,7 +14,6 @@ import "stury:lib/ops/build"
 
 Records :: struct {
 	using records:  tape.Records,
-	spec:           Spec,
 	held:           ^Parser,
 	member:         u32,
 	steps:          u64,
@@ -22,7 +22,7 @@ Records :: struct {
 }
 
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Hcl, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	r.spec, r.member, r.allocator = spec, NIL, context.allocator
+	r.member, r.allocator = NIL, context.allocator
 	allowed := build.Framings{.Concatenated, .Members} if len(path) == 0 else build.Framings{.Concatenated, .Members, .Elements}
 	_ = build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, allowed, {.Concatenated}, records_close)
 	return
@@ -30,35 +30,21 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 
 @(private = "file")
 records_close :: proc(records: ^tape.Records) {
-	r := (^Records)(records)
-	if r.held != nil {
-		parser_destroy(r.held)
-		free(r.held, r.tree_allocator)
-		r.held = nil
-	}
+	build.tree_records_close(records, Records, parser_destroy)
 }
 
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	if r.spec > max(Spec) {
-		return 0
-	}
 	return records_validate_as(r, out, true, allocator) if r.opts.budget.steps != 0 else records_validate_as(r, out, false, allocator)
 }
 
 @(require_results)
 records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	if r.spec > max(Spec) {
-		return 0
-	}
 	return records_next_as(r, out, true, allocator) if r.opts.budget.steps != 0 else records_next_as(r, out, false, allocator)
 }
 
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
-	if r.spec > max(Spec) {
-		return 0
-	}
 	return records_scan_as(r, demand, out, docs, true, read, allocator) if r.opts.budget.steps != 0 else records_scan_as(r, demand, out, docs, false, read, allocator)
 }
 
@@ -83,61 +69,27 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 	walk :: #force_inline proc(r: ^Records, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return record_walk(r, LAX, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
-	return build.records_scan_tree(r, demand, out, docs, &FORMATS[.Hcl], &RULES, read, caller, true, node_bound, record_frame, walk, spelled_present)
+	return build.records_scan_tree(r, demand, out, docs, &FORMATS[.Hcl], &RULES, read, caller, true, build.default_node_bound, record_frame, walk, spelled_present)
 }
 
 @(private = "file")
 record_frame :: proc(r: ^Records, _: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
-	if r.framing == .Concatenated {
-		return build.record_frame_concat(&r.records)
+	scalar_lo :: #force_inline proc "contextless" (src: []u8, v: tape.Token) -> u64 {
+		lo, _ := hcl_value_span(src, v)
+		return lo
 	}
-	if r.at == .Done || (r.at == .Start && !members_open(r)) {
-		return
-	}
-	if r.member == NIL {
-		r.at = .Done
-		return
-	}
-	m := &r.held.tree.nodes[r.member]
-	r.key = key_token(m) if r.framing == .Members else {}
-	lo = m.value.lo
-	if m.meta.kind == .Scalar {
-		lo, _ = hcl_value_span(r.src, m.value)
-	}
-	return lo, u64(len(r.src)), true
+	return build.tree_record_frame(r, NIL, members_open, key_token, scalar_lo)
 }
 
 @(private = "file")
 members_open :: proc(r: ^Records) -> bool {
-	when size_of(int) > size_of(u32) {
-		if u64(len(r.src)) > u64(max(u32)) {
-			r.err, r.at = runtime.Allocator_Error.Out_Of_Memory, .Done
-			return false
-		}
+	init_fn :: #force_inline proc(r: ^Records, p: ^Parser, a: runtime.Allocator) -> bool {
+		return parser_init(p, r.src, tape.read_depth(r.opts), u64(r.opts.budget.nodes), r.opts.seed, a, pre_size = (r.opts.budget.memory == 0))
 	}
-	tree_allocator := hook.scratch(r.opts, r.allocator, &r.tree_budget)
-	r.tree_allocator = tree_allocator
-	context.allocator = tree_allocator
-	r.at = .Open
-	r.steps = tape.read_steps(r.opts)
-	p, err := new(Parser, tree_allocator)
-	if err != nil || p == nil {
-		r.err, r.at = hook.memory_budget_error(&r.tree_budget, err if err != nil else .Out_Of_Memory), .Done
-		return false
-	}
-	r.held = p
-	if !parser_init(p, r.src, tape.read_depth(r.opts), u64(r.opts.budget.nodes), tree_allocator, pre_size = (r.opts.budget.memory == 0)) {
-		r.err, r.at = hook.memory_budget_error(&r.tree_budget, runtime.Allocator_Error.Out_Of_Memory), .Done
-		return false
-	}
-	if !parse_all(p, false) {
-		_, walk_err, _ := hook.walk_error(p.fail, &RULES)
-		r.err, r.at = hook.memory_budget_error(&r.tree_budget, walk_err), .Done
-		return false
-	}
+	parse_fn :: #force_inline proc(p: ^Parser) -> bool { return parse_all(p, false) }
 	is_obj :: #force_inline proc "contextless" (t: ^Hcl_Tree, id: u32) -> bool { return t.nodes[id].meta.kind == .Object }
 	is_arr :: #force_inline proc "contextless" (t: ^Hcl_Tree, id: u32) -> bool { return t.nodes[id].meta.kind == .Array }
-	return build.tree_members_select(&r.records, &p.tree, &r.steps, &r.member, NIL, is_obj, is_arr, find_child_str)
+	return build.tree_members_open(r, &RULES, NIL, Parser, records_close, init_fn, parse_fn, is_obj, is_arr, find_child_str)
 }
 
 @(private = "file")
@@ -170,50 +122,15 @@ member_walk :: proc(
 	regs: ^hook.Regs,
 	allocator: runtime.Allocator,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> (walked: build.Record_Walk) {
+) -> build.Record_Walk {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	context.allocator = allocator
-	p := r.held
-	id := r.member
-	m := &p.tree.nodes[id]
-	local: hook.Memory_Budget
-	frames_buf: [INLINE_WALK_FRAMES]Walk_Frame = ---
-	frames := frame_stack_inline(frames_buf[:], hook.scratch(r.opts, allocator, &local))
-	defer frame_stack_destroy(&frames)
-	w := Walk(H, LAX, C){
-		p      = p,
-		hooks  = h,
-		frames = &frames,
-		levels = int(regs.c) + int(p.tree.deepest) + 1,
-	}
-	when LAX {
-		w.steps[0] = r.steps
-	}
-	when .Rooms in C {
-		w.rooms = hook.rooms_end(h)
-	}
-	hs := regs^
-	res: hook.Walk_Result
-	if m.meta.kind == .Scalar {
-		_, end := hcl_value_span(p.src, m.value)
-		res = hook.walk_result(end, 0)
-		if give(&w, &hs, m.value, on) == .Stop {
-			res = stopped(end)
-		}
-	} else {
-		t := tape.Token{lo = m.value.lo, kind = m.value.kind, spelling = m.value.spelling}
-		a := give(&w, &hs, t, on)
-		if !frame_push(&frames, Walk_Frame{node = id, last = NIL, end = t.lo}) {
-			w.failed = true
-			res = stopped(t.lo)
-		} else if a != .Next {
-			res, _ = enter(&w, &hs, a, t, false, on)
-		} else {
-			res, _ = run(&w, 0, &hs, on)
-		}
-	}
-	regs^ = hs
-	spelled_into(&w)
-	walk_steps := w.steps[0] when LAX else u64(0)
-	return build.member_walk_finish(&r.records, res, LAX, walk_steps, &r.steps, &local, &r.member, p.tree.nodes[id].next)
+	W :: Walk(H, LAX, C)
+	scalar_end :: #force_inline proc "contextless" (src: []u8, v: tape.Token) -> u64 { _, end := hcl_value_span(src, v); return end }
+	frame_root :: #force_inline proc "contextless" (_: ^Hcl_Tree, id: u32, lo: u64) -> Walk_Frame { return Walk_Frame{node = id, last = NIL, end = lo} }
+	give_fn :: #force_inline proc(w: ^W, hs: ^hook.Regs, tok: tape.Token) -> hook.Action { return give(w, hs, tok, on) }
+	enter_fn :: #force_inline proc(w: ^W, hs: ^hook.Regs, a: hook.Action, tok: tape.Token) -> (hook.Walk_Result, bool) { return enter(w, hs, a, tok, false, on) }
+	run_fn :: #force_inline proc(w: ^W, floor: int, hs: ^hook.Regs) -> (hook.Walk_Result, tape.Token) { return run(w, floor, hs, on) }
+	stack_init :: #force_inline proc "contextless" (buf: []Walk_Frame, a: runtime.Allocator) -> config.Frame_Stack(Walk_Frame) { return config.frame_stack_inline(buf, a) }
+	stack_destroy :: #force_inline proc(fs: ^config.Frame_Stack(Walk_Frame)) { config.frame_stack_destroy(fs) }
+	return build.tree_member_walk(r, LAX, INLINE_WALK_FRAMES, Walk_Frame, W, h, regs, allocator, stack_init, stack_destroy, scalar_end, frame_root, give_fn, enter_fn, run_fn)
 }

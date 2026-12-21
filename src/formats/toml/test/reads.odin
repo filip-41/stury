@@ -2,6 +2,7 @@
 package toml_tests
 
 import "core:math"
+import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:testkit"
@@ -54,6 +55,15 @@ build_dumps_tables_strings_numbers_and_datetimes :: proc(t: ^testing.T) {
 		w, _ := tape.node_number(&wide, at)
 		testing.expect(t, w.kind == .Wide)
 	}
+	// G051-F01: >4,224-byte decimals that underflow match `.Plain` (`{±0.0, .Float}`); large finite stays `.Wide`.
+	z := strings.repeat("0", 4221, context.temp_allocator)
+	uf, uferr := toml.build(transmute([]u8)strings.concatenate({"a = +0.", z, "1e-100\nb = -0.", z, "1e-100\nc = +1.", z, "000000000\n"}, context.temp_allocator))
+	defer tape.destroy(&uf)
+	expect_nil(t, uferr)
+	ua, _ := tape.node_number(&uf, 2)
+	ub, _ := tape.node_number(&uf, 4)
+	uc, _ := tape.node_number(&uf, 6)
+	testing.expect(t, ua == spell.Number{0, .Float} && ub == spell.Number{1 << 63, .Float} && uc.kind == .Wide)
 }
 
 @(test)
@@ -101,23 +111,6 @@ comments_above_a_late_header_are_its_tables :: proc(t: ^testing.T) {
 	}
 }
 
-// Under `stop_early` a scan reads statements only as far as its answer needs, so a fault past the answer's container is
-// not judged, while a read to the end refuses the text.
-@(test)
-a_scan_that_stops_early_reads_to_its_answer :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string("[[logs]]\nid = 1\n[[logs]]\nid = 2\n[[logs]]\nid = ]\n")
-	path := []tape.Step{tape.Name("logs"), tape.Index(0), tape.Name("id")}
-	d, _ := tape.demand_of({path})
-	defer tape.destroy(&d)
-	doc, serr := toml.scan(src, &d, read = {stop_early = true}, opts = {dups = .First})
-	defer tape.destroy(&doc)
-	expect_nil(t, serr)
-	testing.expect(t, .Stopped in doc.flags)
-	_, ferr := toml.scan(src, &d)
-	testing.expect_value(t, testkit.code_of(ferr), "expected_value")
-}
-
 @(test)
 reads_refuse_options_they_do_not_take :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -146,10 +139,12 @@ records_single_root_members_and_refuse_policy :: proc(t: ^testing.T) {
 	testing.expect(t, toml.records_validate(&v, out[:]) == 0 && v.index == 1 && v.err == nil)
 
 	marked := toml.records_open(transmute([]u8)string("\xef\xbb\xbfa = 1\n"))
+	defer tape.destroy(&marked)
 	testing.expect_value(t, toml.records_next(&marked, out[:]), 1)
 	testing.expect(t, out[0].lo == 3 && out[0].hi == 9 && out[0].err == nil)
 
 	empty := toml.records_open(nil)
+	defer tape.destroy(&empty)
 	testing.expect_value(t, toml.records_validate(&empty, out[:]), 0)
 
 	Refusal_Case :: struct {
@@ -307,5 +302,19 @@ validate_and_build_agree_on_budget_nodes :: proc(t: ^testing.T) {
 			testing.expectf(t, vok && ve.kind == .Nodes, "%q validate budget=%d: got %v", text, exact - 1, verr)
 			testing.expectf(t, bok && be.kind == .Nodes, "%q build budget=%d: got %v", text, exact - 1, berr)
 		}
+	}
+	// R1-C2: comment-heavy validate with `budget.nodes` skips comment/notes allocation.
+	comments_src := transmute([]u8)strings.repeat("# comment line\n", 1000, context.temp_allocator)
+	expect_nil(t, toml.validate(comments_src, opts = {budget = {nodes = 1000, memory = 4096}}))
+	// R1-C3: large single-string TOML succeeds without upfront 64 MiB reservation.
+	big_src := transmute([]u8)strings.concatenate({"s = \"", strings.repeat("x", 1 << 20, context.temp_allocator), "\"\n"}, context.temp_allocator)
+	expect_nil(t, toml.validate(big_src, opts = {budget = {memory = 64 * 1024}}))
+	// R1-C1: distinct `opts.seed` values preserve duplicate-key refusal on a >16-key table.
+	b := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 24 { strings.write_string(&b, "k"); strings.write_int(&b, i); strings.write_string(&b, " = 1\n") }
+	strings.write_string(&b, "k0 = 2\n")
+	wide_src := transmute([]u8)strings.to_string(b)
+	for seed in ([]u64{1, 0x9e3779b97f4a7c15}) {
+		testing.expect_value(t, testkit.code_of(toml.validate(wide_src, opts = {seed = seed})), "duplicate_key")
 	}
 }

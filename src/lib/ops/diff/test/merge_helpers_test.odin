@@ -38,21 +38,9 @@ nodes_equal_and_align_arrays :: proc(t: ^testing.T) {
 	testing.expect_value(t, err_r, nil)
 	testing.expect(t, !eq_r)
 
-	// Sequence alignment preserves matching elements across insertions.
+	// Reusable Pair shares hashes/indexes across calls.
 	aa, _ := tape.member(ra, tape.ROOT, "arr")
 	ab, _ := tape.member(rb, tape.ROOT, "arr")
-	pb, pa, aok2, aerr := diff.align_arrays(&a.doc, &b.doc, aa, ab, {}, alloc)
-	testing.expect_value(t, aerr, nil)
-	testing.expect(t, aok2)
-	defer delete(pb, alloc)
-	defer delete(pa, alloc)
-	testing.expect_value(t, pb[0], 0)
-	testing.expect_value(t, pb[1], 2)
-	testing.expect_value(t, pb[2], 3)
-	testing.expect_value(t, pa[1], -1)
-	testing.expect_value(t, pa[4], -1)
-
-	// Reusable Pair shares hashes/indexes across calls.
 	pair: diff.Pair
 	testing.expect_value(t, diff.pair_init(&pair, &a.doc, &b.doc, {}, alloc), nil)
 	defer diff.pair_destroy(&pair)

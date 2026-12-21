@@ -61,20 +61,34 @@ env_lookup_fast :: proc(key: cstring, _: runtime.Allocator) -> (val: string, own
 	return string(p), false, true
 }
 
-// Fast existence check via stack-buffered `stat`, avoiding `core:os`'s 4 MiB temp arena on startup.
+// Converts `path` to a NUL-terminated C string using `buf` when it fits, falling back to `alloc`.
+// Rejects empty paths and embedded NUL bytes.
 @(private)
-path_exists_fast :: proc(path: string, _: runtime.Allocator) -> bool {
+path_cstring_stack :: proc(path: string, buf: []u8, alloc: runtime.Allocator) -> (cpath: cstring, owned: bool, ok: bool) {
 	if path == "" || strings.index_byte(path, 0) >= 0 {
-		return false
+		return nil, false, false
 	}
-	buf: [4096]u8 = ---
 	if len(path) < len(buf) {
 		copy(buf[:], path)
 		buf[len(path)] = 0
-		st: posix.stat_t = ---
-		return posix.stat(cstring(&buf[0]), &st) == .OK
+		return cstring(&buf[0]), false, true
 	}
-	return os.exists(path)
+	cp, cerr := strings.clone_to_cstring(path, alloc)
+	if cerr != nil {
+		return nil, false, false
+	}
+	return cp, true, true
+}
+
+// Fast existence check via stack-buffered `stat`, avoiding `core:os`'s 4 MiB temp arena on startup.
+@(private)
+path_exists_fast :: proc(path: string, alloc: runtime.Allocator) -> bool {
+	buf: [4096]u8 = ---
+	cpath, owned, ok := path_cstring_stack(path, buf[:], alloc)
+	if !ok { return false }
+	defer if owned { delete(cpath, alloc) }
+	st: posix.stat_t = ---
+	return posix.stat(cpath, &st) == .OK
 }
 
 // Writes the current working directory into `buf` without touching `core:os`'s temp arena.
@@ -103,25 +117,12 @@ map_readonly_file :: proc(path: string, f: ^os.File, size: int, alloc: runtime.A
 	fd: posix.FD
 	when ODIN_OS == .Linux {
 		_ = f
-		if path == "" || strings.index_byte(path, 0) >= 0 {
+		stack_buf: [1024]u8 = ---
+		cpath, owned_cpath, cp_ok := path_cstring_stack(path, stack_buf[:], alloc)
+		if !cp_ok {
 			return nil, nil, false
 		}
-		stack_buf: [1024]u8 = ---
-		cpath: cstring
-		owned_cpath: cstring
-		if len(path) < len(stack_buf) {
-			copy(stack_buf[:], path)
-			stack_buf[len(path)] = 0
-			cpath = cstring(&stack_buf[0])
-		} else {
-			cerr: runtime.Allocator_Error
-			owned_cpath, cerr = strings.clone_to_cstring(path, alloc)
-			if cerr != nil {
-				return nil, nil, false
-			}
-			cpath = owned_cpath
-		}
-		defer if owned_cpath != nil { delete(owned_cpath, alloc) }
+		defer if owned_cpath { delete(cpath, alloc) }
 
 		// Open and close via libc so TSan sees a balanced fd lifecycle around `mmap`.
 		fd = posix.open(cpath, {.NOCTTY, .CLOEXEC})

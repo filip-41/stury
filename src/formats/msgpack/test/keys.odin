@@ -30,6 +30,12 @@ bin_keys_read_as_base64 :: proc(t: ^testing.T) {
 	dup_bin := testkit.hex("82 c4 03 010203 01 c4 03 010203 02")
 	_, err := msgpack.build(dup_bin, .Msgpack, {dups = .Refuse}, context.temp_allocator)
 	testing.expect_value(t, testkit.code_of(err), "duplicate_key")
+	when size_of(int) == 4 {
+		rm := msgpack.as(.Msgpack).room
+		testing.expect_value(t, rm(nil, {n = 2_000_000_000, kind = .Bytes, role = .Key}, nil), 0)
+		testing.expect_value(t, rm(nil, {n = 800_000_000, kind = .String, spelling = tape.SPELLING_LAX}, nil), 0)
+		testing.expect_value(t, rm(nil, {n = 3_000_000_000, kind = .String}, nil), 0)
+	}
 }
 
 @(test)

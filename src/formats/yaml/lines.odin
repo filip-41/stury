@@ -1,25 +1,32 @@
 package yaml
 
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Comment, document marker, line advancement, and directive scanning helpers.
 
 @(private)
-marker_at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> u8 #no_bounds_check {
-	if i + 3 <= u64(len(p.src)) {
-		b := p.src[i]
-		if (b == '-' || b == '.') && p.src[i + 1] == b && p.src[i + 2] == b && is_space_at(p, i + 3) {
-			return b
-		}
+marker_slice_at :: #force_inline proc "contextless" (src: []u8, ls: u64) -> u8 #no_bounds_check {
+	n := u64(len(src))
+	if ls + 3 > n { return 0 }
+	b := src[ls]
+	if (b == '-' || b == '.') && src[ls + 1] == b && src[ls + 2] == b {
+		if ls + 3 == n || is_white(src[ls + 3]) || is_break(src[ls + 3]) { return b }
 	}
 	return 0
+}
+
+@(private)
+marker_at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> u8 #no_bounds_check {
+	return marker_slice_at(p.src, i)
 }
 
 @(private)
 read_comment :: proc "contextless" (p: ^Parser) -> (c: Comment, ok: bool) #no_bounds_check {
 	lo := p.pos
 	i := line_end(p, lo + 1) or_return
+	if i - lo > u64(max(u32)) || lo - p.ls > u64(max(u32)) {
+		return {}, fault(p, lo, .Too_Wide)
+	}
 	p.pos = i
 	return Comment{lo, u32(i - lo), u32(lo - p.ls)}, true
 }
@@ -118,6 +125,9 @@ read_directive :: proc(p: ^Parser) -> bool #no_bounds_check {
 		i += 1
 	}
 	name := string(p.src[start + 1:i])
+	if len(name) == 0 {
+		return fault(p, start, .Bad_Char, .Bad_Directive)
+	}
 	p.pos = i
 	skip_ws(p)
 	switch name {
@@ -127,8 +137,12 @@ read_directive :: proc(p: ^Parser) -> bool #no_bounds_check {
 		}
 		p.has_yaml = true
 		lo := p.pos
+		major := u64(0)
 		d1 := 0
 		for at(p, p.pos) >= '0' && at(p, p.pos) <= '9' {
+			if major <= 1 {
+				major = major * 10 + u64(p.src[p.pos] - '0')
+			}
 			p.pos += 1
 			d1 += 1
 		}
@@ -144,7 +158,7 @@ read_directive :: proc(p: ^Parser) -> bool #no_bounds_check {
 		if d2 == 0 || !is_space_at(p, p.pos) {
 			return fault(p, lo, .Bad_Char, .Bad_Directive)
 		}
-		if d1 != 1 || p.src[lo] != '1' {
+		if major != 1 {
 			return fault(p, lo, .Bad_Char, .Bad_Version)
 		}
 	case "TAG":
@@ -167,11 +181,15 @@ read_directive :: proc(p: ^Parser) -> bool #no_bounds_check {
 		}
 		skip_ws(p)
 		plo := p.pos
+		if is_flow_indicator(at(p, plo)) {
+			return fault(p, plo, .Bad_Char, .Bad_Directive)
+		}
 		for !is_space_at(p, p.pos) {
-			if !uri_char_at(p, p.pos) {
+			adv, ok := uri_char_step(p.src, p.pos)
+			if !ok {
 				return fault(p, p.pos, .Bad_Char, .Bad_Directive)
 			}
-			p.pos += 3 if at(p, p.pos) == '%' else 1
+			p.pos += adv
 		}
 		if p.pos == plo {
 			return fault(p, plo, .Bad_Char, .Bad_Directive)
@@ -191,28 +209,10 @@ read_directive :: proc(p: ^Parser) -> bool #no_bounds_check {
 	for hi > start && (p.src[hi - 1] == ' ' || p.src[hi - 1] == '\t') {
 		hi -= 1
 	}
+	if hi - start > u64(max(u32)) {
+		return fault(p, start, .Too_Wide)
+	}
 	emit_now(p, tape.Token{start, u32(hi - start), .Plain, .Directive, 0}) or_return
 	p.directives = true
 	return finish_line(p, false)
-}
-
-@(private)
-is_word :: #force_inline proc "contextless" (b: u8) -> bool {
-	return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-'
-}
-
-@(private)
-uri_char_at :: proc "contextless" (p: ^Parser, i: u64) -> bool {
-	b := at(p, i)
-	if b == '%' {
-		return spell.HEX_NIBBLE[at(p, i + 1)] | spell.HEX_NIBBLE[at(p, i + 2)] < 16
-	}
-	if is_word(b) {
-		return true
-	}
-	switch b {
-	case '#', ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '_', '.', '!', '~', '*', '\'', '(', ')', '[', ']':
-		return true
-	}
-	return false
 }

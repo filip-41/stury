@@ -1,7 +1,6 @@
 package parquet
 
 import "base:runtime"
-import "core:strings"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -17,6 +16,7 @@ Col_Infer :: struct {
 	seen:      bool,
 	date_kind: tape.Date_Kind,
 	time_utc:  bool,
+	has_nanos: bool,
 }
 
 @(private)
@@ -31,7 +31,8 @@ PARQUET_FLAT_INFER_CFG :: ops_write.Columnar_Infer_Config{
 }
 
 @(private)
-apply_date_kind_to_schema_element :: proc "contextless" (se: ^Schema_Element, dk: tape.Date_Kind, time_utc: bool) {
+apply_date_kind_to_schema_element :: proc "contextless" (se: ^Schema_Element, dk: tape.Date_Kind, time_utc: bool, has_nanos := false) {
+	unit := Time_Unit.Nanos if has_nanos else .Micros
 	switch dk {
 	case .None:
 	case .Local_Date:
@@ -40,16 +41,16 @@ apply_date_kind_to_schema_element :: proc "contextless" (se: ^Schema_Element, dk
 		se.logical = {kind = .Date}
 	case .Local_Time:
 		se.phys_type = .Int64
-		se.converted = .Time_Micros if time_utc else .None
-		se.logical = {kind = .Time, is_utc = time_utc, time_unit = .Micros}
+		se.converted = .None if has_nanos else (.Time_Micros if time_utc else .None)
+		se.logical = {kind = .Time, is_utc = time_utc, time_unit = unit}
 	case .Datetime:
 		se.phys_type = .Int64
-		se.converted = .Timestamp_Micros
-		se.logical = {kind = .Timestamp, is_utc = true, time_unit = .Micros}
+		se.converted = .None if has_nanos else .Timestamp_Micros
+		se.logical = {kind = .Timestamp, is_utc = true, time_unit = unit}
 	case .Local_Datetime:
 		se.phys_type = .Int64
 		se.converted = .None
-		se.logical = {kind = .Timestamp, is_utc = false, time_unit = .Micros}
+		se.logical = {kind = .Timestamp, is_utc = false, time_unit = unit}
 	}
 }
 
@@ -62,6 +63,7 @@ node_to_col_infer :: proc "contextless" (n: ^ops_write.Columnar_Node) -> Col_Inf
 		seen      = n.seen,
 		date_kind = n.date_kind,
 		time_utc  = n.time_utc,
+		has_nanos = n.has_nanos,
 	}
 	n.name = "" // ownership transferred to `col`
 	if !n.seen || n.kind == .Null {
@@ -102,76 +104,57 @@ infer_parquet_columns :: proc(
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (cols: []Col_Infer, has_nested: bool, err: Write_Error) {
-	if tab_tbl != nil && len(rows) > 0 {
-		fast_text_num := tape.has_fast_text_numbers(doc)
-		is_dsv := doc.format != nil && doc.format.options == .Dsv
-		nodes_list := make([dynamic]ops_write.Columnar_Node, 0, len(tab_keys), a) or_return
-		defer {
-			for &n in nodes_list { delete(n.name, a) }
-			delete(nodes_list)
-		}
-
-		ncols := len(tab_keys)
-		for htok in tab_keys {
-			hname, st := tape.decode_text_into(doc, htok, text_scratch)
-			if st == .Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
-			if st != .Ok { return nil, false, ops_write.Refused{0, .No_Spelling} }
-			name_cp := strings.clone(hname, a) or_return
-			if _, aerr := append(&nodes_list, ops_write.Columnar_Node{name = name_cp}); aerr != nil {
-				delete(name_cp, a)
-				return nil, false, aerr
-			}
-		}
-
-		nodes := raw_data(doc.nodes)
-		src := doc.src
-		list_p := raw_data(nodes_list)
-		max_cells := 0
-		#no_bounds_check for row_at in rows {
-			rn := nodes[row_at]
-			if rn.kind != .Object {
-				return nil, false, ops_write.Refused{row_at, .Not_A_Table}
-			}
-			if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
-				return nil, false, ops_write.Refused{row_at, .Partial}
-			}
-			cells := min(max(int(rn.n) - 1, 0), ncols)
-			if cells > max_cells {
-				max_cells = cells
-			}
-			for j in 0 ..< cells {
-				val := row_at + 1 + tape.Node_Index(j)
-				vt := nodes[val]
-				handled, serr := ops_write.columnar_merge_scalar(doc, src, val, vt, &list_p[j], fast_text_num, true, is_dsv, text_scratch)
-				if handled {
-					if serr != nil { return nil, false, serr }
-					continue
-				}
-				if vt.kind == .Array || vt.kind == .Object {
-					return nil, true, nil
-				}
-				return nil, false, ops_write.Refused{val, .Not_A_Table}
-			}
-			for j in cells ..< ncols {
-				list_p[j].nullable = true
-			}
-		}
-		cols = make([]Col_Infer, max_cells, a) or_return
-		for j in 0 ..< max_cells {
-			cols[j] = node_to_col_infer(&nodes_list[j])
-		}
-		return cols, false, nil
-	}
-
 	root := ops_write.Columnar_Node{kind = .Struct, seen = true}
 	root.children.allocator = a
 	root.child_map.allocator = a
 	defer ops_write.columnar_root_destroy(&root, a)
-	row_vals := make([dynamic]tape.Node_Index, a)
-	defer delete(row_vals)
 	stack := make([dynamic]ops_write.Columnar_Infer_Frame, a)
 	defer delete(stack)
 	rows_seen, visit_seq: u64
+
+	if tab_tbl != nil && len(rows) > 0 {
+		fast_text_num := tape.has_fast_text_numbers(doc)
+		stride := tape.Node_Index(tab_tbl.width + 1)
+		uniform := tab_tbl.width > 0
+		if uniform {
+			nodes := raw_data(doc.nodes)
+			expected := u64(tab_tbl.first_row)
+			#no_bounds_check for row_at in rows {
+				rn := nodes[row_at]
+				if u64(row_at) != expected || rn.kind != .Object || rn.n != u32(stride) || rn.spelling & tape.CONTAINER_PARTIAL != 0 {
+					uniform = false
+					break
+				}
+				expected += u64(stride)
+			}
+		}
+		if uniform {
+			fell_back := ops_write.columnar_decode_tab_cols(doc, tab_keys, &root, text_scratch, a) or_return
+			if !fell_back {
+				for nf, j in root.children {
+					fk := ops_write.columnar_infer_uniform_tabular_col(doc, tab_tbl.first_row + 1 + tape.Node_Index(j), stride, len(rows), fast_text_num, nf, text_scratch, true) or_return
+					if fk >= 0 {
+						return nil, true, nil
+					}
+				}
+				cols = materialize_flat_cols(root.children[:], a) or_return
+				return cols, false, nil
+			}
+		} else {
+			tab_nested, fell_back := ops_write.columnar_infer_tabular_rows(
+				doc, rows, tab_keys, &root, fast_text_num,
+				PARQUET_FLAT_INFER_CFG, &visit_seq, &stack, text_scratch, a,
+			) or_return
+			if tab_nested { return nil, true, nil }
+			if !fell_back {
+				cols = materialize_flat_cols(root.children[:], a) or_return
+				return cols, false, nil
+			}
+		}
+	}
+
+	row_vals := make([dynamic]tape.Node_Index, a)
+	defer delete(row_vals)
 	has_nested = ops_write.columnar_infer_object_rows(
 		doc, rows, &root, &row_vals, &rows_seen,
 		PARQUET_FLAT_INFER_CFG, &visit_seq, &stack, text_scratch, a,

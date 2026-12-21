@@ -66,25 +66,34 @@ read_rfc3339 :: proc(s: string) -> (secs: i64, fraction: f64, ok: bool) {
 }
 
 // Formats `v` (Unix epoch seconds, an ISO-8601 date/date-time string, or a temporal date/datetime value)
-// as an RFC 3339 date-time in UTC, years 0000 to 9999. For numbers, any fraction is written in the digits
-// of the number's shortest spelling.
+// as an RFC 3339 date-time in UTC, years 0000 to 9999, preserving nanosecond precision (up to 9 digits)
+// for strings and tagged temporal values. For numbers, any fraction is written in the digits of the
+// number's shortest spelling.
 @(require_results)
 to_rfc3339 :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	if type_of(v) == .String {
 		s := text_of(v)
-		if secs, ok := parse_iso8601_utc_sec(s); ok {
-			return to_rfc3339(h, int_value(secs))
-		}
+		sec: i64
+		nsec: u32
+		ok := false
 		if value_may_have_facts(v) {
 			dk := value_date_kind(h, v)
 			if dk == .Datetime || dk == .Local_Datetime || dk == .Local_Date {
 				if tk, tok := parse_temporal_key(s, dk); tok {
-					if tk.nsec == 0 {
-						return to_rfc3339(h, int_value(tk.sec))
-					}
-					return to_rfc3339(h, double_value(f64(tk.sec) + f64(tk.nsec) * 1e-9))
+					sec, nsec, ok = tk.sec, tk.nsec, true
 				}
 			}
+		}
+		if !ok {
+			sec, nsec, ok = parse_iso8601_utc_sec_nsec(s)
+		}
+		if ok {
+			room: [32]u8
+			n, fok := spell.put_rfc3339_utc_sec(room[:], sec, nsec)
+			if !fok {
+				return NULL, fail_time(h, .Range, .Years, v)
+			}
+			return text_value(h, string(room[:n]))
 		}
 		return NULL, fail_time(h, .Types, .Number, v)
 	}

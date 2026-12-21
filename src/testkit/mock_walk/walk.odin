@@ -91,7 +91,7 @@ expects_match :: #force_inline proc "contextless" (src: []u8, b: u64, t: tape.To
 }
 
 // Delivers `t` to the inner keeper of a `.Keeps` hook, growing its levels/rooms first.
-keep_emit :: proc "contextless" (h: ^$H, regs: ^hook.Regs, t: tape.Token, stubs: bool) -> bool {
+keep_emit :: proc "contextless" (h: ^$H, regs: ^hook.Regs, t: tape.Token, stubs: bool) -> (ok: bool, code: u8) {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
 	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
 	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
@@ -99,12 +99,12 @@ keep_emit :: proc "contextless" (h: ^$H, regs: ^hook.Regs, t: tape.Token, stubs:
 	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
 	when .Levels in IC {
 		if opens && int(regs.c) >= hook.levels_held(inner) && !hook.levels_grow(inner, int(regs.c) + 1, regs, t.lo) {
-			return false
+			return false, hook.WALK_NO_MEMORY
 		}
 	}
 	when .Rooms in IC {
 		if t.role <= .Key && t.kind != .End && uintptr(regs.a) >= hook.rooms_end(inner) && !hook.rooms_grow(inner, regs, t.lo) {
-			return false
+			return false, hook.WALK_NO_MEMORY
 		}
 	}
 	act: hook.Action
@@ -113,7 +113,10 @@ keep_emit :: proc "contextless" (h: ^$H, regs: ^hook.Regs, t: tape.Token, stubs:
 	} else {
 		regs^, act = hook.keeps_give(h, regs^, t, false)
 	}
-	return act != .Stop
+	if act == .Stop {
+		return false, hook.WALK_STOPPED
+	}
+	return true, 0
 }
 
 // Delivers `t` to `h` via `on`, honouring `.Expects`, `.Levels`, `.Rooms`, `.Skips`, and `.Keeps`.
@@ -132,8 +135,7 @@ emit :: proc "contextless" (
 	act: hook.Action
 
 	if nest^ != .None {
-		switch nest^ {
-		case .None:
+		#partial switch nest^ {
 		case .Rest:
 			return true, 0
 		case .Pass:
@@ -159,8 +161,10 @@ emit :: proc "contextless" (
 				when .Keeps in C {
 					prev := nest^
 					nest^ = .None
-					if prev != .Skip && !keep_emit(h, regs, t, prev == .Keep_Stubs) {
-						return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
+					if prev != .Skip {
+						if kok, kcode := keep_emit(h, regs, t, prev == .Keep_Stubs); !kok {
+							return false, hook.walk_result(t.lo, kcode)
+						}
 					}
 				} else {
 					nest^ = .None
@@ -176,8 +180,10 @@ emit :: proc "contextless" (
 				nest_open^ += 1
 			}
 			when .Keeps in C {
-				if nest^ != .Skip && !keep_emit(h, regs, t, nest^ == .Keep_Stubs) {
-					return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
+				if nest^ != .Skip {
+					if kok, kcode := keep_emit(h, regs, t, nest^ == .Keep_Stubs); !kok {
+						return false, hook.walk_result(t.lo, kcode)
+					}
 				}
 			}
 			return true, 0
@@ -192,12 +198,12 @@ emit :: proc "contextless" (
 	}
 	when .Levels in C {
 		if opens && int(regs.c) >= hook.levels_held(h) && !hook.levels_grow(h, int(regs.c) + 1, regs, t.lo) {
-			return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
+			return false, hook.walk_result(t.lo, hook.WALK_NO_MEMORY)
 		}
 	}
 	when .Rooms in C {
 		if t.role <= .Key && t.kind != .End && uintptr(regs.a) >= hook.rooms_end(h) && !hook.rooms_grow(h, regs, t.lo) {
-			return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
+			return false, hook.walk_result(t.lo, hook.WALK_NO_MEMORY)
 		}
 	}
 
@@ -224,8 +230,8 @@ emit :: proc "contextless" (
 			if opens {
 				stubs := act == .Keep_Stubs
 				nest^, nest_open^ = .Keep_Stubs if stubs else .Keep, 0
-				if !keep_emit(h, regs, t, stubs) {
-					return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
+				if kok, kcode := keep_emit(h, regs, t, stubs); !kok {
+					return false, hook.walk_result(t.lo, kcode)
 				}
 			}
 		}
@@ -247,6 +253,7 @@ Walker :: struct($H: typeid) {
 	depth:      u64,
 	max_depth:  u64,
 	steps_left: u64,
+	root_close: u64,
 	nest:       hook.Nest,
 	nest_open:  int,
 	res:        hook.Walk_Result,
@@ -273,6 +280,19 @@ w_emit :: #force_inline proc "contextless" (
 }
 
 @(private = "file")
+scan_block_comment :: #force_inline proc "contextless" (p: ^Walker($H)) -> (open: u64, ok: bool) {
+	open = p.pos
+	p.pos += 2
+	for p.pos + 1 < p.end && !(p.src[p.pos] == '*' && p.src[p.pos + 1] == '/') {
+		p.pos += 1
+	}
+	if p.pos + 1 >= p.end {
+		return open, w_fail(p, .Truncated, p.pos)
+	}
+	return open, true
+}
+
+@(private = "file")
 w_ws :: proc "contextless" (p: ^Walker($H)) -> bool {
 	for p.pos < p.end {
 		c := p.src[p.pos]
@@ -281,12 +301,8 @@ w_ws :: proc "contextless" (p: ^Walker($H)) -> bool {
 			continue
 		}
 		if p.g.facts == .Skip_Comments && c == '/' && p.pos + 1 < p.end && p.src[p.pos + 1] == '*' {
-			p.pos += 2
-			for p.pos + 1 < p.end && !(p.src[p.pos] == '*' && p.src[p.pos + 1] == '/') {
-				p.pos += 1
-			}
-			if p.pos + 1 >= p.end {
-				return w_fail(p, .Truncated, p.pos)
+			if _, ok := scan_block_comment(p); !ok {
+				return false
 			}
 			p.pos += 2
 			continue
@@ -302,13 +318,21 @@ is_ident :: proc "contextless" (c: u8, allow_colon: bool) -> bool {
 }
 
 @(private = "file")
-w_facts :: proc "contextless" (
+w_facts :: #force_inline proc "contextless" (
 	p: ^Walker($H),
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> bool {
 	if p.g.facts == .None || p.g.facts == .Skip_Comments {
 		return w_ws(p)
 	}
+	return w_facts_slow(p, on)
+}
+
+@(private = "file", cold)
+w_facts_slow :: proc "contextless" (
+	p: ^Walker($H),
+	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+) -> bool {
 	delimited := p.g.facts == .Delimited_Facts
 	for {
 		w_ws(p)
@@ -321,13 +345,9 @@ w_facts :: proc "contextless" (
 			if p.pos + 1 >= p.end || p.src[p.pos + 1] != '*' {
 				return true
 			}
-			open := p.pos
-			p.pos += 2
-			for p.pos + 1 < p.end && !(p.src[p.pos] == '*' && p.src[p.pos + 1] == '/') {
-				p.pos += 1
-			}
-			if p.pos + 1 >= p.end {
-				return w_fail(p, .Truncated, p.pos)
+			open, ok := scan_block_comment(p)
+			if !ok {
+				return false
 			}
 			if delimited {
 				p.pos += 2
@@ -391,7 +411,13 @@ w_facts :: proc "contextless" (
 				p.pos += 1
 			}
 			name := string(p.src[lo:p.pos])
-			ns := tape.Known_Namespace.Svg if name == "svg" else .Mathml if name == "math" else .Html
+			ns: tape.Known_Namespace
+			switch name {
+			case "html": ns = .Html
+			case "svg":  ns = .Svg
+			case "math": ns = .Mathml
+			case:        return w_fail(p, .Bad_Char, lo)
+			}
 			tok = {lo = lo, role = .Namespace, spelling = u16(ns)}
 		case '!', '|':
 			p.pos += 1
@@ -414,12 +440,23 @@ w_facts :: proc "contextless" (
 }
 
 @(private = "file")
-w_inline_comment :: proc "contextless" (
+w_inline_comment :: #force_inline proc "contextless" (
 	p: ^Walker($H),
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> bool {
 	if p.g.facts != .Inner_Facts && p.g.facts != .Delimited_Facts {
 		return true
+	}
+	return w_inline_comment_slow(p, on)
+}
+
+@(private = "file", cold)
+w_inline_comment_slow :: proc "contextless" (
+	p: ^Walker($H),
+	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+) -> bool {
+	if p.depth == 0 {
+		p.root_close = p.pos
 	}
 	for p.pos < p.end && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t') {
 		p.pos += 1
@@ -491,6 +528,25 @@ w_string :: proc "contextless" (p: ^Walker($H), role: tape.Role, kind := tape.Ki
 }
 
 @(private = "file")
+w_key_colon :: #force_inline proc "contextless" (
+	p: ^Walker($H),
+	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+) -> bool {
+	key, ok := w_string(p, .Key)
+	if !ok || !w_emit(p, key, on) || !w_ws(p) {
+		return false
+	}
+	if p.pos >= p.end {
+		return w_fail(p, .Truncated, p.pos)
+	}
+	if p.src[p.pos] != ':' {
+		return w_fail(p, .Bad_Char, p.pos)
+	}
+	p.pos += 1
+	return true
+}
+
+@(private = "file")
 w_container :: proc "contextless" (
 	p: ^Walker($H),
 	kind: tape.Kind,
@@ -531,21 +587,8 @@ w_container :: proc "contextless" (
 				return false
 			}
 		}
-		if kind == .Object {
-			key, ok := w_string(p, .Key)
-			if !ok || !w_emit(p, key, on) {
-				return false
-			}
-			if !w_ws(p) {
-				return false
-			}
-			if p.pos >= p.end {
-				return w_fail(p, .Truncated, p.pos)
-			}
-			if p.src[p.pos] != ':' {
-				return w_fail(p, .Bad_Char, p.pos)
-			}
-			p.pos += 1
+		if kind == .Object && !w_key_colon(p, on) {
+			return false
 		}
 		if !w_value(p, on) {
 			return false
@@ -729,7 +772,7 @@ walk :: proc "contextless" (
 	if !w_value(&p, on) {
 		return hook.walk_error(p.res, rules)
 	}
-	root_close := p.pos
+	root_close := p.root_close if p.root_close != 0 else p.pos
 	if !w_facts(&p, on) {
 		return hook.walk_error(p.res, rules)
 	}
@@ -749,7 +792,7 @@ rewalk :: proc "contextless" (
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 	max_depth: u64 = 0,
 ) -> hook.Walk_Result {
-	md := max_depth if max_depth != 0 else (g.default_depth if g.default_depth != 0 else tape.DEFAULT_DEPTH)
+	md := max_depth if max_depth != 0 else effective_depth({}, g)
 	p := Walker(H) {
 		src        = src,
 		pos        = lo,
@@ -779,26 +822,31 @@ walk_part :: proc "contextless" (
 	p := Walker(H) {
 		src        = src,
 		pos        = from,
-		end        = to,
+		end        = min(to, u64(len(src))),
 		h          = h,
 		regs       = regs,
-		max_depth  = g.default_depth if g.default_depth != 0 else tape.DEFAULT_DEPTH,
+		max_depth  = effective_depth({}, g),
 		steps_left = max(u64),
 		g          = g,
 	}
+	after_comma := false
 	for {
-		if !w_ws(&p) {
+		if !w_facts(&p, on) {
 			_, err, _ := hook.walk_error(p.res, rules)
 			return err
 		}
 		if p.pos >= p.end {
+			if after_comma {
+				return tape.Fault{at = p.pos, rules = rules, kind = .Truncated}
+			}
 			break
 		}
+		after_comma = false
 		if !w_value(&p, on) {
 			_, err, _ := hook.walk_error(p.res, rules)
 			return err
 		}
-		if !w_ws(&p) {
+		if !w_facts(&p, on) {
 			_, err, _ := hook.walk_error(p.res, rules)
 			return err
 		}
@@ -807,6 +855,7 @@ walk_part :: proc "contextless" (
 		}
 		if p.src[p.pos] == ',' {
 			p.pos += 1
+			after_comma = true
 			continue
 		}
 		return tape.Fault{at = p.pos, rules = rules, kind = .Bad_Char}
@@ -841,7 +890,7 @@ walk_suffix :: proc "contextless" (
 		kind := opens[d]
 		close_ch := u8('}' if kind == .Object else ']')
 		for {
-			if !w_ws(&p) {
+			if !w_facts(&p, on) {
 				return hook.walk_error(p.res, rules)
 			}
 			if p.pos >= p.end {
@@ -861,30 +910,16 @@ walk_suffix :: proc "contextless" (
 			}
 			p.pos += 1
 			if kind == .Object {
-				if !w_ws(&p) {
+				if !w_facts(&p, on) || !w_key_colon(&p, on) {
 					return hook.walk_error(p.res, rules)
 				}
-				kt, ok := w_string(&p, .Key)
-				if !ok || !w_emit(&p, kt, on) {
-					return hook.walk_error(p.res, rules)
-				}
-				if !w_ws(&p) {
-					return hook.walk_error(p.res, rules)
-				}
-				if p.pos >= p.end {
-					return p.pos, tape.Fault{at = p.pos, rules = rules, kind = .Truncated}, false
-				}
-				if p.src[p.pos] != ':' {
-					return p.pos, tape.Fault{at = p.pos, rules = rules, kind = .Bad_Char}, false
-				}
-				p.pos += 1
 			}
 			if !w_value(&p, on) {
 				return hook.walk_error(p.res, rules)
 			}
 		}
 	}
-	if !w_ws(&p) {
+	if !w_facts(&p, on) {
 		return hook.walk_error(p.res, rules)
 	}
 	if p.pos < p.end {

@@ -26,7 +26,7 @@ DEFAULT_ENCODE_OPTIONS :: Encode_Options{
 @(private)
 DEFAULT_BATCH_ROWS :: 65_536
 @(private)
-MAX_WRITE_DEPTH :: 128
+MAX_WRITE_DEPTH :: 62 // reader starts at depth 2 and hard-caps at 64
 
 @(private, require_results)
 check_write_options :: proc(spec: Spec, opts: Write_Options, enc: Encode_Options) -> Write_Error {
@@ -35,6 +35,9 @@ check_write_options :: proc(spec: Spec, opts: Write_Options, enc: Encode_Options
 	}
 	if enc.compression > max(Compression_Codec) {
 		return tape.Bad_Option{"compression"}
+	}
+	if enc.batch_rows < 0 {
+		return tape.Bad_Option{"batch_rows"}
 	}
 	return nil
 }
@@ -49,20 +52,7 @@ write :: proc(
 	allocator := context.allocator,
 ) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	check_write_options(spec, opts, enc) or_return
-	out: ops_write.Out
-	if serr := ops_write.out_start(&out, allocator, {}, 4096); serr != nil {
-		return nil, {}, serr
-	}
-	dropped, err = write_doc_to_out(&out, doc, spec, opts, enc, allocator)
-	if err != nil {
-		ops_write.out_drop(&out)
-		return nil, {}, err
-	}
-	text, err = ops_write.out_finish(&out)
-	if err != nil {
-		dropped = {}
-	}
-	return text, dropped, err
+	return ops_write.run_encode_out({}, false, doc, spec, opts, enc, allocator, write_doc_to_out)
 }
 
 // Writes `doc` as Arrow IPC File or Stream directly to an `io.Writer` sink.
@@ -79,19 +69,7 @@ write_to :: proc(
 		return {}, tape.Bad_Option{"sink"}
 	}
 	check_write_options(spec, opts, enc) or_return
-	out: ops_write.Out
-	if serr := ops_write.out_start(&out, allocator, sink, 0); serr != nil {
-		return {}, serr
-	}
-	dropped, err = write_doc_to_out(&out, doc, spec, opts, enc, allocator)
-	if err != nil {
-		ops_write.out_drop(&out)
-		return {}, err
-	}
-	_, err = ops_write.out_finish(&out)
-	if err != nil {
-		dropped = {}
-	}
+	_, dropped, err = ops_write.run_encode_out(sink, true, doc, spec, opts, enc, allocator, write_doc_to_out)
 	return dropped, err
 }
 
@@ -131,8 +109,12 @@ validate_write_fields :: proc(fields: []Field, depth: int, allow_nested: bool) -
 		case .Struct:
 			if !allow_nested { return .Excluded }
 			if validate_write_fields(f.children, depth + 1, true) != .Ok { return .Bad }
-		case .Decimal, .Interval, .Duration, .Union, .Map, .Fixed_Size_List, .Large_List:
-			return .Excluded if !allow_nested else .Bad
+		case .Decimal:
+			if len(f.children) != 0 || f.dec_prec < 1 || f.dec_prec > 76 || f.dec_scale < -76 || f.dec_scale > 76 || (f.bit_width != 128 && f.bit_width != 256) {
+				return .Bad
+			}
+		case .Interval, .Duration, .Union, .Map, .Fixed_Size_List, .Large_List:
+			return .Bad
 		case:
 			return .Bad
 		}
@@ -167,51 +149,15 @@ append_object_rows_to_builders :: proc(
 	rows: []tape.Node_Index,
 	builders: []Col_Builder,
 	row_vals: []tape.Node_Index,
+	col_map: map[string]int,
 	text_scratch: ^[dynamic]u8,
 	refuse_unknown: bool,
 	a: runtime.Allocator,
 ) -> Write_Error {
-	dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
-	keep_first_dup := dups_policy == .First || dups_policy == .Group
-	ncols := len(builders)
 	for row_at in rows {
-		for ci in 0 ..< ncols {
-			row_vals[ci] = tape.NO_NODE
-		}
-		c, p, cerr := tape.children(r, row_at, a)
-		if cerr != nil { return cerr }
-		if p != .Found {
-			tape.destroy_children(&c)
-			return ops_write.Refused{row_at, .Partial}
-		}
-		hint := 0
-		for {
-			key, val, cp := tape.next_child(r, &c)
-			if cp == .Missing { break }
-			if cp != .Found {
-				tape.destroy_children(&c)
-				return ops_write.Refused{row_at, .Partial}
-			}
-			kname, kerr := ops_write.columnar_read_key_into(doc, r, c, key, text_scratch)
-			if kerr != nil {
-				tape.destroy_children(&c)
-				return kerr
-			}
-			ci := find_builder_slot(builders, kname, &hint)
-			if ci < 0 {
-				if refuse_unknown {
-					tape.destroy_children(&c)
-					return ops_write.Refused{key if key != tape.NO_NODE else row_at, .No_Spelling}
-				}
-				continue
-			}
-			if !keep_first_dup || row_vals[ci] == tape.NO_NODE {
-				row_vals[ci] = val
-			}
-		}
-		tape.destroy_children(&c)
+		gather_object_slots(doc, r, row_at, builders, row_vals, col_map, text_scratch, refuse_unknown, a) or_return
 		for &cb, ci in builders {
-			col_append_node(&cb, doc, row_vals[ci], text_scratch, a) or_return
+			col_append_node(&cb, doc, row_vals[ci], text_scratch, a, 0, row_at) or_return
 		}
 	}
 	return nil
@@ -222,6 +168,7 @@ append_object_rows_to_builders :: proc(
 Batch_Scratch :: struct {
 	builders:     []Col_Builder,
 	row_vals:     []tape.Node_Index,
+	col_map:      map[string]int, // lazily built when `need_row_vals && len(builders) > 16`
 	fbb:          Fb_Builder,
 	fnodes:       [dynamic]Field_Node,
 	fbufs:        [dynamic]Buffer_Desc,
@@ -241,12 +188,19 @@ batch_scratch_init :: proc(
 	a: runtime.Allocator,
 ) -> runtime.Allocator_Error {
 	ncols := len(schema.fields)
-	bs.builders = alloc_slice(Col_Builder, ncols, a) or_return
+	bs.builders = tape.alloc_slice(Col_Builder, ncols, a) or_return
 	for &fld, ci in schema.fields {
 		init_col_builder(&bs.builders[ci], &fld, first_batch_rows, a) or_return
 	}
 	if need_row_vals && ncols > 0 {
-		bs.row_vals = alloc_slice(tape.Node_Index, ncols, a) or_return
+		bs.row_vals = tape.alloc_slice(tape.Node_Index, ncols, a) or_return
+		if ncols > 16 {
+			bs.col_map.allocator = a
+			reserve(&bs.col_map, ncols) or_return
+			for &cb, ci in bs.builders {
+				bs.col_map[cb.field.name] = ci
+			}
+		}
 	}
 	bs.fnodes = make([dynamic]Field_Node, 0, ncols * 2, a) or_return
 	bs.fbufs = make([dynamic]Buffer_Desc, 0, ncols * 3, a) or_return
@@ -269,6 +223,7 @@ batch_scratch_destroy :: proc(bs: ^Batch_Scratch, a: runtime.Allocator) {
 	}
 	delete(bs.builders, a)
 	delete(bs.row_vals, a)
+	delete(bs.col_map)
 	delete(bs.fnodes)
 	delete(bs.fbufs)
 	delete(bs.body)
@@ -342,14 +297,12 @@ write_ipc_footer :: proc(
 	fbb: ^Fb_Builder,
 	schema: ^Schema,
 	blocks: []Block_Desc,
-	written_offset: ^i64,
 	a: runtime.Allocator,
 ) -> Write_Error {
 	// Write EOS marker (8 bytes: 0xFFFFFFFF 0x00000000).
 	eos: [8]u8
 	intrinsics.unaligned_store((^u32le)(&eos[0]), u32le(CONTINUATION))
 	ops_write.put(out, eos[:])
-	written_offset^ += 8
 	if spec == .File {
 		fbb_reset(fbb)
 		encode_footer(fbb, schema, blocks, a) or_return
@@ -407,6 +360,14 @@ write_doc_to_out :: proc(
 
 	// Detect `Tabular_Ext` once upfront for row pre-sizing, schema inference, and column-major encoding.
 	tab_tbl_val, tab_keys, has_tab_tbl := tape.find_unique_table(doc, root)
+	if !has_tab_tbl && rn.kind == .Array && rn.n == 1 {
+		if t, found := tape.table_of(doc, root); found && t.keys_n > 0 && bool(t.unique_keys) {
+			ext := &doc.ext.format.(tape.Tabular_Ext)
+			if u64(t.keys_lo) + u64(t.keys_n) <= u64(len(ext.keys)) {
+				tab_tbl_val, tab_keys, has_tab_tbl = t, ext.keys[t.keys_lo:][:t.keys_n], true
+			}
+		}
+	}
 	tab_tbl := &tab_tbl_val if has_tab_tbl else nil
 
 	// Fast uniform `Tabular_Ext` detection avoids allocating `rows` and walking `tape.children` / `tape.next_child`.
@@ -466,53 +427,22 @@ write_doc_to_out :: proc(
 	write_ipc_header_and_schema(out, spec, &bs.fbb, schema, &written_offset, allocator) or_return
 
 	batch_size := enc.batch_rows if enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
-	nbatches := (total_rows + batch_size - 1) / batch_size if total_rows > 0 else 0
+	nbatches := (total_rows - 1) / batch_size + 1 if total_rows > 0 else 0
 
 	// Fast O(1) positional cell index map when source document has `Tabular_Ext` with fixed-width flat rows.
 	tab_col_map: []int
 	has_tab := false
 	if tab_tbl != nil {
-		tmap, tmerr := alloc_slice(int, len(schema.fields), allocator)
-		if tmerr != nil { return {}, tmerr }
-		all_fit := true
-		for &fld, ci in schema.fields {
-			tmap[ci] = -1
-			for htok, hi in tab_keys {
-				hname, st := tape.decode_text_into(doc, htok, &bs.text_scratch)
-				if st == .Out_Of_Memory {
-					delete(tmap, allocator)
-					return {}, runtime.Allocator_Error.Out_Of_Memory
-				}
-				if st != .Ok {
-					all_fit = false
-					break
-				}
-				if hname == fld.name {
-					tmap[ci] = hi
-					break
-				}
-			}
-			if !all_fit { break }
-		}
-		if all_fit {
-			tab_col_map = tmap
-			has_tab = true
-		} else {
-			delete(tmap, allocator)
+		tab_col_map, _, has_tab = ops_write.build_tab_col_map(
+			doc, tab_keys, schema.fields,
+			proc "contextless" (f: ^Field) -> string { return f.name },
+			&bs.text_scratch, allocator,
+		) or_return
+		if !has_tab {
+			return {}, ops_write.Refused{0, .No_Spelling}
 		}
 	}
 	defer delete(tab_col_map, allocator)
-	if uniform_all && !has_tab {
-		rows.allocator = allocator
-		reserve(&rows, total_rows) or_return
-		at := tab_tbl.first_row
-		stride := tape.Node_Index(tab_tbl.width + 1)
-		for _ in 0 ..< total_rows {
-			append(&rows, at) or_return
-			at += stride
-		}
-		uniform_all = false
-	}
 
 	// Allocate reusable per-batch builders and scratch buffers once outside the batch loop.
 	batch_scratch_init(&bs, schema, min(batch_size, total_rows), !has_tab, nbatches if spec == .File else 0, allocator) or_return
@@ -529,19 +459,7 @@ write_doc_to_out :: proc(
 		}
 
 		// Check if every row in this batch is a uniform fixed-stride tabular row.
-		uniform_tab := has_tab && batch_rows > 0
-		if uniform_tab && !uniform_all {
-			expected := tab_tbl.first_row + tape.Node_Index(start) * tab_stride
-			nodes := raw_data(doc.nodes)
-			#no_bounds_check for ri in start ..< end {
-				row_at := rows[ri]
-				if row_at != expected || tape.Node_Index(nodes[row_at].n) != tab_stride {
-					uniform_tab = false
-					break
-				}
-				expected += tab_stride
-			}
-		}
+		uniform_tab := has_tab && batch_rows > 0 && (uniform_all || ops_write.is_uniform_tab_rows(doc, rows[:], start, end, has_tab, tab_tbl, tab_stride))
 
 		if uniform_tab {
 			first_row := tab_tbl.first_row + tape.Node_Index(start) * tab_stride if uniform_all else rows[start]
@@ -565,7 +483,7 @@ write_doc_to_out :: proc(
 					return {}, ops_write.Refused{row_at, .Partial}
 				}
 				use_tab := row_at == tab_tbl.first_row + tape.Node_Index(ri) * tab_stride &&
-					int(doc.nodes[row_at].n) == int(tab_stride)
+					tape.Node_Index(doc.nodes[row_at].n) == tab_stride
 				if use_tab {
 					for &cb, ci in bs.builders {
 						tci := tab_col_map[ci]
@@ -573,20 +491,38 @@ write_doc_to_out :: proc(
 						col_append_node(&cb, doc, cell, &bs.text_scratch, allocator) or_return
 					}
 				} else {
-					for &cb in bs.builders {
-						val, p := tape.member(r, row_at, cb.field.name)
-						cell := val if p == .Found else tape.NO_NODE
-						col_append_node(&cb, doc, cell, &bs.text_scratch, allocator) or_return
+					if len(bs.row_vals) == 0 {
+						bs.row_vals = tape.alloc_slice(tape.Node_Index, len(bs.builders), allocator) or_return
+					}
+					gather_object_slots(doc, r, row_at, bs.builders, bs.row_vals, bs.col_map, &bs.text_scratch, false, allocator) or_return
+					for &cb, ci in bs.builders {
+						col_append_node(&cb, doc, bs.row_vals[ci], &bs.text_scratch, allocator, 0, row_at) or_return
 					}
 				}
 			}
 		} else {
-			append_object_rows_to_builders(doc, r, rows[start:end], bs.builders, bs.row_vals, &bs.text_scratch, false, allocator) or_return
+			append_object_rows_to_builders(doc, r, rows[start:end], bs.builders, bs.row_vals, bs.col_map, &bs.text_scratch, false, allocator) or_return
 		}
 
 		flush_record_batch(out, spec, enc.compression, batch_rows, &bs, &written_offset, allocator) or_return
 	}
 
-	write_ipc_footer(out, spec, &bs.fbb, schema, bs.blocks[:], &written_offset, allocator) or_return
-	return doc.present, nil
+	write_ipc_footer(out, spec, &bs.fbb, schema, bs.blocks[:], allocator) or_return
+	out_dropped := doc.present
+	if .Dates in doc.flags && .Tag in out_dropped {
+		// Retain `.Tag` conservatively whenever any non-temporal column exists.
+		has_temp, has_other := false, false
+		for &fld in schema.fields {
+			if fld.kind == .Date || fld.kind == .Time || fld.kind == .Timestamp {
+				has_temp = true
+			} else {
+				has_other = true
+				break
+			}
+		}
+		if has_temp && !has_other {
+			out_dropped -= {.Tag}
+		}
+	}
+	return out_dropped, nil
 }

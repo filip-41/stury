@@ -16,8 +16,6 @@ CONCAT_WARM_TRIES :: 16
 CONCAT_PROBE_MIN_BYTES :: 8192
 @(private = "file")
 CONCAT_PROBE_MAX_BYTES :: 65536
-@(private = "file")
-CONCAT_SKIP_DEPTH :: 256
 
 @(private = "file")
 is_cbor_container :: #force_inline proc "contextless" (b: u8, $S: Spec) -> bool {
@@ -28,126 +26,19 @@ is_cbor_container :: #force_inline proc "contextless" (b: u8, $S: Spec) -> bool 
 // Returns `(end, true)` only when a complete top-level item starting at `pos` closes within `src[:lim]`.
 @(private = "file")
 skip_one_item :: proc "contextless" (src: []u8, pos, lim: u64, $S: Spec) -> (u64, bool) #no_bounds_check {
-	STRICT :: S != .Cbor
-	i, d, top := pos, u64(0), u64(0)
-	stack: [CONCAT_SKIP_DEPTH]u64 = ---
-	for {
-		if i >= lim {
-			return 0, false
-		}
-		b := src[i]
-		ai := b & 31
-		key_due := key_is_due(top)
-		if key_due && b - 0x80 < 0x7f {
-			return 0, false
-		}
-		switch Class(u8(CLASS[b]) & 15) {
-		case .Int:
-			_, hl, ok := pass_head(src[:lim], i, ai, STRICT)
-			if !ok {
-				return 0, false
-			}
-			i += hl
-		case .Bytes, .Text:
-			arg, hl, ok := pass_head(src[:lim], i, ai, STRICT)
-			if !ok || arg > lim - i - hl {
-				return 0, false
-			}
-			i += hl + arg
-		case .Array, .Map:
-			arg, hl, ok := pass_head(src[:lim], i, ai, STRICT)
-			pair := u64(b >> 5) & 1
-			if !ok || arg > (lim - i - hl) >> pair || d >= CONCAT_SKIP_DEPTH {
-				return 0, false
-			}
-			i += hl
-			stack[d] = top
-			d += 1
-			top = frame_of(arg, pair)
-			if arg != 0 {
-				continue
-			}
-		case .Indefinite_Container:
-			if STRICT || d >= CONCAT_SKIP_DEPTH {
-				return 0, false
-			}
-			pair := u64(b >> 5) & 1
-			i += 1
-			stack[d] = top
-			d += 1
-			top = indefinite_frame(pair)
-			continue
-		case .False, .True, .Null, .Simple:
-			i += 1
-		case .Simple_8:
-			if i + 2 > lim || src[i + 1] < 32 {
-				return 0, false
-			}
-			i += 2
-		case .Float:
-			wide := u64(1) << (ai - 24)
-			if i + 1 + wide > lim {
-				return 0, false
-			}
-			i += 1 + wide
-		case .Tag:
-			tag, hl, ok := pass_head(src[:lim], i, ai, STRICT)
-			if !ok || i + hl >= lim {
-				return 0, false
-			}
-			i += hl
-			if tag >= 2 && tag <= 5 {
-				r := folded(src[:lim], i, tag, STRICT)
-				if r.fault != 0 {
-					return 0, false
-				}
-				i = r.end
-				break
-			}
-			if d >= CONCAT_SKIP_DEPTH {
-				return 0, false
-			}
-			stack[d] = top
-			d += 1
-			top = FLAG_TAG | 1
-			continue
-		case .Indefinite_String:
-			if STRICT {
-				return 0, false
-			}
-			end, ok := skip_indef_string(src, i, lim, b >> 5)
-			if !ok {
-				return 0, false
-			}
-			i = end
-		case .Break:
-			if break_refused(top) {
-				return 0, false
-			}
-			i += 1
-			top = top & ~COUNT_MASK | 1
-		case .Reserved:
-			return 0, false
-		}
-		for d > 0 {
-			top -= 1
-			if top & COUNT_MASK != 0 {
-				break
-			}
-			d -= 1
-			top = stack[d]
-		}
-		if d == 0 {
-			return i, true
-		}
+	context = {}
+	st: Pass(S, false, false)
+	pass_start(&st, pos)
+	if pass_run(src[:lim], S, false, false, &st, lim, STOP_AT_ITEM = true) != .Stopped {
+		return 0, false
 	}
+	return st.i, true
 }
 
 // Stream shape sampled from the first few records at `pos` to guide bounded speculative boundary guessing.
 @(private)
 Concat_Hint :: struct {
 	lead:        u8,
-	major:       u8,
 	same_lead:   bool,
 	same_major:  bool,
 	avg_bytes:   u64,
@@ -164,7 +55,6 @@ sample_concat_hint :: proc "contextless" (src: []u8, pos: u64, $S: Spec) -> (h: 
 	lead := src[pos]
 	major := lead >> 5
 	h.lead = lead
-	h.major = major
 	same_lead := true
 	same_major := true
 	p := pos
@@ -178,7 +68,7 @@ sample_concat_hint :: proc "contextless" (src: []u8, pos: u64, $S: Spec) -> (h: 
 		if b >> 5 != major {
 			same_major = false
 		}
-		next, ok := skip_one_item(src, p, n, S)
+		next, ok := skip_one_item(src, p, min(p + CONCAT_PROBE_MAX_BYTES, n), S)
 		if !ok {
 			break
 		}
@@ -225,6 +115,17 @@ guess_top_start :: proc "contextless" (src: []u8, cut, stop: u64, hint: Concat_H
 	n := u64(len(src))
 	end := min(cut + CONCAT_GUESS_BYTES, stop)
 	budget := hint.probe_bytes
+	major := hint.lead >> 5
+
+	confirm_sync :: #force_inline proc "contextless" (src: []u8, at, p, stop, budget, n: u64, $S: Spec) -> (u64, bool) #no_bounds_check {
+		if p >= min(at + CONCAT_WARM_BYTES, stop) {
+			return p if p < stop else at, true
+		}
+		if _, wok := warm_top_items_sync(src, p, stop, budget, S); wok {
+			return p if p < stop else at, true
+		}
+		return 0, false
+	}
 
 	// Tier 1: homogeneous lead container byte (e.g. `0xa8` fixed-field maps) via SIMD `index_byte`.
 	if hint.same_lead && is_cbor_container(hint.lead, S) {
@@ -257,31 +158,30 @@ guess_top_start :: proc "contextless" (src: []u8, cut, stop: u64, hint: Concat_H
 	}
 
 	// Tier 2: homogeneous container major type (all maps or all arrays with varying lengths).
-	if hint.same_major && (hint.major == 4 || hint.major == 5) {
+	tier2_exhausted := false
+	if hint.same_major && (major == 4 || major == 5) {
 		tries := 0
 		for at := cut; at < end; at += 1 {
 			b := src[at]
-			if b >> 5 == hint.major && is_cbor_container(b, S) {
+			if b >> 5 == major && is_cbor_container(b, S) {
 				p1, ok1 := skip_one_item(src, at, min(at + budget, n), S)
 				if ok1 {
 					if p1 >= n {
 						return at
 					}
 					b1 := src[p1]
-					if b1 >> 5 == hint.major && is_cbor_container(b1, S) {
+					if b1 >> 5 == major && is_cbor_container(b1, S) {
 						p2, ok2 := skip_one_item(src, p1, min(p1 + budget, n), S)
-						if ok2 && (p2 >= n || (src[p2] >> 5 == hint.major && is_cbor_container(src[p2], S))) {
-							if p2 >= min(at + CONCAT_WARM_BYTES, stop) {
-								return p1 if p1 < stop else at
-							}
-							if _, wok := warm_top_items_sync(src, p2, stop, budget, S); wok {
-								return p1 if p1 < stop else at
+						if ok2 && (p2 >= n || (src[p2] >> 5 == major && is_cbor_container(src[p2], S))) {
+							if res, ok := confirm_sync(src, at, p1, stop, budget, n, S); ok {
+								return res
 							}
 						}
 					}
 				}
 				tries += 1
 				if tries == CONCAT_WARM_TRIES {
+					tier2_exhausted = true
 					break
 				}
 			}
@@ -289,7 +189,7 @@ guess_top_start :: proc "contextless" (src: []u8, cut, stop: u64, hint: Concat_H
 	}
 
 	// Tier 3: general container or scalar fallback.
-	if hint.major == 4 || hint.major == 5 || hint.avg_bytes == 0 {
+	if !tier2_exhausted && (major == 4 || major == 5 || hint.avg_bytes == 0) {
 		fallback := u64(0)
 		fallback_p1 := u64(0)
 		tries := 0
@@ -298,11 +198,8 @@ guess_top_start :: proc "contextless" (src: []u8, cut, stop: u64, hint: Concat_H
 				p1, ok1 := skip_one_item(src, at, min(at + budget, n), S)
 				if ok1 {
 					if p1 >= stop || is_cbor_container(src[p1], S) {
-						if p1 >= min(at + CONCAT_WARM_BYTES, stop) {
-							return p1 if p1 < stop else at
-						}
-						if _, wok := warm_top_items_sync(src, p1, stop, budget, S); wok {
-							return p1 if p1 < stop else at
+						if res, ok := confirm_sync(src, at, p1, stop, budget, n, S); ok {
+							return res
 						}
 					} else if fallback == 0 {
 						fallback, fallback_p1 = at, p1
@@ -338,7 +235,8 @@ concat_plan_window :: proc(r: ^tape.Records, cap: int, chunks: []tape.Record_Chu
 	src := r.src
 	n := u64(len(src))
 	pos := r.pos
-	if pos >= n || cap < build.PARALLEL_MIN_RECORDS || r.opts.runner == nil || r.opts.runner.threads <= 0 {
+	_, rok := tape.runner_ready(r.opts.runner)
+	if pos >= n || cap < build.PARALLEL_MIN_RECORDS || !rok {
 		return 0, 0, 0, false
 	}
 	hint := sample_concat_hint(src, pos, S)
@@ -398,7 +296,7 @@ concat_plan_window :: proc(r: ^tape.Records, cap: int, chunks: []tape.Record_Chu
 				cnt := u64(0)
 				good := true
 				for cur < stop {
-					next, sok := skip_one_item(j.src, cur, n_all, S)
+					next, sok := skip_one_item(j.src, cur, min(cur + j.hint.probe_bytes, n_all), S)
 					if !sok {
 						good = false
 						break
@@ -416,13 +314,13 @@ concat_plan_window :: proc(r: ^tape.Records, cap: int, chunks: []tape.Record_Chu
 		for k in 0 ..< want {
 			p := parts[k]
 			if p.count == 0 {
-				break
+				continue
 			}
 			if cur < p.lo {
 				gap_cnt := u64(0)
 				gap_ok := true
 				for cur < p.lo {
-					next, sok := skip_one_item(src, cur, n, S)
+					next, sok := skip_one_item(src, cur, p.lo, S)
 					if !sok {
 						gap_ok = false
 						break
@@ -463,7 +361,7 @@ concat_plan_window :: proc(r: ^tape.Records, cap: int, chunks: []tape.Record_Chu
 		if total < cap && last_hi < n {
 			if attempt == 0 && total > 0 && win_end < n {
 				span := last_hi - pos
-				est := rem if span > rem / u64(cap) * u64(total) else span * u64(cap) / u64(total)
+				est := rem if span > max(u64) / u64(cap) || span > rem / u64(cap) * u64(total) else span * u64(cap) / u64(total)
 				next_span := rem if est >= rem - est / 2 else est + est / 2
 				cand := min(pos + next_span, n)
 				win_end = n if cand <= win_end || cand >= n - rem / 4 else cand

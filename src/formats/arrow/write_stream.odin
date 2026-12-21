@@ -77,19 +77,34 @@ stream_writer_begin_schema :: proc(
 	sw.spec = spec
 	sw.enc = enc
 	if opts.sort_keys && len(schema.fields) > 1 {
-		base_sort.by(schema.fields, proc(a, b: Field) -> bool { return a.name < b.name })
-	}
-	batch_hint := enc.batch_rows if enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
-	if serr := stream_begin_sink_arrow(sw, sink, spec, schema, min(batch_hint, 256)); serr != nil {
-		stream_writer_destroy(sw)
-		return false, serr
+		sorted_fields, serr := make([]Field, len(schema.fields), allocator)
+		if serr != nil {
+			stream_writer_destroy(sw)
+			return false, serr
+		}
+		defer delete(sorted_fields, allocator)
+		copy(sorted_fields, schema.fields)
+		base_sort.by(sorted_fields, proc(a, b: Field) -> bool { return a.name < b.name })
+		sorted_schema := Schema{fields = sorted_fields, allocator = allocator}
+		batch_hint := enc.batch_rows if enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
+		if berr := stream_begin_sink_arrow(sw, sink, spec, &sorted_schema, min(batch_hint, 256)); berr != nil {
+			stream_writer_destroy(sw)
+			return false, berr
+		}
+		copy(schema.fields, sorted_fields)
+	} else {
+		batch_hint := enc.batch_rows if enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
+		if berr := stream_begin_sink_arrow(sw, sink, spec, schema, min(batch_hint, 256)); berr != nil {
+			stream_writer_destroy(sw)
+			return false, berr
+		}
 	}
 	sw.schema = schema^
 	schema^ = {}
 	return true, nil
 }
 
-stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: tape.Node_Index) -> Write_Error {
+stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: tape.Node_Index) -> (err: Write_Error) {
 	if !sw.started || sw.finished {
 		return ops_write.Refused{root, .Not_A_Table}
 	}
@@ -97,7 +112,19 @@ stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: t
 		return ops_write.Refused{root, .Not_A_Table}
 	}
 	a := sw.allocator
-	rows_dyn, rerr := ops_write.collect_table_rows(doc, root, a)
+	grouped: ops_write.Grouped_Doc
+	eff_doc, eff_root, gerr := ops_write.group_doc_enter(&grouped, doc, root, a)
+	if gerr != nil { return gerr }
+	defer {
+		if err != nil {
+			err = ops_write.group_doc_remap_err(&grouped, err)
+			for &cb in sw.scratch.builders {
+				_ = reset_col_builder(&cb)
+			}
+		}
+		ops_write.destroy_grouped_doc(&grouped, a)
+	}
+	rows_dyn, rerr := ops_write.collect_table_rows(eff_doc, eff_root, a)
 	if rerr != nil {
 		return rerr
 	}
@@ -107,7 +134,7 @@ stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: t
 		return nil
 	}
 	batch_size := sw.enc.batch_rows if sw.enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
-	r := tape.Reader{doc = doc}
+	r := tape.Reader{doc = eff_doc}
 	for start := 0; start < len(rows); {
 		end := min(start + batch_size, len(rows))
 		batch_rows := end - start
@@ -117,7 +144,7 @@ stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: t
 			}
 		}
 		// Streaming commits the schema before writing chunks, so an unexpected key must be refused.
-		append_object_rows_to_builders(doc, r, rows[start:end], sw.scratch.builders, sw.scratch.row_vals, &sw.scratch.text_scratch, true, a) or_return
+		append_object_rows_to_builders(eff_doc, r, rows[start:end], sw.scratch.builders, sw.scratch.row_vals, sw.scratch.col_map, &sw.scratch.text_scratch, true, a) or_return
 		flush_record_batch(&sw.out, sw.spec, sw.enc.compression, batch_rows, &sw.scratch, &sw.written_offset, a) or_return
 		sw.batches += 1
 		start = end
@@ -129,7 +156,7 @@ stream_writer_finish :: proc(sw: ^Stream_Writer) -> Write_Error {
 	if !sw.started || sw.finished {
 		return ops_write.Refused{0, .Not_A_Table}
 	}
-	write_ipc_footer(&sw.out, sw.spec, &sw.scratch.fbb, &sw.schema, sw.scratch.blocks[:], &sw.written_offset, sw.allocator) or_return
+	write_ipc_footer(&sw.out, sw.spec, &sw.scratch.fbb, &sw.schema, sw.scratch.blocks[:], sw.allocator) or_return
 	if _, werr := ops_write.out_finish(&sw.out); werr != nil {
 		return werr
 	}
@@ -159,16 +186,14 @@ schema_accum_init :: proc(acc: ^ops_write.Columnar_Accum, allocator: runtime.All
 	ops_write.columnar_accum_init(acc, ARROW_FLAT_INFER_CFG, false, allocator)
 }
 
-schema_accum_add :: ops_write.columnar_accum_add
-schema_accum_destroy :: ops_write.columnar_accum_destroy
-
-schema_accum_finish :: proc(acc: ^ops_write.Columnar_Accum) -> Schema {
+@(require_results)
+schema_accum_finish :: proc(acc: ^ops_write.Columnar_Accum) -> (schema: Schema, err: runtime.Allocator_Error) {
 	a := acc.allocator
 	s := Schema{allocator = a}
-	fields, ferr := alloc_slice(Field, len(acc.root.children), a)
+	fields, ferr := tape.alloc_slice(Field, len(acc.root.children), a)
 	if ferr != nil {
 		ops_write.columnar_accum_destroy(acc)
-		return s
+		return {}, ferr
 	}
 	s.fields = fields
 	for f, i in acc.root.children {
@@ -176,10 +201,10 @@ schema_accum_finish :: proc(acc: ^ops_write.Columnar_Accum) -> Schema {
 		if merr != nil {
 			destroy_schema(&s)
 			ops_write.columnar_accum_destroy(acc)
-			return Schema{allocator = a}
+			return {}, merr
 		}
 		s.fields[i] = mf
 	}
 	ops_write.columnar_accum_destroy(acc)
-	return s
+	return s, nil
 }

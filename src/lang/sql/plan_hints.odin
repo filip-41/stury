@@ -71,7 +71,6 @@ collect_sql_column_preds :: proc(e: ^Expr, strict_columns: bool, out: ^[dynamic]
 	_, _ = append(out, query.Column_Pred{
 		column         = string(nm),
 		op             = op,
-		sql_nulls      = true,
 		strict_columns = strict_columns,
 		ci             = len(path_e.step_ci) > 0 && path_e.step_ci[0],
 		literal        = lit_e.literal,
@@ -227,19 +226,23 @@ extract_column_agg_hint :: proc(prog: ^Program, plan: ^query.Plan, out_alloc: ru
 		return nil
 	}
 	group_cols := make([]tape.Batch_Col, len(s.group_by), out_alloc) or_return
+	ok := false
+	defer if !ok {
+		delete(group_cols, out_alloc)
+	}
 	for ge, i in s.group_by {
-		name, ci, ok := plain_col_ref(ge)
-		if !ok {
-			delete(group_cols, out_alloc)
+		name, ci, gok := plain_col_ref(ge)
+		if !gok {
 			return nil
 		}
 		group_cols[i] = {name = name, ci = ci}
 	}
 	aggs := make([]query.Column_Agg_Spec, len(s.aggregates), out_alloc) or_return
+	defer if !ok {
+		delete(aggs, out_alloc)
+	}
 	for spec, i in s.aggregates {
 		if spec.is_distinct || spec.filter != nil {
-			delete(group_cols, out_alloc)
-			delete(aggs, out_alloc)
 			return nil
 		}
 		kind: query.Column_Agg_Kind
@@ -251,23 +254,17 @@ extract_column_agg_hint :: proc(prog: ^Program, plan: ^query.Plan, out_alloc: ru
 		case .Min:        kind = .Min
 		case .Max:        kind = .Max
 		case .Array_Agg, .String_Agg, .Median, .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop, .Quantile:
-			delete(group_cols, out_alloc)
-			delete(aggs, out_alloc)
 			return nil
 		}
 		if spec.kind == .Count_Star {
 			if spec.arg != nil {
-				delete(group_cols, out_alloc)
-				delete(aggs, out_alloc)
 				return nil
 			}
 			aggs[i] = {kind = kind}
 			continue
 		}
-		name, ci, ok := plain_col_ref(spec.arg)
-		if !ok {
-			delete(group_cols, out_alloc)
-			delete(aggs, out_alloc)
+		name, ci, aok := plain_col_ref(spec.arg)
+		if !aok {
 			return nil
 		}
 		aggs[i] = {kind = kind, column = name, ci = ci}
@@ -275,30 +272,23 @@ extract_column_agg_hint :: proc(prog: ^Program, plan: ^query.Plan, out_alloc: ru
 	if s.where_expr != nil {
 		n_leaves := col_agg_where_leaf_count(s.where_expr)
 		if n_leaves <= 0 || n_leaves > 16 || n_leaves != len(plan.hints.column_preds) {
-			delete(group_cols, out_alloc)
-			delete(aggs, out_alloc)
 			return nil
 		}
 	}
 	for item in s.items {
 		if item.kind != .Expr || !col_agg_expr_ok(item.expr, group_cols, len(aggs), false) {
-			delete(group_cols, out_alloc)
-			delete(aggs, out_alloc)
 			return nil
 		}
 	}
 	if !col_agg_expr_ok(s.having, group_cols, len(aggs), true) {
-		delete(group_cols, out_alloc)
-		delete(aggs, out_alloc)
 		return nil
 	}
 	for oi in s.order_by {
 		if oi.ordinal == 0 && !col_agg_expr_ok(oi.expr, group_cols, len(aggs), true) {
-			delete(group_cols, out_alloc)
-			delete(aggs, out_alloc)
 			return nil
 		}
 	}
+	ok = true
 	plan.hints.column_agg = {active = true, group_cols = group_cols, aggs = aggs}
 	return nil
 }
@@ -318,7 +308,7 @@ sql_expr_uses_row_col :: proc "contextless" (e: ^Expr, depth := 0) -> bool {
 			return true
 		}
 		if is_agg_func(e.func_kind) {
-			return false
+			return sql_expr_uses_row_col(e.filter, depth + 1)
 		}
 		for a in e.list {
 			if sql_expr_uses_row_col(a, depth + 1) { return true }
@@ -365,12 +355,16 @@ extract_sql_where_cond :: proc(
 	pds.extra_serial.allocator = scratch
 	slots := make([]Source_Collector, 1, scratch) or_return
 	slots[0].paths.allocator = scratch
-	ptmap := Table_Need_Map{stmt = prog.stmt, slots = slots}
+	ptmap := Table_Need_Map{slots = slots}
 	collect_expr_demands(&pds, &ptmap, where_expr, .Whole)
 	if pds.err != nil {
 		return {}, false, pds.err
 	}
-	pdem := finalize_collector(&slots[0], out_alloc) or_return
+	// Keep parameterized predicates on `sql.run_*` so `ec.param_str_num_mask` is preserved for `--arg` warnings.
+	if pds.has_param {
+		return {}, false, nil
+	}
+	pdem := finalize_collector(&slots[0], out_alloc)
 	if pdem.mode != .Partial {
 		query.destroy_source_demand(&pdem)
 		return {}, false, nil
@@ -402,7 +396,7 @@ extract_sql_fold_hint :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_al
 		return nil
 	}
 	for spec in s.aggregates {
-		if spec.kind != .Count_Star || spec.is_distinct || spec.arg != nil {
+		if spec.kind != .Count_Star || spec.is_distinct || spec.arg != nil || spec.filter != nil {
 			return nil
 		}
 	}
@@ -648,6 +642,34 @@ collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, st
 		collect_static_stmt(prog, out, stmt.from.subquery, include_single_aux, scratch, depth + 1) or_return
 	} else if stmt.from.source == .Unnest {
 		collect_static_expr(prog, out, stmt, stmt.from.unnest_expr, true, nil, "", include_single_aux, scratch, depth + 1) or_return
+	} else if stmt.from.source == .Pivot && stmt.from.pivot != nil {
+		if stmt.from.pivot.input != nil && stmt.from.pivot.input.source == .Subquery {
+			collect_static_stmt(prog, out, stmt.from.pivot.input.subquery, include_single_aux, scratch, depth + 1) or_return
+		} else if stmt.from.pivot.input != nil && (stmt.from.pivot.input.source == .Main || (stmt.from.pivot.input.source == .Aux && single_aux_from)) {
+			has_t0_prefix = true
+			t0_prefix = stmt.from.pivot.input.path
+			collect_static_expr(prog, out, stmt, stmt.from.pivot.on_expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+			for pa in stmt.from.pivot.aggs {
+				collect_static_expr(prog, out, stmt, pa.expr, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+			}
+			for ge in stmt.from.pivot.group_by {
+				collect_static_expr(prog, out, stmt, ge, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+			}
+		}
+	} else if stmt.from.source == .Unpivot && stmt.from.unpivot != nil && stmt.from.unpivot.input != nil {
+		if stmt.from.unpivot.input.source == .Subquery {
+			collect_static_stmt(prog, out, stmt.from.unpivot.input.subquery, include_single_aux, scratch, depth + 1) or_return
+		} else if stmt.from.unpivot.input.source == .Main || (stmt.from.unpivot.input.source == .Aux && single_aux_from) {
+			has_t0_prefix = true
+			t0_prefix = stmt.from.unpivot.input.path
+		}
+	} else if (stmt.from.source == .Describe || stmt.from.source == .Summarize) && stmt.from.meta_src != nil {
+		if stmt.from.meta_src.source == .Subquery {
+			collect_static_stmt(prog, out, stmt.from.meta_src.subquery, include_single_aux, scratch, depth + 1) or_return
+		} else if stmt.from.meta_src.source == .Main || (stmt.from.meta_src.source == .Aux && single_aux_from) {
+			has_t0_prefix = true
+			t0_prefix = stmt.from.meta_src.path
+		}
 	}
 
 	for j in stmt.joins {
@@ -839,83 +861,49 @@ is_sql_input_field :: proc "contextless" (stmt: ^Select_Stmt, e: ^Expr) -> bool 
 	return false
 }
 
-@(private = "file")
-sql_expr_has_field_num_cmp :: proc "contextless" (stmt: ^Select_Stmt, e: ^Expr, depth := 0) -> bool {
-	if e == nil || depth > 64 {
-		return false
-	}
-	if e.kind == .Binary && e.binary_op >= .Eq && e.binary_op <= .Ge {
-		if (is_sql_input_field(stmt, e.a) && is_sql_num_literal(e.b)) || (is_sql_input_field(stmt, e.b) && is_sql_num_literal(e.a)) {
-			return true
-		}
-	}
-	if e.kind == .Between && is_sql_input_field(stmt, e.a) && (is_sql_num_literal(e.b) || is_sql_num_literal(e.c)) {
-		return true
-	}
-	if e.kind == .In_List && is_sql_input_field(stmt, e.a) {
-		for item in e.list {
-			if is_sql_num_literal(item) {
-				return true
-			}
-		}
-	}
-	if sql_expr_has_field_num_cmp(stmt, e.a, depth + 1) { return true }
-	if sql_expr_has_field_num_cmp(stmt, e.b, depth + 1) { return true }
-	if sql_expr_has_field_num_cmp(stmt, e.c, depth + 1) { return true }
-	for item in e.list {
-		if sql_expr_has_field_num_cmp(stmt, item, depth + 1) { return true }
-	}
-	for w in e.whens {
-		if sql_expr_has_field_num_cmp(stmt, w.cond, depth + 1) { return true }
-		if sql_expr_has_field_num_cmp(stmt, w.then, depth + 1) { return true }
-	}
-	if e.over != nil {
-		for pe in e.over.partition_by {
-			if sql_expr_has_field_num_cmp(stmt, pe, depth + 1) { return true }
-		}
-		for oi in e.over.order_by {
-			if sql_expr_has_field_num_cmp(stmt, oi.expr, depth + 1) { return true }
-		}
-		if sql_expr_has_field_num_cmp(stmt, e.over.frame_start.expr, depth + 1) { return true }
-		if sql_expr_has_field_num_cmp(stmt, e.over.frame_end.expr, depth + 1) { return true }
-	}
-	if e.subquery != nil && sql_stmt_has_field_num_cmp(e.subquery, depth + 1) {
-		return true
-	}
-	return false
-}
-
-@(private = "file")
-sql_stmt_has_field_num_cmp :: proc "contextless" (stmt: ^Select_Stmt, depth := 0) -> bool {
-	if stmt == nil || depth > 32 {
-		return false
-	}
-	for cte in stmt.ctes {
-		if sql_stmt_has_field_num_cmp(cte.query, depth + 1) { return true }
-	}
-	if stmt.from.source == .Subquery && sql_stmt_has_field_num_cmp(stmt.from.subquery, depth + 1) {
-		return true
-	}
-	for j in stmt.joins {
-		if j.table.source == .Subquery && sql_stmt_has_field_num_cmp(j.table.subquery, depth + 1) { return true }
-		if sql_expr_has_field_num_cmp(stmt, j.on) { return true }
-	}
-	for item in stmt.items {
-		if item.kind == .Expr && sql_expr_has_field_num_cmp(stmt, item.expr) { return true }
-	}
-	if sql_expr_has_field_num_cmp(stmt, stmt.where_expr) { return true }
-	if sql_expr_has_field_num_cmp(stmt, stmt.having) { return true }
-	for br in stmt.set_branches {
-		if sql_stmt_has_field_num_cmp(br.stmt, depth + 1) { return true }
-	}
-	return false
-}
-
 // True when `prog` compares a primary-input column against a numeric literal without `CAST`.
 // Used by the CLI to emit a TTY hint recommending `--infer` on CSV/TSV inputs.
-program_has_field_num_cmp :: proc "contextless" (prog: ^Program) -> bool {
-	if prog == nil {
+program_has_field_num_cmp :: proc(prog: ^Program) -> bool {
+	if prog == nil || prog.stmt == nil {
 		return false
 	}
-	return sql_stmt_has_field_num_cmp(prog.stmt)
+	Walk_Ctx :: struct {
+		walker: ^Stmt_Walker,
+		stmt:   ^Select_Stmt,
+		depth:  int,
+	}
+	on_expr :: proc(e: ^Expr, stmt: ^Select_Stmt, depth: int, ctx: rawptr) -> bool {
+		if e == nil {
+			return false
+		}
+		w := (^Stmt_Walker)(ctx)
+		ec := Walk_Ctx{walker = w, stmt = stmt, depth = depth}
+		expr_pred :: proc(node: ^Expr, raw: rawptr) -> (hit, stop_children: bool) {
+			c := (^Walk_Ctx)(raw)
+			s := c.stmt
+			if node.kind == .Binary && node.binary_op >= .Eq && node.binary_op <= .Ge {
+				if (is_sql_input_field(s, node.a) && is_sql_num_literal(node.b)) || (is_sql_input_field(s, node.b) && is_sql_num_literal(node.a)) {
+					return true, true
+				}
+			}
+			if node.kind == .Between && is_sql_input_field(s, node.a) && (is_sql_num_literal(node.b) || is_sql_num_literal(node.c)) {
+				return true, true
+			}
+			if node.kind == .In_List && is_sql_input_field(s, node.a) {
+				for item in node.list {
+					if is_sql_num_literal(item) {
+						return true, true
+					}
+				}
+			}
+			if node.subquery != nil && stmt_walk(c.walker, node.subquery, include_branches = true, depth = c.depth + 1) {
+				return true, true
+			}
+			return false, false
+		}
+		return expr_any(e, expr_pred, &ec, 64, depth = depth)
+	}
+	w := Stmt_Walker{max_depth = 32, on_expr = on_expr}
+	w.ctx = &w
+	return stmt_walk(&w, prog.stmt, include_branches = true)
 }

@@ -374,6 +374,13 @@ text_style_bits :: #force_inline proc "contextless" (s: Style) -> u16 {
 	return u16(u8(s) - u8(Style.Plain)) << TEXT_STYLE_SHIFT
 }
 
+// The scalar text style packed into `spelling` in a `.Styles` document, mapping `STYLE_DATED` (7) back to `.Plain`.
+@(require_results)
+text_style :: #force_inline proc "contextless" (spelling: u16) -> Style {
+	k := (spelling & TEXT_STYLE) >> TEXT_STYLE_SHIFT
+	return Style(u16(Style.Plain) + (0 if k == 7 else k))
+}
+
 // How node `at` of `doc` is written, `.None` when `doc` records no style for it and for `NO_NODE`.
 // Invariant: `doc != nil`.
 @(require_results)
@@ -412,10 +419,7 @@ spelled_style :: proc "contextless" (t: Token) -> Style {
 		}
 		return .Plain
 	}
-	if s & TEXT_STYLE == STYLE_DATED {
-		return .Plain
-	}
-	return Style(u16(Style.Plain) + ((s & TEXT_STYLE) >> TEXT_STYLE_SHIFT))
+	return text_style(s)
 }
 
 // The type of date a string value is. A document flagged `.Dates` keeps it in the value's spelling: `STYLE_DATED` in
@@ -462,11 +466,20 @@ date_kind :: proc "contextless" (doc: ^Document, at: Node_Index) -> Date_Kind #n
 }
 
 // Resolves a date tag name (`"datetime"`, `"date-local"`, etc.) to its `Date_Kind`, or `.None`.
+// When `aliases` is true, also accepts alternate spellings (`"date-time"`, `"local-date"`, etc.).
 @(require_results)
-date_kind_from_tag :: proc "contextless" (tag: string) -> Date_Kind {
+date_kind_from_tag :: proc "contextless" (tag: string, aliases := false) -> Date_Kind {
 	for name, dk in DATE_NAMES {
 		if dk != .None && name == tag {
 			return dk
+		}
+	}
+	if aliases {
+		switch tag {
+		case "date-time", "offset-date-time": return .Datetime
+		case "local-date-time", "local-datetime": return .Local_Datetime
+		case "local-date", "date": return .Local_Date
+		case "local-time", "time": return .Local_Time
 		}
 	}
 	return .None

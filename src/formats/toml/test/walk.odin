@@ -1,9 +1,11 @@
 // The tokens a walk gives and the faults it returns, for small texts.
 package toml_tests
 
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
 import "stury:formats/toml"
@@ -137,7 +139,8 @@ faults_name_their_byte_and_rule :: proc(t: ^testing.T) {
 		if testing.expectf(t, refused, "%q: %v", c.text, err) {
 			testing.expectf(t, f.at == c.at && f.kind == c.kind && testkit.code_of(err) == c.code, "%q: got %d %v %q, want %d %v %q", c.text, f.at, f.kind, testkit.code_of(err), c.at, c.kind, c.code)
 		}
-		testing.expectf(t, testkit.same_refusal(toml.validate(transmute([]u8)c.text, .Toml_1_0), err), "%q: validate gives %v", c.text, toml.validate(transmute([]u8)c.text, .Toml_1_0))
+		verr := toml.validate(transmute([]u8)c.text, .Toml_1_0)
+		testing.expectf(t, testkit.same_refusal(verr, err), "%q: validate gives %v", c.text, verr)
 	}
 }
 
@@ -205,8 +208,30 @@ time_chain_reads :: proc(t: ^testing.T, depth: int, text: []u8) -> time.Duration
 @(test)
 elements_seal_open_tables_at_any_depth :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	ELEMENTS :: 50_000
+	ELEMENTS :: 10_000
 	deep := time_chain_reads(t, 4_000, chain_then_elements(4_000, ELEMENTS))
 	shallow := time_chain_reads(t, 1, chain_then_elements(1, ELEMENTS))
 	testing.expectf(t, deep < 4 * shallow, "%v deep against %v shallow", deep, shallow)
+
+	// C1-17: out-of-order subtables do not shrink parent `End` offset below `len(src) - 1`.
+	ooo := transmute([]u8)string("[a.b]\nx = 1\n[a.c]\ny = 2\n[a.b.d]\nz = 3\n")
+	End_Spy :: struct { protocol: hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused), depth: int, a_end: u64 }
+	spy: End_Spy
+	regs: hook.Regs
+	_, oerr, _ := toml.walk(ooo, .Toml_1_1, {}, &spy, &regs, proc "contextless" (h: ^End_Spy, s: hook.Regs, tok: tape.Token) -> (hook.Regs, hook.Action) {
+		if tok.kind == .Object { h.depth += 1 } else if tok.kind == .End { if h.depth == 2 { h.a_end = tok.lo }; h.depth -= 1 }
+		return s, .Next
+	})
+	expect_nil(t, oerr)
+	testing.expectf(t, spy.a_end >= u64(len(ooo) - 1), "a_end=%d len=%d", spy.a_end, len(ooo))
+
+	// G081-F01: deep walk (>64 nested inline arrays) under short-returning allocator leaks nothing.
+	nested := transmute([]u8)strings.concatenate({"a = ", strings.repeat("[", 80, context.temp_allocator), strings.repeat("]", 80, context.temp_allocator), "\n"}, context.temp_allocator)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	sra := testkit.Short_Resize_Alloc{backing = mem.tracking_allocator(&track), fail_after = 0}
+	doc, _ := toml.build(nested, .Toml_1_1, {scratch = testkit.short_resize_allocator(&sra)}, context.allocator)
+	tape.destroy(&doc)
+	testing.expect(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0)
 }

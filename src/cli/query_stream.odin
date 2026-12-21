@@ -53,7 +53,7 @@ build_dsv_row_doc :: proc(
 	hdr_len := len(hdr)
 	if hdr_len > 0 {
 		if _, aerr := append(comb_buf, ..hdr); aerr != nil { return {}, nil, false, true }
-		if hdr[hdr_len - 1] != '\n' {
+		if hdr[hdr_len - 1] != '\n' && hdr[hdr_len - 1] != '\r' {
 			if _, aerr := append(comb_buf, '\n'); aerr != nil { return {}, nil, false, true }
 			hdr_len += 1
 		}
@@ -137,53 +137,12 @@ explain_serial_records :: proc(
 }
 
 @(private)
-report_stdin_read_err :: proc(osink: ^Out_Stream, stderr_w: io.Writer, err: os.Error) -> int {
-	if osink != nil { _ = out_stream_flush(osink) }
-	if stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(err))
-	}
-	return EXIT_USAGE
-}
-
-@(private)
 report_stream_mem_budget :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if osink != nil { _ = out_stream_flush(osink) }
 	if stderr_w.procedure != nil {
 		fmt.wprintln(stderr_w, "stury: budget exceeded: memory limit exceeded (--max-memory)")
 	}
 	return EXIT_RUNTIME
-}
-
-@(private)
-open_stdin_byte_stream :: proc(
-	o: ^Options,
-	sp: engine.Spec,
-	strip_bom: bool,
-	osink: ^Out_Stream,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) -> (bs: Byte_Stream, ok: bool, data_err: bool) {
-	bs, ok = byte_stream_open("-", nil, stderr_w, alloc)
-	if !ok { return {}, false, false }
-	bs.flush_before_read = osink
-	bs.max_buf = o.budget.memory
-	if dok, cerr := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, "-", opts = o, spec_hint = sp); !dok {
-		byte_stream_close(&bs)
-		return {}, false, cerr
-	}
-	if strip_bom {
-		if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
-			byte_stream_close(&bs)
-			_ = report_stdin_read_err(osink, stderr_w, berr)
-			return {}, false, false
-		}
-		if bs.budget_exceeded {
-			byte_stream_close(&bs)
-			_ = report_stream_mem_budget(osink, stderr_w)
-			return {}, false, true
-		}
-	}
-	return bs, true, false
 }
 
 // Reports whether `span` ends with a bare number token (no trailing whitespace),
@@ -361,7 +320,7 @@ stream_stdin_delim :: proc(
 		}
 		pe, pfr, was_probed, perr := byte_stream_probe_format(&bs, alloc)
 		if bs.budget_exceeded { return true, false, report_stream_mem_budget(osink, stderr_w) }
-		if perr != nil { return true, false, report_stdin_read_err(osink, stderr_w, perr) }
+		if perr != nil { report_stdin_read_error(osink, stderr_w, perr); return true, false, EXIT_USAGE }
 		if was_probed {
 			b, drain_ok, drain_data_err := byte_stream_take_drained(&bs, "<stdin>", o.budget.memory, stderr_w, alloc)
 			if !drain_ok {
@@ -396,7 +355,8 @@ stream_stdin_delim :: proc(
 		}
 	}
 	if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
-		return true, false, report_stdin_read_err(osink, stderr_w, berr)
+		report_stdin_read_error(osink, stderr_w, berr)
+		return true, false, EXIT_USAGE
 	}
 	if bs.budget_exceeded { return true, false, report_stream_mem_budget(osink, stderr_w) }
 
@@ -421,7 +381,7 @@ stream_stdin_delim :: proc(
 			hspan, hfr, hhas, herr := byte_stream_next_frame(&bs, .Dsv_Lines, sp, frame_opts, &hdr_framer)
 			if tab_flush_ctx.err_code != EXIT_OK { return true, false, tab_flush_ctx.err_code }
 			if bs.budget_exceeded { return true, false, report_stream_mem_budget(osink, stderr_w) }
-			if herr != nil { return true, false, report_stdin_read_err(osink, stderr_w, herr) }
+			if herr != nil { report_stdin_read_error(osink, stderr_w, herr); return true, false, EXIT_USAGE }
 			if !hhas { break }
 			out_stream_note_input(osink, u64(len(hspan)))
 			hdr_input_bytes += u64(len(hspan))
@@ -445,7 +405,7 @@ stream_stdin_delim :: proc(
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return true, false, EXIT_RUNTIME
 			}
-			if len(hdr_buf) > 0 && hdr_buf[len(hdr_buf) - 1] != '\n' {
+			if len(hdr_buf) > 0 && hdr_buf[len(hdr_buf) - 1] != '\n' && hdr_buf[len(hdr_buf) - 1] != '\r' {
 				if _, aerr := append(&hdr_buf, '\n'); aerr != nil {
 					_ = out_stream_flush(osink)
 					fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -500,13 +460,13 @@ stream_stdin_delim :: proc(
 			batch, rframe, has, rerr = byte_stream_next_frame(&bs, .Json_Values, sp, frame_opts, &json_framer)
 			if tab_flush_ctx.err_code != EXIT_OK { return true, bad_cnt > 0, tab_flush_ctx.err_code }
 			if bs.budget_exceeded { return true, bad_cnt > 0, report_stream_mem_budget(osink, stderr_w) }
-			if rerr != nil { return true, bad_cnt > 0, report_stdin_read_err(osink, stderr_w, rerr) }
+			if rerr != nil { report_stdin_read_error(osink, stderr_w, rerr); return true, bad_cnt > 0, EXIT_USAGE }
 		} else {
 			target := 1 if o.unbuffered else PIPE_BATCH_TARGET
 			batch, rframe, has = byte_stream_next_engine_batch(&bs, target, kind, sp, frame_opts)
 			if tab_flush_ctx.err_code != EXIT_OK { return true, bad_cnt > 0, tab_flush_ctx.err_code }
 			if bs.budget_exceeded { return true, bad_cnt > 0, report_stream_mem_budget(osink, stderr_w) }
-			if bs.err != nil { return true, bad_cnt > 0, report_stdin_read_err(osink, stderr_w, bs.err) }
+			if bs.err != nil { report_stdin_read_error(osink, stderr_w, bs.err); return true, bad_cnt > 0, EXIT_USAGE }
 			consume_after = true
 		}
 		if !has { break }
@@ -620,7 +580,7 @@ stream_stdin_delim :: proc(
 			rem := byte_stream_unread(&bs)
 			has_more_nl := bytes.index_byte(rem, '\n') >= 0
 			wex.has_pipe_line = true
-			wex.hook_ctx.line_number = (json_framer.line + 1) if (has_more_nl || (!bs.eof && len(rem) > 0)) else json_framer.line
+			wex.hook_ctx.line_number = (json_framer.line + 1) if has_more_nl else json_framer.line
 		} else {
 			wex.has_pipe_line = false
 		}

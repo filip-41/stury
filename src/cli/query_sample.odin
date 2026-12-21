@@ -34,7 +34,7 @@ Sample_Slot :: struct {
 	file_idx: int,
 	disp:     string,
 	sp:       engine.Spec,
-	header:   []u8, // non-empty for headed CSV/TSV Raw_Record (owned copy, includes trailing '\n' if from recs.pos)
+	hdr_idx:  int, // index into Reservoir.headers for headed CSV/TSV Raw_Record, or -1
 	raw:      []u8, // owned raw bytes for Raw_Line / Raw_Record
 	val:      query.Value,
 	ro:       tape.Options,
@@ -43,16 +43,23 @@ Sample_Slot :: struct {
 }
 
 @(private = "file")
+Sample_Header :: struct {
+	fidx:  int,
+	bytes: []u8,
+}
+
+@(private = "file")
 Reservoir :: struct {
-	k:      int,
-	seen:   u64,
-	rng:    u64,
-	w:      f64,
-	skip:   u64,
-	slots:  [dynamic]Sample_Slot,
-	alloc:  runtime.Allocator,
-	h:      ^query.Heap,
-	sh:     ^Shared_Query_State,
+	k:       int,
+	seen:    u64,
+	rng:     u64,
+	w:       f64,
+	skip:    u64,
+	slots:   [dynamic]Sample_Slot,
+	headers: [dynamic]Sample_Header,
+	alloc:   runtime.Allocator,
+	h:       ^query.Heap,
+	sh:      ^Shared_Query_State,
 }
 
 @(private = "file")
@@ -140,13 +147,10 @@ slot_clear :: proc(r: ^Reservoir, s: ^Sample_Slot) {
 	if len(s.raw) > 0 {
 		delete(s.raw, r.alloc)
 	}
-	if len(s.header) > 0 {
-		delete(s.header, r.alloc)
-	}
 	if s.kind == .Value {
 		query.release(r.h, s.val)
 	}
-	s^ = {}
+	s^ = {hdr_idx = -1}
 }
 
 @(private = "file")
@@ -155,6 +159,10 @@ reservoir_destroy :: proc(r: ^Reservoir) {
 		slot_clear(r, &s)
 	}
 	delete(r.slots)
+	for he in r.headers {
+		delete(he.bytes, r.alloc)
+	}
+	delete(r.headers)
 	r^ = {}
 }
 
@@ -206,14 +214,22 @@ reservoir_put_raw :: proc(
 	if cerr != nil {
 		return false
 	}
-	hdr_copy: []u8
+	hdr_idx := -1
 	if len(header) > 0 {
-		hc, herr := slice.clone(header, r.alloc)
-		if herr != nil {
-			delete(cloned, r.alloc)
-			return false
+		for he, hi in r.headers {
+			if he.fidx == fidx { hdr_idx = hi; break }
 		}
-		hdr_copy = hc
+		if hdr_idx < 0 {
+			hc, herr := slice.clone(header, r.alloc)
+			if herr != nil { delete(cloned, r.alloc); return false }
+			if r.headers.allocator.procedure == nil { r.headers.allocator = r.alloc }
+			if _, aerr := append(&r.headers, Sample_Header{fidx = fidx, bytes = hc}); aerr != nil {
+				delete(hc, r.alloc)
+				delete(cloned, r.alloc)
+				return false
+			}
+			hdr_idx = len(r.headers) - 1
+		}
 	}
 	slot^ = {
 		kind     = kind,
@@ -222,7 +238,7 @@ reservoir_put_raw :: proc(
 		file_idx = fidx,
 		disp     = disp,
 		sp       = sp,
-		header   = hdr_copy,
+		hdr_idx  = hdr_idx,
 		raw      = cloned,
 		ro       = ro,
 		xml_desc = xml_desc,
@@ -251,6 +267,7 @@ reservoir_put_value :: proc(
 		file_idx = fidx,
 		disp     = disp,
 		sp       = sp,
+		hdr_idx  = -1,
 		val      = val,
 	}
 }
@@ -443,7 +460,7 @@ sample_scan_piped_stdin :: proc(
 	mode: Sample_Pipe_Mode,
 	fallback_view: ^Input_View,
 ) -> (handled: bool, ok: bool, data_err: bool) {
-	bs, bok, oerr := open_stdin_byte_stream(p.o, p.sp, mode != .Raw_Lines, p.osink, p.stderr_w, p.alloc)
+	bs, bok, oerr := open_stdin_byte_stream_ci(nil, p.o, p.sp, true, p.osink, p.stderr_w, p.alloc, strip_bom = mode != .Raw_Lines)
 	if !bok {
 		return true, false, oerr
 	}
@@ -489,7 +506,7 @@ sample_scan_piped_stdin :: proc(
 		need_hdr := !p.o.dsv_in.no_header
 		lines_before := i64(0)
 		for {
-			has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &buf, &lines_before, lazy_quotes = .Bare_Quote in p.o.dsv_tolerate, delim = p.o.dsv_in.delimiter if p.o.dsv_in.delimiter != 0 else (u8('\t') if fe.id == .Tsv else u8(',')), comment = p.o.dsv_in.comment)
+			has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &buf, &lines_before, lazy_quotes = .Bare_Quote in p.o.dsv_tolerate, delim = engine.dsv_delimiter(fe.id, p.o.dsv_in.delimiter), comment = p.o.dsv_in.comment)
 			if rok, derr := sample_check_read_err(&bs, rerr, p.stderr_w); !rok {
 				return true, false, derr
 			}
@@ -544,10 +561,19 @@ sample_scan_piped_stdin :: proc(
 			out_stream_note_input(p.osink, u64(len(span)))
 			if !seen_first {
 				seen_first = true
-				if !had_delim && !p.o.skip_bad {
-					_ = out_stream_flush(p.osink)
-					_ = report_seq_missing_rs(p.stderr_w, "<stdin>")
-					return true, false, false
+				if !had_delim {
+					if !p.o.skip_bad {
+						_ = out_stream_flush(p.osink)
+						_ = report_seq_missing_rs(p.stderr_w, "<stdin>")
+						return true, false, false
+					}
+					if len(bytes.trim_space(span)) > 0 {
+						rec_no += 1
+						f := tape.Fault{at = 0, kind = .Bad_Char}
+						sample_report_bad(p, rec_no, f, span, cur_line - 1, ignoring = true, located_msg = "record in a text sequence does not start with RS (0x1E)", located_off = 0)
+					}
+					cur_line += count_newlines(span)
+					continue
 				}
 			}
 			line_no := cur_line
@@ -832,7 +858,9 @@ sample_scan_document :: proc(
 		if !sample_ensure_owned_doc(h, doc, view, &dv, &doc_taken) {
 			return false, doc_taken
 		}
-		reservoir_put_value(r, slot, seq, 1, fidx, disp, sp, dv)
+		line_no := i64(1)
+		if pl, pok := query.value_place(dv); pok && pl.line > 0 { line_no = i64(pl.line) }
+		reservoir_put_value(r, slot, seq, line_no, fidx, disp, sp, dv)
 		return true, doc_taken
 	}
 
@@ -844,7 +872,6 @@ sample_scan_document :: proc(
 		return ch_err == nil, false
 	}
 	defer tape.destroy_children(&ch)
-	elem_idx := i64(0)
 	for {
 		_, cur, pres := tape.next_child(tr, &ch)
 		if pres != .Found {
@@ -858,9 +885,10 @@ sample_scan_document :: proc(
 			}
 			tr.doc = &(^query.Doc_Block)(dv.p).doc
 			nv := query.retain(query.Value{p = dv.p, n = u32(cur), kind = .Node, held = dv.held})
-			reservoir_put_value(r, slot, seq, elem_idx + 1, fidx, disp, sp, nv)
+			line_no := i64(1)
+			if pl, pok := query.value_place(nv); pok && pl.line > 0 { line_no = i64(pl.line) }
+			reservoir_put_value(r, slot, seq, line_no, fidx, disp, sp, nv)
 		}
-		elem_idx += 1
 	}
 	return true, doc_taken
 }
@@ -868,6 +896,7 @@ sample_scan_document :: proc(
 @(private = "file")
 build_slot_value :: proc(
 	slot: ^Sample_Slot,
+	headers: []Sample_Header,
 	h: ^query.Heap,
 	sh: ^Shared_Query_State,
 	stderr_w: io.Writer,
@@ -897,9 +926,9 @@ build_slot_value :: proc(
 		doc: tape.Document
 		berr: tape.Error
 		src := slot.raw
-		if len(slot.header) > 0 {
+		if slot.hdr_idx >= 0 {
 			in_row, oom: bool
-			doc, berr, in_row, oom = build_dsv_row_doc(&comb_buf, slot.header, slot.raw, slot.sp, slot.ro, alloc)
+			doc, berr, in_row, oom = build_dsv_row_doc(&comb_buf, headers[slot.hdr_idx].bytes, slot.raw, slot.sp, slot.ro, alloc)
 			if oom {
 				_ = report_sample_oom(sh, stderr_w)
 				return query.ABSENT, false
@@ -918,7 +947,7 @@ build_slot_value :: proc(
 
 		// Transfer `src` ownership to `doc` when borrowed so `dv` stays an owned `.Node`
 		// (preserving format provenance for non-finite guards without deep-copy detachment).
-		adopted, own_ok := sample_own_doc_src(&doc, src, len(slot.header) == 0)
+		adopted, own_ok := sample_own_doc_src(&doc, src, slot.hdr_idx < 0)
 		if !own_ok {
 			tape.destroy_document(&doc)
 			_ = report_sample_oom(sh, stderr_w)
@@ -1155,7 +1184,7 @@ run_sampled_query :: proc(
 		arr, ast := query.make_array(&worker.h, filled)
 		if ast != .Ok { return report_sample_oom(sh, stderr_w) }
 		for i in 0 ..< filled {
-			v, vok := build_slot_value(&resv.slots[i], &worker.h, sh, stderr_w, resv.alloc, o.with_attrs)
+			v, vok := build_slot_value(&resv.slots[i], resv.headers[:], &worker.h, sh, stderr_w, resv.alloc, o.with_attrs)
 			if !vok {
 				if o.skip_bad {
 					skipped_bad += 1
@@ -1178,7 +1207,7 @@ run_sampled_query :: proc(
 	} else {
 		for i in 0 ..< filled {
 			slot := &resv.slots[i]
-			v, vok := build_slot_value(slot, &worker.h, sh, stderr_w, resv.alloc, o.with_attrs)
+			v, vok := build_slot_value(slot, resv.headers[:], &worker.h, sh, stderr_w, resv.alloc, o.with_attrs)
 			if !vok {
 				if o.skip_bad {
 					skipped_bad += 1

@@ -141,7 +141,7 @@ doc_facts :: proc "contextless" (doc: ^Document) -> tape.Facts {
 // Each `Comment.text` borrows from `doc.src`; the caller frees the returned slice with `delete(out, allocator)`.
 @(require_results)
 comments :: proc(doc: ^Document, allocator := context.allocator) -> (out: []Comment, err: runtime.Allocator_Error) {
-	if doc == nil || doc.present & tape.COMMENTS == {} || len(doc.facts) == 0 {
+	if doc == nil || doc.present & tape.COMMENTS == {} {
 		return nil, nil
 	}
 	count := 0
@@ -208,14 +208,7 @@ attributes :: proc(doc: ^Document, node: tape.Node_Index, allocator := context.a
 	}
 	filled := 0
 	defer if err != nil {
-		for a in out[:filled] {
-			if a.owned_name {
-				delete(a.name, allocator)
-			}
-			if a.owned_value {
-				delete(a.value, allocator)
-			}
-		}
+		destroy_attribute_entries(out[:filled], allocator)
 		delete(out, allocator)
 		out = nil
 	}
@@ -239,7 +232,7 @@ attributes :: proc(doc: ^Document, node: tape.Node_Index, allocator := context.a
 }
 
 @(private = "file")
-destroy_attributes_impl :: proc(attrs: []Attribute, allocator := context.allocator) {
+destroy_attribute_entries :: proc(attrs: []Attribute, allocator: runtime.Allocator) {
 	for a in attrs {
 		if a.owned_name {
 			delete(a.name, allocator)
@@ -248,6 +241,11 @@ destroy_attributes_impl :: proc(attrs: []Attribute, allocator := context.allocat
 			delete(a.value, allocator)
 		}
 	}
+}
+
+@(private = "file")
+destroy_attributes_impl :: proc(attrs: []Attribute, allocator := context.allocator) {
+	destroy_attribute_entries(attrs, allocator)
 	delete(attrs, allocator)
 }
 

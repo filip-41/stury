@@ -650,16 +650,9 @@ parquet_lz4_raw_pyarrow_empty_one_byte_block :: proc(t: ^testing.T) {
 		// Dictionary_Page: uncomp = 0, comp = len(dict_payload), num_values = 0.
 		dict_rel := i64(len(pages))
 		{
-			last := i16(0)
-			tw_i32(&pages, &last, 1, i32(parquet.Page_Type.Dictionary_Page))
-			tw_i32(&pages, &last, 2, 0)
-			tw_i32(&pages, &last, 3, i32(len(dict_payload)))
-			tw_fh(&pages, &last, 7, 12)
-			dl := i16(0)
-			tw_i32(&pages, &dl, 1, 0)
-			tw_i32(&pages, &dl, 2, i32(parquet.Encoding.Plain))
-			append(&pages, 0, 0)
-			append(&pages, ..dict_payload)
+			dp := make_dict_page_raw(dict_payload, 0, uncomp_size = 0)
+			defer delete(dp)
+			append(&pages, ..dp)
 		}
 
 		// Data_Page_V2: 2 all-null values, def_levels = RLE [0, 0], vals uncomp = 0, comp = len(v2_vals_payload).
@@ -668,22 +661,9 @@ parquet_lz4_raw_pyarrow_empty_one_byte_block :: proc(t: ^testing.T) {
 		def_bytes := make_rle_u32(defs[:], 1)
 		defer delete(def_bytes)
 		{
-			last := i16(0)
-			tw_i32(&pages, &last, 1, i32(parquet.Page_Type.Data_Page_V2))
-			tw_i32(&pages, &last, 2, i32(len(def_bytes)))
-			tw_i32(&pages, &last, 3, i32(len(def_bytes) + len(v2_vals_payload)))
-			tw_fh(&pages, &last, 8, 12)
-			dl := i16(0)
-			tw_i32(&pages, &dl, 1, 2)
-			tw_i32(&pages, &dl, 2, 2)
-			tw_i32(&pages, &dl, 3, 2)
-			tw_i32(&pages, &dl, 4, i32(parquet.Encoding.Rle_Dictionary))
-			tw_i32(&pages, &dl, 5, i32(len(def_bytes)))
-			tw_i32(&pages, &dl, 6, 0)
-			tw_bool(&pages, &dl, 7, true)
-			append(&pages, 0, 0)
-			append(&pages, ..def_bytes)
-			append(&pages, ..v2_vals_payload)
+			vp := make_page_v2_raw(nil, def_bytes, v2_vals_payload, 2, 2, 2, .Rle_Dictionary, is_compressed = true, uncomp_size = len(def_bytes))
+			defer delete(vp)
+			append(&pages, ..vp)
 		}
 
 		chunks := [1]Raw_Column_Spec{{
@@ -807,30 +787,6 @@ skip_compact_value :: proc(buf: []u8, pos: ^int, typ: u8) -> bool {
 		n, ok := read_compact_uvarint(buf, pos)
 		if !ok { return false }
 		pos^ += n
-	case 9, 10: // LIST, SET
-		if pos^ >= len(buf) { return false }
-		hdr := buf[pos^]
-		pos^ += 1
-		n := int(hdr >> 4)
-		if n == 15 {
-			m, ok := read_compact_uvarint(buf, pos)
-			if !ok { return false }
-			n = m
-		}
-		for _ in 0 ..< n {
-			if !skip_compact_value(buf, pos, hdr & 0x0F) { return false }
-		}
-	case 11: // MAP
-		n, ok := read_compact_uvarint(buf, pos)
-		if !ok { return false }
-		if n == 0 { return true }
-		if pos^ >= len(buf) { return false }
-		kv := buf[pos^]
-		pos^ += 1
-		for _ in 0 ..< n {
-			if !skip_compact_value(buf, pos, kv >> 4) { return false }
-			if !skip_compact_value(buf, pos, kv & 0x0F) { return false }
-		}
 	case 12: // STRUCT
 		for {
 			if pos^ >= len(buf) { return false }
@@ -965,10 +921,12 @@ pq_infer_schema :: proc(t: ^testing.T, docs: []^tape.Document, label := "", allo
 	acc: ops_write.Columnar_Accum
 	parquet.schema_accum_init(&acc, alloc)
 	for d, i in docs {
-		ok, aerr := parquet.schema_accum_add(&acc, d, tape.ROOT)
+		ok, aerr := ops_write.columnar_accum_add(&acc, d, tape.ROOT)
 		testing.expectf(t, ok && aerr == nil, "%s prescan chunk %d err=%v", label, i, aerr, loc = loc)
 	}
-	return parquet.schema_accum_finish(&acc)
+	sc, serr := parquet.schema_accum_finish(&acc)
+	testing.expect_value(t, serr, nil, loc = loc)
+	return sc
 }
 
 @(private = "file")
@@ -1010,6 +968,18 @@ pq_stream_roundtrip_json :: proc(
 	return pq_readback_json(t, bytes.buffer_to_bytes(&buf), loc)
 }
 
+@(private = "file")
+expect_stream_matches_buffered :: proc(t: ^testing.T, docs: []^tape.Document, combined: ^tape.Document, enc := parquet.DEFAULT_ENCODE_OPTIONS, label := "", loc := #caller_location) {
+	bpq, _, bwerr := parquet.write(combined, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
+	testing.expectf(t, bwerr == nil, "%s buffered write: %v", label, bwerr, loc = loc)
+	defer delete(bpq)
+	want := pq_readback_json(t, bpq, loc)
+	defer delete(transmute([]u8)want)
+	got := pq_stream_roundtrip_json(t, docs, enc, label, loc = loc)
+	defer delete(transmute([]u8)got)
+	testing.expectf(t, got == want, "%s streamed=%s buffered=%s", label, got, want, loc = loc)
+}
+
 // Buffered-vs-streamed parity through the prescan stream writer: widening,
 // neg+u64 promotion, late/gone columns, and all-null columns must read back
 // byte-identically to the buffered whole-table writer.
@@ -1029,57 +999,21 @@ parquet_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
 	enc2 := parquet.DEFAULT_ENCODE_OPTIONS
 	enc2.row_group_rows = 2
 	for c in cases {
-		d1, e1 := json.build(transmute([]u8)c.chunk1)
-		testing.expect_value(t, e1, nil)
-		defer tape.destroy(&d1)
-		d2, e2 := json.build(transmute([]u8)c.chunk2)
-		testing.expect_value(t, e2, nil)
-		defer tape.destroy(&d2)
-		dall, e3 := json.build(transmute([]u8)c.combined)
-		testing.expect_value(t, e3, nil)
-		defer tape.destroy(&dall)
-
-		bpq, _, bwerr := parquet.write(&dall, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
-		testing.expectf(t, bwerr == nil, "%s buffered write: %v", c.name, bwerr)
-		defer delete(bpq)
-		want := pq_readback_json(t, bpq)
-		defer delete(transmute([]u8)want)
-
-		got := pq_stream_roundtrip_json(t, {&d1, &d2}, enc2, c.name)
-		defer delete(transmute([]u8)got)
-		testing.expectf(t, got == want, "%s streamed=%s buffered=%s", c.name, got, want)
+		d1, e1 := json.build(transmute([]u8)c.chunk1); testing.expect_value(t, e1, nil); defer tape.destroy(&d1)
+		d2, e2 := json.build(transmute([]u8)c.chunk2); testing.expect_value(t, e2, nil); defer tape.destroy(&d2)
+		dall, e3 := json.build(transmute([]u8)c.combined); testing.expect_value(t, e3, nil); defer tape.destroy(&dall)
+		expect_stream_matches_buffered(t, {&d1, &d2}, &dall, enc2, c.name)
 	}
-
-	// Duplicate keys under each build policy must resolve identically in
-	// the buffered writer and the streamed prescan gather.
+	// Duplicate keys under each build policy must resolve identically in buffered and streamed writers.
 	dup_src := `[{"a":1,"a":3},{"a":2,"a":4}]`
 	for pol in ([?]tape.Duplicates{.First, .Last, .Group, .All}) {
-		d1, e1 := json.build(transmute([]u8)dup_src, .Json, {dups = pol})
-		testing.expect_value(t, e1, nil)
-		defer tape.destroy(&d1)
-		bpq, _, bwerr := parquet.write(&d1, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
-		testing.expectf(t, bwerr == nil, "dups=%v buffered write: %v", pol, bwerr)
-		defer delete(bpq)
-		want := pq_readback_json(t, bpq)
-		defer delete(transmute([]u8)want)
-
-		got := pq_stream_roundtrip_json(t, {&d1}, parquet.DEFAULT_ENCODE_OPTIONS, "dups")
-		defer delete(transmute([]u8)got)
-		testing.expectf(t, got == want, "dups=%v streamed=%s buffered=%s", pol, got, want)
+		d1, e1 := json.build(transmute([]u8)dup_src, .Json, {dups = pol}); testing.expect_value(t, e1, nil); defer tape.destroy(&d1)
+		expect_stream_matches_buffered(t, {&d1}, &d1, parquet.DEFAULT_ENCODE_OPTIONS, "dups")
 	}
-
 	// Tabular (CSV) document through the prescan stream writer.
 	cdoc, cerr := dsv.build(transmute([]u8)string("a,b\n1,x\n2,y\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
-	testing.expect_value(t, cerr, nil)
-	defer tape.destroy(&cdoc)
-	bpq2, _, bwerr2 := parquet.write(&cdoc, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
-	testing.expect_value(t, bwerr2, nil)
-	defer delete(bpq2)
-	want2 := pq_readback_json(t, bpq2)
-	defer delete(transmute([]u8)want2)
-	got2 := pq_stream_roundtrip_json(t, {&cdoc}, parquet.DEFAULT_ENCODE_OPTIONS, "csv")
-	defer delete(transmute([]u8)got2)
-	testing.expectf(t, got2 == want2, "csv streamed=%s buffered=%s", got2, want2)
+	testing.expect_value(t, cerr, nil); defer tape.destroy(&cdoc)
+	expect_stream_matches_buffered(t, {&cdoc}, &cdoc, parquet.DEFAULT_ENCODE_OPTIONS, "csv")
 }
 
 // Mixed-type duplicate values: only the policy-selected occurrence may
@@ -1098,19 +1032,8 @@ parquet_prescan_dup_mixed_type_parity :: proc(t: ^testing.T) {
 	}
 	for pol in ([?]tape.Duplicates{.First, .Group, .Last}) {
 		for c in cases {
-			d1, e1 := json.build(transmute([]u8)c.src, .Json, {dups = pol})
-			testing.expect_value(t, e1, nil)
-			defer tape.destroy(&d1)
-
-			bpq, _, bwerr := parquet.write(&d1, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
-			testing.expectf(t, bwerr == nil, "%s dups=%v buffered write: %v", c.name, pol, bwerr)
-			defer delete(bpq)
-			want := pq_readback_json(t, bpq)
-			defer delete(transmute([]u8)want)
-
-			got := pq_stream_roundtrip_json(t, {&d1}, parquet.DEFAULT_ENCODE_OPTIONS, c.name)
-			defer delete(transmute([]u8)got)
-			testing.expectf(t, got == want, "%s dups=%v streamed=%s buffered=%s", c.name, pol, got, want)
+			d1, e1 := json.build(transmute([]u8)c.src, .Json, {dups = pol}); testing.expect_value(t, e1, nil); defer tape.destroy(&d1)
+			expect_stream_matches_buffered(t, {&d1}, &d1, parquet.DEFAULT_ENCODE_OPTIONS, c.name)
 		}
 	}
 }
@@ -1129,7 +1052,8 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 		// Empty accumulator must free backing buffer and refuse begin cleanly.
 		empty_acc: ops_write.Columnar_Accum
 		parquet.schema_accum_init(&empty_acc, talloc)
-		empty_cols := parquet.schema_accum_finish(&empty_acc)
+		empty_cols, empty_err := parquet.schema_accum_finish(&empty_acc)
+		testing.expect_value(t, empty_err, nil)
 		ebuf: bytes.Buffer
 		bytes.buffer_init_allocator(&ebuf, 0, 64, talloc)
 		esw: parquet.Stream_Writer
@@ -1357,8 +1281,24 @@ parquet_agg_scan_ci_names_float_pred_and_budget :: proc(t: ^testing.T) {
 		f := parquet.as(.Parquet)
 		short_src := [2]u8{1, 2}
 		out_buf: [64]u8
-		tok := tape.Node{lo = 0, n = 2, kind = .Number, role = .Value, spelling = 1} // NUM_I64 (needs 8 bytes)
+		tok := tape.Node{lo = 0, n = 2, kind = .Number, role = .Value, spelling = tape.BIN_NUM_I64} // needs 8 bytes
 		s, ok := f.decode(short_src[:], tok, out_buf[:], nil)
 		testing.expect(t, !ok && s == "")
+	}
+	// 5. B169-C1 / G015-F02 / G042-F05: count_rows/row_group_count reject pieces; stats-only agg prune; partial validate.
+	{
+		jdoc, _ := json.build(transmute([]u8)string(`[{"v":1},{"v":2},{"v":10},{"v":20}]`)); defer tape.destroy(&jdoc)
+		pq, _, _ := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 2}); defer delete(pq)
+		_, pc1 := parquet.count_rows(pq, .Parquet, {pieces = &tape.Pieces{}})
+		_, pc2 := parquet.row_group_count(pq, .Parquet, {pieces = &tape.Pieces{}})
+		testing.expect(t, pc1 != nil && pc2 != nil, "B169-C1 pieces rejected")
+		flt := tape.Col_Filter{preds = {{column = "v", op = .Ge, value = i64(15)}}, filter_rows = false}
+		st: tape.Agg_Scan_Stats; sc: Agg_Scan_Sink
+		_, ae := parquet.agg_scan_rgs(pq, 0, 2, &flt, .Parquet, {}, {{name = "v"}}, agg_scan_sink, &sc, context.allocator, &st)
+		testing.expect(t, ae == nil && st.bytes_pruned > 0, "G015-F02 stats-only prune")
+		r := parquet.records_open(pq); defer tape.destroy_records(&r)
+		rec: [1]tape.Record; _ = parquet.records_next(&r, rec[:])
+		_ = parquet.records_validate(&r, rec[:])
+		testing.expect(t, r.err == nil && r.index == 4, "G042-F05 validate after partial next")
 	}
 }

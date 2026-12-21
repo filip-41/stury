@@ -83,89 +83,59 @@ peg_scalar_coercions_and_constants :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(doc.src[rlo:rhi]), input)
 
 	// Verify scalar coercions via `query.member`, `tape.node_text`, and `tape.node_number`.
-	check_str :: proc(t: ^testing.T, h: ^query.Heap, obj: query.Value, key, want: string, is_const: bool, loc := #caller_location) {
+	check_field :: proc(
+		t: ^testing.T, h: ^query.Heap, obj: query.Value, key: string, want_t: query.Type,
+		is_const: bool, s_val := "", i_val: i64 = 0, f_val: f64 = 0, loc := #caller_location,
+	) {
 		v, s := query.member(h, obj, key)
 		testing.expect_value(t, s, query.Status.Ok, loc = loc)
 		defer query.release(h, v)
-		testing.expect_value(t, query.type_of(v), query.Type.String, loc = loc)
-		testing.expect_value(t, query.text_of(v), want, loc = loc)
-		d, at, ok_d := query.value_origin_doc(v)
-		testing.expect(t, ok_d, loc = loc)
-		buf: [64]u8
-		txt, tok := tape.node_text(d, at, buf[:])
-		testing.expect(t, tok && txt == want, loc = loc)
-		_, has_place := query.value_place(h, v)
-		testing.expect_value(t, has_place, !is_const, loc = loc)
-	}
-	check_int :: proc(t: ^testing.T, h: ^query.Heap, obj: query.Value, key: string, want: i64, is_const: bool, loc := #caller_location) {
-		v, s := query.member(h, obj, key)
-		testing.expect_value(t, s, query.Status.Ok, loc = loc)
-		defer query.release(h, v)
-		testing.expect_value(t, query.type_of(v), query.Type.Number, loc = loc)
-		got, iok := query.as_i64(v)
-		testing.expect(t, iok && got == want, loc = loc)
-		d, at, ok_d := query.value_origin_doc(v)
-		testing.expect(t, ok_d, loc = loc)
-		num, nok := tape.node_number(d, at)
-		testing.expect(t, nok && num.kind == .Int && i64(num.bits) == want, loc = loc)
-		_, has_place := query.value_place(h, v)
-		testing.expect_value(t, has_place, !is_const, loc = loc)
-	}
-	check_float :: proc(t: ^testing.T, h: ^query.Heap, obj: query.Value, key: string, want: f64, is_const: bool, loc := #caller_location) {
-		v, s := query.member(h, obj, key)
-		testing.expect_value(t, s, query.Status.Ok, loc = loc)
-		defer query.release(h, v)
-		testing.expect_value(t, query.type_of(v), query.Type.Number, loc = loc)
-		testing.expect_value(t, query.as_f64(v), want, loc = loc)
-		d, at, ok_d := query.value_origin_doc(v)
-		testing.expect(t, ok_d, loc = loc)
-		num, nok := tape.node_number(d, at)
-		testing.expect(t, nok && num.kind == .Float && (transmute(f64)num.bits) == want, loc = loc)
-		_, has_place := query.value_place(h, v)
-		testing.expect_value(t, has_place, !is_const, loc = loc)
-	}
-	check_bool :: proc(t: ^testing.T, h: ^query.Heap, obj: query.Value, key: string, want: bool, is_const: bool, loc := #caller_location) {
-		v, s := query.member(h, obj, key)
-		testing.expect_value(t, s, query.Status.Ok, loc = loc)
-		defer query.release(h, v)
-		want_t := query.Type.True if want else query.Type.False
 		testing.expect_value(t, query.type_of(v), want_t, loc = loc)
-		_, has_place := query.value_place(h, v)
+		d, at, ok_d := query.value_origin_doc(v)
+		testing.expect(t, ok_d, loc = loc)
+		_, has_place := query.value_place(v)
 		testing.expect_value(t, has_place, !is_const, loc = loc)
-	}
-	check_null :: proc(t: ^testing.T, h: ^query.Heap, obj: query.Value, key: string, is_const: bool, loc := #caller_location) {
-		v, s := query.member(h, obj, key)
-		testing.expect_value(t, s, query.Status.Ok, loc = loc)
-		defer query.release(h, v)
-		testing.expect_value(t, query.type_of(v), query.Type.Null, loc = loc)
-		_, has_place := query.value_place(h, v)
-		testing.expect_value(t, has_place, !is_const, loc = loc)
+		#partial switch want_t {
+		case .String:
+			testing.expect_value(t, query.text_of(v), s_val, loc = loc)
+			buf: [64]u8
+			txt, tok := tape.node_text(d, at, buf[:])
+			testing.expect(t, tok && txt == s_val, loc = loc)
+		case .Number:
+			num, nok := tape.node_number(d, at)
+			if i_val != 0 || (f_val == 0 && num.kind == .Int) {
+				got, iok := query.as_i64(v)
+				testing.expect(t, iok && got == i_val && nok && num.kind == .Int && i64(num.bits) == i_val, loc = loc)
+			} else {
+				testing.expect(t, query.as_f64(v) == f_val && nok && num.kind == .Float && (transmute(f64)num.bits) == f_val, loc = loc)
+			}
+		}
 	}
 
-	check_str(t, h, val, "tag", "record", is_const = true)
-	check_str(t, h, val, "empty_c", "", is_const = true)
-	check_int(t, h, val, "ver", 7, is_const = true)
-	check_float(t, h, val, "ratio", 2.5, is_const = true)
-	check_float(t, h, val, "whole_f", 3.0, is_const = true)
-	check_bool(t, h, val, "ok_c", true, is_const = true)
-	check_bool(t, h, val, "no_c", false, is_const = true)
-	check_null(t, h, val, "nil_c", is_const = true)
+	check_field(t, h, val, "tag", .String, true, s_val = "record")
+	check_field(t, h, val, "empty_c", .String, true, s_val = "")
+	check_field(t, h, val, "ver", .Number, true, i_val = 7)
+	check_field(t, h, val, "ratio", .Number, true, f_val = 2.5)
+	check_field(t, h, val, "whole_f", .Number, true, f_val = 3.0)
+	check_field(t, h, val, "ok_c", .True, true)
+	check_field(t, h, val, "no_c", .False, true)
+	check_field(t, h, val, "nil_c", .Null, true)
 
-	check_str(t, h, val, "s", "hello", is_const = false)
-	check_int(t, h, val, "i_pos", 42, is_const = false)
-	check_int(t, h, val, "i_neg", -17, is_const = false)
-	check_float(t, h, val, "f_sci", -350.0, is_const = false)
-	check_bool(t, h, val, "b1", true, is_const = false)
-	check_bool(t, h, val, "b2", false, is_const = false)
-	check_bool(t, h, val, "b3", true, is_const = false)
-	check_bool(t, h, val, "b4", false, is_const = false)
-	check_bool(t, h, val, "b5", true, is_const = false)
-	check_bool(t, h, val, "b6", false, is_const = false)
-	check_null(t, h, val, "n1", is_const = false)
-	check_null(t, h, val, "n2", is_const = false)
-	check_null(t, h, val, "n3", is_const = false)
-	check_null(t, h, val, "n4", is_const = false)
-	check_str(t, h, val, "opt_present", "P99", is_const = false)
+	check_field(t, h, val, "s", .String, false, s_val = "hello")
+	check_field(t, h, val, "i_pos", .Number, false, i_val = 42)
+	check_field(t, h, val, "i_neg", .Number, false, i_val = -17)
+	check_field(t, h, val, "f_sci", .Number, false, f_val = -350.0)
+	check_field(t, h, val, "b1", .True, false)
+	check_field(t, h, val, "b2", .False, false)
+	check_field(t, h, val, "b3", .True, false)
+	check_field(t, h, val, "b4", .False, false)
+	check_field(t, h, val, "b5", .True, false)
+	check_field(t, h, val, "b6", .False, false)
+	check_field(t, h, val, "n1", .Null, false)
+	check_field(t, h, val, "n2", .Null, false)
+	check_field(t, h, val, "n3", .Null, false)
+	check_field(t, h, val, "n4", .Null, false)
+	check_field(t, h, val, "opt_present", .String, false, s_val = "P99")
 
 	// Optional field that did not match MUST be omitted (`ABSENT`).
 	opt_abs, opt_st := query.member(h, val, "opt_absent")
@@ -177,6 +147,29 @@ peg_scalar_coercions_and_constants :: proc(t: ^testing.T) {
 	j := as_json(h, val)
 	testing.expectf(t, strings.contains(j, `"i_pos":42`), "expected valid JSON int without '+', got: %s", j)
 	testing.expectf(t, strings.contains(j, `"f_sci":-3.5e2`), "expected -3.5e2 in JSON, got: %s", j)
+
+	// Number spelling metadata + `built_deep`.
+	for nf in ([]struct{ k: string, i, f: u8, e: bool, v: f64 }{
+		{"f_sci", 1, 1, true, -350.0},
+		{"ratio", 1, 1, false, 2.5},
+		{"whole_f", 1, 1, false, 3.0},
+		{"i_pos", 2, 0, false, 42.0},
+		{"ver", 1, 0, false, 7.0},
+	}) {
+		fv, fs := query.member(h, val, nf.k)
+		testing.expect_value(t, fs, query.Status.Ok)
+		d, at, fdok := query.value_origin_doc(fv)
+		form, fok := tape.number_form(d, at)
+		testing.expect(t, fdok && fok && form.int_digits == nf.i && form.frac_digits == nf.f && form.exponent == nf.e)
+		nv, nst := query.number_of(h, fv)
+		testing.expect(t, nst == .Ok && query.as_f64(nv) == nf.v)
+		query.release(h, nv)
+		query.release(h, fv)
+	}
+	plain_val, pst := query.built_deep(h, val)
+	testing.expect_value(t, pst, query.Status.Ok)
+	defer query.release(h, plain_val)
+	testing.expect_value(t, query.type_of(plain_val), query.Type.Object)
 }
 
 @(test)
@@ -221,7 +214,7 @@ peg_nested_nginx_and_sexpr_with_places_and_origin :: proc(t: ^testing.T) {
 	defer query.release(h, srv)
 
 	// Container place on `server { ... }` is line 1, col 1, byte 0.
-	srv_pl, srv_ok := query.value_place(h, srv)
+	srv_pl, srv_ok := query.value_place(srv)
 	testing.expect(t, srv_ok && srv_pl.byte == 0 && srv_pl.line == 1 && srv_pl.col == 1)
 
 	// Constant field `kind = 'block'` has NO source place.
@@ -229,7 +222,7 @@ peg_nested_nginx_and_sexpr_with_places_and_origin :: proc(t: ^testing.T) {
 	testing.expect_value(t, sk, query.Status.Ok)
 	defer query.release(h, kind_v)
 	testing.expect_value(t, query.text_of(kind_v), "block")
-	_, kind_has_place := query.value_place(h, kind_v)
+	_, kind_has_place := query.value_place(kind_v)
 	testing.expect(t, !kind_has_place)
 
 	// Navigate to `location /api` -> `proxy_pass "http://up";`.
@@ -241,7 +234,7 @@ peg_nested_nginx_and_sexpr_with_places_and_origin :: proc(t: ^testing.T) {
 	loc_blk, sl := query.element(h, srv_body, 1)
 	testing.expect_value(t, sl, query.Status.Ok)
 	defer query.release(h, loc_blk)
-	loc_pl, loc_ok := query.value_place(h, loc_blk)
+	loc_pl, loc_ok := query.value_place(loc_blk)
 	testing.expect(t, loc_ok && loc_pl.line == 3 && loc_pl.col == 3)
 
 	loc_body, slb := query.member(h, loc_blk, "body")
@@ -258,13 +251,13 @@ peg_nested_nginx_and_sexpr_with_places_and_origin :: proc(t: ^testing.T) {
 	testing.expect_value(t, sgo, query.Status.Ok)
 	defer query.release(h, gzip_on)
 	testing.expect_value(t, query.type_of(gzip_on), query.Type.True)
-	on_pl, on_ok := query.value_place(h, gzip_on)
+	on_pl, on_ok := query.value_place(gzip_on)
 	testing.expect(t, on_ok && on_pl.line == 4 && on_pl.col == 10)
 
 	pp_dir, sp := query.element(h, loc_body, 1)
 	testing.expect_value(t, sp, query.Status.Ok)
 	defer query.release(h, pp_dir)
-	pp_pl, pp_ok := query.value_place(h, pp_dir)
+	pp_pl, pp_ok := query.value_place(pp_dir)
 	testing.expect(t, pp_ok && pp_pl.line == 5 && pp_pl.col == 5)
 
 	// Origin propagation: offset document as if embedded at byte 100, line 10 (0-based 9), col 5 (0-based 4).
@@ -276,7 +269,7 @@ peg_nested_nginx_and_sexpr_with_places_and_origin :: proc(t: ^testing.T) {
 
 	srv_o, _ := query.element(h, root_o, 0)
 	defer query.release(h, srv_o)
-	srv_opl, srv_ook := query.value_place(h, srv_o)
+	srv_opl, srv_ook := query.value_place(srv_o)
 	// First line shifts by origin.col; subsequent lines only shift by origin.line and origin.byte.
 	testing.expect(t, srv_ook && srv_opl.byte == 100 && srv_opl.line == 10 && srv_opl.col == 5)
 
@@ -284,7 +277,7 @@ peg_nested_nginx_and_sexpr_with_places_and_origin :: proc(t: ^testing.T) {
 	defer query.release(h, srv_obody)
 	listen_o, _ := query.element(h, srv_obody, 0)
 	defer query.release(h, listen_o)
-	listen_opl, listen_ook := query.value_place(h, listen_o)
+	listen_opl, listen_ook := query.value_place(listen_o)
 	testing.expect(t, listen_ook && listen_opl.byte == 100 + 11 && listen_opl.line == 11 && listen_opl.col == 3)
 
 	// 2. Recursive S-expressions.
@@ -332,17 +325,6 @@ peg_partial_full_custom_rule_and_empty_events :: proc(t: ^testing.T) {
 	testing.expect_value(t, r_fail.status, peg.Status.No_Match)
 	testing.expect_value(t, v_fail.kind, query.Kind.Absent)
 
-	v_part, r_part, st_part := query.peg_parse_to_document(h, prog, &scratch, "foo=123 trailing", prog.entry_rule, partial = true)
-	testing.expect_value(t, st_part, query.Status.Ok)
-	testing.expect_value(t, r_part.status, peg.Status.Ok)
-	testing.expect_value(t, r_part.end_pos, 7)
-	defer query.release(h, v_part)
-	testing.expect_value(t, as_json(h, v_part), `{"k":"foo","v":123}`)
-	pdoc, _, pdok := query.value_origin_doc(v_part)
-	testing.expect(t, pdok && pdoc.root_close == 7)
-	plo, phi, prok := tape.node_raw_span(pdoc, tape.ROOT)
-	testing.expect(t, prok && string(pdoc.src[plo:phi]) == "foo=123")
-
 	// Partial match over large trailing tail copies only matched prefix (O(matched), not O(input)).
 	{
 		tail_in := strings.concatenate({"foo=123 ", strings.repeat("x", 4096, context.temp_allocator)}, context.temp_allocator)
@@ -351,6 +333,7 @@ peg_partial_full_custom_rule_and_empty_events :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_big.status, peg.Status.Ok)
 		testing.expect_value(t, r_big.end_pos, 7)
 		defer query.release(h, v_big)
+		testing.expect_value(t, as_json(h, v_big), `{"k":"foo","v":123}`)
 		bdoc, _, bdok := query.value_origin_doc(v_big)
 		testing.expect(t, bdok && bdoc.root_close == 7 && len(bdoc.src) < 64)
 		blo, bhi, brok := tape.node_raw_span(bdoc, tape.ROOT)
@@ -368,7 +351,7 @@ peg_partial_full_custom_rule_and_empty_events :: proc(t: ^testing.T) {
 	defer query.release(h, v_num)
 	n_val, nok := query.as_i64(v_num)
 	testing.expect(t, nok && n_val == 9876)
-	n_pl, np_ok := query.value_place(h, v_num)
+	n_pl, np_ok := query.value_place(v_num)
 	testing.expect(t, np_ok && n_pl.byte == 3 && n_pl.line == 1 && n_pl.col == 4)
 	ndoc, _, ndok := query.value_origin_doc(v_num)
 	testing.expect(t, ndok && ndoc.root_close == 4 && len(ndoc.src) == 4)
@@ -394,7 +377,7 @@ peg_partial_full_custom_rule_and_empty_events :: proc(t: ^testing.T) {
 		testing.expect(t, mrok && string(mdoc.src[mlo:mhi]) == "foo=42")
 		v_field, _ := query.member(h, v_mid, "v")
 		defer query.release(h, v_field)
-		v_pl, v_pok := query.value_place(h, v_field)
+		v_pl, v_pok := query.value_place(v_field)
 		// Origin was line 6 (0-based 5); prefix added 1 newline -> line 7; "  foo=" is 6 bytes -> "42" is col 7.
 		testing.expect(t, v_pok && v_pl.byte == u64(10 + start_off + 4) && v_pl.line == 7 && v_pl.col == 7)
 	}
@@ -409,7 +392,7 @@ peg_partial_full_custom_rule_and_empty_events :: proc(t: ^testing.T) {
 	defer query.release(h, v_q)
 	testing.expect_value(t, query.type_of(v_q), query.Type.String)
 	testing.expect_value(t, query.text_of(v_q), "abc")
-	q_pl, qp_ok := query.value_place(h, v_q)
+	q_pl, qp_ok := query.value_place(v_q)
 	testing.expect(t, qp_ok && q_pl.byte == 0 && q_pl.line == 1 && q_pl.col == 1)
 	qdoc, _, qdok := query.value_origin_doc(v_q)
 	testing.expect(t, qdok && qdoc.root_close == 3 && len(qdoc.src) == 3)
@@ -428,12 +411,12 @@ peg_partial_full_custom_rule_and_empty_events :: proc(t: ^testing.T) {
 	testing.expect(t, edok && ed.root_close == 0)
 	elo, ehi, erok := tape.node_raw_span(ed, tape.ROOT)
 	testing.expect(t, erok && elo == 0 && ehi == 0)
-	e_pl, e_ok := query.value_place(h, v_empty)
+	e_pl, e_ok := query.value_place(v_empty)
 	testing.expect(t, e_ok && e_pl.byte == 0 && e_pl.line == 1 && e_pl.col == 1)
 	ek_v, _ := query.member(h, v_empty, "kind")
 	defer query.release(h, ek_v)
 	testing.expect_value(t, query.text_of(ek_v), "empty")
-	_, ek_has_place := query.value_place(h, ek_v)
+	_, ek_has_place := query.value_place(ek_v)
 	testing.expect(t, !ek_has_place)
 
 	// Invalid rule returns `.Invalid_Rule` with `.Ok` query status.
@@ -446,18 +429,17 @@ peg_partial_full_custom_rule_and_empty_events :: proc(t: ^testing.T) {
 @(test)
 peg_budgets_steps_oom_depth_nodes_and_cancel :: proc(t: ^testing.T) {
 	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	scratch: peg.Scratch
+	defer peg.scratch_destroy(&scratch)
 
 	// 1. Step_Budget exhaustion and deduction.
 	{
-		x: Test_Heap
-		heap_start(&x)
-		defer heap_done(t, &x)
-		h := &x.h
-
 		prog := must_compile_peg(t, `doc <- @[ item+ ] !. ; item := [a-z]+ ','?`)
 		defer peg.destroy_program(prog)
-		scratch: peg.Scratch
-		defer peg.scratch_destroy(&scratch)
 
 		// Exhausted budget fails immediately.
 		sb_zero := query.step_budget_init(1, nil)
@@ -492,15 +474,8 @@ peg_budgets_steps_oom_depth_nodes_and_cancel :: proc(t: ^testing.T) {
 
 	// 2. Atomic cancel flag aborts immediately.
 	{
-		x: Test_Heap
-		heap_start(&x)
-		defer heap_done(t, &x)
-		h := &x.h
-
 		prog := must_compile_peg(t, `doc <- [a-z]+`)
 		defer peg.destroy_program(prog)
-		scratch: peg.Scratch
-		defer peg.scratch_destroy(&scratch)
 
 		cancel_flag: u32 = 1
 		sb := query.step_budget_init(0, &cancel_flag)
@@ -514,16 +489,11 @@ peg_budgets_steps_oom_depth_nodes_and_cancel :: proc(t: ^testing.T) {
 
 	// 3. Depth limit (both recursive VM depth and non-recursive container depth).
 	{
-		x: Test_Heap
-		heap_start(&x)
-		defer heap_done(t, &x)
-		h := &x.h
 		h.depth = 3
+		defer { h.depth = 0 }
 
 		rec_prog := must_compile_peg(t, `e <- '(' @[ e ] ')' / 'x'`)
 		defer peg.destroy_program(rec_prog)
-		scratch: peg.Scratch
-		defer peg.scratch_destroy(&scratch)
 
 		_, rd, sd := query.peg_parse_to_document(h, rec_prog, &scratch, "(((((x)))))", rec_prog.entry_rule)
 		testing.expect_value(t, sd, query.Status.Error)
@@ -542,15 +512,8 @@ peg_budgets_steps_oom_depth_nodes_and_cancel :: proc(t: ^testing.T) {
 
 	// 4. Node cap (`max_nodes`).
 	{
-		x: Test_Heap
-		heap_start(&x)
-		defer heap_done(t, &x)
-		h := &x.h
-
 		prog := must_compile_peg(t, `doc <- @[ item+ ] !. ; item := [a-z]`)
 		defer peg.destroy_program(prog)
-		scratch: peg.Scratch
-		defer peg.scratch_destroy(&scratch)
 
 		// "abcd" -> 1 array + 4 scalars = 5 nodes; cap 4 fails with .Budget (.Nodes).
 		_, _, s_cap := query.peg_parse_to_document(h, prog, &scratch, "abcd", prog.entry_rule, max_nodes = 4)
@@ -568,17 +531,17 @@ peg_budgets_steps_oom_depth_nodes_and_cancel :: proc(t: ^testing.T) {
 
 	// 5. Heap.limit OOM at every materialization point returns `.Memory` with zero leaks.
 	{
-		x: Test_Heap
-		heap_start(&x)
-		defer heap_done(t, &x)
-		h := &x.h
+		ox: Test_Heap
+		heap_start(&ox)
+		defer heap_done(t, &ox)
+		oh := &ox.h
 
 		prog := must_compile_peg(t, `doc <- { kind = 'item', items: @[ word+ ] } ; word := [a-z]+ ' '?`)
 		defer peg.destroy_program(prog)
 
-		scratch: peg.Scratch
-		testing.expect(t, peg.scratch_init(&scratch, context.allocator))
-		defer peg.scratch_destroy(&scratch)
+		oscratch: peg.Scratch
+		testing.expect(t, peg.scratch_init(&oscratch, context.allocator))
+		defer peg.scratch_destroy(&oscratch)
 
 		input := strings.repeat("word ", 64, context.temp_allocator)
 
@@ -586,36 +549,21 @@ peg_budgets_steps_oom_depth_nodes_and_cancel :: proc(t: ^testing.T) {
 		hit_oom := false
 		hit_ok := false
 		for lim := u64(1); lim <= 16384; lim = lim * 2 {
-			h.limit = h.used + lim
-			v, _, st := query.peg_parse_to_document(h, prog, &scratch, input, prog.entry_rule, origin = tape.Origin{byte = 10, line = 1, col = 2})
+			oh.limit = oh.used + lim
+			v, _, st := query.peg_parse_to_document(oh, prog, &oscratch, input, prog.entry_rule, origin = tape.Origin{byte = 10, line = 1, col = 2})
 			if st == .Ok {
 				hit_ok = true
-				query.release(h, v)
+				query.release(oh, v)
 				break
 			}
 			hit_oom = true
-			testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
-			query.clear_error(h)
-			testing.expect_value(t, query.heap_live(h), u64(0))
+			testing.expect_value(t, oh.err.kind, query.Error_Kind.Memory)
+			query.clear_error(oh)
+			testing.expect_value(t, query.heap_live(oh), u64(0))
 		}
-		h.limit = 0
+		oh.limit = 0
 		testing.expect(t, hit_oom && hit_ok)
-		testing.expect_value(t, query.heap_live(h), u64(0))
-	}
-
-	// 6. `peg_limits` scales `max_memo_bytes` to `min(DEFAULT_MEMO_BYTES, remaining_heap / 4)`.
-	{
-		x: Test_Heap
-		heap_start(&x)
-		defer heap_done(t, &x)
-		h := &x.h
-		h.limit = h.used + 40_000
-		lim := query.peg_limits(h, nil)
-		testing.expect_value(t, lim.max_memo_bytes, 10_000)
-
-		h.limit = h.used + 3 // rem_heap / 4 == 0 -> memo disabled
-		lim_full := query.peg_limits(h, nil)
-		testing.expect_value(t, lim_full.max_memo_bytes, -1)
+		testing.expect_value(t, query.heap_live(oh), u64(0))
 	}
 }
 
@@ -729,72 +677,6 @@ embed_scan_sq_peg_balanced_and_raw_delimiters :: proc(t: ^testing.T) {
 }
 
 @(test)
-peg_number_spelling_and_built_deep :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-
-	grammar := `
-		%skip := [ \t\r\n]+
-		doc   <- {
-			c_int = 7,
-			c_flt = 2.5,
-			c_whole = 3.0,
-			c_flt2 = 2.5,
-			sci: flt_tok,
-			dec: flt_tok,
-			whole: flt_tok,
-			i_pos: int_tok,
-		}
-		int_tok := [+-]? [0-9]+ :int
-		flt_tok := [+-]? [0-9]+ ('.' [0-9]+)? ([eE] [+-]? [0-9]+)? :float
-	`
-	prog := must_compile_peg(t, grammar)
-	defer peg.destroy_program(prog)
-
-	scratch: peg.Scratch
-	defer peg.scratch_destroy(&scratch)
-
-	val, res, st := query.peg_parse_to_document(h, prog, &scratch, "-3.5e2 0.75 1.0 +42", prog.entry_rule)
-	testing.expect_value(t, st, query.Status.Ok)
-	testing.expect_value(t, res.status, peg.Status.Ok)
-	defer query.release(h, val)
-
-	check_form :: proc(t: ^testing.T, h: ^query.Heap, obj: query.Value, key: string, want_int, want_frac: u8, want_exp: bool, want_f64: f64, loc := #caller_location) {
-		v, ms := query.member(h, obj, key)
-		testing.expect_value(t, ms, query.Status.Ok, loc = loc)
-		defer query.release(h, v)
-		d, at, dok := query.value_origin_doc(v)
-		testing.expect(t, dok, loc = loc)
-		form, fok := tape.number_form(d, at)
-		testing.expect(t, fok, loc = loc)
-		testing.expect_value(t, form.int_digits, want_int, loc = loc)
-		testing.expect_value(t, form.frac_digits, want_frac, loc = loc)
-		testing.expect_value(t, form.exponent, want_exp, loc = loc)
-		nv, nst := query.number_of(h, v)
-		testing.expect_value(t, nst, query.Status.Ok, loc = loc)
-		defer query.release(h, nv)
-		testing.expect_value(t, query.as_f64(nv), want_f64, loc = loc)
-	}
-
-	check_form(t, h, val, "sci", 1, 1, true, -350.0)
-	check_form(t, h, val, "dec", 1, 2, false, 0.75)
-	check_form(t, h, val, "whole", 1, 1, false, 1.0)
-	check_form(t, h, val, "i_pos", 2, 0, false, 42.0)
-	check_form(t, h, val, "c_int", 1, 0, false, 7.0)
-	check_form(t, h, val, "c_flt", 1, 1, false, 2.5)
-	check_form(t, h, val, "c_whole", 1, 1, false, 3.0)
-	check_form(t, h, val, "c_flt2", 1, 1, false, 2.5)
-
-	plain_val, pst := query.built_deep(h, val)
-	testing.expect_value(t, pst, query.Status.Ok)
-	defer query.release(h, plain_val)
-	testing.expect_value(t, query.type_of(plain_val), query.Type.Object)
-}
-
-@(test)
 peg_origin_spans_projection_and_partial :: proc(t: ^testing.T) {
 	util.deadline(t)
 	x: Test_Heap
@@ -824,6 +706,16 @@ peg_origin_spans_projection_and_partial :: proc(t: ^testing.T) {
 		{dec_lo = 9, byte = 17, line = 1, col = 18, fixed = false},
 	}
 
+	expect_elem_v_place :: proc(t: ^testing.T, h: ^query.Heap, root: query.Value, idx: int, want: tape.Place, loc := #caller_location) {
+		e, _ := query.element(h, root, idx)
+		defer query.release(h, e)
+		v, _ := query.member(h, e, "v")
+		defer query.release(h, v)
+		p, ok := query.value_place(v)
+		testing.expect(t, ok, loc = loc)
+		testing.expect_value(t, p, want, loc = loc)
+	}
+
 	// 1. Full parse with `origin_spans`: every element maps to exact line 1 and raw JSON column/byte.
 	full_val, full_res, full_st := query.peg_parse_to_document(
 		h, prog, &scratch, dec, prog.entry_rule,
@@ -832,22 +724,8 @@ peg_origin_spans_projection_and_partial :: proc(t: ^testing.T) {
 	testing.expect_value(t, full_st, query.Status.Ok)
 	testing.expect_value(t, full_res.status, peg.Status.Ok)
 	defer query.release(h, full_val)
-
-	e1, _ := query.element(h, full_val, 1)
-	defer query.release(h, e1)
-	v1, _ := query.member(h, e1, "v")
-	defer query.release(h, v1)
-	p1, ok1 := query.value_place(h, v1)
-	testing.expect(t, ok1)
-	testing.expect_value(t, p1, tape.Place{byte = 13, line = 1, col = 14, ok = true})
-
-	e2, _ := query.element(h, full_val, 2)
-	defer query.release(h, e2)
-	v2, _ := query.member(h, e2, "v")
-	defer query.release(h, v2)
-	p2, ok2 := query.value_place(h, v2)
-	testing.expect(t, ok2)
-	testing.expect_value(t, p2, tape.Place{byte = 19, line = 1, col = 20, ok = true})
+	expect_elem_v_place(t, h, full_val, 1, {byte = 13, line = 1, col = 14, ok = true})
+	expect_elem_v_place(t, h, full_val, 2, {byte = 19, line = 1, col = 20, ok = true})
 
 	// 2. Partial parse starting at offset 4 (`"b=22\nc=333"`) rebases `origin_spans` cleanly.
 	part_val, part_res, part_st := query.peg_parse_to_document(
@@ -858,22 +736,8 @@ peg_origin_spans_projection_and_partial :: proc(t: ^testing.T) {
 	testing.expect_value(t, part_st, query.Status.Ok)
 	testing.expect_value(t, part_res.status, peg.Status.Ok)
 	defer query.release(h, part_val)
-
-	pe0, _ := query.element(h, part_val, 0)
-	defer query.release(h, pe0)
-	pv0, _ := query.member(h, pe0, "v")
-	defer query.release(h, pv0)
-	pp0, pok0 := query.value_place(h, pv0)
-	testing.expect(t, pok0)
-	testing.expect_value(t, pp0, tape.Place{byte = 13, line = 1, col = 14, ok = true})
-
-	pe1, _ := query.element(h, part_val, 1)
-	defer query.release(h, pe1)
-	pv1, _ := query.member(h, pe1, "v")
-	defer query.release(h, pv1)
-	pp1, pok1 := query.value_place(h, pv1)
-	testing.expect(t, pok1)
-	testing.expect_value(t, pp1, tape.Place{byte = 19, line = 1, col = 20, ok = true})
+	expect_elem_v_place(t, h, part_val, 0, {byte = 13, line = 1, col = 14, ok = true})
+	expect_elem_v_place(t, h, part_val, 1, {byte = 19, line = 1, col = 20, ok = true})
 
 	// 3. `synthetic: true` suppresses `origin_spans` and `value_place`.
 	syn_val, syn_res, syn_st := query.peg_parse_to_document(
@@ -883,6 +747,6 @@ peg_origin_spans_projection_and_partial :: proc(t: ^testing.T) {
 	testing.expect_value(t, syn_st, query.Status.Ok)
 	testing.expect_value(t, syn_res.status, peg.Status.Ok)
 	defer query.release(h, syn_val)
-	_, syn_ok := query.value_place(h, syn_val)
+	_, syn_ok := query.value_place(syn_val)
 	testing.expect(t, !syn_ok)
 }

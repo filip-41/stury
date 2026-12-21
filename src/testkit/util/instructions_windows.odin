@@ -14,8 +14,8 @@ thread_instructions :: proc() -> (u64, bool) {
 	return 0, false
 }
 
-// Per-thread CPU cycle count via `QueryThreadCycleTime`, unaffected by preemption from sibling test threads.
-// Callers use this only for relative scaling ratios, where invariant-TSC cycles scale identically to CPU time.
+// Returns invariant-TSC cycles via `QueryThreadCycleTime` (not nanoseconds), unaffected by sibling test threads.
+// Name is preserved for cross-platform callers that only compute relative scaling ratios.
 thread_cpu_ns :: proc() -> (u64, bool) {
 	cycles: u64
 	if !QueryThreadCycleTime(win32.GetCurrentThread(), &cycles) { return 0, false }

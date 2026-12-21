@@ -1,6 +1,7 @@
 package query
 
 import "base:intrinsics"
+import "stury:lib/base/stack"
 import "stury:lib/core/tape"
 
 // Direct JSON text writer over immutable `tape.Document` subtrees (`write_node_json`), bypassing `Value` materialization.
@@ -25,29 +26,19 @@ Node_Frame :: struct {
 write_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, root: tape.Node_Index, opts: Json_Options, base_depth: int) -> Status #no_bounds_check {
 	nodes := raw_data(d.doc.nodes)
 	src := d.doc.src
-	pretty := opts.indent != 0 || opts.tab
+	pretty := opts.indent > 0 || opts.tab
 	compact_utf8 := !pretty && !opts.ascii
 	json_nums := d.doc.format != nil && .Json_Numbers in d.doc.format.caps
 	max_depth := depth_limit(h)
 
-	st: Small_Stack(Node_Frame, 8)
-	defer {
-		for k in 0 ..< st.sp {
-			if st.buf[k].use_children {
-				tape.destroy_children(&st.buf[k].c)
-			}
-		}
-		for &f in st.dyn {
-			if f.use_children {
-				tape.destroy_children(&f.c)
-			}
-		}
-		delete(st.dyn)
-	}
+	st: stack.Small_Stack(Node_Frame, 8)
+	defer stack.drain(&st, rawptr(nil), proc(_: rawptr, f: ^Node_Frame) {
+		if f.use_children { tape.destroy_children(&f.c) }
+	})
 
 	open_node :: #force_inline proc(
 		h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, nodes: [^]tape.Node, src: []u8,
-		st: ^Small_Stack(Node_Frame, 8), at: tape.Node_Index,
+		st: ^stack.Small_Stack(Node_Frame, 8), at: tape.Node_Index,
 		compact_utf8, json_nums: bool, opts: Json_Options, depth, max_depth: int,
 	) -> Status #no_bounds_check {
 		t := nodes[at]
@@ -87,8 +78,8 @@ write_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, root: tape.N
 	}
 
 	open_node(h, out, d, nodes, src, &st, root, compact_utf8, json_nums, opts, base_depth + 1, max_depth) or_return
-	for small_stack_len(&st) > 0 {
-		f := small_stack_top(&st)
+	for stack.len(&st) > 0 {
+		f := stack.top(&st)
 		key_at, val_at: tape.Node_Index
 		more: bool
 		if !f.use_children {
@@ -113,26 +104,17 @@ write_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, root: tape.N
 		}
 		if !more {
 			if !f.first && pretty {
-				write_newline(h, out, opts, base_depth + small_stack_len(&st) - 1) or_return
+				write_newline(h, out, opts, base_depth + stack.len(&st) - 1) or_return
 			}
 			put_byte(h, out, '}' if f.is_obj else ']') or_return
 			if f.use_children {
 				tape.destroy_children(&f.c)
 			}
-			small_stack_pop(&st)
+			stack.pop(&st)
 			continue
 		}
 		if compact_utf8 && f.is_obj {
-			kt := nodes[key_at]
-			if intrinsics.expect(kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.spelling & tape.SPELLING_DECODE == 0, true) {
-				write_compact_key(h, out, string(src[kt.lo:][:kt.n]), !f.first) or_return
-			} else {
-				if !f.first {
-					put_byte(h, out, ',') or_return
-				}
-				write_node_decoded_string(h, out, d, kt, false) or_return
-				put_byte(h, out, ':') or_return
-			}
+			write_node_compact_key(h, out, d, src, nodes[key_at], !f.first) or_return
 			f.first = false
 		} else {
 			if !f.first {
@@ -140,7 +122,7 @@ write_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, root: tape.N
 			}
 			f.first = false
 			if pretty {
-				write_newline(h, out, opts, base_depth + small_stack_len(&st)) or_return
+				write_newline(h, out, opts, base_depth + stack.len(&st)) or_return
 			}
 			if f.is_obj {
 				kt := nodes[key_at]
@@ -157,8 +139,8 @@ write_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, root: tape.N
 		}
 		vt := nodes[val_at]
 		if vt.kind >= .Array {
-			cur_depth := base_depth + small_stack_len(&st)
-			if cur_depth > max_depth {
+			cur_depth := base_depth + stack.len(&st)
+			if cur_depth >= max_depth {
 				if opts.too_deep == "" {
 					return fail(h, .Depth, .To_Text)
 				}
@@ -173,6 +155,18 @@ write_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, root: tape.N
 	return .Ok
 }
 
+@(private = "file")
+write_node_compact_key :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, src: []u8, kt: tape.Node, comma: bool) -> Status #no_bounds_check {
+	if intrinsics.expect(kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.spelling & tape.SPELLING_DECODE == 0, true) {
+		return write_compact_key(h, out, string(src[kt.lo:][:kt.n]), comma)
+	}
+	if comma {
+		put_byte(h, out, ',') or_return
+	}
+	write_node_decoded_string(h, out, d, kt, false) or_return
+	return put_byte(h, out, ':')
+}
+
 // Writes a compact, non-ASCII-escaped, unique-key flat document object without pushing a frame.
 @(private = "file")
 write_flat_node_object :: proc(
@@ -184,19 +178,11 @@ write_flat_node_object :: proc(
 	first := true
 	for p := at + 1; p < end; p += 2 {
 		kt, vt := nodes[p], nodes[p + 1]
-		if intrinsics.expect(kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.spelling & tape.SPELLING_DECODE == 0, true) {
-			write_compact_key(h, out, string(src[kt.lo:][:kt.n]), !first) or_return
-		} else {
-			if !first {
-				put_byte(h, out, ',') or_return
-			}
-			write_node_decoded_string(h, out, d, kt, false) or_return
-			put_byte(h, out, ':') or_return
-		}
+		write_node_compact_key(h, out, d, src, kt, !first) or_return
 		first = false
 		if intrinsics.expect(vt.kind < .Array, true) {
 			write_node_scalar(h, out, d, p + 1, vt, json_nums, opts) or_return
-		} else if depth > max_depth {
+		} else if depth >= max_depth {
 			if opts.too_deep == "" {
 				return fail(h, .Depth, .To_Text)
 			}
@@ -224,7 +210,7 @@ write_node_scalar :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Blo
 		if intrinsics.expect(json_nums && t.spelling & tape.NUMBER_KIND == 0, true) {
 			return put_bytes(h, out, string(d.doc.src[t.lo:][:t.n]))
 		}
-		return write_node_number_slow(h, out, d, at, t, opts.double)
+		return write_node_number_slow(h, out, d, at, opts.double)
 	case .Null:
 		return put_bytes(h, out, "null")
 	case .False:
@@ -258,13 +244,8 @@ write_node_decoded_string :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, 
 }
 
 @(private = "file", cold)
-write_node_number_slow :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, at: tape.Node_Index, t: tape.Node, double: proc(buf: []u8, f: f64) -> string) -> Status {
-	if d.doc.format == nil || .Binary not_in d.doc.format.caps || t.spelling & tape.BINARY_NUM_TEXT != 0 {
-		if b := d.doc.src[t.lo:][:t.n]; tape.is_json_number(b) {
-			return put_bytes(h, out, string(b))
-		}
-	}
-	return write_number(h, out, Value{p = d, n = u32(at), kind = .Node}, double)
+write_node_number_slow :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, at: tape.Node_Index, double: proc(buf: []u8, f: f64) -> string) -> Status {
+	return write_scalar(h, out, Value{p = d, n = u32(at), kind = .Node}, {double = double})
 }
 
 @(private = "file", cold)

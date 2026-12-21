@@ -180,6 +180,42 @@ encode_hex :: proc(h: Hex, allocator: runtime.Allocator) -> (s: string, err: run
 	enc := hex.encode(([]u8)(h), allocator) or_return
 	return string(enc), nil
 }
+@(private)
+format_carrier_bytes_stack :: proc(kind: Type_Kind, b: []u8, stack_buf: ^[512]u8) -> (text: string, ok: bool) {
+	if len(b) == 0 { return "", true }
+	if kind == .Hex {
+		if len(b) <= 256 {
+			for x, i in b {
+				stack_buf[2 * i] = spell.HEX_LOWER[x >> 4]
+				stack_buf[2 * i + 1] = spell.HEX_LOWER[x & 0xF]
+			}
+			return string(stack_buf[:2 * len(b)]), true
+		}
+		return "", false
+	}
+	if room, fits := spell.base64_room(len(b)); fits && room <= len(stack_buf) {
+		return string(spell.base64_encode(stack_buf[:room], b)), true
+	}
+	return "", false
+}
+@(private)
+format_carrier_bytes :: proc(kind: Type_Kind, b: []u8, stack_buf: ^[512]u8, vals: ^runtime.Arena) -> (text: string, temp: runtime.Arena_Temp, has_temp: bool, err: runtime.Allocator_Error) {
+	if s, ok := format_carrier_bytes_stack(kind, b, stack_buf); ok {
+		return s, {}, false, nil
+	}
+	temp = runtime.arena_temp_begin(vals)
+	va_alloc := runtime.arena_allocator(vals)
+	if kind == .Hex {
+		text, err = encode_hex(Hex(b), va_alloc)
+	} else {
+		text, err = encode_base64(b, va_alloc)
+	}
+	if err != nil {
+		runtime.arena_temp_end(temp)
+		return "", {}, false, err
+	}
+	return text, temp, true, nil
+}
 // The nearest binary64 to number text, +-Inf past its range. The caller has checked the text and keeps it.
 @(private)
 parse_f64_approx :: proc(s: string) -> f64 { v, _ := strconv.parse_f64(s); return v }

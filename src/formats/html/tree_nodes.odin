@@ -36,6 +36,16 @@ tree_own_node_name :: proc(t: ^Html_Tree, n: ^Tree_Node) {
 	set_node_name(n, s)
 }
 
+@(private = "file")
+own_attr_names :: proc(t: ^Html_Tree, n: ^Tree_Node, with_values := false) {
+	for &a in t.attrs[n.a:][:n.b] {
+		tree_own_span(t, &a.name)
+		if with_values {
+			tree_own_span(t, &a.value)
+		}
+	}
+}
+
 @(private)
 tree_detach_window :: proc(t: ^Html_Tree) {
 	for m, si in t.stack {
@@ -44,9 +54,7 @@ tree_detach_window :: proc(t: ^Html_Tree) {
 			tree_own_node_name(t, n)
 		}
 		if si <= 1 && n.b > 0 {
-			for &a in t.attrs[n.a:][:n.b] {
-				tree_own_span(t, &a.name)
-			}
+			own_attr_names(t, n)
 		}
 	}
 	for e in t.active {
@@ -57,24 +65,16 @@ tree_detach_window :: proc(t: ^Html_Tree) {
 		if n.tag == .Other {
 			tree_own_node_name(t, n)
 		}
-		for &a in t.attrs[n.a:][:n.b] {
-			tree_own_span(t, &a.name)
-			tree_own_span(t, &a.value)
-		}
+		own_attr_names(t, n, true)
 	}
 	if .Select in t.open_tags {
 		for m in t.stack {
 			if is_html(tree_node(t, m), .Select) {
-				sel_node := tree_node(t, m)
-				for &a in t.attrs[sel_node.a:][:sel_node.b] {
-					tree_own_span(t, &a.name)
-				}
+				own_attr_names(t, tree_node(t, m))
 				for k := next_in(t, m, m); k != 0; k = next_in(t, m, k) {
 					kn := tree_node(t, k)
 					if kn.ns == .Html && (kn.tag == .Option || kn.tag == .Optgroup) {
-						for &a in t.attrs[kn.a:][:kn.b] {
-							tree_own_span(t, &a.name)
-						}
+						own_attr_names(t, kn)
 					}
 				}
 			}

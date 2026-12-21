@@ -44,6 +44,7 @@ S3_Link :: struct {
 	prev:        ^S3_Link,
 	next:        ^S3_Link,
 	freq:        u8, // saturated 2-bit access counter (0..3)
+	in_main:     bool,
 	refcount:    i32,
 	seeded_hash: u64,
 }
@@ -101,6 +102,14 @@ S3_State :: struct {
 }
 
 @(private)
+Serve_Dep_Stat :: struct {
+	canon_path: string,
+	mtime_ns:   i64,
+	file_size:  i64,
+	fid:        File_Identity,
+}
+
+@(private)
 Serve_Cache_Entry :: struct {
 	using link:  S3_Link,
 	kind:        Serve_Cache_Kind,
@@ -108,6 +117,8 @@ Serve_Cache_Entry :: struct {
 	key_hex:     [16]u8,
 	opts_key:    string,
 	source:      string,
+	owned_vars:  []string,
+	deps:        []Serve_Dep_Stat,
 	jq_prog:     ^stury.Jq_Program,
 	jp_prog:     ^stury.Jsonpath_Program,
 	sql_prog:    ^stury.Sql_Program,
@@ -476,6 +487,15 @@ s3_push_head :: proc "contextless" (q: ^S3_Queue_List, n: ^S3_Link) {
 }
 
 @(private = "file", optimization_mode = "favor_size")
+s3_unlink :: proc "contextless" (q: ^S3_Queue_List, n: ^S3_Link) {
+	if n.prev != nil { n.prev.next = n.next } else { q.head = n.next }
+	if n.next != nil { n.next.prev = n.prev } else { q.tail = n.prev }
+	n.prev = nil
+	n.next = nil
+	q.count -= 1
+}
+
+@(private = "file", optimization_mode = "favor_size")
 s3_pop_tail :: proc "contextless" (q: ^S3_Queue_List) -> ^S3_Link {
 	t := q.tail
 	if t == nil { return nil }
@@ -533,6 +553,7 @@ s3_evict_one :: proc(s: ^S3_State) -> ^S3_Link {
 			t := s3_pop_tail(&s.small)
 			if t.freq > 0 && s.main_cap > 0 {
 				t.freq = 0
+				t.in_main = true
 				s3_push_head(&s.main, t)
 				continue
 			}
@@ -563,8 +584,10 @@ s3_insert :: proc(s: ^S3_State, n: ^S3_Link, seeded_hash: u64) {
 	n.freq = 0
 	from_ghost := s3_ghost_take(&s.ghost, seeded_hash)
 	if from_ghost && s.main_cap > 0 {
+		n.in_main = true
 		s3_push_head(&s.main, n)
 	} else {
+		n.in_main = false
 		s3_push_head(&s.small, n)
 	}
 	s.count += 1
@@ -630,6 +653,10 @@ serve_cache_entry_destroy_fields :: proc(e: ^Serve_Cache_Entry) {
 	if e.sql_prog != nil { stury.sql_destroy(e.sql_prog) }
 	if e.sq_prog != nil { stury.sq_destroy(e.sq_prog) }
 	if e.schema_prog != nil { stury.schema_destroy(e.schema_prog) }
+	for v in e.owned_vars { delete(v, a) }
+	if len(e.owned_vars) > 0 { delete(e.owned_vars, a) }
+	for d in e.deps { delete(d.canon_path, a) }
+	if len(e.deps) > 0 { delete(e.deps, a) }
 	if len(e.opts_key) > 0 { delete(e.opts_key, a) }
 	if len(e.source) > 0 { delete(e.source, a) }
 }
@@ -666,6 +693,41 @@ prog_match_proc :: proc(ptr: rawptr, ctx: rawptr) -> bool {
 	e := (^Serve_Cache_Entry)(ptr)
 	c := (^Prog_Find_Ctx)(ctx)
 	return e.kind == c.kind && e.opts_key == c.opts_key && e.source == c.source
+}
+
+@(private, optimization_mode = "favor_size")
+serve_deps_fresh :: proc(deps: []Serve_Dep_Stat, alloc: runtime.Allocator) -> bool {
+	for d in deps {
+		f, oerr := os.open(d.canon_path)
+		if oerr != nil { return false }
+		fi, serr := os.fstat(f, alloc)
+		fid := fd_identity(f)
+		_ = os.close(f)
+		if serr != nil { return false }
+		mtime := time.time_to_unix_nano(fi.modification_time)
+		sz := fi.size
+		os.file_info_delete(fi, alloc)
+		if mtime != d.mtime_ns || sz != d.file_size || fid != d.fid {
+			return false
+		}
+	}
+	return true
+}
+
+@(private, optimization_mode = "favor_size")
+serve_cache_remove :: proc(c: ^Serve_Cache, e: ^Serve_Cache_Entry) {
+	removed := false
+	{
+		sync.mutex_guard(&c.lock)
+		if s3_table_find(&c.s3.by_entry, e.seeded_hash, proc(ptr, ctx: rawptr) -> bool { return ptr == ctx }, e) == e {
+			s3_table_remove(&c.s3.by_entry, e.seeded_hash, e)
+			s3_table_remove(&c.by_key, serve_u64_seeded_hash(c.s3.seed, e.key_hash), e)
+			s3_unlink(&c.s3.main if e.in_main else &c.s3.small, &e.link)
+			c.s3.count -= 1
+			removed = true
+		}
+	}
+	if removed { serve_cache_entry_release(e) }
 }
 
 @(private, optimization_mode = "favor_size")
@@ -1067,28 +1129,48 @@ serve_state_destroy :: proc(srv: ^Serve_State) {
 @(private)
 Serve_Mod_Compile_Ctx :: struct {
 	srv:             ^Serve_State,
+	deps:            [dynamic]Serve_Dep_Stat,
+	dep_alloc:       runtime.Allocator,
 	denied:          bool,
 	budget_exceeded: bool,
 }
 
 @(private = "file", optimization_mode = "favor_size")
-serve_read_module_in_dirs :: proc(dirs: []string, budget: tape.Budget, path: string, alloc: runtime.Allocator) -> (text: string, ok, exceeded: bool) {
+serve_read_module_in_dirs :: proc(
+	dirs: []string,
+	budget: tape.Budget,
+	path: string,
+	alloc: runtime.Allocator,
+	deps: ^[dynamic]Serve_Dep_Stat = nil,
+	dep_alloc: runtime.Allocator = {},
+) -> (text: string, ok, denied, exceeded: bool) {
 	for d in dirs {
 		if d == "" { continue }
 		tf, op, tfi, ost := open_contained_in_dir(d, path, budget.memory, alloc)
 		if ost != .Ok {
-			if ost == .Too_Large { return "", false, true }
+			if ost == .Too_Large { return "", false, false, true }
+			if ost == .Forbidden { denied = true }
 			continue
 		}
 		ex := false
 		raw, rok := read_open_file_heap(tf, op, int(tfi.size), {}, alloc, budget.memory, &ex)
+		if rok && deps != nil {
+			mtime := time.time_to_unix_nano(tfi.modification_time)
+			sz := tfi.size
+			fid := fd_identity(tf)
+			if cp, cerr := strings.clone(op, dep_alloc); cerr == nil {
+				if _, aerr := append(deps, Serve_Dep_Stat{canon_path = cp, mtime_ns = mtime, file_size = sz, fid = fid}); aerr != nil {
+					delete(cp, dep_alloc)
+				}
+			}
+		}
 		os.file_info_delete(tfi, alloc)
 		_ = os.close(tf)
 		delete(op, alloc)
-		if rok { return string(raw), true, false }
-		if ex { return "", false, true }
+		if rok { return string(raw), true, false, false }
+		if ex { return "", false, false, true }
 	}
-	return "", false, false
+	return "", false, denied, false
 }
 
 // Compile-time jq module loader (records `denied` / `budget_exceeded` on stack context).
@@ -1100,9 +1182,9 @@ serve_jq_mod_read_compile :: proc(data: rawptr, path: string, alloc: runtime.All
 		if ctx != nil { ctx.denied = true }
 		return "", false
 	}
-	text, ok, ex := serve_read_module_in_dirs(ctx.srv.mod_search_dirs[:], ctx.srv.budget, path, alloc)
+	text, ok, denied, ex := serve_read_module_in_dirs(ctx.srv.mod_search_dirs[:], ctx.srv.budget, path, alloc, &ctx.deps if ctx.dep_alloc.procedure != nil else nil, ctx.dep_alloc)
 	if ok { return text, true }
-	if ex { ctx.budget_exceeded = true } else { ctx.denied = true }
+	if ex { ctx.budget_exceeded = true } else if denied { ctx.denied = true }
 	return "", false
 }
 
@@ -1112,7 +1194,7 @@ serve_jq_mod_read_compile :: proc(data: rawptr, path: string, alloc: runtime.All
 serve_jq_mod_read_runtime :: proc(data: rawptr, path: string, alloc: runtime.Allocator) -> (string, bool) {
 	srv := (^Serve_State)(data)
 	if srv == nil || !srv.allow_files { return "", false }
-	text, ok, _ := serve_read_module_in_dirs(srv.mod_search_dirs[:], srv.budget, path, alloc)
+	text, ok, _, _ := serve_read_module_in_dirs(srv.mod_search_dirs[:], srv.budget, path, alloc)
 	return text, ok
 }
 

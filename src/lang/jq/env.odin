@@ -218,7 +218,11 @@ Stack :: struct {
 	at:    uintptr, // the next free byte of `chunk`
 	chunk: ^Chunk,
 	spare: ^Chunk,
-	depth: int,
+}
+
+@(private = "file")
+chunk_base :: #force_inline proc "contextless" (c: ^Chunk) -> uintptr {
+	return (uintptr(c) + size_of(Chunk) + 15) &~ 15
 }
 
 // A frame of type `T` on the stack, its header set and the rest zero.
@@ -234,7 +238,6 @@ push :: #force_inline proc(m: ^Machine, $T: typeid, kind: Frame_Kind, k: ^Frame)
 	f^ = {}
 	f.kind, f.size, f.below, f.k = kind, u32(size), s.top, k
 	s.top = f
-	s.depth += 1
 	return f, .Ok
 }
 
@@ -251,7 +254,7 @@ stack_grow :: #force_no_inline proc(m: ^Machine, size: int) -> query.Status {
 	}
 	c.prev = s.chunk
 	s.chunk = c
-	s.at = (uintptr(c) + size_of(Chunk) + 15) &~ 15
+	s.at = chunk_base(c)
 	return .Ok
 }
 
@@ -261,9 +264,8 @@ pop_frame :: #force_inline proc(m: ^Machine) {
 	s := &m.stack
 	f := s.top
 	s.top = f.below
-	s.depth -= 1
 	s.at = uintptr(f)
-	if s.at == (uintptr(s.chunk) + size_of(Chunk) + 15) &~ 15 && s.chunk.prev != nil {
+	if s.at == chunk_base(s.chunk) && s.chunk.prev != nil {
 		stack_shrink(m)
 	}
 }
@@ -277,7 +279,7 @@ stack_shrink :: #force_no_inline proc(m: ^Machine) {
 		query.give_back(m.h, (^query.Block)(s.spare), int(s.spare.end - uintptr(s.spare)))
 	}
 	s.spare = c
-	s.at = uintptr(s.top) + uintptr(s.top.size) if s.top != nil else (uintptr(s.chunk) + size_of(Chunk) + 15) &~ 15
+	s.at = uintptr(s.top) + uintptr(s.top.size) if s.top != nil else chunk_base(s.chunk)
 }
 
 @(private)

@@ -1,7 +1,6 @@
 package toml
 
 import "base:runtime"
-import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -12,10 +11,6 @@ import ops_write "stury:lib/ops/write"
 // and full-document reflow, and `walk_fragment` for incremental document splicing.
 
 Overlay :: edit.Overlay
-Handle :: edit.Handle
-Edit_Options :: edit.Options
-Edit_Error :: edit.Error
-Commit_Result :: edit.Commit_Result
 
 edit_init :: edit.init
 edit_destroy :: edit.destroy
@@ -23,11 +18,11 @@ edit_destroy :: edit.destroy
 commit :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
 ) -> (
-	res: Commit_Result,
-	err: Edit_Error,
+	res: edit.Commit_Result,
+	err: edit.Error,
 ) {
 	resolved := edit.resolve_spec(ov, spec, opts, ID, Spec.Toml_1_1) or_return
 	return commit_section(ov, resolved, opts, allocator)
@@ -36,12 +31,12 @@ commit :: proc(
 commit_document :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
 ) -> (
 	doc: tape.Document,
-	res: Commit_Result,
-	err: Edit_Error,
+	res: edit.Commit_Result,
+	err: edit.Error,
 ) {
 	resolved := edit.resolve_spec(ov, spec, opts, ID, Spec.Toml_1_1) or_return
 	res = commit_section(ov, resolved, opts, allocator) or_return
@@ -57,27 +52,38 @@ toml_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator
 
 @(private)
 toml_spell_key :: proc(key: string, out: ^[dynamic]u8) -> edit.Error {
-	if !utf8.valid_string(key) {
+	bad, err := append_key_segment(out, key, false)
+	if bad {
 		return edit.refuse(.Bad_Name, "TOML key must be valid UTF-8")
 	}
-	if is_bare_key(key) {
-		append(out, key) or_return
-		return nil
+	if err != nil {
+		return err
 	}
-	spell_basic_out(nil, out, key, false, false, false) or_return
 	return nil
+}
+
+// Materializes `ov` at `(h, base_node)` and writes it via `toml.write`, refusing invalid UTF-8 strings.
+@(private = "file")
+write_materialized_toml :: proc(spec: Spec, ov: ^Overlay, h: edit.Handle, base_node: tape.Node_Index, opts: edit.Materialize_Options, scratch: runtime.Allocator) -> (encoded: []u8, err: edit.Error) {
+	tmp_doc := edit.materialize_subtree(ov, h, base_node, opts, scratch) or_return
+	defer tape.destroy_document(&tmp_doc)
+	for nd in tmp_doc.nodes {
+		if nd.kind == .String && !kernel.utf8_valid(tape.span_bytes(&tmp_doc, nd.lo, nd.n)) {
+			return nil, edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8")
+		}
+	}
+	_, werr: ops_write.Error
+	encoded, _, werr = write(&tmp_doc, spec, {}, scratch)
+	if werr != nil {
+		return nil, edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in TOML", "TOML write failed")
+	}
+	return encoded, nil
 }
 
 // Reuses `toml.write` via `edit.materialize_subtree` for full-document reflow without mutating `ov`.
 @(private)
 toml_spell_document :: proc(spec: Spec, ov: ^Overlay, out: ^[dynamic]u8, scratch: runtime.Allocator) -> edit.Error {
-	tmp_doc := edit.materialize_subtree(ov, ov.root, tape.ROOT, {flags = {.Include_Root_Comments}}, scratch) or_return
-	defer tape.destroy_document(&tmp_doc)
-
-	encoded, _, werr := write(&tmp_doc, spec, {}, scratch)
-	if werr != nil {
-		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in TOML", "TOML write failed")
-	}
+	encoded := write_materialized_toml(spec, ov, ov.root, tape.ROOT, {flags = {.Include_Root_Comments}}, scratch) or_return
 	defer delete(encoded, scratch)
 	append(out, ..encoded) or_return
 	return nil
@@ -88,7 +94,7 @@ edit_node_string :: proc(ov: ^Overlay, n: ^edit.Edit_Node, base_node: tape.Node_
 	if n != nil && n.state == .Replaced && n.val.kind == .String {
 		return n.val.text, {}, nil
 	}
-	bn := n.base if (n != nil && n.base != tape.NO_NODE) else base_node
+	bn := n.val.base_ref if (n != nil && n.state == .Replaced && n.val.kind == .Base_Ref) else (n.base if (n != nil && n.base != tape.NO_NODE) else base_node)
 	if bn != tape.NO_NODE {
 		tmp = edit.decode_node_text_tmp(ov.base, bn, scratch) or_return
 		return tmp.text, tmp, nil
@@ -97,40 +103,8 @@ edit_node_string :: proc(ov: ^Overlay, n: ^edit.Edit_Node, base_node: tape.Node_
 }
 
 @(private)
-validate_toml_raw_value :: proc(raw: string, spec: Spec, budget: tape.Budget, scratch: runtime.Allocator, base_node := tape.NO_NODE) -> edit.Error {
-	wrapped, aerr := make([]u8, 4 + len(raw), scratch)
-	if aerr != nil {
-		return aerr
-	}
-	defer delete(wrapped, scratch)
-	wrapped[0], wrapped[1], wrapped[2], wrapped[3] = 'v', ' ', '=', ' '
-	copy(wrapped[4:], raw)
-	doc, berr := build(wrapped, spec, {budget = budget}, scratch)
-	if berr != nil {
-		return edit.convert_tape_error(berr)
-	}
-	defer tape.destroy_document(&doc)
-	if len(doc.nodes) == 0 || doc.nodes[0].kind != .Object {
-		return edit.refuse(.Unspellable_Value, "raw TOML fragment must be a single value")
-	}
-	r := tape.Reader{doc = &doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, scratch, .All)
-	if cerr != nil {
-		return cerr
-	}
-	defer tape.destroy_children(&ch)
-	count := 0
-	for {
-		_, _, p := tape.next_child(r, &ch, .All)
-		if p != .Found {
-			break
-		}
-		count += 1
-	}
-	if count != 1 {
-		return edit.refuse(.Unspellable_Value, "raw TOML fragment must be a single value")
-	}
-	return nil
+validate_toml_raw_value :: proc(raw: string, spec: Spec, budget: tape.Budget, scratch: runtime.Allocator) -> edit.Error {
+	return edit.validate_wrapped_raw_scalar(raw, "v = ", spec, budget, build, "raw TOML fragment must be a single value", tape.NO_NODE, scratch, allow_containers = true)
 }
 
 // Reuses `toml.write` via `edit.materialize_subtree` wrapped in `v = <val>` for scalars, arrays, and
@@ -140,13 +114,14 @@ validate_toml_raw_value :: proc(raw: string, spec: Spec, budget: tape.Budget, sc
 toml_spell_value :: proc(
 	spec: Spec,
 	ov: ^Overlay,
-	h: Handle,
+	h: edit.Handle,
 	out: ^[dynamic]u8,
 	style: tape.Style,
 	tag: string,
 	scratch: runtime.Allocator,
 	base_node := tape.NO_NODE,
 	tag_deleted := false,
+	budget := tape.Budget{},
 ) -> edit.Error {
 	n: ^edit.Edit_Node
 	kind: tape.Kind
@@ -158,12 +133,16 @@ toml_spell_value :: proc(
 			return edit.refuse(.Bad_Handle, "invalid handle in toml_spell_value")
 		}
 		if n.state == .Replaced && n.val.kind == .Raw {
-			validate_toml_raw_value(n.val.text, spec, {}, scratch, ref_base) or_return
+			validate_toml_raw_value(n.val.text, spec, budget, scratch) or_return
 			append(out, n.val.text) or_return
 			return nil
 		}
 		kind = edit.node_kind(ov, h)
-		ref_base = n.base
+		if n.state == .Replaced && n.val.kind == .Base_Ref {
+			ref_base = n.val.base_ref
+		} else {
+			ref_base = n.base_ref if n.base_ref != tape.NO_NODE else n.base
+		}
 	} else if base_node != tape.NO_NODE && u64(base_node) < u64(len(ov.base.nodes)) {
 		kind = ov.base.nodes[base_node].kind
 	} else {
@@ -176,18 +155,17 @@ toml_spell_value :: proc(
 
 	// Explicit datetime `.Tag`: validate tag name and value directly with `datetime_starts` + `scan_datetime`, then emit unquoted.
 	if len(tag) > 0 {
-		want := tag_date_kind(tag)
+		want := tape.date_kind_from_tag(tag, true)
 		if want == .None {
 			return edit.refuse(.Fact_No_Place, "unknown TOML datetime tag")
 		}
-		txt, tmp_tk := edit_node_string(ov, n, base_node, scratch) or_return
+		txt, tmp_tk := edit_node_string(ov, n, ref_base, scratch) or_return
 		defer edit.free_tmp_text(tmp_tk, scratch)
-		b := transmute([]u8)txt
-		if !datetime_starts(b, 0) {
+		got := tape.Date_Kind(spell.classify_toml_datetime(txt, spec == .Toml_1_1))
+		if got == .None {
 			return edit.refuse(.Fact_No_Place, "invalid TOML date-time value")
 		}
-		end, got, v := scan_datetime(b, 0, spec == .Toml_1_1)
-		if v != 0 || end != len(b) || got != want {
+		if got != want {
 			return edit.refuse(.Fact_No_Place, "the text is not a TOML datetime of the type its tag names")
 		}
 		append(out, txt) or_return
@@ -205,7 +183,7 @@ toml_spell_value :: proc(
 				return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer")
 			}
 			valid_base_int := false
-			if n != nil && n.state == .Replaced {
+			if n != nil && n.state == .Replaced && n.val.kind != .Base_Ref {
 				#partial switch n.val.kind {
 				case .Int:  valid_base_int = n.val.i >= 0
 				case .Uint: valid_base_int = n.val.u <= u64(max(i64))
@@ -245,7 +223,7 @@ toml_spell_value :: proc(
 			// replacement onto an existing float node keeps the node a float when exact in f64 and
 			// not explicitly styled in a non-decimal integer radix.
 			i := n.val.i if n.val.kind == .Int else i64(n.val.u)
-			if ref_base != tape.NO_NODE && eff_style != .Hex && eff_style != .Octal && eff_style != .Binary && i <= (1 << 53) && i >= -(1 << 53) {
+			if ref_base != tape.NO_NODE && eff_style != .Hex && eff_style != .Octal && eff_style != .Binary && i <= (i64(1) << 53) && i >= -(i64(1) << 53) {
 				if num, ok := tape.node_number(ov.base, ref_base); ok && num.kind == .Float {
 					if fn, fok := spell.put_f64(&nbuf[0], f64(i)); fok {
 						append(out, ..nbuf[:fn]) or_return
@@ -255,7 +233,7 @@ toml_spell_value :: proc(
 			}
 			hex_upper := false
 			if eff_style == .Hex {
-				_, hex_upper = edit.base_hex_case(ov.base, n.base)
+				_, hex_upper = edit.base_hex_case(ov.base, ref_base)
 			}
 			if wrote := edit.append_radix_int(out, n.val, eff_style, hex_upper = hex_upper) or_return; wrote {
 				return nil
@@ -281,16 +259,13 @@ toml_spell_value :: proc(
 			}
 			// Preserve native unquoted TOML datetime literal when updating an existing TOML date/time node
 			// with a valid TOML date/time string, unless `.@tag` was explicitly deleted or a quoting style was requested.
-			if style == .None && !tag_deleted && n.base != tape.NO_NODE && tape.date_kind(ov.base, n.base) != .None {
-				b := transmute([]u8)n.val.text
-				if datetime_starts(b, 0) {
-					if end, _, v := scan_datetime(b, 0, spec == .Toml_1_1); v == 0 && end == len(b) {
-						append(out, n.val.text) or_return
-						return nil
-					}
+			if style == .None && !tag_deleted && ref_base != tape.NO_NODE && tape.date_kind(ov.base, ref_base) != .None {
+				if spell.classify_toml_datetime(n.val.text, spec == .Toml_1_1) != .None {
+					append(out, n.val.text) or_return
+					return nil
 				}
 			}
-			if wrote := spell_toml_styled_string(out, n.val.text, eff_style, true) or_return; wrote {
+			if wrote := spell_styled_string_out(nil, out, n.val.text, eff_style, false, true, true, false) or_return; wrote {
 				return nil
 			}
 			spell_basic_out(nil, out, n.val.text, false, false, false) or_return
@@ -299,75 +274,31 @@ toml_spell_value :: proc(
 	}
 
 	if style != .None && kind == .String {
-		txt, tmp_tk := edit_node_string(ov, n, base_node, scratch) or_return
+		txt, tmp_tk := edit_node_string(ov, n, ref_base, scratch) or_return
 		defer edit.free_tmp_text(tmp_tk, scratch)
-		if !utf8.valid_string(txt) {
+		if !kernel.utf8_valid(transmute([]u8)txt) {
 			return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8")
 		}
-		if wrote := spell_toml_styled_string(out, txt, style, false) or_return; wrote {
+		if wrote := spell_styled_string_out(nil, out, txt, style, false, false, true, false) or_return; wrote {
 			return nil
 		}
 	}
 
-	// Materialize as a 1-member wrapper `{v: val}` with `.Flow` on objects so `toml.write` writes `v = <inline_val>\n`.
-	mat_style := tape.Style.Flow if kind == .Object else .None
-	tmp_doc := edit.materialize_subtree(ov, h, base_node, {
+	// Materialize as a 1-member wrapper `{v: val}` with `.Flow` on containers so `toml.write` writes `v = <inline_val>\n`.
+	mat_style := tape.Style.Flow if (kind == .Object || kind == .Array) else .None
+	encoded := write_materialized_toml(spec, ov, h, base_node, {
 		wrap_key   = "v",
 		root_style = mat_style,
 	}, scratch) or_return
-	defer tape.destroy_document(&tmp_doc)
-
-	// Validate UTF-8 on strings before calling `toml.write` (which replaces invalid bytes with U+FFFD).
-	for nd in tmp_doc.nodes {
-		if nd.kind == .String && !utf8.valid_string(string(tape.span_bytes(&tmp_doc, nd.lo, nd.n))) {
-			return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8")
-		}
-	}
-
-	encoded, _, werr := write(&tmp_doc, spec, {}, scratch)
-	if werr != nil {
-		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in TOML", "TOML write failed")
-	}
 	defer delete(encoded, scratch)
 
-	val_bytes := encoded
-	if len(val_bytes) >= 4 && string(val_bytes[:4]) == "v = " {
-		val_bytes = val_bytes[4:]
-	}
-	if len(val_bytes) > 0 && val_bytes[len(val_bytes) - 1] == '\n' {
-		val_bytes = val_bytes[:len(val_bytes) - 1]
+	val_bytes, ok := edit.strip_wrapped_kv(encoded)
+	if !ok {
+		val_bytes = encoded
+		if len(val_bytes) > 0 && val_bytes[len(val_bytes) - 1] == '\n' {
+			val_bytes = val_bytes[:len(val_bytes) - 1]
+		}
 	}
 	append(out, ..val_bytes) or_return
 	return nil
-}
-
-@(private = "file", require_results)
-spell_toml_styled_string :: proc(out: ^[dynamic]u8, txt: string, style: tape.Style, allow_yaml_block: bool) -> (wrote: bool, err: runtime.Allocator_Error) {
-	#partial switch style {
-	case .Single:
-		if is_literal(txt, false) {
-			append(out, '\'') or_return
-			append(out, txt) or_return
-			append(out, '\'') or_return
-			return true, nil
-		}
-	case .Multiline_Single, .Literal, .Folded:
-		if style != .Multiline_Single && !allow_yaml_block {
-			return false, nil
-		}
-		if is_literal(txt, true) && (len(txt) == 0 || txt[len(txt) - 1] != '\'') {
-			append(out, "'''\n") or_return
-			append(out, txt) or_return
-			append(out, "'''") or_return
-			return true, nil
-		}
-		if allow_yaml_block {
-			spell_basic_out(nil, out, txt, true, false, false) or_return
-			return true, nil
-		}
-	case .Multiline_Double:
-		spell_basic_out(nil, out, txt, true, false, false) or_return
-		return true, nil
-	}
-	return false, nil
 }

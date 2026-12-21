@@ -157,6 +157,11 @@ KIND_RULES := [Fault_Kind]Rule {
 	.Refused       = {"refused", "Value not taken by the type"},
 }
 
+// Shared fault rules reused across format rule tables.
+RULE_INVALID_UTF8 :: Rule{"invalid_utf8", "Invalid UTF-8"}
+RULE_CUT_UTF8     :: Rule{"cut_utf8", "Unfinished UTF-8 sequence"}
+RULE_LONE_CR      :: Rule{"lone_cr", "Carriage return not before a line feed"}
+
 @(private = "file", rodata)
 BUDGET_MESSAGES := [Budget_Kind]string {
 	.None      = "Exceeds limit",

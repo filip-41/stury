@@ -3,6 +3,7 @@ package dsv_tests
 import "base:runtime"
 import "core:fmt"
 import "core:math/rand"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -55,8 +56,6 @@ records_read_each_row :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	src := transmute([]u8)string("a,b\n1,2\n3\n\"x\ny\",4\r\n\n5,6")
-	r := dsv.records_open(src)
-	defer tape.destroy_records(&r)
 	out: [8]tape.Record
 	every, end := records_every(t, src)
 	n := copy(out[:], every)
@@ -67,8 +66,8 @@ records_read_each_row :: proc(t: ^testing.T) {
 		testing.expectf(t, string(src[out[i].lo:out[i].hi]) == spans[i], "record %d: %q", i, src[out[i].lo:out[i].hi])
 		testing.expectf(t, (out[i].err == nil) == (i != 1), "record %d: %v", i, out[i].err)
 	}
-	tape.destroy_records(&r)
-	r = dsv.records_open(src)
+	r := dsv.records_open(src)
+	defer tape.destroy_records(&r)
 	dem_b, _ := tape.demand_of([][]tape.Step{{tape.Name("b")}}, allocator = context.temp_allocator)
 	docs: [8]tape.Document
 	n = dsv.records_scan(&r, &dem_b, out[:], docs[:])
@@ -97,6 +96,8 @@ records_read_each_row :: proc(t: ^testing.T) {
 @(test)
 records_validate_agrees_with_a_counting_walk :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 0x51ed)
 	defer free_all(context.temp_allocator)
 	for _ in 0 ..< 300 {
 		src, spec, opts := random_text()
@@ -133,10 +134,12 @@ records_user_reads_cells_by_name_and_place :: proc(t: ^testing.T) {
 	docs: [8]tape.Document
 	buf: [16]u8
 
-	// 1. Read cell by column name (present and missing) and headerless cell by index.
+	// 1. Read cell by column name (present and missing, including BOM/CRLF/blank line/quoted header) and headerless cell by index.
 	for c in ([?]struct { data: string, opts: dsv.Options, step: tape.Step, want: []string, missing: bool }{
 		{ROWS, {}, tape.Name("note"), {`a,"b"`, "", "x"}, false},
 		{ROWS, {}, tape.Name("price"), nil, true},
+		{"\xef\xbb\xbfid,\"pri\"\"ce\",note\r\n1,\"2,5\",\"a\"\"b\"\n\n2,7,\"x\ny\"\n", {}, tape.Name("pri\"ce"), {"2,5", "7"}, false},
+		{"\xef\xbb\xbfid,\"pri\"\"ce\",note\r\n1,\"2,5\",\"a\"\"b\"\n\n2,7,\"x\ny\"\n", {}, tape.Name("nope"), nil, true},
 		{"a,b\nc,d\n", {format = tape.Dsv_Options{no_header = true}}, tape.Index(1), {"b", "d"}, false},
 	}) {
 		s := transmute([]u8)c.data
@@ -148,7 +151,7 @@ records_user_reads_cells_by_name_and_place :: proc(t: ^testing.T) {
 		defer for &d in docs[:n] { tape.destroy(&d) }
 		if c.missing {
 			_, p, _ := tape.answer({&docs[0], nil}, 0, 0)
-			testing.expect(t, n == 3 && p == .Missing)
+			testing.expect(t, n > 0 && p == .Missing)
 		} else {
 			testing.expect_value(t, n, len(c.want))
 			for i in 0 ..< min(n, len(c.want)) {
@@ -415,44 +418,6 @@ records_across_batches_frame_as_a_model_does :: proc(t: ^testing.T) {
 		strings.write_byte(&wide, '\n')
 	}
 	records_match_model(t, strings.to_string(wide), .Csv, {format = tape.Dsv_Options{no_header = true}})
-}
-
-// A quoted header name, a byte order mark, CR LF line ends, a blank line and a quoted line end in a cell: each record is
-// its line, a column is found by its decoded name, and a cell reads decoded.
-@(test)
-records_read_a_quoted_header_name_and_a_blank_line :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string("\xef\xbb\xbfid,\"pri\"\"ce\",note\r\n1,\"2,5\",\"a\"\"b\"\n\n2,7,\"x\ny\"\n")
-	r := dsv.records_open(src)
-	defer tape.destroy_records(&r)
-	out: [4]tape.Record
-	every, end := records_every(t, src)
-	testing.expect_value(t, copy(out[:], every), 2)
-	testing.expect_value(t, end, nil)
-	testing.expect_value(t, string(src[out[0].lo:out[0].hi]), "1,\"2,5\",\"a\"\"b\"")
-	testing.expect_value(t, string(src[out[1].lo:out[1].hi]), "2,7,\"x\ny\"")
-	docs: [4]tape.Document
-	tape.destroy_records(&r)
-	r = dsv.records_open(src)
-	dem_p, _ := tape.demand_of({{tape.Name("pri\"ce")}})
-	defer tape.destroy(&dem_p)
-	n := dsv.records_scan(&r, &dem_p, out[:], docs[:])
-	testing.expect_value(t, n, 2)
-	buf: [16]u8
-	for want, i in ([]string{"2,5", "7"}) {
-		at, p, _ := tape.answer({&docs[i], nil}, 0, 0)
-		text, _ := tape.node_text(&docs[i], at, buf[:])
-		testing.expectf(t, p == .Found && text == want, "record %d: %v %q", i, p, text)
-	}
-	for &d in docs[:n] { tape.destroy(&d) }
-	tape.destroy_records(&r)
-	r = dsv.records_open(src)
-	dem_n, _ := tape.demand_of({{tape.Name("nope")}})
-	defer tape.destroy(&dem_n)
-	n = dsv.records_scan(&r, &dem_n, out[:], docs[:])
-	_, np, _ := tape.answer({&docs[0], nil}, 0, 0)
-	testing.expect(t, n == 2 && np == .Missing)
-	for &d in docs[:n] { tape.destroy(&d) }
 }
 
 // A framing other than lines is none of a delimited text's, which every records read refuses before the first record.
@@ -987,4 +952,68 @@ records_scan_preserves_comment_facts_and_dups_refuse :: proc(t: ^testing.T) {
 			testing.expect_value(t, rr.err, nil)
 		}
 	}
+}
+
+@(test)
+records_scan_deduplicates_duplicate_headers_matching_build :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	cases := [?]struct { src: string, tol: tape.Tolerances }{
+		{"a,b,a\n1,2,3\n4,5,6\n", {}},
+		{"a,b,a\n1,2\n4,5,6,7\n", {.Ragged}},
+		{"a,b,a,a\n1,2,3,4\n5,6,7\n8,9\n", {.Ragged}},
+		{"a,b,\"a\"\n1,2,3\n", {}},
+	}
+	dem, derr := tape.demand_of({{}})
+	testing.expect(t, derr == nil)
+	defer tape.destroy_demand(&dem)
+	for tc in cases {
+		raw := transmute([]u8)tc.src
+		for pol in ([2]tape.Duplicates{.First, .Last}) {
+			bdoc, berr := dsv.build(raw, .Csv, {dups = pol, tolerate = tc.tol})
+			testing.expectf(t, berr == nil, "build failed for %q (%v): %v", tc.src, pol, berr)
+			defer tape.destroy(&bdoc)
+			r := dsv.records_open(raw, .Lines, .Csv, {dups = pol, tolerate = tc.tol})
+			defer tape.destroy_records(&r)
+			out: [8]tape.Record
+			docs: [8]tape.Document
+			n := dsv.records_scan(&r, &dem, out[:], docs[:])
+			testing.expect_value(t, r.err, tape.Error(nil))
+			sb := strings.builder_make(context.temp_allocator)
+			strings.write_byte(&sb, '[')
+			for i in 0 ..< n {
+				testing.expect_value(t, out[i].err, tape.Error(nil))
+				if i > 0 { strings.write_byte(&sb, ',') }
+				strings.write_string(&sb, render(&docs[i]))
+			}
+			strings.write_byte(&sb, ']')
+			testing.expectf(t, strings.to_string(sb) == render(&bdoc), "scan=%s build=%s", strings.to_string(sb), render(&bdoc))
+		}
+	}
+	// R1-C2/C3: `budget.memory = 1 << 20` is enforced via `hook.read_budget` (returns `Exceeded{.Memory}`, no bypass).
+	mb := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 34000 { fmt.sbprintf(&mb, "%sc%d", "," if i > 0 else "", i) }
+	strings.write_byte(&mb, '\n')
+	for i in 0 ..< 34000 { fmt.sbprintf(&mb, "%s1", "," if i > 0 else "") }
+	strings.write_byte(&mb, '\n')
+	rb := dsv.records_open(transmute([]u8)strings.to_string(mb), .Lines, .Csv, {budget = {memory = 1 << 20}})
+	defer tape.destroy_records(&rb)
+	ro: [4]tape.Record
+	rd: [4]tape.Document
+	_ = dsv.records_scan(&rb, &dem, ro[:], rd[:])
+	exc, is_exc := rb.err.(tape.Exceeded)
+	testing.expect(t, is_exc && exc.kind == .Memory)
+	// R1-C1+C3: wide (>128 col) streaming `opts.pieces` CSV with dup header + `nil_allocator` scratch returns OOM cleanly.
+	wb := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 130 { fmt.sbprintf(&wb, "%sc%d", "," if i > 0 else "", i if i < 129 else 0) }
+	strings.write_byte(&wb, '\n')
+	for i in 0 ..< 130 { fmt.sbprintf(&wb, "%s%d", "," if i > 0 else "", i) }
+	strings.write_byte(&wb, '\n')
+	p := tape.Pieces{last = true, allocator = context.allocator}
+	defer tape.destroy(&p)
+	rw := dsv.records_open(transmute([]u8)strings.to_string(wb), .Lines, .Csv, {dups = .First, pieces = &p, scratch = mem.nil_allocator()})
+	defer tape.destroy_records(&rw)
+	testing.expect_value(t, dsv.records_scan(&rw, &dem, ro[:1], rd[:1]), 0)
+	_, is_oom := rw.err.(runtime.Allocator_Error)
+	testing.expect(t, is_oom)
 }

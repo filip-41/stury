@@ -3,6 +3,7 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
+import "core:strings"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/schema/schema"
@@ -54,16 +55,27 @@ compile_and_check_filter :: proc(
 		defer if !fast_exit { stury.sql_destroy(sql_prog) }
 		res, cerr = stury.check_sql_filter(sql_prog, sc, fopts, alloc)
 	} else {
-		jq_prog, cok, ccode := compile_jq_cmd(fo, stderr_w, alloc, stdin_override)
+		err_sb: strings.Builder
+		if ci_rep != nil { err_sb = strings.builder_make(0, 128, alloc) }
+		defer if ci_rep != nil { strings.builder_destroy(&err_sb) }
+		ew := strings.to_writer(&err_sb) if ci_rep != nil else stderr_w
+		jq_prog, cok, ccode := compile_jq_cmd(fo, ew, alloc, stdin_override)
 		if !cok {
+			msg := ""
+			if ci_rep != nil && strings.builder_len(err_sb) > 0 {
+				raw := strings.to_string(err_sb)
+				if stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, raw) }
+				msg = strings.trim_space(raw)
+			}
 			if ci_rep != nil && ccode == EXIT_COMPILE {
+				if msg == "" { msg = "jq compile error" }
 				_ = ci_report_push(ci_rep, {
 					code       = "filter.compile",
 					rule_name  = "Filter compile error",
 					level      = .Error,
 					file       = src_or_path,
-					detail_key = "jq compile error",
-					message    = "jq compile error",
+					detail_key = msg,
+					message    = msg,
 					exit_code  = EXIT_COMPILE,
 				})
 			}
@@ -78,6 +90,19 @@ compile_and_check_filter :: proc(
 		return {}, EXIT_RUNTIME, false
 	}
 	return res, EXIT_OK, true
+}
+
+@(private = "file")
+emit_filter_truncated_note :: proc(file_path: string, max_errors: int, stderr_w: io.Writer) {
+	if stderr_w.procedure == nil { return }
+	pfx := "stury: "
+	if max_errors > 0 {
+		if file_path != "" { fmt.wprintf(stderr_w, "%s%s: more filter errors past --max-errors %d\n", pfx, file_path, max_errors) }
+		else               { fmt.wprintf(stderr_w, "%smore filter errors past --max-errors %d\n", pfx, max_errors) }
+	} else {
+		if file_path != "" { fmt.wprintf(stderr_w, "%s%s: filter check truncated before exploring all branches\n", pfx, file_path) }
+		else               { fmt.wprintf(stderr_w, "%sfilter check truncated before exploring all branches\n", pfx) }
+	}
 }
 
 @(private = "file")
@@ -97,12 +122,8 @@ emit_filter_errors_text :: proc(res: ^stury.Filter_Check_Result, file_path: stri
 		}
 		delete(msg, alloc)
 	}
-	if res.truncated && max_errors > 0 && len(res.errors) >= max_errors && stderr_w.procedure != nil {
-		if file_path != "" {
-			fmt.wprintf(stderr_w, "stury: %s: more filter errors past --max-errors %d\n", file_path, max_errors)
-		} else {
-			fmt.wprintf(stderr_w, "stury: more filter errors past --max-errors %d\n", max_errors)
-		}
+	if res.truncated {
+		emit_filter_truncated_note(file_path, max_errors, stderr_w)
 	}
 	return EXIT_FALSY
 }
@@ -138,28 +159,44 @@ run_check_filter :: proc(
 	defer if bl_mode && !fast_exit { baseline_destroy(&bl) }
 	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
 
+	use_ci := is_ci_report(o.report) || bl_mode
+	vb: Verb_Budget
+	ci_rep: CI_Report
+	if use_ci {
+		balloc := verb_budget_init(&vb, alloc, o.budget.memory)
+		ci_report_init(&ci_rep, balloc, "stury check --filter", report_base_dir)
+	}
+	defer if use_ci {
+		if !fast_exit { ci_report_destroy(&ci_rep) }
+		verb_budget_destroy(&vb, fast_exit)
+	}
+	ci_ptr := &ci_rep if use_ci else nil
+	file_path := ft if (o.from_file && ft != "-") else ""
+
 	fopts := make_filter_check_opts(o, o.cli_set, bl_mode)
 	fo := o^
 	fo.filter = o.check_filter
-	res, ccode, cok := compile_and_check_filter(&fo, ft, ft, ddl_table, sc, fopts, stderr_w, alloc, stdin_override = stdin_override, fast_exit = fast_exit)
-	if !cok { return ccode }
+	res, ccode, cok := compile_and_check_filter(&fo, ft, ft, ddl_table, sc, fopts, stderr_w, alloc, stdin_override = stdin_override, ci_rep = ci_ptr, fast_exit = fast_exit)
+	if !cok {
+		if use_ci && ccode == EXIT_COMPILE && len(ci_rep.findings) > 0 {
+			_ = ci_report_add_target(&ci_rep, file_path, "<filter>")
+			osink: Out_Stream
+			out_stream_init_stdout(&osink, stdout_w, o, rctx)
+			if bl_mode {
+				return baseline_finish_check(o, &ci_rep, &bl, bl_existed, true, false, EXIT_COMPILE, &osink, stderr_w, alloc)
+			}
+			if ecode := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); ecode != EXIT_OK { return ecode }
+			if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
+		}
+		return ccode
+	}
 	defer if !fast_exit { stury.filter_check_result_destroy(&res) }
 
-	if is_ci_report(o.report) || bl_mode {
-		vb: Verb_Budget
-		balloc := verb_budget_init(&vb, alloc, o.budget.memory)
-		defer verb_budget_destroy(&vb, fast_exit)
-
-		ci_rep: CI_Report
-		ci_report_init(&ci_rep, balloc, "stury check --filter", report_base_dir)
-		defer if !fast_exit { ci_report_destroy(&ci_rep) }
-		file_path := ft if (o.from_file && ft != "-") else ""
+	if use_ci {
 		_ = ci_report_add_target(&ci_rep, file_path, "<filter>")
-		if !res.valid {
-			if res.truncated { ci_rep.truncated = true }
-			if !ci_record_filter_errors(&ci_rep, file_path, res.errors, alloc) {
-				ci_rep.oom = true
-			}
+		if res.truncated { ci_rep.truncated = true }
+		if !res.valid && !ci_record_filter_errors(&ci_rep, file_path, res.errors, alloc) {
+			ci_rep.oom = true
 		}
 		osink: Out_Stream
 		out_stream_init_stdout(&osink, stdout_w, o, rctx)
@@ -172,6 +209,7 @@ run_check_filter :: proc(
 	}
 
 	if res.valid {
+		if res.truncated { emit_filter_truncated_note("", o.max_errors, stderr_w) }
 		return EXIT_OK
 	}
 
@@ -258,7 +296,10 @@ check_config_filter_file :: proc(
 		return EXIT_OK if res.valid else EXIT_FALSY, false
 	}
 
-	if res.valid { return EXIT_OK, false }
+	if res.valid {
+		if res.truncated { emit_filter_truncated_note(hit.path, o.max_errors, stderr_w) }
+		return EXIT_OK, false
+	}
 
 	return emit_filter_errors_text(&res, hit.path, o.max_errors, stderr_w, alloc), false
 }

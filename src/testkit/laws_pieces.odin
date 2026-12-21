@@ -55,7 +55,7 @@ feed :: proc(r: Piece_Run, p: ^tape.Pieces, read: proc(window: []u8, r: Piece_Ru
 			window := make([]u8, cap, buf_allocator)
 			copy(window[:need], r.src[p.keep:end])
 			if cap > need {
-				slice.fill(window[need:min(cap, need + 64)], 0xFF)
+				slice.fill(window[need:], 0xFF)
 			}
 			if buf != nil {
 				if grow {
@@ -70,9 +70,6 @@ feed :: proc(r: Piece_Run, p: ^tape.Pieces, read: proc(window: []u8, r: Piece_Ru
 			if u64(end) > buf_valid {
 				copy(buf[int(buf_valid - buf_from):need], r.src[buf_valid:end])
 				buf_valid = u64(end)
-			}
-			if len(buf) > need {
-				slice.fill(buf[need:min(len(buf), need + 64)], 0xFF)
 			}
 		}
 		if !read(buf[:need], r, opts) || !p.more || p.last {
@@ -121,14 +118,14 @@ pieces_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []
 
 // Returns the distinct cut schedules in `cuts_list`, preserving first-seen order.
 @(private)
-dedup_cuts :: proc(cuts_list: [][]int, allocator := context.temp_allocator) -> [][]int {
+dedup_cuts :: proc(cuts_list: [][]int) -> [][]int {
 	if len(cuts_list) <= 1 {
 		return cuts_list
 	}
-	out := make([dynamic][]int, 0, len(cuts_list), allocator)
+	out := make([dynamic][]int, 0, len(cuts_list), context.temp_allocator)
 	seen_empty := false
 	seen_single := make(map[int]struct{}, 0, context.temp_allocator)
-	seen_multi := make(map[u64][dynamic][]int, 0, context.temp_allocator)
+	seen_multi := make(map[u64][dynamic]int, 0, context.temp_allocator)
 	for cuts in cuts_list {
 		switch len(cuts) {
 		case 0:
@@ -149,8 +146,8 @@ dedup_cuts :: proc(cuts_list: [][]int, allocator := context.temp_allocator) -> [
 			h = (h ~ u64(len(cuts))) * 1099511628211
 			dup := false
 			if bucket, ok := seen_multi[h]; ok {
-				for prev in bucket {
-					if slice.equal(prev, cuts) {
+				for idx in bucket {
+					if slice.equal(out[idx], cuts) {
 						dup = true
 						break
 					}
@@ -161,9 +158,9 @@ dedup_cuts :: proc(cuts_list: [][]int, allocator := context.temp_allocator) -> [
 			}
 			bucket := seen_multi[h]
 			if bucket.allocator.procedure == nil {
-				bucket = make([dynamic][]int, 0, 2, context.temp_allocator)
+				bucket = make([dynamic]int, 0, 2, context.temp_allocator)
 			}
-			append(&bucket, cuts)
+			append(&bucket, len(out))
 			seen_multi[h] = bucket
 		}
 		append(&out, cuts)

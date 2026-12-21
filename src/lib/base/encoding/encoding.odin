@@ -330,22 +330,11 @@ put_rune :: #force_inline proc(dst: ^[dynamic]u8, out_p: ^[^]u8, cap_n, w: ^int,
 
 @(private = "file", require_results)
 first_invalid_utf8 :: proc "contextless" (body: []u8) -> (offset: int, kind: Error_Kind) {
-	bp := raw_data(body)
-	bend := bp[len(body):]
-	kind = .Invalid_Sequence
-	for offset < len(body) {
-		offset += kernel.ascii_prefix(body[offset:])
-		if offset >= len(body) {
-			break
-		}
-		q, step := kernel.utf8_step(bp[offset:], bend)
-		if step != .Ok {
-			kind = .Truncated_Sequence if step == .Truncated else .Invalid_Sequence
-			break
-		}
-		offset = intrinsics.ptr_sub(q, bp)
+	at, step := kernel.utf8_first_bad(raw_data(body), 0, len(body), len(body))
+	if at < 0 {
+		return len(body), .Invalid_Sequence
 	}
-	return
+	return at, .Truncated_Sequence if step == .Truncated else .Invalid_Sequence
 }
 
 @(private = "file", require_results)

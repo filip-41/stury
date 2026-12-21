@@ -139,6 +139,10 @@ ext_mock_resolve :: proc "c" (
 		out_build_opts.flags = capi.STURY_BUILD_INFER_TYPES
 		return true
 	}
+	if nm == "empty.csv" {
+		out_bytes^, out_len^, out_fmt^ = nil, 0, capi.STURY_FORMAT_CSV
+		return true
+	}
 	return false
 }
 
@@ -154,7 +158,7 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 	}
 
 	// 1. Cross-file SQL join with src == NULL
-	sprog := test_sql_compile(t, a, `SELECT u.name, o.total FROM 'users.csv' AS u JOIN 'orders.csv' AS o ON u.id = o.uid ORDER BY o.total`)
+	sprog := test_query_compile(t, a, `SELECT u.name, o.total FROM 'users.csv' AS u JOIN 'orders.csv' AS o ON u.id = o.uid ORDER BY o.total`, capi.STURY_QUERY_SQL)
 	defer capi.stury_query_free(sprog)
 
 	col := C_Emit_Collector{ctx = context}
@@ -172,7 +176,7 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(sql_out, `"total":99`))
 
 	// 2. Cross-file jq with embedded ~sql
-	jprog := test_jq_compile(t, a, `~sql("SELECT u.name FROM 'users.csv' AS u WHERE u.id = 2")`)
+	jprog := test_query_compile(t, a, `~sql("SELECT u.name FROM 'users.csv' AS u WHERE u.id = 2")`, capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(jprog)
 
 	clear_c_collector(&col)
@@ -188,7 +192,7 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 	ov := test_overlay_new(t, a, ydoc)
 	defer capi.stury_overlay_free(ov)
 
-	uprog := test_jq_compile(t, a, `.port = 8080`)
+	uprog := test_query_compile(t, a, `.port = 8080`, capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(uprog)
 
 	// Passing a non-jq compiled query to stury_overlay_apply_jq returns Invalid_Arg.
@@ -277,7 +281,7 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 	ov := test_overlay_new(t, a, doc)
 	defer capi.stury_overlay_free(ov)
 
-	uprog := test_jq_compile(t, a, `.[0].qty = 9`)
+	uprog := test_query_compile(t, a, `.[0].qty = 9`, capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(uprog)
 
 	testing.expect_value(t, capi.stury_overlay_apply_jq(a, ov, uprog, nil).code, capi.Err_Code.Ok)
@@ -311,7 +315,7 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 		users_csv  = "id,name\n1,alice\n2,bob\n",
 		orders_csv = "oid,uid,total\n10,1,42\n11,2,99\n",
 	}
-	sprog := test_sql_compile(t, a, `SELECT u.name FROM 'users.csv' AS u`)
+	sprog := test_query_compile(t, a, `SELECT u.name FROM 'users.csv' AS u`, capi.STURY_QUERY_SQL)
 	defer capi.stury_query_free(sprog)
 
 	eopts_tight := capi.Eval_Opts{
@@ -320,6 +324,11 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 		resolve_ctx = &ws,
 	}
 	testing.expect_value(t, capi.stury_query_eval(a, sprog, nil, 0, capi.FORMAT_UNKNOWN, &eopts_tight, nil, nil).code, capi.Err_Code.Budget)
+	// G198-F02: resolver returning {NULL, 0} succeeds.
+	eprog := test_query_compile(t, a, `SELECT COUNT(*) AS n FROM 'empty.csv'`, capi.STURY_QUERY_SQL)
+	defer capi.stury_query_free(eprog)
+	eopts_empty := capi.Eval_Opts{resolve = ext_mock_resolve, resolve_ctx = &ws}
+	testing.expect_value(t, capi.stury_query_eval(a, eprog, nil, 0, capi.FORMAT_UNKNOWN, &eopts_empty, nil, nil).code, capi.Err_Code.Ok)
 }
 
 @(test)
@@ -333,13 +342,13 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 	}
 	eval_jq_where :: proc(t: ^testing.T, a: ^capi.Arena, opts: ^capi.Eval_Opts, q: string, src: []u8, fmt_id: u32, col: ^C_Emit_Collector) {
 		clear_c_collector(col)
-		prog := test_jq_compile(t, a, q)
+		prog := test_query_compile(t, a, q, capi.STURY_QUERY_JQ)
 		defer capi.stury_query_free(prog)
 		testing.expect_value(t, capi.stury_query_eval(a, prog, raw_data(src), c.size_t(len(src)), fmt_id, opts, c_jq_cb, col).code, capi.Err_Code.Ok)
 	}
 	eval_sql_where :: proc(t: ^testing.T, a: ^capi.Arena, opts: ^capi.Eval_Opts, q: string, src: string, col: ^C_Emit_Collector) {
 		clear_c_collector(col)
-		sprog := test_sql_compile(t, a, q)
+		sprog := test_query_compile(t, a, q, capi.STURY_QUERY_SQL)
 		defer capi.stury_query_free(sprog)
 		rp, rn := c_slice(src)
 		testing.expect_value(t, capi.stury_query_eval(a, sprog, rp, rn, capi.STURY_FORMAT_JSON, opts, c_jq_cb, col).code, capi.Err_Code.Ok)
@@ -418,7 +427,7 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 		big_json := strings.to_string(big_sb)
 		bp, bn := c_slice(big_json)
 
-		prog := test_jq_compile(t, a, ".s")
+		prog := test_query_compile(t, a, ".s", capi.STURY_QUERY_JQ)
 		defer capi.stury_query_free(prog)
 
 		// Both a budget smaller than the serialized value (512 B) and one that fits `w.buf` (1026 B)
@@ -436,7 +445,7 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 
 	// 8. Unknown eval flags bit still returns `.Invalid_Arg`.
 	{
-		prog := test_jq_compile(t, a, ".")
+		prog := test_query_compile(t, a, ".", capi.STURY_QUERY_JQ)
 		defer capi.stury_query_free(prog)
 		jp, jn := c_slice(json_src)
 		bad_opts := capi.Eval_Opts{flags = u32(1) << 4}

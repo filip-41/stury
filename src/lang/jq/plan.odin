@@ -124,17 +124,8 @@ analyze :: proc(prog: ^Program, opts := Analyze_Options{}, allocator := context.
 		return {}
 	}
 	a: Analyzer
-	mem.dynamic_arena_init(&a.arena, allocator, allocator, block_size = 4096)
 	defer mem.dynamic_arena_destroy(&a.arena)
-	a.prog, a.scratch = prog, mem.dynamic_arena_allocator(&a.arena)
-	a.active_fns = make([dynamic]^Func, 0, 16, a.scratch)
-	a.memo = make([dynamic]Memo_Entry, 0, 32, a.scratch)
-
-	init_ext_vars(&a, opts.ext_vars)
-	a.serial = collect_serial(prog, a.scratch)
-	if len(a.ext_names) > 0 {
-		collect_ext_reachable(&a)
-	}
+	analyzer_init(&a, prog, opts.ext_vars, allocator)
 
 	plan := Plan{contract = {allocator = allocator}, serial = a.serial}
 	if opts.stream {
@@ -198,22 +189,44 @@ plan_extra_sources :: proc "contextless" (plan: ^Plan, buf: ^[len(Source_Kind)]q
 	return buf[:i]
 }
 
+@(private)
+analyzer_init :: proc(a: ^Analyzer, prog: ^Program, ext_vars: []string, allocator: runtime.Allocator) {
+	mem.dynamic_arena_init(&a.arena, allocator, allocator, block_size = 4096)
+	a.prog, a.scratch = prog, mem.dynamic_arena_allocator(&a.arena)
+	a.active_fns = make([dynamic]^Func, 0, 16, a.scratch)
+	a.memo = make([dynamic]Memo_Entry, 0, 32, a.scratch)
+	init_ext_vars(a, ext_vars)
+	a.serial = collect_serial(prog, a.scratch)
+	if len(a.ext_names) > 0 {
+		collect_ext_reachable(a)
+	}
+}
+
+@(private)
+fill_serial_why :: proc(serial: Serial_Flags, allocator: runtime.Allocator) -> (why: []string, ok: bool) {
+	if card(serial) == 0 {
+		return nil, true
+	}
+	w, werr := make([]string, card(serial), allocator)
+	if werr != nil {
+		return nil, false
+	}
+	i := 0
+	for flag in serial {
+		w[i] = SERIAL_NAMES[flag]
+		i += 1
+	}
+	return w, true
+}
+
 // Fills `contract.serial_why` from `serial`. On an allocation failure the plan is destroyed and `false` returned,
 // as a plan without its serial reasons would let a serial program run in parallel.
 @(private = "file")
 seal_listing :: proc(plan: ^Plan) -> bool {
-	if card(plan.serial) == 0 {
-		return true
-	}
-	why, werr := make([]string, card(plan.serial), plan.allocator)
-	if werr != nil {
+	why, ok := fill_serial_why(plan.serial, plan.allocator)
+	if !ok {
 		destroy_plan(plan)
 		return false
-	}
-	i := 0
-	for flag in plan.serial {
-		why[i] = SERIAL_NAMES[flag]
-		i += 1
 	}
 	plan.serial_why = why
 	return true

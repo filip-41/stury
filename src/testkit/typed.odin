@@ -170,7 +170,7 @@ value_of :: proc(doc: ^tape.Document, at: tape.Node_Index, dups: tape.Duplicates
 		return nil, .No_Arm
 	case .Number:
 		n, _ := tape.node_number(doc, at)
-		text := strings.clone(scalar_text(doc, at), allocator)
+		text := scalar_text(doc, at)
 		switch n.kind {
 		case .Int:
 			// `-0` is the integer 0, and a float keeps its sign.

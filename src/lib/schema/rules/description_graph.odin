@@ -5,11 +5,8 @@ import "base:runtime"
 import "core:slice"
 
 @(require_results)
-ref_only :: proc "contextless" (n: ^Node, is_dynamic := false) -> bool {
-	has_ref := (n.dynamic_ref != nil && n.ref == nil) if is_dynamic else (n.ref != nil && n.dynamic_ref == nil)
-	return has_ref &&
-		n.kinds == EVERY_KIND &&
-		n.rules == {} &&
+node_bare :: proc "contextless" (n: ^Node) -> bool {
+	return n.rules == {} &&
 		n.array < 0 &&
 		n.object < 0 &&
 		n.attributes == 0 &&
@@ -28,6 +25,12 @@ ref_only :: proc "contextless" (n: ^Node, is_dynamic := false) -> bool {
 		!n.xsd_calendar &&
 		n.xsd_type_flags == {} &&
 		n.xsd_builtin == 0
+}
+
+@(require_results)
+ref_only :: proc "contextless" (n: ^Node, is_dynamic := false) -> bool {
+	has_ref := (n.dynamic_ref != nil && n.ref == nil) if is_dynamic else (n.ref != nil && n.dynamic_ref == nil)
+	return has_ref && n.kinds == EVERY_KIND && node_bare(n)
 }
 
 @(require_results)

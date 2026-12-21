@@ -98,6 +98,7 @@ xlsx_parse_worksheet :: proc(
 		node_cell_cap = min(node_cell_cap, u64(budget.nodes))
 	}
 	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
+	array_slaves := u64(0)
 
 	has_row_bounds := ps.row_lo_bound > 0 || ps.row_hi_bound > 0
 	has_col_bounds := ps.col_offset > 0 || ps.col_limit > 0
@@ -115,13 +116,7 @@ xlsx_parse_worksheet :: proc(
 	v_depth := 0
 	in_f := false
 	f_depth := 0
-	in_is := false
-	is_depth := 0
-	in_is_r := false
-	is_r_depth := 0
-	in_is_t := false
-	is_t_depth := 0
-	is_phonetic := 0
+	is_st: Xlsx_Inline_Str
 
 	saw_v := false
 	saw_is := false
@@ -199,31 +194,8 @@ xlsx_parse_worksheet :: proc(
 					// `<cols><col min=".." max=".." hidden="1"/>`: record hidden 0-based column indices.
 					// Invalid min/max tolerates by skipping this `<col>` (as inspect does) instead
 					// of failing the whole read: files in the wild carry such entries unread.
-					cmin, cmax := u64(0), u64(0)
-					chidden := false
-					col_ok := true
-					for a in xml_attrs(&xr) {
-						if a.name == "min" || a.name == "max" {
-							av := xml_attr_value(a, &scratch) or_return
-							parsed, pok := parse_uint_range(av, 1, u64(MAX_SHEET_COLS))
-							if !pok {
-								col_ok = false
-								continue
-							}
-							if a.name == "min" {
-								cmin = parsed
-							} else {
-								cmax = parsed
-							}
-						} else if a.name == "hidden" {
-							hv := xml_attr_value(a, &scratch) or_return
-							chidden = xml_bool_true(hv)
-						}
-					}
-					if !col_ok {
-						chidden = false
-					}
-					if chidden && cmin >= 1 && cmax >= cmin {
+					cmin, cmax, chidden, col_ok := xlsx_parse_col_range_attrs(xml_attrs(&xr), &scratch) or_return
+					if col_ok && chidden {
 						lo_c := cmin - 1
 						hi_c := cmax - 1
 						if has_col_bounds {
@@ -323,21 +295,7 @@ xlsx_parse_worksheet :: proc(
 			if !in_row {
 				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if loc == "row" && cur_depth == sheet_data_depth + 1 {
-					row_num := next_row_num
-					row_has_r := false
-					row_hidden := false
-					for a in xml_attrs(&xr) {
-						if a.name == "r" {
-							rs := xml_attr_value(a, &scratch) or_return
-							if rv, rok := parse_uint_range(rs, 1, max(u64)); rok {
-								row_num = rv
-								row_has_r = true
-							}
-						} else if a.name == "hidden" {
-							hv := xml_attr_value(a, &scratch) or_return
-							row_hidden = xml_bool_true(hv)
-						}
-					}
+					row_num, row_has_r, row_hidden := xlsx_parse_row_attrs(xml_attrs(&xr), next_row_num, &scratch) or_return
 					if have_last_row && row_num <= last_row_num {
 						return false, fault_at(0, .Bad_Workbook)
 					}
@@ -368,50 +326,21 @@ xlsx_parse_worksheet :: proc(
 			if !in_cell {
 				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if loc == "c" && cur_depth == row_depth + 1 {
-					col := next_col
-					ctype := Xlsx_Cell_Type.Number
-					cstyle := -1
-					has_r := false
-					for a in xml_attrs(&xr) {
-						if a.name == "r" {
-							rs := xml_attr_value(a, &scratch) or_return
-							parsed_col, parsed_row, rok := parse_cell_ref(rs)
-							if !rok {
-								return false, fault_at(0, .Bad_Cell)
-							}
-							col = parsed_col
-							if !cur_has_r {
-								if have_last_row && parsed_row <= last_row_num {
-									return false, fault_at(0, .Bad_Workbook)
-								}
-								if parsed_row > cur_row_num {
-									cur_row_num = parsed_row
-									next_row_num = parsed_row + 1 if parsed_row < max(u64) else max(u64)
-								}
-								cur_has_r = true
-							}
-							has_r = true
-						} else if a.name == "t" {
-							ts := xml_attr_value(a, &scratch) or_return
-							parsed_t, tok_ok := xlsx_parse_cell_type(ts)
-							if !tok_ok {
-								return false, fault_at(0, .Bad_Cell)
-							}
-							ctype = parsed_t
-						} else if a.name == "s" {
-							ss_val := xml_attr_value(a, &scratch) or_return
-							if sv, sok := parse_uint_range(ss_val, 0, u64(max(int))); sok {
-								cstyle = int(sv)
-							}
+					ca := xlsx_parse_cell_attrs(xml_attrs(&xr), next_col, &scratch) or_return
+					if ca.has_r && !cur_has_r {
+						if have_last_row && ca.row <= last_row_num {
+							return false, fault_at(0, .Bad_Workbook)
 						}
+						if ca.row > cur_row_num {
+							cur_row_num = ca.row
+							next_row_num = ca.row + 1 if ca.row < max(u64) else max(u64)
+						}
+						cur_has_r = true
 					}
-					if !has_r && col >= MAX_SHEET_COLS {
-						return false, tape.Exceeded{at = 0, kind = .Memory}
-					}
-					next_col = col + 1
-					cell_col = col
-					cell_type = ctype
-					cell_style = cstyle
+					next_col = ca.col + 1
+					cell_col = ca.col
+					cell_type = ca.cell_type
+					cell_style = ca.cell_style
 					clear(&v_buf)
 					clear(&is_buf)
 					clear(&f_buf)
@@ -429,10 +358,7 @@ xlsx_parse_worksheet :: proc(
 					clear(&f_ref_buf)
 					in_v = false
 					in_f = false
-					in_is = false
-					in_is_r = false
-					in_is_t = false
-					is_phonetic = 0
+					is_st = {}
 					if !tok.self_closing {
 						in_cell = true
 						cell_depth = xr.depth
@@ -486,25 +412,11 @@ xlsx_parse_worksheet :: proc(
 				} else if loc == "is" {
 					saw_is = true
 					if !tok.self_closing {
-						in_is = true
-						is_depth = xr.depth
+						is_st = {in_is = true, is_depth = xr.depth}
 					}
 				}
-			} else if in_is {
-				if loc == "rPh" && !tok.self_closing {
-					is_phonetic += 1
-				} else if is_phonetic == 0 {
-					if !in_is_r && loc == "r" && !tok.self_closing && xr.depth == is_depth + 1 {
-						in_is_r = true
-						is_r_depth = xr.depth
-					} else if !in_is_t && loc == "t" && !tok.self_closing {
-						valid_parent := (in_is_r && xr.depth == is_r_depth + 1) || (!in_is_r && xr.depth == is_depth + 1)
-						if valid_parent {
-							in_is_t = true
-							is_t_depth = xr.depth
-						}
-					}
-				}
+			} else if is_st.in_is {
+				xlsx_inline_str_start(&is_st, loc, tok.self_closing, xr.depth)
 			}
 
 		case .End_Elem:
@@ -515,31 +427,14 @@ xlsx_parse_worksheet :: proc(
 				if in_f && xr.depth < f_depth {
 					in_f = false
 				}
-				if in_is {
-					if in_is_t && xr.depth < is_t_depth {
-						in_is_t = false
-					}
-					if in_is_r && xr.depth < is_r_depth {
-						in_is_r = false
-					}
-					if is_phonetic > 0 && xml_tok_local(tok) == "rPh" {
-						is_phonetic -= 1
-					}
-					if xr.depth < is_depth {
-						in_is = false
-						in_is_r = false
-						in_is_t = false
-						is_phonetic = 0
-					}
+				if is_st.in_is {
+					xlsx_inline_str_end(&is_st, tok, xr.depth)
 				}
 				if xr.depth < cell_depth {
 					in_cell = false
 					in_v = false
 					in_f = false
-					in_is = false
-					in_is_r = false
-					in_is_t = false
-					is_phonetic = 0
+					is_st = {}
 
 					row_in_range := !has_row_bounds || (cur_row_num >= u64(ps.row_lo_bound) && (ps.row_hi_bound == 0 || cur_row_num <= u64(ps.row_hi_bound)))
 					col_in_range := !has_col_bounds || (cell_col >= col_lo_i && cell_col <= col_hi_i)
@@ -602,9 +497,11 @@ xlsx_parse_worksheet :: proc(
 								c_hi := min(achi, col_hi_i if has_col_bounds else MAX_SHEET_COLS - 1)
 								if r_lo <= r_hi && c_lo <= c_hi {
 									area := u64(r_hi - r_lo + 1) * u64(c_hi - c_lo + 1)
-									if area > node_cell_cap || area > mem_limit / size_of(Parsed_Formula) {
+									max_array_slaves := mem_limit / size_of(Parsed_Formula)
+									if area > node_cell_cap || array_slaves > node_cell_cap - area || area > max_array_slaves || array_slaves > max_array_slaves - area {
 										return false, tape.Exceeded{at = 0, kind = .Memory}
 									}
+									array_slaves += area
 									wb.has_formulas = true
 									aflo, afn := u32(0), u32(0)
 									if len(f_text) > 0 {
@@ -725,7 +622,7 @@ xlsx_parse_worksheet :: proc(
 					text_accum_push(&v_raw, &v_has_raw, &v_buf, tok, mem_limit) or_return
 				} else if in_f {
 					text_accum_push(&f_raw, &f_has_raw, &f_buf, tok, mem_limit) or_return
-				} else if in_is && in_is_t && is_phonetic == 0 {
+				} else if is_st.in_is && is_st.in_t && is_st.is_phonetic == 0 {
 					text_accum_push(&is_raw, &is_has_raw, &is_buf, tok, mem_limit) or_return
 				}
 			}

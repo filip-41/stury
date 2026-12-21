@@ -16,27 +16,50 @@ embed_provider :: proc "contextless" () -> query.Embed_Provider {
 }
 
 @(private = "file")
-collect_referenced_vars :: proc(prog: ^Program, alloc: runtime.Allocator) -> (out: []string, err: runtime.Allocator_Error) {
+set_static_err :: proc "contextless" (req: query.Embed_Run_Request, msg: string) {
+	if req.err_msg != nil {
+		req.err_msg^ = msg
+		if req.err_msg_owned != nil {
+			req.err_msg_owned^ = false
+		}
+	}
+}
+
+@(private = "file")
+collect_referenced_vars :: proc(prog: ^Program, alloc: runtime.Allocator) -> (out: []string, err: query.Compile_Error) {
 	names: [dynamic]string
 	names.allocator = alloc
 	defer delete(names)
 
+	seen := make(map[string]struct{}, alloc)
+	defer delete(seen)
+
 	for e in prog.exprs {
-		if e.kind != .Var_Ref || len(e.lit.prefix) > 0 || len(e.lit.str) == 0 {
+		if e.kind != .Var_Ref {
 			continue
 		}
-		dup := false
-		for seen in names {
-			if seen == e.lit.str {
-				dup = true
-				break
-			}
+		if len(e.lit.prefix) > 0 {
+			return nil, {kind = .Semantic, message = "namespaced XPath variables are not supported in embedded queries"}
 		}
-		if !dup {
-			append(&names, e.lit.str) or_return
+		if len(e.lit.str) == 0 {
+			continue
+		}
+		if _, dup := seen[e.lit.str]; dup {
+			continue
+		}
+		if rerr := reserve(&seen, len(seen) + 1); rerr != nil {
+			return nil, {kind = .Memory, message = "out of memory"}
+		}
+		seen[e.lit.str] = {}
+		if _, aerr := append(&names, e.lit.str); aerr != nil {
+			return nil, {kind = .Memory, message = "out of memory"}
 		}
 	}
-	return query.clone_strings(names[:], alloc)
+	cloned, cerr := query.clone_strings(names[:], alloc)
+	if cerr != nil {
+		return nil, {kind = .Memory, message = "out of memory"}
+	}
+	return cloned, {}
 }
 
 @(private = "file")
@@ -46,9 +69,9 @@ xp_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_
 		return {}, cerr
 	}
 	ref_vars, rerr := collect_referenced_vars(prog, req.allocator)
-	if rerr != nil {
+	if rerr.kind != .None {
 		destroy_program(prog)
-		return {}, {kind = .Memory, message = "out of memory"}
+		return {}, rerr
 	}
 	return {
 		handle          = prog,
@@ -91,22 +114,15 @@ xp_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_d
 		d = (^query.Doc_Block)(req.input.p)
 		start_node = tape.Node_Index(req.input.n)
 	} else if req.input.kind == .Overlay {
-		mv, bd, bn, has_mat, oms := query.overlay_css_origin(h, req.input)
+		mv, bd, bn, oms := query.overlay_doc_origin(h, req.input)
 		if oms != .Ok {
 			if h.err.kind == .Memory || h.err.kind == .Budget {
 				return .Exceeded
 			}
-			if req.err_msg != nil {
-				req.err_msg^ = "failed to materialize document overlay for ~xpath()"
-				if req.err_msg_owned != nil {
-					req.err_msg_owned^ = false
-				}
-			}
+			set_static_err(req, "failed to materialize document overlay for ~xpath()")
 			return .Failed
 		}
-		if has_mat {
-			mat_val = mv
-		}
+		mat_val = mv
 		if bd != nil && bn != tape.NO_NODE {
 			d = bd
 			start_node = bn
@@ -114,12 +130,7 @@ xp_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_d
 	}
 
 	if d == nil {
-		if req.err_msg != nil {
-			req.err_msg^ = "input cannot be queried with ~xpath(), as it is not a document node"
-			if req.err_msg_owned != nil {
-				req.err_msg_owned^ = false
-			}
-		}
+		set_static_err(req, "input cannot be queried with ~xpath(), as it is not a document node")
 		return .Failed
 	}
 
@@ -157,11 +168,8 @@ xp_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_d
 			req.steps_remaining^ -= steps_used
 		}
 	}
-	if end == .Failed && len(emsg) > 0 && req.err_msg != nil {
-		req.err_msg^ = emsg
-		if req.err_msg_owned != nil {
-			req.err_msg_owned^ = false
-		}
+	if end == .Failed && len(emsg) > 0 {
+		set_static_err(req, emsg)
 	}
 	return end
 }

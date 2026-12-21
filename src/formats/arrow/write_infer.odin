@@ -14,7 +14,7 @@ ARROW_INFER_CFG :: ops_write.Columnar_Infer_Config{
 	max_depth              = MAX_WRITE_DEPTH,
 	list_depth_step        = 1,
 	depth_refusal          = .No_Spelling,
-	nested_struct_nullable = true,
+	nested_struct_nullable = false,
 	nested                 = .Allow,
 }
 
@@ -32,7 +32,6 @@ materialize_inferred_field :: proc(inf: ^ops_write.Columnar_Node, a: runtime.All
 	f: Field
 	defer if err != nil {
 		if f.name_owned { delete(f.name, a) }
-		if len(f.timezone) > 0 { delete(f.timezone, a) }
 		destroy_fields(f.children, a)
 	}
 	if len(inf.name) > 0 {
@@ -70,22 +69,22 @@ materialize_inferred_field :: proc(inf: ^ops_write.Columnar_Node, a: runtime.All
 			f.date_unit = .Day
 		case .Local_Time:
 			f.kind = .Time
-			f.time_unit = .Microsecond
+			f.time_unit = .Nanosecond if inf.has_nanos else .Microsecond
 			f.bit_width = 64
 		case .Local_Datetime:
 			f.kind = .Timestamp
-			f.time_unit = .Microsecond
+			f.time_unit = .Nanosecond if inf.has_nanos else .Microsecond
 		case .Datetime:
 			f.kind = .Timestamp
-			f.time_unit = .Microsecond
-			f.timezone = strings.clone("UTC", a) or_return
+			f.time_unit = .Nanosecond if inf.has_nanos else .Microsecond
+			f.timezone = "UTC"
 		}
 	}
 	if f.kind == .List && inf.elem != nil {
-		f.children = alloc_slice(Field, 1, a) or_return
+		f.children = tape.alloc_slice(Field, 1, a) or_return
 		f.children[0] = materialize_inferred_field(inf.elem, a) or_return
 	} else if f.kind == .Struct && len(inf.children) > 0 {
-		f.children = alloc_slice(Field, len(inf.children), a) or_return
+		f.children = tape.alloc_slice(Field, len(inf.children), a) or_return
 		for c, i in inf.children {
 			f.children[i] = materialize_inferred_field(c, a) or_return
 		}
@@ -118,61 +117,36 @@ infer_table_schema :: proc(
 	visit_seq := u64(0)
 
 	// Fast paths for `Tabular_Ext` documents (uniform fixed-stride column-major, or ragged row-wise).
-	if tab_tbl != nil && (uniform_nrows > 0 || len(rows) > 0) {
-		for htok in tab_keys {
-			hname, st := tape.decode_text_into(doc, htok, key_scratch)
-			if st == .Out_Of_Memory {
-				return {}, runtime.Allocator_Error.Out_Of_Memory
-			}
-			if st != .Ok {
-				return {}, ops_write.Refused{0, .No_Spelling}
-			}
-			nf, aerr := ops_write.columnar_node_alloc(hname, false, a)
-			if aerr != nil { return {}, aerr }
-			if _, perr := append(&root.children, nf); perr != nil {
-				ops_write.columnar_node_destroy(nf, a)
-				return {}, perr
-			}
-		}
-
-		if uniform_nrows > 0 {
-			stride := tape.Node_Index(tab_tbl.width + 1)
-			for nf, j in root.children {
-				infer_uniform_tabular_col(doc, tab_tbl.first_row + 1 + tape.Node_Index(j), stride, uniform_nrows, fast_text_num, nf, &visit_seq, &stack, key_scratch, a) or_return
-			}
+	use_obj_rows := tab_tbl == nil
+	if tab_tbl != nil && uniform_nrows > 0 {
+		fell_back := ops_write.columnar_decode_tab_cols(doc, tab_keys, &root, key_scratch, a) or_return
+		if fell_back {
+			use_obj_rows = true
 		} else {
-			ncols := len(tab_keys)
-			nodes := raw_data(doc.nodes)
-			cols_p := raw_data(root.children)
+			stride := tape.Node_Index(tab_tbl.width + 1)
 			r := tape.Reader{doc = doc}
-			max_cells := 0
-			for row_at in rows {
-				rn := nodes[row_at]
-				if rn.kind != .Object {
-					return {}, ops_write.Refused{row_at, .Not_A_Table}
+			for nf, j in root.children {
+				first_cell := tab_tbl.first_row + 1 + tape.Node_Index(j)
+				fk := ops_write.columnar_infer_uniform_tabular_col(doc, first_cell, stride, uniform_nrows, fast_text_num, nf, key_scratch, false) or_return
+				if fk >= 0 {
+					at := first_cell + tape.Node_Index(fk) * stride
+					for k := fk; k < uniform_nrows; k += 1 {
+						ops_write.columnar_merge_value(doc, r, at, nf, fast_text_num, ARROW_INFER_CFG, &visit_seq, &stack, key_scratch, a) or_return
+						at += stride
+					}
 				}
-				if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
-					return {}, ops_write.Refused{row_at, .Partial}
-				}
-				cells := min(max(int(rn.n) - 1, 0), ncols)
-				if cells > max_cells {
-					max_cells = cells
-				}
-				for j in 0 ..< cells {
-					ops_write.columnar_merge_value(doc, r, row_at + 1 + tape.Node_Index(j), cols_p[j], fast_text_num, ARROW_INFER_CFG, &visit_seq, &stack, key_scratch, a) or_return
-				}
-				for j in cells ..< ncols {
-					cols_p[j].nullable = true
-				}
-			}
-			if max_cells < ncols {
-				for j in max_cells ..< ncols {
-					ops_write.columnar_node_destroy(root.children[j], a)
-				}
-				resize(&root.children, max_cells)
 			}
 		}
-	} else {
+	} else if tab_tbl != nil {
+		_, fell_back := ops_write.columnar_infer_tabular_rows(
+			doc, rows, tab_keys, &root, fast_text_num,
+			ARROW_INFER_CFG, &visit_seq, &stack, key_scratch, a,
+		) or_return
+		if fell_back {
+			use_obj_rows = true
+		}
+	}
+	if use_obj_rows {
 		row_vals := make([dynamic]tape.Node_Index, a)
 		defer delete(row_vals)
 		rows_seen := u64(0)
@@ -182,14 +156,19 @@ infer_table_schema :: proc(
 		) or_return
 	}
 
-	if sort_keys && len(root.children) > 0 {
+	if len(root.children) > 0 && (sort_keys || uniform_nrows == 0) {
 		work := make([dynamic]^ops_write.Columnar_Node, 0, 16, a) or_return
 		defer delete(work)
-		ops_write.columnar_sort_tree(&root, &work) or_return
+		if uniform_nrows == 0 {
+			ops_write.columnar_finalize_nullability(&root, &work) or_return
+		}
+		if sort_keys {
+			ops_write.columnar_sort_tree(&root, &work) or_return
+		}
 	}
 
 	res := Schema{allocator = a}
-	fields, ferr := alloc_slice(Field, len(root.children), a)
+	fields, ferr := tape.alloc_slice(Field, len(root.children), a)
 	if ferr != nil { return {}, ferr }
 	res.fields = fields
 	ok_ret := false

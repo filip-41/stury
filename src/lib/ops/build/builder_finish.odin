@@ -394,7 +394,7 @@ builder_free_facts :: #force_no_inline proc(h: ^Builder) {
 @(private = "file", cold)
 builder_end_error :: #force_no_inline proc(h: ^Builder, regs: hook.Regs, err: tape.Error, refuse: bool, rules: ^tape.Rules, seed: u64 = 0) -> tape.Error {
 	e := err
-	if e == nil {
+	if e == nil || (h.full != 0 && e == runtime.Allocator_Error.Out_Of_Memory) {
 		e = builder_error(h)
 	}
 	if fault, is_fault := e.(tape.Fault); is_fault && refuse {

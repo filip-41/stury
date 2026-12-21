@@ -243,7 +243,7 @@ open_dsv_fast_header :: proc(
 	}
 
 	dopts, _ := ro.format.(tape.Dsv_Options)
-	delim := dopts.delimiter if dopts.delimiter != 0 else u8('\t' if dspec == .Tsv else ',')
+	delim := dsv.spec_delimiter(dspec, dopts.delimiter)
 	width := r.width
 
 	// Scan the already-validated header row from `src[:r.pos]` to obtain exact cell spans for any header width.
@@ -255,7 +255,7 @@ open_dsv_fast_header :: proc(
 
 	p := spell.bom_length(src)
 	hdr_cur := dsv.row_cursor_init()
-	_, got, astray := dsv.row_cursor_next(&hdr_cur, src, &p, int(r.pos), dspec, delim, cells)
+	_, got, astray := dsv.row_cursor_next(&hdr_cur, src, &p, int(r.pos), dspec, delim, cells, false)
 	if !got || astray {
 		return {}, {}, false, false
 	}

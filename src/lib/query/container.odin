@@ -53,14 +53,14 @@ entries_of :: #force_inline proc "contextless" (v: Value) -> []Entry {
 }
 
 @(private)
-array_note_value :: #force_inline proc "contextless" (b: ^Array_Block, x: Value) {
-	if x.held {
-		b.flags |= BLOCK_HAS_HELD
+container_note_value :: #force_inline proc "contextless" (flags: ^u8, held: bool, x: Value) {
+	if held {
+		flags^ |= BLOCK_HAS_HELD
 	}
 	if x.kind >= .Array {
-		b.flags |= BLOCK_HAS_CONTAINER
-		if b.flags & BLOCK_HAS_PARTIAL == 0 && value_has_partial(x) {
-			b.flags |= BLOCK_HAS_PARTIAL
+		flags^ |= BLOCK_HAS_CONTAINER
+		if flags^ & BLOCK_HAS_PARTIAL == 0 && value_has_partial(x) {
+			flags^ |= BLOCK_HAS_PARTIAL
 		}
 	}
 }
@@ -117,12 +117,21 @@ make_object :: proc(h: ^Heap, cap: int) -> (res: Value, status: Status) {
 own_array :: proc(h: ^Heap, a: ^Value, more: int) -> Status {
 	old := (^Array_Block)(a.p)
 	n := int(old.len)
-	if unique(a^) && n + more <= int(old.cap) {
+	if more < 0 || more > max(int) - n {
+		return fail_memory(h)
+	}
+	is_unique := unique(a^)
+	if is_unique && n + more <= int(old.cap) {
 		return .Ok
 	}
 	cap := n + more
-	if unique(a^) {
-		cap = max(cap, 2 * n)
+	if is_unique {
+		if n <= (max(int) - size_of(Array_Block)) / (2 * size_of(Value)) {
+			cap = max(cap, 2 * n)
+		}
+		if cap > (max(int) - size_of(Array_Block)) / size_of(Value) {
+			return fail_memory(h)
+		}
 		if old.class == DIRECT {
 			b := resize_direct(h, old, array_size(int(old.cap)), array_size(cap)) or_return
 			x := (^Array_Block)(b)
@@ -130,13 +139,15 @@ own_array :: proc(h: ^Heap, a: ^Value, more: int) -> Status {
 			a.p = x
 			return .Ok
 		}
+	} else if cap > (max(int) - size_of(Array_Block)) / size_of(Value) {
+		return fail_memory(h)
 	}
 	w := make_array(h, cap) or_return
 	x := (^Array_Block)(w.p)
 	items := array_items(old)
 	runtime.mem_copy_non_overlapping(rawptr(uintptr(x) + size_of(Array_Block)), raw_data(items), n * size_of(Value))
 	x.len, x.flags = u32(n), old.flags
-	if unique(a^) {
+	if is_unique {
 		free_block(h, block_of(a^), array_size(int(old.cap)))
 	} else {
 		for v in items {
@@ -162,13 +173,17 @@ append_owned :: proc(h: ^Heap, a: ^Value, x: Value) -> Status #no_bounds_check {
 	}
 	([^]Value)(uintptr(b) + size_of(Array_Block))[b.len] = val
 	b.len += 1
-	array_note_value(b, val)
+	container_note_value(&b.flags, val.held, val)
 	return .Ok
 }
 
-// Sets element `i` of the built array `a^` the caller owns to `x`, which moves in, filling with nulls past its end.
+// Sets element `i` (`i >= 0`) of the built array `a^` the caller owns to `x`, which moves in, filling with nulls past its end.
 @(require_results)
 array_put :: proc(h: ^Heap, a: ^Value, i: int, x: Value) -> Status #no_bounds_check {
+	if uint(i) >= uint(max(int)) {
+		release(h, x)
+		return fail_memory(h)
+	}
 	n := int((^Array_Block)(a.p).len)
 	if s := own_array(h, a, max(i + 1 - n, 0)); s != .Ok {
 		release(h, x)
@@ -184,7 +199,41 @@ array_put :: proc(h: ^Heap, a: ^Value, i: int, x: Value) -> Status #no_bounds_ch
 	}
 	items[i] = x
 	b.len = u32(max(n, i + 1))
-	array_note_value(b, x)
+	container_note_value(&b.flags, x.held, x)
+	return .Ok
+}
+
+// Inserts `x` (consumed) at `idx` (`0 <= idx <= len`) in built array `a^`.
+@(private, require_results)
+array_insert :: proc(h: ^Heap, a: ^Value, idx: int, x: Value) -> Status #no_bounds_check {
+	if s := own_array(h, a, 1); s != .Ok {
+		release(h, x)
+		return s
+	}
+	b := (^Array_Block)(a.p)
+	n := int(b.len)
+	items := ([^]Value)(uintptr(b) + size_of(Array_Block))
+	if idx < n {
+		copy(items[idx + 1 : n + 1], items[idx:n])
+	}
+	items[idx] = x
+	b.len = u32(n + 1)
+	container_note_value(&b.flags, x.held, x)
+	return .Ok
+}
+
+// Removes element `idx` (`0 <= idx < len`) from built array `a^`.
+@(private, require_results)
+array_remove :: proc(h: ^Heap, a: ^Value, idx: int) -> Status #no_bounds_check {
+	own_array(h, a, 0) or_return
+	b := (^Array_Block)(a.p)
+	n := int(b.len)
+	items := ([^]Value)(uintptr(b) + size_of(Array_Block))
+	release(h, items[idx])
+	if idx + 1 < n {
+		copy(items[idx : n - 1], items[idx + 1 : n])
+	}
+	b.len = u32(n - 1)
 	return .Ok
 }
 
@@ -298,6 +347,9 @@ index_keys :: proc(h: ^Heap, o: ^Object_Block) -> Status #no_bounds_check {
 	seed := h.seed
 	slots_bytes := u64(count) * size_of(u32)
 	bytes := slots_bytes + (u64(size_of(u64)) if seed != 0 else 0)
+	if bytes > u64(max(int)) || u64(count) <= u64(o.len) {
+		return fail_memory(h)
+	}
 	mem, err := runtime.mem_alloc(int(bytes), align_of(u64) if seed != 0 else align_of(u32), heap_allocator(h))
 	if err != nil {
 		return fail_memory(h)
@@ -326,29 +378,40 @@ slot_put_hash :: #force_inline proc "contextless" (o: ^Object_Block, kh: u32, i:
 
 // Makes the built object `o^` one the caller alone holds, with room for `more` entries past its length.
 @(private = "file", require_results)
-own_object :: proc(h: ^Heap, o: ^Value, more: int) -> Status #no_bounds_check {
+own_object :: proc(h: ^Heap, o: ^Value, more: int, index := true) -> Status #no_bounds_check {
 	old := (^Object_Block)(o.p)
 	n := int(old.len)
-	if unique(o^) && n + more <= int(old.cap) {
+	if more < 0 || more > max(int) - n {
+		return fail_memory(h)
+	}
+	is_unique := unique(o^)
+	if is_unique && n + more <= int(old.cap) {
 		return .Ok
 	}
 	cap := n + more
-	if unique(o^) {
-		cap = max(cap, 2 * n)
+	if is_unique {
+		if n <= (max(int) - size_of(Object_Block)) / (2 * size_of(Entry)) {
+			cap = max(cap, 2 * n)
+		}
+		if cap > (max(int) - size_of(Object_Block)) / size_of(Entry) {
+			return fail_memory(h)
+		}
 		if old.class == DIRECT {
 			b := resize_direct(h, old, object_size(int(old.cap)), object_size(cap)) or_return
 			x := (^Object_Block)(b)
 			x.cap = u32(cap)
 			o.p = x
-			return index_keys(h, x)
+			return index_keys(h, x) if index else .Ok
 		}
+	} else if cap > (max(int) - size_of(Object_Block)) / size_of(Entry) {
+		return fail_memory(h)
 	}
 	w := make_object(h, cap) or_return
 	x := (^Object_Block)(w.p)
 	entries := object_entries(old)
 	runtime.mem_copy_non_overlapping(rawptr(uintptr(x) + size_of(Object_Block)), raw_data(entries), n * size_of(Entry))
 	x.len, x.flags = u32(n), old.flags
-	if unique(o^) {
+	if is_unique {
 		free_object_slots(h, old)
 		free_block(h, block_of(o^), object_size(int(old.cap)))
 	} else {
@@ -358,9 +421,10 @@ own_object :: proc(h: ^Heap, o: ^Value, more: int) -> Status #no_bounds_check {
 		release(h, o^)
 	}
 	o^ = w
-	return index_keys(h, x)
+	return index_keys(h, x) if index else .Ok
 }
 
+// Returns `Status` so `object_put` can tail-call it on container inserts without growing its hot frame.
 @(private = "file", cold, require_results)
 object_note_container :: #force_no_inline proc "contextless" (b: ^Object_Block, x: Value) -> Status {
 	b.flags |= BLOCK_HAS_CONTAINER
@@ -370,17 +434,19 @@ object_note_container :: #force_no_inline proc "contextless" (b: ^Object_Block, 
 	return .Ok
 }
 
-@(private = "file")
-object_note_value :: #force_inline proc "contextless" (b: ^Object_Block, key, x: Value) {
-	if key.held || x.held {
-		b.flags |= BLOCK_HAS_HELD
+@(private = "file", require_results)
+object_append_unchecked :: #force_inline proc(h: ^Heap, b: ^Object_Block, key, x: Value, kh: u32 = 0, kh_seed: u64 = 0, has_kh := false) -> Status #no_bounds_check {
+	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
+	b.len += 1
+	container_note_value(&b.flags, key.held || x.held, x)
+	if b.slot_log2 != 0 {
+		cur_seed := object_slot_seed(b)
+		slot_kh := kh if (has_kh && cur_seed == kh_seed) else object_key_hash(entry_key_text(key), cur_seed)
+		slot_put_hash(b, slot_kh, b.len - 1)
+	} else if b.len > SMALL_ENTRIES {
+		return index_keys(h, b)
 	}
-	if x.kind >= .Array {
-		b.flags |= BLOCK_HAS_CONTAINER
-		if b.flags & BLOCK_HAS_PARTIAL == 0 && value_has_partial(x) {
-			b.flags |= BLOCK_HAS_PARTIAL
-		}
-	}
+	return .Ok
 }
 
 @(private = "file", require_results)
@@ -395,7 +461,7 @@ object_replace_at :: #force_no_inline proc(h: ^Heap, o: ^Value, k: int, key, x: 
 	release(h, e.value)
 	release(h, key)
 	e.value = x
-	object_note_value(b, {}, x)
+	container_note_value(&b.flags, x.held, x)
 	return .Ok
 }
 
@@ -406,18 +472,7 @@ object_insert_grow :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value, 
 		release(h, x)
 		return s
 	}
-	b := (^Object_Block)(o.p)
-	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
-	b.len += 1
-	object_note_value(b, key, x)
-	if b.slot_log2 != 0 {
-		cur_seed := object_slot_seed(b)
-		slot_kh := kh if (has_kh && cur_seed == kh_seed) else object_key_hash(entry_key_text(key), cur_seed)
-		slot_put_hash(b, slot_kh, b.len - 1)
-	} else if b.len > SMALL_ENTRIES {
-		return index_keys(h, b)
-	}
-	return .Ok
+	return object_append_unchecked(h, (^Object_Block)(o.p), key, x, kh, kh_seed, has_kh)
 }
 
 @(private = "file", require_results)
@@ -434,12 +489,13 @@ object_put_small :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value) ->
 	}
 	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
 	b.len += 1
-	object_note_value(b, key, x)
+	container_note_value(&b.flags, key.held || x.held, x)
 	return index_keys(h, b) if b.len > SMALL_ENTRIES else .Ok
 }
 
-@(private = "file", cold, require_results)
-object_put_slow :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value) -> Status #no_bounds_check {
+// Sets member `key`, a string, of the built object `o^` the caller owns to `x`. Both move into the object.
+@(require_results)
+object_put :: proc(h: ^Heap, o: ^Value, key: Value, x: Value) -> Status #no_bounds_check {
 	b := (^Object_Block)(o.p)
 	if b.slot_log2 == 0 {
 		return object_put_small(h, o, key, x)
@@ -467,53 +523,7 @@ object_put_slow :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value) -> 
 	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
 	b.len += 1
 	slots[at] = b.len
-	object_note_value(b, key, x)
-	return .Ok
-}
-
-// Sets member `key`, a string, of the built object `o^` the caller owns to `x`. Both move into the object.
-@(require_results)
-object_put :: proc(h: ^Heap, o: ^Value, key: Value, x: Value) -> Status #no_bounds_check {
-	b := (^Object_Block)(o.p)
-	if b.slot_log2 == 0 {
-		return object_put_small(h, o, key, x)
-	}
-	if intrinsics.expect(key.kind != .String || key.n > 8, false) {
-		return object_put_slow(h, o, key, x)
-	}
-	ks := string(key.s[:key.n])
-	slots := object_slots(b)
-	entries := object_entries(b)
-	mask := (u32(1) << b.slot_log2) - 1
-	slot_seed := object_slot_seed(b)
-	kh := object_key_hash_short(key.s, int(key.n), slot_seed)
-	at := kh & mask
-	for {
-		slot := slots[at]
-		if slot == 0 {
-			break
-		}
-		ek := entries[slot - 1].key
-		if intrinsics.expect(ek.kind != .String, false) {
-			return object_put_slow(h, o, key, x)
-		}
-		if ek.n == key.n && raw_text_eq(string(ek.s[:ek.n]), ks) {
-			return object_replace_at(h, o, int(slot - 1), key, x)
-		}
-		at = (at + 1) & mask
-	}
-	if intrinsics.expect(!(unique(o^) && b.len < b.cap), false) {
-		return object_insert_grow(h, o, key, x, kh, slot_seed, true)
-	}
-	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
-	b.len += 1
-	slots[at] = b.len
-	if key.held || x.held {
-		b.flags |= BLOCK_HAS_HELD
-	}
-	if intrinsics.expect(x.kind >= .Array, false) {
-		return object_note_container(b, x)
-	}
+	container_note_value(&b.flags, key.held || x.held, x)
 	return .Ok
 }
 
@@ -524,24 +534,16 @@ object_put_fresh :: proc(h: ^Heap, o: ^Value, key: Value, x: Value) -> Status #n
 	if !(unique(o^) && b.len < b.cap) {
 		return object_insert_grow(h, o, key, x)
 	}
-	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
-	b.len += 1
-	object_note_value(b, key, x)
-	if b.slot_log2 != 0 {
-		slot_put_hash(b, object_key_hash(entry_key_text(key), object_slot_seed(b)), b.len - 1)
-	} else if b.len > SMALL_ENTRIES {
-		return index_keys(h, b)
-	}
-	return .Ok
+	return object_append_unchecked(h, b, key, x)
 }
 
 // Removes member `key` of the built object `o^` the caller owns, when it has one.
-@(require_results)
+@(private, require_results)
 object_delete :: proc(h: ^Heap, o: ^Value, key: string) -> Status {
 	if find_key((^Object_Block)(o.p), key) < 0 {
 		return .Ok
 	}
-	own_object(h, o, 0) or_return
+	own_object(h, o, 0, index = false) or_return
 	b := (^Object_Block)(o.p)
 	k := find_key(b, key)
 	entries := ([^]Entry)(uintptr(b) + size_of(Object_Block))
@@ -553,7 +555,7 @@ object_delete :: proc(h: ^Heap, o: ^Value, key: string) -> Status {
 }
 
 // Removes all members named by `keys` (string values) from the built object `o^` in one pass and rebuilds its index once.
-@(require_results)
+@(private, require_results)
 object_delete_many :: proc(h: ^Heap, o: ^Value, keys: []Value) -> Status {
 	if len(keys) == 0 {
 		return .Ok
@@ -582,7 +584,7 @@ object_delete_many :: proc(h: ^Heap, o: ^Value, keys: []Value) -> Status {
 	if removed == 0 {
 		return .Ok
 	}
-	own_object(h, o, 0) or_return
+	own_object(h, o, 0, index = false) or_return
 	b = (^Object_Block)(o.p)
 	entries := ([^]Entry)(uintptr(b) + size_of(Object_Block))
 	w := 0

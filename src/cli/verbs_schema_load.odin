@@ -11,6 +11,7 @@ import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/ddl"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:lib/schema/xsd"
 
@@ -37,14 +38,35 @@ is_json_schema_entry :: proc "contextless" (e: engine.Format_Entry) -> bool {
 	return e.id == .Json || e.id == .Jsonc || e.id == .Json5 || e.family == .Yaml || e.family == .Toml
 }
 
+@(private = "file")
+hex_val :: proc "contextless" (b: u8) -> (u8, bool) {
+	if b >= '0' && b <= '9' { return b - '0', true }
+	if b >= 'a' && b <= 'f' { return b - 'a' + 10, true }
+	if b >= 'A' && b <= 'F' { return b - 'A' + 10, true }
+	return 0, false
+}
+
 @(private = "file", optimization_mode = "favor_size")
 path_to_file_uri :: proc(ap: string, alloc: runtime.Allocator) -> string {
-	norm, was_alloc := strings.replace_all(ap, "\\", "/", alloc)
-	defer if was_alloc { delete(norm, alloc) }
-	if len(norm) > 0 && norm[0] == '/' {
-		return strings.concatenate({"file://", norm}, alloc)
+	hex_digits := "0123456789ABCDEF"
+	sb := strings.builder_make(0, len(ap) + 16, alloc)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "file://" if (len(ap) > 0 && (ap[0] == '/' || ap[0] == '\\')) else "file:///")
+	for i in 0 ..< len(ap) {
+		c := ap[i]
+		if c == '\\' { c = '/' }
+		unres := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		         c == '/' || c == '-' || c == '.' || c == '_' || c == '~' || c == ':'
+		if unres {
+			strings.write_byte(&sb, c)
+		} else {
+			strings.write_byte(&sb, '%')
+			strings.write_byte(&sb, hex_digits[c >> 4])
+			strings.write_byte(&sb, hex_digits[c & 0xf])
+		}
 	}
-	return strings.concatenate({"file:///", norm}, alloc)
+	res, err := strings.clone(strings.to_string(sb), alloc)
+	return res if err == nil else ""
 }
 
 @(private, optimization_mode = "favor_size")
@@ -58,8 +80,9 @@ is_unc_or_device_path :: proc "contextless" (p: string) -> bool {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-parse_local_file_uri :: proc(uri: string) -> (path: string, is_file_uri: bool, ok: bool) {
-	if len(uri) == 0 || strings.index_byte(uri, 0) >= 0 { return "", false, false }
+parse_local_file_uri :: proc(uri: string, alloc: runtime.Allocator) -> (path: string, owned, is_file_uri, ok: bool) {
+	if len(uri) == 0 || strings.index_byte(uri, 0) >= 0 { return "", false, false, false }
+	p := uri
 	if len(uri) >= 7 && strings.equal_fold(uri[:7], "file://") {
 		rest := uri[7:]
 		if len(rest) >= 10 && strings.equal_fold(rest[:10], "localhost/") {
@@ -68,17 +91,40 @@ parse_local_file_uri :: proc(uri: string) -> (path: string, is_file_uri: bool, o
 		// Require empty/localhost authority (`file:///...`); reject remote host authorities (`file://host/...`)
 		// and UNC/device paths (`file:////host/share`, `file:///\\host\share`, `file:///?/...`).
 		if len(rest) == 0 || rest[0] != '/' || is_unc_or_device_path(rest) {
-			return "", true, false
+			return "", false, true, false
 		}
-		p := rest
+		p = rest
 		when ODIN_OS == .Windows {
 			if len(p) >= 3 && p[0] == '/' && p[2] == ':' { p = p[1:] }
 		}
-		if is_unc_or_device_path(p) { return "", true, false }
-		return p, true, true
+		is_file_uri = true
+		if strings.index_byte(p, '%') >= 0 {
+			sb := strings.builder_make(0, len(p), alloc)
+			for i := 0; i < len(p); i += 1 {
+				c := p[i]
+				if c == '%' {
+					if i + 2 >= len(p) { strings.builder_destroy(&sb); return "", false, true, false }
+					hi, hok := hex_val(p[i + 1])
+					lo, lok := hex_val(p[i + 2])
+					dec := (hi << 4) | lo
+					if !hok || !lok || dec == 0 { strings.builder_destroy(&sb); return "", false, true, false }
+					strings.write_byte(&sb, dec)
+					i += 2
+				} else {
+					strings.write_byte(&sb, c)
+				}
+			}
+			p = strings.to_string(sb)
+			owned = true
+		}
+		if is_unc_or_device_path(p) {
+			if owned { delete(p, alloc) }
+			return "", false, true, false
+		}
+		return p, owned, true, true
 	}
-	if is_unc_or_device_path(uri) { return "", false, false }
-	return uri, false, true
+	if is_unc_or_device_path(uri) { return "", false, false, false }
+	return uri, false, false, true
 }
 
 // Lexically resolves `cand` against `base` (canonical `contain_dir`) without touching the target path,
@@ -133,7 +179,7 @@ lexical_contain_path :: proc(base, contain_dir, cand: string, alloc: runtime.All
 		defer delete(lex_dir, alloc)
 		if lex_dir != "" && path_is_within(lex_dir, resolved) {
 			rel := strings.trim_left(resolved[len(lex_dir):], "/\\")
-			delete(resolved, alloc)
+			defer delete(resolved, alloc)
 			if rel == "" {
 				cp, cerr := strings.clone(base, alloc)
 				return cp, cerr == nil
@@ -329,7 +375,8 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 		return canonical_path_of(dir, alloc)
 	}
 
-	u_scheme, u_has_scheme := schema.uri_scheme(clean_uri)
+	u := rules.uri_split(clean_uri)
+	u_scheme, u_has_scheme := u.scheme, u.has_scheme
 	is_win_drive := ODIN_OS == .Windows && len(u_scheme) == 1 && len(clean_uri) >= 2 && clean_uri[1] == ':'
 	is_file_scheme := u_has_scheme && strings.equal_fold(u_scheme, "file")
 	if u_has_scheme && !is_win_drive && !is_file_scheme {
@@ -341,7 +388,8 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 		}
 		return "", "", false
 	}
-	path, is_file_uri, pok := parse_local_file_uri(clean_uri)
+	path, path_owned, is_file_uri, pok := parse_local_file_uri(clean_uri, alloc)
+	defer if path_owned { delete(path, alloc) }
 	if !pok || (is_file_scheme && !is_file_uri) {
 		rc.containment_rejected = true
 		return "", "", false
@@ -776,7 +824,8 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		if len(cerr.file) > 0 && cerr.file != path {
 			err_path = cerr.file
 			err_data = nil
-			err_fs_path, _, pok := parse_local_file_uri(cerr.file)
+			err_fs_path, err_fs_owned, _, pok := parse_local_file_uri(cerr.file, alloc)
+			defer if err_fs_owned { delete(err_fs_path, alloc) }
 			if !pok { err_fs_path = cerr.file }
 			if cand_p, canon_b, cand_ok := schema_vfs_resolve_uri(&rc, cerr.file, alloc); cand_ok {
 				defer delete(cand_p, alloc)

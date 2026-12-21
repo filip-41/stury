@@ -213,6 +213,18 @@ tree_truncate_attrs :: #force_no_inline proc "contextless" (t: ^Html_Tree, for_e
 	t.attrs_trunc_at = u32(len(t.attrs)) + 64
 }
 
+@(private)
+reclaim_children_or_text :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32, node: ^Tree_Node) #no_bounds_check {
+	if node.first != 0 {
+		first := tree_node(t, node.first)
+		if node.first == node.last && first.kind == .Text && first.a == first.b {
+			reclaim_single_text(t, node, first)
+		} else {
+			reclaim_children(t, n, node)
+		}
+	}
+}
+
 // Reclaims every node in sibling range `[from ..< end)`, including descendants of `.Element` nodes.
 @(private)
 reclaim_subtrees_range :: proc "contextless" (t: ^Html_Tree, from, end: u32) {
@@ -221,14 +233,7 @@ reclaim_subtrees_range :: proc "contextless" (t: ^Html_Tree, from, end: u32) {
 		nxt := kn.next
 		kn.parent, kn.prev, kn.next = 0, 0, 0
 		if kn.kind == .Element {
-			if kn.first != 0 {
-				first := tree_node(t, kn.first)
-				if kn.first == kn.last && first.kind == .Text && first.a == first.b {
-					reclaim_single_text(t, kn, first)
-				} else {
-					reclaim_children(t, k, kn)
-				}
-			}
+			reclaim_children_or_text(t, k, kn)
 			reclaim_elem_slot(t, k, kn)
 		} else {
 			reclaim_node_ptr(t, k, kn)
@@ -261,14 +266,7 @@ reclaim_stack_from :: proc "contextless" (t: ^Html_Tree, start: int) {
 			cn.parent, cn.prev, cn.next = 0, 0, 0
 			if cn.kind == .Element {
 				dec_elem_count(t, t.stack[i], pn, false)
-				if cn.first != 0 {
-					first := tree_node(t, cn.first)
-					if cn.first == cn.last && first.kind == .Text && first.a == first.b {
-						reclaim_single_text(t, cn, first)
-					} else {
-						reclaim_children(t, c, cn)
-					}
-				}
+				reclaim_children_or_text(t, c, cn)
 				reclaim_elem_slot(t, c, cn)
 			} else {
 				reclaim_node_ptr(t, c, cn)

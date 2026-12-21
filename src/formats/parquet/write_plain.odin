@@ -189,7 +189,7 @@ read_node_bytes_fast :: #force_inline proc(
 	t := nodes[v]
 	if is_utf8 {
 		if t.kind != .String && t.kind != .Plain {
-			if doc.format != nil && doc.format.options == .Dsv {
+			if doc.format != nil && .Dsv_Text_Coerce in doc.format.caps {
 				#partial switch t.kind {
 				case .True:   return "true", nil
 				case .False:  return "false", nil
@@ -261,82 +261,6 @@ parse_uuid_str :: proc "contextless" (s: string, out: ^[16]u8) -> bool #no_bound
 		}
 		out[i] = (hi << 4) | lo
 		p += 2
-	}
-	return true
-}
-
-@(private = "file", require_results)
-mul10_add_u256 :: #force_inline proc "contextless" (w: ^[4]u64, add: u64) -> bool {
-	carry := u128(add)
-	for i in 0 ..< 4 {
-		cur := u128(w[i]) * 10 + carry
-		w[i] = u64(cur)
-		carry = cur >> 64
-	}
-	return carry == 0
-}
-
-@(private = "file", require_results)
-parse_decimal_unscaled_u256 :: proc "contextless" (s: string, scale: i32, prec: i32) -> (w: [4]u64, neg: bool, ok: bool) {
-	d, dok := spell.decimal_parse(s)
-	if !dok {
-		return {}, false, false
-	}
-	if d.head == "" {
-		return {}, false, true
-	}
-	if d.wide != "" {
-		return {}, false, false
-	}
-	num_digits := len(d.head) + len(d.tail)
-	shift := d.point + i128(scale) - i128(num_digits)
-	if shift < 0 || shift > 78 {
-		return {}, false, false
-	}
-	total_digits := num_digits + int(shift)
-	if total_digits > 78 || (prec > 0 && total_digits > int(prec)) {
-		return {}, false, false
-	}
-	for c in transmute([]u8)d.head {
-		if !mul10_add_u256(&w, u64(c - '0')) {
-			return {}, false, false
-		}
-	}
-	for c in transmute([]u8)d.tail {
-		if !mul10_add_u256(&w, u64(c - '0')) {
-			return {}, false, false
-		}
-	}
-	for _ in 0 ..< int(shift) {
-		if !mul10_add_u256(&w, 0) {
-			return {}, false, false
-		}
-	}
-	return w, d.neg, true
-}
-
-@(private = "file", require_results)
-encode_decimal_twos_comp_be :: proc "contextless" (w_in: [4]u64, neg: bool, out: ^[32]u8) -> bool #no_bounds_check {
-	w := w_in
-	if !neg {
-		if (w[3] >> 63) != 0 {
-			return false
-		}
-	} else {
-		is_min256 := w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == (u64(1) << 63)
-		if (w[3] >> 63) != 0 && !is_min256 {
-			return false
-		}
-		carry := u64(1)
-		for i in 0 ..< 4 {
-			inv := ~w[i]
-			sum := inv + carry
-			carry = 1 if sum < inv else 0
-			w[i] = sum
-		}
-	}
-	for limb in 0 ..< 4 {
-		intrinsics.unaligned_store((^u64be)(&out[(3 - limb) * 8]), u64be(w[limb]))
 	}
 	return true
 }
@@ -425,18 +349,20 @@ extract_logical_int_from_node :: proc(
 	}
 	if is_timestamp_col(se) {
 		if t.kind == .Number {
-			return extract_i64_from_node(doc, src, nodes, strict_num, v, false, false, 64)
+			return extract_i64_from_node(doc, src, nodes, strict_num, v, false, is_32, 32 if is_32 else 64)
 		}
 		unit, _ := effective_time_unit(se)
 		s := read_node_bytes_fast(doc, src, nodes, not_held, v, true, text_scratch) or_return
 		ts, ok := parse_parquet_timestamp_str(s, unit)
-		if !ok { return 0, ops_write.Refused{v, .No_Spelling} }
+		if !ok || (is_32 && (ts < i64(min(i32)) || ts > i64(max(i32)))) {
+			return 0, ops_write.Refused{v, .No_Spelling}
+		}
 		return ts, nil
 	}
 	if is_decimal_col(se) {
 		num_buf: [64]u8 = ---
 		s := read_node_decimal_text(doc, src, nodes, not_held, v, text_scratch, &num_buf) or_return
-		w, neg, ok := parse_decimal_unscaled_u256(s, effective_decimal_scale(se), effective_decimal_precision(se))
+		w, neg, ok := spell.parse_decimal_unscaled_u256(s, effective_decimal_scale(se), effective_decimal_precision(se))
 		if !ok || (w[1] | w[2] | w[3]) != 0 {
 			return 0, ops_write.Refused{v, .No_Spelling}
 		}
@@ -474,8 +400,8 @@ read_logical_byte_array :: proc(
 	if is_decimal_col(se) && nodes[v].kind != .Bytes {
 		num_buf: [64]u8 = ---
 		ds := read_node_decimal_text(doc, src, nodes, not_held, v, text_scratch, &num_buf) or_return
-		w, neg, ok := parse_decimal_unscaled_u256(ds, effective_decimal_scale(se), effective_decimal_precision(se))
-		if !ok || !encode_decimal_twos_comp_be(w, neg, dec_buf) {
+		w, neg, ok := spell.parse_decimal_unscaled_u256(ds, effective_decimal_scale(se), effective_decimal_precision(se))
+		if !ok || !spell.encode_decimal_twos_comp_be(w, neg, dec_buf) {
 			return "", ops_write.Refused{v, .No_Spelling}
 		}
 		start := 0
@@ -489,7 +415,11 @@ read_logical_byte_array :: proc(
 		}
 		return string(dec_buf[start:32]), nil
 	}
-	return read_node_bytes_fast(doc, src, nodes, not_held, v, is_utf8, text_scratch)
+	raw := read_node_bytes_fast(doc, src, nodes, not_held, v, is_utf8, text_scratch) or_return
+	if is_decimal_col(se) && (len(raw) == 0 || len(raw) > 32) {
+		return "", ops_write.Refused{v, .No_Spelling}
+	}
+	return raw, nil
 }
 
 @(private, require_results)
@@ -517,8 +447,8 @@ read_logical_flba :: proc(
 		}
 		num_buf: [64]u8 = ---
 		ds := read_node_decimal_text(doc, src, nodes, not_held, v, text_scratch, &num_buf) or_return
-		w, neg, ok := parse_decimal_unscaled_u256(ds, effective_decimal_scale(se), effective_decimal_precision(se))
-		if !ok || !encode_decimal_twos_comp_be(w, neg, tmp_buf) {
+		w, neg, ok := spell.parse_decimal_unscaled_u256(ds, effective_decimal_scale(se), effective_decimal_precision(se))
+		if !ok || !spell.encode_decimal_twos_comp_be(w, neg, tmp_buf) {
 			return "", ops_write.Refused{v, .No_Spelling}
 		}
 		start := 32 - tlen

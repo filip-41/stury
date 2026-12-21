@@ -1752,4 +1752,22 @@ update_commented_jsonc_set_and_sibling_insert :: proc(t: ^testing.T) {
 			testing.expect_value(t, query.text_of(c0), "the port the server listens on")
 		}
 	}
+	// G108-F01..F07 & G113-F01/F03 regressions.
+	{
+		sdoc, _ := build_jsonc_input(&h, `{"x":1}`); defer query.release(&h, sdoc)
+		inp2, _ := build_jsonc_input(&h, `{"a":1,"old":1,"items":[{}]}`); defer query.release(&h, inp2)
+		cases := [?]string{
+			`update { set sources.extra.x = 1 }`,
+			`update { set inputs[0].a = 1 }`,
+			`update { set input.items[-4] = 1 }`,
+			`update { drop input.a; set input.a.missing = 1 }`,
+			`update { set input.new.a = 1; rename input.old -> new }`,
+			`update { set input.new.a = 1; append input.new = 1 }`,
+			`update { for it in input.items { set it.q = 1 }; set input.items[0].q = 2 }`,
+			`[search("ab", ~peg{ %skip := ' '; a <- 'a' }, { rule: '%skip' })]`,
+		}
+		srcs := make(map[string]query.Value, 1, context.allocator); defer delete(srcs); srcs["extra"] = sdoc
+		for src in cases { r := run_eval_src(t, src, &h, inp2, sq.Eval_Options{sources = srcs}); testing.expectf(t, r.status == .Error, "expected error: %s", src); release_result(&h, &r); query.clear_error(&h) }
+		r := run_eval_src(t, `[search("ab", ~r/a/)]`, &h, inp2); testing.expect(t, r.status == .Ok && len(r.vals) == 1 && !query.has_member(&h, query.items_of(r.vals[0])[0], "path")); release_result(&h, &r)
+	}
 }

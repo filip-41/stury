@@ -4,7 +4,6 @@ package msgpack
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:encoding/endian"
 import "core:io"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
@@ -149,9 +148,6 @@ dump_raw :: proc(
 	mv: model.Model_View, v: rawptr, dst: io.Writer,
 	opts: model.Dump_Opts, sink: ^model.Sink, allocator: runtime.Allocator,
 ) -> (item: []u8, err: model.Error) {
-	if mv.plan == nil {
-		return nil, model.Model_Error{kind = .Bad_Option, want = {text = "value"}}
-	}
 	stack_buf: [DUMP_STACK_BYTES]u8 = ---
 	fm: ops_write.Fast_Out
 	if _, oerr := ops_write.fast_start(&fm, nil, allocator, dst, stack_buf = stack_buf[:]); oerr != nil {
@@ -165,7 +161,7 @@ dump_raw :: proc(
 		ops_write.fast_buf_state, ops_write.fast_sync_cursor, ops_write.fast_grow, ops_write.fast_has_err,
 		mp_put_null, mp_put_bool, mp_put_i64, mp_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
 		mp_put_string_inline, mp_put_string_sync,
-		dump_open_container, ops_write.fast_noop_close, ops_write.fast_noop_sep, dump_put_fast_key, dump_put_member_key,
+		mp_open_container, ops_write.fast_noop_close, ops_write.fast_noop_sep, dump_put_fast_key, dump_put_member_key,
 	)
 	return model.dump_finish_fast(&fm, ok, err_slot)
 }
@@ -182,19 +178,7 @@ dump_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, b
 
 @(private = "file")
 dump_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, bool) #no_bounds_check {
-	bits := transmute(u32)f
-	if (bits >> 23) & 0xFF == 0xFF {
-		return p, false
-	}
-	p[0] = 0xca
-	endian.unchecked_put_u32be(p[1:5], bits)
-	return p[5:], true
-}
-
-@(private = "file")
-dump_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
-	_ = empty
-	return p[encode_container_head(p, is_obj, u32(count)):], 0
+	return dump_put_f64(p, f64(f))
 }
 
 // Emits a pre-validated ASCII struct field key from `plan.wire_keys` (`1 <= size <= 252`, padded by 16 trailing bytes).

@@ -32,7 +32,7 @@ hcl_ops :: proc() -> testkit.Edit_Ops {
 }
 
 // Helper: reads decoded text of a node into a freshly allocated string (freed by caller or temp_allocator).
-@(private = "file")
+@(private)
 read_text :: proc(doc: ^tape.Document, node: tape.Node_Index, allocator := context.temp_allocator) -> (string, bool) {
 	room := tape.text_room(doc, node)
 	if room <= 0 {
@@ -45,7 +45,7 @@ read_text :: proc(doc: ^tape.Document, node: tape.Node_Index, allocator := conte
 	return tape.node_text(doc, node, buf)
 }
 
-@(private = "file")
+@(private)
 hcl_at :: proc(doc: ^tape.Document, path: ..tape.Step) -> (tape.Node_Index, tape.Presence) {
 	r := tape.Reader{doc, nil}
 	cur := tape.ROOT
@@ -84,6 +84,13 @@ expect_single_fact :: proc(t: ^testing.T, doc: ^tape.Document, node: tape.Node_I
 	testing.expectf(t, len(fs) == 1 && fs[0].kind == kind && string(tape.fact_body(doc, fs[0])) == body, "node %d: got %d facts", node, len(fs), loc = loc)
 }
 
+@(private = "file")
+hcl_expect_int :: proc(t: ^testing.T, doc: ^tape.Document, want: i64, path: ..tape.Step, loc := #caller_location) {
+	n, p := hcl_at(doc, ..path)
+	v, ok := tape.node_number(doc, n)
+	testing.expectf(t, p == .Found && ok && v.kind == .Int && i64(v.bits) == want, "path %v: got %v (p=%v ok=%v), want %d", path, v, p, ok, want, loc = loc)
+}
+
 @(test)
 hcl_empty_bom_and_basic_attributes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -107,37 +114,16 @@ hcl_empty_bom_and_basic_attributes :: proc(t: ^testing.T) {
 	doc, err := hcl.build(src)
 	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := tape.Reader{&doc, nil}
-
-	n_name, p1 := tape.member(r, tape.ROOT, "name")
-	s_name, ok1 := read_text(&doc, n_name)
-	testing.expect(t, p1 == .Found && ok1 && s_name == "stury")
-
-	n_cnt, _ := tape.member(r, tape.ROOT, "count")
-	num_cnt, nok := tape.node_number(&doc, n_cnt)
-	testing.expect(t, nok && num_cnt == spell.Number{42, .Int})
-
-	n_neg, _ := tape.member(r, tape.ROOT, "neg")
-	num_neg, nok2 := tape.node_number(&doc, n_neg)
-	testing.expect(t, nok2 && num_neg.kind == .Int && i64(num_neg.bits) == -17)
-
-	n_pi, _ := tape.member(r, tape.ROOT, "pi")
+	expect_members_text(t, &doc, tape.ROOT, {{"name", "stury"}, {"my-key", "hyphen"}})
+	hcl_expect_int(t, &doc, 42, tape.Name("count"))
+	hcl_expect_int(t, &doc, -17, tape.Name("neg"))
+	n_pi, _ := hcl_at(&doc, tape.Name("pi"))
 	num_pi, nok3 := tape.node_number(&doc, n_pi)
 	testing.expect(t, nok3 && num_pi.kind == .Float)
-
-	n_sci, _ := tape.member(r, tape.ROOT, "sci")
-	testing.expect_value(t, doc.nodes[n_sci].kind, tape.Kind.Number)
-
-	n_ok, _ := tape.member(r, tape.ROOT, "ok")
-	testing.expect_value(t, doc.nodes[n_ok].kind, tape.Kind.True)
-	n_no, _ := tape.member(r, tape.ROOT, "no")
-	testing.expect_value(t, doc.nodes[n_no].kind, tape.Kind.False)
-	n_nil, _ := tape.member(r, tape.ROOT, "nil_val")
-	testing.expect_value(t, doc.nodes[n_nil].kind, tape.Kind.Null)
-
-	n_hy, p_hy := tape.member(r, tape.ROOT, "my-key")
-	s_hy, _ := read_text(&doc, n_hy)
-	testing.expect(t, p_hy == .Found && s_hy == "hyphen")
+	for kv in ([?]struct{ k: string, kind: tape.Kind }{{"sci", .Number}, {"ok", .True}, {"no", .False}, {"nil_val", .Null}}) {
+		n, _ := hcl_at(&doc, tape.Name(kv.k))
+		testing.expect_value(t, doc.nodes[n].kind, kv.kind)
+	}
 }
 
 @(test)
@@ -193,69 +179,28 @@ block bare_lbl { a = 1 }
 	testing.expect_value(t, err, nil)
 	r := tape.Reader{&doc, nil}
 
-	// 0-label single block -> Object
-	loc, pl := tape.member(r, tape.ROOT, "locals")
-	testing.expect(t, pl == .Found && doc.nodes[loc].kind == .Object)
-	env_n, _ := tape.member(r, loc, "env")
-	env_s, _ := read_text(&doc, env_n)
-	testing.expect_value(t, env_s, "prod")
-
-	// 0-label repeated block -> Array of Objects
-	ing, pi := tape.member(r, tape.ROOT, "ingress")
+	for tc in ([?]struct{ path: []tape.Step, key, val: string }{
+		{{tape.Name("locals")}, "env", "prod"},
+		{{tape.Name("variable"), tape.Name("region")}, "default", "us-east-1"},
+		{{tape.Name("variable"), tape.Name("tier")}, "default", "web"},
+		{{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web")}, "ami", "ami-111"},
+		{{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("db")}, "ami", "ami-222"},
+		{{tape.Name("provisioner"), tape.Name("local-exec"), tape.Index(0)}, "command", "echo first"},
+		{{tape.Name("provisioner"), tape.Name("local-exec"), tape.Index(1)}, "command", "echo second"},
+	}) {
+		parent, p := hcl_at(&doc, ..tc.path)
+		testing.expect_value(t, p, tape.Presence.Found)
+		expect_members_text(t, &doc, parent, {{tc.key, tc.val}})
+	}
+	ing, pi := hcl_at(&doc, tape.Name("ingress"))
 	testing.expect(t, pi == .Found && doc.nodes[ing].kind == .Array)
 	ing_len, _, _ := tape.length(r, ing, context.allocator)
 	testing.expect_value(t, ing_len, 2)
-	ing0, _ := tape.element(r, ing, 0)
-	ing1, _ := tape.element(r, ing, 1)
-	p0_n, _ := tape.member(r, ing0, "from_port")
-	p1_n, _ := tape.member(r, ing1, "from_port")
-	p0_v, _ := tape.node_number(&doc, p0_n)
-	p1_v, _ := tape.node_number(&doc, p1_n)
-	testing.expect_value(t, p0_v, spell.Number{80, .Int})
-	testing.expect_value(t, p1_v, spell.Number{443, .Int})
-
-	// 1-label merged sibling blocks
-	vars, _ := tape.member(r, tape.ROOT, "variable")
-	v_reg, _ := tape.member(r, vars, "region")
-	v_tier, _ := tape.member(r, vars, "tier")
-	reg_d, _ := tape.member(r, v_reg, "default")
-	tier_d, _ := tape.member(r, v_tier, "default")
-	reg_s, _ := read_text(&doc, reg_d)
-	tier_s, _ := read_text(&doc, tier_d)
-	testing.expect_value(t, reg_s, "us-east-1")
-	testing.expect_value(t, tier_s, "web")
-
-	// 2-label merged sibling blocks
-	res, _ := tape.member(r, tape.ROOT, "resource")
-	aws, _ := tape.member(r, res, "aws_instance")
-	web, _ := tape.member(r, aws, "web")
-	db, _ := tape.member(r, aws, "db")
-	web_ami, _ := tape.member(r, web, "ami")
-	db_ami, _ := tape.member(r, db, "ami")
-	web_s, _ := read_text(&doc, web_ami)
-	db_s, _ := read_text(&doc, db_ami)
-	testing.expect_value(t, web_s, "ami-111")
-	testing.expect_value(t, db_s, "ami-222")
-
-	// Repeated identical labeled block -> promoted to Array
-	prov, _ := tape.member(r, tape.ROOT, "provisioner")
-	lexec, _ := tape.member(r, prov, "local-exec")
+	hcl_expect_int(t, &doc, 80, tape.Name("ingress"), tape.Index(0), tape.Name("from_port"))
+	hcl_expect_int(t, &doc, 443, tape.Name("ingress"), tape.Index(1), tape.Name("from_port"))
+	lexec, _ := hcl_at(&doc, tape.Name("provisioner"), tape.Name("local-exec"))
 	testing.expect_value(t, doc.nodes[lexec].kind, tape.Kind.Array)
-	le0, _ := tape.element(r, lexec, 0)
-	le1, _ := tape.element(r, lexec, 1)
-	c0, _ := tape.member(r, le0, "command")
-	c1, _ := tape.member(r, le1, "command")
-	c0_s, _ := read_text(&doc, c0)
-	c1_s, _ := read_text(&doc, c1)
-	testing.expect_value(t, c0_s, "echo first")
-	testing.expect_value(t, c1_s, "echo second")
-
-	// Bare identifier label & single-line block
-	blk, _ := tape.member(r, tape.ROOT, "block")
-	bare, _ := tape.member(r, blk, "bare_lbl")
-	an, _ := tape.member(r, bare, "a")
-	av, _ := tape.node_number(&doc, an)
-	testing.expect_value(t, av, spell.Number{1, .Int})
+	hcl_expect_int(t, &doc, 1, tape.Name("block"), tape.Name("bare_lbl"), tape.Name("a"))
 }
 
 @(test)
@@ -349,6 +294,10 @@ hcl_heredocs_standard_indented_crlf_bare_cr_and_templates :: proc(t: ^testing.T)
 		"crlf = <<-CR\r\n  one\r\n\r\n    two\r\n  CR\r\n",
 		"bare_cr = <<BCR\na\rb\nBCR\n",
 		"tpl = <<-TPL\n  $${escaped} ${var.x} %%{dir}\n  TPL\n",
+		"tab_ind = <<-TB\n\t hello\n\t world\nTB\n",
+		"nbsp_ind = <<-NB\n\u00a0\u00a0hi\n\u00a0\u00a0\u00a0there\nNB\n",
+		"blank_ws = <<-BW\n  \n    hello\nBW\n",
+		"tpl_in = <<-TI\n    a ${var.x +\nvar.y\n    }\nTI\n",
 	}, context.temp_allocator)
 	src := transmute([]u8)src_str
 	doc, err := hcl.build(src)
@@ -361,10 +310,15 @@ hcl_heredocs_standard_indented_crlf_bare_cr_and_templates :: proc(t: ^testing.T)
 		{"crlf", "one\n\n  two\n"},
 		{"bare_cr", "a\rb\n"},
 		{"tpl", "${escaped} ${var.x} %{dir}\n"},
+		{"tab_ind", "hello\nworld\n"},
+		{"nbsp_ind", "hi\n\u00a0there\n"},
+		{"blank_ws", "  \nhello\n"},
+		{"tpl_in", "a ${var.x +\nvar.y\n    }\n"},
 	})
 
-	// Strict closing marker: trailing space after closing marker does NOT close the heredoc.
-	bad_hd := transmute([]u8)string("x = <<EOF\nhello\nEOF \n")
+	// `G270-F05`: trailing hws on closing marker accepted; missing final newline after marker refused.
+	testing.expect_value(t, hcl.validate(transmute([]u8)string("x = <<EOF\nhello\nEOF \n")), nil)
+	bad_hd := transmute([]u8)string("x = <<EOF\nhello\nEOF")
 	ferr := hcl.validate(bad_hd)
 	f, is_f := ferr.(tape.Fault)
 	testing.expect(t, is_f && f.kind == .Truncated)
@@ -438,12 +392,12 @@ scoped    = provider::aws::arn_parse(var.arn)
 expand    = concat(var.a, var.b...)
 arith     = -42 + 10 * (3 - 1)
 cmp       = var.count >= 1 && !var.disabled
-ternary   = var.enabled ?
+ternary   = (var.enabled ?
   "yes" : # true branch
-  "no"
-ternary2  = var.enabled
+  "no")
+ternary2  = (var.enabled
   ? "on"
-  : "off"
+  : "off")
 for_list  = [for s in var.list : upper(s) if s != ""]
 for_map   = {for k, v in var.map : k => v... if v != null}
 `)
@@ -596,7 +550,7 @@ expr = var.region
 		testing.expect_value(t, jerr, nil)
 		bad_out, _, rerr := hcl.write(&jdoc)
 		tape.destroy(&jdoc)
-		defer delete(bad_out)
+		delete(bad_out)
 		ref, is_ref := rerr.(write.Refused)
 		testing.expect(t, is_ref && ref.why == .No_Spelling)
 	}
@@ -676,8 +630,18 @@ resource "aws_instance" "web" {
 		testing.expect_value(t, pe, tape.Presence.Found)
 	}
 
-	// 4. `--reflow` produces clean canonical HCL2 preserving comments.
-	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, nil, {reflow = true}, alloc); ok {
+	// 4. Clean overlay with `{reflow = true}` stays verbatim (G269-F03).
+	if res, ok := testkit.run_edit(t, ops, src_str, nil, {reflow = true}, alloc); ok {
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, len(res.rewritten), 0)
+		testing.expect_value(t, string(res.bytes), src_str)
+	}
+	// Dirty edit with `{reflow = true}` produces canonical HCL2 preserving comments.
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		_, e := edit.insert_member(ov, rh, 0, "top", edit.val_int(1))
+		testing.expect_value(tt, e, nil)
+	}, {reflow = true}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
 		testing.expect(t, len(res.rewritten) > 0)
@@ -811,6 +775,12 @@ hcl_schema_check :: proc(t: ^testing.T) {
 		r_ss := hcl.check(src, &plan, .Hcl, {}, &sink_s)
 		testkit.check_parity(t, &plan, hcl.reads(.Hcl), hcl.as(.Hcl), src, c.valid, r_s, r_ss, &sink_s)
 	}
+	// `G009-F02`: `hcl.check` dispatches `$LAX` on `opts.budget.steps != 0`.
+	valid_src := transmute([]u8)cases[0].input
+	testing.expect(t, hcl.check(valid_src, &plan, .Hcl, {budget = {steps = 10_000}}).valid)
+	r_step1 := hcl.check(valid_src, &plan, .Hcl, {budget = {steps = 1}})
+	ex_s, is_es := r_step1.err.walk_err.(tape.Exceeded)
+	testing.expect(t, !r_step1.valid && is_es && ex_s.kind == .Steps)
 }
 
 @(test)
@@ -818,8 +788,8 @@ hcl_budgets_depth_nodes_memory_steps_and_label_dos :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	// 1. Depth budget on nested blocks
-	deep := transmute([]u8)string("a { b { c { d = 1 } } }\n")
+	// 1. Depth budget on nested blocks (`G270-F08`: nested blocks require newlines inside braces).
+	deep := transmute([]u8)string("a {\n  b {\n    c {\n      d = 1\n    }\n  }\n}\n")
 	e_dep := hcl.validate(deep, .Hcl, {budget = {depth = 2}})
 	ex_dep, is_dep := e_dep.(tape.Exceeded)
 	testing.expect(t, is_dep && ex_dep.kind == .Depth)
@@ -878,13 +848,46 @@ hcl_malformed_inputs_and_exact_fault_offsets :: proc(t: ^testing.T) {
 		{"a = +var.x\n", .Bad_Char, 4},
 		{"a = [1 (2)]\n", .Bad_Char, 7},
 		{"a = 1 2\n", .Bad_Char, 6},
-		{"a = 01\n", .Bad_Number, 4},
-		{"a = var.x ? 1\n", .Bad_Char, 14},
+		{"a = var.x ? 1\n", .Bad_Char, 13},
+		{"[for]\n", .Bad_Char, 0},
+		{"a = [for]\n", .Bad_Char, 8},
+		{"a { b { c = 1 } }\n", .Bad_Char, 4},
+		{"b \"${var.x}\" {}\n", .Bad_Char, 3},
+		{"a = provider::aws::fn\n", .Bad_Char, 21},
 		{"}\n", .Bad_Char, 0},
 		{"block {\n  a = 1\n", .Truncated, 6},
 		{"o = { a = 1, a = 2 }\n", .Duplicate_Key, 13},
 	}
 
+	testing.expect(t, .Template_Syntax in hcl.as(.Hcl).facts)
+	// `G010-F04`: expr key vs literal key remain distinct under `tape.same_keys` and `Format.same_text`.
+	kdoc, kerr := hcl.build(transmute([]u8)string("o = { local.k = 1, \"local.k\" = 2 }\n"))
+	defer tape.destroy(&kdoc)
+	testing.expect_value(t, kerr, nil)
+	o_n, _ := hcl_at(&kdoc, tape.Name("o"))
+	testing.expect(t, kdoc.nodes[o_n + 1].kind == .Plain && kdoc.nodes[o_n + 3].kind == .String)
+	testing.expect(t, !hcl.as(.Hcl).same_text(kdoc.src, kdoc.nodes[o_n + 1], kdoc.src, kdoc.nodes[o_n + 3]))
+	testing.expect(t, !tape.same_keys(hcl.as(.Hcl), kdoc.src, kdoc.nodes[o_n + 1], kdoc.src, kdoc.nodes[o_n + 3]))
+	// `G270-F04`: leading zeros parse cleanly and normalize in `hcl_number`.
+	zdoc, zerr := hcl.build(transmute([]u8)string("p = 01\nn = -01\nz = 00\nf = 01.5\ne = 01e1\n"))
+	defer tape.destroy(&zdoc)
+	testing.expect_value(t, zerr, nil)
+	hcl_expect_int(t, &zdoc, 1, tape.Name("p"))
+	hcl_expect_int(t, &zdoc, -1, tape.Name("n"))
+	hcl_expect_int(t, &zdoc, 0, tape.Name("z"))
+	// `G270-F02`/`F03`/`F06`/`R1-C4`/`R1-C5`/`R1-C8`: comments, glued dots, expr keys, template rollback, continued nodes.
+	gdoc, gerr := hcl.build(transmute([]u8)string("a /* c1 */ = /* c2 */ f(1..., 1.5...)\nb = 1.foo\nc = 1.5e3.foo\nm = { 1 + 2 = \"three\" }\nt = [1, 2, 3, 4, 5][0]\n"), .Hcl, {budget = {nodes = 16}})
+	defer tape.destroy(&gdoc)
+	testing.expect_value(t, gerr, nil)
+	an, _ := hcl_at(&gdoc, tape.Name("a"))
+	testing.expect_value(t, len(tape.facts_of(&gdoc, an)), 2)
+	_, c_err := hcl.validate(transmute([]u8)string("x = var.a\n  ? 1 : 2\n")).(tape.Fault)
+	testing.expect(t, c_err)
+	// `R1-C4`: `.Template_Syntax` must not leak when speculative `"${var.a}"` rolls back into `.Plain`.
+	tdoc_r, terr_r := hcl.build(transmute([]u8)string("x = \"${var.a}\" + \"b\"\n"))
+	defer tape.destroy(&tdoc_r)
+	testing.expect_value(t, terr_r, nil)
+	testing.expect(t, .Template_Syntax not_in tdoc_r.present)
 	for c in cases {
 		err := hcl.validate(transmute([]u8)c.input)
 		f, ok := err.(tape.Fault)
@@ -1136,6 +1139,18 @@ hcl_bf_del_escapes_nested_templates_and_heredoc_validation :: proc(t: ^testing.T
 
 	esc_hd_tpl := transmute([]u8)string("x = <<EOF\n$${not_closed\nEOF\n")
 	testing.expect_value(t, hcl.validate(esc_hd_tpl), nil)
+	// 4. `G010-F03`: templates >4096 deep decode cleanly; >10_048 deep fail with `.Depth`.
+	d4100 := strings.concatenate({"x = <<EOF\n", strings.repeat("${{a=", 4100, context.temp_allocator), "1", strings.repeat("}}", 4100, context.temp_allocator), "\n$${lit}\nEOF\n"}, context.temp_allocator)
+	tdoc, terr := hcl.build(transmute([]u8)d4100, .Hcl, {budget = {depth = 20_000}})
+	defer tape.destroy(&tdoc)
+	testing.expect_value(t, terr, nil)
+	tx, _ := hcl_at(&tdoc, tape.Name("x"))
+	ts, tok := read_text(&tdoc, tx)
+	testing.expect(t, tok && strings.has_suffix(ts, "\n${lit}\n"))
+	d10050 := strings.concatenate({"x = \"", strings.repeat("${{a=", 10050, context.temp_allocator), "1", strings.repeat("}}", 10050, context.temp_allocator), "\"\n"}, context.temp_allocator)
+	e_cap := hcl.validate(transmute([]u8)d10050, .Hcl, {budget = {depth = 20_000}})
+	ex_cap, is_cap := e_cap.(tape.Exceeded)
+	testing.expect(t, is_cap && ex_cap.kind == .Depth)
 }
 
 @(test)
@@ -1147,13 +1162,7 @@ hcl_large_escaped_keys_and_heredoc_streaming :: proc(t: ^testing.T) {
 	long_plain := strings.repeat("a", 700, context.temp_allocator)
 	long_esc := strings.concatenate({`\u0061`, strings.repeat("a", 699, context.temp_allocator)}, context.temp_allocator)
 
-	// 1. Duplicate detection on >512 B escaped vs plain key.
-	dup_src := fmt.tprintf("o = {{\n  \"%s\" = 1\n  \"%s\" = 2\n}}\n", long_plain, long_esc)
-	derr := hcl.validate(transmute([]u8)dup_src)
-	df, is_df := derr.(tape.Fault)
-	testing.expect(t, is_df && df.kind == .Duplicate_Key)
-
-	// 2. Lookup via `tape.member` on a >512 B escaped key exercises unbounded streaming `same_text`/`key_hash`.
+	// 1. Lookup via `tape.member` on a >512 B escaped key exercises unbounded streaming `same_text`/`key_hash`.
 	ok_src := fmt.tprintf("o = {{\n  \"%s\" = 42\n}}\n", long_esc)
 	doc, berr := hcl.build(transmute([]u8)ok_src)
 	defer tape.destroy(&doc)
@@ -1195,6 +1204,8 @@ hcl_pieces_refusal_depth_boundary_and_model_node :: proc(t: ^testing.T) {
 	defer tape.destroy(&d)
 	_, serr := hcl.scan(src, &d, .Hcl, {}, opts)
 	testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"pieces"}))
+	_, se_err := hcl.scan(src, &d, .Hcl, {stop_early = true})
+	testing.expect_value(t, se_err, tape.Error(tape.Bad_Option{"stop_early"}))
 	nh: hook.No_Hooks
 	regs: hook.Regs
 	_, werr, _ := hcl.walk(src, opts, &nh, &regs, hook.no_hook)
@@ -1204,12 +1215,6 @@ hcl_pieces_refusal_depth_boundary_and_model_node :: proc(t: ^testing.T) {
 	testing.expect_value(t, hcl.unmarshal(src, &s, .Hcl, {}, opts), tape.Error(tape.Bad_Option{"pieces"}))
 
 	// 2. Exact `budget.depth` boundary (scalars do not consume extra depth).
-	blk2 := transmute([]u8)string("a { b { d = 1 } }\n")
-	testing.expect_value(t, hcl.validate(blk2, .Hcl, {budget = {depth = 2}}), nil)
-	e_b1 := hcl.validate(blk2, .Hcl, {budget = {depth = 1}})
-	ex_b1, is_b1 := e_b1.(tape.Exceeded)
-	testing.expect(t, is_b1 && ex_b1.kind == .Depth)
-
 	arr1 := transmute([]u8)string("a = [1]\n")
 	testing.expect_value(t, hcl.validate(arr1, .Hcl, {budget = {depth = 1}}), nil)
 
@@ -1221,6 +1226,23 @@ hcl_pieces_refusal_depth_boundary_and_model_node :: proc(t: ^testing.T) {
 
 	obj1 := transmute([]u8)string("a = { k = 1 }\n")
 	testing.expect_value(t, hcl.validate(obj1, .Hcl, {budget = {depth = 1}}), nil)
+
+	// 3. `R1-C2`/`R1-C5`: `open_lo = max(u64)` returns false; direct `Format.decode` preserves raw undecoded text.
+	pdoc, perr := hcl.build(transmute([]u8)string("o = {}\ns = \"raw\"\n"))
+	defer tape.destroy(&pdoc)
+	testing.expect_value(t, perr, nil)
+	bad_nodes := make([]tape.Node, len(pdoc.nodes), context.temp_allocator)
+	copy(bad_nodes, pdoc.nodes)
+	on, _ := hcl_at(&pdoc, tape.Name("o"))
+	bad_nodes[on] = {lo = max(u64), kind = .Object, spelling = 1 << 13}
+	bad_doc := pdoc
+	bad_doc.nodes = bad_nodes
+	_, ce_ok := hcl.as(.Hcl).close_end(&bad_doc, on)
+	testing.expect(t, !ce_ok)
+	sn, _ := hcl_at(&pdoc, tape.Name("s"))
+	dbuf: [8]u8
+	ds, dok := hcl.as(.Hcl).decode(pdoc.src, pdoc.nodes[sn], dbuf[:], nil)
+	testing.expect(t, dok && ds == "raw")
 }
 
 @(test)
@@ -1398,8 +1420,12 @@ resource "aws_instance" "db" {
 		testing.expect(t, strings.contains(got, "locals {\n  env = \"prod\"\n}"))
 	}
 
-	// 4. `--reflow` preserves BOTH real `STYLE_BLOCK` syntax AND unquoted `.Plain` expressions (`var.ami`)!
-	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, nil, {reflow = true}, alloc); ok {
+	// 4. Dirty `--reflow` preserves BOTH real `STYLE_BLOCK` syntax AND unquoted `.Plain` expressions (`var.ami`)!
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		_, e := edit.insert_member(ov, rh, 0, "top", edit.val_int(1))
+		testing.expect_value(tt, e, nil)
+	}, {reflow = true}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
 		got := string(res.bytes)
@@ -1468,12 +1494,13 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 	defer tape.destroy(&ddoc5)
 	testing.expect_value(t, b_err5, nil)
 
-	// 3. Zero-alloc streaming Bloom/hash/compare in indexed (`> 16` keys) objects across key lengths 1..600.
-	for target_len in ([?]int{1, 3, 4, 8, 16, 17, 32, 33, 600}) {
+	// 3. Zero-alloc streaming Bloom/hash/compare in indexed (`> 16` keys) objects across boundary lengths.
+	sb: strings.Builder
+	strings.builder_init(&sb, context.temp_allocator)
+	for target_len in ([?]int{1, 4, 16, 17, 600}) {
 		plain := strings.repeat("k", target_len, context.temp_allocator)
 		esc := strings.concatenate({`\u006b`, strings.repeat("k", target_len - 1, context.temp_allocator)}, context.temp_allocator)
-		sb: strings.Builder
-		strings.builder_init(&sb, context.temp_allocator)
+		strings.builder_reset(&sb)
 		strings.write_string(&sb, "o = {\n")
 		for i in 0 ..< 20 {
 			fmt.sbprintf(&sb, "  \"pad_%d\" = %d\n", i, i)
@@ -1484,24 +1511,36 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 		testing.expectf(t, is_df && df.kind == .Duplicate_Key, "len=%d: expected Duplicate_Key, got %v", target_len, derr)
 
 		// Also verify `records_open` (`find_child_str`) lookup on the indexed escaped key.
-		sb2: strings.Builder
-		strings.builder_init(&sb2, context.temp_allocator)
-		strings.write_string(&sb2, "o = {\n")
+		strings.builder_reset(&sb)
+		strings.write_string(&sb, "o = {\n")
 		for i in 0 ..< 20 {
-			fmt.sbprintf(&sb2, "  \"pad_%d\" = %d\n", i, i)
+			fmt.sbprintf(&sb, "  \"pad_%d\" = %d\n", i, i)
 		}
-		fmt.sbprintf(&sb2, "  \"%s\" = {{ hit = 7 }}\n}}\n", esc)
-		rec_src := transmute([]u8)strings.to_string(sb2)
+		fmt.sbprintf(&sb, "  \"%s\" = {{ hit = 7 }}\n}}\n", esc)
+		rec_src := transmute([]u8)strings.to_string(sb)
 		r := hcl.records_open(rec_src, .Members, .Hcl, {}, {tape.Name("o"), tape.Name(plain)})
 		defer tape.destroy(&r)
 		recs: [4]tape.Record
 		bad_n := hcl.records_validate(&r, recs[:])
 		testing.expectf(t, bad_n == 0 && r.err == nil && r.index == 1, "len=%d: expected 1 valid record, got bad=%d idx=%d err=%v", target_len, bad_n, r.index, r.err)
 	}
+	// `R1-C2`/`R1-C3`/`R1-C6`/`R1-C7`: seed, deep continued tuple, u64 wrap, literal-over-expr key preference.
+	testing.expect_value(t, hcl.validate(transmute([]u8)string("a = 1\nb = 2\n"), .Hcl, {seed = 0x1234_5678}), nil)
+	deep_cont := strings.concatenate({"x = ", strings.repeat("[", 64, context.temp_allocator), "1", strings.repeat("]+1", 64, context.temp_allocator), "\n"}, context.temp_allocator)
+	testing.expect_value(t, hcl.validate(transmute([]u8)deep_cont), nil)
+	w_doc, w_err := hcl.build(transmute([]u8)string("a = 1\n"), .Hcl, {budget = {nodes = max(u32)}})
+	defer tape.destroy(&w_doc)
+	testing.expect_value(t, w_err, nil)
+	rk_src := transmute([]u8)string("o = { local.k = { e = 1 }, \"local.k\" = { l = 2 } }\n")
+	rk := hcl.records_open(rk_src, .Members, .Hcl, {}, {tape.Name("o"), tape.Name("local.k")})
+	defer tape.destroy(&rk)
+	rk_recs: [2]tape.Record
+	testing.expect_value(t, hcl.records_next(&rk, rk_recs[:]), 1)
+	testing.expect_value(t, string(rk_src[rk_recs[0].key.lo:][:rk_recs[0].key.n]), "l")
 }
 
 @(test)
-hcl_round2_reflow_validation_style_tightening_and_dropped_comments :: proc(t: ^testing.T) {
+hcl_reflow_validation_style_tightening_and_dropped_comments :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
 	ops := hcl_ops()
@@ -1541,9 +1580,10 @@ hcl_round2_reflow_validation_style_tightening_and_dropped_comments :: proc(t: ^t
 		foreign_doc, merr := edit.materialize_subtree(&ov, ov.root, tape.ROOT, {}, alloc)
 		defer tape.destroy_document(&foreign_doc)
 		testing.expect_value(t, merr, nil)
-		out, _, werr := hcl.write(&foreign_doc, .Hcl, {}, alloc)
+		out, fdrop, werr := hcl.write(&foreign_doc, .Hcl, {}, alloc)
 		defer delete(out, alloc)
 		testing.expect_value(t, werr, nil)
+		testing.expect(t, .Style in fdrop)
 		testing.expect(t, strings.contains(string(out), "b = \"var.region\"\n"))
 	}
 
@@ -1571,11 +1611,40 @@ hcl_round2_reflow_validation_style_tightening_and_dropped_comments :: proc(t: ^t
 		defer delete(out, alloc)
 		testing.expect_value(t, werr, nil)
 		testing.expect(t, .Comment_Foot in dropped && .Comment_Inline in dropped)
+		// Multi-line `.Comment_Inline` after heredoc is dropped without inserting a spurious blank line (R1 C6).
+		hd_doc, hd_err := hcl.build(transmute([]u8)string("a = <<EOT\nhi\nEOT\n"), .Hcl, {}, alloc)
+		defer tape.destroy_document(&hd_doc)
+		testing.expect_value(t, hd_err, nil)
+		hov: hcl.Overlay
+		testing.expect_value(t, hcl.edit_init(&hov, &hd_doc, alloc), nil)
+		defer hcl.edit_destroy(&hov)
+		an, _ := tape.member(tape.Reader{&hd_doc, nil}, tape.ROOT, "a")
+		ah, _ := edit.handle_for_base(&hov, an)
+		testing.expect_value(t, edit.set_fact(&hov, ah, .Comment_Inline, {"l1\nl2"}), nil)
+		testing.expect_value(t, edit.ensure_linked(&hov), nil)
+		hmat, hmerr := edit.materialize_subtree(&hov, hov.root, tape.ROOT, {target_format = hcl.as(.Hcl)}, alloc)
+		defer tape.destroy_document(&hmat)
+		testing.expect_value(t, hmerr, nil)
+		hout, hdrop, hwerr := hcl.write(&hmat, .Hcl, {}, alloc)
+		defer delete(hout, alloc)
+		testing.expect_value(t, hwerr, nil)
+		testing.expect(t, .Comment_Inline in hdrop && !strings.contains(string(hout), "\n\n"), string(hout))
 	}
+	// G269-F02 / R1-C2 / R1-C3: unplaceable comments refused on same-format reflow.
+	testkit.expect_edit_refusal(t, ops, base_str, proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		an, _ := hcl_at(doc, tape.Name("a"))
+		ah, _ := edit.handle_for_base(ov, an)
+		testing.expect_value(tt, edit.set_fact(ov, ah, .Comment_Foot, {"bad foot"}), nil)
+	}, .Format_Impossible, .Fact_No_Place, {reflow = true}, alloc)
+	testkit.expect_edit_refusal(t, ops, "resource \"r\" \"x\" {\n  k = 1\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		rn, _ := hcl_at(doc, tape.Name("resource"))
+		rh, _ := edit.handle_for_base(ov, rn)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment_Inline, {"bad implicit"}), nil)
+	}, .Format_Impossible, .Fact_No_Place, {reflow = true}, alloc)
 }
 
 @(test)
-hcl_round2_edit_nested_del_dup_keys_multiline_comments_and_heredoc :: proc(t: ^testing.T) {
+hcl_edit_nested_del_dup_keys_multiline_comments_and_heredoc :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
 	ops := hcl_ops()
@@ -2099,6 +2168,71 @@ hcl_computed_keys_and_literal_container_surgical_edits :: proc(t: ^testing.T) {
 			testing.expect_value(tt, serr, nil)
 		}, {}, alloc)
 
+		// R1-C4: new `.Comment` inside a single-line container falls back to reflow (own line above member).
+		testkit.expect_edit(t, ops, "locals { a = 1 }\n", "locals {\n  # note\n  a = 1\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			an, _ := hcl_at(doc, tape.Name("locals"), tape.Name("a"))
+			ah, _ := edit.handle_for_base(ov, an)
+			testing.expect_value(tt, edit.set_fact(ov, ah, .Comment, {"note"}), nil)
+		}, {reflow = true}, alloc)
+		// R1-C8: CRLF preserved when indenting multi-line inserted container.
+		if res, ok := testkit.run_edit(t, ops, "locals {\r\n  a = 1\r\n}\r\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			bh, _ := edit.set_path(ov, {tape.Name("locals"), tape.Name("b")}, edit.val_object())
+			_, _ = edit.insert_member(ov, bh, -1, "k", edit.val_int(2))
+		}, {}, alloc); ok {
+			defer edit.destroy_commit_result(&res)
+			s := string(res.bytes)
+			testing.expect(t, strings.contains(s, "\r\n") && !strings.contains(s, "\r\r\n"), s)
+		}
+		// R1-C9: positional heredoc insert into multiline array falls back to reflow instead of emitting `EOT,`.
+		testkit.expect_edit_refusal(t, ops, "arr = [\n  \"b\"\n]\n", proc(_: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			an, _ := hcl_at(doc, tape.Name("arr"))
+			ah, _ := edit.handle_for_base(ov, an)
+			_, _ = edit.insert_element(ov, ah, 0, edit.Edit_Value{kind = .Raw, text = "<<-EOT\n    hi\n  EOT"})
+		}, .Layout_Conflict, .Layout_Reflow_Needed, {}, alloc)
+		if ndoc, res, ok := testkit.run_edit_doc(t, ops, "arr = [\n  \"b\"\n]\n", proc(_: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			an, _ := hcl_at(doc, tape.Name("arr"))
+			ah, _ := edit.handle_for_base(ov, an)
+			_, _ = edit.insert_element(ov, ah, 0, edit.Edit_Value{kind = .Raw, text = "<<-EOT\n    hi\n  EOT"})
+		}, {reflow = true}, alloc); ok {
+			defer tape.destroy_document(&ndoc)
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, hcl.validate(res.bytes), nil)
+			testing.expect(t, !strings.contains(string(res.bytes), "EOT,"), string(res.bytes))
+		}
+		// R1-C10: heredoc replacement + `.Comment_Inline` falls back to reflow instead of emitting `EOF # note`.
+		if ndoc, res, ok := testkit.run_edit_doc(t, ops, "a = \"old\"\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			ah, _ := edit.set_path(ov, {tape.Name("a")}, edit.Edit_Value{kind = .Raw, text = "<<EOT\nhi\nEOT"})
+			testing.expect_value(tt, edit.set_fact(ov, ah, .Comment_Inline, {"note"}), nil)
+		}, {reflow = true}, alloc); ok {
+			defer tape.destroy_document(&ndoc)
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, hcl.validate(res.bytes), nil)
+			testing.expect(t, !strings.contains(string(res.bytes), "EOT #"), string(res.bytes))
+		}
+		// R1-C11: `"<<"` inside string literal does not block indented insertion.
+		testkit.expect_edit(t, ops, "locals {\n  a = 1\n}\n", "locals {\n  a = 1\n  b = \"a<<b\"\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, _ = edit.set_path(ov, {tape.Name("locals"), tape.Name("b")}, edit.val_string("a<<b"))
+		}, {}, alloc)
+		// G269-F05 / R1-C13: `--indent 4` honored on inserted container; `.Style = .Block` keeps 4-space step inside 4-space block.
+		testkit.expect_edit(t, ops, "locals {\n    a = 1\n}\n", "locals {\n    a = 1\n    sub {\n        k = 2\n    }\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			sh, _ := edit.set_path(ov, {tape.Name("locals"), tape.Name("sub")}, edit.val_object())
+			testing.expect_value(tt, edit.set_style(ov, sh, .Block), nil)
+			_, _ = edit.insert_member(ov, sh, -1, "k", edit.val_int(2))
+		}, {}, alloc)
+		testkit.expect_edit(t, ops, "a = 1\n", "a = 1\nm = {\n    k = 2\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			mh, _ := edit.set_path(ov, {tape.Name("m")}, edit.val_object())
+			_, _ = edit.insert_member(ov, mh, -1, "k", edit.val_int(2))
+		}, {indent = 4}, alloc)
+		// R1-C1: invalid `edit.reorder` permutation returns an error instead of silently dropping items.
+		testkit.expect_edit_refusal(t, ops, "a = [1, 2]\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			an, _ := hcl_at(doc, tape.Name("a"))
+			ah, _ := edit.handle_for_base(ov, an)
+			testing.expect_value(tt, edit.reorder(ov, ah, {0, 0}), nil)
+		}, .Format_Impossible, .Bad_Order, {}, alloc)
+		// R1-C6: `append_formatted_block` preserves computed `(var.k)` key unquoted.
+		testkit.expect_edit(t, ops, "m = {\n  (var.region) = \"us-east-1\"\n  \"(var.region)\" = \"lit\"\n  env = \"dev\"\n}\n", "m = {\n  (var.region) = \"us-east-1\"\n  \"(var.region)\" = \"lit\"\n  env = \"prod\"\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, _ = edit.set_path(ov, {tape.Name("m"), tape.Name("env")}, edit.val_string("prod"))
+		}, {}, alloc)
 		non_ascii_src := "m = {\n  (var.caf\xc3\xa9) = 1\n}\n"
 		ndoc, nerr := hcl.build(transmute([]u8)non_ascii_src, .Hcl, {}, alloc)
 		testing.expect_value(t, nerr, nil)

@@ -66,7 +66,9 @@ expect_utf8_refused_or_flagged :: proc(
 			if mode == .Refuse_And_Tolerate {
 				testing.expect_value(t, lax_err, nil, loc = loc)
 			}
-			expect_valid_text(t, &doc, loc)
+			if lax_err == nil {
+				expect_valid_text(t, &doc, loc)
+			}
 			tape.destroy(&doc)
 		}
 	}

@@ -216,19 +216,15 @@ read_on_whitespace_past_ignored_tags :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		doc, err := html.build(transmute([]u8)c.src, .Html, {}, context.temp_allocator)
-		testing.expect_value(t, err, nil)
 		ov: html.Overlay
-		testing.expect_value(t, html.edit_init(&ov, &doc, context.temp_allocator), nil)
+		testing.expect(t, err == nil && html.edit_init(&ov, &doc, context.temp_allocator) == nil)
 		_, serr := edit.set_path(&ov, c.steps, edit.val_string(c.value))
-		testing.expect_value(t, serr, nil)
 		res, cerr := html.commit(&ov, nil, {}, context.temp_allocator)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, string(res.bytes), c.want)
+		testing.expect(t, serr == nil && cerr == nil && string(res.bytes) == c.want)
 		dem, _ := tape.demand_of({c.steps}, allocator = context.temp_allocator)
 		read_doc, rerr := html.scan(res.bytes, &dem, .Html, {}, {}, context.temp_allocator)
-		testing.expect_value(t, rerr, nil)
 		ans_node, pres, has := tape.answer({&read_doc, nil}, 0, 0)
-		testing.expectf(t, has && pres == .Found && testkit.scalar_text(&read_doc, ans_node) == c.value, "%q reads back other than %q", string(res.bytes), c.value)
+		testing.expectf(t, rerr == nil && has && pres == .Found && testkit.scalar_text(&read_doc, ans_node) == c.value, "%q reads back other than %q", string(res.bytes), c.value)
 	}
 }
 
@@ -249,56 +245,37 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 		state: u64,
 	}
 	pick :: proc(g: ^Gen, n: int) -> int {
-		g.state ~= g.state << 13
-		g.state ~= g.state >> 7
-		g.state ~= g.state << 17
+		g.state ~= g.state << 13; g.state ~= g.state >> 7; g.state ~= g.state << 17
 		return int(g.state % u64(n))
 	}
 	grow :: proc(g: ^Gen, shp, depth: int) {
-		shapes := SHAPES
+		shapes, openers := SHAPES, OPENERS
 		s := shapes[shp]
 		strings.write_string(&g.b, s.open)
 		for _ in 0 ..< 1 + pick(g, 2) {
-			if s.inner < 0 || depth >= 3 {
-				strings.write_string(&g.b, "a" if pick(g, 2) == 0 else "b")
-				continue
-			}
-			openers := OPENERS
+			if s.inner < 0 || depth >= 3 { strings.write_string(&g.b, "a" if pick(g, 2) == 0 else "b"); continue }
 			grow(g, openers[pick(g, len(openers))] if s.inner == 0 else s.inner, depth + 1)
 		}
-		if pick(g, 2) == 0 {
-			strings.write_string(&g.b, s.close)
-		}
+		if pick(g, 2) == 0 { strings.write_string(&g.b, s.close) }
 	}
 	names :: proc(doc: ^tape.Document, v: tape.Node_Index, into: ^[dynamic]string) {
-		if doc.nodes[v].kind != .Object {
-			return
-		}
+		if doc.nodes[v].kind != .Object { return }
 		r := reader(doc)
 		c, _, _ := tape.children(r, v, context.temp_allocator)
 		for {
 			kn, child_v, p := tape.next_child(r, &c, .Group)
-			if p != .Found {
-				break
-			}
-			append(into, testkit.scalar_text(doc, kn))
-			names(doc, child_v, into)
+			if p != .Found { break }
+			append(into, testkit.scalar_text(doc, kn)); names(doc, child_v, into)
 		}
 	}
 	members :: proc(doc: ^tape.Document, v: tape.Node_Index, into: ^[dynamic]tape.Node_Index) {
-		if doc.nodes[v].kind != .Object {
-			return
-		}
+		if doc.nodes[v].kind != .Object { return }
 		r := reader(doc)
 		c, _, _ := tape.children(r, v, context.temp_allocator)
 		for {
 			kn, child_v, p := tape.next_child(r, &c, .Group)
-			if p != .Found {
-				break
-			}
-			if testkit.scalar_text(doc, kn) != tape.TEXT_KEY {
-				append(into, child_v)
-			}
+			if p != .Found { break }
+			if testkit.scalar_text(doc, kn) != tape.TEXT_KEY { append(into, child_v) }
 			members(doc, child_v, into)
 		}
 	}
@@ -760,20 +737,28 @@ html_edit_grouped_replace_and_li_reverse :: proc(t: ^testing.T) {
 		},
 	)
 
-	// 2. Replacing grouped `<p class="x">` elements with fresh values drops stale base attributes on `occ[0]`.
-	expect_edited(
-		t,
-		`<div><p class="x">a</p><p class="y">b</p></div>`,
-		`<div><p>1</p><p>2</p></div>`,
-		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
-			div := at_node(d, "div")
-			p0, _ := nth_member(d, div, "p", 0)
-			h0 := edit.handle_for_base(ov, p0) or_return
-			e0 := edit.new_node(ov, edit.val_string("1")) or_return
-			e1 := edit.new_node(ov, edit.val_string("2")) or_return
-			return edit.set(ov, h0, edit.val_array({e0, e1}))
-		},
-	)
+	expect_edited(t, `<div><p class="x">a</p><p class="y">b</p></div>`, `<div><p>1</p><p>2</p></div>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
+		p0, _ := nth_member(d, at_node(d, "div"), "p", 0)
+		h0 := edit.handle_for_base(ov, p0) or_return
+		e0 := edit.new_node(ov, edit.val_string("1")) or_return
+		e1 := edit.new_node(ov, edit.val_string("2")) or_return
+		return edit.set(ov, h0, edit.val_array({e0, e1}))
+	})
+	// Foreign edit read-back keeps enclosing namespace (G065-F02).
+	expect_edited(t, `<svg><g></g></svg>`, `<svg><g><input></input><style>a &lt;b</style></g></svg>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
+		hg := edit.handle_for_base(ov, at_node(d, "svg", "g")) or_return
+		hn := edit.new_node(ov, edit.val_null()) or_return
+		hs := edit.new_node(ov, edit.val_string("a <b")) or_return
+		return edit.set(ov, hg, edit.val_object({{key = "input", value = hn}, {key = "style", value = hs}}))
+	})
+	// insert_member with array value expands in verify_container_delta (G271-F01).
+	expect_edited(t, `<div><p>a</p></div>`, `<div><p>a</p><span>1</span><span>2</span></div>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
+		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		e0 := edit.new_node(ov, edit.val_string("1")) or_return
+		e1 := edit.new_node(ov, edit.val_string("2")) or_return
+		_, err := edit.insert_member(ov, hdiv, -1, "span", edit.val_array({e0, e1}))
+		return err
+	})
 }
 
 

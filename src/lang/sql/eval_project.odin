@@ -6,7 +6,7 @@ import "stury:lib/query"
 // Inserts `k -> v` into `dst`, disambiguating duplicate keys with `_2`, `_3`, ... so `SELECT *`
 // across joined tables or repeated columns never silently overwrites an earlier column.
 // Consumes `k` and `v` on both success and failure.
-@(private = "file")
+@(private)
 object_put_unique :: proc(h: ^query.Heap, dst: ^query.Value, k, v: query.Value) -> query.Status {
 	base := query.text_of(k)
 	ex, est := query.member(h, dst^, base)
@@ -66,13 +66,23 @@ object_put_unique :: proc(h: ^query.Heap, dst: ^query.Value, k, v: query.Value) 
 
 // Wraps `val` into a single-entry object `{col: val}`, consuming `val` on both success and failure.
 @(private)
-wrap_single_col_object :: proc(h: ^query.Heap, col: string, val: query.Value) -> (obj: query.Value, st: query.Status) {
+wrap_single_col_object :: proc(h: ^query.Heap, col: string, val: query.Value, copy_key := false) -> (obj: query.Value, st: query.Status) {
 	obj, st = query.make_object(h, 1)
 	if st != .Ok {
 		query.release(h, val)
 		return query.ABSENT, st
 	}
-	st = query.object_put(h, &obj, query.text_borrowed(col), val)
+	k := query.text_borrowed(col)
+	if copy_key {
+		kst: query.Status
+		k, kst = query.text_value(h, col)
+		if kst != .Ok {
+			query.release(h, val)
+			query.release(h, obj)
+			return query.ABSENT, kst
+		}
+	}
+	st = query.object_put(h, &obj, k, val)
 	if st != .Ok {
 		query.release(h, obj)
 		return query.ABSENT, st
@@ -83,14 +93,14 @@ wrap_single_col_object :: proc(h: ^query.Heap, col: string, val: query.Value) ->
 // Shared capture helper for CTEs, subqueries, LATERAL derived tables, and table-valued `~<lang>` embeds.
 @(private)
 Row_Capture :: struct {
-	h:            ^query.Heap,
-	dst:          ^[dynamic]query.Value,
-	col_aliases:  []string,
-	wrap_single:  bool, // wrap every emitted value into `{col_aliases[0]: v}` even if object (for table embeds)
-	strict_cols:  bool, // reject rows whose column count differs from `len(col_aliases)`
-	col_mismatch: bool,
-	oom:          bool,
-	tainted:      bool,
+	h:                ^query.Heap,
+	dst:              ^[dynamic]query.Value,
+	col_aliases:      []string,
+	copy_col_aliases: bool, // copy alias strings into `h` when caller frees alias storage before rows expire
+	strict_cols:      bool, // reject rows whose column count differs from `len(col_aliases)`
+	col_mismatch:     bool,
+	oom:              bool,
+	tainted:          bool,
 }
 
 @(private)
@@ -98,14 +108,7 @@ row_capture_emit :: proc(raw: rawptr, v: query.Value) -> bool {
 	c := (^Row_Capture)(raw)
 	row := v
 	if len(c.col_aliases) > 0 {
-		if c.wrap_single && len(c.col_aliases) == 1 {
-			wobj, wst := wrap_single_col_object(c.h, c.col_aliases[0], v)
-			if wst != .Ok {
-				if c.h.tainted { c.tainted = true } else { c.oom = true }
-				return false
-			}
-			row = wobj
-		} else if query.type_of(v) == .Object {
+		if query.type_of(v) == .Object {
 			n := query.length_of(c.h, v)
 			if c.h.tainted {
 				query.release(c.h, v)
@@ -149,9 +152,22 @@ row_capture_emit :: proc(raw: rawptr, v: query.Value) -> bool {
 				put_k := fk
 				if fi < len(c.col_aliases) {
 					query.release(c.h, fk)
-					put_k = query.text_borrowed(c.col_aliases[fi])
+					if c.copy_col_aliases {
+						kst: query.Status
+						put_k, kst = query.text_value(c.h, c.col_aliases[fi])
+						if kst != .Ok {
+							query.release(c.h, fv)
+							query.cursor_close(&cur)
+							query.release(c.h, obj)
+							query.release(c.h, v)
+							if c.h.tainted { c.tainted = true } else { c.oom = true }
+							return false
+						}
+					} else {
+						put_k = query.text_borrowed(c.col_aliases[fi])
+					}
 				}
-				if query.object_put(c.h, &obj, put_k, fv) != .Ok {
+				if object_put_unique(c.h, &obj, put_k, fv) != .Ok {
 					query.cursor_close(&cur)
 					query.release(c.h, obj)
 					query.release(c.h, v)
@@ -168,7 +184,7 @@ row_capture_emit :: proc(raw: rawptr, v: query.Value) -> bool {
 			c.col_mismatch = true
 			return false
 		} else if len(c.col_aliases) == 1 {
-			wobj, wst := wrap_single_col_object(c.h, c.col_aliases[0], v)
+			wobj, wst := wrap_single_col_object(c.h, c.col_aliases[0], v, c.copy_col_aliases)
 			if wst != .Ok {
 				if c.h.tainted { c.tainted = true } else { c.oom = true }
 				return false

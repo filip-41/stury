@@ -26,11 +26,8 @@ Check_Error :: struct {
 // `sink_destroy`. A zero `Sink` takes the checker's allocator on first use. A copied `Sink` shares the arena, so only
 // one copy is destroyed.
 Sink :: struct {
-	entries:     [dynamic]Check_Error,
-	allocator:   runtime.Allocator,
-	arena:       mem.Dynamic_Arena,
-	arena_ready: bool,
-	oom:         bool,
+	entries: [dynamic]Check_Error,
+	using _: rules.Sink_Base,
 }
 
 // With a sink, `err` is the sink's first entry after ordering and lives in the sink's arena. Without one, `err` is the
@@ -70,15 +67,14 @@ sink_init :: proc(s: ^Sink, allocator := context.allocator) {
 sink_destroy :: proc(s: ^Sink) {
 	if s == nil { return }
 	delete(s.entries)
-	if s.arena_ready { mem.dynamic_arena_destroy(&s.arena) }
+	rules.sink_base_destroy(s)
 	s^ = {}
 }
 
 sink_clear :: proc(s: ^Sink) {
 	if s == nil { return }
 	clear(&s.entries)
-	if s.arena_ready { mem.dynamic_arena_reset(&s.arena) }
-	s.oom = false
+	rules.sink_base_reset(s)
 }
 
 // Appends `e` to `s`, cloning its strings and steps into the sink arena so
@@ -117,15 +113,9 @@ sink_push_error :: proc(s: ^Sink, e: Check_Error) -> bool {
 
 @(private)
 sink_ensure :: proc(s: ^Sink, fallback: runtime.Allocator) -> runtime.Allocator {
-	if s.allocator.procedure == nil {
-		s.allocator = fallback
-		s.entries.allocator = fallback
-	}
-	if !s.arena_ready {
-		mem.dynamic_arena_init(&s.arena, s.allocator, s.allocator)
-		s.arena_ready = true
-	}
-	return mem.dynamic_arena_allocator(&s.arena)
+	a, bound := rules.sink_base_ensure(s, fallback)
+	if bound { s.entries.allocator = fallback }
+	return a
 }
 
 // Drops the entries past the first `count`, keeping their strings in the arena, without a context.
@@ -236,17 +226,12 @@ error_message_parts :: proc "contextless" (e: Check_Error) -> (prefix, detail: s
 	if e.kind == .Foreign_Key && e.expected != "" {
 		return "foreign key constraint failed: ", e.expected, false
 	}
-	if e.kind == .Not_Unique && e.keyword == "primaryKey" {
+	if e.kind == .Not_Unique && (e.keyword == "primaryKey" || e.keyword == "uniqueKeys") {
+		base := "duplicate primary key value" if e.keyword == "primaryKey" else "duplicate unique key value"
 		if e.expected != "" {
-			return "duplicate primary key value: ", e.expected, false
+			return "duplicate primary key value: " if e.keyword == "primaryKey" else "duplicate unique key value: ", e.expected, false
 		}
-		return "duplicate primary key value", "", false
-	}
-	if e.kind == .Not_Unique && e.keyword == "uniqueKeys" {
-		if e.expected != "" {
-			return "duplicate unique key value: ", e.expected, false
-		}
-		return "duplicate unique key value", "", false
+		return base, "", false
 	}
 	if e.kind == .Not_Allowed && e.keyword == "false" {
 		if len(e.keyword_path) > 0 {
@@ -269,6 +254,35 @@ error_message_parts :: proc "contextless" (e: Check_Error) -> (prefix, detail: s
 	}
 	if detail == "" { detail = m.fallback }
 	return m.prefix, detail, detail != "" && m.detail == .Quoted_Expected
+}
+
+@(private = "file", require_results)
+error_message_alloc :: proc(prefix, detail: string, quoted, has_actual: bool, actual_type: string, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+	if detail == "" && !has_actual {
+		out, err := strings.clone(prefix, allocator)
+		if err != nil || (len(prefix) > 0 && len(out) < len(prefix)) { return "", .Out_Of_Memory }
+		return out, nil
+	}
+	parts: [5]string
+	n := 1
+	parts[0] = prefix
+	if quoted {
+		parts[n] = " \""
+		parts[n + 1] = detail
+		parts[n + 2] = "\""
+		n += 3
+	} else {
+		parts[n] = detail
+		n += 1
+	}
+	if has_actual {
+		parts[n] = ", got "
+		parts[n + 1] = actual_type
+		n += 2
+	}
+	out, err := strings.concatenate(parts[:n], allocator)
+	if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
+	return out, nil
 }
 
 // Formats `e` into stack buffer `buf` when it fits (`owned = false`), falling back to `allocator` (`owned = true`).
@@ -295,7 +309,7 @@ error_message_buf :: proc(e: Check_Error, buf: []u8, allocator := context.alloca
 		}
 		return string(buf[:n]), false, nil
 	}
-	msg, err := error_message(e, allocator, actual_type)
+	msg, err := error_message_alloc(prefix, detail, quoted, has_actual, actual_type, allocator)
 	return msg, err == nil, err
 }
 
@@ -304,22 +318,5 @@ error_message_buf :: proc(e: Check_Error, buf: []u8, allocator := context.alloca
 @(require_results)
 error_message :: proc(e: Check_Error, allocator := context.allocator, actual_type := "") -> (string, runtime.Allocator_Error) {
 	prefix, detail, quoted := error_message_parts(e)
-	if e.kind == .Wrong_Kind && actual_type != "" {
-		out, err := strings.concatenate({prefix, detail, ", got ", actual_type}, allocator)
-		if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
-		return out, nil
-	}
-	if detail == "" {
-		out, err := strings.clone(prefix, allocator)
-		if err != nil || (len(prefix) > 0 && len(out) < len(prefix)) { return "", .Out_Of_Memory }
-		return out, nil
-	}
-	if quoted {
-		out, err := strings.concatenate({prefix, " \"", detail, "\""}, allocator)
-		if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
-		return out, nil
-	}
-	out, err := strings.concatenate({prefix, detail}, allocator)
-	if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
-	return out, nil
+	return error_message_alloc(prefix, detail, quoted, e.kind == .Wrong_Kind && actual_type != "", actual_type, allocator)
 }

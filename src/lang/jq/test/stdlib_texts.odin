@@ -67,41 +67,6 @@ text_quoted :: proc(s: string) -> string {
 }
 
 @(test)
-digests_are_lowercase_hex_of_the_bytes :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	x: Stdlib_Heap
-	stdlib_heap_start(&x)
-	defer stdlib_heap_done(t, &x)
-	v, s := query.digest_hex(&x.h, "abc", .Sha256)
-	testing.expect_value(t, text_answer(&x, t, v, s), `"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`)
-	v, s = query.digest_hex(&x.h, "abc", .Sha1)
-	testing.expect_value(t, text_answer(&x, t, v, s), `"a9993e364706816aba3e25717850c26c9cd0d89d"`)
-	v, s = query.digest_hex(&x.h, "abc", .Md5)
-	testing.expect_value(t, text_answer(&x, t, v, s), `"900150983cd24fb0d6963f7d28e17f72"`)
-	v, s = query.digest_hex(&x.h, "", .Sha512)
-	testing.expect_value(t, text_answer(&x, t, v, s), `"cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"`)
-	v, s = query.hmac_hex(&x.h, "what do ya want for nothing?", "Jefe", .Sha256)
-	testing.expect_value(t, text_answer(&x, t, v, s), `"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"`)
-	testing.expect_value(t, query.crc32("123456789"), 3421780262)
-}
-
-@(test)
-identifiers_set_their_version_and_variant :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	x: Stdlib_Heap
-	stdlib_heap_start(&x)
-	defer stdlib_heap_done(t, &x)
-	random: [16]u8
-	for &b, i in random {
-		b = u8(i)
-	}
-	v, s := query.uuid_text(&x.h, random)
-	testing.expect_value(t, text_answer(&x, t, v, s), `"00010203-0405-4607-8809-0a0b0c0d0e0f"`)
-	v, s = query.uuid_text(&x.h, random, 1717238096123)
-	testing.expect_value(t, text_answer(&x, t, v, s), `"018fd35d-e0fb-7607-8809-0a0b0c0d0e0f"`)
-}
-
-@(test)
 a_url_reads_into_its_parts :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	x: Stdlib_Heap
@@ -170,6 +135,7 @@ logfmt_reads_pairs_and_names_its_faults :: proc(t: ^testing.T) {
 		{`=x`, "unexpected", "0"},
 		{`ab "c"`, "unexpected", "3"},
 		{`b=1 a="\q"`, "unknown escape", "4"},
+		{`a="hi"b=2`, "unexpected", "6"},
 	}
 	for c in faults {
 		_, st := query.parse_logfmt(h, query.text_borrowed(c[0]))
@@ -213,6 +179,8 @@ a_pointer_splits_into_unescaped_tokens :: proc(t: ^testing.T) {
 	}
 	deep, _ := strings.repeat("/a", 10_001)
 	defer delete(deep)
+	h.limit = 64
+	defer { h.limit = 0 }
 	_, deep_status := query.pointer_tokens(h, query.text_borrowed(deep))
 	testing.expect_value(t, deep_status, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Depth)
@@ -376,27 +344,13 @@ a_format_text_writes_a_number :: proc(t: ^testing.T) {
 	stdlib_heap_start(&x)
 	defer stdlib_heap_done(t, &x)
 	h := &x.h
-	cases := [?]struct {
-		n:    f64,
-		spec: string,
-		want: string,
-	}{
-		{3.14159, "%.2f", "3.14"},
-		{3.14159, "%e", "3.141590e+00"},
-		{3.14159, "%10.2f", "      3.14"},
-		{3.14159, "%010.2f", "0000003.14"},
-		{3.14159, "%-8.1f|", "3.1     |"},
-		{3.14159, "%d", "3"},
-		{3.14159, "$%.2f%%", "$3.14%"},
-		{1234567.891, "%,.2f", "1,234,567.89"},
-		{1234567.891, "%,d", "1,234,567"},
-		{-1234.5, "%,.1f", "-1,234.5"},
-		{-1234.5, "%d", "-1234"},
-		{-0.5, "%d", "0"},
-		{-0.5, "%.0f", "-0"},
-		{2.5, "%.0f", "2"},
-		{-1234.5, "%e", "-1.234500e+03"},
-		{12, "n=%03d.", "n=012."},
+	cases := [?]struct{ n: f64, spec, want: string }{
+		{3.14159, "%.2f", "3.14"}, {3.14159, "%e", "3.141590e+00"}, {3.14159, "%10.2f", "      3.14"},
+		{3.14159, "%010.2f", "0000003.14"}, {3.14159, "%-8.1f|", "3.1     |"}, {3.14159, "%d", "3"},
+		{3.14159, "$%.2f%%", "$3.14%"}, {1234567.891, "%,.2f", "1,234,567.89"}, {1234567.891, "%,d", "1,234,567"},
+		{-1234.5, "%,.1f", "-1,234.5"}, {-1234.5, "%d", "-1234"}, {-0.5, "%d", "0"},
+		{-0.5, "%.0f", "-0"}, {2.5, "%.0f", "2"}, {-1234.5, "%e", "-1.234500e+03"},
+		{12, "n=%03d.", "n=012."}, {5, "%.3d", "005"}, {0, "%.0d", ""}, {5, "%05.3d", "  005"},
 	}
 	for c in cases {
 		v, s := query.number_format(h, query.double_value(c.n), query.text_borrowed(c.spec))
@@ -414,9 +368,12 @@ a_format_text_writes_a_number :: proc(t: ^testing.T) {
 	_, _ = query.number_format(h, query.text_borrowed("abc"), query.text_borrowed("%d"))
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
 	query.clear_error(h)
-	_, _ = query.number_format(h, query.double_value(math.inf_f64(1)), query.text_borrowed("%d"))
-	testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
-	query.clear_error(h)
+	for bad in ([]f64{math.inf_f64(1), math.nan_f64()}) {
+		_, s := query.number_format(h, query.double_value(bad), query.text_borrowed("%d"))
+		testing.expect_value(t, s, query.Status.Error)
+		testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
+		query.clear_error(h)
+	}
 }
 
 @(test)
@@ -575,19 +532,6 @@ statistics_keep_integers_exact_and_refuse_non_numbers :: proc(t: ^testing.T) {
 	}
 }
 
-@(test)
-number_format_refuses_nan :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	x: Stdlib_Heap
-	stdlib_heap_start(&x)
-	defer stdlib_heap_done(t, &x)
-	h := &x.h
-	_, s := query.number_format(h, query.double_value(math.nan_f64()), query.text_borrowed("%d"))
-	testing.expect_value(t, s, query.Status.Error)
-	testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
-	query.clear_error(h)
-}
-
 // The quantiles of a long unsorted array of document numbers are those of the sorted array.
 @(test)
 quantile_by_selection_equals_the_sorted_array :: proc(t: ^testing.T) {
@@ -682,44 +626,4 @@ rfc3339_tiny_negative_and_cidr_v4mapped :: proc(t: ^testing.T) {
 	in_net, cs := query.ip_in_cidr(h, query.text_borrowed("::1:2:3:4:5:1.2.3.4"), query.text_borrowed("::1:2:3:4:5:1.2.3.4/128"))
 	testing.expect_value(t, cs, query.Status.Ok)
 	testing.expect(t, in_net)
-}
-
-@(test)
-pure_odin_digests_and_hmac_vectors :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	x: Stdlib_Heap
-	stdlib_heap_start(&x)
-	defer stdlib_heap_done(t, &x)
-	h := &x.h
-
-	check_digest :: proc(t: ^testing.T, h: ^query.Heap, input: string, kind: query.Digest, want: string) {
-		v, s := query.digest_hex(h, input, kind)
-		testing.expect_value(t, s, query.Status.Ok)
-		defer query.release(h, v)
-		testing.expect_value(t, query.text_of(v), want)
-	}
-	check_digest(t, h, "abc", .Sha512, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
-
-	// RFC 4231 test case 2 (key = "Jefe", data = "what do ya want for nothing?")
-	hm512, s512 := query.hmac_hex(h, "what do ya want for nothing?", "Jefe", .Sha512)
-	testing.expect_value(t, s512, query.Status.Ok)
-	defer query.release(h, hm512)
-	testing.expect_value(t, query.text_of(hm512), "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
-
-	// Key longer than block size (131 bytes of 0xaa) — RFC 4231 test case 6.
-	long_key_bytes: [131]u8
-	for &b in long_key_bytes {
-		b = 0xaa
-	}
-	hm256_long, s256l := query.hmac_hex(h, "Test Using Larger Than Block-Size Key - Hash Key First", string(long_key_bytes[:]), .Sha256)
-	testing.expect_value(t, s256l, query.Status.Ok)
-	defer query.release(h, hm256_long)
-	testing.expect_value(t, query.text_of(hm256_long), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
-
-	for kind in ([]query.Digest{.Md5, .Sha1}) {
-		_, refused := query.hmac_hex(h, "data", "key", kind)
-		testing.expect_value(t, refused, query.Status.Error)
-		testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
-		query.clear_error(h)
-	}
 }

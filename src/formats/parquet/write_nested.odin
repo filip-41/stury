@@ -1,7 +1,6 @@
 package parquet
 
 import "base:runtime"
-import "core:strings"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -20,27 +19,6 @@ PARQUET_NESTED_INFER_CFG :: ops_write.Columnar_Infer_Config{
 	nested                 = .Allow,
 }
 
-// Marks any struct child that appeared in fewer than `parent.non_null_count` instances as nullable (iterative).
-@(private = "file", require_results)
-columnar_finalize_nullability :: proc(root: ^ops_write.Columnar_Node, work: ^[dynamic]^ops_write.Columnar_Node) -> runtime.Allocator_Error {
-	clear(work)
-	append(work, root) or_return
-	for len(work^) > 0 {
-		n := pop(work)
-		if n.kind == .Struct {
-			for c in n.children {
-				if c.occ_count < n.non_null_count {
-					c.nullable = true
-				}
-				append(work, c) or_return
-			}
-		} else if n.kind == .List && n.elem != nil {
-			append(work, n.elem) or_return
-		}
-	}
-	return nil
-}
-
 @(private = "file", require_results)
 materialize_inferred_children :: proc(
 	root: ^ops_write.Columnar_Node,
@@ -54,131 +32,42 @@ materialize_inferred_children :: proc(
 	}
 	for len(work^) > 0 {
 		n := pop(work)
-		name_cp: string
-		if len(n.name) > 0 {
-			name_cp = strings.clone(n.name, a) or_return
-		}
 		rep := Repetition_Type.Optional if (n.nullable || !n.seen || n.kind == .Null) else .Required
 
 		if !n.seen || n.kind == .Null {
-			if _, err := append(out, Schema_Element{
-				name       = name_cp,
-				has_type   = true,
-				phys_type  = .Int32,
-				repetition = .Optional,
-				converted  = .None,
-			}); err != nil {
-				delete(name_cp, a)
-				return err
-			}
+			push_schema_elem(out, n.name, {has_type = true, phys_type = .Int32, repetition = .Optional, converted = .None}, a) or_return
 			continue
 		}
 
 		#partial switch n.kind {
 		case .Boolean:
-			if _, err := append(out, Schema_Element{
-				name       = name_cp,
-				has_type   = true,
-				phys_type  = .Boolean,
-				repetition = rep,
-				converted  = .None,
-			}); err != nil {
-				delete(name_cp, a)
-				return err
-			}
+			push_schema_elem(out, n.name, {has_type = true, phys_type = .Boolean, repetition = rep, converted = .None}, a) or_return
 		case .Int64:
-			se := Schema_Element{
-				name       = name_cp,
-				has_type   = true,
-				phys_type  = .Int64,
-				repetition = rep,
-				converted  = .None,
-			}
+			se := Schema_Element{has_type = true, phys_type = .Int64, repetition = rep, converted = .None}
 			if n.num == .Uint {
 				se.converted = .Uint_64
 				se.logical = {kind = .Integer, bit_width = 64, is_signed = false}
 			}
-			if _, err := append(out, se); err != nil {
-				delete(name_cp, a)
-				return err
-			}
+			push_schema_elem(out, n.name, se, a) or_return
 		case .Double:
-			if _, err := append(out, Schema_Element{
-				name       = name_cp,
-				has_type   = true,
-				phys_type  = .Double,
-				repetition = rep,
-				converted  = .None,
-			}); err != nil {
-				delete(name_cp, a)
-				return err
-			}
+			push_schema_elem(out, n.name, {has_type = true, phys_type = .Double, repetition = rep, converted = .None}, a) or_return
 		case .Utf8:
-			se := Schema_Element{
-				name       = name_cp,
-				has_type   = true,
-				phys_type  = .Byte_Array,
-				repetition = rep,
-				converted  = .Utf8,
-				logical    = {kind = .String},
-			}
+			se := Schema_Element{has_type = true, phys_type = .Byte_Array, repetition = rep, converted = .Utf8, logical = {kind = .String}}
 			if n.date_kind != .None {
-				apply_date_kind_to_schema_element(&se, n.date_kind, n.time_utc)
+				apply_date_kind_to_schema_element(&se, n.date_kind, n.time_utc, n.has_nanos)
 			}
-			if _, err := append(out, se); err != nil {
-				delete(name_cp, a)
-				return err
-			}
+			push_schema_elem(out, n.name, se, a) or_return
 		case .Binary:
-			if _, err := append(out, Schema_Element{
-				name       = name_cp,
-				has_type   = true,
-				phys_type  = .Byte_Array,
-				repetition = rep,
-				converted  = .None,
-			}); err != nil {
-				delete(name_cp, a)
-				return err
-			}
+			push_schema_elem(out, n.name, {has_type = true, phys_type = .Byte_Array, repetition = rep, converted = .None}, a) or_return
 		case .List:
-			if _, err := append(out, Schema_Element{
-				name         = name_cp,
-				repetition   = rep,
-				converted    = .List,
-				logical      = {kind = .List},
-				num_children = 1,
-				has_children = true,
-			}); err != nil {
-				delete(name_cp, a)
-				return err
-			}
-			lname := strings.clone("list", a) or_return
-			if _, err := append(out, Schema_Element{
-				name         = lname,
-				repetition   = .Repeated,
-				converted    = .None,
-				num_children = 1,
-				has_children = true,
-			}); err != nil {
-				delete(lname, a)
-				return err
-			}
+			push_schema_elem(out, n.name, {repetition = rep, converted = .List, logical = {kind = .List}, num_children = 1, has_children = true}, a) or_return
+			push_schema_elem(out, "list", {repetition = .Repeated, converted = .None, num_children = 1, has_children = true}, a) or_return
 			append(work, n.elem) or_return
 		case .Struct:
 			if len(n.children) == 0 || len(n.children) > int(max(i32)) {
-				delete(name_cp, a)
 				return ops_write.Refused{n.first_at, .No_Spelling}
 			}
-			if _, err := append(out, Schema_Element{
-				name         = name_cp,
-				repetition   = rep,
-				converted    = .None,
-				num_children = i32(len(n.children)),
-				has_children = true,
-			}); err != nil {
-				delete(name_cp, a)
-				return err
-			}
+			push_schema_elem(out, n.name, {repetition = rep, converted = .None, num_children = i32(len(n.children)), has_children = true}, a) or_return
 			for i := len(n.children) - 1; i >= 0; i -= 1 {
 				append(work, n.children[i]) or_return
 			}
@@ -214,7 +103,7 @@ infer_nested_parquet_schema :: proc(
 	work := make([dynamic]^ops_write.Columnar_Node, 0, 16, a) or_return
 	defer delete(work)
 
-	columnar_finalize_nullability(&root, &work) or_return
+	ops_write.columnar_finalize_nullability(&root, &work) or_return
 	if sort_keys && len(root.children) > 0 {
 		ops_write.columnar_sort_tree(&root, &work) or_return
 	}
@@ -224,21 +113,10 @@ infer_nested_parquet_schema :: proc(
 
 	list := make([dynamic]Schema_Element, 0, len(root.children) + 8, a) or_return
 	defer if err != nil {
-		for se in list { delete(se.name, a) }
-		delete(list)
+		destroy_schema_elements(list[:], a)
 	}
 
-	rname := strings.clone("schema", a) or_return
-	if _, aerr := append(&list, Schema_Element{
-		name         = rname,
-		repetition   = .None,
-		converted    = .None,
-		num_children = i32(len(root.children)),
-		has_children = true,
-	}); aerr != nil {
-		delete(rname, a)
-		return nil, aerr
-	}
+	push_schema_elem(&list, "schema", {repetition = .None, converted = .None, num_children = i32(len(root.children)), has_children = true}, a) or_return
 	materialize_inferred_children(&root, &list, &work, a) or_return
 	shrink(&list)
 	return list[:], nil
@@ -264,7 +142,12 @@ validate_write_schema :: proc(schema: []Schema_Element, a: runtime.Allocator) ->
 		return {}, tape.Bad_Option{"schema"}
 	}
 	defer if err != nil { destroy_schema_tree(&t) }
-	if tree_has_duplicate_column(&t) || len(t.leaves) == 0 {
+	has_dup, derr := tree_has_duplicate_column(&t, 0, a)
+	if derr != nil {
+		if aerr, is_oom := derr.(runtime.Allocator_Error); is_oom { return {}, aerr }
+		return {}, tape.Bad_Option{"schema"}
+	}
+	if has_dup || len(t.leaves) == 0 {
 		return {}, tape.Bad_Option{"schema"}
 	}
 	for &n, idx in t.nodes {
@@ -272,6 +155,9 @@ validate_write_schema :: proc(schema: []Schema_Element, a: runtime.Allocator) ->
 			return {}, tape.Bad_Option{"schema"}
 		}
 		if n.kind == .Map {
+			if len(n.children) != 2 {
+				return {}, tape.Bad_Option{"schema"}
+			}
 			knode := &t.nodes[n.children[0]]
 			if schema[knode.elem_idx].repetition != .Required {
 				return {}, tape.Bad_Option{"schema"}
@@ -295,16 +181,19 @@ validate_write_schema :: proc(schema: []Schema_Element, a: runtime.Allocator) ->
 
 // Returns true iff `schema` is accepted as an explicit write schema by `parquet.write` / `write_to`.
 @(require_results)
-schema_writable :: proc(schema: []Schema_Element, allocator := context.allocator) -> bool {
+schema_writable :: proc(schema: []Schema_Element, allocator := context.allocator) -> (ok: bool, err: runtime.Allocator_Error) {
 	if len(schema) <= 1 {
-		return false
+		return false, nil
 	}
-	t, err := validate_write_schema(schema, allocator)
-	if err != nil {
-		return false
+	t, verr := validate_write_schema(schema, allocator)
+	if verr != nil {
+		if aerr, is_a := verr.(runtime.Allocator_Error); is_a {
+			return false, aerr
+		}
+		return false, nil
 	}
 	destroy_schema_tree(&t)
-	return true
+	return true, nil
 }
 
 // Computes the `path_in_schema` (`[]string`) for every leaf in pre-order (matching `tree.leaves`).
@@ -540,6 +429,7 @@ collect_struct_fields :: proc(
 	defer tape.destroy_children(&c)
 
 	has_map := len(field_maps) > 0 && len(field_maps[node_idx].slots) > 0
+	keep_first_dup := tape.read_dups(doc.format, .Default) == .First
 	hint := 0
 	for {
 		key, val, cp := tape.next_child(r, &c)
@@ -547,17 +437,17 @@ collect_struct_fields :: proc(
 		if cp != .Found { return ops_write.Refused{val_idx, .Partial} }
 		kname := ops_write.columnar_read_key_into(doc, r, c, key, key_scratch) or_return
 		if hint < nch && tree.nodes[sn.children[hint]].name == kname {
-			dst_vals[hint] = val
+			if !keep_first_dup || dst_vals[hint] == tape.NO_NODE { dst_vals[hint] = val }
 			hint += 1
 		} else if has_map {
 			if j, ok := field_maps[node_idx].slots[kname]; ok {
-				dst_vals[j] = val
+				if !keep_first_dup || dst_vals[j] == tape.NO_NODE { dst_vals[j] = val }
 				hint = j + 1
 			}
 		} else {
 			for cidx, j in sn.children {
 				if tree.nodes[cidx].name == kname {
-					dst_vals[j] = val
+					if !keep_first_dup || dst_vals[j] == tape.NO_NODE { dst_vals[j] = val }
 					hint = j + 1
 					break
 				}
@@ -936,7 +826,7 @@ encode_nested_row_group :: proc(
 		rg.columns[li] = cc
 		rg.total_byte_size += cc.meta_data.total_uncompressed_size
 		rg.total_compressed_size += cc.meta_data.total_compressed_size
-		if out.err != nil { return {}, out.err }
+		if out.err != nil { return rg, out.err }
 	}
 	return rg, nil
 }
@@ -981,7 +871,7 @@ write_nested_doc_to_out :: proc(
 	tw_init(&tw, a)
 	defer tw_destroy(&tw)
 
-	if enc.runner != nil && enc.runner.threads > 0 && n_rgs >= 2 {
+	if _, rok := tape.runner_ready(enc.runner); rok && n_rgs >= 2 {
 		write_nested_row_groups_parallel(out, &file_pos, &row_groups, doc, rows, rg_size, n_rgs, tree, field_maps, leaf_paths, enc, a) or_return
 		write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:], enc.key_value_metadata) or_return
 		return doc.present, nil

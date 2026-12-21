@@ -128,23 +128,17 @@ records_members_step_budget :: proc(t: ^testing.T) {
 	src := testkit.hex("82 a1 61 91 01 a1 62 91 02")
 	out: [2]tape.Record
 
-	r1 := msgpack.records_open(src, .Members, .Msgpack, {budget = {steps = 1}})
-	defer tape.destroy_records(&r1)
-	testing.expect_value(t, msgpack.records_validate(&r1, out[:]), 0)
-	ex1, is_ex1 := r1.err.(tape.Exceeded)
-	testing.expectf(t, is_ex1 && ex1.kind == .Steps, "steps=1: %v", r1.err)
-
-	r2 := msgpack.records_open(src, .Members, .Msgpack, {budget = {steps = 2}})
-	defer tape.destroy_records(&r2)
-	testing.expect_value(t, msgpack.records_validate(&r2, out[:]), 0)
-	ex2, is_ex2 := r2.err.(tape.Exceeded)
-	testing.expectf(t, is_ex2 && ex2.kind == .Steps, "steps=2: %v", r2.err)
-
-	r3 := msgpack.records_open(src, .Members, .Msgpack, {budget = {steps = 3}})
-	defer tape.destroy_records(&r3)
-	testing.expect_value(t, msgpack.records_validate(&r3, out[:]), 0)
-	testing.expect_value(t, r3.err, nil)
-	testing.expect_value(t, r3.index, u64(2))
+	for steps in u64(1) ..= 3 {
+		r := msgpack.records_open(src, .Members, .Msgpack, {budget = {steps = steps}})
+		defer tape.destroy_records(&r)
+		testing.expect_value(t, msgpack.records_validate(&r, out[:]), 0)
+		if steps < 3 {
+			ex, is_ex := r.err.(tape.Exceeded)
+			testing.expectf(t, is_ex && ex.kind == .Steps, "steps=%d: %v", steps, r.err)
+		} else {
+			testing.expectf(t, r.err == nil && r.index == 2, "steps=3: err=%v idx=%d", r.err, r.index)
+		}
+	}
 }
 
 @(test)
@@ -200,7 +194,7 @@ parallel_concatenated_records_agree_with_serial :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	// Build a >= 256 KiB concatenated sequence of maps (including nested sub-maps and timestamps).
+	// Build a ~206 KiB (3200 * 66 B >= PARALLEL_RECORDS_FROM) concatenated sequence of maps with sub-maps and timestamps.
 	buf := make([dynamic]u8, context.temp_allocator)
 	N_RECS :: 3200
 	for i in 0 ..< N_RECS {
@@ -247,4 +241,30 @@ parallel_concatenated_records_agree_with_serial :: proc(t: ^testing.T) {
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
 	testing.expect_value(t, testkit.records_parallel_scan_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), src, .Concatenated, &dem, runner, 512, "mp"), N_RECS)
+
+	// B188-3: alternating 64-record map/string runs > SYNC_SEARCH_MAX must match serial cleanly.
+	mixed := make([dynamic]u8, context.temp_allocator)
+	for run_idx in 0 ..< 25 {
+		for _ in 0 ..< 64 {
+			if run_idx % 2 == 0 {
+				append(&mixed, 0x81, 0xa1, 'k', 0x01)
+			} else {
+				append(&mixed, 0xd9, 0x90)
+				for _ in 0 ..< 0x90 { append(&mixed, 'x') }
+			}
+		}
+	}
+	testing.expect_value(t, testkit.records_parallel_next_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), mixed[:], .Concatenated, runner, 64, "mixed"), 25 * 64)
+
+	// B188-12: >64-deep concatenated records must probe and run in parallel without falling back to serial.
+	deep := make([dynamic]u8, context.temp_allocator)
+	for _ in 0 ..< 1700 {
+		append(&deep, 0x81, 0xa1, 'k')
+		for _ in 0 ..< 80 { append(&deep, 0x91) }
+		append(&deep, 0x00)
+	}
+	d_calls := 0
+	d_runner := testkit.counting_runner(4, &d_calls)
+	testing.expect_value(t, testkit.records_parallel_next_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), deep[:], .Concatenated, &d_runner, 1024, "deep"), 1700)
+	testing.expectf(t, d_calls >= 2, "expected parallel >64-deep concat, calls=%d", d_calls)
 }

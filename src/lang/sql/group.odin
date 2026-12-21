@@ -99,7 +99,7 @@ keys_equal :: proc(h: ^query.Heap, a, b: []query.Value) -> (eq: bool, st: query.
 		return false, .Ok
 	}
 	for i in 0 ..< len(a) {
-		item_eq := sql_group_equal(h, a[i], b[i]) or_return
+		item_eq := query.equal_group(h, a[i], b[i]) or_return
 		if !item_eq {
 			return false, .Ok
 		}

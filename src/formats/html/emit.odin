@@ -73,11 +73,10 @@ give_open :: #force_inline proc(
 	}
 	tag := CONTAINER_ROOT if parent == top else u64(parent)
 	prev_c := e.regs.c
-	a := give(e, on, .Object, .Value, lo, n, 0, tag)
+	give(e, on, .Object, .Value, lo, n, 0, tag)
 	if e.stopped {
 		return false
 	}
-	_ = a
 	if e.keep_state != nil && parent != top && e.regs.c > prev_c {
 		if _, err := append(&e.keep_state.open, Open_Entry{tag = tag, node = tape.Node_Index(e.regs.b >> 32)}); err != nil {
 			e.keep_state.oom = true
@@ -187,13 +186,8 @@ text_value :: proc(
 		}
 	}
 	if e.infer && len(e.run) == 1 && !decoded_any && !has_misc && hi > lo {
-		tok := tape.infer_token(raw_data(t.src), lo, u32(hi - lo))
-		if tok.kind == .True || tok.kind == .False {
-			return give(e, on, tok.kind, .Value, lo, hi - lo, 0) != .Stop
-		}
-		if tok.kind == .Number {
-			sp := u16(0) if .Unspelled in C else tok.spelling
-			return give(e, on, .Number, .Value, lo, hi - lo, sp) != .Stop
+		if handled, cont := emit_single_text_infer(e, on, Span{lo = lo, n = u32(hi - lo)}); handled {
+			return cont
 		}
 	}
 	spelling := u16(0)
@@ -232,7 +226,7 @@ text_value :: proc(
 @(private)
 key_of :: proc(t: ^Html_Tree, n: ^Tree_Node) -> tape.Token {
 	if n.name_n == 0 {
-		imp, _ := implied_of(n.tag)
+		imp := implied_of(n.tag)
 		return {
 			lo       = n.lo,
 			n        = 0,

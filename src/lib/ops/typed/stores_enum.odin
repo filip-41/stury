@@ -65,13 +65,9 @@ enum_lookup_by_number :: proc {
 @(private, require_results)
 store_enum_plain :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uintptr) -> bool #no_bounds_check {
 	info := m.enum_info
-	n := int(t.n)
-	text := h.base[t.lo:]
-	for name, i in info.names {
-		if len(name) == n && string(text[:n]) == name {
-			write_size(dest, u64(info.values[i]), int(m.size))
-			return true
-		}
+	if v, ok := enum_lookup_by_name_slices(info.names, info.values, string(h.base[t.lo:][:t.n])); ok {
+		write_size(dest, v, int(m.size))
+		return true
 	}
 	return false
 }

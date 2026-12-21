@@ -122,6 +122,7 @@ prepare_doc_streams :: proc(
 	opts: Save_Options,
 	allocator: runtime.Allocator,
 	skip_tabular := false,
+	skip_zstd := false,
 ) -> (err: Error) {
 	es^ = {}
 	if doc == nil || len(doc.nodes) == 0 {
@@ -294,7 +295,7 @@ prepare_doc_streams :: proc(
 	}
 
 	// Adaptive per-stream zstd compression: skips tiny streams (< 48 B), ZIP archives, and incompressible payloads.
-	want_zstd := opts.compression == .Zstd
+	want_zstd := opts.compression == .Zstd && !skip_zstd
 	for i in 0 ..< es.ns {
 		s := &es.streams[i]
 		if want_zstd && !s.no_compress && len(s.raw) >= 48 {
@@ -362,11 +363,11 @@ write_doc_block_into :: proc(dst: []u8, es: ^Encoded_Streams, framing: Framing) 
 }
 
 @(private = "file")
-write_file_header :: proc(file: []u8, doc_count: u32, total: u64, origin_fid: tape.Format_Id, framing: Framing, any_zstd: bool) #no_bounds_check {
+write_file_header :: proc(file: []u8, doc_count: u32, total: u64, origin_fid: tape.Format_Id, framing: Framing, any_zstd: bool, flags: u16 = 0) #no_bounds_check {
 	runtime.mem_zero(raw_data(file), FILE_HEADER_SIZE)
 	copy(file[0:MAGIC_SIZE], transmute([]u8)string(MAGIC))
 	put_u16(file, 8, WIRE_VERSION)
-	put_u16(file, 10, 0) // reserved
+	put_u16(file, 10, flags)
 	put_u32(file, 12, doc_count)
 	put_u64(file, 16, total)
 	put_u16(file, 24, u16(origin_fid))
@@ -488,6 +489,19 @@ save_documents :: proc(
 		delete(blocks, allocator)
 	}
 
+	// For multi-document containers with Zstd and no raw ZIP archive, compress the entire
+	// directory + document-block body in one Zstd frame so tiny records deduplicate across docs.
+	has_archive := false
+	if opts.preserve_archive {
+		for &d in docs {
+			if d.ext != nil && len(d.ext.sheet.archive) > 0 {
+				has_archive = true
+				break
+			}
+		}
+	}
+	use_body_zstd := opts.compression == .Zstd && !has_archive
+
 	any_zstd := false
 	first_fid := tape.Format_Id(0)
 	dir_end := u64(FILE_HEADER_SIZE) + u64(len(docs)) * DOC_DIR_ENTRY_SIZE
@@ -495,7 +509,7 @@ save_documents :: proc(
 
 	es: Encoded_Streams
 	for i in 0 ..< len(docs) {
-		if perr := prepare_doc_streams(&es, &docs[i], opts, allocator); perr.kind != .None {
+		if perr := prepare_doc_streams(&es, &docs[i], opts, allocator, skip_zstd = use_body_zstd); perr.kind != .None {
 			return nil, perr
 		}
 		if i == 0 {
@@ -537,6 +551,36 @@ save_documents :: proc(
 			runtime.mem_zero(raw_data(file)[int(cur) + len(b):], int(next - cur - u64(len(b))))
 		}
 		cur = next
+	}
+	if use_body_zstd {
+		raw_body := file[FILE_HEADER_SIZE:]
+		comp, cerr := zstd.compress(raw_body, zstd.Compress_Options{level = opts.compression_level, checksum = false}, allocator)
+		if cerr != .None {
+			if len(comp) > 0 { delete(comp, allocator) }
+			delete(file, allocator)
+			if cerr == .Out_Of_Memory {
+				return nil, ierr(.Out_Of_Memory, "zstd body compress")
+			}
+			return nil, ierr(.Compress_Failed, "zstd body compress")
+		}
+		if u64(len(comp)) + 8 < u64(len(raw_body)) {
+			out_len := u64(FILE_HEADER_SIZE) + 8 + u64(len(comp))
+			if out_len <= u64(max(int)) {
+				out, oerr := tape.alloc_exact(int(out_len), 8, allocator)
+				if oerr != nil {
+					delete(comp, allocator)
+					delete(file, allocator)
+					return nil, ierr(.Out_Of_Memory, "file buffer")
+				}
+				put_u64(out, FILE_HEADER_SIZE, u64(len(raw_body)))
+				copy(out[FILE_HEADER_SIZE + 8:], comp)
+				write_file_header(out, u32(len(docs)), out_len, first_fid, opts.origin_framing, true, FILE_FLAG_BODY_ZSTD)
+				delete(comp, allocator)
+				delete(file, allocator)
+				return out, {}
+			}
+		}
+		delete(comp, allocator)
 	}
 	write_file_header(file, u32(len(docs)), total, first_fid, opts.origin_framing, any_zstd)
 	return file, {}

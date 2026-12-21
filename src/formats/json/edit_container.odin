@@ -22,7 +22,7 @@ Json_Layout :: struct {
 }
 
 @(private)
-emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[dynamic]Handle) -> Edit_Error {
+emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: edit.Handle, n: ^edit.Edit_Node, stack: ^[dynamic]edit.Handle) -> edit.Error {
 	base_c, d := n.base, n.delta
 	if d == nil {
 		return push_edited_base_children(cx, h, base_c, stack)
@@ -53,8 +53,10 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit
 				return edit.refuse(.Bad_Handle, "cannot locate child span")
 			}
 			ilo := vlo
+			klo, khi: u64
+			kok := false
 			if is_obj && kn != tape.NO_NODE {
-				if klo, _, kok := edit.node_byte_span(cx.doc, kn); kok {
+				if klo, khi, kok = edit.node_byte_span(cx.doc, kn); kok {
 					ilo = klo
 				}
 			}
@@ -64,13 +66,11 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit
 				kstr := edit.decode_node_text_tmp(cx.doc, kn, cx.allocator) or_return
 				is_del, ren_to, is_ren = edit.base_delta_status(d, kstr.text, idx, true)
 				edit.free_tmp_text(kstr, cx.allocator)
-				if !is_del && is_ren {
-					if klo, khi, kok := edit.node_byte_span(cx.doc, kn); kok {
-						q := cx.src[klo] if klo < u64(len(cx.src)) && (cx.src[klo] == '"' || cx.src[klo] == '\'') else u8('"')
-						kb := make([dynamic]u8, 0, len(ren_to) + 2, cx.allocator) or_return
-						json_spell_key(cx.spec, ren_to, &kb, q) or_return
-						edit.push_splice(cx.splices, klo, khi, kb[:], base_c) or_return
-					}
+				if !is_del && is_ren && kok {
+					q := cx.src[klo] if klo < u64(len(cx.src)) && (cx.src[klo] == '"' || cx.src[klo] == '\'') else u8('"')
+					kb := make([dynamic]u8, 0, len(ren_to) + 2, cx.allocator) or_return
+					json_spell_key(cx.spec, ren_to, &kb, q) or_return
+					edit.push_splice(cx.splices, klo, khi, kb[:], base_c) or_return
 				}
 			} else {
 				is_del, _, _ = edit.base_delta_status(d, "", idx, false)
@@ -82,19 +82,21 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit
 		}
 	}
 
-	for it in items {
-		if !it.deleted {
-			if ch, _, ed := edit.find_edited_child(cx.ov, it.val_node); ed {
-				append(stack, ch) or_return
+	ins_count := len(d.inserted_members) if is_obj else len(d.inserted_elems)
+	push_children := proc(cx: ^Json_Compose_Cx, items: []Json_Item, stack: ^[dynamic]edit.Handle) -> edit.Error {
+		for it in items {
+			if !it.deleted {
+				if ch, _, ed := edit.find_edited_child(cx.ov, it.val_node); ed {
+					append(stack, ch) or_return
+				}
 			}
 		}
-	}
-
-	layout := detect_json_layout(cx, c_lo, c_hi, items[:], is_obj, base_c == tape.ROOT) or_return
-	ins_count := len(d.inserted_members) if is_obj else len(d.inserted_elems)
-	if !has_del && ins_count == 0 && len(d.order) == 0 {
 		return nil
 	}
+	if !has_del && ins_count == 0 && len(d.order) == 0 {
+		return push_children(cx, items[:], stack)
+	}
+	layout := detect_json_layout(cx, c_lo, c_hi, items[:], is_obj, base_c == tape.ROOT) or_return
 	ins_texts := make([][]u8, ins_count, cx.allocator) or_return
 	ins_ats := make([]int, ins_count, cx.allocator) or_return
 	for i in 0 ..< ins_count {
@@ -108,22 +110,21 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit
 	}
 
 	if len(d.order) > 0 {
-		deleted_flags := edit.make_deleted_flags(items[:], cx.allocator) or_return
-		defer delete(deleted_flags, cx.allocator)
-		edit.validate_order(d.order[:], deleted_flags, ins_count, cx.allocator) or_return
+		edit.validate_delta_order(d.order[:], items[:], ins_count, cx.allocator) or_return
 		if emit_json_reorder(cx, base_c, c_hi, items[:], d.order[:], ins_texts, layout) or_return {
-			return nil
+			return push_children(cx, items[:], stack)
 		}
 		if !cx.opts.reflow {
 			return edit.refuse(.Layout_Reflow_Needed, "container reorder requires reflow", c_lo)
 		}
 		return emit_json_reflow(cx, h, n, base_c, c_lo, c_hi, reemit_outer = false)
 	}
+	push_children(cx, items[:], stack) or_return
 	return emit_json_insert_delete(cx, base_c, c_lo, c_hi, items[:], ins_texts, ins_ats, layout)
 }
 
 @(private = "file")
-spell_json_insert :: proc(cx: ^Json_Compose_Cx, key: string, val_h: Handle, is_obj: bool, layout: Json_Layout) -> (out: []u8, err: Edit_Error) {
+spell_json_insert :: proc(cx: ^Json_Compose_Cx, key: string, val_h: edit.Handle, is_obj: bool, layout: Json_Layout) -> (out: []u8, err: edit.Error) {
 	b := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	ins_n, has_n := edit.get_node(cx.ov, val_h)
 	style := tape.Style.None
@@ -139,6 +140,7 @@ spell_json_insert :: proc(cx: ^Json_Compose_Cx, key: string, val_h: Handle, is_o
 					cx.dropped += {.Comment}
 					continue
 				}
+				edit.validate_comment_lines(f.values, false) or_return
 				for line in f.values {
 					if layout.multiline {
 						append_comment_line(&b, cx.spec, line, f.padded) or_return
@@ -159,13 +161,14 @@ spell_json_insert :: proc(cx: ^Json_Compose_Cx, key: string, val_h: Handle, is_o
 		json_spell_key(cx.spec, key, &b, layout.key_quote) or_return
 		append(&b, layout.colon) or_return
 	}
-	json_spell_value(cx.spec, cx.ov, val_h, &b, layout.item_indent, layout.unit, cx.eol, style) or_return
+	json_spell_value(cx, val_h, &b, layout.item_indent, layout.unit, cx.eol, style) or_return
 	if has_n {
 		for f in ins_n.facts {
 			if !f.deleted && f.kind == .Comment_Inline && len(f.values) > 0 {
 				if !cx.allows_comments {
 					cx.dropped += {.Comment_Inline}
 				} else {
+					edit.validate_comment_lines(f.values, false) or_return
 					for v in f.values {
 						append(&b, ' ') or_return
 						append_block_comment(&b, v, f.padded) or_return
@@ -193,7 +196,7 @@ append_json_sep :: proc(b: ^[dynamic]u8, layout: Json_Layout, eol, indent: strin
 }
 
 @(private = "file")
-emit_json_delete_item :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, it: Json_Item, bound: u64, multiline: bool, prev_surv_hi: u64 = 0, trim_after_prev_comma := false) -> Edit_Error {
+emit_json_delete_item :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, it: Json_Item, bound: u64, multiline: bool, prev_surv_hi: u64 = 0, trim_after_prev_comma := false) -> edit.Error {
 	json5 := cx.spec == .Json5
 	del_lo, del_hi, extra_comma := json_delete_item_span(cx.src, it.head_lo, it.hi, it.inline_hi, bound, multiline, json5)
 	if trim_after_prev_comma {
@@ -203,13 +206,19 @@ emit_json_delete_item :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, it:
 			}
 		}
 	}
-	// Remove pre-emitted comment-strip splices inside the deleted span and trim any empty deletion
-	// splice that shares boundary whitespace with `[del_lo, del_hi)`.
+	// Remove pre-emitted comment-strip splices inside the deleted span and trim/split any empty deletion
+	// splice overlapping `[del_lo, del_hi)`.
 	if cx.has_comment_strips {
 		edit.drop_splices_in_range(cx.splices, del_lo, del_hi)
-		for &s in cx.splices^ {
+		orig_len := len(cx.splices^)
+		for i in 0 ..< orig_len {
+			s := &cx.splices[i]
 			if len(s.text) == 0 && len(s.moves) == 0 {
-				if s.lo < del_hi && s.hi > del_hi {
+				if s.lo < del_lo && s.hi > del_hi {
+					tail_hi, bnode := s.hi, s.base_node
+					s.hi = del_lo
+					edit.push_splice(cx.splices, del_hi, tail_hi, base_node = bnode) or_return
+				} else if s.lo < del_hi && s.hi > del_hi {
 					s.lo = del_hi
 				} else if s.lo < del_lo && s.hi > del_lo {
 					s.hi = del_lo
@@ -225,16 +234,10 @@ emit_json_delete_item :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, it:
 }
 
 @(private = "file")
-emit_json_empty_insert :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_lo, c_hi: u64, n: int, ins_texts: [][]u8, layout: Json_Layout) -> Edit_Error {
+emit_json_empty_insert :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_lo, c_hi: u64, n: int, ins_texts: [][]u8, layout: Json_Layout) -> edit.Error {
 	b := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	if n > 0 && layout.multiline && edit.first_on_line(cx.src, c_hi - 1) {
-		item_ind := layout.item_indent
-		if len(item_ind) == 0 {
-			ib := make([dynamic]u8, 0, len(layout.close_indent) + len(layout.unit), cx.allocator) or_return
-			append(&ib, layout.close_indent) or_return
-			append(&ib, layout.unit) or_return
-			item_ind = string(ib[:])
-		}
+		item_ind := json_layout_item_indent(cx, layout) or_return
 		for t, i in ins_texts {
 			if i > 0 {
 				append(&b, ',') or_return
@@ -322,7 +325,7 @@ append_json_tail_multiline :: proc(b: ^[dynamic]u8, src: []u8, anchor, tail_boun
 }
 
 @(private = "file")
-emit_json_tail_insert :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_hi: u64, items: []Json_Item, last_surv: int, tail_slots: []int, ins_texts: [][]u8, layout: Json_Layout) -> Edit_Error {
+emit_json_tail_insert :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_hi: u64, items: []Json_Item, last_surv: int, tail_slots: []int, ins_texts: [][]u8, layout: Json_Layout) -> edit.Error {
 	ls := items[last_surv]
 	tail_bound := items[last_surv + 1].lo if last_surv + 1 < len(items) else c_hi - 1
 	existing_comma := scan_for_comma(cx.src, ls.hi, tail_bound, cx.spec == .Json5)
@@ -358,7 +361,7 @@ emit_json_tail_insert :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_h
 }
 
 @(private = "file")
-emit_json_insert_delete :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_lo, c_hi: u64, items: []Json_Item, ins_texts: [][]u8, ins_ats: []int, layout: Json_Layout) -> Edit_Error {
+emit_json_insert_delete :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_lo, c_hi: u64, items: []Json_Item, ins_texts: [][]u8, ins_ats: []int, layout: Json_Layout) -> edit.Error {
 	n, last_surv := len(items), -1
 	for it, k in items {
 		if !it.deleted {

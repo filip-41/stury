@@ -4,6 +4,8 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/base/kernel"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -51,7 +53,6 @@ when size_of(rawptr) == 8 {
 
 @(private)
 Xdm_Tree :: struct {
-	doc:          ^tape.Document,
 	nodes:        [dynamic]Xdm_Node,
 	attrs:        [dynamic]i32, // node IDs of Attribute nodes
 	ns_nodes:     [dynamic]i32, // node IDs of Namespace nodes
@@ -129,6 +130,7 @@ Tree_Builder :: struct {
 	doc:                   ^tape.Document,
 	start_at:              tape.Node_Index,
 	ns_stack:              [dynamic]Tree_Ns_Entry,
+	ns_seen:               map[string]struct{},
 	attr_scratch:          [dynamic]Raw_Attr,
 	scratch:               [dynamic]u8,
 	text_buf:              [dynamic]u8,
@@ -148,7 +150,7 @@ Tree_Builder :: struct {
 
 @(private = "file")
 take_build_step :: #force_inline proc "contextless" (b: ^Tree_Builder) -> bool {
-	st := query.step_budget_take_active(&b.steps)
+	st := query.step_budget_take(&b.steps, check_active = false, count_used = true)
 	if intrinsics.expect(st == .Ok, true) {
 		return true
 	}
@@ -183,7 +185,7 @@ decode_tok_str :: proc(b: ^Tree_Builder, t: tape.Token, node_idx := tape.NO_NODE
 		return "true", true
 	case .False:
 		return "false", true
-	case .Number:
+	case .Number, .String, .Plain, .Bytes:
 		s, st := tape.decode_text_into(b.doc, t, &b.scratch)
 		if st == .Ok {
 			if tape.aliases_buf(s, b.scratch[:]) {
@@ -196,7 +198,7 @@ decode_tok_str :: proc(b: ^Tree_Builder, t: tape.Token, node_idx := tape.NO_NODE
 			return "", false
 		}
 		// Fallback for binary floats (NaN/±Inf) or formats whose `decode` cannot spell a number token.
-		if b.doc.format != nil && b.doc.format.number != nil {
+		if t.kind == .Number && b.doc.format != nil && b.doc.format.number != nil {
 			num, nok := tape.node_number(b.doc, node_idx)
 			if !nok {
 				num = b.doc.format.number(b.doc.src, t)
@@ -224,19 +226,6 @@ decode_tok_str :: proc(b: ^Tree_Builder, t: tape.Token, node_idx := tape.NO_NODE
 			case .Wide:
 				return string(tape.span_bytes(b.doc, t.lo, t.n)), true
 			}
-		}
-		return string(tape.span_bytes(b.doc, t.lo, t.n)), true
-	case .String, .Plain, .Bytes:
-		s, st := tape.decode_text_into(b.doc, t, &b.scratch)
-		if st == .Ok {
-			if tape.aliases_buf(s, b.scratch[:]) {
-				return own_str(b, s)
-			}
-			return s, true
-		}
-		if st == .Out_Of_Memory {
-			b.err = .Memory
-			return "", false
 		}
 		return string(tape.span_bytes(b.doc, t.lo, t.n)), true
 	}
@@ -295,6 +284,31 @@ link_child :: proc "contextless" (tree: ^Xdm_Tree, parent_id, child_id: i32) {
 }
 
 @(private = "file")
+add_text_node :: proc(b: ^Tree_Builder, parent_id: i32, val: string, node_idx: tape.Node_Index) -> (tid: i32, ok: bool) {
+	tid = add_node(b, {
+		kind         = .Text,
+		parent       = parent_id,
+		first_child  = -1,
+		last_child   = -1,
+		next_sibling = -1,
+		prev_sibling = -1,
+		value        = val,
+		tape_node    = node_idx,
+	}) or_return
+	link_child(b.tree, parent_id, tid)
+	return tid, true
+}
+
+@(private = "file")
+push_frame :: proc(b: ^Tree_Builder, f: Build_Frame) -> bool {
+	if _, err := append(&b.frames, f); err != nil {
+		b.err = .Memory
+		return false
+	}
+	return true
+}
+
+@(private = "file")
 flush_pending_text :: proc(b: ^Tree_Builder) -> bool {
 	if b.pending_text_parent < 0 {
 		return true
@@ -317,18 +331,7 @@ flush_pending_text :: proc(b: ^Tree_Builder) -> bool {
 	if len(val) == 0 {
 		return true
 	}
-	tid, ok := add_node(b, {
-		kind         = .Text,
-		parent       = parent_id,
-		first_child  = -1,
-		last_child   = -1,
-		next_sibling = -1,
-		prev_sibling = -1,
-		value        = val,
-		tape_node    = tnode,
-	})
-	if !ok { return false }
-	link_child(b.tree, parent_id, tid)
+	tid := add_text_node(b, parent_id, val, tnode) or_return
 	if is_start {
 		b.tree.context_node = tid
 		b.found_start = true
@@ -389,12 +392,12 @@ parse_pi_parts :: proc "contextless" (span: []u8) -> (target, data: string) {
 		}
 	}
 	i := 0
-	for i < len(s) && !(s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+	for i < len(s) && !kernel.is_ws(s[i]) {
 		i += 1
 	}
 	target = s[:i]
 	j := i
-	for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+	for j < len(s) && kernel.is_ws(s[j]) {
 		j += 1
 	}
 	data = s[j:]
@@ -402,44 +405,169 @@ parse_pi_parts :: proc "contextless" (span: []u8) -> (target, data: string) {
 }
 
 @(private = "file")
+emit_misc_one :: proc(b: ^Tree_Builder, parent_id: i32, f: tape.Fact) -> bool {
+	flush_pending_text(b) or_return
+	take_build_step(b) or_return
+	span := tape.span_bytes(b.doc, f.lo, f.n)
+	if f.kind in tape.COMMENTS {
+		cid := add_node(b, {
+			kind         = .Comment,
+			parent       = parent_id,
+			first_child  = -1,
+			last_child   = -1,
+			next_sibling = -1,
+			prev_sibling = -1,
+			value        = parse_comment_body(span),
+			tape_node    = tape.NO_NODE,
+		}) or_return
+		link_child(b.tree, parent_id, cid)
+	} else if f.kind == .Instruction || f.kind == .Instruction_Foot {
+		target, data := parse_pi_parts(span)
+		pid := add_node(b, {
+			kind         = .Pi,
+			parent       = parent_id,
+			first_child  = -1,
+			last_child   = -1,
+			next_sibling = -1,
+			prev_sibling = -1,
+			name         = target,
+			local        = target,
+			value        = data,
+			tape_node    = tape.NO_NODE,
+		}) or_return
+		link_child(b.tree, parent_id, pid)
+	}
+	return true
+}
+
+@(private = "file")
 emit_misc_children :: proc(b: ^Tree_Builder, parent_id: i32, facts: []tape.Fact, kinds: tape.Facts) -> bool {
 	for f in facts {
-		if f.kind not_in kinds {
+		if f.kind in kinds {
+			emit_misc_one(b, parent_id, f) or_return
+		}
+	}
+	return true
+}
+
+@(private = "file")
+is_interior_misc :: proc "contextless" (f: tape.Fact, lo, hi: u64) -> bool {
+	return f.n > 0 && (f.kind in tape.COMMENTS || f.kind == .Instruction || f.kind == .Instruction_Foot) && f.lo >= lo && f.lo + u64(f.n) <= hi
+}
+
+// Emits text for `val_idx` interleaved with any comment/PI facts whose source span lies inside `[vn.lo, vn.lo+vn.n)`.
+// Non-interior facts keep before (`{.Comment, .Instruction}`) / after (`{.Comment_Foot, .Instruction_Foot}`, `.Comment_Inline`) order.
+@(private = "file")
+emit_text_with_embedded_misc :: proc(
+	b: ^Tree_Builder,
+	parent_id: i32,
+	val_idx: tape.Node_Index,
+	facts: []tape.Fact,
+	is_start: bool,
+	inline_parent: i32,
+	flush_after: bool,
+) -> bool {
+	vn := b.doc.nodes[val_idx]
+	vlo := vn.lo
+	vhi := vn.lo + u64(vn.n)
+	can_split := .Held not_in b.doc.flags && b.is_markup && (vn.kind == .String || vn.kind == .Plain) && vn.n > 0 && len(facts) > 0
+
+	interior_n := 0
+	if can_split {
+		for f in facts {
+			if is_interior_misc(f, vlo, vhi) {
+				interior_n += 1
+			}
+		}
+	}
+
+	if interior_n == 0 {
+		if !flush_after && len(facts) > 0 {
+			emit_misc_children(b, parent_id, facts, {.Comment, .Instruction}) or_return
+		}
+		if vn.kind != .Null && vn.kind < .Array {
+			txt := decode_node_str(b, val_idx) or_return
+			if flush_after {
+				if len(txt) > 0 {
+					_ = add_text_node(b, parent_id, txt, val_idx) or_return
+				}
+			} else {
+				append_pending_text(b, parent_id, txt, is_start, val_idx) or_return
+			}
+		}
+		if len(facts) > 0 {
+			emit_misc_children(b, parent_id, facts, {.Comment_Foot, .Instruction_Foot}) or_return
+			emit_misc_children(b, inline_parent, facts, {.Comment_Inline}) or_return
+		}
+		return true
+	}
+
+	if !flush_after {
+		for f in facts {
+			if (f.kind == .Comment || f.kind == .Instruction) && !is_interior_misc(f, vlo, vhi) {
+				emit_misc_one(b, parent_id, f) or_return
+			}
+		}
+	}
+
+	interior: [dynamic]tape.Fact
+	interior.allocator = b.tree.alloc
+	defer delete(interior)
+	if rerr := reserve(&interior, interior_n); rerr != nil {
+		b.err = .Memory
+		return false
+	}
+	for f in facts {
+		if is_interior_misc(f, vlo, vhi) {
+			append(&interior, f)
+		}
+	}
+	if len(interior) > 1 {
+		base_sort.by(interior[:], proc(a, c: tape.Fact) -> bool {
+			return a.lo < c.lo
+		})
+	}
+
+	cur := vlo
+	started := false
+	for f in interior {
+		if f.lo < cur {
 			continue
 		}
+		if f.lo > cur {
+			sub := vn
+			sub.lo = cur
+			sub.n = u32(f.lo - cur)
+			txt := decode_tok_str(b, sub, val_idx) or_return
+			if len(txt) > 0 {
+				append_pending_text(b, parent_id, txt, is_start && !started, val_idx) or_return
+				started = true
+			}
+		}
 		flush_pending_text(b) or_return
-		take_build_step(b) or_return
-		span := tape.span_bytes(b.doc, f.lo, f.n)
-		if f.kind in tape.COMMENTS {
-			body := parse_comment_body(span)
-			cid, ok := add_node(b, {
-				kind         = .Comment,
-				parent       = parent_id,
-				first_child  = -1,
-				last_child   = -1,
-				next_sibling = -1,
-				prev_sibling = -1,
-				value        = body,
-				tape_node    = tape.NO_NODE,
-			})
-			if !ok { return false }
-			link_child(b.tree, parent_id, cid)
-		} else if f.kind == .Instruction || f.kind == .Instruction_Foot {
-			target, data := parse_pi_parts(span)
-			pid, ok := add_node(b, {
-				kind         = .Pi,
-				parent       = parent_id,
-				first_child  = -1,
-				last_child   = -1,
-				next_sibling = -1,
-				prev_sibling = -1,
-				name         = target,
-				local        = target,
-				value        = data,
-				tape_node    = tape.NO_NODE,
-			})
-			if !ok { return false }
-			link_child(b.tree, parent_id, pid)
+		emit_misc_one(b, parent_id, f) or_return
+		cur = f.lo + u64(f.n)
+	}
+	if cur < vhi {
+		sub := vn
+		sub.lo = cur
+		sub.n = u32(vhi - cur)
+		txt := decode_tok_str(b, sub, val_idx) or_return
+		if len(txt) > 0 {
+			append_pending_text(b, parent_id, txt, is_start && !started, val_idx) or_return
+		}
+	}
+	if flush_after {
+		flush_pending_text(b) or_return
+	}
+
+	for f in facts {
+		if !is_interior_misc(f, vlo, vhi) {
+			if f.kind == .Comment_Foot || f.kind == .Instruction_Foot {
+				emit_misc_one(b, parent_id, f) or_return
+			} else if f.kind == .Comment_Inline {
+				emit_misc_one(b, inline_parent, f) or_return
+			}
 		}
 	}
 	return true
@@ -465,19 +593,22 @@ emit_namespace_nodes :: proc(b: ^Tree_Builder, elem_id: i32) -> bool {
 		b.err = .Memory
 		return false
 	}
+	clear(&b.ns_seen)
 	for i := len(b.ns_stack) - 1; i >= 0; i -= 1 {
+		take_build_step(b) or_return
 		ent := b.ns_stack[i]
 		if ent.prefix == "xml" {
 			continue
 		}
-		shadowed := false
-		for j := len(b.ns_stack) - 1; j > i; j -= 1 {
-			if b.ns_stack[j].prefix == ent.prefix {
-				shadowed = true
-				break
-			}
+		if _, shadowed := b.ns_seen[ent.prefix]; shadowed {
+			continue
 		}
-		if shadowed || len(ent.uri) == 0 {
+		if rerr := reserve(&b.ns_seen, len(b.ns_seen) + 1); rerr != nil {
+			b.err = .Memory
+			return false
+		}
+		b.ns_seen[ent.prefix] = {}
+		if len(ent.uri) == 0 {
 			continue
 		}
 		nid := add_node(b, {
@@ -616,7 +747,7 @@ markup_child_span :: proc "contextless" (doc: ^tape.Document, key_idx, val_idx: 
 		// Skip backwards over any leading `<!--...-->` / `<?...?>` (and whitespace between them) so
 		// repeated scalar elements like `<item><!-- c -->2</item>` find `<item`, not `<!--`.
 		for p > 0 {
-			for p > 0 && (src[p - 1] == ' ' || src[p - 1] == '\t' || src[p - 1] == '\n' || src[p - 1] == '\r') {
+			for p > 0 && kernel.is_ws(src[p - 1]) {
 				p -= 1
 			}
 			if p >= 7 && src[p - 3] == '-' && src[p - 2] == '-' && src[p - 1] == '>' {
@@ -670,23 +801,14 @@ markup_child_span :: proc "contextless" (doc: ^tape.Document, key_idx, val_idx: 
 	}
 	pos := vnode.lo + u64(vnode.n)
 	for pos < u64(len(src)) {
-		if pos + 3 < u64(len(src)) && src[pos] == '<' && src[pos + 1] == '!' && src[pos + 2] == '-' && src[pos + 3] == '-' {
-			end := strings.index(string(src[pos + 4:]), "-->")
-			if end < 0 {
-				return 0, 0, false
-			}
-			pos += 4 + u64(end) + 3
-			continue
+		next, sok, matched := skip_misc_at(src, pos)
+		if !matched {
+			break
 		}
-		if pos + 1 < u64(len(src)) && src[pos] == '<' && src[pos + 1] == '?' {
-			end := strings.index(string(src[pos + 2:]), "?>")
-			if end < 0 {
-				return 0, 0, false
-			}
-			pos += 2 + u64(end) + 2
-			continue
+		if !sok {
+			return 0, 0, false
 		}
-		break
+		pos = next
 	}
 	if pos >= u64(len(src)) || src[pos] != '<' {
 		return 0, 0, false
@@ -699,6 +821,25 @@ markup_child_span :: proc "contextless" (doc: ^tape.Document, key_idx, val_idx: 
 	}
 	hi = pos + 1
 	return lo, hi, lo < hi
+}
+
+@(private = "file")
+skip_misc_at :: proc "contextless" (src: []u8, pos: u64) -> (next: u64, ok, matched: bool) {
+	if pos + 3 < u64(len(src)) && src[pos] == '<' && src[pos + 1] == '!' && src[pos + 2] == '-' && src[pos + 3] == '-' {
+		end := strings.index(string(src[pos + 4:]), "-->")
+		if end < 0 {
+			return pos, false, true
+		}
+		return pos + 4 + u64(end) + 3, true, true
+	}
+	if pos + 1 < u64(len(src)) && src[pos] == '<' && src[pos + 1] == '?' {
+		end := strings.index(string(src[pos + 2:]), "?>")
+		if end < 0 {
+			return pos, false, true
+		}
+		return pos + 2 + u64(end) + 2, true, true
+	}
+	return pos, true, false
 }
 
 // Scans `doc.src[lo:hi]` skipping comments (`<!--...-->`) and PIs (`<?...?>`), normalizes `\r\n`/`\r` to `\n`,
@@ -742,21 +883,12 @@ emit_ws_gap :: proc(b: ^Tree_Builder, parent_id: i32, lo, hi: u64) -> bool {
 			has_ws = true
 			i += 2 if i + 1 < len(gap) && gap[i + 1] == '\n' else 1
 			run_start = i
-		} else if c == '<' && i + 3 < len(gap) && gap[i + 1] == '!' && gap[i + 2] == '-' && gap[i + 3] == '-' {
-			end := strings.index(string(gap[i + 4:]), "-->")
-			if end < 0 {
+		} else if next, sok, matched := skip_misc_at(gap, u64(i)); matched {
+			if !sok {
 				return true
 			}
 			flush_run(b, &using_buf, gap, run_start, i) or_return
-			i += 4 + end + 3
-			run_start = i
-		} else if c == '<' && i + 1 < len(gap) && gap[i + 1] == '?' {
-			end := strings.index(string(gap[i + 2:]), "?>")
-			if end < 0 {
-				return true
-			}
-			flush_run(b, &using_buf, gap, run_start, i) or_return
-			i += 2 + end + 2
+			i = int(next)
 			run_start = i
 		} else {
 			return true
@@ -909,7 +1041,7 @@ open_element :: proc(
 		if vnode.kind == .Object && b.is_markup {
 			src_cur, src_end, src_ok = markup_elem_content_bounds(b.doc, val_idx)
 		}
-		if _, err := append(&b.frames, Build_Frame{
+		push_frame(b, {
 			kind        = fkind,
 			tag_name    = "item",
 			parent_id   = elem_id,
@@ -923,34 +1055,11 @@ open_element :: proc(
 			src_cursor  = src_cur,
 			src_end     = src_end,
 			src_valid   = src_ok,
-		}); err != nil {
-			b.err = .Memory
-			return false
-		}
+		}) or_return
 		return true
 	}
 
-	if vnode.kind != .Null {
-		txt := decode_node_str(b, val_idx) or_return
-		if len(txt) > 0 {
-			tid := add_node(b, {
-				kind         = .Text,
-				parent       = elem_id,
-				first_child  = -1,
-				last_child   = -1,
-				next_sibling = -1,
-				prev_sibling = -1,
-				value        = txt,
-				tape_node    = val_idx,
-			}) or_return
-			link_child(b.tree, elem_id, tid)
-		}
-	}
-
-	if len(facts) > 0 {
-		emit_misc_children(b, elem_id, facts, {.Comment_Foot, .Instruction_Foot}) or_return
-		emit_misc_children(b, parent_id, facts, {.Comment_Inline}) or_return
-	}
+	emit_text_with_embedded_misc(b, elem_id, val_idx, facts, false, parent_id, true) or_return
 	(^runtime.Raw_Dynamic_Array)(&b.ns_stack).len = ns_mark
 	return true
 }
@@ -1006,21 +1115,12 @@ run_build_frames :: proc(b: ^Tree_Builder) -> bool {
 					b.frames[top_idx].src_cursor = vn.lo + u64(vn.n)
 				}
 				tfacts := tape.facts_of(b.doc, val_idx)
-				if len(tfacts) > 0 {
-					emit_misc_children(b, f.parent_id, tfacts, {.Comment, .Instruction}) or_return
-				}
-				if vn.kind != .Null && vn.kind < .Array {
-					txt := decode_node_str(b, val_idx) or_return
-					append_pending_text(b, f.parent_id, txt, val_idx == b.start_at, val_idx) or_return
-				}
-				if len(tfacts) > 0 {
-					emit_misc_children(b, f.parent_id, tfacts, {.Comment_Foot, .Instruction_Foot, .Comment_Inline}) or_return
-				}
+				emit_text_with_embedded_misc(b, f.parent_id, val_idx, tfacts, val_idx == b.start_at, f.parent_id, false) or_return
 			} else {
 				kname := decode_node_str(b, key_idx) or_return
 				if b.doc.nodes[val_idx].kind == .Array {
 					flush_pending_text(b) or_return
-					if _, err := append(&b.frames, Build_Frame{
+					push_frame(b, {
 						kind       = .Array,
 						parent_id  = f.parent_id,
 						val_idx    = val_idx,
@@ -1030,10 +1130,7 @@ run_build_frames :: proc(b: ^Tree_Builder) -> bool {
 						ns_mark    = -1,
 						depth      = f.depth,
 						is_element = false,
-					}); err != nil {
-						b.err = .Memory
-						return false
-					}
+					}) or_return
 				} else {
 					if f.src_valid {
 						if clo, chi, cok := markup_child_span(b.doc, key_idx, val_idx); cok && clo >= f.src_cursor && chi <= f.src_end {
@@ -1081,7 +1178,6 @@ build_tree :: proc(
 	allocator: runtime.Allocator,
 ) -> (tree: Xdm_Tree, steps_used: u64, err: Tree_Build_Error) {
 	tree = {
-		doc          = doc,
 		nodes        = make([dynamic]Xdm_Node, allocator),
 		attrs        = make([dynamic]i32, allocator),
 		ns_nodes     = make([dynamic]i32, allocator),
@@ -1094,7 +1190,7 @@ build_tree :: proc(
 	if doc == nil || len(doc.nodes) == 0 {
 		return tree, 0, .None
 	}
-	if int(start_node) >= len(doc.nodes) {
+	if start_node >= tape.Node_Index(len(doc.nodes)) {
 		destroy_tree(&tree)
 		return {}, 0, .Invalid_Start
 	}
@@ -1123,12 +1219,14 @@ build_tree :: proc(
 		steps               = query.step_budget_init(max_steps, cancel, chunk = 1024, check_cancel_immediately = false),
 	}
 	b.ns_stack.allocator = allocator
+	b.ns_seen.allocator = allocator
 	b.attr_scratch.allocator = allocator
 	b.scratch.allocator = allocator
 	b.text_buf.allocator = allocator
 	b.frames.allocator = allocator
 	defer {
 		delete(b.ns_stack)
+		delete(b.ns_seen)
 		delete(b.attr_scratch)
 		delete(b.scratch)
 		delete(b.text_buf)
@@ -1162,42 +1260,29 @@ build_tree :: proc(
 	ok := true
 	if rnode.kind == .Object || rnode.kind == .Array {
 		fkind := Build_Frame_Kind.Object if rnode.kind == .Object else Build_Frame_Kind.Array
-		if _, aerr := append(&b.frames, Build_Frame{
-			kind       = fkind,
-			tag_name   = "item",
-			parent_id  = root_id,
-			val_idx    = root_src,
-			cur        = root_src + 1,
-			end        = tape.node_after(doc, root_src),
-			ns_mark    = -1,
-			depth      = 0,
-			is_element = false,
-		}); aerr != nil {
-			b.err = .Memory
-			ok = false
-		} else {
-			ok = run_build_frames(&b)
+		root_tag := "item"
+		if rnode.kind == .Array && root_src != tape.ROOT {
+			root_tag, ok = decode_node_str(&b, root_src - 1)
+		}
+		if ok {
+			ok = push_frame(&b, {
+				kind       = fkind,
+				tag_name   = root_tag,
+				parent_id  = root_id,
+				val_idx    = root_src,
+				cur        = root_src + 1,
+				end        = tape.node_after(doc, root_src),
+				ns_mark    = -1,
+				depth      = 0,
+				is_element = false,
+			}) && run_build_frames(&b)
 		}
 	} else if rnode.kind != .Null {
 		txt, tok := decode_node_str(&b, root_src)
 		if !tok {
 			ok = false
 		} else if len(txt) > 0 {
-			tid, aok := add_node(&b, {
-				kind         = .Text,
-				parent       = root_id,
-				first_child  = -1,
-				last_child   = -1,
-				next_sibling = -1,
-				prev_sibling = -1,
-				value        = txt,
-				tape_node    = root_src,
-			})
-			if !aok {
-				ok = false
-			} else {
-				link_child(&tree, root_id, tid)
-			}
+			_, ok = add_text_node(&b, root_id, txt, root_src)
 		}
 	}
 	if !ok {

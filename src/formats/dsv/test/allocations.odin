@@ -239,3 +239,31 @@ wide_records_fast_nil_scratch_allocator :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 	}
 }
+
+@(test)
+validate_and_scan_budget_and_option_order :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// G064-F01: short header validates with zero allocation; >128-col header honors Budget.memory.
+	testing.expect_value(t, dsv.validate(transmute([]u8)string("a,b\n1,2\n"), .Csv, {}, mem.nil_allocator()), nil)
+	wide := transmute([]u8)wide_text(130)
+	defer free_all(context.temp_allocator)
+	mem_opts := dsv.Options{budget = {memory = 1}, format = tape.Dsv_Options{comment = '#'}}
+	testing.expect_value(t, dsv.validate(wide, .Csv, mem_opts), tape.Error(tape.Exceeded{at = max(u64), kind = .Memory}))
+	d, derr := tape.demand_of({COLUMN_PATH})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&d)
+	_, serr := dsv.scan(wide, &d, .Csv, {}, mem_opts)
+	testing.expect_value(t, serr, tape.Error(tape.Exceeded{at = max(u64), kind = .Memory}))
+	// R1-C3: invalid demand returns Bad_Option before Duplicate_Key check.
+	_, nerr := dsv.scan(transmute([]u8)string("a,a\n1,2\n"), nil)
+	testing.expect_value(t, nerr, tape.Error(tape.Bad_Option{"demand"}))
+	// R1-C2: custom-delimiter scan preserves delimiter in doc.ext for partial close_end.
+	dp, dperr := tape.demand_of({HEADER_PATH})
+	testing.expect_value(t, dperr, nil)
+	defer tape.destroy(&dp)
+	pdoc, perr := dsv.scan(transmute([]u8)string("k0;k1\n1;2\n\"3;4\";5\n"), &dp, .Csv, {}, {format = tape.Dsv_Options{delimiter = ';'}})
+	testing.expect_value(t, perr, nil)
+	defer tape.destroy(&pdoc)
+	end, ok := pdoc.format.close_end(&pdoc, 1)
+	testing.expect(t, ok && end == 18)
+}

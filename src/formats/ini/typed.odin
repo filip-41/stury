@@ -12,7 +12,6 @@ import ops_write "stury:lib/ops/write"
 
 Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
-Raw :: typed.Raw
 plan_destroy :: typed.plan_destroy
 
 @(private)
@@ -62,21 +61,9 @@ marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Ini, opts := Write_
 
 @(private = "file")
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
-	if err = write_check(u8(spec), opts); err != nil {
-		return nil, err
+	write_check(u8(spec), opts) or_return
+	emit :: proc(w: ^ops_write.Tape_Writer, v: rawptr, Ti: typeid, p: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+		return typed.marshal(v, Ti, TAG, p, w, ops_write.tape_writer_take, a)
 	}
-	if opts.node != tape.ROOT {
-		return nil, tape.Bad_Option{"node"}
-	}
-	w: ops_write.Tape_Writer
-	ops_write.tape_writer_start(&w, u8(spec), opts, sink, allocator, write_out) or_return
-	take :: proc(tw: ^ops_write.Tape_Writer, kind: ops_write.Token_Kind, text := "") -> Write_Error {
-		return ops_write.token_tape_take(&tw.tokens, kind, text)
-	}
-	werr, terr := typed.marshal(value, T, TAG, plan, &w, take, allocator)
-	if werr != nil || terr != nil {
-		ops_write.tape_writer_drop(&w)
-		return nil, werr if werr != nil else ops_write.typed_error(terr)
-	}
-	return ops_write.tape_writer_end(&w)
+	return ops_write.marshal_via_tape_writer(u8(spec), opts, sink, allocator, write_out, value, T, plan, emit)
 }

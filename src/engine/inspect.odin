@@ -475,10 +475,7 @@ inspect_dsv_json :: proc(
 ) -> tape.Error {
 	dopts, _ := opts.format.(tape.Dsv_Options)
 	has_header := !dopts.no_header
-	delim := dopts.delimiter
-	if delim == 0 {
-		delim = '\t' if sp == .Tsv else ','
-	}
+	delim := dsv.spec_delimiter(sp, dopts.delimiter)
 	rec := dsv.records_open(src, .Lines, sp, opts)
 	defer tape.destroy_records(&rec)
 	if rec.err != nil {
@@ -619,10 +616,11 @@ inspect_doc_max_depth :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> 
 
 @(private = "file")
 Inspect_Root_Meta :: struct {
-	root_kind: tape.Kind,
-	num_rows:  u64,
-	keys:      [dynamic]string,
-	columns:   [dynamic]string,
+	root_kind:      tape.Kind,
+	num_rows:       u64,
+	keys:           [dynamic]string,
+	columns:        [dynamic]string,
+	keys_truncated: bool,
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -634,23 +632,24 @@ inspect_root_meta_destroy :: proc(m: ^Inspect_Root_Meta, alloc: runtime.Allocato
 }
 
 @(private = "file", optimization_mode = "favor_size")
-inspect_collect_obj_keys :: proc(dst: ^[dynamic]string, r: tape.Reader, obj: tape.Node_Index, scratch: ^[dynamic]u8, alloc: runtime.Allocator) -> runtime.Allocator_Error {
+inspect_collect_obj_keys :: proc(dst: ^[dynamic]string, r: tape.Reader, obj: tape.Node_Index, scratch: ^[dynamic]u8, alloc: runtime.Allocator) -> (truncated: bool, err: runtime.Allocator_Error) {
 	it, _, cerr := tape.children(r, obj, alloc)
-	if cerr != nil { return cerr }
+	if cerr != nil { return false, cerr }
 	defer tape.destroy_children(&it)
-	for _ in 0 ..< 128 {
+	for i in 0 ..= 128 {
 		k, _, np := tape.next_child(r, &it, .All)
 		if np != .Found { break }
+		if i == 128 { return true, nil }
 		ktok := r.doc.nodes[k] if k != tape.NO_NODE else tape.cell_key(r, it)
 		ks, st := tape.decode_text_into(r.doc, ktok, scratch)
-		if st == .Out_Of_Memory { return .Out_Of_Memory }
+		if st == .Out_Of_Memory { return false, .Out_Of_Memory }
 		cloned := strings.clone(ks if st == .Ok else "", alloc) or_return
 		if _, perr := append(dst, cloned); perr != nil {
 			delete(cloned, alloc)
-			return perr
+			return false, perr
 		}
 	}
-	return nil
+	return false, nil
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -668,11 +667,38 @@ inspect_collect_root_meta :: proc(m: ^Inspect_Root_Meta, doc: ^tape.Document, al
 		if lerr != nil { return lerr }
 		m.num_rows = u64(cnt)
 		if elem0, ep := tape.element(r, tape.ROOT, 0); ep == .Found && doc.nodes[elem0].kind == .Object {
-			return inspect_collect_obj_keys(&m.columns, r, elem0, &decode_scratch, alloc)
+			m.keys_truncated = inspect_collect_obj_keys(&m.columns, r, elem0, &decode_scratch, alloc) or_return
 		}
 	} else if m.root_kind == .Object {
-		return inspect_collect_obj_keys(&m.keys, r, tape.ROOT, &decode_scratch, alloc)
+		m.keys_truncated = inspect_collect_obj_keys(&m.keys, r, tape.ROOT, &decode_scratch, alloc) or_return
 	}
+	return nil
+}
+
+@(private = "file", optimization_mode = "favor_size")
+jb_root_meta_and_facts :: proc(b: ^[dynamic]u8, first: ^bool, has_docs: bool, meta: ^Inspect_Root_Meta, present: tape.Facts) -> runtime.Allocator_Error {
+	if has_docs && meta.root_kind == .Array {
+		jb_field_u64(b, first, "num_rows", meta.num_rows) or_return
+		if len(meta.columns) > 0 {
+			jb_field_str_array(b, first, "columns", meta.columns[:]) or_return
+			if meta.keys_truncated { jb_field_bool(b, first, "columns_truncated", true) or_return }
+		}
+	} else if has_docs && meta.root_kind == .Object {
+		jb_field_str_array(b, first, "keys", meta.keys[:]) or_return
+		if meta.keys_truncated { jb_field_bool(b, first, "keys_truncated", true) or_return }
+	}
+	jb_key(b, first, "facts") or_return
+	jb_byte(b, '[') or_return
+	fi := 0
+	for fk in tape.Fact_Kind {
+		if fk in present {
+			if fi > 0 { jb_byte(b, ',') or_return }
+			jb_json_string(b, FACT_NAMES[fk]) or_return
+			fi += 1
+		}
+	}
+	jb_byte(b, ']') or_return
+	jb_byte(b, '}') or_return
 	return nil
 }
 
@@ -759,26 +785,7 @@ inspect_generic_json :: proc(
 	jb_field_str(b, &first, "root_kind", enum_name(&INSPECT_KIND_NAMES, meta.root_kind, "unknown") if num_docs > 0 else "empty") or_return
 	jb_field_u64(b, &first, "node_count", total_nodes) or_return
 	jb_field_u64(b, &first, "max_depth", u64(max_depth)) or_return
-	if num_docs > 0 && meta.root_kind == .Array {
-		jb_field_u64(b, &first, "num_rows", meta.num_rows) or_return
-		if len(meta.columns) > 0 {
-			jb_field_str_array(b, &first, "columns", meta.columns[:]) or_return
-		}
-	} else if num_docs > 0 && meta.root_kind == .Object {
-		jb_field_str_array(b, &first, "keys", meta.keys[:]) or_return
-	}
-	jb_key(b, &first, "facts") or_return
-	jb_byte(b, '[') or_return
-	fi := 0
-	for fk in tape.Fact_Kind {
-		if fk in present {
-			if fi > 0 { jb_byte(b, ',') or_return }
-			jb_json_string(b, FACT_NAMES[fk]) or_return
-			fi += 1
-		}
-	}
-	jb_byte(b, ']') or_return
-	jb_byte(b, '}') or_return
+	jb_root_meta_and_facts(b, &first, num_docs > 0, &meta, present) or_return
 	return nil
 }
 
@@ -840,26 +847,7 @@ inspect_bstury_json :: proc(b: ^[dynamic]u8, src: []u8, opts: tape.Options, file
 	jb_field_str(b, &first, "root_kind", enum_name(&INSPECT_KIND_NAMES, meta.root_kind, "unknown") if info.doc_count > 0 else "empty") or_return
 	jb_field_u64(b, &first, "node_count", total_nodes) or_return
 	jb_field_u64(b, &first, "max_depth", u64(max_depth)) or_return
-	if info.doc_count > 0 && meta.root_kind == .Array {
-		jb_field_u64(b, &first, "num_rows", meta.num_rows) or_return
-		if len(meta.columns) > 0 {
-			jb_field_str_array(b, &first, "columns", meta.columns[:]) or_return
-		}
-	} else if info.doc_count > 0 && meta.root_kind == .Object {
-		jb_field_str_array(b, &first, "keys", meta.keys[:]) or_return
-	}
-	jb_key(b, &first, "facts") or_return
-	jb_byte(b, '[') or_return
-	fi := 0
-	for fk in tape.Fact_Kind {
-		if fk in present {
-			if fi > 0 { jb_byte(b, ',') or_return }
-			jb_json_string(b, FACT_NAMES[fk]) or_return
-			fi += 1
-		}
-	}
-	jb_byte(b, ']') or_return
-	jb_byte(b, '}') or_return
+	jb_root_meta_and_facts(b, &first, info.doc_count > 0, &meta, present) or_return
 	return nil
 }
 

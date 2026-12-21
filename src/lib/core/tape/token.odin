@@ -63,6 +63,12 @@ Token :: struct {
 
 Node :: Token
 
+// Reports whether token `t`'s byte span `(lo, n)` fits within `src` without overflow.
+@(require_results)
+token_in_bounds :: #force_inline proc "contextless" (src: []u8, t: Token) -> bool {
+	return t.lo <= u64(len(src)) && u64(t.n) <= u64(len(src)) - t.lo
+}
+
 #assert(size_of(Token) == 16 && offset_of(Token, n) == 8)
 #assert(offset_of(Token, kind) == 12 && offset_of(Token, role) == 13 && offset_of(Token, spelling) == 14)
 
@@ -308,27 +314,50 @@ number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_R
 	return q, u64(digit_spelling(int_digits, frac_digits, SPELLED)), .None
 }
 
+// Out-of-line number scan for `infer_token(..., INLINE_NUM = false)` so callers avoid duplicating `number_scan`.
+@(require_results)
+infer_number_out :: #force_no_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> Token #no_bounds_check {
+	end := base[lo + u64(n):]
+	if q, spelling, kind := number_scan(base[lo:], end, true, false); kind == .None && q == end {
+		return {lo, n, .Number, .Value, u16(spelling)}
+	}
+	return {lo, n, .String, .Value, 0}
+}
+
 // Infers a scalar token kind for an unescaped text span (`base[lo:][:n]`, `n > 0`): `true`/`false` become booleans,
 // strict RFC 8259 numbers become `.Number` with digit spellings, and everything else stays `.String`.
 @(require_results)
-infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> Token {
-	t := Token{lo, n, .String, .Value, 0}
-	switch base[lo] {
-	case 't':
-		if n == 4 && string(base[lo:][:4]) == "true" {
-			t.kind = .True
-		}
-	case 'f':
-		if n == 5 && string(base[lo:][:5]) == "false" {
-			t.kind = .False
-		}
-	case '-', '0' ..= '9':
-		end := base[lo + u64(n):]
-		if q, spelling, kind := number_scan(base[lo:], end, true, false); kind == .None && q == end {
-			t.kind, t.spelling = .Number, u16(spelling)
+infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> Token #no_bounds_check {
+	return infer_token_in(true, base, lo, n)
+}
+
+// Like `infer_token`, keeping RFC 8259 number scanning out of line (`infer_number_out`).
+@(require_results)
+infer_token_out :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> Token #no_bounds_check {
+	return infer_token_in(false, base, lo, n)
+}
+
+@(private = "file", require_results)
+infer_token_in :: #force_inline proc "contextless" ($INLINE_NUM: bool, base: [^]u8, lo: u64, n: u32) -> Token #no_bounds_check {
+	c := base[lo]
+	if c - '0' <= 9 || c == '-' {
+		when INLINE_NUM {
+			end := base[lo + u64(n):]
+			if q, spelling, kind := number_scan(base[lo:], end, true, false); kind == .None && q == end {
+				return {lo, n, .Number, .Value, u16(spelling)}
+			}
+			return {lo, n, .String, .Value, 0}
+		} else {
+			return infer_number_out(base, lo, n)
 		}
 	}
-	return t
+	if c == 't' && n == 4 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x65757274 {
+		return {lo, 4, .True, .Value, 0}
+	}
+	if c == 'f' && n == 5 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x736c6166 && base[lo + 4] == 'e' {
+		return {lo, 5, .False, .Value, 0}
+	}
+	return {lo, n, .String, .Value, 0}
 }
 
 // Classifies a missing digit after `.` or `e` as `.Truncated` at `end` or `.Bad_Number` at `q`.

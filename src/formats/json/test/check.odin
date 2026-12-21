@@ -35,4 +35,13 @@ test_json_check_parity :: proc(t: ^testing.T) {
 			return json.check(src, p, spec, {}, sink)
 		},
 	)
+	any_plan := testkit.rules_compile_object_plan(t, {})
+	defer check.plan_destroy(&any_plan)
+	huge := transmute([]u8)string(`{"x":[0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9]}`)
+	for spec in json.Spec {
+		for dups in ([2]tape.Duplicates{.Last, .Refuse}) {
+			r := json.check(huge, &any_plan, spec, {dups = dups, budget = {nodes = 20}})
+			testing.expectf(t, !r.valid && r.err.kind == .Exceeded, "%v/%v: %v", spec, dups, r)
+		}
+	}
 }

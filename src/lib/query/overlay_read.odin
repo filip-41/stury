@@ -39,7 +39,12 @@ overlay_unwrap_scalar :: #force_no_inline proc "contextless" (v: Value) -> Value
 		case .Float:                      return double_value(n.val.f)
 		case .String, .Number_Text, .Raw: return text_borrowed(n.val.text)
 		case .Bytes:                      return bytes_borrowed(n.val.raw)
-		case .Base_Ref:                   return Value{p = ob.doc_block, n = u32(n.val.base_ref), kind = .Node} if n.val.base_ref != tape.NO_NODE else NULL
+		case .Base_Ref:
+			if n.val.base_ref == tape.NO_NODE { return NULL }
+			if decoded, found := ob.decoded_refs[n.val.base_ref]; found {
+				return bytes_borrowed(transmute([]u8)decoded) if ob.doc_block.doc.nodes[n.val.base_ref].kind == .Bytes else text_borrowed(decoded)
+			}
+			return Value{p = ob.doc_block, n = u32(n.val.base_ref), kind = .Node}
 		case .Array, .Object:             return v
 		}
 	}
@@ -239,31 +244,20 @@ append_overlay_array_elems :: proc(h: ^Heap, ob: ^Overlay_Block, parent_h: edit.
 
 @(private = "file", require_results)
 overlay_group_member :: proc(h: ^Heap, ob: ^Overlay_Block, at: tape.Node_Index, parent_h: edit.Handle, use_by_base: bool, key: string) -> (res: Value, status: Status) {
-	c, p := tape.named(reader(ob.doc_block), at, key)
-	if p != .Found {
-		note_presence(h, p)
-		return ABSENT, .Ok
+	Ctx :: struct {
+		ob:          ^Overlay_Block,
+		parent_h:    edit.Handle,
+		use_by_base: bool,
 	}
-	out := ABSENT
-	for {
-		_, node, q := tape.next_child(reader(ob.doc_block), &c, .Group)
-		if q != .Found {
-			note_presence(h, q)
-			return out, .Ok
+	return walk_group_member(h, ob.doc_block, at, key, Ctx{ob, parent_h, use_by_base}, proc(h: ^Heap, cx: Ctx, node: tape.Node_Index, out: Value) -> (Value, bool, Status) {
+		ch := (cx.ob.ov.by_base[node] or_else edit.NO_HANDLE) if cx.use_by_base else edit.NO_HANDLE
+		if elems, is_arr := replaced_array_elems(cx.ob.ov, ch); is_arr {
+			r, rs := append_overlay_array_elems(h, cx.ob, ch, elems, out)
+			return r, true, rs
 		}
-		ch := (ob.ov.by_base[node] or_else edit.NO_HANDLE) if use_by_base else edit.NO_HANDLE
-		if use_by_base {
-			if elems, is_arr := replaced_array_elems(ob.ov, ch); is_arr {
-				return append_overlay_array_elems(h, ob, ch, elems, out)
-			}
-		}
-		x, s := overlay_wrap_child(h, ob, ch, node, parent_h)
-		if s != .Ok {
-			release(h, out)
-			return ABSENT, s
-		}
-		out = append_grouped(h, out, x) or_return
-	}
+		x, s := overlay_wrap_child(h, cx.ob, ch, node, cx.parent_h)
+		return x, false, s
+	})
 }
 
 @(private = "file", require_results)
@@ -326,12 +320,7 @@ overlay_wrap_child :: proc(h: ^Heap, ob: ^Overlay_Block, ch: edit.Handle, cb: ta
 				if len(cn.facts) == 0 {
 					return node_value_pinned(h, ob.doc_block, cn.val.base_ref)
 				}
-				if cn.base == cn.val.base_ref {
-					cn.state = .Ancestor
-					cn.val = {}
-					cn.base_ref = tape.NO_NODE
-					ensure_overlay_decoded_scalar(h, ob, ch) or_return
-				}
+				ensure_overlay_decoded_scalar(h, ob, ch) or_return
 			}
 			return overlay_child_ref(ob, ch), .Ok
 		}
@@ -388,7 +377,7 @@ overlay_promote_fact_target :: proc(h: ^Heap, parent_v, step, cur: Value) -> (re
 }
 
 @(private, cold)
-overlay_has_member :: #force_no_inline proc(_: ^Heap, v: Value, key: string) -> bool {
+overlay_has_member :: #force_no_inline proc(v: Value, key: string) -> bool {
 	ob, eh, _, ok := resolve_overlay(v)
 	if !ok { return false }
 	_, _, found := edit.lookup_member(ob.ov, eh, key)
@@ -419,7 +408,7 @@ overlay_built :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, statu
 	grouped := bn != tape.NO_NODE && groups_names(ob.doc_block, u32(bn))
 	out := make_object(h, len(members)) or_return
 	defer if status != .Ok { release(h, out) }
-	replaced_keys := make([dynamic]string, 0, 2, alloc)
+	replaced_keys: [dynamic]string
 	defer delete(replaced_keys)
 	for m in members {
 		if grouped && m.base_val != tape.NO_NODE && !m.is_inserted {
@@ -431,22 +420,23 @@ overlay_built :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, statu
 		}
 		if grouped {
 			if elems, is_arr := replaced_array_elems(ob.ov, m.handle); is_arr {
+				if replaced_keys.allocator.procedure == nil {
+					replaced_keys.allocator = alloc
+				}
 				if _, aerr := append(&replaced_keys, m.key); aerr != nil {
 					return NULL, fail_memory(h)
 				}
-				put_key_str(h, &out, m.key, append_overlay_array_elems(h, ob, m.handle, elems, ABSENT) or_return) or_return
+				arr_v := append_overlay_array_elems(h, ob, m.handle, elems, ABSENT) or_return
+				object_append_grouped_key(h, &out, m.key, arr_v) or_return
 				continue
 			}
 		}
 		cv := overlay_wrap_child(h, ob, m.handle, m.base_val, eh) or_return
 		if grouped {
-			if prev, ps := member(h, out, m.key); ps == .Ok && prev.kind != .Absent {
-				// Release `out`'s ref so `prev` has rc == 1 and `append_grouped` mutates in place (O(1) amortized).
-				put_key_str(h, &out, m.key, NULL) or_return
-				cv = append_grouped(h, prev, cv) or_return
-			}
+			object_append_grouped_key(h, &out, m.key, cv) or_return
+		} else {
+			put_key_str(h, &out, m.key, cv) or_return
 		}
-		put_key_str(h, &out, m.key, cv) or_return
 	}
 	return out, .Ok
 }

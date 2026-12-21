@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:container/handle_map"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
-import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
@@ -14,10 +13,6 @@ import ops_write "stury:lib/ops/write"
 // on in-place edits, key renames, deletions, and insertions.
 
 Overlay :: edit.Overlay
-Handle :: edit.Handle
-Edit_Options :: edit.Options
-Edit_Error :: edit.Error
-Commit_Result :: edit.Commit_Result
 
 edit_init :: edit.init
 edit_destroy :: edit.destroy
@@ -26,9 +21,9 @@ edit_destroy :: edit.destroy
 commit :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
-) -> (res: Commit_Result, err: Edit_Error) {
+) -> (res: edit.Commit_Result, err: edit.Error) {
 	resolved := edit.resolve_spec(ov, spec, opts, ID, Spec.Dotenv) or_return
 	return commit_flat(ov, resolved, opts, allocator)
 }
@@ -37,9 +32,9 @@ commit :: proc(
 commit_document :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
-) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
+) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
 	resolved := edit.resolve_spec(ov, spec, opts, ID, Spec.Dotenv) or_return
 	res = commit_flat(ov, resolved, opts, allocator) or_return
 	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = opts.budget}, wrap_prefix = "K=", strip_nodes = 2) or_return
@@ -49,7 +44,7 @@ commit_document :: proc(
 @(private = "file")
 Edit_Cx :: struct {
 	spec: Spec,
-	opts: Edit_Options,
+	opts: edit.Options,
 }
 
 @(private = "file")
@@ -65,38 +60,12 @@ dotenv_base_key :: proc "contextless" (doc: ^tape.Document, kn: tape.Node_Index)
 }
 
 @(private = "file")
-Dotenv_Base_Member :: struct {
-	kn, vn: tape.Node_Index,
-}
-
-@(private = "file")
-collect_dotenv_base_members :: proc(
-	doc: ^tape.Document,
-	container: tape.Node_Index,
-	scratch: runtime.Allocator,
-) -> (list: [dynamic]Dotenv_Base_Member, err: edit.Error) {
-	list.allocator = scratch
-	r := tape.Reader{doc = doc}
-	c, p, cerr := tape.children(r, container, scratch, .Group)
-	if cerr != nil {
-		return nil, cerr
-	}
-	if p != .Found {
-		return list, nil
-	}
-	defer tape.destroy_children(&c)
-	for {
-		kn, vn, np := tape.next_child(r, &c, .Group)
-		if np != .Found {
-			break
-		}
-		append(&list, Dotenv_Base_Member{kn = kn, vn = vn}) or_return
-	}
-	return list, nil
+dotenv_spell_cb :: proc(user: rawptr, ov: ^Overlay, out: ^[dynamic]u8, scratch: runtime.Allocator) -> (tape.Facts, edit.Error) {
+	return dotenv_spell_doc((^Edit_Cx)(user), ov, out, scratch)
 }
 
 @(private = "file", require_results)
-dotenv_reflow_or_refuse :: proc(
+dotenv_reflow_or_refuse :: #force_inline proc(
 	cx: ^Edit_Cx,
 	ov: ^Overlay,
 	doc: ^tape.Document,
@@ -105,19 +74,12 @@ dotenv_reflow_or_refuse :: proc(
 	splices: ^[dynamic]edit.Splice,
 	dropped: ^tape.Facts,
 	scratch: runtime.Allocator,
-) -> Edit_Error {
-	if !cx.opts.reflow && same_format {
-		return edit.refuse(.Layout_Reflow_Needed, msg)
-	}
-	clear(splices)
-	buf := make([dynamic]u8, scratch)
-	dropped^ = dotenv_spell_doc(cx, ov, &buf, scratch) or_return
-	edit.push_splice(splices, 0, u64(len(doc.src)), buf[:], tape.ROOT, full_rewalk = true, rewritten = true) or_return
-	return nil
+) -> edit.Error {
+	return edit.reflow_or_refuse(cx.opts.reflow, ov, doc, same_format, msg, splices, dropped, scratch, cx, dotenv_spell_cb)
 }
 
 @(private = "file", require_results)
-commit_flat :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runtime.Allocator) -> (res: Commit_Result, err: Edit_Error) {
+commit_flat :: proc(ov: ^Overlay, spec: Spec, opts: edit.Options, allocator: runtime.Allocator) -> (res: edit.Commit_Result, err: edit.Error) {
 	cx := Edit_Cx{spec = spec, opts = opts}
 	tc := edit.Text_Composer{
 		target        = as(spec),
@@ -137,16 +99,15 @@ dotenv_emit_value_splice :: proc(
 	cx: ^Edit_Cx,
 	ov: ^Overlay,
 	doc: ^tape.Document,
-	h: Handle,
+	h: edit.Handle,
 	child: ^edit.Edit_Node,
 	base_val: tape.Node_Index,
 	splices: ^[dynamic]edit.Splice,
 	scratch: runtime.Allocator,
-) -> Edit_Error {
+) -> edit.Error {
 	vbuf := make([dynamic]u8, scratch)
 	dotenv_spell_value(cx, ov, h, &vbuf, scratch) or_return
-	vt := doc.nodes[base_val]
-	val_lo, val_hi := dotenv_value_span(doc.src, vt)
+	val_lo, val_hi, _ := tape.node_raw_span(doc, base_val)
 	subtree_only := child.val.kind != .Raw
 	if val_hi < u64(len(doc.src)) && doc.src[val_hi] == '#' {
 		is_quoted := len(vbuf) >= 2 && (vbuf[0] == '"' || vbuf[0] == '\'' || vbuf[0] == '`') && vbuf[len(vbuf) - 1] == vbuf[0]
@@ -170,7 +131,7 @@ dotenv_fast_emit :: proc(
 	doc: ^tape.Document,
 	splices: ^[dynamic]edit.Splice,
 	scratch: runtime.Allocator,
-) -> (ok: bool, err: Edit_Error) {
+) -> (ok: bool, err: edit.Error) {
 	cx := (^Edit_Cx)(user)
 	if cx.opts.reflow || doc.format != as(cx.spec) || .Held in doc.flags || .Dropped in doc.flags ||
 	   len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object {
@@ -209,71 +170,43 @@ dotenv_struct_emit :: proc(
 	splices: ^[dynamic]edit.Splice,
 	dropped: ^tape.Facts,
 	scratch: runtime.Allocator,
-) -> Edit_Error {
+) -> edit.Error {
 	cx := (^Edit_Cx)(user)
-	same_format := doc.format == as(cx.spec)
-
-	root_node, has_root := edit.get_node(ov, ov.root)
-	if cx.opts.reflow || !same_format || .Held in doc.flags || .Dropped in doc.flags ||
-	   !has_root || root_node.state == .Replaced || (len(root_node.facts) > 0 && !edit.facts_only_comments(root_node.facts[:], false)) ||
-	   len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object {
+	same_format, need_reflow := edit.struct_root_needs_reflow(ov, doc, as(cx.spec), cx.opts.reflow)
+	if need_reflow {
 		return dotenv_reflow_or_refuse(cx, ov, doc, same_format, "dotenv edit requires --reflow", splices, dropped, scratch)
 	}
+	root_node, _ := edit.get_node(ov, ov.root)
 
 	members, owned_keys := edit.effective_members(ov, ov.root, scratch) or_return
 	defer edit.destroy_effective_members(members, owned_keys, scratch)
 
-	base_list := collect_dotenv_base_members(doc, tape.ROOT, scratch) or_return
+	base_list, _ := edit.collect_base_members(doc, tape.ROOT, scratch, dups = .Group) or_return
 	survived := make([]bool, len(base_list), scratch) or_return
 
 	// Keep every occurrence of a key that is still present. A deleted key loses all its occurrences; a rename keeps
 	// only the targeted (last) occurrence, which the key splice rewrites, and deletes earlier duplicates; a value
 	// edit splices the targeted occurrence and leaves earlier duplicates untouched.
-	use_maps := len(base_list) > 32
-	val_to_idx: map[tape.Node_Index]int
-	surviving_keys: map[string]struct{}
-	if use_maps {
-		val_to_idx = make(map[tape.Node_Index]int, len(base_list), scratch) or_return
-		surviving_keys = make(map[string]struct{}, max(len(members), 1), scratch) or_return
-		for bm, idx in base_list {
-			val_to_idx[bm.vn] = idx
+	val_to_idx := make(map[tape.Node_Index]int, len(base_list), scratch) or_return
+	surviving_keys := make(map[string]struct{}, max(len(members), 1), scratch) or_return
+	for bm, idx in base_list {
+		val_to_idx[bm.vn] = idx
+	}
+	for m in members {
+		if m.is_inserted {
+			continue
 		}
-		for m in members {
-			if m.is_inserted {
-				continue
-			}
-			if m.renamed {
-				if idx, ok := val_to_idx[m.base_val]; ok {
-					survived[idx] = true
-				}
-			} else {
-				surviving_keys[m.key] = {}
-			}
-		}
-		for bm, idx in base_list {
-			if dotenv_base_key(doc, bm.kn) in surviving_keys {
+		if m.renamed {
+			if idx, ok := val_to_idx[m.base_val]; ok {
 				survived[idx] = true
 			}
+		} else {
+			surviving_keys[m.key] = {}
 		}
-	} else {
-		for m in members {
-			if m.is_inserted {
-				continue
-			}
-			if m.renamed {
-				for bm, idx in base_list {
-					if bm.vn == m.base_val {
-						survived[idx] = true
-						break
-					}
-				}
-				continue
-			}
-			for bm, idx in base_list {
-				if dotenv_base_key(doc, bm.kn) == m.key {
-					survived[idx] = true
-				}
-			}
+	}
+	for bm, idx in base_list {
+		if dotenv_base_key(doc, bm.kn) in surviving_keys {
+			survived[idx] = true
 		}
 	}
 
@@ -316,7 +249,10 @@ dotenv_struct_emit :: proc(
 						continue
 					}
 					if f.kind == .Style {
-						continue
+						if f.style == .None || (edit.node_kind(ov, m.handle) == .String && (f.style == .Plain || f.style == .Single || f.style == .Double || f.style == .Literal)) {
+							continue
+						}
+						return dotenv_reflow_or_refuse(cx, ov, doc, same_format, "dotenv unsupported style override requires --reflow", splices, dropped, scratch)
 					}
 					return dotenv_reflow_or_refuse(cx, ov, doc, same_format, "dotenv inserted comment/fact edit requires --reflow", splices, dropped, scratch)
 				}
@@ -330,15 +266,21 @@ dotenv_struct_emit :: proc(
 			append(&line, '=') or_return
 			dotenv_spell_value(cx, ov, m.handle, &line, scratch) or_return
 			if has_ins_inline {
+				emitted_inline := false
 				for f in ins_node.facts {
 					if f.deleted || f.kind != .Comment_Inline || len(f.values) == 0 {
 						continue
+					}
+					if emitted_inline {
+						dropped^ += {.Comment_Inline}
+						break
 					}
 					append(&line, " #") or_return
 					if f.padded && len(f.values[0]) > 0 {
 						append(&line, ' ') or_return
 					}
 					append(&line, f.values[0]) or_return
+					emitted_inline = true
 				}
 			}
 			append(&line, eol) or_return
@@ -351,20 +293,11 @@ dotenv_struct_emit :: proc(
 
 		bm_idx := m.base_idx
 		if m.base_val != tape.NO_NODE {
-			if use_maps {
-				if idx, ok := val_to_idx[m.base_val]; ok {
-					bm_idx = idx
-				}
-			} else {
-				for bm, i in base_list {
-					if bm.vn == m.base_val {
-						bm_idx = i
-						break
-					}
-				}
+			if idx, ok := val_to_idx[m.base_val]; ok {
+				bm_idx = idx
 			}
 		}
-		if bm_idx < 0 || bm_idx >= len(base_list) || m.base_idx < 0 {
+		if bm_idx < 0 || bm_idx >= len(base_list) {
 			return dotenv_reflow_or_refuse(cx, ov, doc, same_format, "dotenv structural edit requires --reflow", splices, dropped, scratch)
 		}
 		if saw_insert || m.base_idx < prev_base_idx {
@@ -385,6 +318,11 @@ dotenv_struct_emit :: proc(
 	}
 
 	items := make([dynamic]edit.Byte_Range, 0, len(base_list) if need_move else 0, scratch)
+	Del_Comment :: struct {
+		base_idx: int,
+		ins_idx:  int,
+	}
+	del_comments := make([dynamic]Del_Comment, 0, 0, scratch)
 	if need_move {
 		// Surgical line reordering is clean only when base has no duplicate keys and gaps hold whitespace only.
 		r := tape.Reader{doc = doc}
@@ -398,10 +336,9 @@ dotenv_struct_emit :: proc(
 			return dotenv_reflow_or_refuse(cx, ov, doc, same_format, "dotenv duplicate-key reorder requires --reflow", splices, dropped, scratch)
 		}
 		min_bound := bom_len
-		for bm in base_list {
+		for bm, idx in base_list {
 			kt := doc.nodes[bm.kn]
-			vt := doc.nodes[bm.vn]
-			_, val_hi := dotenv_value_span(doc.src, vt)
+			_, val_hi, _ := tape.node_raw_span(doc, bm.vn)
 			line_lo := max(edit.line_start(doc.src, kt.lo), bom_len)
 			head_lo := edit.leading_comment_line_lo(doc, bm.vn, line_lo, min_bound)
 			item_hi := edit.next_line(doc.src, val_hi)
@@ -410,6 +347,11 @@ dotenv_struct_emit :: proc(
 				if head_lo < prev_hi || !edit.range_only_ws(doc.src, prev_hi, head_lo) {
 					return dotenv_reflow_or_refuse(cx, ov, doc, same_format, "dotenv reorder across floating comments requires --reflow", splices, dropped, scratch)
 				}
+			}
+			if !survived[idx] && head_lo < line_lo {
+				ins_i := len(ins_texts)
+				append(&ins_texts, doc.src[head_lo:line_lo]) or_return
+				append(&del_comments, Del_Comment{base_idx = idx, ins_idx = ins_i}) or_return
 			}
 			append(&items, edit.Byte_Range{lo = head_lo, hi = item_hi}) or_return
 			min_bound = item_hi
@@ -426,8 +368,7 @@ dotenv_struct_emit :: proc(
 			kbuf := make([dynamic]u8, scratch)
 			dotenv_spell_key(m.key, &kbuf) or_return
 			rename_kn := base_list[bm_idx].kn
-			kt := doc.nodes[rename_kn]
-			k_lo, k_hi := dotenv_value_span(doc.src, kt)
+			k_lo, k_hi, _ := tape.node_raw_span(doc, rename_kn)
 			edit.push_splice(splices, k_lo, k_hi, kbuf[:], rename_kn) or_return
 		}
 
@@ -438,8 +379,7 @@ dotenv_struct_emit :: proc(
 				}
 				if len(child.facts) > 0 {
 					kt := doc.nodes[base_list[bm_idx].kn]
-					vt := doc.nodes[base_list[bm_idx].vn]
-					_, val_hi := dotenv_value_span(doc.src, vt)
+					_, val_hi, _ := tape.node_raw_span(doc, base_list[bm_idx].vn)
 					edit.emit_line_comment_splices(doc, base_list[bm_idx].vn, child.facts[:], kt.lo, val_hi, false, eol, DOTENV_COMMENT_SPEC, splices, scratch) or_return
 				}
 			}
@@ -447,7 +387,29 @@ dotenv_struct_emit :: proc(
 	}
 
 	if need_move && len(items) > 0 {
-		edit.emit_line_reorder_moves(doc.src, items[:], slots[:], ins_texts[:], eol, tape.ROOT, survived[len(items) - 1], splices, scratch) or_return
+		for dc in del_comments {
+			pos := len(slots)
+			for s, si in slots {
+				if !s.is_ins && s.base_idx > dc.base_idx {
+					pos = si
+					break
+				}
+			}
+			inject_at(&slots, pos, edit.Move_Slot{is_ins = true, ins_idx = dc.ins_idx}) or_return
+		}
+		lead_buf := make([dynamic]u8, scratch)
+		first_lo := items[0].lo
+		w := 0
+		for sp in splices^ {
+			if sp.lo == first_lo && sp.hi == first_lo && sp.base_node == tape.ROOT && len(sp.moves) == 0 && .End_Insert not_in sp.flags {
+				append(&lead_buf, ..sp.text) or_return
+				continue
+			}
+			splices^[w] = sp
+			w += 1
+		}
+		resize(splices, w)
+		edit.emit_line_reorder_moves(doc.src, items[:], slots[:], ins_texts[:], eol, tape.ROOT, survived[len(items) - 1], splices, scratch, leading_text = lead_buf[:]) or_return
 		clear(&insert_buf)
 	} else {
 		// Emit line deletions for every base occurrence of a key removed from the overlay.
@@ -456,22 +418,50 @@ dotenv_struct_emit :: proc(
 				continue
 			}
 			kt := doc.nodes[bm.kn]
-			vt := doc.nodes[bm.vn]
-			_, val_hi := dotenv_value_span(doc.src, vt)
+			_, val_hi, _ := tape.node_raw_span(doc, bm.vn)
 			l_lo := max(edit.line_start(doc.src, kt.lo), bom_len)
 			l_hi := edit.next_line(doc.src, val_hi)
 			edit.push_splice(splices, l_lo, l_hi, base_node = bm.vn) or_return
 		}
 	}
 
-	if len(insert_buf) > 0 {
-		eof := u64(len(doc.src))
-		full_ins := make([dynamic]u8, scratch)
-		if edit.need_leading_eol(doc.src, splices^[:], eof, bom_len) {
-			append(&full_ins, eol) or_return
+	eof := u64(len(doc.src))
+	head_buf := make([dynamic]u8, scratch)
+	foot_buf := make([dynamic]u8, scratch)
+	if len(splices^) > 0 {
+		w := 0
+		for sp in splices^ {
+			if sp.lo == eof && sp.hi == eof && sp.base_node == tape.ROOT && len(sp.moves) == 0 {
+				if .End_Insert in sp.flags {
+					txt := sp.text
+					if len(eol) > 0 && len(txt) >= len(eol) && string(txt[:len(eol)]) == eol {
+						txt = txt[len(eol):]
+					}
+					append(&foot_buf, ..txt) or_return
+					continue
+				}
+				append(&head_buf, ..sp.text) or_return
+				continue
+			}
+			splices^[w] = sp
+			w += 1
 		}
-		append(&full_ins, ..insert_buf[:]) or_return
-		edit.push_splice(splices, eof, eof, full_ins[:], end_insert = true) or_return
+		resize(splices, w)
+	}
+	if len(insert_buf) > 0 || len(foot_buf) > 0 {
+		point_buf := make([dynamic]u8, scratch)
+		_ = edit.extract_point_splices_suffix(splices, eof, &point_buf) or_return
+		full_eof := make([dynamic]u8, scratch)
+		append(&full_eof, ..point_buf[:]) or_return
+		append(&full_eof, ..head_buf[:]) or_return
+		if edit.need_leading_eol(doc.src, splices^[:], eof, bom_len) && (len(point_buf) > 0 || len(full_eof) == 0) {
+			append(&full_eof, eol) or_return
+		}
+		append(&full_eof, ..insert_buf[:]) or_return
+		append(&full_eof, ..foot_buf[:]) or_return
+		edit.push_splice(splices, eof, eof, full_eof[:], tape.ROOT, full_rewalk = true, end_insert = true) or_return
+	} else if len(head_buf) > 0 {
+		edit.push_splice(splices, eof, eof, head_buf[:], tape.ROOT) or_return
 	}
 
 	return nil
@@ -481,12 +471,6 @@ dotenv_struct_emit :: proc(
 dotenv_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
 	cx := (^Edit_Cx)(data)
 	return validate(src, cx.spec, {budget = cx.opts.budget}, allocator)
-}
-
-@(private = "file")
-dotenv_value_span :: proc "contextless" (src: []u8, tok: tape.Token) -> (lo, hi: u64) {
-	head, tail := bounds(src, tok)
-	return tok.lo - u64(head), tok.lo + u64(tok.n) + u64(tail)
 }
 
 @(private = "file")
@@ -518,7 +502,7 @@ dotenv_spell_doc :: proc(cx: ^Edit_Cx, ov: ^Overlay, out: ^[dynamic]u8, scratch:
 }
 
 @(private = "file")
-dotenv_spell_value :: proc(cx: ^Edit_Cx, ov: ^Overlay, h: Handle, out: ^[dynamic]u8, scratch: runtime.Allocator) -> edit.Error {
+dotenv_spell_value :: proc(cx: ^Edit_Cx, ov: ^Overlay, h: edit.Handle, out: ^[dynamic]u8, scratch: runtime.Allocator) -> edit.Error {
 	n, ok := edit.get_node(ov, h)
 	if !ok {
 		return edit.refuse(.Bad_Handle, "invalid handle in dotenv_spell_value")
@@ -538,7 +522,10 @@ dotenv_spell_value :: proc(cx: ^Edit_Cx, ov: ^Overlay, h: Handle, out: ^[dynamic
 		return edit.refuse(.Unspellable_Value, "dotenv supports flat scalar key-value pairs only")
 	}
 
-	eff_style := edit.inherited_style(ov, n)
+	eff_style, has_explicit := edit.explicit_style(n)
+	if !has_explicit {
+		eff_style = edit.inherited_style(ov, n)
+	}
 	if n.state == .Replaced {
 		if edit.append_replaced_primitive(n.val, out, ref_base, "non-finite number cannot be represented in dotenv") or_return {
 			return nil
@@ -551,7 +538,8 @@ dotenv_spell_value :: proc(cx: ^Edit_Cx, ov: ^Overlay, h: Handle, out: ^[dynamic
 			if !valid {
 				return edit.refuse(.Unspellable_Value, "dotenv string must be valid UTF-8")
 			}
-			return append_styled_value(out, n.val.text, eff_style)
+			write_value_str(out, n.val.text, eff_style, false) or_return
+			return nil
 		}
 	}
 
@@ -570,27 +558,5 @@ dotenv_spell_value :: proc(cx: ^Edit_Cx, ov: ^Overlay, h: Handle, out: ^[dynamic
 		val_bytes = val_bytes[:len(val_bytes) - 1]
 	}
 	append(out, ..val_bytes) or_return
-	return nil
-}
-
-@(private = "file")
-append_styled_value :: proc(out: ^[dynamic]u8, txt: string, st: tape.Style) -> edit.Error {
-	if st == .Single && can_literal_quote(txt, '\'', false) {
-		append(out, '\'') or_return
-		append(out, txt) or_return
-		append(out, '\'') or_return
-		return nil
-	}
-	if st == .Literal && can_literal_quote(txt, '`', false) {
-		append(out, '`') or_return
-		append(out, txt) or_return
-		append(out, '`') or_return
-		return nil
-	}
-	if st != .Double && is_safe_bare_value(txt, false) {
-		append(out, txt) or_return
-		return nil
-	}
-	config.append_double_quoted(out, txt, false) or_return
 	return nil
 }

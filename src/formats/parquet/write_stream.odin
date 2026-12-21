@@ -60,7 +60,7 @@ Stream_Writer :: struct {
 }
 
 @(private = "file", require_results)
-stream_begin_sink :: proc(sw: ^Stream_Writer, sink: io.Writer, first_rows: int) -> Write_Error {
+stream_begin_sink :: proc(sw: ^Stream_Writer, sink: io.Writer) -> Write_Error {
 	allocator := sw.allocator
 	if serr := ops_write.out_start(&sw.out, allocator, sink, 0); serr != nil {
 		return serr
@@ -71,12 +71,12 @@ stream_begin_sink :: proc(sw: ^Stream_Writer, sink: io.Writer, first_rows: int) 
 	if sw.out.err != nil {
 		return sw.out.err
 	}
-	hint := min(first_rows, 65536) * 8
-	sw.page_buf = make([dynamic]u8, 0, hint, allocator) or_return
+	rg_cap := min(sw.enc.row_group_rows if sw.enc.row_group_rows > 0 else DEFAULT_ROW_GROUP_ROWS, 4096)
+	sw.page_buf = make([dynamic]u8, 0, rg_cap * 8, allocator) or_return
 	sw.comp_scratch = make([dynamic]u8, allocator) or_return
 	sw.def_levels = make([dynamic]u32, allocator) or_return
 	sw.def_rle = make([dynamic]u8, allocator) or_return
-	sw.vals_scratch = make([dynamic]tape.Node_Index, 0, min(first_rows, 65536), allocator) or_return
+	sw.vals_scratch = make([dynamic]tape.Node_Index, 0, rg_cap, allocator) or_return
 	dict_scratch_init(&sw.dict_scratch, allocator)
 	tw_init(&sw.tw, allocator)
 	sw.row_groups = make([dynamic]Row_Group, 0, 4, allocator) or_return
@@ -112,19 +112,33 @@ stream_writer_begin_inferred :: proc(
 		return false, tserr
 	}
 	sw.text_scratch = ts
+	cols_for_schema := sc.cols
+	sorted_cols: []Col_Infer
+	defer delete(sorted_cols, allocator)
 	if opts.sort_keys && len(sc.cols) > 1 {
-		base_sort.by(sc.cols, proc(a, b: Col_Infer) -> bool { return a.name < b.name })
+		sc_copy, scerr := make([]Col_Infer, len(sc.cols), allocator)
+		if scerr != nil {
+			stream_writer_destroy(sw)
+			return false, scerr
+		}
+		copy(sc_copy, sc.cols)
+		base_sort.by(sc_copy, proc(a, b: Col_Infer) -> bool { return a.name < b.name })
+		sorted_cols = sc_copy
+		cols_for_schema = sc_copy
 	}
-	schema, path_names, berr := build_flat_schema(sc.cols, allocator)
+	schema, path_names, berr := build_flat_schema(cols_for_schema, allocator)
 	if berr != nil {
 		stream_writer_destroy(sw)
 		return false, berr
 	}
 	sw.schema = schema
 	sw.path_names = path_names
-	if serr := stream_begin_sink(sw, sink, 65536); serr != nil {
+	if serr := stream_begin_sink(sw, sink); serr != nil {
 		stream_writer_destroy(sw)
 		return false, serr
+	}
+	if sorted_cols != nil {
+		copy(sc.cols, sorted_cols)
 	}
 	sw.inferred = sc^
 	sc^ = {}
@@ -163,10 +177,10 @@ stream_value_fits :: proc(
 			_, dok := parse_parquet_date_str(s)
 			return dok, nil
 		case .Local_Time:
-			_, _, tok := parse_parquet_time_str(s, .Micros)
-			return tok, nil
+			_, is_utc, tok := parse_parquet_time_str(s, .Nanos if inf.has_nanos else .Micros)
+			return tok && is_utc == inf.time_utc, nil
 		case .Datetime, .Local_Datetime:
-			_, tsok := parse_parquet_timestamp_str(s, .Micros)
+			_, tsok := parse_parquet_timestamp_str(s, .Nanos if inf.has_nanos else .Micros)
 			return tsok, nil
 		}
 	}
@@ -215,7 +229,9 @@ stream_value_fits :: proc(
 		}
 		return num.kind == .Int || num.kind == .Uint || num.kind == .Float, nil
 	case .Byte_Array:
-		return (n.kind == .String || n.kind == .Plain) if inf.is_utf8 else n.kind == .Bytes, nil
+		if !inf.is_utf8 { return n.kind == .Bytes, nil }
+		if n.kind == .String || n.kind == .Plain { return true, nil }
+		return doc.format != nil && .Dsv_Text_Coerce in doc.format.caps && (n.kind == .Number || n.kind == .True || n.kind == .False), nil
 	}
 	return false, nil
 }
@@ -251,7 +267,7 @@ stream_check_tab_fits :: proc(
 	return nil
 }
 
-stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: tape.Node_Index) -> Write_Error {
+stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: tape.Node_Index) -> (err: Write_Error) {
 	if !sw.started || sw.finished {
 		return ops_write.Refused{root, .Not_A_Table}
 	}
@@ -261,8 +277,20 @@ stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: t
 	if doc.format == nil {
 		return ops_write.Refused{root, .No_Spelling}
 	}
+	rn := doc.nodes[root]
+	if rn.role != .Value { return tape.Bad_Option{"node"} }
+	if rn.kind >= .Array && rn.spelling & tape.CONTAINER_PARTIAL != 0 {
+		return ops_write.Refused{root, .Partial}
+	}
 	a := sw.allocator
-	rows_dyn, rerr := ops_write.collect_table_rows(doc, root, a)
+	grouped: ops_write.Grouped_Doc
+	eff_doc, eff_root, gerr := ops_write.group_doc_enter(&grouped, doc, root, a)
+	if gerr != nil { return gerr }
+	defer {
+		if err != nil { err = ops_write.group_doc_remap_err(&grouped, err) }
+		ops_write.destroy_grouped_doc(&grouped, a)
+	}
+	rows_dyn, rerr := ops_write.collect_table_rows(eff_doc, eff_root, a)
 	if rerr != nil {
 		return rerr
 	}
@@ -272,53 +300,41 @@ stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: t
 		return nil
 	}
 	rg_size := sw.enc.row_group_rows if sw.enc.row_group_rows > 0 else DEFAULT_ROW_GROUP_ROWS
-	tab_tbl_val, tab_keys, has_tab_tbl := tape.find_unique_table(doc, root)
+	tab_tbl_val, tab_keys, has_tab_tbl := tape.find_unique_table(eff_doc, eff_root)
 	tab_col_map: []int
 	defer delete(tab_col_map, a)
 	has_tab := false
 	if has_tab_tbl {
 		matched: int
-		tab_col_map, matched, has_tab = build_tab_col_map(doc, tab_keys, sw.inferred.cols, &sw.text_scratch, a) or_return
+		tab_col_map, matched, has_tab = ops_write.build_tab_col_map(
+			eff_doc, tab_keys, sw.inferred.cols,
+			proc "contextless" (c: ^Col_Infer) -> string { return c.name },
+			&sw.text_scratch, a,
+		) or_return
 		if has_tab && matched != len(tab_keys) {
 			return ops_write.Refused{0, .No_Spelling}
 		}
 	}
 
 	tab_stride := tape.Node_Index(tab_tbl_val.width + 1) if has_tab else 0
-	if has_tab && is_uniform_tab_rg(doc, rows, 0, len(rows), has_tab, &tab_tbl_val, tab_stride) {
-		if cerr := stream_check_tab_fits(sw, doc, rows, tab_col_map); cerr != nil {
+	if has_tab && ops_write.is_uniform_tab_rows(eff_doc, rows, 0, len(rows), has_tab, &tab_tbl_val, tab_stride) {
+		if cerr := stream_check_tab_fits(sw, eff_doc, rows, tab_col_map); cerr != nil {
 			return cerr
 		}
-		write_flat_row_groups(
-			&sw.out,
-			&sw.file_pos,
-			&sw.row_groups,
-			doc,
-			rows,
-			rg_size,
-			sw.schema,
-			sw.inferred.cols,
-			sw.path_names,
-			sw.enc,
-			true,
-			&tab_tbl_val,
-			tab_col_map,
-			tab_stride,
-			true,
-			&sw.vals_scratch,
-			&sw.dict_scratch,
-			&sw.text_scratch,
-			&sw.tw,
-			&sw.page_buf,
-			&sw.comp_scratch,
-			&sw.def_levels,
-			&sw.def_rle,
-			a,
-		) or_return
-		sw.num_rows += i64(len(rows))
-		return nil
+		fs := Flat_Scratch{
+			vals = sw.vals_scratch, dict = sw.dict_scratch, text = sw.text_scratch, tw = sw.tw,
+			page_buf = sw.page_buf, comp_scratch = sw.comp_scratch, def_levels = sw.def_levels, def_rle = sw.def_rle,
+		}
+		defer {
+			sw.vals_scratch, sw.dict_scratch, sw.text_scratch, sw.tw = fs.vals, fs.dict, fs.text, fs.tw
+			sw.page_buf, sw.comp_scratch, sw.def_levels, sw.def_rle = fs.page_buf, fs.comp_scratch, fs.def_levels, fs.def_rle
+		}
+		return write_flat_row_groups(
+			&sw.out, &sw.file_pos, &sw.row_groups, eff_doc, rows, rg_size, sw.schema, sw.inferred.cols,
+			sw.path_names, sw.enc, true, &tab_tbl_val, tab_col_map, tab_stride, true, &fs, a, &sw.num_rows,
+		)
 	}
-	return stream_write_object_rows(sw, doc, rows, rg_size)
+	return stream_write_object_rows(sw, eff_doc, rows, rg_size)
 }
 
 // Row-major gather for non-uniform-tabular documents: one children walk per
@@ -355,8 +371,8 @@ stream_write_object_rows :: proc(
 	}
 
 	r := tape.Reader{doc = doc}
-	dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
-	keep_first_dup := dups_policy == .First || dups_policy == .Group
+	dups_policy := tape.read_dups(doc.format, .Default)
+	keep_first_dup := dups_policy == .First
 	for start := 0; start < len(rows); {
 		rg_rows := min(rg_size, len(rows) - start)
 		end := start + rg_rows
@@ -545,14 +561,13 @@ schema_accum_init :: proc(acc: ^ops_write.Columnar_Accum, allocator: runtime.All
 	ops_write.columnar_accum_init(acc, PARQUET_FLAT_INFER_CFG, true, allocator)
 }
 
-schema_accum_add :: ops_write.columnar_accum_add
-
-schema_accum_finish :: proc(acc: ^ops_write.Columnar_Accum) -> Stream_Schema {
+@(require_results)
+schema_accum_finish :: proc(acc: ^ops_write.Columnar_Accum) -> (sc: Stream_Schema, err: runtime.Allocator_Error) {
 	a := acc.allocator
 	cols, merr := materialize_flat_cols(acc.root.children[:], a)
 	ops_write.columnar_accum_destroy(acc)
 	if merr != nil {
-		return {allocator = a}
+		return {}, merr
 	}
-	return {cols = cols, allocator = a}
+	return {cols = cols, allocator = a}, nil
 }

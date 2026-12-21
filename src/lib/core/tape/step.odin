@@ -48,11 +48,11 @@ slice_cut :: proc "contextless" (s: Slice) -> u64 {
 	return cut
 }
 
-// Effective duplicate-key policy for path and document reads: resolves `.Default` via `f.dups`, and maps build-only
-// (`.All`/`.Refuse`) or out-of-range values to `.Last`. Caller guarantees `f != nil` when `dups == .Default`.
+// Effective duplicate-key policy for path and document reads: resolves `.Default` via `f.dups` (`.Last` if `f == nil`),
+// and maps build-only (`.All`/`.Refuse`) or out-of-range values to `.Last`.
 @(require_results)
 read_dups :: #force_inline proc "contextless" (f: ^Format, dups: Duplicates) -> Duplicates {
-	d := f.dups if dups == .Default else dups
+	d := (f.dups if f != nil else .Last) if dups == .Default else dups
 	return .Last if d == .All || d == .Refuse || d == .Default else d
 }
 

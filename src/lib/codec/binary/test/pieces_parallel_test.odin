@@ -1322,8 +1322,15 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 		return tlv_part_run(s, from, to, opts, plan, k, h, regs, build.builder_hook)
 	}
 
+	Count_Runner :: struct { inner: tape.Runner, starts, finishes: int }
 	mr: Mock_Runner
-	runner := mock_runner_init(&mr, 2)
+	cr := Count_Runner{inner = mock_runner_init(&mr, 2)}
+	runner := tape.Runner{
+		data    = &cr,
+		threads = cr.inner.threads,
+		start   = proc(d: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) { c := (^Count_Runner)(d); c.starts += 1; c.inner.start(c.inner.data, n, task, arg) },
+		finish  = proc(d: rawptr) { c := (^Count_Runner)(d); c.finishes += 1; c.inner.finish(c.inner.data) },
+	}
 	testing.expect(t, tape.chunk_count(&runner, len(src)) >= 2)
 
 	// 1. 1-thread (`runner == nil`) falls back to `fallback_fn`.
@@ -1340,7 +1347,7 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 	build_fallback_calls = 0
 	testing.expect_value(t, binary.validate_parallel(src, {runner = &runner}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAILS), nil)
 	testing.expect_value(t, val_fallback_calls, 0)
-	testing.expect(t, mr.starts >= 1 && mr.finishes == mr.starts)
+	testing.expect(t, cr.starts >= 1 && cr.finishes == cr.starts)
 
 	par_doc, par_err := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, dups = .Last}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAILS)
 	testing.expect_value(t, par_err, nil)

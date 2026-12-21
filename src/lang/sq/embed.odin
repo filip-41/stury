@@ -71,7 +71,7 @@ sq_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_
 			if ref_err != nil { break }
 		}
 	}
-	if ref_err == nil && ((prog.uses_args && len(prog.referenced_args) == 0) || (prog.uses_sources && len(prog.referenced_sources) == 0)) {
+	if ref_err == nil && (prog.args_whole_used || prog.sources_whole_used || (prog.uses_args && len(prog.referenced_args) == 0) || (prog.uses_sources && len(prog.referenced_sources) == 0)) {
 		for name in req.visible_vars {
 			ref_err = add_ref_var(&ref_list, name, req.allocator)
 			if ref_err != nil { break }
@@ -157,28 +157,28 @@ sq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_d
 	sb := query.step_budget_init(budget.steps, req.cancel)
 	defer query.embed_step_budget_finish(req.steps_remaining, &sb)
 
-	aux_count, non_aux_count := 0, 0
+	non_aux_count := 0
 	for v in req.vars {
-		if v.is_aux { aux_count += 1 } else { non_aux_count += 1 }
+		if !v.is_aux { non_aux_count += 1 }
 	}
 	sources: map[string]query.Value
-	if len(req.vars) > 0 {
+	if prog.uses_sources && len(req.vars) > 0 {
 		mm, merr := make(map[string]query.Value, len(req.vars), query.heap_allocator(h))
 		if merr != nil { return .Exceeded }
 		sources = mm
+		// Expose non-aux bindings in `sources` too (e.g. `~sq("sources.owners"; {owners: .})` and captured `$vars`),
+		// letting explicit aux sources take priority on name collisions.
+		for v in req.vars {
+			if !v.is_aux { sources[v.name] = v.value }
+		}
+		for v in req.vars {
+			if v.is_aux { sources[v.name] = v.value }
+		}
 	}
 	defer delete(sources)
-	// Expose non-aux bindings in `sources` too (e.g. `~sq("sources.owners"; {owners: .})` and captured `$vars`),
-	// letting explicit aux sources take priority on name collisions.
-	for v in req.vars {
-		if !v.is_aux { sources[v.name] = v.value }
-	}
-	for v in req.vars {
-		if v.is_aux { sources[v.name] = v.value }
-	}
 
 	args_val: query.Value = query.ABSENT
-	if non_aux_count > 0 {
+	if prog.uses_args && non_aux_count > 0 {
 		obj, ost := query.make_object(h, non_aux_count)
 		if ost != .Ok {
 			query.clear_error(h)

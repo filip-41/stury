@@ -28,6 +28,25 @@ doc_to_json :: proc(t: ^testing.T, doc: ^tape.Document) -> string {
 	return string(out)
 }
 
+@(private = "package")
+write_json_sheet :: proc(t: ^testing.T, src_json: string, sp: sheet.Spec, opts := ops_write.Options{}, loc := #caller_location) -> []u8 {
+	jdoc, jerr := json.build(transmute([]u8)src_json)
+	testing.expectf(t, jerr == nil, "json.build failed: %v", jerr, loc = loc)
+	defer tape.destroy(&jdoc)
+	bin, _, werr := sheet.write(&jdoc, sp, opts)
+	testing.expectf(t, werr == nil, "sheet.write %v failed: %v", sp, werr, loc = loc)
+	return bin
+}
+
+@(private = "file")
+roundtrip_json_sheet :: proc(t: ^testing.T, src_json: string, opts := sheet.Sheet_Options{}, loc := #caller_location) {
+	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
+		bin := write_json_sheet(t, src_json, sp, loc = loc)
+		defer delete(bin)
+		expect_sheet_json(t, bin, sp, src_json, opts, loc = loc)
+	}
+}
+
 @(private = "file")
 expect_sheet_json :: proc(
 	t: ^testing.T,
@@ -216,15 +235,9 @@ ods_types_paragraphs_repeats_and_dos_guards :: proc(t: ^testing.T) {
 multi_sheet_all_sheets_and_no_header_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	multi_json := `{"Users":[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}],"Metrics":[{"k":"cpu","v":0.42}]}`
-	jdoc, jerr := json.build(transmute([]u8)multi_json)
-	testing.expect(t, jerr == nil, "json.build failed")
-	defer tape.destroy(&jdoc)
-
 	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
-		bin, _, werr := sheet.write(&jdoc, sp)
-		testing.expectf(t, werr == nil, "multi-sheet write %v failed: %v", sp, werr)
+		bin := write_json_sheet(t, multi_json, sp)
 		defer delete(bin)
-
 		expect_sheet_json(t, bin, sp, `[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]`)
 		expect_sheet_json(t, bin, sp, `[{"k":"cpu","v":0.42}]`, {sheet = "Metrics"})
 		expect_sheet_json(t, bin, sp, `[{"k":"cpu","v":0.42}]`, {sheet = "1"})
@@ -516,13 +529,8 @@ float_many_dots_rejected_without_overflow :: proc(t: ^testing.T) {
 validate_and_build_memory_budget_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := `[{"title":"alpha-long-string-value","count":42,"ratio":3.5},{"title":"beta-second-string","count":99,"ratio":1.25}]`
-	jdoc, je := json.build(transmute([]u8)src)
-	testing.expect(t, je == nil)
-	defer tape.destroy(&jdoc)
-
 	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
-		raw, _, we := sheet.write(&jdoc, sp)
-		testing.expect(t, we == nil)
+		raw := write_json_sheet(t, src, sp)
 		defer delete(raw)
 
 		// Sweep tight memory budgets around the tape+slab boundary; validate, build, scan, and records_validate must agree.
@@ -642,13 +650,8 @@ xml_strictness_controls_entities_dup_attrs_and_hex_case :: proc(t: ^testing.T) {
 wide_integer_roundtrip_and_non_trailing_all_null_rows :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// 1. Wide integer `100000000000000000000` round-trips cleanly as finite f64.
-	wide_src := `[{"x":100000000000000000000}]`
-	wdoc, wje := json.build(transmute([]u8)wide_src)
-	testing.expect(t, wje == nil)
-	defer tape.destroy(&wdoc)
 	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
-		raw, _, we := sheet.write(&wdoc, sp)
-		testing.expectf(t, we == nil, "%v write wide int: %v", sp, we)
+		raw := write_json_sheet(t, `[{"x":100000000000000000000}]`, sp)
 		defer delete(raw)
 		doc, be := sheet.build(raw, sp)
 		testing.expectf(t, be == nil, "%v read wide int: %v", sp, be)
@@ -665,27 +668,8 @@ wide_integer_roundtrip_and_non_trailing_all_null_rows :: proc(t: ^testing.T) {
 	testing.expect(t, sheet.validate(inf_z, .Xlsx) != nil, "1e999 overflow must be rejected")
 
 	// 2. Non-trailing explicit all-null rows are preserved in both headed and no-header modes.
-	null_src := `[{"a":null,"b":null},{"a":1,"b":2}]`
-	ndoc, nje := json.build(transmute([]u8)null_src)
-	testing.expect(t, nje == nil)
-	defer tape.destroy(&ndoc)
-	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
-		raw, _, we := sheet.write(&ndoc, sp)
-		testing.expect(t, we == nil)
-		defer delete(raw)
-		expect_sheet_json(t, raw, sp, null_src)
-	}
-
-	nh_src := `[[],["x"]]`
-	nhdoc, nhje := json.build(transmute([]u8)nh_src)
-	testing.expect(t, nhje == nil)
-	defer tape.destroy(&nhdoc)
-	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
-		raw, _, we := sheet.write(&nhdoc, sp)
-		testing.expect(t, we == nil)
-		defer delete(raw)
-		expect_sheet_json(t, raw, sp, nh_src, {no_header = true})
-	}
+	roundtrip_json_sheet(t, `[{"a":null,"b":null},{"a":1,"b":2}]`)
+	roundtrip_json_sheet(t, `[[],["x"]]`, {no_header = true})
 
 	// 3. ODS huge non-trailing empty row repeat returns Exceeded in O(1), while trailing LibreOffice repeat trims cleanly.
 	mid_z := make_ods_book(`<table:table table:name="S">` +
@@ -751,12 +735,64 @@ sparse_wide_row_and_ods_space_expansion_budgets :: proc(t: ^testing.T) {
 	ex_m, ok_m := e_mem.(tape.Exceeded)
 	testing.expectf(t, ok_m && ex_m.kind == .Memory, "sparse XLSX mem budget expected .Memory, got %v", e_mem)
 
-	// 2. ODS `<text:s text:c="1000"/>` enforces `budget.expansion`.
+	// 2. ODS `<text:s text:c="1000"/>` enforces `budget.expansion`, and >64K space runs round-trip cleanly within default expansion.
 	ods_sp_z := make_ods_book(`<table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>a<text:s text:c="1000"/>b</text:p></table:table-cell></table:table-row></table:table>`)
 	defer delete(ods_sp_z)
-	e_exp := sheet.validate(ods_sp_z, .Ods, {budget = {expansion = 100}})
-	ex_e, ok_e := e_exp.(tape.Exceeded)
-	testing.expectf(t, ok_e && ex_e.kind == .Expansion, "ODS text:s expected .Expansion, got %v", e_exp)
+	ex_e, ok_e := sheet.validate(ods_sp_z, .Ods, {budget = {expansion = 100}}).(tape.Exceeded)
+	testing.expectf(t, ok_e && ex_e.kind == .Expansion, "ODS text:s expected .Expansion, got %v", ex_e)
+
+	// G283-F02: default expansion cap enforced when budget.expansion == 0, while 65541 spaces succeed.
+	spaces := strings.repeat(" ", 65541)
+	defer delete(spaces)
+	sp_src := strings.concatenate({`[{"s":"a`, spaces, `b"}]`})
+	defer delete(sp_src)
+	ods_long := write_json_sheet(t, sp_src, .Ods)
+	defer delete(ods_long)
+	expect_sheet_json(t, ods_long, .Ods, sp_src)
+	ods_def_exp := make_ods_book(`<table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p><text:s text:c="2000000"/></text:p></table:table-cell></table:table-row></table:table>`)
+	defer delete(ods_def_exp)
+	de_ex, de_ok := sheet.validate(ods_def_exp, .Ods).(tape.Exceeded)
+	testing.expect(t, de_ok && de_ex.kind == .Expansion, "default ODS expansion cap must fire")
+
+	// G284-F01: cumulative array-formula slave count hits budget.nodes cap.
+	arr_ws := `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1"><f t="array" ref="A1:A10">1</f><v>1</v></c><c r="B1"><f t="array" ref="B1:B10">1</f><v>1</v></c></row></sheetData></worksheet>`
+	arr_z := make_xlsx_raw(transmute([]u8)arr_ws)
+	defer delete(arr_z)
+	arr_ex, arr_ok := sheet.validate(arr_z, .Xlsx, {budget = {nodes = 15}}).(tape.Exceeded)
+	testing.expect(t, arr_ok && arr_ex.kind == .Memory, "cumulative array slaves must exceed cap")
+
+	// G076-F02 + G283-F01: inline annotation inside <text:p> & list-nested <text:p>.
+	ods_nest := make_ods_book(`<table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="string"><text:p>hi<office:annotation><text:p>note</text:p></office:annotation>!</text:p><text:list><text:list-item><text:p>li</text:p></text:list-item></text:list></table:table-cell></table:table-row></table:table>`)
+	defer delete(ods_nest)
+	expect_sheet_json(t, ods_nest, .Ods, `[{"k":"hi!\nli"}]`)
+	nd, nerr := sheet.build(ods_nest, .Ods)
+	testing.expect_value(t, nerr, nil); defer tape.destroy(&nd)
+	testing.expect(t, .Comment in nd.present, "inline annotation captured as comment")
+
+	// G079-F02 + G079-F01: 1-row range parity & stream widening past undersized <dimension>.
+	r1_z := make_xlsx_raw(transmute([]u8)string(`<?xml version="1.0"?><worksheet><dimension ref="A1:B1"/><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row></sheetData></worksheet>`))
+	defer delete(r1_z)
+	expect_sheet_json(t, r1_z, .Xlsx, `[{"A":1,"B":2}]`, {selector = .Range, sheet = "A1:B1"})
+	rec1 := sheet.records_open(r1_z, .Elements, .Xlsx, {format = sheet.Sheet_Options{selector = .Range, sheet = "A1:B1"}})
+	defer tape.destroy_records(&rec1)
+	r1_r: [1]tape.Record; r1_d: [1]tape.Document
+	r1_n := sheet.records_scan(&rec1, nil, r1_r[:], r1_d[:])
+	r1_j := doc_to_json(t, &r1_d[0]); defer delete(r1_j)
+	testing.expect(t, r1_n == 1 && r1_j == `{"A":1,"B":2}`, "stream 1-row range parity")
+	w_z := make_xlsx_raw(transmute([]u8)string(`<?xml version="1.0"?><worksheet><dimension ref="A1:B1"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c><c r="C2"><v>3</v></c></row><row r="3"><c r="A3"><v>4</v></c></row></sheetData></worksheet>`))
+	defer delete(w_z)
+	recw := sheet.records_open(w_z, .Elements, .Xlsx)
+	defer tape.destroy_records(&recw)
+	wr: [2]tape.Record; wd: [2]tape.Document
+	wn := sheet.records_scan(&recw, nil, wr[:], wd[:])
+	wj := doc_to_json(t, &wd[1]); defer delete(wj)
+	testing.expect(t, wn == 2 && wj == `{"a":4,"b":null,"C":null}`, "stream widen persists on later row")
+
+	// G075-F02: lossy_extras allowlist flags xl/embeddings/ and xl/slicers/.
+	emb_z := build_zip({{name = "xl/workbook.xml", data = nil}, {name = "xl/embeddings/obj1.bin", data = nil}})
+	defer delete(emb_z)
+	hv, he := sheet.lossy_extras(emb_z, .Xlsx)
+	testing.expect(t, !hv && he, "xl/embeddings/ must trigger lossy_extras")
 }
 
 @(test)
@@ -800,17 +836,7 @@ writer_whitespace_interop_and_marshal_options_check :: proc(t: ^testing.T) {
 	testing.expectf(t, is_bo && bo.option == "node", "marshal with node=1 expected Bad_Option{'node'}, got %v", merr)
 
 	// 2. Leading, trailing, consecutive interior spaces, tabs, and newlines round-trip cleanly in both XLSX and ODS.
-	ws_src := `[{"s":"  lead"},{"s":"trail  "},{"s":"a   b"},{"s":"a\tb"},{"s":" "},{"s":"trail\t"},{"s":"x\ny"}]`
-	jdoc, je := json.build(transmute([]u8)ws_src)
-	testing.expect(t, je == nil)
-	defer tape.destroy(&jdoc)
-
-	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
-		raw, _, we := sheet.write(&jdoc, sp)
-		testing.expectf(t, we == nil, "%v write whitespace: %v", sp, we)
-		defer delete(raw)
-		expect_sheet_json(t, raw, sp, ws_src)
-	}
+	roundtrip_json_sheet(t, `[{"s":"  lead"},{"s":"trail  "},{"s":"a   b"},{"s":"a\tb"},{"s":" "},{"s":"trail\t"},{"s":"x\ny"}]`)
 }
 
 @(test)
@@ -856,24 +882,6 @@ ods_dense_rectangle_oom_bomb_rejected_under_default_options :: proc(t: ^testing.
 		_, rex := re.(tape.Exceeded)
 		testing.expectf(t, rex, "case %d: records_validate must return Exceeded under default Options, got %v", idx, re)
 	}
-}
-
-@(test)
-ods_long_space_run_chunks_cleanly :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	spaces := strings.repeat(" ", 65536 + 5)
-	defer delete(spaces)
-	src := strings.concatenate({`[{"s":"a`, spaces, `b"}]`})
-	defer delete(src)
-
-	jdoc, je := json.build(transmute([]u8)src)
-	testing.expect(t, je == nil)
-	defer tape.destroy(&jdoc)
-
-	ods_b, _, we := sheet.write(&jdoc, .Ods)
-	testing.expectf(t, we == nil, "ods write long space run: %v", we)
-	defer delete(ods_b)
-	expect_sheet_json(t, ods_b, .Ods, src)
 }
 
 @(test)
@@ -1082,15 +1090,9 @@ xlsx_date_time_styles_formatted_as_iso8601 :: proc(t: ^testing.T) {
 slurped_multi_sheet_workbook_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	slurped := `[{"S1":[{"a":1}],"S2":[{"b":2}]}]`
-	jdoc, jerr := json.build(transmute([]u8)slurped)
-	testing.expect(t, jerr == nil, "json.build failed")
-	defer tape.destroy(&jdoc)
-
 	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
-		bin, _, werr := sheet.write(&jdoc, sp)
-		testing.expectf(t, werr == nil, "slurped multi-sheet write %v failed: %v", sp, werr)
+		bin := write_json_sheet(t, slurped, sp)
 		defer delete(bin)
-
 		testing.expectf(t, sheet.validate(bin, sp) == nil, "slurped multi-sheet validate %v failed", sp)
 		expect_sheet_json(t, bin, sp, `{"S1":[{"a":1}],"S2":[{"b":2}]}`, {all_sheets = true})
 	}
@@ -1100,22 +1102,8 @@ slurped_multi_sheet_workbook_roundtrip :: proc(t: ^testing.T) {
 ods_time_duration_normalization_and_fallbacks :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	ods_zip := make_ods_book(`<table:table table:name="Times">` +
-		`<table:table-row>` +
-		`<table:table-cell office:value-type="string"><text:p>hm</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>zero</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>frac</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>elapsed</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>neg</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>days</text:p></table:table-cell>` +
-		`</table:table-row>` +
-		`<table:table-row>` +
-		`<table:table-cell office:value-type="time" office:time-value="PT12H30M"><text:p>12:30</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="time" office:time-value="PT0S"><text:p>00:00</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="time" office:time-value="PT12H30M05.250S"><text:p>12:30:05.25</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="time" office:time-value="PT25H30M00S"><text:p>25:30:00</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="time" office:time-value="-PT01H"><text:p>-01:00</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="time" office:time-value="P1DT02H00M00S"><text:p>26:00</text:p></table:table-cell>` +
-		`</table:table-row></table:table>`)
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>hm</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>zero</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>frac</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>elapsed</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>neg</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>days</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell office:value-type="time" office:time-value="PT12H30M"><text:p>12:30</text:p></table:table-cell><table:table-cell office:value-type="time" office:time-value="PT0S"><text:p>00:00</text:p></table:table-cell><table:table-cell office:value-type="time" office:time-value="PT12H30M05.250S"><text:p>12:30:05.25</text:p></table:table-cell><table:table-cell office:value-type="time" office:time-value="PT25H30M00S"><text:p>25:30:00</text:p></table:table-cell><table:table-cell office:value-type="time" office:time-value="-PT01H"><text:p>-01:00</text:p></table:table-cell><table:table-cell office:value-type="time" office:time-value="P1DT02H00M00S"><text:p>26:00</text:p></table:table-cell></table:table-row></table:table>`)
 	defer delete(ods_zip)
 	// Elapsed durations (>= 24h) normalize to cumulative `H:MM:SS` text (a plain string, not a
 	// time of day); negative and day-bearing durations keep their raw form as before.
@@ -1194,13 +1182,12 @@ xlsx_native_date_kinds_elapsed_and_typed_cells :: proc(t: ^testing.T) {
 	testing.expect(t, .Formulas not_in doc.flags, "no formulas in fixture")
 
 	row0 := p1_row0(t, &doc)
-	p1_expect_date(t, &doc, row0, "d", "2026-01-02", .Local_Date)
-	p1_expect_date(t, &doc, row0, "tm", "09:00:00", .Local_Time)
-	p1_expect_date(t, &doc, row0, "dt", "2026-01-02T12:00:00", .Local_Datetime)
-	p1_expect_date(t, &doc, row0, "el", "36:00:00", .None)
-	p1_expect_date(t, &doc, row0, "ele", "06:00:00", .Local_Time)
-	p1_expect_date(t, &doc, row0, "td", "2026-03-04", .Local_Date)
-	p1_expect_date(t, &doc, row0, "fic", "1900-02-29", .None)
+	Expect_Date :: struct { k, v: string, kind: tape.Date_Kind }
+	for ex in ([?]Expect_Date{
+		{"d", "2026-01-02", .Local_Date}, {"tm", "09:00:00", .Local_Time},
+		{"dt", "2026-01-02T12:00:00", .Local_Datetime}, {"el", "36:00:00", .None},
+		{"ele", "06:00:00", .Local_Time}, {"td", "2026-03-04", .Local_Date}, {"fic", "1900-02-29", .None},
+	}) { p1_expect_date(t, &doc, row0, ex.k, ex.v, ex.kind) }
 	pct_n := p1_member(t, &doc, row0, "pct")
 	testing.expect_value(t, doc.nodes[pct_n].kind, tape.Kind.Number)
 	testing.expect_value(t, tape.date_kind(&doc, pct_n), tape.Date_Kind.None)
@@ -1233,20 +1220,8 @@ xlsx_native_dates_1904_epoch :: proc(t: ^testing.T) {
 ods_native_date_and_time_kinds :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	zb := make_ods_book(`<table:table table:name="D">` +
-		`<table:table-row>` +
-		`<table:table-cell office:value-type="string"><text:p>d</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>dt</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>tm</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>el</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>disp</text:p></table:table-cell>` +
-		`</table:table-row>` +
-		`<table:table-row>` +
-		`<table:table-cell office:value-type="date" office:date-value="2026-12-06"><text:p>12/06/26</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="date" office:date-value="2026-12-06T09:30:00"><text:p>2026-12-06 09:30</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="time" office:time-value="PT09H30M00S"><text:p>09:30</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="time" office:time-value="PT36H00M00S"><text:p>36:00:00</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="date"><text:p>2026-12-06</text:p></table:table-cell>` +
-		`</table:table-row></table:table>`)
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>d</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>dt</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>tm</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>el</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>disp</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell office:value-type="date" office:date-value="2026-12-06"><text:p>12/06/26</text:p></table:table-cell><table:table-cell office:value-type="date" office:date-value="2026-12-06T09:30:00"><text:p>2026-12-06 09:30</text:p></table:table-cell><table:table-cell office:value-type="time" office:time-value="PT09H30M00S"><text:p>09:30</text:p></table:table-cell><table:table-cell office:value-type="time" office:time-value="PT36H00M00S"><text:p>36:00:00</text:p></table:table-cell><table:table-cell office:value-type="date"><text:p>2026-12-06</text:p></table:table-cell></table:table-row></table:table>`)
 	defer delete(zb)
 
 	doc, err := sheet.build(zb, .Ods)
@@ -1479,12 +1454,7 @@ write_refusals_and_dropped_workbook_extras :: proc(t: ^testing.T) {
 	testing.expectf(t, m_is_bo && mbo.option == "sheet", "named multi-sheet write must refuse, got %v", mwerr)
 
 	// …and is accepted (as the sheet name) for single-sheet documents.
-	one := `[{"x":1}]`
-	odoc, oerr := json.build(transmute([]u8)one)
-	testing.expect(t, oerr == nil, "json build one")
-	defer tape.destroy(&odoc)
-	bin1, _, owerr := sheet.write(&odoc, .Xlsx, {format = sheet.Sheet_Options{sheet = "Only"}})
-	testing.expectf(t, owerr == nil, "named single-sheet write failed: %v", owerr)
+	bin1 := write_json_sheet(t, `[{"x":1}]`, .Xlsx, {format = sheet.Sheet_Options{sheet = "Only"}})
 	defer delete(bin1)
 	back, berr := sheet.build(bin1, .Xlsx, {format = sheet.Sheet_Options{sheet = "Only"}})
 	testing.expectf(t, berr == nil, "named sheet rebuild failed: %v", berr)
@@ -1497,22 +1467,8 @@ invalid_calendar_dates_stay_plain_strings :: proc(t: ^testing.T) {
 	// Impossible dates must not normalize (2026-02-31 -> Mar 3): they stay plain strings.
 	// Real leap dates and the fictitious 1900-02-29 (Excel serial 60) stay tagged.
 	zb := make_ods_book(`<table:table table:name="D">` +
-		`<table:table-row>` +
-		`<table:table-cell office:value-type="string"><text:p>feb31</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>feb29</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>apr31</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>fic</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>leap</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="string"><text:p>y2k</text:p></table:table-cell>` +
-		`</table:table-row>` +
-		`<table:table-row>` +
-		`<table:table-cell office:value-type="date" office:date-value="2026-02-31"><text:p>2026-02-31</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="date" office:date-value="2026-02-29"><text:p>2026-02-29</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="date" office:date-value="2026-04-31"><text:p>2026-04-31</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="date" office:date-value="1900-02-29"><text:p>1900-02-29</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="date" office:date-value="2024-02-29"><text:p>2024-02-29</text:p></table:table-cell>` +
-		`<table:table-cell office:value-type="date" office:date-value="2000-02-29"><text:p>2000-02-29</text:p></table:table-cell>` +
-		`</table:table-row></table:table>`)
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>feb31</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>feb29</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>apr31</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>fic</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>leap</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>y2k</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell office:value-type="date" office:date-value="2026-02-31"><text:p>2026-02-31</text:p></table:table-cell><table:table-cell office:value-type="date" office:date-value="2026-02-29"><text:p>2026-02-29</text:p></table:table-cell><table:table-cell office:value-type="date" office:date-value="2026-04-31"><text:p>2026-04-31</text:p></table:table-cell><table:table-cell office:value-type="date" office:date-value="1900-02-29"><text:p>1900-02-29</text:p></table:table-cell><table:table-cell office:value-type="date" office:date-value="2024-02-29"><text:p>2024-02-29</text:p></table:table-cell><table:table-cell office:value-type="date" office:date-value="2000-02-29"><text:p>2000-02-29</text:p></table:table-cell></table:table-row></table:table>`)
 	defer delete(zb)
 
 	doc, err := sheet.build(zb, .Ods)

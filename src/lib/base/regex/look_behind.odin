@@ -6,6 +6,7 @@ package regex
 
 import "core:slice"
 import "core:unicode/utf8"
+import "stury:lib/base/stack"
 
 // Returns a look-behind's body as Oniguruma's tune_look_behind leaves it, or an error message. It checks what the body
 // holds, tunes nested look-behinds bottom-up, cuts the repeats that lead each alternative to their least count
@@ -402,9 +403,9 @@ Fixed_Frame :: struct {
 // and whether that length is fixed. A (?i) character in a group past `c.tuned` is refused as untuned; dynamic
 // backref/call cycles are rejected, while a static self-referencing backref (`cur.recursion`) has length 0.
 fixed_length :: proc(c: ^Compiler, root: ^Node) -> (int, bool) {
-	st: Small_Stack(Fixed_Frame, 32) = ---
-	stack_init(&st)
-	defer stack_destroy(&st)
+	st: stack.Small_Stack(Fixed_Frame, 32) = ---
+	st.sp, st.dyn = 0, {}
+	defer delete(st.dyn)
 
 	// Per-group memo: -1 unvisited, -2 open (cycle), >= 0 cached fixed length.
 	memo_inline: [32]i32 = ---
@@ -516,8 +517,8 @@ fixed_length :: proc(c: ^Compiler, root: ^Node) -> (int, bool) {
 			break
 		}
 
-		for st.len > 0 {
-			top := stack_top(&st)
+		for stack.len(&st) > 0 {
+			top := stack.top(&st)
 			switch top.kind {
 			case .Group:
 				memo[top.node.group] = i32(val)
@@ -570,7 +571,7 @@ fixed_length :: proc(c: ^Compiler, root: ^Node) -> (int, bool) {
 				}
 				val = top.acc
 			}
-			stack_pop(&st)
+			stack.pop(&st)
 		}
 		return val, true
 	}

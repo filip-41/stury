@@ -24,7 +24,7 @@ Spec :: enum u8 {
 	Length_First,
 }
 
-// Options of a CBOR read. `budget` sets `depth` (a tag counts as a level), `nodes`, `memory` and `steps` (a step is one
+// Options of a CBOR read. `budget` sets `depth` (a tag counts as a level, except folded tags 2 to 5), `nodes`, `memory` and `steps` (a step is one
 // container). Only `.Invalid_Utf8` of `tolerate` has an effect. `format` takes no options and refuses any family's.
 // With `runner`, long whole texts run in parallel for `validate`, `build`, and root-array `unmarshal`; reads in
 // `pieces` run on the calling thread. Under `Budget.memory` a build with no runner is made on one thread, and one with
@@ -86,7 +86,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, 
 	case .Deterministic:
 		return validate_as(src, .Deterministic, true, opts, allocator) if lax else validate_as(src, .Deterministic, false, opts, allocator)
 	case .Length_First:
-		return validate_as(src, .Length_First, true, opts, allocator)
+		return validate_as(src, .Length_First, true, opts, allocator) if lax else validate_as(src, .Length_First, false, opts, allocator)
 	}
 	return tape.Bad_Option{"spec"}
 }
@@ -128,7 +128,8 @@ build :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, all
 		if lax { return build_as(src, .Deterministic, true, opts, allocator) }
 		return build_as(src, .Deterministic, false, opts, allocator)
 	case .Length_First:
-		return build_as(src, .Length_First, true, opts, allocator)
+		if lax { return build_as(src, .Length_First, true, opts, allocator) }
+		return build_as(src, .Length_First, false, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -145,11 +146,14 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Cbor, r
 		if lax { return scan_as(src, demand, .Cbor, true, read, opts, allocator) }
 		return scan_as(src, demand, .Cbor, false, read, opts, allocator)
 	case .Preferred:
-		return scan_as(src, demand, .Preferred, true, read, opts, allocator)
+		if lax { return scan_as(src, demand, .Preferred, true, read, opts, allocator) }
+		return scan_as(src, demand, .Preferred, false, read, opts, allocator)
 	case .Deterministic:
-		return scan_as(src, demand, .Deterministic, true, read, opts, allocator)
+		if lax { return scan_as(src, demand, .Deterministic, true, read, opts, allocator) }
+		return scan_as(src, demand, .Deterministic, false, read, opts, allocator)
 	case .Length_First:
-		return scan_as(src, demand, .Length_First, true, read, opts, allocator)
+		if lax { return scan_as(src, demand, .Length_First, true, read, opts, allocator) }
+		return scan_as(src, demand, .Length_First, false, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -197,7 +201,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
-	return ops_build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, ops_build.builder_finish_dups)
+	return ops_build.read_build(src, &FORMATS[S], &RULES, opts, caller, ops_build.default_node_bound, walk, ops_build.builder_finish_dups)
 }
 
 @(private)
@@ -217,7 +221,7 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.scanner_hook)
 	}
-	return ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, scanner_rewalk(S, LAX), node_bound, walk)
+	return ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, scanner_rewalk(S, LAX), ops_build.default_node_bound, walk)
 }
 
 // Validates `src`, a CBOR item of `spec`, against compiled schema `plan` by streaming tokens
@@ -241,14 +245,11 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Cb
 
 @(private = "file")
 check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
+	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
-		return check_as(src, plan, S, true, true, opts, sink, allocator)
+		return check_as(src, plan, S, true, true, opts, sink, allocator) if lax else check_as(src, plan, S, false, true, opts, sink, allocator)
 	}
-	when S == .Cbor {
-		return check_as(src, plan, S, true, false, opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, false, false, opts, sink, allocator)
-	} else {
-		return check_as(src, plan, S, true, false, opts, sink, allocator)
-	}
+	return check_as(src, plan, S, true, false, opts, sink, allocator) if lax else check_as(src, plan, S, false, false, opts, sink, allocator)
 }
 
 @(private = "file")

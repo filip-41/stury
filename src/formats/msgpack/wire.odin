@@ -2,7 +2,6 @@ package msgpack
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/base/kernel"
 import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -27,8 +26,6 @@ REWALK_LEVELS :: 64
 MAX_LEVELS :: u64(max(int) / size_of(Level))
 
 #assert(size_of(Walk(.Msgpack, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)) + WALK_LEVELS * size_of(Level) <= 32 * 1024)
-
-// Stack budget required below the caller's frame.
 
 // Open container frame holding remaining item slots in bits 0..55 and `FLAG_OBJECT` in bit 62.
 @(private)
@@ -114,9 +111,8 @@ Walk :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	owned:     bool,
 	lax_utf8:  bool,
 	tolerated: bool,
-	has_ext:   bool,
 	steps:     [int(LAX)]u64,
-	piece:     [1]^Piece,
+	piece:     [int(.Windows in C)]^Piece,
 }
 
 @(private)
@@ -199,8 +195,33 @@ wlen_of :: #force_inline proc "contextless" (cls: u8) -> u8 {
 }
 
 @(private)
-arg_width :: #force_inline proc "contextless" (b: u8) -> u8 {
-	return wlen_of(CLASS[b])
+is_map_lead :: #force_inline proc "contextless" (b: u8) -> bool {
+	return (b >= 0x80 && b <= 0x8f) || b == 0xde || b == 0xdf
+}
+
+@(private)
+is_arr_lead :: #force_inline proc "contextless" (b: u8) -> bool {
+	return (b >= 0x90 && b <= 0x9f) || b == 0xdc || b == 0xdd
+}
+
+// Reads a map (when `object`) or array header at `src[at:]`, checking `.Compact` width rules.
+@(private)
+read_container_head :: #force_inline proc "contextless" (src: []u8, at: u64, object: bool, $S: Spec) -> (arg, hl: u64, ok: bool) #no_bounds_check {
+	b := src[at]
+	is_fix := (b >= 0x80 && b <= 0x8f) if object else (b >= 0x90 && b <= 0x9f)
+	if is_fix {
+		return u64(b & 0x0f), 1, true
+	}
+	is_n := (b == 0xde || b == 0xdf) if object else (b == 0xdc || b == 0xdd)
+	if !is_n {
+		return 0, 0, false
+	}
+	wlen := container_head_len(b) - 1
+	arg, ok = read_arg(src, at, wlen)
+	if !ok || (S == .Compact && !compact_container_ok(b, arg)) {
+		return 0, 0, false
+	}
+	return arg, u64(1 + wlen), true
 }
 
 @(private)
@@ -236,26 +257,8 @@ fault :: #force_inline proc "contextless" (at: u64, kind: tape.Fault_Kind, detai
 	return hook.walk_result(at, u8(kind), u8(detail))
 }
 
-@(private)
-node_bound :: #force_inline proc "contextless" (src: []u8, depth: u64) -> u64 {
-	_ = depth
-	return u64(len(src)) + 16
-}
-
-@(private)
-expected_ascii_text :: #force_inline proc "contextless" (b: u64, src: []u8, q, n: u64) -> bool #no_bounds_check {
-	e := (^hook.Expected_Key)(uintptr(b))
-	if e.word != tape.key_word(n) || q + 8 > u64(len(src)) {
-		return false
-	}
-	p := raw_data(src)[q:]
-	if n <= 8 {
-		return (((kernel.load8(p) ~ e.head) & e.tail) | (e.head & 0x8080_8080_8080_8080)) == 0
-	}
-	return n <= 16 && kernel.load8(p) == e.head && kernel.load8(p[n - 8:]) == e.tail && ((e.head | e.tail) & 0x8080_8080_8080_8080) == 0
-}
-
-// Advances structurally past one complete MessagePack item starting at `lo` within `src[:hi]` (no UTF-8 check).
+// Advances structurally past one complete MessagePack item starting at `lo` within `src[:hi]`
+// (skips UTF-8 checks, map-key kind `KEY_OK`, timestamp `ext -1` validation, and depth limits).
 // Returns `(end, true)` when valid and `end <= hi`, or `(0, false)` on truncation, reserved `0xc1`, or overshoot.
 @(private)
 skip_mp_item :: proc "contextless" (src: []u8, lo, hi: u64) -> (u64, bool) #no_bounds_check {

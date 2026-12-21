@@ -34,7 +34,7 @@ path_node :: proc(doc: ^tape.Document, steps: ..tape.Step) -> (tape.Node_Index, 
 // Reports whether `idx` in `doc` decodes as integer `want`.
 node_int_eq :: proc "contextless" (doc: ^tape.Document, idx: tape.Node_Index, want: u64) -> bool {
 	num, ok := tape.node_number(doc, idx)
-	return ok && num.kind == .Int && num.bits == want
+	return ok && (num.kind == .Int || num.kind == .Uint) && num.bits == want
 }
 
 // Reports whether `idx` in `doc` decodes to text `want` (up to 128 bytes).
@@ -75,19 +75,21 @@ node_ns_eq :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, wa
 }
 
 // Reports whether `node` in `doc` carries an `.Attribute` fact `(name, value)`.
-has_attr :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, name, value: string) -> bool {
+has_attr :: proc(doc: ^tape.Document, node: tape.Node_Index, name, value: string) -> bool {
 	kbuf, vbuf: [64]u8
 	for f in tape.facts_of(doc, node) {
 		if f.kind != .Attribute {
 			continue
 		}
 		kt, vt := tape.attribute(doc, f)
-		kn, kok := tape.node_text(doc, kt, kbuf[:])
-		if !kok || kn != name {
+		kn, kown, kst := tape.decode_text(doc, kt, kbuf[:], context.allocator)
+		defer delete(kown, context.allocator)
+		if kst != .Ok || kn != name {
 			continue
 		}
-		kv, vok := tape.node_text(doc, vt, vbuf[:])
-		if vok && kv == value {
+		kv, vown, vst := tape.decode_text(doc, vt, vbuf[:], context.allocator)
+		defer delete(vown, context.allocator)
+		if vst == .Ok && kv == value {
 			return true
 		}
 	}

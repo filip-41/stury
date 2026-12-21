@@ -254,7 +254,7 @@ direct_key_word :: #force_inline proc "contextless" ($LEN_FIRST: bool, s: string
 	return word
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 direct_str_tail_less :: #force_inline proc "contextless" (a, b: string, start: int) -> bool #no_bounds_check {
 	na, nb := len(a), len(b)
 	m := min(na, nb)
@@ -345,7 +345,6 @@ Direct_Sort_Range :: struct {
 	depth: int,
 }
 
-@(private = "file")
 direct_insertion_sort :: #force_inline proc "contextless" (s: []$E, lo, hi: int, ctx: $C, $less: proc "contextless" (ctx: C, a, b: ^E) -> bool) #no_bounds_check {
 	for i := lo + 1; i <= hi; i += 1 {
 		cur := s[i]

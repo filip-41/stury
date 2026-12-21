@@ -25,8 +25,18 @@ Model_Parity_Format :: struct {
 	exact_bytes: bool,
 }
 
+@(private = "file")
+model_text_eq :: proc(t: ^testing.T, label: string, x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, loc: runtime.Source_Code_Location) {
+	ba := make([]u8, max(tape.text_room(x, a), 1), context.temp_allocator)
+	bb := make([]u8, max(tape.text_room(y, b), 1), context.temp_allocator)
+	sa, oka := tape.node_text(x, a, ba)
+	sb, okb := tape.node_text(y, b, bb)
+	testing.expectf(t, oka && okb && sa == sb, "%s mismatch: %q vs %q", label, sa, sb, loc = loc)
+}
+
 // Structural equality between two binary-format documents where `model.dump_document` strips `.0` on whole floats
 // (encoding them as integers) while direct `dump` keeps `f64`/`f32` values as floats (matching `marshal`).
+@(private = "file")
 model_docs_agree :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, loc := #caller_location) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	p, q := x.nodes[a], y.nodes[b]
@@ -55,11 +65,7 @@ model_docs_agree :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y
 		testing.expectf(t, false, "number mismatch: ref %v vs got %v", m, n, loc = loc)
 		return
 	case .String, .Plain, .Bytes:
-		ba := make([]u8, max(tape.text_room(x, a), 1), context.temp_allocator)
-		bb := make([]u8, max(tape.text_room(y, b), 1), context.temp_allocator)
-		sa, oka := tape.node_text(x, a, ba)
-		sb, okb := tape.node_text(y, b, bb)
-		testing.expectf(t, oka && okb && sa == sb, "text mismatch: %q vs %q", sa, sb, loc = loc)
+		model_text_eq(t, "text", x, a, y, b, loc)
 		return
 	}
 	rx, ry := tape.Reader{doc = x}, tape.Reader{doc = y}
@@ -74,11 +80,7 @@ model_docs_agree :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y
 			return
 		}
 		if p.kind == .Object {
-			ba := make([]u8, max(tape.text_room(x, ka), 1), context.temp_allocator)
-			bb := make([]u8, max(tape.text_room(y, kb), 1), context.temp_allocator)
-			ska, _ := tape.node_text(x, ka, ba)
-			skb, _ := tape.node_text(y, kb, bb)
-			testing.expectf(t, ska == skb, "key mismatch: %q vs %q", ska, skb, loc = loc)
+			model_text_eq(t, "key", x, ka, y, kb, loc)
 		}
 		model_docs_agree(t, x, va, y, vb, loc)
 	}
@@ -562,14 +564,14 @@ model_expect_load_dups :: proc(
 	err := load_fn(m, dup_src, &v, {}, context.temp_allocator)
 	me, is_me := err.(model.Model_Error)
 	testing.expectf(t, is_me && me.kind == .Duplicate_Key, "default dups: %v", err, loc = loc)
-
-	v_last: Model_Load_Item
-	testing.expect_value(t, load_fn(m, dup_src, &v_last, {dups = .Last}, context.temp_allocator), nil, loc = loc)
-	testing.expect_value(t, v_last, Model_Load_Item{a = 2, b = "ok"}, loc = loc)
-
-	v_first: Model_Load_Item
-	testing.expect_value(t, load_fn(m, dup_src, &v_first, {dups = .First}, context.temp_allocator), nil, loc = loc)
-	testing.expect_value(t, v_first, Model_Load_Item{a = 1, b = "ok"}, loc = loc)
+	model_expect_dup_policies(t, m, dup_src, load_fn,
+		proc(t: ^testing.T, v: ^Model_Load_Item, loc: runtime.Source_Code_Location) {
+			testing.expect_value(t, v^, Model_Load_Item{a = 2, b = "ok"}, loc = loc)
+		},
+		proc(t: ^testing.T, v: ^Model_Load_Item, loc: runtime.Source_Code_Location) {
+			testing.expect_value(t, v^, Model_Load_Item{a = 1, b = "ok"}, loc = loc)
+		},
+		loc)
 }
 
 // Sweeps `Model_Spill_Rec` across `lengths` x `wopts_list` asserting zero `temp_allocator` allocations and zero output leaks.
@@ -675,7 +677,7 @@ model_expect_short_resize_oom :: proc(
 			_, is_oom = we.(runtime.Allocator_Error)
 		}
 	}
-	testing.expectf(t, is_oom && sra.resizes > 0, "short-resize %s: %v (resizes=%d)", label, aerr, sra.resizes, loc = loc)
+	expect_short_resize_err(t, label, aerr, is_oom, sra.resizes, loc)
 }
 
 // Fixtures and callbacks for `model_expect_load_dump_errors_and_oom`.

@@ -97,7 +97,7 @@ dump_to :: #force_inline proc(
 @(private = "file")
 DUMP_STACK_BYTES :: ops_write.ROOM_MAX
 
-@(private, require_results)
+@(private = "file", require_results)
 dump_raw :: proc(
 	mv: model.Model_View, v: rawptr, dst: io.Writer,
 	opts: model.Dump_Opts, wopts: Write_Options, sink: ^model.Sink, allocator: runtime.Allocator,
@@ -111,16 +111,14 @@ dump_raw :: proc(
 	if _, oerr := ops_write.fast_start(&fy.fast, nil, allocator, dst, stack_buf = stack_buf[:]); oerr != nil {
 		return nil, oerr
 	}
-	defer fy.oom_scratch = nil
 
 	pretty := !ops_write.compact(wopts)
 	err_slot: model.Error
 	ok: bool
-	switch {
-	case pretty && !wopts.ascii:  ok = dump_mode(&fy, mv, v, opts, sink, allocator, &err_slot, true, false)
-	case !pretty && !wopts.ascii: ok = dump_mode(&fy, mv, v, opts, sink, allocator, &err_slot, false, false)
-	case pretty && wopts.ascii:   ok = dump_mode(&fy, mv, v, opts, sink, allocator, &err_slot, true, true)
-	case:                         ok = dump_mode(&fy, mv, v, opts, sink, allocator, &err_slot, false, true)
+	if pretty {
+		ok = dump_mode(&fy, mv, v, opts, sink, allocator, &err_slot, true)
+	} else {
+		ok = dump_mode(&fy, mv, v, opts, sink, allocator, &err_slot, false)
 	}
 	if ok && fy.out.err == nil && pretty && !fy.ended_nl {
 		ops_write.fast_put_byte(&fy.fast, '\n')
@@ -133,10 +131,10 @@ dump_mode :: #force_no_inline proc(
 	fy: ^Fast_Yaml, mv: model.Model_View, v: rawptr,
 	opts: model.Dump_Opts, sink: ^model.Sink, allocator: runtime.Allocator,
 	err_out: ^model.Error,
-	$PRETTY, $ASCII: bool,
+	$PRETTY: bool,
 ) -> bool {
 	SLOP :: YAML_BLOCK_SLOP when PRETTY else YAML_FLOW_SLOP
-	SPLIT_FAST :: !ASCII
+	SPLIT_FAST :: true
 	oom_buf: [SLOP]u8 = ---
 	fy.oom_scratch = &oom_buf[0]
 	defer fy.oom_scratch = nil
@@ -149,70 +147,33 @@ dump_mode :: #force_no_inline proc(
 	}
 
 	grow :: #force_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		when PRETTY {
-			return fast_grow_block(fy, buf, p, need, slop)
-		} else {
-			return fast_grow_flow(fy, buf, p, need, slop)
-		}
+		return fast_grow_mode(fy, buf, p, need, slop, PRETTY)
 	}
 	put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
 		return yaml_put_string_inline(p, s, !PRETTY)
 	}
 	put_string_sync :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		return fast_put_string_sync(fy, buf, p, limit, s, slop, PRETTY, ASCII)
+		return fast_put_string_sync(fy, buf, p, limit, s, slop, PRETTY)
 	}
 	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
-		_ = count
-		when PRETTY {
-			return yaml_open_block(p, is_obj, empty)
-		} else {
-			return yaml_open_flow(p, is_obj, empty)
-		}
+		return fast_open_container_mode(p, is_obj, count, empty, PRETTY)
 	}
 	close_container :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		_ = depth
-		when PRETTY {
-			return fast_close_block(fy, buf, p, limit, is_obj, aux, SLOP)
-		} else {
-			return fast_close_flow(fy, buf, p, limit, is_obj, aux, SLOP)
-		}
+		return fast_close_container_mode(fy, buf, p, limit, is_obj, aux, depth, PRETTY, SLOP)
 	}
 	put_sep :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		when PRETTY {
-			return fast_put_block_sep(fy, buf, p, limit, aux, depth, SLOP)
-		} else {
-			return fast_put_flow_sep(buf, p, limit, aux)
-		}
-	}
-	put_fast_key :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		_ = fy; _ = aux; _ = depth; _ = src; _ = size
-		return buf, p, limit
+		return fast_put_sep_mode(fy, buf, p, limit, aux, depth, PRETTY, SLOP)
 	}
 	put_member_key :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		return fast_put_member_key(fy, buf, p, limit, aux, depth, name, SLOP, PRETTY, ASCII)
+		return fast_put_member_key(fy, buf, p, limit, aux, depth, name, SLOP, PRETTY)
 	}
 
 	return model.dump_direct_raw(
 		mv, v, opts, sink, allocator, fy, err_out,
 		SLOP, .None, SPLIT_FAST, false,
 		fast_buf_state, fast_sync_cursor, grow, fast_has_err,
-		ops_write.fast_put_null, ops_write.fast_put_bool, ops_write.fast_put_i64, ops_write.fast_put_u64, model.dump_put_f64, model.dump_put_f32, dump_put_raw_number,
+		ops_write.fast_put_null, ops_write.fast_put_bool, ops_write.fast_put_i64, ops_write.fast_put_u64, model.dump_put_f64, model.dump_put_f32, model.dump_put_json_number,
 		put_string_inline, put_string_sync,
-		open_container, close_container, put_sep, put_fast_key, put_member_key,
+		open_container, close_container, put_sep, model.dump_noop_fast_key, put_member_key,
 	)
-}
-
-@(private = "file", cold)
-dump_put_raw_number :: #force_no_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	_ = limit
-	if !tape.is_json_number(transmute([]u8)text) {
-		return buf, p, limit, false
-	}
-	fy.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	if !ops_write.fast_ensure_heap(&fy.fast, len(text) + slop) {
-		sc := fy.oom_scratch
-		return sc, sc, sc, true
-	}
-	ops_write.put(&fy.out, transmute([]u8)text)
-	return ops_write.fast_resync_room(&fy.fast, slop)
 }

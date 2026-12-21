@@ -40,29 +40,6 @@ scan_lists :: proc(h: ^Scanner, doc: ^tape.Document, answers: []Scan_Answer, mis
 		}
 		return nil
 	}
-	// Fast path for the common single-record / empty / 1-answer scans without replay or limits.
-	if h.record.replayed == 0 && !h.demand.limited && h.kept.len == 0 && len(answers) <= 1 && len(missing) <= 1 && (len(answers) == 0 || !answers[0].dead) {
-		names := len(missing[0].name) if len(missing) == 1 else 0
-		if u64(names) > MAX_U32_INT {
-			return .Out_Of_Memory
-		}
-		x := tape.partial_block(paths, len(answers), 0, len(missing), names, h.dups, allocator) or_return
-		x.facts = h.facts
-		doc.partial = x
-		if len(answers) == 1 {
-			a := answers[0]
-			for p in int(a.path) + 1 ..= paths {
-				x.starts[p] = 1
-			}
-			x.answers[0] = {a.node, a.outcome}
-		}
-		if len(missing) == 1 {
-			m := missing[0]
-			x.missing[0] = {m.node, 0, u32(len(m.name))}
-			copy(x.names, m.name)
-		}
-		return nil
-	}
 
 	Part :: struct {
 		answers: []Scan_Answer,

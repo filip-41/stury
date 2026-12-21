@@ -1,6 +1,5 @@
 package query
 
-import "base:runtime"
 import "core:math/big"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -47,9 +46,6 @@ origin_key :: proc "contextless" (v: Value) -> Origin_Key {
 // the same document fact, or the same non-synthetic overlay handle.
 @(require_results)
 same_origin :: proc "contextless" (a, b: Value) -> bool {
-	if value_is_synthetic(a) || value_is_synthetic(b) {
-		return false
-	}
 	ka, kb := origin_key(a), origin_key(b)
 	if ka.kind == .None || ka.kind != kb.kind {
 		return false
@@ -145,14 +141,6 @@ fact_comment_body :: proc (doc: ^tape.Document, f: tape.Fact) -> []u8 {
 		body = body[:len(body) - 1]
 	}
 	return body
-}
-
-@(private = "file")
-PRIMITIVES_MAX_DEPTH :: 512
-
-@(private = "file")
-primitives_depth_limit :: #force_inline proc "contextless" (h: ^Heap) -> int {
-	return min(depth_limit(h), PRIMITIVES_MAX_DEPTH)
 }
 
 @(private = "file")
@@ -334,7 +322,6 @@ Child_Mode :: enum u8 { Built, Doc }
 Child_Iter :: struct {
 	mode:   Child_Mode,
 	is_obj: bool,
-	h:      ^Heap,
 	arr:    []Value,
 	ents:   []Entry,
 	i:      int,
@@ -345,7 +332,7 @@ Child_Iter :: struct {
 
 @(private = "file", require_results)
 open_child_iter :: proc (h: ^Heap, s: Same_Side, is_obj: bool) -> (it: Child_Iter, status: Status) {
-	it = {h = h, is_obj = is_obj}
+	it = {is_obj = is_obj}
 	if s.from_node {
 		c, p, err := tape.children(reader(s.doc), s.at, heap_allocator(h), .Group)
 		if err != nil {
@@ -379,6 +366,24 @@ close_child_iter :: proc (it: ^Child_Iter) {
 }
 
 @(private = "file", require_results)
+token_key_text_or_hold :: proc(h: ^Heap, d: ^Doc_Block, tok: tape.Token, kn: tape.Node_Index, has_node: bool) -> (key_text: string, key_hold: Value, status: Status) {
+	if (tok.kind == .String || tok.kind == .Plain) && !tape.text_decodes(tok) {
+		return string(tape.span_bytes(&d.doc, tok.lo, tok.n)), ABSENT, .Ok
+	}
+	hold: Value
+	hs: Status
+	if has_node {
+		hold, hs = key_value(h, d, kn)
+	} else {
+		hold, hs = token_text_value(h, d, tok)
+	}
+	if hs != .Ok {
+		return "", ABSENT, hs
+	}
+	return text_of(hold), hold, .Ok
+}
+
+@(private = "file", require_results)
 next_child_iter :: proc (h: ^Heap, it: ^Child_Iter) -> (key_text: string, key_hold: Value, child: Same_Side, more: bool, status: Status) {
 	if it.mode == .Built {
 		if it.is_obj {
@@ -406,51 +411,18 @@ next_child_iter :: proc (h: ^Heap, it: ^Child_Iter) -> (key_text: string, key_ho
 	}
 	if it.is_obj {
 		if kn != tape.NO_NODE {
-			kt := it.d.doc.nodes[kn]
-			if (kt.kind == .String || kt.kind == .Plain) && !tape.text_decodes(kt) {
-				key_text = string(tape.span_bytes(&it.d.doc, kt.lo, kt.n))
-			} else {
-				key_hold, status = key_value(h, it.d, kn)
-				if status != .Ok {
-					return "", ABSENT, {}, false, status
-				}
-				key_text = text_of(key_hold)
+			key_text, key_hold, status = token_key_text_or_hold(h, it.d, it.d.doc.nodes[kn], kn, true)
+			if status != .Ok {
+				return "", ABSENT, {}, false, status
 			}
 		} else if it.c.keys_n != 0 {
-			ct := tape.cell_key(reader(it.d), it.c)
-			if (ct.kind == .String || ct.kind == .Plain) && !tape.text_decodes(ct) {
-				key_text = string(tape.span_bytes(&it.d.doc, ct.lo, ct.n))
-			} else {
-				key_hold, status = token_text_value(h, it.d, ct)
-				if status != .Ok {
-					return "", ABSENT, {}, false, status
-				}
-				key_text = text_of(key_hold)
+			key_text, key_hold, status = token_key_text_or_hold(h, it.d, tape.cell_key(reader(it.d), it.c), tape.NO_NODE, false)
+			if status != .Ok {
+				return "", ABSENT, {}, false, status
 			}
 		}
 	}
 	return key_text, key_hold, Same_Side{doc = it.d, at = vn, has_doc = true, from_node = true}, true, .Ok
-}
-
-@(private = "file")
-same_number_text_is_float :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 {
-		return false
-	}
-	i := 1 if (s[0] == '+' || s[0] == '-') else 0
-	if i + 1 < len(s) && s[i] == '0' {
-		switch s[i + 1] {
-		case 'x', 'X', 'o', 'O', 'b', 'B':
-			return false
-		}
-	}
-	for j in i ..< len(s) {
-		switch s[j] {
-		case '.', 'e', 'E', 'i', 'I', 'n', 'N':
-			return true
-		}
-	}
-	return false
 }
 
 @(private = "file")
@@ -477,26 +449,6 @@ same_number_is_float :: proc(v: Value) -> bool {
 			return true
 		}
 		return false
-	case .Overlay:
-		ob := (^Overlay_Block)(v.p)
-		if ob == nil || ob.ov == nil {
-			return false
-		}
-		n, nok := edit.get_node_by_idx(ob.ov, v.n)
-		if !nok {
-			return false
-		}
-		if n.state == .Replaced {
-			#partial switch n.val.kind {
-			case .Int, .Uint:  return false
-			case .Float:       return true
-			case .Number_Text: return same_number_text_is_float(n.val.text)
-			}
-			return false
-		}
-		if n.base != tape.NO_NODE && ob.doc_block != nil {
-			return same_number_is_float(Value{p = ob.doc_block, n = u32(n.base), kind = .Node})
-		}
 	}
 	return false
 }
@@ -518,202 +470,197 @@ same_raw_number_span :: proc(v: Value) -> (string, bool) {
 		}
 		return string(d.doc.src[t.lo:t.lo + u64(t.n)]), true
 	}
-	if v.kind == .Overlay {
-		ob := (^Overlay_Block)(v.p)
-		if ob == nil || ob.ov == nil {
-			return "", false
-		}
-		n, nok := edit.get_node_by_idx(ob.ov, v.n)
-		if !nok {
-			return "", false
-		}
-		if n.state == .Replaced {
-			if n.val.kind == .Number_Text && len(n.val.text) > 0 {
-				return n.val.text, true
-			}
-			return "", false
-		}
-		if n.base != tape.NO_NODE && ob.doc_block != nil {
-			return same_raw_number_span(Value{p = ob.doc_block, n = u32(n.base), kind = .Node})
-		}
-	}
 	return "", false
 }
 
-@(private = "file", require_results)
-same_side_semantic :: proc (h: ^Heap, a, b: Same_Side, steps: ^Step_Budget, depth: int) -> (bool, Status) {
-	ta, tb := same_side_type(a), same_side_type(b)
-	if ta != tb {
-		return false, .Ok
-	}
-	#partial switch ta {
-	case .Absent, .Null, .False, .True:
-		return true, .Ok
-	case .Number:
-		va: Value = a.v
-		if a.from_node {
-			va = Value{p = a.doc, n = u32(a.at), kind = .Node}
-		}
-		vb: Value = b.v
-		if b.from_node {
-			vb = Value{p = b.doc, n = u32(b.at), kind = .Node}
-		}
-		if same_number_is_float(va) != same_number_is_float(vb) {
-			return false, .Ok
-		}
-		if ra, oka := same_raw_number_span(va); oka {
-			if rb, okb := same_raw_number_span(vb); okb && ra != rb {
-				return false, .Ok
-			}
-		}
-		eq := numbers_equal(h, va, vb)
-		if h.err.kind == .Memory {
-			return false, .Error
-		}
-		return eq, .Ok
-	case .String, .Bytes:
-		xv, xs := func_semantic_scalar(h, a)
-		if xs != .Ok {
-			return false, xs
-		}
-		defer if a.from_node { release(h, xv) }
-		yv, ys := func_semantic_scalar(h, b)
-		if ys != .Ok {
-			return false, ys
-		}
-		defer if b.from_node { release(h, yv) }
-		if ta == .String {
-			return text_of(xv) == text_of(yv), .Ok
-		}
-		xb, yb := bytes_of(xv), bytes_of(yv)
-		if len(xb) != len(yb) {
-			return false, .Ok
-		}
-		return len(xb) == 0 || runtime.memory_compare(raw_data(xb), raw_data(yb), len(xb)) == 0, .Ok
-	case .Array, .Object:
-		is_obj := ta == .Object
-		ai, ast := open_child_iter(h, a, is_obj)
-		if ast != .Ok {
-			return false, ast
-		}
-		defer close_child_iter(&ai)
-		bi, bst := open_child_iter(h, b, is_obj)
-		if bst != .Ok {
-			return false, bst
-		}
-		defer close_child_iter(&bi)
-		for {
-			ak, ak_hold, ach, amore, as := next_child_iter(h, &ai)
-			if as != .Ok {
-				if ak_hold.kind != .Absent { release(h, ak_hold) }
-				return false, as
-			}
-			bk, bk_hold, bch, bmore, bs := next_child_iter(h, &bi)
-			if bs != .Ok {
-				if ak_hold.kind != .Absent { release(h, ak_hold) }
-				if bk_hold.kind != .Absent { release(h, bk_hold) }
-				if amore && !ach.from_node { release(h, ach.v) }
-				return false, bs
-			}
-			if !amore || !bmore {
-				if ak_hold.kind != .Absent { release(h, ak_hold) }
-				if bk_hold.kind != .Absent { release(h, bk_hold) }
-				if !ach.from_node { release(h, ach.v) }
-				if !bch.from_node { release(h, bch.v) }
-				return amore == bmore, .Ok
-			}
-			if is_obj {
-				keq := ak == bk
-				if ak_hold.kind != .Absent { release(h, ak_hold) }
-				if bk_hold.kind != .Absent { release(h, bk_hold) }
-				if !keq {
-					if !ach.from_node { release(h, ach.v) }
-					if !bch.from_node { release(h, bch.v) }
-					return false, .Ok
-				}
-			} else {
-				if ak_hold.kind != .Absent { release(h, ak_hold) }
-				if bk_hold.kind != .Absent { release(h, bk_hold) }
-			}
-			eq, st := same_side(h, ach, bch, steps, depth + 1)
-			if !ach.from_node { release(h, ach.v) }
-			if !bch.from_node { release(h, bch.v) }
-			if st != .Ok || !eq {
-				return eq, st
-			}
-		}
-	}
-	return false, .Ok
+@(private = "file")
+Same_Frame :: struct {
+	ai, bi:         Child_Iter,
+	is_obj:         bool,
+	hold_a, hold_b: Value,
+	own_a, own_b:   Value,
 }
 
-// Scalar semantic view for a String/Bytes side; node sides are materialized so escapes decode.
-@(private = "file", require_results)
-func_semantic_scalar :: proc (h: ^Heap, s: Same_Side) -> (Value, Status) {
-	if s.from_node {
-		return node_value(h, s.doc, s.at)
-	}
-	return s.v, .Ok
+@(private = "file")
+drop_same_frame :: proc(h: ^Heap, f: ^Same_Frame) {
+	close_child_iter(&f.ai)
+	close_child_iter(&f.bi)
+	release(h, f.hold_a)
+	release(h, f.hold_b)
+	release(h, f.own_a)
+	release(h, f.own_b)
+	f^ = {}
 }
 
+// Resolves facts and compares scalars for `(a, b)`, pushing a `Same_Frame` if both are matching containers.
+// Takes ownership of `own_a` (when `!a.from_node`) and `own_b` (when `!b.from_node`).
 @(private = "file", require_results)
-same_side :: proc (h: ^Heap, a, b: Same_Side, steps: ^Step_Budget, depth: int) -> (bool, Status) {
-	if depth > primitives_depth_limit(h) {
-		return false, fail(h, .Depth, .Equal)
+same_step_pair :: proc(
+	h: ^Heap,
+	stack: ^[dynamic]Same_Frame,
+	a, b: Same_Side,
+	own_a, own_b: Value,
+	steps: ^Step_Budget,
+	limit: int,
+) -> (eq: bool, pushed: bool, status: Status) {
+	hold_a, hold_b := ABSENT, ABSENT
+	keep_frame := false
+	defer if !keep_frame {
+		release(h, hold_a)
+		release(h, hold_b)
+		release(h, own_a)
+		release(h, own_b)
+	}
+	if len(stack) > limit {
+		return false, false, fail(h, .Depth, .Equal)
 	}
 	if take_step(h, steps) != .Ok {
-		return false, .Error
+		return false, false, .Error
 	}
-	hold_a, hold_b: Value
-	defer if hold_a.kind != .Absent { release(h, hold_a) }
-	defer if hold_b.kind != .Absent { release(h, hold_b) }
 	sa, sb := a, b
 	if !sa.from_node && sa.v.kind == .Overlay {
-		root, st := overlay_to_doc_root(h, sa.v)
-		if st != .Ok {
-			return false, st
-		}
-		hold_a = root
-		sa = Same_Side{v = root, doc = (^Doc_Block)(root.p), at = tape.ROOT, has_doc = true, from_node = true}
+		hold_a = overlay_to_doc_root(h, sa.v) or_return
+		sa = Same_Side{v = hold_a, doc = (^Doc_Block)(hold_a.p), at = tape.ROOT, has_doc = true, from_node = true}
 	}
 	if !sb.from_node && sb.v.kind == .Overlay {
-		root, st := overlay_to_doc_root(h, sb.v)
-		if st != .Ok {
-			return false, st
-		}
-		hold_b = root
-		sb = Same_Side{v = root, doc = (^Doc_Block)(root.p), at = tape.ROOT, has_doc = true, from_node = true}
+		hold_b = overlay_to_doc_root(h, sb.v) or_return
+		sb = Same_Side{v = hold_b, doc = (^Doc_Block)(hold_b.p), at = tape.ROOT, has_doc = true, from_node = true}
 	}
 	if sa.has_doc || sb.has_doc {
 		if (sa.has_doc && sa.doc.doc.partial != nil && !sa.doc.doc.partial.facts) ||
 		   (sb.has_doc && sb.doc.doc.partial != nil && !sb.doc.doc.partial.facts) {
 			h.tainted = true
-			return false, .Error
+			return false, false, .Error
 		}
 		if sa.has_doc && sb.has_doc {
-			eq, st := same_doc_facts_equal(h, sa.doc, sa.at, sb.doc, sb.at, steps)
-			if st != .Ok || !eq {
-				return eq, st
+			feq, fst := same_doc_facts_equal(h, sa.doc, sa.at, sb.doc, sb.at, steps)
+			if fst != .Ok || !feq {
+				return feq, false, fst
 			}
 		} else if sa.has_doc {
 			if doc_node_has_facts(&sa.doc.doc, sa.at) {
-				return false, .Ok
+				return false, false, .Ok
 			}
 		} else if doc_node_has_facts(&sb.doc.doc, sb.at) {
-			return false, .Ok
+			return false, false, .Ok
 		}
 	}
-	return same_side_semantic(h, sa, sb, steps, depth)
+	ta, tb := same_side_type(sa), same_side_type(sb)
+	if ta != tb {
+		return false, false, .Ok
+	}
+	#partial switch ta {
+	case .Absent, .Null, .False, .True:
+		return true, false, .Ok
+	case .Number:
+		va := Value{p = sa.doc, n = u32(sa.at), kind = .Node} if sa.from_node else sa.v
+		vb := Value{p = sb.doc, n = u32(sb.at), kind = .Node} if sb.from_node else sb.v
+		if same_number_is_float(va) != same_number_is_float(vb) {
+			return false, false, .Ok
+		}
+		if ra, oka := same_raw_number_span(va); oka {
+			if rb, okb := same_raw_number_span(vb); okb && ra != rb {
+				return false, false, .Ok
+			}
+		}
+		neq := numbers_equal(h, va, vb)
+		if h.err.kind == .Memory {
+			return false, false, .Error
+		}
+		return neq, false, .Ok
+	case .String, .Bytes:
+		xv := node_at(h, sa.doc, sa.at) or_return if sa.from_node else sa.v
+		defer if sa.from_node { release(h, xv) }
+		yv := node_at(h, sb.doc, sb.at) or_return if sb.from_node else sb.v
+		defer if sb.from_node { release(h, yv) }
+		if ta == .String {
+			return text_of(xv) == text_of(yv), false, .Ok
+		}
+		return compare_bytes(bytes_of(xv), bytes_of(yv)) == 0, false, .Ok
+	case .Array, .Object:
+		is_obj := ta == .Object
+		ai := open_child_iter(h, sa, is_obj) or_return
+		bi, bst := open_child_iter(h, sb, is_obj)
+		if bst != .Ok {
+			close_child_iter(&ai)
+			return false, false, bst
+		}
+		fr := Same_Frame{ai = ai, bi = bi, is_obj = is_obj, hold_a = hold_a, hold_b = hold_b, own_a = own_a, own_b = own_b}
+		if _, aerr := append(stack, fr); aerr != nil {
+			close_child_iter(&ai)
+			close_child_iter(&bi)
+			return false, false, fail_memory(h)
+		}
+		keep_frame = true
+		return true, true, .Ok
+	}
+	return false, false, .Ok
 }
 
 // Full document equality: semantic value plus attached facts/attributes, member order, duplicate
 // members, content order, and fact order, ignoring source spans and layout trivia. Debits `steps`
-// (when non-nil) and bounds recursion depth by `depth_limit(h)` (when non-nil).
+// (when non-nil) and bounds depth by `depth_limit(h)`.
+// Note: distinguishes `int` vs `float` and raw source numeric spellings on text-spelled formats
+// (`1.0` vs `1.00`), while binary/built floats have no raw span.
 @(require_results)
 values_same :: proc (h: ^Heap, a, b: Value, steps: ^Step_Budget = nil) -> (bool, Status) {
 	if h == nil {
 		return false, .Error
 	}
-	return same_side(h, same_side_of(a), same_side_of(b), steps, 0)
+	limit := depth_limit(h)
+	stack := make([dynamic]Same_Frame, 0, 0, heap_allocator(h))
+	defer {
+		for &f in stack {
+			drop_same_frame(h, &f)
+		}
+		delete(stack)
+	}
+	eq, pushed, st := same_step_pair(h, &stack, same_side_of(a), same_side_of(b), ABSENT, ABSENT, steps, limit)
+	if st != .Ok || !eq || !pushed {
+		return eq, st
+	}
+	for len(stack) > 0 {
+		top := &stack[len(stack) - 1]
+		ak, ak_hold, ach, amore, as := next_child_iter(h, &top.ai)
+		if as != .Ok {
+			release(h, ak_hold)
+			return false, as
+		}
+		bk, bk_hold, bch, bmore, bs := next_child_iter(h, &top.bi)
+		if bs != .Ok {
+			release(h, ak_hold)
+			release(h, bk_hold)
+			if amore && !ach.from_node { release(h, ach.v) }
+			return false, bs
+		}
+		if !amore || !bmore {
+			release(h, ak_hold)
+			release(h, bk_hold)
+			if !ach.from_node { release(h, ach.v) }
+			if !bch.from_node { release(h, bch.v) }
+			if amore != bmore {
+				return false, .Ok
+			}
+			drop_same_frame(h, top)
+			pop(&stack)
+			continue
+		}
+		keq := !top.is_obj || ak == bk
+		release(h, ak_hold)
+		release(h, bk_hold)
+		own_a := ach.v if !ach.from_node else ABSENT
+		own_b := bch.v if !bch.from_node else ABSENT
+		if !keq {
+			release(h, own_a)
+			release(h, own_b)
+			return false, .Ok
+		}
+		ceq, _, cst := same_step_pair(h, &stack, ach, bch, own_a, own_b, steps, limit)
+		if cst != .Ok || !ceq {
+			return ceq, cst
+		}
+	}
+	return true, .Ok
 }
 
 // ---------------------------------------------------------------------------
@@ -750,61 +697,81 @@ conv_make :: proc (cs: ^Conv_State, $T: typeid/[]$E, n: int) -> ([]E, Status) {
 	return out, .Ok
 }
 
+@(private = "file")
+Conv_Frame :: struct {
+	entries: []Entry,
+	items:   []Value,
+	members: []rules.Member_Value,
+	vals:    []rules.Value,
+	idx:     int,
+	is_obj:  bool,
+}
+
 @(private = "file", require_results)
-conv_query_value :: proc (cs: ^Conv_State, v: Value, depth: int, steps: ^Step_Budget = nil) -> (rules.Value, Status) {
+conv_push_or_leaf :: proc(cs: ^Conv_State, stack: ^[dynamic]Conv_Frame, limit: int, v: Value, dst: ^rules.Value, steps: ^Step_Budget) -> Status {
 	h := cs.h
-	if depth > primitives_depth_limit(h) {
-		return rules.Value(rules.Null{}), fail(h, .Depth, .Equal)
+	if len(stack) > limit {
+		return fail(h, .Depth, .Equal)
 	}
-	if st := take_step(h, steps); st != .Ok {
-		return rules.Value(rules.Null{}), st
+	take_step(h, steps) or_return
+	scalar := v
+	hold_num := ABSENT
+	defer release(h, hold_num)
+	if scalar.kind != .Node && scalar.kind != .Int && scalar.kind != .Double && scalar.kind != .Big && scalar.kind != .String && scalar.kind != .Bytes {
+		if type_of(scalar) == .Number {
+			hold_num = number_of(h, scalar) or_return
+			scalar = hold_num
+		}
 	}
-	#partial switch v.kind {
+	#partial switch scalar.kind {
 	case .Node:
-		d := (^Doc_Block)(v.p)
+		d := (^Doc_Block)(scalar.p)
 		if d == nil {
-			return rules.Value(rules.Null{}), .Ok
+			dst^ = rules.Value(rules.Null{})
+			return .Ok
 		}
 		if d.doc.partial != nil {
 			h.tainted = true
-			return rules.Value(rules.Null{}), .Error
+			return .Error
 		}
-		return rules.Value(rules.Node_Ref{doc = &d.doc, node = tape.Node_Index(v.n)}), .Ok
+		dst^ = rules.Value(rules.Node_Ref{doc = &d.doc, node = tape.Node_Index(scalar.n)})
+		return .Ok
 	case .Int:
-		return rules.Value(v.i), .Ok
+		dst^ = rules.Value(scalar.i)
+		return .Ok
 	case .Double:
-		return rules.Value(v.f), .Ok
+		dst^ = rules.Value(scalar.f)
+		return .Ok
 	case .Big:
-		s, err := big.int_itoa_string(&(^Big_Block)(v.p).value, 10, false, heap_allocator(h))
+		s, err := big.int_itoa_string(&(^Big_Block)(scalar.p).value, 10, false, heap_allocator(h))
 		if err != nil {
-			return rules.Value(rules.Null{}), fail_memory(h)
+			return fail_memory(h)
 		}
 		if len(s) > 0 {
 			if _, aerr := append(cs.frees, Conv_Free{p = rawptr(raw_data(s)), n = len(s)}); aerr != nil {
 				delete(s, heap_allocator(h))
-				return rules.Value(rules.Null{}), fail_memory(h)
+				return fail_memory(h)
 			}
 		}
-		return rules.Value(rules.Number_Text{text = s}), .Ok
+		dst^ = rules.Value(rules.Number_Text{text = s})
+		return .Ok
 	case .String:
-		return rules.Value(text_of(v)), .Ok
+		dst^ = rules.Value(text_of(scalar))
+		return .Ok
 	case .Bytes:
-		return rules.Value(rules.Bytes(bytes_of(v))), .Ok
+		dst^ = rules.Value(rules.Bytes(bytes_of(scalar)))
+		return .Ok
 	}
 	#partial switch type_of(v) {
 	case .Absent, .Null:
-		return rules.Value(rules.Null{}), .Ok
+		dst^ = rules.Value(rules.Null{})
+		return .Ok
 	case .False:
-		return rules.Value(false), .Ok
+		dst^ = rules.Value(false)
+		return .Ok
 	case .True:
-		return rules.Value(true), .Ok
-	case .Number:
-		n, st := number_of(h, v)
-		if st != .Ok {
-			return rules.Value(rules.Null{}), st
-		}
-		defer release(h, n)
-		return conv_query_value(cs, n, depth, steps)
+		dst^ = rules.Value(true)
+		return .Ok
 	case .String, .Bytes:
 		// `.Overlay` scalar: delegate base `.Node` refs directly to `Node_Ref` so escapes and `!!binary` decode.
 		u := overlay_unwrap_scalar(v)
@@ -812,59 +779,93 @@ conv_query_value :: proc (cs: ^Conv_State, v: Value, depth: int, steps: ^Step_Bu
 			d := (^Doc_Block)(u.p)
 			if d.doc.partial != nil {
 				h.tainted = true
-				return rules.Value(rules.Null{}), .Error
+				return .Error
 			}
-			return rules.Value(rules.Node_Ref{doc = &d.doc, node = tape.Node_Index(u.n)}), .Ok
+			dst^ = rules.Value(rules.Node_Ref{doc = &d.doc, node = tape.Node_Index(u.n)})
+			return .Ok
 		}
 		if u.kind == .Bytes || type_of(v) == .Bytes {
-			return rules.Value(rules.Bytes(bytes_of(u))), .Ok
+			dst^ = rules.Value(rules.Bytes(bytes_of(u)))
+			return .Ok
 		}
-		return rules.Value(text_of(u)), .Ok
+		dst^ = rules.Value(text_of(u))
+		return .Ok
 	}
 	// Containers: materialize `.Overlay` once (kept alive in `cs.held`) then walk built entries/items directly.
 	cur := v
 	if cur.kind == .Overlay {
-		built, bst := overlay_built(h, cur)
-		if bst != .Ok {
-			return rules.Value(rules.Null{}), bst
+		if ob, _, _, ok := resolve_overlay(cur); ok && ob != nil && ob.ov != nil && ob.ov.base != nil && ob.ov.base.partial != nil {
+			h.tainted = true
+			return .Error
 		}
-		if _, aerr := append(cs.held, built); aerr != nil {
-			release(h, built)
-			return rules.Value(rules.Null{}), fail_memory(h)
+		built_v := overlay_built(h, cur) or_return
+		if _, aerr := append(cs.held, built_v); aerr != nil {
+			release(h, built_v)
+			return fail_memory(h)
 		}
-		cur = built
+		cur = built_v
 	}
 	if cur.kind == .Object {
 		entries := entries_of(cur)
-		members, ms := conv_make(cs, []rules.Member_Value, len(entries))
-		if ms != .Ok {
-			return rules.Value(rules.Null{}), ms
+		members := conv_make(cs, []rules.Member_Value, len(entries)) or_return
+		dst^ = rules.Value(members)
+		if len(entries) == 0 {
+			return .Ok
 		}
-		for e, i in entries {
-			xv, xst := conv_query_value(cs, e.value, depth + 1, steps)
-			if xst != .Ok {
-				return rules.Value(rules.Null{}), xst
-			}
-			members[i] = {key = text_of(e.key), value = xv}
+		if _, aerr := append(stack, Conv_Frame{entries = entries, members = members, is_obj = true}); aerr != nil {
+			return fail_memory(h)
 		}
-		return rules.Value(members), .Ok
+		return .Ok
 	}
 	if cur.kind != .Array {
-		return rules.Value(rules.Null{}), .Ok
+		dst^ = rules.Value(rules.Null{})
+		return .Ok
 	}
 	items := items_of(cur)
-	vals, vs := conv_make(cs, []rules.Value, len(items))
-	if vs != .Ok {
-		return rules.Value(rules.Null{}), vs
+	vals := conv_make(cs, []rules.Value, len(items)) or_return
+	dst^ = rules.Value(vals)
+	if len(items) == 0 {
+		return .Ok
 	}
-	for x, i in items {
-		xv, xst := conv_query_value(cs, x, depth + 1, steps)
-		if xst != .Ok {
-			return rules.Value(rules.Null{}), xst
+	if _, aerr := append(stack, Conv_Frame{items = items, vals = vals, is_obj = false}); aerr != nil {
+		return fail_memory(h)
+	}
+	return .Ok
+}
+
+@(private = "file", require_results)
+conv_query_value :: proc(cs: ^Conv_State, v: Value, steps: ^Step_Budget = nil) -> (rv: rules.Value, status: Status) {
+	limit := depth_limit(cs.h)
+	stack := make([dynamic]Conv_Frame, 0, 0, heap_allocator(cs.h))
+	defer delete(stack)
+	root_rv: rules.Value
+	conv_push_or_leaf(cs, &stack, limit, v, &root_rv, steps) or_return
+	for len(stack) > 0 {
+		top := &stack[len(stack) - 1]
+		if top.is_obj {
+			if top.idx >= len(top.entries) {
+				pop(&stack)
+				continue
+			}
+			i := top.idx
+			e := top.entries[i]
+			members := top.members
+			top.idx = i + 1
+			members[i].key = text_of(e.key)
+			conv_push_or_leaf(cs, &stack, limit, e.value, &members[i].value, steps) or_return
+		} else {
+			if top.idx >= len(top.items) {
+				pop(&stack)
+				continue
+			}
+			i := top.idx
+			x := top.items[i]
+			vals := top.vals
+			top.idx = i + 1
+			conv_push_or_leaf(cs, &stack, limit, x, &vals[i], steps) or_return
 		}
-		vals[i] = xv
 	}
-	return rules.Value(vals), .Ok
+	return root_rv, .Ok
 }
 
 // Validates query value `v` against a compiled schema plan. Document `.Node` views pass through
@@ -905,7 +906,7 @@ check_query_value :: proc (
 		delete(frees)
 	}
 	cs := Conv_State{h = h, frees = &frees, held = &held}
-	rv, vst := conv_query_value(&cs, v, 0, steps)
+	rv, vst := conv_query_value(&cs, v, steps)
 	if vst != .Ok {
 		return {}, vst
 	}

@@ -5,7 +5,6 @@ import "stury:lib/base/spell"
 import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
-import "stury:lib/ops/typed"
 
 // Parallel work-partition planning (`plan_parts`) and single-pass speculative validation (`pass_run`)
 // over MessagePack wire bytes for multi-threaded `validate`, `build`, and root-array `unmarshal`.
@@ -15,12 +14,6 @@ SEAM_LEVELS :: WALK_LEVELS - 1
 
 @(private)
 VAL_LEVELS :: 128
-
-@(private)
-Part_Plan :: binary.Plan
-
-@(private)
-Pass_End :: binary.Pass_End
 
 @(private)
 Pass :: struct($RELATIVE: bool, $VALIDATE: bool = false) {
@@ -67,10 +60,10 @@ pass_run :: proc(
 	$VALIDATE: bool,
 	st: ^Pass(RELATIVE, VALIDATE),
 	stop: u64,
-	plan: ^Part_Plan = nil,
+	plan: ^binary.Plan = nil,
 	lax_utf8 := false,
 	stop_below_d: u64 = 0,
-) -> Pass_End #no_bounds_check {
+) -> binary.Pass_End #no_bounds_check {
 	STRICT :: VALIDATE && S == .Compact
 	MAX_D :: u64(VAL_LEVELS) when VALIDATE else u64(SEAM_LEVELS)
 	n := u64(len(src))
@@ -118,7 +111,7 @@ pass_run :: proc(
 			wlen := wlen_of(cls)
 			when STRICT {
 				arg, ok := read_arg(src, i, wlen)
-				if !ok || !(compact_uint_ok(b, arg) if b < 0xd0 else compact_int_ok(b, typed.sign_extend(arg, int(wlen)))) {
+				if !ok || !(compact_uint_ok(b, arg) if b < 0xd0 else compact_int_ok(b, arg)) {
 					return .Ended
 				}
 			} else {
@@ -300,7 +293,7 @@ pass_run :: proc(
 }
 
 @(private)
-plan_run :: #force_inline proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, plan: ^Part_Plan) -> Pass_End {
+plan_run :: #force_inline proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, plan: ^binary.Plan) -> binary.Pass_End {
 	return pass_run(src, .Msgpack, RELATIVE, false, st, stop, plan)
 }
 
@@ -310,10 +303,10 @@ plan_carry :: proc(st: ^Pass(false), sm: ^Pass(true)) -> bool {
 }
 
 @(private)
-plan_parts :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
+plan_parts :: proc(src: []u8, want: int, plan: ^binary.Plan, runner: ^tape.Runner) -> bool {
 	start_rel :: proc "contextless" (st: ^Pass(true), i: u64) { pass_start(st, i) }
 	start_abs :: proc "contextless" (st: ^Pass(false), i: u64) { pass_start(st, i) }
-	run_rel :: proc(src: []u8, st: ^Pass(true), stop: u64) -> Pass_End { return plan_run(src, true, st, stop, nil) }
-	run_abs :: proc(src: []u8, st: ^Pass(false), stop: u64, plan: ^Part_Plan) -> Pass_End { return plan_run(src, false, st, stop, plan) }
+	run_rel :: proc(src: []u8, st: ^Pass(true), stop: u64) -> binary.Pass_End { return plan_run(src, true, st, stop, nil) }
+	run_abs :: proc(src: []u8, st: ^Pass(false), stop: u64, plan: ^binary.Plan) -> binary.Pass_End { return plan_run(src, false, st, stop, plan) }
 	return binary.plan_chunks(src, want, plan, runner, Pass(true), Pass(false), SEAM_LEVELS, 0, is_mp_container, start_rel, start_abs, run_rel, run_abs, plan_carry)
 }

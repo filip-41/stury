@@ -3,7 +3,6 @@ package jq
 // jq's lexer, src/lexer.l: longest match wins, then earlier rule. Also number/string/UTF-8 decoding.
 
 import "core:fmt"
-import "core:math"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
@@ -56,15 +55,19 @@ skip_comment :: proc(p: ^Parser) {
 	p.pos += 1
 	for p.pos < len(s) {
 		start := p.pos
-		rest := s[start:]
+		b := s[start]
 		switch {
-		case rest[0] == '\n', strings.has_prefix(rest, "\r\n"):
-			p.pos += 1 if rest[0] == '\n' else 2
+		case b == '\n':
+			p.pos += 1
 			p.last = {start, p.pos}
 			return
-		case strings.has_prefix(rest, "\\\\"), strings.has_prefix(rest, "\\\n"):
+		case b == '\r' && start + 1 < len(s) && s[start + 1] == '\n':
 			p.pos += 2
-		case strings.has_prefix(rest, "\\\r\n"):
+			p.last = {start, p.pos}
+			return
+		case b == '\\' && start + 1 < len(s) && (s[start + 1] == '\\' || s[start + 1] == '\n'):
+			p.pos += 2
+		case b == '\\' && start + 2 < len(s) && s[start + 1] == '\r' && s[start + 2] == '\n':
 			p.pos += 3
 		case:
 			p.pos += 1
@@ -220,12 +223,14 @@ lex_attribute :: proc(p: ^Parser) -> (Sym, Sem) {
 	return .Field, {text = s[at - 1:end]}
 }
 
+@(private = "file", rodata)
+CLOSING := [Mode]struct { c: u8, sym: Sym }{
+	.Paren = {')', .RParen}, .Bracket = {']', .RBracket}, .Brace = {'}', .RBrace},
+	.Interp = {')', .QQ_Interp_End}, .Fact = {')', .RBracket}, .String = {},
+}
+
 @(private = "file")
 close_bracket :: proc(p: ^Parser, c: u8) -> Sym {
-	CLOSING := [Mode]struct { c: u8, sym: Sym }{
-		.Paren = {')', .RParen}, .Bracket = {']', .RBracket}, .Brace = {'}', .RBrace},
-		.Interp = {')', .QQ_Interp_End}, .Fact = {')', .RBracket}, .String = {},
-	}
 	if len(p.modes) == 0 || CLOSING[p.modes[len(p.modes) - 1]].c != c {
 		return .Invalid
 	}
@@ -349,28 +354,12 @@ read_number :: proc(h: ^query.Heap, text: string) -> (query.Value, bool) {
 	if strings.index_byte(text, 0) >= 0 {
 		return query.NULL, false
 	}
-	t, neg := text, false
-	if len(t) > 0 && (t[0] == '+' || t[0] == '-') {
-		neg, t = t[0] == '-', t[1:]
-	}
-	if len(t) > 0 && t[0] | 0x20 >= 'a' && t[0] | 0x20 <= 'z' {
-		if strings.equal_fold(t, "inf") || strings.equal_fold(t, "infinity") {
-			return query.double_value(math.inf_f64(-1 if neg else 1)), true
-		}
-		if (len(t) >= 3 && strings.equal_fold(t[:3], "nan")) || (len(t) >= 4 && strings.equal_fold(t[:4], "snan")) {
-			rest := t[3 if t[0] | 0x20 == 'n' else 4:]
-			if strings.trim_left(rest, "0") != "" {
-				return query.NULL, false
-			}
-			return query.double_value(math.nan_f64()), true
-		}
-	}
 	v, ok, _ := query.parse_number(h, text, true)
 	return v, ok
 }
 
 @(private = "file")
-decode_string :: proc(out: ^strings.Builder, in_: string, lone_low_surrogate_at: ^int = nil) -> string {
+decode_string :: proc(out: ^strings.Builder, in_: string) -> string {
 	s := transmute([]byte)in_
 	for i := 0; i < len(s); {
 		run_start := i
@@ -404,9 +393,6 @@ decode_string :: proc(out: ^strings.Builder, in_: string, lone_low_surrogate_at:
 		}
 		next := i + 6
 		if spell.low_surrogate(cp) {
-			if lone_low_surrogate_at != nil {
-				lone_low_surrogate_at^ = i
-			}
 			return "Invalid escape"
 		}
 		if spell.high_surrogate(cp) {
@@ -425,15 +411,11 @@ decode_string :: proc(out: ^strings.Builder, in_: string, lone_low_surrogate_at:
 	return ""
 }
 
+// Replaces each maximal invalid UTF-8 subsequence with U+FFFD, matching jq 1.8.2 (unlike `strings.to_valid_utf8`,
+// which collapses consecutive invalid lead/continuation bytes into a single replacement).
 @(private)
 valid_utf8 :: proc(s: string, allocator := context.allocator) -> string {
 	b := strings.builder_make(allocator)
-	write_valid_utf8(&b, s)
-	return strings.to_string(b)
-}
-
-@(private = "file")
-write_valid_utf8 :: proc(b: ^strings.Builder, s: string) {
 	run := 0
 	for i := 0; i < len(s); {
 		if s[i] < 0x80 {
@@ -442,13 +424,14 @@ write_valid_utf8 :: proc(b: ^strings.Builder, s: string) {
 		}
 		n, ok := utf8_next(s[i:])
 		if !ok {
-			strings.write_string(b, s[run:i])
-			strings.write_rune(b, utf8.RUNE_ERROR)
+			strings.write_string(&b, s[run:i])
+			strings.write_rune(&b, utf8.RUNE_ERROR)
 			run = i + n
 		}
 		i += n
 	}
-	strings.write_string(b, s[run:])
+	strings.write_string(&b, s[run:])
+	return strings.to_string(b)
 }
 
 @(private = "file")

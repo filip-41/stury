@@ -61,7 +61,7 @@ keys_of :: proc(h: ^Heap, v: Value, sorted := true) -> (res: Value, status: Stat
 					kt, vt := nodes[at], nodes[at + 1]
 					key_at := at
 					at = (at + 1) + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
-					if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
+					if is_plain_key_token(kt) {
 						raw_dst[k] = {p = d, n = u32(key_at), kind = .Node, held = true}
 						direct_refs += 1
 						flags |= BLOCK_HAS_HELD
@@ -147,7 +147,7 @@ contains :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
 }
 
 // Fast path for `contains` on two large arrays (`len >= GROUP_MIN`): indexes all scalars of `a` in one
-// hash set via `hash_scalar`, falling back to substring or recursive containment only on misses or containers.
+// hash set via `hash_scalar_with`, falling back to substring or recursive containment only on misses or containers.
 @(private = "file", require_results)
 contains_large_arrays :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bounds_check {
 	av := built(h, a) or_return
@@ -155,23 +155,16 @@ contains_large_arrays :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Stat
 	bv := built(h, b) or_return
 	defer release(h, bv)
 	xs, ys := items_of(av), items_of(bv)
+	if len(xs) > max(int) / 4 {
+		return contained(h, a, b)
+	}
+	idx := equal_index_init(h, xs, 128) or_return
+	defer equal_index_destroy(h, &idx)
 	alloc := heap_allocator(h)
-	size := 128
-	for size < 2 * len(xs) {
-		size <<= 1
-	}
-	slots := make([]u32, size, alloc)
-	hashes := make([]u64, len(xs), alloc)
-	defer delete(slots, alloc)
-	defer delete(hashes, alloc)
-	if slots == nil || hashes == nil {
-		return false, fail_memory(h)
-	}
 	strs := make([dynamic]string, 0, 0, alloc)
 	defer delete(strs)
 	others := make([dynamic]Value, 0, 0, alloc)
 	defer delete(others)
-	mask := size - 1
 	for x, i in xs {
 		t := type_of(x)
 		if t in CONTAINERS {
@@ -183,21 +176,10 @@ contains_large_arrays :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Stat
 		if t == .Number && is_nan_value(x) {
 			continue
 		}
-		hx := hash_scalar(x, h.seed)
-		hashes[i] = hx
-		for at := int(hx) & mask; ; at = (at + 1) & mask {
-			j := int(slots[at]) - 1
-			if j < 0 {
-				slots[at] = u32(i + 1)
-				if t == .String {
-					if _, err := append(&strs, text_of(x)); err != nil {
-						return false, fail_memory(h)
-					}
-				}
-				break
-			}
-			if hashes[j] == hx && (equal(h, xs[j], x) or_return) {
-				break
+		hx := hash_scalar_with(nil, x, h.seed, Key_Mode{})
+		if (equal_index_insert(h, &idx, i, x, hx) or_return) && t == .String {
+			if _, err := append(&strs, text_of(x)); err != nil {
+				return false, fail_memory(h)
 			}
 		}
 	}
@@ -219,18 +201,8 @@ contains_large_arrays :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Stat
 		if yt == .Number && is_nan_value(y) {
 			return false, .Ok
 		}
-		hy := hash_scalar(y, h.seed)
-		found := false
-		for at := int(hy) & mask; ; at = (at + 1) & mask {
-			j := int(slots[at]) - 1
-			if j < 0 {
-				break
-			}
-			if hashes[j] == hy && (equal(h, xs[j], y) or_return) {
-				found = true
-				break
-			}
-		}
+		hy := hash_scalar_with(nil, y, h.seed, Key_Mode{})
+		found := equal_index_contains(h, &idx, y, hy) or_return
 		if found {
 			continue
 		}
@@ -250,11 +222,11 @@ contains_large_arrays :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Stat
 	return true, .Ok
 }
 
+// `.Absent` and `.Null` share a containment type group; `.True` and `.False` stay distinct.
 @(private = "file")
 same_type :: proc(a, b: Type) -> bool {
 	null :: bit_set[Type]{.Null, .Absent}
-	boolean :: bit_set[Type]{.False, .True}
-	return a == b || (a in null && b in null) || (a in boolean && b in boolean)
+	return a == b || (a in null && b in null)
 }
 
 @(private = "file")
@@ -443,19 +415,19 @@ flatten :: proc(h: ^Heap, v: Value, depth: int) -> (res: Value, status: Status) 
 Set_Op :: enum u8 { Union, Intersect, Except, Distinct }
 
 @(require_results)
-set_of :: proc(h: ^Heap, a, b: Value, op: Set_Op, coll := JSON_ORDER) -> (res: Value, status: Status) {
+set_of :: proc(h: ^Heap, a, b: Value, op: Set_Op) -> (res: Value, status: Status) {
 	if type_of(a) != .Array || (op != .Distinct && type_of(b) != .Array) {
 		return NULL, fail(h, .Types, .Set, a, b)
 	}
 	if op == .Distinct {
-		return runs_by(h, a, ABSENT, .First, coll)
+		return runs_by(h, a, ABSENT, .First, JSON_ORDER)
 	}
 	if op == .Union {
 		both := array_concat(h, a, b) or_return
 		defer release(h, both)
-		return runs_by(h, both, ABSENT, .First, coll)
+		return runs_by(h, both, ABSENT, .First, JSON_ORDER)
 	}
-	ua := runs_by(h, a, ABSENT, .First, coll) or_return
+	ua := runs_by(h, a, ABSENT, .First, JSON_ORDER) or_return
 	defer release(h, ua)
 	if op == .Except {
 		return array_without(h, ua, b)
@@ -668,6 +640,9 @@ Entries_Fault :: enum u8 {
 // A malformed record stops the build with `fault` set and `culprit` owned by the caller.
 @(require_results)
 object_from_entries :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Value, fault: Entries_Fault, culprit: Value, status: Status) {
+	if type_of(v) != .Array {
+		return NULL, .None, ABSENT, fail(h, .Types, .Iterate, v)
+	}
 	out := make_object(h, length_of(h, v)) or_return
 	defer if status != .Ok || fault != .None {
 		release(h, out)

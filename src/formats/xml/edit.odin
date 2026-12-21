@@ -14,8 +14,6 @@ import ops_write "stury:lib/ops/write"
 Overlay :: edit.Overlay
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
-Commit_Result :: edit.Commit_Result
-
 edit_init :: edit.init
 edit_destroy :: edit.destroy
 
@@ -25,7 +23,7 @@ commit :: proc(
 	opts := Edit_Options{},
 	allocator := context.allocator,
 ) -> (
-	res: Commit_Result,
+	res: edit.Commit_Result,
 	err: Edit_Error,
 ) {
 	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
@@ -41,11 +39,11 @@ commit :: proc(
 		spell_attr_val = xml_spell_attr_val,
 		data           = nil,
 	}
-	sync_state: edit.Base_Ref_Attr_Sync
-	edit.sync_base_ref_attrs(&sync_state, ov, false, allocator) or_return
+	sync_state: markup.Base_Ref_Attr_Sync
+	markup.sync_base_ref_attrs(&sync_state, ov, false, allocator) or_return
 	cerr: Edit_Error
 	res, cerr = markup.commit(ov, &mspec, opts, allocator)
-	edit.restore_base_ref_attrs(ov, &sync_state)
+	markup.restore_base_ref_attrs(ov, &sync_state)
 	if cerr != nil {
 		if opts.reflow {
 			if ref, is_ref := cerr.(edit.Refusal); is_ref && ref.kind == .Layout_Reflow_Needed {
@@ -68,7 +66,7 @@ commit :: proc(
 // Full-document XML reflow fallback when `opts.reflow == true` and surgical splicing cannot preserve
 // structural equivalence (e.g. complex mixed-content or repeated-element reorders).
 @(private = "file")
-xml_commit_reflow :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runtime.Allocator) -> (res: Commit_Result, err: Edit_Error) {
+xml_commit_reflow :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runtime.Allocator) -> (res: edit.Commit_Result, err: Edit_Error) {
 	if ov == nil || ov.base == nil {
 		return {}, edit.refuse(.No_Document, "overlay has no document")
 	}
@@ -82,11 +80,7 @@ xml_commit_reflow :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocato
 	}, allocator) or_return
 	defer tape.destroy_document(&tmp_doc)
 
-	validate_materialized_names(&tmp_doc) or_return
-	encoded, dropped, werr := write_materialized(&tmp_doc, allocator)
-	if werr != nil {
-		return {}, edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in XML", "XML write failed")
-	}
+	encoded, dropped := validate_and_write_materialized(&tmp_doc, allocator) or_return
 	if _, rerr := xml_reread_verify(ov, spec, encoded, opts, allocator); rerr != nil {
 		delete(encoded, allocator)
 		return {}, rerr
@@ -111,7 +105,7 @@ xml_commit_reflow :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocato
 		full_rewalk = true,
 	}
 	rewritten[0] = {lo = 0, hi = u64(len(encoded))}
-	return Commit_Result{
+	return edit.Commit_Result{
 		bytes     = encoded,
 		dropped   = dropped,
 		rewritten = rewritten,
@@ -127,12 +121,14 @@ commit_document :: proc(
 	allocator := context.allocator,
 ) -> (
 	doc: tape.Document,
-	res: Commit_Result,
+	res: edit.Commit_Result,
 	err: Edit_Error,
 ) {
 	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	res = commit(ov, resolved, opts, allocator) or_return
-	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, custom_walker = xml_walk_fragment_cb) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, custom_walker = proc(_: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, a: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
+		return walk_fragment(src, range, ctx, a)
+	}) or_return
 	return doc, res, nil
 }
 
@@ -152,13 +148,9 @@ walk_fragment :: proc(
 	b := edit.fragment_budget(ctx, range.lo, 2) or_return
 	// If the edited bytes declare a namespace (`xmlns`), fall back so `Markup_Ext.scopes` updates.
 	sub := src[range.lo:range.hi]
-	if len(sub) >= 5 {
-		for i := 0; i + 5 <= len(sub); i += 1 {
-			if sub[i] == 'x' && string(sub[i : i + 5]) == "xmlns" {
-				full := build(src, .Xml, {budget = ctx.budget}, allocator) or_return
-				return edit.Fragment_Tape{full_doc = full, allocator = allocator}, nil
-			}
-		}
+	if kernel.index_bytes(sub, transmute([]u8)string("xmlns")) >= 0 {
+		full := build(src, .Xml, {budget = ctx.budget}, allocator) or_return
+		return edit.Fragment_Tape{full_doc = full, allocator = allocator}, nil
 	}
 	// Wrap `sub` in `<_>...</_>` (3-byte prefix `<_>`, 4-byte suffix `</_>`).
 	buf, aerr := make([]u8, 3 + len(sub) + 4, allocator)
@@ -183,11 +175,6 @@ walk_fragment :: proc(
 		ft.nodes[0].lo = el.lo
 	}
 	return ft, nil
-}
-
-@(private = "file")
-xml_walk_fragment_cb :: proc(_: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
-	return walk_fragment(src, range, ctx, allocator)
 }
 
 // Allows full XML 1.0 Names including QNames with `:` (`xmlns:ns`, `xml:lang`, `ns:tag`) via `xml.name_end`.
@@ -218,17 +205,7 @@ xml_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -
 	if n.kind == .Object {
 		e.lo = n.lo
 		e.hi, _ = close_end(doc, v)
-		quote: u8
-		for e.open = e.lo + 1; e.open < u64(len(src)) && (quote != 0 || src[e.open] != '>'); e.open += 1 {
-			if quote == 0 && (src[e.open] == '"' || src[e.open] == '\'') {
-				quote = src[e.open]
-			} else if src[e.open] == quote {
-				quote = 0
-			}
-		}
-		if e.open < u64(len(src)) {
-			e.open += 1
-		}
+		e.open = markup.tag_end(src, e.lo)
 		e.close = e.hi
 		for e.close > e.open {
 			e.close -= 1
@@ -250,10 +227,7 @@ xml_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -
 		e.hi = n.lo + 2 if e.empty else end_tag_end(src, e.close)
 	}
 	e.end_tag = !e.empty
-	e.name = e.lo + 1
-	for e.name < u64(len(src)) && !kernel.is_markup_ws(src[e.name]) && src[e.name] != '>' && src[e.name] != '/' {
-		e.name += 1
-	}
+	e.name = e.lo + 1 + u64(len(markup.tag_name_at(src, e.lo + 1)))
 	return e
 }
 
@@ -280,6 +254,17 @@ xml_comment_valid_cb :: proc(body: string, padded: bool) -> bool {
 	b := transmute([]u8)body
 	if padded && len(b) > 0 && b[len(b) - 1] == '-' { b = b[:len(b) - 1] }
 	return comment_holds(b)
+}
+
+@(private = "file")
+validate_and_write_materialized :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (encoded: []u8, dropped: tape.Facts, err: Edit_Error) {
+	validate_materialized_names(doc) or_return
+	werr: Write_Error
+	encoded, dropped, werr = write_materialized(doc, alloc)
+	if werr != nil {
+		return nil, {}, edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in XML", "XML write failed")
+	}
+	return encoded, dropped, nil
 }
 
 @(private = "file")
@@ -330,12 +315,7 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node:
 	}, alloc) or_return
 	defer tape.destroy_document(&tmp_doc)
 
-	validate_materialized_names(&tmp_doc) or_return
-
-	encoded, _, werr := write_materialized(&tmp_doc, alloc)
-	if werr != nil {
-		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in XML", "XML write failed")
-	}
+	encoded, _ := validate_and_write_materialized(&tmp_doc, alloc) or_return
 	defer delete(encoded, alloc)
 
 	// `xml.write` emits `<_ .../>` (empty) or `<_ ...>CONTENT</_>`. Strip the synthetic outer `<_>` / `</_>` wrapper.

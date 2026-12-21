@@ -159,16 +159,19 @@ follow_tracked_open :: proc(
 	if o.raw_input {
 		ft.sp = engine.spec_of_id(.Json)
 	} else {
-		sp, fr := detect_file_spec(o, ft.path, alloc)
+		fpc := file_policy_ctx_init(o, ft.path, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		fo := &fpc.opts
+		sp, fr := detect_file_spec(fo, ft.path, alloc)
 		fe, _ := engine.entry_of_spec(sp)
 		eff_fr := follow_effective_framing(fe, fr)
 		tf, _ := engine.to_tape_framing(eff_fr)
-		ro := read_opts_of(o, sp, nil)
-		if o.budget.memory > 0 {
+		ro := read_opts_of(fo, sp, nil)
+		if fo.budget.memory > 0 {
 			ro.scratch = sh.budget_alloc
 		}
 		path_ok := tape.path_dups(fe.format, ro)
-		need_rebuild := !path_ok || o.dups == .First || (needs_provenance(o) && !fe.binary && !(fe.tabular && sh.needs_overlay))
+		need_rebuild := !path_ok || fo.dups == .First || (needs_provenance(fo) && !fe.binary && !(fe.tabular && sh.needs_overlay))
 		ft.sp = sp
 		ft.fe = fe
 		ft.eff_fr = eff_fr
@@ -379,8 +382,8 @@ follow_tracked_process_records :: proc(ft: ^Follow_Tracked, rc: ^Follow_Run_Ctx,
 		return false, false, EXIT_OK
 	}
 
-	out_recs: [64]tape.Record
-	docs: [64]tape.Document
+	out_recs: [64]tape.Record = ---
+	docs: [64]tape.Document = ---
 	cur_off := 0
 	cur_pos := ft.win_origin
 	pos_at :: proc "contextless" (buf: []u8, base: tape.Origin, cur_off: ^int, cur_pos: ^tape.Origin, target: int) -> tape.Origin {

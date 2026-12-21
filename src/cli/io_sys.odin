@@ -429,9 +429,10 @@ is_pure_ascii_digits :: proc "contextless" (s: string) -> bool {
 // Never triggers when a literal file named `raw` already exists on disk, or when the base path
 // is not a spreadsheet extension (unless `allow_any_ext` is set by an explicit `--from`/`--with`).
 @(private)
-split_sheet_fragment :: proc(raw: string, allow_any_ext := false) -> (file_path, frag: string, ok: bool) {
+split_sheet_fragment :: proc(raw: string, allow_any_ext := false, probe_fs := true) -> (file_path, frag: string, ok: bool) {
 	if raw == "" || raw == "-" { return raw, "", false }
-	if os.exists(raw) {
+	if strings.index_byte(raw, '#') < 0 { return raw, "", false }
+	if probe_fs && os.exists(raw) {
 		return raw, "", false
 	}
 	// Scan `#` right-to-left so sheet names containing `#` (e.g. `book.xlsx#Item #1`)
@@ -442,7 +443,7 @@ split_sheet_fragment :: proc(raw: string, allow_any_ext := false) -> (file_path,
 		if fe, _, fok := engine.format_of_path(base); fok && fe.family == .Sheet {
 			return base, raw[i + 1:], true
 		}
-		if allow_any_ext && os.exists(base) && !os.is_dir(base) {
+		if allow_any_ext && probe_fs && os.exists(base) && !os.is_dir(base) {
 			return base, raw[i + 1:], true
 		}
 	}
@@ -477,14 +478,14 @@ sheet_opts_from_fragment :: proc(frag: string) -> tape.Sheet_Options {
 // When `has_frag` is true, `eff_o` carries the fragment's sheet selector and marks the matching
 // `cli_set` bit so `stury.toml` rules cannot override an explicit CLI fragment.
 @(private)
-split_sheet_fragment_for_spec :: proc(raw: string, has_spec: bool, spec: engine.Spec) -> (file_path, frag: string, ok: bool) {
+split_sheet_fragment_for_spec :: proc(raw: string, has_spec: bool, spec: engine.Spec, probe_fs := true) -> (file_path, frag: string, ok: bool) {
 	allow_any := false
 	if has_spec {
 		if fe, fok := engine.entry_of_spec(spec); fok && fe.family == .Sheet {
 			allow_any = true
 		}
 	}
-	return split_sheet_fragment(raw, allow_any)
+	return split_sheet_fragment(raw, allow_any, probe_fs)
 }
 
 @(private)
@@ -701,6 +702,47 @@ locate_error_snippet :: proc(
 	return
 }
 
+@(private)
+ensure_line_index :: proc(lidx, local: ^tape.Line_Index, alloc: runtime.Allocator) -> ^tape.Line_Index {
+	if lidx != nil { return lidx }
+	local^ = tape.Line_Index{allocator = alloc}
+	return local
+}
+
+@(private)
+One_Doc_Stage :: struct {
+	buf:    bytes.Buffer,
+	osink:  Out_Stream,
+	active: bool,
+}
+
+@(private, optimization_mode = "favor_size")
+one_doc_stage_init :: proc(st: ^One_Doc_Stage, alloc: runtime.Allocator, budget_mem: u64, budget_exceeded: ^i32, color: bool, query_cap := false, preloaded_input: u64 = 0) -> ^Out_Stream {
+	bytes.buffer_init_allocator(&st.buf, 0, int(min(u64(256), budget_mem)) if budget_mem > 0 else 256, alloc)
+	out_stream_init(&st.osink, bytes.buffer_to_stream(&st.buf), false, color)
+	if query_cap { out_stream_query_cap_init(&st.osink, budget_mem, preloaded_input) }
+	st.osink.budget_exceeded, st.active = budget_exceeded, true
+	return &st.osink
+}
+
+@(private, optimization_mode = "favor_size")
+one_doc_stage_flush_to :: proc(st: ^One_Doc_Stage, real: ^Out_Stream, mirror_cap: bool, stderr_w: io.Writer, use_stdout_err := false) -> (code: int, ok: bool) {
+	if !out_stream_flush(&st.osink) { return report_out_stream_error(&st.osink, stderr_w), false }
+	if mirror_cap {
+		real.input_bytes, real.input_preloaded = st.osink.input_bytes, st.osink.input_preloaded
+		real.output_limit, real.output_from_mem = st.osink.output_limit, st.osink.output_from_mem
+	}
+	if bytes.buffer_length(&st.buf) > 0 && !out_stream_bytes(real, bytes.buffer_to_bytes(&st.buf)) {
+		return report_stdout_error(stderr_w, real.io_err) if use_stdout_err else report_out_stream_error(real, stderr_w), false
+	}
+	return EXIT_OK, true
+}
+
+@(private, optimization_mode = "favor_size")
+one_doc_stage_destroy :: proc(st: ^One_Doc_Stage, fast_exit: bool) {
+	if st.active && !fast_exit { bytes.buffer_destroy(&st.buf) }
+}
+
 @(private, optimization_mode = "favor_size")
 report_stdin_read_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer, err: os.Error) {
 	if osink != nil { _ = out_stream_flush(osink) }
@@ -710,12 +752,12 @@ report_stdin_read_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer, err: os
 }
 
 @(private)
-print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0, col_offset: i64 = 0, no_snippet := false, lidx: ^tape.Line_Index = nil) {
+print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, line_offset: i64 = 0, col_offset: i64 = 0, no_snippet := false, lidx: ^tape.Line_Index = nil) {
 	if stderr_w.procedure == nil {
 		return
 	}
 	snip_buf: [1024]u8
-	line, col, snip := locate_error_snippet(src, lidx, off, line_offset, col_offset, !binary && !no_snippet, snip_buf[:])
+	line, col, snip := locate_error_snippet(src, lidx, off, line_offset, col_offset, !no_snippet, snip_buf[:])
 	if snip != "" {
 		fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, line, col, msg, snip)
 		return

@@ -4,21 +4,6 @@ package rules
 import "base:runtime"
 import "stury:lib/core/tape"
 
-@(private = "file")
-ensure_desc_allocators :: proc(d: ^Description) {
-	if d.allocator.procedure == nil { d.allocator = context.allocator }
-	a := d.allocator
-	if d.nodes.allocator.procedure == nil { d.nodes.allocator = a }
-	if d.arrays.allocator.procedure == nil { d.arrays.allocator = a }
-	if d.objects.allocator.procedure == nil { d.objects.allocator = a }
-	if d.texts.allocator.procedure == nil { d.texts.allocator = a }
-	if d.anchors.allocator.procedure == nil { d.anchors.allocator = a }
-	if d.names.allocator.procedure == nil { d.names.allocator = a }
-	if d.roots.allocator.procedure == nil { d.roots.allocator = a }
-	if d.bases.allocator.procedure == nil { d.bases.allocator = a }
-	if d.owned_values.allocator.procedure == nil { d.owned_values.allocator = a }
-}
-
 @(private = "file", require_results)
 at_index :: proc "contextless" (i, by: Node_Index) -> Node_Index {
 	return i if i == NONE else i + by
@@ -38,8 +23,8 @@ rebase_indices :: proc(xs: []Node_Index, by: Node_Index, a: runtime.Allocator) -
 }
 
 @(require_results)
-keep_text :: proc(d: ^Description, s: string, own := true) -> (out: string, err: runtime.Allocator_Error) {
-	if !own || len(s) == 0 { return s, nil }
+keep_text :: proc(d: ^Description, s: string) -> (out: string, err: runtime.Allocator_Error) {
+	if len(s) == 0 { return "", nil }
 	cp, cerr := clone_str_checked(s, d.allocator)
 	if cerr != nil { return "", cerr }
 	if push_one(&d.texts, cp) != nil {
@@ -50,14 +35,20 @@ keep_text :: proc(d: ^Description, s: string, own := true) -> (out: string, err:
 }
 
 @(private = "file", require_results)
+keep_text_if :: #force_inline proc(d: ^Description, s: string, own: bool) -> (string, runtime.Allocator_Error) {
+	if !own { return s, nil }
+	return keep_text(d, s)
+}
+
+@(private = "file", require_results)
 clone_rules_into :: proc(d: ^Description, r: Rules, own: bool) -> (out: Rules, err: runtime.Allocator_Error) {
 	out = r
 	if !own { return out, nil }
-	out.minimum = keep_text(d, r.minimum, true) or_return
-	out.maximum = keep_text(d, r.maximum, true) or_return
-	out.multiple_of = keep_text(d, r.multiple_of, true) or_return
-	out.pattern = keep_text(d, r.pattern, true) or_return
-	out.format = keep_text(d, r.format, true) or_return
+	out.minimum = keep_text(d, r.minimum) or_return
+	out.maximum = keep_text(d, r.maximum) or_return
+	out.multiple_of = keep_text(d, r.multiple_of) or_return
+	out.pattern = keep_text(d, r.pattern) or_return
+	out.format = keep_text(d, r.format) or_return
 	return out, nil
 }
 
@@ -109,10 +100,10 @@ graft_nodes :: proc(into, from: ^Description, nb: Node_Index, ab, ob: i32, own: 
 		x.enum_of = keep_values(into, n.enum_of, own, scratch) or_return
 		x.examples = keep_values(into, n.examples, own, scratch) or_return
 		x.rules = clone_rules_into(into, n.rules, own) or_return
-		x.description = keep_text(into, n.description, own) or_return
-		x.title = keep_text(into, n.title, own) or_return
-		x.content_encoding = keep_text(into, n.content_encoding, own) or_return
-		x.content_media_type = keep_text(into, n.content_media_type, own) or_return
+		x.description = keep_text_if(into, n.description, own) or_return
+		x.title = keep_text_if(into, n.title, own) or_return
+		x.content_encoding = keep_text_if(into, n.content_encoding, own) or_return
+		x.content_media_type = keep_text_if(into, n.content_media_type, own) or_return
 		if n.const_of != nil {
 			x.const_of = keep_value(into, n.const_of, own, scratch) or_return
 		}
@@ -149,7 +140,7 @@ graft_arrays :: proc(into, from: ^Description, nb: Node_Index, own: bool) -> run
 					ms := make_slice_checked(string, len(k.members), a) or_return
 					x.keys[i].members = ms
 					for nm, j in k.members {
-						ms[j] = keep_text(into, nm, own) or_return
+						ms[j] = keep_text_if(into, nm, own) or_return
 					}
 				}
 			}
@@ -180,7 +171,7 @@ graft_objects :: proc(into, from: ^Description, nb: Node_Index, own: bool) -> ru
 			x.members = make_slice_checked(Member, len(o.members), a) or_return
 			for m, i in o.members {
 				x.members[i] = {
-					name          = keep_text(into, m.name, own) or_return,
+					name          = keep_text_if(into, m.name, own) or_return,
 					node          = at_index(m.node, nb),
 					required      = m.required,
 					only_required = m.only_required,
@@ -191,7 +182,7 @@ graft_objects :: proc(into, from: ^Description, nb: Node_Index, own: bool) -> ru
 			x.patterns = make_slice_checked(Pattern, len(o.patterns), a) or_return
 			for p, i in o.patterns {
 				x.patterns[i] = {
-					expression = keep_text(into, p.expression, own) or_return,
+					expression = keep_text_if(into, p.expression, own) or_return,
 					node       = at_index(p.node, nb),
 				}
 			}
@@ -200,12 +191,12 @@ graft_objects :: proc(into, from: ^Description, nb: Node_Index, own: bool) -> ru
 			x.dependents = make_slice_checked(Dependent, len(o.dependents), a) or_return
 			for dep, i in o.dependents {
 				x.dependents[i].node = mat_index(dep.node, nb)
-				x.dependents[i].name = keep_text(into, dep.name, own) or_return
+				x.dependents[i].name = keep_text_if(into, dep.name, own) or_return
 				if len(dep.required) > 0 {
 					reqs := make_slice_checked(string, len(dep.required), a) or_return
 					x.dependents[i].required = reqs
 					for req, k in dep.required {
-						reqs[k] = keep_text(into, req, own) or_return
+						reqs[k] = keep_text_if(into, req, own) or_return
 					}
 				}
 			}
@@ -223,7 +214,7 @@ clone_steps :: proc(into: ^Description, src_steps: []tape.Step, own: bool, a: ru
 	defer if err != nil { delete(out, a) }
 	for s, i in src_steps {
 		if step, is_name := s.(tape.Name); is_name {
-			nm := keep_text(into, string(step), own) or_return
+			nm := keep_text_if(into, string(step), own) or_return
 			out[i] = tape.Name(nm)
 		} else {
 			out[i] = s
@@ -232,24 +223,90 @@ clone_steps :: proc(into: ^Description, src_steps: []tape.Step, own: bool, a: ru
 	return out, nil
 }
 
-@(private = "file", require_results)
-clone_xml_wildcard :: proc(into: ^Description, src: Xml_Wildcard, own: bool, a: runtime.Allocator) -> (out: Xml_Wildcard, err: runtime.Allocator_Error) {
+// Clones an `Xml_Wildcard` into `a`, delegating string interning/cloning to `keep_str`.
+@(require_results)
+clone_xml_wildcard_with :: proc(
+	a: runtime.Allocator,
+	src: Xml_Wildcard,
+	keep_ctx: rawptr,
+	keep_str: proc(rawptr, string) -> (string, bool),
+) -> (out: Xml_Wildcard, ok: bool) {
 	out = src
 	out.ns_list = nil
-	if len(src.ns_list) == 0 { return out, nil }
-	list := make_slice_checked(string, len(src.ns_list), a) or_return
-	defer if err != nil { delete(list, a) }
+	if len(src.ns_list) == 0 { return out, true }
+	list, merr := make_slice_checked(string, len(src.ns_list), a)
+	if merr != nil { return {}, false }
 	for s, i in src.ns_list {
-		list[i] = keep_text(into, s, own) or_return
+		cp, cok := keep_str(keep_ctx, s)
+		if !cok {
+			delete(list, a)
+			return {}, false
+		}
+		list[i] = cp
 	}
 	out.ns_list = list
-	return out, nil
+	return out, true
+}
+
+// Clones a slice of `Xml_Particle` into `a`, delegating string interning/cloning to `keep_str`.
+@(require_results)
+clone_xml_particles_with :: proc(
+	a: runtime.Allocator,
+	src: []Xml_Particle,
+	keep_ctx: rawptr,
+	keep_str: proc(rawptr, string) -> (string, bool),
+) -> (out: []Xml_Particle, ok: bool) {
+	if len(src) == 0 { return nil, true }
+	ps, merr := make_slice_checked(Xml_Particle, len(src), a)
+	if merr != nil { return nil, false }
+	built := 0
+	defer if !ok {
+		for prev in 0 ..< built { delete(ps[prev].wildcard.ns_list, a) }
+		delete(ps, a)
+	}
+	for pt, j in src {
+		ps[j] = pt
+		ps[j].wildcard.ns_list = nil
+		if !pt.is_any {
+			nm, nok := keep_str(keep_ctx, pt.name)
+			if !nok { return nil, false }
+			ps[j].name = nm
+		} else {
+			wc, wok := clone_xml_wildcard_with(a, pt.wildcard, keep_ctx, keep_str)
+			if !wok { return nil, false }
+			ps[j].wildcard = wc
+		}
+		built += 1
+	}
+	return ps, true
+}
+
+@(private = "file", require_results)
+keep_desc_str :: proc(ctx: rawptr, s: string) -> (string, bool) {
+	c := (^struct{ d: ^Description, own: bool })(ctx)
+	out, err := keep_text_if(c.d, s, c.own)
+	return out, err == nil
+}
+
+@(private = "file", require_results)
+clone_xml_wildcard :: proc(into: ^Description, src: Xml_Wildcard, own: bool, a: runtime.Allocator) -> (out: Xml_Wildcard, err: runtime.Allocator_Error) {
+	ctx := struct{ d: ^Description, own: bool }{into, own}
+	wc, ok := clone_xml_wildcard_with(a, src, &ctx, keep_desc_str)
+	if !ok { return {}, .Out_Of_Memory }
+	return wc, nil
+}
+
+@(private = "file", require_results)
+grow_xml_slice :: proc($T: typeid, existing: []T, extra: int, a: runtime.Allocator) -> (res: []T, err: runtime.Allocator_Error) {
+	res = make_slice_checked(T, len(existing) + extra, a) or_return
+	if len(existing) > 0 { copy(res, existing) }
+	return res, nil
 }
 
 @(private = "file", require_results)
 clone_xml_cms :: proc(into: ^Description, src_cms, existing: []Xml_Content_Model, ob: i32, own: bool, a: runtime.Allocator) -> (out: []Xml_Content_Model, err: runtime.Allocator_Error) {
 	if len(src_cms) == 0 { return existing, nil }
-	res := make_slice_checked(Xml_Content_Model, len(existing) + len(src_cms), a) or_return
+	res := grow_xml_slice(Xml_Content_Model, existing, len(src_cms), a) or_return
 	cloned_n := 0
 	defer if err != nil {
 		for k in 0 ..< cloned_n {
@@ -260,30 +317,13 @@ clone_xml_cms :: proc(into: ^Description, src_cms, existing: []Xml_Content_Model
 		}
 		delete(res, a)
 	}
-	if len(existing) > 0 { copy(res, existing) }
+	ctx := struct{ d: ^Description, own: bool }{into, own}
 	for cm, i in src_cms {
 		dst := cm
 		dst.object = cm.object + ob if cm.object >= 0 else cm.object
-		dst.particles = nil
-		if len(cm.particles) > 0 {
-			ps := make_slice_checked(Xml_Particle, len(cm.particles), a) or_return
-			built_p := 0
-			defer if err != nil {
-				for prev in 0 ..< built_p { delete(ps[prev].wildcard.ns_list, a) }
-				delete(ps, a)
-			}
-			dst.particles = ps
-			for pt, j in cm.particles {
-				ps[j] = pt
-				ps[j].wildcard.ns_list = nil
-				if !pt.is_any {
-					ps[j].name = keep_text(into, pt.name, own) or_return
-				} else {
-					ps[j].wildcard = clone_xml_wildcard(into, pt.wildcard, own, a) or_return
-				}
-				built_p += 1
-			}
-		}
+		ps, ok := clone_xml_particles_with(a, cm.particles, &ctx, keep_desc_str)
+		if !ok { return nil, .Out_Of_Memory }
+		dst.particles = ps
 		res[len(existing) + i] = dst
 		cloned_n += 1
 	}
@@ -294,7 +334,7 @@ clone_xml_cms :: proc(into: ^Description, src_cms, existing: []Xml_Content_Model
 @(private = "file", require_results)
 clone_xml_attr_wcs :: proc(into: ^Description, src_wcs, existing: []Xml_Attr_Wildcard, ob: i32, own: bool, a: runtime.Allocator) -> (out: []Xml_Attr_Wildcard, err: runtime.Allocator_Error) {
 	if len(src_wcs) == 0 { return existing, nil }
-	res := make_slice_checked(Xml_Attr_Wildcard, len(existing) + len(src_wcs), a) or_return
+	res := grow_xml_slice(Xml_Attr_Wildcard, existing, len(src_wcs), a) or_return
 	cloned_n := 0
 	defer if err != nil {
 		for k in 0 ..< cloned_n {
@@ -302,7 +342,6 @@ clone_xml_attr_wcs :: proc(into: ^Description, src_wcs, existing: []Xml_Attr_Wil
 		}
 		delete(res, a)
 	}
-	if len(existing) > 0 { copy(res, existing) }
 	for aw, i in src_wcs {
 		wc := clone_xml_wildcard(into, aw.wildcard, own, a) or_return
 		res[len(existing) + i] = {
@@ -318,12 +357,11 @@ clone_xml_attr_wcs :: proc(into: ^Description, src_wcs, existing: []Xml_Attr_Wil
 @(private = "file", require_results)
 clone_xml_decls :: proc(into: ^Description, src_decls, existing: []Xml_Global_Decl, nb: Node_Index, own: bool, a: runtime.Allocator) -> (out: []Xml_Global_Decl, err: runtime.Allocator_Error) {
 	if len(src_decls) == 0 { return existing, nil }
-	res := make_slice_checked(Xml_Global_Decl, len(existing) + len(src_decls), a) or_return
+	res := grow_xml_slice(Xml_Global_Decl, existing, len(src_decls), a) or_return
 	defer if err != nil { delete(res, a) }
-	if len(existing) > 0 { copy(res, existing) }
 	for gd, i in src_decls {
 		res[len(existing) + i] = {
-			name = keep_text(into, gd.name, own) or_return,
+			name = keep_text_if(into, gd.name, own) or_return,
 			node = at_index(gd.node, nb),
 		}
 	}
@@ -335,12 +373,11 @@ clone_xml_decls :: proc(into: ^Description, src_decls, existing: []Xml_Global_De
 clone_xml_types :: proc(into: ^Description, src_types, existing: []Xml_Type_Decl, nb: Node_Index, own: bool, a: runtime.Allocator) -> (out: []Xml_Type_Decl, err: runtime.Allocator_Error) {
 	if len(src_types) == 0 { return existing, nil }
 	base := i32(len(existing))
-	res := make_slice_checked(Xml_Type_Decl, len(existing) + len(src_types), a) or_return
+	res := grow_xml_slice(Xml_Type_Decl, existing, len(src_types), a) or_return
 	defer if err != nil { delete(res, a) }
-	if len(existing) > 0 { copy(res, existing) }
 	for td, i in src_types {
 		res[len(existing) + i] = {
-			name         = keep_text(into, td.name, own) or_return,
+			name         = keep_text_if(into, td.name, own) or_return,
 			node         = at_index(td.node, nb),
 			base_idx     = td.base_idx + base if td.base_idx >= 0 else td.base_idx,
 			base_builtin = td.base_builtin,
@@ -360,7 +397,7 @@ clone_sql_table_ext :: proc(into: ^Description, e: Sql_Table_Ext, own: bool, a: 
 		res = make_slice_checked(string, len(xs), a) or_return
 		defer if cerr != nil { delete(res, a) }
 		for x, i in xs {
-			res[i] = keep_text(into, x, own) or_return
+			res[i] = keep_text_if(into, x, own) or_return
 		}
 		return res, nil
 	}
@@ -382,14 +419,14 @@ clone_sql_table_ext :: proc(into: ^Description, e: Sql_Table_Ext, own: bool, a: 
 		out.checks = make_slice_checked(Sql_Check, len(e.checks), a) or_return
 		for chk, i in e.checks {
 			out.checks[i] = {
-				lhs = keep_text(into, chk.lhs, own) or_return,
-				rhs = keep_text(into, chk.rhs, own) or_return,
+				lhs = keep_text_if(into, chk.lhs, own) or_return,
+				rhs = keep_text_if(into, chk.rhs, own) or_return,
 				op  = chk.op,
 			}
 		}
 	}
-	out.schema_name = keep_text(into, e.schema_name, own) or_return
-	out.table_name = keep_text(into, e.table_name, own) or_return
+	out.schema_name = keep_text_if(into, e.schema_name, own) or_return
+	out.table_name = keep_text_if(into, e.table_name, own) or_return
 	out.primary_key = clone_cols(into, e.primary_key, own, a) or_return
 	if len(e.unique_columns) > 0 {
 		out.unique_columns = make_slice_checked([]string, len(e.unique_columns), a) or_return
@@ -402,13 +439,29 @@ clone_sql_table_ext :: proc(into: ^Description, e: Sql_Table_Ext, own: bool, a: 
 		for fk, fi in e.foreign_keys {
 			dst := &out.foreign_keys[fi]
 			dst.match_full = fk.match_full
-			dst.name = keep_text(into, fk.name, own) or_return
+			dst.name = keep_text_if(into, fk.name, own) or_return
 			dst.columns = clone_cols(into, fk.columns, own, a) or_return
 			dst.ref_columns = clone_cols(into, fk.ref_columns, own, a) or_return
-			dst.ref_table = keep_text(into, fk.ref_table, own) or_return
+			dst.ref_table = keep_text_if(into, fk.ref_table, own) or_return
 		}
 	}
 	return out, nil
+}
+
+@(private = "file", require_results)
+copy_names_map :: proc(into: ^Description, src: map[Node_Index]string, nb: Node_Index, own: bool, a: runtime.Allocator) -> runtime.Allocator_Error {
+	if len(src) == 0 { return nil }
+	if into.names == nil {
+		want := max(4, len(src))
+		m, merr := make(map[Node_Index]string, want, a)
+		if merr != nil || cap(m) < want { delete(m); return .Out_Of_Memory }
+		into.names = m
+	}
+	for k, v in src {
+		txt := keep_text_if(into, v, own) or_return
+		if ptr, ierr := map_insert(&into.names, at_index(k, nb), txt); ierr != nil || ptr == nil { return .Out_Of_Memory }
+	}
+	return nil
 }
 
 @(private = "file", require_results)
@@ -416,28 +469,15 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 	a := into.allocator
 	for anc in from.anchors {
 		push_one(&into.anchors, Anchor{
-			name     = keep_text(into, anc.name, own) or_return,
+			name     = keep_text_if(into, anc.name, own) or_return,
 			resource = at_index(anc.resource, nb),
 			node     = at_index(anc.node, nb),
 		}) or_return
 	}
-	if len(from.names) > 0 {
-		if into.names == nil {
-			m, merr := make(map[Node_Index]string, max(4, len(from.names)), a)
-			if merr != nil || cap(m) < max(4, len(from.names)) {
-				delete(m)
-				return .Out_Of_Memory
-			}
-			into.names = m
-		}
-		for k, v in from.names {
-			txt := keep_text(into, v, own) or_return
-			if ptr, ierr := map_insert(&into.names, at_index(k, nb), txt); ierr != nil || ptr == nil { return .Out_Of_Memory }
-		}
-	}
+	copy_names_map(into, from.names, nb, own, a) or_return
 	for r in from.roots {
 		push_one(&into.roots, Named_Root{
-			name = keep_text(into, r.name, own) or_return,
+			name = keep_text_if(into, r.name, own) or_return,
 			node = at_index(r.node, nb),
 		}) or_return
 	}
@@ -445,9 +485,9 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 		steps := clone_steps(into, b.steps, own, a) or_return
 		target, terr := clone_steps(into, b.target, own, a)
 		if terr != nil { delete(steps, a); return terr }
-		uri, uerr := keep_text(into, b.uri, own)
+		uri, uerr := keep_text_if(into, b.uri, own)
 		if uerr != nil { delete(steps, a); delete(target, a); return uerr }
-		owner, oerr := keep_text(into, b.owner, own)
+		owner, oerr := keep_text_if(into, b.owner, own)
 		if oerr != nil { delete(steps, a); delete(target, a); return oerr }
 		if push_one(&into.bases, Base{steps = steps, uri = uri, owner = owner, target = target}) != nil {
 			delete(steps, a)
@@ -456,36 +496,31 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 		}
 	}
 	if into.uri == "" && from.uri != "" {
-		into.uri = keep_text(into, from.uri, own) or_return
+		into.uri = keep_text_if(into, from.uri, own) or_return
 	}
 	if fe, ok_f := from.ext.(Xml_Schema_Ext); ok_f {
 		ie, ok_i := into.ext.(Xml_Schema_Ext)
 		if into.ext == nil || ok_i {
 			if ie.target_namespace == "" && fe.target_namespace != "" {
-				ie.target_namespace = keep_text(into, fe.target_namespace, own) or_return
+				ie.target_namespace = keep_text_if(into, fe.target_namespace, own) or_return
 			}
 			if ie.root_element == "" && fe.root_element != "" {
-				ie.root_element = keep_text(into, fe.root_element, own) or_return
+				ie.root_element = keep_text_if(into, fe.root_element, own) or_return
 			}
 			if ie.root_candidates == 0 {
 				ie.root_candidates = fe.root_candidates
 			}
-			into.ext = ie
+			defer into.ext = ie
 			ie.content_models = clone_xml_cms(into, fe.content_models, ie.content_models, ob, own, a) or_return
-			into.ext = ie
 			ie.attr_wildcards = clone_xml_attr_wcs(into, fe.attr_wildcards, ie.attr_wildcards, ob, own, a) or_return
-			into.ext = ie
 			ie.global_elements = clone_xml_decls(into, fe.global_elements, ie.global_elements, nb, own, a) or_return
-			into.ext = ie
 			ie.global_attrs = clone_xml_decls(into, fe.global_attrs, ie.global_attrs, nb, own, a) or_return
-			into.ext = ie
 			ie.types = clone_xml_types(into, fe.types, ie.types, nb, own, a) or_return
-			into.ext = ie
 		}
 	} else if into.ext == nil && from.ext != nil {
 		#partial switch e in from.ext {
 		case Json_Schema_Ext:
-			into.ext = Json_Schema_Ext{schema_uri = keep_text(into, e.schema_uri, own) or_return}
+			into.ext = Json_Schema_Ext{schema_uri = keep_text_if(into, e.schema_uri, own) or_return}
 		case Sql_Table_Ext:
 			into.ext = clone_sql_table_ext(into, e, own, a) or_return
 		}
@@ -501,7 +536,7 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 @(require_results)
 graft :: proc(into, from: ^Description, own := true, scratch := context.allocator) -> (root: Node_Index, err: runtime.Allocator_Error) {
 	assert(into != from)
-	ensure_desc_allocators(into)
+	description_set_allocator(into, into.allocator if into.allocator.procedure != nil else context.allocator, only_if_nil = true)
 	nb := Node_Index(len(into.nodes))
 	ab := i32(len(into.arrays))
 	ob := i32(len(into.objects))
@@ -569,17 +604,7 @@ clone_description_shallow :: proc(
 		res.anchors = clone_vec(src.anchors[:], allocator, false) or_return
 		res.roots = clone_vec(src.roots[:], allocator, false) or_return
 		res.bases = clone_vec(src.bases[:], allocator, false) or_return
-		if len(src.names) > 0 {
-			m, merr := make(map[Node_Index]string, len(src.names), allocator)
-			if merr != nil || cap(m) < len(src.names) {
-				delete(m)
-				return {}, .Out_Of_Memory
-			}
-			res.names = m
-			for k, v in src.names {
-				if ptr, ierr := map_insert(&res.names, k, v); ierr != nil || ptr == nil { return {}, .Out_Of_Memory }
-			}
-		}
+		copy_names_map(&res, src.names, 0, false, allocator) or_return
 	} else {
 		res.anchors = src.anchors
 		res.roots = src.roots

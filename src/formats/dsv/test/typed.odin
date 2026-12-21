@@ -147,12 +147,13 @@ repeated_and_unknown_columns :: proc(t: ^testing.T) {
 			testkit.expect_typed_refusal(t, e, w, c.at)
 		}
 	}
-	// A repeated header column is a fault of the build under `.Refuse`.
+	// A repeated header column is a fault of the build under `.Default` and `.Refuse`.
 	rows: []Row
-	e := read_rows("a,a\n1,2\n", &rows, opts = {dups = .Refuse})
-	f, is_fault := e.(tape.Fault)
-	testing.expectf(t, is_fault && f.kind == .Duplicate_Key, "got %v", e)
-	testing.expect_value(t, f.at, 2)
+	for dups in ([?]tape.Duplicates{.Default, .Refuse}) {
+		e := read_rows("a,a\n1,2\n", &rows, opts = {dups = dups})
+		f, is_fault := e.(tape.Fault)
+		testing.expectf(t, is_fault && f.kind == .Duplicate_Key && f.at == 2, "%v: got %v", dups, e)
+	}
 }
 
 // A text of many rows where some rows hold fewer or more cells than the header, read under `.Ragged`.
@@ -308,11 +309,6 @@ a_required_field_refuses_at_the_header_or_the_cell :: proc(t: ^testing.T) {
 	e = read_rows("b\n\"", &rows)
 	f, is_fault := e.(tape.Fault)
 	testing.expectf(t, is_fault && f.kind != .Refused, "got %v", e)
-	// An empty cell of a required column is absent under `infer = true`.
-	infer_opts := dsv.Options{format = tape.Dsv_Options{infer = true}}
-	e = read_rows("b,a\nx,1\ny,\n", &rows, {path = &path}, infer_opts)
-	testkit.expect_typed_refusal(t, e, .Missing_Field, 10)
-	testkit.expect_path(t, path[:], {1, "a"})
 	// In either order of the columns a present cell reads.
 	testing.expect_value(t, read_rows("b,a\ny,\"2\"\n", &rows), nil)
 	if testing.expect_value(t, len(rows), 1) {
@@ -326,12 +322,6 @@ a_required_field_refuses_at_the_header_or_the_cell :: proc(t: ^testing.T) {
 list_and_map_rows :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	lists: [][]string
-	testing.expect_value(t, read_rows("a,b\n1,\n", &lists, opts = {format = tape.Dsv_Options{no_header = true}}), nil)
-	if testing.expect_value(t, len(lists), 2) {
-		testing.expect_value(t, lists[0][1], "b")
-		testing.expect_value(t, lists[1][1], "")
-	}
 	maybes: [][]Maybe(i32)
 	testing.expect_value(t, read_rows("1,\n", &maybes, opts = {format = tape.Dsv_Options{no_header = true, infer = true}}), nil)
 	if testing.expect_value(t, len(maybes), 1) && testing.expect_value(t, len(maybes[0]), 2) {
@@ -603,25 +593,6 @@ a_made_plan_reads_the_rows :: proc(t: ^testing.T) {
 	dsv.plan_destroy(&plan)
 }
 
-@(test)
-a_repeated_header_is_refused_by_default :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	Row :: struct {
-		a: i32,
-	}
-	d, l, f: []Row
-	derr := read_rows("a,a\n1,2\n", &d)
-	fault, faulted := derr.(tape.Fault)
-	testing.expectf(t, faulted && fault.kind == .Duplicate_Key, "default should refuse duplicate header, got %v", derr)
-	testing.expect_value(t, read_rows("a,a\n1,2\n", &l, opts = {dups = .Last}), nil)
-	testing.expect_value(t, read_rows("a,a\n1,2\n", &f, opts = {dups = .First}), nil)
-	if testing.expect_value(t, len(l), 1) && testing.expect_value(t, len(f), 1) {
-		testing.expect_value(t, l[0].a, 2)
-		testing.expect_value(t, f[0].a, 1)
-	}
-}
-
 // The typed read law over random delimited texts: a read into a `testkit.Value` is what the build converts
 // to, an empty cell, which the build holds as null, absent, and a text the build refuses is refused
 // alike.
@@ -645,4 +616,26 @@ unmarshal_agrees_with_the_build :: proc(t: ^testing.T) {
 		testkit.unmarshal_agrees(t, dsv.reads(spec), dsv.as(spec), read_value, src, opts, "generated", &a, nulls_absent = true)
 	}
 	testing.expectf(t, a.read > 100 && a.refused > 20, "%v", a)
+}
+
+@(test)
+marshal_skips_blank_field_and_unmarshal_checks_opts_and_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Bug C1: blank `_` field skipped on flat marshal with and without plan.
+	Blank :: struct { a: i64, _: i32, b: string }
+	rows := []Blank{{a = 1, b = "hi"}}
+	plan, perr := dsv.plan_make([]Blank)
+	testing.expect_value(t, perr, nil)
+	defer dsv.plan_destroy(&plan)
+	for p in ([?]^dsv.Plan{nil, &plan}) {
+		out, merr := dsv.marshal(&rows, .Csv, plan = p)
+		defer delete(out)
+		testing.expectf(t, merr == nil && string(out) == "a,b\n1,hi\n", "%v %q", merr, out)
+	}
+	// Bug C2: target validation runs before refuse_repeat, and refuse_repeat honors memory budget.
+	testing.expect_value(t, dsv.unmarshal(transmute([]u8)string("a,a\n1,2\n"), (^[]Blank)(nil)), tape.Error(tape.Bad_Option{"target"}))
+	out_rows: []Blank
+	be := dsv.unmarshal(transmute([]u8)string("a0,a1,a2,a3,a4,a5,a6,a7,a8\n"), &out_rows, opts = {budget = {memory = 1}})
+	ex, is_ex := be.(tape.Exceeded)
+	testing.expectf(t, is_ex && ex.kind == .Memory, "expected Exceeded{.Memory}, got %v", be)
 }

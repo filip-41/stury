@@ -1,7 +1,5 @@
 package arrow
 
-import "base:intrinsics"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Apache Arrow IPC format descriptors (`Spec.File` and `Spec.Stream`), fault rules, and zero-copy
@@ -14,21 +12,7 @@ Spec :: enum u8 {
 
 Options :: tape.Options
 
-// Arrow binary numeric kind packed into `tape.Node.spelling & tape.NUMBER_KIND` (4 bits, 0..15).
-@(private) NUM_I8   :: u16(0)
-@(private) NUM_I16  :: u16(1)
-@(private) NUM_I32  :: u16(2)
-@(private) NUM_I64  :: u16(3)
-@(private) NUM_U8   :: u16(4)
-@(private) NUM_U16  :: u16(5)
-@(private) NUM_U32  :: u16(6)
-@(private) NUM_U64  :: u16(7)
-@(private) NUM_F16  :: u16(8)
-@(private) NUM_F32  :: u16(9)
-@(private) NUM_F64  :: u16(10)
-@(private) NUM_TEXT :: u16(11) // ASCII decimal number stored in decoded slab (used for Decimal128/256)
-
-@(private = "file")
+@(private)
 Detail :: enum u8 {
 	None                    = 0,
 	Bad_Magic               = 1,
@@ -85,26 +69,26 @@ FORMATS := [Spec]tape.Format{
 		id        = ID + 0,
 		caps      = CAPS,
 		dups      = .Last,
-		bounds    = bounds,
-		decode    = text_decoded,
-		room      = decode_room,
-		number    = number_value,
+		bounds    = tape.zero_bounds,
+		decode    = tape.binary_text_decoded,
+		room      = tape.binary_decode_room,
+		number    = tape.binary_number_value,
 		same_text = tape.lax_same_text,
 		key_hash  = tape.lax_key_hash,
-		close_end = close_end,
+		close_end = tape.root_close_end,
 	},
 	.Stream = {
 		name      = "arrow:stream",
 		id        = ID + 1,
 		caps      = CAPS,
 		dups      = .Last,
-		bounds    = bounds,
-		decode    = text_decoded,
-		room      = decode_room,
-		number    = number_value,
+		bounds    = tape.zero_bounds,
+		decode    = tape.binary_text_decoded,
+		room      = tape.binary_decode_room,
+		number    = tape.binary_number_value,
 		same_text = tape.lax_same_text,
 		key_hash  = tape.lax_key_hash,
-		close_end = close_end,
+		close_end = tape.root_close_end,
 	},
 }
 
@@ -120,107 +104,4 @@ reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
 		validate, build, scan,
 		Records, records_open, records_validate, records_next, records_scan,
 	) if spec <= max(Spec) else nil
-}
-
-@(private)
-bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
-	_, _ = src, t
-	return 0, 0
-}
-
-// Zero-copy little-endian decode of an Arrow numeric node directly from `doc.src`.
-@(private)
-number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no_bounds_check {
-	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return {}
-	}
-	p := raw_data(src)[t.lo:]
-	switch t.spelling & tape.NUMBER_KIND {
-	case NUM_I8:
-		if t.n < 1 { return {} }
-		return {u64(i64(i8(p[0]))), .Int}
-	case NUM_I16:
-		if t.n < 2 { return {} }
-		return {u64(i64(intrinsics.unaligned_load((^i16le)(p)))), .Int}
-	case NUM_I32:
-		if t.n < 4 { return {} }
-		return {u64(i64(intrinsics.unaligned_load((^i32le)(p)))), .Int}
-	case NUM_I64:
-		if t.n < 8 { return {} }
-		return {u64(i64(intrinsics.unaligned_load((^i64le)(p)))), .Int}
-	case NUM_U8:
-		if t.n < 1 { return {} }
-		return {u64(p[0]), .Int}
-	case NUM_U16:
-		if t.n < 2 { return {} }
-		return {u64(u16(intrinsics.unaligned_load((^u16le)(p)))), .Int}
-	case NUM_U32:
-		if t.n < 4 { return {} }
-		return {u64(u32(intrinsics.unaligned_load((^u32le)(p)))), .Int}
-	case NUM_U64:
-		if t.n < 8 { return {} }
-		u := u64(intrinsics.unaligned_load((^u64le)(p)))
-		return {u, .Int if u <= u64(max(i64)) else .Uint}
-	case NUM_F16:
-		if t.n < 2 { return {} }
-		bits := u16(intrinsics.unaligned_load((^u16le)(p)))
-		return {transmute(u64)f64(transmute(f16)bits), .Float}
-	case NUM_F32:
-		if t.n < 4 { return {} }
-		bits := u32(intrinsics.unaligned_load((^u32le)(p)))
-		return {transmute(u64)f64(transmute(f32)bits), .Float}
-	case NUM_F64:
-		if t.n < 8 { return {} }
-		bits := u64(intrinsics.unaligned_load((^u64le)(p)))
-		return {bits, .Float}
-	case NUM_TEXT:
-		num, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-		return num
-	}
-	return {}
-}
-
-@(private = "file", rodata)
-NUM_WIDTHS := [NUM_TEXT]u8{1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8}
-
-@(private)
-text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (s: string, ok: bool) #no_bounds_check {
-	if t.kind == .Number {
-		if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-			return "", false
-		}
-		nk := t.spelling & tape.NUMBER_KIND
-		if nk == NUM_TEXT {
-			return string(src[t.lo:][:t.n]), true
-		}
-		if nk >= NUM_TEXT || u64(t.n) < u64(NUM_WIDTHS[nk]) {
-			return "", false
-		}
-		return spell.format_number_text(number_value(src, t), buf)
-	}
-	return tape.lax_text_decode(src, t, buf)
-}
-
-@(private)
-decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	_ = src
-	if t.kind == .Number {
-		nk := t.spelling & tape.NUMBER_KIND
-		if nk == NUM_TEXT {
-			return int(t.n)
-		}
-		return 40 if nk >= NUM_F16 else 24
-	}
-	if t.spelling & tape.SPELLING_LAX != 0 {
-		return max(int) if u64(t.n) > u64(max(int)) / 3 else 3 * int(t.n)
-	}
-	return int(t.n)
-}
-
-@(private)
-close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {
-	if at == tape.ROOT {
-		return doc.root_close, true
-	}
-	return 0, false
 }

@@ -58,7 +58,6 @@ Writing :: struct {
 	pending:       [dynamic]Pending,
 	members:       [dynamic]Member,
 	inline_stack:  [dynamic]Inline_Frame, // reused across `put_inline` calls
-	reader:        tape.Reader,
 	skipped:       tape.Facts, // the kinds of fact on values that stand where no comment or tag can
 	unit:          []u8, // what one level of indent is
 	root:          tape.Node_Index, // the table written first, whose foot comments end the text
@@ -69,7 +68,6 @@ Writing :: struct {
 	ascii:         bool, // escape non-ASCII code points in strings and keys
 	comments:      bool, // the document holds comments
 	styled:        bool, // the document holds styles
-	tagged:        bool, // the document holds `.Tag` or `.Tag_Number` facts
 	has_fact_tags: bool, // `doc.facts` contains at least one `.Tag` or `.Tag_Number` fact in the written subtree
 	tag_total:     int,
 	tag_used:      int,
@@ -98,32 +96,9 @@ Table_Frame :: struct {
 	lo, cursor, end, path_to, via_to: int,
 }
 
-// An open dotted-key table walked iteratively by `put_member`.
-@(private)
-Dotted_Frame :: struct {
-	lo, cur, hi: int,
-	dots_len:    int,
-}
-
-@(private)
-Inline_Frame :: struct {
-	lo, cur, hi: int,
-	node:        tape.Node_Index,
-	last:        tape.Node_Index, // the element of a broken array written last, whose comma and comment are still to come
-	level:       int, // the indent of the line the container opens on
-	object:      bool,
-	first:       bool,
-	broken:      bool, // an array with comments, one element a line
-	dotted:      bool, // the members of a table of dotted keys, written in the table around it
-	dots_len:    int, // the length of `Writing.dots` before its key
-	// The dotted keys around a container in braces or brackets, which are its line's and not its members', while it is
-	// open.
-	outer:       [dynamic]u8,
-}
-
 @(private)
 put_str :: #force_inline proc(t: ^Writing, s: string) {
-	write.put(t.out, transmute([]u8)s)
+	write.put_str(t.out, s)
 }
 
 @(private)
@@ -179,21 +154,16 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	if e := write.tree_start(&t.w, doc, opts, HELD, allocator); e != nil {
 		return {}, e
 	}
-	t.reader = {doc, nil}
 	t.comments = doc.present & tape.COMMENTS != {}
 	t.styled = .Style in doc.present
-	t.tagged = doc.present & {.Tag, .Tag_Number} != {}
-	if t.tagged && len(doc.facts) > 0 {
+	if doc.present & {.Tag, .Tag_Number} != {} && len(doc.facts) > 0 {
 		for k := t.w.fact; k < len(doc.facts) && doc.facts[k].node < t.w.end; k += 1 {
 			#partial switch doc.facts[k].kind {
-			case .Tag:
-				t.tag_total += 1
-				t.has_fact_tags = true
-			case .Tag_Number:
-				t.tag_num_total += 1
-				t.has_fact_tags = true
+			case .Tag:        t.tag_total += 1
+			case .Tag_Number: t.tag_num_total += 1
 			}
 		}
+		t.has_fact_tags = (t.tag_total | t.tag_num_total) != 0
 	}
 	if doc.nodes[opts.node].kind != .Object {
 		t.w.err = write.Refused{opts.node, .No_Spelling}
@@ -213,6 +183,15 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		t.skipped += {.Tag_Number}
 	}
 	// The facts are found by node, not given in order, so the walk reports none of them.
+	// Account `.Key` facts consistently regardless of `sort_keys`.
+	if !t.sort && (t.comments || t.styled) && len(doc.facts) > 0 {
+		for k := t.w.first; k < len(doc.facts) && doc.facts[k].node < t.w.end; k += 1 {
+			f := doc.facts[k]
+			if doc.nodes[f.node].role == .Key && f.kind in (tape.COMMENTS + {.Style}) {
+				t.skipped += {f.kind}
+			}
+		}
+	}
 	t.w.fact = len(t.w.facts)
 	dropped := write.tree_end(&t.w) + t.skipped
 	if t.w.err == nil {
@@ -223,6 +202,12 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 
 @(private = "file", rodata)
 TABS := [255]u8{0 ..< 255 = ' '}
+
+@(private = "file")
+set_pending_path :: #force_inline proc(t: ^Writing, path_to, via_lo, via_hi: int, key: tape.Node_Index) -> bool {
+	resize(&t.path, path_to)
+	return (len(t.path) == 0 || push_val(t, &t.path, u8('.'))) && push_slice(t, &t.path, t.via[via_lo:via_hi]) && spell_key(t, key) && push_slice(t, &t.path, t.key)
+}
 
 // Pops completed frames and advances to the next pending table, updating `t.path` and checking `implicit_skip`.
 @(private)
@@ -240,8 +225,7 @@ next_pending_table :: #force_inline proc(t: ^Writing, stack: ^[dynamic]Table_Fra
 		arr_node = tape.NO_NODE
 		if item.aot {
 			if !item.aot_started {
-				resize(&t.path, f.path_to)
-				if (len(t.path) > 0 && !push_val(t, &t.path, u8('.'))) || !push_slice(t, &t.path, t.via[item.via_lo:item.via_hi]) || !spell_key(t, item.key) || !push_slice(t, &t.path, t.key) {
+				if !set_pending_path(t, f.path_to, item.via_lo, item.via_hi, item.key) {
 					return 0, tape.NO_NODE, 0, false, false, false, false
 				}
 				arr_node = item.array
@@ -259,13 +243,21 @@ next_pending_table :: #force_inline proc(t: ^Writing, stack: ^[dynamic]Table_Fra
 			is_elem = item.element
 			via_lo, via_hi, ikey := item.via_lo, item.via_hi, item.key
 			f.cursor += 1
-			resize(&t.path, f.path_to)
-			if (len(t.path) > 0 && !push_val(t, &t.path, u8('.'))) || !push_slice(t, &t.path, t.via[via_lo:via_hi]) || !spell_key(t, ikey) || !push_slice(t, &t.path, t.key) {
+			if !set_pending_path(t, f.path_to, via_lo, via_hi, ikey) {
 				return 0, tape.NO_NODE, 0, false, false, false, false
 			}
 		}
 		level = len(stack) - 1
-		implicit_skip = t.styled && tape.style(t.w.doc, elem_node) == .Implicit && only_tables(t, elem_node)
+		has_hdr_note := false
+		if t.comments {
+			for f in comments_of(t, elem_node) {
+				if f.kind == .Comment || f.kind == .Comment_Inline {
+					has_hdr_note = true
+					break
+				}
+			}
+		}
+		implicit_skip = !is_elem && !has_hdr_note && t.styled && tape.style(t.w.doc, elem_node) == .Implicit && only_tables(t, elem_node)
 		if t.w.err != nil {
 			return 0, tape.NO_NODE, 0, false, false, false, false
 		}
@@ -281,6 +273,7 @@ put_table_header :: proc(t: ^Writing, elem_node, arr_node: tape.Node_Index, leve
 	}
 	if arr_node != tape.NO_NODE {
 		put_comments(t, arr_node, .Comment, level)
+		skip_comment_kinds(t, arr_node, {.Comment_Inline, .Comment_Foot})
 	}
 	put_comments(t, elem_node, .Comment, level)
 	put_indent(t, level)
@@ -300,6 +293,7 @@ write_tables :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime.Allo
 	if put_comments(t, root, .Comment, 0) {
 		write.put_byte(t.out, '\n')
 	}
+	skip_comment_kinds(t, root, {.Comment_Inline})
 	if !put_table(t, root, &stack, 0) {
 		return
 	}
@@ -370,21 +364,16 @@ put_table_member :: #force_inline proc(t: ^Writing, m: Member, level: int) -> bo
 @(private)
 defer_table :: proc(t: ^Writing, m: Member) -> (deferred, ok: bool) #no_bounds_check {
 	vn := &t.w.nodes[m.value]
-	kind := vn.kind
-	if kind < .Array {
-		return false, true
+	header, hok := is_header_table(t, m.value)
+	if !header {
+		return false, hok
 	}
-	st := tape.style(t.w.doc, m.value) if t.styled else .None
 	via_lo := len(t.via)
-	switch {
-	case kind == .Object && st != .Flow && st != .Dotted:
+	if vn.kind == .Object {
 		if !push_slice(t, &t.via, t.dots[:]) || !push_val(t, &t.pending, Pending{key = m.key, value = m.value, array = tape.NO_NODE, via_lo = via_lo, via_hi = len(t.via)}) {
 			return false, false
 		}
-	case kind == .Array && st != .Flow:
-		if !all_tables(t, m.value) {
-			return false, t.w.err == nil
-		}
+	} else {
 		if !push_slice(t, &t.via, t.dots[:]) {
 			return false, false
 		}
@@ -403,7 +392,7 @@ defer_table :: proc(t: ^Writing, m: Member) -> (deferred, ok: bool) #no_bounds_c
 		defer tape.destroy_children(&elements)
 		array := m.value
 		for {
-			_, element, q := tape.next_child(t.reader, &elements, .Group)
+			_, element, q := tape.next_child(t.w.reader, &elements, .Group)
 			if q != .Found {
 				break
 			}
@@ -412,8 +401,6 @@ defer_table :: proc(t: ^Writing, m: Member) -> (deferred, ok: bool) #no_bounds_c
 			}
 			array = tape.NO_NODE
 		}
-	case:
-		return false, true
 	}
 	return true, true
 }

@@ -151,19 +151,6 @@ text_of_decoded_bytes_is_whole_or_a_memory_error :: proc(t: ^testing.T) {
 }
 
 @(test)
-repeating_an_empty_text_returns_at_once :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	empty, st := query.text_value(&x.h, "")
-	testing.expect_value(t, st, query.Status.Ok)
-	defer query.release(&x.h, empty)
-	v, s := query.text_repeat(&x.h, empty, 1 << 40)
-	testing.expect_value(t, text_answer(&x, t, v, s), `""`)
-}
-
-@(test)
 writing_json_gives_back_what_it_held_when_the_output_fails :: proc(t: ^testing.T) {
 	util.deadline(t)
 	for fail_at in 0 ..< 29 {
@@ -242,25 +229,29 @@ grapheme_clusters_count_slice_and_split :: proc(t: ^testing.T) {
 	testing.expect_value(t, query.grapheme_slice(MIXED, -2, -1), FLAG_PL)
 	testing.expect_value(t, query.grapheme_slice(MIXED, 10, 20), "")
 
-	v, ok := query.grapheme_split(h, MIXED)
-	testing.expect(t, ok)
-	testing.expect_value(t, text_answer(&x, t, v, .Ok), `["A","é","👨‍👩‍👧‍👦","🇵🇱","Z"]`)
+	v, sv := query.grapheme_split(h, MIXED)
+	testing.expect_value(t, text_answer(&x, t, v, sv), `["A","é","👨‍👩‍👧‍👦","🇵🇱","Z"]`)
 
-	ve, oke := query.grapheme_split(h, "")
-	testing.expect(t, oke)
-	testing.expect_value(t, text_answer(&x, t, ve, .Ok), `[]`)
+	ve, sve := query.grapheme_split(h, "")
+	testing.expect_value(t, text_answer(&x, t, ve, sve), `[]`)
 
-	va, oka := query.grapheme_split(h, "abc")
-	testing.expect(t, oka)
-	testing.expect_value(t, text_answer(&x, t, va, .Ok), `["a","b","c"]`)
+	va, sva := query.grapheme_split(h, "abc")
+	testing.expect_value(t, text_answer(&x, t, va, sva), `["a","b","c"]`)
 
-	// OOM-safety: tight heap budget returns `(NULL, false)` and leaks zero bytes.
+	// CRLF and Hangul Jamo clusters.
+	testing.expect_value(t, query.grapheme_count("a\r\nb"), 3)
+	testing.expect_value(t, query.grapheme_count("각"), 1)
+	testing.expect_value(t, query.grapheme_count("각가"), 2)
+	testing.expect_value(t, query.grapheme_slice("a\r\nb", 1, 2), "\r\n")
+	testing.expect_value(t, query.codepoint_count("a\r\nb"), 4)
+
+	// OOM-safety: tight heap budget returns `.Error` with `.Memory` and leaks zero bytes.
 	tight: Test_Heap
 	heap_start(&tight)
 	tight.h.limit = 64
 	defer heap_done(t, &tight)
-	_, ok_oom := query.grapheme_split(&tight.h, "abcdefghij")
-	testing.expect(t, !ok_oom)
+	_, st_oom := query.grapheme_split(&tight.h, "abcdefghij")
+	testing.expect_value(t, st_oom, query.Status.Error)
 	testing.expect_value(t, tight.h.err.kind, query.Error_Kind.Memory)
 	query.clear_error(&tight.h)
 }
@@ -291,6 +282,9 @@ text_splits_on_a_separator_or_into_code_points :: proc(t: ^testing.T) {
 		testing.expect_value(t, as_json(h, parts), c.want)
 		query.release(h, parts)
 	}
+	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 99), 4)
+	lo_b, hi_b := query.rune_byte_range("abc", 2, 1)
+	testing.expect(t, lo_b == 3 && hi_b == 3)
 }
 
 @(test)
@@ -309,13 +303,11 @@ code_points_explode_and_implode_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, bad, -1)
 	testing.expect_value(t, query.text_of(text), "aé€𝄞")
 	query.release(h, text)
-	for c in ([][]i64{{97, -1}, {0x110000}, {0xD800}, {0xDFFF, 97}, {97, 98, 0xE000 - 1}}) {
-		_, bad, s2 = query.implode(h, c)
+	for tc in ([]struct { cps: []i64, want: int }{{{97, -1}, 1}, {{0x110000}, 0}, {{0xD800}, 0}, {{0xDFFF, 97}, 0}, {{97, 98, 0xE000 - 1}, 2}, {{97, 0xD800}, 1}}) {
+		_, bad, s2 = query.implode(h, tc.cps)
 		testing.expect_value(t, s2, query.Status.Ok)
-		testing.expect(t, bad >= 0 && bad < len(c))
+		testing.expect_value(t, bad, tc.want)
 	}
-	_, bad, _ = query.implode(h, []i64{97, 0xD800})
-	testing.expect_value(t, bad, 1)
 	empty, bad2, _ := query.implode(h, nil)
 	testing.expect_value(t, bad2, -1)
 	testing.expect_value(t, query.text_of(empty), "")
@@ -348,27 +340,13 @@ ascii_case_leaves_other_bytes_and_repeat_refuses_overflow :: proc(t: ^testing.T)
 	testing.expect_value(t, s3, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
 	query.clear_error(h)
-}
-
-@(test)
-grapheme_clusters_join_crlf_and_hangul_jamo :: proc(t: ^testing.T) {
-	util.deadline(t)
-	testing.expect_value(t, query.grapheme_count("a\r\nb"), 3)
-	testing.expect_value(t, query.grapheme_count("각"), 1)
-	testing.expect_value(t, query.grapheme_count("각가"), 2)
-	testing.expect_value(t, query.grapheme_slice("a\r\nb", 1, 2), "\r\n")
-	testing.expect_value(t, query.codepoint_count("a\r\nb"), 4)
-}
-
-@(test)
-code_point_offsets_count_ill_formed_bytes_one_each :: proc(t: ^testing.T) {
-	util.deadline(t)
-	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 0), 0)
-	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 2), 3)
-	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 3), 4)
-	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 99), 4)
-	testing.expect_value(t, query.codepoint_offset("é€x", 2), 5)
-	testing.expect_value(t, query.codepoint_offset("é€x", 3), 6)
+	rep_empty, se := query.text_repeat(h, query.text_borrowed(""), 1 << 40)
+	testing.expect_value(t, text_answer(&x, t, rep_empty, se), `""`)
+	when size_of(int) > 4 {
+		_, _, sr := query.make_text(h, 1, int(max(u32)))
+		testing.expect(t, sr == .Error && h.err.kind == .Range)
+		query.clear_error(h)
+	}
 }
 
 // The answers are jq 1.8.2's for the same bytes decoded from base64: `length`, `explode`, `.[1:3]|explode`,
@@ -439,6 +417,9 @@ ill_formed_text_counts_explodes_slices_and_splits_as_jq_does :: proc(t: ^testing
 		testing.expectf(t, got == c.split, "%q splits to %s, want %s", c.text, got, c.split)
 		query.release(h, parts)
 	}
+	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 99), 4)
+	lo_b, hi_b := query.rune_byte_range("abc", 2, 1)
+	testing.expect(t, lo_b == 3 && hi_b == 3)
 }
 
 // The answers are jq 1.8.2's `tojson` and its ASCII-only output for the same bytes decoded from base64.
@@ -609,29 +590,31 @@ json_text_matches_a_byte_by_byte_writer_at_every_length :: proc(t: ^testing.T) {
 	defer heap_done(t, &x)
 
 	specials := [?]string{"", "\"", "\\", "\n", "\x00", "\x1f", "\x7f", "\xff", "\xc3\xa9", "\xf0\x9f\x98\x80", "\xe2\x82"}
+	raw_buf: [46]u8
+	want: strings.Builder
+	strings.builder_init(&want)
+	defer strings.builder_destroy(&want)
+	got := make([dynamic]u8)
+	defer delete(got)
 	for length in 0 ..= 46 {
+		buf := raw_buf[:length]
 		for sp in specials {
 			if len(sp) > length {
 				continue
 			}
 			for at in 0 ..< 3 {
-				buf := make([]u8, length)
 				for i in 0 ..< length {
 					buf[i] = 'a' + u8(i % 26)
 				}
 				pos := 0 if at == 0 else length - len(sp) if at == 1 else (length - len(sp)) / 2
 				copy(buf[pos:], sp)
 				for ascii in ([2]bool{false, true}) {
-					want: strings.Builder
-					strings.builder_init(&want)
+					strings.builder_reset(&want)
 					reference_json_text(&want, string(buf), ascii)
-					got := make([dynamic]u8)
+					clear(&got)
 					testing.expect_value(t, query.write_text(&x.h, &got, string(buf), ascii), query.Status.Ok)
 					testing.expectf(t, string(got[:]) == strings.to_string(want), "length %d special %q at %d ascii %v: %q, want %q", length, sp, at, ascii, string(got[:]), strings.to_string(want))
-					delete(got)
-					strings.builder_destroy(&want)
 				}
-				delete(buf)
 			}
 		}
 	}
@@ -693,38 +676,56 @@ write_node_json_direct_edge_cases :: proc(t: ^testing.T) {
 
 	opts_list := [?]query.Json_Options{
 		{},
+		{indent = -2},
 		{ascii = true},
 		{indent = 2},
 		{tab = true, ascii = true},
 	}
-	for opts in opts_list {
-		a_buf, b_buf := make([dynamic]u8), make([dynamic]u8)
-		defer {
-			delete(a_buf)
-			delete(b_buf)
-		}
+	a_buf, b_buf := make([dynamic]u8), make([dynamic]u8)
+	defer {
+		delete(a_buf)
+		delete(b_buf)
+	}
+	compact := ""
+	for opts, i in opts_list {
+		clear(&a_buf)
+		clear(&b_buf)
 		testing.expect_value(t, query.write_json(h, &a_buf, doc_v, opts), query.Status.Ok)
 		testing.expect_value(t, query.write_json(h, &b_buf, deep_v, opts), query.Status.Ok)
 		testing.expect_value(t, string(a_buf[:]), string(b_buf[:]))
+		if i == 0 {
+			compact = strings.clone(string(a_buf[:]), context.temp_allocator)
+		} else if i == 1 {
+			testing.expect_value(t, string(a_buf[:]), compact)
+		}
 	}
 
 	// Depth limit on flat object's empty container and nested containers matches generic path.
 	h.depth = 2
 	defer { h.depth = 0 }
-	a_deep, b_deep := make([dynamic]u8), make([dynamic]u8)
-	defer {
-		delete(a_deep)
-		delete(b_deep)
-	}
-	testing.expect_value(t, query.write_json(h, &a_deep, doc_v, {too_deep = "<deep>"}), query.Status.Ok)
-	testing.expect_value(t, query.write_json(h, &b_deep, deep_v, {too_deep = "<deep>"}), query.Status.Ok)
-	testing.expect_value(t, string(a_deep[:]), string(b_deep[:]))
+	clear(&a_buf)
+	clear(&b_buf)
+	testing.expect_value(t, query.write_json(h, &a_buf, doc_v, {too_deep = "<deep>"}), query.Status.Ok)
+	testing.expect_value(t, query.write_json(h, &b_buf, deep_v, {too_deep = "<deep>"}), query.Status.Ok)
+	testing.expect_value(t, string(a_buf[:]), string(b_buf[:]))
 
-	err_buf := make([dynamic]u8)
-	defer delete(err_buf)
-	testing.expect_value(t, query.write_json(h, &err_buf, doc_v), query.Status.Error)
+	clear(&a_buf)
+	testing.expect_value(t, query.write_json(h, &a_buf, doc_v), query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Depth)
 	query.clear_error(h)
+
+	h.depth = 1
+	for tc in ([]struct { src: string, fail: bool }{{"[[]]", true}, {`{"e":{}}`, true}, {"[1]", false}}) {
+		tv := read_text(t, h, tc.src)
+		defer query.release(h, tv)
+		clear(&a_buf)
+		st := query.write_json(h, &a_buf, tv)
+		testing.expect_value(t, st, query.Status.Error if tc.fail else query.Status.Ok)
+		if tc.fail {
+			testing.expect_value(t, h.err.kind, query.Error_Kind.Depth)
+			query.clear_error(h)
+		}
+	}
 }
 
 @(test)

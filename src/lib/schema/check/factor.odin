@@ -295,6 +295,100 @@ factored_begin_value :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member
 	}
 }
 
+@(private = "file", cold)
+eval_xml_resolved :: proc(
+	h: ^Checker,
+	fo: ^Factored_Open,
+	fo_idx: int,
+	rec_idx: i32,
+	parts: u64,
+	sites: []Member_Site,
+	t: tape.Token,
+	skip_root_xsi, collect: bool,
+	rec_first, probed: ^bool,
+) -> bool {
+	f := fo.factor
+	commit_ids := (parts & ~f.no_emit_mask) != 0 && f.direct_errors && !xml_in_speculative_scope(h)
+	if (parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, rec_first, probed) {
+		guard, mark, outer_kw, cs_ok := choice_sink_enter(h, fo, fo_idx)
+		if !cs_ok { return false }
+		passed := xml_factored_resolved_passes(h, rec_idx, fo.owner, t, emit = true, skip_root_xsi = skip_root_xsi, commit_ids = commit_ids)
+		choice_sink_leave(h, guard)
+		if !passed {
+			fo.failed |= parts
+			finish_choice_span(h, fo, mark, outer_kw, sites, collect, rec_first)
+		}
+	} else {
+		if !xml_factored_resolved_passes(h, rec_idx, fo.owner, t, emit = false, skip_root_xsi = skip_root_xsi, commit_ids = commit_ids) {
+			fo.failed |= parts
+		}
+	}
+	return h.fatal == .None
+}
+
+@(private = "file")
+eval_leaf_list :: #force_inline proc(
+	h: ^Checker,
+	fo: ^Factored_Open,
+	fo_idx: int,
+	leaves: []Factor_Leaf,
+	t: tape.Token,
+	cur_key: string,
+	cur_owned: bool,
+	elem_idx: u64,
+	collect: bool,
+	rec_first, probed: ^bool,
+	$XML: bool,
+) -> bool #no_bounds_check {
+	f := fo.factor
+	for fl in leaves {
+		if !charge_step_one(h) { return false }
+		if judged(fo, fl.parts) { continue }
+		l := &h.plan.leaves[fl.leaf - 1]
+		fails: rules.Failures
+		when XML {
+			xml_handled, resolved_rec_idx, pfails := xml_preflight_factored_leaf(h, fl.leaf, fo.owner, t)
+			if h.fatal != .None { return false }
+			if xml_handled {
+				if resolved_rec_idx >= 0 {
+					if !eval_xml_resolved(h, fo, fo_idx, resolved_rec_idx, fl.parts, fl.sites, t, true, collect, rec_first, probed) {
+						return false
+					}
+					continue
+				}
+				fails = pfails
+			} else {
+				fails = eval_scalar_leaf(h, l, t)
+				if h.fatal != .None { return false }
+				if .Wrong_Kind in fails && h.is_xml && t.kind == .String {
+					fails = eval_xml_scalar_leaf(h, l, t, fails)
+					if h.fatal != .None { return false }
+				}
+				if fails == {} && h.plan.has_xml_ids && t.kind != .Null {
+					if role := rules.leaf_id_role(l); role != .None {
+						commit := (fl.parts & ~f.no_emit_mask) != 0 && f.direct_errors && !xml_in_speculative_scope(h)
+						if !xml_record_factored_leaf_id(h, role, t, fo.owner, commit) {
+							if h.fatal != .None { return false }
+							fails += {.Not_Unique}
+						}
+					}
+				}
+			}
+		} else {
+			fails = eval_scalar_leaf(h, l, t)
+			if h.fatal != .None { return false }
+		}
+		if fails != {} {
+			fo.failed |= fl.parts
+			if (fl.parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, rec_first, probed) {
+				factored_note_leaf_fails(h, fo, l, fails, t.lo, false, fl.sites, 0, cur_key, cur_owned, elem_idx, true, rec_first)
+				if h.fatal != .None { return false }
+			}
+		}
+	}
+	return true
+}
+
 @(private)
 factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doomed: bool) #no_bounds_check {
 	fm := fo.active_member
@@ -329,19 +423,8 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 		}
 	}
 
-	for fl in fm.leaves {
-		if !charge_step_one(h) { return true }
-		if judged(fo, fl.parts) { continue }
-		l := &h.plan.leaves[fl.leaf - 1]
-		fails := eval_scalar_leaf(h, l, t)
-		if h.fatal != .None { return true }
-		if fails != {} {
-			fo.failed |= fl.parts
-			if (fl.parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, &rec_first, &probed) {
-				factored_note_leaf_fails(h, fo, l, fails, t.lo, false, fl.sites, 0, cur_key, cur_owned, elem_idx, true, &rec_first)
-				if h.fatal != .None { return true }
-			}
-		}
+	if !eval_leaf_list(h, fo, fo_idx, fm.leaves, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed, false) {
+		return true
 	}
 
 	if len(fm.choices) > 0 {
@@ -481,92 +564,6 @@ factored_scalar_xml :: #force_no_inline proc(
 	rec_first_in, probed_in: bool,
 ) -> (doomed: bool) #no_bounds_check {
 	rec_first, probed := rec_first_in, probed_in
-	eval_xml_resolved :: proc(
-		h: ^Checker,
-		fo: ^Factored_Open,
-		fo_idx: int,
-		rec_idx: i32,
-		parts: u64,
-		sites: []Member_Site,
-		t: tape.Token,
-		skip_root_xsi, collect: bool,
-		rec_first, probed: ^bool,
-	) -> bool {
-		f := fo.factor
-		commit_ids := (parts & ~f.no_emit_mask) != 0 && f.direct_errors && !xml_in_speculative_scope(h)
-		if (parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, rec_first, probed) {
-			guard, mark, outer_kw, cs_ok := choice_sink_enter(h, fo, fo_idx)
-			if !cs_ok { return false }
-			passed := xml_factored_resolved_passes(h, rec_idx, fo.owner, t, emit = true, skip_root_xsi = skip_root_xsi, commit_ids = commit_ids)
-			choice_sink_leave(h, guard)
-			if !passed {
-				fo.failed |= parts
-				finish_choice_span(h, fo, mark, outer_kw, sites, collect, rec_first)
-			}
-		} else {
-			if !xml_factored_resolved_passes(h, rec_idx, fo.owner, t, emit = false, skip_root_xsi = skip_root_xsi, commit_ids = commit_ids) {
-				fo.failed |= parts
-			}
-		}
-		return h.fatal == .None
-	}
-
-	eval_leaf_list :: proc(
-		h: ^Checker,
-		fo: ^Factored_Open,
-		fo_idx: int,
-		leaves: []Factor_Leaf,
-		t: tape.Token,
-		cur_key: string,
-		cur_owned: bool,
-		elem_idx: u64,
-		collect: bool,
-		rec_first, probed: ^bool,
-	) -> bool {
-		f := fo.factor
-		for fl in leaves {
-			if !charge_step_one(h) { return false }
-			if judged(fo, fl.parts) { continue }
-			l := &h.plan.leaves[fl.leaf - 1]
-			fails: rules.Failures
-			resolved_rec_idx := i32(-1)
-			xml_handled := false
-			xml_handled, resolved_rec_idx, fails = xml_preflight_factored_leaf(h, fl.leaf, fo.owner, t)
-			if h.fatal != .None { return false }
-			if xml_handled {
-				if resolved_rec_idx >= 0 {
-					if !eval_xml_resolved(h, fo, fo_idx, resolved_rec_idx, fl.parts, fl.sites, t, true, collect, rec_first, probed) {
-						return false
-					}
-					continue
-				}
-			} else {
-				fails = eval_scalar_leaf(h, l, t)
-				if h.fatal != .None { return false }
-				if .Wrong_Kind in fails && h.is_xml && t.kind == .String {
-					fails = eval_xml_scalar_leaf(h, l, t, fails)
-					if h.fatal != .None { return false }
-				}
-				if fails == {} && h.plan.has_xml_ids && t.kind != .Null {
-					if role := rules.leaf_id_role(l); role != .None {
-						commit := (fl.parts & ~f.no_emit_mask) != 0 && f.direct_errors && !xml_in_speculative_scope(h)
-						if !xml_record_factored_leaf_id(h, role, t, fo.owner, commit) {
-							if h.fatal != .None { return false }
-							fails += {.Not_Unique}
-						}
-					}
-				}
-			}
-			if fails != {} {
-				fo.failed |= fl.parts
-				if (fl.parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, rec_first, probed) {
-					factored_note_leaf_fails(h, fo, l, fails, t.lo, false, fl.sites, 0, cur_key, cur_owned, elem_idx, true, rec_first)
-					if h.fatal != .None { return false }
-				}
-			}
-		}
-		return true
-	}
 
 	bypass_tbl := false
 	if fm.table != nil {
@@ -587,12 +584,12 @@ factored_scalar_xml :: #force_no_inline proc(
 			return true
 		}
 	} else if bypass_tbl {
-		if !eval_leaf_list(h, fo, fo_idx, fm.table_leaves, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed) {
+		if !eval_leaf_list(h, fo, fo_idx, fm.table_leaves, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed, true) {
 			return true
 		}
 	}
 
-	if !eval_leaf_list(h, fo, fo_idx, fm.leaves, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed) {
+	if !eval_leaf_list(h, fo, fo_idx, fm.leaves, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed, true) {
 		return true
 	}
 

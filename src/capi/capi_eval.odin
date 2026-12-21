@@ -134,7 +134,7 @@ prepare_eval :: proc(
 			parts := [2]string{"unresolved external source: ", d.name}
 			return prep, {code = .Query_Runtime, at = tape.NO_BYTE, message = arena_cstring_parts(a, parts[:], "unresolved external source")}
 		}
-		ab_bytes, bok := c_bytes(out_ptr, out_len)
+		ab_bytes, bok := c_bytes(out_ptr, out_len, allow_null = true)
 		if !bok {
 			return prep, err_static(.Invalid_Arg, "resolver returned invalid buffer or length")
 		}
@@ -289,7 +289,7 @@ where_value_emit :: proc(
 			w.err_query_kind = .Exceeded
 			return .Failed
 		}
-		pl, pl_ok = query.value_place(&w.h, prov_v)
+		pl, pl_ok = query.value_place(prov_v)
 	}
 
 	ptr_len := u64(0)
@@ -577,46 +577,78 @@ stury_query_eval :: proc "c" (
 
 // ---- Multi-mode document diff (`stury_diff`)
 
+@(private = "file", require_results)
+write_doc_node_json :: proc(h: ^query.Heap, out: ^[dynamic]u8, doc_val: query.Value, at: tape.Node_Index) -> query.Status {
+	if doc_val.kind == .Node {
+		d := (^query.Doc_Block)(doc_val.p)
+		if at == tape.NO_NODE || uint(at) >= uint(len(d.doc.nodes)) {
+			return query.write_json(h, out, query.NULL)
+		}
+		v := query.node_at(h, d, at) or_return
+		defer query.release(h, v)
+		return query.write_json(h, out, v)
+	}
+	if at == tape.ROOT && doc_val.kind != .Absent {
+		return query.write_json(h, out, doc_val)
+	}
+	return query.write_json(h, out, query.NULL)
+}
+
+@(private = "file")
+map_diff_heap_err :: proc(a: ^Arena, h: ^query.Heap) -> Err {
+	#partial switch h.err.kind {
+	case .Memory:
+		return err_static(.No_Memory, "out of memory")
+	case .Depth, .Budget:
+		return {code = .Budget, at = tape.NO_BYTE, message = arena_cstring(a, query.error_summary(&h.err, "budget exceeded"), "budget exceeded")}
+	}
+	return {code = .Query_Runtime, at = tape.NO_BYTE, message = arena_cstring(a, query.error_summary(&h.err), "query failed")}
+}
+
 @(private = "file")
 serialize_diff_changes_json :: proc(
+	a: ^Arena,
 	buf: ^[dynamic]u8,
 	old_doc, new_doc: ^tape.Document,
 	changes: []ops_diff.Change,
 	alloc: runtime.Allocator,
-) -> runtime.Allocator_Error {
+) -> Err {
 	h: query.Heap
 	query.heap_init(&h, alloc)
 	defer query.heap_destroy(&h)
 	old_val, ost := query.document_value(&h, old_doc^, owned = false)
-	if ost != .Ok { return .Out_Of_Memory }
+	if ost != .Ok { return map_diff_heap_err(a, &h) }
 	defer query.release(&h, old_val)
 	new_val, nst := query.document_value(&h, new_doc^, owned = false)
-	if nst != .Ok { return .Out_Of_Memory }
+	if nst != .Ok { return map_diff_heap_err(a, &h) }
 	defer query.release(&h, new_val)
 
-	engine.jb_byte(buf, '[') or_return
+	if engine.jb_byte(buf, '[') != nil { return err_static(.No_Memory, "out of memory") }
 	for ch, i in changes {
-		if i > 0 { engine.jb_byte(buf, ',') or_return }
-		engine.jb_byte(buf, '{') or_return
+		if i > 0 {
+			if engine.jb_byte(buf, ',') != nil { return err_static(.No_Memory, "out of memory") }
+		}
+		if engine.jb_byte(buf, '{') != nil { return err_static(.No_Memory, "out of memory") }
 		first := true
-		engine.jb_key(buf, &first, "path") or_return
-		engine.jb_steps(buf, ch.path) or_return
-		engine.jb_field_str(buf, &first, "op", engine.DIFF_OP_NAMES[ch.op]) or_return
+		if engine.jb_key(buf, &first, "path") != nil { return err_static(.No_Memory, "out of memory") }
+		if engine.jb_steps(buf, ch.path) != nil { return err_static(.No_Memory, "out of memory") }
+		if engine.jb_field_str(buf, &first, "op", engine.DIFF_OP_NAMES[ch.op]) != nil { return err_static(.No_Memory, "out of memory") }
 		if ch.op != .Added {
-			engine.jb_key(buf, &first, "old") or_return
-			if query.write_document_node_json(&h, buf, old_val, ch.old_node) != .Ok {
-				return .Out_Of_Memory
+			if engine.jb_key(buf, &first, "old") != nil { return err_static(.No_Memory, "out of memory") }
+			if write_doc_node_json(&h, buf, old_val, ch.old_node) != .Ok {
+				return map_diff_heap_err(a, &h)
 			}
 		}
 		if ch.op != .Removed {
-			engine.jb_key(buf, &first, "new") or_return
-			if query.write_document_node_json(&h, buf, new_val, ch.new_node) != .Ok {
-				return .Out_Of_Memory
+			if engine.jb_key(buf, &first, "new") != nil { return err_static(.No_Memory, "out of memory") }
+			if write_doc_node_json(&h, buf, new_val, ch.new_node) != .Ok {
+				return map_diff_heap_err(a, &h)
 			}
 		}
-		engine.jb_byte(buf, '}') or_return
+		if engine.jb_byte(buf, '}') != nil { return err_static(.No_Memory, "out of memory") }
 	}
-	return engine.jb_byte(buf, ']')
+	if engine.jb_byte(buf, ']') != nil { return err_static(.No_Memory, "out of memory") }
+	return err_ok()
 }
 
 @(export)
@@ -647,8 +679,8 @@ stury_diff :: proc "c" (
 		defer ops_diff.destroy_result(&dres)
 		if dres.partial  { return err_static(.Unsupported, "cannot diff partial documents") }
 		if dres.too_deep { return err_static(.Budget, "document nesting exceeds diff depth limit") }
-		if serialize_diff_changes_json(&buf, old_doc, new_doc, dres.changes, heap_alloc) != nil {
-			return err_static(.No_Memory, "out of memory")
+		if serr := serialize_diff_changes_json(a, &buf, old_doc, new_doc, dres.changes, heap_alloc); serr.code != .Ok {
+			return serr
 		}
 		return finish_arena_out(a, buf[:], {}, out_json, out_json_len, nil)
 

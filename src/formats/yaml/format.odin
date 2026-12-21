@@ -49,7 +49,7 @@ FACTS :: tape.COMMENTS + {.Tag, .Anchor, .Alias, .Style, .Directive}
 // object close under `.Last`/`.Refuse`, plain unflagged `.Number` tokens (`Number_Spelling.Plain == 0`) are strict
 // RFC 8259 JSON numbers, and inputs are UTF-8 text.
 @(private)
-CAPS :: tape.Caps{.Json_Numbers}
+CAPS :: tape.Caps{.Json_Numbers, .Preserve_Float}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
@@ -111,6 +111,10 @@ BLOCK_INDENT_MASK :: u16((0x1F << 6) | (0x3 << 14))
 @(private)
 MAX_BLOCK_INDENT :: 127
 
+// Maximum byte length of an implicit YAML key.
+@(private)
+KEY_MAX :: 1024
+
 // Flag on `Number_Spelling.Block_Num` (bit 5, free of `SPELLING_SHARED`, `TEXT_STYLE`, `NUMBER_KIND`, and
 // `BLOCK_INDENT_MASK`) marking a YAML 1.1 legacy `0[0-7_]+` octal block scalar.
 @(private)
@@ -147,12 +151,6 @@ Number_Spelling :: enum u16 {
 #assert(u16(max(Number_Spelling)) <= tape.NUMBER_KIND)
 #assert(BLOCK_INDENT_MASK & (tape.SPELLING_SHARED | tape.TEXT_STYLE | tape.NUMBER_KIND | BLOCK_NUM_OCTAL) == 0)
 #assert(BLOCK_NUM_OCTAL & (tape.SPELLING_SHARED | tape.TEXT_STYLE | tape.NUMBER_KIND) == 0)
-
-@(private)
-text_style_of :: #force_inline proc "contextless" (spelling: u16) -> tape.Style {
-	k := (spelling & tape.TEXT_STYLE) >> tape.TEXT_STYLE_SHIFT
-	return tape.Style(u16(tape.Style.Plain) + (0 if k == 7 else k))
-}
 
 @(private)
 is_block_scalar_style :: #force_inline proc "contextless" (s: tape.Style) -> bool {
@@ -207,22 +205,51 @@ bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 }
 
 @(private)
-is_flow :: #force_inline proc "contextless" (doc: ^tape.Document, n: tape.Node) -> bool {
+is_flow :: #force_inline proc "contextless" (n: tape.Node) -> bool {
 	return n.spelling & tape.CONTAINER_STYLE == STYLE_FLOW
 }
 
-// The offset just past container `at` of `doc` in `doc.src`. Handles in-order containers iteratively as well as
-// out-of-order children emitted by aliases and `<<` merge keys, with a fixed local unwind stack so deep chains cannot
-// grow the native call stack.
+// The offset just past container `at` of `doc` in `doc.src`. Handles in-order containers without allocating the
+// alias unwind stack, delegating out-of-order / merge / dropped documents to `close_end_slow`.
 @(private)
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	if at == tape.ROOT {
+		if .Stopped in doc.flags && doc.root_close == 0 {
+			return 0, false
+		}
 		return doc.root_close, true
 	}
 	if .Held in doc.flags {
 		return 0, false
 	}
-	ordered := .Alias not_in doc.present && doc.format != &FORMATS[.Yaml_Merge]
+	if .Alias in doc.present || doc.format == &FORMATS[.Yaml_Merge] || .Dropped in doc.flags {
+		return close_end_slow(doc, at)
+	}
+	flows := 0
+	end: u64
+	j := at
+	for {
+		n := doc.nodes[j]
+		if n.kind <= .Plain {
+			_, tail := bounds(doc.src, n)
+			end = n.lo + u64(n.n) + u64(tail)
+			break
+		}
+		flow := is_flow(n)
+		if flow {
+			flows += 1
+		}
+		if n.n <= 1 {
+			end = n.lo + u64(flow)
+			break
+		}
+		j = tape.last_child(doc, j)
+	}
+	return past_flow_closes(doc.src, end, flows), true
+}
+
+@(private = "file")
+close_end_slow :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	Close_Frame :: struct {
 		aliases: int,
 		flows:   int,
@@ -239,21 +266,13 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 			end = n.lo + u64(n.n) + u64(tail)
 			break
 		}
-		flow := is_flow(doc, n)
+		flow := is_flow(n)
 		if flow {
 			flows += 1
 		}
 		if n.n <= 1 {
 			end = n.lo + u64(flow)
 			break
-		}
-		if ordered {
-			last := j + 1
-			for k := last; k < j + tape.Node_Index(n.n); k = tape.node_after(doc, k) {
-				last = k
-			}
-			j = last
-			continue
 		}
 		last, authored, aliases := j + 1, tape.NO_NODE, 0
 		floor := n.lo
@@ -267,13 +286,19 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 				authored, aliases, floor = k, 0, lo
 			}
 		}
-		if flow && (aliases > 0 || doc.format == &FORMATS[.Yaml_Merge]) {
+		if flow && (aliases > 0 || doc.format == &FORMATS[.Yaml_Merge] || .Dropped in doc.flags) {
 			end = flow_close_end(doc.src, n.lo)
 			flows -= 1
 			break
 		}
+		if .Dropped in doc.flags {
+			return 0, false
+		}
 		if aliases > 0 {
-			if authored == tape.NO_NODE || sp == len(unwind) {
+			if doc.format == &FORMATS[.Yaml_Merge] || sp == len(unwind) {
+				return 0, false
+			}
+			if authored == tape.NO_NODE {
 				end = past_aliases(doc.src, n.lo, aliases)
 				break
 			}
@@ -297,18 +322,29 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 }
 
 @(private = "file")
+skip_comment_after_ws :: #force_inline proc "contextless" (src: []u8, at: u64) -> (next: u64, skipped: bool) #no_bounds_check {
+	if at == 0 || is_white(src[at - 1]) || is_break(src[at - 1]) {
+		next = at
+		for next < u64(len(src)) && !is_break(src[next]) {
+			next += 1
+		}
+		return next, true
+	}
+	return at, false
+}
+
+@(private)
 past_flow_closes :: proc "contextless" (src: []u8, from: u64, flows: int) -> u64 #no_bounds_check {
 	at := from
 	for _ in 0 ..< flows {
 		bracket: for at < u64(len(src)) {
-			switch src[at] {
-			case ' ', '\t', '\r', '\n', ',':
+			b := src[at]
+			switch {
+			case is_white(b) || is_break(b) || b == ',':
 				at += 1
-			case '#':
-				if at == 0 || src[at - 1] == ' ' || src[at - 1] == '\t' || src[at - 1] == '\r' || src[at - 1] == '\n' {
-					for at < u64(len(src)) && src[at] != '\n' && src[at] != '\r' {
-						at += 1
-					}
+			case b == '#':
+				if next, ok := skip_comment_after_ws(src, at); ok {
+					at = next
 				} else {
 					at += 1
 					break bracket
@@ -329,15 +365,14 @@ past_aliases :: proc "contextless" (src: []u8, from: u64, count: int) -> u64 #no
 	for _ in 0 ..< count {
 		at := end
 		for at < u64(len(src)) {
-			switch src[at] {
-			case ' ', '\t', '\r', '\n', ',', ':', '?', '-', '<', '[', ']':
+			b := src[at]
+			if is_white(b) || is_break(b) || b == ',' || b == ':' || b == '?' || b == '-' || b == '<' || b == '[' || b == ']' {
 				at += 1
 				continue
-			case '#':
-				if at == 0 || src[at - 1] == ' ' || src[at - 1] == '\t' || src[at - 1] == '\r' || src[at - 1] == '\n' {
-					for at < u64(len(src)) && src[at] != '\n' && src[at] != '\r' {
-						at += 1
-					}
+			}
+			if b == '#' {
+				if next, ok := skip_comment_after_ws(src, at); ok {
+					at = next
 					continue
 				}
 			}
@@ -349,7 +384,7 @@ past_aliases :: proc "contextless" (src: []u8, from: u64, count: int) -> u64 #no
 		at += 1
 		for at < u64(len(src)) {
 			b := src[at]
-			if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == '[' || b == ']' || b == '{' || b == '}' {
+			if is_white(b) || is_break(b) || is_flow_indicator(b) {
 				break
 			}
 			at += 1
@@ -367,48 +402,87 @@ past_aliases :: proc "contextless" (src: []u8, from: u64, count: int) -> u64 #no
 	return end
 }
 
+// Skips a quoted scalar starting at `src[i]` (`'` or `"`), handling `\"`/`\\` and `''` escapes.
+// When `stop_break` is true, stops and returns `ok = false` on line breaks.
+@(private)
+flow_skip_quoted :: #force_inline proc "contextless" (src: []u8, i, n: u64, stop_break: bool) -> (next: u64, ok: bool) #no_bounds_check {
+	q := src[i]
+	j := i + 1
+	for j < n {
+		b := src[j]
+		if stop_break && is_break(b) {
+			return j, false
+		}
+		if q == '"' && b == '\\' {
+			j = min(j + 2, n)
+			continue
+		}
+		if b == q {
+			if q == '\'' && j + 1 < n && src[j + 1] == '\'' {
+				j += 2
+				continue
+			}
+			return j + 1, true
+		}
+		j += 1
+	}
+	return j, false
+}
+
 // The byte past the closing bracket of the flow collection opening at `lo` in `src`.
 @(private)
 flow_close_end :: proc "contextless" (src: []u8, lo: u64) -> u64 #no_bounds_check {
+	n := u64(len(src))
 	depth := 0
 	at := lo
-	for at < u64(len(src)) {
+	quote_ok := true
+	for at < n {
 		c := src[at]
-		at += 1
 		switch c {
 		case '[', '{':
 			depth += 1
+			quote_ok = true
+			at += 1
 		case ']', '}':
 			depth -= 1
+			at += 1
 			if depth == 0 {
 				return at
 			}
-		case '"', '\'':
-			for at < u64(len(src)) {
-				b := src[at]
-				if c == '"' && b == '\\' {
-					at += 2
-					continue
-				}
-				if b == c {
-					if c == '\'' && at + 1 < u64(len(src)) && src[at + 1] == '\'' {
-						at += 2
-						continue
-					}
+			quote_ok = false
+		case ',', ':', '?', ' ', '\t', '\r', '\n':
+			quote_ok = true
+			at += 1
+		case '!', '&':
+			if quote_ok {
+				at += 1
+				for at < n && !is_white(src[at]) && !is_break(src[at]) && !is_flow_indicator(src[at]) {
 					at += 1
-					break
 				}
+			} else {
+				at += 1
+			}
+		case '"', '\'':
+			if quote_ok {
+				at, _ = flow_skip_quoted(src, at, n, false)
+				quote_ok = false
+			} else {
 				at += 1
 			}
 		case '#':
-			if at >= 2 && (src[at - 2] == ' ' || src[at - 2] == '\t' || src[at - 2] == '\r' || src[at - 2] == '\n') {
-				for at < u64(len(src)) && src[at] != '\n' && src[at] != '\r' {
-					at += 1
-				}
+			if next, ok := skip_comment_after_ws(src, at); ok {
+				at = next
+				quote_ok = true
+			} else {
+				at += 1
+				quote_ok = false
 			}
+		case:
+			quote_ok = false
+			at += 1
 		}
 	}
-	return min(at, u64(len(src)))
+	return min(at, n)
 }
 
 // Marks `.Styles` (and `.Dates` under YAML 1.1) on a built or scanned YAML document and records `.Style` (and `.Tag`

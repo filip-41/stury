@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -174,7 +175,7 @@ filter_collect_branch_object_values :: proc(fc: ^Filter_Checker, br: Filter_Bran
 	child_ids := make([dynamic]rules.Node_Index, 0, 4, fc.scratch)
 	for name in member_names {
 		clear(&child_ids)
-		if resolve_branch_member(d, br, name, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true) { continue }
+		if resolve_branch_member(d, br, name, &fc.regex_cache, fc.out_alloc, &child_ids, fail_open = true, strict_dependents = true) { continue }
 		if _, opened := filter_expand_into(fc, child_ids[:], out); opened { return true }
 	}
 	if !any_closed {
@@ -277,25 +278,15 @@ filter_collect_branch_member_candidates :: proc(d: ^rules.Description, br: Filte
 
 // ---- Error formatting and deduplication
 
-// Whether `s` reads back as a bare `.name` identifier: ASCII letter or `_` first, then letters, digits, or `_`.
-is_simple_ident :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 { return false }
-	for c, i in transmute([]u8)s {
-		letter := (c | 0x20 >= 'a' && c | 0x20 <= 'z') || c == '_'
-		if !letter && (i == 0 || c - '0' >= 10) { return false }
-	}
-	return true
-}
-
 @(private = "file")
 append_step_label :: proc(sb: ^strings.Builder, lang: Filter_Lang, step: tape.Step, first_in_path := false) {
 	switch s in step {
 	case tape.Name:
 		if first_in_path && lang == .Sql {
-			if is_simple_ident(string(s)) { strings.write_string(sb, string(s)) } else { fmt.sbprintf(sb, "%q", string(s)) }
+			if spell.is_simple_ident(string(s)) { strings.write_string(sb, string(s)) } else { fmt.sbprintf(sb, "%q", string(s)) }
 			return
 		}
-		if first_in_path && lang == .Jq && !is_simple_ident(string(s)) { strings.write_byte(sb, '.') }
+		if first_in_path && lang == .Jq && !spell.is_simple_ident(string(s)) { strings.write_byte(sb, '.') }
 		append_step_text(sb, step, bracket_quote = true)
 	case tape.Index:
 		if first_in_path && lang == .Jq { strings.write_byte(sb, '.') }

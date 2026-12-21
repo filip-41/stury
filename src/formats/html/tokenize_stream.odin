@@ -1,8 +1,6 @@
 package html
 
-import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -35,43 +33,17 @@ tokenize_run_chunk :: #force_inline proc(
 ) -> u64 {
 	t: Tokenizer(H, STREAM)
 	when H == Html_Tree {
-		t.ctx = h.ctx
+		ctx := h.ctx
 	} else {
-		t.ctx = h.ctx_cache
+		ctx := h.ctx_cache
 	}
-	t.h = h
-	t.base = raw_data(src)
-	t.text_lo = start_at
-	t.judged = st.judged
-	t.in_foreign = st.in_foreign
-	t.attrs = t.inline[:]
-	t.allocator = allocator
-	t.last = st.last_buf[:st.last_n]
-	t.last_set = st.last_set
-	t.last_plain = st.last_plain
-	t.content = st.content
-	t.text_mode = content_mode(st.content)
-	t.tier = kernel.tier()
 	when STREAM {
 		t.stream = st
 		t.save_err_len = stream_err_len(h)
 		t.save_judged = st.judged
 		t.esc_lo = max(u64)
 	}
-	p := t.base[start_at:]
-	end := t.base[to:]
-	r: u64
-	switch st.content {
-	case .Data:          r = st_data(p, end, &t, on)
-	case .Rcdata:        r = st_rcdata(p, end, &t, on)
-	case .Rawtext:       r = st_rawtext(p, end, &t, on)
-	case .Script_Data:   r = st_script(p, end, &t, on)
-	case .Plaintext:     r = st_plaintext(p, end, &t, on)
-	case .Cdata_Section: r = st_cdata(p, end, &t, on)
-	}
-	delete(t.heap, t.allocator)
-	delete(t.hash, t.allocator)
-	return r
+	return tokenizer_run(&t, src, h, ctx, start_at, to, st.judged, st.in_foreign, st.last_buf[:st.last_n], st.last_set, st.last_plain, st.content, allocator, on)
 }
 
 // Feeds `[st.pos, to)` of window `src` into `tree`, pausing at `st.pos` when `!eof` without premature EOF
@@ -123,68 +95,23 @@ tokenize_chunk_with :: proc(
 }
 
 @(private)
-is_truncated_utf8 :: #force_inline proc "contextless" (q, end: [^]u8) -> bool #no_bounds_check {
-	avail := int(intrinsics.ptr_sub(end, q))
-	if avail >= 4 || avail <= 0 {
-		return false
-	}
-	c := q[0]
-	need: int
-	switch {
-	case c >= 0xC2 && c <= 0xDF: need = 2
-	case c >= 0xE0 && c <= 0xEF: need = 3
-	case c >= 0xF0 && c <= 0xF4: need = 4
-	case:                        return false
-	}
-	if avail >= need {
-		return false
-	}
-	if avail >= 2 {
-		c1 := q[1]
-		switch c {
-		case 0xE0: if c1 < 0xA0 || c1 > 0xBF { return false }
-		case 0xED: if c1 < 0x80 || c1 > 0x9F { return false }
-		case 0xF0: if c1 < 0x90 || c1 > 0xBF { return false }
-		case 0xF4: if c1 < 0x80 || c1 > 0x8F { return false }
-		case:      if c1 < 0x80 || c1 > 0xBF { return false }
-		}
-	}
-	if avail >= 3 && (q[2] < 0x80 || q[2] > 0xBF) {
-		return false
-	}
-	return true
-}
-
-@(private)
 ref_complete :: proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
 	q := p[1:]
-	if q >= end {
-		return false
-	}
+	if q >= end { return false }
 	if q[0] == '#' {
 		q = q[1:]
-		if q >= end {
-			return false
-		}
+		if q >= end { return false }
 		hex := q[0] | 0x20 == 'x'
 		if hex {
 			q = q[1:]
-			if q >= end {
-				return false
-			}
+			if q >= end { return false }
 		}
 		base := u8(16 if hex else 10)
-		for q < end && spell.HEX_NIBBLE[q[0]] < base {
-			q = q[1:]
-		}
+		for q < end && spell.HEX_NIBBLE[q[0]] < base { q = q[1:] }
 		return q < end
 	}
-	if CLASS[q[0]] & C_ALNUM == 0 {
-		return true
-	}
-	for q < end && CLASS[q[0]] & C_ALNUM != 0 {
-		q = q[1:]
-	}
+	if CLASS[q[0]] & C_ALNUM == 0 { return true }
+	for q < end && CLASS[q[0]] & C_ALNUM != 0 { q = q[1:] }
 	return q < end
 }
 

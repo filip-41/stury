@@ -84,7 +84,7 @@ shared_join_cache_build :: proc(
 		shared_join_cache_destroy(c)
 	}
 	slots, serr := make([]Shared_Join_Slot, len(s.joins), allocator)
-	if serr != nil || (len(s.joins) > 0 && len(slots) == 0) {
+	if serr != nil {
 		return nil, .Exceeded
 	}
 	c.slots = slots
@@ -123,36 +123,12 @@ shared_join_cache_build :: proc(
 			delete(rows)
 			return nil, cend
 		}
-		query.hash_index_init(&c.slots[ji].index, &c.h)
 		c.slots[ji].ready = true
-		tmp_run.ec.rows = tmp_tuple
-		for r, ri in rows {
-			if !tick_step(&tmp_run.ec) {
-				for rr in rows { query.release(&c.h, rr) }
-				delete(rows)
-				return nil, tmp_run.ec.end
-			}
-			tmp_tuple[right_idx] = r
-			k, kvalid, kok := eval_join_key(&tmp_run.ec, j.equi_keys, use_right = true)
-			if !kok {
-				for rr in rows { query.release(&c.h, rr) }
-				delete(rows)
-				return nil, tmp_run.ec.end
-			}
-			if kvalid {
-				ist := query.hash_index_add_ordinal(&c.slots[ji].index, k, query.ABSENT, u32(ri))
-				query.release(&c.h, k)
-				if ist != .Ok {
-					for rr in rows { query.release(&c.h, rr) }
-					delete(rows)
-					return nil, map_heap_end(&c.h)
-				}
-			}
-		}
+		iend := build_equi_index(&tmp_run, &c.slots[ji].index, rows[:], tmp_tuple, right_idx, j.equi_keys, use_right = true, freeze = true)
 		for r in rows { query.release(&c.h, r) }
 		delete(rows)
-		if query.hash_index_freeze(&c.slots[ji].index, drop_packed_rows = true) != .Ok {
-			return nil, map_heap_end(&c.h)
+		if iend != .Done {
+			return nil, iend
 		}
 	}
 	ok = true

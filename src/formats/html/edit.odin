@@ -13,8 +13,6 @@ import ops_write "stury:lib/ops/write"
 // Byte-preserving HTML5 editing over `edit.Overlay` and `markup.commit`.
 
 Overlay :: edit.Overlay
-Handle :: edit.Handle
-Edit_Value :: edit.Edit_Value
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
@@ -70,13 +68,13 @@ commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, al
 	read_ons := collect_read_ons(ov, ov.allocator) or_return
 	defer destroy_read_ons(&read_ons, ov.allocator)
 
-	sync_state: edit.Base_Ref_Attr_Sync
-	edit.sync_base_ref_attrs(&sync_state, ov, true, allocator) or_return
-	defer edit.restore_base_ref_attrs(ov, &sync_state)
+	sync_state: markup.Base_Ref_Attr_Sync
+	markup.sync_base_ref_attrs(&sync_state, ov, true, allocator) or_return
+	defer markup.restore_base_ref_attrs(ov, &sync_state)
 
 	if len(read_ons) == 0 {
 		res = markup.commit(ov, &mspec, eff_opts, allocator) or_return
-		edit.restore_base_ref_attrs(ov, &sync_state)
+		markup.restore_base_ref_attrs(ov, &sync_state)
 		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, false); rerr != nil {
 			edit.destroy_commit_result(&res)
 			return {}, rerr
@@ -95,18 +93,18 @@ commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, al
 				return {}, cerr
 			}
 		}
-		edit.restore_base_ref_attrs(ov, &sync_state)
+		markup.restore_base_ref_attrs(ov, &sync_state)
 		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, true); rerr != nil {
 			edit.destroy_commit_result(&res)
 			if keep {
-				edit.sync_base_ref_attrs(&sync_state, ov, true, allocator) or_return
+				markup.sync_base_ref_attrs(&sync_state, ov, true, allocator) or_return
 				continue
 			}
 			return {}, rerr
 		}
 		return res, nil
 	}
-	return {}, err
+	unreachable()
 }
 
 commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
@@ -118,9 +116,10 @@ commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Opti
 }
 
 @(private = "file")
-walk_fragment_with_opts :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, spec: Spec, opts: Options, allocator: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+html_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+	eb := (^Edit_Build_Ctx)(data)
 	if ctx.base != nil && ctx.base.ext != nil {
-		full := build(src, spec, opts, allocator) or_return
+		full := build(src, eb.spec, eb.opts, allocator) or_return
 		return edit.Fragment_Tape{full_doc = full, allocator = allocator}, nil
 	}
 	el_name, el_ns, el_owned := "div", Namespace.Html, false
@@ -130,16 +129,10 @@ walk_fragment_with_opts :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fra
 		el_owned = true
 	}
 	defer if el_owned { delete(el_name, allocator) }
-	d := build_fragment(src[range.lo:range.hi], {context_name = el_name, context_namespace = el_ns}, opts, allocator) or_return
+	d := build_fragment(src[range.lo:range.hi], {context_name = el_name, context_namespace = el_ns}, eb.opts, allocator) or_return
 	out_ft, merr := edit.shift_fragment_tape(&d, range.lo, 1, 0, allocator)
 	if merr != nil { return {}, merr }
 	return out_ft, nil
-}
-
-@(private = "file")
-html_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
-	eb := (^Edit_Build_Ctx)(data)
-	return walk_fragment_with_opts(src, range, ctx, eb.spec, eb.opts, allocator)
 }
 
 @(private = "file")
@@ -246,7 +239,7 @@ check_delta_edits :: proc(doc: ^tape.Document, container: tape.Node_Index, d: ^e
 
 @(private = "file")
 check_replaced_subtree :: proc(ov: ^Overlay, root_n: ^edit.Edit_Node) -> Edit_Error {
-	stack := make([dynamic]Handle, 0, 8, ov.allocator) or_return
+	stack := make([dynamic]edit.Handle, 0, 8, ov.allocator) or_return
 	defer delete(stack)
 	append(&stack, root_n.handle) or_return
 	for len(stack) > 0 {
@@ -352,14 +345,13 @@ html_spell_attr_val :: proc(_: rawptr, val: string, quote: u8, out: ^[dynamic]u8
 
 @(private = "file")
 spell_scalar_text_into :: proc(txt, ename: string, enclosing_raw, enclosing_keeps: bool, out: ^[dynamic]u8) -> edit.Error {
+	if enclosing_keeps && strings.has_prefix(txt, "\n") { append(out, '\n') or_return }
 	if !enclosing_raw || ename == "title" || ename == "textarea" {
-		if enclosing_keeps && strings.has_prefix(txt, "\n") { append(out, '\n') or_return }
 		return spell_html_escaped(txt, 0, out)
 	}
 	if !kernel.utf8_valid(transmute([]u8)txt) {
 		return edit.refuse(.Unspellable_Value, "HTML text must be valid UTF-8")
 	}
-	if enclosing_keeps && strings.has_prefix(txt, "\n") { append(out, '\n') or_return }
 	append(out, txt) or_return
 	return nil
 }
@@ -370,7 +362,7 @@ html_comment_valid_cb :: proc(body: string, _: bool) -> bool {
 }
 
 @(private = "file")
-html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
+html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
 	eb := (^Edit_Build_Ctx)(data)
 	build_opts := eb.opts if eb != nil else Options{}
 	if h == edit.NO_HANDLE && base_node == tape.NO_NODE { return nil }
@@ -443,7 +435,7 @@ html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tap
 		frag, ferr := build_fragment(transmute([]u8)s, {context_name = ename, context_namespace = enclosing_ns}, build_opts, sc_alloc)
 		if ferr != nil { return edit.refuse(.Unspellable_Value, "value cannot read back in target HTML element") }
 		defer tape.destroy(&frag)
-		again, aerr := write_unverified(&frag, {}, sc_alloc)
+		again, aerr := write_unverified(&frag, {}, sc_alloc, escape_attrs = true, start_ns = enclosing_ns)
 		if aerr != nil { return edit.refuse(.Unspellable_Value, "value does not round-trip in target HTML element") }
 		defer delete(again, sc_alloc)
 		if string(again) != s { return edit.refuse(.Unspellable_Value, "value reads back as different HTML elements in target context") }
@@ -453,7 +445,7 @@ html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tap
 }
 
 @(private)
-scalar_edit_val_str :: proc(v: ^Edit_Value, buf: []u8) -> string {
+scalar_edit_val_str :: proc(v: ^edit.Edit_Value, buf: []u8) -> string {
 	#partial switch v.kind {
 	case .String, .Number_Text, .Raw: return v.text
 	case .True:                       return "true"

@@ -109,7 +109,7 @@ record_frame_delim_window :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.
 			}
 			when SEQ {
 				when S == .Json5 {
-					if more && r.src[r.pos] >= 0xc2 && n - r.pos < 3 {
+					if more && json5_ws_cut(r.src[r.pos], n - r.pos) {
 						return
 					}
 				}
@@ -182,7 +182,24 @@ record_frame_concat :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.No_Hoo
 	}
 	if q == end {
 		if tape.window_more(r) {
-			r.pos = u64(intrinsics.ptr_sub(kernel.skip_ws(base[r.pos:], end), base))
+			when S == .Json {
+				r.pos = n
+			} else {
+				// Advance past whitespace and closed comments; stop only at an unterminated `//` comment touching `end`.
+				cur := base[r.pos:]
+				for {
+					cur = skip_white_spec(cur, end, S)
+					if cur >= end || cur[0] != '/' {
+						break
+					}
+					next, _, kind := skip_comment(cur, end, S)
+					if kind != .None || cur[1] == '/' && next >= end {
+						break
+					}
+					cur = next
+				}
+				r.pos = u64(intrinsics.ptr_sub(cur, base))
+			}
 		} else {
 			r.pos, r.at = n, .Done
 		}
@@ -294,7 +311,7 @@ frame_pass :: proc(r: ^Records, w: ^Walk($S, hook.No_Hooks, $LAX, hook.NO_HOOKS_
 		left := w.steps[0]
 	}
 	lo := u64(intrinsics.ptr_sub(kernel.skip_ws(base[r.pos:], base[n:]), base))
-	res := record_walk(r, w, lo, base[n:], tape.read_depth(r.opts) - depth, &none, &regs, allocator, &ctx, false, hook.no_hook, r.opts.budget.nodes)
+	res := record_walk(r, w, lo, base[n:], tape.read_depth(r.opts) - depth, &none, &regs, allocator, &ctx, false, hook.no_hook, r.opts.budget.steps, r.opts.budget.nodes)
 	if u8(res) != 0 || tape.window_more(r) && u64(res) >> 16 == n {
 		when LAX {
 			w.steps[0] = left
@@ -397,7 +414,7 @@ piece_cut :: proc "contextless" (src: []u8, res: hook.Walk_Result, $S: Spec) -> 
 			return true
 		}
 		when S != .Json {
-			return u8(res) == u8(tape.Fault_Kind.Bad_Char) && (src[at] == '/' && at + 1 == n || S == .Json5 && src[at] >= 0xc2 && n - at < 3)
+			return u8(res) == u8(tape.Fault_Kind.Bad_Char) && (src[at] == '/' && at + 1 == n || S == .Json5 && json5_ws_cut(src[at], n - at))
 		}
 	}
 	return false
@@ -435,17 +452,13 @@ element_gap :: #force_inline proc "contextless" (p, end: [^]u8, $S: Spec) -> [^]
 #assert(size_of(Walk(.Json5, hook.Member_Key, true, hook.NO_HOOKS_CAPS)) == size_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)))
 #assert(offset_of(Walk(.Json5, hook.Member_Key, true, hook.NO_HOOKS_CAPS), gaps) == offset_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS), gaps))
 
-// The level of the root object, as the walk's states name a container: its depth and its kind bit.
-@(private)
-MEMBER_LEVEL :: u64(1 << 1 | 1)
-
 // Walks the key of the member at `at` for hook `h`, which stops on it, and returns the walk's result.
 @(private)
 key_walk :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.Member_Key, $LAX, $C), at: u64, h: ^hook.Member_Key, regs: ^hook.Regs) -> hook.Walk_Result {
 	stack: [2]u32
 	walk_attach_temp(r, w, stack[:], h, regs, tape.read_depth(r.opts), true)
 	w.depth = min(w.limit, WALK_LEVELS)
-	res := enter_member(raw_data(r.src)[at:], raw_data(r.src)[len(r.src):], MEMBER_LEVEL, indent_start(w), w, regs.a, regs.b, regs.c, GAP_OFF, hook.member_key_hook)
+	res := enter_member(raw_data(r.src)[at:], raw_data(r.src)[len(r.src):], 1 << 1 | 1, indent_start(w), w, regs.a, regs.b, regs.c, GAP_OFF, hook.member_key_hook)
 	walk_detach(w)
 	return res
 }

@@ -240,6 +240,12 @@ number_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s:
 	return "", false, .Not_Number
 }
 
+// Returns normalized decimal text and status for numeric `v` (distinguishing `.Out_Of_Memory` from `.Not_Number`).
+@(require_results)
+value_number_text_ex :: #force_inline proc(v: Value, buf: []u8, allocator := context.allocator) -> (s: string, owned: bool, status: Number_Status) {
+	return number_text_ex(v, buf, allocator)
+}
+
 // Returns normalized decimal text for numeric `v`. `buf` is caller scratch; when `owned == true` the caller must
 // `delete(s, allocator)`, and when `owned == false` `s` may borrow `doc.src`, `v`, or `buf`.
 @(require_results)

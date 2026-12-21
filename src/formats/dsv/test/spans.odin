@@ -9,12 +9,11 @@ import "stury:testkit"
 // text's end.
 @(private = "file")
 past_record :: proc(src: []u8, lo: int, quotes: bool) -> int {
-	quoted := false
+	if quotes {
+		return min(dsv.csv_record_end(src, lo) + 1, len(src))
+	}
 	for i := lo; i < len(src); i += 1 {
-		switch {
-		case quotes && src[i] == '"':
-			quoted = !quoted
-		case !quoted && src[i] == '\n':
+		if src[i] == '\n' {
 			return i + 1
 		}
 	}

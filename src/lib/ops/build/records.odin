@@ -299,7 +299,7 @@ records_next :: #force_inline proc(r: ^tape.Records, out: []tape.Record, format:
 // true, `r.block` continues bumping without resetting prior chunks, and `lent_inout` preserves the reusable node room
 // across chunks on the same worker. Returns how many slots it filled.
 @(require_results)
-records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, rewalk: Rewalk, $bound: proc "contextless" (src: []u8, depth: u64) -> u64, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk, doc_alloc := runtime.Allocator{}, keep_block := false, lent_inout: ^[]tape.Node = nil) -> (n: int) {
+records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, rewalk: Rewalk, $bound: proc "contextless" (src: []u8, depth: u64) -> u64, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk, doc_alloc := runtime.Allocator{}, keep_block := false, lent_inout: ^[]tape.Node = nil, held_bytes: proc "contextless" (r: ^tape.Records) -> u64 = nil) -> (n: int) {
 	defer tape.records_window_end(r)
 	if refused := scan_refused(format, r.opts, demand); refused != nil {
 		records_stop(r, refused)
@@ -331,6 +331,10 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 		allocator, scratch := hook.read_budget(&m, r.opts, block)
 		budget := &m.main if has_mem_budget else nil
 		lo, cut, framed := frame(r, allocator)
+		if has_mem_budget && held_bytes != nil {
+			rem := r.opts.budget.memory - min(held_bytes(r), r.opts.budget.memory)
+			m.main.limit, m.scratch.limit = rem, rem
+		}
 		if !framed {
 			if next_n, skipped := records_gap(r, &m.main, out, docs, n, tape.Document{}, false); skipped {
 				n = next_n
@@ -434,6 +438,27 @@ quarantine_record :: proc(r: ^tape.Records, rec: tape.Record) -> bool {
 @(private, cold, optimization_mode = "favor_size")
 records_stop :: proc "contextless" (r: ^tape.Records, err: tape.Error) {
 	r.key, r.err, r.at = {}, err, .Done
+}
+
+// Frees every non-nil retired slab backing buffer and clears `slabs`.
+free_retired_slabs :: proc(slabs: ^[dynamic][]u8, alloc: runtime.Allocator) {
+	for s in slabs^ {
+		if raw_data(s) != nil {
+			free(raw_data(s), alloc)
+		}
+	}
+	clear(slabs)
+}
+
+// Sums non-negative logical row counts across `items[lo:hi]` (clamped to slice bounds).
+columnar_total_rows :: proc "contextless" (items: []$T, lo, hi: int, $row_len: proc "contextless" (item: ^T) -> i64) -> u64 {
+	l := clamp(lo, 0, len(items))
+	h := clamp(hi, l, len(items))
+	total := u64(0)
+	for i in l ..< h {
+		total += u64(max(row_len(&items[i]), 0))
+	}
+	return total
 }
 
 // Moves the nodes of `doc`, built in a lent room, to a block of their own.

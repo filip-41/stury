@@ -58,12 +58,12 @@ dense_route :: proc "contextless" (doc: ^tape.Document, opts: Write_Options) -> 
 		return nil
 	}
 	root := doc.nodes[0]
-	if root.kind < .Array || int(root.n) != len(doc.nodes) || doc.root_close > u64(len(doc.src)) || root.lo >= doc.root_close {
+	if root.kind < .Array || root.spelling & tape.CONTAINER_PARTIAL != 0 || u64(root.n) != u64(len(doc.nodes)) || doc.root_close > u64(len(doc.src)) || root.lo >= doc.root_close {
 		return nil
 	}
 	src := doc.src[root.lo:doc.root_close]
-	nodes := len(doc.nodes)
-	if len(src) < DENSE_BYTES_PER_NODE * nodes && (len(src) < DENSE_BYTES_PER_NODE_BLANK * nodes || dense_sample(src)) {
+	nodes := u64(len(doc.nodes))
+	if u64(len(src)) < u64(DENSE_BYTES_PER_NODE) * nodes && (u64(len(src)) < u64(DENSE_BYTES_PER_NODE_BLANK) * nodes || dense_sample(src)) {
 		return src
 	}
 	return nil
@@ -90,21 +90,22 @@ dense_sample :: proc "contextless" (src: []u8) -> bool {
 // inside a string, and so its string state is owed to whoever runs the next block with a space.
 @(private)
 dense_run :: #force_inline proc "contextless" ($T: kernel.Tier, out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $MODE: Dense_Mode) -> (w, i: int, escapes: u64) #no_bounds_check {
+	next_in_string :: #force_inline proc "contextless" (quotes: u64, in_string: ^u64) -> u64 {
+		inside := kernel.prefix_xor(T, quotes) ~ in_string^
+		in_string^ = u64(i64(inside) >> 63)
+		return inside
+	}
 	in_string, odd := s.in_string, s.odd
 	for i = lo; i < hi; i += 64 {
 		b := kernel.load_block(src, i)
 		when MODE == .State {
 			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
 			escapes |= m[1]
-			quotes := m[0] &~ kernel.escaped(m[1], &odd)
-			inside := kernel.prefix_xor(T, quotes) ~ in_string
-			in_string = u64(i64(inside) >> 63)
+			_ = next_in_string(m[0] &~ kernel.escaped(m[1], &odd), &in_string)
 			continue
 		} else when MODE == .Sample {
 			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, ' ' + 1)})
-			quotes := m[0] &~ kernel.escaped(m[1], &odd)
-			inside := kernel.prefix_xor(T, quotes) ~ in_string
-			in_string = u64(i64(inside) >> 63)
+			inside := next_in_string(m[0] &~ kernel.escaped(m[1], &odd), &in_string)
 			w += int(intrinsics.count_ones(m[2] &~ inside))
 			continue
 		} else {
@@ -125,17 +126,17 @@ dense_run :: #force_inline proc "contextless" ($T: kernel.Tier, out: [^]u8, src:
 				drop = m[1]
 			} else {
 				m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, ' ' + 1)})
-				escapes |= m[1]
+				quotes: u64
 				when MODE == .Plain {
+					escapes |= m[1]
 					if escapes != 0 {
 						break
 					}
-					quotes := m[0]
+					quotes = m[0]
 				} else {
-					quotes := m[0] &~ kernel.escaped(m[1], &odd)
+					quotes = m[0] &~ kernel.escaped(m[1], &odd)
 				}
-				inside := kernel.prefix_xor(T, quotes) ~ in_string
-				in_string = u64(i64(inside) >> 63)
+				inside := next_in_string(quotes, &in_string)
 				drop = m[2] &~ inside
 			}
 			if drop == 0 {

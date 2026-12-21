@@ -54,8 +54,8 @@ BEYOND := [?][3]string {
 	{`"Pz4_Pg","Pz4_Pg==","YWJj"|base64url_decode`, "null", `"?>?>"
 "?>?>"
 "abc"`},
-	{`try ("Pz4/Pg"|base64url_decode) catch .`, "null", `"string (\"Pz4/Pg\") is not valid base64 data"`},
-	{`try ("a"|base64url_decode) catch .`, "null", `"string (\"a\") trailing base64 byte found"`},
+	{`try ("Pz4/Pg"|base64url_decode) catch .`, "null", `"string (\"Pz4/Pg\") is not valid base64url data"`},
+	{`try ("a"|base64url_decode) catch .`, "null", `"string (\"a\") trailing base64url byte found"`},
 	{`"_w"|base64url_decode`, "null", `"�"`},
 	{`3.14159|numfmt("%.2f"),numfmt("%e"),numfmt("%10.2f"),numfmt("%010.2f"),numfmt("%-8.1f|"),numfmt("%d"),numfmt("$%.2f%%")`, "null", `"3.14"
 "3.141590e+00"
@@ -266,6 +266,9 @@ false`},
 	{`"a👨‍👩‍👧‍👦🇵🇱b" | [grapheme_length, graphemes, grapheme_slice(1; 3), grapheme_slice(null; 2), grapheme_slice(-2; -1)]`, "null", `[4,["a","👨‍👩‍👧‍👦","🇵🇱","b"],"👨‍👩‍👧‍👦🇵🇱","a👨‍👩‍👧‍👦","🇵🇱"]`},
 	{`try (1 | graphemes) catch ., try (1 | grapheme_length) catch ., try (1 | grapheme_slice(0; 1)) catch .`, "null", `"graphemes input must be a string"` + "\n" + `"grapheme_length input must be a string"` + "\n" + `"grapheme_slice input must be a string"`},
 	{`try ("abc" | grapheme_slice("x"; 1)) catch .`, "null", `"grapheme_slice bounds must be integers or null"`},
+	{`[1,2] | try (.[-1e30] = 9) catch ., try (.[-1e30] |= . + 1) catch ., try setpath([-1e30,"a"]; 9) catch .`, "null", `"Out of bounds negative array index"` + "\n" + `"Out of bounds negative array index"` + "\n" + `"Out of bounds negative array index"`},
+	{`[1,2] | del(.[-0.5]), del(.[-1.5]), del(.[-0.0])`, "null", `[1,2]` + "\n" + `[1]` + "\n" + `[2]`},
+	{`[[1,2],[3,4]] | delpaths([[0,-0.5]]), delpaths([[-0.5,0]])`, "null", `[[1,2],[3,4]]` + "\n" + `[[2],[3,4]]`},
 }
 
 @(test)

@@ -194,12 +194,7 @@ fast_grow :: #force_no_inline proc(f: ^Fast_Out, buf, p: [^]u8, need, slop: int)
 			s := f.oom_scratch
 			return s, s, s
 		}
-		out := &f.out
-		if intrinsics.expect(out.size < slop, false) {
-			s := f.oom_scratch
-			return s, s, s
-		}
-		return out.buf, out.buf[out.cursor:], out.buf[out.size - slop:]
+		return fast_buf_state_out(&f.out, f.oom_scratch, slop)
 	}
 	out := &f.out
 	q: [^]u8
@@ -218,11 +213,11 @@ fast_grow :: #force_no_inline proc(f: ^Fast_Out, buf, p: [^]u8, need, slop: int)
 		out.err = .Out_Of_Memory
 		out.cursor = 0
 	}
-	if intrinsics.expect(q == nil || out.err != nil || out.size < slop, false) {
+	if intrinsics.expect(q == nil, false) {
 		s := f.oom_scratch
 		return s, s, s
 	}
-	return out.buf, q, out.buf[out.size - slop:]
+	return fast_buf_state_out(out, f.oom_scratch, slop)
 }
 
 // Refreshes `(buf, p, limit, false)` after a refused sync write, avoiding stale pointers if `out.buf` moved or cleared.
@@ -341,4 +336,14 @@ fast_buf_sync :: #force_inline proc "contextless" (out: ^Out, buf, p: [^]u8) {
 	if out.err == nil {
 		out.cursor = int(intrinsics.ptr_sub(p, buf))
 	}
+}
+
+// Returns the OOM scratch cursor triple when `f.out.err != nil`; otherwise syncs `f.out.cursor` and returns `oom = false`.
+fast_sync_or_oom :: #force_inline proc "contextless" (f: ^Fast_Out, buf, p: [^]u8) -> (nbuf, np, nlimit: [^]u8, oom: bool) #no_bounds_check {
+	if intrinsics.expect(f.out.err != nil, false) {
+		sc := f.oom_scratch
+		return sc, sc, sc, true
+	}
+	f.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	return buf, p, nil, false
 }

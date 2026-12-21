@@ -55,12 +55,13 @@ Section_Frame :: struct {
 	parent_path, parent_out_path, parent_owner_sec, parent_dot_pref: string,
 	leaf_key:                                                        string,
 	span_lo, span_hi:                                                u64,
-	in_inline, inline_multiline, inline_is_obj:                      bool,
+	in_inline, inline_multiline, inline_is_obj, in_inline_delta:     bool,
 }
 
 @(private)
 Aot_Item :: struct {
 	lo, hi:  u64,
+	sec_idx: int,
 	deleted: bool,
 }
 
@@ -69,15 +70,6 @@ Member_Range :: struct {
 	lo, hi:     u64,
 	key_lo:     u64,
 	is_section: bool,
-}
-
-@(private)
-Toml_Inline_Item :: struct {
-	kn, vn:            tape.Node_Index,
-	head_lo, lo, hi:   u64,
-	key_lo, key_hi:    u64,
-	renamed_to:        string,
-	deleted, has_head: bool,
 }
 
 @(private)
@@ -119,33 +111,10 @@ section_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, 
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
 	for n, _ in handle_map.dynamic_iterate(&it) {
 		if n.state == .Replaced && n.has_edits && n.base != tape.NO_NODE && doc.nodes[n.base].role == .Value {
-			if n.base == tape.ROOT {
-				return false, nil
+			if len(cx.eol) == 0 && len(n.facts) > 0 {
+				cx.eol = edit.detect_eol(doc.src)
 			}
-			if n.val.kind == .Null || n.val.kind == .None {
-				return false, edit.refuse(.Unspellable_Value, "TOML has no null value")
-			}
-			if n.val.kind == .Raw {
-				validate_toml_raw_value(n.val.text, cx.spec, cx.opts.budget, scratch, n.base) or_return
-				base_kind := doc.nodes[n.base].kind
-				if (base_kind == .Object || base_kind == .Array) && tape.style(doc, n.base) != .Flow {
-					msg := "replacing a TOML array of tables requires reflow" if base_kind == .Array else "replacing a TOML header table requires reflow"
-					reflow_or_refuse(cx, msg, n.base) or_return
-					if cx.reflowed {
-						return true, nil
-					}
-				}
-				lo, hi, lok := edit.node_byte_span(doc, n.base)
-				if !lok {
-					return false, edit.refuse(.Bad_Handle, "cannot locate base value span")
-				}
-				edit.push_splice(cx.splices, lo, hi, transmute([]u8)n.val.text, n.base, subtree_only = true) or_return
-			} else {
-				emit_section_replace(cx, n.handle, n, {}) or_return
-				if cx.reflowed {
-					return true, nil
-				}
-			}
+			emit_section_replace(cx, n.handle, n, {}) or_return
 		}
 	}
 	return true, nil
@@ -204,32 +173,22 @@ section_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, 
 		}
 		copy(chk[4:], frag)
 		if verr := validate(chk[:4 + len(frag)], cx.spec, {budget = cx.opts.budget}, scratch); verr != nil {
-			return false, edit.convert_tape_error(verr)
+			err := verr
+			#partial switch &e in err {
+			case tape.Fault:    e.at = e.at - 4 if e.at >= 4 else 0
+			case tape.Exceeded: e.at = e.at - 4 if e.at >= 4 else 0
+			}
+			return false, edit.convert_tape_error(err)
 		}
 	}
 	return false, nil
 }
 
 @(private = "file")
-append_toml_comments :: proc(cx: ^Section_Cx, values: []string, padded, inline: bool, out: ^[dynamic]u8, node: tape.Node_Index, lo: u64 = 0, lead_space := true) -> edit.Error {
-	if inline && len(values) > 1 {
-		return edit.refuse(.Fact_No_Place, "a TOML line holds at most one inline comment", lo)
-	}
-	for line in values {
-		for c in transmute([]u8)line {
-			if (c < 0x20 && c != '\t') || c == 0x7F {
-				return edit.refuse(.Fact_No_Place, "TOML comment contains disallowed control byte", lo)
-			}
-		}
-		append(out, " #" if (inline && lead_space) else "#") or_return
-		if padded && len(line) > 0 {
-			append(out, ' ') or_return
-		}
-		append(out, line) or_return
-		if !inline {
-			append(out, cx.eol) or_return
-		}
-	}
+append_toml_comments :: proc(cx: ^Section_Cx, values: []string, padded, inline: bool, out: ^[dynamic]u8, lo: u64 = 0, lead_space := true) -> edit.Error {
+	edit.validate_comment_lines(values, inline, at = lo) or_return
+	pref := " #" if (inline && lead_space) else "#"
+	edit.append_comment_lines(out, values, padded, pref, nil, cx.eol, ended = !inline) or_return
 	return nil
 }
 
@@ -240,7 +199,9 @@ emit_inserted_head_comments :: proc(cx: ^Section_Cx, vn: ^edit.Edit_Node, out: ^
 			continue
 		}
 		if f.kind == .Comment {
-			append_toml_comments(cx, f.values, f.padded, false, out, tape.NO_NODE) or_return
+			append_toml_comments(cx, f.values, f.padded, false, out) or_return
+		} else if f.kind == .Comment_Foot {
+			return edit.refuse(.Fact_No_Place, "inserted TOML node has no foot comment placement")
 		} else if f.kind != .Comment_Inline && f.kind != .Style && f.kind != .Tag {
 			cx.dropped += {f.kind}
 		}
@@ -252,10 +213,28 @@ emit_inserted_head_comments :: proc(cx: ^Section_Cx, vn: ^edit.Edit_Node, out: ^
 emit_inserted_inline_comments :: proc(cx: ^Section_Cx, vn: ^edit.Edit_Node, out: ^[dynamic]u8) -> edit.Error {
 	for f in vn.facts {
 		if f.kind == .Comment_Inline && !f.deleted && len(f.values) > 0 {
-			append_toml_comments(cx, f.values, f.padded, true, out, tape.NO_NODE) or_return
+			append_toml_comments(cx, f.values, f.padded, true, out) or_return
 		}
 	}
 	return nil
+}
+
+@(private = "file")
+scan_value_overrides :: proc(n: ^edit.Edit_Node) -> (style: tape.Style, tag: string, tag_deleted: bool) {
+	for f in n.facts {
+		if f.deleted {
+			if f.kind == .Tag {
+				tag_deleted = true
+			}
+			continue
+		}
+		if f.kind == .Style && f.style != .None {
+			style = f.style
+		} else if f.kind == .Tag && len(f.values) > 0 {
+			tag = f.values[0]
+		}
+	}
+	return
 }
 
 @(private)
@@ -265,22 +244,10 @@ spell_toml_val :: proc(cx: ^Section_Cx, h: edit.Handle, out: ^[dynamic]u8, base_
 	tag_deleted := false
 	if h != edit.NO_HANDLE {
 		if n, ok := edit.get_node(cx.ov, h); ok {
-			for f in n.facts {
-				if f.deleted {
-					if f.kind == .Tag {
-						tag_deleted = true
-					}
-					continue
-				}
-				if f.kind == .Style && f.style != .None {
-					style = f.style
-				} else if f.kind == .Tag && len(f.values) > 0 {
-					tag = f.values[0]
-				}
-			}
+			style, tag, tag_deleted = scan_value_overrides(n)
 		}
 	}
-	return toml_spell_value(cx.spec, cx.ov, h, out, style, tag, cx.allocator, base_node, tag_deleted)
+	return toml_spell_value(cx.spec, cx.ov, h, out, style, tag, cx.allocator, base_node, tag_deleted, cx.opts.budget)
 }
 
 @(private)
@@ -303,7 +270,7 @@ emit_section_full_reflow :: proc(cx: ^Section_Cx) -> edit.Error {
 }
 
 @(private)
-reflow_or_refuse :: proc(cx: ^Section_Cx, msg: string, node: tape.Node_Index) -> edit.Error {
+reflow_or_refuse :: proc(cx: ^Section_Cx, msg: string) -> edit.Error {
 	return emit_section_full_reflow(cx) if cx.opts.reflow else edit.refuse(.Layout_Reflow_Needed, msg)
 }
 
@@ -348,7 +315,7 @@ compose_section_walk :: proc(cx: ^Section_Cx, root: edit.Handle) -> edit.Error {
 			if (node.kind == .Array || node.kind == .Object) && st == .Flow {
 				emit_toml_inline_delta(cx, n, fr, &stack) or_return
 			} else if fr.in_inline {
-				reflow_or_refuse(cx, "editing a dotted table inside a TOML inline table requires reflow", n.base) or_return
+				reflow_or_refuse(cx, "editing a dotted table inside a TOML inline table requires reflow") or_return
 			} else if node.kind == .Object {
 				emit_toml_table_delta(cx, n, fr, &stack) or_return
 			} else if node.kind == .Array {
@@ -464,7 +431,7 @@ emit_section_replace :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node
 			return emit_toml_aot_replace_empty(cx, n.base, fr)
 		}
 		msg := "replacing a TOML array of tables requires reflow" if base_kind == .Array else "replacing a TOML header table requires reflow"
-		return reflow_or_refuse(cx, msg, n.base)
+		return reflow_or_refuse(cx, msg)
 	}
 	lo, hi, ok := edit.node_byte_span(cx.doc, n.base)
 	if !ok {
@@ -490,8 +457,10 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 	}
 	stmt_ls := edit.line_start(cx.src, lo)
 	cmt_hi := hi
-	if cx.doc.nodes[n.base].kind == .Object && tape.style(cx.doc, n.base) == .Block {
-		hdr_end := cx.doc.nodes[n.base].lo
+	nd := cx.doc.nodes[n.base]
+	bst := tape.style(cx.doc, n.base)
+	if (nd.kind == .Object || nd.kind == .Array) && bst == .Block {
+		hdr_end := nd.lo if nd.kind == .Object else (cx.doc.nodes[n.base + 1].lo if int(n.base) + 1 < len(cx.doc.nodes) else u64(0))
 		if hdr_end > 0 && hdr_end <= u64(len(cx.src)) && cx.src[hdr_end - 1] == ']' {
 			cmt_hi = hdr_end
 		}
@@ -502,12 +471,15 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 	for f in n.facts {
 		#partial switch f.kind {
 		case .Comment, .Comment_Inline:
+			if fr.in_inline_delta {
+				continue
+			}
+			if (bst == .Implicit || bst == .Dotted) && (nd.kind == .Object || nd.kind == .Array) && (f.kind == .Comment_Inline || (f.kind == .Comment && bst == .Implicit && !f.deleted)) {
+				return edit.refuse(.Fact_No_Place, "TOML implicit/dotted table has no header line for comment", lo)
+			}
 			emit_toml_comment(cx, n.base, f, stmt_ls, lo, cmt_hi, fr) or_return
 		case .Comment_Foot:
-			if n.base != tape.ROOT {
-				return edit.refuse(.Fact_No_Place, "TOML table has no foot comment", lo)
-			}
-			emit_toml_foot_comment(cx, f) or_return
+			emit_toml_foot_comment(cx, n.base, f, lo, hi, fr) or_return
 		case .Tag:
 			if f.deleted {
 				if n.state != .Replaced {
@@ -529,13 +501,17 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 			if f.deleted || f.style == .None {
 				if n.state != .Replaced {
 					bk := cx.doc.nodes[n.base].kind
-					bst := tape.style(cx.doc, n.base)
 					if (bk == .String && bst != .None && bst != .Double && bst != .Plain) ||
 						(bk == .Number && (bst == .Hex || bst == .Octal || bst == .Binary)) {
 						need_respell = true
 					}
 				}
 			} else {
+				if (nd.kind == .Object || nd.kind == .Array) && bst != .None && f.style != bst {
+					if (f.style == .Flow || f.style == .Block || f.style == .Dotted || f.style == .Implicit) && !(bst == .Implicit && f.style == .Block) {
+						return reflow_or_refuse(cx, "changing TOML container style requires reflow")
+					}
+				}
 				style_override = f.style
 				if n.state != .Replaced {
 					need_respell = true
@@ -549,7 +525,7 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 	}
 	if need_respell {
 		buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
-		toml_spell_value(cx.spec, cx.ov, h, &buf, style_override, tag_override, cx.allocator) or_return
+		toml_spell_value(cx.spec, cx.ov, h, &buf, style_override, tag_override, cx.allocator, budget = cx.opts.budget) or_return
 		edit.push_splice(cx.splices, lo, hi, buf[:], n.base, subtree_only = true) or_return
 	}
 	return nil
@@ -570,7 +546,8 @@ emit_toml_comment :: proc(cx: ^Section_Cx, node: tape.Node_Index, f: edit.Fact_O
 	anchor := val_hi if inline else stmt_ls
 	if fr.in_inline {
 		if !fr.inline_multiline || (fr.inline_is_obj && cx.spec != .Toml_1_1) {
-			return edit.refuse(.Fact_No_Place, "cannot place comment inside single-line TOML inline container", val_lo)
+			msg := "cannot place comment inside TOML 1.0 inline table" if (fr.inline_is_obj && cx.spec != .Toml_1_1) else "cannot place comment inside single-line TOML inline container"
+			return edit.refuse(.Fact_No_Place, msg, val_lo)
 		}
 		if !inline {
 			if !fr.inline_is_obj && !edit.first_on_line(cx.src, val_lo) {
@@ -589,7 +566,7 @@ emit_toml_comment :: proc(cx: ^Section_Cx, node: tape.Node_Index, f: edit.Fact_O
 	}
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	has_existing := len(existing) > 0
-	append_toml_comments(cx, f.values, f.padded, inline, &buf, node, anchor, lead_space = !has_existing) or_return
+	append_toml_comments(cx, f.values, f.padded, inline, &buf, anchor, lead_space = !has_existing) or_return
 	lo, hi := anchor, anchor
 	if has_existing {
 		last := existing[len(existing) - 1]
@@ -601,29 +578,65 @@ emit_toml_comment :: proc(cx: ^Section_Cx, node: tape.Node_Index, f: edit.Fact_O
 }
 
 @(private = "file")
-emit_toml_foot_comment :: proc(cx: ^Section_Cx, f: edit.Fact_Override) -> edit.Error {
-	existing := edit.collect_base_facts(cx.doc, tape.ROOT, .Comment_Foot, cx.allocator) or_return
+emit_toml_foot_comment :: proc(cx: ^Section_Cx, node: tape.Node_Index, f: edit.Fact_Override, lo, hi: u64, fr: Section_Frame) -> edit.Error {
+	existing := edit.collect_base_facts(cx.doc, node, .Comment_Foot, cx.allocator) or_return
 	defer delete(existing)
 	if f.deleted || len(f.values) == 0 {
 		for bf in existing {
-			edit.push_splice(cx.splices, edit.line_start(cx.src, bf.lo), edit.next_line(cx.src, bf.lo + u64(bf.n)), base_node = tape.ROOT, full_rewalk = true) or_return
+			edit.push_splice(cx.splices, edit.line_start(cx.src, bf.lo), edit.next_line(cx.src, bf.lo + u64(bf.n)), base_node = node, full_rewalk = true) or_return
 		}
 		return nil
 	}
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	if len(existing) > 0 {
 		last := existing[len(existing) - 1]
-		lo := edit.line_start(cx.src, existing[0].lo)
-		hi := edit.next_line(cx.src, last.lo + u64(last.n))
-		append_toml_comments(cx, f.values, f.padded, false, &buf, tape.ROOT, lo) or_return
-		edit.push_splice(cx.splices, lo, hi, buf[:], tape.ROOT, full_rewalk = true) or_return
+		clo := edit.line_start(cx.src, existing[0].lo)
+		chi := edit.next_line(cx.src, last.lo + u64(last.n))
+		append_toml_comments(cx, f.values, f.padded, false, &buf, clo) or_return
+		edit.push_splice(cx.splices, clo, chi, buf[:], node, full_rewalk = true) or_return
 		return nil
 	}
-	eof := u64(len(cx.src))
-	if eof > 0 && cx.src[eof - 1] != '\n' {
-		append(&buf, cx.eol) or_return
+	nd := cx.doc.nodes[node]
+	st := tape.style(cx.doc, node)
+	if node == tape.ROOT {
+		eof := u64(len(cx.src))
+		if eof > 0 && cx.src[eof - 1] != '\n' {
+			append(&buf, cx.eol) or_return
+		}
+		append_toml_comments(cx, f.values, f.padded, false, &buf, eof) or_return
+		edit.push_splice(cx.splices, eof, eof, buf[:], node, full_rewalk = true, end_insert = true) or_return
+		return nil
 	}
-	append_toml_comments(cx, f.values, f.padded, false, &buf, tape.ROOT, eof) or_return
-	edit.push_splice(cx.splices, eof, eof, buf[:], tape.ROOT, full_rewalk = true, end_insert = true) or_return
-	return nil
+	if (nd.kind == .Object || nd.kind == .Array) && st == .Flow {
+		is_obj := nd.kind == .Object
+		if (is_obj && cx.spec != .Toml_1_1) || hi < lo + 2 {
+			return edit.refuse(.Fact_No_Place, "TOML inline container cannot hold a foot comment", lo)
+		}
+		if !(detect_inline_multiline_spans(cx, lo, hi, is_obj, node) or_return) {
+			return edit.refuse(.Fact_No_Place, "single-line TOML inline container cannot hold a foot comment", lo)
+		}
+		close_ls := edit.line_start(cx.src, hi - 1)
+		if close_ls > lo && cx.src[close_ls - 1] != '\n' {
+			append(&buf, cx.eol) or_return
+		}
+		append_toml_comments(cx, f.values, f.padded, false, &buf, close_ls) or_return
+		edit.push_splice(cx.splices, close_ls, close_ls, buf[:], node, full_rewalk = true) or_return
+		return nil
+	}
+	// Header table / AoT: allowed when its body reaches EOF (ignoring trailing whitespace).
+	tail := hi
+	for tail < u64(len(cx.src)) && (cx.src[tail] == ' ' || cx.src[tail] == '\t' || cx.src[tail] == '\r' || cx.src[tail] == '\n') {
+		tail += 1
+	}
+	if (nd.kind == .Object || nd.kind == .Array) && st == .Block && tail == u64(len(cx.src)) {
+		eof := u64(len(cx.src))
+		if eof > 0 && cx.src[eof - 1] != '\n' {
+			append(&buf, cx.eol) or_return
+		}
+		append_toml_comments(cx, f.values, f.padded, false, &buf, eof) or_return
+		edit.push_splice(cx.splices, eof, eof, buf[:], node, full_rewalk = true, end_insert = true) or_return
+		return nil
+	}
+	_ = fr
+	return edit.refuse(.Fact_No_Place, "TOML table has no foot comment placement", lo)
 }

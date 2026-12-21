@@ -251,26 +251,15 @@ decode_token_buf :: #force_inline proc(cx: ^Doc_Cx, t: tape.Token) -> (res: stri
 	return s, nil
 }
 
-@(private)
-read_stable_or_buf_key :: proc(cx: ^Doc_Cx, ktok: ^tape.Token) -> (s: string, in_buf: bool, err: tape.Error) {
-	if !tape.text_decodes(ktok^) && .Held not_in cx.doc.flags { return string(cx.doc.src[ktok.lo:][:ktok.n]), false, nil }
-	if tape.is_text_key(ktok^) { return tape.TEXT_KEY, false, nil }
-	if .Held not_in cx.doc.flags && cx.cfg.table_key != nil {
-		if fx := cx.cfg.table_key(cx.doc.src, ktok^); len(fx) > 0 { return fx, false, nil }
-	}
-	res := read_key_slow(cx, ktok) or_return
-	if len(res) == 0 && cx.bad_text { return "", false, bad_text_err() }
-	return res, true, nil
-}
-
 @(private, cold)
-read_key_slow :: #force_no_inline proc(cx: ^Doc_Cx, tok: ^tape.Token) -> (res: string, err: runtime.Allocator_Error) {
+read_key_slow :: #force_no_inline proc(cx: ^Doc_Cx, tok: ^tape.Token) -> (res: string, in_buf: bool, err: runtime.Allocator_Error) {
 	t := tok^
-	if tape.is_text_key(t) { return tape.TEXT_KEY, nil }
+	if tape.is_text_key(t) { return tape.TEXT_KEY, false, nil }
 	if .Held not_in cx.doc.flags && cx.cfg.table_key != nil {
-		if fx := cx.cfg.table_key(cx.doc.src, t); len(fx) > 0 { return fx, nil }
+		if fx := cx.cfg.table_key(cx.doc.src, t); len(fx) > 0 { return fx, false, nil }
 	}
-	return decode_token_buf(cx, t)
+	res, err = decode_token_buf(cx, t)
+	return res, true, err
 }
 
 @(private, cold)
@@ -296,7 +285,8 @@ read_token_tmp :: proc(cx: ^Doc_Cx, tok: tape.Token) -> (res: string, err: tape.
 	if !tape.text_decodes(tok) && .Held not_in cx.doc.flags { return string(cx.doc.src[tok.lo:][:tok.n]), nil }
 	t := tok
 	if t.role == .Key {
-		s := read_key_slow(cx, &t) or_return
+		s, _, kerr := read_key_slow(cx, &t)
+		if kerr != nil { return "", kerr }
 		if len(s) == 0 && cx.bad_text { return "", bad_text_err() }
 		return s, nil
 	}

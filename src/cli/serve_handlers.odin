@@ -11,6 +11,7 @@ import "core:sync"
 import "core:time"
 import "stury:engine"
 import "stury:lang/jq"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
@@ -80,7 +81,7 @@ serve_parse_compile_vars :: proc(doc: ^tape.Document, arr_node: tape.Node_Index,
 		_, vnode, vp := tape.next_child(r, &vch, .Group)
 		if vp != .Found { break }
 		vn, vnok := decode_node_str(doc, vnode, alloc)
-		if !vnok || !engine.is_simple_ident(vn) {
+		if !vnok || !spell.is_simple_ident(vn) {
 			delete(vn, alloc)
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" entries must be valid variable names`, alloc = alloc)
 			return false
@@ -424,7 +425,7 @@ serve_apply_sheet_opts :: proc(
 		return false
 	}
 	has_no_header := (ss.seen & (1 << 10)) != 0
-	has_sheet_only := (ss.seen & ~(u32(1) << 10)) != 0
+	has_sheet_only := (ss.seen & ~(u32(1) << 10 | (u32(1) << 1 if !ss.so.all_sheets else 0))) != 0
 	apply_dsv :: proc(dst: ^tape.Options, no_header: bool) {
 		d, _ := dst.format.(tape.Dsv_Options)
 		d.no_header = no_header
@@ -853,6 +854,7 @@ render_collected_json_items :: proc(
 	output_limit: u64,
 	balloc: runtime.Allocator,
 ) -> (werr: engine.Write_Error, cap_exceeded: bool, children_oom: bool) {
+	if count == 0 { return nil, false, false }
 	cap_w := Cap_Writer{dst = dyn_bytes_writer(out_buf), limit = output_limit, armed = output_limit > 0}
 	out_w := cap_writer(&cap_w)
 	target_node := tape.Node_Index(1) if count == 1 else tape.ROOT

@@ -215,7 +215,7 @@ merge_window_from_base :: proc(a: ^Analyzer, spec, base: ^Window_Spec) -> bool {
 		a_fail(a, .Semantic, spec.offset, "cannot override ORDER BY of referenced WINDOW")
 		return false
 	}
-	if spec.has_frame && base.has_frame {
+	if spec.frame_mode != .None && base.frame_mode != .None {
 		a_fail(a, .Semantic, spec.offset, "cannot override frame clause of referenced WINDOW")
 		return false
 	}
@@ -227,8 +227,7 @@ merge_window_from_base :: proc(a: ^Analyzer, spec, base: ^Window_Spec) -> bool {
 		spec.order_by = base.order_by
 		spec.ord_resolved = base.ord_resolved
 	}
-	if !spec.has_frame && base.has_frame {
-		spec.has_frame = true
+	if spec.frame_mode == .None && base.frame_mode != .None {
 		spec.frame_mode = base.frame_mode
 		spec.frame_start = base.frame_start
 		spec.frame_end = base.frame_end
@@ -299,7 +298,7 @@ merge_named_window :: proc(a: ^Analyzer, stmt: ^Select_Stmt, spec: ^Window_Spec,
 
 @(private)
 validate_window_frame :: proc(a: ^Analyzer, spec: ^Window_Spec) -> bool {
-	if spec == nil || !spec.has_frame {
+	if spec == nil || spec.frame_mode == .None {
 		return true
 	}
 	s := spec.frame_start.kind
@@ -682,28 +681,7 @@ resolve_expr :: proc(
 			if a.err.kind != .None {
 				return
 			}
-			spec := Agg_Spec{is_distinct = e.is_distinct, filter = e.filter}
-			#partial switch e.func_kind {
-			case .Count:
-				if e.star {
-					spec.kind = .Count_Star
-				} else {
-					spec.kind = .Count
-					spec.arg = e.list[0]
-				}
-			case .Sum:         spec.kind, spec.arg = .Sum, e.list[0]
-			case .Avg:         spec.kind, spec.arg = .Avg, e.list[0]
-			case .Min:         spec.kind, spec.arg = .Min, e.list[0]
-			case .Max:         spec.kind, spec.arg = .Max, e.list[0]
-			case .Array_Agg:   spec.kind, spec.arg = .Array_Agg, e.list[0]
-			case .String_Agg:  spec.kind, spec.arg, spec.delim = .String_Agg, e.list[0], e.list[1]
-			case .Median:      spec.kind, spec.arg = .Median, e.list[0]
-			case .Stddev_Samp: spec.kind, spec.arg = .Stddev_Samp, e.list[0]
-			case .Stddev_Pop:  spec.kind, spec.arg = .Stddev_Pop, e.list[0]
-			case .Var_Samp:    spec.kind, spec.arg = .Var_Samp, e.list[0]
-			case .Var_Pop:     spec.kind, spec.arg = .Var_Pop, e.list[0]
-			case .Quantile:    spec.kind, spec.arg, spec.delim = .Quantile, e.list[0], e.list[1]
-			}
+			spec := agg_spec_from_call(e.func_kind, e.list, e.star, e.is_distinct, e.filter)
 			e.agg_idx = len(a.aggs)
 			if _, aerr := append(&a.aggs, spec); aerr != nil {
 				a_fail(a, .Memory, e.offset, "out of memory")

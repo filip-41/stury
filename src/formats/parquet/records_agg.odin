@@ -2,7 +2,6 @@ package parquet
 
 import "base:runtime"
 import "core:strings"
-import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
 // Fused columnar aggregation scan: decodes one RowGroup at a time (only the
@@ -27,14 +26,11 @@ agg_decode_rg_col :: proc(
 	col_preds: []tape.Col_Pred,
 	row_mask: []bool,
 	rmask_active, skip_masked_nodes, lax_utf8: bool,
-	slab: ^[dynamic]u8,
+	sc: ^Parquet_Page_Scratch,
 	col_nodes_bufs: [][dynamic]tape.Node,
 	col_ids_bufs: [][dynamic]u32,
 	col_dicts: []tape.Column_Dict,
-	decomp_buf: ^[dynamic]u8,
-	def_buf, rep_buf, idx_buf: ^[dynamic]u32,
-	zdec: ^zstd.Decoder,
-	tolerated, saw_date: ^bool,
+	tolerated: ^bool,
 	allocator: runtime.Allocator,
 ) -> tape.Error {
 	lf := &r.tree.leaves[ci]
@@ -51,35 +47,15 @@ agg_decode_rg_col :: proc(
 		out_dnodes = &col_dicts[ci].nodes
 		out_has_d = &has_d
 	}
+	flt := Page_Filter{preds = col_preds, row_mask = row_mask, row_mask_active = rmask_active, skip_masked_nodes = skip_masked_nodes}
+	dout := Page_Dict_Out{nodes = out_dnodes, ids = out_ids, has_dict = out_has_d}
+	cc := &rg.columns[ci]
+	if verr := check_flat_chunk_num_values(cc, rg_rows); verr != nil {
+		return verr
+	}
 	if derr := decode_chunk_pages(
-		r.src,
-		lf.elem,
-		&rg.columns[ci],
-		lf.max_def,
-		lf.max_rep,
-		rg_rows,
-		slab,
-		cnodes,
-		nil,
-		nil,
-		lax_utf8,
-		tolerated,
-		r.opts.budget,
-		&r.steps,
-		decomp_buf,
-		def_buf,
-		rep_buf,
-		idx_buf,
-		allocator,
-		zdec,
-		saw_date,
-		col_preds,
-		row_mask,
-		rmask_active,
-		skip_masked_nodes,
-		out_dnodes,
-		out_ids,
-		out_has_d,
+		r.src, lf.elem, cc, lf.max_def, lf.max_rep, rg_rows,
+		&sc.slab, cnodes, nil, nil, lax_utf8, tolerated, r.opts.budget, &r.steps, sc, allocator, nil, &flt, &dout,
 	); derr != nil {
 		return tape.error_detached(derr)
 	}
@@ -124,9 +100,6 @@ agg_scan_rgs :: #force_no_inline proc(
 		return false, nil
 	}
 	f := &FORMATS[spec]
-	if f.decode == nil {
-		return false, nil
-	}
 	ncols_total := len(r.tree.leaves)
 	resolved, rerr := make([]int, len(cols), allocator)
 	if rerr != nil {
@@ -220,25 +193,16 @@ agg_scan_rgs :: #force_no_inline proc(
 	if ederr != nil { return true, ederr }
 	defer delete(eval_done, allocator)
 
-	slab := make([dynamic]u8, allocator)
-	defer delete(slab)
-	decomp_buf := make([dynamic]u8, allocator)
-	defer delete(decomp_buf)
-	def_buf := make([dynamic]u32, allocator)
-	defer delete(def_buf)
-	rep_buf := make([dynamic]u32, allocator)
-	defer delete(rep_buf)
-	idx_buf := make([dynamic]u32, allocator)
-	defer delete(idx_buf)
+	sc: Parquet_Page_Scratch
+	init_parquet_page_scratch(&sc, allocator)
+	defer destroy_parquet_page_scratch(&sc)
 	col_preds := make([dynamic]tape.Col_Pred, allocator)
 	defer delete(col_preds)
-	zdec: zstd.Decoder
-	defer zstd.decoder_destroy(&zdec)
 
 	row_mask_buf: []bool
 	defer delete(row_mask_buf, allocator)
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
-	mem_cap := effective_decomp_limit(r.opts.budget)
+	mem_cap := tape.effective_decomp_limit(r.opts.budget)
 	proj_count := 0
 	for p in proj_cols {
 		if p { proj_count += 1 }
@@ -246,11 +210,13 @@ agg_scan_rgs :: #force_no_inline proc(
 
 	for r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
-		if rg.num_rows < 0 || rg.num_rows > i64(max(int)) {
-			return true, tape.Exceeded{at = 0, kind = .Memory}
-		}
 		rg_rows := int(rg.num_rows)
-		if n_preds > 0 && filter_rows && !resolved_rg_may_match(rg, &r.tree, active_preds, lax_utf8) {
+		if rg_rows == 0 {
+			r.rg_idx += 1
+			r.row_in_rg = 0
+			continue
+		}
+		if n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds, lax_utf8, r.meta.column_orders) {
 			if scan_stats != nil {
 				scan_stats.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 			}
@@ -258,23 +224,24 @@ agg_scan_rgs :: #force_no_inline proc(
 			r.row_in_rg = 0
 			continue
 		}
+		cell_bytes := u64(size_of(tape.Node) + size_of(u32))
 		if (proj_count > 0 || filter_rows) && u64(rg_rows) > mem_cap {
 			return true, tape.Exceeded{at = 0, kind = .Memory}
 		}
-		if proj_count > 0 && (u64(rg_rows) > mem_cap / size_of(tape.Node) || u64(rg_rows) * size_of(tape.Node) > mem_cap / u64(proj_count)) {
+		if proj_count > 0 && (u64(rg_rows) > mem_cap / cell_bytes || u64(rg_rows) * cell_bytes > mem_cap / u64(proj_count)) {
+			return true, tape.Exceeded{at = 0, kind = .Memory}
+		}
+		if filter_rows && u64(rg_rows) > mem_cap - u64(proj_count) * u64(rg_rows) * cell_bytes {
 			return true, tape.Exceeded{at = 0, kind = .Memory}
 		}
 
-		clear(&slab)
+		clear(&sc.slab)
 		for &d in col_dicts {
 			delete(d.nodes, allocator)
 			d = {}
 		}
-		for ci in 0 ..< ncols_total {
-			eval_done[ci] = false
-		}
+		runtime.mem_zero(raw_data(eval_done), len(eval_done) * size_of(bool))
 		tolerated := false
-		saw_date := false
 
 		row_mask: []bool
 		rg_dead := false
@@ -304,9 +271,8 @@ agg_scan_rgs :: #force_no_inline proc(
 				}
 				if derr := agg_decode_rg_col(
 					&r, rg, ci, rg_rows, proj_cols[ci], col_preds[:], row_mask,
-					rmask_active, true, lax_utf8, &slab, col_nodes_bufs, col_ids_bufs,
-					col_dicts, &decomp_buf, &def_buf, &rep_buf, &idx_buf, &zdec,
-					&tolerated, &saw_date, allocator,
+					rmask_active, true, lax_utf8, &sc, col_nodes_bufs, col_ids_bufs,
+					col_dicts, &tolerated, allocator,
 				); derr != nil {
 					return true, derr
 				}
@@ -332,9 +298,8 @@ agg_scan_rgs :: #force_no_inline proc(
 			if !proj_cols[ci] || eval_done[ci] { continue }
 			if derr := agg_decode_rg_col(
 				&r, rg, ci, rg_rows, true, nil, nil,
-				false, false, lax_utf8, &slab, col_nodes_bufs, col_ids_bufs,
-				col_dicts, &decomp_buf, &def_buf, &rep_buf, &idx_buf, &zdec,
-				&tolerated, &saw_date, allocator,
+				false, false, lax_utf8, &sc, col_nodes_bufs, col_ids_bufs,
+				col_dicts, &tolerated, allocator,
 			); derr != nil {
 				return true, derr
 			}
@@ -346,7 +311,7 @@ agg_scan_rgs :: #force_no_inline proc(
 		}
 		batch := tape.Column_Batch{
 			format   = f,
-			src      = slab[:],
+			src      = sc.slab[:],
 			names    = names,
 			cols     = batch_cols,
 			dicts    = batch_dicts,

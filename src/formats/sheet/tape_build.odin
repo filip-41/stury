@@ -87,6 +87,30 @@ workbook_doc_flags :: proc "contextless" (wb: ^Parsed_Workbook) -> (flags: tape.
 
 // Sorts sparse per-sheet fact side tables by `(row_num, col)` for O(log N) lookup during tape emission,
 // deduplicating any repeated `(row_num, col)` formula records (e.g. CSE array slave overlapping an explicit `<f>`).
+@(private = "file")
+lower_bound_rc :: #force_inline proc "contextless" (items: []$T, row_num, phys_col: u32, row_of: proc "contextless" (T) -> u32, col_of: proc "contextless" (T) -> u32) -> int {
+	lo, hi := 0, len(items)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		r := row_of(items[mid])
+		if r < row_num || (r == row_num && col_of(items[mid]) < phys_col) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+@(private = "file") f_row :: #force_inline proc "contextless" (x: Parsed_Formula) -> u32 { return x.row_num }
+@(private = "file") f_col :: #force_inline proc "contextless" (x: Parsed_Formula) -> u32 { return x.col }
+@(private = "file") c_row :: #force_inline proc "contextless" (x: Parsed_Comment) -> u32 { return x.row_num }
+@(private = "file") c_col :: #force_inline proc "contextless" (x: Parsed_Comment) -> u32 { return x.col }
+@(private = "file") m_row :: #force_inline proc "contextless" (x: Parsed_Merge)   -> u32 { return x.row_lo }
+@(private = "file") m_col :: #force_inline proc "contextless" (x: Parsed_Merge)   -> u32 { return x.col_lo }
+@(private = "file") l_row :: #force_inline proc "contextless" (x: Parsed_Link)    -> u32 { return x.row_num }
+@(private = "file") l_col :: #force_inline proc "contextless" (x: Parsed_Link)    -> u32 { return x.col }
+
 @(private)
 sort_sheet_facts :: proc(ps: ^Parsed_Sheet) {
 	if len(ps.formulas) > 1 {
@@ -127,67 +151,50 @@ sort_sheet_facts :: proc(ps: ^Parsed_Sheet) {
 @(private)
 cell_facts_slab_bytes :: proc "contextless" (ps: ^Parsed_Sheet, row_num, phys_col: u32) -> (bytes: u64) {
 	if len(ps.formulas) > 0 {
-		lo, hi := 0, len(ps.formulas)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			f := ps.formulas[mid]
-			if f.row_num < row_num || (f.row_num == row_num && f.col < phys_col) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
+		lo := lower_bound_rc(ps.formulas[:], row_num, phys_col, f_row, f_col)
 		if lo < len(ps.formulas) && ps.formulas[lo].row_num == row_num && ps.formulas[lo].col == phys_col {
 			bytes += u64(ps.formulas[lo].text_n)
 		}
 	}
 	if len(ps.comments) > 0 {
-		lo, hi := 0, len(ps.comments)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			c := ps.comments[mid]
-			if c.row_num < row_num || (c.row_num == row_num && c.col < phys_col) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
+		lo := lower_bound_rc(ps.comments[:], row_num, phys_col, c_row, c_col)
 		for lo < len(ps.comments) && ps.comments[lo].row_num == row_num && ps.comments[lo].col == phys_col {
 			bytes += u64(ps.comments[lo].text_n)
 			lo += 1
 		}
 	}
 	if len(ps.merges) > 0 {
-		lo, hi := 0, len(ps.merges)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			m := ps.merges[mid]
-			if m.row_lo < row_num || (m.row_lo == row_num && m.col_lo < phys_col) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
+		lo := lower_bound_rc(ps.merges[:], row_num, phys_col, m_row, m_col)
 		if lo < len(ps.merges) && ps.merges[lo].row_lo == row_num && ps.merges[lo].col_lo == phys_col {
 			bytes += u64(ps.merges[lo].ref_n)
 		}
 	}
 	if len(ps.links) > 0 {
-		lo, hi := 0, len(ps.links)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			l := ps.links[mid]
-			if l.row_num < row_num || (l.row_num == row_num && l.col < phys_col) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
+		lo := lower_bound_rc(ps.links[:], row_num, phys_col, l_row, l_col)
 		if lo < len(ps.links) && ps.links[lo].row_num == row_num && ps.links[lo].col == phys_col {
 			bytes += u64(ps.links[lo].text_n)
 		}
 	}
 	return bytes
+}
+
+@(private = "file", require_results)
+push_fact :: #force_inline proc(
+	wb: ^Parsed_Workbook,
+	text_lo, text_n: u32,
+	cell_node: tape.Node_Index,
+	kind: tape.Fact_Kind,
+	slab: []u8,
+	slab_pos: ^u64,
+	facts: ^[dynamic]tape.Fact,
+	present: ^tape.Facts,
+) -> runtime.Allocator_Error {
+	if text_n == 0 { return nil }
+	txt := wb_str(wb, text_lo, text_n)
+	lo := slab_write_bytes(slab, slab_pos, transmute([]u8)txt)
+	append(facts, tape.Fact{lo = lo, node = cell_node, n = text_n, kind = kind}) or_return
+	present^ += {kind}
+	return nil
 }
 
 @(private, require_results)
@@ -206,88 +213,28 @@ append_cell_facts :: proc(
 		return nil
 	}
 	if len(ps.formulas) > 0 {
-		lo, hi := 0, len(ps.formulas)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			f := ps.formulas[mid]
-			if f.row_num < row_num || (f.row_num == row_num && f.col < phys_col) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
+		lo := lower_bound_rc(ps.formulas[:], row_num, phys_col, f_row, f_col)
 		if lo < len(ps.formulas) && ps.formulas[lo].row_num == row_num && ps.formulas[lo].col == phys_col {
-			f := ps.formulas[lo]
-			if f.text_n > 0 {
-				txt := wb_str(wb, f.text_lo, f.text_n)
-				flo := slab_write_bytes(slab, slab_pos, transmute([]u8)txt)
-				append(facts, tape.Fact{lo = flo, node = cell_node, n = f.text_n, kind = .Formula}) or_return
-				present^ += {.Formula}
-			}
+			push_fact(wb, ps.formulas[lo].text_lo, ps.formulas[lo].text_n, cell_node, .Formula, slab, slab_pos, facts, present) or_return
 		}
 	}
 	if len(ps.comments) > 0 {
-		lo, hi := 0, len(ps.comments)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			c := ps.comments[mid]
-			if c.row_num < row_num || (c.row_num == row_num && c.col < phys_col) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
+		lo := lower_bound_rc(ps.comments[:], row_num, phys_col, c_row, c_col)
 		for lo < len(ps.comments) && ps.comments[lo].row_num == row_num && ps.comments[lo].col == phys_col {
-			c := ps.comments[lo]
-			if c.text_n > 0 {
-				txt := wb_str(wb, c.text_lo, c.text_n)
-				clo := slab_write_bytes(slab, slab_pos, transmute([]u8)txt)
-				append(facts, tape.Fact{lo = clo, node = cell_node, n = c.text_n, kind = .Comment}) or_return
-				present^ += {.Comment}
-			}
+			push_fact(wb, ps.comments[lo].text_lo, ps.comments[lo].text_n, cell_node, .Comment, slab, slab_pos, facts, present) or_return
 			lo += 1
 		}
 	}
 	if len(ps.merges) > 0 {
-		lo, hi := 0, len(ps.merges)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			m := ps.merges[mid]
-			if m.row_lo < row_num || (m.row_lo == row_num && m.col_lo < phys_col) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
+		lo := lower_bound_rc(ps.merges[:], row_num, phys_col, m_row, m_col)
 		if lo < len(ps.merges) && ps.merges[lo].row_lo == row_num && ps.merges[lo].col_lo == phys_col {
-			m := ps.merges[lo]
-			if m.ref_n > 0 {
-				txt := wb_str(wb, m.ref_lo, m.ref_n)
-				mlo := slab_write_bytes(slab, slab_pos, transmute([]u8)txt)
-				append(facts, tape.Fact{lo = mlo, node = cell_node, n = m.ref_n, kind = .Merge}) or_return
-				present^ += {.Merge}
-			}
+			push_fact(wb, ps.merges[lo].ref_lo, ps.merges[lo].ref_n, cell_node, .Merge, slab, slab_pos, facts, present) or_return
 		}
 	}
 	if len(ps.links) > 0 {
-		lo, hi := 0, len(ps.links)
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			l := ps.links[mid]
-			if l.row_num < row_num || (l.row_num == row_num && l.col < phys_col) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
+		lo := lower_bound_rc(ps.links[:], row_num, phys_col, l_row, l_col)
 		if lo < len(ps.links) && ps.links[lo].row_num == row_num && ps.links[lo].col == phys_col {
-			l := ps.links[lo]
-			if l.text_n > 0 {
-				txt := wb_str(wb, l.text_lo, l.text_n)
-				llo := slab_write_bytes(slab, slab_pos, transmute([]u8)txt)
-				append(facts, tape.Fact{lo = llo, node = cell_node, n = l.text_n, kind = .Link}) or_return
-				present^ += {.Link}
-			}
+			push_fact(wb, ps.links[lo].text_lo, ps.links[lo].text_n, cell_node, .Link, slab, slab_pos, facts, present) or_return
 		}
 	}
 	return nil
@@ -358,7 +305,6 @@ build_sheet_map_tmp :: proc(
 	hdr_scratch: [64]u8
 
 	for &ps in wb.sheets {
-		sort_sheet_facts(&ps)
 		name_lo, name_n := append_sm_str(&str_bytes, wb_str(wb, ps.name_lo, ps.name_n)) or_return
 		tgt_lo, tgt_n := append_sm_str(&str_bytes, wb_str(wb, ps.target_lo, ps.target_n)) or_return
 		tbl_lo, tbl_n := append_sm_str(&str_bytes, wb_str(wb, ps.table_target_lo, ps.table_target_n)) or_return
@@ -459,6 +405,7 @@ build_sheet_map_tmp :: proc(
 	if .Skip_Hidden_Sheets in sopts.flags    { sm_flags += {.Skip_Hidden_Sheets} }
 	if .Skip_Hidden_Rows in sopts.flags      { sm_flags += {.Skip_Hidden_Rows} }
 	if .Skip_Hidden_Cols in sopts.flags      { sm_flags += {.Skip_Hidden_Cols} }
+	if .Fill_Merged in sopts.flags           { sm_flags += {.Fill_Merged} }
 
 	view := tape.Sheet_Map_View{
 		sheets      = entries[:],
@@ -496,6 +443,37 @@ make_sheet_ext :: proc(
 	build_sheet_map_tmp(wb, sopts, orig_src, &tmp, allocator) or_return
 	defer sheet_map_tmp_destroy(&tmp)
 	return tape.ext_make(tape.Doc_Ext{sheet = tmp.sm}, allocator)
+}
+
+@(private = "file")
+emit_header_keys :: proc(
+	wb: ^Parsed_Workbook,
+	ps: ^Parsed_Sheet,
+	hdr_idx: int,
+	virtual: bool,
+	ncols: int,
+	key_nodes: []tape.Node,
+	slab: []u8,
+	slab_pos: ^u64,
+) {
+	hdr_scratch: [64]u8
+	row0: Parsed_Row
+	r0_cells: []Cell
+	if !virtual {
+		row0 = ps.rows[hdr_idx]
+		r0_cells = ps.cells[row0.cell_lo:][:row0.cell_n]
+	}
+	for ci in 0 ..< ncols {
+		hname: string
+		if virtual {
+			hname = sheet_virtual_header_text(wb, ps, ci, hdr_scratch[:])
+		} else {
+			c := r0_cells[ci] if ci < len(r0_cells) else Cell{kind = .Empty}
+			hname = cell_header_text(wb, c, ci, hdr_scratch[:])
+		}
+		lo := slab_write_bytes(slab, slab_pos, transmute([]u8)hname)
+		key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
+	}
 }
 
 @(private, require_results)
@@ -558,7 +536,6 @@ build_single_headed_table :: proc(
 	}
 
 	ps := &wb.sheets[0]
-	sort_sheet_facts(ps)
 	ncols := sheet_effective_width(ps, hdr_idx)
 	nrows := len(ps.rows) - data_start
 	total_nodes := 1 + nrows * (1 + ncols)
@@ -586,23 +563,7 @@ build_single_headed_table :: proc(
 	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
 
 	slab_pos := u64(0)
-	hdr_scratch: [64]u8
-	if virtual {
-		for ci in 0 ..< ncols {
-			hname := sheet_virtual_header_text(wb, ps, ci, hdr_scratch[:])
-			lo := slab_write_bytes(owned_src, &slab_pos, transmute([]u8)hname)
-			key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
-		}
-	} else {
-		row0 := ps.rows[hdr_idx]
-		r0_cells := ps.cells[row0.cell_lo:][:row0.cell_n]
-		for ci in 0 ..< ncols {
-			c := r0_cells[ci] if ci < len(r0_cells) else Cell{kind = .Empty}
-			hname := cell_header_text(wb, c, ci, hdr_scratch[:])
-			lo := slab_write_bytes(owned_src, &slab_pos, transmute([]u8)hname)
-			key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
-		}
-	}
+	emit_header_keys(wb, ps, hdr_idx, virtual, ncols, key_nodes, owned_src, &slab_pos)
 
 	root_sp := u16(min(nrows, int(tape.MAX_CHILDREN)))
 	nodes[0] = {n = u32(total_nodes), kind = .Array, role = .Value, spelling = root_sp}
@@ -692,7 +653,6 @@ build_general_workbook :: proc(
 			append(&counts_dyn, tape.Child_Count{node = tape.ROOT, count = u32(n_sheets)}) or_return
 		}
 		for &ps in wb.sheets {
-			sort_sheet_facts(&ps)
 			sname := wb_str(wb, ps.name_lo, ps.name_n)
 			slo := slab_write_bytes(owned_src, &slab_pos, transmute([]u8)sname)
 			nodes[node_pos] = {lo = slo, n = u32(len(sname)), kind = .String, role = .Key, spelling = string_spelling(wb, sname)}
@@ -703,7 +663,6 @@ build_general_workbook :: proc(
 	} else if len(wb.sheets) == 0 {
 		nodes[0] = {n = 1, kind = .Array, role = .Value, spelling = 0}
 	} else {
-		sort_sheet_facts(&wb.sheets[0])
 		emit_sheet_array(wb, &wb.sheets[0], true, sopts.header_row, nodes, &node_pos, &counts_dyn, &facts_dyn, &wb_present, owned_src, &slab_pos, allocator) or_return
 	}
 
@@ -802,23 +761,7 @@ emit_sheet_array :: proc(
 	key_nodes, knerr := make([]tape.Node, ncols, allocator)
 	if knerr != nil { return knerr }
 	defer delete(key_nodes, allocator)
-	hdr_scratch: [64]u8
-	if virtual {
-		for ci in 0 ..< ncols {
-			hname := sheet_virtual_header_text(wb, ps, ci, hdr_scratch[:])
-			lo := slab_write_bytes(slab, slab_pos, transmute([]u8)hname)
-			key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
-		}
-	} else {
-		row0 := ps.rows[hdr_idx]
-		r0_cells := ps.cells[row0.cell_lo:][:row0.cell_n]
-		for ci in 0 ..< ncols {
-			c := r0_cells[ci] if ci < len(r0_cells) else Cell{kind = .Empty}
-			hname := cell_header_text(wb, c, ci, hdr_scratch[:])
-			lo := slab_write_bytes(slab, slab_pos, transmute([]u8)hname)
-			key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
-		}
-	}
+	emit_header_keys(wb, ps, hdr_idx, virtual, ncols, key_nodes, slab, slab_pos)
 
 	for r in 0 ..< nrows {
 		row_idx := node_pos^

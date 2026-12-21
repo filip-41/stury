@@ -68,7 +68,7 @@ st_deepen_run :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, i
 @(private = "file", cold)
 literal_fault :: #force_no_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, kind: tape.Fault_Kind) #no_bounds_check {
 	word := "true" if p[0] == 't' else ("false" if p[0] == 'f' else "null")
-	for i in 0 ..< len(word) {
+	for i in 1 ..< len(word) {
 		q = p[i:]
 		if q >= end {
 			return end, .Truncated
@@ -77,7 +77,7 @@ literal_fault :: #force_no_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u
 			return q, .Bad_Char
 		}
 	}
-	return p[len(word):], .Bad_Char
+	unreachable()
 }
 
 @(private, cold, enable_target_feature = STATE_FEATURES)

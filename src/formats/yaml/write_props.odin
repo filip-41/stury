@@ -13,44 +13,39 @@ import "stury:lib/ops/write"
 // Document writer directives, properties (tags/anchors/aliases/timestamps), validation, sorted/direct member iteration,
 // and block/flow comments over `Layout`.
 
+@(private = "file")
+put_directive_line :: proc(l: ^Layout, body: string) {
+	if len(body) > 5 && body[:5] == "%YAML" && (body[5] == ' ' || body[5] == '\t') {
+		put_str(l.out, "%YAML 1.1\n" if l.dialect == .Yaml_1_1 else "%YAML 1.2\n")
+		return
+	}
+	put_str(l.out, body)
+	write.put_byte(l.out, '\n')
+}
+
 @(private)
-put_directives :: proc(l: ^Layout) -> bool {
-	start := false
+put_directives :: proc(l: ^Layout) -> (start, explicit: bool) {
+	if !l.tagged { return false, false }
 	for f in tape.facts_of(l.w.doc, tape.ROOT) {
 		if f.kind != .Directive { continue }
 		body := string(tape.span_bytes(l.w.doc, f.lo, f.n))
 		if l.own {
-			if len(body) > 0 && body[0] == '%' { put_str(l.out, body); write.put_byte(l.out, '\n') }
+			if len(body) > 0 && body[0] == '.' { explicit = true }
+			if len(body) > 0 && body[0] == '%' { put_directive_line(l, body) }
 			start ||= len(body) > 0 && body[0] != '.'
 			continue
 		}
-		if body == "..." { continue }
+		if body == "..." { explicit = true; continue }
 		if body == "---" { start = true; continue }
 		if yaml_directive_valid(body) {
-			put_str(l.out, body)
-			write.put_byte(l.out, '\n')
+			put_directive_line(l, body)
 			start = true
 		} else {
 			l.skipped += {.Directive}
 		}
 	}
 	if start { put_str(l.out, "---") }
-	return start
-}
-
-@(private)
-ends_explicitly :: proc(l: ^Layout) -> bool {
-	for f in tape.facts_of(l.w.doc, tape.ROOT) {
-		if f.kind == .Directive {
-			body := string(tape.span_bytes(l.w.doc, f.lo, f.n))
-			if l.own {
-				if len(body) > 0 && body[0] == '.' { return true }
-			} else if body == "..." {
-				return true
-			}
-		}
-	}
-	return false
+	return start, explicit
 }
 
 @(private)
@@ -67,18 +62,24 @@ bare_ts_11 :: #force_inline proc(l: ^Layout, node: tape.Node_Index, s: string) -
 }
 
 @(private = "file")
+apply_ts :: #force_inline proc(l: ^Layout, node: tape.Node_Index, s: string, pr: ^Properties, tag: string) {
+	if bare_ts_11(l, node, s) {
+		pr.spelled = true
+	} else {
+		pr.tag, pr.spelled = tag, true
+	}
+}
+
+@(private = "file")
 props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bool) {
 	doc := l.w.doc
 	dated := false
 	if dk := tape.date_kind(doc, node); dk != .None {
 		if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
 			s := write.text_of(&l.w, node) or_return
-			if dt := timestamp_tag_kind(s, dk); dt != "" {
-				if bare_ts_11(l, node, s) {
-					pr.spelled, dated = true, true
-				} else {
-					pr.tag, pr.spelled, dated = dt, true, true
-				}
+			if dt := timestamp_tag_for(s, dk); dt != "" {
+				apply_ts(l, node, s, &pr, dt)
+				dated = true
 			}
 		}
 		if !dated { l.skipped += {.Tag} }
@@ -97,12 +98,8 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 			}
 			if len(body) > 0 && (l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain) {
 				s := write.text_of(&l.w, node) or_return
-				if dt := timestamp_tag(s, string(body)); dt != "" {
-					if bare_ts_11(l, node, s) {
-						pr.spelled = true
-					} else {
-						pr.tag, pr.spelled = dt, true
-					}
+				if dt := timestamp_tag_for(s, tape.date_kind_from_tag(string(body), true)); dt != "" {
+					apply_ts(l, node, s, &pr, dt)
 					continue
 				}
 			}
@@ -125,11 +122,7 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 				if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
 					s := write.text_of(&l.w, node) or_return
 					if _, _, dt_ok := spell.date_time_utc(s); dt_ok && timestamp_kind(s) == .Datetime {
-						if bare_ts_11(l, node, s) {
-							pr.spelled = true
-						} else {
-							pr.tag, pr.spelled = "!!timestamp", true
-						}
+						apply_ts(l, node, s, &pr, "!!timestamp")
 						continue
 					}
 				}
@@ -137,11 +130,7 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 				if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
 					s := write.text_of(&l.w, node) or_return
 					if timestamp_kind(s) == .Local_Date && spell.is_full_date(s) {
-						if bare_ts_11(l, node, s) {
-							pr.spelled = true
-						} else {
-							pr.tag, pr.spelled = "!!timestamp", true
-						}
+						apply_ts(l, node, s, &pr, "!!timestamp")
 						continue
 					}
 				}
@@ -202,34 +191,19 @@ non_ascii_yaml_printable :: proc "contextless" (s: string) -> bool #no_bounds_ch
 }
 
 @(private = "file")
-yaml_directive_valid :: proc "contextless" (s: string) -> bool #no_bounds_check {
-	if len(s) < 2 || s[0] != '%' || s[1] <= ' ' || s[1] == 0x7f { return false }
+yaml_text_valid :: proc "contextless" (b: []u8, allow_breaks: bool) -> bool #no_bounds_check {
 	high: u8 = 0
-	for c in transmute([]u8)s {
+	for c in b {
 		high |= c
-		if (c < 0x20 && c != '\t') || c == 0x7f { return false }
+		if (c < 0x20 && c != '\t' && (!allow_breaks || (c != '\n' && c != '\r'))) || c == 0x7f { return false }
 	}
-	return high < 0x80 || non_ascii_yaml_printable(s)
+	return high < 0x80 || non_ascii_yaml_printable(string(b))
 }
 
 @(private = "file")
-uri_char_step :: proc "contextless" (b: []u8, i: ^int) -> bool #no_bounds_check {
-	c := b[i^]
-	if c == '%' {
-		if i^ + 2 >= len(b) || spell.HEX_NIBBLE[b[i^ + 1]] | spell.HEX_NIBBLE[b[i^ + 2]] >= 16 { return false }
-		i^ += 3
-		return true
-	}
-	if is_word(c) {
-		i^ += 1
-		return true
-	}
-	switch c {
-	case '#', ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '_', '.', '!', '~', '*', '\'', '(', ')', '[', ']':
-		i^ += 1
-		return true
-	}
-	return false
+yaml_directive_valid :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	if len(s) < 2 || s[0] != '%' || s[1] <= ' ' || s[1] == 0x7f { return false }
+	return yaml_text_valid(transmute([]u8)s, false)
 }
 
 @(private = "file")
@@ -251,31 +225,9 @@ tag_handle_declared :: proc "contextless" (doc: ^tape.Document, handle: string) 
 @(private = "file")
 yaml_tag_valid :: proc "contextless" (doc: ^tape.Document, b: []u8) -> bool #no_bounds_check {
 	if len(b) == 0 || b[0] != '!' { return false }
-	if len(b) >= 2 && b[1] == '<' {
-		if len(b) < 4 || b[len(b) - 1] != '>' { return false }
-		for i := 2; i < len(b) - 1; {
-			if !uri_char_step(b, &i) { return false }
-		}
-		return true
-	}
-	bang := 0
-	for i := 1; i < len(b); {
-		if b[i] == '!' {
-			if bang != 0 { return false }
-			bang = i
-			i += 1
-		} else if is_flow_indicator(b[i]) || !uri_char_step(b, &i) {
-			return false
-		}
-	}
-	if bang != 0 {
-		if bang + 1 >= len(b) { return false }
-		for k in 1 ..< bang {
-			if !is_word(b[k]) { return false }
-		}
-		if bang > 1 && !tag_handle_declared(doc, string(b[:bang + 1])) { return false }
-	}
-	return true
+	end, bang, _, bad := scan_tag_span(b, false)
+	if bad || end != u64(len(b)) { return false }
+	return bang <= 1 || tag_handle_declared(doc, string(b[:bang + 1]))
 }
 
 @(private = "file")
@@ -296,23 +248,8 @@ anchor_name_valid :: proc "contextless" (s: string) -> bool #no_bounds_check {
 }
 
 @(private = "file")
-timestamp_tag_kind :: proc "contextless" (text: string, dk: tape.Date_Kind) -> string {
-	#partial switch dk {
-	case .Datetime:       return "!!timestamp" if timestamp_kind(text) == .Datetime else ""
-	case .Local_Date:     return "!!timestamp" if timestamp_kind(text) == .Local_Date else ""
-	case .Local_Datetime: return "!!timestamp" if timestamp_kind(text) == .Local_Datetime else ""
-	}
-	return ""
-}
-
-@(private = "file")
-timestamp_tag :: proc(text, name: string) -> string {
-	switch name {
-	case "datetime", "date-time", "offset-date-time":          return "!!timestamp" if timestamp_kind(text) == .Datetime else ""
-	case "date-local", "local-date", "date":                   return "!!timestamp" if timestamp_kind(text) == .Local_Date else ""
-	case "datetime-local", "local-date-time", "local-datetime": return "!!timestamp" if timestamp_kind(text) == .Local_Datetime else ""
-	}
-	return ""
+timestamp_tag_for :: proc "contextless" (text: string, dk: tape.Date_Kind) -> string {
+	return "!!timestamp" if dk != .None && timestamp_kind(text) == dk else ""
 }
 
 @(private)
@@ -350,62 +287,43 @@ members_of :: proc(l: ^Layout, node: tape.Node_Index) -> (m: Members, ok: bool) 
 	}
 	c := yaml_children(l, node) or_return
 	defer tape.destroy_children(&c)
-	if intrinsics.expect(c.keys_n != 0, false) {
-		return members_of_tabular(l, node, &c)
-	}
 	lo := len(l.members)
 	for {
 		key, val, p := tape.next_child(l.w.reader, &c, .Group)
 		if p != .Found { break }
-		if key == tape.NO_NODE || l.w.nodes[key].kind > .Plain {
-			release_members(l, lo)
-			return {}, refuse(l, node if key == tape.NO_NODE else key, .No_Spelling)
-		}
-		kn := l.w.nodes[key]
 		name: string
 		owned := false
-		if (kn.kind == .String || kn.kind == .Plain) && kn.spelling & tape.SPELLING_DECODE == 0 {
-			name = string(tape.span_bytes(l.w.doc, kn.lo, kn.n))
-		} else {
-			raw_name, tok := write.text_of(&l.w, key)
+		if key == tape.NO_NODE {
+			if c.keys_n == 0 {
+				release_members(l, lo)
+				return {}, refuse(l, node, .No_Spelling)
+			}
+			raw_name, tok := write.text_of_token(&l.w, tape.cell_key(l.w.reader, c))
 			if !tok { release_members(l, lo); return {}, false }
 			err: runtime.Allocator_Error
 			name, err = strings.clone(raw_name, l.members.allocator)
 			if err != nil { l.w.err = err; release_members(l, lo); return {}, false }
 			owned = true
-		}
-		if _, aerr := append(&l.members, Member{key, val, name, owned}); aerr != nil {
-			if owned { delete(name, l.members.allocator) }
-			l.w.err = aerr; release_members(l, lo); return {}, false
-		}
-	}
-	hi := len(l.members)
-	base_sort.stable_by(l.members[lo:hi], proc(a, b: Member) -> bool { return a.name < b.name })
-	return Members{direct = false, Sorted = {lo = lo, hi = hi, at = lo}}, true
-}
-
-@(private = "file", cold)
-members_of_tabular :: #force_no_inline proc(l: ^Layout, node: tape.Node_Index, c: ^tape.Children) -> (m: Members, ok: bool) {
-	lo := len(l.members)
-	for {
-		key, val, p := tape.next_child(l.w.reader, c, .Group)
-		if p != .Found { break }
-		raw_name: string
-		tok: bool
-		if key == tape.NO_NODE {
-			raw_name, tok = write.text_of_token(&l.w, tape.cell_key(l.w.reader, c^))
 		} else {
 			if l.w.nodes[key].kind > .Plain {
 				release_members(l, lo)
 				return {}, refuse(l, key, .No_Spelling)
 			}
-			raw_name, tok = write.text_of(&l.w, key)
+			kn := l.w.nodes[key]
+			if c.keys_n == 0 && (kn.kind == .String || kn.kind == .Plain) && kn.spelling & tape.SPELLING_DECODE == 0 {
+				name = string(tape.span_bytes(l.w.doc, kn.lo, kn.n))
+			} else {
+				raw_name, tok := write.text_of(&l.w, key)
+				if !tok { release_members(l, lo); return {}, false }
+				err: runtime.Allocator_Error
+				name, err = strings.clone(raw_name, l.members.allocator)
+				if err != nil { l.w.err = err; release_members(l, lo); return {}, false }
+				owned = true
+			}
 		}
-		if !tok { release_members(l, lo); return {}, false }
-		name, err := strings.clone(raw_name, l.members.allocator)
-		if err != nil { l.w.err = err; release_members(l, lo); return {}, false }
-		if _, aerr := append(&l.members, Member{key, val, name, true}); aerr != nil {
-			delete(name, l.members.allocator); l.w.err = aerr; release_members(l, lo); return {}, false
+		if _, aerr := append(&l.members, Member{key, val, name, owned}); aerr != nil {
+			if owned { delete(name, l.members.allocator) }
+			l.w.err = aerr; release_members(l, lo); return {}, false
 		}
 	}
 	hi := len(l.members)
@@ -448,12 +366,7 @@ members_next :: proc(l: ^Layout, o: ^Put_Open) -> (Member, bool) {
 
 @(private = "file")
 comment_valid :: proc "contextless" (body: []u8) -> bool #no_bounds_check {
-	high: u8 = 0
-	for c in body {
-		high |= c
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' || c == 0x7f { return false }
-	}
-	return high < 0x80 || non_ascii_yaml_printable(string(body))
+	return yaml_text_valid(body, true)
 }
 
 @(private)
@@ -463,10 +376,12 @@ put_comments :: proc(l: ^Layout, node: tape.Node_Index, kind: tape.Fact_Kind, in
 		if f.kind != kind { continue }
 		body, _ := write.comment_body(l.w.doc, f)
 		if !comment_valid(body) { l.skipped += {kind}; continue }
-		rest := string(body)
-		if len(rest) == 0 { put_run(l.out, ind, ' '); put_str(l.out, "#\n"); continue }
-		for line in strings.split_lines_iterator(&rest) {
-			put_run(l.out, ind, ' '); write.put_byte(l.out, '#'); put_str(l.out, line); write.put_byte(l.out, '\n')
+		if len(body) == 0 { put_spaces(l.out, ind); put_str(l.out, "#\n"); continue }
+		for rem := body; len(rem) > 0; {
+			line, rest, more := write.next_comment_line(rem)
+			put_spaces(l.out, ind); write.put_byte(l.out, '#'); write.put(l.out, line); write.put_byte(l.out, '\n')
+			if !more { break }
+			rem = rest
 		}
 	}
 }
@@ -520,6 +435,11 @@ skip_foreign_key_facts :: #force_no_inline proc(l: ^Layout, key: tape.Node_Index
 first_headed :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	if !l.commented { return false }
 	if l.w.nodes[node].kind == .Object {
+		if !write.tree_tables(&l.w) {
+			k := node + 1
+			if k >= tape.Node_Index(len(l.w.doc.nodes)) { return false }
+			return has_fact(l, tape.node_after(l.w.doc, k), .Comment)
+		}
 		c, ok := yaml_children(l, node)
 		if !ok { return false }
 		defer tape.destroy_children(&c)
@@ -540,7 +460,7 @@ has_fact :: proc(l: ^Layout, node: tape.Node_Index, kind: tape.Fact_Kind) -> boo
 put_empty_foot :: proc(l: ^Layout, node: tape.Node_Index, object: bool, ind: int) {
 	put_str(l.out, "{\n" if object else "[\n")
 	put_comments(l, node, .Comment_Foot, ind)
-	put_run(l.out, ind, ' ')
+	put_spaces(l.out, ind)
 	write.put_byte(l.out, '}' if object else ']')
 	put_inline_comment(l, node)
 	put_line_end(l)

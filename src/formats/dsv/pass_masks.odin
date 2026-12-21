@@ -13,6 +13,7 @@ import "stury:lib/core/tape"
 // An empty line, or a line holding only a CR, is no record, makes no tokens and sets no width.
 @(private)
 Pass :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
+	utf8:       kernel.Utf8_State,
 	n:          int,
 	h:          ^H,
 	// Masks the last block left for this one. `in_quote` is all ones while a quoted cell is open, `start` has bit 0
@@ -28,7 +29,6 @@ Pass :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	in_comment: u64,
 	// The address one past the hook's room for nodes, for a hook with `.Rooms`.
 	rooms:      uintptr,
-	utf8:       kernel.Utf8_State,
 	rec_lo:     int,
 	field_lo:   int,
 	cells:      int,
@@ -40,12 +40,23 @@ Pass :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	// (overflow) in `columns_hi`. Keeping the low 64 bits as a plain `u64` avoids array indexing on tables <= 64 cols.
 	columns:    u64,
 	taken:      u64,
-	learnt:     bool,
 	// One more than the containers the walk may still open, 0 once it opened one past `Budget.steps` (`max(u64)` when
 	// no step budget is active). Kept unconditionally so `Pass(..., false, C)` and `Pass(..., true, C)` share layout.
 	steps:      [1]u64,
 	// The read of a text in pieces whose window the pass reads, nil for a whole text.
 	piece:      [1]^Piece,
+	p:          Pass_Options, // the options the walk was started with, which a walk again reads under
+	// One past the first byte of the comment lines no record has followed yet, so 0 means none is held.
+	held:       int,
+	// The comment lines before this byte precede the header and were given as the text's own.
+	given:      int,
+	// High 192 bits (columns 64..254, plus bit 255 overflow) of the `.Columns` masks, kept cold at the end of `Pass`.
+	columns_hi: [3]u64,
+	taken_hi:   [3]u64,
+	head_src:     []u8, // bytes indexed by `keys`; cold (only read under `.Ragged` past header width)
+	placed_col:   int,
+	placed_cand:  u64,
+	placed_first: u64,
 	tolerate:   tape.Tolerances,
 	delim:      u8,
 	keep:       Kept, // how the hook keeps the open record, or the text with `keep_root`
@@ -69,19 +80,9 @@ Pass :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	// The walk ends inside the text's `Array` and gives no `End` of it, as a walk of one record, or of a part of a text
 	// before its last, does.
 	unclosed:   bool,
-	// With `opened`, the walk reads a record it passed again for its hook, from the record's first byte to its `End`.
-	again:      bool,
-	p:          Pass_Options, // the options the walk was started with, which a walk again reads under
+	learnt:     bool,
 	leveled:    bool, // the hook's levels hold a record's
-	// One past the first byte of the comment lines no record has followed yet, so 0 means none is held.
-	held:       int,
-	// The comment lines before this byte precede the header and were given as the text's own.
-	given:      int,
 	tolerated:  bool, // the walk took a rule of `tolerate`
-	// High 192 bits (columns 64..254, plus bit 255 overflow) of the `.Columns` masks, kept cold at the end of `Pass`.
-	columns_hi: [3]u64,
-	taken_hi:   [3]u64,
-	head_src:   []u8, // bytes indexed by `keys`; cold (only read under `.Ragged` past header width)
 }
 
 // The bit a read of one record sets in its pass's capabilities. Such a pass starts at the record's first byte in the
@@ -184,7 +185,7 @@ csv_quoted_block :: #force_inline proc "contextless" (
 		bad |= cr_bad
 		carried = c
 		first := bad & -bad
-		if bare & first == 0 || .Bare_Quote not_in tolerate {
+		if carried || bare & first == 0 || .Bare_Quote not_in tolerate {
 			break
 		}
 		q &~= first
@@ -219,6 +220,20 @@ quote_masks :: #force_inline proc "contextless" ($T: kernel.Tier, q, seps, in_qu
 	return
 }
 
+// Strips bare quotes strictly before bit `s` in `q` and returns the bitmask of stripped quotes.
+@(private)
+clear_bare_before :: #force_inline proc "contextless" ($T: kernel.Tier, q: ^u64, seps, in_quote, start, close, s: u64) -> (cleared: u64) {
+	for {
+		_, _, _, bare := quote_masks(T, q^, seps, in_quote, start, close)
+		if bare &= s - 1; bare == 0 {
+			return
+		}
+		first := bare & -bare
+		q^ &~= first
+		cleared |= first
+	}
+}
+
 // Returns the block's bytes that are inside a comment line, and the LFs that end such a line. `starts` has a bit at
 // each comment byte that begins a line outside a quoted cell, and `in_comment` says the block starts inside a comment
 // line. The LF that ends a comment line is not a comment byte, it is returned in `lfs`.
@@ -250,12 +265,6 @@ comment_span :: #force_inline proc "contextless" (nl, starts: u64, in_comment: b
 @(private)
 stopped :: #force_inline proc "contextless" (lo: u64, n: u32) -> hook.Walk_Result {
 	return hook.walk_result(lo + u64(n), hook.WALK_STOPPED)
-}
-
-// Returns the walk's result for a fault of `kind` at `at` with `detail`.
-@(private)
-fault_at :: #force_inline proc "contextless" (at: u64, kind: tape.Fault_Kind, detail := Detail.None) -> hook.Walk_Result {
-	return hook.walk_result(at, u8(kind), u8(detail))
 }
 
 // Starts walk `w` of a text of `n` bytes for hook `h` under `p`: at the first line and offset, with the steps

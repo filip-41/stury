@@ -58,13 +58,14 @@ line_sep5 :: #force_inline proc "contextless" (p, end: [^]u8) -> bool #no_bounds
 @(private)
 Number_Spelling :: enum u16 {
 	Json     = 0,
-	Decimal  = 2,
-	Hex      = 4,
-	Infinity = 6,
-	Nan      = 8,
+	Decimal  = 1,
+	Hex      = 2,
+	Infinity = 5,
+	Nan      = 6,
 }
 
-#assert(u16(max(Number_Spelling)) <= tape.NUMBER_KIND)
+#assert(u16(Number_Spelling.Hex) == tape.NUMBER_HEX)
+#assert(u16(max(Number_Spelling)) <= tape.NUMBER_KIND && u16(max(Number_Spelling)) & tape.NUMBER_TEXT == 0)
 
 // The spelling bit of a JSON5 string or key that holds an escape JSON lacks, which `text_decoded` decodes with `decode5`.
 // It is one of the bits a format keeps for its own, above the text bits every format shares.
@@ -79,12 +80,15 @@ st_number5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 	when S == .Json5 {
 		q, spelling, kind := number5(p, end)
 	} else {
-		q, spelling, kind := non_finite(p, end, w.tolerate, S)
+		q, spelling, kind := non_finite(p, end, w.tolerate)
 		w.tolerated ||= kind == .None
 		// A word of `.Non_Finite` the window cuts short may end in the next.
 		if kind != .None && piece_more(w) && .Non_Finite in w.tolerate {
-			if r, _, k := number5(p, end); k == .Truncated {
-				q, kind = r, k
+			r := p[1:] if p[0] == '-' || p[0] == '+' else p
+			if r >= end || r[0] == 'I' || r[0] == 'N' {
+				if q2, _, k := number5(p, end); k == .Truncated {
+					q, kind = q2, k
+				}
 			}
 		}
 	}
@@ -113,7 +117,7 @@ st_number5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 // The end and spelling of JSON5's `Infinity` or `NaN` at `p`, with an optional sign, in a JSON or JSONC text read with
 // `.Non_Finite` in `tol`. Otherwise the fault JSON's grammar finds at `p`, so a tolerance changes no fault.
 @(private = "file", cold)
-non_finite :: #force_no_inline proc "contextless" (p, end: [^]u8, tol: tape.Tolerances, $S: Spec) -> (q: [^]u8, spelling: u16, kind: tape.Fault_Kind) #no_bounds_check {
+non_finite :: #force_no_inline proc "contextless" (p, end: [^]u8, tol: tape.Tolerances) -> (q: [^]u8, spelling: u16, kind: tape.Fault_Kind) #no_bounds_check {
 	if .Non_Finite in tol {
 		r := p[1:] if p[0] == '-' || p[0] == '+' else p
 		if r < end && (r[0] == 'I' || r[0] == 'N') {
@@ -123,9 +127,8 @@ non_finite :: #force_no_inline proc "contextless" (p, end: [^]u8, tol: tape.Tole
 		}
 	}
 	if p[0] == '-' || p[0] - '0' < 10 {
-		wide: u64
-		q, wide, kind = tape.number_scan(p, end, false, S == .Json5)
-		return q, u16(wide), kind
+		q, _, kind = tape.number_scan(p, end, false, false)
+		return q, 0, kind
 	}
 	return p, 0, .Bad_Char
 }
@@ -265,6 +268,9 @@ escape5 :: #force_inline proc "contextless" (e, end: [^]u8, tol: tape.Tolerances
 	if step == .Ok {
 		return r, .None, false
 	}
+	if step == .Ill && .Invalid_Utf8 in tol {
+		return r, .None, true
+	}
 	return end if step == .Truncated else q, .Truncated if step == .Truncated else .Bad_Char, false
 }
 
@@ -293,21 +299,23 @@ st_string5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q: [^]u8
-	ok: bool
-	stop := w.resume
-	if stop == nil {
-		q, stop, ok, _ = string_lean(STATE_TIER, p[32:] if intrinsics.ptr_sub(end, p) > 32 else p, end, '\'')
-	}
+	ok := false
 	spelling := tape.SPELLING_ASCII
-	// The block readers take only JSON's escapes, so a first escape of JSON5's alone goes to `string_exact`.
-	escaped := stop != nil && stop[0] == '\\'
-	json_escape := !escaped || intrinsics.ptr_sub(end, stop) > 1 && (spell.ESCAPED[stop[1]] != 0 || stop[1] == 'u')
-	if !ok && escaped && json_escape {
-		q, ok = string_escaped(STATE_TIER, stop, end, '\'')
-		spelling = tape.SPELLING_DECODE
-	}
-	if !ok && json_escape {
-		q, spelling, ok = string_block(w, p, end, '\'')
+	when !NO_SIMD {
+		stop := w.resume
+		if stop == nil {
+			q, stop, ok, _ = string_lean(STATE_TIER, p[32:] if intrinsics.ptr_sub(end, p) > 32 else p, end, '\'')
+		}
+		// The block readers take only JSON's escapes, so a first escape of JSON5's alone goes to `string_exact`.
+		escaped := stop != nil && stop[0] == '\\'
+		json_escape := !escaped || intrinsics.ptr_sub(end, stop) > 1 && (spell.ESCAPED[stop[1]] != 0 || stop[1] == 'u')
+		if !ok && escaped && json_escape {
+			q, ok = string_escaped(STATE_TIER, stop, end, '\'')
+			spelling = tape.SPELLING_DECODE
+		}
+		if !ok && json_escape {
+			q, spelling, ok = string_block(w, p, end, '\'')
+		}
 	}
 	if !ok {
 		kind: tape.Fault_Kind
@@ -409,7 +417,7 @@ st_key5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: In
 		spelling = tape.SPELLING_DECODE if esc else 0
 		when LAX {
 			if kind == .Truncated && piece_more(w) {
-				piece_cut_ident(w, p, end)
+				piece_cut_ident(w, p, end, esc)
 			}
 		}
 	}

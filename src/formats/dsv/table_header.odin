@@ -10,10 +10,6 @@ import "stury:lib/ops/write"
 
 // Header discovery, column union, key hashing/lookup, and output column ordering for delimited writes.
 
-// Minimum object header width that builds an open-addressing hash table for column lookup.
-@(private)
-HEADER_HASH_MIN :: 8
-
 // The header of the table at `root` and whether its records are objects.
 @(private, require_results)
 table_header :: proc "contextless" (t: ^Table_Write, root: tape.Node_Index, single: bool) -> (h: Header, objects: bool) {
@@ -63,10 +59,8 @@ delimited_may_drop :: proc "contextless" (doc: ^tape.Document, h: Header) -> boo
 	if !ok || (ext.dups != .First && ext.dups != .Last) {
 		return false
 	}
-	for tbl in ext.tables {
-		if tbl.node <= h.node && h.node < tbl.node + tape.Node_Index(doc.nodes[tbl.node].n) {
-			return !bool(tbl.unique_keys)
-		}
+	if tbl, inside := tape.table_around(ext, doc, h.node); inside {
+		return !bool(tbl.unique_keys)
 	}
 	return true
 }
@@ -84,11 +78,35 @@ slots_insert_strings :: proc "contextless" (slots: []u32, names: []string) #no_b
 	}
 }
 
-@(private = "file", require_results)
+// Inserts `names` into zero-initialized power-of-two `slots`, returning true if any name repeats.
+@(private, require_results)
+slots_insert_unique :: proc "contextless" (slots: []u32, names: []string) -> bool #no_bounds_check {
+	mask := u32(len(slots) - 1)
+	for n, idx in names {
+		i := tape.text_hash(transmute([]u8)n) & mask
+		for slots[i] != 0 {
+			if names[int(slots[i]) - 1] == n {
+				return true
+			}
+			i = (i + 1) & mask
+		}
+		slots[i] = u32(idx + 1)
+	}
+	return false
+}
+
+@(private, require_results)
 slots_grow :: proc(slots: ^[]u32, names: []string, allocator: runtime.Allocator) -> runtime.Allocator_Error {
-	n := max(len(slots^) * 2, 32)
-	for n < 2 * (len(names) + 1) {
-		n *= 2
+	need, ok := tape.tabular_slots_len(max(len(names), len(slots^)))
+	if !ok {
+		return .Out_Of_Memory
+	}
+	n := max(need, 32)
+	if len(slots^) > 0 {
+		if len(slots^) > max(int) / 2 || u64(len(slots^) * 2) > u64(max(u32)) {
+			return .Out_Of_Memory
+		}
+		n = max(n, len(slots^) * 2)
 	}
 	grown, err := make([]u32, n, allocator)
 	if err = hook.took(err, raw_data(grown), n); err != nil {
@@ -132,11 +150,74 @@ header_columns :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.
 		return false
 	}
 	may_drop := delimited_may_drop(w.doc, h^)
+	dropped: []bool
+	defer delete(dropped, w.allocator)
 	kept := h.width
 	if may_drop {
-		kept = 0
-		for j in 0 ..< h.width {
-			kept += int(!tape.column_dropped(w.doc, h.keys, j, h.width))
+		dropped, err = make([]bool, h.width, w.allocator)
+		if err = hook.took(err, raw_data(dropped), h.width); err != nil {
+			w.err = err
+			return false
+		}
+		ext := &w.doc.ext.format.(tape.Tabular_Ext)
+		tbl, inside := tape.table_around(ext, w.doc, h.node)
+		if ext.dups == .First && inside && tbl.slots_len > 0 {
+			slice.fill(dropped, true)
+			kept = 0
+			for s in ext.slots[tbl.slots_lo:][:tbl.slots_len] {
+				if s != 0 && int(s - 1) < h.width {
+					dropped[s - 1] = false
+					kept += 1
+				}
+			}
+		} else {
+			n, sok := tape.tabular_slots_len(h.width)
+			if !sok {
+				w.err = runtime.Allocator_Error.Out_Of_Memory
+				return false
+			}
+			stack: [256]u32
+			seen := stack[:n] if n <= len(stack) else nil
+			if n > len(stack) {
+				seen, err = make([]u32, n, w.allocator)
+				if err = hook.took(err, raw_data(seen), n * size_of(u32)); err != nil {
+					w.err = err
+					return false
+				}
+			}
+			defer if n > len(stack) {
+				delete(seen, w.allocator)
+			}
+			kept = 0
+			mask := u32(len(seen) - 1)
+			forward := ext.dups == .First
+			for step in 0 ..< h.width {
+				j := step if forward else h.width - 1 - step
+				k := h.keys[j]
+				dup := false
+				if len(seen) == 0 {
+					for prev in 0 ..< step {
+						o := prev if forward else h.width - 1 - prev
+						if tape.same_keys(w.doc.format, w.doc.src, k, w.doc.src, h.keys[o]) {
+							dup = true
+							break
+						}
+					}
+				} else {
+					slot := tape.token_key_hash(w.doc.src, w.doc.format, k, ext.seed) & mask
+					for ; seen[slot] != 0; slot = (slot + 1) & mask {
+						if tape.same_keys(w.doc.format, w.doc.src, k, w.doc.src, h.keys[int(seen[slot]) - 1]) {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						seen[slot] = u32(j + 1)
+					}
+				}
+				dropped[j] = dup
+				kept += int(!dup)
+			}
 		}
 	}
 	if !sort_keys {
@@ -150,7 +231,7 @@ header_columns :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.
 		}
 		k := 0
 		for j in 0 ..< h.width {
-			if !tape.column_dropped(w.doc, h.keys, j, h.width) {
+			if !dropped[j] {
 				t.order[k] = j
 				k += 1
 			}
@@ -183,7 +264,7 @@ header_columns :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.
 	} else {
 		k := 0
 		for j in 0 ..< h.width {
-			if may_drop && tape.column_dropped(w.doc, h.keys, j, h.width) {
+			if may_drop && dropped[j] {
 				continue
 			}
 			s := key_text(t, h^, j, h.node) or_return
@@ -274,7 +355,7 @@ key_union_add :: #force_no_inline proc(w: ^write.Tree, keys: ^[dynamic]tape.Node
 			}
 			slots^[idx] = u32(len(names^))
 		}
-	} else if len(names^) > HEADER_HASH_MIN {
+	} else if len(names^) > tape.SMALL_OBJECT {
 		err = slots_grow(slots, names^[:], w.allocator)
 	}
 	if err != nil {
@@ -351,22 +432,18 @@ same_header_key :: #force_inline proc "contextless" (t: ^Table_Write, doc: ^tape
 	return same_key(doc, k, t.keys_at[j])
 }
 
-// The text of the key of column `j` of header `h`.
-@(private = "file", require_results)
-column_text :: proc(t: ^Table_Write, h: Header, j: int) -> (string, bool) {
-	if t.stream != nil && t.stream.known {
-		return t.stream.names[j], true
-	}
-	if h.delimited {
-		return write.text_of_token(t.w, h.keys[j])
-	}
-	return write.text_of(t.w, t.keys_at[j])
-}
-
 // The text of column `j` of header `h`, setting `Refused{at, .No_Spelling}` when the key has no text.
 @(private, require_results)
 key_text :: proc(t: ^Table_Write, h: Header, j: int, at: tape.Node_Index) -> (string, bool) {
-	s, ok := column_text(t, h, j)
+	s: string
+	ok := true
+	if t.stream != nil && t.stream.known {
+		s = t.stream.names[j]
+	} else if h.delimited {
+		s, ok = write.text_of_token(t.w, h.keys[j])
+	} else {
+		s, ok = write.text_of(t.w, t.keys_at[j])
+	}
 	if !ok && t.w.err == nil {
 		t.w.err = write.Refused{at, .No_Spelling}
 	}

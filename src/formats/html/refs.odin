@@ -1,35 +1,11 @@
 package html
 
 import "base:intrinsics"
+import "core:unicode/utf8"
 import "stury:lib/base/encoding"
 import "stury:lib/base/spell"
 
 // Character references, read once by the tokenizer (reporting errors) and again by `decode` (writing values).
-
-@(private = "file")
-utf8_encode_rune :: proc "contextless" (dst: []u8, r: rune) -> int #no_bounds_check {
-	c := u32(r)
-	switch {
-	case c <= 0x7F:
-		dst[0] = u8(c)
-		return 1
-	case c <= 0x7FF:
-		dst[0] = 0xC0 | u8(c >> 6)
-		dst[1] = 0x80 | u8(c & 0x3F)
-		return 2
-	case c <= 0xFFFF:
-		dst[0] = 0xE0 | u8(c >> 12)
-		dst[1] = 0x80 | u8((c >> 6) & 0x3F)
-		dst[2] = 0x80 | u8(c & 0x3F)
-		return 3
-	case:
-		dst[0] = 0xF0 | u8(c >> 18)
-		dst[1] = 0x80 | u8((c >> 12) & 0x3F)
-		dst[2] = 0x80 | u8((c >> 6) & 0x3F)
-		dst[3] = 0x80 | u8(c & 0x3F)
-		return 4
-	}
-}
 
 @(private)
 Ref :: struct {
@@ -127,7 +103,9 @@ read_numeric :: proc "contextless" (p, end: [^]u8) -> (r: Ref) {
 	if d != .None {
 		r.errors[k], r.err_at[k] = d, q
 	}
-	r.n = utf8_encode_rune(r.value[:], rune(code))
+	b, n := utf8.encode_rune(rune(code))
+	copy(r.value[:], b[:n])
+	r.n = n
 	return
 }
 
@@ -138,7 +116,8 @@ decode :: proc "contextless" (src: []u8, s: Span, buf: []u8) -> (text: string, o
 	if s.flags & ~{.Missing, .Owned} == {} {
 		return string(p[:s.n]), true
 	}
-	if len(buf) < decode_room(s) {
+	room := decode_room(s)
+	if room < 0 || len(buf) < room {
 		return "", false
 	}
 	end := p[s.n:]

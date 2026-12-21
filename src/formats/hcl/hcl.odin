@@ -16,11 +16,12 @@ Spec :: enum u8 {
 
 Options :: tape.Options
 
+@(private)
 ID :: tape.FORMAT_ID_HCL
 @(private)
 CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers, .Plain_Exprs}
 @(private)
-FACTS :: tape.COMMENTS + {.Style}
+FACTS :: tape.COMMENTS + {.Style, .Template_Syntax}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format{
@@ -33,7 +34,7 @@ FORMATS := [Spec]tape.Format{
 		refuses   = {.Invalid_Utf8},
 		bounds    = bounds,
 		decode    = text_decoded,
-		number    = tape.number_strict,
+		number    = hcl_number,
 		same_text = same_text,
 		key_hash  = key_hash,
 		room      = decode_room,
@@ -56,28 +57,33 @@ error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> s
 	return tape.error_message(buf, err, src, as(.Hcl))
 }
 
-// Validates `src` as HCL2, returning nil on success or the first syntax/budget error.
-@(require_results)
-validate :: #force_inline proc(src: []u8, spec := Spec.Hcl, opts := Options{}, allocator := context.allocator) -> tape.Error {
+@(private = "file")
+read_refused :: #force_inline proc "contextless" (spec: Spec, opts: Options) -> tape.Error {
 	if opts.pieces != nil {
 		return tape.Bad_Option{"pieces"}
 	}
 	if spec > max(Spec) {
 		return tape.Bad_Option{"spec"}
 	}
-	return validate_as(src, true, opts, allocator) if opts.budget.steps != 0 else validate_as(src, false, opts, allocator)
+	return nil
+}
+
+// Validates `src` as HCL2, returning nil on success or the first syntax/budget error.
+@(require_results)
+validate :: #force_inline proc(src: []u8, spec := Spec.Hcl, opts := Options{}, allocator := context.allocator) -> tape.Error {
+	if e := read_refused(spec, opts); e != nil {
+		return e
+	}
+	return validate_as(src, true, opts, allocator) if tape.read_lax(opts) else validate_as(src, false, opts, allocator)
 }
 
 // Builds a queryable `tape.Document` for HCL2 input `src` with comments preserved as facts.
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Hcl, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
+	if e := read_refused(spec, opts); e != nil {
+		return {}, e
 	}
-	if spec > max(Spec) {
-		return {}, tape.Bad_Option{"spec"}
-	}
-	if opts.budget.steps != 0 {
+	if tape.read_lax(opts) {
 		return build_as(src, true, opts, allocator)
 	}
 	return build_as(src, false, opts, allocator)
@@ -86,13 +92,13 @@ build :: #force_inline proc(src: []u8, spec := Spec.Hcl, opts := Options{}, allo
 // Scans HCL2 input `src`, retaining only nodes reached by `demand`.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Hcl, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
+	if e := read_refused(spec, opts); e != nil {
+		return {}, e
 	}
-	if spec > max(Spec) {
-		return {}, tape.Bad_Option{"spec"}
+	if read.stop_early {
+		return {}, tape.Bad_Option{"stop_early"}
 	}
-	if opts.budget.steps != 0 {
+	if tape.read_lax(opts) {
 		return scan_as(src, demand, true, read, opts, allocator)
 	}
 	return scan_as(src, demand, false, read, opts, allocator)
@@ -108,14 +114,14 @@ walk :: proc(
 	allocator := context.allocator,
 ) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
-	if opts.pieces != nil {
-		return 0, tape.Bad_Option{"pieces"}, false
+	if e := read_refused(.Hcl, opts); e != nil {
+		return 0, e, false
 	}
 	if e := tape.options_refused(&FORMATS[.Hcl], opts); e != nil {
 		return 0, e, false
 	}
 	ctx := context
-	if opts.budget.steps != 0 {
+	if tape.read_lax(opts) {
 		return walk_text(src, true, opts, h, regs, allocator, &ctx, on)
 	}
 	return walk_text(src, false, opts, h, regs, allocator, &ctx, on)
@@ -135,7 +141,7 @@ build_as :: #force_no_inline proc(src: []u8, $LAX: bool, opts: Options, caller: 
 		return walk_text(src, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
 	// Duplicate keys are rejected during `Hcl_Tree` construction, so no post-build duplicate scan is needed.
-	return ops_build.read_build(src, &FORMATS[.Hcl], &RULES, opts, caller, node_bound, walk_fn, nil, max(int))
+	return ops_build.read_build(src, &FORMATS[.Hcl], &RULES, opts, caller, ops_build.default_node_bound, walk_fn, nil, max(int))
 }
 
 @(private = "file")
@@ -143,10 +149,5 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $LAX: bool, re
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, LAX, opts, h, regs, a, ctx, ops_build.scanner_key_skip_hook)
 	}
-	return spelled_present(ops_build.read_scan(src, demand, &FORMATS[.Hcl], read, opts, caller, nil, node_bound, walk_fn))
-}
-
-@(private)
-node_bound :: #force_inline proc "contextless" (src: []u8, _: u64) -> u64 {
-	return u64(len(src)) + 16
+	return spelled_present(ops_build.read_scan(src, demand, &FORMATS[.Hcl], read, opts, caller, nil, ops_build.default_node_bound, walk_fn))
 }

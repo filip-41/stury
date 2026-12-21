@@ -21,53 +21,38 @@ node_float_is_exact :: #force_inline proc "contextless" (doc: ^tape.Document, at
 // Single-parse SQL numeric comparison (avoids parsing `.Node` numbers twice for NaN check + compare).
 // Returns `valid = false` when either operand is NaN.
 @(private = "file")
-sql_compare_node_int :: #force_inline proc(h: ^query.Heap, a: query.Value, bi: i64) -> (cmp: int, valid: bool, handled: bool) {
+sql_compare_node_scalar :: #force_inline proc(h: ^query.Heap, a, b: query.Value, $is_double: bool) -> (cmp: int, valid: bool, handled: bool) {
 	EXACT_INT_BOUND :: i64(1) << 53
-	d := (^query.Doc_Block)(a.p)
-	at := tape.Node_Index(a.n)
-	if n, nok := tape.node_number(&d.doc, at); nok {
-		if n.kind == .Int {
-			av := i64(n.bits)
-			return int(av > bi) - int(av < bi), true, true
-		}
-		if n.kind == .Float && node_float_is_exact(&d.doc, at) {
-			af := transmute(f64)n.bits
-			if math.is_nan(af) {
-				return 0, false, true
-			}
-			if bi > -EXACT_INT_BOUND && bi < EXACT_INT_BOUND {
-				bf := f64(bi)
-				return int(af > bf) - int(af < bf), true, true
-			}
-			return query.compare_numbers(h, query.double_value(af), query.int_value(bi)), true, true
-		}
-	}
-	return 0, false, false
-}
-
-@(private = "file")
-sql_compare_node_double :: #force_inline proc(h: ^query.Heap, a: query.Value, bf: f64) -> (cmp: int, valid: bool, handled: bool) {
-	EXACT_INT_BOUND :: i64(1) << 53
-	if math.is_nan(bf) {
-		return 0, false, true
+	when is_double {
+		if math.is_nan(b.f) { return 0, false, true }
 	}
 	d := (^query.Doc_Block)(a.p)
 	at := tape.Node_Index(a.n)
-	if n, nok := tape.node_number(&d.doc, at); nok {
-		if n.kind == .Float && node_float_is_exact(&d.doc, at) {
-			af := transmute(f64)n.bits
-			if math.is_nan(af) {
-				return 0, false, true
-			}
-			return int(af > bf) - int(af < bf), true, true
-		}
-		if n.kind == .Int {
-			av := i64(n.bits)
+	n, nok := tape.node_number(&d.doc, at)
+	if !nok { return 0, false, false }
+	if n.kind == .Int {
+		av := i64(n.bits)
+		when !is_double {
+			return int(av > b.i) - int(av < b.i), true, true
+		} else {
 			if av > -EXACT_INT_BOUND && av < EXACT_INT_BOUND {
 				af := f64(av)
+				return int(af > b.f) - int(af < b.f), true, true
+			}
+			return query.compare_numbers(h, query.int_value(av), b), true, true
+		}
+	}
+	if n.kind == .Float && node_float_is_exact(&d.doc, at) {
+		af := transmute(f64)n.bits
+		if math.is_nan(af) { return 0, false, true }
+		when is_double {
+			return int(af > b.f) - int(af < b.f), true, true
+		} else {
+			if b.i > -EXACT_INT_BOUND && b.i < EXACT_INT_BOUND {
+				bf := f64(b.i)
 				return int(af > bf) - int(af < bf), true, true
 			}
-			return query.compare_numbers(h, query.int_value(av), query.double_value(bf)), true, true
+			return query.compare_numbers(h, query.double_value(af), b), true, true
 		}
 	}
 	return 0, false, false
@@ -85,21 +70,13 @@ sql_compare_numbers :: #force_inline proc(h: ^query.Heap, a, b: query.Value) -> 
 		return int(a.f > b.f) - int(a.f < b.f), true
 	}
 	if a.kind == .Node && b.kind == .Int {
-		if c, v, ok := sql_compare_node_int(h, a, b.i); ok {
-			return c, v
-		}
+		if c, v, ok := sql_compare_node_scalar(h, a, b, false); ok { return c, v }
 	} else if a.kind == .Int && b.kind == .Node {
-		if c, v, ok := sql_compare_node_int(h, b, a.i); ok {
-			return -c, v
-		}
+		if c, v, ok := sql_compare_node_scalar(h, b, a, false); ok { return -c, v }
 	} else if a.kind == .Node && b.kind == .Double {
-		if c, v, ok := sql_compare_node_double(h, a, b.f); ok {
-			return c, v
-		}
+		if c, v, ok := sql_compare_node_scalar(h, a, b, true); ok { return c, v }
 	} else if a.kind == .Double && b.kind == .Node {
-		if c, v, ok := sql_compare_node_double(h, b, a.f); ok {
-			return -c, v
-		}
+		if c, v, ok := sql_compare_node_scalar(h, b, a, true); ok { return -c, v }
 	} else if a.kind == .Node && b.kind == .Node {
 		da, db := (^query.Doc_Block)(a.p), (^query.Doc_Block)(b.p)
 		ata, atb := tape.Node_Index(a.n), tape.Node_Index(b.n)
@@ -147,13 +124,6 @@ sql_equal :: proc(h: ^query.Heap, a, b: query.Value, saw_str_num: ^bool = nil) -
 		return query.text_of(a) == query.text_of(b), .Ok
 	}
 	return query.equal(h, a, b)
-}
-
-// Iterative deep equality for SQL `GROUP BY` / `DISTINCT` / `COUNT(DISTINCT)` where `NaN` equals `NaN`
-// (including inside nested arrays and objects) and `Absent == Null`.
-@(private)
-sql_group_equal :: #force_inline proc(h: ^query.Heap, a, b: query.Value) -> (eq: bool, st: query.Status) {
-	return query.equal_group(h, a, b)
 }
 
 // SQL ordering comparison between two NON-NULL values. Returns `valid = false` for incomparable types or NaN.

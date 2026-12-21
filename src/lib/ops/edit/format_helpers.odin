@@ -1,7 +1,6 @@
 package edit
 
 import "base:runtime"
-import "core:container/handle_map"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -46,6 +45,65 @@ resolve_spec :: proc "contextless" (
 		}
 	}
 	return default_spec, nil
+}
+
+// Checks whether a structural object-root text editor must fall back to full reflow or refuse.
+@(require_results)
+struct_root_needs_reflow :: proc(
+	ov: ^Overlay,
+	doc: ^tape.Document,
+	target: ^tape.Format,
+	reflow: bool,
+	check_dropped := true,
+) -> (same_format, need_reflow: bool) {
+	same_format = doc.format == target
+	root_node, has_root := get_node(ov, ov.root)
+	need_reflow = reflow || !same_format || !has_root || root_node.state == .Replaced ||
+		(len(root_node.facts) > 0 && !facts_only_comments(root_node.facts[:], false)) ||
+		len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object ||
+		.Held in doc.flags || (check_dropped && .Dropped in doc.flags)
+	return
+}
+
+// Refuses with `.Layout_Reflow_Needed` when `!reflow && same_format`, or rewrites the full document via `spell_fn`.
+@(require_results)
+reflow_or_refuse :: proc(
+	reflow: bool,
+	ov: ^Overlay,
+	doc: ^tape.Document,
+	same_format: bool,
+	msg: string,
+	splices: ^[dynamic]Splice,
+	dropped: ^tape.Facts,
+	scratch: runtime.Allocator,
+	user: rawptr,
+	spell_fn: proc(user: rawptr, ov: ^Overlay, out: ^[dynamic]u8, scratch: runtime.Allocator) -> (tape.Facts, Error),
+) -> Error {
+	if !reflow && same_format {
+		return refuse(.Layout_Reflow_Needed, msg)
+	}
+	clear(splices)
+	buf := make([dynamic]u8, scratch)
+	dropped^ = spell_fn(user, ov, &buf, scratch) or_return
+	push_splice(splices, 0, u64(len(doc.src)), buf[:], tape.ROOT, full_rewalk = true, rewritten = true) or_return
+	return nil
+}
+
+// Strips a `"v = "` (or optional `"v="`/`"v ="`) wrapper prefix and trailing `'\n'` from an encoded scalar value.
+@(require_results)
+strip_wrapped_kv :: proc "contextless" (encoded: []u8, allow_no_space := false) -> (val: []u8, ok: bool) {
+	val = encoded
+	if len(val) >= 4 && string(val[:4]) == "v = " {
+		val = val[4:]
+	} else if allow_no_space && len(val) >= 3 && string(val[:3]) == "v =" {
+		val = val[3:]
+	} else {
+		return nil, false
+	}
+	if len(val) > 0 && val[len(val) - 1] == '\n' {
+		val = val[:len(val) - 1]
+	}
+	return val, true
 }
 
 // Converts a `lib/ops/write.Error` into `edit.Error`. Polymorphic over `err` and `Refused` so
@@ -164,129 +222,6 @@ make_struct_emit :: #force_inline proc "contextless" (
 		}
 		dropped^ = cx.dropped
 		return nil
-	}
-}
-
-Base_Ref_Attr_Sync :: struct {
-	arena:          ^runtime.Arena,
-	backing:        runtime.Allocator,
-	saved:          [dynamic]Saved_Node_Facts,
-	old_structural: bool,
-	old_present:    tape.Facts,
-	synced:         bool,
-}
-
-@(private = "file")
-attr_name_eq :: proc "contextless" (a, b: string, case_fold: bool) -> bool {
-	return spell.ascii_eq_fold(a, b) if case_fold else a == b
-}
-
-// Temporarily mirrors attribute differences from `n.val.base_ref` onto `n.facts` for cross-element
-// `Base_Ref` replacements so surgical markup commits carry attributes with moved elements (e.g. `.v |= reverse`).
-@(require_results)
-sync_base_ref_attrs :: proc(st: ^Base_Ref_Attr_Sync, ov: ^Overlay, case_fold: bool, allocator: runtime.Allocator) -> (err: Error) {
-	st^ = {}
-	if ov == nil || ov.base == nil || !ov.dirty { return nil }
-	doc := ov.base
-	if .Attribute not_in doc.present { return nil }
-	st.old_structural = ov.has_structural
-	st.old_present = ov.present
-	st.backing = allocator
-	defer if err != nil { restore_base_ref_attrs(ov, st) }
-
-	Attr_Pair :: struct { k, v: string }
-	collect :: proc(doc: ^tape.Document, node: tape.Node_Index, buf: ^[dynamic]u8, sc: runtime.Allocator) -> (out: [dynamic]Attr_Pair, err: runtime.Allocator_Error) {
-		out = make([dynamic]Attr_Pair, 0, 4, sc) or_return
-		for bf in tape.facts_of(doc, node) {
-			if bf.kind != .Attribute { continue }
-			kt, vt := tape.attribute(doc, bf)
-			ks, kst := tape.decode_text_into(doc, kt, buf)
-			if kst == .Out_Of_Memory { return out, .Out_Of_Memory }
-			if kst != .Ok { continue }
-			k_copy := strings.clone(ks, sc) or_return
-			vs, vst := tape.decode_text_into(doc, vt, buf)
-			if vst == .Out_Of_Memory { return out, .Out_Of_Memory }
-			if vst != .Ok { continue }
-			v_copy := strings.clone(vs, sc) or_return
-			append(&out, Attr_Pair{k_copy, v_copy}) or_return
-		}
-		return out, nil
-	}
-	find_attr :: proc "contextless" (attrs: []Attr_Pair, name: string, case_fold: bool) -> (string, bool) {
-		for a in attrs {
-			if attr_name_eq(a.k, name, case_fold) { return a.v, true }
-		}
-		return "", false
-	}
-	has_override :: proc "contextless" (facts: []Fact_Override, name: string, case_fold: bool) -> bool {
-		for f in facts {
-			if f.kind == .Attribute && attr_name_eq(f.attr, name, case_fold) { return true }
-		}
-		return false
-	}
-
-	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n, _ in handle_map.dynamic_iterate(&it) {
-		if !n.has_edits { continue }
-		rv := n.val.base_ref if (n.state == .Replaced && n.val.kind == .Base_Ref) else (n.base_ref if n.state == .Container_Delta else tape.NO_NODE)
-		bv := n.base
-		if bv == tape.NO_NODE || bv == tape.ROOT || rv == tape.NO_NODE || rv == tape.ROOT || bv == rv { continue }
-		if uint(bv) >= uint(len(doc.nodes)) || uint(rv) >= uint(len(doc.nodes)) { continue }
-		if tape.is_text_key(doc.nodes[bv - 1]) || tape.is_text_key(doc.nodes[rv - 1]) { continue }
-
-		if st.arena == nil {
-			ar := new(runtime.Arena, allocator) or_return
-			if ierr := runtime.arena_init(ar, 2048, allocator); ierr != nil {
-				free(ar, allocator)
-				return ierr
-			}
-			st.arena = ar
-			st.saved = make([dynamic]Saved_Node_Facts, 0, 4, runtime.arena_allocator(ar)) or_return
-		}
-		sc := runtime.arena_allocator(st.arena)
-		buf := make([dynamic]u8, 0, 64, sc) or_return
-		base_attrs := collect(doc, bv, &buf, sc) or_return
-		ref_attrs := collect(doc, rv, &buf, sc) or_return
-		if len(base_attrs) == 0 && len(ref_attrs) == 0 { continue }
-
-		nf := make([dynamic]Fact_Override, len(n.facts), len(n.facts) + len(base_attrs) + len(ref_attrs), sc) or_return
-		copy(nf[:], n.facts[:])
-		for ba in base_attrs {
-			if has_override(n.facts[:], ba.k, case_fold) { continue }
-			if _, in_ref := find_attr(ref_attrs[:], ba.k, case_fold); !in_ref {
-				append(&nf, Fact_Override{kind = .Attribute, attr = ba.k, deleted = true}) or_return
-			}
-		}
-		for ra in ref_attrs {
-			if has_override(n.facts[:], ra.k, case_fold) { continue }
-			if bv_val, in_base := find_attr(base_attrs[:], ra.k, case_fold); !in_base || bv_val != ra.v {
-				vals := make([]string, 1, sc) or_return
-				vals[0] = ra.v
-				append(&nf, Fact_Override{kind = .Attribute, attr = ra.k, values = vals}) or_return
-			}
-		}
-		if len(nf) > len(n.facts) {
-			append(&st.saved, Saved_Node_Facts{h = n.handle, old_facts = n.facts}) or_return
-			n.facts = nf
-			ov.has_structural = true
-			ov.present += {.Attribute}
-			st.synced = true
-		}
-	}
-	return nil
-}
-
-restore_base_ref_attrs :: proc(ov: ^Overlay, st: ^Base_Ref_Attr_Sync) {
-	if st.synced {
-		restore_node_facts(ov, st.saved[:])
-		ov.has_structural = st.old_structural
-		ov.present = st.old_present
-		st.synced = false
-	}
-	if st.arena != nil {
-		runtime.arena_destroy(st.arena)
-		free(st.arena, st.backing)
-		st.arena = nil
 	}
 }
 
@@ -434,8 +369,10 @@ emit_line_comment_splices :: proc(
 	return nil
 }
 
-// Validates that `raw` parses as a single scalar value under `build_fn` when prefixed with `wrap_prefix`
-// (e.g. `"K="` for dotenv, `"v = "` for INI), with no trailing bytes or comment facts.
+// Validates that `raw` parses as a single value under `build_fn` when prefixed with `wrap_prefix`
+// (e.g. `"K="` for dotenv, `"v = "` for INI/TOML), with no trailing bytes or stray comment facts.
+// When `allow_containers` is true, permits a single container value and internal comments while still
+// rejecting trailing comments or `.Comment_Foot`.
 @(require_results)
 validate_wrapped_raw_scalar :: proc(
 	raw: string,
@@ -446,6 +383,7 @@ validate_wrapped_raw_scalar :: proc(
 	refuse_msg: string,
 	base_node: tape.Node_Index,
 	scratch: runtime.Allocator,
+	allow_containers := false,
 ) -> Error {
 	if len(wrap_prefix) > max(int) - len(raw) {
 		return .Out_Of_Memory
@@ -459,15 +397,34 @@ validate_wrapped_raw_scalar :: proc(
 	copy(wrapped[len(wrap_prefix):], raw)
 	doc, berr := build_fn(wrapped, spec, {budget = budget}, scratch)
 	if berr != nil {
-		return convert_tape_error(berr)
+		err := berr
+		pref := u64(len(wrap_prefix))
+		#partial switch &e in err {
+		case tape.Fault:    e.at = e.at - pref if e.at >= pref else 0
+		case tape.Exceeded: e.at = e.at - pref if e.at >= pref else 0
+		}
+		return convert_tape_error(err)
 	}
 	defer tape.destroy_document(&doc)
-	if len(doc.nodes) != 3 || doc.nodes[0].kind != .Object || len(doc.facts) > 0 {
-		return refuse(.Unspellable_Value, refuse_msg)
+	if !allow_containers {
+		if len(doc.nodes) != 3 || doc.nodes[0].kind != .Object || len(doc.facts) > 0 {
+			return refuse(.Unspellable_Value, refuse_msg)
+		}
+	} else {
+		if len(doc.nodes) < 3 || doc.nodes[0].kind != .Object || tape.node_after(&doc, 2) != tape.Node_Index(len(doc.nodes)) {
+			return refuse(.Unspellable_Value, refuse_msg)
+		}
 	}
 	_, hi, ok := node_byte_span(&doc, 2)
 	if !ok || hi != u64(len(wrapped)) {
 		return refuse(.Unspellable_Value, refuse_msg)
+	}
+	if allow_containers {
+		for f in doc.facts {
+			if f.lo >= hi || f.kind == .Comment_Foot {
+				return refuse(.Unspellable_Value, refuse_msg)
+			}
+		}
 	}
 	return nil
 }

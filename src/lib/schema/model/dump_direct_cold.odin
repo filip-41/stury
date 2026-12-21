@@ -5,7 +5,6 @@ package model
 import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
-import "core:strconv"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
@@ -15,11 +14,7 @@ dump_check_cold :: #force_no_inline proc(plan: ^Type_Plan, judging: ^Applied, v:
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator, block_size = 16 * 1024)
 	defer mem.dynamic_arena_destroy(&arena)
-	scr := mem.dynamic_arena_allocator(&arena)
-	omit_state := Dump_Omit{plan = plan, opts = opts, scratch = scr}
-	defer dump_omit_destroy(&omit_state)
-	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
-	return dump_check_with_omit(plan, judging, v, sink, &omit_hook, allocator, scr)
+	return dump_check_run(plan, judging, v, opts, sink, allocator, mem.dynamic_arena_allocator(&arena))
 }
 
 // Lazy scratch arena and map entry helpers.
@@ -38,30 +33,18 @@ dump_scratch_ensure :: #force_no_inline proc(scr: ^^Dump_Scratch, plan: ^Type_Pl
 	}
 	s := (^Dump_Scratch)(raw_data(raw))
 	s.allocator = allocator
-	mem.dynamic_arena_init(&s.arena, allocator, allocator, block_size = 16 * 1024)
-	da := mem.dynamic_arena_allocator(&s.arena)
-	s.omit = Dump_Omit{plan = plan, opts = opts, scratch = da}
-	s.releases.allocator = da
+	s.vals = {backing_allocator = allocator, minimum_block_size = 16 << 10}
+	s.omit = Dump_Omit{plan = plan, opts = opts, scratch = allocator}
+	s.releases.allocator = allocator
 	scr^ = s
 	return s, nil
 }
 
 @(private, cold)
-dump_scratch_vals :: #force_no_inline proc(s: ^Dump_Scratch) -> ^runtime.Arena {
-	if !s.vals_ready {
-		s.vals = {backing_allocator = mem.dynamic_arena_allocator(&s.arena), minimum_block_size = 16 << 10}
-		s.vals_ready = true
-	}
-	return &s.vals
-}
-
-@(private, cold)
 dump_scratch_destroy :: #force_no_inline proc(s: ^Dump_Scratch) {
+	delete(s.releases)
 	dump_omit_destroy(&s.omit)
-	if s.vals_ready {
-		runtime.arena_destroy(&s.vals)
-	}
-	mem.dynamic_arena_destroy(&s.arena)
+	runtime.arena_destroy(&s.vals)
 	runtime.mem_free_with_size(s, size_of(Dump_Scratch), s.allocator)
 }
 
@@ -80,25 +63,35 @@ dump_release_temps :: #force_no_inline proc(s: ^Dump_Scratch, count: int) {
 @(private, cold, require_results)
 dump_open_map_entries :: #force_no_inline proc(
 	scr: ^^Dump_Scratch, plan: ^Type_Plan, tn: ^Type_Node, map_ptr: rawptr,
-	opts: Dump_Opts, allocator: runtime.Allocator,
-) -> (entries: []Sorted_Map_Entry, bad_enum: bool, err: runtime.Allocator_Error) {
-	s := dump_scratch_ensure(scr, plan, opts, allocator) or_return
-	vals := dump_scratch_vals(s)
+	opts: Dump_Opts, allocator: runtime.Allocator, rels: u8, err_out: ^Error,
+) -> (entries: []Sorted_Map_Entry, ok: bool) {
+	if rels == max(u8) {
+		err_out^ = tape.Error(tape.Exceeded{kind = .Depth})
+		return nil, false
+	}
+	s, serr := dump_scratch_ensure(scr, plan, opts, allocator)
+	if serr != nil {
+		err_out^ = serr
+		return nil, false
+	}
+	vals := &s.vals
 	temp := runtime.arena_temp_begin(vals)
 	collected, mbad, merr := collect_sorted_map_entries(plan, tn, map_ptr, runtime.arena_allocator(vals))
 	if mbad || merr != nil {
 		runtime.arena_temp_end(temp)
-		return nil, mbad, merr
+		err_out^ = Model_Error{kind = .Not_A_Member} if mbad else merr
+		return nil, false
 	}
 	if len(collected) == 0 {
 		runtime.arena_temp_end(temp)
-		return nil, false, nil
+		return nil, true
 	}
 	if _, rerr := append(&s.releases, temp); rerr != nil {
 		runtime.arena_temp_end(temp)
-		return nil, false, rerr
+		err_out^ = rerr
+		return nil, false
 	}
-	return collected, false, nil
+	return collected, true
 }
 
 // Fast omit, path redaction, and error pointer reconstruction.
@@ -107,21 +100,26 @@ dump_open_map_entries :: #force_no_inline proc(
 dump_field_omitted_fast :: #force_no_inline proc(
 	plan: ^Type_Plan, si: ^Struct_Info, df: ^Dump_Field, struct_ptr: rawptr,
 	opts: Dump_Opts, scr: ^^Dump_Scratch, allocator: runtime.Allocator,
-) -> bool {
+) -> (omitted: bool, err: runtime.Allocator_Error) {
 	if df.flags & {.Omit_Unset, .Omit_Empty, .Optional} == {} {
-		return false
+		return false, nil
 	}
 	field_ptr := rawptr(uintptr(struct_ptr) + uintptr(df.offset))
 	ftn := &plan.nodes[df.node]
-	omitted, check_default := field_omitted_non_default(plan, si, int(df.field_idx), df.flags, ftn, struct_ptr, field_ptr, opts)
+	check_default: bool
+	omitted, check_default = field_omitted_non_default(plan, si, int(df.field_idx), df.flags, ftn, struct_ptr, field_ptr, opts)
 	if omitted || !check_default {
-		return omitted
+		return omitted, nil
 	}
 	s, serr := dump_scratch_ensure(scr, plan, opts, allocator)
 	if serr != nil {
-		return false
+		return false, serr
 	}
-	return dump_field_equals_default(&s.omit, &si.fields[df.field_idx], ftn, field_ptr)
+	omitted = dump_field_equals_default(&s.omit, &si.fields[df.field_idx], ftn, field_ptr)
+	if s.omit.oom {
+		return false, .Out_Of_Memory
+	}
+	return omitted, nil
 }
 
 @(private, cold, require_results)
@@ -129,11 +127,15 @@ dump_count_struct_fields :: #force_no_inline proc(
 	plan: ^Type_Plan, si: ^Struct_Info, at: uintptr,
 	opts: Dump_Opts, exclude_opt, has_tag: bool,
 	scr: ^^Dump_Scratch, allocator: runtime.Allocator,
-) -> u64 #no_bounds_check {
+) -> (u64, runtime.Allocator_Error) #no_bounds_check {
 	cnt := u64(1) if has_tag else u64(0)
 	if si.has_dump_omit || (si.has_optional && exclude_opt) {
 		for &df in si.dump_fields[:len(si.dump_fields) - 1] {
-			if !dump_field_omitted_fast(plan, si, &df, rawptr(at), opts, scr, allocator) {
+			omitted, err := dump_field_omitted_fast(plan, si, &df, rawptr(at), opts, scr, allocator)
+			if err != nil {
+				return 0, err
+			}
+			if !omitted {
 				cnt += 1
 			}
 		}
@@ -143,7 +145,7 @@ dump_count_struct_fields :: #force_no_inline proc(
 	if si.capture_idx >= 0 {
 		cnt += u64(typed.raw_map_len((^runtime.Raw_Map)(at + si.capture_offset)^))
 	}
-	return cnt
+	return cnt, nil
 }
 
 @(private = "file")
@@ -155,18 +157,7 @@ Dump_Path_View :: struct {
 @(private = "file")
 dump_path_seg_eq :: proc(v: Dump_Path_View, i: int, seg: string) -> bool #no_bounds_check {
 	f := v.frames[i] if i < len(v.frames) else v.cur
-	#partial switch f.mode {
-	case .Struct:
-		prev_df := intrinsics.ptr_offset(f.df, -1)
-		return pointer_segment_equals(seg, f.si.fields[prev_df.field_idx].name)
-	case .List:
-		buf: [24]u8 = ---
-		return seg == strconv.write_int(buf[:], i64(f.idx - 1), 10)
-	case .Map, .Capture_Map:
-		entries := ([^]Sorted_Map_Entry)(f.at)
-		return pointer_segment_equals(seg, entries[f.idx - 1].key_text)
-	}
-	return false
+	return step_seg_eq(dump_frame_step(f), seg)
 }
 
 @(private, cold, require_results)
@@ -198,13 +189,27 @@ dump_frame_step :: #force_inline proc "contextless" (f: Dump_Frame) -> tape.Step
 	return tape.Step(tape.Index(0))
 }
 
+@(private = "file", cold)
+frames_have_secret :: proc "contextless" (frames: []Dump_Frame, cur: Dump_Frame) -> bool #no_bounds_check {
+	if cur.mode == .Root {
+		return false
+	}
+	for f in frames {
+		if f.mode == .Struct && f.si.has_secret && .Secret in intrinsics.ptr_offset(f.df, -1).flags {
+			return true
+		}
+	}
+	return cur.mode == .Struct && cur.si.has_secret && .Secret in intrinsics.ptr_offset(cur.df, -1).flags
+}
+
 @(private, cold, require_results)
 dump_fail :: #force_no_inline proc(
 	frames: []Dump_Frame, cur: Dump_Frame, has_extra: bool, extra_step: tape.Step,
 	sink: ^Sink, allocator: runtime.Allocator, kind: Error_Kind, operand := "", want := Want{},
 ) -> Error {
+	secret := frames_have_secret(frames, cur)
 	if sink == nil && kind != .Duplicate_Key {
-		return Model_Error{kind = kind, want = want}
+		return Model_Error{kind = kind, want = want, secret = secret}
 	}
 	base_n := 0 if cur.mode == .Root else len(frames) + 1
 	total := base_n + (1 if has_extra else 0)
@@ -235,7 +240,7 @@ dump_fail :: #force_no_inline proc(
 	}
 	first: Model_Error
 	oom := false
-	_ = record_failure(sink, &first, &oom, allocator, kind, 0, steps, operand, want, false, false)
+	_ = record_failure(sink, &first, &oom, allocator, kind, 0, steps, operand, want, false, secret)
 	if oom {
 		error_destroy(first, allocator)
 		return runtime.Allocator_Error.Out_Of_Memory
@@ -283,13 +288,15 @@ dump_unwrap_wrappers :: #force_no_inline proc(
 			at = uintptr(inner)
 		case .Union:
 			u := &plan.unions[tn.union_idx]
-			arm_idx := int(read_union_tag(rawptr(at), u.tag_offset, u.tag_size)) - (0 if u.no_nil else 1)
-			if arm_idx < 0 {
+			raw_tag := typed.read_size(at + u.tag_offset, u.tag_size)
+			if !u.no_nil && raw_tag == 0 {
 				return nidx, at, tag, arm, rels, true, nil
 			}
-			if arm_idx >= len(u.arms) {
+			off := u64(0) if u.no_nil else u64(1)
+			if raw_tag >= u64(len(u.arms)) + off {
 				return nidx, at, tag, arm, rels, false, dump_fail(frames, cur, false, {}, sink, allocator, .No_Arm)
 			}
+			arm_idx := int(raw_tag - off)
 			ua := u.arms[arm_idx]
 			if u.mode == .Tag && u.tag_key != "" && ua.is_struct && ua.name != "" {
 				tag = u
@@ -306,7 +313,7 @@ dump_unwrap_wrappers :: #force_no_inline proc(
 			if serr != nil {
 				return nidx, at, tag, arm, rels, false, serr
 			}
-			vals := dump_scratch_vals(s)
+			vals := &s.vals
 			temp := runtime.arena_temp_begin(vals)
 			va_alloc := runtime.arena_allocator(vals)
 			cbuf, cerr := runtime.mem_alloc(max(ctn.size, 1), ctn.align, va_alloc)
@@ -317,6 +324,10 @@ dump_unwrap_wrappers :: #force_no_inline proc(
 			if ck := c.convert_to(c.to, rawptr(at), raw_data(cbuf), va_alloc); ck != .None {
 				runtime.arena_temp_end(temp)
 				return nidx, at, tag, arm, rels, false, dump_fail(frames, cur, false, {}, sink, allocator, ck)
+			}
+			if rels == max(u8) {
+				runtime.arena_temp_end(temp)
+				return nidx, at, tag, arm, rels, false, tape.Error(tape.Exceeded{kind = .Depth})
 			}
 			if _, rerr := append(&s.releases, temp); rerr != nil {
 				runtime.arena_temp_end(temp)

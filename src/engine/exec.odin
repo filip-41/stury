@@ -33,7 +33,6 @@ Record_Meta :: struct {
 	record_index: u64,
 	lo, hi:       u64,
 	raw_bytes:    []u8,
-	key:          tape.Token,
 }
 
 @(private)
@@ -558,7 +557,6 @@ make_record_meta :: proc "contextless" (opts: ^Exec_Options, idx: u64, r_info: t
 		lo           = r_info.lo,
 		hi           = r_info.hi,
 		raw_bytes    = raw,
-		key          = r_info.key,
 	}
 }
 

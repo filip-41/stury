@@ -85,13 +85,21 @@ dump_direct_loop :: #force_inline proc(
 	}
 	struct_open_count :: #force_inline proc(
 		plan: ^Type_Plan, si: ^Struct_Info, at: uintptr, opts: Dump_Opts,
-		exclude_opt, has_tag: bool, scr: ^^Dump_Scratch, allocator: runtime.Allocator,
-	) -> (u64, bool) #no_bounds_check {
+		exclude_opt: bool, scr: ^^Dump_Scratch, allocator: runtime.Allocator,
+	) -> (u64, bool, runtime.Allocator_Error) #no_bounds_check {
 		when NEEDS_COUNT {
-			cnt := dump_count_struct_fields(plan, si, at, opts, exclude_opt, has_tag, scr, allocator) when HAS_FEATURES else u64(len(si.dump_fields) - 1) + (1 if has_tag else 0)
-			return cnt, cnt == 0
+			when HAS_FEATURES {
+				cnt, err := dump_count_struct_fields(plan, si, at, opts, exclude_opt, false, scr, allocator)
+				if err != nil {
+					return 0, false, err
+				}
+				return cnt, cnt == 0, nil
+			} else {
+				cnt := u64(len(si.dump_fields) - 1)
+				return cnt, cnt == 0, nil
+			}
 		} else {
-			return 0, false
+			return 0, false, nil
 		}
 	}
 
@@ -100,11 +108,12 @@ dump_direct_loop :: #force_inline proc(
 	} else {
 		_ = keys_ptr
 	}
+	has_keys := keys_ptr != nil
 	exclude_opt := false
 	when HAS_FEATURES {
 		redact_mask := resolve_redact_mask(opts.redact_mask)
 		has_redact_paths := len(opts.redact_paths) > 0
-		exclude_opt = opts.exclude_none || opts.exclude_unset || opts.exclude_defaults
+		exclude_opt = exclude_any(opts)
 	}
 	inline_frames: [DUMP_INLINE_FRAMES]Dump_Frame = ---
 	frames := raw_data(inline_frames[:])
@@ -137,13 +146,16 @@ dump_direct_loop :: #force_inline proc(
 			return true
 		}
 		si := &structs[root_tn.struct_idx]
-		cnt, empty := struct_open_count(plan, si, uintptr(v), opts, exclude_opt, false, &scr, allocator)
+		cnt, empty, cerr := struct_open_count(plan, si, uintptr(v), opts, exclude_opt, &scr, allocator)
+		if cerr != nil {
+			return fail(w, buf, p, err_out, cerr)
+		}
 		if empty {
 			p, _ = open_container(p, true, 0, true)
 			sync_cursor(w, buf, p)
 			return true
 		}
-		p, cur = dump_struct_frame(si, uintptr(v), p, 0, cnt, exclude_opt, opts.redact, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
+		p, cur = dump_struct_frame(si, uintptr(v), p, 0, cnt, exclude_opt, opts.redact, has_keys, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
 	} else {
 		cur = Dump_Frame{
 			at        = uintptr(v),
@@ -180,15 +192,21 @@ dump_direct_loop :: #force_inline proc(
 				}
 				cur.df = intrinsics.ptr_offset(df, 1)
 				when HAS_FEATURES {
-					if .Check_Omit in cur.flags && dump_field_omitted_fast(plan, cur.si, df, rawptr(cur.at), opts, &scr, allocator) {
-						continue
+					if .Check_Omit in cur.flags {
+						omitted, oerr := dump_field_omitted_fast(plan, cur.si, df, rawptr(cur.at), opts, &scr, allocator)
+						if oerr != nil {
+							return fail(w, buf, p, err_out, oerr)
+						}
+						if omitted {
+							continue
+						}
 					}
 				}
 				if buf, p, limit, stop = grow_or_err(w, buf, p, limit); stop {
 					return true
 				}
 				when USE_PREENCODED_KEYS && HAS_FEATURES {
-					if ks := int(df.key_size); ks != 0 {
+					if ks := int(df.key_size); keys != nil && ks != 0 {
 						buf, p, limit = put_fast_key(w, buf, p, limit, &cur.aux, top + 1, keys[uint(df.key_off):], ks)
 					} else if buf, p, limit, ok = emit_key(w, buf, p, limit, &cur.aux, top + 1, cur.si.fields[df.field_idx].name, err_out); !ok {
 						return false
@@ -216,9 +234,10 @@ dump_direct_loop :: #force_inline proc(
 					if cur.si.capture_idx >= 0 {
 						cap_rm := (^runtime.Raw_Map)(cur.at + cur.si.capture_offset)
 						if cap_rm.len > 0 {
-							cap_entries, cbad, cerr := dump_open_map_entries(&scr, plan, &nodes[cur.si.capture_node], rawptr(cur.at + cur.si.capture_offset), opts, allocator)
-							if cbad || cerr != nil {
-								return fail(w, buf, p, err_out, Model_Error{kind = .Not_A_Member} if cbad else cerr)
+							cap_entries, cok := dump_open_map_entries(&scr, plan, &nodes[cur.si.capture_node], rawptr(cur.at + cur.si.capture_offset), opts, allocator, cur.rel_count, err_out)
+							if !cok {
+								sync_cursor(w, buf, p)
+								return false
 							}
 							if len(cap_entries) > 0 {
 								cap_child := nodes[cur.si.capture_node].child
@@ -250,7 +269,10 @@ dump_direct_loop :: #force_inline proc(
 								buf, p, limit, _ = put_sep(w, buf, p, limit, &aux_one, top)
 								next_at := up.at
 								up.at += uintptr(up.stride)
-								cnt, empty := struct_open_count(plan, cur.si, next_at, opts, exclude_opt, false, &scr, allocator)
+								cnt, empty, cerr := struct_open_count(plan, cur.si, next_at, opts, exclude_opt, &scr, allocator)
+								if cerr != nil {
+									return fail(w, buf, p, err_out, cerr)
+								}
 								if empty {
 									p, _ = open_container(p, true, 0, true)
 									if has_err(w) {
@@ -262,18 +284,31 @@ dump_direct_loop :: #force_inline proc(
 								init_aux: u32
 								p, init_aux = open_container(p, true, cnt, false)
 								cur.at = next_at
-								cur.df = raw_data(cur.si.encoded_fields) when USE_ENCODED_SLAB else raw_data(cur.si.dump_fields)
+								when USE_ENCODED_SLAB && HAS_FEATURES {
+									cur.df = raw_data(cur.si.encoded_fields) if has_keys else raw_data(cur.si.dump_fields)
+								} else {
+									cur.df = raw_data(cur.si.encoded_fields) when USE_ENCODED_SLAB else raw_data(cur.si.dump_fields)
+								}
 								cur.aux = init_aux
 								continue next
 							}
 						} else {
 							up.idx += 1
 							aux_one := u32(1)
-							buf, p, limit, _ = put_sep(w, buf, p, limit, &aux_one, top)
+							grew: bool
+							buf, p, limit, grew = put_sep(w, buf, p, limit, &aux_one, top)
+							if grew && has_err(w) {
+								sync_cursor(w, buf, p)
+								return true
+							}
 							init_aux: u32
 							p, init_aux = open_container(p, true, 0, false)
 							cur.at = up.at
-							cur.df = raw_data(cur.si.encoded_fields) when USE_ENCODED_SLAB else raw_data(cur.si.dump_fields)
+							when USE_ENCODED_SLAB && HAS_FEATURES {
+								cur.df = raw_data(cur.si.encoded_fields) if has_keys else raw_data(cur.si.dump_fields)
+							} else {
+								cur.df = raw_data(cur.si.encoded_fields) when USE_ENCODED_SLAB else raw_data(cur.si.dump_fields)
+							}
 							cur.aux = init_aux
 							up.at += uintptr(up.stride)
 							continue next
@@ -417,7 +452,10 @@ dump_direct_loop :: #force_inline proc(
 				return fail(w, buf, p, err_out, tape.Error(tape.Exceeded{kind = .Depth}))
 			}
 			si := &structs[nodes[vf_node].struct_idx]
-			cnt, empty := struct_open_count(plan, si, va, opts, exclude_opt, false, &scr, allocator)
+			cnt, empty, cerr := struct_open_count(plan, si, va, opts, exclude_opt, &scr, allocator)
+			if cerr != nil {
+				return fail(w, buf, p, err_out, cerr)
+			}
 			if empty {
 				p, _ = open_container(p, true, 0, true)
 				continue next
@@ -425,7 +463,7 @@ dump_direct_loop :: #force_inline proc(
 			if cur.mode != .Root && !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
 				return fail(w, buf, p, err_out, runtime.Allocator_Error.Out_Of_Memory)
 			}
-			p, cur = dump_struct_frame(si, va, p, 0, cnt, exclude_opt, opts.redact, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
+			p, cur = dump_struct_frame(si, va, p, 0, cnt, exclude_opt, opts.redact, has_keys, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
 			continue next
 		}
 
@@ -434,7 +472,7 @@ dump_direct_loop :: #force_inline proc(
 		cur, buf, p, limit, ret_val, done = dump_direct_cold_value(
 			plan, opts, sink, allocator, w, err_out,
 			vf_kind, vf_node, va, cur, &frames, &top, &cap_frames, &scr,
-			buf, p, limit, exclude_opt, has_redact_paths when HAS_FEATURES else false,
+			buf, p, limit, exclude_opt, has_redact_paths when HAS_FEATURES else false, has_keys,
 			SLOP, USE_ENCODED_SLAB, HAS_FEATURES, NEEDS_COUNT,
 			sync_cursor, grow, has_err,
 			put_null, put_bool, put_i64, put_u64, put_f64, put_f32, put_raw_number,

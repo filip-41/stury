@@ -455,7 +455,6 @@ finalize_quantile_acc :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc) -> (val
 		xs := ms.f64s[:]
 		n := len(xs)
 		if n == 0 { return query.NULL, .Done }
-		if ms.has_nan { return query.double_value(math.nan_f64()), .Done }
 		p_num, p_den, exact_dec := query.quantile_decimal_ratio(p)
 		exact_dec &&= u64(n - 1) <= max(u64) / p_den
 		lo, hi: int
@@ -478,13 +477,7 @@ finalize_quantile_acc :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc) -> (val
 			if (bi & 1023) == 1023 && !tick_step(&run.ec) { return query.ABSENT, run.ec.end }
 			if x < b { b = x }
 		}
-		if exact_dec {
-			if math.abs(a) < 1e200 && math.abs(b) < 1e200 {
-				return query.double_value((a * f64(p_den - rem) + b * f64(rem)) / f64(p_den)), .Done
-			}
-			return query.double_value(a + (b - a) * (f64(rem) / f64(p_den))), .Done
-		}
-		return query.double_value(a + (b - a) * (at - f64(lo))), .Done
+		return query.double_value(query.quantile_lerp_f64(a, b, rem, p_den, exact_dec, at - f64(lo))), .Done
 	}
 	n := len(ms.exact)
 	if n == 0 { return query.NULL, .Done }

@@ -7,12 +7,13 @@ import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/base/stack"
 import "stury:lib/core/tape"
 
 // Values written as JSON text, with no recursion over their depth.
 
 Json_Options :: struct {
-	indent:    int,
+	indent:    int, // values <= 0 are treated as compact (0) when `!tab`
 	tab:       bool,
 	sort_keys: bool,
 	ascii:     bool,
@@ -40,26 +41,18 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 			return write_node_json(h, out, d, tape.Node_Index(v.n), opts, 0)
 		}
 	}
-	pretty := opts.indent != 0 || opts.tab
+	pretty := opts.indent > 0 || opts.tab
 	compact_utf8 := !pretty && !opts.ascii
 	if compact_utf8 && !opts.sort_keys && v.kind == .Object {
 		if ob := (^Object_Block)(v.p); ob.flags & BLOCK_HAS_CONTAINER == 0 {
 			return write_flat_built_object(h, out, ob, opts)
 		}
 	}
-	st: Small_Stack(Write_Frame, 8)
-	defer {
-		for k in 0 ..< st.sp {
-			drop_write_frame(h, &st.buf[k])
-		}
-		for &f in st.dyn {
-			drop_write_frame(h, &f)
-		}
-		delete(st.dyn)
-	}
+	st: stack.Small_Stack(Write_Frame, 8)
+	defer stack.drain(&st, h, drop_write_frame)
 	open_write(h, out, &st, retain(v), opts) or_return
-	for small_stack_len(&st) > 0 {
-		f := small_stack_top(&st)
+	for stack.len(&st) > 0 {
+		f := stack.top(&st)
 		k, x: Value
 		more: bool
 		borrowed := false
@@ -95,11 +88,11 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 		object := type_of(f.v) == .Object
 		if !more {
 			if !f.first && pretty {
-				write_newline(h, out, opts, small_stack_len(&st) - 1) or_return
+				write_newline(h, out, opts, stack.len(&st) - 1) or_return
 			}
 			put_byte(h, out, '}' if object else ']') or_return
 			drop_write_frame(h, f)
-			small_stack_pop(&st)
+			stack.pop(&st)
 			continue
 		}
 		s: Status
@@ -112,7 +105,7 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 		} else {
 			s = put_byte(h, out, ',') if !f.first else .Ok
 			f.first = false
-			if s == .Ok && pretty { s = write_newline(h, out, opts, small_stack_len(&st)) }
+			if s == .Ok && pretty { s = write_newline(h, out, opts, stack.len(&st)) }
 			if s == .Ok && object { s = write_text(h, out, text_of(k), opts.ascii) }
 			if !borrowed {
 				release(h, k)
@@ -129,7 +122,7 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 			return s
 		}
 		if t := type_of(x); t == .Array || t == .Object {
-			if small_stack_len(&st) > depth_limit(h) {
+			if stack.len(&st) >= depth_limit(h) {
 				if !borrowed {
 					release(h, x)
 				}
@@ -152,7 +145,7 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 			if x.kind == .Node {
 				d := (^Doc_Block)(x.p)
 				if can_write_node_direct(d, opts) {
-					ns := write_node_json(h, out, d, tape.Node_Index(x.n), opts, small_stack_len(&st))
+					ns := write_node_json(h, out, d, tape.Node_Index(x.n), opts, stack.len(&st))
 					if !borrowed {
 						release(h, x)
 					}
@@ -182,9 +175,14 @@ ensure_room :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, need: int) -> Sta
 
 @(private = "file", cold)
 grow_out :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, need: int) -> Status {
-	want := max(len(out) + need, max(2 * cap(out), 64))
+	if need < 0 || need > max(int) - len(out) {
+		return fail_memory(h)
+	}
+	min_want := len(out) + need
+	doubled := 2 * cap(out) if cap(out) <= max(int) / 2 else max(int)
+	want := max(min_want, max(doubled, 64))
 	if h.limit > 0 && u64(want) > h.limit {
-		want = len(out) + need
+		want = min_want
 		if u64(want) > h.limit {
 			return fail_memory(h)
 		}
@@ -215,6 +213,11 @@ put_bytes :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string) -> Statu
 
 @(private)
 write_plain_quoted :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string) -> Status #no_bounds_check {
+	when size_of(int) < 8 {
+		if len(s) > max(int) - 2 {
+			return fail_memory(h)
+		}
+	}
 	need := len(s) + 2
 	ensure_room(h, out, need) or_return
 	raw := (^runtime.Raw_Dynamic_Array)(out)
@@ -229,6 +232,11 @@ write_plain_quoted :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string)
 @(private)
 write_compact_key :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string, comma: bool) -> Status #no_bounds_check {
 	if intrinsics.expect(plain_run_end(s, 0) == len(s), true) {
+		when size_of(int) < 8 {
+			if len(s) > max(int) - (3 + int(comma)) {
+				return fail_memory(h)
+			}
+		}
 		need := len(s) + 3 + int(comma)
 		ensure_room(h, out, need) or_return
 		raw := (^runtime.Raw_Dynamic_Array)(out)
@@ -266,7 +274,7 @@ drop_write_frame :: proc(h: ^Heap, f: ^Write_Frame) {
 }
 
 @(private = "file")
-open_write :: proc(h: ^Heap, out: ^[dynamic]u8, st: ^Small_Stack(Write_Frame, 8), v: Value, opts: Json_Options) -> Status {
+open_write :: proc(h: ^Heap, out: ^[dynamic]u8, st: ^stack.Small_Stack(Write_Frame, 8), v: Value, opts: Json_Options) -> Status {
 	object := type_of(v) == .Object
 	if length_of(h, v) == 0 {
 		release(h, v)
@@ -300,13 +308,18 @@ open_write :: proc(h: ^Heap, out: ^[dynamic]u8, st: ^Small_Stack(Write_Frame, 8)
 }
 
 @(private)
-write_newline :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, opts: Json_Options, depth: int) -> Status {
-	put_byte(h, out, '\n') or_return
-	ch: u8 = '\t' if opts.tab else ' '
-	count := depth if opts.tab else depth * opts.indent
-	for _ in 0 ..< count {
-		put_byte(h, out, ch) or_return
+write_newline :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, opts: Json_Options, depth: int) -> Status #no_bounds_check {
+	count := max(depth, 0) if opts.tab else 0
+	if !opts.tab && opts.indent > 0 && depth > 0 {
+		if depth > (max(int) - 1) / opts.indent { return fail_memory(h) }
+		count = depth * opts.indent
 	}
+	ensure_room(h, out, 1 + count) or_return
+	raw := (^runtime.Raw_Dynamic_Array)(out)
+	dst := ([^]u8)(raw.data)[raw.len:]
+	dst[0] = '\n'
+	if count > 0 { runtime.memset(&dst[1], '\t' if opts.tab else ' ', count) }
+	raw.len += 1 + count
 	return .Ok
 }
 
@@ -325,8 +338,8 @@ write_flat_built_object :: proc(h: ^Heap, out: ^[dynamic]u8, ob: ^Object_Block, 
 	return put_byte(h, out, '}')
 }
 
-@(private = "file", require_results)
-write_scalar :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {}) -> Status #no_bounds_check {
+@(private, require_results)
+write_scalar :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options) -> Status #no_bounds_check {
 	if v.kind == .Int {
 		ensure_room(h, out, 24) or_return
 		raw := (^runtime.Raw_Dynamic_Array)(out)
@@ -358,7 +371,7 @@ write_scalar :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options =
 }
 
 @(private, require_results)
-write_number :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, double: proc(buf: []u8, f: f64) -> string = nil) -> Status {
+write_number :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, double: proc(buf: []u8, f: f64) -> string) -> Status {
 	x := number_of(h, v) or_return
 	defer release(h, x)
 	if x.kind != .Double {
@@ -379,16 +392,17 @@ write_number :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, double: proc(buf: []
 @(require_results)
 write_bytes_base64 :: proc(h: ^Heap, out: ^[dynamic]u8, data: []u8) -> Status {
 	enc_len, ok := spell.base64_room(len(data))
-	if !ok || enc_len > max(int) - 2 - len(out) {
+	if !ok || enc_len > max(int) - 2 {
 		return fail_memory(h)
 	}
-	old_len := len(out)
-	if aerr := non_zero_resize(out, old_len + enc_len + 2); aerr != nil {
-		return fail_memory(h)
-	}
-	out[old_len] = '"'
-	_ = spell.base64_encode(out[old_len + 1 : old_len + 1 + enc_len], data)
-	out[old_len + 1 + enc_len] = '"'
+	need := enc_len + 2
+	ensure_room(h, out, need) or_return
+	raw := (^runtime.Raw_Dynamic_Array)(out)
+	dst := ([^]u8)(raw.data)[raw.len:]
+	dst[0] = '"'
+	_ = spell.base64_encode(dst[1:1 + enc_len], data)
+	dst[1 + enc_len] = '"'
+	raw.len += need
 	return .Ok
 }
 
@@ -447,15 +461,18 @@ plain_scalar :: proc "contextless" (s: string, from: int) -> int #no_bounds_chec
 @(require_results)
 write_text :: proc(h: ^Heap, out: ^[dynamic]u8, s: string, ascii := false) -> Status {
 	hex := spell.HEX_LOWER
-	if plain_run_end(s, 0) == len(s) {
+	first := plain_run_end(s, 0)
+	if first == len(s) {
 		return write_plain_quoted(h, out, s)
 	}
 	put_byte(h, out, '"') or_return
 	run := 0
-	for i := 0; i < len(s); {
-		i = plain_run_end(s, i)
-		if i >= len(s) {
-			break
+	for i := first; i < len(s); {
+		if i != first {
+			i = plain_run_end(s, i)
+			if i >= len(s) {
+				break
+			}
 		}
 		c := s[i]
 		if c >= 0x80 {
@@ -500,15 +517,14 @@ write_text :: proc(h: ^Heap, out: ^[dynamic]u8, s: string, ascii := false) -> St
 
 @(private = "file")
 write_unicode_escape :: proc(h: ^Heap, out: ^[dynamic]u8, r: rune) -> Status {
-	unit :: proc(h: ^Heap, out: ^[dynamic]u8, u: u32) -> Status {
-		hex := spell.HEX_LOWER
-		esc := [6]u8{'\\', 'u', hex[u >> 12 & 15], hex[u >> 8 & 15], hex[u >> 4 & 15], hex[u & 15]}
-		return put_bytes(h, out, string(esc[:]))
+	hex := spell.HEX_LOWER
+	x := u32(r)
+	units := [2]u32{x, 0} if x < 0x10000 else {0xD800 + (x - 0x10000) >> 10, 0xDC00 + (x - 0x10000) & 0x3FF}
+	n := 1 if x < 0x10000 else 2
+	buf: [12]u8
+	for u, i in units[:n] {
+		o := i * 6
+		buf[o], buf[o+1], buf[o+2], buf[o+3], buf[o+4], buf[o+5] = '\\', 'u', hex[u >> 12 & 15], hex[u >> 8 & 15], hex[u >> 4 & 15], hex[u & 15]
 	}
-	if r < 0x10000 {
-		return unit(h, out, u32(r))
-	}
-	x := u32(r) - 0x10000
-	unit(h, out, 0xD800 + (x >> 10)) or_return
-	return unit(h, out, 0xDC00 + (x & 0x3FF))
+	return put_bytes(h, out, string(buf[:n * 6]))
 }

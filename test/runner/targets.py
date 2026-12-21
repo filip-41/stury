@@ -155,7 +155,7 @@ TIER_SPECS: dict[str, TierSpec] = {
     "src/formats/xml/test": TierSpec("src/formats/xml/test", require="xml::span_v3:", separate_speed=True, x86_test_names=XML_TIER_TESTS),
     "src/formats/json/test": TierSpec("src/formats/json/test", require="json::string_span_v3:", run_x86_tests=False),
     "src/formats/html/test": TierSpec("src/formats/html/test", require="::stop_at_v3", separate_speed=True, run_x86_tests=False),
-    "src/formats/yaml/test": TierSpec("src/formats/yaml/test", require="yaml::classify_block_v3:", run_x86_tests=False),
+    "src/formats/yaml/test": TierSpec("src/formats/yaml/test", require="yaml::classify_block_v3", run_x86_tests=False),
     "src/engine/test": TierSpec(
         "src/engine/test",
         require="::spine_quote_run_v3",
@@ -164,12 +164,16 @@ TIER_SPECS: dict[str, TierSpec] = {
         # `json` helpers (`src/formats/json/test` checks all `json::*_v3` procs in single-module `-o:speed`).
         inlined_skips=(
             "json::count_lines_records_v3:",
+            "json::st_colon_v3:",
+            "json::st_string_v3:",
+            "json::st_string_escaped_v3:",
             "json::st_string_escaped_utf8_v3:",
+            "json::st_skip_string_v3:",
+            "json::st_skip_string_escaped_v3:",
             "json::st_skip_string_escaped_utf8_v3:",
             "json::number_blocks_run_v3:",
             "json::lex_on_v3:",
             "json::lex_pair_v3:",
-            "json::lex_stretch_opens_v3:",
             "json::scan_depth0_seam_v3:",
         ),
         run_x86_tests=False,

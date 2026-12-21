@@ -77,23 +77,22 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 	}
 	append(&sets, Set{scanned[:], scanned_idx[:]})
 	Grained :: struct {
-		paths:  [][]tape.Step,
-		idxs:   []int,
-		grains: []tape.Grain,
-		limits: []int,
-		facts:  bool,
-		wide:   bool, // the query of every path is read over each of its scans, `wide_query_agrees`
+		using set: Set,
+		grains:    []tape.Grain,
+		limits:    []int,
+		facts:     bool,
+		wide:      bool, // the query of every path is read over each of its scans, `wide_query_agrees`
 	}
 	runs := make([dynamic]Grained, context.temp_allocator)
 	for set, i in sets {
-		append(&runs, Grained{set.paths, set.idxs, nil, nil, false, ROUNDS >= WIDE_EVERY || i % (2 * WIDE_EVERY) < 2 || i + 1 == len(sets)})
+		append(&runs, Grained{set, nil, nil, false, ROUNDS >= WIDE_EVERY || i % (2 * WIDE_EVERY) < 2 || i + 1 == len(sets)})
 		if len(set.paths) == 1 || i + 1 == len(sets) {
 			for grain in ([]tape.Grain{.Keys, .Exists}) {
 				grains := make([]tape.Grain, len(set.paths), context.temp_allocator)
 				for &g, j in grains {
 					g = grain if j % 3 != 2 else .Whole
 				}
-				append(&runs, Grained{set.paths, set.idxs, grains, nil, false, false})
+				append(&runs, Grained{set, grains, nil, false, false})
 			}
 			// Each path's first answer, or its first two, and every third path's every answer.
 			for limit in 1 ..= 2 {
@@ -101,20 +100,18 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 				for &l, j in limits {
 					l = limit if j % 3 != 2 else 0
 				}
-				append(&runs, Grained{set.paths, set.idxs, nil, limits, false, false})
+				append(&runs, Grained{set, nil, limits, false, false})
 			}
 		}
 	}
 	if f.facts != {} {
-		last := sets[len(sets) - 1]
-		append(&runs, Grained{last.paths, last.idxs, nil, nil, true, true})
+		append(&runs, Grained{sets[len(sets) - 1], nil, nil, true, true})
 	}
 	all, aerr := tape.demand_of(paths)
 	if aerr != nil {
 		testing.expect(t, false)
 	}
 	defer tape.destroy(&all)
-	policies := [3]tape.Duplicates{.Last, .First, .Group}
 	for run in runs {
 		set := run.paths
 		d, derr := tape.demand_of(set, run.grains, run.limits, run.facts)
@@ -122,7 +119,7 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 			testing.expect(t, false)
 		}
 		defer tape.destroy(&d)
-		for dups, di in policies {
+		for dups, di in DUP_POLICIES {
 			for stop in ([]bool{false, true}) {
 				runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 				scan_opts := opts
@@ -164,7 +161,7 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 				// `build.query` does not inspect `demand.grains` or `demand.facts`, so runs that differ only in those
 				// fields repeat the plain run's query over `doc`.
 				if !stop && run.grains == nil && !run.facts {
-					build_query_agrees(t, reads, f, src, scan_opts, &doc, &d, set, run.idxs, &cache, di, run.limits, plain && len(set) == 1, name, a)
+					build_query_agrees(t, f, scan_opts, &doc, &d, set, run.idxs, &cache, di, run.limits, name, a)
 				}
 				scan_query_agrees(t, f, &doc, &r, &d, set, run.idxs, &cache, di, run.limits, dups, stop, name)
 				// The query of every path over the scan is checked on the scans that keep each path whole.
@@ -199,11 +196,11 @@ object_keys_of :: proc(doc: ^tape.Document, index: ^tape.Doc_Index) -> Object_Ke
 		if node.kind != .Object {
 			continue
 		}
-		from := len(names)
 		c, p, _ := tape.children(r, tape.Node_Index(i), context.temp_allocator)
 		if p != .Found {
 			continue
 		}
+		seen := make(map[string]struct{}, 0, context.temp_allocator)
 		for {
 			k, _, q := tape.next_child(r, &c, .Group)
 			if q != .Found {
@@ -211,7 +208,8 @@ object_keys_of :: proc(doc: ^tape.Document, index: ^tape.Doc_Index) -> Object_Ke
 			}
 			key, _ := member_key(doc, c, k)
 			text := token_text(doc, key)
-			if !slice.contains(names[from:], text) {
+			if text not_in seen {
+				seen[text] = {}
 				append(&names, text)
 			}
 		}
@@ -351,49 +349,38 @@ paths_of :: proc(doc: ^tape.Document) -> [][]tape.Step {
 	return out[:]
 }
 
-// Whether node `f` of the whole document and node `p` of the partial one are the same value of the text.
-@(private = "file")
-same_node :: proc(w: ^Agree_Walk, f, p: tape.Node_Index) -> bool {
-	if f == tape.NO_NODE || p == tape.NO_NODE {
-		return f == p
-	}
-	return same_token(w.doc.doc.nodes[f], w.r.doc.nodes[p])
-}
-
-@(private = "file")
-same_token :: proc(x, y: tape.Token) -> bool {
-	return x.lo == y.lo && x.kind == y.kind && x.role == y.role && (x.kind > .Plain || x.n == y.n && x.spelling == y.spelling)
-}
-
-// Whether the keys `fk` of the whole document's member that cursor `fc` gave and `pk` of the partial one's that `pc`
-// gave are the same key of the text, whether nodes or a table's keys.
 @(private = "file")
 same_member :: proc(w: ^Agree_Walk, fc: tape.Children, fk: tape.Node_Index, pc: tape.Children, pk: tape.Node_Index) -> bool {
 	x, keyed := member_key(w.doc.doc, fc, fk)
 	y, other := member_key(w.r.doc, pc, pk)
-	return keyed == other && (!keyed || same_token(x, y))
+	return keyed == other && (!keyed || same_token(x, y, true))
+}
+
+@(private = "file")
+agree_outcome :: proc(w: ^Agree_Walk, what: any, f, p: tape.Node_Index, fp, pp: tape.Presence, on_path: bool, loc: runtime.Source_Code_Location) -> bool {
+	if on_path {
+		w.a.on_path += 1
+	} else {
+		w.a.reads += 1
+		w.a.outcomes[pp] += 1
+	}
+	if fp == pp && (fp != .Found || same_value(w.doc.doc, f, w.r.doc, p, true)) || (!on_path && pp == .Not_Loaded && fp != .Wrong_Kind) {
+		return true
+	}
+	return testing.expectf(w.t, false, "%s scan %v %v stop %v: %v gives %v %v, whole %v %v; %s", w.name, w.paths, w.dups, w.stop, what, pp, p, fp, f, render_doc(w.r.doc), loc = loc)
 }
 
 // Checks a step of a path the scan read, which the partial document answers as the whole one does.
 @(private = "file")
 agree_step :: proc(w: ^Agree_Walk, what: any, f, p: tape.Node_Index, fp, pp: tape.Presence, loc := #caller_location) -> bool {
-	w.a.on_path += 1
-	if fp == pp && (fp != .Found || same_node(w, f, p)) {
-		return true
-	}
-	return testing.expectf(w.t, false, "%s scan %v %v stop %v: %v gives %v %v, whole %v %v; %s", w.name, w.paths, w.dups, w.stop, what, pp, p, fp, f, render_doc(w.r.doc), loc = loc)
+	return agree_outcome(w, what, f, p, fp, pp, true, loc)
 }
 
 // Checks a read past the scan's paths: the whole document's answer, or `.Not_Loaded` where the whole one has a value
 // or lacks it.
 @(private = "file")
 agree_read :: proc(w: ^Agree_Walk, what: any, f, p: tape.Node_Index, fp, pp: tape.Presence, loc := #caller_location) -> bool {
-	w.a.reads += 1
-	w.a.outcomes[pp] += 1
-	if pp == fp && (fp != .Found || same_node(w, f, p)) || pp == .Not_Loaded && fp != .Wrong_Kind {
-		return true
-	}
-	return testing.expectf(w.t, false, "%s scan %v %v stop %v: %v gives %v %v, whole %v %v; %s", w.name, w.paths, w.dups, w.stop, what, pp, p, fp, f, render_doc(w.r.doc), loc = loc)
+	return agree_outcome(w, what, f, p, fp, pp, false, loc)
 }
 
 // Checks the steps of a path the scan read, and at their end what `grain` keeps.
@@ -488,13 +475,7 @@ agree_on_path :: proc(w: ^Agree_Walk, f, p: tape.Node_Index, steps: []tape.Step,
 			agree_step(w, step, tape.NO_NODE, tape.NO_NODE, .Wrong_Kind if w.doc.doc.nodes[f].kind != .Null else .Missing, pp)
 			return
 		}
-		lo := int(step.lo)
-		from := max(lo + count if lo < 0 else lo, 0)
-		hi := int(step.hi.? or_else i32(count))
-		to := hi + count if hi < 0 else min(hi, count)
-		if step.limit > 0 {
-			to = min(to, from + int(step.limit))
-		}
+		from, to := slice_window(step, count)
 		for i in from ..< to {
 			fv, fp := tape.element(w.doc, f, i)
 			pv, pp := tape.element(w.r, p, i)
@@ -532,7 +513,7 @@ agree_grain :: proc(w: ^Agree_Walk, f, p: tape.Node_Index, grain: tape.Grain) {
 			agree_step(w, "last key", tape.NO_NODE, tape.NO_NODE, fnp, pnp)
 			break
 		}
-		if !same_member(w, fc, fk, pc, pk) || pnp != .Not_Loaded && !(pnp == .Found && same_node(w, fv, pv)) {
+		if !same_member(w, fc, fk, pc, pk) || pnp != .Not_Loaded && !(pnp == .Found && same_value(w.doc.doc, fv, w.r.doc, pv, true)) {
 			testing.expectf(w.t, false, "%s scan %v: key %v %v, whole %v; %s", w.name, w.paths, pk, pnp, fk, render_doc(w.r.doc))
 			break
 		}

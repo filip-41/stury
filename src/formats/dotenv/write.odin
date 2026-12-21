@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import base_sort "stury:lib/base/sort"
+import "stury:lib/base/kernel"
 import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -13,11 +14,6 @@ import "stury:lib/ops/write"
 // refusing nested containers, invalid variable names, and non-finite numbers.
 
 Write_Options :: write.Options
-Write_Error :: write.Error
-Refused :: write.Refused
-
-@(private = "file")
-HELD :: tape.COMMENTS + {.Style}
 
 // Writable bytes guaranteed ahead of `p` on the register-hoisted `write_dotenv_fast` path.
 @(private = "file")
@@ -25,33 +21,23 @@ WRITE_SLOP :: write.FAST_WRITE_SLOP
 
 // Writes value `opts.node` of `doc` as dotenv into a caller-owned buffer from `allocator`.
 @(require_results)
-write :: proc(doc: ^tape.Document, spec := Spec.Dotenv, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
+write :: proc(doc: ^tape.Document, spec := Spec.Dotenv, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: write.Error) {
 	return write.to_buffer(doc, u8(spec), opts, allocator, write_out)
 }
 
 // Writes value `opts.node` of `doc` as dotenv into `sink`.
 @(require_results)
-write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Dotenv, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
+write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Dotenv, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: write.Error) {
 	return write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
 }
 
 @(private, require_results)
-write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error {
+write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> write.Error {
 	return write.check_options(spec, u8(max(Spec)), opts, {.Sort_Keys, .Ascii, .Node})
-}
-
-@(private = "file", require_results)
-object_child_bound :: #force_inline proc "contextless" (doc: ^tape.Document, root: tape.Node_Index, rn: tape.Node) -> int {
-	n := tape.child_count(doc, root, rn)
-	if n < 0 {
-		n = int(rn.n) / 2
-	}
-	return n
 }
 
 @(private = "file")
 Member_Item :: struct {
-	key_node: tape.Node_Index,
 	val_node: tape.Node_Index,
 	name:     string,
 	buf_lo:   u32,
@@ -66,7 +52,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		return {}, e
 	}
 	w: write.Tree
-	if e := write.tree_start(&w, doc, opts, HELD, allocator); e != nil {
+	if e := write.tree_start(&w, doc, opts, FACTS, allocator); e != nil {
 		return {}, e
 	}
 	tree_ended := false
@@ -104,14 +90,6 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	}
 
 	if has_comments {
-		if .Comment_Inline in doc.present {
-			for f in tape.facts_of(doc, root) {
-				if f.kind == .Comment_Inline {
-					w.dropped += {.Comment_Inline}
-					break
-				}
-			}
-		}
 		_ = config.write_comments(&w, out, root, "")
 		if out.err != nil {
 			return {}, out.err
@@ -133,16 +111,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		if out.err != nil {
 			return {}, out.err
 		}
-		if !opts.sort_keys {
-			for f in w.facts[w.first:] {
-				if f.node >= w.end {
-					break
-				}
-				if w.nodes[f.node].role == .Key {
-					w.dropped += {f.kind} & HELD
-				}
-			}
-		}
+		config.drop_unplaced_comments(&w, root)
 	}
 
 	w.fact = len(w.facts)
@@ -198,8 +167,7 @@ write_dotenv_fast :: proc(
 			if intrinsics.expect(quoted || vn.n == 0 || src[vn.lo] != '#', true) {
 				vptr := src[vn.lo - 1:] if quoted else src[vn.lo:]
 				vlen := int(vn.n) + 2 if quoted else int(vn.n)
-				total := exp_len + klen + vlen + 2
-				if intrinsics.expect(total <= WRITE_SLOP, true) {
+				if intrinsics.expect(u64(exp_len) + u64(klen) + u64(vlen) + 2 <= WRITE_SLOP, true) {
 					if intrinsics.expect(uintptr(p) > uintptr(limit), false) {
 						buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 						if out.err != nil {
@@ -368,7 +336,10 @@ write_sorted :: proc(
 ) -> write.Error {
 	doc := w.doc
 	rn := doc.nodes[root]
-	n := object_child_bound(doc, root, rn)
+	n := tape.child_count(doc, root, rn)
+	if n < 0 {
+		n = int(rn.n) / 2
+	}
 	items := make([dynamic]Member_Item, 0, max(n, 0), allocator) or_return
 	defer delete(items)
 	key_buf: [dynamic]u8
@@ -378,7 +349,7 @@ write_sorted :: proc(
 		if !is_valid_key(kname) {
 			return write.Refused{ref_node, .No_Spelling}
 		}
-		item := Member_Item{key_node = ref_node, val_node = vn, exported = exported}
+		item := Member_Item{val_node = vn, exported = exported}
 		if write.in_scratch(w, kname) {
 			if key_buf.allocator.procedure == nil {
 				key_buf.allocator = allocator
@@ -509,8 +480,13 @@ write_member :: proc(
 		if !ok {
 			return w.err if w.err != nil else write.Refused{val_node, .No_Spelling}
 		}
+		if w.doc.format != &FORMATS[.Dotenv] || .Tolerated in w.doc.flags {
+			if valid, _ := kernel.utf8_valid(transmute([]u8)s); !valid {
+				return write.Refused{val_node, .No_Spelling}
+			}
+		}
 		st := tape.style(w.doc, val_node) if styled else .None
-		write_value_str(out, s, st, ascii)
+		_ = write_value_str(out, s, st, ascii)
 	}
 
 	if has_comments {
@@ -520,30 +496,49 @@ write_member :: proc(
 	return out.err
 }
 
-// Writes string `s` in dotenv value syntax, honoring preferred `style` when lossless and falling back to bare or `config.write_double_quoted`.
+// Writes string `s` in dotenv value syntax to `^write.Out` or `^[dynamic]u8`, honoring `st` when lossless.
 @(private)
-write_value_str :: proc(out: ^write.Out, s: string, st: tape.Style, ascii: bool) {
+write_value_str :: proc(dst: $D, s: string, st: tape.Style, ascii: bool) -> runtime.Allocator_Error {
+	put_b :: #force_inline proc(d: D, b: u8) -> runtime.Allocator_Error {
+		when D == ^write.Out {
+			write.put_byte(d, b)
+			return nil
+		} else {
+			_, err := append(d, b)
+			return err
+		}
+	}
+	put_s :: #force_inline proc(d: D, str: string) -> runtime.Allocator_Error {
+		when D == ^write.Out {
+			write.put_str(d, str)
+			return nil
+		} else {
+			_, err := append(d, str)
+			return err
+		}
+	}
+	put_dq :: #force_inline proc(d: D, str: string, asc: bool) -> runtime.Allocator_Error {
+		when D == ^write.Out {
+			config.write_double_quoted(d, str, asc)
+			return nil
+		} else {
+			return config.append_double_quoted(d, str, asc)
+		}
+	}
 	if st == .Single && can_literal_quote(s, '\'', ascii) {
-		write.put_byte(out, '\'')
-		write.put(out, transmute([]u8)s)
-		write.put_byte(out, '\'')
-		return
+		put_b(dst, '\'') or_return
+		put_s(dst, s) or_return
+		return put_b(dst, '\'')
 	}
 	if st == .Literal && can_literal_quote(s, '`', ascii) {
-		write.put_byte(out, '`')
-		write.put(out, transmute([]u8)s)
-		write.put_byte(out, '`')
-		return
+		put_b(dst, '`') or_return
+		put_s(dst, s) or_return
+		return put_b(dst, '`')
 	}
-	if st == .Double {
-		config.write_double_quoted(out, s, ascii)
-		return
+	if st != .Double && is_safe_bare_value(s, ascii) {
+		return put_s(dst, s)
 	}
-	if is_safe_bare_value(s, ascii) {
-		write.put(out, transmute([]u8)s)
-		return
-	}
-	config.write_double_quoted(out, s, ascii)
+	return put_dq(dst, s, ascii)
 }
 
 @(private)

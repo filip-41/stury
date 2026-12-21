@@ -70,13 +70,8 @@ comment_invariance_jsonc_yaml_toml_hcl_xml :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	ta: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&ta, context.allocator)
-	defer {
-		testing.expect_value(t, len(ta.allocation_map), 0)
-		testing.expect_value(t, len(ta.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&ta)
-	}
-	a := mem.tracking_allocator(&ta)
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
 	orig_alloc := context.allocator
 	context.allocator = a
 	defer context.allocator = orig_alloc

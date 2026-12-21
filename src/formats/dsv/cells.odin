@@ -7,6 +7,12 @@ import "stury:lib/ops/build"
 
 // Tokens of cells and of their keys, and the column tracking of a `.Columns` walk.
 
+// Empty value cell kind: null for TSV/Plain and for CSV under `infer`, otherwise empty string.
+@(private, require_results)
+empty_cell_kind :: #force_inline proc "contextless" (spec: Spec, infer: bool) -> tape.Kind {
+	return .Null if (spec != .Csv || infer) else .String
+}
+
 // The token of the cell from `field_lo` to `hi` with role `role`: its span, kind and spelling. `esc` says the span
 // holds a TSV backslash or a CSV `""`. `lax` says it holds an ill-formed sequence that `.Invalid_Utf8` tolerated,
 // whose decode may be longer than its span. A CSV cell is quoted when its first byte is a quote. A quote at any other
@@ -40,31 +46,10 @@ cell_token :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, field_lo,
 		if hi == field_lo {
 			kind = .Null
 		} else if infer && spelling == 0 {
-			c := base[lo]
-			if c - '0' <= 9 || c == '-' {
-				return infer_cell(base, u64(lo), u32(n))
-			}
-			if c == 't' && n == 4 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x65757274 {
-				return {u64(lo), 4, .True, .Value, 0}
-			}
-			if c == 'f' && n == 5 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x736c6166 && base[lo + 4] == 'e' {
-				return {u64(lo), 5, .False, .Value, 0}
-			}
+			return tape.infer_token_out(base, u64(lo), u32(n))
 		}
 	}
 	return {u64(lo), u32(n), kind, role, spelling}
-}
-
-// Out-of-line wrapper around `tape.number_scan` so `pass_with` does not inline it into every `put_value` copy.
-// Requires `n > 0` and `base[lo]` in `'-'`, `'0'..'9'`.
-@(private)
-infer_cell :: #force_no_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> tape.Token #no_bounds_check {
-	p := base[lo:]
-	end := p[n:]
-	if q, sp, kind := tape.number_scan(p, end, true, false); kind == .None && q == end {
-		return {lo, n, .Number, .Value, u16(sp)}
-	}
-	return {lo, n, .String, .Value, 0}
 }
 
 // Gives the hook the `Key` token of the column `cells`, and returns the hook's action with the span of the record's
@@ -78,7 +63,7 @@ put_key :: #force_inline proc "contextless" ($PAST: bool, w: ^Pass($S, $H, $LAX,
 		when .Unkeyed in C {
 			k = column_key(nil, w.keys, cells, S)
 		} else {
-			k = column_key(w.head_src, w.keys, cells, S)
+			k = column_key(w.head_src, w.keys, cells, S, &w.placed_col, &w.placed_cand, &w.placed_first)
 		}
 	} else {
 		k = key_at(w.keys, cells)
@@ -139,11 +124,11 @@ key_at :: #force_inline proc "contextless" (keys: []tape.Token, i: int) -> tape.
 // The `Key` token of column `c`: its header cell, or for a column past the header's last, which only `.Ragged` reads, a
 // key whose `lo` is a 1-based position that avoids colliding with any numeric header name and holds no bytes of the text.
 @(private)
-column_key :: #force_inline proc "contextless" (head_src: []u8, keys: []tape.Token, c: int, spec: Spec) -> tape.Token {
+column_key :: #force_inline proc "contextless" (head_src: []u8, keys: []tape.Token, c: int, spec: Spec, pcol: ^int = nil, pcand: ^u64 = nil, pfirst: ^u64 = nil) -> tape.Token {
 	if c < len(keys) {
 		return key_at(keys, c)
 	}
-	return placed_key_in(head_src, keys, c, spec)
+	return placed_key_in(head_src, keys, c, spec, pcol, pcand, pfirst)
 }
 
 // Parses a positive base-10 integer without leading zeros from `s`, or returns `(0, false)`.
@@ -166,65 +151,109 @@ parse_pos_col_num :: #force_inline proc "contextless" (s: []u8) -> (u64, bool) #
 	return v, true
 }
 
-// Whether any non-placed header key in `keys` (whose bytes live in `head_src`) decodes to integer `target`.
+// Builds a 256-bit mask of numeric header names in `[win_lo, win_lo + 256)` using a single pass over `keys`.
 @(private = "file")
-header_has_num :: proc "contextless" (head_src: []u8, keys: []tape.Token, target: u64, spec: Spec) -> bool #no_bounds_check {
-	if raw_data(head_src) == nil {
-		return false
-	}
+placed_window :: proc "contextless" (head_src: []u8, keys: []tape.Token, win_lo: u64, spec: Spec) -> (used: [4]u64) #no_bounds_check {
 	buf: [24]u8 = ---
 	for k in keys {
-		if k.n == 0 || k.spelling & tape.SPELLING_PLACED != 0 {
+		if k.n == 0 || k.spelling & (tape.SPELLING_PLACED | tape.SPELLING_LAX) != 0 || int(k.n) > 20 {
 			continue
 		}
 		if k.lo + u64(k.n) > u64(len(head_src)) {
 			continue
 		}
-		if k.spelling & tape.SPELLING_DECODE == 0 {
-			if v, ok := parse_pos_col_num(head_src[k.lo:][:k.n]); ok && v == target {
-				return true
+		raw := head_src[k.lo:][:k.n]
+		if k.spelling & tape.SPELLING_DECODE != 0 {
+			s, ok := FORMATS[spec].decode(head_src, k, buf[:], nil)
+			if !ok {
+				continue
 			}
-			continue
+			raw = transmute([]u8)s
 		}
-		s: string
-		ok: bool
-		switch spec {
-		case .Csv:   s, ok = decode_cell(head_src, k, buf[:], .Csv)
-		case .Tsv:   s, ok = decode_cell(head_src, k, buf[:], .Tsv)
-		case .Plain: s, ok = decode_cell(head_src, k, buf[:], .Plain)
-		}
-		if ok {
-			if v, num_ok := parse_pos_col_num(transmute([]u8)s); num_ok && v == target {
-				return true
-			}
+		if v, ok := parse_pos_col_num(raw); ok && v >= win_lo && v - win_lo < 256 {
+			off := v - win_lo
+			used[off >> 6] |= u64(1) << (off & 63)
 		}
 	}
-	return false
+	return
 }
 
-// Advances `cand` past any positive integer already claimed by a header key in `keys`.
+// Writes `out` with placed keys starting at `cand^`, skipping any numeric header name in `keys` via 256-bit stack windows.
 @(private)
-placed_key_next :: proc "contextless" (head_src: []u8, keys: []tape.Token, cand: u64, spec: Spec) -> u64 {
-	v := cand
-	for header_has_num(head_src, keys, v, spec) {
-		v += 1
+placed_keys_advance :: proc "contextless" (head_src: []u8, keys: []tape.Token, cand: ^u64, spec: Spec, out: []tape.Node) {
+	if raw_data(head_src) == nil {
+		for &node in out {
+			node = {cand^, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
+			cand^ += 1
+		}
+		return
 	}
-	return v
+	win_lo := cand^
+	used := placed_window(head_src, keys, win_lo, spec)
+	for &node in out {
+		v := cand^
+		for {
+			if v < win_lo || v - win_lo >= 256 {
+				win_lo = v
+				used = placed_window(head_src, keys, win_lo, spec)
+			}
+			off := v - win_lo
+			if (used[off >> 6] >> (off & 63)) & 1 == 0 {
+				break
+			}
+			v += 1
+		}
+		node = {v, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
+		cand^ = v + 1
+	}
 }
 
 // The key of column `c` past the header's last, out of line because only `.Ragged` reads one. Its `lo` is a 1-based
 // position (not an offset) chosen to never collide with any existing numeric header name. `SPELLING_PLACED` with `n` 0
 // tells every reader this, so it never reads as text bytes.
 @(private = "file", cold)
-placed_key_in :: #force_no_inline proc "contextless" (head_src: []u8, keys: []tape.Token, c: int, spec: Spec) -> tape.Token {
+placed_key_in :: #force_no_inline proc "contextless" (head_src: []u8, keys: []tape.Token, c: int, spec: Spec, pcol: ^int, pcand: ^u64, pfirst: ^u64) -> tape.Token {
+	if raw_data(head_src) == nil {
+		return {u64(c + 1), 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
+	}
+	if pfirst != nil && c == len(keys) && pfirst^ != 0 {
+		return {pfirst^, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
+	}
+	if pcand != nil && pcol != nil && pcand^ != 0 && c == pcol^ {
+		return {pcand^, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
+	}
 	cand := u64(len(keys) + 1)
-	for step := len(keys); step <= c; step += 1 {
-		cand = placed_key_next(head_src, keys, cand, spec)
-		if step < c {
-			cand += 1
+	steps := c - len(keys) + 1
+	if pcand != nil && pcol != nil && pcand^ != 0 && c > pcol^ {
+		cand = pcand^ + 1
+		steps = c - pcol^
+	}
+	win_lo := cand
+	used := placed_window(head_src, keys, win_lo, spec)
+	v := cand
+	for step := 0; step < steps; step += 1 {
+		for {
+			if v < win_lo || v - win_lo >= 256 {
+				win_lo = v
+				used = placed_window(head_src, keys, win_lo, spec)
+			}
+			off := v - win_lo
+			if (used[off >> 6] >> (off & 63)) & 1 == 0 {
+				break
+			}
+			v += 1
+		}
+		if step + 1 < steps {
+			v += 1
 		}
 	}
-	return {cand, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
+	if pfirst != nil && c == len(keys) {
+		pfirst^ = v
+	}
+	if pcol != nil && pcand != nil {
+		pcol^, pcand^ = c, v
+	}
+	return {v, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
 }
 
 // A run of a record's cells in the block at `pos` of the text at `base`. `d` holds the delimiters that end the run's
@@ -250,40 +279,18 @@ read_wide :: #force_no_inline proc "contextless" (keys: bool, w: ^Pass($S, $H, $
 	}
 	last &= -last
 	dm := run.d & (last | (last - 1))
-	next_lo, count := field_lo, cells
-	for dm != 0 {
-		k := intrinsics.count_trailing_zeros(dm)
-		at := run.pos + int(k)
-		dm &= dm - 1
-		esc := run.esc_ends & (u64(1) << k) != 0
-		lax := run.lax_ends & (u64(1) << k) != 0
-		if keys {
-			if passes, value := column_passes(w, run.base, count, next_lo, at, esc, lax, true); passes {
-				if !value {
-					count += 1
-					next_lo = at + 1
-					continue
-				}
-			} else {
-				ka, klo, kn := put_key(false, w, hs, count, next_lo, at, on)
-				if ka == .Stop {
-					return stopped(klo, kn)
-				}
-				if ka == .Skip {
-					count += 1
-					next_lo = at + 1
-					continue
-				}
-				column_taken(w, count)
-			}
-		}
-		if a, lo, n := put_value(w, opts, hs, run.base, next_lo, at, esc, lax, true, on); a == .Stop {
-			return stopped(lo, n)
-		}
-		count += 1
-		next_lo = at + 1
+	sub := Cell_Run{run.base, run.pos, dm, run.esc_ends, run.lax_ends}
+	r: hook.Walk_Result
+	done: bool
+	if keys {
+		_, _, r, done = values_run(true, true, false, true, w, opts, hs, sub, field_lo, cells, on)
+	} else {
+		_, _, r, done = values_run(true, false, false, true, w, opts, hs, sub, field_lo, cells, on)
 	}
-	return fault_at(u64(run.pos + int(intrinsics.count_trailing_zeros(last))), .Bad_Width, .Too_Many)
+	if done {
+		return r
+	}
+	return hook.bad(run.pos + int(intrinsics.count_trailing_zeros(last)), .Bad_Width, Detail.Too_Many)
 }
 
 // Gives a run of a headed record's cells under `.Ragged` once it reaches the header's width, each after its column's
@@ -422,14 +429,14 @@ values_masked :: #force_inline proc "contextless" (plain, quoted: bool, w: ^Pass
 			esc = run.esc_ends & (u64(1) << k) != 0
 			lax = run.lax_ends & (u64(1) << k) != 0
 		}
+		// Enforced by scan_learn_record (scan_record.odin:123): replays only when record width <= hook.COLUMN_BITS (63).
 		if w.h.replay.replays {
 			when .Cell_Values in C {
 				if a, lo, n := put_value(v, opts, hs, run.base, next_lo, at, esc, lax, quoted, on); a == .Stop {
 					return next_lo, count, stopped(lo, n), true
 				}
 			} else {
-				w.h.replay.cells[w.h.replay.given] = cell_token(S, run.base, next_lo, at, esc, lax, .Value, false, quoted)
-				w.h.replay.given += 1
+				replay_cell(w, run.base, next_lo, at, esc, lax, quoted)
 			}
 			count += 1
 			next_lo = at + 1

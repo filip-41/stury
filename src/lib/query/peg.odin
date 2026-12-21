@@ -8,6 +8,7 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/base/peg"
 import "stury:lib/base/spell"
+import "stury:lib/base/stack"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
@@ -55,7 +56,7 @@ peg_close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -
 	t := doc.nodes[at]
 	if t.kind < .Array { return 0, false }
 	end = min(t.lo, limit)
-	stop := min(int(at) + int(t.n), len(doc.nodes))
+	stop := int(min(u64(at) + u64(t.n), u64(len(doc.nodes))))
 	for i := int(at) + 1; i < stop; i += 1 {
 		c := doc.nodes[i]
 		if c.role == .Key || c.lo > limit { continue }
@@ -72,7 +73,7 @@ peg_raw_span :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) ->
 }
 
 // Builds `peg.Limits` from heap depth/memory caps, step budget, cancellation flag, and optional node cap.
-@(require_results)
+@(private, require_results)
 peg_limits :: proc "contextless" (h: ^Heap, budget: ^Step_Budget, max_nodes: u32 = 0) -> peg.Limits {
 	lim := peg.Limits{max_depth = depth_limit(h) if h != nil else tape.DEFAULT_DEPTH}
 	if max_nodes > 0 {
@@ -93,14 +94,28 @@ peg_limits :: proc "contextless" (h: ^Heap, budget: ^Step_Budget, max_nodes: u32
 	return lim
 }
 
+@(private = "file")
+peg_place_msg :: proc(buf: []u8, label, input: string, prog: ^peg.Program, res: peg.Run_Result, with_steps: bool) -> string {
+	line, col := peg.offset_to_line_col(input, res.furthest_pos)
+	rule_name := prog.rules[res.furthest_rule].name if int(res.furthest_rule) < len(prog.rules) else ""
+	if len(rule_name) > 0 {
+		if with_steps {
+			return fmt.bprintf(buf, "%s at line %d, col %d (rule '%s', %d steps)", label, line, col, rule_name, res.steps_used)
+		}
+		return fmt.bprintf(buf, "%s at line %d, col %d (rule '%s')", label, line, col, rule_name)
+	}
+	if with_steps {
+		return fmt.bprintf(buf, "%s at line %d, col %d (%d steps)", label, line, col, res.steps_used)
+	}
+	return fmt.bprintf(buf, "%s at line %d, col %d", label, line, col)
+}
+
 @(private = "file", require_results)
 peg_fail_budget :: proc(h: ^Heap, kind: tape.Budget_Kind, prog: ^peg.Program = nil, input := "", res: peg.Run_Result = {}) -> Status {
 	if prog != nil && res.steps_used > 0 {
-		line, col := peg.offset_to_line_col(input, res.furthest_pos)
-		rule_name := prog.rules[res.furthest_rule].name if int(res.furthest_rule) < len(prog.rules) else ""
 		label := "PEG step limit exceeded" if kind == .Steps else "PEG node limit exceeded"
 		buf: [256]u8 = ---
-		msg := fmt.bprintf(buf[:], "%s at line %d, col %d (rule '%s', %d steps)", label, line, col, rule_name, res.steps_used) if len(rule_name) > 0 else fmt.bprintf(buf[:], "%s at line %d, col %d (%d steps)", label, line, col, res.steps_used)
+		msg := peg_place_msg(buf[:], label, input, prog, res, with_steps = true)
 		if tv, tst := text_value(h, msg); tst == .Ok {
 			_ = fail(h, .Budget, .Match, a = tv, detail = text_of(tv))
 			release(h, tv)
@@ -224,7 +239,7 @@ Peg_Emit :: struct {
 	nodes:        [dynamic]tape.Node,
 	src_buf:      [dynamic]u8,
 	counts:       [dynamic]tape.Child_Count,
-	open_stack:   Small_Stack(Emit_Frame, 32),
+	open_stack:   stack.Small_Stack(Emit_Frame, 32),
 	key_stack:    [64]Pool_Span,
 	const_stack:  [64]Pool_Span,
 	key_cache:    []Pool_Span,
@@ -268,6 +283,7 @@ peg_push_node :: proc(em: ^Peg_Emit, node: tape.Node) -> Status {
 
 @(private = "file", require_results)
 peg_pool_append :: proc(em: ^Peg_Emit, text: string) -> (span: Pool_Span, status: Status) {
+	if u64(len(text)) > u64(max(u32)) { return {}, fail(em.h, .Range, .Match) }
 	if !em.pool_started {
 		// 1-byte separator so every pool offset is strictly > doc.root_close (and >= 1 when n_in == 0).
 		if _, err := append(&em.src_buf, 0); err != nil { return {}, fail_memory(em.h) }
@@ -295,8 +311,8 @@ peg_ensure_cache :: proc(h: ^Heap, n: int, cache: ^[]Pool_Span, stack_buf: []Poo
 
 @(private = "file", require_results)
 peg_attach_parent :: proc(em: ^Peg_Emit) -> (attached: bool, status: Status) {
-	if small_stack_len(&em.open_stack) == 0 { return true, .Ok }
-	top := small_stack_top(&em.open_stack)
+	if stack.len(&em.open_stack) == 0 { return true, .Ok }
+	top := stack.top(&em.open_stack)
 	if top.is_obj {
 		if top.pending_key < 0 { return false, .Ok }
 		kid := u32(top.pending_key)
@@ -315,8 +331,8 @@ peg_attach_parent :: proc(em: ^Peg_Emit) -> (attached: bool, status: Status) {
 
 @(private = "file", require_results)
 peg_close_top :: proc(em: ^Peg_Emit) -> Status {
-	closed := small_stack_top(&em.open_stack)^
-	small_stack_pop(&em.open_stack)
+	closed := stack.top(&em.open_stack)^
+	stack.pop(&em.open_stack)
 	if docbuf.close_container(em.nodes[:], &em.counts, closed.at, closed.children, preserve_flags = false) != nil {
 		return fail_memory(em.h)
 	}
@@ -380,6 +396,7 @@ peg_events_to_value :: proc(
 	n_in := clamp(end_pos, 0, len(input))
 	lo_in := clamp(start, 0, n_in)
 	span_n := n_in - lo_in
+	if u64(span_n) > u64(max(u32)) { return ABSENT, fail(h, .Range, .Match) }
 
 	rebase :: #force_inline proc "contextless" (pos: u32, lo_in, n_in: int) -> u32 {
 		return u32(clamp(int(pos), lo_in, n_in) - lo_in)
@@ -421,18 +438,18 @@ peg_events_to_value :: proc(
 		}
 		switch ev.kind {
 		case .Key:
-			if small_stack_len(&em.open_stack) > 0 {
-				top := small_stack_top(&em.open_stack)
+			if stack.len(&em.open_stack) > 0 {
+				top := stack.top(&em.open_stack)
 				if top.is_obj { top.pending_key = i32(ev.payload) }
 			}
 		case .Open_Obj, .Open_Arr:
 			if !(peg_attach_parent(&em) or_return) { skip_depth = 1; continue }
-			if small_stack_len(&em.open_stack) + 1 > limit_depth { return ABSENT, fail(h, .Depth, .Match) }
+			if stack.len(&em.open_stack) + 1 > limit_depth { return ABSENT, fail(h, .Depth, .Match) }
 			at := tape.Node_Index(len(em.nodes))
 			peg_push_node(&em, {lo = u64(rebase(ev.lo, lo_in, n_in)), kind = .Object if ev.kind == .Open_Obj else .Array, role = .Value}) or_return
 			small_stack_push(h, &em.open_stack, Emit_Frame{at = at, pending_key = -1, is_obj = (ev.kind == .Open_Obj)}) or_return
 		case .Close:
-			if small_stack_len(&em.open_stack) > 0 { peg_close_top(&em) or_return }
+			if stack.len(&em.open_stack) > 0 { peg_close_top(&em) or_return }
 		case .Scalar, .Const:
 			if !(peg_attach_parent(&em) or_return) { continue }
 			node: tape.Node
@@ -445,13 +462,14 @@ peg_events_to_value :: proc(
 				case .None, .Str:   kind = .String
 				case .Int, .Float:
 					kind = .Number
-					num_lo := ev_lo + 1 if ev_lo + 1 < ev_hi && input[ev_lo] == '+' && input[ev_lo + 1] != '-' else ev_lo
+					num_lo := ev_lo + 1 if ev_lo + 1 < ev_hi && input[ev_lo] == '+' && input[ev_lo + 1] != '-' && input[ev_lo + 1] != '+' else ev_lo
 					sp, _ = tape.scan_json_number(transmute([]u8)input[num_lo:ev_hi], true)
 				case .Null:         kind = .Null
 				case .Bool:
 					bval, _ := peg.coerce_bool(input[ev_lo:ev_hi])
 					kind = .True if bval else .False
 				}
+				if u64(ev_hi - ev_lo) > u64(max(u32)) { return ABSENT, fail(h, .Range, .Match) }
 				node = {lo = u64(ev_lo - lo_in), n = u32(ev_hi - ev_lo), kind = kind, role = .Value, spelling = sp}
 			} else {
 				node = peg_const_node(&em, ev.payload) or_return
@@ -463,7 +481,7 @@ peg_events_to_value :: proc(
 	if len(em.nodes) == 0 {
 		peg_push_node(&em, {lo = 0, n = u32(span_n), kind = .String, role = .Value}) or_return
 	}
-	for small_stack_len(&em.open_stack) > 0 { peg_close_top(&em) or_return }
+	for stack.len(&em.open_stack) > 0 { peg_close_top(&em) or_return }
 	docbuf.sort_counts(em.counts[:])
 
 	ext: ^tape.Doc_Ext
@@ -564,42 +582,46 @@ peg_embed_origin :: proc(
 	text: string,
 	keep_origins: bool,
 	alloc: runtime.Allocator,
-) -> (origin: Maybe(tape.Origin), spans: []tape.Origin_Span, synthetic: bool) {
+) -> (origin: Maybe(tape.Origin), spans: []tape.Origin_Span, synthetic: bool, oom: bool) {
 	if !keep_origins {
-		return nil, nil, true
+		return nil, nil, true, false
 	}
 	d, at, from_doc := value_doc_origin(v)
 	if !from_doc || d == nil || uint(at) >= uint(len(d.doc.nodes)) {
-		return nil, nil, true
+		return nil, nil, true, false
 	}
 	if d.doc.format != nil && .Binary in d.doc.format.caps {
-		return nil, nil, true
+		return nil, nil, true, false
 	}
 	t := d.doc.nodes[at]
 	if d.doc.format == &PEG_FORMAT && t.lo > d.doc.root_close {
-		return nil, nil, true
+		return nil, nil, true, false
 	}
 	if t.spelling & tape.SPELLING_PLACED != 0 || tape.text_decodes(t) {
-		return nil, nil, true
+		return nil, nil, true, false
 	}
 	if t.lo > u64(len(d.doc.src)) || u64(t.n) > u64(len(d.doc.src)) - t.lo {
-		return nil, nil, true
+		return nil, nil, true, false
 	}
 	if string(d.doc.src[t.lo : t.lo + u64(t.n)]) != text {
-		return nil, nil, true
+		return nil, nil, true, false
 	}
 	if d.doc.format == &PEG_FORMAT && d.doc.ext != nil && len(d.doc.ext.origin_spans) > 0 {
 		rebased, rerr := tape.rebase_origin_spans(d.doc.ext.origin_spans, d.doc.src, t.lo, t.lo + u64(t.n), alloc)
-		if rerr == nil && len(rebased) > 0 {
-			return origin_from_1based(rebased[0].byte, u64(rebased[0].line), u64(rebased[0].col)), rebased, false
+		if rerr != nil {
+			if rebased != nil { delete(rebased, alloc) }
+			return nil, nil, true, true
+		}
+		if len(rebased) > 0 {
+			return origin_from_1based(rebased[0].byte, u64(rebased[0].line), u64(rebased[0].col)), rebased, false, false
 		}
 		delete(rebased, alloc)
 	}
 	pl := tape.place_at(&d.doc, &d.index, t.lo)
 	if !pl.ok || pl.line == 0 || pl.col == 0 {
-		return nil, nil, true
+		return nil, nil, true, false
 	}
-	return origin_from_1based(pl.byte, pl.line, pl.col), nil, false
+	return origin_from_1based(pl.byte, pl.line, pl.col), nil, false, false
 }
 
 @(private = "file")
@@ -626,7 +648,8 @@ peg_embed_run :: proc(req: Embed_Run_Request, emit: Emit_Proc, emit_data: rawptr
 	if derr != nil { return .Exceeded }
 	defer if text_owned { delete(text, alloc) }
 
-	origin, origin_spans, synthetic := peg_embed_origin(req.input, text, req.keep_origins, alloc)
+	origin, origin_spans, synthetic, oom := peg_embed_origin(req.input, text, req.keep_origins, alloc)
+	if oom { return .Exceeded }
 	defer if origin_spans != nil { delete(origin_spans, alloc) }
 
 	sc: peg.Scratch
@@ -662,10 +685,8 @@ peg_embed_run :: proc(req: Embed_Run_Request, emit: Emit_Proc, emit_data: rawptr
 		return .Failed
 	}
 	if res.status != .Ok {
-		line, col := peg.offset_to_line_col(text, res.furthest_pos)
-		rule_name := prog.rules[res.furthest_rule].name if int(res.furthest_rule) < len(prog.rules) else ""
 		buf: [256]u8 = ---
-		msg := fmt.bprintf(buf[:], "~peg: PEG parse failed at line %d, col %d (rule '%s')", line, col, rule_name) if len(rule_name) > 0 else fmt.bprintf(buf[:], "~peg: PEG parse failed at line %d, col %d", line, col)
+		msg := peg_place_msg(buf[:], "~peg: PEG parse failed", text, prog, res, with_steps = false)
 		peg_embed_set_err(req, h, msg, "~peg: PEG parse failed")
 		return .Failed
 	}

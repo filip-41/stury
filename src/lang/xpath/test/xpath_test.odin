@@ -13,6 +13,48 @@ import "stury:formats/xml"
 import "stury:lang/xpath"
 
 @(private = "file")
+Collect :: struct {
+	h:     ^query.Heap,
+	buf:   [dynamic]u8,
+	out:   [dynamic]string,
+	n:     i64,
+	b:     bool,
+	segs:  int,
+	line:  u64,
+	last:  string,
+}
+
+@(private = "file")
+collect_json_cb :: proc(data: rawptr, v: query.Value) -> bool {
+	c := (^Collect)(data)
+	defer query.release(c.h, v)
+	clear(&c.buf)
+	_ = query.write_json(c.h, &c.buf, v)
+	append(&c.out, strings.clone(string(c.buf[:])))
+	return true
+}
+
+@(private = "file")
+collect_text_cb :: proc(data: rawptr, v: query.Value) -> bool {
+	c := (^Collect)(data)
+	defer query.release(c.h, v)
+	delete(c.last)
+	c.last = strings.clone(query.text_of(v))
+	c.n += 1
+	return true
+}
+
+@(private = "file")
+collect_scalar_cb :: proc(data: rawptr, v: query.Value) -> bool {
+	c := (^Collect)(data)
+	defer query.release(c.h, v)
+	c.n += 1
+	c.b = query.type_of(v) == .True
+	if query.type_of(v) == .Number { c.n = i64(query.as_f64(v)) }
+	return true
+}
+
+@(private = "file")
 eval_xml :: proc(t: ^testing.T, xml_src: string, expr: string, opts := xpath.Eval_Options{}, copts := xpath.Compile_Options{}) -> [dynamic]string {
 	doc, derr := xml.build(transmute([]u8)xml_src)
 	testing.expectf(t, derr == nil, "xml.build failed: %v", derr)
@@ -31,26 +73,9 @@ eval_xml :: proc(t: ^testing.T, xml_src: string, expr: string, opts := xpath.Eva
 	testing.expect(t, dst == .Ok)
 	defer query.release(&h, dv)
 
-	d_block := (^query.Doc_Block)(dv.p) if dv.kind == .Node else nil
-
-	Collect :: struct {
-		h:   ^query.Heap,
-		buf: [dynamic]u8,
-		out: [dynamic]string,
-	}
 	col := Collect{h = &h}
 	defer delete(col.buf)
-
-	cb :: proc(data: rawptr, v: query.Value) -> bool {
-		c := (^Collect)(data)
-		defer query.release(c.h, v)
-		clear(&c.buf)
-		_ = query.write_json(c.h, &c.buf, v)
-		append(&c.out, strings.clone(string(c.buf[:])))
-		return true
-	}
-
-	end, msg := xpath.eval(prog, &h, &doc, d_block, tape.ROOT, cb, &col, opts)
+	end, msg := xpath.eval(prog, &h, &doc, (^query.Doc_Block)(dv.p) if dv.kind == .Node else nil, tape.ROOT, collect_json_cb, &col, opts)
 	testing.expectf(t, end == .Done, "eval %q: end=%v msg=%q", expr, end, msg)
 	return col.out
 }
@@ -255,18 +280,11 @@ xpath_html_fold_budget_cancel_and_errors :: proc(t: ^testing.T) {
 	testing.expect(t, dst == .Ok)
 	defer query.release(&h, dv)
 
-	got := ""
-	cb :: proc(data: rawptr, v: query.Value) -> bool {
-		p := (^struct{h: ^query.Heap, s: ^string})(data)
-		p.s^ = strings.clone(query.text_of(v))
-		query.release(p.h, v)
-		return true
-	}
-	ctx := struct{h: ^query.Heap, s: ^string}{&h, &got}
-	end, _ := xpath.eval(prog, &h, &hdoc, (^query.Doc_Block)(dv.p), tape.ROOT, cb, &ctx)
-	defer delete(got)
+	col := Collect{h = &h}
+	defer delete(col.last)
+	end, _ := xpath.eval(prog, &h, &hdoc, (^query.Doc_Block)(dv.p), tape.ROOT, collect_text_cb, &col)
 	testing.expect_value(t, end, query.Run_End.Done)
-	testing.expect_value(t, got, "/x")
+	testing.expect_value(t, col.last, "/x")
 
 	// Budget steps exceeded
 	end_steps, _ := xpath.eval(prog, &h, &hdoc, (^query.Doc_Block)(dv.p), tape.ROOT, nil, nil, {budget = {steps = 2}})
@@ -316,17 +334,10 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	query.heap_init(&h, context.allocator)
 	defer query.heap_destroy(&h)
 
-	got_cnt := i64(0)
-	cb_i64 :: proc(data: rawptr, v: query.Value) -> bool {
-		p := (^struct{h: ^query.Heap, n: ^i64})(data)
-		p.n^ = i64(query.as_f64(v))
-		query.release(p.h, v)
-		return true
-	}
-	cc := struct{h: ^query.Heap, n: ^i64}{&h, &got_cnt}
-	end_deep, _ := xpath.eval(p_cnt, &h, &deep_doc, nil, tape.ROOT, cb_i64, &cc)
+	cc := Collect{h = &h}
+	end_deep, _ := xpath.eval(p_cnt, &h, &deep_doc, nil, tape.ROOT, collect_scalar_cb, &cc)
 	testing.expect_value(t, end_deep, query.Run_End.Done)
-	testing.expect_value(t, got_cnt, i64(DEEP))
+	testing.expect_value(t, cc.n, i64(DEEP))
 
 	end_depth_cap, _ := xpath.eval(p_cnt, &h, &deep_doc, nil, tape.ROOT, nil, nil, {budget = {depth = 10}})
 	testing.expect_value(t, end_depth_cap, query.Run_End.Exceeded)
@@ -345,17 +356,10 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	p_cbor, pcerr := xpath.compile(`//n = 42 and string(//ok) = 'true' and string(//no) = 'false' and //n + 8 = 50`)
 	testing.expect(t, pcerr.kind == .None)
 	defer xpath.destroy_program(p_cbor)
-	got_bool := false
-	cb_bool :: proc(data: rawptr, v: query.Value) -> bool {
-		p := (^struct{h: ^query.Heap, b: ^bool})(data)
-		p.b^ = query.type_of(v) == .True
-		query.release(p.h, v)
-		return true
-	}
-	bc := struct{h: ^query.Heap, b: ^bool}{&h, &got_bool}
-	end_cbor, _ := xpath.eval(p_cbor, &h, &cdoc, nil, tape.ROOT, cb_bool, &bc)
+	bc := Collect{h = &h}
+	end_cbor, _ := xpath.eval(p_cbor, &h, &cdoc, nil, tape.ROOT, collect_scalar_cb, &bc)
 	testing.expect_value(t, end_cbor, query.Run_End.Done)
-	testing.expect(t, got_bool)
+	testing.expect(t, bc.b)
 
 	// 3. embed_provider populates `referenced_vars`, debits `steps_remaining` for internal steps,
 	//    and `eval_var_ref` handles `.Node` and `.Big` variable values.
@@ -394,27 +398,14 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	defer query.release(&h, min_node_v)
 
 	steps_rem := u64(1000)
-	emitted := 0
 	evars := [?]query.Embed_Var{
 		{name = "id", value = id_node_v},
 		{name = "min", value = min_node_v},
 	}
-	cb_cnt :: proc(data: rawptr, v: query.Value) -> bool {
-		p := (^struct{h: ^query.Heap, n: ^int})(data)
-		p.n^ += 1
-		query.release(p.h, v)
-		return true
-	}
-	ec := struct{h: ^query.Heap, n: ^int}{&h, &emitted}
-	eend := prov.run({
-		handle          = eres.handle,
-		h               = &h,
-		input           = bdv,
-		vars            = evars[:],
-		steps_remaining = &steps_rem,
-	}, cb_cnt, &ec)
+	ec := Collect{h = &h}
+	eend := prov.run({handle = eres.handle, h = &h, input = bdv, vars = evars[:], steps_remaining = &steps_rem}, collect_scalar_cb, &ec)
 	testing.expect_value(t, eend, query.Run_End.Done)
-	testing.expect_value(t, emitted, 1)
+	testing.expect_value(t, ec.n, i64(1))
 	testing.expectf(t, steps_rem < 995, "expected internal steps debited from steps_remaining, got %d", steps_rem)
 
 	// 4. IEEE-754 `round()`, `string_to_number` & literal overflow, `processing-instruction('')`,
@@ -429,12 +420,11 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	defer delete(zeros)
 	huge := strings.concatenate({"1", zeros})
 	defer delete(huge)
-	huge_expr := strings.concatenate({"string(number('", huge, "'))"})
-	defer delete(huge_expr)
-	expect_single(t, `<r/>`, huge_expr, `"Infinity"`)
-	huge_lit := strings.concatenate({"string(", huge, ")"})
-	defer delete(huge_lit)
-	expect_single(t, `<r/>`, huge_lit, `"Infinity"`)
+	for tmpl in ([?]string{"string(number('%s'))", "string(%s)"}) {
+		expr, _ := strings.replace_all(tmpl, "%s", huge)
+		defer delete(expr)
+		expect_single(t, `<r/>`, expr, `"Infinity"`)
+	}
 
 	expect_single(t, `<?pi data?><r/>`, `count(/processing-instruction())`, `1`)
 	expect_single(t, `<?pi data?><r/>`, `count(/processing-instruction(''))`, `0`)
@@ -512,26 +502,12 @@ xpath_overlay_var_ref_decodes_escapes :: proc(t: ^testing.T) {
 	testing.expect(t, cerr.kind == .None && prog != nil)
 	defer xpath.destroy_program(prog)
 
-	Got :: struct {
-		h: ^query.Heap,
-		s: string,
-	}
-	got := Got{h = &h}
-	cb :: proc(data: rawptr, v: query.Value) -> bool {
-		g := (^Got)(data)
-		defer query.release(g.h, v)
-		g.s = strings.clone(query.text_of(v))
-		return true
-	}
-	defer delete(got.s)
-
-	vars := [?]xpath.Var_Binding{
-		{name = "a", value = ov_anc},
-		{name = "b", value = ov_val2},
-	}
-	end, msg := xpath.eval(prog, &h, &xml_doc, nil, tape.ROOT, cb, &got, {vars = vars[:]})
+	got := Collect{h = &h}
+	defer delete(got.last)
+	vars := [?]xpath.Var_Binding{{name = "a", value = ov_anc}, {name = "b", value = ov_val2}}
+	end, msg := xpath.eval(prog, &h, &xml_doc, nil, tape.ROOT, collect_text_cb, &got, {vars = vars[:]})
 	testing.expectf(t, end == .Done, "end=%v msg=%q", end, msg)
-	testing.expect_value(t, got.s, "a\nb\"c|a\nb\"c")
+	testing.expect_value(t, got.last, "a\nb\"c|a\nb\"c")
 }
 
 @(test)
@@ -585,35 +561,97 @@ xpath_text_origin_provenance :: proc(t: ^testing.T) {
 		testing.expectf(t, cerr.kind == .None && prog != nil, "compile %q: %v", expr, cerr)
 		defer xpath.destroy_program(prog)
 
-		Probe :: struct {
-			h:     ^query.Heap,
-			count: int,
-			segs:  int,
-			line:  u64,
-		}
-		probe := Probe{h = h}
+		probe := Collect{h = h}
 		cb :: proc(data: rawptr, v: query.Value) -> bool {
-			p := (^Probe)(data)
+			p := (^Collect)(data)
 			defer query.release(p.h, v)
 			np: tape.Node_Path
 			defer tape.destroy_node_path(&np)
-			ok, perr := query.value_origin_path(p.h, v, &np, count_siblings = true)
-			if ok && perr == nil {
+			if ok, perr := query.value_origin_path(p.h, v, &np, count_siblings = true); ok && perr == nil {
 				p.segs = len(np.segs)
 			}
-			if pl, pok := query.value_place(p.h, v); pok {
-				p.line = pl.line
-			}
-			p.count += 1
+			if pl, pok := query.value_place(v); pok { p.line = pl.line }
+			p.n += 1
 			return true
 		}
 		end, msg := xpath.eval(prog, h, doc, d_block, tape.ROOT, cb, &probe)
 		testing.expectf(t, end == .Done, "%q: end=%v msg=%q", expr, end, msg)
-		testing.expect_value(t, probe.count, 1)
+		testing.expect_value(t, probe.n, i64(1))
 		testing.expectf(t, probe.segs == want_segs, "%q: segs=%d want %d", expr, probe.segs, want_segs)
 		testing.expectf(t, probe.line == want_line, "%q: line=%d want %d", expr, probe.line, want_line)
 	}
 
 	check_origin(t, &h, &doc, d_block, `//item/text()`, 2, 2)
 	check_origin(t, &h, &doc, d_block, `//mix/text()`, 3, 3)
+}
+
+@(test)
+xpath_w8_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// G123-F02: embedded comment splits leaf & mixed #text nodes in document order.
+	expect_single(t, `<a>x <!--c--> y</a>`, `count(//text())`, `2`)
+	expect_list(t, `<a>x <!--c--> y</a>`, `//a/node()`, {`"x "`, `"c"`, `" y"`})
+	expect_list(t, `<r><b>1</b>x <!--c--> y</r>`, `/r/node()`, {`"1"`, `"x "`, `"c"`, `" y"`})
+	// G129-F02: non-ASCII translate() keeps first occurrence and caps to_s.
+	expect_single(t, `<r/>`, `translate('éaé', 'ééa', 'XYZ')`, `"XZX"`)
+	expect_single(t, `<r/>`, `translate('é', 'é', '😀XYZ')`, `"😀"`)
+
+	// G123-F03: grouped root `.Array` keeps key name; G123-F04: NO_NODE fails cleanly.
+	gdoc, gerr := json.build(transmute([]u8)string(`{"a":[1,2]}`))
+	testing.expect(t, gerr == nil)
+	defer tape.destroy(&gdoc)
+	a_idx, ares := tape.member(tape.Reader{doc = &gdoc}, tape.ROOT, "a")
+	testing.expect(t, ares == .Found)
+	p_a, _ := xpath.compile(`count(a)`)
+	defer xpath.destroy_program(p_a)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	ac := Collect{h = &h}
+	aend, amsg := xpath.eval(p_a, &h, &gdoc, nil, a_idx, collect_scalar_cb, &ac)
+	testing.expectf(t, aend == .Done && ac.n == 2, "G123-F03: end=%v n=%d msg=%q kind=%v", aend, ac.n, amsg, gdoc.nodes[a_idx].kind)
+	no_end, _ := xpath.eval(p_a, &h, &gdoc, nil, tape.NO_NODE, nil, nil)
+	testing.expect_value(t, no_end, query.Run_End.Failed)
+
+	// G123-F01: namespace::* shadows default xmlns="" and honors step budget.
+	expect_single(t, `<a xmlns="u1"><b xmlns="">x</b></a>`, `count(/*/*/namespace::*)`, `1`)
+	expect_single(t, `<a xmlns="u1"><b xmlns="">x</b></a>`, `count(/*/namespace::*)`, `2`)
+	ns_doc, _ := xml.build(transmute([]u8)string(`<a xmlns:p1="u1" xmlns:p2="u2" xmlns:p3="u3"><b xmlns:p4="u4"><c/></b></a>`))
+	defer tape.destroy(&ns_doc)
+	p_ns, _ := xpath.compile(`count(//namespace::*)`)
+	defer xpath.destroy_program(p_ns)
+	ns_end, _ := xpath.eval(p_ns, &h, &ns_doc, nil, tape.ROOT, nil, nil, {budget = {steps = 10}})
+	testing.expect_value(t, ns_end, query.Run_End.Exceeded)
+
+	// G129-F01: multi-attr emission with HTML case-folding.
+	hdoc, herr := html.build(transmute([]u8)string(`<DIV A="1" B="2" C="3"/>`))
+	testing.expect(t, herr == nil)
+	defer tape.destroy(&hdoc)
+	dv, _ := query.document_value(&h, hdoc, owned = false)
+	defer query.release(&h, dv)
+	p_at, _ := xpath.compile(`//div/@*`)
+	defer xpath.destroy_program(p_at)
+	hc := Collect{h = &h}
+	defer delete(hc.buf)
+	defer { for s in hc.out { delete(s) }; delete(hc.out) }
+	hend, _ := xpath.eval(p_at, &h, &hdoc, (^query.Doc_Block)(dv.p), tape.ROOT, collect_json_cb, &hc)
+	testing.expect(t, hend == .Done && len(hc.out) == 3 && hc.out[0] == `"1"` && hc.out[2] == `"3"`)
+
+	// G122-F02: namespaced $p:x rejected in embed; G122-F05: distinct var dedup preserves order.
+	prov := xpath.embed_provider()
+	_, bad_var := prov.compile({src = `$p:x`, allocator = context.allocator})
+	testing.expect_value(t, bad_var.kind, query.Compile_Error_Kind.Semantic)
+	vbuf := strings.builder_make()
+	defer strings.builder_destroy(&vbuf)
+	for i in 0 ..< 32 {
+		if i > 0 { strings.write_string(&vbuf, " + ") }
+		strings.write_string(&vbuf, "$v")
+		strings.write_int(&vbuf, i)
+	}
+	strings.write_string(&vbuf, " + $v0")
+	vres, verr := prov.compile({src = strings.to_string(vbuf), allocator = context.allocator})
+	testing.expect(t, verr.kind == .None && len(vres.referenced_vars) == 32 && vres.referenced_vars[0] == "v0")
+	if vres.handle != nil { prov.destroy(vres.handle, context.allocator) }
+	for s in vres.referenced_vars { delete(s) }
+	delete(vres.referenced_vars)
 }

@@ -89,7 +89,7 @@ token_tape_drop :: proc(t: ^Token_Tape) {
 token_tape_take_under :: #force_inline proc(t: ^Token_Tape, seq: ^Sequence, kind: Token_Kind, text: string, skip_root: bool, $ROLLBACK: bool) -> (place: Place, err: Error) {
 	spelling, ok := token_text_ok(kind, text, t.allow_nonfinite)
 	if !ok {
-		return {}, Refused{tape.Node_Index(min(u64(max(seq.taken, 0)), u64(max(u32)))), .No_Spelling}
+		return {}, Refused{clamp_node(seq.taken), .No_Spelling}
 	}
 	when ROLLBACK {
 		mark := sequence_mark(seq)
@@ -235,33 +235,15 @@ token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: st
 			return .Out_Of_Memory
 		}
 	}
-	texts_len := len(t.texts)
-	node := tape.Node{kind = TOKEN_KIND[kind], role = .Key if kind == .Key else .Value, spelling = spelling, lo = u64(texts_len)}
+	node := tape.Node{kind = TOKEN_KIND[kind], role = .Key if kind == .Key else .Value, spelling = spelling}
 	if kind == .Key || kind == .String || kind == .Number {
-		when size_of(int) > size_of(u32) {
-			if len(text) > int(max(u32)) {
-				return .Out_Of_Memory
-			}
-		}
-		if len(text) > max(int) - texts_len {
-			return .Out_Of_Memory
-		}
-		node.n = u32(len(text))
-		if len(text) > 0 {
-			if intrinsics.expect(cap(t.texts) - texts_len < len(text), false) {
-				docbuf.grow_for(&t.texts, len(text)) or_return
-			}
-			if uint(len(text)) <= 16 {
-				intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
-			} else {
-				kernel.copy_short(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
-			}
-			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len + len(text)
-		}
+		node.lo, node.n = token_tape_append_text(t, transmute([]u8)text) or_return
+	} else {
+		node.lo = u64(len(t.texts))
 	}
 	nodes_len := len(t.nodes)
 	if err := docbuf.push(&t.nodes, node); err != nil {
-		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = int(node.lo)
 		return err
 	}
 	opens := kind == .Object || kind == .Array
@@ -401,7 +383,7 @@ token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime
 // Moves `t`'s buffers into an owning `tape.Document`, freed by `tape.destroy_document`, and drops `t`. On error `t` is
 // unchanged and the caller drops it.
 @(require_results)
-token_tape_release :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime.Allocator_Error) {
+token_tape_release :: #force_inline proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime.Allocator_Error) {
 	doc = token_tape_document(t) or_return
 	doc.flags += {.Owns_Src}
 	t.nodes, t.texts, t.counts, t.facts, t.ext = nil, nil, nil, nil, nil
@@ -450,4 +432,28 @@ tape_writer_end :: proc(w: ^Tape_Writer) -> (text: []u8, err: Error) {
 tape_writer_drop :: proc(w: ^Tape_Writer) {
 	token_tape_drop(&w.tokens)
 	w^ = {}
+}
+
+// Passes token writes from `typed.marshal` straight into `tw.tokens`.
+tape_writer_take :: proc(tw: ^Tape_Writer, kind: Token_Kind, text := "") -> Error {
+	return token_tape_take(&tw.tokens, kind, text)
+}
+
+// Shared marshal shell for formats streaming `typed.marshal` through a `Tape_Writer`.
+@(require_results)
+marshal_via_tape_writer :: proc(
+	spec: u8, opts: Options, sink: io.Writer, allocator: runtime.Allocator,
+	write_out: Write_Out, value: rawptr, T: typeid, plan: ^$P,
+	$emit: proc(w: ^Tape_Writer, value: rawptr, T: typeid, plan: ^P, allocator: runtime.Allocator) -> (Error, tape.Error),
+	allow_nonfinite := false,
+) -> (text: []u8, err: Error) {
+	w: Tape_Writer
+	tape_writer_start(&w, spec, opts, sink, allocator, write_out) or_return
+	w.tokens.allow_nonfinite = allow_nonfinite
+	werr, terr := emit(&w, value, T, plan, allocator)
+	if werr != nil || terr != nil {
+		tape_writer_drop(&w)
+		return nil, werr if werr != nil else typed_error(terr)
+	}
+	return tape_writer_end(&w)
 }

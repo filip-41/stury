@@ -3,7 +3,6 @@ package check_test
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
-import "core:slice"
 import "core:strings"
 import "core:testing"
 
@@ -742,9 +741,8 @@ test_unique_and_keys_value_oom_soundness :: proc(t: ^testing.T) {
 	})
 
 	b2 := mock.db_init()
-	k_cons := slice.clone([]rules.Key_Constraint{{members = slice.clone([]string{"id"}), primary = true}})
 	k_node := mock.make_node({.Array})
-	k_node.array = mock.db_arr(&b2, rules.Array{items = rules.NONE, keys = k_cons})
+	k_node.array = mock.db_arr(&b2, rules.Array{items = rules.NONE, keys = {{members = {"id"}, primary = true}}})
 	b2.d.root = mock.db_node(&b2, k_node)
 	plan_k := mock.db_compile(t, &b2)
 	defer check.plan_destroy(&plan_k)
@@ -825,8 +823,8 @@ test_factor_compile_patterns_oom :: proc(t: ^testing.T) {
 	// B081 C5: format_dup_key_detail OOM propagates .No_Memory (not silent .Not_Unique).
 	{
 		b := mock.db_init()
-		kc := slice.clone([]rules.Key_Constraint{{members = slice.clone([]string{"id"}), primary = true}})
-		kn := mock.make_node({.Array}); kn.array = mock.db_arr(&b, rules.Array{items = rules.NONE, keys = kc})
+		kn := mock.make_node({.Array})
+		kn.array = mock.db_arr(&b, rules.Array{items = rules.NONE, keys = {{members = {"id"}, primary = true}}})
 		b.d.root = mock.db_node(&b, kn)
 		pk := mock.db_compile(t, &b)
 		defer check.plan_destroy(&pk)

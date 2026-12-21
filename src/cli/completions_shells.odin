@@ -185,7 +185,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	strings.write_string(&sb, "    if [[ \"$cur\" == -* ]]; then COMPREPLY=( $(compgen -W \"-h --help\" -- \"$cur\") )\n")
 	strings.write_string(&sb, "    else COMPREPLY=( $(compgen -W \"$schema_verbs\" -- \"$cur\") ); fi; return 0\n  fi\n\n")
 
-	strings.write_string(&sb, "  if [ -z \"$subcmd\" ] && [ \"$COMP_CWORD\" -eq 1 ] && [[ \"$cur\" != -* ]]; then\n")
+	strings.write_string(&sb, "  if [ -z \"$subcmd\" ] && [ \"$seen_pos\" -eq 0 ] && [[ \"$cur\" != -* ]]; then\n")
 	strings.write_string(&sb, "    COMPREPLY=( $(compgen -W \"$subcommands\" -- \"$cur\") ); return 0\n  fi\n\n")
 
 	strings.write_string(&sb, "  if [[ \"$cur\" == -* ]]; then\n    local opts=\"\"\n    case \"$subcmd\" in\n")

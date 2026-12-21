@@ -314,7 +314,29 @@ extract_row_col_names :: proc(h: ^query.Heap, row: query.Value, out: ^[dynamic]s
 	return .Done
 }
 
-@(private = "file")
+@(private)
+resolve_set_limit_offset :: proc(run: ^Run, q: ^Select_Stmt) -> (eff_lim, eff_off: i64, ok: bool) {
+	eff_lim = q.set_limit
+	if q.has_set_limit {
+		v, lok := resolve_limit_param_val(&run.ec, q.set_limit_param, q.set_limit, true)
+		if !lok {
+			run.err_msg = run.ec.err_msg
+			return 0, 0, false
+		}
+		eff_lim = v
+	}
+	eff_off = q.set_offset
+	if q.has_set_offset {
+		v, ook := resolve_limit_param_val(&run.ec, q.set_offset_param, q.set_offset, false)
+		if !ook {
+			run.err_msg = run.ec.err_msg
+			return 0, 0, false
+		}
+		eff_off = v
+	}
+	return eff_lim, eff_off, true
+}
+
 apply_recursive_cte_tail :: proc(run: ^Run, cte: Cte, rows: ^[dynamic]query.Value) -> query.Run_End {
 	q := cte.query
 	if len(q.set_order_by) == 0 && !q.has_set_limit && !q.has_set_offset {
@@ -323,23 +345,9 @@ apply_recursive_cte_tail :: proc(run: ^Run, cte: Cte, rows: ^[dynamic]query.Valu
 	h := run.h
 	alloc := query.heap_allocator(h)
 
-	eff_lim := q.set_limit
-	if q.has_set_limit {
-		v, ok := resolve_limit_param_val(&run.ec, q.set_limit_param, q.set_limit, true)
-		if !ok {
-			run.err_msg = run.ec.err_msg
-			return .Failed
-		}
-		eff_lim = v
-	}
-	eff_off := q.set_offset
-	if q.has_set_offset {
-		v, ok := resolve_limit_param_val(&run.ec, q.set_offset_param, q.set_offset, false)
-		if !ok {
-			run.err_msg = run.ec.err_msg
-			return .Failed
-		}
-		eff_off = v
+	eff_lim, eff_off, lok := resolve_set_limit_offset(run, q)
+	if !lok {
+		return .Failed
 	}
 
 	// Build `Output_Row` array with order keys from the materialized CTE rows.
@@ -675,14 +683,7 @@ exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int
 		delete(learned_cols)
 	}
 	if len(eff_cols) == 0 {
-		lead_has_star := false
-		for item in q.items {
-			if item.kind != .Expr {
-				lead_has_star = true
-				break
-			}
-		}
-		if !lead_has_star && len(q.items) > 0 {
+		if !items_have_star(q.items) && len(q.items) > 0 {
 			for item in q.items {
 				if _, aerr := append(&learned_cols, item.alias); aerr != nil {
 					run.err_msg = "memory budget exceeded"
@@ -711,7 +712,7 @@ exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int
 	lead_single.has_set_limit = false
 	lead_single.has_set_offset = false
 
-	rcap_anchor := Row_Capture{h = h, dst = &anchor_raw, col_aliases = eff_cols, strict_cols = len(eff_cols) > 0}
+	rcap_anchor := Row_Capture{h = h, dst = &anchor_raw, col_aliases = eff_cols, copy_col_aliases = true, strict_cols = len(eff_cols) > 0}
 	aend := exec_materialized_stmt(run, &lead_single, exec_ctes, nil, row_capture_emit, &rcap_anchor)
 	if cend := check_rec_capture(run, &rcap_anchor, aend); cend != .Done {
 		return cend
@@ -731,7 +732,7 @@ exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int
 		}
 		for r in anchor_raw { query.release(h, r) }
 		clear(&anchor_raw)
-		rcap_b := Row_Capture{h = h, dst = &anchor_raw, col_aliases = eff_cols, strict_cols = len(eff_cols) > 0}
+		rcap_b := Row_Capture{h = h, dst = &anchor_raw, col_aliases = eff_cols, copy_col_aliases = true, strict_cols = len(eff_cols) > 0}
 		bend := exec_materialized_stmt(run, br.stmt, exec_ctes, nil, row_capture_emit, &rcap_b)
 		if cend := check_rec_capture(run, &rcap_b, bend); cend != .Done {
 			return cend
@@ -745,9 +746,21 @@ exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int
 	}
 
 	// Phase 2: iterative fixed-point evaluation of recursive branch(es).
+	early_stop := false
+	stop_at := 0
+	if q.has_set_limit && len(q.set_order_by) == 0 {
+		eff_lim, eff_off, lok := resolve_set_limit_offset(run, q)
+		if !lok {
+			return .Failed
+		}
+		if eff_lim >= 0 && eff_off >= 0 && eff_off <= i64(max(int)) - eff_lim {
+			early_stop = true
+			stop_at = int(eff_off + eff_lim)
+		}
+	}
 	max_iters := int(min(u64(run.opts.budget.depth), u64(max(int)))) if run.opts.budget.depth > 0 else MAX_RECURSIVE_CTE_DEPTH
 	iter := 0
-	for len(working_rows) > 0 {
+	for len(working_rows) > 0 && (!early_stop || len(result_rows) < stop_at) {
 		iter += 1
 		if iter > max_iters {
 			run.err_msg = "recursive CTE exceeded maximum recursion depth"
@@ -773,7 +786,7 @@ exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int
 			}
 			for r in next_rows { query.release(h, r) }
 			clear(&next_rows)
-			rcap_r := Row_Capture{h = h, dst = &next_rows, col_aliases = eff_cols, strict_cols = len(eff_cols) > 0}
+			rcap_r := Row_Capture{h = h, dst = &next_rows, col_aliases = eff_cols, copy_col_aliases = true, strict_cols = len(eff_cols) > 0}
 			rend := exec_materialized_stmt(run, br.stmt, exec_ctes, nil, row_capture_emit, &rcap_r)
 			if cend := check_rec_capture(run, &rcap_r, rend); cend != .Done {
 				rec_ok = false

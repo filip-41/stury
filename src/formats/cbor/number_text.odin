@@ -114,6 +114,7 @@ payload_info :: proc "contextless" (span: []u8) -> (bytes: int, zero: bool) {
 @(private)
 number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: string, ok: bool) {
 	span := src[t.lo:t.lo + u64(t.n)]
+	limbs: [LIMBS_MAX]u32 = ---
 	switch t.spelling & tape.NUMBER_KIND {
 	case NUMBER_FLOAT:
 		if len(buf) < 40 {
@@ -121,7 +122,6 @@ number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: st
 		}
 		return spell.float64_text(transmute(f64)float_bits(span), buf)
 	case NUMBER_BIG, NUMBER_BIG_NEGATIVE:
-		limbs: [LIMBS_MAX]u32 = ---
 		d := spell.Dec_Limbs{limbs = limbs[:]}
 		payload_digits(span, &d) or_return
 		negative := t.spelling & tape.NUMBER_KIND == NUMBER_BIG_NEGATIVE
@@ -130,10 +130,8 @@ number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: st
 		}
 		return spell.dec_limbs_text(&d, buf, negative)
 	case NUMBER_DECIMAL:
-		limbs: [LIMBS_MAX]u32 = ---
 		return fraction_text(span, buf, limbs[:], false)
 	case NUMBER_BIGFLOAT:
-		limbs: [LIMBS_MAX]u32 = ---
 		return fraction_text(span, buf, limbs[:], true)
 	}
 	if len(buf) < 21 {
@@ -184,7 +182,7 @@ number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 		if earg > EXPONENT_MAX {
 			return 2 if mzero else 0
 		}
-		e := int(earg)
+		e := int(earg) + (1 if major == 1 else 0)
 		// Times two to the `e` adds fewer than `e * 0.31` digits, times five to the `e` fewer than `e * 0.7`.
 		return room + (e * 7 / 10 + 1 if major == 1 else e * 31 / 100 + 1)
 	}
@@ -196,7 +194,7 @@ number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 // value `m * 2^e` is spelled `m * 5^-e` times ten to the `e` for a negative `e` and as the integer `m * 2^e` for
 // another, into `buf`, with `limbs` for its magnitude. False when `buf` or `limbs` is too short, the mantissa is a
 // bignum past `BIGNUM_BYTES_MAX` bytes, or a bigfloat's exponent passes `EXPONENT_MAX`.
-@(private)
+@(private = "file")
 fraction_text :: proc "contextless" (span: []u8, buf: []u8, limbs: []u32, binary: bool) -> (s: string, ok: bool) {
 	exp_span, mantissa, major, earg := fraction_parts(span)
 	d := spell.Dec_Limbs{limbs = limbs}

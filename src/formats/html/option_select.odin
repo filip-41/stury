@@ -9,17 +9,44 @@ show_selected_option :: proc(t: ^Html_Tree, n: u32) {
 		return
 	}
 	sel := nearest_select(t, n)
-	if sel == 0 || node_has_attr(t, sel, "multiple") || selected_option(t, sel) != n {
+	if sel == 0 {
 		return
 	}
-	content := enabled_selectedcontent(t, sel)
-	if content == 0 {
+	sc := &t.sel_cache
+	if sc.sel != sel {
+		sc^ = {
+			sel      = sel,
+			multiple = node_has_attr(t, sel, "multiple"),
+		}
+		if !sc.multiple {
+			sc.content = enabled_selectedcontent(t, sel)
+			if sc.content != 0 {
+				sc.chosen, sc.first = selected_options(t, sel)
+			}
+		}
+	} else if !sc.multiple && sc.content != 0 {
+		if node_has_attr(t, n, "selected") {
+			sc.chosen = n
+		}
+		if sc.first == 0 && !option_disabled(t, n) {
+			sc.first = n
+		}
+	}
+	if sc.multiple || sc.content == 0 {
 		return
 	}
+	winner := sc.chosen if sc.chosen != 0 else sc.first
+	if winner != n {
+		return
+	}
+	content := sc.content
 	for c := tree_node(t, content).first; c != 0; c = tree_node(t, content).first {
 		unlink(t, c)
 	}
 	for c := tree_node(t, n).first; c != 0 && !t.oom && !t.too_many; c = tree_node(t, c).next {
+		if is_inclusive_ancestor(t, c, content) {
+			continue
+		}
 		copy_tree(t, c, content)
 	}
 }
@@ -48,8 +75,13 @@ nearest_select :: proc(t: ^Html_Tree, n: u32) -> u32 {
 }
 
 @(private = "file")
-selected_option :: proc(t: ^Html_Tree, sel: u32) -> u32 {
-	first, chosen := u32(0), u32(0)
+option_disabled :: proc(t: ^Html_Tree, m: u32) -> bool {
+	parent := tree_node(t, m).parent
+	return node_has_attr(t, m, "disabled") || (is_html(tree_node(t, parent), .Optgroup) && node_has_attr(t, parent, "disabled"))
+}
+
+@(private = "file")
+selected_options :: proc(t: ^Html_Tree, sel: u32) -> (chosen, first: u32) {
 	for m := next_in(t, sel, sel); m != 0; m = next_in(t, sel, m) {
 		node := tree_node(t, m)
 		if !is_html(node, .Option) || nearest_select(t, m) != sel {
@@ -58,12 +90,11 @@ selected_option :: proc(t: ^Html_Tree, sel: u32) -> u32 {
 		if node_has_attr(t, m, "selected") {
 			chosen = m
 		}
-		parent := node.parent
-		if first == 0 && !node_has_attr(t, m, "disabled") && !(is_html(tree_node(t, parent), .Optgroup) && node_has_attr(t, parent, "disabled")) {
+		if first == 0 && !option_disabled(t, m) {
 			first = m
 		}
 	}
-	return chosen if chosen != 0 else first
+	return
 }
 
 @(private = "file")
@@ -97,8 +128,7 @@ next_in :: proc(t: ^Html_Tree, root, m: u32) -> u32 {
 @(private = "file")
 node_has_attr :: proc(t: ^Html_Tree, n: u32, name: string) -> bool {
 	node := tree_node(t, n)
-	found, _ := attr_value_is(t, t.attrs[node.a:][:node.b], name, "")
-	return found
+	return attribute_of(t, t.attrs[node.a:][:node.b], name) != nil
 }
 
 // Appends a copy of node `n` and its descendants to `parent` iteratively using `t.ctx.allocator`.
@@ -118,34 +148,39 @@ copy_tree :: proc(t: ^Html_Tree, n, parent: u32) {
 	for len(stack) > 0 && !t.oom && !t.too_many {
 		item := pop(&stack)
 		c := tree_node(t, item.src)^
+		src_last := c.last
 		if c.kind == .Element && c.b > 0 {
 			t.attrs_floor = max(t.attrs_floor, c.a + c.b)
 		}
 		c.parent, c.first, c.last, c.prev, c.next, c.elem_c = 0, 0, 0, 0, 0, 0
 		c.flags = c.flags - {.Open, .Moved, .Has_Elem, .In_Active} + {.Cloned}
-		if c.kind == .Text {
+		if c.kind == .Text || c.kind == .Instruction {
 			first := add_piece(t, t.pieces[c.a].span)
 			if first == 0 {
 				return
 			}
-			last := first
-			for p := c.a; p != c.b; {
-				p = t.pieces[p].next
-				q := add_piece(t, t.pieces[p].span)
-				if q == 0 {
-					return
+			if c.kind == .Instruction {
+				c.a = first
+			} else {
+				last := first
+				for p := c.a; p != c.b; {
+					p = t.pieces[p].next
+					q := add_piece(t, t.pieces[p].span)
+					if q == 0 {
+						return
+					}
+					t.pieces[last].next = q
+					last = q
 				}
-				t.pieces[last].next = q
-				last = q
+				c.a, c.b = first, last
 			}
-			c.a, c.b = first, last
 		}
 		m := new_node(t, c)
 		if m == 0 {
 			return
 		}
 		link(t, item.parent, m, 0)
-		for k := tree_node(t, item.src).last; k != 0; k = tree_node(t, k).prev {
+		for k := src_last; k != 0; k = tree_node(t, k).prev {
 			if _, err := append(&stack, Copy_Item{src = k, parent = m}); err != nil {
 				t.oom = true
 				return

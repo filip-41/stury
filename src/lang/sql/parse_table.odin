@@ -29,6 +29,7 @@ parse_join_clauses :: proc(p: ^Parser, has_from: bool) -> []Join_Clause {
 		}
 		on_expr: ^Expr
 		using_cols: []string
+		using_quoted: []bool
 		if jk == .Cross {
 			if p_is_kw(p, "ON") || p_is_kw(p, "USING") {
 				p_fail(p, .Syntax, "CROSS JOIN cannot have an ON or USING clause", p.cur)
@@ -43,40 +44,23 @@ parse_join_clauses :: proc(p: ^Parser, has_from: bool) -> []Join_Clause {
 			if !p_expect(p, .LParen, "expected '(' after USING") {
 				return nil
 			}
-			ucols := make([dynamic]string, 0, 2, p.alloc)
-			for p.err.kind == .None {
-				cname, cok := p_read_ident(p)
-				if !cok {
-					return nil
-				}
-				if _, uerr := append(&ucols, cname); uerr != nil {
-					p_fail(p, .Memory, "out of memory", p.cur)
-					return nil
-				}
-				if p.cur.kind == .Comma {
-					p_advance(p)
-					continue
-				}
-				break
-			}
-			if len(ucols) == 0 {
-				p_fail(p, .Syntax, "USING requires at least one column name", p.cur)
+			ucols, uquoted, uok := parse_paren_name_list(p, "USING requires at least one column name", "expected ')' after USING column list")
+			if !uok {
 				return nil
 			}
-			if !p_expect(p, .RParen, "expected ')' after USING column list") {
-				return nil
-			}
-			using_cols = ucols[:]
+			using_cols = ucols
+			using_quoted = uquoted
 		} else {
 			p_fail(p, .Syntax, "expected ON or USING clause after JOIN table", p.cur)
 			return nil
 		}
 		if _, err := append(&joins, Join_Clause{
-			kind       = jk,
-			table      = tbl,
-			on         = on_expr,
-			using_cols = using_cols,
-			offset     = int(jtok.lo),
+			kind         = jk,
+			table        = tbl,
+			on           = on_expr,
+			using_cols   = using_cols,
+			using_quoted = using_quoted,
+			offset       = int(jtok.lo),
 		}); err != nil {
 			p_fail(p, .Memory, "out of memory", jtok)
 			return nil
@@ -86,94 +70,50 @@ parse_join_clauses :: proc(p: ^Parser, has_from: bool) -> []Join_Clause {
 }
 
 @(private = "file")
+join_tail :: proc(p: ^Parser, kind: Join_Kind, msg: string, allow_outer := false) -> (Join_Kind, bool) {
+	if allow_outer {
+		_ = p_eat_kw(p, "OUTER")
+	}
+	if !p_eat_kw(p, "JOIN") {
+		p_fail(p, .Syntax, msg, p.cur)
+		return kind, false
+	}
+	return kind, true
+}
+
+@(private = "file")
 try_parse_join_kind :: proc(p: ^Parser) -> (Join_Kind, bool) {
-	if p_eat_kw(p, "JOIN") {
-		return .Inner, true
-	}
-	if p_eat_kw(p, "INNER") {
-		if !p_eat_kw(p, "JOIN") {
-			p_fail(p, .Syntax, "expected JOIN after INNER", p.cur)
-			return .Inner, false
-		}
-		return .Inner, true
-	}
+	if p_eat_kw(p, "JOIN") { return .Inner, true }
+	if p_eat_kw(p, "INNER") { return join_tail(p, .Inner, "expected JOIN after INNER") }
 	if p_eat_kw(p, "LEFT") {
-		if p_eat_kw(p, "SEMI") {
-			if !p_eat_kw(p, "JOIN") {
-				p_fail(p, .Syntax, "expected JOIN after LEFT SEMI", p.cur)
-				return .Semi, false
-			}
-			return .Semi, true
-		}
-		if p_eat_kw(p, "ANTI") {
-			if !p_eat_kw(p, "JOIN") {
-				p_fail(p, .Syntax, "expected JOIN after LEFT ANTI", p.cur)
-				return .Anti, false
-			}
-			return .Anti, true
-		}
-		_ = p_eat_kw(p, "OUTER")
-		if !p_eat_kw(p, "JOIN") {
-			p_fail(p, .Syntax, "expected JOIN after LEFT", p.cur)
-			return .Left, false
-		}
-		return .Left, true
+		if p_eat_kw(p, "SEMI") { return join_tail(p, .Semi, "expected JOIN after LEFT SEMI") }
+		if p_eat_kw(p, "ANTI") { return join_tail(p, .Anti, "expected JOIN after LEFT ANTI") }
+		return join_tail(p, .Left, "expected JOIN after LEFT", allow_outer = true)
 	}
-	if p_eat_kw(p, "RIGHT") {
-		_ = p_eat_kw(p, "OUTER")
-		if !p_eat_kw(p, "JOIN") {
-			p_fail(p, .Syntax, "expected JOIN after RIGHT", p.cur)
-			return .Right, false
-		}
-		return .Right, true
-	}
-	if p_eat_kw(p, "FULL") {
-		_ = p_eat_kw(p, "OUTER")
-		if !p_eat_kw(p, "JOIN") {
-			p_fail(p, .Syntax, "expected JOIN after FULL", p.cur)
-			return .Full, false
-		}
-		return .Full, true
-	}
-	if p_eat_kw(p, "CROSS") {
-		if !p_eat_kw(p, "JOIN") {
-			p_fail(p, .Syntax, "expected JOIN after CROSS", p.cur)
-			return .Cross, false
-		}
-		return .Cross, true
-	}
-	if p_eat_kw(p, "SEMI") {
-		if !p_eat_kw(p, "JOIN") {
-			p_fail(p, .Syntax, "expected JOIN after SEMI", p.cur)
-			return .Semi, false
-		}
-		return .Semi, true
-	}
-	if p_eat_kw(p, "ANTI") {
-		if !p_eat_kw(p, "JOIN") {
-			p_fail(p, .Syntax, "expected JOIN after ANTI", p.cur)
-			return .Anti, false
-		}
-		return .Anti, true
-	}
+	if p_eat_kw(p, "RIGHT") { return join_tail(p, .Right, "expected JOIN after RIGHT", allow_outer = true) }
+	if p_eat_kw(p, "FULL")  { return join_tail(p, .Full,  "expected JOIN after FULL", allow_outer = true) }
+	if p_eat_kw(p, "CROSS") { return join_tail(p, .Cross, "expected JOIN after CROSS") }
+	if p_eat_kw(p, "SEMI")  { return join_tail(p, .Semi,  "expected JOIN after SEMI") }
+	if p_eat_kw(p, "ANTI")  { return join_tail(p, .Anti,  "expected JOIN after ANTI") }
 	return .Inner, false
 }
 
-@(private)
-p_parse_optional_col_aliases :: proc(p: ^Parser) -> (cols: []string) {
-	if p.cur.kind != .LParen {
-		return nil
-	}
-	p_advance(p)
+@(private = "file")
+parse_paren_name_list :: proc(p: ^Parser, empty_msg, close_msg: string) -> (names: []string, quoted: []bool, ok: bool) {
 	list := make([dynamic]string, 0, 2, p.alloc)
+	qlist := make([dynamic]bool, 0, 2, p.alloc)
 	for p.err.kind == .None {
-		c, cok := p_read_ident(p)
+		c, q, cok := p_read_ident_quoted(p)
 		if !cok {
-			return nil
+			return nil, nil, false
 		}
 		if _, aerr := append(&list, c); aerr != nil {
 			p_fail(p, .Memory, "out of memory", p.cur)
-			return nil
+			return nil, nil, false
+		}
+		if _, qerr := append(&qlist, q); qerr != nil {
+			p_fail(p, .Memory, "out of memory", p.cur)
+			return nil, nil, false
 		}
 		if p.cur.kind == .Comma {
 			p_advance(p)
@@ -182,13 +122,73 @@ p_parse_optional_col_aliases :: proc(p: ^Parser) -> (cols: []string) {
 		break
 	}
 	if len(list) == 0 {
-		p_fail(p, .Syntax, "column alias list cannot be empty", p.cur)
+		p_fail(p, .Syntax, empty_msg, p.cur)
+		return nil, nil, false
+	}
+	if !p_expect(p, .RParen, close_msg) {
+		return nil, nil, false
+	}
+	return list[:], qlist[:], true
+}
+
+@(private = "file")
+parse_dotted_path :: proc(p: ^Parser) -> (path: []tape.Step, last: string, ok: bool) {
+	steps := make([dynamic]tape.Step, 0, 2, p.alloc)
+	for p.cur.kind == .Dot {
+		p_advance(p)
+		seg, sok := p_read_ident(p)
+		if !sok {
+			return nil, "", false
+		}
+		if _, perr := append(&steps, tape.Step(tape.Name(seg))); perr != nil {
+			p_fail(p, .Memory, "out of memory", p.cur)
+			return nil, "", false
+		}
+		last = seg
+	}
+	return steps[:], last, true
+}
+
+@(private)
+parse_embed_head :: proc(p: ^Parser) -> (tilde_tok, lang_tok, lit_tok: Token, decoded: string, is_raw: bool, ok: bool) {
+	if p.cur.kind == .Embed_Raw {
+		tilde_tok = p_advance(p)
+		lang_tok = {kind = .Ident, lo = tilde_tok.lo + 1, hi = tilde_tok.tag_hi}
+		lit_tok = {kind = .Embed_Raw, lo = tilde_tok.body_lo, hi = tilde_tok.body_hi}
+		return tilde_tok, lang_tok, lit_tok, token_raw(p.src, lit_tok), true, true
+	}
+	tilde_tok = p_advance(p)
+	lang_tok = p.cur
+	if lang_tok.kind != .Ident || lang_tok.lo != tilde_tok.hi {
+		p_fail(p, .Syntax, "unary '~' is reserved for embedded ~<lang>(...) queries", tilde_tok)
+		return {}, {}, {}, "", false, false
+	}
+	p_advance(p)
+	if !p_expect(p, .LParen, "expected '(' after embedded query language tag") {
+		return {}, {}, {}, "", false, false
+	}
+	lit_tok = p.cur
+	if lit_tok.kind != .String {
+		p_fail(p, .Syntax, "embedded query must be a constant single-quoted string literal", lit_tok)
+		return {}, {}, {}, "", false, false
+	}
+	p_advance(p)
+	dec, derr := decode_quoted_owned(p.src, lit_tok, p.alloc)
+	if derr != nil {
+		p_fail(p, .Memory, "out of memory", lit_tok)
+		return {}, {}, {}, "", false, false
+	}
+	return tilde_tok, lang_tok, lit_tok, dec, false, true
+}
+
+@(private)
+p_parse_optional_col_aliases :: proc(p: ^Parser) -> (cols: []string) {
+	if p.cur.kind != .LParen {
 		return nil
 	}
-	if !p_expect(p, .RParen, "expected ')' after column alias list") {
-		return nil
-	}
-	return list[:]
+	p_advance(p)
+	parsed, _, ok := parse_paren_name_list(p, "column alias list cannot be empty", "expected ')' after column alias list")
+	return parsed if ok else nil
 }
 
 @(private)
@@ -280,19 +280,11 @@ parse_embed_source_ref :: proc(p: ^Parser) -> ^Table_Ref {
 		tr.name = name
 		tr.alias = name
 	}
-	path := make([dynamic]tape.Step, 0, 2, p.alloc)
-	for p.cur.kind == .Dot {
-		p_advance(p)
-		seg, sok := p_read_ident(p)
-		if !sok {
-			return nil
-		}
-		if _, perr := append(&path, tape.Step(tape.Name(seg))); perr != nil {
-			p_fail(p, .Memory, "out of memory", p.cur)
-			return nil
-		}
+	path, _, pok := parse_dotted_path(p)
+	if !pok {
+		return nil
 	}
-	tr.path = path[:]
+	tr.path = path
 	return tr
 }
 
@@ -354,9 +346,12 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 		if p.err.kind != .None {
 			return {cte_idx = -1, embed_idx = -1}
 		}
-		col_aliases := p_parse_optional_col_aliases(p)
-		if p.err.kind != .None {
-			return {cte_idx = -1, embed_idx = -1}
+		col_aliases: []string
+		if has_alias {
+			col_aliases = p_parse_optional_col_aliases(p)
+			if p.err.kind != .None {
+				return {cte_idx = -1, embed_idx = -1}
+			}
 		}
 		max_cols := 2 if with_ord else 1
 		if len(col_aliases) > max_cols {
@@ -380,16 +375,13 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 
 	// 2. Table-valued embedded query: `~<lang>('query' [, source])` or `~<lang>{...}[(source)] [[AS] alias]`
 	if p.cur.kind == .Tilde || p.cur.kind == .Embed_Raw {
-		tilde_tok: Token
-		lang_tok: Token
-		lit_tok: Token
-		decoded: string
+		tilde_tok, lang_tok, lit_tok, decoded, is_raw, hok := parse_embed_head(p)
+		if !hok {
+			return {cte_idx = -1, embed_idx = -1}
+		}
 		src_ref: ^Table_Ref
-		if p.cur.kind == .Embed_Raw {
-			tilde_tok = p_advance(p)
-			lang_tok, lit_tok = embed_raw_parts(p.src, tilde_tok)
-			decoded = token_raw(p.src, lit_tok)
-			if p.cur.kind == .LParen && p.cur.lo == tilde_tok.hi {
+		if is_raw {
+			if p.cur.kind == .LParen {
 				p_advance(p)
 				src_ref = parse_embed_source_ref(p)
 				if p.err.kind != .None {
@@ -400,28 +392,6 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 				}
 			}
 		} else {
-			tilde_tok = p_advance(p)
-			lang_tok = p.cur
-			if lang_tok.kind != .Ident || lang_tok.lo != tilde_tok.hi {
-				p_fail(p, .Syntax, "unary '~' is reserved for embedded ~<lang>(...) queries", tilde_tok)
-				return {cte_idx = -1, embed_idx = -1}
-			}
-			p_advance(p)
-			if !p_expect(p, .LParen, "expected '(' after embedded query language tag") {
-				return {cte_idx = -1, embed_idx = -1}
-			}
-			lit_tok = p.cur
-			if lit_tok.kind != .String {
-				p_fail(p, .Syntax, "embedded query must be a constant single-quoted string literal", lit_tok)
-				return {cte_idx = -1, embed_idx = -1}
-			}
-			p_advance(p)
-			dec, derr := decode_quoted_owned(p.src, lit_tok, p.alloc)
-			if derr != nil {
-				p_fail(p, .Memory, "out of memory", lit_tok)
-				return {cte_idx = -1, embed_idx = -1}
-			}
-			decoded = dec
 			if p.cur.kind == .Comma {
 				p_advance(p)
 				src_ref = parse_embed_source_ref(p)
@@ -441,9 +411,12 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 		if p.err.kind != .None {
 			return {cte_idx = -1, embed_idx = -1}
 		}
-		col_aliases := p_parse_optional_col_aliases(p)
-		if p.err.kind != .None {
-			return {cte_idx = -1, embed_idx = -1}
+		col_aliases: []string
+		if has_alias {
+			col_aliases = p_parse_optional_col_aliases(p)
+			if p.err.kind != .None {
+				return {cte_idx = -1, embed_idx = -1}
+			}
 		}
 		if len(col_aliases) > 1 {
 			p_fail(p, .Semantic, "at most one column alias is supported for embedded table sources", tilde_tok)
@@ -478,9 +451,12 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 		if p.err.kind != .None {
 			return {cte_idx = -1, embed_idx = -1}
 		}
-		col_aliases := p_parse_optional_col_aliases(p)
-		if p.err.kind != .None {
-			return {cte_idx = -1, embed_idx = -1}
+		col_aliases: []string
+		if has_alias {
+			col_aliases = p_parse_optional_col_aliases(p)
+			if p.err.kind != .None {
+				return {cte_idx = -1, embed_idx = -1}
+			}
 		}
 		return {
 			source      = .Subquery,
@@ -533,20 +509,11 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 	}
 	is_param := is_ident_tok && len(name) > 1 && name[0] == '$'
 	base_name := name[1:] if is_param else name
-	path := make([dynamic]tape.Step, 0, 2, p.alloc)
-	last_name := base_name
-	for p.cur.kind == .Dot {
-		p_advance(p)
-		seg, sok := p_read_ident(p)
-		if !sok {
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		if _, aerr := append(&path, tape.Step(tape.Name(seg))); aerr != nil {
-			p_fail(p, .Memory, "out of memory", p.cur)
-			return {cte_idx = -1, embed_idx = -1}
-		}
-		last_name = seg
+	path, last_seg, pok := parse_dotted_path(p)
+	if !pok {
+		return {cte_idx = -1, embed_idx = -1}
 	}
+	last_name := last_seg if len(path) > 0 else base_name
 	alias, has_alias := p_parse_optional_alias(p)
 	if p.err.kind != .None {
 		return {cte_idx = -1, embed_idx = -1}
@@ -556,7 +523,7 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 		name      = base_name,
 		alias     = alias if has_alias else last_name,
 		has_alias = has_alias,
-		path      = path[:],
+		path      = path,
 		is_param  = is_param,
 		cte_idx   = -1,
 		embed_idx = -1,

@@ -21,8 +21,8 @@ import "stury:lib/core/tape"
 SPELLING_EXPORT :: u16(1) << 7 // key line carried an `export ` prefix
 @(private)
 SPELLING_CLEAN_VAL :: u16(1) << 14
-#assert(SPELLING_EXPORT & (tape.SPELLING_SHARED | tape.TEXT_STYLE | SPELLING_CLEAN_VAL) == 0)
-#assert(SPELLING_CLEAN_VAL & (tape.SPELLING_SHARED | tape.TEXT_STYLE) == 0)
+#assert(SPELLING_EXPORT & (tape.SPELLING_SHARED | tape.TEXT_STYLE | tape.SPELLING_TEMPLATE | SPELLING_CLEAN_VAL) == 0)
+#assert(SPELLING_CLEAN_VAL & (tape.SPELLING_SHARED | tape.TEXT_STYLE | tape.SPELLING_TEMPLATE) == 0)
 
 @(private = "file", rodata)
 BARE_ASCII_STOP: [256]bool = {
@@ -44,20 +44,8 @@ BACKTICK_QUOTE_STOP: [256]bool = {
 }
 
 @(private = "file")
-V16 :: #simd[16]u8
-
-@(private = "file")
-bare_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
-	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, V16(0x80))
-		ctrl := simd.lanes_lt(v, V16(0x20))
-		hash := simd.lanes_eq(v, V16('#'))
-		del := simd.lanes_eq(v, V16(0x7F))
-		return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(hash, del)))
-	} else {
-		_ = v
-		return false
-	}
+bare_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
+	return kernel.any_lane16(simd.bit_or(kernel.control_or_high(v, true), simd.lanes_eq(v, config.V16('#'))))
 }
 
 @(private = "file")
@@ -67,71 +55,39 @@ bare_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
 
 @(private = "file", require_results)
 clean_bare_ascii :: #force_inline proc "contextless" (b: []u8) -> int {
-	return kernel.clean_prefix(b, &BARE_ASCII_STOP, bare_hits16, bare_hits8)
+	return config.clean_prefix_simd(b, &BARE_ASCII_STOP, bare_hits16, bare_hits8)
 }
 
 @(private = "file")
-lit_hits16 :: #force_inline proc "contextless" (v: V16, $Q: u8) -> bool {
-	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, V16(0x80))
-		q := simd.lanes_eq(v, V16(Q))
-		del := simd.lanes_eq(v, V16(0x7F))
-		return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, q), del))
-	} else {
-		_ = v
-		return false
-	}
+lit_hits16 :: #force_inline proc "contextless" (v: config.V16, $Q: u8) -> bool {
+	hi := simd.lanes_ge(v, config.V16(0x80))
+	q := simd.lanes_eq(v, config.V16(Q))
+	del := simd.lanes_eq(v, config.V16(0x7F))
+	return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, q), del))
 }
 
 @(private = "file")
-single_hits16 :: #force_inline proc "contextless" (v: V16) -> bool { return lit_hits16(v, '\'') }
-@(private = "file")
-single_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_byte(w, '\'') || kernel.swar_has_byte(w, 0x7F)
-}
-
-@(private = "file")
-backtick_hits16 :: #force_inline proc "contextless" (v: V16) -> bool { return lit_hits16(v, '`') }
-@(private = "file")
-backtick_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_byte(w, '`') || kernel.swar_has_byte(w, 0x7F)
+lit_hits8 :: #force_inline proc "contextless" (w: u64, $Q: u8) -> bool {
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_byte(w, Q) || kernel.swar_has_byte(w, 0x7F)
 }
 
 @(private = "file", require_results)
 clean_lit_ascii :: #force_inline proc "contextless" (b: []u8, $Q: u8) -> int {
 	when Q == '\'' {
-		return kernel.clean_prefix(b, &SINGLE_QUOTE_STOP, single_hits16, single_hits8)
+		return config.clean_prefix_simd(
+			b,
+			&SINGLE_QUOTE_STOP,
+			proc "contextless" (v: config.V16) -> bool { return lit_hits16(v, '\'') },
+			proc "contextless" (w: u64) -> bool { return lit_hits8(w, '\'') },
+		)
 	} else {
-		return kernel.clean_prefix(b, &BACKTICK_QUOTE_STOP, backtick_hits16, backtick_hits8)
+		return config.clean_prefix_simd(
+			b,
+			&BACKTICK_QUOTE_STOP,
+			proc "contextless" (v: config.V16) -> bool { return lit_hits16(v, '`') },
+			proc "contextless" (w: u64) -> bool { return lit_hits8(w, '`') },
+		)
 	}
-}
-
-// Validates one non-ASCII UTF-8 sequence starting at `pos` inside `src`.
-@(private = "file", require_results)
-step_utf8_verdict :: #force_inline proc "contextless" (
-	base, end_p: [^]u8,
-	pos, n: int,
-	allow_invalid_utf8: bool,
-	lax: ^bool,
-) -> (next_p: int, v: Verdict) #no_bounds_check {
-	q, st := kernel.utf8_step(base[pos:], end_p)
-	switch st {
-	case .Ok:
-		return intrinsics.ptr_sub(q, base), 0
-	case .Truncated:
-		if !allow_invalid_utf8 {
-			return n, bad(n, .Truncated, .Cut_Utf8)
-		}
-		lax^ = true
-		return intrinsics.ptr_sub(q, base), 0
-	case .Ill:
-		if !allow_invalid_utf8 {
-			return pos, bad(pos, .Bad_Char, .Invalid_Utf8)
-		}
-		lax^ = true
-		return intrinsics.ptr_sub(q, base), 0
-	}
-	return pos, 0
 }
 
 @(private)
@@ -147,22 +103,18 @@ Scanned_Value :: struct {
 // Scans a `# ...` comment line starting at `hash_pos` (`src[hash_pos] == '#'`), validating UTF-8 unless `allow_invalid_utf8`.
 // Returns the offset of `\n`/`\r`/EOF, whether tolerated invalid UTF-8 was seen, and any fault verdict.
 @(private, require_results)
-scan_comment :: #force_inline proc "contextless" (src: []u8, hash_pos: int, allow_invalid_utf8: bool) -> (end: int, tolerated: bool, v: Verdict) #no_bounds_check {
-	if !allow_invalid_utf8 {
-		e, bad_at, truncated, _, ok := config.scan_comment_line(src, hash_pos + 1, false)
-		if !ok {
-			return e, false, bad(len(src) if truncated else bad_at, .Truncated if truncated else .Bad_Char, .Cut_Utf8 if truncated else .Invalid_Utf8)
-		}
-		return e, false, 0
+scan_comment :: #force_inline proc "contextless" (src: []u8, hash_pos: int, allow_invalid_utf8: bool) -> (end: int, tolerated: bool, v: hook.Walk_Result) #no_bounds_check {
+	e, bad_at, truncated, tol, ok := config.scan_comment_line(src, hash_pos + 1, allow_invalid_utf8)
+	if !ok {
+		return e, false, hook.bad(len(src) if truncated else bad_at, .Truncated if truncated else .Bad_Char, Detail.Cut_Utf8 if truncated else .Invalid_Utf8)
 	}
-	e, _, _, tol, _ := config.scan_comment_line(src, hash_pos + 1, true)
 	return e, tol, 0
 }
 
 // Checks trailing characters after a closing quote at `after_quote`: allows optional hws and an optional `# inline comment`,
 // followed by EOL or EOF; non-comment trailing bytes fault with `.After_Value`.
 @(private = "file", require_results)
-scan_after_quoted :: #force_inline proc "contextless" (src: []u8, after_quote: int, allow_invalid_utf8: bool) -> (comment_lo, comment_hi, next_pos: int, tolerated: bool, v: Verdict) #no_bounds_check {
+scan_after_quoted :: #force_inline proc "contextless" (src: []u8, after_quote: int, allow_invalid_utf8: bool) -> (comment_lo, comment_hi, next_pos: int, tolerated: bool, v: hook.Walk_Result) #no_bounds_check {
 	tail := config.skip_hws(src, after_quote, len(src))
 	if tail >= len(src) || src[tail] == '\n' || src[tail] == '\r' {
 		return 0, 0, config.step_eol(src, tail), false, 0
@@ -174,22 +126,22 @@ scan_after_quoted :: #force_inline proc "contextless" (src: []u8, after_quote: i
 		}
 		return tail, ce, config.step_eol(src, ce), ctol, 0
 	}
-	return 0, 0, tail, false, bad(tail, .Bad_Char, .After_Value)
+	return 0, 0, tail, false, hook.bad(tail, .Bad_Char, Detail.After_Value)
 }
 
 // Scans a dotenv value starting immediately after `=` at `eq_after`, plus any inline `#` comment and EOL.
 @(private, require_results)
-scan_value :: #force_inline proc "contextless" (src: []u8, eq_after: int, allow_invalid_utf8: bool) -> (res: Scanned_Value, v: Verdict) #no_bounds_check {
+scan_value :: #force_inline proc "contextless" (src: []u8, eq_after: int, allow_invalid_utf8: bool) -> (res: Scanned_Value, v: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	val_start := config.skip_hws(src, eq_after, n)
+	empty_tok := tape.Token{
+		lo       = u64(eq_after),
+		kind     = .String,
+		role     = .Value,
+		spelling = tape.SPELLING_ASCII | SPELLING_CLEAN_VAL | tape.text_style_bits(.Plain),
+	}
 	if val_start >= n || src[val_start] == '\n' || src[val_start] == '\r' {
-		res.tok = {
-			lo       = u64(eq_after),
-			n        = 0,
-			kind     = .String,
-			role     = .Value,
-			spelling = tape.SPELLING_ASCII | SPELLING_CLEAN_VAL | tape.text_style_bits(.Plain),
-		}
+		res.tok = empty_tok
 		res.end_pos = eq_after
 		res.next_pos = config.step_eol(src, val_start)
 		return res, 0
@@ -212,13 +164,7 @@ scan_value :: #force_inline proc "contextless" (src: []u8, eq_after: int, allow_
 		if cv != 0 {
 			return {}, cv
 		}
-		res.tok = {
-			lo       = u64(eq_after),
-			n        = 0,
-			kind     = .String,
-			role     = .Value,
-			spelling = tape.SPELLING_ASCII | SPELLING_CLEAN_VAL | tape.text_style_bits(.Plain),
-		}
+		res.tok = empty_tok
 		res.comment_lo = val_start
 		res.comment_hi = ce
 		res.end_pos = eq_after
@@ -230,7 +176,32 @@ scan_value :: #force_inline proc "contextless" (src: []u8, eq_after: int, allow_
 }
 
 @(private = "file", require_results)
-scan_double_quoted :: proc "contextless" (src: []u8, quote_pos: int, allow_invalid_utf8: bool) -> (res: Scanned_Value, v: Verdict) #no_bounds_check {
+is_truncated_u_escape :: proc "contextless" (base: [^]u8, room: int) -> bool #no_bounds_check {
+	if room < 6 {
+		for k in 2 ..< room {
+			if spell.HEX_NIBBLE[base[k]] >= 16 {
+				return false
+			}
+		}
+		return true
+	}
+	if room < 12 {
+		unit, ok := spell.hex4(base[2:])
+		if !ok || !spell.high_surrogate(unit) || base[6] != '\\' || (room > 7 && base[7] != 'u') {
+			return false
+		}
+		for k in 8 ..< room {
+			if spell.HEX_NIBBLE[base[k]] >= 16 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+scan_double_quoted :: proc "contextless" (src: []u8, quote_pos: int, allow_invalid_utf8: bool) -> (res: Scanned_Value, v: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	base := raw_data(src)
 	end_p := base[n:]
@@ -242,11 +213,11 @@ scan_double_quoted :: proc "contextless" (src: []u8, quote_pos: int, allow_inval
 	has_ctrl := false
 	for {
 		if p >= n {
-			return {}, bad(n, .Truncated, .Open_String)
+			return {}, hook.bad(n, .Truncated, Detail.Open_String)
 		}
 		p += config.clean_quoted_ascii(src[p:])
 		if p >= n {
-			return {}, bad(n, .Truncated, .Open_String)
+			return {}, hook.bad(n, .Truncated, Detail.Open_String)
 		}
 		b := src[p]
 		if b == '"' {
@@ -255,7 +226,7 @@ scan_double_quoted :: proc "contextless" (src: []u8, quote_pos: int, allow_inval
 		if b == '\\' {
 			has_escape = true
 			if p + 1 >= n {
-				return {}, bad(n, .Truncated, .Open_String)
+				return {}, hook.bad(n, .Truncated, Detail.Open_String)
 			}
 			_, step := config.decode_escape(base[p:], n - p, .Dotenv)
 			if step > 0 {
@@ -263,11 +234,14 @@ scan_double_quoted :: proc "contextless" (src: []u8, quote_pos: int, allow_inval
 				continue
 			}
 			if src[p + 1] == 'u' {
-				return {}, bad(p, .Bad_Escape, .Bad_Escape)
+				if is_truncated_u_escape(base[p:], n - p) {
+					return {}, hook.bad(n, .Truncated, Detail.Open_String)
+				}
+				return {}, hook.bad(p, .Bad_Escape, Detail.Bad_Escape)
 			}
 			// Non-ASCII byte right after `\`: validate UTF-8 step (matches `config.decode_quoted_into(..., .Dotenv)`).
 			has_non_ascii = true
-			p, v = step_utf8_verdict(base, end_p, p + 1, n, allow_invalid_utf8, &has_lax)
+			p, v = config.step_utf8_verdict(base, end_p, p + 1, n, allow_invalid_utf8, &has_lax, Detail.Cut_Utf8, Detail.Invalid_Utf8, true)
 			if v != 0 {
 				return {}, v
 			}
@@ -275,7 +249,7 @@ scan_double_quoted :: proc "contextless" (src: []u8, quote_pos: int, allow_inval
 		}
 		if b >= 0x80 {
 			has_non_ascii = true
-			p, v = step_utf8_verdict(base, end_p, p, n, allow_invalid_utf8, &has_lax)
+			p, v = config.step_utf8_verdict(base, end_p, p, n, allow_invalid_utf8, &has_lax, Detail.Cut_Utf8, Detail.Invalid_Utf8, true)
 			if v != 0 {
 				return {}, v
 			}
@@ -318,7 +292,7 @@ scan_double_quoted :: proc "contextless" (src: []u8, quote_pos: int, allow_inval
 
 // Single-pass SIMD scan for single-quoted `'...'` and backtick `` `...` `` values.
 @(private = "file", require_results)
-scan_literal_quoted :: proc "contextless" (src: []u8, quote_pos: int, $QUOTE: u8, allow_invalid_utf8: bool) -> (res: Scanned_Value, v: Verdict) #no_bounds_check {
+scan_literal_quoted :: proc "contextless" (src: []u8, quote_pos: int, $QUOTE: u8, allow_invalid_utf8: bool) -> (res: Scanned_Value, v: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	base := raw_data(src)
 	end_p := base[n:]
@@ -330,11 +304,11 @@ scan_literal_quoted :: proc "contextless" (src: []u8, quote_pos: int, $QUOTE: u8
 
 	for {
 		if p >= n {
-			return {}, bad(n, .Truncated, .Open_String)
+			return {}, hook.bad(n, .Truncated, Detail.Open_String)
 		}
 		p += clean_lit_ascii(src[p:], QUOTE)
 		if p >= n {
-			return {}, bad(n, .Truncated, .Open_String)
+			return {}, hook.bad(n, .Truncated, Detail.Open_String)
 		}
 		b := src[p]
 		if b == QUOTE {
@@ -346,7 +320,7 @@ scan_literal_quoted :: proc "contextless" (src: []u8, quote_pos: int, $QUOTE: u8
 			continue
 		}
 		is_ascii = false
-		p, v = step_utf8_verdict(base, end_p, p, n, allow_invalid_utf8, &has_lax)
+		p, v = config.step_utf8_verdict(base, end_p, p, n, allow_invalid_utf8, &has_lax, Detail.Cut_Utf8, Detail.Invalid_Utf8, true)
 		if v != 0 {
 			return {}, v
 		}
@@ -382,7 +356,7 @@ scan_literal_quoted :: proc "contextless" (src: []u8, quote_pos: int, $QUOTE: u8
 
 // Single-pass SIMD scan for unquoted bare values (`KEY=value # optional inline comment`).
 @(private = "file", require_results)
-scan_bare_value :: proc "contextless" (src: []u8, val_start: int, allow_invalid_utf8: bool) -> (res: Scanned_Value, v: Verdict) #no_bounds_check {
+scan_bare_value :: proc "contextless" (src: []u8, val_start: int, allow_invalid_utf8: bool) -> (res: Scanned_Value, v: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	base := raw_data(src)
 	end_p := base[n:]
@@ -423,7 +397,7 @@ scan_bare_value :: proc "contextless" (src: []u8, val_start: int, allow_invalid_
 		}
 		if b >= 0x80 {
 			is_ascii = false
-			p, v = step_utf8_verdict(base, end_p, p, n, allow_invalid_utf8, &val_lax)
+			p, v = config.step_utf8_verdict(base, end_p, p, n, allow_invalid_utf8, &val_lax, Detail.Cut_Utf8, Detail.Invalid_Utf8, true)
 			if v != 0 {
 				return {}, v
 			}
@@ -457,7 +431,7 @@ scan_bare_value :: proc "contextless" (src: []u8, val_start: int, allow_invalid_
 
 // Scans the optional `export ` prefix, key token, and `=` starting at `line_pos` (past leading hws, not blank or `#`).
 @(private, require_results)
-scan_key_and_eq :: #force_inline proc "contextless" (src: []u8, line_pos: int) -> (key_tok: tape.Token, eq_after: int, v: Verdict) #no_bounds_check {
+scan_key_and_eq :: #force_inline proc "contextless" (src: []u8, line_pos: int) -> (key_tok: tape.Token, eq_after: int, v: hook.Walk_Result) #no_bounds_check {
 	n := len(src)
 	pos := line_pos
 	has_export := false
@@ -473,7 +447,7 @@ scan_key_and_eq :: #force_inline proc "contextless" (src: []u8, line_pos: int) -
 		}
 	}
 	if pos >= n || !KEY_START[src[pos]] {
-		return {}, pos, bad(pos, .Bad_Char, .Expected_Key)
+		return {}, pos, hook.bad(pos, .Bad_Char, Detail.Expected_Key)
 	}
 	key_lo := pos
 	pos += 1
@@ -484,9 +458,9 @@ scan_key_and_eq :: #force_inline proc "contextless" (src: []u8, line_pos: int) -
 	eq_pos := config.skip_hws(src, key_hi, n)
 	if eq_pos >= n || src[eq_pos] != '=' {
 		if eq_pos == key_hi && eq_pos < n && src[eq_pos] != '\n' && src[eq_pos] != '\r' && src[eq_pos] != '#' {
-			return {}, eq_pos, bad(eq_pos, .Bad_Char, .Invalid_Key)
+			return {}, eq_pos, hook.bad(eq_pos, .Bad_Char, Detail.Invalid_Key)
 		}
-		return {}, eq_pos, bad(eq_pos, .Bad_Char, .Expected_Equals)
+		return {}, eq_pos, hook.bad(eq_pos, .Bad_Char, Detail.Expected_Equals)
 	}
 	sp := tape.SPELLING_ASCII | (SPELLING_EXPORT if has_export else 0)
 	return {lo = u64(key_lo), n = u32(key_hi - key_lo), kind = .String, role = .Key, spelling = sp}, eq_pos + 1, 0
@@ -494,6 +468,25 @@ scan_key_and_eq :: #force_inline proc "contextless" (src: []u8, line_pos: int) -
 
 // Streams `src` in a single zero-allocation pass into hook `h` (`on`).
 // Parameterized on `$LAX` (`opts.budget.steps != 0 || opts.budget.nodes != 0`) so budget checks compile out on the hot path.
+// Skips horizontal whitespace and blank lines starting at `pos`, returning EOF, `'#'` comment start, or key start.
+@(private)
+scan_next_entry_start :: #force_inline proc "contextless" (src: []u8, pos, n: int) -> (next_pos: int, b: u8, eof: bool) #no_bounds_check {
+	p := pos
+	for p < n {
+		p = config.skip_hws(src, p, n)
+		if p >= n {
+			return p, 0, true
+		}
+		ch := src[p]
+		if ch == '\n' || ch == '\r' {
+			p = config.step_eol(src, p)
+			continue
+		}
+		return p, ch, false
+	}
+	return p, 0, true
+}
+
 @(private)
 walk_text :: proc "contextless" (
 	src: []u8,
@@ -521,15 +514,16 @@ walk_text :: proc "contextless" (
 	s := regs^
 	defer regs^ = s
 
+	rooms_end := uintptr(0)
 	when .Rooms in C {
-		rooms_end := hook.rooms_end(h)
+		rooms_end = hook.rooms_end(h)
 	}
+	keep_mode: u8 = 0 // 0 = outer, 1 = Keep, 2 = Keep_Stubs
+	inner_rooms_end := uintptr(0)
 	when .Keeps in C {
 		K :: intrinsics.type_polymorphic_record_parameter_value(P, 3)
 		Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
 		IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-		keep_mode: u8 = 0 // 0 = outer, 1 = Keep, 2 = Keep_Stubs
-		inner_rooms_end := uintptr(0)
 	}
 
 	when LAX {
@@ -606,21 +600,9 @@ walk_text :: proc "contextless" (
 			}
 			when .Rooms in IC {
 				inner_rooms_end = hook.rooms_end(inner)
-				if uintptr(s.a) >= inner_rooms_end {
-					if !hook.rooms_grow(inner, &s, open_tok.lo) {
-						return 0, nil, false
-					}
-					inner_rooms_end = hook.rooms_end(inner)
-				}
 			}
-			ia: hook.Action
-			if stubs {
-				s, ia = hook.keeps_give(h, s, open_tok, true)
-			} else {
-				s, ia = hook.keeps_give(h, s, open_tok, false)
-			}
-			if ia == .Stop {
-				return u64(pos), nil, false
+			if _, kok := hook.kept_emit(h, &s, open_tok, stubs, &inner_rooms_end); !kok {
+				return u64(pos), nil, tolerated
 			}
 		}
 	}
@@ -636,30 +618,11 @@ walk_text :: proc "contextless" (
 	) -> (act: hook.Action, ok: bool) {
 		when .Keeps in C {
 			if keep_mode != 0 {
-				inner := (^Inner)(hook.keeps_inner(h))
-				when .Rooms in IC {
-					if t.role <= .Key && t.kind != .End && uintptr(s.a) >= inner_rooms_end^ {
-						if !hook.rooms_grow(inner, s, t.lo) {
-							return .Stop, false
-						}
-						inner_rooms_end^ = hook.rooms_end(inner)
-					}
-				}
-				if keep_mode == 1 {
-					s^, act = hook.keeps_give(h, s^, t, false)
-				} else {
-					s^, act = hook.keeps_give(h, s^, t, true)
-				}
-				return act, act != .Stop
+				return hook.kept_emit(h, s, t, keep_mode == 2, inner_rooms_end)
 			}
 		}
-		when .Rooms in C {
-			if t.role <= .Key && t.kind != .End && uintptr(s.a) >= rooms_end^ {
-				if !hook.rooms_grow(h, s, t.lo) {
-					return .Stop, false
-				}
-				rooms_end^ = hook.rooms_end(h)
-			}
+		if !hook.room_ensure(h, s, t, rooms_end) {
+			return .Stop, false
 		}
 		s^, act = on_fn(h, s^, t)
 		if act == .Grow {
@@ -674,26 +637,12 @@ walk_text :: proc "contextless" (
 		return act, act != .Stop
 	}
 
-	rooms_end_val := uintptr(0)
-	when .Rooms in C {
-		rooms_end_val = rooms_end
-	}
-	inner_rooms_val := uintptr(0)
-	km := u8(0)
-	when .Keeps in C {
-		inner_rooms_val = inner_rooms_end
-		km = keep_mode
-	}
-
-	for pos < n {
-		pos = config.skip_hws(src, pos, n)
-		if pos >= n {
+	for {
+		b: u8
+		eof: bool
+		pos, b, eof = scan_next_entry_start(src, pos, n)
+		if eof {
 			break
-		}
-		b := src[pos]
-		if b == '\n' || b == '\r' {
-			pos = config.step_eol(src, pos)
-			continue
 		}
 		if b == '#' {
 			ce, ctol, cv := scan_comment(src, pos, allow_invalid_utf8)
@@ -704,7 +653,7 @@ walk_text :: proc "contextless" (
 			tolerated ||= ctol
 			if !skip_root && !rest_only {
 				ctok := tape.Token{lo = u64(pos), n = u32(ce - pos), kind = .Plain, role = .Comment, spelling = tape.fact_spelling(1, 0)}
-				_, ok := emit_token(h, &s, ctok, &rooms_end_val, km, &inner_rooms_val, on)
+				_, ok := emit_token(h, &s, ctok, &rooms_end, keep_mode, &inner_rooms_end, on)
 				if !ok {
 					return u64(ce), nil, tolerated
 				}
@@ -737,7 +686,7 @@ walk_text :: proc "contextless" (
 
 		skip_val := skip_root || rest_only
 		if !skip_val {
-			kact, kok := emit_token(h, &s, key_tok, &rooms_end_val, km, &inner_rooms_val, on)
+			kact, kok := emit_token(h, &s, key_tok, &rooms_end, keep_mode, &inner_rooms_end, on)
 			if !kok {
 				return u64(eq_after), nil, tolerated
 			}
@@ -770,7 +719,7 @@ walk_text :: proc "contextless" (
 		}
 
 		if !skip_val {
-			vact, vok := emit_token(h, &s, sv.tok, &rooms_end_val, km, &inner_rooms_val, on)
+			vact, vok := emit_token(h, &s, sv.tok, &rooms_end, keep_mode, &inner_rooms_end, on)
 			if !vok {
 				return u64(sv.end_pos), nil, tolerated
 			}
@@ -783,7 +732,7 @@ walk_text :: proc "contextless" (
 			}
 			if !rest_only && sv.comment_hi > sv.comment_lo {
 				ctok := tape.Token{lo = u64(sv.comment_lo), n = u32(sv.comment_hi - sv.comment_lo), kind = .Plain, role = .Comment_Inline, spelling = tape.fact_spelling(1, 0)}
-				_, cok := emit_token(h, &s, ctok, &rooms_end_val, km, &inner_rooms_val, on)
+				_, cok := emit_token(h, &s, ctok, &rooms_end, keep_mode, &inner_rooms_end, on)
 				if !cok {
 					return u64(sv.comment_hi), nil, tolerated
 				}
@@ -795,13 +744,9 @@ walk_text :: proc "contextless" (
 	if !rest_only {
 		close_tok := tape.Token{lo = u64(n), kind = .End, role = .Value}
 		when .Keeps in C {
-			if km != 0 {
+			if keep_mode != 0 {
 				ia: hook.Action
-				if km == 1 {
-					s, ia = hook.keeps_give(h, s, close_tok, false)
-				} else {
-					s, ia = hook.keeps_give(h, s, close_tok, true)
-				}
+				s, ia = hook.keeps_give_dyn(h, s, close_tok, keep_mode == 2)
 				if ia == .Stop {
 					return u64(n), nil, tolerated
 				}

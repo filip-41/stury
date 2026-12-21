@@ -27,98 +27,74 @@ append_tabular_column :: proc(
 	nodes := raw_data(doc.nodes)
 	src := doc.src
 	not_held := .Held not_in doc.flags
-	strict_num := not_held && doc.format != nil && doc.format.number == tape.number_strict
+	fast_num := tape.has_fast_text_numbers(doc)
+
+	Num_Col_Kind :: enum u8 { I64, U64, F64 }
+	fill_num_col :: #force_inline proc(
+		cb: ^Col_Builder, doc: ^tape.Document, nodes: [^]tape.Node, src: []u8,
+		first_cell, stride: tape.Node_Index, batch_rows: int,
+		$KIND: Num_Col_Kind, $FAST: bool,
+	) -> Write_Error #no_bounds_check {
+		dst := ([^]u64le)(raw_data(cb.values))
+		at := first_cell
+		for k in 0 ..< batch_rows {
+			t := nodes[at]
+			if t.kind == .Null {
+				if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
+				cb.null_count += 1
+				validity_mark_null(cb, k) or_return
+				intrinsics.unaligned_store(&dst[k], u64le(0))
+			} else {
+				if intrinsics.expect(t.kind != .Number, false) { return ops_write.Refused{at, .No_Spelling} }
+				num: spell.Number
+				when FAST {
+					num = tape.fast_json_number(doc, src, t)
+				} else {
+					nok: bool
+					num, nok = tape.node_number(doc, at)
+					if !nok { return ops_write.Refused{at, .No_Spelling} }
+				}
+				bits: u64
+				when KIND == .I64 {
+					if intrinsics.expect(num.kind != .Int, false) { return ops_write.Refused{at, .No_Spelling} }
+					bits = num.bits
+				} else when KIND == .U64 {
+					if num.kind == .Int {
+						if i64(num.bits) < 0 { return ops_write.Refused{at, .No_Spelling} }
+						bits = num.bits
+					} else if num.kind == .Uint {
+						bits = num.bits
+					} else {
+						return ops_write.Refused{at, .No_Spelling}
+					}
+				} else {
+					switch num.kind {
+					case .Int:   bits = transmute(u64)f64(i64(num.bits))
+					case .Uint:  bits = transmute(u64)f64(num.bits)
+					case .Float: bits = num.bits
+					case .Wide:  return ops_write.Refused{at, .No_Spelling}
+					}
+				}
+				if intrinsics.expect(cb.null_count > 0, false) {
+					set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
+				}
+				intrinsics.unaligned_store(&dst[k], u64le(bits))
+			}
+			at += stride
+		}
+		return nil
+	}
 
 	#partial switch cb.field.kind {
 	case .Int:
 		if cb.field.bit_width == 64 && batch_rows <= max(int) / 8 {
 			non_zero_resize(&cb.values, batch_rows * 8) or_return
 			if cb.field.is_signed {
-				fill_i64 :: #force_inline proc(cb: ^Col_Builder, doc: ^tape.Document, nodes: [^]tape.Node, src: []u8, first_cell, stride: tape.Node_Index, batch_rows: int, $STRICT: bool) -> Write_Error #no_bounds_check {
-					dst := ([^]i64le)(raw_data(cb.values))
-					at := first_cell
-					for k in 0 ..< batch_rows {
-						t := nodes[at]
-						if t.kind == .Null {
-							if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
-							cb.null_count += 1
-							validity_mark_null(cb, k) or_return
-							dst[k] = 0
-						} else {
-							if intrinsics.expect(t.kind != .Number, false) { return ops_write.Refused{at, .No_Spelling} }
-							v: i64
-							when STRICT {
-								fok: bool
-								v, fok = parse_strict_i64(src, t)
-								if intrinsics.expect(!fok, false) { return ops_write.Refused{at, .No_Spelling} }
-							} else {
-								num, nok := tape.node_number(doc, at)
-								if !nok || num.kind != .Int { return ops_write.Refused{at, .No_Spelling} }
-								v = i64(num.bits)
-							}
-							if intrinsics.expect(cb.null_count > 0, false) {
-								set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-							}
-							dst[k] = i64le(v)
-						}
-						at += stride
-					}
-					return nil
-				}
-				if strict_num {
-					fill_i64(cb, doc, nodes, src, first_cell, stride, batch_rows, true) or_return
-				} else {
-					fill_i64(cb, doc, nodes, src, first_cell, stride, batch_rows, false) or_return
-				}
+				if fast_num { fill_num_col(cb, doc, nodes, src, first_cell, stride, batch_rows, .I64, true) or_return }
+				else        { fill_num_col(cb, doc, nodes, src, first_cell, stride, batch_rows, .I64, false) or_return }
 			} else {
-				dst := ([^]u64le)(raw_data(cb.values))
-				at := first_cell
-				for k in 0 ..< batch_rows {
-					t := nodes[at]
-					if t.kind == .Null {
-						if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
-						cb.null_count += 1
-						validity_mark_null(cb, k) or_return
-						dst[k] = 0
-					} else {
-						if t.kind != .Number { return ops_write.Refused{at, .No_Spelling} }
-						u: u64
-						if strict_num && t.spelling & tape.NUMBER_KIND == 0 {
-							if fv, fok := spell.integer_short(src, t.lo, t.lo + u64(t.n)); fok {
-								if fv < 0 { return ops_write.Refused{at, .No_Spelling} }
-								u = u64(fv)
-								if cb.null_count > 0 {
-									set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-								}
-								dst[k] = u64le(u)
-								at += stride
-								continue
-							}
-						}
-						num: spell.Number
-						nok: bool
-						if strict_num {
-							num, nok = spell.number_strict(src, t.lo, t.lo + u64(t.n))
-						} else {
-							num, nok = tape.node_number(doc, at)
-						}
-						if !nok { return ops_write.Refused{at, .No_Spelling} }
-						#partial switch num.kind {
-						case .Int:
-							if i64(num.bits) < 0 { return ops_write.Refused{at, .No_Spelling} }
-							u = num.bits
-						case .Uint:
-							u = num.bits
-						case:
-							return ops_write.Refused{at, .No_Spelling}
-						}
-						if cb.null_count > 0 {
-							set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-						}
-						dst[k] = u64le(u)
-					}
-					at += stride
-				}
+				if fast_num { fill_num_col(cb, doc, nodes, src, first_cell, stride, batch_rows, .U64, true) or_return }
+				else        { fill_num_col(cb, doc, nodes, src, first_cell, stride, batch_rows, .U64, false) or_return }
 			}
 			cb.length = i64(batch_rows)
 			return nil
@@ -127,53 +103,14 @@ append_tabular_column :: proc(
 	case .Floating_Point:
 		if cb.field.precision == .Double && batch_rows <= max(int) / 8 {
 			non_zero_resize(&cb.values, batch_rows * 8) or_return
-			fill_f64 :: #force_inline proc(cb: ^Col_Builder, doc: ^tape.Document, nodes: [^]tape.Node, src: []u8, first_cell, stride: tape.Node_Index, batch_rows: int, $STRICT: bool) -> Write_Error #no_bounds_check {
-				dst := ([^]u64le)(raw_data(cb.values))
-				at := first_cell
-				for k in 0 ..< batch_rows {
-					t := nodes[at]
-					if t.kind == .Null {
-						if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
-						cb.null_count += 1
-						validity_mark_null(cb, k) or_return
-						dst[k] = 0
-					} else {
-						if intrinsics.expect(t.kind != .Number, false) { return ops_write.Refused{at, .No_Spelling} }
-						bits: u64
-						when STRICT {
-							fok: bool
-							bits, fok = parse_strict_f64_bits(src, t)
-							if intrinsics.expect(!fok, false) { return ops_write.Refused{at, .No_Spelling} }
-						} else {
-							num, nok := tape.node_number(doc, at)
-							if !nok { return ops_write.Refused{at, .No_Spelling} }
-							switch num.kind {
-							case .Int:   bits = transmute(u64)f64(i64(num.bits))
-							case .Uint:  bits = transmute(u64)f64(num.bits)
-							case .Float: bits = num.bits
-							case .Wide:  return ops_write.Refused{at, .No_Spelling}
-							}
-						}
-						if intrinsics.expect(cb.null_count > 0, false) {
-							set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-						}
-						dst[k] = u64le(bits)
-					}
-					at += stride
-				}
-				return nil
-			}
-			if strict_num {
-				fill_f64(cb, doc, nodes, src, first_cell, stride, batch_rows, true) or_return
-			} else {
-				fill_f64(cb, doc, nodes, src, first_cell, stride, batch_rows, false) or_return
-			}
+			if fast_num { fill_num_col(cb, doc, nodes, src, first_cell, stride, batch_rows, .F64, true) or_return }
+			else        { fill_num_col(cb, doc, nodes, src, first_cell, stride, batch_rows, .F64, false) or_return }
 			cb.length = i64(batch_rows)
 			return nil
 		}
 
 	case .Bool:
-		nbytes := (batch_rows + 7) >> 3
+		nbytes := (batch_rows >> 3) + int(batch_rows & 7 != 0)
 		non_zero_resize(&cb.values, nbytes) or_return
 		runtime.mem_zero(raw_data(cb.values), nbytes)
 		vals_p := raw_data(cb.values)
@@ -203,56 +140,21 @@ append_tabular_column :: proc(
 			is_utf8 := cb.field.kind == .Utf8
 			non_zero_resize(&cb.values, (batch_rows + 1) * 4) or_return
 			offs := ([^]i32le)(raw_data(cb.values))
-			offs[0] = 0
+			intrinsics.unaligned_store(&offs[0], i32le(0))
 			at := first_cell
-			src_p := raw_data(src)
 			for k in 0 ..< batch_rows {
 				t := nodes[at]
 				if t.kind == .Null {
 					if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
 					cb.null_count += 1
 					validity_mark_null(cb, k) or_return
-					offs[k + 1] = i32le(len(cb.data))
 				} else {
-					if is_utf8 {
-						if t.kind != .String && t.kind != .Plain {
-							if doc.format != nil && doc.format.options == .Dsv && (t.kind == .Number || t.kind == .True || t.kind == .False) {
-								if cb.null_count > 0 { set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return }
-								s := "true" if t.kind == .True else ("false" if t.kind == .False else (string(src[t.lo:][:t.n]) if not_held else string(tape.span_bytes(doc, t.lo, t.n))))
-								if u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
-								if len(s) > 0 { push_bytes(&cb.data, raw_data(s), len(s)) or_return }
-								offs[k + 1] = i32le(len(cb.data))
-								at += stride
-								continue
-							}
-							return ops_write.Refused{at, .No_Spelling}
-						}
-					} else {
-						if t.kind != .Bytes && t.kind != .String && t.kind != .Plain { return ops_write.Refused{at, .No_Spelling} }
-					}
 					if cb.null_count > 0 {
 						set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
 					}
-					if not_held && t.spelling & tape.SPELLING_DECODE == 0 {
-						n := int(t.n)
-						if u64(len(cb.data)) + u64(n) > u64(max(i32)) {
-							return ops_write.Refused{at, .No_Spelling}
-						}
-						if n > 0 {
-							push_bytes(&cb.data, src_p[t.lo:], n) or_return
-						}
-					} else {
-						s, st := tape.decode_text_into(doc, at, text_scratch)
-						if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
-						if st != .Ok || u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) {
-							return ops_write.Refused{at, .No_Spelling}
-						}
-						if len(s) > 0 {
-							push_bytes(&cb.data, raw_data(s), len(s)) or_return
-						}
-					}
-					offs[k + 1] = i32le(len(cb.data))
+					append_varbin_cell(cb, doc, at, t, not_held, is_utf8, text_scratch) or_return
 				}
+				intrinsics.unaligned_store(&offs[k + 1], i32le(len(cb.data)))
 				at += stride
 			}
 			cb.length = i64(batch_rows)
@@ -367,21 +269,24 @@ collect_builder_buffers :: proc(
 			return nil
 		}
 		// Arrow IPC compressed buffer: 8-byte i64le uncompressed length (or -1 if stored raw) + payload.
-		clear(c.comp_buf)
+		// LZ4 frame >= 16 B, Zstd frame >= 9 B: buffers <= 16 B cannot strictly beat raw.
 		comp_ok := false
-		#partial switch c.compression {
-		case .LZ4_Frame:
-			if lerr := lz4.compress_frame(c.comp_buf, raw, allocator = c.a); lerr == nil {
-				comp_ok = true
-			} else if _, is_oom := lerr.(runtime.Allocator_Error); is_oom {
-				return .Out_Of_Memory
-			}
-		case .Zstd:
-			zerr := zstd.compress_into(c.comp_buf, raw, {level = 1}, c.a)
-			if zerr == .None {
-				comp_ok = true
-			} else if zerr == .Out_Of_Memory {
-				return .Out_Of_Memory
+		if len(raw) > 16 {
+			clear(c.comp_buf)
+			#partial switch c.compression {
+			case .LZ4_Frame:
+				if lerr := lz4.compress_frame(c.comp_buf, raw, allocator = c.a); lerr == nil {
+					comp_ok = true
+				} else if _, is_oom := lerr.(runtime.Allocator_Error); is_oom {
+					return .Out_Of_Memory
+				}
+			case .Zstd:
+				zerr := zstd.compress_into(c.comp_buf, raw, {level = 1}, c.a)
+				if zerr == .None {
+					comp_ok = true
+				} else if zerr == .Out_Of_Memory {
+					return .Out_Of_Memory
+				}
 			}
 		}
 		hdr: [8]u8 = ---

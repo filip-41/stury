@@ -1,5 +1,6 @@
 package build
 
+import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
@@ -47,18 +48,36 @@ record_walk_concat :: #force_inline proc(
 		r.err, r.at = fault, .Done
 		return
 	} else {
-		none: hook.No_Hooks
-		none_regs: hook.Regs
-		if _, e, _ := walk_none(r, &none, &none_regs, allocator, ctx); e != nil {
-			r.err, r.at = e, .Done
-			return
-		}
-		walked.res = record_refusal(err)
+		return record_refusal_fallback(r, err, u64(len(r.src)), .After, allocator, ctx, walk_none)
 	}
 	walked.hi = u64(len(r.src))
 	walked.tolerated = tol
 	walked.ok = true
 	r.pos, r.at = walked.hi, .After
+	return
+}
+
+// Re-walks a non-fault refusal with `No_Hooks` to distinguish real syntax faults from hook refusals.
+@(require_results)
+record_refusal_fallback :: #force_inline proc(
+	r: ^tape.Records,
+	err: tape.Error,
+	hi: u64,
+	next_at: tape.Records_At,
+	allocator: runtime.Allocator,
+	ctx: ^runtime.Context,
+	$walk_none: proc "contextless" (r: ^tape.Records, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+) -> (walked: Record_Walk) {
+	none: hook.No_Hooks
+	none_regs: hook.Regs
+	if _, e, _ := walk_none(r, &none, &none_regs, allocator, ctx); e != nil {
+		r.err, r.at = e, .Done
+		return
+	}
+	walked.res = record_refusal(err)
+	walked.hi = hi
+	walked.ok = true
+	r.pos, r.at = hi, next_at
 	return
 }
 
@@ -269,6 +288,7 @@ records_scan_tree :: #force_inline proc(
 	$frame_fn: proc(r: ^R, allocator: runtime.Allocator) -> (u64, u64, bool),
 	$walk_fn: proc(r: ^R, h: ^Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk,
 	$post_doc: proc "contextless" (doc: tape.Document, err: tape.Error) -> (tape.Document, tape.Error),
+	held_bytes: proc "contextless" (r: ^tape.Records) -> u64 = nil,
 ) -> int {
 	frame :: #force_inline proc(base: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) {
 		return frame_fn(container_of(base, R, "records"), a)
@@ -280,9 +300,163 @@ records_scan_tree :: #force_inline proc(
 		}
 		return walk_fn(container_of(base, R, "records"), h, regs, a, ctx)
 	}
-	n := records_scan(r, demand, out, docs, format, rules, read, caller, nil, bound, frame, walk)
+	n := records_scan(r, demand, out, docs, format, rules, read, caller, nil, bound, frame, walk, held_bytes = held_bytes)
 	for &doc in docs[:n] {
 		doc, _ = post_doc(doc, nil)
 	}
 	return n
+}
+
+// Frees the held parser tree on a tree-backed `Records` struct.
+tree_records_close :: #force_inline proc(records: ^tape.Records, $R: typeid, $destroy_fn: proc(p: ^$P)) {
+	r := (^R)(records)
+	if r.held != nil {
+		destroy_fn(r.held)
+		free(r.held, r.tree_allocator)
+		r.held = nil
+	}
+}
+
+// Frames the next record of a tree-backed `Records` (`.Concatenated`, `.Members`, or `.Elements`).
+@(require_results)
+tree_record_frame :: #force_inline proc(
+	r: ^$R,
+	$NIL: u32,
+	$members_open_fn: proc(r: ^R) -> bool,
+	$key_token_fn: proc "contextless" (m: ^$N) -> tape.Token,
+	$scalar_lo_fn: proc "contextless" (src: []u8, v: tape.Token) -> u64,
+) -> (lo, cut: u64, ok: bool) #no_bounds_check {
+	if r.framing == .Concatenated {
+		return record_frame_concat(&r.records)
+	}
+	if r.at == .Done || (r.at == .Start && !members_open_fn(r)) {
+		return
+	}
+	if r.member == NIL {
+		r.at = .Done
+		return
+	}
+	m := &r.held.tree.nodes[r.member]
+	r.key = key_token_fn(m) if r.framing == .Members else {}
+	lo = scalar_lo_fn(r.src, m.value) if m.meta.kind == .Scalar else m.value.lo
+	return lo, u64(len(r.src)), true
+}
+
+// Allocates, initializes, parses, and selects the `.Members`/`.Elements` target container for a tree-backed `Records`.
+// Cleans up partial allocations on init/parse failure to avoid double-frees or retained trees.
+@(require_results)
+tree_members_open :: #force_inline proc(
+	r: ^$R,
+	rules: ^tape.Rules,
+	$NIL: u32,
+	$P: typeid,
+	$close_fn: proc(records: ^tape.Records),
+	$init_fn: proc(r: ^R, p: ^P, tree_allocator: runtime.Allocator) -> bool,
+	$parse_fn: proc(p: ^P) -> bool,
+	$is_object: proc "contextless" (t: ^$T, id: u32) -> bool,
+	$is_array: proc "contextless" (t: ^T, id: u32) -> bool,
+	$find_child: proc "contextless" (t: ^T, id: u32, name: string) -> u32,
+) -> bool {
+	when size_of(int) > size_of(u32) {
+		if u64(len(r.src)) > u64(max(u32)) {
+			r.err, r.at = runtime.Allocator_Error.Out_Of_Memory, .Done
+			return false
+		}
+	}
+	tree_allocator := hook.scratch(r.opts, r.allocator, &r.tree_budget)
+	r.tree_allocator = tree_allocator
+	context.allocator = tree_allocator
+	r.at = .Open
+	r.steps = tape.read_steps(r.opts)
+	p, err := new(P, tree_allocator)
+	if err != nil || p == nil {
+		r.err, r.at = hook.memory_budget_error(&r.tree_budget, err if err != nil else .Out_Of_Memory), .Done
+		return false
+	}
+	r.held = p
+	if !init_fn(r, p, tree_allocator) {
+		free(p, tree_allocator)
+		r.held = nil
+		r.err, r.at = hook.memory_budget_error(&r.tree_budget, runtime.Allocator_Error.Out_Of_Memory), .Done
+		return false
+	}
+	if !parse_fn(p) {
+		_, walk_err, _ := hook.walk_error(p.fail, rules)
+		r.err, r.at = hook.memory_budget_error(&r.tree_budget, walk_err), .Done
+		close_fn(&r.records)
+		return false
+	}
+	return tree_members_select(&r.records, &p.tree, &r.steps, &r.member, NIL, is_object, is_array, find_child)
+}
+
+// Walks one `.Members`/`.Elements` node from a tree-backed `Records` with a peered `local` frame-stack budget.
+@(require_results)
+tree_member_walk :: #force_inline proc(
+	r: ^$R,
+	$LAX: bool,
+	$INLINE_FRAMES: int,
+	$F: typeid,
+	$W: typeid,
+	h: ^$H,
+	regs: ^hook.Regs,
+	allocator: runtime.Allocator,
+	$stack_init: proc "contextless" (buf: []F, a: runtime.Allocator) -> $FS,
+	$stack_destroy: proc(fs: ^FS),
+	$scalar_end: proc "contextless" (src: []u8, v: tape.Token) -> u64,
+	$frame_root: proc "contextless" (t: ^$T, id: u32, lo: u64) -> F,
+	$give_fn: proc(w: ^W, hs: ^hook.Regs, tok: tape.Token) -> hook.Action,
+	$enter_fn: proc(w: ^W, hs: ^hook.Regs, a: hook.Action, tok: tape.Token) -> (hook.Walk_Result, bool),
+	$run_fn: proc(w: ^W, floor: int, hs: ^hook.Regs) -> (hook.Walk_Result, tape.Token),
+) -> Record_Walk #no_bounds_check {
+	context.allocator = allocator
+	p := r.held
+	id := r.member
+	m := &p.tree.nodes[id]
+	local: hook.Memory_Budget
+	frames_alloc: runtime.Allocator
+	if r.opts.budget.memory != 0 && r.tree_budget.limit != 0 {
+		backing := r.opts.scratch if r.opts.scratch.procedure != nil else allocator
+		local = {backing = backing, limit = r.opts.budget.memory, peer = &r.tree_budget}
+		frames_alloc = hook.memory_budget(&local)
+	} else {
+		frames_alloc = hook.scratch(r.opts, allocator, &local)
+	}
+	frames_buf: [INLINE_FRAMES]F = ---
+	frames := stack_init(frames_buf[:], frames_alloc)
+	defer stack_destroy(&frames)
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	w := W{
+		p      = p,
+		hooks  = h,
+		frames = &frames,
+		levels = int(regs.c) + int(p.tree.deepest) + 1,
+	}
+	when .Rooms in C {
+		w.rooms = hook.rooms_end(h)
+	}
+	when LAX {
+		w.steps[0] = r.steps
+	}
+	hs := regs^
+	res: hook.Walk_Result
+	if m.meta.kind == .Scalar {
+		end := scalar_end(p.src, m.value)
+		res = hook.walk_result(end, 0)
+		if give_fn(&w, &hs, m.value) == .Stop {
+			res = hook.walk_result(end, hook.WALK_STOPPED)
+		}
+	} else {
+		t := tape.Token{lo = m.value.lo, kind = m.value.kind, spelling = m.value.spelling}
+		a := give_fn(&w, &hs, t)
+		frames.data[0] = frame_root(&p.tree, id, t.lo)
+		frames.len = 1
+		if a != .Next {
+			res, _ = enter_fn(&w, &hs, a, t)
+		} else {
+			res, _ = run_fn(&w, 0, &hs)
+		}
+	}
+	regs^ = hs
+	walk_steps := w.steps[0] when LAX else u64(0)
+	return member_walk_finish(&r.records, res, LAX, walk_steps, &r.steps, &local, &r.member, p.tree.nodes[id].next)
 }

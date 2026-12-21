@@ -60,17 +60,13 @@ draw_number :: proc(g: ^Gen, list: []^rules.Rules, whole: bool) -> (v: rules.Val
 	for r in list {
 		if r.minimum != "" {
 			if !spell.valid_decimal_text(r.minimum) { return }
-			if lo_txt == "" {
-				lo_txt, low_open = r.minimum, r.exclusive_minimum
-			} else if cmp := spell.decimal_compare(spell.decimal_parse(r.minimum), spell.decimal_parse(lo_txt)); cmp > 0 || (cmp == 0 && r.exclusive_minimum) {
+			if lo_txt == "" || rules.tighter(r.minimum, lo_txt, r.exclusive_minimum, low_open, true) > 0 {
 				lo_txt, low_open = r.minimum, r.exclusive_minimum
 			}
 		}
 		if r.maximum != "" {
 			if !spell.valid_decimal_text(r.maximum) { return }
-			if hi_txt == "" {
-				hi_txt, high_open = r.maximum, r.exclusive_maximum
-			} else if cmp := spell.decimal_compare(spell.decimal_parse(r.maximum), spell.decimal_parse(hi_txt)); cmp < 0 || (cmp == 0 && r.exclusive_maximum) {
+			if hi_txt == "" || rules.tighter(r.maximum, hi_txt, r.exclusive_maximum, high_open, false) > 0 {
 				hi_txt, high_open = r.maximum, r.exclusive_maximum
 			}
 		}
@@ -452,20 +448,39 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 		return false
 	}
 
-	// First try mutating a descendant leaf/child when the root is a non-empty container, so `--invalid`
-	// preserves the outer shape and breaks a concrete field or element instead of replacing the whole doc.
+	// On an empty root array with an `items` subschema (e.g. a rows schema), synthesize one element
+	// so `--invalid` mutates a realistic row instead of appending `null` to `[]` to yield `[null]`.
+	if arr, is_arr := v.([]rules.Value); is_arr && len(arr) == 0 && !g.is_xml {
+		rn := &g.d.nodes[g.d.root]
+		if rn.array >= 0 {
+			if item_node := g.d.arrays[rn.array].items; item_node != rules.NONE {
+				if item, drawn := draw_value(g, {item_node}, 3); drawn {
+					if one, oerr := make([]rules.Value, 1, g.scratch); oerr == nil {
+						one[0] = item
+						v = one
+					}
+				}
+			}
+		}
+	}
+
+	// First try mutating a descendant leaf/child (then its enclosing parent) when the root is a non-empty container,
+	// so `--invalid` preserves the outer shape and breaks a concrete field or element instead of replacing the whole doc.
 	at := &v
+	parent: ^rules.Value = nil
 	descended := false
 	for {
 		#partial switch &x in at^ {
 		case []rules.Value:
 			if len(x) > 0 && (!descended || below(g, 3) != 0) {
+				parent = at
 				at = &x[below(g, len(x))]
 				descended = true
 				continue
 			}
 		case []rules.Member_Value:
 			if len(x) > 0 && (!descended || below(g, 3) != 0) {
+				parent = at
 				at = &x[below(g, len(x))].value
 				descended = true
 				continue
@@ -474,6 +489,9 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 		break
 	}
 	if descended && try_mutate_target(g, plan, &v, at, defer_null = false) {
+		return true
+	}
+	if parent != nil && parent != &v && try_mutate_target(g, plan, &v, parent, defer_null = false) {
 		return true
 	}
 	return try_mutate_target(g, plan, &v, &v, defer_null = true)

@@ -51,4 +51,13 @@ yaml_alone_serves_a_program :: proc(t: ^testing.T) {
 	testing.expect(t, bad_fmt)
 	testing.expect(t, yaml.as(.Yaml_1_2) != nil && yaml.as(.Yaml_Merge) != nil && yaml.as(yaml.Spec(99)) == nil)
 	testing.expect(t, yaml.reads(.Yaml_1_2) != nil && yaml.reads(.Yaml_Merge) != nil && yaml.reads(yaml.Spec(99)) == nil)
+	bad_spec := yaml.Spec(99)
+	testing.expect_value(t, yaml.validate(src, bad_spec), tape.Error(tape.Bad_Option{"spec"}))
+	_, s_berr := yaml.build(src, bad_spec)
+	testing.expect_value(t, s_berr, tape.Error(tape.Bad_Option{"spec"}))
+	_, s_serr := yaml.scan(src, &d, bad_spec)
+	testing.expect_value(t, s_serr, tape.Error(tape.Bad_Option{"spec"}))
+	rec := yaml.records_open(src, .Concatenated, bad_spec)
+	defer tape.destroy(&rec)
+	testing.expect_value(t, rec.err, tape.Error(tape.Bad_Option{"spec"}))
 }

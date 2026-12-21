@@ -13,8 +13,8 @@
 package ddl
 
 import "base:runtime"
-import "core:slice"
 import "core:strings"
+import "stury:lib/schema/rules"
 
 Fk_Violation :: struct {
 	ref_table:   string, // borrowed from the foreign key
@@ -138,17 +138,11 @@ fk_check_one :: proc(
 	allocator: runtime.Allocator,
 ) -> runtime.Allocator_Error {
 	n_cols := len(fk.columns)
-	vals, verr := make([]string, n_cols, allocator)
-	if verr != nil || len(vals) < n_cols {
-		delete(vals, allocator)
-		return .Out_Of_Memory
-	}
+	vals, verr := rules.make_slice_checked(string, n_cols, allocator)
+	if verr != nil { return verr }
 	defer delete(vals, allocator)
-	raw_vals, rverr := make([]Maybe(string), n_cols, allocator)
-	if rverr != nil || len(raw_vals) < n_cols {
-		delete(raw_vals, allocator)
-		return .Out_Of_Memory
-	}
+	raw_vals, rverr := rules.make_slice_checked(Maybe(string), n_cols, allocator)
+	if rverr != nil { return rverr }
 	defer delete(raw_vals, allocator)
 
 	ref_set, rerr := make(map[string]struct{}, ref_src.nrows, allocator)
@@ -173,12 +167,10 @@ fk_check_one :: proc(
 		if _, present := ref_set[key]; present { continue }
 		stored := key
 		if n_cols > 1 {
-			cl, cerr := strings.clone(key, allocator)
-			if cerr != nil || len(cl) < len(key) {
-				delete(cl, allocator)
-				return .Out_Of_Memory
-			}
-			stored = cl
+			cl, cerr := rules.make_slice_checked(u8, len(key), allocator)
+			if cerr != nil { return cerr }
+			copy(cl, key)
+			stored = string(cl)
 		}
 		if _, ierr := map_insert(&ref_set, stored, {}); ierr != nil {
 			if n_cols > 1 { delete(stored, allocator) }
@@ -199,11 +191,9 @@ fk_check_one :: proc(
 			if kerr != nil { return kerr }
 			if _, present := ref_set[key]; present { continue }
 		}
-		v_copy, cerr := slice.clone(raw_vals, allocator)
-		if cerr != nil || len(v_copy) < len(raw_vals) {
-			delete(v_copy, allocator)
-			return .Out_Of_Memory
-		}
+		v_copy, cerr := rules.make_slice_checked(Maybe(string), len(raw_vals), allocator)
+		if cerr != nil { return cerr }
+		copy(v_copy, raw_vals)
 		if _, aerr := append(out, Fk_Violation{
 			ref_table   = fk.ref_table,
 			row         = row_idx,

@@ -18,7 +18,7 @@ prolog :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, lo: u64, s0, s1, s2
 	hs := hook.Regs{s0, s1, s2}
 	p := raw_data(src)
 	end := p[len(src):]
-	q := p[text_start(src, lo):]
+	q := p[spell.text_start(src, lo):]
 	if q < end && (q[0] == 0xfe || q[0] == 0xff || q[0] == 0 || q[0] == '<' && intrinsics.ptr_sub(end, q) >= 2 && q[1] == 0) {
 		return fault(w, hs, q, .Bad_Char, .Encoding)
 	}
@@ -376,10 +376,8 @@ transcoded_label :: proc "contextless" (label: string) -> bool {
 
 @(private = "file")
 single_byte_encoding :: proc "contextless" (label: string) -> (enc: encoding.Encoding, ok: bool) {
-	if parsed, pok := encoding.parse_encoding(label); pok && (parsed == .Latin1 || parsed == .Windows_1252) {
-		return parsed, true
-	}
-	return .Auto, false
+	parsed, pok := encoding.parse_encoding(label)
+	return parsed, pok && (parsed == .Latin1 || parsed == .Windows_1252)
 }
 
 @(private = "file")
@@ -411,21 +409,9 @@ utf8_valid_maybe_truncated :: proc "contextless" (p, end: [^]u8, allow_truncated
 }
 
 @(private)
-bytes_all_ascii :: proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
-	q := p
-	for intrinsics.ptr_sub(end, q) >= 8 {
-		if kernel.load8(q) & 0x8080_8080_8080_8080 != 0 {
-			return false
-		}
-		q = q[8:]
-	}
-	for q < end {
-		if q[0] >= 0x80 {
-			return false
-		}
-		q = q[1:]
-	}
-	return true
+bytes_all_ascii :: #force_inline proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
+	n := intrinsics.ptr_sub(end, p)
+	return kernel.ascii_prefix(p[:n]) == n
 }
 
 // Reads whitespace, the name `name`, `=` and a quoted value at `p`, for the XML declaration. Returns the value and one
@@ -458,12 +444,6 @@ pseudo_attribute :: proc "contextless" (p, end: [^]u8, name: string) -> (value: 
 @(private)
 prefix_of :: #force_inline proc "contextless" (p: [^]u8, n: int, word: string) -> bool #no_bounds_check {
 	return string(p[:n]) == word[:n]
-}
-
-// Where the document of `src` read from `lo` starts: past a BOM at the text's first byte.
-@(private)
-text_start :: #force_inline proc "contextless" (src: []u8, lo: u64) -> u64 {
-	return u64(spell.bom_length(src)) if lo == 0 else min(lo, u64(len(src)))
 }
 
 // Returns the single-byte ASCII-superset encoding (`.Latin1` or `.Windows_1252`) declared in an XML declaration

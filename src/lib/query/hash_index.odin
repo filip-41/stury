@@ -2,12 +2,12 @@ package query
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/stack"
 
 // O(1) amortized multi-map hash index (`Hash_Index`) over normalized `query.Value` keys, with optional
 // row ordinals and lock-free frozen concurrent probing (`hash_index_freeze` + `hash_index_lookup_indices`).
 
 // Extracts the join key from `row`. Returning `ok = false` or `.Absent` skips indexing/matching that row.
-@(private)
 Key_Extractor :: #type proc(ctx: rawptr, h: ^Heap, row: Value) -> (key: Value, ok: bool, status: Status)
 
 @(private = "file")
@@ -28,7 +28,7 @@ Hash_Index_Extra :: struct {
 }
 
 // O(1) amortized multi-map hash index from normalized `query.Value` keys to retained right-side rows
-// in insertion order. Build via `hash_index_build` / `hash_index_build_field` (or `hash_index_init` +
+// in insertion order. Build via `hash_index_build` (or `hash_index_init` +
 // `hash_index_add` + `hash_index_seal`) and always release via `hash_index_destroy`.
 Hash_Index :: struct {
 	h:       ^Heap,
@@ -94,71 +94,86 @@ hash_index_destroy :: proc(idx: ^Hash_Index) {
 
 // Inserts `(key, row)` into `idx`, preserving insertion order for duplicate keys. Both values are retained
 // on success. Rows with `.Absent` or `NaN` keys are skipped (returning `.Ok`) because they can never match.
+// Cannot be mixed with `hash_index_add_ordinal` on the same index.
 hash_index_add :: proc(idx: ^Hash_Index, key, row: Value) -> Status {
 	if idx == nil || idx.h == nil || idx.frozen {
 		return .Error
 	}
-	if intrinsics.expect(idx.extra != nil, false) {
-		ex := idx.extra
-		if len(ex.ordinals) > 0 || len(ex.packed_indices) > 0 {
-			return hash_index_insert(idx, key, row, true, u32(len(idx.rows) + len(ex.packed_indices)))
-		}
+	if idx.extra != nil && (len(idx.extra.ordinals) > 0 || len(idx.extra.packed_indices) > 0) {
+		return .Error
 	}
 	return hash_index_insert(idx, key, row, false, 0)
 }
 
 // Inserts `(key, row)` tagged with caller-supplied 0-based `ordinal` (returned by `hash_index_lookup_indices`).
-// Fails if `idx` has been frozen via `hash_index_freeze`.
+// Fails if `idx` has been frozen via `hash_index_freeze` or already holds non-ordinal rows.
 hash_index_add_ordinal :: proc(idx: ^Hash_Index, key, row: Value, ordinal: u32) -> Status {
 	if idx == nil || idx.h == nil || idx.frozen {
+		return .Error
+	}
+	if (len(idx.rows) > 0 || len(idx.packed) > 0) && (idx.extra == nil || (len(idx.extra.ordinals) == 0 && len(idx.extra.packed_indices) == 0)) {
 		return .Error
 	}
 	return hash_index_insert(idx, key, row, true, ordinal)
 }
 
 @(private = "file")
+hash_index_hash :: #force_inline proc(idx: ^Hash_Index, h: ^Heap, key: Value) -> (u64, Status) {
+	if idx.mode == {} {
+		return hash_seeded_with(h, key, idx.seed, Key_Mode{})
+	}
+	return hash_seeded_mode(h, key, idx.seed, idx.mode)
+}
+
+@(private = "file")
+hash_index_equal :: #force_inline proc(idx: ^Hash_Index, h: ^Heap, a, b: Value) -> (bool, Status) {
+	if idx.mode == {} {
+		return equal(h, a, b)
+	}
+	return equal_mode(h, a, b, idx.mode)
+}
+
+@(private = "file")
+join_key_matchable :: #force_inline proc(v: Value, mode: Key_Mode = {}) -> bool {
+	if v.kind == .Absent {
+		return .Distinct_Absent in mode
+	}
+	if .Nan_Equal in mode || type_of(v) != .Number || v.kind == .Int || v.kind == .Big {
+		return true
+	}
+	return !is_nan_value(v)
+}
+
+@(private = "file")
 hash_index_insert :: proc(idx: ^Hash_Index, key, row: Value, has_ordinal: bool, ordinal: u32) -> Status {
 	h := idx.h
+	if !join_key_matchable(key, idx.mode) {
+		return .Ok
+	}
 	if idx.sealed {
 		hash_index_unseal(idx) or_return
-	}
-	if !(join_key_matchable(h, key, idx.mode) or_return) {
-		return .Ok
 	}
 	ex: ^Hash_Index_Extra
 	if has_ordinal {
 		ex = hash_index_ensure_extra(idx) or_return
-		// If earlier rows were inserted via `hash_index_add` without ordinals, backfill sequential ordinals.
-		for len(ex.ordinals) < len(idx.rows) {
-			if _, err := append(&ex.ordinals, u32(len(ex.ordinals))); err != nil {
-				return fail_memory(h)
-			}
-		}
 	}
-	kh := (hash_seeded(h, key, idx.seed) or_return) if idx.mode == {} else (hash_seeded_mode(h, key, idx.seed, idx.mode) or_return)
-	if (len(idx.groups) + 1) * 2 > len(idx.buckets) {
+	if len(idx.groups) >= len(idx.buckets) / 2 {
+		if len(idx.buckets) > max(int) / 2 {
+			return fail_memory(h)
+		}
 		rehash_groups(idx, max(16, len(idx.buckets) * 2)) or_return
 	}
-	mask := len(idx.buckets) - 1
-	at := int(kh) & mask
-	for {
-		slot := idx.buckets[at]
-		if slot == 0 {
-			break
-		}
-		gi := int(slot - 1)
-		if idx.groups[gi].hash == kh {
-			eq := (equal(h, idx.groups[gi].key, key) or_return) if idx.mode == {} else (equal_mode(h, idx.groups[gi].key, key, idx.mode) or_return)
-			if eq {
-				row_idx := stage_row(idx, ex, row, has_ordinal, ordinal) or_return
-				g := &idx.groups[gi]
-				idx.next[g.tail] = row_idx
-				g.tail = row_idx
-				g.count += 1
-				return .Ok
-			}
-		}
-		at = (at + 1) & mask
+	gi, at, kh, found := find_group_on(idx, h, key) or_return
+	if found {
+		row_idx := stage_row(idx, ex, row, has_ordinal, ordinal) or_return
+		g := &idx.groups[gi]
+		idx.next[g.tail] = row_idx
+		g.tail = row_idx
+		g.count += 1
+		return .Ok
+	}
+	if len(idx.groups) >= int(max(i32)) {
+		return fail_memory(h)
 	}
 	row_idx := stage_row(idx, ex, row, has_ordinal, ordinal) or_return
 	if _, err := append(&idx.groups, Index_Group{hash = kh, head = row_idx, tail = row_idx, count = 1}); err != nil {
@@ -199,26 +214,15 @@ hash_index_seal :: #force_no_inline proc(idx: ^Hash_Index) -> Status {
 			}
 		}
 		cursor := u32(0)
-		if has_ord {
-			for &g in idx.groups {
-				g.lo = cursor
-				for cur := g.head; cur >= 0; cur = idx.next[cur] {
-					packed[cursor] = retain(idx.rows[cur])
+		for &g in idx.groups {
+			g.lo = cursor
+			for cur := g.head; cur >= 0; cur = idx.next[cur] {
+				packed[cursor] = idx.rows[cur]
+				if has_ord {
 					indices[cursor] = ex.ordinals[cur]
-					cursor += 1
 				}
+				cursor += 1
 			}
-		} else {
-			for &g in idx.groups {
-				g.lo = cursor
-				for cur := g.head; cur >= 0; cur = idx.next[cur] {
-					packed[cursor] = retain(idx.rows[cur])
-					cursor += 1
-				}
-			}
-		}
-		for r in idx.rows {
-			release(h, r)
 		}
 		idx.packed = packed
 		if has_ord {
@@ -242,11 +246,9 @@ hash_index_seal :: #force_no_inline proc(idx: ^Hash_Index) -> Status {
 
 // Seals and freezes `idx` into an immutable, read-only index safe for lock-free concurrent probing via
 // `hash_index_lookup_indices` from multiple threads (each passing its own worker `probe_h`).
-// All group keys are detached from any `tape.Document` and unheld (`held = false`) so concurrent `equal`
-// calls never touch any block reference count on `idx.h`. When `drop_packed_rows` is true, `idx.packed`
-// is released immediately to halve memory usage when callers index rows by `packed_indices`.
-hash_index_freeze :: proc(idx: ^Hash_Index, drop_packed_rows := false) -> Status {
-	if idx == nil || idx.h == nil {
+// Always drops `idx.packed` when non-empty; requires real ordinals on non-empty indexes and refuses `.Temporal`.
+hash_index_freeze :: proc(idx: ^Hash_Index) -> Status {
+	if idx == nil || idx.h == nil || .Temporal in idx.mode {
 		return .Error
 	}
 	if !idx.sealed {
@@ -255,6 +257,9 @@ hash_index_freeze :: proc(idx: ^Hash_Index, drop_packed_rows := false) -> Status
 	if idx.frozen {
 		return .Ok
 	}
+	if len(idx.packed) > 0 && (idx.extra == nil || len(idx.extra.packed_indices) == 0) {
+		return .Error
+	}
 	h := idx.h
 	ex := hash_index_ensure_extra(idx) or_return
 	for &g in idx.groups {
@@ -262,17 +267,7 @@ hash_index_freeze :: proc(idx: ^Hash_Index, drop_packed_rows := false) -> Status
 		release(h, g.key)
 		g.key = fk
 	}
-	if len(ex.packed_indices) == 0 && len(idx.packed) > 0 {
-		indices, ierr := make([]u32, len(idx.packed), heap_allocator(h))
-		if ierr != nil {
-			return fail_memory(h)
-		}
-		for i in 0 ..< len(idx.packed) {
-			indices[i] = u32(i)
-		}
-		ex.packed_indices = indices
-	}
-	if drop_packed_rows && len(idx.packed) > 0 {
+	if len(idx.packed) > 0 {
 		for r in idx.packed {
 			release(h, r)
 		}
@@ -299,11 +294,17 @@ hash_index_build :: proc(h: ^Heap, collection: Value, extractor: Key_Extractor, 
 		hash_index_destroy(&idx)
 	}
 	if n := length_of(h, collection); n > 0 {
+		if n > max(int) / 2 {
+			return {}, fail_memory(h)
+		}
 		if reserve(&idx.rows, n) != nil || reserve(&idx.next, n) != nil || reserve(&idx.groups, min(n, 64)) != nil {
 			return {}, fail_memory(h)
 		}
 		cap_b := 16
 		for cap_b < 2 * n {
+			if cap_b > max(int) / 2 {
+				return {}, fail_memory(h)
+			}
 			cap_b <<= 1
 		}
 		rehash_groups(&idx, cap_b) or_return
@@ -317,9 +318,15 @@ hash_index_build :: proc(h: ^Heap, collection: Value, extractor: Key_Extractor, 
 			break
 		}
 		defer release(h, row)
-		key, has_key := extract_join_key(h, extractor, ctx, row) or_return
+		key: Value
+		has_key: bool
+		if extractor != nil {
+			key, has_key = extractor(ctx, h, row) or_return
+		} else {
+			key, has_key = retain(row), true
+		}
 		defer release(h, key)
-		if has_key && key.kind != .Absent {
+		if has_key {
 			hash_index_add(&idx, key, row) or_return
 		}
 	}
@@ -327,15 +334,8 @@ hash_index_build :: proc(h: ^Heap, collection: Value, extractor: Key_Extractor, 
 	return idx, .Ok
 }
 
-// Convenience wrapper building a `Hash_Index` keyed by object member `key_field` on each row.
-@(require_results)
-hash_index_build_field :: proc(h: ^Heap, collection: Value, key_field: string) -> (Hash_Index, Status) {
-	ctx := Field_Key_Ctx{field = key_field}
-	return hash_index_build(h, collection, field_key_extractor, &ctx)
-}
-
 @(private = "file")
-lookup_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value, need_seal: bool) -> (gi: int, found: bool, status: Status) {
+lookup_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (gi: int, found: bool, status: Status) {
 	if idx == nil || len(idx.groups) == 0 {
 		return 0, false, .Ok
 	}
@@ -343,19 +343,24 @@ lookup_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Val
 	if h == nil {
 		return 0, false, .Error
 	}
-	if !(join_key_matchable(h, key, idx.mode) or_return) {
+	if !join_key_matchable(key, idx.mode) {
 		return 0, false, .Ok
 	}
-	if need_seal && !idx.sealed {
+	if !idx.sealed {
 		hash_index_seal(idx) or_return
 	}
-	return find_group_on(idx, h, key)
+	gi, _, _, found, status = find_group_on(idx, h, key)
+	return
 }
 
 // Looks up all right rows matching `key` in O(1) amortized time without allocating.
+// Returns `.Error` if `idx` has been frozen (use `hash_index_lookup_indices`).
 @(require_results)
 hash_index_lookup :: #force_inline proc(idx: ^Hash_Index, key: Value) -> (matches: []Value, status: Status) {
-	gi, found := lookup_group_on(idx, nil, key, true) or_return
+	if idx != nil && idx.frozen {
+		return nil, .Error
+	}
+	gi, found := lookup_group_on(idx, nil, key) or_return
 	if !found || intrinsics.expect(len(idx.packed) == 0, false) {
 		return nil, .Ok
 	}
@@ -368,15 +373,12 @@ hash_index_lookup :: #force_inline proc(idx: ^Hash_Index, key: Value) -> (matche
 // lock-free concurrent probing from any number of worker threads.
 @(require_results)
 hash_index_lookup_indices :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (indices: []u32, status: Status) {
-	if idx == nil || len(idx.groups) == 0 {
+	if idx == nil || idx.extra == nil || len(idx.extra.packed_indices) == 0 {
 		return nil, .Ok
 	}
 	ex := idx.extra
-	if ex == nil {
-		return nil, .Ok
-	}
-	gi, found := lookup_group_on(idx, probe_h, key, !idx.frozen) or_return
-	if !found || len(ex.packed_indices) == 0 {
+	gi, found := lookup_group_on(idx, probe_h, key) or_return
+	if !found {
 		return nil, .Ok
 	}
 	g := idx.groups[gi]
@@ -384,11 +386,6 @@ hash_index_lookup_indices :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap
 }
 
 // Shared and internal index helpers.
-
-@(private = "file")
-field_key_extractor :: proc(ctx: rawptr, h: ^Heap, row: Value) -> (Value, bool, Status) {
-	return extract_object_field(h, row, (^Field_Key_Ctx)(ctx).field)
-}
 
 @(private = "file")
 rehash_groups :: proc(idx: ^Hash_Index, new_cap: int) -> Status {
@@ -411,22 +408,22 @@ rehash_groups :: proc(idx: ^Hash_Index, new_cap: int) -> Status {
 }
 
 @(private = "file")
-find_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (gi: int, found: bool, status: Status) {
-	kh := (hash_seeded(probe_h, key, idx.seed) or_return) if idx.mode == {} else (hash_seeded_mode(probe_h, key, idx.seed, idx.mode) or_return)
+find_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (gi: int, slot_at: int, kh: u64, found: bool, status: Status) {
+	kh = hash_index_hash(idx, probe_h, key) or_return
 	if len(idx.buckets) == 0 {
-		return 0, false, .Ok
+		return 0, 0, kh, false, .Ok
 	}
 	mask := len(idx.buckets) - 1
 	for at := int(kh) & mask; ; at = (at + 1) & mask {
 		slot := idx.buckets[at]
 		if slot == 0 {
-			return 0, false, .Ok
+			return 0, at, kh, false, .Ok
 		}
 		cand := int(slot - 1)
 		if idx.groups[cand].hash == kh {
-			eq := (equal(probe_h, idx.groups[cand].key, key) or_return) if idx.mode == {} else (equal_mode(probe_h, idx.groups[cand].key, key, idx.mode) or_return)
+			eq := hash_index_equal(idx, probe_h, idx.groups[cand].key, key) or_return
 			if eq {
-				return cand, true, .Ok
+				return cand, at, kh, true, .Ok
 			}
 		}
 	}
@@ -450,6 +447,9 @@ hash_index_ensure_extra :: proc(idx: ^Hash_Index) -> (ex: ^Hash_Index_Extra, sta
 
 @(private = "file")
 stage_row :: proc(idx: ^Hash_Index, ex: ^Hash_Index_Extra, row: Value, has_ordinal: bool, ordinal: u32) -> (row_idx: i32, status: Status) {
+	if len(idx.rows) >= int(max(i32)) {
+		return 0, fail_memory(idx.h)
+	}
 	row_idx = i32(len(idx.rows))
 	if _, err := append(&idx.rows, ABSENT); err != nil {
 		return 0, fail_memory(idx.h)
@@ -532,12 +532,12 @@ freeze_key_value :: proc(h: ^Heap, v: Value, owned: ^[dynamic]Value) -> (out: Va
 		return ABSENT, fail_memory(h)
 	}
 	if root.kind == .Array || root.kind == .Object {
-		st: Small_Stack(Value, 16)
+		st: stack.Small_Stack(Value, 16)
 		defer delete(st.dyn)
 		small_stack_push(h, &st, root) or_return
-		for small_stack_len(&st) > 0 {
-			cur := small_stack_top(&st)^
-			small_stack_pop(&st)
+		for stack.len(&st) > 0 {
+			cur := stack.top(&st)^
+			stack.pop(&st)
 			if cur.kind == .Array {
 				for x in array_items((^Array_Block)(cur.p)) {
 					if !x.held {

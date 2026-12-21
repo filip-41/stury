@@ -69,6 +69,14 @@ json_and_foreign_tagged_documents_write_as_msgpack :: proc(t: ^testing.T) {
 	ts1, _ := text_of(&mdoc, 3)
 	ts2, _ := text_of(&mdoc, 4)
 	testing.expect(t, ts0 == "2013-03-21T20:04:00Z" && ts1 == "2013-03-21T20:04:00Z" && ts2 == "2013-03-21T20:04:00Z")
+
+	// B189 C4: synthetic `.Ext_Tags` `.Bytes` with `.Uint` ext type 5 writes cleanly.
+	efmt := tape.Format{name = "esynth", id = 250, caps = {.Ext_Tags}, decode = SYNTH_FORMAT.decode, room = SYNTH_FORMAT.room}
+	enodes := [1]tape.Node{{lo = 0, n = 1, kind = .Bytes, role = .Value}}
+	efacts := [1]tape.Fact{{node = 0, value_at = 5, kind = .Tag_Number}}
+	edoc := tape.Document{src = []u8{0xaa}, nodes = enodes[:], facts = efacts[:], present = {.Tag_Number}, format = &efmt, root_close = 1}
+	ebytes, _, eerr := msgpack.write(&edoc, .Compact, allocator = context.temp_allocator)
+	testing.expectf(t, eerr == nil && bytes.equal(ebytes, []u8{0xd4, 0x05, 0xaa}), "uint ext: %x %v", ebytes, eerr)
 }
 
 @(test)
@@ -146,6 +154,16 @@ write_oom_sweep :: proc(t: ^testing.T) {
 	c := Ctx{&doc}
 	sw := testkit.sweep_failures(run_write, &c)
 	testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "write OOM sweep: %v", sw)
+
+	// B189 C1: failing sink during unsorted `write_preorder_plain` stops with the original `io.Error`.
+	big_nc := make([dynamic]u8, context.temp_allocator)
+	append(&big_nc, 0xdf, 0, 0, 0x05, 0x00)
+	for i in 0 ..< 1280 { append(&big_nc, 0xcc, u8(i & 0xff), 0xa4, 'a', 'b', 'c', 'd') }
+	nc_doc, nc_err := msgpack.build(big_nc[:], .Msgpack)
+	testing.expect_value(t, nc_err, nil)
+	defer tape.destroy(&nc_doc)
+	_, serr := msgpack.write_to(testkit.eof_sink(), &nc_doc, .Compact, {sort_keys = false})
+	testing.expectf(t, serr == .EOF, "preorder failing sink: got %v want .EOF", serr)
 }
 
 @(test)
@@ -229,7 +247,14 @@ write_refuses_foreign_bad_keys_and_reports_exact_tag_drop :: proc(t: ^testing.T)
 		{"false1", .False},
 		{"null1", .Null},
 	}
-	for bk, k in bad_keys {
+	expect_key_refused :: proc(t: ^testing.T, doc: ^tape.Document, label: string) {
+		for sort_keys in ([?]bool{false, true}) {
+			_, _, werr := msgpack.write(doc, .Compact, {sort_keys = sort_keys}, context.temp_allocator)
+			ref, is_ref := werr.(msgpack.Refused)
+			testing.expectf(t, is_ref && ref.why == .No_Spelling, "%s sort=%v: got %v", label, sort_keys, werr)
+		}
+	}
+	for bk in bad_keys {
 		bsrc := transmute([]u8)bk.src
 		klen := u32(len(bsrc) - 1)
 		bnodes := [3]tape.Node {
@@ -238,14 +263,8 @@ write_refuses_foreign_bad_keys_and_reports_exact_tag_drop :: proc(t: ^testing.T)
 			{lo = u64(klen), n = 1, kind = .Number, role = .Value},
 		}
 		bdoc := tape.Document{src = bsrc, nodes = bnodes[:], format = &SYNTH_FORMAT, root_close = u64(len(bsrc))}
-		for sort_keys in ([?]bool{false, true}) {
-			_, _, werr := msgpack.write(&bdoc, .Compact, {sort_keys = sort_keys}, context.temp_allocator)
-			ref, is_ref := werr.(msgpack.Refused)
-			testing.expectf(t, is_ref && ref.why == .No_Spelling, "bad key %d sort=%v: got %v", k, sort_keys, werr)
-		}
+		expect_key_refused(t, &bdoc, bk.src)
 	}
-
-	// Container keys (`.Array` and `.Object`) on a synthetic `tape.Document` must also refuse `.No_Spelling`.
 	for kkind in ([?]tape.Kind{.Array, .Object}) {
 		nodes := [4]tape.Node{
 			{kind = .Object, role = .Value, n = 4, spelling = 1},
@@ -254,12 +273,29 @@ write_refuses_foreign_bad_keys_and_reports_exact_tag_drop :: proc(t: ^testing.T)
 			{kind = .Null, role = .Value},
 		}
 		fdoc := tape.Document{nodes = nodes[:], format = json.as(.Json)}
-		for sort_keys in ([?]bool{false, true}) {
-			_, _, werr := msgpack.write(&fdoc, .Compact, {sort_keys = sort_keys}, context.temp_allocator)
-			ref, is_ref := werr.(msgpack.Refused)
-			testing.expectf(t, is_ref && ref.why == .No_Spelling, "container key %v sort=%v: got %v", kkind, sort_keys, werr)
-		}
+		expect_key_refused(t, &fdoc, "container key")
 	}
+
+	// B189 C3: foreign `.Bytes` `.Key` with `SPELLING_DECODE` decodes raw bytes without base64.
+	c3_fmt := tape.Format{name = "c3", id = 251, room = proc "contextless" (_: []u8, n: tape.Node, _: ^tape.Format_Ext) -> int { return int(n.n) }, decode = proc "contextless" (src: []u8, n: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+		if n.kind == .Bytes && n.role == .Key { return "BASE64", true }
+		k := 0
+		for b in src[n.lo:][:n.n] { if b != '|' { buf[k] = b; k += 1 } }
+		return string(buf[:k]), true
+	}}
+	c3_nodes := [3]tape.Node{{n = 3, kind = .Object, spelling = 1}, {lo = 0, n = 5, kind = .Bytes, role = .Key, spelling = tape.SPELLING_DECODE}, {lo = 5, n = 1, kind = .Null, role = .Value}}
+	c3_doc := tape.Document{src = transmute([]u8)string("a|b|c "), nodes = c3_nodes[:], format = &c3_fmt, root_close = 6}
+	for sk in ([?]bool{false, true}) {
+		out, _, err := msgpack.write(&c3_doc, .Compact, {sort_keys = sk}, context.temp_allocator)
+		testing.expectf(t, err == nil && bytes.equal(out, []u8{0x81, 0xc4, 0x03, 'a', 'b', 'c', 0xc0}), "C3 sort=%v: %x %v", sk, out, err)
+	}
+
+	// B189 C5: invalid timestamp string with `.Tag="datetime"` and `.Tag_Number=1` drops both.
+	c5_nodes := [1]tape.Node{{lo = 0, n = 3, kind = .String, role = .Value}}
+	c5_facts := [2]tape.Fact{{lo = 3, n = 8, node = 0, kind = .Tag}, {value_at = 1, node = 0, kind = .Tag_Number}}
+	c5_doc := tape.Document{src = transmute([]u8)string("bad" + "datetime"), nodes = c5_nodes[:], facts = c5_facts[:], present = {.Tag, .Tag_Number}, format = &SYNTH_FORMAT, root_close = 11}
+	_, c5_drop, c5_err := msgpack.write(&c5_doc, .Compact, allocator = context.temp_allocator)
+	testing.expect(t, c5_err == nil && .Tag in c5_drop && .Tag_Number in c5_drop)
 
 	// Container with `.Comment` and leaf scalar with convertible `!!timestamp` `.Tag`: `.Comment` dropped, `.Tag` NOT dropped.
 	tsrc := transmute([]u8)string("# container commentitems!!timestamp2013-03-21T20:04:00Z")

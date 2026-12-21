@@ -98,19 +98,13 @@ column_batch_scalar_node :: #force_inline proc(run: ^Run, format: ^tape.Format, 
 
 @(private = "file", require_results)
 column_batch_resolve :: proc(batch: ^tape.Column_Batch, name: string, ci: bool) -> int {
-	for bn, i in batch.names {
-		if bn == name {
-			return i
-		}
+	col_info :: proc "contextless" (b: ^tape.Column_Batch, i: int) -> (string, bool) {
+		return b.names[i], false
 	}
-	if ci {
-		for bn, i in batch.names {
-			if ascii_eq_fold(bn, name) {
-				return i
-			}
-		}
+	fold_eq :: proc(a, b: string) -> bool {
+		return ascii_eq_fold(a, b)
 	}
-	return -1
+	return tape.agg_resolve_column(len(batch.names), name, ci, batch, col_info, fold_eq)
 }
 
 // Copies a borrowed `.String`/`.Bytes` batch scalar into heap storage in-place
@@ -172,7 +166,26 @@ release_scratch_values :: proc(h: ^query.Heap, vals: []query.Value) {
 }
 
 @(private = "file", require_results)
-batch_scratch :: proc(stack: []$T, n: int, alloc: runtime.Allocator) -> (s: []T, heap: []T, err: runtime.Allocator_Error) {
+column_batch_create_group :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, names: []string, group_idx: []int, kh: u64, keys: []query.Value, any_key_held: ^bool) -> (gi: int, end: query.Run_End) {
+	h := run.h
+	for &kv in keys {
+		if dend := detach_borrowed_scalar(h, &kv); dend != .Done { return -1, dend }
+		if kv.held { any_key_held^ = true }
+	}
+	sample, send := column_batch_sample_row(run, names, group_idx, keys)
+	if send != .Done { return -1, send }
+	tuple := [1]query.Value{sample}
+	gi, send = group_create(run, s, gt, kh, keys, tuple[:])
+	query.release(h, sample)
+	if any_key_held^ {
+		release_scratch_values(h, keys)
+		any_key_held^ = false
+	}
+	return gi, send
+}
+
+@(private, require_results)
+batch_scratch :: #force_inline proc(stack: []$T, n: int, alloc: runtime.Allocator) -> (s: []T, heap: []T, err: runtime.Allocator_Error) {
 	if n <= len(stack) {
 		return stack[:n], nil, nil
 	}
@@ -236,100 +249,6 @@ read_batch_agg_args :: #force_inline proc(
 		}
 	}
 	return .Done
-}
-
-@(private = "file", require_results)
-merge_partial_dict_acc :: proc(run: ^Run, dacc, sacc: ^Agg_Acc) -> query.Run_End {
-	h := run.h
-	switch dacc.spec.kind {
-	case .Count_Star, .Count:
-		dacc.count += sacc.count
-		return .Done
-	case .Sum, .Avg:
-		if !sacc.has_val {
-			return .Done
-		}
-		dacc.count += sacc.count
-		if !dacc.has_val {
-			dacc.has_val = true
-			dacc.sum_int = sacc.sum_int
-			dacc.sum_dbl = sacc.sum_dbl
-			dacc.sum_is_dbl = sacc.sum_is_dbl
-			if sacc.sum_is_big {
-				dacc.sum_big = sacc.sum_big
-				dacc.sum_is_big = true
-				sacc.sum_big = {}
-				sacc.sum_is_big = false
-			}
-			return .Done
-		}
-		if !dacc.sum_is_dbl && !sacc.sum_is_dbl {
-			if !dacc.sum_is_big && !sacc.sum_is_big {
-				iv := sacc.sum_int
-				overflow := (iv > 0 && dacc.sum_int > max(i128) - iv) || (iv < 0 && dacc.sum_int < min(i128) - iv)
-				if !overflow {
-					dacc.sum_int += iv
-					return .Done
-				}
-			}
-			dv := query.retain(dacc.sum_big) if dacc.sum_is_big else i128_to_query_value_checked(h, dacc.sum_int) or_return
-			defer query.release(h, dv)
-			sv := sacc.sum_big if sacc.sum_is_big else i128_to_query_value_checked(h, sacc.sum_int) or_return
-			if sacc.sum_is_big {
-				sacc.sum_big = {}
-				sacc.sum_is_big = false
-			}
-			defer query.release(h, sv)
-			next, nst := query.num_add(h, dv, sv)
-			if nst != .Ok { return map_heap_end(h) }
-			if dacc.sum_is_big { query.release(h, dacc.sum_big) }
-			dacc.sum_big = next
-			dacc.sum_is_big = true
-			return .Done
-		}
-		if !dacc.sum_is_dbl {
-			if dacc.sum_is_big {
-				dacc.sum_dbl = query.as_f64(dacc.sum_big)
-				query.release(h, dacc.sum_big)
-				dacc.sum_big = {}
-				dacc.sum_is_big = false
-			} else {
-				dacc.sum_dbl = f64(dacc.sum_int)
-			}
-			dacc.sum_is_dbl = true
-		}
-		dacc.sum_dbl += agg_sum_as_f64(sacc)
-		if sacc.sum_is_big {
-			query.release(h, sacc.sum_big)
-			sacc.sum_big = {}
-			sacc.sum_is_big = false
-		}
-		return .Done
-	case .Min, .Max:
-		if !sacc.has_val {
-			return .Done
-		}
-		if uend := update_agg_acc(run, dacc, sacc.ext_val, query.ABSENT); uend != .Done {
-			return uend
-		}
-		if dacc.has_val && !dacc.ext_val.held {
-			return detach_borrowed_scalar(h, &dacc.ext_val)
-		}
-		return .Done
-	case .Array_Agg, .String_Agg, .Median, .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop, .Quantile:
-		run.err_msg = "column batch unsupported aggregate"
-		return .Failed
-	}
-	return .Done
-}
-
-@(private = "file", require_results)
-i128_to_query_value_checked :: #force_inline proc(h: ^query.Heap, v: i128) -> (query.Value, query.Run_End) {
-	qv, st := i128_to_query_value(h, v)
-	if st != .Ok {
-		return query.ABSENT, map_heap_end(h)
-	}
-	return qv, .Done
 }
 
 @(private = "file", require_results)
@@ -579,34 +498,24 @@ try_feed_dict_partial :: proc(
 			return false, 0, fend
 		}
 		if gi < 0 {
-			if dend := detach_borrowed_scalar(h, &key_arr[0]); dend != .Done {
-				return false, 0, dend
-			}
-			sample, send := column_batch_sample_row(run, batch.names, group_idx, key_arr[:])
-			if send != .Done {
-				return false, 0, send
-			}
-			tuple := [1]query.Value{sample}
-			gi, send = group_create(run, s, gt, kh, key_arr[:], tuple[:])
-			query.release(h, sample)
-			if key_arr[0].held {
-				query.release(h, key_arr[0])
-			}
-			key_arr[0] = query.ABSENT
-			if send != .Done {
-				return false, 0, send
+			key_held := key_arr[0].held
+			gi, fend = column_batch_create_group(run, s, gt, batch.names, group_idx, kh, key_arr[:], &key_held)
+			if fend != .Done {
+				return false, 0, fend
 			}
 		} else {
-			if key_arr[0].held {
-				query.release(h, key_arr[0])
-			}
-			key_arr[0] = query.ABSENT
+			release_scratch_values(h, key_arr[:])
 		}
 		entry := &gt.entries[gi]
 		base_acc := slot * n_aggs
 		for &dacc, ai in entry.aggs {
-			if mend := merge_partial_dict_acc(run, &dacc, &partial_accs[base_acc + ai]); mend != .Done {
+			if mend := merge_algebraic_acc(h, h, &dacc, &partial_accs[base_acc + ai], &run.err_msg); mend != .Done {
 				return false, 0, mend
+			}
+			if (dacc.spec.kind == .Min || dacc.spec.kind == .Max) && dacc.has_val && !dacc.ext_val.held {
+				if dend := detach_borrowed_scalar(h, &dacc.ext_val); dend != .Done {
+					return false, 0, dend
+				}
 			}
 		}
 	}
@@ -740,27 +649,9 @@ feed_column_batch :: proc(run: ^Run, batch: ^tape.Column_Batch) -> query.Run_End
 			return fend
 		}
 		if gi < 0 {
-			for &kv in key_scratch {
-				if dend := detach_borrowed_scalar(h, &kv); dend != .Done {
-					return dend
-				}
-				if kv.held {
-					any_key_held = true
-				}
-			}
-			sample, send := column_batch_sample_row(run, batch.names, group_idx, key_scratch)
-			if send != .Done {
-				return send
-			}
-			tuple := [1]query.Value{sample}
-			gi, send = group_create(run, s, gt, kh, key_scratch, tuple[:])
-			query.release(h, sample)
-			if any_key_held {
-				release_scratch_values(h, key_scratch)
-				any_key_held = false
-			}
-			if send != .Done {
-				return send
+			gi, fend = column_batch_create_group(run, s, gt, batch.names, group_idx, kh, key_scratch, &any_key_held)
+			if fend != .Done {
+				return fend
 			}
 		}
 		entry := &gt.entries[gi]

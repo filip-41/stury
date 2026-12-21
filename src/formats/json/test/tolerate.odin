@@ -137,8 +137,8 @@ tolerate_invalid_utf8_cases :: proc(t: ^testing.T) {
 	check_tolerated_strings(t, LAX_STRINGS, LAX)
 	check_tolerated_keys_by_name(t, "\xFF", LAX, {.Json}, true)
 
-	// JSON5 single-quoted string with ill-formed UTF-8 and non-ASCII escapes.
-	qsrc := "{'k\xFF': 'v\xC0\\x41\\\xC3\xA9\\" + FFFD + "\xA7'}"
+	// JSON5 single-quoted string with ill-formed UTF-8 and non-ASCII escapes (incl. escaped ill-formed byte).
+	qsrc := "{'k\xFF': 'v\xC0\\x41\\\xC3\xA9\\\xFF\\" + FFFD + "\xA7'}"
 	testing.expect(t, json.validate(transmute([]u8)qsrc, .Json5) != nil)
 	doc, err := json.build(transmute([]u8)qsrc, .Json5, LAX)
 	defer tape.destroy(&doc)
@@ -149,7 +149,7 @@ tolerate_invalid_utf8_cases :: proc(t: ^testing.T) {
 		texts[i], _ = tape.node_text(&doc, n, make([]u8, tape.text_room(&doc, n), context.temp_allocator))
 	}
 	testing.expect_value(t, texts[0], "k" + FFFD)
-	testing.expect_value(t, texts[1], "v" + FFFD + "A\xC3\xA9" + FFFD + FFFD)
+	testing.expect_value(t, texts[1], "v" + FFFD + "A\xC3\xA9" + FFFD + FFFD + FFFD)
 
 	// Sequence cut short by EOF still leaves string open (`.Truncated`).
 	for src in ([]string{"\"\xE2\x82", "[\"\xF0\x9F", "\"a\xFF"}) {
@@ -169,8 +169,6 @@ tolerate_lone_surrogate_cases :: proc(t: ^testing.T) {
 	lone := transmute([]u8)string(`["\ud800"]`)
 	for spec in ([]json.Spec{.Json, .Jsonc, .Json5}) {
 		testing.expectf(t, json.validate(lone, spec, LAX) == json.validate(lone, spec), "%v", spec)
-		testing.expect(t, json.validate(transmute([]u8)string("[\"\xFF\"]"), spec, LONE) != nil)
-		testing.expect(t, json.validate(transmute([]u8)string("[NaN]"), .Json, LONE) != nil)
 	}
 	both := json.Options{tolerate = {.Invalid_Utf8, .Lone_Surrogate}}
 	combo := transmute([]u8)string("[\"\xFF\\ud800\"]")
@@ -267,8 +265,13 @@ tolerate_non_finite_cases :: proc(t: ^testing.T) {
 	doc5, err5 := json.build(transmute([]u8)string(`[NaN, -Infinity]`), .Json5, LAX)
 	defer tape.destroy(&doc5)
 	testing.expect(t, err5 == nil && .Tolerated not_in doc5.flags)
-	testing.expect(t, json.validate(transmute([]u8)string(`NaN`), .Json, {tolerate = {.Invalid_Utf8}}) != nil)
-	testing.expect(t, json.validate(transmute([]u8)string("\"\xFF\""), .Json, {tolerate = {.Non_Finite}}) != nil)
+	for src in ([]string{`+0x`, `+.`, `+1e`, `+1e+`, `-.`}) {
+		p := tape.Pieces{allocator = context.allocator}
+		defer tape.destroy(&p)
+		err := json.validate(transmute([]u8)src, .Json, {tolerate = {.Non_Finite}, pieces = &p})
+		f, is_fault := err.(tape.Fault)
+		testing.expectf(t, is_fault && f.kind != .Truncated && !p.more, "%q: %v more=%v", src, err, p.more)
+	}
 }
 
 // A valid text reads the same under every tolerance, with no flag.

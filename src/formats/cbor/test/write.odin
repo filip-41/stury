@@ -186,6 +186,16 @@ cbor_strict_specs_reencode_folded_numbers_and_refuse_dups :: proc(t: ^testing.T)
 	defer delete(dout)
 	want_dropped := []u8{0xA1, 0x61, 'a', 0x02}
 	testing.expectf(t, dwerr == nil && string(dout) == string(want_dropped), "dropped flag: %v % x", dwerr, dout)
+	// B184 C2 (G026-F01): non-null CBOR simple values round-trip verbatim instead of flattening to `0xF6`.
+	for raw in ([?][]u8{{0xF7}, {0xF0}, {0xF8, 0xFF}}) {
+		sdoc, serr := cbor.build(raw, .Cbor)
+		defer tape.destroy(&sdoc)
+		for spec in ([?]cbor.Spec{.Preferred, .Deterministic}) {
+			sout, _, swerr := cbor.write(&sdoc, spec)
+			defer delete(sout)
+			testing.expectf(t, serr == nil && swerr == nil && string(sout) == string(raw) && cbor.validate(sout, spec) == nil, "simple %x %v: % x", raw, spec, sout)
+		}
+	}
 }
 
 @(test)
@@ -284,6 +294,24 @@ toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 			testing.expectf(t, is_ref && ref.why == .No_Spelling, "foreign key %v->cbor (%v): got %v", kn.kind, opts, bk_err)
 		}
 	}
+	// B184 C1: foreign Tag 1 on wide decimal integer drops Tag 1 (must not emit `C1 C2 ...`).
+	wsrc := transmute([]u8)string("100000000000000000000")
+	wnodes := [?]tape.Node{{lo = 0, n = u32(len(wsrc)), kind = .Number, role = .Value}}
+	wfacts := [?]tape.Fact{{node = 0, kind = .Tag_Number, value_at = 1}}
+	wdoc := tape.Document{src = wsrc, nodes = wnodes[:], facts = wfacts[:], present = {.Tag_Number}, format = json.as(.Json)}
+	wout, wdrop, werr3 := cbor.write(&wdoc)
+	defer delete(wout)
+	testing.expect(t, werr3 == nil && .Tag_Number in wdrop && cbor.validate(wout) == nil)
+	// B184 C4: `.Tag_Number = -1` must not clear `date_emitted` and emit duplicate Tag 0.
+	tsrc := transmute([]u8)string("1979-05-27T07:32:00Z")
+	tnodes := [?]tape.Node{{lo = 0, n = u32(len(tsrc)), kind = .String, role = .Value, spelling = tape.date_bits(.Datetime)}}
+	t_tag := "!!timestamp"
+	tfacts := [?]tape.Fact{{node = 0, kind = .Tag_Number, value_at = transmute(u32)i32(-1), marks = {.Negative}}, {node = 0, kind = .Tag, lo = u64(len(tsrc)), n = u32(len(t_tag))}}
+	tbuf := make([]u8, len(tsrc) + len(t_tag), context.temp_allocator); copy(tbuf, tsrc); copy(tbuf[len(tsrc):], t_tag)
+	tdoc := tape.Document{src = tbuf, nodes = tnodes[:], facts = tfacts[:], present = {.Tag_Number, .Tag}, flags = {.Dates}, format = json.as(.Json)}
+	tout, _, terr := cbor.write(&tdoc)
+	defer delete(tout)
+	testing.expect(t, terr == nil && len(tout) > 1 && tout[0] == 0xC0 && tout[1] != 0xC0 && cbor.validate(tout) == nil)
 }
 
 @(private = "file")
@@ -389,11 +417,12 @@ a_write_in_pieces_is_the_same_item :: proc(t: ^testing.T) {
 		if werr != nil {
 			continue
 		}
-		for limit in ([?]int{1, 3, 7}) {
+		limits := ([]int{1, 3, 7}) if len(want) >= 8 else ([]int{1} if len(want) > 1 else nil)
+		for limit in limits {
 			c: testkit.Chunked
-			defer testkit.chunked_destroy(&c)
 			_, serr := cbor.write_to(testkit.chunked_sink(&c, limit), &doc)
 			testing.expectf(t, serr == nil && string(c.taken[:]) == string(want), "%s in pieces of %d: %v % x", text, limit, serr, c.taken)
+			testkit.chunked_destroy(&c)
 		}
 	}
 }

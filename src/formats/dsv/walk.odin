@@ -3,6 +3,7 @@ package dsv
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -57,7 +58,7 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 		frame: [FRAME_KEYS]tape.Token = ---
 		if head != nil {
 			w.keys = head.keys
-		} else if !p.no_header {
+		} else if !p.no_header && (H != hook.No_Hooks || u64(len(src)) > u64(max(u32)) || p.limit < RECORD_DEPTH) {
 			e: tape.Error
 			if w.keys, e = header_keys(header_cells(src, S, p.delim, p.comment), frame[:], allocator, ctx); e != nil {
 				return 0, e, false
@@ -68,32 +69,11 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 		}
 	}
 	w.p = p
-	when .Walk in C {
-		h.walk = &w
-	}
-	when .Columns in C {
-		// A record of another width than the header's is a fault, unless `.Ragged` reads it. A record the hook replays
-		// has at most `hook.COLUMN_BITS` columns, as `column_bit` gives each its own bit only below that.
-		cells: [hook.COLUMN_BITS]tape.Token = ---
-		h.replay.fixed, h.replay.cells = .Ragged not_in p.tolerate, cells[:]
-	}
 	r: hook.Walk_Result
-	when .Columns in C && !LAX {
-		if hook_alike(h) && len(w.keys) >= MASKED_WIDTH {
-			// The same walk state read by the instance that takes the learnt columns by mask.
-			m := (^Pass(S, H, LAX, C + MASK_COLUMNS))(&w)
-			r = steps_ended(m, run(m, src, 0, p, regs, on))
-		} else {
-			r = steps_ended(&w, run(&w, src, 0, p, regs, on))
-		}
+	when .Columns in C {
+		r = run_columns_hook(&w, src, 0, p, regs, on)
 	} else {
 		r = steps_ended(&w, run(&w, src, 0, p, regs, on))
-	}
-	when .Walk in C {
-		h.walk = nil
-	}
-	when .Columns in C {
-		h.replay.cells = nil
 	}
 	if owned != nil {
 		context = ctx^
@@ -106,6 +86,33 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 	return root_close, err, w.tolerated
 }
 
+// Initializes a parallel part's pass state over `[from, n)`.
+@(private)
+part_pass_start :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), n: int, h: ^H, p: Pass_Options, keys: []tape.Token, width, from: int, end: bool) {
+	pass_start(w, n, h, p, 0)
+	w.p, w.keys, w.width, w.in_header = p, keys, width, !p.no_header && from == 0
+	w.opened, w.unclosed = from > 0, !end
+}
+
+// Sets up `.Columns` replay scratch and dispatches `run` (using `MASK_COLUMNS` when `hook_alike` and wide enough).
+@(private)
+run_columns_hook :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	h := w.h
+	// A record of another width than the header's is a fault, unless `.Ragged` reads it. A record the hook replays
+	// has at most `hook.COLUMN_BITS` columns, as `column_bit` gives each its own bit only below that.
+	cells: [hook.COLUMN_BITS]tape.Token = ---
+	h.replay.fixed, h.replay.cells = .Ragged not_in p.tolerate, cells[:]
+	defer h.replay.cells = nil
+	when !LAX {
+		if hook_alike(h) && len(w.keys) >= MASKED_WIDTH {
+			// The same walk state read by the instance that takes the learnt columns by mask.
+			m := (^Pass(S, H, LAX, C + MASK_COLUMNS))(w)
+			return steps_ended(m, run(m, src, lo, p, regs, on))
+		}
+	}
+	return steps_ended(w, run(w, src, lo, p, regs, on))
+}
+
 @(private)
 hook_alike :: #force_inline proc "contextless" (h: ^$H) -> bool {
 	when intrinsics.type_has_field(H, "alike") {
@@ -114,48 +121,20 @@ hook_alike :: #force_inline proc "contextless" (h: ^$H) -> bool {
 	return true
 }
 
-// Walks the record at `lo` of `w`'s text a second time for its hook, after the walk passed and checked it. Gives the
-// record's tokens as its own walk gave them, its cells keyed by the header's, up to its `End`. No byte past the `End`
-// is read.
-@(private)
-walk_record_again :: proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	v: Pass(S, H, LAX, C)
-	v.n, v.h, v.delim, v.tolerate, v.start, v.line, v.width, v.keys, v.head_src, v.p = len(src), w.h, w.delim, w.tolerate, 1, 1, w.width, w.keys, w.head_src, w.p
-	v.opened, v.unclosed, v.again = true, true, true
-	v.steps[0] = max(u64)
-	p := w.p
-	p.limit = max(u64)
-	return run_pass(&v, src, lo, p, regs, on, true)
-}
-
 // Runs the pass instance for `p` over `src` from `lo`: the instance that folds in the defaults when `p` is the default
 // options, else the one with the comment code, which a pass with no comment byte runs too. A validate whose walk counts no steps and whose text
 // fits `Token.n` runs the instance with no tokens, then places its width fault.
 @(private)
 run :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	when H == Record_Run {
+	when H == Record_Run || H == hook.No_Hooks {
+		piece_counting := false
 		when LAX {
-			if w.piece[0] != nil {
-				r := run_pass(w, src, lo, p, regs, on, false)
-				return field_count_fault(src, u64(w.rec_lo), S, p, r, w.width)
-			}
+			piece_counting = w.piece[0] != nil && w.piece[0].started && counts_cells(w)
 		}
-		width := w.width
-		r := run_pass(w, src, lo, p, regs, on, false)
-		return field_count_fault(src, record_run_from(w.h, src, lo, r), S, p, r, width)
-	} else when H == hook.No_Hooks {
-		if u64(len(src)) - lo <= u64(max(u32)) && p.limit >= RECORD_DEPTH && counts_cells(w) {
-			when LAX {
-				if w.piece[0] != nil {
-					// A window holds the open record's first byte but not the text before it, so a width fault is
-					// placed from there, against the width the pass has by now.
-					r := run_pass(w, src, lo, p, regs, on, false)
-					return field_count_fault(src, u64(w.rec_lo), S, p, r, w.width)
-				}
-			}
-			width := w.width
+		check := H == Record_Run || ((u64(len(src)) - lo <= u64(max(u32)) || piece_counting) && p.limit >= RECORD_DEPTH && counts_cells(w))
+		if check {
 			r := run_pass(w, src, lo, p, regs, on, false)
-			return field_count_fault(src, lo, S, p, r, width)
+			return field_count_fault(src, u64(w.rec_lo), S, p, r, w.width)
 		}
 	}
 	return run_pass(w, src, lo, p, regs, on, true)
@@ -178,7 +157,7 @@ run_pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: [
 		if w.steps[0] == max(u64) && is_default(S, p) {
 			when LAX {
 				if w.piece[0] != nil {
-					return pass_default_floor((^Pass(S, H, false, (C - MASK_COLUMNS) + PIECE_WINDOW))(w), src, lo, regs, on, false)
+					return pass_default((^Pass(S, H, false, (C - MASK_COLUMNS) + PIECE_WINDOW))(w), src, lo, regs, on, false)
 				}
 			}
 			return pass_default((^Pass(S, H, false, C - MASK_COLUMNS))(w), src, lo, regs, on, false)
@@ -267,7 +246,7 @@ field_count_fault :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S
 	detail := Detail(u64(r) >> 8 & 0xFF)
 	width_fault := detail == .Too_Many || detail == .Too_Few
 	end := len(src)
-	pos := record_start(src, int(text_start(src, min(lo, u64(end)))), p.comment)
+	pos := record_start(src, int(spell.text_start(src, min(lo, u64(end)))), p.comment)
 	if pos >= end {
 		return r
 	}
@@ -283,10 +262,10 @@ field_count_fault :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S
 		if at <= u64(s.line_end) {
 			if s.wide_at >= 0 {
 				if width_fault || u64(s.wide_at) < at {
-					return fault_at(u64(s.wide_at), .Bad_Width, .Too_Many)
+					return hook.bad(s.wide_at, .Bad_Width, Detail.Too_Many)
 				}
 			} else if width_fault && s.cells < width {
-				return fault_at(u64(s.line_end_lo), .Bad_Width, .Too_Few)
+				return hook.bad(s.line_end_lo, .Bad_Width, Detail.Too_Few)
 			}
 			return r
 		}
@@ -306,7 +285,10 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	}
 	ctx := context
 	if opts.pieces != nil {
-		return piece_read(src, S, opts, h, regs, &ctx, on, nil)
+		return piece_read(src, S, opts, h, regs, &ctx, on)
+	}
+	if e := refuse_repeat(src, S, opts, allocator); e != nil {
+		return 0, e, false
 	}
 	if opts.budget.steps != 0 {
 		return walk_text(src, S, true, p, h, regs, allocator, &ctx, on, nil, opts.budget.steps)

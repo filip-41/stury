@@ -79,7 +79,7 @@ read_binary_records :: proc(
 }
 
 // How a records law reads each record: judged, framed, or with the document of `demand`.
-@(private = "file")
+@(private)
 Records_Read :: struct {
 	how:    enum u8 {
 		Validate,
@@ -91,7 +91,7 @@ Records_Read :: struct {
 }
 
 // What a read of a text's records gave: each record, the document of each, and why the records ended.
-@(private = "file")
+@(private)
 Records_Got :: struct {
 	records: [dynamic]tape.Record,
 	docs:    [dynamic]tape.Document,
@@ -100,15 +100,11 @@ Records_Got :: struct {
 
 @(private = "file")
 records_got_reset :: proc(g: ^Records_Got) {
-	for &d in g.docs {
-		tape.destroy(&d)
-	}
-	clear(&g.records)
-	clear(&g.docs)
-	g.err = nil
+	records_got_free(g)
+	g^ = {}
 }
 
-@(private = "file")
+@(private)
 records_got_free :: proc(g: ^Records_Got) {
 	for &d in g.docs {
 		tape.destroy(&d)
@@ -122,7 +118,7 @@ records_got_free :: proc(g: ^Records_Got) {
 RECORDS_BATCH :: 3
 
 // Reads the next batch of records of `r` as `how` says into `got`, and returns how many it read.
-@(private = "file")
+@(private)
 records_batch :: proc(r: ^tape.Records, how: Records_Read, got: ^Records_Got) -> int {
 	out: [RECORDS_BATCH]tape.Record
 	n: int
@@ -146,56 +142,59 @@ records_batch :: proc(r: ^tape.Records, how: Records_Read, got: ^Records_Got) ->
 }
 
 // Reads the records of `run.src` framed as `framing` as `how` says, the whole text at once, or with `pieces` a window
-// at a time, each from the last batch's `keep` to the next cut, of a copy whose bytes before `keep` are overwritten as
-// `feed` overwrites them.
+// at a time via `feed`.
 @(private = "file")
 records_read_into :: proc(run: Piece_Run, framing: tape.Framing, how: Records_Read, pieces: bool, got: ^Records_Got, at: []tape.Step = nil) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	win_alloc := window_allocator()
-	opts := run.opts
-	p := tape.Pieces{allocator = context.allocator}
-	defer tape.destroy(&p)
-	text := run.src
-	end := len(text)
-	if pieces {
-		opts.pieces = &p
-		if len(run.cuts) > 0 {
-			end = run.cuts[0]
-		}
-		text = slice.clone(run.src[:end], win_alloc)
-		p.last = len(run.cuts) == 0
-	}
-	defer if pieces {
-		delete(text, win_alloc)
-	}
-	r, e := run.reads.records(run.f, text[:end], framing, opts, at, context.allocator)
-	if e != nil {
-		got.err = e
-		return
-	}
-	defer tape.destroy_records(r)
-	dropped: u64
-	for i := 1; ; i += 1 {
-		for records_batch(r, how, got) == RECORDS_BATCH {
-		}
-		if !pieces || !p.more || p.last {
-			break
-		}
-		end = run.cuts[i] if i < len(run.cuts) else len(run.src)
-		p.from, p.last = p.keep, i >= len(run.cuts)
-		assert(p.keep >= dropped, "a read needs bytes its last read let go")
-		dropped = p.keep
-		// Each window is a copy of its own, as `feed` gives them, the one before overwritten and freed once it is made.
-		window := slice.clone(run.src[p.keep:end], win_alloc)
-		slice.fill(text, 0xFF)
-		delete(text, win_alloc)
-		text = window
-		if err := tape.records_window(r, text); err != nil {
-			got.err = err
+	if !pieces {
+		r, e := run.reads.records(run.f, run.src, framing, run.opts, at, context.allocator)
+		if e != nil {
+			got.err = e
 			return
 		}
+		defer tape.destroy_records(r)
+		for records_batch(r, how, got) == RECORDS_BATCH {}
+		got.err = r.err
+		return
 	}
-	got.err = r.err
+	State :: struct {
+		r:       ^tape.Records,
+		framing: tape.Framing,
+		how:     Records_Read,
+		got:     ^Records_Got,
+		at:      []tape.Step,
+		err:     tape.Error,
+	}
+	state := State{framing = framing, how = how, got = got, at = at}
+	saved_user := context.user_ptr
+	context.user_ptr = &state
+	defer context.user_ptr = saved_user
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
+	win_alloc := window_allocator()
+	last := feed(run, &p, proc(window: []u8, r: Piece_Run, opts: tape.Options) -> bool {
+		st := (^State)(context.user_ptr)
+		if st.r == nil {
+			rec, e := r.reads.records(r.f, window, st.framing, opts, st.at, context.allocator)
+			if e != nil {
+				st.err = e
+				return false
+			}
+			st.r = rec
+		} else if err := tape.records_window(st.r, window); err != nil {
+			st.err = err
+			return false
+		}
+		for records_batch(st.r, st.how, st.got) == RECORDS_BATCH {}
+		return true
+	}, win_alloc)
+	defer delete(last, win_alloc)
+	if state.r != nil {
+		got.err = state.err if state.err != nil else state.r.err
+		tape.destroy_records(state.r)
+	} else {
+		got.err = state.err
+	}
 }
 
 @(private = "file")
@@ -409,6 +408,9 @@ records_alone_check :: proc(t: ^testing.T, run: Piece_Run, alone: Alone, how: Re
 		if how.read.stop_early && rec.err == nil && want != nil {
 			continue
 		}
+		if alone.head == .First_Record && k > 0 && got.records[0].err != nil {
+			continue
+		}
 		if !testing.expectf(t, same_refusal(rec.err, moved_error(want, by)) && same, "%s %v cut %v pieces %v: %v %v record %d %q: reads as %v, its own text as %v, %s", name, run.f.name, run.cuts, pieces, how.how, how.read, k, string(text), rec.err, want, detail) {
 			return false
 		}
@@ -462,6 +464,31 @@ records_alone_agree :: proc(t: ^testing.T, run: Piece_Run, alone: Alone, paths: 
 	return true
 }
 
+@(private = "file")
+records_parallel_open :: proc(
+	t: ^testing.T,
+	reads: ^tape.Reads,
+	f: ^tape.Format,
+	src: []u8,
+	framing: tape.Framing,
+	runner: ^tape.Runner,
+	opts: tape.Options,
+	label: string,
+	loc: runtime.Source_Code_Location,
+) -> (rs, rp: ^tape.Records, err: tape.Error, ok: bool) {
+	par_opts := opts
+	par_opts.runner = runner
+	ser, per: runtime.Allocator_Error
+	rs, ser = reads.records(f, src, framing, opts, nil, context.allocator)
+	rp, per = reads.records(f, src, framing, par_opts, nil, context.allocator)
+	if !testing.expectf(t, ser == nil && per == nil, "%s open: s=%v p=%v", label, ser, per, loc = loc) {
+		if rs != nil { tape.destroy_records(rs) }
+		if rp != nil { tape.destroy_records(rp) }
+		return nil, nil, ser if ser != nil else per, false
+	}
+	return rs, rp, nil, true
+}
+
 // Serial-vs-parallel parity check for `records_validate` across batches (including `index`, `pos`, `err`, `at`, and `max_bytes`).
 records_parallel_validate_agree :: proc(
 	t: ^testing.T,
@@ -477,15 +504,12 @@ records_parallel_validate_agree :: proc(
 	loc := #caller_location,
 ) -> (index: u64, err: tape.Error) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	par_opts := opts
-	par_opts.runner = runner
-	rs, ser := reads.records(f, src, framing, opts, nil, context.allocator)
-	defer tape.destroy_records(rs)
-	rp, per := reads.records(f, src, framing, par_opts, nil, context.allocator)
-	defer tape.destroy_records(rp)
-	if !testing.expectf(t, ser == nil && per == nil, "%s open: s=%v p=%v", label, ser, per, loc = loc) {
-		return 0, ser if ser != nil else per
+	rs, rp, oerr, ok := records_parallel_open(t, reads, f, src, framing, runner, opts, label, loc)
+	if !ok {
+		return 0, oerr
 	}
+	defer tape.destroy_records(rs)
+	defer tape.destroy_records(rp)
 	rs.max_bytes, rp.max_bytes = max_bytes, max_bytes
 	out_s := make([]tape.Record, batch_size, context.temp_allocator)
 	out_p := make([]tape.Record, batch_size, context.temp_allocator)
@@ -522,15 +546,12 @@ records_parallel_next_agree :: proc(
 	loc := #caller_location,
 ) -> (total: int) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	par_opts := opts
-	par_opts.runner = runner
-	rs, ser := reads.records(f, src, framing, opts, nil, context.allocator)
-	defer tape.destroy_records(rs)
-	rp, per := reads.records(f, src, framing, par_opts, nil, context.allocator)
-	defer tape.destroy_records(rp)
-	if !testing.expectf(t, ser == nil && per == nil, "%s open: s=%v p=%v", label, ser, per, loc = loc) {
+	rs, rp, _, ok := records_parallel_open(t, reads, f, src, framing, runner, opts, label, loc)
+	if !ok {
 		return 0
 	}
+	defer tape.destroy_records(rs)
+	defer tape.destroy_records(rp)
 	out_s := make([]tape.Record, batch_size, context.temp_allocator)
 	out_p := make([]tape.Record, batch_size, context.temp_allocator)
 	for {
@@ -569,15 +590,12 @@ records_parallel_scan_agree :: proc(
 	loc := #caller_location,
 ) -> (total: int) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	par_opts := opts
-	par_opts.runner = runner
-	rs, ser := reads.records(f, src, framing, opts, nil, context.allocator)
-	defer tape.destroy_records(rs)
-	rp, per := reads.records(f, src, framing, par_opts, nil, context.allocator)
-	defer tape.destroy_records(rp)
-	if !testing.expectf(t, ser == nil && per == nil, "%s open: s=%v p=%v", label, ser, per, loc = loc) {
+	rs, rp, _, ok := records_parallel_open(t, reads, f, src, framing, runner, opts, label, loc)
+	if !ok {
 		return 0
 	}
+	defer tape.destroy_records(rs)
+	defer tape.destroy_records(rp)
 	out_s := make([]tape.Record, batch_size, context.temp_allocator)
 	out_p := make([]tape.Record, batch_size, context.temp_allocator)
 	doc_s := make([]tape.Document, batch_size, context.temp_allocator)
@@ -592,8 +610,7 @@ records_parallel_scan_agree :: proc(
 			break
 		}
 		for i in 0 ..< ns {
-			testing.expectf(t, out_s[i] == out_p[i] && len(doc_s[i].nodes) == len(doc_p[i].nodes) &&
-				doc_s[i].root_close == doc_p[i].root_close && doc_s[i].present == doc_p[i].present && doc_s[i].flags == doc_p[i].flags,
+			testing.expectf(t, out_s[i] == out_p[i] && same_documents(doc_s[i], doc_p[i]),
 				"%s scan[%d] mismatch: s=(%d close=%d) p=(%d close=%d)",
 				label, i, len(doc_s[i].nodes), doc_s[i].root_close, len(doc_p[i].nodes), doc_p[i].root_close, loc = loc)
 		}

@@ -1,9 +1,8 @@
 package xml
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
-import "core:unicode/utf8"
+import base_enc "stury:lib/base/encoding"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -12,9 +11,11 @@ import ops_write "stury:lib/ops/write"
 // Pure, dependency-injected W3C XInclude 1.0 expansion pass (`expand_xinclude`).
 // Zero `core:os`, zero `context.temp_allocator`, zero mutable globals, freestanding Wasm safe.
 
+@(private = "file")
 XINCLUDE_NAMESPACE :: "http://www.w3.org/2001/XInclude"
 
 DEFAULT_XINCLUDE_MAX_DEPTH    :: 16
+@(private = "file")
 MAX_XINCLUDE_DEPTH            :: 128
 DEFAULT_XINCLUDE_MAX_INCLUDES :: 256
 DEFAULT_XINCLUDE_MAX_BYTES    :: u64(64 * 1024 * 1024)
@@ -41,7 +42,6 @@ Xinclude_Error_Kind :: enum u8 {
 
 Xinclude_Error :: struct {
 	kind:    Xinclude_Error_Kind,
-	at:      u64,
 	message: string,
 }
 
@@ -160,46 +160,22 @@ xi_is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 
 @(private = "file")
 xi_decode_attr_val :: proc(raw: string, alloc: runtime.Allocator) -> (s: string, err: runtime.Allocator_Error) {
-	if strings.index_byte(raw, '&') < 0 {
-		return strings.clone(raw, alloc)
+	if len(raw) == 0 {
+		return "", nil
 	}
-	b := strings.builder_make(alloc)
-	end := intrinsics.ptr_offset(raw_data(raw), len(raw))
-	for i := 0; i < len(raw); {
-		if raw[i] != '&' {
-			start := i
-			for i < len(raw) && raw[i] != '&' { i += 1 }
-			if _, aerr := append(&b.buf, ..transmute([]u8)raw[start:i]); aerr != nil {
-				strings.builder_destroy(&b)
-				return "", aerr
-			}
-			continue
-		}
-		if n, r, st := spell.xml_basic_ref(intrinsics.ptr_offset(raw_data(raw), i), end); st == .Ok {
-			enc, w := utf8.encode_rune(r)
-			if _, aerr := append(&b.buf, ..enc[:w]); aerr != nil {
-				strings.builder_destroy(&b)
-				return "", aerr
-			}
-			i += n
-			continue
-		}
-		semi := strings.index_byte(raw[i:], ';')
-		if semi < 0 {
-			if _, aerr := append(&b.buf, raw[i]); aerr != nil {
-				strings.builder_destroy(&b)
-				return "", aerr
-			}
-			i += 1
-			continue
-		}
-		if _, aerr := append(&b.buf, ..transmute([]u8)raw[i : i + semi + 1]); aerr != nil {
-			strings.builder_destroy(&b)
-			return "", aerr
-		}
-		i += semi + 1
+	buf := make([]u8, len(raw), alloc) or_return
+	decoded, ok := attribute_text(transmute([]u8)raw, buf)
+	if !ok {
+		copy(buf, raw)
+		return string(buf), nil
 	}
-	return strings.to_string(b), nil
+	if len(decoded) < len(buf) {
+		defer delete(buf, alloc)
+		trimmed := make([]u8, len(decoded), alloc) or_return
+		copy(trimmed, decoded)
+		return string(trimmed), nil
+	}
+	return decoded, nil
 }
 
 // Parses an opening tag starting at `src[start]` (`<`).
@@ -222,7 +198,7 @@ parse_open_tag :: proc(
 		p += 1
 	}
 	if p == name_start || p >= len(src) {
-		return "", false, 0, {kind = .Invalid_Syntax, at = u64(start), message = "malformed XML start tag"}
+		return "", false, 0, {kind = .Invalid_Syntax, message = "malformed XML start tag"}
 	}
 	tag_name = src[name_start:p]
 
@@ -231,7 +207,7 @@ parse_open_tag :: proc(
 			p += 1
 		}
 		if p >= len(src) {
-			return "", false, 0, {kind = .Invalid_Syntax, at = u64(start), message = "unterminated XML start tag"}
+			return "", false, 0, {kind = .Invalid_Syntax, message = "unterminated XML start tag"}
 		}
 		if src[p] == '>' {
 			return tag_name, false, p + 1, {}
@@ -244,21 +220,21 @@ parse_open_tag :: proc(
 			p += 1
 		}
 		if p == an_start {
-			return "", false, 0, {kind = .Invalid_Syntax, at = u64(p), message = "empty XML attribute name"}
+			return "", false, 0, {kind = .Invalid_Syntax, message = "empty XML attribute name"}
 		}
 		aname := src[an_start:p]
 		for p < len(src) && xi_is_ws(src[p]) {
 			p += 1
 		}
 		if p >= len(src) || src[p] != '=' {
-			return "", false, 0, {kind = .Invalid_Syntax, at = u64(p), message = "expected '=' in XML attribute"}
+			return "", false, 0, {kind = .Invalid_Syntax, message = "expected '=' in XML attribute"}
 		}
 		p += 1
 		for p < len(src) && xi_is_ws(src[p]) {
 			p += 1
 		}
 		if p >= len(src) || (src[p] != '"' && src[p] != '\'') {
-			return "", false, 0, {kind = .Invalid_Syntax, at = u64(p), message = "expected quoted XML attribute value"}
+			return "", false, 0, {kind = .Invalid_Syntax, message = "expected quoted XML attribute value"}
 		}
 		q := src[p]
 		p += 1
@@ -267,15 +243,15 @@ parse_open_tag :: proc(
 			p += 1
 		}
 		if p >= len(src) {
-			return "", false, 0, {kind = .Invalid_Syntax, at = u64(val_start), message = "unterminated XML attribute value"}
+			return "", false, 0, {kind = .Invalid_Syntax, message = "unterminated XML attribute value"}
 		}
 		decoded, derr := xi_decode_attr_val(src[val_start:p], alloc)
 		if derr != nil {
-			return "", false, 0, {kind = .Out_Of_Memory, at = u64(val_start), message = "out of memory"}
+			return "", false, 0, {kind = .Out_Of_Memory, message = "out of memory"}
 		}
 		if _, aerr := append(attrs_out, Xi_Attr{name = aname, value = decoded}); aerr != nil {
 			delete(decoded, alloc)
-			return "", false, 0, {kind = .Out_Of_Memory, at = u64(val_start), message = "out of memory"}
+			return "", false, 0, {kind = .Out_Of_Memory, message = "out of memory"}
 		}
 		p += 1
 	}
@@ -386,7 +362,7 @@ xi_next_tag :: proc(
 		p^ += lt
 		if next, special, sok := skip_markup_special(src, p^); special {
 			if !sok {
-				return .Eof, 0, "", false, 0, {kind = .Invalid_Syntax, at = u64(p^), message = "malformed XML markup"}
+				return .Eof, 0, "", false, 0, {kind = .Invalid_Syntax, message = "malformed XML markup"}
 			}
 			p^ = next
 			continue
@@ -395,7 +371,7 @@ xi_next_tag :: proc(
 		if p^ + 1 < len(src) && src[p^ + 1] == '/' {
 			gt := strings.index_byte(src[p^ + 2:], '>')
 			if gt < 0 {
-				return .Eof, 0, "", false, 0, {kind = .Invalid_Syntax, at = u64(p^), message = "unterminated closing tag"}
+				return .Eof, 0, "", false, 0, {kind = .Invalid_Syntax, message = "unterminated closing tag"}
 			}
 			name = strings.trim_space(src[p^ + 2 : p^ + 2 + gt])
 			p^ = p^ + 2 + gt + 1
@@ -460,11 +436,11 @@ scan_include_body :: proc(
 		if terr.kind != .None { return 0, false, "", terr }
 		switch ev {
 		case .Eof:
-			return 0, false, "", {kind = .Invalid_Syntax, at = u64(body_start), message = "unclosed xi:include element"}
+			return 0, false, "", {kind = .Invalid_Syntax, message = "unclosed xi:include element"}
 		case .Close:
 			if depth == 1 {
 				if tname != inc_tag_name {
-					return 0, false, "", {kind = .Invalid_Syntax, at = u64(tag_start), message = "mismatched closing tag for xi:include"}
+					return 0, false, "", {kind = .Invalid_Syntax, message = "mismatched closing tag for xi:include"}
 				}
 				return p, fb_found, fallback_inner, {}
 			}
@@ -482,7 +458,7 @@ scan_include_body :: proc(
 			if self_close {
 				if is_fb {
 					if fb_found {
-						return 0, false, "", {kind = .Invalid_Syntax, at = u64(tag_start), message = "multiple xi:fallback elements inside xi:include"}
+						return 0, false, "", {kind = .Invalid_Syntax, message = "multiple xi:fallback elements inside xi:include"}
 					}
 					fb_found = true
 					fallback_inner = ""
@@ -492,7 +468,7 @@ scan_include_body :: proc(
 				depth += 1
 				if is_fb {
 					if fb_found || fb_depth >= 0 {
-						return 0, false, "", {kind = .Invalid_Syntax, at = u64(tag_start), message = "multiple xi:fallback elements inside xi:include"}
+						return 0, false, "", {kind = .Invalid_Syntax, message = "multiple xi:fallback elements inside xi:include"}
 					}
 					fb_depth = depth
 					fb_inner_start = p
@@ -1173,19 +1149,19 @@ handle_xi_include :: proc(
 		}
 	}
 	if parse_mode != "xml" && parse_mode != "text" {
-		return {kind = .Invalid_Syntax, at = u64(tag_start), message = "invalid xi:include parse attribute (must be 'xml' or 'text')"}
+		return {kind = .Invalid_Syntax, message = "invalid xi:include parse attribute (must be 'xml' or 'text')"}
 	}
 	if strings.index_byte(href, '#') >= 0 {
-		return {kind = .Invalid_Syntax, at = u64(tag_start), message = "XInclude href must not contain a fragment identifier (#); use xpointer instead"}
+		return {kind = .Invalid_Syntax, message = "XInclude href must not contain a fragment identifier (#); use xpointer instead"}
 	}
 
 	// Enforce include count and nesting depth caps (NEVER fall back on limit/depth errors!).
 	if st.includes >= st.max_includes {
-		return {kind = .Limit_Exceeded, at = u64(tag_start), message = "XInclude max_includes limit exceeded"}
+		return {kind = .Limit_Exceeded, message = "XInclude max_includes limit exceeded"}
 	}
 	st.includes += 1
 	if depth >= st.max_depth {
-		return {kind = .Depth_Exceeded, at = u64(tag_start), message = "XInclude max_depth limit exceeded"}
+		return {kind = .Depth_Exceeded, message = "XInclude max_depth limit exceeded"}
 	}
 
 	// Load target resource (or self-include when `href == ""`).
@@ -1202,7 +1178,7 @@ handle_xi_include :: proc(
 
 	if len(href) == 0 {
 		if parse_mode == "xml" && len(xptr) == 0 {
-			return {kind = .Cycle, at = u64(tag_start), message = "XInclude self-inclusion without xpointer is a cycle"}
+			return {kind = .Cycle, message = "XInclude self-inclusion without xpointer is a cycle"}
 		}
 		loaded_bytes = doc_src
 	} else {
@@ -1219,26 +1195,23 @@ handle_xi_include :: proc(
 	}
 
 	// Handle load status — CRITICAL: `.Forbidden` (security) NEVER triggers `<xi:fallback>`!
-	if load_status != .Ok {
-		switch load_status {
-		case .Ok:
-		case .Out_Of_Memory:
-			return {kind = .Out_Of_Memory, at = u64(tag_start), message = "out of memory"}
-		case .Forbidden:
-			return {kind = .Security, at = u64(tag_start), message = "XInclude resource blocked by security policy"}
-		case .Not_Found, .Io_Error:
-			if has_fallback {
-				return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf)
-			}
-			return {kind = .Missing_Resource, at = u64(tag_start), message = "XInclude resource not found"}
+	#partial switch load_status {
+	case .Out_Of_Memory:
+		return {kind = .Out_Of_Memory, message = "out of memory"}
+	case .Forbidden:
+		return {kind = .Security, message = "XInclude resource blocked by security policy"}
+	case .Not_Found, .Io_Error:
+		if has_fallback {
+			return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf)
 		}
+		return {kind = .Missing_Resource, message = "XInclude resource not found"}
 	}
 
 	// Cycle detection on active `(resolved_uri, xpointer)` stack — NEVER falls back!
 	if parse_mode == "xml" {
 		for act in st.active {
 			if act.uri == resolved_uri && (act.xpointer == xptr || len(xptr) == 0) {
-				return {kind = .Cycle, at = u64(tag_start), message = "XInclude cycle detected"}
+				return {kind = .Cycle, message = "XInclude cycle detected"}
 			}
 		}
 	}
@@ -1249,11 +1222,11 @@ handle_xi_include :: proc(
 		defer if transcoded_owned { delete(text_bytes, st.alloc) }
 		if len(encoding) > 0 && !spell.ascii_eq_fold(encoding, "utf-8") && !spell.ascii_eq_fold(encoding, "utf8") {
 			if st.opts.transcode == nil {
-				return {kind = .Unsupported, at = u64(tag_start), message = "XInclude non-UTF-8 encoding requires a transcode hook"}
+				return {kind = .Unsupported, message = "XInclude non-UTF-8 encoding requires a transcode hook"}
 			}
 			tb, tok := st.opts.transcode(st.opts.transcode_ctx, loaded_bytes, encoding, st.alloc)
 			if !tok {
-				return {kind = .Invalid_Syntax, at = u64(tag_start), message = "XInclude text transcoding failed"}
+				return {kind = .Invalid_Syntax, message = "XInclude text transcoding failed"}
 			}
 			text_bytes = tb
 			transcoded_owned = true
@@ -1293,11 +1266,31 @@ handle_xi_include :: proc(
 		return aerr
 	}
 
-	// External `parse="xml"`.
+	// External `parse="xml"`: detect BOM or declared single-byte encoding and transcode before parsing.
+	xml_bytes := loaded_bytes
+	xml_transcoded := false
+	defer if xml_transcoded { delete(xml_bytes, st.alloc) }
+	enc_name := ""
+	if bom_enc, blen := base_enc.detect_bom(loaded_bytes); blen > 0 && bom_enc != .Utf_8 {
+		enc_name = base_enc.encoding_name(bom_enc)
+	} else if decl_enc, dok := declared_encoding(loaded_bytes); dok {
+		enc_name = base_enc.encoding_name(decl_enc)
+	}
+	if len(enc_name) > 0 {
+		if st.opts.transcode == nil {
+			return {kind = .Unsupported, message = "XInclude non-UTF-8 encoding requires a transcode hook"}
+		}
+		tb, tok := st.opts.transcode(st.opts.transcode_ctx, loaded_bytes, enc_name, st.alloc)
+		if !tok {
+			return {kind = .Invalid_Syntax, message = "XInclude XML transcoding failed"}
+		}
+		xml_bytes = tb
+		xml_transcoded = true
+	}
 	if _, aerr := append(&st.active, Xi_Active{uri = resolved_uri, xpointer = xptr}); aerr != nil {
 		return {kind = .Out_Of_Memory, message = "out of memory"}
 	}
-	sub_bytes, sub_changed, sub_err := expand_doc(st, loaded_bytes, loaded_bytes, resolved_uri, depth + 1)
+	sub_bytes, sub_changed, sub_err := expand_doc(st, xml_bytes, xml_bytes, resolved_uri, depth + 1)
 	pop(&st.active)
 	if sub_err.kind != .None {
 		return sub_err
@@ -1380,18 +1373,14 @@ expand_doc :: proc(
 	for {
 		ev, tag_start, tname, self_close, ns_mark, terr := xi_next_tag(s, &p, &attrs, &ns_stack, elem_depth + 1, st.alloc)
 		if terr.kind != .None { return nil, false, terr }
-		switch ev {
-		case .Eof:
-			break
-		case .Close:
+		if ev == .Eof { break }
+		if ev == .Close {
 			if elem_depth > 0 {
 				ns_stack_pop_depth(&ns_stack, elem_depth)
 				elem_depth -= 1
 			}
 			continue
-		case .Open:
 		}
-		if ev == .Eof { break }
 
 		tp, tl := tape.split_qname(tname)
 		uri, _ := ns_stack_resolve(ns_stack.entries[:], tp)

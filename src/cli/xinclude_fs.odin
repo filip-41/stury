@@ -9,7 +9,7 @@ import "core:slice"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/base/spell"
-import "stury:lib/schema/schema"
+import "stury:lib/schema/rules"
 import "stury:stury"
 
 // Sandboxed filesystem fetcher for W3C XInclude 1.0 (`--xinclude` / `--xinclude-base DIR`).
@@ -30,8 +30,7 @@ xi_has_forbidden_scheme_or_nul :: proc(href: string) -> bool {
 	if len(href) == 0 || strings.index_byte(href, 0) >= 0 || strings.contains(href, "://") {
 		return true
 	}
-	_, has_scheme := schema.uri_scheme(href)
-	return has_scheme
+	return rules.uri_split(href).has_scheme
 }
 
 @(private = "file", optimization_mode = "favor_size")

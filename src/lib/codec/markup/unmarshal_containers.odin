@@ -32,7 +32,12 @@ check_refuse_dups :: #force_no_inline proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Str
 			for af in tape.facts_of(cx.doc, v) {
 				if af.kind != .Attribute { continue }
 				kt, _ := tape.attribute(cx.doc, af)
-				aname := string(cx.doc.src[kt.lo:][:kt.n]) if (!tape.text_decodes(kt) && .Held not_in cx.doc.flags) else (read_key_slow(cx, &kt) or_return)
+				aname := string(cx.doc.src[kt.lo:][:kt.n])
+				if tape.text_decodes(kt) || .Held in cx.doc.flags {
+					kerr: runtime.Allocator_Error
+					aname, _, kerr = read_key_slow(cx, &kt)
+					if kerr != nil { return kerr }
+				}
 				if len(aname) == 0 && cx.bad_text { return bad_text_err() }
 				if aname == b.name {
 					fr.path_idx = push_path_node(cx, fr.path_idx, tape.Step(tape.Name(b.name)))
@@ -42,6 +47,18 @@ check_refuse_dups :: #force_no_inline proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Str
 		}
 	}
 	return nil
+}
+
+@(private = "file")
+find_field_hinted :: #force_inline proc "contextless" (sp: ^Struct_Plan, name: string, hint: ^int) -> int {
+	h := hint^
+	if uint(h) < uint(len(sp.fields)) && sp.fields[h].name == name {
+		hint^ = h + 1
+		return h
+	}
+	fi := plan_find_field(sp, name)
+	if fi >= 0 { hint^ = fi + 1 }
+	return fi
 }
 
 @(private = "file")
@@ -101,15 +118,13 @@ fill_struct_node :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v: tape.
 	for k, end := v + 1, tape.node_after(cx.doc, v); k < end; {
 		val := k + 1
 		ktok := nodes[k]
-		mname := string(src[ktok.lo:][:ktok.n]) if (!tape.text_decodes(ktok) && !held) else (read_key_slow(cx, &ktok) or_return)
-		fi: int
-		if uint(hint) < uint(len(sp.fields)) && sp.fields[hint].name == mname {
-			fi = hint
-			hint += 1
-		} else {
-			fi = plan_find_field(sp, mname)
-			if fi >= 0 { hint = fi + 1 }
+		mname := string(src[ktok.lo:][:ktok.n])
+		if tape.text_decodes(ktok) || held {
+			kerr: runtime.Allocator_Error
+			mname, _, kerr = read_key_slow(cx, &ktok)
+			if kerr != nil { return false, kerr }
 		}
+		fi := find_field_hinted(sp, mname, &hint)
 		vtok := nodes[val]
 		if fi < 0 {
 			if cx.bad_text { return false, bad_text_err() }
@@ -169,7 +184,18 @@ fill_struct_node :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v: tape.
 		b := &cx.buckets[0]
 		fp := &sp.fields[b.field_idx]
 		if .String_Slice in fp.flags && (b.count > 1 || nodes[b.first].kind != .Array) {
-			return false, fill_string_slice_occs(cx, fr, fp, rawptr(uintptr(fr.dst) + fp.offset), cx.occs[:b.count])
+			occs := cx.occs[:b.count]
+			n := len(occs)
+			raw := (^runtime.Raw_Slice)(rawptr(uintptr(fr.dst) + fp.offset))
+			bytes := alloc_elem_bytes(cx, n, size_of(string), align_of(string), zeroed = false) or_return
+			raw.data, raw.len = raw_data(bytes), n
+			elem_ti := runtime.type_info_base(fp.ti).variant.(^runtime.Type_Info_Slice).elem
+			if bad, serr := fill_string_nodes(cx, fr, ([^]string)(raw.data)[:n], occs, elem_ti); serr != nil {
+				parent := push_path_node(cx, fr.path_idx, tape.Step(tape.Name(fp.name)))
+				fr.path_idx = push_path_node(cx, parent, tape.Step(tape.Index(bad)))
+				return false, serr
+			}
+			return false, nil
 		}
 	}
 	if stack == nil { return true, nil }
@@ -205,21 +231,6 @@ push_struct_buckets :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, stack
 		vnode := b.first if b.count == 1 else cx.group_pool[b.lo]
 		glo := u32(0) if b.count == 1 else b.lo
 		append(stack, Doc_Frame{val_node = vnode, group_lo = glo, group_len = b.count, dst = rawptr(uintptr(fr.dst) + fp.offset), ti = fp.ti, path_idx = cpath, in_group = true}) or_return
-	}
-	return nil
-}
-
-@(private = "file")
-fill_string_slice_occs :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, fp: ^Field_Plan, dst: rawptr, occs: []Member_Occ) -> tape.Error {
-	n := len(occs)
-	raw := (^runtime.Raw_Slice)(dst)
-	bytes := alloc_elem_bytes(cx, n, size_of(string), align_of(string), zeroed = false) or_return
-	raw.data, raw.len = raw_data(bytes), n
-	elem_ti := runtime.type_info_base(fp.ti).variant.(^runtime.Type_Info_Slice).elem
-	if bad, serr := fill_string_nodes(cx, fr, ([^]string)(raw.data)[:n], occs, elem_ti); serr != nil {
-		parent := push_path_node(cx, fr.path_idx, tape.Step(tape.Name(fp.name)))
-		fr.path_idx = push_path_node(cx, parent, tape.Step(tape.Index(bad)))
-		return serr
 	}
 	return nil
 }
@@ -263,7 +274,12 @@ fill_attr_field :: #force_inline proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_P
 @(private = "file", cold)
 fill_attr_slow :: #force_no_inline proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, af: ^tape.Fact, seen: ^Seen_Fields) -> tape.Error {
 	kt, vt := tape.attribute(cx.doc, af^)
-	aname := string(cx.doc.src[kt.lo:][:kt.n]) if (!tape.text_decodes(kt) && .Held not_in cx.doc.flags) else (read_key_slow(cx, &kt) or_return)
+	aname := string(cx.doc.src[kt.lo:][:kt.n])
+	if tape.text_decodes(kt) || .Held in cx.doc.flags {
+		kerr: runtime.Allocator_Error
+		aname, _, kerr = read_key_slow(cx, &kt)
+		if kerr != nil { return kerr }
+	}
 	if len(aname) == 0 && cx.bad_text { return bad_text_err() }
 	if fi := plan_find_field(sp, aname); fi >= 0 {
 		return fill_attr_field(cx, fr, sp, fi, vt, seen)
@@ -281,7 +297,6 @@ fill_struct_attributes :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v:
 	doc := cx.doc
 	src := doc.src
 	held := .Held in doc.flags
-	h := hint^
 	for &af in facts_of_fast(cx, v) {
 		if af.kind != .Attribute { continue }
 		has_attr = true
@@ -291,19 +306,11 @@ fill_struct_attributes :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v:
 			q := span[p + 1]
 			if span[p] == '=' && (q == '"' || q == '\'') && span[n - 1] == q {
 				aname := string(span[:p])
-				fi: int
-				if uint(h) < uint(len(sp.fields)) && sp.fields[h].name == aname {
-					fi = h
-					h += 1
-				} else {
-					fi = plan_find_field(sp, aname)
-					if fi >= 0 { h = fi + 1 }
-				}
+				fi := find_field_hinted(sp, aname, hint)
 				if fi >= 0 {
 					vt := tape.Token{lo = af.lo + u64(p + 2), n = u32(n - p - 3), kind = .String}
 					fill_attr_field(cx, fr, sp, fi, vt, seen) or_return
 				} else if cx.read.refuse_unknown && af.marks & cx.cfg.ignore_attr_marks == {} {
-					hint^ = h
 					return has_attr, doc_refuse(cx, fr, af.lo, .Unknown_Field, tape.Step(tape.Name(aname)))
 				}
 				continue
@@ -311,7 +318,6 @@ fill_struct_attributes :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v:
 		}
 		fill_attr_slow(cx, fr, sp, &af, seen) or_return
 	}
-	hint^ = h
 	return has_attr, nil
 }
 
@@ -482,7 +488,13 @@ fill_doc_map :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Map, 
 	for k, end := v + 1, tape.node_after(cx.doc, v); k < end; {
 		val := k + 1
 		ktok := nodes[k]
-		kname, in_buf := read_stable_or_buf_key(cx, &ktok) or_return
+		kname, in_buf := string(cx.doc.src[ktok.lo:][:ktok.n]), false
+		if tape.text_decodes(ktok) || .Held in cx.doc.flags {
+			kerr: runtime.Allocator_Error
+			kname, in_buf, kerr = read_key_slow(cx, &ktok)
+			if kerr != nil { return kerr }
+			if len(kname) == 0 && cx.bad_text { return bad_text_err() }
+		}
 		ei := -1
 		if len(entries) >= 8 {
 			if len(idx_map) == 0 {

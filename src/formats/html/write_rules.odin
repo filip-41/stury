@@ -11,15 +11,26 @@ import ops_write "stury:lib/ops/write"
 // and HTML5 element/attribute/comment/doctype validation predicates.
 
 @(private)
-read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Index, opts: Write_Options, allocator: runtime.Allocator, want := Spec.Fragment) -> Write_Error {
+has_kept_doctype :: proc(doc: ^tape.Document, root: tape.Node_Index, is_own, is_doc: bool) -> bool {
+	if !is_doc || .Doctype not_in doc.present { return false }
+	if is_own { return true }
+	for f in tape.facts_of(doc, root) {
+		if f.kind == .Doctype && holds_html_doctype(tape.span_bytes(doc, f.lo, f.n)) { return true }
+	}
+	return false
+}
+
+@(private)
+read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Index, opts: Write_Options, allocator: runtime.Allocator, want := Spec.Fragment, allow_synth := true) -> Write_Error {
 	spec := Spec.Html if is_document_root(orig_doc, orig_root) else .Fragment
+	is_own := orig_doc.format == &FORMATS[.Html] || orig_doc.format == &FORMATS[.Fragment]
 	depth_need := u32(min(u64(len(orig_doc.nodes)) + 16, u64(max(u32))))
 	build_opts := Options{budget = {depth = max(u32(tape.DEFAULT_DEPTH), depth_need)}}
 
 	// A synthesized doctype or materialized `@attr` members change the tape shape, so the
 	// same-spec streaming verifiers cannot match; skip straight to the rebuild-equality check.
-	synth := want == .Html && .Doctype not_in orig_doc.present && (orig_root == tape.ROOT || spec == .Html)
-	if !synth && want == spec && (orig_doc.format == &FORMATS[.Html] || orig_doc.format == &FORMATS[.Fragment]) && !doc_has_at_keys(orig_doc) {
+	synth := allow_synth && want == .Html && (orig_root == tape.ROOT || spec == .Html) && !has_kept_doctype(orig_doc, orig_root, is_own, spec == .Html)
+	if !synth && want == spec && is_own && !doc_has_at_keys(orig_doc) {
 		if fast_verify_html_tree(text, orig_doc, orig_root, spec) { return nil }
 		same, verr := stream_verify_html_tree(text, orig_doc, orig_root, spec, build_opts, allocator)
 		if verr != nil {
@@ -29,7 +40,14 @@ read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Ind
 		if same { return nil }
 	}
 
-	rebuilt, err := build(text, spec, build_opts, allocator)
+	scripting := doc_scripting(orig_doc)
+	rebuilt: tape.Document
+	err: tape.Error
+	if spec == .Fragment && scripting {
+		rebuilt, err = build_fragment(text, {scripting = true}, build_opts, allocator)
+	} else {
+		rebuilt, err = build(text, spec, build_opts, allocator)
+	}
 	if err != nil {
 		if _, is_alloc := err.(runtime.Allocator_Error); is_alloc { return runtime.Allocator_Error.Out_Of_Memory }
 		return Refused{orig_root, .No_Spelling}
@@ -107,6 +125,11 @@ same_facts_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y
 	}
 }
 
+@(private)
+kinds_match :: #force_inline proc "contextless" (ka, kb: tape.Kind, loose: bool) -> bool {
+	return ka == kb || (loose && ka <= .Plain && ka != .Null && kb <= .Plain && kb != .Null)
+}
+
 // Unified zero-recursion, flat-tape HTML subtree comparator used by `edit_verify` (and differential checks).
 @(private)
 same_html_tree :: proc(
@@ -120,9 +143,6 @@ same_html_tree :: proc(
 	allocator: runtime.Allocator,
 ) -> (same, oom: bool) {
 	if x.partial != nil || y.partial != nil { return false, false }
-	kinds_match :: #force_inline proc "contextless" (ka, kb: tape.Kind, loose: bool) -> bool {
-		return ka == kb || (loose && ka <= .Plain && ka != .Null && kb <= .Plain && kb != .Null)
-	}
 	na0, nb0 := x.nodes[a], y.nodes[b]
 	if na0.role != nb0.role || !kinds_match(na0.kind, nb0.kind, loose_scalar) { return false, false }
 	count := tape.Node_Index(1)
@@ -278,15 +298,8 @@ write_misc :: proc(s: ^Writing, facts: []tape.Fact, kinds: tape.Facts, level: in
 
 @(private = "file")
 valid_html_bytes :: proc "contextless" (b: []u8) -> bool #no_bounds_check {
-	p, end := raw_data(b), intrinsics.ptr_offset(raw_data(b), len(b))
-	for i := 0; i < len(b); {
-		c := b[i]
-		if c == 0 { return false }
-		if c < 0x80 { i += 1; continue }
-		q, step := kernel.utf8_step(p[i:], end)
-		if step != .Ok { return false }
-		i = intrinsics.ptr_sub(q, p)
-	}
+	if !kernel.utf8_valid(b) { return false }
+	for c in b { if c == 0 { return false } }
 	return true
 }
 
@@ -415,13 +428,13 @@ is_void_name :: #force_inline proc "contextless" (name: string) -> bool {
 }
 
 @(private)
-is_raw_name :: #force_inline proc "contextless" (name: string) -> bool {
+is_raw_name :: #force_inline proc "contextless" (name: string, scripting := false) -> bool {
 	switch len(name) {
 	case 3: return name == "xmp"
 	case 5: return name == "style"
 	case 6: return name == "script" || name == "iframe"
 	case 7: return name == "noembed"
-	case 8: return name == "noframes"
+	case 8: return name == "noframes" || (scripting && name == "noscript")
 	case 9: return name == "plaintext"
 	}
 	return false

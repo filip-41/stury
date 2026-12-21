@@ -341,7 +341,7 @@ direct_marshal_zero_temp_allocs_and_oom :: proc(t: ^testing.T) {
 	}
 
 	// Failing sink returns `io.Error.EOF` cleanly without OOB.
-	big_logs := make([]Direct_Log, 200, heap)
+	big_logs := make([]Direct_Log, 500, heap)
 	defer delete(big_logs, heap)
 	for i in 0 ..< len(big_logs) {
 		big_logs[i] = logs[0]
@@ -395,4 +395,26 @@ marshal_ascii_escapes_non_ascii_in_direct_and_fallback_paths :: proc(t: ^testing
 		}
 		testing.expectf(t, uerr == nil && back.msg == v.msg && back.sub.label == v.sub.label, "unmarshal %v: %v %v", opts, uerr, back)
 	}
+
+	// B137 C2: 23-level zero-size diamond DAG completes immediately (visit budget prevents 2^23 blowup).
+	D23 :: struct {}
+	D22 :: struct { a, b: D23 }; D21 :: struct { a, b: D22 }; D20 :: struct { a, b: D21 }; D19 :: struct { a, b: D20 }
+	D18 :: struct { a, b: D19 }; D17 :: struct { a, b: D18 }; D16 :: struct { a, b: D17 }; D15 :: struct { a, b: D16 }
+	D14 :: struct { a, b: D15 }; D13 :: struct { a, b: D14 }; D12 :: struct { a, b: D13 }; D11 :: struct { a, b: D12 }
+	D10 :: struct { a, b: D11 }; D9  :: struct { a, b: D10 }; D8  :: struct { a, b: D9  }; D7  :: struct { a, b: D8  }
+	D6  :: struct { a, b: D7  }; D5  :: struct { a, b: D6  }; D4  :: struct { a, b: D5  }; D3  :: struct { a, b: D4  }
+	D2  :: struct { a, b: D3  }; D1  :: struct { a, b: D2  }; D0  :: struct { a, b: D1  }
+	d0: D0
+	d0_out, d0_err := toml.marshal(&d0)
+	defer delete(d0_out)
+	testing.expect_value(t, d0_err, nil)
+	// B137 C3: invalid UTF-8 section key refuses with 0 bytes flushed to sink.
+	Bad_Sub :: struct { x: int }
+	Bad_Key :: struct { sub: Bad_Sub "toml:\"\xff\"" }
+	bk: Bad_Key
+	var_buf: bytes.Buffer
+	defer bytes.buffer_destroy(&var_buf)
+	bk_err := toml.marshal_to(bytes.buffer_to_stream(&var_buf), &bk)
+	bk_ref, bk_ok := bk_err.(toml.Refused)
+	testing.expectf(t, bk_ok && bk_ref.why == .No_Spelling && bytes.buffer_length(&var_buf) == 0, "C3: err=%v len=%d", bk_err, bytes.buffer_length(&var_buf))
 }

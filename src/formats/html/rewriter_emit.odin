@@ -70,7 +70,7 @@ rw_decode_span :: proc(r: ^Rewriter, src: []u8, sp: Span) -> (s: string, ok: boo
 		return cl, err == nil
 	}
 	room := decode_room(sp)
-	if resize(&r.scratch_decode, room) != nil {
+	if room < 0 || resize(&r.scratch_decode, room) != nil {
 		return "", false
 	}
 	decoded_s, _ := decode(src, sp, r.scratch_decode[:room])
@@ -185,9 +185,34 @@ rw_handle_start_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 		delete(lower_tag, r.alloc)
 	}
 
-	is_void := rw_is_void_tag(lower_tag)
+	parent_ns := Namespace.Html
+	if len(r.stack) > 0 {
+		top := &r.stack[len(r.stack) - 1]
+		if .Html_Integration not_in top.flags {
+			parent_ns = top.ns
+		}
+	}
+	ns := elem_ns(parent_ns, lower_tag)
+	is_html_int := false
+	if ns != .Html {
+		fn_entry := foreign_name(src, tok.name)
+		html_ann := false
+		if .Math_Annotation in fn_entry.kinds {
+			for a in tok.attrs {
+				aname := src[a.name.lo : a.name.lo + u64(a.name.n)]
+				if spell.ascii_eq_fold(string(aname), "encoding") {
+					aval := string(src[a.value.lo : a.value.lo + u64(a.value.n)])
+					html_ann = spell.ascii_eq_fold(aval, "text/html") || spell.ascii_eq_fold(aval, "application/xhtml+xml")
+					break
+				}
+			}
+		}
+		is_html_int = foreign_flags(fn_entry, ns, html_ann) & {.Integration, .Text_Integration} != {}
+	}
+	is_void := parent_ns == .Html && (is_void_name(lower_tag) || lower_tag == "image")
 	self_closing := .Self_Closing in tok.flags
-	next_mode := rw_content_mode_for_tag(lower_tag)
+	no_push := is_void || (self_closing && parent_ns != .Html)
+	next_mode := Content.Data if ns != .Html else content_mode_for_tag(tag_of(transmute([]u8)lower_tag, Span{n = u32(len(lower_tag))}), false)
 	action := Token_Action.Next
 	#partial switch next_mode {
 	case .Rcdata:      action = .Rcdata
@@ -204,14 +229,16 @@ rw_handle_start_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 				return .Stop
 			}
 		}
-		if is_void {
+		if no_push {
 			return action
 		}
 		if len(r.stack) >= r.max_depth {
 			r.err = {kind = .Depth_Exceeded, at = tok.lo, message = "HTML rewriter max_depth exceeded"}
 			return .Stop
 		}
-		if _, aerr := append(&r.stack, Rw_Frame{tag = lower_tag}); aerr != nil {
+		ff: bit_set[Rw_Frame_Flag; u8]
+		if is_html_int { ff += {.Html_Integration} }
+		if _, aerr := append(&r.stack, Rw_Frame{tag = lower_tag, ns = ns, flags = ff}); aerr != nil {
 			r.err = rw_oom_err(r)
 			return .Stop
 		}
@@ -372,8 +399,8 @@ rw_handle_start_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 		}
 	}
 
-	// For void elements (no closing tag), emit `after` immediately and do not push onto open stack!
-	if is_void {
+	// For void elements and foreign self-closing elements (no closing tag), emit `after` immediately and do not push.
+	if no_push {
 		if !rw_emit_inserts(r, el.after_list[:]) {
 			return .Stop
 		}
@@ -413,6 +440,9 @@ rw_handle_start_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 	if .Removed in el.flags {
 		fflags += {.Suppress_Append}
 	}
+	if is_html_int {
+		fflags += {.Html_Integration}
+	}
 
 	frame := Rw_Frame{
 		tag                  = lower_tag,
@@ -425,6 +455,7 @@ rw_handle_start_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 		active_text_handlers = make([dynamic]int, r.alloc),
 		append_list          = el.append_list,
 		after_list           = el.after_list,
+		ns                   = ns,
 		flags                = fflags,
 	}
 	// Ownership of lower_tag/append_list/after_list moved to `frame`.

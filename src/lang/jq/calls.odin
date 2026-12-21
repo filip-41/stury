@@ -453,7 +453,7 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 			return
 		}
 		if b.op == .Halt_Error && query.type_of(vals[0]) != .Number {
-			raise_text(m, "halt_error/1: number required")
+			_ = raise_typed(m, r.input, " halt_error/1: number required")
 			finish(m, r, .Fail)
 			return
 		}

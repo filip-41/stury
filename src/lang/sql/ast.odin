@@ -142,13 +142,14 @@ Equi_Key :: struct {
 
 @(private)
 Join_Clause :: struct {
-	kind:       Join_Kind,
-	table:      Table_Ref,
-	on:         ^Expr,
-	using_cols: []string,   // column names from `JOIN ... USING (a, b)` (desugared into `on` + coalesced in `SELECT *`)
-	equi_keys:  []Equi_Key, // extracted equi-join pairs for `query.Hash_Index`
-	residual:   ^Expr,      // remaining non-equi `ON` predicate (nil if fully covered by `equi_keys`)
-	offset:     int,
+	kind:         Join_Kind,
+	table:        Table_Ref,
+	on:           ^Expr,
+	using_cols:   []string,   // column names from `JOIN ... USING (a, b)` (desugared into `on` + coalesced in `SELECT *`)
+	using_quoted: []bool,     // parallel to `using_cols` when any column name was double-quoted
+	equi_keys:    []Equi_Key, // extracted equi-join pairs for `query.Hash_Index`
+	residual:     ^Expr,      // remaining non-equi `ON` predicate (nil if fully covered by `equi_keys`)
+	offset:       int,
 }
 
 @(private)
@@ -219,7 +220,6 @@ Window_Spec :: struct {
 	frame_end:      Frame_Bound,
 	offset:         int,
 	frame_mode:     Frame_Mode,
-	has_frame:      bool,
 	part_resolved:  bool,
 	ord_resolved:   bool,
 	frame_resolved: bool,
@@ -513,7 +513,6 @@ Expr :: struct {
 	whens:            []Case_When,   // `.Case`
 	cast_type:        Cast_Type,     // `.Cast`
 	try_cast:         bool,          // `.Cast` (`TRY_CAST` returns NULL on parse failure)
-	func_name:        string,        // `.Call` original name
 	func_kind:        Func_Kind,     // `.Call`
 	is_distinct:      bool,          // `.Call` (`COUNT(DISTINCT x)`, `ARRAY_AGG(DISTINCT x)`, `STRING_AGG(DISTINCT x, ',')`)
 	star:             bool,          // `.Call` (`COUNT(*)`)
@@ -791,4 +790,41 @@ stmt_walk :: proc(w: ^Stmt_Walker, s: ^Select_Stmt, include_branches := true, sk
 		}
 	}
 	return false
+}
+
+@(private)
+items_have_star :: proc "contextless" (items: []Select_Item, any_star := true) -> bool {
+	for item in items {
+		if item.kind == .Star || (any_star && item.kind != .Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+agg_spec_from_call :: proc "contextless" (fk: Func_Kind, args: []^Expr, star, is_distinct: bool, filter: ^Expr) -> Agg_Spec {
+	spec := Agg_Spec{is_distinct = is_distinct, filter = filter}
+	#partial switch fk {
+	case .Count:
+		if star {
+			spec.kind = .Count_Star
+		} else {
+			spec.kind = .Count
+			spec.arg = args[0]
+		}
+	case .Sum:         spec.kind, spec.arg = .Sum, args[0]
+	case .Avg:         spec.kind, spec.arg = .Avg, args[0]
+	case .Min:         spec.kind, spec.arg = .Min, args[0]
+	case .Max:         spec.kind, spec.arg = .Max, args[0]
+	case .Array_Agg:   spec.kind, spec.arg = .Array_Agg, args[0]
+	case .String_Agg:  spec.kind, spec.arg, spec.delim = .String_Agg, args[0], args[1]
+	case .Median:      spec.kind, spec.arg = .Median, args[0]
+	case .Stddev_Samp: spec.kind, spec.arg = .Stddev_Samp, args[0]
+	case .Stddev_Pop:  spec.kind, spec.arg = .Stddev_Pop, args[0]
+	case .Var_Samp:    spec.kind, spec.arg = .Var_Samp, args[0]
+	case .Var_Pop:     spec.kind, spec.arg = .Var_Pop, args[0]
+	case .Quantile:    spec.kind, spec.arg, spec.delim = .Quantile, args[0], args[1]
+	}
+	return spec
 }

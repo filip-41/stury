@@ -41,10 +41,10 @@ tty_hint_append_step :: proc(sb: ^strings.Builder, step: tape.Step) {
 @(private = "file", optimization_mode = "favor_size")
 tty_hint_format_path :: proc(prefix: []tape.Step, leaf_key: string, alloc: runtime.Allocator) -> string {
 	sb := strings.builder_make(0, 48, alloc)
-	need_dot := !engine.is_simple_ident(leaf_key)
+	need_dot := !spell.is_simple_ident(leaf_key)
 	if len(prefix) > 0 {
 		#partial switch s0 in prefix[0] {
-		case tape.Name:   need_dot = !engine.is_simple_ident(string(s0))
+		case tape.Name:   need_dot = !spell.is_simple_ident(string(s0))
 		case tape.Descend: need_dot = false
 		case:             need_dot = true
 		}
@@ -167,6 +167,9 @@ find_missing_field_suggestion :: proc(
 	doc: tape.Document
 	berr: tape.Error
 	if e.family == .Bstury {
+		if len(src) == 0 || len(src) > TTY_HINT_MAX_BYTES {
+			return "", "", false
+		}
 		doc, berr = engine.bstury_build_at(src, 0, local_ro, alloc)
 	} else {
 		if !e.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
@@ -285,5 +288,38 @@ maybe_emit_sql_csv_infer_hint :: proc(
 	if saw_cmp || (static_num_cmp && should_emit_tty_hint(o, csv_infer = true)) {
 		emitted^ = true
 		fmt.wprintln(stderr_w, CSV_INFER_HINT_MSG)
+	}
+}
+
+@(private, optimization_mode = "favor_size")
+maybe_emit_sql_arg_type_warning :: proc(
+	o: ^Options,
+	sh: ^Shared_Query_State,
+	worker: ^Query_Worker,
+	warned_mask: ^u64,
+	stderr_w: io.Writer,
+) {
+	if o == nil || !o.sql || o.explain || len(o.vars) == 0 || stderr_w.procedure == nil {
+		return
+	}
+	mask: u64
+	if worker != nil {
+		mask |= worker.sql_run.ec.param_str_num_mask
+	}
+	if sh != nil && sh.cfg != nil {
+		mask |= sync.atomic_load(&sh.cfg.sql_param_str_num_mask)
+	}
+	pending := mask &~ warned_mask^
+	if pending == 0 {
+		return
+	}
+	lim := min(len(o.vars), 64)
+	for i in 0 ..< lim {
+		bit := u64(1) << u64(i)
+		if (pending & bit) == 0 { continue }
+		vs := o.vars[i]
+		if vs.kind != .Arg { continue }
+		warned_mask^ |= bit
+		fmt.wprintf(stderr_w, "stury: warning: --arg %s binds string %q, compared against a number (strict typing: no coercion); use --argjson %s <value> for a numeric parameter\n", vs.name, vs.raw, vs.name)
 	}
 }

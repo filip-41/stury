@@ -176,4 +176,14 @@ records_members_preserve_attribute_marks :: proc(t: ^testing.T) {
 			testing.expect_value(t, attrs[1].value, "a&b")
 		}
 	}
+
+	// Deep nesting past 1024 inside kept `.Members` grows inner hook levels (G034-F01).
+	deep_src := transmute([]u8)strings.concatenate({"<wrap>", strings.repeat("<span>", 1100, context.temp_allocator), strings.repeat("</span>", 1100, context.temp_allocator), "</wrap>"}, context.temp_allocator)
+	dr := html.records_open(deep_src, .Members, .Fragment, {budget = {depth = 2048}}, path[:])
+	defer tape.destroy(&dr)
+	d_rec: [1]tape.Record
+	d_doc: [1]tape.Document
+	testing.expect_value(t, html.records_scan(&dr, &demand, d_rec[:], d_doc[:], {}, context.temp_allocator), 1)
+	defer tape.destroy(&d_doc[0])
+	testing.expect(t, dr.err == nil && d_rec[0].err == nil)
 }

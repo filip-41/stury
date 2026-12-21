@@ -5,7 +5,6 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // Arrow IPC field validation: depth, validity bitmaps, `null_count`, fixed widths,
 // monotonic in-bounds offsets, UTF-8 validity, temporal/decimal formatting, and `.Refuse` Map duplicate keys.
@@ -45,6 +44,7 @@ validate_field_data :: proc(
 	allocator: runtime.Allocator,
 	zdec: ^zstd.Decoder,
 	dups: tape.Duplicates = .Last,
+	seed := u64(0),
 ) -> tape.Error {
 	stack_bufs: [64]Buf_Span = ---
 	bufs: []Buf_Span
@@ -52,7 +52,7 @@ validate_field_data :: proc(
 	if len(rb.buffers) <= len(stack_bufs) {
 		bufs = stack_bufs[:len(rb.buffers)]
 	} else {
-		hb, aerr := alloc_slice(Buf_Span, len(rb.buffers), allocator)
+		hb, aerr := tape.alloc_slice(Buf_Span, len(rb.buffers), allocator)
 		if aerr != nil {
 			return aerr
 		}
@@ -83,9 +83,9 @@ validate_field_data :: proc(
 		raw_bufs    = rb.buffers,
 		bufs        = bufs,
 	}
-	validate_prepared_field(backing, fld, &bd, co.node_lo, co.buf_lo, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator) or_return
+	validate_prepared_field(backing, fld, &bd, co.node_lo, co.buf_lo, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator, seed = seed) or_return
 	if field_needs_format(fld) {
-		format_field_into_slab(backing, nil, fld, &bd, co.node_lo, co.buf_lo) or_return
+		format_field_into_slab(backing, nil, fld, &bd, co.node_lo, co.buf_lo, steps = steps, budget = budget) or_return
 	}
 	return nil
 }
@@ -103,6 +103,7 @@ validate_map_no_dup_keys_prepared :: proc(
 	budget: tape.Budget,
 	steps: ^u64,
 	allocator: runtime.Allocator,
+	seed: u64,
 ) -> tape.Error {
 	if map_len == 0 || k_ni < 0 || k_ni >= len(bd.nodes) || k_bi + 2 >= len(bd.bufs) {
 		return nil
@@ -111,9 +112,10 @@ validate_map_no_dup_keys_prepared :: proc(
 	kdat_span := bd.bufs[k_bi + 2]
 	seen := make([dynamic]tape.Token, allocator)
 	defer delete(seen)
-	spill := make([dynamic]build.Dup_Slot, allocator)
+	spill := make([dynamic]u32, allocator)
 	defer delete(spill)
-	small_tab: [64]build.Dup_Slot = ---
+	small_slots: [64]u32 = ---
+	@(static, rodata) lax_fmt := tape.Format{same_text = tape.lax_same_text, key_hash = tape.lax_key_hash}
 	for r in 0 ..< map_len {
 		if !bit_is_valid(backing, map_val_span, r) {
 			continue
@@ -127,44 +129,51 @@ validate_map_no_dup_keys_prepared :: proc(
 		if ent_n <= 1 {
 			continue
 		}
-		if budget.steps > 0 && steps != nil {
-			steps^ += u64(ent_n)
-			if steps^ > budget.steps {
-				return tape.Exceeded{at = bd.body_offset, kind = .Steps}
-			}
+		if steps != nil {
+			tape.step_charge(steps, budget.steps, u64(ent_n), bd.body_offset) or_return
 		}
-		clear(&seen)
-		if budget.memory > 0 && u64(ent_n) * size_of(tape.Token) > budget.memory {
+		slots_len, sok := tape.tabular_slots_len(ent_n)
+		if !sok {
 			return tape.Exceeded{at = bd.body_offset, kind = .Memory}
 		}
-		tab, terr := build.dup_table_init(small_tab[:], &spill, ent_n, budget.memory, bd.body_offset)
-		if terr != nil { return terr }
-		mask := u32(len(tab) - 1)
+		if budget.memory > 0 && u64(ent_n) * size_of(tape.Token) + u64(slots_len) * size_of(u32) > budget.memory {
+			return tape.Exceeded{at = bd.body_offset, kind = .Memory}
+		}
+		clear(&seen)
+		if ent_n > cap(seen) {
+			non_zero_reserve(&seen, ent_n) or_return
+		}
+		slots: []u32
+		if slots_len <= len(small_slots) {
+			slots = small_slots[:slots_len]
+		} else {
+			if slots_len > cap(spill) {
+				non_zero_reserve(&spill, slots_len) or_return
+			}
+			resize(&spill, slots_len) or_return
+			slots = spill[:slots_len]
+		}
+		if slots_len > 0 {
+			runtime.mem_zero(raw_data(slots), slots_len * size_of(u32))
+		}
 		for ei := int(lo); ei < int(hi); ei += 1 {
 			ktok, _, kerr := scalar_node_for_cell(backing, key_fld, bd, k_ni, k_bi, ei, lax_utf8)
 			if kerr != nil { return kerr }
-			dup_at := batch_buf_src_off(bd, k_bi)
 			if ktok.kind == .Null {
 				// Match `emit_value_nodes`, which materializes null Map keys as empty string `""`.
 				ktok = {kind = .String, role = .Key}
 			} else {
 				ktok.role = .Key
+			}
+			append(&seen, ktok) or_return
+		}
+		if rep := tape.fill_tabular_slots(backing, &lax_fmt, seen[:], slots, seed); rep >= 0 {
+			ktok := seen[rep]
+			dup_at := batch_buf_src_off(bd, k_bi)
+			if bit_is_valid(backing, bd.bufs[k_bi], int(lo) + rep) {
 				dup_at = batch_utf8_src_off(bd, k_bi + 2, ktok.lo - kdat_span.lo)
 			}
-			h := tape.lax_key_hash(backing, ktok)
-			slot := h & mask
-			for {
-				sl := tab[slot]
-				if sl.ref == 0 {
-					if _, aerr := append(&seen, ktok); aerr != nil { return aerr }
-					tab[slot] = {hash = h, ref = tape.Node_Index(len(seen))}
-					break
-				}
-				if sl.hash == h && tape.lax_same_text(backing, seen[sl.ref - 1], backing, ktok) {
-					return fault_at(dup_at, .Duplicate_Column)
-				}
-				slot = (slot + 1) & mask
-			}
+			return fault_at(dup_at, .Duplicate_Column)
 		}
 	}
 	return nil
@@ -260,6 +269,7 @@ validate_prepared_field :: proc(
 	steps: ^u64 = nil,
 	depth := u64(2),
 	allocator := context.allocator,
+	seed := u64(0),
 ) -> tape.Error {
 	max_depth := tape.read_depth({budget = budget})
 	if depth > max_depth {
@@ -269,7 +279,7 @@ validate_prepared_field :: proc(
 		return fault_at(bd.body_offset, .Bad_Batch)
 	}
 	fn := bd.nodes[node_lo]
-	if fn.length < 0 || fn.null_count < 0 || fn.null_count > fn.length || fn.length > i64(max(int)) {
+	if fn.length < 0 || fn.null_count < -1 || fn.null_count > fn.length || fn.length > i64(max(int)) {
 		return fault_at(bd.body_offset, .Bad_Batch)
 	}
 	if budget.steps > 0 && steps != nil {
@@ -305,33 +315,37 @@ validate_prepared_field :: proc(
 		}
 		return nil
 	case .Utf8, .Binary:
+		if budget.steps > 0 && steps != nil { tape.step_charge(steps, budget.steps, u64(fn.length), bd.body_offset) or_return }
 		return validate_utf8_offsets(i32le, backing, bd, buf_lo, vspan, bd.bufs[buf_lo + 1], bd.bufs[buf_lo + 2], fn.length, check_utf8 && fld.kind == .Utf8 && !lax_utf8)
 	case .Large_Utf8, .Large_Binary:
+		if budget.steps > 0 && steps != nil { tape.step_charge(steps, budget.steps, u64(fn.length), bd.body_offset) or_return }
 		return validate_utf8_offsets(i64le, backing, bd, buf_lo, vspan, bd.bufs[buf_lo + 1], bd.bufs[buf_lo + 2], fn.length, check_utf8 && fld.kind == .Large_Utf8 && !lax_utf8)
 	case .List, .Map:
 		if len(fld.children) != 1 || node_lo + 1 >= len(bd.nodes) {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
+		if budget.steps > 0 && steps != nil { tape.step_charge(steps, budget.steps, u64(fn.length), bd.body_offset) or_return }
 		ospan := bd.bufs[buf_lo + 1]
 		if _, _, ok := validate_offsets(i32le, backing, ospan, fn.length, bd.nodes[node_lo + 1].length); !ok {
 			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
 		}
-		validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 2, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator) or_return
+		validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 2, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator, seed) or_return
 		if fld.kind == .Map && dups == .Refuse && map_is_string_keyed(fld) {
 			prev_utf8 := bd.utf8_checked
 			bd.utf8_checked = check_utf8 && !lax_utf8
 			defer bd.utf8_checked = prev_utf8
-			validate_map_no_dup_keys_prepared(backing, bd, vspan, ospan, int(fn.length), &fld.children[0].children[0], node_lo + 2, buf_lo + 3, lax_utf8, budget, steps, allocator) or_return
+			validate_map_no_dup_keys_prepared(backing, bd, vspan, ospan, int(fn.length), &fld.children[0].children[0], node_lo + 2, buf_lo + 3, lax_utf8, budget, steps, allocator, seed) or_return
 		}
 		return nil
 	case .Large_List:
 		if len(fld.children) != 1 || node_lo + 1 >= len(bd.nodes) {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
+		if budget.steps > 0 && steps != nil { tape.step_charge(steps, budget.steps, u64(fn.length), bd.body_offset) or_return }
 		if _, _, ok := validate_offsets(i64le, backing, bd.bufs[buf_lo + 1], fn.length, bd.nodes[node_lo + 1].length); !ok {
 			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
 		}
-		return validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 2, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator)
+		return validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 2, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator, seed)
 	case .Fixed_Size_List:
 		if len(fld.children) != 1 || node_lo + 1 >= len(bd.nodes) || fld.bit_width < 0 {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
@@ -340,12 +354,12 @@ validate_prepared_field :: proc(
 		if lsz > 0 && (fn.length > max(i64) / lsz || fn.length * lsz > bd.nodes[node_lo + 1].length) {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
-		return validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 1, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator)
+		return validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 1, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator, seed)
 	case .Struct:
 		c_ni := node_lo + 1
 		c_bi := buf_lo + 1
 		for &cf in fld.children {
-			validate_prepared_field(backing, &cf, bd, c_ni, c_bi, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator) or_return
+			validate_prepared_field(backing, &cf, bd, c_ni, c_bi, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator, seed) or_return
 			cn, cb := field_layout_counts(&cf)
 			c_ni += cn
 			c_bi += cb

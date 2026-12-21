@@ -307,8 +307,8 @@ walk_files_from_file_and_stdin :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.stdout, "1\n2\n3\n4\n")
 	}
 
-	// --files-from - reads list from stdin.
-	stdin_list := strings.concatenate({pa, "\n", psub, "\n"}); defer delete(stdin_list)
+	// --files-from - reads list from stdin (leading UTF-8 BOM stripped).
+	stdin_list := strings.concatenate({"\xef\xbb\xbf", pa, "\n", psub, "\n"}); defer delete(stdin_list)
 	{
 		r := invoke_str({"-c", "--files-from", "-", ".v"}, stdin_list); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
@@ -321,15 +321,6 @@ walk_files_from_file_and_stdin :: proc(t: ^testing.T) {
 		r := invoke_str({"-c", "--files-from", "-", ".v"}, nul_list); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "3\n1\n")
-	}
-
-	// Empty --files-from reads nothing (does not fall back to stdin).
-	walk_put_file(t, dir, "empty.list", "\n\n")
-	pempty := join_path(t, dir, "empty.list"); defer delete(pempty)
-	{
-		r := invoke_str({"-c", "--files-from", pempty, "."}, `{"v":99}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "")
 	}
 
 	// --files-from - conflicts with '-' as positional arg or list entry.

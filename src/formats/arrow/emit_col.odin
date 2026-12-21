@@ -10,32 +10,6 @@ import "stury:lib/core/tape"
 @(private)
 FLAT_CHUNK_ROWS :: 1024
 
-@(private, require_results)
-arrow_field_date_kind :: proc "contextless" (fld: ^Field) -> tape.Date_Kind {
-	#partial switch fld.kind {
-	case .Date:
-		return .Local_Date
-	case .Time:
-		return .Local_Time
-	case .Timestamp:
-		return .Datetime if len(fld.timezone) > 0 else .Local_Datetime
-	}
-	return .None
-}
-
-@(private, require_results)
-field_has_dates :: proc "contextless" (f: ^Field) -> bool {
-	if arrow_field_date_kind(f) != .None {
-		return true
-	}
-	for &c in f.children {
-		if field_has_dates(&c) {
-			return true
-		}
-	}
-	return false
-}
-
 // Validates and unpacks the `(offsets, text)` slab layout for a pre-formatted Date/Time/Timestamp/Decimal column.
 @(private, require_results)
 formatted_slab_layout :: #force_inline proc "contextless" (
@@ -56,7 +30,7 @@ formatted_slab_layout :: #force_inline proc "contextless" (
 	text_base = fspan.lo + offs_bytes
 	text_max = fspan.n - offs_bytes
 	if fld.kind == .Decimal {
-		kind, sp = .Number, NUM_TEXT | tape.BINARY_NUM_TEXT
+		kind, sp = .Number, tape.BIN_NUM_TEXT | tape.BINARY_NUM_TEXT
 	} else {
 		kind, sp = .String, tape.date_bits(arrow_field_date_kind(fld))
 	}
@@ -120,7 +94,7 @@ fill_flat_column :: proc "contextless" (
 		has_nulls := val_span.n != 0
 		w := u64(fixed_byte_width(fld))
 		vspan := bd.bufs[buf_lo + 1]
-		if w == 0 || u128(u64(r_hi)) * u128(w) > u128(vspan.n) {
+		if w == 0 || u64(r_hi) > vspan.n / w {
 			return fill_flat_column_fallback(backing, fld, bd, node_lo, buf_lo, r_lo, r_hi, dst, stride, lax_utf8)
 		}
 		sp := number_spelling_for(fld)

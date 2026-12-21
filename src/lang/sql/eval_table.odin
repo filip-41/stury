@@ -109,7 +109,55 @@ embed_row_emit_cb :: proc(d: rawptr, v: query.Value) -> bool {
 }
 
 @(private)
-run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, out: ^[dynamic]query.Value, filter: ^Expr = nil) -> query.Run_End {
+embed_run_finish :: proc(run: ^Run, ectx: ^Embed_Row_Emit_Ctx, eend: query.Run_End) -> query.Run_End {
+	if run.h.tainted || ectx.tainted { return .Tainted }
+	if ectx.oom { run.err_msg = "memory budget exceeded"; return .Exceeded }
+	if ectx.end != .Done { return ectx.end }
+	if eend != .Done && eend != .Stopped { return eend }
+	return .Done
+}
+
+@(private)
+append_array_elems :: proc(run: ^Run, target: query.Value, out: ^[dynamic]query.Value) -> query.Run_End {
+	h := run.h
+	cur, cst := query.cursor_open(h, target)
+	if h.tainted || cst != .Ok {
+		query.cursor_close(&cur)
+		return .Tainted if h.tainted else map_heap_end(h)
+	}
+	defer query.cursor_close(&cur)
+	for {
+		if !tick_step(&run.ec) {
+			return run.ec.end
+		}
+		k, elem, more, nst := query.cursor_next(h, &cur)
+		query.release(h, k)
+		if h.tainted || nst != .Ok {
+			query.release(h, elem)
+			return .Tainted if h.tainted else map_heap_end(h)
+		}
+		if !more {
+			break
+		}
+		if _, aerr := append(out, elem); aerr != nil {
+			query.release(h, elem)
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+	}
+	return .Done
+}
+
+@(private)
+run_table_embed_on_value :: proc(
+	run: ^Run,
+	tbl: Table_Ref,
+	base: query.Value,
+	out: ^[dynamic]query.Value,
+	filter: ^Expr = nil,
+	emit: query.Emit_Proc = nil,
+	data: rawptr = nil,
+) -> query.Run_End {
 	h := run.h
 	src_in := query.retain(base)
 	if tbl.embed_src != nil && len(tbl.embed_src.path) > 0 {
@@ -125,23 +173,23 @@ run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, o
 		filter   = filter,
 		wrap_col = tbl.col_aliases[0] if len(tbl.col_aliases) == 1 else "",
 		dst      = out,
+		emit     = emit,
+		data     = data,
 		end      = .Done,
 	}
-	eend := run_embed_program(&run.ec, tbl.embed_idx, src_in, max_outputs = 0, emit = embed_row_emit_cb, emit_data = &ectx)
-	if h.tainted || ectx.tainted {
-		return .Tainted
+	stream_embed_raw_cb :: proc(d: rawptr, v: query.Value) -> bool {
+		c := (^Embed_Row_Emit_Ctx)(d)
+		end := run_row(c.run, v, c.emit, c.data)
+		query.release(c.run.h, v)
+		if end != .Done {
+			c.end = end
+			return false
+		}
+		return true
 	}
-	if ectx.oom {
-		run.err_msg = "memory budget exceeded"
-		return .Exceeded
-	}
-	if ectx.end != .Done {
-		return ectx.end
-	}
-	if eend != .Done && eend != .Stopped {
-		return eend
-	}
-	return .Done
+	cb := stream_embed_raw_cb if (out == nil && filter == nil && len(tbl.col_aliases) != 1) else embed_row_emit_cb
+	eend := run_embed_program(&run.ec, tbl.embed_idx, src_in, max_outputs = 0, emit = cb, emit_data = &ectx)
+	return embed_run_finish(run, &ectx, eend)
 }
 
 @(private)
@@ -195,39 +243,11 @@ collect_table_rows :: proc(
 			}
 			unwrap_arr := (!run.main_is_framed || len(tbl.path) > 0) && query.type_of(target) == .Array
 			if unwrap_arr {
-				cur, cst := query.cursor_open(h, target)
-				if h.tainted || cst != .Ok {
-					query.cursor_close(&cur)
-					query.release(h, target)
-					return .Tainted if h.tainted else map_heap_end(h)
-				}
-				for {
-					if !tick_step(&run.ec) {
-						query.cursor_close(&cur)
-						query.release(h, target)
-						return run.ec.end
-					}
-					k, elem, more, nst := query.cursor_next(h, &cur)
-					query.release(h, k)
-					if h.tainted || nst != .Ok {
-						query.release(h, elem)
-						query.cursor_close(&cur)
-						query.release(h, target)
-						return .Tainted if h.tainted else map_heap_end(h)
-					}
-					if !more {
-						break
-					}
-					if _, aerr := append(out, elem); aerr != nil {
-						query.release(h, elem)
-						query.cursor_close(&cur)
-						query.release(h, target)
-						run.err_msg = "memory budget exceeded"
-						return .Exceeded
-					}
-				}
-				query.cursor_close(&cur)
+				aend := append_array_elems(run, target, out)
 				query.release(h, target)
+				if aend != .Done {
+					return aend
+				}
 			} else if target.kind != .Absent {
 				if _, aerr := append(out, target); aerr != nil {
 					query.release(h, target)
@@ -413,31 +433,7 @@ collect_table_rows :: proc(
 		}
 		defer query.release(h, target)
 		if query.type_of(target) == .Array {
-			cur, cst := query.cursor_open(h, target)
-			if h.tainted || cst != .Ok {
-				query.cursor_close(&cur)
-				return .Tainted if h.tainted else map_heap_end(h)
-			}
-			defer query.cursor_close(&cur)
-			for {
-				if !tick_step(&run.ec) {
-					return run.ec.end
-				}
-				k, elem, more, nst := query.cursor_next(h, &cur)
-				query.release(h, k)
-				if h.tainted || nst != .Ok {
-					query.release(h, elem)
-					return .Tainted if h.tainted else map_heap_end(h)
-				}
-				if !more {
-					break
-				}
-				if _, aerr := append(out, elem); aerr != nil {
-					query.release(h, elem)
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
-				}
-			}
+			return append_array_elems(run, target, out)
 		} else if !is_sql_null(target) {
 			tv := query.retain(target)
 			if _, aerr := append(out, tv); aerr != nil {

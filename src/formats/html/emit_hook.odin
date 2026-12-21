@@ -65,55 +65,71 @@ count_skipped_objects :: proc(e: ^Emitter($H, $LAX), root: u32) {
 	}
 }
 
-@(private = "file")
-emit_levels_check :: #force_inline proc(
-	e: ^Emitter($H, $LAX),
+@(private)
+ensure_levels :: #force_inline proc(
+	h: ^$H,
+	regs: ^hook.Regs,
+	open_depth: int,
+	held_levels: ^int,
+	rooms: ^uintptr,
+	keeping: bool,
 	lo: u64,
 ) -> bool {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	when .Levels in C {
-		if e.open_depth >= e.held_levels {
-			return emit_levels_grow(e, lo)
+		if open_depth >= held_levels^ {
+			return levels_grow_for(h, regs, open_depth, held_levels, rooms, keeping, lo)
 		}
 	}
 	return true
 }
 
-@(private = "file", cold)
-emit_levels_grow :: #force_no_inline proc(
-	e: ^Emitter($H, $LAX),
+@(private, cold)
+levels_grow_for :: #force_no_inline proc(
+	h: ^$H,
+	regs: ^hook.Regs,
+	open_depth: int,
+	held_levels: ^int,
+	rooms: ^uintptr,
+	keeping: bool,
 	lo: u64,
 ) -> bool {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	want := max(e.held_levels * 2, e.open_depth + 1)
-	when .Levels in C {
-		when .Keeps in C {
-			if e.keep != 0 {
-				K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-				Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-				IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-				when .Levels in IC {
-					inner := (^Inner)(hook.keeps_inner(e.h))
-					if !hook.levels_grow(inner, want, &e.regs, lo) {
-						return false
-					}
-					e.held_levels = hook.levels_held(inner)
-					when .Rooms in IC {
-						e.rooms = hook.rooms_end(inner)
-					}
-					return true
+	want := max(held_levels^ * 2, open_depth + 1)
+	when .Keeps in C {
+		if keeping {
+			K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
+			Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
+			IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
+			when .Levels in IC {
+				inner := (^Inner)(hook.keeps_inner(h))
+				if !hook.levels_grow(inner, want, regs, lo) {
+					return false
+				}
+				held_levels^ = hook.levels_held(inner)
+				when .Rooms in IC {
+					rooms^ = hook.rooms_end(inner)
 				}
 			}
-		}
-		if !hook.levels_grow(e.h, want, &e.regs, lo) {
-			return false
-		}
-		e.held_levels = hook.levels_held(e.h)
-		when .Rooms in C {
-			e.rooms = hook.rooms_end(e.h)
+			return true
 		}
 	}
+	if !hook.levels_grow(h, want, regs, lo) {
+		return false
+	}
+	held_levels^ = hook.levels_held(h)
+	when .Rooms in C {
+		rooms^ = hook.rooms_end(h)
+	}
 	return true
+}
+
+@(private = "file")
+emit_levels_check :: #force_inline proc(
+	e: ^Emitter($H, $LAX),
+	lo: u64,
+) -> bool {
+	return ensure_levels(e.h, &e.regs, e.open_depth, &e.held_levels, &e.rooms, e.keep != 0, lo)
 }
 
 // Delivers `tok` to `h`'s inner keep hook after growing its room if needed; returns `(action, no_memory)`.
@@ -141,18 +157,6 @@ keeps_deliver :: #force_inline proc(
 		regs^, act = hook.keeps_give(h, regs^, tok, false)
 	}
 	return act, false
-}
-
-@(private)
-give_fact :: #force_inline proc(
-	e: ^Emitter($H, $LAX),
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-	kind: tape.Kind,
-	role: tape.Role,
-	lo, n: u64,
-	spelling: u16 = 0,
-) -> hook.Action {
-	return give(e, on, kind, role, lo, n, spelling, 0)
 }
 
 @(private)
@@ -284,6 +288,15 @@ give :: proc(
 						e.stopped = true
 						e.hi = lo + n
 						return .Stop
+					}
+					// Refresh `held_levels`/`rooms` from the inner hook (matching `records.odin`).
+					K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
+					Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
+					IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
+					when .Levels in IC || .Rooms in IC {
+						inner := (^Inner)(hook.keeps_inner(e.h))
+						when .Levels in IC { e.held_levels = hook.levels_held(inner) }
+						when .Rooms in IC { e.rooms = hook.rooms_end(inner) }
 					}
 					return .Next
 				}

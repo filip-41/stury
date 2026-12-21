@@ -9,6 +9,35 @@ import ops_write "stury:lib/ops/write"
 
 // XLSX (Office Open XML) archive and worksheet XML emission.
 
+@(private = "file")
+XML_DECL :: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+
+@(private = "file", require_results)
+append_a1_ref :: proc(dst: ^[dynamic]u8, col, row: int) -> runtime.Allocator_Error {
+	ref_buf: [24]u8
+	letters := col_index_to_letters(col, ref_buf[:8])
+	k := len(letters)
+	k += spell.put_i64(raw_data(ref_buf[k:]), i64(row))
+	_, err := append(dst, ..ref_buf[:k])
+	return err
+}
+
+@(private = "file", require_results)
+xlsx_write_sheet_header :: proc(dst: ^[dynamic]u8, cols, rows: int, flags: Sheet_Flags, no_header: bool) -> runtime.Allocator_Error {
+	append_str(dst, XML_DECL +
+		`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
+		`xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`) or_return
+	if cols > 0 && rows > 0 {
+		append_str(dst, `<dimension ref="A1:`) or_return
+		append_a1_ref(dst, cols - 1, rows) or_return
+		append_str(dst, `"/>`) or_return
+	}
+	if .Freeze_Header in flags && !no_header {
+		append_str(dst, `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`) or_return
+	}
+	return nil
+}
+
 @(private)
 Xlsx_Write_Comment :: struct {
 	col:  int,
@@ -60,7 +89,7 @@ xlsx_shared_intern :: proc(sw: ^Xlsx_Shared_Writer, s: string) -> (idx: int, err
 
 @(private = "file", require_results)
 xlsx_encode_shared_strings_xml :: proc(dst: ^[dynamic]u8, sw: ^Xlsx_Shared_Writer) -> runtime.Allocator_Error {
-	append_str(dst, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+	append_str(dst, XML_DECL +
 		`<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="`) or_return
 	append_int(dst, sw.total_refs) or_return
 	append_str(dst, `" uniqueCount="`) or_return
@@ -156,16 +185,12 @@ xlsx_validate_sheet_names :: proc(sheets: []Write_Sheet, allocator: runtime.Allo
 
 @(private, require_results)
 xlsx_encode_comments_xml :: proc(dst: ^[dynamic]u8, comments: []Xlsx_Write_Comment) -> runtime.Allocator_Error {
-	append_str(dst, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+	append_str(dst, XML_DECL +
 		`<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
 		`<authors><author/></authors><commentList>`) or_return
 	for cm in comments {
-		ref_buf: [24]u8
-		letters := col_index_to_letters(cm.col, ref_buf[:8])
-		k := len(letters)
-		k += spell.put_i64(raw_data(ref_buf[k:]), i64(cm.row))
 		append_str(dst, `<comment ref="`) or_return
-		append(dst, ..ref_buf[:k]) or_return
+		append_a1_ref(dst, cm.col, cm.row) or_return
 		if needs_xml_space_preserve(cm.text) {
 			append_str(dst, `" authorId="0"><text><t xml:space="preserve">`) or_return
 		} else {
@@ -193,11 +218,8 @@ write_xlsx_zip :: proc(
 	scratch, scerr := make([dynamic]u8, 0, 256, allocator)
 	if scerr != nil { return scerr }
 	defer delete(scratch)
-	f_scratch, fserr := make([dynamic]u8, 0, 64 if len(doc.facts) > 0 else 0, allocator)
-	if fserr != nil { return fserr }
-	defer delete(f_scratch)
-	c_scratch, cserr := make([dynamic]u8, 0, 64 if len(doc.facts) > 0 else 0, allocator)
-	if cserr != nil { return cserr }
+	c_scratch: [dynamic]u8
+	c_scratch.allocator = allocator
 	defer delete(c_scratch)
 
 	// Native date cells spell as Excel serials under three fixed styles (date `s=1`, time `s=2`,
@@ -261,7 +283,7 @@ write_xlsx_zip :: proc(
 			per_sheet_links[si].allocator = allocator
 			xlsx_encode_worksheet(
 				&preencoded[si], doc, &ws, si, sm_ptr, no_header, flags, &sw if use_shared else nil,
-				&scratch, &f_scratch, &c_scratch, &per_sheet_comments[si], &per_sheet_links[si],
+				&scratch, &c_scratch, &per_sheet_comments[si], &per_sheet_links[si],
 				dropped_date_tag, allocator,
 			) or_return
 		}
@@ -287,7 +309,7 @@ write_xlsx_zip :: proc(
 
 	// 1. `[Content_Types].xml`
 	clear(&xml_buf)
-	append_str(&xml_buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+	append_str(&xml_buf, XML_DECL +
 		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
 		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
 		`<Default Extension="xml" ContentType="application/xml"/>` +
@@ -312,7 +334,7 @@ write_xlsx_zip :: proc(
 	zip_writer_add(&zw, "[Content_Types].xml", xml_buf[:], true) or_return
 
 	// 2. `_rels/.rels`
-	RELS_ROOT :: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+	RELS_ROOT :: XML_DECL +
 		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
 		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
 		`</Relationships>`
@@ -320,7 +342,7 @@ write_xlsx_zip :: proc(
 
 	// 3. `xl/workbook.xml`
 	clear(&xml_buf)
-	append_str(&xml_buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+	append_str(&xml_buf, XML_DECL +
 		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
 		`xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>`) or_return
 	for &ws, i in sheets {
@@ -337,7 +359,7 @@ write_xlsx_zip :: proc(
 
 	// 4. `xl/_rels/workbook.xml.rels`
 	clear(&xml_buf)
-	append_str(&xml_buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+	append_str(&xml_buf, XML_DECL +
 		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`) or_return
 	next_rid := 1
 	for i in 0 ..< len(sheets) {
@@ -365,7 +387,7 @@ write_xlsx_zip :: proc(
 
 	// 4b. `xl/styles.xml` (only when a dated document needs date number formats).
 	if emit_styles {
-		XLSX_STYLES :: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		XLSX_STYLES :: XML_DECL +
 			`<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
 			`<fonts count="1"><font/></fonts>` +
 			`<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>` +
@@ -410,7 +432,7 @@ write_xlsx_zip :: proc(
 			sheet_data = preencoded[si][:]
 		} else {
 			clear(&xml_buf)
-			xlsx_encode_worksheet(&xml_buf, doc, &ws, si, sm_ptr, no_header, flags, nil, &scratch, &f_scratch, &c_scratch, nil, nil, dropped_date_tag, allocator) or_return
+			xlsx_encode_worksheet(&xml_buf, doc, &ws, si, sm_ptr, no_header, flags, nil, &scratch, &c_scratch, nil, nil, dropped_date_tag, allocator) or_return
 			sheet_data = xml_buf[:]
 		}
 
@@ -438,7 +460,7 @@ write_xlsx_zip :: proc(
 		}
 		if has_sh_comments || has_ext_links {
 			clear(&xml_buf)
-			append_str(&xml_buf, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+			append_str(&xml_buf, XML_DECL +
 				`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`) or_return
 			if has_sh_comments {
 				append_str(&xml_buf, `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments`) or_return
@@ -491,7 +513,7 @@ xlsx_encode_worksheet :: proc(
 	no_header: bool,
 	flags: Sheet_Flags,
 	sw: ^Xlsx_Shared_Writer,
-	scratch, f_scratch, c_scratch: ^[dynamic]u8,
+	scratch, c_scratch: ^[dynamic]u8,
 	comments: ^[dynamic]Xlsx_Write_Comment,
 	links: ^[dynamic]Xlsx_Write_Link,
 	dropped_date_tag: ^bool,
@@ -525,155 +547,56 @@ xlsx_encode_worksheet :: proc(
 	}
 
 	if !need_widths {
-		append_str(dst, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-			`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
-			`xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`) or_return
-		if dim_cols > 0 && dim_rows > 0 {
-			ref_buf: [24]u8
-			letters := col_index_to_letters(dim_cols - 1, ref_buf[:8])
-			k := len(letters)
-			k += spell.put_i64(raw_data(ref_buf[k:]), i64(dim_rows))
-			append_str(dst, `<dimension ref="A1:`) or_return
-			append(dst, ..ref_buf[:k]) or_return
-			append_str(dst, `"/>`) or_return
-		}
-		if .Freeze_Header in flags && !no_header {
-			append_str(dst, `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`) or_return
-		}
+		xlsx_write_sheet_header(dst, dim_cols, dim_rows, flags, no_header) or_return
 		append_str(dst, `<sheetData>`) or_return
 	}
 
-	r := tape.Reader{doc = doc}
-	row_num := 1
-	max_cols := 0
-	has_facts := len(doc.facts) > 0
-
-	plain_cells := !has_facts && sw == nil && widths_ptr == nil
-	switch ws.kind {
-	case .Empty:
-	case .Tabular:
-		max_cols = ws.ncols
-		if !no_header && len(ws.headers) > 0 {
-			xlsx_append_row_open(body_dst, row_num) or_return
-			for h, ci in ws.headers {
-				if widths_ptr != nil { note_col_width(widths_ptr, ci, utf8.rune_count_in_string(h)) }
-				xlsx_append_str_cell(body_dst, ci, row_num, h, sw) or_return
-			}
-			append_str(body_dst, `</row>`) or_return
-			row_num += 1
-		}
-		stride := ws.ncols + 1
-		for ri in 0 ..< ws.nrows {
-			row_at := ws.first_row + tape.Node_Index(ri * stride)
-			if doc.nodes[row_at].kind != .Object {
-				return ops_write.Refused{row_at, .Not_A_Table}
-			}
-			if doc.nodes[row_at].spelling & tape.CONTAINER_PARTIAL != 0 {
-				return ops_write.Refused{row_at, .Partial}
-			}
-			xlsx_append_row_open(body_dst, row_num) or_return
-			if plain_cells {
-				for ci in 0 ..< ws.ncols {
-					vn := row_at + 1 + tape.Node_Index(ci)
-					if doc.nodes[vn].kind == .Null { continue }
-					xlsx_append_node_cell_plain(body_dst, doc, ci, row_num, vn, scratch, dropped_date_tag) or_return
-				}
-			} else {
-				for ci in 0 ..< ws.ncols {
-					vn := row_at + 1 + tape.Node_Index(ci)
-					if !has_facts && doc.nodes[vn].kind == .Null {
-						continue
-					}
-					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
-					xlsx_append_node_cell(body_dst, doc, ci, row_num, vn, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator, dcol, drow) or_return
-				}
-			}
-			append_str(body_dst, `</row>`) or_return
-			row_num += 1
-		}
-
-	case .Objects:
-		max_cols = len(ws.headers)
-		if !no_header && len(ws.headers) > 0 {
-			xlsx_append_row_open(body_dst, row_num) or_return
-			for h, ci in ws.headers {
-				if widths_ptr != nil { note_col_width(widths_ptr, ci, utf8.rune_count_in_string(h)) }
-				xlsx_append_str_cell(body_dst, ci, row_num, h, sw) or_return
-			}
-			append_str(body_dst, `</row>`) or_return
-			row_num += 1
-		}
-		col_map, cmerr := make_col_map(ws.headers[:], allocator)
-		if cmerr != nil { return cmerr }
-		defer delete(col_map)
-		row_vals, rverr := make([]tape.Node_Index, len(ws.headers), allocator)
-		if rverr != nil { return rverr }
-		defer delete(row_vals, allocator)
-
-		for row_at, ri in ws.rows {
-			fill_object_row_vals(doc, row_at, col_map, row_vals, scratch, allocator) or_return
-
-			xlsx_append_row_open(body_dst, row_num) or_return
-			for ci in 0 ..< len(row_vals) {
-				vn := row_vals[ci]
-				if vn == tape.NO_NODE || (!has_facts && doc.nodes[vn].kind == .Null) {
-					continue
-				}
-				if plain_cells {
-					xlsx_append_node_cell_plain(body_dst, doc, ci, row_num, vn, scratch, dropped_date_tag) or_return
-				} else {
-					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
-					xlsx_append_node_cell(body_dst, doc, ci, row_num, vn, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator, dcol, drow) or_return
-				}
-			}
-			append_str(body_dst, `</row>`) or_return
-			row_num += 1
-		}
-
-	case .Arrays:
-		for row_at, ri in ws.rows {
-			xlsx_append_row_open(body_dst, row_num) or_return
-			c, p, cerr := tape.children(r, row_at, allocator)
-			if cerr != nil { return cerr }
-			if p != .Found { return ops_write.Refused{row_at, .Partial} }
-			defer tape.destroy_children(&c)
-			ci := 0
-			for {
-				_, val_n, cp := tape.next_child(r, &c)
-				if cp == .Missing { break }
-				if cp != .Found { return ops_write.Refused{row_at, .Partial} }
-				if has_facts || doc.nodes[val_n].kind != .Null {
-					if plain_cells {
-						xlsx_append_node_cell_plain(body_dst, doc, ci, row_num, val_n, scratch, dropped_date_tag) or_return
-					} else {
-						dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
-						xlsx_append_node_cell(body_dst, doc, ci, row_num, val_n, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator, dcol, drow) or_return
-					}
-				}
-				ci += 1
-			}
-			if ci > max_cols { max_cols = ci }
-			append_str(body_dst, `</row>`) or_return
-			row_num += 1
-		}
+	Xlsx_Row_Ctx :: struct {
+		sheet_idx:        int,
+		sm:               ^tape.Sheet_Map_View,
+		sw:               ^Xlsx_Shared_Writer,
+		widths:           ^[dynamic]int,
+		scratch:          ^[dynamic]u8,
+		c_scratch:        ^[dynamic]u8,
+		comments:         ^[dynamic]Xlsx_Write_Comment,
+		links:            ^[dynamic]Xlsx_Write_Link,
+		dropped_date_tag: ^bool,
+		plain_cells:      bool,
+		allocator:        runtime.Allocator,
 	}
+	rctx := Xlsx_Row_Ctx{
+		sheet_idx        = sheet_idx,
+		sm               = sm,
+		sw               = sw,
+		widths           = widths_ptr,
+		scratch          = scratch,
+		c_scratch        = c_scratch,
+		comments         = comments,
+		links            = links,
+		dropped_date_tag = dropped_date_tag,
+		plain_cells      = len(doc.facts) == 0 && sw == nil && widths_ptr == nil,
+		allocator        = allocator,
+	}
+	xlsx_row_close :: #force_inline proc(d: ^[dynamic]u8) -> runtime.Allocator_Error { return append_str(d, `</row>`) }
+	xlsx_no_empty  :: #force_inline proc(d: ^[dynamic]u8) -> runtime.Allocator_Error { _ = d; return nil }
+	xlsx_on_header :: #force_inline proc(d: ^[dynamic]u8, ci, rn: int, h: string, c: ^Xlsx_Row_Ctx) -> runtime.Allocator_Error {
+		if c.widths != nil { note_col_width(c.widths, ci, utf8.rune_count_in_string(h)) }
+		return xlsx_append_str_cell(d, ci, rn, h, c.sw)
+	}
+	xlsx_on_cell :: #force_inline proc(d: ^[dynamic]u8, doc: ^tape.Document, ri, ci, rn: int, vn: tape.Node_Index, c: ^Xlsx_Row_Ctx) -> Write_Error {
+		if c.plain_cells {
+			return xlsx_append_node_cell_plain(d, doc, ci, rn, vn, c.scratch, c.dropped_date_tag)
+		}
+		dcol, drow := sheet_cell_shift(c.sm, c.sheet_idx, ri, rn, ci)
+		return xlsx_append_node_cell(d, doc, ci, rn, vn, c.sw, c.widths, c.scratch, c.c_scratch, c.comments, c.links, c.dropped_date_tag, c.allocator, dcol, drow)
+	}
+	row_num, max_cols := walk_write_sheet_rows(
+		body_dst, doc, ws, no_header, false, scratch, &rctx, allocator,
+		xlsx_append_row_open, xlsx_row_close, xlsx_on_header, xlsx_no_empty, xlsx_on_cell,
+	) or_return
 
 	if need_widths {
-		append_str(dst, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-			`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
-			`xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`) or_return
-		if max_cols > 0 && row_num > 1 {
-			ref_buf: [24]u8
-			letters := col_index_to_letters(max_cols - 1, ref_buf[:8])
-			k := len(letters)
-			k += spell.put_i64(raw_data(ref_buf[k:]), i64(row_num - 1))
-			append_str(dst, `<dimension ref="A1:`) or_return
-			append(dst, ..ref_buf[:k]) or_return
-			append_str(dst, `"/>`) or_return
-		}
-		if .Freeze_Header in flags && !no_header {
-			append_str(dst, `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`) or_return
-		}
+		xlsx_write_sheet_header(dst, max_cols, row_num - 1, flags, no_header) or_return
 		if len(col_widths) > 0 {
 			append_str(dst, `<cols>`) or_return
 			for w, ci in col_widths {
@@ -694,27 +617,24 @@ xlsx_encode_worksheet :: proc(
 
 	append_str(dst, `</sheetData>`) or_return
 	if .Auto_Filter in flags && !no_header && max_cols > 0 && row_num > 1 {
-		ref_buf: [24]u8
-		letters := col_index_to_letters(max_cols - 1, ref_buf[:8])
-		k := len(letters)
-		k += spell.put_i64(raw_data(ref_buf[k:]), i64(row_num - 1))
 		append_str(dst, `<autoFilter ref="A1:`) or_return
-		append(dst, ..ref_buf[:k]) or_return
+		append_a1_ref(dst, max_cols - 1, row_num - 1) or_return
 		append_str(dst, `"/>`) or_return
 	}
 	if links != nil && len(links^) > 0 {
+		link_buf: [dynamic]u8
+		link_buf.allocator = allocator
+		defer delete(link_buf)
 		append_str(dst, `<hyperlinks>`) or_return
 		lid := 1
 		for lk in links^ {
-			ref_buf: [24]u8
-			letters := col_index_to_letters(lk.col, ref_buf[:8])
-			k := len(letters)
-			k += spell.put_i64(raw_data(ref_buf[k:]), i64(lk.row))
 			append_str(dst, `<hyperlink ref="`) or_return
-			append(dst, ..ref_buf[:k]) or_return
+			append_a1_ref(dst, lk.col, lk.row) or_return
 			if len(lk.url) > 0 && lk.url[0] == '#' {
+				loc, _, lerr := translate_internal_link(lk.url, false, &link_buf)
+				if lerr != nil { return lerr }
 				append_str(dst, `" location="`) or_return
-				xml_append_attr_escaped(dst, lk.url[1:]) or_return
+				xml_append_attr_escaped(dst, loc) or_return
 				append_str(dst, `"/>`) or_return
 			} else {
 				append_str(dst, `" r:id="rIdL`) or_return
@@ -823,6 +743,47 @@ xlsx_format_write_date_serial :: #force_inline proc "contextless" (
 }
 
 @(private = "file", require_results)
+xlsx_emit_date_cell :: #force_inline proc(dst: ^[dynamic]u8, col, row, style_idx: int, ntext: string, has_f: bool, formula: string) -> runtime.Allocator_Error {
+	hdr: [32]u8
+	hk := xlsx_fmt_cell_prefix(&hdr, col, row)
+	append(dst, ..hdr[:hk]) or_return
+	append_str(dst, `" s="`) or_return
+	append_int(dst, style_idx) or_return
+	append_str(dst, `">`) or_return
+	if has_f { xlsx_append_formula_elem(dst, formula) or_return }
+	append_str(dst, `<v>`) or_return
+	append_str(dst, ntext) or_return
+	return append_str(dst, `</v></c>`)
+}
+
+@(private = "file", require_results)
+xlsx_emit_bool_cell :: #force_inline proc(dst: ^[dynamic]u8, col, row: int, is_true: bool) -> runtime.Allocator_Error {
+	buf: [64]u8
+	k := xlsx_fmt_cell_prefix((^[32]u8)(&buf[0]), col, row)
+	tail := `" t="b"><v>1</v></c>` if is_true else `" t="b"><v>0</v></c>`
+	copy(buf[k:], tail)
+	_, err := append(dst, ..buf[:k + len(tail)])
+	return err
+}
+
+@(private = "file", require_results)
+xlsx_emit_num_cell :: #force_inline proc(dst: ^[dynamic]u8, col, row: int, ntext: string) -> runtime.Allocator_Error {
+	buf: [96]u8
+	k := xlsx_fmt_cell_prefix((^[32]u8)(&buf[0]), col, row)
+	if k + 5 + len(ntext) + 8 <= len(buf) {
+		copy(buf[k:], `"><v>`); k += 5
+		copy(buf[k:], ntext); k += len(ntext)
+		copy(buf[k:], `</v></c>`); k += 8
+		_, err := append(dst, ..buf[:k])
+		return err
+	}
+	append(dst, ..buf[:k]) or_return
+	append_str(dst, `"><v>`) or_return
+	append_str(dst, ntext) or_return
+	return append_str(dst, `</v></c>`)
+}
+
+@(private = "file", require_results)
 xlsx_append_node_cell_plain :: proc(
 	dst: ^[dynamic]u8,
 	doc: ^tape.Document,
@@ -838,14 +799,7 @@ xlsx_append_node_cell_plain :: proc(
 		if dk := tape.date_kind(doc, node); dk != .None {
 			nbuf: [48]u8
 			if style_idx, ntext, ok := xlsx_format_write_date_serial(s, dk, &nbuf); ok {
-				hdr: [32]u8
-				hk := xlsx_fmt_cell_prefix(&hdr, col, row)
-				append(dst, ..hdr[:hk]) or_return
-				append_str(dst, `" s="`) or_return
-				append_int(dst, style_idx) or_return
-				append_str(dst, `"><v>`) or_return
-				append_str(dst, ntext) or_return
-				append_str(dst, `</v></c>`) or_return
+				xlsx_emit_date_cell(dst, col, row, style_idx, ntext, false, "") or_return
 				return nil
 			}
 			dropped_date_tag^ = true
@@ -853,31 +807,12 @@ xlsx_append_node_cell_plain :: proc(
 		xlsx_append_str_cell_inline(dst, col, row, s) or_return
 		return nil
 	case .True, .False:
-		buf: [64]u8
-		k := xlsx_fmt_cell_prefix((^[32]u8)(&buf[0]), col, row)
-		tail := `" t="b"><v>1</v></c>` if t.kind == .True else `" t="b"><v>0</v></c>`
-		copy(buf[k:], tail)
-		append(dst, ..buf[:k + len(tail)]) or_return
+		xlsx_emit_bool_cell(dst, col, row, t.kind == .True) or_return
 		return nil
 	case .Number:
 		nbuf: [48]u8
 		ntext := format_number_for_xml(doc, node, nbuf[:], scratch) or_return
-		buf: [96]u8
-		k := xlsx_fmt_cell_prefix((^[32]u8)(&buf[0]), col, row)
-		if k + 5 + len(ntext) + 8 <= len(buf) {
-			copy(buf[k:], `"><v>`)
-			k += 5
-			copy(buf[k:], ntext)
-			k += len(ntext)
-			copy(buf[k:], `</v></c>`)
-			k += 8
-			append(dst, ..buf[:k]) or_return
-			return nil
-		}
-		append(dst, ..buf[:k]) or_return
-		append_str(dst, `"><v>`) or_return
-		append_str(dst, ntext) or_return
-		append_str(dst, `</v></c>`) or_return
+		xlsx_emit_num_cell(dst, col, row, ntext) or_return
 		return nil
 	case .Null:
 		return nil
@@ -905,7 +840,7 @@ xlsx_append_node_cell :: proc(
 	node: tape.Node_Index,
 	sw: ^Xlsx_Shared_Writer,
 	widths: ^[dynamic]int,
-	scratch, f_scratch, c_scratch: ^[dynamic]u8,
+	scratch, c_scratch: ^[dynamic]u8,
 	comments: ^[dynamic]Xlsx_Write_Comment,
 	links: ^[dynamic]Xlsx_Write_Link,
 	dropped_date_tag: ^bool,
@@ -915,14 +850,22 @@ xlsx_append_node_cell :: proc(
 ) -> Write_Error {
 	formula, comment, link: string
 	has_f, has_c, has_l: bool
+	odf_f: [dynamic]u8
+	defer delete(odf_f)
 	shifted_f: [dynamic]u8
 	defer delete(shifted_f)
 	if len(doc.facts) > 0 {
-		formula, comment, link, has_f, has_c, has_l = node_cell_facts(doc, node, f_scratch, c_scratch) or_return
-		if has_f && (dcol != 0 || drow != 0) {
-			shifted_f.allocator = allocator
-			translate_shared_formula(formula, dcol, drow, &shifted_f) or_return
-			formula = string(shifted_f[:])
+		formula, comment, link, has_f, has_c, has_l = node_cell_facts(doc, node, c_scratch) or_return
+		if has_f {
+			odf_f.allocator = allocator
+			xf, changed, ferr := formula_odf_to_xlsx(formula, &odf_f)
+			if ferr != nil { return ferr }
+			if changed { formula = xf }
+			if dcol != 0 || drow != 0 {
+				shifted_f.allocator = allocator
+				translate_shared_formula(formula, dcol, drow, &shifted_f) or_return
+				formula = string(shifted_f[:])
+			}
 		}
 		if has_c && comments != nil {
 			cp := strings.clone(comment, allocator) or_return
@@ -950,16 +893,7 @@ xlsx_append_node_cell :: proc(
 		if dk := tape.date_kind(doc, node); dk != .None {
 			nbuf: [48]u8
 			if style_idx, ntext, ok := xlsx_format_write_date_serial(s, dk, &nbuf); ok {
-				hdr: [32]u8
-				hk := xlsx_fmt_cell_prefix(&hdr, col, row)
-				append(dst, ..hdr[:hk]) or_return
-				append_str(dst, `" s="`) or_return
-				append_int(dst, style_idx) or_return
-				append_str(dst, `">`) or_return
-				if has_f { xlsx_append_formula_elem(dst, formula) or_return }
-				append_str(dst, `<v>`) or_return
-				append_str(dst, ntext) or_return
-				append_str(dst, `</v></c>`) or_return
+				xlsx_emit_date_cell(dst, col, row, style_idx, ntext, has_f, formula) or_return
 				return nil
 			}
 			dropped_date_tag^ = true
@@ -988,33 +922,14 @@ xlsx_append_node_cell :: proc(
 			append_str(dst, `<v>1</v></c>` if t.kind == .True else `<v>0</v></c>`) or_return
 			return nil
 		}
-		buf: [64]u8
-		k := xlsx_fmt_cell_prefix((^[32]u8)(&buf[0]), col, row)
-		tail := `" t="b"><v>1</v></c>` if t.kind == .True else `" t="b"><v>0</v></c>`
-		copy(buf[k:], tail)
-		append(dst, ..buf[:k + len(tail)]) or_return
+		xlsx_emit_bool_cell(dst, col, row, t.kind == .True) or_return
 		return nil
 	case .Number:
 		nbuf: [48]u8
 		ntext := format_number_for_xml(doc, node, nbuf[:], scratch) or_return
 		if widths != nil { note_col_width(widths, col, len(ntext)) }
 		if !has_f {
-			buf: [96]u8
-			k := xlsx_fmt_cell_prefix((^[32]u8)(&buf[0]), col, row)
-			if k + 5 + len(ntext) + 8 <= len(buf) {
-				copy(buf[k:], `"><v>`)
-				k += 5
-				copy(buf[k:], ntext)
-				k += len(ntext)
-				copy(buf[k:], `</v></c>`)
-				k += 8
-				append(dst, ..buf[:k]) or_return
-				return nil
-			}
-			append(dst, ..buf[:k]) or_return
-			append_str(dst, `"><v>`) or_return
-			append_str(dst, ntext) or_return
-			append_str(dst, `</v></c>`) or_return
+			xlsx_emit_num_cell(dst, col, row, ntext) or_return
 			return nil
 		}
 		hdr: [32]u8
@@ -1041,8 +956,6 @@ xlsx_append_node_cell :: proc(
 			append_str(dst, `"/>`) or_return
 		}
 		return nil
-	case .Array, .Object:
-		return ops_write.Refused{node, .No_Spelling}
 	}
 	return ops_write.Refused{node, .No_Spelling}
 }

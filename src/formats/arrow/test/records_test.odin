@@ -9,14 +9,6 @@ import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
-@(private = "file")
-slice_as_bytes :: proc(s: []$T) -> []u8 {
-	if len(s) == 0 {
-		return nil
-	}
-	return ([^]u8)(raw_data(s))[:len(s) * size_of(T)]
-}
-
 @(test)
 arrow_records_scan_fast_flat_and_utf8 :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -134,84 +126,8 @@ arrow_records_scan_fast_flat_and_utf8 :: proc(t: ^testing.T) {
 	testing.expect(t, .Tolerated in out_docs[1].flags)
 }
 
-@(test)
-arrow_null_map_key_and_budget_memory :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	// 1. `build` on a Map with a null Utf8 key resolves it to `""` empty string key.
-	entry_fields := [2]arrow.Field{
-		{name = "key", kind = .Utf8, nullable = true},
-		{name = "value", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
-	}
-	entries_struct := [1]arrow.Field{{name = "entries", kind = .Struct, nullable = false, children = entry_fields[:]}}
-	map_fields := [1]arrow.Field{{name = "m", kind = .Map, nullable = false, children = entries_struct[:]}}
-
-	map_offs := transmute([8]u8)[2]i32le{0, 2}
-	key_val := [1]u8{0b0000_0010} // entry 0 key is NULL, entry 1 key is "k"
-	key_offs := transmute([12]u8)[3]i32le{0, 0, 1}
-	key_data := [1]u8{'k'}
-	vals := transmute([16]u8)[2]i64le{42, 99}
-
-	fns := [4]Test_Field_Node{
-		{length = 1},
-		{length = 2},
-		{length = 2, null_count = 1},
-		{length = 2},
-	}
-	bufs := [8][]u8{
-		nil, map_offs[:],
-		nil,
-		key_val[:], key_offs[:], key_data[:],
-		nil, vals[:],
-	}
-	s := build_custom_ipc_stream(map_fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
-	defer delete(s)
-
-	doc, berr := arrow.build(s, .Stream)
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
-
-	r := tape.Reader{doc = &doc}
-	row0, _ := tape.element(r, tape.ROOT, 0)
-	m_node, _ := tape.member(r, row0, "m")
-	v_node, vp := tape.member(r, m_node, "")
-	testing.expect_value(t, vp, tape.Presence.Found)
-	v_num, vok := tape.node_number(&doc, v_node)
-	testing.expect(t, vok && i64(v_num.bits) == 42)
-
-	// 2. `budget.memory` enforcement in `validate_map_no_dup_keys_prepared` for >64 entries.
-	N_ENT :: 70
-	mo70 := transmute([8]u8)[2]i32le{0, N_ENT}
-	ko70 := make([]i32le, N_ENT + 1)
-	defer delete(ko70)
-	kd70 := make([dynamic]u8)
-	defer delete(kd70)
-	kv70 := make([]i64le, N_ENT)
-	defer delete(kv70)
-	for i in 0 ..< N_ENT {
-		ko70[i] = i32le(len(kd70))
-		append(&kd70, u8('a' + (i % 26)), u8('0' + (i / 26)))
-		kv70[i] = i64le(i)
-	}
-	ko70[N_ENT] = i32le(len(kd70))
-	fns70 := [4]Test_Field_Node{{length = 1}, {length = N_ENT}, {length = N_ENT}, {length = N_ENT}}
-	bufs70 := [8][]u8{
-		nil, mo70[:],
-		nil,
-		nil, slice_as_bytes(ko70), kd70[:],
-		nil, slice_as_bytes(kv70),
-	}
-	s70 := build_custom_ipc_stream(map_fields[:], []i64{1}, [][]Test_Field_Node{fns70[:]}, [][][]u8{bufs70[:]}, .None)
-	defer delete(s70)
-	testing.expect_value(t, arrow.validate(s70, .Stream, {dups = .Refuse}), nil)
-	// With budget.memory smaller than the hash table needed for 70 entries, must fail with Exceeded{.Memory}.
-	err70 := arrow.validate(s70, .Stream, {dups = .Refuse, budget = {memory = 1500}})
-	ex70, is_ex := err70.(tape.Exceeded)
-	testing.expect(t, is_ex && ex70.kind == .Memory)
-}
-
 // Verifies `count_rows`, `batch_count`, `records_open_range` (with `Col_Filter` and type-mismatch safety),
-// and `records_next_flat_chunk` over multi-batch Arrow IPC files.
+// and `agg_scan_batches` over multi-batch Arrow IPC files.
 @(test)
 arrow_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -247,35 +163,27 @@ arrow_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
 
-	r := arrow.records_open_range(ipc, 1, 3, &flt, .Elements, .File)
-	defer tape.destroy_records(&r)
-	out: [32]tape.Record
-	docs: [32]tape.Document
-	got := 0
-	for {
-		n := arrow.records_scan(&r, &dem, out[:], docs[:])
-		if n == 0 {
-			break
+	count_range_rows :: proc(src: []u8, b_lo, b_hi: int, flt: ^tape.Col_Filter, dem: ^tape.Demand) -> (int, tape.Error) {
+		r := arrow.records_open_range(src, b_lo, b_hi, flt, .Elements, .File)
+		defer tape.destroy_records(&r)
+		out: [32]tape.Record; docs: [32]tape.Document
+		got := 0
+		for {
+			n := arrow.records_scan(&r, dem, out[:], docs[:])
+			if n == 0 { break }
+			got += n
 		}
-		got += n
+		return got, r.err
 	}
-	testing.expect_value(t, r.err, nil)
+	got, gerr := count_range_rows(ipc, 1, 3, &flt, &dem)
+	testing.expect_value(t, gerr, nil)
 	testing.expect_value(t, got, 15)
 
 	// Type-mismatched predicate (`tag > 10`) on UTF-8 column must be ignored conservatively.
 	mis_preds := [1]tape.Col_Pred{{column = "tag", op = .Gt, value = i64(10)}}
 	mis_flt := tape.Col_Filter{preds = mis_preds[:], filter_rows = true}
-	r2 := arrow.records_open_range(ipc, 0, 3, &mis_flt, .Elements, .File)
-	defer tape.destroy_records(&r2)
-	got2 := 0
-	for {
-		n := arrow.records_scan(&r2, &dem, out[:], docs[:])
-		if n == 0 {
-			break
-		}
-		got2 += n
-	}
-	testing.expect_value(t, r2.err, nil)
+	got2, gerr2 := count_range_rows(ipc, 0, 3, &mis_flt, &dem)
+	testing.expect_value(t, gerr2, nil)
 	testing.expect_value(t, got2, 60)
 
 	// Fused batch scan yields 60 rows across 3 batches.
@@ -295,6 +203,63 @@ arrow_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
 	testing.expect_value(t, bc_perr, tape.Error(tape.Bad_Option{"pieces"}))
 	_, cr_perr := arrow.count_rows(ipc, .File, {pieces = &pieces})
 	testing.expect_value(t, cr_perr, tape.Error(tape.Bad_Option{"pieces"}))
+
+	// G005-F03: Budget.steps persists across batches in records_scan.
+	{
+		sj, _ := json.build(transmute([]u8)string(`[{"a":1},{"a":2}]`))
+		defer tape.destroy(&sj)
+		sipc, _, _ := arrow.write(&sj, .File, {}, {batch_rows = 1})
+		defer delete(sipc)
+		rs := arrow.records_open(sipc, .Elements, .File, {budget = {steps = 1}})
+		defer tape.destroy_records(&rs)
+		sm: [2]tape.Record; sd: [2]tape.Document
+		_ = arrow.records_scan(&rs, nil, sm[:], sd[:])
+		sex, is_sex := rs.err.(tape.Exceeded)
+		testing.expect(t, is_sex && sex.kind == .Steps)
+	}
+	// G005-F04: Budget.memory enforced in records_scan.
+	{
+		rm := arrow.records_open(ipc, .Elements, .File, {budget = {memory = 1024}})
+		defer tape.destroy_records(&rm)
+		mm: [60]tape.Record; md: [60]tape.Document
+		_ = arrow.records_scan(&rm, nil, mm[:], md[:])
+		mex, is_mex := rm.err.(tape.Exceeded)
+		testing.expect(t, is_mex && mex.kind == .Memory)
+	}
+	// G023-F02: agg_scan_batches falls back cleanly when node_pool exceeds budget.memory.
+	{
+		nf := [1]arrow.Field{{name = "id", kind = .Null, nullable = true}}
+		nfns := [1]Test_Field_Node{{length = 100, null_count = 100}}
+		ns := build_custom_ipc_stream(nf[:], []i64{100}, [][]Test_Field_Node{nfns[:]}, [][][]u8{nil}, .None)
+		defer delete(ns)
+		ah, ahe := arrow.agg_scan_batches(ns, 0, 1, nil, .Stream, {budget = {memory = 1024}}, bcols[:], count_sink, &total_flat)
+		testing.expectf(t, !ah && ahe == nil, "G023-F02 got handled=%v err=%v", ah, ahe)
+	}
+	// G005-F06: IS NULL / IS NOT NULL on nested List column.
+	{
+		nj, _ := json.build(transmute([]u8)string(`[{"t":[1]},{"t":null}]`))
+		defer tape.destroy(&nj)
+		nipc, _, _ := arrow.write(&nj, .File)
+		defer delete(nipc)
+		p_null := [1]tape.Col_Pred{{column = "t", op = .Is_Null}}
+		p_nn   := [1]tape.Col_Pred{{column = "t", op = .Is_Not_Null}}
+		f_null := tape.Col_Filter{preds = p_null[:], filter_rows = true}
+		f_nn   := tape.Col_Filter{preds = p_nn[:], filter_rows = true}
+		n0, e0 := count_range_rows(nipc, 0, -1, &f_null, nil)
+		n1, e1 := count_range_rows(nipc, 0, -1, &f_nn, nil)
+		testing.expect(t, e0 == nil && n0 == 1 && e1 == nil && n1 == 1)
+	}
+	// G005-F07: lazy dup check catches duplicate top-level cols in agg_scan_batches.
+	{
+		df := [2]arrow.Field{{name = "id", kind = .Int, bit_width = 64, is_signed = true}, {name = "id", kind = .Int, bit_width = 64, is_signed = true}}
+		v := transmute([8]u8)i64le(1)
+		fns := [2]Test_Field_Node{{length = 1}, {length = 1}}
+		bufs := [4][]u8{nil, v[:], nil, v[:]}
+		ds := build_custom_ipc_stream(df[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		defer delete(ds)
+		dh, dhe := arrow.agg_scan_batches(ds, 0, 1, nil, .Stream, {}, bcols[:], count_sink, &total_flat)
+		testing.expect(t, !dh && dhe == nil)
+	}
 }
 
 @(test)

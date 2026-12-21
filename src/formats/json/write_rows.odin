@@ -10,9 +10,7 @@ import "stury:lib/ops/write"
 // closed where its subtree ends, on a stack of its own. `rows_run` holds the common case, calls nothing, and copies each
 // token from the source in 16-byte blocks over chunks of rows the output's room holds. `rows_rare` and `rows_close`
 // write each row it stops at: a long token, a deep line, a row whose block copy would read past the source, a string
-// the target respells. A document with facts the target writes ends a chunk before each value that holds one, and
-// before the close of each container that holds a foot or inline comment. `rows_fact_value` and `rows_fact_close`
-// write those as the walk's layout loop does, with their comments.
+// the target respells. Documents with facts the target writes route through `write_tree_for` instead.
 
 // The longest token `rows_run` copies.
 @(private = "file")
@@ -87,20 +85,10 @@ Rows :: struct($PRETTY: bool) {
 
 @(private = "file")
 make_rows_fill :: #force_inline proc "contextless" (word: u64) -> Rows_Fill {
-	when ODIN_ENDIAN == .Little {
-		return {
-			head  = transmute(#simd[16]u8)[2]u64{(word &~ u64(0xFF)) | u64('\n'), word},
-			comma = transmute(#simd[16]u8)[2]u64{(word &~ u64(0xFFFF)) | u64(',') | u64('\n') << 8, word},
-			fill  = transmute(#simd[16]u8)[2]u64{word, word},
-		}
-	} else {
-		lanes := transmute([16]u8)[2]u64{word, word}
-		fill_v := transmute(#simd[16]u8)lanes
-		lanes[0] = '\n'
-		head_v := transmute(#simd[16]u8)lanes
-		lanes[0], lanes[1] = ',', '\n'
-		comma_v := transmute(#simd[16]u8)lanes
-		return {head = head_v, comma = comma_v, fill = fill_v}
+	return {
+		head  = transmute(#simd[16]u8)[2]u64{(word &~ u64(0xFF)) | u64('\n'), word},
+		comma = transmute(#simd[16]u8)[2]u64{(word &~ u64(0xFFFF)) | u64(',') | u64('\n') << 8, word},
+		fill  = transmute(#simd[16]u8)[2]u64{word, word},
 	}
 }
 
@@ -124,7 +112,7 @@ rows_copy_end :: proc "contextless" (doc: ^tape.Document) -> tape.Node_Index #no
 // before each value that holds facts and the close of each container that writes some there, and the facts path of
 // `spec` writes them.
 @(private)
-write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $WIDTH: int, $TEXT: Rows_Text, facts: bool, spec: Spec) #no_bounds_check {
+write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $WIDTH: int, $TEXT: Rows_Text) #no_bounds_check {
 	local: [ROW_LEVELS]Open_Container = ---
 	r: Rows(PRETTY)
 	r.stack = &local[0]
@@ -143,27 +131,14 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 	r.limit = min(line_at, held - 1)
 	nodes, src := w.nodes, raw_data(w.doc.src)
 	stop := min(rows_copy_end(w.doc), w.end)
-	f := Rows_Facts{spec = spec}
-	if facts {
-		f.frames.allocator = w.allocator
-	}
-	defer delete(f.frames)
 	i := w.i
-	if facts {
-		f.row = fact_row(w, i)
-	} else {
-		f.row = max(tape.Node_Index)
-	}
-	ok: bool
-	i, ok = rows_row(out, w, l, &r, &held, &f, i, TEXT)
-	if !ok {
+	rare_spec :: Spec.Json5 when TEXT == .Json5 else Spec.Json
+	if !rows_rare(out, w, l, &r, &held, i, rare_spec) {
 		return
 	}
+	i += 1
 	for r.top > 0 && out.err == nil {
-		if facts {
-			f.row = fact_row(w, i)
-		}
-		if r.stack[r.top].end != i && i < stop && r.top <= line_at && l.pending == nil {
+		if r.stack[r.top].end != i && i < stop && r.top <= line_at {
 			when PRETTY {
 				r.limit = min(r.top + ROW_HEADROOM, line_at, held - 1)
 				row_room := 3 * (r.limit * width + 18) + 2 * (ROW_TOKEN + 32) + 8
@@ -187,10 +162,7 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 				chunk = (out.size - out.cursor - owed) / row_room
 			}
 			if chunk > 0 {
-				r.stop = tape.Node_Index(min(int(i) + chunk, int(stop)))
-				if facts {
-					r.stop = min(r.stop, f.row, fact_container_end(&f))
-				}
+				r.stop = tape.Node_Index(min(u64(i) + u64(chunk), u64(stop)))
 				// A chunk ends on a value, since a key is written with its value.
 				if nodes[r.stop - 1].role == .Key {
 					r.stop -= 1
@@ -224,31 +196,20 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 			}
 		}
 		if r.stack[r.top].end == i {
-			if facts && (l.pending != nil || fact_container_closes(&f, r.top)) {
-				rows_fact_close(out, w, l, &r, &f)
-			} else {
-				rows_close(out, l, &r)
-			}
+			rows_close(out, l, &r)
 		} else {
-			i, ok = rows_row(out, w, l, &r, &held, &f, i, TEXT)
-			if !ok {
+			if !rows_rare(out, w, l, &r, &held, i, rare_spec) {
 				return
 			}
+			i += 1
 		}
-	}
-	if facts && out.err == nil {
-		rows_fact_end(out, w, l, f.spec, PRETTY)
 	}
 }
 
 // Packs `kind`, `role`, and `spelling` of `t` into a single `u32` (little-endian bit layout).
 @(private = "file")
 node_word :: #force_inline proc "contextless" (t: ^tape.Node) -> u32 {
-	when ODIN_ENDIAN == .Little {
-		return (^u32)(&t.kind)^
-	} else {
-		return u32(t.kind) | u32(t.role) << 8 | u32(t.spelling) << 16
-	}
+	return (^u32)(&t.kind)^
 }
 
 // The rows from row `i`, with nothing owed before it, up to `c.stop`, a row and its key at a time. A value is written
@@ -314,7 +275,7 @@ rows_run :: #force_no_inline proc "contextless" (r: ^Rows($PRETTY), nodes: [^]ta
 				if intrinsics.expect(word & 0xFF < u32(tape.Kind.Array) || word >> 16 & u32(tape.CONTAINER_PARTIAL) != 0, false) {
 					break
 				} else {
-					open := '[' | u8(word & 0xFF == u32(tape.Kind.Object)) << 5
+					open := bracket_of(tape.Kind(word & 0xFF))
 					p[0] = open
 					if t.n == 1 {
 						p[1] = open + 2

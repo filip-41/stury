@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:os"
+import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 
@@ -22,6 +23,8 @@ Input_Backing :: enum u8 {
 Mmap_Releaser :: struct {
 	data:     []u8,
 	released: u64,
+	mu:       ^sync.Mutex,
+	restored: bool,
 }
 
 @(private)
@@ -39,6 +42,19 @@ mmap_releaser_cb :: proc(ctx: rawptr, upto: u64) {
 		return
 	}
 	release_readonly_file_prefix(r.data, &r.released, upto)
+}
+
+@(private)
+mmap_releaser_ensure_readable :: proc(r: ^Mmap_Releaser) {
+	if r == nil || len(r.data) == 0 || r.released == 0 {
+		return
+	}
+	if r.mu != nil { sync.mutex_lock(r.mu) }
+	defer if r.mu != nil { sync.mutex_unlock(r.mu) }
+	if !r.restored {
+		restore_readonly_file_prefix(r.data, r.released)
+		r.restored = true
+	}
 }
 
 @(private)
@@ -141,7 +157,7 @@ rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tap
 	it.i += 1
 	it.last_doc_idx = it.next_doc_idx
 	it.next_doc_idx += 1
-	return it.src[r.lo:r.hi], r, r.err, true
+	return nil if it.is_bstury else it.src[r.lo:r.hi], r, r.err, true
 }
 
 @(private)
@@ -256,12 +272,7 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 	}
 	buf, berr := make([dynamic]u8, 0, cap_hint, alloc)
 	if berr != nil {
-		if budget_exceeded != nil && max_bytes > 0 {
-			budget_exceeded^ = true
-		} else if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not read %s: out of memory\n", path)
-		}
-		return nil, false
+		return read_heap_alloc_failed(nil, path, stderr_w, budget_exceeded, max_bytes)
 	}
 	for {
 		old_len := len(buf)
@@ -277,11 +288,7 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 				}
 				if err != nil {
 					if err == io.Error.EOF || err == os.General_Error.Broken_Pipe { break }
-					if stderr_w.procedure != nil {
-						fmt.wprintf(stderr_w, "stury: error: Could not read %s: %s\n", path, os.error_string(err))
-					}
-					delete(buf)
-					return nil, false
+					return read_heap_read_failed(&buf, path, err, stderr_w)
 				}
 				break
 			}
@@ -292,13 +299,7 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 			want = cap(buf) - old_len
 		}
 		if rerr := non_zero_reserve(&buf, old_len + want); rerr != nil {
-			if budget_exceeded != nil && max_bytes > 0 {
-				budget_exceeded^ = true
-			} else if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not read %s: out of memory\n", path)
-			}
-			delete(buf)
-			return nil, false
+			return read_heap_alloc_failed(&buf, path, stderr_w, budget_exceeded, max_bytes)
 		}
 		n, err := os.read(f, raw_data(buf)[old_len:old_len + want])
 		if n > 0 {
@@ -306,15 +307,31 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 		}
 		if err != nil {
 			if err == io.Error.EOF || err == os.General_Error.Broken_Pipe { break }
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not read %s: %s\n", path, os.error_string(err))
-			}
-			delete(buf)
-			return nil, false
+			return read_heap_read_failed(&buf, path, err, stderr_w)
 		}
 		if n == 0 { break }
 	}
 	return buf[:], true
+}
+
+@(private = "file", optimization_mode = "favor_size")
+read_heap_alloc_failed :: proc(buf: ^[dynamic]u8, path: string, stderr_w: io.Writer, budget_exceeded: ^bool, max_bytes: u64) -> ([]u8, bool) {
+	if budget_exceeded != nil && max_bytes > 0 {
+		budget_exceeded^ = true
+	} else if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: error: Could not read %s: out of memory\n", path)
+	}
+	if buf != nil { delete(buf^) }
+	return nil, false
+}
+
+@(private = "file", optimization_mode = "favor_size")
+read_heap_read_failed :: proc(buf: ^[dynamic]u8, path: string, err: os.Error, stderr_w: io.Writer) -> ([]u8, bool) {
+	if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: error: Could not read %s: %s\n", path, os.error_string(err))
+	}
+	if buf != nil { delete(buf^) }
+	return nil, false
 }
 
 @(private = "file")
@@ -471,6 +488,13 @@ effective_decompress_limit :: proc "contextless" (max_memory: u64, opts: ^Option
 	return engine.decompress_limit({memory = effective_transcode_limit(max_memory, opts)})
 }
 
+@(private)
+transcode_needed :: proc "contextless" (bom_enc: engine.Encoding, bom_len: int, has_decl: bool, decl_enc, enc: engine.Encoding, lossy, is_raw: bool) -> bool {
+	if enc != .Auto || lossy { return true }
+	if bom_len > 0 { return bom_enc != .Utf_8 }
+	return !is_raw && has_decl && decl_enc != .Utf_8
+}
+
 @(private = "file")
 transcode_input_view :: proc(
 	v: ^Input_View,
@@ -494,18 +518,12 @@ transcode_input_view :: proc(
 		}
 	}
 	bom_enc, bom_len0 := engine.detect_bom(v.data)
-	if enc == .Auto && !lossy {
-		// In auto mode, transcode when a non-UTF-8 BOM (UTF-16/UTF-32) or a declared non-UTF-8
-		// XML/HTML encoding is present (skipped for `-R` raw input), leaving plain UTF-8 untouched.
-		if bom_len0 > 0 {
-			if bom_enc == .Utf_8 {
-				return true
-			}
-		} else if is_raw {
-			return true
-		} else if decl, dok := engine.detect_declared_encoding(v.data, eff_spec); !dok || decl == .Utf_8 {
-			return true
-		}
+	decl_enc, has_decl := engine.Encoding.Auto, false
+	if bom_len0 == 0 && enc == .Auto && !lossy && !is_raw {
+		decl_enc, has_decl = engine.detect_declared_encoding(v.data, eff_spec)
+	}
+	if !transcode_needed(bom_enc, bom_len0, has_decl, decl_enc, enc, lossy, is_raw) {
+		return true
 	}
 	if enc != .Auto || lossy {
 		if eff_spec != nil {

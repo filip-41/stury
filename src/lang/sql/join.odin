@@ -229,45 +229,68 @@ prepare_stmt_joins :: proc(
 		build_rows := left_slice if swap_left else pj.rows[:]
 		key_slot := 0 if swap_left else right_idx
 		use_right := !swap_left
-		query.hash_index_init(&pj.index, h)
 		pj.has_index = true
 		pj.swapped_left = swap_left
-		run.ec.rows = tmp_tuple
-		run.ec.agg_vals = nil
-		run.ec.select_vals = nil
-		for row, idx in build_rows {
-			if !tick_step(&run.ec) {
-				return run.ec.end
-			}
-			tmp_tuple[key_slot] = row
-			if swap_left && s.pre_where != nil {
-				tb, pok := eval_predicate(&run.ec, s.pre_where)
-				if !pok {
-					return run.ec.end
-				}
-				if tb != .True {
-					continue
-				}
-				pj.left_pre_ok[idx] = true
-			}
-			k, kvalid, kok := eval_join_key(&run.ec, j.equi_keys, use_right = use_right)
-			if !kok {
-				return run.ec.end
-			}
-			if kvalid {
-				ist := query.hash_index_add_ordinal(&pj.index, k, query.ABSENT, u32(idx))
-				query.release(h, k)
-				if ist != .Ok {
-					return map_heap_end(h)
-				}
-			}
-		}
-		if query.hash_index_seal(&pj.index) != .Ok {
-			return map_heap_end(h)
+		pre_where := s.pre_where if swap_left else nil
+		pre_ok := pj.left_pre_ok if swap_left else nil
+		if iend := build_equi_index(run, &pj.index, build_rows, tmp_tuple, key_slot, j.equi_keys, use_right, pre_where, pre_ok, freeze = false); iend != .Done {
+			return iend
 		}
 	}
 	out_joins^ = pjoins
 	ok = true
+	return .Done
+}
+
+@(private)
+build_equi_index :: proc(
+	run: ^Run,
+	idx_out: ^query.Hash_Index,
+	rows: []query.Value,
+	tmp_tuple: []query.Value,
+	key_slot: int,
+	equi_keys: []Equi_Key,
+	use_right: bool,
+	pre_where: ^Expr = nil,
+	left_pre_ok: []bool = nil,
+	freeze := false,
+) -> query.Run_End {
+	h := run.h
+	query.hash_index_init(idx_out, h)
+	run.ec.rows = tmp_tuple
+	run.ec.agg_vals = nil
+	run.ec.select_vals = nil
+	for row, idx in rows {
+		if !tick_step(&run.ec) {
+			return run.ec.end
+		}
+		tmp_tuple[key_slot] = row
+		if pre_where != nil {
+			tb, pok := eval_predicate(&run.ec, pre_where)
+			if !pok {
+				return run.ec.end
+			}
+			if tb != .True {
+				continue
+			}
+			left_pre_ok[idx] = true
+		}
+		k, kvalid, kok := eval_join_key(&run.ec, equi_keys, use_right = use_right)
+		if !kok {
+			return run.ec.end
+		}
+		if kvalid {
+			ist := query.hash_index_add_ordinal(idx_out, k, query.ABSENT, u32(idx))
+			query.release(h, k)
+			if ist != .Ok {
+				return map_heap_end(h)
+			}
+		}
+	}
+	res := query.hash_index_freeze(idx_out) if freeze else query.hash_index_seal(idx_out)
+	if res != .Ok {
+		return map_heap_end(h)
+	}
 	return .Done
 }
 
@@ -563,64 +586,38 @@ expand_joins :: proc(
 	cand_count := len(cand_ords) if use_ords else len(pj.rows)
 	matched_any := false
 
-	switch j.kind {
-	case .Cross, .Inner, .Left, .Right, .Full:
-		for ci in 0 ..< cand_count {
-			if !tick_step(&run.ec) {
+	is_semi_anti := j.kind == .Semi || j.kind == .Anti
+	for ci in 0 ..< cand_count {
+		if !tick_step(&run.ec) {
+			return run.ec.end
+		}
+		ri := int(cand_ords[ci]) if use_ords else ci
+		tuple[right_idx] = pj.rows[ri]
+		if pred != nil {
+			run.ec.rows = tuple[:right_idx + 1]
+			tb, ok := eval_predicate(&run.ec, pred)
+			if !ok {
 				return run.ec.end
 			}
-			ri := int(cand_ords[ci]) if use_ords else ci
-			tuple[right_idx] = pj.rows[ri]
-			if pred != nil {
-				run.ec.rows = tuple[:right_idx + 1]
-				tb, ok := eval_predicate(&run.ec, pred)
-				if !ok {
-					return run.ec.end
-				}
-				if tb != .True {
-					continue
-				}
-			}
-			matched_any = true
-			if len(pj.right_matched) > ri {
-				pj.right_matched[ri] = true
-			}
-			if end := expand_joins(run, s, ctes, pjoins, ji + 1, tuple, need_buf, emit, data); end != .Done {
-				return end
+			if tb != .True {
+				continue
 			}
 		}
-		if !matched_any && (j.kind == .Left || j.kind == .Full) {
-			tuple[right_idx] = query.NULL
-			return expand_joins(run, s, ctes, pjoins, ji + 1, tuple, need_buf, emit, data)
-		}
-		return .Done
-
-	case .Semi, .Anti:
-		for ci in 0 ..< cand_count {
-			if !tick_step(&run.ec) {
-				return run.ec.end
-			}
-			ri := int(cand_ords[ci]) if use_ords else ci
-			tuple[right_idx] = pj.rows[ri]
-			if pred != nil {
-				run.ec.rows = tuple[:right_idx + 1]
-				tb, ok := eval_predicate(&run.ec, pred)
-				if !ok {
-					return run.ec.end
-				}
-				if tb != .True {
-					continue
-				}
-			}
-			matched_any = true
+		matched_any = true
+		if is_semi_anti {
 			break
 		}
-		tuple[right_idx] = query.NULL
-		keep := matched_any if j.kind == .Semi else !matched_any
-		if keep {
-			return expand_joins(run, s, ctes, pjoins, ji + 1, tuple, need_buf, emit, data)
+		if len(pj.right_matched) > ri {
+			pj.right_matched[ri] = true
 		}
-		return .Done
+		if end := expand_joins(run, s, ctes, pjoins, ji + 1, tuple, need_buf, emit, data); end != .Done {
+			return end
+		}
+	}
+	emit_null := (matched_any == (j.kind == .Semi)) if is_semi_anti else (!matched_any && (j.kind == .Left || j.kind == .Full))
+	if emit_null {
+		tuple[right_idx] = query.NULL
+		return expand_joins(run, s, ctes, pjoins, ji + 1, tuple, need_buf, emit, data)
 	}
 	return .Done
 }

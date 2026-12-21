@@ -376,7 +376,10 @@ loc_literal :: proc(p: ^Parser, at: Loc) -> ^Node {
 @(private = "file")
 check_object_key :: proc(p: ^Parser, key: ^Node, at: Loc) {
 	if is_literal(key) && query.type_of(key.value) != .String {
-		report(p, at, fmt.aprintf("Cannot use %s (%s) as object key", type_name(key.value), brief(&p.unit.heap, key.value)))
+		out := make([dynamic]u8, p.unit.heap.allocator)
+		defer delete(out)
+		write_brief(&p.unit.heap, &out, key.value)
+		report(p, at, fmt.aprintf("Cannot use %s (%s) as object key", type_name(key.value), string(out[:])))
 	}
 }
 

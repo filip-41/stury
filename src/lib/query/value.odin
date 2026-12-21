@@ -123,7 +123,7 @@ BLOCK_HAS_ORIGIN :: BLOCK_HAS_DOC | BLOCK_HAS_FACT
 Block :: struct {
 	rc:        u32,
 	class:     u8, // its size class in the heap, `DIRECT` for one allocated on its own
-	flags:     u8, // `BLOCK_HAS_HELD`, `BLOCK_HAS_CONTAINER`, `BLOCK_HAS_PARTIAL`, `BLOCK_HAS_DOC`, `BLOCK_HAS_FACT`
+	flags:     u8, // `BLOCK_HAS_HELD`, `BLOCK_HAS_CONTAINER`, `BLOCK_HAS_PARTIAL`, `BLOCK_HAS_DOC`, `BLOCK_SYNTHETIC`, `BLOCK_GROUPS_NAMES`, `BLOCK_CAN_DETACH`, `BLOCK_HAS_FACT`
 	slot_log2: u8, // for `Object_Block`: log2(slot_count), 0 when no table
 	seeded:    bool, // for `Object_Block`: `seed: u64` follows `slots` when true
 }
@@ -263,7 +263,7 @@ free_tree :: #force_no_inline proc(h: ^Heap, kind: Kind, b: ^Block) #no_bounds_c
 			for v in array_items(a) {
 				drop_child(h, v)
 			}
-			c.class = a_class(a)
+			c.class = dying_class(c)
 			free_block(h, c, array_size(int(a.cap)))
 		} else {
 			o := (^Object_Block)(c)
@@ -272,7 +272,7 @@ free_tree :: #force_no_inline proc(h: ^Heap, kind: Kind, b: ^Block) #no_bounds_c
 				drop_child(h, e.key)
 				drop_child(h, e.value)
 			}
-			c.class = o_class(o)
+			c.class = dying_class(c)
 			free_block(h, c, object_size(int(o.cap)))
 		}
 	}
@@ -285,13 +285,8 @@ DYING_ARRAY :: u8(0xFE)
 DYING_OBJECT :: u8(0xFD)
 
 @(private = "file")
-a_class :: #force_inline proc "contextless" (a: ^Array_Block) -> u8 {
-	return u8(a.rc >> 24)
-}
-
-@(private = "file")
-o_class :: #force_inline proc "contextless" (o: ^Object_Block) -> u8 {
-	return u8(o.rc >> 24)
+dying_class :: #force_inline proc "contextless" (b: ^Block) -> u8 {
+	return u8(b.rc >> 24)
 }
 
 @(private = "file")
@@ -403,7 +398,14 @@ free_one :: proc(h: ^Heap, kind: Kind, b: ^Block) {
 			}
 			delete(ob.group_cache)
 		}
-		if ob.owned && ob.ov != nil {
+		if len(ob.decoded_refs) > 0 || cap(ob.decoded_refs) > 0 {
+			alloc := heap_allocator(h)
+			for _, s in ob.decoded_refs {
+				delete(s, alloc)
+			}
+			delete(ob.decoded_refs)
+		}
+		if ob.ov != nil {
 			edit.destroy(ob.ov)
 			free(ob.ov, heap_allocator(h))
 		}
@@ -437,7 +439,7 @@ document_value :: proc(h: ^Heap, doc: tape.Document, owned: bool, synthetic := f
 	whole.n = u32(root_idx)
 	if k := doc.nodes[root_idx].kind; k != .Array && k != .Object {
 		// A scalar root is the value it reads as, a text decoded, keeping its document origin.
-		v, vs := node_value(h, d, root_idx)
+		v, vs := node_at(h, d, root_idx)
 		if vs != .Ok {
 			d.owned = false
 		}
@@ -445,25 +447,6 @@ document_value :: proc(h: ^Heap, doc: tape.Document, owned: bool, synthetic := f
 		return v, vs
 	}
 	return whole, .Ok
-}
-
-// Writes node `at` of document value `doc_val` (obtained from `document_value`) as JSON into `out`,
-// decoding escaped strings/bytes via `node_value` and handling non-container roots cleanly.
-@(require_results)
-write_document_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, doc_val: Value, at: tape.Node_Index, opts: Json_Options = {}) -> Status {
-	if doc_val.kind == .Node {
-		d := (^Doc_Block)(doc_val.p)
-		if at == tape.NO_NODE || uint(at) >= uint(len(d.doc.nodes)) {
-			return put_bytes(h, out, "null")
-		}
-		v := node_value(h, d, at) or_return
-		defer release(h, v)
-		return write_json(h, out, v, opts)
-	}
-	if at == tape.ROOT && doc_val.kind != .Absent {
-		return write_json(h, out, doc_val, opts)
-	}
-	return put_bytes(h, out, "null")
 }
 
 // Sets the fresh block `d` to hold `doc`.
@@ -479,56 +462,11 @@ init_doc_block :: proc "contextless" (h: ^Heap, d: ^Doc_Block, doc: tape.Documen
 	}
 }
 
-// Sets `Heap.err` and returns `.Error`. The operands are retained, as the error outlives them.
-fail :: proc(h: ^Heap, kind: Error_Kind, op: Op, a := ABSENT, b := ABSENT, detail := "") -> Status {
-	clear_error(h)
-	h.err = {kind = kind, op = op, a = retain(a), b = retain(b), detail = detail}
-	return .Error
-}
-
-@(cold)
-fail_memory :: proc(h: ^Heap) -> Status {
-	clear_error(h)
-	h.err = {kind = .Memory}
-	return .Error
-}
-
-// Raises a user-visible string error on `Heap.err` (concatenating `parts`), returning `.Error`.
-@(cold)
-raise_text :: proc(h: ^Heap, parts: ..string) -> Status {
-	total := 0
-	for p in parts {
-		total += len(p)
+@(private)
+reject_partial :: proc(h: ^Heap, v: Value) -> Status {
+	if value_has_partial(v) {
+		h.tainted = true
+		return fail(h, .Range, .Pointer, detail = "cannot patch partial document")
 	}
-	tv, buf, st := make_text(h, total)
-	if st != .Ok {
-		return st
-	}
-	off := 0
-	for p in parts {
-		copy(buf[off:off + len(p)], p)
-		off += len(p)
-	}
-	defer release(h, tv)
-	return fail(h, .Raised, .None, tv)
-}
-
-// Gives up the error `Heap.err` holds, and leaves none.
-clear_error :: proc(h: ^Heap) {
-	release(h, h.err.a)
-	release(h, h.err.b)
-	h.err = {}
-}
-
-// The error `Heap.err` holds, which the caller now owns, leaving none.
-take_error :: proc(h: ^Heap) -> Error {
-	e := h.err
-	h.err = {}
-	return e
-}
-
-destroy_error :: proc(h: ^Heap, e: ^Error) {
-	release(h, e.a)
-	release(h, e.b)
-	e^ = {}
+	return .Ok
 }

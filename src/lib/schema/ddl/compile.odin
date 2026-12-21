@@ -4,16 +4,12 @@ package ddl
 
 import "base:runtime"
 import "core:mem"
-import "core:slice"
-import "core:strings"
 import "stury:lib/schema/rules"
 
 Compile_Options :: struct {
 	table_name:    string,
 	as_array:      bool,
 	assert_format: Maybe(bool),
-	// When true, rejects uncompiled CHECKs at compile time; otherwise counts them in `Sql_Table_Ext.uncompiled_checks`.
-	strict_checks: bool,
 }
 
 // Compiles the table `opts.table_name` names, or the first, into the description of its rows.
@@ -61,7 +57,6 @@ Compiler :: struct {
 	tbl:            ^Table_Def,
 	d:              ^rules.Description,
 	assert_format:  bool,
-	strict_checks:  bool,
 	col_not_null:   []bool,
 	col_non_null_k: []rules.Kinds,
 	allocator:      runtime.Allocator,
@@ -90,19 +85,31 @@ c_push :: proc(c: ^Compiler, arr: ^[dynamic]$T, vals: ..T) -> bool {
 	return true
 }
 
+@(private, require_results)
+c_make :: proc(c: ^Compiler, $T: typeid, n: int) -> ([]T, bool) {
+	out, err := rules.make_slice_checked(T, n, c.allocator)
+	if err != nil {
+		c.oom = true
+		return nil, false
+	}
+	return out, true
+}
+
+@(private, require_results)
+c_clone :: proc(c: ^Compiler, src: []$T) -> ([]T, bool) {
+	out, ok := c_make(c, T, len(src))
+	if ok { copy(out, src) }
+	return out, ok
+}
+
 @(private)
 c_keep :: proc(c: ^Compiler, s: string) -> string {
 	if c.oom || s == "" {
 		return ""
 	}
-	cp, err := strings.clone(s, c.allocator)
-	if err != nil || len(cp) != len(s) {
-		delete(cp, c.allocator)
+	cp, err := rules.keep_text(c.d, s)
+	if err != nil {
 		c.oom = true
-		return ""
-	}
-	if !c_push(c, &c.d.texts, cp) {
-		delete(cp, c.allocator)
 		return ""
 	}
 	return cp
@@ -142,12 +149,8 @@ c_maybe_not :: proc(c: ^Compiler, inner: rules.Node_Index, negated: bool) -> (ru
 @(private)
 c_add_object :: proc(c: ^Compiler, o: rules.Object) -> i32 {
 	if c.oom || !c_push(c, &c.d.objects, o) {
-		delete(o.members, c.allocator)
-		delete(o.patterns, c.allocator)
-		for x in o.dependents {
-			delete(x.required, c.allocator)
-		}
-		delete(o.dependents, c.allocator)
+		o := o
+		rules.object_destroy_slices(&o, c.allocator)
 		return -1
 	}
 	return i32(len(c.d.objects) - 1)
@@ -156,11 +159,8 @@ c_add_object :: proc(c: ^Compiler, o: rules.Object) -> i32 {
 @(private)
 c_add_array :: proc(c: ^Compiler, a: rules.Array) -> i32 {
 	if c.oom || !c_push(c, &c.d.arrays, a) {
-		delete(a.prefix, c.allocator)
-		for k in a.keys {
-			delete(k.members, c.allocator)
-		}
-		delete(a.keys, c.allocator)
+		a := a
+		rules.array_destroy_slices(&a, c.allocator)
 		return -1
 	}
 	return i32(len(c.d.arrays) - 1)
@@ -254,7 +254,6 @@ compile_table_description :: proc(
 		tbl            = tbl,
 		d              = &d,
 		assert_format  = opts.assert_format.? or_else true,
-		strict_checks  = opts.strict_checks,
 		col_not_null   = col_nn,
 		col_non_null_k = col_kinds,
 		allocator      = allocator,
@@ -329,10 +328,7 @@ compile_table_description :: proc(
 		n := &d.nodes[col_node_ids[i]]
 		if len(col_extras[i]) == 1 && can_inline_single_all_of(n, &d.nodes[col_extras[i][0]]) {
 			inline_into(n, &d.nodes[col_extras[i][0]])
-		} else if sl, serr := slice.clone(col_extras[i][:], allocator); serr != nil || len(sl) < len(col_extras[i]) {
-			delete(sl, allocator)
-			c.oom = true
-		} else {
+		} else if sl, sl_ok := c_clone(&c, col_extras[i][:]); sl_ok {
 			n.all_of = sl
 		}
 		if c.oom {
@@ -349,10 +345,7 @@ compile_table_description :: proc(
 
 	row_node := rules.Node{kinds = {.Object}, array = -1, object = obj_idx, title = c_keep(&c, tbl.name)}
 	if len(row_all_of) > 0 {
-		if sl, serr := slice.clone(row_all_of[:], allocator); serr != nil || len(sl) < len(row_all_of) {
-			delete(sl, allocator)
-			c.oom = true
-		} else {
+		if sl, sl_ok := c_clone(&c, row_all_of[:]); sl_ok {
 			row_node.all_of = sl
 		}
 	}
@@ -365,10 +358,7 @@ compile_table_description :: proc(
 		}
 		checks_out: []rules.Sql_Check
 		if !c.oom && len(row_sql_checks) > 0 {
-			if cs, cerr := slice.clone(row_sql_checks[:], allocator); cerr != nil || len(cs) < len(row_sql_checks) {
-				delete(cs, allocator)
-				c.oom = true
-			} else {
+			if cs, cs_ok := c_clone(&c, row_sql_checks[:]); cs_ok {
 				checks_out = cs
 			}
 		}
@@ -413,20 +403,12 @@ compile_table_description :: proc(
 build_array_keys :: proc(c: ^Compiler, pk: []string, uniq: [][]string) -> []rules.Key_Constraint {
 	n := (1 if len(pk) > 0 else 0) + len(uniq)
 	if n == 0 { return nil }
-	out, err := make([]rules.Key_Constraint, n, c.allocator)
-	if err != nil || len(out) < n {
-		delete(out, c.allocator)
-		c.oom = true
-		return nil
-	}
+	out, ok := c_make(c, rules.Key_Constraint, n)
+	if !ok { return nil }
 	at := 0
 	clone_group :: proc(c: ^Compiler, out: []rules.Key_Constraint, at: ^int, cols: []string, primary: bool) -> bool {
-		cl, cerr := slice.clone(cols, c.allocator)
-		if cerr != nil || len(cl) < len(cols) {
-			delete(cl, c.allocator)
-			c.oom = true
-			return false
-		}
+		cl, cok := c_clone(c, cols)
+		if !cok { return false }
 		out[at^] = {members = cl, primary = primary}
 		at^ += 1
 		return true

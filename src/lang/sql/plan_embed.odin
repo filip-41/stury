@@ -194,11 +194,7 @@ flush_table_embed_demand :: proc(
 		}
 		eff_slot = &unwrapped_slot
 	}
-	row_need, rerr := finalize_collector(eff_slot, ds.scratch)
-	if rerr != nil {
-		ds.err = rerr
-		return
-	}
+	row_need := finalize_collector(eff_slot, ds.scratch)
 	// Table embeds (e.g. `SELECT COUNT(*) FROM ~jq('.')`) still need element existence even when no columns are selected.
 	exists_path := [1]query.Demand_Path{{steps = nil, grain = .Exists}}
 	if row_need.mode == .None {
@@ -317,48 +313,48 @@ compose_sql_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocato
 		n_raw := len(prog.plan.main.paths) + len(prog.doc_plan.main.paths)
 		union_paths, uerr := make([dynamic]query.Demand_Path, 0, n_raw, scratch)
 		if uerr != nil && n_raw > 0 {
-			return {}, false
+			return plan, false
 		}
 		if prog.plan.main.mode == .Partial {
 			for p in prog.plan.main.paths {
 				if _, aerr := append(&union_paths, p); aerr != nil {
-					return {}, false
+					return plan, false
 				}
 			}
 		}
 		if prog.doc_plan.main.mode == .Partial {
 			for p in prog.doc_plan.main.paths {
 				if _, aerr := append(&union_paths, p); aerr != nil {
-					return {}, false
+					return plan, false
 				}
 			}
 		}
 		plan.main = query.finalize_source_demand(union_paths[:], facts, allocator)
 		if len(union_paths) > 0 && plan.main.mode == .None {
-			return {}, false
+			return plan, false
 		}
 	}
 
 	if len(prog.plan.aux) > 0 {
 		entries, aerr := make([]query.Named_Demand, len(prog.plan.aux), scratch)
-		if aerr != nil { return {}, false }
+		if aerr != nil { return plan, false }
 		for &au, i in prog.plan.aux {
 			entries[i] = {name = au.name, demand = query.clone_source_demand(au.demand, allocator), is_uri = au.is_uri}
 		}
 		if query.set_aux_demands(&plan, entries) != nil {
 			for &e in entries { query.destroy_source_demand(&e.demand) }
-			return {}, false
+			return plan, false
 		}
 	}
 	if len(prog.plan.serial_why) > 0 {
 		sw, serr := make([]string, len(prog.plan.serial_why), allocator)
-		if serr != nil { return {}, false }
+		if serr != nil { return plan, false }
 		copy(sw, prog.plan.serial_why)
 		plan.serial_why = sw
 	}
 	if len(prog.plan.embeds) > 0 {
 		ems, eerr := query.clone_embed_summaries(prog.plan.embeds, allocator)
-		if eerr != nil { return {}, false }
+		if eerr != nil { return plan, false }
 		plan.embeds = ems
 	}
 

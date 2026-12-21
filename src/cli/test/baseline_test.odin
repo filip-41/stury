@@ -8,6 +8,22 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
+@(private = "file")
+read_json_doc :: proc(t: ^testing.T, path: string) -> (doc: tape.Document, raw: []u8) {
+	rerr: os.Error; raw, rerr = os.read_entire_file(path, context.allocator); testing.expect_value(t, rerr, nil)
+	berr: tape.Error; doc, berr = engine.build(raw, engine.spec_of_id(.Json), {}, context.allocator); testing.expect_value(t, berr, nil)
+	return
+}
+@(private = "file")
+doc_int_at :: proc(t: ^testing.T, doc: ^tape.Document, parent: tape.Node_Index, key: string, want: i64) {
+	n, p := tape.member({doc = doc}, parent, key); testing.expect_value(t, p, tape.Presence.Found)
+	v, ok := tape.node_number(doc, n); testing.expect(t, ok && v.kind == .Int && i64(v.bits) == want, key)
+}
+@(private = "file")
+expect_substrs :: proc(t: ^testing.T, haystack: string, needles: []string, loc := #caller_location) {
+	for n in needles { testing.expect(t, strings.contains(haystack, n), haystack, loc = loc) }
+}
+
 @(test)
 baseline_create_suppress_line_shift_and_prune :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -34,28 +50,16 @@ baseline_create_suppress_line_shift_and_prune :: proc(t: ^testing.T) {
 		testing.expect_value(t, ru.stdout, "")
 		testing.expect_value(t, ru.stderr, "stury: baseline updated (3 entries)\n")
 
-		raw, rerr := os.read_entire_file(bl, context.allocator)
-		testing.expect_value(t, rerr, nil)
-		defer delete(raw)
+		doc, raw := read_json_doc(t, bl); defer delete(raw); defer tape.destroy_document(&doc)
 		testing.expect(t, !strings.contains(string(raw), `"snippet"`), string(raw))
-		doc, berr := engine.build(raw, engine.spec_of_id(.Json), {}, context.allocator)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy_document(&doc)
-		r := tape.Reader{doc = &doc}
-		vn, vp := tape.member(r, tape.ROOT, "version")
-		testing.expect_value(t, vp, tape.Presence.Found)
-		ver, vok := tape.node_number(&doc, vn)
-		testing.expect(t, vok && ver.kind == .Int && i64(ver.bits) == 1, "expected baseline version 1")
-		en, ep := tape.member(r, tape.ROOT, "entries")
+		doc_int_at(t, &doc, tape.ROOT, "version", 1)
+		en, ep := tape.member({doc = &doc}, tape.ROOT, "entries")
 		testing.expect_value(t, ep, tape.Presence.Found)
-		// First entry should be from `a.jsonc` (sorted before `b.json` even though `b.json` was passed first),
-		// stored relative to the baseline file's directory (never a machine-specific absolute path).
-		e0, ep0 := tape.element(r, en, 0)
+		// First entry should be from `a.jsonc` (sorted before `b.json`), stored relative to baseline dir.
+		e0, ep0 := tape.element({doc = &doc}, en, 0)
 		testing.expect_value(t, ep0, tape.Presence.Found)
-		f0, fp0 := tape.member(r, e0, "file")
-		testing.expect_value(t, fp0, tape.Presence.Found)
-		buf := make([]u8, max(tape.text_room(&doc, f0), 1))
-		defer delete(buf)
+		f0, fp0 := tape.member({doc = &doc}, e0, "file"); testing.expect_value(t, fp0, tape.Presence.Found)
+		buf := make([]u8, max(tape.text_room(&doc, f0), 1), context.temp_allocator)
 		fs, _ := tape.node_text(&doc, f0, buf)
 		testing.expect_value(t, fs, "a.jsonc")
 	}
@@ -82,10 +86,7 @@ baseline_create_suppress_line_shift_and_prune :: proc(t: ^testing.T) {
 		testing.expect(t, os.write_entire_file(fb, transmute([]u8)string("{\n  \"id\": \"bad\",\n  \"name\": \"ok\",\n  \"extra\": true\n}\n")) == nil, "rewrite b.json")
 		rc := invoke({"check", "--schema", sch, "--baseline", bl, fa, fb}); defer run_out_destroy(&rc)
 		testing.expect_value(t, rc.code, 1)
-		testing.expect(t, strings.contains(rc.stderr, "stury: 3 baselined, 1 new\n"), rc.stderr)
-		testing.expect(t, strings.contains(rc.stderr, "/id"), rc.stderr)
-		testing.expect(t, strings.contains(rc.stderr, `  "id": "bad"`), rc.stderr)
-		testing.expect(t, strings.contains(rc.stderr, "^\n"), rc.stderr)
+		expect_substrs(t, rc.stderr, {"stury: 3 baselined, 1 new\n", "/id", `  "id": "bad"`, "^\n"})
 		testing.expect(t, !strings.contains(rc.stderr, "/extra"), rc.stderr)
 	}
 
@@ -94,9 +95,7 @@ baseline_create_suppress_line_shift_and_prune :: proc(t: ^testing.T) {
 		testing.expect(t, os.write_entire_file(fb, transmute([]u8)string("{\"id\": 01}\n")) == nil, "rewrite bad syntax b.json")
 		rc := invoke({"check", "--schema", sch, "--baseline", bl, fa, fb}); defer run_out_destroy(&rc)
 		testing.expect_value(t, rc.code, 5)
-		testing.expect(t, strings.contains(rc.stderr, "stury: 2 baselined, 1 new\n"), rc.stderr)
-		testing.expect(t, strings.contains(rc.stderr, "  {\"id\": 01}\n"), rc.stderr)
-		testing.expect(t, strings.contains(rc.stderr, "^\n"), rc.stderr)
+		expect_substrs(t, rc.stderr, {"stury: 2 baselined, 1 new\n", "  {\"id\": 01}\n", "^\n"})
 	}
 
 	// 6. Fixing `b.json` and re-running `--update-baseline` prunes the resolved entry.
@@ -144,16 +143,10 @@ baseline_all_report_formats_and_duplicates :: proc(t: ^testing.T) {
 			case "lines":
 				testing.expect_value(t, r.stdout, "")
 				testing.expect_value(t, r.stderr, "stury: 1 baselined, 0 new\n")
-			case "json":
-				testing.expect(t, strings.contains(r.stdout, `"baselined": 1`), r.stdout)
-				testing.expect(t, strings.contains(r.stdout, `"new": 0`), r.stdout)
-				testing.expect(t, strings.contains(r.stdout, `"diagnostics": []`), r.stdout)
-			case "sarif":
-				testing.expect(t, strings.contains(r.stdout, `"results": []`), r.stdout)
-			case "github":
-				testing.expect_value(t, r.stdout, "")
-			case "gitlab":
-				testing.expect_value(t, r.stdout, "[]\n")
+			case "json":   expect_substrs(t, r.stdout, {`"baselined": 1`, `"new": 0`, `"diagnostics": []`})
+			case "sarif":  testing.expect(t, strings.contains(r.stdout, `"results": []`), r.stdout)
+			case "github": testing.expect_value(t, r.stdout, "")
+			case "gitlab": testing.expect_value(t, r.stdout, "[]\n")
 			case "junit":
 				testing.expect(t, engine.validate(transmute([]u8)r.stdout, engine.spec_of_id(.Xml), {}) == nil, r.stdout)
 				testing.expect(t, strings.contains(r.stdout, `tests="1" failures="0"`), r.stdout)
@@ -163,29 +156,14 @@ baseline_all_report_formats_and_duplicates :: proc(t: ^testing.T) {
 
 	// Add a 2nd error (`/b` wrong type) -> 1 baselined + 1 new across all 6 report formats (exit 1).
 	testing.expect(t, os.write_entire_file(f, transmute([]u8)string(`{"a":"wrong","b":42}`)) == nil, "add 2nd error")
-	{
-		for rep in ([6]string{"lines", "json", "sarif", "github", "gitlab", "junit"}) {
-			r := invoke({"check", "--schema", sch, "--baseline", bl, "--report", rep, f}); defer run_out_destroy(&r)
-			testing.expectf(t, r.code == 1, "partial-baselined --report %s got %d", rep, r.code)
-			if rep == "lines" {
-				testing.expect(t, strings.contains(r.stderr, "stury: 1 baselined, 1 new\n"), r.stderr)
-				testing.expect(t, strings.contains(r.stderr, "/b"), r.stderr)
-				testing.expect(t, !strings.contains(r.stderr, "/a"), r.stderr)
-			} else if rep == "junit" {
-				testing.expect(t, engine.validate(transmute([]u8)r.stdout, engine.spec_of_id(.Xml), {}) == nil, r.stdout)
-				testing.expect(t, strings.contains(r.stdout, `failures="1"`), r.stdout)
-				testing.expect(t, strings.contains(r.stdout, "/b"), r.stdout)
-				testing.expect(t, !strings.contains(r.stdout, "/a"), r.stdout)
-			} else {
-				testing.expect(t, strings.contains(r.stdout, "/b"), r.stdout)
-				testing.expect(t, !strings.contains(r.stdout, "/a"), r.stdout)
-				if rep == "json" {
-					testing.expect(t, strings.contains(r.stdout, `"total": 2`), r.stdout)
-					testing.expect(t, strings.contains(r.stdout, `"baselined": 1`), r.stdout)
-					testing.expect(t, strings.contains(r.stdout, `"new": 1`), r.stdout)
-				}
-			}
-		}
+	for rep in ([6]string{"lines", "json", "sarif", "github", "gitlab", "junit"}) {
+		r := invoke({"check", "--schema", sch, "--baseline", bl, "--report", rep, f}); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 1, "partial-baselined --report %s got %d", rep, r.code)
+		out := r.stderr if rep == "lines" else r.stdout
+		testing.expect(t, strings.contains(out, "/b") && !strings.contains(out, "/a"), out)
+		if rep == "lines" { testing.expect(t, strings.contains(out, "stury: 1 baselined, 1 new\n"), out) }
+		if rep == "json"  { expect_substrs(t, out, {`"total": 2`, `"baselined": 1`, `"new": 1`}) }
+		if rep == "junit" { testing.expect(t, engine.validate(transmute([]u8)out, engine.spec_of_id(.Xml), {}) == nil && strings.contains(out, `failures="1"`), out) }
 	}
 
 	// Count-aware duplicate matching on NDJSON: 1 baselined bad row + 1 new identical bad row -> 1 baselined, 1 new.
@@ -226,9 +204,7 @@ baseline_filter_and_error_handling :: proc(t: ^testing.T) {
 
 		rn := invoke({"check", "--filter", ".nmae, .aeg, .typo", "--schema", sch, "--baseline", fbl, "--report", "json"}); defer run_out_destroy(&rn)
 		testing.expect_value(t, rn.code, 1)
-		testing.expect(t, strings.contains(rn.stdout, `"baselined": 2`), rn.stdout)
-		testing.expect(t, strings.contains(rn.stdout, `"new": 1`), rn.stdout)
-		testing.expect(t, strings.contains(rn.stdout, ".typo"), rn.stdout)
+		expect_substrs(t, rn.stdout, {`"baselined": 2`, `"new": 1`, ".typo"})
 		testing.expect(t, !strings.contains(rn.stdout, ".nmae"), rn.stdout)
 	}
 
@@ -289,9 +265,7 @@ baseline_max_errors_parity_redact_cbor_and_gzip :: proc(t: ^testing.T) {
 		testing.expect(t, os.write_entire_file(f, transmute([]u8)string(`{"a":0,"b":0,"secret":"tiny"}`)) == nil, "rewrite m.json")
 		rc := invoke({"check", "--schema", sch, "--baseline", bl, "--max-errors", "1", "--report", "json", f}); defer run_out_destroy(&rc)
 		testing.expect_value(t, rc.code, 1)
-		testing.expect(t, strings.contains(rc.stdout, `"baselined": 2`), rc.stdout)
-		testing.expect(t, strings.contains(rc.stdout, `"new": 1`), rc.stdout)
-		testing.expect(t, strings.contains(rc.stdout, "/secret"), rc.stdout)
+		expect_substrs(t, rc.stdout, {`"baselined": 2`, `"new": 1`, "/secret"})
 
 		// Same for `check --filter --baseline --max-errors 1`.
 		fbl := join_path(t, dir, "mf_bl.json"); defer delete(fbl)
@@ -312,8 +286,7 @@ baseline_max_errors_parity_redact_cbor_and_gzip :: proc(t: ^testing.T) {
 
 		rc := invoke({"check", "--schema", sch, "--baseline", bl, "--redact", "/secret", "--report", "json", f}); defer run_out_destroy(&rc)
 		testing.expect_value(t, rc.code, 0)
-		testing.expect(t, strings.contains(rc.stdout, `"baselined": 1`), rc.stdout)
-		testing.expect(t, strings.contains(rc.stdout, `"new": 0`), rc.stdout)
+		expect_substrs(t, rc.stdout, {`"baselined": 1`, `"new": 0`})
 		testing.expect(t, !strings.contains(rc.stdout, "s3cr3t!"), rc.stdout)
 	}
 
@@ -403,11 +376,7 @@ baseline_root_relative_counts_and_multiwave_ndjson :: proc(t: ^testing.T) {
 		testing.expect_value(t, ru.code, 0)
 		testing.expect_value(t, ru.stderr, "stury: baseline updated (1 entry, 2 findings)\n")
 
-		bl_raw, rerr := os.read_entire_file(bl, context.allocator); defer delete(bl_raw)
-		testing.expect_value(t, rerr, nil)
-		bl_doc, berr := engine.build(bl_raw, engine.spec_of_id(.Json), {}, context.allocator)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy_document(&bl_doc)
+		bl_doc, bl_raw := read_json_doc(t, bl); defer delete(bl_raw); defer tape.destroy_document(&bl_doc)
 		br := tape.Reader{doc = &bl_doc}
 		en, ep := tape.member(br, tape.ROOT, "entries")
 		testing.expect_value(t, ep, tape.Presence.Found)
@@ -415,22 +384,16 @@ baseline_root_relative_counts_and_multiwave_ndjson :: proc(t: ^testing.T) {
 		testing.expect_value(t, ep1, tape.Presence.Missing) // strictly 1 collapsed entry
 		e0, ep0 := tape.element(br, en, 0)
 		testing.expect_value(t, ep0, tape.Presence.Found)
-		cn, cp := tape.member(br, e0, "count")
-		testing.expect_value(t, cp, tape.Presence.Found)
-		cnt_val, cok := tape.node_number(&bl_doc, cn)
-		testing.expect(t, cok && cnt_val.kind == .Int && i64(cnt_val.bits) == 2, "expected collapsed count == 2")
+		doc_int_at(t, &bl_doc, e0, "count", 2)
 
 		r2 := invoke({"check", "--schema", sch, "--baseline", bl, "--report", "json", nd}); defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 0)
-		testing.expect(t, strings.contains(r2.stdout, `"baselined": 2`), r2.stdout)
-		testing.expect(t, strings.contains(r2.stdout, `"new": 0`), r2.stdout)
-
+		expect_substrs(t, r2.stdout, {`"baselined": 2`, `"new": 0`})
 		// Adding a 3rd identical bad row -> 2 baselined, 1 new (exit 1).
 		testing.expect(t, os.write_entire_file(nd, transmute([]u8)string("{\"id\":\"bad\"}\n{\"id\":\"bad\"}\n{\"id\":\"bad\"}\n")) == nil, "write 3 dup rows")
 		r3 := invoke({"check", "--schema", sch, "--baseline", bl, "--report", "json", nd}); defer run_out_destroy(&r3)
 		testing.expect_value(t, r3.code, 1)
-		testing.expect(t, strings.contains(r3.stdout, `"baselined": 2`), r3.stdout)
-		testing.expect(t, strings.contains(r3.stdout, `"new": 1`), r3.stdout)
+		expect_substrs(t, r3.stdout, {`"baselined": 2`, `"new": 1`})
 
 		// Invalid `"count"` values and invalid `"fingerprint"` format exit 2.
 		VALID_FP :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

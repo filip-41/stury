@@ -119,11 +119,7 @@ quarantine_format_at :: proc(
 		return fmt.aprintf("%s:%d:%d", display, 1 + line_offset, 1 + col_offset, allocator = alloc), true
 	}
 	local_lidx: tape.Line_Index
-	use_lidx := lidx
-	if use_lidx == nil {
-		local_lidx = tape.Line_Index{allocator = alloc}
-		use_lidx = &local_lidx
-	}
+	use_lidx := ensure_line_index(lidx, &local_lidx, alloc)
 	defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
 	pl := tape.offset_place(psrc, use_lidx, min(place_off + err_at, u64(len(psrc))), 0, 1, alloc)
 	col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
@@ -167,6 +163,57 @@ quarantine_write_line :: proc(qw: ^Quarantine_Writer, line: []u8) -> bool {
 	return true
 }
 
+@(private = "file")
+Quarantine_Err_Fn :: #type proc(tt: ^engine.Write_Token_Tape, ctx: rawptr, alloc: runtime.Allocator) -> bool
+
+@(private = "file", optimization_mode = "favor_size")
+quarantine_build_line :: proc(
+	rec_no: i64, at_str: string, rec_text: []u8, title, status: string,
+	ctx: rawptr, write_errors: Quarantine_Err_Fn, alloc: runtime.Allocator,
+) -> (line: []u8, ok: bool) {
+	tt: engine.Write_Token_Tape
+	if !quarantine_begin_entry(&tt, rec_no, at_str, rec_text, title, status, alloc) {
+		engine.token_tape_drop(&tt)
+		return nil, false
+	}
+	defer engine.token_tape_drop(&tt)
+	if !write_errors(&tt, ctx, alloc) || !tt_close(&tt) || !tt_close(&tt) || !tt_close(&tt) {
+		return nil, false
+	}
+	return tt_to_json_bytes(&tt, 0, alloc)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+quarantine_emit :: proc(
+	qw: ^Quarantine_Writer, rec_no: i64, display: string, first_at: u64,
+	src: []u8, sp: engine.Spec, ro: tape.Options,
+	place_src: []u8, place_off: u64, redact_paths: []string,
+	line_offset, col_offset: i64, lidx: ^tape.Line_Index,
+	ctx: rawptr, write_errors: Quarantine_Err_Fn, alloc: runtime.Allocator,
+) -> bool {
+	if qw == nil || !qw.active || qw.write_failed { return false }
+	psrc := place_src if len(place_src) > 0 else src
+	e, _ := engine.entry_of_spec(sp)
+	at_str, at_owned := quarantine_format_at(display, e.binary, psrc, place_off, first_at, line_offset, col_offset, lidx, default_line1 = true, alloc = alloc)
+	defer if at_owned { delete(at_str, alloc) }
+	rec_text, rec_owned, rec_ok := redact_record_bytes(src, sp, ro, redact_paths, alloc)
+	defer if rec_owned { delete(rec_text, alloc) }
+	if !rec_ok { rec_text = transmute([]u8)string(REDACTED_RECORD_FALLBACK) }
+	line, lok := quarantine_build_line(rec_no, at_str, rec_text, "Invalid input", "422", ctx, write_errors, alloc)
+	if !lok { qw.write_failed = true; return false }
+	defer delete(line, alloc)
+	return quarantine_write_line(qw, line)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+quarantine_err_obj :: proc(tt: ^engine.Write_Token_Tape, ptr, code, msg: string, alloc: runtime.Allocator) -> bool {
+	return tt_open(tt, .Object) &&
+		tt_kv_safe(tt, "pointer", ptr, alloc) &&
+		tt_kv(tt, "code", .String, code) &&
+		tt_kv_safe(tt, "message", msg, alloc) &&
+		tt_close(tt)
+}
+
 // Formats a structured bad-record envelope (`{"record":N,"at":...,"text":...,"problem":...}\n`)
 // into an owned `[]u8` slice for `--quarantine`.
 @(private, optimization_mode = "favor_size")
@@ -199,25 +246,13 @@ quarantine_format_bad_line :: proc(
 	at_str, at_owned := quarantine_format_at(display, e.binary, psrc, place_off, err_at, line_offset, col_offset, lidx, default_line1 = false, alloc = alloc)
 	defer if at_owned { delete(at_str, alloc) }
 
-	tt: engine.Write_Token_Tape
+	Bad_Ctx :: struct { code, msg: string }
+	bctx := Bad_Ctx{code = "budget" if is_ex else "walk", msg = msg if msg != "" else "parse error"}
 	emit_raw := transmute([]u8)string(REDACTED_RECORD_FALLBACK) if redact else text
-	title := "Budget exceeded" if is_ex else "Bad record"
-	code := "budget" if is_ex else "walk"
-	if !quarantine_begin_entry(&tt, rec_no, at_str, emit_raw, title, "400", alloc) {
-		engine.token_tape_drop(&tt)
-		return nil, false
-	}
-	defer engine.token_tape_drop(&tt)
-	tok_ok := tt_open(&tt, .Object) &&
-		tt_kv(&tt, "pointer", .String, "") &&
-		tt_kv(&tt, "code", .String, code) &&
-		tt_kv_safe(&tt, "message", msg if msg != "" else "parse error", alloc) &&
-		tt_close(&tt) &&
-		tt_close(&tt) &&
-		tt_close(&tt) &&
-		tt_close(&tt)
-	if !tok_ok { return nil, false }
-	return tt_to_json_bytes(&tt, 0, alloc)
+	return quarantine_build_line(rec_no, at_str, emit_raw, "Budget exceeded" if is_ex else "Bad record", "400", &bctx, proc(tt: ^engine.Write_Token_Tape, raw: rawptr, alloc: runtime.Allocator) -> bool {
+		c := (^Bad_Ctx)(raw)
+		return quarantine_err_obj(tt, "", c.code, c.msg, alloc)
+	}, alloc)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -519,119 +554,46 @@ quarantine_write_invalid :: proc(
 	col_offset: i64 = 0,
 	lidx: ^tape.Line_Index = nil,
 ) -> bool {
-	if qw == nil || !qw.active || qw.write_failed { return false }
-	psrc := place_src if len(place_src) > 0 else src
-	e, _ := engine.entry_of_spec(sp)
+	Invalid_Ctx :: struct { entries: []engine.Check_Error, redact_paths: []string }
+	ictx := Invalid_Ctx{entries = entries, redact_paths = redact_paths}
 	first_at := entries[0].at if (len(entries) > 0 && entries[0].at != tape.NO_BYTE) else tape.NO_BYTE
-	at_str, at_owned := quarantine_format_at(display, e.binary, psrc, place_off, first_at, line_offset, col_offset, lidx, default_line1 = true, alloc = alloc)
-	defer if at_owned { delete(at_str, alloc) }
-
-	rec_text, rec_owned, rec_ok := redact_record_bytes(src, sp, ro, redact_paths, alloc)
-	defer if rec_owned { delete(rec_text, alloc) }
-	if !rec_ok {
-		rec_text = transmute([]u8)string(REDACTED_RECORD_FALLBACK)
-	}
-
-	tt: engine.Write_Token_Tape
-	if !quarantine_begin_entry(&tt, rec_no, at_str, rec_text, "Invalid input", "422", alloc) {
-		engine.token_tape_drop(&tt)
-		qw.write_failed = true
-		return false
-	}
-	defer engine.token_tape_drop(&tt)
-	ok := true
-	for ce in entries {
-		if !ok { break }
-		mk := model.map_rules_kind(ce.kind)
-		ptr, ptr_owned, ptr_ok := schema_problem_pointer(ce, mk, alloc)
-		if !ptr_ok { ok = false; break }
-		msg, mok := schema_error_msg_for(ce, mk, ptr, redact_paths, alloc)
-		if mok {
-			ok = tt_open(&tt, .Object) &&
-				tt_kv_safe(&tt, "pointer", ptr, alloc) &&
-				tt_kv(&tt, "code", .String, model.error_code(mk)) &&
-				tt_kv_safe(&tt, "message", msg, alloc) &&
-				tt_close(&tt)
-			delete(msg, alloc)
-		} else {
-			ok = false
+	return quarantine_emit(qw, rec_no, display, first_at, src, sp, ro, place_src, place_off, redact_paths, line_offset, col_offset, lidx, &ictx, proc(tt: ^engine.Write_Token_Tape, raw: rawptr, alloc: runtime.Allocator) -> bool {
+		c := (^Invalid_Ctx)(raw)
+		for ce in c.entries {
+			mk := model.map_rules_kind(ce.kind)
+			ptr, ptr_owned, ptr_ok := schema_problem_pointer(ce, mk, alloc)
+			if !ptr_ok { return false }
+			msg, mok := schema_error_msg_for(ce, mk, ptr, c.redact_paths, alloc)
+			ok := mok && quarantine_err_obj(tt, ptr, model.error_code(mk), msg, alloc)
+			if mok { delete(msg, alloc) }
+			if ptr_owned { delete(ptr, alloc) }
+			if !ok { return false }
 		}
-		if ptr_owned { delete(ptr, alloc) }
-	}
-	ok = ok && tt_close(&tt) && tt_close(&tt) && tt_close(&tt)
-	if !ok {
-		qw.write_failed = true
-		return false
-	}
-	line, lok := tt_to_json_bytes(&tt, 0, alloc)
-	if !lok {
-		qw.write_failed = true
-		return false
-	}
-	defer delete(line, alloc)
-	return quarantine_write_line(qw, line)
+		return true
+	}, alloc)
 }
 
 @(private, optimization_mode = "favor_size")
 quarantine_write_sq_invalid :: proc(
-	qw: ^Quarantine_Writer,
-	rec_no: i64,
-	display: string,
-	findings: []stury.Sq_Check_Finding,
-	runtime_msg: string,
-	src: []u8,
-	sp: engine.Spec,
-	ro: tape.Options,
-	alloc: runtime.Allocator,
-	place_src: []u8 = nil,
-	place_off: u64 = 0,
-	redact_paths: []string = nil,
-	line_offset: i64 = 0,
-	col_offset: i64 = 0,
-	lidx: ^tape.Line_Index = nil,
+	qw: ^Quarantine_Writer, rec_no: i64, display: string,
+	findings: []stury.Sq_Check_Finding, runtime_msg: string,
+	src: []u8, sp: engine.Spec, ro: tape.Options, alloc: runtime.Allocator,
+	place_src: []u8 = nil, place_off: u64 = 0, redact_paths: []string = nil,
+	line_offset: i64 = 0, col_offset: i64 = 0, lidx: ^tape.Line_Index = nil,
 ) -> bool {
-	if qw == nil || !qw.active || qw.write_failed { return false }
-	psrc := place_src if len(place_src) > 0 else src
-	e, _ := engine.entry_of_spec(sp)
+	Sq_Ctx :: struct { findings: []stury.Sq_Check_Finding, runtime_msg: string }
+	sctx := Sq_Ctx{findings = findings, runtime_msg = runtime_msg}
 	first_at := u64(findings[0].offset) if (len(findings) > 0 && findings[0].has_loc && findings[0].offset >= 0) else tape.NO_BYTE
-	at_str, at_owned := quarantine_format_at(display, e.binary, psrc, place_off, first_at, line_offset, col_offset, lidx, default_line1 = true, alloc = alloc)
-	defer if at_owned { delete(at_str, alloc) }
-
-	rec_text, rec_owned, rec_ok := redact_record_bytes(src, sp, ro, redact_paths, alloc)
-	defer if rec_owned { delete(rec_text, alloc) }
-	if !rec_ok { rec_text = transmute([]u8)string(REDACTED_RECORD_FALLBACK) }
-
-	tt: engine.Write_Token_Tape
-	if !quarantine_begin_entry(&tt, rec_no, at_str, rec_text, "Invalid input", "422", alloc) {
-		engine.token_tape_drop(&tt)
-		qw.write_failed = true
-		return false
-	}
-	defer engine.token_tape_drop(&tt)
-	ok := true
-	if len(findings) > 0 {
-		for f in findings {
-			if !ok { break }
-			code := "sq.check" if f.severity == .Error else "sq.warning"
-			ok = tt_open(&tt, .Object) &&
-				tt_kv_safe(&tt, "pointer", f.path, alloc) &&
-				tt_kv(&tt, "code", .String, code) &&
-				tt_kv_safe(&tt, "message", f.message, alloc) &&
-				tt_close(&tt)
+	return quarantine_emit(qw, rec_no, display, first_at, src, sp, ro, place_src, place_off, redact_paths, line_offset, col_offset, lidx, &sctx, proc(tt: ^engine.Write_Token_Tape, raw: rawptr, alloc: runtime.Allocator) -> bool {
+		c := (^Sq_Ctx)(raw)
+		for f in c.findings {
+			if !quarantine_err_obj(tt, f.path, "sq.check" if f.severity == .Error else "sq.warning", f.message, alloc) { return false }
 		}
-	} else if runtime_msg != "" {
-		ok = tt_open(&tt, .Object) &&
-			tt_kv(&tt, "pointer", .String, "") &&
-			tt_kv(&tt, "code", .String, "sq.runtime") &&
-			tt_kv_safe(&tt, "message", runtime_msg, alloc) &&
-			tt_close(&tt)
-	}
-	ok = ok && tt_close(&tt) && tt_close(&tt) && tt_close(&tt)
-	if !ok { qw.write_failed = true; return false }
-	line, lok := tt_to_json_bytes(&tt, 0, alloc)
-	if !lok { qw.write_failed = true; return false }
-	defer delete(line, alloc)
-	return quarantine_write_line(qw, line)
+		if len(c.findings) == 0 && c.runtime_msg != "" {
+			return quarantine_err_obj(tt, "", "sq.runtime", c.runtime_msg, alloc)
+		}
+		return true
+	}, alloc)
 }
 
 @(private, optimization_mode = "favor_size")

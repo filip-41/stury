@@ -346,7 +346,7 @@ run_jq_special :: proc(
 				if s_fatal { return scode }
 				if stopped { break file_loop }
 			}
-			if js.had_err && file_o.skip_bad { had_bad = true }
+			if js.had_err && file_o.skip_bad { had_bad = true; bad_cnt += i64(js.err_cnt) }
 			last_nl = js.line
 			continue
 		}
@@ -565,7 +565,6 @@ run_jq_special :: proc(
 					return code
 				}
 			}
-			rec_line := compute_input_line_number(b, rinfo.hi, file_last_nl, &scan_pos, &scan_nl)
 			if !o.stream {
 				if query.append_owned(&w.h, &arr, dv) != .Ok {
 					rec_loop_close(&it)
@@ -574,6 +573,7 @@ run_jq_special :: proc(
 				}
 				continue
 			}
+			rec_line := compute_input_line_number(b, rinfo.hi, file_last_nl, &scan_pos, &scan_nl) if !o.slurp else i64(0)
 			stopped, s_fatal, scode := stream_doc_via_tostream(o, sh, w, &srun, osink, emit, stderr_w, dv, disp, rec_line, collect_slurp, &arr, &ev_idx, &serr_valid_events)
 			if s_fatal {
 				rec_loop_close(&it)

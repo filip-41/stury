@@ -82,61 +82,45 @@ resolve_xml_scalar :: #force_no_inline proc(
 	}
 	if i >= len(s) { return .String, raw, false }
 
-	// Pure integer fast path (XSD `xs:integer` lexical space: `[+-]?[0-9]+`).
-	if want_int && !want_num {
-		for j := i; j < len(s); j += 1 {
-			if s[j] < '0' || s[j] > '9' { return .String, raw, false }
-		}
-		// Strip redundant leading zeros (keep one digit).
-		d := i
-		for d + 1 < len(s) && s[d] == '0' { d += 1 }
-		if neg && d == len(s) - 1 && s[d] == '0' { neg = false }
-		canon := s[d:]
-		if neg {
-			if d == i && s[0] == '-' {
-				canon = s
-			} else {
-				ok: bool
-				canon, out_owned, ok = write_xml_number(h, buf, true, canon, false, "", "")
-				if !ok { return .String, raw, false }
-			}
-		}
-		return .Number, canon, out_owned
-	}
-
-	// General decimal / float / double lexical form: `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?`.
+	int_only := want_int && !want_num
 	j := i
 	int_start := j
 	for j < len(s) && s[j] >= '0' && s[j] <= '9' { j += 1 }
 	int_digits := j - int_start
 	frac_start, frac_end := j, j
 	has_dot := false
-	if j < len(s) && s[j] == '.' {
-		has_dot = true
-		j += 1
-		frac_start = j
-		for j < len(s) && s[j] >= '0' && s[j] <= '9' { j += 1 }
-		frac_end = j
-	}
-	if int_digits == 0 && frac_end == frac_start { return .String, raw, false }
 	exp_start := j
-	if .Xsd_Decimal not_in l.flags && j < len(s) && (s[j] == 'e' || s[j] == 'E') {
-		j += 1
-		if j < len(s) && (s[j] == '+' || s[j] == '-') { j += 1 }
-		ed := j
-		for j < len(s) && s[j] >= '0' && s[j] <= '9' { j += 1 }
-		if j == ed { return .String, raw, false }
+	if int_only {
+		if int_digits == 0 || j != len(s) { return .String, raw, false }
+	} else {
+		if j < len(s) && s[j] == '.' {
+			has_dot = true
+			j += 1
+			frac_start = j
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' { j += 1 }
+			frac_end = j
+		}
+		if int_digits == 0 && frac_end == frac_start { return .String, raw, false }
+		exp_start = j
+		if .Xsd_Decimal not_in l.flags && j < len(s) && (s[j] == 'e' || s[j] == 'E') {
+			j += 1
+			if j < len(s) && (s[j] == '+' || s[j] == '-') { j += 1 }
+			ed := j
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' { j += 1 }
+			if j == ed { return .String, raw, false }
+		}
+		if j != len(s) { return .String, raw, false }
 	}
-	if j != len(s) { return .String, raw, false }
 
-	// Fast path: already valid RFC 8259 JSON number text (e.g. "19.99", "-0.5", "42").
+	// Normalize `+`, leading zeros, `.5` -> `0.5`, `5.` -> `5.0`, and `-0` (for pure `xs:integer`).
+	d := int_start
+	for d + 1 < int_start + int_digits && s[d] == '0' { d += 1 }
+	if int_only && neg && d == len(s) - 1 && s[d] == '0' {
+		return .Number, "0", false
+	}
 	if s[0] != '+' && !(has_dot && (int_digits == 0 || frac_end == frac_start)) && !(int_digits > 1 && s[int_start] == '0') {
 		return .Number, s, false
 	}
-
-	// Normalize `+`, leading zeros, `.5` -> `0.5`, `5.` -> `5.0` into `buf` (or scratch if huge).
-	d := int_start
-	for d + 1 < int_start + int_digits && s[d] == '0' { d += 1 }
 	int_part := "0" if int_digits == 0 else s[d : int_start + int_digits]
 	out, owned, ok := write_xml_number(h, buf, neg, int_part, has_dot, s[frac_start:frac_end], s[exp_start:])
 	if !ok { return .String, raw, false }

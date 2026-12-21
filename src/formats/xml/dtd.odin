@@ -61,8 +61,9 @@ Dtd :: struct {
 	used_stored: bool,
 	xml_11:      bool,
 	// The expansion the references at the document's level have added, and the most it may reach.
-	total:      u64,
-	limit:      u64,
+	total:           u64,
+	limit:           u64,
+	undeclared_refs: u32,
 	tolerate:   bool, // `tape.Tolerance.Unread_Entity`
 	took:       bool, // a reference to an entity whose text is not read was tolerated
 	stack:      [^]Entity_Frame,

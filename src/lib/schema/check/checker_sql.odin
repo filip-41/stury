@@ -3,7 +3,6 @@
 package check
 
 import "base:runtime"
-import "core:strconv"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
@@ -192,6 +191,22 @@ format_bin_mode :: #force_inline proc "contextless" (format: ^tape.Format) -> Bi
 }
 
 @(private = "file")
+sql_store_decimal :: proc(h: ^Checker, buf: ^[dynamic]u8, dst: ^Sql_Val, raw: string) {
+	nbuf: [128]u8 = ---
+	norm, norm_owned, nst := spell.normalize_decimal_text(raw, nbuf[:], h.scratch)
+	defer if norm_owned { delete(norm, h.scratch) }
+	if nst == .Out_Of_Memory {
+		h.fatal = .No_Memory
+		return
+	}
+	if nst == .Ok && spell.valid_decimal_text(norm) {
+		sql_store_copy(h, buf, dst, .Number, norm)
+		return
+	}
+	dst.kind = .Other
+}
+
+@(private = "file")
 sql_capture_token :: proc(h: ^Checker, src: []u8, format: ^tape.Format, xml_ext: ^tape.Doc_Ext, bin_mode: Bin_Mode, buf: ^[dynamic]u8, dst: ^Sql_Val, t: tape.Token) {
 	if h.dups == .First && dst.kind != .Unset { return }
 	dst^ = {}
@@ -247,18 +262,7 @@ sql_capture_token :: proc(h: ^Checker, src: []u8, format: ^tape.Format, xml_ext:
 		case .True, .False:
 			dst^ = {kind = .Bool, bool_val = pk == .True}
 		case .Number:
-			nbuf: [128]u8 = ---
-			norm, norm_owned, nst := spell.normalize_decimal_text(txt, nbuf[:], h.scratch)
-			defer if norm_owned { delete(norm, h.scratch) }
-			if nst == .Out_Of_Memory {
-				h.fatal = .No_Memory
-				return
-			}
-			if nst == .Ok && spell.valid_decimal_text(norm) {
-				sql_store_copy(h, buf, dst, .Number, norm)
-				return
-			}
-			dst.kind = .Other
+			sql_store_decimal(h, buf, dst, txt)
 		case:
 			sql_store_string_token(h, src, buf, dst, t, txt, owned)
 		}
@@ -513,7 +517,7 @@ sql_check_document :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, ro
 sql_capture_value :: proc(h: ^Checker, buf: ^[dynamic]u8, dst: ^Sql_Val, v: rules.Value) {
 	if h.dups == .First && dst.kind != .Unset { return }
 	dst^ = {}
-	sbuf: [64]u8 = ---
+	sbuf: [128]u8 = ---
 	#partial switch x in v {
 	case nil, rules.Null:
 		dst.kind = .Null
@@ -521,35 +525,17 @@ sql_capture_value :: proc(h: ^Checker, buf: ^[dynamic]u8, dst: ^Sql_Val, v: rule
 		dst^ = {kind = .Bool, bool_val = x}
 	case string:
 		dst^ = {kind = .String, text = x}
-	case i64:
-		s := strconv.write_int(sbuf[:], x, 10)
-		sql_store_copy(h, buf, dst, .Number, s)
-	case u64:
-		s := strconv.write_uint(sbuf[:], x, 10)
-		sql_store_copy(h, buf, dst, .Number, s)
-	case f64:
-		s := strconv.write_float(sbuf[:], x, 'g', -1, 64, {})
-		if spell.valid_decimal_text(s) {
+	case i64, u64, f64, rules.Number_Text:
+		s, owned, nst := rules.value_number_text_ex(v, sbuf[:], h.scratch)
+		defer if owned { delete(s, h.scratch) }
+		if nst == .Out_Of_Memory {
+			h.fatal = .No_Memory
+			return
+		}
+		if nst == .Ok && spell.valid_decimal_text(s) {
 			sql_store_copy(h, buf, dst, .Number, s)
 		} else {
 			dst.kind = .Other
-		}
-	case rules.Number_Text:
-		if spell.valid_decimal_text(x.text) {
-			sql_store_copy(h, buf, dst, .Number, x.text)
-		} else {
-			nbuf: [128]u8 = ---
-			norm, norm_owned, nst := spell.normalize_decimal_text(x.text, nbuf[:], h.scratch)
-			defer if norm_owned { delete(norm, h.scratch) }
-			if nst == .Out_Of_Memory {
-				h.fatal = .No_Memory
-				return
-			}
-			if nst == .Ok && spell.valid_decimal_text(norm) {
-				sql_store_copy(h, buf, dst, .Number, norm)
-			} else {
-				dst.kind = .Other
-			}
 		}
 	case rules.Node_Ref:
 		if x.doc != nil && uint(x.node) < uint(len(x.doc.nodes)) {

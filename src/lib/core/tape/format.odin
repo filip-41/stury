@@ -35,6 +35,10 @@ Cap :: enum u8 {
 	Plain_Exprs,
 	// `.Binary` format whose `.Number` tokens encode `spelling == 1` as integer and `spelling == 2` as float.
 	Binary_Typed_Numbers,
+	// Format distinguishes integer and float spellings (e.g. YAML, TOML); preserve float kind during overlay writes.
+	Preserve_Float,
+	// Unquoted numeric/bool scalar cells may coerce directly to UTF-8 text when widening or writing string columns (DSV).
+	Dsv_Text_Coerce,
 }
 
 Caps :: bit_set[Cap; u32]

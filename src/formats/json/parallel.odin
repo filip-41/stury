@@ -120,18 +120,14 @@ lex_chunks :: proc(src: []u8, start, want: int, $S: Spec, runner: ^tape.Runner, 
 	return chunks, true
 }
 
-// Plans the seam-delimited parts of `src` for parallel `build` or `validate`.
+// Returns the backing `opens` slice solely for `parts[k].opens` so callers `defer delete(opens, scratch)`.
 @(private = "file")
 plan_parts :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator, $COUNT: bool) -> (parts: []build.Part, opens: []tape.Kind, ok: bool) {
 	start := spell.bom_length(src)
 	n := len(src) - start
 	base_chunks := tape.chunk_count(opts.runner, n)
-	want: int
-	when COUNT {
-		want = min(min(base_chunks, max(int) / 4) * 4, max(n / max(tape.PARALLEL_FROM / 8, 1), base_chunks)) if base_chunks >= 2 else base_chunks
-	} else {
-		want = min(min(base_chunks, max(int) / 2) * 2, max(n / max(tape.PARALLEL_FROM / 4, 1), base_chunks)) if base_chunks >= 2 else base_chunks
-	}
+	FACTOR :: 4 when COUNT else 2
+	want := min(min(base_chunks, max(int) / FACTOR) * FACTOR, max(n / max(tape.PARALLEL_FROM / (FACTOR * 2), 1), base_chunks)) if base_chunks >= 2 else base_chunks
 	chunks, cut_ok := lex_chunks(src, start, want, S, opts.runner, allocator, COUNT)
 	if !cut_ok {
 		return nil, nil, false
@@ -153,14 +149,14 @@ build_on_threads :: #force_no_inline proc(src: []u8, spec: Spec, opts: Options, 
 
 @(private = "file")
 build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
+	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
+		return {}, e
+	}
 	if doc, err, built := build_parts(src, S, opts, caller); built {
 		return doc, err
 	}
 	one := opts
 	one.runner = nil
-	if one.budget.steps != 0 {
-		return build_as(src, S, true, one, caller)
-	}
 	return build_as(src, S, false, one, caller)
 }
 
@@ -183,9 +179,6 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 	return build.parts_build(src, &FORMATS[S], &RULES, parts, opts, 1, allocator, caller, walk, nil, nil)
 }
 
-// Plans the parts of the text from the chunks' readings, picked in text order. The containers open at each part's
-// seam are kept in `opens`. `ok` is false when the readings cannot be joined or the text nests past `SEAM_LEVELS`, counting
-// levels up to `limit`.
 @(private)
 chunk_reading :: #force_inline proc "contextless" (src: []u8, c: ^Lex_Chunk, state: Lex, $S: Spec, $COUNT: bool, rare: ^Lex_Run) -> ^Lex_Run {
 	r := &c.runs[int(state)] if state <= .Double else rare
@@ -195,6 +188,9 @@ chunk_reading :: #force_inline proc "contextless" (src: []u8, c: ^Lex_Chunk, sta
 	return r
 }
 
+// Plans the parts of the text from the chunks' readings, picked in text order. The containers open at each part's
+// seam are kept in `opens`. `ok` is false when the readings cannot be joined or the text nests past `SEAM_LEVELS`, counting
+// levels up to `limit`.
 @(private = "file")
 seam_plan :: proc(src: []u8, chunks: []Lex_Chunk, $S: Spec, $COUNT: bool, limit: u64, allocator: runtime.Allocator) -> (parts: []build.Part, opens: []tape.Kind, ok: bool) {
 	list: [dynamic]build.Part
@@ -209,7 +205,7 @@ seam_plan :: proc(src: []u8, chunks: []Lex_Chunk, $S: Spec, $COUNT: bool, limit:
 		delete(held)
 	}
 	apply :: proc(src: []u8, lo, hi: int, from: Lex, open: ^[dynamic]u8, p: ^Lex_Profile, limit: u64, part: ^build.Part) -> bool {
-		levels := min(len(open) + p.peak, int(limit))
+		levels := min(len(open) + p.peak, int(min(limit, u64(SEAM_LEVELS + 1))))
 		if p.pops > len(open) || levels > SEAM_LEVELS || len(open) - p.pops + p.n > SEAM_LEVELS {
 			return false
 		}
@@ -256,8 +252,8 @@ seam_plan :: proc(src: []u8, chunks: []Lex_Chunk, $S: Spec, $COUNT: bool, limit:
 				if n_app, err := append(&list, part); err != nil || n_app == 0 {
 					return
 				}
-				for c in open {
-					if n_app, err := append(&held, tape.Kind.Object if c == '{' else .Array); err != nil || n_app == 0 {
+				for ch in open {
+					if n_app, err := append(&held, tape.Kind.Object if ch == '{' else .Array); err != nil || n_app == 0 {
 						return
 					}
 				}
@@ -291,30 +287,48 @@ init_open_stack :: #force_inline proc "contextless" (stack: []u32, opens: []tape
 }
 
 // Walks `src` from `from`, one past a comma inside the containers of `opens`, outermost first.
-// Returns the walk's result and whether it used a rule of `tolerate`. Hook `h`'s registers `regs` hold those
-// containers, and `ctx` is the context for the hook's calls. The levels stay in the walk's frame and the hook's,
-// because no part nests past either, so a deeper text is refused memory. A text cut at the end of `src` ends there as
-// `Truncated`.
 @(private)
-walk_seam :: proc "contextless" (src: []u8, from: int, opens: []tape.Kind, $S: Spec, tolerate: tape.Tolerances, limit: u64, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
+walk_from_opens :: #force_inline proc "contextless" (src: []u8, from: int, opens: []tape.Kind, $S: Spec, tolerate: tape.Tolerances, limit: u64, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $AFTER: bool, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
 	hook.check(H)
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	#assert(.Walk not_in C)
+	when !AFTER {
+		#assert(.Walk not_in C)
+	}
 	stack: [WALK_LEVELS]u32 = ---
 	w: Walk(S, H, false, C) = ---
-	walk_init(&w, src, raw_data(stack[:]), h, regs, {}, ctx, limit, tolerate, 0)
+	walk_init(&w, src, raw_data(stack[:]), h, regs, allocator, ctx, limit, tolerate, 0)
 	w.gaps.misses = u64(from) / GAP_MISS_BYTES
 	w.depth = min(w.limit, u64(hook.levels_held(h))) when .Levels in C else min(w.limit, WALK_LEVELS)
-	d := init_open_stack(stack[:], opens)
-	w.gap_lo = GAP_UNLEARNABLE
-	// An object seam uses the dormant tail slot so dynamic parent keys do not miss and trip `stop_gaps`, while child
-	// objects share one row that turns live on repeat. An array seam gives each of its objects a row, as the root does.
-	m := u64(GAP_START)
-	if gaps_rows(m) && d & 1 != 0 {
-		m += GAP_MEMBERS - 1
-	}
 	end := raw_data(src)[len(src):]
-	r := enter_member(raw_data(src)[from:], end, d, indent_start(&w), &w, regs.a, regs.b, regs.c, m, on)
-	r = walk_tail(&w, r, end, on)
+	r: hook.Walk_Result
+	if AFTER && len(opens) == 0 {
+		r = walk_tail(&w, hook.walk_result(u64(from), 0), end, on)
+	} else {
+		d := init_open_stack(stack[:], opens)
+		w.gap_lo = GAP_UNLEARNABLE
+		when AFTER {
+			r = enter_place(PLACE_AFTER, raw_data(src)[from:], end, d, &w, regs.a, regs.b, regs.c, on)
+		} else {
+			// An object seam uses the dormant tail slot so dynamic parent keys do not miss and trip `stop_gaps`, while child
+			// objects share one row that turns live on repeat. An array seam gives each of its objects a row, as the root does.
+			m := u64(GAP_START)
+			if gaps_rows(m) && d & 1 != 0 {
+				m += GAP_MEMBERS - 1
+			}
+			r = enter_member(raw_data(src)[from:], end, d, indent_start(&w), &w, regs.a, regs.b, regs.c, m, on)
+		}
+		r = walk_tail(&w, r, end, on)
+	}
+	if w.owned {
+		hook.levels_free(&w)
+	}
 	return r, w.tolerated
+}
+
+// Returns the walk's result and whether it used a rule of `tolerate`. Hook `h`'s registers `regs` hold those
+// containers, and `ctx` is the context for the hook's calls. `seam_plan` refuses nesting past `SEAM_LEVELS` and falls
+// back to one thread, so a seam walk stays within the frame. A text cut at the end of `src` ends there as `Truncated`.
+@(private)
+walk_seam :: proc "contextless" (src: []u8, from: int, opens: []tape.Kind, $S: Spec, tolerate: tape.Tolerances, limit: u64, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
+	return walk_from_opens(src, from, opens, S, tolerate, limit, h, regs, {}, ctx, false, on)
 }

@@ -13,7 +13,6 @@ Distinct_Member :: struct {
 
 // The most members of an object whose repeated keys the readers find by comparing each key with the others, with no
 // table, and that the index lists no table of.
-@(private)
 SMALL_OBJECT :: 8
 
 // The slots of a key table `key_table` keeps in a caller's room, for a wide object of up to half as many members.
@@ -155,7 +154,7 @@ small_repeats_flat_check :: #force_no_inline proc "contextless" (doc: ^Document,
 			key_p := src[key_lo:]
 			for j in 0 ..< i {
 				prev := &base[2 * j]
-				if prev.n == key_n && raw_key_eq(src[prev.lo:], key_p, int(key_n)) {
+				if prev.kind == kp.kind && prev.n == key_n && raw_key_eq(src[prev.lo:], key_p, int(key_n)) {
 					return true
 				}
 			}

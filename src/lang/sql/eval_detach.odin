@@ -28,17 +28,14 @@ ensure_non_absent_child :: proc(h: ^query.Heap, child: query.Value, sub: ^query.
 		arr := query.make_array(h, 0) or_return
 		sub^ = arr
 		return true, .Ok
-	case .Null, .Absent:
+	case .Null:
 		sub^ = query.NULL
 		return true, .Ok
 	case .False, .True, .Number, .String, .Bytes:
-		if !query.value_has_partial(child) {
-			dv := query.detach_borrowed(h, child) or_return
-			sub^ = dv
-			return true, .Ok
-		}
-		sub^ = query.NULL
+		dv := query.detach_borrowed(h, child) or_return
+		sub^ = dv
 		return true, .Ok
+	case .Absent:
 	}
 	sub^ = query.NULL
 	return true, .Ok
@@ -78,6 +75,23 @@ detach_row_for_pipeline :: proc(h: ^query.Heap, dem: query.Source_Demand, row: q
 		_ = ensure_non_absent_child(h, row, &out, for_array = true) or_return
 	}
 	return out, .Ok
+}
+
+@(private = "file")
+merge_array_elem :: proc(h: ^query.Heap, dst: ^query.Value, idx: int, child: query.Value, rest: []tape.Step, grain: tape.Grain) -> query.Status {
+	sub := query.ABSENT
+	if idx < query.length_of(h, dst^) {
+		sub = query.element(h, dst^, idx) or_return
+	}
+	if mst := merge_demanded_path(h, &sub, child, rest, grain); mst != .Ok {
+		query.release(h, sub)
+		return mst
+	}
+	if _, kerr := ensure_non_absent_child(h, child, &sub, for_array = true); kerr != .Ok {
+		query.release(h, sub)
+		return kerr
+	}
+	return query.array_put(h, dst, idx, sub)
 }
 
 @(private = "file")
@@ -167,27 +181,10 @@ merge_demanded_path :: proc(h: ^query.Heap, dst: ^query.Value, src: query.Value,
 			query.release(h, dst^)
 			dst^ = arr
 		}
-		sub := query.ABSENT
-		if idx < query.length_of(h, dst^) {
-			est: query.Status
-			sub, est = query.element(h, dst^, idx)
-			if est != .Ok {
-				return est
-			}
-		}
-		if mst := merge_demanded_path(h, &sub, child, rest, grain); mst != .Ok {
-			query.release(h, sub)
-			return mst
-		}
-		_, kerr := ensure_non_absent_child(h, child, &sub, for_array = true)
-		if kerr != .Ok {
-			query.release(h, sub)
-			return kerr
-		}
-		query.array_put(h, dst, idx, sub) or_return
-		// Pad detached array to original length so negative indices remain invariant.
+		merge_array_elem(h, dst, idx, child, rest, grain) or_return
+		// Pad detached array to original length so negative indices remain invariant without shadowing later merges.
 		if neg_idx && arr_len > 0 && query.length_of(h, dst^) < arr_len {
-			query.array_put(h, dst, arr_len - 1, query.NULL) or_return
+			query.array_put(h, dst, arr_len - 1, query.ABSENT) or_return
 		}
 		return .Ok
 
@@ -233,31 +230,14 @@ merge_demanded_path :: proc(h: ^query.Heap, dst: ^query.Value, src: query.Value,
 			if child.kind == .Absent {
 				continue
 			}
-			sub := query.ABSENT
-			if idx < query.length_of(h, dst^) {
-				est: query.Status
-				sub, est = query.element(h, dst^, idx)
-				if est != .Ok {
-					query.release(h, child)
-					return est
-				}
-			}
-			mst := merge_demanded_path(h, &sub, child, rest, grain)
+			mst := merge_array_elem(h, dst, idx, child, rest, grain)
+			query.release(h, child)
 			if mst != .Ok {
-				query.release(h, child)
-				query.release(h, sub)
 				return mst
 			}
-			_, kerr := ensure_non_absent_child(h, child, &sub, for_array = true)
-			query.release(h, child)
-			if kerr != .Ok {
-				query.release(h, sub)
-				return kerr
-			}
-			query.array_put(h, dst, idx, sub) or_return
 		}
 		if neg_bound && arr_len > 0 && query.length_of(h, dst^) < arr_len {
-			query.array_put(h, dst, arr_len - 1, query.NULL) or_return
+			query.array_put(h, dst, arr_len - 1, query.ABSENT) or_return
 		}
 		return .Ok
 
@@ -291,28 +271,11 @@ merge_demanded_path :: proc(h: ^query.Heap, dst: ^query.Value, src: query.Value,
 				if !more {
 					break
 				}
-				sub := query.ABSENT
-				if idx < query.length_of(h, dst^) {
-					est: query.Status
-					sub, est = query.element(h, dst^, idx)
-					if est != .Ok {
-						query.release(h, elem)
-						return est
-					}
-				}
-				mst := merge_demanded_path(h, &sub, elem, rest, grain)
+				mst := merge_array_elem(h, dst, idx, elem, rest, grain)
+				query.release(h, elem)
 				if mst != .Ok {
-					query.release(h, elem)
-					query.release(h, sub)
 					return mst
 				}
-				_, kerr := ensure_non_absent_child(h, elem, &sub, for_array = true)
-				query.release(h, elem)
-				if kerr != .Ok {
-					query.release(h, sub)
-					return kerr
-				}
-				query.array_put(h, dst, idx, sub) or_return
 				idx += 1
 			}
 			return .Ok

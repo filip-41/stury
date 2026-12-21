@@ -11,17 +11,26 @@ import "stury:testkit"
 import "stury:formats/toml"
 
 @(private = "file")
-walk_of :: proc($S: toml.Spec) -> testkit.Probe_Walk {
-	return proc(src: []u8, opts: tape.Options, h: ^testkit.Probe, regs: ^hook.Regs) -> (u64, tape.Error) {
-		at, err, _ := toml.walk(src, S, opts, h, regs, testkit.probe_hook)
-		return at, err
+walk_of :: proc(spec: toml.Spec) -> testkit.Probe_Walk {
+	switch spec {
+	case .Toml_1_0:
+		return proc(src: []u8, opts: tape.Options, h: ^testkit.Probe, regs: ^hook.Regs) -> (u64, tape.Error) {
+			at, err, _ := toml.walk(src, .Toml_1_0, opts, h, regs, testkit.probe_hook)
+			return at, err
+		}
+	case .Toml_1_1:
+		return proc(src: []u8, opts: tape.Options, h: ^testkit.Probe, regs: ^hook.Regs) -> (u64, tape.Error) {
+			at, err, _ := toml.walk(src, .Toml_1_1, opts, h, regs, testkit.probe_hook)
+			return at, err
+		}
 	}
+	return nil
 }
 
 @(private = "file")
-bare_walk_of :: proc($S: toml.Spec) -> testkit.Bare_Walk {
+bare_walk_of :: proc() -> testkit.Bare_Walk {
 	return proc(src: []u8, opts: tape.Options, h: ^testkit.Probe_Bare, regs: ^hook.Regs) -> (u64, tape.Error) {
-		at, err, _ := toml.walk(src, S, opts, h, regs, testkit.bare_hook)
+		at, err, _ := toml.walk(src, .Toml_1_0, opts, h, regs, testkit.bare_hook)
 		return at, err
 	}
 }
@@ -45,7 +54,7 @@ toml_walks_keep_the_hook_protocol :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	testkit.hook_protocol(t, walk_of(.Toml_1_0), PROTOCOL_TEXTS[:])
 	testkit.hook_protocol(t, walk_of(.Toml_1_1), PROTOCOL_TEXTS[:])
-	testkit.hook_inner_rooms(t, bare_walk_of(.Toml_1_0), PROTOCOL_TEXTS[:])
+	testkit.hook_inner_rooms(t, bare_walk_of(), PROTOCOL_TEXTS[:])
 }
 
 // A hook stops a walk from another thread through a flag.
@@ -88,7 +97,8 @@ check_conformance_shard :: proc(t: ^testing.T, spec: toml.Spec, list: string, sh
 		if strings.has_prefix(name, "valid/") {
 			testing.expectf(t, err == nil, "%s %v: %v", name, spec, err)
 		} else {
-			testing.expectf(t, err != nil, "%s %v: read", name, spec)
+			fault, is_fault := err.(tape.Fault)
+			testing.expectf(t, is_fault && fault.at <= u64(len(src)), "%s %v: expected fault <= %d, got %v", name, spec, len(src), err)
 		}
 		testkit.readers_agree(t, toml.reads(spec), toml.as(spec), src, {}, name, &a)
 	}

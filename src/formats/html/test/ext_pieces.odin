@@ -261,4 +261,8 @@ scan_early_stop_and_skip_parity :: proc(t: ^testing.T) {
 	end1, has_end1 := s_full.format.close_end(&s_full, div1)
 	end2, has_end2 := s_stop.format.close_end(&s_stop, div2)
 	testing.expect(t, has_end1 && has_end2 && end1 == end2 && end1 == u64(len(src)))
+
+	// Cloned `.Instruction` inside `<selectedcontent>` owns its piece slot under pieces mode (G273-F03).
+	p_err, _, _ := validate_in_sliding_windows(transmute([]u8)string("<select><selectedcontent></selectedcontent><option selected><?x?>abc</option></select>"), .Fragment, 32)
+	testing.expect_value(t, p_err, nil)
 }

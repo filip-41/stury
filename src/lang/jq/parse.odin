@@ -18,7 +18,6 @@ Compile_Error :: struct {
 	msg, file, src: string,
 	loc:            Loc,
 	kind:           Compile_Error_Kind,
-	uncounted:      bool,
 }
 
 @(private)

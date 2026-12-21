@@ -164,6 +164,31 @@ load8 :: #force_inline proc "contextless" (p: [^]u8) -> u64 {
 	return u64(intrinsics.unaligned_load((^u64le)(p)))
 }
 
+// Loads `n` (`0 < n < 16`) bytes within `src[:n]` and pads remaining lanes with bytes of `PAD` (0 = zero-pad). Little-endian only.
+@(require_results)
+short_block16 :: #force_inline proc "contextless" (src: [^]u8, n: int, $PAD: u64) -> V #no_bounds_check {
+	when ODIN_ENDIAN != .Little {
+		#panic("kernel.short_block16 requires little-endian")
+	}
+	low, high := PAD, PAD
+	switch {
+	case n > 8:
+		low = load8(src)
+		last := load8(src[n - 8:]) >> (8 * u64(16 - n))
+		when PAD != 0 { high = last | PAD << (8 * u64(n - 8)) } else { high = last }
+	case n == 8:
+		low = load8(src)
+	case n >= 4:
+		v := u64(intrinsics.unaligned_load((^u32le)(src))) | u64(intrinsics.unaligned_load((^u32le)(src[n - 4:]))) << (8 * u64(n - 4))
+		when PAD != 0 { low = v | PAD << (8 * u64(n)) } else { low = v }
+	case n > 0:
+		mid := n / 2
+		v := u64(src[0]) | u64(src[mid]) << (8 * u64(mid)) | u64(src[n - 1]) << (8 * u64(n - 1))
+		when PAD != 0 { low = v | PAD << (8 * u64(n)) } else { low = v }
+	}
+	return transmute(V)[2]u64{low, high}
+}
+
 store16 :: #force_inline proc "contextless" (p: [^]u8, v: V) {
 	intrinsics.unaligned_store((^V)(p), v)
 }

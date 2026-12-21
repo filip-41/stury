@@ -644,62 +644,35 @@ edit_and_diff_patch_and_merge_patch :: proc(t: ^testing.T) {
 	pfail := write_tmp_file(t, dir, "pfail.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":99},{"op":"test","path":"/b","value":999}]`)); defer delete(pfail)
 	pnoop := write_tmp_file(t, dir, "pnoop.json", transmute([]u8)string(`{"a":1}`)); defer delete(pnoop)
 
-	// RFC 6902 on JSONC preserves comments.
 	r1 := invoke({"edit", "--patch", p6902, jc}); defer run_out_destroy(&r1)
-	testing.expect_value(t, r1.code, 0)
-	testing.expect(t, strings.contains(r1.stdout, "// keep"), r1.stdout)
-	testing.expect(t, strings.contains(r1.stdout, "\"b\": 20"), r1.stdout)
-	testing.expect(t, strings.contains(r1.stdout, "\"c\": 3"), r1.stdout)
-
+	testing.expect(t, r1.code == 0 && strings.contains(r1.stdout, "// keep") && strings.contains(r1.stdout, "\"b\": 20") && strings.contains(r1.stdout, "\"c\": 3"), r1.stdout)
 	// RFC 6902 on CSV preserves BOM, header quotes, CRLF.
 	rcsv := invoke({"edit", "--patch", pcsv, cf}); defer run_out_destroy(&rcsv)
-	testing.expect_value(t, rcsv.code, 0)
-	testing.expect_value(t, rcsv.stdout, "\xef\xbb\xbf\"a\",\"b\"\r\n1,99\r\n3,4\r\n")
-
+	testing.expect(t, rcsv.code == 0 && rcsv.stdout == "\xef\xbb\xbf\"a\",\"b\"\r\n1,99\r\n3,4\r\n", rcsv.stdout)
 	// Failing `test` op is atomic on `--in-place`.
 	orig_jc, _ := os.read_entire_file(jc, context.allocator); defer delete(orig_jc)
 	rfail := invoke({"edit", "-i", "--patch", pfail, jc}); defer run_out_destroy(&rfail)
 	testing.expect_value(t, rfail.code, 5)
 	after_jc, _ := os.read_entire_file(jc, context.allocator); defer delete(after_jc)
 	testing.expect_value(t, string(after_jc), string(orig_jc))
-
 	// RFC 7396 on YAML & TOML preserves comments.
 	ry := invoke({"edit", "--merge-patch", p7396, yf}); defer run_out_destroy(&ry)
-	testing.expect_value(t, ry.code, 0)
-	testing.expect(t, strings.contains(ry.stdout, "# keep"), ry.stdout)
-	testing.expect(t, !strings.contains(ry.stdout, "b:"), ry.stdout)
-	testing.expect(t, strings.contains(ry.stdout, "c: 99"), ry.stdout)
-
+	testing.expect(t, ry.code == 0 && strings.contains(ry.stdout, "# keep") && !strings.contains(ry.stdout, "b:") && strings.contains(ry.stdout, "c: 99"), ry.stdout)
 	rt := invoke({"edit", "--merge-patch", p7396, tf}); defer run_out_destroy(&rt)
-	testing.expect_value(t, rt.code, 0)
-	testing.expect(t, strings.contains(rt.stdout, "# keep"), rt.stdout)
-	testing.expect(t, !strings.contains(rt.stdout, "b ="), rt.stdout)
-	testing.expect(t, strings.contains(rt.stdout, "c = 99"), rt.stdout)
-
-	// Cross-format `--to yaml`, `--check`, `--diff`, stdin patch, stdin doc.
+	testing.expect(t, rt.code == 0 && strings.contains(rt.stdout, "# keep") && !strings.contains(rt.stdout, "b =") && strings.contains(rt.stdout, "c = 99"), rt.stdout)
+	// Cross-format `--to yaml`, `--check`, `--diff`, stdin patch, stdin doc, mutually exclusive flags.
 	rx := invoke({"edit", "--merge-patch", p7396, "--to", "yaml", jc}); defer run_out_destroy(&rx)
-	testing.expect_value(t, rx.code, 0)
-	testing.expect(t, strings.contains(rx.stdout, "c: 99"), rx.stdout)
-
+	testing.expect(t, rx.code == 0 && strings.contains(rx.stdout, "c: 99"), rx.stdout)
 	rchk1 := invoke({"edit", "--check", "--merge-patch", p7396, jc}); defer run_out_destroy(&rchk1)
 	testing.expect_value(t, rchk1.code, 1)
 	rchk0 := invoke({"edit", "--check", "--merge-patch", pnoop, jc}); defer run_out_destroy(&rchk0)
 	testing.expect_value(t, rchk0.code, 0)
-
 	rdiff := invoke({"edit", "--diff", "--merge-patch", p7396, jc}); defer run_out_destroy(&rdiff)
-	testing.expect_value(t, rdiff.code, 0)
-	testing.expect(t, strings.contains(rdiff.stdout, "- .b"), rdiff.stdout)
-	testing.expect(t, strings.contains(rdiff.stdout, "+ .c"), rdiff.stdout)
-
+	testing.expect(t, rdiff.code == 0 && strings.contains(rdiff.stdout, "- .b") && strings.contains(rdiff.stdout, "+ .c"), rdiff.stdout)
 	rpin := invoke_str({"edit", "--patch", "-", jc}, `[{"op":"replace","path":"/a","value":42}]`); defer run_out_destroy(&rpin)
-	testing.expect_value(t, rpin.code, 0)
-	testing.expect(t, strings.contains(rpin.stdout, "\"a\": 42"), rpin.stdout)
-
+	testing.expect(t, rpin.code == 0 && strings.contains(rpin.stdout, "\"a\": 42"), rpin.stdout)
 	rdin := invoke_str({"edit", "--patch", p6902}, `{"a":1,"b":2}`); defer run_out_destroy(&rdin)
-	testing.expect_value(t, rdin.code, 0)
-	testing.expect(t, strings.contains(rdin.stdout, "\"b\":20"), rdin.stdout)
-
-	// Mutually exclusive flags rejected.
+	testing.expect(t, rdin.code == 0 && strings.contains(rdin.stdout, "\"b\":20"), rdin.stdout)
 	rmut := invoke({"edit", "--patch", p6902, "--merge-patch", p7396, jc}); defer run_out_destroy(&rmut)
 	testing.expect_value(t, rmut.code, 2)
 
@@ -917,142 +890,59 @@ edit_and_query_preserve_spelling_style :: proc(t: ^testing.T) {
 	defer delete(yfile)
 
 	yexpr := `.sq |= . + "!" | .dq |= . + "!" | .lit |= . + "!" | .lit1 |= . + "!" | .fld1 |= . + "!" | .hex |= . + 1 | .oct |= . + 1 | .arr[0] |= . + 1`
-	ywant :=
-		"sq: 'hello!'\n" +
-		"dq: \"world!\"\n" +
-		"lit: |-\n  one\n  two!\n" +
-		"lit1: |-\n  solo!\n" +
-		"fld1: >-\n  fold!\n" +
-		"hex: 0x11\n" +
-		"oct: 0o11\n" +
-		"arr: [2, 2]\n"
-
-	ry_edit := invoke({"edit", yexpr, yfile})
-	defer run_out_destroy(&ry_edit)
-	testing.expect_value(t, ry_edit.code, 0)
-	testing.expect_value(t, ry_edit.stdout, ywant)
-
-	ry_query := invoke({"--to", "yaml", yexpr, yfile})
-	defer run_out_destroy(&ry_query)
-	testing.expect_value(t, ry_query.code, 0)
-	testing.expect_value(t, ry_query.stdout, ywant)
-
+	ywant := "sq: 'hello!'\ndq: \"world!\"\nlit: |-\n  one\n  two!\nlit1: |-\n  solo!\nfld1: >-\n  fold!\nhex: 0x11\noct: 0o11\narr: [2, 2]\n"
+	for args in ([?][]string{{"edit", yexpr, yfile}, {"--to", "yaml", yexpr, yfile}}) {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expect(t, r.code == 0 && r.stdout == ywant, r.stdout)
+	}
 	// `.@style` on an updated value reads the inherited style; `.@style = null` clears it in both `edit` and `--to yaml`.
-	ry_st := invoke({"-c", `(.sq |= . + "!") | [.sq.@style, .hex.@style]`, yfile})
-	defer run_out_destroy(&ry_st)
-	testing.expect_value(t, ry_st.code, 0)
-	testing.expect_value(t, ry_st.stdout, "[\"single\",\"hex\"]\n")
-
-	ry_clr_edit := invoke({"edit", `.sq |= . + "!" | .sq.@style = null | .hex |= . + 1 | .hex.@style = null`, yfile})
-	defer run_out_destroy(&ry_clr_edit)
-	testing.expect_value(t, ry_clr_edit.code, 0)
-	testing.expect(t, strings.contains(ry_clr_edit.stdout, "sq: hello!\n"), ry_clr_edit.stdout)
-	testing.expect(t, strings.contains(ry_clr_edit.stdout, "hex: 17\n"), ry_clr_edit.stdout)
-
-	ry_clr_q := invoke({"--to", "yaml", `.sq |= . + "!" | .sq.@style = null | .hex |= . + 1 | .hex.@style = null`, yfile})
-	defer run_out_destroy(&ry_clr_q)
-	testing.expect_value(t, ry_clr_q.code, 0)
-	testing.expect(t, strings.contains(ry_clr_q.stdout, "sq: hello!\n"), ry_clr_q.stdout)
-	testing.expect(t, strings.contains(ry_clr_q.stdout, "hex: 17\n"), ry_clr_q.stdout)
-
+	ry_st := invoke({"-c", `(.sq |= . + "!") | [.sq.@style, .hex.@style]`, yfile}); defer run_out_destroy(&ry_st)
+	testing.expect(t, ry_st.code == 0 && ry_st.stdout == "[\"single\",\"hex\"]\n", ry_st.stdout)
+	for args in ([?][]string{
+		{"edit", `.sq |= . + "!" | .sq.@style = null | .hex |= . + 1 | .hex.@style = null`, yfile},
+		{"--to", "yaml", `.sq |= . + "!" | .sq.@style = null | .hex |= . + 1 | .hex.@style = null`, yfile},
+	}) {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expect(t, r.code == 0 && strings.contains(r.stdout, "sq: hello!\n") && strings.contains(r.stdout, "hex: 17\n"), r.stdout)
+	}
 	// Incompatible updates fall back cleanly without errors.
-	ry_fb_edit := invoke({"edit", `.sq |= 42 | .hex |= -5 | .lit1 |= "a\u0001b"`, yfile})
-	defer run_out_destroy(&ry_fb_edit)
-	testing.expect_value(t, ry_fb_edit.code, 0)
-	testing.expect(t, strings.contains(ry_fb_edit.stdout, "sq: 42\n"), ry_fb_edit.stdout)
-	testing.expect(t, strings.contains(ry_fb_edit.stdout, "hex: -5\n"), ry_fb_edit.stdout)
-	testing.expect(t, strings.contains(ry_fb_edit.stdout, "lit1: \"a\\x01b\"\n"), ry_fb_edit.stdout)
-
-	ry_fb_q := invoke({"--to", "yaml", `.sq |= 42 | .hex |= -5 | .lit1 |= "a\u0001b"`, yfile})
-	defer run_out_destroy(&ry_fb_q)
-	testing.expect_value(t, ry_fb_q.code, 0)
-	testing.expect(t, strings.contains(ry_fb_q.stdout, "sq: 42\n"), ry_fb_q.stdout)
-	testing.expect(t, strings.contains(ry_fb_q.stdout, "hex: -5\n"), ry_fb_q.stdout)
-	testing.expect(t, strings.contains(ry_fb_q.stdout, "lit1: \"a\\x01b\"\n"), ry_fb_q.stdout)
-
+	for args in ([?][]string{
+		{"edit", `.sq |= 42 | .hex |= -5 | .lit1 |= "a\u0001b"`, yfile},
+		{"--to", "yaml", `.sq |= 42 | .hex |= -5 | .lit1 |= "a\u0001b"`, yfile},
+	}) {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expect(t, r.code == 0 && strings.contains(r.stdout, "sq: 42\n") && strings.contains(r.stdout, "hex: -5\n") && strings.contains(r.stdout, "lit1: \"a\\x01b\"\n"), r.stdout)
+	}
 	// 2. TOML: `edit` and query `--to toml` both keep literal, multiline, and hex/octal/binary styles.
-	tfile := write_tmp_file(t, dir, "styles.toml", transmute([]u8)string(
-		"lit = 'hello'\n" +
-		"mlit = '''\nline1\n'''\n" +
-		"mbas = \"\"\"\nalpha\n\"\"\"\n" +
-		"hex = 0xff\n" +
-		"oct = 0o77\n" +
-		"bin = 0b101\n",
-	))
-	defer delete(tfile)
-
+	tfile := write_tmp_file(t, dir, "styles.toml", transmute([]u8)string("lit = 'hello'\nmlit = '''\nline1\n'''\nmbas = \"\"\"\nalpha\n\"\"\"\nhex = 0xff\noct = 0o77\nbin = 0b101\n")); defer delete(tfile)
 	texpr := `.lit |= . + "!" | .mlit |= . + "line2" | .mbas |= . + "beta" | .hex |= . + 1 | .oct |= . + 1 | .bin |= . + 1`
-	twant :=
-		"lit = 'hello!'\n" +
-		"mlit = '''\nline1\nline2'''\n" +
-		"mbas = \"\"\"\nalpha\nbeta\"\"\"\n" +
-		"hex = 0x100\n" +
-		"oct = 0o100\n" +
-		"bin = 0b110\n"
-
-	rt_edit := invoke({"edit", texpr, tfile})
-	defer run_out_destroy(&rt_edit)
-	testing.expect_value(t, rt_edit.code, 0)
-	testing.expect_value(t, rt_edit.stdout, twant)
-
-	rt_query := invoke({"--to", "toml", texpr, tfile})
-	defer run_out_destroy(&rt_query)
-	testing.expect_value(t, rt_query.code, 0)
-	testing.expect_value(t, rt_query.stdout, twant)
-
-	// TOML incompatible fallbacks (`'` in literal string, negative int on hex).
-	rt_fb := invoke({"edit", `.lit |= "it's" | .hex |= -5`, tfile})
-	defer run_out_destroy(&rt_fb)
-	testing.expect_value(t, rt_fb.code, 0)
-	testing.expect(t, strings.contains(rt_fb.stdout, "lit = \"it's\"\n"), rt_fb.stdout)
-	testing.expect(t, strings.contains(rt_fb.stdout, "hex = -5\n"), rt_fb.stdout)
-
+	twant := "lit = 'hello!'\nmlit = '''\nline1\nline2'''\nmbas = \"\"\"\nalpha\nbeta\"\"\"\nhex = 0x100\noct = 0o100\nbin = 0b110\n"
+	for args in ([?][]string{{"edit", texpr, tfile}, {"--to", "toml", texpr, tfile}}) {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expect(t, r.code == 0 && r.stdout == twant, r.stdout)
+	}
+	rt_fb := invoke({"edit", `.lit |= "it's" | .hex |= -5`, tfile}); defer run_out_destroy(&rt_fb)
+	testing.expect(t, rt_fb.code == 0 && strings.contains(rt_fb.stdout, "lit = \"it's\"\n") && strings.contains(rt_fb.stdout, "hex = -5\n"), rt_fb.stdout)
 	// 3. JSON5: `edit` keeps single quotes and hex ints (including hex + inline comment override).
-	j5file := write_tmp_file(t, dir, "styles.json5", transmute([]u8)string("{a: 'hello', h: 0x10}\n"))
-	defer delete(j5file)
-
-	rj5 := invoke({"edit", `.a |= . + "!" | .h |= . + 1`, j5file})
-	defer run_out_destroy(&rj5)
-	testing.expect_value(t, rj5.code, 0)
-	testing.expect_value(t, rj5.stdout, "{a: 'hello!', h: 0x11}\n")
-
-	j5ml := write_tmp_file(t, dir, "styles_ml.json5", transmute([]u8)string("{\n  h: 0x10\n}\n"))
-	defer delete(j5ml)
-	rj5c := invoke({"edit", `.h |= . + 1 | .h.@comment_inline = "note"`, j5ml})
-	defer run_out_destroy(&rj5c)
-	testing.expect_value(t, rj5c.code, 0)
-	testing.expect_value(t, rj5c.stdout, "{\n  h: 0x11 // note\n}\n")
-
-	// 4. Whole `.Flow` YAML array replacement keeps flow style in `--to yaml`.
-	ry_flow := invoke({"--to", "yaml", `.arr = [3, 4]`, yfile})
-	defer run_out_destroy(&ry_flow)
-	testing.expect_value(t, ry_flow.code, 0)
-	testing.expect(t, strings.contains(ry_flow.stdout, "arr: [3, 4]\n"), ry_flow.stdout)
-
-	// 5. `edit` preserves wide integers and high-precision decimals when materializing sibling containers.
-	in_json := `{"obj":{"wide":123456789012345678901234567890,"dec":0.123456789012345678901234567890,"x":1}}`
-	rwide := invoke({"edit", `.copy = .obj`, "-"}, transmute([]u8)in_json)
-	defer run_out_destroy(&rwide)
-	testing.expect_value(t, rwide.code, 0)
-	testing.expect(t, strings.count(rwide.stdout, `"wide":123456789012345678901234567890`) == 2, rwide.stdout)
-	testing.expect(t, strings.count(rwide.stdout, `"dec":0.123456789012345678901234567890`) == 2, rwide.stdout)
-
+	j5file := write_tmp_file(t, dir, "styles.json5", transmute([]u8)string("{a: 'hello', h: 0x10}\n")); defer delete(j5file)
+	rj5 := invoke({"edit", `.a |= . + "!" | .h |= . + 1`, j5file}); defer run_out_destroy(&rj5)
+	testing.expect(t, rj5.code == 0 && rj5.stdout == "{a: 'hello!', h: 0x11}\n", rj5.stdout)
+	j5ml := write_tmp_file(t, dir, "styles_ml.json5", transmute([]u8)string("{\n  h: 0x10\n}\n")); defer delete(j5ml)
+	rj5c := invoke({"edit", `.h |= . + 1 | .h.@comment_inline = "note"`, j5ml}); defer run_out_destroy(&rj5c)
+	testing.expect(t, rj5c.code == 0 && rj5c.stdout == "{\n  h: 0x11 // note\n}\n", rj5c.stdout)
+	// 4. Whole `.Flow` YAML array replacement keeps flow style; 5. wide ints/decimals preserved.
+	ry_flow := invoke({"--to", "yaml", `.arr = [3, 4]`, yfile}); defer run_out_destroy(&ry_flow)
+	testing.expect(t, ry_flow.code == 0 && strings.contains(ry_flow.stdout, "arr: [3, 4]\n"), ry_flow.stdout)
+	rwide := invoke_str({"edit", `.copy = .obj`, "-"}, `{"obj":{"wide":123456789012345678901234567890,"dec":0.123456789012345678901234567890,"x":1}}`); defer run_out_destroy(&rwide)
+	testing.expect(t, rwide.code == 0 && strings.count(rwide.stdout, `"wide":123456789012345678901234567890`) == 2 && strings.count(rwide.stdout, `"dec":0.123456789012345678901234567890`) == 2, rwide.stdout)
 	// 6. In-place `.@style` set and reset (`= null`) on unchanged YAML, TOML, and JSON5 scalars.
-	{
-		ry_set := invoke_str({"--from", "yaml", "edit", `.n.@style = "hex" | .sq.@style = null | .h.@style = null`}, "n: 255\nsq: 'hi'\nh: 0x10\n")
-		defer run_out_destroy(&ry_set)
-		testing.expect_value(t, ry_set.code, 0)
-		testing.expect_value(t, ry_set.stdout, "n: 0xff\nsq: hi\nh: 16\n")
-
-		rt_clr := invoke_str({"--from", "toml", "edit", `.lit.@style = null | .hex.@style = null`}, "lit = 'hi'\nhex = 0x10\n")
-		defer run_out_destroy(&rt_clr)
-		testing.expect_value(t, rt_clr.code, 0)
-		testing.expect_value(t, rt_clr.stdout, "lit = \"hi\"\nhex = 16\n")
-
-		rj5_clr := invoke_str({"--from", "json5", "edit", `.a.@style = null | .h.@style = null`}, "{a: 'hi', h: 0x10}\n")
-		defer run_out_destroy(&rj5_clr)
-		testing.expect_value(t, rj5_clr.code, 0)
-		testing.expect_value(t, rj5_clr.stdout, "{a: \"hi\", h: 16}\n")
+	for tc in ([?]struct{args: []string, src, want: string}{
+		{{"--from", "yaml", "edit", `.n.@style = "hex" | .sq.@style = null | .h.@style = null`}, "n: 255\nsq: 'hi'\nh: 0x10\n", "n: 0xff\nsq: hi\nh: 16\n"},
+		{{"--from", "toml", "edit", `.lit.@style = null | .hex.@style = null`}, "lit = 'hi'\nhex = 0x10\n", "lit = \"hi\"\nhex = 16\n"},
+		{{"--from", "json5", "edit", `.a.@style = null | .h.@style = null`}, "{a: 'hi', h: 0x10}\n", "{a: \"hi\", h: 16}\n"},
+	}) {
+		r := invoke_str(tc.args, tc.src); defer run_out_destroy(&r)
+		testing.expect(t, r.code == 0 && r.stdout == tc.want, r.stdout)
 	}
 }
 
@@ -1914,28 +1804,9 @@ edit_doc_where_predicate_and_out_yaml_schema :: proc(t: ^testing.T) {
 
 	// 1. Multi-doc YAML Deployment + Service: `--doc-where '.kind == "Deployment"'` modifies only the Deployment
 	//    and leaves the Service byte-for-byte untouched (in both doc orders).
-	dep_doc :=
-		"apiVersion: apps/v1\n" +
-		"kind: Deployment\n" +
-		"metadata:\n" +
-		"  name: web\n" +
-		"spec:\n" +
-		"  replicas: 2\n"
-	svc_doc :=
-		"# keep service untouched\n" +
-		"apiVersion: v1\n" +
-		"kind:   Service\n" +
-		"metadata:\n" +
-		"  name:   web-svc\n" +
-		"spec:\n" +
-		"  type: ClusterIP\n"
-	want_dep :=
-		"apiVersion: apps/v1\n" +
-		"kind: Deployment\n" +
-		"metadata:\n" +
-		"  name: web\n" +
-		"spec:\n" +
-		"  replicas: 4\n"
+	dep_doc := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n"
+	svc_doc := "# keep service untouched\napiVersion: v1\nkind:   Service\nmetadata:\n  name:   web-svc\nspec:\n  type: ClusterIP\n"
+	want_dep := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 4\n"
 
 	dep_first := strings.concatenate({dep_doc, "---\n", svc_doc}); defer delete(dep_first)
 	r1 := invoke_str({"edit", "--from", "yaml", "--doc-where", `.kind == "Deployment"`, `.spec.replicas = 4`}, dep_first); defer run_out_destroy(&r1)
@@ -2004,18 +1875,33 @@ edit_doc_where_predicate_and_out_yaml_schema :: proc(t: ^testing.T) {
 	}
 
 	// 5. `edit` (including `edit -s`) with `--out-yaml-schema` independently sets write dialect.
-	{
-		re := invoke_str({"edit", "--from", "yaml", "--yaml-schema", "core", "--out-yaml-schema", "1.1", `.tag = "yes"`}, "tag: v1\n"); defer run_out_destroy(&re)
+	for tc in ([?]struct{args: []string}{
+		{{"edit", "--from", "yaml", "--yaml-schema", "core", "--out-yaml-schema", "1.1", `.tag = "yes"`}},
+		{{"edit", "-s", "--from", "yaml", "--yaml-schema", "core", "--out-yaml-schema", "1.1", `.[0].tag = "yes"`}},
+	}) {
+		re := invoke_str(tc.args, "tag: v1\n"); defer run_out_destroy(&re)
 		testing.expectf(t, re.code == 0, "stderr=%q", re.stderr)
 		rchk := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, re.stdout); defer run_out_destroy(&rchk)
-		testing.expectf(t, rchk.code == 0, "stderr=%q", rchk.stderr)
-		testing.expect_value(t, rchk.stdout, "{\"tag\":\"yes\"}\n")
-
-		rs := invoke_str({"edit", "-s", "--from", "yaml", "--yaml-schema", "core", "--out-yaml-schema", "1.1", `.[0].tag = "yes"`}, "tag: v1\n"); defer run_out_destroy(&rs)
-		testing.expectf(t, rs.code == 0, "stderr=%q", rs.stderr)
-		rchk_s := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, rs.stdout); defer run_out_destroy(&rchk_s)
-		testing.expectf(t, rchk_s.code == 0, "stderr=%q", rchk_s.stderr)
-		testing.expect_value(t, rchk_s.stdout, "{\"tag\":\"yes\"}\n")
+		testing.expect(t, rchk.code == 0 && rchk.stdout == "{\"tag\":\"yes\"}\n", rchk.stdout)
+	}
+	// Regressions: G258-F01 (md -i --to), G217-F01 (csv strflocaltime), G258-F02 (comment-only YAML), G217-F03 (-R CRLF).
+	{
+		md_f := write_tmp_str(t, dir, "fm.md", "---\ntitle: hi\n---\nbody\n"); defer delete(md_f)
+		rmd := invoke({"edit", "-i", "--to", "json", `.title = "yo"`, md_f}); defer run_out_destroy(&rmd)
+		md_after, _ := os.read_entire_file(md_f, context.allocator); defer delete(md_after)
+		testing.expect(t, rmd.code == 2 && strings.contains(string(md_after), "body\n"), rmd.stderr)
+		rcsv := invoke_str({"--from", "csv", "edit", `.a |= (tonumber | strflocaltime("%Y-%m-%d"))`}, "a\n1700000000\n"); defer run_out_destroy(&rcsv)
+		testing.expect(t, rcsv.code == 0 && strings.contains(rcsv.stdout, "2023-11-1"), rcsv.stdout)
+		ryc := invoke_str({"edit", "--from", "yaml", `.`}, "# comment only\n"); defer run_out_destroy(&ryc)
+		testing.expect(t, ryc.code == 0 && ryc.stdout == "", ryc.stdout)
+		yc_f := write_tmp_str(t, dir, "c.yaml", "# comment only\n"); defer delete(yc_f)
+		ryci := invoke({"edit", "-i", `.`, yc_f}); defer run_out_destroy(&ryci)
+		yc_after, _ := os.read_entire_file(yc_f, context.allocator); defer delete(yc_after)
+		testing.expect(t, ryci.code == 0 && string(yc_after) == "# comment only\n", string(yc_after))
+		rr := invoke_str({"edit", "-R", `sub("\r$"; "")`}, "a\r\nb\r\n"); defer run_out_destroy(&rr)
+		testing.expect(t, rr.code == 0 && rr.stdout == "a\nb\n", rr.stdout)
+		rr2 := invoke_str({"edit", "-R", `.`}, "a\r\nb\r\n"); defer run_out_destroy(&rr2)
+		testing.expect(t, rr2.code == 0 && rr2.stdout == "a\r\nb\r\n", rr2.stdout)
 	}
 }
 

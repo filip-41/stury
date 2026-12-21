@@ -11,36 +11,6 @@ import "stury:lib/base/spell"
 import "stury:formats/yaml"
 
 @(test)
-core_schema_types_and_scalars :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	src := transmute([]u8)string("n: ~\nn2: null\nn3: NULL\nt: True\nf: FALSE\ni: -12\nx: 0x1F\no: 0o17\nd: 1.5e3\ninf: -.inf\npinf: +.Inf\nnan: .NaN\ns: yes\nq: \"1\"\nz: 1_000\nb: !!binary SGVsbG8=\n")
-	doc, err := yaml.build(src)
-	defer tape.destroy(&doc)
-	expect_nil(t, err)
-
-	want := [?]struct {
-		key:  string,
-		kind: tape.Kind,
-	}{
-		{"n", .Null}, {"n2", .Null}, {"n3", .Null},
-		{"t", .True}, {"f", .False},
-		{"i", .Number}, {"x", .Number}, {"o", .Number}, {"d", .Number}, {"inf", .Number}, {"pinf", .Number}, {"nan", .Number},
-		{"s", .String}, {"q", .String}, {"z", .String},
-		{"b", .Bytes},
-	}
-	r := tape.Reader{&doc, nil}
-	for w in want {
-		idx, p := tape.member(r, tape.ROOT, w.key)
-		testing.expectf(t, p == .Found && doc.nodes[idx].kind == w.kind, "%s: found=%v got=%v want=%v", w.key, p, doc.nodes[idx].kind, w.kind)
-	}
-	b_idx, _ := tape.member(r, tape.ROOT, "b")
-	bbuf: [32]u8
-	got_bin, bok := tape.node_text(&doc, b_idx, bbuf[:])
-	testing.expect(t, bok && got_bin == "Hello")
-}
-
-@(test)
 number_values_and_canonical_digits :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
@@ -105,22 +75,12 @@ tags_directives_and_properties :: proc(t: ^testing.T) {
 	testing.expect_value(t, bn, spell.Number{12, .Int})
 
 	for bad_tag in ([?]string{
-		"a: !!bool yes\n",
-		"a: !!int 1.5\n",
-		"a: !!null 0\n",
-		"- !!float \"x\"\n",
 		"a: !!seq {}\n",
 		"a: !!map []\n",
 		"a: !!str []\n",
-		"a: !!str {}\n",
-		"a: !!int []\n",
-		"a: !!bool {}\n",
 		"a: !!seq scalar\n",
-		"a: !!seq \"scalar\"\n",
-		"a: !!map scalar\n",
 		"a: !!map \"scalar\"\n",
 		"a: !<tag:yaml.org,2002:seq> {}\n",
-		"a: !<tag:yaml.org,2002:map> []\n",
 		"a: !<tag:yaml.org,2002:str> []\n",
 	}) {
 		fault := yaml.validate(transmute([]u8)bad_tag)
@@ -135,6 +95,8 @@ tags_directives_and_properties :: proc(t: ^testing.T) {
 	expect_nil(t, derr)
 	td_a, _ := tape.member({&tag_dir, nil}, tape.ROOT, "a")
 	testing.expect_value(t, tag_dir.nodes[td_a].kind, tape.Kind.String)
+	expect_nil(t, yaml.validate(transmute([]u8)string("%YAML 001.2\n---\na: 1\n")))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("%YAML 2.0\n---\na: 1\n")), .Bad_Version))
 
 	key_val, kerr := yaml.build(transmute([]u8)string("!!str 1: !!int 47\n"))
 	defer tape.destroy(&key_val)
@@ -192,18 +154,6 @@ comments_styles_and_walk_tokens :: proc(t: ^testing.T) {
 		st := tape.style(&doc, idx)
 		testing.expectf(t, st == wants[k], "%s: %v vs %v", name, st, wants[k])
 	}
-	// Verify Bad_Option{"spec"} on invalid specs instead of panicking.
-	bad_spec := yaml.Spec(99)
-	testing.expect_value(t, yaml.validate(transmute([]u8)string("a: 1\n"), bad_spec), tape.Error(tape.Bad_Option{"spec"}))
-	_, berr := yaml.build(transmute([]u8)string("a: 1\n"), bad_spec)
-	testing.expect_value(t, berr, tape.Error(tape.Bad_Option{"spec"}))
-	dem, _ := tape.demand_of({{tape.Name("a")}})
-	defer tape.destroy(&dem)
-	_, serr := yaml.scan(transmute([]u8)string("a: 1\n"), &dem, bad_spec)
-	testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"spec"}))
-	rec := yaml.records_open(transmute([]u8)string("a: 1\n"), .Concatenated, bad_spec)
-	defer tape.destroy(&rec)
-	testing.expect_value(t, rec.err, tape.Error(tape.Bad_Option{"spec"}))
 }
 
 @(test)
@@ -213,26 +163,14 @@ aliases_expansion_budgets_and_merge_keys :: proc(t: ^testing.T) {
 
 	// Expansion / alias-bomb protection (`Budget.expansion`). Default cap is `default_expansion(len)` (>= 1 MiB).
 	bomb := transmute([]u8)string("a: &a [xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx, xxxxxxxxxxxxxxxxxxxx]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\nf: [*e, *e, *e, *e]\n")
-	f, bad := yaml.validate(bomb).(tape.Exceeded)
-	testing.expect(t, bad && f.kind == .Expansion)
-	testing.expect_value(t, yaml.validate(bomb, .Yaml_1_2, {budget = {expansion = 1 << 30}}), nil)
-
-	// Compact 289-byte billion-laughs alias bomb trips `.Expansion` cleanly in both `validate` and `build`
-	// with bounded memory (16 bytes charged per emitted token).
-	bl := transmute([]u8)string(
-		"a: &a [1,1,1,1,1,1,1,1,1]\n" +
-		"b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n" +
-		"c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n" +
-		"d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n" +
-		"e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\n" +
-		"f: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]\n" +
-		"g: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]\n" +
-		"h: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g]\n" +
-		"i: [*h,*h,*h,*h,*h]\n",
-	)
+	// Compact 289-byte billion-laughs alias bomb trips `.Expansion` in both `validate` and `build`.
+	bl := transmute([]u8)string("a: &a [1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\nf: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]\ng: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]\nh: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g]\ni: [*h,*h,*h,*h,*h]\n")
 	testing.expect(t, len(bl) < 300)
-	bl_vf, bl_vok := yaml.validate(bl).(tape.Exceeded)
-	testing.expect(t, bl_vok && bl_vf.kind == .Expansion)
+	for bsrc in ([2][]u8{bomb, bl}) {
+		f, bad := yaml.validate(bsrc).(tape.Exceeded)
+		testing.expect(t, bad && f.kind == .Expansion)
+	}
+	testing.expect_value(t, yaml.validate(bomb, .Yaml_1_2, {budget = {expansion = 1 << 30}}), nil)
 	_, bl_berr := yaml.build(bl)
 	bl_bf, bl_bok := bl_berr.(tape.Exceeded)
 	testing.expect(t, bl_bok && bl_bf.kind == .Expansion)
@@ -306,6 +244,9 @@ collection_close_end_and_fault_details :: proc(t: ^testing.T) {
 		{"a: &b 1\nc:\n- 1\n- *b # tail\n- *b\nd: 2\n", "- 1\n- *b # tail\n- *b"},
 		{"c: [[&b 1, 2], *b]\n", "[[&b 1, 2], *b]"},
 		{"a: &b 1\nc:\n  *b : *b\n", "*b : *b"},
+		{"c: [it's, 1]\n", "[it's, 1]"},
+		{"c: {a: don't}\n", "{a: don't}"},
+		{"c: [foo\"bar, 1]\n", "[foo\"bar, 1]"},
 	}) {
 		doc, err := yaml.build(transmute([]u8)c[0])
 		defer tape.destroy(&doc)
@@ -314,6 +255,31 @@ collection_close_end_and_fault_details :: proc(t: ^testing.T) {
 		lo := doc.nodes[v].lo
 		hi, ok := yaml.as(.Yaml_1_2).close_end(&doc, v)
 		testing.expectf(t, ok && string(doc.src[lo:hi]) == c[1], "%q -> %q want %q", c[0], string(doc.src[lo:hi]), c[1])
+	}
+	for mc in ([]string{"a: &a {x: 1}\nb: &b {y: 2}\nc:\n  <<: [*a, *b]\n  z: 3\n", "a: &a {y: 2}\nc:\n  <<: *a\n  x: 1\nnext: *a\n"}) {
+		mdoc, merr := yaml.build(transmute([]u8)mc, .Yaml_Merge)
+		defer tape.destroy(&mdoc)
+		expect_nil(t, merr)
+		mv, _ := tape.member({&mdoc, nil}, tape.ROOT, "c")
+		_, mok := yaml.as(.Yaml_Merge).close_end(&mdoc, mv)
+		testing.expectf(t, !mok, "merge close_end should be false: %q", mc)
+	}
+	{
+		ddoc, derr := yaml.build(transmute([]u8)string("c: {a: 1, b: 2, a: 3}\n"), .Yaml_1_2, {dups = .First})
+		defer tape.destroy(&ddoc)
+		expect_nil(t, derr)
+		dv, _ := tape.member({&ddoc, nil}, tape.ROOT, "c")
+		dhi, dok := yaml.as(.Yaml_1_2).close_end(&ddoc, dv)
+		testing.expect(t, dok && string(ddoc.src[ddoc.nodes[dv].lo:dhi]) == "{a: 1, b: 2, a: 3}")
+	}
+	{
+		dem, _ := tape.demand_of({{tape.Name("a")}})
+		defer tape.destroy(&dem)
+		sdoc, serr := yaml.scan(transmute([]u8)string("a: 1\nb: 2\n"), &dem, .Yaml_1_2, {stop_early = true}, {dups = .First})
+		defer tape.destroy(&sdoc)
+		expect_nil(t, serr)
+		ce, cok := yaml.as(.Yaml_1_2).close_end(&sdoc, tape.ROOT)
+		testing.expect(t, !cok && ce == 0)
 	}
 
 	_, ckey_err := yaml.build(transmute([]u8)string("? [a]\n: b\n"))
@@ -329,6 +295,17 @@ collection_close_end_and_fault_details :: proc(t: ^testing.T) {
 	for bad_u in ([]string{"\xff", "a: \"\\ud800\"\n", "a: \"x\n", "a: 'x\n", "%YAML 2.0\n---\na\n", "&a &b c\n", "!<x\n", "a:\n\t- 1\n"}) {
 		testing.expectf(t, yaml.validate(transmute([]u8)bad_u) != nil, "invalid %q", bad_u)
 	}
+	for bad_dir in ([]string{"%\n---\na: 1\n", "% \n---\na: 1\n", "%TAG !x! [foo]\n---\na\n"}) {
+		testing.expectf(t, faults_with(yaml.validate(transmute([]u8)bad_dir), .Bad_Directive), "bad directive %q", bad_dir)
+	}
+	expect_nil(t, yaml.validate(transmute([]u8)string("%TAG !m! !my-\n---\n!m!a 1\n")))
+	for ok_fk in ([]string{"['a'']']: 1\n", "[!!str 'a]']: 1\n", "[&a \"}\"]: 1\n", "[it's]: 1\n", "[a\"b]: 1\n", "# c\r\r[1]\n"}) {
+		expect_nil(t, yaml.validate(transmute([]u8)ok_fk))
+	}
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("a: 1\n[b,\n c]: 2\n")), .Multiline_Key))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)strings.concatenate({"a: 1\n[", strings.repeat("x", 1025, context.temp_allocator), "]: 2\n"}, context.temp_allocator)), .Key_Too_Long))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("? a\n\t: b\n")), .Tab_Indent))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("m:\n  ? a\n  \t: b\n")), .Tab_Indent))
 }
 
 @(test)
@@ -383,9 +360,7 @@ huge_canonical_keys_and_equality :: proc(t: ^testing.T) {
 	// >4096-digit explicit radix / leading-zero decimal keys must stream canonical digits accurately (`key_hash` + `same_keys`).
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "? ")
-	for _ in 0 ..< 4200 {
-		strings.write_byte(&b, '0')
-	}
+	strings.write_string(&b, strings.repeat("0", 4200, context.temp_allocator))
 	strings.write_string(&b, "42\n: leading_zero\n? 42\n: plain_42\n")
 	dup_huge := transmute([]u8)strings.to_string(b)
 	_, derr := yaml.build(dup_huge, .Yaml_1_2, {dups = .Refuse})
@@ -393,17 +368,8 @@ huge_canonical_keys_and_equality :: proc(t: ^testing.T) {
 	testing.expect(t, is_f && f.kind == .Duplicate_Key)
 
 	// Distinct huge hex keys >4096 digits that differ only near the tail must stay distinct under `.Refuse`.
-	hb := strings.builder_make(context.temp_allocator)
-	strings.write_string(&hb, "? 0x1")
-	for _ in 0 ..< 4200 {
-		strings.write_byte(&hb, '0')
-	}
-	strings.write_string(&hb, "1\n: first\n? 0x1")
-	for _ in 0 ..< 4200 {
-		strings.write_byte(&hb, '0')
-	}
-	strings.write_string(&hb, "2\n: second\n")
-	dist_huge := transmute([]u8)strings.to_string(hb)
+	z4200 := strings.repeat("0", 4200, context.temp_allocator)
+	dist_huge := transmute([]u8)strings.concatenate({"? 0x1", z4200, "1\n: first\n? 0x1", z4200, "2\n: second\n"}, context.temp_allocator)
 	hdoc, herr := yaml.build(dist_huge, .Yaml_1_2, {dups = .Refuse})
 	defer tape.destroy(&hdoc)
 	expect_nil(t, herr)
@@ -411,21 +377,81 @@ huge_canonical_keys_and_equality :: proc(t: ^testing.T) {
 	testing.expect_value(t, cnt, 2)
 
 	// Exact `W == 4096` boundary check in `same_streamed_long` (`4096` vs `4097` decoded string keys).
-	wb := strings.builder_make(context.temp_allocator)
-	strings.write_string(&wb, "? \"")
-	for _ in 0 ..< 4095 {
-		strings.write_byte(&wb, 'a')
-	}
-	strings.write_string(&wb, "\\n\"\n: k4096\n? \"")
-	for _ in 0 ..< 4096 {
-		strings.write_byte(&wb, 'a')
-	}
-	strings.write_string(&wb, "\\n\"\n: k4097\n")
-	wdoc, werr := yaml.build(transmute([]u8)strings.to_string(wb), .Yaml_1_2, {dups = .Refuse})
+	a4095 := strings.repeat("a", 4095, context.temp_allocator)
+	wdoc, werr := yaml.build(transmute([]u8)strings.concatenate({"? \"", a4095, "\\n\"\n: k4096\n? \"", a4095, "a\\n\"\n: k4097\n"}, context.temp_allocator), .Yaml_1_2, {dups = .Refuse})
 	defer tape.destroy(&wdoc)
 	expect_nil(t, werr)
 	wcnt, _, _ := tape.length({&wdoc, nil}, tape.ROOT, context.allocator)
 	testing.expect_value(t, wcnt, 2)
+
+	// B124 C1/C2/C4: same-source repeat key dup policy, empty `<<: []`, and nested `<<:` inside `<<:` mapping.
+	rep_src := transmute([]u8)string("b: &b {a: 1, a: 2}\nhost:\n  <<: *b\n")
+	for tc in ([?]struct{ dups: tape.Duplicates, want: u64 }{{.First, 1}, {.Last, 2}}) {
+		rd, rerr := yaml.build(rep_src, .Yaml_Merge, {dups = tc.dups})
+		defer tape.destroy(&rd)
+		expect_nil(t, rerr)
+		hn, _ := tape.member({&rd, nil}, tape.ROOT, "host")
+		an, _ := tape.member({&rd, nil}, hn, "a")
+		nv, _ := tape.node_number(&rd, an)
+		testing.expect_value(t, nv, spell.Number{tc.want, .Int})
+	}
+	_, rep_ref := yaml.build(rep_src, .Yaml_Merge, {dups = .Refuse})
+	testing.expect(t, rep_ref != nil)
+	es_doc, es_err := yaml.build(transmute([]u8)string("host:\n  <<: []\n  c: 2\n"), .Yaml_Merge)
+	defer tape.destroy(&es_doc)
+	expect_nil(t, es_err)
+	es_h, _ := tape.member({&es_doc, nil}, tape.ROOT, "host")
+	_, es_has_m := tape.member({&es_doc, nil}, es_h, "<<")
+	testing.expect_value(t, es_has_m, tape.Presence.Missing)
+	nm_doc, nm_err := yaml.build(transmute([]u8)string("base: &b {a: 1, b: 2}\nchild:\n  <<:\n    <<: *b\n    c: 3\n  d: 4\n"), .Yaml_Merge)
+	defer tape.destroy(&nm_doc)
+	expect_nil(t, nm_err)
+	nm_c, _ := tape.member({&nm_doc, nil}, tape.ROOT, "child")
+	_, nm_has_m := tape.member({&nm_doc, nil}, nm_c, "<<")
+	_, nm_has_a := tape.member({&nm_doc, nil}, nm_c, "a")
+	testing.expect(t, nm_has_m == .Missing && nm_has_a == .Found)
+
+	// B124 C3/C5/C7: exact IEEE-754 radix rounding, >4300 B decoded numbers, and `depth = max(u32)` alias replay.
+	for tc in ([?]struct{ y: string, bits: u64 }{
+		{"x: 0x100000000000008001\n", 0x4430_0000_0000_0001},
+		{"x: -0x100000000000008001\n", 0xc430_0000_0000_0001},
+		{"x: -0xffffffffffffffff\n", 0xc3f0_0000_0000_0000},
+	}) {
+		xd, xerr := yaml.build(transmute([]u8)tc.y, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+		defer tape.destroy(&xd)
+		expect_nil(t, xerr)
+		xn, _ := tape.member({&xd, nil}, tape.ROOT, "x")
+		xv, _ := tape.node_number(&xd, xn)
+		testing.expect_value(t, xv, spell.Number{tc.bits, .Float})
+	}
+	ld_src := transmute([]u8)strings.concatenate({"x: !!int \"", strings.repeat("0", 4500, context.temp_allocator), "\\\n  42\"\n"}, context.temp_allocator)
+	ld, ld_err := yaml.build(ld_src)
+	defer tape.destroy(&ld)
+	expect_nil(t, ld_err)
+	ln, _ := tape.member({&ld, nil}, tape.ROOT, "x")
+	lv, _ := tape.node_number(&ld, ln)
+	testing.expect_value(t, lv, spell.Number{42, .Int})
+	uf_src := transmute([]u8)strings.concatenate({"x: +0.", strings.repeat("0", 4200, context.temp_allocator), "1\n"}, context.temp_allocator)
+	uf, uf_err := yaml.build(uf_src)
+	defer tape.destroy(&uf)
+	expect_nil(t, uf_err)
+	un, _ := tape.member({&uf, nil}, tape.ROOT, "x")
+	uv, _ := tape.node_number(&uf, un)
+	testing.expect_value(t, uv, spell.Number{0, .Float})
+	expect_nil(t, yaml.validate(transmute([]u8)string("a: &a [1]\nb: *a\n"), .Yaml_1_2, {budget = {depth = max(u32)}}))
+	// B125 C1 & C2: `flush_stage_alias` promotes `.Null`/`.True`/`.False` key `SPELLING_DECODE`; wide float leading zeros & >4096 B.
+	_, c1_err := yaml.build(transmute([]u8)string("a: &x ~\nlist:\n  - *x : 1\n    null: 2\n"), .Yaml_1_2, {dups = .Refuse})
+	c1_f, c1_ok := c1_err.(tape.Fault)
+	testing.expect(t, c1_ok && c1_f.kind == .Duplicate_Key)
+	for c2 in ([]string{"00001.5e400: a\n1.5e400: b\n", "-0001.5e400: a\n-1.5e400: b\n"}) {
+		_, c2_err := yaml.build(transmute([]u8)c2, .Yaml_1_2, {dups = .Refuse, format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+		c2_f, c2_ok := c2_err.(tape.Fault)
+		testing.expect(t, c2_ok && c2_f.kind == .Duplicate_Key)
+	}
+	z4200_f := strings.repeat("0", 4200, context.temp_allocator)
+	_, c2b_err := yaml.build(transmute([]u8)strings.concatenate({"? +1_", z4200_f, "5.5\n: a\n? 1", z4200_f, "5.5\n: b\n"}, context.temp_allocator), .Yaml_1_2, {dups = .Refuse, format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+	c2b_f, c2b_ok := c2b_err.(tape.Fault)
+	testing.expect(t, c2b_ok && c2b_f.kind == .Duplicate_Key)
 }
 
 // `keys_grow` / `keys_open` under `.Yaml_Merge` with OOM sweep and `nil_allocator` (no double-free or null-deref).

@@ -53,7 +53,6 @@ Sq_Seq_Source :: struct {
 	field:         [dynamic]tape.Step,
 	has_field:     bool,
 	has_for:       bool,
-	for_block:     ^For_Block,
 	pattern:       ^Pattern,
 	row_slot:      int,
 	where_exprs:   [dynamic]^Expr,
@@ -185,7 +184,6 @@ sq_parse_seq_source :: proc(a: ^Sq_Analyzer, expr: ^Expr, info: ^Sq_Seq_Source, 
 			return false
 		}
 		info.has_for = true
-		info.for_block = fb
 		info.pattern = fb.pattern
 		info.row_slot = slot
 		info.terminal = fb.terminal
@@ -257,10 +255,7 @@ sq_cond_path_steps :: proc(e: ^Expr, root_slot: int, root_is_input: bool, steps:
 // diverge from temporal strings, and `.Truthy` uses jq truthiness instead of strict bools.
 @(private)
 sq_eq_compare_op :: proc "contextless" (op: Bin_Op) -> (query.Compare_Op, bool) {
-	#partial switch op {
-	case .Eq: return .Eq, true
-	case .Ne: return .Ne, true
-	}
+	if op == .Eq { return .Eq, true }
 	return .None, false
 }
 
@@ -593,6 +588,29 @@ sq_for_splittable :: proc(fb: ^For_Block) -> bool {
 	return true
 }
 
+@(private = "file")
+steps_static_nonneg :: proc "contextless" (steps: []tape.Step) -> bool {
+	for step in steps {
+		#partial switch s in step {
+		case tape.Name:
+		case tape.Index:
+			if s < 0 {
+				return false
+			}
+		case tape.Slice:
+			if s.lo < 0 {
+				return false
+			}
+			if hi, has_hi := s.hi.?; has_hi && hi < 0 {
+				return false
+			}
+		case:
+			return false
+		}
+	}
+	return true
+}
+
 @(private)
 sq_extract_split_hint :: proc(a: ^Sq_Analyzer, prog: ^Program, plan: ^query.Plan, allocator: runtime.Allocator) {
 	if prog.body == nil || plan.main.facts {
@@ -601,6 +619,11 @@ sq_extract_split_hint :: proc(a: ^Sq_Analyzer, prog: ^Program, plan: ^query.Plan
 	top := sq_de_alias(a, prog.body)
 	if top == nil {
 		return
+	}
+	for &d in prog.decls {
+		if d.kind == .Let && sq_expr_uses_host_input(a, d.expr) {
+			return
+		}
 	}
 	if top.kind == .For {
 		fb := top.for_block
@@ -613,7 +636,7 @@ sq_extract_split_hint :: proc(a: ^Sq_Analyzer, prog: ^Program, plan: ^query.Plan
 		if !sq_collect_input_path(src, &prefix, allow_slice = true) {
 			return
 		}
-		if sq_for_uses_outer_input(a, fb) || !query.steps_static_nonneg(prefix[:]) {
+		if sq_for_uses_outer_input(a, fb) || !steps_static_nonneg(prefix[:]) {
 			return
 		}
 		cloned, cerr := slice.clone(prefix[:], allocator)
@@ -639,7 +662,7 @@ sq_extract_split_hint :: proc(a: ^Sq_Analyzer, prog: ^Program, plan: ^query.Plan
 	if !sq_collect_input_path(cur.base, &container, allow_slice = true) {
 		return
 	}
-	if !query.steps_static_nonneg(container[:]) || !query.steps_static_nonneg(steps[:]) {
+	if !steps_static_nonneg(container[:]) || !steps_static_nonneg(steps[:]) {
 		return
 	}
 	prefix, perr := slice.clone(container[:], allocator)

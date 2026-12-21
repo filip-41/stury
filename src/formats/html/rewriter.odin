@@ -84,6 +84,7 @@ Rw_Frame_Flag :: enum u8 {
 	Suppress_End_Tag, // `replace`, `remove`, or `remove_and_keep_content`
 	Suppress_Append,  // `replace` or `remove` (NOT `remove_and_keep_content`)
 	In_Text_Run,
+	Html_Integration,
 }
 
 @(private)
@@ -112,6 +113,7 @@ Rw_Frame :: struct {
 	append_list:          [dynamic]Rw_Insert,
 	after_list:           [dynamic]Rw_Insert,
 	end_handlers:         [dynamic]Rw_End_Handler,
+	ns:                   Namespace,
 	flags:                bit_set[Rw_Frame_Flag; u8],
 }
 
@@ -317,6 +319,21 @@ rewriter_free :: proc(r: ^Rewriter) {
 	free(r, r.parent_alloc)
 }
 
+@(private = "file", require_results)
+rw_prepare_selector :: proc(r: ^Rewriter, selector: string, fn_ok: bool) -> (sel: css.Selector, err: Rewriter_Error) {
+	if r == nil || !fn_ok {
+		return {}, {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "invalid rewriter or handler"}
+	}
+	if r.started {
+		return {}, {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "cannot register handlers after write() has started"}
+	}
+	sel, err = rw_compile_stream_selector(r, selector)
+	if err.kind == .None && css.uses_sibling_combinator(&sel) {
+		r.need_siblings = true
+	}
+	return
+}
+
 @(require_results)
 rewriter_on_element :: proc(
 	r: ^Rewriter,
@@ -324,19 +341,8 @@ rewriter_on_element :: proc(
 	fn: Rewriter_Element_Proc,
 	ctx: rawptr = nil,
 ) -> Rewriter_Error {
-	if r == nil || fn == nil {
-		return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "invalid rewriter or element handler"}
-	}
-	if r.started {
-		return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "cannot register handlers after write() has started"}
-	}
-	sel, serr := rw_compile_stream_selector(r, selector)
-	if serr.kind != .None {
-		return serr
-	}
-	if css.uses_sibling_combinator(&sel) {
-		r.need_siblings = true
-	}
+	sel, serr := rw_prepare_selector(r, selector, fn != nil)
+	if serr.kind != .None { return serr }
 	if _, aerr := append(&r.elem_handlers, Rw_Element_Handler{sel = sel, fn = fn, ctx = ctx}); aerr != nil {
 		css.destroy(&sel)
 		return rw_oom_err(r)
@@ -351,19 +357,8 @@ rewriter_on_text :: proc(
 	fn: Rewriter_Text_Proc,
 	ctx: rawptr = nil,
 ) -> Rewriter_Error {
-	if r == nil || fn == nil {
-		return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "invalid rewriter or text handler"}
-	}
-	if r.started {
-		return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "cannot register handlers after write() has started"}
-	}
-	sel, serr := rw_compile_stream_selector(r, selector)
-	if serr.kind != .None {
-		return serr
-	}
-	if css.uses_sibling_combinator(&sel) {
-		r.need_siblings = true
-	}
+	sel, serr := rw_prepare_selector(r, selector, fn != nil)
+	if serr.kind != .None { return serr }
 	if _, aerr := append(&r.text_handlers, Rw_Text_Handler{sel = sel, fn = fn, ctx = ctx}); aerr != nil {
 		css.destroy(&sel)
 		return rw_oom_err(r)
@@ -410,31 +405,19 @@ rewriter_end :: proc(r: ^Rewriter) -> Rewriter_Error {
 // ---- Element mutation API
 
 @(private = "file")
-rw_valid_tag_name :: proc "contextless" (name: string) -> bool {
+rw_valid_name :: proc "contextless" (name: string, is_tag: bool) -> bool {
 	if len(name) == 0 {
 		return false
 	}
-	c0 := name[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
-		return false
-	}
-	for i in 1 ..< len(name) {
-		c := name[i]
-		if c <= 0x20 || c == 0x7F || c == '/' || c == '>' || c == '=' || c == '"' || c == '\'' || c == '<' {
+	if is_tag {
+		c0 := name[0]
+		if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
 			return false
 		}
 	}
-	return true
-}
-
-@(private = "file")
-rw_valid_attr_name :: proc "contextless" (name: string) -> bool {
-	if len(name) == 0 {
-		return false
-	}
 	for i in 0 ..< len(name) {
 		c := name[i]
-		if c <= 0x20 || c == 0x7F || c == '"' || c == '\'' || c == '>' || c == '/' || c == '=' || c == '<' {
+		if c <= 0x20 || c == 0x7F || c == '/' || c == '>' || c == '=' || c == '"' || c == '\'' || c == '<' {
 			return false
 		}
 	}
@@ -447,7 +430,7 @@ element_tag_name :: proc "contextless" (el: ^Rewriter_Element) -> string {
 
 @(require_results)
 element_set_tag_name :: proc(el: ^Rewriter_Element, name: string) -> Rewriter_Error {
-	if el == nil || el.r == nil || !rw_valid_tag_name(name) {
+	if el == nil || el.r == nil || !rw_valid_name(name, true) {
 		return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "invalid element or tag name"}
 	}
 	cl, err := strings.clone(name, el.r.alloc)
@@ -472,7 +455,7 @@ element_get_attr :: proc "contextless" (el: ^Rewriter_Element, name: string) -> 
 
 @(require_results)
 element_set_attr :: proc(el: ^Rewriter_Element, name, value: string) -> Rewriter_Error {
-	if el == nil || el.r == nil || !rw_valid_attr_name(name) {
+	if el == nil || el.r == nil || !rw_valid_name(name, false) {
 		return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "invalid element or attribute name"}
 	}
 	for &a in el.attrs {
@@ -553,26 +536,29 @@ element_append :: proc(el: ^Rewriter_Element, content: string, is_html := false)
 	return rw_push_insert(el.r, &el.append_list, content, is_html)
 }
 
+@(private = "file", require_results)
+rw_set_insert :: proc(r: ^Rewriter, dst: ^Rw_Insert, content: string, is_html: bool) -> Rewriter_Error {
+	cl, err := strings.clone(content, r.alloc)
+	if err != nil { return rw_oom_err(r) }
+	delete(dst.text, r.alloc)
+	dst^ = {text = cl, is_html = is_html}
+	return {}
+}
+
 @(require_results)
 element_set_inner :: proc(el: ^Rewriter_Element, content: string, is_html := false) -> Rewriter_Error {
 	if el == nil || el.r == nil { return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "nil element"} }
-	cl, err := strings.clone(content, el.r.alloc)
-	if err != nil { return rw_oom_err(el.r) }
-	delete(el.inner_val.text, el.r.alloc)
+	if err := rw_set_insert(el.r, &el.inner_val, content, is_html); err.kind != .None { return err }
 	el.flags += {.Has_Inner}
-	el.inner_val = {text = cl, is_html = is_html}
 	return {}
 }
 
 @(require_results)
 element_replace :: proc(el: ^Rewriter_Element, content: string, is_html := false) -> Rewriter_Error {
 	if el == nil || el.r == nil { return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "nil element"} }
-	cl, err := strings.clone(content, el.r.alloc)
-	if err != nil { return rw_oom_err(el.r) }
-	delete(el.replace_val.text, el.r.alloc)
+	if err := rw_set_insert(el.r, &el.replace_val, content, is_html); err.kind != .None { return err }
 	el.flags += {.Has_Replace, .Removed}
 	el.flags -= {.Remove_Keep}
-	el.replace_val = {text = cl, is_html = is_html}
 	return {}
 }
 
@@ -629,11 +615,8 @@ text_after :: proc(tc: ^Rewriter_Text, content: string, is_html := false) -> Rew
 @(require_results)
 text_replace :: proc(tc: ^Rewriter_Text, content: string, is_html := false) -> Rewriter_Error {
 	if tc == nil || tc.r == nil { return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "nil text chunk"} }
-	cl, err := strings.clone(content, tc.r.alloc)
-	if err != nil { return rw_oom_err(tc.r) }
-	delete(tc.replace_val.text, tc.r.alloc)
+	if err := rw_set_insert(tc.r, &tc.replace_val, content, is_html); err.kind != .None { return err }
 	tc.has_replace = true
-	tc.replace_val = {text = cl, is_html = is_html}
 	tc.removed = true
 	return {}
 }

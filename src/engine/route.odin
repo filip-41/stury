@@ -381,7 +381,7 @@ can_use_projection_direct :: proc "contextless" (plan: ^query.Plan, entry: Forma
 	if pr.shape == .None || len(pr.fields) == 0 {
 		return false
 	}
-	if !entry.supports_scan || entry.groups_dups || opts.where_mode || opts.comments_out || opts.facts || len(plan.serial_why) > 0 {
+	if !entry.supports_scan || entry.groups_dups || opts.dups == .Group || opts.where_mode || opts.comments_out || opts.facts || len(plan.serial_why) > 0 {
 		return false
 	}
 	if pr.shape == .Object {
@@ -423,7 +423,7 @@ can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Forma
 		return false
 	}
 	cw := &plan.hints.conditional
-	if !cw.active || !entry.supports_scan || serial_blocked || opts.where_mode || opts.comments_out || opts.facts {
+	if !cw.active || !entry.supports_scan || opts.dups == .Group || serial_blocked || opts.where_mode || opts.comments_out || opts.facts {
 		return false
 	}
 	if cw.pred_demand.mode != .Partial || (.Clark_Namespaces in entry.caps && xml_demand_has_clark(cw.pred_demand)) {
@@ -482,14 +482,16 @@ try_decide_fold :: proc "contextless" (
 	fold := &plan.hints.fold
 	root_array := want_source == .Array_Prefix && fold.source == .Records &&
 		len(fold.prefix) == 0 && framing == .Single && !opts.slurp
-	if fold.source != want_source && !root_array {
+	slurp_records := want_source == .Records && fold.source == .Array_Prefix &&
+		len(fold.prefix) == 0 && opts.slurp && framing != .Single
+	if fold.source != want_source && !root_array && !slurp_records {
 		return false
 	}
-	if !can_use_fold(plan, entry, framing, opts, serial_blocked, dups_build, &d.whys, root_array = root_array) {
+	if !can_use_fold(plan, entry, framing, opts, serial_blocked, dups_build, &d.whys, root_array = root_array, slurp_records = slurp_records) {
 		return false
 	}
 	d.kind = .Fold
-	d.parallel = fold_can_parallel(fold, entry, framing, has_runner, opts)
+	d.parallel = fold_can_parallel(fold, entry, framing, has_runner, opts, slurp_records = slurp_records)
 	if d.parallel {
 		d.whys += {.Parallel_Worker_Pool}
 	}
@@ -505,8 +507,9 @@ fold_can_parallel :: proc "contextless" (
 	framing: Framing,
 	has_runner: bool,
 	opts: Route_Options,
+	slurp_records := false,
 ) -> bool {
-	if fold.source != .Records || (fold.kind != .Count && fold.kind != .Count_If) {
+	if (fold.source != .Records && !slurp_records) || (fold.kind != .Count && fold.kind != .Count_If) {
 		return false
 	}
 	_, can_par_fr := parallel_framing_min_bytes(entry, framing)
@@ -527,9 +530,10 @@ can_use_fold :: proc "contextless" (
 	serial_blocked, dups_build: bool,
 	whys: ^Route_Whys,
 	root_array := false,
+	slurp_records := false,
 ) -> bool {
 	fold := &plan.hints.fold
-	if fold.kind == .None || opts.disable_fold || opts.where_mode || opts.facts || opts.comments_out || serial_blocked || opts.force_whole || dups_build {
+	if fold.kind == .None || opts.disable_fold || opts.dups == .Group || opts.where_mode || opts.facts || opts.comments_out || serial_blocked || opts.force_whole || dups_build {
 		return false
 	}
 	if fold.slurp_only && !opts.slurp {
@@ -544,7 +548,11 @@ can_use_fold :: proc "contextless" (
 			return false
 		}
 	case .Array_Prefix:
-		if framing != .Single || !prefix_is_static_nonneg(fold.prefix) {
+		if slurp_records {
+			if framing == .Single {
+				return false
+			}
+		} else if framing != .Single || !prefix_is_static_nonneg(fold.prefix) {
 			return false
 		}
 	}

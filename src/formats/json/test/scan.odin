@@ -404,31 +404,22 @@ scan_frees_what_a_refused_allocation_leaves :: proc(t: ^testing.T) {
 		tape.destroy(&want)
 		tape.destroy(&d)
 
-		for left := 0; ; left += 1 {
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			defer mem.tracking_allocator_destroy(&track)
-			f := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = left, sticky = true}
-			allocator := testkit.failing_allocator(&f)
-			fd, derr := tape.demand_of(paths[:], limits = limits, allocator = allocator)
-			r: tape.Document
-			err := tape.Error(derr) if derr != nil else nil
-			if derr == nil {
-				r, err = json.scan(text, &fd, allocator = allocator)
-				if err == nil {
-					testing.expect_value(t, testkit.render_answers(&r), want_answers)
-					tape.destroy(&r)
-				}
-				tape.destroy(&fd)
+		Cx :: struct { t: ^testing.T, text: []u8, paths: [][]tape.Step, limits: []int, want: string }
+		cx := Cx{t, text, paths[:], limits, want_answers}
+		expect_oom_clean(t, 4, 10_000, proc(a: mem.Allocator, data: rawptr) -> tape.Error {
+			c := (^Cx)(data)
+			fd, derr := tape.demand_of(c.paths, limits = c.limits, allocator = a)
+			if derr != nil {
+				return derr
 			}
-			testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "%d blocks live after %d allocations", len(track.allocation_map), left)
+			defer tape.destroy(&fd)
+			r, err := json.scan(c.text, &fd, allocator = a)
 			if err == nil {
-				testing.expectf(t, left >= 4, "expected left >= 4, got %d", left)
-				break
+				testing.expect_value(c.t, testkit.render_answers(&r), c.want)
+				tape.destroy(&r)
 			}
-			testing.expectf(t, err == runtime.Allocator_Error.Out_Of_Memory, "%d allocations: %v", left, err)
-			if left > 10_000 || len(track.allocation_map) != 0 { break }
-		}
+			return err
+		}, &cx)
 	}
 }
 

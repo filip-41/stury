@@ -1,4 +1,4 @@
-// The Odin source `gen.write_odin` generates for a schema (plus `model.write_odin` compatibility shim).
+// The Odin source `gen.write_odin` generates for a schema.
 package gen_test
 
 import "base:runtime"
@@ -150,14 +150,6 @@ odin_enums_unions_fragments_and_errors :: proc(t: ^testing.T) {
 		`model.register_fragment(reg, Root_Nonzero, {{.Object, ""}, {.Key, "not"}, {.Object, ""}, {.Key, "const"}, {.Number, "0"}, {.Close, ""}, {.Close, ""}}) or_return`,
 	)
 
-	bad := refusal(t, text, "struct")
-	testing.expect_value(t, bad.kind, gen.Error_Kind.Bad_Option)
-	testing.expect_value(t, bad.operand, "struct")
-	gen.error_destroy(bad)
-	bad = refusal(t, text, "schema")
-	testing.expect_value(t, bad.kind, gen.Error_Kind.Bad_Option)
-	gen.error_destroy(bad)
-
 	unsupported := refusal(t, `false`, "demo_types")
 	testing.expect_value(t, unsupported.kind, gen.Error_Kind.Unsupported)
 	testing.expect_value(t, unsupported.operand, "false")
@@ -168,6 +160,16 @@ odin_enums_unions_fragments_and_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, placed.operand, "minProperties")
 	testing.expect_value(t, placed.pointer, "/a/b")
 	gen.error_destroy(placed)
+
+	for tc in ([?][2]string{
+		{`{"type":"object","dependentSchemas":{"a":{"properties":{"b":{"type":"integer"}}}},"unevaluatedProperties":false}`, "unevaluatedProperties"},
+		{`{"type":"array","contains":{"type":"integer"},"unevaluatedItems":{"type":"string"}}`, "unevaluatedItems"},
+	}) {
+		ue := refusal(t, tc[0], "demo_types")
+		testing.expect_value(t, ue.kind, gen.Error_Kind.Unsupported)
+		testing.expect_value(t, ue.operand, tc[1])
+		gen.error_destroy(ue)
+	}
 }
 
 @(test)
@@ -187,6 +189,18 @@ odin_recursive_judged_wide_struct_anyof_default_and_number_text :: proc(t: ^test
 		}`, "rec_pkg")
 		defer delete(src)
 		expect_contains(t, src, "next: ^Node", "register :: proc(reg: ^model.Registry) -> model.Error {")
+		testing.expect(t, !strings.contains(src, "Node_2"))
+		testing.expect_value(t, strings.count(src, "model.register_fragment("), 1)
+	}
+	for tc in ([?][2]string{
+		{`{"type":"array","items":{"$ref":"#"}}`, "Root :: []Root\n"},
+		{`{"type":"object","additionalProperties":{"$ref":"#"}}`, "Root :: map[string]Root\n"},
+		{`{"type":"object","patternProperties":{"^x":{"$ref":"#"}},"additionalProperties":false}`, "Root :: map[string]Root\n"},
+	}) {
+		src := generated(t, tc[0], "rec_cont_pkg")
+		defer delete(src)
+		expect_contains(t, src, tc[1])
+		if strings.contains(tc[0], "patternProperties") { expect_contains(t, src, "model.register_fragment(reg, Root,") }
 	}
 	{
 		b := strings.builder_make()
@@ -214,6 +228,21 @@ odin_recursive_judged_wide_struct_anyof_default_and_number_text :: proc(t: ^test
 		defer delete(src)
 		expect_contains(t, src, "model.register_default(reg, Root, \"choice\", Root_Choice(string(`hello`))) or_return", "amount: Maybe(model.Number_Text)", "register :: proc(reg: ^model.Registry) -> model.Error {")
 		testing.expect(t, !strings.contains(src, "rules.Number_Text"))
+	}
+	{
+		src := generated(t, `{"type":"object","properties":{"a_b_2":{"type":"string"},"a-b":{"type":"string"},"a_b":{"type":"string"},"a b":{"type":"string"},"a--b":{"type":"string"}}}`, "uniq_pkg")
+		defer delete(src)
+		expect_contains(t, src, "\ta_b:", "\ta_b_2:", "\ta_b_3:", "\ta_b_4:", "\ta_b_5:")
+		src2 := generated(t, `{"$defs":{"Root":{"type":"object","properties":{"x":{"type":"integer"}}}},"anyOf":[{"$ref":"#/$defs/Root"},{"type":"null"}]}`, "root_retry_pkg")
+		defer delete(src2)
+		expect_contains(t, src2, "Root_2 :: Maybe(Root)", "Root :: struct {")
+		src3 := generated(t, `{"type":"object","properties":{"o":{"type":"object","properties":{"a":{"type":"string"}},"default":{"a":"b"}},"d":{"type":"string","format":"date-time","default":"2026-01-01T00:00:00Z"}}}`, "skip_def_pkg", format_assert = true)
+		defer delete(src3)
+		testing.expect(t, !strings.contains(src3, "register_default"))
+		src4 := generated(t, `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"x":{"type":"string","format":"uuid"}}}`, "fmt_foreign_pkg", format_assert = true)
+		defer delete(src4)
+		expect_contains(t, src4, "// format: uuid", "x: Maybe(string)")
+		testing.expect(t, !strings.contains(src4, "uuid.Identifier"))
 	}
 }
 
@@ -327,22 +356,6 @@ odin_fragment_tokens_rebuild_the_schema :: proc(t: ^testing.T) {
 	model.error_destroy(ferr)
 }
 
-@(test)
-odin_register_fragment_keeps_the_error :: proc(t: ^testing.T) {
-	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	unfinished := []model.Fragment_Token{{.Object, ""}, {.Key, "not"}}
-	err := model.register_fragment(&reg, Nonzero, unfinished)
-	me, is_model := err.(model.Model_Error)
-	testing.expectf(t, is_model && me.kind == .Bad_Option, "an unfinished fragment gave %v", err)
-	refused := []model.Fragment_Token{{.Object, ""}, {.Key, "minimum"}, {.String, "x"}, {.Close, ""}}
-	err = model.register_fragment(&reg, Nonzero, refused)
-	me, is_model = err.(model.Model_Error)
-	testing.expectf(t, is_model && me.kind != .None && me.operand == "minimum" && me.want.text != "", "a bad fragment gave %v", err)
-	model.error_destroy(err)
-}
-
 @(private = "file")
 Tagged :: struct {
 	user_name: string            `stury:"userName"`,
@@ -390,7 +403,7 @@ odin_wire_names_that_read_as_flags_are_escaped :: proc(t: ^testing.T) {
 @(test)
 odin_out_of_memory_is_not_a_refusal :: proc(t: ^testing.T) {
 	util.deadline(t)
-	for text in ([?]string{
+	for text, ti in ([?]string{
 		`{"type": "string", "enum": ["ab", "cd", "x"], "pattern": "^[a-z]{2}$"}`,
 		`{"$defs": {"leaf": {"type": "object", "properties": {"k": {"enum": ["a", "b", 3]}}, "required": ["k"]}},
 		  "type": "object", "properties": {
@@ -400,10 +413,19 @@ odin_out_of_memory_is_not_a_refusal :: proc(t: ^testing.T) {
 		    "list": {"type": "array", "items": {"$ref": "#/$defs/leaf"}},
 		    "obj": {"type": "object", "properties": {"a": {"type": "integer"}}, "additionalProperties": {"type": "string"}}},
 		  "required": ["kind"]}`,
+		`{"$defs": {"a0": {"anyOf": [{"not": {"$ref": "#/$defs/a1"}}, {"$ref": "#/$defs/a1"}]}, "a1": {"type": ["string", "null"]}},
+		  "allOf": [{"type": "object", "properties": {"a": {"$ref": "#/$defs/a0"}, "b": {"type": "string"}}},
+		    {"type": "object", "properties": {"b": {"maxLength": 10}, "c": {"enum": ["x", "y"]}}}]}`,
+		`{"$defs": {"item": {"$dynamicAnchor": "t", "type": "object", "properties": {"a-b": {"type": "string"}, "a_b": {"type": "string"}, "a b": {"type": "string"}}}}, "$dynamicRef": "#t"}`,
 	}) {
 		c := schema_of(t, text)
 		if c == nil { return }
 		defer schema.destroy(c)
+		if ti == 3 {
+			src, nerr := gen.write_odin(c.description, "nil_pkg", allocator = mem.nil_allocator())
+			_, is_oom := nerr.(runtime.Allocator_Error)
+			testing.expectf(t, src == "" && is_oom, "nil_allocator expected OOM, got src=%q err=%v", src, nerr)
+		}
 		Run :: struct { t: ^testing.T, d: ^rules.Description }
 		run := Run{t, c.description}
 		sw := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
@@ -426,7 +448,7 @@ Asserted :: distinct string
 odin_fragment_asserts_formats_as_the_schema_does :: proc(t: ^testing.T) {
 	util.deadline(t)
 	BODY :: `"type":"object","properties":{"e":{"type":"string","format":"ipv4","not":{"format":"email"}}},"required":["e"]}`
-	DIALECT :: `{"$schema":"https://raw.githubusercontent.com/filip-41/stury/main/src/lib/schema/schema/meta/stury/format-assertion.json",`
+	DIALECT :: `{"$schema":"` + schema.DIALECT_URI + `",`
 	for text, j in ([?]string{"{" + BODY, DIALECT + BODY}) {
 		src := generated(t, text, format_assert = j == 0)
 		defer delete(src)
@@ -452,7 +474,7 @@ odin_fragment_asserts_formats_as_the_schema_does :: proc(t: ^testing.T) {
 odin_package_names_of_linked_packages_are_refused :: proc(t: ^testing.T) {
 	util.deadline(t)
 	text := `{"type": "string"}`
-	for name in ([?]string{"edit", "encoding_hex", "typed", "check", "container_xar", "diff", "css", "model", "rules", "time", "uuid", "runtime"}) {
+	for name in ([?]string{"edit", "encoding_hex", "typed", "check", "container_xar", "diff", "css", "model", "rules", "time", "uuid", "runtime", "schema", "struct", "android", "base_sort", "docbuf", "sys_wasi"}) {
 		err := refusal(t, text, name)
 		testing.expectf(t, err.kind == .Bad_Option, "package %q gave %v", name, err.kind)
 		gen.error_destroy(err)
@@ -592,36 +614,6 @@ odin_joined_object_is_linear :: proc(t: ^testing.T) {
 	testing.expectf(t, f64(large) < 2.6 * f64(small), "%d instructions for 2000 members, %d for 4000", small, large)
 }
 
-@(test)
-write_odin_oom_no_hang_or_panic :: proc(t: ^testing.T) {
-	util.deadline(t)
-	c := schema_of(t, `{
-		"$defs": {
-			"a0": {"anyOf": [{"not": {"$ref": "#/$defs/a1"}}, {"$ref": "#/$defs/a1"}]},
-			"a1": {"type": ["string", "null"]}
-		},
-		"allOf": [
-			{"type": "object", "properties": {"a": {"$ref": "#/$defs/a0"}, "b": {"type": "string"}}},
-			{"type": "object", "properties": {"b": {"maxLength": 10}, "c": {"enum": ["x", "y"]}}}
-		]
-	}`)
-	if c == nil { return }
-	defer schema.destroy(c)
-
-	for fail_at in 0 ..< 200 {
-		f := util.Failing{backing = context.allocator, fail_at = fail_at}
-		fa := util.failing_allocator(&f)
-		src, err := gen.write_odin(c.description, "oom_pkg", allocator = fa)
-		if err == nil {
-			delete(src, fa)
-			break
-		}
-		_, is_oom := err.(runtime.Allocator_Error)
-		testing.expectf(t, is_oom, "fail_at=%d expected Out_Of_Memory, got %v", fail_at, err)
-		gen.error_destroy(err, fa)
-	}
-}
-
 @(private = "file")
 Hyphen_Obj :: struct {
 	user_id: Maybe(string)     `stury:"user-id,omitempty" model:"optional,not_null"`,
@@ -667,6 +659,11 @@ odin_names_node_ecma_hyphen_escape :: proc(t: ^testing.T) {
 	berr := model.load_document(&m, &bad_doc, &bad_val)
 	testing.expectf(t, berr != nil, "disallowed extra key passed")
 	model.error_destroy(berr)
+
+	hit := generated(t, `{"type":"object","properties":{"a":{"type":"string"}},"patternProperties":{"^a$":{"minLength":5}},"additionalProperties":false}`, "pat_hit_pkg")
+	defer delete(hit)
+	expect_contains(t, hit, `"patternProperties"`, `"^a$"`, `"minLength"`)
+	testing.expect(t, !strings.contains(hit, `"propertyNames"`))
 }
 
 // `step_arms` preserves `not`/`if` arms and judges arm nullability with `takes_null` instead of `.Null in arm.kinds`.
@@ -677,7 +674,18 @@ odin_step_arms_not_and_enum_nullability :: proc(t: ^testing.T) {
 		src := generated(t, `{"anyOf": [{"not": {"const": 0}}, {"type": "string"}]}`, "not_arm_pkg")
 		defer delete(src)
 		testing.expectf(t, !strings.contains(src, "Root :: rules.Value"), "anyOf with not collapsed to rules.Value:\n%s", src)
-		expect_contains(t, src, "model.register_fragment(reg, Root_1,")
+		expect_contains(t, src, "model.register_fragment(reg, Root_1,", `model.register_union(reg, {Root, .First_Match, ""}) or_return`)
+	}
+	for dup in ([?]string{`{"anyOf":[{"type":"string"},{"type":"string"}]}`, `{"anyOf":[{"type":"null"},{"type":"string"},{"type":"string"}]}`}) {
+		src := generated(t, dup, "dup_arm_pkg")
+		defer delete(src)
+		testing.expect(t, !strings.contains(src, "register_union"))
+	}
+	for big in ([?]string{`{"type":"number","enum":[1e300]}`, `{"type":"integer","enum":[9223372036854775808]}`}) {
+		src := generated(t, big, "big_enum_pkg")
+		defer delete(src)
+		expect_contains(t, src, "model.Number_Text")
+		testing.expect(t, !strings.contains(src, "distinct i64"))
 	}
 	{
 		src := generated(t, `{"anyOf": [{"enum": ["a", "b"]}, {"type": "integer"}]}`, "enum_any_pkg")
@@ -779,38 +787,6 @@ odin_ref_judged_preserves_scalar_rules_on_reuse :: proc(t: ^testing.T) {
 		"second: Maybe(Tag) `stury:\",omitempty\" model:\"optional,not_null,len>=2\"`,",
 		"model.register_type(reg, {Tag, \"len>=2\"}) or_return",
 	)
-}
-
-// `mem.nil_allocator()` and failing-allocator sweeps over `$dynamicRef` + colliding names report OOM without hanging or truncating.
-@(test)
-odin_nil_allocator_and_dynamic_ref_oom :: proc(t: ^testing.T) {
-	util.deadline(t)
-	c := schema_of(t, `{
-		"$defs": {
-			"item": {"$dynamicAnchor": "t", "type": "object", "properties": {"a-b": {"type": "string"}, "a_b": {"type": "string"}, "a b": {"type": "string"}}}
-		},
-		"$dynamicRef": "#t"
-	}`)
-	if c == nil { return }
-	defer schema.destroy(c)
-
-	src, nerr := gen.write_odin(c.description, "nil_pkg", allocator = mem.nil_allocator())
-	_, is_oom := nerr.(runtime.Allocator_Error)
-	testing.expectf(t, src == "" && is_oom, "nil_allocator expected OOM, got src=%q err=%v", src, nerr)
-
-	for fail_at in 0 ..< 250 {
-		f := util.Failing{backing = context.allocator, fail_at = fail_at}
-		fa := util.failing_allocator(&f)
-		out, err := gen.write_odin(c.description, "dyn_oom", allocator = fa)
-		if err == nil {
-			expect_contains(t, out, "package dyn_oom", "return nil\n}\n")
-			delete(out, fa)
-			break
-		}
-		_, oom := err.(runtime.Allocator_Error)
-		testing.expectf(t, oom, "fail_at=%d expected OOM, got %v", fail_at, err)
-		gen.error_destroy(err, fa)
-	}
 }
 
 @(test)

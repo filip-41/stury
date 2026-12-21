@@ -130,39 +130,51 @@ collect_doc_xmlns_scopes :: proc(
 		return add_scope_xmlns(cx, anc, on, out)
 	}
 
-	if cx.doc.ext != nil {
-		if m, ok := &cx.doc.ext.format.(tape.Markup_Ext); ok && len(m.scopes) > 0 {
+	ancs: [dynamic]tape.Node_Index
+	ancs.allocator = cx.allocator
+	defer delete(ancs)
+	collect_xmlns_ancestors(cx.doc, node, include_self, &ancs) or_return
+	for anc in ancs {
+		merge_ancestor_scope(cx, anc, ov_ancs, &oi, out) or_return
+	}
+	return flush_ov_above(cx, 0, ov_ancs, &oi, out)
+}
+
+// Appends ancestor node indices of `node` that may carry `xmlns:*` bindings into `out` (nearest first).
+collect_xmlns_ancestors :: proc(doc: ^tape.Document, node: tape.Node_Index, include_self: bool, out: ^[dynamic]tape.Node_Index) -> runtime.Allocator_Error {
+	if doc.ext != nil {
+		if m, ok := &doc.ext.format.(tape.Markup_Ext); ok && len(m.scopes) > 0 {
 			for sc := tape.markup_scope_at(m, node, include_self); sc != tape.NO_SCOPE; sc = m.scopes[sc].parent {
 				s := m.scopes[sc]
 				if (s.node == node || s.end > node) && s.node != tape.ROOT {
-					merge_ancestor_scope(cx, s.node, ov_ancs, &oi, out) or_return
+					append(out, s.node) or_return
 				}
 			}
-			return flush_ov_above(cx, 0, ov_ancs, &oi, out)
+			return nil
 		}
 	}
-	if .Attribute in cx.doc.present {
-		// Fallback when `Markup_Ext.scopes` is absent: scan `cx.doc.facts` backwards by node.
-		i := len(cx.doc.facts)
+	if .Attribute in doc.present {
+		// Fallback when `Markup_Ext.scopes` is absent: scan `doc.facts` backwards by node.
+		i := len(doc.facts)
 		for lo := 0; lo < i; {
 			mid := lo + (i - lo) >> 1
-			if (cx.doc.facts[mid].node <= node if include_self else cx.doc.facts[mid].node < node) {
+			if (doc.facts[mid].node <= node if include_self else doc.facts[mid].node < node) {
 				lo = mid + 1
 			} else {
 				i = mid
 			}
 		}
 		for i > 0 {
-			fn := cx.doc.facts[i - 1].node
+			fn := doc.facts[i - 1].node
 			first := i - 1
-			for first > 0 && cx.doc.facts[first - 1].node == fn { first -= 1 }
-			if fn != tape.ROOT && (fn == node || node < tape.node_after(cx.doc, fn)) {
-				merge_ancestor_scope(cx, fn, ov_ancs, &oi, out) or_return
+			for first > 0 && doc.facts[first - 1].node == fn { first -= 1 }
+			if fn != tape.ROOT && (fn == node || node < tape.node_after(doc, fn)) {
+				append(out, fn) or_return
 			}
 			i = first
 		}
 	}
-	return flush_ov_above(cx, 0, ov_ancs, &oi, out)
+	return nil
 }
 
 @(private)

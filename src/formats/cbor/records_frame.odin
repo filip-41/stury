@@ -144,7 +144,7 @@ held_bytes :: proc(r: ^Records) -> ^[dynamic]u8 {
 		return nil
 	}
 	if s.names.allocator.procedure == nil {
-		s.names.allocator = p.allocator
+		s.names.allocator = hook.piece_lists(p)
 	}
 	return &s.names
 }
@@ -162,7 +162,7 @@ key_hold :: proc(r: ^Records, lv: ^Path_Level, lo, hi: u64, $S: Spec) -> hook.Wa
 	}
 	key := [2]u64{lv.key[1], lv.key[1] + hi - lo}
 	if lv.key[1] > lv.key[0] && !key_before(held[:], lv.key, key, S) {
-		return hook.Walk_Result(lo << 16 | u64(key_fault(held[:], lv.key, key[0], key[1], r.opts.dups == .Refuse)) & 0xffff)
+		return hook.Walk_Result(lo << 16 | u64(key_fault(held[:], lv.key, key[0], key[1], false)) & 0xffff)
 	}
 	lv.key = key
 	return 0
@@ -190,7 +190,7 @@ frame_key :: proc(r: ^Records, lv: ^Path_Level, $S: Spec) -> (u64, build.Frame_S
 				return 0, item_refused(r, e)
 			}
 		} else if !keys_ordered(r.src, &lv.key, r.pos, end, S) {
-			return 0, item_refused(r, key_fault(r.src, lv.key, r.pos, end, r.opts.dups == .Refuse))
+			return 0, item_refused(r, key_fault(r.src, lv.key, r.pos, end, false))
 		}
 	}
 	r.key, r.took = h.key, w.tolerated
@@ -224,9 +224,7 @@ record_walk :: #force_inline proc(r: ^Records, $S: Spec, $LAX: bool, lo: u64, h:
 			walked := build.Record_Walk{res = res, tolerated = w.tolerated}
 			end := res
 			if intrinsics.expect(u8(res) == hook.WALK_STOPPED, false) {
-				none: hook.No_Hooks
-				none_regs: hook.Regs
-				end2, took2, _ := walk_item(r.src, lo, S, false, r.opts, limit, 0, &none, &none_regs, allocator, ctx, hook.no_hook)
+				end2, took2 := rewalk_item_end(r.src, lo, S, r.opts, limit, allocator, ctx)
 				end = end2
 				walked.tolerated ||= took2
 			}

@@ -2,6 +2,7 @@ package query
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/stack"
 import "stury:lib/core/tape"
 
 // Container cursor traversal and shallow/deep materialization (`built`, `built_deep`).
@@ -76,7 +77,9 @@ cursor_next :: proc(h: ^Heap, c: ^Cursor) -> (key, value: Value, more: bool, s: 
 		if at >= end {
 			return ABSENT, ABSENT, false, .Ok
 		}
-		intrinsics.prefetch_read_data(&nodes[at + 64], 3)
+		if at + 64 < end {
+			intrinsics.prefetch_read_data(&nodes[at + 64], 3)
+		}
 		elem := nodes[at]
 		c.children.next = at + (tape.Node_Index(elem.n) if elem.kind > .Plain else 1)
 		c.children.place += 1
@@ -95,12 +98,14 @@ cursor_next :: proc(h: ^Heap, c: ^Cursor) -> (key, value: Value, more: bool, s: 
 		if at >= end {
 			return ABSENT, ABSENT, false, .Ok
 		}
-		intrinsics.prefetch_read_data(&nodes[at + 64], 3)
+		if at + 64 < end {
+			intrinsics.prefetch_read_data(&nodes[at + 64], 3)
+		}
 		kt, vt := nodes[at], nodes[at + 1]
 		val_at := at + 1
 		c.children.next = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
 		c.children.place += 1
-		if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
+		if is_plain_key_token(kt) {
 			if vv, ok := detach_scalar_node(h, d, val_at); ok {
 				d.rc += 1
 				return {p = d, n = u32(at), kind = .Node, held = true}, vv, true, .Ok
@@ -117,14 +122,14 @@ cursor_next :: proc(h: ^Heap, c: ^Cursor) -> (key, value: Value, more: bool, s: 
 
 @(private = "file", cold, require_results)
 cursor_next_array_slow :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (key, value: Value, more: bool, s: Status) {
-	value = node_value(h, d, at) or_return
+	value = node_at(h, d, at) or_return
 	return ABSENT, value, true, .Ok
 }
 
 @(private = "file", cold, require_results)
 cursor_next_object_slow :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (key, value: Value, more: bool, s: Status) {
 	key = key_value(h, d, at) or_return
-	value, s = node_value(h, d, at + 1)
+	value, s = node_at(h, d, at + 1)
 	if s != .Ok {
 		release(h, key)
 		return ABSENT, ABSENT, false, s
@@ -144,7 +149,7 @@ cursor_next_node_slow :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, ch: ^tap
 	} else if ch.keys_n != 0 {
 		key = token_text_value(h, d, tape.cell_key(reader(d), ch^)) or_return
 	}
-	value, s = node_value(h, d, at)
+	value, s = node_at(h, d, at)
 	if s != .Ok {
 		release(h, key)
 		return ABSENT, ABSENT, false, s
@@ -159,6 +164,34 @@ cursor_close :: proc(c: ^Cursor) {
 		tape.destroy_children(&c.children)
 	}
 	c^ = {}
+}
+
+// Appends `val` (owned) under `key` in grouped object `out`, merging duplicate keys into an array in place.
+@(private, require_results)
+object_append_grouped_key :: proc(h: ^Heap, out: ^Value, key: string, val: Value) -> Status {
+	ob := (^Object_Block)(out.p)
+	i := find_key(ob, key)
+	if i < 0 {
+		kv, ks := text_value(h, key)
+		if ks != .Ok {
+			release(h, val)
+			return ks
+		}
+		return object_put_fresh(h, out, kv, val)
+	}
+	entry := &object_entries(ob)[i]
+	prev := entry.value
+	entry.value = NULL
+	merged, ms := append_grouped(h, prev, val)
+	if ms != .Ok {
+		return ms
+	}
+	entry.value = merged
+	ob.flags |= BLOCK_HAS_HELD | BLOCK_HAS_CONTAINER
+	if value_has_partial(merged) {
+		ob.flags |= BLOCK_HAS_PARTIAL
+	}
+	return .Ok
 }
 
 // A built object of the markup element `v`'s children, a repeated name one member that holds an array of its children.
@@ -185,27 +218,17 @@ grouped :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, status: Sta
 			return out, .Ok
 		}
 		key := key_value(h, d, k) or_return
-		x, s := node_value(h, d, at)
+		x, s := node_at(h, d, at)
 		if s != .Ok {
 			release(h, key)
 			return NULL, s
 		}
-		i := find_key((^Object_Block)(out.p), text_of(key))
-		if i < 0 {
+		if find_key((^Object_Block)(out.p), text_of(key)) < 0 {
 			object_put_fresh(h, &out, key, x) or_return
 			continue
 		}
-		release(h, key)
-		ob := (^Object_Block)(out.p)
-		entry := &object_entries(ob)[i]
-		prev := entry.value
-		entry.value = NULL
-		merged := append_grouped(h, prev, x) or_return
-		entry.value = merged
-		ob.flags |= BLOCK_HAS_HELD | BLOCK_HAS_CONTAINER
-		if value_has_partial(merged) {
-			ob.flags |= BLOCK_HAS_PARTIAL
-		}
+		defer release(h, key)
+		object_append_grouped_key(h, &out, text_of(key), x) or_return
 	}
 }
 
@@ -251,7 +274,7 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 				direct_refs += 1
 				flags |= BLOCK_HAS_HELD | BLOCK_HAS_CONTAINER
 			} else {
-				x, s := node_value(h, d, at)
+				x, s := node_at(h, d, at)
 				if s != .Ok {
 					d.rc += direct_refs
 					dst.len, dst.flags = k, flags
@@ -296,7 +319,7 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			key_at, val_at := at, at + 1
 			at = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
 			kv: Value
-			if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
+			if is_plain_key_token(kt) {
 				kv = {p = d, n = u32(key_at), kind = .Node, held = true}
 				direct_refs += 1
 				flags |= BLOCK_HAS_HELD
@@ -321,7 +344,7 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 				flags |= BLOCK_HAS_HELD | BLOCK_HAS_CONTAINER
 			} else {
 				vs: Status
-				xv, vs = node_value(h, d, val_at)
+				xv, vs = node_at(h, d, val_at)
 				if vs != .Ok {
 					d.rc += direct_refs
 					ob.len, ob.flags = k, flags
@@ -369,7 +392,7 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 // A copy of `v` that reads no document: every container built, every number and string a value of its own. No recursion.
 @(require_results)
 built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	return built_deep_into(h, h, v, true)
+	return built_deep_into(h, h, v, true, false)
 }
 
 // Deep-copies `v` from `src_h` onto `dst_h` without recursion; returns `retain(v)` when `dst_h == src_h`.
@@ -379,21 +402,23 @@ copy_to_heap :: proc(dst_h, src_h: ^Heap, v: Value) -> (res: Value, status: Stat
 	if dst_h == src_h {
 		return retain(v), .Ok
 	}
-	return built_deep_into(dst_h, src_h, v, false)
+	return built_deep_into(dst_h, src_h, v, false, false)
 }
 
-@(private = "file", require_results)
-built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res: Value, status: Status) #no_bounds_check {
+// Propagates `src_h`'s taint flag and first error kind/op onto `dst_h`.
+propagate_err :: #force_inline proc(dst_h, src_h: ^Heap) {
+	if src_h.tainted {
+		dst_h.tainted = true
+	} else if dst_h.err.kind == .None && src_h.err.kind != .None {
+		_ = fail(dst_h, src_h.err.kind, src_h.err.op)
+	}
+}
+
+@(private, require_results)
+built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool, $detach_only: bool) -> (res: Value, status: Status) #no_bounds_check {
 	Frame :: struct {
 		from, out, key: Value, // `from` owned by `src_h`, `out`/`key` owned by `dst_h`
 		c:              Cursor,
-	}
-	propagate_err :: #force_inline proc(dst_h, src_h: ^Heap) {
-		if src_h.tainted {
-			dst_h.tainted = true
-		} else if dst_h.err.kind == .None && src_h.err.kind != .None {
-			_ = fail(dst_h, src_h.err.kind, src_h.err.op)
-		}
 	}
 	drop_f :: proc(dst_h, src_h: ^Heap, f: ^Frame) {
 		cursor_close(&f.c)
@@ -401,15 +426,15 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 		release(dst_h, f.key)
 		release(src_h, f.from)
 	}
-	push_f :: proc(dst_h, src_h: ^Heap, st: ^Small_Stack(Frame, 8), from, key: Value) -> Status {
+	push_f :: proc(dst_h, src_h: ^Heap, st: ^stack.Small_Stack(Frame, 8), from, key: Value) -> Status {
 		n := length_of(src_h, from)
-		when !same_heap {
-			if src_h.tainted {
-				release(src_h, from)
-				release(dst_h, key)
-				dst_h.tainted = true
-				return .Error
+		if src_h.tainted || src_h.err.kind != .None {
+			release(src_h, from)
+			release(dst_h, key)
+			when !same_heap {
+				propagate_err(dst_h, src_h)
 			}
+			return .Error
 		}
 		out: Value
 		s: Status
@@ -440,32 +465,61 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 		return .Ok
 	}
 	put_into :: proc(dst_h: ^Heap, f: ^Frame, k, val: Value) -> Status {
-		return append_owned(dst_h, &f.out, val) if f.out.kind == .Array else object_put_fresh(dst_h, &f.out, k, val)
+		if f.out.kind == .Array {
+			return append_owned(dst_h, &f.out, val)
+		}
+		when detach_only {
+			return object_put(dst_h, &f.out, k, val)
+		} else {
+			return object_put_fresh(dst_h, &f.out, k, val)
+		}
+	}
+	raw_text_copy :: #force_inline proc(dst_h: ^Heap, s: string) -> (Value, Status) {
+		tv, p, st := make_text(dst_h, len(s))
+		if st != .Ok {
+			return NULL, st
+		}
+		runtime.mem_copy_non_overlapping(p, raw_data(s), len(s))
+		return tv, .Ok
+	}
+	finish_frame :: #force_inline proc(dst_h, src_h: ^Heap, st: ^stack.Small_Stack(Frame, 8), f: ^Frame) -> (res: Value, done: bool, status: Status) {
+		top := f^
+		stack.pop(st)
+		cursor_close(&top.c)
+		release(src_h, top.from)
+		if stack.len(st) == 0 {
+			return top.out, true, .Ok
+		}
+		return NULL, false, put_into(dst_h, stack.top(st), top.key, top.out)
 	}
 	scalar :: proc(dst_h: ^Heap, x: Value) -> (Value, Status) {
-		if x.kind == .Node || x.kind == .Overlay {
-			#partial switch type_of(x) {
-			case .Null:
-				return NULL, .Ok
-			case .False:
-				return FALSE, .Ok
-			case .True:
-				return TRUE, .Ok
+		when detach_only {
+			return detach_scalar(dst_h, x)
+		} else {
+			if x.kind == .Node || x.kind == .Overlay {
+				#partial switch type_of(x) {
+				case .Null:
+					return NULL, .Ok
+				case .False:
+					return FALSE, .Ok
+				case .True:
+					return TRUE, .Ok
+				}
 			}
+			if is_text(x) {
+				return text_value(dst_h, text_of(x))
+			}
+			if is_bytes(x) {
+				return bytes_value(dst_h, bytes_of(x))
+			}
+			if x.kind == .Big {
+				return big_clone(dst_h, x)
+			}
+			if is_number(x) {
+				return number_of(dst_h, x)
+			}
+			return retain(x), .Ok
 		}
-		if is_text(x) {
-			return text_value(dst_h, text_of(x))
-		}
-		if is_bytes(x) {
-			return bytes_value(dst_h, bytes_of(x))
-		}
-		if x.kind == .Big {
-			return big_clone(dst_h, x)
-		}
-		if is_number(x) {
-			return number_of(dst_h, x)
-		}
-		return retain(x), .Ok
 	}
 	when !same_heap {
 		if src_h.tainted {
@@ -476,25 +530,21 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 	if t := type_of(v); t != .Array && t != .Object {
 		return scalar(dst_h, v)
 	}
-	st: Small_Stack(Frame, 8)
-	defer {
-		for k in 0 ..< st.sp {
-			drop_f(dst_h, src_h, &st.buf[k])
-		}
-		for &f in st.dyn {
-			drop_f(dst_h, src_h, &f)
-		}
-		delete(st.dyn)
-	}
+	st: stack.Small_Stack(Frame, 8)
+	Drop_Ctx :: struct { dst_h, src_h: ^Heap }
+	defer stack.drain(&st, Drop_Ctx{dst_h, src_h}, proc(c: Drop_Ctx, f: ^Frame) {
+		drop_f(c.dst_h, c.src_h, f)
+	})
 	push_f(dst_h, src_h, &st, retain(v), ABSENT) or_return
 	limit := depth_limit(dst_h)
 	for {
-		f := small_stack_top(&st)
-		if f.out.kind == .Object && f.c.of.kind == .Node && f.c.children.once && f.c.children.keys_n == 0 {
+		f := stack.top(&st)
+		when !detach_only {
+			if f.out.kind == .Object && (^Object_Block)(f.out.p).slot_log2 == 0 && f.c.of.kind == .Node && f.c.children.once && f.c.children.keys_n == 0 {
 			d := (^Doc_Block)(f.c.of.p)
 			nodes := raw_data(d.doc.nodes)
 			cont := nodes[f.c.children.container]
-			if cont.spelling & tape.CONTAINER_PARTIAL == 0 {
+			if cont.spelling & tape.CONTAINER_PARTIAL == 0 && .Held not_in d.doc.flags {
 				end := f.c.children.container + tape.Node_Index(cont.n)
 				ob := (^Object_Block)(f.out.p)
 				raw_dst := ([^]Entry)(uintptr(ob) + size_of(Object_Block))
@@ -506,8 +556,8 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 					f.c.children.next = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
 					f.c.children.place += 1
 					ck: Value
-					if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
-						ck = text_value(dst_h, string(d.doc.src[kt.lo:][:kt.n])) or_return
+					if is_plain_key_token(kt) {
+						ck = raw_text_copy(dst_h, string(d.doc.src[kt.lo:][:kt.n])) or_return
 					} else {
 						raw_k, rks := key_value(src_h, d, at)
 						if rks != .Ok {
@@ -522,7 +572,7 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 						}
 					}
 					if vt.kind == .Array || vt.kind == .Object {
-						if small_stack_len(&st) > limit {
+						if stack.len(&st) >= limit {
 							release(dst_h, ck)
 							return NULL, fail(dst_h, .Depth, .None)
 						}
@@ -548,9 +598,9 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 						}
 					case .String, .Plain:
 						if vt.spelling & tape.SPELLING_DECODE == 0 {
-							y, ys = text_value(dst_h, string(d.doc.src[vt.lo:][:vt.n]))
+							y, ys = raw_text_copy(dst_h, string(d.doc.src[vt.lo:][:vt.n]))
 						} else {
-							xv, xs := node_value(src_h, d, val_at)
+							xv, xs := node_at(src_h, d, val_at)
 							if xs != .Ok {
 								when !same_heap { propagate_err(dst_h, src_h) }
 								release(dst_h, ck)
@@ -560,7 +610,7 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 							release(src_h, xv)
 						}
 					case:
-						xv, xs := node_value(src_h, d, val_at)
+						xv, xs := node_at(src_h, d, val_at)
 						if xs != .Ok {
 							when !same_heap { propagate_err(dst_h, src_h) }
 							release(dst_h, ck)
@@ -585,51 +635,44 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 				if ob.len > SMALL_ENTRIES && ob.slot_log2 == 0 {
 					index_keys(dst_h, ob) or_return
 				}
-				done := f^
-				small_stack_pop(&st)
-				cursor_close(&done.c)
-				release(src_h, done.from)
-				if small_stack_len(&st) == 0 {
-					return done.out, .Ok
-				}
-				if ps := put_into(dst_h, small_stack_top(&st), done.key, done.out); ps != .Ok {
-					release(dst_h, done.key)
-					release(dst_h, done.out)
+				done_out, done, ps := finish_frame(dst_h, src_h, &st, f)
+				if ps != .Ok {
 					return NULL, ps
+				}
+				if done {
+					return done_out, .Ok
 				}
 				continue
 			}
 		}
+		}
 		k, x, more, nst := cursor_next(src_h, &f.c)
-		when !same_heap {
-			if src_h.tainted || nst != .Ok {
-				release(src_h, k)
-				release(src_h, x)
+		if nst != .Ok || (!same_heap && src_h.tainted) {
+			when !same_heap {
 				propagate_err(dst_h, src_h)
 				return ABSENT, .Error
-			}
-		} else {
-			if nst != .Ok {
+			} else {
 				return NULL, nst
 			}
 		}
 		if !more {
-			done := f^
-			small_stack_pop(&st)
-			cursor_close(&done.c)
-			release(src_h, done.from)
-			if small_stack_len(&st) == 0 {
-				return done.out, .Ok
-			}
-			if ps := put_into(dst_h, small_stack_top(&st), done.key, done.out); ps != .Ok {
-				release(dst_h, done.key)
-				release(dst_h, done.out)
+			done_out, done, ps := finish_frame(dst_h, src_h, &st, f)
+			if ps != .Ok {
 				return NULL, ps
+			}
+			if done {
+				return done_out, .Ok
 			}
 			continue
 		}
 		if f.out.kind == .Object {
-			ck, ks := text_value(dst_h, text_of(k))
+			ck: Value
+			ks: Status
+			when detach_only {
+				ck, ks = scalar(dst_h, k)
+			} else {
+				ck, ks = text_value(dst_h, text_of(k))
+			}
 			release(src_h, k)
 			if ks != .Ok {
 				release(src_h, x)
@@ -638,7 +681,13 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res
 			k = ck
 		}
 		if t := type_of(x); t == .Array || t == .Object {
-			if small_stack_len(&st) > limit {
+			when detach_only {
+				if (x.kind == .Array || x.kind == .Object) && (block_of(x) == nil || block_of(x).flags & BLOCK_HAS_HELD == 0) {
+					put_into(dst_h, f, k, x) or_return
+					continue
+				}
+			}
+			if stack.len(&st) >= limit {
 				release(dst_h, k)
 				release(src_h, x)
 				return NULL, fail(dst_h, .Depth, .None)

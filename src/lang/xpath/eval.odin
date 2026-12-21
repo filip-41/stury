@@ -3,7 +3,6 @@ package xpath
 import "base:intrinsics"
 import "base:runtime"
 import "core:math"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -55,7 +54,7 @@ ev_oom :: #force_inline proc "contextless" (ev: ^Evaluator) {
 
 @(private)
 take_step :: #force_inline proc "contextless" (ev: ^Evaluator) -> bool {
-	st := query.step_budget_take_active(&ev.steps)
+	st := query.step_budget_take(&ev.steps, check_active = false, count_used = true)
 	if intrinsics.expect(st == .Ok, true) {
 		return true
 	}
@@ -130,12 +129,7 @@ match_node_test :: proc(ev: ^Evaluator, step: Step, node_id: i32) -> (matched: b
 			return n.local == step.name, true
 		}
 		if len(step.prefix) > 0 {
-			uri, found := resolve_query_ns(ev, step.prefix)
-			if !found {
-				ev.end = .Failed
-				ev.err_msg = "unbound XPath namespace prefix"
-				return false, false
-			}
+			uri, _ := resolve_query_ns(ev, step.prefix)
 			if n.ns_uri != uri {
 				return false, true
 			}
@@ -597,7 +591,7 @@ eval_compare_nodesets :: proc(ev: ^Evaluator, op: Expr_Kind, lnodes, rnodes: []i
 		return false, true
 	}
 
-	// `=`: precompute `R` string-values once (hash set when |R| >= 8, flat slice otherwise).
+	// `=`: precompute `R` string-values once into a hash set.
 	Str_Item :: struct {
 		s:     string,
 		owned: bool,
@@ -611,14 +605,9 @@ eval_compare_nodesets :: proc(ev: ^Evaluator, op: Expr_Kind, lnodes, rnodes: []i
 		delete(rvals)
 	}
 
-	use_map := len(rnodes) >= 8
-	rmap: map[string]struct{}
-	if use_map {
-		m, merr := make(map[string]struct{}, len(rnodes), ev.alloc)
-		if merr != nil { ev_oom(ev); return false, false }
-		rmap = m
-	}
-	defer if use_map { delete(rmap) }
+	rmap, merr := make(map[string]struct{}, len(rnodes), ev.alloc)
+	if merr != nil { ev_oom(ev); return false, false }
+	defer delete(rmap)
 
 	for rn in rnodes {
 		if !take_step(ev) { return false, false }
@@ -629,30 +618,18 @@ eval_compare_nodesets :: proc(ev: ^Evaluator, op: Expr_Kind, lnodes, rnodes: []i
 			ev_oom(ev)
 			return false, false
 		}
-		if use_map {
-			if rerr := reserve(&rmap, len(rmap) + 1); rerr != nil {
-				ev_oom(ev)
-				return false, false
-			}
-			rmap[rs] = {}
+		if rerr := reserve(&rmap, len(rmap) + 1); rerr != nil {
+			ev_oom(ev)
+			return false, false
 		}
+		rmap[rs] = {}
 	}
 
 	for ln in lnodes {
 		if !take_step(ev) { return false, false }
 		ls, lo, le := node_string_value(ev.tree, ln, ev.alloc)
 		if le != nil { ev_oom(ev); return false, false }
-		hit := false
-		if use_map {
-			_, hit = rmap[ls]
-		} else {
-			for item in rvals {
-				if ls == item.s {
-					hit = true
-					break
-				}
-			}
-		}
+		_, hit := rmap[ls]
 		if lo { delete(ls, ev.alloc) }
 		if hit {
 			return true, true
@@ -746,8 +723,6 @@ eval_var_ref :: proc(ev: ^Evaluator, prefix, name: string) -> (res: Val, ok: boo
 				return {kind = .Boolean, bool_val = true}, true
 			case .False:
 				return {kind = .Boolean, bool_val = false}, true
-			case .Null, .Absent:
-				return {kind = .String, str_val = ""}, true
 			case .Number:
 				return {kind = .Number, num_val = query.as_f64(vb.value)}, true
 			case .String:
@@ -757,7 +732,7 @@ eval_var_ref :: proc(ev: ^Evaluator, prefix, name: string) -> (res: Val, ok: boo
 					return {}, false
 				}
 				return {kind = .String, str_val = s, owned = owned}, true
-			case .Bytes, .Array, .Object:
+			case .Null, .Absent, .Bytes, .Array, .Object:
 				return {kind = .String, str_val = ""}, true
 			}
 		}
@@ -868,23 +843,13 @@ eval_expr :: proc(ev: ^Evaluator, id: Expr_Id, ctx: Eval_Ctx) -> (res: Val, ok: 
 		destroy_val(&rv, ev.alloc)
 		dedup_nodes_in_place(&merged)
 		return {kind = .Node_Set, nodes = merged, owned = true}, true
-	case .Or:
+	case .Or, .And:
+		short := e.kind == .Or
 		lv := eval_expr(ev, e.bin.left, ctx) or_return
 		lb := val_to_bool(lv)
 		destroy_val(&lv, ev.alloc)
-		if lb {
-			return {kind = .Boolean, bool_val = true}, true
-		}
-		rv := eval_expr(ev, e.bin.right, ctx) or_return
-		rb := val_to_bool(rv)
-		destroy_val(&rv, ev.alloc)
-		return {kind = .Boolean, bool_val = rb}, true
-	case .And:
-		lv := eval_expr(ev, e.bin.left, ctx) or_return
-		lb := val_to_bool(lv)
-		destroy_val(&lv, ev.alloc)
-		if !lb {
-			return {kind = .Boolean, bool_val = false}, true
+		if lb == short {
+			return {kind = .Boolean, bool_val = short}, true
 		}
 		rv := eval_expr(ev, e.bin.right, ctx) or_return
 		rb := val_to_bool(rv)
@@ -955,8 +920,7 @@ eval_root :: proc(
 
 	built_tree, build_steps, terr := build_tree(doc, start_node, eff_opts.fold, prog.uses_namespace_axis, eff_opts.budget, eff_opts.cancel, alloc)
 	if terr != .None {
-		switch terr {
-		case .None:
+		#partial switch terr {
 		case .Stopped:
 			return {}, {}, build_steps, .Stopped, "", false
 		case .Memory:
@@ -1054,6 +1018,10 @@ eval_with_steps :: proc(
 
 	max_steps := opts.budget.steps if opts.budget.steps > 0 else tape.DEFAULT_MAX_STEPS
 	if val.kind == .Node_Set {
+		last_parent := tape.NO_NODE
+		last_facts: []tape.Fact
+		last_base_fi: u32
+		last_cursor := 0
 		for nid in val.nodes {
 			if used >= max_steps { return .Exceeded, "XPath step budget exceeded", used }
 			used += 1
@@ -1064,17 +1032,25 @@ eval_with_steps :: proc(
 				qv, st = query.node_at(h, d, n.tape_node)
 			} else if d != nil && n.kind == .Attribute && n.parent >= 0 && tree.nodes[n.parent].tape_node != tape.NO_NODE {
 				pnode := tree.nodes[n.parent].tape_node
-				facts_slice := tape.facts_of(&d.doc, pnode)
+				if pnode != last_parent {
+					last_parent = pnode
+					last_facts = tape.facts_of(&d.doc, pnode)
+					last_base_fi = tape.facts_base_index(&d.doc, last_facts) if len(last_facts) > 0 && len(d.doc.facts) > 0 else 0
+					last_cursor = 0
+				}
 				matched_fact := false
-				if len(facts_slice) > 0 && len(d.doc.facts) > 0 {
-					base_fi := tape.facts_base_index(&d.doc, facts_slice)
+				if len(last_facts) > 0 && len(d.doc.facts) > 0 {
 					name_buf: [128]u8 = ---
-					for f, f_off in facts_slice {
+					for f_off := last_cursor; f_off < len(last_facts); f_off += 1 {
+						if used >= max_steps { return .Exceeded, "XPath step budget exceeded", used }
+						used += 1
+						f := last_facts[f_off]
 						if f.kind != .Attribute { continue }
 						kt, vt := tape.attribute(&d.doc, f)
 						aname, aok := tape.node_text(&d.doc, kt, name_buf[:])
-						if aok && (aname == n.name || (tree.fold && strings.equal_fold(aname, n.name))) {
-							qv, st = query.fact_token_text_value(h, d, vt, base_fi + u32(f_off))
+						if aok && (aname == n.name || (tree.fold && ascii_eq_ci(aname, n.name))) {
+							qv, st = query.fact_token_text_value(h, d, vt, last_base_fi + u32(f_off))
+							last_cursor = f_off + 1
 							matched_fact = true
 							break
 						}

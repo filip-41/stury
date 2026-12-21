@@ -9,12 +9,10 @@ import "stury:lib/core/tape"
 MAX_MOCK_WORKERS :: 18
 
 Mock_Runner :: struct {
-	threads:  [MAX_MOCK_WORKERS]^thread.Thread,
-	active:   int,
-	starts:   int,
-	finishes: int,
-	task:     proc(arg: rawptr),
-	arg:      rawptr,
+	threads: [MAX_MOCK_WORKERS]^thread.Thread,
+	active:  int,
+	task:    proc(arg: rawptr),
+	arg:     rawptr,
 }
 
 @(private = "file")
@@ -26,7 +24,6 @@ mock_runner_entry :: proc(th: ^thread.Thread) {
 @(private = "file")
 mock_runner_start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 	r := (^Mock_Runner)(data)
-	r.starts += 1
 	r.task = task
 	r.arg = arg
 	k := min(n, MAX_MOCK_WORKERS)
@@ -48,7 +45,6 @@ mock_runner_finish :: proc(data: rawptr) {
 		r.threads[i] = nil
 	}
 	r.active = 0
-	r.finishes += 1
 }
 
 mock_runner_init :: proc(mr: ^Mock_Runner, threads: int) -> tape.Runner {

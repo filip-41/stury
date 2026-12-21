@@ -305,9 +305,8 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 	return true
 }
 
-@(private = "file")
-cli_worker_drop :: proc(_: rawptr, w: ^Query_Worker) {
-	ex := cw_extra(w)
+@(private)
+cli_worker_extra_destroy :: proc(w: ^Query_Worker, ex: ^Cli_Worker_Extra, free_ex: bool) {
 	if ex == nil { return }
 	a := w.alloc
 	hook_ctx_close(&ex.hook_ctx)
@@ -322,8 +321,15 @@ cli_worker_drop :: proc(_: rawptr, w: ^Query_Worker) {
 	drop_query_writers(w, a)
 	for hname in ex.pipe_tab_header { delete(hname, a) }
 	delete(ex.pipe_tab_header)
-	free(ex, a)
-	w.user_data = nil
+	if free_ex {
+		free(ex, a)
+		w.user_data = nil
+	}
+}
+
+@(private = "file")
+cli_worker_drop :: proc(_: rawptr, w: ^Query_Worker) {
+	cli_worker_extra_destroy(w, cw_extra(w), free_ex = true)
 }
 
 @(private = "file")

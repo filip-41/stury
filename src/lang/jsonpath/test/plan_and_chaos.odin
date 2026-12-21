@@ -128,6 +128,16 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("sub")}, .Whole))
 	}
+	// 8. Static reverse slice `$[4::-1]` keeps unbounded lower/upper bounds (`lo = 0, hi = nil`).
+	{
+		prog, err := jsonpath.compile(`$[4::-1]`)
+		testing.expect_value(t, err.kind, query.Compile_Error_Kind.None)
+		defer jsonpath.destroy_program(prog)
+		paths, perr := jsonpath.static_paths(prog, context.allocator)
+		defer query.destroy_demand_paths(paths, context.allocator)
+		testing.expect(t, perr == nil && len(paths) == 1)
+		testing.expect(t, tape.steps_equal(paths[0].steps, {tape.Slice{lo = 0, hi = nil}}))
+	}
 }
 
 @(private = "file")

@@ -12,10 +12,7 @@ cli_perf_lazy_pool_and_env_pruning :: proc(t: ^testing.T) {
 
 	// 1. Null-input (`-n`) and small single-doc queries skip worker pool init cleanly when threads are auto.
 	{
-		rn := invoke({"-nc", `[range(5)] | add`})
-		defer run_out_destroy(&rn)
-		testing.expect_value(t, rn.code, 0)
-		testing.expect_value(t, rn.stdout, "10\n")
+		expect_cli(t, {"-nc", `[range(5)] | add`}, want_stdout = "10\n")
 	}
 
 	// 2. Unused `$ENV`/`ARGS` pruning leaves output identical while referenced `$ENV.HOME != null` still reads env.
@@ -209,9 +206,7 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		r_ln := expect_parallel_parity(t, {"--from", "ndjson", "-c", `input_line_number`}, stdin_bytes = transmute([]u8)strings.to_string(nd_sb), want_code = 0)
 		run_out_destroy(&r_ln)
 
-		r_spln := invoke({"--threads", "4", "-c", `.logs[] | input_line_number`, p_where})
-		defer run_out_destroy(&r_spln)
-		testing.expect_value(t, r_spln.code, 0)
+		expect_cli(t, {"--threads", "4", "-c", `.logs[] | input_line_number`, p_where})
 
 		// Deep spine element (> depth 4) rejected cleanly by `--max-depth 4`.
 		deep_sb := strings.builder_make()
@@ -254,10 +249,7 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		for _ in 0 ..< 20_000 {
 			strings.write_string(&fb, ".a")
 		}
-		r_deep := invoke_str({"-c", strings.to_string(fb)}, `{"a":null}`)
-		defer run_out_destroy(&r_deep)
-		testing.expect_value(t, r_deep.code, 0)
-		testing.expect_value(t, r_deep.stdout, "null\n")
+		expect_cli(t, {"-c", strings.to_string(fb)}, stdin_text = `{"a":null}`, want_stdout = "null\n")
 	}
 
 	// 5. `--explain` matches actual route on large single JSON file.
@@ -471,10 +463,7 @@ cli_parallel_csv_parity_and_explain :: proc(t: ^testing.T) {
 	defer delete(f1)
 	f2 := write_tmp_file(t, dir, "b.csv", transmute([]u8)string("id,qty\n3,9800\n4,200\n"))
 	defer delete(f2)
-	rm := invoke({"--threads", "1", "--from", "csv", "--to", "csv", `select(.qty | tonumber >= 9000)`, f1, f2})
-	defer run_out_destroy(&rm)
-	testing.expect_value(t, rm.code, 0)
-	testing.expect_value(t, rm.stdout, "id,qty\n1,9500\n3,9800\n")
+	expect_cli(t, {"--threads", "1", "--from", "csv", "--to", "csv", `select(.qty | tonumber >= 9000)`, f1, f2}, want_stdout = "id,qty\n1,9500\n3,9800\n")
 
 	// CSV `--infer` parallel conditional parity and CSV -> NDJSON query/fmt parity.
 	{
@@ -548,11 +537,7 @@ dsv_direct_projection_fallback_matches_ndjson :: proc(t: ^testing.T) {
 
 	// 1. `-c --infer '.a.x' m.csv` matches NDJSON/jq 1.8.2: emits null, real error at line 3, null, exit 0.
 	{
-		r_nd := invoke({"-c", ".a.x", nd_path})
-		defer run_out_destroy(&r_nd)
-		testing.expect_value(t, r_nd.code, 0)
-		testing.expect_value(t, r_nd.stdout, "null\nnull\n")
-		testing.expect(t, strings.contains(r_nd.stderr, `Cannot index number with string ("x")`), r_nd.stderr)
+		expect_cli(t, {"-c", ".a.x", nd_path}, want_stdout = "null\nnull\n", stderr_contains = `Cannot index number with string ("x")`)
 
 		r_csv := invoke({"-c", "--infer", ".a.x", csv_path})
 		defer run_out_destroy(&r_csv)
@@ -903,40 +888,26 @@ cli_perf_slurp_compact_ndjson :: proc(t: ^testing.T) {
 	{
 		ws_p := write_tmp_file(t, dir, "ws.ndjson", transmute([]u8)string("\n  \t \r\n\n"))
 		defer delete(ws_p)
-		rws := invoke({"-sc", `.`, ws_p})
-		defer run_out_destroy(&rws)
-		testing.expect_value(t, rws.code, 0)
-		testing.expect_value(t, rws.stdout, "[]\n")
+		expect_cli(t, {"-sc", `.`, ws_p}, want_stdout = "[]\n")
 
 		emp_p := write_tmp_file(t, dir, "empty.ndjson", nil)
 		defer delete(emp_p)
-		remp := invoke({"-sc", `.`, emp_p})
-		defer run_out_destroy(&remp)
-		testing.expect_value(t, remp.code, 0)
-		testing.expect_value(t, remp.stdout, "[]\n")
+		expect_cli(t, {"-sc", `.`, emp_p}, want_stdout = "[]\n")
 	}
 
 	// 3. Invalid NDJSON (comma on one line `1,2`, syntax error mid-file, `--dups refuse`) must fail cleanly via fallback.
 	{
 		comma_p := write_tmp_file(t, dir, "comma.ndjson", transmute([]u8)string("1,2\n"))
 		defer delete(comma_p)
-		rc := invoke({"-sc", `.`, comma_p})
-		defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 5)
+		expect_cli(t, {"-sc", `.`, comma_p}, want_code = 5)
 
 		mid_p := write_tmp_file(t, dir, "mid_bad.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":}\n{\"a\":3}\n"))
 		defer delete(mid_p)
-		rmid := invoke({"-sc", `.`, mid_p})
-		defer run_out_destroy(&rmid)
-		testing.expect_value(t, rmid.code, 5)
-		testing.expect(t, strings.contains(rmid.stderr, ":2:"), rmid.stderr)
+		expect_cli(t, {"-sc", `.`, mid_p}, want_code = 5, stderr_contains = ":2:")
 
 		dup_p := write_tmp_file(t, dir, "dup.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":1,\"a\":2}\n"))
 		defer delete(dup_p)
-		rdup := invoke({"--dups", "refuse", "-sc", `.`, dup_p})
-		defer run_out_destroy(&rdup)
-		testing.expect_value(t, rdup.code, 5)
-		testing.expect(t, strings.contains(rdup.stderr, ":2:"), rdup.stderr)
+		expect_cli(t, {"--dups", "refuse", "-sc", `.`, dup_p}, want_code = 5, stderr_contains = ":2:")
 	}
 
 	// 4. `--max-depth 2` skips the outer-array wrapper so depth is NOT off-by-one.
@@ -953,16 +924,11 @@ cli_perf_slurp_compact_ndjson :: proc(t: ^testing.T) {
 	{
 		bom_ok := write_tmp_file(t, dir, "bom_ok.ndjson", transmute([]u8)string("\xEF\xBB\xBF{\"a\":1}\n{\"a\":2}\n"))
 		defer delete(bom_ok)
-		rbok := invoke({"-sc", `length`, bom_ok})
-		defer run_out_destroy(&rbok)
-		testing.expect_value(t, rbok.code, 0)
-		testing.expect_value(t, rbok.stdout, "2\n")
+		expect_cli(t, {"-sc", `length`, bom_ok}, want_stdout = "2\n")
 
 		bom_bad := write_tmp_file(t, dir, "bom_bad.ndjson", transmute([]u8)string("{\"a\":1}\n\xEF\xBB\xBF{\"a\":2}\n"))
 		defer delete(bom_bad)
-		rbbad := invoke({"-sc", `length`, bom_bad})
-		defer run_out_destroy(&rbbad)
-		testing.expect_value(t, rbbad.code, 5)
+		expect_cli(t, {"-sc", `length`, bom_bad}, want_code = 5)
 	}
 }
 

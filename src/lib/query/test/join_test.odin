@@ -7,6 +7,19 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit/util"
 
+@(private = "file")
+field_key :: proc(ctx: rawptr, h: ^query.Heap, row: query.Value) -> (key: query.Value, ok: bool, status: query.Status) {
+	if query.type_of(row) != .Object { return query.ABSENT, false, .Ok }
+	v := query.member(h, row, (^string)(ctx)^) or_return
+	return v, v.kind != .Absent, .Ok
+}
+
+@(private = "file")
+build_field :: proc(h: ^query.Heap, collection: query.Value, field: string) -> (query.Hash_Index, query.Status) {
+	f := field
+	return query.hash_index_build(h, collection, field_key, &f)
+}
+
 @(test)
 plan_aux_named_demands :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -70,7 +83,7 @@ hash_index_scalar_and_numeric_equality :: proc(t: ^testing.T) {
 	]`)
 	defer query.release(h, rows)
 
-	idx, bs := query.hash_index_build_field(h, rows, "k")
+	idx, bs := build_field(h, rows, "k")
 	testing.expect_value(t, bs, query.Status.Ok)
 	defer query.hash_index_destroy(&idx)
 
@@ -126,7 +139,7 @@ hash_index_budget_and_oom_sweep :: proc(t: ^testing.T) {
 		defer query.release(h, right)
 
 		h.limit = h.used + 32
-		idx, status := query.hash_index_build_field(h, right, "id")
+		idx, status := build_field(h, right, "id")
 		testing.expect_value(t, status, query.Status.Error)
 		testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
 		query.hash_index_destroy(&idx)
@@ -139,18 +152,13 @@ hash_index_budget_and_oom_sweep :: proc(t: ^testing.T) {
 		query.heap_init(&h, alloc)
 		defer query.heap_destroy(&h)
 
-		doc_r, err := build_text(`[{"id":1,"name":"ada"},{"id":1,"name":"ada2"},{"id":2,"name":"bob"}]`, allocator = alloc)
-		if err != nil {
-			return
-		}
-		vr, sr := query.document_value(&h, doc_r, true)
-		if sr != .Ok {
-			tape.destroy(&doc_r)
+		vr, sr := read_for_sweep(&h, `[{"id":1,"name":"ada"},{"id":1,"name":"ada2"},{"id":2,"name":"bob"}]`, alloc)
+		if !sr {
 			return
 		}
 		defer query.release(&h, vr)
 
-		idx, bs := query.hash_index_build_field(&h, vr, "id")
+		idx, bs := build_field(&h, vr, "id")
 		if bs == .Ok {
 			_, _ = query.hash_index_lookup(&idx, query.int_value(1))
 			_ = query.hash_index_add(&idx, query.double_value(1.0), query.NULL)
@@ -173,40 +181,6 @@ hash_index_budget_and_oom_sweep :: proc(t: ^testing.T) {
 }
 
 @(test)
-hash_index_misses_and_empty_collections :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-
-	rows := read_text(t, h, `[{"k":1,"n":"a"},{"n":"no key"}]`)
-	defer query.release(h, rows)
-	idx, bs := query.hash_index_build_field(h, rows, "k")
-	testing.expect_value(t, bs, query.Status.Ok)
-	defer query.hash_index_destroy(&idx)
-
-	m, ls := query.hash_index_lookup(&idx, query.int_value(2))
-	testing.expect_value(t, ls, query.Status.Ok)
-	testing.expect_value(t, len(m), 0)
-	m1, cs := query.hash_index_lookup(&idx, query.int_value(1))
-	testing.expect_value(t, cs, query.Status.Ok)
-	testing.expect_value(t, len(m1), 1)
-	m2, cs2 := query.hash_index_lookup(&idx, query.int_value(2))
-	testing.expect_value(t, cs2, query.Status.Ok)
-	testing.expect_value(t, len(m2), 0)
-
-	empty := read_text(t, h, `[]`)
-	defer query.release(h, empty)
-	e, es := query.hash_index_build_field(h, empty, "k")
-	testing.expect_value(t, es, query.Status.Ok)
-	defer query.hash_index_destroy(&e)
-	m_null, hs := query.hash_index_lookup(&e, query.NULL)
-	testing.expect_value(t, hs, query.Status.Ok)
-	testing.expect_value(t, len(m_null), 0)
-}
-
-@(test)
 hash_index_refuses_inputs_that_are_not_collections :: proc(t: ^testing.T) {
 	util.deadline(t)
 	x: Test_Heap
@@ -217,7 +191,7 @@ hash_index_refuses_inputs_that_are_not_collections :: proc(t: ^testing.T) {
 	for text in ([]string{`1`, `"s"`, `null`, `true`}) {
 		bad := read_text(t, h, text)
 		defer query.release(h, bad)
-		_, bs := query.hash_index_build_field(h, bad, "k")
+		_, bs := build_field(h, bad, "k")
 		testing.expect_value(t, bs, query.Status.Error)
 		e := query.take_error(h)
 		testing.expect_value(t, e.kind, query.Error_Kind.Types)
@@ -244,9 +218,9 @@ hash_index_zero_empty_and_absent_probes :: proc(t: ^testing.T) {
 	query.hash_index_destroy(&zero)
 	query.hash_index_destroy(nil)
 
-	rows := read_text(t, h, `[{"k":null},{"k":1}]`)
+	rows := read_text(t, h, `[{"k":null},{"k":1},{"n":"no key"}]`)
 	defer query.release(h, rows)
-	idx, bs := query.hash_index_build_field(h, rows, "k")
+	idx, bs := build_field(h, rows, "k")
 	testing.expect_value(t, bs, query.Status.Ok)
 	defer query.hash_index_destroy(&idx)
 	m, ms = query.hash_index_lookup(&idx, query.ABSENT)
@@ -256,10 +230,21 @@ hash_index_zero_empty_and_absent_probes :: proc(t: ^testing.T) {
 	m, ms = query.hash_index_lookup(&idx, query.NULL)
 	testing.expect_value(t, ms, query.Status.Ok)
 	testing.expect_value(t, len(m), 1)
+	// A4/C7: mixing add and add_ordinal on one index is refused.
+	testing.expect_value(t, query.hash_index_add_ordinal(&idx, query.int_value(2), query.NULL, 0), query.Status.Error)
+
+	// C4: wide .Node integer key succeeds with tight h.limit = h.used (no Big_Block alloc).
+	wide_k := read_text(t, h, `18446744073709551616`)
+	defer query.release(h, wide_k)
+	old_lim := h.limit
+	h.limit = h.used
+	_, wls := query.hash_index_lookup(&idx, wide_k)
+	h.limit = old_lim
+	testing.expect_value(t, wls, query.Status.Ok)
 
 	empty := read_text(t, h, `[]`)
 	defer query.release(h, empty)
-	e, es := query.hash_index_build_field(h, empty, "k")
+	e, es := build_field(h, empty, "k")
 	testing.expect_value(t, es, query.Status.Ok)
 	defer query.hash_index_destroy(&e)
 	m, ms = query.hash_index_lookup(&e, query.int_value(1))

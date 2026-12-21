@@ -275,13 +275,8 @@ parquet_format_rewrite_preserves_kv_metadata :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	ta: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&ta, context.allocator)
-	defer {
-		testing.expect_value(t, len(ta.allocation_map), 0)
-		testing.expect_value(t, len(ta.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&ta)
-	}
-	a := mem.tracking_allocator(&ta)
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
 
 	jdoc, jerr := json.build(transmute([]u8)string(`[{"b":2,"a":1},{"b":4,"a":3}]`), .Json, {}, a)
 	testing.expect_value(t, jerr, nil)

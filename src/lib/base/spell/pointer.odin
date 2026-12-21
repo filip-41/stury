@@ -31,6 +31,37 @@ pointer_check :: proc "contextless" (ptr: string, allow_empty := true) -> Pointe
 	return .None
 }
 
+// Splits a plain RFC 6901 pointer (no `~` escapes, at most `len(buf)` segments) into `buf` without allocating.
+@(require_results)
+pointer_split_into :: proc "contextless" (ptr: string, buf: []string) -> ([]string, bool) #no_bounds_check {
+	if len(ptr) == 0 {
+		return buf[:0], true
+	}
+	if ptr[0] != '/' {
+		return nil, false
+	}
+	n, at := 0, 1
+	for i := 1; i < len(ptr); i += 1 {
+		c := ptr[i]
+		if c == '~' {
+			return nil, false
+		}
+		if c == '/' {
+			if n >= len(buf) {
+				return nil, false
+			}
+			buf[n] = ptr[at:i]
+			n += 1
+			at = i + 1
+		}
+	}
+	if n >= len(buf) {
+		return nil, false
+	}
+	buf[n] = ptr[at:]
+	return buf[:n + 1], true
+}
+
 // Splits `ptr` into reference tokens (`~1` -> `/`, `~0` -> `~`). Free with `pointer_destroy`.
 @(require_results)
 pointer_split :: proc(ptr: string, allocator: runtime.Allocator) -> (Pointer, Pointer_Error) {

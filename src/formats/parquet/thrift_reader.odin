@@ -32,17 +32,12 @@ zigzag_decode_64 :: #force_inline proc "contextless" (u: u64) -> i64 {
 }
 
 @(private = "file", require_results)
-zigzag_decode_32 :: #force_inline proc "contextless" (u: u32) -> i32 {
-	return i32((u >> 1) ~ -(u & 1))
-}
-
-@(private = "file", require_results)
 tr_i16 :: proc "contextless" (r: ^Thrift_Reader) -> (v: i16, ok: bool) {
-	u := tr_uvarint(r) or_return
-	if u > 0xFFFF {
+	v32 := tr_i32(r) or_return
+	if v32 < i32(min(i16)) || v32 > i32(max(i16)) {
 		return 0, false
 	}
-	return i16(zigzag_decode_32(u32(u))), true
+	return i16(v32), true
 }
 
 @(private, require_results)
@@ -51,7 +46,7 @@ tr_i32 :: proc "contextless" (r: ^Thrift_Reader) -> (v: i32, ok: bool) {
 	if u > 0xFFFF_FFFF {
 		return 0, false
 	}
-	return zigzag_decode_32(u32(u)), true
+	return i32(zigzag_decode_64(u)), true
 }
 
 @(private, require_results)
@@ -110,7 +105,7 @@ tr_list_header :: proc "contextless" (r: ^Thrift_Reader) -> (elem_type: u8, coun
 
 // Skips one unknown Thrift Compact value iteratively (max nesting 64).
 @(private, require_results)
-tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8) -> bool {
+tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8, steps: ^u64 = nil, max_steps: u64 = 0) -> bool {
 	Skip_Kind :: enum u8 {
 		Value,
 		Struct,
@@ -131,6 +126,10 @@ tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8) -> bool {
 	stack[0] = {kind = .Value, ftype = root_ftype}
 
 	for sp > 0 {
+		if max_steps > 0 && steps != nil {
+			steps^ += 1
+			if steps^ > max_steps { return false }
+		}
 		top := &stack[sp - 1]
 		switch top.kind {
 		case .Struct:
@@ -143,44 +142,30 @@ tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8) -> bool {
 			if sp > MAX_SKIP_DEPTH { return false }
 			stack[sp] = {kind = .Value, ftype = ft}
 			sp += 1
-		case .List:
-			if top.rem == 0 {
-				sp -= 1
-				continue
+		case .List, .Map_Key, .Map_Val:
+			et: u8
+			if top.kind == .Map_Val {
+				et = top.vt
+				top.rem -= 1
+				top.kind = .Map_Key
+			} else {
+				if top.rem == 0 {
+					sp -= 1
+					continue
+				}
+				et = top.ftype
+				if top.kind == .List {
+					top.rem -= 1
+				} else {
+					top.kind = .Map_Val
+				}
 			}
-			top.rem -= 1
-			et := top.ftype
 			if et == CT_BOOL_TRUE || et == CT_BOOL_FALSE {
 				if _, bok := tr_byte(r); !bok { return false }
 				continue
 			}
 			if sp > MAX_SKIP_DEPTH { return false }
 			stack[sp] = {kind = .Value, ftype = et}
-			sp += 1
-		case .Map_Key:
-			if top.rem == 0 {
-				sp -= 1
-				continue
-			}
-			kt := top.ftype
-			top.kind = .Map_Val
-			if kt == CT_BOOL_TRUE || kt == CT_BOOL_FALSE {
-				if _, bok := tr_byte(r); !bok { return false }
-				continue
-			}
-			if sp > MAX_SKIP_DEPTH { return false }
-			stack[sp] = {kind = .Value, ftype = kt}
-			sp += 1
-		case .Map_Val:
-			vt := top.vt
-			top.rem -= 1
-			top.kind = .Map_Key
-			if vt == CT_BOOL_TRUE || vt == CT_BOOL_FALSE {
-				if _, bok := tr_byte(r); !bok { return false }
-				continue
-			}
-			if sp > MAX_SKIP_DEPTH { return false }
-			stack[sp] = {kind = .Value, ftype = vt}
 			sp += 1
 		case .Value:
 			ft := top.ftype
@@ -212,7 +197,7 @@ tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8) -> bool {
 				if !ok { return false }
 				if count == 0 { continue }
 				kv, kv_ok := tr_byte(r)
-				if !kv_ok || count > u64(len(r.buf) - r.pos) { return false }
+				if !kv_ok || count > u64(len(r.buf) - r.pos) / 2 { return false }
 				if sp > MAX_SKIP_DEPTH { return false }
 				stack[sp] = {kind = .Map_Key, ftype = (kv >> 4) & 0x0F, vt = kv & 0x0F, rem = int(count)}
 				sp += 1
@@ -228,35 +213,34 @@ tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8) -> bool {
 	return true
 }
 
+@(private = "file", require_results)
+tr_expect_i32 :: #force_inline proc "contextless" (r: ^Thrift_Reader, ft: u8, at: u64, non_neg := false) -> (i32, tape.Error) {
+	if ft != CT_I32 { return 0, fault_at(at, .Bad_Page) }
+	v, ok := tr_i32(r)
+	if !ok || (non_neg && v < 0) { return 0, fault_at(at, .Bad_Page) }
+	return v, nil
+}
+
 @(private, require_results)
 decode_page_header :: proc(buf: []u8, at: u64) -> (ph: Page_Header, consumed: int, err: tape.Error) {
 	r := Thrift_Reader{buf = buf}
 	last := i16(0)
+	seen := u32(0)
 	for {
 		fid, ft, ok := tr_field_header(&r, &last)
 		if !ok { return {}, 0, fault_at(at, .Bad_Page) }
 		if ft == CT_STOP { break }
+		if fid >= 1 && fid <= 8 {
+			bit := u32(1) << uint(fid)
+			if seen & bit != 0 { return {}, 0, fault_at(at, .Bad_Page) }
+			seen |= bit
+		}
 		switch fid {
-		case 1:
-			if ft != CT_I32 { return {}, 0, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(&r)
-			if !vok { return {}, 0, fault_at(at, .Bad_Page) }
-			ph.type = Page_Type(v)
-		case 2:
-			if ft != CT_I32 { return {}, 0, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(&r)
-			if !vok || v < 0 { return {}, 0, fault_at(at, .Bad_Page) }
-			ph.uncompressed_page_size = v
-		case 3:
-			if ft != CT_I32 { return {}, 0, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(&r)
-			if !vok || v < 0 { return {}, 0, fault_at(at, .Bad_Page) }
-			ph.compressed_page_size = v
+		case 1: ph.type = Page_Type(tr_expect_i32(&r, ft, at) or_return)
+		case 2: ph.uncompressed_page_size = tr_expect_i32(&r, ft, at, true) or_return
+		case 3: ph.compressed_page_size = tr_expect_i32(&r, ft, at, true) or_return
 		case 4:
-			if ft != CT_I32 { return {}, 0, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(&r)
-			if !vok { return {}, 0, fault_at(at, .Bad_Page) }
-			ph.crc = v
+			ph.crc = tr_expect_i32(&r, ft, at) or_return
 			ph.has_crc = true
 		case 5:
 			if ft != CT_STRUCT { return {}, 0, fault_at(at, .Bad_Page) }
@@ -274,6 +258,7 @@ decode_page_header :: proc(buf: []u8, at: u64) -> (ph: Page_Header, consumed: in
 			if !tr_skip(&r, ft) { return {}, 0, fault_at(at, .Bad_Page) }
 		}
 	}
+	if seen & 0b1110 != 0b1110 { return {}, 0, fault_at(at, .Bad_Page) }
 	return ph, r.pos, nil
 }
 
@@ -285,26 +270,10 @@ decode_data_page_header_v1 :: proc(r: ^Thrift_Reader, at: u64) -> (h: Data_Page_
 		if !ok { return {}, fault_at(at, .Bad_Page) }
 		if ft == CT_STOP { break }
 		switch fid {
-		case 1:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok || v < 0 { return {}, fault_at(at, .Bad_Page) }
-			h.num_values = v
-		case 2:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok { return {}, fault_at(at, .Bad_Page) }
-			h.encoding = Encoding(v)
-		case 3:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok { return {}, fault_at(at, .Bad_Page) }
-			h.definition_level_encoding = Encoding(v)
-		case 4:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok { return {}, fault_at(at, .Bad_Page) }
-			h.repetition_level_encoding = Encoding(v)
+		case 1: h.num_values = tr_expect_i32(r, ft, at, true) or_return
+		case 2: h.encoding = Encoding(tr_expect_i32(r, ft, at) or_return)
+		case 3: h.definition_level_encoding = Encoding(tr_expect_i32(r, ft, at) or_return)
+		case 4: h.repetition_level_encoding = Encoding(tr_expect_i32(r, ft, at) or_return)
 		case:
 			if !tr_skip(r, ft) { return {}, fault_at(at, .Bad_Page) }
 		}
@@ -320,19 +289,8 @@ decode_dict_page_header :: proc(r: ^Thrift_Reader, at: u64) -> (h: Dictionary_Pa
 		if !ok { return {}, fault_at(at, .Bad_Page) }
 		if ft == CT_STOP { break }
 		switch fid {
-		case 1:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok || v < 0 { return {}, fault_at(at, .Bad_Page) }
-			h.num_values = v
-		case 2:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok { return {}, fault_at(at, .Bad_Page) }
-			h.encoding = Encoding(v)
-		case 3:
-			if ft != CT_BOOL_TRUE && ft != CT_BOOL_FALSE { return {}, fault_at(at, .Bad_Page) }
-			h.is_sorted = ft == CT_BOOL_TRUE
+		case 1: h.num_values = tr_expect_i32(r, ft, at, true) or_return
+		case 2: h.encoding = Encoding(tr_expect_i32(r, ft, at) or_return)
 		case:
 			if !tr_skip(r, ft) { return {}, fault_at(at, .Bad_Page) }
 		}
@@ -349,36 +307,12 @@ decode_data_page_header_v2 :: proc(r: ^Thrift_Reader, at: u64) -> (h: Data_Page_
 		if !ok { return {}, fault_at(at, .Bad_Page) }
 		if ft == CT_STOP { break }
 		switch fid {
-		case 1:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok || v < 0 { return {}, fault_at(at, .Bad_Page) }
-			h.num_values = v
-		case 2:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok || v < 0 { return {}, fault_at(at, .Bad_Page) }
-			h.num_nulls = v
-		case 3:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok || v < 0 { return {}, fault_at(at, .Bad_Page) }
-			h.num_rows = v
-		case 4:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok { return {}, fault_at(at, .Bad_Page) }
-			h.encoding = Encoding(v)
-		case 5:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok || v < 0 { return {}, fault_at(at, .Bad_Page) }
-			h.definition_levels_byte_length = v
-		case 6:
-			if ft != CT_I32 { return {}, fault_at(at, .Bad_Page) }
-			v, vok := tr_i32(r)
-			if !vok || v < 0 { return {}, fault_at(at, .Bad_Page) }
-			h.repetition_levels_byte_length = v
+		case 1: h.num_values = tr_expect_i32(r, ft, at, true) or_return
+		case 2: h.num_nulls = tr_expect_i32(r, ft, at, true) or_return
+		case 3: h.num_rows = tr_expect_i32(r, ft, at, true) or_return
+		case 4: h.encoding = Encoding(tr_expect_i32(r, ft, at) or_return)
+		case 5: h.definition_levels_byte_length = tr_expect_i32(r, ft, at, true) or_return
+		case 6: h.repetition_levels_byte_length = tr_expect_i32(r, ft, at, true) or_return
 		case 7:
 			if ft != CT_BOOL_TRUE && ft != CT_BOOL_FALSE { return {}, fault_at(at, .Bad_Page) }
 			h.is_compressed = ft == CT_BOOL_TRUE

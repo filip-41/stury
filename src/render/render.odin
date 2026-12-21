@@ -73,11 +73,6 @@ Render_Grid :: struct {
 	rows:     int,
 }
 
-@(private)
-Key_Span :: struct {
-	lo, n: int,
-}
-
 @(private = "file")
 COLUMN_GAP_STR :: "  "
 @(private = "file")
@@ -248,6 +243,12 @@ ANSI_BOOL :: "\x1b[33m"
 // Shrinks the widest columns proportionally (water-filling) until the rendered table fits `max_width`.
 @(private = "file", cold)
 fit_widths_to_max :: #force_no_inline proc "contextless" (widths: []int, right: []bool, max_width: int, is_markdown: bool) {
+	floor_of :: #force_inline proc "contextless" (w: int, is_right: bool, avail, cols: int, is_markdown: bool) -> int {
+		if is_markdown {
+			return 4 if is_right else 3
+		}
+		return min(w, 3) if avail >= cols * 3 else 1
+	}
 	cols := len(widths)
 	if max_width <= 0 || cols == 0 {
 		return
@@ -264,8 +265,7 @@ fit_widths_to_max :: #force_no_inline proc "contextless" (widths: []int, right: 
 		second_mx := 0
 		mx_cnt := 0
 		for w, c in widths {
-			floor_w := (4 if right[c] else 3) if is_markdown else (min(w, 3) if avail >= cols * 3 else 1)
-			if w <= floor_w { continue }
+			if w <= floor_of(w, right[c], avail, cols, is_markdown) { continue }
 			if w > mx {
 				second_mx = mx
 				mx = w
@@ -279,25 +279,30 @@ fit_widths_to_max :: #force_no_inline proc "contextless" (widths: []int, right: 
 		if mx_cnt == 0 {
 			break
 		}
-		// Compute max floor among columns currently at `mx` so we never dip below any column's floor.
+		// Compute max floor among shrinkable columns currently at `mx` so we never dip below any column's floor.
 		target := second_mx
 		for w, c in widths {
-			if w != mx { continue }
-			floor_w := (4 if right[c] else 3) if is_markdown else (min(w, 3) if avail >= cols * 3 else 1)
+			floor_w := floor_of(w, right[c], avail, cols, is_markdown)
+			if w != mx || w <= floor_w { continue }
 			if floor_w > target { target = floor_w }
 		}
 		excess := sum - avail
 		step := mx - target
+		if step <= 0 {
+			break
+		}
 		if step * mx_cnt <= excess {
-			for &w in widths {
-				if w == mx { w = target }
+			for &w, c in widths {
+				if w == mx && w > floor_of(w, right[c], avail, cols, is_markdown) {
+					w = target
+				}
 			}
 			sum -= step * mx_cnt
 		} else {
 			q := excess / mx_cnt
 			rem := excess % mx_cnt
-			for &w in widths {
-				if w != mx { continue }
+			for &w, c in widths {
+				if w != mx || w <= floor_of(w, right[c], avail, cols, is_markdown) { continue }
 				drop := q + (1 if rem > 0 else 0)
 				if rem > 0 { rem -= 1 }
 				w -= drop
@@ -349,59 +354,8 @@ emit_cell_styled :: #force_no_inline proc(
 	return out.err == nil
 }
 
-@(private = "file", cold)
-emit_plain_row_styled :: #force_no_inline proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header, color: bool) #no_bounds_check {
-	if out.err != nil { return }
-	last_visible := -1
-	#reverse for cell, c in cells {
-		if cell.n > 0 {
-			last_visible = c
-			break
-		}
-	}
-	if last_visible < 0 {
-		write.put_byte(out, '\n')
-		return
-	}
-	for c in 0 ..= last_visible {
-		cell := cells[c]
-		align_right := right[c] && (is_header || cell.kind == .Numeric)
-		if !emit_cell_styled(out, buf, cell, widths[c], align_right, c < last_visible, c > 0, color, is_header, COLUMN_GAP_STR, 0) {
-			return
-		}
-	}
-	write.put_byte(out, '\n')
-}
-
-@(private = "file", cold, require_results)
-emit_plain_table_styled :: #force_no_inline proc(out: ^write.Out, grid: ^Render_Grid, metrics: ^Column_Metrics, opts: Options) -> write.Error {
-	cols := len(grid.headers)
-	if opts.max_width > 0 {
-		fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, false)
-	}
-	if !opts.no_header {
-		emit_plain_row_styled(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true, opts.color)
-		if !opts.compact {
-			if opts.color { put_str(out, ANSI_DIM) }
-			for c in 0 ..< cols {
-				if out.err != nil { return out.err }
-				if c > 0 { put_str(out, COLUMN_GAP_STR) }
-				put_repeat_fill(out, FILL_DASHES, metrics.widths[c])
-			}
-			if opts.color { put_str(out, ANSI_RESET) }
-			write.put_byte(out, '\n')
-		}
-	}
-	for r in 0 ..< grid.rows {
-		if out.err != nil { return out.err }
-		emit_plain_row_styled(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, false, opts.color)
-	}
-	return out.err
-}
-
 @(private = "file", require_results)
 emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, allocator: runtime.Allocator) -> write.Error {
-	cols := len(grid.headers)
 	metrics: Column_Metrics
 	min_w := 1 if (!opts.compact && !opts.no_header) else 0
 	if merr := column_metrics_compute(&metrics, grid, opts.no_header, true, min_w, min_w, allocator); merr != nil {
@@ -409,11 +363,25 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 	}
 	defer column_metrics_drop(&metrics)
 	if opts.color || opts.max_width > 0 {
-		return emit_plain_table_styled(out, grid, &metrics, opts)
+		return emit_plain_table_body(out, grid, &metrics, opts, true)
+	}
+	return emit_plain_table_body(out, grid, &metrics, opts, false)
+}
+
+@(private = "file", require_results)
+emit_plain_table_body :: proc(out: ^write.Out, grid: ^Render_Grid, metrics: ^Column_Metrics, opts: Options, $STYLED: bool) -> write.Error {
+	cols := len(grid.headers)
+	when STYLED {
+		if opts.max_width > 0 {
+			fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, false)
+		}
 	}
 	if !opts.no_header {
-		emit_plain_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true)
+		emit_plain_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true, opts.color, STYLED)
 		if !opts.compact {
+			when STYLED {
+				if opts.color { put_str(out, ANSI_DIM) }
+			}
 			for c in 0 ..< cols {
 				if out.err != nil {
 					return out.err
@@ -423,6 +391,9 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 				}
 				put_repeat_fill(out, FILL_DASHES, metrics.widths[c])
 			}
+			when STYLED {
+				if opts.color { put_str(out, ANSI_RESET) }
+			}
 			write.put_byte(out, '\n')
 		}
 	}
@@ -430,7 +401,7 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 		if out.err != nil {
 			return out.err
 		}
-		emit_plain_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, false)
+		emit_plain_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, false, opts.color, STYLED)
 	}
 	return out.err
 }
@@ -488,7 +459,7 @@ emit_cell_padded :: #force_inline proc(
 
 // Invariant: `len(widths) >= len(cells)`, `len(right) >= len(cells)`, and every `Cell_Span` in `cells` lies in `buf`.
 @(private = "file")
-emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header: bool) #no_bounds_check {
+emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header, color: bool, $STYLED: bool) #no_bounds_check {
 	if out.err != nil {
 		return
 	}
@@ -506,9 +477,15 @@ emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: [
 	}
 	for c in 0 ..= last_visible {
 		cell := cells[c]
-		pad := max(widths[c] - cell.width, 0)
 		align_right := right[c] && (is_header || cell.kind == .Numeric)
-		if !emit_cell_padded(out, buf, cell, pad, align_right, c < last_visible, c > 0, COLUMN_GAP_STR, 0) {
+		ok: bool
+		when STYLED {
+			ok = emit_cell_styled(out, buf, cell, widths[c], align_right, c < last_visible, c > 0, color, is_header, COLUMN_GAP_STR, 0)
+		} else {
+			pad := max(widths[c] - cell.width, 0)
+			ok = emit_cell_padded(out, buf, cell, pad, align_right, c < last_visible, c > 0, COLUMN_GAP_STR, 0)
+		}
+		if !ok {
 			return
 		}
 	}
@@ -526,25 +503,33 @@ emit_markdown_row_truncated :: #force_no_inline proc(out: ^write.Out, buf: []u8,
 	put_str(out, "|\n")
 }
 
+@(private = "file")
+emit_markdown_divider :: proc(out: ^write.Out, metrics: ^Column_Metrics, cols: int, compact: bool) {
+	for c in 0 ..< cols {
+		if out.err != nil { return }
+		is_right := metrics.right[c]
+		if compact {
+			put_str(out, "| ---: " if is_right else "| --- ")
+		} else {
+			put_str(out, "| ")
+			if is_right {
+				put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c] - 1, 3))
+				write.put_byte(out, ':')
+			} else {
+				put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c], 3))
+			}
+			write.put_byte(out, ' ')
+		}
+	}
+	put_str(out, "|\n")
+}
+
 @(private = "file", cold, require_results)
 emit_markdown_table_truncated :: #force_no_inline proc(out: ^write.Out, grid: ^Render_Grid, metrics: ^Column_Metrics, opts: Options) -> write.Error {
 	cols := len(grid.headers)
 	fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, true)
 	emit_markdown_row_truncated(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right)
-	if out.err != nil { return out.err }
-	for c in 0 ..< cols {
-		if out.err != nil { return out.err }
-		is_right := metrics.right[c]
-		put_str(out, "| ")
-		if is_right {
-			put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c] - 1, 3))
-			write.put_byte(out, ':')
-		} else {
-			put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c], 3))
-		}
-		write.put_byte(out, ' ')
-	}
-	put_str(out, "|\n")
+	emit_markdown_divider(out, metrics, cols, false)
 	for r in 0 ..< grid.rows {
 		if out.err != nil { return out.err }
 		emit_markdown_row_truncated(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right)
@@ -566,28 +551,7 @@ emit_markdown_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, 
 	}
 
 	emit_markdown_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, opts.compact)
-	if out.err != nil {
-		return out.err
-	}
-	for c in 0 ..< cols {
-		if out.err != nil {
-			return out.err
-		}
-		is_right := metrics.right[c]
-		if opts.compact {
-			put_str(out, "| ---: " if is_right else "| --- ")
-		} else {
-			put_str(out, "| ")
-			if is_right {
-				put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c] - 1, 3))
-				write.put_byte(out, ':')
-			} else {
-				put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c], 3))
-			}
-			write.put_byte(out, ' ')
-		}
-	}
-	put_str(out, "|\n")
+	emit_markdown_divider(out, &metrics, cols, opts.compact)
 
 	for r in 0 ..< grid.rows {
 		if out.err != nil {

@@ -8,19 +8,8 @@ import "stury:lib/core/bstury"
 // container. Loaded documents use `bstury.as()` (`SPEC_FORMATS[.Bstury]`) and work directly with `write`, `find`, `diff`,
 // `edit`, `check`, and all query frontends without needing the origin parser.
 
-Bstury_Spec        :: bstury.Spec
-BSTURY             :: bstury.Spec.Bstury
-Bstury_Error       :: bstury.Error
-Bstury_Error_Kind  :: bstury.Error_Kind
-Bstury_Compression :: bstury.Compression
-Bstury_Framing     :: bstury.Framing
-Bstury_Limits      :: bstury.Load_Limits
-Bstury_Save_Opts   :: bstury.Save_Options
-Bstury_Load_Opts   :: bstury.Load_Options
-Bstury_File_Info   :: bstury.File_Info
-Bstury_Doc_Meta    :: bstury.Doc_Meta
-Bstury_Loaded      :: bstury.Loaded_Document
-Bstury_Stream      :: bstury.Loaded_Stream
+BSTURY         :: bstury.Spec.Bstury
+Bstury_Framing :: bstury.Framing
 
 save_bstury           :: bstury.save_document
 save_bstury_documents :: bstury.save_documents

@@ -52,17 +52,10 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 		return nil, tape.Bad_Option{"node"}
 	}
 	if write_dialect(opts) == .Failsafe {
-		w: write.Tape_Writer
-		write.tape_writer_start(&w, u8(spec), opts, sink, allocator, write_out) or_return
-		take :: proc(tw: ^write.Tape_Writer, kind: write.Token_Kind, text := "") -> Write_Error {
-			return write.token_tape_take(&tw.tokens, kind, text)
+		emit :: proc(w: ^write.Tape_Writer, v: rawptr, Ti: typeid, p: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+			return typed.marshal(v, Ti, TAG, p, w, write.tape_writer_take, a)
 		}
-		werr, terr := typed.marshal(value, T, TAG, plan, &w, take, allocator)
-		if werr != nil || terr != nil {
-			write.tape_writer_drop(&w)
-			return nil, werr if werr != nil else write.typed_error(terr)
-		}
-		return write.tape_writer_end(&w)
+		return write.marshal_via_tape_writer(u8(spec), opts, sink, allocator, write_out, value, T, plan, emit)
 	}
 	fy: Fast_Yaml
 	oom_buf: [YAML_BLOCK_SLOP]u8 = ---
@@ -77,9 +70,9 @@ marshal_out :: proc(fy: ^Fast_Yaml, value: rawptr, T: typeid, opts: Write_Option
 	refusal: typed.Marshal_Refusal
 	err: tape.Error
 	if opts.sort_keys {
-		refusal, err = marshal_sort(fy, value, T, plan, pretty, opts.ascii, true, allocator)
+		refusal, err = marshal_sort(fy, value, T, plan, pretty, true, allocator)
 	} else {
-		refusal, err = marshal_sort(fy, value, T, plan, pretty, opts.ascii, false, allocator)
+		refusal, err = marshal_sort(fy, value, T, plan, pretty, false, allocator)
 	}
 	if merr := write.fast_marshal_err(&fy.fast, err, refusal, typed.Marshal_Refusal.No_Spelling); merr != nil {
 		return merr
@@ -93,31 +86,18 @@ marshal_out :: proc(fy: ^Fast_Yaml, value: rawptr, T: typeid, opts: Write_Option
 @(private = "file")
 marshal_sort :: #force_inline proc(
 	fy: ^Fast_Yaml, value: rawptr, T: typeid, plan: ^Plan,
-	pretty, ascii: bool, $SORT_KEYS: bool, allocator: runtime.Allocator,
+	pretty: bool, $SORT_KEYS: bool, allocator: runtime.Allocator,
 ) -> (typed.Marshal_Refusal, tape.Error) {
-	switch {
-	case pretty && !ascii:  return marshal_mode(fy, value, T, plan, true, false, SORT_KEYS, allocator)
-	case !pretty && !ascii: return marshal_mode(fy, value, T, plan, false, false, SORT_KEYS, allocator)
-	case pretty && ascii:   return marshal_mode(fy, value, T, plan, true, true, SORT_KEYS, allocator)
+	if pretty {
+		return marshal_mode(fy, value, T, plan, true, SORT_KEYS, allocator)
 	}
-	return marshal_mode(fy, value, T, plan, false, true, SORT_KEYS, allocator)
+	return marshal_mode(fy, value, T, plan, false, SORT_KEYS, allocator)
 }
 
 @(private = "file")
 marshal_mode :: #force_no_inline proc(
 	fy: ^Fast_Yaml, value: rawptr, T: typeid, plan: ^Plan,
-	$PRETTY, $ASCII, $SORT_KEYS: bool, allocator: runtime.Allocator,
-) -> (typed.Marshal_Refusal, tape.Error) {
-	if fy.json_dialect {
-		return marshal_mode_dialect(fy, value, T, plan, PRETTY, ASCII, SORT_KEYS, true, allocator)
-	}
-	return marshal_mode_dialect(fy, value, T, plan, PRETTY, ASCII, SORT_KEYS, false, allocator)
-}
-
-@(private = "file")
-marshal_mode_dialect :: #force_no_inline proc(
-	fy: ^Fast_Yaml, value: rawptr, T: typeid, plan: ^Plan,
-	$PRETTY, $ASCII, $SORT_KEYS, $JSON_DIALECT: bool, allocator: runtime.Allocator,
+	$PRETTY, $SORT_KEYS: bool, allocator: runtime.Allocator,
 ) -> (typed.Marshal_Refusal, tape.Error) {
 	SLOP :: YAML_BLOCK_SLOP when PRETTY else YAML_FLOW_SLOP
 	ORDER :: typed.Key_Order.Text when SORT_KEYS else typed.Key_Order.None
@@ -130,46 +110,22 @@ marshal_mode_dialect :: #force_no_inline proc(
 	}
 
 	grow :: #force_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		when PRETTY {
-			return fast_grow_block(fy, buf, p, need, slop)
-		} else {
-			return fast_grow_flow(fy, buf, p, need, slop)
-		}
-	}
-	put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
-		return yaml_put_f64(p, f, JSON_DIALECT)
-	}
-	put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
-		return yaml_put_rare(p, s, JSON_DIALECT)
+		return fast_grow_mode(fy, buf, p, need, slop, PRETTY)
 	}
 	put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
 		return yaml_put_string_inline(p, s, !PRETTY)
 	}
 	put_string_sync :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		return fast_put_string_sync(fy, buf, p, limit, s, slop, PRETTY, ASCII)
+		return fast_put_string_sync(fy, buf, p, limit, s, slop, PRETTY)
 	}
 	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
-		_ = count
-		when PRETTY {
-			return yaml_open_block(p, is_obj, empty)
-		} else {
-			return yaml_open_flow(p, is_obj, empty)
-		}
+		return fast_open_container_mode(p, is_obj, count, empty, PRETTY)
 	}
 	close_container :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		_ = depth
-		when PRETTY {
-			return fast_close_block(fy, buf, p, limit, is_obj, aux, SLOP)
-		} else {
-			return fast_close_flow(fy, buf, p, limit, is_obj, aux, SLOP)
-		}
+		return fast_close_container_mode(fy, buf, p, limit, is_obj, aux, depth, PRETTY, SLOP)
 	}
 	put_sep :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		when PRETTY {
-			return fast_put_block_sep(fy, buf, p, limit, aux, depth, SLOP)
-		} else {
-			return fast_put_flow_sep(buf, p, limit, aux)
-		}
+		return fast_put_sep_mode(fy, buf, p, limit, aux, depth, PRETTY, SLOP)
 	}
 	put_key_lead :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		when PRETTY {
@@ -190,7 +146,10 @@ marshal_mode_dialect :: #force_no_inline proc(
 	}
 	put_fast_key :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		when PRETTY {
-			nb, np, nl, _ := fast_put_block_key_lead(fy, buf, p, limit, aux, depth, SLOP)
+			nb, np, nl, grew := fast_put_block_key_lead(fy, buf, p, limit, aux, depth, SLOP)
+			if grew && fy.out.err != nil {
+				return nb, np, nl
+			}
 			np = np[typed.put_fast_bytes(np, src, size):]
 			return nb, np, nl
 		} else {
@@ -202,85 +161,54 @@ marshal_mode_dialect :: #force_no_inline proc(
 	put_member_key :: #force_inline proc(fy: ^Fast_Yaml, pv: struct{}, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		_ = pv
 		_ = member_id
-		return fast_put_member_key(fy, buf, p, limit, aux, depth, name, SLOP, PRETTY, ASCII)
+		return fast_put_member_key(fy, buf, p, limit, aux, depth, name, SLOP, PRETTY)
 	}
 	put_sort_key :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^typed.Text_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		return fast_put_member_key(fy, buf, p, limit, aux, depth, typed.text_sort_key_str(k), SLOP, PRETTY, ASCII)
+		return fast_put_member_key(fy, buf, p, limit, aux, depth, typed.text_sort_key_str(k), SLOP, PRETTY)
 	}
-	noop_prep :: #force_inline proc(_: ^Fast_Yaml, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
-		return {}, nil, nil
-	}
-	noop_unprep :: #force_inline proc(_: ^Fast_Yaml) {}
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fy,
 		SLOP, ORDER, false, true, false, false,
 		fast_buf_state, fast_sync_cursor, grow, fast_has_err,
-		write.fast_put_null, write.fast_put_bool, write.fast_put_i64, put_f64, put_rare,
+		write.fast_put_null, write.fast_put_bool, write.fast_put_i64, yaml_put_f64, yaml_put_rare,
 		put_string_inline, put_string_sync,
 		open_container, close_container, put_sep, put_key_lead, put_key_after,
 		put_fast_key, put_member_key,
-		noop_prep, noop_unprep, typed.marshal_noop_order,
+		typed.marshal_noop_prep, typed.marshal_noop_unprep, typed.marshal_noop_order,
 		typed.make_text_sort_key, typed.text_sort_key_less, put_sort_key,
 		allocator,
 		keys = yaml_key,
+		put_nonfinite = yaml_put_nonfinite_w,
 	)
 }
 
-@(private = "file")
-yaml_put_nonfinite :: #force_inline proc "contextless" (p: [^]u8, f: f64, $JSON_DIALECT: bool) -> ([^]u8, bool) #no_bounds_check {
-	when JSON_DIALECT {
+@(private = "file", cold)
+yaml_put_nonfinite_w :: #force_no_inline proc "contextless" (fy: ^Fast_Yaml, p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
+	if fy.json_dialect {
 		return p, false
-	} else {
-		if f != f {
-			intrinsics.unaligned_store((^u32le)(p), YAML_NAN_TEXT)
-			return p[4:], true
-		}
-		if f < 0 {
-			intrinsics.unaligned_store((^u64le)(p), YAML_NINF_TEXT)
-			return p[5:], true
-		}
-		intrinsics.unaligned_store((^u32le)(p), YAML_INF_TEXT)
-		return p[4:], true
 	}
+	txt := yaml_nonfinite_text(f)
+	intrinsics.mem_copy_non_overlapping(p, raw_data(txt), len(txt))
+	return p[len(txt):], true
 }
 
 @(private = "file")
-yaml_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64, $JSON_DIALECT: bool) -> ([^]u8, bool) #no_bounds_check {
+yaml_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
 	n, ok := spell.put_f64(p, f)
-	if intrinsics.expect(ok, true) {
-		return p[n:], true
-	}
-	return yaml_put_nonfinite(p, f, JSON_DIALECT)
+	return p[n:], ok
 }
 
 @(private = "file")
-yaml_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar, $JSON_DIALECT: bool) -> ([^]u8, bool) #no_bounds_check {
+yaml_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
 	switch s.kind {
 	case .U64:
 		return p[spell.put_u64(p, s.raw):], true
 	case .F32:
-		f := transmute(f32)u32(s.raw)
-		n, ok := spell.put_f32(p, f)
-		if intrinsics.expect(ok, true) {
-			return p[n:], true
-		}
-		return yaml_put_nonfinite(p, f64(f), JSON_DIALECT)
-	case .Time:
-		p[0] = '\''
-		intrinsics.mem_copy_non_overlapping(p[1:], raw_data(s.text), len(s.text))
-		p[1 + len(s.text)] = '\''
-		return p[len(s.text) + 2:], true
-	case .Key_Int:
-		p[0] = '\''
-		n := spell.put_i64(p[1:], i64(s.raw))
-		p[1 + n] = '\''
-		return p[n + 2:], true
-	case .Key_Uint:
-		p[0] = '\''
-		n := spell.put_u64(p[1:], s.raw)
-		p[1 + n] = '\''
-		return p[n + 2:], true
+		n, ok := spell.put_f32(p, transmute(f32)u32(s.raw))
+		return p[n:], ok
+	case .Time, .Key_Int, .Key_Uint:
+		return typed.put_quoted_rare(p, s, '\'')
 	}
 	return p, false
 }

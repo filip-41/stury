@@ -255,10 +255,7 @@ st_end :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Walk
 					}
 				}
 				if w.ns_len == 0 && d > 1 {
-					pf := &w.stack[d - 2]
-					pf.text_lo = at(w, after)
-					pf.flags -= {.Seen, .Decode, .Chars, .Dtd}
-					pf.flags += {.Prev}
+					reset_parent_frame(w, d, after, true)
 					return #must_tail st_content(after, end, d - 1, w, hs.a, hs.b, hs.c, on)
 				}
 				return #must_tail st_closed(after, end, d, w, hs.a, hs.b, hs.c, on)
@@ -267,10 +264,7 @@ st_end :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Walk
 				// The text of an element the hook skipped at its key gives no token; finish in the fast zero-frame path.
 				w.skip_value = false
 				if w.ns_len == 0 && d > 1 {
-					pf := &w.stack[d - 2]
-					pf.text_lo = at(w, after)
-					pf.flags -= {.Seen, .Decode, .Chars, .Dtd}
-					pf.flags += {.Prev}
+					reset_parent_frame(w, d, after, true)
 					return #must_tail st_content(after, end, d - 1, w, hs.a, hs.b, hs.c, on)
 				}
 				return #must_tail st_closed(after, end, d, w, hs.a, hs.b, hs.c, on)
@@ -281,16 +275,21 @@ st_end :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Walk
 	}
 	if w.ns_len == 0 && d > 1 {
 		when H != hook.No_Hooks || LAX {
-			pf := &w.stack[d - 2]
-			pf.text_lo = at(w, after)
-			when H != hook.No_Hooks {
-				pf.flags -= {.Seen, .Decode, .Chars, .Dtd}
-				pf.flags += {.Prev}
-			}
+			reset_parent_frame(w, d, after, H != hook.No_Hooks)
 		}
 		return #must_tail st_content(after, end, d - 1, w, hs.a, hs.b, hs.c, on)
 	}
 	return #must_tail st_closed(after, end, d, w, hs.a, hs.b, hs.c, on)
+}
+
+@(private = "file", enable_target_feature = STATE_FEATURES)
+reset_parent_frame :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), d: u64, after: [^]u8, $SET_FLAGS: bool) #no_bounds_check {
+	pf := &w.stack[d - 2]
+	pf.text_lo = at(w, after)
+	when SET_FLAGS {
+		pf.flags -= {.Seen, .Decode, .Chars, .Dtd}
+		pf.flags += {.Prev}
+	}
 }
 
 @(private = "file", enable_target_feature = STATE_FEATURES)
@@ -306,14 +305,11 @@ st_end_after :: #force_inline proc "contextless" (p, end: [^]u8, n: int) -> [^]u
 st_end_mute :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Walk($H, $LAX), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> u64 {
 	hs := hook.Regs{s0, s1, s2}
 	after := st_end_after(p, end, int(w.stack[d - 1].name_n))
-	if x := emit_mute_end(w, on, &hs, at(w, p), intrinsics.ptr_sub(after, p)); x != .Next {
+	if x := emit(w, on, &hs, .End, .Value, at(w, p), intrinsics.ptr_sub(after, p)); x != .Next {
 		return refused(w, hs, x, after)
 	}
 	if w.ns_len == 0 && d > 1 {
-		pf := &w.stack[d - 2]
-		pf.text_lo = at(w, after)
-		pf.flags -= {.Seen, .Decode, .Chars, .Dtd}
-		pf.flags += {.Prev}
+		reset_parent_frame(w, d, after, true)
 		return #must_tail st_content(after, end, d - 1, w, hs.a, hs.b, hs.c, on)
 	}
 	return #must_tail st_closed(after, end, d, w, hs.a, hs.b, hs.c, on)
@@ -348,10 +344,7 @@ st_end_emit :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: 
 		}
 	}
 	if w.ns_len == 0 && d > 1 {
-		pf := &w.stack[d - 2]
-		pf.text_lo = at(w, after)
-		pf.flags -= {.Seen, .Decode, .Chars, .Dtd}
-		pf.flags += {.Prev}
+		reset_parent_frame(w, d, after, true)
 		return #must_tail st_content(after, end, d - 1, w, hs.a, hs.b, hs.c, on)
 	}
 	return #must_tail st_closed(after, end, d, w, hs.a, hs.b, hs.c, on)

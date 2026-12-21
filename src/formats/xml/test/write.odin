@@ -189,23 +189,15 @@ xml_write_hardening_and_consistency :: proc(t: ^testing.T) {
 	testing.expectf(t, uerr == nil && string(utext) == "<élém>ok</élém>" && xml.validate(utext) == nil, "unicode name: %v %q", uerr, utext)
 
 	// 3. Comments with U+FFFE/U+FFFF or invalid UTF-8 are dropped cleanly so output validates.
-	for csrc in ([?]string{"// bad \ufffe\n{\"r\":1}", "// bad \uffff\n{\"r\":1}"}) {
-		cdoc, cerr := json.build(transmute([]u8)csrc, .Jsonc)
-		defer tape.destroy(&cdoc)
+	bad_cmt := strings.clone("// bad X\n{\"r\":1}"); defer delete(bad_cmt)
+	raw_cmt := transmute([]u8)bad_cmt
+	for csrc, ci in ([?][]u8{transmute([]u8)string("// bad \ufffe\n{\"r\":1}"), transmute([]u8)string("// bad \uffff\n{\"r\":1}"), raw_cmt}) {
+		cdoc, cerr := json.build(csrc, .Jsonc); defer tape.destroy(&cdoc)
 		testing.expect(t, cerr == nil)
-		ctext, cdropped, cwerr := xml.write(&cdoc)
-		defer delete(ctext)
-		testing.expectf(t, cwerr == nil && .Comment in cdropped && xml.validate(ctext) == nil, "%q: %v %v %q", csrc, cwerr, cdropped, ctext)
+		if ci == 2 { raw_cmt[7] = 0xff }
+		ctext, cdropped, cwerr := xml.write(&cdoc); defer delete(ctext)
+		testing.expectf(t, cwerr == nil && .Comment in cdropped && xml.validate(ctext) == nil, "%d: %v %v %q", ci, cwerr, cdropped, ctext)
 	}
-	bad_cmt := transmute([]u8)strings.clone("// bad X\n{\"r\":1}")
-	defer delete(bad_cmt)
-	cdoc, cerr := json.build(bad_cmt, .Jsonc)
-	defer tape.destroy(&cdoc)
-	testing.expect(t, cerr == nil)
-	bad_cmt[7] = 0xff
-	ctext, cdropped, cwerr := xml.write(&cdoc)
-	defer delete(ctext)
-	testing.expectf(t, cwerr == nil && .Comment in cdropped && xml.validate(ctext) == nil, "bad utf8 comment: %v %v %q", cwerr, cdropped, ctext)
 
 	// 4. `>` is handled consistently between plain leaf elements and attributed/mixed elements on XML reads.
 	raw_src := `<r><a k="1">1 > 0</a><b>1 > 0</b><c>1 > 0<d/></c></r>`

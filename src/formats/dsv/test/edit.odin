@@ -41,10 +41,10 @@ dsv_expect :: proc(t: ^testing.T, src, want: string, mutate: testkit.Edit_Mutate
 @(private = "file")
 dsv_expect_doc :: proc(
 	t: ^testing.T, src, want: string, mutate: testkit.Edit_Mutate_Proc,
-	spec := dsv.Spec.Csv, build_opts := dsv.Options{}, check_kinds := false, check_node1_obj := false, loc := #caller_location,
+	spec := dsv.Spec.Csv, build_opts := dsv.Options{}, check_kinds := false, check_node1_obj := false, commit_opts := edit.Options{}, loc := #caller_location,
 ) {
 	cfg := Dsv_Cfg{spec, build_opts}
-	spliced, res, ok := testkit.run_edit_doc(t, dsv_ops(&cfg), src, mutate, loc = loc)
+	spliced, res, ok := testkit.run_edit_doc(t, dsv_ops(&cfg), src, mutate, commit_opts, loc = loc)
 	if !ok {
 		return
 	}
@@ -158,14 +158,7 @@ dsv_edit_infer_double_eof_unknown_col_comments_and_empty_cell :: proc(t: ^testin
 		_, _ = edit.insert_element(ov, root_h, -1, dsv_obj_val(ov, {{"no_such_col", "x"}}))
 	}, .Bad_Name)
 
-	// 3. Root comment replacement does NOT duplicate existing comment lines, and empty cell `""` splices cleanly!
-	dsv_expect_doc(t, "# old header note\na,b\n1,2\n", "# new header note\na,b\n1,\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
-		root_h, _ := edit.ensure_root(ov)
-		testing.expect(t, edit.set_fact(ov, root_h, .Comment, {"new header note"}, padded = true) == nil)
-		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("b")}, edit.val_string(""))
-	}, .Csv, {format = tape.Dsv_Options{comment = '#'}})
-
-	// 4. Multi-cell `commit_document` splice (zero leak under Tracking_Allocator + exact node/byte parity).
+	// 3. Multi-cell `commit_document` splice (zero leak under Tracking_Allocator + exact node/byte parity).
 	dsv_expect_doc(t, "a,b,c\n1,2,3\n4,5,6\n", "a,b,c\nten,2,3\n4,5,sixty\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("a")}, edit.val_string("ten"))
 		_, _ = edit.set_path(ov, {tape.Index(1), tape.Name("c")}, edit.val_string("sixty"))
@@ -330,7 +323,7 @@ dsv_edit_bom_and_comment_edge_cases :: proc(t: ^testing.T) {
 	}
 
 	// 2. Replacing an existing root `.Comment` right after a UTF-8 BOM preserves the BOM.
-	dsv_expect(t, "\xEF\xBB\xBF# old\na,b\n1,2\n", "\xEF\xBB\xBF# new\na,b\n1,2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	dsv_expect_doc(t, "\xEF\xBB\xBF# old\na,b\n1,2\n", "\xEF\xBB\xBF# new\na,b\n1,2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		root_h, _ := edit.ensure_root(ov)
 		testing.expect(t, edit.set_fact(ov, root_h, .Comment, {"new"}, padded = true) == nil)
 	}, .Csv, opts)
@@ -376,7 +369,7 @@ dsv_edit_direct_scalar_and_wide_header :: proc(t: ^testing.T) {
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("e")}, edit.val_float(1.5))
 	}, .Csv, {format = tape.Dsv_Options{infer = true}})
 
-	// 2. Wide 16-column header (> HEADER_HASH_MIN) uses O(W) hash index for object-row insert.
+	// 2. Wide 16-column header (> tape.SMALL_OBJECT) uses O(W) hash index for object-row insert.
 	dsv_expect(
 		t,
 		"c00,c01,c02,c03,c04,c05,c06,c07,c08,c09,c10,c11,c12,c13,c14,c15\n0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n",
@@ -390,7 +383,7 @@ dsv_edit_direct_scalar_and_wide_header :: proc(t: ^testing.T) {
 		},
 	)
 
-	// 3. Wide duplicate header (> HEADER_HASH_MIN with repeated column name) falls back cleanly.
+	// 3. Wide duplicate header (> tape.SMALL_OBJECT with repeated column name) falls back cleanly.
 	dsv_expect(
 		t,
 		"k0,k1,k2,k3,k4,k5,k6,k7,k8,k0\n0,1,2,3,4,5,6,7,8,9\n",
@@ -413,7 +406,7 @@ dsv_edit_comment_prefix_in_non_first_column :: proc(t: ^testing.T) {
 	opts := dsv.Options{format = tape.Dsv_Options{comment = '#'}}
 
 	// Plain: column 1 accepts `#tag`, while column 0 still refuses `#tag`.
-	dsv_expect(t, "a,b\nx,y\n", "a,b\nx,#tag\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\nx,#tag\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		_, e1 := edit.set_path(ov, {tape.Index(0), tape.Name("b")}, edit.val_string("#tag"))
 		testing.expect_value(t, e1, nil)
 	}, .Plain, opts)
@@ -422,7 +415,7 @@ dsv_edit_comment_prefix_in_non_first_column :: proc(t: ^testing.T) {
 	}, .Unspellable_Value, .Plain, opts)
 
 	// CSV: column 1 writes `#tag` unquoted, while column 0 quotes `"#tag"`.
-	dsv_expect(t, "a,b\nx,y\n", "a,b\n\"#c0\",#c1\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n\"#c0\",#c1\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("a")}, edit.val_string("#c0"))
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("b")}, edit.val_string("#c1"))
 	}, .Csv, opts)
@@ -491,4 +484,37 @@ dsv_edit_empty_cell_csv_default_vs_infer :: proc(t: ^testing.T) {
 	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n\"\",y\n", set_a_empty, .Csv, {format = tape.Dsv_Options{infer = true}}, check_kinds = true)
 	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n,y\n", set_a_null, .Csv, {format = tape.Dsv_Options{infer = true}}, check_kinds = true)
 	dsv_expect_refusal(t, "a\tb\nx\ty\n", set_a_empty, .Unspellable_Value, .Tsv)
+}
+
+@(test)
+dsv_edit_tolerate_and_single_col_and_moved_comment :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Ragged CSV delete row & lazy-quotes reverse honor `opts.tolerate` (G063-F01).
+	dsv_expect_doc(t, "a,b,c\n1,2\n3,4,5\n", "a,b,c\n1,2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(t, edit.del_path(ov, {tape.Index(1)}), nil)
+	}, .Csv, {tolerate = {.Ragged}}, commit_opts = {tolerate = {.Ragged}})
+	dsv_expect_doc(t, "a,b\n1,x\"y\n2,3\n", "a,b\n2,3\n1,x\"y\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.reorder(ov, rh, {1, 0}), nil)
+	}, .Csv, {tolerate = {.Bare_Quote}}, commit_opts = {tolerate = {.Bare_Quote}})
+
+	// 1-col CSV `""` stays quoted; lone `null` and deleted lone col refused (G029-F01 + R1 C3).
+	dsv_expect_doc(t, "k\na\nb\n", "k\n\"\"\nb\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Index(0), tape.Name("k")}, edit.val_string(""))
+		testing.expect_value(t, err, nil)
+	})
+	dsv_expect_refusal(t, "k\na\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("k")}, edit.val_null())
+	}, .Unspellable_Value)
+	dsv_expect_refusal(t, "k\na\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_ = edit.del_path(ov, {tape.Index(0), tape.Name("k")})
+	}, .Unspellable_Value)
+	dsv_expect_refusal(t, "k\na\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("k")}, edit.Edit_Value{kind = .Raw, text = ""})
+	}, .Unspellable_Value)
+
+	// Deleting col 0 quotes moved `#hash` at col 0 (G029-F02).
+	dsv_expect_doc(t, "x,#hash\n", "\"#hash\"\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(t, edit.del_path(ov, {tape.Index(0), tape.Index(0)}), nil)
+	}, .Csv, {format = tape.Dsv_Options{comment = '#', no_header = true}})
 }

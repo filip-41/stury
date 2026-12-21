@@ -200,16 +200,11 @@ native_update_general :: #force_no_inline proc(m: ^Machine, n: ^Node, input: que
 }
 
 @(private)
-token_is_direct_node :: #force_inline proc "contextless" (t: tape.Node) -> bool {
-	return t.kind <= .Number || t.kind >= .Array || (t.role != .Key && t.spelling & tape.SPELLING_DECODE == 0)
-}
-
-@(private)
 fast_node_at :: #force_inline proc(h: ^query.Heap, d: ^query.Doc_Block, at: tape.Node_Index) -> (query.Value, query.Status) #no_bounds_check {
 	if dv, dok := query.detach_scalar_node(h, d, at); dok {
 		return dv, .Ok
 	}
-	if intrinsics.expect(token_is_direct_node(d.doc.nodes[at]), true) {
+	if intrinsics.expect(query.token_is_direct_node(d.doc.nodes[at]), true) {
 		d.rc += 1
 		return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
 	}
@@ -511,7 +506,7 @@ native_field_chain :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env)
 				query.release(h, t)
 				return dv, .Value
 			}
-			if token_is_direct_node(d.doc.nodes[at]) {
+			if query.token_is_direct_node(d.doc.nodes[at]) {
 				return {p = d, n = u32(at), kind = .Node, held = true}, .Value
 			}
 			v, vs := query.node_at(h, d, at)

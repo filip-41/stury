@@ -10,34 +10,6 @@ import "stury:testkit"
 // What the reads give: tags as facts, the values of numbers, the policy for repeated keys,
 // and the hook protocol.
 
-// A tag is a fact of the value after it, in a build and in a scan that keeps facts, and its number is the tag's.
-@(test)
-tags_are_facts_of_their_values :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	src := testkit.hex("a2 61 61 d9 d9f7 c1 1a 514b67b0 61 62 c2 49 010000000000000000")
-	doc, err := cbor.build(src, allocator = context.temp_allocator)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, len(doc.facts), 3)
-	testing.expect(t, doc.present == {.Tag_Number})
-	want := [?]struct {
-		node: tape.Node_Index,
-		tag:  u64,
-	}{{2, 55799}, {2, 1}, {4, 2}}
-	for w, i in want {
-		f := doc.facts[i]
-		n, fok := tape.fact_number(&doc, f)
-		testing.expectf(t, fok && f.kind == .Tag_Number && f.node == w.node && n.bits == w.tag, "fact %d: %v %v (ok=%v)", i, f, n, fok)
-	}
-	demand, derr := tape.demand_of([][]tape.Step{{tape.Name("b")}}, facts = true, allocator = context.temp_allocator)
-	testing.expect_value(t, derr, nil)
-	part, serr := cbor.scan(src, &demand, allocator = context.temp_allocator)
-	testing.expect_value(t, serr, nil)
-	at, pres, aok := tape.answer({doc = &part}, 0, 0)
-	testing.expectf(t, pres == .Found && aok && len(part.facts) == 1, "answer: pres=%v ok=%v facts=%d", pres, aok, len(part.facts))
-	testing.expect(t, part.facts[0].node == at && part.facts[0].kind == .Tag_Number)
-}
-
 // A container closes where its last item and its break end, the break of an indefinite container counted.
 @(test)
 containers_keep_their_style :: proc(t: ^testing.T) {
@@ -54,6 +26,13 @@ containers_keep_their_style :: proc(t: ^testing.T) {
 		end, ok := cbor.as(.Cbor).close_end(&doc, e.at)
 		testing.expectf(t, ok && end == e.end, "close of %d: %d", e.at, end)
 	}
+	psrc := testkit.hex("a1 61 61 a2 61 62 01 61 63 02")
+	pd, _ := tape.demand_of([][]tape.Step{{tape.Name("a"), tape.Name("b")}}, allocator = context.temp_allocator)
+	part, perr := cbor.scan(psrc, &pd, allocator = context.temp_allocator)
+	testing.expect_value(t, perr, nil)
+	a_idx, apres := tape.member({doc = &part}, tape.ROOT, "a")
+	pend, pok := cbor.as(.Cbor).close_end(&part, a_idx)
+	testing.expectf(t, apres == .Found && pok && pend == u64(len(psrc)), "partial close: ok=%v end=%d want=%d", pok, pend, len(psrc))
 }
 
 // Every read refuses any family's options.
@@ -106,6 +85,11 @@ tag_facts_give_the_tag_numbers :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, slice.equal(got[:], c.tags), "%s: %v, want %v", c.text, got[:], c.tags)
 	}
+	ssrc := testkit.hex("a2 61 61 d9 d9f7 c1 1a 514b67b0 61 62 c2 49 010000000000000000")
+	sd, _ := tape.demand_of([][]tape.Step{{tape.Name("b")}}, facts = true, allocator = context.temp_allocator)
+	spart, serr := cbor.scan(ssrc, &sd, allocator = context.temp_allocator)
+	sat, spres, saok := tape.answer({doc = &spart}, 0, 0)
+	testing.expect(t, serr == nil && spres == .Found && saok && len(spart.facts) == 1 && spart.facts[0].node == sat && spart.facts[0].kind == .Tag_Number)
 }
 
 // A path read answers from the item without building what it passes: the answer is the value at the path, whatever

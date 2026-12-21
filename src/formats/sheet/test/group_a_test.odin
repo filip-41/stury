@@ -70,22 +70,25 @@ group_a_ole2_magic_and_xlsx_sheet_name_validation :: proc(t: ^testing.T) {
 group_a_facts_on_write_xlsx_ods_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Build an ODS with formula + comment on a number cell and a comment on an empty cell,
-	// then convert ODS -> XLSX -> ODS and verify both `.@formula` and `.@comment` survive.
+	// Build an ODS with formula + comment on a number cell, a comment on an empty cell,
+	// an ODF bracketed formula (G076-F01/G046-F01), and an internal hyperlink (G076-F03),
+	// then convert ODS -> XLSX -> ODS and verify all survive in native dialect.
 	ods0 := make_ods_book(
 		`<table:table table:name="Calc">` +
 		`<table:table-row>` +
 		`<table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell>` +
 		`<table:table-cell office:value-type="string"><text:p>total</text:p></table:table-cell>` +
 		`<table:table-cell office:value-type="string"><text:p>note</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>sum</text:p></table:table-cell>` +
 		`</table:table-row>` +
 		`<table:table-row>` +
 		`<table:table-cell office:value-type="float" office:value="5"><text:p>5</text:p></table:table-cell>` +
 		`<table:table-cell office:value-type="float" office:value="10" table:formula="of:=A2*2"><office:annotation><text:p>doubled value</text:p></office:annotation><text:p>10</text:p></table:table-cell>` +
 		`<table:table-cell><office:annotation><text:p>empty cell note</text:p></office:annotation></table:table-cell>` +
+		`<table:table-cell office:value-type="float" office:value="5" table:formula="of:=SUM([.A2:.A2])"><text:p><text:a xlink:href="#My Sheet.A1">5</text:a></text:p></table:table-cell>` +
 		`</table:table-row>` +
 		`</table:table>`,
-		extra_ns = `xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" office:version="1.2"`,
+		extra_ns = `xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" xmlns:xlink="` + tape.XLINK_NAMESPACE + `" office:version="1.2"`,
 		with_manifest = true,
 	)
 	defer delete(ods0)
@@ -99,7 +102,11 @@ group_a_facts_on_write_xlsx_ods_roundtrip :: proc(t: ^testing.T) {
 	xlsx1, drop1, werr1 := sheet.write(&doc0, .Xlsx)
 	testing.expect_value(t, werr1, nil)
 	defer delete(xlsx1)
-	testing.expect(t, .Formula not_in drop1 && .Comment not_in drop1, "XLSX write must not drop formulas or comments")
+	testing.expect(t, .Formula not_in drop1 && .Comment not_in drop1 && .Link not_in drop1, "XLSX write must not drop formulas, comments, or links")
+	ws1_xml := zip_entry_xml(t, xlsx1, "xl/worksheets/sheet1.xml")
+	defer delete(ws1_xml)
+	testing.expect(t, strings.contains(ws1_xml, `<f>SUM(A2:A2)</f>`), ws1_xml)
+	testing.expect(t, strings.contains(ws1_xml, `location="&apos;My Sheet&apos;!A1"`), ws1_xml)
 
 	doc1, err1 := sheet.build(xlsx1, .Xlsx)
 	testing.expect_value(t, err1, nil)
@@ -110,7 +117,7 @@ group_a_facts_on_write_xlsx_ods_roundtrip :: proc(t: ^testing.T) {
 	ods2, drop2, werr2 := sheet.write(&doc1, .Ods)
 	testing.expect_value(t, werr2, nil)
 	defer delete(ods2)
-	testing.expect(t, .Formula not_in drop2 && .Comment not_in drop2, "ODS write must not drop formulas or comments")
+	testing.expect(t, .Formula not_in drop2 && .Comment not_in drop2 && .Link not_in drop2, "ODS write must not drop formulas, comments, or links")
 
 	doc2, err2 := sheet.build(ods2, .Ods)
 	testing.expect_value(t, err2, nil)
@@ -119,7 +126,8 @@ group_a_facts_on_write_xlsx_ods_roundtrip :: proc(t: ^testing.T) {
 	row0, _ := tape.element(r, tape.ROOT, 0)
 	tot_n, _ := tape.member(r, row0, "total", .Last)
 	note_n, _ := tape.member(r, row0, "note", .Last)
-	got_f, got_c, got_null_c := "", "", ""
+	sum_n, _ := tape.member(r, row0, "sum", .Last)
+	got_f, got_c, got_null_c, got_sum_f, got_link := "", "", "", "", ""
 	for f in tape.facts_of(&doc2, tot_n) {
 		txt := string(tape.span_bytes(&doc2, f.lo, f.n))
 		if f.kind == .Formula { got_f = txt }
@@ -128,9 +136,68 @@ group_a_facts_on_write_xlsx_ods_roundtrip :: proc(t: ^testing.T) {
 	for f in tape.facts_of(&doc2, note_n) {
 		if f.kind == .Comment { got_null_c = string(tape.span_bytes(&doc2, f.lo, f.n)) }
 	}
-	testing.expect_value(t, got_f, "=A2*2")
+	for f in tape.facts_of(&doc2, sum_n) {
+		txt := string(tape.span_bytes(&doc2, f.lo, f.n))
+		if f.kind == .Formula { got_sum_f = txt }
+		if f.kind == .Link { got_link = txt }
+	}
+	testing.expect_value(t, got_f, "=[.A2]*2")
 	testing.expect_value(t, got_c, "doubled value")
 	testing.expect_value(t, got_null_c, "empty cell note")
+	testing.expect_value(t, got_sum_f, "=SUM([.A2:.A2])")
+	testing.expect_value(t, got_link, "#'My Sheet'.A1")
+
+	// G078-F01 (escaped key + escaped value) & G078-F03 (duplicate keys preserved as separate cols).
+	ex := write_json_sheet(t, `[{"k\u0020a":"v\u0020xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]`, .Xlsx)
+	defer delete(ex)
+	ert, erterr := sheet.build(ex, .Xlsx)
+	testing.expect_value(t, erterr, nil)
+	defer tape.destroy(&ert)
+	er0, _ := tape.element(tape.Reader{doc = &ert}, tape.ROOT, 0)
+	_, ep := tape.member(tape.Reader{doc = &ert}, er0, "k a")
+	testing.expect_value(t, ep, tape.Presence.Found)
+
+	ddoc, dderr := json.build(transmute([]u8)string(`[{"a":1,"a":2}]`), .Json, {dups = .All})
+	testing.expect_value(t, dderr, nil)
+	defer tape.destroy(&ddoc)
+	dx, _, dxerr := sheet.write(&ddoc, .Xlsx)
+	testing.expect_value(t, dxerr, nil)
+	defer delete(dx)
+	drt, drterr := sheet.build(dx, .Xlsx, {dups = .All})
+	testing.expect_value(t, drterr, nil)
+	defer tape.destroy(&drt)
+	dr0, _ := tape.element(tape.Reader{doc = &drt}, tape.ROOT, 0)
+	testing.expect_value(t, tape.child_count(&drt, dr0, drt.nodes[dr0]), 2)
+
+	// 2-sheet XLSX comment round-trip (distinct sheets + 2 comments on the same cell).
+	ws_c := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>`
+	rel_tmpl :: `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments`
+	rel1, rel2 := rel_tmpl + `1.xml"/></Relationships>`, rel_tmpl + `2.xml"/></Relationships>`
+	c1_x := `<?xml version="1.0"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author/></authors><commentList><comment ref="A2" authorId="0"><text><t>s1a</t></text></comment><comment ref="A2" authorId="0"><text><t>s1b</t></text></comment></commentList></comments>`
+	c2_x := `<?xml version="1.0"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author/></authors><commentList><comment ref="A2" authorId="0"><text><t>s2</t></text></comment></commentList></comments>`
+	zb2 := make_xlsx_book(
+		{{name = "S1", xml = ws_c}, {name = "S2", xml = ws_c}},
+		extra_ct = `<Override PartName="/xl/comments1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/><Override PartName="/xl/comments2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>`,
+		extra_entries = {
+			{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)rel1, deflate_entry = true},
+			{name = "xl/worksheets/_rels/sheet2.xml.rels", data = transmute([]u8)rel2, deflate_entry = true},
+			{name = "xl/comments1.xml", data = transmute([]u8)c1_x, deflate_entry = true},
+			{name = "xl/comments2.xml", data = transmute([]u8)c2_x, deflate_entry = true},
+		},
+	)
+	defer delete(zb2)
+	cd0, cderr0 := sheet.build(zb2, .Xlsx, {format = sheet.Sheet_Options{all_sheets = true}})
+	testing.expect_value(t, cderr0, nil)
+	defer tape.destroy(&cd0)
+	cx, _, cxerr := sheet.write(&cd0, .Xlsx)
+	testing.expect_value(t, cxerr, nil)
+	defer delete(cx)
+	cd1, cderr1 := sheet.build(cx, .Xlsx, {format = sheet.Sheet_Options{all_sheets = true}})
+	testing.expect_value(t, cderr1, nil)
+	defer tape.destroy(&cd1)
+	testing.expect_value(t, len(cd1.facts), 2)
+	s1_txt, s2_txt := string(tape.span_bytes(&cd1, cd1.facts[0].lo, cd1.facts[0].n)), string(tape.span_bytes(&cd1, cd1.facts[1].lo, cd1.facts[1].n))
+	testing.expect(t, strings.contains(s1_txt, "s1a") && strings.contains(s1_txt, "s1b") && s2_txt == "s2", s1_txt)
 }
 
 @(test)
@@ -318,11 +385,7 @@ wave3b_new_xlsx_comments_from_scratch_and_safety :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Build a minimal XLSX workbook with NO comments part and NO sheet `.rels`.
-	jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1,"b":2},{"a":3,"b":4}]`))
-	testing.expect_value(t, jerr, nil)
-	defer tape.destroy(&jdoc)
-	xlsx, _, werr := sheet.write(&jdoc, .Xlsx)
-	testing.expect_value(t, werr, nil)
+	xlsx := write_json_sheet(t, `[{"a":1,"b":2},{"a":3,"b":4}]`, .Xlsx)
 	defer delete(xlsx)
 
 	// 1. Insert a brand-new comment on a sheet that had no comments part -> creates comments1.xml + rels + Override.
@@ -466,11 +529,7 @@ wave4_xlsx_streaming_records_parity_and_early_exit :: proc(t: ^testing.T) {
 	}
 	strings.write_byte(&jb, ']')
 
-	jdoc, jerr := json.build(transmute([]u8)strings.to_string(jb))
-	testing.expect_value(t, jerr, nil)
-	defer tape.destroy(&jdoc)
-	xlsx, _, werr := sheet.write(&jdoc, .Xlsx)
-	testing.expect_value(t, werr, nil)
+	xlsx := write_json_sheet(t, strings.to_string(jb), .Xlsx)
 	defer delete(xlsx)
 
 	// 1. Early exit after 5 rows (1 batch of 5).
@@ -659,6 +718,37 @@ review_regression_stream_col_offset_dim_formulas_and_fill_merged_budget :: proc(
 		_, is_ex := berr.(tape.Exceeded)
 		testing.expectf(t, is_ex, "expected Exceeded from fill_merged budget check, got %v", berr)
 	}
+
+	// 6. `.Fill_Merged` sets `Sheet_Map_Flag.Fill_Merged` and disables lossless `.bstury` archive restore.
+	{
+		ws := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+			`<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c><c r="B1" t="inlineStr"><is><t>k</t></is></c></row>` +
+			`<row r="2"><c r="A2" t="inlineStr"><is><t>x</t></is></c><c r="B2"><v>1</v></c></row>` +
+			`<row r="3"><c r="B3"><v>2</v></c></row>` +
+			`</sheetData><mergeCells count="1"><mergeCell ref="A2:A3"/></mergeCells></worksheet>`
+		xlsx := make_minimal_xlsx(ws)
+		defer delete(xlsx)
+		doc, berr := sheet.build(xlsx, .Xlsx, {format = sheet.Sheet_Options{flags = {.Fill_Merged}}})
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+		sm, mok := tape.sheet_map_view(&doc.ext.sheet)
+		testing.expect(t, mok && .Fill_Merged in sm.flags)
+		orig_fmt := doc.format
+		fake_fmt := orig_fmt^
+		fake_fmt.name = "bstury"
+		doc.format = &fake_fmt
+		out, _, werr := sheet.write(&doc, .Xlsx)
+		doc.format = orig_fmt
+		testing.expect_value(t, werr, nil)
+		defer delete(out)
+		testing.expect(t, string(out) != string(xlsx))
+		re, rerr := sheet.build(out, .Xlsx)
+		testing.expect_value(t, rerr, nil)
+		defer tape.destroy(&re)
+		row1, _ := tape.element(tape.Reader{doc = &re}, tape.ROOT, 1)
+		h1, _ := tape.member(tape.Reader{doc = &re}, row1, "h")
+		testing.expect_value(t, testkit.scalar_text(&re, h1), "x")
+	}
 }
 
 @(test)
@@ -667,11 +757,7 @@ review_regression_surgical_edit_safety_and_workbook_metadata :: proc(t: ^testing
 
 	// 1. Mid-sheet row delete + comment insert in same commit is refused (`.Bad_Order`).
 	{
-		jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1},{"a":2},{"a":3}]`))
-		testing.expect_value(t, jerr, nil)
-		defer tape.destroy(&jdoc)
-		xlsx, _, werr := sheet.write(&jdoc, .Xlsx)
-		testing.expect_value(t, werr, nil)
+		xlsx := write_json_sheet(t, `[{"a":1},{"a":2},{"a":3}]`, .Xlsx)
 		defer delete(xlsx)
 
 		testkit.expect_edit_refusal(t, xlsx_ops(), xlsx, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {

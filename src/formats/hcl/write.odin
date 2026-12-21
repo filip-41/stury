@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:io"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
+import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/codec/config"
@@ -21,10 +22,10 @@ import "stury:lib/ops/write"
 Write_Options :: write.Options
 Write_Error :: write.Error
 
-@(private = "file", rodata)
-INDENT_SPACES := "                                "
-@(private = "file", rodata)
-INDENT_TABS := "\t\t\t\t\t\t\t\t"
+@(private, rodata)
+INDENT_SPACES := "                                                                "
+@(private, rodata)
+INDENT_TABS := "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
 
 // Writes `depth` indentation levels into `out` according to `opts` (`tab` or `indent` spaces).
 // Pretty-print only: `opts.indent <= 0` defaults to 2 spaces (unlike `write.Options.indent == 0` compact semantics).
@@ -37,7 +38,7 @@ write_indent :: #force_inline proc(out: ^write.Out, depth: int, opts: write.Opti
 		total := depth
 		for total > 0 {
 			take := min(total, len(INDENT_TABS))
-			put_str(out, INDENT_TABS[:take])
+			write.put_str(out, INDENT_TABS[:take])
 			total -= take
 		}
 		return
@@ -49,13 +50,13 @@ write_indent :: #force_inline proc(out: ^write.Out, depth: int, opts: write.Opti
 	total := depth * spaces
 	for total > 0 {
 		take := min(total, len(INDENT_SPACES))
-		put_str(out, INDENT_SPACES[:take])
+		write.put_str(out, INDENT_SPACES[:take])
 		total -= take
 	}
 }
 
 @(private = "file")
-HELD :: tape.COMMENTS + {.Style}
+HELD :: tape.COMMENTS + {.Style, .Template_Syntax}
 
 // Writes value `opts.node` of `doc` (which must be an `.Object`) as HCL2 in a caller-owned buffer from `allocator`.
 @(require_results)
@@ -76,6 +77,14 @@ write_check :: proc "contextless" (spec: u8, opts: Write_Options, allow_node := 
 }
 
 @(private = "file")
+Label_Ref :: struct {
+	raw_name: string,
+	pool_lo:  u32,
+	pool_n:   u32,
+	in_pool:  bool,
+}
+
+@(private = "file")
 W_Member :: struct {
 	key:      tape.Node_Index,
 	value:    tape.Node_Index,
@@ -85,17 +94,14 @@ W_Member :: struct {
 	in_pool:  bool,
 	is_expr:  bool,
 }
-
-@(private = "file")
-Label_Ref :: struct {
-	raw_name: string,
-	pool_lo:  u32,
-	pool_n:   u32,
-	in_pool:  bool,
+when size_of(int) == 8 {
+	#assert(size_of(W_Member) == 40)
+} else {
+	#assert(size_of(W_Member) <= 32)
 }
 
-@(private = "file")
-W_Frame_Kind :: enum u8 {
+@(private)
+Frame_Kind :: enum u8 {
 	Body,            // Root or `STYLE_BLOCK` body (keys are bare idents, blocks allowed)
 	Literal_Object,  // `STYLE_LITERAL` `{ ... }` object
 	Literal_Array,   // `STYLE_LITERAL` `[ ... ]` tuple
@@ -112,7 +118,7 @@ W_Frame :: struct {
 	pool_mark: int,
 	depth:     int,
 	label_lo:  int,
-	kind:      W_Frame_Kind,
+	kind:      Frame_Kind,
 }
 
 @(private = "file")
@@ -132,10 +138,6 @@ Writing :: struct {
 	comments:     bool,
 }
 
-@(private = "file")
-put_str :: #force_inline proc(out: ^write.Out, s: string) {
-	write.put(out, transmute([]u8)s)
-}
 
 @(private = "file")
 member_name :: #force_inline proc "contextless" (t: ^Writing, m: W_Member) -> string #no_bounds_check {
@@ -146,16 +148,16 @@ member_name :: #force_inline proc "contextless" (t: ^Writing, m: W_Member) -> st
 }
 
 @(private = "file")
-label_name :: #force_inline proc "contextless" (t: ^Writing, l: Label_Ref) -> string #no_bounds_check {
-	if !l.in_pool {
-		return l.raw_name
-	}
-	return string(t.key_pool[l.pool_lo : l.pool_lo + l.pool_n])
+member_label :: #force_inline proc "contextless" (m: W_Member) -> Label_Ref {
+	return {raw_name = m.raw_name, pool_lo = m.pool_lo, pool_n = m.pool_n, in_pool = m.in_pool}
 }
 
 @(private = "file")
-member_as_label :: #force_inline proc "contextless" (m: W_Member) -> Label_Ref {
-	return {raw_name = m.raw_name, pool_lo = m.pool_lo, pool_n = m.pool_n, in_pool = m.in_pool}
+ref_name :: #force_inline proc "contextless" (t: ^Writing, r: Label_Ref) -> string #no_bounds_check {
+	if !r.in_pool {
+		return r.raw_name
+	}
+	return string(t.key_pool[r.pool_lo : r.pool_lo + r.pool_n])
 }
 
 @(private = "file")
@@ -167,7 +169,7 @@ is_ascii_str :: #force_inline proc "contextless" (s: string) -> bool {
 // Reports whether `.Plain` expression `s` contains a `<<` heredoc opener and terminates with a heredoc
 // closing marker line (no trailing delimiter/newline), requiring a newline before `,` or inline comments.
 @(private)
-plain_ends_with_heredoc :: proc "contextless" (s: string) -> bool #no_bounds_check {
+plain_ends_with_heredoc :: proc(s: string) -> bool #no_bounds_check {
 	b := transmute([]u8)s
 	n := len(b)
 	if n < 5 {
@@ -200,17 +202,7 @@ plain_ends_with_heredoc :: proc "contextless" (s: string) -> bool #no_bounds_che
 	for p < n && config.is_hws(b[p]) {
 		p += 1
 	}
-	if p >= n || (b[p] < 0x80 && !IDENT_START[b[p]]) {
-		return false
-	}
-	p += 1
-	for p < n {
-		if b[p] < 0x80 && !IDENT_CONT[b[p]] {
-			return false
-		}
-		p += 1
-	}
-	return true
+	return is_hcl_ident(string(b[p:]))
 }
 
 // Effective style for `node`: honors native/materialized HCL styles and explicit `.Style` facts on foreign
@@ -224,13 +216,16 @@ node_style :: #force_inline proc "contextless" (t: ^Writing, node: tape.Node_Ind
 	return tape.style(doc, node)
 }
 
-// Returns an indentation string for `depth` levels (reusing `t.indent_b`, filling only newly grown tail bytes).
+// Returns an indentation string for `depth` levels (zero-alloc for `need <= 64`, otherwise reusing `t.indent_b`).
 @(private = "file")
 indent_str :: proc(t: ^Writing, depth: int) -> (string, bool) {
 	if depth <= 0 {
 		return "", true
 	}
 	need := depth if t.opts.tab else depth * (int(t.opts.indent) if t.opts.indent > 0 else 2)
+	if need <= len(INDENT_SPACES) {
+		return INDENT_TABS[:need] if t.opts.tab else INDENT_SPACES[:need], true
+	}
 	old_len := len(t.indent_b)
 	if need > old_len {
 		if resize(&t.indent_b, need) != nil {
@@ -245,10 +240,23 @@ indent_str :: proc(t: ^Writing, depth: int) -> (string, bool) {
 	return string(t.indent_b[:need]), true
 }
 
+@(private = "file")
+read_key_text :: #force_inline proc(t: ^Writing, c: tape.Children, kn: tape.Node_Index) -> (kstr: string, ok: bool) {
+	if kn != tape.NO_NODE {
+		if t.w.doc.nodes[kn].kind > .Plain {
+			return "", false
+		}
+		return write.text_of(&t.w, kn)
+	}
+	if c.keys_n != 0 {
+		return write.text_of_token(&t.w, tape.cell_key(t.reader, c))
+	}
+	return "", false
+}
+
 // Verifies every direct key of object `node` is a valid HCL2 identifier (and ASCII if `t.opts.ascii`).
 @(private = "file")
 all_body_keys_valid :: proc(t: ^Writing, node: tape.Node_Index) -> bool {
-	doc := t.w.doc
 	c, p, cerr := tape.children(t.reader, node, t.w.allocator, .Group)
 	if cerr != nil {
 		t.w.err = cerr
@@ -263,16 +271,7 @@ all_body_keys_valid :: proc(t: ^Writing, node: tape.Node_Index) -> bool {
 		if np != .Found {
 			break
 		}
-		kstr: string
-		kok: bool
-		if kn != tape.NO_NODE {
-			if doc.nodes[kn].kind > .Plain {
-				return false
-			}
-			kstr, kok = write.text_of(&t.w, kn)
-		} else if c.keys_n != 0 {
-			kstr, kok = write.text_of_token(&t.w, tape.cell_key(t.reader, c))
-		}
+		kstr, kok := read_key_text(t, c, kn)
 		if !kok || !is_hcl_ident(kstr) || (t.opts.ascii && !is_ascii_str(kstr)) {
 			return false
 		}
@@ -293,9 +292,6 @@ check_block_subtree :: proc(t: ^Writing, node: tape.Node_Index, budget: int) -> 
 	}
 	st := node_style(t, node)
 	if nd.kind == .Object && st == .Block {
-		if t.native_clean && !t.opts.ascii {
-			return 0, true
-		}
 		return 0, all_body_keys_valid(t, node)
 	}
 	if st != .Implicit {
@@ -321,7 +317,7 @@ check_block_subtree :: proc(t: ^Writing, node: tape.Node_Index, budget: int) -> 
 			if doc.nodes[vn].kind != .Object || node_style(t, vn) != .Block {
 				return 0, false
 			}
-			if !(t.native_clean && !t.opts.ascii) && !all_body_keys_valid(t, vn) {
+			if !all_body_keys_valid(t, vn) {
 				return 0, false
 			}
 		}
@@ -384,17 +380,18 @@ validate_hcl_expr :: proc(
 	if len(s) == 0 || s[0] == '\n' || s[0] == '\r' || s[len(s) - 1] == '\n' || s[len(s) - 1] == '\r' {
 		return false, false, nil
 	}
-	wrapped, aerr := make([]u8, 4 + len(s), allocator)
+	wrapped, aerr := make([]u8, 5 + len(s), allocator)
 	if aerr != nil {
 		return false, false, aerr
 	}
 	defer delete(wrapped, allocator)
 	wrapped[0], wrapped[1], wrapped[2], wrapped[3] = 'v', ' ', '=', ' '
 	copy(wrapped[4:], s)
+	wrapped[4 + len(s)] = '\n'
 
 	p: Parser
 	defer parser_destroy(&p)
-	if !parser_init(&p, wrapped, tape.read_depth({}), 0, allocator, pre_size = false) {
+	if !parser_init(&p, wrapped, tape.read_depth({}), 0, 0, allocator, pre_size = false) {
 		return false, false, .Out_Of_Memory
 	}
 	if !parse_all(&p, false) {
@@ -425,19 +422,13 @@ validate_hcl_expr :: proc(
 		lo = child.value.lo
 		hi = child.value.lo + u64(child.value.n) + 1
 	}
-	if lo != 4 || hi != u64(len(wrapped)) {
+	if lo != 4 || hi != u64(4 + len(s)) {
 		return false, false, nil
 	}
 	hd := child.meta.kind == .Scalar &&
 		((child.value.spelling & SPELLING_HEREDOC_MASK) != 0 ||
 			(child.value.kind == .Plain && plain_ends_with_heredoc(string(wrapped[child.value.lo:][:child.value.n]))))
 	return true, hd, nil
-}
-
-@(private)
-is_valid_plain_expr :: proc(s: string, allocator: runtime.Allocator, allow_any_expr := false) -> bool {
-	valid, _, _ := validate_hcl_expr(s, allocator, allow_any_expr)
-	return valid
 }
 
 // Collects children of container `node` into `t.members[lo:hi]`, enforcing identifier keys in bodies,
@@ -482,17 +473,7 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 			is_expr = is_object && !in_body && t.is_hcl && kn != tape.NO_NODE && (doc.nodes[kn].spelling & SPELLING_EXPR_KEY) != 0,
 		}
 		if is_object {
-			kstr: string
-			kok: bool
-			if kn != tape.NO_NODE {
-				if doc.nodes[kn].kind > .Plain {
-					t.w.err = write.Refused{kn, .No_Spelling}
-					return 0, 0, 0, false
-				}
-				kstr, kok = write.text_of(&t.w, kn)
-			} else if c.keys_n != 0 {
-				kstr, kok = write.text_of_token(&t.w, tape.cell_key(t.reader, c))
-			}
+			kstr, kok := read_key_text(t, c, kn)
 			if !kok {
 				if t.w.err == nil {
 					t.w.err = write.Refused{kn if kn != tape.NO_NODE else vn, .No_Spelling}
@@ -533,12 +514,8 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 	// Sort keys when `opts.sort_keys`; check duplicates unless native un-tolerated HCL already enforced uniqueness.
 	count := hi - lo
 	if t.opts.sort_keys {
-		Sort_Ctx :: struct {
-			t: ^Writing,
-		}
-		sctx := Sort_Ctx{t = t}
 		base_sort.by_with_data(t.members[lo:hi], proc(a, b: W_Member, data: rawptr) -> bool {
-			w := (^Sort_Ctx)(data).t
+			w := (^Writing)(data)
 			sa := member_name(w, a)
 			sb := member_name(w, b)
 			if sa != sb {
@@ -548,7 +525,7 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 				return !a.is_expr
 			}
 			return a.value < b.value
-		}, &sctx)
+		}, t)
 		if !t.native_clean {
 			for i := lo + 1; i < hi; i += 1 {
 				if member_name(t, t.members[i]) == member_name(t, t.members[i - 1]) && t.members[i].is_expr == t.members[i - 1].is_expr {
@@ -582,7 +559,7 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 
 	// O(N) open-addressed duplicate check for wide objects (>= INDEXED_AFTER keys).
 	size := 64
-	for 4 * count > 3 * size {
+	for count > size - (size >> 2) {
 		size *= 2
 	}
 	if resize(&t.dup_slots, size) != nil {
@@ -625,6 +602,46 @@ has_foot_comments :: proc(t: ^Writing, node: tape.Node_Index) -> bool {
 }
 
 @(private = "file")
+shrink :: #force_inline proc "contextless" (arr: ^[dynamic]$T, n: int) {
+	(^runtime.Raw_Dynamic_Array)(arr).len = n
+}
+
+@(private = "file")
+push_frame :: #force_inline proc(t: ^Writing, frame: W_Frame) -> bool {
+	if cnt, err := append(&t.stack, frame); err != nil || cnt == 0 {
+		t.w.err = err if err != nil else .Out_Of_Memory
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+open_implicit_frame :: #force_inline proc(t: ^Writing, node: tape.Node_Index, depth, label_lo: int) -> bool {
+	if t.comments {
+		ind, iok := indent_str(t, depth)
+		if !iok {
+			return false
+		}
+		config.write_comments(&t.w, t.out, node, ind)
+	}
+	next_is_obj := t.w.doc.nodes[node].kind == .Object
+	c_lo, c_hi, c_pool, cc_ok := collect_children(t, node, next_is_obj, false)
+	if !cc_ok {
+		return false
+	}
+	return push_frame(t, W_Frame{
+		node      = node,
+		lo        = c_lo,
+		cur       = c_lo,
+		hi        = c_hi,
+		pool_mark = c_pool,
+		depth     = depth,
+		label_lo  = label_lo,
+		kind      = .Implicit_Labels if next_is_obj else .Implicit_Array,
+	})
+}
+
+@(private = "file")
 write_block_open :: proc(t: ^Writing, node: tape.Node_Index, depth: int, label_lo: int, extra_label: Maybe(Label_Ref)) -> bool {
 	if t.comments {
 		ind, iok := indent_str(t, depth)
@@ -636,14 +653,14 @@ write_block_open :: proc(t: ^Writing, node: tape.Node_Index, depth: int, label_l
 	if depth > 0 {
 		write_indent(t.out, depth, t.opts)
 	}
-	put_str(t.out, label_name(t, t.block_labels[label_lo]))
+	write.put_str(t.out, ref_name(t, t.block_labels[label_lo]))
 	for li := label_lo + 1; li < len(t.block_labels); li += 1 {
 		write.put_byte(t.out, ' ')
-		config.write_double_quoted(t.out, label_name(t, t.block_labels[li]), t.opts.ascii, escape_hcl_templates = true)
+		config.write_double_quoted(t.out, ref_name(t, t.block_labels[li]), t.opts.ascii, escape_hcl_templates = true)
 	}
 	if ex, has_ex := extra_label.?; has_ex {
 		write.put_byte(t.out, ' ')
-		config.write_double_quoted(t.out, label_name(t, ex), t.opts.ascii, escape_hcl_templates = true)
+		config.write_double_quoted(t.out, ref_name(t, ex), t.opts.ascii, escape_hcl_templates = true)
 	}
 	write.put_byte(t.out, ' ')
 
@@ -652,15 +669,15 @@ write_block_open :: proc(t: ^Writing, node: tape.Node_Index, depth: int, label_l
 		return false
 	}
 	if c_lo == c_hi && !has_foot_comments(t, node) {
-		put_str(t.out, "{}")
+		write.put_str(t.out, "{}")
 		if t.comments {
 			config.write_inline_comment(&t.w, t.out, node)
 		}
 		write.put_byte(t.out, '\n')
 		return t.out.err == nil
 	}
-	put_str(t.out, "{\n")
-	if cnt, err := append(&t.stack, W_Frame{
+	write.put_str(t.out, "{\n")
+	if !push_frame(t, W_Frame{
 		node      = node,
 		lo        = c_lo,
 		cur       = c_lo,
@@ -668,8 +685,7 @@ write_block_open :: proc(t: ^Writing, node: tape.Node_Index, depth: int, label_l
 		pool_mark = c_pool,
 		depth     = depth + 1,
 		kind      = .Body,
-	}); err != nil || cnt == 0 {
-		t.w.err = err if err != nil else .Out_Of_Memory
+	}) {
 		return false
 	}
 	return t.out.err == nil
@@ -710,7 +726,7 @@ heredoc_marker_used :: proc "contextless" (s, marker: string) -> bool #no_bounds
 @(private = "file")
 write_heredoc_text :: proc(out: ^write.Out, s: string, escape_templates: bool) {
 	if !escape_templates {
-		put_str(out, s)
+		write.put_str(out, s)
 		return
 	}
 	i := 0
@@ -728,8 +744,49 @@ write_heredoc_text :: proc(out: ^write.Out, s: string, escape_templates: bool) {
 	}
 }
 
+// Picks an unused marker from `EOT`, `EOT1..EOT999` in at most one extra pass over `s`.
+@(private = "file")
+heredoc_pick_marker :: proc "contextless" (s: string, buf: ^[32]u8) -> (marker: string, ok: bool) #no_bounds_check {
+	if !heredoc_marker_used(s, "EOT") {
+		return "EOT", true
+	}
+	used: [128]u8
+	start := 0
+	for start <= len(s) {
+		end := strings.index_byte(s[start:], '\n')
+		line := heredoc_trim_hws(s[start:] if end < 0 else s[start : start + end])
+		if len(line) > 3 && len(line) <= 6 && line[0] == 'E' && line[1] == 'O' && line[2] == 'T' && line[3] >= '1' && line[3] <= '9' {
+			num := 0
+			valid := true
+			for k in 3 ..< len(line) {
+				c := line[k]
+				if c < '0' || c > '9' {
+					valid = false
+					break
+				}
+				num = num * 10 + int(c - '0')
+			}
+			if valid && num >= 1 && num < 1000 {
+				used[num >> 3] |= u8(1) << uint(num & 7)
+			}
+		}
+		if end < 0 {
+			break
+		}
+		start += end + 1
+	}
+	buf[0], buf[1], buf[2] = 'E', 'O', 'T'
+	for i in 1 ..< 1000 {
+		if (used[i >> 3] & (u8(1) << uint(i & 7))) == 0 {
+			n := 3 + spell.put_i64(&buf[3], i64(i))
+			return string(buf[:n]), true
+		}
+	}
+	return "", false
+}
+
 // Writes `s` as an HCL heredoc at `depth`, preserving the native marker when the document came from HCL. False when
-// `s` cannot be spelled as a heredoc (no trailing newline), so the caller can fall back to a quoted string.
+// `s` cannot be spelled as a heredoc (no trailing newline, CRLF, marker collision, or tab/space fallback).
 @(private)
 write_heredoc :: proc(
 	out: ^write.Out,
@@ -739,15 +796,16 @@ write_heredoc :: proc(
 	s: string,
 	depth: int,
 	style: tape.Style,
-	is_hcl, native_clean: bool,
+	native_clean: bool,
 ) -> bool #no_bounds_check {
 	if len(s) == 0 || s[len(s) - 1] != '\n' {
 		return false
 	}
 	vn := doc.nodes[node]
+	in_bounds := vn.lo <= u64(len(doc.src)) && u64(vn.n) <= u64(len(doc.src)) - vn.lo
 	indented := style == .Literal
 	marker := ""
-	if is_hcl && .Held not_in doc.flags && vn.spelling & SPELLING_HEREDOC_MASK != 0 {
+	if .Held not_in doc.flags && vn.spelling & SPELLING_HEREDOC_MASK != 0 && in_bounds {
 		indented = vn.spelling & SPELLING_HEREDOC_INDENT != 0
 		raw := doc.src[vn.lo:][:vn.n]
 		if nl := strings.index_byte(string(raw), '\n'); nl > 2 {
@@ -765,22 +823,12 @@ write_heredoc :: proc(
 	}
 	marker_buf: [32]u8 = ---
 	if marker == "" {
-		marker = "EOT"
-		if heredoc_marker_used(s, marker) {
-			marker_buf[0], marker_buf[1], marker_buf[2] = 'E', 'O', 'T'
-			for i in 1 ..< 1000 {
-				n := 3 + spell.put_i64(&marker_buf[3], i64(i))
-				candidate := string(marker_buf[:n])
-				if !heredoc_marker_used(s, candidate) {
-					marker = candidate
-					break
-				}
-			}
+		mok: bool
+		marker, mok = heredoc_pick_marker(s, &marker_buf)
+		if !mok {
+			return false
 		}
-	}
-	// A preserved native marker can still collide with a body line, and the generated search can exhaust
-	// EOT..EOT999; refuse the heredoc (quoted-string fallback) before anything is written.
-	if heredoc_marker_used(s, marker) {
+	} else if heredoc_marker_used(s, marker) {
 		return false
 	}
 
@@ -788,32 +836,57 @@ write_heredoc :: proc(
 	use_raw_body := false
 	raw_body: []u8
 	raw_min_indent := 0
-	if !escape_templates && native_clean && .Held not_in doc.flags && vn.spelling & SPELLING_HEREDOC_MASK != 0 && vn.lo <= u64(len(doc.src)) && u64(vn.n) <= u64(len(doc.src)) - vn.lo {
+	if !escape_templates && native_clean && .Held not_in doc.flags && vn.spelling & SPELLING_HEREDOC_MASK != 0 && in_bounds {
 		if rb, rmin, rok := heredoc_body_and_indent(doc.src[vn.lo:][:vn.n], (vn.spelling & SPELLING_HEREDOC_INDENT) != 0); rok && len(rb) > 0 {
 			use_raw_body, raw_body, raw_min_indent = true, rb, rmin
 		}
 	}
 
-	if indented {
-		// HCL2 `<<-` only strips ASCII spaces (never tabs) and skips all-space lines when computing min indent.
-		if opts.tab {
+	if indented && opts.tab {
+		// HCL2 `<<-` strips leading Unicode whitespace grapheme clusters (never skips all-ws lines),
+		// but keep the `opts.tab` quoted fallback until writer tab-indentation rules are revised.
+		return false
+	}
+	// Single pass over `s`: refuse `\r\n` (HCL2 normalizes CRLF -> LF on reparse), and for indented
+	// non-raw bodies refuse all-space strings and drop `<<-` when every non-space line starts with `' '`.
+	has_non_space := false
+	min_leading_spaces := max(int)
+	at_line_start := true
+	line_spaces := 0
+	line_has_non_space := false
+	for i in 0 ..< len(s) {
+		c := s[i]
+		if c == '\r' && i + 1 < len(s) && s[i + 1] == '\n' {
 			return false
 		}
-		has_non_space := false
-		for i in 0 ..< len(s) {
-			c := s[i]
-			if c != ' ' && c != '\r' && c != '\n' {
+		if indented && !use_raw_body {
+			if c == '\n' {
+				if line_has_non_space && line_spaces < min_leading_spaces {
+					min_leading_spaces = line_spaces
+				}
+				at_line_start = true
+				line_spaces = 0
+				line_has_non_space = false
+			} else if c != ' ' && c != '\r' {
 				has_non_space = true
-				break
+				line_has_non_space = true
+				at_line_start = false
+			} else if at_line_start && c == ' ' {
+				line_spaces += 1
 			}
 		}
+	}
+	if indented && !use_raw_body {
 		if !has_non_space {
 			return false
 		}
+		if min_leading_spaces > 0 {
+			indented = false
+		}
 	}
 
-	put_str(out, "<<-" if indented else "<<")
-	put_str(out, marker)
+	write.put_str(out, "<<-" if indented else "<<")
+	write.put_str(out, marker)
 	write.put_byte(out, '\n')
 
 	if use_raw_body {
@@ -834,7 +907,7 @@ write_heredoc :: proc(
 				write_indent(out, depth + 1, opts)
 			}
 			if len(line) > 0 {
-				put_str(out, line)
+				write.put_str(out, line)
 			}
 			write.put_byte(out, '\n')
 			if end >= len(raw_body) {
@@ -864,14 +937,14 @@ write_heredoc :: proc(
 	} else {
 		write_heredoc_text(out, s, escape_templates)
 	}
-	put_str(out, marker)
+	write.put_str(out, marker)
 	return out.err == nil
 }
 
 @(private = "file")
 can_copy_raw_hcl_quoted :: proc "contextless" (t: ^Writing, node: tape.Node_Index) -> bool #no_bounds_check {
 	doc := t.w.doc
-	if !t.native_clean || .Held in doc.flags || t.opts.ascii {
+	if !t.native_clean || .Held in doc.flags {
 		return false
 	}
 	nd := doc.nodes[node]
@@ -884,75 +957,97 @@ can_copy_raw_hcl_quoted :: proc "contextless" (t: ^Writing, node: tape.Node_Inde
 	return nd.lo <= u64(len(doc.src)) && u64(nd.n) <= u64(len(doc.src)) - nd.lo
 }
 
-// Writes `s` as an HCL double-quoted string; when `template` is true, balanced `${...}` / `%{...}`
-// expressions and `$${` / `%%{` escapes pass through without double-escaping inner quotes or backslashes.
-@(private = "file")
-write_hcl_quoted :: proc(out: ^write.Out, s: string, ascii: bool, template: bool) #no_bounds_check {
-	if !template {
-		config.write_double_quoted(out, s, ascii, escape_hcl_templates = true)
-		return
-	}
-	write.put_byte(out, '"')
-	raw := transmute([]u8)s
-	seg, i, n := 0, 0, len(raw)
-	for i < n {
-		b := raw[i]
-		if b == '$' || b == '%' {
-			if i + 2 < n && raw[i + 1] == b && raw[i + 2] == '{' {
-				config.write_double_quoted_body(out, s[seg:i], ascii, false, true)
-				put_str(out, s[i : i + 3])
-				i += 3
-				seg = i
-				continue
-			}
-			if i + 1 < n && raw[i + 1] == '{' {
-				if end, ok := config.skip_hcl_template_span(raw, i); ok {
-					config.write_double_quoted_body(out, s[seg:i], ascii, false, true)
-					config.write_hcl_template_span(out, s[i:end], ascii)
-					i = end
-					seg = i
-					continue
-				}
-			}
-		}
-		i += 1
-	}
-	config.write_double_quoted_body(out, s[seg:], ascii, false, true)
-	write.put_byte(out, '"')
-}
-
-@(private)
-append_hcl_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool, template: bool) -> runtime.Allocator_Error {
-	if !template {
-		return config.append_double_quoted(out, s, ascii, escape_hcl_templates = true)
-	}
-	alloc := out.allocator if out.allocator.procedure != nil else context.allocator
-	tmp: write.Out
-	write.out_start(&tmp, alloc, {}, len(s) + 16) or_return
-	defer write.out_drop(&tmp)
-	write_hcl_quoted(&tmp, s, ascii, true)
-	if tmp.err != nil {
-		if aerr, ok := tmp.err.(runtime.Allocator_Error); ok {
-			return aerr
-		}
-		return .Out_Of_Memory
-	}
-	append(out, ..tmp.buf[:tmp.cursor]) or_return
-	return nil
-}
-
 @(private = "file")
 write_quoted_node :: proc(t: ^Writing, node: tape.Node_Index, s: string) #no_bounds_check {
 	doc := t.w.doc
 	template := tape.template_syntax(doc, node)
 	if template && can_copy_raw_hcl_quoted(t, node) {
 		nd := doc.nodes[node]
+		raw := string(doc.src[nd.lo:][:nd.n])
 		write.put_byte(t.out, '"')
-		put_str(t.out, string(doc.src[nd.lo:][:nd.n]))
+		if !t.opts.ascii {
+			write.put_str(t.out, raw)
+		} else {
+			config.write_hcl_raw_quoted_ascii(t.out, raw)
+		}
 		write.put_byte(t.out, '"')
 		return
 	}
-	write_hcl_quoted(t.out, s, t.opts.ascii, template)
+	if template && t.native_clean && .Held not_in doc.flags {
+		nd := doc.nodes[node]
+		if (nd.spelling & SPELLING_HEREDOC_MASK) != 0 && nd.lo <= u64(len(doc.src)) && u64(nd.n) <= u64(len(doc.src)) - nd.lo {
+			if rb, rmin, rok := heredoc_body_and_indent(doc.src[nd.lo:][:nd.n], (nd.spelling & SPELLING_HEREDOC_INDENT) != 0); rok {
+				if rmin == 0 && !strings.contains(string(rb), "\r\n") {
+					_ = config.emit_hcl_quoted_template(t.out, string(rb), t.opts.ascii)
+					return
+				}
+				tmp, merr := make([dynamic]u8, 0, len(rb), t.w.allocator)
+				if merr != nil {
+					t.w.err = merr
+					return
+				}
+				defer delete(tmp)
+				p := 0
+				at_start := true
+				for p < len(rb) {
+					if at_start && rmin > 0 {
+						strip := 0
+						for strip < rmin && p + strip < len(rb) && rb[p + strip] == ' ' {
+							strip += 1
+						}
+						after := p + strip
+						if after < len(rb) && rb[after] != '\n' && !(rb[after] == '\r' && after + 1 < len(rb) && rb[after + 1] == '\n') {
+							p = after
+						}
+					}
+					at_start = false
+					b := rb[p]
+					if (b == '$' || b == '%') && p + 2 < len(rb) && rb[p + 1] == b && rb[p + 2] == '{' {
+						if _, aerr := append(&tmp, b, b, '{'); aerr != nil {
+							t.w.err = aerr
+							return
+						}
+						p += 3
+						continue
+					}
+					if (b == '$' || b == '%') && p + 1 < len(rb) && rb[p + 1] == '{' {
+						if end, tok := config.skip_hcl_template_span(rb, p); tok {
+							for q := p; q < end; q += 1 {
+								if rb[q] == '\r' && q + 1 < end && rb[q + 1] == '\n' {
+									continue
+								}
+								if _, aerr := append(&tmp, rb[q]); aerr != nil {
+									t.w.err = aerr
+									return
+								}
+							}
+							p = end
+							continue
+						}
+					}
+					if b == '\r' && p + 1 < len(rb) && rb[p + 1] == '\n' {
+						p += 1
+						continue
+					}
+					if _, aerr := append(&tmp, b); aerr != nil {
+						t.w.err = aerr
+						return
+					}
+					if b == '\n' {
+						at_start = true
+					}
+					p += 1
+				}
+				_ = config.emit_hcl_quoted_template(t.out, string(tmp[:]), t.opts.ascii)
+				return
+			}
+		}
+	}
+	if !template {
+		config.write_double_quoted(t.out, s, t.opts.ascii, escape_hcl_templates = true)
+		return
+	}
+	_ = config.emit_hcl_quoted_template(t.out, s, t.opts.ascii)
 }
 
 @(private = "file")
@@ -961,11 +1056,11 @@ write_scalar :: proc(t: ^Writing, node: tape.Node_Index, depth: int) -> (ends_he
 	nd := doc.nodes[node]
 	switch nd.kind {
 	case .Null:
-		put_str(t.out, "null")
+		write.put_str(t.out, "null")
 	case .False:
-		put_str(t.out, "false")
+		write.put_str(t.out, "false")
 	case .True:
-		put_str(t.out, "true")
+		write.put_str(t.out, "true")
 	case .Number:
 		nbuf: [write.NUMBER_ROOM]u8 = ---
 		num_s, nok := write.number_text(&t.w, node, &nbuf)
@@ -979,7 +1074,7 @@ write_scalar :: proc(t: ^Writing, node: tape.Node_Index, depth: int) -> (ends_he
 			t.w.err = write.Refused{node, .No_Spelling}
 			return false, false
 		}
-		put_str(t.out, num_s)
+		write.put_str(t.out, num_s)
 	case .String:
 		s, sok := write.text_of(&t.w, node)
 		if !sok {
@@ -988,16 +1083,32 @@ write_scalar :: proc(t: ^Writing, node: tape.Node_Index, depth: int) -> (ends_he
 			}
 			return false, false
 		}
+		if !t.native_clean && !utf8.valid_string(s) {
+			t.w.err = write.Refused{node, .No_Spelling}
+			return false, false
+		}
 		style := node_style(t, node)
 		// Honor explicit `.Style = .Plain` on HCL documents (e.g. `.@style = "plain"`) when `s` is a valid HCL expression.
-		if t.is_hcl && style == .Plain && (!t.opts.ascii || is_ascii_str(s)) && is_valid_plain_expr(s, t.w.allocator) {
-			ends_heredoc = plain_ends_with_heredoc(s)
-			put_str(t.out, s)
-		} else if t.is_hcl && (style == .Literal || style == .Multiline_Single) && (!t.opts.ascii || is_ascii_str(s)) && write_heredoc(t.out, doc, t.opts, node, s, depth, style, t.is_hcl, t.native_clean) {
+		if t.is_hcl && style == .Plain && (!t.opts.ascii || is_ascii_str(s)) {
+			valid, hd, perr := validate_hcl_expr(s, t.w.allocator)
+			if alloc_err, is_alloc := perr.(runtime.Allocator_Error); is_alloc {
+				t.w.err = alloc_err
+				return false, false
+			}
+			if valid {
+				ends_heredoc = hd
+				write.put_str(t.out, s)
+				return ends_heredoc, t.out.err == nil
+			}
+		}
+		if t.is_hcl && (style == .Literal || style == .Multiline_Single) && (!t.opts.ascii || is_ascii_str(s)) && write_heredoc(t.out, doc, t.opts, node, s, depth, style, t.native_clean) {
 			ends_heredoc = true
 		} else {
 			if t.w.err != nil || t.out.err != nil {
 				return false, false
+			}
+			if style != .None && style != .Double {
+				t.w.dropped += {.Style}
 			}
 			write_quoted_node(t, node, s)
 		}
@@ -1009,15 +1120,29 @@ write_scalar :: proc(t: ^Writing, node: tape.Node_Index, depth: int) -> (ends_he
 			}
 			return false, false
 		}
+		if !t.native_clean && !utf8.valid_string(s) {
+			t.w.err = write.Refused{node, .No_Spelling}
+			return false, false
+		}
 		if (t.is_hcl || (doc.format != nil && .Plain_Exprs in doc.format.caps)) && node_style(t, node) != .Double && (!t.opts.ascii || is_ascii_str(s)) {
-			if !t.native_clean && !is_valid_plain_expr(s, t.w.allocator, allow_any_expr = true) {
-				t.w.err = write.Refused{node, .No_Spelling}
-				return false, false
+			if !t.native_clean {
+				valid, _, perr := validate_hcl_expr(s, t.w.allocator, allow_any_expr = true)
+				if alloc_err, is_alloc := perr.(runtime.Allocator_Error); is_alloc {
+					t.w.err = alloc_err
+					return false, false
+				}
+				if !valid {
+					t.w.err = write.Refused{node, .No_Spelling}
+					return false, false
+				}
 			}
 			// Preserve native HCL symbolic expressions verbatim (`var.region`, `merge(...)`, etc.).
 			ends_heredoc = plain_ends_with_heredoc(s)
-			put_str(t.out, s)
+			write.put_str(t.out, s)
 		} else {
+			if node_style(t, node) != .Double {
+				t.w.dropped += {.Style}
+			}
 			config.write_double_quoted(t.out, s, t.opts.ascii, escape_hcl_templates = true)
 		}
 	case .Bytes:
@@ -1091,6 +1216,9 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	if e := write.tree_start(&t.w, doc, opts, HELD, allocator); e != nil {
 		return {}, e
 	}
+	if !t.is_hcl && .Styles in doc.flags && .Style in doc.present {
+		t.w.dropped += {.Style}
+	}
 	t.reader = {doc, nil}
 	t.comments = (doc.present & tape.COMMENTS) != {}
 
@@ -1102,7 +1230,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	if !cok {
 		return {}, t.w.err
 	}
-	if cnt, err := append(&t.stack, W_Frame{
+	if !push_frame(&t, W_Frame{
 		node      = opts.node,
 		lo        = lo,
 		cur       = lo,
@@ -1110,8 +1238,8 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		pool_mark = pool_mark,
 		depth     = 0,
 		kind      = .Body,
-	}); err != nil || cnt == 0 {
-		return {}, err if err != nil else .Out_Of_Memory
+	}) {
+		return {}, t.w.err
 	}
 
 	for len(t.stack) > 0 && out.err == nil && t.w.err == nil {
@@ -1120,9 +1248,9 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 			closed_node := f.node
 			closed_depth := f.depth
 			closed_kind := f.kind
-			(^runtime.Raw_Dynamic_Array)(&t.members).len = f.lo
-			(^runtime.Raw_Dynamic_Array)(&t.key_pool).len = f.pool_mark
-			(^runtime.Raw_Dynamic_Array)(&t.stack).len -= 1
+			shrink(&t.members, f.lo)
+			shrink(&t.key_pool, f.pool_mark)
+			shrink(&t.stack, len(t.stack) - 1)
 
 			if closed_kind == .Implicit_Labels || closed_kind == .Implicit_Array {
 				if t.comments {
@@ -1132,7 +1260,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 						}
 					}
 				}
-				(^runtime.Raw_Dynamic_Array)(&t.block_labels).len -= 1
+				shrink(&t.block_labels, len(t.block_labels) - 1)
 				continue
 			}
 
@@ -1180,39 +1308,20 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		if cur_kind == .Implicit_Labels {
 			vnd := doc.nodes[m.value]
 			st := node_style(&t, m.value)
+			if t.is_hcl && .Template_Syntax in doc.present && m.key != tape.NO_NODE && tape.template_syntax(doc, m.key) {
+				t.w.dropped += {.Template_Syntax}
+			}
 			if vnd.kind == .Object && st == .Block {
-				if !write_block_open(&t, m.value, cur_depth, cur_label_lo, member_as_label(m)) {
+				if !write_block_open(&t, m.value, cur_depth, cur_label_lo, member_label(m)) {
 					break
 				}
 				continue
 			}
-			if t.comments {
-				ind, iok := indent_str(&t, cur_depth)
-				if !iok {
-					break
-				}
-				config.write_comments(&t.w, out, m.value, ind)
-			}
-			if cnt, err := append(&t.block_labels, member_as_label(m)); err != nil || cnt == 0 {
+			if cnt, err := append(&t.block_labels, member_label(m)); err != nil || cnt == 0 {
 				t.w.err = err if err != nil else .Out_Of_Memory
 				break
 			}
-			next_is_obj := vnd.kind == .Object
-			c_lo, c_hi, c_pool, cc_ok := collect_children(&t, m.value, next_is_obj, false)
-			if !cc_ok {
-				break
-			}
-			if cnt, err := append(&t.stack, W_Frame{
-				node      = m.value,
-				lo        = c_lo,
-				cur       = c_lo,
-				hi        = c_hi,
-				pool_mark = c_pool,
-				depth     = cur_depth,
-				label_lo  = cur_label_lo,
-				kind      = .Implicit_Labels if next_is_obj else .Implicit_Array,
-			}); err != nil || cnt == 0 {
-				t.w.err = err if err != nil else .Out_Of_Memory
+			if !open_implicit_frame(&t, m.value, cur_depth, cur_label_lo) {
 				break
 			}
 			continue
@@ -1222,43 +1331,28 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		vnd := doc.nodes[m.value]
 		if cur_kind == .Body && vnd.kind >= .Array {
 			st := node_style(&t, m.value)
-			if (st == .Block || st == .Implicit) && is_block_subtree(&t, m.value) {
+			is_blk := (st == .Block || st == .Implicit) && is_block_subtree(&t, m.value)
+			if t.w.err != nil {
+				break
+			}
+			if is_blk {
+				if t.is_hcl && .Template_Syntax in doc.present && m.key != tape.NO_NODE && tape.template_syntax(doc, m.key) {
+					t.w.dropped += {.Template_Syntax}
+				}
 				llo := len(t.block_labels)
-				if cnt, err := append(&t.block_labels, member_as_label(m)); err != nil || cnt == 0 {
+				if cnt, err := append(&t.block_labels, member_label(m)); err != nil || cnt == 0 {
 					t.w.err = err if err != nil else .Out_Of_Memory
 					break
 				}
 				if vnd.kind == .Object && st == .Block {
 					ok_open := write_block_open(&t, m.value, cur_depth, llo, nil)
-					(^runtime.Raw_Dynamic_Array)(&t.block_labels).len = llo
+					shrink(&t.block_labels, llo)
 					if !ok_open {
 						break
 					}
 					continue
 				}
-				if t.comments {
-					ind, iok := indent_str(&t, cur_depth)
-					if !iok {
-						break
-					}
-					config.write_comments(&t.w, out, m.value, ind)
-				}
-				next_is_obj := vnd.kind == .Object
-				c_lo, c_hi, c_pool, cc_ok := collect_children(&t, m.value, next_is_obj, false)
-				if !cc_ok {
-					break
-				}
-				if cnt, err := append(&t.stack, W_Frame{
-					node      = m.value,
-					lo        = c_lo,
-					cur       = c_lo,
-					hi        = c_hi,
-					pool_mark = c_pool,
-					depth     = cur_depth,
-					label_lo  = llo,
-					kind      = .Implicit_Labels if next_is_obj else .Implicit_Array,
-				}); err != nil || cnt == 0 {
-					t.w.err = err if err != nil else .Out_Of_Memory
+				if !open_implicit_frame(&t, m.value, cur_depth, llo) {
 					break
 				}
 				continue
@@ -1284,11 +1378,11 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 				break
 			}
 			if cur_kind == .Body || m.is_expr || (is_hcl_ident(kstr) && (!opts.ascii || is_ascii_str(kstr))) {
-				put_str(out, kstr)
+				write.put_str(out, kstr)
 			} else {
 				write_quoted_node(&t, m.key, kstr)
 			}
-			put_str(out, " = ")
+			write.put_str(out, " = ")
 		}
 
 		if vnd.kind <= .Plain {
@@ -1306,7 +1400,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 			if t.comments {
 				if ends_hd && !need_comma && .Comment_Inline in doc.present {
 					for cf in tape.facts_of(doc, m.value) {
-						if cf.kind == .Comment_Inline {
+						if cf.kind == .Comment_Inline && !config.has_line_break(string(tape.fact_body(doc, cf))) {
 							write.put_byte(out, '\n')
 							break
 						}
@@ -1324,7 +1418,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 			break
 		}
 		if c_lo == c_hi && !has_foot_comments(&t, m.value) {
-			put_str(out, "{}" if child_is_obj else "[]")
+			write.put_str(out, "{}" if child_is_obj else "[]")
 			if !cur_is_obj && !is_last {
 				write.put_byte(out, ',')
 			}
@@ -1335,8 +1429,8 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 			continue
 		}
 
-		put_str(out, "{\n" if child_is_obj else "[\n")
-		if cnt, err := append(&t.stack, W_Frame{
+		write.put_str(out, "{\n" if child_is_obj else "[\n")
+		if !push_frame(&t, W_Frame{
 			node      = m.value,
 			lo        = c_lo,
 			cur       = c_lo,
@@ -1344,8 +1438,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 			pool_mark = c_pool,
 			depth     = cur_depth + 1,
 			kind      = .Literal_Object if child_is_obj else .Literal_Array,
-		}); err != nil || cnt == 0 {
-			t.w.err = err if err != nil else .Out_Of_Memory
+		}) {
 			break
 		}
 	}
@@ -1357,21 +1450,6 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		return {}, out.err
 	}
 	// Report key-attached comments and unplaceable comment facts (root inline, scalar foot) as dropped.
-	if write.tree_facts(&t.w) {
-		for k := t.w.first; k < len(t.w.facts) && t.w.facts[k].node < t.w.end; k += 1 {
-			f := t.w.facts[k]
-			if f.kind not_in t.w.holds {
-				continue
-			}
-			nd := t.w.nodes[f.node]
-			if nd.role == .Key {
-				t.w.dropped += {f.kind}
-			} else if f.node == opts.node && f.kind == .Comment_Inline {
-				t.w.dropped += {.Comment_Inline}
-			} else if nd.kind <= .Plain && f.kind == .Comment_Foot {
-				t.w.dropped += {.Comment_Foot}
-			}
-		}
-	}
+	config.drop_unplaced_comments(&t.w, opts.node)
 	return t.w.dropped, nil
 }

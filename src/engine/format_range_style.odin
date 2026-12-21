@@ -859,7 +859,7 @@ apply_trailing_commas :: proc(buf: ^[dynamic]u8, id: Format_Id, fam: Family, all
 }
 
 @(private)
-normalize_quotes :: proc(buf: ^[dynamic]u8, id: Format_Id, fam: Family, style: Range_Style, ascii, root_in_flow: bool, allocator: runtime.Allocator) -> runtime.Allocator_Error {
+normalize_quotes :: proc(buf: ^[dynamic]u8, id: Format_Id, fam: Family, style: Range_Style, ascii, root_in_flow: bool, allocator: runtime.Allocator, yaml_in_value := false) -> runtime.Allocator_Error {
 	if (style.quote == .Default && style.key_quote == .Default) || (fam == .Json && id != .Json5) || .Quote_Styles not_in RANGE_SYNTAX[fam] {
 		return nil
 	}
@@ -868,6 +868,9 @@ normalize_quotes :: proc(buf: ^[dynamic]u8, id: Format_Id, fam: Family, style: R
 	defer delete(out)
 
 	flow_depth := 1 if root_in_flow else 0
+	yaml_expect_val := true
+	yaml_line_value := yaml_in_value
+	yaml_in_plain := false
 	i := 0
 	for i < len(src) {
 		b := src[i]
@@ -876,11 +879,54 @@ normalize_quotes :: proc(buf: ^[dynamic]u8, id: Format_Id, fam: Family, style: R
 			i = nxt
 			continue
 		}
-		if fam == .Yaml && flow_depth == 0 && (b == '|' || b == '>') {
-			if nxt, matched := skip_yaml_block_scalar(src, i); matched {
-				append(&out, ..src[i:nxt]) or_return
-				i = nxt
+		if fam == .Yaml && flow_depth == 0 {
+			if b == '\n' || b == '\r' {
+				yaml_expect_val, yaml_line_value, yaml_in_plain = true, false, false
+				append(&out, b) or_return
+				i += 1
 				continue
+			}
+			if yaml_in_plain {
+				append(&out, b) or_return
+				i += 1
+				continue
+			}
+			if is_hws(b) {
+				append(&out, b) or_return
+				i += 1
+				continue
+			}
+			if yaml_expect_val {
+				if (b == '-' || b == '?') && !yaml_line_value && (i + 1 >= len(src) || is_ascii_ws(src[i + 1])) {
+					append(&out, b) or_return
+					i += 1
+					continue
+				}
+				if b == '&' || b == '!' {
+					t := i + 1
+					for t < len(src) && !is_ascii_ws(src[t]) { t += 1 }
+					append(&out, ..src[i:t]) or_return
+					i = t
+					continue
+				}
+				if b == '|' || b == '>' {
+					if nxt, matched := skip_yaml_block_scalar(src, i); matched {
+						append(&out, ..src[i:nxt]) or_return
+						i = nxt
+						continue
+					}
+				}
+				if b != '"' && b != '\'' && b != '[' && b != '{' {
+					if yaml_line_value {
+						yaml_in_plain = true
+						append(&out, b) or_return
+						i += 1
+						continue
+					}
+					yaml_expect_val = false
+				}
+			} else if !yaml_line_value && b == ':' && (i + 1 >= len(src) || is_ascii_ws(src[i + 1])) {
+				yaml_line_value, yaml_expect_val = true, true
 			}
 		}
 		if b == '[' || b == '{' {
@@ -892,6 +938,9 @@ normalize_quotes :: proc(buf: ^[dynamic]u8, id: Format_Id, fam: Family, style: R
 			append(&out, b) or_return
 			i += 1
 			continue
+		}
+		if fam == .Yaml && flow_depth == 0 {
+			yaml_expect_val = false
 		}
 		if fam == .Toml && i + 2 < len(src) && src[i + 1] == b && src[i + 2] == b {
 			stop := scan_toml_multiline_close(src, i)

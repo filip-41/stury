@@ -1,6 +1,7 @@
 package jq
 
 import "core:math"
+import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/query"
 
@@ -30,9 +31,7 @@ skip_blanks :: proc(r: ^Reading) {
 
 @(private = "file")
 number :: proc(r: ^Reading, lo, hi: i64, n: int) -> (val: i64, ok: bool) {
-	for r.at < len(r.text) && r.text[r.at] == ' ' {
-		r.at += 1
-	}
+	skip_blanks(r)
 	if r.at == len(r.text) || r.text[r.at] < '0' || r.text[r.at] > '9' {
 		return 0, false
 	}
@@ -48,16 +47,7 @@ number :: proc(r: ^Reading, lo, hi: i64, n: int) -> (val: i64, ok: bool) {
 
 @(private = "file")
 starts_fold :: proc(r: ^Reading, word: string) -> bool {
-	if len(r.text) - r.at < len(word) {
-		return false
-	}
-	for i in 0 ..< len(word) {
-		a, b := r.text[r.at + i], word[i]
-		if a != b && !(a | 32 == b | 32 && 'a' <= b | 32 && b | 32 <= 'z') {
-			return false
-		}
-	}
-	return true
+	return len(r.text) - r.at >= len(word) && strings.equal_fold(r.text[r.at:r.at + len(word)], word)
 }
 
 @(private = "file")

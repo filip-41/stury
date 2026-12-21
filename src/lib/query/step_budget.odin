@@ -4,7 +4,6 @@ import "base:intrinsics"
 
 // Shared step-budget and atomic cancellation counter for query evaluators (`sql`, `jsonpath`, `xpath`).
 
-@(private)
 Step_Status :: enum u8 {
 	Ok,
 	Stopped,
@@ -12,7 +11,7 @@ Step_Status :: enum u8 {
 }
 
 Step_Budget :: struct {
-	used:      u64,
+	used:      u64, // steps accepted when caller uses count_used = true (XPath)
 	left:      u64,  // steps remaining in the current chunk before next cancel check / refill
 	rem:       u64,  // steps remaining beyond `left` (unused when `unlimited`)
 	chunk:     u64,  // refill chunk size when `cancel != nil`
@@ -27,6 +26,7 @@ step_budget_init :: #force_inline proc "contextless" (
 	chunk: u64 = 256,
 	check_cancel_immediately := true,
 ) -> Step_Budget {
+	c := max(chunk, 1)
 	active := limit > 0 || cancel != nil
 	unlimited := limit == 0 && cancel != nil
 	left := limit
@@ -36,42 +36,55 @@ step_budget_init :: #force_inline proc "contextless" (
 			left = 0
 			rem = limit
 		} else if unlimited {
-			left = chunk
+			left = c
 		} else {
-			left = min(limit, chunk)
+			left = min(limit, c)
 			rem = limit - left
 		}
 	}
 	return {
 		left      = left,
 		rem       = rem,
-		chunk     = chunk,
+		chunk     = c,
 		cancel    = cancel,
 		active    = active,
 		unlimited = unlimited,
 	}
 }
 
-step_budget_take :: #force_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
-	if !sb.active {
-		return .Ok
+@(private = "file")
+step_budget_take_default :: #force_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
+	return step_budget_take_opts(sb, true, false)
+}
+
+@(private = "file")
+step_budget_take_opts :: #force_inline proc "contextless" (
+	sb: ^Step_Budget,
+	$check_active: bool,
+	$count_used: bool,
+) -> Step_Status {
+	when check_active {
+		if !sb.active {
+			return .Ok
+		}
 	}
 	if intrinsics.expect(sb.left == 0, false) {
-		return step_budget_refill(sb)
+		st := step_budget_refill(sb)
+		when count_used {
+			if st == .Ok {
+				sb.used += 1
+			}
+		}
+		return st
 	}
 	sb.left -= 1
+	when count_used {
+		sb.used += 1
+	}
 	return .Ok
 }
 
-// Fast variant for callers (such as XPath) whose step budget is always active.
-step_budget_take_active :: #force_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
-	sb.used += 1
-	if intrinsics.expect(sb.left == 0, false) {
-		return step_budget_refill(sb)
-	}
-	sb.left -= 1
-	return .Ok
-}
+step_budget_take :: proc{step_budget_take_default, step_budget_take_opts}
 
 @(private = "file", cold)
 step_budget_refill :: #force_no_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
@@ -127,7 +140,7 @@ step_budget_spend :: #force_inline proc "contextless" (sb: ^Step_Budget, spent: 
 // Debits `n` steps from `steps` (when non-nil and active) and fails `h` with `.Budget` (`.Steps`) on stop/exhaustion.
 @(private)
 step_budget_charge :: #force_inline proc(h: ^Heap, steps: ^Step_Budget, op: Op, n: u64 = 1) -> Status {
-	if steps == nil || !steps.active {
+	if steps == nil || !steps.active || n == 0 {
 		return .Ok
 	}
 	if n > 1 && !steps.unlimited {

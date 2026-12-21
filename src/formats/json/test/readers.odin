@@ -81,6 +81,7 @@ readers_agree_with_a_read_of_the_nodes :: proc(t: ^testing.T) {
 					if !testing.expectf(t, err == nil, "%s: %v", text, err) {
 						continue
 					}
+					// Second `&x` entry runs against the index warmed by the first.
 					for r in ([]tape.Reader{{&doc, nil}, {&doc, &x}, {&doc, &x}}) {
 						check_readers(t, r, text, object)
 					}

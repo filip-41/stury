@@ -86,6 +86,22 @@ locked_scratch_of :: proc "contextless" (r: ^tape.Records, alloc_wrap, l: ^hook.
 // in place and return the next chunk index to consume (`handled = false` falls back serially from updated `r.pos`).
 Repair_Split_Proc :: #type proc(r: ^tape.Records, out: []tape.Record, chunks: []tape.Record_Chunk, k: int, n: ^int, data: rawptr) -> (next_k: int, handled, stopped: bool)
 
+@(private = "file", require_results)
+snap_past_delim :: #force_inline proc "contextless" (src: []u8, at: u64, delim: u8) -> u64 {
+	if at < u64(len(src)) {
+		if i := kernel.index_byte(src[at:], delim); i >= 0 {
+			return at + u64(i) + 1
+		}
+	}
+	return u64(len(src))
+}
+
+@(private = "file")
+locked_allocs :: #force_inline proc "contextless" (r: ^tape.Records, backing: runtime.Allocator, l_alloc, l_scratch: ^hook.Locked_Allocator) -> (alloc, scratch: runtime.Allocator) {
+	hook.locked_allocator_init(l_alloc, backing)
+	return hook.locked_allocator(l_alloc), locked_scratch_of(r, l_alloc, l_scratch)
+}
+
 // Validates `chunks` in parallel and merges bad records into `out` in source order. Returns `(n, done)` where `done`
 // false means a chunk went `astray` or parallel preconditions were not met and the caller should finish serially from
 // the updated `r.pos`.
@@ -96,11 +112,8 @@ records_validate_chunks :: proc(r: ^tape.Records, out: []tape.Record, chunks: []
 	if nc < 2 || nc > tape.MAX_RECORD_CHUNKS || len(out) == 0 || r.at == .Done || r.opts.pieces != nil || !rok {
 		return 0, false
 	}
-	locked: hook.Locked_Allocator
-	hook.locked_allocator_init(&locked, caller)
-	alloc := hook.locked_allocator(&locked)
-	locked_scratch: hook.Locked_Allocator
-	scratch := locked_scratch_of(r, &locked, &locked_scratch)
+	locked, locked_scratch: hook.Locked_Allocator
+	alloc, scratch := locked_allocs(r, caller, &locked, &locked_scratch)
 	bad_alloc := scratch
 	if bad_alloc.procedure == nil {
 		when ODIN_DEFAULT_TO_NIL_ALLOCATOR || ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
@@ -284,22 +297,16 @@ delim_window_end :: proc "contextless" (src: []u8, pos: u64, delim: u8, cap: int
 		avg = max((p - pos) / samples, 1)
 	}
 	hi, _ := window_end(pos, n, seen, avg, cap)
-	if hi >= n {
-		return n
-	}
-	if i := kernel.index_byte(src[hi:], delim); i >= 0 {
-		return hi + u64(i) + 1
-	}
-	return n
+	return snap_past_delim(src, hi, delim)
 }
 
 // Cuts a bounded window of `r.src[r.pos:]` covering ~`limit` records and plans parallel slots. Retries if the window
 // underestimated (< `limit` records before EOF) or badly overestimated (chunk 0 alone fills `limit`), so small batches
 // stay parallel without scanning the entire remaining input.
 @(private = "file", require_results)
-plan_bounded_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []tape.Record_Chunk, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int)) -> (nc, active, total: int, ok: bool) {
+plan_bounded_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []tape.Record_Chunk, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), skip_delim_est := false) -> (nc, active, total: int, ok: bool) {
 	n := u64(len(r.src))
-	win_end := delim_window_end(r.src, r.pos, delim, limit, r.index)
+	win_end := u64(0) if skip_delim_est else delim_window_end(r.src, r.pos, delim, limit, r.index)
 	for attempt in 0 ..< 2 {
 		nc = cut_window(data, win_end, limit, chunks)
 		if nc < 2 || nc > tape.MAX_RECORD_CHUNKS {
@@ -316,13 +323,7 @@ plan_bounded_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []t
 				est := rem if span > rem / u64(limit) * u64(total) || span > max(u64) / u64(limit) else span * u64(limit) / u64(total)
 				next_span := rem if est >= rem - est / 2 else est + est / 2
 				cand := min(r.pos + next_span, n)
-				if cand <= win_end || cand >= n - rem / 4 {
-					win_end = n
-				} else if i := kernel.index_byte(r.src[cand:], delim); i >= 0 {
-					win_end = cand + u64(i) + 1
-				} else {
-					win_end = n
-				}
+				win_end = n if cand <= win_end || cand >= n - rem / 4 else snap_past_delim(r.src, cand, delim)
 				continue
 			}
 			// Do not escalate to scanning the entire remaining file on a small bounded batch.
@@ -343,7 +344,7 @@ plan_bounded_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []t
 Plan_Window :: #type proc(r: ^tape.Records, limit: int, chunks: []tape.Record_Chunk, data: rawptr) -> (nc, active, total: int, ok: bool)
 
 @(private = "file", require_results)
-plan_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []tape.Record_Chunk, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), plan_window: Plan_Window) -> (nc, active, total: int, ok: bool) {
+plan_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []tape.Record_Chunk, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), plan_window: Plan_Window, skip_delim_est := false) -> (nc, active, total: int, ok: bool) {
 	if _, rok := tape.runner_ready(r.opts.runner); !rok || limit < PARALLEL_MIN_RECORDS || r.at == .Done || r.opts.pieces != nil || r.quarantine != nil {
 		return 0, 0, 0, false
 	}
@@ -357,29 +358,28 @@ plan_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []tape.Reco
 	if cut_window == nil || count_chunk == nil {
 		return 0, 0, 0, false
 	}
-	return plan_bounded_chunks(r, delim, limit, chunks, data, cut_window, count_chunk)
+	return plan_bounded_chunks(r, delim, limit, chunks, data, cut_window, count_chunk, skip_delim_est)
 }
 
 // Runs `records_next` across a bounded window of `r.src[r.pos:]` in parallel, writing directly into `out`.
 // Returns `(n, done)` where `done` false means a chunk went `astray` or parallel preconditions were not met
 // and the caller should finish the remaining slots serially from `r.pos`.
 @(require_results)
-records_next_chunks :: proc(r: ^tape.Records, format: ^tape.Format, delim: u8, limit: int, caller: runtime.Allocator, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), run_worker: proc(data: rawptr, w: ^Next_Worker), plan_window: Plan_Window = nil) -> (n: int, done: bool) {
+records_next_chunks :: proc(r: ^tape.Records, format: ^tape.Format, delim: u8, limit: int, caller: runtime.Allocator, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), run_worker: proc(data: rawptr, w: ^Next_Worker), plan_window: Plan_Window = nil, skip_delim_est := false) -> (n: int, done: bool) {
 	if !tape.validate_dups(format, r.opts) {
 		return 0, false
 	}
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc, active, _, ok := plan_chunks(r, delim, limit, chunks[:], data, cut_window, count_chunk, plan_window)
+	nc, active, _, ok := plan_chunks(r, delim, limit, chunks[:], data, cut_window, count_chunk, plan_window, skip_delim_est)
 	if !ok {
 		return 0, false
 	}
-	locked: hook.Locked_Allocator
-	hook.locked_allocator_init(&locked, caller)
-	locked_scratch: hook.Locked_Allocator
+	locked, locked_scratch: hook.Locked_Allocator
+	alloc, scratch := locked_allocs(r, caller, &locked, &locked_scratch)
 	nw := Next_Worker{
 		chunks  = chunks[:active],
-		alloc   = hook.locked_allocator(&locked),
-		scratch = locked_scratch_of(r, &locked, &locked_scratch),
+		alloc   = alloc,
+		scratch = scratch,
 	}
 	Job :: struct {
 		data: rawptr,
@@ -481,26 +481,28 @@ carve_scan_slab :: proc "contextless" (slab: []u8, blocks: []tape.Worker_Record_
 // When `done == false` (`astray`), worker overflow chunks are freed, `docs` slots are zeroed, and `r.pos`/`r.index`/`r.at`
 // are restored so the caller can rerun the entire batch serially from slot 0.
 @(require_results)
-records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tape.Demand, docs: []tape.Document, delim: u8, limit: int, caller: runtime.Allocator, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), run_worker: proc(data: rawptr, w: ^Scan_Worker, wid: int), plan_window: Plan_Window = nil, whole_fast := false) -> (n: int, done: bool) {
+records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tape.Demand, docs: []tape.Document, delim: u8, limit: int, caller: runtime.Allocator, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), run_worker: proc(data: rawptr, w: ^Scan_Worker, wid: int), plan_window: Plan_Window = nil, whole_fast := false, skip_delim_est := false) -> (n: int, done: bool) {
 	if r.opts.budget.memory != 0 || scan_refused(format, r.opts, demand) != nil {
 		return 0, false
 	}
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc, active, total, ok := plan_chunks(r, delim, limit, chunks[:], data, cut_window, count_chunk, plan_window)
+	nc, active, total, ok := plan_chunks(r, delim, limit, chunks[:], data, cut_window, count_chunk, plan_window, skip_delim_est)
 	if !ok {
 		return 0, false
 	}
 	saved_pos, saved_index, saved_at := r.pos, r.index, r.at
 	batch_alloc := tape.record_block_batch(&r.block, caller)
 	block_backing := r.block.backing
-	locked: hook.Locked_Allocator
-	hook.locked_allocator_init(&locked, block_backing)
-	backing := hook.locked_allocator(&locked)
-	locked_scratch: hook.Locked_Allocator
+	locked, locked_scratch: hook.Locked_Allocator
+	backing, scratch := locked_allocs(r, block_backing, &locked, &locked_scratch)
 	threads, _ := tape.runner_ready(r.opts.runner)
 	workers := min(threads, active - 1) + 1
+	blocks, berr := make([]tape.Worker_Record_Block, workers, block_backing)
+	if berr != nil {
+		return 0, false
+	}
+	defer delete(blocks, block_backing)
 	slab := prepare_scan_slab(&r.block, demand, workers, total, chunks[active - 1].hi - chunks[0].lo, block_backing, whole_fast)
-	blocks: [tape.MAX_RECORD_CHUNKS]tape.Worker_Record_Block = ---
 	for w in 0 ..< workers {
 		blocks[w] = {block = {bump = {last = -1}, backing = backing}}
 		blocks[w].outgrown.allocator = backing
@@ -510,7 +512,7 @@ records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tap
 		chunks      = chunks[:active],
 		blocks      = blocks[:workers],
 		batch_alloc = batch_alloc,
-		scratch     = locked_scratch_of(r, &locked, &locked_scratch),
+		scratch     = scratch,
 	}
 	Job :: struct {
 		data: rawptr,

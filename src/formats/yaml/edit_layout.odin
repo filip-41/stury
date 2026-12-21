@@ -1,5 +1,6 @@
 package yaml
 
+import "base:runtime"
 import "core:bytes"
 import "core:slice"
 import "stury:lib/base/kernel"
@@ -9,29 +10,26 @@ import "stury:lib/ops/edit"
 // YAML edit geometry and merge-key inspection.
 
 @(private)
-collect_merge_info :: proc(cx: ^Cx) -> Edit_Error {
+collect_merge_info :: proc(cx: ^Cx) -> edit.Error {
 	if cx.doc.format != &FORMATS[.Yaml_Merge] || !bytes.contains(cx.src, transmute([]u8)string("<<")) { return nil }
-	depth := max(u32(tape.DEFAULT_DEPTH), u32(len(cx.doc.nodes) + 64))
-	raw_doc, berr := build_as(cx.src, .Yaml_1_2, false, {budget = {depth = depth}, format = cx.yaml_opts}, cx.a)
-	if berr != nil { return nil }
+	raw_doc, berr := build_as(cx.src, .Yaml_1_2, false, {budget = edit_budget(cx.ov, cx.opts.budget), format = cx.yaml_opts}, cx.a)
+	if berr != nil { return edit.convert_tape_error(berr) }
 	defer tape.destroy_document(&raw_doc)
 
 	rn := len(raw_doc.nodes)
 	if rn == 0 { return nil }
 	rlo := make([]u64, rn, cx.a) or_return
 	rhi := make([]u64, rn, cx.a) or_return
-	rparent := make([]u32, rn, cx.a) or_return
 	rlast := make([]u32, rn, cx.a) or_return
 	rflags := make([]Node_Flags, rn, cx.a) or_return
 	Open :: struct { id, end: u32 }
 	stack := make([dynamic]Open, 0, 16, cx.a) or_return
 	fi := 0
-	copy_end := u32(0)
 	for i in 0 ..< rn {
 		for len(stack) > 0 && u32(i) >= stack[len(stack) - 1].end { pop(&stack) }
-		p := stack[len(stack) - 1].id if len(stack) > 0 else NIL
-		rparent[i], rlast[i] = p, NIL
-		if p != NIL {
+		p := stack[len(stack) - 1].id if len(stack) > 0 else u32(tape.NO_NODE)
+		rlast[i] = u32(tape.NO_NODE)
+		if p != u32(tape.NO_NODE) {
 			rlast[p] = u32(i)
 			if .Flow in rflags[p] { rflags[i] += {.Flow} }
 		}
@@ -45,13 +43,10 @@ collect_merge_info :: proc(cx: ^Cx) -> Edit_Error {
 				lo, hi = f.lo, f.lo + u64(f.n)
 			}
 		}
-		if u32(i) >= copy_end && (.Alias in rflags[i]) {
-			copy_end = u32(i) + subtree_len(&raw_doc, tape.Node_Index(i))
-		}
 		if is_container(nd.kind) {
 			if .Alias not_in rflags[i] {
 				lo = nd.lo
-				if is_flow(&raw_doc, nd) {
+				if is_flow(nd) {
 					rflags[i] += {.Bracket, .Flow}
 					hi = flow_close_end(cx.src, lo)
 				} else if nd.kind == .Object && i + 1 < rn {
@@ -64,19 +59,19 @@ collect_merge_info :: proc(cx: ^Cx) -> Edit_Error {
 	}
 	for i := rn - 1; i >= 0; i -= 1 {
 		if is_container(raw_doc.nodes[i].kind) && rflags[i] & {.Bracket, .Alias} == {} {
-			rhi[i] = rhi[rlast[i]] if rlast[i] != NIL else rlo[i]
+			rhi[i] = rhi[rlast[i]] if rlast[i] != u32(tape.NO_NODE) else rlo[i]
 		}
 	}
 
 	mmaps := make([dynamic]Merge_Map, 0, 4, cx.a) or_return
 	maliases := make([dynamic]Merge_Alias, 0, 4, cx.a) or_return
 
-	collect_src_obj :: proc(cx: ^Cx, rdoc: ^tape.Document, obj: u32, rflags: []Node_Flags, owner_lo: u64, parent_flow: bool, parent_col: int, skeys: ^map[string]struct{}, maliases: ^[dynamic]Merge_Alias) -> Edit_Error {
+	collect_src_obj :: proc(a: runtime.Allocator, rdoc: ^tape.Document, obj: u32, rflags: []Node_Flags, parent_flow: bool, parent_col: int, skeys: ^map[string]struct{}, maliases: ^[dynamic]Merge_Alias) -> edit.Error {
 		if .Alias in rflags[obj] {
 			for f in tape.facts_of(rdoc, tape.Node_Index(obj)) {
 				if f.kind == .Alias {
 					append(maliases, Merge_Alias{
-						owner_lo    = owner_lo,
+						owner_node  = u32(tape.NO_NODE),
 						alias_lo    = f.lo,
 						alias_hi    = f.lo + u64(f.n),
 						anchor_lo   = rdoc.nodes[obj].lo,
@@ -88,78 +83,86 @@ collect_merge_info :: proc(cx: ^Cx) -> Edit_Error {
 				}
 			}
 		}
-		end := obj + rdoc.nodes[obj].n
+		end := u32(tape.node_after(rdoc, tape.Node_Index(obj)))
 		for j := obj + 1; j < end; {
 			k := j
 			v := k + 1
-			tk_tmp := edit.decode_node_text_tmp(rdoc, tape.Node_Index(k), cx.a) or_return
-			cloned := string(slice.clone(transmute([]u8)tk_tmp.text, cx.a) or_return)
+			tk_tmp := edit.decode_node_text_tmp(rdoc, tape.Node_Index(k), a) or_return
+			cloned := string(slice.clone(transmute([]u8)tk_tmp.text, a) or_return)
 			if _, merr := map_insert(skeys, cloned, struct{}{}); merr != nil { return merr }
-			j = v + subtree_len(rdoc, tape.Node_Index(v))
+			j = u32(tape.node_after(rdoc, tape.Node_Index(v)))
 		}
 		return nil
 	}
 
 	for i := u32(0); i < u32(rn); i += 1 {
-		if raw_doc.nodes[i].kind != .Object || (.Alias in rflags[i]) { continue }
-		end := i + raw_doc.nodes[i].n
-		has_active := false
-		for j := i + 1; j < end; {
-			k, v := j, j + 1
-			kn := raw_doc.nodes[k]
-			if (kn.kind == .String || kn.kind == .Plain) && kn.n == 2 && text_style_of(kn.spelling) == .Plain && cx.src[kn.lo] == '<' && cx.src[kn.lo + 1] == '<' {
-				vn := raw_doc.nodes[v]
-				if vn.kind == .Object {
-					has_active = true; break
-				} else if vn.kind == .Array && vn.n > 1 {
-					all_obj := true
-					cnt := 0
-					for e := v + 1; e < v + vn.n; e += subtree_len(&raw_doc, tape.Node_Index(e)) {
-						if raw_doc.nodes[e].kind != .Object { all_obj = false; break }
-						cnt += 1
-					}
-					if all_obj && cnt > 0 { has_active = true; break }
-				}
-			}
-			j = v + subtree_len(&raw_doc, tape.Node_Index(v))
+		if .Alias in rflags[i] {
+			i = u32(tape.node_after(&raw_doc, tape.Node_Index(i))) - 1
+			continue
 		}
-		if !has_active { continue }
-
-		mm := Merge_Map {
-			raw_lo        = raw_doc.nodes[i].lo,
-			true_lo       = rlo[i],
-			true_hi       = rhi[i],
-			explicit_keys = make(map[u64]struct{}, 8, cx.a) or_return,
-			source_keys   = make(map[string]struct{}, 8, cx.a) or_return,
-		}
+		if raw_doc.nodes[i].kind != .Object { continue }
+		end := u32(tape.node_after(&raw_doc, tape.Node_Index(i)))
+		active := false
+		mm: Merge_Map
+		ma_lo := len(maliases)
 		pcol := column_of(cx.src, rlo[i])
 		for j := i + 1; j < end; {
 			k, v := j, j + 1
 			kn, vn := raw_doc.nodes[k], raw_doc.nodes[v]
 			is_merge := false
-			if (kn.kind == .String || kn.kind == .Plain) && kn.n == 2 && text_style_of(kn.spelling) == .Plain && cx.src[kn.lo] == '<' && cx.src[kn.lo + 1] == '<' {
+			if (kn.kind == .String || kn.kind == .Plain) && kn.n == 2 && tape.text_style(kn.spelling) == .Plain && cx.src[kn.lo] == '<' && cx.src[kn.lo + 1] == '<' {
 				if vn.kind == .Object {
 					is_merge = true
-					collect_src_obj(cx, &raw_doc, v, rflags, mm.raw_lo, .Flow in rflags[i], pcol, &mm.source_keys, &maliases) or_return
 				} else if vn.kind == .Array && vn.n > 1 {
 					all_obj := true
-					for e := v + 1; e < v + vn.n; e += subtree_len(&raw_doc, tape.Node_Index(e)) {
+					for e := v + 1; e < u32(tape.node_after(&raw_doc, tape.Node_Index(v))); e = u32(tape.node_after(&raw_doc, tape.Node_Index(e))) {
 						if raw_doc.nodes[e].kind != .Object { all_obj = false; break }
 					}
-					if all_obj {
-						is_merge = true
-						for e := v + 1; e < v + vn.n; e += subtree_len(&raw_doc, tape.Node_Index(e)) {
-							collect_src_obj(cx, &raw_doc, e, rflags, mm.raw_lo, .Flow in rflags[v], pcol, &mm.source_keys, &maliases) or_return
+					is_merge = all_obj
+				}
+				if is_merge {
+					if !active {
+						active = true
+						mm = Merge_Map{
+							raw_lo        = raw_doc.nodes[i].lo,
+							true_lo       = rlo[i],
+							true_hi       = rhi[i],
+							explicit_keys = make(map[u64]struct{}, 8, cx.a) or_return,
+							source_keys   = make(map[string]struct{}, 8, cx.a) or_return,
+						}
+					}
+					if vn.kind == .Object {
+						collect_src_obj(cx.a, &raw_doc, v, rflags, .Flow in rflags[i], pcol, &mm.source_keys, &maliases) or_return
+					} else {
+						for e := v + 1; e < u32(tape.node_after(&raw_doc, tape.Node_Index(v))); e = u32(tape.node_after(&raw_doc, tape.Node_Index(e))) {
+							collect_src_obj(cx.a, &raw_doc, e, rflags, .Flow in rflags[v], pcol, &mm.source_keys, &maliases) or_return
 						}
 					}
 				}
 			}
-			if !is_merge {
+			if !is_merge && active {
 				if _, merr := map_insert(&mm.explicit_keys, kn.lo, struct{}{}); merr != nil { return merr }
 			}
-			j = v + subtree_len(&raw_doc, tape.Node_Index(v))
+			j = u32(tape.node_after(&raw_doc, tape.Node_Index(v)))
 		}
-		append(&mmaps, mm) or_return
+		if active {
+			// Backfill explicit keys seen before the first `<<:`.
+			for j := i + 1; j < end; {
+				k, v := j, j + 1
+				kn := raw_doc.nodes[k]
+				if !((kn.kind == .String || kn.kind == .Plain) && kn.n == 2 && tape.text_style(kn.spelling) == .Plain && cx.src[kn.lo] == '<' && cx.src[kn.lo + 1] == '<') {
+					if _, merr := map_insert(&mm.explicit_keys, kn.lo, struct{}{}); merr != nil { return merr }
+				}
+				j = u32(tape.node_after(&raw_doc, tape.Node_Index(v)))
+			}
+			// Stash `raw_lo` temporarily in `owner_node`? Better: resolve via `merge_by_lo` in `build_geometry`.
+			// Use `owner_node` = index of `mm` in `mmaps` temporarily, resolved in `build_geometry`!
+			mm_idx := u32(len(mmaps))
+			for mi := ma_lo; mi < len(maliases); mi += 1 {
+				maliases[mi].owner_node = mm_idx
+			}
+			append(&mmaps, mm) or_return
+		}
 	}
 	cx.merge_maps = mmaps[:]
 	cx.merge_aliases = maliases[:]
@@ -167,35 +170,38 @@ collect_merge_info :: proc(cx: ^Cx) -> Edit_Error {
 }
 
 @(private = "file")
-build_geometry_alloc :: #force_no_inline proc(cx: ^Cx, n: int, has_anchors, has_merges: bool) -> Edit_Error {
+build_geometry_alloc :: #force_no_inline proc(cx: ^Cx, n: int, has_anchors, has_merges: bool) -> (last: []u32, err: edit.Error) {
 	cx.parent = make([]u32, n, cx.a) or_return
-	cx.last = make([]u32, n, cx.a) or_return
+	last = make([]u32, n, cx.a) or_return
 	cx.lo = make([]u64, n, cx.a) or_return
 	cx.hi = make([]u64, n, cx.a) or_return
 	cx.flags = make([]Node_Flags, n, cx.a) or_return
 	cx.dead = make([]bool, n, cx.a) or_return
 	if has_anchors {
 		cx.anchor_of = make([]u32, n, cx.a) or_return
-		slice.fill(cx.anchor_of, NIL)
+		slice.fill(cx.anchor_of, u32(tape.NO_NODE))
 	}
 	if has_merges {
 		cx.merge_of = make([]i32, n, cx.a) or_return
 		slice.fill(cx.merge_of, i32(-1))
 	}
-	return nil
+	return last, nil
 }
 
 @(private)
-build_geometry :: proc(cx: ^Cx) -> Edit_Error {
+build_geometry :: proc(cx: ^Cx) -> edit.Error {
 	doc, nodes := cx.doc, cx.doc.nodes
 	n := len(nodes)
 	has_merges := len(cx.merge_maps) > 0
 	has_anchors := .Anchor in doc.present || .Alias in doc.present
-	build_geometry_alloc(cx, n, has_anchors, has_merges) or_return
+	last := build_geometry_alloc(cx, n, has_anchors, has_merges) or_return
 
 	merge_by_lo: map[u64]i32
+	merge_owner_nodes: []u32
 	if has_merges {
 		merge_by_lo = make(map[u64]i32, len(cx.merge_maps), cx.a) or_return
+		merge_owner_nodes = make([]u32, len(cx.merge_maps), cx.a) or_return
+		slice.fill(merge_owner_nodes, u32(tape.NO_NODE))
 		for mm, idx in cx.merge_maps {
 			if _, merr := map_insert(&merge_by_lo, mm.raw_lo, i32(idx)); merr != nil { return merr }
 		}
@@ -208,14 +214,14 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 	Open :: struct { id, end: u32 }
 	stack := make([dynamic]Open, 0, 16, cx.a) or_return
 	fi := 0
-	copy_end, last_node := u32(0), NIL
+	copy_end, last_node := u32(0), u32(tape.NO_NODE)
 	last_lo, last_end := u64(0), u64(0)
 	for i in 0 ..< n {
 		for len(stack) > 0 && u32(i) >= stack[len(stack) - 1].end { pop(&stack) }
-		p := stack[len(stack) - 1].id if len(stack) > 0 else NIL
-		cx.parent[i], cx.last[i] = p, NIL
-		if p != NIL {
-			cx.last[p] = u32(i)
+		p := stack[len(stack) - 1].id if len(stack) > 0 else u32(tape.NO_NODE)
+		cx.parent[i], last[i] = p, u32(tape.NO_NODE)
+		if p != u32(tape.NO_NODE) {
+			last[p] = u32(i)
 			if .Flow in cx.flags[p] { cx.flags[i] += {.Flow} }
 			if .Merged_Member in cx.flags[p] { cx.flags[i] += {.Merged_Member} }
 		}
@@ -241,13 +247,13 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 			}
 		}
 		is_merged_key := false
-		if has_merges && u32(i) >= copy_end && p != NIL && cx.merge_of[p] >= 0 && nd.role == .Key {
+		if has_merges && u32(i) >= copy_end && p != u32(tape.NO_NODE) && cx.merge_of[p] >= 0 && nd.role == .Key {
 			mm := &cx.merge_maps[cx.merge_of[p]]
 			if !(nd.lo in mm.explicit_keys) {
 				is_merged_key = true
 				cx.flags[i] += {.Merged_Member}
 				if i + 1 < n {
-					val_end := u32(i + 1) + subtree_len(doc, tape.Node_Index(i + 1))
+					val_end := u32(tape.node_after(doc, tape.Node_Index(i + 1)))
 					for j in u32(i + 1) ..< val_end { cx.flags[j] += {.Merged_Member} }
 					copy_end = val_end
 				}
@@ -259,7 +265,7 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 			if has_anchors {
 				if anch, found := anchor_by_pos[[2]u64{nd.lo, u64(nd.kind)}]; found { cx.anchor_of[i] = anch }
 			}
-			copy_end = u32(i) + subtree_len(doc, tape.Node_Index(i))
+			copy_end = u32(tape.node_after(doc, tape.Node_Index(i)))
 			last_end = max(last_end, hi)
 		case nd.role == .Key && (nd.lo < last_lo || nd.lo == last_lo && (last_node != p || u32(i) != p + 1)):
 			cx.flags[i] += {.Alias}
@@ -279,7 +285,7 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 				if props_end > 0 && props_end >= lo {
 					lo, hi = props_end, props_end
 					cx.flags[i] += {.After_Props}
-				} else if p != NIL && nodes[p].kind == .Object && nd.role == .Value && lo < cx.hi[i - 1] {
+				} else if p != u32(tape.NO_NODE) && nodes[p].kind == .Object && nd.role == .Value && lo < cx.hi[i - 1] {
 					lo, hi = cx.hi[i - 1], cx.hi[i - 1]
 				}
 			}
@@ -291,9 +297,10 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 					if has_merges {
 						if midx, is_m := merge_by_lo[nd.lo]; is_m {
 							cx.merge_of[i] = midx
+							merge_owner_nodes[midx] = u32(i)
 							lo = cx.merge_maps[midx].true_lo
 							hi = cx.merge_maps[midx].true_hi
-							if is_flow(doc, nd) { cx.flags[i] += {.Bracket, .Flow} }
+							if is_flow(nd) { cx.flags[i] += {.Bracket, .Flow} }
 							last_end = max(last_end, hi)
 							append(&stack, Open{u32(i), u32(i) + nd.n}) or_return
 							cx.lo[i], cx.hi[i] = lo, hi
@@ -301,7 +308,7 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 						}
 					}
 					lo = nd.lo
-					if is_flow(doc, nd) {
+					if is_flow(nd) {
 						cx.flags[i] += {.Bracket, .Flow}
 						hi = flow_close_end(cx.src, lo)
 					} else if i + 1 < n {
@@ -309,7 +316,7 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 					}
 				} else {
 					lo = nd.lo
-					if is_flow(doc, nd) {
+					if is_flow(nd) {
 						cx.flags[i] += {.Bracket, .Flow}
 						hi = flow_close_end(cx.src, lo)
 					}
@@ -320,7 +327,13 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 		cx.lo[i], cx.hi[i] = lo, hi
 	}
 	for i := n - 1; i >= 0; i -= 1 {
-		if is_block(cx, u32(i)) && (!has_merges || cx.merge_of[i] < 0) { cx.hi[i] = cx.hi[cx.last[i]] if cx.last[i] != NIL else cx.lo[i] }
+		if is_block(cx, u32(i)) && (!has_merges || cx.merge_of[i] < 0) { cx.hi[i] = cx.hi[last[i]] if last[i] != u32(tape.NO_NODE) else cx.lo[i] }
+	}
+	if has_merges {
+		for &ma in cx.merge_aliases {
+			mm_idx := ma.owner_node
+			ma.owner_node = merge_owner_nodes[mm_idx] if int(mm_idx) < len(merge_owner_nodes) else u32(tape.NO_NODE)
+		}
 	}
 	return nil
 }
@@ -369,7 +382,7 @@ key_start :: proc "contextless" (doc: ^tape.Document, src: []u8, j: u32, lo: u64
 		if q > 0 && src[q - 1] == '?' { return q - 1 }
 	}
 	for {
-		k := lead_end(src, at)
+		k := edit.trim_left_hws(src, at)
 		if k == at { return at }
 		t := k
 		for t > 0 && !kernel.is_ws(src[t - 1]) { t -= 1 }

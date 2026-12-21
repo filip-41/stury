@@ -113,6 +113,12 @@ line_indent :: proc "contextless" (src: []u8, pos: u64) -> string {
 	return string(src[ls:skip_hws(src, ls, u64(len(src)))])
 }
 
+// Returns the raw source byte span `[lo, hi)` of `tok`, including delimiter bytes reported by `bounds_fn`.
+token_raw_span :: #force_inline proc "contextless" (src: []u8, tok: tape.Token, bounds_fn: proc "contextless" ([]u8, tape.Token) -> (u8, u8)) -> (lo, hi: u64) {
+	head, tail := bounds_fn(src, tok)
+	return tok.lo - u64(head), tok.lo + u64(tok.n) + u64(tail)
+}
+
 // If `src[floor:lo]` ends with a line-terminated blank line, returns its start offset and `true`.
 // When `strict_floor` is true, requires the blank line to begin strictly after `floor`.
 preceded_by_blank_line :: proc "contextless" (src: []u8, lo: u64, floor: u64 = 0, strict_floor := false) -> (line_lo: u64, ok: bool) #no_bounds_check {
@@ -318,14 +324,14 @@ base_delta_status :: proc "contextless" (d: ^Container_Delta, key: string, idx: 
 }
 
 @(require_results)
-comment_delete_span :: proc "contextless" (src: []u8, lo, hi: u64, inline: bool, min_lo: u64 = 0) -> (u64, u64) {
+comment_delete_span :: proc "contextless" (src: []u8, lo, hi: u64, inline: bool, min_lo: u64 = 0, max_hi: u64 = 0) -> (u64, u64) {
 	if inline {
 		return trim_left_hws(src, lo), hi
 	}
 	line_lo := max(line_start(src, lo), min_lo)
 	if skip_hws(src, line_lo, lo) == lo {
 		q := hi
-		n := u64(len(src))
+		n := max_hi if max_hi > 0 && max_hi < u64(len(src)) else u64(len(src))
 		for q < n && (src[q] == ' ' || src[q] == '\t') {
 			q += 1
 		}
@@ -337,6 +343,46 @@ comment_delete_span :: proc "contextless" (src: []u8, lo, hi: u64, inline: bool,
 		}
 	}
 	return lo, hi
+}
+
+// Emits delete splices for all comment facts in `facts` (skipping `skip_span` when non-empty).
+// `inline_mode`: `0` = false, `1` = true, `-1` = `!first_on_line(src, f.lo)`.
+strip_comments :: proc(splices: ^[dynamic]Splice, src: []u8, facts: []tape.Fact, inline_mode: int, base_node: tape.Node_Index, skip_span := Byte_Range{}) -> (stripped: bool, err: Error) {
+	for f in facts {
+		if f.kind not_in tape.COMMENTS {
+			continue
+		}
+		if skip_span.hi > skip_span.lo && f.lo >= skip_span.lo && f.lo < skip_span.hi {
+			continue
+		}
+		inline := inline_mode > 0 || (inline_mode < 0 && !first_on_line(src, f.lo))
+		lo, hi := comment_delete_span(src, f.lo, f.lo + u64(f.n), inline)
+		push_splice(splices, lo, hi, base_node = f.node if base_node == tape.NO_NODE else base_node, full_rewalk = true) or_return
+		stripped = true
+	}
+	return stripped, nil
+}
+
+// Appends `text` to `out`, replacing `\n` with `eol` and inserting `indent` after each line break
+// (and after a trailing `\n` when `indent_trailing` is true).
+append_reflow_lines :: proc(out: ^[dynamic]u8, text: []u8, eol: string, indent: []u8, indent_trailing := true) -> runtime.Allocator_Error {
+	if len(indent) == 0 && eol == "\n" {
+		append(out, ..text) or_return
+		return nil
+	}
+	start := 0
+	for i := 0; i < len(text); i += 1 {
+		if text[i] == '\n' {
+			append(out, ..text[start:i]) or_return
+			append(out, eol) or_return
+			if len(indent) > 0 && (indent_trailing || i + 1 < len(text)) {
+				append(out, ..indent) or_return
+			}
+			start = i + 1
+		}
+	}
+	append(out, ..text[start:]) or_return
+	return nil
 }
 
 // Callbacks and configuration for `run_text_commit`.
@@ -356,7 +402,6 @@ Text_Composer :: struct {
 	user:               rawptr,
 }
 
-@(private)
 Saved_Node_Facts :: struct {
 	h:         Handle,
 	old_facts: [dynamic]Fact_Override,
@@ -396,7 +441,6 @@ hide_preserved_comments :: proc(ov: ^Overlay, saved: ^[dynamic]Saved_Node_Facts,
 	return nil
 }
 
-@(private)
 restore_node_facts :: proc(ov: ^Overlay, saved: []Saved_Node_Facts) {
 	for sf in saved {
 		if n, ok := get_node(ov, sf.h); ok {
@@ -502,6 +546,14 @@ make_deleted_flags :: proc(items: []$T, allocator: runtime.Allocator) -> (flags:
 	return flags, nil
 }
 
+// Validates a container reorder permutation against `items` (reading each item's `.deleted` flag).
+@(require_results)
+validate_delta_order :: proc(order: []u32, items: []$T, insert_count: int, allocator: runtime.Allocator) -> Error {
+	deleted_flags := make_deleted_flags(items, allocator) or_return
+	defer delete(deleted_flags, allocator)
+	return validate_order(order, deleted_flags, insert_count, allocator)
+}
+
 @(require_results)
 collect_base_facts :: proc(doc: ^tape.Document, node: tape.Node_Index, kind: tape.Fact_Kind, allocator: runtime.Allocator) -> (existing: [dynamic]tape.Fact, err: runtime.Allocator_Error) {
 	existing = make([dynamic]tape.Fact, 0, 4, allocator) or_return
@@ -597,8 +649,24 @@ validate_comment_lines :: proc "contextless" (lines: []string, inline: bool, nod
 	return nil
 }
 
+// Walks backward from `item_ls` through contiguous `#`-comment lines staying `>= bound`.
+comment_head :: proc "contextless" (src: []u8, item_ls, bound: u64) -> (head_lo, head_hash: u64) #no_bounds_check {
+	head_lo, head_hash = item_ls, item_ls
+	for head_lo > bound {
+		prev_ls := line_start(src, head_lo - 1)
+		if prev_ls < bound {
+			break
+		}
+		if pq := skip_hws(src, prev_ls, head_lo); pq < head_lo && src[pq] == '#' {
+			head_lo, head_hash = prev_ls, pq
+		} else {
+			break
+		}
+	}
+	return head_lo, head_hash
+}
+
 // Appends `lines` as prefixed comment lines using `indent`, `prefix`, optional `padded` space, and `eol`.
-@(private)
 append_comment_lines :: proc(
 	out: ^[dynamic]u8,
 	lines: []string,
@@ -606,17 +674,25 @@ append_comment_lines :: proc(
 	prefix: string,
 	indent: []u8,
 	eol: string,
+	ended := true,
+	indent_first := true,
+	pad_trim_space := false,
 ) -> runtime.Allocator_Error {
-	for fl in lines {
-		if len(indent) > 0 {
+	for fl, k in lines {
+		if k > 0 && !ended {
+			append(out, eol) or_return
+		}
+		if (indent_first || k > 0) && len(indent) > 0 {
 			append(out, ..indent) or_return
 		}
 		append(out, prefix) or_return
-		if padded && len(fl) > 0 {
+		if padded && len(fl) > 0 && (!pad_trim_space || fl[0] != ' ') {
 			append(out, ' ') or_return
 		}
 		append(out, fl) or_return
-		append(out, eol) or_return
+		if ended {
+			append(out, eol) or_return
+		}
 	}
 	return nil
 }
@@ -678,6 +754,45 @@ extract_point_splices_suffix :: proc(
 // Emits one `edit.Move` splice reordering line-owned `items` and inserted `ins_texts` according to `slots`.
 // When `last_survived` is true, any point splices at the end of the last item (e.g. EOF inline edits)
 // are extracted and carried alongside the last item in its new position. Buffers live in `scratch`.
+Base_Member :: struct {
+	kn, vn: tape.Node_Index,
+	is_obj: bool,
+}
+
+// Collects direct object members of `container`.
+// Note: `has_dups` is meaningful only when `dups != .Group` (`tape.children(..., .Group)` always sets `c.once = true`).
+@(require_results)
+collect_base_members :: proc(
+	doc: ^tape.Document,
+	container: tape.Node_Index,
+	scratch: runtime.Allocator,
+	dups := tape.Duplicates.Default,
+	bail_on_dups := false,
+) -> (list: [dynamic]Base_Member, has_dups: bool, err: Error) {
+	list.allocator = scratch
+	r := tape.Reader{doc = doc}
+	c, p, cerr := tape.children(r, container, scratch, dups)
+	if cerr != nil {
+		return nil, false, cerr
+	}
+	if p != .Found {
+		return list, false, nil
+	}
+	defer tape.destroy_children(&c)
+	has_dups = !c.once
+	if bail_on_dups && has_dups {
+		return list, true, nil
+	}
+	for {
+		kn, vn, np := tape.next_child(r, &c, dups)
+		if np != .Found {
+			break
+		}
+		append(&list, Base_Member{kn = kn, vn = vn, is_obj = doc.nodes[vn].kind == .Object}) or_return
+	}
+	return list, has_dups, nil
+}
+
 @(require_results)
 emit_line_reorder_moves :: proc(
 	src: []u8,
@@ -690,6 +805,7 @@ emit_line_reorder_moves :: proc(
 	splices: ^[dynamic]Splice,
 	scratch: runtime.Allocator,
 	base_to_item: []int = nil,
+	leading_text: []u8 = nil,
 ) -> Error {
 	if len(items) == 0 {
 		return nil
@@ -701,7 +817,10 @@ emit_line_reorder_moves :: proc(
 		has_eof = extract_point_splices_suffix(splices, move_hi, &eof_buf) or_return
 	}
 
-	moves := make([dynamic]Move, 0, len(slots) * 2 + 2, scratch) or_return
+	moves := make([dynamic]Move, 0, len(slots) * 2 + 3, scratch) or_return
+	if len(leading_text) > 0 {
+		append(&moves, Move{text = leading_text, written = true}) or_return
+	}
 	prev_no_nl := false
 	for sr in slots {
 		if prev_no_nl {

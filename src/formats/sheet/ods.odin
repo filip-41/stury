@@ -79,28 +79,15 @@ ods_parse :: proc(
 				delete(names)
 				delete(states)
 			}
-			ods_collect_table_names(content_bytes, styles_bytes, &names, &states, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+			want_dn := sopts.sheet if sopts.selector == .Defined_Name else ""
+			dn_addr, dn_base, found_dn := ods_collect_table_names(content_bytes, styles_bytes, &names, &states, want_dn, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+			defer delete(dn_addr, allocator)
+			defer delete(dn_base, allocator)
 
-			pick_sheet :: proc(names: []string, states: []Sheet_State, sh_name: string, has_sh: bool, skip_hidden: bool) -> (idx: int, ok: bool) {
-				if has_sh {
-					idx, ok = select_sheet_index(names, sh_name)
-				} else if skip_hidden {
-					for stt, i in states {
-						if stt == .Visible { return i, true }
-					}
-					return -1, false
-				} else if len(names) > 0 {
-					return 0, true
-				}
-				if !ok || (skip_hidden && states[idx] != .Visible) {
-					return -1, false
-				}
-				return idx, true
-			}
-
+			skip_hidden := .Skip_Hidden_Sheets in sopts.flags
 			switch sopts.selector {
 			case .Sheet:
-				idx, ok := pick_sheet(names[:], states[:], sopts.sheet, sopts.sheet != "", .Skip_Hidden_Sheets in sopts.flags)
+				idx, ok := pick_sheet_state(names[:], states[:], sopts.sheet, sopts.sheet != "", skip_hidden)
 				if !ok { return fault_at(0, .Sheet_Not_Found) }
 				target_idx = idx
 			case .Range:
@@ -111,7 +98,7 @@ ods_parse :: proc(
 					sh_name, has_sh, clo, chi, rlo, rhi, rok = parse_ods_cell_range(sopts.sheet, &sh_buf)
 				}
 				if !rok { return tape.Bad_Option{"sheet"} }
-				idx, ok := pick_sheet(names[:], states[:], sh_name, has_sh, .Skip_Hidden_Sheets in sopts.flags)
+				idx, ok := pick_sheet_state(names[:], states[:], sh_name, has_sh, skip_hidden)
 				if !ok { return fault_at(0, .Sheet_Not_Found) }
 				target_idx = idx
 				target_col_offset = u32(clo)
@@ -120,21 +107,16 @@ ods_parse :: proc(
 				target_row_hi = rhi
 			case .Defined_Name:
 				if len(sopts.sheet) == 0 { return tape.Bad_Option{"sheet"} }
-				addr, base_addr, found_dn := ods_find_named_range(content_bytes, sopts.sheet, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
-				defer delete(addr, allocator)
-				defer delete(base_addr, allocator)
 				if !found_dn { return fault_at(0, .Sheet_Not_Found) }
 				sh_buf := make([dynamic]u8, allocator)
 				defer delete(sh_buf)
-				sh_name, has_sh, clo, chi, rlo, rhi, rok := parse_ods_cell_range(addr, &sh_buf)
+				sh_name, has_sh, clo, chi, rlo, rhi, rok := parse_ods_cell_range(dn_addr, &sh_buf)
 				if !rok { return fault_at(0, .Sheet_Not_Found) }
-				if !has_sh && len(base_addr) > 0 {
-					bsh, has_bsh, _, _, _, _, bok := parse_ods_cell_range(base_addr, &sh_buf)
-					if bok && has_bsh {
-						sh_name, has_sh = bsh, true
-					}
+				if !has_sh && len(dn_base) > 0 {
+					bsh, has_bsh, _, _, _, _, bok := parse_ods_cell_range(dn_base, &sh_buf)
+					if bok && has_bsh { sh_name, has_sh = bsh, true }
 				}
-				idx, ok := pick_sheet(names[:], states[:], sh_name, has_sh, .Skip_Hidden_Sheets in sopts.flags)
+				idx, ok := pick_sheet_state(names[:], states[:], sh_name, has_sh, skip_hidden)
 				if !ok { return fault_at(0, .Sheet_Not_Found) }
 				target_idx = idx
 				target_col_offset = u32(clo)
@@ -171,7 +153,6 @@ ods_parse :: proc(
 			wb.tolerated = true
 		}
 	}
-	found_tables := 0
 	tol := ods_parse_content_xml(
 		content_bytes,
 		wb,
@@ -180,7 +161,6 @@ ods_parse :: proc(
 		sopts.no_header,
 		target_idx,
 		&extra,
-		&found_tables,
 		opts.budget,
 		max_depth,
 		lax_utf8,
@@ -196,26 +176,33 @@ ods_parse :: proc(
 	return nil
 }
 
-// Collects table names and visibility states in document order. Hidden states come from
-// `styles.xml` and `content.xml` table styles with `table:display="false"`.
+// Collects table names and visibility states in document order, and optionally captures the
+// first matching named range/expression (`want_dn`, ASCII case-insensitive) in the same pass.
 @(private = "file", require_results)
 ods_collect_table_names :: proc(
 	xml_bytes: []u8,
 	styles_bytes: []u8,
 	names: ^[dynamic]string,
 	states: ^[dynamic]Sheet_State,
+	want_dn: string,
 	max_depth: u64,
 	lax_utf8: bool,
 	steps: ^u64,
 	step_limit: u64,
 	allocator: runtime.Allocator,
-) -> tape.Error {
+) -> (dn_addr, dn_base: string, found_dn: bool, err: tape.Error) {
 	xr: Xml_Reader
 	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
 	defer xml_reader_destroy(&xr)
+	defer if err != nil {
+		delete(dn_addr, allocator)
+		delete(dn_base, allocator)
+	}
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
+	name_buf := make([dynamic]u8, allocator)
+	defer delete(name_buf)
 
 	styles: Ods_Style_State
 	ods_style_init(&styles, false, false, allocator)
@@ -229,7 +216,7 @@ ods_collect_table_names :: proc(
 	for {
 		tok := xml_next(&xr) or_return
 		if tok.kind == .Eof {
-			return nil
+			return dn_addr, dn_base, found_dn, nil
 		}
 		#partial switch tok.kind {
 		case .Start_Elem:
@@ -246,16 +233,34 @@ ods_collect_table_names :: proc(
 				if cur_depth == ss_depth + 1 {
 					nm, is_hidden := ods_parse_table_attrs(xml_attrs(&xr), &styles.hidden_sheets, &scratch) or_return
 					stt := Sheet_State.Hidden if is_hidden else Sheet_State.Visible
-					cloned, cerr := strings.clone(nm, allocator)
-					if cerr != nil { return cerr }
+					cloned := strings.clone(nm, allocator) or_return
 					if _, aerr := append(names, cloned); aerr != nil {
 						delete(cloned, allocator)
-						return aerr
+						return "", "", false, aerr
 					}
-					if _, aerr := append(states, stt); aerr != nil {
-						return aerr
-					}
+					append(states, stt) or_return
 				}
+			} else if len(want_dn) > 0 && !found_dn && (loc == "named-range" || loc == "named-expression") {
+				attrs := xml_attrs(&xr)
+				na, has_n := ods_find_attr(attrs, "table:name", "name")
+				if !has_n { continue }
+				nm := xml_attr_value(na, &name_buf) or_return
+				if !spell.ascii_eq_fold(nm, want_dn) { continue }
+				va: Xml_Attr
+				has_v: bool
+				if loc == "named-range" {
+					va, has_v = ods_find_attr(attrs, "table:cell-range-address", "cell-range-address")
+				} else {
+					va, has_v = ods_find_attr(attrs, "table:expression", "expression")
+				}
+				if !has_v { continue }
+				val_s := xml_attr_value(va, &scratch) or_return
+				dn_addr = strings.clone(val_s, allocator) or_return
+				if ba, has_b := ods_find_attr(attrs, "table:base-cell-address", "base-cell-address"); has_b {
+					bs := xml_attr_value(ba, &scratch) or_return
+					dn_base = strings.clone(bs, allocator) or_return
+				}
+				found_dn = true
 			}
 		case .End_Elem:
 			ods_style_end(&styles, xr.depth) or_return
@@ -298,42 +303,11 @@ parse_ods_cell_range :: proc(
 		start := 0
 		if p[0] == '$' { start = 1 }
 		if start < len(p) && p[start] == '\'' {
-			i := start + 1
-			has_escaped := false
-			found_end := false
-			for i < len(p) {
-				if p[i] == '\'' {
-					if i + 1 < len(p) && p[i + 1] == '\'' {
-						has_escaped = true
-						i += 2
-						continue
-					}
-					found_end = true
-					break
-				}
-				i += 1
-			}
-			if !found_end || i + 1 >= len(p) || p[i + 1] != '.' {
+			sn, r, qok := parse_quoted_sheet_prefix(p[start:], '.', sheet_buf)
+			if !qok || len(r) == 0 {
 				return "", false, "", false
 			}
-			inner := p[start + 1:i]
-			if has_escaped && sheet_buf != nil {
-				clear(sheet_buf)
-				k := 0
-				for k < len(inner) {
-					if inner[k] == '\'' && k + 1 < len(inner) && inner[k + 1] == '\'' {
-						if _, aerr := append(sheet_buf, '\''); aerr != nil { return "", false, "", false }
-						k += 2
-					} else {
-						if _, aerr := append(sheet_buf, inner[k]); aerr != nil { return "", false, "", false }
-						k += 1
-					}
-				}
-				sh = string(sheet_buf[:])
-			} else {
-				sh = inner
-			}
-			return sh, len(sh) > 0, p[i + 2:], i + 2 < len(p)
+			return sn, len(sn) > 0, r, true
 		}
 		if dot := strings.index_byte(p, '.'); dot >= 0 {
 			name := p[start:dot]
@@ -396,64 +370,6 @@ ods_range_sheet_name :: proc(raw: string, buf: ^[dynamic]u8) -> string {
 	return sh_part
 }
 
-// Scans `<table:named-expressions>` in ODS `content.xml` for a named range or named expression
-// matching `target_name` (ASCII case-insensitive).
-@(private = "file", require_results)
-ods_find_named_range :: proc(
-	xml_bytes: []u8,
-	target_name: string,
-	max_depth: u64,
-	lax_utf8: bool,
-	steps: ^u64,
-	step_limit: u64,
-	allocator: runtime.Allocator,
-) -> (addr, base_addr: string, found: bool, err: tape.Error) {
-	xr: Xml_Reader
-	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
-	defer xml_reader_destroy(&xr)
-
-	scratch := make([dynamic]u8, allocator)
-	defer delete(scratch)
-	name_buf := make([dynamic]u8, allocator)
-	defer delete(name_buf)
-
-	for {
-		tok := xml_next(&xr) or_return
-		if tok.kind == .Eof {
-			return "", "", false, nil
-		}
-		if tok.kind != .Start_Elem { continue }
-		loc := xml_tok_local(tok)
-		if loc != "named-range" && loc != "named-expression" { continue }
-		attrs := xml_attrs(&xr)
-		na, has_n := ods_find_attr(attrs, "table:name", "name")
-		if !has_n { continue }
-		nm := xml_attr_value(na, &name_buf) or_return
-		if !spell.ascii_eq_fold(nm, target_name) { continue }
-		va: Xml_Attr
-		has_v: bool
-		if loc == "named-range" {
-			va, has_v = ods_find_attr(attrs, "table:cell-range-address", "cell-range-address")
-		} else {
-			va, has_v = ods_find_attr(attrs, "table:expression", "expression")
-		}
-		if !has_v { continue }
-		val_s := xml_attr_value(va, &scratch) or_return
-		addr_c := strings.clone(val_s, allocator) or_return
-		base_c := ""
-		if ba, has_b := ods_find_attr(attrs, "table:base-cell-address", "base-cell-address"); has_b {
-			bs := xml_attr_value(ba, &scratch) or_return
-			var_c, cerr := strings.clone(bs, allocator)
-			if cerr != nil {
-				delete(addr_c, allocator)
-				return "", "", false, cerr
-			}
-			base_c = var_c
-		}
-		return addr_c, base_c, true, nil
-	}
-}
-
 @(private = "file")
 Ods_Range_Bounds :: struct {
 	col_offset: u32,
@@ -481,7 +397,6 @@ ods_parse_content_xml :: proc(
 	no_header: bool,
 	target_idx: int,
 	extra: ^Ods_Parse_Extra,
-	found_tables: ^int,
 	budget: tape.Budget,
 	max_depth: u64,
 	lax_utf8: bool,
@@ -524,6 +439,7 @@ ods_parse_content_xml :: proc(
 		node_cell_cap = min(node_cell_cap, u64(budget.nodes))
 	}
 	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
+	exp_limit := budget.expansion if budget.expansion > 0 else tape.default_expansion(u64(len(xml_bytes)))
 	total_cells := u64(0)
 	text_expanded := u64(0)
 
@@ -719,7 +635,6 @@ ods_parse_content_xml :: proc(
 				} else if loc == "table" && cur_depth == ss_depth + 1 {
 					idx := table_idx
 					table_idx += 1
-					found_tables^ = table_idx
 					if all_sheets || idx == target_idx {
 						nm, is_hidden := ods_parse_table_attrs(xml_attrs(&xr), &styles.hidden_sheets, &scratch) or_return
 						sheet_state := Sheet_State.Hidden if is_hidden else Sheet_State.Visible
@@ -899,10 +814,9 @@ ods_parse_content_xml :: proc(
 
 			// Inside `<table:table-cell>`.
 			if in_annot {
-				ods_cell_text_start(&annot_text, &xr, tok, loc, annot_depth, &scratch, &text_expanded, mem_limit, budget) or_return
+				ods_cell_text_start(&annot_text, &xr, tok, loc, annot_depth, &scratch, &text_expanded, mem_limit, exp_limit) or_return
 			} else {
-				cur_d := xr.depth + (1 if tok.self_closing else 0)
-				if loc == "annotation" && cur_d == cell_depth + 1 {
+				if loc == "annotation" {
 					if !tok.self_closing {
 						in_annot = true
 						annot_depth = xr.depth
@@ -910,7 +824,7 @@ ods_parse_content_xml :: proc(
 					}
 				} else {
 					if !has_val_attr {
-						ods_cell_text_start(&cell_text, &xr, tok, loc, cell_depth, &scratch, &text_expanded, mem_limit, budget) or_return
+						ods_cell_text_start(&cell_text, &xr, tok, loc, cell_depth, &scratch, &text_expanded, mem_limit, exp_limit) or_return
 					}
 					if len(loc) == 1 && loc[0] == 'a' && !extra.cell_has_link {
 						record_ods_link(xml_attrs(&xr), extra, &scratch) or_return

@@ -251,6 +251,10 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		r := run_tok("a\r\nb\rc\xe2\x82d\xff<x y='\r\n\xc0'>")
 		expect_toks(t, r, "Character \"a\\nb\\nc\uFFFDd\uFFFD\"", "StartTag \"x\" {\"y\"=\"\\n\uFFFD\"}")
 		testing.expect_value(t, len(r.errors), 0)
+
+		// `decode_room` guards 32-bit overflow (G033-F03).
+		big_room := html.internal_decode_room({n = 800_000_000})
+		testing.expect(t, big_room < 0 when size_of(int) == 4 else big_room == 2_400_000_000)
 	}
 
 	@(test)

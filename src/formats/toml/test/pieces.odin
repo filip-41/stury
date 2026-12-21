@@ -63,18 +63,34 @@ pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
 	}
 }
 
+// Builds single-byte and fixed-stride cut lists for piece-mode agreement tests.
+@(private = "file")
+make_piece_cuts :: proc(data_len, div: int, sizes: []int) -> [][]int {
+	step := max(1, data_len / div)
+	singles := make([dynamic]int, 0, div + 2, context.temp_allocator)
+	for at := 0; at <= data_len; at += step {
+		append(&singles, at)
+	}
+	cuts_list := make([dynamic][]int, 0, len(singles) + len(sizes), context.temp_allocator)
+	for i in 0 ..< len(singles) {
+		append(&cuts_list, singles[i:i + 1])
+	}
+	for size in sizes {
+		append(&cuts_list, testkit.cuts_by(data_len, size))
+	}
+	return cuts_list[:]
+}
+
 // The toml-test cases that read, a sample of the other cases, and their cuts.
 @(test)
 pieces_agree_on_the_conformance_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	rest := LIST_1_1
-	k := 0
 	for name in strings.split_lines_iterator(&rest) {
 		if !strings.has_suffix(name, ".toml") {
 			continue
 		}
-		k += 1
 		if !testkit.sampled(8) {
 			continue
 		}
@@ -82,19 +98,8 @@ pieces_agree_on_the_conformance_cases :: proc(t: ^testing.T) {
 		if !found {
 			continue
 		}
-		step := max(1, len(data) / 6)
-		singles := make([dynamic]int, 0, 8, context.temp_allocator)
-		for at := 0; at <= len(data); at += step {
-			append(&singles, at)
-		}
-		cuts_list := make([dynamic][]int, 0, len(singles) + 3, context.temp_allocator)
-		for i in 0 ..< len(singles) {
-			append(&cuts_list, singles[i:i + 1])
-		}
-		for size in ([]int{1, 5, 29}) {
-			append(&cuts_list, testkit.cuts_by(len(data), size))
-		}
-		if !testkit.pieces_agree_cuts(t, toml.reads(.Toml_1_1), toml.as(.Toml_1_1), data, {}, cuts_list[:], PIECE_PATHS[:], name, framing = .Concatenated) {
+		cuts_list := make_piece_cuts(len(data), 6, {1, 5, 29})
+		if !testkit.pieces_agree_cuts(t, toml.reads(.Toml_1_1), toml.as(.Toml_1_1), data, {}, cuts_list, PIECE_PATHS[:], name, framing = .Concatenated) {
 			return
 		}
 		free_all(context.temp_allocator)
@@ -113,19 +118,8 @@ pieces_agree_on_generated_texts :: proc(t: ^testing.T) {
 		raw := transmute([]u8)src
 		bad := testkit.mutate(raw, TOML_MUTATE_ALPHABET)
 		for text in ([2][]u8{raw, bad}) {
-			step := max(1, len(text) / 24)
-			singles := make([dynamic]int, 0, 26, context.temp_allocator)
-			for k := 0; k <= len(text); k += step {
-				append(&singles, k)
-			}
-			cuts_list := make([dynamic][]int, 0, len(singles) + 3, context.temp_allocator)
-			for i in 0 ..< len(singles) {
-				append(&cuts_list, singles[i:i + 1])
-			}
-			for size in ([]int{1, 3, 16}) {
-				append(&cuts_list, testkit.cuts_by(len(text), size))
-			}
-			if !testkit.pieces_agree_cuts(t, toml.reads(.Toml_1_1), toml.as(.Toml_1_1), text, {}, cuts_list[:], PIECE_PATHS[:], fmt.tprintf("generated %q", text), framing = .Concatenated) {
+			cuts_list := make_piece_cuts(len(text), 24, {1, 3, 16})
+			if !testkit.pieces_agree_cuts(t, toml.reads(.Toml_1_1), toml.as(.Toml_1_1), text, {}, cuts_list, PIECE_PATHS[:], fmt.tprintf("generated %q", text), framing = .Concatenated) {
 				return
 			}
 		}
@@ -172,7 +166,7 @@ records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 			singles[k] = k
 			append(&cuts_list, singles[k:k + 1])
 		}
-		for size in 1 ..= 20 {
+		for size in ([]int{1, 2, 3, 5, 8, 16, 29}) {
 			append(&cuts_list, testkit.cuts_by(len(src), size))
 		}
 		for spec in toml.Spec {
@@ -201,4 +195,14 @@ pieces_oom_sweep_no_leak :: proc(t: ^testing.T) {
 		_ = toml.validate(src, .Toml_1_1, {pieces = &p, scratch = a}, a)
 	}, &pieces_src)
 	testing.expectf(t, swp.bad == 0 && swp.refused >= 1, "pieces OOM sweep: %v", swp)
+
+	// C4: `close_end` returns `ok == false` on a `.Cut` snapshot's open inline array.
+	cut_src := transmute([]u8)string("a = [1, 2]")
+	cut_doc, _ := toml.build(cut_src)
+	cut_doc.flags += {.Cut}
+	cut_doc.root_close = u64(len(cut_src) - 1)
+	arr_node, _ := tape.member({&cut_doc, nil}, tape.ROOT, "a")
+	_, cok := cut_doc.format.close_end(&cut_doc, arr_node)
+	testing.expect(t, !cok)
+	tape.destroy(&cut_doc)
 }

@@ -209,7 +209,7 @@ resolve_input_files :: proc(
 			list_bytes = raw
 		}
 
-		s := string(list_bytes)
+		s := strings.trim_prefix(string(list_bytes), "\xef\xbb\xbf")
 		nul := bytes.index_byte(list_bytes, 0) >= 0
 		delim := "\x00" if nul else "\n"
 		for line in strings.split_iterator(&s, delim) {

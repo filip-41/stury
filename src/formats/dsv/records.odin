@@ -2,6 +2,7 @@ package dsv
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -14,30 +15,29 @@ import "stury:lib/ops/build"
 // The records of a text of a delimited spec, which `records_open` makes and each call of `records_validate`,
 // `records_next` or `records_scan` reads in batches, as `tape.Records` says.
 Records :: struct {
-	using records: tape.Records,
-	spec:          Spec,
-	p:             Pass_Options,
-	width:         int, // the cells every record has, 0 until the first record of a text with no header
-	count:         int, // the header's cells, kept in `keys` when they fit
-	refuse:          bool, // the records were opened under `.Refuse`, which their header judges and their reads take as `.Default`
-	has_dup_headers: bool, // cached once at header parse: whether any two non-placed header keys match
-	fold:            bool, // the pass finds each record's end as it reads it, which a CSV text with no pieces, comments, tolerances or step budget allows
-	clip:          u64, // the end of a record a fold's walk read past, an unclosed quote having moved it to its line, which the record's walk alone ends at
-	comment_lo:    int, // 1-based byte offset of skipped comment lines before the current record, 0 for none
-	skip_lo:       int, // 1-based byte offset of comment lines skipped across windows before the next record
-	held:          []tape.Token, // the header's keys the batch being read gives each record's cells
-	keys:          [FRAME_KEYS]tape.Token,
+	using records:   tape.Records,
+	p:               Pass_Options,
+	width:           int, // the cells every record has, 0 until the first record of a text with no header
+	count:           int, // the header's cells, kept in `keys` when they fit
+	clip:            u64, // the end of a record a fold's walk read past, an unclosed quote having moved it to its line, which the record's walk alone ends at
+	comment_lo:      int, // 1-based byte offset of skipped comment lines before the current record, 0 for none
+	skip_lo:         int, // 1-based byte offset of comment lines skipped across windows before the next record
+	held:            []tape.Token, // the header's keys the batch being read gives each record's cells
+	keys:            [FRAME_KEYS]tape.Token,
 	// What the header's keys index: the text, or in a text in pieces a copy of the header's bytes, from `head_lo`.
-	head:          []u8,
-	head_lo:       u64,
+	head:            []u8,
+	head_lo:         u64,
 	// In a text in pieces, where the framing stopped at the last window's end: `open` once the record at `pos` has
 	// begun, with what `scan` has read of it so far, and `started` once the text's opening is read.
-	frame:         Frame_At,
-	scan:          Record_Scan,
-	open:          bool,
-	started:       bool,
+	frame:           Frame_At,
+	scan:            Record_Scan,
+	spec:            Spec,
+	has_dup_headers: bool, // cached once at header parse: whether any two non-placed header keys match
+	fold:            bool, // the pass finds each record's end as it reads it, which a CSV text with no pieces, comments, tolerances or step budget allows
+	open:            bool,
+	started:         bool,
 	// In a text in pieces, the run of records stopped at the last window's end with its pass in `Piece.memo`.
-	carried:       bool,
+	carried:         bool,
 }
 
 // Opens the records of `src`, a text of `spec`, each record read under `opts`. Only `.Lines` frames a delimited text,
@@ -47,11 +47,7 @@ Records :: struct {
 // and its header is read once a window holds its line: at open, as for a whole text, when the first window does.
 records_open :: proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Csv, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
 	r.spec = spec
-	eff_opts := opts
-	if u8(spec) <= u8(max(Spec)) && refuses_dups(spec, eff_opts.dups) {
-		r.refuse, eff_opts.dups = true, .Last
-	}
-	if !build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), eff_opts, path, {.Lines}) {
+	if !build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, {.Lines}) {
 		return
 	}
 	err: tape.Error
@@ -62,6 +58,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Csv,
 	}
 	if err != nil {
 		r.err, r.at = err, .Done
+		r.count, r.width = 0, 0
 	}
 	return
 }
@@ -75,7 +72,7 @@ records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	}
 	r.head = r.src
 	r.fold = S == .Csv && r.p.comment == 0 && r.p.tolerate == {} && r.opts.budget.steps == 0
-	r.pos = text_start(r.src, 0)
+	r.pos = spell.text_start(r.src, 0)
 	if r.p.no_header {
 		return nil
 	}
@@ -88,21 +85,26 @@ records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
 		return nil
 	}
 	ctx := context
-	keys := header_keys(r.count, r.keys[:], context.allocator, &ctx) or_return
+	rb: hook.Read_Budget
+	main_a, sc_a := hook.read_budget(&rb, r.opts, context.allocator)
+	keys, kerr := header_keys(r.count, r.keys[:], sc_a, &ctx)
+	if kerr != nil {
+		return hook.memory_budget_error(&rb.main, kerr)
+	}
 	defer if len(keys) > FRAME_KEYS {
-		delete(keys)
+		delete(keys, sc_a)
 	}
 	err: tape.Error
-	r.pos, r.width, err = read_header(r.src, S, r.p, keys)
+	r.pos, r.width, err = read_header(r.src, S, r.p, keys, main_a)
 	if err == nil {
 		hk := keys[:min(r.width, len(keys))]
-		if r.refuse {
-			err = repeat_fault(r.src, S, hk, context.allocator, r.opts.seed)
+		if refuses_dups(S, r.opts.dups) {
+			err = repeat_fault(r.src, S, hk, sc_a, r.opts.seed)
 		} else {
-			r.has_dup_headers = detect_dup_headers(r.src, S, hk, context.allocator, r.opts.seed)
+			r.has_dup_headers, err = detect_dup_headers(r.src, S, hk, sc_a, r.opts.seed)
 		}
 	}
-	return err
+	return hook.memory_budget_error(&rb.main, err)
 }
 
 @(private = "file", cold)
@@ -113,7 +115,7 @@ records_header_window :: proc(r: ^Records, $S: Spec) -> tape.Error {
 		return nil
 	}
 	if !r.started {
-		r.frame.i, r.started = int(text_start(r.src, 0)), true
+		r.frame.i, r.started = int(spell.text_start(r.src, 0)), true
 		r.pos = u64(r.frame.i)
 	}
 	if r.p.no_header {
@@ -124,23 +126,23 @@ records_header_window :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	if !ok {
 		return nil
 	}
-	r.at = .Open
 	hi := min(r.scan.line_end + 1, len(r.src))
-	r.count, r.width = r.scan.cells, r.scan.cells
 	s, lists := piece_open_state(p) or_return
-	keys := r.keys[:min(r.count, FRAME_KEYS)]
-	if r.count > FRAME_KEYS {
-		resize(&s.keys, r.count) or_return
+	keys := r.keys[:min(r.scan.cells, FRAME_KEYS)]
+	if r.scan.cells > FRAME_KEYS {
+		resize(&s.keys, r.scan.cells) or_return
 		keys = s.keys[:]
 	}
-	err := walk_header(r.src[:hi], S, r.p, keys)
+	err := walk_header(r.src[:hi], S, r.p, keys, lists)
 	append(&s.head, ..r.src[lo:hi]) or_return
+	r.at = .Open
+	r.count, r.width = r.scan.cells, r.scan.cells
 	r.head, r.head_lo = tape.piece_src(s.head[:], lo), lo
 	if err == nil {
-		if r.refuse {
+		if refuses_dups(S, r.opts.dups) {
 			err = repeat_fault(r.head, S, keys, lists, r.opts.seed)
 		} else {
-			r.has_dup_headers = detect_dup_headers(r.head, S, keys, lists, r.opts.seed)
+			r.has_dup_headers, err = detect_dup_headers(r.head, S, keys, lists, r.opts.seed)
 		}
 	}
 	return err
@@ -203,17 +205,17 @@ header_stop :: proc "contextless" (h: ^Header_Stop, s: hook.Regs, t: tape.Token)
 // Reads the header of `src` into `keys`, which hold its cells, and returns the byte past it, where the first record may
 // start, and its width, or the fault in it.
 @(private)
-read_header :: proc(src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token) -> (hi: u64, width: int, err: tape.Error) {
-	at := record_start(src, int(text_start(src, 0)), p.comment)
+read_header :: proc(src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token, allocator := context.allocator) -> (hi: u64, width: int, err: tape.Error) {
+	at := record_start(src, int(spell.text_start(src, 0)), p.comment)
 	s := scan_record(src, at, 0, S, p.delim)
 	hi = u64(min(s.line_end + 1, len(src)))
-	return hi, s.cells, walk_header(src[:hi], S, p, keys)
+	return hi, s.cells, walk_header(src[:hi], S, p, keys, allocator)
 }
 
 // Walks `src`, a text up to its header's end, for the header's keys into `keys`, which hold its cells, and returns the
 // fault in it.
 @(private)
-walk_header :: proc(src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token) -> tape.Error {
+walk_header :: proc(src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token, allocator := context.allocator) -> tape.Error {
 	h: Header_Stop
 	regs: hook.Regs
 	head := Head{keys = keys}
@@ -221,7 +223,7 @@ walk_header :: proc(src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token) ->
 	// The depth budget is judged by the records' walks, not by the header's.
 	hp := p
 	hp.limit = max(u64)
-	_, err, _ := walk_text(src, S, false, hp, &h, &regs, context.allocator, &ctx, header_stop, &head)
+	_, err, _ := walk_text(src, S, false, hp, &h, &regs, allocator, &ctx, header_stop, &head)
 	return err
 }
 
@@ -237,7 +239,7 @@ records_hold :: proc(r: ^Records, $S: Spec, allocator: runtime.Allocator, path_r
 		tape.records_window_end(r)
 		return false
 	}
-	if path_read && !tape.path_dups(nil, r.opts) {
+	if path_read && !tape.path_dups(&FORMATS[S], r.opts) {
 		return fail(r, tape.Bad_Option{"dups"})
 	}
 	if r.err != nil {
@@ -255,7 +257,7 @@ records_hold :: proc(r: ^Records, $S: Spec, allocator: runtime.Allocator, path_r
 	ctx := context
 	keys, err := header_keys(r.count, r.keys[:], allocator, &ctx)
 	if err == nil && len(keys) > FRAME_KEYS {
-		if _, _, err = read_header(r.head, S, r.p, keys); err != nil {
+		if _, _, err = read_header(r.head, S, r.p, keys, allocator); err != nil {
 			delete(keys, allocator)
 		}
 	}
@@ -358,10 +360,7 @@ record_closed :: #force_inline proc(r: ^Records, $S: Spec, res: hook.Walk_Result
 		if end == 0 || r.src[end - 1] != '\n' {
 			return u64(end)
 		}
-		if end - 1 > int(lo) && r.src[end - 2] == '\r' {
-			return u64(end - 2)
-		}
-		return u64(end - 1)
+		return u64(strip_cr(r.src, int(lo), end - 1))
 	}
 	line_end, line_end_lo := frame_line(r.src, int(lo), S, r.p.delim)
 	r.pos = u64(min(line_end + 1, n))
@@ -386,8 +385,8 @@ skipped_judged :: proc(r: ^Records, from: int, more: bool, to := -1) -> bool {
 	case k == .Truncated:
 		at = len(r.src)
 	}
-	detail := Detail.Cut_Utf8 if k == .Truncated else .Invalid_Utf8
-	r.err, r.at = tape.Fault{at = u64(at), rules = &RULES, kind = .Truncated if k == .Truncated else .Bad_Char, detail = u8(detail)}, .Done
+	fat, kind, detail := utf8_fault_of(k, at, len(r.src))
+	r.err, r.at = tape.Fault{at = u64(fat), rules = &RULES, kind = kind, detail = u8(detail)}, .Done
 	return false
 }
 
@@ -396,7 +395,7 @@ skipped_judged :: proc(r: ^Records, from: int, more: bool, to := -1) -> bool {
 @(private = "file", cold)
 cut_sequence_judged :: #force_no_inline proc(r: ^Records, res: hook.Walk_Result, lo, cut: u64) -> hook.Walk_Result {
 	if Detail(u64(res) >> 8) == .Cut_Utf8 && cut < u64(len(r.src)) {
-		return fault_at(u64(sequence_lead(raw_data(r.src), int(lo), int(cut))), .Bad_Char, .Invalid_Utf8)
+		return hook.bad(sequence_lead(raw_data(r.src), int(lo), int(cut)), .Bad_Char, Detail.Invalid_Utf8)
 	}
 	return res
 }
@@ -462,7 +461,7 @@ record_walked :: #force_inline proc(r: ^Records, $S: Spec, $LAX, $ONE: bool, lo,
 		hi = record_closed(r, S, res, lo)
 		if u8(res) == 0 {
 			res = hook.walk_result(hi, 0)
-		} else if u8(res) < hook.WALK_MORE && u64(res) >> 16 + 4 > hi {
+		} else if d := Detail(u64(res) >> 8); u8(res) < hook.WALK_MORE && (u64(res) >> 16 >= hi || (u64(res) >> 16) + 4 > hi && (d == .Cut_Utf8 || d == .Invalid_Utf8)) {
 			// A fault past the record's end, which an unclosed quote moved to the line of its opening, is not the
 			// record's, nor is one a byte past the end completes (a UTF-8 sequence).
 			r.clip, again = hi, true

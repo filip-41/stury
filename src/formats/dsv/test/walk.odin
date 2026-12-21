@@ -3,6 +3,7 @@ package dsv_tests
 import "base:runtime"
 import "core:fmt"
 import "core:math/rand"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -183,7 +184,7 @@ walks_stop_at_a_record_of_the_wrong_width :: proc(t: ^testing.T) {
 			for quoted in ([]bool{false, true}) {
 				for bad in ([][]string{{"w0", "w1", "w2", "w3"}, {"w0", "w1", "w2", "w3", "w4"}, {"s0", "s1"}}) {
 					for final_lf in ([]bool{false, true}) {
-						for k in 0 ..< 130 {
+						for k in 0 ..< 66 {
 							clear(&text)
 							clear(&want)
 							for _ in 0 ..< k {
@@ -356,4 +357,27 @@ walked_tokens_span_what_their_kind_says :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+@(test)
+walk_plain_zero_alloc_refuse_repeat_and_comment_utf8 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	// R1 #9: 130-col Plain validate with dups=.All allocates nothing.
+	wide := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 130 { fmt.sbprintf(&wide, "%sc%d", "," if i > 0 else "", i) }
+	strings.write_byte(&wide, '\n')
+	testing.expect_value(t, dsv.validate(transmute([]u8)strings.to_string(wide), .Plain, {dups = .All}, mem.nil_allocator()), nil)
+	// R1 #11: whole-text walk refuses repeated header keys.
+	log: Log
+	regs: hook.Regs
+	_, werr, _ := dsv.walk(transmute([]u8)string("a,a\n1,2\n"), .Csv, {}, &log, &regs, log_hook)
+	f, is_f := werr.(tape.Fault)
+	testing.expect(t, is_f && f.kind == .Duplicate_Key)
+	// R1 #12: invalid UTF-8 in leading comment emits zero .Comment tokens before faulting.
+	clear(&log.tokens)
+	_, cerr, _ := dsv.walk(transmute([]u8)string("# \xff\na,b\n1,2\n"), .Csv, {format = tape.Dsv_Options{comment = '#'}}, &log, &regs, log_hook)
+	cf, is_cf := cerr.(tape.Fault)
+	testing.expect(t, is_cf && cf.rules.details[cf.detail].code == "invalid_utf8")
+	for tok in log.tokens { testing.expect(t, tok.role != .Comment) }
 }

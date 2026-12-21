@@ -538,38 +538,34 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 		have_min, have_ex_min = canonical_int_bound(have_min, have_ex_min, true, p.scratch)
 		have_max, have_ex_max = canonical_int_bound(have_max, have_ex_max, false, p.scratch)
 	}
+	any_node :: #force_inline proc "contextless" (an: []^rules.Node, b: ^rules.Node, pred: proc "contextless" (a, b: ^rules.Node) -> bool) -> bool {
+		for a in an { if pred(a, b) { return true } }
+		return false
+	}
 	need_attrs := false
 	for b in bn {
 		if has_nillable && !b.xsd_nillable { return prover_refuse(p, "nillable") }
-		if b.xml_id_role != .None {
-			matched := false
-			for a in an { if a.xml_id_role == b.xml_id_role { matched = true; break } }
-			if !matched { return prover_refuse(p, "idRole") }
+		if b.xml_id_role != .None && !any_node(an, b, proc "contextless" (a, b: ^rules.Node) -> bool { return a.xml_id_role == b.xml_id_role }) {
+			return prover_refuse(p, "idRole")
 		}
 		if has_xsd_flags || b.xsd_type_flags != {} {
-			if b.xsd_type_flags == {} { return prover_refuse(p, "type") }
-			matched := false
-			for a in an { if a.xsd_type_flags == b.xsd_type_flags { matched = true; break } }
-			if !matched { return prover_refuse(p, "type") }
+			if b.xsd_type_flags == {} || !any_node(an, b, proc "contextless" (a, b: ^rules.Node) -> bool { return a.xsd_type_flags == b.xsd_type_flags }) {
+				return prover_refuse(p, "type")
+			}
 		}
 		if has_xsd_builtin || b.xsd_builtin != 0 {
-			if b.xsd_builtin == 0 { return prover_refuse(p, "type") }
-			matched := false
-			for a in an { if a.xsd_builtin == b.xsd_builtin { matched = true; break } }
-			if !matched { return prover_refuse(p, "type") }
+			if b.xsd_builtin == 0 || !any_node(an, b, proc "contextless" (a, b: ^rules.Node) -> bool { return a.xsd_builtin == b.xsd_builtin }) {
+				return prover_refuse(p, "type")
+			}
 		}
 		if b.attributes > 0 { need_attrs = true }
 		r := &b.rules
 		if ka & {.Integer, .Number} != {} {
-			if b.xsd_decimal {
-				matched := false
-				for a in an { if a.xsd_decimal { matched = true; break } }
-				if !matched { return prover_refuse(p, "type") }
+			if b.xsd_decimal && !any_node(an, b, proc "contextless" (a, _: ^rules.Node) -> bool { return a.xsd_decimal }) {
+				return prover_refuse(p, "type")
 			}
-			if b.integer_spelled && .Integer in ka {
-				spelled := false
-				for a in an { if a.integer_spelled { spelled = true; break } }
-				if !spelled { return prover_refuse(p, "type") }
+			if b.integer_spelled && .Integer in ka && !any_node(an, b, proc "contextless" (a, _: ^rules.Node) -> bool { return a.integer_spelled }) {
+				return prover_refuse(p, "type")
 			}
 			want_min, want_ex_min := r.minimum, r.exclusive_minimum
 			want_max, want_ex_max := r.maximum, r.exclusive_maximum
@@ -605,10 +601,8 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 			}
 		}
 		if .String in ka {
-			if b.xsd_calendar {
-				matched := false
-				for a in an { if a.xsd_calendar { matched = true; break } }
-				if !matched { return prover_refuse(p, "format") }
+			if b.xsd_calendar && !any_node(an, b, proc "contextless" (a, _: ^rules.Node) -> bool { return a.xsd_calendar }) {
+				return prover_refuse(p, "format")
 			}
 			if have.min_length < r.min_length { return prover_refuse(p, "minLength") }
 			if !at_most(have.max_length, r.max_length) { return prover_refuse(p, "maxLength") }
@@ -865,8 +859,6 @@ literal_prefix :: proc "contextless" (pattern: string) -> string {
 		if end < 0 {
 			r, size := utf8.decode_rune_in_string(pattern[i:])
 			switch r {
-			case '|':
-				return ""
 			case '*', '?', '+', '{':
 				end = prev
 			case '\\', '.', '[', ']', '}', '(', ')', '$', '^':

@@ -225,12 +225,17 @@ is_fatal_error :: #force_inline proc "contextless" (h: ^query.Heap) -> bool {
 // Ends the run as a read reached an unloaded value of a partial document: nothing catches it.
 @(private, cold)
 taint_abort :: proc(m: ^Machine, r: ^Regs) {
+	abort_clear(m, r, .Taint)
+}
+
+@(private = "file", cold)
+abort_clear :: proc(m: ^Machine, r: ^Regs, sig: Signal) {
 	query.release(m.h, m.halt.value)
 	m.halt = {}
 	query.release(m.h, r.v)
 	path_release(m, r.vpath)
 	r.v, r.vpath = query.ABSENT, query.ABSENT
-	finish(m, r, .Taint)
+	finish(m, r, sig)
 }
 
 // Refills `steps` from `m.steps_rem` at a cancellation safepoint, returning false if cancelled or out of budget.
@@ -260,15 +265,8 @@ step_refill :: proc(m: ^Machine, steps: ^int) -> bool {
 // Ends the run as the step budget ran out or cancellation was signalled: no `try` catches it.
 @(private, cold)
 over_budget :: proc(m: ^Machine, r: ^Regs) {
-	query.fail(m.h, .Budget, .None, detail = "Cancelled" if m.cancelled else "")
-	m.h.err.budget = .Steps
-	query.release(m.h, m.halt.value)
-	m.halt = {}
-	m.over = true
-	query.release(m.h, r.v)
-	path_release(m, r.vpath)
-	r.v, r.vpath = query.ABSENT, query.ABSENT
-	finish(m, r, .Halt)
+	_ = fail_budget(m)
+	abort_clear(m, r, .Halt)
 }
 
 // Sets the step budget or cancellation error for a loop inside a native builtin.
@@ -351,7 +349,7 @@ identical :: proc(a, b: query.Value) -> bool {
 	case .String, .Bytes:
 		return a.s == b.s && a.n == b.n
 	case .Node, .Overlay:
-		return a.p == b.p && a.n == b.n && query.type_of(a) != .Number
+		return a.p == b.p && a.n == b.n
 	}
 	return a.p == b.p
 }

@@ -34,18 +34,22 @@ materialize_path :: proc(m: ^Machine, p: query.Value) -> (res: query.Value, stat
 	return p if p.kind == .Array else m.empty, .Ok
 }
 
-// An output of `path(f)`'s filter: its path, which must be one.
-@(private)
-emit_path :: proc(m: ^Machine, r: ^Regs, f: ^Frame) {
-	p := r.vpath
-	v := r.v
+@(private = "file")
+take_normalized_path :: #force_inline proc(m: ^Machine, r: ^Regs, base: query.Value) -> (query.Value, query.Status) {
+	p, v := r.vpath, r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
-	if p.mark == NOT_PATH && identical(v, (^Input_Frame)(f).input) {
+	if p.mark == NOT_PATH && identical(v, base) {
 		query.release(m.h, p)
 		p = m.empty
 	}
 	query.release(m.h, v)
-	mat, s := materialize_path(m, p)
+	return materialize_path(m, p)
+}
+
+// An output of `path(f)`'s filter: its path, which must be one.
+@(private)
+emit_path :: proc(m: ^Machine, r: ^Regs, f: ^Frame) {
+	mat, s := take_normalized_path(m, r, (^Input_Frame)(f).input)
 	if s != .Ok {
 		r.sig, r.mode = .Fail, .Ret
 		return
@@ -54,28 +58,26 @@ emit_path :: proc(m: ^Machine, r: ^Regs, f: ^Frame) {
 }
 
 @(private)
-path_error :: proc(m: ^Machine, prefix: string, p: query.Value, size := 30, suffix := "") -> query.Value {
+path_error :: proc(m: ^Machine, prefix: string, p: query.Value) -> query.Value {
 	v := p
+	mat := query.ABSENT
 	if v.mark == PATH_LINK_MARK {
-		mat, ms := materialize_path(m, query.retain(v))
+		ms: query.Status
+		mat, ms = materialize_path(m, query.retain(v))
 		if ms == .Ok {
-			defer query.release(m.h, mat)
-			out := make([dynamic]u8, m.h.allocator)
-			defer delete(out)
-			append(&out, prefix)
-			write_brief(m.h, &out, mat, size)
-			append(&out, suffix)
-			t, _ := query.text_value(m.h, string(out[:]))
-			return t
+			v = mat
+		} else {
+			v = m.empty
 		}
-		v = m.empty
+	}
+	defer if mat.kind != .Absent {
+		query.release(m.h, mat)
 	}
 	v.mark = 0
 	out := make([dynamic]u8, m.h.allocator)
 	defer delete(out)
 	append(&out, prefix)
-	write_brief(m.h, &out, v, size)
-	append(&out, suffix)
+	write_brief(m.h, &out, v)
 	t, _ := query.text_value(m.h, string(out[:]))
 	return t
 }
@@ -87,7 +89,7 @@ step_path_error :: proc(m: ^Machine, result, key: query.Value) -> query.Value {
 	append(&out, "Invalid path expression near attempt to access element ")
 	write_brief(m.h, &out, key)
 	append(&out, " of ")
-	return path_error(m, string(out[:]), result, 30)
+	return path_error(m, string(out[:]), result)
 }
 
 @(private)
@@ -207,15 +209,7 @@ emit_update_each :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 		r.sig, r.mode = .Break, .Ret
 		return
 	}
-	p := r.vpath
-	v := r.v
-	r.v, r.vpath = query.ABSENT, query.ABSENT
-	if p.mark == NOT_PATH && identical(v, f.state) {
-		query.release(h, p)
-		p = m.empty
-	}
-	query.release(h, v)
-	mat, s := materialize_path(m, p)
+	mat, s := take_normalized_path(m, r, f.state)
 	if s == .Ok {
 		s = query.append_owned(h, &f.paths, mat)
 	}

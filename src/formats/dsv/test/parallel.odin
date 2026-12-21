@@ -331,17 +331,22 @@ make_large_dsv :: proc(rows: int, spec: dsv.Spec, dirty: bool, unclosed_quote: b
 @(test)
 parallel_dsv_validate_equals_serial :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	WORKER_COUNTS :: [4]int{1, 2, 4, 18}
+	pools: [len(WORKER_COUNTS)]host.Pool
+	for w, i in WORKER_COUNTS {
+		_ = host.pool_init(&pools[i], w)
+	}
+	defer for &pool in pools {
+		host.pool_destroy(&pool)
+	}
 	for spec in dsv.Spec {
 		for dirty in ([]bool{false, true}) {
 			src := make_large_dsv(12000, spec, dirty, false)
 			defer delete(src)
 			want := dsv.validate(src, spec)
 			testing.expectf(t, (want == nil) == !dirty, "%v dirty=%v serial=%v", spec, dirty, want)
-			for workers in ([]int{1, 2, 4, 18}) {
-				pool: host.Pool
-				_ = host.pool_init(&pool, workers)
-				defer host.pool_destroy(&pool)
-				got := dsv.validate(src, spec, {runner = &pool.runner})
+			for workers, i in WORKER_COUNTS {
+				got := dsv.validate(src, spec, {runner = &pools[i].runner})
 				testing.expectf(t, got == want, "%v dirty=%v w=%d: got=%v want=%v", spec, dirty, workers, got, want)
 			}
 		}
@@ -350,16 +355,46 @@ parallel_dsv_validate_equals_serial :: proc(t: ^testing.T) {
 	uq := make_large_dsv(12000, .Csv, false, true)
 	defer delete(uq)
 	want_uq := dsv.validate(uq, .Csv)
-	pool: host.Pool
-	_ = host.pool_init(&pool, 4)
-	defer host.pool_destroy(&pool)
-	got_uq := dsv.validate(uq, .Csv, {runner = &pool.runner})
+	got_uq := dsv.validate(uq, .Csv, {runner = &pools[2].runner})
 	testing.expectf(t, got_uq == want_uq && got_uq != nil, "csv unclosed quote: got=%v want=%v", got_uq, want_uq)
+	// R1-B6: parallel `build` with `dups = .Default` resolves format `.Refuse` on post-header fault.
+	dup_src := make_large_dsv(12000, .Csv, true, false)
+	defer delete(dup_src)
+	copy(dup_src[:5], "a,a,b")
+	ddoc, derr := dsv.build(dup_src, .Csv, {runner = &pools[2].runner})
+	tape.destroy(&ddoc)
+	df, dok := derr.(tape.Fault)
+	testing.expect(t, dok && df.kind == .Duplicate_Key)
+	// R1-C3: `repeat_first` OOM under `Budget.memory` with `Exceeded{.Steps}` reports `Exceeded{.Memory}`.
+	wb := strings.builder_make()
+	defer strings.builder_destroy(&wb)
+	for i in 0 ..< 66 {
+		fmt.sbprintf(&wb, "%sc%d", "," if i > 0 else "", i if i < 65 else 0)
+	}
+	strings.write_byte(&wb, '\n')
+	for _ in 0 ..< 4000 {
+		for i in 0 ..< 66 {
+			fmt.sbprintf(&wb, "%s%d", "," if i > 0 else "", i)
+		}
+		strings.write_byte(&wb, '\n')
+	}
+	wdoc, werr := dsv.build(transmute([]u8)strings.to_string(wb), .Csv, {runner = &pools[2].runner, budget = {steps = 2, memory = 1}})
+	tape.destroy(&wdoc)
+	wexc, wok := werr.(tape.Exceeded)
+	testing.expect(t, wok && wexc.kind == .Memory)
 }
 
 @(test)
 parallel_dsv_records_equal_serial :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	WORKER_COUNTS :: [4]int{1, 2, 4, 18}
+	pools: [len(WORKER_COUNTS)]host.Pool
+	for w, i in WORKER_COUNTS {
+		_ = host.pool_init(&pools[i], w)
+	}
+	defer for &pool in pools {
+		host.pool_destroy(&pool)
+	}
 	path := []tape.Step{tape.Name("score")}
 	demand, _ := tape.demand_of({path, {tape.Name("name")}})
 	defer tape.destroy_demand(&demand)
@@ -394,10 +429,8 @@ parallel_dsv_records_equal_serial :: proc(t: ^testing.T) {
 			defer delete(ssdocs)
 			ssn := dsv.records_scan(&rss, &demand, ssout, ssdocs)
 
-			for workers in ([]int{1, 2, 4, 18}) {
-				pool: host.Pool
-				_ = host.pool_init(&pool, workers)
-				defer host.pool_destroy(&pool)
+			for workers, wi in WORKER_COUNTS {
+				pool := &pools[wi]
 
 				// Validate
 				rp := dsv.records_open(src, .Lines, spec, {runner = &pool.runner})
@@ -440,6 +473,14 @@ parallel_dsv_records_equal_serial :: proc(t: ^testing.T) {
 @(test)
 parallel_dsv_typed_unmarshal :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	WORKER_COUNTS :: [4]int{1, 2, 4, 18}
+	pools: [len(WORKER_COUNTS)]host.Pool
+	for w, i in WORKER_COUNTS {
+		_ = host.pool_init(&pools[i], w)
+	}
+	defer for &pool in pools {
+		host.pool_destroy(&pool)
+	}
 	for spec in dsv.Spec {
 		src := make_large_dsv(14000, spec, false, false)
 		defer delete(src)
@@ -451,10 +492,8 @@ parallel_dsv_typed_unmarshal :: proc(t: ^testing.T) {
 		testing.expect(t, dsv.unmarshal(src, &want, spec, allocator = mem.dynamic_arena_allocator(&va_ref)) == nil)
 		testing.expectf(t, len(want) == 14000, "%v want len=%d", spec, len(want))
 
-		for workers in ([]int{1, 2, 4, 18}) {
-			pool: host.Pool
-			_ = host.pool_init(&pool, workers)
-			defer host.pool_destroy(&pool)
+		for workers, wi in WORKER_COUNTS {
+			pool := &pools[wi]
 
 			for borrow in ([]bool{false, true}) {
 				// Arena (`.Blocks`)
@@ -474,9 +513,7 @@ parallel_dsv_typed_unmarshal :: proc(t: ^testing.T) {
 		}
 
 		// Heap (`.Direct`) + Tracking_Allocator (fallback to serial)
-		pool: host.Pool
-		_ = host.pool_init(&pool, 4)
-		defer host.pool_destroy(&pool)
+		pool := &pools[2]
 		heap := runtime.heap_allocator()
 		hgot: []Csv_Row
 		herr := dsv.unmarshal(src, &hgot, spec, {borrow_strings = false}, {runner = &pool.runner}, heap)
@@ -557,17 +594,10 @@ parallel_dsv_scan_fault_width_scratch_and_comments :: proc(t: ^testing.T) {
 			defer tape.destroy_records(&rs)
 			defer tape.destroy_records(&rp)
 
-			out_s := make([]tape.Record, 512)
-			docs_s := make([]tape.Document, 512)
-			out_p := make([]tape.Record, 512)
-			docs_p := make([]tape.Document, 512)
-			defer delete(out_s)
-			defer delete(docs_s)
-			defer delete(out_p)
-			defer delete(docs_p)
-
-			ns := dsv.records_scan(&rs, &demand, out_s, docs_s)
-			np := dsv.records_scan(&rp, &demand, out_p, docs_p)
+			out_s, out_p: [512]tape.Record
+			docs_s, docs_p: [512]tape.Document
+			ns := dsv.records_scan(&rs, &demand, out_s[:], docs_s[:])
+			np := dsv.records_scan(&rp, &demand, out_p[:], docs_p[:])
 			testing.expectf(t, ns == np && rs.err == rp.err && rs.width == rp.width && rs.width == 3,
 				"no_header fault width %v: ns=%d np=%d width s=%d p=%d err s=%v p=%v", spec, ns, np, rs.width, rp.width, rs.err, rp.err)
 			for i in 0 ..< min(ns, np) {
@@ -628,19 +658,12 @@ parallel_dsv_scan_fault_width_scratch_and_comments :: proc(t: ^testing.T) {
 		defer tape.destroy_records(&rs)
 		defer tape.destroy_records(&rp)
 
-		out_s := make([]tape.Record, 512)
-		docs_s := make([]tape.Document, 512)
-		out_p := make([]tape.Record, 512)
-		docs_p := make([]tape.Document, 512)
-		defer delete(out_s)
-		defer delete(docs_s)
-		defer delete(out_p)
-		defer delete(docs_p)
-
+		out_s, out_p: [512]tape.Record
+		docs_s, docs_p: [512]tape.Document
 		total_s, total_p := 0, 0
 		for {
-			ns := dsv.records_scan(&rs, &dem, out_s, docs_s)
-			np := dsv.records_scan(&rp, &dem, out_p, docs_p)
+			ns := dsv.records_scan(&rs, &dem, out_s[:], docs_s[:])
+			np := dsv.records_scan(&rp, &dem, out_p[:], docs_p[:])
 			testing.expectf(t, ns == np, "comment scan batch mismatch: ns=%d np=%d", ns, np)
 			if ns == 0 || ns != np {
 				break
@@ -830,12 +853,4 @@ validate_csv_speculative_stress :: proc(t: ^testing.T) {
 			}
 		}
 	}
-
-	// Unclipped `csv_record_end` must report `len(prefix)` when a multi-line quoted cell crosses the slice end,
-	// even with internal newlines inside the quoted prefix.
-	cross_csv := transmute([]u8)string("1;\"lineA\nlineB\nlineC\";tail\n2;ok;end\n")
-	split_at := strings.index(string(cross_csv), "lineC")
-	testing.expect(t, split_at > 0)
-	testing.expect_value(t, dsv.csv_record_end(cross_csv[:split_at], 0, ';'), split_at)
-	testing.expect_value(t, dsv.csv_record_end(cross_csv, 0, ';'), strings.index(string(cross_csv), ";tail\n") + len(";tail"))
 }

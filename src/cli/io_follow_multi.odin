@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
+import "core:time"
 import "stury:engine"
 import "stury:lib/query"
 
@@ -424,7 +425,8 @@ run_follow_multi :: proc(rc: ^Follow_Run_Ctx, plan: ^query.Plan) -> int {
 	}
 
 	initial_scan := true
-	poll_ticks := 0
+	last_scan := time.Tick{}
+	scan_ticks := 0
 	main_loop: for {
 		if follow_is_stopped() {
 			break main_loop
@@ -473,128 +475,132 @@ run_follow_multi :: proc(rc: ^Follow_Run_Ctx, plan: ^query.Plan) -> int {
 			}
 		}
 
-		// 2. Rescan directories/globs/literal targets for newly appearing, renamed, or vanished files.
-		follow_scan_targets(o, targets[:], &matched, alloc)
-		clear(&matched_set)
-		for p in matched {
-			matched_set[p] = true
-		}
-
-		// Handle vanished or renamed tracked files.
-		for i := 0; i < len(tracked); {
-			ft := tracked[i]
-			if ft.path in matched_set {
-				ft.vanish_ticks = 0
-				i += 1
-				continue
+		// 2. Rescan directories/globs/literal targets on a 200 ms cadence for newly appearing, renamed, or vanished files.
+		if initial_scan || time.tick_since(last_scan) >= 200 * time.Millisecond {
+			last_scan = time.tick_now()
+			follow_scan_targets(o, targets[:], &matched, alloc)
+			clear(&matched_set)
+			for p in matched {
+				matched_set[p] = true
 			}
-			// Check if this file was renamed in place to another newly matching path in the watched set.
-			renamed_to := ""
-			if ft.fs.id.valid {
-				for cand in matched {
-					if cand in tracked_set {
-						continue
-					}
-					if same_file_id(path_identity(cand, alloc), ft.fs.id) {
-						renamed_to = cand
-						break
+
+			// Handle vanished or renamed tracked files.
+			for i := 0; i < len(tracked); {
+				ft := tracked[i]
+				if ft.path in matched_set {
+					ft.vanish_ticks = 0
+					i += 1
+					continue
+				}
+				// Check if this file was renamed in place to another newly matching path in the watched set.
+				renamed_to := ""
+				if ft.fs.id.valid {
+					for cand in matched {
+						if cand in tracked_set {
+							continue
+						}
+						if same_file_id(path_identity(cand, alloc), ft.fs.id) {
+							renamed_to = cand
+							break
+						}
 					}
 				}
-			}
-			if renamed_to != "" {
-				new_path, cerr := strings.clone(renamed_to, alloc)
-				if cerr != nil {
-					code = follow_oom(rc, ft.path, nil, ft.sp)
+				if renamed_to != "" {
+					new_path, cerr := strings.clone(renamed_to, alloc)
+					if cerr != nil {
+						code = follow_oom(rc, ft.path, nil, ft.sp)
+						break main_loop
+					}
+					delete_key(&tracked_set, ft.path)
+					old_path := ft.path
+					ft.path = new_path
+					ft.fs.path = ft.path
+					ft.vanish_ticks = 0
+					tracked_set[ft.path] = true
+					follow_emit_notice(osink, stderr_w, "stury: %s: file renamed from %s\n", ft.path, old_path)
+					delete(old_path, alloc)
+					any_progress = true
+					i += 1
+					continue
+				}
+
+				// Grace period of one scan tick before removing a vanished file so rename+recreate
+				// log rotation with a brief gap is observed cleanly as `file replaced`.
+				if ft.vanish_ticks == 0 {
+					ft.vanish_ticks = scan_ticks + 1
+				}
+				if scan_ticks < ft.vanish_ticks {
+					i += 1
+					continue
+				}
+
+				// File disappeared or no longer matches: drain remaining bytes and close cleanly.
+				if _, stp, scode := follow_tracked_read_and_eval(ft, chunk, rc, true); stp {
+					code, eval_stopped = scode, true
 					break main_loop
+				}
+				follow_emit_notice(osink, stderr_w, "stury: %s: file removed\n", ft.path)
+				if ft.fs.id.valid && !follow_find_retired(retired_inodes[:], ft.fs.id) {
+					if _, aerr := append(&retired_inodes, Follow_Retired_Inode{id = ft.fs.id}); aerr != nil {
+						code = follow_oom(rc, ft.path)
+						break main_loop
+					}
 				}
 				delete_key(&tracked_set, ft.path)
-				old_path := ft.path
-				ft.path = new_path
-				ft.fs.path = ft.path
-				ft.vanish_ticks = 0
-				tracked_set[ft.path] = true
-				follow_emit_notice(osink, stderr_w, "stury: %s: file renamed from %s\n", ft.path, old_path)
-				delete(old_path, alloc)
+				follow_tracked_destroy(ft, alloc)
+				ordered_remove(&tracked, i)
 				any_progress = true
-				i += 1
-				continue
 			}
 
-			// Grace period of one poll tick before removing a vanished file so rename+recreate
-			// log rotation with a brief gap is observed cleanly as `file replaced`.
-			if ft.vanish_ticks == 0 {
-				ft.vanish_ticks = poll_ticks + 1
+			// Discover and open newly appearing matching files from byte 0, and prune retired inodes
+			// that no longer appear in the current `matched` scan (prevents leaks & inode-reuse skips).
+			for &ri in retired_inodes {
+				ri.seen = false
 			}
-			if poll_ticks < ft.vanish_ticks {
-				i += 1
-				continue
-			}
-
-			// File disappeared or no longer matches: drain remaining bytes and close cleanly.
-			if _, stp, scode := follow_tracked_read_and_eval(ft, chunk, rc, true); stp {
-				code, eval_stopped = scode, true
-				break main_loop
-			}
-			follow_emit_notice(osink, stderr_w, "stury: %s: file removed\n", ft.path)
-			if ft.fs.id.valid && !follow_find_retired(retired_inodes[:], ft.fs.id) {
-				if _, aerr := append(&retired_inodes, Follow_Retired_Inode{id = ft.fs.id}); aerr != nil {
-					code = follow_oom(rc, ft.path)
+			for p in matched {
+				if p in tracked_set {
+					continue
+				}
+				pid := path_identity(p, alloc)
+				if follow_id_in_tracked(tracked[:], pid) || follow_find_retired(retired_inodes[:], pid, mark_seen = true) {
+					continue
+				}
+				ft, open_stopped, open_oom, open_ok := follow_tracked_open(o, sh, p, buf_alloc, stderr_w, false, alloc)
+				if open_stopped {
 					break main_loop
 				}
-			}
-			delete_key(&tracked_set, ft.path)
-			follow_tracked_destroy(ft, alloc)
-			ordered_remove(&tracked, i)
-			any_progress = true
-		}
-
-		// Discover and open newly appearing matching files from byte 0, and prune retired inodes
-		// that no longer appear in the current `matched` scan (prevents leaks & inode-reuse skips).
-		for &ri in retired_inodes {
-			ri.seen = false
-		}
-		for p in matched {
-			if p in tracked_set {
-				continue
-			}
-			pid := path_identity(p, alloc)
-			if follow_id_in_tracked(tracked[:], pid) || follow_find_retired(retired_inodes[:], pid, mark_seen = true) {
-				continue
-			}
-			ft, open_stopped, open_oom, open_ok := follow_tracked_open(o, sh, p, buf_alloc, stderr_w, false, alloc)
-			if open_stopped {
-				break main_loop
-			}
-			if open_oom {
-				code = follow_oom(rc, p)
-				break main_loop
-			}
-			if !open_ok {
-				continue
-			}
-			if _, aerr := append(&tracked, ft); aerr != nil {
-				err_sp := ft.sp
-				follow_tracked_destroy(ft, alloc)
-				code = follow_oom(rc, p, nil, err_sp)
-				break main_loop
-			}
-			tracked_set[ft.path] = true
-			if !initial_scan {
-				follow_emit_notice(osink, stderr_w, "stury: %s: following new file\n", ft.path)
-			}
-			any_progress = true
-		}
-		if len(retired_inodes) > 0 {
-			w := 0
-			for ri in retired_inodes {
-				if ri.seen {
-					retired_inodes[w] = ri
-					w += 1
+				if open_oom {
+					code = follow_oom(rc, p)
+					break main_loop
 				}
+				if !open_ok {
+					continue
+				}
+				if _, aerr := append(&tracked, ft); aerr != nil {
+					err_sp := ft.sp
+					follow_tracked_destroy(ft, alloc)
+					code = follow_oom(rc, p, nil, err_sp)
+					break main_loop
+				}
+				tracked_set[ft.path] = true
+				if !initial_scan {
+					follow_emit_notice(osink, stderr_w, "stury: %s: following new file\n", ft.path)
+				}
+				any_progress = true
 			}
-			resize(&retired_inodes, w)
+			if len(retired_inodes) > 0 {
+				w := 0
+				for ri in retired_inodes {
+					if ri.seen {
+						retired_inodes[w] = ri
+						w += 1
+					}
+				}
+				resize(&retired_inodes, w)
+			}
+			initial_scan = false
+			scan_ticks += 1
 		}
-		initial_scan = false
 
 		// 3. Read and evaluate available records across all active tracked files.
 		for ft in tracked {
@@ -634,7 +640,6 @@ run_follow_multi :: proc(rc: ^Follow_Run_Ctx, plan: ^query.Plan) -> int {
 				break main_loop
 			}
 			follow_sleep_poll(FOLLOW_POLL_MS)
-			poll_ticks += 1
 		}
 	}
 

@@ -301,8 +301,7 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edi
 	}
 
 	if len(d.order) > 0 {
-		deleted_flags := edit.make_deleted_flags(items[:], cx.allocator) or_return
-		edit.validate_order(d.order[:], deleted_flags, len(d.inserted_members), cx.allocator) or_return
+		edit.validate_delta_order(d.order[:], items[:], len(d.inserted_members), cx.allocator) or_return
 		if has_text {
 			if !cx.opts.reflow {
 				return edit.refuse(.Layout_Reflow_Needed, "cannot reorder markup element containing #text runs", cx.spec.element(cx.doc, base_c).lo)

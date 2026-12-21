@@ -52,11 +52,8 @@ set_const_or_nullable_enum :: proc(c: ^Compiler, n: ^rules.Node, val: rules.Valu
 		n.const_of = val
 		return true
 	}
-	vals, verr := make([]rules.Value, 2, c.allocator)
-	if verr != nil || len(vals) < 2 {
-		c.oom = true
-		return true
-	}
+	vals, ok := c_make(c, rules.Value, 2)
+	if !ok { return true }
 	vals[0], vals[1] = val, rules.Null{}
 	n.enum_of = vals
 	n.has_enum = true
@@ -102,31 +99,27 @@ Col_Atom :: struct {
 	op:       Cmp_Op,
 	lit:      Literal,
 	lo, hi:   Literal,
-	err_msg:  string,
 }
 
 @(private)
 classify_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.Kinds, top: bool) -> Col_Atom {
 	col_name := c.tbl.columns[col_idx].name
-	bad :: #force_inline proc "contextless" (msg: string) -> Col_Atom {
-		return {kind = .Unsupported, err_msg = msg}
-	}
 
 	#partial switch e.kind {
 	case .Unsupported:
-		return bad("unsupported expression in CHECK constraint")
+		return {}
 
 	case .Is_Null:
 		lhs := c.parsed.exprs[e.lhs]
 		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			return bad("unsupported IS NULL target in CHECK")
+			return {}
 		}
 		return {kind = .Is_Null, negated = e.negated}
 
 	case .Is_Bool:
 		lhs := c.parsed.exprs[e.lhs]
 		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) || .Bool not_in non_null_k {
-			return bad("unsupported IS TRUE/FALSE target in CHECK")
+			return {}
 		}
 		return {kind = .Is_Bool, negated = e.negated, bool_val = e.lit.bool_val}
 
@@ -134,61 +127,48 @@ classify_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules
 		if expr_matches_col(c, e, col_name) && .Bool in non_null_k {
 			return {kind = .Bool_Ident}
 		}
-		return bad("unsupported identifier predicate in CHECK")
+		return {}
 
 	case .Compare:
 		target, op, lit, cok := normalize_compare(c, col_idx, e)
 		if !cok {
-			return bad("unsupported comparison in CHECK constraint")
+			return {}
 		}
 		if target.kind == .Length_Call {
-			if .String not_in non_null_k {
-				return bad("LENGTH comparison on non-string column in CHECK")
-			}
-			if lit.kind != .Integer {
-				return bad("non-integer LENGTH comparison in CHECK")
+			if .String not_in non_null_k || lit.kind != .Integer {
+				return {}
 			}
 			if op == .Neq && lit.int_val < 0 {
 				return {kind = .True_Noop}
 			}
 			return {kind = .Length_Range, op = op, negated = op == .Neq && lit.int_val > 0, lit = lit}
 		}
+		nk: rules.Kinds
 		switch lit.kind {
 		case .Integer, .Decimal:
-			nk := non_null_k & {.Integer, .Number}
-			if nk == {} {
-				break
+			nk = non_null_k & {.Integer, .Number}
+			if nk != {} && op != .Eq && op != .Neq {
+				return {kind = .Num_Range, op = op, kinds = nk, lit = lit}
 			}
-			if op == .Eq || op == .Neq {
-				return {kind = .Const, op = op, negated = op == .Neq, kinds = nk, lit = lit}
-			}
-			return {kind = .Num_Range, op = op, kinds = nk, lit = lit}
 		case .String:
-			if .String not_in non_null_k {
-				break
-			}
-			if op == .Neq && lit.text == "" {
-				return {kind = .Str_Non_Empty}
-			}
-			if op == .Eq || op == .Neq {
-				return {kind = .Const, op = op, negated = op == .Neq, kinds = {.String}, lit = lit}
+			if .String in non_null_k {
+				if op == .Neq && lit.text == "" { return {kind = .Str_Non_Empty} }
+				nk = {.String}
 			}
 		case .Bool:
-			if .Bool not_in non_null_k {
-				break
-			}
-			if op == .Eq || op == .Neq {
-				return {kind = .Const, op = op, negated = op == .Neq, kinds = {.Bool}, lit = lit}
-			}
+			if .Bool in non_null_k { nk = {.Bool} }
 		case .Null:
-			return bad("comparison with NULL in CHECK (use IS [NOT] NULL)")
+			return {}
 		}
-		return bad("unsupported comparison operator/type in CHECK")
+		if nk != {} && (op == .Eq || op == .Neq) {
+			return {kind = .Const, op = op, negated = op == .Neq, kinds = nk, lit = lit}
+		}
+		return {}
 
 	case .Between:
 		lhs, lo, hi := c.parsed.exprs[e.lhs], c.parsed.exprs[e.rhs], c.parsed.exprs[e.hi]
 		if lo.kind != .Literal || hi.kind != .Literal || !expr_matches_col(c, lhs, col_name) {
-			return bad("unsupported BETWEEN expression in CHECK")
+			return {}
 		}
 		if lhs.kind == .Length_Call && .String in non_null_k && lo.lit.kind == .Integer && hi.lit.kind == .Integer && hi.lit.int_val >= 0 {
 			return {kind = .Length_Range, between = true, negated = e.negated, lo = lo.lit, hi = hi.lit}
@@ -196,16 +176,16 @@ classify_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules
 		if nk := non_null_k & {.Integer, .Number}; lhs.kind == .Ident && nk != {} && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
 			return {kind = .Num_Range, between = true, negated = e.negated, kinds = nk, lo = lo.lit, hi = hi.lit}
 		}
-		return bad("unsupported BETWEEN expression in CHECK")
+		return {}
 
 	case .In_List:
 		lhs := c.parsed.exprs[e.lhs]
 		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			return bad("unsupported IN target in CHECK")
+			return {}
 		}
 		if e.null_listed {
 			if !top {
-				return bad("IN list with NULL inside a CHECK expression")
+				return {}
 			}
 			if !e.negated {
 				return {kind = .True_Noop, bool_val = true}
@@ -216,11 +196,11 @@ classify_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules
 	case .Like:
 		lhs := c.parsed.exprs[e.lhs]
 		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) || .String not_in non_null_k {
-			return bad("unsupported LIKE target in CHECK")
+			return {}
 		}
 		return {kind = .Like, negated = e.negated}
 	}
-	return bad("unsupported expression in CHECK constraint")
+	return {}
 }
 
 @(private = "file")
@@ -233,7 +213,7 @@ try_fold_direct_col_pred :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Nod
 	switch a.kind {
 	case .Unsupported:
 		if e.kind == .Unsupported {
-			mark_uncompiled(c, e, a.err_msg)
+			c.uncompiled += 1
 			return true
 		}
 		return false
@@ -347,8 +327,8 @@ strip_null_from_enum :: proc(n: ^rules.Node, allocator: runtime.Allocator, oom: 
 	if kept == len(n.enum_of) {
 		return
 	}
-	fresh, err := make([]rules.Value, kept, allocator)
-	if err != nil || len(fresh) < kept {
+	fresh, err := rules.make_slice_checked(rules.Value, kept, allocator)
+	if err != nil {
 		oom^ = true
 		return
 	}

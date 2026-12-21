@@ -3,6 +3,7 @@ package msgpack_tests
 
 import "core:testing"
 import "stury:formats/msgpack"
+import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:testkit"
 
@@ -37,4 +38,8 @@ test_msgpack_check_parity :: proc(t: ^testing.T) {
 	r_bad_spec := msgpack.check(valid_bytes[:], &plan, msgpack.Spec(99))
 	defer check.result_destroy(&r_bad_spec)
 	testing.expect(t, !r_bad_spec.valid && r_bad_spec.err.kind == .Bad_Option)
+
+	r_bad_fmt := msgpack.check(valid_bytes[:], &plan, .Msgpack, {format = tape.Dsv_Options{}})
+	defer check.result_destroy(&r_bad_fmt)
+	testing.expect(t, !r_bad_fmt.valid && r_bad_fmt.err.kind == .Bad_Option && r_bad_fmt.err.keyword == "format")
 }

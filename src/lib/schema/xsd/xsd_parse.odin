@@ -211,9 +211,9 @@ xp_parse_bool :: proc(p: ^Xsd_Parser, s: string, node: tape.Node_Index) -> (bool
 }
 
 @(private)
-parse_nonneg_u64 :: proc(s: string) -> (u64, bool) {
+parse_nonneg_u64 :: proc(s: string, allow_plus := true) -> (u64, bool) {
 	t := strings.trim_space(s)
-	if len(t) > 0 && t[0] == '+' { t = t[1:] }
+	if allow_plus && len(t) > 0 && t[0] == '+' { t = t[1:] }
 	if len(t) == 0 { return 0, false }
 	for i in 0 ..< len(t) {
 		if t[i] < '0' || t[i] > '9' { return 0, false }

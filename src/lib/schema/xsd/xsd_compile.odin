@@ -1,7 +1,15 @@
 package xsd
 
+import "base:runtime"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
+
+@(private = "file")
+alloc_none :: proc(n: int, scratch: runtime.Allocator) -> []rules.Node_Index {
+	sl := make([]rules.Node_Index, n, scratch)
+	for &v in sl { v = rules.NONE }
+	return sl
+}
 
 // Compiles an XML Schema (XSD 1.0/1.1) document `doc` (built via `xml.build` with `dups = .Group`) into a
 // `rules.Description`. Passing a document built without `dups = .Group` collapses repeated XSD child elements
@@ -41,11 +49,13 @@ compile_xsd :: proc(
 		doc               = doc,
 		schema            = &schema,
 		assert_format     = opts.assert_format.? or_else true,
-		ct_nodes          = make([]rules.Node_Index, len(schema.complex_types), sess.scratch),
-		st_nodes          = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
-		el_nodes          = make([]rules.Node_Index, len(schema.elements), sess.scratch),
-		attr_st_nodes     = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
-		elem_st_nodes     = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
+		ct_nodes          = alloc_none(len(schema.complex_types), sess.scratch),
+		el_nodes          = alloc_none(len(schema.elements), sess.scratch),
+		st_slot_nodes     = {
+			.Plain = alloc_none(len(schema.simple_types), sess.scratch),
+			.Elem  = alloc_none(len(schema.simple_types), sess.scratch),
+			.Attr  = alloc_none(len(schema.simple_types), sess.scratch),
+		},
 		list_item_pats    = make([]string, len(schema.simple_types), sess.scratch),
 		ct_done           = make([]bool, len(schema.complex_types), sess.scratch),
 		el_done           = make([]bool, len(schema.elements), sess.scratch),
@@ -58,10 +68,10 @@ compile_xsd :: proc(
 		active_attr_group = make([]bool, len(schema.attr_groups), sess.scratch),
 	}
 	intern_cap := max(len(doc.nodes) / 4, est_nodes)
-	db_init(&c.b, &d, sess.out_alloc, allocator, sess.scratch, opts.budget, sess.budget_at, intern_cap)
+	db_init(&c.b, &d, &sess, opts.budget, intern_cap)
 
 	need_alloc_fail := (len(schema.complex_types) > 0 && (c.ct_nodes == nil || c.ct_done == nil || c.active_extend == nil)) ||
-		(len(schema.simple_types) > 0 && (c.st_nodes == nil || c.attr_st_nodes == nil || c.elem_st_nodes == nil || c.list_item_pats == nil || c.active_simple == nil)) ||
+		(len(schema.simple_types) > 0 && (c.st_slot_nodes[.Plain] == nil || c.st_slot_nodes[.Elem] == nil || c.st_slot_nodes[.Attr] == nil || c.list_item_pats == nil || c.active_simple == nil)) ||
 		(len(schema.elements) > 0 && (c.el_nodes == nil || c.el_done == nil)) ||
 		(len(schema.groups) > 0 && (c.active_group == nil || c.group_lowered == nil || c.group_size == nil || c.group_done == nil)) ||
 		(len(schema.attr_groups) > 0 && c.active_attr_group == nil)
@@ -69,11 +79,6 @@ compile_xsd :: proc(
 		db_note_alloc_fail(&c.b)
 		return {}, db_final_error(&c.b)
 	}
-	for &v in c.ct_nodes { v = rules.NONE }
-	for &v in c.st_nodes { v = rules.NONE }
-	for &v in c.el_nodes { v = rules.NONE }
-	for &v in c.attr_st_nodes { v = rules.NONE }
-	for &v in c.elem_st_nodes { v = rules.NONE }
 	for &v in c.attr_builtin_nodes { v = rules.NONE }
 	for &v in c.elem_builtin_nodes { v = rules.NONE }
 	c.any_type_elem_node = rules.NONE
@@ -104,10 +109,8 @@ Xsd_Compiler :: struct {
 	doc:                ^tape.Document,
 	schema:             ^Xsd_Schema,
 	ct_nodes:           []rules.Node_Index,
-	st_nodes:           []rules.Node_Index,
 	el_nodes:           []rules.Node_Index,
-	attr_st_nodes:      []rules.Node_Index,
-	elem_st_nodes:      []rules.Node_Index,
+	st_slot_nodes:      [Simple_Slot][]rules.Node_Index,
 	list_item_pats:     []string,
 	ct_done:            []bool,
 	el_done:            []bool,
@@ -363,11 +366,7 @@ xc_compile_global_element :: proc(c: ^Xsd_Compiler, idx, depth: int) -> rules.No
 	if db_failed(&c.b) { return rules.NONE }
 	c.el_nodes[idx] = slot
 	db_name_node(&c.b, slot, el.name)
-	xc_compile_element_into(c, el, slot, depth + 1)
-	if !db_failed(&c.b) {
-		c.b.d.nodes[slot].xsd_nillable = el.nillable
-		c.b.d.nodes[slot].xsd_type_flags += eff_elem_block(c, el)
-	}
+	xc_compile_element_into(c, el, depth + 1, slot)
 	c.el_done[idx] = true
 	return slot
 }
@@ -380,65 +379,59 @@ xc_compile_local_element :: proc(c: ^Xsd_Compiler, el: ^Xsd_Element, depth: int)
 		if !ok { return "", rules.NONE }
 		return c.schema.elements[idx].name, xc_compile_global_element(c, idx, depth + 1)
 	}
-
-	eff_blk := eff_elem_block(c, el)
-	if !el.nillable && !el.has_fixed && !el.has_default && eff_blk == {} && el.doc_text == "" && el.inline_complex == nil && el.inline_simple == nil {
-		if el.type_ref.local == "" {
-			c.used_elem_bt[.Any_Type] = true
-			return el.name, xc_any_type_elem_node(c)
-		}
-		kind, bt, idx := xc_resolve_type_qname(c, el.type_ref, el.node)
-		switch kind {
-		case .None:    return "", rules.NONE
-		case .Builtin: return el.name, xc_elem_builtin(c, bt)
-		case .Complex:
-			target := xc_compile_global_complex(c, idx, depth + 1)
-			if db_failed(&c.b) { return "", rules.NONE }
-			return el.name, target if c.ct_done[idx] else db_ref_node(&c.b, target)
-		case .Simple:
-			return el.name, xc_compile_global_simple(c, idx, depth + 1, .Elem)
-		}
-	}
-
-	slot := db_scalar(&c.b, rules.Node{kinds = rules.EVERY_KIND})
-	if db_failed(&c.b) { return "", rules.NONE }
-	xc_compile_element_into(c, el, slot, depth + 1)
-	return el.name, slot
+	return el.name, xc_compile_element_into(c, el, depth)
 }
 
 @(private = "file")
-xc_compile_element_into :: proc(c: ^Xsd_Compiler, el: ^Xsd_Element, target_slot: rules.Node_Index, depth: int) {
-	if db_failed(&c.b) { return }
+xc_compile_element_into :: proc(c: ^Xsd_Compiler, el: ^Xsd_Element, depth: int, target_slot := rules.NONE) -> rules.Node_Index {
+	if db_failed(&c.b) { return rules.NONE }
+	eff_blk := eff_elem_block(c, el)
+	can_share := target_slot == rules.NONE && !el.nillable && !el.has_fixed && !el.has_default && eff_blk == {} && el.doc_text == ""
+	slot := target_slot
+	if slot == rules.NONE && (!can_share || el.inline_complex != nil || el.inline_simple != nil) {
+		slot = db_scalar(&c.b, rules.Node{kinds = rules.EVERY_KIND})
+		if db_failed(&c.b) { return rules.NONE }
+	}
 	switch {
 	case el.inline_complex != nil:
-		xc_compile_complex_body(c, el.inline_complex, el.name, el.nillable, el.doc_text, target_slot, depth + 1, el)
-		if !db_failed(&c.b) { c.b.d.nodes[target_slot].xsd_builtin = 0 }
+		xc_compile_complex_body(c, el.inline_complex, el.name, el.nillable, el.doc_text, slot, depth + 1, el)
+		if !db_failed(&c.b) { c.b.d.nodes[slot].xsd_builtin = 0 }
 	case el.inline_simple != nil:
 		sr := xc_build_simple_type(c, el.inline_simple, depth + 1)
 		sr.node.xsd_builtin = 0
-		if !db_failed(&c.b) { finalize_scalar_element(c, &sr, el, target_slot, false) }
+		if !db_failed(&c.b) { finalize_scalar_element(c, &sr, el, slot, false) }
 	case el.type_ref.local != "":
 		kind, bt, idx := xc_resolve_type_qname(c, el.type_ref, el.node)
 		switch kind {
 		case .None:
+			return rules.NONE
 		case .Builtin:
+			if can_share { return xc_elem_builtin(c, bt) }
 			c.used_elem_bt[bt] = true
 			sr := make_builtin_simple_result(bt, c.assert_format)
-			finalize_scalar_element(c, &sr, el, target_slot, bt == .Any_Type)
+			finalize_scalar_element(c, &sr, el, slot, bt == .Any_Type)
 		case .Complex:
-			if target := xc_compile_global_complex(c, idx, depth + 1); !db_failed(&c.b) { fill_ref_element_slot(c, target_slot, target, el) }
+			target := xc_compile_global_complex(c, idx, depth + 1)
+			if db_failed(&c.b) { return rules.NONE }
+			if can_share { return target if c.ct_done[idx] else db_ref_node(&c.b, target) }
+			fill_ref_element_slot(c, slot, target, el)
 		case .Simple:
-			if target := xc_compile_global_simple(c, idx, depth + 1, .Elem); !db_failed(&c.b) { fill_ref_element_slot(c, target_slot, target, el) }
+			target := xc_compile_global_simple(c, idx, depth + 1, .Elem)
+			if db_failed(&c.b) { return rules.NONE }
+			if can_share { return target }
+			fill_ref_element_slot(c, slot, target, el)
 		}
 	case:
 		c.used_elem_bt[.Any_Type] = true
+		if can_share { return xc_any_type_elem_node(c) }
 		sr := Simple_Result{node = {kinds = rules.EVERY_KIND, xsd_type_flags = {.Any_Type}, xsd_builtin = u8(Builtin_Type.Any_Type), array = -1, object = -1}}
-		finalize_scalar_element(c, &sr, el, target_slot, true)
+		finalize_scalar_element(c, &sr, el, slot, true)
 	}
 	if !db_failed(&c.b) {
-		c.b.d.nodes[target_slot].xsd_nillable = el.nillable
-		c.b.d.nodes[target_slot].xsd_type_flags += eff_elem_block(c, el)
+		c.b.d.nodes[slot].xsd_nillable = el.nillable
+		c.b.d.nodes[slot].xsd_type_flags += eff_blk
 	}
+	return slot
 }
 
 @(private)
@@ -498,6 +491,31 @@ xc_apply_default_fixed :: proc(
 	return !db_failed(&c.b)
 }
 
+@(private)
+xc_store_element_node :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, el: ^Xsd_Element, nillable: bool, target_slot: rules.Node_Index) -> bool {
+	n := &sr.node
+	if el != nil && !xc_apply_default_fixed(c, el.has_default, el.default_val, el.has_fixed, el.fixed_val, n, n, el.node, "default value does not match element type", "fixed value does not match element type") {
+		return false
+	}
+	if el != nil && el.has_fixed {
+		if el.nillable || (sr.empty_capable && el.fixed_val == "") {
+			n.kinds -= {.Null}
+			wrap_nullable_arm(c, target_slot, n^)
+			return true
+		}
+		if sr.empty_capable { n.kinds -= {.Null} }
+	} else if nillable {
+		if node_needs_nullable_wrapper(n) {
+			wrap_nullable_arm(c, target_slot, n^)
+			return true
+		}
+		n.kinds += {.Null}
+	}
+	if db_failed(&c.b) { return false }
+	c.b.d.nodes[target_slot] = n^
+	return true
+}
+
 @(private = "file")
 finalize_scalar_element :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, el: ^Xsd_Element, target_slot: rules.Node_Index, is_any_type: bool) {
 	n := &sr.node
@@ -506,26 +524,9 @@ finalize_scalar_element :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, el: ^Xsd_E
 		if oidx := db_closed_empty_attrs(&c.b); oidx >= 0 { n.attributes = oidx + 1 }
 	}
 	if el.doc_text != "" && n.description == "" { n.description = db_keep(&c.b, el.doc_text) }
-	if !xc_apply_default_fixed(c, el.has_default, el.default_val, el.has_fixed, el.fixed_val, n, n, el.node, "default value does not match element type", "fixed value does not match element type") {
+	if !xc_store_element_node(c, sr, el, el.nillable, target_slot) {
 		rules.node_destroy_slices(n, c.b.allocator)
-		return
 	}
-	if el.has_fixed {
-		if el.nillable || (sr.empty_capable && el.fixed_val == "") {
-			n.kinds -= {.Null}
-			wrap_nullable_arm(c, target_slot, n^)
-			return
-		}
-		if sr.empty_capable { n.kinds -= {.Null} }
-	} else if el.nillable {
-		if node_needs_nullable_wrapper(n) {
-			wrap_nullable_arm(c, target_slot, n^)
-			return
-		}
-		n.kinds += {.Null}
-	}
-	if db_failed(&c.b) { rules.node_destroy_slices(n, c.b.allocator); return }
-	c.b.d.nodes[target_slot] = n^
 }
 
 @(private = "file")
@@ -618,19 +619,21 @@ compile_xsd_type_registry :: proc(c: ^Xsd_Compiler) {
 	for &v in bt_to_idx { v = -1 }
 	user_base_names := make([dynamic]string, 0, total_user, c.b.scratch)
 
-	push_user_type_decl :: proc(
+	push_type_decl :: proc(
 		c: ^Xsd_Compiler, name: string, nid: rules.Node_Index,
-		deriv: rules.Xml_Deriv_Kind, base_bt: u8, base_name: string,
-		name_to_idx: ^map[string]i32, user_base_names: ^[dynamic]string,
+		deriv: rules.Xml_Deriv_Kind, base_bt: u8, base_name := "",
+		bt_id := u8(0), name_to_idx: ^map[string]i32 = nil, user_base_names: ^[dynamic]string = nil,
 	) -> bool {
 		ti := i32(len(c.b.type_buf))
 		nm := db_keep(&c.b, name)
 		if !db_push_scratch(&c.b, &c.b.type_buf, rules.Xml_Type_Decl{
-			name = nm, node = nid, base_idx = -1, base_builtin = base_bt,
+			name = nm, node = nid, base_idx = -1, bt_id = bt_id, base_builtin = base_bt,
 			deriv = deriv, flags = c.b.d.nodes[nid].xsd_type_flags,
 		}) { return false }
-		if !db_push(&c.b, user_base_names, base_name) { return false }
-		if _, merr := map_insert(name_to_idx, name, ti); merr != nil { db_note_alloc_fail(&c.b); return false }
+		if user_base_names != nil && !db_push(&c.b, user_base_names, base_name) { return false }
+		if name_to_idx != nil {
+			if _, merr := map_insert(name_to_idx, name, ti); merr != nil { db_note_alloc_fail(&c.b); return false }
+		}
 		return true
 	}
 
@@ -645,7 +648,7 @@ compile_xsd_type_registry :: proc(c: ^Xsd_Compiler) {
 			if ct.derivation == .Complex_Extension || ct.derivation == .Simple_Extension { deriv = .Extension }
 			if qname_is_xsd(ct.base) { base_bt = u8(lookup_builtin_type(ct.base.local)) } else if ct.base.local != "" { base_name = ct.base.local }
 		}
-		if !push_user_type_decl(c, ct.name, nid, deriv, base_bt, base_name, &name_to_idx, &user_base_names) { return }
+		if !push_type_decl(c, ct.name, nid, deriv, base_bt, base_name, 0, &name_to_idx, &user_base_names) { return }
 	}
 
 	for st, idx in c.schema.simple_types {
@@ -663,7 +666,7 @@ compile_xsd_type_registry :: proc(c: ^Xsd_Compiler) {
 		case .List, .Union:
 			base_bt, deriv = u8(Builtin_Type.Any_Simple_Type), .None
 		}
-		if !push_user_type_decl(c, st.name, nid, deriv, base_bt, base_name, &name_to_idx, &user_base_names) { return }
+		if !push_type_decl(c, st.name, nid, deriv, base_bt, base_name, 0, &name_to_idx, &user_base_names) { return }
 	}
 
 	// Mark every built-in subtype reachable via `xsi:type` from built-in element types used in this schema.
@@ -683,20 +686,12 @@ compile_xsd_type_registry :: proc(c: ^Xsd_Compiler) {
 		nid := xc_elem_builtin(c, bt)
 		if db_failed(&c.b) { return }
 		par, _ := builtin_parent(bt)
-		flags := c.b.d.nodes[nid].xsd_type_flags
 		deriv := rules.Xml_Deriv_Kind.Restriction if par != .None else .None
-		if bname := builtin_xsd_name(bt); bname != "" {
-			bt_to_idx[bt] = i32(len(c.b.type_buf))
-			if !db_push_scratch(&c.b, &c.b.type_buf, rules.Xml_Type_Decl{
-				name = db_keep(&c.b, bname), node = nid, base_idx = -1,
-				bt_id = u8(bt), base_builtin = u8(par), deriv = deriv, flags = flags,
-			}) { return }
-		}
-		if bt == .Any_Simple_Type {
-			if !db_push_scratch(&c.b, &c.b.type_buf, rules.Xml_Type_Decl{
-				name = db_keep(&c.b, "anyAtomicType"), node = nid, base_idx = -1,
-				bt_id = u8(bt), base_builtin = u8(par), deriv = deriv, flags = flags,
-			}) { return }
+		names := [2]string{builtin_xsd_name(bt), "anyAtomicType" if bt == .Any_Simple_Type else ""}
+		for nm, ni in names {
+			if nm == "" { continue }
+			if ni == 0 { bt_to_idx[bt] = i32(len(c.b.type_buf)) }
+			if !push_type_decl(c, nm, nid, deriv, u8(par), "", u8(bt)) { return }
 		}
 	}
 

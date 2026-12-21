@@ -32,7 +32,7 @@ reduce_op :: proc(p: ^Parser, op: Op_Entry, vals: ^[dynamic]Expr_Index, not_dept
 				return p_push(p, vals, child_idx)
 			}
 		}
-		idx := p_expr(p, op.tok, Expr{kind = .Not, lhs = child_idx})
+		idx := p_expr(p, Expr{kind = .Not, lhs = child_idx})
 		return idx != NO_EXPR && p_push(p, vals, idx)
 	}
 	if len(vals) < 2 {
@@ -42,7 +42,7 @@ reduce_op :: proc(p: ^Parser, op: Op_Entry, vals: ^[dynamic]Expr_Index, not_dept
 	rhs := pop(vals)
 	lhs := pop(vals)
 	ek: Expr_Kind = .And if op.kind == .And else .Or
-	idx := p_expr(p, op.tok, Expr{kind = ek, lhs = lhs, rhs = rhs})
+	idx := p_expr(p, Expr{kind = ek, lhs = lhs, rhs = rhs})
 	return idx != NO_EXPR && p_push(p, vals, idx)
 }
 
@@ -133,9 +133,8 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 			p_fail(p, .Syntax, "unexpected token in CHECK expression", p.cur)
 			return NO_EXPR
 		}
-		tok := p.cur
 		skip_unsupported_atom(p)
-		vals[len(vals) - 1] = p_unsupported(p, tok)
+		vals[len(vals) - 1] = p_unsupported(p)
 		if vals[len(vals) - 1] == NO_EXPR {
 			return NO_EXPR
 		}
@@ -167,29 +166,27 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 @(private = "file")
 parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 	if is_arith_op(p.cur.kind) {
-		tok := p.cur
 		skip_unsupported_atom(p)
-		return p_unsupported(p, tok)
+		return p_unsupported(p)
 	}
 
 	if p_is_kw(p, "IS") {
-		tok := p_advance(p)
+		p_advance(p)
 		neg := p_eat_kw(p, "NOT")
 		if p_eat_kw(p, "NULL") {
-			return p_expr(p, tok, Expr{kind = .Is_Null, lhs = lhs, negated = neg})
+			return p_expr(p, Expr{kind = .Is_Null, lhs = lhs, negated = neg})
 		}
 		if p_is_any_kw(p, "TRUE", "FALSE") {
 			bval := p_is_kw(p, "TRUE")
 			p_advance(p)
-			return p_expr(p, tok, Expr{kind = .Is_Bool, lhs = lhs, negated = neg, lit = {kind = .Bool, bool_val = bval}})
+			return p_expr(p, Expr{kind = .Is_Bool, lhs = lhs, negated = neg, lit = {kind = .Bool, bool_val = bval}})
 		}
 		// `IS DISTINCT FROM`, `IS UNKNOWN` and the like are not modelled.
 		skip_unsupported_atom(p)
-		return p_unsupported(p, tok)
+		return p_unsupported(p)
 	}
 
 	neg := false
-	start_tok := p.cur
 	if p_is_kw(p, "NOT") && p_peek_any_kw(p, "BETWEEN", "IN", "LIKE", "ILIKE") {
 		neg = true
 		p_advance(p)
@@ -205,7 +202,7 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 			if p_eat_kw(p, "AND") {
 				skip_unsupported_atom(p)
 			}
-			return p_unsupported(p, start_tok)
+			return p_unsupported(p)
 		}
 		if !p_eat_kw(p, "AND") {
 			p_fail(p, .Syntax, "expected AND in BETWEEN expression", p.cur)
@@ -215,7 +212,7 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 		if p.err.kind != .None {
 			return NO_EXPR
 		}
-		return p_expr(p, start_tok, Expr{kind = .Between, lhs = lhs, rhs = lo, hi = hi, negated = neg})
+		return p_expr(p, Expr{kind = .Between, lhs = lhs, rhs = lo, hi = hi, negated = neg})
 	}
 
 	if p_eat_kw(p, "IN") {
@@ -227,16 +224,16 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 			return NO_EXPR
 		}
 		if !all_literal {
-			return p_unsupported(p, start_tok)
+			return p_unsupported(p)
 		}
-		return p_expr(p, start_tok, Expr{kind = .In_List, lhs = lhs, literals = lits, negated = neg, null_listed = null_listed})
+		return p_expr(p, Expr{kind = .In_List, lhs = lhs, literals = lits, negated = neg, null_listed = null_listed})
 	}
 
 	if p_eat_kw(p, "LIKE") {
 		pat, pok := p_read_string(p)
 		if !pok {
 			skip_unsupported_atom(p)
-			return p_unsupported(p, start_tok)
+			return p_unsupported(p)
 		}
 		skip_pg_cast(p)
 		// PostgreSQL and MySQL escape with a backslash unless `ESCAPE` names another character or, as `''`, none.
@@ -251,18 +248,18 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 			skip_pg_cast(p)
 			esc = es[0] if len(es) == 1 else 0
 		}
-		return p_expr(p, start_tok, Expr{kind = .Like, lhs = lhs, pattern = pat, escape = esc, negated = neg})
+		return p_expr(p, Expr{kind = .Like, lhs = lhs, pattern = pat, escape = esc, negated = neg})
 	}
 
 	if p_eat_kw(p, "ILIKE") {
 		skip_unsupported_atom(p)
-		return p_unsupported(p, start_tok)
+		return p_unsupported(p)
 	}
 
 	if cmp, is_cmp := token_to_cmp(p.cur.kind); is_cmp {
-		tok := p_advance(p)
+		p_advance(p)
 		if p_is_any_kw(p, "ANY", "SOME", "ALL") && p_peek(p).kind == .LParen {
-			return parse_quantified(p, lhs, cmp, tok)
+			return parse_quantified(p, lhs, cmp)
 		}
 		rhs := parse_term(p)
 		if p.err.kind != .None {
@@ -270,9 +267,9 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 		}
 		if is_arith_op(p.cur.kind) {
 			skip_unsupported_atom(p)
-			return p_unsupported(p, tok)
+			return p_unsupported(p)
 		}
-		return p_expr(p, tok, Expr{kind = .Compare, cmp = cmp, lhs = lhs, rhs = rhs})
+		return p_expr(p, Expr{kind = .Compare, cmp = cmp, lhs = lhs, rhs = rhs})
 	}
 
 	return lhs
@@ -315,7 +312,7 @@ parse_literal_list :: proc(p: ^Parser, close: Token_Kind) -> (lits: []Literal, n
 // `x = ANY (ARRAY[...])` and `x <> ALL (ARRAY[...])`, which `pg_dump` writes for `IN` and `NOT IN`, as those lists.
 // pg_dump wraps a cast array in one more pair of parentheses: `= ANY ((ARRAY[...])::text[])`.
 @(private = "file")
-parse_quantified :: proc(p: ^Parser, lhs: Expr_Index, cmp: Cmp_Op, tok: Token) -> Expr_Index {
+parse_quantified :: proc(p: ^Parser, lhs: Expr_Index, cmp: Cmp_Op) -> Expr_Index {
 	all := p_is_kw(p, "ALL")
 	p_advance(p)
 	p_advance(p)
@@ -327,7 +324,7 @@ parse_quantified :: proc(p: ^Parser, lhs: Expr_Index, cmp: Cmp_Op, tok: Token) -
 	if !listed || !p_is_kw(p, "ARRAY") || p_peek(p).kind != .LBracket {
 		skip_open_parens(p, 2 if wrapped else 1)
 		skip_pg_cast(p)
-		return p_unsupported(p, tok)
+		return p_unsupported(p)
 	}
 	p_advance(p)
 	p_advance(p)
@@ -340,7 +337,7 @@ parse_quantified :: proc(p: ^Parser, lhs: Expr_Index, cmp: Cmp_Op, tok: Token) -
 		if p.cur.kind != .RParen && p.cur.kind != .Eof && p.cur.kind != .Semi {
 			skip_open_parens(p, 2)
 			skip_pg_cast(p)
-			return p_unsupported(p, tok)
+			return p_unsupported(p)
 		}
 		if !p_expect(p, .RParen, "expected ')' closing ARRAY") {
 			return NO_EXPR
@@ -350,15 +347,15 @@ parse_quantified :: proc(p: ^Parser, lhs: Expr_Index, cmp: Cmp_Op, tok: Token) -
 	if p.cur.kind != .RParen && p.cur.kind != .Eof && p.cur.kind != .Semi {
 		skip_open_parens(p, 1)
 		skip_pg_cast(p)
-		return p_unsupported(p, tok)
+		return p_unsupported(p)
 	}
 	if !p_expect(p, .RParen, "expected ')' after ANY or ALL") {
 		return NO_EXPR
 	}
 	if !all_literal {
-		return p_unsupported(p, tok)
+		return p_unsupported(p)
 	}
-	return p_expr(p, tok, Expr{kind = .In_List, lhs = lhs, literals = lits, negated = all, null_listed = null_listed})
+	return p_expr(p, Expr{kind = .In_List, lhs = lhs, literals = lits, negated = all, null_listed = null_listed})
 }
 
 @(private = "file")
@@ -387,11 +384,11 @@ parse_term :: proc(p: ^Parser) -> Expr_Index {
 			p_advance(p)
 		}
 		skip_pg_cast(p)
-		return p_unsupported(p, tok)
+		return p_unsupported(p)
 	}
 	if lit, lok := try_parse_literal(p); lok {
 		skip_pg_cast(p)
-		return p_expr(p, tok, Expr{kind = .Literal, lit = lit})
+		return p_expr(p, Expr{kind = .Literal, lit = lit})
 	}
 
 	if tok.kind == .Ident || tok.kind == .Quoted_Ident {
@@ -403,7 +400,7 @@ parse_term :: proc(p: ^Parser) -> Expr_Index {
 		}
 
 		if p.cur.kind == .LParen {
-			if qual == "" && is_unquoted && (ascii_eq_upper(first_raw, "LENGTH") || ascii_eq_upper(first_raw, "CHAR_LENGTH") || ascii_eq_upper(first_raw, "CHARACTER_LENGTH")) {
+			if qual == "" && is_unquoted && (ascii_eq_fold(first_raw, "LENGTH") || ascii_eq_fold(first_raw, "CHAR_LENGTH") || ascii_eq_fold(first_raw, "CHARACTER_LENGTH")) {
 				p_advance(p)
 				// Unwrap `length((col)::text)` and `length(col::text)` as `pg_dump` writes them.
 				arg_depth := 0
@@ -427,18 +424,18 @@ parse_term :: proc(p: ^Parser) -> Expr_Index {
 				if aok && p.cur.kind == .RParen {
 					p_advance(p)
 					skip_pg_cast(p)
-					return p_expr(p, tok, Expr{kind = .Length_Call, ident = arg_col, table_qual = arg_qual})
+					return p_expr(p, Expr{kind = .Length_Call, ident = arg_col, table_qual = arg_qual})
 				}
 				skip_open_parens(p, 1 + arg_depth)
 			} else {
 				skip_balanced_parens(p)
 			}
 			skip_pg_cast(p)
-			return p_unsupported(p, tok)
+			return p_unsupported(p)
 		}
 
 		skip_pg_cast(p)
-		return p_expr(p, tok, Expr{kind = .Ident, ident = name, table_qual = qual})
+		return p_expr(p, Expr{kind = .Ident, ident = name, table_qual = qual})
 	}
 
 	#partial switch tok.kind {
@@ -447,5 +444,5 @@ parse_term :: proc(p: ^Parser) -> Expr_Index {
 		return NO_EXPR
 	}
 	skip_unsupported_atom(p)
-	return p_unsupported(p, tok)
+	return p_unsupported(p)
 }

@@ -8,16 +8,6 @@ import "stury:lib/base/spell"
 // starts past the empty and comment lines, and where each ends outside a quoted cell. A walk reads the header's cell
 // count and a fault's record from it, and the records and the text in pieces frame their records with it.
 
-// Returns the first byte of `src` at or after `lo`, past a byte order mark at the text's first byte. A mark at a later
-// byte is a cell byte.
-@(private)
-text_start :: #force_inline proc "contextless" (src: []u8, lo: u64) -> u64 {
-	if lo == 0 {
-		return u64(spell.bom_length(src))
-	}
-	return min(lo, u64(len(src)))
-}
-
 // Returns the first byte of the first record at or after `start`. Skips empty lines, lines holding only a CR LF, and
 // lines whose first byte is `comment` when `comment` is not 0. A lone CR is not skipped. Returns `len(src)` when no
 // record starts at or after `start`.
@@ -96,7 +86,7 @@ record_start_on :: #force_inline proc "contextless" (src: []u8, at: ^Frame_At, c
 // the header makes, since the pass reads the same record the same way when it does not fault.
 @(private, cold, require_results)
 header_cells :: #force_no_inline proc "contextless" (src: []u8, $S: Spec, delim, comment: u8) -> int {
-	at := record_start(src, int(text_start(src, 0)), comment)
+	at := record_start(src, int(spell.text_start(src, 0)), comment)
 	if at >= len(src) {
 		return 0
 	}
@@ -256,7 +246,7 @@ line_end_in_blocks :: #force_inline proc "contextless" (src: []u8, start: int, $
 	when S != .Csv {
 		_, _, _ = in_quote, closed, begun
 	}
-	for pos := start; pos < n; pos += 64 {
+	for pos := start; pos < n; {
 		b := kernel.load_block(src, pos)
 		when S == .Csv {
 			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, delim), kernel.eq(b, '\n')})
@@ -286,6 +276,12 @@ line_end_in_blocks :: #force_inline proc "contextless" (src: []u8, start: int, $
 				return pos + int(intrinsics.count_trailing_zeros(lfs))
 			}
 		}
+		when size_of(int) == 4 {
+			if n - pos <= 64 {
+				break
+			}
+		}
+		pos += 64
 	}
 	return -1
 }
@@ -303,7 +299,7 @@ frame_line :: #force_inline proc "contextless" (src: []u8, start: int, $S: Spec,
 
 @(private = "file")
 frame_line_with :: #force_inline proc "contextless" (src: []u8, start: int, $S: Spec, delim: u8, $CLIP: bool) -> (line_end, line_end_lo: int) {
-	at := -1
+	at: int
 	when ODIN_ARCH == .amd64 {
 		if kernel.tier() == .V3 {
 			at = line_end_v3(src, start, S, delim)
@@ -317,14 +313,17 @@ frame_line_with :: #force_inline proc "contextless" (src: []u8, start: int, $S: 
 		s := scan_record_with(src, start, 0, S, delim, CLIP)
 		return s.line_end, s.line_end_lo
 	}
-	if at > start && src[at - 1] == '\r' {
-		return at, at - 1
-	}
-	return at, at
+	return at, strip_cr(src, start, at)
+}
+
+@(private)
+strip_cr :: #force_inline proc "contextless" (src: []u8, start, lf: int) -> int #no_bounds_check {
+	return lf - int(lf > start && src[lf - 1] == '\r')
 }
 
 // Returns the byte offset of the LF that ends the CSV record starting at `start` (or `len(src)` when unclosed or at EOF).
 // Scans unclipped so multi-line quoted records crossing a prefix slice boundary report `len(src)` instead of an internal LF.
+// `delim` must be a validated ASCII CSV delimiter (not 0, '\r', '\n', or '"').
 @(require_results)
 csv_record_end :: proc "contextless" (src: []u8, start: int, delim := u8(',')) -> int {
 	if start < 0 || start >= len(src) {

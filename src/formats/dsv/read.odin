@@ -10,69 +10,49 @@ import "stury:lib/core/tape"
 // as one UTF-8 character or, under `SPELLING_LAX`, U+FFFD for each maximal subpart of an ill-formed sequence, and a key
 // of a column past the header as its 1-based position.
 
-// The quote bytes around cell `t`: 1 on each side of a quoted CSV cell, 0 around any other.
-@(private)
-quotes :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
-	q := u8(t.spelling & tape.SPELLING_QUOTED != 0)
-	return q, q
-}
-
 // The size in bytes of a buffer that holds the decoded text of cell `t`. The span, because an escape decodes to no more
 // bytes than it spells. Three times the span for a `SPELLING_LAX` cell, because a tolerated byte reads as U+FFFD.
 // `COLUMN_ROOM` for a key named by its column's position.
 @(private)
 decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	if t.spelling & tape.SPELLING_PLACED != 0 {
-		return COLUMN_ROOM
+		return 10 if t.lo <= u64(max(u32)) else COLUMN_ROOM
 	}
-	return int(t.n) * (3 if t.spelling & tape.SPELLING_LAX != 0 else 1)
+	return tape.room_lax(src, t, nil)
 }
 
 // Decodes the text of cell `t` of `src`, a text of spec `S`, into `buf`. False when `buf` is shorter than
 // `decode_room` gives.
 @(private)
 decode_cell :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, $S: Spec) -> (s: string, ok: bool) #no_bounds_check {
-	if decode_room(src, t, nil) > len(buf) {
+	if r := decode_room(src, t, nil); r < 0 || r > len(buf) {
 		return "", false
 	}
 	n := 0
-	when S == .Csv {
-		// A quoted cell with no ill-formed sequence decodes as the runs between its `""` pairs, each pair one quote.
-		if t.spelling & (tape.SPELLING_LAX | tape.SPELLING_PLACED) == 0 && t.spelling & tape.SPELLING_QUOTED != 0 {
+	when S == .Csv || S == .Tsv {
+		// Unlaxed cells decode as runs between their `""` pairs (quoted CSV) or `\x` escapes (TSV).
+		fast := (t.spelling & tape.SPELLING_QUOTED != 0) if S == .Csv else true
+		if t.spelling & (tape.SPELLING_LAX | tape.SPELLING_PLACED) == 0 && fast {
 			p, end := int(t.lo), int(t.lo) + int(t.n)
+			needle := u8('"') if S == .Csv else u8('\\')
 			for p < end {
-				k := kernel.index_byte(src[p:end], '"')
+				k := kernel.index_byte(src[p:end], needle)
 				if k < 0 {
 					intrinsics.mem_copy_non_overlapping(raw_data(buf[n:]), raw_data(src[p:]), end - p)
 					n += end - p
 					break
 				}
-				intrinsics.mem_copy_non_overlapping(raw_data(buf[n:]), raw_data(src[p:]), k + 1)
-				n += k + 1
-				p += k + 2
-			}
-			return string(buf[:n]), true
-		}
-	} else when S == .Tsv {
-		// An escaped cell with no ill-formed sequence decodes as the runs between its `\x` escapes.
-		if t.spelling & (tape.SPELLING_LAX | tape.SPELLING_PLACED) == 0 {
-			p, end := int(t.lo), int(t.lo) + int(t.n)
-			for p < end {
-				k := kernel.index_byte(src[p:end], '\\')
-				if k < 0 {
-					intrinsics.mem_copy_non_overlapping(raw_data(buf[n:]), raw_data(src[p:]), end - p)
-					n += end - p
-					break
+				when S == .Csv {
+					intrinsics.mem_copy_non_overlapping(raw_data(buf[n:]), raw_data(src[p:]), k + 1)
+					n += k + 1
+				} else {
+					if k > 0 {
+						intrinsics.mem_copy_non_overlapping(raw_data(buf[n:]), raw_data(src[p:]), k)
+						n += k
+					}
+					buf[n] = TSV_ESCAPED[src[p + k + 1]]
+					n += 1
 				}
-				if k > 0 {
-					intrinsics.mem_copy_non_overlapping(raw_data(buf[n:]), raw_data(src[p:]), k)
-					n += k
-				}
-				if p + k + 1 >= end {
-					break
-				}
-				buf[n] = TSV_ESCAPED[src[p + k + 1]]
-				n += 1
 				p += k + 2
 			}
 			return string(buf[:n]), true
@@ -122,9 +102,9 @@ cell_hash :: proc "contextless" (src: []u8, t: tape.Token, $S: Spec, seed: u64 =
 	}
 }
 
-// The most digits of a column's position, a `u32`.
+// The most digits of a column's position, a `u64`.
 @(private = "file")
-COLUMN_ROOM :: 10
+COLUMN_ROOM :: 20
 
 // The read position in the bytes a cell reads as, for `cell_byte`.
 @(private = "file")
@@ -173,6 +153,7 @@ cell_byte :: proc "contextless" (r: ^Cell_Reader) -> (u8, bool) #no_bounds_check
 			r.p += 1
 			return c, true
 		}
+		// Validated TSV tokens never end in an odd trailing backslash, so `r.p + 1 < r.end` holds here.
 		if r.tsv && c == '\\' {
 			r.p += 2
 			return TSV_ESCAPED[r.base[r.p - 1]], true

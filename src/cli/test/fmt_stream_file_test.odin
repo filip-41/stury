@@ -219,16 +219,21 @@ cli_fmt_stream_tabular_prescan_fallback_and_dropped_facts :: proc(t: ^testing.T)
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	// Header-only CSV / empty NDJSON / empty JSON array fail cleanly with "requires at least one column",
-	// and streaming prescan fallback matches buffered exit code & stderr.
+	// Empty NDJSON / empty JSON array (and header-only CSV to Parquet) fail cleanly with "requires at least one column";
+	// header-only CSV to Arrow emits valid 0-row Arrow IPC (`G060-F04`), and streaming prescan fallback matches buffered output.
 	hdr_only := write_tmp_str(t, dir, "empty_rows.csv", "a,b\n"); defer delete(hdr_only)
 	empty_nd := write_tmp_str(t, dir, "empty.ndjson", ""); defer delete(empty_nd)
 	empty_json := write_tmp_str(t, dir, "empty.json", "[]"); defer delete(empty_json)
 	for path in ([?]string{empty_nd, empty_json, hdr_only}) {
 		for to in ([?]string{"parquet", "arrow"}) {
 			rb := invoke({"fmt", "--to", to, path}); defer run_out_destroy(&rb)
-			testing.expect_value(t, rb.code, 5)
-			testing.expectf(t, strings.contains(rb.stderr, "requires at least one column"), "%s to %s stderr=%s", path, to, rb.stderr)
+			if path == hdr_only && to == "arrow" {
+				testing.expect_value(t, rb.code, 0)
+				testing.expect(t, len(rb.stdout) > 0, "expected 0-row Arrow IPC output")
+			} else {
+				testing.expect_value(t, rb.code, 5)
+				testing.expectf(t, strings.contains(rb.stderr, "requires at least one column"), "%s to %s stderr=%s", path, to, rb.stderr)
+			}
 			if path == hdr_only {
 				rs := invoke({"fmt", "--from", "csv", "--to", to, hdr_only}, force_regular_stdout = true); defer run_out_destroy(&rs)
 				testing.expect_value(t, rs.code, rb.code)

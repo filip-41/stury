@@ -633,3 +633,24 @@ an_index_into_a_row_without_a_header_is_the_cell :: proc(t: ^testing.T) {
 		testing.expectf(t, scanned == {.Found, "1"}, "window %d: scan %v", size, scanned)
 	}
 }
+
+@(test)
+ragged_scan_at_column_bits_boundary_matches_build :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "a,b\n")
+	for i in 0 ..< 63 { fmt.sbprintf(&b, "%sr0_%d", "," if i > 0 else "", i) }
+	strings.write_byte(&b, '\n')
+	for i in 0 ..< 65 { fmt.sbprintf(&b, "%sr1_%d", "," if i > 0 else "", i) }
+	strings.write_byte(&b, '\n')
+	src := transmute([]u8)strings.to_string(b)
+	dm, _ := tape.demand_of({{tape.All{}, tape.All{}}})
+	defer tape.destroy(&dm)
+	doc, err := dsv.scan(src, &dm, .Csv, {}, {tolerate = {.Ragged}})
+	defer tape.destroy(&doc)
+	testing.expect_value(t, err, nil)
+	n, p, ok := tape.answer({&doc, nil}, 0, 63 + 64)
+	txt, _ := text_of(&doc, n)
+	testing.expect(t, ok && p == .Found && txt == "r1_64")
+}

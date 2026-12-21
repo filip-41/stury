@@ -1,6 +1,7 @@
 // Shared streaming-vs-document schema check parity helpers and compact `rules.Description` builders.
 package testkit
 
+import "base:runtime"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
@@ -48,7 +49,7 @@ rules_add_object :: proc(d: ^srules.Description, members: []srules.Member, addit
 
 @(private = "file")
 build_fields_object :: proc(d: ^srules.Description, fields: []Rule_Field, additional: srules.Node_Index) -> srules.Node_Index {
-	members := make([]srules.Member, len(fields), context.temp_allocator)
+	members := make([]srules.Member, len(fields), d.allocator)
 	for f, i in fields {
 		node: srules.Node_Index
 		if f.item_kinds != {} {
@@ -59,7 +60,11 @@ build_fields_object :: proc(d: ^srules.Description, fields: []Rule_Field, additi
 		}
 		members[i] = {name = f.name, node = node, required = f.required}
 	}
-	return rules_add_object(d, members, additional)
+	obj_idx := i32(len(d.objects))
+	append(&d.objects, srules.Object{members = members, additional = additional, keys = srules.NONE})
+	idx := srules.Node_Index(len(d.nodes))
+	append(&d.nodes, srules.Node{kinds = {.Object}, array = -1, object = obj_idx})
+	return idx
 }
 
 // Compiles a flat object schema with `fields` (optionally wrapped in nested single-member objects `wrappers`,
@@ -142,12 +147,20 @@ check_parity :: proc(
 	defer check.result_destroy(&r_ds)
 	testing.expect_value(t, r_ds.valid, want_valid, loc = loc)
 	if sink_s != nil {
-		testing.expect_value(t, len(sink_s.entries), len(sink_d.entries), loc = loc)
+		if testing.expect_value(t, len(sink_s.entries), len(sink_d.entries), loc = loc) {
+			for se, i in sink_s.entries {
+				de := sink_d.entries[i]
+				testing.expectf(t, se.kind == de.kind && se.at == de.at && se.keyword == de.keyword,
+					"sink[%d]: stream={%v,%d,%q} doc={%v,%d,%q}", i, se.kind, se.at, se.keyword, de.kind, de.at, de.keyword, loc = loc)
+			}
+		}
 	}
 
 	if check_err && !want_valid {
 		testing.expect_value(t, r_s.err.kind, r_d.err.kind, loc = loc)
+		testing.expect_value(t, r_s.err.at, r_d.err.at, loc = loc)
 		testing.expect_value(t, r_s.err.keyword, r_d.err.keyword, loc = loc)
+		testing.expect_value(t, r_s.err.expected, r_d.err.expected, loc = loc)
 	}
 }
 
@@ -167,8 +180,8 @@ Check_Spec_Case :: struct($S: typeid) {
 	valid: bool,
 }
 
-// Runs `check_fn` with and without a sink on `src` and asserts full streaming-vs-document parity.
-check_parity_one :: proc(
+@(private = "file")
+check_parity_run :: proc(
 	t: ^testing.T,
 	plan: ^check.Plan,
 	reads: ^tape.Reads,
@@ -176,10 +189,10 @@ check_parity_one :: proc(
 	src: []u8,
 	want_valid: bool,
 	check_fn: proc(src: []u8, plan: ^check.Plan, sink: ^check.Sink) -> check.Result,
-	opts := check.Options{},
-	build_opts := tape.Options{},
-	check_err := false,
-	loc := #caller_location,
+	opts: check.Options,
+	build_opts: tape.Options,
+	check_err: bool,
+	loc: runtime.Source_Code_Location,
 ) {
 	r_s := check_fn(src, plan, nil)
 	sink_s: check.Sink
@@ -201,7 +214,7 @@ check_parity_cases_bytes :: proc(
 	loc := #caller_location,
 ) {
 	for c in cases {
-		check_parity_one(t, plan, reads, f, c.src, c.valid, check_fn, opts, build_opts, check_err, loc)
+		check_parity_run(t, plan, reads, f, c.src, c.valid, check_fn, opts, build_opts, check_err, loc)
 	}
 }
 
@@ -218,7 +231,7 @@ check_parity_cases_str :: proc(
 	loc := #caller_location,
 ) {
 	for c in cases {
-		check_parity_one(t, plan, reads, f, transmute([]u8)c.input, c.valid, check_fn, opts, build_opts, check_err, loc)
+		check_parity_run(t, plan, reads, f, transmute([]u8)c.input, c.valid, check_fn, opts, build_opts, check_err, loc)
 	}
 }
 

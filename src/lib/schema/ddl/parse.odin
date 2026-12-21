@@ -96,7 +96,7 @@ token_is_any_kw :: proc "contextless" (src: []u8, tok: Token, kws: ..string) -> 
 	}
 	raw := token_raw(src, tok)
 	for kw in kws {
-		if ascii_eq_upper(raw, kw) {
+		if ascii_eq_fold(raw, kw) {
 			return true
 		}
 	}
@@ -258,9 +258,7 @@ p_read_qualified_name :: proc(p: ^Parser) -> (schema_name, name: string, ok: boo
 }
 
 @(private)
-p_expr :: proc(p: ^Parser, tok: Token, e: Expr) -> Expr_Index {
-	e := e
-	e.offset = tok.lo
+p_expr :: proc(p: ^Parser, e: Expr) -> Expr_Index {
 	if !p_push(p, &p.exprs, e) {
 		return NO_EXPR
 	}
@@ -268,8 +266,8 @@ p_expr :: proc(p: ^Parser, tok: Token, e: Expr) -> Expr_Index {
 }
 
 @(private)
-p_unsupported :: proc(p: ^Parser, tok: Token) -> Expr_Index {
-	return p_expr(p, tok, Expr{kind = .Unsupported})
+p_unsupported :: proc(p: ^Parser) -> Expr_Index {
+	return p_expr(p, Expr{kind = .Unsupported})
 }
 
 // Whether `data` looks like SQL DDL (for extensionless stdin sniffing): skips a UTF-8 BOM, whitespace, and SQL
@@ -503,12 +501,9 @@ lookup_alter_table :: proc(p: ^Parser, schema_name, name: string) -> ^Table_Def 
 		if !p_map_put(p, &p.table_index, t.name, i32(i), keep_first = true) {
 			return nil
 		}
-		qual, qok := join_qualified(p, t.schema_name, t.name)
-		if !qok {
-			return nil
-		}
 		if t.schema_name != "" {
-			if !p_map_put(p, &p.table_index, qual, i32(i), keep_first = true) {
+			qual, qok := join_qualified(p, t.schema_name, t.name)
+			if !qok || !p_map_put(p, &p.table_index, qual, i32(i), keep_first = true) {
 				return nil
 			}
 		} else {
@@ -523,23 +518,15 @@ lookup_alter_table :: proc(p: ^Parser, schema_name, name: string) -> ^Table_Def 
 		}
 	}
 	buf: [256]u8 = ---
-	if len(schema_name) + 1 + len(name) > len(buf) {
+	key, ok := qual_key(buf[:], schema_name, name)
+	if !ok {
 		return find_table(p.tables[:], schema_name, name, allow_bare = true)
 	}
-	if schema_name == "" {
-		key, _ := folded(name, buf[:], {})
-		if idx, found := p.table_index[key]; found {
-			return &p.tables[idx]
-		}
-		return nil
-	}
-	n := copy(buf[:], schema_name)
-	buf[n] = '.'
-	n += 1
-	n += copy(buf[n:], name)
-	key, _ := folded(string(buf[:n]), buf[:], {})
 	if idx, found := p.table_index[key]; found {
 		return &p.tables[idx]
+	}
+	if schema_name == "" {
+		return nil
 	}
 	buf[0] = '.'
 	copy(buf[1:], name)

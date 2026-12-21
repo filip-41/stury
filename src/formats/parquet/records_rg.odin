@@ -1,7 +1,6 @@
 package parquet
 
 import "base:runtime"
-import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -28,52 +27,21 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 		return false
 	}
 	rg := &r.meta.row_groups[rgi]
-	if rg.num_rows > i64(max(int)) {
-		r.err, r.at = tape.Exceeded{at = 0, kind = .Memory}, .Done
-		return false
-	}
 	rg_rows := int(rg.num_rows)
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
 	tolerated := false
 
 	ncols_top := len(r.tree.nodes[r.tree.root].children)
-	saved_keep: []bool
-	saved_kept_indices: []int
+	saved_keep, saved_kept_indices, kept_n, skerr := build.save_keep_cols(keep_cols, all_cols, ncols_top, r.alloc)
 	names: []Buf_Span
 	defer if !ok {
 		delete(saved_keep, r.alloc)
 		delete(saved_kept_indices, r.alloc)
 		delete(names, r.alloc)
 	}
-
-	kept_n := ncols_top
-	if !all_cols && len(keep_cols) > 0 {
-		sk, skerr := make([]bool, len(keep_cols), r.alloc)
-		if skerr != nil {
-			r.err, r.at = skerr, .Done
-			return false
-		}
-		copy(sk, keep_cols)
-		saved_keep = sk
-		kept_n = 0
-		for k in saved_keep {
-			if k { kept_n += 1 }
-		}
-		if kept_n > 0 {
-			ki, kierr := make([]int, kept_n, r.alloc)
-			if kierr != nil {
-				r.err, r.at = kierr, .Done
-				return false
-			}
-			w := 0
-			for k, ci in saved_keep {
-				if k {
-					ki[w] = ci
-					w += 1
-				}
-			}
-			saved_kept_indices = ki
-		}
+	if skerr != nil {
+		r.err, r.at = skerr, .Done
+		return false
 	}
 
 	slab := make([dynamic]u8, r.alloc)
@@ -88,34 +56,28 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 
 	if r.tree.is_flat {
 		ncols := len(r.tree.leaves)
-		mem_cap := effective_decomp_limit(r.opts.budget)
+		mem_cap := tape.effective_decomp_limit(r.opts.budget)
 		if kept_n > 0 && (u64(rg_rows) > mem_cap / size_of(tape.Node) || u64(rg_rows) * size_of(tape.Node) > mem_cap / u64(kept_n)) {
 			r.err, r.at = tape.Exceeded{at = 0, kind = .Memory}, .Done
 			return false
 		}
-		flat_cols, ferr := make([][]tape.Node, ncols, r.alloc)
-		if ferr != nil {
-			r.err, r.at = ferr, .Done
-			return false
+		flat_cols: [][]tape.Node
+		if kept_n > 0 {
+			fc, ferr := make([][]tape.Node, ncols, r.alloc)
+			if ferr != nil {
+				r.err, r.at = ferr, .Done
+				return false
+			}
+			flat_cols = fc
 		}
 		defer if !ok {
 			for c in flat_cols { delete(c, r.alloc) }
 			delete(flat_cols, r.alloc)
 		}
-		decomp_buf := make([dynamic]u8, r.alloc)
-		defer delete(decomp_buf)
-		def_buf := make([dynamic]u32, r.alloc)
-		defer delete(def_buf)
-		rep_buf := make([dynamic]u32, r.alloc)
-		defer delete(rep_buf)
-		idx_buf := make([dynamic]u32, r.alloc)
-		defer delete(idx_buf)
-		zdec: zstd.Decoder
-		defer zstd.decoder_destroy(&zdec)
-
+		reset_parquet_page_scratch(&r.page_scratch)
 		saw_date := false
 		for &lf, ci in r.tree.leaves {
-			if saved_keep != nil && !saved_keep[ci] {
+			if kept_n == 0 || (saved_keep != nil && !saved_keep[ci]) {
 				continue
 			}
 			cnodes, cnerr := make([]tape.Node, rg_rows, r.alloc)
@@ -124,40 +86,21 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 				return false
 			}
 			flat_cols[ci] = cnodes
+			cc := &rg.columns[ci]
+			if verr := check_flat_chunk_num_values(cc, rg_rows); verr != nil {
+				r.err, r.at = verr, .Done
+				return false
+			}
 			if derr := decode_chunk_pages(
-				r.src,
-				lf.elem,
-				&rg.columns[ci],
-				lf.max_def,
-				lf.max_rep,
-				rg_rows,
-				&slab,
-				cnodes,
-				nil,
-				nil,
-				lax_utf8,
-				&tolerated,
-				r.opts.budget,
-				&r.steps,
-				&decomp_buf,
-				&def_buf,
-				&rep_buf,
-				&idx_buf,
-				r.alloc,
-				&zdec,
-				&saw_date,
+				r.src, lf.elem, cc, lf.max_def, lf.max_rep, rg_rows,
+				&slab, cnodes, nil, nil, lax_utf8, &tolerated, r.opts.budget, &r.steps, &r.page_scratch, r.alloc, &saw_date,
 			); derr != nil {
 				r.err, r.at = derr, .Done
 				return false
 			}
 		}
-		exact, eerr := tape.alloc_exact(max(len(slab), 1), 8, r.alloc)
-		if eerr != nil {
-			r.err, r.at = eerr, .Done
-			return false
-		}
-		if len(slab) > 0 { copy(exact, slab[:]) }
-		r.cur_slab = exact[:len(slab)]
+		r.cur_slab = slab[:]
+		slab = {}
 		r.cur_names = names
 		r.cur_keep_cols = saved_keep
 		r.cur_kept_count = kept_n
@@ -188,8 +131,9 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 	}
 	defer delete(decode_leaves, r.alloc)
 
+	reset_parquet_page_scratch(&r.page_scratch)
 	saw_date := false
-	streams, serr := decode_nested_row_group_leaves(r.src, &r.tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, r.opts.budget, &r.steps, r.alloc, &saw_date)
+	streams, serr := decode_nested_row_group_leaves(r.src, &r.tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, r.opts.budget, &r.steps, r.alloc, &saw_date, &r.page_scratch)
 	if serr != nil {
 		r.err, r.at = serr, .Done
 		return false
@@ -198,28 +142,15 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 
 	// If reloading the active RowGroup mid-way (e.g. wider demand), advance leaf stream cursors past emitted rows.
 	if r.rg_idx == rgi && r.row_in_rg > 0 {
-		skip_nodes := make([dynamic]tape.Node, r.alloc)
-		defer delete(skip_nodes)
-		skip_counts := make([dynamic]tape.Child_Count, r.alloc)
-		defer delete(skip_counts)
-		max_nodes := tape.node_limit(r.opts)
-		max_depth := tape.read_depth(r.opts)
 		for _ in 0 ..< r.row_in_rg {
-			clear(&skip_nodes)
-			clear(&skip_counts)
-			if aerr := emit_nested_row(&r.tree, names, streams, &skip_nodes, &skip_counts, max_nodes, max_depth, &r.steps, r.opts.budget.steps, saved_kept_indices, saved_keep != nil); aerr != nil {
-				r.err, r.at = aerr, .Done
+			if skerr := skip_nested_row_streams(streams); skerr != nil {
+				r.err, r.at = skerr, .Done
 				return false
 			}
 		}
 	}
-	exact, eerr := tape.alloc_exact(max(len(slab), 1), 8, r.alloc)
-	if eerr != nil {
-		r.err, r.at = eerr, .Done
-		return false
-	}
-	if len(slab) > 0 { copy(exact, slab[:]) }
-	r.cur_slab = exact[:len(slab)]
+	r.cur_slab = slab[:]
+	slab = {}
 	r.cur_names = names
 	r.cur_keep_cols = saved_keep
 	r.cur_kept_count = kept_n
@@ -306,32 +237,9 @@ build_row_doc :: proc(
 	defer delete(nodes_dyn)
 	counts_dyn := make([dynamic]tape.Child_Count, r.alloc)
 	defer delete(counts_dyn)
-	emit_nested_row(&r.tree, r.cur_names, r.cur_streams, &nodes_dyn, &counts_dyn, max_nodes, max_depth, &r.steps, r.opts.budget.steps, r.cur_kept_indices, pruned) or_return
+	emit_nested_row(&r.tree, r.cur_names, r.cur_streams, &nodes_dyn, &counts_dyn, max_nodes, max_depth, &r.steps, r.opts.budget.steps, r.cur_kept_indices, pruned, r.opts.budget.memory, u64(len(r.cur_slab))) or_return
 
-	nodes_raw, nerr := tape.alloc_exact(len(nodes_dyn) * size_of(tape.Node), align_of(tape.Node), balloc)
-	if nerr != nil { return {}, nerr }
-	out_nodes := ([^]tape.Node)(raw_data(nodes_raw))[:len(nodes_dyn)]
-	copy(out_nodes, nodes_dyn[:])
-
-	out_counts: []tape.Child_Count
-	if len(counts_dyn) > 0 {
-		craw, cerr := tape.alloc_exact(len(counts_dyn) * size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-		if cerr != nil { return {}, cerr }
-		out_counts = ([^]tape.Child_Count)(raw_data(craw))[:len(counts_dyn)]
-		copy(out_counts, counts_dyn[:])
-	}
-	doc = {
-		src        = r.cur_slab,
-		nodes      = out_nodes,
-		format     = f,
-		flags      = flags,
-		counts     = out_counts,
-		root_close = u64(len(r.cur_slab)),
-		allocator  = balloc,
-	}
-	if derr := build.builder_dups(&doc, r.opts.dups, nil, r.opts.seed); derr != nil {
-		return {}, derr
-	}
+	doc = build.finish_dyn_doc(r.cur_slab, nil, u64(len(r.cur_slab)), flags, {}, f, nodes_dyn[:], counts_dyn[:], r.opts.dups, r.opts.seed, balloc) or_return
 	mark_parquet_dates(&doc, tree_has_dates(&r.tree), false, r.cur_saw_date)
 	return doc, nil
 }

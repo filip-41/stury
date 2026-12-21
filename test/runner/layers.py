@@ -50,6 +50,7 @@ CLI_ALLOWED_LIB = {
     "lib/core/tape",
     "lib/codec/markup",
     "lib/query",
+    "lib/schema/rules",
     "lib/schema/schema",
     "lib/schema/ddl",
     "lib/schema/xsd",

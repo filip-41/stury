@@ -49,9 +49,11 @@ parse_file_header :: proc "contextless" (data: []u8, lim: Load_Limits, skip_crc:
 	if ver != WIRE_VERSION {
 		return {}, ierr(.Unsupported_Version, "unsupported wire version", 8)
 	}
-	if get_u16(data, 10) != 0 {
-		return {}, ierr(.Bad_Header, "non-zero header reserved bytes", 10)
+	flags := get_u16(data, 10)
+	if flags & ~FILE_FLAGS_KNOWN != 0 {
+		return {}, ierr(.Bad_Header, "unknown header flags", 10)
 	}
+	body_zstd := flags & FILE_FLAG_BODY_ZSTD != 0
 	doc_count := get_u32(data, 12)
 	if doc_count == 0 {
 		return {}, ierr(.Bad_Header, "zero doc_count", 12)
@@ -73,6 +75,9 @@ parse_file_header :: proc "contextless" (data: []u8, lim: Load_Limits, skip_crc:
 	if framing_b > u8(Framing.Concatenated) || codec_b > u8(Compression.Zstd) {
 		return {}, ierr(.Bad_Header, "invalid header enum", 26)
 	}
+	if body_zstd && Compression(codec_b) != .Zstd {
+		return {}, ierr(.Bad_Header, "body zstd flag without zstd codec", 10)
+	}
 	for b in data[32:FILE_HEADER_SIZE] {
 		if b != 0 {
 			return {}, ierr(.Bad_Header, "non-zero header reserved bytes", 32)
@@ -89,11 +94,12 @@ parse_file_header :: proc "contextless" (data: []u8, lim: Load_Limits, skip_crc:
 		}
 	}
 	dir_end := u64(FILE_HEADER_SIZE) + u64(doc_count) * DOC_DIR_ENTRY_SIZE
+	min_end := u64(FILE_HEADER_SIZE) + 8 if body_zstd else pad8(dir_end)
 	if prefix_only {
-		if pad8(dir_end) > file_size {
+		if min_end > file_size {
 			return {}, ierr(.Bad_Directory, "directory past EOF", FILE_HEADER_SIZE)
 		}
-	} else if pad8(dir_end) > u64(len(data)) {
+	} else if min_end > u64(len(data)) {
 		return {}, ierr(.Bad_Directory, "directory past EOF", FILE_HEADER_SIZE)
 	}
 	return File_Info {
@@ -112,12 +118,72 @@ peek_prefix :: proc "contextless" (data: []u8, lim := Load_Limits{}, skip_crc :=
 }
 
 @(private)
-check_doc_dir_entry :: proc "contextless" (src: []u8, doc_idx: int, prev_end: u64) -> (doc_off, doc_len: u64, err: Error) #no_bounds_check {
-	entry_at := FILE_HEADER_SIZE + doc_idx * DOC_DIR_ENTRY_SIZE
+Unpacked_Body :: struct {
+	data:       []u8,
+	buf:        [dynamic]u8,
+	body_shift: u64,
+	owned:      bool,
+}
+
+@(private)
+unpacked_body_destroy :: proc(u: ^Unpacked_Body) {
+	if u.owned {
+		delete(u.buf)
+	}
+	u^ = {}
+}
+
+// Decompresses a `FILE_FLAG_BODY_ZSTD` container body (directory + doc blocks) when present.
+// Otherwise returns a zero-copy view of `data` with `body_shift = 0`.
+@(private)
+unpack_body :: proc(
+	data: []u8,
+	info: File_Info,
+	lim: Load_Limits,
+	zdec: ^zstd.Decoder,
+	allocator: runtime.Allocator,
+) -> (ub: Unpacked_Body, err: Error) #no_bounds_check {
+	if get_u16(data, 10) & FILE_FLAG_BODY_ZSTD == 0 {
+		return {data = data}, {}
+	}
+	if len(data) < FILE_HEADER_SIZE + 8 {
+		return {}, ierr(.Bad_Header, "truncated body zstd header", FILE_HEADER_SIZE)
+	}
+	rlen := get_u64(data, FILE_HEADER_SIZE)
+	dir_end := u64(FILE_HEADER_SIZE) + u64(info.doc_count) * DOC_DIR_ENTRY_SIZE
+	min_body := pad8(dir_end) - FILE_HEADER_SIZE
+	if rlen < min_body || rlen % 8 != 0 {
+		return {}, ierr(.Bad_Header, "invalid body zstd size", FILE_HEADER_SIZE)
+	}
+	if rlen > lim.max_decompressed_bytes || rlen > u64(max(int)) {
+		return {}, limit_err(.Memory, "decompressed_bytes", FILE_HEADER_SIZE)
+	}
+	comp := data[FILE_HEADER_SIZE + 8:]
+	if len(comp) == 0 {
+		return {}, ierr(.Decompress_Failed, "empty body zstd frame", FILE_HEADER_SIZE + 8)
+	}
+	max_win := clamp(rlen, u64(256 * 1024), zstd.DEFAULT_MAX_WINDOW_SIZE)
+	out_buf: [dynamic]u8
+	out_buf.allocator = allocator
+	zerr := zstd.decompress_exact_with(zdec, comp, int(rlen), &out_buf, allocator, zstd.Options{max_window_size = max_win})
+	if zerr != .None || u64(len(out_buf)) != rlen {
+		delete(out_buf)
+		if zerr == .Out_Of_Memory {
+			return {}, ierr(.Out_Of_Memory, "zstd body decompress")
+		}
+		return {}, ierr(.Decompress_Failed, "zstd body decompress", FILE_HEADER_SIZE + 8)
+	}
+	return {data = out_buf[:], buf = out_buf, body_shift = FILE_HEADER_SIZE, owned = true}, {}
+}
+
+@(private)
+check_doc_dir_entry :: proc "contextless" (src: []u8, doc_idx: int, prev_end: u64, body_shift: u64 = 0) -> (doc_off, doc_len: u64, err: Error) #no_bounds_check {
+	entry_at := FILE_HEADER_SIZE - int(body_shift) + doc_idx * DOC_DIR_ENTRY_SIZE
+	logical_len := u64(len(src)) + body_shift
 	doc_off = get_u64(src, entry_at + 0)
 	doc_len = get_u64(src, entry_at + 8)
-	if doc_off < prev_end || doc_off % 8 != 0 || doc_off > u64(len(src)) || doc_len > u64(len(src)) - doc_off {
-		return 0, 0, ierr(.Bad_Directory, "doc block out of bounds or overlapping", u64(entry_at))
+	if doc_off < prev_end || doc_off % 8 != 0 || doc_off > logical_len || doc_len > logical_len - doc_off {
+		return 0, 0, ierr(.Bad_Directory, "doc block out of bounds or overlapping", u64(entry_at) + body_shift)
 	}
 	return doc_off, doc_len, {}
 }
@@ -170,11 +236,12 @@ decode_doc_block :: proc(
 	lim: Load_Limits,
 	allocator: runtime.Allocator,
 	validate_only := false,
+	body_shift: u64 = 0,
 ) -> (loaded: Loaded_Document, used_nodes, used_facts: u32, used_arena, used_decomp: u64, err: Error) #no_bounds_check {
 	if blk_len < DOC_HEADER_SIZE || blk_len % 8 != 0 {
 		return {}, 0, 0, 0, 0, ierr(.Bad_Header, "doc block size", base_off)
 	}
-	blk := file_data[int(base_off) : int(base_off + blk_len)]
+	blk := file_data[int(base_off - body_shift) : int(base_off - body_shift + blk_len)]
 	if !opts.skip_crc {
 		want_crc := get_u32(blk, 0)
 		if hash.crc32(blk[4:]) != want_crc {
@@ -635,13 +702,20 @@ load_document_at :: proc(
 	if doc_index >= info.doc_count {
 		return {}, ierr(.Bad_Directory, "doc_index out of range", u64(doc_index))
 	}
-	doc_off, doc_len, derr := check_doc_dir_entry(data, int(doc_index), pad8(u64(FILE_HEADER_SIZE) + u64(info.doc_count) * DOC_DIR_ENTRY_SIZE))
+	zdec: zstd.Decoder
+	defer zstd.decoder_destroy(&zdec)
+	ub, uerr := unpack_body(data, info, lim, &zdec, allocator)
+	if uerr.kind != .None {
+		return {}, uerr
+	}
+	defer unpacked_body_destroy(&ub)
+	doc_off, doc_len, derr := check_doc_dir_entry(ub.data, int(doc_index), pad8(u64(FILE_HEADER_SIZE) + u64(info.doc_count) * DOC_DIR_ENTRY_SIZE), ub.body_shift)
 	if derr.kind != .None {
 		return {}, derr
 	}
-	zdec: zstd.Decoder
-	defer zstd.decoder_destroy(&zdec)
-	ld, _, _, _, _, err := decode_doc_block(data, doc_off, doc_len, &zdec, opts, lim, allocator)
+	eff_opts := opts
+	if ub.owned { eff_opts.borrow = false }
+	ld, _, _, _, _, err := decode_doc_block(ub.data, doc_off, doc_len, &zdec, eff_opts, lim, allocator, body_shift = ub.body_shift)
 	return ld, err
 }
 
@@ -672,16 +746,23 @@ load_documents :: proc(
 
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
+	ub, uerr := unpack_body(data, info, lim, &zdec, allocator)
+	if uerr.kind != .None {
+		return {}, uerr
+	}
+	defer unpacked_body_destroy(&ub)
+	eff_opts := opts
+	if ub.owned { eff_opts.borrow = false }
 
 	prev_end := pad8(u64(FILE_HEADER_SIZE) + u64(info.doc_count) * DOC_DIR_ENTRY_SIZE)
 	rem_lim := lim
 
 	for i in 0 ..< int(info.doc_count) {
-		doc_off, doc_len, eerr := check_doc_dir_entry(data, i, prev_end)
+		doc_off, doc_len, eerr := check_doc_dir_entry(ub.data, i, prev_end, ub.body_shift)
 		if eerr.kind != .None {
 			return {}, eerr
 		}
-		ld, un, uf, ua, ud, lerr := decode_doc_block(data, doc_off, doc_len, &zdec, opts, rem_lim, allocator)
+		ld, un, uf, ua, ud, lerr := decode_doc_block(ub.data, doc_off, doc_len, &zdec, eff_opts, rem_lim, allocator, body_shift = ub.body_shift)
 		if lerr.kind != .None {
 			return {}, lerr
 		}

@@ -1,6 +1,7 @@
 package mock_tape
 
 import "core:math"
+import "core:unicode/utf8"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -17,9 +18,9 @@ RULES := tape.Rules {
 }
 
 // Bounds callback for formats where only quoted strings carry 1-byte delimiters.
-bounds :: proc "contextless" (_: []u8, t: tape.Token) -> (u8, u8) {
-	if t.kind == .String && t.spelling & tape.SPELLING_QUOTED != 0 {
-		return 1, 1
+bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (u8, u8) {
+	if t.kind == .String {
+		return bounds_quoted(src, t)
 	}
 	return 0, 0
 }
@@ -66,7 +67,23 @@ utf8_put :: proc "contextless" (b: []u8, r: rune) -> int {
 	return 3
 }
 
-// Decodes JSON-style backslash escapes (`\n`, `\t`, `\r`, `\b`, `\f`, `\"`, `\\`, `\uXXXX`, `\<c>`) into `buf`.
+@(private = "file")
+parse_hex4 :: proc "contextless" (s: []u8) -> (u32, bool) {
+	if len(s) < 4 {
+		return 0, false
+	}
+	r: u32
+	for d in s[:4] {
+		v, ok := hex_val(d)
+		if !ok {
+			return 0, false
+		}
+		r = (r << 4) | v
+	}
+	return r, true
+}
+
+// Decodes JSON-style backslash escapes (`\n`, `\t`, `\r`, `\b`, `\f`, `\"`, `\\`, `\uXXXX`, surrogate pairs, `\<c>`) into `buf`.
 unescape_json :: proc "contextless" (raw: []u8, buf: []u8, allow_bmp := true) -> (string, bool) {
 	w := 0
 	for i := 0; i < len(raw); i += 1 {
@@ -74,26 +91,26 @@ unescape_json :: proc "contextless" (raw: []u8, buf: []u8, allow_bmp := true) ->
 		if c == '\\' && i + 1 < len(raw) {
 			i += 1
 			if raw[i] == 'u' {
-				if i + 4 >= len(raw) {
+				u1, ok := parse_hex4(raw[i + 1:])
+				if !ok {
 					return "", false
 				}
-				r: rune
-				for d in raw[i + 1:][:4] {
-					v, ok := hex_val(d)
-					if !ok {
-						return "", false
+				i += 4
+				r := rune(u1)
+				if u1 >= 0xD800 && u1 <= 0xDBFF && i + 6 < len(raw) && raw[i + 1] == '\\' && raw[i + 2] == 'u' {
+					if u2, ok2 := parse_hex4(raw[i + 3:]); ok2 && u2 >= 0xDC00 && u2 <= 0xDFFF {
+						r = rune(0x10000 + ((u1 - 0xD800) << 10) | (u2 - 0xDC00))
+						i += 6
 					}
-					r = (r << 4) | rune(v)
 				}
 				if !allow_bmp && r >= 0x80 {
 					return "", false
 				}
-				need := 1 if r < 0x80 else (2 if r < 0x800 else 3)
-				if w + need > len(buf) {
+				enc, n := utf8.encode_rune(r)
+				if w + n > len(buf) {
 					return "", false
 				}
-				i += 4
-				w += utf8_put(buf[w:], r)
+				w += copy(buf[w:], enc[:n])
 				continue
 			}
 			switch raw[i] {
@@ -125,11 +142,11 @@ decode_placed_prefixed :: proc "contextless" (v: u64, prefix: u8, buf: []u8) -> 
 }
 
 // Room callback that reserves 24 bytes for `SPELLING_PLACED` synthetic keys and `int(t.n)` otherwise.
-room_placed :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
+room_placed :: proc "contextless" (src: []u8, t: tape.Node, ext: ^tape.Format_Ext) -> int {
 	if t.spelling & tape.SPELLING_PLACED != 0 {
 		return 24
 	}
-	return int(t.n)
+	return room_raw(src, t, ext)
 }
 
 // Parses special floats plus optional leading `+` followed by strict decimal (`spell.number_strict`), else `.Wide`.
@@ -213,10 +230,11 @@ number_lax :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 		if c == '_' || (c == '+' && i == 0) {
 			continue
 		}
-		if n == len(buf) - 1 {
+		need := 2 if c == '.' && (n == 0 || buf[n - 1] == '-') else 1
+		if n + need >= len(buf) {
 			return {kind = .Wide}
 		}
-		if c == '.' && (n == 0 || buf[n - 1] == '-') {
+		if need == 2 {
 			buf[n] = '0'
 			n += 1
 		}
@@ -314,15 +332,11 @@ room_json :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> 
 	return int(t.n) + 4
 }
 
-decode_json :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-	raw := src[t.lo:][:t.n]
+decode_json :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, ext: ^tape.Format_Ext) -> (string, bool) {
 	if t.kind == .Number || t.spelling & tape.SPELLING_DECODE == 0 {
-		if len(buf) < len(raw) {
-			return "", false
-		}
-		return string(buf[:copy(buf, raw)]), true
+		return decode_raw(src, t, buf, ext)
 	}
-	return unescape_json(raw, buf)
+	return unescape_json(src[t.lo:][:t.n], buf)
 }
 
 same_text_json :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
@@ -390,12 +404,17 @@ name_eq_ci :: proc "contextless" (a, b: string) -> bool {
 	return true
 }
 
+@(private = "file")
+markup_text :: proc "contextless" (src: []u8, t: tape.Token) -> string {
+	return tape.TEXT_KEY if tape.is_text_key(t) else string(src[t.lo:][:t.n])
+}
+
 room_markup :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	return len(tape.TEXT_KEY) if tape.is_text_key(t) else int(t.n)
 }
 
 decode_markup :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-	raw := transmute([]u8)string(tape.TEXT_KEY) if tape.is_text_key(t) else src[t.lo:][:t.n]
+	raw := markup_text(src, t)
 	if len(buf) < len(raw) {
 		return "", false
 	}
@@ -403,20 +422,15 @@ decode_markup :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tap
 }
 
 same_text_markup :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
-	sa := tape.TEXT_KEY if tape.is_text_key(a) else string(src[a.lo:][:a.n])
-	sb := tape.TEXT_KEY if tape.is_text_key(b) else string(other[b.lo:][:b.n])
-	return sa == sb
+	return markup_text(src, a) == markup_text(other, b)
 }
 
 key_hash_markup :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
-	s := tape.TEXT_KEY if tape.is_text_key(t) else string(src[t.lo:][:t.n])
-	return tape.text_hash(transmute([]u8)s, seed)
+	return tape.text_hash(transmute([]u8)markup_text(src, t), seed)
 }
 
 same_text_markup_ci :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
-	sa := tape.TEXT_KEY if tape.is_text_key(a) else string(src[a.lo:][:a.n])
-	sb := tape.TEXT_KEY if tape.is_text_key(b) else string(other[b.lo:][:b.n])
-	return name_eq_ci(sa, sb)
+	return name_eq_ci(markup_text(src, a), markup_text(other, b))
 }
 
 key_hash_markup_ci :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {

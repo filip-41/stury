@@ -581,10 +581,16 @@ enum_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
 		in_b := value_index(b.enum_of, w.scratch)
 		told := make(map[u64][dynamic]rules.Value, 8, w.scratch)
 		for v in a.enum_of {
-			if !has_value(in_b, v, w.scratch) && index_add(&told, v, w.scratch) { emit_values(w, "enum", v, nil, .Narrows) }
+			h, _ := rules.value_hash(v, .Last, w.scratch)
+			if has_b, _ := hash_bucket_step(&in_b, h, v, v, .Last, w.scratch, false); !has_b {
+				if dup, _ := hash_bucket_step(&told, h, v, v, .Last, w.scratch, true); !dup { emit_values(w, "enum", v, nil, .Narrows) }
+			}
 		}
 		for v in b.enum_of {
-			if !has_value(in_a, v, w.scratch) && index_add(&told, v, w.scratch) { emit_values(w, "enum", nil, v, .Widens) }
+			h, _ := rules.value_hash(v, .Last, w.scratch)
+			if has_a, _ := hash_bucket_step(&in_a, h, v, v, .Last, w.scratch, false); !has_a {
+				if dup, _ := hash_bucket_step(&told, h, v, v, .Last, w.scratch, true); !dup { emit_values(w, "enum", nil, v, .Widens) }
+			}
 		}
 	}
 	x, y := a.const_of, b.const_of
@@ -605,32 +611,10 @@ enum_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
 value_index :: proc(vs: []rules.Value, scratch: runtime.Allocator) -> (index: map[u64][dynamic]rules.Value) {
 	index = make(map[u64][dynamic]rules.Value, len(vs), scratch)
 	for v in vs {
-		index_add(&index, v, scratch)
+		h, _ := rules.value_hash(v, .Last, scratch)
+		_, _ = hash_bucket_step(&index, h, v, v, .Last, scratch, true)
 	}
 	return
-}
-
-// Adds `v` to `index`, or says an equal value is there already.
-@(private = "file")
-index_add :: proc(index: ^map[u64][dynamic]rules.Value, v: rules.Value, scratch: runtime.Allocator) -> bool {
-	h, _ := rules.value_hash(v, .Last, scratch)
-	same := index[h]
-	for x in same {
-		if eq, err := rules.value_equal(x, v, .Last, scratch); err == nil && eq { return false }
-	}
-	if same == nil { same = make([dynamic]rules.Value, scratch) }
-	append(&same, v)
-	index[h] = same
-	return true
-}
-
-@(private = "file")
-has_value :: proc(index: map[u64][dynamic]rules.Value, v: rules.Value, scratch: runtime.Allocator) -> bool {
-	h, _ := rules.value_hash(v, .Last, scratch)
-	for x in index[h] {
-		if eq, err := rules.value_equal(x, v, .Last, scratch); err == nil && eq { return true }
-	}
-	return false
 }
 
 @(private = "file")

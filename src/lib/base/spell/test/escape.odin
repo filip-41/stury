@@ -80,6 +80,11 @@ hex4_decoders_match_and_reject_bad_digits :: proc(t: ^testing.T) {
 		{"d800", 0xD800},
 		{"DcFf", 0xDCFF},
 	}
+	for bad in ([?]struct{ lo, count: int }{{-1, 2}, {0, -1}, {max(int) - 1, 4}}) {
+		if _, _, ok := spell.hex_run(buf[:], bad.lo, bad.count); ok {
+			testing.expectf(t, false, "hex_run(%d, %d) should fail", bad.lo, bad.count)
+		}
+	}
 	for c in mixed {
 		unit, ok := spell.hex4(raw_data(c.text))
 		val := spell.hex4_value(raw_data(c.text))

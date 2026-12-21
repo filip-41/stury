@@ -688,7 +688,7 @@ run_write_group :: proc(fixtures: string) {
 Edit_Case :: struct {
 	doc:       tape.Document,
 	ov:        toml.Overlay,
-	opts:      toml.Edit_Options,
+	opts:      edit.Options,
 	do_splice: bool,
 	src_len:   int,
 }

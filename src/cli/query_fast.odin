@@ -315,11 +315,12 @@ exec_tabular_dups_whole :: proc(
 		ex.hook_ctx.doc_index = i64(eff_rec_idx)
 		ex.hook_ctx.cur_file_index = cur_fidx
 		ex.rec_index, ex.rec_is_framed = eff_rec_idx, eff_rec_idx > 0
-		ex.rec_place, _ = query.value_place(&worker.h, dv)
+		ex.rec_place, _ = query.value_place(dv)
 		if ex.rec_place.ok && ex.line_offset != 0 && ex.rec_place.line > 0 {
 			ex.rec_place.line = u64(max(i64(ex.rec_place.line) + ex.line_offset, 1))
 		}
 		if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
+		if ex.rec_place.ok { meta.lo = ex.rec_place.byte }
 		ee, _ := eval_session_value_owned(sh, worker, query.retain(dv), true, meta, emit)
 		res.records = 1
 		res.err = ee
@@ -344,11 +345,12 @@ exec_tabular_dups_whole :: proc(
 		ex.hook_ctx.doc_index = i64(eff_rec_idx)
 		ex.hook_ctx.cur_file_index = cur_fidx
 		ex.rec_index, ex.rec_is_framed = eff_rec_idx, true
-		ex.rec_place, _ = query.value_place(&worker.h, row_v)
+		ex.rec_place, _ = query.value_place(row_v)
 		if ex.rec_place.ok && ex.line_offset != 0 && ex.rec_place.line > 0 {
 			ex.rec_place.line = u64(max(i64(ex.rec_place.line) + ex.line_offset, 1))
 		}
 		if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
+		if ex.rec_place.ok { meta.lo = ex.rec_place.byte }
 		ee, _ := eval_session_value_owned(sh, worker, row_v, true, meta, emit)
 		res.records += 1
 		rec_idx += 1
@@ -544,7 +546,7 @@ exec_query_on_bytes :: proc(
 		finish_analyze(stats_ptr, analyze_t0, read_ms, plan_ms, net_bytes, stderr_w, alloc)
 	}
 
-	if (o.dups == .First || o.dups == .All) && (dec.entry.tabular || .Columnar_Buffered_Write in dec.entry.caps) {
+	if (o.dups == .First || o.dups == .All) && !o.skip_bad && o.quarantine == "" && (dec.entry.tabular || .Columnar_Buffered_Write in dec.entry.caps) {
 		res = exec_tabular_dups_whole(o, cfg, sh, worker, osink, emit, b, disp, sp, ro, fidx, alloc, suppress_tab_header = suppress_tab_header, stats = stats_ptr)
 		finish_batch_stats(stats_accum, stats_ptr, analyze_t0, read_ms, plan_ms, int(net_bytes), hdr_bytes, stderr_w, alloc)
 		return res
@@ -732,6 +734,11 @@ exec_query_on_bytes :: proc(
 // `map(select(P)) | length`) via `engine.Route_Kind.Fold`. Returns `handled = false` without
 // emitting any bytes when declined or `.Tainted` (preserving already-read stdin in `stdin_fallback`).
 @(private)
+fold_is_slurp_records :: proc "contextless" (f: ^query.Fold_Hint) -> bool {
+	return f.kind != .None && (f.source == .Records || (f.source == .Array_Prefix && len(f.prefix) == 0))
+}
+
+@(private)
 try_run_slurp_fold :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,
@@ -753,7 +760,7 @@ try_run_slurp_fold :: proc(
 	stdin_fallback: ^Input_View,
 	has_stdin_fallback: ^bool,
 ) -> (code: int, handled: bool) {
-	if len(paths) != 1 || plan == nil || plan.hints.fold.kind == .None || plan.hints.fold.source != .Records {
+	if len(paths) != 1 || plan == nil || !fold_is_slurp_records(&plan.hints.fold) {
 		return EXIT_OK, false
 	}
 	p, frag_o, has_frag := resolve_file_sheet_fragment(o, paths[0])

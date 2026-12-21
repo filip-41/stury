@@ -11,8 +11,8 @@ import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
-import "stury:stury"
 
 // Unified iterative walker emitting tokens from `root` to `sink`.
 @(private)
@@ -297,7 +297,10 @@ Columnar_Writer :: struct {
 	err:             engine.Write_Error,
 	sink:            io.Writer,
 	out_schema:      ^schema.Compiled,
-	out_opts:        ^Options,
+	skip_formats:    rules.String_Formats,
+	budget:          tape.Budget,
+	compress:        Compress_Mode,
+	compress_level:  int,
 	allocator:       runtime.Allocator,
 }
 
@@ -374,52 +377,57 @@ columnar_writer_drop :: proc(cw: ^Columnar_Writer) {
 	cw^ = {}
 }
 
+@(private = "file")
+cw_check_doc_node :: proc(cw: ^Columnar_Writer, doc: ^tape.Document, at: tape.Node_Index, chk_seed: u64, sink: ^engine.Check_Sink) -> bool {
+	res := engine.check_document_node(doc, at, &cw.out_schema.plan, {best_match = true, skip_formats = cw.skip_formats, budget = cw.budget, seed = chk_seed}, sink, cw.allocator)
+	ok := res.valid
+	engine.check_result_destroy(&res)
+	return ok
+}
+
+@(private = "file")
+cw_report_schema_errors :: proc(sink: ^engine.Check_Sink, stderr_w: io.Writer, alloc: runtime.Allocator) {
+	if stderr_w.procedure == nil { return }
+	for ce in sink.entries {
+		loc := ce.instance_location if ce.instance_location != "" else "/"
+		emsg, _ := schema.error_message(ce, alloc)
+		fmt.wprintf(stderr_w, "stury: schema error: %s at %s\n", emsg, loc)
+		delete(emsg, alloc)
+	}
+}
+
 @(private)
 columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (err: engine.Write_Error, msg: string, schema_failed: bool) {
 	if cw == nil { return nil, "", false }
 	defer columnar_writer_drop(cw)
 	if cw.failed { return nil, "", false }
 	if cw.is_bstury {
-		if len(cw.bstury_docs) == 0 {
-			return nil, "", false
-		}
 		if cw.out_schema != nil && cw.out_schema.description != nil {
 			check_sink: engine.Check_Sink
 			engine.check_sink_init(&check_sink, cw.allocator)
 			defer engine.check_sink_destroy(&check_sink)
 			chk_seed := tape.random_seed()
-			skip_fmts := cw.out_opts.no_formats if cw.out_opts != nil else {}
-			chk_budget := cw.out_opts.budget if cw.out_opts != nil else {}
 			valid_all := true
 			for &d in cw.bstury_docs {
-				res := engine.check_document_node(&d, tape.ROOT, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, &check_sink, cw.allocator)
-				if !res.valid { valid_all = false }
-				engine.check_result_destroy(&res)
+				if !cw_check_doc_node(cw, &d, tape.ROOT, chk_seed, &check_sink) { valid_all = false }
 			}
 			if !valid_all {
-				if stderr_w.procedure != nil {
-					for ce in check_sink.entries {
-						loc := ce.instance_location if ce.instance_location != "" else "/"
-						emsg, _ := schema.error_message(ce, cw.allocator)
-						fmt.wprintf(stderr_w, "stury: schema error: %s at %s\n", emsg, loc)
-						delete(emsg, cw.allocator)
-					}
-				}
+				cw_report_schema_errors(&check_sink, stderr_w, cw.allocator)
 				return nil, "", true
 			}
 		}
-		sopts := stury.Bstury_Save_Opts {
-			compression       = .Zstd if (cw.out_opts != nil && cw.out_opts.compress == .Zstd) else .None,
-			compression_level = int(cw.out_opts.compress_level) if cw.out_opts != nil else 0,
+		werr := engine.bstury_write_documents_to(cw.sink, cw.bstury_docs[:], {
+			compression       = .Zstd if cw.compress == .Zstd else .None,
+			compression_level = cw.compress_level,
 			origin_framing    = .Single if len(cw.bstury_docs) == 1 else .Lines,
 			preserve_styles   = true,
 			preserve_archive  = true,
 			exact_numbers     = true,
-		}
-		werr := engine.bstury_write_documents_to(cw.sink, cw.bstury_docs[:], sopts, cw.allocator)
+		}, cw.allocator)
 		if werr != nil {
 			if _, is_io := werr.(io.Error); !is_io {
-				return werr, write_error_string_ctx(werr, &cw.bstury_docs[0], cw.to_spec, cw.allocator, tape.ROOT), false
+				d0 := &cw.bstury_docs[0] if len(cw.bstury_docs) > 0 else nil
+				return werr, write_error_string_ctx(werr, d0, cw.to_spec, cw.allocator, tape.ROOT), false
 			}
 			return werr, "", false
 		}
@@ -446,34 +454,19 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (
 		engine.check_sink_init(&check_sink, cw.allocator)
 		defer engine.check_sink_destroy(&check_sink)
 		chk_seed := tape.random_seed()
-		check_one :: proc(cw: ^Columnar_Writer, doc: ^tape.Document, at: tape.Node_Index, chk_seed: u64, sink: ^engine.Check_Sink) -> bool {
-			skip_fmts := cw.out_opts.no_formats if cw.out_opts != nil else {}
-			chk_budget := cw.out_opts.budget if cw.out_opts != nil else {}
-			res := engine.check_document_node(doc, at, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, sink, cw.allocator)
-			ok := res.valid
-			engine.check_result_destroy(&res)
-			return ok
-		}
 		valid_all := true
 		if root_is_arr {
-			valid_all = check_one(cw, &doc, table_root, chk_seed, &check_sink)
+			valid_all = cw_check_doc_node(cw, &doc, table_root, chk_seed, &check_sink)
 		} else if int(table_root) < len(doc.nodes) && doc.nodes[table_root].kind == .Array {
 			end := tape.node_after(&doc, table_root)
 			for cur := table_root + 1; cur < end; cur = tape.node_after(&doc, cur) {
-				if !check_one(cw, &doc, cur, chk_seed, &check_sink) { valid_all = false }
+				if !cw_check_doc_node(cw, &doc, cur, chk_seed, &check_sink) { valid_all = false }
 			}
 		} else {
-			valid_all = check_one(cw, &doc, wopts.node, chk_seed, &check_sink)
+			valid_all = cw_check_doc_node(cw, &doc, wopts.node, chk_seed, &check_sink)
 		}
 		if !valid_all {
-			if stderr_w.procedure != nil {
-				for ce in check_sink.entries {
-					loc := ce.instance_location if ce.instance_location != "" else "/"
-					emsg, _ := schema.error_message(ce, cw.allocator)
-					fmt.wprintf(stderr_w, "stury: schema error: %s at %s\n", emsg, loc)
-					delete(emsg, cw.allocator)
-				}
-			}
+			cw_report_schema_errors(&check_sink, stderr_w, cw.allocator)
 			return nil, "", true
 		}
 	}
@@ -503,6 +496,10 @@ target_facts_of :: proc "contextless" (o: ^Options, cfg: ^Render_Config) -> tape
 			return {.Comment} if o.dsv_out.comment != 0 else {}
 		}
 		if te.format != nil {
+			// Token-mediated query writes emit cell values only, stripping formulas and cell comments.
+			if te.family == .Sheet {
+				return te.format.facts - {.Formula, .Comment}
+			}
 			return te.format.facts
 		}
 	}
@@ -637,20 +634,24 @@ value_dropped_facts :: proc(v: query.Value, target_facts: tape.Facts, explicit_f
 			return {}
 		}
 	}
-	stack: [64]query.Value = ---
+	Cursor :: struct { v: query.Value, next_idx: int }
+	stack: [64]Cursor = ---
 	sp := 1
-	stack[0] = v
+	stack[0] = {v = v, next_idx = 0}
 	visited := 0
 	for sp > 0 && visited < 4096 {
-		sp -= 1
-		cur := stack[sp]
-		visited += 1
+		top := &stack[sp - 1]
+		cur := top.v
 		#partial switch cur.kind {
 		case .Node:
+			sp -= 1
+			visited += 1
 			if db := (^query.Doc_Block)(cur.p); db != nil {
 				dropped += doc_subtree_dropped_facts(&db.doc, tape.Node_Index(cur.n), target_facts)
 			}
 		case .Overlay:
+			sp -= 1
+			visited += 1
 			if ov, ov_h, is_ov := query.overlay_handle(cur); is_ov && ov != nil {
 				if en, ok := engine.edit_get_node_by_idx(ov, ov_h.idx); ok {
 					if ov.base != nil && en.base != tape.NO_NODE {
@@ -664,19 +665,28 @@ value_dropped_facts :: proc(v: query.Value, target_facts: tape.Facts, explicit_f
 				}
 			}
 		case .Array:
-			for item in query.items_of(cur) {
-				if sp < len(stack) {
-					stack[sp] = item
-					sp += 1
-				}
+			items := query.items_of(cur)
+			if top.next_idx >= len(items) { sp -= 1; continue }
+			child := items[top.next_idx]
+			top.next_idx += 1
+			visited += 1
+			if sp < len(stack) && (child.kind == .Node || child.kind == .Overlay || child.kind == .Array || child.kind == .Object) {
+				stack[sp] = {v = child, next_idx = 0}
+				sp += 1
 			}
 		case .Object:
-			for ent in query.entries_of(cur) {
-				if sp < len(stack) {
-					stack[sp] = ent.value
-					sp += 1
-				}
+			ents := query.entries_of(cur)
+			if top.next_idx >= len(ents) { sp -= 1; continue }
+			child := ents[top.next_idx].value
+			top.next_idx += 1
+			visited += 1
+			if sp < len(stack) && (child.kind == .Node || child.kind == .Overlay || child.kind == .Array || child.kind == .Object) {
+				stack[sp] = {v = child, next_idx = 0}
+				sp += 1
 			}
+		case:
+			sp -= 1
+			visited += 1
 		}
 	}
 	return dropped
@@ -729,10 +739,14 @@ write_value_as_format :: proc(
 					if cres, cerr := engine.reconcile_edit(h, ov, v, to, eopts, alloc); cerr == nil {
 						defer engine.destroy_commit_result(&cres)
 						if sink_w.procedure != nil {
-							if write_all_to(sink_w, cres.bytes) { return true, "" }
+							if write_all_to(sink_w, cres.bytes) {
+								if dropped_out != nil { dropped_out^ += cres.dropped }
+								return true, ""
+							}
 							return false, strings.clone("writing output failed", alloc)
 						}
 						append(out, ..cres.bytes)
+						if dropped_out != nil { dropped_out^ += cres.dropped }
 						return true, ""
 					}
 				}
@@ -813,8 +827,9 @@ write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to
 	return strings.clone("write failed", alloc)
 }
 
+// Spreadsheet targets drop workbook extras (comments, formulas, merges, styles, hidden, tables, defined names, auto-filters).
 @(private)
-SHEET_WORKBOOK_EXTRA_FACTS :: tape.Facts{.Formula, .Merge, .Style, .Hidden, .Table, .Defined_Name, .Auto_Filter}
+SHEET_WORKBOOK_EXTRA_FACTS :: tape.Facts{.Comment, .Comment_Inline, .Comment_Foot, .Formula, .Merge, .Style, .Hidden, .Table, .Defined_Name, .Auto_Filter}
 
 @(private = "file")
 yaml_skip_leading :: proc "contextless" (b: []u8) -> int {

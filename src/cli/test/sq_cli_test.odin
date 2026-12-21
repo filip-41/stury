@@ -63,10 +63,7 @@ cli_sq_basic_flags_files_explain_args_with :: proc(t: ^testing.T) {
 	}
 	// `--to` output formatting.
 	{
-		r := invoke({"--sq", "--to", "yaml", `input`}, transmute([]u8)string(`{"a":41}`))
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "a: 41\n")
+		expect_cli(t, {"--sq", "--to", "yaml", `input`}, stdin_text = `{"a":41}`, want_stdout = "a: 41\n")
 	}
 }
 
@@ -77,10 +74,7 @@ cli_sq_streaming_and_slurp :: proc(t: ^testing.T) {
 
 	// Streaming NDJSON records.
 	{
-		r := invoke({"--sq", "--from", "ndjson", `input.a + 1`}, transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"))
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "2\n3\n4\n")
+		expect_cli(t, {"--sq", "--from", "ndjson", `input.a + 1`}, stdin_text = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n", want_stdout = "2\n3\n4\n")
 	}
 	// Streaming CSV rows with --infer.
 	{
@@ -201,10 +195,7 @@ cli_sq_raw_search_and_tilde_sq_embeds :: proc(t: ^testing.T) {
 	// Raw-source search over non-JSON text without building a DOM; respects Render_Config (`-c`, `-r`, `-e`).
 	{
 		f := write_tmp_str(t, dir, "notes.md", "# Intro\nTODO: bob\n"); defer delete(f)
-		r := invoke({"--sq", "-c", `search(raw(input), ~r/TODO:\s+(?<who>\w+)/)`, f})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, `"who":"bob"`), r.stdout)
+		expect_cli(t, {"--sq", "-c", `search(raw(input), ~r/TODO:\s+(?<who>\w+)/)`, f}, stdout_contains = `"who":"bob"`)
 	}
 	{
 		f := write_tmp_str(t, dir, "notes2.md", "# Intro\nTODO: bob\n"); defer delete(f)
@@ -234,10 +225,7 @@ cli_sq_raw_search_and_tilde_sq_embeds :: proc(t: ^testing.T) {
 	}
 	// `~sq(...)` and `~sq{...}` inside SQL.
 	{
-		r := invoke({"--sql", `SELECT ~sq('input.a + 1') AS x FROM _`}, transmute([]u8)string(`{"a":2}`))
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, `"x": 3`), r.stdout)
+		expect_cli(t, {"--sql", `SELECT ~sq('input.a + 1') AS x FROM _`}, stdin_text = `{"a":2}`, stdout_contains = `"x": 3`)
 	}
 	{
 		r := invoke({"--sql", `SELECT ~sq{ input.a * 2 } AS x FROM _`}, transmute([]u8)string(`{"a":2}`))
@@ -467,10 +455,7 @@ cli_sq_in_place_preflight_and_guardrails :: proc(t: ^testing.T) {
 	// P1-8: `-i` on non-update `stury --sq -i 'input.a' f.json` returns EXIT_USAGE (2).
 	{
 		f := write_tmp_str(t, dir, "nonupd.json", `{"a":1}`); defer delete(f)
-		r := invoke({"--sq", "-i", `input.a`, f})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "update"), r.stderr)
+		expect_cli(t, {"--sq", "-i", `input.a`, f}, want_code = 2, stderr_contains = "update")
 	}
 
 	// P1-8: compressed `--in-place` refuses without `--compress auto` and re-compresses with `--compress auto`.
@@ -602,9 +587,7 @@ cli_sq_partial_scan_sources_check_explain_shadow_policy_and_paths :: proc(t: ^te
 
 		// Also works inside `check { ... }` mode.
 		q_chk := strings.concatenate({"source owners = '", owners_csv, `'; check { assert owners[0].team == "core" }`}); defer delete(q_chk)
-		r5 := invoke({"check", "--sq", q_chk}, transmute([]u8)string(`{}`))
-		defer run_out_destroy(&r5)
-		testing.expect_value(t, r5.code, 0)
+		expect_cli(t, {"check", "--sq", q_chk}, stdin_text = `{}`)
 	}
 
 	// 3. Bug #4: `stury check --sq -f checks.sq data.json`, `-f -`, and `--max-errors N`.
@@ -618,10 +601,7 @@ cli_sq_partial_scan_sources_check_explain_shadow_policy_and_paths :: proc(t: ^te
 		testing.expect(t, strings.contains(r_file.stderr, "finding_one") && strings.contains(r_file.stderr, "finding_four"), r_file.stderr)
 
 		// `-f -` reads check program from stdin while validating file argument.
-		r_stdin := invoke({"check", "--sq", "-f", "-", data}, transmute([]u8)string(`check { assert input.a == 0 else "from-stdin" }`))
-		defer run_out_destroy(&r_stdin)
-		testing.expect_value(t, r_stdin.code, 1)
-		testing.expect(t, strings.contains(r_stdin.stderr, "from-stdin"), r_stdin.stderr)
+		expect_cli(t, {"check", "--sq", "-f", "-", data}, stdin_text = `check { assert input.a == 0 else "from-stdin" }`, want_code = 1, stderr_contains = "from-stdin")
 
 		// `--max-errors 2` caps findings in text mode and prints truncation message.
 		r_cap_txt := invoke({"check", "--sq", "--max-errors", "2", "-f", chk_file, data})
@@ -684,10 +664,7 @@ cli_sq_partial_scan_sources_check_explain_shadow_policy_and_paths :: proc(t: ^te
 		testing.expect_value(t, strings.trim_space(r_dis.stdout), "1")
 		testing.expect_value(t, r_dis.stderr, "")
 
-		r_dis_call := invoke({"--sq", "--sq-shadowing-keywords", "disabled", `let count = 1; count([1, 2])`}, transmute([]u8)string(`{}`))
-		defer run_out_destroy(&r_dis_call)
-		testing.expect_value(t, r_dis_call.code, 3)
-		testing.expect(t, strings.contains(r_dis_call.stderr, "is a variable, not a function"), r_dis_call.stderr)
+		expect_cli(t, {"--sq", "--sq-shadowing-keywords", "disabled", `let count = 1; count([1, 2])`}, stdin_text = `{}`, want_code = 3, stderr_contains = "is a variable, not a function")
 
 		// enforce: compile error on builtin shadow, silent on contextual keyword.
 		r_enf := invoke({"--sq", "--sq-shadowing-keywords", "enforce", `let count = 1; count`}, transmute([]u8)string(`{}`))
@@ -703,36 +680,21 @@ cli_sq_partial_scan_sources_check_explain_shadow_policy_and_paths :: proc(t: ^te
 		testing.expect_value(t, r_enf_ctx.stderr, "")
 
 		// strict-enforce: compile error on BOTH builtins and contextual keywords.
-		r_strict_ctx := invoke({"--sq", "--sq-shadowing-keywords", "strict-enforce", `let order = 1; order`}, transmute([]u8)string(`{}`))
-		defer run_out_destroy(&r_strict_ctx)
-		testing.expect_value(t, r_strict_ctx.code, 3)
-		testing.expect(t, strings.contains(r_strict_ctx.stderr, "shadows keyword 'order'"), r_strict_ctx.stderr)
+		expect_cli(t, {"--sq", "--sq-shadowing-keywords", "strict-enforce", `let order = 1; order`}, stdin_text = `{}`, want_code = 3, stderr_contains = "shadows keyword 'order'")
 
 		// Invalid value rejected cleanly with exit 2 listing valid modes.
-		r_bad := invoke({"--sq", "--sq-shadowing-keywords", "bogus", `input`}, transmute([]u8)string(`{}`))
-		defer run_out_destroy(&r_bad)
-		testing.expect_value(t, r_bad.code, 2)
-		testing.expect(t, strings.contains(r_bad.stderr, "strict-enforce"), r_bad.stderr)
+		expect_cli(t, {"--sq", "--sq-shadowing-keywords", "bogus", `input`}, stdin_text = `{}`, want_code = 2, stderr_contains = "strict-enforce")
 
 		// Allowed without `--sq` on query runs (so embedded `~sq{}` can use it), rejected on non-query commands like `fmt`.
-		r_nosq_fmt := invoke({"fmt", "--sq-shadowing-keywords", "enforce"}, transmute([]u8)string(`{}`))
-		defer run_out_destroy(&r_nosq_fmt)
-		testing.expect_value(t, r_nosq_fmt.code, 2)
+		expect_cli(t, {"fmt", "--sq-shadowing-keywords", "enforce"}, stdin_text = `{}`, want_code = 2)
 
 		// Forwarded to check --sq and edit --sq, and configurable via stury.toml.
-		r_chk_enf := invoke({"check", "--sq", "--sq-shadowing-keywords", "enforce", `let count = 1; assert count == 1`}, transmute([]u8)string(`{}`))
-		defer run_out_destroy(&r_chk_enf)
-		testing.expect_value(t, r_chk_enf.code, 3)
+		expect_cli(t, {"check", "--sq", "--sq-shadowing-keywords", "enforce", `let count = 1; assert count == 1`}, stdin_text = `{}`, want_code = 3)
 
-		r_edt_enf := invoke({"edit", "--sq", "--sq-shadowing-keywords", "strict-enforce", `let order = 2; set input.a = order`}, transmute([]u8)string(`{"a":1}`))
-		defer run_out_destroy(&r_edt_enf)
-		testing.expect_value(t, r_edt_enf.code, 3)
+		expect_cli(t, {"edit", "--sq", "--sq-shadowing-keywords", "strict-enforce", `let order = 2; set input.a = order`}, stdin_text = `{"a":1}`, want_code = 3)
 
 		cfg_path := write_tmp_str(t, dir, "stury.toml", "[defaults]\nsq_shadowing_keywords = \"strict-enforce\"\n"); defer delete(cfg_path)
-		r_cfg := invoke({"--config", cfg_path, "--sq", `let order = 1; order`}, transmute([]u8)string(`{}`))
-		defer run_out_destroy(&r_cfg)
-		testing.expect_value(t, r_cfg.code, 3)
-		testing.expect(t, strings.contains(r_cfg.stderr, "shadows keyword 'order'"), r_cfg.stderr)
+		expect_cli(t, {"--config", cfg_path, "--sq", `let order = 1; order`}, stdin_text = `{}`, want_code = 3, stderr_contains = "shadows keyword 'order'")
 
 		// CLI flag overrides stury.toml.
 		r_override := invoke({"--config", cfg_path, "--sq", "--sq-shadowing-keywords", "disabled", `let order = 1; order`}, transmute([]u8)string(`{}`))
@@ -740,10 +702,7 @@ cli_sq_partial_scan_sources_check_explain_shadow_policy_and_paths :: proc(t: ^te
 		testing.expect_value(t, r_override.code, 0)
 		testing.expect_value(t, strings.trim_space(r_override.stdout), "1")
 
-		r_show := invoke({"config", "--config", cfg_path})
-		defer run_out_destroy(&r_show)
-		testing.expect_value(t, r_show.code, 0)
-		testing.expect(t, strings.contains(r_show.stdout, "defaults.sq_shadowing_keywords: strict-enforce"), r_show.stdout)
+		expect_cli(t, {"config", "--config", cfg_path}, stdout_contains = "defaults.sq_shadowing_keywords: strict-enforce")
 	}
 
 	// 6. #1: Rich `Check_Finding.path` in `stury check --sq --report json` and text output.
@@ -910,22 +869,13 @@ cli_sq_round2_subcommand_shortcuts_absent_and_with :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_shape_bad.code, 1)
 		testing.expect(t, strings.contains(r_shape_bad.stderr, "/port"), r_shape_bad.stderr)
 
-		r_assert_ok := invoke({"check", "--sq", `assert input.port > 0`}, transmute([]u8)string(`{"port":80}`))
-		defer run_out_destroy(&r_assert_ok)
-		testing.expect_value(t, r_assert_ok.code, 0)
+		expect_cli(t, {"check", "--sq", `assert input.port > 0`}, stdin_text = `{"port":80}`)
 
-		r_assert_bad := invoke({"check", "--sq", `assert input.port > 0 else "bad port"`}, transmute([]u8)string(`{"port":0}`))
-		defer run_out_destroy(&r_assert_bad)
-		testing.expect_value(t, r_assert_bad.code, 1)
-		testing.expect(t, strings.contains(r_assert_bad.stderr, "bad port"), r_assert_bad.stderr)
+		expect_cli(t, {"check", "--sq", `assert input.port > 0 else "bad port"`}, stdin_text = `{"port":0}`, want_code = 1, stderr_contains = "bad port")
 
-		r_expr_ok := invoke({"check", "--sq", `input.port > 0`}, transmute([]u8)string(`{"port":443}`))
-		defer run_out_destroy(&r_expr_ok)
-		testing.expect_value(t, r_expr_ok.code, 0)
+		expect_cli(t, {"check", "--sq", `input.port > 0`}, stdin_text = `{"port":443}`)
 
-		r_expr_bad := invoke({"check", "--sq", `input.port > 0`}, transmute([]u8)string(`{"port":-1}`))
-		defer run_out_destroy(&r_expr_bad)
-		testing.expect_value(t, r_expr_bad.code, 1)
+		expect_cli(t, {"check", "--sq", `input.port > 0`}, stdin_text = `{"port":-1}`, want_code = 1)
 
 		r_for := invoke({"check", "--sq", `for s in input.services where s.env == "prod" { assert s.replicas >= 2 else "too few" }`},
 			transmute([]u8)string(`{"services":[{"env":"dev","replicas":1},{"env":"prod","replicas":1}]}`))
@@ -1049,19 +999,13 @@ cli_sq_check_shared_reports_and_baselines :: proc(t: ^testing.T) {
 
 	// 2. Warning-only check exits 0 across structured reports too.
 	{
-		r_warn := invoke({"check", "--sq", "--report", "sarif", `warn on input.replicas: input.replicas >= 1 else "low replicas"`, bad_f})
-		defer run_out_destroy(&r_warn)
-		testing.expect_value(t, r_warn.code, 0)
-		testing.expect(t, strings.contains(r_warn.stdout, `"level": "warning"`), r_warn.stdout)
+		expect_cli(t, {"check", "--sq", "--report", "sarif", `warn on input.replicas: input.replicas >= 1 else "low replicas"`, bad_f}, stdout_contains = `"level": "warning"`)
 	}
 
 	// 3. `--update-baseline`, `--baseline`, line-shift fingerprint stability, `--baseline --max-errors`, `--no-baseline`, `--baseline-root`.
 	{
 		bl := strings.concatenate({dir, "/sq-baseline.json"}); defer delete(bl)
-		r_upd := invoke({"check", "--sq", "--update-baseline", bl, "--baseline-root", dir, rule, bad_f})
-		defer run_out_destroy(&r_upd)
-		testing.expect_value(t, r_upd.code, 0)
-		testing.expect(t, strings.contains(r_upd.stderr, "baseline updated"), r_upd.stderr)
+		expect_cli(t, {"check", "--sq", "--update-baseline", bl, "--baseline-root", dir, rule, bad_f}, stderr_contains = "baseline updated")
 
 		// Re-running with `--baseline` suppresses both findings and exits 0 (even after inserting blank lines!).
 		testing.expect(t, os.write_entire_file(bad_f, transmute([]u8)string("\n\n\n{\n  \"name\": \"\",\n  \"replicas\": 0\n}\n")) == nil)
@@ -1089,14 +1033,9 @@ cli_sq_check_shared_reports_and_baselines :: proc(t: ^testing.T) {
 
 		// `--no-baseline` with `stury.toml` `[check].baseline` surfaces all findings again.
 		cfg := write_tmp_str(t, dir, "stury.toml", "[check]\nbaseline = \"sq-baseline.json\"\n"); defer delete(cfg)
-		r_cfg_bl := invoke({"check", "--sq", "--config", cfg, rule, bad_f})
-		defer run_out_destroy(&r_cfg_bl)
-		testing.expect_value(t, r_cfg_bl.code, 0)
+		expect_cli(t, {"check", "--sq", "--config", cfg, rule, bad_f})
 
-		r_nobl := invoke({"check", "--sq", "--config", cfg, "--no-baseline", rule, bad_f})
-		defer run_out_destroy(&r_nobl)
-		testing.expect_value(t, r_nobl.code, 1)
-		testing.expect(t, strings.contains(r_nobl.stderr, "name empty"), r_nobl.stderr)
+		expect_cli(t, {"check", "--sq", "--config", cfg, "--no-baseline", rule, bad_f}, want_code = 1, stderr_contains = "name empty")
 	}
 }
 
@@ -1121,10 +1060,14 @@ cli_sq_multi_record_check_and_edit_framing :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(r_cap.stderr, "empty name for 4"), r_cap.stderr)
 		testing.expect(t, strings.contains(r_cap.stderr, "more failures past --max-errors 1"), r_cap.stderr)
 
+		// G220-F02: record-3 quarantine `at` line matches finding line (line 3, never double-offset).
+		q_sq := join_path(t, dir, "q_sq.jsonl"); defer delete(q_sq)
+		expect_cli(t, {"check", "--sq", "--quarantine", q_sq, `assert on input.name: input.name != "" else "empty"`, nd}, want_code = 1)
+		qraw, qerr := os.read_entire_file_from_path(q_sq, context.allocator); defer delete(qraw)
+		testing.expect(t, qerr == nil && strings.contains(string(qraw), ":3:16"), string(qraw))
+
 		// `-s` slurps NDJSON into `inputs`.
-		r_slurp := invoke({"check", "--sq", "-s", `assert count(inputs) == 4`}, transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n{\"a\":4}\n"))
-		defer run_out_destroy(&r_slurp)
-		testing.expect_value(t, r_slurp.code, 0)
+		expect_cli(t, {"check", "--sq", "-s", `assert count(inputs) == 4`}, stdin_text = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n{\"a\":4}\n")
 	}
 
 	// 2. `check --sq` on multi-doc YAML (`---`): violation on line 10 reports real file line/col/offset!
@@ -1184,18 +1127,14 @@ cli_sq_multi_record_check_and_edit_framing :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_out.code, 0)
 		testing.expect_value(t, r_out.stdout, nd_want)
 
-		r_chk := invoke({"edit", "--sq", "--check", upd, nd_f})
-		defer run_out_destroy(&r_chk)
-		testing.expect_value(t, r_chk.code, 1)
+		expect_cli(t, {"edit", "--sq", "--check", upd, nd_f}, want_code = 1)
 
 		r_diff := invoke({"edit", "--sq", "--diff", upd, nd_f})
 		defer run_out_destroy(&r_diff)
 		testing.expect_value(t, r_diff.code, 0)
 		testing.expect(t, len(r_diff.stdout) > 0, "expected diff output for NDJSON edit --sq --diff")
 
-		r_ip := invoke({"edit", "--sq", "-i", upd, nd_f})
-		defer run_out_destroy(&r_ip)
-		testing.expect_value(t, r_ip.code, 0)
+		expect_cli(t, {"edit", "--sq", "-i", upd, nd_f})
 		raw, rerr := os.read_entire_file(nd_f, context.allocator)
 		testing.expect_value(t, rerr, nil)
 		defer delete(raw)
@@ -1214,18 +1153,14 @@ cli_sq_multi_record_check_and_edit_framing :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_out.code, 0)
 		testing.expect_value(t, r_out.stdout, y_want)
 
-		r_chk := invoke({"edit", "--sq", "--check", upd, yf})
-		defer run_out_destroy(&r_chk)
-		testing.expect_value(t, r_chk.code, 1)
+		expect_cli(t, {"edit", "--sq", "--check", upd, yf}, want_code = 1)
 
 		r_diff := invoke({"edit", "--sq", "--diff", upd, yf})
 		defer run_out_destroy(&r_diff)
 		testing.expect_value(t, r_diff.code, 0)
 		testing.expect(t, len(r_diff.stdout) > 0, "expected diff output for multi-doc YAML edit --sq --diff")
 
-		r_ip := invoke({"edit", "--sq", "-i", upd, yf})
-		defer run_out_destroy(&r_ip)
-		testing.expect_value(t, r_ip.code, 0)
+		expect_cli(t, {"edit", "--sq", "-i", upd, yf})
 		raw, rerr := os.read_entire_file(yf, context.allocator)
 		testing.expect_value(t, rerr, nil)
 		defer delete(raw)
@@ -1255,9 +1190,7 @@ cli_sq_relative_sources_embed_shadow_prefix_and_inputs_warn :: proc(t: ^testing.
 		testing.expect_value(t, r_q.code, 0)
 		testing.expect_value(t, strings.trim_space(r_q.stdout), `"core"`)
 
-		r_c := invoke({"check", "--sq", "-f", c_sq, data})
-		defer run_out_destroy(&r_c)
-		testing.expect_value(t, r_c.code, 0)
+		expect_cli(t, {"check", "--sq", "-f", c_sq, data})
 
 		r_e := invoke({"edit", "--sq", "-f", e_sq, data})
 		defer run_out_destroy(&r_e)
@@ -1346,10 +1279,7 @@ cli_sq_unified_edit_and_check_features :: proc(t: ^testing.T) {
 	// 1. `edit --sq` restores `--reflow`, `--edit-anchors`, unshare notes, `--to <fmt>`, Markdown frontmatter, and `--where`.
 	{
 		yf := write_tmp_str(t, dir, "anchor.yaml", "a: &a\n  x: 1\nb: *a\n"); defer delete(yf)
-		r_ref := invoke({"edit", "--sq", `set input.b.x = 9`, yf})
-		defer run_out_destroy(&r_ref)
-		testing.expect_value(t, r_ref.code, 5)
-		testing.expect(t, strings.contains(r_ref.stderr, "--reflow"), r_ref.stderr)
+		expect_cli(t, {"edit", "--sq", `set input.b.x = 9`, yf}, want_code = 5, stderr_contains = "--reflow")
 
 		r_rf := invoke({"edit", "--sq", "--reflow", `set input.b.x = 9`, yf})
 		defer run_out_destroy(&r_rf)
@@ -1357,22 +1287,13 @@ cli_sq_unified_edit_and_check_features :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r_rf.stdout, "x: 9") && strings.contains(r_rf.stdout, "x: 1"), r_rf.stdout)
 		testing.expect(t, strings.contains(r_rf.stderr, "unshared"), r_rf.stderr)
 
-		r_to := invoke({"edit", "--sq", "--to", "yaml", `set input.a = 2`}, transmute([]u8)string(`{"a":1,"b":"ok"}`))
-		defer run_out_destroy(&r_to)
-		testing.expect_value(t, r_to.code, 0)
-		testing.expect_value(t, r_to.stdout, "a: 2\nb: ok\n")
+		expect_cli(t, {"edit", "--sq", "--to", "yaml", `set input.a = 2`}, stdin_text = `{"a":1,"b":"ok"}`, want_stdout = "a: 2\nb: ok\n")
 
 		mdf := write_tmp_str(t, dir, "post.md", "---\ntitle: old\ndraft: true\n---\n# Hello\nBody text.\n"); defer delete(mdf)
-		r_md := invoke({"edit", "--sq", `set input.draft = false`, mdf})
-		defer run_out_destroy(&r_md)
-		testing.expect_value(t, r_md.code, 0)
-		testing.expect_value(t, r_md.stdout, "---\ntitle: old\ndraft: false\n---\n# Hello\nBody text.\n")
+		expect_cli(t, {"edit", "--sq", `set input.draft = false`, mdf}, want_stdout = "---\ntitle: old\ndraft: false\n---\n# Hello\nBody text.\n")
 
 		myf := write_tmp_str(t, dir, "docs.yaml", "---\nkind: a\nv: 1\n---\nkind: b\nv: 1\n"); defer delete(myf)
-		r_wh := invoke({"edit", "--sq", "--doc-where", `.kind == "b"`, `set input.v = 9`, myf})
-		defer run_out_destroy(&r_wh)
-		testing.expect_value(t, r_wh.code, 0)
-		testing.expect_value(t, r_wh.stdout, "---\nkind: a\nv: 1\n---\nkind: b\nv: 9\n")
+		expect_cli(t, {"edit", "--sq", "--doc-where", `.kind == "b"`, `set input.v = 9`, myf}, want_stdout = "---\nkind: a\nv: 1\n---\nkind: b\nv: 9\n")
 	}
 
 	// 2. `check --sq` restores `--records`, `--quarantine`, and parallel multi-file checking.
@@ -1427,15 +1348,9 @@ cli_sq_unified_edit_and_check_features :: proc(t: ^testing.T) {
 
 	// 4. `help` unknown-topic hint lists `sq`, and multiline `-f` sq files report exact runtime line/col.
 	{
-		r_help := invoke({"help", "unknown_sq_topic_xyz"})
-		defer run_out_destroy(&r_help)
-		testing.expect_value(t, r_help.code, 2)
-		testing.expect(t, strings.contains(r_help.stderr, "(topics: sq, sql,"), r_help.stderr)
+		expect_cli(t, {"help", "unknown_sq_topic_xyz"}, want_code = 2, stderr_contains = "(topics: jq, sql, sq,")
 
 		sqf := write_tmp_str(t, dir, "divzero.sq", "let a = 1;\nlet b = 2;\nlet c = 3;\n1 / 0\n"); defer delete(sqf)
-		r_ln := invoke({"--sq", "-f", sqf, "-n"})
-		defer run_out_destroy(&r_ln)
-		testing.expect_value(t, r_ln.code, 5)
-		testing.expect(t, strings.contains(r_ln.stderr, "query 4:3): division by zero"), r_ln.stderr)
+		expect_cli(t, {"--sq", "-f", sqf, "-n"}, want_code = 5, stderr_contains = "query 4:3): division by zero")
 	}
 }

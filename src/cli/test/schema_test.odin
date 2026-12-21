@@ -1,5 +1,6 @@
 package cli_tests
 
+import "core:os"
 import "core:strings"
 import "core:testing"
 import "stury:testkit"
@@ -102,6 +103,14 @@ external_schema_ref_containment_includes_hint :: proc(t: ^testing.T) {
 	// Blocked external $ref includes actionable --schema-ref hint; passing --schema-ref succeeds.
 	expect_cli(t, {"check", "--schema", root_sch}, stdin_text = `{"name":"ada"}`, want_code = 2, stderr_contains = "--schema-ref")
 	expect_cli(t, {"check", "--schema", root_sch, "--schema-ref", outside}, stdin_text = `{"name":"ada"}`, want_code = 0)
+	// G222-F02: relative $ref inside directory containing `#`. G199-F03: schema sample --to yaml defaults to indent 2.
+	hash_dir := join_path(t, dir, "g222#probe"); defer delete(hash_dir)
+	testing.expect(t, os.make_directory(hash_dir) == nil, "mkdir hash_dir")
+	h_sub := write_tmp_str(t, hash_dir, "sub.json", `{"type":"string"}`); defer delete(h_sub)
+	h_root := write_tmp_str(t, hash_dir, "root.json", `{"type":"object","required":["a"],"properties":{"a":{"type":"object","required":["b"],"properties":{"b":{"$ref":"sub.json"}}}}}`); defer delete(h_root)
+	expect_cli(t, {"check", "--schema", h_root}, stdin_text = `{"a":{"b":"ok"}}`, want_code = 0)
+	rs := invoke({"schema", "sample", "--to", "yaml", h_root}); defer run_out_destroy(&rs)
+	testing.expect(t, rs.code == 0 && strings.contains(rs.stdout, "\n  b:"), rs.stdout)
 }
 
 @(test)

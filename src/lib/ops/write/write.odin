@@ -83,6 +83,8 @@ Option_Flag :: enum u8 {
 	Yaml_Format,  // `tape.Yaml_Options` in `opts.format`
 	Sheet_Format, // `tape.Sheet_Options` in `opts.format`
 	Xml_Format,   // `tape.Xml_Options` (write-only fields) in `opts.format`
+	Dsv_Format,   // `tape.Dsv_Options` in `opts.format`
+	Dsv_Header,   // `opts.header` / `opts.grow_header` (mutually exclusive)
 	Node,         // non-zero `opts.node` (allowed by `write`, refused by `marshal` / `Writer`)
 	Jcs,          // `opts.jcs` (RFC 8785 JSON Canonicalization Scheme; JSON only)
 }
@@ -90,7 +92,6 @@ Option_Flag :: enum u8 {
 Option_Flags :: bit_set[Option_Flag; u16]
 
 // Validates `spec <= max_spec` and checks `opts` against `allowed`, returning `tape.Bad_Option` on refusal.
-// Leaves `Dsv_Options` validation to `formats/dsv` (`header`/`grow_header`).
 @(require_results)
 check_options :: proc "contextless" (spec, max_spec: u8, opts: Options, allowed: Option_Flags) -> Error {
 	if spec > max_spec {
@@ -112,11 +113,19 @@ check_options :: proc "contextless" (spec, max_spec: u8, opts: Options, allowed:
 			if x, ok := opts.format.(tape.Xml_Options); !ok || x.infer || x.arrays != .Auto {
 				return tape.Bad_Option{"format"}
 			}
+		} else if .Dsv_Format in allowed {
+			if _, ok := opts.format.(tape.Dsv_Options); !ok {
+				return tape.Bad_Option{"format"}
+			}
 		} else {
 			return tape.Bad_Option{"format"}
 		}
 	}
-	if len(opts.header) > 0 || opts.grow_header {
+	if .Dsv_Header not_in allowed {
+		if len(opts.header) > 0 || opts.grow_header {
+			return tape.Bad_Option{"header"}
+		}
+	} else if opts.grow_header && len(opts.header) > 0 {
 		return tape.Bad_Option{"header"}
 	}
 	if .Indent not_in allowed && (opts.indent != 0 || opts.tab) {
@@ -179,7 +188,7 @@ marshal_via_token_tape :: proc(
 		return nil, typed_error(merr)
 	}
 	if !token_tape_done(&tt) {
-		return nil, Refused{tape.Node_Index(min(u64(max(tt.seq.taken, 0)), u64(max(u32)))), .Malformed}
+		return nil, Refused{clamp_node(tt.seq.taken), .Malformed}
 	}
 	doc, derr := token_tape_document(&tt)
 	if derr != nil {
@@ -191,6 +200,12 @@ marshal_via_token_tape :: proc(
 	}
 	bytes, _, aerr := write_buf(&doc, spec, opts, enc, allocator)
 	return bytes, aerr
+}
+
+// Clamps a token count to `tape.Node_Index` without truncating on 64-bit or wrapping on `wasm32`.
+@(require_results)
+clamp_node :: #force_inline proc "contextless" (n: int) -> tape.Node_Index {
+	return tape.Node_Index(min(u64(max(n, 0)), u64(max(u32))))
 }
 
 // Initial buffer estimate for `doc` under `opts`, avoiding repeated reallocations while capping indent growth.
@@ -248,7 +263,6 @@ when size_of(int) == 8 {
 	#assert(size_of(Out) == 80)
 }
 
-@(private)
 Write_Out :: #type proc(out: ^Out, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator) -> (tape.Facts, Error)
 
 // Runs `write_out` into a newly allocated buffer owned by the caller; returns `(nil, {}, err)` on failure.
@@ -302,9 +316,55 @@ run_out :: #force_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, op
 	return
 }
 
+// Whether `doc` at `root` should have `.Group` duplicate sibling keys materialized into synthetic arrays.
+is_groupable_doc :: #force_inline proc "contextless" (doc: ^tape.Document, root: tape.Node_Index) -> bool {
+	return doc != nil && doc.format != nil && doc.format.dups == .Group && doc.partial == nil && .Cut not_in doc.flags && u64(root) < u64(len(doc.nodes)) && doc.nodes[root].role == .Value && doc.nodes[root].kind >= .Array
+}
+
+// Generic buffer/sink lifecycle wrapper for typed format encoders (`arrow`, `parquet`, `sheet`).
+// When `group` is true, `.Group` documents are grouped via `group_doc_subtree` before calling `write_fn`.
+@(require_results)
+run_encode_out :: proc(
+	sink: io.Writer,
+	use_sink: bool,
+	doc: ^tape.Document,
+	spec: $S,
+	opts: Options,
+	enc: $E,
+	allocator: runtime.Allocator,
+	$write_fn: proc(out: ^Out, doc: ^tape.Document, spec: S, opts: Options, enc: E, allocator: runtime.Allocator) -> (tape.Facts, Error),
+	group := true,
+) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	if use_sink && sink.procedure == nil {
+		return nil, {}, tape.Bad_Option{"sink"}
+	}
+	grouped: Grouped_Doc
+	eff_doc, eff_root := doc, opts.node
+	if group {
+		gerr: runtime.Allocator_Error
+		eff_doc, eff_root, gerr = group_doc_enter(&grouped, doc, opts.node, allocator)
+		if gerr != nil { return nil, {}, gerr }
+	}
+	defer destroy_grouped_doc(&grouped, allocator)
+	eff_opts := opts
+	eff_opts.node = eff_root
+	out: Out
+	if e := out_start(&out, allocator, sink if use_sink else {}, 0 if use_sink else 4096); e != nil {
+		return nil, {}, e
+	}
+	if dropped, err = write_fn(&out, eff_doc, spec, eff_opts, enc, allocator); err != nil {
+		out_drop(&out)
+		return nil, {}, group_doc_remap_err(&grouped, err)
+	}
+	if text, err = out_finish(&out); err != nil {
+		dropped = {}
+	}
+	return
+}
+
 @(private = "file", require_results)
 run_out_grouped :: #force_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
-	if doc != nil && doc.format != nil && doc.format.dups == .Group && doc.partial == nil && .Cut not_in doc.flags && u64(opts.node) < u64(len(doc.nodes)) && doc.nodes[opts.node].role == .Value && doc.nodes[opts.node].kind >= .Array {
+	if is_groupable_doc(doc, opts.node) {
 		return run_out_with_group(sink, doc, spec, opts, allocator, write_out)
 	}
 	return run_out(sink, doc, spec, opts, allocator, write_out)
@@ -350,6 +410,11 @@ room :: #force_inline proc(out: ^Out, n: int) -> [^]u8 #no_bounds_check {
 		return refill(out, n)
 	}
 	return out.buf[out.cursor:]
+}
+
+// Writes raw UTF-8 string bytes of `s` into `out`.
+put_str :: #force_inline proc(out: ^Out, s: string) {
+	put(out, transmute([]u8)s)
 }
 
 put :: #force_inline proc(out: ^Out, b: []u8) {

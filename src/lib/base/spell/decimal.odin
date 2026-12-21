@@ -1,5 +1,6 @@
 package spell
 
+import "base:intrinsics"
 import "base:runtime"
 
 // Exact arbitrary-exponent decimal parsing, comparison, divisibility, and hashing.
@@ -128,6 +129,9 @@ normalize_decimal_text :: proc(s: string, buf: []u8, allocator: runtime.Allocato
 	need := int(keep_sign) + int(prepend_zero) + (end - start) - underscores
 	dst, heap := buf, false
 	if need > len(buf) {
+		if allocator.procedure == nil {
+			return "", false, .Out_Of_Memory
+		}
 		raw, err := make([]u8, need, allocator)
 		if err != nil || len(raw) < need { return "", false, .Out_Of_Memory }
 		dst, heap = raw, true
@@ -578,6 +582,132 @@ dec_limbs_emit :: proc "contextless" (limbs: []u32, state: rawptr, $emit: proc "
 		for k in 0 ..< 9 {
 			if !emit(state, dec[k]) { return false }
 		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+mul10_add_u256 :: #force_inline proc "contextless" (w: ^[4]u64, add: u64) -> bool {
+	carry := u128(add)
+	for i in 0 ..< 4 {
+		cur := u128(w[i]) * 10 + carry
+		w[i] = u64(cur)
+		carry = cur >> 64
+	}
+	return carry == 0
+}
+
+// Parses decimal text `s` into an unsigned 256-bit unscaled magnitude `w` scaled by `10^scale`.
+@(require_results)
+parse_decimal_unscaled_u256 :: proc "contextless" (s: string, scale: i32, prec: i32) -> (w: [4]u64, neg: bool, ok: bool) {
+	d, dok := decimal_parse(s)
+	if !dok {
+		return {}, false, false
+	}
+	if d.head == "" {
+		return {}, false, true
+	}
+	if d.wide != "" {
+		return {}, false, false
+	}
+	num_digits := len(d.head) + len(d.tail)
+	shift := d.point + i128(scale) - i128(num_digits)
+	if shift < 0 || shift > 78 {
+		return {}, false, false
+	}
+	total_digits := num_digits + int(shift)
+	if total_digits > 78 || (prec > 0 && total_digits > int(prec)) {
+		return {}, false, false
+	}
+	for c in transmute([]u8)d.head {
+		if !mul10_add_u256(&w, u64(c - '0')) {
+			return {}, false, false
+		}
+	}
+	for c in transmute([]u8)d.tail {
+		if !mul10_add_u256(&w, u64(c - '0')) {
+			return {}, false, false
+		}
+	}
+	for _ in 0 ..< int(shift) {
+		if !mul10_add_u256(&w, 0) {
+			return {}, false, false
+		}
+	}
+	return w, d.neg, true
+}
+
+@(private = "file")
+negate_u256 :: #force_inline proc "contextless" (w: ^[4]u64) {
+	carry := u64(1)
+	for i in 0 ..< 4 {
+		inv := ~w[i]
+		sum := inv + carry
+		carry = 1 if sum < inv else 0
+		w[i] = sum
+	}
+}
+
+// Encodes signed 256-bit magnitude `(w_in, neg)` as big-endian two's complement into `out`.
+@(require_results)
+encode_decimal_twos_comp_be :: proc "contextless" (w_in: [4]u64, neg: bool, out: ^[32]u8) -> bool #no_bounds_check {
+	w := w_in
+	if !neg {
+		if (w[3] >> 63) != 0 {
+			return false
+		}
+	} else {
+		is_min256 := w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == (u64(1) << 63)
+		if (w[3] >> 63) != 0 && !is_min256 {
+			return false
+		}
+		negate_u256(&w)
+	}
+	for limb in 0 ..< 4 {
+		intrinsics.unaligned_store((^u64be)(&out[(3 - limb) * 8]), u64be(w[limb]))
+	}
+	return true
+}
+
+// Encodes signed 128-bit or 256-bit magnitude `(w_in, neg)` as little-endian two's complement into `out`.
+@(require_results)
+encode_decimal_twos_comp_le :: proc "contextless" (w_in: [4]u64, neg: bool, bits: i32, out: ^[32]u8) -> bool #no_bounds_check {
+	w := w_in
+	if bits == 128 {
+		if (w[2] | w[3]) != 0 {
+			return false
+		}
+		if !neg {
+			if (w[1] >> 63) != 0 {
+				return false
+			}
+		} else {
+			is_min128 := w[0] == 0 && w[1] == (u64(1) << 63)
+			if (w[1] >> 63) != 0 && !is_min128 {
+				return false
+			}
+			negate_u256(&w)
+		}
+		intrinsics.unaligned_store((^u64le)(&out[0]), u64le(w[0]))
+		intrinsics.unaligned_store((^u64le)(&out[8]), u64le(w[1]))
+		return true
+	}
+	if bits != 256 {
+		return false
+	}
+	if !neg {
+		if (w[3] >> 63) != 0 {
+			return false
+		}
+	} else {
+		is_min256 := w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == (u64(1) << 63)
+		if (w[3] >> 63) != 0 && !is_min256 {
+			return false
+		}
+		negate_u256(&w)
+	}
+	for limb in 0 ..< 4 {
+		intrinsics.unaligned_store((^u64le)(&out[limb * 8]), u64le(w[limb]))
 	}
 	return true
 }

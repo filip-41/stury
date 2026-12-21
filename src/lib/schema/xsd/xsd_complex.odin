@@ -119,6 +119,23 @@ combine_wildcards :: proc(
 	return out, true
 }
 
+@(private = "file")
+merge_wildcard :: proc(
+	c: ^Xsd_Compiler,
+	dst_any: ^bool, dst_wc: ^rules.Xml_Wildcard,
+	src_wc: rules.Xml_Wildcard,
+	intersect, dst_primary: bool,
+	combine := true,
+) -> bool {
+	if !dst_any^ || !combine { dst_any^, dst_wc^ = true, src_wc; return true }
+	a, b := dst_wc^, src_wc
+	if !dst_primary { a, b = src_wc, dst_wc^ }
+	combined, cok := combine_wildcards(a, b, intersect, c.schema.target_namespace, c.b.scratch)
+	if !cok { db_note_alloc_fail(&c.b); return false }
+	dst_wc^ = combined
+	return true
+}
+
 @(private)
 xc_compile_global_complex :: proc(c: ^Xsd_Compiler, idx, depth: int) -> rules.Node_Index {
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return rules.NONE }
@@ -215,13 +232,7 @@ xc_flatten_complex :: proc(c: ^Xsd_Compiler, ct: ^Xsd_Complex_Type, out: ^Flatte
 	own_any, own_wc := ct.any_attr, ct.any_attr_wc
 	xc_collect_attrs(c, ct.attrs, ct.attr_group_refs, &out.attrs, &own_any, &own_wc, depth + 1, in_res)
 	if !attrs_only && own_any && !db_failed(&c.b) {
-		if out.any_attr {
-			combined, cok := combine_wildcards(own_wc, out.any_attr_wc, false, c.schema.target_namespace, c.b.scratch)
-			if !cok { db_note_alloc_fail(&c.b); return }
-			out.any_attr_wc = combined
-		} else {
-			out.any_attr, out.any_attr_wc = true, own_wc
-		}
+		if !merge_wildcard(c, &out.any_attr, &out.any_attr_wc, own_wc, false, false) { return }
 	}
 }
 
@@ -248,13 +259,7 @@ xc_collect_attrs :: proc(
 		c.active_attr_group[ag_idx] = false
 		if db_failed(&c.b) { return }
 		if ag_any {
-			if any_attr^ {
-				combined, cok := combine_wildcards(any_attr_wc^, ag_wc, true, c.schema.target_namespace, c.b.scratch)
-				if !cok { db_note_alloc_fail(&c.b); return }
-				any_attr_wc^ = combined
-			} else {
-				any_attr^, any_attr_wc^ = true, ag_wc
-			}
+			if !merge_wildcard(c, any_attr, any_attr_wc, ag_wc, true, true) { return }
 		}
 	}
 	for a in attrs {
@@ -351,13 +356,7 @@ xc_apply_simple_derivation :: proc(
 	own_any, own_wc := ct.any_attr, ct.any_attr_wc
 	xc_collect_attrs(c, ct.attrs, ct.attr_group_refs, &attrs, &own_any, &own_wc, depth + 1)
 	if own_any && !db_failed(&c.b) {
-		if any_attr^ && ct.derivation == .Simple_Extension {
-			combined, cok := combine_wildcards(own_wc, any_attr_wc^, false, c.schema.target_namespace, c.b.scratch)
-			if !cok { db_note_alloc_fail(&c.b); return nil }
-			any_attr_wc^ = combined
-		} else {
-			any_attr^, any_attr_wc^ = true, own_wc
-		}
+		if !merge_wildcard(c, any_attr, any_attr_wc, own_wc, false, false, ct.derivation == .Simple_Extension) { return nil }
 	} else if ct.derivation == .Simple_Restriction {
 		any_attr^, any_attr_wc^ = false, {}
 	}
@@ -391,27 +390,7 @@ xc_compile_simple_content :: proc(
 	if eff_doc != "" && sr.node.description == "" { sr.node.description = db_keep(&c.b, eff_doc) }
 	if db_failed(&c.b) { return }
 	sr.node.xsd_nillable = nillable
-	if el != nil && !xc_apply_default_fixed(c, el.has_default, el.default_val, el.has_fixed, el.fixed_val, &sr.node, &sr.node, el.node, "default value does not match element type", "fixed value does not match element type") {
-		return
-	}
-	if el != nil && el.has_fixed {
-		if el.nillable || (sr.empty_capable && el.fixed_val == "") {
-			sr.node.kinds -= {.Null}
-			wrap_nullable_arm(c, target_slot, sr.node)
-			stored_base = true
-			return
-		}
-		if sr.empty_capable { sr.node.kinds -= {.Null} }
-	} else if nillable {
-		if node_needs_nullable_wrapper(&sr.node) {
-			wrap_nullable_arm(c, target_slot, sr.node)
-			stored_base = true
-			return
-		}
-		sr.node.kinds += {.Null}
-	}
-	c.b.d.nodes[target_slot] = sr.node
-	stored_base = true
+	stored_base = xc_store_element_node(c, &sr, el, nillable, target_slot)
 }
 
 @(private = "file")

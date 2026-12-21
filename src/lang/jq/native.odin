@@ -1,7 +1,6 @@
 package jq
 
 import "base:intrinsics"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // The native evaluator: a node marked `.Native` has at most one output and calls no jq function, so it runs to that
@@ -56,38 +55,8 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 				return t, tg
 			}
 		}
-		if t.kind == .Node {
-			d := (^query.Doc_Block)(t.p)
-			if intrinsics.expect(d.doc.format == nil || d.doc.format.dups != .Group, true) {
-				at := tape.Node_Index(t.n)
-				kind := d.doc.nodes[at].kind
-				if intrinsics.expect(kind == .Object, true) {
-					next, p := tape.member(tape.Reader{doc = &d.doc, index = &d.index}, at, query.text_of(n.value))
-					if p == .Found {
-						if dv, dok := query.detach_scalar_node(h, d, next); dok {
-							query.release(h, t)
-							return dv, .Value
-						}
-						if token_is_direct_node(d.doc.nodes[next]) {
-							// Transfer `t`'s existing `d.rc` directly to the child node.
-							return {p = d, n = u32(next), kind = .Node, held = true}, .Value
-						}
-						v, vs := query.node_at(h, d, next)
-						query.release(h, t)
-						return v, got_of(vs)
-					}
-					query.release(h, t)
-					if p == .Not_Loaded {
-						h.tainted = true
-						return query.ABSENT, .None
-					}
-					return query.NULL, .Value
-				}
-				if kind == .Null {
-					query.release(h, t)
-					return query.NULL, .Value
-				}
-			}
+		if v, vg, handled := try_node_field(h, t, query.text_of(n.value), true); handled {
+			return v, vg
 		}
 		defer query.release(h, t)
 		if t.kind == .Object || (t.kind == .Node && query.type_of(t) == .Object) {
@@ -367,15 +336,6 @@ native_call :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (re
 	case .Empty:
 		query.release(h, input)
 		return query.NULL, .None
-	case .Select:
-		c, cg := native(m, n.args[0], query.retain(input), env)
-		if cg != .Value || !truthy(c) {
-			query.release(h, c)
-			query.release(h, input)
-			return query.NULL, .None if cg != .Failed else .Failed
-		}
-		query.release(h, c)
-		return input, .Value
 	case .Kind_Filter:
 		if query.type_of(input) in b.types {
 			return input, .Value

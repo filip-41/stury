@@ -12,7 +12,6 @@ attach_pruned_partial :: proc(
 	full_doc: ^tape.Document,
 	qdoc: ^tape.Document,
 	ncols: int,
-	total_rows: int,
 	missing_names: []string,
 	dups: tape.Duplicates,
 	allocator: runtime.Allocator,
@@ -20,31 +19,39 @@ attach_pruned_partial :: proc(
 	// Mark column-pruned row objects partial with the full schema column count so `tape.length`,
 	// `tape.member` (`.Not_Loaded` on pruned columns, `.Missing` on absent demanded names), and writers
 	// uphold the partial-document contract. Walk via `tape.node_after` because `builder_dups` may have compacted `nodes`.
+	total_rows := 0
+	if len(full_doc.nodes) > 0 {
+		total_rows = int(full_doc.counts[0].count) if len(full_doc.counts) > 0 && full_doc.counts[0].node == tape.ROOT else int(full_doc.nodes[0].spelling & tape.MAX_CHILDREN)
+	}
 	pruned_sp := u16(min(ncols, int(tape.MAX_CHILDREN))) | tape.CONTAINER_PARTIAL
+	wide_cols := ncols >= int(tape.MAX_CHILDREN)
+	new_counts: []tape.Child_Count
+	ci := 0
+	if wide_cols {
+		need_root := total_rows >= int(tape.MAX_CHILDREN)
+		need_n := (1 if need_root else 0) + total_rows
+		craw, cerr := tape.alloc_exact(need_n * size_of(tape.Child_Count), align_of(tape.Child_Count), allocator)
+		if cerr != nil { return cerr }
+		new_counts = ([^]tape.Child_Count)(raw_data(craw))[:need_n]
+		if need_root {
+			new_counts[0] = {node = tape.ROOT, count = u32(total_rows)}
+			ci = 1
+		}
+	}
 	row_count := 0
 	for r_off := tape.Node_Index(1); int(r_off) < len(full_doc.nodes); r_off = tape.node_after(full_doc, r_off) {
 		full_doc.nodes[r_off].spelling = pruned_sp
-		row_count += 1
-	}
-	if ncols >= int(tape.MAX_CHILDREN) {
-		need_root := total_rows >= int(tape.MAX_CHILDREN)
-		need_n := (1 if need_root else 0) + row_count
-		craw, cerr := tape.alloc_exact(need_n * size_of(tape.Child_Count), align_of(tape.Child_Count), allocator)
-		if cerr != nil { return cerr }
-		new_counts := ([^]tape.Child_Count)(raw_data(craw))[:need_n]
-		ci := 0
-		if need_root {
-			new_counts[ci] = {node = tape.ROOT, count = u32(total_rows)}
-			ci += 1
-		}
-		for r_off := tape.Node_Index(1); int(r_off) < len(full_doc.nodes); r_off = tape.node_after(full_doc, r_off) {
+		if wide_cols && ci < len(new_counts) {
 			new_counts[ci] = {node = r_off, count = u32(ncols)}
 			ci += 1
 		}
+		row_count += 1
+	}
+	if wide_cols {
 		if raw_data(full_doc.counts) != nil {
 			free(raw_data(full_doc.counts), allocator)
 		}
-		full_doc.counts = new_counts
+		full_doc.counts = new_counts[:ci]
 	}
 
 	if len(missing_names) == 0 || row_count == 0 {
@@ -54,108 +61,36 @@ attach_pruned_partial :: proc(
 	}
 
 	old := qdoc.partial
-	paths := max(len(old.starts) - 1, 0) if old != nil else 0
-	old_answers := old.answers if old != nil else nil
-	old_kept := old.kept if old != nil else nil
 	old_missing := old.missing if old != nil else nil
-	old_names := old.names if old != nil else nil
-	use_dups := old.dups if old != nil else dups
-	facts := old.facts if old != nil else true
-
 	if u64(row_count) > u64(max(int)) / u64(len(missing_names)) {
 		return tape.Exceeded{at = 0, kind = .Memory}
 	}
-	add_missing := row_count * len(missing_names)
-	if add_missing > max(int) - len(old_missing) {
-		return tape.Exceeded{at = 0, kind = .Memory}
-	}
-	add_bytes := 0
-	for m in missing_names {
-		if len(m) > max(int) - add_bytes {
-			return tape.Exceeded{at = 0, kind = .Memory}
-		}
-		add_bytes += len(m)
-	}
-	if add_bytes > max(int) - len(old_names) || u64(add_bytes) + u64(len(old_names)) > u64(max(u32)) {
-		return tape.Exceeded{at = 0, kind = .Memory}
-	}
-
-	name_los, nlerr := make([]u32, len(missing_names), allocator)
-	if nlerr != nil { return nlerr }
-	defer delete(name_los, allocator)
-
-	p, perr := tape.partial_block(
-		paths,
-		len(old_answers),
-		len(old_kept),
-		add_missing + len(old_missing),
-		add_bytes + len(old_names),
-		use_dups,
-		allocator,
-	)
+	p, nw, perr := tape.partial_extend(old, missing_names, row_count * len(missing_names), dups, allocator)
 	if perr != nil { return perr }
-	p.facts = facts
-	if old != nil {
-		copy(p.starts, old.starts)
-		copy(p.answers, old_answers)
-		copy(p.kept, old_kept)
-	}
-	nw := 0
-	for m, i in missing_names {
-		name_los[i] = u32(nw)
-		copy(p.names[nw:], m)
-		nw += len(m)
-	}
-	if len(old_names) > 0 {
-		copy(p.names[nw:], old_names)
-	}
-
 	oi := 0
 	mw := 0
 	for r_off := tape.Node_Index(1); int(r_off) < len(full_doc.nodes); r_off = tape.node_after(full_doc, r_off) {
 		for oi < len(old_missing) && old_missing[oi].node < r_off {
 			om := old_missing[oi]
-			p.missing[mw] = {node = om.node, lo = om.lo + u32(nw), n = om.n}
+			p.missing[mw] = {node = om.node, lo = om.lo + nw, n = om.n}
 			mw += 1
 			oi += 1
 		}
-		for m, i in missing_names {
-			p.missing[mw] = {node = r_off, lo = name_los[i], n = u32(len(m))}
+		nlo := u32(0)
+		for m in missing_names {
+			p.missing[mw] = {node = r_off, lo = nlo, n = u32(len(m))}
+			nlo += u32(len(m))
 			mw += 1
 		}
 	}
 	for oi < len(old_missing) {
 		om := old_missing[oi]
-		p.missing[mw] = {node = om.node, lo = om.lo + u32(nw), n = om.n}
+		p.missing[mw] = {node = om.node, lo = om.lo + nw, n = om.n}
 		mw += 1
 		oi += 1
 	}
-
 	full_doc.partial = p
 	return nil
-}
-
-@(private, require_results)
-can_use_partial_fast :: proc "contextless" (
-	demand: ^tape.Demand,
-	ncols: int,
-	dups: tape.Duplicates,
-) -> bool {
-	if demand == nil || demand.deep || demand.limited || demand.facts || dups == .All || ncols >= int(tape.MAX_CHILDREN) {
-		return false
-	}
-	if len(demand.nodes) == 0 { return false }
-	root := &demand.nodes[0]
-	if root.n_edges != 1 || root.n_ends != 0 || root.descend != 0 {
-		return false
-	}
-	re := demand.edges[root.edges]
-	#partial switch _ in re.step {
-	case tape.All, tape.Index, tape.Slice:
-	case:
-		return false
-	}
-	return tape.demand_is_flat_row_fields(demand, re.to)
 }
 
 @(private, require_results)
@@ -171,52 +106,15 @@ build_partial_fast :: proc(
 	plan: build.Columnar_Demand_Plan,
 	opts: Options,
 	tolerated: bool,
+	steps_used: u64,
 	allocator: runtime.Allocator,
-) -> (doc: tape.Document, used: bool, err: tape.Error) {
-	if len(cols) >= int(tape.MAX_CHILDREN) {
-		return {}, false, nil
-	}
-	root := &demand.nodes[0]
-	if root.n_edges != 1 || root.n_ends != 0 || root.descend != 0 {
-		return {}, false, nil
-	}
-	re := demand.edges[root.edges]
-	row_partial := false
-	is_index_step := false
-	#partial switch s in re.step {
-	case tape.All:
-		row_partial = s.limit > 0 && i64(s.limit) < meta.num_rows
-	case tape.Index:
-		row_partial = true
-		is_index_step = true
-	case tape.Slice:
-		row_partial = true
-	case:
-		return {}, false, nil
-	}
+) -> (doc: tape.Document, err: tape.Error) {
+	// Caller verified `ops_build.is_flat_table_demand(demand, dups, len(cols), true)`.
+	re := demand.edges[demand.nodes[0].edges]
+	row_partial, is_index_step := build.flat_row_partial(re.step, meta.num_rows)
 	rn := &demand.nodes[re.to]
-	if rn.n_ends != 0 || rn.descend != 0 || rn.n_edges == 0 || rn.n_edges != rn.names {
-		return {}, false, nil
-	}
-	for cei in rn.edges ..< rn.edges + rn.n_edges {
-		to := &demand.nodes[demand.edges[cei].to]
-		if to.n_edges != 0 || to.descend != 0 || to.n_ends == 0 {
-			return {}, false, nil
-		}
-		if .Keys in to.flags || .Whole not_in to.flags {
-			return {}, false, nil
-		}
-	}
-
-	Col_Pick :: struct {
-		name:      string,
-		col_idx:   int,
-		path_lo:   u32,
-		path_n:    u32,
-		mname_lo:  u32,
-	}
-	picks, perr := make([]Col_Pick, int(rn.n_edges), allocator)
-	if perr != nil { return {}, true, perr }
+	picks, perr := make([]build.Flat_Pick, int(rn.n_edges), allocator)
+	if perr != nil { return {}, perr }
 	defer delete(picks, allocator)
 
 	dups := tape.read_dups(f, opts.dups)
@@ -225,13 +123,11 @@ build_partial_fast :: proc(
 	missing_name_bytes := 0
 	for i in 0 ..< int(rn.n_edges) {
 		ce := demand.edges[rn.edges + u32(i)]
-		cname_step, is_name := ce.step.(tape.Name)
-		if !is_name { return {}, false, nil }
-		cname := string(cname_step)
+		cname := string(ce.step.(tape.Name))
 		to := &demand.nodes[ce.to]
 		found_ci := -1
 		for &se, ci in cols {
-			if name_equals(se.name, se.name_invalid_utf8, cname) {
+			if name_equals(se.name, schema_elem_invalid_utf8(se.name, tolerated), cname) {
 				found_ci = ci
 				if dups == .First { break }
 			}
@@ -241,7 +137,7 @@ build_partial_fast :: proc(
 			kept_cols += 1
 		} else {
 			if len(cname) > max(int) - missing_name_bytes || u64(missing_name_bytes) + u64(len(cname)) > u64(max(u32)) {
-				return {}, true, tape.Exceeded{at = 0, kind = .Memory}
+				return {}, tape.Exceeded{at = 0, kind = .Memory}
 			}
 			mname_lo = u32(missing_name_bytes)
 			missing_cols += 1
@@ -250,24 +146,11 @@ build_partial_fast :: proc(
 		picks[i] = {name = cname, col_idx = found_ci, path_lo = to.ends, path_n = to.n_ends, mname_lo = mname_lo}
 	}
 
-	row_stride := u64(1 + 2 * kept_cols)
-	if u64(sel_rows) > max(u64) / row_stride - 1 {
-		return {}, true, tape.Exceeded{at = 0, kind = .Nodes}
+	if kept_cols == 0 && opts.budget.steps > 0 {
+		steps := steps_used
+		tape.step_charge(&steps, opts.budget.steps, u64(sel_rows)) or_return
 	}
-	total_nodes_u64 := 1 + u64(sel_rows) * row_stride
-	max_nodes := tape.node_limit(opts)
-	if total_nodes_u64 > max_nodes || total_nodes_u64 > u64(max(int)) / size_of(tape.Node) {
-		return {}, true, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	if opts.budget.memory > 0 && u64(len(owned_src)) + total_nodes_u64 * size_of(tape.Node) > opts.budget.memory {
-		return {}, true, tape.Exceeded{at = 0, kind = .Memory}
-	}
-	total_nodes := int(total_nodes_u64)
-	nodes_raw, nerr := tape.alloc_exact(total_nodes * size_of(tape.Node), align_of(tape.Node), allocator)
-	if nerr != nil { return {}, true, nerr }
-	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
-	defer if err != nil { free(raw_data(nodes), allocator) }
-
+	_, total_nodes_u64 := build.check_flat_nodes(i64(sel_rows), 1 + 2 * u64(kept_cols), opts.budget) or_return
 	n_paths := len(demand.paths)
 	oob_index := is_index_step && sel_rows == 0
 	ans_per_row := 0
@@ -276,15 +159,34 @@ build_partial_fast :: proc(
 	}
 	if (ans_per_row > 0 && u64(sel_rows) > u64(max(int)) / u64(ans_per_row)) ||
 	   (missing_cols > 0 && u64(sel_rows) > u64(max(int)) / u64(missing_cols)) {
-		return {}, true, tape.Exceeded{at = 0, kind = .Memory}
+		return {}, tape.Exceeded{at = 0, kind = .Memory}
 	}
 	total_answers := ans_per_row if oob_index else sel_rows * ans_per_row
 	total_kept := sel_rows if row_partial else 0
 	total_missing := sel_rows * missing_cols
 	total_mnames := missing_name_bytes if sel_rows > 0 else 0
+	if meta.num_rows < 0 || meta.num_rows > i64(max(int)) || meta.num_rows > i64(max(u32)) {
+		return {}, tape.Exceeded{at = 0, kind = .Nodes}
+	}
+	nrows_total := int(meta.num_rows)
+	need_counts := u64(1 if nrows_total >= int(tape.MAX_CHILDREN) else 0)
+	if opts.budget.memory > 0 {
+		mem_est := u64(len(owned_src)) + total_nodes_u64 * size_of(tape.Node) + need_counts * size_of(tape.Child_Count) +
+			u64(size_of(tape.Partial)) + u64(n_paths + 1) * size_of(u32) +
+			u64(total_answers) * size_of(type_of(tape.Partial{}.answers[0])) + u64(total_kept) * size_of(type_of(tape.Partial{}.kept[0])) +
+			u64(total_missing) * size_of(type_of(tape.Partial{}.missing[0])) + u64(total_mnames)
+		if mem_est > opts.budget.memory {
+			return {}, tape.Exceeded{at = 0, kind = .Memory}
+		}
+	}
+	total_nodes := int(total_nodes_u64)
+	nodes_raw, nerr := tape.alloc_exact(total_nodes * size_of(tape.Node), align_of(tape.Node), allocator)
+	if nerr != nil { return {}, nerr }
+	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
+	defer if err != nil { free(raw_data(nodes), allocator) }
 
 	partial, part_err := tape.partial_block(n_paths, total_answers, total_kept, total_missing, total_mnames, dups, allocator)
-	if part_err != nil { return {}, true, part_err }
+	if part_err != nil { return {}, part_err }
 	defer if err != nil { free(partial, allocator) }
 
 	if sel_rows > 0 && missing_name_bytes > 0 {
@@ -295,14 +197,10 @@ build_partial_fast :: proc(
 		}
 	}
 
-	if meta.num_rows < 0 || meta.num_rows > i64(max(int)) || meta.num_rows > i64(max(u32)) {
-		return {}, true, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	nrows_total := int(meta.num_rows)
 	counts: []tape.Child_Count
 	if nrows_total >= int(tape.MAX_CHILDREN) {
 		craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), allocator)
-		if cerr != nil { return {}, true, cerr }
+		if cerr != nil { return {}, cerr }
 		counts = ([^]tape.Child_Count)(raw_data(craw))[:1]
 		counts[0] = {node = tape.ROOT, count = u32(nrows_total)}
 	}
@@ -329,30 +227,13 @@ build_partial_fast :: proc(
 	row_sp := u16(min(ncols_total, int(tape.MAX_CHILDREN))) | row_partial_flag
 
 	path_counts, pcerr := make([]u32, n_paths, allocator)
-	if pcerr != nil { return {}, true, pcerr }
+	if pcerr != nil { return {}, pcerr }
 	defer delete(path_counts, allocator)
 	ans_rows := u32(1) if oob_index else u32(sel_rows)
-	for pk in picks {
-		for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
-			path_counts[demand.ends[pi]] += ans_rows
-		}
-	}
-	acc := u32(0)
-	for p in 0 ..< n_paths {
-		partial.starts[p] = acc
-		acc += path_counts[p]
-		path_counts[p] = partial.starts[p]
-	}
-	partial.starts[n_paths] = acc
+	build.init_partial_starts(demand, picks, ans_rows, partial, path_counts)
 
 	if oob_index {
-		for pk in picks {
-			for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
-				p := demand.ends[pi]
-				partial.answers[path_counts[p]] = {node = tape.ROOT, outcome = .Missing}
-				path_counts[p] += 1
-			}
-		}
+		build.fill_oob_missing(demand, picks, partial, path_counts)
 	}
 
 	w := 1
@@ -381,8 +262,7 @@ build_partial_fast :: proc(
 		nodes_p := raw_data(nodes)
 		out_row := 0
 		#no_bounds_check for &drg in decoded_rgs {
-			r_lo := int(max(plan.row_lo - drg.start, 0))
-			r_hi := int(min(plan.row_hi - drg.start, i64(drg.num_rows)))
+			r_lo, r_hi := rg_row_range(plan, drg.start, drg.num_rows)
 			for pk, j in picks {
 				pk_cols[j] = raw_data(drg.cols[pk.col_idx])
 			}
@@ -400,8 +280,7 @@ build_partial_fast :: proc(
 		}
 	} else {
 		#no_bounds_check for &drg in decoded_rgs {
-			r_lo := int(max(plan.row_lo - drg.start, 0))
-			r_hi := int(min(plan.row_hi - drg.start, i64(drg.num_rows)))
+			r_lo, r_hi := rg_row_range(plan, drg.start, drg.num_rows)
 			for r := r_lo; r < r_hi; r += 1 {
 				row_node := tape.Node_Index(w)
 				nodes[w] = {n = u32(1 + 2 * kept_cols), kind = .Object, role = .Value, spelling = row_sp}
@@ -451,5 +330,5 @@ build_partial_fast :: proc(
 	}
 	saw_date, scan_dates := decoded_rgs_date_state(decoded_rgs, true)
 	mark_parquet_dates(&doc, cols_has_dates(cols), saw_date, scan_dates)
-	return doc, true, nil
+	return doc, nil
 }

@@ -14,21 +14,6 @@ import "stury:lib/ops/write"
 WRITE_SLOP :: write.FAST_WRITE_SLOP
 
 @(private = "file")
-range_has_facts :: proc "contextless" (doc: ^tape.Document, lo, hi: tape.Node_Index) -> bool #no_bounds_check {
-	facts := doc.facts
-	l, r := 0, len(facts)
-	for l < r {
-		m := int(uint(l + r) >> 1)
-		if facts[m].node < lo {
-			l = m + 1
-		} else {
-			r = m
-		}
-	}
-	return l < len(facts) && facts[l].node < hi
-}
-
-@(private = "file")
 is_flat_obj :: proc "contextless" (doc: ^tape.Document, nodes: [^]tape.Node, at: tape.Node_Index) -> bool #no_bounds_check {
 	if nodes[at].spelling & tape.CONTAINER_PARTIAL != 0 {
 		return false
@@ -45,18 +30,12 @@ is_flat_obj :: proc "contextless" (doc: ^tape.Document, nodes: [^]tape.Node, at:
 }
 
 @(private)
-is_flat_array :: proc "contextless" (doc: ^tape.Document, nodes: [^]tape.Node, at: tape.Node_Index, $ALLOW_FLAT_OBJ: bool) -> bool #no_bounds_check {
+is_flat_array :: proc "contextless" (doc: ^tape.Document, nodes: [^]tape.Node, at: tape.Node_Index) -> bool #no_bounds_check {
 	end := at + tape.Node_Index(nodes[at].n)
 	for e := at + 1; e < end; e = tape.node_after(doc, e) {
 		ek := nodes[e].kind
-		when ALLOW_FLAT_OBJ {
-			if ek >= .Array && (ek != .Object || !is_flat_obj(doc, nodes, e)) {
-				return false
-			}
-		} else {
-			if ek >= .Array {
-				return false
-			}
+		if ek >= .Array && (ek != .Object || !is_flat_obj(doc, nodes, e)) {
+			return false
 		}
 	}
 	return true
@@ -109,7 +88,7 @@ put_val_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nod
 		return buf, p[slen:], limit, true
 	}
 	if vkind == .String && (vn.spelling & tape.TEXT_STYLE) == tape.STYLE_DATED && vn.n <= 64 {
-		if t.v11 || vn.n == 10 || (vn.n > 16 && src[vn.lo + 16] == ':') {
+		if t.v11 || vn.n == 10 || (vn.n > 16 && src[vn.lo + 16] == ':') || (vn.n >= 8 && vn.n <= 15 && src[vn.lo + 2] == ':' && src[vn.lo + 5] == ':') {
 			dlen := int(vn.n)
 			intrinsics.mem_copy_non_overlapping(p, src[vn.lo:], dlen)
 			return buf, p[dlen:], limit, true
@@ -175,7 +154,7 @@ put_flat_obj_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8
 }
 
 @(private)
-put_flat_array_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, doc: ^tape.Document, nodes: [^]tape.Node, src: [^]u8, at: tape.Node_Index, buf0, p0, limit0: [^]u8, $ALLOW_FLAT_OBJ: bool) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
+put_flat_array_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, doc: ^tape.Document, nodes: [^]tape.Node, src: [^]u8, at: tape.Node_Index, buf0, p0, limit0: [^]u8) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
 	if uintptr(p) > uintptr(limit) {
 		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
@@ -193,14 +172,10 @@ put_flat_array_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]
 			p = p[2:]
 		}
 		first = false
-		when ALLOW_FLAT_OBJ {
-			if nodes[e].kind < .Array {
-				buf, p, limit, ok = put_val_fast(t, out, oom, nodes, src, e, buf, p, limit)
-			} else {
-				buf, p, limit, ok = put_flat_obj_fast(t, out, oom, doc, nodes, src, e, buf, p, limit)
-			}
-		} else {
+		if nodes[e].kind < .Array {
 			buf, p, limit, ok = put_val_fast(t, out, oom, nodes, src, e, buf, p, limit)
+		} else {
+			buf, p, limit, ok = put_flat_obj_fast(t, out, oom, doc, nodes, src, e, buf, p, limit)
 		}
 		if !ok {
 			return buf, p, limit, false
@@ -216,8 +191,11 @@ put_inline_container_fast :: #force_no_inline proc(t: ^Writing, out: ^write.Out,
 	vn := &nodes[val]
 	no_comments := true
 	when COMMENTS {
-		if val <= max_fact && range_has_facts(doc, val, val + tape.Node_Index(vn.n)) {
-			no_comments = false
+		if val <= max_fact {
+			l := tape.facts_from(doc.facts, val)
+			if l < len(doc.facts) && doc.facts[l].node < val + tape.Node_Index(vn.n) {
+				no_comments = false
+			}
 		}
 	} else {
 		_ = max_fact
@@ -236,12 +214,12 @@ put_inline_container_fast :: #force_no_inline proc(t: ^Writing, out: ^write.Out,
 			t.wrote = true
 			return buf, p[1:], limit, true
 		}
-		if vn.kind == .Array && is_flat_array(doc, nodes, val, true) {
+		if vn.kind == .Array && is_flat_array(doc, nodes, val) {
 			buf, p, limit, ok = put_key_fast(t, out, oom, nodes, src, key, buf, p, limit)
 			if !ok {
 				return buf, p, limit, false
 			}
-			buf, p, limit, ok = put_flat_array_fast(t, out, oom, doc, nodes, src, val, buf, p, limit, true)
+			buf, p, limit, ok = put_flat_array_fast(t, out, oom, doc, nodes, src, val, buf, p, limit)
 			if !ok {
 				return buf, p, limit, false
 			}
@@ -269,11 +247,6 @@ Fast_Ctx :: struct {
 	p:        [^]u8,
 	limit:    [^]u8,
 	max_fact: tape.Node_Index,
-}
-
-@(private = "file")
-push_table_frame :: #force_no_inline proc(t: ^Writing, stack: ^[dynamic]Table_Frame, f: Table_Frame) -> bool {
-	return push_val(t, stack, f)
 }
 
 @(private = "file")
@@ -347,7 +320,7 @@ put_table_fast :: proc(t: ^Writing, fc: ^Fast_Ctx, at: tape.Node_Index, stack: ^
 	if len(t.pending) == first {
 		return true
 	}
-	if !push_table_frame(t, stack, Table_Frame{lo = first, cursor = first, end = len(t.pending), path_to = path_to, via_to = via_to}) {
+	if !push_val(t, stack, Table_Frame{lo = first, cursor = first, end = len(t.pending), path_to = path_to, via_to = via_to}) {
 		write.fast_buf_sync(out, buf, p)
 		return false
 	}
@@ -376,6 +349,10 @@ write_tables_fast :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime
 	when COMMENTS {
 		if put_comments(t, root, .Comment, 0) {
 			write.put_byte(out, '\n')
+		}
+		skip_comment_kinds(t, root, {.Comment_Inline})
+		if out.err != nil {
+			return
 		}
 	}
 	buf, p, limit := write.fast_buf_reload(out, oom_ptr)

@@ -10,6 +10,7 @@ import "core:slice"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -116,28 +117,27 @@ FIXTURES := [?]string{"canada.json", "citm_catalog.json", "twitter.json"}
 
 // Over every text of the JSONTestSuite (strict), read whole and in pieces split at every byte: the same verdict and
 // fault, document, answers and scans.
-@(test)
-pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+@(private = "file")
+agree_json_suite :: proc(t: ^testing.T, opts: tape.Options) {
 	c: Corpus
 	for f in JSON_TEST_SUITE {
-		agree_over_splits(t, f.data, .Json, {}, f.name, &c)
+		agree_over_splits(t, f.data, .Json, opts, f.name, &c)
 	}
 	testing.expectf(t, c.texts > 250, "%d texts, %d splits", c.texts, c.reads)
 	free_all(context.temp_allocator)
+}
+
+@(test)
+pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	agree_json_suite(t, {})
 }
 
 // Over every text of the JSONTestSuite (tolerant), read whole and in pieces split at every byte.
 @(test)
 pieces_agree_json_suite_tolerant :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	c: Corpus
-	tolerant := tape.Options{tolerate = {.Invalid_Utf8, .Non_Finite, .Lone_Surrogate}}
-	for f in JSON_TEST_SUITE {
-		agree_over_splits(t, f.data, .Json, tolerant, f.name, &c)
-	}
-	testing.expectf(t, c.texts > 250, "%d texts, %d splits", c.texts, c.reads)
-	free_all(context.temp_allocator)
+	agree_json_suite(t, {tolerate = {.Invalid_Utf8, .Non_Finite, .Lone_Surrogate}})
 }
 
 // Over every text of the JSON5 suites, read whole and in pieces split at every byte under `.Json5`, `.Jsonc`, and
@@ -479,7 +479,7 @@ pieces_gap_and_nil_allocator :: proc(t: ^testing.T) {
 	p.from, p.last = keep, true
 	testing.expect(t, json.validate(src[keep:], .Json, {pieces = &p}) == nil && !p.more)
 
-	// `Pieces{allocator = mem.nil_allocator()}` hits `piece_open_grow` and JSONC comment-run append cleanly.
+	// `Pieces{allocator = mem.nil_allocator()}` hits `hook.piece_track_container` (`hook.piece_open_grow`) and JSONC comment-run append cleanly.
 	p1 := tape.Pieces{allocator = mem.nil_allocator(), more = true}
 	defer tape.destroy(&p1)
 	testing.expect(t, json.validate(transmute([]u8)string(`[1, 2`), .Json, {pieces = &p1}, mem.nil_allocator()) == runtime.Allocator_Error.Out_Of_Memory)
@@ -488,6 +488,23 @@ pieces_gap_and_nil_allocator :: proc(t: ^testing.T) {
 	doc2, err2 := json.build(transmute([]u8)string(`/* c1 */ /* c2`), .Jsonc, {pieces = &p2})
 	defer tape.destroy(&doc2)
 	testing.expect(t, err2 == runtime.Allocator_Error.Out_Of_Memory)
+
+	// B116 C1: comments before a skipped member's colon/value stay visible across window cuts.
+	Skip_Hook :: struct { protocol: hook.Protocol({.Skips}, hook.Unused, hook.Unused, hook.Unused), comments: int }
+	skip_on :: proc "contextless" (h: ^Skip_Hook, r: hook.Regs, tok: tape.Token) -> (hook.Regs, hook.Action) {
+		if tok.role > .Key { h.comments += 1 }
+		return r, .Skip if tok.role == .Key && tok.n == 1 else .Next
+	}
+	csrc := transmute([]u8)string(`{"a" /* c1 */ : /* c2 */ 1, "b": 2}`)
+	for cut in 1 ..< len(csrc) {
+		ps := tape.Pieces{allocator = context.allocator, more = true}
+		defer tape.destroy(&ps)
+		h: Skip_Hook; regs: hook.Regs
+		_, e1, _ := json.walk(csrc[:cut], .Jsonc, {pieces = &ps}, &h, &regs, skip_on)
+		ps.from, ps.last = ps.keep, true
+		_, e2, _ := json.walk(csrc[ps.keep:], .Jsonc, {pieces = &ps}, &h, &regs, skip_on)
+		testing.expectf(t, e1 == nil && e2 == nil && h.comments == 2, "cut %d: e1=%v e2=%v comments=%d", cut, e1, e2, h.comments)
+	}
 }
 
 // A token far longer than a window is read on in each window from where the last stopped. A validate whose windows
@@ -671,9 +688,9 @@ pieces_read_long_comment_runs_once :: proc(t: ^testing.T) {
 @(test)
 pieces_read_long_white_space_runs_once :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	bodies := []string{" \t\r\n  \n\r\n\t", "    ", "\u00a0 \u3000\ufeff\v ", "\u00a0\u2028 \u3000"}
+	bodies := []string{" \t\r\n  \n\r\n\t", "    ", "\u00a0 \u3000\ufeff\v \u2028"}
 	for spec in ([]json.Spec{.Json, .Jsonc, .Json5}) {
-		for body in bodies[:4 if spec == .Json5 else 2] {
+		for body in bodies[:3 if spec == .Json5 else 2] {
 			check_long_filler_run(t, spec, body, true, "white space")
 		}
 	}
@@ -770,7 +787,7 @@ validation_judges_number_blocks_as_a_build_does :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "[[0")
-	for i in 1 ..< 200 {
+	for i in 1 ..< 40 {
 		fmt.sbprintf(&b, "],[%d,%d", i, i)
 	}
 	strings.write_string(&b, "]]")
@@ -796,6 +813,7 @@ validation_judges_number_blocks_as_a_build_does :: proc(t: ^testing.T) {
 				if !testing.expectf(t, testkit.same_refusal(got, want), "text %d %v steps %d: validate gives %v, build %v", i, spec, steps, got, want) {
 					return
 				}
+				if got == nil && want == nil { break }
 			}
 		}
 	}

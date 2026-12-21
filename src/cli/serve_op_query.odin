@@ -7,6 +7,7 @@ import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:stury"
 
@@ -305,7 +306,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			vck, vcv, vp := tape.next_child(it.r, &vch, .Group)
 			if vp != .Found { break }
 			vn, vnok := decode_node_str(doc, vck, alloc)
-			if !vnok || !engine.is_simple_ident(vn) {
+			if !vnok || !spell.is_simple_ident(vn) {
 				delete(vn, alloc)
 				serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid variable name in "vars"`, alloc = alloc)
 				return
@@ -473,8 +474,13 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			cancel          = cancel_ptr,
 			budget_exceeded = qopts.budget_exceeded,
 		}, balloc)
+		defer stury.query_result_destroy(&jpres)
 		qerr = jpres.err
 		read_err = jpres.read_err
+		if jpres.message != "" {
+			err_text = strings.clone(jpres.message, alloc)
+			err_text_owned = true
+		}
 	}
 
 	if em_state.write_failed {
@@ -534,6 +540,14 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 
+	// G243-F01 + G218-F02: zero query results with non-JSON `to` render empty output instead of `[]` or RUNTIME_ERROR.
+	if em_state.count == 0 {
+		sb := serve_ok_begin(id_raw, 32, alloc)
+		strings.write_string(&sb, `"output":""`)
+		serve_ok_finish_cached(w, &sb, cached)
+		return
+	}
+
 	// Non-JSON output format: wrap collected JSON items into a JSON array and transcode.
 	out_doc, berr := build_collected_json_doc(em_state.items_buf[:], eff_budget, balloc)
 	if berr != nil {
@@ -557,8 +571,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			serve_write_errorf(w, id_raw, "RUNTIME_ERROR", alloc, "format %q can only hold one document (query emitted %d results)", to_disp, em_state.count)
 			return
 		}
-		no_indent := to_framing == .Lines || serve_no_indent_family(te.family)
-		multi_yaml = em_state.count > 1 && te.family == .Yaml
+		no_indent := (te.family == .Json && (to_framing == .Lines || to_framing == .Seq)) || serve_no_indent_family(te.family)
+		multi_yaml = em_state.count > 1 && (te.family == .Yaml || (te.family == .Json && (to_framing == .Lines || to_framing == .Seq)))
 		wopts.indent = 0 if (no_indent || to_jcs) else 2
 		wopts.sort_keys = to_jcs
 		wopts.jcs = to_jcs

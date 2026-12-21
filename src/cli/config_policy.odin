@@ -8,6 +8,7 @@ import "core:path/filepath"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 
 // Glob and rule matching helpers.
@@ -42,20 +43,8 @@ config_path_rel :: proc(cfg: ^Project_Config, path: string, alloc: runtime.Alloc
 
 @(private, optimization_mode = "favor_size")
 rule_matches_rel :: proc(files, exclude: []Glob, rel: string, outside_explicit: bool) -> bool {
-	matched := false
-	for g in files {
-		if cfg_glob_matches_path(g, rel, outside_explicit) {
-			matched = true
-			break
-		}
-	}
-	if !matched { return false }
-	for g in exclude {
-		if cfg_glob_matches_path(g, rel, outside_explicit) {
-			return false
-		}
-	}
-	return true
+	return cfg_glob_list_matches(files, rel, len(files) > 0 && !has_positive_glob(files), outside_explicit) &&
+		!cfg_glob_list_matches(exclude, rel, false, outside_explicit)
 }
 
 // Returns the last matching `[[rules]].format` for `path`, if any.
@@ -443,7 +432,7 @@ Schema_Cache_Key :: struct {
 	has_draft:     bool,
 	draft:         schema.Draft,
 	format_assert:   bool,
-	no_formats:      schema.String_Formats,
+	no_formats:      rules.String_Formats,
 	dups:            tape.Duplicates,
 	yaml_schema_set: bool,
 	yaml_schema:    tape.Yaml_Dialect,

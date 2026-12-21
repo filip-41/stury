@@ -124,7 +124,22 @@ fmt_ensure_trailing_nl :: proc(c: ^Fmt_Emit_Ctx, after_bytes, before_bytes: u64,
 	return EXIT_OK, true, false
 }
 
+@(private)
+fmt_need_tabular_records :: proc "contextless" (o: ^Options, e, to_e: engine.Format_Entry) -> bool {
+	return o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+}
+
 @(private = "file")
+fmt_is_empty_json_concat :: proc "contextless" (o: ^Options, e: engine.Format_Entry, fr, eff_fr: engine.Framing) -> bool {
+	return e.family == .Json && fr == .Single && eff_fr == .Concatenated && !o.skip_bad
+}
+
+@(private)
+is_single_doc_target :: proc "contextless" (o: ^Options, to_e: engine.Format_Entry, include_tabular := false) -> bool {
+	return o.to_jcs || (include_tabular && to_e.tabular) || .Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps || to_e.family == .Bstury
+}
+
+@(private)
 doc_has_yaml_key_fact :: proc "contextless" (d: ^tape.Document) -> bool {
 	for f in d.facts {
 		if f.kind in (tape.Facts{.Tag, .Tag_Number, .Anchor, .Alias}) && uint(f.node) < uint(len(d.nodes)) && d.nodes[f.node].role == .Key {
@@ -213,7 +228,7 @@ maybe_write_dropped_facts :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.
 			is_sheet_target = true
 		}
 	}
-	// Spreadsheet writes are value-only: formulas, merges, styles, hidden state, tables, defined names,
+	// Spreadsheet writes are value-only: comments, formulas, merges, styles, hidden state, tables, defined names,
 	// and auto-filters from a source workbook never reach the output. Warn loudly (even without `--facts`)
 	// whenever a write to a spreadsheet target drops any of them.
 	xl_subset := eff & SHEET_WORKBOOK_EXTRA_FACTS
@@ -300,7 +315,7 @@ maybe_warn_missing_cached_formulas :: proc(stderr_w: io.Writer, disp: string, fl
 	fmt.wprintf(stderr_w, "stury: warning (%s): formula cells with no cached values were read as null (run stury inspect for details)\n", disp)
 }
 
-@(private = "file")
+@(private)
 Zero_Indent_Writer :: struct {
 	dst:           io.Writer,
 	at_line_start: bool,
@@ -308,7 +323,7 @@ Zero_Indent_Writer :: struct {
 
 // Strips leading indentation spaces after every newline from strict JSON pretty output (`indent = 1`)
 // to produce jq-compatible `--indent 0` formatting without a separate JSON tree walker.
-@(private = "file")
+@(private)
 zero_indent_writer :: proc(zw: ^Zero_Indent_Writer) -> io.Writer {
 	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
 		z := (^Zero_Indent_Writer)(data)
@@ -404,7 +419,7 @@ write_built_doc_to :: proc(
 		eff_wopts.indent = 1
 	}
 	need_yaml_materialize := o.to_render == .None && e.tabular && to_e.family == .Yaml
-	need_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	need_tabular_records := fmt_need_tabular_records(o, e, to_e)
 	need_dsv_grow := o.to_render == .None && to_e.tabular && eff_wopts.grow_header
 	if need_sheet_warn {
 		maybe_warn_missing_cached_formulas(stderr_w, disp, doc.flags)
@@ -422,7 +437,7 @@ write_built_doc_to :: proc(
 		return doc_fact_kinds(doc), false, nil
 	}
 	if to_e.family == .Bstury {
-		sopts := stury.Bstury_Save_Opts {
+		wdr, werr := engine.bstury_write_to(eff_w, doc, .Bstury, eff_wopts, {
 			compression       = .Zstd if o.compress == .Zstd else .None,
 			compression_level = int(o.compress_level),
 			origin_framing    = bstury_origin_framing,
@@ -430,8 +445,7 @@ write_built_doc_to :: proc(
 			preserve_styles   = true,
 			preserve_archive  = true,
 			exact_numbers     = true,
-		}
-		wdr, werr := engine.bstury_write_to(eff_w, doc, .Bstury, eff_wopts, sopts, alloc)
+		}, alloc)
 		if werr != nil { return wdr, false, werr }
 		return wdr, false, nil
 	}
@@ -502,7 +516,7 @@ format_single_doc_to :: proc(
 		eff_wopts.indent = 1
 	}
 	need_yaml_materialize := o.to_render == .None && e.tabular && to_e.family == .Yaml
-	need_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	need_tabular_records := fmt_need_tabular_records(o, e, to_e)
 	need_dsv_grow := o.to_render == .None && to_e.tabular && eff_wopts.grow_header
 	need_bstury_write := o.to_render == .None && to_e.family == .Bstury
 	if need_tabular_records && e.tabular && to_e.id == .Json && o.to_framing == .Lines && !o.sort_keys && !o.ascii && !o.to_jcs {
@@ -725,6 +739,46 @@ fmt_commit_output :: proc(
 }
 
 @(private = "file")
+fmt_finish_emit :: proc(
+	c: ^Fmt_Emit_Ctx,
+	dr: tape.Facts,
+	key_fact: bool,
+	ferr: engine.Format_Error,
+	err_src, place_src: []u8,
+	place_off, before_bytes: u64,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+	suppress_empty_nl := false,
+) -> (code: int, ok: bool, io_fatal: bool) {
+	if key_fact {
+		fmt_refuse_yaml_key_fact(c.ci_rep, c.stderr_w, c.disp)
+		return EXIT_RUNTIME, false, false
+	}
+	if ferr != nil {
+		if c.cap_w.exceeded {
+			fc, _, fio := fmt_write_fail(c)
+			return fc, false, fio
+		}
+		if c.stream_direct { _ = out_stream_flush(c.osink) }
+		eff_ferr := fmt_map_budget_err(ferr, c.o, c.bguard)
+		fcode := report_format_error(eff_ferr, c.disp, err_src, c.sp, c.osink if c.stream_direct else nil, c.stderr_w, c.alloc, place_src, place_off, to_sp = c.to_sp, ro = c.ro, ci_rep = c.ci_rep, no_snippet = c.no_snip, line_offset = line_offset, col_offset = col_offset)
+		return fcode if c.stream_direct else EXIT_RUNTIME, false, c.stream_direct && fcode == EXIT_USAGE
+	}
+	c.dropped += dr
+	after_bytes := c.osink.total_written if c.stream_direct else u64(bytes.buffer_length(c.fb_buf))
+	last_b := c.osink.last_byte if c.stream_direct else (bytes.buffer_to_bytes(c.fb_buf)[bytes.buffer_length(c.fb_buf) - 1] if bytes.buffer_length(c.fb_buf) > 0 else 0)
+	if !c.to_e.binary && !c.o.to_jcs && !(suppress_empty_nl && after_bytes == before_bytes) {
+		if nc, nok, nio := fmt_ensure_trailing_nl(c, after_bytes, before_bytes, last_b); !nok {
+			return nc, false, nio
+		}
+	}
+	if c.stream_direct && c.osink.unbuffered && !out_stream_flush(c.osink) { return EXIT_USAGE, false, true }
+	c.rec_emitted += 1
+	c.docs_written^ += 1
+	return EXIT_OK, true, false
+}
+
+@(private = "file")
 fmt_emit_record :: proc(
 	c: ^Fmt_Emit_Ctx,
 	rec, place_src: []u8,
@@ -755,32 +809,7 @@ fmt_emit_record :: proc(
 	}
 	before_bytes := c.osink.total_written if c.stream_direct else u64(bytes.buffer_length(c.fb_buf))
 	dr, key_fact, ferr := format_single_doc_to(c.dst_w, c.o, c.sc, rec, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, stderr_w = c.stderr_w if is_single_doc else {}, disp = c.disp if is_single_doc else "", bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
-	if key_fact {
-		fmt_refuse_yaml_key_fact(c.ci_rep, c.stderr_w, c.disp)
-		return EXIT_RUNTIME, false, false
-	}
-	if ferr != nil {
-		if c.cap_w.exceeded {
-			fc, _, fio := fmt_write_fail(c)
-			return fc, false, fio
-		}
-		if c.stream_direct { _ = out_stream_flush(c.osink) }
-		eff_ferr := fmt_map_budget_err(ferr, c.o, c.bguard)
-		fcode := report_format_error(eff_ferr, c.disp, rec, c.sp, c.osink if c.stream_direct else nil, c.stderr_w, c.alloc, place_src, place_off, to_sp = c.to_sp, ro = c.ro, ci_rep = c.ci_rep, no_snippet = c.no_snip, line_offset = line_offset, col_offset = col_offset)
-		return fcode if c.stream_direct else EXIT_RUNTIME, false, c.stream_direct && fcode == EXIT_USAGE
-	}
-	c.dropped += dr
-	after_bytes := c.osink.total_written if c.stream_direct else u64(bytes.buffer_length(c.fb_buf))
-	last_b := c.osink.last_byte if c.stream_direct else (bytes.buffer_to_bytes(c.fb_buf)[bytes.buffer_length(c.fb_buf) - 1] if bytes.buffer_length(c.fb_buf) > 0 else 0)
-	if !c.to_e.binary && !c.o.to_jcs && !(suppress_empty_nl && after_bytes == before_bytes) {
-		if nc, nok, nio := fmt_ensure_trailing_nl(c, after_bytes, before_bytes, last_b); !nok {
-			return nc, false, nio
-		}
-	}
-	if c.stream_direct && c.osink.unbuffered && !out_stream_flush(c.osink) { return EXIT_USAGE, false, true }
-	c.rec_emitted += 1
-	c.docs_written^ += 1
-	return EXIT_OK, true, false
+	return fmt_finish_emit(c, dr, key_fact, ferr, rec, place_src, place_off, before_bytes, line_offset, col_offset, suppress_empty_nl)
 }
 
 @(private = "file")
@@ -814,11 +843,9 @@ fmt_emit_doc :: proc(
 		dr, key_fact, ferr = write_built_doc_to(bytes.buffer_to_stream(&ybuf), doc, c.o, c.sc, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, stderr_w = c.stderr_w, disp = c.disp, bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
 		if ferr == nil && !key_fact {
 			yb := bytes.buffer_to_bytes(&ybuf)
-			if !yaml_has_doc_start(yb) {
-				if !write_all_to(c.dst_w, transmute([]u8)string("---\n")) {
-					fc, _, fio := fmt_write_fail(c)
-					return fc, false, fio
-				}
+			if !yaml_has_doc_start(yb) && !write_all_to(c.dst_w, transmute([]u8)string("---\n")) {
+				fc, _, fio := fmt_write_fail(c)
+				return fc, false, fio
 			}
 			if !write_all_to(c.dst_w, yb) {
 				fc, _, fio := fmt_write_fail(c)
@@ -828,32 +855,7 @@ fmt_emit_doc :: proc(
 	} else {
 		dr, key_fact, ferr = write_built_doc_to(c.dst_w, doc, c.o, c.sc, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, stderr_w = c.stderr_w, disp = c.disp, bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
 	}
-	if key_fact {
-		fmt_refuse_yaml_key_fact(c.ci_rep, c.stderr_w, c.disp)
-		return EXIT_RUNTIME, false, false
-	}
-	if ferr != nil {
-		if c.cap_w.exceeded {
-			fc, _, fio := fmt_write_fail(c)
-			return fc, false, fio
-		}
-		if c.stream_direct { _ = out_stream_flush(c.osink) }
-		eff_ferr := fmt_map_budget_err(ferr, c.o, c.bguard)
-		fcode := report_format_error(eff_ferr, c.disp, place_src, c.sp, c.osink if c.stream_direct else nil, c.stderr_w, c.alloc, place_src, place_off, to_sp = c.to_sp, ro = c.ro, ci_rep = c.ci_rep, no_snippet = c.no_snip)
-		return fcode if c.stream_direct else EXIT_RUNTIME, false, c.stream_direct && fcode == EXIT_USAGE
-	}
-	c.dropped += dr
-	after_bytes := c.osink.total_written if c.stream_direct else u64(bytes.buffer_length(c.fb_buf))
-	last_b := c.osink.last_byte if c.stream_direct else (bytes.buffer_to_bytes(c.fb_buf)[bytes.buffer_length(c.fb_buf) - 1] if bytes.buffer_length(c.fb_buf) > 0 else 0)
-	if !c.to_e.binary && !c.o.to_jcs {
-		if nc, nok, nio := fmt_ensure_trailing_nl(c, after_bytes, before_bytes, last_b); !nok {
-			return nc, false, nio
-		}
-	}
-	if c.stream_direct && c.osink.unbuffered && !out_stream_flush(c.osink) { return EXIT_USAGE, false, true }
-	c.rec_emitted += 1
-	c.docs_written^ += 1
-	return EXIT_OK, true, false
+	return fmt_finish_emit(c, dr, key_fact, ferr, place_src, place_src, place_off, before_bytes)
 }
 
 @(private = "file")
@@ -1714,7 +1716,7 @@ fmt_one_file :: proc(
 				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp, no_snippet = no_snip) }
 				return EXIT_RUNTIME, false, false
 			}
-			if len(docs) == 0 && e.family == .Json && fr == .Single && eff_fr == .Concatenated && !o.skip_bad {
+			if len(docs) == 0 && fmt_is_empty_json_concat(o, e, fr, eff_fr) {
 				fmt_report_empty_json(ci_rep, stderr_w, disp)
 				return EXIT_RUNTIME, false, false
 			}
@@ -1730,7 +1732,7 @@ fmt_one_file :: proc(
 					fmt_report_empty_json(ci_rep, stderr_w, disp)
 					return EXIT_RUNTIME, false, false
 				}
-				sopts := stury.Bstury_Save_Opts {
+				wtxt, werr = engine.bstury_write_documents(docs[:], {
 					compression       = .Zstd if o.compress == .Zstd else .None,
 					compression_level = int(o.compress_level),
 					origin_framing    = bstury_origin_framing,
@@ -1738,8 +1740,7 @@ fmt_one_file :: proc(
 					preserve_styles   = true,
 					preserve_archive  = true,
 					exact_numbers     = true,
-				}
-				wtxt, werr = engine.bstury_write_documents(docs[:], sopts, dalloc)
+				}, dalloc)
 				if werr == nil { docs_written^ += 1 }
 			} else if to_e.tabular {
 				wtxt, wdr, werr = fmt_docs_to_tabular(docs[:], fr, o, to_sp, wopts, dalloc)
@@ -1893,7 +1894,7 @@ fmt_one_file :: proc(
 			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.tail_err, src, sp, no_snippet = no_snip) }
 			return EXIT_RUNTIME, false, false
 		}
-		if ectx.rec_emitted == 0 && e.family == .Json && fr == .Single && eff_fr == .Concatenated && !o.skip_bad {
+		if ectx.rec_emitted == 0 && fmt_is_empty_json_concat(o, e, fr, eff_fr) {
 			fmt_report_empty_json(ci_rep, stderr_w, disp)
 			return EXIT_RUNTIME, false, false
 		}
@@ -1926,7 +1927,7 @@ fmt_one_file :: proc(
 	ectx.dst_w = cap_writer(&cap_w)
 	ectx.fb_buf = &buf
 	ectx.stream_direct = stream_direct
-	is_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	is_tabular_records := fmt_need_tabular_records(o, e, to_e)
 	if ecode, eok, eio := fmt_emit_record(&ectx, src, nil, 0, suppress_empty_nl = is_tabular_records, is_single_doc = true); !eok {
 		return ecode, false, eio
 	}

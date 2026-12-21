@@ -46,25 +46,35 @@ is_integral_f64 :: #force_inline proc "contextless" (f: f64) -> bool {
 }
 
 @(private)
+is_plain_int_form :: #force_inline proc "contextless" (form: tape.Number_Form) -> bool {
+	return form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0
+}
+
+@(private = "file")
+number_to_f64 :: #force_inline proc "contextless" (n: spell.Number, b: []u8) -> f64 {
+	switch n.kind {
+	case .Int:   return f64(i64(n.bits))
+	case .Uint:  return f64(n.bits)
+	case .Float: return transmute(f64)n.bits
+	case .Wide:  return spell.wide_double(b)
+	}
+	return 0
+}
+
+@(private)
 spelled_as_f64 :: proc "contextless" (s: string) -> (f64, bool) {
 	b := transmute([]u8)s
-	sn, valid := spell.number_strict(b, 0, u64(len(b)))
+	sn, valid := spell.number_loose(b, 0, u64(len(b)))
 	if !valid {
 		return 0, false
 	}
-	switch sn.kind {
-	case .Int:   return f64(i64(sn.bits)), true
-	case .Uint:  return f64(sn.bits), true
-	case .Float: return transmute(f64)sn.bits, true
-	case .Wide:  return spell.wide_double(b), true
-	}
-	return 0, false
+	return number_to_f64(sn, b), true
 }
 
 @(private)
 spelled_as_i64 :: proc(s: string) -> (i64, bool) {
 	b := transmute([]u8)s
-	if sn, valid := spell.number_strict(b, 0, u64(len(b))); valid {
+	if sn, valid := spell.number_loose(b, 0, u64(len(b))); valid {
 		if sn.kind == .Int {
 			return i64(sn.bits), true
 		}
@@ -81,7 +91,7 @@ spelled_is_integer :: proc "contextless" (s: string) -> bool {
 		return true
 	}
 	b := transmute([]u8)s
-	if sn, valid := spell.number_strict(b, 0, u64(len(b))); valid {
+	if sn, valid := spell.number_loose(b, 0, u64(len(b))); valid {
 		#partial switch sn.kind {
 		case .Int, .Uint: return true
 		case .Float:      return is_integral_f64(transmute(f64)sn.bits)
@@ -99,7 +109,10 @@ number_of :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		return retain(v), .Ok
 	}
 	d, at := (^Doc_Block)(v.p), tape.Node_Index(v.n)
-	n, _ := tape.node_number(&d.doc, at)
+	n, nok := tape.node_number(&d.doc, at)
+	if !nok {
+		return NULL, .Ok
+	}
 	switch n.kind {
 	case .Int:  return int_value(i64(n.bits)), .Ok
 	case .Uint: return big_from_u64(h, n.bits)
@@ -110,17 +123,17 @@ number_of :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			if n.kind == .Float {
 				f := transmute(f64)n.bits
 				if !math.is_inf(f) && !math.is_nan(f) && abs(f) >= f64(u64(1) << 53) && f == math.trunc(f) {
-					s, owned, ok := binary_number_text(&d.doc, at, buf[:], alloc)
+					s, owned, st := tape.decode_text(&d.doc, at, buf[:], alloc)
 					defer delete(owned, alloc)
-					if ok && spell.is_plain_int_dec(s) {
+					if st == .Ok && spell.is_plain_int_dec(s) {
 						return big_from_text(h, s)
 					}
 				}
 				return double_value(f), .Ok
 			}
-			s, owned, ok := binary_number_text(&d.doc, at, buf[:], alloc)
+			s, owned, st := tape.decode_text(&d.doc, at, buf[:], alloc)
 			defer delete(owned, alloc)
-			if ok {
+			if st == .Ok {
 				if spell.is_plain_int_dec(s) {
 					return big_from_text(h, s)
 				}
@@ -136,20 +149,12 @@ number_of :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			return double_value(math.nan_f64()), .Ok
 		}
 		form, _ := tape.number_form(&d.doc, at)
-		if form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0 {
+		if is_plain_int_form(form) {
 			return big_from_text(h, string(node_bytes(v)))
 		}
 		return double_value(spell.wide_double(node_bytes(v)) if n.kind == .Wide else transmute(f64)n.bits), .Ok
 	}
 	return NULL, .Ok
-}
-
-// Decodes the decimal text of a `.Binary` format number node into `buf` or an allocated buffer (never temp_allocator).
-@(private = "file")
-binary_number_text :: proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8, alloc: runtime.Allocator) -> (s: string, owned: []u8, ok: bool) {
-	st: tape.Text_Decode_Status
-	s, owned, st = tape.decode_text(doc, at, buf, alloc)
-	return s, owned, st == .Ok
 }
 
 // The most bytes a binary number's text holds: the formats give no text for a number past it, and `text_room` says 0.
@@ -235,7 +240,7 @@ as_i64 :: proc(v: Value) -> (i64, bool) {
 			if n.kind == .Float {
 				if d.doc.format == nil || .Binary not_in d.doc.format.caps {
 					form, _ := tape.number_form(&d.doc, at)
-					if form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0 {
+					if is_plain_int_form(form) {
 						return 0, false
 					}
 				}
@@ -275,7 +280,10 @@ is_integer :: proc(v: Value) -> bool {
 	case .Overlay:   return overlay_is_integer(v)
 	case .Node:
 		d, at := (^Doc_Block)(v.p), tape.Node_Index(v.n)
-		n, _ := tape.node_number(&d.doc, at)
+		n, nok := tape.node_number(&d.doc, at)
+		if !nok {
+			return false
+		}
 		#partial switch n.kind {
 		case .Int, .Uint: return true
 		case .Float:      return is_integral_f64(transmute(f64)n.bits)
@@ -284,7 +292,7 @@ is_integer :: proc(v: Value) -> bool {
 			return binary_is_integer(&d.doc, at)
 		}
 		form, _ := tape.number_form(&d.doc, at)
-		return form.frac_digits == 0 && !form.exponent
+		return is_plain_int_form(form)
 	}
 	return false
 }
@@ -321,15 +329,27 @@ parse_number :: proc(h: ^Heap, text: string, loose := false) -> (v: Value, ok: b
 		if !good {
 			return NULL, false, .Ok
 		}
-		if integer_text(text) {
+		if spell.is_plain_int_dec(text) {
 			if n.kind == .Int {
 				return int_value(i64(n.bits)), true, .Ok
 			}
 			x, s := big_from_text(h, text)
 			return x, s == .Ok, s
 		}
-		f, _ := spelled_as_f64(text)
+		return double_value(number_to_f64(n, b)), true, .Ok
+	}
+	if is_named_nonfinite(text) {
+		name := text[1:] if text[0] == '+' || text[0] == '-' else text
+		f := math.nan_f64() if strings.equal_fold(name, "nan") else math.inf_f64(-1 if text[0] == '-' else 1)
 		return double_value(f), true, .Ok
+	}
+	body := text[1:] if text[0] == '+' else text
+	if spell.is_plain_int_dec(body) {
+		x, s := big_from_text(h, body)
+		return x, s == .Ok, s
+	}
+	if !is_loose_decimal_text(text) {
+		return NULL, false, .Ok
 	}
 	f, nr, good := strconv.parse_f64_prefix(text)
 	if nr != len(text) {
@@ -338,36 +358,45 @@ parse_number :: proc(h: ^Heap, text: string, loose := false) -> (v: Value, ok: b
 	if !good {
 		f = spell.wide_double(b)
 	}
-	if integer_text(text) {
-		x, s := big_from_text(h, text[1:] if text[0] == '+' else text)
-		return x, s == .Ok, s
-	}
 	return double_value(f), true, .Ok
 }
 
 @(private = "file")
-integer_text :: proc(s: string) -> bool {
-	i := int(len(s) > 0 && (s[0] == '-' || s[0] == '+'))
-	if i == len(s) {
-		return false
-	}
-	for c in transmute([]u8)s[i:] {
-		if c - '0' >= 10 {
+is_loose_decimal_text :: proc "contextless" (s: string) -> bool {
+	digits := false
+	for c, i in transmute([]u8)s {
+		switch c {
+		case '0' ..= '9':
+			digits = true
+		case '+', '-':
+			if i > 0 && s[i - 1] != 'e' && s[i - 1] != 'E' {
+				return false
+			}
+		case '.', 'e', 'E':
+		case:
 			return false
 		}
 	}
-	return true
+	return digits
+}
+
+@(private = "file")
+split_int_digits :: proc(buf: []u8, v: i64) -> (neg: bool, digits: string) {
+	raw := strconv.write_int(buf, v, 10)
+	if raw[0] == '-' {
+		return true, raw[1:]
+	}
+	return false, raw
 }
 
 // Exact decimal integer digits of `x` (truncating toward zero for doubles), with `owned` non-empty when heap-allocated.
+// Precondition: `len(buf) >= 310`.
+@(private)
 format_decimal_int :: proc(h: ^Heap, x: Value, buf: []u8, alloc: runtime.Allocator) -> (neg: bool, digits: string, owned: string, status: Status) {
 	#partial switch x.kind {
 	case .Int:
-		raw := strconv.write_int(buf, x.i, 10)
-		if raw[0] == '-' {
-			return true, raw[1:], "", .Ok
-		}
-		return false, raw, "", .Ok
+		neg, digits = split_int_digits(buf, x.i)
+		return neg, digits, "", .Ok
 	case .Big:
 		s, err := big.int_itoa_string(&(^Big_Block)(x.p).value, 10, false, alloc)
 		if err != nil {
@@ -390,11 +419,8 @@ format_decimal_int :: proc(h: ^Heap, x: Value, buf: []u8, alloc: runtime.Allocat
 			if n, ok := tape.node_number(&d.doc, at); ok {
 				#partial switch n.kind {
 				case .Int:
-					raw := strconv.write_int(buf, i64(n.bits), 10)
-					if raw[0] == '-' {
-						return true, raw[1:], "", .Ok
-					}
-					return false, raw, "", .Ok
+					neg, digits = split_int_digits(buf, i64(n.bits))
+					return neg, digits, "", .Ok
 				case .Uint:
 					return false, strconv.write_uint(buf, n.bits, 10), "", .Ok
 				}

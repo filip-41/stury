@@ -1,17 +1,28 @@
-// `simd` is unused when `kernel.NO_SIMD` is true, where clean-prefix scans run 8-byte SWAR loops.
-#+vet !unused-imports
 package toml
 
 import "base:runtime"
-import "core:simd"
 import "core:strings"
 import "core:unicode/utf8"
-import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Key quoting, string spelling, SIMD clean-prefix scanning, indentation, and comment emission for `toml.write`.
+
+// Appends `name` as a TOML key segment (bare when valid ASCII bare key, otherwise basic-quoted).
+// Returns `bad_utf8 = true` without appending when `name` contains invalid UTF-8.
+@(private, require_results)
+append_key_segment :: proc(dst: ^[dynamic]u8, name: string, ascii: bool) -> (bad_utf8: bool, err: runtime.Allocator_Error) {
+	if is_bare_key(name) {
+		append(dst, name) or_return
+		return false, nil
+	}
+	if !utf8.valid_string(name) {
+		return true, nil
+	}
+	return false, spell_basic_out(nil, dst, name, false, ascii, false)
+}
 
 // Whether `s` is a valid TOML bare key (non-empty ASCII letters, digits, `_`, `-`).
 @(private)
@@ -87,24 +98,60 @@ literal_string :: proc(t: ^Writing, s: string, multi: bool) -> bool {
 		push_slice(t, &t.tmp, transmute([]u8)(quote[:3] if multi else quote))
 }
 
+// Spells `s` in the requested TOML `style`, writing directly to `out` under `$DIRECT` or appending to `dst`.
+// When `allow_yaml_block` is true, `.Literal`/`.Folded` are accepted and unspellable multiline styles fall back to
+// multiline basic strings. When `no_trailing_apos` is true, multiline literal strings ending in `'` are rejected.
+@(private)
+spell_styled_string_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, style: tape.Style, ascii, allow_yaml_block, no_trailing_apos: bool, $DIRECT: bool) -> (wrote: bool, err: runtime.Allocator_Error) {
+	emit_lit :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bool, $DIRECT: bool) -> runtime.Allocator_Error {
+		open := "'''\n" if multi else "'"
+		close := open[:3] if multi else open
+		when DIRECT {
+			write.put(out, transmute([]u8)open)
+			write.put(out, transmute([]u8)s)
+			write.put(out, transmute([]u8)close)
+			return nil
+		} else {
+			append(dst, open) or_return
+			append(dst, s) or_return
+			append(dst, close) or_return
+			return nil
+		}
+	}
+	#partial switch style {
+	case .Single:
+		if is_literal(s, false, ascii) {
+			emit_lit(out, dst, s, false, DIRECT) or_return
+			return true, nil
+		}
+	case .Multiline_Single, .Literal, .Folded:
+		if style != .Multiline_Single && !allow_yaml_block {
+			return false, nil
+		}
+		if is_literal(s, true, ascii) && (!no_trailing_apos || len(s) == 0 || s[len(s) - 1] != '\'') {
+			emit_lit(out, dst, s, true, DIRECT) or_return
+			return true, nil
+		}
+		if allow_yaml_block {
+			spell_basic_out(out, dst, s, true, ascii, DIRECT) or_return
+			return true, nil
+		}
+	case .Multiline_Double:
+		spell_basic_out(out, dst, s, true, ascii, DIRECT) or_return
+		return true, nil
+	}
+	return false, nil
+}
+
 // Writes string `s` as TOML spells it by `style`, a basic string when `s` has no spelling in that one.
 @(private)
 put_string :: proc(t: ^Writing, s: string, style: tape.Style) -> bool {
-	ok := true
-	switch {
-	case style == .Single && is_literal(s, false, t.ascii):                                    ok = literal_string(t, s, false)
-	case (style == .Multiline_Single || style == .Literal || style == .Folded) && is_literal(s, true, t.ascii):
-		ok = literal_string(t, s, true)
-	case style == .Multiline_Double || style == .Multiline_Single || style == .Literal || style == .Folded:
-		ok = basic_string(t, s, true)
-	case:
+	wrote, err := spell_styled_string_out(t.out, nil, s, style, t.ascii, true, false, true)
+	_ = err
+	if !wrote {
 		_ = spell_basic_out(t.out, nil, s, false, t.ascii, true)
-		return true
 	}
-	if ok {
-		write.put(t.out, t.tmp[:])
-	}
-	return ok
+	return t.out.err == nil
 }
 
 // Makes the basic string of `s` in `t.tmp`: a quote, a backslash and the control bytes escaped, each other character
@@ -138,7 +185,7 @@ spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bo
 	emit(out, dst, quote, DIRECT) or_return
 	run := 0
 	for i := 0; i < len(s); {
-		i += toml_clean_prefix(transmute([]u8)s[i:])
+		i += config.clean_quoted_ascii(transmute([]u8)s[i:])
 		if i == len(s) {
 			break
 		}
@@ -192,41 +239,6 @@ spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bo
 	}
 	emit(out, dst, transmute([]u8)s[run:], DIRECT) or_return
 	return emit(out, dst, transmute([]u8)string("\"\"\"" if multi else "\""), DIRECT)
-}
-
-// TOML basic string escape table: control bytes, `"`, `\`, DEL, and non-ASCII bytes.
-@(private = "file", rodata)
-TOML_ESCAPED := [256]bool{0 ..< 32 = true, '"' = true, '\\' = true, 0x7F ..= 0xFF = true}
-
-@(private)
-toml_word_hits :: #force_inline proc "contextless" (x: u64) -> bool {
-	small := (x - 0x20 * kernel.SWAR_ONES) & ~x & kernel.SWAR_HIGH
-	return small | kernel.swar_has_zero(x ~ '"' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '\\' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ 0x7F * kernel.SWAR_ONES) | x & kernel.SWAR_HIGH != 0
-}
-
-when !kernel.NO_SIMD {
-	@(private)
-	Toml_Lanes16 :: #simd[16]u8
-
-	@(private)
-	toml_dirty16 :: #force_inline proc "contextless" (v: Toml_Lanes16) -> Toml_Lanes16 {
-		return kernel.control_or_high(v, true) | simd.lanes_eq(v, Toml_Lanes16('"')) | simd.lanes_eq(v, Toml_Lanes16('\\'))
-	}
-
-	@(private = "file")
-	toml_hits :: #force_inline proc "contextless" (v: Toml_Lanes16) -> bool {
-		return kernel.any_lane16(toml_dirty16(v))
-	}
-}
-
-// Longest prefix of `b` with no byte in `TOML_ESCAPED`.
-@(private = "file", require_results)
-toml_clean_prefix :: proc "contextless" (b: []u8) -> int {
-	when !kernel.NO_SIMD {
-		return kernel.clean_prefix(b, &TOML_ESCAPED, toml_hits, toml_word_hits)
-	} else {
-		return kernel.clean_prefix(b, &TOML_ESCAPED, kernel.no_hits16, toml_word_hits)
-	}
 }
 
 // Writes the indent of `level` levels.
@@ -299,8 +311,12 @@ put_tail :: proc(t: ^Writing, at: tape.Node_Index) {
 		}
 		done = true
 		put_str(t, " #")
-		for c in body {
-			write.put_byte(t.out, ' ' if c == '\n' || c == '\r' else c)
+		for rest, first := string(body), true; len(rest) > 0; first = false {
+			line := strings.split_lines_iterator(&rest) or_break
+			if !first {
+				write.put_byte(t.out, ' ')
+			}
+			put_str(t, line)
 		}
 	}
 }
@@ -310,6 +326,16 @@ put_tail :: proc(t: ^Writing, at: tape.Node_Index) {
 skip_comments :: proc(t: ^Writing, at: tape.Node_Index) {
 	for f in comments_of(t, at) {
 		t.skipped += {f.kind}
+	}
+}
+
+// Notes that comments of `kinds` on the value at `at` are not written.
+@(private)
+skip_comment_kinds :: proc(t: ^Writing, at: tape.Node_Index, kinds: tape.Facts) {
+	for f in comments_of(t, at) {
+		if f.kind in kinds {
+			t.skipped += {f.kind}
+		}
 	}
 }
 
@@ -336,13 +362,17 @@ put_comment_lines :: proc(t: ^Writing, f: tape.Fact, level: int) -> bool {
 	return true
 }
 
-// Whether a comment of body `b` has a TOML spelling: valid UTF-8 and no control character but tab and the line ends.
-@(private = "file")
-comment_holds :: proc(b: []u8) -> bool {
+// Whether a comment of body `b` has a TOML spelling: valid UTF-8 and no control character except tab and, when
+// `multiline` is true, LF/CRLF line breaks (lone `\r` is always rejected).
+@(private)
+comment_holds :: proc(b: []u8, multiline := true) -> bool {
 	high: u8 = 0
-	for c in b {
+	for c, i in b {
 		high |= c
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' || c == 0x7F {
+		if c == '\r' && multiline && i + 1 < len(b) && b[i + 1] == '\n' || c == '\n' && multiline {
+			continue
+		}
+		if c < 0x20 && c != '\t' || c == 0x7F {
 			return false
 		}
 	}

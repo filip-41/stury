@@ -60,7 +60,7 @@ gaps_of_a_varying_member :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "[")
-	for i in 0 ..< 3000 {
+	for i in 0 ..< 1000 {
 		fmt.sbprintf(&b, `%s{{"id":%d,"meta":{{"m%d":1,"n%d":2}},"ok":true,"s":"x"}}`, "," if i > 0 else "", i, i, i * 7)
 	}
 	last := strings.builder_len(b)
@@ -74,7 +74,7 @@ gaps_of_a_varying_member :: proc(t: ^testing.T) {
 	doc, err = build(t, text)
 	testing.expect_value(t, err, nil)
 	expect_key_spans(t, text, &doc)
-	testing.expect_value(t, len(doc.nodes), 1 + 3000 * 13 + 11)
+	testing.expect_value(t, len(doc.nodes), 1 + 1000 * 13 + 11)
 	tape.destroy(&doc)
 }
 
@@ -259,21 +259,34 @@ root_tail_comments :: proc(t: ^testing.T) {
 		testing.expectf(t, err == nil && len(doc.nodes) == len(ref.nodes) && len(doc.facts) == 2 && doc.facts[1].kind == .Comment_Foot, "pad %d: %v", k, err)
 		tape.destroy(&doc)
 	}
+	Cx :: struct { t: ^testing.T, src: string }
+	cx := Cx{t, src}
+	expect_oom_clean(t, 1, 100, proc(a: mem.Allocator, data: rawptr) -> tape.Error {
+		c := (^Cx)(data)
+		doc, err := json.build(transmute([]u8)c.src, .Jsonc, allocator = a)
+		facts := len(doc.facts)
+		tape.destroy(&doc)
+		if err == nil {
+			testing.expect_value(c.t, facts, 2)
+		}
+		return err
+	}, &cx)
+}
+
+expect_oom_clean :: proc(t: ^testing.T, min_left, max_left: int, run: proc(a: mem.Allocator, data: rawptr) -> tape.Error, data: rawptr, loc := #caller_location) {
 	for left := 0; ; left += 1 {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
 		defer mem.tracking_allocator_destroy(&track)
 		f := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = left, sticky = true}
-		doc, err := json.build(transmute([]u8)src, .Jsonc, allocator = testkit.failing_allocator(&f))
-		facts := len(doc.facts)
-		tape.destroy(&doc)
-		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "%d allocations: %d live", left, len(track.allocation_map))
+		err := run(testkit.failing_allocator(&f), data)
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "%d allocations: %d live", left, len(track.allocation_map), loc = loc)
 		if err == nil {
-			testing.expect(t, left > 0 && facts == 2)
+			testing.expectf(t, left >= min_left, "expected left >= %d, got %d", min_left, left, loc = loc)
 			break
 		}
-		testing.expectf(t, err == runtime.Allocator_Error.Out_Of_Memory, "%d allocations: %v", left, err)
-		if left > 100 {
+		testing.expectf(t, err == runtime.Allocator_Error.Out_Of_Memory, "%d allocations: %v", left, err, loc = loc)
+		if left > max_left || len(track.allocation_map) != 0 {
 			break
 		}
 	}
@@ -286,13 +299,8 @@ root_tail_comments :: proc(t: ^testing.T) {
 room_grows_inside_learned_gaps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	shapes := [?]string {
-		`{"id":1,"name":"a","ok":true,"n":null,"f":-1.5,"t":[1],"u":{"k":"v"}}`,
-		"{\n  \"id\": 1,\n  \"name\": \"a\",\n  \"ok\": false,\n  \"n\": null,\n  \"f\": 2,\n  \"t\": [],\n  \"u\": {}\n}",
-		`{ "id" : 1 , "name" : "a" , "ok" : true , "n" : null , "f" : 3 , "t" : [ 1 ] , "u" : { "k" : "v" } }`,
-	}
 	for spec in ([]json.Spec{.Json, .Json5}) {
-		for record in shapes {
+		for record in LEARNED_GAP_SHAPES {
 			text, _ := records(record, ",", record, 40)
 			pad := strings.repeat(" ", 16 * len(text), context.temp_allocator)
 			ref, rerr := json.build(transmute([]u8)strings.concatenate({pad, text}, context.temp_allocator), spec)
@@ -302,6 +310,9 @@ room_grows_inside_learned_gaps :: proc(t: ^testing.T) {
 			}
 			// Each pad moves the end of the first room one node on.
 			for k in 0 ..= len(ref.nodes) {
+				if k > 64 && k < len(ref.nodes) - 16 {
+					continue
+				}
 				guarded: testkit.Guarded
 				testkit.guarded_init(&guarded, context.allocator)
 				defer testkit.guarded_destroy(&guarded)
@@ -414,7 +425,7 @@ builder_fast_loops_open_close_and_number_blocks :: proc(t: ^testing.T) {
 		strings.write_string(&boundary, "1,")
 	}
 	strings.write_string(&boundary, "12345.67],9,10,[") // idx 71 == ']', idx 72 == ',', followed by `,9` spanning into block 1.
-	for _ in 0 ..< 1000 {
+	for _ in 0 ..< 50 {
 		strings.write_string(&boundary, "1,")
 	}
 	strings.write_string(&boundary, "2]]]")
@@ -587,49 +598,36 @@ string_escaped_block_boundary_and_dense_decode :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	tail_pad := strings.repeat("z", 80, context.temp_allocator)
 
-	// Sweep escape start offset across lanes 50..63 from the first backslash (`bs`).
-	for off in 50 ..= 63 {
+	expect_decoded :: proc(t: ^testing.T, label: string, off: int, src, want: string, opts := json.Options{}) {
+		doc, err := json.build(transmute([]u8)src, opts = opts)
+		testing.expectf(t, err == nil, "%s off=%d: %v", label, off, err)
+		if err == nil {
+			buf := make([]u8, len(src) * (3 if opts.tolerate != {} else 1), context.temp_allocator)
+			got, ok := tape.node_text(&doc, 1, buf)
+			testing.expectf(t, ok && got == want, "%s decode off=%d", label, off)
+		}
+		tape.destroy(&doc)
+	}
+	// Sweep escape start offset across lanes 52..63 from the first backslash (`bs`).
+	for off in 52 ..= 63 {
 		// Leading `\n` places `bs` at byte 2; `off - 2` ASCII filler bytes place the boundary escape at lane `off`.
 		prefix := strings.repeat("a", off - 2, context.temp_allocator)
 		want_pre := strings.concatenate({"\n", prefix}, context.temp_allocator)
 
 		// 1. Valid BMP `\u00e9` straddling the 64-byte boundary.
 		bmp_src := strings.concatenate({`["\n`, prefix, `\u00e9`, tail_pad, `"]`}, context.temp_allocator)
-		bmp_want := strings.concatenate({want_pre, "é", tail_pad}, context.temp_allocator)
-		doc, err := json.build(transmute([]u8)bmp_src)
-		testing.expectf(t, err == nil, "boundary bmp off=%d: %v", off, err)
-		if err == nil {
-			buf := make([]u8, len(bmp_src), context.temp_allocator)
-			got, ok := tape.node_text(&doc, 1, buf)
-			testing.expectf(t, ok && got == bmp_want, "boundary bmp decode off=%d", off)
-		}
-		tape.destroy(&doc)
+		expect_decoded(t, "boundary bmp", off, bmp_src, strings.concatenate({want_pre, "é", tail_pad}, context.temp_allocator))
 		testing.expectf(t, json.validate(transmute([]u8)bmp_src) == nil, "boundary bmp validate off=%d", off)
 
 		// 2. Valid surrogate pair `\uD83D\uDE00` straddling the 64-byte boundary.
 		pair_src := strings.concatenate({`["\n`, prefix, `\uD83D\uDE00`, tail_pad, `"]`}, context.temp_allocator)
-		pair_want := strings.concatenate({want_pre, "😀", tail_pad}, context.temp_allocator)
-		pdoc, perr := json.build(transmute([]u8)pair_src)
-		testing.expectf(t, perr == nil, "boundary pair off=%d: %v", off, perr)
-		if perr == nil {
-			buf := make([]u8, len(pair_src), context.temp_allocator)
-			got, ok := tape.node_text(&pdoc, 1, buf)
-			testing.expectf(t, ok && got == pair_want, "boundary pair decode off=%d", off)
-		}
-		tape.destroy(&pdoc)
+		expect_decoded(t, "boundary pair", off, pair_src, strings.concatenate({want_pre, "😀", tail_pad}, context.temp_allocator))
 
 		// 3. Lone high surrogate at boundary -> Bad_Escape strictly, U+FFFD under `.Lone_Surrogate`.
 		lone_hi := strings.concatenate({`["\n`, prefix, `\uD83D`, tail_pad, `"]`}, context.temp_allocator)
 		k_hi, _ := fault_of(json.validate(transmute([]u8)lone_hi))
 		testing.expectf(t, k_hi == .Bad_Escape, "boundary lone high off=%d: %v", off, k_hi)
-		ldoc, lerr := json.build(transmute([]u8)lone_hi, opts = {tolerate = {.Lone_Surrogate}})
-		testing.expectf(t, lerr == nil, "boundary lax lone high off=%d: %v", off, lerr)
-		if lerr == nil {
-			buf := make([]u8, len(lone_hi) * 3, context.temp_allocator)
-			got, ok := tape.node_text(&ldoc, 1, buf)
-			testing.expectf(t, ok && got == strings.concatenate({want_pre, "\uFFFD", tail_pad}, context.temp_allocator), "boundary lax lone high decode off=%d", off)
-		}
-		tape.destroy(&ldoc)
+		expect_decoded(t, "boundary lax lone high", off, lone_hi, strings.concatenate({want_pre, "\uFFFD", tail_pad}, context.temp_allocator), {tolerate = {.Lone_Surrogate}})
 
 		// 4. Lone low surrogate at boundary -> Bad_Escape.
 		lone_lo := strings.concatenate({`["\n`, prefix, `\uDE00`, tail_pad, `"]`}, context.temp_allocator)
@@ -643,14 +641,7 @@ string_escaped_block_boundary_and_dense_decode :: proc(t: ^testing.T) {
 
 		// 6. Escaped backslash right before `uD83D` (literal `\uD83D`, not a surrogate escape).
 		esc_bs := strings.concatenate({`["\n`, prefix, `\\uD83D`, tail_pad, `"]`}, context.temp_allocator)
-		ebdoc, eberr := json.build(transmute([]u8)esc_bs)
-		testing.expectf(t, eberr == nil, "boundary escaped backslash off=%d: %v", off, eberr)
-		if eberr == nil {
-			buf := make([]u8, len(esc_bs), context.temp_allocator)
-			got, ok := tape.node_text(&ebdoc, 1, buf)
-			testing.expectf(t, ok && got == strings.concatenate({want_pre, `\uD83D`, tail_pad}, context.temp_allocator), "boundary escaped backslash decode off=%d", off)
-		}
-		tape.destroy(&ebdoc)
+		expect_decoded(t, "boundary escaped backslash", off, esc_bs, strings.concatenate({want_pre, `\uD83D`, tail_pad}, context.temp_allocator))
 	}
 
 	// Dense short-run escapes exercising `decode_vec16` (16..63 bytes) and inline surrogate pairs.

@@ -50,10 +50,10 @@ DETAILED := []Detailed {
 @(test)
 faults_name_the_rule_on_every_read :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	path := []tape.Step{tape.Name("zz")}
+	demand, _ := tape.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
 	for c in DETAILED {
 		src := transmute([]u8)c.src
-		path := []tape.Step{tape.Name("zz")}
-		demand, _ := tape.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
 		doc, berr := json.build(src, c.spec)
 		tape.destroy(&doc)
 		sdoc, serr := json.scan(src, &demand, c.spec)

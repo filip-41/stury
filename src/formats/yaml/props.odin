@@ -15,7 +15,6 @@ Prop :: struct {
 Props :: struct {
 	tag:    Prop,
 	anchor: Prop,
-	first:  tape.Role,
 }
 
 @(private)
@@ -37,9 +36,6 @@ props_merge :: proc "contextless" (p: ^Parser, to, from: ^Props) -> bool {
 		}
 		to.anchor = from.anchor
 	}
-	if to.first == .Value {
-		to.first = from.first
-	}
 	return true
 }
 
@@ -51,9 +47,10 @@ parse_props :: #force_inline proc(p: ^Parser, pr: ^Props, flow: bool) -> bool {
 	return read_props(p, pr, flow)
 }
 
-@(private)
+@(private = "file")
 read_props :: proc(p: ^Parser, pr: ^Props, flow: bool) -> bool {
 	for {
+		det: Detail
 		switch at(p, p.pos) {
 		case '!':
 			if pr.tag.n != 0 {
@@ -62,9 +59,7 @@ read_props :: proc(p: ^Parser, pr: ^Props, flow: bool) -> bool {
 			lo := p.pos
 			read_tag(p, flow) or_return
 			pr.tag = Prop{lo, u32(p.pos - lo)}
-			if pr.first == .Value {
-				pr.first = .Tag
-			}
+			det = .Bad_Tag
 		case '&':
 			if pr.anchor.n != 0 {
 				return fault(p, p.pos, .Bad_Char, .Duplicate_Property)
@@ -72,20 +67,18 @@ read_props :: proc(p: ^Parser, pr: ^Props, flow: bool) -> bool {
 			lo := p.pos
 			read_name(p) or_return
 			pr.anchor = Prop{lo, u32(p.pos - lo)}
-			if pr.first == .Value {
-				pr.first = .Anchor
-			}
+			det = .Bad_Anchor
 		case:
 			return true
 		}
 		if !is_space_at(p, p.pos) && !(flow && is_flow_indicator(at(p, p.pos))) {
-			return fault(p, p.pos, .Bad_Char, .Bad_Tag)
+			return fault(p, p.pos, .Bad_Char, det)
 		}
 		skip_ws(p)
 	}
 }
 
-@(private)
+@(private = "file")
 read_name :: proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
 	lo := p.pos
 	i := lo + 1
@@ -99,50 +92,67 @@ read_name :: proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
 	return true
 }
 
+// Scans a YAML tag starting at `b[0] == '!'`, returning its end offset, secondary `!` offset (0 if none),
+// and the error offset relative to `b` when `bad` is true. Does not check handle declarations.
 @(private)
-read_tag :: proc "contextless" (p: ^Parser, flow: bool) -> bool #no_bounds_check {
-	lo := p.pos
-	if at(p, lo + 1) == '<' {
-		i := lo + 2
-		for i < u64(len(p.src)) && p.src[i] != '>' {
-			if !uri_char_at(p, i) {
-				return fault(p, i, .Bad_Char, .Bad_Tag)
+scan_tag_span :: proc "contextless" (b: []u8, flow: bool) -> (end, bang, err_at: u64, bad: bool) #no_bounds_check {
+	n := u64(len(b))
+	if n >= 2 && b[1] == '<' {
+		i := u64(2)
+		for i < n && b[i] != '>' {
+			adv, ok := uri_char_step(b, i)
+			if !ok {
+				return 0, 0, i, true
 			}
-			i += 3 if p.src[i] == '%' else 1
+			i += adv
 		}
-		if i >= u64(len(p.src)) || i == lo + 2 {
-			return fault(p, lo, .Bad_Char, .Bad_Tag)
+		if i >= n || i == 2 {
+			return 0, 0, 0, true
 		}
-		p.pos = i + 1
-		return true
+		return i + 1, 0, 0, false
 	}
-	i := lo + 1
-	bang := u64(0)
-	for i < u64(len(p.src)) && !is_space_at(p, i) && !(flow && is_flow_indicator(p.src[i])) {
-		if p.src[i] == '!' {
+	i := u64(1)
+	for i < n && !is_white(b[i]) && !is_break(b[i]) && !(flow && is_flow_indicator(b[i])) {
+		if b[i] == '!' {
 			if bang != 0 {
-				return fault(p, i, .Bad_Char, .Bad_Tag)
+				return 0, 0, i, true
 			}
 			bang = i
-		} else if is_flow_indicator(p.src[i]) || !uri_char_at(p, i) {
-			return fault(p, i, .Bad_Char, .Bad_Tag)
+			i += 1
+		} else if is_flow_indicator(b[i]) {
+			return 0, 0, i, true
+		} else {
+			adv, ok := uri_char_step(b, i)
+			if !ok {
+				return 0, 0, i, true
+			}
+			i += adv
 		}
-		i += 3 if p.src[i] == '%' else 1
 	}
 	if bang != 0 {
 		if i == bang + 1 {
-			return fault(p, lo, .Bad_Char, .Bad_Tag)
+			return 0, 0, 0, true
 		}
-		for k in lo + 1 ..< bang {
-			if !is_word(p.src[k]) {
-				return fault(p, k, .Bad_Char, .Bad_Tag)
+		for k in u64(1) ..< bang {
+			if !is_word(b[k]) {
+				return 0, 0, k, true
 			}
 		}
-		if bang > lo + 1 && !handle_declared(p, lo, bang + 1) {
-			return fault(p, lo, .Bad_Char, .Undeclared_Handle)
-		}
 	}
-	p.pos = i
+	return i, bang, 0, false
+}
+
+@(private = "file")
+read_tag :: proc "contextless" (p: ^Parser, flow: bool) -> bool #no_bounds_check {
+	lo := p.pos
+	end, bang, err_at, bad := scan_tag_span(p.src[lo:], flow)
+	if bad {
+		return fault(p, lo + err_at, .Bad_Char, .Bad_Tag)
+	}
+	if bang > 1 && !handle_declared(p, lo, lo + bang + 1) {
+		return fault(p, lo, .Bad_Char, .Undeclared_Handle)
+	}
+	p.pos = lo + end
 	return true
 }
 
@@ -168,10 +178,10 @@ emit_props :: proc(p: ^Parser, pr: ^Props) -> bool {
 	return true
 }
 
-@(private)
+@(private = "file")
 ANCHORS_SCANNED :: 32
 
-@(private)
+@(private = "file")
 find_anchor :: proc(p: ^Parser, name: string) -> (int, bool) {
 	if len(p.anchors) <= ANCHORS_SCANNED {
 		for k := len(p.anchors) - 1; k >= 0; k -= 1 {
@@ -181,11 +191,12 @@ find_anchor :: proc(p: ^Parser, name: string) -> (int, bool) {
 		}
 		return -1, true
 	}
-	for ; p.indexed < len(p.anchors); p.indexed += 1 {
-		key := anchor_name(p, p.anchors[p.indexed])
-		p.names[key] = p.indexed
-		if (p.names[key] or_else -1) != p.indexed {
+	if p.indexed < len(p.anchors) {
+		if err := reserve(&p.names, len(p.anchors)); err != nil {
 			return -1, false
+		}
+		for ; p.indexed < len(p.anchors); p.indexed += 1 {
+			p.names[anchor_name(p, p.anchors[p.indexed])] = p.indexed
 		}
 	}
 	return p.names[name] or_else -1, true
@@ -217,11 +228,12 @@ parse_alias :: proc(p: ^Parser, role: tape.Role) -> bool {
 		return false
 	}
 	if a.rel_depth > 0 {
-		if p.tdepth + a.rel_depth > p.max_depth {
+		if a.rel_depth > p.max_depth - p.tdepth {
 			return depth_fault(p, lo)
 		}
-		if len(p.open) > 0 && p.tdepth + a.rel_depth > p.open[len(p.open) - 1].peak {
-			p.open[len(p.open) - 1].peak = p.tdepth + a.rel_depth
+		peak := p.tdepth + a.rel_depth
+		if len(p.open) > 0 && peak > p.open[len(p.open) - 1].peak {
+			p.open[len(p.open) - 1].peak = peak
 		}
 	}
 	if p.staging {
@@ -245,106 +257,12 @@ parse_alias :: proc(p: ^Parser, role: tape.Role) -> bool {
 				} else {
 					t.spelling &~= tape.SPELLING_DECODE
 				}
+			} else if role == .Key && t.kind == .String && t.spelling & tape.TEXT_STYLE == tape.STYLE_DATED {
+				t.spelling &~= tape.TEXT_STYLE | (u16(3) << tape.DATE_SHIFT)
 			}
 			patched = true
 		}
 		emit(p, t) or_return
 	}
 	return true
-}
-
-@(private)
-Core_Type :: enum u8 { None, Str, Int, Float, Bool, Null, Binary, Seq, Map, Timestamp }
-
-@(private, rodata)
-CORE_TAGS := [Core_Type]string {
-	.None      = "",
-	.Str       = "tag:yaml.org,2002:str",
-	.Int       = "tag:yaml.org,2002:int",
-	.Float     = "tag:yaml.org,2002:float",
-	.Bool      = "tag:yaml.org,2002:bool",
-	.Null      = "tag:yaml.org,2002:null",
-	.Binary    = "tag:yaml.org,2002:binary",
-	.Seq       = "tag:yaml.org,2002:seq",
-	.Map       = "tag:yaml.org,2002:map",
-	.Timestamp = "tag:yaml.org,2002:timestamp",
-}
-
-@(private)
-CORE_PREFIX :: "tag:yaml.org,2002:"
-
-@(private)
-tag_parts :: proc "contextless" (tag: string) -> (handle, suffix: string) {
-	if len(tag) > 1 && tag[1] == '<' { return "", tag[2:len(tag) - 1] }
-	for k := len(tag) - 1; k > 0; k -= 1 {
-		if tag[k] == '!' { return tag[:k + 1], tag[k + 1:] }
-	}
-	return tag[:1], tag[1:]
-}
-
-@(private)
-tag_head :: #force_inline proc "contextless" (handle: string) -> string {
-	return CORE_PREFIX if handle == "!!" else handle
-}
-
-@(private)
-core_type :: proc "contextless" (head, suffix: string) -> Core_Type {
-	for name, ct in CORE_TAGS {
-		if ct != .None && len(head) + len(suffix) == len(name) && name[:len(head)] == head && name[len(head):] == suffix {
-			return ct
-		}
-	}
-	return .None
-}
-
-@(private)
-holds :: proc "contextless" (ct: Core_Type, class: Class, integer: bool) -> bool {
-	switch ct {
-	case .None, .Str: return true
-	case .Int:        return class == .Hex || class == .Octal || class == .Binary || class == .Decimal && integer
-	case .Float:      return class == .Decimal || class == .Inf || class == .Nan
-	case .Bool:       return class == .True || class == .False
-	case .Null:       return class == .Null
-	case .Timestamp:  return class == .Timestamp
-	case .Binary, .Seq, .Map: return false
-	}
-	return false
-}
-
-// Consumes `p.tag` (if present) and resolves it through `p.handles` to its YAML 1.2 core type.
-@(private)
-pending_core_type :: proc "contextless" (p: ^Parser) -> (ct: Core_Type, has_tag: bool) #no_bounds_check {
-	if p.tag.n == 0 {
-		return .None, false
-	}
-	tag := string(p.src[p.tag.lo:][:p.tag.n])
-	p.tag.n = 0
-	handle, suffix := tag_parts(tag)
-	head := tag_head(handle)
-	for h in p.handles {
-		if h.handle == handle {
-			head = h.prefix
-		}
-	}
-	return core_type(head, suffix), true
-}
-
-// Validates an explicit core tag applied to a sequence (`.Array`) or mapping (`.Object`) container.
-@(private)
-check_container_tag :: proc(p: ^Parser, kind: tape.Kind, at: u64) -> bool #no_bounds_check {
-	if p.tag.n == 0 {
-		return true
-	}
-	if p.dialect == .Failsafe {
-		p.tag.n = 0
-		return true
-	}
-	ct, _ := pending_core_type(p)
-	if p.dialect != .Yaml_1_1 && ct == .Timestamp {
-		ct = .None
-	}
-	if ct == .None || (kind == .Array && ct == .Seq) || (kind == .Object && ct == .Map) {
-		return true
-	}
-	return fault(p, at, .Bad_Char, .Tag_Mismatch)
 }

@@ -190,7 +190,7 @@ lines_range_equal :: proc "contextless" (a: []Raw_Line, a0, a1: int, b: []Raw_Li
 	return true
 }
 
-@(private = "file")
+@(private)
 write_marker_line :: proc(sb: ^[dynamic]u8, ch: u8, size: int, label: string, eol: string) -> runtime.Allocator_Error {
 	n := size if size > 0 else 7
 	for _ in 0 ..< n {
@@ -423,6 +423,13 @@ render_node_snippet :: proc(
 	sb := make([dynamic]u8, 0, 64, alloc) or_return
 	defer if err != nil { delete(sb) }
 
+	finish_sb :: proc(sb: ^[dynamic]u8, alloc: runtime.Allocator) -> (out: []u8, err: runtime.Allocator_Error) {
+		res := make([]u8, len(sb^), alloc) or_return
+		copy(res, sb[:])
+		delete(sb^)
+		return res, nil
+	}
+
 	// Fast path: if isolated on its own line(s) in `doc.src`, copy verbatim preserving quotes,
 	// key escaping, XML tags, comments, and formatting; re-indent and normalize trailing comma.
 	if doc.format != nil && .Binary not_in doc.format.caps && len(doc.src) > 0 {
@@ -430,10 +437,7 @@ render_node_snippet :: proc(
 			e, _ := entry_of_spec(spec)
 			fix_comma := e.family == .Json
 			append_reindented_lines(&sb, doc.src[dlo:dhi], dind, indent, eol, fix_comma, has_trailing_comma) or_return
-			res := make([]u8, len(sb), alloc) or_return
-			copy(res, sb[:])
-			delete(sb)
-			return res, nil
+			return finish_sb(&sb, alloc)
 		}
 	}
 
@@ -444,7 +448,7 @@ render_node_snippet :: proc(
 	}
 	defer edit.destroy(&ov)
 	mopts := edit.Materialize_Options{flags = {.Attributes}}
-	sub_h := edit.Handle{}
+	sub_h := edit.NO_HANDLE
 	if nh, nerr := edit.new_node(&ov, edit.val_base_ref(node)); nerr == nil {
 		sub_h = nh
 	}
@@ -479,10 +483,7 @@ render_node_snippet :: proc(
 					}
 				}
 				append_reindented_lines(&sb, body, src_indent, indent, eol, e.family == .Json, has_trailing_comma) or_return
-				res := make([]u8, len(sb), alloc) or_return
-				copy(res, sb[:])
-				delete(sb)
-				return res, nil
+				return finish_sb(&sb, alloc)
 			}
 		}
 	}
@@ -491,10 +492,7 @@ render_node_snippet :: proc(
 	if vlo, vhi, vok := edit.node_byte_span(doc, node); vok && vhi <= u64(len(doc.src)) {
 		append_reindented_lines(&sb, doc.src[vlo:vhi], "", indent, eol, false, has_trailing_comma) or_return
 	}
-	res := make([]u8, len(sb), alloc) or_return
-	copy(res, sb[:])
-	delete(sb)
-	return res, nil
+	return finish_sb(&sb, alloc)
 }
 
 // Attempts to splice pinpoint `<<<<<<< / ======= / >>>>>>>` markers at each conflicting node's
@@ -561,6 +559,9 @@ splice_pinpoint_conflicts :: proc(
 		if has_key && key_node != tape.NO_NODE && uint(key_node) < uint(len(committed_doc.nodes)) {
 			scratch: [128]u8 = ---
 			s, own, st := tape.decode_text(committed_doc, committed_doc.nodes[key_node], scratch[:], alloc)
+			if st == .Out_Of_Memory {
+				return nil, false, .Out_Of_Memory
+			}
 			if st == .Ok {
 				key_name = s
 				key_owned = own

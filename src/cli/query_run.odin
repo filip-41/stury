@@ -1,7 +1,6 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:os"
@@ -269,32 +268,18 @@ run_query :: proc(
 	one_doc_budget: Verb_Budget
 	one_doc_alloc := verb_budget_init(&one_doc_budget, alloc, o.budget.memory if stage_one_doc else 0)
 	defer verb_budget_destroy(&one_doc_budget, fast_exit)
-	one_doc_buf: bytes.Buffer
-	one_doc_osink: Out_Stream
+	stage: One_Doc_Stage
 	target_osink := &real_osink
 	if stage_one_doc {
-		init_cap := int(min(u64(256), o.budget.memory)) if o.budget.memory > 0 else 256
-		bytes.buffer_init_allocator(&one_doc_buf, 0, init_cap, one_doc_alloc)
-		out_stream_init(&one_doc_osink, bytes.buffer_to_stream(&one_doc_buf), false, cfg.color)
-		out_stream_query_cap_init(&one_doc_osink, o.budget.memory, preloaded_input)
-		one_doc_osink.budget_exceeded = &one_doc_budget.guard.exceeded if one_doc_budget.active else nil
-		target_osink = &one_doc_osink
+		exc := &one_doc_budget.guard.exceeded if one_doc_budget.active else nil
+		target_osink = one_doc_stage_init(&stage, one_doc_alloc, o.budget.memory, exc, cfg.color, query_cap = true, preloaded_input = preloaded_input)
 	}
-	defer if stage_one_doc && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
+	defer one_doc_stage_destroy(&stage, fast_exit)
 
 	code := run_query_into(o, &cfg, target_osink, stdout_w, stdin_override, stderr_w, base_runner, alloc, fast_exit, rctx)
 	if stage_one_doc {
 		if query_should_flush(o, code, rctx_commit_on_skip_bad(rctx)) {
-			if !out_stream_flush(&one_doc_osink) {
-				return report_out_stream_error(&one_doc_osink, stderr_w)
-			}
-			// The staging sink may have raised its limit from noted input bytes; mirror
-			// that on the real sink so the final copy is judged by the same limit.
-			real_osink.input_bytes, real_osink.input_preloaded = one_doc_osink.input_bytes, one_doc_osink.input_preloaded
-			real_osink.output_limit, real_osink.output_from_mem = one_doc_osink.output_limit, one_doc_osink.output_from_mem
-			if bytes.buffer_length(&one_doc_buf) > 0 && !out_stream_bytes(&real_osink, bytes.buffer_to_bytes(&one_doc_buf)) {
-				return report_out_stream_error(&real_osink, stderr_w)
-			}
+			if fcode, ok := one_doc_stage_flush_to(&stage, &real_osink, true, stderr_w); !ok { return fcode }
 		}
 		if !out_stream_flush(&real_osink) {
 			return report_out_stream_error(&real_osink, stderr_w)
@@ -478,6 +463,7 @@ run_query_into :: proc(
 	}
 
 	csv_hint_emitted := false
+	sql_arg_warned_mask := u64(0)
 	sql_static_num_cmp := o.sql && stury.sql_has_field_num_cmp(sql_prog)
 	sql_no_main := o.sql && !stury.sql_uses_main_input(sql_prog)
 	sq_no_main := o.sq && !stury.sq_uses_main_input(sq_prog) && len(o.files) == 0 && !o.walked && !o.slurp && !sq_prog.is_update && !sq_prog.is_check
@@ -492,6 +478,7 @@ run_query_into :: proc(
 	if o.sample > 0 && !sql_no_main && !sq_no_main {
 		code := run_sampled_query(o, cfg, sh, worker, osink, emit, &qw, paths, stdin_override, stderr_w, alloc, &xml_sc_cache, want_csv_hint, &csv_hint_emitted, rctx)
 		if o.sql && (code == EXIT_OK || (o.exit_status && code == EXIT_FALSY)) {
+			maybe_emit_sql_arg_type_warning(o, sh, worker, &sql_arg_warned_mask, stderr_w)
 			maybe_emit_sql_csv_infer_hint(o, sh, worker, paths_any_tabular(o, paths, alloc), sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 		}
 		return EXIT_USAGE if qw.write_failed else code
@@ -546,6 +533,7 @@ run_query_into :: proc(
 			disp0 := null_input_disp(o, sh) if (o.sql || o.jsonpath || len(hpaths) == 0) else ("<stdin>" if hpaths[0] == "-" else hpaths[0])
 			flush_dropped_facts(o, cfg, stderr_w, disp0)
 			if o.sql {
+				maybe_emit_sql_arg_type_warning(o, sh, worker, &sql_arg_warned_mask, stderr_w)
 				maybe_emit_sql_csv_infer_hint(o, sh, worker, false, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 			}
 		}
@@ -564,7 +552,7 @@ run_query_into :: proc(
 		stdin_fb: Input_View
 		has_stdin_fb := false
 		defer if has_stdin_fb { input_view_release(&stdin_fb) }
-		if !o.sql && o.slurp && !o.stream && !o.raw_input && !o.skip_bad && !needs_provenance(o) && len(paths) == 1 && spec_plan != nil && spec_plan.hints.fold.kind != .None && spec_plan.hints.fold.source == .Records {
+		if !o.sql && o.slurp && !o.stream && !o.raw_input && !o.skip_bad && !needs_provenance(o) && len(paths) == 1 && spec_plan != nil && fold_is_slurp_records(&spec_plan.hints.fold) {
 			raw_code, handled_fold = try_run_slurp_fold(o, cfg, spec_plan, sh, worker, osink, emit, paths, stdin_override, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &stdin_fb, &has_stdin_fb)
 		}
 		if !handled_fold {
@@ -575,6 +563,7 @@ run_query_into :: proc(
 		code := finish_special_loop(o, cfg, worker, osink, &qw, paths, raw_code, stderr_w, alloc, rctx)
 		if !qw.write_failed && (code == EXIT_OK || (o.exit_status && code == EXIT_FALSY)) {
 			if o.sql {
+				maybe_emit_sql_arg_type_warning(o, sh, worker, &sql_arg_warned_mask, stderr_w)
 				maybe_emit_sql_csv_infer_hint(o, sh, worker, paths_any_tabular(o, paths, alloc), sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 			} else if want_csv_hint && code == EXIT_OK && len(paths) > 0 {
 				maybe_emit_csv_infer_hint(o, sp0, &csv_hint_emitted, stderr_w)
@@ -604,6 +593,7 @@ run_query_into :: proc(
 			if final_code == EXIT_OK || (o.exit_status && final_code == EXIT_FALSY) {
 				sp_in, _ := detect_file_spec(o, "-", alloc)
 				if o.sql {
+					maybe_emit_sql_arg_type_warning(o, sh, worker, &sql_arg_warned_mask, stderr_w)
 					fe_in, fe_ok := engine.entry_of_spec(sp_in)
 					maybe_emit_sql_csv_infer_hint(o, sh, worker, fe_ok && fe_in.tabular, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 				} else if want_csv_hint && final_code == EXIT_OK {
@@ -646,6 +636,7 @@ run_query_into :: proc(
 					}
 					if pcode == EXIT_OK || (o.exit_status && pcode == EXIT_FALSY) {
 						if o.sql {
+							maybe_emit_sql_arg_type_warning(o, sh, worker, &sql_arg_warned_mask, stderr_w)
 							bfe, bok := engine.entry_of_spec(base_sp)
 							maybe_emit_sql_csv_infer_hint(o, sh, worker, bok && bfe.tabular, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 						} else if want_csv_hint && pcode == EXIT_OK {
@@ -793,6 +784,7 @@ run_query_into :: proc(
 	final_code := finish_query_loop(o, sh, worker, osink, &qw, total_bad, has_open_err, has_exec_err, stderr_w, alloc, rctx)
 	if !has_open_err && !has_exec_err && !qw.write_failed && total_bad == 0 {
 		if o.sql && (final_code == EXIT_OK || (o.exit_status && final_code == EXIT_FALSY)) {
+			maybe_emit_sql_arg_type_warning(o, sh, worker, &sql_arg_warned_mask, stderr_w)
 			maybe_emit_sql_csv_infer_hint(o, sh, worker, saw_tabular_file, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 		}
 		if (final_code == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (final_code == EXIT_RUNTIME && sh.merge.last_was_err) {

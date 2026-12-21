@@ -403,15 +403,6 @@ value_doc_and_index :: #force_inline proc "contextless" (v: query.Value) -> (doc
 @(private = "file")
 init_text_hit_loc :: proc(h: ^query.Heap, sc: ^Text_Hit_Scan) {
 	sc.loc_ready = true
-	if sc.mode == .Source {
-		if place, pok := query.value_place(h, sc.leaf); pok && place.ok {
-			sc.has_loc = true
-			sc.loc_offset = int(place.byte)
-			sc.base_line = int(place.line) if place.line > 0 else 1
-			sc.base_col = int(place.col) if place.col > 0 else 1
-		}
-		return
-	}
 	orig_opt, spans, has_src := peg_origin_spans_for_value(sc.ctx, sc.leaf, query.heap_allocator(h))
 	if len(spans) > 0 {
 		sc.origin_spans = spans
@@ -512,7 +503,7 @@ emit_scanned_text_hit :: proc(
 		loc = lv
 	}
 	node := sc.leaf if sc.mode == .Leaf else query.ABSENT
-	return emit_search_hit(ctx, sc.st, sc.sink, sc.user, "text", val, caps, node, loc, sc.path, sc.mode != .Source, true, off, span_len)
+	return emit_search_hit(ctx, sc.st, sc.sink, sc.user, "text", val, caps, node, loc, sc.path, sc.mode == .Leaf, true, off, span_len)
 }
 
 @(private)
@@ -527,6 +518,9 @@ run_peg_text_search :: proc(sc: ^Text_Hit_Scan, s: string, prog: ^peg.Program) -
 	defer peg.scratch_trim(peg_sc)
 	entry := prog.entry_rule
 	if len(sc.st.rule) > 0 {
+		if sc.st.rule == "%skip" {
+			return false, ctx_raise(ctx, "cannot use '%skip' as a parse entry rule")
+		}
 		rid, rok := peg.find_rule(prog, sc.st.rule)
 		if !rok {
 			return false, ctx_raise(ctx, "unknown PEG rule '", sc.st.rule, "'")
@@ -664,7 +658,7 @@ emit_node_match_record :: proc(wc: ^Tree_Walk_Ctx, v: query.Value, caps: ^Patter
 	if cst != .Ok { return false, cst }
 	loc: query.Value
 	lst: query.Status
-	if place, pok := query.value_place(h, v); pok && place.ok {
+	if place, pok := query.value_place(v); pok && place.ok {
 		loc, lst = loc_object(ctx, int(place.byte), int(place.line), int(place.col), wc.format_name, wc.file)
 	} else {
 		loc, lst = fallback_loc(ctx, wc.format_name, wc.file)
@@ -964,6 +958,22 @@ raw_input_borrowed :: proc(ctx: ^Eval_Ctx) -> (raw_s: string, raw_doc: ^tape.Doc
 	return
 }
 
+@(private = "file")
+Search_Seq_Ctx :: struct {
+	ctx:          ^Eval_Ctx,
+	e:            ^Expr,
+	sink:         Emit_Proc,
+	user:         rawptr,
+	override_idx: int,
+	override_val: query.Value,
+}
+
+@(private = "file")
+search_seq_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status) {
+	sc := (^Search_Seq_Ctx)(raw)
+	return eval_search_with_subject(sc.ctx, elem, sc.e, sc.sink, sc.user, override_idx = sc.override_idx, override_val = sc.override_val)
+}
+
 @(private)
 eval_search_sequence :: proc(
 	ctx: ^Eval_Ctx,
@@ -995,7 +1005,11 @@ eval_search_sequence :: proc(
 			return eval_search_with_subject(ctx, rv, e, sink, user, override_idx = override_idx, override_val = override_val)
 		}
 	}
-	subject, sst := eval_arg_collected(ctx, e.args[0])
+	if expr_is_seq_runtime(ctx, e.args[0]) {
+		sc := Search_Seq_Ctx{ctx = ctx, e = e, sink = sink, user = user, override_idx = override_idx, override_val = override_val}
+		return eval_seq_expr(ctx, e.args[0], search_seq_cb, &sc)
+	}
+	subject, sst := eval_value_expr(ctx, e.args[0])
 	if sst != .Ok { return false, sst }
 	defer query.release(ctx.h, subject)
 	return eval_search_with_subject(ctx, subject, e, sink, user, override_idx = override_idx, override_val = override_val)
@@ -1030,8 +1044,8 @@ eval_search_with_subject :: proc(
 		if ost != .Ok { return false, ost }
 		defer query.release(h, opt_val)
 		po, pst := parse_search_options(ctx, opt_val)
-		if pst != .Ok { return false, pst }
 		opts = po
+		if pst != .Ok { return false, pst }
 	}
 	pat_val: query.Value
 	pst: query.Status
@@ -1092,7 +1106,7 @@ eval_search_with_subject :: proc(
 			}
 		}
 		if !handled {
-			if pat.kind == .Structural {
+			if pat.kind == .Structural || scope == .Tree {
 				keep, rstatus = run_tree_search(ctx, &st, pat, pat_val, sink, user, format_name, subject, tree_mode = true)
 			} else {
 				subj_doc, _, subj_dok := query.value_origin_doc(subject)

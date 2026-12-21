@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:math"
 import "core:strings"
 import "core:testing"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit/util"
 
@@ -43,6 +42,15 @@ sort_by_document_integers_past_two_to_the_53_stays_exact :: proc(t: ^testing.T) 
 	testing.expect_value(t, s, query.Status.Ok)
 	defer query.release(h, sorted)
 	testing.expect_value(t, as_json(h, sorted), `["d","b","c","a"]`)
+	// >= RADIX_MIN exact i64 past 2^53 falls back cleanly without losing low-bit precision.
+	big_k, _ := query.make_array(h, 70)
+	defer query.release(h, big_k)
+	base_i := i64(1) << 53
+	for i in 0 ..< 70 { _ = query.append_owned(h, &big_k, query.int_value(base_i + i64(69 - i))) }
+	big_s, bss := query.sort_by(h, big_k)
+	testing.expect_value(t, bss, query.Status.Ok)
+	defer query.release(h, big_s)
+	for v, i in query.items_of(big_s) { testing.expect_value(t, v.i, base_i + i64(i)) }
 }
 
 @(test)
@@ -133,14 +141,8 @@ sort_and_compare_wide_node_against_big_propagates_oom :: proc(t: ^testing.T) {
 		query.heap_init(&h, alloc)
 		defer query.heap_destroy(&h)
 		{
-			doc, err := build_text(`{"k":` + wide_a + `}`, allocator = alloc)
-			if err != nil {
-				return
-			}
-			obj_node, ns := query.document_value(&h, doc, true)
-			if ns != .Ok {
-				tape.destroy(&doc)
-				query.clear_error(&h)
+			obj_node, nok := read_for_sweep(&h, `{"k":` + wide_a + `}`, alloc)
+			if !nok {
 				return
 			}
 			defer query.release(&h, obj_node)
@@ -317,18 +319,23 @@ radix_number_sort_edge_cases :: proc(t: ^testing.T) {
 	sorted, ss := query.sort_by(h, vals, keys)
 	testing.expect_value(t, ss, query.Status.Ok)
 	defer query.release(h, sorted)
-	items := query.items_of(sorted)
-	key_items := query.items_of(keys)
-	for i in 1 ..< len(items) {
-		a_idx, _ := query.as_i64(items[i - 1])
-		b_idx, _ := query.as_i64(items[i])
-		c, cs := query.compare(h, key_items[a_idx], key_items[b_idx])
-		testing.expect_value(t, cs, query.Status.Ok)
-		testing.expect(t, c <= 0)
-		if c == 0 {
-			testing.expect(t, a_idx < b_idx) // stability preserved
+	expect_ordered :: proc(t: ^testing.T, h: ^query.Heap, ord, ks: []query.Value, want_dir: int) {
+		for i in 1 ..< len(ord) {
+			a_idx, _ := query.as_i64(ord[i - 1])
+			b_idx, _ := query.as_i64(ord[i])
+			ka := ks[a_idx] if want_dir < 0 else ks[i - 1]
+			kb := ks[b_idx] if want_dir < 0 else ks[i]
+			c, cs := query.compare(h, ka, kb)
+			testing.expect_value(t, cs, query.Status.Ok)
+			testing.expect(t, (c <= 0) if want_dir < 0 else (c >= 0))
+			if c == 0 {
+				testing.expect(t, a_idx < b_idx)
+			}
 		}
 	}
+	items := query.items_of(sorted)
+	key_items := query.items_of(keys)
+	expect_ordered(t, h, items, key_items, -1)
 
 	// runs_by(.Group) verifies ties across -0.0, 0, 0.0 and duplicate NaNs.
 	grouped, gs := query.runs_by(h, vals, keys, .Group)
@@ -360,33 +367,7 @@ radix_number_sort_edge_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, query.own_array(h, &desc_k, 0), query.Status.Ok)
 	testing.expect_value(t, query.sort_values(h, query.items_of(desc_v), query.items_of(desc_k), descending = true), query.Status.Ok)
 	di, dk := query.items_of(desc_v), query.items_of(desc_k)
-	for i in 1 ..< len(di) {
-		c, cs := query.compare(h, dk[i - 1], dk[i])
-		testing.expect_value(t, cs, query.Status.Ok)
-		testing.expect(t, c >= 0)
-		if c == 0 {
-			a_idx, _ := query.as_i64(di[i - 1])
-			b_idx, _ := query.as_i64(di[i])
-			testing.expect(t, a_idx < b_idx)
-		}
-	}
-
-	// Exact i64 past 2^53 falls back cleanly without losing low-bit precision.
-	big_k, bks := query.make_array(h, 70)
-	testing.expect_value(t, bks, query.Status.Ok)
-	defer query.release(h, big_k)
-	base_i := i64(1) << 53
-	for i in 0 ..< 70 {
-		testing.expect_value(t, query.append_owned(h, &big_k, query.int_value(base_i + i64(69 - i))), query.Status.Ok)
-	}
-	big_sorted, bss := query.sort_by(h, big_k)
-	testing.expect_value(t, bss, query.Status.Ok)
-	defer query.release(h, big_sorted)
-	for v, i in query.items_of(big_sorted) {
-		got, ok := query.as_i64(v)
-		testing.expect(t, ok)
-		testing.expect_value(t, got, base_i + i64(i))
-	}
+	expect_ordered(t, h, di, dk, 1)
 
 	// Document nodes holding >u64 big integers (parsed as .Float with no point/exp) must fall back to exact order.
 	big_doc_b := strings.builder_make()

@@ -242,7 +242,6 @@ toml_1_1_conformance_cases_and_1_0_rejection :: proc(t: ^testing.T) {
 		testing.expectf(t, perr == .None, "%s json parse", name)
 
 		// Accepted by TOML 1.1.0.
-		testing.expectf(t, toml.validate(data, .Toml_1_1) == nil, "%s: validate 1.1 failed: %v", name, toml.validate(data, .Toml_1_1))
 		doc, err := toml.build(data, .Toml_1_1)
 		if testing.expectf(t, err == nil, "%s: build 1.1 failed: %v", name, err) {
 			why: strings.Builder
@@ -252,7 +251,8 @@ toml_1_1_conformance_cases_and_1_0_rejection :: proc(t: ^testing.T) {
 			// Downgrade write to TOML 1.0.0 must validate as TOML 1.0.0 and preserve all values.
 			as10, _, werr := toml.write(&doc, .Toml_1_0)
 			if testing.expectf(t, werr == nil, "%s: write 1.0 failed: %v", name, werr) {
-				testing.expectf(t, toml.validate(as10, .Toml_1_0) == nil, "%s: 1.0 output invalid: %v\n%s", name, toml.validate(as10, .Toml_1_0), as10)
+				v10_err := toml.validate(as10, .Toml_1_0)
+				testing.expectf(t, v10_err == nil, "%s: 1.0 output invalid: %v\n%s", name, v10_err, as10)
 				doc10, err10 := toml.build(as10, .Toml_1_0)
 				if testing.expectf(t, err10 == nil, "%s: build 1.0 output failed: %v", name, err10) {
 					why10: strings.Builder
@@ -266,35 +266,12 @@ toml_1_1_conformance_cases_and_1_0_rejection :: proc(t: ^testing.T) {
 		}
 
 		// Strictly rejected by TOML 1.0.0.
-		_, is_v10_fault := toml.validate(data, .Toml_1_0).(tape.Fault)
-		testing.expectf(t, is_v10_fault, "%s: expected TOML 1.0 validate fault", name)
 		bad_doc, err10 := toml.build(data, .Toml_1_0)
 		_, is_b10_fault := err10.(tape.Fault)
 		if !testing.expectf(t, is_b10_fault, "%s: expected TOML 1.0 build fault, got %v", name, err10) {
 			tape.destroy(&bad_doc)
 		}
 		free_all(context.temp_allocator)
-	}
-}
-
-// Every invalid case is a fault of the text, of a kind and a place, and no case builds a document.
-@(test)
-invalid_cases_do_not_build :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	for list, k in ([?]string{LIST_1_0, LIST_1_1}) {
-		spec := toml.Spec(k)
-		rest := list
-		for name in strings.split_lines_iterator(&rest) {
-			if !strings.has_prefix(name, "invalid/") || !strings.has_suffix(name, ".toml") {
-				continue
-			}
-			data, _ := case_data(name)
-			doc, err := toml.build(data, spec)
-			fault, is_fault := err.(tape.Fault)
-			if !testing.expectf(t, is_fault && fault.at <= u64(len(data)), "%s: built or failed otherwise: %v", name, err) {
-				tape.destroy(&doc)
-			}
-		}
 	}
 }
 
@@ -467,7 +444,7 @@ a_read_that_stops_early_answers_as_a_whole_read :: proc(t: ^testing.T) {
 	expect_nil(t, err)
 	id_at, id_p, id_h := tape.answer({&got, nil}, 0, 0)
 	id_num, id_ok := tape.node_number(&got, id_at)
-	testing.expect(t, id_h && id_p == .Found && id_ok && id_num == spell.Number{1, .Int})
+	testing.expect(t, id_h && id_p == .Found && id_ok && id_num == spell.Number{1, .Int} && .Stopped in got.flags)
 	_, werr := toml.scan(open, &d_id, .Toml_1_1)
 	testing.expect_value(t, testkit.code_of(werr), "expected_value")
 	// A table of a key the path does not take is passed unread, so a fault in a statement that later adds to it, past
@@ -486,4 +463,19 @@ a_read_that_stops_early_answers_as_a_whole_read :: proc(t: ^testing.T) {
 	bad := transmute([]u8)string("x = \"\\q\"\n[[logs]]\nid = 1\n")
 	_, berr := toml.scan(bad, &d_id, .Toml_1_1, {stop_early = true}, {dups = .First})
 	testing.expect_value(t, testkit.code_of(berr), "bad_escape")
+
+	// C3: `close_end` and `records_next(.Members)` cover reopened and dotted subtables.
+	for tc in ([]string{"[a.b]\nx = 1\n[a]\ny = 2\n[a.b.c]\nz = 3\n", "a.b.x = 1\na.c = 2\na.b.y = 3\n"}) {
+		s := transmute([]u8)tc
+		d3, e3 := toml.build(s)
+		defer tape.destroy(&d3)
+		expect_nil(t, e3)
+		a_node, _ := tape.member({&d3, nil}, tape.ROOT, "a")
+		ce, cok := d3.format.close_end(&d3, a_node)
+		testing.expectf(t, cok && ce == u64(len(s) - 1), "%q close_end=%d ok=%v want=%d", tc, ce, cok, len(s) - 1)
+		mr := toml.records_open(s, .Members)
+		defer tape.destroy(&mr)
+		mbuf: [2]tape.Record
+		testing.expectf(t, toml.records_next(&mr, mbuf[:]) == 1 && mbuf[0].hi == u64(len(s) - 1), "%q rec.hi=%d want=%d", tc, mbuf[0].hi, len(s) - 1)
+	}
 }

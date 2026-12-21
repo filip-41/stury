@@ -6,6 +6,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 @(private, optimization_mode = "favor_size")
@@ -114,7 +115,7 @@ validate_input_families :: proc(o: ^Options, flag: string, fams: bit_set[engine.
 			continue
 		}
 		chk_p := p
-		if fp, _, has_frag := split_sheet_fragment(p, false); has_frag {
+		if fp, _, has_frag := split_sheet_fragment(p, false, !o.skip_fs); has_frag {
 			chk_p = fp
 		}
 		if chk_p != "-" && ((o.xpath && .Xml in fams) || (o.css && .Html in fams) || .Sheet in fams) {
@@ -468,7 +469,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	// `diff` handles per-side fragments in `verb_diff.odin`; `--with` / SQL URIs handle theirs in `query_preload.odin`.
 	if len(o.files) > 0 && cmd != .Diff {
 		for p in o.files {
-			if fpath, frag, has_frag := split_sheet_fragment_for_spec(p, o.has_from, o.from_spec); has_frag {
+			if fpath, frag, has_frag := split_sheet_fragment_for_spec(p, o.has_from, o.from_spec, !o.skip_fs); has_frag {
 				if o.sheet_in.sheet != "" || o.sheet_in.all_sheets {
 					return strings.clone(SHEET_FRAG_CONFLICT_MSG, a)
 				}
@@ -729,7 +730,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			for p in o.files {
 				if p == "-" || walk_is_unlisted(o, p) { continue }
 				chk_p := p
-				if fp, _, has_frag := split_sheet_fragment(p, false); has_frag { chk_p = fp }
+				if fp, _, has_frag := split_sheet_fragment(p, false, !o.skip_fs); has_frag { chk_p = fp }
 				if fe, _, ok := engine.format_of_path(chk_p); ok && fe.binary {
 					if o.encoding != .Auto {
 						return fmt.aprintf("--encoding %s cannot be combined with binary file %s (%s)", engine.encoding_name(o.encoding), p, fe.name, allocator = a)
@@ -859,7 +860,7 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator, skip_fs := false) -> 
 		return {}, fmt.aprintf("invalid --with %q (expected NAME=[FORMAT:]PATH)", raw, allocator = a)
 	}
 	name, rhs := raw[:eq], raw[eq + 1:]
-	if !engine.is_simple_ident(name) {
+	if !spell.is_simple_ident(name) {
 		return {}, fmt.aprintf("invalid --with variable name %q (must be a valid jq identifier)", name, allocator = a)
 	}
 	if name == "ARGS" || name == "ENV" || name == "JQ_BUILD_CONFIGURATION" || name == "__prog_args" {

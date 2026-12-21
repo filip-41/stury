@@ -35,13 +35,13 @@ read_cells :: #force_inline proc "contextless" ($COMMENTS: bool, w: ^Pass($S, $H
 			}
 			if fault, wide := record_width(w, cells + 1, &width); fault {
 				w.rec_lo, w.cells, w.width = rec_lo, cells, width
-				return fault_at(u64(rec_lo), .Bad_Width, .Too_Many if wide else .Too_Few), true
+				return hook.bad(rec_lo, .Bad_Width, Detail.Too_Many if wide else Detail.Too_Few), true
 			}
 			when LAX {
 				rs.in_header = false
 			}
 			when H == Record_Run {
-				record_run_add(w.h, base, rec_lo, at)
+				record_run_add(w.h, base, at)
 			}
 		}
 		rec_lo, cells = at + 1, 0

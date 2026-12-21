@@ -449,6 +449,12 @@ eval_cast :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if !tok {
 			// Also accept bare YYYY-MM-DD promoted to midnight timestamp.
 			if days, dok := spell.parse_date_days(s); dok {
+				MAX_DAY :: max(i64) / 86_400_000_000
+				MIN_DAY :: min(i64) / 86_400_000_000
+				if days < MIN_DAY || days > MAX_DAY {
+					if e.try_cast { return query.NULL, true }
+					return ec_fail(ec, .Failed, "out-of-range date in CAST(... AS TIMESTAMP)")
+				}
 				ts = days * 86_400_000_000
 				has_off = e.cast_type == .Timestamp_Tz
 				tok = true
@@ -474,44 +480,37 @@ eval_cast :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 }
 
 @(private)
+kleene_eval :: #force_inline proc(ec: ^Eval_Ctx, a, b: ^Expr, short_val, pass_val: Tri_Bool) -> (res: Tri_Bool, ok: bool) {
+	la := eval_predicate(ec, a) or_return
+	if la == short_val { return short_val, true }
+	lb := eval_predicate(ec, b) or_return
+	if lb == short_val { return short_val, true }
+	return (pass_val if (la == pass_val && lb == pass_val) else .Unknown), true
+}
+
+@(private)
+cmp_matched :: #force_inline proc "contextless" (op: Binary_Op, cmp: int) -> bool {
+	#partial switch op {
+	case .Lt: return cmp < 0
+	case .Le: return cmp <= 0
+	case .Gt: return cmp > 0
+	case .Ge: return cmp >= 0
+	}
+	return false
+}
+
+@(private)
 eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	h := ec.h
 	// 3-valued short-circuiting AND / OR:
 	// - `FALSE AND x` -> `FALSE` (even if `x` is NULL)
 	// - `TRUE OR x`   -> `TRUE`  (even if `x` is NULL)
-	if e.binary_op == .And {
-		la, ok1 := eval_predicate(ec, e.a)
-		if !ok1 {
-			return query.ABSENT, false
-		}
-		if la == .False {
-			return query.FALSE, true
-		}
-		lb, ok2 := eval_predicate(ec, e.b)
-		if !ok2 {
-			return query.ABSENT, false
-		}
-		if lb == .False {
-			return query.FALSE, true
-		}
-		return query.TRUE if (la == .True && lb == .True) else query.NULL, true
-	}
-	if e.binary_op == .Or {
-		la, ok1 := eval_predicate(ec, e.a)
-		if !ok1 {
-			return query.ABSENT, false
-		}
-		if la == .True {
-			return query.TRUE, true
-		}
-		lb, ok2 := eval_predicate(ec, e.b)
-		if !ok2 {
-			return query.ABSENT, false
-		}
-		if lb == .True {
-			return query.TRUE, true
-		}
-		return query.FALSE if (la == .False && lb == .False) else query.NULL, true
+	if e.binary_op == .And || e.binary_op == .Or {
+		sv: Tri_Bool = .False if e.binary_op == .And else .True
+		pv: Tri_Bool = .True if e.binary_op == .And else .False
+		tb, ok := kleene_eval(ec, e.a, e.b, sv, pv)
+		if !ok { return query.ABSENT, false }
+		return (query.NULL if tb == .Unknown else query.bool_value(tb == .True)), true
 	}
 
 	lv, ok1 := eval_expr(ec, e.a)
@@ -592,6 +591,9 @@ eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return out, true
 
 	case .Eq, .Ne:
+		if ec.has_str_param && (e.a.kind == .Param || e.b.kind == .Param) {
+			note_param_str_num_cmp(ec, e.a, e.b, lv, rv)
+		}
 		eq, est := sql_equal(h, lv, rv, &ec.saw_str_num_cmp)
 		if est != .Ok {
 			return ec_fail_heap(ec)
@@ -599,6 +601,9 @@ eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return query.bool_value(eq if e.binary_op == .Eq else !eq), true
 
 	case .Lt, .Le, .Gt, .Ge:
+		if ec.has_str_param && (e.a.kind == .Param || e.b.kind == .Param) {
+			note_param_str_num_cmp(ec, e.a, e.b, lv, rv)
+		}
 		cmp, valid, cst := sql_compare_non_null(h, lv, rv, &ec.saw_str_num_cmp)
 		if cst != .Ok {
 			return ec_fail_heap(ec)
@@ -606,12 +611,7 @@ eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if !valid {
 			return query.NULL, true
 		}
-		#partial switch e.binary_op {
-		case .Lt: return query.bool_value(cmp < 0), true
-		case .Le: return query.bool_value(cmp <= 0), true
-		case .Gt: return query.bool_value(cmp > 0), true
-		case .Ge: return query.bool_value(cmp >= 0), true
-		}
+		return query.bool_value(cmp_matched(e.binary_op, cmp)), true
 
 	case .And, .Or:
 	}

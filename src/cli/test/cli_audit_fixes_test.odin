@@ -1,5 +1,6 @@
 package cli_tests
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -85,6 +86,10 @@ audit_output_inference_and_config_policy :: proc(t: ^testing.T) {
 	{
 		r := invoke({"-o", gz_out, "--compress-level", "1", "."}, transmute([]u8)string(`{"a":1}`)); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "-o out.json.gz --compress-level 1 failed: %s", r.stderr)
+		r2 := invoke({"-o", gz_out, "--compress", "none", "."}, transmute([]u8)string(`{"a":1}`)); defer run_out_destroy(&r2)
+		testing.expectf(t, r2.code == 0, "-o out.json.gz --compress none failed: %s", r2.stderr)
+		data, err := os.read_entire_file_from_path(gz_out, context.allocator); defer delete(data)
+		testing.expect(t, err == nil && len(data) >= 2 && !(data[0] == 0x1f && data[1] == 0x8b), "expected uncompressed output")
 	}
 	{
 		r := invoke({"-o", md_out, "--max-width", "40", "."}, transmute([]u8)string(`[{"a":1}]`)); defer run_out_destroy(&r)
@@ -98,6 +103,20 @@ audit_output_inference_and_config_policy :: proc(t: ^testing.T) {
 		r := invoke({"--each", "-o", xlsx_out, "."}, transmute([]u8)string(`[{"a":1}]`)); defer run_out_destroy(&r)
 		testing.expectf(t, r.code != 0, "--each -o out.xlsx must be rejected")
 	}
+	for ext in ([?]string{"csv", "tsv", "parquet", "arrow", "xlsx", "ods", "cbor", "msgpack", "bstury"}) {
+		bad_out := fmt.aprintf("%s/conflict.%s", dir, ext); defer delete(bad_out)
+		rc := invoke({"-c", ".", "-o", bad_out}, transmute([]u8)string(`[{"a":1}]`)); defer run_out_destroy(&rc)
+		testing.expectf(t, rc.code != 0, "-c -o conflict.%s must be rejected", ext)
+	}
+	// Piped dotenv (`DEBUG=true\nPORT=1`) must preserve string values rather than typing as TOML.
+	expect_cli(t, {"-c", "."}, stdin_text = "DEBUG=true\nPORT=1\n", want_stdout = "{\"DEBUG\":\"true\",\"PORT\":\"1\"}\n")
+	// SQL `--arg` string param compared against numeric column warns pointing to `--argjson`.
+	for raw in ([?]string{"10", "notanumber", "10.0"}) {
+		rs := invoke({"-c", "--arg", "minqty", raw, "--sql", "SELECT COUNT(*) AS n FROM _ WHERE qty >= $minqty"}, transmute([]u8)string(`[{"qty":3},{"qty":12}]`)); defer run_out_destroy(&rs)
+		testing.expectf(t, rs.code == 0 && rs.stdout == "{\"n\":0}\n" && strings.contains(rs.stderr, "--argjson"), "sql --arg %s: code=%d out=%q err=%q", raw, rs.code, rs.stdout, rs.stderr)
+	}
+	expect_cli(t, {"-c", "--argjson", "minqty", "10", "--sql", "SELECT COUNT(*) AS n FROM _ WHERE qty >= $minqty"}, stdin_text = `[{"qty":3},{"qty":12}]`, want_stdout = "{\"n\":1}\n", stderr_not_contains = "--argjson")
+	expect_cli(t, {"-c", "--arg", "tag", "10", "--sql", "SELECT COUNT(*) AS n FROM _ WHERE name = $tag"}, stdin_text = `[{"name":"10"}]`, want_stdout = "{\"n\":1}\n", stderr_not_contains = "--argjson")
 
 	// 2. Unrelated [[rules]] in stury.toml must not force extensionless files to JSON.
 	cfg_path := strings.concatenate({dir, "/stury.toml"}); defer delete(cfg_path)

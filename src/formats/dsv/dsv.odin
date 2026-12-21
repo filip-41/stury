@@ -29,13 +29,13 @@ FIRST_ID :: tape.FORMAT_ID_DSV
 
 // Capabilities advertised by every delimited format handle.
 @(private)
-CAPS :: tape.Caps{.Rewalk, .Names_Ahead, .Json_Numbers}
+CAPS :: tape.Caps{.Rewalk, .Names_Ahead, .Json_Numbers, .Dsv_Text_Coerce}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
-	.Csv   = {name = "csv", id = FIRST_ID + tape.Format_Id(Spec.Csv), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Refuse, bounds = quotes, decode = decode_csv, number = tape.number_strict, same_text = same_csv, key_hash = hash_csv, room = decode_room, close_end = close_csv},
-	.Tsv   = {name = "tsv", id = FIRST_ID + tape.Format_Id(Spec.Tsv), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Refuse, bounds = quotes, decode = decode_tsv, number = tape.number_strict, same_text = same_tsv, key_hash = hash_tsv, room = decode_room, close_end = close_tsv},
-	.Plain = {name = "plain", id = FIRST_ID + tape.Format_Id(Spec.Plain), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Refuse, bounds = quotes, decode = decode_plain, number = tape.number_strict, same_text = same_plain, key_hash = hash_plain, room = decode_room, close_end = close_plain},
+	.Csv   = {name = "csv", id = FIRST_ID + tape.Format_Id(Spec.Csv), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Refuse, bounds = tape.bounds_quoted, decode = decode_csv, number = tape.number_strict, same_text = same_csv, key_hash = hash_csv, room = decode_room, close_end = close_end},
+	.Tsv   = {name = "tsv", id = FIRST_ID + tape.Format_Id(Spec.Tsv), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Refuse, bounds = tape.bounds_quoted, decode = decode_tsv, number = tape.number_strict, same_text = same_tsv, key_hash = hash_tsv, room = decode_room, close_end = close_end},
+	.Plain = {name = "plain", id = FIRST_ID + tape.Format_Id(Spec.Plain), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Refuse, bounds = tape.bounds_quoted, decode = decode_plain, number = tape.number_strict, same_text = same_plain, key_hash = hash_plain, room = decode_room, close_end = close_end},
 }
 
 @(private, require_results)
@@ -68,21 +68,12 @@ spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> Spec {
 	return Spec(f.id - FIRST_ID)
 }
 
-@(private = "file")
-close_csv :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {return close_end(doc, at, .Csv)}
-
-@(private = "file")
-close_tsv :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {return close_end(doc, at, .Tsv)}
-
-@(private = "file")
-close_plain :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {return close_end(doc, at, .Plain)}
-
 // The byte just past the line end of record `at`, CR LF included, or past its last cell at the text's end. A record
 // kept whole ends past its last cell. One a path read kept only part of is framed from its first byte as the walk frames
 // it, so a quote that opens no quoted cell does not hide a line end. The root ends at `root_close`. False for a record of a `.Held` document, which holds
 // no byte between its nodes.
 @(private = "file")
-close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, $S: Spec) -> (u64, bool) #no_bounds_check {
+close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	if at == tape.ROOT {
 		return doc.root_close, true
 	}
@@ -94,16 +85,23 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, $S: S
 	p: u64
 	if node.spelling & tape.CONTAINER_PARTIAL == 0 && node.n > 1 {
 		last := doc.nodes[at + tape.Node_Index(node.n) - 1]
-		_, tail := quotes(src, last)
+		_, tail := tape.bounds_quoted(src, last)
 		p = last.lo + u64(last.n) + u64(tail)
 	} else {
-		delim := spec_delimiter(S, 0)
+		spec := spec_of(doc.format)
+		delim := spec_delimiter(spec, 0)
 		if doc.ext != nil {
 			if ext, tabular := &doc.ext.format.(tape.Tabular_Ext); tabular {
-				delim = spec_delimiter(S, ext.options.delimiter)
+				delim = spec_delimiter(spec, ext.options.delimiter)
 			}
 		}
-		return u64(min(scan_record(src, int(node.lo), 0, S, delim).line_end + 1, len(src))), true
+		line_end: int
+		switch spec {
+		case .Csv:   line_end = scan_record(src, int(node.lo), 0, .Csv, delim).line_end
+		case .Tsv:   line_end = scan_record(src, int(node.lo), 0, .Tsv, delim).line_end
+		case .Plain: line_end = scan_record(src, int(node.lo), 0, .Plain, delim).line_end
+		}
+		return u64(min(line_end + 1, len(src))), true
 	}
 	if p < u64(len(src)) && src[p] == '\r' {
 		p += 1
@@ -114,9 +112,26 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, $S: S
 	return p, true
 }
 
-// Returns the error in `src`, or nil when `src` is a valid text of `spec`. Allocates only for a walk that counts steps
-// past a header of more than `FRAME_KEYS` cells, and for a text in `opts.pieces`, whose state `opts.pieces.allocator`
-// holds. An optimized build with a constant `spec` links only that spec's walk.
+// Attaches minimal `Tabular_Ext` options on `dsv.scan` when a non-default delimiter was requested so `close_end`
+// frames partial records with the exact delimiter used during scanning.
+@(private, cold)
+attach_scan_options :: proc "contextless" (h: ^ops_build.Scanner, $S: Spec, opts: Options, a: runtime.Allocator, ctx: ^runtime.Context) -> runtime.Allocator_Error {
+	d, _ := opts.format.(tape.Dsv_Options)
+	if h.b.doc.ext != nil || d.delimiter == 0 || d.delimiter == spec_delimiter(S, 0) {
+		return nil
+	}
+	context = ctx^
+	ext, err := tape.ext_make({format = tape.Tabular_Ext{options = d, seed = opts.seed, dups = opts.dups}}, a)
+	if err == nil {
+		h.b.doc.ext = ext
+	}
+	return err
+}
+
+// Returns the error in `src`, or nil when `src` is a valid text of `spec`. Allocates only for `refuse_repeat` past a
+// header of more than `FRAME_KEYS` cells (when `opts.dups` refuses repeats), for a walk that counts steps past a header
+// of more than `FRAME_KEYS` cells, and for a text in `opts.pieces`, whose state `opts.pieces.allocator` holds. An
+// optimized build with a constant `spec` links only that spec's walk.
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Csv, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	switch spec {
@@ -163,7 +178,12 @@ check_read_opts :: #force_inline proc(src: []u8, $S: Spec, opts: Options, alloca
 	if _, refused := pass_options(S, opts); refused != nil {
 		return refused
 	}
-	return refuse_repeat(src, S, opts, allocator)
+	rb: hook.Read_Budget
+	_, scratch := hook.read_budget(&rb, opts, allocator)
+	if e := refuse_repeat(src, S, opts, scratch); e != nil {
+		return hook.memory_budget_error(&rb.main, e) if opts.budget.memory > 0 else e
+	}
+	return nil
 }
 
 @(private = "file")
@@ -194,6 +214,9 @@ validate_walk :: #force_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Optio
 
 @(private = "file")
 scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
+	if e := ops_build.scan_refused(&FORMATS[S], opts, demand); e != nil {
+		return {}, e
+	}
 	if e := check_read_opts(src, S, opts, caller); e != nil {
 		return {}, e
 	}
@@ -215,7 +238,13 @@ scan_walk :: #force_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX:
 		}
 	}
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, options_resolved(S, opts), h, regs, a, ctx, ops_build.scanner_columns_hook, nil, opts.budget.steps)
+		root_close, err, tolerated := walk_text(src, S, LAX, options_resolved(S, opts), h, regs, a, ctx, ops_build.scanner_columns_hook, nil, opts.budget.steps)
+		if err == nil {
+			if aerr := attach_scan_options(h, S, opts, a, ctx); aerr != nil {
+				err = aerr
+			}
+		}
+		return root_close, err, tolerated
 	}
 	return ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, walk)
 }
@@ -288,14 +317,18 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Cs
 }
 
 @(private = "file")
-check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
+check_spec :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
 	dsv_opts, ok := opts.format.(tape.Dsv_Options)
 	if !ok && opts.format != nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
 	}
 	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, seed = opts.seed, format = dsv_opts}
 	if _, refused := pass_options(S, walk_opts); refused != nil {
-		return {valid = false, err = {kind = .Bad_Option, walk_err = refused}}
+		kw := ""
+		if bad, is_bad := refused.(tape.Bad_Option); is_bad {
+			kw = bad.option
+		}
+		return {valid = false, err = {kind = .Bad_Option, keyword = kw, walk_err = refused}}
 	}
 	rb: hook.Read_Budget
 	_, scratch := hook.read_budget(&rb, walk_opts, allocator)
@@ -304,13 +337,15 @@ check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, 
 			e = hook.memory_budget_error(&rb.main, e)
 		}
 		kind := schema_check.Error_Kind.Duplicate_Key
-		#partial switch _ in e {
-		case tape.Exceeded:           kind = .Exceeded
+		at: u64
+		#partial switch v in e {
+		case tape.Fault:             at = v.at
+		case tape.Exceeded:          kind = .Exceeded
 		case runtime.Allocator_Error: kind = .No_Memory
 		}
-		return {valid = false, err = {kind = kind, walk_err = e}}
+		return {valid = false, err = {kind = kind, at = at, walk_err = e}}
 	}
-	when S == .Csv {
+	when S == .Csv || S == .Tsv {
 		return check_as(src, plan, S, true, opts, walk_opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, false, opts, walk_opts, sink, allocator)
 	} else {
 		return check_as(src, plan, S, true, opts, walk_opts, sink, allocator)

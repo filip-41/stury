@@ -40,18 +40,15 @@ jcs_write_rfc8785_vectors :: proc(t: ^testing.T) {
 			.Json,
 			`{"a":1000000000000000100,"b":-9223372036854776000,"c":9007199254740992,"d":-9007199254740992,"e":18446744073709552000,"f":9223372036854776000}`,
 		},
-		// Nested objects & arrays from JSON5 with comments, single quotes, trailing commas, unquoted keys.
+		// > 32 B string exercising `put_clean_ascii_mid` -> `put_string_mixed(..., ESCAPE_DEL=false)` with raw 0x7F and UTF-8.
 		{
-			"{ /* comment */ b: [2, 1.0, -0], a: 'x\\/' + '', '\uF000': 1, '\U00010000': 2, }",
-			.Jsonc, // JSON5 tested below
-			"",
+			`{"long":"012345678901234567890123456789012345\u007f\n\/é🚀"}`,
+			.Json,
+			`{"long":"012345678901234567890123456789012345` + "\x7f" + `\n/é🚀"}`,
 		},
 	}
 
 	for c in cases {
-		if c.want == "" {
-			continue
-		}
 		doc, err := json.build(transmute([]u8)c.src, c.spec)
 		testing.expectf(t, err == nil, "build %q failed: %v", c.src, err)
 		defer tape.destroy(&doc)
@@ -107,6 +104,7 @@ jcs_write_refuses_invalid_options_and_values :: proc(t: ^testing.T) {
 		{.Json, {jcs = true, ascii = true}},
 		{.Json, {jcs = true, framing = .Lines}},
 		{.Json, {jcs = true, framing = .Seq}},
+		{.Json, {jcs = true, non_finite = true}},
 	}) {
 		_, _, werr := json.write(&doc, bad.spec, bad.opts)
 		_, is_bad := werr.(tape.Bad_Option)
@@ -120,6 +118,23 @@ jcs_write_refuses_invalid_options_and_values :: proc(t: ^testing.T) {
 	_, arr_err := json.write_array_records_to(strings.to_writer(&sink_buf), &empty_doc, .Json5, {jcs = true})
 	_, arr_bad := arr_err.(tape.Bad_Option)
 	testing.expect(t, arr_bad)
+	// `write_array_records_to`: nested node, non-array fallback, root fact drop, `.Group`, partial refusal.
+	adoc, aerr := json.build(transmute([]u8)string(`{"r":[{"x":1},{"x":2}]}`), .Json)
+	defer tape.destroy(&adoc)
+	testing.expect_value(t, aerr, nil)
+	strings.builder_reset(&sink_buf)
+	_, warr := json.write_array_records_to(strings.to_writer(&sink_buf), &adoc, .Json, {node = 2, framing = .Seq})
+	testing.expectf(t, warr == nil && strings.to_string(sink_buf) == "\x1e{\"x\":1}\n\x1e{\"x\":2}\n", "arr node: %v %q", warr, strings.to_string(sink_buf))
+	strings.builder_reset(&sink_buf)
+	_, wfb := json.write_array_records_to(strings.to_writer(&sink_buf), &adoc, .Json, {framing = .None, indent = 2})
+	testing.expectf(t, wfb == nil && strings.to_string(sink_buf) == "{\"r\":[{\"x\":1},{\"x\":2}]}\n", "non-arr: %v %q", wfb, strings.to_string(sink_buf))
+	cut_p := tape.Pieces{so_far = true, allocator = context.allocator}
+	defer tape.destroy(&cut_p)
+	cdoc, _ := json.build(transmute([]u8)string(`[1,2`), .Json, {pieces = &cut_p})
+	defer tape.destroy(&cdoc)
+	_, cerr := json.write_array_records_to(strings.to_writer(&sink_buf), &cdoc, .Json)
+	cref, is_cref := cerr.(write.Refused)
+	testing.expectf(t, is_cref && cref.why == .Partial, "cut arr: %v", cerr)
 
 	// Refused values: non-finite, overflow, duplicates, invalid UTF-8.
 	refused_cases := [?]struct {
@@ -145,14 +160,15 @@ jcs_write_refuses_invalid_options_and_values :: proc(t: ^testing.T) {
 		testing.expectf(t, is_refused, "expected Refused for %q, got %v", rc.src, werr)
 	}
 
-	// Raw invalid UTF-8 tolerated under `.Invalid_Utf8` is refused by JCS.
-	bad_utf8 := []u8{'"', 0xff, '"'}
-	du, derr := json.build(bad_utf8, .Json, {tolerate = {.Invalid_Utf8}})
-	testing.expect_value(t, derr, nil)
-	defer tape.destroy(&du)
-	_, _, uerr := json.write(&du, .Json, {jcs = true})
-	_, is_u_ref := uerr.(write.Refused)
-	testing.expect(t, is_u_ref)
+	// Raw invalid UTF-8 tolerated under `.Invalid_Utf8` is refused by JCS (short and > 32 B SIMD path).
+	for bad_utf8 in ([2][]u8{{'"', 0xff, '"'}, {'"', 'a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a', 0xff, '"'}}) {
+		du, derr := json.build(bad_utf8, .Json, {tolerate = {.Invalid_Utf8}})
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&du)
+		_, _, uerr := json.write(&du, .Json, {jcs = true})
+		_, is_u_ref := uerr.(write.Refused)
+		testing.expect(t, is_u_ref)
+	}
 }
 
 @(test)
@@ -230,6 +246,8 @@ validate_jcs_accept_and_reject :: proc(t: ^testing.T) {
 	// Options rejected on validate_jcs.
 	_, tol_bad := json.validate_jcs(transmute([]u8)string(`{}`), {tolerate = {.Invalid_Utf8}}).(tape.Bad_Option)
 	testing.expect(t, tol_bad)
+	_, dup_bad := json.validate_jcs(transmute([]u8)string(`{}`), {dups = .Last}).(tape.Bad_Option)
+	testing.expect(t, dup_bad)
 
 	// Deep nesting (> 64 object levels) with escaped keys exercises heap spill & cleanup.
 	b: strings.Builder

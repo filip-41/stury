@@ -100,7 +100,10 @@ ensure_columnar_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worke
 		free(cw, balloc)
 		return false
 	}
-	cw.out_opts = o
+	cw.skip_formats = o.no_formats
+	cw.budget = o.budget
+	cw.compress = o.compress
+	cw.compress_level = o.compress_level
 	if sh != nil && sh.out_schema != nil {
 		cw.out_schema = sh.out_schema
 	}
@@ -214,7 +217,7 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		free(ex.rtw, ra)
 		ex.rtw = nil
 	}
-	if flush_render && code == EXIT_OK && !emitted_rtw_rows && sh != nil && sh.o != nil && sh.o.sql && sh.cfg != nil && sh.cfg.to_render == .Table && len(sh.static_tab_cols) > 0 && osink.total_written == 0 {
+	if flush_render && code == EXIT_OK && !emitted_rtw_rows && sh != nil && sh.o != nil && sh.o.sql && sh.cfg != nil && sh.cfg.to_render == .Table && len(sh.static_tab_cols) > 0 && osink.total_written == 0 && !sh.o.dsv_out.no_header {
 		hbuf := make([dynamic]u8, 0, 128, alloc)
 		defer delete(hbuf)
 		for cname, ci in sh.static_tab_cols {
@@ -222,11 +225,13 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 			append(&hbuf, cname)
 		}
 		append(&hbuf, '\n')
-		for cname, ci in sh.static_tab_cols {
-			if ci > 0 { append(&hbuf, "  ") }
-			for _ in 0 ..< max(len(cname), 1) { append(&hbuf, '-') }
+		if !sh.o.compact {
+			for cname, ci in sh.static_tab_cols {
+				if ci > 0 { append(&hbuf, "  ") }
+				for _ in 0 ..< max(len(cname), 1) { append(&hbuf, '-') }
+			}
+			append(&hbuf, '\n')
 		}
-		append(&hbuf, '\n')
 		out_stream_write(osink, hbuf[:])
 	}
 	if flush_columnar {

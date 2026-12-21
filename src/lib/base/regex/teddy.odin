@@ -53,48 +53,10 @@ ASCII_BYTES := [128]byte{
 	112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
 }
 
-// O(1) precheck before stack/arena setup: when `literal_prefix` failed, an eligible Teddy pattern must reach an
-// `.Alt` (or ASCII-folded `.Char`) at its first consuming node.
-@(private = "file", require_results)
-has_teddy_head :: proc "contextless" (n: ^Node) -> bool {
-	cur := n
-	for cur != nil {
-		#partial switch cur.kind {
-		case .Alt:
-			return true
-		case .Char:
-			return cur.fold
-		case .Group:
-			cur = cur.kids[0]
-		case .Look:
-			if cur.look != .Atomic {
-				return false
-			}
-			cur = cur.kids[0]
-		case .Cat:
-			next: ^Node
-			for k in cur.kids {
-				if k.kind == .Empty || (k.kind == .Assert && k.assert < .Fail) {
-					continue
-				}
-				next = k
-				break
-			}
-			cur = next
-		case:
-			return false
-		}
-	}
-	return false
-}
-
 // Extracts 2..64 mandatory head literals of length >= `TEDDY_MIN_LEN` from `root` and builds a `Teddy` prefilter in
 // `out_alloc`, using `tmp_alloc` for scratch. Returns nil if the pattern is ineligible or an allocation fails.
 @(require_results)
 build_teddy :: proc(root: ^Node, out_alloc, tmp_alloc: mem.Allocator) -> ^Teddy {
-	if !has_teddy_head(root) {
-		return nil
-	}
 	arena: Scratch_Arena
 	initial: [1024]byte = ---
 	scratch_arena_init(&arena, tmp_alloc, block_size = 2048, initial = initial[:])

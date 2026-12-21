@@ -253,23 +253,27 @@ lift_pattern :: proc(a: ^Analyzer, root: ^Pattern, slots: []Need, env: ^Var_Fram
 				f.val_need = need_join(a, f.val_need, need_prepend(a, tape.Index(f.idx), f.child_vn))
 				f.waiting, f.idx = false, f.idx + 1
 			}
+			waiting := false
 			for f.idx < len(pat.elems) {
 				if elem := pat.elems[f.idx]; elem != nil {
 					f.waiting = true
+					waiting = true
 					push_pat(a, &stack, elem)
 					break
 				}
 				f.val_need = need_join(a, f.val_need, need_prepend(a, tape.Index(f.idx), Need{}))
 				f.idx += 1
 			}
-			if !f.waiting {
+			if !waiting {
 				res_vn, done = f.val_need, true
 			}
 		case .Object:
+			waiting := false
 			for f.idx >= 0 {
 				m := pat.members[f.idx]
 				if m.pattern != nil && !f.waiting {
 					f.waiting = true
+					waiting = true
 					push_pat(a, &stack, m.pattern)
 					break
 				}
@@ -288,7 +292,7 @@ lift_pattern :: proc(a: ^Analyzer, root: ^Pattern, slots: []Need, env: ^Var_Fram
 				}
 				f.idx -= 1
 			}
-			if !f.waiting {
+			if !waiting {
 				res_vn, done = f.val_need, true
 			}
 		}
@@ -381,7 +385,11 @@ demand_builtin :: proc(a: ^Analyzer, n: ^Node, b: ^Builtin, out: Need, env: ^Var
 	case .Select:      return need_join(a, out, demand_node(a, n.args[0], grain_need(a, .Exists), env))
 	case .Kind_Filter: return need_join(a, out, grain_need(a, .Exists))
 	case .Error:       return demand_node(a, n.args[0], whole_need(.Whole_Op), env) if len(n.args) > 0 else whole_need(.Whole_Op)
-	case .Path:        return demand_node(a, n.args[0], Need{} if is_pure_path_expr(a, n.args[0]) else whole_need(.Whole_Op), env)
+	case .Path:
+		if is_pure_path_expr(a, n.args[0]) {
+			return demand_node(a, n.args[0], {}, env)
+		}
+		return need_join(a, whole_need(.Whole_Op), demand_node(a, n.args[0], whole_need(.Whole_Op), env))
 	case .Getpath:     return demand_getpath(a, n.args[0], out, env)
 	case .First, .Limit:
 		lim, body := 1, n.args[0]

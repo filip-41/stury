@@ -84,7 +84,7 @@ sql_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_
 	init_end := run_init(&run, prog, req.h, nil, opts)
 	defer {
 		if req.steps_remaining != nil {
-			rem, limited := run_steps_remaining(&run)
+			rem, limited := ec_total_steps_left(&run.ec)
 			if limited {
 				req.steps_remaining^ = rem
 			}

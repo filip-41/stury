@@ -65,22 +65,6 @@ bstury_write_err :: proc "contextless" (err: bstury.Error) -> ops_write.Error {
 	}
 }
 
-@(private = "file")
-write_all_to_sink :: proc(sink: io.Writer, data: []u8) -> ops_write.Error {
-	off := 0
-	for off < len(data) {
-		n, werr := io.write(sink, data[off:])
-		if werr != .None {
-			return werr
-		}
-		if n <= 0 {
-			return io.Error.Short_Write
-		}
-		off += n
-	}
-	return nil
-}
-
 @(require_results)
 bstury_write :: proc(
 	doc: ^tape.Document,
@@ -119,7 +103,8 @@ bstury_write_to :: proc(
 		return d, werr
 	}
 	defer delete(blob, allocator)
-	return d, write_all_to_sink(sink, blob)
+	_, ferr := io.write_full(sink, blob)
+	return d, ferr if ferr != .None else nil
 }
 
 @(require_results)
@@ -150,7 +135,8 @@ bstury_write_documents_to :: proc(
 		return werr
 	}
 	defer delete(blob, allocator)
-	return write_all_to_sink(sink, blob)
+	_, ferr := io.write_full(sink, blob)
+	return ferr if ferr != .None else nil
 }
 
 @(private)

@@ -9,7 +9,17 @@ import "stury:lib/ops/edit"
 
 @(private)
 write_fact_step :: proc(h: ^Heap, t, key, x: Value, overlay_depth: int) -> (res: Value, handled: bool, status: Status) {
-	if kind, is_attr, is_fact := fact_step(h, key); is_fact {
+	kind, is_attr, unk, state := classify_fact_step(h, key)
+	switch state {
+	case .None:
+		return ABSENT, false, .Ok
+	case .Unknown:
+		defer release(h, unk)
+		release(h, t)
+		release(h, x)
+		return NULL, true, fail_unknown_fact(h, text_of(unk))
+	case .Known:
+		eff_depth := overlay_depth + (overlay_item_refs(x, t.p) if t.kind == .Overlay else 0)
 		if is_attr {
 			an, as := fact_step_attr(h, key)
 			if as != .Ok {
@@ -18,17 +28,11 @@ write_fact_step :: proc(h: ^Heap, t, key, x: Value, overlay_depth: int) -> (res:
 				return NULL, true, as
 			}
 			defer release(h, an)
-			res, status = fact_write(h, t, .Attribute, text_of(an), true, x, overlay_depth)
+			res, status = fact_write(h, t, .Attribute, text_of(an), true, x, eff_depth)
 			return res, true, status
 		}
-		res, status = fact_write(h, t, kind, "", false, x, overlay_depth)
+		res, status = fact_write(h, t, kind, "", false, x, eff_depth)
 		return res, true, status
-	}
-	if unk, is_unk := unknown_fact_step(h, key); is_unk {
-		defer release(h, unk)
-		release(h, t)
-		release(h, x)
-		return NULL, true, fail_unknown_fact(h, text_of(unk))
 	}
 	return ABSENT, false, .Ok
 }
@@ -37,15 +41,17 @@ write_fact_step :: proc(h: ^Heap, t, key, x: Value, overlay_depth: int) -> (res:
 get :: proc(h: ^Heap, t, key: Value) -> (res: Value, status: Status) {
 	tt, kt := type_of(t), type_of(key)
 	if kt == .Object {
-		if kind, is_attr, is_fact := fact_step(h, key); is_fact {
+		kind, is_attr, unk, state := classify_fact_step(h, key)
+		switch state {
+		case .None:
+		case .Known:
 			if is_attr {
 				an := fact_step_attr(h, key) or_return
 				defer release(h, an)
 				return fact_read(h, t, .Attribute, text_of(an), true)
 			}
 			return fact_read(h, t, kind)
-		}
-		if unk, is_unk := unknown_fact_step(h, key); is_unk {
+		case .Unknown:
 			defer release(h, unk)
 			return NULL, fail_unknown_fact(h, text_of(unk))
 		}
@@ -77,10 +83,10 @@ get :: proc(h: ^Heap, t, key: Value) -> (res: Value, status: Status) {
 @(private)
 element_index :: proc(key: Value) -> (int, bool) {
 	if i, ok := as_i64(key); ok {
-		return int(clamp(i, -(1 << 53), 1 << 53)), true
+		return int(clamp(i, max(i64(min(int)), -(1 << 53)), min(i64(max(int)), 1 << 53))), true
 	}
 	f := as_f64(key)
-	if math.is_nan(f) || f > 1e15 || f < -1e15 {
+	if math.is_nan(f) || f > 1e15 || f < -1e15 || f >= f64(max(int)) || f < f64(min(int)) {
 		return 0, false
 	}
 	return int(math.floor(f)), true
@@ -157,7 +163,7 @@ strict_slice_int :: proc(v: Value) -> (int, bool) {
 		return 0, false
 	}
 	if f < f64(min(int)) { return min(int), true }
-	if f > f64(max(int)) { return max(int), true }
+	if f >= f64(max(int)) { return max(int), true }
 	return int(f), true
 }
 
@@ -225,8 +231,9 @@ slice :: proc(h: ^Heap, t, from, to: Value, strict_int := false) -> (res: Value,
 }
 
 // Walks a static sequence of `tape.Name` / `tape.Index` steps from `v`, returning an owned value when every step succeeds.
+// Propagates heap/budget errors in `status` without leaving `h.err` armed on `ok = false`.
 @(require_results)
-walk_value_steps :: proc(h: ^Heap, v: Value, steps: []tape.Step) -> (val: Value, ok: bool) {
+walk_value_steps :: proc(h: ^Heap, v: Value, steps: []tape.Step) -> (val: Value, ok: bool, status: Status) {
 	cur := retain(v)
 	for st in steps {
 		nxt := ABSENT
@@ -235,27 +242,31 @@ walk_value_steps :: proc(h: ^Heap, v: Value, steps: []tape.Step) -> (val: Value,
 		case tape.Name:
 			if type_of(cur) != .Object {
 				release(h, cur)
-				return ABSENT, false
+				return ABSENT, false, .Ok
 			}
 			nxt, qst = member(h, cur, string(s))
 		case tape.Index:
 			if type_of(cur) != .Array {
 				release(h, cur)
-				return ABSENT, false
+				return ABSENT, false, .Ok
 			}
 			nxt, qst = element(h, cur, int(s))
 		case:
 			release(h, cur)
-			return ABSENT, false
+			return ABSENT, false, .Ok
 		}
 		release(h, cur)
-		if qst != .Ok || nxt.kind == .Absent {
+		if qst != .Ok {
 			release(h, nxt)
-			return ABSENT, false
+			return ABSENT, false, qst
+		}
+		if nxt.kind == .Absent {
+			release(h, nxt)
+			return ABSENT, false, .Ok
 		}
 		cur = nxt
 	}
-	return cur, true
+	return cur, true, .Ok
 }
 
 @(private)
@@ -275,17 +286,27 @@ slice_bounds :: proc(from, to: Value, n: int) -> (lo, hi: int) {
 	return lo, max(lo, hi)
 }
 
+@(private, require_results)
+open_path :: #force_inline proc(h: ^Heap, path: Value, op: Op, detail := "") -> (keys_v: Value, status: Status) {
+	if type_of(path) != .Array {
+		return NULL, fail(h, .Types, op, path, detail = detail)
+	}
+	keys_v = built(h, path) or_return
+	if len(items_of(keys_v)) > depth_limit(h) {
+		release(h, keys_v)
+		return NULL, fail(h, .Depth, op)
+	}
+	if fs := validate_path_facts(h, items_of(keys_v)); fs != .Ok {
+		release(h, keys_v)
+		return NULL, fs
+	}
+	return keys_v, .Ok
+}
+
 @(require_results)
 get_path :: proc(h: ^Heap, v, path: Value) -> (res: Value, status: Status) {
-	if type_of(path) != .Array {
-		return NULL, fail(h, .Types, .Get_Path, path)
-	}
-	keys := built(h, path) or_return
+	keys := open_path(h, path, .Get_Path) or_return
 	defer release(h, keys)
-	if len(items_of(keys)) > depth_limit(h) {
-		return NULL, fail(h, .Depth, .Get_Path)
-	}
-	validate_path_facts(h, items_of(keys)) or_return
 	cur := retain(v)
 	defer if status != .Ok {
 		release(h, cur)
@@ -336,40 +357,20 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 		release(h, x)
 		return NULL, s
 	}
-	if type_of(path) != .Array {
-		return fail_vx(h, v, x, fail(h, .Types, .Set_Path, path))
-	}
-	keys_v, ks := built(h, path)
+	keys_v, ks := open_path(h, path, .Set_Path)
 	if ks != .Ok {
 		return fail_vx(h, v, x, ks)
 	}
 	defer release(h, keys_v)
 	keys := items_of(keys_v)
-	if len(keys) > depth_limit(h) {
-		return fail_vx(h, v, x, fail(h, .Depth, .Set_Path))
-	}
-	if fs := validate_path_facts(h, keys); fs != .Ok {
-		return fail_vx(h, v, x, fs)
-	}
 	if len(keys) == 0 {
 		release(h, v)
 		return x, .Ok
 	}
-	cur_root := v
-	if cur_root.kind == .Overlay {
-		cs: Status
-		cur_root, cs = ensure_unique_overlay(h, cur_root, overlay_item_refs(x, cur_root.p))
-		if cs != .Ok {
-			release(h, x)
-			return NULL, cs
-		}
-	} else if intrinsics.expect(cur_root.kind == .Node && doc_has_styles((^Doc_Block)(cur_root.p)), false) {
-		cs: Status
-		cur_root, cs = promote_styled_node(h, cur_root)
-		if cs != .Ok {
-			release(h, x)
-			return NULL, cs
-		}
+	cur_root, cs := ensure_mutable_overlay(h, v, overlay_item_refs(x, v.p) if v.kind == .Overlay else 0)
+	if cs != .Ok {
+		release(h, x)
+		return NULL, cs
 	}
 	if len(keys) == 1 {
 		return set(h, cur_root, keys[0], x)
@@ -415,7 +416,7 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 					ki += 1
 				} else if ki + 1 < len(keys) - 1 && type_of(keys[ki + 1]) == .Number {
 					iv, iok := as_exact_i64(keys[ki + 1])
-					if !iok || iv < 0 || int(iv) >= len(sibs) {
+					if !iok || iv < 0 || iv >= i64(len(sibs)) {
 						fast_ok = false
 						break
 					}
@@ -560,6 +561,17 @@ promote_styled_node :: #force_no_inline proc(h: ^Heap, v: Value) -> (Value, Stat
 	return v, .Ok
 }
 
+@(private)
+ensure_mutable_overlay :: #force_inline proc(h: ^Heap, v: Value, extra_refs := 0) -> (Value, Status) {
+	if v.kind == .Overlay {
+		return ensure_unique_overlay(h, v, extra_refs)
+	}
+	if intrinsics.expect(v.kind == .Node && doc_has_styles((^Doc_Block)(v.p)), false) {
+		return promote_styled_node(h, v)
+	}
+	return v, .Ok
+}
+
 @(private = "file", cold, require_results)
 set_styled_node :: #force_no_inline proc(h: ^Heap, t: Value, key: string, idx: int, is_member: bool, x: Value, overlay_depth: int) -> (Value, Status) {
 	ov, cs := promote_styled_node(h, t)
@@ -611,9 +623,12 @@ set :: proc(h: ^Heap, t, key, x: Value, overlay_depth := 0) -> (res: Value, stat
 			return out, .Ok
 		}
 	case (tt == .Array || tt == .Null || tt == .Absent) && kt == .Number:
-		i, _ := element_index(key)
-		if math.is_nan(as_f64(key)) {
+		i, iok := element_index(key)
+		f := as_f64(key)
+		if math.is_nan(f) {
 			s = fail(h, .Range, .Set_Path, out, key, "Cannot set array element at NaN index")
+		} else if !iok && f < 0 {
+			s = fail(h, .Range, .Set_Path, out, key, "Out of bounds negative array index")
 		} else if i < 0 {
 			i += length_of(h, out)
 			if i < 0 {

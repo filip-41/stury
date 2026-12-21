@@ -63,18 +63,7 @@ write :: proc(
 	allocator := context.allocator,
 ) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	check_write_options(spec, opts, enc) or_return
-	out: ops_write.Out
-	if serr := ops_write.out_start(&out, allocator, {}, 4096); serr != nil {
-		return nil, {}, serr
-	}
-	dropped, err = write_doc_to_out(&out, doc, opts, enc, allocator)
-	if err != nil {
-		ops_write.out_drop(&out)
-		return nil, {}, err
-	}
-	text, err = ops_write.out_finish(&out)
-	if err != nil { dropped = {} }
-	return text, dropped, err
+	return ops_write.run_encode_out({}, false, doc, spec, opts, enc, allocator, write_doc_to_out)
 }
 
 @(require_results)
@@ -88,65 +77,16 @@ write_to :: proc(
 ) -> (dropped: tape.Facts, err: Write_Error) {
 	if sink.procedure == nil { return {}, tape.Bad_Option{"sink"} }
 	check_write_options(spec, opts, enc) or_return
-	out: ops_write.Out
-	if serr := ops_write.out_start(&out, allocator, sink, 0); serr != nil {
-		return {}, serr
-	}
-	dropped, err = write_doc_to_out(&out, doc, opts, enc, allocator)
-	if err != nil {
-		ops_write.out_drop(&out)
-		return {}, err
-	}
-	_, err = ops_write.out_finish(&out)
-	if err != nil { dropped = {} }
+	_, dropped, err = ops_write.run_encode_out(sink, true, doc, spec, opts, enc, allocator, write_doc_to_out)
 	return dropped, err
 }
 
 @(private)
 destroy_row_groups :: proc(row_groups: ^[dynamic]Row_Group, a: runtime.Allocator) {
-	for rg in row_groups^ {
-		for cc in rg.columns {
-			delete(cc.meta_data.statistics.min_value, a)
-			delete(cc.meta_data.statistics.max_value, a)
-		}
-		delete(rg.columns, a)
+	for &rg in row_groups^ {
+		destroy_written_row_group(&rg, a)
 	}
 	delete(row_groups^)
-}
-
-@(private, require_results)
-build_tab_col_map :: proc(
-	doc: ^tape.Document,
-	tab_keys: []tape.Node,
-	inferred: []Col_Infer,
-	text_scratch: ^[dynamic]u8,
-	a: runtime.Allocator,
-) -> (tmap: []int, matched: int, ok: bool, err: Write_Error) {
-	merr: runtime.Allocator_Error
-	tmap, merr = make([]int, len(inferred), a)
-	if merr != nil {
-		return nil, 0, false, merr
-	}
-	for &inf, ci in inferred {
-		tmap[ci] = -1
-		for htok, hi in tab_keys {
-			hname, st := tape.decode_text_into(doc, htok, text_scratch)
-			if st == .Out_Of_Memory {
-				delete(tmap, a)
-				return nil, 0, false, runtime.Allocator_Error.Out_Of_Memory
-			}
-			if st != .Ok {
-				delete(tmap, a)
-				return nil, 0, false, nil
-			}
-			if hname == inf.name {
-				tmap[ci] = hi
-				matched += 1
-				break
-			}
-		}
-	}
-	return tmap, matched, true, nil
 }
 
 @(private, require_results)
@@ -175,7 +115,7 @@ build_flat_schema :: proc(inferred: []Col_Infer, a: runtime.Allocator) -> (schem
 			converted  = .None,
 		}
 		if inf.date_kind != .None {
-			apply_date_kind_to_schema_element(&se, inf.date_kind, inf.time_utc)
+			apply_date_kind_to_schema_element(&se, inf.date_kind, inf.time_utc, inf.has_nanos)
 		} else if inf.phys == .Byte_Array && inf.is_utf8 {
 			se.converted = .Utf8
 			se.logical = {kind = .String}
@@ -186,6 +126,84 @@ build_flat_schema :: proc(inferred: []Col_Infer, a: runtime.Allocator) -> (schem
 		schema[1 + ci] = se
 	}
 	return schema, path_names, nil
+}
+
+@(private)
+Flat_Scratch :: struct {
+	vals:         [dynamic]tape.Node_Index,
+	dict:         Dict_Scratch,
+	text:         [dynamic]u8,
+	tw:           Thrift_Writer,
+	page_buf:     [dynamic]u8,
+	comp_scratch: [dynamic]u8,
+	def_levels:   [dynamic]u32,
+	def_rle:      [dynamic]u8,
+}
+
+@(private)
+flat_scratch_init :: proc(fs: ^Flat_Scratch, rg_rows: int, a: runtime.Allocator) -> runtime.Allocator_Error {
+	page_hint := rg_rows * 8 if rg_rows <= max(int) / 8 else 0
+	fs.comp_scratch.allocator = a
+	fs.def_levels.allocator = a
+	fs.def_rle.allocator = a
+	fs.page_buf = make([dynamic]u8, 0, page_hint, a) or_return
+	fs.vals = make([dynamic]tape.Node_Index, 0, rg_rows, a) or_return
+	if cap(fs.text) == 0 {
+		fs.text = make([dynamic]u8, 0, 256, a) or_return
+	}
+	dict_scratch_init(&fs.dict, a)
+	if cap(fs.tw.buf) == 0 {
+		tw_init(&fs.tw, a)
+	}
+	return nil
+}
+
+@(private)
+flat_scratch_destroy :: proc(fs: ^Flat_Scratch) {
+	delete(fs.comp_scratch)
+	delete(fs.page_buf)
+	delete(fs.def_levels)
+	delete(fs.def_rle)
+	delete(fs.vals)
+	delete(fs.text)
+	dict_scratch_destroy(&fs.dict)
+	tw_destroy(&fs.tw)
+}
+
+@(private, require_results)
+encode_flat_row_group :: proc(
+	out: ^ops_write.Out,
+	file_pos: ^i64,
+	doc: ^tape.Document,
+	r: tape.Reader,
+	rg_slice: []tape.Node_Index,
+	schema: []Schema_Element,
+	inferred: []Col_Infer,
+	path_names: []string,
+	enc: Encode_Options,
+	uniform_tab: bool,
+	has_tab: bool,
+	tab_col_map: []int,
+	tab_stride: tape.Node_Index,
+	fs: ^Flat_Scratch,
+	a: runtime.Allocator,
+) -> (rg: Row_Group, err: Write_Error) {
+	chunks := make([]Column_Chunk, len(inferred), a) or_return
+	rg = Row_Group{columns = chunks, num_rows = i64(len(rg_slice)), file_offset = file_pos^}
+	for &inf, ci in inferred {
+		se := &schema[1 + ci]
+		tci := tab_col_map[ci] if has_tab else -1
+		cc := write_column_chunk(
+			out, file_pos, doc, r, rg_slice, se, inf, path_names[ci:ci + 1],
+			enc.codec, enc.use_dictionary, enc.use_delta, uniform_tab, tci, tab_stride,
+			&fs.vals, &fs.dict, &fs.text, &fs.tw, &fs.page_buf, &fs.comp_scratch, &fs.def_levels, &fs.def_rle, a,
+		) or_return
+		rg.columns[ci] = cc
+		rg.total_byte_size += cc.meta_data.total_uncompressed_size
+		rg.total_compressed_size += cc.meta_data.total_compressed_size
+		if out.err != nil { return rg, out.err }
+	}
+	return rg, nil
 }
 
 @(private, require_results)
@@ -205,93 +223,31 @@ write_flat_row_groups :: proc(
 	tab_col_map: []int,
 	tab_stride: tape.Node_Index,
 	force_uniform: bool,
-	vals_scratch: ^[dynamic]tape.Node_Index,
-	dict_scratch: ^Dict_Scratch,
-	text_scratch: ^[dynamic]u8,
-	tw: ^Thrift_Writer,
-	page_buf: ^[dynamic]u8,
-	comp_scratch: ^[dynamic]u8,
-	def_levels: ^[dynamic]u32,
-	def_rle: ^[dynamic]u8,
+	fs: ^Flat_Scratch,
 	a: runtime.Allocator,
+	num_rows_out: ^i64 = nil,
 ) -> Write_Error {
 	r := tape.Reader{doc = doc}
-	ncols := len(inferred)
 	for start := 0; start < len(rows); {
 		rg_rows := min(rg_size, len(rows) - start)
 		end := start + rg_rows
-		chunks := make([]Column_Chunk, ncols, a) or_return
-		rg := Row_Group{
-			columns     = chunks,
-			num_rows    = i64(rg_rows),
-			file_offset = file_pos^,
+		uniform_tab := force_uniform || ops_write.is_uniform_tab_rows(doc, rows, start, end, has_tab, tab_tbl, tab_stride)
+		rg, rerr := encode_flat_row_group(
+			out, file_pos, doc, r, rows[start:end], schema, inferred, path_names,
+			enc, uniform_tab, has_tab, tab_col_map, tab_stride, fs, a,
+		)
+		if rerr != nil {
+			destroy_written_row_group(&rg, a)
+			return rerr
 		}
 		if _, aerr := append(row_groups, rg); aerr != nil {
-			delete(chunks, a)
+			destroy_written_row_group(&rg, a)
 			return aerr
 		}
-		cur_rg := &row_groups[len(row_groups) - 1]
-		uniform_tab := force_uniform || is_uniform_tab_rg(doc, rows, start, end, has_tab, tab_tbl, tab_stride)
-		for &inf, ci in inferred {
-			se := &schema[1 + ci]
-			tci := tab_col_map[ci] if has_tab else -1
-			cc := write_column_chunk(
-				out,
-				file_pos,
-				doc,
-				r,
-				rows[start:end],
-				se,
-				inf,
-				path_names[ci:ci + 1],
-				enc.codec,
-				enc.use_dictionary,
-				enc.use_delta,
-				uniform_tab,
-				tci,
-				tab_stride,
-				vals_scratch,
-				dict_scratch,
-				text_scratch,
-				tw,
-				page_buf,
-				comp_scratch,
-				def_levels,
-				def_rle,
-				a,
-			) or_return
-			cur_rg.columns[ci] = cc
-			cur_rg.total_byte_size += cc.meta_data.total_uncompressed_size
-			cur_rg.total_compressed_size += cc.meta_data.total_compressed_size
-			if out.err != nil { return out.err }
-		}
+		if num_rows_out != nil { num_rows_out^ += i64(rg_rows) }
 		start = end
 	}
 	return nil
-}
-
-@(private, require_results)
-is_uniform_tab_rg :: proc "contextless" (
-	doc: ^tape.Document,
-	rows: []tape.Node_Index,
-	start, end: int,
-	has_tab: bool,
-	tab_tbl: ^tape.Table,
-	tab_stride: tape.Node_Index,
-) -> bool {
-	if !has_tab || start >= end {
-		return false
-	}
-	expected := tab_tbl.first_row + tape.Node_Index(start) * tab_stride
-	nodes := raw_data(doc.nodes)
-	#no_bounds_check for ri in start ..< end {
-		row_at := rows[ri]
-		if row_at != expected || tape.Node_Index(nodes[row_at].n) != tab_stride {
-			return false
-		}
-		expected += tab_stride
-	}
-	return true
 }
 
 @(private, require_results)
@@ -330,6 +286,7 @@ write_parquet_footer :: proc(
 write_doc_to_out :: proc(
 	out: ^ops_write.Out,
 	doc: ^tape.Document,
+	_: Spec,
 	opts: Write_Options,
 	enc: Encode_Options,
 	a: runtime.Allocator,
@@ -348,19 +305,27 @@ write_doc_to_out :: proc(
 	}
 
 	// Detect `Tabular_Ext` once upfront for row pre-sizing, schema inference, and positional column access.
-	tab_tbl_val, tab_keys, has_tab_tbl := tape.find_unique_table(doc, root)
+	grouped: ops_write.Grouped_Doc
+	eff_doc, eff_root, gerr := ops_write.group_doc_enter(&grouped, doc, root, a)
+	if gerr != nil { return {}, gerr }
+	defer {
+		if err != nil { err = ops_write.group_doc_remap_err(&grouped, err) }
+		ops_write.destroy_grouped_doc(&grouped, a)
+	}
+	tab_tbl_val, tab_keys, has_tab_tbl := tape.find_unique_table(eff_doc, eff_root)
 	tab_tbl := &tab_tbl_val if has_tab_tbl else nil
+	ern := eff_doc.nodes[eff_root]
 
 	rows_hint := 1
-	if rn.kind == .Array {
+	if ern.kind == .Array {
 		if tab_tbl != nil {
-			rows_hint = max(int(rn.n) / (int(tab_tbl.width) + 1), 16)
+			rows_hint = max(int(ern.n) / (int(tab_tbl.width) + 1), 16)
 		} else {
-			c_cnt := int(rn.spelling & tape.MAX_CHILDREN)
+			c_cnt := int(ern.spelling & tape.MAX_CHILDREN)
 			rows_hint = c_cnt if c_cnt > 0 && c_cnt < int(tape.MAX_CHILDREN) else 64
 		}
 	}
-	rows := ops_write.collect_table_rows(doc, root, a, rows_hint) or_return
+	rows := ops_write.collect_table_rows(eff_doc, eff_root, a, rows_hint) or_return
 	defer delete(rows)
 
 	text_scratch := make([dynamic]u8, 0, 256, a) or_return
@@ -370,19 +335,16 @@ write_doc_to_out :: proc(
 	if len(enc.schema) > 0 {
 		tree := validate_write_schema(enc.schema, a) or_return
 		defer destroy_schema_tree(&tree)
-		return write_nested_doc_to_out(out, doc, rows[:], enc.schema, &tree, enc, &text_scratch, a)
+		return write_nested_doc_to_out(out, eff_doc, rows[:], enc.schema, &tree, enc, &text_scratch, a)
 	}
 
-	inferred, has_nested := infer_parquet_columns(doc, rows[:], tab_tbl, tab_keys, &text_scratch, a) or_return
+	inferred, has_nested := infer_parquet_columns(eff_doc, rows[:], tab_tbl, tab_keys, &text_scratch, a) or_return
 	if has_nested {
-		nested_schema := infer_nested_parquet_schema(doc, rows[:], opts.sort_keys, &text_scratch, a) or_return
-		defer {
-			for se in nested_schema { delete(se.name, a) }
-			delete(nested_schema, a)
-		}
+		nested_schema := infer_nested_parquet_schema(eff_doc, rows[:], opts.sort_keys, &text_scratch, a) or_return
+		defer destroy_schema_elements(nested_schema, a)
 		tree := validate_write_schema(nested_schema, a) or_return
 		defer destroy_schema_tree(&tree)
-		return write_nested_doc_to_out(out, doc, rows[:], nested_schema, &tree, enc, &text_scratch, a)
+		return write_nested_doc_to_out(out, eff_doc, rows[:], nested_schema, &tree, enc, &text_scratch, a)
 	}
 	defer {
 		for c in inferred { delete(c.name, a) }
@@ -394,7 +356,7 @@ write_doc_to_out :: proc(
 
 	ncols := len(inferred)
 	if ncols == 0 {
-		return {}, ops_write.Refused{root, .No_Spelling}
+		return {}, ops_write.Refused{eff_root, .No_Spelling}
 	}
 	schema, path_names := build_flat_schema(inferred, a) or_return
 	defer delete(schema, a)
@@ -403,8 +365,12 @@ write_doc_to_out :: proc(
 	// Build O(1) column index map into tabular rows when available.
 	tab_col_map: []int
 	has_tab := false
-	if tab_tbl != nil && ncols > 0 {
-		tab_col_map, _, has_tab = build_tab_col_map(doc, tab_keys, inferred, &text_scratch, a) or_return
+	if tab_tbl != nil {
+		tab_col_map, _, has_tab = ops_write.build_tab_col_map(
+			eff_doc, tab_keys, inferred,
+			proc "contextless" (c: ^Col_Infer) -> string { return c.name },
+			&text_scratch, a,
+		) or_return
 	}
 	defer delete(tab_col_map, a)
 
@@ -422,72 +388,27 @@ write_doc_to_out :: proc(
 	tw_init(&tw, a)
 	defer tw_destroy(&tw)
 
-	if enc.runner != nil && enc.runner.threads > 0 && n_rgs >= 2 {
+	if _, rok := tape.runner_ready(enc.runner); rok && n_rgs >= 2 {
 		write_row_groups_parallel(
-			out,
-			&file_pos,
-			&row_groups,
-			doc,
-			rows[:],
-			rg_size,
-			n_rgs,
-			schema,
-			inferred,
-			path_names,
-			enc,
-			has_tab,
-			tab_tbl,
-			tab_col_map,
-			tab_stride,
-			a,
+			out, &file_pos, &row_groups, eff_doc, rows[:], rg_size, n_rgs,
+			schema, inferred, path_names, enc, has_tab, tab_tbl, tab_col_map, tab_stride, a,
 		) or_return
 		write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:], enc.key_value_metadata) or_return
 		return doc.present, nil
 	}
 
 	first_rg_rows := min(rg_size, len(rows))
-	page_hint := first_rg_rows * 8 if first_rg_rows <= max(int) / 8 else 0
-	comp_scratch := make([dynamic]u8, a)
-	defer delete(comp_scratch)
-	page_buf := make([dynamic]u8, 0, page_hint, a) or_return
-	defer delete(page_buf)
-	def_levels := make([dynamic]u32, a)
-	defer delete(def_levels)
-	def_rle := make([dynamic]u8, a)
-	defer delete(def_rle)
-	vals_scratch := make([dynamic]tape.Node_Index, 0, first_rg_rows, a) or_return
-	defer delete(vals_scratch)
-	dict_scratch: Dict_Scratch
-	dict_scratch_init(&dict_scratch, a)
-	defer dict_scratch_destroy(&dict_scratch)
+	fs := Flat_Scratch{text = text_scratch, tw = tw}
+	text_scratch = {}
+	tw = {}
+	defer flat_scratch_destroy(&fs)
+	if ferr := flat_scratch_init(&fs, first_rg_rows, a); ferr != nil { return {}, ferr }
 
 	write_flat_row_groups(
-		out,
-		&file_pos,
-		&row_groups,
-		doc,
-		rows[:],
-		rg_size,
-		schema,
-		inferred,
-		path_names,
-		enc,
-		has_tab,
-		tab_tbl,
-		tab_col_map,
-		tab_stride,
-		false,
-		&vals_scratch,
-		&dict_scratch,
-		&text_scratch,
-		&tw,
-		&page_buf,
-		&comp_scratch,
-		&def_levels,
-		&def_rle,
-		a,
+		out, &file_pos, &row_groups, eff_doc, rows[:], rg_size, schema, inferred, path_names,
+		enc, has_tab, tab_tbl, tab_col_map, tab_stride, false, &fs, a,
 	) or_return
 
-	write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:], enc.key_value_metadata) or_return
+	write_parquet_footer(out, &fs.tw, schema, i64(len(rows)), row_groups[:], enc.key_value_metadata) or_return
 	return doc.present, nil
 }

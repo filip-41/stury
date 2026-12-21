@@ -38,7 +38,6 @@ Struct_Plan :: struct {
 	fields:      [dynamic]Field_Plan,
 	owned_names: [dynamic]string,
 	slots:       []i32,
-	mask:        u32,
 	text_field:  i32,
 	req_mask_lo: u64,
 	flags:       Struct_Flags,
@@ -160,18 +159,13 @@ get_struct_plan :: proc(cx: ^Doc_Cx, ti: ^runtime.Type_Info, info: ^runtime.Type
 			destroy_struct_plan(&sp, cx.tmp)
 			return nil, serr
 		}
-		mask := u32(cap_slots - 1)
 		for i in 0 ..< cap_slots { slots[i] = -1 }
 		for &fp, fi in sp.fields {
-			s := tape.text_hash(transmute([]u8)fp.name) & mask
-			for {
-				cur := slots[s]
-				if cur < 0 { slots[s] = i32(fi); break }
-				if sp.fields[cur].name == fp.name { break }
-				s = (s + 1) & mask
+			if s, found := typed.slot_probe(slots, fp.name, i32(-1), sp.fields[:], proc "contextless" (fs: []Field_Plan, v: i32) -> string { return fs[v].name }); !found {
+				slots[s] = i32(fi)
 			}
 		}
-		sp.slots, sp.mask = slots, mask
+		sp.slots = slots
 	}
 	if _, aerr := append(&cx.plans, sp); aerr != nil {
 		destroy_struct_plan(&sp, cx.tmp)
@@ -193,14 +187,8 @@ plan_find_field :: #force_no_inline proc "contextless" (sp: ^Struct_Plan, name: 
 		}
 		return -1
 	}
-	mask := sp.mask
-	slot := tape.text_hash(transmute([]u8)name) & mask
-	for {
-		idx := sp.slots[slot]
-		if idx < 0 { return -1 }
-		if sp.fields[idx].name == name { return int(idx) }
-		slot = (slot + 1) & mask
-	}
+	slot, found := typed.slot_probe(sp.slots, name, i32(-1), sp.fields[:], proc "contextless" (fs: []Field_Plan, v: i32) -> string { return fs[v].name })
+	return int(sp.slots[slot]) if found else -1
 }
 
 @(private)
@@ -234,38 +222,35 @@ can_be_list :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 
 @(private = "file")
 gather_struct_fields :: proc(cx: ^Doc_Cx, sp: ^Struct_Plan, out: ^[dynamic]Field_Plan, info: ^runtime.Type_Info_Struct, base: uintptr) -> runtime.Allocator_Error {
-	for i in 0 ..< int(info.field_count) {
-		fname, ftag, fti, foff := info.names[i], info.tags[i], info.types[i], base + info.offsets[i]
-		if inner, ok := typed.using_embedded_struct(info, i); ok {
-			if parsed, pok := typed.tag_parse(ftag, cx.cfg.tag); pok && parsed.skip { continue }
-			gather_struct_fields(cx, sp, out, inner, foff) or_return
-			continue
-		}
-		if fname == "_" { continue }
-		name, req, skip := struct_field_name(cx, sp, info, i, cx.cfg.tag) or_return
-		if !skip {
-			idx := len(out)
-			append(out, Field_Plan{}) or_return
-			cnt := idx
-			add_field_plan(sp, out[:], &cnt, name, foff, fti, req)
-		}
+	Ctx :: struct {
+		cx:  ^Doc_Cx,
+		sp:  ^Struct_Plan,
+		out: ^[dynamic]Field_Plan,
 	}
-	return nil
-}
-
-@(private = "file")
-struct_field_name :: proc(cx: ^Doc_Cx, sp: ^Struct_Plan, info: ^runtime.Type_Info_Struct, idx: int, tag_key: string) -> (name: string, required: bool, skip: bool, err: runtime.Allocator_Error) {
-	parsed, ok := typed.tag_parse(info.tags[idx], tag_key)
-	if !ok { return info.names[idx], false, false, nil }
-	if parsed.skip { return "", false, true, nil }
-	if len(parsed.head) == 0 { return info.names[idx], parsed.required, false, nil }
-	if !parsed.escaped { return parsed.head, parsed.required, false, nil }
-	buf := make([]u8, len(parsed.head), cx.tmp) or_return
-	n := typed.tag_unescape(buf, parsed.head)
-	if sp.owned_names.allocator.procedure == nil { sp.owned_names.allocator = cx.tmp }
-	if _, aerr := append(&sp.owned_names, string(buf)); aerr != nil {
-		delete(buf, cx.tmp)
-		return "", false, false, aerr
-	}
-	return string(buf[:n]), parsed.required, false, nil
+	ctx := Ctx{cx = cx, sp = sp, out = out}
+	return typed.struct_each_member(info, cx.cfg.tag, base, &ctx, proc(c: ^Ctx, fname: string, fti: ^runtime.Type_Info, foff: uintptr, parsed: typed.Tag_Info, ok: bool) -> runtime.Allocator_Error {
+		name, req := fname, false
+		if ok {
+			req = parsed.required
+			if len(parsed.head) > 0 {
+				if !parsed.escaped {
+					name = parsed.head
+				} else {
+					buf := make([]u8, len(parsed.head), c.cx.tmp) or_return
+					n := typed.tag_unescape(buf, parsed.head)
+					if c.sp.owned_names.allocator.procedure == nil { c.sp.owned_names.allocator = c.cx.tmp }
+					if _, aerr := append(&c.sp.owned_names, string(buf)); aerr != nil {
+						delete(buf, c.cx.tmp)
+						return aerr
+					}
+					name = string(buf[:n])
+				}
+			}
+		}
+		idx := len(c.out)
+		append(c.out, Field_Plan{}) or_return
+		cnt := idx
+		add_field_plan(c.sp, c.out[:], &cnt, name, foff, fti, req)
+		return nil
+	})
 }

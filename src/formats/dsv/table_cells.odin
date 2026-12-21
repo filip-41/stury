@@ -23,6 +23,9 @@ Cells :: enum u8 {
 	Bare,
 }
 
+@(private, rodata)
+SPEC_CELLS := [Spec]Cells{.Csv = .Quoted, .Tsv = .Escaped, .Plain = .Bare}
+
 when !kernel.NO_SIMD {
 	@(private = "file")
 	Lanes16 :: #simd[16]u8
@@ -38,7 +41,7 @@ when !kernel.NO_SIMD {
 	Cell_Probes :: struct {}
 }
 
-// Per-spec cell classification tables kept by value on `Table_Write` and `Table_Writer`.
+// Per-spec cell classification tables kept by value on `Writer` and referenced by `Table_Write`.
 @(private)
 Cell_Tables :: struct {
 	special:     [256]bool, // the bytes a cell's spec must quote, escape or refuse
@@ -147,6 +150,9 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 
 	doc := t.w.doc
 	nodes, src, src_len := raw_data(doc.nodes[first:]), raw_data(doc.src), u64(len(doc.src))
+	needs_lead_break :: #force_inline proc "contextless" (t: ^Table_Write, src: [^]u8, src_len, lo: u64, cond: bool) -> bool #no_bounds_check {
+		return cond && (lo >= src_len || t.tables.lead[src[lo]])
+	}
 	if t.verbatim {
 		need_lead := t.d.infer || (j_start == 0 && (t.d.comment != 0 || !t.started))
 		lo := nodes[0].lo
@@ -167,10 +173,8 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 				if c.lo != gap + 1 {
 					break
 				}
-				if intrinsics.expect(need_lead, false) && kind >= u32(tape.Kind.String) {
-					if (t.d.infer || j_start + k == 0) && (c.lo >= src_len || t.tables.lead[src[c.lo]]) {
-						break
-					}
+				if intrinsics.expect(need_lead, false) && kind >= u32(tape.Kind.String) && needs_lead_break(t, src, src_len, c.lo, t.d.infer || j_start + k == 0) {
+					break
 				}
 				gap = c.lo + u64(c.n)
 				continue
@@ -195,10 +199,8 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 				continue
 			}
 			if t.cells == .Escaped && spelling & u32(tape.SPELLING_QUOTED) == 0 && c.n > 0 && c.lo == gap + 1 {
-				if intrinsics.expect(need_lead, false) && kind >= u32(tape.Kind.String) {
-					if (t.d.infer || j_start + k == 0) && (c.lo >= src_len || t.tables.lead[src[c.lo]]) {
-						break
-					}
+				if intrinsics.expect(need_lead, false) && kind >= u32(tape.Kind.String) && needs_lead_break(t, src, src_len, c.lo, t.d.infer || j_start + k == 0) {
+					break
 				}
 				gap = c.lo + u64(c.n)
 				continue
@@ -225,7 +227,7 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 		word := (^u32)(&c.kind)^
 		kind := word & 0xFF
 		if intrinsics.expect(word & SPELLED_HI == 0 && kind - u32(tape.Kind.False) <= u32(tape.Kind.Plain) - u32(tape.Kind.False) && kind != u32(tape.Kind.Bytes) && c.n > 0, true) {
-			if intrinsics.expect(need_lead && k == 0, false) && (c.lo >= src_len || t.tables.lead[src[c.lo]]) {
+			if intrinsics.expect(need_lead && k == 0, false) && needs_lead_break(t, src, src_len, c.lo, true) {
 				break
 			}
 			if c.lo + u64(c.n) - lo > write.ROOM_MAX {
@@ -255,11 +257,11 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 	p: [^]u8
 	if intrinsics.expect(out.err == nil && out.size - out.cursor >= n, true) {
 		p = out.buf[out.cursor:]
-		if !copy_if_no_special(&t.tables, t.cells, p, raw_data(run), n) {
+		if !copy_if_no_special(t.tables, t.cells, p, raw_data(run), n) {
 			return -1
 		}
 	} else {
-		if has_special(t, run) {
+		if has_special_tables(t.tables, t.cells, run) {
 			return -1
 		}
 		p = write.room(out, n)
@@ -348,38 +350,23 @@ put_cell_of :: proc(t: ^Table_Write, at: tape.Node_Index, j: int) -> bool #no_bo
 write_cell :: #force_inline proc(t: ^Table_Write, at: tape.Node_Index, s: string, j: int, typed: bool) -> bool #no_bounds_check {
 	b := transmute([]u8)s
 	if len(b) == 0 {
-		return write_cell_spelled(t, at, b, j, typed, false)
+		return write_cell_spelled_out(t.out, t.cells, t.d, b, j, t.started, t.keys, typed, false) || table_refuse(t.w, at, .No_Spelling)
 	}
 	if !typed && t.tables.lead[b[0]] || typed && j == 0 && t.d.comment != 0 && b[0] == t.d.comment {
-		return write_cell_spelled(t, at, b, j, typed, has_special(t, b))
+		return write_cell_spelled_out(t.out, t.cells, t.d, b, j, t.started, t.keys, typed, has_special_tables(t.tables, t.cells, b)) || table_refuse(t.w, at, .No_Spelling)
 	}
-	if has_special(t, b) {
-		return write_cell_spelled(t, at, b, j, typed, true)
+	if has_special_tables(t.tables, t.cells, b) {
+		return write_cell_spelled_out(t.out, t.cells, t.d, b, j, t.started, t.keys, typed, true) || table_refuse(t.w, at, .No_Spelling)
 	}
 	write.put(t.out, b)
 	return true
-}
-
-// `write_cell` for a cell that is empty, holds a byte its spec must quote, escape or refuse, or starts with a byte that
-// may make it read as another value.
-@(private = "file", cold)
-write_cell_spelled :: #force_no_inline proc(t: ^Table_Write, at: tape.Node_Index, b: []u8, j: int, typed, known_special: bool) -> bool #no_bounds_check {
-	if write_cell_spelled_body(t.out, t.cells, t.d, b, j, t.started, t.keys, typed, known_special) {
-		return true
-	}
-	return table_refuse(t.w, at, .No_Spelling)
 }
 
 // Writes cell `b` to `out` under `(cells, d)` when `b` is empty, holds a special byte, or starts with a leading trigger
 // byte. Returns `false` if `b` has no spelling under `cells`/`d`.
 @(private, cold)
 write_cell_spelled_out :: #force_no_inline proc(out: ^write.Out, cells: Cells, d: tape.Dsv_Options, b: []u8, j: int, started: bool, keys: int, typed, known_special: bool) -> bool #no_bounds_check {
-	return write_cell_spelled_body(out, cells, d, b, j, started, keys, typed, known_special)
-}
-
-@(private = "file")
-write_cell_spelled_body :: #force_inline proc(out: ^write.Out, cells: Cells, d: tape.Dsv_Options, b: []u8, j: int, started: bool, keys: int, typed, known_special: bool) -> bool #no_bounds_check {
-	// An empty key is a cell of no bytes, but a line of one is a blank line, which a read skips.
+	// An empty header key is a cell of no bytes; a single-column empty row is a blank line, which readers skip.
 	empty := len(b) == 0 && keys < 2
 	looks_typed := !typed && keys == 0 && d.infer && (string(b) == "true" || string(b) == "false" || tape.is_json_number(b))
 	comment := j == 0 && len(b) > 0 && d.comment != 0 && b[0] == d.comment
@@ -470,11 +457,6 @@ has_special_tables :: #force_inline proc "contextless" (tb: ^Cell_Tables, cells:
 		}
 	}
 	return false
-}
-
-@(private = "file")
-has_special :: #force_inline proc "contextless" (t: ^Table_Write, b: []u8) -> bool #no_bounds_check {
-	return has_special_tables(&t.tables, t.cells, b)
 }
 
 when !kernel.NO_SIMD {

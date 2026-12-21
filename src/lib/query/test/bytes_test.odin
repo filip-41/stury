@@ -202,10 +202,9 @@ bytes_values_copy_concatenate_and_differ_from_number_arrays :: proc(t: ^testing.
 	src[0] = 9
 	testing.expect(t, bytes.equal(query.bytes_of(owned), []u8{1, 2, 3}))
 
-	made, p, ms := query.make_bytes(h, 2)
+	made, ms := query.bytes_value(h, []u8{4, 5})
 	testing.expect_value(t, ms, query.Status.Ok)
 	defer query.release(h, made)
-	p[0], p[1] = 4, 5
 	joined, cs := query.bytes_concat(h, owned, made)
 	testing.expect_value(t, cs, query.Status.Ok)
 	defer query.release(h, joined)
@@ -240,6 +239,12 @@ bytes_write_as_base64_and_text_encodes_as_hex :: proc(t: ^testing.T) {
 	clear(&out)
 	testing.expect_value(t, query.write_bytes_base64(h, &out, nil), query.Status.Ok)
 	testing.expect_value(t, string(out[:]), `""`)
+	limited := make([dynamic]u8, context.temp_allocator)
+	h.limit = 4
+	testing.expect_value(t, query.write_bytes_base64(h, &limited, []u8{'f', 'o', 'o', 'b', 'a'}), query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+	h.limit = 0
 
 	hex, s := query.encode_hex(h, "\x00\xffAb")
 	testing.expect_value(t, s, query.Status.Ok)

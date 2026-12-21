@@ -7,16 +7,26 @@ import "stury:lib/schema/rules"
 // Lowers `shape Name { ... }` declarations directly to rules.Description and a compiled
 // schema_check.Plan owned by the Program.
 
+@(private = "file")
+MAX_SHAPE_NODES :: 65536
+
 @(private)
 Shape_Builder :: struct {
-	c:      ^Checker,
-	desc:   rules.Description,
-	offset: int,
-	failed: bool,
+	c:            ^Checker,
+	desc:         rules.Description,
+	offset:       int,
+	failed:       bool,
+	named_memo:   map[string]rules.Node_Index,
+	active_named: map[string]bool,
 }
 
 @(private)
 sb_add_node :: proc(b: ^Shape_Builder, node: rules.Node) -> rules.Node_Index {
+	if len(b.desc.nodes) >= MAX_SHAPE_NODES {
+		c_error(b.c, .Shape, b.offset, "shape exceeds maximum node count")
+		b.failed = true
+		return rules.NONE
+	}
 	idx := rules.Node_Index(len(b.desc.nodes))
 	_, err := append(&b.desc.nodes, node)
 	if err != nil {
@@ -85,17 +95,38 @@ sb_build_type :: proc(b: ^Shape_Builder, te: ^Type_Expr, depth: int, ignore_null
 		if te.is_inline {
 			idx = sb_build_object_fields(b, te.fields, te.open, te.offset, depth + 1)
 		} else {
-			named := shape_ast_find(b.c, te.name)
-			if named == nil {
-				c_error_parts(b.c, .Scope, te.offset, "unknown shape", "unknown shape type '", te.name, "'")
+			if b.active_named[te.name] {
+				c_error_parts(b.c, .Depth, te.offset, "recursive shape definition", "recursive shape '", te.name, "'")
 				b.failed = true
 				return rules.NONE
 			}
-			idx = sb_build_object_fields(b, named.fields, named.open, named.offset, depth + 1)
+			if cached, ok := b.named_memo[te.name]; ok {
+				idx = cached
+			} else {
+				named := shape_ast_find(b.c, te.name)
+				if named == nil {
+					c_error_parts(b.c, .Scope, te.offset, "unknown shape", "unknown shape type '", te.name, "'")
+					b.failed = true
+					return rules.NONE
+				}
+				if b.active_named == nil { b.active_named = make(map[string]bool, 8, b.c.alloc) }
+				b.active_named[te.name] = true
+				idx = sb_build_object_fields(b, named.fields, named.open, named.offset, depth + 1)
+				delete_key(&b.active_named, te.name)
+				if idx != rules.NONE && !b.failed {
+					if b.named_memo == nil { b.named_memo = make(map[string]rules.Node_Index, 8, b.c.alloc) }
+					b.named_memo[te.name] = idx
+				}
+			}
 		}
 	}
 	if idx == rules.NONE { return rules.NONE }
 	if te.nullable && !ignore_nullable {
+		if te.kind == .Named && !te.is_inline {
+			node := b.desc.nodes[idx]
+			node.kinds |= rules.Kinds{.Null}
+			return sb_add_node(b, node)
+		}
 		b.desc.nodes[idx].kinds |= rules.Kinds{.Null}
 	}
 	return idx
@@ -114,13 +145,14 @@ sb_build_object_fields :: proc(b: ^Shape_Builder, fields: []Shape_Field, open: b
 		b.failed = true
 		return rules.NONE
 	}
+	seen_fields := make(map[string]bool, len(fields), b.c.alloc)
+	defer delete(seen_fields)
 	for field, i in fields {
-		for j in 0 ..< i {
-			if fields[j].name == field.name {
-				c_error_parts(b.c, .Shape, field.offset, "duplicate shape field", "duplicate shape field '", field.name, "'")
-				b.failed = true
-				break
-			}
+		if seen_fields[field.name] {
+			c_error_parts(b.c, .Shape, field.offset, "duplicate shape field", "duplicate shape field '", field.name, "'")
+			b.failed = true
+		} else if seen_fields != nil {
+			seen_fields[field.name] = true
 		}
 		node := sb_build_type(b, field.type_expr, depth + 1)
 		if node == rules.NONE {
@@ -148,6 +180,10 @@ sb_build_object_fields :: proc(b: ^Shape_Builder, fields: []Shape_Field, open: b
 
 @(private = "file")
 compile_desc_plan :: proc(c: ^Checker, b: ^Shape_Builder, root: rules.Node_Index, before_errs: int, offset: int, label: string) -> (plan: check.Plan, ok: bool) {
+	defer {
+		delete(b.named_memo)
+		delete(b.active_named)
+	}
 	b.desc.root = root
 	if b.failed || len(c.errors) > before_errs || root == rules.NONE {
 		if len(c.errors) == before_errs {

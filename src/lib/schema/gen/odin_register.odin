@@ -50,7 +50,7 @@ Fragment_Literal :: struct {
 @(private = "file", optimization_mode = "favor_size")
 fragment_token :: proc(w: ^Fragment_Literal, kind: write.Token_Kind, text: string) -> write.Error {
 	if w.dialect {
-		w.dialect, w.asserts = false, text != "https://json-schema.org/draft/2020-12/schema"
+		w.dialect, w.asserts = false, text == jschema.DIALECT_URI
 		return nil
 	}
 	if kind == .Key && w.depth == 1 && text == "$schema" {
@@ -91,7 +91,7 @@ rules_on :: proc "contextless" (r: rules.Rules, kind: rules.Kind) -> (out: rules
 		out.minimum, out.maximum, out.multiple_of = r.minimum, r.maximum, r.multiple_of
 		out.exclusive_minimum, out.exclusive_maximum = r.exclusive_minimum, r.exclusive_maximum
 	case .String:
-		out.min_length, out.max_length, out.pattern, out.format, out.assert_format = r.min_length, r.max_length, r.pattern, r.format, r.assert_format
+		out.min_length, out.max_length, out.pattern, out.format, out.assert_format, out.format_foreign = r.min_length, r.max_length, r.pattern, r.format, r.assert_format, r.format_foreign
 	case .Bytes:
 		out.min_length, out.max_length = r.min_length, r.max_length
 	case .Array:
@@ -221,7 +221,7 @@ default_spelled :: proc(s: ^Source, owner, field, field_type: string, at: rules.
 	case:
 		value, held = scalar_literal(s, v, x)
 	}
-	if !held { odin_refuse(s, "default"); return }
+	if !held { return }
 	if strings.has_prefix(field_type, "^") {
 		s.factories = true
 		odin_put(&s.registers, "\tmodel.register_factory(reg, ", owner, ", ")
@@ -240,7 +240,8 @@ odin_operand_key :: proc(x: rules.Value, a: runtime.Allocator) -> string {
 	#partial switch rules.value_kind(x) {
 	case .String:
 		s, _, ok := rules.value_string(x, buf[:], a)
-		return strings.concatenate({"s", s if ok else ""}, a)
+		if !ok { return "" }
+		return strings.concatenate({"s", s}, a)
 	case .Number:
 		if digits, whole := default_number(x, "i64", buf[:], a); whole { return strings.concatenate({"n", digits}, a) }
 	case .True:
@@ -254,12 +255,7 @@ odin_operand_key :: proc(x: rules.Value, a: runtime.Allocator) -> string {
 @(private = "file", optimization_mode = "favor_size")
 scalar_literal :: proc(s: ^Source, v: Spelled, x: rules.Value) -> (string, bool) {
 	base := v.type
-	if v.decl >= 0 {
-		txt := s.decls[v.decl].text
-		if strings.has_prefix(txt, v.type) && strings.has_prefix(txt[len(v.type):], " :: distinct ") {
-			base = strings.trim_space(txt[len(v.type) + len(" :: distinct "):])
-		}
-	}
+	if v.decl >= 0 && s.decls[v.decl].base != "" { base = s.decls[v.decl].base }
 	b := strings.builder_make(s.a)
 	buf: [256]u8 = ---
 	kind := rules.value_kind(x)
@@ -267,8 +263,9 @@ scalar_literal :: proc(s: ^Source, v: Spelled, x: rules.Value) -> (string, bool)
 	case .String:
 		if base != "string" && base != "model.Email" { return "", false }
 		str, _, ok := rules.value_string(x, buf[:], s.a)
+		if !ok { return "", false }
 		odin_put(&b, v.type, "(")
-		odin_literal(&b, str if ok else "")
+		odin_literal(&b, str)
 		strings.write_byte(&b, ')')
 	case .Number:
 		text, held := default_number(x, base, buf[:], s.a)

@@ -55,6 +55,11 @@ Run :: struct {
 	empty_args_ready:    bool,
 	empty_sources:       query.Value,
 	empty_sources_ready: bool,
+	decls_slots:         []query.Value,
+	decls_seq:           []^Expr,
+	decls_checked:       bool,
+	decls_pure:          bool,
+	decls_cached:        bool,
 	join_caches:         [dynamic]^Join_Cache,
 }
 
@@ -318,6 +323,12 @@ run_release_heap_state :: proc(run: ^Run) {
 		run.empty_sources = query.ABSENT
 		run.empty_sources_ready = false
 	}
+	for &v in run.decls_slots {
+		if v.kind != .Absent { query.release(h, v); v = query.ABSENT }
+	}
+	if run.decls_slots != nil { delete(run.decls_slots, run.allocator); run.decls_slots = nil }
+	if run.decls_seq != nil { delete(run.decls_seq, run.allocator); run.decls_seq = nil }
+	run.decls_cached = false
 	for c in run.join_caches {
 		join_cache_destroy(c)
 	}
@@ -1225,6 +1236,14 @@ eval_call_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status)
 	return v, st
 }
 
+@(private = "file")
+scratch_slice :: proc(count: int, stack: []$T, alloc: runtime.Allocator) -> (out, heap: []T, ok: bool) {
+	if count <= len(stack) { return stack[:count], nil, true }
+	arr, err := make([]T, count, alloc)
+	if err != nil { return nil, nil, false }
+	return arr, arr, true
+}
+
 @(private)
 eval_def_args :: proc(
 	ctx: ^Eval_Ctx,
@@ -1241,24 +1260,12 @@ eval_def_args :: proc(
 	alloc := query.heap_allocator(ctx.h)
 	new_vals_stack: [32]query.Value
 	new_seqs_stack: [32]^Expr
-	new_vals_heap: []query.Value
-	new_seqs_heap: []^Expr
-	new_vals, new_seqs := new_vals_stack[:count], new_seqs_stack[:count]
-	if count > len(new_vals_stack) {
-		va, verr := make([]query.Value, count, alloc)
-		if verr != nil { return query.fail_memory(ctx.h) }
-		sa, serr := make([]^Expr, count, alloc)
-		if serr != nil {
-			delete(va, alloc)
-			return query.fail_memory(ctx.h)
-		}
-		new_vals_heap, new_seqs_heap = va, sa
-		new_vals, new_seqs = va, sa
-	}
-	defer {
-		if new_vals_heap != nil { delete(new_vals_heap, alloc) }
-		if new_seqs_heap != nil { delete(new_seqs_heap, alloc) }
-	}
+	new_vals, new_vals_heap, vok := scratch_slice(count, new_vals_stack[:], alloc)
+	if !vok { return query.fail_memory(ctx.h) }
+	defer if new_vals_heap != nil { delete(new_vals_heap, alloc) }
+	new_seqs, new_seqs_heap, sok := scratch_slice(count, new_seqs_stack[:], alloc)
+	if !sok { return query.fail_memory(ctx.h) }
+	defer if new_seqs_heap != nil { delete(new_seqs_heap, alloc) }
 	// Phase 1: evaluate every call argument in the caller's environment before mutating any param slot.
 	for i in 0 ..< count {
 		arg := call.args[i]
@@ -1329,7 +1336,7 @@ Ctx_Slots_Frame :: struct {
 }
 
 @(private)
-ctx_frame_save :: proc(ctx: ^Eval_Ctx, frame: ^Ctx_Slots_Frame) -> query.Status {
+ctx_frame_save :: proc(ctx: ^Eval_Ctx, frame: ^Ctx_Slots_Frame, save_seqs := true) -> query.Status {
 	alloc := query.heap_allocator(ctx.h)
 	frame^ = {}
 	if len(ctx.slots) > 0 {
@@ -1341,13 +1348,21 @@ ctx_frame_save :: proc(ctx: ^Eval_Ctx, frame: ^Ctx_Slots_Frame) -> query.Status 
 		}
 	}
 	if len(ctx.seq_exprs) > 0 {
-		seqs, qerr := make([]^Expr, len(ctx.seq_exprs), alloc)
-		if qerr != nil {
-			ctx_frame_destroy(ctx, frame)
-			return query.fail_memory(ctx.h)
+		need_seqs := save_seqs
+		if !need_seqs {
+			for s in ctx.seq_exprs {
+				if s != nil { need_seqs = true; break }
+			}
 		}
-		frame.seqs = seqs
-		copy(frame.seqs, ctx.seq_exprs)
+		if need_seqs {
+			seqs, qerr := make([]^Expr, len(ctx.seq_exprs), alloc)
+			if qerr != nil {
+				ctx_frame_destroy(ctx, frame)
+				return query.fail_memory(ctx.h)
+			}
+			frame.seqs = seqs
+			copy(frame.seqs, ctx.seq_exprs)
+		}
 	}
 	return .Ok
 }
@@ -1462,24 +1477,12 @@ eval_def_call :: proc(
 	alloc := query.heap_allocator(ctx.h)
 	old_vals_stack: [32]query.Value
 	old_seqs_stack: [32]^Expr
-	old_vals_heap: []query.Value
-	old_seqs_heap: []^Expr
-	old_vals, old_seqs := old_vals_stack[:count], old_seqs_stack[:count]
-	if count > len(old_vals_stack) {
-		va, verr := make([]query.Value, count, alloc)
-		if verr != nil { return query.ABSENT, false, query.fail_memory(ctx.h) }
-		sa, serr := make([]^Expr, count, alloc)
-		if serr != nil {
-			delete(va, alloc)
-			return query.ABSENT, false, query.fail_memory(ctx.h)
-		}
-		old_vals_heap, old_seqs_heap = va, sa
-		old_vals, old_seqs = va, sa
-	}
-	defer {
-		if old_vals_heap != nil { delete(old_vals_heap, alloc) }
-		if old_seqs_heap != nil { delete(old_seqs_heap, alloc) }
-	}
+	old_vals, old_vals_heap, vok := scratch_slice(count, old_vals_stack[:], alloc)
+	if !vok { return query.ABSENT, false, query.fail_memory(ctx.h) }
+	defer if old_vals_heap != nil { delete(old_vals_heap, alloc) }
+	old_seqs, old_seqs_heap, sok := scratch_slice(count, old_seqs_stack[:], alloc)
+	if !sok { return query.ABSENT, false, query.fail_memory(ctx.h) }
+	defer if old_seqs_heap != nil { delete(old_seqs_heap, alloc) }
 	bound := 0
 	if st := eval_def_args(ctx, decl, e, old_vals, old_seqs, &bound, override_idx, override_val); st != .Ok {
 		restore_def_args(ctx, decl, old_vals, old_seqs, bound)
@@ -1503,6 +1506,14 @@ eval_def_call :: proc(
 	}
 	v, st := eval_value_expr(ctx, decl.expr)
 	restore_def_args(ctx, decl, old_vals, old_seqs, bound)
+	if st == .Ok && decl.has_type && decl.type_expr != nil {
+		var_buf: [128]u8
+		lbl := fmt.bprintf(var_buf[:], "return value of '%s'", decl.name)
+		if tst := check_typed_value(ctx, v, decl.type_expr, decl.offset, lbl, emit_findings = ctx.check_findings != nil); tst != .Ok {
+			query.release(ctx.h, v)
+			return query.ABSENT, false, tst
+		}
+	}
 	if !stream {
 		return v, true, st
 	}
@@ -1547,18 +1558,10 @@ call_map_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status) {
 	}
 	n := len(e.args)
 	args_stack: [8]query.Value
-	args_heap: []query.Value
-	args: []query.Value
 	alloc := query.heap_allocator(ctx.h)
-	if n <= len(args_stack) {
-		args = args_stack[:n]
-	} else {
-		arr, aerr := make([]query.Value, n, alloc)
-		if aerr != nil { return false, query.fail_memory(ctx.h) }
-		args_heap = arr
-		args = args_heap
-		defer delete(args_heap, alloc)
-	}
+	args, args_heap, aok := scratch_slice(n, args_stack[:], alloc)
+	if !aok { return false, query.fail_memory(ctx.h) }
+	defer if args_heap != nil { delete(args_heap, alloc) }
 	if st := eval_builtin_args_with_override(ctx, e, args, map_idx, elem); st != .Ok {
 		return false, st
 	}
@@ -1606,7 +1609,6 @@ eval_builtin_args_with_override :: proc(
 	override_val := query.ABSENT,
 ) -> query.Status {
 	meta := builtin_meta(e.call_builtin)
-	seq_any := .Seq_Any in meta.flags
 	for i := 0; i < len(e.args); i += 1 {
 		if i == override_idx {
 			out[i] = query.retain(override_val)
@@ -1617,7 +1619,7 @@ eval_builtin_args_with_override :: proc(
 			for k in 0 ..< i { query.release(ctx.h, out[k]) }
 			return st
 		}
-		accepts_seq := seq_any || (i < 8 && ((meta.seq_mask >> u8(i)) & 1) != 0)
+		accepts_seq := builtin_arg_accepts_seq(meta, i)
 		if expr_is_seq_runtime(ctx, arg) {
 			if !accepts_seq {
 				for k in 0 ..< i { query.release(ctx.h, out[k]) }
@@ -1712,18 +1714,10 @@ eval_builtin_call :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Statu
 	}
 	n := len(e.args)
 	args_stack: [8]query.Value
-	args_heap: []query.Value
-	args: []query.Value
 	alloc := query.heap_allocator(ctx.h)
-	if n <= len(args_stack) {
-		args = args_stack[:n]
-	} else {
-		arr, aerr := make([]query.Value, n, alloc)
-		if aerr != nil { return query.ABSENT, query.fail_memory(ctx.h) }
-		args_heap = arr
-		args = args_heap
-		defer delete(args_heap, alloc)
-	}
+	args, args_heap, aok := scratch_slice(n, args_stack[:], alloc)
+	if !aok { return query.ABSENT, query.fail_memory(ctx.h) }
+	defer if args_heap != nil { delete(args_heap, alloc) }
 	if st := eval_builtin_args(ctx, e, args); st != .Ok {
 		return query.ABSENT, st
 	}
@@ -1859,9 +1853,9 @@ check_typed_value :: proc(
 		return report_scalar_mismatch(ctx, v, te, offset, label, emit_findings)
 	}
 	limit := min(len(sink.entries), MAX_TYPE_ERRORS if emit_findings else 1)
-	more_n := min(len(sink.entries), 8) - 1
+	more_n := len(sink.entries) - 1
 	for ce in sink.entries[:limit] {
-		actual_v, has_actual := query.walk_value_steps(ctx.h, v, ce.path)
+		actual_v, has_actual := query.walk_value_steps(ctx.h, v, ce.path) or_return
 		defer if has_actual { query.release(ctx.h, actual_v) }
 		actual_t := type_name_of(ctx, actual_v) if has_actual else ""
 		msg, merr := schema_check.error_message(ce, alloc, actual_t)

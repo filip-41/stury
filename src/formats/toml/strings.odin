@@ -7,6 +7,7 @@ import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // The strings, keys and comments of a TOML text: their scanners, which judge every byte, and the decoding of their
@@ -15,7 +16,7 @@ import "stury:lib/core/tape"
 
 // TOML-private spelling bit (bit 14, shared with date kind bits on unquoted dated tokens): set only together with
 // `tape.SPELLING_QUOTED` on basic double-quoted strings whose span contains only printable ASCII `0x20..0x7E`
-// excluding `"` and `\`, so `toml.write` can memcpy `doc.src[lo-1:][:n+2]` verbatim.
+// excluding `"` and `\`, so `toml.write` (and `write_fast.odin`) can memcpy `doc.src[lo-1:][:n+2]` verbatim.
 @(private = "file")
 SPELLING_CLEAN :: u16(1) << 14
 
@@ -38,11 +39,6 @@ string_spelling :: #force_inline proc "contextless" (style: tape.Style, decodes:
 	return s
 }
 
-@(private)
-style_of :: #force_inline proc "contextless" (spelling: u16) -> tape.Style {
-	return tape.Style(u16(tape.Style.Plain) + (spelling & tape.TEXT_STYLE) >> tape.TEXT_STYLE_SHIFT)
-}
-
 // Whether `b` is a byte a string or comment may hold as it is: not a control character other than tab, and not DEL.
 @(private = "file")
 plain_byte :: #force_inline proc "contextless" (b: u8) -> bool {
@@ -51,20 +47,20 @@ plain_byte :: #force_inline proc "contextless" (b: u8) -> bool {
 
 // Steps over the UTF-8 character at `i`, whose lead is at least 0x80. Returns the byte past it, or the fault.
 @(private = "file")
-utf8_step :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, v: Verdict) {
+utf8_step :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, v: hook.Walk_Result) {
 	base := raw_data(src)
 	q, step := kernel.utf8_step(base[i:], base[len(src):])
 	switch step {
 	case .Ok:        return intrinsics.ptr_sub(q, base), 0
-	case .Truncated: return len(src), bad(len(src), .Truncated, .Cut_Utf8)
-	case .Ill:       return i, bad(i, .Bad_Char, .Invalid_Utf8)
+	case .Truncated: return len(src), hook.bad(len(src), .Truncated, Detail.Cut_Utf8)
+	case .Ill:       return i, hook.bad(i, .Bad_Char, Detail.Invalid_Utf8)
 	}
-	return i, bad(i, .Bad_Char, .Invalid_Utf8)
+	return i, hook.bad(i, .Bad_Char, Detail.Invalid_Utf8)
 }
 
 // Scans a comment whose `#` is at `i`. Returns the first byte past its text, the line end, or the fault.
 @(private)
-scan_comment :: proc "contextless" (src: []u8, i: int) -> (end: int, v: Verdict) #no_bounds_check {
+scan_comment :: proc "contextless" (src: []u8, i: int) -> (end: int, v: hook.Walk_Result) #no_bounds_check {
 	k := i + 1
 	for k < len(src) {
 		k = plain_run(src, k, 0)
@@ -86,63 +82,67 @@ scan_comment :: proc "contextless" (src: []u8, i: int) -> (end: int, v: Verdict)
 		if b == '\n' || b == '\r' && k + 1 < len(src) && src[k + 1] == '\n' {
 			return k, 0
 		}
-		return k, bad(k, .Bad_Char, .Lone_Cr if b == '\r' else .Control_Char)
+		return k, hook.bad(k, .Bad_Char, Detail.Lone_Cr if b == '\r' else Detail.Control_Char)
 	}
 	return k, 0
 }
 
-// The value of the `count` hex digits at `i`, false at the first byte that is none, which `at` names.
-@(private)
-hex_run :: #force_inline proc "contextless" (src: []u8, i, count: int) -> (r: u32, at: int, ok: bool) #no_bounds_check {
-	for k in i ..< i + count {
-		if k >= len(src) {
-			return 0, k, false
-		}
-		d := spell.HEX_NIBBLE[src[k]]
-		if d == 0xff {
-			return 0, k, false
-		}
-		r = r << 4 | u32(d)
-	}
-	return r, i + count, true
+@(private = "file", rodata)
+ESCAPE_CHAR := [256]u8{
+	'b'  = 8,
+	't'  = '\t',
+	'n'  = '\n',
+	'f'  = 12,
+	'r'  = '\r',
+	'"'  = '"',
+	'\\' = '\\',
 }
 
 // Judges the escape whose backslash is at `i` in a basic string. Returns the byte past it.
 @(private = "file")
-scan_escape :: proc "contextless" (src: []u8, i: int, v11: bool) -> (next: int, v: Verdict) #no_bounds_check {
+scan_escape :: proc "contextless" (src: []u8, i: int, v11: bool) -> (next: int, v: hook.Walk_Result) #no_bounds_check {
 	if i + 1 >= len(src) {
-		return len(src), bad(len(src), .Truncated, .Open_String)
+		return len(src), hook.bad(len(src), .Truncated, Detail.Open_String)
 	}
 	c := src[i + 1]
+	if ESCAPE_CHAR[c] != 0 || (c == 'e' && v11) {
+		return i + 2, 0
+	}
 	count: int
 	switch c {
-	case 'b', 't', 'n', 'f', 'r', '"', '\\': return i + 2, 0
-	case 'e':
-		if v11 {
-			return i + 2, 0
-		}
-		return i + 1, bad(i + 1, .Bad_Escape, .None)
 	case 'x':
 		if !v11 {
-			return i + 1, bad(i + 1, .Bad_Escape, .None)
+			return i + 1, hook.bad(i + 1, .Bad_Escape, Detail.None)
 		}
 		count = 2
 	case 'u': count = 4
 	case 'U': count = 8
-	case:     return i + 1, bad(i + 1, .Bad_Escape, .None)
+	case:     return i + 1, hook.bad(i + 1, .Bad_Escape, Detail.None)
 	}
-	r, at, ok := hex_run(src, i + 2, count)
+	r, at, ok := spell.hex_run(src, i + 2, count)
 	if !ok {
-		return at, bad(at, .Bad_Escape, .None) if at < len(src) else bad(at, .Truncated, .Open_String)
+		return at, hook.bad(at, .Bad_Escape, Detail.None) if at < len(src) else hook.bad(at, .Truncated, Detail.Open_String)
 	}
 	if r > 0x10ffff || r >= 0xd800 && r < 0xe000 {
-		return i + 1, bad(i + 1, .Bad_Escape, .Bad_Codepoint)
+		return i + 1, hook.bad(i + 1, .Bad_Escape, Detail.Bad_Codepoint)
 	}
 	return i + 2 + count, 0
 }
 
+@(private)
+toml_word_stops :: #force_inline proc "contextless" (x: u64, $quote: u8) -> u64 {
+	m := ((x - 0x20 * kernel.SWAR_ONES) & ~x & kernel.SWAR_HIGH) | kernel.swar_has_zero(x ~ 0x7f * kernel.SWAR_ONES) | (x & kernel.SWAR_HIGH)
+	when quote != 0 {
+		m |= kernel.swar_has_zero(x ~ u64(quote) * kernel.SWAR_ONES)
+	}
+	when quote == '"' {
+		m |= kernel.swar_has_zero(x ~ u64('\\') * kernel.SWAR_ONES)
+	}
+	return m
+}
+
 when !kernel.NO_SIMD {
-	@(private = "file")
+	@(private)
 	plain_stops16 :: #force_inline proc "contextless" (v: #simd[16]u8, $quote: u8) -> #simd[16]u8 {
 		V :: #simd[16]u8
 		stops := kernel.control_or_high(v, true)
@@ -156,8 +156,8 @@ when !kernel.NO_SIMD {
 	}
 }
 
-// Advances `k` over printable ASCII bytes (`0x20..0x7E` excluding `quote`, and `\` when `quote == '"'`) using
-// 64-byte SIMD bulk chunks (4x16 B ORed) followed by 16-byte SIMD and tail scalar checks.
+// Advances `k` over printable ASCII bytes (`0x20..0x7E` excluding `quote`, and `\` when `quote == '"'`).
+// Uses 64-byte SIMD bulk chunks followed by 16-byte SIMD and tail scalar checks.
 // Returns the index of the first stop byte (or `len(src)`).
 @(private = "file")
 plain_run :: #force_inline proc "contextless" (src: []u8, k0: int, $quote: u8) -> int #no_bounds_check {
@@ -193,18 +193,8 @@ plain_run :: #force_inline proc "contextless" (src: []u8, k0: int, $quote: u8) -
 			}
 		}
 	} else when ODIN_ENDIAN == .Little {
-		word_stops :: #force_inline proc "contextless" (x: u64) -> u64 {
-			m := ((x - 0x20 * kernel.SWAR_ONES) & ~x & kernel.SWAR_HIGH) | kernel.swar_has_zero(x ~ 0x7f * kernel.SWAR_ONES) | (x & kernel.SWAR_HIGH)
-			when quote != 0 {
-				m |= kernel.swar_has_zero(x ~ u64(quote) * kernel.SWAR_ONES)
-			}
-			when quote == '"' {
-				m |= kernel.swar_has_zero(x ~ u64('\\') * kernel.SWAR_ONES)
-			}
-			return m
-		}
 		for k + 8 <= n {
-			if m := word_stops(kernel.load8(p[k:])); m != 0 {
+			if m := toml_word_stops(kernel.load8(p[k:]), quote); m != 0 {
 				return k + int(intrinsics.count_trailing_zeros(m) >> 3)
 			}
 			k += 8
@@ -224,7 +214,7 @@ plain_run :: #force_inline proc "contextless" (src: []u8, k0: int, $quote: u8) -
 // Returns the byte past its closing quote, whether it holds an escape, and whether every content byte is clean
 // printable ASCII (`0x20..0x7E` excluding `"` and `\`).
 @(private)
-scan_string :: proc "contextless" (src: []u8, i: int, v11: bool, $LITERAL: bool) -> (end: int, escaped: bool, clean_ascii: bool, v: Verdict) #no_bounds_check {
+scan_string :: proc "contextless" (src: []u8, i: int, v11: bool, $LITERAL: bool) -> (end: int, escaped: bool, clean_ascii: bool, v: hook.Walk_Result) #no_bounds_check {
 	Q :: u8('\'') when LITERAL else u8('"')
 	k := i + 1
 	clean_ascii = true
@@ -244,14 +234,14 @@ scan_string :: proc "contextless" (src: []u8, i: int, v11: bool, $LITERAL: bool)
 			return k, escaped, false, v
 		}
 	}
-	return k, escaped, false, bad(k, .Truncated, .Open_String)
+	return k, escaped, false, hook.bad(k, .Truncated, Detail.Open_String)
 }
 
 // Judges the byte at `k` of a string on one line, which is no closing quote and which a run of plain bytes stopped at,
 // or a text's last bytes. Returns the byte past it, and whether it began an escape, which a literal string reads as a
 // plain byte.
 @(private = "file")
-string_step :: #force_no_inline proc "contextless" (src: []u8, k: int, v11: bool, $LITERAL: bool) -> (next: int, escaped: bool, v: Verdict) #no_bounds_check {
+string_step :: #force_no_inline proc "contextless" (src: []u8, k: int, v11: bool, $LITERAL: bool) -> (next: int, escaped: bool, v: hook.Walk_Result) #no_bounds_check {
 	b := src[k]
 	switch {
 	case b == '\\' && !LITERAL:
@@ -263,9 +253,9 @@ string_step :: #force_no_inline proc "contextless" (src: []u8, k: int, v11: bool
 	case plain_byte(b):
 		return k + 1, false, 0
 	case b == '\n' || b == '\r':
-		return k, false, bad(k, .Bad_Char, .Line_End_In_String)
+		return k, false, hook.bad(k, .Bad_Char, Detail.Line_End_In_String)
 	}
-	return k, false, bad(k, .Bad_Char, .Control_Char)
+	return k, false, hook.bad(k, .Bad_Char, Detail.Control_Char)
 }
 
 // The length of the run of byte `q` at `i`.
@@ -279,13 +269,13 @@ quote_run :: #force_inline proc "contextless" (src: []u8, i: int, q: u8) -> int 
 }
 
 // Judges the line end at `i`, LF or CR LF. Returns the byte past it, or the fault for a CR no LF follows.
-@(private = "file")
-line_end :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, v: Verdict) #no_bounds_check {
+@(private)
+line_end :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, v: hook.Walk_Result) #no_bounds_check {
 	if src[i] == '\r' {
 		if i + 1 < len(src) && src[i + 1] == '\n' {
 			return i + 2, 0
 		}
-		return i, bad(i, .Bad_Char, .Lone_Cr)
+		return i, hook.bad(i, .Bad_Char, Detail.Lone_Cr)
 	}
 	return i + 1, 0
 }
@@ -293,7 +283,7 @@ line_end :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, 
 // Scans a multi-line string whose opening quotes are at `i`. A run of three to five quotes ends it, and the quotes
 // before the last three belong to the text. Uses `plain_run` to bulk-skip printable ASCII runs.
 @(private)
-scan_multiline :: proc "contextless" (src: []u8, i: int, $LITERAL: bool, v11: bool) -> (end: int, escaped: bool, v: Verdict) #no_bounds_check {
+scan_multiline :: proc "contextless" (src: []u8, i: int, $LITERAL: bool, v11: bool) -> (end: int, escaped: bool, v: hook.Walk_Result) #no_bounds_check {
 	q :: u8('\'') when LITERAL else u8('"')
 	k := i + 3
 	for k < len(src) {
@@ -307,7 +297,7 @@ scan_multiline :: proc "contextless" (src: []u8, i: int, $LITERAL: bool, v11: bo
 			run := quote_run(src, k, q)
 			if run >= 3 {
 				if run > 5 {
-					return k + 5, escaped, bad(k + 5, .Bad_Char, .Bad_Quotes)
+					return k + 5, escaped, hook.bad(k + 5, .Bad_Char, Detail.Bad_Quotes)
 				}
 				return k + run, escaped, 0
 			}
@@ -353,10 +343,10 @@ scan_multiline :: proc "contextless" (src: []u8, i: int, $LITERAL: bool, v11: bo
 				return k, escaped, v
 			}
 		case:
-			return k, escaped, bad(k, .Bad_Char, .Control_Char)
+			return k, escaped, hook.bad(k, .Bad_Char, Detail.Control_Char)
 		}
 	}
-	return k, escaped, bad(k, .Truncated, .Open_String)
+	return k, escaped, hook.bad(k, .Truncated, Detail.Open_String)
 }
 
 // The span of the text of the string whose quotes run from `lo` to `end`: past its opening quotes and, for a multi-line
@@ -378,11 +368,11 @@ string_text :: #force_inline proc "contextless" (src: []u8, lo, end: int, multi:
 // The quote bytes before and after the span of string or quoted key `t`, and before them a multi-line string's line
 // end that its text leaves out. A bare key and a date-time have none.
 @(private)
-bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) #no_bounds_check {
+bounds :: #force_inline proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) #no_bounds_check {
 	if t.kind != .String || t.spelling & tape.SPELLING_QUOTED == 0 {
 		return 0, 0
 	}
-	if style_of(t.spelling) < .Multiline_Double {
+	if tape.text_style(t.spelling) < .Multiline_Double {
 		return 1, 1
 	}
 	head = 3
@@ -397,18 +387,14 @@ bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) #no_
 @(private)
 escape_at :: #force_inline proc "contextless" (s: []u8, i, hi: int) -> (r: rune, next: int, spells: bool) {
 	c := s[i + 1]
+	if ch := ESCAPE_CHAR[c]; ch != 0 {
+		return rune(ch), i + 2, true
+	}
 	switch c {
-	case 'b':  return 8, i + 2, true
-	case 't':  return '\t', i + 2, true
-	case 'n':  return '\n', i + 2, true
-	case 'f':  return 12, i + 2, true
-	case 'r':  return '\r', i + 2, true
-	case 'e':  return 0x1b, i + 2, true
-	case '"':  return '"', i + 2, true
-	case '\\': return '\\', i + 2, true
+	case 'e': return 0x1b, i + 2, true
 	case 'x', 'u', 'U':
 		count := 2 if c == 'x' else 4 if c == 'u' else 8
-		u, _, _ := hex_run(s, i + 2, count)
+		u, _, _ := spell.hex_run(s, i + 2, count)
 		return rune(u), i + 2 + count, true
 	}
 	k := i + 1
@@ -443,12 +429,6 @@ text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape
 		}
 	}
 	return string(buf[:w]), true
-}
-
-// The bytes of a buffer that hold the text of scalar `t`: its span, as no escape decodes to more bytes than it spells.
-@(private)
-decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	return int(t.n)
 }
 
 // The read position in the text a string or key token reads as, for `text_byte`.

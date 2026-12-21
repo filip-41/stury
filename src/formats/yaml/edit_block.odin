@@ -7,7 +7,7 @@ import "stury:lib/ops/edit"
 // YAML block container deltas, reordering, and regrouping.
 
 @(private)
-apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[dynamic]Handle) -> Edit_Error {
+apply_container_delta :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, stack: ^[dynamic]edit.Handle) -> edit.Error {
 	c, d := u32(n.base), n.delta
 	if d == nil { return queue_child_edits(cx, c, stack) }
 	if cx.flags[c] & {.Flow, .Bracket} == {.Flow} {
@@ -18,29 +18,14 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 	items := items_of(cx, c) or_return
 	is_obj := cx.doc.nodes[c].kind == .Object
 	removed := make([]bool, len(items), cx.a) or_return
-
-	if is_obj && len(d.deleted_keys) > 0 {
-		del_keys := make(map[string]struct{}, len(d.deleted_keys), cx.a) or_return
-		for dk in d.deleted_keys { if _, merr := map_insert(&del_keys, dk, struct{}{}); merr != nil { return merr } }
-		for it, idx in items {
-			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
-			if tk_tmp.text in del_keys { removed[idx] = true }
-		}
-	} else if !is_obj {
-		for di in d.deleted_indices { if int(di) < len(items) { removed[di] = true } }
-	}
-
-	renames: map[string]string
-	if is_obj && len(d.renamed_members) > 0 {
-		renames = make(map[string]string, len(d.renamed_members), cx.a) or_return
-		for r in d.renamed_members { if _, merr := map_insert(&renames, r.old_key, r.new_key); merr != nil { return merr } }
-	}
+	mark_deleted_items(cx, items, d, removed, is_obj) or_return
+	renames := build_rename_map(cx, d.renamed_members[:]) or_return if is_obj && len(d.renamed_members) > 0 else nil
 
 	has_del := false
 	for it, idx in items {
 		if removed[idx] {
 			has_del = true
-			if it.key != NIL {
+			if it.key != u32(tape.NO_NODE) {
 				unshare_or_refuse_subtree_anchors(cx, it.key, "deleting an anchored YAML key with live aliases requires reflow") or_return
 				cx.dead[it.key] = true
 			}
@@ -49,23 +34,24 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 			continue
 		}
 		if len(renames) > 0 {
-			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
-			if new_k, has_ren := renames[tk_tmp.text]; has_ren {
-				if frozen_of(cx, it.key) == .Anchored {
-					if cx.opts.edit_anchors {
-						unfreeze_anchor_in_place(cx, it.key)
-					} else if cx.opts.reflow {
-						unshare_anchor(cx, it.key) or_return
-					} else {
-						return edit.refuse(.Anchor_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow", cx.lo[it.key])
+			kn := cx.doc.nodes[it.key]
+			if kn.kind == .String || kn.kind == .Plain {
+				tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+				if new_k, has_ren := renames[tk_tmp.text]; has_ren {
+					if frozen_of(cx, it.key) == .Anchored {
+						if cx.opts.edit_anchors {
+							unfreeze_anchor_in_place(cx, it.key)
+						} else if cx.opts.reflow {
+							unshare_anchor(cx, it.key) or_return
+						} else {
+							return edit.refuse(.Anchor_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow", cx.lo[it.key])
+						}
 					}
+					set_key(cx, it.key, new_k) or_return
 				}
-				set_key(cx, it.key, new_k) or_return
 			}
 		}
-		if ch, has := cx.ov.by_base[tape.Node_Index(it.value)]; has {
-			if cn, ok := edit.get_node(cx.ov, ch); ok && cn.has_edits { append(stack, ch) or_return }
-		}
+		if _, ch, ok := edited_node(cx, it.value); ok { append(stack, ch) or_return }
 	}
 
 	ins_count := len(d.inserted_members) if is_obj else len(d.inserted_elems)
@@ -80,17 +66,18 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 	}
 
 	if .Bracket in cx.flags[c] { return regroup_flow(cx, h, n, c, items, removed, d, has_order) }
-	if has_order { return reorder_block(cx, h, n, c, items, removed, d) }
+	if has_order { return reorder_block(cx, h, n, c, items, removed, d, has_del) }
 	return regroup_block(cx, c, items, removed, d)
 }
 
 @(private)
-spell_inserted_value :: proc(cx: ^Cx, ins_h: Handle) -> (out: []u8, err: Edit_Error) {
+spell_inserted_value :: proc(cx: ^Cx, ins_h: edit.Handle) -> (out: []u8, err: edit.Error) {
 	cn, ok := edit.get_node(cx.ov, ins_h)
 	if !ok { return nil, edit.refuse(.Bad_Handle, "invalid inserted handle") }
+	validate_overlay_comments(cx.ov, ins_h) or_return
 	if cn.state == .Replaced && cn.val.kind == .Raw {
 		raw := transmute([]u8)cn.val.text
-		validate_raw_value(raw, cx.spec, cx.yaml_opts, cx.a) or_return
+		_ = validate_raw_value(raw, cx.spec, cx.yaml_opts, cx.a) or_return
 		return raw, nil
 	}
 	b := make([dynamic]u8, 0, 64, cx.a) or_return
@@ -102,7 +89,7 @@ spell_inserted_value :: proc(cx: ^Cx, ins_h: Handle) -> (out: []u8, err: Edit_Er
 // Splits leading `#` comment lines (emitted by root-comment materialization) off an inserted
 // value's text. The caller places the first line at the item column; the remaining lines need the
 // item column pre-indented because a block sequence's `- ` follows the comments.
-@(private)
+@(private = "file")
 split_leading_comments :: proc(text: []u8) -> (head, rest: []u8) {
 	i := 0
 	for i < len(text) {
@@ -161,7 +148,7 @@ base_subtree_has_comment :: proc(cx: ^Cx, bn: tape.Node_Index, skip_root_kinds: 
 }
 
 @(private = "file")
-inserted_has_comment_depth :: proc(cx: ^Cx, ins_h: Handle, depth: int) -> bool {
+inserted_has_comment_depth :: proc(cx: ^Cx, ins_h: edit.Handle, depth: int) -> bool {
 	if depth > 256 {
 		return true
 	}
@@ -183,6 +170,8 @@ inserted_has_comment_depth :: proc(cx: ^Cx, ins_h: Handle, depth: int) -> bool {
 	switch n.state {
 	case .Replaced:
 		#partial switch n.val.kind {
+		case .Raw:
+			return has_yaml_comment(transmute([]u8)n.val.text)
 		case .Array:
 			for eh in n.elems {
 				if inserted_has_comment_depth(cx, eh, depth + 1) {
@@ -224,12 +213,12 @@ inserted_has_comment_depth :: proc(cx: ^Cx, ins_h: Handle, depth: int) -> bool {
 // Flow collections cannot hold comments between their items, so the flow composer refuses such an
 // insert instead of emitting invalid YAML.
 @(private)
-inserted_has_comment :: proc(cx: ^Cx, ins_h: Handle) -> bool {
+inserted_has_comment :: proc(cx: ^Cx, ins_h: edit.Handle) -> bool {
 	return inserted_has_comment_depth(cx, ins_h, 0)
 }
 
 @(private = "file")
-block_insert_text :: proc(cx: ^Cx, key: string, is_obj: bool, vt: []u8, col: int) -> (out: []u8, err: Edit_Error) {
+block_insert_text :: proc(cx: ^Cx, key: string, is_obj: bool, vt: []u8, col: int) -> (out: []u8, err: edit.Error) {
 	head, rest := split_leading_comments(vt)
 	if len(head) == 0 {
 		return member_text(cx, key, vt, is_obj, col)
@@ -264,7 +253,7 @@ block_insert_text :: proc(cx: ^Cx, key: string, is_obj: bool, vt: []u8, col: int
 }
 
 @(private = "file")
-spell_block_insert :: proc(cx: ^Cx, d: ^edit.Container_Delta, is_obj: bool, ins_idx, col: int) -> (text: []u8, at: int, err: Edit_Error) {
+spell_block_insert :: proc(cx: ^Cx, d: ^edit.Container_Delta, is_obj: bool, ins_idx, col: int) -> (text: []u8, at: int, err: edit.Error) {
 	if is_obj {
 		ins := d.inserted_members[ins_idx]
 		vt := spell_inserted_value(cx, ins.value) or_return
@@ -276,8 +265,7 @@ spell_block_insert :: proc(cx: ^Cx, d: ^edit.Container_Delta, is_obj: bool, ins_
 }
 
 @(private = "file")
-reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta) -> Edit_Error {
-	if len(d.order) == 0 { return regroup_block(cx, c, items, removed, d) }
+reorder_block :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta, has_del: bool) -> edit.Error {
 	src, count_base, is_obj := cx.src, len(items), cx.doc.nodes[c].kind == .Object
 	if count_base == 0 {
 		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "reordering empty YAML block container requires reflow", cx.lo[c]) }
@@ -298,10 +286,6 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 		if j + 1 < count_base { hi[j] = min(hi[j], lo[j + 1]) }
 	}
 
-	has_del := false
-	for r in removed {
-		if r { has_del = true; break }
-	}
 	surv: [dynamic]int
 	if has_del {
 		surv = make([dynamic]int, 0, count_base, cx.a) or_return
@@ -385,26 +369,25 @@ blank_or_block_start :: proc "contextless" (cx: ^Cx, c: u32, run_start: u64) -> 
 	if run_start == 0 { return true }
 	prev_ls := yaml_line_start(src, run_start - 1)
 	if c != 0 && prev_ls < yaml_line_start(src, cx.lo[c]) { return true }
-	for i := prev_ls; i < run_start; i += 1 {
-		b := src[i]
-		if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
-	}
-	return true
+	return src[run_start - 1] == '\n' && blank_line(src, prev_ls)
 }
 
 @(private = "file")
-regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta) -> Edit_Error {
+regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta) -> edit.Error {
 	src, num_items, is_obj := cx.src, len(items), cx.doc.nodes[c].kind == .Object
+	if num_items == 0 {
+		return edit.refuse(.Layout_Reflow_Needed, "editing empty YAML block container requires reflow", cx.lo[c])
+	}
 	left := num_items
 	for r in removed { left -= int(r) }
-	col := column_of(src, items[0].start) if num_items > 0 else 0
-	compact := num_items > 0 && !yaml_first_on_line(src, items[0].start)
+	col := column_of(src, items[0].start)
+	compact := !yaml_first_on_line(src, items[0].start)
 	ins_n := len(d.inserted_members) if is_obj else len(d.inserted_elems)
 
 	if left == 0 && ins_n == 0 {
 		p := cx.parent[c]
-		if hh := yaml_line_start(src, head_of(cx, items, 0)); (p == NIL || cx.doc.nodes[p].kind != .Object) && !compact && hh < yaml_line_start(src, items[0].start) {
-			add_splice(cx, hh, yaml_line_start(src, items[0].start), nil, tape.Node_Index(c), false) or_return
+		if hh := yaml_line_start(src, head_of(cx, items, 0)); (p == u32(tape.NO_NODE) || cx.doc.nodes[p].kind != .Object) && !compact && hh < yaml_line_start(src, items[0].start) {
+			edit.push_splice(cx.splices, hh, yaml_line_start(src, items[0].start), nil, tape.Node_Index(c)) or_return
 		}
 		return place(cx, c, transmute([]u8)string("{}" if is_obj else "[]"), {form = .Inline}, false)
 	}
@@ -425,7 +408,7 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 		if num_items > 1 { _, has_gap_c = first_comment_line(src, items[0].end, items[1].start) }
 		joined = num_items > 1 && !removed[1] && head_of(cx, items, 1) == items[1].start && !has_at_1 && !has_gap_c
 		if joined {
-			add_splice(cx, items[0].start, items[1].start, nil, tape.Node_Index(c), false) or_return
+			edit.push_splice(cx.splices, items[0].start, items[1].start, nil, tape.Node_Index(c)) or_return
 		} else {
 			q := items[0].end
 			if q > 0 && src[q - 1] == '\n' {
@@ -434,7 +417,7 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 			} else {
 				q = content_end(src, q)
 			}
-			add_splice(cx, lead_end(src, items[0].start), q, nil, tape.Node_Index(c), false) or_return
+			edit.push_splice(cx.splices, edit.trim_left_hws(src, items[0].start), q, nil, tape.Node_Index(c)) or_return
 		}
 	}
 	run_start, run_end := u64(0), u64(0)
@@ -458,7 +441,7 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 		}
 		run_end = del_hi
 		has_run = del_hi == next_slot
-		add_splice(cx, from, del_hi, nil, tape.Node_Index(c), false) or_return
+		edit.push_splice(cx.splices, from, del_hi, nil, tape.Node_Index(c)) or_return
 	}
 	for idx := 0; idx < len(sorted_ins); {
 		at := sorted_ins[idx].at
@@ -469,7 +452,7 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 				append_eol_indent(cx, &b, col) or_return
 				idx += 1
 			}
-			add_splice(cx, items[0].start, items[0].start, b[:], tape.Node_Index(c), false) or_return
+			edit.push_splice(cx.splices, items[0].start, items[0].start, b[:], tape.Node_Index(c)) or_return
 			continue
 		}
 		pos := slot_at(cx, items, 1 if (at == 0 && compact) else at, compact)
@@ -485,7 +468,7 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 			}
 			idx += 1
 		}
-		add_splice(cx, pos, pos, b[:], tape.Node_Index(c), false, end_insert = at == num_items) or_return
+		edit.push_splice(cx.splices, pos, pos, b[:], tape.Node_Index(c), end_insert = at == num_items) or_return
 	}
 	return nil
 }

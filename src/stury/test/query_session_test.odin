@@ -383,4 +383,19 @@ jsonpath_spine_parallel_parity_and_formats :: proc(t: ^testing.T) {
 		testing.expect(t, d_neg.kind != .Spine_Parallel, "negative-index prefix must stay non-spine")
 		testing.expect_value(t, p_neg, s_neg)
 	}
+	// G234-F02/F03: per-error e.src + e.file + ascending cursor in jq_compile_error_message.
+	errs := [2]jq.Compile_Error{
+		{msg = "e1", file = "m.jq", src = "a\nb", loc = {start = 2}, kind = .Located},
+		{msg = "e2", file = "m.jq", src = "a\nb", loc = {start = 3}, kind = .Located},
+	}
+	dmsg := stury.jq_compile_error_message(errs[:], context.allocator, "ignored")
+	defer delete(dmsg)
+	testing.expect_value(t, dmsg, "m.jq:2:1: e1; m.jq:2:2: e2")
+	// G210-F03: $ENV defaults to {} even when build_config == "".
+	ep, eerrs := stury.jq_compile(`$ENV`)
+	testing.expect_value(t, len(eerrs), 0); defer stury.jq_destroy(ep)
+	ecol: Test_Collect; defer test_collect_destroy(&ecol)
+	eres := stury.jq_run(ep, transmute([]u8)string(`null`), json.Spec.Json, test_emit, &ecol)
+	defer stury.query_result_destroy(&eres)
+	assert_items_equal(t, ecol.items[:], {`{}`})
 }

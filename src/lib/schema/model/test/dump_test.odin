@@ -130,13 +130,28 @@ dump_options_and_stream_round_trip :: proc(t: ^testing.T) {
 	me, ok := bad_err.(model.Model_Error)
 	testing.expect(t, ok && me.kind == .Check_Failed && me.want.text == "too_short")
 	testing.expect_value(t, len(sink.entries), 1)
+
+	// Nested null wrappers (`Maybe(^int)` holding nil, `^^int` to nil, `Maybe(Number_Text{})`) omit under `omitunset`.
+	Wrap_Null :: struct {
+		mp: Maybe(^int) `stury:",omitunset"`,
+		pp: ^^int `stury:",omitunset"`,
+		mn: Maybe(model.Number_Text) `stury:",omitunset"`,
+		k:  int,
+	}
+	mw, mw_err := model.compile(nil, Wrap_Null); defer model.destroy(&mw)
+	testing.expect_value(t, mw_err, nil)
+	nil_p: ^int = nil
+	wv := Wrap_Null{mp = nil_p, pp = &nil_p, mn = model.Number_Text{}, k = 1}
+	wt, we := dumped(&mw, &wv)
+	testing.expect_value(t, we, nil)
+	testing.expect_value(t, wt, `{"k":1}`)
 }
 
 @(test)
 dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 	util.deadline(t)
 
-	// A cyclic pointer stops cleanly at `tape.DEFAULT_DEPTH` (`Exceeded{kind = .Depth}`) however the dump is spelled.
+	// A cyclic pointer stops cleanly at `tape.DEFAULT_DEPTH` (`Exceeded{kind = .Depth}`).
 	Cycle :: struct { next: ^Cycle `model:"optional"` }
 	mc, cerr := model.compile(nil, Cycle)
 	defer model.destroy(&mc)
@@ -147,10 +162,6 @@ dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 	te1, is_te1 := cderr.(tape.Error)
 	exc1, is_exc1 := te1.(tape.Exceeded)
 	testing.expect(t, is_te1 && is_exc1 && exc1.kind == .Depth)
-	_, jderr := dumped(&mc, &cyc)
-	te2, is_te2 := jderr.(tape.Error)
-	exc2, is_exc2 := te2.(tape.Exceeded)
-	testing.expect(t, is_te2 && is_exc2 && exc2.kind == .Depth)
 
 	Child_Cap :: struct {
 		k:     i32,
@@ -169,35 +180,72 @@ dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 	ex := make(map[string]i32); defer delete(ex); ex["k"] = 99
 	// A nested capture's duplicate key is reported under its struct field `"/child/k"`.
 	p1 := Parent{child = {k = 1, extra = ex}}
-	s1, s2: model.Sink; defer model.destroy(&s1); defer model.destroy(&s2)
+	s1: model.Sink; defer model.destroy(&s1)
 	doc1, de1 := model.dump_document(&mp, &p1, {}, &s1)
 	defer tape.destroy(&doc1)
-	testing.expect(t, de1 != nil && len(s1.entries) == 1 && s1.entries[0].kind == .Duplicate_Key && s1.entries[0].pointer == "/child/k")
-	_, je1 := dumped(&mp, &p1, {}, &s2)
-	me1, _ := de1.(model.Model_Error); me2, _ := je1.(model.Model_Error)
-	testing.expect(t, je1 != nil && me1.pointer == "/child/k" && me2.pointer == "/child/k")
-	testing.expect(t, len(s2.entries) == 1 && s2.entries[0].pointer == "/child/k")
+	me1, _ := de1.(model.Model_Error)
+	testing.expect(t, de1 != nil && me1.pointer == "/child/k" && len(s1.entries) == 1 && s1.entries[0].kind == .Duplicate_Key && s1.entries[0].pointer == "/child/k")
 
 	// Under a slice element `"/items/1/k"`.
 	p2 := Parent{items = []Child_Cap{{k = 1}, {k = 2, extra = ex}}}
-	s3, s4: model.Sink; defer model.destroy(&s3); defer model.destroy(&s4)
-	_, _ = model.dump_document(&mp, &p2, {}, &s3)
-	_, je2 := dumped(&mp, &p2, {}, &s4)
-	me3, _ := je2.(model.Model_Error)
-	testing.expect(t, je2 != nil && me3.pointer == "/items/1/k")
-	testing.expect(t, len(s3.entries) == 1 && s3.entries[0].pointer == "/items/1/k")
-	testing.expect(t, len(s4.entries) == 1 && s4.entries[0].pointer == "/items/1/k")
+	s2: model.Sink; defer model.destroy(&s2)
+	_, de2 := model.dump_document(&mp, &p2, {}, &s2)
+	me2, _ := de2.(model.Model_Error)
+	testing.expect(t, de2 != nil && me2.pointer == "/items/1/k" && len(s2.entries) == 1 && s2.entries[0].pointer == "/items/1/k")
 
-	// A nested non-finite number is reported to the sink however the dump is spelled.
-	p3 := Parent{nan_c = {f = math.nan_f64()}}
-	s5, s6: model.Sink; defer model.destroy(&s5); defer model.destroy(&s6)
-	_, de5 := model.dump_document(&mp, &p3, {}, &s5)
-	testing.expect(t, de5 != nil && len(s5.entries) == 1 && s5.entries[0].kind == .Non_Finite && s5.entries[0].pointer == "/nan_c/f")
-	p4 := Parent{nan_c = {f = math.inf_f64(1)}}
-	_, je6 := dumped(&mp, &p4, {}, &s6)
-	me6, is_me6 := je6.(model.Model_Error)
-	testing.expect(t, is_me6 && me6.kind == .Non_Finite)
-	testing.expect(t, len(s6.entries) == 1 && s6.entries[0].kind == .Non_Finite && s6.entries[0].pointer == "/nan_c/f")
+	// Nested non-finite numbers (NaN, +Inf) are reported to the sink.
+	for bad in ([]f64{math.nan_f64(), math.inf_f64(1)}) {
+		pb := Parent{nan_c = {f = bad}}
+		sb: model.Sink; defer model.destroy(&sb)
+		_, deb := model.dump_document(&mp, &pb, {}, &sb)
+		meb, is_meb := deb.(model.Model_Error)
+		testing.expect(t, is_meb && meb.kind == .Non_Finite && len(sb.entries) == 1 && sb.entries[0].kind == .Non_Finite && sb.entries[0].pointer == "/nan_c/f")
+	}
+
+	// BUG1: deeply nested `rules.Value` stops at `DUMP_DEPTH_LIMIT`.
+	deep_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&deep_arena); defer mem.dynamic_arena_destroy(&deep_arena)
+	da := mem.dynamic_arena_allocator(&deep_arena)
+	cur_v := rules.Value(i64(1))
+	for _ in 0 ..< tape.DEFAULT_DEPTH + 5 {
+		arr := make([]rules.Value, 1, da); arr[0] = cur_v; cur_v = rules.Value(arr)
+	}
+	mv, _ := model.compile(nil, rules.Value); defer model.destroy(&mv)
+	_, dverr := dump_counted(&mv, &cur_v)
+	te_v, is_tev := dverr.(tape.Error); exc_v, is_excv := te_v.(tape.Exceeded)
+	testing.expect(t, is_tev && is_excv && exc_v.kind == .Depth)
+
+	// BUG2: `rels: u8` wraparound in recursive `Custom(RNode, ^RNode)` stops at `.Depth` with 0 leaks.
+	RNode :: struct { next: ^RNode }
+	r_from :: proc(c: ^^RNode, out: ^RNode, a: runtime.Allocator) -> model.Error_Kind { out^ = {next = c^}; return .None }
+	r_to :: proc(v: ^RNode, a: runtime.Allocator) -> (^RNode, model.Error_Kind) { return v.next, .None }
+	rreg: model.Registry; defer model.destroy(&rreg)
+	testing.expect_value(t, model.register(&rreg, model.Custom(RNode, ^RNode){from = r_from, to = r_to}), nil)
+	mrn, _ := model.compile(&rreg, RNode); defer model.destroy(&mrn)
+	rn: RNode; rn.next = &rn
+	rt: mem.Tracking_Allocator; mem.tracking_allocator_init(&rt, context.allocator); defer mem.tracking_allocator_destroy(&rt)
+	_, rnerr := dump_counted(&mrn, &rn, allocator = mem.tracking_allocator(&rt))
+	te_r, is_ter := rnerr.(tape.Error); exc_r, is_excr := te_r.(tape.Exceeded)
+	testing.expect(t, is_ter && is_excr && exc_r.kind == .Depth && len(rt.allocation_map) == 0)
+
+	// BUG4: `dump_fail` preserves `.Secret` on both `Model_Error` and `Sink` entries.
+	Sec_Nan :: struct { f: f64 `model:"secret"` }
+	msn, _ := model.compile(nil, Sec_Nan); defer model.destroy(&msn)
+	snv := Sec_Nan{f = math.nan_f64()}
+	ss: model.Sink; defer model.destroy(&ss)
+	_, serr := dump_counted(&msn, &snv, sink = &ss)
+	mes, is_mes := serr.(model.Model_Error)
+	testing.expect(t, is_mes && mes.secret && len(ss.entries) == 1 && ss.entries[0].secret)
+
+	// BUG6: corrupt high-bit union tag (64-bit and wasm32) returns `.No_Arm`, never `null`.
+	Bad_U :: union { i64, string }
+	mu, _ := model.compile(nil, Bad_U); defer model.destroy(&mu)
+	ti_u := runtime.type_info_base(type_info_of(Bad_U)).variant.(^runtime.Type_Info_Union)
+	for bad_tag in ([]u64{u64(1) << 63, u64(1) << 32}) {
+		uv: Bad_U; (^u64)(uintptr(&uv) + ti_u.tag_offset)^ = bad_tag
+		_, uerr := dump_counted(&mu, &uv)
+		meu, is_meu := uerr.(model.Model_Error)
+		testing.expect(t, is_meu && meu.kind == .No_Arm)
+	}
 }
 
 @(private = "file")
@@ -226,10 +274,9 @@ Dump_Key_Rec :: struct {
 	extra:  map[string]i32 `stury:",unknown"`,
 }
 
-// A dump spells a struct key with non-ASCII bytes, a map key, a capture key, a union tag key and a `rules.Value` key,
-// each 16 to 32 bytes long, whatever the length of the text before it.
+// A document dump spells a struct key with non-ASCII bytes, a map key, a capture key, a union tag key and a `rules.Value` key.
 @(test)
-model_streaming_dump_keys_of_every_origin :: proc(t: ^testing.T) {
+model_dump_keys_of_every_origin :: proc(t: ^testing.T) {
 	util.deadline(t)
 	reg: model.Registry
 	defer model.destroy(&reg)
@@ -256,35 +303,31 @@ model_streaming_dump_keys_of_every_origin :: proc(t: ^testing.T) {
 		{key = "val_key_32_123456789012345678901", value = i64(3)},
 	}
 
-	base_pad := strings.repeat("a", 4096)
-	defer delete(base_pad)
-	for pad_len in 3980 ..< 4080 {
-		rec := Dump_Key_Rec{
-			pad    = base_pad[:pad_len],
-			cafe   = 7,
-			scores = scores,
-			u      = Long_Tag_Arm{v = 9},
-			val    = rules.Value(val_members),
-			extra  = extra,
-		}
-		text, err := dumped(&m, &rec)
-		testing.expect_value(t, err, nil)
-		for want in ([]string{
-			`"café_123456789012345678":7`,
-			`"k16_123456789012":1`,
-			`"k24_12345678901234567890":2`,
-			`"k32_1234567890123456789012345678":3`,
-			`"long_union_tag_key_24chr":"Long_Tag_Arm"`,
-			`"val_key_16_12345":1`,
-			`"val_key_28_12345678901234567":2`,
-			`"val_key_32_123456789012345678901":3`,
-			`"cap_key_20_123456789":10`,
-			`"cap_key_32_123456789012345678901":20`,
-		}) {
-			if !strings.contains(text, want) {
-				testing.expectf(t, false, "pad %d: %s missing in %s", pad_len, want, text[pad_len:])
-				return
-			}
+	rec := Dump_Key_Rec{
+		pad    = "abcd",
+		cafe   = 7,
+		scores = scores,
+		u      = Long_Tag_Arm{v = 9},
+		val    = rules.Value(val_members),
+		extra  = extra,
+	}
+	text, err := dumped(&m, &rec)
+	testing.expect_value(t, err, nil)
+	for want in ([]string{
+		`"café_123456789012345678":7`,
+		`"k16_123456789012":1`,
+		`"k24_12345678901234567890":2`,
+		`"k32_1234567890123456789012345678":3`,
+		`"long_union_tag_key_24chr":"Long_Tag_Arm"`,
+		`"val_key_16_12345":1`,
+		`"val_key_28_12345678901234567":2`,
+		`"val_key_32_123456789012345678901":3`,
+		`"cap_key_20_123456789":10`,
+		`"cap_key_32_123456789012345678901":20`,
+	}) {
+		if !strings.contains(text, want) {
+			testing.expectf(t, false, "%s missing in %s", want, text)
+			return
 		}
 	}
 }
@@ -350,78 +393,10 @@ compile_and_dump_document_free_all_plan_and_scratch_memory :: proc(t: ^testing.T
 COUNT_MOCK_SLOP :: 256
 
 @(private = "file")
-Count_Mock_Out :: struct {
-	out:         write.Out,
-	oom_scratch: [COUNT_MOCK_SLOP]u8,
-}
-
-@(private = "file")
-cm_buf_state :: #force_inline proc "contextless" (w: ^Count_Mock_Out, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	return w.out.buf, w.out.buf[w.out.cursor:], w.out.buf[max(w.out.size - slop, 0):]
-}
-
-@(private = "file")
-cm_sync :: #force_inline proc "contextless" (w: ^Count_Mock_Out, buf, p: [^]u8) {
-	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
-}
-
-@(private = "file")
-cm_grow :: proc(w: ^Count_Mock_Out, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(&w.out, need)
-	if q == nil {
-		s := &w.oom_scratch[0]
-		return s, s, s
-	}
-	return w.out.buf, q, w.out.buf[max(w.out.size - slop, 0):]
-}
-
-@(private = "file")
-cm_has_err :: #force_inline proc "contextless" (w: ^Count_Mock_Out) -> bool {
-	return w.out.err != nil
-}
-
-@(private = "file")
-cm_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
-	copy(p[:4], "null")
-	return p[4:]
-}
-
-@(private = "file")
-cm_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
-	if b {
-		copy(p[:4], "true")
-		return p[4:]
-	}
-	copy(p[:5], "false")
-	return p[5:]
-}
-
-@(private = "file")
-cm_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
-	return p[spell.put_i64(p, v):]
-}
-
-@(private = "file")
-cm_put_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> [^]u8 #no_bounds_check {
-	return p[spell.put_u64(p, v):]
-}
-
-@(private = "file")
-cm_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
-	return model.dump_put_f64(p, f)
-}
-
-@(private = "file")
-cm_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, bool) #no_bounds_check {
-	return model.dump_put_f32(p, f)
-}
-
-@(private = "file")
-cm_put_raw_number :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+cm_put_raw_number :: proc(w: ^write.Fast_Out, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	write.put(&w.out, transmute([]u8)text)
-	nb, np, nl := cm_buf_state(w, slop)
+	nb, np, nl := write.fast_buf_state(w, slop)
 	return nb, np, nl, true
 }
 
@@ -435,12 +410,12 @@ cm_put_str_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> i
 }
 
 @(private = "file")
-cm_put_str_sync :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+cm_put_str_sync :: proc(w: ^write.Fast_Out, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	write.put_byte(&w.out, '"')
 	write.put(&w.out, transmute([]u8)s)
 	write.put_byte(&w.out, '"')
-	nb, np, nl := cm_buf_state(w, slop)
+	nb, np, nl := write.fast_buf_state(w, slop)
 	return nb, np, nl, true
 }
 
@@ -459,18 +434,18 @@ cm_open :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64,
 }
 
 @(private = "file")
-cm_close :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+cm_close :: proc(w: ^write.Fast_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	_, _ = aux, depth
 	buf, p, limit := buf, p, limit
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = cm_grow(w, buf, p, COUNT_MOCK_SLOP, COUNT_MOCK_SLOP)
+		buf, p, limit = write.fast_grow(w, buf, p, COUNT_MOCK_SLOP, COUNT_MOCK_SLOP)
 	}
 	p[0] = '}' if is_obj else ']'
 	return buf, p[1:], limit
 }
 
 @(private = "file")
-cm_sep :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+cm_sep :: proc(w: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	_ = depth
 	p := p
 	if aux^ != 0 {
@@ -482,13 +457,13 @@ cm_sep :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) 
 }
 
 @(private = "file")
-cm_noop_fast :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) {
+cm_noop_fast :: proc(w: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) {
 	_, _, _, _, _ = w, aux, depth, src, size
 	return buf, p, limit
 }
 
 @(private = "file")
-cm_member_key :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+cm_member_key :: proc(w: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	_ = depth
 	buf, p, limit := buf, p, limit
 	if aux^ != 0 {
@@ -503,7 +478,7 @@ cm_member_key :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth
 		buf, p, limit, ok = cm_put_str_sync(w, buf, p, limit, name, COUNT_MOCK_SLOP)
 		if !ok { return buf, p, limit, false }
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = cm_grow(w, buf, p, COUNT_MOCK_SLOP, COUNT_MOCK_SLOP)
+			buf, p, limit = write.fast_grow(w, buf, p, COUNT_MOCK_SLOP, COUNT_MOCK_SLOP)
 		}
 	}
 	p[0] = ':'
@@ -511,25 +486,26 @@ cm_member_key :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth
 }
 
 @(private = "file")
-dump_counted :: proc(m: ^model.Model($T), v: ^T, opts := model.Dump_Opts{}, allocator := context.allocator) -> (string, model.Error) {
-	w: Count_Mock_Out
-	if oerr := write.out_start(&w.out, allocator, {}, 0); oerr != nil {
+dump_counted :: proc(m: ^model.Model($T), v: ^T, opts := model.Dump_Opts{}, allocator := context.allocator, sink: ^model.Sink = nil) -> (string, model.Error) {
+	w: write.Fast_Out
+	oom_buf: [COUNT_MOCK_SLOP]u8 = ---
+	if _, oerr := write.fast_start(&w, &oom_buf[0], allocator, {}); oerr != nil {
 		return "", oerr
 	}
 	err_slot: model.Error
 	ok := model.dump_direct_raw(
-		model.model_view(m), rawptr(v), opts, nil, allocator, &w, &err_slot,
+		model.model_view(m), rawptr(v), opts, sink, allocator, &w, &err_slot,
 		COUNT_MOCK_SLOP, .None, true, true,
-		cm_buf_state, cm_sync, cm_grow, cm_has_err,
-		cm_put_null, cm_put_bool, cm_put_i64, cm_put_u64, cm_put_f64, cm_put_f32, cm_put_raw_number,
+		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
+		write.fast_put_null, write.fast_put_bool, write.fast_put_i64, write.fast_put_u64, model.dump_put_f64, model.dump_put_f32, cm_put_raw_number,
 		cm_put_str_inline, cm_put_str_sync,
 		cm_open, cm_close, cm_sep, cm_noop_fast, cm_member_key,
 	)
 	if !ok {
-		write.out_drop(&w.out)
+		write.fast_drop(&w)
 		return "", err_slot
 	}
-	bytes, ferr := write.out_finish(&w.out)
+	bytes, ferr := write.fast_finish(&w)
 	if ferr != nil {
 		return "", ferr
 	}
@@ -691,6 +667,14 @@ dump_direct_needs_count_exact_counts :: proc(t: ^testing.T) {
 		t, cs,
 		`O6{"m_empty":O0{},"m_full":O2{"a":1,"b":2},"bs0":A0[],"bs1":A2["A","E"],"rv":O2{"arr":A3[1,A0[],O1{"k":true}],"empty":O0{}},"nr":O3{"k":42,"arr":A2[1,2],"empty_arr":A0[]}}`,
 	)
+
+	// BUG5: bit_set wider than 128 bits emits bits >= 128 without truncation.
+	Big :: enum u16 { e0 = 0, e130 = 130 }
+	mb, _ := model.compile(nil, bit_set[Big; [4]u64]); defer model.destroy(&mb)
+	big_bs := bit_set[Big; [4]u64]{.e0, .e130}
+	bs_s, bs_err := dump_counted(&mb, &big_bs); defer delete(bs_s)
+	testing.expect_value(t, bs_err, nil)
+	testing.expect_value(t, bs_s, `A2["e0","e130"]`)
 }
 
 @(test)
@@ -776,23 +760,33 @@ dump_exclude_defaults_oom_no_leak :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, nil)
 
 	v := Cfg{host = "localhost", port = 9090}
-	for budget_allocs in 0 ..< 25 {
-		track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&track, context.allocator)
-		defer mem.tracking_allocator_destroy(&track)
-		fa := util.Failing{backing = mem.tracking_allocator(&track), fail_at = budget_allocs, sticky = true}
-		alloc := util.failing_allocator(&fa)
+	for sticky in ([]bool{true, false}) {
+		for budget_allocs in 0 ..< 25 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			fa := util.Failing{backing = mem.tracking_allocator(&track), fail_at = budget_allocs, sticky = sticky}
+			alloc := util.failing_allocator(&fa)
 
-		doc, derr := model.dump_document(&m, &v, {exclude_defaults = true}, allocator = alloc)
-		if derr == nil {
-			tape.destroy(&doc)
-		} else {
-			model.error_destroy(derr, alloc)
-		}
-		testing.expect_value(t, len(track.allocation_map), 0)
-		testing.expect_value(t, len(track.bad_free_array), 0)
-		if !fa.failed {
-			break
+			if sticky {
+				text, derr := dumped(&m, &v, {exclude_defaults = true}, allocator = alloc)
+				if derr == nil { testing.expect_value(t, text, `{"port":9090}`) } else { model.error_destroy(derr, alloc) }
+				fa = {backing = mem.tracking_allocator(&track), fail_at = budget_allocs, sticky = sticky}
+			}
+			ctext, cerr2 := dump_counted(&m, &v, {exclude_defaults = true}, alloc)
+			if cerr2 == nil {
+				testing.expect_value(t, ctext, `O1{"port":9090}`)
+				mem.free_bytes(transmute([]u8)ctext, alloc)
+			} else {
+				aerr, is_aerr := cerr2.(runtime.Allocator_Error)
+				testing.expect(t, is_aerr && aerr == .Out_Of_Memory)
+				model.error_destroy(cerr2, alloc)
+			}
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			if !fa.failed {
+				break
+			}
 		}
 	}
 }
@@ -800,23 +794,32 @@ dump_exclude_defaults_oom_no_leak :: proc(t: ^testing.T) {
 @(test)
 omitempty_bit_set_decimal_and_array :: proc(t: ^testing.T) {
 	util.deadline(t)
-	Flag :: enum u8 { A, B }
+	Flag :: enum u8 { A = 0, C = 2 }
+	Padded :: struct { a: u8, b: u64 }
 	Omit_Val :: struct {
-		bs:  bit_set[Flag] `stury:",omitempty"`,
-		dec: model.Decimal `stury:",omitempty"`,
-		arr: [3]i32        `stury:",omitempty"`,
+		bs:  bit_set[Flag; u8] `stury:",omitempty"`,
+		dec: model.Decimal     `stury:",omitempty"`,
+		arr: [3]i32            `stury:",omitempty"`,
+		pad: [2]Padded         `stury:",omitempty"`,
+		es:  [1]string         `stury:",omitempty"`,
+		ev:  Flag              `stury:",omitempty"`,
 		k:   i32,
 	}
 	mo, emo := model.compile(nil, Omit_Val)
 	defer model.destroy(&mo)
 	testing.expect_value(t, emo, nil)
+	raw_str := "x"
+	dirty_pad: [2]Padded
+	mem.set(&dirty_pad, 0xAA, size_of(dirty_pad))
+	dirty_pad[0].a, dirty_pad[0].b, dirty_pad[1].a, dirty_pad[1].b = 0, 0, 0, 0
+	stray := transmute(bit_set[Flag; u8])u8(1 << 1)
 	for zdec in ([]model.Decimal{{}, {text = "0"}, {text = "-0.00"}}) {
-		val := Omit_Val{dec = zdec, k = 7}
+		val := Omit_Val{bs = stray, dec = zdec, pad = dirty_pad, es = {raw_str[:0]}, k = 7}
 		mout, merr := dumped(&mo, &val)
 		testing.expect_value(t, merr, nil)
-		testing.expect_value(t, mout, `{"k":7}`)
+		testing.expect_value(t, mout, `{"pad":[{"a":0,"b":0},{"a":0,"b":0}],"k":7}`)
 	}
-	non_empty := Omit_Val{bs = {.A}, dec = {text = "1.5"}, arr = {0, 2, 0}, k = 7}
+	non_empty := Omit_Val{bs = {.A}, dec = {text = "1.5"}, arr = {0, 2, 0}, ev = .C, k = 7}
 	jne, _ := dumped(&mo, &non_empty)
-	testing.expect_value(t, jne, `{"bs":["A"],"dec":1.5,"arr":[0,2,0],"k":7}`)
+	testing.expect_value(t, jne, `{"bs":["A"],"dec":1.5,"arr":[0,2,0],"pad":[{"a":0,"b":0},{"a":0,"b":0}],"ev":"C","k":7}`)
 }

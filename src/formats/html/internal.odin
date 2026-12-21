@@ -1,6 +1,6 @@
 package html
 
-import "base:runtime"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Internal tokenizer, tree, and decoder access for HTML5 conformance suites
@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 @(private)
 INTERNALS :: #config(STURY_HTML_INTERNALS, false)
 
-_ :: runtime
+_ :: hook
 _ :: tape
 
 when ODIN_TEST || INTERNALS {
@@ -34,7 +34,7 @@ when ODIN_TEST || INTERNALS {
 		err: tape.Error,
 		stopped: bool,
 	) {
-		return tokenize(src, h, on, start, last_start_tag, allocator = allocator)
+		return hook.walk_error(tokenize_raw(src, h, on, start, last_start_tag, allocator = allocator), &RULES)
 	}
 
 	internal_node :: proc "contextless" (t: ^Html_Tree, n: u32) -> ^Tree_Node {

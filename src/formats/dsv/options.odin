@@ -28,7 +28,6 @@ default_options :: #force_inline proc "contextless" ($S: Spec) -> Pass_Options {
 }
 
 // The delimiter byte of `spec` when `delimiter` is 0: `,` for CSV and Plain and a tab for TSV.
-@(private)
 spec_delimiter :: #force_inline proc "contextless" (spec: Spec, delimiter: u8) -> u8 {
 	return delimiter if delimiter != 0 else '\t' if spec == .Tsv else ','
 }
@@ -67,7 +66,7 @@ pass_options :: #force_inline proc "contextless" ($S: Spec, opts: tape.Options) 
 @(private)
 options_resolved :: #force_inline proc "contextless" ($S: Spec, opts: tape.Options) -> Pass_Options {
 	d, _ := opts.format.(tape.Dsv_Options)
-	return {tolerate = opts.tolerate, delim = spec_delimiter(S, d.delimiter), comment = d.comment, no_header = d.no_header, infer = d.infer, limit = u64(opts.budget.depth) if opts.budget.depth != 0 else tape.DEFAULT_DEPTH}
+	return {tolerate = opts.tolerate, delim = spec_delimiter(S, d.delimiter), comment = d.comment, no_header = d.no_header, infer = d.infer, limit = tape.read_depth(opts)}
 }
 
 // Whether `p` holds every default, so the pass runs the instance that folds them. `.Ragged` is read from `Pass.tolerate`

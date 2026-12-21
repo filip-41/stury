@@ -9,7 +9,7 @@ import base_sort "stury:lib/base/sort"
 // The elements of array `v`, built, each a number read out of any document or overlay, so that no later step parses
 // text: another value is a `.Types` error of `.Aggregate` naming it, a non-array one of `.Iterate`.
 // When `skip_nulls` is true, `.Null` and `.Absent` elements are omitted instead of failing.
-@(require_results)
+@(private, require_results)
 numbers_in :: proc(h: ^Heap, v: Value, skip_nulls := false) -> (res: Value, status: Status) {
 	if type_of(v) != .Array {
 		return NULL, fail(h, .Types, .Iterate, v)
@@ -87,6 +87,28 @@ variance :: proc(h: ^Heap, v: Value, sample := false) -> (res: Value, status: St
 		}
 	}
 	denom := i64(len(items) - 1) if sample else i64(len(items))
+	if m.kind == .Double && acc.kind == .Double && math.is_inf(acc.f, 0) {
+		mv := m.f
+		s := f64(0)
+		all_finite := !math.is_nan(mv) && !math.is_inf(mv, 0)
+		for x in items {
+			xf := as_f64(x)
+			if math.is_nan(xf) || math.is_inf(xf, 0) {
+				all_finite = false
+				break
+			}
+			d := math.abs(xf - mv)
+			if d > s { s = d }
+		}
+		if all_finite && s > 0 {
+			ss := f64(0)
+			for x in items {
+				d := (as_f64(x) - mv) / s
+				ss += d * d
+			}
+			return double_value((ss / f64(denom)) * s * s), .Ok
+		}
+	}
 	return num_div(h, acc, int_value(denom))
 }
 
@@ -107,10 +129,26 @@ quantile_decimal_ratio :: proc "contextless" (p: f64) -> (num, den: u64, ok: boo
 	SCALE :: u64(1_000_000)
 	scaled := p * f64(SCALE)
 	rounded := math.round(scaled)
-	if math.abs(scaled - rounded) <= 1e-9 && rounded >= 0 && rounded <= f64(SCALE) {
+	if math.abs(scaled - rounded) <= 1e-9 && rounded >= 0 && rounded <= f64(SCALE) && (rounded != 0 || p == 0) && (rounded != f64(SCALE) || p == 1) {
 		return u64(rounded), SCALE, true
 	}
 	return 0, 0, false
+}
+
+// Overflow-safe linear interpolation between `lo` and `hi` (preserving exact decimal ratio when both fit `|v| < 1e200`).
+quantile_lerp_f64 :: proc "contextless" (lo, hi: f64, rem, den: u64, exact_dec: bool, t: f64) -> f64 {
+	if lo == hi { return lo }
+	if exact_dec {
+		if math.abs(lo) < 1e200 && math.abs(hi) < 1e200 {
+			return (lo * f64(den - rem) + hi * f64(rem)) / f64(den)
+		}
+		w := f64(rem) / f64(den)
+		return lo * (f64(den - rem) / f64(den)) + hi * w
+	}
+	if math.is_inf(lo, 0) || math.is_inf(hi, 0) {
+		return lo + (hi - lo) * t
+	}
+	return lo * (1.0 - t) + hi * t
 }
 
 // Type-7 linear interpolation quantile over a mutable non-empty slice of already-validated numbers, partitioning in place.
@@ -140,6 +178,12 @@ quantile_from_slice :: proc(h: ^Heap, items: []Value, p: f64) -> (res: Value, st
 	for i in lo + 2 ..< n {
 		if compare_numbers(h, items[i], items[hi]) < 0 {
 			hi = i
+		}
+	}
+	if items[lo].kind == .Double || items[hi].kind == .Double {
+		lo_v, hi_v := as_f64(items[lo]), as_f64(items[hi])
+		if math.abs(lo_v) >= 1e200 || math.abs(hi_v) >= 1e200 {
+			return double_value(quantile_lerp_f64(lo_v, hi_v, rem, p_den, exact_dec, at - f64(lo))), .Ok
 		}
 	}
 	gap := num_sub(h, items[hi], items[lo]) or_return
@@ -246,10 +290,10 @@ frequency :: proc(h: ^Heap, v: Value, coll := JSON_ORDER) -> (res: Value, status
 		counts[i] = int_value(i64(length_of(h, g)))
 		row, s := make_object(h, 2)
 		if s == .Ok {
-			s = object_put(h, &row, text_borrowed("value"), retain(items_of(g)[0]))
+			s = object_put_fresh(h, &row, text_borrowed("value"), retain(items_of(g)[0]))
 		}
 		if s == .Ok {
-			s = object_put(h, &row, text_borrowed("count"), counts[i])
+			s = object_put_fresh(h, &row, text_borrowed("count"), counts[i])
 		}
 		if s != .Ok {
 			release(h, row)
@@ -283,9 +327,39 @@ mean_of :: proc(h: ^Heap, xs: []Value) -> (res: Value, status: Status) {
 	if len(xs) == 0 {
 		return NULL, .Ok
 	}
-	total := sum_of(h, xs) or_return
-	defer release(h, total)
-	return num_div(h, total, int_value(i64(len(xs))))
+	has_double := false
+	for x in xs {
+		if x.kind == .Double {
+			has_double = true
+			break
+		}
+	}
+	if !has_double {
+		total := sum_of(h, xs) or_return
+		defer release(h, total)
+		return num_div(h, total, int_value(i64(len(xs))))
+	}
+	acc: Num_Accum
+	all_finite := true
+	max_abs := f64(0)
+	for x in xs {
+		fv := as_f64(x)
+		if math.is_nan(fv) || math.is_inf(fv, 0) {
+			all_finite = false
+		} else if a := math.abs(fv); a > max_abs {
+			max_abs = a
+		}
+		num_accum_add_value(&acc, x)
+	}
+	res = num_accum_avg(&acc)
+	if all_finite && max_abs > 0 && res.kind == .Double && math.is_inf(res.f, 0) {
+		sum_s := f64(0)
+		for x in xs {
+			sum_s += as_f64(x) / max_abs
+		}
+		return double_value((sum_s / f64(len(xs))) * max_abs), .Ok
+	}
+	return res, .Ok
 }
 
 // Where `x` is in sorted array `v` under collation `coll`: its index when an element equals it, else minus one
@@ -326,15 +400,37 @@ ewma :: proc(h: ^Heap, v: Value, alpha: Value) -> (res: Value, status: Status) {
 	if !(a > 0 && a <= 1) {
 		return NULL, fail(h, .Range, .Aggregate, alpha, detail = "ewma alpha must be a number in (0, 1]")
 	}
-	xs := numbers_in(h, v, skip_nulls = true) or_return
-	defer release(h, xs)
-	items := items_of(xs)
-	if len(items) == 0 {
-		return NULL, .Ok
+	if type_of(v) != .Array {
+		return NULL, fail(h, .Types, .Iterate, v)
 	}
-	acc := as_f64(items[0])
-	for x in items[1:] {
-		acc = a * as_f64(x) + (1 - a) * acc
+	cur, cst := cursor_open(h, v)
+	if cst != .Ok {
+		return NULL, cst
+	}
+	defer cursor_close(&cur)
+	started := false
+	acc := f64(0)
+	for {
+		_, elem, ok, nst := cursor_next(h, &cur)
+		if nst != .Ok {
+			return NULL, nst
+		}
+		if !ok {
+			break
+		}
+		defer release(h, elem)
+		if is_null_or_absent(elem) {
+			continue
+		}
+		if !is_number(elem) {
+			return NULL, fail(h, .Types, .Aggregate, elem)
+		}
+		x := as_f64(elem)
+		acc = x if (!started || a == 1) else a * x + (1 - a) * acc
+		started = true
+	}
+	if !started {
+		return NULL, .Ok
 	}
 	return double_value(acc), .Ok
 }

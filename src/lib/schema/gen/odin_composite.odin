@@ -33,12 +33,20 @@ step_array :: proc(s: ^Source, fi: int) {
 		f.u.arr.tuple ||= (f.u.arr.idx > 0 && t != f.u.arr.element_type) || (strings.has_prefix(t, "^") && !takes_null(s, a.prefix[f.u.arr.idx]))
 		f.u.arr.element_type = t
 		f.u.arr.idx += 1
-		if f.u.arr.idx < len(a.prefix) {
+		if !f.u.arr.tuple && f.u.arr.idx < len(a.prefix) {
 			next_at, el := a.prefix[f.u.arr.idx], f.u.arr.element
 			append(&s.frames, Odin_Frame{kind = .Type, i = next_at, hint = el, held = true})
 			return
 		}
 		if f.u.arr.tuple { start_array_items(s, fi, a); return }
+		if is_pure_null(s, f.u.arr.element_type, false) {
+			odin_refuse(s, "type")
+			s.whole -= int(f.u.arr.whole_inc)
+			pop(&s.path)
+			s.res = {decl = -1}
+			pop(&s.frames)
+			return
+		}
 		ibuf: [24]u8 = ---
 		out := Spelled{decl = -1, rules = r, type = strings.concatenate({"[", strconv.write_int(ibuf[:], i64(len(a.prefix)), 10), "]", f.u.arr.element_type}, s.a)}
 		out.rules.min_items, out.rules.max_items = 0, nil
@@ -46,8 +54,15 @@ step_array :: proc(s: ^Source, fi: int) {
 		return
 	}
 	item := s.res
+	if is_pure_null(s, item.type, item.null) {
+		odin_refuse(s, "type")
+		s.whole -= int(f.u.arr.whole_inc)
+		pop(&s.path)
+		s.res = {decl = -1}
+		pop(&s.frames)
+		return
+	}
 	out := Spelled{decl = -1, rules = r, type = strings.concatenate({"[]", odin_held_type(item, s.a)}, s.a)}
-	if s.null_type != "" && item.type == s.null_type && !item.null { odin_refuse(s, "type") }
 	finish_array(s, pop(&s.frames), a, out)
 }
 
@@ -66,18 +81,37 @@ start_array_items :: proc(s: ^Source, fi: int, a: rules.Array) {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-finish_array :: proc(s: ^Source, f: Odin_Frame, a: rules.Array, out: Spelled) {
+is_pure_null :: proc "contextless" (s: ^Source, t: string, null: bool) -> bool {
+	return s.null_type != "" && t == s.null_type && !null
+}
+
+@(private = "file", optimization_mode = "favor_size")
+finish_container :: proc(s: ^Source, part: Odin_Part, hint: string, held: bool, out: Spelled, force_distinct := false) -> Spelled {
 	out := out
+	if k, own := s.of_node[part]; own {
+		s.decls[k].text = strings.concatenate({s.decls[k].name, " :: ", out.type, "\n"}, s.a)
+		s.decls[k].open = false
+		out = {type = s.decls[k].name, decl = k, rules = out.rules}
+		if held && out.rules != {} {
+			s.decls[k].pending, s.decls[k].has_pending = out.rules, true
+			register_decl_rules(s, k)
+			out.rules = {}
+		}
+		return out
+	}
+	return distinct_spelled(s, part, out, hint) if (force_distinct || (held && out.rules != {})) else out
+}
+
+@(private = "file", optimization_mode = "favor_size")
+finish_array :: proc(s: ^Source, f: Odin_Frame, a: rules.Array, out: Spelled) {
 	s.whole -= int(f.u.arr.whole_inc)
 	pop(&s.path)
-	if f.u.arr.tuple || (f.held && rules_on(out.rules, .Array) != {}) {
-		out = distinct_spelled(s, f.part, out, f.hint)
-		if f.u.arr.tuple {
-			fr := rules.Node{kinds = rules.EVERY_KIND, array = add_block(&s.d.arrays, rules.Array{prefix = a.prefix, items = a.items}), object = -1, resource = s.d.nodes[f.i].resource}
-			fragment_registered(s, out.type, fr, "prefixItems")
-		}
+	res := finish_container(s, f.part, f.hint, f.held, out, f.u.arr.tuple)
+	if f.u.arr.tuple {
+		fr := rules.Node{kinds = rules.EVERY_KIND, array = add_block(&s.d.arrays, rules.Array{prefix = a.prefix, items = a.items}), object = -1, resource = s.d.nodes[f.i].resource}
+		fragment_registered(s, res.type, fr, "prefixItems")
 	}
-	s.res = out
+	s.res = res
 }
 
 @(private, optimization_mode = "favor_size")
@@ -89,17 +123,14 @@ step_object :: proc(s: ^Source, fi: int) {
 		o := s.d.objects[n.object] if n.object >= 0 else rules.Object{additional = rules.NONE, keys = rules.NONE}
 		other, forbids := o.additional, false
 		if kinds, plain := kinds_only(s, other); plain {
-			other = rules.NONE if (kinds == rules.EVERY_KIND || (!s.has_bytes && kinds == rules.EVERY_JSON_KIND)) else other
+			other = rules.NONE if every_kind(s, kinds) else other
 			forbids = kinds == {}
 		}
 		if len(o.members) == 0 && !forbids {
-			append(&s.path, tape.All{})
-			f.stage = 1
-			vhint := strings.concatenate({f.hint, "_Value"}, s.a)
-			append(&s.frames, Odin_Frame{kind = .Type, i = other, hint = vhint, held = true})
+			push_other(s, fi, other, f.hint, 1)
 			return
 		}
-		if r.min_members > 0 || r.max_members != nil { odin_refuse(s, first_keyword(r)) }
+		if r.min_members > 0 || r.max_members != nil { frame_refused(s, first_keyword(r)); return }
 		k := odin_declare(s, f.part, f.hint)
 		if k < 0 { pop(&s.frames); return }
 		s.decls[k].null = f.part.kind == nil && .Null in n.kinds
@@ -107,7 +138,7 @@ step_object :: proc(s: ^Source, fi: int) {
 		b := strings.builder_make(s.a)
 		odin_comment(&b, "", n.description)
 		odin_put(&b, name, " :: struct {\n")
-		f.u.obj = {name = name, b = b, fields = make(map[string]bool, len(o.members) + 2, s.a), k = k, other = other, forbids = forbids}
+		f.u.obj = {name = name, b = b, fields = make(map[string]int, len(o.members) + 2, s.a), k = k, other = other, forbids = forbids}
 		f.stage = 2
 		if len(o.members) > 0 { push_object_member(s, fi, o) } else { finish_object_members(s, fi) }
 		return
@@ -117,7 +148,7 @@ step_object :: proc(s: ^Source, fi: int) {
 		pop(&s.path)
 		r := rules_on(s.d.nodes[f_done.i].rules, .Object)
 		out := Spelled{type = strings.concatenate({"map[string]", odin_held_type(s.res, s.a)}, s.a), rules = r, decl = -1}
-		s.res = distinct_spelled(s, f_done.part, out, f_done.hint) if (f_done.held && r != {}) else out
+		s.res = finish_container(s, f_done.part, f_done.hint, f_done.held, out)
 		return
 	}
 	if f.stage == 2 {
@@ -126,15 +157,22 @@ step_object :: proc(s: ^Source, fi: int) {
 		m := o.members[f.u.obj.idx]
 		node := f.u.obj.other if m.only_required else m.node
 		value := s.res
-		if at := settled(s, odin_target(s, node)); at != rules.NONE {
+		target := odin_target(s, node)
+		if at := settled(s, target); at != rules.NONE {
 			value.rules.read_only ||= s.d.nodes[at].rules.read_only
 			value.rules.write_only ||= s.d.nodes[at].rules.write_only
 		}
-		if value.rules.read_only && value.rules.write_only { odin_refuse(s, "writeOnly") }
+		if value.rules.read_only && value.rules.write_only {
+			odin_refuse(s, "writeOnly")
+			pop(&s.path)
+			s.res = {decl = -1}
+			pop(&s.frames)
+			return
+		}
 		pop(&s.path)
 		raw_field := spelled_as_is(m.name, false, s.a)
 		field := odin_unique(&f.u.obj.fields, raw_field if raw_field != "" else "member", s.a)
-		if at := odin_target(s, node); at != rules.NONE { odin_comment(&f.u.obj.b, "\t", s.d.nodes[at].description) }
+		if target != rules.NONE { odin_comment(&f.u.obj.b, "\t", s.d.nodes[target].description) }
 		if value.note != "" { odin_comment(&f.u.obj.b, "\t", value.note, "format: ") }
 		odin_put(&f.u.obj.b, "\t", field, ": ")
 		t := odin_member_type(s, value)
@@ -157,13 +195,21 @@ step_object :: proc(s: ^Source, fi: int) {
 }
 
 @(private = "file", optimization_mode = "favor_size")
+push_other :: proc(s: ^Source, fi: int, other: rules.Node_Index, base: string, stage: u8) {
+	append(&s.path, tape.All{})
+	s.frames[fi].stage = stage
+	hint := strings.concatenate({base, "_Value"}, s.a)
+	append(&s.frames, Odin_Frame{kind = .Type, i = other, hint = hint, held = true})
+}
+
+@(private = "file", optimization_mode = "favor_size")
 push_object_member :: proc(s: ^Source, fi: int, o: rules.Object) {
 	f := &s.frames[fi]
 	m := o.members[f.u.obj.idx]
-	if m.only_required && f.u.obj.forbids { odin_refuse(s, "required") }
+	if m.only_required && f.u.obj.forbids { frame_refused(s, "required"); return }
 	node := f.u.obj.other if m.only_required else m.node
 	append(&s.path, tape.Name(m.name))
-	if m.name == "" { odin_refuse(s, "properties") }
+	if m.name == "" { frame_refused(s, "properties"); pop(&s.path); return }
 	ft := spelled_as_is(m.name, true, s.a)
 	hint := strings.concatenate({f.u.obj.name, "_", ft if ft != "" else "Member"}, s.a)
 	append(&s.frames, Odin_Frame{kind = .Type, i = node, hint = hint, held = false})
@@ -174,10 +220,7 @@ finish_object_members :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
 	odin_put(&f.u.obj.b, "\t", odin_unique(&f.u.obj.fields, "set", s.a), ": model.Fields_Set,\n")
 	if (f.u.obj.other != rules.NONE || f.part.whole) && !f.u.obj.forbids {
-		append(&s.path, tape.All{})
-		f.stage = 3
-		other, hint := f.u.obj.other, strings.concatenate({f.u.obj.name, "_Value"}, s.a)
-		append(&s.frames, Odin_Frame{kind = .Type, i = other, hint = hint, held = true})
+		push_other(s, fi, f.u.obj.other, f.u.obj.name, 3)
 		return
 	}
 	close_object_struct(s, pop(&s.frames))
@@ -214,7 +257,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 			null_twice ||= len(n.one_of) > 0 && seen_null && arm_null
 			seen_null ||= arm_null
 			switch {
-			case (arm.kinds == rules.EVERY_KIND || (!s.has_bytes && arm.kinds == rules.EVERY_JSON_KIND)) && plain && len(n.one_of) <= 1:
+			case every_kind(s, arm.kinds) && plain && len(n.one_of) <= 1:
 				s.imports += {.Rules}
 				s.res = {type = "rules.Value", decl = -1}
 				pop(&s.frames)
@@ -269,14 +312,15 @@ step_arms :: proc(s: ^Source, fi: int) {
 			if sk not_in s.decls[f.u.arms.k].arms { s.decls[f.u.arms.k].arms[sk] = value }
 		}
 	}
-	if len(s.d.nodes[f.i].one_of) > 0 && !value.null && takes_null(s, a.node) { odin_refuse(s, "oneOf") }
+	if len(s.d.nodes[f.i].one_of) > 0 && !value.null && takes_null(s, a.node) { frame_refused(s, "oneOf"); return }
 	f.u.arms.null ||= value.null
 	value.null = false
 	if t := odin_member_type(s, value); t not_in f.u.arms.listed {
 		f.u.arms.listed[t] = {}
 		append(&f.u.arms.types, t)
 	} else if len(s.d.nodes[f.i].one_of) > 0 {
-		odin_refuse(s, "oneOf")
+		frame_refused(s, "oneOf")
+		return
 	}
 	f.u.arms.idx += 1
 	if f.u.arms.idx < len(f.u.arms.arms) { push_arm(s, fi); return }
@@ -295,8 +339,9 @@ step_arms :: proc(s: ^Source, fi: int) {
 	for t, j in u.types { odin_put(&b, ", " if j > 0 else "", t) }
 	strings.write_string(&b, "}\n")
 	s.decls[u.k].text, s.decls[u.k].open = strings.to_string(b), false
-	if u.overlap {
-		odin_put(&s.registers, "\tmodel.register_union(reg, {", u.name, ", .One_Match, \"\"}) or_return\n" if len(s.d.nodes[f_done.i].one_of) > 0 else ", .First_Match, \"\"}) or_return\n")
+	if u.overlap && len(u.types) > 1 {
+		mode := ", .One_Match, \"\"}) or_return\n" if len(s.d.nodes[f_done.i].one_of) > 0 else ", .First_Match, \"\"}) or_return\n"
+		odin_put(&s.registers, "\tmodel.register_union(reg, {", u.name, mode)
 	}
 	s.res = {type = u.name, decl = u.k}
 }

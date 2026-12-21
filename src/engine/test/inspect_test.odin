@@ -105,4 +105,14 @@ engine_inspect_malformed_ndjson_returns_error :: proc(t: ^testing.T) {
 	jdoc7f, jerr7f := engine.build(jb7f, engine.spec_of_id(.Json))
 	testing.expect_value(t, jerr7f, nil)
 	tape.destroy_document(&jdoc7f)
+
+	// G252-F02: >128 object keys sets `keys_truncated: true`.
+	sb: strings.Builder
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '{')
+	for i in 0 ..< 130 { if i > 0 { strings.write_byte(&sb, ',') }; strings.write_string(&sb, "\"k"); strings.write_int(&sb, i); strings.write_string(&sb, "\":1") }
+	strings.write_byte(&sb, '}')
+	jbm, errm := engine.inspect_to_json(transmute([]u8)strings.to_string(sb), engine.spec_of_id(.Json))
+	defer delete(jbm)
+	testing.expect(t, errm == nil && strings.contains(string(jbm), `"keys_truncated":true`), string(jbm))
 }

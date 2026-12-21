@@ -7,14 +7,6 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
-String_Formats :: rules.String_Formats
-
-format_of :: rules.format_of
-
-format_names :: proc "contextless" () -> []string {
-	return rules.FORMAT_NAMES[:]
-}
-
 // `format_assert`, `skip_formats`, `base`, `loader`, `reader`, `meta` and `draft` govern the read of the schema. `dups` and `budget`
 // govern both the read of the schema, with what a loader gives, and each check against the plan. The read takes
 // `.First`, `.Last` and `.Refuse`, `.Default` as the format's own, and `.All` and `.Group` as `.Last`. A schema text
@@ -22,7 +14,7 @@ format_names :: proc "contextless" () -> []string {
 // `nodes` and its subschemas by `steps`, where 0 sets no bound.
 Options :: struct {
 	format_assert: bool,
-	skip_formats:  String_Formats,
+	skip_formats:  rules.String_Formats,
 	base:          string,
 	loader:        Ref_Loader,
 	reader:        Schema_Reader,
@@ -188,7 +180,7 @@ check_document :: proc(c: ^Compiled, doc: ^tape.Document, sink: ^check.Sink = ni
 // A copy of `d` whose nodes assert the formats their draft knows, when `on`, excluding any in `skip_formats`.
 // The plan clones what it keeps, so the copy is destroyed after `check.compile`. Returns `ok = false` on allocation failure.
 @(private, require_results)
-asserting :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator, skip_formats: String_Formats = {}) -> (rules.Description, bool) {
+asserting :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator, skip_formats: rules.String_Formats = {}) -> (rules.Description, bool) {
 	out := d^
 	if !on && skip_formats == {} { return out, true }
 	err: runtime.Allocator_Error

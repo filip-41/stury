@@ -1,5 +1,6 @@
 package sq_tests
 
+import "base:runtime"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -9,6 +10,7 @@ import "stury:lang/sq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
+import "stury:testkit/util"
 
 @(private)
 Test_Sink :: struct {
@@ -294,34 +296,13 @@ for_streaming_yield_first_limit_order :: proc(t: ^testing.T) {
 }
 
 @(test)
-group_nested_standalone_d :: proc(t: ^testing.T) {
+group_nested_standalone :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	expect_one(t, `[group o in input.items into rows { yield { n: count(rows), s: sum(rows) } }]`, `{"items":[]}`, `[{"n":0,"s":null}]`)
-}
-
-@(test)
-group_nested_standalone_c :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	expect_one(t, `[group x in input.items by k = x.k into rows { let c = count(rows); yield { k, c } }]`, `{"items":[{"k":"a"},{"k":"b"},{"k":"a"}]}`, `[{"k":"a","c":2},{"k":"b","c":1}]`)
-}
-
-@(test)
-group_nested_standalone_b :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	expect_one(t, `{ groups: [group x in input.items by k = x.k into rows { yield { k, n: count(rows), first: first(rows) } }] }`, `{"items":[{"k":"a","v":1},{"k":"a","v":2},{"k":"b","v":3}]}`, `{"groups":[{"k":"a","n":2,"first":{"k":"a","v":1}},{"k":"b","n":1,"first":{"k":"b","v":3}}]}`)
-}
-
-@(test)
-group_nested_standalone_a1 :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	input := `{"orders":[{"region":"b","amt":10,"paid":true},{"region":"a","amt":5,"paid":true},{"region":"b","amt":1,"paid":false},{"region":"b","amt":20,"paid":true}]}`
 	expect_one(t, `[for o in input.orders { where o.paid; group o by k = o.region into rows { yield { region: k, n: count(rows), amount: sum(rows[*].amt), avg: avg(rows[*].amt) } } }]`, input, `[{"region":"b","n":2,"amount":30,"avg":15},{"region":"a","n":1,"amount":5,"avg":5}]`)
-}
-
-@(test)
-group_nested_standalone_a2 :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	input := `{"orders":[{"region":"b","amt":10,"paid":true},{"region":"a","amt":5,"paid":true},{"region":"b","amt":1,"paid":false},{"region":"b","amt":20,"paid":true}]}`
 	expect_one(t, `[group o in input.orders by k = o.region into rows { order by k; yield { region: k, n: count(rows) } }]`, input, `[{"region":"a","n":1},{"region":"b","n":3}]`)
 }
 
@@ -530,45 +511,15 @@ defs_sequence_lets_and_nested_flow :: proc(t: ^testing.T) {
 }
 
 @(test)
-order_by_nulls_only :: proc(t: ^testing.T) {
+order_group_join_nulls_and_temporal :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	expect_seq(t, `for x in input.xs { order by x; yield x }`, `{"xs":[3,null,1]}`, []string{`1`, `3`, `null`})
-}
-
-@(test)
-order_by_desc_nulls :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	expect_seq(t, `for x in input.xs { order by x desc; yield x }`, `{"xs":[3,null,1]}`, []string{`3`, `1`, `null`})
-}
-
-@(test)
-order_by_nulls_first :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	expect_seq(t, `for x in input.xs { order by x nulls first; yield x }`, `{"xs":[3,null,1]}`, []string{`null`, `1`, `3`})
-}
-
-@(test)
-order_by_temporal :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	expect_seq(t, `for e in input.events { order by to_datetime(e.at); yield e.id }`, `{"events":[{"id":"a","at":"2026-01-01T01:00:00+01:00"},{"id":"b","at":"2026-01-01T00:00:00.000000001Z"},{"id":"c","at":"2025-12-31T23:00:00Z"}]}`, []string{`"c"`, `"a"`, `"b"`})
 	expect_one(t, `[group e in input.events by k = to_datetime(e.at) into rows { yield count(rows) }]`, `{"events":[{"at":"2026-01-01T01:00:00+01:00"},{"at":"2026-01-01T00:00:00Z"},{"at":"2026-01-01T00:00:00.000000001Z"}]}`, `[2,1]`)
-}
-
-@(test)
-group_absent_null_keys :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	expect_one(t, `[group x in input.items by k = x.k into rows { yield count(rows) }]`, `{"items":[{"k":null},{"v":1},{"k":"a"}]}`, `[1,1,1]`)
-}
-
-@(test)
-join_temporal_keys :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	expect_seq(t, `for a in input.a { join b in input.b on to_datetime(a.t) == to_datetime(b.t); yield a.id + b.id }`, `{"a":[{"id":"1","t":"2026-01-01T01:00:00+01:00"}],"b":[{"id":"2","t":"2026-01-01T00:00:00Z"}]}`, []string{`"12"`})
-}
-
-@(test)
-sort_nan_order :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	expect_one(t, `first(sort([1, sqrt(-1), 0])) == sqrt(-1)`, `null`, `true`)
 	expect_one(t, `sqrt(-1) == sqrt(-1)`, `null`, `true`)
 	expect_one(t, `sqrt(-1) < 0`, `null`, `false`)
@@ -638,6 +589,14 @@ conversions_math_and_collections_more :: proc(t: ^testing.T) {
 	expect_one(t, `parse_duration('1h30m')`, `null`, `5400`)
 	expect_one(t, `format_duration(5400)`, `null`, `"1h30m"`)
 	expect_one(t, `sha256('abc')`, `null`, `"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`)
+	{
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		res := run_eval_src(t, "hmac_sha256(input, 'Jefe')", &h, query.bytes_borrowed(transmute([]u8)string("what do ya want for nothing?")))
+		defer release_result(&h, &res)
+		expect_json_values(t, &h, &res, []string{`"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"`})
+	}
 	expect_one(t, `md5('abc')`, `null`, `"900150983cd24fb0d6963f7d28e17f72"`)
 	expect_one(t, `hex_encode('ab')`, `null`, `"6162"`)
 	expect_one(t, `hex_decode('6162')`, `null`, `"ab"`)
@@ -2351,6 +2310,66 @@ sq_review_regressions :: proc(t: ^testing.T) {
 				expect_json_values(t, &h, &res, []string{`[true,["note-a"],"single"]`})
 				release_result(&h, &res)
 			}
+		}
+	}
+	// G110-F02: 33-param def does not panic slicing stack buffer; G111-F01: order_by budget abort has no double-release.
+	expect_one(t, `def f(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32) = a0; f(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32)`, `null`, `0`)
+	{
+		h: query.Heap; query.heap_init(&h, context.allocator); defer query.heap_destroy(&h)
+		inp, ok := build_json_input(&h, `{"xs":[{"x":3,"y":1},{"x":1,"y":2},{"x":2,"y":3},{"x":1,"y":1},{"x":4,"y":0},{"x":0,"y":9},{"x":5,"y":2},{"x":2,"y":0}]}`)
+		if ok { defer query.release(&h, inp); for lim in ([?]u64{10, 15, 20, 25}) { sb := query.step_budget_init(lim, nil, 1); res := run_eval_src(t, `for r in input.xs { order by r.x, r.y; yield r.x }`, &h, inp, sq.Eval_Options{steps = &sb}); testing.expect_value(t, res.status, query.Status.Error); release_result(&h, &res); query.clear_error(&h) } }
+	}
+	// Declared def return type runtime check, zip on tape arrays, streaming search on seq param, and pure top-level let join cache reuse.
+	expect_one(t, `def f(x): int = x; f(42)`, `null`, `42`)
+	{
+		h: query.Heap; query.heap_init(&h, context.allocator); defer query.heap_destroy(&h)
+		res := run_eval_src(t, `def f(x): int = x; f('nope')`, &h, query.NULL)
+		testing.expect(t, res.status == .Error && strings.contains(query.error_summary(&h.err, ""), "return value of 'f'"))
+		release_result(&h, &res); query.clear_error(&h)
+	}
+	expect_one(t, `[zip(input.a, input.b)]`, `{"a":[1,2],"b":["x","y"]}`, `[[1,"x"],[2,"y"]]`)
+	expect_one(t, `def find_nums(xs: seq) = search(xs, ~r/\d+/); [find_nums(input.lines).value]`, `{"lines":["a1","b","c22"]}`, `["1","22"]`)
+	expect_one(t, `[for x in input { order by x desc; limit 5000; yield x }]`, `[3,1,4,2]`, `[4,3,2,1]`)
+	{
+		prog, errs := sq.compile(`let tbl = sources.users; [for o in input { join u in tbl on o.uid == u.id; yield u.name }]`, {}, context.allocator)
+		defer sq.destroy_errors(errs, context.allocator)
+		defer sq.destroy_program(prog)
+		testing.expect(t, prog != nil && len(errs) == 0)
+		if prog != nil {
+			h: query.Heap; query.heap_init(&h, context.allocator); defer query.heap_destroy(&h)
+			uval, uok := build_json_input(&h, `[{"id":1,"name":"ada"}]`)
+			oval, ook := build_json_input(&h, `[{"uid":1}]`)
+			if uok && ook {
+				defer query.release(&h, uval); defer query.release(&h, oval)
+				srcs := make(map[string]query.Value); srcs["users"] = uval
+				defer delete(srcs)
+				run: sq.Run; testing.expect(t, sq.run_init(&run, prog, context.allocator)); defer sq.run_destroy(&run)
+				sink: Test_Sink; defer { for v in sink.vals { query.release(&h, v) }; delete(sink.vals) }
+				testing.expect_value(t, sq.eval_with_run(&run, &h, {input = oval, sources = srcs}, test_sink, &sink), query.Status.Ok)
+				testing.expect_value(t, len(run.join_caches), 1)
+				testing.expect(t, run.join_caches[0].hashable)
+			}
+		}
+	}
+	// Compact failing-allocator OOM sweep over sq.eval (zero leaks).
+	{
+		prog, errs := sq.compile(`[for x in input.xs { where x.v > 0; order by x.v desc; yield { k: x.k, v: x.v + 1 } }]`, {}, context.allocator)
+		defer sq.destroy_errors(errs, context.allocator)
+		defer sq.destroy_program(prog)
+		if prog != nil {
+			sw := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+				p := (^sq.Program)(data)
+				h: query.Heap; query.heap_init(&h, a); defer query.heap_destroy(&h)
+				doc, berr := json.build(transmute([]u8)string(`{"xs":[{"k":"a","v":2},{"k":"b","v":1}]}`), .Json, {}, a)
+				if berr != nil { return }
+				inp, dst := query.document_value(&h, doc, true)
+				if dst != .Ok { tape.destroy_document(&doc); return }
+				defer query.release(&h, inp)
+				_ = sq.eval(p, &h, {input = inp}, proc(u: rawptr, v: query.Value) -> (bool, query.Status) {
+					query.release((^query.Heap)(u), v); return true, .Ok
+				}, &h)
+			}, prog, limit = 500)
+			testing.expectf(t, sw.bad == 0 && sw.refused > 0, "eval OOM sweep: runs=%d refused=%d bad=%d first_bad=%d", sw.runs, sw.refused, sw.bad, sw.first_bad)
 		}
 	}
 }

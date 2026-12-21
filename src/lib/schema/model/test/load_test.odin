@@ -1509,3 +1509,20 @@ load_deep_nesting_stack_reallocation :: proc(t: ^testing.T) {
 	testing.expect_value(t, cur.val, i64(99))
 	testing.expect_value(t, cur.extra["z"], i64(7))
 }
+
+@(test)
+odin_register_fragment_keeps_the_error :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Nonzero :: distinct i64
+	reg: model.Registry
+	defer model.destroy(&reg)
+	unfinished := []model.Fragment_Token{{.Object, ""}, {.Key, "not"}}
+	err := model.register_fragment(&reg, Nonzero, unfinished)
+	me, is_model := err.(model.Model_Error)
+	testing.expectf(t, is_model && me.kind == .Bad_Option, "an unfinished fragment gave %v", err)
+	refused := []model.Fragment_Token{{.Object, ""}, {.Key, "minimum"}, {.String, "x"}, {.Close, ""}}
+	err = model.register_fragment(&reg, Nonzero, refused)
+	me, is_model = err.(model.Model_Error)
+	testing.expectf(t, is_model && me.kind != .None && me.operand == "minimum" && me.want.text != "", "a bad fragment gave %v", err)
+	model.error_destroy(err)
+}

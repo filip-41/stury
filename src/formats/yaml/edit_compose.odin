@@ -8,11 +8,9 @@ import "stury:lib/ops/edit"
 // YAML overlay walk, scalar/key replacement, placement, and anchor source extraction.
 
 @(private)
-queue_child_edits :: proc(cx: ^Cx, c: u32, stack: ^[dynamic]Handle) -> Edit_Error {
+queue_child_edits :: proc(cx: ^Cx, c: u32, stack: ^[dynamic]edit.Handle) -> edit.Error {
 	for it in items_of(cx, c) or_return {
-		if ch, has := cx.ov.by_base[tape.Node_Index(it.value)]; has {
-			if cn, cok := edit.get_node(cx.ov, ch); cok && cn.has_edits { append(stack, ch) or_return }
-		}
+		if _, ch, ok := edited_node(cx, it.value); ok { append(stack, ch) or_return }
 	}
 	return nil
 }
@@ -24,25 +22,23 @@ alias_has_interior_edit :: proc(cx: ^Cx, bn: u32, n: ^edit.Edit_Node) -> bool {
 		if fo.kind != .Alias || fo.deleted { return true }
 	}
 	if is_container(cx.doc.nodes[bn].kind) {
-		for j in bn + 1 ..< bn + subtree_len(cx.doc, tape.Node_Index(bn)) {
-			if ch, has := cx.ov.by_base[tape.Node_Index(j)]; has {
-				if cn, ok := edit.get_node(cx.ov, ch); ok && cn.has_edits { return true }
-			}
+		for j in bn + 1 ..< u32(tape.node_after(cx.doc, tape.Node_Index(bn))) {
+			if _, _, ok := edited_node(cx, j); ok { return true }
 		}
 	}
 	return false
 }
 
 @(private)
-compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
-	stack := make([dynamic]Handle, 0, 32, cx.a) or_return
+compose_walk :: proc(cx: ^Cx, root: edit.Handle) -> edit.Error {
+	stack := make([dynamic]edit.Handle, 0, 32, cx.a) or_return
 	append(&stack, root) or_return
 	for len(stack) > 0 {
 		h := pop(&stack)
 		n, ok := edit.get_node(cx.ov, h)
 		if !ok || !n.has_edits { continue }
 		bn := n.base
-		has_base := bn != tape.NO_NODE && int(bn) < len(cx.doc.nodes)
+		has_base := bn != tape.NO_NODE && uint(bn) < uint(len(cx.doc.nodes))
 		if has_base {
 			if cx.dead[bn] { continue }
 			if .Alias in cx.flags[bn] && n.state != .Replaced && alias_has_interior_edit(cx, u32(bn), n) {
@@ -77,16 +73,10 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 						}
 					}
 					if own_only {
-						items, ierr := items_of(cx, u32(bn))
-						if ierr != nil { return ierr }
+						items := items_of(cx, u32(bn)) or_return
 						for it in items {
 							if .Merged_Member in cx.flags[it.value] {
-								if ch, has := cx.ov.by_base[tape.Node_Index(it.value)]; has {
-									if cn, cn_ok := edit.get_node(cx.ov, ch); cn_ok && cn.has_edits {
-										own_only = false
-										break
-									}
-								}
+								if _, _, has_ed := edited_node(cx, it.value); has_ed { own_only = false; break }
 							}
 						}
 					}
@@ -101,7 +91,7 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 					record_unshare(cx, "<<", mpath, "expanded merge key into standalone mapping") or_return
 					before_len := len(cx.splices)
 					apply_replace(cx, h, n) or_return
-					for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }
+					mark_splices_rewritten(cx, before_len)
 				} else {
 					apply_merge_mapping(cx, h, n, u32(bn), &stack) or_return
 				}
@@ -116,9 +106,8 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 		}
 
 		if n.state == .Replaced {
-			if has_base {
-				unshare_or_refuse_subtree_anchors(cx, u32(bn), "replacing a subtree containing an anchored YAML node with live aliases requires reflow") or_return
-			}
+			if !has_base { return edit.refuse(.Bad_Handle, "cannot replace node without base") }
+			unshare_or_refuse_subtree_anchors(cx, u32(bn), "replacing a subtree containing an anchored YAML node with live aliases requires reflow") or_return
 			apply_replace(cx, h, n) or_return
 			continue
 		}
@@ -146,7 +135,7 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 }
 
 @(private)
-has_edited_duplicate_key :: proc(cx: ^Cx, n: ^edit.Edit_Node) -> (has_dup: bool, err: Edit_Error) {
+has_edited_duplicate_key :: proc(cx: ^Cx, n: ^edit.Edit_Node) -> (has_dup: bool, err: edit.Error) {
 	if n.base == tape.NO_NODE || cx.doc.nodes[n.base].kind != .Object { return false, nil }
 	items := items_of(cx, u32(n.base)) or_return
 	if len(items) <= 1 { return false, nil }
@@ -160,18 +149,18 @@ has_edited_duplicate_key :: proc(cx: ^Cx, n: ^edit.Edit_Node) -> (has_dup: bool,
 	}
 	for it in items {
 		kn := cx.doc.nodes[it.key]
+		is_str_key := kn.kind == .String || kn.kind == .Plain
 		tk: string
-		if (kn.kind == .String || kn.kind == .Plain) && kn.spelling & tape.SPELLING_DECODE == 0 {
+		if is_str_key && kn.spelling & tape.SPELLING_DECODE == 0 {
 			tk = string(tape.span_bytes(cx.doc, kn.lo, kn.n))
 		} else {
 			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
 			tk = tk_tmp.text
 		}
+		if !is_str_key { continue }
 		is_ed := n.state == .Container_Delta || (tk in edited_keys)
 		if !is_ed {
-			if ch, has := cx.ov.by_base[tape.Node_Index(it.value)]; has {
-				if cn, ok := edit.get_node(cx.ov, ch); ok && cn.has_edits { is_ed = true }
-			}
+			if _, _, ok := edited_node(cx, it.value); ok { is_ed = true }
 		}
 		cur := seen[tk]
 		cur.count += 1
@@ -185,15 +174,13 @@ has_edited_duplicate_key :: proc(cx: ^Cx, n: ^edit.Edit_Node) -> (has_dup: bool,
 }
 
 @(private)
-apply_key_replace :: proc(cx: ^Cx, k: u32, n: ^edit.Edit_Node) -> Edit_Error {
+apply_key_replace :: proc(cx: ^Cx, k: u32, n: ^edit.Edit_Node) -> edit.Error {
 	if fk := frozen_of(cx, k); fk != .None {
 		if fk == .Anchored {
 			if cx.opts.edit_anchors {
 				unfreeze_anchor_in_place(cx, k)
 			} else if cx.opts.reflow {
-				anc := k
-				for cx.parent[anc] != NIL && frozen_of(cx, cx.parent[anc]) == .Anchored { anc = cx.parent[anc] }
-				unshare_anchor(cx, anc) or_return
+				unshare_anchor(cx, k) or_return
 			} else {
 				return edit.refuse(.Anchor_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow")
 			}
@@ -208,19 +195,28 @@ apply_key_replace :: proc(cx: ^Cx, k: u32, n: ^edit.Edit_Node) -> Edit_Error {
 }
 
 @(private)
-apply_replace :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
+apply_replace :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node) -> edit.Error {
 	v := u32(n.base)
 	style, explicit_style := edit.explicit_style(n)
+	has_alias, has_prop := false, false
 	for fo in n.facts {
-		if fo.kind == .Alias && !fo.deleted && len(fo.values) > 0 { return apply_facts(cx, v, n, h) }
+		if !fo.deleted {
+			if fo.kind == .Alias && len(fo.values) > 0 { has_alias = true }
+			if fo.kind == .Tag || fo.kind == .Anchor { has_prop = true }
+		}
+	}
+	if has_alias {
+		if has_prop { return edit.refuse(.Fact_No_Place, "cannot combine alias with tag or anchor on the same node", cx.lo[v]) }
+		return apply_facts(cx, v, n, h)
 	}
 
 	inh := edit.inherited_style(cx.ov, n) if !explicit_style else .None
 	raw_text: []u8
+	raw_sh: Text_Shape
 	is_raw := n.val.kind == .Raw
 	if is_raw {
 		raw_text = transmute([]u8)n.val.text
-		validate_raw_value(raw_text, cx.spec, cx.yaml_opts, cx.a) or_return
+		raw_sh = validate_raw_value(raw_text, cx.spec, cx.yaml_opts, cx.a) or_return
 	} else {
 		buf := make([dynamic]u8, 0, 64, cx.a) or_return
 		eff_style := style if explicit_style else (inh if (inh == .Hex || inh == .Octal) else .None)
@@ -232,6 +228,11 @@ apply_replace :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 		#partial switch fo.kind {
 		case .Comment, .Comment_Inline, .Comment_Foot: apply_single_comment_fact(cx, v, fo) or_return
 		case .Tag, .Anchor:                            apply_single_prop_fact(cx, v, fo) or_return
+		case .Tag_Number:
+			if !fo.deleted { return edit.refuse(.Fact_No_Place, "YAML does not support numeric tag facts", cx.lo[v]) }
+		case .Style:
+		case:
+			return edit.refuse(.Fact_No_Place, "YAML does not support this fact kind", cx.lo[v])
 		}
 	}
 	mark_dead_subtree(cx, v)
@@ -240,26 +241,26 @@ apply_replace :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 	if !is_raw && n.val.kind == .String && !explicit_style && n.base != tape.NO_NODE {
 		t = spelled_as_before(cx, v, n.val.text, t, inh)
 	}
-	sh := shape_text(cx, t)
+	sh := raw_sh if is_raw else shape_text(cx, t)
 	can_sub := v != u32(tape.ROOT) &&
 		cx.doc.nodes[v].kind < .Array &&
 		sh.form == .Inline &&
 		len(n.facts) == 0 &&
 		len(tape.facts_of(cx.doc, tape.Node_Index(v))) == 0 &&
-		cx.parent[v] != NIL &&
+		cx.parent[v] != u32(tape.NO_NODE) &&
 		!(.Flow in cx.flags[cx.parent[v]]) &&
 		!(n.base != tape.NO_NODE && (.After_Props in cx.flags[v] || cx.doc.nodes[v].n == 0))
 	if is_raw {
 		can_sub &&= bytes.index_any(t, transmute([]u8)string("\n\r#*&!%,[]{}")) < 0 &&
 			!(len(t) >= 3 && (string(t[:3]) == "---" || string(t[:3]) == "..."))
 	} else {
-		can_sub &&= n.val.kind < .Array && n.val.kind != .Base_Ref
+		can_sub &&= n.val.kind < .Array
 	}
 	return place(cx, v, t, sh, can_sub)
 }
 
 @(private)
-place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in := false) -> Edit_Error {
+place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in := false) -> edit.Error {
 	if _, existed := cx.seen[u64(v) << 8 | 0xff]; existed { return nil }
 	if _, merr := map_insert(&cx.seen, u64(v) << 8 | 0xff, struct{}{}); merr != nil { return merr }
 
@@ -267,7 +268,7 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 	src, lo, hi, p := cx.src, cx.lo[v], cx.hi[v], cx.parent[v]
 	b := make([dynamic]u8, 0, len(t) + 16, cx.a) or_return
 	need_prefix_space := .After_Props in cx.flags[v] && sh.form != .Block
-	if p != NIL && (.Flow in cx.flags[p]) {
+	if p != u32(tape.NO_NODE) && (.Flow in cx.flags[p]) {
 		need_colon := false
 		if cx.doc.nodes[p].kind == .Object && cx.doc.nodes[v].role == .Value && v > 0 {
 			colon := colon_after(src, cx.hi[v - 1])
@@ -292,7 +293,7 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 			}
 			append(&b, ..ft) or_return
 		}
-		return add_splice(cx, lo, hi, b[:], tape.Node_Index(v), subtree_only && !need_prefix_space && !need_colon)
+		edit.push_splice(cx.splices, lo, hi, b[:], tape.Node_Index(v), subtree_only = subtree_only && !need_prefix_space && !need_colon) or_return; return nil
 	}
 	if sh.form == .Block && (.Bracket in cx.flags[v]) && !(v in cx.reflowed) {
 		ft := flow_text(cx, v, t, sh) or_return
@@ -307,7 +308,7 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 	first := yaml_first_on_line(src, lo)
 	placed_col := false
 	switch {
-	case p == NIL:
+	case p == u32(tape.NO_NODE):
 		if sh.form == .Literal && has_trailing_hash_comment(src, lo, hi) {
 			return place_literal_with_comment(cx, &b, v, lo, hi, t, 0)
 		}
@@ -317,7 +318,7 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 			put_spaces_to(&b, int(lo - from)) or_return
 			col = column_of(src, lo)
 		} else if sh.form == .Block {
-			from = lead_end(src, lo)
+			from = edit.trim_left_hws(src, lo)
 			append(&b, cx.eol) or_return
 		} else if !first && !need_prefix_space && lo > 0 && !kernel.is_ws(src[lo - 1]) {
 			append(&b, ' ') or_return
@@ -337,12 +338,13 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 		from = indent_end(src, lo)
 		put_spaces_to(&b, int(lo - from)) or_return
 		put_lines(cx, &b, t, column_of(src, lo)) or_return
-	case lead_end(src, lo) < lo && src[lead_end(src, lo) - 1] == '-' && bytes.index_byte(src[lead_end(src, lo):lo], '\t') < 0:
+	case edit.trim_left_hws(src, lo) < lo && src[edit.trim_left_hws(src, lo) - 1] == '-' && bytes.index_byte(src[edit.trim_left_hws(src, lo):lo], '\t') < 0:
+		le := edit.trim_left_hws(src, lo)
 		if has_trailing_hash_comment(src, lo, hi) {
-			return insert_block_after_comment(cx, &b, lead_end(src, lo), hi, t, sh.head, column_of(src, lo), tape.Node_Index(v))
+			return insert_block_after_comment(cx, &b, le, hi, t, sh.head, column_of(src, lo), tape.Node_Index(v))
 		}
 		if sh.head == 0 && len(t) > 0 && t[0] == '#' {
-			from = lead_end(src, lo)
+			from = le
 			col := column_of(src, cx.lo[p]) + 2
 			append_eol_indent(cx, &b, col) or_return
 			put_lines(cx, &b, t, col) or_return
@@ -350,7 +352,7 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 			put_lines(cx, &b, t, column_of(src, lo)) or_return
 		}
 	case:
-		from = lead_end(src, lo)
+		from = edit.trim_left_hws(src, lo)
 		col := column_of(src, cx.lo[p]) + 2
 		if from > 0 && src[from - 1] == '-' && !(sh.head == 0 && len(t) > 0 && t[0] == '#') {
 			append(&b, ' ') or_return
@@ -362,26 +364,34 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 	}
 	eol_added := hi > lo && src[hi - 1] == '\n'
 	if eol_added { append(&b, cx.eol) or_return }
-	return add_splice(cx, from, hi, b[:], tape.Node_Index(v), subtree_only && from == lo && !need_prefix_space && !placed_col && !eol_added)
+	edit.push_splice(cx.splices, from, hi, b[:], tape.Node_Index(v), subtree_only = subtree_only && from == lo && !need_prefix_space && !placed_col && !eol_added) or_return; return nil
+}
+
+@(private)
+trailing_hash_comment :: proc "contextless" (src: []u8, from: u64) -> []u8 #no_bounds_check {
+	if from < u64(len(src)) && rest_is_blank(src, from) {
+		end_line := content_end(src, from)
+		if hash := bytes.index_byte(src[from:end_line], '#'); hash >= 0 {
+			return src[from + u64(hash):end_line]
+		}
+	}
+	return nil
 }
 
 @(private)
 has_trailing_hash_comment :: proc "contextless" (src: []u8, lo, hi: u64) -> bool #no_bounds_check {
-	return (hi == lo || src[hi - 1] != '\n') &&
-		hi < u64(len(src)) &&
-		rest_is_blank(src, hi) &&
-		bytes.index_byte(src[hi:content_end(src, hi)], '#') >= 0
+	return (hi == lo || src[hi - 1] != '\n') && trailing_hash_comment(src, hi) != nil
 }
 
 @(private)
-insert_block_after_comment :: proc(cx: ^Cx, b: ^[dynamic]u8, from, hi: u64, t: []u8, head, col: int, node: tape.Node_Index) -> Edit_Error {
+insert_block_after_comment :: proc(cx: ^Cx, b: ^[dynamic]u8, from, hi: u64, t: []u8, head, col: int, node: tape.Node_Index) -> edit.Error {
 	body := t
 	if head > 0 {
 		append(b, ' ') or_return
 		append(b, ..t[:head]) or_return
 		body = t[min(len(t), bytes.index_byte(t, '\n') + 1):]
 	}
-	add_splice(cx, from, hi, b[:], node, false) or_return
+	edit.push_splice(cx.splices, from, hi, b[:], node) or_return
 	nl := edit.next_line(cx.src, hi)
 	lines := make([dynamic]u8, 0, len(body) + col + 4, cx.a) or_return
 	eof_no_nl := nl == u64(len(cx.src)) && (nl == 0 || cx.src[nl - 1] != '\n')
@@ -389,22 +399,22 @@ insert_block_after_comment :: proc(cx: ^Cx, b: ^[dynamic]u8, from, hi: u64, t: [
 	if len(body) > 0 && body[0] != '\n' && body[0] != '\r' { put_spaces_to(&lines, col) or_return }
 	put_lines(cx, &lines, body, col) or_return
 	if !eof_no_nl { append(&lines, cx.eol) or_return }
-	return add_splice(cx, nl, nl, lines[:], node, false, end_insert = true)
+	edit.push_splice(cx.splices, nl, nl, lines[:], node, end_insert = true) or_return; return nil
 }
 
 @(private)
-place_literal_with_comment :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, lo, hi: u64, t: []u8, col: int) -> Edit_Error {
+place_literal_with_comment :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, lo, hi: u64, t: []u8, col: int) -> edit.Error {
 	nl_in := bytes.index_byte(t, '\n')
 	if nl_in < 0 {
 		put_lines(cx, b, t, col) or_return
-		return add_splice(cx, lo, hi, b[:], tape.Node_Index(v), false)
+		edit.push_splice(cx.splices, lo, hi, b[:], tape.Node_Index(v)) or_return; return nil
 	}
 	append(b, ..trim_break(t[:nl_in + 1])) or_return
 	return insert_block_after_comment(cx, b, lo, hi, t[nl_in + 1:], 0, col, tape.Node_Index(v))
 }
 
 @(private)
-place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -> (from: u64, done: bool, extra_space: bool, err: Edit_Error) {
+place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -> (from: u64, done: bool, extra_space: bool, err: edit.Error) {
 	src, lo, hi, key := cx.src, cx.lo[v], cx.hi[v], v - 1
 	kcol := column_of(src, cx.lo[cx.parent[v]])
 	colon := colon_after(src, cx.hi[key])
@@ -423,14 +433,14 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 			put_lines(cx, b, t, column_of(src, lo)) or_return
 			return from, false, from != lo, nil
 		}
-		if explicit && yaml_first_on_line(src, colon) && yaml_line_start(src, colon) == yaml_line_start(src, lo) && lead_end(src, lo) == colon + 1 {
+		if explicit && yaml_first_on_line(src, colon) && yaml_line_start(src, colon) == yaml_line_start(src, lo) && edit.trim_left_hws(src, lo) == colon + 1 {
 			put_lines(cx, b, t, column_of(src, lo)) or_return
 			return lo, false, false, nil
 		}
 		learn_layout(cx)
 		bcol := kcol + (cx.seq_off if sh.seq else cx.step)
 		if has_trailing_hash_comment(src, lo, hi) {
-			insert_block_after_comment(cx, b, lead_end(src, lo), hi, t, sh.head, bcol, tape.Node_Index(v)) or_return
+			insert_block_after_comment(cx, b, edit.trim_left_hws(src, lo), hi, t, sh.head, bcol, tape.Node_Index(v)) or_return
 			return hi, true, true, nil
 		}
 		body := t
@@ -440,7 +450,7 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 		}
 		append_eol_indent(cx, b, bcol) or_return
 		put_lines(cx, b, body, bcol) or_return
-		return lead_end(src, lo), false, true, nil
+		return edit.trim_left_hws(src, lo), false, true, nil
 	}
 	if !is_block(cx, v) {
 		added_sp := lo == colon + 1
@@ -453,18 +463,12 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 		return lo, false, added_sp, nil
 	}
 	from = colon + 1
-	comment: []u8
 	for f in tape.facts_of(cx.doc, tape.Node_Index(v)) {
 		if (f.kind == .Tag || f.kind == .Anchor) && f.lo + u64(f.n) <= lo {
 			from = max(from, f.lo + u64(f.n))
 		}
 	}
-	if from < u64(len(src)) && rest_is_blank(src, from) {
-		end_line := content_end(src, from)
-		if hash := bytes.index_byte(src[from:end_line], '#'); hash >= 0 {
-			comment = src[from + u64(hash):end_line]
-		}
-	}
+	comment := trailing_hash_comment(src, from)
 	append(b, ' ') or_return
 	if nl := bytes.index_byte(t, '\n'); sh.form == .Literal && comment != nil && nl >= 0 {
 		append(b, ..trim_break(t[:nl + 1])) or_return
@@ -497,26 +501,15 @@ block_source_end :: proc "contextless" (cx: ^Cx, a: u32) -> u64 #no_bounds_check
 	}
 	basis := column_of(src, cx.lo[a])
 	foot_min_col := basis
-	if p := cx.parent[a]; p != NIL && is_block(cx, p) {
+	if p := cx.parent[a]; p != u32(tape.NO_NODE) && is_block(cx, p) {
 		foot_min_col = max(basis, column_of(src, cx.lo[p]) + 1)
 	}
-	q := hi
-	if !(q > 0 && src[q - 1] == '\n') { q = edit.next_line(src, q) }
-	for q < u64(len(src)) {
-		r := q
-		for r < u64(len(src)) && blank_line(src, r) { r = edit.next_line(src, r) }
-		if r >= u64(len(src)) { break }
-		i := r
-		for i < u64(len(src)) && (src[i] == ' ' || src[i] == '\t') { i += 1 }
-		if i >= u64(len(src)) || src[i] != '#' || int(i - r) < foot_min_col { break }
-		hi = content_end(src, r)
-		q = edit.next_line(src, r)
-	}
+	_, hi = trailing_comment_block_end(src, hi, foot_min_col, true)
 	return hi
 }
 
-@(private = "file")
-append_dedented_lines :: proc(b: ^[dynamic]u8, src: []u8, basis: int, dedent_first: bool) -> Edit_Error {
+@(private)
+append_dedented_lines :: proc(b: ^[dynamic]u8, src: []u8, basis: int, dedent_first: bool) -> edit.Error {
 	for ls := 0; ls < len(src); {
 		nl := bytes.index_byte(src[ls:], '\n')
 		stop := len(src) if nl < 0 else ls + nl + 1
@@ -533,11 +526,11 @@ append_dedented_lines :: proc(b: ^[dynamic]u8, src: []u8, basis: int, dedent_fir
 }
 
 @(private)
-extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor, include_tag: bool, include_comments := true) -> (out: []u8, sh: Text_Shape, err: Edit_Error) {
+extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor: bool, include_comments := true) -> (out: []u8, sh: Text_Shape, err: edit.Error) {
 	doc := cx.doc
 	nd := doc.nodes[a]
 	blk := is_block(cx, a)
-	b := make([dynamic]u8, 0, int(cx.hi[a] - cx.lo[a]) + 32, cx.a) or_return
+	b := make([dynamic]u8, 0, int(max(cx.hi[a], cx.lo[a]) - cx.lo[a]) + 32, cx.a) or_return
 	prop_facts: [2]tape.Fact
 	prop_n := 0
 	hdr_comment: []u8
@@ -548,17 +541,14 @@ extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor, include_tag: bool, 
 			prop_end = max(prop_end, f.lo + u64(f.n))
 			after_hdr = max(after_hdr, edit.next_line(cx.src, f.lo + u64(f.n)))
 		}
-		if (f.kind == .Tag && include_tag) || (f.kind == .Anchor && include_anchor) {
+		if f.kind == .Tag || (f.kind == .Anchor && include_anchor) {
 			if prop_n < 2 { prop_facts[prop_n] = f; prop_n += 1 }
 		} else if blk && include_comments && f.kind == .Comment_Inline && f.lo < cx.lo[a] && len(hdr_comment) == 0 {
 			hdr_comment = cx.src[f.lo : f.lo + u64(f.n)]
 		}
 	}
-	if blk && include_comments && len(hdr_comment) == 0 && prop_end > 0 && prop_end < cx.lo[a] && rest_is_blank(cx.src, prop_end) {
-		end_line := content_end(cx.src, prop_end)
-		if hash := bytes.index_byte(cx.src[prop_end:end_line], '#'); hash >= 0 {
-			hdr_comment = cx.src[prop_end + u64(hash) : end_line]
-		}
+	if blk && include_comments && len(hdr_comment) == 0 && prop_end > 0 && prop_end < cx.lo[a] {
+		hdr_comment = trailing_hash_comment(cx.src, prop_end)
 	}
 	if prop_n == 2 && prop_facts[1].lo < prop_facts[0].lo {
 		prop_facts[0], prop_facts[1] = prop_facts[1], prop_facts[0]
@@ -587,7 +577,7 @@ extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor, include_tag: bool, 
 	if blk {
 		if prop_head > 0 { append(&b, cx.eol) or_return }
 		if include_comments {
-			if p := cx.parent[a]; p != NIL {
+			if p := cx.parent[a]; p != u32(tape.NO_NODE) {
 				if doc.nodes[p].kind == .Object && nd.role == .Value {
 					colon := colon_after(cx.src, cx.hi[a - 1])
 					if colon < cx.lo[a] {
@@ -632,14 +622,11 @@ extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor, include_tag: bool, 
 		if len(trailing_cmt) > 0 { append(&b, ..trailing_cmt) or_return }
 	}
 	t := trim_break(b[:])
-	if nd.kind == .String && is_block_scalar_style(text_style_of(nd.spelling)) {
-		return t, {form = .Literal}, nil
-	}
-	return t, {form = .Inline if bytes.index_byte(t, '\n') < 0 else .Lines}, nil
+	return t, leaf_text_shape(nd, bytes.index_byte(t, '\n') >= 0), nil
 }
 
 @(private)
-emit_anchor_as_alias :: proc(cx: ^Cx, a: u32, name: string) -> Edit_Error {
+emit_anchor_as_alias :: proc(cx: ^Cx, a: u32, name: string) -> edit.Error {
 	old_lo := props_lo(cx.doc, a, cx.lo[a])
 	old_hi := block_source_end(cx, a) if is_block(cx, a) else cx.hi[a]
 	if old_hi > old_lo && cx.src[old_hi - 1] == '\n' {
@@ -649,5 +636,5 @@ emit_anchor_as_alias :: proc(cx: ^Cx, a: u32, name: string) -> Edit_Error {
 	b := make([dynamic]u8, 0, len(name) + 2, cx.a) or_return
 	append(&b, '*') or_return
 	append(&b, name) or_return
-	return add_splice(cx, old_lo, old_hi, b[:], tape.Node_Index(a), false)
+	edit.push_splice(cx.splices, old_lo, old_hi, b[:], tape.Node_Index(a)) or_return; return nil
 }

@@ -97,34 +97,51 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 	frames.allocator = scratch
 	defer delete(frames)
 
-	text_key_off := u64(0)
-	has_text_key := false
-
-	src_off :: proc "contextless" (new_src_len: int, is_held: bool, tail_at, tail_lo: u64) -> (off: u64, err: runtime.Allocator_Error) {
-		if !is_held {
-			return u64(new_src_len), nil
-		}
-		delta := u64(new_src_len) - tail_at
-		if delta > max(u64) - tail_lo {
-			return 0, .Out_Of_Memory
-		}
-		return tail_lo + delta, nil
+	Attr_Ctx :: struct {
+		doc:          ^tape.Document,
+		old_to_new:   []tape.Node_Index,
+		new_nodes:    ^[dynamic]tape.Node,
+		new_src:      ^[dynamic]u8,
+		sat_counts:   ^[dynamic]tape.Child_Count,
+		frames:       ^[dynamic]Attr_Frame,
+		text_key_off: u64,
+		has_text_key: bool,
+		is_held:      bool,
+		tail_at:      u64,
+		tail_lo:      u64,
+		scratch:      runtime.Allocator,
+	}
+	actx := Attr_Ctx{
+		doc        = doc,
+		old_to_new = old_to_new,
+		new_nodes  = &new_nodes,
+		new_src    = &new_src,
+		sat_counts = &sat_counts,
+		frames     = &frames,
+		is_held    = is_held,
+		tail_at    = tail_at,
+		tail_lo    = tail_lo,
+		scratch    = scratch,
 	}
 
-	append_attr_pair :: proc(
-		doc: ^tape.Document,
-		new_nodes: ^[dynamic]tape.Node,
-		new_src: ^[dynamic]u8,
-		f: tape.Fact,
-		is_held: bool,
-		tail_at, tail_lo: u64,
-		scratch: runtime.Allocator,
-	) -> tape.Error {
-		name_tok, val_tok := tape.attribute(doc, f)
+	src_off :: proc "contextless" (ctx: ^Attr_Ctx) -> (off: u64, err: runtime.Allocator_Error) {
+		n := len(ctx.new_src^)
+		if !ctx.is_held {
+			return u64(n), nil
+		}
+		delta := u64(n) - ctx.tail_at
+		if delta > max(u64) - ctx.tail_lo {
+			return 0, .Out_Of_Memory
+		}
+		return ctx.tail_lo + delta, nil
+	}
+
+	append_attr_pair :: proc(ctx: ^Attr_Ctx, f: tape.Fact) -> tape.Error {
+		name_tok, val_tok := tape.attribute(ctx.doc, f)
 		stack_name: [128]u8 = ---
-		name_s, name_owned, nst := tape.decode_text(doc, name_tok, stack_name[:], scratch)
+		name_s, name_owned, nst := tape.decode_text(ctx.doc, name_tok, stack_name[:], ctx.scratch)
 		defer if name_owned != nil {
-			delete(name_owned, scratch)
+			delete(name_owned, ctx.scratch)
 		}
 		if nst == .Out_Of_Memory {
 			return .Out_Of_Memory
@@ -135,15 +152,15 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 		if u64(len(name_s)) >= u64(max(u32)) {
 			return .Out_Of_Memory
 		}
-		k_lo := src_off(len(new_src^), is_held, tail_at, tail_lo) or_return
-		docbuf.push(new_src, u8('@')) or_return
-		docbuf.append_bytes(new_src, transmute([]u8)name_s) or_return
+		k_lo := src_off(ctx) or_return
+		docbuf.push(ctx.new_src, u8('@')) or_return
+		docbuf.append_bytes(ctx.new_src, transmute([]u8)name_s) or_return
 		k_n := u32(len(name_s) + 1)
 
 		stack_val: [256]u8 = ---
-		val_s, val_owned, vst := tape.decode_text(doc, val_tok, stack_val[:], scratch)
+		val_s, val_owned, vst := tape.decode_text(ctx.doc, val_tok, stack_val[:], ctx.scratch)
 		defer if val_owned != nil {
-			delete(val_owned, scratch)
+			delete(val_owned, ctx.scratch)
 		}
 		if vst == .Out_Of_Memory {
 			return .Out_Of_Memory
@@ -151,52 +168,31 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 		if vst != .Ok {
 			return tape.Fault{at = val_tok.lo, kind = .Bad_Escape}
 		}
-		v_lo := src_off(len(new_src^), is_held, tail_at, tail_lo) or_return
-		docbuf.append_bytes(new_src, transmute([]u8)val_s) or_return
+		v_lo := src_off(ctx) or_return
+		docbuf.append_bytes(ctx.new_src, transmute([]u8)val_s) or_return
 		v_n := u32(len(val_s))
 
-		docbuf.push(new_nodes, tape.Node{lo = k_lo, n = k_n, kind = .String, role = .Key, spelling = 0}) or_return
-		docbuf.push(new_nodes, tape.Node{lo = v_lo, n = v_n, kind = .String, role = .Value, spelling = 0}) or_return
+		docbuf.push(ctx.new_nodes, tape.Node{lo = k_lo, n = k_n, kind = .String, role = .Key, spelling = 0}) or_return
+		docbuf.push(ctx.new_nodes, tape.Node{lo = v_lo, n = v_n, kind = .String, role = .Value, spelling = 0}) or_return
 		return nil
 	}
 
-	append_attrs :: proc(
-		doc: ^tape.Document,
-		flo, fhi: int,
-		new_nodes: ^[dynamic]tape.Node,
-		new_src: ^[dynamic]u8,
-		is_held: bool,
-		tail_at, tail_lo: u64,
-		scratch: runtime.Allocator,
-	) -> tape.Error {
+	append_attrs :: proc(ctx: ^Attr_Ctx, flo, fhi: int) -> tape.Error {
 		for k := flo; k < fhi; k += 1 {
-			if doc.facts[k].kind == .Attribute {
-				append_attr_pair(doc, new_nodes, new_src, doc.facts[k], is_held, tail_at, tail_lo, scratch) or_return
+			if ctx.doc.facts[k].kind == .Attribute {
+				append_attr_pair(ctx, ctx.doc.facts[k]) or_return
 			}
 		}
 		return nil
 	}
 
-	emit_value :: proc(
-		doc: ^tape.Document,
-		old_idx: tape.Node_Index,
-		old_to_new: []tape.Node_Index,
-		new_nodes: ^[dynamic]tape.Node,
-		new_src: ^[dynamic]u8,
-		sat_counts: ^[dynamic]tape.Child_Count,
-		frames: ^[dynamic]Attr_Frame,
-		text_key_off: ^u64,
-		has_text_key: ^bool,
-		is_held: bool,
-		tail_at, tail_lo: u64,
-		scratch: runtime.Allocator,
-	) -> tape.Error {
-		orig := doc.nodes[old_idx]
-		flo := tape.facts_from(doc.facts, old_idx)
+	emit_value :: proc(ctx: ^Attr_Ctx, old_idx: tape.Node_Index) -> tape.Error {
+		orig := ctx.doc.nodes[old_idx]
+		flo := tape.facts_from(ctx.doc.facts, old_idx)
 		fhi := flo
 		attr_n := u32(0)
-		for fhi < len(doc.facts) && doc.facts[fhi].node == old_idx {
-			if doc.facts[fhi].kind == .Attribute {
+		for fhi < len(ctx.doc.facts) && ctx.doc.facts[fhi].node == old_idx {
+			if ctx.doc.facts[fhi].kind == .Attribute {
 				attr_n += 1
 			}
 			fhi += 1
@@ -204,13 +200,13 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 
 		if orig.kind >= .Array {
 			is_obj := orig.kind == .Object
-			new_idx := tape.Node_Index(len(new_nodes^))
-			old_to_new[old_idx] = new_idx
-			docbuf.push(new_nodes, orig) or_return
+			new_idx := tape.Node_Index(len(ctx.new_nodes^))
+			ctx.old_to_new[old_idx] = new_idx
+			docbuf.push(ctx.new_nodes, orig) or_return
 			if is_obj {
-				append_attrs(doc, flo, fhi, new_nodes, new_src, is_held, tail_at, tail_lo, scratch) or_return
+				append_attrs(ctx, flo, fhi) or_return
 			}
-			docbuf.push(frames, Attr_Frame{
+			docbuf.push(ctx.frames, Attr_Frame{
 				new_idx     = new_idx,
 				old_end     = old_idx + tape.Node_Index(orig.n),
 				cur         = old_idx + 1,
@@ -221,37 +217,37 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 		}
 
 		if attr_n > 0 {
-			new_idx := tape.Node_Index(len(new_nodes^))
-			old_to_new[old_idx] = new_idx
-			docbuf.push(new_nodes, tape.Node{lo = orig.lo, kind = .Object, role = .Value}) or_return
-			append_attrs(doc, flo, fhi, new_nodes, new_src, is_held, tail_at, tail_lo, scratch) or_return
+			new_idx := tape.Node_Index(len(ctx.new_nodes^))
+			ctx.old_to_new[old_idx] = new_idx
+			docbuf.push(ctx.new_nodes, tape.Node{lo = orig.lo, kind = .Object, role = .Value}) or_return
+			append_attrs(ctx, flo, fhi) or_return
 			children := attr_n
 			if orig.kind != .Null {
-				if !has_text_key^ {
-					text_key_off^ = src_off(len(new_src^), is_held, tail_at, tail_lo) or_return
-					docbuf.append_bytes(new_src, transmute([]u8)string(tape.TEXT_KEY)) or_return
-					has_text_key^ = true
+				if !ctx.has_text_key {
+					ctx.text_key_off = src_off(ctx) or_return
+					docbuf.append_bytes(ctx.new_src, transmute([]u8)string(tape.TEXT_KEY)) or_return
+					ctx.has_text_key = true
 				}
-				docbuf.push(new_nodes, tape.Node{
-					lo       = text_key_off^,
+				docbuf.push(ctx.new_nodes, tape.Node{
+					lo       = ctx.text_key_off,
 					n        = u32(len(tape.TEXT_KEY)),
 					kind     = .String,
 					role     = .Key,
 					spelling = tape.SPELLING_TEXT_KEY,
 				}) or_return
-				docbuf.push(new_nodes, orig) or_return
+				docbuf.push(ctx.new_nodes, orig) or_return
 				children += 1
 			}
-			docbuf.close_container(new_nodes[:], sat_counts, new_idx, children) or_return
+			docbuf.close_container(ctx.new_nodes[:], ctx.sat_counts, new_idx, children) or_return
 			return nil
 		}
 
-		old_to_new[old_idx] = tape.Node_Index(len(new_nodes^))
-		docbuf.push(new_nodes, orig) or_return
+		ctx.old_to_new[old_idx] = tape.Node_Index(len(ctx.new_nodes^))
+		docbuf.push(ctx.new_nodes, orig) or_return
 		return nil
 	}
 
-	emit_value(doc, tape.ROOT, old_to_new, &new_nodes, &new_src, &sat_counts, &frames, &text_key_off, &has_text_key, is_held, tail_at, tail_lo, scratch) or_return
+	emit_value(&actx, tape.ROOT) or_return
 
 	for len(frames) > 0 {
 		f := &frames[len(frames) - 1]
@@ -260,20 +256,14 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 			pop(&frames)
 			continue
 		}
+		v_old := f.cur + 1 if f.is_object else f.cur
 		if f.is_object {
-			k_old := f.cur
-			v_old := k_old + 1
-			f.cur = tape.node_after(doc, v_old)
-			f.child_count += 1
-			old_to_new[k_old] = tape.Node_Index(len(new_nodes))
-			docbuf.push(&new_nodes, doc.nodes[k_old]) or_return
-			emit_value(doc, v_old, old_to_new, &new_nodes, &new_src, &sat_counts, &frames, &text_key_off, &has_text_key, is_held, tail_at, tail_lo, scratch) or_return
-		} else {
-			v_old := f.cur
-			f.cur = tape.node_after(doc, v_old)
-			f.child_count += 1
-			emit_value(doc, v_old, old_to_new, &new_nodes, &new_src, &sat_counts, &frames, &text_key_off, &has_text_key, is_held, tail_at, tail_lo, scratch) or_return
+			old_to_new[f.cur] = tape.Node_Index(len(new_nodes))
+			docbuf.push(&new_nodes, doc.nodes[f.cur]) or_return
 		}
+		f.cur = tape.node_after(doc, v_old)
+		f.child_count += 1
+		emit_value(&actx, v_old) or_return
 	}
 
 	// Remap all non-`.Attribute` facts preserving node order.

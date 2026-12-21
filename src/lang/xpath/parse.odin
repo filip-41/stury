@@ -53,19 +53,37 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	p.preds.allocator = allocator
 	p.args.allocator = allocator
 
+	ns_copy: []Ns_Binding
+	exprs_s: []Expr
+	steps_s: []Step
+	preds_s: []Expr_Id
+	args_s:  []Expr_Id
+	box:     ^Program
+
 	defer {
 		delete(p.exprs)
 		delete(p.steps)
 		delete(p.preds)
 		delete(p.args)
 		if err.kind != .None {
+			free(box, allocator)
+			delete(args_s, allocator)
+			delete(preds_s, allocator)
+			delete(steps_s, allocator)
+			delete(exprs_s, allocator)
+			for b in ns_copy {
+				delete(b.prefix, allocator)
+				delete(b.uri, allocator)
+			}
+			delete(ns_copy, allocator)
 			delete(src_clone, allocator)
 		}
 	}
 
 	advance(&p)
 	if p.err.kind != .None {
-		return nil, p.err
+		err = p.err
+		return nil, err
 	}
 	if p.cur.kind == .Eof {
 		err = {kind = .Syntax, offset = 0, message = "empty XPath expression"}
@@ -74,7 +92,8 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 
 	root_id := parse_expr(&p)
 	if p.err.kind != .None {
-		return nil, p.err
+		err = p.err
+		return nil, err
 	}
 	if p.cur.kind != .Eof {
 		err = {kind = .Syntax, offset = p.cur.start, message = "unexpected trailing token in XPath expression"}
@@ -82,48 +101,33 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	}
 
 	// Clone static namespace bindings.
-	ns_copy: []Ns_Binding
 	if len(opts.namespaces) > 0 {
 		ns_slice, nerr := make([]Ns_Binding, len(opts.namespaces), allocator)
 		if nerr != nil {
 			err = {kind = .Memory, message = "out of memory"}
 			return nil, err
 		}
+		ns_copy = ns_slice
 		for b, i in opts.namespaces {
 			pc, pe := strings.clone(b.prefix, allocator)
 			uc, ue := strings.clone(b.uri, allocator)
 			if pe != nil || ue != nil {
 				delete(pc, allocator)
 				delete(uc, allocator)
-				for j in 0 ..< i {
-					delete(ns_slice[j].prefix, allocator)
-					delete(ns_slice[j].uri, allocator)
-				}
-				delete(ns_slice, allocator)
 				err = {kind = .Memory, message = "out of memory"}
 				return nil, err
 			}
-			ns_slice[i] = {prefix = pc, uri = uc}
+			ns_copy[i] = {prefix = pc, uri = uc}
 		}
-		ns_copy = ns_slice
 	}
 
-	exprs_s, e1 := seal_slice(&p.exprs, allocator)
-	steps_s, e2 := seal_slice(&p.steps, allocator)
-	preds_s, e3 := seal_slice(&p.preds, allocator)
-	args_s, e4 := seal_slice(&p.args, allocator)
-	box, berr := new(Program, allocator)
+	e1, e2, e3, e4, berr: runtime.Allocator_Error
+	exprs_s, e1 = seal_slice(&p.exprs, allocator)
+	steps_s, e2 = seal_slice(&p.steps, allocator)
+	preds_s, e3 = seal_slice(&p.preds, allocator)
+	args_s, e4 = seal_slice(&p.args, allocator)
+	box, berr = new(Program, allocator)
 	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || berr != nil {
-		free(box, allocator)
-		delete(args_s, allocator)
-		delete(preds_s, allocator)
-		delete(steps_s, allocator)
-		delete(exprs_s, allocator)
-		for b in ns_copy {
-			delete(b.prefix, allocator)
-			delete(b.uri, allocator)
-		}
-		delete(ns_copy, allocator)
 		err = {kind = .Memory, message = "out of memory"}
 		return nil, err
 	}
@@ -195,96 +199,60 @@ enter_depth :: proc "contextless" (p: ^Parser) -> bool {
 }
 
 @(private = "file")
-parse_expr :: proc(p: ^Parser) -> Expr_Id {
-	return parse_or(p)
+commit_slice :: proc(p: ^Parser, dst: ^[dynamic]$T, src: []T, off: int) -> (lo, n: u32, ok: bool) {
+	if len(src) == 0 {
+		return 0, 0, true
+	}
+	if u64(len(dst^)) + u64(len(src)) > u64(max(u32)) {
+		_ = fail(p, .Memory, off, "XPath expression too large")
+		return 0, 0, false
+	}
+	lo = u32(len(dst^))
+	n = u32(len(src))
+	if _, err := append(dst, ..src); err != nil {
+		_ = fail(p, .Memory, off, "out of memory")
+		return 0, 0, false
+	}
+	return lo, n, true
 }
 
 @(private = "file")
-parse_or :: proc(p: ^Parser) -> Expr_Id {
+parse_expr :: proc(p: ^Parser) -> Expr_Id {
 	if !enter_depth(p) { return NO_EXPR }
 	defer p.depth -= 1
-
-	lhs := parse_and(p)
-	for p.err.kind == .None && p.cur.kind == .Op_Or {
-		advance(p)
-		rhs := parse_and(p)
-		if p.err.kind != .None { return NO_EXPR }
-		lhs = add_expr(p, {kind = .Or, bin = {left = lhs, right = rhs}})
-	}
-	return lhs
+	return parse_binary(p, 1)
 }
 
 @(private = "file")
-parse_and :: proc(p: ^Parser) -> Expr_Id {
-	lhs := parse_equality(p)
-	for p.err.kind == .None && p.cur.kind == .Op_And {
-		advance(p)
-		rhs := parse_equality(p)
-		if p.err.kind != .None { return NO_EXPR }
-		lhs = add_expr(p, {kind = .And, bin = {left = lhs, right = rhs}})
+binary_op_info :: proc "contextless" (tok: Tok_Kind) -> (kind: Expr_Kind, prec: int, ok: bool) {
+	#partial switch tok {
+	case .Op_Or:    return .Or, 1, true
+	case .Op_And:   return .And, 2, true
+	case .Eq:       return .Eq, 3, true
+	case .Neq:      return .Neq, 3, true
+	case .Lt:       return .Lt, 4, true
+	case .Le:       return .Le, 4, true
+	case .Gt:       return .Gt, 4, true
+	case .Ge:       return .Ge, 4, true
+	case .Plus:     return .Add, 5, true
+	case .Minus:    return .Sub, 5, true
+	case .Star_Mul: return .Mul, 6, true
+	case .Op_Div:   return .Div, 6, true
+	case .Op_Mod:   return .Mod, 6, true
 	}
-	return lhs
+	return {}, 0, false
 }
 
 @(private = "file")
-parse_equality :: proc(p: ^Parser) -> Expr_Id {
-	lhs := parse_relational(p)
-	for p.err.kind == .None && (p.cur.kind == .Eq || p.cur.kind == .Neq) {
-		ek := Expr_Kind.Eq if p.cur.kind == .Eq else Expr_Kind.Neq
-		advance(p)
-		rhs := parse_relational(p)
-		if p.err.kind != .None { return NO_EXPR }
-		lhs = add_expr(p, {kind = ek, bin = {left = lhs, right = rhs}})
-	}
-	return lhs
-}
-
-@(private = "file")
-parse_relational :: proc(p: ^Parser) -> Expr_Id {
-	lhs := parse_additive(p)
-	for p.err.kind == .None {
-		ek: Expr_Kind
-		#partial switch p.cur.kind {
-		case .Lt: ek = .Lt
-		case .Le: ek = .Le
-		case .Gt: ek = .Gt
-		case .Ge: ek = .Ge
-		case:     return lhs
-		}
-		advance(p)
-		rhs := parse_additive(p)
-		if p.err.kind != .None { return NO_EXPR }
-		lhs = add_expr(p, {kind = ek, bin = {left = lhs, right = rhs}})
-	}
-	return lhs
-}
-
-@(private = "file")
-parse_additive :: proc(p: ^Parser) -> Expr_Id {
-	lhs := parse_multiplicative(p)
-	for p.err.kind == .None && (p.cur.kind == .Plus || p.cur.kind == .Minus) {
-		ek := Expr_Kind.Add if p.cur.kind == .Plus else Expr_Kind.Sub
-		advance(p)
-		rhs := parse_multiplicative(p)
-		if p.err.kind != .None { return NO_EXPR }
-		lhs = add_expr(p, {kind = ek, bin = {left = lhs, right = rhs}})
-	}
-	return lhs
-}
-
-@(private = "file")
-parse_multiplicative :: proc(p: ^Parser) -> Expr_Id {
+parse_binary :: proc(p: ^Parser, min_prec: int) -> Expr_Id {
 	lhs := parse_unary(p)
 	for p.err.kind == .None {
-		ek: Expr_Kind
-		#partial switch p.cur.kind {
-		case .Star_Mul: ek = .Mul
-		case .Op_Div:   ek = .Div
-		case .Op_Mod:   ek = .Mod
-		case:           return lhs
+		ek, prec, ok := binary_op_info(p.cur.kind)
+		if !ok || prec < min_prec {
+			return lhs
 		}
 		advance(p)
-		rhs := parse_unary(p)
+		rhs := parse_binary(p, prec + 1)
 		if p.err.kind != .None { return NO_EXPR }
 		lhs = add_expr(p, {kind = ek, bin = {left = lhs, right = rhs}})
 	}
@@ -317,8 +285,14 @@ parse_union :: proc(p: ^Parser) -> Expr_Id {
 }
 
 @(private = "file")
-is_node_type_name :: proc "contextless" (name: string) -> bool {
-	return name == "node" || name == "text" || name == "comment" || name == "processing-instruction"
+lookup_node_type :: proc "contextless" (name: string) -> (kind: Node_Test_Kind, ok: bool) {
+	switch name {
+	case "node":                   return .Node, true
+	case "text":                   return .Text, true
+	case "comment":                return .Comment, true
+	case "processing-instruction": return .Pi, true
+	}
+	return {}, false
 }
 
 @(private = "file")
@@ -327,10 +301,12 @@ starts_filter_expr :: proc "contextless" (p: ^Parser) -> bool {
 	case .Var, .LParen, .String, .Number:
 		return true
 	case .Name:
-		if len(p.cur.prefix) == 0 && !is_node_type_name(p.cur.local) {
-			return peek(p).kind == .LParen
-		}
-		if len(p.cur.prefix) > 0 && p.cur.local != "*" {
+		if len(p.cur.prefix) == 0 {
+			_, is_nt := lookup_node_type(p.cur.local)
+			if !is_nt {
+				return peek(p).kind == .LParen
+			}
+		} else if p.cur.local != "*" {
 			return peek(p).kind == .LParen
 		}
 	}
@@ -364,13 +340,10 @@ parse_path_expr :: proc(p: ^Parser) -> Expr_Id {
 			if !parse_relative_steps(p, &local_steps) {
 				return NO_EXPR
 			}
-			if u64(len(p.steps)) + u64(len(local_steps)) > u64(max(u32)) {
-				return fail(p, .Memory, p.cur.start, "XPath expression too large")
-			}
-			step_lo = u32(len(p.steps))
-			step_n = u32(len(local_steps))
-			if _, err := append(&p.steps, ..local_steps[:]); err != nil {
-				return fail(p, .Memory, p.cur.start, "out of memory")
+			cok: bool
+			step_lo, step_n, cok = commit_slice(p, &p.steps, local_steps[:], p.cur.start)
+			if !cok {
+				return NO_EXPR
 			}
 		}
 
@@ -415,8 +388,7 @@ parse_primary :: proc(p: ^Parser) -> Expr_Id {
 	case .Number:
 		tok := p.cur
 		advance(p)
-		txt := tok.text[:len(tok.text) - 1] if len(tok.text) > 1 && tok.text[len(tok.text) - 1] == '.' else tok.text
-		v, ok := strconv.parse_f64(txt)
+		v, ok := strconv.parse_f64(tok.text)
 		if !ok && !math.is_inf(v, 0) {
 			return fail(p, .Syntax, tok.start, "invalid number literal")
 		}
@@ -472,9 +444,6 @@ parse_func_call :: proc(p: ^Parser) -> Expr_Id {
 		return fail(p, .Semantic, tok.start, "unknown XPath function")
 	}
 	advance(p) // name
-	if p.cur.kind != .LParen {
-		return fail(p, .Syntax, p.cur.start, "expected '(' after function name")
-	}
 	advance(p) // `(`
 
 	local_args: [dynamic]Expr_Id
@@ -502,15 +471,9 @@ parse_func_call :: proc(p: ^Parser) -> Expr_Id {
 	if len(local_args) < min_a || len(local_args) > max_a {
 		return fail(p, .Semantic, tok.start, "wrong number of arguments to XPath function")
 	}
-	if u64(len(p.args)) + u64(len(local_args)) > u64(max(u32)) {
-		return fail(p, .Memory, tok.start, "XPath expression too large")
-	}
-	arg_lo := u32(len(p.args))
-	arg_n := u32(len(local_args))
-	if arg_n > 0 {
-		if _, err := append(&p.args, ..local_args[:]); err != nil {
-			return fail(p, .Memory, tok.start, "out of memory")
-		}
+	arg_lo, arg_n, cok := commit_slice(p, &p.args, local_args[:], tok.start)
+	if !cok {
+		return NO_EXPR
 	}
 	return add_expr(p, {kind = .Func_Call, call = {func = fid, arg_lo = arg_lo, arg_n = arg_n}})
 }
@@ -554,28 +517,25 @@ parse_location_path :: proc(p: ^Parser) -> Expr_Id {
 		}
 	}
 
-	if u64(len(p.steps)) + u64(len(local_steps)) > u64(max(u32)) {
-		return fail(p, .Memory, p.cur.start, "XPath expression too large")
-	}
-	step_lo := u32(len(p.steps))
-	step_n := u32(len(local_steps))
-	if step_n > 0 {
-		if _, err := append(&p.steps, ..local_steps[:]); err != nil {
-			return fail(p, .Memory, p.cur.start, "out of memory")
-		}
+	step_lo, step_n, cok := commit_slice(p, &p.steps, local_steps[:], p.cur.start)
+	if !cok {
+		return NO_EXPR
 	}
 	return add_expr(p, {kind = .Path, path = {absolute = absolute, step_lo = step_lo, step_n = step_n}})
 }
 
 @(private = "file")
 parse_relative_steps :: proc(p: ^Parser, out: ^[dynamic]Step) -> bool {
-	step, ok := parse_step(p)
-	if !ok { return false }
-	if _, err := append(out, step); err != nil {
-		_ = fail(p, .Memory, p.cur.start, "out of memory")
-		return false
-	}
-	for p.err.kind == .None && (p.cur.kind == .Slash || p.cur.kind == .Dbl_Slash) {
+	for {
+		step, ok := parse_step(p)
+		if !ok { return false }
+		if _, err := append(out, step); err != nil {
+			_ = fail(p, .Memory, p.cur.start, "out of memory")
+			return false
+		}
+		if p.err.kind != .None || (p.cur.kind != .Slash && p.cur.kind != .Dbl_Slash) {
+			return p.err.kind == .None
+		}
 		if p.cur.kind == .Dbl_Slash {
 			if _, err := append(out, Step{axis = .Descendant_Or_Self, test_kind = .Node}); err != nil {
 				_ = fail(p, .Memory, p.cur.start, "out of memory")
@@ -583,14 +543,7 @@ parse_relative_steps :: proc(p: ^Parser, out: ^[dynamic]Step) -> bool {
 			}
 		}
 		advance(p)
-		s2, ok2 := parse_step(p)
-		if !ok2 { return false }
-		if _, err := append(out, s2); err != nil {
-			_ = fail(p, .Memory, p.cur.start, "out of memory")
-			return false
-		}
 	}
-	return p.err.kind == .None
 }
 
 @(private = "file")
@@ -653,24 +606,15 @@ parse_step :: proc(p: ^Parser) -> (step: Step, ok: bool) {
 		advance(p)
 	} else if p.cur.kind == .Name {
 		tok := p.cur
-		if len(tok.prefix) == 0 && is_node_type_name(tok.local) && peek(p).kind == .LParen {
+		nt, is_nt := lookup_node_type(tok.local)
+		if len(tok.prefix) == 0 && is_nt && peek(p).kind == .LParen {
 			advance(p) // node type name
 			advance(p) // `(`
-			switch tok.local {
-			case "node":
-				test_kind = .Node
-			case "text":
-				test_kind = .Text
-			case "comment":
-				test_kind = .Comment
-			case "processing-instruction":
-				if p.cur.kind == .String {
-					test_kind = .Pi_Target
-					name = p.cur.text
-					advance(p)
-				} else {
-					test_kind = .Pi
-				}
+			test_kind = nt
+			if nt == .Pi && p.cur.kind == .String {
+				test_kind = .Pi_Target
+				name = p.cur.text
+				advance(p)
 			}
 			if p.cur.kind != .RParen {
 				_ = fail(p, .Syntax, p.cur.start, "expected ')' in node type test")
@@ -730,14 +674,9 @@ parse_predicates :: proc(p: ^Parser) -> (lo, n: u32) {
 			return 0, 0
 		}
 	}
-	if u64(len(p.preds)) + u64(len(local_preds)) > u64(max(u32)) {
-		_ = fail(p, .Memory, p.cur.start, "XPath expression too large")
-		return 0, 0
-	}
-	lo = u32(len(p.preds))
-	n = u32(len(local_preds))
-	if _, err := append(&p.preds, ..local_preds[:]); err != nil {
-		_ = fail(p, .Memory, p.cur.start, "out of memory")
+	cok: bool
+	lo, n, cok = commit_slice(p, &p.preds, local_preds[:], p.cur.start)
+	if !cok {
 		return 0, 0
 	}
 	return lo, n

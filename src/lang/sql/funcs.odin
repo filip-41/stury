@@ -125,24 +125,7 @@ eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			}
 			digits = query.trunc_i64(dv)
 		}
-		if !has_d || digits == 0 {
-			if iv, exact := query.as_exact_i64(v); exact {
-				return query.int_value(iv), true
-			}
-		}
-		f := query.as_f64(v)
-		if math.is_nan(f) || math.is_inf(f, 0) {
-			return query.double_value(f), true
-		}
-		if !has_d || digits == 0 {
-			r := math.round(f)
-			if r >= f64(min(i64)) && r < 9223372036854775808.0 {
-				return query.int_value(i64(r)), true
-			}
-			return query.double_value(r), true
-		}
-		pow := math.pow10_f64(f64(clamp(digits, -300, 300)))
-		return query.double_value(math.round(f * pow) / pow), true
+		return query.num_round(v, digits), true
 
 	case .Floor, .Ceil:
 		v, ok := eval_expr(ec, e.list[0])
@@ -152,8 +135,8 @@ eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if query.type_of(v) != .Number {
 			return ec_fail(ec, .Failed, "FLOOR/CEIL requires a numeric operand")
 		}
-		if iv, iok := query.as_exact_i64(v); iok {
-			return query.int_value(iv), true
+		if query.is_integer(v) {
+			return query.retain(v), true
 		}
 		f := query.as_f64(v)
 		r := math.floor(f) if e.func_kind == .Floor else math.ceil(f)
@@ -255,32 +238,8 @@ eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if query.type_of(v) != .Object {
 			return ec_fail(ec, .Failed, "JSON_KEYS requires an object operand")
 		}
-		n := query.length_of(h, v)
-		if h.tainted { ec.end = .Tainted; return query.ABSENT, false }
-		arr, ast := query.make_array(h, n)
+		arr, ast := query.keys_of(h, v, sorted = false)
 		if ast != .Ok { return ec_fail_heap(ec) }
-		cur, cst := query.cursor_open(h, v)
-		if cst != .Ok { query.release(h, arr); return ec_fail_heap(ec) }
-		defer query.cursor_close(&cur)
-		for {
-			if !tick_step(ec) { query.release(h, arr); return query.ABSENT, false }
-			k, val, more, mst := query.cursor_next(h, &cur)
-			query.release(h, val)
-			if mst != .Ok {
-				query.release(h, k)
-				query.release(h, arr)
-				return ec_fail_heap(ec)
-			}
-			if !more {
-				query.release(h, k)
-				break
-			}
-			// `query.append_owned` consumes `k` even on error (no extra release).
-			if pst := query.append_owned(h, &arr, k); pst != .Ok {
-				query.release(h, arr)
-				return ec_fail_heap(ec)
-			}
-		}
 		return arr, true
 
 	case .Array_Contains:

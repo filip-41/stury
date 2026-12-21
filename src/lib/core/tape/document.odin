@@ -167,6 +167,63 @@ partial_block :: proc(paths, answers, kept, missing, names: int, dups: Duplicate
 	return
 }
 
+// Allocates a `Partial` extending `old` (may be nil) with `missing_names` copied to the front of `names`
+// and room for `add_missing` new `Missing_Name` entries. Copies `old.starts`, `old.answers`, `old.kept`,
+// and `old.names` (after `name_shift`), leaving `p.missing` for the caller to populate.
+@(require_results)
+partial_extend :: proc(
+	old: ^Partial,
+	missing_names: []string,
+	add_missing: int,
+	dups: Duplicates,
+	allocator: runtime.Allocator,
+) -> (p: ^Partial, name_shift: u32, err: runtime.Allocator_Error) {
+	paths := max(len(old.starts) - 1, 0) if old != nil else 0
+	old_answers := old.answers if old != nil else nil
+	old_kept := old.kept if old != nil else nil
+	old_missing := old.missing if old != nil else nil
+	old_names := old.names if old != nil else nil
+	use_dups := old.dups if old != nil else dups
+	facts := old.facts if old != nil else true
+	if add_missing < 0 || add_missing > max(int) - len(old_missing) {
+		return nil, 0, .Out_Of_Memory
+	}
+	add_bytes := 0
+	for m in missing_names {
+		if len(m) > max(int) - add_bytes { return nil, 0, .Out_Of_Memory }
+		add_bytes += len(m)
+	}
+	if add_bytes > max(int) - len(old_names) || u64(add_bytes) + u64(len(old_names)) > u64(max(u32)) {
+		return nil, 0, .Out_Of_Memory
+	}
+	p = partial_block(paths, len(old_answers), len(old_kept), add_missing + len(old_missing), add_bytes + len(old_names), use_dups, allocator) or_return
+	p.facts = facts
+	if old != nil {
+		copy(p.starts, old.starts)
+		copy(p.answers, old_answers)
+		copy(p.kept, old_kept)
+	}
+	nw := 0
+	for m in missing_names {
+		copy(p.names[nw:], m)
+		nw += len(m)
+	}
+	if len(old_names) > 0 {
+		copy(p.names[nw:], old_names)
+	}
+	return p, u32(nw), nil
+}
+
+// Allocates a whole-root `Partial` (`paths = 1, answers = 1`, answering `{ROOT, .Found}`).
+@(require_results)
+partial_whole :: proc(dups: Duplicates, facts: bool, allocator: runtime.Allocator) -> (x: ^Partial, err: runtime.Allocator_Error) {
+	x = partial_block(1, 1, 0, 0, 0, dups, allocator) or_return
+	x.facts = facts
+	x.answers[0] = {ROOT, .Found}
+	x.starts[1] = 1
+	return x, nil
+}
+
 @(private = "file")
 clone_list :: proc(list: []$T, allocator: runtime.Allocator) -> (out: []T, err: runtime.Allocator_Error) {
 	if len(list) == 0 {

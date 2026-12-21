@@ -11,15 +11,6 @@ import "stury:lib/schema/rules"
 MAX_LIST_PATTERN_LEN :: 64 * 1024
 
 @(private = "file")
-parse_strict_u64 :: proc(s: string) -> (u64, bool) {
-	if len(s) == 0 { return 0, false }
-	for i in 0 ..< len(s) {
-		if s[i] < '0' || s[i] > '9' { return 0, false }
-	}
-	return strconv.parse_u64_of_base(s, 10)
-}
-
-@(private = "file")
 regex_max_paren_depth :: proc "contextless" (pat: string) -> int {
 	depth, max_d := 0, 0
 	in_class := false
@@ -77,12 +68,7 @@ Simple_Slot :: enum u8 {
 @(private)
 xc_compile_global_simple :: proc(c: ^Xsd_Compiler, idx, depth: int, slot: Simple_Slot = .Plain) -> rules.Node_Index {
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return rules.NONE }
-	cache: []rules.Node_Index
-	switch slot {
-	case .Plain: cache = c.st_nodes
-	case .Elem:  cache = c.elem_st_nodes
-	case .Attr:  cache = c.attr_st_nodes
-	}
+	cache := c.st_slot_nodes[slot]
 	if existing := cache[idx]; existing != rules.NONE { return existing }
 	if c.active_simple[idx] {
 		xc_fail(c, .Cycle, "circular xs:simpleType definition", c.schema.simple_types[idx].node, c.schema.simple_types[idx].name)
@@ -210,6 +196,7 @@ xc_list_item_pattern_qname :: proc(c: ^Xsd_Compiler, qn: Xsd_QName, node: tape.N
 	if qname_is_xsd(qn) {
 		bt := lookup_builtin_type(qn.local)
 		if bt == .None { xc_fail(c, .Unresolved_Ref, "unknown built-in XSD datatype in xs:list itemType", node, qn.local); return "" }
+		if bt == .Idrefs || bt == .Nmtokens || bt == .Entities { xc_fail(c, .Syntax, "nested xs:list is not allowed", node, qn.local); return "" }
 		return builtin_list_item_pattern(bt)
 	}
 	bidx, ok := xc_resolve_local(c, qn, &c.schema.simple_map, node, "xs:list itemType uses an external namespace", "unresolved xs:list itemType")
@@ -246,6 +233,21 @@ append_regex_alt :: proc(w: ^Regex_Writer, count: ^int, frag: string) {
 }
 
 @(private = "file")
+finish_list_pat :: proc(c: ^Xsd_Compiler, w: ^Regex_Writer, node: tape.Node_Index, check_depth: bool) -> string {
+	if w.oom { db_note_alloc_fail(&c.b); return "" }
+	res := strings.to_string(w.sb)
+	if len(res) > MAX_LIST_PATTERN_LEN {
+		xc_fail(c, .Budget_Exceeded, "xs:list item pattern exceeds size limit", node)
+		return ""
+	}
+	if check_depth && regex_max_paren_depth(res) > MAX_REGEX_PAREN_DEPTH - 4 {
+		xc_fail(c, .Bad_Facet, "xs:list item pattern exceeds regex nesting limit", node)
+		return ""
+	}
+	return res
+}
+
+@(private = "file")
 simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, depth: int) -> string {
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return "" }
 
@@ -258,12 +260,7 @@ simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, de
 			if frag in seen^ { return true }
 			if _, merr := map_insert(seen, frag, struct{}{}); merr != nil { db_note_alloc_fail(&c.b); return false }
 			append_regex_alt(w, count, frag)
-			if w.oom { db_note_alloc_fail(&c.b); return false }
-			if len(w.sb.buf) > MAX_LIST_PATTERN_LEN {
-				xc_fail(c, .Budget_Exceeded, "xs:list item pattern exceeds size limit", node)
-				return false
-			}
-			return true
+			return finish_list_pat(c, w, node, false) != ""
 		}
 		for mt in st.member_types {
 			frag := xc_list_item_pattern_qname(c, mt, st.node, depth)
@@ -273,12 +270,8 @@ simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, de
 			frag := simple_type_list_item_pattern(c, sub, depth + 1)
 			if db_failed(&c.b) || !check_push(c, &w, &seen, &count, frag, st.node) { return "" }
 		}
-		res := strings.to_string(w.sb) if count > 0 else `[^ \t\r\n]+`
-		if regex_max_paren_depth(res) > MAX_REGEX_PAREN_DEPTH - 4 {
-			xc_fail(c, .Bad_Facet, "xs:list item pattern exceeds regex nesting limit", st.node)
-			return ""
-		}
-		return res
+		if count == 0 { return `[^ \t\r\n]+` }
+		return finish_list_pat(c, &w, st.node, true)
 
 	case .List:
 		xc_fail(c, .Syntax, "nested xs:list is not allowed", st.node)
@@ -304,7 +297,7 @@ simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, de
 		}
 		frags := make([dynamic]string, 0, len(pats), c.b.scratch)
 		for pat in pats {
-			frag, rst := compile_xsd_fragment(pat, c.b.scratch)
+			frag, rst, _ := compile_xsd_patterns({pat}, c.b.scratch, false)
 			if !xc_check_regex_status(c, rst, st.node, pat) { return "" }
 			if !db_push(&c.b, &frags, frag) { return "" }
 		}
@@ -314,10 +307,7 @@ simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, de
 				if idx > 0 { rw_byte(&w, '|') }
 				write_regex_escaped(&w, ev)
 			}
-			if w.oom { db_note_alloc_fail(&c.b); return "" }
-			res := strings.to_string(w.sb)
-			if len(res) > MAX_LIST_PATTERN_LEN { xc_fail(c, .Budget_Exceeded, "xs:list item pattern exceeds size limit", st.node); return "" }
-			return res
+			return finish_list_pat(c, &w, st.node, false)
 		}
 		if len(frags) > 0 {
 			w := Regex_Writer{sb = strings.builder_make(0, 64, c.b.scratch)}
@@ -325,11 +315,7 @@ simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, de
 			for frag in frags {
 				append_regex_alt(&w, &count, frag)
 			}
-			if w.oom { db_note_alloc_fail(&c.b); return "" }
-			res := strings.to_string(w.sb)
-			if len(res) > MAX_LIST_PATTERN_LEN { xc_fail(c, .Budget_Exceeded, "xs:list item pattern exceeds size limit", st.node); return "" }
-			if regex_max_paren_depth(res) > MAX_REGEX_PAREN_DEPTH - 4 { xc_fail(c, .Bad_Facet, "xs:list item pattern exceeds regex nesting limit", st.node); return "" }
-			return res
+			return finish_list_pat(c, &w, st.node, true)
 		}
 		return base_pat
 	}
@@ -496,7 +482,7 @@ apply_facets :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, facets: []Xsd_Facet, 
 				xc_fail(c, .Bad_Facet, "length facet only applies to string, binary, and list types", f.node, f.value)
 				return
 			}
-			v, vok := parse_strict_u64(strings.trim_space(f.value))
+			v, vok := parse_nonneg_u64(f.value, false)
 			if !vok { xc_fail(c, .Bad_Facet, "invalid length facet value", f.node, f.value); return }
 			if sr.is_list {
 				if f.kind != .Max_Length && v > sr.list_min { sr.list_min, list_len_changed = v, true }
@@ -518,12 +504,12 @@ apply_facets :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, facets: []Xsd_Facet, 
 			_ = db_push(&c.b, &enums, f)
 		case .Total_Digits:
 			if has_total_digits { xc_fail(c, .Bad_Facet, "duplicate totalDigits facet", f.node, f.value); return }
-			v, vok := parse_strict_u64(strings.trim_space(f.value))
+			v, vok := parse_nonneg_u64(f.value, false)
 			if !vok || v == 0 { xc_fail(c, .Bad_Facet, "totalDigits must be a positive integer", f.node, f.value); return }
 			has_total_digits, total_digits = true, v
 		case .Fraction_Digits:
 			if has_frac_digits { xc_fail(c, .Bad_Facet, "duplicate fractionDigits facet", f.node, f.value); return }
-			v, vok := parse_strict_u64(strings.trim_space(f.value))
+			v, vok := parse_nonneg_u64(f.value, false)
 			if !vok { xc_fail(c, .Bad_Facet, "fractionDigits must be a non-negative integer", f.node, f.value); return }
 			has_frac_digits, frac_digits = true, v
 		case .White_Space:
@@ -562,13 +548,9 @@ apply_facets :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, facets: []Xsd_Facet, 
 	if eff_min_l > 0 && sr.empty_capable { sr.empty_capable = false; n.kinds -= {.Null} }
 
 	if len(patterns) > 0 {
-		ecma, rst := compile_xsd_patterns(patterns[:], c.b.scratch)
+		ecma, rst, any_empty_pat := compile_xsd_patterns(patterns[:], c.b.scratch)
 		if !xc_check_regex_status(c, rst, owner_node, patterns[0]) { return }
 		// Keep `.Null` on empty-capable strings if ANY pattern in the union matches `""` (e.g. `[a-z]*`, `(abc)?`, `a|`).
-		any_empty_pat := false
-		for p in patterns {
-			if xsd_pattern_matches_empty(p) { any_empty_pat = true; break }
-		}
 		if !any_empty_pat && sr.empty_capable { sr.empty_capable = false; n.kinds -= {.Null} }
 		kept_pat := db_keep(&c.b, ecma)
 		if db_failed(&c.b) { return }

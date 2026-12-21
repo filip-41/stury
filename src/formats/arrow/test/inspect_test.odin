@@ -62,21 +62,32 @@ arrow_inspect_file_and_stream_flat_and_nested :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+expect_fault_code :: proc(t: ^testing.T, err: tape.Error, want: string, loc := #caller_location) {
+	f, is_f := err.(tape.Fault)
+	testing.expectf(t, is_f && f.rules != nil && int(f.detail) < len(f.rules.details) && f.rules.details[f.detail].code == want, "got %v, want %s", err, want, loc = loc)
+}
+
+@(private = "file")
+write_empty_schema_ipc :: proc(t: ^testing.T, schema: ^arrow.Schema, loc := #caller_location) -> []u8 {
+	jdoc, jerr := json.build(transmute([]u8)string(`[]`))
+	testing.expect_value(t, jerr, nil, loc = loc)
+	defer tape.destroy(&jdoc)
+	ipc, _, werr := arrow.write(&jdoc, .File, {}, {schema = schema})
+	testing.expect_value(t, werr, nil, loc = loc)
+	return ipc
+}
+
 @(test)
 arrow_inspect_explicit_types_zero_rows_and_errors :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	jdoc, jerr := json.build(transmute([]u8)string(`[]`))
-	testing.expect_value(t, jerr, nil)
-	defer tape.destroy(&jdoc)
-
 	fields := []arrow.Field{
 		{name = "a", kind = .Int, bit_width = 16, is_signed = false, nullable = false},
 		{name = "b", kind = .Floating_Point, precision = .Single, nullable = true},
 		{name = "c", kind = .Fixed_Size_Bin, bit_width = 8, nullable = true},
 	}
 	schema := arrow.Schema{fields = fields}
-	ipc, _, werr := arrow.write(&jdoc, .File, {}, {schema = &schema})
-	testing.expect_value(t, werr, nil)
+	ipc := write_empty_schema_ipc(t, &schema)
 	defer delete(ipc)
 
 	info, ierr := arrow.inspect(ipc)
@@ -105,14 +116,9 @@ arrow_inspect_budgets_utf8_and_truncated_file :: proc(t: ^testing.T) {
 	// 1. Truncated Arrow IPC File header (`ARROW1\x00\x00`) must dispatch to `.File` -> `bad_magic`, not `.Stream` `truncated`.
 	trunc_file := []u8{'A', 'R', 'R', 'O', 'W', '1', 0, 0, 1, 2, 3, 4}
 	_, tf_err := arrow.inspect(trunc_file)
-	tf_fault, is_tf_fault := tf_err.(tape.Fault)
-	testing.expectf(t, is_tf_fault && tf_fault.rules != nil && int(tf_fault.detail) < len(tf_fault.rules.details) && tf_fault.rules.details[tf_fault.detail].code == "bad_magic", "got %v", tf_err)
+	expect_fault_code(t, tf_err, "bad_magic")
 
 	// 2. Memory and step budgets enforced on cloned names, `format_arrow_type`, and column * batch loop.
-	jdoc, jerr := json.build(transmute([]u8)string(`[]`))
-	testing.expect_value(t, jerr, nil)
-	defer tape.destroy(&jdoc)
-
 	long_name := strings.repeat("x", 2048)
 	defer delete(long_name)
 	nested_children := []arrow.Field{
@@ -122,8 +128,7 @@ arrow_inspect_budgets_utf8_and_truncated_file :: proc(t: ^testing.T) {
 		{name = long_name, kind = .Struct, nullable = true, children = nested_children},
 	}
 	big_schema := arrow.Schema{fields = big_fields}
-	ipc, _, werr := arrow.write(&jdoc, .File, {}, {schema = &big_schema})
-	testing.expect_value(t, werr, nil)
+	ipc := write_empty_schema_ipc(t, &big_schema)
 	defer delete(ipc)
 
 	_, mem_err := arrow.inspect(ipc, {budget = {memory = 1024}})
@@ -141,13 +146,11 @@ arrow_inspect_budgets_utf8_and_truncated_file :: proc(t: ^testing.T) {
 		{name = bad_utf8_name, kind = .Int, bit_width = 32, is_signed = true, nullable = false},
 	}
 	utf8_schema := arrow.Schema{fields = utf8_fields}
-	utf8_ipc, _, uwerr := arrow.write(&jdoc, .File, {}, {schema = &utf8_schema})
-	testing.expect_value(t, uwerr, nil)
+	utf8_ipc := write_empty_schema_ipc(t, &utf8_schema)
 	defer delete(utf8_ipc)
 
 	_, strict_err := arrow.inspect(utf8_ipc)
-	sf, is_sf := strict_err.(tape.Fault)
-	testing.expectf(t, is_sf && sf.rules != nil && int(sf.detail) < len(sf.rules.details) && sf.rules.details[sf.detail].code == "invalid_utf8", "got %v", strict_err)
+	expect_fault_code(t, strict_err, "invalid_utf8")
 
 	lax_info, lax_err := arrow.inspect(utf8_ipc, {tolerate = {.Invalid_Utf8}})
 	testing.expect_value(t, lax_err, nil)
@@ -169,8 +172,7 @@ arrow_inspect_budgets_utf8_and_truncated_file :: proc(t: ^testing.T) {
 		cur = layer
 	}
 	nested_schema := arrow.Schema{fields = cur}
-	nested_ipc, _, nwerr := arrow.write(&jdoc, .File, {}, {schema = &nested_schema})
-	testing.expect_value(t, nwerr, nil)
+	nested_ipc := write_empty_schema_ipc(t, &nested_schema)
 	defer delete(nested_ipc)
 
 	nested_info, nierr := arrow.inspect(nested_ipc)
@@ -185,6 +187,21 @@ arrow_inspect_budgets_utf8_and_truncated_file :: proc(t: ^testing.T) {
 	_, cum_err := arrow.inspect(ipc, {budget = {memory = 4800}})
 	cum_ex, is_cum_ex := cum_err.(tape.Exceeded)
 	testing.expectf(t, is_cum_ex && cum_ex.kind == .Memory, "got %v", cum_err)
+
+	// C7: inspect enforces `.Refuse` on duplicate columns.
+	dup_fields := []arrow.Field{
+		{name = "x", kind = .Int, bit_width = 64, is_signed = true},
+		{name = "x", kind = .Int, bit_width = 64, is_signed = true},
+	}
+	dup_schema := arrow.Schema{fields = dup_fields}
+	dup_ipc := write_empty_schema_ipc(t, &dup_schema)
+	defer delete(dup_ipc)
+	_, dup_err := arrow.inspect(dup_ipc, {dups = .Refuse})
+	expect_fault_code(t, dup_err, "duplicate_column")
+	// C9: step budget enforced inside metadata parsing.
+	_, mstep_err := arrow.inspect(dup_ipc, {budget = {steps = 2}})
+	mstep_ex, is_mstep_ex := mstep_err.(tape.Exceeded)
+	testing.expectf(t, is_mstep_ex && mstep_ex.kind == .Steps, "got %v", mstep_err)
 }
 
 @(test)
@@ -193,14 +210,14 @@ arrow_text_decoded_rejects_oob_and_short_numeric_tokens :: proc(t: ^testing.T) {
 	f := arrow.as(.File)
 	src := [?]u8{1, 2, 3, 4}
 	buf: [64]u8
-	// Out-of-bounds offset for NUM_I32 (spelling = 2).
-	_, ok_oob := f.decode(src[:], tape.Node{lo = 99, n = 4, kind = .Number, spelling = 2}, buf[:], nil)
+	// Out-of-bounds offset for BIN_NUM_I32.
+	_, ok_oob := f.decode(src[:], tape.Node{lo = 99, n = 4, kind = .Number, spelling = tape.BIN_NUM_I32}, buf[:], nil)
 	testing.expect(t, !ok_oob)
-	// Truncated byte count for NUM_I32 (n = 2 < 4).
-	_, ok_short := f.decode(src[:], tape.Node{lo = 0, n = 2, kind = .Number, spelling = 2}, buf[:], nil)
+	// Truncated byte count for BIN_NUM_I32 (n = 2 < 4).
+	_, ok_short := f.decode(src[:], tape.Node{lo = 0, n = 2, kind = .Number, spelling = tape.BIN_NUM_I32}, buf[:], nil)
 	testing.expect(t, !ok_short)
-	// Valid NUM_I32 succeeds.
-	s, ok_valid := f.decode(src[:], tape.Node{lo = 0, n = 4, kind = .Number, spelling = 2}, buf[:], nil)
+	// Valid BIN_NUM_I32 succeeds.
+	s, ok_valid := f.decode(src[:], tape.Node{lo = 0, n = 4, kind = .Number, spelling = tape.BIN_NUM_I32}, buf[:], nil)
 	testing.expect(t, ok_valid)
 	testing.expect_value(t, s, "67305985")
 }

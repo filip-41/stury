@@ -1,6 +1,7 @@
 package markup
 
 import "base:runtime"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -284,25 +285,11 @@ emit_markup_array_group :: proc(
 
 	// Longest increasing subsequence of `(ej, occ_idx)` keeps surviving base occurrences in place.
 	Match_Pair :: struct { ej, oi: int }
-	tails_j := make([dynamic]int, 0, min(len(cn.elems), len(occ)), cx.allocator) or_return
-	prev_j := make([]int, len(cn.elems), cx.allocator) or_return
-	for &p in prev_j { p = -1 }
-	for oi, j in elem_occ {
-		if oi < 0 { continue }
-		lo, hi := 0, len(tails_j)
-		for lo < hi {
-			mid := lo + (hi - lo) >> 1
-			if elem_occ[tails_j[mid]] < oi { lo = mid + 1 } else { hi = mid }
-		}
-		if lo > 0 { prev_j[j] = tails_j[lo - 1] }
-		if lo == len(tails_j) {
-			append(&tails_j, j) or_return
-		} else if oi < elem_occ[tails_j[lo]] {
-			tails_j[lo] = j
-		}
-	}
+	tails_j, prev_k, out_k: [dynamic]int
+	tails_j.allocator, prev_k.allocator, out_k.allocator = cx.allocator, cx.allocator, cx.allocator
+	base_sort.lis_indices(elem_occ, &tails_j, &prev_k, &out_k) or_return
 
-	if len(tails_j) == 0 {
+	if len(out_k) == 0 {
 		emit_markup_replace(cx, first_h, cn) or_return
 		for vn in occ[1:] {
 			lead, _, hi := markup_extent(cx, vn)
@@ -312,10 +299,9 @@ emit_markup_array_group :: proc(
 		return nil
 	}
 
-	matched := make([]Match_Pair, len(tails_j), cx.allocator) or_return
-	for cur, k := tails_j[len(tails_j) - 1], len(tails_j) - 1; k >= 0; k -= 1 {
+	matched := make([]Match_Pair, len(out_k), cx.allocator) or_return
+	for cur, k in out_k {
 		matched[k] = {ej = cur, oi = elem_occ[cur]}
-		cur = prev_j[cur]
 	}
 
 	el0 := cx.spec.element(cx.doc, occ[0])

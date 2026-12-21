@@ -347,7 +347,7 @@ multiple_simultaneous_overlays_do_not_clobber_each_other :: proc(t: ^testing.T) 
 		defer for v in outs.vals { query.release(&h, v) }
 		testing.expect(t, !other_ov.dirty)
 
-		out_ov, ok := query.value_overlay(outs.vals[0]); testing.expect(t, ok)
+		out_ov, _, ok := query.overlay_handle(outs.vals[0]); testing.expect(t, ok)
 		res, cerr := json.commit(out_ov, .Jsonc, {}, alloc); testing.expect(t, cerr == nil); defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), "{\n  // in edit\n  \"a\": 99,\n  \"b\": 20\n}\n")
 
@@ -377,7 +377,7 @@ multiple_simultaneous_overlays_do_not_clobber_each_other :: proc(t: ^testing.T) 
 		testing.expect_value(t, query.text_of(st_fact), "flow")
 
 		in_el, s1 := query.element(&h, outs.vals[0], 1); testing.expect_value(t, s1, query.Status.Ok); defer query.release(&h, in_el)
-		out_ov, ok := query.value_overlay(in_el); testing.expect(t, ok)
+		out_ov, _, ok := query.overlay_handle(in_el); testing.expect(t, ok)
 		res, cerr := json.commit(out_ov, .Jsonc, {}, alloc); testing.expect(t, cerr == nil); defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), "{\n  // updated\n  \"a\": 1\n}\n")
 	}

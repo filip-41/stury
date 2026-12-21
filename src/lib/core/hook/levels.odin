@@ -34,20 +34,32 @@ deepen :: #force_no_inline proc "contextless" (w: ^$W, hs: ^Regs, held: int, at:
 	return 0
 }
 
-// Grows `w.hooks` to hold at least `want` open levels at offset `at` and refreshes `w.rooms` in case growing the
-// level stack relocated a shared node buffer. Returns false on allocation failure.
-levels_need :: #force_inline proc "contextless" (w: ^$W, want: int, hs: ^Regs, at: u64) -> bool {
-	H :: intrinsics.type_elem_type(intrinsics.type_field_type(W, "hooks"))
+// Grows `h` to hold at least `want` open levels at offset `at` (preserving a local `grown` register copy) and refreshes
+// `rooms^` when non-nil and `.Rooms in C`. Returns false on allocation failure.
+levels_ensure :: #force_inline proc "contextless" (h: ^$H, want: int, hs: ^Regs, at: u64, rooms: ^uintptr) -> bool {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 0)
 	when .Levels in C {
-		if levels_held(w.hooks) < want && !levels_grow(w.hooks, want, hs, at) {
-			return false
-		}
-		when .Rooms in C {
-			w.rooms = rooms_end(w.hooks)
+		if levels_held(h) < want {
+			grown := hs^
+			ok := levels_grow(h, want, &grown, at)
+			hs^ = grown
+			if !ok {
+				return false
+			}
+			when .Rooms in C {
+				if rooms != nil {
+					rooms^ = rooms_end(h)
+				}
+			}
 		}
 	}
 	return true
+}
+
+// Grows `w.hooks` to hold at least `want` open levels at offset `at` and refreshes `w.rooms` in case growing the
+// level stack relocated a shared node buffer. Returns false on allocation failure.
+levels_need :: #force_inline proc "contextless" (w: ^$W, want: int, hs: ^Regs, at: u64) -> bool {
+	return levels_ensure(w.hooks, want, hs, at, &w.rooms)
 }
 
 // Snapshot of walk `W`'s level stack state saved across `levels_scope` / `levels_leave`.

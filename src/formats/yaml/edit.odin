@@ -2,18 +2,14 @@ package yaml
 
 import "base:runtime"
 import "core:bytes"
-import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
-// Byte-preserving YAML 1.2 / Yaml_Merge indent composer over `edit.Overlay`.
+// Byte-preserving YAML dialect-aware indent composer over `edit.Overlay`.
 
 Overlay :: edit.Overlay
-Handle :: edit.Handle
-Edit_Options :: edit.Options
-Edit_Error :: edit.Error
-Commit_Result :: edit.Commit_Result
 
 edit_init :: edit.init
 edit_destroy :: edit.destroy
@@ -21,13 +17,23 @@ edit_destroy :: edit.destroy
 commit :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
-) -> (res: Commit_Result, err: Edit_Error) {
+) -> (res: edit.Commit_Result, err: edit.Error) {
 	yaml_opts, fmt_ok := extract_yaml_opts(opts.format)
 	if !fmt_ok { return {}, tape.Bad_Option{"format"} }
 	resolved := effective_spec_yaml(edit.resolve_spec(ov, spec, opts, ID) or_return, yaml_opts)
-	ctx := Yaml_Edit_Ctx{spec = resolved, budget = edit_budget(ov, opts.budget), yaml_opts = yaml_opts}
+	return commit_resolved(ov, resolved, yaml_opts, opts, allocator)
+}
+
+@(private = "file")
+commit_resolved :: proc(
+	ov: ^Overlay,
+	resolved: Spec,
+	yaml_opts: tape.Yaml_Options,
+	opts: edit.Options,
+	allocator: runtime.Allocator,
+) -> (res: edit.Commit_Result, err: edit.Error) {
 	cx := Cx{
 		ov        = ov,
 		doc       = ov.base if ov != nil else nil,
@@ -35,7 +41,7 @@ commit :: proc(
 		spec      = resolved,
 		opts      = opts,
 		yaml_opts = yaml_opts,
-		val_ctx   = &ctx,
+		budget    = edit_budget(ov, opts.budget),
 		step      = -1,
 		seq_off   = -1,
 	}
@@ -45,7 +51,7 @@ commit :: proc(
 		req_root           = .End,
 		scratch_block_size = 64 * 1024,
 		validate           = yaml_edit_validate,
-		validate_data      = &ctx,
+		validate_data      = &cx,
 		struct_emit        = yaml_struct_emit,
 		on_splice_error    = yaml_on_splice_error,
 		frag_check         = yaml_frag_check,
@@ -62,7 +68,7 @@ yaml_collect_unshared :: proc(user: rawptr) -> []edit.Unshare_Event {
 }
 
 @(private = "file")
-yaml_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Edit_Error {
+yaml_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> edit.Error {
 	_ = doc
 	cx := (^Cx)(user)
 	cx.a, cx.splices, cx.eol = scratch, splices, eol
@@ -78,14 +84,18 @@ yaml_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: s
 
 	if ov.root != edit.NO_HANDLE { compose_walk(cx, ov.root) or_return }
 	for bn, h in ov.by_base {
-		if int(bn) >= len(cx.doc.nodes) || cx.doc.nodes[bn].role != .Key || cx.dead[bn] { continue }
+		if uint(bn) >= uint(len(cx.doc.nodes)) || cx.doc.nodes[bn].role != .Key || cx.dead[bn] { continue }
 		skip := false
-		for anc := cx.parent[bn]; anc != NIL; anc = cx.parent[anc] {
+		for anc := cx.parent[bn]; anc != u32(tape.NO_NODE); anc = cx.parent[anc] {
 			if cx.dead[anc] || (anc in cx.reflowed) { skip = true; break }
 		}
 		if !skip {
-			if n, ok := edit.get_node(ov, h); ok && n.has_edits && n.state == .Replaced {
-				apply_key_replace(cx, u32(bn), n) or_return
+			if n, ok := edit.get_node(ov, h); ok && n.has_edits {
+				if n.state == .Replaced {
+					apply_key_replace(cx, u32(bn), n) or_return
+				} else if len(n.facts) > 0 {
+					return edit.refuse(.Fact_No_Place, "YAML mapping key does not support fact or style edits directly", cx.lo[bn])
+				}
 			}
 		}
 	}
@@ -100,23 +110,28 @@ yaml_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: s
 }
 
 @(private = "file")
-yaml_on_splice_error :: proc(user: rawptr, serr: Edit_Error, allocator: runtime.Allocator) -> (Commit_Result, Edit_Error) {
+yaml_on_splice_error :: proc(user: rawptr, serr: edit.Error, allocator: runtime.Allocator) -> (edit.Commit_Result, edit.Error) {
 	cx := (^Cx)(user)
 	if !cx.opts.reflow { return {}, serr }
 	return reflow_fallback(cx, allocator)
 }
 
 @(private = "file")
-yaml_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, Edit_Error) {
+yaml_val_opts :: #force_inline proc "contextless" (cx: ^Cx) -> Options {
+	return Options{budget = cx.budget, format = cx.yaml_opts}
+}
+
+@(private = "file")
+yaml_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, edit.Error) {
 	cx := (^Cx)(user)
-	val_opts := Options{budget = cx.val_ctx.budget, format = cx.yaml_opts}
+	val_opts := yaml_val_opts(cx)
 	for rec in recs {
 		frag := out[rec.dst_lo:rec.dst_hi]
 		if bytes.index_any(frag, transmute([]u8)string("\n\r#*&!%")) >= 0 ||
 			(len(frag) >= 3 && (string(frag[:3]) == "---" || string(frag[:3]) == "...")) {
 			return true, nil
 		}
-		if cx.yaml_opts.dialect == .Core && val_opts.budget.steps == 0 && is_valid_simple_core_scalar(frag) {
+		if cx.yaml_opts.dialect == .Core && val_opts.budget.steps == 0 && val_opts.budget.nodes == 0 && val_opts.budget.memory == 0 && is_valid_simple_core_scalar(frag) {
 			continue
 		}
 		if verr := validate(frag, cx.spec, val_opts, scratch); verr != nil {
@@ -129,30 +144,23 @@ yaml_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scr
 commit_document :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
-) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
+) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
 	yaml_opts, fmt_ok := extract_yaml_opts(opts.format)
 	if !fmt_ok { return {}, {}, tape.Bad_Option{"format"} }
 	resolved := effective_spec_yaml(edit.resolve_spec(ov, spec, opts, ID) or_return, yaml_opts)
-	res = commit(ov, resolved, opts, allocator) or_return
+	res = commit_resolved(ov, resolved, yaml_opts, opts, allocator) or_return
 	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = edit_budget(ov, opts.budget), format = yaml_opts}, yaml_opts) or_return
 	return doc, res, nil
 }
 
-@(private = "file")
-Yaml_Edit_Ctx :: struct {
-	spec:      Spec,
-	budget:    tape.Budget,
-	yaml_opts: tape.Yaml_Options,
-}
-
-@(private = "file")
+@(private)
 edit_budget :: proc "contextless" (ov: ^Overlay, b_in: tape.Budget) -> tape.Budget {
 	b := b_in
 	if b.depth == 0 {
 		if ov != nil && ov.base != nil {
-			b.depth = max(u32(tape.DEFAULT_DEPTH), u32(len(ov.base.nodes) + 64))
+			b.depth = max(u32(tape.DEFAULT_DEPTH), u32(min(u64(len(ov.base.nodes)) + 64, u64(max(u32)))))
 		} else {
 			b.depth = u32(tape.DEFAULT_DEPTH)
 		}
@@ -162,8 +170,8 @@ edit_budget :: proc "contextless" (ov: ^Overlay, b_in: tape.Budget) -> tape.Budg
 
 @(private = "file")
 yaml_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
-	yc := (^Yaml_Edit_Ctx)(data)
-	return validate(src, yc.spec, {budget = yc.budget, format = yc.yaml_opts}, allocator)
+	cx := (^Cx)(data)
+	return validate(src, cx.spec, yaml_val_opts(cx), allocator)
 }
 
 @(private)
@@ -174,9 +182,6 @@ Node_Flags :: bit_set[Node_Flag; u8]
 
 @(private)
 Frozen_Kind :: enum u8 { None, Aliased, Anchored, Merged }
-
-@(private)
-NIL :: max(u32)
 
 @(private)
 Item :: struct { key, value: u32, start, end: u64 }
@@ -198,7 +203,7 @@ Merge_Map :: struct {
 
 @(private)
 Merge_Alias :: struct {
-	owner_lo:    u64,
+	owner_node:  u32,
 	alias_lo:    u64,
 	alias_hi:    u64,
 	anchor_lo:   u64,
@@ -214,12 +219,11 @@ Cx :: struct {
 	src:          []u8,
 	a:            runtime.Allocator,
 	spec:         Spec,
-	opts:         Edit_Options,
+	opts:         edit.Options,
 	yaml_opts:    tape.Yaml_Options,
-	val_ctx:      ^Yaml_Edit_Ctx,
+	budget:       tape.Budget,
 	eol:          string,
 	parent:       []u32,
-	last:         []u32,
 	lo, hi:       []u64,
 	flags:        []Node_Flags,
 	frozen:       []Frozen_Kind,
@@ -255,7 +259,7 @@ merge_of_node :: #force_inline proc "contextless" (cx: ^Cx, i: u32) -> i32 #no_b
 }
 
 @(private)
-claim_seen :: proc(cx: ^Cx, node: u32, tag: u64, msg: string) -> Edit_Error {
+claim_seen :: proc(cx: ^Cx, node: u32, tag: u64, msg: string) -> edit.Error {
 	k := u64(node) << 8 | tag
 	if _, existed := cx.seen[k]; existed { return edit.refuse(.Bad_Handle, msg) }
 	if _, merr := map_insert(&cx.seen, k, struct{}{}); merr != nil { return merr }
@@ -264,8 +268,8 @@ claim_seen :: proc(cx: ^Cx, node: u32, tag: u64, msg: string) -> Edit_Error {
 
 @(private)
 mark_dead_subtree :: proc "contextless" (cx: ^Cx, root: u32) #no_bounds_check {
-	if int(root) >= len(cx.dead) { return }
-	for i in root ..< root + subtree_len(cx.doc, tape.Node_Index(root)) { cx.dead[i] = true }
+	if uint(root) >= uint(len(cx.dead)) { return }
+	for i in root ..< u32(tape.node_after(cx.doc, tape.Node_Index(root))) { cx.dead[i] = true }
 }
 
 @(private)
@@ -277,21 +281,32 @@ is_block :: #force_inline proc "contextless" (cx: ^Cx, i: u32) -> bool {
 }
 
 @(private)
-subtree_len :: #force_inline proc "contextless" (doc: ^tape.Document, idx: tape.Node_Index) -> u32 #no_bounds_check {
-	n := doc.nodes[idx]
-	return n.n if n.kind >= .Array else 1
+mark_splices_rewritten :: proc "contextless" (cx: ^Cx, from: int, clear_subtree := false) {
+	for i in from ..< len(cx.splices) {
+		cx.splices[i].flags += {.Rewritten}
+		if clear_subtree { cx.splices[i].flags -= {.Subtree_Only} }
+	}
 }
 
+@(private)
+edited_node :: #force_inline proc(cx: ^Cx, bn: u32) -> (^edit.Edit_Node, edit.Handle, bool) {
+	h, has := cx.ov.by_base[tape.Node_Index(bn)]
+	if !has { return nil, edit.NO_HANDLE, false }
+	cn, ok := edit.get_node(cx.ov, h)
+	if !ok || !cn.has_edits { return nil, edit.NO_HANDLE, false }
+	return cn, h, true
+}
 
 @(private = "file")
-reflow_fallback :: proc(cx: ^Cx, allocator: runtime.Allocator) -> (res: Commit_Result, err: Edit_Error) {
+reflow_fallback :: proc(cx: ^Cx, allocator: runtime.Allocator) -> (res: edit.Commit_Result, err: edit.Error) {
 	if cx.ov.root == edit.NO_HANDLE { return {}, edit.refuse(.Layout_Reflow_Needed, "cannot reflow empty overlay") }
+	clear(&cx.unshare_events)
 	tmp_doc := edit.materialize_subtree(cx.ov, cx.ov.root, tape.ROOT, {flags = {.Dedup_Keys, .Include_Root_Comments}}, cx.a) or_return
 	defer tape.destroy_document(&tmp_doc)
 	step_ind := u8(cx.opts.indent) if cx.opts.indent > 0 else 2
 	encoded, dropped, werr := write(&tmp_doc, cx.spec, {indent = step_ind, format = cx.yaml_opts}, allocator)
 	if werr != nil { return {}, convert_write_error(werr) }
-	if verr := validate(encoded, cx.spec, {budget = edit_budget(cx.ov, cx.opts.budget), format = cx.yaml_opts}, allocator); verr != nil {
+	if verr := validate(encoded, cx.spec, yaml_val_opts(cx), cx.a); verr != nil {
 		delete(encoded, allocator)
 		return {}, edit.convert_tape_error(verr)
 	}
@@ -301,25 +316,43 @@ reflow_fallback :: proc(cx: ^Cx, allocator: runtime.Allocator) -> (res: Commit_R
 	recs, rec_err := make([]edit.Splice_Record, 1, allocator)
 	if rec_err != nil { delete(rew, allocator); delete(encoded, allocator); return {}, rec_err }
 	recs[0] = {base_node = tape.ROOT, src_lo = 0, src_hi = u64(len(cx.src)), dst_lo = 0, dst_hi = u64(len(encoded)), full_rewalk = true}
-	unshared, uerr := edit.clone_unshare_events(cx.unshare_events[:], allocator)
-	if uerr != nil { delete(recs, allocator); delete(rew, allocator); delete(encoded, allocator); return {}, uerr }
-	return Commit_Result{bytes = encoded, dropped = dropped, rewritten = rew, splices = recs, unshared = unshared, allocator = allocator}, nil
+	return edit.Commit_Result{bytes = encoded, dropped = dropped, rewritten = rew, splices = recs, allocator = allocator}, nil
 }
 
-
-@(private)
-add_splice :: proc(cx: ^Cx, lo, hi: u64, text: []u8, base_node: tape.Node_Index, subtree_only: bool, end_insert := false) -> Edit_Error {
-	edit.push_splice(cx.splices, lo, hi, text, base_node, subtree_only = subtree_only, end_insert = end_insert) or_return
-	return nil
+@(private = "file")
+validate_yaml_prop :: proc "contextless" (fo: edit.Fact_Override) -> (body: string, err: edit.Error) {
+	if len(fo.values) != 1 || len(fo.values[0]) == 0 {
+		return "", edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias must be a single non-empty token")
+	}
+	body = fo.values[0]
+	if valid, _ := kernel.utf8_valid(transmute([]u8)body); !valid {
+		return "", edit.refuse(.Fact_No_Place, "property must be valid UTF-8")
+	}
+	sigil: u8 = '!' if fo.kind == .Tag else ('&' if fo.kind == .Anchor else '*')
+	if len(body) == 1 && body[0] == sigil {
+		return "", edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias cannot be a bare sigil")
+	}
+	if fo.kind != .Tag {
+		name := body[1:] if body[0] == sigil else body
+		if len(name) == 0 { return "", edit.refuse(.Fact_No_Place, "YAML anchor/alias name cannot be empty") }
+		for c in transmute([]u8)name {
+			if c <= ' ' || c == 0x7f || is_flow_indicator(c) {
+				return "", edit.refuse(.Fact_No_Place, "YAML anchor/alias name contains invalid character")
+			}
+		}
+	}
+	return body, nil
 }
 
 @(private)
-apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Error {
+apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: edit.Handle) -> edit.Error {
 	kind := cx.doc.nodes[v].kind
 	has_reflow_style := false
 	reflow_to_flow := false
+	has_alias_fact := false
 	if n.state != .Replaced && is_container(kind) {
 		for fo in n.facts {
+			if fo.kind == .Alias && !fo.deleted && len(fo.values) > 0 { has_alias_fact = true }
 			if fo.kind == .Style && !fo.deleted && (fo.style == .Flow || fo.style == .Block) {
 				if !cx.opts.reflow {
 					return edit.refuse(.Layout_Reflow_Needed, "changing container style requires reflow", cx.lo[v])
@@ -329,8 +362,7 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 			}
 		}
 	}
-	// On `ROOT`, `emit_yaml_reflow` materializes every root fact into one `[0, len(src))` splice;
-	// validate fact kinds/payloads without emitting per-fact splices that would overlap `[0, len(src))`.
+	if has_alias_fact { has_reflow_style = false }
 	defer_all_to_reflow := has_reflow_style && v == u32(tape.ROOT)
 	has_base_anchor, has_base_tag := false, false
 	if has_reflow_style && !defer_all_to_reflow {
@@ -345,32 +377,15 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 		case .Comment, .Comment_Inline, .Comment_Foot:
 			if defer_all_to_reflow {
 				if !fo.deleted {
-					for l in fo.values {
-						for c in transmute([]u8)l {
-							if (c < 0x20 && c != '\t') || c == 0x7f { return edit.refuse(.Fact_No_Place, "comment contains control characters") }
-						}
-						if !utf8.valid_string(l) { return edit.refuse(.Fact_No_Place, "comment must be valid UTF-8") }
-					}
-					if fo.kind == .Comment_Inline && len(fo.values) > 1 {
-						return edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines")
-					}
+					edit.validate_comment_lines(fo.values, fo.kind == .Comment_Inline, tape.Node_Index(v), cx.lo[v]) or_return
 				}
 				continue
 			}
 			apply_single_comment_fact(cx, v, fo) or_return
 		case .Tag, .Anchor, .Alias:
-			// On a reflowed container, newly added `.Tag`/`.Anchor` (not already in `cx.src`) is emitted by
-			// `emit_yaml_reflow` via `tmp_doc`, avoiding overlapping splices on propless flow containers.
 			defer_prop := defer_all_to_reflow || (has_reflow_style && !fo.deleted && ((fo.kind == .Tag && !has_base_tag) || (fo.kind == .Anchor && !has_base_anchor)))
 			if defer_prop {
-				if !fo.deleted {
-					if len(fo.values) != 1 || len(fo.values[0]) == 0 {
-						return edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias must be a single non-empty token")
-					}
-					if !utf8.valid_string(fo.values[0]) {
-						return edit.refuse(.Fact_No_Place, "property must be valid UTF-8")
-					}
-				}
+				if !fo.deleted { _ = validate_yaml_prop(fo) or_return }
 				continue
 			}
 			apply_single_prop_fact(cx, v, fo) or_return
@@ -389,13 +404,14 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 					if !valid { return edit.refuse(.Unspellable_Value, "YAML string must be valid UTF-8", cx.lo[v]) }
 					step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
 					if shape == .Literal || shape == .Folded {
-						if b := spell_styled_scalar(tk_tmp.text, .Folded if shape == .Folded else .Literal, step_ind, cx.a) or_return; b != nil {
+						if b := spell_styled_scalar(tk_tmp.text, .Folded if shape == .Folded else .Literal, step_ind, cx.a, in_flow) or_return; b != nil {
 							tb := trim_break(b)
 							place(cx, v, tb, shape_text(cx, tb), false) or_return
 						}
 					} else {
-						b, ok := spell_scalar_bytes(tk_tmp.text, Place{flow = in_flow}, cx.a)
-						if !ok { return runtime.Allocator_Error.Out_Of_Memory }
+						b, ok, serr := spell_scalar_bytes(tk_tmp.text, Place{flow = in_flow}, cx.a)
+						if serr != nil { return serr }
+						if !ok { return edit.refuse(.Unspellable_Value, "YAML string must be valid UTF-8", cx.lo[v]) }
 						tb := trim_break(b)
 						place(cx, v, tb, shape_text(cx, tb), false) or_return
 					}
@@ -419,12 +435,18 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 				if kind != .String && kind != .Plain {
 					return edit.refuse(.Fact_No_Place, "a quoting style applies only to a string", cx.lo[v])
 				}
+				in_flow := .Flow in cx.flags[v]
+				if in_flow && (fo.style == .Literal || fo.style == .Folded) {
+					return edit.refuse(.Fact_No_Place, "block scalar style cannot be used inside a flow collection", cx.lo[v])
+				}
 				tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(v), cx.a) or_return
 				step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
-				if b := spell_styled_scalar(tk_tmp.text, fo.style, step_ind, cx.a) or_return; b != nil {
-					tb := trim_break(b)
-					place(cx, v, tb, shape_text(cx, tb), false) or_return
+				b := spell_styled_scalar(tk_tmp.text, fo.style, step_ind, cx.a, in_flow) or_return
+				if b == nil {
+					return edit.refuse(.Fact_No_Place, "string cannot be spelled in requested YAML style", cx.lo[v])
 				}
+				tb := trim_break(b)
+				place(cx, v, tb, shape_text(cx, tb), false) or_return
 			case .Hex, .Octal, .Binary:
 				if kind != .Number {
 					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", cx.lo[v])
@@ -443,7 +465,7 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 				if fo.style == .Hex {
 					_, hex_upper = edit.base_hex_case(cx.doc, tape.Node_Index(v))
 				}
-				wrote := edit.append_radix_int(&buf, ev, fo.style, prefix if fo.style == .Octal else "0o", hex_upper = hex_upper) or_return
+				wrote := edit.append_radix_int(&buf, ev, fo.style, prefix, hex_upper = hex_upper) or_return
 				if !wrote {
 					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", cx.lo[v])
 				}
@@ -462,14 +484,14 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 }
 
 @(private)
-apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Edit_Error {
+apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> edit.Error {
 	claim_seen(cx, v, u64(fo.kind), "conflicting comment edits") or_return
 
-	if (.Flow in cx.flags[v]) && (fo.kind != .Comment_Inline || (cx.parent[v] != NIL && .Flow in cx.flags[cx.parent[v]])) {
+	if (.Flow in cx.flags[v]) && (fo.kind != .Comment_Inline || (cx.parent[v] != u32(tape.NO_NODE) && .Flow in cx.flags[cx.parent[v]])) {
 		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "comment inside a flow collection requires reflow", cx.lo[v]) }
 		top := v
-		for cx.parent[top] != NIL && (.Flow in cx.flags[cx.parent[top]]) { top = cx.parent[top] }
-		if cx.parent[top] != NIL && (.Bracket in cx.flags[top]) {
+		for cx.parent[top] != u32(tape.NO_NODE) && (.Flow in cx.flags[cx.parent[top]]) { top = cx.parent[top] }
+		if .Bracket in cx.flags[top] {
 			th, found := cx.ov.by_base[tape.Node_Index(top)]
 			if !found { th = edit.handle_for_base(cx.ov, tape.Node_Index(top)) or_return }
 			return emit_yaml_reflow(cx, th, top)
@@ -479,12 +501,7 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 
 	existing := edit.collect_base_facts(cx.doc, tape.Node_Index(v), fo.kind, cx.a) or_return
 	lines: []string = nil if fo.deleted else fo.values
-	for l in lines {
-		for c in transmute([]u8)l {
-			if (c < 0x20 && c != '\t') || c == 0x7f { return edit.refuse(.Fact_No_Place, "comment contains control characters") }
-		}
-		if !utf8.valid_string(l) { return edit.refuse(.Fact_No_Place, "comment must be valid UTF-8") }
-	}
+	edit.validate_comment_lines(lines, fo.kind == .Comment_Inline, tape.Node_Index(v), cx.lo[v]) or_return
 
 	if len(lines) == 0 {
 		for f in existing { cut_line_or_inline(cx, f.node, f.lo, f.lo + u64(f.n)) or_return }
@@ -496,59 +513,52 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 	b := make([dynamic]u8, 0, 64, cx.a) or_return
 	#partial switch fo.kind {
 	case .Comment_Inline:
-		if len(lines) > 1 { return edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines") }
 		if len(existing) > 0 {
-			spell_comment(&b, lines[0], fo.padded) or_return
-			return add_splice(cx, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v), false)
+			edit.append_comment_lines(&b, lines[:1], fo.padded, "#", nil, cx.eol, ended = false, indent_first = false, pad_trim_space = true) or_return
+			edit.push_splice(cx.splices, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v)) or_return; return nil
 		}
-		if is_block(cx, v) || (cx.doc.nodes[v].kind == .String && is_block_scalar_style(text_style_of(cx.doc.nodes[v].spelling))) {
-			if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "block collection or scalar has no line end for inline comment", cx.lo[v]) }
+		if is_block(cx, v) || (cx.doc.nodes[v].kind == .String && is_block_scalar_style(tape.text_style(cx.doc.nodes[v].spelling))) {
 			return edit.refuse(.Fact_No_Place, "block node cannot hold inline comment directly", cx.lo[v])
 		}
 		if !rest_is_blank(src, cx.hi[v]) || bytes.index_byte(src[cx.hi[v]:content_end(src, cx.hi[v])], '#') >= 0 {
 			return edit.refuse(.Fact_No_Place, "no line end available for inline comment", cx.hi[v])
 		}
 		append(&b, ' ') or_return
-		spell_comment(&b, lines[0], fo.padded) or_return
-		return add_splice(cx, cx.hi[v], cx.hi[v], b[:], tape.Node_Index(v), false)
+		edit.append_comment_lines(&b, lines[:1], fo.padded, "#", nil, cx.eol, ended = false, indent_first = false, pad_trim_space = true) or_return
+		edit.push_splice(cx.splices, cx.hi[v], cx.hi[v], b[:], tape.Node_Index(v)) or_return; return nil
 	case .Comment:
 		if len(existing) > 0 {
-			put_comment_lines(cx, &b, lines, fo.padded, column_of(src, existing[0].lo), false) or_return
-			return add_splice(cx, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v), false)
+			yaml_append_comments(cx, &b, lines, fo.padded, column_of(src, existing[0].lo), false, false) or_return
+			edit.push_splice(cx.splices, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v)) or_return; return nil
 		}
 		start := member_start(cx, v) or_return
 		if !yaml_first_on_line(src, start) { return edit.refuse(.Fact_No_Place, "node has no line of its own for head comment", start) }
-		col := column_of(src, start)
-		put_spaces_to(&b, col) or_return
-		put_comment_lines(cx, &b, lines, fo.padded, col, true) or_return
+		yaml_append_comments(cx, &b, lines, fo.padded, column_of(src, start), true, true) or_return
 		ls := yaml_line_start(src, start)
-		return add_splice(cx, ls, ls, b[:], tape.Node_Index(v), false)
+		edit.push_splice(cx.splices, ls, ls, b[:], tape.Node_Index(v)) or_return; return nil
 	case .Comment_Foot:
 		if !is_block(cx, v) { return edit.refuse(.Fact_No_Place, "only block collections hold foot comments", cx.lo[v]) }
 		if len(existing) > 0 {
-			put_comment_lines(cx, &b, lines, fo.padded, column_of(src, existing[0].lo), false) or_return
-			return add_splice(cx, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v), false)
+			yaml_append_comments(cx, &b, lines, fo.padded, column_of(src, existing[0].lo), false, false) or_return
+			edit.push_splice(cx.splices, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v)) or_return; return nil
 		}
 		col := column_of(src, cx.lo[v])
 		q := cx.hi[v]
-		if !(q > 0 && src[q - 1] == '\n') { q = edit.next_line(src, q) }
-		eof_no_nl := q == u64(len(src)) && (q == 0 || src[q - 1] != '\n')
+		if !(q > 0 && (src[q - 1] == '\n' || src[q - 1] == '\r')) { q = edit.next_line(src, q) }
+		eof_no_nl := q == u64(len(src)) && (q == 0 || (src[q - 1] != '\n' && src[q - 1] != '\r'))
 		if eof_no_nl { append(&b, cx.eol) or_return }
-		put_spaces_to(&b, col) or_return
-		put_comment_lines(cx, &b, lines, fo.padded, col, !eof_no_nl) or_return
-		return add_splice(cx, q, q, b[:], tape.Node_Index(v), false, end_insert = true)
+		yaml_append_comments(cx, &b, lines, fo.padded, col, !eof_no_nl, true) or_return
+		edit.push_splice(cx.splices, q, q, b[:], tape.Node_Index(v), end_insert = true) or_return; return nil
 	}
 	return nil
 }
 
 @(private)
-apply_single_prop_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Edit_Error {
+apply_single_prop_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> edit.Error {
 	claim_seen(cx, v, u64(fo.kind), "conflicting property edits") or_return
 	prefix := make([dynamic]u8, 0, 32, cx.a) or_return
 	if !fo.deleted {
-		if len(fo.values) != 1 || len(fo.values[0]) == 0 { return edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias must be a single non-empty token") }
-		body := fo.values[0]
-		if !utf8.valid_string(body) { return edit.refuse(.Fact_No_Place, "property must be valid UTF-8") }
+		body := validate_yaml_prop(fo) or_return
 		sigil: u8 = '!' if fo.kind == .Tag else ('&' if fo.kind == .Anchor else '*')
 		if body[0] != sigil { append(&prefix, sigil) or_return }
 		append(&prefix, body) or_return
@@ -556,7 +566,7 @@ apply_single_prop_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Edit_
 
 	if .Alias in cx.flags[v] {
 		if fo.kind != .Alias || fo.deleted { return edit.refuse(.Unspellable_Value, "cannot edit tag or anchor on an alias node", cx.lo[v]) }
-		return add_splice(cx, cx.lo[v], cx.hi[v], prefix[:], tape.Node_Index(v), false)
+		edit.push_splice(cx.splices, cx.lo[v], cx.hi[v], prefix[:], tape.Node_Index(v)) or_return; return nil
 	}
 	if fo.kind == .Alias {
 		if !fo.deleted { mark_dead_subtree(cx, v); return place(cx, v, prefix[:], {form = .Inline}, false) }
@@ -567,10 +577,10 @@ apply_single_prop_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Edit_
 	}
 	for f in tape.facts_of(cx.doc, tape.Node_Index(v)) {
 		if f.kind != fo.kind { continue }
-		if !fo.deleted { return add_splice(cx, f.lo, f.lo + u64(f.n), prefix[:], tape.Node_Index(v), false) }
+		if !fo.deleted { edit.push_splice(cx.splices, f.lo, f.lo + u64(f.n), prefix[:], tape.Node_Index(v)) or_return; return nil }
 		hi := f.lo + u64(f.n)
 		for hi < u64(len(cx.src)) && (cx.src[hi] == ' ' || cx.src[hi] == '\t') { hi += 1 }
-		if hi < u64(len(cx.src)) && cx.src[hi] != '\n' && cx.src[hi] != '\r' { return add_splice(cx, f.lo, hi, nil, f.node, false) }
+		if hi < u64(len(cx.src)) && cx.src[hi] != '\n' && cx.src[hi] != '\r' { edit.push_splice(cx.splices, f.lo, hi, nil, f.node) or_return; return nil }
 		return cut_line_or_inline(cx, f.node, f.lo, hi)
 	}
 	if fo.deleted { return nil }
@@ -579,7 +589,7 @@ apply_single_prop_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Edit_
 	b := make([dynamic]u8, 0, len(prefix) + 8, cx.a) or_return
 	if at := props_lo(cx.doc, v, lo); at < lo {
 		append(&b, ..prefix[:]) or_return; append(&b, ' ') or_return
-		return add_splice(cx, at, at, b[:], tape.Node_Index(v), false)
+		edit.push_splice(cx.splices, at, at, b[:], tape.Node_Index(v)) or_return; return nil
 	}
 	switch {
 	case !is_block(cx, v):
@@ -587,15 +597,15 @@ apply_single_prop_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Edit_
 		if empty && lo > 0 && (src[lo - 1] == ':' || src[lo - 1] == '-') { append(&b, ' ') or_return }
 		append(&b, ..prefix[:]) or_return
 		if !empty { append(&b, ' ') or_return }
-		return add_splice(cx, lo, lo, b[:], tape.Node_Index(v), false)
-	case p != NIL && cx.doc.nodes[p].kind == .Object:
+		edit.push_splice(cx.splices, lo, lo, b[:], tape.Node_Index(v)) or_return; return nil
+	case p != u32(tape.NO_NODE) && cx.doc.nodes[p].kind == .Object:
 		append(&b, ' ') or_return; append(&b, ..prefix[:]) or_return
 		colon := colon_after(src, cx.hi[v - 1])
-		return add_splice(cx, colon + 1, colon + 1, b[:], tape.Node_Index(v), false)
+		edit.push_splice(cx.splices, colon + 1, colon + 1, b[:], tape.Node_Index(v)) or_return; return nil
 	case:
 		append(&b, ..prefix[:]) or_return
 		append_eol_indent(cx, &b, column_of(src, lo)) or_return
-		return add_splice(cx, lo, lo, b[:], tape.Node_Index(v), false)
+		edit.push_splice(cx.splices, lo, lo, b[:], tape.Node_Index(v)) or_return; return nil
 	}
 }
 

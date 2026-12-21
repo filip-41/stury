@@ -1,7 +1,7 @@
 package yaml
 
 import "base:runtime"
-import "core:bytes"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -15,22 +15,19 @@ import "stury:lib/ops/build"
 
 @(private)
 Piece :: struct {
-	using state: hook.Piece_State,
-	pos:         u64,
-	scanned:     u64,
-	doc_done:    bool,
-	doc_close:   u64,
+	using state:  hook.Piece_State,
+	pos:          u64,
+	scanned:      u64,
+	next_probe:   u64,
+	doc_close:    u64,
+	doc_done:     bool,
+	probe_failed: bool,
 }
 
 @(private)
-piece_free :: proc(p: ^tape.Pieces) {
-	hook.piece_release(p)
-}
-
-@(private = "file")
 last_line_start_in :: proc "contextless" (text: []u8, lo, to: u64) -> u64 #no_bounds_check {
 	if to <= lo { return lo }
-	if nl := bytes.last_index_byte(text[lo:to], '\n'); nl >= 0 { return lo + u64(nl) + 1 }
+	if nl := kernel.last_index_byte(text[lo:to], '\n'); nl >= 0 { return lo + u64(nl) + 1 }
 	return lo
 }
 
@@ -41,16 +38,12 @@ has_doc_boundary :: proc "contextless" (text: []u8, doc_lo, scan_from, to: u64) 
 	if to <= doc_lo + 3 { return false }
 	ls := last_line_start_in(text, doc_lo, min(scan_from, to))
 	for ls < to {
-		nl := bytes.index_byte(text[ls:to], '\n')
+		nl := kernel.index_byte(text[ls:to], '\n')
 		has_nl := nl >= 0
 		if ls + 3 < to {
-			b := text[ls]
-			if (b == '.' || b == '-') && text[ls + 1] == b && text[ls + 2] == b {
-				c := text[ls + 3]
-				if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-					if b == '.' && has_nl { return true }
-					if b == '-' && ls > doc_lo { return true }
-				}
+			if m := marker_slice_at(text[:to], ls); m != 0 {
+				if m == '.' && has_nl { return true }
+				if m == '-' && ls > doc_lo { return true }
 			}
 		}
 		if !has_nl { break }
@@ -65,7 +58,7 @@ has_doc_boundary :: proc "contextless" (text: []u8, doc_lo, scan_from, to: u64) 
 skip_tail_safe :: proc "contextless" (text: []u8, pos, to: u64) -> u64 #no_bounds_check {
 	cur := pos
 	for cur < to {
-		nl := bytes.index_byte(text[cur:to], '\n')
+		nl := kernel.index_byte(text[cur:to], '\n')
 		if nl < 0 { break }
 		line_end := cur + u64(nl)
 		end := line_end
@@ -83,8 +76,7 @@ skip_tail_safe :: proc "contextless" (text: []u8, pos, to: u64) -> u64 #no_bound
 			cur = line_end + 1
 			continue
 		}
-		if i == cur && cur + 3 <= end && text[cur] == '.' && text[cur + 1] == '.' && text[cur + 2] == '.' &&
-			(cur + 3 == end || text[cur + 3] == ' ' || text[cur + 3] == '\t') {
+		if i == cur && marker_slice_at(text[:end], cur) == '.' {
 			j := cur + 3
 			for j < end && (text[j] == ' ' || text[j] == '\t') { j += 1 }
 			if j == end || text[j] == '#' {
@@ -113,16 +105,12 @@ piece_read :: proc(
 ) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	context = ctx^
 	p := opts.pieces
-	s, text, to, e := hook.piece_begin(p, Piece, piece_free, src)
+	s, text, to, e := hook.piece_begin(p, Piece, hook.piece_release, src)
 	if e != nil {
 		return 0, e, false
 	}
 
 	if !s.started {
-		if !p.last && to < 3 {
-			p.more, p.at, p.keep, p.open = true, to, 0, nil
-			return 0, nil, false
-		}
 		s.started = true
 		s.steps = tape.read_steps(opts)
 		s.pos = 0
@@ -133,19 +121,23 @@ piece_read :: proc(
 	when H == hook.No_Hooks {
 		if allow_empty && !check_tail {
 			if !p.last {
-				for has_doc_boundary(text, s.pos, s.scanned, to) {
-					sealed, _, end_pos, next_steps := probe_sealed_doc(text, s.pos, S, true, opts, s.steps, true, allocator, ctx)
+				for !s.probe_failed && to >= s.next_probe && has_doc_boundary(text, s.pos, s.scanned, to) {
+					sealed, _, curable, end_pos, next_steps := probe_sealed_doc(text, s.pos, S, true, opts, s.steps, true, allocator, ctx)
+					if !curable {
+						s.probe_failed = true
+						break
+					}
 					if !sealed || end_pos <= s.pos {
+						s.next_probe = to + max(64, (to - s.pos) / 2)
 						s.scanned = last_line_start_in(text, s.pos, to)
 						break
 					}
 					s.steps = next_steps
 					s.pos = end_pos
 					s.scanned = end_pos
+					s.next_probe = end_pos
 				}
-				if s.scanned < last_line_start_in(text, s.pos, to) {
-					s.scanned = last_line_start_in(text, s.pos, to)
-				}
+				s.scanned = max(s.scanned, last_line_start_in(text, s.pos, to))
 				p.more, p.at, p.keep, p.open = true, to, s.pos, nil
 				return 0, nil, false
 			}
@@ -157,9 +149,11 @@ piece_read :: proc(
 	// Single-document streaming (`build`, `find`, `scan`, `walk`, `walk_next`):
 	// once document 1 is sealed at an explicit `...` / `---` boundary, walk it immediately and advance `p.keep` past it.
 	if !s.doc_done && !p.last {
-		if has_doc_boundary(text, s.pos, s.scanned, to) {
-			sealed, found, _, _ := probe_sealed_doc(text, s.pos, S, true, opts, s.steps, allow_complex, allocator, ctx)
-			if sealed && found {
+		if !s.probe_failed && to >= s.next_probe && has_doc_boundary(text, s.pos, s.scanned, to) {
+			sealed, found, curable, _, _ := probe_sealed_doc(text, s.pos, S, true, opts, s.steps, allow_complex, allocator, ctx)
+			if !curable {
+				s.probe_failed = true
+			} else if sealed && found {
 				end_pos: u64
 				stopped: bool
 				rc, werr, tol := walk_text(text, S, true, opts, h, regs, allocator, ctx, on, s.pos, allow_empty, false, allow_complex, &end_pos, nil, &stopped)
@@ -170,15 +164,22 @@ piece_read :: proc(
 				}
 				s.doc_done = true
 				s.doc_close = rc
+				when H == build.Scanner {
+					if he := build.scanner_hold_upto(h, regs^, text[:end_pos]); he != nil {
+						p.more, p.at, p.keep, p.open = false, to, to, nil
+						return rc, he, tol
+					}
+				}
 				s.pos = skip_tail_safe(text, end_pos, to)
 				s.scanned = s.pos
+				s.next_probe = s.pos
 				p.more, p.at, p.keep, p.open = true, to, s.pos, nil
 				return rc, nil, tol
+			} else {
+				s.next_probe = to + max(64, (to - s.pos) / 2)
 			}
-			s.scanned = last_line_start_in(text, s.pos, to)
-		} else {
-			s.scanned = last_line_start_in(text, s.pos, to)
 		}
+		s.scanned = last_line_start_in(text, s.pos, to)
 		p.more, p.at, p.keep, p.open = true, to, s.pos, nil
 		return 0, nil, false
 	}

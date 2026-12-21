@@ -284,21 +284,10 @@ repl_explain_and_analyze_meta_commands_and_stages :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 0)
 		// `:explain <expr>` / `:analyze <expr>` did NOT overwrite `last_filter` (`.k`).
 		testing.expect_value(t, r.stdout, "42\n")
-		testing.expect(t, strings.contains(r.stderr, ":explain [filter]"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, ":analyze [filter]"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "(none)\n"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "format: JSON (json), framing:"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "source main:"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "route: records_serial"), r.stderr)
+		for want in ([?]string{":explain [filter]", ":analyze [filter]", "(none)\n", "format: JSON (json), framing:", "source main:", "route: records_serial", "why:", "analyze (<stdin>):", "elapsed_ms=", "read_ms=", "plan_ms=", "parse_ms=", "eval_ms=", "write_ms="}) {
+			testing.expect(t, strings.contains(r.stderr, want), r.stderr)
+		}
 		testing.expect(t, !strings.contains(r.stderr, "route: projection_direct"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "why:"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "analyze (<stdin>):"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "elapsed_ms="), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "read_ms="), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "plan_ms="), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "parse_ms="), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "eval_ms="), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "write_ms="), r.stderr)
 	}
 
 	// 2. `:explain` matches the actual executed route under default JSON output (including `:mode sql` -> `:mode jsonpath` parity).
@@ -336,5 +325,10 @@ repl_explain_and_analyze_meta_commands_and_stages :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stderr, "route: records_serial"), r.stderr)
 		testing.expect(t, !strings.contains(r.stderr, "route: projection_direct"), r.stderr)
 		testing.expect(t, strings.contains(r.stderr, "read_ms="), r.stderr)
+	}
+	when ODIN_OS != .Windows {
+		// G239-F03: non-Windows -R keeps CR inside JSON strings.
+		rr := invoke_str({"--repl", "-R", "-c"}, "a\r\n", repl_input = ".\n:quit\n"); defer run_out_destroy(&rr)
+		testing.expect(t, rr.code == 0 && rr.stdout == "\"a\\r\"\n", rr.stdout)
 	}
 }

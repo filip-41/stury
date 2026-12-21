@@ -23,13 +23,20 @@ Write_Sheet_Kind :: enum u8 {
 
 @(private)
 Write_Sheet :: struct {
-	name:      string,
-	kind:      Write_Sheet_Kind,
-	headers:   [dynamic]string,
-	rows:      [dynamic]tape.Node_Index,
-	first_row: tape.Node_Index,
-	nrows:     int,
-	ncols:     int,
+	name:            string,
+	kind:            Write_Sheet_Kind,
+	has_dup_headers: bool,
+	headers:         [dynamic]string,
+	rows:            [dynamic]tape.Node_Index,
+	first_row:       tape.Node_Index,
+	nrows:           int,
+	ncols:           int,
+}
+
+@(private)
+Dup_Col_Key :: struct {
+	name: string,
+	occ:  int,
 }
 
 @(private)
@@ -52,18 +59,7 @@ write :: proc(
 	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Sheet_Format, .Node}); cerr != nil {
 		return nil, {}, cerr
 	}
-	out: ops_write.Out
-	if serr := ops_write.out_start(&out, allocator, {}, 4096); serr != nil {
-		return nil, {}, serr
-	}
-	dropped, err = write_doc_to_out(&out, doc, spec, opts, allocator)
-	if err != nil {
-		ops_write.out_drop(&out)
-		return nil, {}, err
-	}
-	text, err = ops_write.out_finish(&out)
-	if err != nil { dropped = {} }
-	return text, dropped, err
+	return ops_write.run_encode_out({}, false, doc, spec, opts, struct{}{}, allocator, write_doc_to_out)
 }
 
 @(require_results)
@@ -80,17 +76,7 @@ write_to :: proc(
 	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Sheet_Format, .Node}); cerr != nil {
 		return {}, cerr
 	}
-	out: ops_write.Out
-	if serr := ops_write.out_start(&out, allocator, sink, 0); serr != nil {
-		return {}, serr
-	}
-	dropped, err = write_doc_to_out(&out, doc, spec, opts, allocator)
-	if err != nil {
-		ops_write.out_drop(&out)
-		return {}, err
-	}
-	_, err = ops_write.out_finish(&out)
-	if err != nil { dropped = {} }
+	_, dropped, err = ops_write.run_encode_out(sink, true, doc, spec, opts, struct{}{}, allocator, write_doc_to_out)
 	return dropped, err
 }
 
@@ -100,6 +86,7 @@ write_doc_to_out :: proc(
 	doc: ^tape.Document,
 	spec: Spec,
 	opts: Write_Options,
+	_: struct{},
 	allocator: runtime.Allocator,
 ) -> (dropped: tape.Facts, err: Write_Error) {
 	if doc == nil || len(doc.nodes) == 0 || u64(opts.node) >= u64(len(doc.nodes)) {
@@ -135,7 +122,8 @@ write_doc_to_out :: proc(
 		if sm, mok := tape.sheet_map_view(&doc.ext.sheet); mok {
 			unfiltered := sm.selector == .Sheet && sm.header_row == 0 &&
 				(.Skip_Hidden_Sheets not_in sm.flags) && (.Skip_Hidden_Rows not_in sm.flags) &&
-				(.Skip_Hidden_Cols not_in sm.flags) && (.No_Header not_in sm.flags)
+				(.Skip_Hidden_Cols not_in sm.flags) && (.No_Header not_in sm.flags) &&
+				(.Fill_Merged not_in sm.flags)
 			if unfiltered {
 				arch := doc.ext.sheet.archive
 				is_ods_arch := bytes.index(arch, transmute([]u8)string(ODS_MIMETYPE)) >= 0
@@ -224,14 +212,14 @@ write_doc_to_out :: proc(
 }
 
 // Extracts optional `.Formula`, `.Comment`, and `.Link` facts attached to `node`.
+// Joins multiple `.Comment` facts on the same cell with `\n` (allocating `c_scratch` lazily).
 // Fast-paths to zero work when the document carries no facts.
 @(private, require_results)
 node_cell_facts :: proc(
 	doc: ^tape.Document,
 	node: tape.Node_Index,
-	f_scratch, c_scratch: ^[dynamic]u8,
+	c_scratch: ^[dynamic]u8,
 ) -> (formula, comment, link: string, has_f, has_c, has_l: bool, err: Write_Error) {
-	_, _ = f_scratch, c_scratch
 	if len(doc.facts) == 0 {
 		return "", "", "", false, false, false, nil
 	}
@@ -239,6 +227,7 @@ node_cell_facts :: proc(
 	if len(facts) == 0 {
 		return "", "", "", false, false, false, nil
 	}
+	if c_scratch != nil { clear(c_scratch) }
 	for f in facts {
 		if (f.kind == .Formula && !has_f) || f.kind == .Comment || (f.kind == .Link && !has_l) {
 			raw := tape.span_bytes(doc, f.lo, f.n)
@@ -256,7 +245,17 @@ node_cell_facts :: proc(
 			}
 			switch f.kind {
 			case .Formula: formula, has_f = s, true
-			case .Comment: comment, has_c = s, true
+			case .Comment:
+				if !has_c {
+					comment, has_c = s, true
+				} else if c_scratch != nil {
+					if len(c_scratch^) == 0 {
+						append(c_scratch, ..transmute([]u8)comment) or_return
+					}
+					append(c_scratch, '\n') or_return
+					append(c_scratch, ..transmute([]u8)s) or_return
+					comment = string(c_scratch[:])
+				}
 			case .Link:    link, has_l = s, true
 			case .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Alias,
 			     .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute,
@@ -389,6 +388,25 @@ make_col_map :: proc(headers: []string, allocator: runtime.Allocator) -> (col_ma
 }
 
 @(private, require_results)
+make_dup_col_map :: proc(headers: []string, col_map: map[string]int, allocator: runtime.Allocator) -> (dup_map: map[Dup_Col_Key]int, err: runtime.Allocator_Error) {
+	seen_cnt := make(map[string]int, max(len(headers), 1), allocator) or_return
+	defer delete(seen_cnt)
+	dup_map = make(map[Dup_Col_Key]int, max(len(headers), 1), allocator) or_return
+	for h, ci in headers {
+		occ := seen_cnt[h]
+		seen_cnt[h] = occ + 1
+		if occ > 0 {
+			key_ref := h
+			if first_ci, ok := col_map[h]; ok {
+				key_ref = headers[first_ci]
+			}
+			dup_map[Dup_Col_Key{name = key_ref, occ = occ}] = ci
+		}
+	}
+	return dup_map, nil
+}
+
+@(private, require_results)
 fill_object_row_vals :: proc(
 	doc: ^tape.Document,
 	row_at: tape.Node_Index,
@@ -396,25 +414,161 @@ fill_object_row_vals :: proc(
 	row_vals: []tape.Node_Index,
 	scratch: ^[dynamic]u8,
 	allocator: runtime.Allocator,
+	headers: []string = nil,
+	dup_map: map[Dup_Col_Key]int = nil,
+	row_occ: ^map[string]int = nil,
 ) -> Write_Error {
 	for i in 0 ..< len(row_vals) {
 		row_vals[i] = tape.NO_NODE
 	}
+	if row_occ != nil { clear(row_occ) }
 	r := tape.Reader{doc = doc}
-	c, p, cerr := tape.children(r, row_at, allocator)
+	c, p, cerr := tape.children(r, row_at, allocator, .Group)
 	if cerr != nil { return cerr }
 	if p != .Found { return ops_write.Refused{row_at, .Partial} }
 	defer tape.destroy_children(&c)
 	for {
-		key_n, val_n, cp := tape.next_child(r, &c)
+		key_n, val_n, cp := tape.next_child(r, &c, .Group)
 		if cp == .Missing { break }
 		if cp != .Found { return ops_write.Refused{row_at, .Partial} }
 		kstr := decode_key_text_temp(doc, r, c, key_n, row_at, scratch) or_return
 		if ci, ok := col_map[kstr]; ok {
-			row_vals[ci] = val_n
+			if row_occ != nil && dup_map != nil {
+				stable_k := headers[ci]
+				occ := row_occ^[stable_k]
+				row_occ^[stable_k] = occ + 1
+				if occ == 0 {
+					row_vals[ci] = val_n
+				} else if dci, dok := dup_map[Dup_Col_Key{name = stable_k, occ = occ}]; dok {
+					row_vals[dci] = val_n
+				}
+			} else {
+				row_vals[ci] = val_n
+			}
 		}
 	}
 	return nil
+}
+
+@(private, require_results)
+walk_write_sheet_rows :: proc(
+	dst: ^[dynamic]u8,
+	doc: ^tape.Document,
+	ws: ^Write_Sheet,
+	no_header: bool,
+	emit_empty_cell: bool,
+	scratch: ^[dynamic]u8,
+	ctx: ^$C,
+	allocator: runtime.Allocator,
+	$ON_ROW_OPEN: proc(dst: ^[dynamic]u8, row_num: int) -> runtime.Allocator_Error,
+	$ON_ROW_CLOSE: proc(dst: ^[dynamic]u8) -> runtime.Allocator_Error,
+	$ON_HEADER: proc(dst: ^[dynamic]u8, col, row_num: int, h: string, ctx: ^C) -> runtime.Allocator_Error,
+	$ON_EMPTY: proc(dst: ^[dynamic]u8) -> runtime.Allocator_Error,
+	$ON_CELL: proc(dst: ^[dynamic]u8, doc: ^tape.Document, ri, col, row_num: int, node: tape.Node_Index, ctx: ^C) -> Write_Error,
+) -> (row_num: int, max_cols: int, err: Write_Error) {
+	row_num = 1
+	max_cols = 0
+	has_facts := len(doc.facts) > 0
+	r := tape.Reader{doc = doc}
+
+	switch ws.kind {
+	case .Empty:
+	case .Tabular:
+		max_cols = ws.ncols
+		if !no_header && len(ws.headers) > 0 {
+			ON_ROW_OPEN(dst, row_num) or_return
+			for h, ci in ws.headers {
+				ON_HEADER(dst, ci, row_num, h, ctx) or_return
+			}
+			ON_ROW_CLOSE(dst) or_return
+			row_num += 1
+		}
+		stride := ws.ncols + 1
+		for ri in 0 ..< ws.nrows {
+			row_at := ws.first_row + tape.Node_Index(ri * stride)
+			if doc.nodes[row_at].kind != .Object {
+				return 0, 0, ops_write.Refused{row_at, .Not_A_Table}
+			}
+			if doc.nodes[row_at].spelling & tape.CONTAINER_PARTIAL != 0 {
+				return 0, 0, ops_write.Refused{row_at, .Partial}
+			}
+			ON_ROW_OPEN(dst, row_num) or_return
+			for ci in 0 ..< ws.ncols {
+				vn := row_at + 1 + tape.Node_Index(ci)
+				if !has_facts && doc.nodes[vn].kind == .Null {
+					if emit_empty_cell { ON_EMPTY(dst) or_return }
+					continue
+				}
+				ON_CELL(dst, doc, ri, ci, row_num, vn, ctx) or_return
+			}
+			ON_ROW_CLOSE(dst) or_return
+			row_num += 1
+		}
+
+	case .Objects:
+		max_cols = len(ws.headers)
+		if !no_header && len(ws.headers) > 0 {
+			ON_ROW_OPEN(dst, row_num) or_return
+			for h, ci in ws.headers {
+				ON_HEADER(dst, ci, row_num, h, ctx) or_return
+			}
+			ON_ROW_CLOSE(dst) or_return
+			row_num += 1
+		}
+		col_map, cmerr := make_col_map(ws.headers[:], allocator)
+		if cmerr != nil { return 0, 0, cmerr }
+		defer delete(col_map)
+		dup_map: map[Dup_Col_Key]int
+		row_occ: map[string]int
+		if ws.has_dup_headers {
+			dup_map = make_dup_col_map(ws.headers[:], col_map, allocator) or_return
+			row_occ = make(map[string]int, max(len(ws.headers), 1), allocator) or_return
+		}
+		defer delete(dup_map)
+		defer delete(row_occ)
+		row_vals, rverr := make([]tape.Node_Index, len(ws.headers), allocator)
+		if rverr != nil { return 0, 0, rverr }
+		defer delete(row_vals, allocator)
+
+		for row_at, ri in ws.rows {
+			fill_object_row_vals(doc, row_at, col_map, row_vals, scratch, allocator, ws.headers[:] if ws.has_dup_headers else nil, dup_map, &row_occ if ws.has_dup_headers else nil) or_return
+			ON_ROW_OPEN(dst, row_num) or_return
+			for vn, ci in row_vals {
+				if vn == tape.NO_NODE || (!has_facts && doc.nodes[vn].kind == .Null) {
+					if emit_empty_cell { ON_EMPTY(dst) or_return }
+					continue
+				}
+				ON_CELL(dst, doc, ri, ci, row_num, vn, ctx) or_return
+			}
+			ON_ROW_CLOSE(dst) or_return
+			row_num += 1
+		}
+
+	case .Arrays:
+		for row_at, ri in ws.rows {
+			ON_ROW_OPEN(dst, row_num) or_return
+			c, p, cerr := tape.children(r, row_at, allocator)
+			if cerr != nil { return 0, 0, cerr }
+			if p != .Found { return 0, 0, ops_write.Refused{row_at, .Partial} }
+			defer tape.destroy_children(&c)
+			ci := 0
+			for {
+				_, val_n, cp := tape.next_child(r, &c)
+				if cp == .Missing { break }
+				if cp != .Found { return 0, 0, ops_write.Refused{row_at, .Partial} }
+				if !has_facts && doc.nodes[val_n].kind == .Null {
+					if emit_empty_cell { ON_EMPTY(dst) or_return }
+				} else {
+					ON_CELL(dst, doc, ri, ci, row_num, val_n, ctx) or_return
+				}
+				ci += 1
+			}
+			if ci > max_cols { max_cols = ci }
+			ON_ROW_CLOSE(dst) or_return
+			row_num += 1
+		}
+	}
+	return row_num, max_cols, nil
 }
 
 @(private, require_results)

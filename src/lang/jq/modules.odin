@@ -109,7 +109,6 @@ search_entries :: proc(v: query.Value) -> []string {
 @(private = "file")
 process :: proc(l: ^Linker, deps: []Dep, origin: string) -> (imports: []Import, count: int) {
 	imports = make([]Import, len(deps))
-	listed := len(l.errors^)
 	#reverse for dep, i in deps {
 		search, from := dep.search, origin
 		if !dep.has_search {
@@ -123,10 +122,10 @@ process :: proc(l: ^Linker, deps: []Dep, origin: string) -> (imports: []Import, 
 			if dep.optional {
 				continue
 			}
-			return imports, stop_list(l, listed, msg)
+			return imports, stop_list(l, msg)
 		}
 		if slice.contains(l.loading[:], path) {
-			return imports, stop_list(l, listed, fmt.aprintf("circular import of %s", path))
+			return imports, stop_list(l, fmt.aprintf("circular import of %s", path))
 		}
 		lib: ^Lib
 		for x in l.libs {
@@ -145,10 +144,7 @@ process :: proc(l: ^Linker, deps: []Dep, origin: string) -> (imports: []Import, 
 }
 
 @(private = "file")
-stop_list :: proc(l: ^Linker, listed: int, msg: string) -> int {
-	for &e in l.errors[listed:] {
-		e.uncounted = true
-	}
+stop_list :: proc(l: ^Linker, msg: string) -> int {
 	append(l.errors, Compile_Error{msg = msg, kind = .Unlocated})
 	return 1
 }
@@ -225,14 +221,27 @@ data_values :: proc(u: ^Unit, loader: Loader, text: string, raw: bool) -> (v: qu
 				return query.NULL, strings.clone(tape.error_message(buf[:], err, rem))
 			}
 		}
-		x, _ := query.document_value(h, doc, true)
-		built, _ := query.built_deep(h, x)
+		x, xst := query.document_value(h, doc, true)
+		if xst != .Ok {
+			tape.destroy(&doc)
+			query.release(h, out)
+			return query.NULL, "out of memory"
+		}
+		built, bst := query.built_deep(h, x)
 		query.release(h, x)
-		_ = query.append_owned(h, &out, built)
+		if bst != .Ok {
+			query.release(h, out)
+			return query.NULL, "out of memory"
+		}
+		if query.append_owned(h, &out, built) != .Ok {
+			query.release(h, out)
+			return query.NULL, "out of memory"
+		}
 		rem = transmute([]u8)strings.trim_space(string(rem[adv:]))
 	}
 	fz, st := query.freeze(h, out)
 	if st != .Ok {
+		query.release(h, out)
 		return query.NULL, "out of memory"
 	}
 	return fz, ""

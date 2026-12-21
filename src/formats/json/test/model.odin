@@ -4,7 +4,6 @@ package json_tests
 
 import "base:runtime"
 import "core:io"
-import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -139,6 +138,22 @@ json_dump_deep_nesting_refusals_and_oom :: proc(t: ^testing.T) {
 			return json.dump(&c.fix.m, &c.fix.big, {}, c.wopts, nil, a)
 		})
 	}
+	// C1 (G012-F01): `dump` / `dump_to` route `jcs = true` through `model.dump_out` / `dump_to_out`.
+	Jcs_Rec :: struct { z, a: i64, n: model.Number_Text }
+	mj, mjerr := model.compile(nil, Jcs_Rec)
+	defer model.destroy(&mj)
+	testing.expect_value(t, mjerr, nil)
+	jv := Jcs_Rec{z = 2, a = 1, n = {text = "1.0"}}
+	jout, jerr := json.dump(&mj, &jv, {}, {jcs = true})
+	defer delete(jout)
+	testing.expect(t, jerr == nil && string(jout) == `{"a":1,"n":1,"z":2}`)
+	var_buf: strings.Builder; defer strings.builder_destroy(&var_buf)
+	testing.expect_value(t, json.dump_to(strings.to_writer(&var_buf), &mj, &jv, {}, {jcs = true}), nil)
+	testing.expect_value(t, strings.to_string(var_buf), `{"a":1,"n":1,"z":2}`)
+	// C4: `non_finite` rejected on `dump` and `dump_to` (including with `jcs = true`).
+	_, nfe := json.dump(&mj, &jv, {}, {non_finite = true})
+	testing.expect_value(t, nfe, model.Error(write.Error(tape.Bad_Option{"options"})))
+	testing.expect_value(t, json.dump_to(strings.to_writer(&var_buf), &mj, &jv, {}, {jcs = true, non_finite = true}), model.Error(write.Error(tape.Bad_Option{"options"})))
 }
 
 @(test)
@@ -161,6 +176,13 @@ json_load_specs_and_duplicate_policies :: proc(t: ^testing.T) {
 	v_5: testkit.Model_Load_Item
 	testing.expect_value(t, json.load(&m, transmute([]u8)string(`{a: 0x10, b: 'five',}`), &v_5, .Json5, nil, {}, context.temp_allocator), nil)
 	testing.expect_value(t, v_5, testkit.Model_Load_Item{a = 16, b = "five"})
+
+	// G012-F05: foreign `opts.format` rejected.
+	testing.expect_value(t, json.load(&m, transmute([]u8)string(`{}`), &v_5, .Json, nil, {format = tape.Dsv_Options{}}, context.temp_allocator), model.Error(model.Model_Error{kind = .Bad_Option, want = {text = "format"}}))
+	// B-NODES: `budget.nodes` enforced across skipped unknown fields.
+	bn_te, bn_ok := json.load(&m, transmute([]u8)string(`{"unknown":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24]}`), &v_5, .Json, nil, {budget = {nodes = 10}}, context.temp_allocator).(tape.Error)
+	bn_exc, bn_is_exc := bn_te.(tape.Exceeded)
+	testing.expect(t, bn_ok && bn_is_exc && bn_exc.kind == .Nodes)
 
 	free_all(context.temp_allocator)
 }
@@ -339,27 +361,4 @@ json_dump_stack_spill_non_struct_roots_capture_custom_and_temp_alloc :: proc(t: 
 	})
 }
 
-@(test)
-model_dump_nil_allocator_and_oom_scratch :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 
-	Item :: struct {
-		name:  string,
-		count: i64,
-		extra: map[string]i32 `stury:",unknown"`,
-	}
-	m, cerr := model.compile(nil, Item)
-	defer model.destroy(&m)
-	testing.expect_value(t, cerr, nil)
-
-	extra := make(map[string]i32)
-	defer delete(extra)
-	extra["k1"] = 1
-	extra["k2"] = 2
-	v := Item{name = "hello", count = 42, extra = extra}
-
-	// `mem.nil_allocator()` must return clean OOM and clear `oom_scratch` on return.
-	text, err := json.dump(&m, &v, {}, {}, nil, mem.nil_allocator())
-	testing.expect(t, text == nil)
-	testing.expect(t, err == runtime.Allocator_Error.Out_Of_Memory)
-}

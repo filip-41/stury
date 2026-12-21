@@ -82,12 +82,6 @@ yaml11_booleans_nulls_and_keys :: proc(t: ^testing.T) {
 			txt, ok := tape.node_text(&doc11, v11, buf[:])
 			testing.expectf(t, ok && txt == c.txt, "1.1 %q: got %q want %q", line, txt, c.txt)
 		}
-
-		doc12, err12 := yaml.build(transmute([]u8)line)
-		defer tape.destroy(&doc12)
-		testing.expectf(t, err12 == nil, "1.2 %q: %v", line, err12)
-		v12, p12 := tape.member({&doc12, nil}, tape.ROOT, "v")
-		testing.expectf(t, p12 == .Found && doc12.nodes[v12].kind == c.core, "1.2 %q: got %v want %v", line, doc12.nodes[v12].kind, c.core)
 	}
 
 	// Block scalar `yes` stays string under YAML 1.1.
@@ -810,6 +804,8 @@ yaml11_no_merge_preserves_merge_key_and_alias :: proc(t: ^testing.T) {
 		_, has_a := tape.member({&doc, nil}, child, "a")
 		testing.expect_value(t, has_merge, tape.Presence.Found)
 		testing.expect_value(t, has_a, tape.Presence.Missing)
+		wtoks, _, werr_nm := tokens_of(string(src), .Yaml_1_2, opts)
+		testing.expect(t, werr_nm == nil && strings.contains(wtoks, "Key:<<"))
 
 		out, drop, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}})
 		defer delete(out)

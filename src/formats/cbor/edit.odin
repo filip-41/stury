@@ -152,14 +152,9 @@ cbor_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node
 	case .Bytes:
 		span := tape.span_bytes(doc, bnode.lo, bnode.n)
 		if read_as_cbor(doc) && bnode.spelling & STR_INDEF != 0 {
-			r := Text_Run{src = span, next = 0, last = u64(len(span)), mode = .Bytes}
-			total: u64
+			cbor_put_head_raw(2, indef_bytes_len(span), out) or_return
+			r := Text_Run{src = span, next = 0, last = u64(len(span))}
 			for chunk in text_next(&r) {
-				total += u64(len(chunk))
-			}
-			cbor_put_head_raw(2, total, out) or_return
-			r2 := Text_Run{src = span, next = 0, last = u64(len(span)), mode = .Bytes}
-			for chunk in text_next(&r2) {
 				append(out, ..chunk) or_return
 			}
 			return nil
@@ -216,6 +211,19 @@ cbor_emit_base_tags :: proc(doc: ^tape.Document, base_node: tape.Node_Index, str
 }
 
 @(private = "file")
+scan_tag_override :: proc "contextless" (facts: []edit.Fact_Override) -> (has_tag: bool, tag_fo: edit.Fact_Override, extra_dropped: tape.Facts) {
+	for f in facts {
+		if f.kind == .Tag_Number {
+			has_tag = true
+			tag_fo = f
+		} else if !f.deleted {
+			extra_dropped += {f.kind}
+		}
+	}
+	return
+}
+
+@(private = "file")
 cbor_emit_tags :: proc(
 	data: rawptr,
 	doc: ^tape.Document,
@@ -230,37 +238,17 @@ cbor_emit_tags :: proc(
 	defer if len(out) > before_len && (n.state == .Replaced || n.has_edits) {
 		cc.emitted_tag_on_edit = true
 	}
-	has_tag_override := false
-	tag_fo: edit.Fact_Override
-	for f in n.facts {
-		if f.kind == .Tag_Number {
-			has_tag_override = true
-			tag_fo = f
-		} else if !f.deleted {
-			dropped^ += {f.kind}
-		}
-	}
+	has_tag_override, tag_fo, extra_dropped := scan_tag_override(n.facts[:])
+	dropped^ += extra_dropped
 	if !has_tag_override {
-		if n.state == .Replaced && doc != nil && base_c != tape.NO_NODE && read_as_cbor(doc) {
-			bn := doc.nodes[base_c]
-			if bn.kind == .Number {
-				nk := bn.spelling & tape.NUMBER_KIND
-				if nk == NUMBER_BIG || nk == NUMBER_BIG_NEGATIVE || nk == NUMBER_DECIMAL || nk == NUMBER_BIGFLOAT {
-					return nil
-				}
-			}
+		tag_base := base_c if base_c != tape.NO_NODE else n.base
+		if n.state == .Replaced && doc != nil && tag_base != tape.NO_NODE && read_as_cbor(doc) && is_cbor_folded(doc.nodes[tag_base]) {
+			return nil
 		}
-		if base_c != tape.NO_NODE {
-			return cbor_emit_base_tags(doc, base_c, cc.spec != .Cbor, dropped, out)
-		}
-		if doc != nil && .Held not_in doc.flags && tags_lo != tape.NO_BYTE && tags_lo < item_lo {
-			if cc.spec == .Cbor && read_as_cbor(doc) {
-				append(out, ..doc.src[tags_lo:item_lo]) or_return
-			} else if n.base != tape.NO_NODE {
-				return cbor_emit_base_tags(doc, n.base, true, dropped, out)
-			}
-		}
-		return nil
+		return cbor_emit_base_tags(doc, tag_base, cc.spec != .Cbor, dropped, out)
+	}
+	if (n.state != .Replaced || n.val.kind == .Base_Ref) && doc != nil && base_c != tape.NO_NODE && read_as_cbor(doc) && is_cbor_folded(doc.nodes[base_c]) {
+		return edit.refuse(.Fact_No_Place, "cannot edit CBOR folded-number tag", tags_lo)
 	}
 	if tag_fo.deleted {
 		return nil
@@ -306,15 +294,7 @@ cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node: 
 	}
 	if n.state == .Replaced && n.val.kind == .Base_Ref {
 		ref_bn := n.val.base_ref
-		has_tag_override := false
-		extra_dropped: tape.Facts
-		for f in n.facts {
-			if f.kind == .Tag_Number {
-				has_tag_override = true
-			} else if !f.deleted {
-				extra_dropped += {f.kind}
-			}
-		}
+		has_tag_override, _, extra_dropped := scan_tag_override(n.facts[:])
 		if !has_tag_override {
 			dropped^ += extra_dropped
 			if verbatim_ok {

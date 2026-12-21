@@ -57,8 +57,13 @@ Repl_Input :: struct {
 	has_view:     bool,
 	owned_raw:    bool,
 	raw_alloc:    runtime.Allocator,
-	sheet_in:     tape.Sheet_Options,
-	has_sheet_in: bool,
+	ro:         tape.Options,
+	has_ro:     bool,
+}
+
+@(private = "file")
+repl_input_ro :: proc(o: ^Options, inp: ^Repl_Input) -> tape.Options {
+	return inp.ro if inp.has_ro else read_opts_of(o, inp.sp, nil, xml_transcoded = inp.transcoded)
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -468,8 +473,10 @@ repl_encode_raw_lines_json :: proc(raw: []u8, slurp: bool, load_guard: ^Locked_A
 			line = s
 			s = ""
 		}
-		if len(line) > 0 && line[len(line) - 1] == '\r' {
-			line = line[:len(line) - 1]
+		when ODIN_OS == .Windows {
+			if len(line) > 0 && line[len(line) - 1] == '\r' {
+				line = line[:len(line) - 1]
+			}
 		}
 		write_json_escaped_string(&sb, line)
 		if _, werr := strings.write_byte(&sb, '\n'); werr != nil || locked_allocator_exceeded(load_guard) {
@@ -507,9 +514,8 @@ repl_load_inputs :: proc(
 		paths = paths_buf[:]
 	}
 
-	has_cfg_rules := has_project_rules(o)
 	for raw_p in paths {
-		p, frag_o, has_frag := resolve_file_sheet_fragment(o, raw_p)
+		p, frag_o, _ := resolve_file_sheet_fragment(o, raw_p)
 		if walk_report_unlisted(&frag_o, p, stderr_w) {
 			return inputs, EXIT_USAGE
 		}
@@ -552,16 +558,17 @@ repl_load_inputs :: proc(
 			sp, fr, _ = resolve_input_spec(&file_o, p, view.data, alloc)
 			fe, _ = engine.entry_of_spec(sp)
 		}
+		ro := read_opts_of(&file_o, sp, nil, xml_transcoded = view.transcoded)
 		append(&inputs, Repl_Input{
-			disp         = disp,
-			raw          = view.data,
-			sp           = sp,
-			fr           = promote_single_framing(fe, fr),
-			transcoded   = view.transcoded,
-			view         = view,
-			has_view     = true,
-			sheet_in     = file_o.sheet_in,
-			has_sheet_in = has_frag || has_cfg_rules,
+			disp       = disp,
+			raw        = view.data,
+			sp         = sp,
+			fr         = promote_single_framing(fe, fr),
+			transcoded = view.transcoded,
+			view       = view,
+			has_view   = true,
+			ro         = ro,
+			has_ro     = true,
 		})
 	}
 
@@ -579,9 +586,7 @@ repl_load_inputs :: proc(
 		}
 
 		for &inp in inputs {
-			inp_o := o^
-			if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
-			ro := read_opts_of(&inp_o, inp.sp, nil, xml_transcoded = inp.transcoded)
+			ro := repl_input_ro(o, &inp)
 			if o.budget.memory > 0 {
 				ro.scratch = load_alloc
 			}
@@ -746,11 +751,9 @@ repl_build_explain :: proc(
 			avail = stury.sq_avail_callbacks(entry.sq_prog, plan)
 		case .Schema:
 		}
-		inp_o := o^
-		if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
-		ro := read_opts_of(&inp_o, inp.sp, nil, xml_transcoded = inp.transcoded)
-		guard_json_out := !inp_o.has_to || (inp_o.to_render == .None && inp_o.to_spec == engine.spec_of_id(.Json))
-		has_vars_or_aux := entry.kind != .Jsonpath && (len(inp_o.vars) > 0 || len(inp_o.with_sources) > 0)
+		ro := repl_input_ro(o, &inp)
+		guard_json_out := !o.has_to || (o.to_render == .None && o.to_spec == engine.spec_of_id(.Json))
+		has_vars_or_aux := entry.kind != .Jsonpath && (len(o.vars) > 0 || len(o.with_sources) > 0)
 		dec := engine.decide(plan, inp.sp, inp.fr, stury.build_route_options({
 			read                      = ro,
 			budget                    = o.budget,
@@ -787,9 +790,7 @@ repl_eval_cached_entry :: proc(
 	}
 	agg_stats: engine.Exec_Stats
 	for &inp in inputs {
-		inp_o := o^
-		if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
-		ro := read_opts_of(&inp_o, inp.sp, nil, xml_transcoded = inp.transcoded)
+		ro := repl_input_ro(o, &inp)
 		if eval_budget.memory > 0 {
 			ro.scratch = balloc
 		}
@@ -844,8 +845,13 @@ repl_eval_cached_entry :: proc(
 				hooks           = qopts.hooks,
 				stats           = inp_stats_ptr,
 			}, balloc)
+			defer stury.query_result_destroy(&jpres)
 			qerr = jpres.err
 			read_err = jpres.read_err
+			if jpres.message != "" {
+				msg = strings.clone(jpres.message, alloc)
+				msg_owned = true
+			}
 		case .Schema:
 			return strings.clone("internal error: unexpected schema cache entry", alloc)
 		}

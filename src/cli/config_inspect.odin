@@ -119,9 +119,9 @@ run_config :: proc(
 				}
 				return EXIT_USAGE
 			}
-			bl, ok_bl, has_bl := baseline_load(cfg.check.baseline, false, stderr_w, alloc)
-			if has_bl { baseline_destroy(&bl) }
-			if !ok_bl { return EXIT_USAGE }
+			bl, _, ok := baseline_load(cfg.check.baseline, false, stderr_w, alloc)
+			if ok { baseline_destroy(&bl) }
+			if !ok { return EXIT_USAGE }
 		}
 		cache: Schema_Cache
 		schema_cache_init(&cache, alloc)

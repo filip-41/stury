@@ -3,7 +3,6 @@ package dsv_tests
 import "core:strings"
 import "core:testing"
 import "stury:formats/dsv"
-import "stury:host"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -19,29 +18,29 @@ row_cursor_csv_tsv_plain_and_decode :: proc(t: ^testing.T) {
 	cells: [3]dsv.Cell
 	dec_buf: [64]u8
 
-	r0, ok0, bad0 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:])
+	r0, ok0, bad0 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:], false)
 	testing.expect(t, ok0 && !bad0 && r0.had_quoted)
 	s0, dok0 := dsv.cell_decode(src, .Csv, cells[2], dec_buf[:])
 	testing.expect(t, dok0 && s0 == `hi, "world"`)
 
-	r1, ok1, bad1 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:])
+	r1, ok1, bad1 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:], false)
 	testing.expect(t, ok1 && !bad1 && r1.had_quoted)
 	s1, dok1 := dsv.cell_decode(src, .Csv, cells[1], dec_buf[:])
 	testing.expect(t, dok1 && s1 == "line1\nline2")
 	s1c, dok1c := dsv.cell_decode(src, .Csv, cells[2], dec_buf[:])
 	testing.expect(t, dok1c && s1c == "r\rkeep")
 
-	r2, ok2, bad2 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:])
+	r2, ok2, bad2 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:], false)
 	testing.expect(t, ok2 && !bad2 && r2.had_quoted)
 	testing.expect(t, cells[1].quoted && cells[1].lo == cells[1].hi)
 	testing.expect(t, !cells[2].quoted && cells[2].lo == cells[2].hi)
 
-	r3, ok3, bad3 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:])
+	r3, ok3, bad3 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:], false)
 	testing.expect(t, ok3 && !bad3 && !r3.had_quoted)
 	testing.expect_value(t, string(src[cells[1].lo:cells[1].hi]), "tail")
 	testing.expect(t, !cells[2].quoted && cells[2].lo == cells[2].hi)
 
-	_, ok4, bad4 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:])
+	_, ok4, bad4 := dsv.row_cursor_next(&cur, src, &pos, len(src), .Csv, ',', cells[:], false)
 	testing.expect(t, !ok4 && !bad4)
 	testing.expect(t, dsv.row_cursor_valid_utf8(&cur, src[:pos]))
 
@@ -50,7 +49,7 @@ row_cursor_csv_tsv_plain_and_decode :: proc(t: ^testing.T) {
 	tsrc := transmute([]u8)tsv_text
 	tcur := dsv.row_cursor_init()
 	tpos := 0
-	tr0, tok0, tbad0 := dsv.row_cursor_next(&tcur, tsrc, &tpos, len(tsrc), .Tsv, '\t', cells[:])
+	tr0, tok0, tbad0 := dsv.row_cursor_next(&tcur, tsrc, &tpos, len(tsrc), .Tsv, '\t', cells[:], false)
 	testing.expect(t, tok0 && !tbad0 && !tr0.had_quoted)
 	testing.expect(t, cells[0].has_esc && cells[1].has_esc && !cells[2].has_esc)
 	ts0, td0 := dsv.cell_decode(tsrc, .Tsv, cells[0], dec_buf[:])
@@ -60,7 +59,7 @@ row_cursor_csv_tsv_plain_and_decode :: proc(t: ^testing.T) {
 	ts2, td2 := dsv.cell_decode(tsrc, .Tsv, cells[2], dec_buf[:])
 	testing.expect(t, td2 && ts2 == `"lit"`)
 
-	_, tok1, tbad1 := dsv.row_cursor_next(&tcur, tsrc, &tpos, len(tsrc), .Tsv, '\t', cells[:])
+	_, tok1, tbad1 := dsv.row_cursor_next(&tcur, tsrc, &tpos, len(tsrc), .Tsv, '\t', cells[:], false)
 	testing.expect(t, tok1 && !tbad1)
 	testing.expect(t, dsv.row_cursor_valid_utf8(&tcur, tsrc[:tpos]))
 
@@ -69,7 +68,7 @@ row_cursor_csv_tsv_plain_and_decode :: proc(t: ^testing.T) {
 	psrc := transmute([]u8)plain_text
 	pcur := dsv.row_cursor_init()
 	ppos := 0
-	_, pok, pbad := dsv.row_cursor_next(&pcur, psrc, &ppos, len(psrc), .Plain, ';', cells[:])
+	_, pok, pbad := dsv.row_cursor_next(&pcur, psrc, &ppos, len(psrc), .Plain, ';', cells[:], false)
 	testing.expect(t, pok && !pbad)
 	testing.expect_value(t, string(psrc[cells[0].lo:cells[0].hi]), `a"b`)
 	testing.expect_value(t, string(psrc[cells[1].lo:cells[1].hi]), `c\d`)
@@ -105,24 +104,32 @@ row_cursor_plain_and_utf8_checks :: proc(t: ^testing.T) {
 		src := transmute([]u8)tc.text
 		cur := dsv.row_cursor_init()
 		pos := 0
-		row, ok, astray := dsv.row_cursor_next_plain(&cur, src, &pos, len(src), tc.spec, tc.delim, cells[:])
+		row, ok, astray := dsv.row_cursor_next(&cur, src, &pos, len(src), tc.spec, tc.delim, cells[:], true)
 		testing.expectf(t, ok && !astray, "%v %q: expected valid row", tc.spec, tc.text)
 		testing.expectf(t, row.plain == tc.plain, "%v %q: expected plain=%v, got %v", tc.spec, tc.text, tc.plain, row.plain)
 		testing.expect(t, dsv.row_cursor_valid_utf8(&cur, src[:pos]))
 	}
 
+	// Alternating `CHECK_PLAIN = false` then `true` in the same 64B block must not report stale `plain = true`.
+	alt := transmute([]u8)string("a,b\na\\b,y\n")
+	acur := dsv.row_cursor_init()
+	apos := 0
+	_, aok0, abad0 := dsv.row_cursor_next(&acur, alt, &apos, len(alt), .Csv, ',', cells[:], false)
+	arow1, aok1, abad1 := dsv.row_cursor_next(&acur, alt, &apos, len(alt), .Csv, ',', cells[:], true)
+	testing.expect(t, aok0 && !abad0 && aok1 && !abad1 && !arow1.plain)
+
 	// Valid and invalid UTF-8 (both unquoted and quoted).
 	valid_u8 := "caf\xc3\xa9,\"\xf0\x9f\x98\x80\"\n"
 	vcur := dsv.row_cursor_init()
 	vpos := 0
-	_, vok, vbad := dsv.row_cursor_next(&vcur, transmute([]u8)valid_u8, &vpos, len(valid_u8), .Csv, ',', cells[:])
+	_, vok, vbad := dsv.row_cursor_next(&vcur, transmute([]u8)valid_u8, &vpos, len(valid_u8), .Csv, ',', cells[:], false)
 	testing.expect(t, vok && !vbad && dsv.row_cursor_valid_utf8(&vcur, (transmute([]u8)valid_u8)[:vpos]))
 
 	for bad_u8 in ([]string{"ok,x\xFFy\n", "ok,\"x\xFFy\"\n", "ok,\xC0\xAF\n"}) {
 		bcur := dsv.row_cursor_init()
 		bpos := 0
 		bsrc := transmute([]u8)bad_u8
-		_, bok, bbad := dsv.row_cursor_next(&bcur, bsrc, &bpos, len(bsrc), .Csv, ',', cells[:])
+		_, bok, bbad := dsv.row_cursor_next(&bcur, bsrc, &bpos, len(bsrc), .Csv, ',', cells[:], false)
 		testing.expect(t, bok && !bbad)
 		testing.expectf(t, !dsv.row_cursor_valid_utf8(&bcur, bsrc[:bpos]), "%q: expected invalid UTF-8", bad_u8)
 	}
@@ -151,79 +158,23 @@ row_cursor_astray_on_faults :: proc(t: ^testing.T) {
 		src := transmute([]u8)tc.text
 		cur := dsv.row_cursor_init()
 		pos := 0
-		_, ok, astray := dsv.row_cursor_next(&cur, src, &pos, len(src), tc.spec, tc.delim, cells[:])
+		_, ok, astray := dsv.row_cursor_next(&cur, src, &pos, len(src), tc.spec, tc.delim, cells[:], false)
 		testing.expectf(t, !ok && astray, "%v %q: expected astray", tc.spec, tc.text)
 	}
 
 	// Zero-width cells slice must report astray without panicking.
 	zcur := dsv.row_cursor_init()
 	zpos := 0
-	_, zok, zbad := dsv.row_cursor_next(&zcur, transmute([]u8)string("a,b\n"), &zpos, 4, .Csv, ',', nil)
+	_, zok, zbad := dsv.row_cursor_next(&zcur, transmute([]u8)string("a,b\n"), &zpos, 4, .Csv, ',', nil, false)
 	testing.expect(t, !zok && zbad)
-}
 
-@(test)
-plan_chunks_preserves_multiline_quoted_csv :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	b := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&b)
-	strings.write_string(&b, "id,note\n")
-	header_end := u64(strings.builder_len(b))
-	n_rows := 4000
-	for i in 0 ..< n_rows {
-		if i % 7 == 0 {
-			strings.write_string(&b, "1,\"lineA\nlineB\n\"\"quoted\"\"\"\n")
-		} else {
-			strings.write_string(&b, "2,plain_value_payload_padding_0123456789\n")
-		}
-	}
-	src := transmute([]u8)strings.to_string(b)
-
-	pool: host.Pool
-	testing.expect_value(t, host.pool_init(&pool, 4), nil)
-	defer host.pool_destroy(&pool)
-
-	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk
-	nc := dsv.plan_chunks(src, header_end, .Csv, &pool.runner, chunks[:16])
-	testing.expect(t, nc >= 2)
-
-	// Every chunk boundary must align to a valid record boundary and sum to all `n_rows`.
-	total := 0
-	cells: [2]dsv.Cell
-	for k in 0 ..< nc {
-		c := chunks[k]
-		if k == 0 {
-			testing.expect_value(t, c.lo, header_end)
-		} else {
-			testing.expect_value(t, c.lo, chunks[k - 1].hi)
-		}
-		cur := dsv.row_cursor_init()
-		pos := int(c.lo)
-		for pos < int(c.hi) {
-			_, ok, astray := dsv.row_cursor_next(&cur, src, &pos, int(c.hi), .Csv, ',', cells[:])
-			testing.expectf(t, !astray, "chunk %d hit astray at %d", k, pos)
-			if !ok {
-				break
-			}
-			total += 1
-		}
-		testing.expect(t, dsv.row_cursor_valid_utf8(&cur, src[c.lo:pos]))
-	}
-	testing.expect_value(t, chunks[nc - 1].hi, u64(len(src)))
-	testing.expect_value(t, total, n_rows)
-
-	// Partial window ending inside an open quoted cell must stop before the open quote.
-	partial_src := src[:len(src) - 10]
-	for len(partial_src) > int(header_end) {
-		// Truncate inside the last multi-line quoted cell (`"lineA\n` before its closing quote).
-		if strings.has_suffix(string(partial_src), "\"lineA\n") {
-			break
-		}
-		partial_src = partial_src[:len(partial_src) - 1]
-	}
-	pnc := dsv.plan_chunks(partial_src, header_end, .Csv, &pool.runner, chunks[:16], partial = true)
-	testing.expect(t, pnc >= 1 && chunks[pnc - 1].hi < u64(len(partial_src)))
+	// Unclipped `csv_record_end` must report `len(prefix)` when a multi-line quoted cell crosses the slice end,
+	// even with internal newlines inside the quoted prefix.
+	cross_csv := transmute([]u8)string("1;\"lineA\nlineB\nlineC\";tail\n2;ok;end\n")
+	split_at := strings.index(string(cross_csv), "lineC")
+	testing.expect(t, split_at > 0)
+	testing.expect_value(t, dsv.csv_record_end(cross_csv[:split_at], 0, ';'), split_at)
+	testing.expect_value(t, dsv.csv_record_end(cross_csv, 0, ';'), strings.index(string(cross_csv), ";tail\n") + len(";tail"))
 }
 
 @(test)

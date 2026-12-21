@@ -2,6 +2,7 @@ package query
 
 import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
+import "stury:lib/base/stack"
 import "stury:lib/core/tape"
 
 // Structural value hashing (`hash`) and stable sorting (`order_values`, `radix_number_order`, `sort_values`).
@@ -11,21 +12,10 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 	return hash_seeded_with(h, v, h.seed, Key_Mode{})
 }
 
-// Compile-time-specialized structural hash parameterized by `Key_Mode`.
-@(require_results)
-hash_with :: #force_inline proc(h: ^Heap, v: Value, $mode: Key_Mode) -> (res: u64, status: Status) #no_bounds_check {
-	return hash_seeded_with(h, v, h.seed, mode)
-}
-
 // Runtime-dispatched structural hash parameterized by `Key_Mode`.
-@(require_results)
+@(private, require_results)
 hash_mode :: proc(h: ^Heap, v: Value, mode: Key_Mode) -> (res: u64, status: Status) #no_bounds_check {
 	return hash_seeded_mode(h, v, h.seed, mode)
-}
-
-@(private, require_results)
-hash_seeded :: #force_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: u64, status: Status) #no_bounds_check {
-	return hash_seeded_with(h, v, seed, Key_Mode{})
 }
 
 @(private, require_results)
@@ -61,17 +51,9 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Ke
 		}
 		release(h, f.v)
 	}
-	st: Small_Stack(Hash_Frame, 8)
-	defer {
-		for k in 0 ..< st.sp {
-			drop_hf(h, &st.buf[k])
-		}
-		for &f in st.dyn {
-			drop_hf(h, &f)
-		}
-		delete(st.dyn)
-	}
-	open :: proc(h: ^Heap, st: ^Small_Stack(Hash_Frame, 8), v: Value, seed: u64) -> Status {
+	st: stack.Small_Stack(Hash_Frame, 8)
+	defer stack.drain(&st, h, drop_hf)
+	open :: proc(h: ^Heap, st: ^stack.Small_Stack(Hash_Frame, 8), v: Value, seed: u64) -> Status {
 		is_obj := type_of(v) == .Object
 		hf := Hash_Frame{v = v, acc = (u64(0x5A5A) if is_obj else u64(0xA5A5)) ~ seed, is_obj = is_obj}
 		if v.kind != .Array && v.kind != .Object {
@@ -88,22 +70,22 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Ke
 		}
 		return .Ok
 	}
-	finish :: #force_inline proc(h: ^Heap, st: ^Small_Stack(Hash_Frame, 8), f: ^Hash_Frame, result: ^u64) {
+	finish :: #force_inline proc(h: ^Heap, st: ^stack.Small_Stack(Hash_Frame, 8), f: ^Hash_Frame, result: ^u64) {
 		done := spell.mix64(f.acc + u64(f.count))
 		drop_hf(h, f)
-		small_stack_pop(st)
-		if small_stack_len(st) == 0 {
+		stack.pop(st)
+		if stack.len(st) == 0 {
 			result^ = done
 		} else {
-			parent := small_stack_top(st)
+			parent := stack.top(st)
 			fold_hash(&parent.acc, done, parent.is_obj)
 		}
 	}
 	open(h, &st, retain(v), seed) or_return
 	limit := depth_limit(h)
 	result: u64
-	for small_stack_len(&st) > 0 {
-		f := small_stack_top(&st)
+	for stack.len(&st) > 0 {
+		f := stack.top(&st)
 		if f.v.kind == .Array {
 			items := items_of(f.v)
 			pushed := false
@@ -112,7 +94,7 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Ke
 				f.i += 1
 				f.count += 1
 				if t := type_of(x); t == .Array || t == .Object {
-					if small_stack_len(&st) > limit {
+					if stack.len(&st) > limit {
 						return 0, fail(h, .Depth, .Equal)
 					}
 					open(h, &st, retain(x), seed) or_return
@@ -136,7 +118,7 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Ke
 				kh := hash_text(text_of(e.key), seed)
 				if t := type_of(e.value); t == .Array || t == .Object {
 					fold_hash(&f.acc, kh, true)
-					if small_stack_len(&st) > limit {
+					if stack.len(&st) > limit {
 						return 0, fail(h, .Depth, .Equal)
 					}
 					open(h, &st, retain(e.value), seed) or_return
@@ -154,18 +136,18 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Ke
 			d := (^Doc_Block)(f.c.of.p)
 			nodes := raw_data(d.doc.nodes)
 			cont := nodes[f.c.children.container]
-			if cont.spelling & tape.CONTAINER_PARTIAL == 0 {
+			if cont.spelling & tape.CONTAINER_PARTIAL == 0 && .Held not_in d.doc.flags {
 				end := f.c.children.container + tape.Node_Index(cont.n)
 				pushed := false
 				for f.c.children.next < end {
 					at := f.c.children.next
 					kt, vt := nodes[at], nodes[at + 1]
 					val_at := at + 1
-					f.c.children.next = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
+					f.c.children.next = node_next_at(val_at, vt)
 					f.c.children.place += 1
 					f.count += 1
 					kh: u64
-					if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
+					if is_plain_key_token(kt) {
 						kh = hash_text(string(d.doc.src[kt.lo:][:kt.n]), seed)
 					} else {
 						kv := key_value(h, d, at) or_return
@@ -174,7 +156,7 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Ke
 					}
 					if vt.kind == .Array || vt.kind == .Object {
 						fold_hash(&f.acc, kh, true)
-						if small_stack_len(&st) > limit {
+						if stack.len(&st) > limit {
 							return 0, fail(h, .Depth, .Equal)
 						}
 						d.rc += 1
@@ -205,12 +187,12 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Ke
 								hx = hash_text(string(d.doc.src[vt.lo:][:vt.n]), seed)
 							}
 						} else {
-							xv := node_value(h, d, val_at) or_return
+							xv := node_at(h, d, val_at) or_return
 							hx = hash_scalar_with(h, xv, seed, mode)
 							release(h, xv)
 						}
 					case:
-						xv := node_value(h, d, val_at) or_return
+						xv := node_at(h, d, val_at) or_return
 						hx = hash_scalar_with(h, xv, seed, mode)
 						release(h, xv)
 					}
@@ -233,7 +215,7 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Ke
 				fold_hash(&f.acc, hash_text(text_of(k), seed), true)
 			}
 			release(h, k)
-			if small_stack_len(&st) > limit {
+			if stack.len(&st) > limit {
 				release(h, x)
 				return 0, fail(h, .Depth, .Equal)
 			}
@@ -285,17 +267,6 @@ hash_scalar_with :: #force_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Key
 			}
 		}
 		return hash_text(text_of(v), seed)
-	case .Bytes:  return hash_bytes(bytes_of(v), seed)
-	}
-	return spell.mix64((u64(t) + 1) ~ seed)
-}
-
-@(private)
-hash_scalar :: proc(v: Value, seed: u64 = 0) -> u64 {
-	t := type_of(v)
-	#partial switch t {
-	case .Number: return hash_number(v, seed)
-	case .String: return hash_text(text_of(v), seed)
 	case .Bytes:  return hash_bytes(bytes_of(v), seed)
 	}
 	return spell.mix64((u64(t) + 1) ~ seed)
@@ -353,7 +324,7 @@ radix_key :: #force_inline proc "contextless" (v: Value) -> (u64, bool) #no_boun
 					return 0, false
 				}
 				form, _ := tape.number_form(&d.doc, at)
-				if form.frac_digits != 0 || form.exponent || form.point || form.kind != 0 {
+				if !is_plain_int_form(form) {
 					return float_sort_bits(transmute(f64)num.bits), true
 				}
 				return 0, false
@@ -373,14 +344,24 @@ radix_key :: #force_inline proc "contextless" (v: Value) -> (u64, bool) #no_boun
 // Stable 8-bit LSD radix sort when every key is absent, null, boolean, or an IEEE-754-exact number under `JSON_ORDER`.
 @(private = "file", require_results)
 radix_number_order :: proc(h: ^Heap, keys: []Value, out: []int, descending: bool, ties: []bool, steps: ^Step_Budget) -> (done: bool, status: Status) #no_bounds_check {
+	n := len(keys)
+	if n > max(int) / 2 || u64(n) > u64(max(u32)) {
+		return false, .Ok
+	}
 	if _, ok := radix_key(keys[0]); !ok {
+		return false, .Ok
+	}
+	if _, ok := radix_key(keys[n / 2]); !ok {
+		return false, .Ok
+	}
+	if _, ok := radix_key(keys[n - 1]); !ok {
 		return false, .Ok
 	}
 	Placed :: struct {
 		bits: u64,
 		at:   u32,
 	}
-	n, alloc := len(keys), heap_allocator(h)
+	alloc := heap_allocator(h)
 	buf := make([]Placed, 2 * n, alloc)
 	if buf == nil {
 		return false, fail_memory(h)
@@ -486,7 +467,7 @@ order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, de
 	settled := settled_keys(h, keys, coll.temporal) or_return
 	defer delete(settled, alloc)
 	by := settled if settled != nil else keys
-	if ties != nil && n >= GROUP_MIN && !coll.temporal && !has_steps && all_strings(by) {
+	if ties != nil && n >= GROUP_MIN && n <= int(max(i32)) && !coll.temporal && !has_steps && all_strings(by) {
 		return group_order(h, by, out, descending, ties)
 	}
 	for i in 0 ..< n {
@@ -501,9 +482,10 @@ order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, de
 	o := ordering_init(h, by, coll, steps) or_return
 	defer ordering_destroy(&o)
 	keep_nulls_first := descending && coll.nulls_first
-	for width := 1; width < n; width *= 2 {
-		for lo := 0; lo < n; lo += 2 * width {
-			mid, hi := min(lo + width, n), min(lo + 2 * width, n)
+	for width := 1; width < n; {
+		for lo := 0; lo < n; {
+			mid := lo + width if width < n - lo else n
+			hi := mid + width if width < n - mid else n
 			i, j, k := lo, mid, lo
 			for i < mid && j < hi {
 				if has_steps {
@@ -527,10 +509,20 @@ order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, de
 				}
 				k += 1
 			}
-			for ; i < mid; i += 1 { tmp[k] = src[i]; k += 1 }
-			for ; j < hi; j += 1  { tmp[k] = src[j]; k += 1 }
+			if i < mid {
+				copy(tmp[k:], src[i:mid])
+				k += mid - i
+			}
+			if j < hi {
+				copy(tmp[k:], src[j:hi])
+			}
+			lo = hi
 		}
 		src, tmp = tmp, src
+		if width >= n - width {
+			break
+		}
+		width *= 2
 	}
 	if raw_data(src) != raw_data(out) {
 		copy(out, src)
@@ -591,24 +583,28 @@ sort_values :: proc(h: ^Heap, xs: []Value, keys: []Value = nil, coll := JSON_ORD
 	}
 	defer delete(order, alloc)
 	order_values(h, keys if keys != nil else xs, order, coll, descending, ties, steps) or_return
-	permute(h, xs, order) or_return
-	if keys != nil {
-		permute(h, keys, order) or_return
-	}
-	return .Ok
-}
-
-@(private = "file")
-permute :: proc(h: ^Heap, xs: []Value, order: []int) -> Status {
-	alloc := heap_allocator(h)
-	copy_xs := make([]Value, len(xs), alloc)
-	if copy_xs == nil {
+	xs_copy := make([]Value, n, alloc)
+	if xs_copy == nil {
 		return fail_memory(h)
 	}
-	defer delete(copy_xs, alloc)
-	copy(copy_xs, xs)
+	defer delete(xs_copy, alloc)
+	keys_copy: []Value
+	if keys != nil {
+		keys_copy = make([]Value, len(keys), alloc)
+		if keys_copy == nil {
+			return fail_memory(h)
+		}
+	}
+	defer delete(keys_copy, alloc)
+	copy(xs_copy, xs)
 	for at, i in order {
-		xs[i] = copy_xs[at]
+		xs[i] = xs_copy[at]
+	}
+	if keys != nil {
+		copy(keys_copy, keys)
+		for at, i in order {
+			keys[i] = keys_copy[at]
+		}
 	}
 	return .Ok
 }

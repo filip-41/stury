@@ -75,8 +75,12 @@ pop_current :: #force_inline proc(t: ^Html_Tree) {
 	if len(t.stack) > 0 {
 		t.reclaim_from = min(t.reclaim_from, len(t.stack) - 1)
 	}
-	if node.tag == .Option && t.selected {
-		show_selected_option(t, n)
+	if t.selected {
+		if node.tag == .Option {
+			show_selected_option(t, n)
+		} else if node.tag == .Select && n == t.sel_cache.sel {
+			t.sel_cache.sel = 0
+		}
 	}
 }
 
@@ -126,15 +130,10 @@ pop_to :: proc(t: ^Html_Tree, depth: int) {
 @(private)
 pop_until :: proc(t: ^Html_Tree, tags: Tags) {
 	for len(t.stack) > 0 {
-		n := pop(&t.stack)
-		node := unstacked(t, n)
-		if len(t.stack) > 0 {
-			t.reclaim_from = min(t.reclaim_from, len(t.stack) - 1)
-		}
-		if node.tag == .Option && t.selected {
-			show_selected_option(t, n)
-		}
-		if node.tag in tags && node.ns == .Html {
+		node := current_node(t)
+		stop := node.tag in tags && node.ns == .Html
+		pop_current(t)
+		if stop {
 			return
 		}
 	}
@@ -142,24 +141,16 @@ pop_until :: proc(t: ^Html_Tree, tags: Tags) {
 
 @(private)
 remove_from_stack :: proc(t: ^Html_Tree, n: u32) {
-	#reverse for m, i in t.stack {
-		if m == n {
-			ordered_remove(&t.stack, i)
-			_ = unstacked(t, n)
-			t.reclaim_from = min(t.reclaim_from, max(i - 1, 0))
-			return
-		}
+	if i := index_of(t.stack[:], n); i >= 0 {
+		ordered_remove(&t.stack, i)
+		_ = unstacked(t, n)
+		t.reclaim_from = min(t.reclaim_from, max(i - 1, 0))
 	}
 }
 
 @(private)
-stack_index :: proc(t: ^Html_Tree, n: u32) -> int {
-	#reverse for m, i in t.stack {
-		if m == n {
-			return i
-		}
-	}
-	return -1
+stack_index :: #force_inline proc(t: ^Html_Tree, n: u32) -> int {
+	return index_of(t.stack[:], n)
 }
 
 @(private)
@@ -485,12 +476,18 @@ attribute_of :: proc(t: ^Html_Tree, attrs: []Attribute, name: string) -> ^Attrib
 }
 
 @(private)
+decode_room_needed :: #force_inline proc "contextless" (s: Span) -> int {
+	return 0 if s.flags & ~{.Missing, .Owned} == {} else decode_room(s)
+}
+
+@(private)
 decoded :: proc(t: ^Html_Tree, s: Span, from: int) -> string {
 	src := span_src(t, s)
 	if s.flags & ~{.Missing, .Owned} == {} {
 		return string(src[s.lo:][:s.n])
 	}
-	if err := resize(&t.scratch, from + decode_room(s)); err != nil {
+	room := decode_room(s)
+	if room < 0 || from < 0 || room > max(int) - from || resize(&t.scratch, from + room) != nil {
 		t.oom = true
 		return ""
 	}

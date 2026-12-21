@@ -21,26 +21,55 @@ Scale_Op :: enum u8 {
 }
 
 @(private = "file")
-f64_total_less :: proc(a, b: f64) -> bool {
-	if math.is_nan(a) {
-		return !math.is_nan(b)
-	}
-	if math.is_nan(b) {
-		return false
-	}
+f64_less :: proc(a, b: f64) -> bool {
 	return a < b
 }
 
 @(private = "file")
-extract_f64_slice :: proc(h: ^Heap, v: Value, skip_nulls := true) -> (nums: []f64, ok: bool, status: Status) {
-	if type_of(v) != .Array {
-		return nil, false, fail(h, .Types, .Iterate, v)
+max_abs_f64 :: proc "contextless" (nums: []f64) -> f64 {
+	m := f64(0)
+	for x in nums {
+		if a := math.abs(x); a > m {
+			m = a
+		}
 	}
-	xs := built(h, v) or_return
-	defer release(h, xs)
-	items := items_of(xs)
+	return m
+}
+
+@(private = "file")
+finalize_f64_moments :: proc "contextless" (vals: []f64, w_mean, w_m2, sum: f64, has_nan, has_inf: bool) -> (mean_v, sd_v: f64) {
+	if has_nan || has_inf {
+		return sum / f64(len(vals)), math.nan_f64()
+	}
+	if !math.is_inf(w_mean, 0) && !math.is_inf(w_m2, 0) && !math.is_nan(w_m2) {
+		return w_mean, math.sqrt(w_m2 / f64(len(vals)))
+	}
+	s := max_abs_f64(vals)
+	if s == 0 {
+		return 0, 0
+	}
+	sm, sm2 := f64(0), f64(0)
+	for x, i in vals {
+		xs := x / s
+		d := xs - sm
+		sm += d / f64(i + 1)
+		sm2 += d * (xs - sm)
+	}
+	return sm * s, math.sqrt(sm2 / f64(len(vals))) * s
+}
+
+@(private = "file")
+f64_span_norm :: #force_inline proc "contextless" (x, lo, hi: f64, use_half: bool) -> f64 {
+	if use_half {
+		return (x * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5)
+	}
+	return (x - lo) / (hi - lo)
+}
+
+@(private = "file")
+items_to_f64_slice :: proc(h: ^Heap, items: []Value, skip_nulls := true) -> (nums: []f64, status: Status) {
 	if len(items) == 0 {
-		return nil, true, .Ok
+		return nil, .Ok
 	}
 	count := 0
 	for it in items {
@@ -48,17 +77,17 @@ extract_f64_slice :: proc(h: ^Heap, v: Value, skip_nulls := true) -> (nums: []f6
 			continue
 		}
 		if !is_number(it) {
-			return nil, false, fail(h, .Types, .Aggregate, it)
+			return nil, fail(h, .Types, .Aggregate, it)
 		}
 		count += 1
 	}
 	if count == 0 {
-		return nil, true, .Ok
+		return nil, .Ok
 	}
 	alloc := heap_allocator(h)
 	out, aerr := make([]f64, count, alloc)
 	if aerr != nil {
-		return nil, false, fail_memory(h)
+		return nil, fail_memory(h)
 	}
 	n := 0
 	for it in items {
@@ -68,7 +97,17 @@ extract_f64_slice :: proc(h: ^Heap, v: Value, skip_nulls := true) -> (nums: []f6
 		out[n] = as_f64(it)
 		n += 1
 	}
-	return out, true, .Ok
+	return out, .Ok
+}
+
+@(private = "file")
+extract_f64_slice :: proc(h: ^Heap, v: Value, skip_nulls := true) -> (nums: []f64, status: Status) {
+	if type_of(v) != .Array {
+		return nil, fail(h, .Types, .Iterate, v)
+	}
+	xs := built(h, v) or_return
+	defer release(h, xs)
+	return items_to_f64_slice(h, items_of(xs), skip_nulls)
 }
 
 // Type-7 linear interpolation quantile over a **sorted** non-empty `[]f64` (handles `Inf` endpoints cleanly).
@@ -82,23 +121,18 @@ sorted_quantile :: proc "contextless" (sorted: []f64, p: f64) -> f64 {
 		prod := u64(n - 1) * p_num
 		lo := int(prod / p_den)
 		rem := prod % p_den
-		if rem == 0 || sorted[lo] == sorted[lo + 1] {
+		if rem == 0 {
 			return sorted[lo]
 		}
-		lo_v, hi_v := sorted[lo], sorted[lo + 1]
-		if math.abs(lo_v) < 1e200 && math.abs(hi_v) < 1e200 {
-			return (lo_v * f64(p_den - rem) + hi_v * f64(rem)) / f64(p_den)
-		}
-		return lo_v + (hi_v - lo_v) * (f64(rem) / f64(p_den))
+		return quantile_lerp_f64(sorted[lo], sorted[lo + 1], rem, p_den, true, 0)
 	}
 	at := f64(n - 1) * p
 	lo := int(math.floor(at))
 	hi := int(math.ceil(at))
-	if lo == hi || sorted[lo] == sorted[hi] {
+	if lo == hi {
 		return sorted[lo]
 	}
-	t := at - f64(lo)
-	return sorted[lo] + (sorted[hi] - sorted[lo]) * t
+	return quantile_lerp_f64(sorted[lo], sorted[hi], 0, 0, false, at - f64(lo))
 }
 
 // Inserts static rodata key `k` cleanly via `text_borrowed` + `object_put_fresh` (zero Str_Block alloc).
@@ -150,29 +184,20 @@ summary :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 
 @(private = "file")
 summary_numeric :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status) {
-	alloc := heap_allocator(h)
-	vals, aerr := make([]f64, len(items), alloc)
-	if aerr != nil {
-		return NULL, fail_memory(h)
+	used := items_to_f64_slice(h, items, skip_nulls = true) or_return
+	if len(used) == 0 {
+		return NULL, .Ok
 	}
-	defer delete(vals, alloc)
+	alloc := heap_allocator(h)
+	defer delete(used, alloc)
+	n := len(used)
 
 	has_nan := false
 	has_inf := false
 	w_mean := f64(0)
 	w_m2 := f64(0)
 	sum := f64(0)
-	n := 0
-	for it in items {
-		if is_null_or_absent(it) {
-			continue
-		}
-		if !is_number(it) {
-			return NULL, fail(h, .Types, .Aggregate, it)
-		}
-		x := as_f64(it)
-		vals[n] = x
-		n += 1
+	for x, i in used {
 		sum += x
 		if math.is_nan(x) {
 			has_nan = true
@@ -180,24 +205,19 @@ summary_numeric :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status
 			has_inf = true
 		} else {
 			delta := x - w_mean
-			w_mean += delta / f64(n)
+			w_mean += delta / f64(i + 1)
 			w_m2 += delta * (x - w_mean)
 		}
 	}
-	if n == 0 {
-		return NULL, .Ok
-	}
-	used := vals[:n]
 
-	mean_v := sum / f64(n) if (has_nan || has_inf) else w_mean
-	sd_v := math.nan_f64() if (has_nan || has_inf) else math.sqrt(w_m2 / f64(n))
+	mean_v, sd_v := finalize_f64_moments(used, w_mean, w_m2, sum, has_nan, has_inf)
 
 	min_v, p25_v, med_v, p75_v, max_v: f64
 	if has_nan {
 		nan := math.nan_f64()
 		min_v, p25_v, med_v, p75_v, max_v = nan, nan, nan, nan, nan
 	} else {
-		base_sort.by(used, f64_total_less)
+		base_sort.by(used, f64_less)
 		min_v = used[0]
 		p25_v = sorted_quantile(used, 0.25)
 		med_v = sorted_quantile(used, 0.50)
@@ -220,27 +240,28 @@ summary_numeric :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status
 }
 
 @(private = "file")
-summary_table :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status) {
-	Col_Acc :: struct {
-		name:         Value, // owned string
-		non_null:     i64,
-		col_type:     string,
-		mixed:        bool,
-		min_v:        Value,
-		max_v:        Value,
-		has_minmax:   bool,
-		has_nan:      bool,
-		has_inf:      bool,
-		sum_f:        f64,
-		w_mean:       f64,
-		w_m2:         f64,
-		num_count:    i64,
-		nums:         [dynamic]f64,
-		distinct_set: Value_Set,
-	}
+Summary_Col :: struct {
+	name:         Value, // owned string
+	non_null:     i64,
+	col_type:     string,
+	mixed:        bool,
+	min_v:        Value,
+	max_v:        Value,
+	has_minmax:   bool,
+	has_nan:      bool,
+	has_inf:      bool,
+	sum_f:        f64,
+	w_mean:       f64,
+	w_m2:         f64,
+	num_count:    i64,
+	nums:         [dynamic]f64,
+	distinct_set: Value_Set,
+}
 
+@(private = "file")
+summary_table :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status) {
 	alloc := heap_allocator(h)
-	cols := make([dynamic]Col_Acc, 0, 16, alloc)
+	cols := make([dynamic]Summary_Col, 0, 16, alloc)
 	defer {
 		for &c in cols {
 			release(h, c.name)
@@ -256,14 +277,26 @@ summary_table :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status) 
 
 	n_rows := i64(len(items))
 	for it in items {
-		row := built(h, it) or_return
-		defer release(h, row)
-		for e in entries_of(row) {
-			ks := text_of(e.key)
+		cur, cst := cursor_open(h, it)
+		if cst != .Ok {
+			return NULL, cst
+		}
+		defer cursor_close(&cur)
+		for {
+			ek, ev, ok, nst := cursor_next(h, &cur)
+			if nst != .Ok {
+				return NULL, nst
+			}
+			if !ok {
+				break
+			}
+			defer release(h, ek)
+			defer release(h, ev)
+			ks := text_of(ek)
 			ci := find_key((^Object_Block)(col_map.p), ks)
 			if ci < 0 {
 				ci = len(cols)
-				acc := Col_Acc{name = retain(e.key), min_v = ABSENT, max_v = ABSENT}
+				acc := Summary_Col{name = retain(ek), min_v = ABSENT, max_v = ABSENT}
 				acc.nums.allocator = alloc
 				value_set_init(&acc.distinct_set, h)
 				if _, aerr := append(&cols, acc); aerr != nil {
@@ -271,12 +304,12 @@ summary_table :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status) 
 					value_set_destroy(&acc.distinct_set)
 					return NULL, fail_memory(h)
 				}
-				object_put_fresh(h, &col_map, retain(e.key), int_value(i64(ci))) or_return
+				object_put_fresh(h, &col_map, retain(ek), int_value(i64(ci))) or_return
 			} else {
 				ci = int(entries_of(col_map)[ci].value.i)
 			}
 			c := &cols[ci]
-			vt := type_of(e.value)
+			vt := type_of(ev)
 			if vt == .Null || vt == .Absent {
 				continue
 			}
@@ -290,28 +323,28 @@ summary_table :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status) 
 				delete(c.nums)
 				c.nums = {}
 			}
-			_, _ = value_set_add(&c.distinct_set, e.value) or_return
+			_, _ = value_set_add(&c.distinct_set, ev) or_return
 
 			if !c.mixed && (vt == .Number || vt == .String || vt == .Bytes || vt == .False || vt == .True) {
 				if !c.has_minmax {
-					c.min_v = retain(e.value)
-					c.max_v = retain(e.value)
+					c.min_v = retain(ev)
+					c.max_v = retain(ev)
 					c.has_minmax = true
 				} else {
-					cmp_min := compare(h, e.value, c.min_v, JSON_ORDER) or_return
+					cmp_min := compare(h, ev, c.min_v, JSON_ORDER) or_return
 					if cmp_min < 0 {
 						release(h, c.min_v)
-						c.min_v = retain(e.value)
+						c.min_v = retain(ev)
 					}
-					cmp_max := compare(h, e.value, c.max_v, JSON_ORDER) or_return
+					cmp_max := compare(h, ev, c.max_v, JSON_ORDER) or_return
 					if cmp_max > 0 {
 						release(h, c.max_v)
-						c.max_v = retain(e.value)
+						c.max_v = retain(ev)
 					}
 				}
 			}
 			if !c.mixed && vt == .Number {
-				fv := as_f64(e.value)
+				fv := as_f64(ev)
 				c.num_count += 1
 				c.sum_f += fv
 				if math.is_nan(fv) {
@@ -349,7 +382,7 @@ summary_table :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status) 
 }
 
 @(private = "file")
-build_summary_col_obj :: proc(h: ^Heap, c: ^$Col, ctype: string, null_cnt: i64) -> (res: Value, status: Status) {
+build_summary_col_obj :: proc(h: ^Heap, c: ^Summary_Col, ctype: string, null_cnt: i64) -> (res: Value, status: Status) {
 	obj := make_object(h, 10) or_return
 	defer if status != .Ok { release(h, obj) }
 	put_static_kv(h, &obj, "column_name", retain(c.name)) or_return
@@ -359,21 +392,25 @@ build_summary_col_obj :: proc(h: ^Heap, c: ^$Col, ctype: string, null_cnt: i64) 
 	put_static_kv(h, &obj, "distinct_count", int_value(i64(len(c.distinct_set.entries)))) or_return
 
 	if !c.mixed && c.has_minmax {
-		put_static_kv(h, &obj, "min", retain(c.min_v)) or_return
-		put_static_kv(h, &obj, "max", retain(c.max_v)) or_return
+		if ctype == "number" && c.has_nan {
+			put_static_kv(h, &obj, "min", double_value(math.nan_f64())) or_return
+			put_static_kv(h, &obj, "max", double_value(math.nan_f64())) or_return
+		} else {
+			put_static_kv(h, &obj, "min", retain(c.min_v)) or_return
+			put_static_kv(h, &obj, "max", retain(c.max_v)) or_return
+		}
 	} else {
 		put_static_kv(h, &obj, "min", NULL) or_return
 		put_static_kv(h, &obj, "max", NULL) or_return
 	}
 
 	if ctype == "number" && c.num_count > 0 {
-		avg_v := c.sum_f / f64(c.num_count) if (c.has_nan || c.has_inf) else c.w_mean
-		sd_v := math.nan_f64() if (c.has_nan || c.has_inf) else math.sqrt(c.w_m2 / f64(c.num_count))
+		avg_v, sd_v := finalize_f64_moments(c.nums[:], c.w_mean, c.w_m2, c.sum_f, c.has_nan, c.has_inf)
 		med_v: f64
 		if c.has_nan {
 			med_v = math.nan_f64()
 		} else {
-			base_sort.by(c.nums[:], f64_total_less)
+			base_sort.by(c.nums[:], f64_less)
 			med_v = sorted_quantile(c.nums[:], 0.50)
 		}
 		put_static_kv(h, &obj, "avg", double_value(avg_v)) or_return
@@ -388,16 +425,13 @@ build_summary_col_obj :: proc(h: ^Heap, c: ^$Col, ctype: string, null_cnt: i64) 
 }
 
 // Equal-width histogram over a numeric array returning `[{lo, hi, count}]`.
-// Scales via half-span so finite wide ranges like `[-1e308, 1e308]` never overflow.
+// Scales via half-span only when `hi - lo` overflows so both wide (`[-1e308, 1e308]`) and subnormal ranges stay exact.
 @(require_results)
 histogram :: proc(h: ^Heap, v: Value, bins: int) -> (res: Value, status: Status) {
 	if bins < 1 {
 		return NULL, raise_text(h, "histogram: bin count must be a positive integer")
 	}
-	nums, ok := extract_f64_slice(h, v) or_return
-	if !ok {
-		return NULL, .Error
-	}
+	nums := extract_f64_slice(h, v) or_return
 	alloc := heap_allocator(h)
 	defer if nums != nil { delete(nums, alloc) }
 	if len(nums) == 0 {
@@ -417,12 +451,13 @@ histogram :: proc(h: ^Heap, v: Value, bins: int) -> (res: Value, status: Status)
 	}
 	defer delete(counts, alloc)
 
-	half_span := hi * 0.5 - lo * 0.5
-	if half_span == 0 {
+	span := hi - lo
+	use_half := math.is_inf(span, 0)
+	if lo == hi {
 		counts[0] = i64(len(nums))
 	} else {
 		for x in nums {
-			frac := (x * 0.5 - lo * 0.5) / half_span
+			frac := f64_span_norm(x, lo, hi, use_half)
 			b := int(math.floor(frac * f64(bins)))
 			if b < 0 { b = 0 }
 			if b >= bins { b = bins - 1 }
@@ -432,10 +467,11 @@ histogram :: proc(h: ^Heap, v: Value, bins: int) -> (res: Value, status: Status)
 
 	out := make_array(h, bins) or_return
 	defer if status != .Ok { release(h, out) }
-	half_step := half_span / f64(bins)
+	half_step := (hi * 0.5 - lo * 0.5) / f64(bins)
+	step := span / f64(bins)
 	for i in 0 ..< bins {
-		b_lo := lo + f64(i) * half_step * 2.0
-		b_hi := hi if i == bins - 1 else lo + f64(i + 1) * half_step * 2.0
+		b_lo := ((lo + f64(i) * half_step) + f64(i) * half_step) if use_half else (lo + f64(i) * step)
+		b_hi := hi if i == bins - 1 else (((lo + f64(i + 1) * half_step) + f64(i + 1) * half_step) if use_half else (lo + f64(i + 1) * step))
 		obj := build_hist_bin(h, b_lo, b_hi, counts[i]) or_return
 		append_owned(h, &out, obj) or_return
 	}
@@ -465,11 +501,8 @@ bivariate :: proc(h: ^Heap, xs_v, ys_v: Value, op: Bivariate_Op, skip_nulls := f
 	n := 0
 
 	if !skip_nulls {
-		ok1, ok2: bool
-		xs, ok1 = extract_f64_slice(h, xs_v, skip_nulls = false) or_return
-		if !ok1 { return NULL, .Error }
-		ys, ok2 = extract_f64_slice(h, ys_v, skip_nulls = false) or_return
-		if !ok2 { return NULL, .Error }
+		xs = extract_f64_slice(h, xs_v, skip_nulls = false) or_return
+		ys = extract_f64_slice(h, ys_v, skip_nulls = false) or_return
 		if len(xs) != len(ys) {
 			return NULL, raise_text(h, "bivariate stats: arrays must have equal length")
 		}
@@ -521,18 +554,22 @@ bivariate :: proc(h: ^Heap, xs_v, ys_v: Value, op: Bivariate_Op, skip_nulls := f
 		return NULL, .Ok
 	}
 
+	raw_sx, raw_sy := max_abs_f64(xs[:n]), max_abs_f64(ys[:n])
+	sx := raw_sx if (raw_sx > 0 && !math.is_nan(raw_sx) && !math.is_inf(raw_sx, 0) && (raw_sx > 1e150 || raw_sx < 1e-150)) else 1.0
+	sy := raw_sy if (raw_sy > 0 && !math.is_nan(raw_sy) && !math.is_inf(raw_sy, 0) && (raw_sy > 1e150 || raw_sy < 1e-150)) else 1.0
+
 	mx, my := f64(0), f64(0)
 	for i in 0 ..< n {
-		mx += xs[i]
-		my += ys[i]
+		mx += xs[i] / sx
+		my += ys[i] / sy
 	}
 	mx /= f64(n)
 	my /= f64(n)
 
 	sxx, syy, sxy := f64(0), f64(0), f64(0)
 	for i in 0 ..< n {
-		dx := xs[i] - mx
-		dy := ys[i] - my
+		dx := xs[i] / sx - mx
+		dy := ys[i] / sy - my
 		sxx += dx * dx
 		syy += dy * dy
 		sxy += dx * dy
@@ -546,7 +583,8 @@ bivariate :: proc(h: ^Heap, xs_v, ys_v: Value, op: Bivariate_Op, skip_nulls := f
 
 	switch op {
 	case .Cov:
-		return double_value(sxy / f64(n)), .Ok
+		cov := f64(0) if sxy == 0 else ((sxy * sx) / f64(n)) * sy
+		return double_value(cov), .Ok
 	case .Corr:
 		if sxx == 0 || syy == 0 {
 			return NULL, .Ok
@@ -556,10 +594,11 @@ bivariate :: proc(h: ^Heap, xs_v, ys_v: Value, op: Bivariate_Op, skip_nulls := f
 		if sxx == 0 {
 			return NULL, .Ok
 		}
-		slope := sxy / sxx
-		intercept := my - slope * mx
-		r2: f64 = 1
-		if syy != 0 {
+		slope_s := sxy / sxx
+		slope := slope_s * (sy / sx)
+		intercept := (my - slope_s * mx) * sy
+		r2 := math.nan_f64() if (math.is_nan(sxx) || math.is_nan(syy)) else f64(1)
+		if syy != 0 && !math.is_nan(sxx) && !math.is_nan(syy) {
 			r := pearson_r(sxx, syy, sxy)
 			r2 = r * r
 		}
@@ -573,11 +612,10 @@ bivariate :: proc(h: ^Heap, xs_v, ys_v: Value, op: Bivariate_Op, skip_nulls := f
 	return NULL, .Ok
 }
 
-// Array normalizers (`fractions`, `zscore`, `minmax_scale`), NaN-order-independent and overflow-safe.
+// Array normalizers (`fractions`, `zscore`, `minmax_scale`), NaN-order-independent and overflow/Inf-safe.
 @(require_results)
 scale_array :: proc(h: ^Heap, v: Value, op: Scale_Op) -> (res: Value, status: Status) {
-	nums, ok := extract_f64_slice(h, v) or_return
-	if !ok { return NULL, .Error }
+	nums := extract_f64_slice(h, v) or_return
 	alloc := heap_allocator(h)
 	defer if nums != nil { delete(nums, alloc) }
 	n := len(nums)
@@ -591,22 +629,34 @@ scale_array :: proc(h: ^Heap, v: Value, op: Scale_Op) -> (res: Value, status: St
 	case .Fractions:
 		total := f64(0)
 		for x in nums { total += x }
-		for x in nums {
-			val := NULL if total == 0 else double_value(x / total)
-			append_owned(h, &out, val) or_return
+		s := max_abs_f64(nums)
+		if s > 0 && !math.is_nan(s) && !math.is_inf(s, 0) && math.is_inf(total, 0) {
+			total_s := f64(0)
+			for x in nums { total_s += x / s }
+			for x in nums {
+				val := NULL if total_s == 0 else double_value((x / s) / total_s)
+				append_owned(h, &out, val) or_return
+			}
+		} else {
+			for x in nums {
+				val := NULL if total == 0 else double_value(x / total)
+				append_owned(h, &out, val) or_return
+			}
 		}
 	case .Zscore:
+		raw_s := max_abs_f64(nums)
+		s := raw_s if (raw_s > 0 && !math.is_nan(raw_s) && !math.is_inf(raw_s, 0) && (raw_s > 1e150 || raw_s < 1e-150)) else 1.0
 		mean := f64(0)
-		for x in nums { mean += x }
+		for x in nums { mean += x / s }
 		mean /= f64(n)
 		m2 := f64(0)
 		for x in nums {
-			d := x - mean
+			d := x / s - mean
 			m2 += d * d
 		}
 		sd := math.sqrt(m2 / f64(n))
 		for x in nums {
-			z := f64(0) if sd == 0 else (x - mean) / sd
+			z := f64(0) if sd == 0 else (x / s - mean) / sd
 			append_owned(h, &out, double_value(z)) or_return
 		}
 	case .Minmax:
@@ -624,11 +674,25 @@ scale_array :: proc(h: ^Heap, v: Value, op: Scale_Op) -> (res: Value, status: St
 			for _ in nums {
 				append_owned(h, &out, double_value(math.nan_f64())) or_return
 			}
-		} else {
-			half_span := hi * 0.5 - lo * 0.5
+		} else if math.is_inf(lo, 0) || math.is_inf(hi, 0) {
+			lo_inf, hi_inf := math.is_inf(lo, 0), math.is_inf(hi, 0)
 			for x in nums {
-				s := f64(0) if half_span == 0 else (x * 0.5 - lo * 0.5) / half_span
-				append_owned(h, &out, double_value(s)) or_return
+				sv: f64
+				switch {
+				case lo == hi: sv = 0
+				case x == lo:  sv = 0
+				case x == hi:  sv = 1
+				case lo_inf && hi_inf: sv = 0.5
+				case lo_inf:   sv = 1
+				case:          sv = 0
+				}
+				append_owned(h, &out, double_value(sv)) or_return
+			}
+		} else {
+			use_half := math.is_inf(hi - lo, 0)
+			for x in nums {
+				sv := f64(0) if lo == hi else f64_span_norm(x, lo, hi, use_half)
+				append_owned(h, &out, double_value(sv)) or_return
 			}
 		}
 	}
@@ -638,8 +702,7 @@ scale_array :: proc(h: ^Heap, v: Value, op: Scale_Op) -> (res: Value, status: St
 // Median absolute deviation `median(|x_i - median(x)|)` of a numeric array; `null` for empty.
 @(require_results)
 mad :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	nums, ok := extract_f64_slice(h, v) or_return
-	if !ok { return NULL, .Error }
+	nums := extract_f64_slice(h, v) or_return
 	alloc := heap_allocator(h)
 	defer if nums != nil { delete(nums, alloc) }
 	if len(nums) == 0 {
@@ -650,12 +713,12 @@ mad :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			return double_value(math.nan_f64()), .Ok
 		}
 	}
-	base_sort.by(nums, f64_total_less)
+	base_sort.by(nums, f64_less)
 	med := sorted_quantile(nums, 0.50)
 	for &x in nums {
 		x = abs(x - med)
 	}
-	base_sort.by(nums, f64_total_less)
+	base_sort.by(nums, f64_less)
 	return double_value(sorted_quantile(nums, 0.50)), .Ok
 }
 

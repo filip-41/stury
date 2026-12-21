@@ -362,7 +362,7 @@ follow_eval_value :: proc(
 	meta, ex := follow_begin_record(rc, disp, raw, lo, hi, line_no, gen_idx)
 	ex.rec_index, ex.rec_is_framed = meta.record_index, true
 	if needs_provenance(rc.o) {
-		ex.rec_place, _ = query.value_place(&rc.worker.h, val)
+		ex.rec_place, _ = query.value_place(val)
 		if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
 	}
 	ee, jq_failed := eval_session_value_owned(rc.sh, rc.worker, val, true, meta, rc.emit)

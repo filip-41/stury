@@ -100,9 +100,7 @@ edit_raw_file :: proc(
 		nl := bytes.index_byte(src[pos:], '\n')
 		line_end := (pos + nl) if nl >= 0 else len(src)
 		had_nl := nl >= 0
-		had_crlf := had_nl && line_end > pos && src[line_end - 1] == '\r'
-		text_end := (line_end - 1) if had_crlf else line_end
-		line_str := string(src[pos:text_end])
+		line_str := string(src[pos:line_end])
 		pos = (line_end + 1) if had_nl else len(src)
 
 		sv, sst := query.text_value(&ev.h, line_str)
@@ -127,12 +125,8 @@ edit_raw_file :: proc(
 			any_out^, last_falsy^ = true, false
 			aerr: runtime.Allocator_Error
 			_, aerr = append(&out, query.text_of(v))
-			if aerr == nil {
-				if had_crlf {
-					_, aerr = append(&out, "\r\n")
-				} else if had_nl || vi + 1 < len(vals) {
-					_, aerr = append(&out, '\n')
-				}
+			if aerr == nil && (had_nl || vi + 1 < len(vals)) {
+				_, aerr = append(&out, '\n')
 			}
 			if aerr != nil {
 				edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
@@ -259,8 +253,9 @@ edit_tabular_file :: proc(
 			cur_doc:  int,
 			file_idx: int,
 			disp:     string,
+			orig:     ^jq.Hooks,
 		}
-		rc := Row_Cursor{rows = in_rows[:], idx = 0, cur_doc = 0, file_idx = file_idx, disp = disp}
+		rc := Row_Cursor{rows = in_rows[:], idx = 0, cur_doc = 0, file_idx = file_idx, disp = disp, orig = &worker.hooks}
 		row_hooks := worker.hooks
 		row_hooks.data = &rc
 		row_hooks.input = proc(d: rawptr, hp: ^query.Heap) -> (query.Value, bool, query.Status) {
@@ -282,6 +277,18 @@ edit_tabular_file :: proc(
 		}
 		row_hooks.file_index = proc(d: rawptr) -> i64 {
 			return i64((^Row_Cursor)(d).file_idx)
+		}
+		if worker.hooks.debug != nil {
+			row_hooks.debug = proc(d: rawptr, v: query.Value, hp: ^query.Heap) { orig := (^Row_Cursor)(d).orig; orig.debug(orig.data, v, hp) }
+		}
+		if worker.hooks.stderr != nil {
+			row_hooks.stderr = proc(d: rawptr, v: query.Value, hp: ^query.Heap) { orig := (^Row_Cursor)(d).orig; orig.stderr(orig.data, v, hp) }
+		}
+		if worker.hooks.zone != nil {
+			row_hooks.zone = proc(d: rawptr, secs: i64) -> (jq.Zone, bool) { orig := (^Row_Cursor)(d).orig; return orig.zone(orig.data, secs) }
+		}
+		if worker.hooks.place != nil {
+			row_hooks.place = proc(d: rawptr, v: query.Value, hp: ^query.Heap) -> (string, tape.Place, bool) { orig := (^Row_Cursor)(d).orig; return orig.place(orig.data, v, hp) }
 		}
 		for rc.idx < len(in_rows) {
 			rc.cur_doc = rc.idx
@@ -483,7 +490,7 @@ edit_slurp_records :: proc(
 			continue
 		}
 		if src_i >= 0 {
-			use_ov, ov_ok := query.value_overlay(srcs[src_i].inp)
+			use_ov, _, ov_ok := query.overlay_handle(srcs[src_i].inp)
 			tmp_inp := query.ABSENT
 			defer if tmp_inp.kind != .Absent { query.release(h, tmp_inp) }
 			if !ov_ok || srcs[src_i].used {

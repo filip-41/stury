@@ -2,6 +2,7 @@ package toml
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 
 // Node insertion, TOML table/dotted/AoT membership rules, comment notes, and span endpoints for `Table_Tree`.
@@ -10,9 +11,9 @@ import "stury:lib/core/tape"
 // non-zero) or nil for an array element. A keyed node joins the parent's Bloom filter and lookup, the index once the
 // parent holds more than `INDEXED_AFTER` members. A container node is refused past the depth limit.
 @(private)
-add_node :: proc(t: ^Table_Tree, parent: u32, part: ^Part, value: tape.Token, meta: Node_Meta, $VALIDATE: bool, pre_bits: u64 = 0) -> (id: u32, r: Tree_Refusal) #no_bounds_check {
+add_node :: proc(t: ^Table_Tree, parent: u32, part: ^Part, value: tape.Token, meta: Node_Meta, $VALIDATE: bool, pre_bits: u64) -> (id: u32, r: Tree_Refusal) #no_bounds_check {
 	depth := t.nodes[parent].depth + 1
-	if meta.kind != .Scalar && depth + 1 > t.max_depth {
+	if meta.kind != .Scalar && (t.nodes[parent].depth >= t.max_depth || depth >= t.max_depth) {
 		return NIL, .Too_Deep
 	}
 	when VALIDATE {
@@ -49,6 +50,8 @@ add_node :: proc(t: ^Table_Tree, parent: u32, part: ^Part, value: tape.Token, me
 		t.keyed += 1
 		if intrinsics.expect(part.owned, false) {
 			if !owned_name_put(t, id, part.name) {
+				(^runtime.Raw_Dynamic_Array)(&t.nodes).len -= 1
+				t.keyed -= 1
 				return NIL, .No_Memory
 			}
 		}
@@ -66,7 +69,7 @@ add_node :: proc(t: ^Table_Tree, parent: u32, part: ^Part, value: tape.Token, me
 	if part == nil {
 		return id, .None
 	}
-	p.bloom |= pre_bits if pre_bits != 0 else bloom_bits(part.name)
+	p.bloom |= pre_bits
 	if p.count <= INDEXED_AFTER {
 		return id, .None
 	}
@@ -85,14 +88,18 @@ add_node :: proc(t: ^Table_Tree, parent: u32, part: ^Part, value: tape.Token, me
 
 @(private = "file", cold)
 grow_nodes :: proc(t: ^Table_Tree) -> bool {
-	return non_zero_reserve(&t.nodes, 2 * cap(t.nodes)) == nil && cap(t.nodes) > len(t.nodes)
+	next_cap := 2 * cap(t.nodes)
+	if t.max_nodes > 0 && t.max_nodes <= u64(max(int)) - 16 {
+		next_cap = max(len(t.nodes) + 1, min(next_cap, int(t.max_nodes) + 16))
+	}
+	return non_zero_reserve(&t.nodes, next_cap) == nil && cap(t.nodes) > len(t.nodes)
 }
 
 // The member a dotted key's part `part` names in table `cur`, which the key creates when it is new, with its token at
 // `lo`, the key part after it. An existing one is reached only when a dotted key made it.
 @(private)
 dotted_step :: proc(t: ^Table_Tree, cur: u32, part: ^Part, lo: u64, $VALIDATE: bool) -> (id: u32, first: bool, r: Tree_Refusal) #no_bounds_check {
-	bits := bloom_bits(part.name)
+	bits := config.bloom_bits(part.name)
 	if (t.nodes[cur].bloom & bits) == bits {
 		id = find_child_hit(t, cur, part.name)
 		if id != NIL {
@@ -108,10 +115,9 @@ dotted_step :: proc(t: ^Table_Tree, cur: u32, part: ^Part, lo: u64, $VALIDATE: b
 }
 
 // The scalar slot a key's last part names in table `cur`. The value is set once it has been read.
-// 2-bit Bloom check filters negative lookups before scanning children.
 @(private)
 leaf_key :: proc(t: ^Table_Tree, cur: u32, part: ^Part, $VALIDATE: bool) -> (id: u32, r: Tree_Refusal) #no_bounds_check {
-	bits := bloom_bits(part.name)
+	bits := config.bloom_bits(part.name)
 	if intrinsics.expect((t.nodes[cur].bloom & bits) == bits, false) {
 		if find_child_hit(t, cur, part.name) != NIL {
 			return NIL, .Duplicate
@@ -124,7 +130,7 @@ leaf_key :: proc(t: ^Table_Tree, cur: u32, part: ^Part, $VALIDATE: bool) -> (id:
 // array of tables continues in its last element.
 @(private)
 header_step :: proc(t: ^Table_Tree, cur: u32, part: ^Part, lo: u64, $VALIDATE: bool) -> (id: u32, r: Tree_Refusal) #no_bounds_check {
-	bits := bloom_bits(part.name)
+	bits := config.bloom_bits(part.name)
 	if (t.nodes[cur].bloom & bits) == bits {
 		id = find_child_hit(t, cur, part.name)
 		if id != NIL {
@@ -153,7 +159,7 @@ header_step :: proc(t: ^Table_Tree, cur: u32, part: ^Part, lo: u64, $VALIDATE: b
 // above the header are the table's: false once a walk gave its key, as they would come after it.
 @(private)
 header_leaf :: proc(t: ^Table_Tree, cur: u32, part: ^Part, body: u64, $VALIDATE: bool) -> (id: u32, heads: bool, r: Tree_Refusal) #no_bounds_check {
-	bits := bloom_bits(part.name)
+	bits := config.bloom_bits(part.name)
 	if (t.nodes[cur].bloom & bits) == bits {
 		id = find_child_hit(t, cur, part.name)
 		if id != NIL {
@@ -177,7 +183,6 @@ header_leaf :: proc(t: ^Table_Tree, cur: u32, part: ^Part, body: u64, $VALIDATE:
 // Appends (or under `VALIDATE`, reclaims in-place) the next element table of known AoT node `array`.
 @(private)
 array_leaf_known :: #force_inline proc(t: ^Table_Tree, array: u32, body: u64, $VALIDATE: bool) -> (id: u32, r: Tree_Refusal) #no_bounds_check {
-	t.extended = array
 	when VALIDATE {
 		last := t.nodes[array].last
 		if last != NIL {
@@ -205,14 +210,15 @@ array_leaf_known :: #force_inline proc(t: ^Table_Tree, array: u32, body: u64, $V
 				}
 			}
 		}
-		id, r = add_node(t, array, nil, {lo = body, kind = .Object}, {kind = .Table, header = true}, true)
+		id, r = add_node(t, array, nil, {lo = body, kind = .Object}, {kind = .Table, header = true}, true, 0)
 		if r == .None && t.reclaim_len < len(t.reclaim) {
 			t.reclaim[t.reclaim_len] = {node = id, side_used = t.indexed + t.owned_len}
 			t.reclaim_len += 1
 		}
 		return id, r
 	} else {
-		return add_node(t, array, nil, {lo = body, kind = .Object}, {kind = .Table, header = true}, false)
+		t.extended = array
+		return add_node(t, array, nil, {lo = body, kind = .Object}, {kind = .Table, header = true}, false, 0)
 	}
 }
 
@@ -220,7 +226,7 @@ array_leaf_known :: #force_inline proc(t: ^Table_Tree, array: u32, body: u64, $V
 // the header.
 @(private)
 array_leaf :: proc(t: ^Table_Tree, cur: u32, part: ^Part, start, body: u64, $VALIDATE: bool) -> (id: u32, r: Tree_Refusal) #no_bounds_check {
-	bits := bloom_bits(part.name)
+	bits := config.bloom_bits(part.name)
 	array := NIL
 	if (t.nodes[cur].bloom & bits) == bits {
 		array = find_child_hit(t, cur, part.name)
@@ -268,21 +274,40 @@ notes_for :: proc(t: ^Table_Tree, id: u32) -> ^Notes #no_bounds_check {
 // Where the node `id` of `t`, a tree of `src`, ends: after a value's closing quote, at the close of a container in
 // brackets or braces, and for any other table where its last member ends, or where its token is.
 @(private)
-end_of :: proc "contextless" (t: ^Table_Tree, src: []u8, id: u32) -> u64 {
-	x := id
-	for {
-		n := &t.nodes[x]
-		switch {
-		case n.meta.kind == .Scalar:
-			_, tail := bounds(src, n.value)
-			return n.value.lo + u64(n.value.n) + u64(tail)
-		case n.value.spelling == STYLE_INLINE:
-			return n.value.lo + u64(n.value.n) + 1
-		case n.last == NIL:
-			return n.value.lo
-		}
-		x = n.last
+end_of :: proc "contextless" (t: ^Table_Tree, src: []u8, id: u32) -> u64 #no_bounds_check {
+	root := &t.nodes[id]
+	if root.value.spelling == STYLE_INLINE {
+		return root.value.lo + u64(root.value.n) + 1
 	}
+	if root.meta.kind == .Scalar {
+		_, tail := bounds(src, root.value)
+		return root.value.lo + u64(root.value.n) + u64(tail)
+	}
+	max_hi := root.value.lo
+	cur := root.first
+	for cur != NIL {
+		n := &t.nodes[cur]
+		if n.meta.kind == .Scalar {
+			_, tail := bounds(src, n.value)
+			max_hi = max(max_hi, n.value.lo + u64(n.value.n) + u64(tail))
+		} else if n.value.spelling == STYLE_INLINE {
+			max_hi = max(max_hi, n.value.lo + u64(n.value.n) + 1)
+		} else {
+			max_hi = max(max_hi, n.value.lo)
+			if n.first != NIL {
+				cur = n.first
+				continue
+			}
+		}
+		for cur != id && t.nodes[cur].next == NIL {
+			cur = t.nodes[cur].parent
+		}
+		if cur == id {
+			break
+		}
+		cur = t.nodes[cur].next
+	}
+	return max_hi
 }
 
 // The notes of node `id`, empty for a node with no comment.

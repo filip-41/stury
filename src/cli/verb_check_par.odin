@@ -97,15 +97,12 @@ check_lines_parallel :: proc(
 		allow_bom:    bool,
 		line_offset:  i64,
 		byte_offset:  u64,
-		released_val: u64,
-		release_mu:   ^sync.Mutex,
-		restored:     ^bool,
+		rel:          ^Mmap_Releaser,
 	}
 
 	can_release := sc == nil && sq_chk == nil && is_mapped
-	released := u64(0)
 	release_mu: sync.Mutex
-	restored := false
+	rel := Mmap_Releaser{data = src if can_release else nil, mu = &release_mu}
 
 	chunk_ro := ro
 	chunk_ro.runner = nil
@@ -125,17 +122,7 @@ check_lines_parallel :: proc(
 		allow_bom    = allow_bom,
 		line_offset  = line_offset,
 		byte_offset  = byte_offset,
-		release_mu   = &release_mu,
-		restored     = &restored,
-	}
-
-	ensure_src_readable :: proc(j: ^Check_Job) {
-		if j.released_val == 0 { return }
-		sync.mutex_guard(j.release_mu)
-		if !j.restored^ {
-			restore_readonly_file_prefix(j.src, j.released_val)
-			j.restored^ = true
-		}
+		rel          = &rel,
 	}
 
 	run_chunk :: proc(arg: rawptr, k: int) {
@@ -166,7 +153,7 @@ check_lines_parallel :: proc(
 		no_snip := len(j.o.redact_paths) > 0
 		it, ok := rec_loop_open(chunk_src, j.sp, .Lines, j.ro, false, j.disp, io.Writer{}, j.lalloc, line_offset = j.line_offset, allow_bom = j.allow_bom && c.lo == 0)
 		if !ok {
-			ensure_src_readable(j)
+			mmap_releaser_ensure_readable(j.rel)
 			if !report_tape_error(slot_ci, err_w, j.disp, it.open_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true }
 			slot.worst = max(slot.worst, EXIT_RUNTIME)
 			slot.stopped_fatal = true
@@ -181,7 +168,7 @@ check_lines_parallel :: proc(
 				return
 			}
 			if err != nil {
-				ensure_src_readable(j)
+				mmap_releaser_ensure_readable(j.rel)
 				if !report_tape_error(slot_ci, err_w, j.disp, err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true; return }
 				slot.worst = max(slot.worst, EXIT_RUNTIME)
 				continue
@@ -209,7 +196,7 @@ check_lines_parallel :: proc(
 				}
 			} else if j.o.dups == .Refuse {
 				if doc, berr := engine.build(rec, j.sp, j.ro, j.lalloc); berr != nil {
-					ensure_src_readable(j)
+					mmap_releaser_ensure_readable(j.rel)
 					if !report_tape_error(slot_ci, err_w, j.disp, berr, rec, j.sp, false, j.src, c.lo + rinfo.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true; return }
 					slot.worst = max(slot.worst, EXIT_RUNTIME)
 				} else {
@@ -218,7 +205,7 @@ check_lines_parallel :: proc(
 			}
 		}
 		if it.tail_err != nil {
-			ensure_src_readable(j)
+			mmap_releaser_ensure_readable(j.rel)
 			if !report_tape_error(slot_ci, err_w, j.disp, it.tail_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true }
 			slot.worst = max(slot.worst, EXIT_RUNTIME)
 			slot.stopped_fatal = true
@@ -239,7 +226,6 @@ check_lines_parallel :: proc(
 			}
 		}
 		job.chunks = wave_chunks
-		job.released_val = released if !restored else 0
 		tape.fan_each(runner, wave_n, run_chunk, &job)
 
 		for k in 0 ..< wave_n {
@@ -269,8 +255,8 @@ check_lines_parallel :: proc(
 				return worst, true
 			}
 		}
-		if can_release && !restored && worst == EXIT_OK && wave_n > 0 {
-			release_readonly_file_prefix(src, &released, wave_chunks[wave_n - 1].hi)
+		if can_release && !rel.restored && worst == EXIT_OK && wave_n > 0 {
+			mmap_releaser_cb(&rel, wave_chunks[wave_n - 1].hi)
 		}
 	}
 	return worst, true

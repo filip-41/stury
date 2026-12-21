@@ -2,7 +2,6 @@
 package model
 
 import "base:runtime"
-import "core:mem"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
@@ -35,11 +34,8 @@ Sink :: struct {
 	entries:     [dynamic]Error_Entry,
 	max_errors:  int,
 	truncated:   bool,
-	allocator:   runtime.Allocator,
-	arena:       mem.Dynamic_Arena,
-	arena_ready: bool,
 	arena_dirty: bool,
-	oom:         bool,
+	using _:     rules.Sink_Base,
 }
 
 sink_init :: proc(s: ^Sink, allocator := context.allocator, max_errors := 0) {
@@ -49,21 +45,21 @@ sink_init :: proc(s: ^Sink, allocator := context.allocator, max_errors := 0) {
 @(private)
 sink_destroy :: proc(s: ^Sink) {
 	if s == nil { return }
-	delete(s.entries); if s.arena_ready { mem.dynamic_arena_destroy(&s.arena) }; s^ = {}
+	delete(s.entries); rules.sink_base_destroy(s); s^ = {}
 }
 
 sink_clear :: proc(s: ^Sink) {
 	if s == nil { return }
 	clear(&s.entries)
-	if s.arena_dirty && s.arena_ready { mem.dynamic_arena_reset(&s.arena); s.arena_dirty = false }
+	if s.arena_dirty { rules.sink_base_reset(s); s.arena_dirty = false }
 	s.truncated, s.oom = false, false
 }
 
 @(private)
 sink_ensure :: proc(s: ^Sink) -> runtime.Allocator {
-	if s.allocator.procedure == nil { s.allocator, s.entries.allocator = context.allocator, context.allocator }
-	if !s.arena_ready { mem.dynamic_arena_init(&s.arena, s.allocator, s.allocator); s.arena_ready = true }
-	return mem.dynamic_arena_allocator(&s.arena)
+	a, bound := rules.sink_base_ensure(s, context.allocator)
+	if bound { s.entries.allocator = context.allocator }
+	return a
 }
 
 @(private)

@@ -50,13 +50,49 @@ Ods_Cell_Span :: struct {
 @(private = "file")
 Ods_Table_Scan :: struct {
 	plan_idx:        int,
-	table_open_lo:   int,
 	table_open_hi:   int,
-	table_close_lo:  int,
 	table_self:      bool,
 	insert_rows_off: int,
 	next_row_num:    u64,
 	rows:            [dynamic]Ods_Row_Span,
+}
+
+@(private = "file")
+Ods_Xml_Span :: struct { lo, hi: int }
+
+@(private = "file", require_results, optimization_mode = "favor_size")
+ods_append_repeated_empty :: proc(dst: ^[dynamic]u8, tag, rep_attr: string, gap: u64) -> runtime.Allocator_Error {
+	if gap == 1 {
+		append(dst, '<') or_return
+		append_str(dst, tag) or_return
+		return append_str(dst, `/>`)
+	}
+	nbuf: [32]u8
+	nk := spell.put_u64(raw_data(nbuf[:]), gap)
+	append(dst, '<') or_return
+	append_str(dst, tag) or_return
+	append(dst, ' ') or_return
+	append_str(dst, rep_attr) or_return
+	append_str(dst, `="`) or_return
+	append(dst, ..nbuf[:nk]) or_return
+	return append_str(dst, `"/>`)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+ods_parse_repeat_attr :: proc(body: []u8, tok_lo: int, a: Xml_Attr, scratch: ^[dynamic]u8, err_msg: string) -> (rep: u64, rep_lo, rep_hi: int, err: edit.Error) {
+	rv, rverr := xml_attr_value(a, scratch)
+	if rverr != nil {
+		return 0, 0, 0, edit.refuse(.Invalid_Result, err_msg)
+	}
+	parsed, pok := parse_uint_range(rv, 1, max(u64))
+	if !pok {
+		return 0, 0, 0, edit.refuse(.Invalid_Result, err_msg)
+	}
+	rep_lo = a.lo
+	for rep_lo > tok_lo && (body[rep_lo - 1] == ' ' || body[rep_lo - 1] == '\t') {
+		rep_lo -= 1
+	}
+	return parsed, rep_lo, a.hi, nil
 }
 
 @(private = "file")
@@ -173,8 +209,7 @@ ods_rewrite_annotation :: proc(
 	close_lo := len(body)
 
 	// Record non-paragraph child spans (e.g. `<dc:creator>`, `<dc:date>`).
-	Span :: struct { lo, hi: int }
-	kept_meta := make([dynamic]Span, allocator)
+	kept_meta := make([dynamic]Ods_Xml_Span, allocator)
 	defer delete(kept_meta)
 
 	saw_root := false
@@ -199,7 +234,7 @@ ods_rewrite_annotation :: proc(
 				is_p := loc == "p" || loc == "h"
 				if tok.self_closing {
 					if !is_p {
-						append(&kept_meta, Span{lo = tok.lo, hi = tok.hi}) or_return
+						append(&kept_meta, Ods_Xml_Span{lo = tok.lo, hi = tok.hi}) or_return
 					}
 				} else {
 					in_child = true
@@ -211,7 +246,7 @@ ods_rewrite_annotation :: proc(
 		case .End_Elem:
 			if in_child && xr.depth < child_depth {
 				if !child_is_p {
-					append(&kept_meta, Span{lo = child_lo, hi = tok.hi}) or_return
+					append(&kept_meta, Ods_Xml_Span{lo = child_lo, hi = tok.hi}) or_return
 				}
 				in_child = false
 			} else if saw_root && xr.depth == 0 {
@@ -261,13 +296,12 @@ ods_format_patched_cell :: proc(
 
 	kept_attrs := make([dynamic]u8, allocator)
 	defer delete(kept_attrs)
-	Span :: struct { lo, hi: int }
-	old_p_spans := make([dynamic]Span, allocator)
+	old_p_spans := make([dynamic]Ods_Xml_Span, allocator)
 	defer delete(old_p_spans)
-	other_spans := make([dynamic]Span, allocator)
+	other_spans := make([dynamic]Ods_Xml_Span, allocator)
 	defer delete(other_spans)
 	has_annot := false
-	annot_span := Span{}
+	annot_span := Ods_Xml_Span{}
 
 	existing_body: []u8
 	if len(existing_xml) > 0 {
@@ -326,14 +360,14 @@ ods_format_patched_cell :: proc(
 						}
 						if tok.self_closing {
 							if ck == 1 {
-								append(&old_p_spans, Span{lo = tok.lo, hi = tok.hi}) or_return
+								append(&old_p_spans, Ods_Xml_Span{lo = tok.lo, hi = tok.hi}) or_return
 							} else if ck == 2 {
 								if !has_annot {
 									has_annot = true
 									annot_span = {lo = tok.lo, hi = tok.hi}
 								}
 							} else {
-								append(&other_spans, Span{lo = tok.lo, hi = tok.hi}) or_return
+								append(&other_spans, Ods_Xml_Span{lo = tok.lo, hi = tok.hi}) or_return
 							}
 						} else {
 							in_child = true
@@ -345,7 +379,7 @@ ods_format_patched_cell :: proc(
 				}
 			case .End_Elem:
 				if in_child && xr.depth < child_depth {
-					sp := Span{lo = child_lo, hi = tok.hi}
+					sp := Ods_Xml_Span{lo = child_lo, hi = tok.hi}
 					if child_kind == 1 {
 						append(&old_p_spans, sp) or_return
 					} else if child_kind == 2 {
@@ -481,16 +515,7 @@ ods_format_new_row :: proc(
 		}
 		target_col := u64(ce.col)
 		if target_col > col_cursor {
-			gap := target_col - col_cursor
-			if gap == 1 {
-				append(dst, ..transmute([]u8)string(`<table:table-cell/>`)) or_return
-			} else {
-				nbuf: [32]u8
-				nk := spell.put_u64(raw_data(nbuf[:]), gap)
-				append(dst, ..transmute([]u8)string(`<table:table-cell table:number-columns-repeated="`)) or_return
-				append(dst, ..nbuf[:nk]) or_return
-				append(dst, ..transmute([]u8)string(`"/>`)) or_return
-			}
+			ods_append_repeated_empty(dst, "table:table-cell", "table:number-columns-repeated", target_col - col_cursor) or_return
 		}
 		ods_format_patched_cell(&cell_xml, nil, ce, allocator) or_return
 		append(dst, ..cell_xml[:]) or_return
@@ -566,21 +591,8 @@ ods_patch_single_row :: proc(
 						rep_nm := "table:number-columns-repeated"
 						for a in xml_attrs(&xr) {
 							if xml_attr_local(a) == "number-columns-repeated" {
-								rv, rverr := xml_attr_value(a, &scratch)
-								if rverr != nil {
-									return edit.refuse(.Invalid_Result, "malformed ODS column repeat attribute")
-								}
-								parsed, pok := parse_uint_range(rv, 1, max(u64))
-								if !pok {
-									return edit.refuse(.Invalid_Result, "invalid ODS column repeat count")
-								}
-								rep = parsed
+								rep, rep_lo, rep_hi = ods_parse_repeat_attr(body, tok.lo, a, &scratch, "invalid ODS column repeat attribute") or_return
 								has_rep = true
-								rep_lo = a.lo
-								for rep_lo > tok.lo && (body[rep_lo - 1] == ' ' || body[rep_lo - 1] == '\t') {
-									rep_lo -= 1
-								}
-								rep_hi = a.hi
 								rep_nm = a.name
 								break
 							}
@@ -679,16 +691,7 @@ ods_patch_single_row :: proc(
 			any_trailing = true
 			target_col := u64(ce.col)
 			if target_col > col_cursor {
-				gap := target_col - col_cursor
-				if gap == 1 {
-					append(&repl, ..transmute([]u8)string(`<table:table-cell/>`)) or_return
-				} else {
-					nbuf: [32]u8
-					nk := spell.put_u64(raw_data(nbuf[:]), gap)
-					append(&repl, ..transmute([]u8)string(`<table:table-cell table:number-columns-repeated="`)) or_return
-					append(&repl, ..nbuf[:nk]) or_return
-					append(&repl, ..transmute([]u8)string(`"/>`)) or_return
-				}
+				ods_append_repeated_empty(&repl, "table:table-cell", "table:number-columns-repeated", target_col - col_cursor) or_return
 			}
 			ods_format_patched_cell(&cell_xml, nil, ce, allocator) or_return
 			append(&repl, ..cell_xml[:]) or_return
@@ -850,9 +853,7 @@ ods_patch_content_xml :: proc(
 					if pi, wanted := plan_by_table[idx]; wanted {
 						ts := Ods_Table_Scan{
 							plan_idx        = pi,
-							table_open_lo   = tok.lo,
 							table_open_hi   = tok.hi,
-							table_close_lo  = tok.hi,
 							table_self      = tok.self_closing,
 							insert_rows_off = tok.hi,
 							next_row_num    = 1,
@@ -881,17 +882,10 @@ ods_patch_content_xml :: proc(
 					for a in attrs {
 						aloc := xml_attr_local(a)
 						if aloc == "number-rows-repeated" {
-							rv, rverr := xml_attr_value(a, &scratch)
-							if rverr != nil { return nil, edit.refuse(.Invalid_Result, "malformed ODS row repeat attribute") }
-							parsed, pok := parse_uint_range(rv, 1, max(u64))
-							if !pok { return nil, edit.refuse(.Invalid_Result, "invalid ODS row repeat count") }
-							rep = parsed
+							r_err: edit.Error
+							rep, rep_lo, rep_hi, r_err = ods_parse_repeat_attr(body, tok.lo, a, &scratch, "invalid ODS row repeat attribute")
+							if r_err != nil { return nil, r_err }
 							has_rep = true
-							rep_lo = a.lo
-							for rep_lo > tok.lo && (body[rep_lo - 1] == ' ' || body[rep_lo - 1] == '\t') {
-								rep_lo -= 1
-							}
-							rep_hi = a.hi
 							rep_nm = a.name
 						} else if aloc == "visibility" {
 							vv, vverr := xml_attr_value(a, &scratch)
@@ -1008,7 +1002,6 @@ ods_patch_content_xml :: proc(
 				}
 				if xr.depth < table_depth {
 					ts := &tscans[cur_tscan_idx]
-					ts.table_close_lo = tok.lo
 					if ts.insert_rows_off == ts.table_open_hi {
 						ts.insert_rows_off = tok.lo
 					}
@@ -1212,16 +1205,7 @@ ods_patch_content_xml :: proc(
 				}
 				r_u64 := u64(op.row_num)
 				if r_u64 > row_cur {
-					gap := r_u64 - row_cur
-					if gap == 1 {
-						append(&repl, ..transmute([]u8)string(`<table:table-row/>`)) or_return
-					} else {
-						nbuf: [32]u8
-						nk := spell.put_u64(raw_data(nbuf[:]), gap)
-						append(&repl, ..transmute([]u8)string(`<table:table-row table:number-rows-repeated="`)) or_return
-						append(&repl, ..nbuf[:nk]) or_return
-						append(&repl, ..transmute([]u8)string(`"/>`)) or_return
-					}
+					ods_append_repeated_empty(&repl, "table:table-row", "table:number-rows-repeated", r_u64 - row_cur) or_return
 				}
 				ods_format_new_row(&repl, op.edits, allocator) or_return
 				row_cur = r_u64 + 1

@@ -2,6 +2,7 @@ package hook_test
 
 import "base:runtime"
 import "core:testing"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
@@ -74,6 +75,9 @@ expected_key_matches_oracle :: proc(t: ^testing.T) {
 			if c == '"' || c == '\\' || c < 0x20 {
 				return {word = hook.NO_EXPECTED_KEY}
 			}
+		}
+		if !kernel.utf8_valid(transmute([]u8)name) {
+			return {word = hook.NO_EXPECTED_KEY}
 		}
 		k := hook.Expected_Key{word = tape.key_word(u64(n))}
 		for i in 0 ..< min(n, 8) {

@@ -7,6 +7,7 @@ import "base:runtime"
 import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
@@ -18,7 +19,7 @@ import "stury:lib/ops/write"
 // Free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`.
 // Covers pre-encoded key (`\n` + <= 248 B + ` = ` = 252 B) + inline string value (2 + 192 B = 194 B) + 16 B pad = 462 B <= 512 B.
 @(private)
-TOML_SLOP :: 512
+TOML_SLOP :: write.FAST_WRITE_SLOP
 // Maximum byte length written inline by `toml_put_string_inline`.
 @(private = "file")
 TOML_INLINE_STR_MAX :: 192
@@ -76,15 +77,15 @@ Fast_Toml :: struct {
 }
 
 @(private)
-marshal_out :: proc(ft: ^Fast_Toml, value: rawptr, T: typeid, opts: Write_Options, plan: ^Plan, needs_reorder: bool, allocator: runtime.Allocator) -> Write_Error {
+marshal_out :: proc(ft: ^Fast_Toml, value: rawptr, T: typeid, opts: Write_Options, plan: ^Plan, needs_reorder, has_section: bool, allocator: runtime.Allocator) -> Write_Error {
 	refusal: typed.Marshal_Refusal
 	err: tape.Error
 	if opts.sort_keys {
-		refusal, err = toml_marshal_mode(ft, value, T, plan, true, true, allocator)
+		refusal, err = toml_marshal_mode(ft, value, T, plan, true, true, has_section, allocator)
 	} else if needs_reorder {
-		refusal, err = toml_marshal_mode(ft, value, T, plan, false, true, allocator)
+		refusal, err = toml_marshal_mode(ft, value, T, plan, false, true, has_section, allocator)
 	} else {
-		refusal, err = toml_marshal_mode(ft, value, T, plan, false, false, allocator)
+		refusal, err = toml_marshal_mode(ft, value, T, plan, false, false, has_section, allocator)
 	}
 	if merr := write.fast_marshal_err(&ft.fast, err, refusal, typed.Marshal_Refusal.No_Spelling); merr != nil {
 		return merr
@@ -102,23 +103,29 @@ toml_marshal_mode :: #force_no_inline proc(
 	T: typeid,
 	plan: ^Plan,
 	$SORT_KEYS, $REORDER: bool,
+	has_section: bool,
 	allocator: runtime.Allocator,
 ) -> (typed.Marshal_Refusal, tape.Error) {
 	ORDER :: typed.Key_Order.Written when REORDER else typed.Key_Order.None
 
 	inline_base: [TOML_INLINE_META]u32 = ---
+	inline_u_sid: [TOML_INLINE_META]u32 = ---
 	inline_sidx: [TOML_INLINE_META]u32 = ---
 	inline_nodes: [TOML_INLINE_NODES]Toml_Node = ---
 	inline_secs: [TOML_INLINE_NODES]Toml_Sec = ---
+	inline_uniq: [TOML_INLINE_NODES]Trace_Struct = ---
 	inline_hdr: [TOML_INLINE_HDR]u8 = ---
 	prep := Toml_Prep{
-		root_ti      = type_info_of(T),
 		sort_keys    = SORT_KEYS,
+		reorder      = REORDER,
+		has_section  = has_section,
 		ascii        = ft.ascii,
 		inline_base  = inline_base[:],
+		inline_u_sid = inline_u_sid[:],
 		inline_sidx  = inline_sidx[:],
 		inline_nodes = inline_nodes[:],
 		inline_secs  = inline_secs[:],
+		inline_uniq  = inline_uniq[:],
 		inline_hdr   = inline_hdr[:],
 	}
 	ft.prep = &prep
@@ -209,6 +216,20 @@ toml_marshal_mode :: #force_no_inline proc(
 	return refusal, err
 }
 
+@(private = "file")
+toml_put_header :: #force_inline proc(ft: ^Fast_Toml, buf, p, limit: [^]u8, src: [^]u8, hlen: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	skip := 0
+	if !ft.wrote {
+		ft.wrote = true
+		skip = 2
+	}
+	wlen := hlen - skip
+	if intrinsics.expect(wlen <= TOML_FAST_HDR_MAX, true) {
+		return buf, p[typed.put_fast_bytes(p, src[skip:], wlen):], limit, false
+	}
+	return toml_put_long_hdr(ft, buf, p, src[skip:], wlen)
+}
+
 // Emits an array-of-tables `[[path]]` header for element 0 (rewinding the `[` written by `open_container`)
 // and for elements 1..N-1 during list-of-structs frame reuse.
 @(private = "file")
@@ -228,16 +249,7 @@ toml_put_aot_sep :: #force_inline proc(ft: ^Fast_Toml, buf, p, limit: [^]u8, aux
 	if !toml_has_err(ft) && uintptr(p) > uintptr(buf) {
 		p = p[-1:]
 	}
-	skip := 0
-	if !ft.wrote {
-		ft.wrote = true
-		skip = 2
-	}
-	wlen := hlen - skip
-	if intrinsics.expect(wlen <= TOML_FAST_HDR_MAX, true) {
-		return buf, p[typed.put_fast_bytes(p, src[skip:], wlen):], limit, false
-	}
-	return toml_put_long_hdr(ft, buf, p, src[skip:], wlen)
+	return toml_put_header(ft, buf, p, limit, src, hlen)
 }
 
 @(private = "file", cold)
@@ -259,28 +271,15 @@ toml_put_section_key :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, limit: [^]
 	}
 	ft.node_stack[depth + 1] = sec.child_node
 	ft.inline_count[depth + 1] = ft.nodes[sec.child_node].inline_count
-	src := ft.hdr_base[int(sec.hdr_off):]
-	hlen := int(sec.hdr_len)
-	skip := 0
-	if !ft.wrote {
-		ft.wrote = true
-		skip = 2
-	}
-	wlen := hlen - skip
-	if intrinsics.expect(wlen <= TOML_FAST_HDR_MAX, true) {
-		return buf, p[typed.put_fast_bytes(p, src[skip:], wlen):], limit
-	}
-	nbuf, np, nlimit, _ := toml_put_long_hdr(ft, buf, p, src[skip:], wlen)
+	nbuf, np, nlimit, _ := toml_put_header(ft, buf, p, limit, ft.hdr_base[int(sec.hdr_off):], int(sec.hdr_len))
 	return nbuf, np, nlimit
 }
 
 @(private = "file", cold)
 toml_put_long_hdr :: #force_no_inline proc(ft: ^Fast_Toml, buf, p: [^]u8, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	if intrinsics.expect(ft.out.err != nil, false) {
-		sc := ft.oom_scratch
-		return sc, sc, sc, true
+	if sbuf, sp, slimit, oom := write.fast_sync_or_oom(&ft.fast, buf, p); oom {
+		return sbuf, sp, slimit, true
 	}
-	ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	write.put(&ft.out, src[:size])
 	nbuf, np, nlimit, _ := write.fast_resync_room(&ft.fast, TOML_SLOP)
 	return nbuf, np, nlimit, true
@@ -295,13 +294,13 @@ toml_put_slow_inline_key :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, limit:
 	} else {
 		ft.wrote = true
 	}
-	if is_bare_key(name) && len(name) <= TOML_FAST_KEY_MAX {
-		intrinsics.mem_copy_non_overlapping(p, raw_data(name), len(name))
-		p = p[len(name):]
-		p[0], p[1], p[2] = ' ', '=', ' '
-		return buf, p[3:], limit, true
-	}
 	if is_bare_key(name) {
+		if len(name) <= TOML_FAST_KEY_MAX {
+			intrinsics.mem_copy_non_overlapping(p, raw_data(name), len(name))
+			p = p[len(name):]
+			p[0], p[1], p[2] = ' ', '=', ' '
+			return buf, p[3:], limit, true
+		}
 		ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
 		write.put(&ft.out, transmute([]u8)name)
 		write.put(&ft.out, transmute([]u8)string(" = "))
@@ -409,8 +408,8 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 		if n < 16 {
 			v, live, ok := kernel.head16(src, n)
 			if ok {
-				v = simd.select(simd.lanes_ne(live, Toml_Lanes16(0)), v, Toml_Lanes16(' '))
-				if !kernel.any_lane16(toml_dirty16(v)) {
+				v = simd.select(simd.lanes_ne(live, (#simd[16]u8)(0)), v, (#simd[16]u8)(' '))
+				if !kernel.any_lane16(config.quoted_dirty16(v)) {
 					p[0] = '"'
 					kernel.store16(dst, v)
 					p[1 + n] = '"'
@@ -422,7 +421,7 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 			if n >= 8 {
 				a := intrinsics.unaligned_load((^u64)(src))
 				b := intrinsics.unaligned_load((^u64)(src[n - 8:]))
-				if !toml_word_hits(a) && !toml_word_hits(b) {
+				if !config.quoted_hits8(a, false) && !config.quoted_hits8(b, false) {
 					p[0] = '"'
 					intrinsics.unaligned_store((^u64)(dst), a)
 					intrinsics.unaligned_store((^u64)(dst[n - 8:]), b)
@@ -445,7 +444,7 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 		if n <= 32 {
 			v0 := kernel.load16(src)
 			v1 := kernel.load16(src[n - 16:])
-			if !kernel.any_lane16(toml_dirty16(v0) | toml_dirty16(v1)) {
+			if !kernel.any_lane16(config.quoted_dirty16(v0) | config.quoted_dirty16(v1)) {
 				p[0] = '"'
 				kernel.store16(dst, v0)
 				kernel.store16(dst[n - 16:], v1)
@@ -454,16 +453,16 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 			}
 			return 0
 		}
-		dirty := Toml_Lanes16(0)
+		dirty := (#simd[16]u8)(0)
 		i := 0
 		for ; i + 16 < n; i += 16 {
 			v := kernel.load16(src[i:])
 			kernel.store16(dst[i:], v)
-			dirty |= toml_dirty16(v)
+			dirty |= config.quoted_dirty16(v)
 		}
 		tail := kernel.load16(src[n - 16:])
 		kernel.store16(dst[n - 16:], tail)
-		dirty |= toml_dirty16(tail)
+		dirty |= config.quoted_dirty16(tail)
 		if !kernel.any_lane16(dirty) {
 			p[0] = '"'
 			p[1 + n] = '"'
@@ -475,13 +474,13 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 			i := 0
 			for ; i + 8 < n; i += 8 {
 				w := intrinsics.unaligned_load((^u64)(src[i:]))
-				if toml_word_hits(w) {
+				if config.quoted_hits8(w, false) {
 					return 0
 				}
 				intrinsics.unaligned_store((^u64)(dst[i:]), w)
 			}
 			tail := intrinsics.unaligned_load((^u64)(src[n - 8:]))
-			if toml_word_hits(tail) {
+			if config.quoted_hits8(tail, false) {
 				return 0
 			}
 			intrinsics.unaligned_store((^u64)(dst[n - 8:]), tail)
@@ -504,11 +503,9 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 
 @(private = "file", cold)
 toml_put_string_sync :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, _limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	if intrinsics.expect(ft.out.err != nil, false) {
-		sc := ft.oom_scratch
-		return sc, sc, sc, true
+	if sbuf, sp, slimit, oom := write.fast_sync_or_oom(&ft.fast, buf, p); oom {
+		return sbuf, sp, slimit, true
 	}
-	ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	if !kernel.utf8_valid(transmute([]u8)s) {
 		return write.fast_resync_fail(&ft.fast)
 	}

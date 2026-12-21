@@ -1,5 +1,6 @@
 package sheet_tests
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -420,4 +421,16 @@ sheet_inspect_xlsx_col_missing_min_does_not_underflow :: proc(t: ^testing.T) {
 	defer sheet.workbook_info_destroy(&info)
 	testing.expect_value(t, len(info.sheets), 1)
 	testing.expect_value(t, info.sheets[0].hidden_col_count, 1)
+
+	// G074-F01: wide sheet (>128 columns) reports all headers without truncation.
+	ws_w := strings.builder_make(); defer strings.builder_destroy(&ws_w)
+	strings.write_string(&ws_w, `<?xml version="1.0"?><worksheet><sheetData><row r="1">`)
+	for i in 0 ..< 140 { fmt.sbprintf(&ws_w, `<c t="inlineStr"><is><t>H%d</t></is></c>`, i) }
+	strings.write_string(&ws_w, `</row></sheetData></worksheet>`)
+	wide_x := make_xlsx_book({{name = "W", xml = strings.to_string(ws_w)}}, deflate_entries = false)
+	defer delete(wide_x)
+	winfo, werr := sheet.inspect(wide_x, .Xlsx)
+	testing.expect_value(t, werr, nil); defer sheet.workbook_info_destroy(&winfo)
+	testing.expect_value(t, len(winfo.sheets[0].headers), 140)
+	testing.expect_value(t, winfo.sheets[0].headers[139], "H139")
 }

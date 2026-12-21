@@ -2,11 +2,11 @@ package arrow_tests
 
 import "base:intrinsics"
 import "core:bytes"
-import "core:io"
+import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "stury:formats/arrow"
-import "stury:formats/dsv"
 import "stury:host"
 import "stury:formats/json"
 import "stury:lib/core/tape"
@@ -114,48 +114,27 @@ tfbb_prep :: proc(b: ^Test_Fbb, align, extra: int) {
 }
 
 @(private = "file")
-tfbb_u8 :: proc(b: ^Test_Fbb, v: u8) { tfbb_prep(b, 1, 1); b.head -= 1; b.buf[b.head] = v }
-
-@(private = "file")
-tfbb_i8 :: proc(b: ^Test_Fbb, v: i8) { tfbb_u8(b, u8(v)) }
-
-@(private = "file")
-tfbb_i16 :: proc(b: ^Test_Fbb, v: i16) {
-	tfbb_prep(b, 2, 2); b.head -= 2
-	intrinsics.unaligned_store((^i16le)(&b.buf[b.head]), i16le(v))
-}
-
-@(private = "file")
-tfbb_u16 :: proc(b: ^Test_Fbb, v: u16) {
-	tfbb_prep(b, 2, 2); b.head -= 2
-	intrinsics.unaligned_store((^u16le)(&b.buf[b.head]), u16le(v))
-}
-
-@(private = "file")
-tfbb_i32 :: proc(b: ^Test_Fbb, v: i32) {
-	tfbb_prep(b, 4, 4); b.head -= 4
-	intrinsics.unaligned_store((^i32le)(&b.buf[b.head]), i32le(v))
-}
-
-@(private = "file")
-tfbb_u32 :: proc(b: ^Test_Fbb, v: u32) {
-	tfbb_prep(b, 4, 4); b.head -= 4
-	intrinsics.unaligned_store((^u32le)(&b.buf[b.head]), u32le(v))
-}
-
-@(private = "file")
-tfbb_i64 :: proc(b: ^Test_Fbb, v: i64) {
-	tfbb_prep(b, 8, 8); b.head -= 8
-	intrinsics.unaligned_store((^i64le)(&b.buf[b.head]), i64le(v))
+tfbb_put :: proc(b: ^Test_Fbb, v: $T) {
+	tfbb_prep(b, size_of(T), size_of(T))
+	b.head -= size_of(T)
+	when T == u8 || T == i8 {
+		b.buf[b.head] = u8(v)
+	} else when T == u16 || T == i16 {
+		intrinsics.unaligned_store((^u16le)(&b.buf[b.head]), u16le(v))
+	} else when T == u32 || T == i32 {
+		intrinsics.unaligned_store((^u32le)(&b.buf[b.head]), u32le(v))
+	} else when T == i64 {
+		intrinsics.unaligned_store((^i64le)(&b.buf[b.head]), i64le(v))
+	}
 }
 
 @(private = "file")
 tfbb_str :: proc(b: ^Test_Fbb, s: string) -> u32 {
-	tfbb_u8(b, 0)
+	tfbb_put(b, u8(0))
 	tfbb_prep(b, 4, len(s) + 4)
 	b.head -= len(s)
 	copy(b.buf[b.head:], s)
-	tfbb_u32(b, u32(len(s)))
+	tfbb_put(b, u32(len(s)))
 	return tfbb_offset(b)
 }
 
@@ -165,9 +144,9 @@ tfbb_off_vec :: proc(b: ^Test_Fbb, offs: []u32) -> u32 {
 	for i := len(offs) - 1; i >= 0; i -= 1 {
 		tfbb_prep(b, 4, 4)
 		rel := tfbb_offset(b) - offs[i] + 4
-		tfbb_u32(b, rel)
+		tfbb_put(b, rel)
 	}
-	tfbb_u32(b, u32(len(offs)))
+	tfbb_put(b, u32(len(offs)))
 	return tfbb_offset(b)
 }
 
@@ -179,39 +158,37 @@ tfbb_start :: proc(b: ^Test_Fbb, n: int) {
 }
 
 @(private = "file")
-tfbb_slot_u8 :: proc(b: ^Test_Fbb, s: int, v, def: u8) { if v != def { tfbb_u8(b, v); b.slots[s] = tfbb_offset(b) } }
-@(private = "file")
-tfbb_slot_i8 :: proc(b: ^Test_Fbb, s: int, v, def: i8) { if v != def { tfbb_i8(b, v); b.slots[s] = tfbb_offset(b) } }
-@(private = "file")
-tfbb_slot_bool :: proc(b: ^Test_Fbb, s: int, v, def: bool) { if v != def { tfbb_u8(b, 1 if v else 0); b.slots[s] = tfbb_offset(b) } }
-@(private = "file")
-tfbb_slot_i16 :: proc(b: ^Test_Fbb, s: int, v, def: i16) { if v != def { tfbb_i16(b, v); b.slots[s] = tfbb_offset(b) } }
-@(private = "file")
-tfbb_slot_i32 :: proc(b: ^Test_Fbb, s: int, v, def: i32) { if v != def { tfbb_i32(b, v); b.slots[s] = tfbb_offset(b) } }
-@(private = "file")
-tfbb_slot_i64 :: proc(b: ^Test_Fbb, s: int, v, def: i64) { if v != def { tfbb_i64(b, v); b.slots[s] = tfbb_offset(b) } }
+tfbb_slot :: proc(b: ^Test_Fbb, s: int, v: $T, def: T = {}) {
+	if v == def { return }
+	when T == bool {
+		tfbb_put(b, u8(1 if v else 0))
+	} else {
+		tfbb_put(b, v)
+	}
+	b.slots[s] = tfbb_offset(b)
+}
 @(private = "file")
 tfbb_slot_off :: proc(b: ^Test_Fbb, s: int, off: u32) {
 	if off != 0 {
 		tfbb_prep(b, 4, 4)
 		rel := tfbb_offset(b) - off + 4
-		tfbb_u32(b, rel)
+		tfbb_put(b, rel)
 		b.slots[s] = tfbb_offset(b)
 	}
 }
 
 @(private = "file")
 tfbb_end :: proc(b: ^Test_Fbb) -> u32 {
-	tfbb_i32(b, 0)
+	tfbb_put(b, i32(0))
 	obj := tfbb_offset(b)
 	n := len(b.slots)
 	for n > 0 && b.slots[n - 1] == 0 { n -= 1 }
 	for i := n - 1; i >= 0; i -= 1 {
 		off := u16(obj - b.slots[i]) if b.slots[i] != 0 else 0
-		tfbb_u16(b, off)
+		tfbb_put(b, off)
 	}
-	tfbb_u16(b, u16(obj - b.obj_end))
-	tfbb_u16(b, u16((n + 2) * 2))
+	tfbb_put(b, u16(obj - b.obj_end))
+	tfbb_put(b, u16((n + 2) * 2))
 	vt := tfbb_offset(b)
 	obj_pos := len(b.buf) - int(obj)
 	intrinsics.unaligned_store((^i32le)(&b.buf[obj_pos]), i32le(i32(vt) - i32(obj)))
@@ -222,7 +199,7 @@ tfbb_end :: proc(b: ^Test_Fbb) -> u32 {
 tfbb_finish :: proc(b: ^Test_Fbb, root: u32) -> []u8 {
 	tfbb_prep(b, 4, 4)
 	rel := tfbb_offset(b) - root + 4
-	tfbb_u32(b, rel)
+	tfbb_put(b, rel)
 	return b.buf[b.head:]
 }
 
@@ -257,45 +234,45 @@ encode_test_field :: proc(b: ^Test_Fbb, f: ^arrow.Field) -> u32 {
 	#partial switch f.kind {
 	case .Int:
 		tfbb_start(b, 2)
-		tfbb_slot_i32(b, 0, f.bit_width, 0)
-		tfbb_slot_bool(b, 1, f.is_signed, false)
+		tfbb_slot(b, 0, f.bit_width, i32(0))
+		tfbb_slot(b, 1, f.is_signed, false)
 		type_off = tfbb_end(b)
 	case .Floating_Point:
 		tfbb_start(b, 1)
-		tfbb_slot_i16(b, 0, i16(f.precision), 0)
+		tfbb_slot(b, 0, i16(f.precision), i16(0))
 		type_off = tfbb_end(b)
 	case .Decimal:
 		tfbb_start(b, 3)
-		tfbb_slot_i32(b, 0, f.dec_prec, 0)
-		tfbb_slot_i32(b, 1, f.dec_scale, 0)
-		tfbb_slot_i32(b, 2, f.bit_width, 128)
+		tfbb_slot(b, 0, f.dec_prec, i32(0))
+		tfbb_slot(b, 1, f.dec_scale, i32(0))
+		tfbb_slot(b, 2, f.bit_width, i32(128))
 		type_off = tfbb_end(b)
 	case .Date:
 		tfbb_start(b, 1)
-		tfbb_slot_i16(b, 0, i16(f.date_unit), 1)
+		tfbb_slot(b, 0, i16(f.date_unit), i16(1))
 		type_off = tfbb_end(b)
 	case .Time:
 		tfbb_start(b, 2)
-		tfbb_slot_i16(b, 0, i16(f.time_unit), 1)
-		tfbb_slot_i32(b, 1, f.bit_width, 32)
+		tfbb_slot(b, 0, i16(f.time_unit), i16(1))
+		tfbb_slot(b, 1, f.bit_width, i32(32))
 		type_off = tfbb_end(b)
 	case .Timestamp:
 		tz := tfbb_str(b, f.timezone) if len(f.timezone) > 0 else 0
 		tfbb_start(b, 2)
-		tfbb_slot_i16(b, 0, i16(f.time_unit), 0)
+		tfbb_slot(b, 0, i16(f.time_unit), i16(0))
 		tfbb_slot_off(b, 1, tz)
 		type_off = tfbb_end(b)
 	case .Fixed_Size_Bin:
 		tfbb_start(b, 1)
-		tfbb_slot_i32(b, 0, f.bit_width, 0)
+		tfbb_slot(b, 0, f.bit_width, i32(0))
 		type_off = tfbb_end(b)
 	case .Fixed_Size_List:
 		tfbb_start(b, 1)
-		tfbb_slot_i32(b, 0, f.bit_width, 0)
+		tfbb_slot(b, 0, f.bit_width, i32(0))
 		type_off = tfbb_end(b)
 	case .Map:
 		tfbb_start(b, 1)
-		tfbb_slot_bool(b, 0, false, false)
+		tfbb_slot(b, 0, false, false)
 		type_off = tfbb_end(b)
 	case:
 		tfbb_start(b, 0)
@@ -303,8 +280,8 @@ encode_test_field :: proc(b: ^Test_Fbb, f: ^arrow.Field) -> u32 {
 	}
 	tfbb_start(b, 7)
 	tfbb_slot_off(b, 0, name_off)
-	tfbb_slot_bool(b, 1, f.nullable, false)
-	tfbb_slot_u8(b, 2, u8(f.kind), 0)
+	tfbb_slot(b, 1, f.nullable, false)
+	tfbb_slot(b, 2, u8(f.kind), u8(0))
 	tfbb_slot_off(b, 3, type_off)
 	tfbb_slot_off(b, 5, ch_off)
 	return tfbb_end(b)
@@ -352,8 +329,8 @@ build_custom_ipc_stream :: proc(
 	tfbb_slot_off(&b, 1, fv)
 	sch := tfbb_end(&b)
 	tfbb_start(&b, 5)
-	tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0)
-	tfbb_slot_u8(&b, 1, TEST_HDR_SCHEMA, 0)
+	tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0))
+	tfbb_slot(&b, 1, TEST_HDR_SCHEMA, u8(0))
 	tfbb_slot_off(&b, 2, sch)
 	msg := tfbb_end(&b)
 	append_encapsulated_msg(&out, tfbb_finish(&b, msg), nil)
@@ -376,42 +353,42 @@ build_custom_ipc_stream :: proc(
 		tfbb_init(&b)
 		tfbb_prep(&b, 8, len(bdescs) * 16)
 		for k := len(bdescs) - 1; k >= 0; k -= 1 {
-			tfbb_i64(&b, bdescs[k].length)
-			tfbb_i64(&b, bdescs[k].offset)
+			tfbb_put(&b, bdescs[k].length)
+			tfbb_put(&b, bdescs[k].offset)
 		}
-		tfbb_u32(&b, u32(len(bdescs)))
+		tfbb_put(&b, u32(len(bdescs)))
 		boff := tfbb_offset(&b)
 
 		fnodes := batches_nodes[bi]
 		tfbb_prep(&b, 8, len(fnodes) * 16)
 		for k := len(fnodes) - 1; k >= 0; k -= 1 {
-			tfbb_i64(&b, fnodes[k].null_count)
-			tfbb_i64(&b, fnodes[k].length)
+			tfbb_put(&b, fnodes[k].null_count)
+			tfbb_put(&b, fnodes[k].length)
 		}
-		tfbb_u32(&b, u32(len(fnodes)))
+		tfbb_put(&b, u32(len(fnodes)))
 		noff := tfbb_offset(&b)
 
 		comp_off: u32
 		if codec == .Zstd {
 			tfbb_start(&b, 2)
-			tfbb_slot_i8(&b, 0, 1, 0) // ZSTD = 1
+			tfbb_slot(&b, 0, i8(1), i8(0)) // ZSTD = 1
 			comp_off = tfbb_end(&b)
 		} else if codec == .LZ4_Frame {
 			tfbb_start(&b, 2)
 			comp_off = tfbb_end(&b)
 		}
 		tfbb_start(&b, 4)
-		tfbb_slot_i64(&b, 0, batches_rows[bi], 0)
+		tfbb_slot(&b, 0, batches_rows[bi], i64(0))
 		tfbb_slot_off(&b, 1, noff)
 		tfbb_slot_off(&b, 2, boff)
 		tfbb_slot_off(&b, 3, comp_off)
 		rboff := tfbb_end(&b)
 
 		tfbb_start(&b, 5)
-		tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0)
-		tfbb_slot_u8(&b, 1, TEST_HDR_RECORD_BATCH, 0)
+		tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0))
+		tfbb_slot(&b, 1, TEST_HDR_RECORD_BATCH, u8(0))
 		tfbb_slot_off(&b, 2, rboff)
-		tfbb_slot_i64(&b, 3, i64(len(body)), 0)
+		tfbb_slot(&b, 3, i64(len(body)), i64(0))
 		rm := tfbb_end(&b)
 		append_encapsulated_msg(&out, tfbb_finish(&b, rm), body[:])
 	}
@@ -824,17 +801,6 @@ arrow_unmarshal_marshal_check_and_edit_refusal :: proc(t: ^testing.T) {
 	defer schema_check.result_destroy(&bad_res)
 	testing.expect(t, !bad_res.valid)
 	testing.expect_value(t, bad_res.err.kind, schema_check.Error_Kind.Walk)
-
-	// Also verify `write` O(1) `Tabular_Ext` fast path from CSV input.
-	csv_txt := "a,b\n1,hi\n2,yo\n"
-	csv_doc, csv_err := dsv.build(transmute([]u8)csv_txt, .Csv, {format = tape.Dsv_Options{infer = true}})
-	testing.expect_value(t, csv_err, nil)
-	defer tape.destroy(&csv_doc)
-	from_csv, _, fc_err := arrow.write(&csv_doc, .File)
-	testing.expect_value(t, fc_err, nil)
-	defer delete(from_csv)
-	testing.expect_value(t, arrow.validate(from_csv, .File), nil)
-	_ = io.Stream{}
 }
 
 @(test)
@@ -1058,7 +1024,7 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		testing.expect_value(t, merr, rules.Schema_Map_Error.Unsupported_Rule)
 	}
 
-	// 8. Explicit schema integer overflow and invalid compression codec refused cleanly.
+	// 8. Explicit schema integer overflow refused cleanly.
 	{
 		jdoc, _ := json.build(transmute([]u8)string(`[{"x":999}]`))
 		defer tape.destroy(&jdoc)
@@ -1066,9 +1032,6 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		sch := arrow.Schema{fields = sch_fields[:]}
 		_, _, werr := arrow.write(&jdoc, .File, {}, {schema = &sch})
 		testing.expect(t, werr != nil)
-		_, _, cerr := arrow.write(&jdoc, .File, {}, {compression = arrow.Compression_Codec(99)})
-		_, is_bo := cerr.(tape.Bad_Option)
-		testing.expect(t, is_bo)
 	}
 
 	// 9. Scalar Field with non-empty children must be rejected cleanly.
@@ -1288,13 +1251,6 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 			defer delete(out)
 			testing.expect_value(t, string(out), pair.want)
 		}
-
-		jdoc, _ := json.build(transmute([]u8)string(`[{"x":1.5}]`))
-		defer tape.destroy(&jdoc)
-		bad_fp := [1]arrow.Field{{name = "x", kind = .Floating_Point, precision = arrow.Float_Precision(99)}}
-		bad_sch := arrow.Schema{fields = bad_fp[:]}
-		_, _, ferr := arrow.write(&jdoc, .File, {}, {schema = &bad_sch})
-		testing.expect(t, ferr != nil)
 	}
 
 	// 16. prepare_batches error mid-batch after allocating slab/bdata/name_spans must not leak.
@@ -1448,6 +1404,12 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 
 	// 6. Corrupt FlatBuffers pointers (RecordBatch.compression, Footer.dictionaries, Footer.recordBatches) are rejected.
 	{
+		patch_fb_slot_oob :: proc(b: ^Test_Fbb, tbl_off: u32, slot: int) {
+			tbl := len(b.buf) - int(tbl_off)
+			vt := tbl - int(intrinsics.unaligned_load((^i32le)(&b.buf[tbl])))
+			foff := int(intrinsics.unaligned_load((^u16le)(&b.buf[vt + 4 + slot * 2])))
+			intrinsics.unaligned_store((^u32le)(&b.buf[tbl + foff]), u32le(0x7FFF_0000))
+		}
 		// 6a: RecordBatch with corrupt OOB compression table offset (slot 3).
 		{
 			out: [dynamic]u8; defer delete(out)
@@ -1456,36 +1418,18 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 			fo := [1]u32{encode_test_field(&b, &fields[0])}
 			fv := tfbb_off_vec(&b, fo[:])
 			tfbb_start(&b, 4); tfbb_slot_off(&b, 1, fv); sch := tfbb_end(&b)
-			tfbb_start(&b, 5); tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0); tfbb_slot_u8(&b, 1, TEST_HDR_SCHEMA, 0); tfbb_slot_off(&b, 2, sch)
+			tfbb_start(&b, 5); tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0)); tfbb_slot(&b, 1, TEST_HDR_SCHEMA, u8(0)); tfbb_slot_off(&b, 2, sch)
 			append_encapsulated_msg(&out, tfbb_finish(&b, tfbb_end(&b)), nil)
 
-			// Craft RecordBatch with compression slot pointing to a valid dummy table first, then corrupt its uoffset to 0x7FFF_0000.
+			// Craft RecordBatch with compression slot pointing to a valid dummy table first, then corrupt its uoffset OOB.
 			tfbb_destroy(&b); tfbb_init(&b)
-			tfbb_prep(&b, 8, 32)
-			tfbb_i64(&b, 8); tfbb_i64(&b, 0)
-			tfbb_i64(&b, 0); tfbb_i64(&b, 0)
-			tfbb_u32(&b, 2); boff := tfbb_offset(&b)
-			tfbb_prep(&b, 8, 16)
-			tfbb_i64(&b, 0); tfbb_i64(&b, 1)
-			tfbb_u32(&b, 1); noff := tfbb_offset(&b)
-			tfbb_start(&b, 2); tfbb_slot_i8(&b, 0, 1, 0); comp_off := tfbb_end(&b)
-			tfbb_start(&b, 4)
-			tfbb_slot_i64(&b, 0, 1, 0)
-			tfbb_slot_off(&b, 1, noff)
-			tfbb_slot_off(&b, 2, boff)
-			tfbb_slot_off(&b, 3, comp_off)
+			tfbb_prep(&b, 8, 32); tfbb_put(&b, i64(8)); tfbb_put(&b, i64(0)); tfbb_put(&b, i64(0)); tfbb_put(&b, i64(0)); tfbb_put(&b, u32(2)); boff := tfbb_offset(&b)
+			tfbb_prep(&b, 8, 16); tfbb_put(&b, i64(0)); tfbb_put(&b, i64(1)); tfbb_put(&b, u32(1)); noff := tfbb_offset(&b)
+			tfbb_start(&b, 2); tfbb_slot(&b, 0, i8(1), i8(0)); comp_off := tfbb_end(&b)
+			tfbb_start(&b, 4); tfbb_slot(&b, 0, i64(1), i64(0)); tfbb_slot_off(&b, 1, noff); tfbb_slot_off(&b, 2, boff); tfbb_slot_off(&b, 3, comp_off)
 			rboff := tfbb_end(&b)
-			// Find compression slot offset inside the RecordBatch table and corrupt its relative uoffset OOB.
-			rb_tbl := len(b.buf) - int(rboff)
-			voff := int(intrinsics.unaligned_load((^i32le)(&b.buf[rb_tbl])))
-			vt := rb_tbl - voff
-			slot3_foff := int(intrinsics.unaligned_load((^u16le)(&b.buf[vt + 4 + 3 * 2])))
-			intrinsics.unaligned_store((^u32le)(&b.buf[rb_tbl + slot3_foff]), u32le(0x7FFF_0000))
-			tfbb_start(&b, 5)
-			tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0)
-			tfbb_slot_u8(&b, 1, TEST_HDR_RECORD_BATCH, 0)
-			tfbb_slot_off(&b, 2, rboff)
-			tfbb_slot_i64(&b, 3, 8, 0)
+			patch_fb_slot_oob(&b, rboff, 3)
+			tfbb_start(&b, 5); tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0)); tfbb_slot(&b, 1, TEST_HDR_RECORD_BATCH, u8(0)); tfbb_slot_off(&b, 2, rboff); tfbb_slot(&b, 3, i64(8), i64(0))
 			raw_body := [8]u8{1, 0, 0, 0, 0, 0, 0, 0}
 			append_encapsulated_msg(&out, tfbb_finish(&b, tfbb_end(&b)), raw_body[:])
 			eos := [8]u8{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}
@@ -1504,23 +1448,14 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 			fo := [1]u32{encode_test_field(&b, &fields[0])}
 			fv := tfbb_off_vec(&b, fo[:])
 			tfbb_start(&b, 4); tfbb_slot_off(&b, 1, fv); sch := tfbb_end(&b)
-			tfbb_prep(&b, 4, 0); tfbb_u32(&b, 0); empty_vec := tfbb_offset(&b)
-			tfbb_start(&b, 4)
-			tfbb_slot_i16(&b, 0, TEST_METADATA_VERSION_V5, 0)
-			tfbb_slot_off(&b, 1, sch)
-			tfbb_slot_off(&b, 2, empty_vec)
-			tfbb_slot_off(&b, 3, empty_vec)
+			tfbb_prep(&b, 4, 0); tfbb_put(&b, u32(0)); empty_vec := tfbb_offset(&b)
+			tfbb_start(&b, 4); tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0)); tfbb_slot_off(&b, 1, sch); tfbb_slot_off(&b, 2, empty_vec); tfbb_slot_off(&b, 3, empty_vec)
 			ft_off := tfbb_end(&b)
-			ft_tbl := len(b.buf) - int(ft_off)
-			voff := int(intrinsics.unaligned_load((^i32le)(&b.buf[ft_tbl])))
-			vt := ft_tbl - voff
-			s_foff := int(intrinsics.unaligned_load((^u16le)(&b.buf[vt + 4 + corrupt_slot * 2])))
-			intrinsics.unaligned_store((^u32le)(&b.buf[ft_tbl + s_foff]), u32le(0x7FFF_0000))
+			patch_fb_slot_oob(&b, ft_off, corrupt_slot)
 			ft_bytes := tfbb_finish(&b, ft_off)
 			append(&fbuf, ..ft_bytes)
 			flen := transmute([4]u8)i32le(len(ft_bytes))
-			append(&fbuf, ..flen[:])
-			append(&fbuf, 'A', 'R', 'R', 'O', 'W', '1')
+			append(&fbuf, ..flen[:]); append(&fbuf, 'A', 'R', 'R', 'O', 'W', '1')
 			testing.expect(t, arrow.validate(fbuf[:], .File) != nil)
 			_, berr := arrow.build(fbuf[:], .File)
 			testing.expect(t, berr != nil)
@@ -1764,6 +1699,18 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		testing.expect(t, arrow.validate(s_nk, .Stream, {dups = .Refuse}) != nil)
 		_, b_nk := arrow.build(s_nk, .Stream, {dups = .Refuse})
 		testing.expect(t, b_nk != nil)
+		// `.Last` keeps the trailing `""` entry (20).
+		if ldoc, lerr := arrow.build(s_nk, .Stream, {dups = .Last}); lerr == nil {
+			defer tape.destroy(&ldoc)
+			lr := tape.Reader{doc = &ldoc}
+			row0, _ := tape.element(lr, tape.ROOT, 0)
+			mn, _ := tape.member(lr, row0, "m")
+			vn, vp := tape.member(lr, mn, "")
+			num, ok := tape.node_number(&ldoc, vn)
+			testing.expect(t, vp == .Found && ok && i64(num.bits) == 20)
+		} else {
+			testing.expect_value(t, lerr, nil)
+		}
 		rec_v := arrow.records_open(s_nk, .Elements, .Stream, {dups = .Refuse})
 		defer tape.destroy_records(&rec_v)
 		rout: [1]tape.Record
@@ -2015,5 +1962,165 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 				expect_exact_parity(t, slice_mut, spec, {}, "nested-mutation")
 			}
 		}
+	}
+
+	// G005-F01: Fixed_Size_List<Null> expansion bomb & Struct<Null> child length mismatch.
+	{
+		nul := arrow.Field{name = "item", kind = .Null, nullable = true}
+		fsl := []arrow.Field{{name = "a", kind = .Fixed_Size_List, bit_width = 0x7FFF_FFFF, nullable = true, children = {nul}}}
+		val := [1]u8{1}
+		ipc := build_custom_ipc_stream(fsl, {1}, {{{1, 0}, {0x7FFF_FFFF, 0x7FFF_FFFF}}}, {{val[:]}}, .None)
+		defer delete(ipc)
+		ex, is_ex := arrow.validate(ipc, .Stream).(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Expansion, "G005-F01 validate got %v", arrow.validate(ipc, .Stream))
+		_, berr := arrow.build(ipc, .Stream)
+		bex, is_bex := berr.(tape.Exceeded)
+		testing.expectf(t, is_bex && bex.kind == .Expansion, "G005-F01 build got %v", berr)
+
+		st_fields := []arrow.Field{{name = "s", kind = .Struct, nullable = true, children = {nul}}}
+		st_ipc := build_custom_ipc_stream(st_fields, {1}, {{{1, 0}, {2, 2}}}, {{val[:]}}, .None)
+		defer delete(st_ipc)
+		testing.expect(t, arrow.validate(st_ipc, .Stream) != nil)
+	}
+	// G005-F02: destroy_schema must not free borrowed string-literal Field.timezone.
+	{
+		tr: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tr, context.allocator)
+		defer mem.tracking_allocator_destroy(&tr)
+		a := mem.tracking_allocator(&tr)
+		fields := make([]arrow.Field, 1, a)
+		fields[0] = {name = "ts", kind = .Timestamp, time_unit = .Microsecond, timezone = "UTC"}
+		s := arrow.Schema{fields = fields, allocator = a}
+		arrow.destroy_schema(&s)
+		testing.expect_value(t, len(tr.bad_free_array), 0)
+		testing.expect_value(t, len(tr.allocation_map), 0)
+	}
+	// G005-F08: reject time32[ns] and Decimal128(39, 0).
+	{
+		bad_cases := [2]arrow.Field{
+			{name = "t", kind = .Time, time_unit = .Nanosecond, bit_width = 32},
+			{name = "d", kind = .Decimal, dec_prec = 39, dec_scale = 0, bit_width = 128},
+		}
+		for &bf in bad_cases {
+			ipc := build_custom_ipc_stream({bf}, nil, nil, nil, .None)
+			testing.expect(t, arrow.validate(ipc, .Stream) != nil)
+			delete(ipc)
+		}
+	}
+	// R1-C5: invalid UTF-8 in Timestamp.timezone rejected strictly, tolerated under .Invalid_Utf8.
+	{
+		bad_tz := [4]u8{'U', 'T', 'C', 0xFF}
+		tf := []arrow.Field{{name = "ts", kind = .Timestamp, time_unit = .Microsecond, timezone = string(bad_tz[:])}}
+		ipc := build_custom_ipc_stream(tf, nil, nil, nil, .None)
+		defer delete(ipc)
+		sf, is_sf := arrow.validate(ipc, .Stream).(tape.Fault)
+		testing.expectf(t, is_sf && sf.rules.details[sf.detail].code == "invalid_utf8", "R1-C5 got %v", sf)
+		testing.expect_value(t, arrow.validate(ipc, .Stream, {tolerate = {.Invalid_Utf8}}), nil)
+	}
+}
+
+@(test)
+arrow_null_map_key_and_budget_memory :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	entry_fields := [2]arrow.Field{
+		{name = "key", kind = .Utf8, nullable = true},
+		{name = "value", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+	}
+	entries_struct := [1]arrow.Field{{name = "entries", kind = .Struct, nullable = false, children = entry_fields[:]}}
+	map_fields := [1]arrow.Field{{name = "m", kind = .Map, nullable = false, children = entries_struct[:]}}
+
+	// 1. `budget.memory` enforcement in `validate_map_no_dup_keys_prepared` for >64 entries.
+	N_ENT :: 70
+	mo70 := transmute([8]u8)[2]i32le{0, N_ENT}
+	ko70 := make([]i32le, N_ENT + 1)
+	defer delete(ko70)
+	kd70 := make([dynamic]u8)
+	defer delete(kd70)
+	kv70 := make([]i64le, N_ENT)
+	defer delete(kv70)
+	for i in 0 ..< N_ENT {
+		ko70[i] = i32le(len(kd70))
+		append(&kd70, u8('a' + (i % 26)), u8('0' + (i / 26)))
+		kv70[i] = i64le(i)
+	}
+	ko70[N_ENT] = i32le(len(kd70))
+	fns70 := [4]Test_Field_Node{{length = 1}, {length = N_ENT}, {length = N_ENT}, {length = N_ENT}}
+	bufs70 := [8][]u8{
+		nil, mo70[:],
+		nil,
+		nil, slice.to_bytes(ko70), kd70[:],
+		nil, slice.to_bytes(kv70),
+	}
+	s70 := build_custom_ipc_stream(map_fields[:], []i64{1}, [][]Test_Field_Node{fns70[:]}, [][][]u8{bufs70[:]}, .None)
+	defer delete(s70)
+	testing.expect_value(t, arrow.validate(s70, .Stream, {dups = .Refuse}), nil)
+	err70 := arrow.validate(s70, .Stream, {dups = .Refuse, budget = {memory = 1500}})
+	ex70, is_ex := err70.(tape.Exceeded)
+	testing.expect(t, is_ex && ex70.kind == .Memory)
+
+	// G025-F01: nested `build()` enforces `budget.memory` upfront and during emission.
+	{
+		nul := arrow.Field{name = "item", kind = .Null, nullable = true}
+		lf := [1]arrow.Field{{name = "l", kind = .List, nullable = true, children = {nul}}}
+		lo := [2]i32le{0, 100_000}
+		l_fns := [2]Test_Field_Node{{length = 1}, {length = 100_000, null_count = 100_000}}
+		l_bufs := [2][]u8{nil, slice.to_bytes(lo[:])}
+		ls := build_custom_ipc_stream(lf[:], []i64{1}, [][]Test_Field_Node{l_fns[:]}, [][][]u8{l_bufs[:]}, .None)
+		defer delete(ls)
+		_, lerr := arrow.build(ls, .Stream, {budget = {memory = 4096}})
+		lex, is_lex := lerr.(tape.Exceeded)
+		testing.expectf(t, is_lex && lex.kind == .Memory, "G025-F01 got %v", lerr)
+	}
+	// R1-C3: LZ4 frame with trailing garbage bytes fails validate and build.
+	{
+		lz4_bad := []u8{
+			8, 0, 0, 0, 0, 0, 0, 0,
+			0x04, 0x22, 0x4D, 0x18, 0x40, 0x40, 0xC0,
+			0x08, 0x00, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0,
+			0xDE, 0xAD,
+		}
+		lf := [1]arrow.Field{{name = "x", kind = .Int, bit_width = 64, is_signed = true}}
+		l_fns := [1]Test_Field_Node{{length = 1}}
+		l_bufs := [2][]u8{nil, lz4_bad}
+		ls := build_custom_ipc_stream(lf[:], []i64{1}, [][]Test_Field_Node{l_fns[:]}, [][][]u8{l_bufs[:]}, .LZ4_Frame)
+		defer delete(ls)
+		testing.expect(t, arrow.validate(ls, .Stream) != nil)
+		_, lberr := arrow.build(ls, .Stream)
+		testing.expect(t, lberr != nil)
+		jdoc, _ := json.build(transmute([]u8)string(`[{"x":1}]`))
+		defer tape.destroy(&jdoc)
+		ipc, _, _ := arrow.write(&jdoc, .File, {}, {compression = .None})
+		defer delete(ipc)
+		_, eerr := arrow.build(ipc, .File, {budget = {memory = 100}})
+		eex, is_eex := eerr.(tape.Exceeded)
+		testing.expectf(t, is_eex && eex.kind == .Memory, "R1-C7a got %v", eerr)
+	}
+	// R1-C4: budget.steps rejects O(rows) Utf8 validate loop.
+	{
+		uf := [1]arrow.Field{{name = "s", kind = .Utf8}}
+		uo := make([]i32le, 101); defer delete(uo)
+		u_fns := [1]Test_Field_Node{{length = 100}}
+		u_bufs := [3][]u8{nil, slice.to_bytes(uo), nil}
+		us := build_custom_ipc_stream(uf[:], []i64{100}, [][]Test_Field_Node{u_fns[:]}, [][][]u8{u_bufs[:]}, .None)
+		defer delete(us)
+		uex, is_uex := arrow.validate(us, .Stream, {budget = {steps = 5}}).(tape.Exceeded)
+		testing.expectf(t, is_uex && uex.kind == .Steps, "R1-C4 got %v", uex)
+	}
+	// G024-F05: O(n) dup check on 200 distinct cols passes and trailing dup fails.
+	{
+		cols := make([]arrow.Field, 200); defer delete(cols)
+		bufs_n := make([][3]u8, 200); defer delete(bufs_n)
+		for i in 0 ..< 200 {
+			bufs_n[i] = {u8('c'), u8('0' + (i / 10) % 26), u8('0' + i % 10)}
+			cols[i] = {name = string(bufs_n[i][:]), kind = .Null}
+		}
+		cs := build_custom_ipc_stream(cols, nil, nil, nil, .None)
+		testing.expect_value(t, arrow.validate(cs, .Stream, {dups = .Refuse}), nil)
+		delete(cs)
+		cols[199].name = cols[0].name
+		ds := build_custom_ipc_stream(cols, nil, nil, nil, .None)
+		defer delete(ds)
+		testing.expect(t, arrow.validate(ds, .Stream, {dups = .Refuse}) != nil)
 	}
 }

@@ -1,6 +1,5 @@
 package hcl
 
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // HCL2 fault detail codes stored in `tape.Fault.detail`.
@@ -38,8 +37,8 @@ Detail :: enum u8 {
 @(private, rodata)
 RULES := tape.Rules{"hcl", {
 	{},
-	{"cut_utf8", "Unfinished UTF-8 sequence"},
-	{"invalid_utf8", "Invalid UTF-8"},
+	tape.RULE_CUT_UTF8,
+	tape.RULE_INVALID_UTF8,
 	{"control_char", "Control character in string"},
 	{"open_string", "Unfinished string"},
 	{"line_end_in_string", "Line end inside quoted string"},
@@ -64,11 +63,3 @@ RULES := tape.Rules{"hcl", {
 	{"expected_key", "Expected an object key"},
 	{"expected_separator", "Expected = or : after object key"},
 }}
-
-@(private)
-Verdict :: hook.Walk_Result
-
-@(private)
-bad :: #force_inline proc "contextless" (at: int, kind: tape.Fault_Kind, detail: Detail) -> Verdict {
-	return hook.walk_result(u64(at), u8(kind), u8(detail))
-}

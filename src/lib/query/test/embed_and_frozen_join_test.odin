@@ -14,42 +14,43 @@ import "stury:lib/query"
 import "stury:testkit"
 import "stury:testkit/util"
 
+@(private = "file")
+make_stub_sql_reg :: proc() -> query.Embed_Registry {
+	reg: query.Embed_Registry
+	reg.providers[.Sql] = {
+		compile = proc(_: query.Embed_Compile_Request) -> (query.Embed_Compile_Result, query.Compile_Error) { return {}, {} },
+		run     = proc(_: query.Embed_Run_Request, _: query.Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
+	}
+	return reg
+}
+
 @(test)
 embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Valid language tags (case-sensitive for jq, case-insensitive for sql).
-	{
-		l, fmt_flag, ok := query.embed_lang_from_tag("sql", false)
-		testing.expect(t, ok && !fmt_flag && l == .Sql)
-		l, fmt_flag, ok = query.embed_lang_from_tag("SQL", false)
-		testing.expect(t, !ok && !fmt_flag)
-		l, fmt_flag, ok = query.embed_lang_from_tag("SQL", true)
-		testing.expect(t, ok && !fmt_flag && l == .Sql)
-		l, fmt_flag, ok = query.embed_lang_from_tag("jq", false)
-		testing.expect(t, ok && !fmt_flag && l == .Jq)
-		l, fmt_flag, ok = query.embed_lang_from_tag("jsonpath", false)
-		testing.expect(t, ok && !fmt_flag && l == .Jsonpath)
-		l, fmt_flag, ok = query.embed_lang_from_tag("css", false)
-		testing.expect(t, ok && !fmt_flag && l == .Css)
-		l, fmt_flag, ok = query.embed_lang_from_tag("sq", false)
-		testing.expect(t, ok && !fmt_flag && l == .Sq)
-		testing.expect_value(t, query.embed_lang_name(.Sq), "sq")
-		l, fmt_flag, ok = query.embed_lang_from_tag("SQ", false)
-		testing.expect(t, !ok && !fmt_flag)
-		l, fmt_flag, ok = query.embed_lang_from_tag("SQ", true)
-		testing.expect(t, ok && !fmt_flag && l == .Sq)
-		l, fmt_flag, ok = query.embed_lang_from_tag("peg", false)
-		testing.expect(t, ok && !fmt_flag && l == .Peg)
-		testing.expect_value(t, query.embed_lang_name(.Peg), "peg")
-		l, fmt_flag, ok = query.embed_lang_from_tag("PEG", false)
-		testing.expect(t, !ok && !fmt_flag)
-		l, fmt_flag, ok = query.embed_lang_from_tag("PEG", true)
-		testing.expect(t, ok && !fmt_flag && l == .Peg)
+	for tc in ([]struct { tag: string, ci, want_ok: bool, want_lang: query.Embed_Lang }{
+		{"sql", false, true, .Sql},
+		{"SQL", false, false, .Jq},
+		{"SQL", true, true, .Sql},
+		{"jq", false, true, .Jq},
+		{"jsonpath", false, true, .Jsonpath},
+		{"css", false, true, .Css},
+		{"sq", false, true, .Sq},
+		{"SQ", false, false, .Jq},
+		{"SQ", true, true, .Sq},
+		{"peg", false, true, .Peg},
+		{"PEG", false, false, .Jq},
+		{"PEG", true, true, .Peg},
+	}) {
+		l, fmt_flag, ok := query.embed_lang_from_tag(tc.tag, tc.ci)
+		testing.expect(t, ok == tc.want_ok && !fmt_flag && (!ok || l == tc.want_lang), tc.tag)
 	}
+	testing.expect_value(t, query.embed_lang_name(.Sq), "sq")
+	testing.expect_value(t, query.embed_lang_name(.Peg), "peg")
 
 	// Data format guardrails MUST be refused with `is_format == true`.
-	formats := [?]string{"json", "JSON", "yaml", "toml", "xml", "html", "csv", "tsv", "cbor", "msgpack", "parquet", "arrow", "ndjson"}
+	formats := [?]string{"json", "JSON", "yaml", "toml", "xml", "html", "csv", "tsv", "cbor", "msgpack", "parquet", "arrow", "ndjson", "dotenv", "hcl", "ini", "xlsx", "ods"}
 	for f in formats {
 		_, is_fmt, ok := query.embed_lang_from_tag(f, true)
 		testing.expectf(t, !ok && is_fmt, "expected %q to be flagged as a data format", f)
@@ -63,11 +64,7 @@ embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
 
 	// Brief truncation collapses whitespace and caps at <= 60 bytes via `compile_embed`.
 	{
-		stub_reg: query.Embed_Registry
-		stub_reg.providers[.Sql] = {
-			compile = proc(_: query.Embed_Compile_Request) -> (query.Embed_Compile_Result, query.Compile_Error) { return {}, {} },
-			run     = proc(_: query.Embed_Run_Request, _: query.Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
-		}
+		stub_reg := make_stub_sql_reg()
 		ep1, e1 := query.compile_embed(&stub_reg, .Sql, {src = "  SELECT\n\ta, b\nFROM _  ", allocator = context.allocator})
 		testing.expect_value(t, e1.kind, query.Compile_Error_Kind.None)
 		defer query.destroy_embed_program(&ep1)
@@ -184,13 +181,23 @@ frozen_hash_index_concurrent_probing_and_anti_join :: proc(t: ^testing.T) {
 	}
 	query.cursor_close(&cur)
 
-	// Freeze with `drop_packed_rows = true`.
-	testing.expect_value(t, query.hash_index_freeze(&idx, drop_packed_rows = true), query.Status.Ok)
+	testing.expect_value(t, query.hash_index_freeze(&idx), query.Status.Ok)
 	testing.expect(t, idx.frozen)
 	testing.expect_value(t, len(idx.packed), 0)
 
-	// Mutations on a frozen index MUST fail cleanly.
+	// Mutations and row-returning lookup on a frozen index MUST fail cleanly.
 	testing.expect_value(t, query.hash_index_add(&idx, query.int_value(99), query.NULL), query.Status.Error)
+	_, fls := query.hash_index_lookup(&idx, query.int_value(1))
+	testing.expect_value(t, fls, query.Status.Error)
+	tidx: query.Hash_Index
+	query.hash_index_init(&tidx, &bh, {.Temporal})
+	testing.expect_value(t, query.hash_index_freeze(&tidx), query.Status.Error)
+	query.hash_index_destroy(&tidx)
+	nidx: query.Hash_Index
+	query.hash_index_init(&nidx, &bh)
+	testing.expect_value(t, query.hash_index_add(&nidx, query.int_value(1), query.int_value(1)), query.Status.Ok)
+	testing.expect_value(t, query.hash_index_freeze(&nidx), query.Status.Error)
+	query.hash_index_destroy(&nidx)
 
 	// Concurrent lock-free probing from 4 worker threads, each with its own `query.Heap`.
 	Worker_Arg :: struct {
@@ -352,7 +359,7 @@ hash_index_freeze_handles_deep_keys_and_oom :: proc(t: ^testing.T) {
 	query.hash_index_init(&idx, h)
 	defer query.hash_index_destroy(&idx)
 	testing.expect_value(t, query.hash_index_add_ordinal(&idx, key, query.int_value(7), 42), query.Status.Ok)
-	testing.expect_value(t, query.hash_index_freeze(&idx, drop_packed_rows = true), query.Status.Ok)
+	testing.expect_value(t, query.hash_index_freeze(&idx), query.Status.Ok)
 
 	probe_h: query.Heap
 	query.heap_init(&probe_h, h.allocator, depth = 15000)
@@ -372,22 +379,16 @@ hash_index_freeze_handles_deep_keys_and_oom :: proc(t: ^testing.T) {
 		query.heap_init(&fh, alloc)
 		defer query.heap_destroy(&fh)
 
-		doc, err := build_text(`{"a":[1,"two",{"b":"three"}]}`, allocator = alloc)
-		if err != nil {
-			return
-		}
-		kobj, kst := query.document_value(&fh, doc, true)
-		if kst != .Ok {
-			tape.destroy_document(&doc)
-			query.clear_error(&fh)
+		kobj, kok := read_for_sweep(&fh, `{"a":[1,"two",{"b":"three"}]}`, alloc)
+		if !kok {
 			return
 		}
 		defer query.release(&fh, kobj)
 
 		fidx: query.Hash_Index
 		query.hash_index_init(&fidx, &fh)
-		if query.hash_index_add(&fidx, kobj, query.int_value(1)) == .Ok {
-			_ = query.hash_index_freeze(&fidx, drop_packed_rows = true)
+		if query.hash_index_add_ordinal(&fidx, kobj, query.int_value(1), 0) == .Ok {
+			_ = query.hash_index_freeze(&fidx)
 		}
 		query.hash_index_destroy(&fidx)
 		query.clear_error(&fh)
@@ -413,11 +414,7 @@ embed_brief_preserves_valid_utf8_at_truncation_boundary :: proc(t: ^testing.T) {
 		// 4-byte UTF-8 ('😀' = F0 9F 98 80) straddling byte 57.
 		strings.concatenate({strings.repeat("a", 54, context.temp_allocator), "😀😀😀"}, context.temp_allocator),
 	}
-	stub_reg: query.Embed_Registry
-	stub_reg.providers[.Sql] = {
-		compile = proc(_: query.Embed_Compile_Request) -> (query.Embed_Compile_Result, query.Compile_Error) { return {}, {} },
-		run     = proc(_: query.Embed_Run_Request, _: query.Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
-	}
+	stub_reg := make_stub_sql_reg()
 	for s in cases {
 		ep, err := query.compile_embed(&stub_reg, .Sql, {src = s, allocator = context.allocator})
 		testing.expect_value(t, err.kind, query.Compile_Error_Kind.None)
@@ -486,6 +483,9 @@ scan_embed_raw_profiles_raw_hashes_nesting_and_errors :: proc(t: ^testing.T) {
 		{`~sql{ /* nested /* } */ }`, "sql", 4, true, true, .Unterminated, "", 25},
 		{`~jq{ "unterminated }`, "jq", 3, false, true, .Unterminated, "", 20},
 		{`~jq{ "\( .x }" }`, "jq", 3, false, true, .Unterminated, "", 16},
+		// Direct `.Peg` dispatch (balanced & raw hash).
+		{"~peg{ blk <- { k: [^{}]+, '=', v: [0-9]+ :int } # } comment\n}", "peg", 4, false, true, .None, " blk <- { k: [^{}]+, '=', v: [0-9]+ :int } # } comment\n", 61},
+		{`~peg#{ blk <- '{' k: [a-z]+ '}' }#`, "peg", 4, false, true, .None, ` blk <- '{' k: [a-z]+ '}' `, 34},
 	}
 
 	for c in cases {
@@ -576,6 +576,12 @@ scan_embed_raw_sq_profile_comments_strings_patterns_and_nesting :: proc(t: ^test
 	res, matched := query.scan_embed_raw(transmute([]u8)deep_interp, "sq", 3, false)
 	testing.expect(t, matched)
 	testing.expect_value(t, res.err, query.Embed_Scan_Error.Depth_Exceeded)
+	// C1-bug: combined interpolation depth across nested embeds must share one budget (7 x 10 = 70 > 64).
+	open_seg := strings.concatenate({"~sq{ ", strings.repeat(`f"{ `, 10, context.temp_allocator)}, context.temp_allocator)
+	close_seg := strings.concatenate({strings.repeat(` }"`, 10, context.temp_allocator), " }"}, context.temp_allocator)
+	ns := strings.concatenate({strings.repeat(open_seg, 7, context.temp_allocator), "1", strings.repeat(close_seg, 7, context.temp_allocator)}, context.temp_allocator)
+	nres, nmatched := query.scan_embed_raw(transmute([]u8)ns, "sq", 3, false)
+	testing.expect(t, nmatched && nres.err == .Depth_Exceeded)
 }
 
 @(test)
@@ -707,7 +713,7 @@ keyed_heap_seed_objects_hashes_and_frozen_index :: proc(t: ^testing.T) {
 		testing.expect_value(t, query.hash_index_add_ordinal(&idx, k_row, query.int_value(i64(i)), u32(i)), query.Status.Ok)
 		query.release(&h_alt, k_row)
 	}
-	testing.expect_value(t, query.hash_index_freeze(&idx, drop_packed_rows = true), query.Status.Ok)
+	testing.expect_value(t, query.hash_index_freeze(&idx), query.Status.Ok)
 
 	probe_k, pk_st := query.text_value(&h_rand, "even")
 	testing.expect_value(t, pk_st, query.Status.Ok)
@@ -720,23 +726,7 @@ keyed_heap_seed_objects_hashes_and_frozen_index :: proc(t: ^testing.T) {
 peg_embed_provider_scan_compile_run_and_budgets :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `scan_embed_raw` scans balanced `~peg{...}` (ignoring braces in classes/strings/comments/regex)
-	//    and raw `~peg#{...}#` delimiters.
-	{
-		src := `~peg{ blk <- { k: [^{}]+, '=', v: [0-9]+ :int } # } comment` + "\n}"
-		res, matched := query.scan_embed_raw(transmute([]u8)src, "peg", 4, case_insensitive = false)
-		testing.expect(t, matched && res.err == .None)
-		testing.expect_value(t, res.end_pos, len(src))
-		testing.expect(t, strings.contains(src[res.body_lo:res.body_hi], "k: [^{}]+"))
-
-		raw_src := `~peg#{ blk <- '{' k: [a-z]+ '}' }#`
-		rres, rmatched := query.scan_embed_raw(transmute([]u8)raw_src, "peg", 4, case_insensitive = false)
-		testing.expect(t, rmatched && rres.err == .None)
-		testing.expect_value(t, rres.end_pos, len(raw_src))
-		testing.expect_value(t, raw_src[rres.body_lo:rres.body_hi], ` blk <- '{' k: [a-z]+ '}' `)
-	}
-
-	// 2. Compile errors (syntax and left recursion) map cleanly through `compile_embed`.
+	// 1. Compile errors (syntax and left recursion) map cleanly through `compile_embed`.
 	reg: query.Embed_Registry
 	reg.providers[.Peg] = query.peg_embed_provider()
 	{
@@ -808,7 +798,7 @@ peg_embed_provider_scan_compile_run_and_budgets :: proc(t: ^testing.T) {
 		defer query.release(&h, vv)
 		n, nok := query.as_i64(vv)
 		testing.expect(t, nok && n == 8080)
-		_, has_pl := query.value_place(&h, vv)
+		_, has_pl := query.value_place(vv)
 		testing.expect(t, !has_pl)
 	}
 
@@ -839,7 +829,7 @@ peg_embed_provider_scan_compile_run_and_budgets :: proc(t: ^testing.T) {
 		vv, vst := query.member(&h, cap_orig.val, "v")
 		testing.expect_value(t, vst, query.Status.Ok)
 		defer query.release(&h, vv)
-		pl, has_pl := query.value_place(&h, vv)
+		pl, has_pl := query.value_place(vv)
 		testing.expect(t, has_pl)
 		testing.expect_value(t, pl.byte, u64(13))
 		testing.expect_value(t, pl.line, u64(1))
@@ -855,7 +845,7 @@ peg_embed_provider_scan_compile_run_and_budgets :: proc(t: ^testing.T) {
 		cap_c := Capture{h = &h, val = query.ABSENT}
 		testing.expect_value(t, ep_const.provider.run({handle = ep_const.handle, h = &h, input = tag_v, keep_origins = true}, cap_emit, &cap_c), query.Run_End.Done)
 		defer query.release(&h, cap_c.val)
-		_, const_pl := query.value_place(&h, cap_c.val)
+		_, const_pl := query.value_place(cap_c.val)
 		testing.expect(t, !const_pl)
 
 		// `keep_origins = false` produces synthetic values with no fabricated origin.
@@ -864,7 +854,7 @@ peg_embed_provider_scan_compile_run_and_budgets :: proc(t: ^testing.T) {
 		defer query.release(&h, cap_no.val)
 		vv2, _ := query.member(&h, cap_no.val, "v")
 		defer query.release(&h, vv2)
-		_, no_pl := query.value_place(&h, vv2)
+		_, no_pl := query.value_place(vv2)
 		testing.expect(t, !no_pl)
 	}
 

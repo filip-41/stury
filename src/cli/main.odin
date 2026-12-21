@@ -348,6 +348,8 @@ run_with_options :: proc(
 			defer if nc_own { delete(nc, alloc) }
 			if nc == "" {
 				opts.color_mode = .Always
+			} else {
+				opts.color_mode = .Never
 			}
 		} else {
 			opts.color_mode = .Always
@@ -564,16 +566,8 @@ stderr_file_writer :: proc(f: ^os.File) -> io.Writer {
 
 @(private = "file", optimization_mode = "favor_size")
 write_stdout_fast :: proc(s: string) -> int {
-	data := transmute([]u8)s
-	for len(data) > 0 {
-		n, err := os.write(os.stdout, data)
-		if err != nil {
-			return report_stdout_os_error(stderr_file_writer(os.stderr), err)
-		}
-		if n <= 0 {
-			return report_stdout_error(stderr_file_writer(os.stderr), .Short_Write)
-		}
-		data = data[n:]
+	if err := write_all_os_file(os.stdout, transmute([]u8)s); err != nil {
+		return report_stdout_os_error(stderr_file_writer(os.stderr), err)
 	}
 	return EXIT_OK
 }

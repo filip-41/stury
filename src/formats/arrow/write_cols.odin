@@ -39,7 +39,7 @@ init_col_builder :: proc(cb: ^Col_Builder, f: ^Field, row_hint: int, a: runtime.
 	if row_hint > 0 {
 		#partial switch f.kind {
 		case .Bool:
-			reserve(&cb.values, (row_hint + 7) >> 3) or_return
+			reserve(&cb.values, (row_hint >> 3) + int(row_hint & 7 != 0)) or_return
 		case .Int, .Floating_Point, .Date, .Time, .Timestamp, .Decimal, .Fixed_Size_Bin:
 			w := fixed_byte_width(f)
 			if w > 0 && row_hint <= max(int) / w {
@@ -58,7 +58,7 @@ init_col_builder :: proc(cb: ^Col_Builder, f: ^Field, row_hint: int, a: runtime.
 	}
 	init_offsets(cb) or_return
 	if len(f.children) > 0 {
-		ch := alloc_slice(Col_Builder, len(f.children), a) or_return
+		ch := tape.alloc_slice(Col_Builder, len(f.children), a) or_return
 		cb.children = ch
 		for &cf, i in f.children {
 			if err := init_col_builder(&cb.children[i], &cf, row_hint, a); err != nil {
@@ -113,8 +113,9 @@ set_bitmap_bit :: #force_inline proc(buf: ^[dynamic]u8, idx: int, val: bool, row
 grow_bitmap_bytes :: proc(buf: ^[dynamic]u8, need, row_hint: int, zero: bool) -> runtime.Allocator_Error {
 	old := len(buf^)
 	if need > cap(buf^) {
-		hint_bytes := (row_hint + 7) >> 3
-		reserve(buf, max(cap(buf^) * 2, need, hint_bytes, 64)) or_return
+		hint_bytes := (row_hint >> 3) + int(row_hint & 7 != 0)
+		new_cap := cap(buf^) * 2 if cap(buf^) <= max(int) / 2 else max(int)
+		reserve(buf, max(new_cap, need, hint_bytes, 64)) or_return
 	}
 	non_zero_resize(buf, need) or_return
 	if zero && need > old {
@@ -140,11 +141,18 @@ validity_mark_null :: proc(cb: ^Col_Builder, idx: int) -> runtime.Allocator_Erro
 }
 
 @(private, require_results)
-find_builder_slot :: #force_inline proc "contextless" (builders: []Col_Builder, kname: string, hint: ^int) -> int {
+find_builder_slot :: #force_inline proc "contextless" (builders: []Col_Builder, col_map: map[string]int, kname: string, hint: ^int) -> int {
 	if hint^ < len(builders) && builders[hint^].field.name == kname {
 		ci := hint^
 		hint^ += 1
 		return ci
+	}
+	if len(col_map) > 0 {
+		if j, ok := col_map[kname]; ok {
+			hint^ = j + 1
+			return j
+		}
+		return -1
 	}
 	for &cb, j in builders {
 		if cb.field.name == kname {
@@ -155,50 +163,46 @@ find_builder_slot :: #force_inline proc "contextless" (builders: []Col_Builder, 
 	return -1
 }
 
-// Fast RFC 8259 signed integer parse for unheld `tape.number_strict` nodes (digit-hint fold, fallback to `spell.number_strict`).
+// Single-pass object-to-column slot gather honoring the document's duplicate-key policy.
 @(private, require_results)
-parse_strict_i64 :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (v: i64, ok: bool) #no_bounds_check {
-	sp := t.spelling
-	if intrinsics.expect(sp & (tape.NUMBER_KIND | tape.NUMBER_EXP | tape.NUMBER_POINT) == 0, true) {
-		idig, fdig := tape.number_digits(sp)
-		if intrinsics.expect(fdig == 0 && idig > 0 && idig <= 18, true) {
-			if num, nok := spell.number_int(src, t.lo, t.lo + u64(t.n), idig); intrinsics.expect(nok && num.kind == .Int, true) {
-				return i64(num.bits), true
+gather_object_slots :: proc(
+	doc: ^tape.Document,
+	r: tape.Reader,
+	at: tape.Node_Index,
+	builders: []Col_Builder,
+	slots: []tape.Node_Index,
+	col_map: map[string]int,
+	text_scratch: ^[dynamic]u8,
+	refuse_unknown: bool,
+	a: runtime.Allocator,
+) -> Write_Error {
+	for ci in 0 ..< len(builders) {
+		slots[ci] = tape.NO_NODE
+	}
+	c, p, cerr := tape.children(r, at, a)
+	if cerr != nil { return cerr }
+	defer tape.destroy_children(&c)
+	if p != .Found { return ops_write.Refused{at, .Partial} }
+	dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
+	keep_first_dup := dups_policy == .First || dups_policy == .Group
+	hint := 0
+	for {
+		key, val, cp := tape.next_child(r, &c)
+		if cp == .Missing { break }
+		if cp != .Found { return ops_write.Refused{at, .Partial} }
+		kname := ops_write.columnar_read_key_into(doc, r, c, key, text_scratch) or_return
+		ci := find_builder_slot(builders, col_map, kname, &hint)
+		if ci < 0 {
+			if refuse_unknown {
+				return ops_write.Refused{key if key != tape.NO_NODE else at, .No_Spelling}
 			}
+			continue
+		}
+		if !keep_first_dup || slots[ci] == tape.NO_NODE {
+			slots[ci] = val
 		}
 	}
-	num, nok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-	if !nok || num.kind != .Int {
-		return 0, false
-	}
-	return i64(num.bits), true
-}
-
-// Fast RFC 8259 binary64 parse for unheld `tape.number_strict` nodes (digit-hint fold, fallback to `spell.number_strict`).
-@(private, require_results)
-parse_strict_f64_bits :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (bits: u64, ok: bool) #no_bounds_check {
-	sp := t.spelling
-	if intrinsics.expect(sp & (tape.NUMBER_KIND | tape.NUMBER_EXP | tape.NUMBER_POINT) == 0, true) {
-		idig, fdig := tape.number_digits(sp)
-		if intrinsics.expect(idig > 0 && idig < 31 && fdig > 0 && fdig < 31, true) {
-			if num := spell.number_fraction(src, t.lo, t.lo + u64(t.n), idig, fdig); intrinsics.expect(num.kind == .Float, true) {
-				return num.bits, true
-			}
-		} else if fdig == 0 && idig > 0 && idig <= 18 {
-			if num, nok := spell.number_int(src, t.lo, t.lo + u64(t.n), idig); nok && num.kind == .Int {
-				return transmute(u64)f64(i64(num.bits)), true
-			}
-		}
-	}
-	num, nok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-	if !nok { return 0, false }
-	switch num.kind {
-	case .Int:   return transmute(u64)f64(i64(num.bits)), true
-	case .Uint:  return transmute(u64)f64(num.bits), true
-	case .Float: return num.bits, true
-	case .Wide:  return 0, false
-	}
-	return 0, false
+	return nil
 }
 
 @(private = "file", cold)
@@ -222,34 +226,66 @@ push_bytes :: #force_inline proc(buf: ^[dynamic]u8, src_p: [^]u8, n: int) -> run
 }
 
 @(private, require_results)
-push_i32_le :: #force_inline proc(buf: ^[dynamic]u8, v: i32) -> runtime.Allocator_Error #no_bounds_check {
+push_le :: #force_inline proc(buf: ^[dynamic]u8, v: $T) -> runtime.Allocator_Error #no_bounds_check {
+	n :: size_of(T)
 	raw := (^runtime.Raw_Dynamic_Array)(buf)
-	if 4 <= raw.cap - raw.len {
-		intrinsics.unaligned_store((^i32le)(([^]u8)(raw.data)[raw.len:]), i32le(v))
-		raw.len += 4
+	if n <= raw.cap - raw.len {
+		intrinsics.unaligned_store((^T)(([^]u8)(raw.data)[raw.len:]), v)
+		raw.len += n
 		return nil
 	}
-	b: [4]u8 = ---
-	intrinsics.unaligned_store((^i32le)(&b[0]), i32le(v))
-	return push_bytes_grow(buf, &b[0], 4)
+	b: [n]u8 = ---
+	intrinsics.unaligned_store((^T)(&b[0]), v)
+	return push_bytes_grow(buf, &b[0], n)
 }
 
 @(private, require_results)
-push_i64_le :: #force_inline proc(buf: ^[dynamic]u8, v: i64) -> runtime.Allocator_Error #no_bounds_check {
-	raw := (^runtime.Raw_Dynamic_Array)(buf)
-	if 8 <= raw.cap - raw.len {
-		intrinsics.unaligned_store((^i64le)(([^]u8)(raw.data)[raw.len:]), i64le(v))
-		raw.len += 8
-		return nil
+read_scalar_text :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, t: tape.Node, text_scratch: ^[dynamic]u8) -> (s: string, err: Write_Error) {
+	if .Held not_in doc.flags && t.spelling & tape.SPELLING_DECODE == 0 {
+		return string(doc.src[t.lo:][:t.n]), nil
 	}
-	b: [8]u8 = ---
-	intrinsics.unaligned_store((^i64le)(&b[0]), i64le(v))
-	return push_bytes_grow(buf, &b[0], 8)
+	ds, st := tape.decode_text_into(doc, at, text_scratch)
+	if st == .Out_Of_Memory { return "", runtime.Allocator_Error.Out_Of_Memory }
+	if st != .Ok { return "", ops_write.Refused{at, .No_Spelling} }
+	return ds, nil
 }
 
 @(private, require_results)
-push_u64_le :: #force_inline proc(buf: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error #no_bounds_check {
-	return push_i64_le(buf, i64(v))
+dsv_cell_text :: #force_inline proc "contextless" (doc: ^tape.Document, t: tape.Node, not_held: bool) -> (s: string, ok: bool) {
+	if doc.format == nil || .Dsv_Text_Coerce not_in doc.format.caps {
+		return "", false
+	}
+	if t.kind == .True { return "true", true }
+	if t.kind == .False { return "false", true }
+	if t.kind == .Number { return string(doc.src[t.lo:][:t.n]) if not_held else string(tape.span_bytes(doc, t.lo, t.n)), true }
+	return "", false
+}
+
+@(private, require_results)
+append_varbin_cell :: #force_inline proc(cb: ^Col_Builder, doc: ^tape.Document, at: tape.Node_Index, t: tape.Node, not_held, is_utf8: bool, text_scratch: ^[dynamic]u8) -> Write_Error #no_bounds_check {
+	if is_utf8 {
+		if t.kind != .String && t.kind != .Plain {
+			if s, ok := dsv_cell_text(doc, t, not_held); ok {
+				if u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
+				if len(s) > 0 { push_bytes(&cb.data, raw_data(s), len(s)) or_return }
+				return nil
+			}
+			return ops_write.Refused{at, .No_Spelling}
+		}
+	} else if t.kind != .Bytes && t.kind != .String && t.kind != .Plain {
+		return ops_write.Refused{at, .No_Spelling}
+	}
+	if not_held && t.spelling & tape.SPELLING_DECODE == 0 {
+		n := int(t.n)
+		if u64(len(cb.data)) + u64(n) > u64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
+		if n > 0 { push_bytes(&cb.data, raw_data(doc.src)[t.lo:], n) or_return }
+	} else {
+		s, st := tape.decode_text_into(doc, at, text_scratch)
+		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+		if st != .Ok || u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
+		if len(s) > 0 { push_bytes(&cb.data, raw_data(s), len(s)) or_return }
+	}
+	return nil
 }
 
 @(private, require_results)
@@ -266,17 +302,16 @@ col_append_null :: proc(cb: ^Col_Builder) -> runtime.Allocator_Error {
 		set_bitmap_bit(&cb.values, idx, false, cb.row_hint) or_return
 	case .Int, .Floating_Point, .Date, .Time, .Timestamp, .Decimal, .Fixed_Size_Bin:
 		w := fixed_byte_width(cb.field)
-		zeros: [16]u8
-		for rem := w; rem > 0; {
-			step := min(rem, len(zeros))
-			append(&cb.values, ..zeros[:step]) or_return
-			rem -= step
+		if w > 0 {
+			old := len(cb.values)
+			non_zero_resize(&cb.values, old + w) or_return
+			runtime.mem_zero(&cb.values[old], w)
 		}
 	case .Utf8, .Binary:
-		push_i32_le(&cb.values, i32(len(cb.data))) or_return
+		push_le(&cb.values, i32le(len(cb.data))) or_return
 	case .List:
 		child_len := i32(cb.children[0].length) if len(cb.children) > 0 else 0
-		push_i32_le(&cb.values, child_len) or_return
+		push_le(&cb.values, i32le(child_len)) or_return
 	case .Struct:
 		for &ch in cb.children {
 			col_append_null(&ch) or_return
@@ -293,16 +328,17 @@ col_append_node :: proc(
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 	depth := 0,
+	fallback_at := tape.NO_NODE,
 ) -> Write_Error {
 	if depth > MAX_WRITE_DEPTH {
 		return ops_write.Refused{at, .No_Spelling}
 	}
 	if at == tape.NO_NODE || doc.nodes[at].kind == .Null {
-		if !cb.field.nullable {
-			return ops_write.Refused{at if at != tape.NO_NODE else 0, .No_Spelling}
+		if cb.field.kind == .Null || cb.field.nullable {
+			col_append_null(cb) or_return
+			return nil
 		}
-		col_append_null(cb) or_return
-		return nil
+		return ops_write.Refused{at if at != tape.NO_NODE else (fallback_at if fallback_at != tape.NO_NODE else 0), .No_Spelling}
 	}
 	if cb.field.kind == .Null {
 		return ops_write.Refused{at, .No_Spelling}
@@ -324,21 +360,20 @@ col_append_node :: proc(
 			return ops_write.Refused{at, .No_Spelling}
 		}
 		w := fixed_byte_width(cb.field)
-		strict_num := .Held not_in doc.flags && doc.format != nil && doc.format.number == tape.number_strict
-		if w == 8 && cb.field.is_signed && strict_num {
-			v, fok := parse_strict_i64(doc.src, t)
-			if !fok { return ops_write.Refused{at, .No_Spelling} }
-			push_i64_le(&cb.values, v) or_return
+		fast_num := tape.has_fast_text_numbers(doc)
+		num: spell.Number
+		if fast_num {
+			num = tape.fast_json_number(doc, doc.src, t)
+		} else {
+			nok: bool
+			num, nok = tape.node_number(doc, at)
+			if !nok { return ops_write.Refused{at, .No_Spelling} }
+		}
+		if w == 8 && cb.field.is_signed {
+			if num.kind != .Int { return ops_write.Refused{at, .No_Spelling} }
+			push_le(&cb.values, i64le(i64(num.bits))) or_return
 			return nil
 		}
-		num: spell.Number
-		nok: bool
-		if strict_num {
-			num, nok = spell.number_strict(doc.src, t.lo, t.lo + u64(t.n))
-		} else {
-			num, nok = tape.node_number(doc, at)
-		}
-		if !nok { return ops_write.Refused{at, .No_Spelling} }
 		raw: [8]u8 = ---
 		if cb.field.is_signed {
 			if num.kind != .Int {
@@ -356,7 +391,7 @@ col_append_node :: proc(
 				if v < i64(min(i32)) || v > i64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
 				intrinsics.unaligned_store((^i32le)(&raw[0]), i32le(v))
 			case 8:
-				push_i64_le(&cb.values, v) or_return
+				push_le(&cb.values, i64le(v)) or_return
 				return nil
 			case:
 				return ops_write.Refused{at, .No_Spelling}
@@ -383,7 +418,7 @@ col_append_node :: proc(
 				if u > u64(max(u32)) { return ops_write.Refused{at, .No_Spelling} }
 				intrinsics.unaligned_store((^u32le)(&raw[0]), u32le(u))
 			case 8:
-				push_u64_le(&cb.values, u) or_return
+				push_le(&cb.values, u64le(u)) or_return
 				return nil
 			case:
 				return ops_write.Refused{at, .No_Spelling}
@@ -394,14 +429,14 @@ col_append_node :: proc(
 		if t.kind != .Number {
 			return ops_write.Refused{at, .No_Spelling}
 		}
-		if cb.field.precision == .Double && .Held not_in doc.flags && doc.format != nil && doc.format.number == tape.number_strict {
-			bits, fok := parse_strict_f64_bits(doc.src, t)
-			if !fok { return ops_write.Refused{at, .No_Spelling} }
-			push_u64_le(&cb.values, bits) or_return
-			return nil
+		num: spell.Number
+		if tape.has_fast_text_numbers(doc) {
+			num = tape.fast_json_number(doc, doc.src, t)
+		} else {
+			nok: bool
+			num, nok = tape.node_number(doc, at)
+			if !nok { return ops_write.Refused{at, .No_Spelling} }
 		}
-		num, ok := tape.node_number(doc, at)
-		if !ok { return ops_write.Refused{at, .No_Spelling} }
 		fv: f64
 		switch num.kind {
 		case .Int:   fv = f64(i64(num.bits))
@@ -420,99 +455,103 @@ col_append_node :: proc(
 			intrinsics.unaligned_store((^u32le)(&raw[0]), u32le(transmute(u32)s))
 			push_bytes(&cb.values, &raw[0], 4) or_return
 		case .Double:
-			push_u64_le(&cb.values, transmute(u64)fv) or_return
+			push_le(&cb.values, u64le(transmute(u64)fv)) or_return
 		}
 	case .Fixed_Size_Bin:
 		if t.kind != .Bytes && t.kind != .String && t.kind != .Plain {
 			return ops_write.Refused{at, .No_Spelling}
 		}
 		w := fixed_byte_width(cb.field)
-		s, st := tape.decode_text_into(doc, at, text_scratch)
-		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
-		if st != .Ok || len(s) != w { return ops_write.Refused{at, .No_Spelling} }
+		s := read_scalar_text(doc, at, t, text_scratch) or_return
+		if len(s) != w { return ops_write.Refused{at, .No_Spelling} }
 		push_bytes(&cb.values, raw_data(s), len(s)) or_return
 	case .Date:
 		if t.kind != .String && t.kind != .Plain {
 			return ops_write.Refused{at, .No_Spelling}
 		}
-		s, st := tape.decode_text_into(doc, at, text_scratch)
-		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
-		if st != .Ok { return ops_write.Refused{at, .No_Spelling} }
+		s := read_scalar_text(doc, at, t, text_scratch) or_return
 		days, dok := spell.parse_date_days(s)
 		if !dok { return ops_write.Refused{at, .No_Spelling} }
 		if cb.field.date_unit == .Day {
 			if days < i64(min(i32)) || days > i64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
-			push_i32_le(&cb.values, i32(days)) or_return
+			push_le(&cb.values, i32le(days)) or_return
 		} else {
 			ms128 := i128(days) * 86_400_000
 			if ms128 < i128(min(i64)) || ms128 > i128(max(i64)) { return ops_write.Refused{at, .No_Spelling} }
-			push_i64_le(&cb.values, i64(ms128)) or_return
+			push_le(&cb.values, i64le(ms128)) or_return
 		}
 	case .Time:
 		if t.kind != .String && t.kind != .Plain {
 			return ops_write.Refused{at, .No_Spelling}
 		}
-		s, st := tape.decode_text_into(doc, at, text_scratch)
-		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
-		if st != .Ok { return ops_write.Refused{at, .No_Spelling} }
+		s := read_scalar_text(doc, at, t, text_scratch) or_return
 		fdig := int(cb.field.time_unit) * 3
 		tv, _, tok := spell.parse_time_of_day(s, fdig)
 		if !tok { return ops_write.Refused{at, .No_Spelling} }
 		if cb.field.bit_width == 32 {
 			if tv < i64(min(i32)) || tv > i64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
-			push_i32_le(&cb.values, i32(tv)) or_return
+			push_le(&cb.values, i32le(tv)) or_return
 		} else {
-			push_i64_le(&cb.values, tv) or_return
+			push_le(&cb.values, i64le(tv)) or_return
 		}
 	case .Timestamp:
 		if t.kind != .String && t.kind != .Plain {
 			return ops_write.Refused{at, .No_Spelling}
 		}
-		s, st := tape.decode_text_into(doc, at, text_scratch)
-		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
-		if st != .Ok { return ops_write.Refused{at, .No_Spelling} }
+		s := read_scalar_text(doc, at, t, text_scratch) or_return
 		fdig := int(cb.field.time_unit) * 3
+		// Offset-bearing ISO-8601 strings normalize to UTC; naive strings are treated as UTC.
 		ts, _, tok := spell.parse_timestamp(s, fdig)
 		if !tok { return ops_write.Refused{at, .No_Spelling} }
-		push_i64_le(&cb.values, ts) or_return
+		push_le(&cb.values, i64le(ts)) or_return
+	case .Decimal:
+		s: string
+		num_buf: [64]u8 = ---
+		if t.kind == .String || t.kind == .Plain {
+			s = read_scalar_text(doc, at, t, text_scratch) or_return
+		} else if t.kind == .Number {
+			if t.spelling & tape.BINARY_NUM_TEXT != 0 {
+				s = string(tape.span_bytes(doc, t.lo, t.n))
+			} else {
+				ds, dok := tape.node_text(doc, t, num_buf[:])
+				if !dok { return ops_write.Refused{at, .No_Spelling} }
+				s = ds
+			}
+		} else {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+		w, neg, ok := spell.parse_decimal_unscaled_u256(s, cb.field.dec_scale, cb.field.dec_prec)
+		raw: [32]u8 = ---
+		if !ok || !spell.encode_decimal_twos_comp_le(w, neg, cb.field.bit_width, &raw) {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+		push_bytes(&cb.values, &raw[0], 32 if cb.field.bit_width == 256 else 16) or_return
 	case .Utf8, .Binary:
+		not_held := .Held not_in doc.flags
 		if cb.field.kind == .Utf8 {
 			if t.kind != .String && t.kind != .Plain {
-				if doc.format != nil && doc.format.options == .Dsv && (t.kind == .Number || t.kind == .True || t.kind == .False) {
-					s := "true" if t.kind == .True else ("false" if t.kind == .False else string(tape.span_bytes(doc, t.lo, t.n)))
-					if u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) {
-						return ops_write.Refused{at, .No_Spelling}
-					}
+				if s, ok := dsv_cell_text(doc, t, not_held); ok {
+					if u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
 					if len(s) > 0 { push_bytes(&cb.data, raw_data(s), len(s)) or_return }
-					push_i32_le(&cb.values, i32(len(cb.data))) or_return
+					push_le(&cb.values, i32le(len(cb.data))) or_return
 					break
 				}
 				return ops_write.Refused{at, .No_Spelling}
 			}
-		} else {
-			if t.kind != .Bytes && t.kind != .String && t.kind != .Plain {
-				return ops_write.Refused{at, .No_Spelling}
-			}
+		} else if t.kind != .Bytes && t.kind != .String && t.kind != .Plain {
+			return ops_write.Refused{at, .No_Spelling}
 		}
-		if .Held not_in doc.flags && t.spelling & tape.SPELLING_DECODE == 0 {
+		if not_held && t.spelling & tape.SPELLING_DECODE == 0 {
 			n := int(t.n)
-			if u64(len(cb.data)) + u64(n) > u64(max(i32)) {
-				return ops_write.Refused{at, .No_Spelling}
-			}
-			if n > 0 {
-				push_bytes(&cb.data, raw_data(doc.src)[t.lo:], n) or_return
-			}
+			if u64(len(cb.data)) + u64(n) > u64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
+			if n > 0 { push_bytes(&cb.data, raw_data(doc.src)[t.lo:], n) or_return }
 		} else {
 			s, st := tape.decode_text_into(doc, at, text_scratch)
 			if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
-			if st != .Ok || u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) {
-				return ops_write.Refused{at, .No_Spelling}
-			}
-			if len(s) > 0 {
-				push_bytes(&cb.data, raw_data(s), len(s)) or_return
-			}
+			if st != .Ok || u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
+			if len(s) > 0 { push_bytes(&cb.data, raw_data(s), len(s)) or_return }
 		}
-		push_i32_le(&cb.values, i32(len(cb.data))) or_return
+		push_le(&cb.values, i32le(len(cb.data))) or_return
 	case .List:
 		if t.kind != .Array || len(cb.children) != 1 {
 			return ops_write.Refused{at, .No_Spelling}
@@ -531,7 +570,7 @@ col_append_node :: proc(
 		if cb.children[0].length > i64(max(i32)) {
 			return ops_write.Refused{at, .No_Spelling}
 		}
-		push_i32_le(&cb.values, i32(cb.children[0].length)) or_return
+		push_le(&cb.values, i32le(cb.children[0].length)) or_return
 	case .Struct:
 		if t.kind != .Object {
 			return ops_write.Refused{at, .No_Spelling}
@@ -540,9 +579,7 @@ col_append_node :: proc(
 		nch := len(cb.children)
 		if nch <= 16 {
 			svals: [16]tape.Node_Index = ---
-			for j in 0 ..< nch {
-				svals[j] = tape.NO_NODE
-			}
+			for j in 0 ..< nch { svals[j] = tape.NO_NODE }
 			c, p, cerr := tape.children(r, at, a)
 			if cerr != nil { return cerr }
 			defer tape.destroy_children(&c)
@@ -555,24 +592,20 @@ col_append_node :: proc(
 				if cp == .Missing { break }
 				if cp != .Found { return ops_write.Refused{at, .Partial} }
 				kname := ops_write.columnar_read_key_into(doc, r, c, key, text_scratch) or_return
-				if j := find_builder_slot(cb.children, kname, &hint); j >= 0 {
-					if !keep_first_dup || svals[j] == tape.NO_NODE {
-						svals[j] = val
-					}
+				if j := find_builder_slot(cb.children, nil, kname, &hint); j >= 0 {
+					if !keep_first_dup || svals[j] == tape.NO_NODE { svals[j] = val }
 				}
 			}
 			for &ch, j in cb.children {
-				col_append_node(&ch, doc, svals[j], text_scratch, a, depth + 1) or_return
+				col_append_node(&ch, doc, svals[j], text_scratch, a, depth + 1, at) or_return
 			}
 			return nil
 		}
-		if t.spelling & tape.CONTAINER_PARTIAL != 0 {
-			return ops_write.Refused{at, .Partial}
-		}
-		for &ch in cb.children {
-			val, p := tape.member(r, at, ch.field.name)
-			cell := val if p == .Found else tape.NO_NODE
-			col_append_node(&ch, doc, cell, text_scratch, a, depth + 1) or_return
+		slots := tape.alloc_slice(tape.Node_Index, nch, a) or_return
+		defer delete(slots, a)
+		gather_object_slots(doc, r, at, cb.children, slots, nil, text_scratch, false, a) or_return
+		for &ch, j in cb.children {
+			col_append_node(&ch, doc, slots[j], text_scratch, a, depth + 1, at) or_return
 		}
 	case:
 		return ops_write.Refused{at, .No_Spelling}

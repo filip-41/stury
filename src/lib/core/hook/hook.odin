@@ -2,6 +2,7 @@ package hook
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
 // Compile-time protocol connecting format walks to consumers (document builders, typed decoders, schema checkers,
@@ -107,14 +108,15 @@ has_escape8 :: #force_inline proc "contextless" (w: u64) -> bool {
 }
 
 // Packs `name` into an `Expected_Key` for fast unescaped key matching during a walk.
-// Returns `{word = NO_EXPECTED_KEY}` when `name` exceeds `u32` length or contains a byte that must be escaped
-// in JSON (`"`, `\`, or control byte `< 0x20`).
+// Returns `{word = NO_EXPECTED_KEY}` when `name` exceeds `u32` length, is invalid UTF-8, or contains a byte that
+// must be escaped in JSON (`"`, `\`, or control byte `< 0x20`).
 expected_key :: proc "contextless" (name: string) -> Expected_Key {
 	n := len(name)
 	if u64(n) > u64(max(u32)) {
 		return {word = NO_EXPECTED_KEY}
 	}
 	p := raw_data(name)
+	HI :: u64(0x8080808080808080)
 	if n <= 8 {
 		if n == 0 {
 			return {word = tape.key_word(0)}
@@ -141,6 +143,9 @@ expected_key :: proc "contextless" (name: string) -> Expected_Key {
 		if has_escape8(head | ~mask) {
 			return {word = NO_EXPECTED_KEY}
 		}
+		if (head & HI) != 0 && !kernel.utf8_valid(transmute([]u8)name) {
+			return {word = NO_EXPECTED_KEY}
+		}
 		return {word = tape.key_word(u64(n)), head = head, tail = mask}
 	}
 	head := u64(intrinsics.unaligned_load((^u64le)(p)))
@@ -148,19 +153,27 @@ expected_key :: proc "contextless" (name: string) -> Expected_Key {
 	if has_escape8(head) || has_escape8(tail) {
 		return {word = NO_EXPECTED_KEY}
 	}
+	hi := (head | tail) & HI
 	end := n - 8
 	i := 8
 	for i + 8 <= end {
-		if has_escape8(u64(intrinsics.unaligned_load((^u64le)(p[i:])))) {
+		w := u64(intrinsics.unaligned_load((^u64le)(p[i:])))
+		if has_escape8(w) {
 			return {word = NO_EXPECTED_KEY}
 		}
+		hi |= w & HI
 		i += 8
 	}
 	if i < end {
 		// Safe because `i < end` implies `end >= 9`, so `[end - 8 : end]` is in bounds and overlaps only verified bytes.
-		if has_escape8(u64(intrinsics.unaligned_load((^u64le)(p[end - 8:])))) {
+		w := u64(intrinsics.unaligned_load((^u64le)(p[end - 8:])))
+		if has_escape8(w) {
 			return {word = NO_EXPECTED_KEY}
 		}
+		hi |= w & HI
+	}
+	if hi != 0 && !kernel.utf8_valid(transmute([]u8)name) {
+		return {word = NO_EXPECTED_KEY}
 	}
 	return {word = tape.key_word(u64(n)), head = head, tail = tail}
 }
@@ -179,6 +192,21 @@ expected_hit :: #force_inline proc "contextless" (
 	if kn <= 8 { return t.lo + 8 <= n && (u64(intrinsics.unaligned_load((^u64le)(p))) ~ k.head) & k.tail == 0 }
 	if u64(intrinsics.unaligned_load((^u64le)(p))) != k.head || u64(intrinsics.unaligned_load((^u64le)(p[kn - 8:]))) != k.tail { return false }
 	return kn <= 16 || rest(h, k, p, kn)
+}
+
+// Whether the `n`-byte plain text key at `base[q:]` matches the `Expected_Key` at `b`.
+// Pass `BOUND_CHECK = true` unless the caller guarantees 8 readable bytes past `q`.
+expected_text_match :: #force_inline proc "contextless" (b: u64, base: [^]u8, src_len, q, n: u64, $BOUND_CHECK: bool) -> bool #no_bounds_check {
+	e := (^Expected_Key)(uintptr(b))
+	if e.word != tape.key_word(n) { return false }
+	when BOUND_CHECK {
+		if q + 8 > src_len { return false }
+	}
+	p := base[q:]
+	if n <= 8 {
+		return (u64(intrinsics.unaligned_load((^u64le)(p))) ~ e.head) & e.tail == 0
+	}
+	return n <= 16 && u64(intrinsics.unaligned_load((^u64le)(p))) == e.head && u64(intrinsics.unaligned_load((^u64le)(p[n - 8:]))) == e.tail
 }
 
 // Byte stride between consecutive `Expected_Key` entries in a `.Expects` hook's table.
@@ -347,12 +375,91 @@ walk_result :: #force_inline proc "contextless" (at: u64, outcome: u8, detail: u
 	return Walk_Result(at << 16 | u64(detail) << 8 | u64(outcome))
 }
 
+bad :: #force_inline proc "contextless" (at: int, kind: tape.Fault_Kind, detail: $D) -> Walk_Result {
+	return walk_result(u64(at), u8(kind), u8(detail))
+}
+
+// Dispatches `keeps_give` for a runtime `stubs` flag.
+keeps_give_dyn :: #force_inline proc "contextless" (h: ^$H, s: Regs, t: tape.Token, stubs: bool) -> (Regs, Action) {
+	if stubs {
+		return keeps_give(h, s, t, true)
+	}
+	return keeps_give(h, s, t, false)
+}
+
+// Grows a `.Rooms` hook when `t` needs a node slot and `s.a` reached `end^`, refreshing `end^`.
+room_ensure :: #force_inline proc "contextless" (h: ^$H, s: ^Regs, t: tape.Token, end: ^uintptr, skip_key := false) -> bool {
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 0)
+	when .Rooms in C {
+		if t.kind != .End && t.role <= .Key && (!skip_key || t.role != .Key) && uintptr(s.a) >= end^ {
+			grown := s^
+			ok := rooms_grow(h, &grown, t.lo)
+			s^ = grown
+			if !ok {
+				return false
+			}
+			end^ = rooms_end(h)
+		}
+	}
+	return true
+}
+
+// Forwards `t` to a `.Keeps` hook's inner hook, growing its `.Rooms` buffer first when needed.
+kept_emit :: #force_inline proc "contextless" (h: ^$H, s: ^Regs, t: tape.Token, stubs: bool, inner_end: ^uintptr = nil) -> (act: Action, ok: bool) {
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 0)
+	when .Keeps in C {
+		K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 3)
+		Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
+		IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, PROTOCOL_FIELD), 0)
+		when .Rooms in IC {
+			inner := (^Inner)(keeps_inner(h))
+			cur_end := inner_end^ if inner_end != nil else rooms_end(inner)
+			if !room_ensure(inner, s, t, &cur_end) {
+				return .Stop, false
+			}
+			if inner_end != nil {
+				inner_end^ = cur_end
+			}
+		}
+		s^, act = keeps_give_dyn(h, s^, t, stubs)
+		return act, act != .Stop
+	} else {
+		return .Next, true
+	}
+}
+
 // Converts a `WALK_STOPPED` result to `WALK_STEPS` when `steps` (the remaining `Budget.steps` allowance) reached 0.
 steps_result :: #force_inline proc "contextless" (r: Walk_Result, steps: u64) -> Walk_Result {
 	if u8(r) == WALK_STOPPED && steps == 0 {
 		return walk_result(u64(r) >> 16, WALK_STEPS)
 	}
 	return r
+}
+
+// Finalizes a walk result: applies `steps_result` under `LAX` and promotes `WALK_STOPPED` with `failed` to `WALK_NO_MEMORY`.
+walk_finish :: #force_inline proc "contextless" (r: Walk_Result, failed: bool, steps: u64, $LAX: bool) -> Walk_Result {
+	r := r
+	when LAX {
+		r = steps_result(r, steps)
+	}
+	if u8(r) == WALK_STOPPED && failed {
+		return walk_result(u64(r) >> 16, WALK_NO_MEMORY)
+	}
+	return r
+}
+
+// Grows a `.Rooms` hook's node buffer for walk `w` at offset `at` and refreshes `w.rooms`.
+@(cold)
+rooms_need :: #force_no_inline proc "contextless" (w: ^$W, hs: ^Regs, at: u64) -> bool {
+	H :: intrinsics.type_elem_type(intrinsics.type_field_type(W, "hooks"))
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 0)
+	when .Rooms in C {
+		if !rooms_grow(w.hooks, hs, at) {
+			return false
+		}
+		w.rooms = rooms_end(w.hooks)
+	}
+	return true
 }
 
 // Unpacks `r` into its byte offset, error (nil on completion, `WALK_MORE`, or hook `.Stop`), and `stopped` flag.

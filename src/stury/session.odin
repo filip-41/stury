@@ -84,7 +84,6 @@ Session_Merge :: struct {
 	has_last_rec:   bool,
 	last_was_err:   bool,
 	has_err:        bool,
-	nul_err:        bool,
 	cancelled:      bool,
 }
 
@@ -177,12 +176,11 @@ Query_Session :: struct {
 	seed:              u64,
 	sq_slurp:            bool,
 	sq_has_origin:       bool,
-	sq_source_file:      string,
-	sq_exec_src:         []u8,
-	sq_exec_line_blocks: []u64,
-	sq_exec_finputs:     []engine.File_Input,
-	sq_exec_file_idx:    int,
-	sq_exec_gen:         u64,
+	sq_source_file:   string,
+	sq_exec_src:      []u8,
+	sq_exec_finputs:  []engine.File_Input,
+	sq_exec_file_idx: int,
+	sq_exec_gen:      u64,
 }
 
 @(private)
@@ -236,6 +234,7 @@ Query_Worker :: struct {
 	sq_args:            query.Value,
 	sq_sources:         map[string]query.Value,
 	sq_source_files:    map[string]string,
+	sq_steps:           query.Step_Budget,
 	sq_doc_ext:         tape.Doc_Ext,
 	sq_src_lines:       tape.Line_Index,
 	sq_chunk_ptr:       rawptr,
@@ -258,7 +257,7 @@ sql_static_select_columns :: sql.static_select_columns
 sql_has_field_num_cmp :: sql.program_has_field_num_cmp
 
 sql_is_parallel_pipeline :: proc(prog: ^Sql_Program) -> bool {
-	return sql.is_parallel_algebraic_group(prog) || sql.is_parallel_topk(prog) || sql.is_parallel_stream_limit(prog)
+	return sql_is_parallel_merge_pipeline(prog) || sql.is_parallel_stream_limit(prog)
 }
 
 sql_is_parallel_merge_pipeline :: proc(prog: ^Sql_Program) -> bool {
@@ -346,12 +345,11 @@ session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cf
 		s.collect_each = plan.hints.split.kind == .Collect
 	}
 	if plan != nil {
+		has_each, _, has_pred, fold_pred := jq_plan_needs(plan)
 		sp_h := &plan.hints.split
-		fold_h := &plan.hints.fold
-		need_fold_each := fold_h.kind == .First || fold_h.kind == .Last || fold_h.kind == .Index
-		need_ident := ((sp_h.kind == .Stream || sp_h.kind == .Collect) && !sp_h.has_each) ||
-			(sp_h.kind == .Collect && (!sp_h.has_tail || plan.tail_body == nil)) ||
-			need_fold_each
+		each_from_body := has_each && sp_h.has_each && plan.each_body != nil
+		tail_from_body := sp_h.kind == .Collect && sp_h.has_tail && plan.tail_body != nil
+		need_ident := (has_each && !each_from_body) || (sp_h.kind == .Collect && !tail_from_body)
 		if need_ident {
 			if ip, ierrs := jq.compile(".", {}, alloc); len(ierrs) == 0 && ip != nil {
 				s.ident_prog = ip
@@ -360,25 +358,21 @@ session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cf
 				jq.destroy_program(ip)
 			}
 		}
-		if (sp_h.kind == .Stream || sp_h.kind == .Collect || (sp_h.kind == .Length && sp_h.has_each)) && (!sp_h.has_each || plan.each_body != nil) {
-			if sp_h.has_each {
+		if has_each {
+			if each_from_body {
 				s.each_prog = clone_jq_program_body(s, prog, plan.each_body, alloc)
 			} else if s.ident_prog != nil {
 				s.each_prog = clone_jq_program_shallow(s, s.ident_prog, alloc)
 			}
-		} else if need_fold_each && s.ident_prog != nil {
-			s.each_prog = clone_jq_program_shallow(s, s.ident_prog, alloc)
 		}
 		if sp_h.kind == .Collect {
-			if sp_h.has_tail && plan.tail_body != nil {
+			if tail_from_body {
 				s.tail_prog = clone_jq_program_body(s, prog, plan.tail_body, alloc)
 			} else if s.ident_prog != nil {
 				s.tail_prog = clone_jq_program_shallow(s, s.ident_prog, alloc)
 			}
 		}
-		fold_pred := fold_h.kind == .Count_If && !query.conditional_has_fast_pred(fold_h.pred)
-		cond_pred := plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)
-		if (cond_pred || fold_pred) && plan.pred_body != nil {
+		if has_pred {
 			s.pred_prog = clone_jq_program_body(s, prog, plan.pred_body, alloc)
 			s.pred_is_fold = fold_pred
 		}
@@ -467,6 +461,17 @@ session_discard_from :: proc(s: ^Query_Session, discard_file_idx: int, discard_f
 	}
 }
 
+@(private)
+session_set_merge_err_locked :: proc(s: ^Query_Session, key: Order_Key, ee: engine.Exec_Error, qkind: Query_Error, err_msg, halt_msg: string, has_halt: bool, halt_code: int) {
+	m := &s.merge
+	m.has_err, m.err_key, m.err_kind, m.err_query_kind = true, key, ee, qkind
+	if m.err_msg != "" { delete(m.err_msg, s.locked_alloc); m.err_msg = "" }
+	if err_msg != "" { m.err_msg = strings.clone(err_msg, s.locked_alloc) }
+	if m.halt_msg != "" { delete(m.halt_msg, s.locked_alloc); m.halt_msg = "" }
+	if halt_msg != "" { m.halt_msg = strings.clone(halt_msg, s.locked_alloc) }
+	if has_halt { m.halt_code = halt_code }
+}
+
 session_merge_outcome :: proc(s: ^Query_Session, w: ^Query_Worker, key: Order_Key, ee: engine.Exec_Error, count_e := true, rec_failed := false, rec_hi: u64 = 0) {
 	if ee == .Tainted { return }
 	sync.mutex_guard(&s.merge_lock)
@@ -481,16 +486,13 @@ session_merge_outcome :: proc(s: ^Query_Session, w: ^Query_Worker, key: Order_Ke
 				m.has_last, m.last_key, m.last_falsy = true, key, w.last_falsy
 			}
 		}
+		if !rec_failed && (ee == .None || ee == .Stopped) && m.has_err && m.err_kind == .Failed && m.err_query_kind == .Failed && order_key_lt(m.err_key, key) {
+			session_clear_merge_err(s)
+		}
 	}
-	if w.nul_err { m.nul_err = true }
 	if w.cancelled { m.cancelled = true }
 	if ee != .None && ee != .Stopped && (!m.has_err || order_key_lt(key, m.err_key)) {
-		m.has_err, m.err_key, m.err_kind, m.err_query_kind = true, key, ee, w.err_query_kind
-		if m.err_msg != "" { delete(m.err_msg, s.locked_alloc); m.err_msg = "" }
-		if w.err_msg != "" { m.err_msg = strings.clone(w.err_msg, s.locked_alloc) }
-		if m.halt_msg != "" { delete(m.halt_msg, s.locked_alloc); m.halt_msg = "" }
-		if w.halt_msg != "" { m.halt_msg = strings.clone(w.halt_msg, s.locked_alloc) }
-		if w.has_halt { m.halt_code = w.halt_code }
+		session_set_merge_err_locked(s, key, ee, w.err_query_kind, w.err_msg, w.halt_msg, w.has_halt, w.halt_code)
 	}
 }
 
@@ -580,6 +582,17 @@ emit_session_value :: proc(
 		return s.hooks.value_emit(s.hooks.ctx, w, v, meta, emit, norm_path, allow_tabular, compact_override)
 	}
 	return emit_compact_json_value(w, v, emit)
+}
+
+@(private)
+eval_bridge_sink :: #force_inline proc(d: rawptr, val: query.Value, norm_path: string, $count_before: bool) -> bool {
+	b := (^Eval_Bridge)(d)
+	defer query.release(&b.w.h, val)
+	if err := emit_bridge_value(b.w, val, b.meta, b.emit, norm_path, true, false, count_before = count_before); err != .None {
+		b.err = err
+		return false
+	}
+	return true
 }
 
 @(private)

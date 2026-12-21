@@ -46,17 +46,17 @@ Demand_Path :: struct {
 	steps: []tape.Step,
 	grain: tape.Grain,
 	limit: int,    // 0 for all answers
-	attr:  string, // optional XML attribute name accessed on the reached value (e.g. `.&id` for static filter checking)
+	attr:  string, // optional XML attribute name accessed on the reached value (`static_paths`-only; ignored by `Need` and `finalize_source_demand`)
 }
 
 // What a program reads of one input source.
 Source_Demand :: struct {
-	mode:      Demand_Mode,
 	demand:    tape.Demand,
 	paths:     []Demand_Path,
+	allocator: runtime.Allocator,
+	mode:      Demand_Mode,
 	facts:     bool,
 	reason:    Whole_Reason,
-	allocator: runtime.Allocator,
 }
 
 // Hint 1: filter over the elements of an array reached by `prefix`.
@@ -119,11 +119,11 @@ Simple_Compare :: struct {
 
 // Direct numeric comparison predicate over tabular text cells (`select(.col | tonumber <op> <num>)`).
 Numeric_Pred :: struct {
-	active:     bool,
 	field:      string, // borrowed from the program AST
-	op:         Compare_Op,
 	rhs_i64:    i64,
 	rhs_f64:    f64,
+	op:         Compare_Op,
+	active:     bool,
 	rhs_is_int: bool,
 }
 
@@ -186,21 +186,17 @@ clone_cond_ops :: proc(ops: []Cond_Op, allocator: runtime.Allocator) -> (out: []
 		return nil, nil
 	}
 	out = make([]Cond_Op, len(ops), allocator) or_return
+	built := 0
+	defer if err != nil {
+		for j in 0 ..< built {
+			delete(out[j].cmp.path, allocator)
+		}
+		delete(out, allocator)
+	}
 	for op, i in ops {
 		out[i] = op
-		if len(op.cmp.path) > 0 {
-			cloned, cerr := slice.clone(op.cmp.path, allocator)
-			if cerr != nil {
-				for j in 0 ..< i {
-					delete(out[j].cmp.path, allocator)
-				}
-				delete(out, allocator)
-				return nil, cerr
-			}
-			out[i].cmp.path = cloned
-		} else {
-			out[i].cmp.path = nil
-		}
+		out[i].cmp.path = slice.clone(op.cmp.path, allocator) or_return if len(op.cmp.path) > 0 else nil
+		built = i + 1
 	}
 	return out, nil
 }
@@ -224,52 +220,25 @@ clone_projection_fields :: proc(fields: []Projection_Field, allocator: runtime.A
 		return nil, nil
 	}
 	out = make([]Projection_Field, len(fields), allocator) or_return
-	for f, i in fields {
-		cloned: []tape.Step
-		if len(f.path) > 0 {
-			cerr: runtime.Allocator_Error
-			cloned, cerr = slice.clone(f.path, allocator)
-			if cerr != nil {
-				for j in 0 ..< i {
-					delete(out[j].path, allocator)
-				}
-				delete(out, allocator)
-				return nil, cerr
-			}
+	built := 0
+	defer if err != nil {
+		for j in 0 ..< built {
+			delete(out[j].path, allocator)
 		}
+		delete(out, allocator)
+	}
+	for f, i in fields {
+		cloned := slice.clone(f.path, allocator) or_return if len(f.path) > 0 else nil
 		out[i] = {key = f.key, path = cloned, ci = f.ci}
+		built = i + 1
 	}
 	return out, nil
-}
-
-// Whether every step in `steps` is a static `Name`, non-negative `Index`, or non-negative `Slice`.
-steps_static_nonneg :: proc "contextless" (steps: []tape.Step) -> bool {
-	for step in steps {
-		#partial switch s in step {
-		case tape.Name:
-		case tape.Index:
-			if s < 0 {
-				return false
-			}
-		case tape.Slice:
-			if s.lo < 0 {
-				return false
-			}
-			if hi, has_hi := s.hi.?; has_hi && hi < 0 {
-				return false
-			}
-		case:
-			return false
-		}
-	}
-	return true
 }
 
 // Conjunctive top-level scalar column filter (`col <op> literal`) for columnar RowGroup/RecordBatch pruning.
 Column_Pred :: struct {
 	column:         string, // borrowed top-level column name
 	op:             Compare_Op,
-	sql_nulls:      bool,
 	strict_columns: bool,
 	ci:             bool,
 	literal:        Value,  // borrowed scalar constant from the program
@@ -324,13 +293,13 @@ Fold_Source :: enum u8 {
 Fold_Hint :: struct {
 	kind:            Fold_Kind,
 	source:          Fold_Source,
+	has_tail:        bool,                 // true when caller post-processes the total (e.g. SQL `SELECT COUNT(*) AS n`)
+	absent_on_empty: bool,                 // `.First_If`: skip emission instead of emitting null when no element matches
+	slurp_only:      bool,                 // source is `inputs`, which is populated only when slurping
 	prefix:          []tape.Step,          // for `.Array_Prefix`
 	field_path:      []tape.Step,          // optional per-element path for `.Sum`/`.Avg`/`.Min`/`.Max` (empty = whole element)
 	index:           i64,                  // for `.Index` (`>= 0`)
 	pred:            ^Conditional_Whole,   // allocated in `Plan.allocator` only for `.Count_If` / `.First_If`
-	has_tail:        bool,                 // true when caller post-processes the total (e.g. SQL `SELECT COUNT(*) AS n`)
-	absent_on_empty: bool,                 // `.First_If`: skip emission instead of emitting null when no element matches
-	slurp_only:      bool,                 // source is `inputs`, which is populated only when slurping
 }
 
 Hints :: struct {
@@ -363,16 +332,30 @@ Plan :: struct {
 }
 
 // Returns the broader of grains `a` and `b` (`.Whole` > `.Keys` > `.Exists`).
+@(private)
 broader_grain :: #force_inline proc "contextless" (a, b: tape.Grain) -> tape.Grain {
 	return a if u8(a) < u8(b) else b
 }
 
 // Merges two path limits (0 = unlimited wins; otherwise the larger count).
+@(private)
 merge_limit :: #force_inline proc "contextless" (a, b: int) -> int {
 	if a == 0 || b == 0 {
 		return 0
 	}
 	return max(a, b)
+}
+
+@(private)
+merge_path_into :: proc "contextless" (paths: []Demand_Path, p: Demand_Path) -> bool {
+	for &k in paths {
+		if tape.steps_equal(k.steps, p.steps) {
+			k.grain = broader_grain(k.grain, p.grain)
+			k.limit = merge_limit(k.limit, p.limit)
+			return true
+		}
+	}
+	return false
 }
 
 // A whole-document demand with `reason`.
@@ -387,16 +370,17 @@ clone_demand_paths :: proc(src: []Demand_Path, allocator: runtime.Allocator) -> 
 		return nil, nil
 	}
 	out := make([]Demand_Path, len(src), allocator) or_return
-	for p, i in src {
-		cloned, cerr := slice.clone(p.steps, allocator)
-		if cerr != nil {
-			for j in 0 ..< i {
-				delete(out[j].steps, allocator)
-			}
-			delete(out, allocator)
-			return nil, cerr
+	built := 0
+	defer if err != nil {
+		for j in 0 ..< built {
+			delete(out[j].steps, allocator)
 		}
+		delete(out, allocator)
+	}
+	for p, i in src {
+		cloned := slice.clone(p.steps, allocator) or_return
 		out[i] = {steps = cloned, grain = p.grain, limit = p.limit, attr = p.attr}
+		built = i + 1
 	}
 	return out, nil
 }
@@ -443,16 +427,7 @@ finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: run
 		if len(p.steps) == 0 && p.grain == .Whole && p.limit == 0 {
 			return whole_demand(facts, .Identity)
 		}
-		merged := false
-		for &k in kept {
-			if tape.steps_equal(k.steps, p.steps) {
-				k.grain = broader_grain(k.grain, p.grain)
-				k.limit = merge_limit(k.limit, p.limit)
-				merged = true
-				break
-			}
-		}
-		if !merged {
+		if !merge_path_into(kept[:], p) {
 			if _, aerr := append(&kept, p); aerr != nil {
 				return whole_demand(facts, .Too_Wide)
 			}
@@ -490,6 +465,11 @@ finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: run
 	if shallow_all_too_wide(norm) {
 		return whole_demand(facts, .Too_Wide)
 	}
+	return compile_demand_paths(norm, facts, allocator)
+}
+
+@(private = "file")
+compile_demand_paths :: proc(norm: []Demand_Path, facts: bool, allocator: runtime.Allocator) -> Source_Demand {
 	out_paths, err1 := make([]Demand_Path, len(norm), allocator)
 	raw_steps, err2 := make([][]tape.Step, len(norm), allocator)
 	grains, err3 := make([]tape.Grain, len(norm), allocator)
@@ -535,6 +515,17 @@ finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: run
 	}
 }
 
+// Clones a `Source_Demand` into `allocator` (copying path steps directly when already normalized `.Partial`).
+clone_source_demand :: proc(src: Source_Demand, allocator: runtime.Allocator) -> Source_Demand {
+	if src.mode == .Partial {
+		if len(src.paths) == 0 {
+			return {mode = .None, facts = src.facts, allocator = allocator}
+		}
+		return compile_demand_paths(src.paths, src.facts, allocator)
+	}
+	return {mode = src.mode, facts = src.facts, reason = src.reason, allocator = allocator}
+}
+
 destroy_demand_paths :: proc(paths: []Demand_Path, allocator: runtime.Allocator) {
 	for p in paths {
 		delete(p.steps, allocator)
@@ -543,9 +534,7 @@ destroy_demand_paths :: proc(paths: []Demand_Path, allocator: runtime.Allocator)
 }
 
 destroy_source_demand :: proc(s: ^Source_Demand) {
-	if s.demand.nodes != nil {
-		tape.destroy_demand(&s.demand)
-	}
+	tape.destroy_demand(&s.demand)
 	destroy_demand_paths(s.paths, s.allocator)
 	s^ = {}
 }
@@ -616,7 +605,7 @@ aux_named_for :: proc "contextless" (p: ^Plan, name: string) -> (^Named_Demand, 
 
 // Installs `entries` into `p.aux` using `p.allocator`, which the caller sets first, freeing any previous `p.aux`.
 // The names are cloned and each demand is moved: on success the plan owns the demands, on failure the caller still does
-// and `p.aux` is nil.
+// and `p.aux` is nil. `entries` must not alias `p.aux`.
 set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_Error {
 	if p == nil {
 		return nil
@@ -689,7 +678,7 @@ shallow_all_too_wide :: proc "contextless" (paths: []Demand_Path) -> bool {
 		return false
 	}
 	for p in paths {
-		if p.limit > 0 || p.grain == .Keys {
+		if p.limit > 0 || p.grain != .Whole {
 			return false
 		}
 		last_all := -1

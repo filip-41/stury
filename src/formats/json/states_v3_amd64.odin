@@ -7,7 +7,7 @@ import "stury:lib/core/tape"
 
 // AVX2 / BMI2 (`.V3`) specializations of the walk's hot states, entered once at `enter` / `enter_member` when
 // `!LAX && w.tier == .V3`. Each is a thin `#force_no_inline` wrapper carrying `kernel.FEATURES[.V3]` around the shared
-// `#force_inline` `do_*` body, matching `tier_check.py`'s `json::\w+_v3:` root pattern.
+// `#force_inline` `do_*` body, matching `tier_check.py`'s `json::(?:\[[^\]]+\]::)?\w+_v3(?::|$)` root pattern.
 
 @(private, enable_target_feature = kernel.FEATURES[.V3])
 st_value_v3 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {

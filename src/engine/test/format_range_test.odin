@@ -39,48 +39,19 @@ format_range_inferred_indent_and_crlf :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	ta: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&ta, context.allocator)
-	defer {
-		testing.expect_value(t, len(ta.allocation_map), 0)
-		testing.expect_value(t, len(ta.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&ta)
-	}
-	a := mem.tracking_allocator(&ta)
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
 
 	// 1. JSONC with tab indentation (infers `\t` even when wopts has indent=2).
-	{
-		src := "{\n\t\"keep\":   [1,  2],\n\t\"fmt\": {\"a\":1,\"b\":2},\n\t\"tail\":   true\n}\n"
-		want := "{\n\t\"keep\":   [1,  2],\n\t\"fmt\": {\n\t\t\"a\": 1,\n\t\t\"b\": 2\n\t},\n\t\"tail\":   true\n}\n"
-		expect_range_fmt(t, json.Spec.Jsonc, src, {3, 1, 3, 21}, want, alloc = a)
-	}
-
+	expect_range_fmt(t, json.Spec.Jsonc, "{\n\t\"keep\":   [1,  2],\n\t\"fmt\": {\"a\":1,\"b\":2},\n\t\"tail\":   true\n}\n", {3, 1, 3, 21}, "{\n\t\"keep\":   [1,  2],\n\t\"fmt\": {\n\t\t\"a\": 1,\n\t\t\"b\": 2\n\t},\n\t\"tail\":   true\n}\n", alloc = a)
 	// 2. JSON5 with 4-space indentation + CRLF (`\r\n`).
-	{
-		src := "{\r\n    'keep':   [1,  2],\r\n    'fmt': {'a':1,'b':2},\r\n    'tail':   true\r\n}\r\n"
-		want := "{\r\n    'keep':   [1,  2],\r\n    'fmt': {\r\n        'a': 1,\r\n        'b': 2\r\n    },\r\n    'tail':   true\r\n}\r\n"
-		expect_range_fmt(t, json.Spec.Json5, src, {3, 1, 3, 25}, want, alloc = a)
-	}
-
+	expect_range_fmt(t, json.Spec.Json5, "{\r\n    'keep':   [1,  2],\r\n    'fmt': {'a':1,'b':2},\r\n    'tail':   true\r\n}\r\n", {3, 1, 3, 25}, "{\r\n    'keep':   [1,  2],\r\n    'fmt': {\r\n        'a': 1,\r\n        'b': 2\r\n    },\r\n    'tail':   true\r\n}\r\n", alloc = a)
 	// 3. YAML with 4-space block indentation + CRLF.
-	{
-		src := "keep:\r\n    x:   1\r\n    y:   2\r\nfmt:\r\n  b:   2\r\n  a:   1\r\n"
-		want := "keep:\r\n    x:   1\r\n    y:   2\r\nfmt:\r\n    a: 1\r\n    b: 2\r\n"
-		expect_range_fmt(t, yaml.Spec.Yaml_1_2, src, {4, 1, 6, 9}, want, wopts = {indent = 2, sort_keys = true}, alloc = a)
-	}
-
+	expect_range_fmt(t, yaml.Spec.Yaml_1_2, "keep:\r\n    x:   1\r\n    y:   2\r\nfmt:\r\n  b:   2\r\n  a:   1\r\n", {4, 1, 6, 9}, "keep:\r\n    x:   1\r\n    y:   2\r\nfmt:\r\n    a: 1\r\n    b: 2\r\n", wopts = {indent = 2, sort_keys = true}, alloc = a)
 	// 4. TOML multiline array with 4-space indent and CRLF.
-	{
-		src := "keep = [\r\n    1,\r\n    2,\r\n]\r\nfmt = [\r\n  3,\r\n  4\r\n]\r\n"
-		want := "keep = [\r\n    1,\r\n    2,\r\n]\r\nfmt = [\r\n    3,\r\n    4,\r\n]\r\n"
-		expect_range_fmt(t, toml.Spec.Toml_1_1, src, {5, 1, 8, 2}, want, alloc = a)
-	}
-
+	expect_range_fmt(t, toml.Spec.Toml_1_1, "keep = [\r\n    1,\r\n    2,\r\n]\r\nfmt = [\r\n  3,\r\n  4\r\n]\r\n", {5, 1, 8, 2}, "keep = [\r\n    1,\r\n    2,\r\n]\r\nfmt = [\r\n    3,\r\n    4,\r\n]\r\n", alloc = a)
 	// 5. HCL with tab indentation + CRLF inside block and on full labeled block.
-	{
-		src := "resource \"aws_s3\" \"b\" {\r\n\tkeep   =   1\r\n\tfmt={a=1,b=2}\r\n}\r\n"
-		want := "resource \"aws_s3\" \"b\" {\r\n\tkeep   =   1\r\n\tfmt = {\r\n\t\ta = 1\r\n\t\tb = 2\r\n\t}\r\n}\r\n"
-		expect_range_fmt(t, hcl.Spec.Hcl, src, {3, 1, 3, 16}, want, alloc = a)
-	}
+	expect_range_fmt(t, hcl.Spec.Hcl, "resource \"aws_s3\" \"b\" {\r\n\tkeep   =   1\r\n\tfmt={a=1,b=2}\r\n}\r\n", {3, 1, 3, 16}, "resource \"aws_s3\" \"b\" {\r\n\tkeep   =   1\r\n\tfmt = {\r\n\t\ta = 1\r\n\t\tb = 2\r\n\t}\r\n}\r\n", alloc = a)
 }
 
 @(test)
@@ -88,41 +59,17 @@ format_range_quotes_radix_trailing_and_yaml_safety :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	ta: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&ta, context.allocator)
-	defer {
-		testing.expect_value(t, len(ta.allocation_map), 0)
-		testing.expect_value(t, len(ta.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&ta)
-	}
-	a := mem.tracking_allocator(&ta)
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
 
 	// 1. JSON5: infers single quotes for strings & bare keys + trailing comma + preserves hex radix.
-	{
-		src := "{\n  keep: 'alpha',\n  other: 'beta',\n  list: [\n    1,\n    2,\n  ],\n  fmt: {\"str\": \"hello\", \"hex\": 0xDEAD},\n}\n"
-		want := "{\n  keep: 'alpha',\n  other: 'beta',\n  list: [\n    1,\n    2,\n  ],\n  fmt: {\n    str: 'hello',\n    hex: 0xDEAD,\n  },\n}\n"
-		expect_range_fmt(t, json.Spec.Json5, src, {8, 1, 8, 41}, want, alloc = a)
-	}
-
+	expect_range_fmt(t, json.Spec.Json5, "{\n  keep: 'alpha',\n  other: 'beta',\n  list: [\n    1,\n    2,\n  ],\n  fmt: {\"str\": \"hello\", \"hex\": 0xDEAD},\n}\n", {8, 1, 8, 41}, "{\n  keep: 'alpha',\n  other: 'beta',\n  list: [\n    1,\n    2,\n  ],\n  fmt: {\n    str: 'hello',\n    hex: 0xDEAD,\n  },\n}\n", alloc = a)
 	// 2. JSONC: infers trailing comma when untouched container siblings use trailing commas.
-	{
-		src := "{\n  \"keep\": [\n    1,\n    2,\n  ],\n  \"fmt\": {\"a\":1,\"b\":2}\n}\n"
-		want := "{\n  \"keep\": [\n    1,\n    2,\n  ],\n  \"fmt\": {\n    \"a\": 1,\n    \"b\": 2,\n  },\n}\n"
-		expect_range_fmt(t, json.Spec.Jsonc, src, {6, 1, 6, 23}, want, alloc = a)
-	}
-
+	expect_range_fmt(t, json.Spec.Jsonc, "{\n  \"keep\": [\n    1,\n    2,\n  ],\n  \"fmt\": {\"a\":1,\"b\":2}\n}\n", {6, 1, 6, 23}, "{\n  \"keep\": [\n    1,\n    2,\n  ],\n  \"fmt\": {\n    \"a\": 1,\n    \"b\": 2,\n  },\n}\n", alloc = a)
 	// 3. Strict JSON: NEVER emits trailing commas.
-	{
-		src := "{\n  \"keep\":   [1,  2],\n  \"fmt\": {\"a\":1,\"b\":2}\n}\n"
-		want := "{\n  \"keep\":   [1,  2],\n  \"fmt\": {\n    \"a\": 1,\n    \"b\": 2\n  }\n}\n"
-		expect_range_fmt(t, json.Spec.Json, src, {3, 1, 3, 23}, want, alloc = a)
-	}
-
+	expect_range_fmt(t, json.Spec.Json, "{\n  \"keep\":   [1,  2],\n  \"fmt\": {\"a\":1,\"b\":2}\n}\n", {3, 1, 3, 23}, "{\n  \"keep\":   [1,  2],\n  \"fmt\": {\n    \"a\": 1,\n    \"b\": 2\n  }\n}\n", alloc = a)
 	// 4. YAML single-quote inference + safety upgrade on newline string (`"l1\nl2"` upgrades to double quotes).
-	{
-		src := "keep: 'alpha'\nother: 'beta'\nfmt: {s1: \"hello\", s2: \"it's\", s3: \"l1\\nl2\", hex: 0x1A}\n"
-		want := "keep: 'alpha'\nother: 'beta'\nfmt: {s1: 'hello', s2: 'it''s', s3: \"l1\\nl2\", hex: 0x1A}\n"
-		expect_range_fmt(t, yaml.Spec.Yaml_1_2, src, {3, 1, 3, 60}, want, alloc = a)
-	}
+	expect_range_fmt(t, yaml.Spec.Yaml_1_2, "keep: 'alpha'\nother: 'beta'\nfmt: {s1: \"hello\", s2: \"it's\", s3: \"l1\\nl2\", hex: 0x1A}\n", {3, 1, 3, 60}, "keep: 'alpha'\nother: 'beta'\nfmt: {s1: 'hello', s2: 'it''s', s3: \"l1\\nl2\", hex: 0x1A}\n", alloc = a)
 
 	// 5. YAML plain-quote inference MUST preserve safety quoting on `yes`/`no`/`on`/`off`/`1.10`/`2024-01-01`/flow indicators.
 	{
@@ -198,13 +145,8 @@ format_range_alignment_siblings_and_envelope_isolation :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	ta: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&ta, context.allocator)
-	defer {
-		testing.expect_value(t, len(ta.allocation_map), 0)
-		testing.expect_value(t, len(ta.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&ta)
-	}
-	a := mem.tracking_allocator(&ta)
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
 
 	// 1. Contiguous alignment runs in TOML, HCL, YAML, and INI (plus blank-line run boundary check).
 	{
@@ -309,13 +251,8 @@ format_range_scale_and_edge_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	ta: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&ta, context.allocator)
-	defer {
-		testing.expect_value(t, len(ta.allocation_map), 0)
-		testing.expect_value(t, len(ta.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&ta)
-	}
-	a := mem.tracking_allocator(&ta)
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
 
 	// 1. Comma + inline comment on non-last member must preserve comma and never duplicate inline comment.
 	{
@@ -418,13 +355,8 @@ format_range_quote_heredoc_and_fact_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	ta: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&ta, context.allocator)
-	defer {
-		testing.expect_value(t, len(ta.allocation_map), 0)
-		testing.expect_value(t, len(ta.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&ta)
-	}
-	a := mem.tracking_allocator(&ta)
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
 
 	// 1. YAML & TOML flow wrapping across commas inside escaped '' / literal \ strings + tab step default.
 	{
@@ -463,6 +395,15 @@ format_range_quote_heredoc_and_fact_edge_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, frerr, engine.Range_Error_Kind.None)
 		testing.expect_value(t, fferr, nil)
 		testing.expect(t, strings.contains(string(out_f), "\"a, b\": 1"), string(out_f))
+		// G252-F01 / G259-F02: YAML plain-scalar content quotes preserved & flow root normalized.
+		yp := "a: 'x'\nb: c, \"d\"\nc: arr [ \"x\" ]\nd: a - \"b\"\n"
+		out_p, _, prr, pfr := engine.format_range(transmute([]u8)yp, yaml.Spec.Yaml_1_2, {2, 1, 4, 12}, {}, {indent = 2}, a)
+		defer delete(out_p, a)
+		testing.expect(t, prr == .None && pfr == nil && strings.contains(string(out_p), "b: c, \"d\"") && strings.contains(string(out_p), "arr [ \"x\" ]") && strings.contains(string(out_p), "a - \"b\""), string(out_p))
+		yf := "{a: 'x', b: \"y\"}\n"
+		out_fr, _, frr, ffr := engine.format_range(transmute([]u8)yf, yaml.Spec.Yaml_1_2, {1, 10, 1, 16}, {}, {}, a)
+		defer delete(out_fr, a)
+		testing.expect(t, frr == .None && ffr == nil && strings.contains(string(out_fr), "'y'"), string(out_fr))
 	}
 
 	// 3. TOML 4/5-quote multiline strings & ascii non-ASCII key escaping + HCL heredoc / template trailing commas.

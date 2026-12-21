@@ -2,7 +2,9 @@ package parquet
 
 import "base:runtime"
 import "stury:lib/base/kernel"
+import "stury:lib/base/stack"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Parquet schema tree builder for flat and nested Struct / List (2- and 3-level) / Map / Repeated groups.
 // Computes Dremel `max_def` and `max_rep` levels using an explicit heap-backed stack.
@@ -23,7 +25,6 @@ Schema_Node :: struct {
 	name_invalid_utf8: bool,
 	elem_idx:          int, // index into `File_Meta_Data.schema`
 	def_level:         u32, // node's own max definition level (`def >= def_level` => present/non-null)
-	rep_level:         u32, // node's own max repetition level
 	// For `.List` / `.Map`: definition & repetition levels of the inner repeated wrapper (`list` / `key_value`).
 	inner_def:         u32,
 	inner_rep:         u32,
@@ -33,7 +34,7 @@ Schema_Node :: struct {
 	// Indices into `Schema_Tree.nodes`:
 	// - `.Struct`: struct fields
 	// - `.List`:   1 child (element node)
-	// - `.Map`:    2 children (`[0]` = key node, `[1]` = value node)
+	// - `.Map`:    1 or 2 children (`[0]` = key node, optional `[1]` = value node)
 	// - `.Repeated`: 1 child (the inner single element node)
 	children:          []int,
 	map_str_keys:      bool, // true when `.Map` key is a UTF-8 string leaf
@@ -41,11 +42,9 @@ Schema_Node :: struct {
 
 @(private)
 Leaf_Info :: struct {
-	elem:     ^Schema_Element,
-	elem_idx: int,
-	max_def:  u32,
-	max_rep:  u32,
-	top_col:  int, // index among root's top-level columns
+	elem:    ^Schema_Element,
+	max_def: u32,
+	max_rep: u32,
 }
 
 @(private)
@@ -71,6 +70,12 @@ destroy_schema_tree :: proc(t: ^Schema_Tree) {
 	t^ = {}
 }
 
+@(private = "file", rodata)
+FLBA_DECIMAL_MAX_PREC := [33]u8{
+	0, 2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38, 40,
+	43, 45, 47, 50, 52, 55, 57, 59, 62, 64, 67, 69, 71, 74, 76,
+}
+
 @(private = "file", require_results)
 validate_meta_rows :: proc "contextless" (meta: ^File_Meta_Data, n_leaves: int) -> tape.Error {
 	sum := i64(0)
@@ -89,14 +94,114 @@ validate_meta_rows :: proc "contextless" (meta: ^File_Meta_Data, n_leaves: int) 
 	return nil
 }
 
+@(private = "file")
+Parse_Frame :: struct {
+	node_idx:              int,
+	elem_idx:              int,
+	parent_node_idx:       int,
+	parent_slot:           int,
+	next_child:            int,
+	n_children:            int,
+	child_def:             u32,
+	child_rep:             u32,
+	cur_def:               u32,
+	cur_rep:               u32,
+	depth:                 u64,
+	suppress_self_repeat:  bool,
+	child_suppress_repeat: bool,
+}
+
+@(private = "file", require_results)
+wrap_repeated :: proc(
+	nodes_dyn: ^[dynamic]Schema_Node,
+	se: ^Schema_Element,
+	elem_idx: int,
+	inner_idx: int,
+	def_l, rep_l: u32,
+	leaf_lo, leaf_hi: int,
+	schema_tolerated: bool,
+	a: runtime.Allocator,
+) -> (wrap_idx: int, err: runtime.Allocator_Error) {
+	wch := make([]int, 1, a) or_return
+	wch[0] = inner_idx
+	wrap_idx = len(nodes_dyn^)
+	if _, aerr := append(nodes_dyn, Schema_Node{
+		kind              = .Repeated,
+		name              = se.name,
+		name_invalid_utf8 = schema_elem_invalid_utf8(se.name, schema_tolerated),
+		elem_idx          = elem_idx,
+		def_level         = def_l,
+		inner_def         = def_l,
+		inner_rep         = rep_l,
+		leaf_lo           = leaf_lo,
+		leaf_hi           = leaf_hi,
+		children          = wch,
+	}); aerr != nil {
+		delete(wch, a)
+		return 0, aerr
+	}
+	return wrap_idx, nil
+}
+
+@(private = "file", require_results)
+open_group_node :: proc(
+	nodes_dyn: ^[dynamic]Schema_Node,
+	st: ^stack.Small_Stack(Parse_Frame, 16),
+	kind: Node_Kind,
+	se: ^Schema_Element,
+	elem_idx: int,
+	parent_node_idx, parent_slot: int,
+	n_children: int,
+	cur_def, cur_rep, child_def, child_rep, inner_def, inner_rep: u32,
+	leaf_lo: int,
+	depth: u64,
+	suppress_self, child_suppress: bool,
+	schema_tolerated: bool,
+	a: runtime.Allocator,
+) -> runtime.Allocator_Error {
+	ch := make([]int, n_children, a) or_return
+	node_idx := len(nodes_dyn^)
+	if _, aerr := append(nodes_dyn, Schema_Node{
+		kind              = kind,
+		name              = se.name,
+		name_invalid_utf8 = schema_elem_invalid_utf8(se.name, schema_tolerated),
+		elem_idx          = elem_idx,
+		def_level         = cur_def,
+		inner_def         = inner_def,
+		inner_rep         = inner_rep,
+		leaf_lo           = leaf_lo,
+		children          = ch,
+	}); aerr != nil {
+		delete(ch, a)
+		return aerr
+	}
+	return stack.push_dyn(st, Parse_Frame{
+		node_idx              = node_idx,
+		elem_idx              = elem_idx,
+		parent_node_idx       = parent_node_idx,
+		parent_slot           = parent_slot,
+		n_children            = n_children,
+		child_def             = child_def,
+		child_rep             = child_rep,
+		cur_def               = cur_def,
+		cur_rep               = cur_rep,
+		depth                 = depth,
+		suppress_self_repeat  = suppress_self,
+		child_suppress_repeat = child_suppress,
+	}, a, true)
+}
+
 @(private, require_results)
 build_schema_tree :: proc(
 	meta: ^File_Meta_Data,
 	max_depth: u64,
 	allocator: runtime.Allocator,
+	schema_tolerated := false,
+	steps: ^u64 = nil,
+	max_steps: u64 = 0,
 ) -> (tree: Schema_Tree, err: tape.Error) {
 	schema := meta.schema
-	if len(schema) == 0 || !schema[0].has_children || schema[0].num_children < 0 {
+	if len(schema) == 0 || !schema[0].has_children || schema[0].num_children < 0 || schema[0].has_type {
 		return {}, fault_at(0, .Bad_Schema)
 	}
 	root_n := int(schema[0].num_children)
@@ -106,89 +211,22 @@ build_schema_tree :: proc(
 
 	nodes_dyn := make([dynamic]Schema_Node, allocator)
 	leaves_dyn := make([dynamic]Leaf_Info, allocator)
+	st: stack.Small_Stack(Parse_Frame, 16)
+	defer delete(st.dyn)
 	defer if err != nil {
 		for &n in nodes_dyn { delete(n.children, allocator) }
 		delete(nodes_dyn)
 		delete(leaves_dyn)
 	}
 
-	Parse_Frame :: struct {
-		node_idx:              int,
-		elem_idx:              int,
-		parent_node_idx:       int,
-		parent_slot:           int,
-		next_child:            int,
-		n_children:            int,
-		child_def:             u32,
-		child_rep:             u32,
-		cur_def:               u32,
-		cur_rep:               u32,
-		top_col:               int,
-		depth:                 u64,
-		suppress_self_repeat:  bool,
-		child_suppress_repeat: bool,
-	}
-
-	small_stack: [16]Parse_Frame = ---
-	small_len := 0
-	spill_stack := make([dynamic]Parse_Frame, allocator)
-	defer delete(spill_stack)
-
-	push_frame :: proc(
-		small: ^[16]Parse_Frame,
-		slen: ^int,
-		spill: ^[dynamic]Parse_Frame,
-		f: Parse_Frame,
-	) -> runtime.Allocator_Error {
-		if len(spill^) == 0 && slen^ < len(small^) {
-			small[slen^] = f
-			slen^ += 1
-			return nil
-		}
-		if len(spill^) == 0 {
-			reserve(spill, slen^ * 2) or_return
-			append(spill, ..small[:slen^]) or_return
-			slen^ = 0
-		}
-		append(spill, f) or_return
-		return nil
-	}
-
-	top_children, cerr := make([]int, root_n, allocator)
-	if cerr != nil {
-		return {}, cerr
-	}
-	if _, aerr := append(&nodes_dyn, Schema_Node{
-		kind              = .Struct,
-		name              = schema[0].name,
-		name_invalid_utf8 = schema[0].name_invalid_utf8,
-		elem_idx          = 0,
-		children          = top_children,
-	}); aerr != nil {
-		delete(top_children, allocator)
-		return {}, aerr
-	}
-	if aerr := push_frame(&small_stack, &small_len, &spill_stack, Parse_Frame{
-		node_idx        = 0,
-		elem_idx        = 0,
-		parent_node_idx = -1,
-		n_children      = root_n,
-		depth           = 0,
-	}); aerr != nil {
-		return {}, aerr
-	}
+	open_group_node(&nodes_dyn, &st, .Struct, &schema[0], 0, -1, 0, root_n, 0, 0, 0, 0, 0, 0, 0, 0, false, false, schema_tolerated, allocator) or_return
 
 	cursor := 1
-	for small_len > 0 || len(spill_stack) > 0 {
-		top := &spill_stack[len(spill_stack) - 1] if len(spill_stack) > 0 else &small_stack[small_len - 1]
+	for stack.len(&st) > 0 {
+		top := stack.top(&st)
 		if top.next_child == top.n_children {
-			// Finish this group frame.
 			frame := top^
-			if len(spill_stack) > 0 {
-				pop(&spill_stack)
-			} else {
-				small_len -= 1
-			}
+			stack.pop(&st)
 			n := &nodes_dyn[frame.node_idx]
 			n.leaf_hi = len(leaves_dyn)
 			if n.kind == .Map {
@@ -199,45 +237,26 @@ build_schema_tree :: proc(
 			if frame.parent_node_idx >= 0 {
 				se := &schema[frame.elem_idx]
 				if n.kind == .Struct && se.repetition == .Repeated && !frame.suppress_self_repeat {
-					wch, wcerr := make([]int, 1, allocator)
-					if wcerr != nil { return {}, wcerr }
-					wch[0] = frame.node_idx
-					wrap_idx := len(nodes_dyn)
-					if _, aerr := append(&nodes_dyn, Schema_Node{
-						kind              = .Repeated,
-						name              = se.name,
-						name_invalid_utf8 = se.name_invalid_utf8,
-						elem_idx          = frame.elem_idx,
-						def_level         = frame.cur_def,
-						rep_level         = frame.cur_rep,
-						inner_def         = frame.cur_def,
-						inner_rep         = frame.cur_rep,
-						leaf_lo           = n.leaf_lo,
-						leaf_hi           = n.leaf_hi,
-						children          = wch,
-					}); aerr != nil {
-						delete(wch, allocator)
-						return {}, aerr
-					}
-					result_idx = wrap_idx
+					result_idx = wrap_repeated(&nodes_dyn, se, frame.elem_idx, frame.node_idx, frame.cur_def, frame.cur_rep, n.leaf_lo, n.leaf_hi, schema_tolerated, allocator) or_return
 				}
 				nodes_dyn[frame.parent_node_idx].children[frame.parent_slot] = result_idx
 			}
 			continue
 		}
 
-		// Parse next child of `top`.
 		slot := top.next_child
 		top.next_child += 1
 		parent_node_idx := top.node_idx
 		parent_def := top.child_def
 		parent_rep := top.child_rep
-		top_col := slot if parent_node_idx == 0 else top.top_col
 		depth := top.depth + 1
 		suppress_self := top.child_suppress_repeat
 
 		if depth > max_depth {
 			return {}, tape.Exceeded{at = 0, kind = .Depth}
+		}
+		if max_steps > 0 && steps != nil {
+			tape.step_charge(steps, max_steps, 1, 0) or_return
 		}
 		if cursor >= len(schema) {
 			return {}, fault_at(0, .Bad_Schema)
@@ -245,6 +264,17 @@ build_schema_tree :: proc(
 		elem_idx := cursor
 		se := &schema[elem_idx]
 		cursor += 1
+
+		if se.has_type && se.has_children {
+			return {}, fault_at(0, .Bad_Schema)
+		}
+		if se.repetition == .None {
+			return {}, fault_at(0, .Bad_Schema)
+		}
+		// MAP key (slot 0 of a .Map node) must be REQUIRED.
+		if nodes_dyn[parent_node_idx].kind == .Map && slot == 0 && se.repetition != .Required {
+			return {}, fault_at(0, .Bad_Schema)
+		}
 
 		cur_def := parent_def
 		cur_rep := parent_rep
@@ -256,35 +286,41 @@ build_schema_tree :: proc(
 		}
 
 		// Primitive leaf node.
-		if se.has_type && !se.has_children {
+		if se.has_type {
 			if is_decimal_col(se) {
 				prec := effective_decimal_precision(se)
 				sc := effective_decimal_scale(se)
-				if prec <= 0 || prec > 76 || sc < -76 || sc > 76 {
+				if prec <= 0 || prec > 76 || sc < 0 || sc > prec {
 					return {}, fault_at(0, .Bad_Schema)
 				}
-				if se.phys_type == .Fixed_Len_Byte_Array && (se.type_length <= 0 || se.type_length > 32) {
+				#partial switch se.phys_type {
+				case .Int32:
+					if prec > 9 { return {}, fault_at(0, .Bad_Schema) }
+				case .Int64:
+					if prec > 18 { return {}, fault_at(0, .Bad_Schema) }
+				case .Byte_Array:
+				case .Fixed_Len_Byte_Array:
+					if se.type_length <= 0 || se.type_length > 32 || prec > i32(FLBA_DECIMAL_MAX_PREC[se.type_length]) {
+						return {}, fault_at(0, .Bad_Schema)
+					}
+				case:
 					return {}, fault_at(0, .Bad_Schema)
 				}
 			}
+			if se.logical.kind == .Uuid && (se.phys_type != .Fixed_Len_Byte_Array || se.type_length != 16) {
+				return {}, fault_at(0, .Bad_Schema)
+			}
 			leaf_idx := len(leaves_dyn)
-			if _, aerr := append(&leaves_dyn, Leaf_Info{
-				elem     = se,
-				elem_idx = elem_idx,
-				max_def  = cur_def,
-				max_rep  = cur_rep,
-				top_col  = top_col,
-			}); aerr != nil {
+			if _, aerr := append(&leaves_dyn, Leaf_Info{elem = se, max_def = cur_def, max_rep = cur_rep}); aerr != nil {
 				return {}, aerr
 			}
 			leaf_node_idx := len(nodes_dyn)
 			if _, aerr := append(&nodes_dyn, Schema_Node{
 				kind              = .Leaf,
 				name              = se.name,
-				name_invalid_utf8 = se.name_invalid_utf8,
+				name_invalid_utf8 = schema_elem_invalid_utf8(se.name, schema_tolerated),
 				elem_idx          = elem_idx,
 				def_level         = cur_def,
-				rep_level         = cur_rep,
 				leaf_lo           = leaf_idx,
 				leaf_hi           = leaf_idx + 1,
 			}); aerr != nil {
@@ -292,27 +328,7 @@ build_schema_tree :: proc(
 			}
 			result_idx := leaf_node_idx
 			if se.repetition == .Repeated && !suppress_self {
-				ch, ch_err := make([]int, 1, allocator)
-				if ch_err != nil { return {}, ch_err }
-				ch[0] = leaf_node_idx
-				wrap_idx := len(nodes_dyn)
-				if _, aerr := append(&nodes_dyn, Schema_Node{
-					kind              = .Repeated,
-					name              = se.name,
-					name_invalid_utf8 = se.name_invalid_utf8,
-					elem_idx          = elem_idx,
-					def_level         = cur_def,
-					rep_level         = cur_rep,
-					inner_def         = cur_def,
-					inner_rep         = cur_rep,
-					leaf_lo           = leaf_idx,
-					leaf_hi           = leaf_idx + 1,
-					children          = ch,
-				}); aerr != nil {
-					delete(ch, allocator)
-					return {}, aerr
-				}
-				result_idx = wrap_idx
+				result_idx = wrap_repeated(&nodes_dyn, se, elem_idx, leaf_node_idx, cur_def, cur_rep, leaf_idx, leaf_idx + 1, schema_tolerated, allocator) or_return
 			}
 			nodes_dyn[parent_node_idx].children[slot] = result_idx
 			continue
@@ -324,10 +340,14 @@ build_schema_tree :: proc(
 		}
 		n_ch := int(se.num_children)
 		leaf_lo := len(leaves_dyn)
+		list_annot := se.logical.kind == .List || se.converted == .List
+		map_annot := se.logical.kind == .Map || se.converted == .Map || se.converted == .Map_Key_Value
+		if list_annot && map_annot {
+			return {}, fault_at(0, .Bad_Schema)
+		}
 
 		// Standard Parquet LIST (3-level or 2-level).
-		is_list := (se.logical.kind == .List || se.converted == .List) && (se.repetition != .Repeated || suppress_self) && n_ch == 1
-		if is_list {
+		if list_annot && (se.repetition != .Repeated || suppress_self) && n_ch == 1 {
 			if cursor >= len(schema) {
 				return {}, fault_at(0, .Bad_Schema)
 			}
@@ -337,128 +357,33 @@ build_schema_tree :: proc(
 				rep_rep := cur_rep + 1
 				// Determine 3-level vs 2-level per Apache Parquet LogicalTypes backwards-compatibility rules.
 				is_three_level := !rep_se.has_type && rep_se.has_children && rep_se.num_children == 1 &&
-					rep_se.name != "array" && !(len(rep_se.name) == len(se.name) + 6 && rep_se.name[:len(se.name)] == se.name && rep_se.name[len(se.name):] == "_tuple")
+					rep_se.name != "array" &&
+					!(len(rep_se.name) == len(se.name) + 6 && rep_se.name[:len(se.name)] == se.name && rep_se.name[len(se.name):] == "_tuple") &&
+					(cursor + 1 >= len(schema) || schema[cursor + 1].repetition != .Repeated)
 				if is_three_level {
-					cursor += 1 // consume repeated wrapper `list`
+					cursor += 1
 				}
-				ch, ch_err := make([]int, 1, allocator)
-				if ch_err != nil { return {}, ch_err }
-				node_idx := len(nodes_dyn)
-				if _, aerr := append(&nodes_dyn, Schema_Node{
-					kind              = .List,
-					name              = se.name,
-					name_invalid_utf8 = se.name_invalid_utf8,
-					elem_idx          = elem_idx,
-					def_level         = cur_def,
-					rep_level         = cur_rep,
-					inner_def         = rep_def,
-					inner_rep         = rep_rep,
-					leaf_lo           = leaf_lo,
-					children          = ch,
-				}); aerr != nil {
-					delete(ch, allocator)
-					return {}, aerr
-				}
-				if aerr := push_frame(&small_stack, &small_len, &spill_stack, Parse_Frame{
-					node_idx              = node_idx,
-					elem_idx              = elem_idx,
-					parent_node_idx       = parent_node_idx,
-					parent_slot           = slot,
-					n_children            = 1,
-					child_def             = rep_def if is_three_level else cur_def,
-					child_rep             = rep_rep if is_three_level else cur_rep,
-					cur_def               = cur_def,
-					cur_rep               = cur_rep,
-					top_col               = top_col,
-					depth                 = depth,
-					suppress_self_repeat  = suppress_self,
-					child_suppress_repeat = !is_three_level,
-				}); aerr != nil {
-					return {}, aerr
-				}
+				c_def := rep_def if is_three_level else cur_def
+				c_rep := rep_rep if is_three_level else cur_rep
+				open_group_node(&nodes_dyn, &st, .List, se, elem_idx, parent_node_idx, slot, 1, cur_def, cur_rep, c_def, c_rep, rep_def, rep_rep, leaf_lo, depth, suppress_self, !is_three_level, schema_tolerated, allocator) or_return
 				continue
 			}
 		}
 
-		// Standard Parquet MAP (`MAP` / `MAP_KEY_VALUE` -> repeated `key_value` group with 2 children: `key`, `value`).
-		is_map := (se.logical.kind == .Map || se.converted == .Map || se.converted == .Map_Key_Value) && (se.repetition != .Repeated || suppress_self) && n_ch == 1
-		if is_map && cursor < len(schema) {
+		// Standard Parquet MAP (`MAP` / `MAP_KEY_VALUE` -> repeated `key_value` group with 1 or 2 children).
+		if map_annot && (se.repetition != .Repeated || suppress_self) && n_ch == 1 && cursor < len(schema) {
 			kv_se := &schema[cursor]
-			if !kv_se.has_type && kv_se.has_children && kv_se.repetition == .Repeated && kv_se.num_children == 2 {
-				cursor += 1 // consume repeated `key_value` group
+			if !kv_se.has_type && kv_se.has_children && kv_se.repetition == .Repeated && (kv_se.num_children == 1 || kv_se.num_children == 2) {
+				cursor += 1
 				kv_def := cur_def + 1
 				kv_rep := cur_rep + 1
-				ch, ch_err := make([]int, 2, allocator)
-				if ch_err != nil { return {}, ch_err }
-				node_idx := len(nodes_dyn)
-				if _, aerr := append(&nodes_dyn, Schema_Node{
-					kind              = .Map,
-					name              = se.name,
-					name_invalid_utf8 = se.name_invalid_utf8,
-					elem_idx          = elem_idx,
-					def_level         = cur_def,
-					rep_level         = cur_rep,
-					inner_def         = kv_def,
-					inner_rep         = kv_rep,
-					leaf_lo           = leaf_lo,
-					children          = ch,
-				}); aerr != nil {
-					delete(ch, allocator)
-					return {}, aerr
-				}
-				if aerr := push_frame(&small_stack, &small_len, &spill_stack, Parse_Frame{
-					node_idx             = node_idx,
-					elem_idx             = elem_idx,
-					parent_node_idx      = parent_node_idx,
-					parent_slot          = slot,
-					n_children           = 2,
-					child_def            = kv_def,
-					child_rep            = kv_rep,
-					cur_def              = cur_def,
-					cur_rep              = cur_rep,
-					top_col              = top_col,
-					depth                = depth,
-					suppress_self_repeat = suppress_self,
-				}); aerr != nil {
-					return {}, aerr
-				}
+				open_group_node(&nodes_dyn, &st, .Map, se, elem_idx, parent_node_idx, slot, int(kv_se.num_children), cur_def, cur_rep, kv_def, kv_rep, kv_def, kv_rep, leaf_lo, depth, suppress_self, false, schema_tolerated, allocator) or_return
 				continue
 			}
 		}
 
 		// Struct group (optionally wrapped in `.Repeated` on frame close if `repetition == .Repeated`).
-		ch, ch_err := make([]int, n_ch, allocator)
-		if ch_err != nil { return {}, ch_err }
-		struct_idx := len(nodes_dyn)
-		if _, aerr := append(&nodes_dyn, Schema_Node{
-			kind              = .Struct,
-			name              = se.name,
-			name_invalid_utf8 = se.name_invalid_utf8,
-			elem_idx          = elem_idx,
-			def_level         = cur_def,
-			rep_level         = cur_rep,
-			leaf_lo           = leaf_lo,
-			children          = ch,
-		}); aerr != nil {
-			delete(ch, allocator)
-			return {}, aerr
-		}
-		if aerr := push_frame(&small_stack, &small_len, &spill_stack, Parse_Frame{
-			node_idx             = struct_idx,
-			elem_idx             = elem_idx,
-			parent_node_idx      = parent_node_idx,
-			parent_slot          = slot,
-			n_children           = n_ch,
-			child_def            = cur_def,
-			child_rep            = cur_rep,
-			cur_def              = cur_def,
-			cur_rep              = cur_rep,
-			top_col              = top_col,
-			depth                = depth,
-			suppress_self_repeat = suppress_self,
-		}); aerr != nil {
-			return {}, aerr
-		}
+		open_group_node(&nodes_dyn, &st, .Struct, se, elem_idx, parent_node_idx, slot, n_ch, cur_def, cur_rep, cur_def, cur_rep, 0, 0, leaf_lo, depth, suppress_self, false, schema_tolerated, allocator) or_return
 	}
 
 	if cursor != len(schema) {
@@ -496,13 +421,15 @@ check_schema_utf8 :: proc(elems: []Schema_Element, lax_utf8: bool, tolerated: ^b
 			if !lax_utf8 {
 				return fault_at(0, .Invalid_Utf8)
 			}
-			se.name_invalid_utf8 = true
-			if tolerated != nil {
-				tolerated^ = true
-			}
+			tolerated^ = true
 		}
 	}
 	return nil
+}
+
+@(private, require_results)
+schema_elem_invalid_utf8 :: #force_inline proc "contextless" (name: string, schema_tolerated: bool) -> bool {
+	return schema_tolerated && len(name) > 0 && !kernel.utf8_valid(transmute([]u8)name)
 }
 
 @(private, require_results)
@@ -521,29 +448,92 @@ name_equals :: proc "contextless" (name: string, invalid_utf8: bool, target: str
 }
 
 // Checks for duplicate column names among root's top-level children, nested structs, and non-string-keyed map entries.
+// Uses a zero-alloc nested loop for `<= 16` children and an open-addressed hash table above 16.
 @(private, require_results)
-tree_has_duplicate_column :: proc "contextless" (tree: ^Schema_Tree) -> bool {
+tree_has_duplicate_column :: proc(
+	tree: ^Schema_Tree,
+	seed: u64 = 0,
+	allocator := context.allocator,
+	budget := tape.Budget{},
+) -> (has_dup: bool, err: tape.Error) {
+	room: [64]build.Dup_Slot = ---
+	spill: [dynamic]build.Dup_Slot
+	spill.allocator = allocator
+	defer delete(spill)
 	for &n in tree.nodes {
 		if n.kind != .Struct && !(n.kind == .Map && !n.map_str_keys) { continue }
-		for i in 0 ..< len(n.children) {
-			ni := &tree.nodes[n.children[i]]
-			for j in 0 ..< i {
-				nj := &tree.nodes[n.children[j]]
-				if !ni.name_invalid_utf8 && !nj.name_invalid_utf8 {
-					if ni.name == nj.name {
-						return true
-					}
-				} else {
-					ti := tape.Token{lo = 0, n = u32(len(ni.name)), kind = .String, spelling = key_spelling_for(ni.name_invalid_utf8)}
-					tj := tape.Token{lo = 0, n = u32(len(nj.name)), kind = .String, spelling = key_spelling_for(nj.name_invalid_utf8)}
-					if tape.lax_same_text(transmute([]u8)ni.name, ti, transmute([]u8)nj.name, tj) {
-						return true
+		nc := len(n.children)
+		if nc <= 16 {
+			for i in 0 ..< nc {
+				ni := &tree.nodes[n.children[i]]
+				for j in 0 ..< i {
+					nj := &tree.nodes[n.children[j]]
+					if !ni.name_invalid_utf8 && !nj.name_invalid_utf8 {
+						if ni.name == nj.name { return true, nil }
+					} else {
+						ti := tape.Token{lo = 0, n = u32(len(ni.name)), kind = .String, spelling = key_spelling_for(ni.name_invalid_utf8)}
+						tj := tape.Token{lo = 0, n = u32(len(nj.name)), kind = .String, spelling = key_spelling_for(nj.name_invalid_utf8)}
+						if tape.lax_same_text(transmute([]u8)ni.name, ti, transmute([]u8)nj.name, tj) { return true, nil }
 					}
 				}
 			}
+			continue
+		}
+		slots := build.dup_table_init(room[:], &spill, nc, budget.memory) or_return
+		mask := u32(len(slots) - 1)
+		for i in 0 ..< nc {
+			ni := &tree.nodes[n.children[i]]
+			ti := tape.Token{lo = 0, n = u32(len(ni.name)), kind = .String, spelling = key_spelling_for(ni.name_invalid_utf8)}
+			h := tape.lax_key_hash(transmute([]u8)ni.name, ti, seed)
+			pos := int(h & mask)
+			for {
+				s := &slots[pos]
+				if s.ref == 0 {
+					s.hash = h
+					s.ref = tape.Node_Index(i + 1)
+					break
+				}
+				if s.hash == h {
+					nj := &tree.nodes[n.children[int(s.ref) - 1]]
+					if !ni.name_invalid_utf8 && !nj.name_invalid_utf8 {
+						if ni.name == nj.name { return true, nil }
+					} else {
+						tj := tape.Token{lo = 0, n = u32(len(nj.name)), kind = .String, spelling = key_spelling_for(nj.name_invalid_utf8)}
+						if tape.lax_same_text(transmute([]u8)ni.name, ti, transmute([]u8)nj.name, tj) { return true, nil }
+					}
+				}
+				pos = (pos + 1) & int(mask)
+			}
 		}
 	}
-	return false
+	return false, nil
+}
+
+// Opens and validates Parquet footer, schema UTF-8, schema tree, and duplicate-column checks.
+@(private, require_results)
+open_validated_meta :: proc(
+	src: []u8,
+	opts: Options,
+	max_depth: u64,
+	allocator: runtime.Allocator,
+	mem_used_out: ^u64 = nil,
+	steps_out: ^u64 = nil,
+) -> (meta: File_Meta_Data, tree: Schema_Tree, schema_tolerated: bool, has_dup: bool, steps: u64, err: tape.Error) {
+	steps_p := steps_out if steps_out != nil else &steps
+	meta = parse_footer(src, allocator, opts.budget, mem_used_out, steps_p) or_return
+	defer if err != nil { destroy_file_meta(&meta) }
+	check_schema_utf8(meta.schema, .Invalid_Utf8 in opts.tolerate, &schema_tolerated) or_return
+	if mem_used_out != nil {
+		tape.charge_meta_mem(mem_used_out, u64(len(meta.schema)) * size_of(Schema_Node), opts.budget, 0) or_return
+	}
+	tree = build_schema_tree(&meta, max_depth, allocator, schema_tolerated, steps_p, opts.budget.steps) or_return
+	defer if err != nil { destroy_schema_tree(&tree) }
+	has_dup = tree_has_duplicate_column(&tree, opts.seed, allocator, opts.budget) or_return
+	if opts.dups == .Refuse && has_dup {
+		err = fault_at(0, .Duplicate_Column)
+		return
+	}
+	return meta, tree, schema_tolerated, has_dup, steps_p^, nil
 }
 
 @(private, require_results)
@@ -572,13 +562,13 @@ is_unsigned_column :: proc "contextless" (se: ^Schema_Element) -> bool {
 num_spelling_for :: proc "contextless" (se: ^Schema_Element) -> u16 {
 	#partial switch se.phys_type {
 	case .Int32:
-		return NUM_U32 if is_unsigned_column(se) else NUM_I32
+		return tape.BIN_NUM_U32 if is_unsigned_column(se) else tape.BIN_NUM_I32
 	case .Int64:
-		return NUM_U64 if is_unsigned_column(se) else NUM_I64
+		return tape.BIN_NUM_U64 if is_unsigned_column(se) else tape.BIN_NUM_I64
 	case .Float:
-		return NUM_F32
+		return tape.BIN_NUM_F32
 	case .Double:
-		return NUM_F64
+		return tape.BIN_NUM_F64
 	}
-	return NUM_I64
+	return tape.BIN_NUM_I64
 }

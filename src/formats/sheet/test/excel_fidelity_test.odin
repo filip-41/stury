@@ -422,33 +422,32 @@ phase3_surgical_edit_zip_invariance_and_invalidation :: proc(t: ^testing.T) {
 	// Verify `calcChain.xml` removed from ZIP, `workbook.xml.rels`, and `[Content_Types].xml`.
 	_, has_cc_zip := new_map["xl/calcChain.xml"]
 	testing.expect(t, !has_cc_zip, "calcChain.xml must be omitted from patched ZIP")
-	rels_xml := inflate_raw_entry(new_map["xl/_rels/workbook.xml.rels"])
+	rels_xml := zip_entry_xml(t, cres.bytes, "xl/_rels/workbook.xml.rels")
 	defer delete(rels_xml)
-	testing.expect(t, !strings.contains(string(rels_xml), "calcChain"), "calcChain rel must be removed")
-	ct_xml := inflate_raw_entry(new_map["[Content_Types].xml"])
+	testing.expect(t, !strings.contains(rels_xml, "calcChain"), "calcChain rel must be removed")
+	ct_xml := zip_entry_xml(t, cres.bytes, "[Content_Types].xml")
 	defer delete(ct_xml)
-	testing.expect(t, !strings.contains(string(ct_xml), "calcChain"), "calcChain Content_Types override must be removed")
+	testing.expect(t, !strings.contains(ct_xml, "calcChain"), "calcChain Content_Types override must be removed")
 
 	// Verify `fullCalcOnLoad="1"` and `refreshOnLoad="1"`.
-	wb_xml := inflate_raw_entry(new_map["xl/workbook.xml"])
+	wb_xml := zip_entry_xml(t, cres.bytes, "xl/workbook.xml")
 	defer delete(wb_xml)
-	testing.expect(t, strings.contains(string(wb_xml), `fullCalcOnLoad="1"`), string(wb_xml))
-	pc_xml := inflate_raw_entry(new_map["xl/pivotCache/pivotCacheDefinition1.xml"])
+	testing.expect(t, strings.contains(wb_xml, `fullCalcOnLoad="1"`), wb_xml)
+	pc_xml := zip_entry_xml(t, cres.bytes, "xl/pivotCache/pivotCacheDefinition1.xml")
 	defer delete(pc_xml)
-	testing.expect(t, strings.contains(string(pc_xml), `refreshOnLoad="1"`), string(pc_xml))
+	testing.expect(t, strings.contains(pc_xml, `refreshOnLoad="1"`), pc_xml)
 
 	// Verify rich-text `<si>` in `sharedStrings.xml` untouched and plain "apple" appended as new index 2!
-	sst_xml := inflate_raw_entry(new_map["xl/sharedStrings.xml"])
+	sst_xml := zip_entry_xml(t, cres.bytes, "xl/sharedStrings.xml")
 	defer delete(sst_xml)
-	testing.expect(t, strings.contains(string(sst_xml), `<si><r><rPr><b/></rPr><t>apple</t></r></si>`), string(sst_xml))
-	testing.expect(t, strings.contains(string(sst_xml), `<si><t>apple</t></si>`), string(sst_xml))
-	testing.expect(t, strings.contains(string(sst_xml), `<si><t>cherry</t></si>`), string(sst_xml))
-	testing.expect(t, strings.contains(string(sst_xml), `uniqueCount="4"`), string(sst_xml))
+	testing.expect(t, strings.contains(sst_xml, `<si><r><rPr><b/></rPr><t>apple</t></r></si>`), sst_xml)
+	testing.expect(t, strings.contains(sst_xml, `<si><t>apple</t></si>`), sst_xml)
+	testing.expect(t, strings.contains(sst_xml, `<si><t>cherry</t></si>`), sst_xml)
+	testing.expect(t, strings.contains(sst_xml, `uniqueCount="4"`), sst_xml)
 
 	// Verify untouched row 3 and preserved style `s="2"` + updated `<dimension ref="A1:D4"/>` in `sheet1.xml`.
-	ws1_xml := inflate_raw_entry(new_map["xl/worksheets/sheet1.xml"])
-	defer delete(ws1_xml)
-	ws1_s := string(ws1_xml)
+	ws1_s := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
+	defer delete(ws1_s)
 	testing.expect(t, strings.contains(ws1_s, UNTOUCHED_ROW), "untouched row 3 must remain byte-identical")
 	testing.expect(t, strings.contains(ws1_s, `<c r="A2" s="2" t="s"><v>2</v></c>`), ws1_s)
 	testing.expect(t, strings.contains(ws1_s, `<c r="B2" s="2"><v>99</v></c>`), ws1_s)
@@ -604,15 +603,13 @@ phase3_table_append_1904_dates_and_clone :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(doc2.src[doc2.nodes[ord1_n].lo:][:doc2.nodes[ord1_n].n]), "2026-07-01")
 
 	// Verify table ref expanded to `B2:D4` and `t="d"` used for D3.
-	parsed := parse_zip_entries_raw(doc2.ext.sheet.archive)
-	defer delete(parsed)
-	tbl_xml := inflate_raw_entry(parsed["xl/tables/table1.xml"])
+	tbl_xml := zip_entry_xml(t, doc2.ext.sheet.archive, "xl/tables/table1.xml")
 	defer delete(tbl_xml)
-	testing.expect(t, strings.contains(string(tbl_xml), `ref="B2:D4"`), string(tbl_xml))
-	testing.expect(t, strings.contains(string(tbl_xml), `<autoFilter ref="B2:D4"/>`), string(tbl_xml))
-	ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
+	testing.expect(t, strings.contains(tbl_xml, `ref="B2:D4"`), tbl_xml)
+	testing.expect(t, strings.contains(tbl_xml, `<autoFilter ref="B2:D4"/>`), tbl_xml)
+	ws_xml := zip_entry_xml(t, doc2.ext.sheet.archive, "xl/worksheets/sheet1.xml")
 	defer delete(ws_xml)
-	testing.expect(t, strings.contains(string(ws_xml), `<c r="D3" t="d"><v>2026-06-20</v></c>`), string(ws_xml))
+	testing.expect(t, strings.contains(ws_xml, `<c r="D3" t="d"><v>2026-06-20</v></c>`), ws_xml)
 }
 
 @(test)
@@ -949,16 +946,13 @@ review_append_row_collision_and_header_only_append :: proc(t: ^testing.T) {
 			_, _ = edit.insert_member(ov, nr, -1, "name", {kind = .String, text = "first"})
 		}); ok {
 			defer edit.destroy_commit_result(&cres)
-			parsed := parse_zip_entries_raw(cres.bytes)
-			defer delete(parsed)
-			ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
-			defer delete(ws_xml)
-			ws_s := string(ws_xml)
+			ws_s := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
+			defer delete(ws_s)
 			testing.expect_value(t, strings.count(ws_s, `<row r="3"`), 1)
 			testing.expect(t, strings.contains(ws_s, `side-note`), ws_s)
-			tbl_xml := inflate_raw_entry(parsed["xl/tables/table1.xml"])
+			tbl_xml := zip_entry_xml(t, cres.bytes, "xl/tables/table1.xml")
 			defer delete(tbl_xml)
-			testing.expect(t, strings.contains(string(tbl_xml), `ref="B2:C3"`), string(tbl_xml))
+			testing.expect(t, strings.contains(tbl_xml, `ref="B2:C3"`), tbl_xml)
 		}
 	}
 }
@@ -985,14 +979,12 @@ review_rless_rows_cells_headerless_replace_and_dup_keys :: proc(t: ^testing.T) {
 			_, _ = edit.set_path(ov, {tape.Index(1), tape.Name("a")}, {kind = .String, text = ""})
 		}); ok {
 			defer edit.destroy_commit_result(&cres)
-			parsed := parse_zip_entries_raw(cres.bytes)
-			defer delete(parsed)
-			ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
+			ws_xml := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
 			defer delete(ws_xml)
-			testing.expect(t, strings.contains(string(ws_xml), `<c r="A2"/>`), string(ws_xml))
-			sst_xml := inflate_raw_entry(parsed["xl/sharedStrings.xml"])
+			testing.expect(t, strings.contains(ws_xml, `<c r="A2"/>`), ws_xml)
+			sst_xml := zip_entry_xml(t, cres.bytes, "xl/sharedStrings.xml")
 			defer delete(sst_xml)
-			testing.expect(t, strings.contains(string(sst_xml), `uniqueCount="1"`), string(sst_xml))
+			testing.expect(t, strings.contains(sst_xml, `uniqueCount="1"`), sst_xml)
 
 			doc2, berr2 := sheet.build(cres.bytes, .Xlsx)
 			testing.expect_value(t, berr2, nil)
@@ -1088,17 +1080,15 @@ review_date_kind_matching_multi_append_calcpr_and_calcchain_case :: proc(t: ^tes
 	testing.expect(t, !has_cc, "case-insensitive calcChain.xml must be dropped from ZIP")
 
 	// 2. `<calcPr fullCalcOnLoad="1"/>` inserted unconditionally AND before `<pivotCaches/>` (ECMA-376 order)!
-	wb_xml := inflate_raw_entry(parsed["xl/workbook.xml"])
-	defer delete(wb_xml)
-	wb_s := string(wb_xml)
+	wb_s := zip_entry_xml(t, cres.bytes, "xl/workbook.xml")
+	defer delete(wb_s)
 	cp_pos := strings.index(wb_s, `<calcPr fullCalcOnLoad="1"/>`)
 	pc_pos := strings.index(wb_s, `<pivotCaches/>`)
 	testing.expect(t, cp_pos > 0 && pc_pos > cp_pos, wb_s)
 
 	// 3. Multi-row date inheritance (`s="1"` on A3 AND A4) + strict kind rejection (`t="d"` on B3/C3)!
-	ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
-	defer delete(ws_xml)
-	ws_s := string(ws_xml)
+	ws_s := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
+	defer delete(ws_s)
 	testing.expect(t, strings.contains(ws_s, `<c r="A3" s="1"><v>46085</v></c>`), ws_s)
 	testing.expect(t, strings.contains(ws_s, `<c r="A4" s="1"><v>46086</v></c>`), ws_s)
 	testing.expect(t, strings.contains(ws_s, `<c r="B3" t="d"><v>09:30:00</v></c>`), ws_s)
@@ -1138,9 +1128,8 @@ xlsx_formula_and_array_master_surgical_edit :: proc(t: ^testing.T) {
 		defer delete(parsed)
 		_, has_cc := parsed["xl/calcChain.xml"]
 		testing.expect(t, !has_cc, "calcChain.xml must be dropped")
-		ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
-		defer delete(ws_xml)
-		ws_s := string(ws_xml)
+		ws_s := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
+		defer delete(ws_s)
 		testing.expect(t, strings.contains(ws_s, `<c r="B2"><f>A2*5</f></c>`), ws_s)
 		testing.expect(t, strings.contains(ws_s, `<c r="C2" t="str"><f>UPPER(&quot;yes&quot;)</f><v>YES</v></c>`), ws_s)
 		testing.expect(t, strings.contains(ws_s, `<c r="B3"><v>21</v></c>`), ws_s)
@@ -1199,9 +1188,9 @@ xlsx_formula_and_array_master_surgical_edit :: proc(t: ^testing.T) {
 		defer delete(parsed)
 		_, has_cc := parsed["xl/calcChain.xml"]
 		testing.expect(t, has_cc, "no-op del(.@formula) on plain cell must NOT drop calcChain.xml")
-		ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
+		ws_xml := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
 		defer delete(ws_xml)
-		testing.expect_value(t, string(ws_xml), ws)
+		testing.expect_value(t, ws_xml, ws)
 	}
 }
 
@@ -1259,17 +1248,15 @@ xlsx_comment_update_delete_vml_and_refusals :: proc(t: ^testing.T) {
 		testing.expect_value(t, edit.set_fact(ov, sheet_cell_handle(ov, doc, 0, "a"), .Comment, {"updated note A"}), nil)
 	}); ok {
 		defer edit.destroy_commit_result(&cres)
-		parsed := parse_zip_entries_raw(cres.bytes)
-		defer delete(parsed)
-		c_xml := inflate_raw_entry(parsed["xl/comments1.xml"])
+		c_xml := zip_entry_xml(t, cres.bytes, "xl/comments1.xml")
 		defer delete(c_xml)
-		testing.expect(t, strings.contains(string(c_xml), `<comment ref="A2" authorId="0"><text><t>updated note A</t></text></comment>`), string(c_xml))
-		v_xml := inflate_raw_entry(parsed["xl/drawings/vmlDrawing1.vml"])
+		testing.expect(t, strings.contains(c_xml, `<comment ref="A2" authorId="0"><text><t>updated note A</t></text></comment>`), c_xml)
+		v_xml := zip_entry_xml(t, cres.bytes, "xl/drawings/vmlDrawing1.vml")
 		defer delete(v_xml)
-		testing.expect_value(t, string(v_xml), vml)
-		ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
+		testing.expect_value(t, v_xml, vml)
+		ws_xml := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
 		defer delete(ws_xml)
-		testing.expect_value(t, string(ws_xml), ws)
+		testing.expect_value(t, ws_xml, ws)
 	}
 
 	// 2. Delete legacy comment on A2: removes `<comment ref="A2">` AND matching `<v:shape>` (Row=1, Column=0), keeping B2's comment & shape!
@@ -1277,17 +1264,15 @@ xlsx_comment_update_delete_vml_and_refusals :: proc(t: ^testing.T) {
 		testing.expect_value(t, edit.del_fact(ov, sheet_cell_handle(ov, doc, 0, "a"), .Comment), nil)
 	}); ok {
 		defer edit.destroy_commit_result(&cres)
-		parsed := parse_zip_entries_raw(cres.bytes)
-		defer delete(parsed)
-		c_xml := inflate_raw_entry(parsed["xl/comments1.xml"])
+		c_xml := zip_entry_xml(t, cres.bytes, "xl/comments1.xml")
 		defer delete(c_xml)
-		testing.expect(t, !strings.contains(string(c_xml), `ref="A2"`), string(c_xml))
-		testing.expect(t, strings.contains(string(c_xml), `ref="B2"`), string(c_xml))
-		v_xml := inflate_raw_entry(parsed["xl/drawings/vmlDrawing1.vml"])
+		testing.expect(t, !strings.contains(c_xml, `ref="A2"`), c_xml)
+		testing.expect(t, strings.contains(c_xml, `ref="B2"`), c_xml)
+		v_xml := zip_entry_xml(t, cres.bytes, "xl/drawings/vmlDrawing1.vml")
 		defer delete(v_xml)
-		testing.expect(t, !strings.contains(string(v_xml), `_x0000_s1025`), string(v_xml))
-		testing.expect(t, strings.contains(string(v_xml), `_x0000_s9999`), "non-Note VML Form Control shape at same cell must be preserved")
-		testing.expect(t, strings.contains(string(v_xml), `_x0000_s1026`), string(v_xml))
+		testing.expect(t, !strings.contains(v_xml, `_x0000_s1025`), v_xml)
+		testing.expect(t, strings.contains(v_xml, `_x0000_s9999`), "non-Note VML Form Control shape at same cell must be preserved")
+		testing.expect(t, strings.contains(v_xml, `_x0000_s1026`), v_xml)
 	}
 
 	// 3. Refuse threaded comment edit/delete on C2 with `.Fact_No_Place`.
@@ -1713,5 +1698,71 @@ ods_review_regressions :: proc(t: ^testing.T) {
 			num19, exact19 := tape.node_number(&doc2, c19_n)
 			testing.expect(t, exact19 && num19.kind == .Int && i64(num19.bits) == 999)
 		}
+	}
+
+	// 6. G047-F01: `commit_document` error path must not leak `res.bytes` (verified by test runner tracking allocator).
+	{
+		zb := make_minimal_xlsx(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>`)
+		defer delete(zb)
+		doc, berr := sheet.build(zb, .Xlsx)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &doc), nil)
+		defer edit.destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("a")}, edit.val_int(2))
+		d2, r2, cerr := sheet.commit_document(&ov, .Xlsx, {budget = {nodes = 1}})
+		testing.expect(t, cerr != nil, "expected budget refusal on rebuild")
+		if cerr == nil { tape.destroy(&d2); edit.destroy_commit_result(&r2) }
+	}
+
+	// 7. G075-F03: XLSX rename rewrites `<definedName>` body; ODS rename rewrites & delete drops `<table:named-range>`.
+	{
+		zb := make_xlsx_book(
+			{{name = "S1", xml = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>`}},
+			wb_extra = `<definedNames><definedName name="R1">S1!$A$1:$A$2</definedName></definedNames>`,
+		)
+		defer delete(zb)
+		ctx := Sheet_Edit_Ctx{spec = .Xlsx, opts = {format = sheet.Sheet_Options{all_sheets = true}}}
+		if cres, ok := testkit.run_edit(t, sheet_ops(&ctx), zb, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, _ := edit.ensure_root(ov)
+			_ = edit.rename_member(ov, rh, "S1", "Renamed")
+		}); ok {
+			defer edit.destroy_commit_result(&cres)
+			wb_s := zip_entry_xml(t, cres.bytes, "xl/workbook.xml")
+			defer delete(wb_s)
+			testing.expect(t, strings.contains(wb_s, `Renamed!$A$1:$A$2`), wb_s)
+		}
+		ods := make_ods_book(
+			`<table:table table:name="S1"><table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row></table:table>` +
+			`<table:table table:name="S2"><table:table-row><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="2"><text:p>2</text:p></table:table-cell></table:table-row></table:table>` +
+			`<table:named-expressions><table:named-range table:name="NR1" table:cell-range-address="$S1.$A$1:$A$2"/><table:named-range table:name="NR2" table:cell-range-address="$S2.$A$1:$A$2"/></table:named-expressions>`,
+			with_manifest = true,
+		)
+		defer delete(ods)
+		octx := Sheet_Edit_Ctx{spec = .Ods, opts = {format = sheet.Sheet_Options{all_sheets = true}}}
+		if cres, ok := testkit.run_edit(t, sheet_ops(&octx), ods, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, _ := edit.ensure_root(ov)
+			_ = edit.rename_member(ov, rh, "S1", "NewS1")
+			_ = edit.del_member(ov, rh, "S2")
+		}); ok {
+			defer edit.destroy_commit_result(&cres)
+			cs := zip_entry_xml(t, cres.bytes, "content.xml")
+			defer delete(cs)
+			testing.expect(t, strings.contains(cs, `$NewS1.$A$1:$A$2`) && !strings.contains(cs, `NR2`), cs)
+		}
+	}
+
+	// 8. G047-F02: headerless append past XFD (16384) refuses with `.Bad_Position`.
+	{
+		ods := make_ods_book(`<table:table table:name="T"><table:table-row><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row></table:table>`, with_manifest = true)
+		defer delete(ods)
+		octx := Sheet_Edit_Ctx{spec = .Ods, opts = {format = sheet.Sheet_Options{no_header = true}}}
+		testkit.expect_edit_refusal(t, sheet_ops(&octx), ods, proc(_: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			rh := sheet_row_handle(ov, doc, 0)
+			for _ in 0 ..< 16384 {
+				_, _ = edit.insert_element(ov, rh, -1, edit.val_int(1))
+			}
+		}, .Format_Impossible, .Bad_Position)
 	}
 }

@@ -9,16 +9,15 @@ import "stury:lib/ops/write"
 
 Write_Options :: write.Options
 Write_Error :: write.Error
-Token_Kind :: write.Token_Kind
-Refused :: write.Refused
 
 // Writes value `opts.node` of `doc`, a document of any format, as a text of `spec`, a record a line, in a buffer from
-// `allocator` that the caller owns. The value is a table a delimited read built, or an array of objects, the first
-// one's keys the header and each other one holding the same keys (or no header line under `no_header`), or an array of
+// `allocator` that the caller owns. The value is a table a delimited read built, or an array of objects, under the union
+// of their keys in the order they come (or no header line under `no_header`), or an array of
 // arrays written as headerless rows, or an array of scalars written one cell per line. A cell
 // is a scalar: null an empty cell, a string its text, a byte string its payload's base64, quoted (CSV) or escaped (TSV) where it must be, a number or
 // boolean its text, which reads back as text unless the options `infer`. `opts.format` holds the `Dsv_Options`, by
-// default those `doc` was read with when it is delimited. Comments on the table and on its records are written as
+// default those `doc` was read with when it is delimited (clearing an incompatible `delimiter` or `comment` across
+// specs). Comments on the table and on its records are written as
 // comment lines under a comment byte. Returns the kinds of the facts `doc` holds that the text does not.
 write :: proc(doc: ^tape.Document, spec := Spec.Csv, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	return write.to_buffer(doc, u8(spec), opts, allocator, write_out)
@@ -31,35 +30,11 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Csv, opts :=
 }
 
 @(private)
-check_write_opts :: proc(spec: Spec, opts: Write_Options) -> Write_Error {
-	if spec > max(Spec) {
-		return tape.Bad_Option{"spec"}
-	}
-	if opts.indent != 0 || opts.tab || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		opt := "indent" if opts.indent != 0 || opts.tab else "ascii" if opts.ascii else "framing" if opts.framing != .None else "header"
-		return tape.Bad_Option{opt}
-	}
-	return nil
-}
-
-@(private)
-check_stream_write_opts :: proc(opts: Write_Options) -> Write_Error {
-	if opts.node != tape.ROOT {
-		return tape.Bad_Option{"node"}
-	}
-	if opts.framing == .Seq || opts.framing > max(write.Record_Framing) {
+check_stream_write_opts :: proc "contextless" (spec: Spec, opts: Write_Options) -> Write_Error {
+	if opts.framing == .Seq {
 		return tape.Bad_Option{"framing"}
 	}
-	if opts.indent != 0 || opts.tab {
-		return tape.Bad_Option{"indent"}
-	}
-	if opts.ascii {
-		return tape.Bad_Option{"ascii"}
-	}
-	if opts.grow_header && len(opts.header) > 0 {
-		return tape.Bad_Option{"header"}
-	}
-	return nil
+	return write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Framing, .Dsv_Format, .Dsv_Header})
 }
 
 @(private)
@@ -76,18 +51,53 @@ put_line_end_out :: #force_inline proc(out: ^write.Out, crlf: bool) #no_bounds_c
 
 @(private)
 write_out :: proc(out: ^write.Out, doc: ^tape.Document, wanted: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
-	if wanted > u8(max(Spec)) {
-		return {}, tape.Bad_Option{"spec"}
-	}
-	spec := Spec(wanted)
-	if err := check_write_opts(spec, opts); err != nil {
+	if err := write.check_options(wanted, u8(max(Spec)), opts, {.Sort_Keys, .Dsv_Format, .Node}); err != nil {
 		return {}, err
 	}
+	spec := Spec(wanted)
 	cells, d, verbatim, err := resolve_options(spec, opts, doc)
 	if err != nil {
 		return {}, err
 	}
 	return table(out, doc, &FORMATS[spec], cells, d, verbatim, opts, allocator)
+}
+
+@(private, require_results)
+dsv_options_bad :: proc "contextless" (spec: Spec, d: tape.Dsv_Options) -> (bad: tape.Bad_Option, ok: bool) {
+	// A read refuses the options a write cannot use either: a delimiter or comment byte the spec cannot frame.
+	// Validate directly through `pass_options` so write-only binaries do not link the DSV parser walks.
+	refused: tape.Error
+	switch spec {
+	case .Csv:   _, refused = pass_options(.Csv, {format = d})
+	case .Tsv:   _, refused = pass_options(.Tsv, {format = d})
+	case .Plain: _, refused = pass_options(.Plain, {format = d})
+	}
+	return refused.(tape.Bad_Option)
+}
+
+// Inherits `Dsv_Options` from `doc` when it holds `Tabular_Ext`, clearing a delimiter or comment byte incompatible
+// with target `spec`.
+@(private, require_results)
+inherit_dsv_options :: proc "contextless" (doc: ^tape.Document, spec: Spec) -> (d: tape.Dsv_Options, read: Maybe(tape.Dsv_Options)) {
+	if doc == nil || doc.ext == nil || doc.format == nil {
+		return
+	}
+	if ext, tabular := doc.ext.format.(tape.Tabular_Ext); tabular {
+		d = ext.options
+		if doc.format == &FORMATS[spec] {
+			read = ext.options
+		} else {
+			if doc.format.options == .Dsv || (spec == .Csv && d.delimiter == '\t') || (spec == .Tsv && d.delimiter != '\t') {
+				d.delimiter = 0
+			}
+			if d.comment != 0 {
+				if bad, refused := dsv_options_bad(spec, d); refused && bad.option == "comment" {
+					d.comment = 0
+				}
+			}
+		}
+	}
+	return
 }
 
 // Validates `opts.format` for `spec`, inheriting options from `doc` when it is a delimited document, and resolves its
@@ -99,30 +109,11 @@ resolve_options :: proc(spec: Spec, opts: Write_Options, doc: ^tape.Document) ->
 	if !given && opts.format != nil {
 		return {}, {}, false, tape.Bad_Option{"format"}
 	}
-	read: Maybe(tape.Dsv_Options)
-	if doc != nil && doc.ext != nil {
-		if ext, tabular := doc.ext.format.(tape.Tabular_Ext); tabular {
-			if doc.format == &FORMATS[spec] {
-				read = ext.options
-			}
-			if !given {
-				d = ext.options
-				if doc.format != &FORMATS[spec] &&
-				   (doc.format.options == .Dsv || (spec == .Csv && d.delimiter == '\t') || (spec == .Tsv && d.delimiter != '\t')) {
-					d.delimiter = 0
-				}
-			}
-		}
+	inherited, read := inherit_dsv_options(doc, spec)
+	if !given {
+		d = inherited
 	}
-	// A read refuses the options a write cannot use either: a delimiter or comment byte the spec cannot frame.
-	// Validate directly through `pass_options` so write-only binaries do not link the DSV parser walks.
-	refused: tape.Error
-	switch spec {
-	case .Csv:   _, refused = pass_options(.Csv, {format = d})
-	case .Tsv:   _, refused = pass_options(.Tsv, {format = d})
-	case .Plain: _, refused = pass_options(.Plain, {format = d})
-	}
-	if bad, ok := refused.(tape.Bad_Option); ok {
+	if bad, refused := dsv_options_bad(spec, d); refused {
 		return {}, {}, false, bad
 	}
 	d.delimiter = spec_delimiter(spec, d.delimiter)
@@ -131,6 +122,5 @@ resolve_options :: proc(spec: Spec, opts: Write_Options, doc: ^tape.Document) ->
 		r.delimiter, r.crlf = spec_delimiter(spec, r.delimiter), d.crlf
 		verbatim = r == d
 	}
-	table_cells := [Spec]Cells{.Csv = .Quoted, .Tsv = .Escaped, .Plain = .Bare}
-	return table_cells[spec], d, verbatim, nil
+	return SPEC_CELLS[spec], d, verbatim, nil
 }

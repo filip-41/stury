@@ -39,8 +39,8 @@ Walk :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	// With `LAX`, one more than the containers the walk may still open within `Budget.steps`, 0 once it opened one past
 	// it.
 	steps:     [int(LAX)]u64,
-	// With `LAX`, the text in pieces whose window the walk reads, nil for a whole text.
-	piece:     [1]^Piece,
+	// With `.Windows`, the text in pieces whose window the walk reads, nil for a whole text.
+	piece:     [int(.Windows in C)]^Piece,
 }
 
 // Sets up walk `w` of `src` for hook `h`, with its levels in `stack`, which holds `room` of them, within `limit` levels
@@ -59,7 +59,7 @@ WINDOWS :: hook.Capabilities{.Windows}
 // step of `Budget.steps` per container, and stops at the first past it with no token. `.Stop` when the room cannot
 // grow.
 @(private)
-give :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, t: tape.Token, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Action {
+give :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, t: tape.Token, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), d: u64 = 0) -> hook.Action {
 	when .Rooms in C {
 		if t.kind != .End && t.role <= .Key && uintptr(hs.a) == w.rooms && !grow_room(w, hs, t.lo) {
 			return .Stop
@@ -74,7 +74,7 @@ give :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.
 		}
 	}
 	when .Windows in C {
-		if w.piece[0] != nil && !piece_track(w, w.piece[0], t) {
+		if s := w.piece[0]; s != nil && !binary.piece_track(w.ctx, &s.base, t, d) {
 			return .Stop
 		}
 	}
@@ -88,24 +88,13 @@ give :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.
 	}
 }
 
-// `grow_room_cold` on a copy of the registers, so that the walk's own stay in machine registers.
+// `hook.rooms_need` on a copy of the registers, so that the walk's own stay in machine registers.
 @(private = "file")
 grow_room :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
 	r := hs^
-	ok := grow_room_cold(w, &r, at)
+	ok := hook.rooms_need(w, &r, at)
 	hs^ = r
 	return ok
-}
-
-@(private = "file", cold)
-grow_room_cold :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
-	when .Rooms in C {
-		if !hook.rooms_grow(w.hooks, hs, at) {
-			return false
-		}
-		w.rooms = hook.rooms_end(w.hooks)
-	}
-	return true
 }
 
 // Reads the item at `lo` and every item inside it, in the levels `d0` deep whose innermost frame is `top0`, and gives
@@ -138,6 +127,9 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 		a := hook.Action.Next
 		// A key is an integer, a byte string or a text string, or the break that ends an indefinite map, which is 0xff.
 		if key_due && b - 0x80 < 0x7f {
+			if CLASS[b] == .Reserved {
+				return fault(i, .Bad_Char, .Reserved_Info)
+			}
 			return fault(i, .Bad_Char, .Bad_Key)
 		}
 		when .Skips in C {
@@ -169,7 +161,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Text:
-			when .Expects in C {
+			when .Expects in C && .Windows not_in C {
 				if key_due && ai <= 16 {
 					arg := u64(ai)
 					q := i + 1
@@ -229,7 +221,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			if !ok {
 				return short(w, start, d, top, passing)
 			}
-			// The depth limit is judged before the head and its count.
+			// Head truncation is checked before depth limit; shortest-head and count after.
 			if d >= w.depth {
 				if k := binary.deepen(w, &hs, i); k != 0 {
 					return hook.walk_result(i, k)
@@ -249,7 +241,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			i += hl
 			// An empty container waits for one item, which the count below supplies at once.
 			frame := frame_of(arg, pair)
-			if a = give(w, &hs, t, on); a != .Next {
+			if a = give(w, &hs, t, on, d); a != .Next {
 				end, done := opened(w, &hs, a, start, i, d, top, on)
 				if done {
 					return nested(w, end, hook.nest_of(a), start, d, top)
@@ -322,14 +314,31 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			if STRICT && !shortest(ai, tag) {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
-			if i + hl >= n || tag == 0 && date_short(w, i + hl) {
+			if i + hl >= n {
+				return short(w, start, d, top, passing)
+			}
+			if STRICT && tag == 0 && src[i + hl] == 0x7f {
+				return hook.walk_result(start, hook.WALK_TOO_DEEP) if d >= w.limit else fault(i + hl, .Bad_Char, .Not_Preferred)
+			}
+			if tag == 0 && date_short(w, i + hl) {
 				return short(w, start, d, top, passing)
 			}
 			t := tape.Token{lo = i, n = u32(hl), kind = .Number, role = .Tag_Number}
 			i += hl
 			if tag >= 2 && tag <= 5 {
-				r := folded(src, i, tag, STRICT)
+				from_at, from_pos: u64
+				when .Windows in C {
+					if p := w.piece[0]; p != nil {
+						from_at, from_pos = p.chunks.at, p.chunks.read
+					}
+				}
+				r := folded(src, i, tag, STRICT, from_at, from_pos)
 				if r.fault != 0 {
+					when .Windows in C {
+						if p := w.piece[0]; p != nil && p.more && r.resume > 0 {
+							p.chunks = {r.resume_at, r.resume, false}
+						}
+					}
 					return short_fault(w, r.fault, start, d, top, passing)
 				}
 				v := tape.Token{lo = i, n = u32(r.end - i), kind = .Number, role = val_role, spelling = r.spelling}
@@ -409,18 +418,18 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Indefinite_Container:
+			if STRICT {
+				return hook.walk_result(i, hook.WALK_TOO_DEEP) if d >= w.limit else fault(i, .Bad_Char, .Not_Preferred)
+			}
 			if d >= w.depth {
 				if k := binary.deepen(w, &hs, i); k != 0 {
 					return hook.walk_result(i, k)
 				}
 			}
-			if STRICT {
-				return fault(i, .Bad_Char, .Not_Preferred)
-			}
 			pair := u64(b >> 5) & 1
 			t := tape.Token{lo = i, n = 1, kind = tape.Kind(u8(tape.Kind.Array) + u8(pair)), role = val_role, spelling = STYLE_INDEFINITE}
 			i += 1
-			if a = give(w, &hs, t, on); a != .Next {
+			if a = give(w, &hs, t, on, d); a != .Next {
 				end, done := opened(w, &hs, a, start, i, d, top, on)
 				if done {
 					return nested(w, end, hook.nest_of(a), start, d, top)
@@ -439,7 +448,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			i += 1
 			top = top & ~COUNT_MASK | 1
 		case .Reserved:
-			if (b >> 5 == 4 || b >> 5 == 5) && d >= w.limit {
+			if b >> 5 >= 4 && b >> 5 <= 6 && b != 0xdf && d >= w.limit {
 				return hook.walk_result(i, hook.WALK_TOO_DEEP)
 			}
 			return fault(i, .Bad_Char, .Reserved_Info)
@@ -478,7 +487,7 @@ count_down :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: 
 			return 0
 		}
 		if top^ & FLAG_TAG == 0 {
-			if give(w, hs, end_token(i, top^ & FLAG_INDEF != 0), on) == .Stop {
+			if give(w, hs, end_token(i, top^ & FLAG_INDEF != 0), on, d^) == .Stop {
 				d^ -= 1
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
@@ -486,12 +495,6 @@ count_down :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: 
 		d^ -= 1
 		top^ = w.stack[d^].frame
 	}
-}
-
-// The most nodes an item of `src` can make: every node is an item of at least one byte, plus 16 of slack.
-@(private)
-node_bound :: #force_inline proc "contextless" (src: []u8, depth: u64) -> u64 {
-	return u64(len(src)) + 16
 }
 
 // Walks `src` and returns the end of its item or the error, and whether the walk used a rule of `opts.tolerate`. Only

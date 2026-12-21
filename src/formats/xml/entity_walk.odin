@@ -76,6 +76,7 @@ st_halt :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Wal
 				if kind := deepen(w, &hs, amp); kind != .None {
 					return fault(w, hs, amp, kind)
 				}
+				f = &w.stack[d - 1]
 			}
 			if res, done := open_content(w, on, &hs, f, d, amp); done {
 				return res

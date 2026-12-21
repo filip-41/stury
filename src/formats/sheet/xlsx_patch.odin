@@ -69,7 +69,6 @@ Row_Append_Patch :: struct {
 
 @(private)
 Sheet_Patch_Plan :: struct {
-	name:                 string,
 	target:               string,
 	table_target:         string,
 	is_table_slice:       bool,
@@ -610,10 +609,6 @@ format_patched_cell :: proc(
 
 	switch val.kind {
 	case .Clear:
-		if has_formula {
-			emit_open_and_formula(dst, "", true, ce.formula_text) or_return
-			append(dst, ..transmute([]u8)string(`</c>`)) or_return
-		}
 	case .Int:
 		nbuf: [32]u8
 		nk := spell.put_i64(raw_data(nbuf[:]), val.i)
@@ -1383,31 +1378,48 @@ xlsx_patch_worksheet_xml :: proc(
 		return sd_close_lo
 	}
 
-	// Sparse gap rows edited by `cell_edits`.
-	for mr in missing_rows {
-		clear(&group_xml)
+	emit_row_cells :: proc(
+		row_num: u32,
+		cells: []Cell_Patch,
+		date_styles_at: ^map[u64]int,
+		has_dim: bool,
+		dim_dirty: ^bool,
+		new_clo, new_chi: ^int,
+		new_rlo, new_rhi: ^u32,
+		styles: ^Xlsx_Styles,
+		ss_patcher: ^Ss_Patcher,
+		date_1904: bool,
+		cell_xml, group_xml: ^[dynamic]u8,
+	) -> edit.Error {
+		clear(group_xml)
 		rbuf: [24]u8
-		rk := spell.put_i64(raw_data(rbuf[:]), i64(mr))
-		append(&group_xml, ..transmute([]u8)string(`<row r="`)) or_return
-		append(&group_xml, ..rbuf[:rk]) or_return
-		append(&group_xml, ..transmute([]u8)string(`">`)) or_return
-		for ce in plan.cell_edits {
-			if ce.row_num != mr || !cell_inserts_ws(ce) { continue }
+		rk := spell.put_i64(raw_data(rbuf[:]), i64(row_num))
+		append(group_xml, ..transmute([]u8)string(`<row r="`)) or_return
+		append(group_xml, ..rbuf[:rk]) or_return
+		append(group_xml, ..transmute([]u8)string(`">`)) or_return
+		for ce in cells {
+			if ce.row_num != row_num || !cell_inserts_ws(ce) { continue }
 			above_s := -1
-			if ce.val.kind == .Date && mr > 1 {
-				if as_v, ok_as := date_styles_at[(u64(mr - 1) << 16) | u64(ce.col)]; ok_as {
+			if ce.val.kind == .Date && row_num > 1 {
+				if as_v, ok_as := date_styles_at^[(u64(row_num - 1) << 16) | u64(ce.col)]; ok_as {
 					above_s = as_v
 				}
 			}
-			used_s := format_patched_cell(&cell_xml, ce.col, mr, ce, nil, nil, false, -1, above_s, false, styles, ss_patcher, date_1904) or_return
+			used_s := format_patched_cell(cell_xml, ce.col, row_num, ce, nil, nil, false, -1, above_s, false, styles, ss_patcher, date_1904) or_return
 			if used_s >= 0 {
-				reserve(&date_styles_at, len(date_styles_at) + 1) or_return
-				date_styles_at[(u64(mr) << 16) | u64(ce.col)] = used_s
+				reserve(date_styles_at, len(date_styles_at^) + 1) or_return
+				date_styles_at^[(u64(row_num) << 16) | u64(ce.col)] = used_s
 			}
-			append(&group_xml, ..cell_xml[:]) or_return
-			note_dim(has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi, ce.col, mr)
+			append(group_xml, ..cell_xml[:]) or_return
+			note_dim(has_dim, dim_dirty, new_clo, new_chi, new_rlo, new_rhi, ce.col, row_num)
 		}
-		append(&group_xml, ..transmute([]u8)string(`</row>`)) or_return
+		append(group_xml, ..transmute([]u8)string(`</row>`)) or_return
+		return nil
+	}
+
+	// Missing rows with cell inserts.
+	for mr in missing_rows {
+		emit_row_cells(mr, plan.cell_edits[:], &date_styles_at, has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi, styles, ss_patcher, date_1904, &cell_xml, &group_xml) or_return
 		cp := slice.clone(group_xml[:], allocator) or_return
 		off := find_row_insert_off(rows[:], sd_close_lo, mr)
 		if _, aerr := append(&row_ins, Row_Ins{off = off, row_num = mr, xml = cp}); aerr != nil {
@@ -1422,31 +1434,7 @@ xlsx_patch_worksheet_xml :: proc(
 		if ri, exists := row_by_num[ar.row_num]; exists {
 			rs := &rows[ri]
 			if ar.row_num in del_rows_set {
-				// Trailing row deleted and immediately replaced by an appended row at the same `row_num`:
-				// replace `[rs.open_lo, rs.close_hi)` with a single new `<row r="N">...</row>`.
-				clear(&group_xml)
-				rbuf: [24]u8
-				rk := spell.put_i64(raw_data(rbuf[:]), i64(ar.row_num))
-				append(&group_xml, ..transmute([]u8)string(`<row r="`)) or_return
-				append(&group_xml, ..rbuf[:rk]) or_return
-				append(&group_xml, ..transmute([]u8)string(`">`)) or_return
-				for ac in ar.cells {
-					if !cell_inserts_ws(ac) { continue }
-					above_s := -1
-					if ac.val.kind == .Date && ar.row_num > 1 {
-						if as_v, ok_as := date_styles_at[(u64(ar.row_num - 1) << 16) | u64(ac.col)]; ok_as {
-							above_s = as_v
-						}
-					}
-					used_s := format_patched_cell(&cell_xml, ac.col, ar.row_num, ac, nil, nil, false, -1, above_s, false, styles, ss_patcher, date_1904) or_return
-					if used_s >= 0 {
-						reserve(&date_styles_at, len(date_styles_at) + 1) or_return
-						date_styles_at[(u64(ar.row_num) << 16) | u64(ac.col)] = used_s
-					}
-					append(&group_xml, ..cell_xml[:]) or_return
-					note_dim(has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi, ac.col, ar.row_num)
-				}
-				append(&group_xml, ..transmute([]u8)string(`</row>`)) or_return
+				emit_row_cells(ar.row_num, ar.cells, &date_styles_at, has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi, styles, ss_patcher, date_1904, &cell_xml, &group_xml) or_return
 				xml_splice_push_copy(&sl, bom + rs.open_lo, bom + rs.close_hi, group_xml[:]) or_return
 				continue
 			}
@@ -1478,29 +1466,7 @@ xlsx_patch_worksheet_xml :: proc(
 			continue
 		}
 
-		clear(&group_xml)
-		rbuf: [24]u8
-		rk := spell.put_i64(raw_data(rbuf[:]), i64(ar.row_num))
-		append(&group_xml, ..transmute([]u8)string(`<row r="`)) or_return
-		append(&group_xml, ..rbuf[:rk]) or_return
-		append(&group_xml, ..transmute([]u8)string(`">`)) or_return
-		for ac in ar.cells {
-			if !cell_inserts_ws(ac) { continue }
-			above_s := -1
-			if ac.val.kind == .Date && ar.row_num > 1 {
-				if as_v, ok_as := date_styles_at[(u64(ar.row_num - 1) << 16) | u64(ac.col)]; ok_as {
-					above_s = as_v
-				}
-			}
-			used_s := format_patched_cell(&cell_xml, ac.col, ar.row_num, ac, nil, nil, false, -1, above_s, false, styles, ss_patcher, date_1904) or_return
-			if used_s >= 0 {
-				reserve(&date_styles_at, len(date_styles_at) + 1) or_return
-				date_styles_at[(u64(ar.row_num) << 16) | u64(ac.col)] = used_s
-			}
-			append(&group_xml, ..cell_xml[:]) or_return
-			note_dim(has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi, ac.col, ar.row_num)
-		}
-		append(&group_xml, ..transmute([]u8)string(`</row>`)) or_return
+		emit_row_cells(ar.row_num, ar.cells, &date_styles_at, has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi, styles, ss_patcher, date_1904, &cell_xml, &group_xml) or_return
 		cp := slice.clone(group_xml[:], allocator) or_return
 		off := find_row_insert_off(rows[:], sd_close_lo, ar.row_num)
 		if _, aerr := append(&row_ins, Row_Ins{off = off, row_num = ar.row_num, xml = cp}); aerr != nil {
@@ -1739,8 +1705,6 @@ xlsx_patch_table_xml :: proc(
 	sl: Xml_Splice_List
 	xml_splice_init(&sl, allocator)
 	defer xml_splice_destroy(&sl)
-	rbuf := make([dynamic]u8, allocator)
-	defer delete(rbuf)
 
 	for {
 		tok, terr := xml_next(&xr)
@@ -1761,11 +1725,11 @@ xlsx_patch_table_xml :: proc(
 							b1, b2: [32]u8
 							s1 := format_a1_ref(u32(clo), rlo, &b1)
 							s2 := format_a1_ref(u32(chi), new_rhi, &b2)
-							clear(&rbuf)
-							append(&rbuf, ..transmute([]u8)s1) or_return
-							append(&rbuf, ':') or_return
-							append(&rbuf, ..transmute([]u8)s2) or_return
-							xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, rbuf[:]) or_return
+							rbuf: [72]u8
+							rk := copy(rbuf[:], s1)
+							rbuf[rk] = ':'; rk += 1
+							rk += copy(rbuf[rk:], s2)
+							xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, rbuf[:rk]) or_return
 						}
 					}
 				}
@@ -1839,7 +1803,6 @@ xlsx_patch_comments_xml :: proc(
 	in_comment := false
 	comment_depth := 0
 	comment_lo := 0
-	comment_open_hi := 0
 	cur_row := u32(0)
 	cur_col := u32(0)
 	cur_valid := false
@@ -1920,7 +1883,6 @@ xlsx_patch_comments_xml :: proc(
 						in_comment = true
 						comment_depth = xr.depth
 						comment_lo = tok.lo
-						comment_open_hi = tok.hi
 						cur_row = c_row
 						cur_col = c_col
 						cur_valid = c_valid
@@ -1967,7 +1929,6 @@ xlsx_patch_comments_xml :: proc(
 							}
 						}
 					}
-					_ = comment_open_hi
 				}
 			} else if in_authors && xr.depth < authors_depth {
 				in_authors = false

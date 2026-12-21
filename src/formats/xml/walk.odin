@@ -341,7 +341,7 @@ ptr_at :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), lo: u64) -> [^]u
 // A walk's result in one word, as `hook.Walk_Result` packs it: the offset, the detail and a fault kind or an outcome.
 @(private)
 fault_at :: #force_inline proc "contextless" (pos: u64, kind: tape.Fault_Kind, detail: u8 = 0) -> u64 {
-	return pos << 16 | u64(detail) << 8 | u64(kind)
+	return u64(hook.walk_result(pos, u8(kind), detail))
 }
 
 // The outcomes past the fault kinds that the walk's leaves return as a kind.

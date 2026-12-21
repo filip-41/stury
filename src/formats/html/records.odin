@@ -202,6 +202,11 @@ held_send :: #force_inline proc(st: ^Held_Replay($H), tok: tape.Token, $on: proc
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	when .Keeps in C {
 		if st.keep != 0 {
+			when .Levels in C {
+				if tok.kind == .Object && !ensure_levels(st.h, st.regs, st.open_depth, &st.held_levels, &st.rooms, true, tok.lo) {
+					return .Stop, hook.walk_result(tok.lo, hook.WALK_NO_MEMORY), true
+				}
+			}
 			ia, oom := keeps_deliver(st.h, st.regs, tok, st.keep_stubs)
 			if oom { return .Stop, hook.walk_result(tok.lo, hook.WALK_NO_MEMORY), true }
 			if ia == .Stop { return .Stop, hook.walk_result(tok.lo, hook.WALK_STOPPED), true }
@@ -307,10 +312,8 @@ emit_held_member :: proc(
 		}
 		if is_container {
 			when .Levels in C {
-				if st.keep == 0 && st.open_depth >= st.held_levels {
-					if !hook.levels_grow(h, max(st.held_levels * 2, st.open_depth + 1), regs, nd.lo) { return hook.walk_result(nd.lo, hook.WALK_NO_MEMORY) }
-					st.held_levels = hook.levels_held(h)
-					when .Rooms in C { st.rooms = hook.rooms_end(h) }
+				if st.keep == 0 && !ensure_levels(h, regs, st.open_depth, &st.held_levels, &st.rooms, false, nd.lo) {
+					return hook.walk_result(nd.lo, hook.WALK_NO_MEMORY)
 				}
 			}
 		}
@@ -327,7 +330,15 @@ emit_held_member :: proc(
 					case .Rest: st.mute = max(u64)
 					case .Keep, .Keep_Stubs:
 						when .Keeps in C {
+							K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
+							Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
+							IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
 							st.keep, st.keep_stubs = open_tag, a == .Keep_Stubs
+							when .Levels in IC {
+								inner := (^Inner)(hook.keeps_inner(h))
+								st.held_levels = hook.levels_held(inner)
+								when .Rooms in IC { st.rooms = hook.rooms_end(inner) }
+							}
 							if _, kr, kstop := held_send(&st, tok, on); kstop { return kr }
 						}
 					}

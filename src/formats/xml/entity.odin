@@ -197,6 +197,9 @@ measure :: proc "contextless" (d: ^Dtd, i: u32, nest: int) -> (size: u64, flags:
 	if .Markup in flags && (.Lit_Stored in e.flags || .Stored in e.flags && respelled(raw_data(d.src)[e.lit_lo:][:e.lit_n])) {
 		flags += {.Respelled}
 	}
+	if .Undeclared_Ref in flags && .Undeclared_Ref not_in e.flags {
+		d.undeclared_refs += 1
+	}
 	e.size = size
 	e.flags += flags + {.Measured}
 	return

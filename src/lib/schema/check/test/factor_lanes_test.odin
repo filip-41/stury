@@ -24,12 +24,10 @@ expect_factored_oracle_parity :: proc(
 }
 
 @(private = "file")
-force_unfactored_arr :: proc(arr: ^rules.Array) {
-	ms := make([]string, 1)
-	ms[0] = "__force_unfactored__"
-	ks := make([]rules.Key_Constraint, 1)
-	ks[0] = {members = ms}
-	arr.keys = ks
+db_arr_unfactored :: proc(b: ^mock.Desc_Builder, arr: rules.Array) -> i32 {
+	a := arr
+	a.keys = {{members = {"__force_unfactored__"}}}
+	return mock.db_arr(b, a)
 }
 
 @(test)
@@ -210,8 +208,7 @@ test_factored_non_false_unevaluated_items :: proc(t: ^testing.T) {
 
 			root := mock.make_node({.Array})
 			arr := rules.Array{items = rules.NONE, contains = str_n, min_contains = u64(1), max_contains = u64(2), evaluates_contains = true}
-			if unfactored { force_unfactored_arr(&arr) }
-			root.array = mock.db_arr(&b, arr)
+			root.array = db_arr_unfactored(&b, arr) if unfactored else mock.db_arr(&b, arr)
 			root.any_of = mock.db_ids(&b, arm0, arm1)
 			root.unevaluated_items = bool_n
 			b.d.root = mock.db_node(&b, root)
@@ -257,9 +254,7 @@ test_factored_non_false_unevaluated_items :: proc(t: ^testing.T) {
 
 			root := mock.make_node({.Array})
 			if unfactored {
-				arr := rules.Array{items = rules.NONE}
-				force_unfactored_arr(&arr)
-				root.array = mock.db_arr(&b, arr)
+				root.array = db_arr_unfactored(&b, {items = rules.NONE})
 			}
 			root.any_of = mock.db_ids(&b, arm0_n, arm1)
 			root.unevaluated_items = false_n
@@ -526,9 +521,7 @@ test_factored_unevaluated_nested_and_closing_edges :: proc(t: ^testing.T) {
 
 			root := mock.make_node({.Array})
 			if unfactored {
-				arr := rules.Array{items = rules.NONE}
-				force_unfactored_arr(&arr)
-				root.array = mock.db_arr(&b, arr)
+				root.array = db_arr_unfactored(&b, {items = rules.NONE})
 			}
 			root.all_of = mock.db_ids(&b, c0_n, c1_n)
 			root.unevaluated_items = false_n if inner_true else bool_n
@@ -594,9 +587,7 @@ test_factored_unevaluated_nested_and_closing_edges :: proc(t: ^testing.T) {
 
 			root := mock.make_node({.Array})
 			if unfactored {
-				arr := rules.Array{items = rules.NONE}
-				force_unfactored_arr(&arr)
-				root.array = mock.db_arr(&b, arr)
+				root.array = db_arr_unfactored(&b, {items = rules.NONE})
 			}
 			root.cond = {test = cond, then = th}
 			root.unevaluated_items = u_obj
@@ -713,9 +704,7 @@ test_factored_unevaluated_nested_and_closing_edges :: proc(t: ^testing.T) {
 			th.unevaluated_items = str_n
 			root := mock.make_node({.Array})
 			if unfactored {
-				arr := rules.Array{items = rules.NONE}
-				force_unfactored_arr(&arr)
-				root.array = mock.db_arr(&b, arr)
+				root.array = db_arr_unfactored(&b, {items = rules.NONE})
 			}
 			root.cond = {test = cond, then = mock.db_node(&b, th)}
 			return compile_root(t, &b, mock.db_node(&b, root))

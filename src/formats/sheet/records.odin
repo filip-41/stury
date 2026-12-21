@@ -95,7 +95,6 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 		r.total_rows = 0
 	} else {
 		ps := &r.wb.sheets[0]
-		sort_sheet_facts(ps)
 		if sopts.no_header {
 			r.no_header_start = sheet_no_header_start(ps, sopts.header_row)
 			r.total_rows = max(len(ps.rows) - r.no_header_start, 0)
@@ -154,6 +153,27 @@ records_next :: proc(
 	return filled
 }
 
+@(private = "file")
+finalize_record_doc :: proc(r: ^Records, doc: tape.Document, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, slot: int, balloc: runtime.Allocator) -> bool {
+	d := doc
+	if demand != nil && len(demand.paths) > 0 {
+		qdoc, qerr := ops_build.query(tape.Reader{doc = &d}, demand, r.opts, balloc)
+		if qerr != nil {
+			r.err, r.at = qerr, .Done
+			return false
+		}
+		d.partial = qdoc.partial
+		qdoc.partial = nil
+	}
+	d.flags += {.Borrowed}
+	d.flags -= {.Owns_Src}
+	out[slot] = {lo = 0, hi = u64(len(r.src))}
+	docs[slot] = d
+	r.index += 1
+	r.row_idx += 1
+	return true
+}
+
 records_scan :: proc(
 	r: ^Records,
 	demand: ^tape.Demand,
@@ -202,21 +222,7 @@ records_scan :: proc(
 				r.at = .Done
 				break
 			}
-			if demand != nil && len(demand.paths) > 0 {
-				qdoc, qerr := ops_build.query(tape.Reader{doc = &doc}, demand, r.opts, balloc)
-				if qerr != nil {
-					r.err, r.at = qerr, .Done
-					break
-				}
-				doc.partial = qdoc.partial
-				qdoc.partial = nil
-			}
-			doc.flags += {.Borrowed}
-			doc.flags -= {.Owns_Src}
-			out[filled] = {lo = 0, hi = u64(len(r.src))}
-			docs[filled] = doc
-			r.index += 1
-			r.row_idx += 1
+			if !finalize_record_doc(r, doc, demand, out, docs, filled, balloc) { break }
 			filled += 1
 		}
 		return filled
@@ -242,21 +248,7 @@ records_scan :: proc(
 			r.err, r.at = berr, .Done
 			return 0
 		}
-		if demand != nil && len(demand.paths) > 0 {
-			qdoc, qerr := ops_build.query(tape.Reader{doc = &doc}, demand, r.opts, balloc)
-			if qerr != nil {
-				r.err, r.at = qerr, .Done
-				return 0
-			}
-			doc.partial = qdoc.partial
-			qdoc.partial = nil
-		}
-		doc.flags += {.Borrowed}
-		doc.flags -= {.Owns_Src}
-		out[0] = {lo = 0, hi = u64(len(r.src))}
-		docs[0] = doc
-		r.index += 1
-		r.row_idx = 1
+		if !finalize_record_doc(r, doc, demand, out, docs, 0, balloc) { return 0 }
 		r.at = .Done
 		return 1
 	}
@@ -269,21 +261,7 @@ records_scan :: proc(
 			r.err, r.at = berr, .Done
 			break
 		}
-		if demand != nil && len(demand.paths) > 0 {
-			qdoc, qerr := ops_build.query(tape.Reader{doc = &doc}, demand, r.opts, balloc)
-			if qerr != nil {
-				r.err, r.at = qerr, .Done
-				break
-			}
-			doc.partial = qdoc.partial
-			qdoc.partial = nil
-		}
-		doc.flags += {.Borrowed}
-		doc.flags -= {.Owns_Src}
-		out[filled] = {lo = 0, hi = u64(len(r.src))}
-		docs[filled] = doc
-		r.index += 1
-		r.row_idx += 1
+		if !finalize_record_doc(r, doc, demand, out, docs, filled, balloc) { break }
 		filled += 1
 	}
 	if r.row_idx >= r.total_rows {

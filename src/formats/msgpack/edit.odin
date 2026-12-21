@@ -1,7 +1,6 @@
 package msgpack
 
 import "base:runtime"
-import "core:math"
 import "core:strconv"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -11,7 +10,7 @@ import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
 
 // Byte-preserving MessagePack overlay editing over `binary.commit` (`edit_init`, `edit_destroy`, `commit`,
-// `commit_document`, `walk_fragment`), supporting `.Tag` overrides (`-128..127` / `"datetime"`), `.Bytes`, `.Raw`,
+// `commit_document`), supporting `.Tag` overrides (`-128..127` / `"datetime"`), `.Bytes`, `.Raw`,
 // `.Base_Ref`, structural deltas, reorder validation, cross-spec `.Compact` upgrades, and incremental splicing.
 
 Overlay :: edit.Overlay
@@ -85,7 +84,6 @@ Tag_Edit :: enum u8 {
 	Keep,
 	Delete,
 	Ext_Int,
-	Datetime,
 }
 
 @(private = "file")
@@ -116,8 +114,23 @@ msgpack_put_head :: proc(data: rawptr, is_obj: bool, count: u64, dst: ^[dynamic]
 
 @(private = "file")
 msgpack_put_key :: proc(data: rawptr, key: string, node: tape.Node_Index, dst: ^[dynamic]u8) -> edit.Error {
-	_ = data
-	return append_msgpack_str(dst, key, node)
+	_, _ = data, node
+	return append_msgpack_str(dst, key)
+}
+
+@(private = "file")
+drop_foreign_facts :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, drop_tags: bool, dropped: ^tape.Facts) {
+	if read_as_msgpack(doc) {
+		return
+	}
+	for f in tape.facts_of(doc, at) {
+		if drop_tags || (f.kind != .Tag && f.kind != .Tag_Number) {
+			dropped^ += {f.kind}
+		}
+	}
+	if drop_tags && tape.date_kind(doc, at) != .None {
+		dropped^ += {.Tag}
+	}
 }
 
 @(private = "file")
@@ -130,23 +143,13 @@ msgpack_check_container_tags :: proc(
 	dropped: ^tape.Facts,
 	dst: ^[dynamic]u8,
 ) -> edit.Error {
-	_ = data
-	_ = tags_lo
-	_ = item_lo
-	_ = dst
+	_, _, _, _ = data, tags_lo, item_lo, dst
 	tag_mode, _ := parse_tag_override(dropped, n) or_return
-	if tag_mode == .Ext_Int || tag_mode == .Datetime {
+	if tag_mode == .Ext_Int {
 		return edit.refuse(.Fact_No_Place, "MessagePack ext tag cannot wrap containers")
 	}
-	if base_c != tape.NO_NODE && !read_as_msgpack(doc) {
-		for f in tape.facts_of(doc, base_c) {
-			if (f.kind != .Tag && f.kind != .Tag_Number) || tag_mode != .Delete {
-				dropped^ += {f.kind}
-			}
-		}
-		if tape.date_kind(doc, base_c) != .None && tag_mode != .Delete {
-			dropped^ += {.Tag}
-		}
+	if base_c != tape.NO_NODE {
+		drop_foreign_facts(doc, base_c, tag_mode != .Delete, dropped)
 	}
 	return nil
 }
@@ -155,21 +158,9 @@ msgpack_check_container_tags :: proc(
 msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node_Index, dropped: ^tape.Facts, dst: ^[dynamic]u8) -> edit.Error {
 	cc := (^Edit_Ctx)(data)
 	bnode := doc.nodes[base_key]
-	is_mp := read_as_msgpack(doc)
-	if !is_mp {
-		for f in tape.facts_of(doc, base_key) {
-			dropped^ += {f.kind}
-		}
-		if tape.date_kind(doc, base_key) != .None {
-			dropped^ += {.Tag}
-		}
-	}
+	drop_foreign_facts(doc, base_key, true, dropped)
 	#partial switch bnode.kind {
 	case .Number:
-		if is_mp {
-			put_compact_number_bytes(dst, number_value(doc.src, bnode)) or_return
-			return nil
-		}
 		num, ok := tape.node_number(doc, base_key)
 		if !ok || (num.kind != .Int && num.kind != .Uint) {
 			return edit.refuse(.Unspellable_Value, "unsupported MessagePack map key number")
@@ -177,11 +168,11 @@ msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.N
 		put_compact_number_bytes(dst, num) or_return
 		return nil
 	case .Bytes:
-		return append_msgpack_bin(dst, tape.span_bytes(doc, bnode.lo, bnode.n), base_key)
+		return append_msgpack_bin(dst, tape.span_bytes(doc, bnode.lo, bnode.n))
 	case .String, .Plain:
 		tk := edit.decode_node_text_tmp(doc, base_key, cc.allocator) or_return
 		defer edit.free_tmp_text(tk, cc.allocator)
-		return append_msgpack_str(dst, tk.text, base_key)
+		return append_msgpack_str(dst, tk.text)
 	}
 	return edit.refuse(.Unspellable_Value, "unsupported MessagePack map key kind")
 }
@@ -222,16 +213,9 @@ msgpack_spell_value :: proc(
 		// Fact-only edit on a base leaf.
 		tag_mode, ext_type := parse_tag_override(dropped, n) or_return
 		if tag_mode == .Keep {
-			target := n.base if verbatim_ok && n.base != tape.NO_NODE else base_node
-			return spell_base_or_verbatim(doc, cc.spec, target, verbatim_ok && n.base != tape.NO_NODE, dropped, cc.allocator, dst)
+			return spell_base_or_verbatim(doc, cc.spec, base_node, verbatim_ok, dropped, cc.allocator, dst)
 		}
-		if !read_as_msgpack(doc) {
-			for f in tape.facts_of(doc, base_node) {
-				if f.kind != .Tag && f.kind != .Tag_Number {
-					dropped^ += {f.kind}
-				}
-			}
-		}
+		drop_foreign_facts(doc, base_node, false, dropped)
 		return apply_tag_on_base_leaf(doc, cc.spec, base_node, tag_mode, ext_type, dropped, cc.allocator, dst)
 	}
 	if n.val.kind == .Base_Ref {
@@ -239,9 +223,10 @@ msgpack_spell_value :: proc(
 		if tag_mode == .Keep {
 			return spell_base_or_verbatim(doc, cc.spec, n.val.base_ref, verbatim_ok, dropped, cc.allocator, dst)
 		}
-		if (tag_mode == .Ext_Int || tag_mode == .Datetime) && doc.nodes[n.val.base_ref].kind >= .Array {
+		if tag_mode == .Ext_Int && doc.nodes[n.val.base_ref].kind >= .Array {
 			return edit.refuse(.Fact_No_Place, "MessagePack ext tag cannot wrap containers")
 		}
+		drop_foreign_facts(doc, n.val.base_ref, false, dropped)
 		return apply_tag_on_base_leaf(doc, cc.spec, n.val.base_ref, tag_mode, ext_type, dropped, cc.allocator, dst)
 	}
 	return emit_scalar_node(n, dropped, dst)
@@ -285,7 +270,7 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 		}
 		v := tag_fo.values[0]
 		if is_datetime_tag_name(v) {
-			return .Datetime, -1, nil
+			return .Ext_Int, -1, nil
 		}
 		parsed, pok := strconv.parse_i64_maybe_prefixed(v)
 		if !pok || parsed < -128 || parsed > 127 {
@@ -301,49 +286,6 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 
 @(private = "file")
 write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, dropped: ^tape.Facts, allocator: runtime.Allocator, dst: ^[dynamic]u8) -> edit.Error {
-	if bnode := doc.nodes[at]; bnode.kind <= .Plain && (doc.present == {} || len(tape.facts_of(doc, at)) == 0) && tape.date_kind(doc, at) == .None {
-		#partial switch bnode.kind {
-		case .Null:
-			append(dst, u8(0xc0)) or_return
-			return nil
-		case .False:
-			append(dst, u8(0xc2)) or_return
-			return nil
-		case .True:
-			append(dst, u8(0xc3)) or_return
-			return nil
-		case .Number:
-			if read_as_msgpack(doc) && (spec != .Compact || doc.format == as(.Compact)) {
-				append(dst, ..tape.span_bytes(doc, bnode.lo, bnode.n)) or_return
-				return nil
-			}
-			num, nok := tape.node_number(doc, at)
-			if !nok || num.kind == .Wide {
-				return edit.refuse(.Unspellable_Value, "value cannot be encoded in MessagePack")
-			}
-			put_compact_number_bytes(dst, num) or_return
-			return nil
-		case .Bytes:
-			tk := base_bytes_tmp(doc, at, allocator) or_return
-			defer edit.free_tmp_text(tk, allocator)
-			return append_msgpack_bin(dst, transmute([]u8)tk.text, at)
-		case .String, .Plain:
-			if bnode.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 {
-				raw := tape.span_bytes(doc, bnode.lo, bnode.n)
-				if u64(len(raw)) > u64(max(u32)) {
-					return edit.refuse(.Unspellable_Value, "oversized string")
-				}
-				buf: [5]u8 = ---
-				k := encode_str_head(&buf[0], u32(len(raw)))
-				append(dst, ..buf[:k]) or_return
-				append(dst, ..raw) or_return
-				return nil
-			}
-			tk := edit.decode_node_text_tmp(doc, at, allocator) or_return
-			defer edit.free_tmp_text(tk, allocator)
-			return append_msgpack_str(dst, tk.text, at)
-		}
-	}
 	encoded, wdrop, werr := write(doc, spec, {node = at}, allocator)
 	if werr != nil {
 		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be encoded in MessagePack", "MessagePack write failed")
@@ -355,7 +297,7 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 }
 
 @(private = "file")
-append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) -> edit.Error {
+append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string) -> edit.Error {
 	if !kernel.utf8_valid(transmute([]u8)s) || u64(len(s)) > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "invalid UTF-8 or oversized string")
 	}
@@ -367,7 +309,7 @@ append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) 
 }
 
 @(private = "file")
-append_msgpack_bin :: proc(dst: ^[dynamic]u8, raw: []u8, node: tape.Node_Index) -> edit.Error {
+append_msgpack_bin :: proc(dst: ^[dynamic]u8, raw: []u8) -> edit.Error {
 	if u64(len(raw)) > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "oversized binary payload")
 	}
@@ -379,14 +321,9 @@ append_msgpack_bin :: proc(dst: ^[dynamic]u8, raw: []u8, node: tape.Node_Index) 
 }
 
 @(private = "file")
-append_msgpack_ext :: proc(dst: ^[dynamic]u8, ext_type: i8, raw: []u8, node: tape.Node_Index) -> edit.Error {
+append_msgpack_ext :: proc(dst: ^[dynamic]u8, ext_type: i8, raw: []u8) -> edit.Error {
 	if u64(len(raw)) > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "oversized ext payload")
-	}
-	if ext_type == -1 {
-		if _, _, ok := timestamp_decode(raw); !ok {
-			return edit.refuse(.Fact_No_Place, "MessagePack timestamp ext -1 requires valid 4/8/12-byte payload")
-		}
 	}
 	buf: [6]u8 = ---
 	k := encode_ext_head(&buf[0], ext_type, u32(len(raw)))
@@ -398,15 +335,35 @@ append_msgpack_ext :: proc(dst: ^[dynamic]u8, ext_type: i8, raw: []u8, node: tap
 @(private = "file")
 append_msgpack_timestamp :: proc(dst: ^[dynamic]u8, sec: i64, nsec: u32) -> runtime.Allocator_Error {
 	buf: [15]u8 = ---
-	total, _ := encode_timestamp(&buf[0], sec, nsec)
+	total := encode_timestamp(&buf[0], sec, nsec)
 	_, err := append(dst, ..buf[:total])
 	return err
 }
 
 @(private = "file")
+append_mp_timestamp_text :: proc(dst: ^[dynamic]u8, text: string) -> edit.Error {
+	sec, nsec, tok := spell.date_time_utc(text)
+	if !tok {
+		return edit.refuse(.Fact_No_Place, "MessagePack datetime tag requires RFC 3339 date-time string")
+	}
+	append_msgpack_timestamp(dst, sec, nsec) or_return
+	return nil
+}
+
+@(private = "file")
+append_mp_timestamp_bytes :: proc(dst: ^[dynamic]u8, raw: []u8) -> edit.Error {
+	sec, nsec, tok := timestamp_decode(raw)
+	if !tok {
+		return edit.refuse(.Fact_No_Place, "MessagePack timestamp requires 4/8/12-byte payload")
+	}
+	append_msgpack_timestamp(dst, sec, nsec) or_return
+	return nil
+}
+
+@(private = "file")
 emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynamic]u8) -> edit.Error {
 	tag_mode, ext_type := parse_tag_override(dropped, n) or_return
-	tagged := tag_mode == .Ext_Int || tag_mode == .Datetime
+	tagged := tag_mode == .Ext_Int
 	#partial switch n.val.kind {
 	case .Null, .False, .True:
 		if tagged {
@@ -432,31 +389,21 @@ emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynami
 		}
 		put_compact_number_bytes(dst, num) or_return
 	case .String:
-		if tag_mode == .Datetime || (tag_mode == .Ext_Int && ext_type == -1) {
-			sec, nsec, tok := spell.date_time_utc(n.val.text)
-			if !tok {
-				return edit.refuse(.Fact_No_Place, "MessagePack datetime tag requires RFC 3339 date-time string")
-			}
-			append_msgpack_timestamp(dst, sec, nsec) or_return
-			return nil
+		if tagged && ext_type == -1 {
+			return append_mp_timestamp_text(dst, n.val.text)
 		}
-		if tag_mode == .Ext_Int {
+		if tagged {
 			return edit.refuse(.Fact_No_Place, "MessagePack non-timestamp ext tag applies to Bytes values")
 		}
-		append_msgpack_str(dst, n.val.text, n.base) or_return
+		append_msgpack_str(dst, n.val.text) or_return
 	case .Bytes:
-		if tag_mode == .Datetime || (tag_mode == .Ext_Int && ext_type == -1) {
-			sec, nsec, tok := timestamp_decode(n.val.raw)
-			if !tok {
-				return edit.refuse(.Fact_No_Place, "MessagePack timestamp requires 4/8/12-byte payload")
-			}
-			append_msgpack_timestamp(dst, sec, nsec) or_return
-			return nil
+		if tagged && ext_type == -1 {
+			return append_mp_timestamp_bytes(dst, n.val.raw)
 		}
-		if tag_mode == .Ext_Int {
-			return append_msgpack_ext(dst, ext_type, n.val.raw, n.base)
+		if tagged {
+			return append_msgpack_ext(dst, ext_type, n.val.raw)
 		}
-		return append_msgpack_bin(dst, n.val.raw, n.base)
+		return append_msgpack_bin(dst, n.val.raw)
 	case .Raw:
 		append(dst, n.val.text) or_return
 	case:
@@ -468,7 +415,7 @@ emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynami
 @(private = "file")
 base_bytes_tmp :: proc(doc: ^tape.Document, at: tape.Node_Index, allocator: runtime.Allocator) -> (tk: edit.Tmp_Text, err: edit.Error) {
 	bnode := doc.nodes[at]
-	if !read_as_msgpack(doc) && bnode.role == .Value && bnode.spelling & tape.SPELLING_DECODE != 0 {
+	if !read_as_msgpack(doc) && bnode.spelling & tape.SPELLING_DECODE != 0 {
 		tk = edit.decode_node_text_tmp(doc, at, allocator) or_return
 		return tk, nil
 	}
@@ -491,38 +438,35 @@ apply_tag_on_base_leaf :: proc(
 	case .Keep:
 		return write_base_subtree(doc, spec, base_idx, dropped, allocator, dst)
 	case .Delete:
-		if bnode.kind == .Bytes {
+		#partial switch bnode.kind {
+		case .Number:
+			num, nok := tape.node_number(doc, base_idx)
+			if !nok || num.kind == .Wide {
+				return edit.refuse(.Unspellable_Value, "value cannot be encoded in MessagePack")
+			}
+			put_compact_number_bytes(dst, num) or_return
+			return nil
+		case .Bytes:
 			tk := base_bytes_tmp(doc, base_idx, allocator) or_return
 			defer edit.free_tmp_text(tk, allocator)
-			return append_msgpack_bin(dst, transmute([]u8)tk.text, base_idx)
-		}
-		if bnode.kind == .String || bnode.kind == .Plain {
+			return append_msgpack_bin(dst, transmute([]u8)tk.text)
+		case .String, .Plain:
 			tk := edit.decode_node_text_tmp(doc, base_idx, allocator) or_return
 			defer edit.free_tmp_text(tk, allocator)
-			return append_msgpack_str(dst, tk.text, base_idx)
+			return append_msgpack_str(dst, tk.text)
 		}
 		return write_base_subtree(doc, spec, base_idx, dropped, allocator, dst)
-	case .Datetime, .Ext_Int:
-		if mode == .Datetime || ext_type == -1 {
+	case .Ext_Int:
+		if ext_type == -1 {
 			if bnode.kind == .Bytes {
 				tk := base_bytes_tmp(doc, base_idx, allocator) or_return
 				defer edit.free_tmp_text(tk, allocator)
-				sec, nsec, ok := timestamp_decode(transmute([]u8)tk.text)
-				if !ok {
-					return edit.refuse(.Fact_No_Place, "MessagePack timestamp requires 4/8/12-byte payload")
-				}
-				append_msgpack_timestamp(dst, sec, nsec) or_return
-				return nil
+				return append_mp_timestamp_bytes(dst, transmute([]u8)tk.text)
 			}
 			if bnode.kind == .String || bnode.kind == .Plain {
 				tk := edit.decode_node_text_tmp(doc, base_idx, allocator) or_return
 				defer edit.free_tmp_text(tk, allocator)
-				sec, nsec, ok := spell.date_time_utc(tk.text)
-				if !ok {
-					return edit.refuse(.Fact_No_Place, "MessagePack timestamp tag requires RFC 3339 date-time string")
-				}
-				append_msgpack_timestamp(dst, sec, nsec) or_return
-				return nil
+				return append_mp_timestamp_text(dst, tk.text)
 			}
 			return edit.refuse(.Fact_No_Place, "cannot apply MessagePack timestamp tag to this value")
 		}
@@ -531,22 +475,17 @@ apply_tag_on_base_leaf :: proc(
 		}
 		tk := base_bytes_tmp(doc, base_idx, allocator) or_return
 		defer edit.free_tmp_text(tk, allocator)
-		return append_msgpack_ext(dst, ext_type, transmute([]u8)tk.text, base_idx)
+		return append_msgpack_ext(dst, ext_type, transmute([]u8)tk.text)
 	}
 	return nil
 }
 
-// Parses a number text into a `spell.Number`, allowing `"NaN"`, `"Inf"`, `"+Inf"`, `"-Inf"`
+// Parses a number text into a `spell.Number`, accepting `spell.number_nonfinite` spellings
 // alongside finite JSON numbers within 64-bit integer or IEEE binary64 range.
 @(private = "file")
 parse_token_number :: proc "contextless" (text: string) -> (spell.Number, bool) {
-	switch text {
-	case "NaN":
-		return {transmute(u64)math.nan_f64(), .Float}, true
-	case "Inf", "+Inf":
-		return {transmute(u64)math.inf_f64(1), .Float}, true
-	case "-Inf":
-		return {transmute(u64)math.inf_f64(-1), .Float}, true
+	if nf, ok := spell.number_nonfinite(text); ok {
+		return nf, true
 	}
 	if !tape.is_json_number(transmute([]u8)text) {
 		return {}, false
@@ -554,12 +493,6 @@ parse_token_number :: proc "contextless" (text: string) -> (spell.Number, bool) 
 	num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
 	if !ok || num.kind == .Wide {
 		return {}, false
-	}
-	if num.kind == .Float {
-		f := transmute(f64)num.bits
-		if math.is_nan(f) || math.is_inf(f) {
-			return {}, false
-		}
 	}
 	return num, true
 }

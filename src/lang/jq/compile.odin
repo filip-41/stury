@@ -108,7 +108,7 @@ compile :: proc(src: string, opts: Compile_Options = {}, allocator := context.al
 	for lib in libs {
 		bind_lib(&r, lib, nil)
 	}
-	scope := import_scope(&r, imports, nil)
+	scope := import_scope(imports, nil)
 	prog.body = body
 	resolve(&r, body, scope, 0)
 	prog.embeds = r.embeds[:]
@@ -261,7 +261,7 @@ lookup :: proc(s: ^Scope, kind: Ref_Kind, name: string, arity: int) -> ^Scope {
 			if e.kind == kind || (kind == .Var && e.kind == .Global) {
 				return e
 			}
-		case .Def, .Param:
+		case .Def:
 			if (e.kind == .Def || e.kind == .Param) && e.arity == arity {
 				return e
 			}
@@ -417,7 +417,7 @@ queue_body :: proc(r: ^Resolver, fn: ^Func) {
 }
 
 @(private)
-import_scope :: proc(r: ^Resolver, imports: []Import, s: ^Scope) -> ^Scope {
+import_scope :: proc(imports: []Import, s: ^Scope) -> ^Scope {
 	top := s
 	for imp in imports {
 		lib := imp.lib
@@ -440,7 +440,7 @@ import_scope :: proc(r: ^Resolver, imports: []Import, s: ^Scope) -> ^Scope {
 
 @(private)
 bind_lib :: proc(r: ^Resolver, lib: ^Lib, base: ^Scope) {
-	s := import_scope(r, lib.imports, base)
+	s := import_scope(lib.imports, base)
 	entries := make([dynamic]^Scope)
 	for d := lib.defs; d != nil; d = d.a {
 		s = def_entry(r, d.fn, s, 0)

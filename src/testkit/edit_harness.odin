@@ -55,6 +55,18 @@ edit_run_impl :: proc(
 	return spliced, res, cerr, true
 }
 
+@(private = "file")
+edit_commit_tail :: proc(t: ^testing.T, r: ^edit.Commit_Result, cerr: edit.Error, built_ok: bool, label: string, loc: runtime.Source_Code_Location) -> bool {
+	if !built_ok {
+		return false
+	}
+	if !testing.expectf(t, cerr == nil, "edit harness %s failed: %v", label, cerr, loc = loc) {
+		edit.destroy_commit_result(r)
+		return false
+	}
+	return true
+}
+
 // Builds `src`, initializes an `edit.Overlay`, invokes `mutate`, and commits via `ops.commit`.
 // On success returns `(res, true)` and the caller owns `res` (`defer edit.destroy_commit_result(&res)`).
 run_edit_bytes :: proc(
@@ -62,11 +74,7 @@ run_edit_bytes :: proc(
 	opts := edit.Options{}, allocator := context.allocator, loc := #caller_location,
 ) -> (res: edit.Commit_Result, ok: bool) {
 	_, r, cerr, built_ok := edit_run_impl(t, ops, src, mutate, nil, nil, opts, false, allocator, loc)
-	if !built_ok {
-		return {}, false
-	}
-	if !testing.expectf(t, cerr == nil, "edit harness commit failed: %v", cerr, loc = loc) {
-		edit.destroy_commit_result(&r)
+	if !edit_commit_tail(t, &r, cerr, built_ok, "commit", loc) {
 		return {}, false
 	}
 	return r, true
@@ -84,11 +92,7 @@ run_edit_bytes_with :: proc(
 	opts := edit.Options{}, allocator := context.allocator, loc := #caller_location,
 ) -> (res: edit.Commit_Result, ok: bool) {
 	_, r, cerr, built_ok := edit_run_impl(t, ops, src, nil, mutate, user, opts, false, allocator, loc)
-	if !built_ok {
-		return {}, false
-	}
-	if !testing.expectf(t, cerr == nil, "edit harness commit failed: %v", cerr, loc = loc) {
-		edit.destroy_commit_result(&r)
+	if !edit_commit_tail(t, &r, cerr, built_ok, "commit", loc) {
 		return {}, false
 	}
 	return r, true
@@ -110,12 +114,8 @@ run_edit_doc_bytes :: proc(
 	opts := edit.Options{}, allocator := context.allocator, loc := #caller_location,
 ) -> (spliced: tape.Document, res: edit.Commit_Result, ok: bool) {
 	s, r, cerr, built_ok := edit_run_impl(t, ops, src, mutate, nil, nil, opts, true, allocator, loc)
-	if !built_ok {
-		return {}, {}, false
-	}
-	if !testing.expectf(t, cerr == nil, "edit harness commit_document failed: %v", cerr, loc = loc) {
+	if !edit_commit_tail(t, &r, cerr, built_ok, "commit_document", loc) {
 		tape.destroy_document(&s)
-		edit.destroy_commit_result(&r)
 		return {}, {}, false
 	}
 	return s, r, true
@@ -133,12 +133,8 @@ run_edit_doc_bytes_with :: proc(
 	opts := edit.Options{}, allocator := context.allocator, loc := #caller_location,
 ) -> (spliced: tape.Document, res: edit.Commit_Result, ok: bool) {
 	s, r, cerr, built_ok := edit_run_impl(t, ops, src, nil, mutate, user, opts, true, allocator, loc)
-	if !built_ok {
-		return {}, {}, false
-	}
-	if !testing.expectf(t, cerr == nil, "edit harness commit_document failed: %v", cerr, loc = loc) {
+	if !edit_commit_tail(t, &r, cerr, built_ok, "commit_document", loc) {
 		tape.destroy_document(&s)
-		edit.destroy_commit_result(&r)
 		return {}, {}, false
 	}
 	return s, r, true
@@ -153,17 +149,25 @@ run_edit_doc_str_with :: proc(
 
 run_edit_doc :: proc {run_edit_doc_bytes, run_edit_doc_str, run_edit_doc_bytes_with, run_edit_doc_str_with}
 
+@(private = "file")
+expect_edit_check :: proc(t: ^testing.T, res: ^edit.Commit_Result, ok: bool, want: []u8, as_str: bool, loc: runtime.Source_Code_Location) -> bool {
+	if !ok {
+		return false
+	}
+	defer edit.destroy_commit_result(res)
+	if as_str {
+		return testing.expectf(t, bytes.equal(res.bytes, want), "edit bytes mismatch:\ngot:  %q\nwant: %q", string(res.bytes), string(want), loc = loc)
+	}
+	return testing.expectf(t, bytes.equal(res.bytes, want), "edit bytes mismatch:\ngot:  %x\nwant: %x", res.bytes, want, loc = loc)
+}
+
 // Runs `run_edit` and asserts exact byte equality with `want`, destroying the commit result automatically.
 expect_edit_bytes :: proc(
 	t: ^testing.T, ops: Edit_Ops, src, want: []u8, mutate: Edit_Mutate_Proc,
 	opts := edit.Options{}, allocator := context.allocator, loc := #caller_location,
 ) -> bool {
 	res, ok := run_edit_bytes(t, ops, src, mutate, opts, allocator, loc)
-	if !ok {
-		return false
-	}
-	defer edit.destroy_commit_result(&res)
-	return testing.expectf(t, bytes.equal(res.bytes, want), "edit bytes mismatch:\ngot:  %x\nwant: %x", res.bytes, want, loc = loc)
+	return expect_edit_check(t, &res, ok, want, false, loc)
 }
 
 expect_edit_str :: proc(
@@ -171,11 +175,7 @@ expect_edit_str :: proc(
 	opts := edit.Options{}, allocator := context.allocator, loc := #caller_location,
 ) -> bool {
 	res, ok := run_edit_str(t, ops, src, mutate, opts, allocator, loc)
-	if !ok {
-		return false
-	}
-	defer edit.destroy_commit_result(&res)
-	return testing.expect_value(t, string(res.bytes), want, loc = loc)
+	return expect_edit_check(t, &res, ok, transmute([]u8)want, true, loc)
 }
 
 expect_edit_bytes_with :: proc(
@@ -183,11 +183,7 @@ expect_edit_bytes_with :: proc(
 	opts := edit.Options{}, allocator := context.allocator, loc := #caller_location,
 ) -> bool {
 	res, ok := run_edit_bytes_with(t, ops, src, user, mutate, opts, allocator, loc)
-	if !ok {
-		return false
-	}
-	defer edit.destroy_commit_result(&res)
-	return testing.expectf(t, bytes.equal(res.bytes, want), "edit bytes mismatch:\ngot:  %x\nwant: %x", res.bytes, want, loc = loc)
+	return expect_edit_check(t, &res, ok, want, false, loc)
 }
 
 expect_edit_str_with :: proc(
@@ -195,11 +191,7 @@ expect_edit_str_with :: proc(
 	opts := edit.Options{}, allocator := context.allocator, loc := #caller_location,
 ) -> bool {
 	res, ok := run_edit_str_with(t, ops, src, user, mutate, opts, allocator, loc)
-	if !ok {
-		return false
-	}
-	defer edit.destroy_commit_result(&res)
-	return testing.expect_value(t, string(res.bytes), want, loc = loc)
+	return expect_edit_check(t, &res, ok, transmute([]u8)want, true, loc)
 }
 
 expect_edit :: proc {expect_edit_bytes, expect_edit_str, expect_edit_bytes_with, expect_edit_str_with}

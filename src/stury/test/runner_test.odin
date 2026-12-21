@@ -870,4 +870,18 @@ parallel_spine_collect_and_sql_pred_tsan :: proc(t: ^testing.T) {
 		testing.expect_value(t, jres.err, stury.Query_Error.None)
 		testing.expect_value(t, len(jcol.items), want)
 	}
+	// G210-F02: strictly later successful record clears recoverable .Failed merge error.
+	{
+		jp, _ := stury.jq_compile(`.a`); defer stury.jq_destroy(jp)
+		s: stury.Query_Session
+		stury.session_init_jq(&s, jp.prog, &jp.plan, {}, context.allocator); defer stury.session_destroy(&s)
+		w, wok := stury.session_new_worker(&s, s.locked_alloc); testing.expect(t, wok); defer stury.session_free_worker(w)
+		w.err_query_kind = .Failed
+		stury.session_merge_outcome(&s, w, {file_idx = 0, lo = 0, rec_idx = 0}, .Failed, true, rec_failed = true)
+		stury.session_merge_outcome(&s, w, {file_idx = 1, lo = 0, rec_idx = 0}, .None, true, rec_failed = false)
+		testing.expect(t, !s.merge.has_err && !s.merge.last_was_err)
+		stury.session_merge_outcome(&s, w, {file_idx = 0, lo = 0, rec_idx = 0}, .No_Memory, true, rec_failed = true)
+		stury.session_merge_outcome(&s, w, {file_idx = 1, lo = 0, rec_idx = 0}, .None, true, rec_failed = false)
+		testing.expect(t, s.merge.has_err)
+	}
 }

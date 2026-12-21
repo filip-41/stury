@@ -488,6 +488,15 @@ follow_csv_header_multiline_comments_and_dups :: proc(t: ^testing.T) {
 	defer { delete(fout); delete(ferr) }
 	testing.expect_value(t, fcode, 0)
 	testing.expect_value(t, fout, "{\"a\":\"1\"}\n")
+
+	cfg := write_tmp_str(t, dir, "stury.toml", "version = 1\n[[rules]]\nfiles = [\"semi.csv\"]\ndelimiter = \";\"\n"); defer delete(cfg)
+	scpath := write_tmp_str(t, dir, "semi.csv", "k;v\na;1\n"); defer delete(scpath)
+	scode, sout, serr := run_follow_script(t, {"--config", cfg, "--follow", "-c", ".v", scpath}, scpath, {
+		{.Wait_Out, "\"1\"\n", nil, 0},
+	})
+	defer { delete(sout); delete(serr) }
+	testing.expect_value(t, scode, 0)
+	testing.expect_value(t, sout, "\"1\"\n")
 }
 
 @(test)

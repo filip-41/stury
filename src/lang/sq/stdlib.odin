@@ -3,7 +3,6 @@ package sq
 import "core:fmt"
 import "core:math"
 import "core:strings"
-import "core:unicode/utf8"
 import "stury:lib/base/peg"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -239,9 +238,7 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 	case .Graphemes:
 		s, st := req_text(ctx, args[0], "graphemes input")
 		if st != .Ok { return query.ABSENT, st }
-		v, ok := query.grapheme_split(h, s)
-		if !ok { return query.NULL, .Error }
-		return v, .Ok
+		return query.grapheme_split(h, s)
 	case .Grapheme_Length:
 		s, st := req_text(ctx, args[0], "grapheme_length input")
 		if st != .Ok { return query.ABSENT, st }
@@ -484,7 +481,7 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		return query.scale_array(h, args[0], op)
 	case .Frequency:
 		if st := req_array(ctx, args[0], "frequency"); st != .Ok { return query.ABSENT, st }
-		return query.frequency(h, args[0], query.JSON_ORDER)
+		return query.frequency(h, args[0], SQ_VALUE_COLL)
 	case .Histogram:
 		if st := req_array(ctx, args[0], "histogram"); st != .Ok { return query.ABSENT, st }
 		bins, bst := req_integer_arg(ctx, args[1], "histogram bins")
@@ -521,14 +518,20 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 	case .Format_Duration:
 		return query.format_duration(h, args[0])
 	case .Md5, .Sha1, .Sha256, .Sha512:
+		s, st := input_text_or_bytes(ctx, args[0], "digest")
+		if st != .Ok { return query.NULL, st }
 		kind: query.Digest = .Md5 if id == .Md5 else (.Sha1 if id == .Sha1 else (.Sha256 if id == .Sha256 else .Sha512))
-		return query.digest_value(h, args[0], kind)
+		return query.digest_hex(h, s, kind)
 	case .Crc32:
 		s, st := input_text_or_bytes(ctx, args[0], "crc32")
 		if st != .Ok { return query.NULL, st }
 		return query.int_value(i64(query.crc32(s))), .Ok
 	case .Hmac_Sha256, .Hmac_Sha512:
-		return query.hmac_value(h, args[0], args[1], .Sha256 if id == .Hmac_Sha256 else .Sha512)
+		s, st := input_text_or_bytes(ctx, args[0], "hmac")
+		if st != .Ok { return query.NULL, st }
+		k, kst := req_text(ctx, args[1], "hmac key")
+		if kst != .Ok { return query.NULL, kst }
+		return query.hmac_hex(h, s, k, .Sha256 if id == .Hmac_Sha256 else .Sha512)
 	case .Hex_Encode:
 		s, st := input_text_or_bytes(ctx, args[0], "hex_encode")
 		if st != .Ok { return query.ABSENT, st }
@@ -571,7 +574,7 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		if len(args) >= 1 {
 			ms, mst := req_integer_arg(ctx, args[0], "uuid_v7 timestamp")
 			if mst != .Ok { return query.NULL, mst }
-			v, ok, ust := query.uuid_v7(h, ctx.opts.host, ms, has_ms = true)
+			v, ok, ust := query.uuid_v7(h, ctx.opts.host, ms)
 			if ust != .Ok { return query.NULL, ust }
 			if !ok { return query.NULL, ctx_raise(ctx, "uuid_v7 requires host random hook") }
 			return v, .Ok
@@ -667,8 +670,6 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		return parse_builtin(ctx, args, false)
 	case .Try_Parse:
 		return parse_builtin(ctx, args, true)
-	case .Host_Input, .Host_Inputs, .Host_Args, .Host_Sources:
-		return query.NULL, ctx_raise(ctx, "host bindings are not callable")
 	case .Zip, .Search, .Css, .Xpath, .Jsonpath:
 		return query.NULL, ctx_raise(ctx, "sequence builtin used as a single value")
 	}
@@ -740,7 +741,7 @@ has_builtin :: proc(ctx: ^Eval_Ctx, base, key: query.Value) -> (query.Value, que
 	}
 	if bt == .Array {
 		if !query.is_number(key) || query.is_nan_value(key) { return query.FALSE, .Ok }
-		i, ok := access_integer(ctx, key)
+		i, ok := access_integer(key)
 		return query.bool_value(ok && i >= 0 && i < query.length_of(h, base)), .Ok
 	}
 	return query.FALSE, ctx_raise(ctx, "has requires an object")
@@ -1018,6 +1019,9 @@ conversion_strict :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, v: query.Value) -> (qu
 		if t == .True || t == .False { return query.retain(v), .Ok }
 		if t == .Number {
 			f := query.as_f64(v)
+			if math.is_inf(f, 0) && query.is_integer(v) {
+				return query.bool_value(!query.numbers_equal(h, v, query.int_value(0))), .Ok
+			}
 			if math.is_nan(f) || math.is_inf(f, 0) {
 				return query.NULL, ctx_raise(ctx, "to_bool: non-finite number cannot be converted")
 			}
@@ -1117,21 +1121,12 @@ captures_object :: proc(
 	obj, ost := query.make_object(h, max(len(names) - 1, 0))
 	if ost != .Ok { return query.NULL, ost }
 	defer if status != .Ok { query.release(h, obj) }
-	for g in 1 ..< len(names) {
-		if names[g] == "" || g != query.regex_find_capture_group(names, names[g], found) { continue }
-		val: query.Value = query.NULL
-		if found[2 * g] >= 0 {
-			lo, hi := found[2 * g], found[2 * g + 1]
-			if lo >= 0 && hi >= lo && hi <= len(s) {
-				tv, ok, tst := coerce_capture_value(h, s[lo:hi], capture_type_at(capture_types, g))
-				if tst != .Ok { return query.NULL, tst }
-				if ok { val = tv }
-			}
-		}
-		kv, kst := query.text_value(h, names[g])
-		if kst != .Ok { query.release(h, val); return query.NULL, kst }
-		if ps := query.object_put(h, &obj, kv, val); ps != .Ok { return query.NULL, ps }
-	}
+	if st := for_each_named_capture(ctx, names, s, found, capture_types, true, &obj, proc(ctx: ^Eval_Ctx, name: string, val: query.Value, user: rawptr) -> query.Status {
+		obj := (^query.Value)(user)
+		kv, kst := query.text_value(ctx.h, name)
+		if kst != .Ok { query.release(ctx.h, val); return kst }
+		return query.object_put(ctx.h, obj, kv, val)
+	}); st != .Ok { return query.NULL, st }
 	return obj, .Ok
 }
 
@@ -1211,56 +1206,28 @@ regex_replace_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, all: bool) ->
 	if fst != .Ok { return query.NULL, fst }
 	re, capture_types, gst := get_regex_checked(ctx, args[1], flags)
 	if gst != .Ok { return query.NULL, gst }
+	sc, scst := ctx_scratch(ctx)
+	if scst != .Ok { return query.NULL, scst }
+	res: query.Value
+	matched: bool
+	rrst: query.Status
 	if len(capture_types) == 0 {
-		sc, scst := ctx_scratch(ctx)
-		if scst != .Ok { return query.NULL, scst }
-		res, matched, rrst := query.regex_replace_template(h, re, sc, s, repl, all, ctx.steps)
-		if rrst != .Ok { return query.NULL, rrst }
-		if !matched { return query.retain(args[0]), .Ok }
-		return res, .Ok
-	}
-	alloc := query.heap_allocator(h)
-	out: [dynamic]u8
-	defer delete(out)
-	found_stack: [64]int
-	found, found_heap, ast := alloc_regex_found(h, found_width_for(re), found_stack[:])
-	if ast != .Ok { return query.NULL, ast }
-	defer if found_heap != nil { delete(found_heap, alloc) }
-	cursor, at := 0, 0
-	matched := false
-	for at <= len(s) {
-		if sst := ctx_step(ctx); sst != .Ok { return query.NULL, sst }
-		hit, hst := regex_search_typed(ctx, re, s, at, found, capture_types)
-		if hst != .Ok { return query.NULL, hst }
-		if !hit { break }
-		lo, hi := found[0], found[1]
-		if lo < cursor { break }
-		if !matched {
-			out.allocator = alloc
-			if rerr := reserve(&out, len(s) + 16); rerr != nil { return query.NULL, query.fail_memory(h) }
-			matched = true
+		res, matched, rrst = query.regex_replace_template(h, re, sc, s, repl, all, ctx.steps)
+	} else {
+		State :: struct {
+			ctx:           ^Eval_Ctx,
+			capture_types: []Capture_Type,
 		}
-		if !append_text_raw(&out, s[cursor:lo]) { return query.NULL, query.fail_memory(h) }
-		if est := query.regex_expand_template(h, &out, repl, s, re.names, found); est != .Ok { return query.NULL, est }
-		cursor = hi
-		if !all { break }
-		if hi == lo {
-			if hi < len(s) {
-				_, rw := utf8.decode_rune_in_string(s[hi:])
-				if rw <= 0 { rw = 1 }
-				if !append_text_raw(&out, s[hi:hi + rw]) { return query.NULL, query.fail_memory(h) }
-				cursor = hi + rw
-				at = cursor
-			} else {
-				break
-			}
-		} else {
-			at = hi
+		search_typed :: proc(user: rawptr, re: ^query.Regex, subj: string, at: int, found: []int) -> (bool, query.Status) {
+			st := (^State)(user)
+			return regex_search_typed(st.ctx, re, subj, at, found, st.capture_types)
 		}
+		state := State{ctx = ctx, capture_types = capture_types}
+		res, matched, rrst = query.regex_replace_template(h, re, sc, s, repl, all, ctx.steps, search_typed, &state)
 	}
+	if rrst != .Ok { return query.NULL, rrst }
 	if !matched { return query.retain(args[0]), .Ok }
-	if !append_text_raw(&out, s[cursor:]) { return query.NULL, query.fail_memory(h) }
-	return query.text_value(h, string(out[:]))
+	return res, .Ok
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,7 +1236,7 @@ regex_replace_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, all: bool) ->
 
 @(private)
 loc_builtin :: proc(ctx: ^Eval_Ctx, x: query.Value) -> (res: query.Value, status: query.Status) {
-	place, ok := query.value_place(ctx.h, x)
+	place, ok := query.value_place(x)
 	if !ok { return query.ABSENT, .Ok }
 	format_name := ""
 	doc, _, dok := query.value_origin_doc(x)
@@ -1479,17 +1446,54 @@ eval_seq_builtin_call :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: r
 				cleanup_arrs(ctx, arrs, bound)
 				return false, ctx_raise(ctx, "zip requires array or sequence arguments, got ", t)
 			}
-			bv, bst := query.built(h, v)
-			query.release(h, v)
-			if bst != .Ok { cleanup_arrs(ctx, arrs, bound); return false, bst }
-			arrs[i] = bv
+			arrs[i] = v
 			bound += 1
 		}
 		defer cleanup_arrs(ctx, arrs, bound)
-		n := len(query.items_of(arrs[0]))
+		n := query.length_of(h, arrs[0])
 		for i in 1 ..< bound {
-			if len(query.items_of(arrs[i])) != n {
+			if query.length_of(h, arrs[i]) != n {
 				return false, ctx_raise(ctx, "zip requires all inputs to have equal length")
+			}
+		}
+		need_cursors := false
+		for k in 0 ..< bound {
+			if arrs[k].kind != .Array { need_cursors = true; break }
+		}
+		cursors_stack: [8]query.Cursor
+		opened_stack: [8]bool
+		cursors: []query.Cursor
+		opened: []bool
+		cursors_heap: []query.Cursor
+		opened_heap: []bool
+		if need_cursors {
+			if bound <= len(cursors_stack) {
+				cursors = cursors_stack[:bound]
+				opened = opened_stack[:bound]
+			} else {
+				var_c, cerr := make([]query.Cursor, bound, alloc)
+				if cerr != nil { return false, query.fail_memory(h) }
+				var_o, oerr := make([]bool, bound, alloc)
+				if oerr != nil { delete(var_c, alloc); return false, query.fail_memory(h) }
+				cursors_heap, opened_heap = var_c, var_o
+				cursors, opened = var_c, var_o
+			}
+		}
+		defer {
+			for k in 0 ..< len(opened) {
+				if opened[k] { query.cursor_close(&cursors[k]) }
+			}
+			if opened_heap != nil { delete(opened_heap, alloc) }
+			if cursors_heap != nil { delete(cursors_heap, alloc) }
+		}
+		if need_cursors {
+			for k in 0 ..< bound {
+				if arrs[k].kind != .Array {
+					c, cst := query.cursor_open(h, arrs[k])
+					if cst != .Ok { return false, cst }
+					cursors[k] = c
+					opened[k] = true
+				}
 			}
 		}
 		for i in 0 ..< n {
@@ -1497,7 +1501,24 @@ eval_seq_builtin_call :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: r
 			tup, tst := query.make_array(h, bound)
 			if tst != .Ok { return false, tst }
 			for k in 0 ..< bound {
-				elem := query.retain(query.items_of(arrs[k])[i])
+				elem: query.Value
+				if arrs[k].kind == .Array {
+					elem = query.retain(query.items_of(arrs[k])[i])
+				} else {
+					ck, ev, more, nst := query.cursor_next(h, &cursors[k])
+					query.release(h, ck)
+					if nst != .Ok {
+						query.release(h, ev)
+						query.release(h, tup)
+						return false, nst
+					}
+					if !more {
+						query.release(h, ev)
+						query.release(h, tup)
+						return false, ctx_raise(ctx, "zip requires all inputs to have equal length")
+					}
+					elem = ev
+				}
 				if ast := query.append_owned(h, &tup, elem); ast != .Ok { query.release(h, tup); return false, ast }
 			}
 			keep, sst := sink(user, tup)

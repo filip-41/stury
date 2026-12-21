@@ -8,26 +8,6 @@ import "stury:lib/core/tape"
 
 // Object key sorting for `Tree` (`sort_keys`, CBOR `length_first`, and `no_dups`).
 
-// Bytewise `a < b` eight bytes at a time, inline where `runtime.string_cmp` is a call per compare.
-@(private = "file", require_results)
-name_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
-	n := min(len(a), len(b))
-	i := 0
-	for ; i + 8 <= n; i += 8 {
-		x := intrinsics.unaligned_load((^u64be)(raw_data(a)[i:]))
-		y := intrinsics.unaligned_load((^u64be)(raw_data(b)[i:]))
-		if x != y {
-			return x < y
-		}
-	}
-	for ; i < n; i += 1 {
-		if a[i] != b[i] {
-			return a[i] < b[i]
-		}
-	}
-	return len(a) < len(b)
-}
-
 @(private = "file", require_results)
 utf16_sort_key :: #force_inline proc "contextless" (r: rune) -> u32 {
 	if u32(r) < 0x10000 {
@@ -116,7 +96,13 @@ rank_less :: #force_inline proc "contextless" (a, b: Rank, $LENGTH_FIRST: bool, 
 		if a.key != b.key {
 			return a.key < b.key
 		}
-		return name_less(a.name, b.name)
+		m := min(len(a.name), len(b.name))
+		if m > 8 {
+			if c := runtime.memory_compare(raw_data(a.name)[8:], raw_data(b.name)[8:], m - 8); c != 0 {
+				return c < 0
+			}
+		}
+		return len(a.name) < len(b.name)
 	}
 }
 
@@ -181,11 +167,8 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 	order_inline: [64]Rank = ---
 	order := order_inline[:n] if n <= len(order_inline) else nil
 	if order == nil {
-		if order, err = make([]Rank, n, w.allocator); err != nil || len(order) < n {
-			if order != nil {
-				delete(order, w.allocator)
-			}
-			return halt_walk(w, err if err != nil else .Out_Of_Memory)
+		if order, err = tape.alloc_slice(Rank, n, w.allocator, zero = false); err != nil {
+			return halt_walk(w, err)
 		}
 	}
 	defer if n > len(order_inline) {

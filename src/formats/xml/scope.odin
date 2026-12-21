@@ -2,6 +2,7 @@ package xml
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 
 // Namespace scope indexing, attribute format marks, and element closing-tag offsets for XML documents.
@@ -205,7 +206,13 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 		}
 		return max_end, true
 	}
-	// A reference walked over its literal puts nodes in the internal subset, past the bytes of the element they are in.
+	// A reference walked over its literal puts nodes in the internal subset, and a partial (scanned) container may
+	// drop its last descendant: match the element's tags from its start tag at `lo`.
+	if doc.nodes[at].spelling & tape.CONTAINER_PARTIAL != 0 {
+		lo := doc.nodes[at].lo
+		if lo >= u64(len(src)) { return 0, false }
+		return balanced_end(src, lo), true
+	}
 	if dtd, ok := dtd_of(&doc.ext.format if doc.ext != nil else nil); ok && .In_Place in dtd.flags {
 		return balanced_end(src, doc.nodes[at].lo), true
 	}
@@ -240,14 +247,18 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 	t := doc.nodes[last]
 	p := t.lo + u64(t.n)
 	if k := doc.nodes[last - 1]; k.role == .Key && !tape.is_text_key(k) {
-		if t.n == 0 && src[t.lo] == '/' {
+		if t.n == 0 && t.lo < u64(len(src)) && src[t.lo] == '/' {
 			p = t.lo + 2
 		} else {
 			p = end_tag_end(src, p)
 		}
 	}
 	for _ in 0 ..< count {
-		p = end_tag_end(src, skip_misc(src, p))
+		q := markup.skip_misc(src, p, true)
+		if q >= u64(len(src)) {
+			return u64(len(src)), false
+		}
+		p = end_tag_end(src, q)
 	}
 	return p, true
 }
@@ -293,32 +304,13 @@ balanced_end :: proc "contextless" (src: []u8, lo: u64) -> u64 {
 	}
 }
 
-// Returns the first byte at or past `p` that is no whitespace, comment or processing instruction.
-@(private = "file")
-skip_misc :: proc "contextless" (src: []u8, p: u64) -> u64 {
-	p := p
-	for {
-		for p < u64(len(src)) && kernel.is_ws(src[p]) {
-			p += 1
-		}
-		// A CDATA section is content, which ends the run.
-		if p + 2 >= u64(len(src)) || src[p] != '<' || src[p + 1] != '?' && !(src[p + 1] == '!' && src[p + 2] == '-') {
-			return p
-		}
-		past, closed := markup_end(raw_data(src)[p:], raw_data(src)[len(src):])
-		if !closed {
-			return p
-		}
-		p = u64(intrinsics.ptr_sub(past, raw_data(src)))
-	}
-}
-
 // Returns one past the `>` of the end tag at `p`.
 @(private)
 end_tag_end :: proc "contextless" (src: []u8, p: u64) -> u64 {
+	n := u64(len(src))
 	p := p
-	for src[p] != '>' {
+	for p < n && src[p] != '>' {
 		p += 1
 	}
-	return p + 1
+	return min(p + 1, n)
 }

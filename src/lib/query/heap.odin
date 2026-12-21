@@ -1,6 +1,7 @@
 package query
 
 import "base:runtime"
+import "stury:lib/base/stack"
 import "stury:lib/core/tape"
 
 // Heap block allocator, budget-counted `runtime.Allocator`, and iterative detachment from borrowed documents.
@@ -51,7 +52,8 @@ depth_limit :: #force_inline proc "contextless" (h: ^Heap) -> int {
 	return h.depth if h.depth > 0 else tape.DEFAULT_DEPTH
 }
 
-// Remaining depth and memory budget of `h` for sub-parses and codec hooks (`memory == 0` means unbounded).
+// Remaining depth and memory budget of `h` for sub-parses and codec hooks (`memory == 0` means unbounded;
+// returns sentinel `memory = 1` when `h.limit > 0 && h.used >= h.limit` since `0` means unbounded in `tape.Budget`).
 remaining_budget :: #force_inline proc "contextless" (h: ^Heap) -> tape.Budget {
 	mem_limit := (h.limit - h.used if h.limit > h.used else 1) if h.limit > 0 else u64(0)
 	return {depth = u32(depth_limit(h)), memory = mem_limit}
@@ -90,15 +92,20 @@ SLAB_FIRST :: 4
 @(private = "file")
 SLAB_BYTES :: 256 * 1024
 
+@(private = "file")
+has_budget :: #force_inline proc "contextless" (h: ^Heap, need: u64) -> bool {
+	return h.limit == 0 || (h.used < h.limit && need <= h.limit - h.used)
+}
+
 // Cuts a slab of class `class`'s blocks of `room` bytes, gives the first and free-lists the rest.
 @(private = "file", cold)
 cut_slab :: proc(h: ^Heap, class: u8, room: int) -> (res: ^Block, status: Status) #no_bounds_check {
 	count := max(1, min(SLAB_FIRST << h.cut[class], SLAB_BYTES / room))
-	if h.limit != 0 && h.used + u64(room) > h.limit {
+	if !has_budget(h, u64(room)) {
 		return nil, fail_memory(h)
 	}
 	if h.limit != 0 {
-		count = max(1, min(count, int((h.limit - h.used) / u64(room))))
+		count = max(1, int(min(u64(count), (h.limit - h.used) / u64(room))))
 	}
 	size := SLAB_HEAD + count * room
 	mem, err := runtime.mem_alloc_non_zeroed(size, 16, h.allocator)
@@ -109,6 +116,7 @@ cut_slab :: proc(h: ^Heap, class: u8, room: int) -> (res: ^Block, status: Status
 	s^ = {next = h.slabs, size = size}
 	h.slabs = s
 	h.cut[class] = min(h.cut[class] + 1, 15)
+	// Excludes SLAB_HEAD so heap_live(h) reaches 0 when all blocks are free-listed.
 	h.used += u64(count * room)
 	first := uintptr(s) + SLAB_HEAD
 	for i := count - 1; i >= 1; i -= 1 {
@@ -121,17 +129,21 @@ cut_slab :: proc(h: ^Heap, class: u8, room: int) -> (res: ^Block, status: Status
 	return b, .Ok
 }
 
-// Direct block `b` of `size` bytes grown to `to` bytes, moved if the allocator has to, its contents kept.
+// Direct block `b` of `size` bytes grown or shrunk to `to` bytes, moved if the allocator has to, its contents kept.
 @(private)
 resize_direct :: proc(h: ^Heap, b: ^Block, size, to: int) -> (res: ^Block, status: Status) {
-	if h.limit != 0 && h.used + u64(to - size) > h.limit {
+	if to > size && !has_budget(h, u64(to - size)) {
 		return nil, fail_memory(h)
 	}
 	mem, err := runtime.mem_resize(b, size, to, 16, h.allocator)
 	if err != nil {
 		return nil, fail_memory(h)
 	}
-	h.used += u64(to - size)
+	if to >= size {
+		h.used += u64(to - size)
+	} else {
+		h.used -= u64(size - to)
+	}
 	return (^Block)(raw_data(mem)), .Ok
 }
 
@@ -149,7 +161,7 @@ alloc_block :: proc(h: ^Heap, size: int) -> (res: ^Block, status: Status) #no_bo
 		return cut_slab(h, class, int(CLASS_SIZES[class]))
 	}
 	room := size
-	if h.limit != 0 && h.used + u64(room) > h.limit {
+	if !has_budget(h, u64(room)) {
 		return nil, fail_memory(h)
 	}
 	mem, err := runtime.mem_alloc_non_zeroed(room, 16, h.allocator)
@@ -191,8 +203,11 @@ counted_proc :: proc(
 	switch mode {
 	case .Alloc, .Alloc_Non_Zeroed:
 		start := max(alignment, size_of(Counted_Header))
+		if size < 0 || size > max(int) - start {
+			return nil, .Out_Of_Memory
+		}
 		room := size + start
-		if h.limit != 0 && h.used + u64(room) > h.limit {
+		if !has_budget(h, u64(room)) {
 			return nil, .Out_Of_Memory
 		}
 		raw: []byte
@@ -219,6 +234,16 @@ counted_proc :: proc(
 	case .Resize, .Resize_Non_Zeroed:
 		if old_ptr == nil {
 			return counted_proc(data, .Alloc if mode == .Resize else .Alloc_Non_Zeroed, size, alignment, nil, 0, loc)
+		}
+		if size == 0 {
+			_, _ = counted_proc(data, .Free, 0, 0, old_ptr, old_size, loc)
+			return nil, nil
+		}
+		if size == old_size {
+			head := (^Counted_Header)(uintptr(old_ptr) - size_of(Counted_Header))^
+			if alignment <= head.start {
+				return ([^]byte)(old_ptr)[:size], nil
+			}
 		}
 		grown, err := counted_proc(data, .Alloc_Non_Zeroed, size, alignment, nil, 0, loc)
 		if err != nil {
@@ -294,6 +319,7 @@ heap_live :: proc(h: ^Heap) -> u64 {
 
 // Returns an owned `Value` detached from any unowned (`owned == false`) `Doc_Block` so it can safely
 // outlive a caller's temporary `tape.Document` (e.g., across streaming pipeline batches).
+// Does not copy `text_borrowed`/`bytes_borrowed` values (`!v.held`), only unowned `Doc_Block`/`.Overlay` references.
 // When `v` holds no unowned document references, returns `retain(v)` without allocating.
 // Uses explicit heap stacks.
 @(require_results)
@@ -309,7 +335,7 @@ detach_borrowed :: proc(h: ^Heap, v: Value) -> (out: Value, status: Status) {
 	if !has_borrowed {
 		return retain(v), .Ok
 	}
-	return detach_borrowed_walk(h, v, limit)
+	return built_deep_into(h, h, v, true, detach_only = true)
 }
 
 @(private = "file")
@@ -319,11 +345,7 @@ scalar_is_borrowed :: #force_inline proc "contextless" (v: Value) -> bool {
 		return !(^Doc_Block)(v.p).owned
 	case .Overlay:
 		ob := (^Overlay_Block)(block_of(v))
-		if ob == nil || ob.doc_block == nil || !ob.doc_block.owned {
-			return true
-		}
-		k := type_of(v)
-		return k == .Array || k == .Object
+		return ob == nil || ob.doc_block == nil || !ob.doc_block.owned
 	case .String, .Bytes:
 		if !v.held {
 			return false
@@ -347,22 +369,22 @@ value_has_borrowed_doc :: proc(h: ^Heap, v: Value, limit: int) -> (has_borrowed,
 		v: Value,
 		i: int,
 	}
-	st: Small_Stack(Scan_Frame, 16)
+	st: stack.Small_Stack(Scan_Frame, 16)
 	defer delete(st.dyn)
 	small_stack_push(h, &st, Scan_Frame{v = v}) or_return
-	for small_stack_len(&st) > 0 {
-		f := small_stack_top(&st)
+	for stack.len(&st) > 0 {
+		f := stack.top(&st)
 		if f.v.kind == .Array {
 			items := items_of(f.v)
 			if f.i >= len(items) {
-				small_stack_pop(&st)
+				stack.pop(&st)
 				continue
 			}
 			child := items[f.i]
 			f.i += 1
 			if child.kind == .Array || child.kind == .Object {
 				if b := block_of(child); b != nil && b.flags & BLOCK_HAS_HELD != 0 {
-					if small_stack_len(&st) > limit {
+					if stack.len(&st) > limit {
 						return true, true, .Ok
 					}
 					small_stack_push(h, &st, Scan_Frame{v = child}) or_return
@@ -373,7 +395,7 @@ value_has_borrowed_doc :: proc(h: ^Heap, v: Value, limit: int) -> (has_borrowed,
 		} else {
 			entries := entries_of(f.v)
 			if f.i >= len(entries) {
-				small_stack_pop(&st)
+				stack.pop(&st)
 				continue
 			}
 			e := entries[f.i]
@@ -383,7 +405,7 @@ value_has_borrowed_doc :: proc(h: ^Heap, v: Value, limit: int) -> (has_borrowed,
 			}
 			if e.value.kind == .Array || e.value.kind == .Object {
 				if b := block_of(e.value); b != nil && b.flags & BLOCK_HAS_HELD != 0 {
-					if small_stack_len(&st) > limit {
+					if stack.len(&st) > limit {
 						return true, true, .Ok
 					}
 					small_stack_push(h, &st, Scan_Frame{v = e.value}) or_return
@@ -396,7 +418,7 @@ value_has_borrowed_doc :: proc(h: ^Heap, v: Value, limit: int) -> (has_borrowed,
 	return false, false, .Ok
 }
 
-@(private = "file")
+@(private)
 detach_scalar :: proc(h: ^Heap, v: Value) -> (Value, Status) {
 	if !scalar_is_borrowed(v) {
 		return retain(v), .Ok
@@ -418,161 +440,16 @@ detach_scalar :: proc(h: ^Heap, v: Value) -> (Value, Status) {
 	return NULL, .Ok
 }
 
-// Iterative deep detachment of any container holding borrowed document references (explicit stack).
-@(private = "file")
-detach_borrowed_walk :: proc(h: ^Heap, root: Value, limit: int) -> (out: Value, status: Status) {
-	t := type_of(root)
-	if t != .Array && t != .Object {
-		return detach_scalar(h, root)
-	}
-	Frame :: struct {
-		from, out, key: Value,
-		c:              Cursor,
-	}
-	drop_f :: proc(h: ^Heap, f: ^Frame) {
-		cursor_close(&f.c)
-		release(h, f.out)
-		release(h, f.key)
-		release(h, f.from)
-	}
-	push_f :: proc(h: ^Heap, st: ^Small_Stack(Frame, 8), from, key: Value) -> Status {
-		n := length_of(h, from)
-		if h.tainted {
-			release(h, from)
-			release(h, key)
-			return .Error
-		}
-		dst: Value
-		s: Status
-		if type_of(from) == .Array {
-			dst, s = make_array(h, n)
-		} else {
-			dst, s = make_object(h, n)
-		}
-		c: Cursor
-		if s == .Ok {
-			c, s = cursor_open(h, from)
-		}
-		f := Frame{from = from, out = dst, key = key, c = c}
-		if s != .Ok {
-			drop_f(h, &f)
-			return s
-		}
-		if ps := small_stack_push(h, st, f); ps != .Ok {
-			drop_f(h, &f)
-			return ps
-		}
-		return .Ok
-	}
-	put_into :: proc(h: ^Heap, f: ^Frame, k, val: Value) -> Status {
-		return append_owned(h, &f.out, val) if f.out.kind == .Array else object_put(h, &f.out, k, val)
-	}
-
-	st: Small_Stack(Frame, 8)
-	defer {
-		for k in 0 ..< st.sp {
-			drop_f(h, &st.buf[k])
-		}
-		for &f in st.dyn {
-			drop_f(h, &f)
-		}
-		delete(st.dyn)
-	}
-	push_f(h, &st, retain(root), ABSENT) or_return
-	for small_stack_len(&st) > 0 {
-		f := small_stack_top(&st)
-		k, x, more := cursor_next(h, &f.c) or_return
-		if !more {
-			release(h, k)
-			done := f^
-			small_stack_pop(&st)
-			cursor_close(&done.c)
-			release(h, done.from)
-			if small_stack_len(&st) == 0 {
-				return done.out, .Ok
-			}
-			put_into(h, small_stack_top(&st), done.key, done.out) or_return
-			continue
-		}
-		if f.out.kind == .Object {
-			dk, ks := detach_scalar(h, k)
-			release(h, k)
-			if ks != .Ok {
-				release(h, x)
-				return ABSENT, ks
-			}
-			k = dk
-		} else {
-			release(h, k)
-		}
-		if xt := type_of(x); xt == .Array || xt == .Object {
-			if (x.kind == .Array || x.kind == .Object) && (block_of(x) == nil || block_of(x).flags & BLOCK_HAS_HELD == 0) {
-				put_into(h, f, k, x) or_return
-				continue
-			}
-			if small_stack_len(&st) > limit {
-				release(h, k)
-				release(h, x)
-				return ABSENT, fail(h, .Depth, .None)
-			}
-			push_f(h, &st, x, k) or_return
-			continue
-		}
-		dx, ds := detach_scalar(h, x)
-		release(h, x)
-		if ds != .Ok {
-			release(h, k)
-			return ABSENT, ds
-		}
-		put_into(h, f, k, dx) or_return
-	}
-	return ABSENT, .Ok
-}
-
 // Inline stack with dynamic spill for iterative traversals (`equal`, `hash`, `write_json`, `built_deep`, `detach_borrowed`).
-// `buf` is indexed via multi-pointer so escape analysis does not track per-element paths through an embedded struct array.
 @(private)
-Small_Stack :: struct($T: typeid, $N: int) {
-	buf: [N]T,
-	sp:  int,
-	dyn: [dynamic]T,
-}
-
-@(private)
-small_stack_len :: #force_inline proc "contextless" (s: ^Small_Stack($T, $N)) -> int {
-	return s.sp + len(s.dyn)
-}
-
-@(private)
-small_stack_top :: #force_inline proc "contextless" (s: ^Small_Stack($T, $N)) -> ^T #no_bounds_check {
-	return &s.dyn[len(s.dyn) - 1] if len(s.dyn) > 0 else &(([^]T)(rawptr(&s.buf))[s.sp - 1])
-}
-
-@(private)
-small_stack_push :: #force_inline proc(h: ^Heap, s: ^Small_Stack($T, $N), item: T) -> Status #no_bounds_check {
+small_stack_push :: #force_inline proc(h: ^Heap, s: ^stack.Small_Stack($T, $N), item: T) -> Status #no_bounds_check {
 	if len(s.dyn) == 0 && s.sp < N {
 		([^]T)(rawptr(&s.buf))[s.sp] = item
 		s.sp += 1
 		return .Ok
 	}
-	if s.dyn.allocator.procedure == nil {
-		dyn, derr := make([dynamic]T, 0, 2 * N, heap_allocator(h))
-		if derr != nil {
-			return fail_memory(h)
-		}
-		s.dyn = dyn
-	}
-	if _, err := append(&s.dyn, item); err != nil {
+	if err := stack.push_dyn(s, item, heap_allocator(h), COPY_ON_SPILL = false); err != nil {
 		return fail_memory(h)
 	}
 	return .Ok
-}
-
-@(private)
-small_stack_pop :: #force_inline proc(s: ^Small_Stack($T, $N)) {
-	if len(s.dyn) > 0 {
-		pop(&s.dyn)
-	} else {
-		s.sp -= 1
-	}
 }

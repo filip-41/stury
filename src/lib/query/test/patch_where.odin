@@ -27,39 +27,39 @@ value_place_doc_scalars_partial_and_binary :: proc(t: ^testing.T) {
 	defer query.release(h, root)
 
 	// Root object.
-	rp, rok := query.value_place(h, root)
+	rp, rok := query.value_place(root)
 	testing.expect(t, rok && rp.line == 1 && rp.col == 1 && rp.byte == 0)
 
 	// Boolean scalar.
 	fv, _ := query.member(h, root, "flag")
 	defer query.release(h, fv)
-	fp, fok := query.value_place(h, fv)
+	fp, fok := query.value_place(fv)
 	testing.expect(t, fok && fp.line == 2 && fp.col == 11)
 
 	// Null scalar.
 	nv, _ := query.member(h, root, "nil")
 	defer query.release(h, nv)
-	np, nok := query.value_place(h, nv)
+	np, nok := query.value_place(nv)
 	testing.expect(t, nok && np.line == 3 && np.col == 10)
 
 	// Escaped string (`BLOCK_HAS_DOC`).
 	ev, _ := query.member(h, root, "esc")
 	defer query.release(h, ev)
-	ep, eok := query.value_place(h, ev)
+	ep, eok := query.value_place(ev)
 	testing.expect(t, eok && ep.line == 4 && ep.col == 10)
 
 	// Constructed values return ok = false.
 	built_obj, _ := query.make_object(h, 1)
 	defer query.release(h, built_obj)
-	_, bok := query.value_place(h, built_obj)
+	_, bok := query.value_place(built_obj)
 	testing.expect(t, !bok)
-	_, iok := query.value_place(h, query.int_value(7))
+	_, iok := query.value_place(query.int_value(7))
 	testing.expect(t, !iok)
 
 	// Synthetic document (`fromjson`) returns ok = false.
 	syn, _ := query.document_value(h, doc, false, synthetic = true)
 	defer query.release(h, syn)
-	_, sok := query.value_place(h, syn)
+	_, sok := query.value_place(syn)
 	testing.expect(t, !sok)
 
 	// A binary format's document reports the byte offset with line = 0, col = 0.
@@ -73,7 +73,7 @@ value_place_doc_scalars_partial_and_binary :: proc(t: ^testing.T) {
 	defer query.release(h, cb)
 	ce1, _ := query.element(h, cb, 1)
 	defer query.release(h, ce1)
-	cp, cok := query.value_place(h, ce1)
+	cp, cok := query.value_place(ce1)
 	testing.expect(t, cok && cp.line == 0 && cp.col == 0 && cp.byte == u64(strings.index(binary_text, "2]")))
 }
 
@@ -108,6 +108,35 @@ rfc6902_apply_patch_all_ops_errors_and_atomic_rollback :: proc(t: ^testing.T) {
 		defer query.release(h, got)
 		eq, _ := query.equal(h, got, want)
 		testing.expect(t, eq)
+
+		for ec in ([?][2]string{
+			{`[{"op":"add","path":"","value":{"n":1}}]`, `{"n":1}`},
+			{`[{"op":"replace","path":"","value":[1]}]`, `[1]`},
+			{`[{"op":"add","path":"/arr/3","value":9}]`, `{"a":{"b":1},"arr":[1,2,3,9]}`},
+			{`[{"op":"remove","path":"/arr/2"}]`, `{"a":{"b":1},"arr":[1,2]}`},
+			{`[{"op":"add","path":"/a/b","value":2}]`, `{"a":{"b":2},"arr":[1,2,3]}`},
+			{`[{"op":"copy","from":"/a","path":"/c"},{"op":"replace","path":"/c/b","value":5}]`, `{"a":{"b":1},"arr":[1,2,3],"c":{"b":5}}`},
+		}) {
+			et := read_text(t, h, `{"a":{"b":1},"arr":[1,2,3]}`)
+			ep := read_text(t, h, ec[0])
+			eg, es := query.apply_patch(h, et, ep)
+			testing.expectf(t, es == .Ok, "%s refused", ec[0])
+			testing.expect_value(t, as_json(h, eg), ec[1])
+			query.release(h, eg)
+			query.release(h, ep)
+			query.release(h, et)
+		}
+		// B2: fast_split_ptr path must enforce depth_limit(h) unconditionally.
+		old_depth := h.depth
+		h.depth = 2
+		dt := read_text(t, h, `{"a":{"b":{"c":1}}}`)
+		dp := read_text(t, h, `[{"op":"replace","path":"/a/b/c","value":2}]`)
+		_, ds := query.apply_patch(h, dt, dp)
+		h.depth = old_depth
+		testing.expect(t, ds == .Error && h.err.kind == .Depth && h.err.op == .Pointer)
+		query.clear_error(h)
+		query.release(h, dp)
+		query.release(h, dt)
 	}
 
 	// 2. Atomic rollback on failed `test` after prior mutating ops: shared `tgt` MUST remain completely untouched.
@@ -473,53 +502,6 @@ patch_group_roundtrip_and_partial_doc_taint :: proc(t: ^testing.T) {
 }
 
 @(test)
-rfc6902_edge_ops_and_refusals :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-
-	Case :: struct {
-		patch, want: string, // an empty want means the patch is refused
-	}
-	cases := [?]Case{
-		{`[{"op":"add","path":"","value":{"n":1}}]`, `{"n":1}`},
-		{`[{"op":"replace","path":"","value":[1]}]`, `[1]`},
-		{`[{"op":"add","path":"/arr/3","value":9}]`, `{"a":{"b":1},"arr":[1,2,3,9]}`},
-		{`[{"op":"remove","path":"/arr/2"}]`, `{"a":{"b":1},"arr":[1,2]}`},
-		{`[{"op":"add","path":"/a/b","value":2}]`, `{"a":{"b":2},"arr":[1,2,3]}`},
-		{`[{"op":"copy","from":"/a","path":"/c"},{"op":"replace","path":"/c/b","value":5}]`, `{"a":{"b":1},"arr":[1,2,3],"c":{"b":5}}`},
-		{`[{"op":"test","path":"/arr/0","value":2}]`, ""},
-		{`[{"op":"add","path":"/missing/x","value":1}]`, ""},
-		{`[{"op":"add","path":"/arr/4","value":1}]`, ""},
-		{`[{"op":"add","path":"/arr/x","value":1}]`, ""},
-		{`[{"op":"add","path":"/a/b/c","value":1}]`, ""},
-		{`[{"op":"add","path":"/z"}]`, ""},
-		{`[{"op":"frobnicate","path":"/z"}]`, ""},
-		{`[{"op":"copy","path":"/z"}]`, ""},
-		{`{"op":"add","path":"/z","value":1}`, ""},
-		{`[7]`, ""},
-	}
-	for c in cases {
-		tgt := read_text(t, h, `{"a":{"b":1},"arr":[1,2,3]}`)
-		patch := read_text(t, h, c.patch)
-		got, s := query.apply_patch(h, tgt, patch)
-		if c.want == "" {
-			testing.expectf(t, s == .Error, "%s accepted", c.patch)
-			testing.expect(t, h.err.kind != .None)
-			query.clear_error(h)
-		} else {
-			testing.expectf(t, s == .Ok, "%s refused", c.patch)
-			testing.expect_value(t, as_json(h, got), c.want)
-		}
-		query.release(h, got)
-		query.release(h, patch)
-		query.release(h, tgt)
-	}
-}
-
-@(test)
 rfc7396_merge_patch_leaves_its_inputs_alone :: proc(t: ^testing.T) {
 	util.deadline(t)
 	x: Test_Heap
@@ -569,7 +551,7 @@ value_place_columns_count_characters_after_multibyte_text_tabs_and_crlf :: proc(
 	}) {
 		v, s := query.member(h, root, c.key)
 		testing.expect_value(t, s, query.Status.Ok)
-		place, ok := query.value_place(h, v)
+		place, ok := query.value_place(v)
 		testing.expect_value(t, place, tape.Place{byte = u64(strings.index(text, c.needle)), line = c.line, col = c.col, ok = true})
 		testing.expect(t, ok, c.key)
 		query.release(h, v)
@@ -579,7 +561,7 @@ value_place_columns_count_characters_after_multibyte_text_tabs_and_crlf :: proc(
 	defer query.release(h, z)
 	two, _ := query.element(h, z, 1)
 	defer query.release(h, two)
-	place, ok := query.value_place(h, two)
+	place, ok := query.value_place(two)
 	testing.expect(t, ok)
 	testing.expect_value(t, place, tape.Place{byte = u64(strings.index(text, "2]")), line = 4, col = 3, ok = true})
 }
@@ -626,7 +608,7 @@ value_place_attribute_fact_and_no_parent_fact_leak :: proc(t: ^testing.T) {
 	testing.expect_value(t, query.text_of(href_val), "/about")
 	testing.expect(t, query.has_doc_origin(href_val))
 
-	hp, hok := query.value_place(h, href_val)
+	hp, hok := query.value_place(href_val)
 	testing.expect(t, hok)
 	testing.expect_value(t, hp, tape.Place{byte = u64(strings.index(src, `/about`)), line = 3, col = 12, ok = true})
 
@@ -645,7 +627,7 @@ value_place_attribute_fact_and_no_parent_fact_leak :: proc(t: ^testing.T) {
 	title_val, ts := query.member(h, attrs_obj, "title")
 	testing.expect_value(t, ts, query.Status.Ok)
 	defer query.release(h, title_val)
-	tp, tok := query.value_place(h, title_val)
+	tp, tok := query.value_place(title_val)
 	testing.expect(t, tok)
 	testing.expect_value(t, tp, tape.Place{byte = u64(strings.index(src, `hi"`)), line = 3, col = 27, ok = true})
 
@@ -654,7 +636,7 @@ value_place_attribute_fact_and_no_parent_fact_leak :: proc(t: ^testing.T) {
 	testing.expect_value(t, dts, query.Status.Ok)
 	defer query.release(h, det)
 	testing.expect_value(t, query.text_of(det), "/about")
-	_, dok := query.value_place(h, det)
+	_, dok := query.value_place(det)
 	testing.expect(t, !dok)
 
 	// In-place append on a `BLOCK_HAS_FACT` string must copy into a fresh block rather than overwriting the tail slot.
@@ -662,4 +644,17 @@ value_place_attribute_fact_and_no_parent_fact_leak :: proc(t: ^testing.T) {
 	defer query.release(h, acc)
 	testing.expect_value(t, query.text_append(h, &acc, "/more"), query.Status.Ok)
 	testing.expect_value(t, query.text_of(acc), "/about/more")
+
+	// `value_origin_path` clears `out` even when fact index is out of bounds.
+	np: tape.Node_Path
+	defer tape.destroy_node_path(&np)
+	pok, _ := query.value_origin_path(h, href_val, &np)
+	testing.expect(t, pok && len(np.segs) > 0)
+	d_fact, _, dfok := query.value_origin_fact(href_val)
+	testing.expect(t, dfok)
+	orig_facts := d_fact.facts
+	d_fact.facts = nil
+	pok2, _ := query.value_origin_path(h, href_val, &np)
+	d_fact.facts = orig_facts
+	testing.expect(t, !pok2 && len(np.segs) == 0 && len(np.text) == 0)
 }

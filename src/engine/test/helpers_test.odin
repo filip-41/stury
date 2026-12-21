@@ -2,12 +2,27 @@ package engine_tests
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
+import "core:testing"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
+
+@(private = "package")
+tracking_init :: proc(ta: ^mem.Tracking_Allocator) -> runtime.Allocator {
+	mem.tracking_allocator_init(ta, context.allocator)
+	return mem.tracking_allocator(ta)
+}
+
+@(private = "package")
+tracking_done :: proc(t: ^testing.T, ta: ^mem.Tracking_Allocator, loc := #caller_location) {
+	testing.expect_value(t, len(ta.allocation_map), 0, loc = loc)
+	testing.expect_value(t, len(ta.bad_free_array), 0, loc = loc)
+	mem.tracking_allocator_destroy(ta)
+}
 
 @(private = "package")
 Byte_Sink :: struct {

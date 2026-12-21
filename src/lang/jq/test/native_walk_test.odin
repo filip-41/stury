@@ -10,13 +10,6 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
 
-@(private = "file")
-analyze_walk_src :: proc(t: ^testing.T, src: string) -> (^jq.Program, jq.Plan) {
-	prog, errs := jq.compile(src)
-	testing.expectf(t, len(errs) == 0, "compile %q failed: %v", src, errs)
-	return prog, jq.analyze(prog)
-}
-
 @(test)
 plan_compound_conditional_ops :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -26,36 +19,22 @@ plan_compound_conditional_ops :: proc(t: ^testing.T) {
 	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// Single comparisons (including flipped and negative literals) store a 1-element `.Compare` in `cw.pred_ops`.
-	Single_Case :: struct {
-		src: string,
-		op:  query.Compare_Op,
-	}
-	for c in ([?]Single_Case{
+	for c in ([?]struct{ src: string, op: query.Compare_Op }{
 		{`select(.status == "ok")`, .Eq},
 		{`select(400 <= .status)`, .Ge},
 		{`select(.temp < -10)`, .Lt},
 	}) {
-		prog, plan := analyze_walk_src(t, c.src)
+		prog, plan := analyze_src(t, c.src)
+		defer jq.destroy_program(prog); defer jq.destroy_plan(&plan)
 		cw := &plan.hints.conditional
-		testing.expect(t, cw.active)
-		testing.expect(t, query.conditional_has_fast_pred(cw))
+		testing.expect(t, cw.active && query.conditional_has_fast_pred(cw) && len(cw.pred_ops) == 1)
 		cmp, cmp_ok := query.conditional_single_cmp(cw)
 		testing.expect(t, cmp_ok)
-		if cmp_ok {
-			testing.expect_value(t, cmp.op, c.op)
-		}
-		testing.expect_value(t, len(cw.pred_ops), 1)
-		jq.destroy_plan(&plan)
-		jq.destroy_program(prog)
+		if cmp_ok { testing.expect_value(t, cmp.op, c.op) }
 	}
 
 	// Compound `and`, `or`, `contains`, and `not` extract into `pred_ops`.
-	Extract_Case :: struct {
-		src:       string,
-		root_kind: query.Cond_Op_Kind,
-		min_ops:   int,
-	}
-	cases := [?]Extract_Case{
+	for c in ([?]struct{ src: string, root_kind: query.Cond_Op_Kind, min_ops: int }{
 		{`select(.service == "shipping" and .status >= 400)`, .And, 3},
 		{`select(.service == "shipping" or .service == "payments")`, .Or, 3},
 		{`select(.msg | contains("timeout"))`, .Contains, 1},
@@ -64,30 +43,22 @@ plan_compound_conditional_ops :: proc(t: ^testing.T) {
 		{`select(not)`, .Not, 2},
 		{`select((.ok | not) and .status >= 500)`, .And, 4},
 		{`select(.a == 1 and (.bad | contains("x")))`, .And, 3},
-	}
-	for c in cases {
-		prog, plan := analyze_walk_src(t, c.src)
+	}) {
+		prog, plan := analyze_src(t, c.src)
+		defer jq.destroy_program(prog); defer jq.destroy_plan(&plan)
 		cw := &plan.hints.conditional
-		testing.expectf(t, cw.active, "%s: expected conditional active", c.src)
-		testing.expectf(t, query.conditional_has_fast_pred(cw), "%s: expected fast pred", c.src)
+		testing.expectf(t, cw.active && query.conditional_has_fast_pred(cw), "%s: expected active fast pred", c.src)
 		_, is_single := query.conditional_single_cmp(cw)
-		testing.expectf(t, !is_single, "%s: expected non-single-compare pred", c.src)
-		testing.expectf(t, len(cw.pred_ops) >= c.min_ops, "%s: got %d ops, want >= %d", c.src, len(cw.pred_ops), c.min_ops)
-		if len(cw.pred_ops) > 0 {
-			testing.expectf(t, cw.pred_ops[len(cw.pred_ops) - 1].kind == c.root_kind, "%s: got root %v, want %v", c.src, cw.pred_ops[len(cw.pred_ops) - 1].kind, c.root_kind)
-		}
-		jq.destroy_plan(&plan)
-		jq.destroy_program(prog)
+		testing.expectf(t, !is_single && len(cw.pred_ops) >= c.min_ops, "%s: single=%v ops=%d want>=%d", c.src, is_single, len(cw.pred_ops), c.min_ops)
+		if len(cw.pred_ops) > 0 { testing.expect_value(t, cw.pred_ops[len(cw.pred_ops) - 1].kind, c.root_kind) }
 	}
 
 	// Non-extractable predicates leave `pred_ops` empty and `conditional_has_fast_pred == false`.
 	for src in ([?]string{
-		`select(.a == .b)`,
-		`select(.msg | contains(.pat))`,
-		`select(.ok? and .x == 1)`,
-		`select(.qty | tonumber >= 9000)`,
+		`select(.a == .b)`, `select(.msg | contains(.pat))`,
+		`select(.ok? and .x == 1)`, `select(.qty | tonumber >= 9000)`,
 	}) {
-		prog, plan := analyze_walk_src(t, src)
+		prog, plan := analyze_src(t, src)
 		testing.expectf(t, !query.conditional_has_fast_pred(&plan.hints.conditional), "%s: unexpected fast pred", src)
 		jq.destroy_plan(&plan)
 		jq.destroy_program(prog)
@@ -338,32 +309,21 @@ plan_identity_conditional_and_destroy_asan :: proc(t: ^testing.T) {
 	defer mem.dynamic_arena_destroy(&arena)
 	context.allocator = mem.dynamic_arena_allocator(&arena)
 
-	Identity_Case :: struct {
-		src:       string,
-		input:     string,
-		want:      string,
-		root_kind: query.Cond_Op_Kind,
-	}
-	for c in ([?]Identity_Case{
+	for c in ([?]struct{ src, input, want: string, root_kind: query.Cond_Op_Kind }{
 		{`select(. == 3)`, `3`, `3`, .Compare},
 		{`select(. == 3)`, `4`, ``, .Compare},
 		{`select(3 == .)`, `3`, `3`, .Compare},
 		{`select(. | contains("ok"))`, `"ok!"`, `"ok!"`, .Contains},
 		{`select(. == 3 and . != 4)`, `3`, `3`, .And},
 	}) {
-		prog, plan := analyze_walk_src(t, c.src)
+		prog, plan := analyze_src(t, c.src)
+		defer jq.destroy_program(prog); defer jq.destroy_plan(&plan)
 		cw := &plan.hints.conditional
-		testing.expectf(t, cw.active, "%s: expected conditional active", c.src)
-		testing.expectf(t, query.conditional_has_fast_pred(cw), "%s: expected fast pred", c.src)
-		testing.expect(t, len(cw.pred_ops) > 0)
-		if len(cw.pred_ops) > 0 {
-			testing.expect_value(t, cw.pred_ops[len(cw.pred_ops) - 1].kind, c.root_kind)
-		}
+		testing.expectf(t, cw.active && query.conditional_has_fast_pred(cw) && len(cw.pred_ops) > 0, "%s: expected active fast pred", c.src)
+		if len(cw.pred_ops) > 0 { testing.expect_value(t, cw.pred_ops[len(cw.pred_ops) - 1].kind, c.root_kind) }
 		res := eval_jq(t, c.src, {input_json = c.input})
 		testing.expectf(t, res.end == .Done, "%s: end=%v err=%q", c.src, res.end, res.err_msg)
 		testing.expect_value(t, res.out, c.want)
-		jq.destroy_plan(&plan)
-		jq.destroy_program(prog)
 	}
 }
 
@@ -375,43 +335,21 @@ native_tostream_semantics_and_edge_cases :: proc(t: ^testing.T) {
 	defer mem.dynamic_arena_destroy(&arena)
 	context.allocator = mem.dynamic_arena_allocator(&arena)
 
-	Case_Pair :: struct {
-		prog:  string,
-		input: string,
-		want:  string,
-	}
-	cases := [?]Case_Pair{
+	cases := [?][3]string{
 		// Scalars & empty containers.
-		{`tostream`, `null`, `[[],null]`},
-		{`tostream`, `true`, `[[],true]`},
-		{`tostream`, `false`, `[[],false]`},
-		{`tostream`, `42`, `[[],42]`},
-		{`tostream`, `"hi"`, `[[],"hi"]`},
-		{`tostream`, `[]`, `[[],[]]`},
-		{`tostream`, `{}`, `[[],{}]`},
-		{`tostream | length`, `1`, `2`},
+		{`tostream`, `null`, `[[],null]`}, {`tostream`, `true`, `[[],true]`}, {`tostream`, `false`, `[[],false]`},
+		{`tostream`, `42`, `[[],42]`}, {`tostream`, `"hi"`, `[[],"hi"]`}, {`tostream`, `[]`, `[[],[]]`},
+		{`tostream`, `{}`, `[[],{}]`}, {`tostream | length`, `1`, `2`},
 		// Top-level empty stream & multiple inputs.
 		{`empty | tostream`, `null`, ``},
 		{`(1, [2, 3], {}) | tostream`, `null`, "[[],1]\n[[0],2]\n[[1],3]\n[[1]]\n[[],{}]"},
 		// Nested objects, arrays, empty containers, and mixed leaves (matching jq 1.8.2 verbatim).
-		{
-			`[tostream]`,
-			`[1,[],{},{"a":2,"b":[]},[3,4]]`,
-			`[[[0],1],[[1],[]],[[2],{}],[[3,"a"],2],[[3,"b"],[]],[[3,"b"]],[[4,0],3],[[4,1],4],[[4,1]],[[4]]]`,
-		},
-		{
-			`[tostream]`,
-			`{"a":1,"b":{"c":[]},"d":{}}`,
-			`[[["a"],1],[["b","c"],[]],[["b","c"]],[["d"],{}],[["d"]]]`,
-		},
+		{`[tostream]`, `[1,[],{},{"a":2,"b":[]},[3,4]]`, `[[[0],1],[[1],[]],[[2],{}],[[3,"a"],2],[[3,"b"],[]],[[3,"b"]],[[4,0],3],[[4,1],4],[[4,1]],[[4]]]`},
+		{`[tostream]`, `{"a":1,"b":{"c":[]},"d":{}}`, `[[["a"],1],[["b","c"],[]],[["b","c"]],[["d"],{}],[["d"]]]`},
 		{`[tostream]`, `[[[]]]`, `[[[0,0],[]],[[0,0]],[[0]]]`},
 		{`[tostream]`, `[[],[1]]`, `[[[0],[]],[[1,0],1],[[1,0]],[[1]]]`},
 		{`[tostream]`, `[[1],[]]`, `[[[0,0],1],[[0,0]],[[1],[]],[[1]]]`},
-		{
-			`[tostream]`,
-			`[[1],[2,3],[[4]]]`,
-			`[[[0,0],1],[[0,0]],[[1,0],2],[[1,1],3],[[1,1]],[[2,0,0],4],[[2,0,0]],[[2,0]],[[2]]]`,
-		},
+		{`[tostream]`, `[[1],[2,3],[[4]]]`, `[[[0,0],1],[[0,0]],[[1,0],2],[[1,1],3],[[1,1]],[[2,0,0],4],[[2,0,0]],[[2,0]],[[2]]]`},
 		// Built container input + roundtrip.
 		{`{a:[1,{b:2}],c:[]} | [tostream]`, `null`, `[[["a",0],1],[["a",1,"b"],2],[["a",1,"b"]],[["a",1]],[["c"],[]],[["c"]]]`},
 		{`fromstream(tostream)`, `[1,[],{},{"a":2,"b":[]},[3,4]]`, `[1,[],{},{"a":2,"b":[]},[3,4]]`},
@@ -427,9 +365,9 @@ native_tostream_semantics_and_edge_cases :: proc(t: ^testing.T) {
 		{`def tostream: "shadowed"; tostream`, `{"a":1}`, `"shadowed"`},
 	}
 	for c in cases {
-		res := eval_jq(t, c.prog, {input_json = c.input})
-		testing.expectf(t, res.end == .Done, "%s on %s: end=%v err=%q", c.prog, c.input, res.end, res.err_msg)
-		testing.expectf(t, res.out == c.want, "%s on %s:\n  got:  %s\n  want: %s", c.prog, c.input, res.out, c.want)
+		res := eval_jq(t, c[0], {input_json = c[1]})
+		testing.expectf(t, res.end == .Done, "%s on %s: end=%v err=%q", c[0], c[1], res.end, res.err_msg)
+		testing.expectf(t, res.out == c[2], "%s on %s:\n  got:  %s\n  want: %s", c[0], c[1], res.out, c[2])
 	}
 
 	// Step budget exhaustion inside `tostream` stops cleanly with `.Budget`.

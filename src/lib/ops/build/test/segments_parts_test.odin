@@ -410,8 +410,15 @@ parts_opens_cut_short_and_validate :: proc(t: ^testing.T) {
 	testing.expect(t, p3_fault && !p3.astray)
 
 	// 3. `parts_validate`: empty parts, multi-part success with threaded runner, middle fault, astray, and OOM fallback.
+	Count_Runner :: struct { inner: tape.Runner, starts, finishes: int }
 	mr: Mock_Runner
-	runner := mock_runner_init(&mr, 2)
+	cr := Count_Runner{inner = mock_runner_init(&mr, 2)}
+	runner := tape.Runner{
+		data    = &cr,
+		threads = cr.inner.threads,
+		start   = proc(d: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) { c := (^Count_Runner)(d); c.starts += 1; c.inner.start(c.inner.data, n, task, arg) },
+		finish  = proc(d: rawptr) { c := (^Count_Runner)(d); c.finishes += 1; c.inner.finish(c.inner.data) },
+	}
 	src := transmute([]u8)string("0123456789")
 
 	_, empty_done := build.parts_validate(src, nil, {runner = &runner}, nil, proc(s: []u8, pts: []build.Part, k: int, opts: tape.Options, data: rawptr) {})
@@ -422,7 +429,7 @@ parts_opens_cut_short_and_validate :: proc(t: ^testing.T) {
 		_, _, _ = s, opts, data
 		pts[k].err = nil
 	})
-	testing.expect(t, done_ok && val_ok == nil && mr.starts >= 1 && mr.finishes == mr.starts)
+	testing.expect(t, done_ok && val_ok == nil && cr.starts >= 1 && cr.finishes == cr.starts)
 
 	fault_parts := [3]build.Part{{from = 0, to = 3}, {from = 3, to = 7}, {from = 7, to = 10}}
 	val_f, done_f := build.parts_validate(src, fault_parts[:], {runner = &runner}, nil, proc(s: []u8, pts: []build.Part, k: int, opts: tape.Options, data: rawptr) {

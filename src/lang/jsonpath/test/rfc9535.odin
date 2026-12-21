@@ -48,13 +48,7 @@ destroy_collected :: proc(c: ^Collected) {
 
 @(private)
 collected_init :: proc(h: ^query.Heap, stop_at := 0) -> Collected {
-	return {
-		h       = h,
-		vals    = make([dynamic]string, context.allocator),
-		paths   = make([dynamic]string, context.allocator),
-		alloc   = context.allocator,
-		stop_at = stop_at,
-	}
+	return {h = h, vals = make([dynamic]string), paths = make([dynamic]string), alloc = context.allocator, stop_at = stop_at}
 }
 
 @(private)
@@ -66,14 +60,7 @@ eval_jp :: proc(prog: ^jsonpath.Program, h: ^query.Heap, root: query.Value, emit
 }
 
 @(private)
-eval_doc :: proc(
-	t: ^testing.T,
-	prog: ^jsonpath.Program,
-	doc: tape.Document,
-	opts := jsonpath.Eval_Options{},
-	stop_at := 0,
-	loc := #caller_location,
-) -> (col: Collected, end: query.Run_End, tainted: bool) {
+eval_doc :: proc(t: ^testing.T, prog: ^jsonpath.Program, doc: tape.Document, opts := jsonpath.Eval_Options{}, stop_at := 0, loc := #caller_location) -> (col: Collected, end: query.Run_End, tainted: bool) {
 	h: query.Heap
 	query.heap_init(&h, context.allocator)
 	defer {
@@ -82,11 +69,8 @@ eval_doc :: proc(
 	}
 	root, st := query.document_value(&h, doc, false)
 	testing.expect_value(t, st, query.Status.Ok, loc = loc)
-	if st != .Ok {
-		return {}, .Failed, h.tainted
-	}
+	if st != .Ok { return {}, .Failed, h.tainted }
 	defer query.release(&h, root)
-
 	col = collected_init(&h, stop_at)
 	end = eval_jp(prog, &h, root, collect_cb, &col, opts)
 	col.h = nil
@@ -94,16 +78,7 @@ eval_doc :: proc(
 }
 
 @(private)
-expect_collected :: proc(
-	t: ^testing.T,
-	label: string,
-	col: ^Collected,
-	end: query.Run_End,
-	want_vals: []string,
-	want_paths: []string = nil,
-	check_paths := false,
-	loc := #caller_location,
-) {
+expect_collected :: proc(t: ^testing.T, label: string, col: ^Collected, end: query.Run_End, want_vals: []string, want_paths: []string = nil, check_paths := false, loc := #caller_location) {
 	testing.expect_value(t, end, query.Run_End.Done, loc = loc)
 	testing.expectf(t, len(col.vals) == len(want_vals), "%q: got %d values %v, want %d %v", label, len(col.vals), col.vals[:], len(want_vals), want_vals, loc = loc)
 	for i in 0 ..< min(len(col.vals), len(want_vals)) {
@@ -118,28 +93,15 @@ expect_collected :: proc(
 }
 
 @(private)
-eval_json :: proc(
-	t: ^testing.T,
-	qsrc: string,
-	jsrc: string,
-	opts := jsonpath.Eval_Options{},
-	stop_at := 0,
-	loc := #caller_location,
-) -> (col: Collected, end: query.Run_End) {
+eval_json :: proc(t: ^testing.T, qsrc, jsrc: string, opts := jsonpath.Eval_Options{}, stop_at := 0, loc := #caller_location) -> (col: Collected, end: query.Run_End) {
 	prog, cerr := jsonpath.compile(qsrc)
 	testing.expectf(t, cerr.kind == .None, "compile %q failed at %d: %s", qsrc, cerr.offset, cerr.message, loc = loc)
-	if cerr.kind != .None {
-		return {}, .Failed
-	}
+	if cerr.kind != .None { return {}, .Failed }
 	defer jsonpath.destroy_program(prog)
-
 	doc, jerr := json.build(transmute([]u8)jsrc, .Json)
 	testing.expectf(t, jerr == nil, "json.build failed: %v", jerr, loc = loc)
-	if jerr != nil {
-		return {}, .Failed
-	}
+	if jerr != nil { return {}, .Failed }
 	defer tape.destroy(&doc)
-
 	col, end, _ = eval_doc(t, prog, doc, opts, stop_at, loc)
 	return col, end
 }
@@ -155,9 +117,7 @@ expect_vals :: proc(t: ^testing.T, qsrc, jsrc: string, want_vals: []string, want
 @(private = "file")
 expect_compile_err :: proc(t: ^testing.T, qsrc: string, want_kind: query.Compile_Error_Kind, loc := #caller_location) {
 	prog, err := jsonpath.compile(qsrc)
-	if prog != nil {
-		jsonpath.destroy_program(prog)
-	}
+	jsonpath.destroy_program(prog)
 	testing.expectf(t, err.kind == want_kind, "%q: got error kind %v (%s), want %v", qsrc, err.kind, err.message, want_kind, loc = loc)
 }
 

@@ -143,40 +143,13 @@ classify_number_lexical :: proc "contextless" (text: []u8) -> (class: Class, int
 }
 
 @(private)
-resolve_plain_json :: #force_no_inline proc "contextless" (text: []u8, orig_spelling: u16) -> (tape.Kind, u16) #no_bounds_check {
-	n := len(text)
-	if n == 0 { return .String, orig_spelling }
-	switch text[0] {
-	case 'n':
-		if n == 4 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x6c6c756e { return .Null, orig_spelling }
-		return .String, orig_spelling
-	case 't':
-		if n == 4 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x65757274 { return .True, orig_spelling }
-		return .String, orig_spelling
-	case 'f':
-		if n == 5 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x736c6166 && text[4] == 'e' { return .False, orig_spelling }
-		return .String, orig_spelling
-	case '-', '0' ..= '9':
-	case:
-		return .String, orig_spelling
-	}
-	d := scan_decimal(text)
-	if !d.ok || d.has_plus || d.int_digits == 0 || (d.int_digits > 1 && text[d.int_start] == '0') || (d.has_dot && d.frac_digits == 0) {
-		return .String, orig_spelling
-	}
-	sp := tape.number_spelling(u16(Number_Spelling.Plain), u64(d.int_digits), u64(d.frac_digits))
-	if d.has_e { sp |= tape.NUMBER_EXP }
-	return .Number, sp
-}
-
-@(private)
 classify_json_lexical :: proc "contextless" (text: []u8) -> (class: Class, integer: bool, int_d, frac_d: u64, has_exp: bool) #no_bounds_check {
 	n := len(text)
 	if n == 0 { return .Text, false, 0, 0, false }
 	switch text[0] {
-	case 'n': return .Null if n == 4 && string(text) == "null" else .Text, false, 0, 0, false
-	case 't': return .True if n == 4 && string(text) == "true" else .Text, false, 0, 0, false
-	case 'f': return .False if n == 5 && string(text) == "false" else .Text, false, 0, 0, false
+	case 'n': return .Null if n == 4 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x6c6c756e else .Text, false, 0, 0, false
+	case 't': return .True if n == 4 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x65757274 else .Text, false, 0, 0, false
+	case 'f': return .False if n == 5 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x736c6166 && text[4] == 'e' else .Text, false, 0, 0, false
 	case '-', '0' ..= '9':
 	case:     return .Text, false, 0, 0, false
 	}
@@ -206,20 +179,13 @@ word_class_11 :: proc "contextless" (text: []u8) -> Class #no_bounds_check {
 		case "yes", "Yes", "YES": return .True
 		case "off", "Off", "OFF": return .False
 		}
-	case 4:
-		switch string(text) {
-		case "null", "Null", "NULL": return .Null
-		case "true", "True", "TRUE": return .True
-		}
-	case 5:
-		switch string(text) {
-		case "false", "False", "FALSE": return .False
-		}
+	case 4, 5:
+		return word_class_alpha(text)
 	}
 	return .Text
 }
 
-@(private)
+@(private = "file")
 classify_11_lexical :: proc "contextless" (text: []u8) -> (class: Class, dk: tape.Date_Kind, integer, strict: bool, int_d, frac_d: u64, has_exp, has_point: bool) #no_bounds_check {
 	n := len(text)
 	if n == 0 { return .Null, .None, false, false, 0, 0, false, false }
@@ -260,19 +226,20 @@ classify_11_lexical :: proc "contextless" (text: []u8) -> (class: Class, dk: tap
 	return .Decimal, .None, integer, strict, u64(d.int_digits), u64(d.frac_digits), d.has_e, has_point
 }
 
-@(private)
-resolve_plain_11 :: #force_no_inline proc "contextless" (t_in: tape.Token, text: []u8) -> tape.Token #no_bounds_check {
+@(private = "file")
+apply_date_bits :: #force_inline proc "contextless" (t: ^tape.Token, dk: tape.Date_Kind) {
+	if t.role == .Value {
+		t.spelling = (t.spelling &~ (tape.TEXT_STYLE | (u16(3) << tape.DATE_SHIFT))) | tape.date_bits(dk)
+	}
+}
+
+@(private = "file")
+finish_plain_class :: #force_inline proc "contextless" (t_in: tape.Token, class: Class, strict: bool, int_d, frac_d: u64, has_exp, has_point: bool) -> tape.Token {
 	t := t_in
-	class, dk, _, strict, int_d, frac_d, has_exp, has_point := classify_11_lexical(text)
 	#partial switch class {
 	case .Null, .True, .False:
 		t.kind = .Null if class == .Null else (.True if class == .True else .False)
 		if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
-	case .Timestamp:
-		t.kind = .String
-		if t.role == .Value {
-			t.spelling = (t.spelling &~ (tape.TEXT_STYLE | (u16(3) << tape.DATE_SHIFT))) | tape.date_bits(dk)
-		}
 	case .Inf:     t.kind, t.spelling = .Number, u16(Number_Spelling.Inf)
 	case .Nan:     t.kind, t.spelling = .Number, u16(Number_Spelling.Nan)
 	case .Hex:     t.kind, t.spelling = .Number, u16(Number_Spelling.Hex)
@@ -292,6 +259,18 @@ resolve_plain_11 :: #force_no_inline proc "contextless" (t_in: tape.Token, text:
 }
 
 @(private)
+resolve_plain_11 :: #force_no_inline proc "contextless" (t_in: tape.Token, text: []u8) -> tape.Token #no_bounds_check {
+	class, dk, _, strict, int_d, frac_d, has_exp, has_point := classify_11_lexical(text)
+	if class == .Timestamp {
+		t := t_in
+		t.kind = .String
+		apply_date_bits(&t, dk)
+		return t
+	}
+	return finish_plain_class(t_in, class, strict, int_d, frac_d, has_exp, has_point)
+}
+
+@(private)
 timestamp_kind :: proc "contextless" (s: string) -> tape.Date_Kind #no_bounds_check {
 	_, has_time, has_offset, ok := spell.normalize_yaml_timestamp(nil, s)
 	if !ok { return .None }
@@ -300,19 +279,10 @@ timestamp_kind :: proc "contextless" (s: string) -> tape.Date_Kind #no_bounds_ch
 }
 
 @(private)
-resolve_plain_fast :: #force_inline proc "contextless" (p: ^Parser, t_in: tape.Token) -> tape.Token #no_bounds_check {
-	return resolve_plain_lexical(p, t_in, false)
-}
-
-@(private)
-resolve_plain_json_fast :: #force_inline proc "contextless" (p: ^Parser, t_in: tape.Token) -> tape.Token #no_bounds_check {
-	if t_in.n == 0 { t := t_in; t.kind = .String; return t }
-	return resolve_plain_lexical(p, t_in, true)
-}
-
-@(private = "file")
 resolve_plain_lexical :: #force_inline proc "contextless" (p: ^Parser, t_in: tape.Token, $JSON: bool) -> tape.Token #no_bounds_check {
-	t := t_in
+	when JSON {
+		if t_in.n == 0 { t := t_in; t.kind = .String; return t }
+	}
 	span := p.src[t_in.lo:][:t_in.n]
 	class: Class
 	strict, has_exp, has_point: bool
@@ -323,25 +293,7 @@ resolve_plain_lexical :: #force_inline proc "contextless" (p: ^Parser, t_in: tap
 	} else {
 		class, _, strict, int_d, frac_d, has_exp, has_point = classify_number_lexical(span)
 	}
-	#partial switch class {
-	case .Null, .True, .False:
-		t.kind = .Null if class == .Null else (.True if class == .True else .False)
-		if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
-	case .Inf:     t.kind, t.spelling = .Number, u16(Number_Spelling.Inf)
-	case .Nan:     t.kind, t.spelling = .Number, u16(Number_Spelling.Nan)
-	case .Hex:     t.kind, t.spelling = .Number, u16(Number_Spelling.Hex)
-	case .Octal:   t.kind, t.spelling = .Number, u16(Number_Spelling.Octal)
-	case .Decimal:
-		t.kind = .Number
-		nk := Number_Spelling.Plain if strict else .Decimal
-		sp := tape.number_spelling(u16(nk), int_d, frac_d)
-		if has_exp { sp |= tape.NUMBER_EXP }
-		if has_point { sp |= tape.NUMBER_POINT }
-		t.spelling = sp
-	case .Text:
-		t.kind = .String
-	}
-	return t
+	return finish_plain_class(t_in, class, strict, int_d, frac_d, has_exp, has_point)
 }
 
 // Resolves scalar `t_in` (`.Plain` or `.String` before resolution) against any pending `p.tag` and the active YAML 1.2
@@ -433,7 +385,7 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 		}
 	}
 
-	st := text_style_of(t_in.spelling)
+	st := tape.text_style(t_in.spelling)
 	switch {
 	case ct == .Null || (!has_tag && ct == .None && t_in.kind == .Plain && class == .Null):
 		t.kind = .Null
@@ -455,9 +407,7 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 	// the date kind directly; quoted/block `!!timestamp` keep their `TEXT_STYLE` bits and rely on `.Tag`.
 	case (ct == .Timestamp || (!has_tag && ct == .None)) && t_in.kind == .Plain && class == .Timestamp:
 		t.kind = .String
-		if t.role == .Value {
-			t.spelling = (t.spelling &~ (tape.TEXT_STYLE | (u16(3) << tape.DATE_SHIFT))) | tape.date_bits(dk)
-		}
+		apply_date_bits(&t, dk)
 		return t, true
 	case ct == .Int || ct == .Float || (!has_tag && ct == .None && t_in.kind == .Plain && class >= .Decimal):
 		t.kind = .Number
@@ -512,4 +462,101 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 
 	t.kind = .String
 	return t, true
+}
+
+@(private = "file")
+Core_Type :: enum u8 { None, Str, Int, Float, Bool, Null, Binary, Seq, Map, Timestamp }
+
+@(private = "file", rodata)
+CORE_TAGS := [Core_Type]string {
+	.None      = "",
+	.Str       = "tag:yaml.org,2002:str",
+	.Int       = "tag:yaml.org,2002:int",
+	.Float     = "tag:yaml.org,2002:float",
+	.Bool      = "tag:yaml.org,2002:bool",
+	.Null      = "tag:yaml.org,2002:null",
+	.Binary    = "tag:yaml.org,2002:binary",
+	.Seq       = "tag:yaml.org,2002:seq",
+	.Map       = "tag:yaml.org,2002:map",
+	.Timestamp = "tag:yaml.org,2002:timestamp",
+}
+
+@(private = "file")
+CORE_PREFIX :: "tag:yaml.org,2002:"
+
+@(private = "file")
+tag_parts :: proc "contextless" (tag: string) -> (handle, suffix: string) {
+	if len(tag) > 1 && tag[1] == '<' { return "", tag[2:len(tag) - 1] }
+	for k := len(tag) - 1; k > 0; k -= 1 {
+		if tag[k] == '!' { return tag[:k + 1], tag[k + 1:] }
+	}
+	return tag[:1], tag[1:]
+}
+
+@(private = "file")
+tag_head :: #force_inline proc "contextless" (handle: string) -> string {
+	return CORE_PREFIX if handle == "!!" else handle
+}
+
+@(private = "file")
+core_type :: proc "contextless" (head, suffix: string) -> Core_Type {
+	for name, ct in CORE_TAGS {
+		if ct != .None && len(head) + len(suffix) == len(name) && name[:len(head)] == head && name[len(head):] == suffix {
+			return ct
+		}
+	}
+	return .None
+}
+
+@(private = "file")
+holds :: proc "contextless" (ct: Core_Type, class: Class, integer: bool) -> bool {
+	switch ct {
+	case .None, .Str: return true
+	case .Int:        return class == .Hex || class == .Octal || class == .Binary || class == .Decimal && integer
+	case .Float:      return class == .Decimal || class == .Inf || class == .Nan
+	case .Bool:       return class == .True || class == .False
+	case .Null:       return class == .Null
+	case .Timestamp:  return class == .Timestamp
+	case .Binary, .Seq, .Map: return false
+	}
+	return false
+}
+
+// Consumes `p.tag` (if present) and resolves it through `p.handles` to its YAML 1.2 core type.
+@(private = "file")
+pending_core_type :: proc "contextless" (p: ^Parser) -> (ct: Core_Type, has_tag: bool) #no_bounds_check {
+	if p.tag.n == 0 {
+		return .None, false
+	}
+	tag := string(p.src[p.tag.lo:][:p.tag.n])
+	p.tag.n = 0
+	handle, suffix := tag_parts(tag)
+	head := tag_head(handle)
+	for h in p.handles {
+		if h.handle == handle {
+			head = h.prefix
+			break
+		}
+	}
+	return core_type(head, suffix), true
+}
+
+// Validates an explicit core tag applied to a sequence (`.Array`) or mapping (`.Object`) container.
+@(private)
+check_container_tag :: proc(p: ^Parser, kind: tape.Kind, at: u64) -> bool #no_bounds_check {
+	if p.tag.n == 0 {
+		return true
+	}
+	if p.dialect == .Failsafe {
+		p.tag.n = 0
+		return true
+	}
+	ct, _ := pending_core_type(p)
+	if p.dialect != .Yaml_1_1 && ct == .Timestamp {
+		ct = .None
+	}
+	if ct == .None || (kind == .Array && ct == .Seq) || (kind == .Object && ct == .Map) {
+		return true
+	}
+	return fault(p, at, .Bad_Char, .Tag_Mismatch)
 }

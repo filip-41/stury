@@ -47,8 +47,8 @@ RULES := tape.Rules {
 	"yaml",
 	{
 		{},
-		{"cut_utf8", "Unfinished UTF-8 sequence"},
-		{"invalid_utf8", "Invalid UTF-8"},
+		tape.RULE_CUT_UTF8,
+		tape.RULE_INVALID_UTF8,
 		{"control_char", "Character YAML does not allow"},
 		{"expected_line_end", "Expected the end of the line"},
 		{"duplicate_directive", "Directive given twice"},

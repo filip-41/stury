@@ -1,6 +1,7 @@
 package sq
 
 import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import "stury:lib/base/peg"
 import "stury:lib/base/regex"
@@ -76,10 +77,10 @@ Scope :: struct {
 
 @(private)
 Def_Info :: struct {
-	name:        string,
 	param_ids:   []int,
 	param_slots: []int,
 	return_cat:  Category,
+	return_type: ^Type_Expr,
 }
 
 @(private)
@@ -115,6 +116,10 @@ Checker :: struct {
 	shape_names:     [dynamic]string,
 	referenced_args:    [dynamic]string,
 	referenced_sources: [dynamic]string,
+	args_uses:          int,
+	args_static_uses:   int,
+	sources_uses:       int,
+	sources_static_uses: int,
 	input_typed:     bool,
 	had_error:       bool,
 	hide_row_below:  int,
@@ -122,35 +127,16 @@ Checker :: struct {
 }
 
 @(private = "file")
-record_referenced_arg :: proc(c: ^Checker, name: string) {
-	if len(name) == 0 { return }
-	for prev in c.referenced_args {
-		if prev == name { return }
+record_referenced :: proc(c: ^Checker, list: ^[dynamic]string, name: string) -> []string {
+	if len(name) == 0 { return list[:] }
+	for prev in list^ {
+		if prev == name { return list[:] }
 	}
-	if c.referenced_args.allocator.procedure == nil {
-		c.referenced_args.allocator = c.alloc
-	}
-	if _, err := append(&c.referenced_args, name); err != nil {
+	if list.allocator.procedure == nil { list.allocator = c.alloc }
+	if _, err := append(list, name); err != nil {
 		c_error(c, .Memory, 0, "out of memory")
-		return
 	}
-	c.prog.referenced_args = c.referenced_args[:]
-}
-
-@(private = "file")
-record_referenced_source :: proc(c: ^Checker, name: string) {
-	if len(name) == 0 { return }
-	for prev in c.referenced_sources {
-		if prev == name { return }
-	}
-	if c.referenced_sources.allocator.procedure == nil {
-		c.referenced_sources.allocator = c.alloc
-	}
-	if _, err := append(&c.referenced_sources, name); err != nil {
-		c_error(c, .Memory, 0, "out of memory")
-		return
-	}
-	c.prog.referenced_sources = c.referenced_sources[:]
+	return list[:]
 }
 
 @(private)
@@ -186,7 +172,10 @@ push_scope :: proc(c: ^Checker, kind: Scope_Kind, parent: int) -> int {
 	s.kind = kind
 	s.bindings.allocator = c.alloc
 	idx := len(c.scopes)
-	append(&c.scopes, s)
+	if _, err := append(&c.scopes, s); err != nil {
+		c_error(c, .Memory, 0, "out of memory")
+		return parent
+	}
 	c.cur_scope = idx
 	return idx
 }
@@ -200,16 +189,21 @@ bind_find_in :: proc(c: ^Checker, scope_idx: int, name: string) -> (Binding, boo
 	return {}, false
 }
 
+@(private = "file")
+group_hide_below :: #force_inline proc(c: ^Checker) -> int {
+	hide_below := c.hide_row_below
+	for scan := c.cur_scope; scan >= 0; scan = c.scopes[scan].parent {
+		if c.scopes[scan].kind == .Group_Body {
+			if scan > hide_below { hide_below = scan }
+			break
+		}
+	}
+	return hide_below
+}
+
 @(private)
 lookup_binding :: proc(c: ^Checker, name: string) -> (Binding, bool) {
-	group_boundary := -1
-	scan := c.cur_scope
-	for scan >= 0 {
-		if c.scopes[scan].kind == .Group_Body && group_boundary < 0 { group_boundary = scan }
-		scan = c.scopes[scan].parent
-	}
-	hide_below := c.hide_row_below
-	if group_boundary > hide_below { hide_below = group_boundary }
+	hide_below := group_hide_below(c)
 	idx := c.cur_scope
 	for idx >= 0 {
 		for b in c.scopes[idx].bindings {
@@ -301,7 +295,10 @@ add_binding :: proc(
 		is_pattern_val = is_pattern_val,
 		stype          = stype,
 	}
-	append(&c.scopes[c.cur_scope].bindings, b)
+	if _, err := append(&c.scopes[c.cur_scope].bindings, b); err != nil {
+		c_error(c, .Memory, offset, "out of memory")
+		return -1, false
+	}
 	return slot, true
 }
 
@@ -343,14 +340,7 @@ expr_is_pattern_val :: proc(c: ^Checker, e: ^Expr) -> bool {
 
 @(private)
 lookup_hidden_row_binding :: proc(c: ^Checker, name: string) -> bool {
-	group_boundary := -1
-	scan := c.cur_scope
-	for scan >= 0 {
-		if c.scopes[scan].kind == .Group_Body && group_boundary < 0 { group_boundary = scan }
-		scan = c.scopes[scan].parent
-	}
-	hide_below := c.hide_row_below
-	if group_boundary > hide_below { hide_below = group_boundary }
+	hide_below := group_hide_below(c)
 	if hide_below < 0 { return false }
 	idx := c.cur_scope
 	for idx >= 0 {
@@ -477,23 +467,24 @@ scan_literal_named_captures :: proc(c: ^Checker, chunk: string, extend: bool, ou
 				if i < n { i += 1 }
 				continue
 			}
-			if c2 == '<' || c2 == '\'' {
+			if c2 == '<' || c2 == '\'' || (c2 == 'P' && i + 3 < n && chunk[i + 3] == '<') {
 				if c2 == '<' && i + 3 < n && (chunk[i + 3] == '=' || chunk[i + 3] == '!') {
 					i += 4
 					continue
 				}
-				close_ch := u8('>') if c2 == '<' else u8('\'')
-				j := i + 3
+				name_lo := i + 4 if c2 == 'P' else i + 3
+				close_ch := u8('\'') if c2 == '\'' else u8('>')
+				j := name_lo
 				for j < n && chunk[j] != close_ch && chunk[j] != ')' { j += 1 }
-				if j < n && chunk[j] == close_ch && j > i + 3 {
-					if _, aerr := append(out, Named_Cap_Type{name = chunk[i + 3 : j], kind = .String}); aerr != nil {
+				if j < n && chunk[j] == close_ch && j > name_lo {
+					if _, aerr := append(out, Named_Cap_Type{name = chunk[name_lo : j], kind = .String}); aerr != nil {
 						c_error(c, .Memory, offset, "out of memory")
 						return false
 					}
 					i = j + 1
 					continue
 				}
-				i += 3
+				i = name_lo
 				continue
 			}
 			i += 2
@@ -811,7 +802,6 @@ intern_pattern :: proc(
 	idx := len(c.patterns)
 	if _, aerr := append(&c.patterns, Compiled_Pattern{
 		kind          = kind,
-		source        = source,
 		flags_text    = eff_flags_text,
 		flags         = eff_flags,
 		pattern       = pat_src,
@@ -915,7 +905,7 @@ bind_capture_name :: proc(c: ^Checker, name: string, offset: int, is_row: bool) 
 		c_error_parts(c, .Scope, offset, "cannot bind reserved literal capture", "cannot bind capture named '", name, "' (reserved literal)")
 		return -1, false
 	}
-	if is_keyword(name) && name != "input" {
+	if is_keyword(name) {
 		c_error_parts(c, .Scope, offset, "cannot bind reserved keyword capture", "cannot bind capture named '", name, "' (reserved keyword)")
 		return -1, false
 	}
@@ -1199,8 +1189,8 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 			e.host = host
 			e.slot = -1
 			e.cat = hcat
-			if host == .Args { c.prog.uses_args = true }
-			if host == .Sources { c.prog.uses_sources = true }
+			if host == .Args { c.prog.uses_args = true; c.args_uses += 1 }
+			if host == .Sources { c.prog.uses_sources = true; c.sources_uses += 1 }
 			return hcat
 		}
 		if b, ok := lookup_binding(c, e.name); ok {
@@ -1231,9 +1221,11 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 	case .Member, .Opt_Member:
 		base_cat := check_expr(c, e.base)
 		if sq_is_host_ident(e.base, .Args) {
-			record_referenced_arg(c, e.name)
+			c.prog.referenced_args = record_referenced(c, &c.referenced_args, e.name)
+			c.args_static_uses += 1
 		} else if sq_is_host_ident(e.base, .Sources) {
-			record_referenced_source(c, e.name)
+			c.prog.referenced_sources = record_referenced(c, &c.referenced_sources, e.name)
+			c.sources_static_uses += 1
 		}
 		check_field(c, e.base, e.name, e.offset + (1 if e.kind == .Member else 2))
 		e.cat = .Sequence if base_cat == .Sequence else .Value
@@ -1249,9 +1241,11 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 		base_cat := check_expr(c, e.base)
 		check_value_expr(c, e.lo)
 		if sq_is_host_ident(e.base, .Args) && e.lo != nil && e.lo.kind == .String {
-			record_referenced_arg(c, e.lo.text)
+			c.prog.referenced_args = record_referenced(c, &c.referenced_args, e.lo.text)
+			c.args_static_uses += 1
 		} else if sq_is_host_ident(e.base, .Sources) && e.lo != nil && e.lo.kind == .String {
-			record_referenced_source(c, e.lo.text)
+			c.prog.referenced_sources = record_referenced(c, &c.referenced_sources, e.lo.text)
+			c.sources_static_uses += 1
 		}
 		if e.lo != nil && e.lo.kind == .String { check_field(c, e.base, e.lo.text, e.lo.offset) }
 		e.cat = .Sequence if base_cat == .Sequence else .Value
@@ -1335,7 +1329,9 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 				def := c.defs[def_idx]
 				params := c.def_decls[def_idx].params
 				if len(e.args) != len(params) {
-					c_error_parts(c, .Type, e.offset, "wrong number of arguments", "function '", e.call_name, "' expects a different number of arguments")
+					buf: [64]u8
+					want_s := fmt.bprintf(buf[:], "%d argument%s, got %d", len(params), "" if len(params) == 1 else "s", len(e.args))
+					c_error_parts(c, .Type, e.offset, "wrong number of arguments", "function '", e.call_name, "' expects ", want_s)
 				}
 				map_idx := -1
 				multi_seq := false
@@ -1391,15 +1387,22 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 			c.prog.uses_provenance = true
 		}
 		if len(e.args) < int(meta.min_args) || (meta.max_args != BUILTIN_VARIADIC && len(e.args) > int(meta.max_args)) {
-			c_error_parts(c, .Type, e.offset, "wrong number of arguments", "wrong number of arguments to '", e.call_name, "'")
+			buf: [96]u8
+			want_s: string
+			if meta.max_args == BUILTIN_VARIADIC {
+				want_s = fmt.bprintf(buf[:], "at least %d argument%s, got %d", meta.min_args, "" if meta.min_args == 1 else "s", len(e.args))
+			} else if meta.min_args == meta.max_args {
+				want_s = fmt.bprintf(buf[:], "%d argument%s, got %d", meta.min_args, "" if meta.min_args == 1 else "s", len(e.args))
+			} else {
+				want_s = fmt.bprintf(buf[:], "%d to %d arguments, got %d", meta.min_args, meta.max_args, len(e.args))
+			}
+			c_error_parts(c, .Type, e.offset, "wrong number of arguments", "function '", e.call_name, "' expects ", want_s)
 		}
-		seq_any := .Seq_Any in meta.flags
 		map_idx := -1
 		multi_seq := false
 		for arg, i in e.args {
 			cat := check_expr(c, arg)
-			accepts := seq_any || (i < 8 && ((meta.seq_mask >> u8(i)) & 1) != 0)
-			if !accepts && cat == .Sequence {
+			if !builtin_arg_accepts_seq(meta, i) && cat == .Sequence {
 				if map_idx < 0 {
 					map_idx = i
 				} else if !multi_seq {
@@ -1412,12 +1415,7 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 		e.cat = .Sequence if map_idx >= 0 else meta.result
 		return e.cat
 	}
-	if c.cur_def_name != "" && e.call_name == c.cur_def_name {
-		c_error_parts(c, .Scope, e.offset, "def functions are non-recursive",
-			"def functions are non-recursive ('", e.call_name, "' cannot call itself)")
-	} else {
-		c_error_parts(c, .Scope, e.offset, "unknown function", "unknown function '", e.call_name, "'")
-	}
+	c_error_parts(c, .Scope, e.offset, "unknown function", "unknown function '", e.call_name, "'")
 	for arg in e.args { check_value_expr(c, arg) }
 	e.cat = .Value
 	return .Value
@@ -1447,6 +1445,7 @@ check_match :: proc(c: ^Checker, e: ^Expr) {
 		type_pattern(c, arm.pattern, static_type(c, e.subject))
 		if arm.has_guard && arm.guard != nil { check_value_expr(c, arm.guard) }
 		check_value_expr(c, arm.body)
+		arm.body_type = static_type(c, arm.body)
 		c.cur_scope = old
 	}
 }
@@ -1733,25 +1732,33 @@ check_decl :: proc(c: ^Checker, decl: ^Decl) -> bool {
 			slot, ok := add_binding(c, param.name, .Param, pcat, param.offset, param_id = pid, stype = pstype)
 			param_slots[i] = slot if ok else -1
 		}
+		if decl.has_type { check_type_ref(c, decl.type_expr) }
 		prev_def_name := c.cur_def_name
 		c.cur_def_name = decl.name
 		body_cat := check_expr(c, decl.expr)
+		ret_type := decl.type_expr if decl.has_type else static_type(c, decl.expr)
 		c.cur_def_name = prev_def_name
 		c.cur_scope = old
 		def_index := len(c.defs)
-		append(&c.defs, Def_Info{
-			name        = decl.name,
+		if _, derr := append(&c.defs, Def_Info{
 			param_ids   = param_ids,
 			param_slots = param_slots,
 			return_cat  = body_cat,
-		})
+			return_type = ret_type,
+		}); derr != nil {
+			c_error(c, .Memory, decl.offset, "out of memory")
+			return false
+		}
 		decl.param_ids = param_ids
 		decl.param_slots = param_slots
 		decl.def_index = def_index
 		if c.def_decls.allocator.procedure == nil {
 			c.def_decls.allocator = c.alloc
 		}
-		append(&c.def_decls, decl)
+		if _, derr := append(&c.def_decls, decl); derr != nil {
+			c_error(c, .Memory, decl.offset, "out of memory")
+			return false
+		}
 		c.prog.defs = c.def_decls[:]
 		// The first parameter's kind picks the overload: a Sequence argument resolves to the `seq` one.
 		takes_seq := len(decl.params) > 0 && decl.params[0].is_seq
@@ -1794,8 +1801,8 @@ check_lvalue :: proc(c: ^Checker, lv: ^LValue) -> bool {
 			lv.is_builtin = true
 			lv.host = host
 			lv.slot = -1
-			if host == .Args { c.prog.uses_args = true }
-			if host == .Sources { c.prog.uses_sources = true }
+			if host == .Args { c.prog.uses_args = true; c.args_uses += 1 }
+			if host == .Sources { c.prog.uses_sources = true; c.sources_uses += 1 }
 			return true
 		}
 		if b, ok := lookup_binding(c, lv.name); ok {

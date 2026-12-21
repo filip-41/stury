@@ -184,7 +184,7 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 		delete(parts, allocator)
 	}
 	walk :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opts: Options, data: rawptr) {
-		walk_part(src, parts, k, s, opts, (^Part_Plan)(data))
+		walk_one_part(src, parts, k, &s.b, &s.regs, opts, (^Part_Plan)(data), build.builder_hook_facts)
 	}
 	finish :: proc(doc: ^tape.Document, segs: []build.Segment, opts: Options, data: rawptr) -> tape.Error {
 		build.segments_dups(doc, segs, opts.dups, &RULES, opts.runner, opts.seed) or_return
@@ -218,7 +218,9 @@ validate_parts :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -> (
 		delete(parts, allocator)
 	}
 	walk :: proc(src: []u8, parts: []build.Part, k: int, opts: Options, data: rawptr) {
-		walk_validate_part(src, parts, k, opts, (^Part_Plan)(data))
+		h: hook.No_Hooks
+		regs: hook.Regs
+		walk_one_part(src, parts, k, &h, &regs, opts, (^Part_Plan)(data), hook.no_hook)
 	}
 	return build.parts_validate(src, parts, opts, &plan, walk)
 }
@@ -406,10 +408,10 @@ plan_opens :: proc(plan: ^Part_Plan, parts: []build.Part) -> bool {
 	return true
 }
 
-// Walks part `k` of `parts` into segment `s`, from its seam's open elements, and settles the part's error: a part
-// before the last proves the next part's seam or is astray.
+// Walks part `k` of `parts` for hook `h` from `regs`, from its seam's open elements, and settles the part's error: a
+// part before the last proves the next part's seam or is astray.
 @(private = "file")
-walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opts: Options, plan: ^Part_Plan) {
+walk_one_part :: proc(src: []u8, parts: []build.Part, k: int, h: ^$H, regs: ^hook.Regs, opts: Options, plan: ^Part_Plan, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) {
 	p := &parts[k]
 	last := k == len(parts) - 1
 	arena: mem.Arena
@@ -422,15 +424,19 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 		more  = true,
 		units = {at = u64(p.to), whole = u64(p.to)},
 	}
-	w: Walk(build.Builder, true)
+	w: Walk(H, true)
 	walk_init(&w, opts, plan.limit, max(u64), raw_data(frames[:]))
-	walk_bind(&w, raw_data(src), &s.b, &s.regs, &ctx)
+	walk_bind(&w, raw_data(src), h, regs, &ctx)
 	w.pause, w.allocator = nil if last else &pause, ctx.allocator
-	w.depth = hook.held_depth(&s.b, &s.regs, min(w.limit, WALK_LEVELS))
+	when H == hook.No_Hooks {
+		w.depth = hook.held_depth(h, regs, min(w.limit, WALK_LEVELS))
+	} else {
+		w.depth = min(w.limit, u64(hook.levels_held(h)))
+	}
 	text, end := src[:p.to], raw_data(src)[p.to:]
 	r: u64
 	if k == 0 {
-		r = prolog(&w, text, 0, s.regs.a, s.regs.b, s.regs.c, build.builder_hook_facts)
+		r = prolog(&w, text, 0, regs.a, regs.b, regs.c, on)
 		// An ASCII-only (`US-ASCII`) or declared non-UTF-8 encoding declaration only checked `src[:p.to]` in part 0;
 		// reject non-ASCII / invalid-UTF-8 bytes in later parts via serial fallback to preserve the exact `.Encoding` fault.
 		if w.xml_11 ||
@@ -446,11 +452,11 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 			p.astray = true
 			return
 		}
-		r = enter_state(.Content, raw_data(src)[p.from:], end, d, &w, s.regs.a, s.regs.b, s.regs.c, build.builder_hook_facts)
+		r = enter_state(.Content, raw_data(src)[p.from:], end, d, &w, regs.a, regs.b, regs.c, on)
 	}
 	if !last && u8(r) == hook.WALK_MORE {
 		next := plan.scans[k + 1]
-		p.close, p.astray = u64(p.to), !seam_proved(&w, &pause, plan.opens[next.opens_at:][:next.opens_n], u64(p.to))
+		p.close, p.astray = u64(p.to), !seam_proved(&w, &pause, plan.opens[next.opens_at:][:next.opens_n], u64(p.to), H != hook.No_Hooks)
 		return
 	}
 	p.close, p.err, _ = hook.walk_error(hook.Walk_Result(r), &RULES)
@@ -462,79 +468,6 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 		f, is_fault := p.err.(tape.Fault)
 		p.astray = p.err == nil || is_fault && f.kind == .Truncated
 	}
-}
-
-// Walks part `k` of `parts` to validate it, from its seam's open elements, and settles the part's error as
-// `walk_part` does, with no hook to give tokens to.
-@(private = "file")
-walk_validate_part :: proc(src: []u8, parts: []build.Part, k: int, opts: Options, plan: ^Part_Plan) {
-	p := &parts[k]
-	last := k == len(parts) - 1
-	arena: mem.Arena
-	mem.arena_init(&arena, plan.memory[k * PART_MEMORY:][:PART_MEMORY])
-	ctx := context
-	ctx.allocator = mem.arena_allocator(&arena)
-	frames: [WALK_LEVELS]Frame = ---
-	pause := Pause {
-		end   = raw_data(src)[p.to:],
-		more  = true,
-		units = {at = u64(p.to), whole = u64(p.to)},
-	}
-	h: hook.No_Hooks
-	regs: hook.Regs
-	w: Walk(hook.No_Hooks, true)
-	walk_init(&w, opts, plan.limit, max(u64), raw_data(frames[:]))
-	walk_bind(&w, raw_data(src), &h, &regs, &ctx)
-	w.pause, w.allocator = nil if last else &pause, ctx.allocator
-	w.depth = hook.held_depth(&h, &regs, min(w.limit, WALK_LEVELS))
-	text, end := src[:p.to], raw_data(src)[p.to:]
-	r: u64
-	if k == 0 {
-		r = prolog(&w, text, 0, regs.a, regs.b, regs.c, hook.no_hook)
-		if w.xml_11 ||
-			(w.ascii_encoding && !bytes_all_ascii(end, raw_data(src)[len(src):])) ||
-			(w.declared_encoding && !kernel.utf8_valid(src[p.to:])) {
-			p.astray = true
-			return
-		}
-	} else {
-		sc := plan.scans[k]
-		d := u64(sc.opens_n)
-		if !seam_frames(&w, plan.opens[sc.opens_at:][:sc.opens_n], u64(p.from)) {
-			p.astray = true
-			return
-		}
-		r = enter_state(.Content, raw_data(src)[p.from:], end, d, &w, regs.a, regs.b, regs.c, hook.no_hook)
-	}
-	if !last && u8(r) == hook.WALK_MORE {
-		next := plan.scans[k + 1]
-		p.close, p.astray = u64(p.to), !seam_proved_validate(&w, &pause, plan.opens[next.opens_at:][:next.opens_n], u64(p.to))
-		return
-	}
-	p.close, p.err, _ = hook.walk_error(hook.Walk_Result(r), &RULES)
-	if plan.ext_doctype && k > 0 && p.err != nil {
-		p.astray = true
-	} else if !last {
-		f, is_fault := p.err.(tape.Fault)
-		p.astray = p.err == nil || is_fault && f.kind == .Truncated
-	}
-}
-
-// Whether walk `w` stands at seam `at` with the elements `opens` open: in content at `at`, with their tags and
-// the top one's text from `at`, as `seam_frames` sets them. Their flags are not compared: a walk with no hook
-// never sets `.Prev` and reads no flag `seam_frames` does not give the next part's walk itself.
-@(private = "file")
-seam_proved_validate :: proc "contextless" (w: ^Walk(hook.No_Hooks, true), pause: ^Pause, opens: []Part_Open, at: u64) -> bool {
-	if pause.place != .Content || pause.at != at || pause.depth != u64(len(opens)) || len(opens) == 0 {
-		return false
-	}
-	for o, i in opens {
-		f := w.stack[i]
-		if f.tag != w.base[o.lo:] || f.tag_n != o.tag_n {
-			return false
-		}
-	}
-	return w.stack[len(opens) - 1].text_lo == at
 }
 
 // Sets the frames of walk `w` for the elements `opens` open at seam `at`, each with its `Object` given and a child
@@ -595,13 +528,13 @@ seam_frames :: proc "contextless" (w: ^Walk($H, $LAX), opens: []Part_Open, at: u
 // Whether walk `w`, paused as `pause` says, stands at seam `at` in the state the walk of the part from it starts in:
 // in content, with the elements `opens` open as `seam_frames` sets them.
 @(private = "file")
-seam_proved :: proc "contextless" (w: ^Walk($H, $LAX), pause: ^Pause, opens: []Part_Open, at: u64) -> bool {
+seam_proved :: proc "contextless" (w: ^Walk($H, $LAX), pause: ^Pause, opens: []Part_Open, at: u64, $CHECK_FLAGS: bool) -> bool {
 	if pause.place != .Content || pause.at != at || pause.depth != u64(len(opens)) || len(opens) == 0 {
 		return false
 	}
 	for o, i in opens {
 		f := w.stack[i]
-		if f.tag != w.base[o.lo:] || f.tag_n != o.tag_n || f.flags != {.Object, .Prev} {
+		if f.tag != w.base[o.lo:] || f.tag_n != o.tag_n || (CHECK_FLAGS && f.flags != {.Object, .Prev}) {
 			return false
 		}
 	}

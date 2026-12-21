@@ -1,7 +1,6 @@
 package yaml
 
 import "core:math"
-import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -11,8 +10,33 @@ import "stury:lib/core/tape"
 @(private = "file")
 num_text_in :: #force_inline proc "contextless" (src: []u8, t: tape.Node, stack: []u8) -> ([]u8, bool) #no_bounds_check {
 	if !scalar_needs_decode(t) { return src[t.lo:][:t.n], true }
-	ds, ok := decode_number_scalar_bytes(src, t, stack)
+	ds, ok := decode_number_scalar_bytes(src[t.lo:][:t.n], t.spelling, stack)
 	return transmute([]u8)ds, ok
+}
+
+@(private = "file")
+needs_wide_norm :: #force_inline proc "contextless" (text: []u8) -> bool #no_bounds_check {
+	if has_underscore(text) { return true }
+	if len(text) == 0 { return false }
+	i := int(text[0] == '+' || text[0] == '-')
+	if text[0] == '+' { return true }
+	if i >= len(text) { return false }
+	return text[i] == '.' || (text[i] == '0' && i + 1 < len(text) && text[i + 1] >= '0' && text[i + 1] <= '9')
+}
+
+@(private = "file")
+canonical_text_num :: proc "contextless" (text: []u8, nk: Number_Spelling, spelling: u16, buf: []u8, is_wide: bool) -> (string, bool) #no_bounds_check {
+	if !number_is_forced_float(nk) {
+		if digits, base, neg, is_radix := radix_parts(text, nk, spelling); is_radix {
+			return radix_decimal_to(digits, base, neg, buf)
+		}
+	}
+	if dec, ok_i, is_i := exact_int_text_to(text, buf); is_i { return dec, ok_i }
+	if !is_wide { return "", false }
+	if needs_wide_norm(text) {
+		return wide_float_text_to(text, buf)
+	}
+	return copy_literal(string(text), buf)
 }
 
 @(private = "file", cold)
@@ -20,18 +44,7 @@ canonical_number_big :: #force_no_inline proc "contextless" (src: []u8, t: tape.
 	big: [4300]u8 = ---
 	text, dok := num_text_in(src, t, big[:])
 	if !dok { return "", false }
-	if len(text) == 0 { text = src[t.lo:][:t.n] }
-	if !number_is_forced_float(nk) {
-		if digits, base, neg, is_radix := radix_parts(text, nk, t.spelling); is_radix {
-			return radix_decimal_to(digits, base, neg, buf)
-		}
-	}
-	if dec, ok_i, is_i := exact_int_text_to(text, buf); is_i { return dec, ok_i }
-	if !is_wide { return "", false }
-	if has_underscore(text) || (len(text) > 0 && (text[0] == '+' || text[0] == '.')) {
-		return wide_float_text_to(text, buf)
-	}
-	return copy_literal(string(text), buf)
+	return canonical_text_num(text, nk, t.spelling, buf, is_wide)
 }
 
 @(private)
@@ -55,16 +68,11 @@ canonical_number_to :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -
 				stack: [512]u8 = ---
 				text, dok := num_text_in(src, t, stack[:])
 				if !dok { return "", false }
-				if digits, base, neg, is_radix := radix_parts(text, nk, t.spelling); is_radix {
-					return radix_decimal_to(digits, base, neg, buf)
-				}
-				if dec, ok_i, is_i := exact_int_text_to(text, buf); is_i { return dec, ok_i }
+				if s, ok := canonical_text_num(text, nk, t.spelling, buf, false); ok { return s, true }
 			}
 		}
 		f := transmute(f64)n.bits
-		if math.is_nan(f) { return copy_literal(".nan", buf) }
-		if math.is_inf(f, 1) { return copy_literal(".inf", buf) }
-		if math.is_inf(f, -1) { return copy_literal("-.inf", buf) }
+		if math.is_nan(f) || math.is_inf(f, 0) { return copy_literal(yaml_nonfinite_text(f), buf) }
 		tmp: [40]u8 = ---
 		w, _ := spell.put_f64(&tmp[0], f)
 		return copy_literal(string(tmp[:w]), buf)
@@ -75,62 +83,47 @@ canonical_number_to :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -
 		stack: [512]u8 = ---
 		text, dok := num_text_in(src, t, stack[:])
 		if !dok { return "", false }
-		if len(text) == 0 { text = src[t.lo:][:t.n] }
-		if !number_is_forced_float(nk) {
-			if digits, base, neg, is_radix := radix_parts(text, nk, t.spelling); is_radix {
-				return radix_decimal_to(digits, base, neg, buf)
-			}
-		}
-		if dec, ok_i, is_i := exact_int_text_to(text, buf); is_i { return dec, ok_i }
-		if has_underscore(text) || (len(text) > 0 && (text[0] == '+' || text[0] == '.')) {
-			return wide_float_text_to(text, buf)
-		}
-		return copy_literal(string(text), buf)
+		return canonical_text_num(text, nk, t.spelling, buf, true)
 	}
 	return "", false
 }
 
 @(private = "file")
 wide_float_text_to :: proc "contextless" (text, buf: []u8) -> (string, bool) #no_bounds_check {
-	put :: #force_inline proc "contextless" (buf: []u8, at: ^int, b: u8) -> bool #no_bounds_check {
-		if at^ >= len(buf) { return false }
-		buf[at^] = b
-		at^ += 1
-		return true
-	}
-	at, i := 0, 0
+	o := Decoded{buf = buf}
+	i := 0
 	if i < len(text) && (text[i] == '-' || text[i] == '+') {
-		if text[i] == '-' && !put(buf, &at, '-') { return "", false }
+		if text[i] == '-' && !decoded_emit(&o, '-') { return "", false }
 		i += 1
 	}
-	int_start := at
+	int_start := o.n
 	seen_zero := false
 	for i < len(text) && (text[i] == '0' || text[i] == '_') {
 		if text[i] == '0' { seen_zero = true }
 		i += 1
 	}
 	for i < len(text) && ((text[i] >= '0' && text[i] <= '9') || text[i] == '_') {
-		if text[i] != '_' && !put(buf, &at, text[i]) { return "", false }
+		if text[i] != '_' && !decoded_emit(&o, text[i]) { return "", false }
 		i += 1
 	}
-	if at == int_start && (seen_zero || (i < len(text) && text[i] == '.')) {
-		if !put(buf, &at, '0') { return "", false }
+	if o.n == int_start && (seen_zero || (i < len(text) && text[i] == '.')) {
+		if !decoded_emit(&o, '0') { return "", false }
 	}
 	if i < len(text) && text[i] == '.' {
-		if !put(buf, &at, '.') { return "", false }
+		if !decoded_emit(&o, '.') { return "", false }
 		i += 1
-		frac_start := at
+		frac_start := o.n
 		for i < len(text) && ((text[i] >= '0' && text[i] <= '9') || text[i] == '_') {
-			if text[i] != '_' && !put(buf, &at, text[i]) { return "", false }
+			if text[i] != '_' && !decoded_emit(&o, text[i]) { return "", false }
 			i += 1
 		}
-		if at == frac_start && !put(buf, &at, '0') { return "", false }
+		if o.n == frac_start && !decoded_emit(&o, '0') { return "", false }
 	}
 	for i < len(text) {
-		if text[i] != '_' && !put(buf, &at, text[i]) { return "", false }
+		if text[i] != '_' && !decoded_emit(&o, text[i]) { return "", false }
 		i += 1
 	}
-	return string(buf[:at]), at > 0
+	return string(buf[:o.n]), o.n > 0
 }
 
 @(private = "file")
@@ -161,6 +154,9 @@ exact_int_text_to :: proc "contextless" (text, buf: []u8) -> (out: string, ok, i
 }
 
 @(private = "file")
+RADIX_LIMBS :: 2600
+
+@(private = "file")
 radix_decimal_to :: proc "contextless" (digits: []u8, base: u64, neg: bool, buf: []u8) -> (string, bool) #no_bounds_check {
 	limbs: [2600]u32 = ---
 	d := spell.Dec_Limbs{limbs = limbs[:]}
@@ -178,8 +174,11 @@ key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 
 		stack: [512]u8 = ---
 		if s, ok := text_decoded(src, t, stack[:], nil); ok { return tape.text_hash(transmute([]u8)s, seed) }
 	}
+	if t.kind != .Number {
+		return tape.stream_key_hash(src, t, scalar_reader_token, scalar_reader_next, seed)
+	}
 	x := tape.text_hasher(seed)
-	emit_slice(src, t, &x, proc "contextless" (state: rawptr, b: u8) -> bool {
+	stream_canonical_number(src, t, &x, proc "contextless" (state: rawptr, b: u8) -> bool {
 		tape.text_hash_byte((^tape.Text_Hasher)(state), b)
 		return true
 	})
@@ -196,17 +195,9 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 	sb, ok_b := string(other[o.lo:][:o.n]), true
 	if do_b { sb, ok_b = text_decoded(other, o, stack_b[:], nil) }
 	if ok_a && ok_b { return sa == sb }
-	return same_text_slow(src, t, dt, sa, ok_a, other, o, do_b, sb, ok_b)
-}
-
-@(private = "file", cold)
-same_text_slow :: #force_no_inline proc "contextless" (src: []u8, t: tape.Token, dt: bool, sa_in: string, ok_a_in: bool, other: []u8, o: tape.Token, do_b: bool, sb_in: string, ok_b_in: bool) -> bool #no_bounds_check {
-	sa, ok_a := sa_in, ok_a_in
-	sb, ok_b := sb_in, ok_b_in
-	wide_a, wide_b: [4096]u8 = ---, ---
-	if !ok_a && dt { sa, ok_a = text_decoded(src, t, wide_a[:], nil) }
-	if !ok_b && ok_a && do_b { sb, ok_b = text_decoded(other, o, wide_b[:], nil) }
-	if ok_a && ok_b { return sa == sb }
+	if t.kind != .Number && o.kind != .Number {
+		return tape.stream_same_text(src, t, other, o, scalar_reader_token, scalar_reader_next)
+	}
 	return same_streamed_long(src, t, other, o)
 }
 
@@ -251,20 +242,14 @@ emit_slice :: proc "contextless" (src: []u8, t: tape.Token, state: rawptr, $emit
 		for b in src[t.lo:][:t.n] { if !emit(state, b) { return } }
 		return
 	}
-	switch t.kind {
+	#partial switch t.kind {
 	case .Bytes:
-		Wrap :: struct { inner: rawptr, emit: proc "contextless" (state: rawptr, b: u8) -> bool }
-		w := Wrap{inner = state, emit = emit}
-		_ = stream_scalar_bytes(src[t.lo:][:t.n], t.spelling, &w, proc "contextless" (st: rawptr, b: u8) -> bool {
-			if kernel.is_ws(b) { return true }
-			wr := (^Wrap)(st)
-			return wr.emit(wr.inner, b)
-		})
+		_ = stream_binary_bytes(src[t.lo:][:t.n], t.spelling, state, emit)
 	case .String, .Plain:
 		_ = stream_scalar_bytes(src[t.lo:][:t.n], t.spelling, state, emit)
 	case .Number:
 		stream_canonical_number(src, t, state, emit)
-	case .Null, .False, .True, .Array, .Object, .End:
+	case .Null, .False, .True:
 		tmp: [16]u8 = ---
 		if s, ok := text_decoded(src, t, tmp[:], nil); ok {
 			for b in transmute([]u8)s { if !emit(state, b) { return } }
@@ -312,7 +297,7 @@ stream_canonical_number :: #force_no_inline proc "contextless" (src: []u8, t: ta
 	}
 	if radix_base != 0 {
 		Base_State :: struct { d: spell.Dec_Limbs, skip, skip_n: int, base: u64, overflow: bool }
-		limbs: [2048]u32 = ---
+		limbs: [RADIX_LIMBS]u32 = ---
 		bs := Base_State{d = {limbs = limbs[:]}, base = radix_base, skip_n = radix_skip}
 		_ = stream_num(src, t, &bs, proc "contextless" (st: rawptr, b: u8) -> bool {
 			s := (^Base_State)(st)
@@ -356,5 +341,45 @@ stream_canonical_number :: #force_no_inline proc "contextless" (src: []u8, t: ta
 		})
 		return
 	}
-	_ = stream_num(src, t, state, emit)
+	Wide_Emit :: struct {
+		inner:     rawptr,
+		emit_cb:   proc "contextless" (state: rawptr, b: u8) -> bool,
+		phase:     u8, // 0 sign/lead-zero, 1 int-digits, 2 frac-digits, 3 exp
+		seen_zero: bool,
+		wrote_int: bool,
+		wrote_fr:  bool,
+	}
+	we := Wide_Emit{inner = state, emit_cb = emit}
+	_ = stream_num(src, t, &we, proc "contextless" (st: rawptr, b: u8) -> bool {
+		w := (^Wide_Emit)(st)
+		if b == '_' { return true }
+		if w.phase == 0 {
+			if b == '+' { return true }
+			if b == '-' { w.phase = 0; return w.emit_cb(w.inner, '-') }
+			if b == '0' { w.seen_zero = true; return true }
+			if b == '.' {
+				w.phase = 2
+				return w.emit_cb(w.inner, '0') && w.emit_cb(w.inner, '.')
+			}
+			w.phase = 1
+			if b >= '0' && b <= '9' { w.wrote_int = true; return w.emit_cb(w.inner, b) }
+			if w.seen_zero && !w.emit_cb(w.inner, '0') { return false }
+			w.phase = 3
+			return w.emit_cb(w.inner, b)
+		}
+		if w.phase == 1 {
+			if b == '.' { w.phase = 2; return w.emit_cb(w.inner, '.') }
+			if b < '0' || b > '9' { w.phase = 3 }
+			return w.emit_cb(w.inner, b)
+		}
+		if w.phase == 2 {
+			if b >= '0' && b <= '9' { w.wrote_fr = true; return w.emit_cb(w.inner, b) }
+			if !w.wrote_fr && !w.emit_cb(w.inner, '0') { return false }
+			w.phase = 3
+			return w.emit_cb(w.inner, b)
+		}
+		return w.emit_cb(w.inner, b)
+	})
+	if we.phase == 2 && !we.wrote_fr { _ = emit(state, '0') }
+	if we.phase == 0 && we.seen_zero { _ = emit(state, '0') }
 }

@@ -7,44 +7,48 @@ import "stury:lib/ops/edit"
 // Clones any subtree (plus semantic facts/styles/attributes, and optional comments) from `src_doc`
 // into an existing `edit.Overlay` handle (`target_h`) using an explicit stack bounded by `max_depth`.
 
-@(private = "file")
-decode_token_owned :: proc(doc: ^tape.Document, t: tape.Token, alloc: runtime.Allocator) -> (s: string, err: runtime.Allocator_Error) {
+@(private)
+decode_bytes_owned :: proc(doc: ^tape.Document, t: tape.Token, alloc: runtime.Allocator) -> (b: []u8, ok: bool, err: runtime.Allocator_Error) {
 	scratch: [256]u8 = ---
 	text, owned, st := tape.decode_text(doc, t, scratch[:], alloc)
 	if st == .Out_Of_Memory {
-		return "", .Out_Of_Memory
+		return nil, false, .Out_Of_Memory
 	}
-	if len(owned) > 0 {
-		return string(owned), nil
+	if st != .Ok {
+		return nil, false, nil
+	}
+	if owned != nil {
+		if len(owned) == len(text) && raw_data(owned) == raw_data(text) {
+			return owned, true, nil
+		}
+		defer delete(owned, alloc)
 	}
 	if len(text) == 0 {
-		return "", nil
+		return nil, true, nil
 	}
 	out := make([]u8, len(text), alloc) or_return
 	copy(out, text)
-	return string(out), nil
+	return out, true, nil
 }
 
-@(private = "file")
-decode_bytes_owned :: proc(doc: ^tape.Document, t: tape.Token, alloc: runtime.Allocator) -> (b: []u8, err: runtime.Allocator_Error) {
-	scratch: [256]u8 = ---
-	text, owned, st := tape.decode_text(doc, t, scratch[:], alloc)
-	if st == .Out_Of_Memory {
-		return nil, .Out_Of_Memory
-	}
-	if len(owned) > 0 {
-		return owned, nil
-	}
-	if len(text) == 0 {
-		return nil, nil
-	}
-	out := make([]u8, len(text), alloc) or_return
-	copy(out, text)
-	return out, nil
+@(private)
+decode_token_owned :: #force_inline proc(doc: ^tape.Document, t: tape.Token, alloc: runtime.Allocator) -> (s: string, ok: bool, err: runtime.Allocator_Error) {
+	b, dok, derr := decode_bytes_owned(doc, t, alloc)
+	return string(b), dok, derr
 }
 
 @(private)
 doc_number_edit_value :: proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> (val: edit.Edit_Value, owned_text: string, err: runtime.Allocator_Error) {
+	clone_raw_num :: proc(doc: ^tape.Document, t: tape.Token, alloc: runtime.Allocator) -> (nv: edit.Edit_Value, own: string, ok: bool, err: runtime.Allocator_Error) {
+		if doc.format == nil || .Binary not_in doc.format.caps {
+			if raw := tape.span_bytes(doc, t.lo, t.n); len(raw) > 0 {
+				cp := make([]u8, len(raw), alloc) or_return
+				copy(cp, raw)
+				return edit.val_number_text(string(cp)), string(cp), true, nil
+			}
+		}
+		return {}, "", false, nil
+	}
 	t := doc.nodes[at]
 	if doc.format != nil && doc.format.number != nil {
 		num := doc.format.number(doc.src, t)
@@ -54,32 +58,20 @@ doc_number_edit_value :: proc(doc: ^tape.Document, at: tape.Node_Index, alloc: r
 		case .Uint:
 			return edit.Edit_Value{kind = .Uint, u = num.bits}, "", nil
 		case .Float:
-			if .Binary not_in doc.format.caps {
-				if raw := tape.span_bytes(doc, t.lo, t.n); len(raw) > 0 {
-					cp := make([]u8, len(raw), alloc) or_return
-					copy(cp, raw)
-					return edit.val_number_text(string(cp)), string(cp), nil
-				}
+			if nv, own, ok := clone_raw_num(doc, t, alloc) or_return; ok {
+				return nv, own, nil
 			}
 			return edit.val_float(transmute(f64)num.bits), "", nil
 		case .Wide:
-			if doc.format == nil || .Binary not_in doc.format.caps {
-				if raw := tape.span_bytes(doc, t.lo, t.n); len(raw) > 0 {
-					cp := make([]u8, len(raw), alloc) or_return
-					copy(cp, raw)
-					return edit.val_number_text(string(cp)), string(cp), nil
-				}
+			if nv, own, ok := clone_raw_num(doc, t, alloc) or_return; ok {
+				return nv, own, nil
 			}
 			// Never pass raw binary wire bytes to val_number_text.
 			return edit.val_int(0), "", nil
 		}
 	}
-	if doc.format == nil || .Binary not_in doc.format.caps {
-		if raw := tape.span_bytes(doc, t.lo, t.n); len(raw) > 0 {
-			cp := make([]u8, len(raw), alloc) or_return
-			copy(cp, raw)
-			return edit.val_number_text(string(cp)), string(cp), nil
-		}
+	if nv, own, ok := clone_raw_num(doc, t, alloc) or_return; ok {
+		return nv, own, nil
 	}
 	return edit.val_int(0), "", nil
 }
@@ -118,10 +110,11 @@ copy_node_facts_to_overlay :: proc(
 			for f in facts {
 				if f.kind != .Attribute { continue }
 				name_tok, val_tok := tape.attribute(src_doc, f)
-				attr_name := decode_token_owned(src_doc, name_tok, alloc) or_return
+				attr_name, nok := decode_token_owned(src_doc, name_tok, alloc) or_return
 				defer delete(attr_name, alloc)
-				attr_val := decode_token_owned(src_doc, val_tok, alloc) or_return
+				attr_val, vok := decode_token_owned(src_doc, val_tok, alloc) or_return
 				defer delete(attr_val, alloc)
+				if !nok || !vok { continue }
 				vals := [1]string{attr_val}
 				edit.set_fact(ov, target, .Attribute, vals[:], attr = attr_name, padded = false) or_return
 			}
@@ -130,12 +123,8 @@ copy_node_facts_to_overlay :: proc(
 		if fk == .Tag_Number {
 			for f in facts {
 				if f.kind != .Tag_Number { continue }
-				if fn, ok := tape.fact_number(src_doc, f); ok {
-					switch fn.kind {
-					case .Int:  edit.set_tag_number(ov, target, i64(fn.bits)) or_return
-					case .Uint: edit.set_tag_number(ov, target, i64(fn.bits)) or_return
-					case .Float, .Wide:
-					}
+				if fn, ok := tape.fact_number(src_doc, f); ok && (fn.kind == .Int || fn.kind == .Uint) {
+					edit.set_tag_number(ov, target, i64(fn.bits)) or_return
 				}
 			}
 			continue
@@ -177,10 +166,10 @@ edit_value_for_node :: proc(src_doc: ^tape.Document, at: tape.Node_Index, alloc:
 		nv, own := doc_number_edit_value(src_doc, at, alloc) or_return
 		return nv, own, nil, false, nil
 	case .String, .Plain:
-		s := decode_token_owned(src_doc, t, alloc) or_return
+		s, _ := decode_token_owned(src_doc, t, alloc) or_return
 		return edit.val_string(s), s, nil, false, nil
 	case .Bytes:
-		b := decode_bytes_owned(src_doc, t, alloc) or_return
+		b, _ := decode_bytes_owned(src_doc, t, alloc) or_return
 		return edit.val_bytes(b), "", b, false, nil
 	case .Array:
 		return edit.val_array(nil), "", nil, true, nil
@@ -283,27 +272,18 @@ populate_container_from_doc :: proc(
 			continue
 		}
 		cv, cos, cob, is_c := edit_value_for_node(src_doc, vn, alloc) or_return
+		defer {
+			if len(cos) > 0 { delete(cos, alloc) }
+			if len(cob) > 0 { delete(cob, alloc) }
+		}
 		ch_h: edit.Handle
 		if fr.is_obj {
 			key_tok := src_doc.nodes[kn] if kn != tape.NO_NODE else tape.cell_key(r, fr.ch)
-			ks, kerr := decode_token_owned(src_doc, key_tok, alloc)
-			if kerr != nil {
-				if len(cos) > 0 { delete(cos, alloc) }
-				if len(cob) > 0 { delete(cob, alloc) }
-				return kerr
-			}
-			ch_err: edit.Error
-			ch_h, ch_err = edit.insert_member(ov, fr.dst, -1, ks, cv)
-			if len(ks) > 0 { delete(ks, alloc) }
-			if len(cos) > 0 { delete(cos, alloc) }
-			if len(cob) > 0 { delete(cob, alloc) }
-			if ch_err != nil { return ch_err }
+			ks, _ := decode_token_owned(src_doc, key_tok, alloc) or_return
+			defer if len(ks) > 0 { delete(ks, alloc) }
+			ch_h = edit.insert_member(ov, fr.dst, -1, ks, cv) or_return
 		} else {
-			ch_err: edit.Error
-			ch_h, ch_err = edit.insert_element(ov, fr.dst, -1, cv)
-			if len(cos) > 0 { delete(cos, alloc) }
-			if len(cob) > 0 { delete(cob, alloc) }
-			if ch_err != nil { return ch_err }
+			ch_h = edit.insert_element(ov, fr.dst, -1, cv) or_return
 		}
 		copy_node_facts_to_overlay(ov, src_doc, vn, ch_h, copy_comments, alloc) or_return
 		if is_c {
@@ -331,6 +311,23 @@ populate_container_from_doc :: proc(
 	return nil
 }
 
+@(private = "file", require_results)
+finish_overlay_node_from_doc :: proc(
+	ov: ^edit.Overlay,
+	ch_h: edit.Handle,
+	src_doc: ^tape.Document,
+	node: tape.Node_Index,
+	is_c, copy_comments: bool,
+	cur_depth, max_depth: int,
+	alloc: runtime.Allocator,
+) -> edit.Error {
+	copy_node_facts_to_overlay(ov, src_doc, node, ch_h, copy_comments, alloc) or_return
+	if !is_c {
+		return nil
+	}
+	return populate_container_from_doc(ov, ch_h, src_doc, node, copy_comments, cur_depth, max_depth, alloc)
+}
+
 @(private, require_results)
 overlay_set_member_from_doc :: proc(
 	ov: ^edit.Overlay,
@@ -343,16 +340,9 @@ overlay_set_member_from_doc :: proc(
 	alloc: runtime.Allocator,
 ) -> edit.Error {
 	cv, cos, cob, is_c := edit_value_for_node(src_doc, node, alloc) or_return
-	defer {
-		if len(cos) > 0 { delete(cos, alloc) }
-		if len(cob) > 0 { delete(cob, alloc) }
-	}
+	defer { if len(cos) > 0 { delete(cos, alloc) }; if len(cob) > 0 { delete(cob, alloc) } }
 	ch_h := edit.set_member(ov, obj_h, key, cv) or_return
-	copy_node_facts_to_overlay(ov, src_doc, node, ch_h, copy_comments, alloc) or_return
-	if !is_c {
-		return nil
-	}
-	return populate_container_from_doc(ov, ch_h, src_doc, node, copy_comments, cur_depth, max_depth, alloc)
+	return finish_overlay_node_from_doc(ov, ch_h, src_doc, node, is_c, copy_comments, cur_depth, max_depth, alloc)
 }
 
 @(private, require_results)
@@ -368,16 +358,9 @@ overlay_insert_member_from_doc :: proc(
 	alloc: runtime.Allocator,
 ) -> edit.Error {
 	cv, cos, cob, is_c := edit_value_for_node(src_doc, node, alloc) or_return
-	defer {
-		if len(cos) > 0 { delete(cos, alloc) }
-		if len(cob) > 0 { delete(cob, alloc) }
-	}
+	defer { if len(cos) > 0 { delete(cos, alloc) }; if len(cob) > 0 { delete(cob, alloc) } }
 	ch_h := edit.insert_member(ov, obj_h, at, key, cv) or_return
-	copy_node_facts_to_overlay(ov, src_doc, node, ch_h, copy_comments, alloc) or_return
-	if !is_c {
-		return nil
-	}
-	return populate_container_from_doc(ov, ch_h, src_doc, node, copy_comments, cur_depth, max_depth, alloc)
+	return finish_overlay_node_from_doc(ov, ch_h, src_doc, node, is_c, copy_comments, cur_depth, max_depth, alloc)
 }
 
 @(private, require_results)
@@ -392,16 +375,9 @@ overlay_set_element_from_doc :: proc(
 	alloc: runtime.Allocator,
 ) -> edit.Error {
 	cv, cos, cob, is_c := edit_value_for_node(src_doc, node, alloc) or_return
-	defer {
-		if len(cos) > 0 { delete(cos, alloc) }
-		if len(cob) > 0 { delete(cob, alloc) }
-	}
+	defer { if len(cos) > 0 { delete(cos, alloc) }; if len(cob) > 0 { delete(cob, alloc) } }
 	ch_h := edit.set_element(ov, arr_h, index, cv) or_return
-	copy_node_facts_to_overlay(ov, src_doc, node, ch_h, copy_comments, alloc) or_return
-	if !is_c {
-		return nil
-	}
-	return populate_container_from_doc(ov, ch_h, src_doc, node, copy_comments, cur_depth, max_depth, alloc)
+	return finish_overlay_node_from_doc(ov, ch_h, src_doc, node, is_c, copy_comments, cur_depth, max_depth, alloc)
 }
 
 @(private, require_results)
@@ -416,14 +392,7 @@ overlay_insert_element_from_doc :: proc(
 	alloc: runtime.Allocator,
 ) -> edit.Error {
 	cv, cos, cob, is_c := edit_value_for_node(src_doc, node, alloc) or_return
-	defer {
-		if len(cos) > 0 { delete(cos, alloc) }
-		if len(cob) > 0 { delete(cob, alloc) }
-	}
+	defer { if len(cos) > 0 { delete(cos, alloc) }; if len(cob) > 0 { delete(cob, alloc) } }
 	ch_h := edit.insert_element(ov, arr_h, at, cv) or_return
-	copy_node_facts_to_overlay(ov, src_doc, node, ch_h, copy_comments, alloc) or_return
-	if !is_c {
-		return nil
-	}
-	return populate_container_from_doc(ov, ch_h, src_doc, node, copy_comments, cur_depth, max_depth, alloc)
+	return finish_overlay_node_from_doc(ov, ch_h, src_doc, node, is_c, copy_comments, cur_depth, max_depth, alloc)
 }

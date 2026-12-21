@@ -298,73 +298,11 @@ xml_clean_prefix :: proc "contextless" (b: []u8) -> int {
 // Copies `b` into `dst[0 ..< len(b)]` and returns whether it holds no byte in `XML_ESCAPED`. Invariant: `dst` fits `len(b)`.
 @(private = "file", require_results)
 xml_copy_clean :: proc "contextless" (dst: [^]u8, b: []u8) -> bool #no_bounds_check {
-	p := raw_data(b)
-	n := len(b)
-	when !kernel.NO_SIMD {
-		if n >= 16 {
-			i := 0
-			for ; i + 16 <= n; i += 16 {
-				v := kernel.load16(p[i:])
-				kernel.store16(dst[i:], v)
-				if xml_hits(v) {
-					return false
-				}
-			}
-			if i < n {
-				v := kernel.load16(p[n - 16:])
-				kernel.store16(dst[n - 16:], v)
-				if xml_hits(v) {
-					return false
-				}
-			}
-			return true
-		}
-		if n >= 8 {
-			a, z := kernel.load8(p), kernel.load8(p[n - 8:])
-			intrinsics.unaligned_store((^u64le)(dst), u64le(a))
-			intrinsics.unaligned_store((^u64le)(dst[n - 8:]), u64le(z))
-			if !xml_word_hits(a) && !xml_word_hits(z) {
-				return true
-			}
-		}
-		for i in 0 ..< n {
-			if XML_ESCAPED[p[i]] {
-				return false
-			}
-			dst[i] = p[i]
-		}
-		return true
-	} else {
-		i := 0
-		if n >= 8 {
-			hit := false
-			for ; i + 8 <= n; i += 8 {
-				w := kernel.load8(p[i:])
-				intrinsics.unaligned_store((^u64le)(dst[i:]), u64le(w))
-				if xml_word_hits(w) {
-					hit = true
-					break
-				}
-			}
-			if !hit {
-				if i == n {
-					return true
-				}
-				w := kernel.load8(p[n - 8:])
-				intrinsics.unaligned_store((^u64le)(dst[n - 8:]), u64le(w))
-				if !xml_word_hits(w) {
-					return true
-				}
-			}
-		}
-		for ; i < n; i += 1 {
-			if XML_ESCAPED[p[i]] {
-				return false
-			}
-			dst[i] = p[i]
-		}
-		return true
+	if xml_clean_prefix(b) != len(b) {
+		return false
 	}
+	intrinsics.mem_copy_non_overlapping(dst, raw_data(b), len(b))
+	return true
 }
 
 // Whether `s` is an XML NCName that a non-XML key can spell (valid XML 1.0 Name with no colons/unbound prefixes).

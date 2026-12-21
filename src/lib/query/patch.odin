@@ -1,7 +1,6 @@
 package query
 
 import "base:runtime"
-import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import diff "stury:lib/ops/diff"
@@ -12,15 +11,6 @@ import diff "stury:lib/ops/diff"
 apply_patch :: proc {
 	apply_patch_ops,
 	apply_patch_value,
-}
-
-@(private)
-reject_partial :: proc(h: ^Heap, v: Value) -> Status {
-	if value_has_partial(v) {
-		h.tainted = true
-		return fail(h, .Range, .Pointer, detail = "cannot patch partial document")
-	}
-	return .Ok
 }
 
 // Ensures container `v` (consumed) is a built mutable `.Array`/`.Object`.
@@ -123,19 +113,10 @@ apply_patch_value :: proc(h: ^Heap, target: Value, patch: Value) -> (res: Value,
 
 @(private = "file")
 parse_patch_op :: proc "contextless" (name: string) -> (diff.Patch_Op_Kind, bool) {
-	switch name {
-	case "add":
-		return .Add, true
-	case "remove":
-		return .Remove, true
-	case "replace":
-		return .Replace, true
-	case "move":
-		return .Move, true
-	case "copy":
-		return .Copy, true
-	case "test":
-		return .Test, true
+	for spelled, kind in diff.PATCH_OP_NAMES {
+		if spelled == name {
+			return kind, true
+		}
 	}
 	return .Add, false
 }
@@ -240,17 +221,32 @@ ptr_step_child :: proc(h: ^Heap, cur: Value, tok: string) -> (child: Value, is_a
 	return NULL, false, 0, fail(h, .Types, .Pointer, detail = "cannot traverse scalar with JSON Pointer")
 }
 
+@(private = "file")
+split_ptr_fast_or_alloc :: proc(h: ^Heap, ptr: string, buf: []string) -> (tokens: []string, parts: spell.Pointer, owned: bool, status: Status) {
+	if fast_tokens, ok := spell.pointer_split_into(ptr, buf); ok {
+		if len(fast_tokens) > depth_limit(h) {
+			return nil, {}, false, fail(h, .Depth, .Pointer)
+		}
+		return fast_tokens, {}, false, .Ok
+	}
+	parts = decode_ptr(h, ptr) or_return
+	return parts.tokens, parts, true, .Ok
+}
+
 // Resolves `ptr` in `root` (borrowed), returning a retained value or `.Error` if missing/invalid.
 @(private = "file", require_results)
 ptr_get :: proc(h: ^Heap, root: Value, ptr: string) -> (res: Value, status: Status) {
 	alloc := heap_allocator(h)
-	parts := decode_ptr(h, ptr) or_return
-	defer spell.pointer_destroy(parts, alloc)
+	tok_buf: [8]string
+	tokens, parts, parts_owned := split_ptr_fast_or_alloc(h, ptr, tok_buf[:]) or_return
+	defer if parts_owned {
+		spell.pointer_destroy(parts, alloc)
+	}
 	cur := retain(root)
 	defer if status != .Ok {
 		release(h, cur)
 	}
-	for tok in parts.tokens {
+	for tok in tokens {
 		next, _, _ := ptr_step_child(h, cur, tok) or_return
 		release(h, cur)
 		cur = next
@@ -274,54 +270,16 @@ Chain_Step :: struct {
 	obj_idx: int,    // entry slot in unique `.Object` parent when detached, else -1
 }
 
-// Splits a plain RFC 6901 pointer (no `~` escapes, at most `len(buf)` segments) into `buf` without allocating.
-@(private = "file")
-fast_split_ptr :: proc "contextless" (ptr: string, buf: []string) -> ([]string, bool) #no_bounds_check {
-	if len(ptr) == 0 {
-		return buf[:0], true
-	}
-	if ptr[0] != '/' {
-		return nil, false
-	}
-	raw := transmute([]u8)ptr
-	if kernel.index_byte(raw, '~') >= 0 {
-		return nil, false
-	}
-	n := 0
-	at := 1
-	for {
-		if n >= len(buf) {
-			return nil, false
-		}
-		rel := kernel.index_byte(raw[at:], '/')
-		if rel < 0 {
-			buf[n] = ptr[at:]
-			return buf[:n + 1], true
-		}
-		buf[n] = ptr[at:at + rel]
-		n += 1
-		at += rel + 1
-	}
-}
-
 // Mutates `root` (consumed) at RFC 6901 `ptr` using `val` (consumed). Releases `root` and `val` on error.
 @(private = "file", require_results)
 ptr_mutate :: proc(h: ^Heap, root: Value, ptr: string, mut: Mut_Kind, val: Value) -> (res: Value, status: Status) {
 	alloc := heap_allocator(h)
 	tok_buf: [8]string
-	parts: spell.Pointer
-	parts_owned := false
-	tokens, fast := fast_split_ptr(ptr, tok_buf[:])
-	if !fast {
-		ds: Status
-		parts, ds = decode_ptr(h, ptr)
-		if ds != .Ok {
-			release(h, root)
-			release(h, val)
-			return NULL, ds
-		}
-		parts_owned = true
-		tokens = parts.tokens
+	tokens, parts, parts_owned, ds := split_ptr_fast_or_alloc(h, ptr, tok_buf[:])
+	if ds != .Ok {
+		release(h, root)
+		release(h, val)
+		return NULL, ds
 	}
 	defer if parts_owned {
 		spell.pointer_destroy(parts, alloc)
@@ -397,15 +355,7 @@ ptr_mutate :: proc(h: ^Heap, root: Value, ptr: string, mut: Mut_Kind, val: Value
 			slot := &object_entries(ob)[st.obj_idx].value
 			release(h, slot^)
 			slot^ = cur
-			if cur.held {
-				ob.flags |= BLOCK_HAS_HELD
-			}
-			if cur.kind >= .Array {
-				ob.flags |= BLOCK_HAS_CONTAINER
-			}
-			if value_has_partial(cur) {
-				ob.flags |= BLOCK_HAS_PARTIAL
-			}
+			container_note_value(&ob.flags, cur.held, cur)
 			cur = parent
 			continue
 		}
@@ -460,27 +410,17 @@ mutate_leaf :: proc(h: ^Heap, parent: Value, tok: string, mut: Mut_Kind, val: Va
 			release(h, val)
 		}
 	}
-	#partial switch type_of(out) {
+	t := type_of(out)
+	idx := 0
+	#partial switch t {
 	case .Object:
 		if (mut == .Remove || mut == .Replace) && !has_member(h, out, tok) {
 			return NULL, fail(h, .Range, .Pointer, detail = "target object member does not exist")
 		}
-		b, bs := ensure_built(h, out)
-		out = b
-		if bs != .Ok {
-			return NULL, bs
-		}
-		if mut == .Remove {
-			object_delete(h, &out, tok) or_return
-			return out, .Ok
-		}
-		val_owned = false
-		put_key_str(h, &out, tok, val) or_return
-		return out, .Ok
-
 	case .Array:
 		n := length_of(h, out)
-		idx, is_dash, ok := spell.array_index(tok)
+		is_dash, ok: bool
+		idx, is_dash, ok = spell.array_index(tok)
 		if !ok {
 			return NULL, fail(h, .Parse, .Pointer, detail = "invalid array index in JSON Pointer")
 		}
@@ -493,58 +433,34 @@ mutate_leaf :: proc(h: ^Heap, parent: Value, tok: string, mut: Mut_Kind, val: Va
 		} else if is_dash || idx < 0 || idx >= n {
 			return NULL, fail(h, .Range, .Pointer, detail = "array index out of bounds")
 		}
-		b, bs := ensure_built(h, out)
-		out = b
-		if bs != .Ok {
-			return NULL, bs
+	case:
+		return NULL, fail(h, .Types, .Pointer, detail = "patch parent is not an object or array")
+	}
+	b, bs := ensure_built(h, out)
+	out = b
+	if bs != .Ok {
+		return NULL, bs
+	}
+	if t == .Object {
+		if mut == .Remove {
+			object_delete(h, &out, tok) or_return
+			return out, .Ok
 		}
-		switch mut {
-		case .Add:
-			val_owned = false
-			array_insert(h, &out, idx, val) or_return
-		case .Remove:
-			array_remove(h, &out, idx) or_return
-		case .Replace:
-			val_owned = false
-			array_put(h, &out, idx, val) or_return
-		}
+		val_owned = false
+		put_key_str(h, &out, tok, val) or_return
 		return out, .Ok
 	}
-	return NULL, fail(h, .Types, .Pointer, detail = "patch parent is not an object or array")
-}
-
-// Inserts `x` (consumed) at `idx` (`0 <= idx <= len`) in built array `a^`.
-@(private = "file", require_results)
-array_insert :: proc(h: ^Heap, a: ^Value, idx: int, x: Value) -> Status #no_bounds_check {
-	if s := own_array(h, a, 1); s != .Ok {
-		release(h, x)
-		return s
+	switch mut {
+	case .Add:
+		val_owned = false
+		array_insert(h, &out, idx, val) or_return
+	case .Remove:
+		array_remove(h, &out, idx) or_return
+	case .Replace:
+		val_owned = false
+		array_put(h, &out, idx, val) or_return
 	}
-	b := (^Array_Block)(a.p)
-	n := int(b.len)
-	items := ([^]Value)(uintptr(b) + size_of(Array_Block))
-	if idx < n {
-		copy(items[idx + 1 : n + 1], items[idx:n])
-	}
-	items[idx] = x
-	b.len = u32(n + 1)
-	array_note_value(b, x)
-	return .Ok
-}
-
-// Removes element `idx` (`0 <= idx < len`) from built array `a^`.
-@(private = "file", require_results)
-array_remove :: proc(h: ^Heap, a: ^Value, idx: int) -> Status #no_bounds_check {
-	own_array(h, a, 0) or_return
-	b := (^Array_Block)(a.p)
-	n := int(b.len)
-	items := ([^]Value)(uintptr(b) + size_of(Array_Block))
-	release(h, items[idx])
-	if idx + 1 < n {
-		copy(items[idx : n - 1], items[idx + 1 : n])
-	}
-	b.len = u32(n - 1)
-	return .Ok
+	return out, .Ok
 }
 
 // Materializes a `diff.Patch_Op`'s `(doc, node / nodes)` via `built_deep`.
@@ -565,10 +481,10 @@ materialize_op_val :: proc(h: ^Heap, op: diff.Patch_Op) -> (res: Value, status: 
 	defer release(h, holder)
 
 	materialize_node :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) {
-		if int(at) >= len(d.doc.nodes) {
+		if uint(at) >= uint(len(d.doc.nodes)) {
 			return NULL, fail(h, .Range, .Pointer, detail = "node index out of range")
 		}
-		ref := node_value(h, d, at) or_return
+		ref := node_at(h, d, at) or_return
 		defer release(h, ref)
 		return built_deep(h, ref)
 	}

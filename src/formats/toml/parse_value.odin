@@ -17,9 +17,20 @@ close_top :: #force_inline proc(p: ^Parser, $VALIDATE: bool) #no_bounds_check {
 		p.pos += 1
 		if p.tree.indexed + p.tree.owned_len == frame.side_used {
 			n := &p.tree.nodes[top]
-			if p.tree.nodes[n.parent].meta.kind == .Array {
-				// Anonymous element of an enclosing inline array: drop `top` and all descendants.
+			if parent := &p.tree.nodes[n.parent]; parent.meta.kind == .Array {
+				// Anonymous element of an enclosing inline array: drop `top`, all descendants, and unlink from `parent`.
 				(^runtime.Raw_Dynamic_Array)(&p.tree.nodes).len = int(top)
+				if parent.last == top {
+					parent.last = frame.prev_last
+					if frame.prev_last != NIL {
+						p.tree.nodes[frame.prev_last].next = NIL
+					} else {
+						parent.first = NIL
+					}
+					if parent.count > 0 {
+						parent.count -= 1
+					}
+				}
 			} else {
 				// Keyed inline table/array: keep `top` (with `.inline` / `.Array` intact) and drop its children.
 				(^runtime.Raw_Dynamic_Array)(&p.tree.nodes).len = int(top + 1)
@@ -38,11 +49,55 @@ close_top :: #force_inline proc(p: ^Parser, $VALIDATE: bool) #no_bounds_check {
 	}
 }
 
+@(private = "file")
+finish_string :: #force_inline proc(p: ^Parser, id: u32, lo, text_lo, text_hi, end: int, style: tape.Style, escaped, clean: bool, $VALIDATE: bool) -> bool #no_bounds_check {
+	text_len := text_hi - text_lo
+	if intrinsics.expect(u64(text_len) > u64(max(u32)), false) {
+		return fault(p, lo, .Too_Wide, .None)
+	}
+	when !VALIDATE {
+		p.tree.nodes[id].value = {u64(text_lo), u32(text_len), .String, .Value, string_spelling(style, escaped, clean)}
+	} else {
+		_, _, _ = style, escaped, clean
+	}
+	p.pos = end
+	if intrinsics.expect(end < len(p.src) && !terminator(p.src[end]), false) {
+		return fault(p, end, .Bad_Char, .After_Value)
+	}
+	return true
+}
+
+@(private = "file")
+array_element :: #force_inline proc(p: ^Parser, top: u32, c: u8, $VALIDATE: bool) -> (slot: u32, is_container: bool, prev_last: u32, ok: bool) #no_bounds_check {
+	when VALIDATE {
+		if c != '[' && c != '{' {
+			scan_scalar_into(p, 0, c, true) or_return
+			return 0, false, NIL, true
+		}
+		prev_last = p.tree.nodes[top].last
+		r: Tree_Refusal
+		slot, r = add_node(&p.tree, top, nil, {}, {kind = .Scalar}, true, 0)
+		refused(p, r, p.pos) or_return
+		return slot, true, prev_last, true
+	} else {
+		r: Tree_Refusal
+		slot, r = add_node(&p.tree, top, nil, {}, {kind = .Scalar}, false, 0)
+		refused(p, r, p.pos) or_return
+		take_heads(p, slot)
+		if c != '[' && c != '{' {
+			scan_scalar_into(p, slot, c, false) or_return
+			p.last, p.inline_ok = slot, true
+			return slot, false, NIL, true
+		}
+		return slot, true, NIL, true
+	}
+}
+
 // Scans a non-container scalar starting at `p.pos` (whose first byte is `c`).
-// When `!VALIDATE && WRITE_NODE`, stores the token into `p.tree.nodes[id].value`.
+// When `!VALIDATE`, stores the token into `p.tree.nodes[id].value`.
 // Numbers skip the duplicate terminator check because `scan_num_or_dt` already verified `end == len(src) || terminator(src[end])`.
 @(private)
-scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE, $WRITE_NODE: bool) -> bool #no_bounds_check {
+scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE: bool) -> bool #no_bounds_check {
 	src := p.src
 	lo := p.pos
 	switch c {
@@ -54,44 +109,19 @@ scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE, $W
 				return false
 			}
 			text_lo, text_hi := string_text(src, lo, end, true)
-			if u64(text_hi - text_lo) > u64(max(u32)) {
-				return fault(p, lo, .Too_Wide, .None)
-			}
-			when !VALIDATE && WRITE_NODE {
-				p.tree.nodes[id].value = {u64(text_lo), u32(text_hi - text_lo), .String, .Value, string_spelling(.Multiline_Double, escaped)}
-			} else {
-				_ = escaped
-			}
-			p.pos = end
-			if end < len(src) && !terminator(src[end]) {
-				return fault(p, end, .Bad_Char, .After_Value)
-			}
-			return true
+			return finish_string(p, id, lo, text_lo, text_hi, end, .Multiline_Double, escaped, false, VALIDATE)
 		}
 		end, escaped, clean, v := scan_string(src, lo, p.v11, false)
 		if intrinsics.expect(v != 0, false) {
 			p.fail = v
 			return false
 		}
-		text_len := end - lo - 2
-		if intrinsics.expect(u64(text_len) > u64(max(u32)), false) {
-			return fault(p, lo, .Too_Wide, .None)
-		}
-		when !VALIDATE && WRITE_NODE {
-			p.tree.nodes[id].value = {u64(lo + 1), u32(text_len), .String, .Value, string_spelling(.Double, escaped, clean)}
-		} else {
-			_, _ = escaped, clean
-		}
-		p.pos = end
-		if intrinsics.expect(end < len(src) && !terminator(src[end]), false) {
-			return fault(p, end, .Bad_Char, .After_Value)
-		}
-		return true
+		return finish_string(p, id, lo, lo + 1, end - 1, end, .Double, escaped, clean, VALIDATE)
 	case '\'':
 		multi := lo + 2 < len(src) && src[lo + 1] == '\'' && src[lo + 2] == '\''
 		end: int
 		clean: bool
-		v: Verdict
+		v: hook.Walk_Result
 		style: tape.Style
 		if multi {
 			end, _, v = scan_multiline(src, lo, true, p.v11)
@@ -105,21 +135,9 @@ scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE, $W
 			return false
 		}
 		text_lo, text_hi := string_text(src, lo, end, multi)
-		if u64(text_hi - text_lo) > u64(max(u32)) {
-			return fault(p, lo, .Too_Wide, .None)
-		}
-		when !VALIDATE && WRITE_NODE {
-			p.tree.nodes[id].value = {u64(text_lo), u32(text_hi - text_lo), .String, .Value, string_spelling(style, false, clean)}
-		} else {
-			_, _ = style, clean
-		}
-		p.pos = end
-		if end < len(src) && !terminator(src[end]) {
-			return fault(p, end, .Bad_Char, .After_Value)
-		}
-		return true
+		return finish_string(p, id, lo, text_lo, text_hi, end, style, false, clean, VALIDATE)
 	case '0' ..= '9', '-', '+', 'i', 'n':
-		end, kind, spelling, is_dt, v := scan_num_or_dt(src, lo, p.v11, true)
+		end, kind, spelling, is_dt, v := scan_num_or_dt(src, lo, p.v11)
 		if intrinsics.expect(v != 0, false) {
 			p.fail = v
 			return false
@@ -127,7 +145,7 @@ scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE, $W
 		if intrinsics.expect(u64(end - lo) > u64(max(u32)), false) {
 			return fault(p, lo, .Too_Wide, .None)
 		}
-		when !VALIDATE && WRITE_NODE {
+		when !VALIDATE {
 			p.tree.nodes[id].value = {u64(lo), u32(end - lo), kind, .Value, spelling}
 			if is_dt {
 				p.tree.has_date = true
@@ -146,7 +164,7 @@ scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE, $W
 			return fault(p, lo, .Bad_Char, .Expected_Value)
 		}
 		end := lo + len(word)
-		when !VALIDATE && WRITE_NODE {
+		when !VALIDATE {
 			p.tree.nodes[id].value = {u64(lo), u32(len(word)), .True if c == 't' else .False, .Value, 0}
 		}
 		p.pos = end
@@ -159,10 +177,10 @@ scan_scalar_into :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE, $W
 }
 
 @(private = "file")
-open_inline_container :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE: bool) -> bool #no_bounds_check {
+open_inline_container :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDATE: bool, prev_last := NIL) -> bool #no_bounds_check {
 	lo := p.pos
 	n := &p.tree.nodes[id]
-	if n.depth + 1 > p.tree.max_depth {
+	if n.depth >= p.tree.max_depth {
 		p.fail = hook.walk_result(u64(lo), hook.WALK_TOO_DEEP)
 		return false
 	}
@@ -174,7 +192,7 @@ open_inline_container :: #force_inline proc(p: ^Parser, id: u32, c: u8, $VALIDAT
 	when !VALIDATE {
 		p.inline_ok = false
 	}
-	if n_added, err := append(&p.stack, Open_Container{id = id, side_used = p.tree.indexed + p.tree.owned_len}); err != nil || n_added == 0 {
+	if n_added, err := append(&p.stack, Open_Container{id = id, prev_last = prev_last, side_used = p.tree.indexed + p.tree.owned_len}); err != nil || n_added == 0 {
 		return no_memory(p)
 	}
 	return true
@@ -186,6 +204,7 @@ value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> boo
 	src := p.src
 	base := len(p.stack)
 	cur := id
+	prev_last := NIL
 	opened := false
 	for {
 		if !opened {
@@ -194,10 +213,11 @@ value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> boo
 			}
 			c := src[p.pos]
 			if c == '[' || c == '{' {
-				open_inline_container(p, cur, c, VALIDATE) or_return
+				open_inline_container(p, cur, c, VALIDATE, prev_last) or_return
+				prev_last = NIL
 				opened = true
 			} else {
-				scan_scalar_into(p, cur, c, VALIDATE, true) or_return
+				scan_scalar_into(p, cur, c, VALIDATE) or_return
 				when !VALIDATE {
 					p.last, p.inline_ok = cur, true
 				}
@@ -216,32 +236,15 @@ value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> boo
 			} else if c == ',' {
 				return fault(p, p.pos, .Bad_Char, .Expected_Value)
 			} else if array {
-				when VALIDATE {
-					if c != '[' && c != '{' {
-						scan_scalar_into(p, 0, c, true, false) or_return
-						opened = false
-					} else {
-						slot, r := add_node(&p.tree, top, nil, {}, {kind = .Scalar}, true)
-						refused(p, r, p.pos) or_return
-						cur, opened = slot, false
-						continue
-					}
-				} else {
-					slot, r := add_node(&p.tree, top, nil, {}, {kind = .Scalar}, false)
-					refused(p, r, p.pos) or_return
-					take_heads(p, slot)
-					if c != '[' && c != '{' {
-						scan_scalar_into(p, slot, c, false, true) or_return
-						p.last, p.inline_ok = slot, true
-						opened = false
-					} else {
-						cur, opened = slot, false
-						continue
-					}
+				slot, is_cont, pl := array_element(p, top, c, VALIDATE) or_return
+				if is_cont {
+					cur, prev_last, opened = slot, pl, false
+					continue
 				}
+				opened = false
 			} else {
-				slot := inline_table_member(p, top, VALIDATE) or_return
-				cur, opened = slot, false
+				slot := key_slot(p, top, VALIDATE) or_return
+				cur, prev_last, opened = slot, NIL, false
 				continue
 			}
 		}
@@ -295,50 +298,16 @@ value_tree :: #force_no_inline proc(p: ^Parser, id: u32, $VALIDATE: bool) -> boo
 				return fault(p, p.pos, .Bad_Char, .Expected_Value)
 			}
 			if array {
-				when VALIDATE {
-					if c != '[' && c != '{' {
-						scan_scalar_into(p, 0, c, true, false) or_return
-						continue
-					}
-					slot, r := add_node(&p.tree, top, nil, {}, {kind = .Scalar}, true)
-					refused(p, r, p.pos) or_return
-					cur = slot
-					break
-				} else {
-					slot, r := add_node(&p.tree, top, nil, {}, {kind = .Scalar}, false)
-					refused(p, r, p.pos) or_return
-					take_heads(p, slot)
-					if c != '[' && c != '{' {
-						scan_scalar_into(p, slot, c, false, true) or_return
-						p.last, p.inline_ok = slot, true
-						continue
-					}
-					cur = slot
-					break
+				slot, is_cont, pl := array_element(p, top, c, VALIDATE) or_return
+				if !is_cont {
+					continue
 				}
+				cur, prev_last = slot, pl
+				break
 			}
-			slot := inline_table_member(p, top, VALIDATE) or_return
-			cur = slot
+			slot := key_slot(p, top, VALIDATE) or_return
+			cur, prev_last = slot, NIL
 			break
 		}
 	}
-}
-
-@(private = "file")
-inline_table_member :: #force_inline proc(p: ^Parser, top: u32, $VALIDATE: bool) -> (slot: u32, ok: bool) #no_bounds_check {
-	part := simple_key(p) or_return
-	skip_ws(p)
-	if intrinsics.expect(p.pos < len(p.src) && p.src[p.pos] == '=', true) {
-		p.pos += 1
-		skip_ws(p)
-		id, r := leaf_key(&p.tree, top, &part, VALIDATE)
-		refused(p, r, part_at(part)) or_return
-		when !VALIDATE {
-			take_heads(p, id)
-		}
-		return id, true
-	}
-	key_path_rest(p, part) or_return
-	equals(p) or_return
-	return add_member(p, top, VALIDATE)
 }

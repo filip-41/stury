@@ -576,9 +576,14 @@ bench_join :: proc(c: ^Join_Probe_Case) -> u64 {
 		probe_fail("engine probe: aux_binding_to_value failed")
 	}
 	defer query.release(&jc.h, aux_val)
-	idx, ist := query.hash_index_build_field(&jc.h, aux_val, "service")
+	field_service_key :: proc(_: rawptr, h: ^query.Heap, row: query.Value) -> (key: query.Value, ok: bool, status: query.Status) {
+		if query.type_of(row) != .Object { return query.ABSENT, false, .Ok }
+		v := query.member(h, row, "service") or_return
+		return v, v.kind != .Absent, .Ok
+	}
+	idx, ist := query.hash_index_build(&jc.h, aux_val, field_service_key)
 	if ist != .Ok {
-		probe_fail("engine probe: hash_index_build_field failed")
+		probe_fail("engine probe: hash_index_build failed")
 	}
 	defer query.hash_index_destroy(&idx)
 	jc.idx = idx

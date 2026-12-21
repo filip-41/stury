@@ -57,7 +57,7 @@ CREATE TABLE public.accounts (
 	expect_row(t, c, `{"id": 0, "code": "a", "status": "open"}`, false)
 }
 
-// A check the reader cannot express is counted, and refused only under `strict_checks`, whatever operators it holds.
+// A check the reader cannot express is counted, whatever operators it holds.
 @(test)
 test_checks_of_other_operators_are_counted :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -74,10 +74,6 @@ test_checks_of_other_operators_are_counted :: proc(t: ^testing.T) {
 	testing.expect_value(t, sql_ext(c).uncompiled_checks, 6)
 	expect_row(t, c, `{"a": 3, "tags": [], "b": 1, "n": "admin", "j": 1, "m": 30}`, true)
 	expect_row(t, c, `{"m": 0}`, false)
-
-	strict := compile_error(t, sql, {strict_checks = true})
-	testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
-	ddl.error_destroy(&strict)
 
 	// A check that does not close is still a syntax error.
 	open := compile_error(t, "CREATE TABLE t (a int CHECK (a > 0);")

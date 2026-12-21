@@ -3,7 +3,6 @@ package model
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:mem"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -56,12 +55,10 @@ when size_of(uintptr) == 8 {
 // `rules.Value`, long base64/hex, and `exclude_defaults`). Never allocated on the hot path.
 @(private)
 Dump_Scratch :: struct {
-	arena:      mem.Dynamic_Arena,
-	vals:       runtime.Arena,
-	omit:       Dump_Omit,
-	releases:   [dynamic]runtime.Arena_Temp,
-	allocator:  runtime.Allocator,
-	vals_ready: bool,
+	vals:      runtime.Arena,
+	omit:      Dump_Omit,
+	releases:  [dynamic]runtime.Arena_Temp,
+	allocator: runtime.Allocator,
 }
 
 // Fast-key strategy for `dump_direct_raw`.
@@ -127,16 +124,6 @@ dump_direct_raw :: #force_inline proc(
 		keys_ptr = intrinsics.atomic_load_explicit(&plan.encoded_keys_ptr, .Acquire)
 		if intrinsics.expect(keys_ptr == nil, false) {
 			keys_ptr = build_encoded_keys(plan, key_encode)
-			if keys_ptr == nil {
-				return dump_direct_loop_features(
-					plan, v, opts, sink, allocator, w, err_out, nil,
-					SLOP, false, false, NEEDS_COUNT,
-					buf_state, sync_cursor, grow, has_err,
-					put_null, put_bool, put_i64, put_u64, put_f64, put_f32, put_raw_number,
-					put_string_inline, put_string_sync,
-					open_container, close_container, put_sep, put_fast_key, put_member_key,
-				)
-			}
 		}
 	} else when USE_PREENCODED_KEYS {
 		_ = key_encode
@@ -145,10 +132,16 @@ dump_direct_raw :: #force_inline proc(
 		_ = key_encode
 	}
 	when SPLIT_FAST {
-		need_omit := plan.has_dump_omit || (plan.has_optional && (opts.exclude_none || opts.exclude_unset || opts.exclude_defaults))
+		need_omit := plan_needs_omit(plan, opts)
 		need_secret := opts.redact && plan.has_secrets
 		need_paths := len(opts.redact_paths) > 0
-		if !need_omit && !need_secret && !need_paths && !plan.has_capture {
+		use_fast := !need_omit && !need_secret && !need_paths && !plan.has_capture
+		when USE_ENCODED_SLAB {
+			if keys_ptr == nil {
+				use_fast = false
+			}
+		}
+		if use_fast {
 			return dump_direct_loop(
 				plan, v, opts, sink, allocator, w, err_out, keys_ptr,
 				SLOP, USE_PREENCODED_KEYS, USE_ENCODED_SLAB, false, NEEDS_COUNT,
@@ -215,7 +208,7 @@ dump_direct_loop_features :: #force_no_inline proc(
 @(private, require_results)
 dump_struct_frame :: #force_inline proc "contextless" (
 	si: ^Struct_Info, at: uintptr, p: [^]u8, rel_count: u8, count: u64,
-	exclude_opt, redact: bool,
+	exclude_opt, redact, has_keys: bool,
 	$HAS_FEATURES: bool,
 	$USE_ENCODED_SLAB: bool,
 	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32),
@@ -233,10 +226,22 @@ dump_struct_frame :: #force_inline proc "contextless" (
 		_ = exclude_opt
 		_ = redact
 	}
+	df_ptr: ^Dump_Field
+	when USE_ENCODED_SLAB {
+		when HAS_FEATURES {
+			df_ptr = raw_data(si.encoded_fields) if has_keys else raw_data(si.dump_fields)
+		} else {
+			_ = has_keys
+			df_ptr = raw_data(si.encoded_fields)
+		}
+	} else {
+		_ = has_keys
+		df_ptr = raw_data(si.dump_fields)
+	}
 	return np, Dump_Frame{
 		at        = at,
 		si        = si,
-		df        = raw_data(si.encoded_fields) when USE_ENCODED_SLAB else raw_data(si.dump_fields),
+		df        = df_ptr,
 		aux       = init_aux,
 		mode      = .Struct,
 		flags     = sflags,

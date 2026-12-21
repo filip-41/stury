@@ -523,8 +523,8 @@ walk_scalar :: proc(w: ^Walk_State, tt: ^write.Token_Tape, node_idx: i32, tn: ^T
 			need_enc = leaf.pattern != nil || leaf.formats != {}
 		}
 		if need_enc {
-			temp, vals := runtime.arena_temp_begin(&w.vals), runtime.arena_allocator(&w.vals)
-			enc, err := encode_base64(raw, vals); if err != nil { w.oom = true; return }
+			sbuf: [512]u8 = ---
+			enc, temp, has_temp, err := format_carrier_bytes(.Bytes, raw, &sbuf, &w.vals); if err != nil { w.oom = true; return }
 			if is_emit {
 				leaf_ok = walk_emit_tok(w, tt, .String, enc)
 			} else {
@@ -534,16 +534,14 @@ walk_scalar :: proc(w: ^Walk_State, tt: ^write.Token_Tape, node_idx: i32, tn: ^T
 					leaf_ok = emit_leaf_fails(leaf, fails, false, 0, w.steps[:], w.sink, &w.first, &w.oom, w.allocator, w.scratch, false, w.secret_depth > 0) && leaf_ok
 				}
 			}
-			runtime.arena_temp_end(temp)
+			if has_temp { runtime.arena_temp_end(temp) }
 		}
 	case .Base64, .Hex:
 		if !is_emit && rule_idx <= 0 { break }
-		temp, vals := runtime.arena_temp_begin(&w.vals), runtime.arena_allocator(&w.vals)
-		enc: string; err: runtime.Allocator_Error
-		if tn.kind == .Hex { enc, err = encode_hex((^Hex)(ptr)^, vals) } else { enc, err = encode_base64((^[]u8)(ptr)^, vals) }
-		if err != nil { w.oom = true; return }
+		sbuf: [512]u8 = ---
+		enc, temp, has_temp, err := format_carrier_bytes(tn.kind, (^[]u8)(ptr)^, &sbuf, &w.vals); if err != nil { w.oom = true; return }
 		leaf_ok = check_s(w, tt, rule_idx, enc)
-		runtime.arena_temp_end(temp)
+		if has_temp { runtime.arena_temp_end(temp) }
 	case .Bool, .Bool_Wide:
 		if is_emit { _ = walk_emit_tok(w, tt, .True if ((^bool)(ptr)^ if tn.kind == .Bool else read_wide_bool(ptr, tn.size)) else .False, "") }
 	case .I8 ..= .U64:

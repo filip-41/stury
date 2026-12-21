@@ -17,13 +17,50 @@ reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
 @(private)
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	if at == tape.ROOT {
+		if .Stopped in doc.flags && doc.root_close == 0 {
+			return 0, false
+		}
 		return doc.root_close, true
 	}
 	if .Held in doc.flags {
 		return 0, false
 	}
-	// The container ends where its chain of last children ends, past one closing bracket for each container of the
-	// chain written in brackets or braces.
+	node := doc.nodes[at]
+	if node.spelling & tape.CONTAINER_PARTIAL != 0 {
+		return 0, false
+	}
+	limit := doc.root_close if .Cut in doc.flags && doc.root_close <= u64(len(doc.src)) else u64(len(doc.src))
+	if node.spelling & tape.CONTAINER_STYLE == STYLE_INLINE {
+		return inline_close_end(doc, at, limit)
+	}
+	// Non-inline tables may be reopened or interleaved with subtables; scan flatly for the maximum end offset.
+	max_hi := node.lo
+	end_idx := at + tape.Node_Index(node.n)
+	for i := at + 1; i < end_idx; {
+		n := doc.nodes[i]
+		if n.kind <= .Plain {
+			if n.role == .Value {
+				_, tail := bounds(doc.src, n)
+				max_hi = max(max_hi, n.lo + u64(n.n) + u64(tail))
+			}
+			i += 1
+		} else if n.spelling & tape.CONTAINER_STYLE == STYLE_INLINE {
+			ce, ok := inline_close_end(doc, i, limit)
+			if !ok {
+				return 0, false
+			}
+			max_hi = max(max_hi, ce)
+			i = tape.node_after(doc, i)
+		} else {
+			max_hi = max(max_hi, n.lo)
+			i += 1
+		}
+	}
+	return max_hi, true
+}
+
+@(private = "file")
+inline_close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, limit: u64) -> (u64, bool) #no_bounds_check {
 	brackets := 0
 	end: u64
 	k := at
@@ -34,43 +71,45 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 			end = node.lo + u64(node.n) + u64(tail)
 			break
 		}
+		if node.spelling & tape.CONTAINER_PARTIAL != 0 {
+			return 0, false
+		}
 		inline := node.spelling & tape.CONTAINER_STYLE == STYLE_INLINE
 		brackets += int(inline)
 		if node.n <= 1 {
 			end = node.lo + u64(inline)
 			break
 		}
-		// The last child is the one whose subtree reaches the container's last node.
-		last := k + tape.Node_Index(node.n) - 1
-		k += 1
-		for after := tape.node_after(doc, k); after <= last; after = tape.node_after(doc, k) {
-			k = after
-		}
+		k = tape.last_child(doc, k)
 	}
 	for _ in 0 ..< brackets {
-		end = bracket_after(doc.src, end)
+		ok: bool
+		end, ok = bracket_after(doc.src, end, limit)
+		if !ok {
+			return 0, false
+		}
 	}
 	return end, true
 }
 
-// One past the first `]` or `}` from `p` of `src` outside a comment, the close of an array or inline table whose last
-// value ends at `p`.
+// One past the first `]` or `}` from `p` up to `limit` outside a comment, the close of an array or inline table whose
+// last value ends at `p`.
 @(private = "file")
-bracket_after :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
+bracket_after :: proc "contextless" (src: []u8, p, limit: u64) -> (u64, bool) #no_bounds_check {
 	p := p
-	for p < u64(len(src)) {
+	for p < limit {
 		switch src[p] {
 		case ']', '}':
-			return p + 1
+			return p + 1, true
 		case '#':
-			for p < u64(len(src)) && src[p] != '\n' {
+			for p < limit && src[p] != '\n' {
 				p += 1
 			}
 		case:
 			p += 1
 		}
 	}
-	return u64(len(src))
+	return 0, false
 }
 
 // `doc`, a scan's, with `.Styles` and `.Dates` set and `.Style` and `.Tag` among `doc.present` when its nodes spell

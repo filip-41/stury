@@ -3,6 +3,7 @@ package cbor_tests
 import "core:slice"
 import "core:testing"
 import "stury:formats/cbor"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -35,6 +36,33 @@ pieces_keep_the_cut_item :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := testkit.hex("a2 61 61 01 61 62 82 01 63 636363")
 	testkit.binary_expect_pieces_keep_cut_item(t, {cbor.reads(.Cbor), cbor.as(.Cbor)}, src, 10, 8, "b")
+	// G264-F01: no duplicate container entries in `Pieces.open` across `.Skip`/`.Rest`/`.Keep`/`.Keep_Stubs` cuts.
+	keep_hex :: "a3 61 6b 82 01 a1 64 6e657374 81 a1 64 6c656166 65 68656c6c6f 65 7374756273 82 a1 61 61 01 a1 61 62 a1 64 6c656166 65 68656c6c6f 61 7a 09"
+	wcases := [?]struct { name, hex: string, cut: int, path: []tape.Step, grains: []tape.Grain, open: []tape.Step }{
+		{"skip", "82 81 a1 64 64656570 81 a1 64 6c656166 65 68656c6c6f a1 66 746172676574 18 2a", 19, {tape.Index(1), tape.Name("target")}, {}, {tape.Index(0), tape.Index(0), tape.Name("deep"), tape.Index(0), tape.Name("leaf")}},
+		{"rest", "82 a1 66 746172676574 18 2a a1 64 7461696c a1 63 737562 82 09 a1 64 6c656166 65 68656c6c6f", -1, {tape.Index(0), tape.Name("target")}, {}, {tape.Index(1), tape.Name("tail"), tape.Name("sub"), tape.Index(1), tape.Name("leaf")}},
+		{"keep", keep_hex, 21, {tape.Name("k")}, {}, {tape.Name("k"), tape.Index(1), tape.Name("nest"), tape.Index(0), tape.Name("leaf")}},
+		{"keep_stubs", keep_hex, -4, {tape.Name("stubs")}, {tape.Grain.Keys}, {tape.Name("stubs"), tape.Index(1), tape.Name("b"), tape.Name("leaf")}},
+	}
+	for c in wcases {
+		ws := testkit.hex(c.hex); cut := c.cut if c.cut > 0 else len(ws) + c.cut
+		wp := tape.Pieces{allocator = context.allocator}; defer tape.destroy(&wp)
+		wd, _ := tape.demand_of({c.path}, grains = c.grains, allocator = context.temp_allocator)
+		d1, e1 := cbor.scan(ws[:cut], &wd, .Cbor, {}, {pieces = &wp}); tape.destroy(&d1)
+		testing.expectf(t, e1 == nil && wp.more && slice.equal(wp.open, c.open), "%s open=%v want=%v err=%v", c.name, wp.open, c.open, e1)
+		wp.from, wp.last = wp.keep, true
+		d2, e2 := cbor.scan(ws[wp.keep:], &wd, .Cbor, {}, {pieces = &wp}); tape.destroy(&d2)
+		testing.expectf(t, e2 == nil && !wp.more && len(wp.open) == 0, "%s finish err=%v more=%v open=%v", c.name, e2, wp.more, wp.open)
+	}
+	// R1 C.1: `.Expects` hook under `.Windows` still tracks matched short keys in `Pieces.open`.
+	EH :: struct { protocol: hook.Protocol({.Expects}, hook.Unused, hook.Unused, hook.Unused), expected: ^hook.Expected_Memo }
+	ek := [2]hook.Expected_Key{hook.expected_key("a"), hook.expected_key("b")}
+	eh: EH; ep := tape.Pieces{allocator = context.allocator}; defer tape.destroy(&ep)
+	er := hook.Regs{b = u64(uintptr(&ek[0]))}
+	on_e :: proc "contextless" (_: ^EH, s: hook.Regs, _: tape.Token) -> (hook.Regs, hook.Action) { return s, .Next }
+	esrc := testkit.hex("a1 61 61 81 01")
+	_, eerr, _ := cbor.walk(esrc[:4], .Cbor, {pieces = &ep}, &eh, &er, on_e)
+	testing.expectf(t, eerr == nil && ep.more && slice.equal(ep.open, []tape.Step{tape.Name("a")}), "expects open=%v err=%v", ep.open, eerr)
 }
 
 // Sequences of the texts read in pieces: valid items one after another, each other text after a valid item, items
@@ -110,16 +138,21 @@ indefinite_chunks_are_read_once_across_windows :: proc(t: ^testing.T) {
 	CHUNK :: 60
 	src := make([dynamic]u8, context.temp_allocator)
 	defer free_all(context.temp_allocator)
-	for major in ([]u8{0x7f, 0x5f}) {
+	for pcase in ([?]struct { pre, tail: []u8, major: u8 }{
+		{{0x9f, 0x7f}, {0xff, 0xff}, 0x7f},
+		{{0x9f, 0x5f}, {0xff, 0xff}, 0x5f},
+		{{0xc2, 0x5f}, {0xff}, 0x5f},
+		{{0xc4, 0x82, 0x00, 0xc2, 0x5f}, {0xff}, 0x5f},
+	}) {
 		clear(&src)
-		append(&src, 0x9f, major)
+		append(&src, ..pcase.pre)
 		for _ in 0 ..< 40 {
-			append(&src, major & 0xe0 | 0x18, CHUNK)
+			append(&src, pcase.major & 0xe0 | 0x18, CHUNK)
 			for _ in 0 ..< CHUNK {
 				append(&src, 'a')
 			}
 		}
-		append(&src, 0xff, 0xff)
+		append(&src, ..pcase.tail)
 		for size in ([]int{7, 64, 100, 250}) {
 			for opts in ([]cbor.Options{{}, {tolerate = {.Invalid_Utf8}}}) {
 				text := slice.clone(src[:], context.temp_allocator)
@@ -130,7 +163,7 @@ indefinite_chunks_are_read_once_across_windows :: proc(t: ^testing.T) {
 				run := opts
 				run.pieces = &p
 				err: tape.Error
-				done := 2
+				done := len(pcase.pre)
 				for to := size; ; to += size {
 					to = min(to, len(text))
 					p.last = to == len(text)
@@ -139,14 +172,28 @@ indefinite_chunks_are_read_once_across_windows :: proc(t: ^testing.T) {
 						break
 					}
 					// Poison completed chunks (head + payload) with illegal head `0x1c` so any re-read faults across all matrix cells.
-					for done + 2 + CHUNK <= min(to, len(text) - 2) {
+					for done + 2 + CHUNK <= min(to, len(text) - len(pcase.tail)) {
 						slice.fill(text[done:][:2 + CHUNK], 0x1c)
 						done += 2 + CHUNK
 					}
 				}
-				testing.expectf(t, err == nil, "window %d, %v, major %x: %v", size, opts.tolerate, major, err)
+				testing.expectf(t, err == nil, "window %d, %v, pre %x: %v", size, opts.tolerate, pcase.pre, err)
 			}
 		}
+	}
+	// B182 C1: strict rejects `c0 7f` immediately; `.Cbor` accepts valid chunked RFC 3339 date and rejects bad chunk.
+	dp := tape.Pieces{allocator = context.allocator}; defer tape.destroy(&dp)
+	derr := cbor.validate(testkit.hex("c0 7f 61 32"), .Preferred, {pieces = &dp})
+	testing.expect(t, testkit.code_of(derr) == "not_preferred" && !dp.more)
+	for dc in ([?]struct { hex, code: string }{{"c0 7f 64 32303133 65 2d30332d32 65 315432303a 65 30343a3030 61 5a ff", ""}, {"c0 7f 61 32 01 ff", "bad_chunk"}}) {
+		ds := testkit.hex(dc.hex); p2 := tape.Pieces{allocator = context.allocator}
+		e2: tape.Error
+		for to := 7; ; to += 7 {
+			to = min(to, len(ds)); p2.last = to == len(ds)
+			if e2 = cbor.validate(ds[:to], .Cbor, {pieces = &p2}); !p2.more || e2 != nil { break }
+		}
+		tape.destroy(&p2)
+		testing.expectf(t, (dc.code == "" && e2 == nil) || testkit.code_of(e2) == dc.code, "%s: %v", dc.hex, e2)
 	}
 }
 

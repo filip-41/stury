@@ -19,8 +19,9 @@ shortest :: #force_inline proc "contextless" (ai: u8, arg: u64) -> bool {
 	return arg >= SHORTEST_FROM[ai & 31]
 }
 
-// The fault of preferred serialization, if any, for the float `payload` of 2, 4 or 8 bytes in spec `S`: a NaN other
-// than `f97e00` when keys are sorted, and a float a narrower one holds exactly.
+// The fault of preferred serialization, if any, for the float `payload` of 2, 4 or 8 bytes in spec `S`: in
+// `.Deterministic`/`.Length_First`, any NaN other than `f97e00` returns `.Bad_Nan` (not `.Not_Preferred`, RFC 8949
+// section 4.2.1), and a float a narrower one holds exactly returns `.Not_Preferred`.
 @(private)
 float_fault :: proc "contextless" (payload: []u8, S: Spec) -> Detail #no_bounds_check {
 	switch len(payload) {
@@ -70,7 +71,8 @@ keys_ordered :: #force_inline proc "contextless" (src: []u8, prev: ^[2]u64, star
 }
 
 // The fault of the key at `src[start:i]` that does not follow the key `prev` spans: an earlier key, or under `refuse`
-// a repeat of it, which is a repeated key as `Duplicate_Key` says.
+// a repeat of it, which is a repeated key as `Duplicate_Key` says. `(kind, detail)` fits in the low 16 bits, relied on
+// by `records_frame.odin`.
 @(private, cold)
 key_fault :: proc "contextless" (src: []u8, prev: [2]u64, start, i: u64, refuse: bool) -> hook.Walk_Result {
 	if refuse && string(src[prev[0]:prev[1]]) == string(src[start:i]) {
@@ -80,7 +82,7 @@ key_fault :: proc "contextless" (src: []u8, prev: [2]u64, start, i: u64, refuse:
 }
 
 // Whether the encoded key `before` sorts before the encoded key `key` in a map of spec `S`. Keys of at most 8 bytes are
-// compared as big-endian words, which needs 8 bytes of `src` at each.
+// compared as big-endian words, which needs 8 bytes of `src` at each. Callers pass encoded CBOR keys (`la >= 1 && lb >= 1`).
 @(private)
 key_before :: #force_inline proc "contextless" (src: []u8, before, key: [2]u64, S: Spec) -> bool #no_bounds_check {
 	la, lb := before[1] - before[0], key[1] - key[0]

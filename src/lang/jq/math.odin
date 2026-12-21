@@ -105,3 +105,21 @@ v_math :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 int_of :: proc(f: f64) -> int {
 	return 0 if math.is_nan(f) else int(clamp(f, f64(min(i32)), f64(max(i32))))
 }
+
+@(private = "file")
+round_even :: proc(a: f64) -> f64 {
+	if math.is_inf(a) || math.is_nan(a) {
+		return a
+	}
+	f := math.floor(a)
+	r: f64
+	switch d := a - f; {
+	case d > 0.5:
+		r = f + 1
+	case d < 0.5:
+		r = f
+	case:
+		r = f if math.floor(f / 2) * 2 == f else f + 1
+	}
+	return math.copy_sign(0, a) if r == 0 else r
+}

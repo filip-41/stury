@@ -2529,4 +2529,15 @@ exec_length_compare_and_json5_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(l_lt.lines[1], `"b"`))
 		testing.expect(t, strings.contains(l_lt.lines[2], `"f"`))
 	}
+
+	// G224-F01: `budget.nodes = 1` over 256 NDJSON records must fail with `Exceeded{.Nodes}` instead of re-arming.
+	{
+		buf := make([dynamic]u8, 0, 256 * 2)
+		defer delete(buf)
+		for _ in 0 ..< 256 { append(&buf, "1\n") }
+		r_nb, _, l_nb := run_jq_engine(t, `.`, json.Spec.Json, .Lines, buf[:], {force_whole = true}, {read = {budget = {nodes = 1}}})
+		defer destroy_lines(&l_nb)
+		_, is_exc := r_nb.read_err.(tape.Exceeded)
+		testing.expect(t, r_nb.err == .Read_Error && is_exc, "expected Exceeded on nodes=1")
+	}
 }

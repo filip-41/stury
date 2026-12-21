@@ -4,57 +4,16 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/base/stack"
 import "stury:lib/core/tape"
 
 // Recursive-descent parser for the static subset of Selectors Level 4 (`compile`), lowering selector text into the
 // flat-run IR.
 
-// Small stack-backed staging buffer for nested parser runs; spills to `heap` only past `N` live entries.
+// Small stack-backed staging buffer for nested parser runs; spills to `dyn` only past `N` live entries.
 @(private = "file")
-Scratch :: struct($T: typeid, $N: int) {
-	buf:   [N]T,
-	count: int,
-	heap:  [dynamic]T,
-}
-
-@(private = "file")
-scratch_len :: #force_inline proc "contextless" (s: ^Scratch($T, $N)) -> int {
-	return len(s.heap) if cap(s.heap) > 0 else s.count
-}
-
-@(private = "file")
-scratch_slice :: #force_inline proc "contextless" (s: ^Scratch($T, $N), base: int) -> []T {
-	return s.heap[base:] if cap(s.heap) > 0 else s.buf[base:s.count]
-}
-
-@(private = "file")
-scratch_shrink :: #force_inline proc "contextless" (s: ^Scratch($T, $N), base: int) {
-	if cap(s.heap) > 0 {
-		shrink_to(&s.heap, base)
-	} else {
-		s.count = base
-	}
-}
-
-@(private = "file")
-scratch_push :: #force_inline proc(p: ^Parser, s: ^Scratch($T, $N), item: T) -> bool {
-	if intrinsics.expect(cap(s.heap) == 0 && s.count < N, true) {
-		s.buf[s.count] = item
-		s.count += 1
-		return true
-	}
-	return scratch_push_slow(p, s, item)
-}
-
-@(private = "file", cold)
-scratch_push_slow :: #force_no_inline proc(p: ^Parser, s: ^Scratch($T, $N), item: T) -> bool {
-	if cap(s.heap) == 0 {
-		if err := non_zero_reserve(&s.heap, N * 2); err != nil {
-			return no_memory(p)
-		}
-		_, _ = append(&s.heap, ..s.buf[:N])
-	}
-	if _, err := append(&s.heap, item); err != nil {
+scratch_push :: #force_inline proc(p: ^Parser, s: ^stack.Small_Stack($T, $N), item: T) -> bool {
+	if err := stack.push_dyn(s, item, s.dyn.allocator, COPY_ON_SPILL = true); err != nil {
 		return no_memory(p)
 	}
 	return true
@@ -70,9 +29,9 @@ Parser :: struct {
 	in_has:         bool,
 	fault:          tape.Fault,
 	no_memory:      bool, // an append the allocator refused
-	scratch_cx:     Scratch(Complex, 16),
-	scratch_cp:     Scratch(Compound, 32),
-	scratch_tests:  Scratch(Test, 32),
+	scratch_cx:     stack.Small_Stack(Complex, 16),
+	scratch_cp:     stack.Small_Stack(Compound, 32),
+	scratch_tests:  stack.Small_Stack(Test, 32),
 }
 
 // Compiles the selector list `text` into a `Selector` in `allocator`. A text that is no selector list is a `Fault` under
@@ -96,13 +55,13 @@ compile :: proc(text: string, allocator := context.allocator) -> (sel: Selector,
 		src = text,
 		sel = &sel,
 	}
-	p.scratch_cx.heap.allocator = allocator
-	p.scratch_cp.heap.allocator = allocator
-	p.scratch_tests.heap.allocator = allocator
+	p.scratch_cx.dyn.allocator = allocator
+	p.scratch_cp.dyn.allocator = allocator
+	p.scratch_tests.dyn.allocator = allocator
 	defer {
-		delete(p.scratch_cx.heap)
-		delete(p.scratch_cp.heap)
-		delete(p.scratch_tests.heap)
+		delete(p.scratch_cx.dyn)
+		delete(p.scratch_cp.dyn)
+		delete(p.scratch_tests.dyn)
 	}
 	list, _, ok := parse_list(&p, false)
 	if ok && p.at < len(p.src) {
@@ -259,8 +218,8 @@ parse_list :: proc(p: ^Parser, relative: bool) -> (list: Run, max_depth: int, ok
 	}
 	p.depth += 1
 	defer p.depth -= 1
-	base := scratch_len(&p.scratch_cx)
-	defer scratch_shrink(&p.scratch_cx, base)
+	base := stack.len(&p.scratch_cx)
+	defer stack.shrink(&p.scratch_cx, base)
 	for {
 		c, cd := parse_complex(p, relative) or_return
 		scratch_push(p, &p.scratch_cx, c) or_return
@@ -273,7 +232,7 @@ parse_list :: proc(p: ^Parser, relative: bool) -> (list: Run, max_depth: int, ok
 		}
 		p.at += 1
 	}
-	list = put_run(p, &p.sel.complexes, scratch_slice(&p.scratch_cx, base)) or_return
+	list = put_run(p, &p.sel.complexes, stack.slice(&p.scratch_cx, base)) or_return
 	return list, max_depth, true
 }
 
@@ -284,8 +243,8 @@ parse_list_forgiving :: #force_no_inline proc(p: ^Parser, relative: bool) -> (li
 	}
 	p.depth += 1
 	defer p.depth -= 1
-	base := scratch_len(&p.scratch_cx)
-	defer scratch_shrink(&p.scratch_cx, base)
+	base := stack.len(&p.scratch_cx)
+	defer stack.shrink(&p.scratch_cx, base)
 	for {
 		skip_spaces(p)
 		if peek(p) == ')' {
@@ -299,9 +258,9 @@ parse_list_forgiving :: #force_no_inline proc(p: ^Parser, relative: bool) -> (li
 			return {}, 0, refuse(p, p.at, .Syntax)
 		}
 		branch_start := p.at
-		saved_cx := scratch_len(&p.scratch_cx)
-		saved_cp := scratch_len(&p.scratch_cp)
-		saved_tests := scratch_len(&p.scratch_tests)
+		saved_cx := stack.len(&p.scratch_cx)
+		saved_cp := stack.len(&p.scratch_cp)
+		saved_tests := stack.len(&p.scratch_tests)
 		saved_sel_cx := len(p.sel.complexes)
 		saved_sel_cp := len(p.sel.compounds)
 		saved_sel_tests := len(p.sel.tests)
@@ -327,9 +286,9 @@ parse_list_forgiving :: #force_no_inline proc(p: ^Parser, relative: bool) -> (li
 			}
 		}
 		if !cok {
-			scratch_shrink(&p.scratch_cx, saved_cx)
-			scratch_shrink(&p.scratch_cp, saved_cp)
-			scratch_shrink(&p.scratch_tests, saved_tests)
+			stack.shrink(&p.scratch_cx, saved_cx)
+			stack.shrink(&p.scratch_cp, saved_cp)
+			stack.shrink(&p.scratch_tests, saved_tests)
 			shrink_to(&p.sel.complexes, saved_sel_cx)
 			shrink_to(&p.sel.compounds, saved_sel_cp)
 			shrink_to(&p.sel.tests, saved_sel_tests)
@@ -343,7 +302,7 @@ parse_list_forgiving :: #force_no_inline proc(p: ^Parser, relative: bool) -> (li
 		}
 		p.at += 1
 	}
-	list = put_run(p, &p.sel.complexes, scratch_slice(&p.scratch_cx, base)) or_return
+	list = put_run(p, &p.sel.complexes, stack.slice(&p.scratch_cx, base)) or_return
 	return list, max_depth, true
 }
 
@@ -370,8 +329,8 @@ name_word :: proc "contextless" (name: []u8) -> (word: u64) {
 
 @(private = "file")
 parse_complex :: proc(p: ^Parser, relative: bool) -> (c: Complex, depth: int, ok: bool) {
-	base := scratch_len(&p.scratch_cp)
-	defer scratch_shrink(&p.scratch_cp, base)
+	base := stack.len(&p.scratch_cp)
+	defer stack.shrink(&p.scratch_cp, base)
 	saved := p.compound_depth
 	defer p.compound_depth = saved
 	skip_spaces(p)
@@ -397,7 +356,7 @@ parse_complex :: proc(p: ^Parser, relative: bool) -> (c: Complex, depth: int, ok
 		scratch_push(p, &p.scratch_cp, comp) or_return
 		spaced := skip_spaces(p)
 		if p.at >= len(p.src) || p.src[p.at] == ',' || p.src[p.at] == ')' {
-			c.compounds = put_run(p, &p.sel.compounds, scratch_slice(&p.scratch_cp, base)) or_return
+			c.compounds = put_run(p, &p.sel.compounds, stack.slice(&p.scratch_cp, base)) or_return
 			c.relative = relative
 			return c, count + sub_max, true
 		}
@@ -487,8 +446,8 @@ parse_qname_after_prefix :: #force_no_inline proc(p: ^Parser, allow_star: bool, 
 
 @(private = "file")
 parse_compound :: proc(p: ^Parser, comb: Combinator) -> (c: Compound, sub_depth: int, ok: bool) {
-	base := scratch_len(&p.scratch_tests)
-	defer scratch_shrink(&p.scratch_tests, base)
+	base := stack.len(&p.scratch_tests)
+	defer stack.shrink(&p.scratch_tests, base)
 	start := p.at
 	c.combinator = comb
 	if c0 := peek(p); intrinsics.expect(c0 == '*' || (c0 == '|' && peek(p, 1) != '='), false) {
@@ -554,7 +513,7 @@ parse_compound :: proc(p: ^Parser, comb: Combinator) -> (c: Compound, sub_depth:
 			if p.at == start {
 				return {}, 0, refuse(p, p.at, .Syntax)
 			}
-			c.tests = put_run(p, &p.sel.tests, scratch_slice(&p.scratch_tests, base)) or_return
+			c.tests = put_run(p, &p.sel.tests, stack.slice(&p.scratch_tests, base)) or_return
 			return c, sub_depth, true
 		}
 		scratch_push(p, &p.scratch_tests, t) or_return

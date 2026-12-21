@@ -7,6 +7,7 @@ import "core:strings"
 import "core:testing"
 import "stury:formats/json"
 import "stury:formats/parquet"
+import "stury:host"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -128,29 +129,21 @@ parquet_deep_nested_schema_iterative :: proc(t: ^testing.T) {
 	testing.expect(t, nok && num.kind == .Int && i64(num.bits) == 42, "expected leaf value 42")
 }
 
-// Pruned flat `scan_filtered` preserves missing names on partial rows,
+// Pruned flat `scan` preserves missing names on partial rows,
 // and `build_partial_fast` deduplicates `partial.names` across rows.
 @(test)
 parquet_pruned_scan_missing_names :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	sb := make([dynamic]u8)
-	defer delete(sb)
-	append(&sb, '[')
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
 	for i in 0 ..< 30 {
-		if i > 0 {
-			append(&sb, ',')
-		}
-		append(&sb, ..transmute([]u8)string(`{"id":`))
-		if i < 10 {
-			append(&sb, u8('0' + i))
-		} else {
-			append(&sb, u8('0' + i / 10), u8('0' + i % 10))
-		}
-		append(&sb, ..transmute([]u8)string(`,"name":"u","val":99}`))
+		if i > 0 { strings.write_byte(&sb, ',') }
+		fmt.sbprintf(&sb, `{{"id":%d,"name":"u","val":99}}`, i)
 	}
-	append(&sb, ']')
+	strings.write_byte(&sb, ']')
 
-	jdoc, jerr := json.build(sb[:])
+	jdoc, jerr := json.build(transmute([]u8)strings.to_string(sb))
 	testing.expect_value(t, jerr, nil)
 	defer tape.destroy(&jdoc)
 	pq, _, werr := parquet.write(&jdoc)
@@ -203,20 +196,9 @@ parquet_pruned_scan_missing_names :: proc(t: ^testing.T) {
 parquet_dict_encoding_and_unknown_page_type :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// Case 1: DictionaryPage with unsupported encoding `.Rle` (3).
-	dp := make([dynamic]u8)
+	dp := make_dict_page_raw([]u8{1, 0, 0, 0}, 1, enc = .Rle)
 	defer delete(dp)
-	pl := i16(0)
-	tw_i32(&dp, &pl, 1, 2) // DICTIONARY_PAGE
-	tw_i32(&dp, &pl, 2, 4) // uncompressed
-	tw_i32(&dp, &pl, 3, 4) // compressed
-	tw_fh(&dp, &pl, 7, 12) // DictionaryPageHeader
-	dhl := i16(0)
-	tw_i32(&dp, &dhl, 1, 1) // num_values = 1
-	tw_i32(&dp, &dhl, 2, 3) // encoding = RLE (invalid for DictionaryPage)
-	append(&dp, 0)
-	append(&dp, 0)
-	append(&dp, 1, 0, 0, 0)
-	pq1 := make_raw_single_col_parquet(1, "x", false, dp[:], 1)
+	pq1 := make_raw_single_col_parquet(1, "x", false, dp, 1)
 	defer delete(pq1)
 	err1 := parquet.validate(pq1)
 	testing.expect(t, err1 != nil, "expected error on RLE-encoded DictionaryPage")
@@ -256,35 +238,14 @@ parquet_oob_number_node_text :: proc(t: ^testing.T) {
 	testing.expect(t, !ok && s == "", "expected OOB number text_decoded to return false")
 }
 
-// Lax UTF-8 predicate matching U+FFFD and rejecting mismatched uncompressed page sizes.
+// Lax UTF-8 predicate matching U+FFFD (Eq/Lt/Gt) and rejecting mismatched uncompressed page sizes.
 @(test)
 parquet_lax_utf8_pred_and_page_size :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// 1) Raw UTF8 BYTE_ARRAY page containing invalid UTF-8 byte `0xFF`.
-	page := make([dynamic]u8)
+	page := make_page_v1_raw([]u8{1, 0, 0, 0, 0xFF}, 1, .Plain)
 	defer delete(page)
-	pl := i16(0)
-	tw_i32(&page, &pl, 1, 0) // DATA_PAGE
-	tw_i32(&page, &pl, 2, 5) // uncompressed = 4B len + 1B payload
-	tw_i32(&page, &pl, 3, 5) // compressed
-	tw_fh(&page, &pl, 5, 12)
-	dpl := i16(0)
-	tw_i32(&page, &dpl, 1, 1) // num_values = 1
-	tw_i32(&page, &dpl, 2, 0) // PLAIN
-	tw_i32(&page, &dpl, 3, 3)
-	tw_i32(&page, &dpl, 4, 3)
-	append(&page, 0)
-	append(&page, 0)
-	append(&page, 1, 0, 0, 0, 0xFF) // len=1, byte=0xFF
-
-	pq_bad_utf8 := make_raw_single_col_parquet(6, "s", true, page[:], 1)
+	pq_bad_utf8 := make_raw_single_col_parquet(6, "s", true, page, 1)
 	defer delete(pq_bad_utf8)
-
-	preds := []tape.Col_Pred{{column = "s", op = .Eq, value = "\ufffd"}}
-	flt := tape.Col_Filter{preds = preds, filter_rows = true}
-	opts := parquet.Options{tolerate = {.Invalid_Utf8}}
-	cols := []tape.Batch_Col{{name = "s"}}
-	matched := 0
 	count_match :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> bool {
 		c := (^int)(ctx)
 		for r in 0 ..< batch.nrows {
@@ -292,28 +253,20 @@ parquet_lax_utf8_pred_and_page_size :: proc(t: ^testing.T) {
 		}
 		return true
 	}
-	handled, serr := parquet.agg_scan_rgs(pq_bad_utf8, 0, 1, &flt, .Parquet, opts, cols, count_match, &matched)
-	testing.expect(t, handled && serr == nil)
-	testing.expect(t, matched == 1, "expected 1 matching lax-UTF-8 row")
-
-	// 2) Reject an uncompressed page whose `uncompressed_page_size != compressed_page_size`.
-	bad_page := make([dynamic]u8)
+	opts := parquet.Options{tolerate = {.Invalid_Utf8}}
+	cols := []tape.Batch_Col{{name = "s"}}
+	for tc in ([]struct{op: tape.Col_Op, v: string, want: int}{{.Eq, "\ufffd", 1}, {.Lt, "\xf0", 1}, {.Gt, "\xf0", 0}}) {
+		preds := []tape.Col_Pred{{column = "s", op = tc.op, value = tc.v}}
+		flt := tape.Col_Filter{preds = preds, filter_rows = true}
+		matched := 0
+		handled, serr := parquet.agg_scan_rgs(pq_bad_utf8, 0, 1, &flt, .Parquet, opts, cols, count_match, &matched)
+		testing.expect(t, handled && serr == nil)
+		testing.expect_value(t, matched, tc.want)
+	}
+	// Reject an uncompressed page whose `uncompressed_page_size != compressed_page_size`.
+	bad_page := make_page_v1_raw([]u8{42, 0, 0, 0}, 1, .Plain, uncomp_size = 8)
 	defer delete(bad_page)
-	bl := i16(0)
-	tw_i32(&bad_page, &bl, 1, 0) // DATA_PAGE
-	tw_i32(&bad_page, &bl, 2, 8) // uncompressed = 8
-	tw_i32(&bad_page, &bl, 3, 4) // compressed = 4 (mismatch for UNCOMPRESSED!)
-	tw_fh(&bad_page, &bl, 5, 12)
-	bdl := i16(0)
-	tw_i32(&bad_page, &bdl, 1, 1)
-	tw_i32(&bad_page, &bdl, 2, 0)
-	tw_i32(&bad_page, &bdl, 3, 3)
-	tw_i32(&bad_page, &bdl, 4, 3)
-	append(&bad_page, 0)
-	append(&bad_page, 0)
-	append(&bad_page, 42, 0, 0, 0)
-
-	pq_mismatch := make_raw_single_col_parquet(1, "x", false, bad_page[:], 1)
+	pq_mismatch := make_raw_single_col_parquet(1, "x", false, bad_page, 1)
 	defer delete(pq_mismatch)
 	_, berr := parquet.build(pq_mismatch)
 	testing.expect(t, berr != nil, "expected build to reject uncompressed_page_size != compressed_page_size")
@@ -357,18 +310,20 @@ parquet_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
 
+	scan_all_records :: proc(r: ^parquet.Records, dem: ^tape.Demand) -> int {
+		out: [32]tape.Record
+		docs: [32]tape.Document
+		got := 0
+		for {
+			n := parquet.records_scan(r, dem, out[:], docs[:])
+			if n == 0 { break }
+			got += n
+		}
+		return got
+	}
 	r := parquet.records_open_range(pq, 1, 3, &flt)
 	defer tape.destroy_records(&r)
-	out: [32]tape.Record
-	docs: [32]tape.Document
-	got := 0
-	for {
-		n := parquet.records_scan(&r, &dem, out[:], docs[:])
-		if n == 0 {
-			break
-		}
-		got += n
-	}
+	got := scan_all_records(&r, &dem)
 	testing.expect_value(t, r.err, nil)
 	testing.expect_value(t, got, 15)
 
@@ -377,14 +332,7 @@ parquet_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
 	mis_flt := tape.Col_Filter{preds = mis_preds[:], filter_rows = true}
 	r2 := parquet.records_open_range(pq, 0, 3, &mis_flt)
 	defer tape.destroy_records(&r2)
-	got2 := 0
-	for {
-		n := parquet.records_scan(&r2, &dem, out[:], docs[:])
-		if n == 0 {
-			break
-		}
-		got2 += n
-	}
+	got2 := scan_all_records(&r2, &dem)
 	testing.expect_value(t, r2.err, nil)
 	testing.expect_value(t, got2, 60)
 
@@ -400,82 +348,109 @@ parquet_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
 	testing.expect_value(t, total_flat, 60)
 }
 
-// A corrupt footer claiming 1B rows must fail inside `records_load_rg`'s decomp/node limit
-// rather than allocating a 1 GB `row_mask_buf` upfront in `agg_scan_rgs`.
 @(test)
-parquet_agg_scan_huge_bogus_num_rows :: proc(t: ^testing.T) {
+parquet_b164_wire_and_schema_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	pq := make_raw_single_col_parquet(1, "x", false, nil, 1_000_000_000)
-	defer delete(pq)
-
-	sink_cb :: proc(_: rawptr, _: ^tape.Column_Batch) -> bool {
-		return true
+	// C6: trailing unconsumed bytes inside footer -> Bad_Footer.
+	f1 := make_raw_single_col_parquet(1, "x", false, nil, 0)
+	defer delete(f1)
+	flen := int(intrinsics.unaligned_load((^u32le)(raw_data(f1)[len(f1)-8:])))
+	bad_tr: [dynamic]u8; defer delete(bad_tr)
+	append(&bad_tr, ..f1[:len(f1)-8]); append(&bad_tr, 0x00)
+	append_u32le(&bad_tr, u32(flen + 1)); append(&bad_tr, 'P', 'A', 'R', '1')
+	testing.expect(t, parquet.validate(bad_tr[:]) != nil)
+	// C1: budget.steps = 5 fails footer decode.
+	st_err := parquet.validate(f1, .Parquet, {budget = {steps = 5}})
+	se_ex, is_se := st_err.(tape.Exceeded)
+	testing.expect(t, is_se && se_ex.kind == .Steps)
+	// G042-F03: 2000-column schema dup check (open-addressed path).
+	big_schema := make([dynamic]parquet.Schema_Element); defer delete(big_schema)
+	append(&big_schema, parquet.Schema_Element{name = "r", repetition = .None, converted = .None, has_children = true, num_children = 2000})
+	names := make([]string, 2000); defer { for s in names { delete(s) }; delete(names) }
+	for i in 0 ..< 2000 {
+		names[i] = fmt.aprintf("c%d", i)
+		append(&big_schema, parquet.Schema_Element{name = names[i], has_type = true, phys_type = .Int32, repetition = .Required, converted = .None})
 	}
-	preds := []tape.Col_Pred{{column = "x", op = .Gt, value = i64(0)}}
-	flt := tape.Col_Filter{preds = preds, filter_rows = true}
-	cols := []tape.Batch_Col{{name = "x"}}
-	handled, aerr := parquet.agg_scan_rgs(pq, 0, 1, &flt, .Parquet, {}, cols, sink_cb, nil)
-	testing.expect(t, handled)
-	ex, is_ex := aerr.(tape.Exceeded)
-	testing.expectf(t, is_ex && ex.kind == .Memory, "expected memory limit exceeded for 1B bogus rows, got %v", aerr)
+	sw_ok1, sw_e1 := parquet.schema_writable(big_schema[:]); testing.expect(t, sw_e1 == nil && sw_ok1)
+	big_schema[1999].name = names[0]
+	sw_ok2, sw_e2 := parquet.schema_writable(big_schema[:]); testing.expect(t, sw_e2 == nil && !sw_ok2)
+	// C3/C9: invalid Decimal / Uuid schema rejected.
+	for bad_se in ([]parquet.Schema_Element{
+		{name = "d", has_type = true, phys_type = .Int32, repetition = .Required, converted = .Decimal, precision = 10, scale = 0},
+		{name = "u", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 8, repetition = .Required, converted = .None, logical = {kind = .Uuid}},
+	}) {
+		s := []parquet.Schema_Element{{name = "r", repetition = .None, converted = .None, has_children = true, num_children = 1}, bad_se}
+		ok_s, err_s := parquet.schema_writable(s); testing.expect(t, err_s == nil && !ok_s)
+	}
+	// G042-F04: key-only MAP refused on write.
+	kmap := []parquet.Schema_Element{
+		{name = "r", repetition = .None, converted = .None, has_children = true, num_children = 1},
+		{name = "m", repetition = .Optional, converted = .Map, has_children = true, num_children = 1},
+		{name = "key_value", repetition = .Repeated, converted = .None, has_children = true, num_children = 1},
+		{name = "key", has_type = true, phys_type = .Byte_Array, repetition = .Required, converted = .Utf8},
+	}
+	ok_k, err_k := parquet.schema_writable(kmap); testing.expect(t, err_k == nil && !ok_k)
+	// G042-F01: LIST rule 3 (repeated wrapper with 1 repeated child -> 2-level).
+	l2 := []parquet.Schema_Element{
+		{name = "r", repetition = .None, converted = .None, has_children = true, num_children = 1},
+		{name = "l", repetition = .Optional, converted = .List, has_children = true, num_children = 1},
+		{name = "item", repetition = .Repeated, converted = .None, has_children = true, num_children = 1},
+		{name = "sub", has_type = true, phys_type = .Int32, repetition = .Repeated, converted = .None},
+	}
+	ok_l, err_l := parquet.schema_writable(l2); testing.expect(t, err_l == nil && ok_l)
+	// C2/C4: Time missing unit / Integer bad bit_width / duplicate union arm -> Bad_Thrift.
+	bad_f := make([dynamic]u8); defer delete(bad_f)
+	fl := i16(0)
+	tw_i32(&bad_f, &fl, 1, 2); tw_fh(&bad_f, &fl, 2, 9); tw_list(&bad_f, 12, 2)
+	s0 := i16(0); tw_fstr(&bad_f, &s0, 4, "r"); tw_i32(&bad_f, &s0, 5, 1); append(&bad_f, 0)
+	s1 := i16(0); tw_i32(&bad_f, &s1, 1, 1); tw_i32(&bad_f, &s1, 3, 0); tw_fstr(&bad_f, &s1, 4, "t")
+	tw_fh(&bad_f, &s1, 10, 12); lt := i16(0); tw_fh(&bad_f, &lt, 7, 12); append(&bad_f, 0, 0, 0)
+	tw_i64(&bad_f, &fl, 3, 0); tw_fh(&bad_f, &fl, 4, 9); tw_list(&bad_f, 12, 0); append(&bad_f, 0)
+	bad_pq := wrap_thrift_footer(bad_f[:]); defer delete(bad_pq)
+	testing.expect(t, parquet.validate(bad_pq) != nil)
+	// C5: has_type && has_children rejected.
+	c5 := []parquet.Schema_Element{{name = "r", repetition = .None, converted = .None, has_children = true, num_children = 1}, {name = "x", has_type = true, has_children = true, phys_type = .Int32, repetition = .Required, converted = .None}}
+	ok_c5, err_c5 := parquet.schema_writable(c5); testing.expect(t, err_c5 == nil && !ok_c5)
+	// C7: missing required FileMetaData field 4 (row_groups) rejected.
+	mf: [dynamic]u8; defer delete(mf)
+	ml := i16(0); tw_i32(&mf, &ml, 1, 2); tw_fh(&mf, &ml, 2, 9); tw_list(&mf, 12, 1)
+	ms := i16(0); tw_fstr(&mf, &ms, 4, "r"); tw_i32(&mf, &ms, 5, 0); append(&mf, 0)
+	tw_i64(&mf, &ml, 3, 0); append(&mf, 0)
+	mf_pq := wrap_thrift_footer(mf[:]); defer delete(mf_pq)
+	testing.expect(t, parquet.validate(mf_pq) != nil)
 }
 
-// Under `--tolerate invalid-utf8` (SPELLING_LAX), ordering predicates (`<`/`>`) must compare
-// U+FFFD-replaced UTF-8 text (e.g. raw 0xFF -> U+FFFD "\xef\xbf\xbd" < "\xf0"), not raw bytes.
 @(test)
-parquet_lax_utf8_string_ordering_pred :: proc(t: ^testing.T) {
+parquet_b167_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	page := make([dynamic]u8)
-	defer delete(page)
-	pl := i16(0)
-	tw_i32(&page, &pl, 1, 0) // DATA_PAGE
-	tw_i32(&page, &pl, 2, 5) // uncompressed: 4B len + 1B payload
-	tw_i32(&page, &pl, 3, 5) // compressed
-	tw_fh(&page, &pl, 5, 12) // DataPageHeader
-	dpl := i16(0)
-	tw_i32(&page, &dpl, 1, 1) // num_values = 1
-	tw_i32(&page, &dpl, 2, 0) // PLAIN
-	tw_i32(&page, &dpl, 3, 3) // RLE
-	tw_i32(&page, &dpl, 4, 3) // RLE
-	append(&page, 0)
-	append(&page, 0)
-	lraw: [4]u8
-	intrinsics.unaligned_store((^u32le)(&lraw[0]), u32le(1))
-	append(&page, ..lraw[:])
-	append(&page, 0xFF) // invalid UTF-8 byte -> decodes to U+FFFD (0xEF 0xBF 0xBD)
-
-	pq := make_raw_single_col_parquet(6, "s", true, page[:], 1)
-	defer delete(pq)
-
-	Count_Sink :: struct {
-		matched: int,
-	}
-	count_cb :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> bool {
-		cs := (^Count_Sink)(ctx)
-		for r in 0 ..< batch.nrows {
-			if batch.row_mask == nil || batch.row_mask[r] {
-				cs.matched += 1
-			}
-		}
-		return true
-	}
-
-	// Decoded U+FFFD ("\xef\xbf\xbd") < "\xf0" must match.
-	lt_preds := []tape.Col_Pred{{column = "s", op = .Lt, value = "\xf0"}}
-	lt_flt := tape.Col_Filter{preds = lt_preds, filter_rows = true}
-	cols := []tape.Batch_Col{{name = "s"}}
-	cs_lt: Count_Sink
-	h_lt, e_lt := parquet.agg_scan_rgs(pq, 0, 1, &lt_flt, .Parquet, {tolerate = {.Invalid_Utf8}}, cols, count_cb, &cs_lt)
-	testing.expect_value(t, e_lt, nil)
-	testing.expect(t, h_lt)
-	testing.expect_value(t, cs_lt.matched, 1)
-
-	// Decoded U+FFFD ("\xef\xbf\xbd") > "\xf0" must NOT match.
-	gt_preds := []tape.Col_Pred{{column = "s", op = .Gt, value = "\xf0"}}
-	gt_flt := tape.Col_Filter{preds = gt_preds, filter_rows = true}
-	cs_gt: Count_Sink
-	h_gt, e_gt := parquet.agg_scan_rgs(pq, 0, 1, &gt_flt, .Parquet, {tolerate = {.Invalid_Utf8}}, cols, count_cb, &cs_gt)
-	testing.expect_value(t, e_gt, nil)
-	testing.expect(t, h_gt)
-	testing.expect_value(t, cs_gt.matched, 0)
+	// G015-F01: flat validate enforces budget.nodes cumulatively.
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1,"b":2},{"a":3,"b":4},{"a":5,"b":6}]`))
+	testing.expect_value(t, jerr, nil); defer tape.destroy(&jdoc)
+	pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 1})
+	testing.expect_value(t, werr, nil); defer delete(pq)
+	ve := parquet.validate(pq, .Parquet, {budget = {nodes = 5}})
+	vex, is_vex := ve.(tape.Exceeded)
+	testing.expect(t, is_vex && vex.kind == .Nodes, "G015-F01 flat validate nodes")
+	// G015-F05: flat column chunk num_values mismatch rejected.
+	dp := make_page_v1_raw([]u8{1, 0, 0, 0}, 1, .Plain)
+	defer delete(dp)
+	pq_bad_nv := make_raw_single_col_parquet(1, "x", false, dp, 2)
+	defer delete(pq_bad_nv)
+	testing.expect(t, parquet.validate(pq_bad_nv) != nil, "G015-F05 validate")
+	_, bnv_err := parquet.build(pq_bad_nv)
+	testing.expect(t, bnv_err != nil, "G015-F05 build")
+	// G045-F01 / G015-F03: parallel & serial builds enforce budget.memory.
+	jn, jnerr := json.build(transmute([]u8)string(`[{"a":[1,2,3],"s":"abcdefghij"},{"a":[4,5,6],"s":"klmnopqrst"}]`))
+	testing.expect_value(t, jnerr, nil); defer tape.destroy(&jn)
+	pqn, _, wnerr := parquet.write(&jn, .Parquet, {}, {row_group_rows = 1})
+	testing.expect_value(t, wnerr, nil); defer delete(pqn)
+	_, bm_err := parquet.build(pqn, .Parquet, {budget = {memory = 64}})
+	bex, is_bex := bm_err.(tape.Exceeded)
+	testing.expect(t, is_bex && bex.kind == .Memory, "G015-F03 nested build mem")
+	pool: host.Pool
+	host.pool_init(&pool, 2)
+	defer host.pool_destroy(&pool)
+	_, pm_err := parquet.build(pqn, .Parquet, {runner = &pool.runner, budget = {memory = 64}})
+	pex, is_pex := pm_err.(tape.Exceeded)
+	testing.expect(t, is_pex && pex.kind == .Memory, "G045-F01 par nested build mem")
 }

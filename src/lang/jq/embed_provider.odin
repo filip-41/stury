@@ -78,17 +78,8 @@ jq_embed_compose_plan :: proc(handle: rawptr, out_need: query.Source_Demand, ext
 		return {}, false
 	}
 	a: Analyzer
-	mem.dynamic_arena_init(&a.arena, allocator, allocator)
 	defer mem.dynamic_arena_destroy(&a.arena)
-	a.prog, a.scratch = prog, mem.dynamic_arena_allocator(&a.arena)
-	a.active_fns = make([dynamic]^Func, 0, 16, a.scratch)
-	a.memo = make([dynamic]Memo_Entry, 0, 32, a.scratch)
-
-	init_ext_vars(&a, ext_vars)
-	a.serial = collect_serial(prog, a.scratch)
-	if len(a.ext_names) > 0 {
-		collect_ext_reachable(&a)
-	}
+	analyzer_init(&a, prog, ext_vars, allocator)
 
 	init_out := need_from_source_demand(&a, out_need)
 	root_need := demand_node(&a, prog.body, init_out, nil)
@@ -102,18 +93,11 @@ jq_embed_compose_plan :: proc(handle: rawptr, out_need: query.Source_Demand, ext
 	finalize_ext_aux(&a, &plan, allocator)
 	finalize_embed_summaries(&a, &plan, allocator)
 
-	if card(a.serial) > 0 {
-		why, werr := make([]string, card(a.serial), allocator)
-		if werr != nil {
-			return {}, false
-		}
-		wi := 0
-		for flag in a.serial {
-			why[wi] = SERIAL_NAMES[flag]
-			wi += 1
-		}
-		plan.serial_why = why
+	why, wok := fill_serial_why(a.serial, allocator)
+	if !wok {
+		return {}, false
 	}
+	plan.serial_why = why
 
 	// Inherit `Per_Element_Split` only for pure prefix iterations (`.items[]`) with no post-iteration
 	// filter or transform (`each == nil`) so outer `Spine_Parallel` never bypasses inner jq transforms.
@@ -322,7 +306,7 @@ jq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_d
 		}
 		return .Stopped
 	case .Failed:
-		if run.m.over || run.m.cancelled || h.err.kind == .Memory || h.err.kind == .Budget {
+		if run.m.over || run.m.cancelled || h.err.kind == .Budget {
 			query.clear_error(h)
 			return .Exceeded
 		}
@@ -339,5 +323,5 @@ jq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_d
 		}
 		return .Failed
 	}
-	return .Done
+	unreachable()
 }

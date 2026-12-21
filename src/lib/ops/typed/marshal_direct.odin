@@ -74,23 +74,15 @@ Direct_Frame_Mode :: enum u16 {
 	Sorted,
 }
 
-@(private = "file")
-Direct_Frame_Flag :: enum u16 {
-	Has_Omit,
-}
-
-@(private = "file")
-Direct_Frame_Flags :: bit_set[Direct_Frame_Flag; u16]
-
 @(private)
 Direct_Frame :: struct {
-	r:     ^Record,
-	at:    uintptr, // Struct/Map/Bits: value addr; List: next element addr; Sorted: saved `len(sorted_entries)`
-	left:  int,     // List/Sorted/Struct(sorted): remaining/end count; Map/Bits: slot/bit cap
-	step:  int,     // List: elem stride; Map/Bits/Sorted/Struct(sorted): cursor index
-	aux:   u32,     // format-owned state (e.g. JSON lead/0-1)
-	mode:  Direct_Frame_Mode,
-	flags: Direct_Frame_Flags,
+	r:        ^Record,
+	at:       uintptr, // Struct/Map/Bits: value addr; List: next element addr; Sorted: saved `len(sorted_entries)`
+	left:     int,     // List/Sorted/Struct(sorted): remaining/end count; Map/Bits: slot/bit cap
+	step:     int,     // List: elem stride; Map/Bits/Sorted/Struct(sorted): cursor index
+	aux:      u32,     // format-owned state (e.g. JSON lead/0-1)
+	mode:     Direct_Frame_Mode,
+	has_omit: bool,
 }
 when size_of(uintptr) == 8 {
 	#assert(size_of(Direct_Frame) == 40)
@@ -165,6 +157,7 @@ marshal_direct :: proc(
 	$put_sort_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^K) -> ([^]u8, [^]u8, [^]u8, bool),
 	allocator := context.allocator,
 	keys: Key_Encoder = nil,
+	put_nonfinite: proc "contextless" (w: ^W, p: [^]u8, f: f64) -> ([^]u8, bool) = nil,
 ) -> (refusal: Marshal_Refusal, err: tape.Error) #no_bounds_check {
 	SORT_KEYS :: KEY_ORDER != .None
 	made: Plan
@@ -261,7 +254,7 @@ marshal_direct :: proc(
 			} else {
 				member: ^Record
 				r := cur.r
-				if .Has_Omit in cur.flags {
+				if cur.has_omit {
 					for r.kind != .End && member_omitted(plan, r, cur.at + uintptr(r.offset)) {
 						r = intrinsics.ptr_offset(r, 1)
 					}
@@ -298,7 +291,7 @@ marshal_direct :: proc(
 					buf, p, limit, _ = put_sep(w, buf, p, limit, &aux_one, top - 1)
 					first := (^Record)(uintptr(cur.step)) when SORT_KEYS else up.r.first
 					when NEEDS_COUNT {
-						cnt := count_struct_members(plan, first, up.at) if .Has_Omit in cur.flags else u64(plan.meta[up.r.meta].count)
+						cnt := count_struct_members(plan, first, up.at) if cur.has_omit else u64(plan.meta[up.r.meta].count)
 						init_aux: u32
 						p, init_aux = open_container(p, true, cnt, cnt == 0)
 						elem_at := up.at
@@ -396,7 +389,13 @@ marshal_direct :: proc(
 		}
 		if vf.kind == .F64 {
 			ok: bool
-			if p, ok = put_f64(p, (^f64)(va)^); !ok {
+			f := (^f64)(va)^
+			if p, ok = put_f64(p, f); !ok {
+				if put_nonfinite != nil {
+					if p, ok = put_nonfinite(w, p, f); ok {
+						continue next
+					}
+				}
 				sync_cursor(w, buf, p)
 				return .No_Spelling, nil
 			}
@@ -472,9 +471,9 @@ marshal_direct :: proc(
 				init_aux: u32
 				p, init_aux = open_container(p, true, cnt, false)
 				when SORT_KEYS {
-					cur = Direct_Frame{r = first, at = va, step = int(uintptr(first)), aux = init_aux, mode = .Struct, flags = {.Has_Omit} if has_omit else {}}
+					cur = Direct_Frame{r = first, at = va, step = int(uintptr(first)), aux = init_aux, mode = .Struct, has_omit = has_omit}
 				} else {
-					cur = Direct_Frame{r = first, at = va, aux = init_aux, mode = .Struct, flags = {.Has_Omit} if has_omit else {}}
+					cur = Direct_Frame{r = first, at = va, aux = init_aux, mode = .Struct, has_omit = has_omit}
 				}
 			case .Slice, .Dynamic, .Array:
 				data, n := list_data_len(plan, vf, va)
@@ -485,9 +484,9 @@ marshal_direct :: proc(
 					if elem.kind == .F64 || elem.kind == .I64 {
 						bad_idx: int
 						if elem.kind == .F64 {
-							buf, p, limit, bad_idx = direct_put_prim_list(f64, data, n, uintptr(elem.stride), top, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_sep, put_i64, put_f64)
+							buf, p, limit, bad_idx = direct_put_prim_list(f64, data, n, uintptr(elem.stride), top, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_sep, put_i64, put_f64, put_nonfinite)
 						} else {
-							buf, p, limit, bad_idx = direct_put_prim_list(i64, data, n, uintptr(elem.stride), top, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_sep, put_i64, put_f64)
+							buf, p, limit, bad_idx = direct_put_prim_list(i64, data, n, uintptr(elem.stride), top, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_sep, put_i64, put_f64, put_nonfinite)
 						}
 						if bad_idx >= 0 || has_err(w) {
 							sync_cursor(w, buf, p)
@@ -581,7 +580,7 @@ marshal_direct :: proc(
 		case:
 			rref: Marshal_Refusal
 			rerr: tape.Error
-			buf, p, limit, rref, rerr = direct_put_rare_scalar(RAW_TIME, plan, vf, va, w, buf, p, limit, SLOP, grow, put_bool, put_i64, put_f64, put_rare, put_string_inline, put_string_sync)
+			buf, p, limit, rref, rerr = direct_put_rare_scalar(RAW_TIME, plan, vf, va, w, buf, p, limit, SLOP, grow, put_bool, put_i64, put_f64, put_rare, put_string_inline, put_string_sync, put_nonfinite)
 			if rerr != nil || rref != .None {
 				sync_cursor(w, buf, p)
 				return rref, rerr

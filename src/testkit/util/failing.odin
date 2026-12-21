@@ -119,7 +119,7 @@ Short_Mode :: enum u8 {
 	Nil_Slice,   // returns `(nil, nil)`
 	One_Short,   // allocates `max(size - 1, 1)` bytes
 	Half_Capped, // frees `old_memory` on resize, allocates `min(max(size / 2, 1), cap_bytes > 0 ? cap_bytes : 64)`
-	Capped,      // frees `old_memory` on resize, allocates `min(max(size - 1, cap_bytes), cap_bytes)`
+	Capped,      // frees `old_memory` on resize, allocates `cap_bytes` bytes
 }
 
 // An allocator over `backing` that returns a short slice on its `short_at`th allocation (0-indexed; sticky when
@@ -153,19 +153,17 @@ short_resize_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alig
 				return nil, nil
 			case .One_Short:
 				return s.backing.procedure(s.backing.data, mode, max(size - 1, 1), alignment, old_memory, old_size, loc)
-			case .Half_Capped:
-				lim := s.cap_bytes if s.cap_bytes > 0 else 64
-				tiny := min(max(size / 2, 1), lim)
+			case .Half_Capped, .Capped:
+				kept := s.cap_bytes
+				if s.mode == .Half_Capped {
+					lim := s.cap_bytes if s.cap_bytes > 0 else 64
+					kept = min(max(size / 2, 1), lim)
+				}
 				if is_resize {
 					_, _ = s.backing.procedure(s.backing.data, .Free, 0, alignment, old_memory, old_size, loc)
 				}
-				return s.backing.procedure(s.backing.data, .Alloc_Non_Zeroed, tiny, alignment, nil, 0, loc)
-			case .Capped:
-				kept := min(max(size - 1, s.cap_bytes), s.cap_bytes)
-				if is_resize {
-					_, _ = s.backing.procedure(s.backing.data, .Free, 0, alignment, old_memory, old_size, loc)
-				}
-				return s.backing.procedure(s.backing.data, .Alloc_Non_Zeroed, kept, alignment, nil, 0, loc)
+				alloc_mode: runtime.Allocator_Mode = .Alloc if mode == .Alloc || mode == .Resize else .Alloc_Non_Zeroed
+				return s.backing.procedure(s.backing.data, alloc_mode, kept, alignment, nil, 0, loc)
 			}
 		}
 	}
@@ -195,8 +193,12 @@ sized_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align
 		#partial switch mode {
 		case .Alloc, .Alloc_Non_Zeroed:
 			s.held += len(res)
+		case .Resize, .Resize_Non_Zeroed:
+			s.held += len(res) - old_size
 		case .Free:
 			s.held -= old_size
+		case .Free_All:
+			s.held = 0
 		}
 	}
 	return res, err

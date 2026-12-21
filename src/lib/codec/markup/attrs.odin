@@ -59,21 +59,46 @@ obj_might_have_at_pairs :: #force_inline proc "contextless" (
 }
 
 // Appends `(name, node)` to `(names, pairs)`, refusing duplicates already present in `pairs`.
+// When `seen != nil` and `len(pairs^) >= 32`, uses a linear-probing index table over `pairs^` (avoiding O(N^2) scans).
 attr_pair_push :: proc(
 	names: ^[dynamic]u8,
 	pairs: ^[dynamic]Attr_Pair,
 	name: string,
 	node: tape.Node_Index,
+	seen: ^[dynamic]u32 = nil,
 ) -> (
 	dup: bool,
 	err: runtime.Allocator_Error,
 ) #no_bounds_check {
-	for prev in pairs^ {
-		if attr_pair_name(names^[:], prev) == name {
-			return true, nil
+	n := len(pairs^)
+	at := u32(0)
+	use_seen := seen != nil && n >= 32
+	if use_seen {
+		if seen.allocator.procedure == nil { seen.allocator = pairs.allocator }
+		if len(seen^) == 0 || (n + 1) * 2 > len(seen^) {
+			new_cap := max(128, len(seen^) * 2)
+			for new_cap < (n + 1) * 2 { new_cap <<= 1 }
+			resize(seen, new_cap) or_return
+			for &slot in seen^ { slot = 0 }
+			mask := u32(new_cap - 1)
+			for prev, i in pairs^ {
+				h := tape.text_hash(transmute([]u8)attr_pair_name(names^[:], prev)) & mask
+				for seen^[h] != 0 { h = (h + 1) & mask }
+				seen^[h] = u32(i + 1)
+			}
+		}
+		mask := u32(len(seen^) - 1)
+		at = tape.text_hash(transmute([]u8)name) & mask
+		for seen^[at] != 0 {
+			if attr_pair_name(names^[:], pairs^[seen^[at] - 1]) == name { return true, nil }
+			at = (at + 1) & mask
+		}
+	} else {
+		for prev in pairs^ {
+			if attr_pair_name(names^[:], prev) == name { return true, nil }
 		}
 	}
-	if u64(len(names^)) > u64(max(u32)) || u64(len(name)) > u64(max(u32)) {
+	if u64(len(names^)) > u64(max(u32)) || u64(len(name)) > u64(max(u32)) || u64(n) >= u64(max(u32)) {
 		return false, .Out_Of_Memory
 	}
 	lo := len(names^)
@@ -82,6 +107,7 @@ attr_pair_push :: proc(
 		(^runtime.Raw_Dynamic_Array)(names).len = lo
 		return false, aerr
 	}
+	if use_seen { seen^[at] = u32(n + 1) }
 	return false, nil
 }
 

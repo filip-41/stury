@@ -1,12 +1,10 @@
 package write
 
 import "base:runtime"
-import "core:slice"
 import "stury:lib/core/tape"
 
 // Fast repeated-key detection, key hashing/comparison, and lightweight grouped-document view for `.Group` targets.
 
-@(private)
 Grouped_Doc :: struct {
 	doc:        tape.Document,
 	new_to_old: []tape.Node_Index,
@@ -20,7 +18,6 @@ Group_Raw :: struct {
 	hash:     u32,
 }
 
-@(private)
 destroy_grouped_doc :: proc(g: ^Grouped_Doc, allocator: runtime.Allocator) {
 	if !g.active {
 		return
@@ -35,13 +32,37 @@ destroy_grouped_doc :: proc(g: ^Grouped_Doc, allocator: runtime.Allocator) {
 	g^ = {}
 }
 
+// Remaps `Refused.node` from a grouped document back to the original source node index.
+group_doc_remap_err :: #force_inline proc "contextless" (g: ^Grouped_Doc, err: Error) -> Error {
+	if g.active {
+		if r, ok := err.(Refused); ok && u64(r.node) < u64(len(g.new_to_old)) {
+			r.node = g.new_to_old[r.node]
+			return r
+		}
+	}
+	return err
+}
+
+// Enters a grouped document view when `is_groupable_doc(doc, root)` holds.
+@(require_results)
+group_doc_enter :: proc(g: ^Grouped_Doc, doc: ^tape.Document, root: tape.Node_Index, a: runtime.Allocator) -> (eff_doc: ^tape.Document, eff_root: tape.Node_Index, err: runtime.Allocator_Error) {
+	if is_groupable_doc(doc, root) {
+		if gok, gerr := group_doc_subtree(g, doc, root, a); gerr != nil {
+			return nil, 0, gerr
+		} else if gok {
+			return &g.doc, tape.ROOT, nil
+		}
+	}
+	return doc, root, nil
+}
+
 @(private = "file", rodata)
 UNLOADED_SCOPE_PARTIAL: tape.Partial
 
 // Checks whether the subtree rooted at `root` has any `.Object` with repeated sibling keys; if so, builds a
 // lightweight grouped view in `out` sharing `doc.src` (and remapping node-/fact-indexed `doc.ext` when present,
 // without mutating `doc`).
-@(private, require_results)
+@(require_results)
 group_doc_subtree :: proc(out: ^Grouped_Doc, doc: ^tape.Document, root: tape.Node_Index, allocator: runtime.Allocator) -> (grouped: bool, err: runtime.Allocator_Error) {
 	out^ = {}
 	if doc.ext != nil {
@@ -49,15 +70,19 @@ group_doc_subtree :: proc(out: ^Grouped_Doc, doc: ^tape.Document, root: tape.Nod
 			return false, nil
 		}
 	}
-	root_end := tape.node_after(doc, root)
-	has_dup := has_repeated_object_key(doc, root, root_end, allocator) or_return
-	if !has_dup {
-		return false, nil
-	}
-
 	res, gerr := group_members(doc, {root = root, track_new_to_old = true, remap_ext = true}, allocator, allocator)
 	if gerr != nil {
 		return false, gerr.(runtime.Allocator_Error) or_else .Out_Of_Memory
+	}
+	if !res.had_dup {
+		delete(res.nodes, allocator)
+		delete(res.facts, allocator)
+		delete(res.counts, allocator)
+		delete(res.new_to_old, allocator)
+		if res.ext != nil {
+			free(res.ext, allocator)
+		}
+		return false, nil
 	}
 	out.doc = tape.Document{
 		src        = doc.src,
@@ -127,57 +152,4 @@ group_key_text :: proc(doc: ^tape.Document, k: tape.Node, buf: ^[dynamic]u8) -> 
 		return "", .Out_Of_Memory
 	}
 	return decoded if st == .Ok else string(tape.span_bytes(doc, k.lo, k.n)), nil
-}
-
-// Fast linear scan over `[root, root_end)` checking whether any `.Object` has 2+ direct children with the same key.
-@(private = "file", require_results)
-has_repeated_object_key :: proc(doc: ^tape.Document, root, root_end: tape.Node_Index, allocator: runtime.Allocator) -> (has_dup: bool, err: runtime.Allocator_Error) {
-	nodes := doc.nodes
-	keys_buf: [dynamic]Group_Raw
-	slots_buf: [dynamic]u32
-	buf_a, buf_b: [dynamic]u8
-	keys_buf.allocator, slots_buf.allocator, buf_a.allocator, buf_b.allocator = allocator, allocator, allocator, allocator
-	defer {
-		delete(keys_buf)
-		delete(slots_buf)
-		delete(buf_a)
-		delete(buf_b)
-	}
-
-	for at := root; at < root_end; at += 1 {
-		node := nodes[at]
-		if node.kind != .Object {
-			continue
-		}
-		cnt := tape.child_count(doc, at, node)
-		if cnt <= 1 {
-			continue
-		}
-		obj_end := at + tape.Node_Index(node.n)
-		clear(&keys_buf)
-		for k := at + 1; k < obj_end; {
-			v := tape.node_after(doc, k)
-			h := group_key_hash(doc, nodes[k], &buf_a) or_return
-			append(&keys_buf, Group_Raw{key = k, val = v, hash = h}) or_return
-			k = tape.node_after(doc, v)
-		}
-		table_len := group_table_len(len(keys_buf)) or_return
-		resize(&slots_buf, table_len) or_return
-		slice.zero(slots_buf[:table_len])
-		mask := u32(table_len - 1)
-		for m, i in keys_buf {
-			slot := m.hash & mask
-			for entry := slots_buf[slot]; entry != 0; entry = slots_buf[slot] {
-				prev := keys_buf[entry - 1]
-				if prev.hash == m.hash {
-					if group_keys_equal(doc, nodes[prev.key], nodes[m.key], &buf_a, &buf_b) or_return {
-						return true, nil
-					}
-				}
-				slot = (slot + 1) & mask
-			}
-			slots_buf[slot] = u32(i + 1)
-		}
-	}
-	return false, nil
 }

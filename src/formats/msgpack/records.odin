@@ -39,6 +39,7 @@ records_release :: proc(r: ^tape.Records) {
 	build.frame_free(&container_of(r, Records, "records").frame)
 }
 
+// Validates all records remaining in `r`. Requires `hook.READ_STACK`; parallel `.Concatenated` requires `budget.steps == 0`.
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
 	hook.probe_stack(hook.READ_STACK)
@@ -52,6 +53,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	return 0
 }
 
+// Reads up to `len(out)` record spans from `r`. Requires `hook.READ_STACK`; parallel `.Concatenated` requires `budget.steps == 0`.
 @(require_results)
 records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
 	hook.probe_stack(hook.READ_STACK)
@@ -65,6 +67,7 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 	return 0
 }
 
+// Scans up to `min(len(out), len(docs))` records from `r`. Requires `hook.READ_STACK`; parallel `.Concatenated` requires `budget.steps == 0`.
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
 	hook.probe_stack(hook.READ_STACK)
@@ -80,23 +83,33 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 
 @(private = "file")
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
-	n := 0
-	if r.framing == .Concatenated && !r.skip_bad && r.opts.budget.memory == 0 && build.can_parallel_records(r, len(out), 1) && tape.validate_dups(&FORMATS[S], r.opts) {
-		done: bool
-		if n, done = records_validate_parallel(r, out, S, LAX, caller); done {
-			return n
+	when !LAX {
+		if r.framing == .Concatenated && !r.skip_bad && r.opts.budget.memory == 0 {
+			if !tape.validate_dups(&FORMATS[S], r.opts) {
+				r.err, r.at = tape.Bad_Option{"dups"}, .Done
+				return 0
+			}
+			if r.at == .Done || len(out) == 0 {
+				return 0
+			}
+			n := 0
+			if can_parallel_concat(r, len(out), 1) {
+				done: bool
+				if n, done = records_validate_parallel(r, out, S, caller); done {
+					return n
+				}
+			}
+			if r.opts.pieces == nil && r.max_bytes == 0 && r.quarantine == nil {
+				return n + records_validate_concat(r, out, S, caller)
+			}
+			return n + records_validate_one(r, out[n:], S, LAX, caller)
 		}
 	}
-	return n + records_validate_one(r, out[n:], S, LAX, caller)
+	return records_validate_one(r, out, S, LAX, caller)
 }
 
-@(private)
+@(private = "file")
 records_validate_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
-	when !LAX {
-		if r.framing == .Concatenated && r.opts.pieces == nil && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.quarantine == nil && !r.skip_bad {
-			return records_validate_concat(r, out, S, caller)
-		}
-	}
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		return record_frame(container_of(r, Records, "records"), S, a)
 	}
@@ -106,113 +119,154 @@ records_validate_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: 
 	return build.records_validate(r, out, &FORMATS[S], &RULES, caller, frame, walk_fn)
 }
 
+@(private)
+validate_concat_walk_init :: #force_inline proc "contextless" (w: ^Walk($S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS), src: []u8, h: ^hook.No_Hooks, stack: [^]Level, opts: Options, alloc: runtime.Allocator, ctx: ^runtime.Context) -> (base_depth: u64) {
+	limit := min(tape.read_depth(opts), MAX_LEVELS)
+	base_depth = min(limit, WALK_LEVELS)
+	walk_init(w, src, h, stack, limit, WALK_LEVELS, opts)
+	w.allocator, w.ctx, w.depth = alloc, ctx, base_depth
+	return
+}
+
+@(private)
+validate_concat_span :: #force_inline proc "contextless" (w: ^Walk($S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS), stack: [^]Level, base_depth: u64, regs: ^hook.Regs, cur: ^u64, stop, max_bytes: u64, count: ^u64, $CHECK_ASTRAY: bool) -> (fatal: tape.Error, astray: bool) {
+	pos := cur^
+	n := u64(0)
+	for pos < stop {
+		w.tolerated = false
+		res := run(w, pos, 0, 0, regs, hook.no_hook)
+		hook.levels_reset(w, stack, WALK_LEVELS, base_depth)
+		if intrinsics.expect(u8(res) != 0, false) {
+			_, fatal, _ = hook.walk_error(res, &RULES)
+			break
+		}
+		end := u64(res) >> 16
+		when CHECK_ASTRAY {
+			if intrinsics.expect(end > stop, false) {
+				astray = true
+				break
+			}
+		}
+		if intrinsics.expect(max_bytes != 0 && end - pos > max_bytes, false) {
+			fatal = tape.Fault{at = pos, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
+			break
+		}
+		pos = end
+		n += 1
+	}
+	cur^, count^ = pos, n
+	return
+}
+
 // Fast path for non-LAX `.Concatenated` validation without memory budget, `max_bytes`, quarantine, or `skip_bad`:
 // keeps one `Walk` and inline `Level` stack alive across the entire sequence.
 @(private = "file")
 records_validate_concat :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, caller: runtime.Allocator) -> int {
-	if !tape.validate_dups(&FORMATS[S], r.opts) {
-		r.err, r.at = tape.Bad_Option{"dups"}, .Done
-		return 0
-	}
-	if r.at == .Done || len(out) == 0 {
-		return 0
-	}
+	_ = out
 	stack: [WALK_LEVELS]Level = ---
 	h: hook.No_Hooks
 	regs: hook.Regs
 	ctx := context
 	w: Walk(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
-	limit := min(tape.read_depth(r.opts), MAX_LEVELS)
-	base_depth := min(limit, WALK_LEVELS)
-	walk_init(&w, r.src, &h, raw_data(stack[:]), limit, WALK_LEVELS, r.opts)
-	w.allocator, w.ctx, w.depth = caller, &ctx, base_depth
-
-	src_n := u64(len(r.src))
-	for r.pos < src_n {
-		w.tolerated, w.has_ext = false, false
-		res := run(&w, r.pos, 0, 0, &regs, hook.no_hook)
-		hook.levels_reset(&w, raw_data(stack[:]), WALK_LEVELS, base_depth)
-		if intrinsics.expect(u8(res) != 0, false) {
-			_, r.err, _ = hook.walk_error(res, &RULES)
-			r.at = .Done
-			return 0
-		}
-		r.pos = u64(res) >> 16
-		r.index += 1
-		r.at = .After
-	}
+	base_depth := validate_concat_walk_init(&w, r.src, &h, raw_data(stack[:]), r.opts, caller, &ctx)
+	count: u64
+	fatal, _ := validate_concat_span(&w, raw_data(stack[:]), base_depth, &regs, &r.pos, u64(len(r.src)), 0, &count, false)
+	r.index += count
+	r.err = fatal
 	r.at = .Done
 	return 0
 }
 
 @(private = "file")
 records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
-	cap := len(out)
-	if can_parallel_concat(r, cap) && tape.validate_dups(&FORMATS[S], r.opts) {
-		if n, done := records_next_parallel(r, out, cap, S, LAX, caller); done {
-			return n
+	when !LAX {
+		if can_parallel_concat(r, len(out)) && tape.validate_dups(&FORMATS[S], r.opts) {
+			if n, done := records_next_parallel(r, out, len(out), S, caller); done {
+				return n
+			}
 		}
 	}
 	return records_next_one(r, out, S, LAX, caller)
 }
 
-@(private)
-records_next_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
+@(private = "file")
+records_next_concat_stack :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
+	stack: [WALK_LEVELS]Level = ---
+	r.walk_stack = raw_data(stack[:])
+	defer r.walk_stack = nil
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		return record_frame(container_of(r, Records, "records"), S, a)
 	}
 	walk_fn :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, hook.no_hook)
 	}
+	return build.records_next(r, out, &FORMATS[S], &RULES, caller, frame, walk_fn)
+}
+
+@(private)
+records_next_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	if r.framing == .Concatenated && r.opts.pieces == nil {
-		stack: [WALK_LEVELS]Level = ---
-		r.walk_stack = raw_data(stack[:])
-		defer r.walk_stack = nil
-		return build.records_next(r, out, &FORMATS[S], &RULES, caller, frame, walk_fn)
+		return records_next_concat_stack(r, out, S, LAX, caller)
+	}
+	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
+		return record_frame(container_of(r, Records, "records"), S, a)
+	}
+	walk_fn :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, hook.no_hook)
 	}
 	return build.records_next(r, out, &FORMATS[S], &RULES, caller, frame, walk_fn)
 }
 
 @(private = "file")
 records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	cap := min(len(out), len(docs))
-	if can_parallel_concat(r, cap) {
-		if n, done := records_scan_parallel(r, demand, out, docs, cap, S, LAX, read, caller); done {
-			return n
+	when !LAX {
+		cap := min(len(out), len(docs))
+		if can_parallel_concat(r, cap) {
+			if n, done := records_scan_parallel(r, demand, out, docs, cap, S, read, caller); done {
+				return n
+			}
 		}
 	}
 	return records_scan_one(r, demand, out, docs, S, LAX, read, caller)
 }
 
-@(private)
-records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}, keep_block := false, lent_inout: ^[]tape.Node = nil) -> int {
-	rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), lo, regs, build.scanner_hook)
-	}
+@(private = "file")
+records_scan_concat_stack :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc: runtime.Allocator, keep_block: bool, lent_inout: ^[]tape.Node) -> int {
+	stack: [WALK_LEVELS]Level = ---
+	r.walk_stack = raw_data(stack[:])
+	defer r.walk_stack = nil
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		return record_frame(container_of(r, Records, "records"), S, a)
 	}
 	walk_fn :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, build.scanner_hook)
 	}
+	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, scanner_rewalk(S, LAX), build.default_node_bound, frame, walk_fn, doc_alloc, keep_block, lent_inout)
+}
+
+@(private)
+records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}, keep_block := false, lent_inout: ^[]tape.Node = nil) -> int {
 	n: int
 	if r.framing == .Concatenated && r.opts.pieces == nil {
-		stack: [WALK_LEVELS]Level = ---
-		r.walk_stack = raw_data(stack[:])
-		defer r.walk_stack = nil
-		n = build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, rewalk, node_bound, frame, walk_fn, doc_alloc, keep_block, lent_inout)
+		n = records_scan_concat_stack(r, demand, out, docs, S, LAX, read, caller, doc_alloc, keep_block, lent_inout)
 	} else {
-		n = build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, rewalk, node_bound, frame, walk_fn, doc_alloc, keep_block, lent_inout)
+		frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
+			return record_frame(container_of(r, Records, "records"), S, a)
+		}
+		walk_fn :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+			return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, build.scanner_hook)
+		}
+		n = build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, scanner_rewalk(S, LAX), build.default_node_bound, frame, walk_fn, doc_alloc, keep_block, lent_inout)
 	}
 	for i in 0 ..< n {
-		if out[i].err == nil && docs[i].format != nil {
-			mark_dates(&docs[i])
+		if out[i].err == nil {
+			finish_dates(&docs[i], nil)
 		}
 	}
 	return n
 }
 
-@(private)
+@(private = "file")
 record_frame :: #force_inline proc(r: ^Records, $S: Spec, allocator: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 	get_rules :: #force_inline proc "contextless" () -> ^tape.Rules { return &RULES }
 	open :: proc(r: ^Records, outer, lv: ^Path_Level, object: bool, depth: u64) -> build.Frame_Step {
@@ -237,23 +291,9 @@ frame_open :: proc "contextless" (r: ^Records, lv: ^Path_Level, object: bool, de
 	if at >= n || depth + 1 > tape.read_depth(r.opts) || r.steps <= 1 {
 		return .Other
 	}
-	b := r.src[at]
-	is_fix := (b >= 0x80 && b <= 0x8f) if object else (b >= 0x90 && b <= 0x9f)
-	is_n := (b == 0xde || b == 0xdf) if object else (b == 0xdc || b == 0xdd)
-	if !is_fix && !is_n {
+	arg, hl, ok := read_container_head(r.src, at, object, S)
+	if !ok {
 		return .Other
-	}
-	arg, hl: u64
-	if is_fix {
-		arg, hl = u64(b & 0x0f), 1
-	} else {
-		wlen := arg_width(b)
-		read: bool
-		arg, read = read_arg(r.src, at, wlen)
-		hl = u64(1 + wlen)
-		if !read || (S == .Compact && !compact_container_ok(b, arg)) {
-			return .Other
-		}
 	}
 	pair := u64(object)
 	if arg > (n - at - hl) >> pair {
@@ -310,7 +350,7 @@ frame_key :: proc(r: ^Records, $S: Spec) -> (u64, build.Frame_Step) {
 	return end, .Done
 }
 
-@(private)
+@(private = "file")
 record_walk :: proc(r: ^Records, $S: Spec, $LAX: bool, lo: u64, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> build.Record_Walk {
 	if r.walk_stack != nil {
 		return record_walk_concat(r, S, LAX, lo, h, regs, allocator, ctx, on)
@@ -360,24 +400,10 @@ record_walk_concat :: #force_inline proc(r: ^Records, $S: Spec, $LAX: bool, lo: 
 	}
 	walked.res, walked.tolerated = res, w.tolerated
 	end := res
-	if u8(res) == hook.WALK_STOPPED {
-		none: hook.No_Hooks
-		none_regs: hook.Regs
-		wn: Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)
-		walk_init(&wn, r.src, &none, r.walk_stack, limit, WALK_LEVELS, r.opts)
-		wn.allocator, wn.ctx = allocator, ctx
-		when LAX {
-			wn.steps[0] = steps
-		}
-		wn.depth = min(wn.limit, WALK_LEVELS)
-		end = run(&wn, lo, 0, 0, &none_regs, hook.no_hook)
-		when LAX {
-			end = hook.steps_result(end, wn.steps[0])
-		}
-		if intrinsics.expect(wn.owned, false) {
-			hook.levels_free(&wn)
-		}
-		walked.tolerated ||= wn.tolerated
+	if intrinsics.expect(u8(res) == hook.WALK_STOPPED, false) {
+		var_tol: bool
+		end, var_tol = rewalk_concat_end(r, lo, S, LAX, limit, allocator, ctx)
+		walked.tolerated ||= var_tol
 	}
 	if u8(end) != 0 {
 		_ = binary.item_refused(&r.records, &r.frame, end, &RULES, DETAILS)
@@ -386,4 +412,25 @@ record_walk_concat :: #force_inline proc(r: ^Records, $S: Spec, $LAX: bool, lo: 
 	walked.hi, walked.ok = u64(end) >> 16, true
 	r.pos, r.at = walked.hi, .After
 	return
+}
+
+@(private = "file", cold)
+rewalk_concat_end :: #force_no_inline proc(r: ^Records, lo: u64, $S: Spec, $LAX: bool, limit: u64, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (hook.Walk_Result, bool) {
+	none: hook.No_Hooks
+	none_regs: hook.Regs
+	wn: Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)
+	walk_init(&wn, r.src, &none, r.walk_stack, limit, WALK_LEVELS, r.opts)
+	wn.allocator, wn.ctx = allocator, ctx
+	when LAX {
+		wn.steps[0] = tape.read_steps(r.opts)
+	}
+	wn.depth = min(wn.limit, WALK_LEVELS)
+	end := run(&wn, lo, 0, 0, &none_regs, hook.no_hook)
+	when LAX {
+		end = hook.steps_result(end, wn.steps[0])
+	}
+	if intrinsics.expect(wn.owned, false) {
+		hook.levels_free(&wn)
+	}
+	return end, wn.tolerated
 }

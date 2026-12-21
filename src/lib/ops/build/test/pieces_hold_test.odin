@@ -593,7 +593,7 @@ piece_build_streaming_so_far_and_errors :: proc(t: ^testing.T) {
 	sf_doc, sf_err := build.read_build_pieces(full[:14], &MOCK_FMT, &MOCK_RULES, {pieces = &p_sf}, context.allocator, Stream_Piece, stream_walk_build, build.builder_finish_dups, so_far_fail)
 	testing.expect_value(t, len(sf_doc.nodes), 0)
 	_, sf_is_fault := sf_err.(tape.Fault)
-	testing.expect(t, sf_is_fault)
+	testing.expect(t, sf_is_fault && !p_sf.more && p_sf.open == nil)
 
 	// 3. `so_far` under tight `Budget.memory` fails cleanly with `Exceeded{.Memory}`.
 	p_sfb := tape.Pieces{so_far = true}

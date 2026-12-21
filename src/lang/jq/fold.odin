@@ -116,18 +116,6 @@ emit_foreach_item :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame) {
 			return
 		}
 		env_set(m, run.env, n.patterns[0].slot, x)
-		if n.kind == .Reduce && !run.track && .Native in n.c.flags {
-			state := run.v
-			run.v = query.NULL
-			out, found, us := eval_native_maybe_origin(m, n.c, state, run.env)
-			if us != .Ok {
-				r.sig, r.mode = .Fail, .Ret
-				return
-			}
-			run.v = out if found else query.NULL
-			r.sig, r.mode = .Go, .Ret
-			return
-		}
 		run_fold_update(m, r, run, env_retain(run.env))
 		return
 	}

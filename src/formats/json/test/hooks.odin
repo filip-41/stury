@@ -138,16 +138,11 @@ stop_offset :: proc(src: []u8, tok: tape.Token) -> u64 {
 stops_end_just_past_the_token :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	shapes := [?]string {
-		`{"id":1,"name":"a","ok":true,"n":null,"f":-1.5,"t":[1],"u":{"k":"v"}}`,
-		"{\n  \"id\": 1,\n  \"name\": \"a\",\n  \"ok\": false,\n  \"t\": [],\n  \"u\": {}\n}",
-		`{ "id" : 1 , "name" : "a" , "ok" : true , "u" : { "k" : "v" } }`,
-	}
-	for spec in ([]json.Spec{.Json, .Json5}) {
-		walk := walk_of(.Json) if spec == .Json else walk_of(.Json5)
-		for shape in shapes {
-			text, _ := records(shape, ",", shape, 20)
-			src := transmute([]u8)text
+	for shape in LEARNED_GAP_SHAPES {
+		text, _ := records(shape, ",", shape, 20)
+		src := transmute([]u8)text
+		for spec in ([2]json.Spec{.Json, .Json5}) {
+			walk := walk_of(.Json) if spec == .Json else walk_of(.Json5)
 			whole, err := testkit.probe_run(walk, src, {}, 1 << 12, 1024)
 			defer testkit.probe_end(&whole)
 			if !testing.expectf(t, err == nil, "%v: %v", spec, err) {
@@ -164,18 +159,20 @@ stops_end_just_past_the_token :: proc(t: ^testing.T) {
 	}
 }
 
+@(private)
+LEARNED_GAP_SHAPES := [?]string{
+	`{"id":1,"name":"a","ok":true,"n":null,"f":-1.5,"t":[1],"u":{"k":"v"}}`,
+	"{\n  \"id\": 1,\n  \"name\": \"a\",\n  \"ok\": false,\n  \"n\": null,\n  \"f\": 2,\n  \"t\": [],\n  \"u\": {}\n}",
+	`{ "id" : 1 , "name" : "a" , "ok" : true , "n" : null , "f" : 3 , "t" : [ 1 ] , "u" : { "k" : "v" } }`,
+}
+
 // The hook protocol over records whose gaps and keys the walk has learned, so that the actions, the end of the room
 // and a refused stack come at the keys and values its matched states read.
 @(test)
 json_walks_keep_the_hook_protocol_in_learned_gaps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	shapes := [?]string {
-		`{"id":1,"name":"a","ok":true,"n":null,"f":-1.5,"t":[1],"u":{"k":"v"}}`,
-		"{\n  \"id\": 1,\n  \"name\": \"a\",\n  \"ok\": false,\n  \"t\": [],\n  \"u\": {}\n}",
-		`{ "id" : 1 , "name" : "a" , "ok" : true , "u" : { "k" : "v" } }`,
-	}
-	for shape in shapes {
+	for shape in LEARNED_GAP_SHAPES {
 		// The protocol frees the temporary allocator after each text, so each walk has a text of its own.
 		text, _ := records(shape, ",", shape, 6)
 		testkit.hook_protocol(t, walk_of(.Json), {text})

@@ -1,6 +1,5 @@
 package toml
 
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // TOML's detail of a fault, in `tape.Fault.detail`.
@@ -35,41 +34,33 @@ Detail :: enum u8 {
 }
 
 // TOML's `tape.Rules`, one rule per `Detail` in its order, which names the format whatever the spec.
+#assert(len(Detail) == 26)
 @(private, rodata)
 RULES := tape.Rules{"toml", {
-	{},
-	{"cut_utf8", "Unfinished UTF-8 sequence"},
-	{"invalid_utf8", "Invalid UTF-8"},
-	{"control_char", "Control character"},
-	{"lone_cr", "Carriage return not before a line feed"},
-	{"open_string", "Unfinished string"},
-	{"line_end_in_string", "Line end inside a string"},
-	{"bad_quotes", "Too many quotes before the end of a multi-line string"},
-	{"bad_codepoint", "Escape of a value that is no Unicode scalar"},
-	{"leading_zero", "Leading zero in a number"},
-	{"bad_underscore", "Underscore not between two digits"},
-	{"out_of_range", "Integer does not fit 64 bits"},
-	{"bad_datetime", "Invalid date or time"},
-	{"expected_key", "Expected a key"},
-	{"expected_equals", "Expected ="},
-	{"expected_value", "Expected a value"},
-	{"expected_line_end", "Expected the end of the line"},
-	{"after_value", "Unexpected text after a value"},
-	{"expected_comma", "Expected a comma or a close"},
-	{"expected_close", "Expected a closing bracket"},
-	{"trailing_comma", "Trailing comma in an inline table"},
-	{"redefined_table", "Table defined twice"},
-	{"duplicate_key", "Key defined twice"},
-	{"extends_inline", "Inline table cannot be extended"},
-	{"extends_array", "Array cannot be extended by a header"},
-	{"not_table", "Header through a value that is no table"},
+	int(Detail.None)               = {},
+	int(Detail.Cut_Utf8)           = tape.RULE_CUT_UTF8,
+	int(Detail.Invalid_Utf8)       = tape.RULE_INVALID_UTF8,
+	int(Detail.Control_Char)       = {"control_char", "Control character"},
+	int(Detail.Lone_Cr)            = tape.RULE_LONE_CR,
+	int(Detail.Open_String)        = {"open_string", "Unfinished string"},
+	int(Detail.Line_End_In_String) = {"line_end_in_string", "Line end inside a string"},
+	int(Detail.Bad_Quotes)         = {"bad_quotes", "Too many quotes before the end of a multi-line string"},
+	int(Detail.Bad_Codepoint)      = {"bad_codepoint", "Escape of a value that is no Unicode scalar"},
+	int(Detail.Leading_Zero)       = {"leading_zero", "Leading zero in a number"},
+	int(Detail.Bad_Underscore)     = {"bad_underscore", "Underscore not between two digits"},
+	int(Detail.Out_Of_Range)       = {"out_of_range", "Integer does not fit 64 bits"},
+	int(Detail.Bad_Datetime)       = {"bad_datetime", "Invalid date or time"},
+	int(Detail.Expected_Key)       = {"expected_key", "Expected a key"},
+	int(Detail.Expected_Equals)    = {"expected_equals", "Expected ="},
+	int(Detail.Expected_Value)     = {"expected_value", "Expected a value"},
+	int(Detail.Expected_Line_End)  = {"expected_line_end", "Expected the end of the line"},
+	int(Detail.After_Value)        = {"after_value", "Unexpected text after a value"},
+	int(Detail.Expected_Comma)     = {"expected_comma", "Expected a comma or a close"},
+	int(Detail.Expected_Close)     = {"expected_close", "Expected a closing bracket"},
+	int(Detail.Trailing_Comma)     = {"trailing_comma", "Trailing comma in an inline table"},
+	int(Detail.Redefined_Table)    = {"redefined_table", "Table defined twice"},
+	int(Detail.Duplicate_Key)      = {"duplicate_key", "Key defined twice"},
+	int(Detail.Extends_Inline)     = {"extends_inline", "Inline table cannot be extended"},
+	int(Detail.Extends_Array)      = {"extends_array", "Array cannot be extended by a header"},
+	int(Detail.Not_Table)          = {"not_table", "Header through a value that is no table"},
 }}
-
-// A scanner's verdict on what it read, a walk result: 0 for none, else the fault.
-@(private)
-Verdict :: hook.Walk_Result
-
-@(private)
-bad :: #force_inline proc "contextless" (at: int, kind: tape.Fault_Kind, detail: Detail) -> Verdict {
-	return hook.walk_result(u64(at), u8(kind), u8(detail))
-}

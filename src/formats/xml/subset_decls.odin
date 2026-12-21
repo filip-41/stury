@@ -301,11 +301,12 @@ entity_declaration :: proc "contextless" (d: ^Dtd, p, end: [^]u8, stored: bool) 
 			e.flags += {.Stored}
 		}
 	}
-	if kind == .General {
+	if kind == .General && d.undeclared_refs > 0 {
 		// Re-measure any entity measured earlier in the subset that saw an undeclared reference, now that a new entity exists.
 		for &prev in d.entities {
 			if .Undeclared_Ref in prev.flags {
 				prev.flags -= {.Measured} + REFERENCE_FLAGS
+				d.undeclared_refs -= 1
 			}
 		}
 	}

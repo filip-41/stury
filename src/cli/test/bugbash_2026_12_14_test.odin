@@ -48,10 +48,16 @@ bugbash_fmt_yaml_separators_and_range_guard :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.has_prefix(string(raw2), "---"), string(raw2))
 	}
 
-	// 4. `fmt --range` on YAML with a key anchor/tag must be refused by the YAML fact-loss guard.
+	// 4. `fmt --range` preserves an untouched top-level key anchor verbatim, and refuses when formatting a container would drop an inner key anchor.
 	yc := write_tmp_file(t, dir, "commented.yaml", transmute([]u8)string("&k a: 1\nb: 2\n")); defer delete(yc)
 	{
 		r := invoke({"fmt", "--range", "1:1-1:8", yc}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "&k a: 1\nb: 2\n")
+	}
+	yd := write_tmp_file(t, dir, "inner_anchor.yaml", transmute([]u8)string("a: {&k x: 1, y: 2}\nb: 2\n")); defer delete(yd)
+	{
+		r := invoke({"fmt", "--range", "1:4-1:19", yd}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
 		testing.expect(t, strings.contains(r.stderr, "YAML formatting would drop"), r.stderr)
 	}

@@ -42,7 +42,7 @@ query_types_to_tape_kinds :: proc "contextless" (mask: bit_set[query.Type]) -> (
 	return
 }
 
-@(private = "file")
+@(private)
 is_type_call :: proc "contextless" (n: ^Node) -> bool {
 	return n != nil && n.kind == .Call && n.ref.kind == .None && n.builtin != nil && n.builtin.fn == v_type && len(n.args) == 0
 }
@@ -654,11 +654,12 @@ paths_emit_current :: proc(m: ^Machine, sink: ^Frame, limit_frame: ^Count_Frame,
 }
 
 @(private = "file")
-Paths_Frame_Kind :: enum u8 { Node_Arr, Node_Obj, Cur_Arr, Cur_Obj }
+Walk_Level_Kind :: enum u8 { Node_Arr, Node_Obj, Cur_Arr, Cur_Obj }
 
 @(private = "file")
-Paths_Frame :: struct {
-	kind:    Paths_Frame_Kind,
+Walk_Level :: struct {
+	kind:    Walk_Level_Kind,
+	started: bool,
 	src:     query.Value,
 	idx:     int,
 	d:       ^query.Doc_Block,
@@ -668,19 +669,20 @@ Paths_Frame :: struct {
 }
 
 @(private = "file")
-drop_paths_frame :: proc(h: ^query.Heap, fr: ^Paths_Frame) {
+drop_walk_level :: proc(h: ^query.Heap, fr: ^Walk_Level) {
 	if fr.kind == .Cur_Arr || fr.kind == .Cur_Obj {
 		query.cursor_close(&fr.cur)
 	}
 	query.release(h, fr.src)
+	fr.src = query.ABSENT
 }
 
 @(private = "file")
-paths_push_cursor :: proc(h: ^query.Heap, stack: ^[dynamic]Paths_Frame, v: query.Value, ct: query.Type) -> (pushed: bool, sig: Signal) {
+level_push_cursor :: proc(h: ^query.Heap, stack: ^[dynamic]Walk_Level, v: query.Value, ct: query.Type) -> (pushed: bool, sig: Signal) {
 	c, cs := query.cursor_open(h, v)
 	if cs != .Ok { query.release(h, v); return false, .Fail }
 	if h.tainted { query.cursor_close(&c); query.release(h, v); return false, .Taint }
-	if _, aerr := append(stack, Paths_Frame{kind = .Cur_Arr if ct == .Array else .Cur_Obj, src = v, cur = c}); aerr != nil {
+	if _, aerr := append(stack, Walk_Level{kind = .Cur_Arr if ct == .Array else .Cur_Obj, src = v, cur = c}); aerr != nil {
 		query.cursor_close(&c)
 		query.release(h, v)
 		_ = query.fail_memory(h)
@@ -690,7 +692,7 @@ paths_push_cursor :: proc(h: ^query.Heap, stack: ^[dynamic]Paths_Frame, v: query
 }
 
 @(private = "file")
-paths_push_node_container :: proc(h: ^query.Heap, stack: ^[dynamic]Paths_Frame, d: ^query.Doc_Block, at: tape.Node_Index, owned_src := query.ABSENT) -> (pushed: bool, sig: Signal) #no_bounds_check {
+paths_push_node_container :: proc(h: ^query.Heap, stack: ^[dynamic]Walk_Level, d: ^query.Doc_Block, at: tape.Node_Index, owned_src := query.ABSENT) -> (pushed: bool, sig: Signal) #no_bounds_check {
 	node := d.doc.nodes[at]
 	if node.n <= 1 {
 		query.release(h, owned_src)
@@ -704,7 +706,7 @@ paths_push_node_container :: proc(h: ^query.Heap, stack: ^[dynamic]Paths_Frame, 
 		if os != .Ok { query.release(h, owned_src); return false, .Fail }
 	}
 	if once {
-		if _, aerr := append(stack, Paths_Frame{
+		if _, aerr := append(stack, Walk_Level{
 			kind = .Node_Arr if node.kind == .Array else .Node_Obj,
 			src = owned_src, d = d, next_at = at + 1, end = end,
 		}); aerr != nil {
@@ -719,11 +721,11 @@ paths_push_node_container :: proc(h: ^query.Heap, stack: ^[dynamic]Paths_Frame, 
 		d.rc += 1
 		v = {p = d, n = u32(at), kind = .Node, held = true}
 	}
-	return paths_push_cursor(h, stack, v, .Object)
+	return level_push_cursor(h, stack, v, .Object)
 }
 
 @(private = "file")
-paths_push_container :: proc(h: ^query.Heap, stack: ^[dynamic]Paths_Frame, v: query.Value) -> (pushed: bool, sig: Signal) #no_bounds_check {
+paths_push_container :: proc(h: ^query.Heap, stack: ^[dynamic]Walk_Level, v: query.Value) -> (pushed: bool, sig: Signal) #no_bounds_check {
 	ct := query.type_of(v)
 	if ct != .Array && ct != .Object {
 		query.release(h, v)
@@ -739,7 +741,7 @@ paths_push_container :: proc(h: ^query.Heap, stack: ^[dynamic]Paths_Frame, v: qu
 		query.release(h, v)
 		return false, .Go
 	}
-	return paths_push_cursor(h, stack, v, ct)
+	return level_push_cursor(h, stack, v, ct)
 }
 
 // Fast native iterative `paths` / `paths(f)` when `paths` is prelude, `!r.track`, and `r.k` is
@@ -790,13 +792,13 @@ eval_paths_fast :: proc(m: ^Machine, r: ^Regs, n: ^Node) -> bool #no_bounds_chec
 		m.out_count += u64(tally_acc)
 	}
 
-	stack := make([dynamic]Paths_Frame, 0, 16, h.allocator)
+	stack := make([dynamic]Walk_Level, 0, 16, h.allocator)
 	path_keys: [dynamic]query.Value
 	if !tally_only {
 		path_keys = make([dynamic]query.Value, 0, 16, h.allocator)
 	}
 	defer {
-		for &fr in stack { drop_paths_frame(h, &fr) }
+		for &fr in stack { drop_walk_level(h, &fr) }
 		delete(stack)
 		for pk in path_keys { query.release(h, pk) }
 		delete(path_keys)
@@ -880,7 +882,7 @@ eval_paths_fast :: proc(m: ^Machine, r: ^Regs, n: ^Node) -> bool #no_bounds_chec
 		}
 
 		if done {
-			drop_paths_frame(h, fr)
+			drop_walk_level(h, fr)
 			pop(&stack)
 			if !tally_only && len(path_keys) > 0 { query.release(h, pop(&path_keys)) }
 			continue
@@ -939,45 +941,21 @@ eval_paths_fast :: proc(m: ^Machine, r: ^Regs, n: ^Node) -> bool #no_bounds_chec
 
 // ---- Native streaming VM frame for `tostream` (O(D) memory)
 
-@(private = "file")
-Tostream_Level_Kind :: enum u8 { Node_Arr, Node_Obj, Cur_Arr, Cur_Obj }
-
-@(private = "file")
-Tostream_Level :: struct {
-	kind:    Tostream_Level_Kind,
-	started: bool,
-	src:     query.Value,
-	idx:     int,
-	d:       ^query.Doc_Block,
-	next_at: tape.Node_Index,
-	end:     tape.Node_Index,
-	cur:     query.Cursor,
-}
-
 @(private)
 Tostream_Frame :: struct {
 	using frame: Frame,
 	stepped:     bool,
 	tally_only:  bool,
 	length_only: bool,
-	levels:      [dynamic]Tostream_Level,
+	levels:      [dynamic]Walk_Level,
 	path_keys:   [dynamic]query.Value,
-}
-
-@(private = "file")
-drop_tostream_level :: proc(h: ^query.Heap, lvl: ^Tostream_Level) {
-	if lvl.kind == .Cur_Arr || lvl.kind == .Cur_Obj {
-		query.cursor_close(&lvl.cur)
-	}
-	query.release(h, lvl.src)
-	lvl.src = query.ABSENT
 }
 
 @(private)
 drop_tostream :: proc(m: ^Machine, f: ^Tostream_Frame) {
 	h := m.h
 	for &lvl in f.levels {
-		drop_tostream_level(h, &lvl)
+		drop_walk_level(h, &lvl)
 	}
 	delete(f.levels)
 	f.levels = nil
@@ -1060,30 +1038,6 @@ make_tostream_length_stub :: proc(m: ^Machine, has_val: bool, val: query.Value) 
 }
 
 @(private = "file")
-tostream_push_cursor :: proc(h: ^query.Heap, levels: ^[dynamic]Tostream_Level, v: query.Value, ct: query.Type) -> (pushed: bool, sig: Signal) {
-	c, cs := query.cursor_open(h, v)
-	if cs != .Ok {
-		query.release(h, v)
-		return false, .Fail
-	}
-	if h.tainted {
-		query.cursor_close(&c)
-		query.release(h, v)
-		return false, .Taint
-	}
-	if _, aerr := append(levels, Tostream_Level{
-		kind = .Cur_Arr if ct == .Array else .Cur_Obj,
-		src = v, cur = c,
-	}); aerr != nil {
-		query.cursor_close(&c)
-		query.release(h, v)
-		_ = query.fail_memory(h)
-		return false, .Fail
-	}
-	return true, .Go
-}
-
-@(private = "file")
 tostream_is_leaf_or_empty :: #force_inline proc(h: ^query.Heap, v: query.Value) -> bool #no_bounds_check {
 	ct := query.type_of(v)
 	if ct != .Array && ct != .Object {
@@ -1101,7 +1055,7 @@ tostream_is_leaf_or_empty :: #force_inline proc(h: ^query.Heap, v: query.Value) 
 
 // Pushes `v` onto `levels` if it is a container to descend into (taking ownership of `v` iff `pushed || sig != .Go`).
 @(private = "file")
-tostream_push_container :: proc(h: ^query.Heap, levels: ^[dynamic]Tostream_Level, v: query.Value) -> (pushed: bool, sig: Signal) #no_bounds_check {
+tostream_push_container :: proc(h: ^query.Heap, levels: ^[dynamic]Walk_Level, v: query.Value) -> (pushed: bool, sig: Signal) #no_bounds_check {
 	if tostream_is_leaf_or_empty(h, v) {
 		return false, .Go
 	}
@@ -1122,7 +1076,7 @@ tostream_push_container :: proc(h: ^query.Heap, levels: ^[dynamic]Tostream_Level
 				}
 			}
 			if once {
-				if _, aerr := append(levels, Tostream_Level{
+				if _, aerr := append(levels, Walk_Level{
 					kind = .Node_Arr if node.kind == .Array else .Node_Obj,
 					src = v, d = d, next_at = at + 1, end = end,
 				}); aerr != nil {
@@ -1132,20 +1086,10 @@ tostream_push_container :: proc(h: ^query.Heap, levels: ^[dynamic]Tostream_Level
 				}
 				return true, .Go
 			}
-			return tostream_push_cursor(h, levels, v, .Object)
+			return level_push_cursor(h, levels, v, .Object)
 		}
 	}
-	return tostream_push_cursor(h, levels, v, ct)
-}
-
-@(private = "file")
-tostream_vpath :: #force_inline proc(m: ^Machine, ev: query.Value, track, stepped: bool) -> query.Value {
-	if !track {
-		return query.ABSENT
-	}
-	xm := query.retain(ev)
-	xm.mark = NOT_PATH_STEPPED if stepped else NOT_PATH
-	return xm
+	return level_push_cursor(h, levels, v, ct)
 }
 
 @(private)
@@ -1172,7 +1116,7 @@ start_tostream :: proc(m: ^Machine, r: ^Regs) #no_bounds_check {
 			r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
 			return
 		}
-		r.v, r.vpath, r.mode = ev, tostream_vpath(m, ev, track, prev_stepped), .Emit
+		r.v, r.vpath, r.mode = ev, not_path_marker(m, ev, {mark = NOT_PATH_STEPPED} if prev_stepped else query.ABSENT) if track else query.ABSENT, .Emit
 		return
 	}
 
@@ -1189,7 +1133,7 @@ start_tostream :: proc(m: ^Machine, r: ^Regs) #no_bounds_check {
 	f.tally_only = tally_only
 	f.length_only = length_only
 	alloc := query.heap_allocator(h)
-	levels, lerr := make([dynamic]Tostream_Level, 0, 16, alloc)
+	levels, lerr := make([dynamic]Walk_Level, 0, 16, alloc)
 	if lerr != nil {
 		query.release(h, root)
 		pop_frame(m)
@@ -1336,7 +1280,7 @@ resume_tostream :: proc(m: ^Machine, r: ^Regs, f: ^Tostream_Frame, steps: ^int) 
 				empty_src = lvl.src
 				lvl.src = query.ABSENT
 			}
-			drop_tostream_level(h, lvl)
+			drop_walk_level(h, lvl)
 			pop(&f.levels)
 
 			ev := query.NULL
@@ -1361,7 +1305,7 @@ resume_tostream :: proc(m: ^Machine, r: ^Regs, f: ^Tostream_Frame, steps: ^int) 
 				drop_tostream(m, f)
 				pop_frame(m)
 			}
-			r.v, r.vpath, r.k, r.mode = ev, tostream_vpath(m, ev, ftrack, fstep), fk, .Emit
+			r.v, r.vpath, r.k, r.mode = ev, not_path_marker(m, ev, {mark = NOT_PATH_STEPPED} if fstep else query.ABSENT) if ftrack else query.ABSENT, fk, .Emit
 			return
 		}
 
@@ -1405,7 +1349,7 @@ resume_tostream :: proc(m: ^Machine, r: ^Regs, f: ^Tostream_Frame, steps: ^int) 
 			r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
 			return
 		}
-		r.v, r.vpath, r.k, r.mode = ev, tostream_vpath(m, ev, f.track, f.stepped), f.k, .Emit
+		r.v, r.vpath, r.k, r.mode = ev, not_path_marker(m, ev, {mark = NOT_PATH_STEPPED} if f.stepped else query.ABSENT) if f.track else query.ABSENT, f.k, .Emit
 		return
 	}
 }

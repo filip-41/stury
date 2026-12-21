@@ -94,7 +94,7 @@ check_bytes_schema :: proc(
 		if n_fk > 0 { res.valid = false }
 		if fk_oom {
 			res.valid = false
-			if res.err.kind == .None { res.err = {kind = .No_Memory} }
+			res.err = {kind = .No_Memory}
 		}
 	}
 
@@ -106,14 +106,7 @@ check_bytes_schema :: proc(
 			case .No_Memory:
 				walk_err = runtime.Allocator_Error.Out_Of_Memory
 			case .Exceeded:
-				ek := tape.Budget_Kind.Memory
-				switch res.err.expected {
-				case "steps":     ek = .Steps
-				case "depth":     ek = .Depth
-				case "nodes":     ek = .Nodes
-				case "expansion": ek = .Expansion
-				}
-				walk_err = tape.Exceeded{at = res.err.at, kind = ek}
+				walk_err = tape.Exceeded{at = res.err.at, kind = .Memory}
 			case .Bad_Option:
 				walk_err = tape.Bad_Option{res.err.keyword}
 			}
@@ -178,11 +171,7 @@ check_bytes_schema :: proc(
 	}
 	if len(entries) > 0 {
 		local_lidx: tape.Line_Index
-		use_lidx := lidx
-		if use_lidx == nil {
-			local_lidx = tape.Line_Index{allocator = alloc}
-			use_lidx = &local_lidx
-		}
+		use_lidx := ensure_line_index(lidx, &local_lidx, alloc)
 		defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
 		rs: Redact_Spans
 		if !e.binary && len(o.redact_paths) > 0 && len(psrc) > 0 {

@@ -629,13 +629,15 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	hcldoc, hclerr := hcl.build(transmute([]u8)hcl_src, .Hcl)
 	testing.expect_value(t, hclerr, tape.Error(nil))
 	defer tape.destroy(&hcldoc)
-	want_hcl, _, hw1 := hcl.write(&hcldoc, .Hcl)
+	want_hcl, d1, hw1 := hcl.write(&hcldoc, .Hcl)
 	testing.expect_value(t, hw1, write.Error(nil))
+	testing.expect_value(t, d1, tape.Facts{})
 	defer delete(want_hcl)
 	hclld := must_save_load(t, &hcldoc, {preserve_styles = true})
 	defer bstury.destroy(&hclld)
-	got_hcl, _, hw2 := hcl.write(&hclld.document, .Hcl)
+	got_hcl, d2, hw2 := hcl.write(&hclld.document, .Hcl)
 	testing.expect_value(t, hw2, write.Error(nil))
+	testing.expect_value(t, d2, tape.Facts{})
 	defer delete(got_hcl)
 	testing.expect_value(t, string(got_hcl), string(want_hcl))
 
@@ -670,4 +672,47 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	testing.expect_value(t, decerr, tape.Error(nil))
 	defer tape.destroy(&decdoc)
 	roundtrip_check_json(t, &decdoc, {})
+
+	// 10. Multi-doc tiny NDJSON stream with Zstd compresses the whole body (directory + blocks) and reports `.Zstd`.
+	samples := [4]string{
+		`{"id":0,"name":"alice","role":"admin","ok":true}`,
+		`{"id":1,"name":"bob","role":"user","ok":false}`,
+		`{"id":2,"name":"carol","role":"user","ok":true}`,
+		`{"id":3,"name":"dave","role":"guest","ok":true}`,
+	}
+	base_docs: [len(samples)]tape.Document
+	defer for &bd in base_docs { tape.destroy(&bd) }
+	src_bytes := 0
+	for s, i in samples {
+		base_docs[i], _ = json.build(transmute([]u8)s)
+		src_bytes += len(s) + 1
+	}
+	N_DOCS :: 2000
+	src_bytes = (src_bytes * N_DOCS) / len(samples)
+	ndocs := make([]tape.Document, N_DOCS)
+	defer delete(ndocs)
+	for i in 0 ..< N_DOCS { ndocs[i] = base_docs[i % len(samples)] }
+	raw_nd, rne := bstury.save_documents(ndocs, {origin_framing = .Lines})
+	testing.expect_value(t, rne.kind, bstury.Error_Kind.None)
+	defer delete(raw_nd)
+	z_nd, zne := bstury.save_documents(ndocs, {compression = .Zstd, origin_framing = .Lines})
+	testing.expect_value(t, zne.kind, bstury.Error_Kind.None)
+	defer delete(z_nd)
+	zinfo, zpe := bstury.peek(z_nd)
+	testing.expect_value(t, zpe.kind, bstury.Error_Kind.None)
+	testing.expect_value(t, zinfo.codec, bstury.Compression.Zstd)
+	testing.expectf(t, len(z_nd) * 4 < len(raw_nd) && len(z_nd) < src_bytes, "expected whole-body zstd win: src=%d raw=%d zstd=%d", src_bytes, len(raw_nd), len(z_nd))
+	testing.expect_value(t, bstury.validate(z_nd), tape.Error(nil))
+	zstream, zse := bstury.load_documents(z_nd)
+	testing.expect_value(t, zse.kind, bstury.Error_Kind.None)
+	defer bstury.destroy(&zstream)
+	testing.expect_value(t, len(zstream.docs), N_DOCS)
+	for idx in ([3]u32{0, 1234, N_DOCS - 1}) {
+		one, oerr := bstury.load_document_at(z_nd, idx)
+		testing.expect_value(t, oerr.kind, bstury.Error_Kind.None)
+		got, _, _ := json.write(&one.document)
+		testing.expect_value(t, string(got), samples[int(idx) % len(samples)])
+		delete(got)
+		bstury.destroy(&one)
+	}
 }

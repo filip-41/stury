@@ -49,7 +49,9 @@ Eval_Ctx :: struct {
 	max_embed_depth: u8,
 	keep_origins:    bool,
 	permissive:      bool,
-	saw_str_num_cmp: bool,
+	saw_str_num_cmp:    bool,
+	has_str_param:      bool,
+	param_str_num_mask: u64,
 	embed_host:      ^query.Embed_Host,
 	end:             query.Run_End,
 	err_msg:         string,
@@ -59,6 +61,13 @@ Eval_Ctx :: struct {
 @(private)
 eval_ctx_init :: proc(ec: ^Eval_Ctx, prog: ^Program, h: ^query.Heap, opts: Eval_Options, aux: []Aux_Table = nil) {
 	raw_depth := int(opts.budget.depth) if opts.budget.depth > 0 else query.depth_limit(h)
+	has_str_param := false
+	for pv in opts.params {
+		if query.type_of(pv.value) == .String {
+			has_str_param = true
+			break
+		}
+	}
 	ec^ = {
 		prog            = prog,
 		h               = h,
@@ -70,6 +79,7 @@ eval_ctx_init :: proc(ec: ^Eval_Ctx, prog: ^Program, h: ^query.Heap, opts: Eval_
 		max_embed_depth = opts.max_embed_depth,
 		keep_origins    = opts.keep_origins,
 		permissive      = prog != nil && prog.permissive,
+		has_str_param   = has_str_param,
 		embed_host      = opts.embed_host,
 		end             = .Done,
 	}
@@ -211,26 +221,10 @@ eval_predicate :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (tb: Tri_Bool, ok: bool) {
 
 			#partial switch e.binary_op {
 			case .And:
-				la := eval_predicate(ec, e.a) or_return
-				if la == .False {
-					return .False, true
-				}
-				lb := eval_predicate(ec, e.b) or_return
-				if lb == .False {
-					return .False, true
-				}
-				return (.True if (la == .True && lb == .True) else .Unknown), true
+				return kleene_eval(ec, e.a, e.b, .False, .True)
 
 			case .Or:
-				la := eval_predicate(ec, e.a) or_return
-				if la == .True {
-					return .True, true
-				}
-				lb := eval_predicate(ec, e.b) or_return
-				if lb == .True {
-					return .True, true
-				}
-				return (.False if (la == .False && lb == .False) else .Unknown), true
+				return kleene_eval(ec, e.a, e.b, .True, .False)
 
 			case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
 				h := ec.h
@@ -241,14 +235,16 @@ eval_predicate :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (tb: Tri_Bool, ok: bool) {
 				if is_sql_null(lv) || is_sql_null(rv) {
 					return .Unknown, true
 				}
+				if ec.has_str_param && (e.a.kind == .Param || e.b.kind == .Param) {
+					note_param_str_num_cmp(ec, e.a, e.b, lv, rv)
+				}
 				if e.binary_op == .Eq || e.binary_op == .Ne {
 					eq, est := sql_equal(h, lv, rv, &ec.saw_str_num_cmp)
 					if est != .Ok {
 						_, _ = ec_fail_heap(ec)
 						return .False, false
 					}
-					matched := eq if e.binary_op == .Eq else !eq
-					return (.True if matched else .False), true
+					return (.True if (eq if e.binary_op == .Eq else !eq) else .False), true
 				}
 				cmp, valid, cst := sql_compare_non_null(h, lv, rv, &ec.saw_str_num_cmp)
 				if cst != .Ok {
@@ -258,14 +254,7 @@ eval_predicate :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (tb: Tri_Bool, ok: bool) {
 				if !valid {
 					return .Unknown, true
 				}
-				matched: bool
-				#partial switch e.binary_op {
-				case .Lt: matched = cmp < 0
-				case .Le: matched = cmp <= 0
-				case .Gt: matched = cmp > 0
-				case .Ge: matched = cmp >= 0
-				}
-				return (.True if matched else .False), true
+				return (.True if cmp_matched(e.binary_op, cmp) else .False), true
 			}
 		}
 	}
@@ -279,6 +268,30 @@ eval_predicate :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (tb: Tri_Bool, ok: bool) {
 		return .False, false
 	}
 	return to_tri_bool(ec.h, v), true
+}
+
+@(private)
+note_param_str_num_cmp :: proc "contextless" (ec: ^Eval_Ctx, a, b: ^Expr, lv, rv: query.Value) {
+	mark :: proc "contextless" (ec: ^Eval_Ctx, name: string) {
+		for pv, i in ec.params {
+			if !pv.is_aux && pv.name == name {
+				if i < 64 { ec.param_str_num_mask |= u64(1) << u64(i) }
+				return
+			}
+		}
+		for pv, i in ec.params {
+			if pv.is_aux && pv.name == name {
+				if i < 64 { ec.param_str_num_mask |= u64(1) << u64(i) }
+				return
+			}
+		}
+	}
+	ta, tb := query.type_of(lv), query.type_of(rv)
+	if ta == .String && tb == .Number && a != nil && a.kind == .Param {
+		mark(ec, a.param_name)
+	} else if tb == .String && ta == .Number && b != nil && b.kind == .Param {
+		mark(ec, b.param_name)
+	}
 }
 
 // Evaluates `e` and returns an owned `query.Value` (caller MUST release).

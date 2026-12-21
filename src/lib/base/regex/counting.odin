@@ -557,7 +557,7 @@ next_start :: proc(st: ^Starts, re: ^Regex, s: string, budget: ^Step_Budget = ni
 		if !advance_window(st, re.opt, s, budget) {
 			break
 		}
-		at := skip_head(re.head, s, st.at, budget, true)
+		at := skip_head(re.head, s, st.at, budget)
 		if at < 0 {
 			return len(s) + 1
 		}

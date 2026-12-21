@@ -1,6 +1,5 @@
 package ini
 
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // INI fault details carried in `tape.Fault.detail` and described by `RULES`.
@@ -26,8 +25,8 @@ Detail :: enum u8 {
 @(private, rodata)
 RULES := tape.Rules{"ini", {
 	{},
-	{"cut_utf8", "Unfinished UTF-8 sequence"},
-	{"invalid_utf8", "Invalid UTF-8"},
+	tape.RULE_CUT_UTF8,
+	tape.RULE_INVALID_UTF8,
 	{"control_char", "Control character"},
 	{"open_section", "Unclosed section header"},
 	{"empty_section", "Empty section name"},
@@ -40,11 +39,3 @@ RULES := tape.Rules{"ini", {
 	{"after_value", "Unexpected text after closing quote"},
 	{"duplicate_key", "Duplicate key"},
 }}
-
-@(private)
-Verdict :: hook.Walk_Result
-
-@(private)
-bad :: #force_inline proc "contextless" (at: int, kind: tape.Fault_Kind, detail: Detail) -> Verdict {
-	return hook.walk_result(u64(at), u8(kind), u8(detail))
-}

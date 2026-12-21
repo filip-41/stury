@@ -57,6 +57,24 @@ enum_key :: proc(b: ^strings.Builder, kind: tape.Kind, text: string) -> bool {
 	return false
 }
 
+// Reports whether every encoded key in `l.enum_keys` matches one of the kinds allowed by `l.kinds`.
+@(require_results)
+enum_keys_fit_kinds :: proc "contextless" (l: ^Leaf) -> bool {
+	if l.kinds == EVERY_KIND { return true }
+	for k in l.enum_keys {
+		if len(k) == 0 { return false }
+		switch k[0] {
+		case 's':      if .String not_in l.kinds { return false }
+		case 'b':      if .Bytes not_in l.kinds { return false }
+		case 't', 'f': if .Bool not_in l.kinds { return false }
+		case 'z':      if .Null not_in l.kinds { return false }
+		case 'n':      if .Number not_in l.kinds { return false }
+		case:          return false
+		}
+	}
+	return true
+}
+
 @(private = "file", require_results)
 build_number_key :: proc(buf: []u8, text: string, scratch: runtime.Allocator) -> (b: strings.Builder, heap: bool, st: tape.Text_Decode_Status) {
 	b = strings.builder_from_bytes(buf)
@@ -159,11 +177,8 @@ operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocat
 	if status != .Ok { return "", status }
 	#partial switch k {
 	case .String, .Bytes:
-		out, merr := make([]u8, 1 + len(text), allocator)
-		if merr != nil || len(out) != 1 + len(text) {
-			delete(out, allocator)
-			return "", .Out_Of_Memory
-		}
+		out, merr := make_slice_checked(u8, 1 + len(text), allocator)
+		if merr != nil { return "", .Out_Of_Memory }
 		out[0] = 's' if k == .String else 'b'
 		copy(out[1:], text)
 		return string(out), .Ok
@@ -176,11 +191,8 @@ operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocat
 		if cerr != nil { return "", .Out_Of_Memory }
 		return cp, .Ok
 	case .True, .False, .Null:
-		out, merr := make([]u8, 1, allocator)
-		if merr != nil || len(out) != 1 {
-			delete(out, allocator)
-			return "", .Out_Of_Memory
-		}
+		out, merr := make_slice_checked(u8, 1, allocator)
+		if merr != nil { return "", .Out_Of_Memory }
 		out[0] = 't' if k == .True else ('f' if k == .False else 'z')
 		return string(out), .Ok
 	}

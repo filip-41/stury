@@ -37,6 +37,9 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 	if .Held in doc.flags {
 		return 0, false
 	}
+	if doc.nodes[at].spelling & tape.CONTAINER_PARTIAL != 0 {
+		return partial_close_end(doc.src, doc.nodes[at].lo)
+	}
 	last := at + tape.Node_Index(doc.nodes[at].n) - 1
 	t := doc.nodes[last]
 	end := t.lo + u64(t.n)
@@ -51,6 +54,8 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 	if doc.format.id != ID || end >= u64(len(doc.src)) || doc.src[end] != 0xFF {
 		return end, true
 	}
+	// Nested indefinite `.Cbor` containers walk down child chains (O(depth × width)) because the 16-byte `Node`
+	// holds no break count; definite containers and non-`.Cbor` specs exit O(1) above.
 	breaks: u64
 	x := at
 	for {
@@ -62,18 +67,24 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 		if x == last {
 			break
 		}
-		// The child whose subtree holds `last` is the last child.
-		k := x + 1
-		for {
-			after := tape.node_after(doc, k)
-			if after > last {
-				break
-			}
-			k = after
-		}
-		x = k
+		x = tape.last_child(doc, x)
 	}
 	return end + breaks, true
+}
+
+@(private = "file", cold)
+partial_close_end :: #force_no_inline proc "contextless" (src: []u8, lo: u64) -> (u64, bool) {
+	if lo >= u64(len(src)) {
+		return 0, false
+	}
+	context = {}
+	st: Pass(.Cbor, false, false)
+	pass_start(&st, lo)
+	res := pass_run(src, .Cbor, false, false, &st, u64(len(src)), STOP_AT_ITEM = false)
+	if res == .Ended && st.d == 0 && st.i > lo {
+		return st.i, true
+	}
+	return 0, false
 }
 
 // CBOR's detail of a fault's kind, in `tape.Fault.detail`.

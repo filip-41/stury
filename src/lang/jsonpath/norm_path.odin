@@ -65,20 +65,6 @@ append_norm_index :: #force_inline proc(b: ^strings.Builder, idx: i64) -> runtim
 
 @(private, require_results)
 append_norm_name :: #force_inline proc(b: ^strings.Builder, name: string) -> runtime.Allocator_Error {
-	if name_is_plain(name) {
-		n := len(name)
-		ensure_path_room(b, n + 4) or_return
-		cur_len := len(b.buf)
-		non_zero_resize(&b.buf, cur_len + n + 4)
-		#no_bounds_check {
-			b.buf[cur_len] = '['
-			b.buf[cur_len + 1] = '\''
-			copy(b.buf[cur_len + 2:], name)
-			b.buf[cur_len + 2 + n] = '\''
-			b.buf[cur_len + 3 + n] = ']'
-		}
-		return nil
-	}
 	return append_norm_name_escaped(b, name)
 }
 

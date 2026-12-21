@@ -14,9 +14,6 @@ import "stury:formats/parquet"
 // - `exec_columnar_records`: RowGroup/RecordBatch fan-out with predicate pushdown (Parquet zone-map stats + row pre-filter).
 
 @(private = "file")
-MAX_COL_PREDS :: 16
-
-@(private = "file")
 to_col_preds :: proc "contextless" (preds: []query.Column_Pred, out: []tape.Col_Pred, allow_strict_ci := false) -> (res: []tape.Col_Pred, all_ok: bool) {
 	n := 0
 	all_ok = true
@@ -503,12 +500,12 @@ exec_columnar_records :: proc(
 		return {}, true, false
 	}
 
-	preds_buf: [MAX_COL_PREDS]tape.Col_Pred
+	preds_buf: [tape.MAX_PUSHED_PREDS]tape.Col_Pred
 	col_filter: tape.Col_Filter
 	col_filter_ptr: ^tape.Col_Filter
 	// Fused agg filter: unlike the generic pushdown above, strict/ci preds are
 	// included; the agg scan falls back unless every pred resolves exactly.
-	agg_preds_buf: [MAX_COL_PREDS]tape.Col_Pred
+	agg_preds_buf: [tape.MAX_PUSHED_PREDS]tape.Col_Pred
 	agg_filter: tape.Col_Filter
 	agg_filter_ptr: ^tape.Col_Filter
 	has_preds := false
@@ -962,7 +959,6 @@ exec_columnar_records :: proc(
 						record_index = rec_idx,
 						lo           = r_info.lo,
 						hi           = r_info.hi,
-						key          = r_info.key,
 					}
 					eval_err := j.eval(wctx^, &doc_val, meta, Emitter{fn = coarse_emit_fn, data = ec})
 					if slot.err == .No_Memory { return }

@@ -1,5 +1,6 @@
 package stury
 
+import "base:intrinsics"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -10,13 +11,14 @@ import "stury:lang/sql"
 
 @(private = "file")
 sql_bridge_sink :: proc(d: rawptr, val: query.Value) -> bool {
-	b := (^Eval_Bridge)(d)
-	defer query.release(&b.w.h, val)
-	if err := emit_bridge_value(b.w, val, b.meta, b.emit); err != .None {
-		b.err = err
-		return false
-	}
-	return true
+	return eval_bridge_sink(d, val, "", false)
+}
+
+@(private = "file")
+set_sql_worker_err :: proc(w: ^Query_Worker, qerr: Query_Error, msg, fallback: string) {
+	w.err_query_kind = qerr
+	if w.err_msg != "" { delete(w.err_msg, w.alloc) }
+	w.err_msg = strings.clone(msg if msg != "" else fallback, w.alloc)
 }
 
 @(private)
@@ -41,10 +43,7 @@ finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: query.Run_End, bridge_err:
 					cur_w.err_query_kind = .Exceeded if s.budget.memory > 0 else .No_Memory
 					return .No_Memory
 				}
-				if cur_w.err_msg != "" { delete(cur_w.err_msg, cur_w.alloc) }
-				msg := sql.run_error_message(&cur_w.sql_run)
-				cur_w.err_msg = strings.clone(msg if msg != "" else "SQL pipeline reset failed", cur_w.alloc)
-				cur_w.err_query_kind = .Exceeded if iend == .Exceeded else .Failed
+				set_sql_worker_err(cur_w, .Exceeded if iend == .Exceeded else .Failed, sql.run_error_message(&cur_w.sql_run), "SQL pipeline reset failed")
 				sql.run_destroy(&cur_w.sql_run)
 				return .No_Memory if iend == .Exceeded else .Failed
 			}
@@ -53,20 +52,18 @@ finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: query.Run_End, bridge_err:
 			cur_w.sql_run.parallel_worker_emitted = 0
 		}
 		return .Tainted
-	case .Exceeded:
-		cur_w.err_query_kind = .Exceeded
-		if is_budget_exceeded(s) {
+	case .Exceeded, .Failed:
+		if end == .Exceeded && s != nil && s.cancel != nil && intrinsics.atomic_load_explicit(s.cancel, .Relaxed) != 0 {
+			cur_w.cancelled = true
+			cur_w.err_query_kind = .Stopped
+			return .Stopped
+		}
+		is_exc := end == .Exceeded
+		if is_exc && is_budget_exceeded(s) {
+			cur_w.err_query_kind = .Exceeded
 			return .No_Memory
 		}
-		if cur_w.err_msg != "" { delete(cur_w.err_msg, cur_w.alloc) }
-		msg := sql.run_error_message(&cur_w.sql_run)
-		cur_w.err_msg = strings.clone(msg if msg != "" else "SQL budget exceeded", cur_w.alloc)
-		return .Failed
-	case .Failed:
-		cur_w.err_query_kind = .Failed
-		if cur_w.err_msg != "" { delete(cur_w.err_msg, cur_w.alloc) }
-		msg := sql.run_error_message(&cur_w.sql_run)
-		cur_w.err_msg = strings.clone(msg if msg != "" else "SQL runtime error", cur_w.alloc)
+		set_sql_worker_err(cur_w, .Exceeded if is_exc else .Failed, sql.run_error_message(&cur_w.sql_run), "SQL budget exceeded" if is_exc else "SQL runtime error")
 		return .Failed
 	}
 	return .None
@@ -92,7 +89,7 @@ sql_doc_input :: proc(h: ^query.Heap, doc: ^tape.Document, prog: ^sql.Program) -
 	if doc == nil || len(doc.nodes) == 0 {
 		return query.NULL, .None
 	}
-	if prog != nil && prog.exec_mode == .Pipeline && (prog.uses_facts || prog.plan.main.facts || prog.doc_plan.main.facts) {
+	if prog != nil && prog.exec_mode == .Pipeline && prog.uses_facts {
 		tmp := doc^
 		tmp.flags -= {.Borrowed}
 		tmp.flags += {.Owns_Src}
@@ -198,14 +195,15 @@ eval_sql_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 	case .Tainted:
 		return false, .Tainted
 	case .Exceeded:
-		w.err_query_kind = .Exceeded
-		ee = .No_Memory if is_budget_exceeded(s) else .Failed
-		if ee == .Failed {
-			w.err_msg = strings.clone("SQL budget exceeded", w.alloc)
+		if is_budget_exceeded(s) {
+			w.err_query_kind = .Exceeded
+			ee = .No_Memory
+		} else {
+			set_sql_worker_err(w, .Exceeded, "", "SQL budget exceeded")
+			ee = .Failed
 		}
 	case .Failed:
-		w.err_query_kind = .Failed
-		w.err_msg = strings.clone("SQL runtime error", w.alloc)
+		set_sql_worker_err(w, .Failed, "", "SQL runtime error")
 		ee = .Failed
 	}
 	session_merge_outcome(s, w, order_key_of(meta), ee, false)
@@ -215,11 +213,7 @@ eval_sql_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 @(private)
 session_eval_sql_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
 	s := (^Query_Session)(ctx)
-	if s == nil || s.sql_prog == nil { return false, .Unsupported }
-	w, ok := session_acquire_worker(s)
-	if !ok { return false, .No_Memory }
-	defer session_release_worker(s, w)
-	return eval_sql_pred_with(w, doc, meta)
+	return run_session_pred(s, s != nil && s.sql_prog != nil, doc, meta, eval_sql_pred_with)
 }
 
 @(private)

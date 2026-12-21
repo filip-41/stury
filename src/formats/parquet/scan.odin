@@ -1,13 +1,13 @@
 package parquet
 
+import "base:runtime"
 import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
 
-// Demand-driven column-pruned `scan` and parallel RowGroup scans via `opts.runner` (`tape.fan_each`).
+// Demand-driven column-pruned `scan` and parallel RowGroup scans via `opts.runner` (`fan_rg_workers`).
 
 @(private)
 Decoded_RG :: struct #align(tape.CACHE_LINE) {
-	rgi:      int,
 	start:    i64,
 	num_rows: int,
 	cols:     [][]tape.Node,
@@ -36,21 +36,13 @@ scan :: proc(
 	if opts.pieces != nil { return {}, tape.Bad_Option{"pieces"} }
 
 	max_depth := tape.read_depth(opts)
-	meta := parse_footer(src, allocator, opts.budget) or_return
+	meta, tree, schema_tolerated, has_dup_cols, _ := open_validated_meta(src, opts, max_depth, allocator) or_return
 	defer destroy_file_meta(&meta)
-
-	lax_utf8 := .Invalid_Utf8 in opts.tolerate
-	schema_tolerated := false
-	check_schema_utf8(meta.schema, lax_utf8, &schema_tolerated) or_return
-
-	tree := build_schema_tree(&meta, max_depth, allocator) or_return
 	defer destroy_schema_tree(&tree)
-	if opts.dups == .Refuse && tree_has_duplicate_column(&tree) {
-		return {}, fault_at(0, .Duplicate_Column)
-	}
+	lax_utf8 := .Invalid_Utf8 in opts.tolerate
 
 	if !tree.is_flat {
-		return scan_nested(src, f, &meta, &tree, demand, opts, max_depth, schema_tolerated, allocator)
+		return scan_nested(src, f, &meta, &tree, demand, opts, max_depth, schema_tolerated, has_dup_cols, allocator)
 	}
 
 	cols := meta.schema[1:]
@@ -60,14 +52,19 @@ scan :: proc(
 	if kerr != nil { return {}, kerr }
 	defer delete(keep_cols, allocator)
 
-	col_match :: proc "contextless" (cs: []Schema_Element, ci: int, name: string) -> bool {
-		return cs[ci].name == name
+	Col_Ctx :: struct {
+		cols: []Schema_Element,
+		tol:  bool,
 	}
-	col_lax :: proc "contextless" (cs: []Schema_Element, ci: int) -> bool {
-		return cs[ci].name_invalid_utf8
+	col_match :: proc "contextless" (cc: Col_Ctx, ci: int, name: string) -> bool {
+		return name_equals(cc.cols[ci].name, schema_elem_invalid_utf8(cc.cols[ci].name, cc.tol), name)
 	}
-	plan := ops_build.analyze_columnar_demand(demand, meta.num_rows, keep_cols, cols, col_match, col_lax)
-	use_fast_partial := can_use_partial_fast(demand, ncols, dups)
+	missing_names := make([dynamic]string, allocator)
+	defer delete(missing_names)
+	merr: runtime.Allocator_Error
+	plan := ops_build.analyze_columnar_demand(demand, meta.num_rows, keep_cols, Col_Ctx{cols, schema_tolerated}, col_match, nil, &missing_names, &merr)
+	if merr != nil { return {}, merr }
+	use_fast_partial := ops_build.is_flat_table_demand(demand, dups, ncols, true)
 	if !use_fast_partial {
 		// Case C `build.query` fallback requires unshifted row indices `0..<meta.num_rows`.
 		plan.row_lo = 0
@@ -117,7 +114,7 @@ scan :: proc(
 	total_surviving_rows := 0
 
 	// Check cumulative memory and node budgets across all selected RowGroups and columns before allocating decode buffers.
-	mem_limit := effective_decomp_limit(opts.budget)
+	mem_limit := tape.effective_decomp_limit(opts.budget)
 	total_sel_rows := u64(0)
 	sel_rows_in_range := u64(0)
 	for rgi in sel_rg_indices {
@@ -129,11 +126,13 @@ scan :: proc(
 			return {}, tape.Exceeded{at = 0, kind = .Memory}
 		}
 		total_sel_rows += u64(rg.num_rows)
-		r_lo := max(plan.row_lo - rg_starts[rgi], 0)
-		r_hi := min(plan.row_hi - rg_starts[rgi], rg.num_rows)
+		r_lo, r_hi := rg_row_range(plan, rg_starts[rgi], int(rg.num_rows))
 		if r_hi > r_lo {
 			sel_rows_in_range += u64(r_hi - r_lo)
 		}
+	}
+	if sel_rows_in_range > u64(max(int)) || sel_rows_in_range > u64(max(u32)) {
+		return {}, tape.Exceeded{at = 0, kind = .Nodes}
 	}
 	total_cnodes_bytes := u64(0)
 	if cols_decoded > 0 && total_sel_rows > 0 {
@@ -150,28 +149,27 @@ scan :: proc(
 		}
 	}
 
-	if opts.runner != nil && opts.runner.threads > 0 && rgs_read >= 2 && opts.budget.steps == 0 {
+	steps_used := u64(0)
+	if _, rok := tape.runner_ready(opts.runner); rok && rgs_read >= 2 && opts.budget.steps == 0 {
 		owned_src, total_surviving_rows = decode_scan_rgs_parallel(
 			src, &meta, &tree, cols, keep_cols, sel_rg_indices[:], rg_starts,
 			plan, decoded_rgs, key_nodes, opts.budget,
-			mem_limit, total_cnodes_bytes, lax_utf8, &tolerated, opts.runner, allocator,
+			mem_limit, total_cnodes_bytes, lax_utf8, schema_tolerated, &tolerated, opts.runner, allocator,
 		) or_return
 	} else {
-		owned_src, total_surviving_rows = decode_scan_rgs_serial(
+		owned_src, total_surviving_rows, steps_used = decode_scan_rgs_serial(
 			src, &meta, &tree, cols, keep_cols, sel_rg_indices[:], rg_starts,
 			plan, decoded_rgs, key_nodes, opts.budget,
-			mem_limit, total_cnodes_bytes, lax_utf8, &tolerated, allocator,
+			mem_limit, total_cnodes_bytes, lax_utf8, schema_tolerated, &tolerated, allocator,
 		) or_return
 	}
 
 	// Fast direct partial document for depth-2 table projections (`All`/`Index`/`Slice` -> `Name`s).
 	if use_fast_partial {
-		if fast_doc, used, ferr := build_partial_fast(owned_src, f, cols, key_nodes, &meta, decoded_rgs[:], total_surviving_rows, demand, plan, opts, tolerated, allocator); used {
-			return fast_doc, ferr
-		}
+		return build_partial_fast(owned_src, f, cols, key_nodes, &meta, decoded_rgs[:], total_surviving_rows, demand, plan, opts, schema_tolerated || tolerated, steps_used, allocator)
 	}
 
 	// General fallback over already-pruned decoded columns using `build.query`.
 	_ = read
-	return build_scan_fallback_doc(&owned_src, f, cols, keep_cols, key_nodes, decoded_rgs, total_surviving_rows, demand, plan, dups, opts, tolerated, allocator)
+	return build_scan_fallback_doc(&owned_src, f, cols, keep_cols, key_nodes, decoded_rgs, total_surviving_rows, demand, plan, dups, has_dup_cols, missing_names[:], steps_used, opts, tolerated, allocator)
 }

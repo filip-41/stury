@@ -1,6 +1,7 @@
 package mock_tape
 
 import "base:runtime"
+import "core:slice"
 import "core:testing"
 import "stury:lib/core/tape"
 
@@ -71,6 +72,12 @@ doc :: proc(b: ^Doc_Builder, fmt: ^tape.Format = nil) -> tape.Document {
 }
 
 finalize :: proc(b: ^Doc_Builder, fmt: ^tape.Format = nil) {
+	if len(b.counts) > 1 {
+		slice.stable_sort_by(b.counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
+	}
+	if len(b.facts) > 1 {
+		slice.stable_sort_by(b.facts[:], proc(a, b: tape.Fact) -> bool { return a.node < b.node })
+	}
 	b.doc = doc(b, fmt)
 }
 
@@ -187,7 +194,6 @@ fact_span :: proc(b: ^Doc_Builder, node: tape.Node_Index, kind: tape.Fact_Kind, 
 // Builds a single-table `Tabular_Ext` document at the current root of `b`.
 build_table :: proc(b: ^Doc_Builder, headers: []string, rows: [][]string, opts := Table_Options{}) {
 	a := builder_alloc(b)
-	b.alloc = a
 	key_kind := opts.key_kind if opts.key_kind != nil else tape.Kind.Plain
 	cell_kind := opts.cell_kind if opts.cell_kind != nil else tape.Kind.Plain
 
@@ -264,7 +270,7 @@ docs_semantically_equal :: proc(t: ^testing.T, a, b: ^tape.Document, label: stri
 	}
 	for i in 0 ..< len(a.nodes) {
 		na, nb := a.nodes[i], b.nodes[i]
-		testing.expectf(t, na.kind == nb.kind && na.role == nb.role && na.lo == nb.lo && na.n == nb.n && na.spelling == nb.spelling,
+		testing.expectf(t, na == nb,
 			"%s: node[%d] mismatch: spliced=%v fresh=%v", label, i, na, nb, loc = loc)
 	}
 	testing.expectf(t, len(a.facts) == len(b.facts), "%s: fact count mismatch: spliced=%d fresh=%d", label, len(a.facts), len(b.facts), loc = loc)

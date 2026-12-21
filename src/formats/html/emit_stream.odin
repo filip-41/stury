@@ -44,7 +44,6 @@ Stream_Driver :: struct($H: typeid, $LAX: bool) {
 	hold_nodes_from:  tape.Node_Index,
 	has_hold:         bool,
 	hold_exceeded:    bool,
-	blocked:          bool,
 }
 
 @(private = "file")
@@ -109,6 +108,14 @@ stream_driver_result :: #force_inline proc "contextless" (d: ^Stream_Driver($H, 
 	return hook.walk_result(u64(len(d.t.src)), 0)
 }
 
+@(private = "file")
+stream_driver_free :: #force_inline proc(d: ^Stream_Driver($H, $LAX), allocator: runtime.Allocator) {
+	delete(d.e.run)
+	if d.sf.frames_heap {
+		runtime.mem_free_with_size(raw_data(d.sf.frames), len(d.sf.frames) * size_of(Stream_Frame), allocator)
+	}
+}
+
 // Emits a finished `Html_Tree` in one EOF pass.
 @(private)
 stream_emit_eof :: #force_no_inline proc(
@@ -125,10 +132,7 @@ stream_emit_eof :: #force_no_inline proc(
 	frames_buf: [STREAM_FRAMES_INLINE]Stream_Frame = ---
 	d: Stream_Driver(H, LAX)
 	stream_driver_init(&d, t, frames_buf[:], tree_spec, opts, h, regs^, steps, keep_state, nil, t.ctx.allocator)
-	defer delete(d.e.run)
-	defer if d.sf.frames_heap {
-		runtime.mem_free_with_size(raw_data(d.sf.frames), len(d.sf.frames) * size_of(Stream_Frame), t.ctx.allocator)
-	}
+	defer stream_driver_free(&d, t.ctx.allocator)
 	defer regs^ = d.e.regs
 	stream_flush(&d, on, true)
 	return stream_driver_result(&d)
@@ -165,10 +169,7 @@ stream_tree_walk :: #force_no_inline proc(
 	frames_buf: [STREAM_FRAMES_INLINE]Stream_Frame = ---
 	d: Stream_Driver(H, LAX)
 	stream_driver_init(&d, &tree, frames_buf[:], tree_spec, opts, h, regs^, steps, keep_state, late, allocator)
-	defer delete(d.e.run)
-	defer if d.sf.frames_heap {
-		runtime.mem_free_with_size(raw_data(d.sf.frames), len(d.sf.frames) * size_of(Stream_Frame), allocator)
-	}
+	defer stream_driver_free(&d, allocator)
 	defer regs^ = d.e.regs
 
 	if stop_early {
@@ -182,7 +183,7 @@ stream_tree_walk :: #force_no_inline proc(
 	}
 	tree.flush_at = d.flush_stride
 
-	_, tok_err, _ := tokenize(src, &tree, on_token, start, from = from, in_foreign = tree.in_foreign, allocator = allocator, ctx = &tree.ctx)
+	tok_err := tokenize(src, &tree, on_token, start, from = from, in_foreign = tree.in_foreign, allocator = allocator, ctx = &tree.ctx)
 
 	if !d.e.stopped {
 		if ferr := tree_finish(&tree, u64(len(src)), tok_err); ferr != nil {
@@ -330,6 +331,82 @@ elem_barrier :: #force_inline proc "contextless" (
 }
 
 @(private)
+stream_frame_begin :: #force_inline proc "contextless" (
+	t: ^Html_Tree, f: ^Stream_Frame, parent: u32, parent_node: ^Tree_Node, top: u32, $EOF: bool,
+) -> (from: u32, need_scan, pause: bool) {
+	if f.prev_child == 0 {
+		return parent_node.first, true, false
+	}
+	prev_node := tree_node(t, f.prev_child)
+	nxt := prev_node.next
+	if nxt == 0 {
+		when !EOF {
+			if still_open(t, parent, top, parent_node) {
+				return 0, false, true
+			}
+		}
+		return 0, false, false
+	}
+	when !EOF {
+		parent_node.first = nxt
+		tree_node(t, nxt).prev = 0
+		dec_elem_count(t, parent, parent_node, false)
+		reclaim_elem_slot(t, f.prev_child, prev_node)
+	}
+	f.prev_child = 0
+	return nxt, true, false
+}
+
+@(private)
+stream_find_elem :: #force_inline proc "contextless" (t: ^Html_Tree, from: u32) -> (end: u32, end_node: ^Tree_Node) {
+	end = from
+	for end != 0 {
+		en := tree_node(t, end)
+		if en.kind == .Element {
+			return end, en
+		}
+		end = en.next
+	}
+	return 0, nil
+}
+
+@(private)
+stream_reclaim_before :: #force_inline proc "contextless" (t: ^Html_Tree, parent_node: ^Tree_Node, from, end: u32, end_node: ^Tree_Node) {
+	if from != end {
+		reclaim_range(t, from, end)
+		parent_node.first = end
+		if end_node != nil {
+			end_node.prev = 0
+		} else {
+			parent_node.last = 0
+		}
+	}
+}
+
+@(private)
+stream_leaf_advance :: #force_inline proc "contextless" (
+	t: ^Html_Tree, f: ^Stream_Frame, parent: u32, parent_node: ^Tree_Node, end: u32, end_node: ^Tree_Node, top: u32, $EOF: bool,
+) -> (next_from: u32, has_next, pause: bool) {
+	nxt := end_node.next
+	if nxt != 0 {
+		when !EOF {
+			parent_node.first = nxt
+			tree_node(t, nxt).prev = 0
+			dec_elem_count(t, parent, parent_node, false)
+			reclaim_elem_slot(t, end, end_node)
+		}
+		return nxt, true, false
+	}
+	f.prev_child = end
+	when !EOF {
+		if still_open(t, parent, top, parent_node) {
+			return 0, false, true
+		}
+	}
+	return 0, false, false
+}
+
+@(private)
 stream_flush :: proc(
 	d: ^Stream_Driver($H, $LAX),
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
@@ -343,7 +420,6 @@ stream_flush :: proc(
 	when !EOF {
 		top := d.top
 	}
-	d.blocked = false
 	d.blocked_on = 0
 
 	when H == Build_Hook || H == Scan_Hook {
@@ -371,45 +447,15 @@ stream_flush :: proc(
 		parent := f.parent
 		parent_node := tree_node(t, parent)
 
-		from: u32
-		need_scan := true
-		if f.prev_child != 0 {
-			prev_node := tree_node(t, f.prev_child)
-			nxt := prev_node.next
-			if nxt == 0 {
-				when !EOF {
-					if still_open(t, parent, top, parent_node) {
-						break outer
-					}
-				}
-				need_scan = false
-			} else {
-				when !EOF {
-					parent_node.first = nxt
-					tree_node(t, nxt).prev = 0
-					dec_elem_count(t, parent, parent_node, false)
-					reclaim_elem_slot(t, f.prev_child, prev_node)
-				}
-				f.prev_child = 0
-				from = nxt
-			}
-		} else {
-			from = parent_node.first
+		from, need_scan, pause := stream_frame_begin(t, f, parent, parent_node, d.top, EOF)
+		if pause {
+			break outer
 		}
 
 		// Tight sibling loop inside `parent`; `break` closes `parent`, `continue outer` descends, `break outer` pauses.
 		if need_scan {
 			for !e.stopped {
-				end := from
-				end_node: ^Tree_Node
-				for end != 0 {
-					en := tree_node(t, end)
-					if en.kind == .Element {
-						end_node = en
-						break
-					}
-					end = en.next
-				}
+				end, end_node := stream_find_elem(t, from)
 
 				if end == 0 {
 					when !EOF {
@@ -419,13 +465,7 @@ stream_flush :: proc(
 					}
 					when .Skips in C {
 						if intrinsics.expect(e.mute != 0, false) {
-							when !EOF {
-								if from != 0 {
-									reclaim_range(t, from, 0)
-									parent_node.first = 0
-									parent_node.last = 0
-								}
-							}
+							when !EOF { stream_reclaim_before(t, parent_node, from, 0, nil) }
 							break
 						}
 					}
@@ -433,13 +473,7 @@ stream_flush :: proc(
 					if e.stopped {
 						return
 					}
-					when !EOF {
-						if from != 0 {
-							reclaim_range(t, from, 0)
-							parent_node.first = 0
-							parent_node.last = 0
-						}
-					}
+					when !EOF { stream_reclaim_before(t, parent_node, from, 0, nil) }
 					if shut {
 						return
 					}
@@ -458,7 +492,6 @@ stream_flush :: proc(
 					}
 					blocked, foster_hold := elem_barrier(t, end, end_node, allow_table, muted, root_prec)
 					if intrinsics.expect(blocked, false) {
-						d.blocked = true
 						d.blocked_on = end
 						break outer
 					}
@@ -477,7 +510,6 @@ stream_flush :: proc(
 									e.stopped = true
 									return
 								}
-								d.blocked = true
 								d.blocked_on = end
 								break outer
 							}
@@ -493,13 +525,7 @@ stream_flush :: proc(
 
 				when .Skips in C {
 					if intrinsics.expect(e.mute != 0, false) {
-						when !EOF {
-							if from != end {
-								reclaim_range(t, from, end)
-								parent_node.first = end
-								end_node.prev = 0
-							}
-						}
+						when !EOF { stream_reclaim_before(t, parent_node, from, end, end_node) }
 						descended, ok := stream_skip_element(d, f, end, end_node, !EOF)
 						if !ok {
 							return
@@ -507,22 +533,13 @@ stream_flush :: proc(
 						if descended {
 							continue outer
 						}
-						nxt := end_node.next
-						if nxt != 0 {
-							when !EOF {
-								parent_node.first = nxt
-								tree_node(t, nxt).prev = 0
-								dec_elem_count(t, parent, parent_node, false)
-								reclaim_elem_slot(t, end, end_node)
-							}
+						nxt, has_next, lp := stream_leaf_advance(t, f, parent, parent_node, end, end_node, d.top, EOF)
+						if has_next {
 							from = nxt
 							continue
 						}
-						f.prev_child = end
-						when !EOF {
-							if still_open(t, parent, top, parent_node) {
-								break outer
-							}
+						if lp {
+							break outer
 						}
 						break
 					}
@@ -533,11 +550,7 @@ stream_flush :: proc(
 					if e.stopped {
 						return
 					}
-					when !EOF {
-						reclaim_range(t, from, end)
-						parent_node.first = end
-						end_node.prev = 0
-					}
+					when !EOF { stream_reclaim_before(t, parent_node, from, end, end_node) }
 					f.opening = false
 					if shut {
 						return
@@ -572,22 +585,13 @@ stream_flush :: proc(
 				// Closed leaf (or skipped closed container) finished: advance immediately to next sibling in `parent`.
 				f.prev = true
 				f.opening = false
-				nxt := end_node.next
-				if nxt != 0 {
-					when !EOF {
-						parent_node.first = nxt
-						tree_node(t, nxt).prev = 0
-						dec_elem_count(t, parent, parent_node, false)
-						reclaim_elem_slot(t, end, end_node)
-					}
+				nxt, has_next, lp := stream_leaf_advance(t, f, parent, parent_node, end, end_node, d.top, EOF)
+				if has_next {
 					from = nxt
 					continue
 				}
-				f.prev_child = end
-				when !EOF {
-					if still_open(t, parent, top, parent_node) {
-						break outer
-					}
+				if lp {
+					break outer
 				}
 				break
 			}
@@ -602,7 +606,7 @@ stream_flush :: proc(
 	}
 
 	when !EOF {
-		if !e.stopped && len(t.attrs) >= int(t.attrs_trunc_at) && !d.blocked {
+		if !e.stopped && len(t.attrs) >= int(t.attrs_trunc_at) && d.blocked_on == 0 {
 			tree_truncate_attrs(t, true)
 		}
 	}

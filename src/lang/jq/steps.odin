@@ -114,7 +114,7 @@ path_append :: proc(m: ^Machine, p: query.Value, key: query.Value) -> (res: quer
 
 // Truncates a finite negative fractional number key toward zero to match jq 1.8.2's `(int)` array index conversion
 // (so `.[-0.5]` indexes 0 and `.[-1.5]` indexes -1 instead of flooring to -1 and -2).
-@(private = "file")
+@(private)
 trunc_index_key :: #force_inline proc(key: query.Value) -> (query.Value, bool) {
 	if query.type_of(key) != .Number {
 		return key, false
@@ -239,11 +239,6 @@ is_neg_frac_key :: proc(_: ^query.Heap, k: query.Value) -> bool {
 	return changed
 }
 
-@(private = "file")
-paths_have_fact :: proc(h: ^query.Heap, dels: query.Value) -> bool {
-	return array_any(h, dels, path_ends_in_fact)
-}
-
 @(private)
 needs_overlay_wrap :: #force_inline proc "contextless" (h: ^query.Heap, state: query.Value) -> bool {
 	_ = h
@@ -252,19 +247,7 @@ needs_overlay_wrap :: #force_inline proc "contextless" (h: ^query.Heap, state: q
 
 @(private, require_results)
 jq_set_one :: proc(h: ^query.Heap, state, key, val: query.Value) -> (query.Value, query.Status) {
-	if needs_overlay_wrap(h, state) && is_fact_step_key(h, key) {
-		ov, s := query.overlay_wrap_value(h, state)
-		if s != .Ok {
-			query.release(h, val)
-			return query.NULL, s
-		}
-		return query.set_one(h, ov, key, val)
-	}
-	k := key
-	if tt := query.type_of(state); tt == .Array || tt == .Null {
-		k, _ = trunc_index_key(key)
-	}
-	return query.set_one(h, state, k, val)
+	return jq_set_one_key_owned(h, state, query.retain(key), val)
 }
 
 @(private, require_results)
@@ -293,7 +276,7 @@ path_has_neg_frac :: proc(h: ^query.Heap, path: query.Value) -> bool {
 }
 
 @(private = "file", require_results)
-normalize_set_path :: proc(h: ^query.Heap, state, path: query.Value) -> (res: query.Value, status: query.Status) {
+normalize_set_path :: proc(h: ^query.Heap, state, path: query.Value, is_delete := false) -> (res: query.Value, status: query.Status) {
 	keys := query.built(h, path) or_return
 	defer query.release(h, keys)
 	ks := query.items_of(keys)
@@ -303,10 +286,10 @@ normalize_set_path :: proc(h: ^query.Heap, state, path: query.Value) -> (res: qu
 	}
 	cur := query.retain(state)
 	defer query.release(h, cur)
-	for k in ks {
+	for k, ki in ks {
 		step := k
 		ct := query.type_of(cur)
-		if ct == .Array || ct == .Null {
+		if (ct == .Array || ct == .Null) && !(is_delete && ki == len(ks) - 1) {
 			step, _ = trunc_index_key(k)
 		}
 		query.append_owned(h, &out, query.retain(step)) or_return
@@ -353,7 +336,7 @@ normalize_del_paths :: proc(h: ^query.Heap, state, dels: query.Value) -> (res: q
 	}
 	for p in ps {
 		if path_has_neg_frac(h, p) {
-			norm := normalize_set_path(h, state, p) or_return
+			norm := normalize_set_path(h, state, p, is_delete = true) or_return
 			query.append_owned(h, &out, norm) or_return
 		} else {
 			query.append_owned(h, &out, query.retain(p)) or_return
@@ -396,24 +379,20 @@ jq_del_one :: proc(h: ^query.Heap, state, key: query.Value) -> (query.Value, que
 		}
 		cur = ov
 	}
-	k := key
-	if query.type_of(cur) == .Array {
-		k, _ = trunc_index_key(key)
-	}
-	return query.del_one(h, cur, k)
+	return query.del_one(h, cur, key)
 }
 
 @(private, require_results)
 jq_del_paths :: proc(h: ^query.Heap, state, dels: query.Value) -> (query.Value, query.Status) {
 	cur := state
-	if needs_overlay_wrap(h, cur) && paths_have_fact(h, dels) {
+	if needs_overlay_wrap(h, cur) && array_any(h, dels, path_ends_in_fact) {
 		ov, s := query.overlay_wrap_value(h, cur)
 		if s != .Ok {
 			return query.NULL, s
 		}
 		cur = ov
 	}
-	if paths_have_neg_frac(h, dels) {
+	if array_any(h, dels, path_has_neg_frac) {
 		norm, ns := normalize_del_paths(h, cur, dels)
 		if ns != .Ok {
 			query.release(h, cur)

@@ -19,6 +19,7 @@ Sheet_Map_Flag :: enum u8 {
 	Skip_Hidden_Rows,
 	Skip_Hidden_Cols,
 	Single_Row, // streamed single-row document whose `ROOT` is row 0 of `sheets[0]`
+	Fill_Merged,
 }
 
 Sheet_Map_Flags :: bit_set[Sheet_Map_Flag; u8]

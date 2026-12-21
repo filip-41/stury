@@ -259,6 +259,7 @@ open_stdin_byte_stream_ci :: proc(
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	strip_bom := true,
 ) -> (bs: Byte_Stream, ok: bool, data_err: bool) {
 	capture := ci_rep != nil
 	err_sb: strings.Builder
@@ -288,15 +289,17 @@ open_stdin_byte_stream_ci :: proc(
 		}
 		return {}, false, comp_err
 	}
-	if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
-		byte_stream_close(&bs)
-		report_stdin_read_error(nil, stderr_w, berr)
-		return {}, false, false
-	}
-	if bs.budget_exceeded {
-		byte_stream_close(&bs)
-		_ = report_stream_budget_ci(ci_rep, stderr_w)
-		return {}, false, true
+	if strip_bom {
+		if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
+			byte_stream_close(&bs)
+			report_stdin_read_error(nil, stderr_w, berr)
+			return {}, false, false
+		}
+		if bs.budget_exceeded {
+			byte_stream_close(&bs)
+			_ = report_stream_budget_ci(ci_rep, stderr_w)
+			return {}, false, true
+		}
 	}
 	return bs, true, false
 }
@@ -332,6 +335,39 @@ read_input_view_ci :: proc(
 	return v, false
 }
 
+@(private)
+Schema_Error_Detail :: struct {
+	mk:        model.Error_Kind,
+	ptr:       string,
+	ptr_owned: bool,
+	msg:       string,
+	ok:        bool,
+}
+
+@(private, optimization_mode = "favor_size")
+format_schema_error_detail :: proc(
+	ce: engine.Check_Error,
+	redact_paths: []string,
+	alloc: runtime.Allocator,
+) -> (d: Schema_Error_Detail) {
+	d.mk = model.map_rules_kind(ce.kind)
+	ptr, ptr_owned, ptr_ok := schema_problem_pointer(ce, d.mk, alloc)
+	if !ptr_ok { return {} }
+	msg, mok := schema_error_msg_for(ce, d.mk, ptr, redact_paths, alloc)
+	if !mok {
+		if ptr_owned { delete(ptr, alloc) }
+		return {}
+	}
+	return {mk = d.mk, ptr = ptr, ptr_owned = ptr_owned, msg = msg, ok = true}
+}
+
+@(private, optimization_mode = "favor_size")
+schema_error_detail_destroy :: proc(d: ^Schema_Error_Detail, alloc: runtime.Allocator) {
+	if d.msg != "" { delete(d.msg, alloc) }
+	if d.ptr_owned { delete(d.ptr, alloc) }
+	d^ = {}
+}
+
 @(private, optimization_mode = "favor_size")
 ci_record_schema_errors :: proc(
 	r: ^CI_Report,
@@ -351,18 +387,13 @@ ci_record_schema_errors :: proc(
 	if len(entries) == 0 { return true }
 
 	local_lidx: tape.Line_Index
-	use_lidx := lidx
-	if use_lidx == nil {
-		local_lidx = tape.Line_Index{allocator = alloc}
-		use_lidx = &local_lidx
-	}
+	use_lidx := ensure_line_index(lidx, &local_lidx, alloc)
 	defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
 
 	snip_buf: [1024]u8
 	for ce in entries {
-		mk := model.map_rules_kind(ce.kind)
-		ptr, ptr_owned, ptr_ok := schema_problem_pointer(ce, mk, alloc)
-		if !ptr_ok {
+		d := format_schema_error_detail(ce, redact_paths, alloc)
+		if !d.ok {
 			r.oom = true
 			return false
 		}
@@ -374,22 +405,15 @@ ci_record_schema_errors :: proc(
 			want_snip := r.keep_snippets && !(len(redact_paths) > 0 && model.redact_pointer_matches(inst_loc, redact_paths)) && !snippet_overlaps_redacted(redact_spans, psrc, place_off, off)
 			line, col, snippet = locate_error_snippet(psrc, use_lidx, off, line_offset, col_offset, want_snip, snip_buf[:], alloc)
 		}
-		base_msg, mok := schema_error_msg_for(ce, mk, ptr, redact_paths, alloc)
-		if !mok {
-			if ptr_owned { delete(ptr, alloc) }
-			r.oom = true
-			return false
-		}
-		full_msg := fmt.aprintf("%s at %s", base_msg, inst_loc, allocator = alloc)
-		detail_key, dk_err := ci_schema_detail_key(mk, ce.keyword, ce.expected, alloc)
+		full_msg := fmt.aprintf("%s at %s", d.msg, inst_loc, allocator = alloc)
+		detail_key, dk_err := ci_schema_detail_key(d.mk, ce.keyword, ce.expected, alloc)
 		if dk_err != nil {
 			delete(full_msg, alloc)
-			delete(base_msg, alloc)
-			if ptr_owned { delete(ptr, alloc) }
+			schema_error_detail_destroy(&d, alloc)
 			r.oom = true
 			return false
 		}
-		code, rule_name := ci_schema_rule(mk, ce.keyword)
+		code, rule_name := ci_schema_rule(d.mk, ce.keyword)
 		ok := ci_report_push(r, {
 			code        = code,
 			rule_name   = rule_name,
@@ -407,8 +431,7 @@ ci_record_schema_errors :: proc(
 		})
 		delete(detail_key, alloc)
 		delete(full_msg, alloc)
-		delete(base_msg, alloc)
-		if ptr_owned { delete(ptr, alloc) }
+		schema_error_detail_destroy(&d, alloc)
 		if !ok { return false }
 	}
 	return true

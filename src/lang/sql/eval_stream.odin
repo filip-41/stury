@@ -22,6 +22,89 @@ expr_refs_local_path :: proc(e: ^Expr, max_depth: int) -> bool {
 	}, nil, max_depth, on_depth = true)
 }
 
+@(private = "file")
+feed_one_unnest :: proc(run: ^Run, tbl: Table_Ref, row_val: query.Value, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
+	h := run.h
+	local_row := [1]query.Value{row_val}
+	prev_rows := run.ec.rows
+	run.ec.rows = local_row[:]
+	urows, uerr := make([dynamic]query.Value, 0, 8, query.heap_allocator(h))
+	if uerr != nil {
+		run.ec.rows = prev_rows
+		run.err_msg = "memory budget exceeded"
+		return .Exceeded
+	}
+	defer {
+		run.ec.rows = prev_rows
+		for ur in urows { query.release(h, ur) }
+		delete(urows)
+	}
+	if uend := eval_unnest_rows(&run.ec, tbl, &urows); uend != .Done {
+		return uend
+	}
+	for ur in urows {
+		if rend := run_row(run, ur, emit, data); rend != .Done {
+			return rend
+		}
+	}
+	return .Done
+}
+
+@(private = "file")
+feed_array_cursor :: proc(run: ^Run, arr: query.Value, emit: query.Emit_Proc, data: rawptr, $unnest: bool) -> query.Run_End {
+	h := run.h
+	cur, cst := query.cursor_open(h, arr)
+	if h.tainted || cst != .Ok {
+		query.cursor_close(&cur)
+		return .Tainted if h.tainted else map_heap_end(h)
+	}
+	defer query.cursor_close(&cur)
+	for {
+		if !tick_step(&run.ec) {
+			return run.ec.end
+		}
+		k, elem, more, nst := query.cursor_next(h, &cur)
+		query.release(h, k)
+		if h.tainted || nst != .Ok {
+			query.release(h, elem)
+			return .Tainted if h.tainted else map_heap_end(h)
+		}
+		if !more {
+			break
+		}
+		when unnest {
+			end := feed_one_unnest(run, run.prog.stmt.from, elem, emit, data)
+		} else {
+			end := run_row(run, elem, emit, data)
+		}
+		query.release(h, elem)
+		if end != .Done {
+			return end
+		}
+	}
+	return .Done
+}
+
+@(private = "file")
+feed_tuple :: #force_inline proc(run: ^Run, s: ^Select_Stmt, need_buf: bool, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
+	if len(s.joins) == 0 {
+		return process_joined_tuple(run, s, run.row_scratch[:1], need_buf, emit, data)
+	}
+	if s.pre_where != nil {
+		run.ec.rows = run.row_scratch[:1]
+		run.ec.agg_vals = nil
+		run.ec.select_vals = nil
+		tb, pok := eval_predicate(&run.ec, s.pre_where)
+		if !pok {
+			return run.ec.end
+		}
+		if tb != .True {
+			return .Done
+		}
+	}
+	return expand_joins(run, s, nil, run.joins, 0, run.row_scratch[:s.table_count], need_buf, emit, data)
+}
+
 // Feeds one document (either a framed record row, an unframed JSON/YAML/CBOR array, or a single object) into `run`.
 run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
 	h := run.h
@@ -79,112 +162,13 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: query.E
 	// Table-valued `FROM ~<lang>('...' [, src])` from main input:
 	// pass each root document/record directly to the embedded language without unwrapping top-level arrays.
 	if s.from.source == .Embed && table_embed_uses_main(s.from) {
-		target := query.retain(root)
-		if s.from.embed_src != nil && len(s.from.embed_src.path) > 0 {
-			next, found, _, ok := eval_path_on_row(&run.ec, root, s.from.embed_src.path)
-			query.release(h, target)
-			if !ok {
-				return run.ec.end
-			}
-			if !found || is_sql_null(next) {
-				query.release(h, next)
-				return .Done
-			}
-			target = next
-		}
-		defer query.release(h, target)
-		ectx := Embed_Row_Emit_Ctx{
-			run      = run,
-			filter   = s.embed_where,
-			wrap_col = s.from.col_aliases[0] if len(s.from.col_aliases) == 1 else "",
-			emit     = emit,
-			data     = data,
-			end      = .Done,
-		}
-		stream_embed_raw_cb :: proc(d: rawptr, v: query.Value) -> bool {
-			c := (^Embed_Row_Emit_Ctx)(d)
-			end := run_row(c.run, v, c.emit, c.data)
-			query.release(c.run.h, v)
-			if end != .Done {
-				c.end = end
-				return false
-			}
-			return true
-		}
-		cb := stream_embed_raw_cb if (s.embed_where == nil && len(s.from.col_aliases) != 1) else embed_row_emit_cb
-		eend := run_embed_program(&run.ec, s.from.embed_idx, target, max_outputs = 0, emit = cb, emit_data = &ectx)
-		if h.tainted || ectx.tainted {
-			return .Tainted
-		}
-		if ectx.oom {
-			run.err_msg = "memory budget exceeded"
-			return .Exceeded
-		}
-		if ectx.end != .Done {
-			return ectx.end
-		}
-		if eend != .Done && eend != .Stopped {
-			return eend
-		}
-		return .Done
+		return run_table_embed_on_value(run, s.from, root, nil, s.embed_where, emit, data)
 	}
 
 	// Standalone `FROM UNNEST(expr)` streaming directly from root or top-level array rows.
 	if s.from.source == .Unnest {
-		feed_one_unnest :: proc(run: ^Run, tbl: Table_Ref, row_val: query.Value, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
-			h := run.h
-			local_row := [1]query.Value{row_val}
-			prev_rows := run.ec.rows
-			run.ec.rows = local_row[:]
-			urows, uerr := make([dynamic]query.Value, 0, 8, query.heap_allocator(h))
-			if uerr != nil {
-				run.ec.rows = prev_rows
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
-			}
-			defer {
-				run.ec.rows = prev_rows
-				for ur in urows { query.release(h, ur) }
-				delete(urows)
-			}
-			uend := eval_unnest_rows(&run.ec, tbl, &urows)
-			if uend != .Done {
-				return uend
-			}
-			for ur in urows {
-				if rend := run_row(run, ur, emit, data); rend != .Done {
-					return rend
-				}
-			}
-			return .Done
-		}
 		if !is_framed_row && query.type_of(root) == .Array && expr_refs_local_path(s.from.unnest_expr, run.ec.max_depth) {
-			cur, cst := query.cursor_open(h, root)
-			if h.tainted || cst != .Ok {
-				query.cursor_close(&cur)
-				return .Tainted if h.tainted else map_heap_end(h)
-			}
-			defer query.cursor_close(&cur)
-			for {
-				if !tick_step(&run.ec) {
-					return run.ec.end
-				}
-				k, elem, more, nst := query.cursor_next(h, &cur)
-				query.release(h, k)
-				if h.tainted || nst != .Ok {
-					query.release(h, elem)
-					return .Tainted if h.tainted else map_heap_end(h)
-				}
-				if !more {
-					break
-				}
-				end := feed_one_unnest(run, s.from, elem, emit, data)
-				query.release(h, elem)
-				if end != .Done {
-					return end
-				}
-			}
-			return .Done
+			return feed_array_cursor(run, root, emit, data, unnest = true)
 		}
 		return feed_one_unnest(run, s.from, root, emit, data)
 	}
@@ -250,7 +234,6 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: query.E
 					}
 				}
 				need_buf := !run.use_groups && !run.stream_limit && (s.is_distinct || len(s.order_by) > 0)
-				no_joins := len(s.joins) == 0
 				for at := start_at; at < end_at; {
 					if run.limit_reached {
 						return .Stopped
@@ -267,45 +250,14 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: query.E
 					if elem_node.kind >= .Array {
 						// Container node: `target` already keeps `d` alive for the whole loop.
 						run.row_scratch[0] = {p = d, n = u32(at), kind = .Node, held = true}
-						if no_joins {
-							end = process_joined_tuple(run, s, run.row_scratch[:1], need_buf, emit, data)
-						} else if s.pre_where != nil {
-							run.ec.rows = run.row_scratch[:1]
-							run.ec.agg_vals = nil
-							run.ec.select_vals = nil
-							tb, pok := eval_predicate(&run.ec, s.pre_where)
-							if !pok {
-								return run.ec.end
-							}
-							if tb == .True {
-								end = expand_joins(run, s, nil, run.joins, 0, run.row_scratch[:s.table_count], need_buf, emit, data)
-							}
-						} else {
-							end = expand_joins(run, s, nil, run.joins, 0, run.row_scratch[:s.table_count], need_buf, emit, data)
-						}
+						end = feed_tuple(run, s, need_buf, emit, data)
 					} else {
 						elem, est := query.node_at(h, d, at)
 						if est != .Ok {
 							return map_heap_end(h)
 						}
 						run.row_scratch[0] = elem
-						if no_joins {
-							end = process_joined_tuple(run, s, run.row_scratch[:1], need_buf, emit, data)
-						} else if s.pre_where != nil {
-							run.ec.rows = run.row_scratch[:1]
-							run.ec.agg_vals = nil
-							run.ec.select_vals = nil
-							tb, pok := eval_predicate(&run.ec, s.pre_where)
-							if !pok {
-								query.release(h, elem)
-								return run.ec.end
-							}
-							if tb == .True {
-								end = expand_joins(run, s, nil, run.joins, 0, run.row_scratch[:s.table_count], need_buf, emit, data)
-							}
-						} else {
-							end = expand_joins(run, s, nil, run.joins, 0, run.row_scratch[:s.table_count], need_buf, emit, data)
-						}
+						end = feed_tuple(run, s, need_buf, emit, data)
 						query.release(h, elem)
 					}
 					if end != .Done {
@@ -317,32 +269,7 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: query.E
 			}
 		}
 
-		cur, cst := query.cursor_open(h, target)
-		if h.tainted || cst != .Ok {
-			query.cursor_close(&cur)
-			return .Tainted if h.tainted else map_heap_end(h)
-		}
-		defer query.cursor_close(&cur)
-		for {
-			if !tick_step(&run.ec) {
-				return run.ec.end
-			}
-			k, elem, more, nst := query.cursor_next(h, &cur)
-			query.release(h, k)
-			if h.tainted || nst != .Ok {
-				query.release(h, elem)
-				return .Tainted if h.tainted else map_heap_end(h)
-			}
-			if !more {
-				break
-			}
-			end := run_row(run, elem, emit, data)
-			query.release(h, elem)
-			if end != .Done {
-				return end
-			}
-		}
-		return .Done
+		return feed_array_cursor(run, target, emit, data, unnest = false)
 	}
 	if vt == .Absent {
 		return .Done
@@ -386,24 +313,7 @@ run_row :: proc(run: ^Run, row: query.Value, emit: query.Emit_Proc, data: rawptr
 	s := run.prog.stmt
 	run.row_scratch[0] = row
 	need_buf := !run.use_groups && !run.stream_limit && (s.is_distinct || len(s.order_by) > 0)
-
-	if len(s.joins) == 0 {
-		return process_joined_tuple(run, s, run.row_scratch[:1], need_buf, emit, data)
-	}
-	if s.pre_where != nil {
-		run.ec.rows = run.row_scratch[:1]
-		run.ec.agg_vals = nil
-		run.ec.select_vals = nil
-		tb, pok := eval_predicate(&run.ec, s.pre_where)
-		if !pok {
-			return run.ec.end
-		}
-		if tb != .True {
-			return .Done
-		}
-	}
-
-	return expand_joins(run, s, nil, run.joins, 0, run.row_scratch[:s.table_count], need_buf, emit, data)
+	return feed_tuple(run, s, need_buf, emit, data)
 }
 
 // Finalizes any grouped/sorted/distinct/CTE pipeline and emits all remaining rows.

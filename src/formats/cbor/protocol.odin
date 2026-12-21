@@ -12,14 +12,29 @@ opened :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, a: hoo
 	when .Skips in C {
 		#partial switch a {
 		case .Skip:
+			when .Windows in C {
+				if s := w.piece[0]; s != nil {
+					s.skip_open, s.skip_end = true, true
+				}
+			}
 			r = pass_over(w, start, d)
 		case .Rest:
 			#assert(size_of(Walk(S, H, LAX, C)) == size_of(Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS | C & WINDOWS)))
+			when .Windows in C {
+				if s := w.piece[0]; s != nil {
+					s.skip_open = true
+				}
+			}
 			binary.step_again(w)
 			none: hook.Regs
 			return run((^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS | C & WINDOWS))(w), start, d, top, &none, hook.no_hook), true
 		case .Keep, .Keep_Stubs:
 			when .Keeps in C {
+				when .Windows in C {
+					if s := w.piece[0]; s != nil {
+						s.skip_open, s.skip_end = true, true
+					}
+				}
 				r = keep_over(w, start, d, hs, false) if a == .Keep else keep_over(w, start, d, hs, true)
 			} else {
 				return hook.walk_result(at, hook.WALK_STOPPED), true

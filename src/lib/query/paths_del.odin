@@ -1,16 +1,20 @@
 package query
 
-import "base:intrinsics"
+import "core:math"
 
 // Path deletions (`del_one`, `del_paths`) over containers, documents, and overlays.
 
 @(require_results)
 del_one :: proc(h: ^Heap, t, key: Value) -> (res: Value, status: Status) {
-	cur := t
-	if intrinsics.expect(cur.kind == .Node && doc_has_styles((^Doc_Block)(cur.p)), false) {
-		cur = promote_styled_node(h, cur) or_return
-	}
 	ks := [1]Value{key}
+	if fs := validate_path_facts(h, ks[:]); fs != .Ok {
+		release(h, t)
+		return NULL, fs
+	}
+	cur := t
+	if cur.kind != .Overlay {
+		cur = ensure_mutable_overlay(h, cur) or_return
+	}
 	return del_keys(h, cur, ks[:], 0)
 }
 
@@ -36,11 +40,7 @@ del_paths :: proc(h: ^Heap, v, paths: Value) -> (res: Value, status: Status) {
 		delete(lists)
 	}
 	for p in items_of(ps) {
-		if type_of(p) != .Array {
-			release(h, v)
-			return NULL, fail(h, .Types, .Delete_Paths, p, detail = "path")
-		}
-		l, ls := built(h, p)
+		l, ls := open_path(h, p, .Delete_Paths, "path")
 		if ls != .Ok {
 			release(h, v)
 			return NULL, ls
@@ -50,21 +50,14 @@ del_paths :: proc(h: ^Heap, v, paths: Value) -> (res: Value, status: Status) {
 			release(h, v)
 			return NULL, .Ok
 		}
-		if len(items_of(l)) > depth_limit(h) {
-			release(h, l)
-			release(h, v)
-			return NULL, fail(h, .Depth, .Delete_Paths)
-		}
-		if fs := validate_path_facts(h, items_of(l)); fs != .Ok {
-			release(h, l)
-			release(h, v)
-			return NULL, fs
-		}
 		if _, err := append(&lists, l); err != nil {
 			release(h, l)
 			release(h, v)
 			return NULL, fail_memory(h)
 		}
+	}
+	if len(lists) == 0 {
+		return v, .Ok
 	}
 	return del_sorted(h, v, lists[:])
 }
@@ -94,12 +87,7 @@ del_sorted :: proc(h: ^Heap, v: Value, paths: []Value) -> (res: Value, status: S
 		}
 		delete(stack)
 	}
-	root_v := v
-	if root_v.kind == .Overlay {
-		root_v = ensure_unique_overlay(h, root_v) or_return
-	} else if intrinsics.expect(root_v.kind == .Node && doc_has_styles((^Doc_Block)(root_v.p)), false) {
-		root_v = promote_styled_node(h, root_v) or_return
-	}
+	root_v := ensure_mutable_overlay(h, v) or_return
 	if _, err := append(&stack, Del_Frame{out = root_v, paths = paths, keys = make([dynamic]Value, alloc)}); err != nil {
 		release(h, root_v)
 		return NULL, fail_memory(h)
@@ -150,14 +138,10 @@ del_sorted :: proc(h: ^Heap, v: Value, paths: []Value) -> (res: Value, status: S
 			f.i = j
 			continue
 		}
-		if sub.kind != .Overlay && f.out.kind == .Overlay && len(items_of(f.paths[f.i])) == f.depth + 2 {
-			if _, _, is_fact := fact_step(h, items_of(f.paths[f.i])[f.depth + 1]); is_fact {
-				sub = overlay_promote_fact_target(h, f.out, key, sub) or_return
-			}
-		} else if sub.kind == .Overlay {
-			sub = ensure_unique_overlay(h, sub, del_stack_ov_refs(stack[:], sub.p)) or_return
-		} else if intrinsics.expect(sub.kind == .Node && doc_has_styles((^Doc_Block)(sub.p)), false) {
-			sub = promote_styled_node(h, sub) or_return
+		if sub.kind != .Overlay && f.out.kind == .Overlay && next_is_fact {
+			sub = overlay_promote_fact_target(h, f.out, key, sub) or_return
+		} else {
+			sub = ensure_mutable_overlay(h, sub, del_stack_ov_refs(stack[:], sub.p) if sub.kind == .Overlay else 0) or_return
 		}
 		f.key, f.j = key, j
 		if _, err := append(&stack, Del_Frame{out = sub, paths = f.paths[f.i:j], depth = f.depth + 1, keys = make([dynamic]Value, alloc)}); err != nil {
@@ -172,25 +156,32 @@ del_keys :: proc(h: ^Heap, t: Value, keys: []Value, overlay_depth := 0) -> (res:
 	if len(keys) == 0 {
 		return t, .Ok
 	}
-	has_fact := false
-	for k in keys {
-		if _, _, is_fact := fact_step(h, k); is_fact {
-			has_fact = true
-			break
-		}
+	rest: [dynamic]Value
+	facts: [dynamic]Value
+	defer {
+		delete(rest)
+		delete(facts)
 	}
-	if has_fact {
-		alloc := heap_allocator(h)
-		rest := make([dynamic]Value, 0, len(keys), alloc)
-		facts := make([dynamic]Value, 0, len(keys), alloc)
-		defer { delete(rest); delete(facts) }
-		for k in keys {
-			_, _, is_fact := fact_step(h, k)
-			if _, err := append(&facts if is_fact else &rest, k); err != nil {
+	for k, ki in keys {
+		_, _, is_fact := fact_step(h, k)
+		if !is_fact && len(facts) == 0 {
+			continue
+		}
+		if len(facts) == 0 {
+			alloc := heap_allocator(h)
+			rest = make([dynamic]Value, 0, len(keys), alloc)
+			facts = make([dynamic]Value, 0, len(keys), alloc)
+			if _, err := append(&rest, ..keys[:ki]); err != nil {
 				release(h, t)
 				return NULL, fail_memory(h)
 			}
 		}
+		if _, err := append(&facts if is_fact else &rest, k); err != nil {
+			release(h, t)
+			return NULL, fail_memory(h)
+		}
+	}
+	if len(facts) > 0 {
 		cur := t
 		if len(rest) > 0 {
 			cur = del_keys(h, cur, rest[:], overlay_depth) or_return
@@ -204,17 +195,19 @@ del_keys :: proc(h: ^Heap, t: Value, keys: []Value, overlay_depth := 0) -> (res:
 	case .Null, .Absent:
 		return t, .Ok
 	case .Object:
+		for k in keys {
+			if type_of(k) != .String {
+				s := fail(h, .Types, .Delete_Paths, t, k, "field of object")
+				release(h, t)
+				return NULL, s
+			}
+		}
 		if t.kind == .Overlay {
 			return overlay_del_members(h, ensure_unique_overlay(h, t, overlay_depth) or_return, keys)
 		}
 		out := ensure_built(h, t) or_return
 		defer if status != .Ok {
 			release(h, out)
-		}
-		for k in keys {
-			if type_of(k) != .String {
-				return NULL, fail(h, .Types, .Delete_Paths, out, k, "field of object")
-			}
 		}
 		object_delete_many(h, &out, keys) or_return
 		return out, .Ok
@@ -226,13 +219,24 @@ del_keys :: proc(h: ^Heap, t: Value, keys: []Value, overlay_depth := 0) -> (res:
 			return NULL, fail_memory(h)
 		}
 		defer delete(gone, alloc)
+		kept := n
 		for k in keys {
 			#partial switch type_of(k) {
 			case .Number:
 				if i, ok := element_index(k); ok {
+					if _, is_i := as_i64(k); !is_i {
+						if f := as_f64(k); f < 0 {
+							tr := math.trunc(f)
+							if tr == 0 {
+								continue // Matches jq: `trunc(d) == 0` with `d < 0` yields `0 + n`, out of range.
+							}
+							i = int(tr)
+						}
+					}
 					idx := i + n if i < 0 else i
-					if idx >= 0 && idx < n {
+					if idx >= 0 && idx < n && !gone[idx] {
 						gone[idx] = true
+						kept -= 1
 					}
 				}
 			case .Object:
@@ -245,7 +249,10 @@ del_keys :: proc(h: ^Heap, t: Value, keys: []Value, overlay_depth := 0) -> (res:
 				release(h, from)
 				release(h, to)
 				for i in lo ..< hi {
-					gone[i] = true
+					if !gone[i] {
+						gone[i] = true
+						kept -= 1
+					}
 				}
 			case:
 				s := fail(h, .Types, .Delete_Paths, t, k, "element of array")
@@ -253,11 +260,14 @@ del_keys :: proc(h: ^Heap, t: Value, keys: []Value, overlay_depth := 0) -> (res:
 				return NULL, s
 			}
 		}
+		if kept == n && !value_has_partial(t) {
+			return t, .Ok
+		}
 		if t.kind == .Overlay {
 			return overlay_del_elements(h, ensure_unique_overlay(h, t, overlay_depth) or_return, gone)
 		}
 		defer release(h, t)
-		out := make_array(h, n) or_return
+		out := make_array(h, kept) or_return
 		defer if status != .Ok {
 			release(h, out)
 		}

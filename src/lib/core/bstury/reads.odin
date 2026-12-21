@@ -123,15 +123,20 @@ validate :: proc(src: []u8, spec := Spec.Bstury, opts := tape.Options{}, allocat
 	}
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
+	ub, uerr := unpack_body(src, info, lim, &zdec, allocator)
+	if uerr.kind != .None {
+		return tape_error_of(uerr)
+	}
+	defer unpacked_body_destroy(&ub)
 	prev_end := pad8(u64(FILE_HEADER_SIZE) + u64(info.doc_count) * DOC_DIR_ENTRY_SIZE)
 	rem_lim := lim
-	lopts := Load_Options{borrow = true, hash_seed = opts.seed}
+	lopts := Load_Options{borrow = !ub.owned, hash_seed = opts.seed}
 	for i in 0 ..< int(info.doc_count) {
-		doc_off, doc_len, derr := check_doc_dir_entry(src, i, prev_end)
+		doc_off, doc_len, derr := check_doc_dir_entry(ub.data, i, prev_end, ub.body_shift)
 		if derr.kind != .None {
 			return tape_error_of(derr)
 		}
-		_, un, uf, ua, ud, lerr := decode_doc_block(src, doc_off, doc_len, &zdec, lopts, rem_lim, allocator, validate_only = true)
+		_, un, uf, ua, ud, lerr := decode_doc_block(ub.data, doc_off, doc_len, &zdec, lopts, rem_lim, allocator, validate_only = true, body_shift = ub.body_shift)
 		if lerr.kind != .None {
 			return tape_error_of(lerr)
 		}
@@ -160,16 +165,21 @@ build :: proc(src: []u8, spec := Spec.Bstury, opts := tape.Options{}, allocator 
 		return {}, tape_error_of(herr)
 	}
 	if info.doc_count > 1 {
-		second_off := get_u64(src, FILE_HEADER_SIZE + DOC_DIR_ENTRY_SIZE)
+		second_off := u64(FILE_HEADER_SIZE) if get_u16(src, 10) & FILE_FLAG_BODY_ZSTD != 0 else get_u64(src, FILE_HEADER_SIZE + DOC_DIR_ENTRY_SIZE)
 		return {}, tape.Fault{at = second_off, kind = .Bad_Char, rules = &RULES, detail = DETAIL_TRAILING}
-	}
-	doc_off, doc_len, derr := check_doc_dir_entry(src, 0, pad8(FILE_HEADER_SIZE + DOC_DIR_ENTRY_SIZE))
-	if derr.kind != .None {
-		return {}, tape_error_of(derr)
 	}
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
-	ld, _, _, _, _, lerr := decode_doc_block(src, doc_off, doc_len, &zdec, {limits = lim, borrow = true, hash_seed = opts.seed}, lim, allocator)
+	ub, uerr := unpack_body(src, info, lim, &zdec, allocator)
+	if uerr.kind != .None {
+		return {}, tape_error_of(uerr)
+	}
+	defer unpacked_body_destroy(&ub)
+	doc_off, doc_len, derr := check_doc_dir_entry(ub.data, 0, pad8(FILE_HEADER_SIZE + DOC_DIR_ENTRY_SIZE), ub.body_shift)
+	if derr.kind != .None {
+		return {}, tape_error_of(derr)
+	}
+	ld, _, _, _, _, lerr := decode_doc_block(ub.data, doc_off, doc_len, &zdec, {limits = lim, borrow = !ub.owned, hash_seed = opts.seed}, lim, allocator, body_shift = ub.body_shift)
 	if lerr.kind != .None {
 		return {}, tape_error_of(lerr)
 	}
@@ -192,6 +202,7 @@ Records :: struct {
 	prev_end:      u64,
 	rem_lim:       Load_Limits,
 	zdec:          zstd.Decoder,
+	ub:            Unpacked_Body,
 	batch_docs:    [dynamic]Loaded_Document,
 }
 
@@ -210,6 +221,7 @@ records_release :: proc(base: ^tape.Records) {
 	r := container_of(base, Records, "records")
 	records_clear_batch(r)
 	delete(r.batch_docs)
+	unpacked_body_destroy(&r.ub)
 	zstd.decoder_destroy(&r.zdec)
 	r.inited = false
 }
@@ -265,6 +277,12 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 		r.err, r.at = tape_error_of(herr), .Done
 		return false
 	}
+	ub, uerr := unpack_body(r.src, info, lim, &r.zdec, allocator)
+	if uerr.kind != .None {
+		r.err, r.at = tape_error_of(uerr), .Done
+		return false
+	}
+	r.ub = ub
 	r.info = info
 	r.doc_idx = 0
 	r.prev_end = pad8(u64(FILE_HEADER_SIZE) + u64(info.doc_count) * DOC_DIR_ENTRY_SIZE)
@@ -278,7 +296,7 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 @(private = "file")
 records_next_bounds :: proc(r: ^Records) -> (doc_off, doc_len: u64, ok: bool) #no_bounds_check {
 	derr: Error
-	doc_off, doc_len, derr = check_doc_dir_entry(r.src, int(r.doc_idx), r.prev_end)
+	doc_off, doc_len, derr = check_doc_dir_entry(r.ub.data, int(r.doc_idx), r.prev_end, r.ub.body_shift)
 	if derr.kind != .None {
 		r.err, r.at = tape_error_of(derr), .Done
 		return 0, 0, false
@@ -297,13 +315,13 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	if !records_ensure_init(r, allocator) {
 		return 0
 	}
-	lopts := Load_Options{borrow = true, hash_seed = r.opts.seed}
+	lopts := Load_Options{borrow = !r.ub.owned, hash_seed = r.opts.seed}
 	for r.doc_idx < r.info.doc_count {
 		doc_off, doc_len, ok := records_next_bounds(r)
 		if !ok {
 			return 0
 		}
-		_, un, uf, ua, ud, lerr := decode_doc_block(r.src, doc_off, doc_len, &r.zdec, lopts, r.rem_lim, allocator, validate_only = true)
+		_, un, uf, ua, ud, lerr := decode_doc_block(r.ub.data, doc_off, doc_len, &r.zdec, lopts, r.rem_lim, allocator, validate_only = true, body_shift = r.ub.body_shift)
 		if lerr.kind != .None {
 			r.err, r.at = tape_error_of(lerr), .Done
 			return 0
@@ -368,14 +386,14 @@ records_scan :: proc(
 	if cap_n == 0 {
 		return 0
 	}
-	lopts := Load_Options{borrow = true, hash_seed = r.opts.seed}
+	lopts := Load_Options{borrow = !r.ub.owned, hash_seed = r.opts.seed}
 	filled := 0
 	for filled < cap_n && r.doc_idx < r.info.doc_count {
 		doc_off, doc_len, ok := records_next_bounds(r)
 		if !ok {
 			break
 		}
-		ld, un, uf, ua, ud, lerr := decode_doc_block(r.src, doc_off, doc_len, &r.zdec, lopts, r.rem_lim, allocator)
+		ld, un, uf, ua, ud, lerr := decode_doc_block(r.ub.data, doc_off, doc_len, &r.zdec, lopts, r.rem_lim, allocator, body_shift = r.ub.body_shift)
 		if lerr.kind != .None {
 			r.err, r.at = tape_error_of(lerr), .Done
 			break

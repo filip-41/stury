@@ -234,17 +234,13 @@ seq_prefix_recovery_stdin_file :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_multi_pipe.stdout, "\x1e{\"a\":1}\n\x1e{\"b\":2}\n")
 		testing.expect_value(t, r_multi_pipe.stderr, "")
 	}
-	r_nums := invoke_str({"--seq", "-c", "."}, "\x1e1 2\n"); defer run_out_destroy(&r_nums)
-	testing.expect_value(t, r_nums.code, 0)
-	testing.expect_value(t, r_nums.stdout, "\x1e1\n\x1e2\n")
+	expect_cli(t, {"--seq", "-c", "."}, stdin_text = "\x1e1 2\n", want_stdout = "\x1e1\n\x1e2\n")
 	r_nums_pipe := invoke_pipe_stdin(t, {"--seq", "-c", "."}, transmute([]u8)string("\x1e1 2\n")); defer run_out_destroy(&r_nums_pipe)
 	testing.expect_value(t, r_nums_pipe.code, 0)
 	testing.expect_value(t, r_nums_pipe.stdout, "\x1e1\n\x1e2\n")
 
 	// Maximal-munch scalars are not split into two values.
-	r_tf := invoke_str({"--seq", "-c", "."}, "\x1etruefalse\n"); defer run_out_destroy(&r_tf)
-	testing.expect_value(t, r_tf.code, 0)
-	testing.expect_value(t, r_tf.stdout, "")
+	expect_cli(t, {"--seq", "-c", "."}, stdin_text = "\x1etruefalse\n", want_stdout = "")
 
 	// 3. Truncated final record: earlier records are emitted, the truncated tail is reported.
 	for trunc_case in ([]string{"\x1e{\"a\":1}\n\x1e{\"b\":", "\x1e{\"a\":1} {\"b\":"}) {
@@ -327,9 +323,7 @@ stream_incremental_dups_exact_numbers_and_non_json :: proc(t: ^testing.T) {
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
 	// Emits pre-error events incrementally before failing on invalid token.
-	rs1 := invoke_str({"-c", "--stream", "."}, `[1,2,x]`); defer run_out_destroy(&rs1)
-	testing.expect_value(t, rs1.code, 5)
-	testing.expect_value(t, rs1.stdout, "[[0],1]\n[[1],2]\n")
+	expect_cli(t, {"-c", "--stream", "."}, stdin_text = `[1,2,x]`, want_code = 5, want_stdout = "[[0],1]\n[[1],2]\n")
 
 	// `--stream --stream-errors` reports error with exact path and exits 0.
 	rs2 := invoke_str({"-c", "--stream", "--stream-errors", "."}, `[1,x]`); defer run_out_destroy(&rs2)
@@ -343,13 +337,9 @@ stream_incremental_dups_exact_numbers_and_non_json :: proc(t: ^testing.T) {
 	testing.expect_value(t, rs3.stdout, "[[\"a\"],1]\n[[\"a\"],2]\n[[\"a\"]]\n")
 
 	// `--stream` works on CSV and TOML inputs.
-	rsc := invoke_str({"--from", "csv", "-c", "--stream", "."}, "a,b\n1,2\n"); defer run_out_destroy(&rsc)
-	testing.expect_value(t, rsc.code, 0)
-	testing.expect(t, strings.contains(rsc.stdout, `[["a"],"1"]`), rsc.stdout)
+	expect_cli(t, {"--from", "csv", "-c", "--stream", "."}, stdin_text = "a,b\n1,2\n", stdout_contains = `[["a"],"1"]`)
 
-	rst := invoke_str({"--from", "toml", "-c", "--stream", "."}, "a = 1\n"); defer run_out_destroy(&rst)
-	testing.expect_value(t, rst.code, 0)
-	testing.expect(t, strings.contains(rst.stdout, `[["a"],1]`), rst.stdout)
+	expect_cli(t, {"--from", "toml", "-c", "--stream", "."}, stdin_text = "a = 1\n", stdout_contains = `[["a"],1]`)
 
 	// `--stream` preserves exact big integers and decimal/exponent spellings across stdin and file.
 	src := "[123456789012345678901, 1.10, -0, 1e5, 1e9999, -123456789012345678901]"
@@ -365,9 +355,7 @@ stream_incremental_dups_exact_numbers_and_non_json :: proc(t: ^testing.T) {
 	testing.expect_value(t, rn_f.stdout, want)
 
 	// Exact big integer arithmetic under `--stream`.
-	ra := invoke_str({"-c", "--stream", "if length == 2 then .[1] += 1 else . end"}, "[123456789012345678901]"); defer run_out_destroy(&ra)
-	testing.expect_value(t, ra.code, 0)
-	testing.expect_value(t, ra.stdout, "[[0],123456789012345678902]\n[[0]]\n")
+	expect_cli(t, {"-c", "--stream", "if length == 2 then .[1] += 1 else . end"}, stdin_text = "[123456789012345678901]", want_stdout = "[[0],123456789012345678902]\n[[0]]\n")
 }
 
 @(test)
@@ -518,17 +506,12 @@ stream_dups_refuse_and_stream_errors :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. JSON `--stream --dups refuse` rejects duplicate keys with exit 5.
-	r1 := invoke_str({"--stream", "--dups", "refuse", "-c", "."}, `{"a":1,"a":2}`); defer run_out_destroy(&r1)
-	testing.expect_value(t, r1.code, 5)
-	testing.expect(t, strings.contains(r1.stderr, "Duplicate key"), r1.stderr)
+	expect_cli(t, {"--stream", "--dups", "refuse", "-c", "."}, stdin_text = `{"a":1,"a":2}`, want_code = 5, stderr_contains = "Duplicate key")
 
 	// Nested object duplicate key is also refused; sibling objects with same key name are allowed.
-	r_ok := invoke_str({"--stream", "--dups", "refuse", "-c", "."}, `[{"a":1},{"a":2}]`); defer run_out_destroy(&r_ok)
-	testing.expect_value(t, r_ok.code, 0)
+	expect_cli(t, {"--stream", "--dups", "refuse", "-c", "."}, stdin_text = `[{"a":1},{"a":2}]`)
 
-	r_nested := invoke_str({"--stream", "--dups", "refuse", "-c", "."}, `{"x":{"k":1,"k":2}}`); defer run_out_destroy(&r_nested)
-	testing.expect_value(t, r_nested.code, 5)
-	testing.expect(t, strings.contains(r_nested.stderr, "Duplicate key"), r_nested.stderr)
+	expect_cli(t, {"--stream", "--dups", "refuse", "-c", "."}, stdin_text = `{"x":{"k":1,"k":2}}`, want_code = 5, stderr_contains = "Duplicate key")
 
 	// 2. JSON `--stream --stream-errors --dups refuse` emits an error event and resyncs on the next line.
 	r2 := invoke_str({"--stream", "--stream-errors", "--dups", "refuse", "-c", "."}, "{\"a\":1,\"a\":2}\n{\"b\":3}\n"); defer run_out_destroy(&r2)
@@ -671,10 +654,8 @@ cli_each_default_compact_json_and_jsonc_json5_streams :: proc(t: ^testing.T) {
 		testing.expectf(t, rq.code == 0 && rq.stdout == "1\n2\n", "query %s: code=%d out=%q err=%s", p, rq.code, rq.stdout, rq.stderr)
 	}
 
-	rd_eq := invoke({"diff", jc, jc}); defer run_out_destroy(&rd_eq)
-	testing.expect_value(t, rd_eq.code, 0)
-	rd_ne := invoke({"diff", jc, jc2}); defer run_out_destroy(&rd_ne)
-	testing.expect_value(t, rd_ne.code, 1)
+	expect_cli(t, {"diff", jc, jc})
+	expect_cli(t, {"diff", jc, jc2}, want_code = 1)
 
 	// Comment-only JSONC/JSON5 fails non-zero across `fmt`, `check`, and `query` rather than silently succeeding with 0 records.
 	for tc in ([?][]string{
@@ -707,13 +688,9 @@ cli_fold_and_f3_piped_ndjson_parallel :: proc(t: ^testing.T) {
 		testing.expect(t, r_bad.code != 0)
 		testing.expect_value(t, r_bad.stdout, "")
 
-		r_emp_f := invoke_str({"-s", "-e", "first"}, ""); defer run_out_destroy(&r_emp_f)
-		testing.expect_value(t, r_emp_f.code, 1)
-		testing.expect_value(t, r_emp_f.stdout, "null\n")
+		expect_cli(t, {"-s", "-e", "first"}, stdin_text = "", want_code = 1, want_stdout = "null\n")
 
-		r_emp_l := invoke_str({"-s", "-e", "length"}, ""); defer run_out_destroy(&r_emp_l)
-		testing.expect_value(t, r_emp_l.code, 0)
-		testing.expect_value(t, r_emp_l.stdout, "0\n")
+		expect_cli(t, {"-s", "-e", "length"}, stdin_text = "", want_stdout = "0\n")
 
 		r_taint := invoke_pipe_stdin(t, {"-s", "map(select(.x > 5)) | length"}, transmute([]u8)string("{\"x\":10}\n123\n"))
 		defer run_out_destroy(&r_taint)
@@ -844,13 +821,9 @@ cli_agnostic_special_modes_and_piped_framing :: proc(t: ^testing.T) {
 
 	// 1. `--jsonpath -n` (null input + `-e` exit status).
 	{
-		r1 := invoke({"--jsonpath", "-n", "$"}); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "null\n")
+		expect_cli(t, {"--jsonpath", "-n", "$"}, want_stdout = "null\n")
 
-		r2 := invoke({"--jsonpath", "-n", "-e", "$.a"}); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 4)
-		testing.expect_value(t, r2.stdout, "")
+		expect_cli(t, {"--jsonpath", "-n", "-e", "$.a"}, want_code = 4, want_stdout = "")
 	}
 
 	// 2. `--jsonpath -s` on NDJSON, CSV, and YAML.
@@ -1036,5 +1009,21 @@ cli_agnostic_special_modes_and_piped_framing :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r_mid_bom)
 		testing.expectf(t, r_mid_bom.code == 0, "piped csv mid-stream BOM: code=%d stderr=%q", r_mid_bom.code, r_mid_bom.stderr)
 		testing.expect_value(t, r_mid_bom.stdout, "[\"1\",\"2\"]\n[\"\uFEFF3\",\"4\"]\n")
+
+		// G221-F01: piped JSON values `input_line_number` stays 1, 2, 3 across tiny chunks.
+		r_ln_ch := invoke_pipe_stdin(t, {"input_line_number"}, transmute([]u8)string("1\n2\n3\n"), chunk_size = 1, chunk_delay = 1 * time.Millisecond); defer run_out_destroy(&r_ln_ch)
+		testing.expect(t, r_ln_ch.code == 0 && r_ln_ch.stdout == "1\n2\n3\n", r_ln_ch.stdout)
+
+		// G212-F01/F02 & G238-F01: `--seq --stream` leading 0xEF skips cleanly without Malformed BOM or `(need RS to resync)`.
+		r_ef := invoke_pipe_stdin(t, {"--seq", "--stream", "--stream-errors", "-c", "."}, []u8{0xEF, 0x1E, '1', '\n', 0x1E, '{', '\n'}); defer run_out_destroy(&r_ef)
+		testing.expect(t, !strings.contains(r_ef.stderr, "Malformed BOM") && !strings.contains(r_ef.stdout, "need RS to resync") && strings.contains(r_ef.stdout, "[[],1]"), r_ef.stdout)
+
+		// G213-F02: `--stream --skip-bad` reports skipped count.
+		r_ssb := invoke_pipe_stdin(t, {"--stream", "--skip-bad", "-c", "."}, transmute([]u8)string("{\"a\":1}\n{bad}\n")); defer run_out_destroy(&r_ssb)
+		testing.expect(t, r_ssb.code == 5 && strings.contains(r_ssb.stderr, "bad record skipped"), r_ssb.stderr)
+
+		// G030-F01: piped CSV lone-CR header faults instead of being masked by synthetic '\n'.
+		r_lcr := invoke_pipe_stdin(t, {"--from", "csv", "."}, transmute([]u8)string("a,b\r1,2\n")); defer run_out_destroy(&r_lcr)
+		testing.expect_value(t, r_lcr.code, 5)
 	}
 }

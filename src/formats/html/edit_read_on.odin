@@ -13,15 +13,18 @@ import "stury:lib/ops/edit"
 // HTML5 edit element-span locators, read-on tail detection, and two-pass trimming/excision.
 
 @(private = "file")
+element_head :: #force_inline proc "contextless" (src: []u8, k: tape.Token) -> (lo, name, open: u64) {
+	if k.n == 0 {
+		return k.lo, k.lo, k.lo
+	}
+	return k.lo - 1, k.lo + u64(k.n), html_tag_end(src, k.lo - 1)
+}
+
+@(private = "file")
 leaf_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> (e: markup.Element) {
 	src := doc.src
 	k, n := doc.nodes[v - 1], doc.nodes[v]
-	if k.n == 0 {
-		e.lo, e.name, e.open = k.lo, k.lo, k.lo
-	} else {
-		e.lo, e.name = k.lo - 1, k.lo + u64(k.n)
-		e.open = html_tag_end(src, e.lo)
-	}
+	e.lo, e.name, e.open = element_head(src, k)
 	c := max(e.open, n.lo + u64(n.n))
 	if n.kind == .Plain && n.spelling & TEXT_PIECES != 0 { c = max(e.open, min(c, text_before_read_on(doc, n.lo))) }
 	for f in tape.facts_of(doc, v) {
@@ -46,12 +49,7 @@ html_element_of :: proc "contextless" (doc: ^tape.Document, v_in: tape.Node_Inde
 	}
 	k, n := doc.nodes[v - 1], doc.nodes[v]
 	if n.kind != .Object { return leaf_element_of(doc, v) }
-	if k.n == 0 {
-		e.lo, e.name, e.open = k.lo, k.lo, k.lo
-	} else {
-		e.lo, e.name = k.lo - 1, k.lo + u64(k.n)
-		e.open = html_tag_end(src, e.lo)
-	}
+	e.lo, e.name, e.open = element_head(src, k)
 	e.hi, _ = close_end(doc, v)
 	e.close = e.hi
 	last := tape.NO_NODE
@@ -114,7 +112,7 @@ html_tag_end :: proc "contextless" (src: []u8, lo: u64) -> u64 {
 @(private = "file")
 end_tag_at :: proc "contextless" (src: []u8, at: u64, name: string) -> bool {
 	lo, hi := at + 2, at + 2 + u64(len(name))
-	if hi >= u64(len(src)) || src[at] != '<' || src[at + 1] != '/' || !fold_name_equal(src[lo:hi], name) { return false }
+	if hi >= u64(len(src)) || src[at] != '<' || src[at + 1] != '/' || !spell.ascii_eq_fold(string(src[lo:hi]), name) { return false }
 	return is_space(src[hi]) || src[hi] == '/' || src[hi] == '>'
 }
 
@@ -235,7 +233,7 @@ ends_with_byte_ranges :: proc(text: string, src: []u8, spans: []edit.Byte_Range)
 }
 
 @(private = "file")
-text_past :: proc(doc: ^tape.Document, parents: []tape.Node_Index, v: tape.Node_Index, close: u64, allocator: runtime.Allocator) -> (res: [dynamic]edit.Byte_Range, err: runtime.Allocator_Error) {
+text_past :: proc(doc: ^tape.Document, parents: []tape.Node_Index, v: tape.Node_Index, close: u64, allocator: runtime.Allocator) -> (res: [dynamic]edit.Byte_Range, err: edit.Error) {
 	Past :: struct { src: []u8, name: string, closes: [dynamic]u64, texts: [dynamic]edit.Byte_Range, allocator: runtime.Allocator, ctx: runtime.Context, oom: bool }
 	on :: proc "contextless" (p: ^Past, t: ^Html_Token) -> Token_Action {
 		context = p.ctx
@@ -245,9 +243,9 @@ text_past :: proc(doc: ^tape.Document, parents: []tape.Node_Index, v: tape.Node_
 			if _, err := append(&p.texts, edit.Byte_Range{lo = t.lo, hi = t.hi}); err != nil { p.oom = true; return .Stop }
 		case .Comment, .Error:
 		case .End_Tag:
-			name := p.src[t.name.lo:][:t.name.n]
-			if fold_name_equal(name, "body") || fold_name_equal(name, "html") { return .Next }
-			if fold_name_equal(name, p.name) || slice.contains(p.closes[:], t.lo) { return .Stop }
+			name := string(p.src[t.name.lo:][:t.name.n])
+			if spell.ascii_eq_fold(name, "body") || spell.ascii_eq_fold(name, "html") { return .Next }
+			if spell.ascii_eq_fold(name, p.name) || slice.contains(p.closes[:], t.lo) { return .Stop }
 		case: return .Stop
 		}
 		return .Next
@@ -255,10 +253,10 @@ text_past :: proc(doc: ^tape.Document, parents: []tape.Node_Index, v: tape.Node_
 	nbuf: [128]u8 = ---
 	name, name_owned := key_name_temp(doc, v - 1, nbuf[:], allocator)
 	defer if name_owned { delete(name, allocator) }
-	closes := make([dynamic]u64, 0, 8, allocator) or_return
-	texts := make([dynamic]edit.Byte_Range, 0, 4, allocator) or_return
-	p := Past{src = doc.src, name = name, closes = closes, texts = texts, allocator = allocator, ctx = context}
+	p := Past{src = doc.src, name = name, allocator = allocator, ctx = context}
+	p.closes = make([dynamic]u64, 0, 8, allocator) or_return
 	defer delete(p.closes)
+	p.texts = make([dynamic]edit.Byte_Range, 0, 4, allocator) or_return
 	if parents != nil {
 		for a := parents[v]; a != tape.ROOT && a != tape.NO_NODE; a = parents[a] {
 			if doc.nodes[a].kind == .Object {
@@ -271,10 +269,15 @@ text_past :: proc(doc: ^tape.Document, parents: []tape.Node_Index, v: tape.Node_
 			}
 		}
 	}
-	_, _, _ = tokenize(doc.src, &p, on, from = close, allocator = allocator)
+	terr := tokenize(doc.src, &p, on, from = close, allocator = allocator)
 	if p.oom {
 		delete(p.texts)
 		return nil, .Out_Of_Memory
+	}
+	if terr != nil {
+		delete(p.texts)
+		if aerr, is_a := terr.(runtime.Allocator_Error); is_a { return nil, aerr }
+		return nil, edit.refuse(.Invalid_Result, "failed to tokenize HTML past element close")
 	}
 	return p.texts, nil
 }

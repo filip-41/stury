@@ -20,17 +20,18 @@ Spec :: enum u8 {
 
 // Options of a TOML read. `budget` sets `depth` (a table a header names counts as nested, as do arrays and inline
 // tables), `nodes`, `memory` and `steps` (a step is one container). TOML refuses `.Invalid_Utf8` (`Bad_Option{"tolerate"}`)
-// and ignores tolerances for constructs it does not have; it takes no `format` options, which a read refuses. `dups` takes any policy but `.All`, as a text with a
-// repeated key is a fault, so no policy has a repeat to keep.
+// and ignores tolerances for constructs it does not have; it takes no `format` options, which a read refuses. `scan`,
+// `check`, `records_scan`, and pathed `records_open` refuse `dups = .All`; `validate`, `build`, and pathless
+// `records_validate`/`records_next` accept it via `tape.validate_dups`.
 Options :: tape.Options
 
 @(private)
-CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers}
+CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers, .Preserve_Float}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
-	.Toml_1_0 = {name = "toml", id = ID + tape.Format_Id(Spec.Toml_1_0), facts = FACTS, caps = CAPS, dups = .Last, refuses = {.Invalid_Utf8}, bounds = bounds, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
-	.Toml_1_1 = {name = "toml-1.1", id = ID + tape.Format_Id(Spec.Toml_1_1), facts = FACTS, caps = CAPS, dups = .Last, refuses = {.Invalid_Utf8}, bounds = bounds, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Toml_1_0 = {name = "toml1.0", id = ID + tape.Format_Id(Spec.Toml_1_0), facts = FACTS, caps = CAPS, dups = .Last, refuses = {.Invalid_Utf8}, bounds = bounds, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = tape.room_span, close_end = close_end},
+	.Toml_1_1 = {name = "toml", id = ID + tape.Format_Id(Spec.Toml_1_1), facts = FACTS, caps = CAPS, dups = .Last, refuses = {.Invalid_Utf8}, bounds = bounds, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = tape.room_span, close_end = close_end},
 }
 
 // The facts a TOML text holds: its comments, and in its nodes' spellings a date-time's type and how a value is written,
@@ -46,11 +47,6 @@ ID :: tape.FORMAT_ID_TOML
 // pass a document's format to a call that takes one. Nil for a `spec` out of range.
 as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
-}
-
-// Writes the message of `err`, an error of a read of `src`, into `buf` and returns it, led by its line and column.
-error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
-	return tape.error_message(buf, err, src, as(.Toml_1_1))
 }
 
 // Returns the error in `src`, or nil when `src` is one text of `spec`. Reads the text into a tree of its tables in
@@ -90,22 +86,25 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Toml_1_
 	return {}, tape.Bad_Option{"spec"}
 }
 
-// Walks `src` as `S` for hook `h` from its registers `regs`, the walk the reads above run. Returns the end of the text
+// Walks `src` as `spec` for hook `h` from its registers `regs`, the walk the reads above run. Returns the end of the text
 // or the error, and whether the walk used a rule of `opts.tolerate`, which it never does. A stop of the hook is no
 // error. The hook keeps the protocol `hook.check` checks, and has no `.Walk`.
-walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+walk :: proc(src: []u8, spec: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
-	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
+	if spec > max(Spec) {
+		return 0, tape.Bad_Option{"spec"}, false
+	}
+	if e := tape.options_refused(&FORMATS[spec], opts); e != nil {
 		return 0, e, false
 	}
 	ctx := context
 	if opts.pieces != nil {
-		return piece_read(src, S, opts, h, regs, allocator, &ctx, on)
+		return piece_read(src, spec, opts, h, regs, &ctx, on)
 	}
 	if opts.budget.steps != 0 {
-		return walk_text(src, S, true, opts, h, regs, allocator, &ctx, on)
+		return walk_text(src, spec, true, opts, h, regs, allocator, &ctx, on)
 	}
-	return walk_text(src, S, false, opts, h, regs, allocator, &ctx, on)
+	return walk_text(src, spec, false, opts, h, regs, allocator, &ctx, on)
 }
 
 @(private = "file")
@@ -134,7 +133,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 	}
 	// The walk sizes the document's room once the text is read, so it starts with the least.
 	// Table_Tree rejects duplicate keys during parsing, so no post-build duplicate scan is needed.
-	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, nil, max(int))
+	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, build.default_node_bound, walk, nil, max(int))
 }
 
 @(private = "file")
@@ -149,13 +148,5 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
-	return spelled_present(build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, walk))
-}
-
-// The most nodes a text of `src` can make, at most one a byte plus the root and slack: a key and its value take at
-// least two bytes, a table a dotted key or a header's path makes takes its key part and the byte after it, and an
-// array element takes at least a byte. Its depth bounds no more.
-@(private)
-node_bound :: #force_inline proc "contextless" (src: []u8, _: u64) -> u64 {
-	return u64(len(src)) + 16
+	return spelled_present(build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, build.default_node_bound, walk))
 }

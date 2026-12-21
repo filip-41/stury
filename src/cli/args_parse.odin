@@ -7,13 +7,14 @@ import "core:strings"
 import "stury:engine"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
 @(private = "file", optimization_mode = "favor_size")
-parse_no_format_list :: proc(raw: string, out: ^schema.String_Formats, a: runtime.Allocator) -> string {
+parse_no_format_list :: proc(raw: string, out: ^rules.String_Formats, a: runtime.Allocator) -> string {
 	list_err :: proc(prefix, raw_val: string, a: runtime.Allocator) -> string {
-		valid, _ := strings.join(schema.format_names(), ", ", a)
+		valid, _ := strings.join(rules.FORMAT_NAMES[:], ", ", a)
 		defer delete(valid, a)
 		if raw_val == "" {
 			return fmt.aprintf("%s (valid: %s)", prefix, valid, allocator = a)
@@ -31,9 +32,9 @@ parse_no_format_list :: proc(raw: string, out: ^schema.String_Formats, a: runtim
 		if part == "" {
 			return list_err("empty format name in --no-format", raw, a)
 		}
-		fm := schema.format_of(part)
+		fm := rules.format_of(part)
 		if fm == .None {
-			return invalid_choice_err("unknown --no-format", part, schema.format_names(), a)
+			return invalid_choice_err("unknown --no-format", part, rules.FORMAT_NAMES[:], a)
 		}
 		out^ += {fm}
 		if comma < 0 { break }
@@ -198,7 +199,6 @@ suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string
 		if f.long == "" || f.hidden { continue }
 		if (f.long == "explain" || f.long == "explain-analyze") && scope != .Root { continue }
 		if f.long == "explain-config" && scope != .Check && scope != .Fmt { continue }
-		if (scope == .Diff || scope == .Schema_Diff) && f.long == "json" { continue }
 		all_buf[all_n] = f.long
 		all_n += 1
 		if scope in f.scopes {
@@ -280,15 +280,16 @@ parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, st
 		if val == sv.name { return Schema_Verb(i + 1), "" }
 		cands[i] = sv.name
 	}
+	joined, _ := strings.join(cands[:], ", ", a)
+	defer delete(joined, a)
 	if cand := spell.did_you_mean(val, cands[:]); cand != "" {
-		return .None, fmt.aprintf("schema takes infer, sample, odin, or diff, not %s; did you mean %q?", val, cand, allocator = a)
+		return .None, fmt.aprintf("schema takes %s, not %s; did you mean %q?", joined, val, cand, allocator = a)
 	}
-	return .None, fmt.aprintf("schema takes infer, sample, odin, or diff, not %s", val, allocator = a)
+	return .None, fmt.aprintf("schema takes %s, not %s", joined, val, allocator = a)
 }
 
 @(private = "file", optimization_mode = "favor_size")
 parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
-	TOPICS_HINT :: "(topics: sq, sql, jsonpath, xpath, css, json, csv, yaml, xml, html, toml, dotenv, ini, hcl, cbor, msgpack, columnar, sheet, bstury, plus subcommands)"
 	a := o.allocator
 	topics: [2]string
 	n_topics := 0
@@ -328,10 +329,19 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 		n := 0
 		for sc in COMP_SUBCOMMANDS { cands[n] = sc.name; n += 1 }
 		for e in HELP_TOPICS { cands[n] = e.name; n += 1 }
-		if cand := spell.did_you_mean(topics[0], cands[:n]); cand != "" {
-			return fmt.aprintf("unknown help topic %q; did you mean %q? %s", topics[0], cand, TOPICS_HINT, allocator = a)
+		hint := strings.builder_make(a)
+		defer strings.builder_destroy(&hint)
+		strings.write_string(&hint, "(topics: ")
+		for e in HELP_TOPICS {
+			if !e.complete { continue }
+			strings.write_string(&hint, e.name)
+			strings.write_string(&hint, ", ")
 		}
-		return fmt.aprintf("unknown help topic %q %s", topics[0], TOPICS_HINT, allocator = a)
+		strings.write_string(&hint, "plus subcommands)")
+		if cand := spell.did_you_mean(topics[0], cands[:n]); cand != "" {
+			return fmt.aprintf("unknown help topic %q; did you mean %q? %s", topics[0], cand, strings.to_string(hint), allocator = a)
+		}
+		return fmt.aprintf("unknown help topic %q %s", topics[0], strings.to_string(hint), allocator = a)
 	}
 	if n_topics == 2 {
 		if o.command != .Schema {
@@ -514,7 +524,7 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 apply_output_file_inferences :: proc(opts: ^Options) {
 	if opts.output_file == "" || opts.output_file == "-" { return }
 	stripped, comp := engine.strip_compression_suffix(opts.output_file)
-	if opts.compress == .None && comp != .None && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions && !opts.check && !opts.diff_preview {
+	if .Compress not_in opts.cli_set && comp != .None && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions && !opts.check && !opts.diff_preview {
 		#partial switch comp {
 		case .Gzip: opts.compress = .Gzip
 		case .Zstd: opts.compress = .Zstd
@@ -535,14 +545,13 @@ apply_output_file_inferences :: proc(opts: ^Options) {
 		}
 	}
 	if e, fr, ok := engine.format_of_path(stripped); ok {
-		if e.id != .Bstury && (e.binary || e.tabular) && (opts.ascii || opts.color_mode == .Always || opts.tab || opts.indent_set || opts.compact || opts.seq) {
-			return
-		}
-		if opts.seq && !(e.id == .Json && (fr == .Single || fr == .Seq)) {
-			return
-		}
-		if e.id == .Json && fr == .Lines && (opts.tab || (opts.indent_set && opts.indent > 0)) {
-			return
+		if !e.binary && !e.tabular {
+			if opts.seq && !(e.id == .Json && (fr == .Single || fr == .Seq)) {
+				return
+			}
+			if e.id == .Json && fr == .Lines && (opts.tab || (opts.indent_set && opts.indent > 0)) {
+				return
+			}
 		}
 		opts.has_to = true
 		opts.to_spec = e.spec
@@ -650,6 +659,7 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		case:
 			return invalid_choice_err("invalid --compress", val, COMPRESS_CHOICES[:], a)
 		}
+		o.cli_set += {.Compress}
 	case "compress-level":
 		n, ok := strconv.parse_int(val, 10)
 		if !ok || n < 1 || n > 9 {

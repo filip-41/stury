@@ -499,34 +499,22 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record
 				tape.destroy_children(&it0)
 				return true
 			}
-			slots: [64]u8
-			items: [32]string = ---
-			n := 0
+			slots: [INLINE_UNIQUE_SLOTS]u8
+			items: [INLINE_UNIQUE_STRINGS]string = ---
+			n := u8(0)
 			fast_ok := true
 			for {
 				_, ch, cp := tape.next_child(r, &it0)
 				if cp != .Found { break }
 				tok := doc.nodes[ch]
-				if tok.kind != .String || (tok.spelling & tape.SPELLING_DECODE != 0) || n >= 32 {
+				if tok.kind != .String || (tok.spelling & tape.SPELLING_DECODE != 0) || n >= INLINE_UNIQUE_STRINGS {
 					fast_ok = false
 					break
 				}
-				s := string(doc.src[tok.lo:][:tok.n])
-				hv := member_hash(s) & 63
-				for {
-					slot := slots[hv]
-					if slot == 0 {
-						slots[hv] = u8(n + 1)
-						items[n] = s
-						n += 1
-						break
-					}
-					if items[slot - 1] == s {
-						tape.destroy_children(&it0)
-						emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
-						return false
-					}
-					hv = (hv + 1) & 63
+				if _, added := inline_uniq_insert(slots[:], items[:], &n, string(doc.src[tok.lo:][:tok.n])); !added {
+					tape.destroy_children(&it0)
+					emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
+					return false
 				}
 			}
 			tape.destroy_children(&it0)
@@ -582,33 +570,29 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record
 			return false
 		}
 		head := heads[hv]
-		when IS_DOC {
-			for i := head; i > 0; i = items[i - 1].prev {
-				if !charge_step_one(h) { return false }
-				eq, eerr := rules.value_equal(val, rules.Value(rules.Node_Ref{doc = doc, node = items[i - 1].node}), h.dups, h.scratch)
-				if eerr != nil {
-					h.fatal = .No_Memory
-					return false
-				}
-				if eq {
-					emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
-					return false
-				}
+		for i := head; i > 0; {
+			if !charge_step_one(h) { return false }
+			prev_val: rules.Value
+			when IS_DOC {
+				prev_val = rules.Node_Ref{doc = doc, node = items[i - 1].node}
+				i = items[i - 1].prev
+			} else {
+				prev_val = src[i - 1]
+				i = items[i - 1]
 			}
+			eq, eerr := rules.value_equal(val, prev_val, h.dups, h.scratch)
+			if eerr != nil {
+				h.fatal = .No_Memory
+				return false
+			}
+			if eq {
+				emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
+				return false
+			}
+		}
+		when IS_DOC {
 			items[n] = {ch, head}
 		} else {
-			for i := head; i > 0; i = items[i - 1] {
-				if !charge_step_one(h) { return false }
-				eq, eerr := rules.value_equal(val, src[i - 1], h.dups, h.scratch)
-				if eerr != nil {
-					h.fatal = .No_Memory
-					return false
-				}
-				if eq {
-					emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
-					return false
-				}
-			}
 			items[n] = head
 		}
 		if _, merr := map_insert(&heads, hv, n + 1); merr != nil {

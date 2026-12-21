@@ -17,10 +17,11 @@ integer_text :: proc "contextless" (span: []u8, buf: []u8) -> string {
 	return string(buf[:k])
 }
 
+// Returns `("", false)` for non-finite floats (NaN/±Inf).
 @(private)
 number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (string, bool) {
 	span := src[t.lo:t.lo + u64(t.n)]
-	room := number_room(src, t)
+	room := number_room(t)
 	if len(buf) < room {
 		return "", false
 	}
@@ -30,9 +31,9 @@ number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (strin
 	return integer_text(span, buf), true
 }
 
+// Returns 40 for floats (matching CBOR; jq's longest binary64 text is 35 B) and 24 for integers.
 @(private)
-number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
-	_ = src
+number_room :: proc "contextless" (t: tape.Node) -> int {
 	if t.spelling & tape.NUMBER_KIND == NUMBER_FLOAT {
 		return 40
 	}

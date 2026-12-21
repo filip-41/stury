@@ -102,25 +102,12 @@ translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder) ->
 // Parses `{n}`, `{n,}`, or `{n,m}` where `n <= m <= MAX_REPEAT`.
 @(private = "file", require_results)
 parse_iregexp_quantifier :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bool {
-	i, n := idx^ + 1, len(pat)
-	min_val, min_digits, _ := number(pat, &i, MAX_REPEAT + 1)
-	if min_digits == 0 || min_val > MAX_REPEAT || i >= n {
+	next_i, _, ok := parse_quantifier_brace(pat, idx^, MAX_REPEAT)
+	if !ok {
 		return false
 	}
-	if pat[i] == ',' {
-		i += 1
-		if i < n && pat[i] != '}' {
-			max_val, max_digits, _ := number(pat, &i, MAX_REPEAT + 1)
-			if max_digits == 0 || max_val > MAX_REPEAT || max_val < min_val {
-				return false
-			}
-		}
-	}
-	if i >= n || pat[i] != '}' {
-		return false
-	}
-	strings.write_string(out, pat[idx^:i + 1])
-	idx^ = i + 1
+	strings.write_string(out, pat[idx^:next_i])
+	idx^ = next_i
 	return true
 }
 
@@ -230,36 +217,23 @@ parse_iregexp_single_char_esc :: proc(pat: string, idx: ^int, out: ^strings.Buil
 	if i + 1 >= len(pat) {
 		return 0, false
 	}
-	c := pat[i + 1]
-	switch c {
-	case '(', ')', '*', '+', '-', '.', '?', '[', '\\', ']', '^', '{', '|', '}':
-		r = rune(c)
-	case 'n':
-		r = '\n'
-	case 'r':
-		r = '\r'
-	case 't':
-		r = '\t'
-	case:
+	b, bok := single_char_esc(pat[i + 1])
+	if !bok {
 		return 0, false
 	}
 	strings.write_byte(out, '\\')
-	strings.write_byte(out, c)
+	strings.write_byte(out, pat[i + 1])
 	idx^ = i + 2
-	return r, true
+	return rune(b), true
 }
 
 @(private = "file", require_results)
 parse_iregexp_prop :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bool {
 	i := idx^
-	if i + 3 >= len(pat) || pat[i + 2] != '{' {
+	_, end, ok := parse_prop_escape(pat, i + 2)
+	if !ok {
 		return false
 	}
-	close_idx := strings.index_byte(pat[i + 3:min(len(pat), i + 6)], '}')
-	if close_idx <= 0 || !is_unicode_category(pat[i + 3:i + 3 + close_idx]) {
-		return false
-	}
-	end := i + 3 + close_idx + 1
 	strings.write_string(out, pat[i:end])
 	idx^ = end
 	return true

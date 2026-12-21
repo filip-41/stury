@@ -150,14 +150,20 @@ destroy_arena :: proc(arena: ^^mem.Dynamic_Arena) {
 }
 
 @(private, require_results)
+alloc_hashes_slices :: proc(d: ^Differ) -> Error {
+	d.hashes[0] = make([]u64, len(d.docs[0].nodes), d.scratch) or_return
+	if d.docs[0] == d.docs[1] {
+		d.hashes[1] = d.hashes[0]
+	} else {
+		d.hashes[1] = make([]u64, len(d.docs[1].nodes), d.scratch) or_return
+	}
+	return nil
+}
+
+@(private, require_results)
 alloc_hashes :: proc(d: ^Differ, ra, rb: tape.Node_Index) -> Error {
 	if ka := d.docs[0].nodes[ra].kind; ka > .Plain && ka == d.docs[1].nodes[rb].kind {
-		d.hashes[0] = make([]u64, len(d.docs[0].nodes), d.scratch) or_return
-		if d.docs[0] == d.docs[1] {
-			d.hashes[1] = d.hashes[0]
-		} else {
-			d.hashes[1] = make([]u64, len(d.docs[1].nodes), d.scratch) or_return
-		}
+		return alloc_hashes_slices(d)
 	}
 	return nil
 }

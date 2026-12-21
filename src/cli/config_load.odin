@@ -419,7 +419,7 @@ load_config_files :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf
 load_config_check :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, cc: ^Compiled_Check) -> bool {
 	if !model.was_set(m, Config_File, cf.set, "check") { return true }
 	ck := &cf.check
-	if model.was_set(m, Config_Check, ck.set, "report") { cc.has_report, cc.report = true, Report_Kind(ck.report) }
+	if model.was_set(m, Config_Check, ck.set, "report") { cc.has_report, cc.report = true, ck.report }
 	if model.was_set(m, Config_Check, ck.set, "baseline") {
 		res_bl, blok := validate_local_file_path(lc, "/check", "baseline", ck.baseline, must_exist = false)
 		if !blok { return false }
@@ -435,7 +435,7 @@ load_config_fmt :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: 
 	if !model.was_set(m, Config_File, cf.set, "fmt") { return true }
 	fm := &cf.fmt
 	if !load_compiled_fmt_opts(lc, m, Config_Fmt, &fm.write, fm.set, "/fmt", "[fmt]", &cfm.fmt_opts) { return false }
-	if model.was_set(m, Config_Fmt, fm.set, "report") { cfm.has_report, cfm.report = true, Report_Kind(fm.report) }
+	if model.was_set(m, Config_Fmt, fm.set, "report") { cfm.has_report, cfm.report = true, fm.report }
 	return true
 }
 

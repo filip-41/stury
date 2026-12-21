@@ -137,4 +137,17 @@ check_filter_jq_and_jsonpath_over_json_schema_and_ddl :: proc(t: ^testing.T) {
 			testing.expectf(t, strings.contains(r.stderr, "CSV/TSV/DSV"), "args=%v: stderr=%q", bad_dsv, r.stderr)
 		}
 	}
+	// G245-F01: 33-level closed schema sets truncation flag/note even when valid.
+	{
+		sb := strings.builder_make(); defer strings.builder_destroy(&sb)
+		for _ in 0 ..< 33 { strings.write_string(&sb, `{"type":"object","additionalProperties":false,"properties":{"a":`) }
+		strings.write_string(&sb, `{"type":"integer"}`)
+		for _ in 0 ..< 33 { strings.write_string(&sb, `}}`) }
+		deep_sch := write_tmp_file(t, dir, "deep33.json", transmute([]u8)strings.to_string(sb)); defer delete(deep_sch)
+		deep_f := strings.repeat(".a", 33, context.allocator); defer delete(deep_f)
+		expect_cli(t, {"check", "--filter", deep_f, "--schema", deep_sch}, want_code = 0, stderr_contains = "truncated")
+		expect_cli(t, {"check", "--filter", deep_f, "--schema", deep_sch, "--report", "json"}, want_code = 0, stdout_contains = `"truncated": true`)
+	}
+	// G245-F02: compile error emits `--report json` with real error text.
+	expect_cli(t, {"check", "--filter", ".[", "--schema", json_sch, "--report", "json"}, want_code = 3, stdout_contains = `"filter.compile"`)
 }

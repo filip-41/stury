@@ -13,24 +13,23 @@ SPINE_LEVELS, SIDE_MEMBERS, SIDE_BYTES :: 4, 16, 4096
 // Finds the array that holds the bulk of `src`, read as `spec`: its root array, or the array a root object holds up to
 // `SPINE_LEVELS` objects deep, past at most `SIDE_MEMBERS` members in each object whose values end within `SIDE_BYTES`.
 // A key on the way must be quoted with `"` (or `'...'` / identifier in `.Json5`). `at` is the array's `[` and `levels`
-// the objects around it. False when there is none. Allocates nothing.
-spine :: proc(src: []u8, spec := Spec.Json, opts := Options{}) -> (at: u64, levels: int, ok: bool) {
+// the objects around it. False when there is none. Coarse heuristic: allocates nothing; callers must validate the shell.
+spine :: proc(src: []u8, spec := Spec.Json) -> (at: u64, levels: int, ok: bool) {
 	hook.probe_stack(hook.READ_STACK)
 	switch spec {
-	case .Json:  return spine_of(src, opts, .Json)
-	case .Jsonc: return spine_of(src, opts, .Jsonc)
-	case .Json5: return spine_of(src, opts, .Json5)
+	case .Json:  return spine_of(src, .Json)
+	case .Jsonc: return spine_of(src, .Jsonc)
+	case .Json5: return spine_of(src, .Json5)
 	}
 	return
 }
 
 @(private)
-spine_of :: proc(src: []u8, opts: Options, $S: Spec) -> (at: u64, levels: int, ok: bool) {
+spine_of :: proc(src: []u8, $S: Spec) -> (at: u64, levels: int, ok: bool) {
 	p := raw_data(src)
 	end := p[len(src):]
 	q := element_gap(p[spell.bom_length(src):], end, S)
-	limit := tape.read_depth(opts)
-	for q != nil && q < end && u64(levels) < limit {
+	for q != nil && q < end && levels <= SPINE_LEVELS {
 		if q[0] == '[' {
 			return u64(intrinsics.ptr_sub(q, p)), levels, true
 		}
@@ -47,7 +46,7 @@ spine_of :: proc(src: []u8, opts: Options, $S: Spec) -> (at: u64, levels: int, o
 			err: tape.Error
 			when S == .Json5 {
 				if q[0] == '"' || q[0] == '\'' {
-					hi, err = spine_walk(src, q, end, S, opts)
+					hi, err = spine_walk(src, q, end, S)
 					if err != nil {
 						return
 					}
@@ -62,7 +61,7 @@ spine_of :: proc(src: []u8, opts: Options, $S: Spec) -> (at: u64, levels: int, o
 				if q[0] != '"' {
 					return
 				}
-				hi, err = spine_walk(src, q, end, S, opts)
+				hi, err = spine_walk(src, q, end, S)
 				if err != nil {
 					return
 				}
@@ -77,8 +76,8 @@ spine_of :: proc(src: []u8, opts: Options, $S: Spec) -> (at: u64, levels: int, o
 			}
 			// A value that does not end within `SIDE_BYTES` is the one the spine runs through.
 			pos := intrinsics.ptr_sub(q, p)
-			bound := p[min(len(src), pos + SIDE_BYTES):]
-			if hi, err = spine_walk(src, q, bound, S, opts); err != nil {
+			bound := p[pos + min(len(src) - pos, SIDE_BYTES):]
+			if hi, err = spine_walk(src, q, bound, S); err != nil {
 				break
 			}
 			q = element_gap(p[hi:], end, S)
@@ -91,12 +90,12 @@ spine_of :: proc(src: []u8, opts: Options, $S: Spec) -> (at: u64, levels: int, o
 }
 
 @(private)
-spine_walk :: proc "contextless" (src: []u8, q, end: [^]u8, $S: Spec, opts: Options) -> (hi: u64, err: tape.Error) {
+spine_walk :: proc "contextless" (src: []u8, q, end: [^]u8, $S: Spec) -> (hi: u64, err: tape.Error) {
 	stack: [WALK_LEVELS]u32 = ---
 	none: hook.No_Hooks
 	regs: hook.Regs
 	w: Walk(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS) = ---
-	walk_init(&w, src, raw_data(stack[:]), &none, &regs, {}, nil, tape.read_depth(opts), opts.tolerate, 0)
+	walk_start(&w, src, raw_data(stack[:]), &none, &regs, {}, nil, tape.DEFAULT_DEPTH, {}, 0)
 	w.depth = min(w.limit, WALK_LEVELS)
 	res := enter(q, end, indent_start(&w), &w, regs.a, regs.b, regs.c, GAP_OFF, hook.no_hook)
 	hi, err, _ = hook.walk_error(res, &RULES)

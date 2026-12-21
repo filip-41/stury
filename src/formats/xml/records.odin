@@ -50,6 +50,7 @@ Records :: struct {
 	// it has given no `Object`, which the window keeps, `max(u64)` for none, as `window_hold` gives them.
 	tags:          [dynamic]u8,
 	inner:         u64,
+	inner_depth:   u64,
 }
 
 // The member a record under `.Members` gives.
@@ -81,10 +82,12 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 			return
 		}
 		r.dups = tape.read_dups(&FORMATS[spec], opts.dups)
-		taken, e := make([dynamic]u64, (len(path) + 63) / 64, r.allocator)
-		r.taken = taken
-		if e != nil {
-			r.err, r.at = e, .Done
+		if r.dups == .First {
+			taken, e := make([dynamic]u64, (len(path) + 63) / 64, r.allocator)
+			r.taken = taken
+			if e != nil {
+				r.err, r.at = e, .Done
+			}
 		}
 	}
 	return
@@ -123,14 +126,12 @@ records_close :: proc(records: ^tape.Records) {
 // when `err` says why, nil at the text's end.
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	if r.spec != .Xml { return }
 	return records_validate_as(r, out, .Xml, true, allocator) if records_lax(r) else records_validate_as(r, out, .Xml, false, allocator)
 }
 
 // Reads the next records of `r` into `out`, with every offset from the text's first byte.
 @(require_results)
 records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	if r.spec != .Xml { return }
 	return records_next_as(r, out, .Xml, true, allocator) if records_lax(r) else records_next_as(r, out, .Xml, false, allocator)
 }
 
@@ -143,7 +144,6 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		r.err, r.at = tape.Bad_Option{"path"}, .Done
 		return
 	}
-	if r.spec != .Xml { return }
 	return records_scan_as(r, demand, out, docs, .Xml, true, read, allocator) if records_lax(r) else records_scan_as(r, demand, out, docs, .Xml, false, read, allocator)
 }
 
@@ -188,7 +188,13 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 		}
 		return walked
 	}
-	n := build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, record_frame, walk)
+	def_exp := tape.default_expansion(u64(len(r.src)))
+	n: int
+	if r.opts.budget.expansion > def_exp || u64(r.opts.budget.nodes) > def_exp {
+		n = build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound_expanded, record_frame, walk)
+	} else {
+		n = build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, record_frame, walk)
+	}
 	members_window_end(r)
 	// A member's facts hold none of the root's declarations.
 	whole := demand != nil && demand.facts && r.framing != .Members
@@ -271,7 +277,7 @@ member_framer_hook :: proc "contextless" (h: ^Member_Framer, s: hook.Regs, t: ta
 		}
 	case t.kind == .Object:
 		h.level += 1
-		if step := int(h.level) - 2; step >= 0 && step < len(r.path) {
+		if step := int(h.level) - 2; r.dups == .First && step >= 0 && step < len(r.path) {
 			r.taken[step / 64] &~= 1 << uint(step % 64)
 		}
 	case int(h.level) == len(r.path) + 2:
@@ -466,6 +472,9 @@ members_window_end :: proc(r: ^Records) {
 	ctx := context
 	w.stack, w.ctx, w.allocator = raw_data(r.frames[:]), &ctx, r.allocator
 	keep, err := window_hold(w, r.pause.at, r.pause.depth, &r.tags, &r.inner)
+	if r.inner != max(u64) {
+		r.inner_depth = r.pause.depth
+	}
 	w.stack, w.ctx = nil, nil
 	if err != nil {
 		r.err = err
@@ -522,7 +531,7 @@ members_resume :: proc(r: ^Records, w: ^Walk($H, true), h: ^H, regs: ^hook.Regs,
 	walk_bind(w, raw_data(r.src), h, regs, ctx)
 	w.stack, w.room, w.owned, w.allocator, w.pause, w.opened = raw_data(r.frames[:]), WALK_LEVELS, false, r.allocator, &r.pause, regs.c
 	r.pause.end, r.pause.more = raw_data(r.src)[len(r.src):], r.opts.pieces != nil && !r.opts.pieces.last
-	if d := r.pause.depth; r.inner != max(u64) && d > 0 {
+	if d := r.pause.depth; r.inner != max(u64) && d > 0 && d == r.inner_depth {
 		// The innermost open element's start tag is in the window, which may be another than the one it was read in.
 		r.frames[d - 1].tag = raw_data(r.src)[r.inner:]
 	}

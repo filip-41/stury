@@ -17,7 +17,7 @@ Options :: tape.Options
 
 ID :: tape.FORMAT_ID_DOTENV
 @(private)
-CAPS :: tape.Caps{}
+CAPS :: tape.Caps{} // `.Names_Ahead` is intentionally omitted because `validate` is strictly zero-allocation.
 @(private)
 FACTS :: tape.COMMENTS + {.Style}
 
@@ -33,8 +33,8 @@ FORMATS := [Spec]tape.Format{
 		number    = tape.number_strict,
 		same_text = same_text,
 		key_hash  = key_hash,
-		room      = decode_room,
-		bounds    = bounds,
+		room      = tape.room_lax,
+		bounds    = tape.bounds_quoted,
 		close_end = close_end,
 	},
 }
@@ -57,11 +57,8 @@ error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> s
 // Validates `src` as dotenv with zero heap allocations.
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Dotenv, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	if spec > max(Spec) {
-		return tape.Bad_Option{"spec"}
-	}
-	if opts.pieces != nil {
-		return tape.Bad_Option{"pieces"}
+	if e := read_refused(spec, opts); e != nil {
+		return e
 	}
 	if walk_lax(opts) {
 		return validate_as(src, true, opts, allocator)
@@ -72,11 +69,8 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Dotenv, opts := Options{}
 // Builds a `tape.Document` from `src` (root flat `.Object` of string values, comments, and quoting styles).
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Dotenv, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	if spec > max(Spec) {
-		return {}, tape.Bad_Option{"spec"}
-	}
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
+	if e := read_refused(spec, opts); e != nil {
+		return {}, e
 	}
 	if walk_lax(opts) {
 		return build_as(src, true, opts, allocator)
@@ -87,16 +81,24 @@ build :: #force_inline proc(src: []u8, spec := Spec.Dotenv, opts := Options{}, a
 // Builds a partial `tape.Document` containing only the nodes reached by `demand`.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Dotenv, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	if spec > max(Spec) {
-		return {}, tape.Bad_Option{"spec"}
-	}
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
+	if e := read_refused(spec, opts); e != nil {
+		return {}, e
 	}
 	if walk_lax(opts) {
 		return scan_as(src, demand, true, read, opts, allocator)
 	}
 	return scan_as(src, demand, false, read, opts, allocator)
+}
+
+@(private)
+read_refused :: #force_inline proc "contextless" (spec: Spec, opts: Options) -> tape.Error {
+	if spec > max(Spec) {
+		return tape.Bad_Option{"spec"}
+	}
+	if opts.pieces != nil {
+		return tape.Bad_Option{"pieces"}
+	}
+	return nil
 }
 
 @(private)
@@ -119,7 +121,7 @@ build_as :: #force_no_inline proc(src: []u8, $LAX: bool, opts: Options, caller: 
 		return walk_text(src, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
 	doc, err := ops_build.read_build(src, &FORMATS[.Dotenv], &RULES, opts, caller, node_bound, w, ops_build.builder_finish_dups)
-	return spelled_present(doc, err)
+	return ops_build.spelled_present(doc, err)
 }
 
 @(private = "file")
@@ -128,7 +130,7 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $LAX: bool, re
 		return walk_text(src, LAX, opts, h, regs, a, ctx, ops_build.scanner_key_skip_hook)
 	}
 	doc, err := ops_build.read_scan(src, demand, &FORMATS[.Dotenv], read, opts, caller, nil, node_bound, w)
-	return spelled_present(doc, err)
+	return ops_build.spelled_present(doc, err)
 }
 
 // Maximum nodes a dotenv input of `src` can produce: root object plus at most one (key, value) pair per 2 bytes (`K=`).
@@ -144,16 +146,4 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 		return doc.root_close, true
 	}
 	return 0, false
-}
-
-// Marks `.Styles` and `.Style` presence on a completed dotenv document.
-@(private)
-spelled_present :: proc "contextless" (doc: tape.Document, err: tape.Error) -> (tape.Document, tape.Error) {
-	doc := doc
-	if err != nil || len(doc.nodes) == 0 {
-		return doc, err
-	}
-	doc.flags += {.Styles}
-	doc.present += {.Style}
-	return doc, nil
 }

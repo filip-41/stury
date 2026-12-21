@@ -252,6 +252,20 @@ an_entity_text_decodes_by_the_dtd_its_document_holds :: proc(t: ^testing.T) {
 	at, _ := tape.member({&s, nil}, tape.ROOT, "a")
 	scanned, scanned_ok := tape.node_text(&s, at, buf[:])
 	testing.expect(t, scanned_ok && scanned == "xyzxyz")
+	// G082-F01: markup entity at walk-stack grow depth (512/1025) must not use stale frame pointer.
+	for depth in ([?]int{512, 1025}) {
+		s := strings.concatenate({"<!DOCTYPE a [<!ENTITY e '<b/>'>]>", strings.repeat("<a>", depth, context.temp_allocator), "&e;", strings.repeat("</a>", depth, context.temp_allocator)}, context.temp_allocator)
+		d, derr := xml.build(transmute([]u8)s, .Xml, {budget = {depth = u32(depth + 16)}})
+		testing.expectf(t, derr == nil, "G082-F01 depth %d: %v", depth, derr)
+		tape.destroy(&d)
+	}
+	// G020-F01: 5k general entities build linearly without O(N^2) re-measure stall.
+	eb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&eb, "<!DOCTYPE r [")
+	for i in 0 ..< 5000 { fmt.sbprintf(&eb, "<!ENTITY e%d 'v'>", i) }
+	strings.write_string(&eb, "]><r>&e4999;</r>")
+	if ed, eok := built(t, strings.to_string(eb)); eok { testing.expect_value(t, testkit.scalar_text(&ed, 2), "v") }
+	free_all(context.temp_allocator)
 }
 
 @(test)
@@ -279,6 +293,16 @@ billion_laughs_and_quadratic_blowup_refused_by_budget :: proc(t: ^testing.T) {
 		testing.expect_value(t, testkit.code_of(xml.validate(transmute([]u8)text, .Xml)), "exceeded Expansion")
 		testing.expect_value(t, xml.validate(transmute([]u8)text, .Xml, {budget = {expansion = 1 << 30}}), nil)
 	}
+	// G019-F01: explicit expansion > default must lift node_bound in build too.
+	eb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&eb, "<!DOCTYPE a [<!ENTITY l0 'x'>")
+	for i in 1 ..= 20 { fmt.sbprintf(&eb, "<!ENTITY l%d '&l%d;&l%d;'>", i, i - 1, i - 1) }
+	strings.write_string(&eb, "]><a>&l20;</a>")
+	eopts := xml.Options{budget = {expansion = 16 << 20}}
+	testing.expect_value(t, xml.validate(eb.buf[:], .Xml, eopts), nil)
+	ed, eerr := xml.build(eb.buf[:], .Xml, eopts)
+	testing.expect_value(t, eerr, nil)
+	tape.destroy(&ed)
 }
 
 @(test)
@@ -481,35 +505,23 @@ unread_entity_tolerance_keeps_undeclared_entities_literal :: proc(t: ^testing.T)
 	}
 
 	// With `.Unread_Entity`, all of them succeed, mark `.Tolerated`, and preserve `&unknown;` verbatim.
-	{
-		doc, ok := built(t, `<!DOCTYPE r><r>&unknown;</r>`, opts)
-		if ok {
+	for tc in ([?][2]string{
+		{`<!DOCTYPE r><r>&unknown;</r>`, "&unknown;"},
+		{`<r a="x&unknown;y">hi &foo; &amp; &bar;</r>`, "hi &foo; & &bar;"},
+		{`<!DOCTYPE r [<!ENTITY a 'ok'>]><r>&a;-&unknown;</r>`, "ok-&unknown;"},
+	}) {
+		if doc, ok := built(t, tc[0], opts); ok {
 			testing.expect(t, .Tolerated in doc.flags)
 			s, _ := testkit.text_at(&doc, "r")
-			testing.expect_value(t, s, "&unknown;")
-		}
-	}
-	{
-		doc, ok := built(t, `<r a="x&unknown;y">hi &foo; &amp; &bar;</r>`, opts)
-		if ok {
-			testing.expect(t, .Tolerated in doc.flags)
-			s, _ := testkit.text_at(&doc, "r")
-			testing.expect_value(t, s, "hi &foo; & &bar;")
-			r, _ := testkit.member_at(&doc, {"r"})
-			v, has := testkit.attribute_value(&doc, r, "a")
-			testing.expect(t, has && v == "x&unknown;y")
-			// Re-writing escapes tolerated literal entity references cleanly into valid XML.
-			out, _, werr := xml.write(&doc)
-			defer delete(out)
-			testing.expectf(t, werr == nil && xml.validate(out) == nil, "write %v: %s", werr, out)
-		}
-	}
-	{
-		doc, ok := built(t, `<!DOCTYPE r [<!ENTITY a 'ok'>]><r>&a;-&unknown;</r>`, opts)
-		if ok {
-			testing.expect(t, .Tolerated in doc.flags)
-			s, _ := testkit.text_at(&doc, "r")
-			testing.expect_value(t, s, "ok-&unknown;")
+			testing.expect_value(t, s, tc[1])
+			if strings.contains(tc[0], `a="`) {
+				r, _ := testkit.member_at(&doc, {"r"})
+				v, has := testkit.attribute_value(&doc, r, "a")
+				testing.expect(t, has && v == "x&unknown;y")
+				out, _, werr := xml.write(&doc)
+				defer delete(out)
+				testing.expectf(t, werr == nil && xml.validate(out) == nil, "write %v: %s", werr, out)
+			}
 		}
 	}
 

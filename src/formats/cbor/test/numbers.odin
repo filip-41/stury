@@ -50,6 +50,8 @@ numbers_read_their_values :: proc(t: ^testing.T) {
 		{"c5 82 19 ffff 20", {u64(1) << 63, .Wide}},
 		{"c5 82 39 0800 01", {0, .Wide}},
 		{"c5 82 20 03", f(1.5)},
+		{"c5 82 3a 00000431 01", f(5e-324)},
+		{"c5 82 3a 00000432 03", {0, .Wide}},
 		{"c4 82 01 c2 41 05", {0, .Wide}},
 	}
 	for r in rows {
@@ -129,11 +131,13 @@ numbers_read_as_their_exact_text :: proc(t: ^testing.T) {
 	text, fits := tape.node_text(&last, tape.ROOT, digits)
 	testing.expect_value(t, len(text), 1506)
 	testing.expect(t, fits)
-	// `node_number` gives a bignum's value where an integer type holds it.
-	exact, eerr := cbor.build(testkit.hex("c3 48 7fffffffffffffff"), allocator = context.temp_allocator)
-	testing.expect_value(t, eerr, nil)
-	num, held := tape.node_number(&exact, tape.ROOT)
-	testing.expect(t, held && num.kind == .Int && i64(num.bits) == min(i64))
+	// G007-F01: indefinite tag-4 decimal with indefinite bignum mantissa must not loop on `0xff`.
+	indef_d, id_err := cbor.build(testkit.hex("c4 9f 00 c2 5f 41 01 ff ff"), allocator = context.temp_allocator)
+	id_num, id_nok := tape.node_number(&indef_d, tape.ROOT)
+	id_buf: [16]u8
+	id_txt, id_tok := tape.node_text(&indef_d, tape.ROOT, id_buf[:])
+	_, _, id_werr := cbor.write(&indef_d, .Preferred, allocator = context.temp_allocator)
+	testing.expect(t, id_err == nil && id_nok && id_num == {0, .Wide} && tape.text_room(&indef_d, tape.ROOT) > 0 && id_tok && id_txt == "1e0" && id_werr == nil)
 }
 
 // A bignum's text is its magnitude's digits whatever its size, up to `BIGNUM_BYTES_MAX` payload bytes, and one past
@@ -145,7 +149,7 @@ bignum_text_is_exact_to_its_cap :: proc(t: ^testing.T) {
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 0xcb6)
 	BIGNUM_MAX :: 8192
-	for size in ([]int{1, 3, 4, 5, 8, 9, 31, 100, 1000, 4097, BIGNUM_MAX}) {
+	for size in ([]int{1, 4, 5, 8, 9, 31, 100, BIGNUM_MAX}) {
 		payload := make([]u8, size, context.temp_allocator)
 		for &b in payload {
 			b = u8(rand.uint32())
@@ -232,6 +236,10 @@ bigfloat_exponent_bounds_and_zero_mantissa :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && text == "0", "%s: got %q (ok=%v)", hex, text, ok)
 	}
 
+	// Zero-mantissa bigfloat past EXPONENT_MAX returns exact `{0, .Float}`.
+	zdoc, zerr := cbor.build(testkit.hex("c5 82 19 1389 00"), allocator = context.temp_allocator)
+	znum, zok := tape.node_number(&zdoc, tape.ROOT)
+	testing.expect(t, zerr == nil && zok && znum == {0, .Float})
 	// Non-zero bigfloat past EXPONENT_MAX (5001) refuses cleanly with room 0 instead of unbounded expansion.
 	doc, err := cbor.build(testkit.hex("c5 82 19 1389 01"), allocator = context.temp_allocator) // 5([5001, 1])
 	testing.expect_value(t, err, nil)

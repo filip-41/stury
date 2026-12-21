@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:encoding/base32"
 import "core:encoding/base64"
 import "core:encoding/hex"
-import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
@@ -33,31 +32,26 @@ encode_base :: proc(h: ^Heap, s: string, base: Base, pad: bool) -> (res: Value, 
 		_ = spell.base64_encode(bytes[:n], data)
 		return v, .Ok
 	}
-	options64 := base64.Encode_Options{} if pad else {.No_Padding}
-	options32 := base32.Encode_Options{} if pad else {.No_Padding}
 	if base == .Base32 {
 		if len(data) > (max(int) - 7) / 8 * 5 {
 			return NULL, fail_memory(h)
 		}
-	} else if _, ok := spell.base64_room(len(data)); !ok {
+		options32 := base32.Encode_Options{} if pad else {.No_Padding}
+		n := base32.encoded_len(data, options32)
+		v, bytes := make_text(h, n) or_return
+		_, err := base32.encode_into_buf(bytes[:n], data, options = options32)
+		ensure(err == nil, "the text holds the length the encoder gave")
+		return v, .Ok
+	}
+	if _, ok := spell.base64_room(len(data)); !ok {
 		return NULL, fail_memory(h)
 	}
-	n := base32.encoded_len(data, options32) if base == .Base32 else base64.encoded_len(data, options64)
+	options64 := base64.Encode_Options{} if pad else {.No_Padding}
+	n := base64.encoded_len(data, options64)
 	v, bytes := make_text(h, n) or_return
-	out := bytes[:n]
-	switch base {
-	case .Base64:
-		_, err := base64.encode_into_buf(out, data, options = options64)
-		ensure(err == nil, "the text holds the length the encoder gave")
-	case .Base64_Url:
-		_, err := base64.encode_into_buf(out, data, base64.ENC_URL_TABLE, options64)
-		ensure(err == nil, "the text holds the length the encoder gave")
-	case .Base32:
-		_, err := base32.encode_into_buf(out, data, options = options32)
-		ensure(err == nil, "the text holds the length the encoder gave")
-	case .Base58:
-		unreachable()
-	}
+	tbl := base64.ENC_TABLE if base == .Base64 else base64.ENC_URL_TABLE
+	_, err := base64.encode_into_buf(bytes[:n], data, tbl, options64)
+	ensure(err == nil, "the text holds the length the encoder gave")
 	return v, .Ok
 }
 
@@ -73,6 +67,9 @@ Decode_Fault :: enum u8 {
 decode_base :: proc(h: ^Heap, s: string, base: Base) -> (res: Value, fault: Decode_Fault, status: Status) {
 	if base == .Base58 {
 		return decode_base58(h, s)
+	}
+	if len(s) == 0 {
+		return text_borrowed(""), .None, .Ok
 	}
 	alloc := heap_allocator(h)
 	room := len(s) / 8 * 5 + 4 if base == .Base32 else len(s) / 4 * 3 + 2
@@ -114,15 +111,13 @@ has_bad_digit :: proc(s: string, base: Base) -> bool {
 	}
 	for c in transmute([]u8)s[:end] {
 		d: i8
-		switch base {
+		#partial switch base {
 		case .Base64:
 			d = base64.DEC_TABLE[c]
 		case .Base64_Url:
 			d = base64.DEC_URL_TABLE[c]
 		case .Base32:
 			d = base32.DEC_TABLE[c]
-		case .Base58:
-			d = BASE58_DEC_TABLE[c] - 1
 		}
 		if d < 0 {
 			return true
@@ -205,8 +200,7 @@ encode_base58 :: proc(h: ^Heap, data: []u8) -> (res: Value, status: Status) {
 @(private = "file", require_results)
 decode_base58 :: proc(h: ^Heap, s: string) -> (res: Value, fault: Decode_Fault, status: Status) {
 	if len(s) == 0 {
-		v := text_value(h, "") or_return
-		return v, .None, .Ok
+		return text_borrowed(""), .None, .Ok
 	}
 	raw := transmute([]u8)s
 	zeros := 0
@@ -221,12 +215,8 @@ decode_base58 :: proc(h: ^Heap, s: string) -> (res: Value, fault: Decode_Fault, 
 	}
 	alloc := heap_allocator(h)
 	if len(rem) == 0 {
-		out, oerr := make([]u8, zeros, alloc)
-		if oerr != nil {
-			return NULL, .None, fail_memory(h)
-		}
-		defer delete(out, alloc)
-		v := text_lossy(h, out) or_return
+		v, out := make_text(h, zeros) or_return
+		runtime.mem_zero(out, zeros)
 		return v, .None, .Ok
 	}
 	if len(rem) > (max(int) - 1000) / 733 {
@@ -256,9 +246,6 @@ decode_base58 :: proc(h: ^Heap, s: string) -> (res: Value, fault: Decode_Fault, 
 		start += 1
 	}
 	if zeros <= start {
-		for i in start - zeros ..< start {
-			buf[i] = 0
-		}
 		v := text_lossy(h, buf[start - zeros:size]) or_return
 		return v, .None, .Ok
 	}
@@ -279,32 +266,39 @@ text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 	if kernel.utf8_valid(bytes) {
 		return text_value(h, string(bytes))
 	}
-	// Each byte becomes at most one three-byte U+FFFD, so the appends below never grow the array.
-	if len(bytes) > max(int) / 3 {
-		return NULL, fail_memory(h)
-	}
-	fixed, err := make([dynamic]u8, 0, 3 * len(bytes), heap_allocator(h))
-	if err != nil {
-		return NULL, fail_memory(h)
-	}
-	defer delete(fixed)
 	s := string(bytes)
 	replacement := spell.REPLACEMENT
+	out_len := u64(0)
+	for i := 0; i < len(s); {
+		_, w, ok := utf8_sequence(s, i)
+		out_len += u64(w) if ok else u64(len(replacement))
+		i += w
+	}
+	if out_len > u64(max(u32)) - 7 {
+		return NULL, fail_memory(h)
+	}
+	tv, dst := make_text(h, int(out_len)) or_return
+	off := 0
 	for i := 0; i < len(s); {
 		_, w, ok := utf8_sequence(s, i)
 		if ok {
-			append(&fixed, ..bytes[i:i + w])
+			copy(dst[off:out_len], bytes[i:i + w])
+			off += w
 		} else {
-			append(&fixed, ..replacement[:])
+			copy(dst[off:out_len], replacement[:])
+			off += len(replacement)
 		}
 		i += w
 	}
-	return text_value(h, string(fixed[:]))
+	return tv, .Ok
 }
 
 // `s` as lowercase hex.
 @(require_results)
 encode_hex :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
+	if len(s) > max(int) / 2 {
+		return NULL, fail_memory(h)
+	}
 	v, out := make_text(h, 2 * len(s)) or_return
 	digits := spell.HEX_LOWER
 	for c, i in transmute([]u8)s {
@@ -316,9 +310,15 @@ encode_hex :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
 // The text of the bytes hex text `s` holds, each ill-formed UTF-8 sequence one U+FFFD.
 @(require_results)
 decode_hex :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool, status: Status) {
+	if len(s) == 0 {
+		return text_borrowed(""), true, .Ok
+	}
+	if len(s) & 1 != 0 {
+		return NULL, false, .Ok
+	}
 	alloc := heap_allocator(h)
 	out := make([]u8, len(s) / 2, alloc)
-	if out == nil && len(s) >= 2 {
+	if out == nil {
 		return NULL, false, fail_memory(h)
 	}
 	defer delete(out, alloc)
@@ -330,29 +330,24 @@ decode_hex :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool, status: Status
 	return v, true, st
 }
 
-// `s` with every byte but ASCII letters, digits and those of `keep` as `%XX`.
+// RFC 3986 percent-encoding of `s`: ASCII letters, digits and `-_.~` stay as they are.
 @(require_results)
-percent_encode :: proc(h: ^Heap, s: string, keep: string) -> (res: Value, status: Status) {
-	kept :: proc(c: u8, keep: string) -> bool {
-		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
-			return true
-		}
-		for k in transmute([]u8)keep {
-			if k == c {
-				return true
-			}
-		}
-		return false
+uri_encode :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
+	is_unreserved :: #force_inline proc "contextless" (c: u8) -> bool {
+		return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '~'
 	}
-	n := 0
+	n := u64(0)
 	for c in transmute([]u8)s {
-		n += 1 if kept(c, keep) else 3
+		n += 1 if is_unreserved(c) else 3
 	}
-	v, out := make_text(h, n) or_return
+	if n > u64(max(u32)) - 7 {
+		return NULL, fail(h, .Range, .To_Text)
+	}
+	v, out := make_text(h, int(n)) or_return
 	upper := spell.HEX_UPPER
 	k := 0
 	for c in transmute([]u8)s {
-		if kept(c, keep) {
+		if is_unreserved(c) {
 			out[k] = c
 			k += 1
 		} else {
@@ -363,21 +358,22 @@ percent_encode :: proc(h: ^Heap, s: string, keep: string) -> (res: Value, status
 	return v, .Ok
 }
 
-// RFC 3986 percent-encoding of `s`: ASCII letters, digits and `-_.~` stay as they are.
-@(require_results)
-uri_encode :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
-	return percent_encode(h, s, "-_.~")
-}
-
 // Percent-decodes `s` and rejects invalid UTF-8 byte sequences.
 @(require_results)
 uri_decode :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool, status: Status) {
+	raw := transmute([]u8)s
+	if kernel.index_byte(raw, '%') < 0 {
+		if !kernel.utf8_valid(raw) {
+			return NULL, false, .Ok
+		}
+		v := text_value(h, s) or_return
+		return v, true, .Ok
+	}
 	out, aerr := make([dynamic]u8, 0, len(s), heap_allocator(h))
 	if aerr != nil {
-		return NULL, false, fail(h, .Memory, .None)
+		return NULL, false, fail_memory(h)
 	}
 	defer delete(out)
-	raw := transmute([]u8)s
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b == '%' {
@@ -394,39 +390,47 @@ uri_decode :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool, status: Status
 			i += 1
 		}
 		if _, err := append(&out, b); err != nil {
-			return NULL, false, fail(h, .Memory, .None)
+			return NULL, false, fail_memory(h)
 		}
 	}
-	decoded := string(out[:])
-	if !utf8.valid_string(decoded) {
+	if !kernel.utf8_valid(out[:]) {
 		return NULL, false, .Ok
 	}
-	v := text_value(h, decoded) or_return
+	v := text_value(h, string(out[:])) or_return
 	return v, true, .Ok
 }
 
 // Escapes `&<>'"` and NUL as jq's `@html` does.
 @(require_results)
 html_escape :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
-	out, aerr := make([dynamic]u8, 0, len(s), heap_allocator(h))
-	if aerr != nil {
-		return NULL, fail(h, .Memory, .None)
-	}
-	defer delete(out)
+	out_len := u64(0)
 	for c in transmute([]u8)s {
-		err: runtime.Allocator_Error
 		switch c {
-		case '<':  _, err = append(&out, "&lt;")
-		case '>':  _, err = append(&out, "&gt;")
-		case '&':  _, err = append(&out, "&amp;")
-		case '\'': _, err = append(&out, "&apos;")
-		case '"':  _, err = append(&out, "&quot;")
-		case 0:    _, err = append(&out, `\0`)
-		case:      _, err = append(&out, c)
-		}
-		if err != nil {
-			return NULL, fail(h, .Memory, .None)
+		case '<', '>':  out_len += 4
+		case '&':       out_len += 5
+		case '\'', '"': out_len += 6
+		case 0:         out_len += 2
+		case:           out_len += 1
 		}
 	}
-	return text_value(h, string(out[:]))
+	if out_len == u64(len(s)) {
+		return text_value(h, s)
+	}
+	if out_len > u64(max(u32)) - 7 {
+		return NULL, fail(h, .Range, .To_Text)
+	}
+	tv, dst := make_text(h, int(out_len)) or_return
+	off := 0
+	for c in transmute([]u8)s {
+		switch c {
+		case '<':  off += copy(dst[off:out_len], "&lt;")
+		case '>':  off += copy(dst[off:out_len], "&gt;")
+		case '&':  off += copy(dst[off:out_len], "&amp;")
+		case '\'': off += copy(dst[off:out_len], "&apos;")
+		case '"':  off += copy(dst[off:out_len], "&quot;")
+		case 0:    off += copy(dst[off:out_len], `\0`)
+		case:      dst[off] = c; off += 1
+		}
+	}
+	return tv, .Ok
 }

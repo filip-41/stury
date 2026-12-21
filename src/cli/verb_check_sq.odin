@@ -337,13 +337,16 @@ check_bytes_sq :: proc(
 	}
 	if worst != EXIT_OK && qw != nil && qw.active {
 		if osink != nil { _ = out_stream_flush(osink) }
+		abs_loc := len(findings) > 0 && findings[0].has_loc && findings[0].offset >= 0
+		q_loff := i64(0) if abs_loc else line_offset
+		q_coff := i64(0) if abs_loc else col_offset
 		if pre_doc != nil && pre_node != tape.ROOT {
 			if row_json, _, werr := engine.write(pre_doc, engine.spec_of_id(.Json), {node = pre_node}, alloc); werr == nil {
 				defer delete(row_json, alloc)
-				_ = quarantine_write_sq_invalid(qw, rec_no, disp, findings, "", row_json, engine.spec_of_id(.Json), {}, alloc, nil if e.binary else place_src, 0 if e.binary else place_off, o.redact_paths[:], line_offset, col_offset, lidx)
+				_ = quarantine_write_sq_invalid(qw, rec_no, disp, findings, "", row_json, engine.spec_of_id(.Json), {}, alloc, nil if e.binary else place_src, 0 if (e.binary || abs_loc) else place_off, o.redact_paths[:], q_loff, q_coff, lidx)
 			}
 		} else {
-			_ = quarantine_write_sq_invalid(qw, rec_no, disp, findings, "", src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset, col_offset, lidx)
+			_ = quarantine_write_sq_invalid(qw, rec_no, disp, findings, "", src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, 0 if abs_loc else place_off, o.redact_paths[:], q_loff, q_coff, lidx)
 		}
 	}
 	return worst

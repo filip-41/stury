@@ -99,7 +99,7 @@ decoded_provenance_fast_path_and_json_escapes :: proc(t: ^testing.T) {
 		defer query.release(&h, e1)
 		v1, _ := query.member(&h, e1, "v")
 		defer query.release(&h, v1)
-		pl, ok := query.value_place(&h, v1)
+		pl, ok := query.value_place(v1)
 		testing.expect(t, ok)
 		expect_place_eq(t, pl, expected_place_of(t, src, "22"), "plain JSON fast path")
 	}
@@ -125,7 +125,7 @@ decoded_provenance_fast_path_and_json_escapes :: proc(t: ^testing.T) {
 		for pair in ([4][2]string{{"a", "a=1"}, {"b", "b=22"}, {"c", `c=\"hi\"`}, {"d", "d=99"}}) {
 			mv, _ := query.member(&h, parsed, pair[0])
 			defer query.release(&h, mv)
-			pl, ok := query.value_place(&h, mv)
+			pl, ok := query.value_place(mv)
 			testing.expect(t, ok)
 			expect_place_eq(t, pl, expected_place_of(t, src, pair[1]), pair[0])
 		}
@@ -202,10 +202,10 @@ decoded_provenance_yaml_block_folded_and_quoted :: proc(t: ^testing.T) {
 		url_v, _ := query.element(&h, args1, 0)
 		defer query.release(&h, url_v)
 
-		p_srv, _ := query.value_place(&h, srv)
-		p_d0, _ := query.value_place(&h, d0)
-		p_d1, _ := query.value_place(&h, d1)
-		p_url, _ := query.value_place(&h, url_v)
+		p_srv, _ := query.value_place(srv)
+		p_d0, _ := query.value_place(d0)
+		p_d1, _ := query.value_place(d1)
+		p_url, _ := query.value_place(url_v)
 		expect_place_eq(t, p_srv, expected_place_of(t, cm_yaml, "server {"), "yaml | server")
 		expect_place_eq(t, p_d0, expected_place_of(t, cm_yaml, "listen 80;"), "yaml | listen")
 		expect_place_eq(t, p_d1, expected_place_of(t, cm_yaml, "proxy_pass"), "yaml | proxy_pass (line 7, col 7)")
@@ -260,7 +260,7 @@ decoded_provenance_yaml_block_folded_and_quoted :: proc(t: ^testing.T) {
 		for w, i in words {
 			el, _ := query.element(&h, parsed, i)
 			defer query.release(&h, el)
-			pl, ok := query.value_place(&h, el)
+			pl, ok := query.value_place(el)
 			testing.expect(t, ok)
 			expect_place_eq(t, pl, expected_place_of(t, src, w), w)
 		}
@@ -312,7 +312,7 @@ decoded_provenance_toml_xml_html_and_chained :: proc(t: ^testing.T) {
 
 		pb, _ := query.member(&h, parsed, "b")
 		defer query.release(&h, pb)
-		pl_b, ok_b := query.value_place(&h, pb)
+		pl_b, ok_b := query.value_place(pb)
 		testing.expect(t, ok_b)
 		expect_place_eq(t, pl_b, expected_place_of(t, src, "second = 22"), "toml line-continuation")
 
@@ -387,7 +387,7 @@ decoded_provenance_toml_xml_html_and_chained :: proc(t: ^testing.T) {
 		defer query.release(&h, p2)
 		v_node, _ := query.member(&h, p2, "v")
 		defer query.release(&h, v_node)
-		pl, ok := query.value_place(&h, v_node)
+		pl, ok := query.value_place(v_node)
 		testing.expect(t, ok)
 		expect_place_eq(t, pl, expected_place_of(t, src, "789"), "chained parse(parse(yaml_block))")
 

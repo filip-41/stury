@@ -12,11 +12,7 @@ import "stury:lib/ops/write"
 
 // Flat preorder MessagePack document writer for unsorted, non-tabular, non-held documents.
 // Keeps `(buf, p, limit)` in registers and avoids `write.Tree` frame push/pop and `.Close` steps.
-
-@(private = "file")
-PREORDER_SLOP :: 512
-
-#assert(PREORDER_SLOP <= write.ROOM_MAX)
+// Caller invariant: `opts.node == tape.ROOT || doc.present == {}` for exact `dropped` reporting; no `Tabular_Ext`.
 
 // Copies `n` (`0 < n <= 64`) bytes from `src` to `dst` inline. Requires `>= max(n, 16)` writable bytes at `dst`.
 @(private = "file")
@@ -51,30 +47,6 @@ preorder_copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int
 }
 
 @(private = "file")
-str_head_len :: #force_inline proc "contextless" (n: u32) -> int {
-	switch {
-	case n <= 31:
-		return 1
-	case n <= 0xff:
-		return 2
-	case n <= 0xffff:
-		return 3
-	}
-	return 5
-}
-
-@(private = "file")
-bin_head_len :: #force_inline proc "contextless" (n: u32) -> int {
-	switch {
-	case n <= 0xff:
-		return 2
-	case n <= 0xffff:
-		return 3
-	}
-	return 5
-}
-
-@(private = "file")
 preorder_copy :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) #no_bounds_check {
 	if n <= 64 {
 		preorder_copy_short(dst, src, n)
@@ -90,11 +62,10 @@ preorder_put_span :: #force_inline proc(
 	$IS_MSGPACK, $IS_BYTES: bool,
 ) -> (buf, p, limit: [^]u8, err: write.Error) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
-	if intrinsics.expect(clean && int(n.n) <= PREORDER_SLOP - 5, true) {
+	if intrinsics.expect(clean && n.n <= write.FAST_WRITE_SLOP - 5, true) {
 		when IS_MSGPACK {
 			head := int(head_of_spelling(n.spelling))
-			expected := bin_head_len(n.n) when IS_BYTES else str_head_len(n.n)
-			if intrinsics.expect(head > 0 && (can_copy || head == expected) && n.lo >= u64(head), true) {
+			if intrinsics.expect(head > 0 && can_copy && n.lo >= u64(head), true) {
 				whole := head + int(n.n)
 				preorder_copy(p, src[n.lo - u64(head):], whole)
 				return buf, p[whole:], limit, nil
@@ -116,7 +87,7 @@ preorder_put_span :: #force_inline proc(
 		return buf, p, limit, out.err
 	}
 	nb := out.buf
-	return nb, nb[out.cursor:], nb[max(out.size - PREORDER_SLOP, 0):], nil
+	return nb, nb[out.cursor:], nb[max(out.size - write.FAST_WRITE_SLOP, 0):], nil
 }
 
 @(private)
@@ -142,18 +113,18 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 
 	buf := out.buf
 	p := buf[out.cursor:]
-	limit := buf[max(out.size - PREORDER_SLOP, 0):]
+	limit := buf[max(out.size - write.FAST_WRITE_SLOP, 0):]
 
 	for j := root; j < end; j += 1 {
 		if intrinsics.expect(uintptr(p) > uintptr(limit), false) {
 			out.cursor = int(intrinsics.ptr_sub(p, buf))
-			q := write.room(out, PREORDER_SLOP)
-			if intrinsics.expect(q == nil, false) {
+			q := write.room(out, write.FAST_WRITE_SLOP)
+			if intrinsics.expect(q == nil || out.err != nil, false) {
 				return dropped, out.err
 			}
 			buf = out.buf
 			p = q
-			limit = buf[max(out.size - PREORDER_SLOP, 0):]
+			limit = buf[max(out.size - write.FAST_WRITE_SLOP, 0):]
 		}
 		n := nodes[j]
 		when HAS_FACTS {
@@ -197,7 +168,7 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 				return dropped, err
 			}
 		case .Bytes:
-			clean := true when IS_MSGPACK else (n.role == .Key || n.spelling & tape.SPELLING_DECODE == 0)
+			clean := true when IS_MSGPACK else n.spelling & tape.SPELLING_DECODE == 0
 			err: write.Error
 			buf, p, limit, err = preorder_put_span(out, doc, src, j, n, clean, can_copy, buf, p, limit, &scratch, IS_MSGPACK, true)
 			if intrinsics.expect(err != nil, false) {
@@ -313,7 +284,7 @@ mp_ext_fact :: #force_inline proc(doc: ^tape.Document, j: tape.Node_Index, node_
 		return {}, 0, false, nil
 	}
 	num, nok := tape.fact_number(doc, tag_fact)
-	if !nok || num.kind != .Int {
+	if !nok || (num.kind != .Int && (num.kind != .Uint || num.bits > 127)) {
 		return {}, 0, true, write.Refused{j, .No_Spelling}
 	}
 	ext_val := i64(num.bits)
@@ -324,8 +295,7 @@ mp_ext_fact :: #force_inline proc(doc: ^tape.Document, j: tape.Node_Index, node_
 }
 
 @(private)
-put_mp_ext_out :: proc(out: ^write.Out, doc: ^tape.Document, j: tape.Node_Index, n: tape.Node, tag_fact: tape.Fact, ext_type: i8, can_copy: bool) -> write.Error {
-	payload := tape.span_bytes(doc, n.lo, n.n)
+put_mp_ext_out :: proc(out: ^write.Out, doc: ^tape.Document, j: tape.Node_Index, payload: []u8, tag_fact: tape.Fact, ext_type: i8, can_copy: bool) -> write.Error {
 	if can_copy && tag_fact.n > 0 {
 		write.put(out, tape.span_bytes(doc, tag_fact.lo, tag_fact.n))
 		write.put(out, payload)
@@ -339,7 +309,10 @@ put_mp_ext_out :: proc(out: ^write.Out, doc: ^tape.Document, j: tape.Node_Index,
 		put_timestamp(out, sec, nsec)
 		return out.err
 	}
-	put_ext(out, ext_type, payload)
+	if p := write.room(out, 6); p != nil {
+		out.cursor += encode_ext_head(p, ext_type, u32(len(payload)))
+	}
+	write.put(out, payload)
 	return out.err
 }
 
@@ -361,8 +334,8 @@ preorder_put_mp_facts :: #force_inline proc(
 	}
 	payload := tape.span_bytes(doc, n.lo, n.n)
 	if can_copy && tag_fact.n > 0 {
-		total := int(tag_fact.n) + int(n.n)
-		if intrinsics.expect(total <= PREORDER_SLOP && tag_fact.lo + u64(tag_fact.n) == n.lo, true) {
+		if intrinsics.expect(u64(tag_fact.n) + u64(n.n) <= write.FAST_WRITE_SLOP && tag_fact.lo + u64(tag_fact.n) == n.lo, true) {
+			total := int(tag_fact.n + n.n)
 			preorder_copy(p, raw_data(doc.src)[tag_fact.lo:], total)
 			return buf, p[total:], limit, true, nil
 		}
@@ -372,9 +345,9 @@ preorder_put_mp_facts :: #force_inline proc(
 			out.cursor = int(intrinsics.ptr_sub(p, buf))
 			return buf, p, limit, true, write.Refused{j, .No_Spelling}
 		}
-		total, _ := encode_timestamp(p, sec, nsec)
+		total := encode_timestamp(p, sec, nsec)
 		return buf, p[total:], limit, true, nil
-	} else if int(n.n) <= PREORDER_SLOP - 6 {
+	} else if n.n <= write.FAST_WRITE_SLOP - 6 {
 		hl := encode_ext_head(p, ext_type, n.n)
 		if n.n > 0 {
 			preorder_copy(p[hl:], raw_data(payload), int(n.n))
@@ -382,10 +355,10 @@ preorder_put_mp_facts :: #force_inline proc(
 		return buf, p[hl + int(n.n):], limit, true, nil
 	}
 	out.cursor = int(intrinsics.ptr_sub(p, buf))
-	if perr := put_mp_ext_out(out, doc, j, n, tag_fact, ext_type, can_copy); perr != nil {
+	if perr := put_mp_ext_out(out, doc, j, payload, tag_fact, ext_type, can_copy); perr != nil {
 		return buf, p, limit, true, perr
 	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - PREORDER_SLOP, 0):], true, nil
+	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - write.FAST_WRITE_SLOP, 0):], true, nil
 }
 
 @(private = "file", cold)
@@ -399,7 +372,11 @@ preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Docu
 		write.put(out, doc.src[n.lo:][:n.n])
 		return nil
 	}
-	s, st := tape.decode_text_into(doc, at, scratch)
+	dt := n
+	if is_bytes {
+		dt.role = .Value
+	}
+	s, st := tape.decode_text_into(doc, dt, scratch)
 	if st == .Out_Of_Memory {
 		return .Out_Of_Memory
 	}

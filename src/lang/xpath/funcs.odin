@@ -68,13 +68,6 @@ number_to_string :: proc(n: f64, alloc: runtime.Allocator) -> (s: string, owned:
 	if n == 0 {
 		return "0", false, nil
 	}
-	// Exact integer path for whole numbers fitting in i64 within f64 exact range.
-	if math.trunc(n) == n && math.abs(n) < 9007199254740992.0 {
-		buf: [32]u8
-		txt := strconv.write_int(buf[:], i64(n), 10)
-		cl, cerr := strings.clone(txt, alloc)
-		return cl, true, cerr
-	}
 	// General decimal formatting without scientific notation (`'f'`), trimming trailing fractional zeros.
 	buf: [384]u8
 	raw := strconv.write_float(buf[:], n, 'f', -1, 64, {})
@@ -116,11 +109,11 @@ val_to_string :: proc(ev: ^Evaluator, v: Val) -> (s: string, owned: bool, err: r
 @(private)
 string_to_number :: proc(s: string) -> f64 {
 	lo := 0
-	for lo < len(s) && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\n' || s[lo] == '\r') {
+	for lo < len(s) && kernel.is_ws(s[lo]) {
 		lo += 1
 	}
 	hi := len(s)
-	for hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' || s[hi - 1] == '\n' || s[hi - 1] == '\r') {
+	for hi > lo && kernel.is_ws(s[hi - 1]) {
 		hi -= 1
 	}
 	t := s[lo:hi]
@@ -266,16 +259,6 @@ eval_xpath_substring :: proc(s: string, start_f: f64, has_len: bool, len_f: f64,
 }
 
 @(private = "file")
-is_ascii_str :: proc "contextless" (s: string) -> bool {
-	for i in 0 ..< len(s) {
-		if s[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
 eval_xpath_translate :: proc(ev: ^Evaluator, s, from_s, to_s: string) -> (res: string, ok: bool) {
 	if len(s) == 0 || len(from_s) == 0 {
 		cl, cerr := strings.clone(s, ev.alloc)
@@ -287,7 +270,7 @@ eval_xpath_translate :: proc(ev: ^Evaluator, s, from_s, to_s: string) -> (res: s
 	}
 
 	// Fast path: O(|s| + |from|) lookup table when `from_s` and `to_s` are pure ASCII.
-	if is_ascii_str(from_s) && is_ascii_str(to_s) {
+	if kernel.ascii_prefix(transmute([]u8)from_s) == len(from_s) && kernel.ascii_prefix(transmute([]u8)to_s) == len(to_s) {
 		tbl: [128]i16
 		for i in 0 ..< 128 {
 			tbl[i] = -2 // pass-through
@@ -320,37 +303,50 @@ eval_xpath_translate :: proc(ev: ^Evaluator, s, from_s, to_s: string) -> (res: s
 		return strings.to_string(b), true
 	}
 
-	from_runes: [dynamic]rune
+	from_map := make(map[rune]i32, ev.alloc)
+	defer delete(from_map)
 	to_runes: [dynamic]rune
-	from_runes.allocator = ev.alloc
 	to_runes.allocator = ev.alloc
-	defer delete(from_runes)
 	defer delete(to_runes)
 
+	from_count := 0
 	for r in from_s {
-		if _, aerr := append(&from_runes, r); aerr != nil { ev_oom(ev); return "", false }
+		if from_count & 63 == 0 && !take_step(ev) {
+			return "", false
+		}
+		if _, exists := from_map[r]; !exists {
+			if rerr := reserve(&from_map, len(from_map) + 1); rerr != nil {
+				ev_oom(ev)
+				return "", false
+			}
+			from_map[r] = i32(from_count)
+		}
+		from_count += 1
 	}
+	to_i := 0
 	for r in to_s {
+		if len(to_runes) >= from_count {
+			break
+		}
+		if to_i & 63 == 0 && !take_step(ev) {
+			return "", false
+		}
 		if _, aerr := append(&to_runes, r); aerr != nil { ev_oom(ev); return "", false }
+		to_i += 1
 	}
 
 	b := strings.builder_make(ev.alloc)
+	s_i := 0
 	for r in s {
-		if !take_step(ev) {
+		if s_i & 63 == 0 && !take_step(ev) {
 			strings.builder_destroy(&b)
 			return "", false
 		}
-		idx := -1
-		for fr, fi in from_runes {
-			if fr == r {
-				idx = fi
-				break
-			}
-		}
+		s_i += 1
 		out_r := r
 		emit := true
-		if idx >= 0 {
-			if idx < len(to_runes) {
+		if idx, found := from_map[r]; found {
+			if int(idx) < len(to_runes) {
 				out_r = to_runes[idx]
 			} else {
 				emit = false
@@ -402,11 +398,11 @@ eval_xpath_lang :: proc(tree: ^Xdm_Tree, node_id: i32, want: string) -> bool {
 collect_ids :: proc(ev: ^Evaluator, s: string, out: ^[dynamic]i32) -> bool {
 	i := 0
 	for i < len(s) {
-		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		for i < len(s) && kernel.is_ws(s[i]) {
 			i += 1
 		}
 		start := i
-		for i < len(s) && !(s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		for i < len(s) && !kernel.is_ws(s[i]) {
 			i += 1
 		}
 		if i > start {
@@ -481,6 +477,21 @@ eval_two_strings :: proc(ev: ^Evaluator, a, b: Val) -> (s1: string, o1: bool, s2
 		return "", false, "", false, false
 	}
 	return s1, o1, s2, o2, true
+}
+
+@(private = "file")
+arg_or_ctx_string :: proc(ev: ^Evaluator, args: []Val, ctx: Eval_Ctx) -> (s: string, owned: bool, ok: bool) {
+	err: runtime.Allocator_Error
+	if len(args) == 0 {
+		s, owned, err = node_string_value(ev.tree, ctx.node, ev.alloc)
+	} else {
+		s, owned, err = val_to_string(ev, args[0])
+	}
+	if err != nil {
+		ev_oom(ev)
+		return "", false, false
+	}
+	return s, owned, true
 }
 
 @(private)
@@ -630,27 +641,11 @@ eval_func_call :: proc(ev: ^Evaluator, e: Expr, ctx: Eval_Ctx) -> (res: Val, ok:
 		if serr != nil { ev_oom(ev); return {}, false }
 		return {kind = .String, str_val = sub, owned = len(sub) > 0}, true
 	case .String_Length:
-		s: string
-		owned: bool
-		err: runtime.Allocator_Error
-		if len(args) == 0 {
-			s, owned, err = node_string_value(ev.tree, ctx.node, ev.alloc)
-		} else {
-			s, owned, err = val_to_string(ev, args[0])
-		}
-		if err != nil { ev_oom(ev); return {}, false }
+		s, owned := arg_or_ctx_string(ev, args, ctx) or_return
 		defer if owned { delete(s, ev.alloc) }
 		return {kind = .Number, num_val = f64(utf8.rune_count_in_string(s))}, true
 	case .Normalize_Space:
-		s: string
-		owned: bool
-		err: runtime.Allocator_Error
-		if len(args) == 0 {
-			s, owned, err = node_string_value(ev.tree, ctx.node, ev.alloc)
-		} else {
-			s, owned, err = val_to_string(ev, args[0])
-		}
-		if err != nil { ev_oom(ev); return {}, false }
+		s, owned := arg_or_ctx_string(ev, args, ctx) or_return
 		defer if owned { delete(s, ev.alloc) }
 		ns, nerr := normalize_space_str(s, ev.alloc)
 		if nerr != nil { ev_oom(ev); return {}, false }
@@ -682,8 +677,7 @@ eval_func_call :: proc(ev: ^Evaluator, e: Expr, ctx: Eval_Ctx) -> (res: Val, ok:
 		return {kind = .Boolean, bool_val = eval_xpath_lang(ev.tree, ctx.node, s)}, true
 	case .Number:
 		if len(args) == 0 {
-			s, owned, err := node_string_value(ev.tree, ctx.node, ev.alloc)
-			if err != nil { ev_oom(ev); return {}, false }
+			s, owned := arg_or_ctx_string(ev, args, ctx) or_return
 			defer if owned { delete(s, ev.alloc) }
 			return {kind = .Number, num_val = string_to_number(s)}, true
 		}

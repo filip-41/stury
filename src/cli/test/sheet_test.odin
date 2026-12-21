@@ -275,6 +275,23 @@ cli_sheet_dates_header_row_and_value_only_warning :: proc(t: ^testing.T) {
 	rxsame := invoke({"fmt", xlsx_f2}); defer run_out_destroy(&rxsame)
 	testing.expectf(t, rxsame.code == 0, "same-format xlsx fmt failed: %s", rxsame.stderr)
 	testing.expectf(t, strings.contains(rxsame.stderr, "value-only") && strings.contains(rxsame.stderr, "merges"), "expected value-only merge warning on same-format xlsx fmt, got: %s", rxsame.stderr)
+
+	// Dropped cell comments warn loudly (even without `--facts`) on token-mediated query writes to XLSX.
+	xlsx_cmt := make_test_xlsx({
+		sheets = {{
+			name = "S",
+			body = `<sheetData>` +
+				`<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>` +
+				`<row r="2"><c r="A2"><v>7</v></c></row>` +
+				`</sheetData>`,
+			rels = `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/>`,
+		}},
+		comments_xml = `<?xml version="1.0"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>a</author></authors><commentList><comment ref="A2" authorId="0"><text><t>note</t></text></comment></commentList></comments>`,
+	})
+	defer delete(xlsx_cmt)
+	xlsx_cf := write_tmp_file(t, dir, "commented.xlsx", xlsx_cmt); defer delete(xlsx_cf)
+	rcmt := invoke({"--to", "xlsx", ".", xlsx_cf}); defer run_out_destroy(&rcmt)
+	testing.expectf(t, rcmt.code == 0 && strings.contains(rcmt.stderr, "value-only") && strings.contains(rcmt.stderr, "comments"), "expected value-only comments warning on query --to xlsx, got code=%d stderr=%s", rcmt.code, rcmt.stderr)
 }
 
 @(test)
@@ -519,17 +536,18 @@ cli_sheet_wave3a_where_links_fill_merged_xlsx_polish_config_and_serve :: proc(t:
 	expect_cli(t, {"-c", ".region", xlsx_f}, want_stdout = "\"EU\"\nnull\n")
 	expect_cli(t, {"-c", "--fill-merged", ".region", xlsx_f}, want_stdout = "\"EU\"\n\"EU\"\n")
 
-	// 3. `.@link` reads XLSX external & internal hyperlinks and round-trips through `fmt --to ods` -> `fmt --to xlsx`.
-	LINK_WANT :: "\"https://example.com/order/10\"\n\"#Users!A2\"\n"
-	expect_cli(t, {"-c", ".item.@link", xlsx_f}, want_stdout = LINK_WANT)
+	// 3. `.@link` reads XLSX external & internal hyperlinks and translates cleanly through `fmt --to ods` -> `fmt --to xlsx`.
+	LINK_WANT_XLSX :: "\"https://example.com/order/10\"\n\"#Users!A2\"\n"
+	LINK_WANT_ODS  :: "\"https://example.com/order/10\"\n\"#Users.A2\"\n"
+	expect_cli(t, {"-c", ".item.@link", xlsx_f}, want_stdout = LINK_WANT_XLSX)
 	r_ods := invoke({"fmt", "--to", "ods", xlsx_f}); defer run_out_destroy(&r_ods)
 	testing.expectf(t, r_ods.code == 0, "xlsx->ods fmt failed: %s", r_ods.stderr)
 	ods_f := write_tmp_file(t, dir, "rt.ods", transmute([]u8)r_ods.stdout); defer delete(ods_f)
-	expect_cli(t, {"-c", ".item.@link", ods_f}, want_stdout = LINK_WANT)
+	expect_cli(t, {"-c", ".item.@link", ods_f}, want_stdout = LINK_WANT_ODS)
 	r_back := invoke({"fmt", "--to", "xlsx", ods_f}); defer run_out_destroy(&r_back)
 	testing.expectf(t, r_back.code == 0, "ods->xlsx fmt failed: %s", r_back.stderr)
 	back_f := write_tmp_file(t, dir, "rt.xlsx", transmute([]u8)r_back.stdout); defer delete(back_f)
-	expect_cli(t, {"-c", ".item.@link", back_f}, want_stdout = LINK_WANT)
+	expect_cli(t, {"-c", ".item.@link", back_f}, want_stdout = LINK_WANT_XLSX)
 
 	// 4. `--to xlsx` polish: freeze-header, autofilter, auto-width, and shared-strings.
 	{

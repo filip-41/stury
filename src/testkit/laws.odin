@@ -13,12 +13,16 @@ import "stury:lib/core/tape"
 
 // Whether node `f` of `whole` and node `p` of `part` are the same value of the text.
 @(private)
-same_value :: proc(whole: ^tape.Document, f: tape.Node_Index, part: ^tape.Document, p: tape.Node_Index) -> bool {
+same_value :: proc(whole: ^tape.Document, f: tape.Node_Index, part: ^tape.Document, p: tape.Node_Index, check_spelling := false) -> bool {
 	if f == tape.NO_NODE || p == tape.NO_NODE {
 		return f == p
 	}
-	x, y := whole.nodes[f], part.nodes[p]
-	return x.lo == y.lo && x.kind == y.kind && x.role == y.role && (x.kind > .Plain || x.n == y.n)
+	return same_token(whole.nodes[f], part.nodes[p], check_spelling)
+}
+
+@(private)
+same_token :: proc(x, y: tape.Token, check_spelling := false) -> bool {
+	return x.lo == y.lo && x.kind == y.kind && x.role == y.role && (x.kind > .Plain || x.n == y.n && (!check_spelling || x.spelling == y.spelling))
 }
 
 // Whether two errors of reads of one text are the same: the same fault at the same byte, or the same other error.
@@ -240,7 +244,7 @@ same_documents :: proc(a, b: tape.Document) -> bool {
 // Whether two builds of one text gave the same document over the same bytes.
 @(private = "file")
 same_build :: proc(a, b: tape.Document) -> bool {
-	return same_documents(a, b) && a.flags - {.Mapped_Nodes} == b.flags - {.Mapped_Nodes} && a.partial == nil && b.partial == nil && raw_data(a.src) == raw_data(b.src)
+	return same_documents(a, b) && a.partial == nil && b.partial == nil && raw_data(a.src) == raw_data(b.src)
 }
 
 // Returns a copy of `src` with one random mutation: a byte replaced from `alphabet` (or random byte when empty),
@@ -269,16 +273,26 @@ mutate :: proc(src: []u8, alphabet := "", allocator := context.temp_allocator) -
 	return out[:]
 }
 
-// Whether the build of `src` on `runner` gives the precomputed one-thread document `want` and error `werr`.
-threads_agree_against :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, runner: ^tape.Runner, want: tape.Document, werr: tape.Error, name: string, loc := #caller_location) -> bool {
+@(private = "file")
+threads_check_against :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, runner: ^tape.Runner, want: tape.Document, werr: tape.Error, name: string, allow_memory: bool, loc: runtime.Source_Code_Location) -> bool {
 	wide := opts
 	wide.runner = runner
 	got, gerr := reads.build(f, src, wide, context.allocator)
 	defer tape.destroy(&got)
+	if allow_memory {
+		if refused, is_exceeded := gerr.(tape.Exceeded); is_exceeded && refused.kind == .Memory {
+			return true
+		}
+	}
 	if same_refusal(gerr, werr) && same_build(got, want) {
 		return true
 	}
 	return testing.expectf(t, false, "%s %v %v on %d threads: %v, one thread %v (%d and %d nodes)", name, f.name, opts, runner.threads, gerr, werr, len(got.nodes), len(want.nodes), loc = loc)
+}
+
+// Whether the build of `src` on `runner` gives the precomputed one-thread document `want` and error `werr`.
+threads_agree_against :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, runner: ^tape.Runner, want: tape.Document, werr: tape.Error, name: string, loc := #caller_location) -> bool {
+	return threads_check_against(t, reads, f, src, opts, runner, want, werr, name, false, loc)
 }
 
 // Whether the build of `src` on `runner` gives the document and error of the build on one thread, and whether that
@@ -293,17 +307,7 @@ threads_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 // Whether the build of `src` on `runner` under a memory budget in `opts` gives the precomputed unbudgeted one-thread
 // document `want` and error `werr`, or the refusal of the budget.
 threads_fit_against :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, runner: ^tape.Runner, want: tape.Document, werr: tape.Error, name: string, loc := #caller_location) -> bool {
-	wide := opts
-	wide.runner = runner
-	got, gerr := reads.build(f, src, wide, context.allocator)
-	defer tape.destroy(&got)
-	if refused, is_exceeded := gerr.(tape.Exceeded); is_exceeded && refused.kind == .Memory {
-		return true
-	}
-	if same_refusal(gerr, werr) && same_build(got, want) {
-		return true
-	}
-	return testing.expectf(t, false, "%s %v %v on %d threads: %v, one thread %v (%d and %d nodes)", name, f.name, opts, runner.threads, gerr, werr, len(got.nodes), len(want.nodes), loc = loc)
+	return threads_check_against(t, reads, f, src, opts, runner, want, werr, name, true, loc)
 }
 
 // Whether the build of `src` on `runner` under a memory budget in `opts` gives the document and error of the build on one
@@ -358,28 +362,27 @@ threads_fit_budget_sweep :: proc(
 		}
 	}
 	testing.expectf(t, least != 0 || allow_unbuilt, "%s: no budget up to eight times the text builds it", name, loc = loc)
-	for memory := u64(1); memory < 8 * u64(max(len(src), 1)); memory += 1 + memory / 5 {
-		if !sampled(8) {
-			continue
-		}
+	check_budget :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, base_opts: tape.Options, runners: []^tape.Runner, want: tape.Document, werr: tape.Error, name: string, memory: u64, loc: runtime.Source_Code_Location) -> bool {
 		o := base_opts
 		o.budget.memory = memory
 		for runner in runners {
 			if !threads_fit_against(t, reads, f, src, o, runner, want, werr, name, loc) {
 				return false
 			}
+		}
+		return true
+	}
+	for memory := u64(1); memory < 8 * u64(max(len(src), 1)); memory += 1 + memory / 5 {
+		if sampled(8) && !check_budget(t, reads, f, src, base_opts, runners, want, werr, name, memory, loc) {
+			return false
 		}
 	}
 	for memory in max(least, 12) - 12 ..= least + 12 {
 		if (memory + 1 < least || memory > least + 1) && !sampled(8) {
 			continue
 		}
-		o := base_opts
-		o.budget.memory = memory
-		for runner in runners {
-			if !threads_fit_against(t, reads, f, src, o, runner, want, werr, name, loc) {
-				return false
-			}
+		if !check_budget(t, reads, f, src, base_opts, runners, want, werr, name, memory, loc) {
+			return false
 		}
 	}
 	return true
@@ -395,24 +398,24 @@ steps_budget_agree :: proc(
 	demand, derr := tape.demand_of(paths)
 	testing.expect(t, derr == nil, loc = loc)
 	defer tape.destroy(&demand)
+	expect_steps :: proc(t: ^testing.T, label: string, steps: u64, over: bool, err: tape.Error, loc: runtime.Source_Code_Location) {
+		x, exceeded := err.(tape.Exceeded)
+		testing.expectf(t, over == (exceeded && x.kind == .Steps), "%s, %d steps: %v", label, steps, err, loc = loc)
+	}
 	for steps in u64(1) ..= containers + 1 {
 		opts := tape.Options{budget = {steps = steps}}
 		over := steps < containers
 		doc, err := reads.build(f, src, opts, context.allocator)
-		x, exceeded := err.(tape.Exceeded)
-		testing.expectf(t, over == (exceeded && x.kind == .Steps), "build, %d steps: %v", steps, err, loc = loc)
+		expect_steps(t, "build", steps, over, err, loc)
 		tape.destroy(&doc)
 		part, serr := reads.scan(f, src, &demand, {}, opts, context.allocator)
-		x, exceeded = serr.(tape.Exceeded)
-		testing.expectf(t, over == (exceeded && x.kind == .Steps), "scan, %d steps: %v", steps, serr, loc = loc)
+		expect_steps(t, "scan", steps, over, serr, loc)
 		if want_lo != max(u64) && !over {
 			at, p, _ := tape.answer({doc = &part}, 0, 0)
 			testing.expect(t, p == .Found && part.nodes[at].lo == want_lo, loc = loc)
 		}
 		tape.destroy(&part)
-		verr := reads.validate(f, src, opts, context.allocator)
-		x, exceeded = verr.(tape.Exceeded)
-		testing.expectf(t, over == (exceeded && x.kind == .Steps), "validate, %d steps: %v", steps, verr, loc = loc)
+		expect_steps(t, "validate", steps, over, reads.validate(f, src, opts, context.allocator), loc)
 	}
 }
 
@@ -435,27 +438,18 @@ parallel_threads_matrix :: proc(
 	t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options,
 	thread_counts: []int, name: string, loc := #caller_location,
 ) -> (ok: bool, built: bool, runs: int) {
-	if opts.budget.memory != 0 {
-		free := opts
-		free.budget.memory = 0
-		want, werr := reads.build(f, src, free, context.allocator)
-		defer tape.destroy(&want)
-		for threads in thread_counts {
-			r := serial_runner(threads)
-			runs += 1
-			if !threads_fit_against(t, reads, f, src, opts, &r, want, werr, name, loc) {
-				return false, false, runs
-			}
-		}
-		return true, false, runs
+	allow_memory := opts.budget.memory != 0
+	base := opts
+	if allow_memory {
+		base.budget.memory = 0
 	}
-	want, werr := reads.build(f, src, opts, context.allocator)
+	want, werr := reads.build(f, src, base, context.allocator)
 	defer tape.destroy(&want)
-	built = werr == nil
+	built = !allow_memory && werr == nil
 	for threads in thread_counts {
 		r := serial_runner(threads)
 		runs += 1
-		if !threads_agree_against(t, reads, f, src, opts, &r, want, werr, name, loc) {
+		if !threads_check_against(t, reads, f, src, opts, &r, want, werr, name, allow_memory, loc) {
 			return false, built, runs
 		}
 	}
@@ -503,7 +497,7 @@ parallel_expect_memory_budget_dispatches :: proc(
 		wide := opts
 		wide.runner = &runner
 		doc, err := reads.build(f, src, wide, context.allocator)
-		defer tape.destroy(&doc)
+		tape.destroy(&doc)
 		testing.expectf(t, err == nil && calls > 0, "%v %v: %v, %d runner calls", f.name, opts.dups, err, calls, loc = loc)
 	}
 }

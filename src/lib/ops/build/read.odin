@@ -37,6 +37,11 @@ read_setup :: #force_inline proc "contextless" (m: ^hook.Read_Budget, src: []u8,
 	return
 }
 
+// Default upper bound for formats whose nodes take at least one byte each, plus slack.
+default_node_bound :: #force_inline proc "contextless" (src: []u8, _: u64) -> u64 {
+	return u64(len(src)) + 16
+}
+
 // Returns the error in `src`, or nil. A text no longer than `frame_levels` cannot nest past the walk's frame, so its
 // walk is given no context to grow its levels in; pass `-1` when the walk may allocate at any length.
 @(require_results)
@@ -58,6 +63,7 @@ read_validate :: #force_inline proc(src: []u8, format: ^tape.Format, opts: tape.
 
 // The saturated-container counts a build keeps on its stack before allocating `counts`, covering up to ~524k nodes.
 COUNTS_STACK :: 64
+@(private)
 COUNTS_COVER :: COUNTS_STACK * int(tape.MAX_CHILDREN)
 
 // Builds the document of `src`, a text of `format`, which starts with room for a node per `bytes_per_node` bytes. `finish`
@@ -193,4 +199,16 @@ read_rest :: #force_inline proc "contextless" (t: tape.Token) -> hook.Action {
 @(private)
 ring_entries :: #force_inline proc "contextless" (reach: u64, src: []u8, rewalk: bool) -> u64 {
 	return min(reach, u64(len(src)) + 1) if rewalk else reach
+}
+
+// Marks `.Styles` and `.Style` presence on a completed non-empty document.
+@(cold)
+spelled_present :: proc "contextless" (doc: tape.Document, err: tape.Error) -> (tape.Document, tape.Error) {
+	doc := doc
+	if err != nil || len(doc.nodes) == 0 {
+		return doc, err
+	}
+	doc.flags += {.Styles}
+	doc.present += {.Style}
+	return doc, nil
 }

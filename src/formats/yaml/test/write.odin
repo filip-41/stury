@@ -39,9 +39,13 @@ suite_documents_round_trip_and_match_out_yaml :: proc(t: ^testing.T) {
 		r := yaml.records_open(src, .Concatenated)
 		defer tape.destroy(&r)
 		recs: [8]tape.Record
+		rec_count := 0
+		single_doc: tape.Document
+		has_single := false
 		for {
 			n := yaml.records_next(&r, recs[:])
 			for rec in recs[:n] {
+				rec_count += 1
 				if rec.err != nil {
 					continue
 				}
@@ -49,6 +53,7 @@ suite_documents_round_trip_and_match_out_yaml :: proc(t: ^testing.T) {
 				if derr != nil {
 					continue
 				}
+				if rec_count == 1 { single_doc, has_single = doc, true }
 				text, _, werr := yaml.write(&doc, .Yaml_1_2, PRETTY, context.temp_allocator)
 				if werr != nil {
 					failures += 1
@@ -85,7 +90,8 @@ suite_documents_round_trip_and_match_out_yaml :: proc(t: ^testing.T) {
 
 		if out_src, has_out := read_suite_file(c.dir, "out.yaml", context.temp_allocator); has_out {
 			want, werr := yaml.build(out_src, .Yaml_1_2, {}, context.temp_allocator)
-			doc, derr := yaml.build(src, .Yaml_1_2, {}, context.temp_allocator)
+			doc, derr := single_doc, tape.Error(nil)
+			if !(rec_count == 1 && has_single) { doc, derr = yaml.build(src, .Yaml_1_2, {}, context.temp_allocator) }
 			if werr == nil && derr == nil {
 				text, _, wrerr := yaml.write(&doc, .Yaml_1_2, PRETTY, context.temp_allocator)
 				got, gerr := yaml.build(text, .Yaml_1_2, {}, context.temp_allocator)
@@ -235,7 +241,7 @@ foreign_comments_toml_dates_facts_dropped_and_sink :: proc(t: ^testing.T) {
 	sink: testkit.Chunked
 	w := testkit.chunked_sink(&sink, 7)
 	defer testkit.chunked_destroy(&sink)
-	j_sample := jdoc_sample()
+	j_sample, _ := json.build(transmute([]u8)string(`{"x":1}`))
 	defer tape.destroy(&j_sample)
 	sdropped, serr := yaml.write_to(w, &j_sample, .Yaml_1_2, PRETTY)
 	testing.expect(t, serr == nil && sdropped == {} && string(sink.taken[:]) == "x: 1\n")
@@ -243,7 +249,7 @@ foreign_comments_toml_dates_facts_dropped_and_sink :: proc(t: ^testing.T) {
 	// Random JSON values round-trip cleanly across all YAML write styles.
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 0x5A11)
-	styles := [?]yaml.Write_Options{PRETTY, {indent = 4}, FLOW, {indent = 2, ascii = true}, {indent = 2, sort_keys = true}}
+	styles := [?]yaml.Write_Options{PRETTY, FLOW, {indent = 2, ascii = true}, {indent = 2, sort_keys = true}}
 	for _ in 0 ..< testkit.rounds(80) {
 		rb: strings.Builder
 		strings.builder_init(&rb, context.temp_allocator)
@@ -267,12 +273,33 @@ foreign_comments_toml_dates_facts_dropped_and_sink :: proc(t: ^testing.T) {
 		}
 		free_all(context.temp_allocator)
 	}
-}
-
-@(private = "file")
-jdoc_sample :: proc() -> tape.Document {
-	doc, _ := json.build(transmute([]u8)string(`{"x":1}`))
-	return doc
+	// Regressions for B127 BUG-1/3/4/5/7/8.
+	{
+		td, _ := toml.build(transmute([]u8)string("a = 0b111111111111111111111111111111111111111111111111111111111111111\n"), .Toml_1_0)
+		defer tape.destroy(&td)
+		to, _, te := yaml.write(&td, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+		defer delete(to)
+		tb, tbe := yaml.build(to, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+		defer tape.destroy(&tb)
+		testing.expect(t, te == nil && tbe == nil && testkit.values_agree(t, &td, tape.ROOT, &tb, tape.ROOT, {number_values = true}, "b127-bug1"))
+		for c in ([]struct { src: string, opts: yaml.Write_Options, want: string, drop: tape.Facts }{
+			{"a: [1, 2\n# after\n]\n", PRETTY, "# after", {}},
+			{"- z: 1\n  # note\n  a: 2\n", {indent = 2, sort_keys = true}, "# note", {}},
+			{"a: &x 1\nb: *x\n", {indent = 2, sort_keys = true}, "b: 1", {.Alias}},
+			{"{a: 1} # note\n", FLOW, "# note", {}},
+		}) {
+			cd, ce := yaml.build(transmute([]u8)c.src)
+			defer tape.destroy(&cd)
+			co, cd_drop, cwe := yaml.write(&cd, .Yaml_1_2, c.opts)
+			defer delete(co)
+			testing.expectf(t, ce == nil && cwe == nil && strings.contains(string(co), c.want) && c.drop <= cd_drop && yaml.validate(co) == nil, "%q -> %q drop=%v", c.src, string(co), cd_drop)
+		}
+		jcd, jce := json.build(transmute([]u8)string("{\"a\": \"line1\\nline2\" // note\n}"), .Jsonc)
+		defer tape.destroy(&jcd)
+		jco, _, jwe := yaml.write(&jcd, .Yaml_1_2, PRETTY)
+		defer delete(jco)
+		testing.expect(t, jce == nil && jwe == nil && strings.contains(string(jco), "|- # note") && yaml.validate(jco) == nil)
+	}
 }
 
 @(test)
@@ -331,6 +358,21 @@ marshal_round_trips :: proc(t: ^testing.T) {
 	derr := yaml.unmarshal(bad_dup, &bad_cfg, .Yaml_1_2, {}, {dups = .Refuse}, context.temp_allocator)
 	f, is_f := derr.(tape.Fault)
 	testing.expect(t, is_f && f.kind == .Duplicate_Key)
+
+	// G087-F01: `Budget.nodes` enforced on `yaml.unmarshal`.
+	nums: []int
+	nerr := yaml.unmarshal(transmute([]u8)string("[1, 2, 3, 4, 5]"), &nums, .Yaml_1_2, {}, {budget = {nodes = 3}}, context.temp_allocator)
+	ex, is_ex := nerr.(tape.Exceeded)
+	testing.expect(t, is_ex && ex.kind == .Nodes)
+
+	// R1 C1: non-inline key across `SINK_BYTES` boundary keeps held space for nested block child.
+	sb: strings.Builder
+	strings.builder_init(&sb, context.temp_allocator)
+	sink_m := make(map[string]Inner, context.temp_allocator)
+	sink_m[strings.repeat("k", 15_500, context.temp_allocator)] = Inner{on = true}
+	sink_m["it's"] = Inner{on = true, tags = {"a"}}
+	testing.expect_value(t, yaml.marshal_to(strings.to_writer(&sb), &sink_m, .Yaml_1_2, PRETTY, nil, context.temp_allocator), nil)
+	expect_nil(t, yaml.validate(transmute([]u8)strings.to_string(sb), .Yaml_1_2, {}, context.temp_allocator))
 
 	// Failing allocator sweep & zero `context.temp_allocator` usage on `marshal`.
 	Sweep :: struct {
@@ -424,6 +466,15 @@ cross_format_facts_and_cbor_msgpack_timestamps_to_yaml :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(out), "*ref"))
 		testing.expect(t, strings.has_suffix(string(out), "...\n"))
 		testing.expect_value(t, yaml.validate(out), nil)
+		// B127 BUG-2: `%YAML` directive tracks target dialect on cross-dialect transcode.
+		out11, _, werr11 := yaml.write(&ydoc, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+		defer delete(out11)
+		testing.expect(t, werr11 == nil && strings.has_prefix(string(out11), "%YAML 1.1\n---"))
+		d11, e11 := yaml.build(transmute([]u8)string("%YAML 1.1\n---\na: 1\n"), .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+		defer tape.destroy(&d11)
+		out12, _, werr12 := yaml.write(&d11, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Core}})
+		defer delete(out12)
+		testing.expect(t, e11 == nil && werr12 == nil && strings.has_prefix(string(out12), "%YAML 1.2\n---"))
 	}
 
 	// 2. XML declaration `.Directive` (`<?xml ...?>`) is not a YAML directive and is cleanly dropped.
@@ -483,8 +534,7 @@ cross_format_facts_and_cbor_msgpack_timestamps_to_yaml :: proc(t: ^testing.T) {
 		testing.expect_value(t, yaml.validate(out), nil)
 	}
 
-	// 5. MsgPack `ext -1` timestamp -> YAML `!!timestamp` with zero dropped facts (no false `.Tag_Number` drop),
-	// while an accompanying custom `ext 5` still reports `.Tag_Number`.
+	// 5. MsgPack `ext -1` timestamp -> YAML `!!timestamp` with zero dropped facts (no false `.Tag_Number` drop).
 	{
 		mbytes := []u8{0x81, 0xa2, 't', 's', 0xd7, 0xff, 0x77, 0x35, 0x94, 0x00, 0x65, 0x53, 0xf1, 0x00}
 

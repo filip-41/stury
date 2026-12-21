@@ -248,7 +248,12 @@ mat_push_overlay_container :: proc(cx: ^Mat_Cx, eff_h: Handle, is_obj: bool, out
 			return aerr
 		}
 	} else {
-		es := effective_elements(cx.ov, eff_h, cx.allocator) or_return
+		order_err: Error
+		es := effective_elements(cx.ov, eff_h, cx.allocator, &order_err) or_return
+		if order_err != nil {
+			delete(es, cx.allocator)
+			return order_err
+		}
 		if _, aerr := append(&cx.stack, Mat_Frame{node_idx = int(out_idx), elems = es, base_c = tape.NO_NODE}); aerr != nil {
 			delete(es, cx.allocator)
 			return aerr
@@ -452,10 +457,14 @@ dedup_effective_members :: proc(members: []Effective_Member, allocator: runtime.
 }
 
 @(private = "file")
-materialize_obj_members :: proc(ov: ^Overlay, obj_h: Handle, opts: Materialize_Options, allocator: runtime.Allocator) -> (members: []Effective_Member, owned_keys: string, err: runtime.Allocator_Error) {
-	ms, oks := effective_members(ov, obj_h, allocator) or_return
+materialize_obj_members :: proc(ov: ^Overlay, obj_h: Handle, opts: Materialize_Options, allocator: runtime.Allocator) -> (members: []Effective_Member, owned_keys: string, err: Error) {
+	order_err: Error
+	ms, oks := effective_members(ov, obj_h, allocator, &order_err) or_return
 	defer if err != nil {
 		destroy_effective_members(ms, oks, allocator)
+	}
+	if order_err != nil {
+		return ms, oks, order_err
 	}
 	if .Dedup_Keys in opts.flags && len(ms) > 1 {
 		ms = dedup_effective_members(ms, allocator) or_return

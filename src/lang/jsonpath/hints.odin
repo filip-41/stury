@@ -50,64 +50,37 @@ alloc_static_prefix :: proc(segs: []Segment, allocator: runtime.Allocator) -> (o
 }
 
 // Returns true when `pred` or any nested filter in `segs` references root `$`.
-// Uses fixed stack buffers for common queries, spilling to `scratch` only past 16 items.
 @(private = "file")
 uses_root_ref :: proc(segs: []Segment, pred: ^Expr, scratch: runtime.Allocator) -> bool {
-	STACK_CAP :: 16
-	seg_stack: [STACK_CAP][]Segment = ---
-	seg_n := 0
-	seg_spill: [dynamic][]Segment
-	seg_spill.allocator = scratch
-	defer delete(seg_spill)
-
-	expr_stack: [STACK_CAP]^Expr = ---
-	expr_n := 0
-	expr_spill: [dynamic]^Expr
-	expr_spill.allocator = scratch
-	defer delete(expr_spill)
-
-	push_seg :: #force_inline proc(stk: ^[STACK_CAP][]Segment, n: ^int, spill: ^[dynamic][]Segment, s: []Segment) -> bool {
-		if len(s) == 0 {
-			return true
-		}
-		if n^ < STACK_CAP {
-			stk[n^] = s
-			n^ += 1
-			return true
-		}
-		_, err := append(spill, s)
-		return err == nil
-	}
-	push_expr :: #force_inline proc(stk: ^[STACK_CAP]^Expr, n: ^int, spill: ^[dynamic]^Expr, e: ^Expr) -> bool {
-		if e == nil {
-			return true
-		}
-		if n^ < STACK_CAP {
-			stk[n^] = e
-			n^ += 1
-			return true
-		}
-		_, err := append(spill, e)
-		return err == nil
-	}
-
-	if !push_seg(&seg_stack, &seg_n, &seg_spill, segs) || !push_expr(&expr_stack, &expr_n, &expr_spill, pred) {
+	seg_stack, seg_err := make([dynamic][]Segment, 0, 8, scratch)
+	if seg_err != nil {
 		return true
 	}
+	defer delete(seg_stack)
 
-	for seg_n > 0 || len(seg_spill) > 0 || expr_n > 0 || len(expr_spill) > 0 {
-		if seg_n > 0 || len(seg_spill) > 0 {
-			cur: []Segment
-			if len(seg_spill) > 0 {
-				cur = pop(&seg_spill)
-			} else {
-				seg_n -= 1
-				cur = seg_stack[seg_n]
-			}
-			for seg in cur {
+	expr_stack, expr_err := make([dynamic]^Expr, 0, 8, scratch)
+	if expr_err != nil {
+		return true
+	}
+	defer delete(expr_stack)
+
+	if len(segs) > 0 {
+		if _, err := append(&seg_stack, segs); err != nil {
+			return true
+		}
+	}
+	if pred != nil {
+		if _, err := append(&expr_stack, pred); err != nil {
+			return true
+		}
+	}
+
+	for len(seg_stack) > 0 || len(expr_stack) > 0 {
+		if len(seg_stack) > 0 {
+			for seg in pop(&seg_stack) {
 				for sel in seg.selectors {
 					if sel.kind == .Filter && sel.filter != nil {
-						if !push_expr(&expr_stack, &expr_n, &expr_spill, sel.filter) {
+						if _, err := append(&expr_stack, sel.filter); err != nil {
 							return true
 						}
 					}
@@ -115,34 +88,41 @@ uses_root_ref :: proc(segs: []Segment, pred: ^Expr, scratch: runtime.Allocator) 
 			}
 			continue
 		}
-		e: ^Expr
-		if len(expr_spill) > 0 {
-			e = pop(&expr_spill)
-		} else {
-			expr_n -= 1
-			e = expr_stack[expr_n]
-		}
+		e := pop(&expr_stack)
 		switch e.kind {
 		case .Literal:
 		case .Query:
 			if e.query.kind == .Root {
 				return true
 			}
-			if !push_seg(&seg_stack, &seg_n, &seg_spill, e.query.segments) {
-				return true
+			if len(e.query.segments) > 0 {
+				if _, err := append(&seg_stack, e.query.segments); err != nil {
+					return true
+				}
 			}
 		case .Or, .And, .Compare:
-			if !push_expr(&expr_stack, &expr_n, &expr_spill, e.a) || !push_expr(&expr_stack, &expr_n, &expr_spill, e.b) {
-				return true
+			if e.a != nil {
+				if _, err := append(&expr_stack, e.a); err != nil {
+					return true
+				}
+			}
+			if e.b != nil {
+				if _, err := append(&expr_stack, e.b); err != nil {
+					return true
+				}
 			}
 		case .Not, .Paren:
-			if !push_expr(&expr_stack, &expr_n, &expr_spill, e.a) {
-				return true
+			if e.a != nil {
+				if _, err := append(&expr_stack, e.a); err != nil {
+					return true
+				}
 			}
 		case .Func:
 			for arg in e.args {
-				if !push_expr(&expr_stack, &expr_n, &expr_spill, arg) {
-					return true
+				if arg != nil {
+					if _, err := append(&expr_stack, arg); err != nil {
+						return true
+					}
 				}
 			}
 		}

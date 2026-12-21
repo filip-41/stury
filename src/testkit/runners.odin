@@ -1,6 +1,7 @@
 package testkit
 
 import "base:runtime"
+import ehex "core:encoding/hex"
 import "core:fmt"
 import "core:sync"
 import "stury:lib/base/kernel"
@@ -26,32 +27,19 @@ counting_runner :: proc(threads: int, starts: ^int) -> tape.Runner {
 
 // Decodes a string of hex byte pairs, ignoring ASCII whitespace, into `allocator`.
 hex :: proc(text: string, allocator := context.temp_allocator) -> []u8 {
-	out := make([dynamic]u8, 0, len(text) / 2, allocator)
-	hi := -1
-	for c in text {
-		if c < 0x80 && kernel.is_ws(u8(c)) {
-			continue
-		}
-		v: int
-		switch c {
-		case '0' ..= '9':
-			v = int(c - '0')
-		case 'a' ..= 'f':
-			v = int(c - 'a' + 10)
-		case 'A' ..= 'F':
-			v = int(c - 'A' + 10)
-		case:
-			panic("testkit.hex: non-hex character")
-		}
-		if hi < 0 {
-			hi = v
-		} else {
-			append(&out, u8(hi << 4 | v))
-			hi = -1
+	digits := make([dynamic]u8, 0, len(text), context.temp_allocator)
+	for c in transmute([]u8)text {
+		if !kernel.is_ws(c) {
+			append(&digits, c)
 		}
 	}
-	assert(hi < 0, "testkit.hex: odd number of hex digits")
-	return out[:]
+	assert(len(digits) % 2 == 0, "testkit.hex: odd number of hex digits")
+	out := make([]u8, len(digits) / 2, allocator)
+	_, ok := ehex.decode_into_buffer(digits[:], out)
+	if !ok {
+		panic("testkit.hex: non-hex character")
+	}
+	return out
 }
 
 // An allocator that counts the calls made on a thread other than the one that made it, which a read promises to make

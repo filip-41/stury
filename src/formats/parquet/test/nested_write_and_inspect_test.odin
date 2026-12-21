@@ -340,10 +340,25 @@ parquet_write_delta_binary_packed_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, info32.columns[2].min_value, "-150")
 	testing.expect_value(t, info32.columns[2].max_value, "149")
 
-	// 3. Extreme 64-bit signed delta values (min(i64) <-> max(i64), testing >56-bit bit-width packing!).
-	extreme := `[{"x":-9223372036854775808},{"x":9223372036854775807},{"x":-9223372036854775808},{"x":0},{"x":42}]`
-	pq_ext := roundtrip_json_via_parquet(t, extreme, extreme, {}, {use_delta = true})
-	delete(pq_ext)
+	// 3. Extreme 64-bit signed delta values (bw = 64 in miniblock 0, bw = 0 in miniblock 1 -> delta wins over plain!).
+	ext_sb := strings.builder_make(); defer strings.builder_destroy(&ext_sb)
+	strings.write_byte(&ext_sb, '[')
+	prev_v := i64(0)
+	for i in 0 ..< 65 {
+		if i > 0 { strings.write_byte(&ext_sb, ',') }
+		v: i64 = 0 if (i <= 32 && i & 1 == 0) else max(i64)
+		if i > 32 { v = i64(u64(prev_v) - u64(max(i64))) }
+		prev_v = v
+		strings.write_string(&ext_sb, `{"x":`); append_int(&ext_sb, int(v)); strings.write_byte(&ext_sb, '}')
+	}
+	strings.write_byte(&ext_sb, ']')
+	extreme := strings.to_string(ext_sb)
+	pq_ext := roundtrip_json_via_parquet(t, extreme, extreme, {}, {use_delta = true, use_dictionary = false})
+	defer delete(pq_ext)
+	info_ext, ierr_ext := parquet.inspect(pq_ext)
+	testing.expect_value(t, ierr_ext, nil)
+	defer parquet.inspect_destroy(&info_ext)
+	testing.expect(t, has_encoding(info_ext.columns[0].encodings, .Delta_Binary_Packed))
 }
 
 @(test)
@@ -748,6 +763,30 @@ parquet_inspect_security_and_stats_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, minfo.columns[1].has_null_count && minfo.columns[1].null_count == 2)
 		testing.expect(t, !minfo.columns[1].has_min && !minfo.columns[1].has_max)
 		testing.expect(t, !minfo.row_groups[0].columns[1].has_min && !minfo.row_groups[0].columns[1].has_max)
+		// B163 R1-C2: duplicate column rejected with dups=.Refuse; invalid UTF-8 schema name gated by .Invalid_Utf8.
+		dup_sc := [3]parquet.Schema_Element{{name = "schema", num_children = 2, has_children = true}, {name = "a", has_type = true, phys_type = .Int32, repetition = .Required}, {name = "a", has_type = true, phys_type = .Int32, repetition = .Required}}
+		pq_dup := assemble_multi_rg_parquet_file(dup_sc[:], nil); defer delete(pq_dup)
+		_, d_err := parquet.inspect(pq_dup, {dups = .Refuse}); testing.expect(t, d_err != nil)
+		bad_u := [2]parquet.Schema_Element{{name = "schema", num_children = 1, has_children = true}, {name = "\xFF", has_type = true, phys_type = .Int32, repetition = .Required}}
+		pq_u := assemble_multi_rg_parquet_file(bad_u[:], nil); defer delete(pq_u)
+		_, u_err := parquet.inspect(pq_u); testing.expect(t, u_err != nil)
+		uinfo, u_ok := parquet.inspect(pq_u, {tolerate = {.Invalid_Utf8}}); testing.expect_value(t, u_ok, nil); parquet.inspect_destroy(&uinfo)
+		// B163 R1-C7 & G045-F03: IEEE -0.0 < +0.0 on DOUBLE; bad-length FLBA stat rejected on RG1.
+		pz, nz: [8]u8
+		intrinsics.unaligned_store((^u64le)(&pz[0]), u64le(transmute(u64)f64(0.0)))
+		intrinsics.unaligned_store((^u64le)(&nz[0]), u64le(transmute(u64)f64(-0.0)))
+		fs := [3]parquet.Schema_Element{
+			{name = "schema", num_children = 2, has_children = true},
+			{name = "f", has_type = true, phys_type = .Double, repetition = .Optional},
+			{name = "b", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 4, repetition = .Optional},
+		}
+		f16 := [4]u8{1, 2, 3, 4}
+		fr0 := [2]Raw_Column_Spec{{elem = fs[1], path = {"f"}, num_values = 1, stats = {present = true, min_bytes = pz[:], max_bytes = pz[:]}}, {elem = fs[2], path = {"b"}, num_values = 1, stats = {present = true, min_bytes = f16[:], max_bytes = f16[:]}}}
+		fr1 := [2]Raw_Column_Spec{{elem = fs[1], path = {"f"}, num_values = 1, stats = {present = true, min_bytes = nz[:], max_bytes = nz[:]}}, {elem = fs[2], path = {"b"}, num_values = 1, stats = {present = true, min_bytes = f16[:3], max_bytes = f16[:]}}}
+		pq_fz := assemble_multi_rg_parquet_file(fs[:], {{num_rows = 1, chunks = fr0[:]}, {num_rows = 1, chunks = fr1[:]}}); defer delete(pq_fz)
+		fzinfo, fzerr := parquet.inspect(pq_fz); testing.expect_value(t, fzerr, nil); defer parquet.inspect_destroy(&fzinfo)
+		testing.expect(t, !fzinfo.columns[1].has_min && fzinfo.columns[1].has_max)
+		testing.expect(t, !fzinfo.columns[0].has_min) // no column_orders -> suppressed (G043-F01)
 	}
 
 	// 5. Negative `null_count` rejected in footer decoding.
@@ -1018,6 +1057,18 @@ parquet_logical_types_and_extract_schema_roundtrip :: proc(t: ^testing.T) {
 	defer delete(fjson1)
 	testing.expect_value(t, string(fjson1), flat_json)
 
+	// R1-C1: nanosecond timestamps promote to NANOS instead of truncating to MICROS.
+	ns_schema := []parquet.Schema_Element{
+		{name = "schema", num_children = 1, has_children = true},
+		{name = "ts", has_type = true, phys_type = .Int64, repetition = .Optional, logical = {kind = .Timestamp, is_utc = true, time_unit = .Nanos}},
+	}
+	ns_j, _ := json.build(transmute([]u8)string(`[{"ts":"2024-01-15T10:20:30.123456789Z"}]`)); defer tape.destroy(&ns_j)
+	ns_pq0, _, _ := parquet.write(&ns_j, .Parquet, {}, {schema = ns_schema}); defer delete(ns_pq0)
+	ns_d0, _ := parquet.build(ns_pq0); defer tape.destroy(&ns_d0)
+	ns_pq1, _, ns_we1 := parquet.write(&ns_d0); defer delete(ns_pq1)
+	ns_info, ns_ie := parquet.inspect(ns_pq1); defer parquet.inspect_destroy(&ns_info)
+	testing.expect(t, ns_we1 == nil && ns_ie == nil && ns_info.columns[0].logical_type == "TIMESTAMP(NANOS, UTC)")
+
 	// Also verify nested-schema inference (struct containing temporal fields) preserves Date/Time/Timestamp!
 	nested_temp_schema := []parquet.Schema_Element{
 		{name = "schema", repetition = .None, converted = .None, num_children = 2, has_children = true},
@@ -1044,6 +1095,31 @@ parquet_logical_types_and_extract_schema_roundtrip :: proc(t: ^testing.T) {
 	defer parquet.inspect_destroy(&ninfo)
 	testing.expect_value(t, ninfo.columns[1].logical_type, "TIMESTAMP(MICROS, UTC)")
 	testing.expect_value(t, ninfo.columns[2].logical_type, "DATE")
+
+	// B171-C1/C2/G045-F02 regressions: nested .First dup policy, .Null non-null refusal, INT32 timestamp overflow.
+	{
+		dj, _ := json.build(transmute([]u8)string(`[{"m":{"x":1,"x":2}}]`), .Json, {dups = .First}); defer tape.destroy(&dj)
+		sm := []parquet.Schema_Element{
+			{name = "schema", num_children = 1, has_children = true},
+			{name = "m", repetition = .Optional, num_children = 1, has_children = true},
+			{name = "x", has_type = true, phys_type = .Int32, repetition = .Required},
+		}
+		pm, _, wm := parquet.write(&dj, .Parquet, {}, {schema = sm}); defer delete(pm)
+		testing.expect_value(t, wm, nil)
+		dm, _ := parquet.build(pm); defer tape.destroy(&dm)
+		r0, _ := tape.element({doc = &dm}, tape.ROOT, 0)
+		m0, _ := tape.member({doc = &dm}, r0, "m")
+		x0, _ := tape.member({doc = &dm}, m0, "x")
+		xn, _ := tape.node_number(&dm, x0); testing.expect_value(t, i64(xn.bits), i64(1))
+
+		sn := []parquet.Schema_Element{{name = "schema", num_children = 1, has_children = true}, {name = "n", has_type = true, phys_type = .Int32, repetition = .Optional, logical = {kind = .Null}}}
+		jn, _ := json.build(transmute([]u8)string(`[{"n":1}]`)); defer tape.destroy(&jn)
+		_, _, wn := parquet.write(&jn, .Parquet, {}, {schema = sn}); testing.expect(t, wn != nil, "B171-C2 null non-null")
+
+		st32 := []parquet.Schema_Element{{name = "schema", num_children = 1, has_children = true}, {name = "t", has_type = true, phys_type = .Int32, repetition = .Optional, logical = {kind = .Timestamp, time_unit = .Micros}}}
+		jt, _ := json.build(transmute([]u8)string(`[{"t":3000000000}]`)); defer tape.destroy(&jt)
+		_, _, wt := parquet.write(&jt, .Parquet, {}, {schema = st32}); testing.expect(t, wt != nil, "G045-F02 int32 ts overflow")
+	}
 }
 
 @(test)
@@ -1073,19 +1149,19 @@ parquet_key_value_metadata_roundtrip :: proc(t: ^testing.T) {
 	testing.expectf(t, werr == nil, "flat write with kv failed: %v", werr)
 	defer delete(pq_flat, a)
 
+	expect_kvs :: proc(t: ^testing.T, got, want: []parquet.Key_Value, loc := #caller_location) {
+		testing.expect_value(t, len(got), len(want), loc = loc)
+		for w, i in want {
+			if i >= len(got) { break }
+			testing.expect_value(t, got[i].key, w.key, loc = loc)
+			testing.expect_value(t, got[i].value, w.value, loc = loc)
+		}
+	}
 	elems, ex_kvs, ex_err := parquet.extract_schema_and_metadata(pq_flat, a)
 	testing.expect_value(t, ex_err, nil)
 	defer parquet.destroy_schema_elements(elems, a)
 	defer parquet.destroy_key_value_metadata(ex_kvs, a)
-	testing.expect_value(t, len(ex_kvs), 3)
-	if len(ex_kvs) == 3 {
-		testing.expect_value(t, ex_kvs[0].key, "ARROW:schema")
-		testing.expect_value(t, ex_kvs[0].value, "dummy_arrow_b64==")
-		testing.expect_value(t, ex_kvs[1].key, "geo")
-		testing.expect_value(t, ex_kvs[1].value, `{"version":"1.0.0"}`)
-		testing.expect_value(t, ex_kvs[2].key, "empty_val")
-		testing.expect_value(t, ex_kvs[2].value, "")
-	}
+	expect_kvs(t, ex_kvs, kvs)
 
 	pdoc, berr := parquet.build(pq_flat, .Parquet, {}, a)
 	testing.expect_value(t, berr, nil)
@@ -1098,15 +1174,7 @@ parquet_key_value_metadata_roundtrip :: proc(t: ^testing.T) {
 	info, ierr := parquet.inspect(pq_rw, {}, a)
 	testing.expect_value(t, ierr, nil)
 	defer parquet.inspect_destroy(&info)
-	testing.expect_value(t, len(info.key_value_metadata), 3)
-	if len(info.key_value_metadata) == 3 {
-		testing.expect_value(t, info.key_value_metadata[0].key, "ARROW:schema")
-		testing.expect_value(t, info.key_value_metadata[0].value, "dummy_arrow_b64==")
-		testing.expect_value(t, info.key_value_metadata[1].key, "geo")
-		testing.expect_value(t, info.key_value_metadata[1].value, `{"version":"1.0.0"}`)
-		testing.expect_value(t, info.key_value_metadata[2].key, "empty_val")
-		testing.expect_value(t, info.key_value_metadata[2].value, "")
-	}
+	expect_kvs(t, info.key_value_metadata, kvs)
 
 	// 2. Nested inferred write with KV metadata also preserves KV entries.
 	ndoc, nerr := json.build(transmute([]u8)string(`[{"id":1,"tags":["a","b"]},{"id":2,"tags":["c"]}]`), .Json, {}, a)
@@ -1142,9 +1210,10 @@ parquet_key_value_metadata_roundtrip :: proc(t: ^testing.T) {
 	// 4. `stream_writer_begin_inferred` refuses non-empty `key_value_metadata` (`ok=false, err=nil`) for buffered fallback.
 	acc: ops_write.Columnar_Accum
 	parquet.schema_accum_init(&acc, a)
-	aok, aerr := parquet.schema_accum_add(&acc, &jdoc, tape.ROOT)
+	aok, aerr := ops_write.columnar_accum_add(&acc, &jdoc, tape.ROOT)
 	testing.expect(t, aok && aerr == nil)
-	sc := parquet.schema_accum_finish(&acc)
+	sc, serr_f := parquet.schema_accum_finish(&acc)
+	testing.expect_value(t, serr_f, nil)
 	defer parquet.destroy_stream_schema(&sc)
 	sbuf: bytes.Buffer
 	bytes.buffer_init_allocator(&sbuf, 0, 64, a)

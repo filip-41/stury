@@ -12,6 +12,25 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
+@(private)
+checker_init_env :: proc(
+	h: ^Checker,
+	rb: ^hook.Read_Budget,
+	memo: ^hook.Expected_Memo,
+	ctx: ^runtime.Context,
+	plan: ^Plan,
+	src: []u8,
+	format: ^tape.Format,
+	opts: Options,
+	sink: ^Sink,
+	allocator: runtime.Allocator,
+) -> (scratch: runtime.Allocator, from: int) {
+	t_opts := tape.Options{budget = opts.budget, scratch = opts.scratch}
+	sc, mem_b := init_check_scratch(rb, t_opts, allocator)
+	_ = checker_start(h, plan, src, format, opts, sink, memo, allocator, sc, mem_b, ctx)
+	return sc, len(sink.entries) if sink != nil else 0
+}
+
 // Validates `v` directly against `plan` without serializing `v` to a `tape.Document`.
 @(require_results)
 check_value :: proc(
@@ -29,15 +48,11 @@ check_value :: proc(
 		return check_document_node(ref.doc, ref.node, plan, opts, sink, allocator)
 	}
 
-	t_opts := tape.Options{budget = opts.budget, scratch = opts.scratch}
 	rb: hook.Read_Budget = ---
-	scratch, mem_b := init_check_scratch(&rb, t_opts, allocator)
-
 	h: Checker = ---
 	memo: hook.Expected_Memo = ---
 	ctx := context
-	_ = checker_start(&h, plan, nil, nil, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
-	from := len(sink.entries) if sink != nil else 0
+	_, from := checker_init_env(&h, &rb, &memo, &ctx, plan, nil, nil, opts, sink, allocator)
 	defer checker_cleanup(&h)
 
 	ok := eval_value_record(&h, 0, v, 0)
@@ -310,22 +325,7 @@ eval_value_array :: proc(h: ^Checker, owner: ^Record, elems: []rules.Value, dept
 }
 
 @(private = "file")
-Val_Member :: struct {
-	key:   string,
-	val:   rules.Value,
-	group: [dynamic]rules.Value,
-}
-
-@(private = "file")
-free_val_members :: proc(list: []Val_Member, scratch: runtime.Allocator) {
-	for &m in list {
-		if cap(m.group) > 0 { delete(m.group) }
-	}
-	delete(list, scratch)
-}
-
-@(private = "file")
-resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Record, emit: bool, report_dups := true) -> (list: []Val_Member, use_raw: bool, dup_failed: bool, ok: bool) {
+resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Record, emit: bool, report_dups := true) -> (list: []rules.Flat_Member, use_raw: bool, dup_failed: bool, ok: bool) {
 	if len(raw) <= 1 { return nil, true, false, true }
 
 	policy := h.dups
@@ -382,77 +382,9 @@ resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Reco
 		return nil, true, dup_failed, true
 	}
 
-	eff := tape.Duplicates.Last if policy == .Default || policy == .All else policy
-	idx_map, imerr := make(map[string]int, len(raw), h.scratch)
-	if imerr != nil {
-		h.fatal = .No_Memory
-		return nil, false, false, false
-	}
-	defer delete(idx_map)
-
-	out: [dynamic]Val_Member
-	has_out := false
-	for m, i in raw {
-		if at, exists := idx_map[m.key]; exists {
-			if !has_out {
-				oerr: runtime.Allocator_Error
-				out, oerr = make([dynamic]Val_Member, 0, len(raw), h.scratch)
-				if oerr != nil {
-					h.fatal = .No_Memory
-					return nil, false, false, false
-				}
-				has_out = true
-				for prev in raw[:i] {
-					if _, aerr := append(&out, Val_Member{key = prev.key, val = prev.value}); aerr != nil {
-						free_val_members(out[:], h.scratch)
-						h.fatal = .No_Memory
-						return nil, false, false, false
-					}
-				}
-			}
-			#partial switch eff {
-			case .Last:
-				out[at].val = m.value
-			case .First:
-			case .Group:
-				if len(out[at].group) == 0 {
-					g, gerr := make([dynamic]rules.Value, 0, 2, h.scratch)
-					if gerr != nil {
-						free_val_members(out[:], h.scratch)
-						h.fatal = .No_Memory
-						return nil, false, false, false
-					}
-					out[at].group = g
-					if _, aerr := append(&out[at].group, out[at].val); aerr != nil {
-						free_val_members(out[:], h.scratch)
-						h.fatal = .No_Memory
-						return nil, false, false, false
-					}
-				}
-				if _, aerr := append(&out[at].group, m.value); aerr != nil {
-					free_val_members(out[:], h.scratch)
-					h.fatal = .No_Memory
-					return nil, false, false, false
-				}
-				out[at].val = out[at].group[:]
-			}
-		} else {
-			if _, ierr := map_insert(&idx_map, m.key, len(out) if has_out else i); ierr != nil {
-				if has_out { free_val_members(out[:], h.scratch) }
-				h.fatal = .No_Memory
-				return nil, false, false, false
-			}
-			if has_out {
-				if _, aerr := append(&out, Val_Member{key = m.key, val = m.value}); aerr != nil {
-					free_val_members(out[:], h.scratch)
-					h.fatal = .No_Memory
-					return nil, false, false, false
-				}
-			}
-		}
-	}
-	if !has_out { return nil, true, false, true }
-	return out[:], false, false, true
+	list, use_raw, ok = rules.resolve_member_values(raw, policy, h.scratch)
+	if !ok { h.fatal = .No_Memory }
+	return list, use_raw, false, ok
 }
 
 @(private)
@@ -495,7 +427,7 @@ for_val_members :: #force_inline proc(
 	resolved, use_raw, dup_failed, rok := resolve_val_members(h, raw, owner, emit, report_dups = !dups_reported^)
 	dups_reported^ = true
 	if !rok { return false }
-	defer if !use_raw { free_val_members(resolved, h.scratch) }
+	defer if !use_raw { rules.free_members(resolved, h.scratch) }
 	if dup_failed && !emit { return false }
 	count := len(raw) if use_raw else len(resolved)
 	ok := !dup_failed
@@ -518,7 +450,7 @@ eval_value_object :: proc(h: ^Checker, owner: ^Record, raw_members: []rules.Memb
 
 	resolved, use_raw, dup_failed, rok := resolve_val_members(h, raw_members, owner, emit, report_dups = !h.tracker_dups.skip_val_dups)
 	if !rok { return false }
-	defer if !use_raw { free_val_members(resolved, h.scratch) }
+	defer if !use_raw { rules.free_members(resolved, h.scratch) }
 	if dup_failed {
 		ok = false
 		if !emit { return false }

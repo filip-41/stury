@@ -3,7 +3,9 @@ package stury_tests
 import "core:strings"
 import "core:testing"
 import "stury:engine"
+import "stury:formats/dsv"
 import "stury:formats/json"
+import "stury:formats/toml"
 import "stury:formats/yaml"
 import "stury:lib/core/tape"
 import "stury:lib/ops/diff"
@@ -131,4 +133,14 @@ rfc6902_patch_and_rfc7396_merge_patch :: proc(t: ^testing.T) {
 	_, null_err := stury.merge_patch_diff(transmute([]u8)string(`{"a":1}`), json.Spec.Json, transmute([]u8)string(`{"a":null}`))
 	nfault, is_nf := null_err.(stury.Patch_Fault)
 	testing.expect(t, is_nf && nfault.kind == .Range)
+
+	// G235-F02/F03: DSV read.format does not leak into JSON patch; merge_patch_apply defaults patch_spec to JSON.
+	csv_out, csv_err := stury.patch_apply(transmute([]u8)string("a\n1\n"), dsv.Spec.Csv, transmute([]u8)string(`[{"op":"replace","path":"/0/a","value":"2"}]`), to = json.Spec.Json, read = {format = tape.Dsv_Options{delimiter = ','}})
+	testing.expect_value(t, csv_err, nil)
+	defer delete(csv_out)
+	testing.expect_value(t, string(csv_out), `[{"a":"2"}]`)
+	toml_out, toml_err := stury.merge_patch_apply(transmute([]u8)string("a = 1\n"), toml.Spec.Toml_1_0, transmute([]u8)string(`{"a":2}`), to = json.Spec.Json)
+	testing.expect_value(t, toml_err, nil)
+	defer delete(toml_out)
+	testing.expect_value(t, string(toml_out), `{"a":2}`)
 }

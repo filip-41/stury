@@ -2,6 +2,7 @@ package dsv
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -30,7 +31,7 @@ SEAM_OPENS := [1]tape.Kind{.Array}
 // Cuts `[from, to)` record-boundary part spans of `src` past `head_end`, keeping seams strictly monotonic.
 @(private = "file")
 cut_part_spans :: proc(src: []u8, start, head_end: int, runner: ^tape.Runner, out: ^[dynamic]$P, $init_part: proc "contextless" (from: int) -> P) -> bool {
-	want := dsv_chunk_count(runner, len(src) - start, 12)
+	want := tape.chunk_want(runner, u64(max(len(src) - start, 0)), tape.VALIDATE_CHUNKS_PER_THREAD, tape.PARALLEL_FROM)
 	if want < 2 {
 		return false
 	}
@@ -140,7 +141,7 @@ part_astray :: #force_inline proc "contextless" (end: bool, r: hook.Walk_Result,
 
 @(private = "file")
 first_record_head :: proc "contextless" (src: []u8, $S: Spec, p: Pass_Options) -> (start: int, head: Record_Scan, ok: bool) {
-	start = int(text_start(src, 0))
+	start = int(spell.text_start(src, 0))
 	first := record_start(src, start, p.comment)
 	if first >= len(src) {
 		return 0, {}, false
@@ -158,8 +159,8 @@ Csv_Val_Part :: struct #align(tape.CACHE_LINE) {
 }
 
 @(private = "file")
-run_csv_val_part :: proc "contextless" (src: []u8, from, to: int, end: bool, p: Pass_Options, width: int) -> (err: tape.Error, astray, in_quote_out: bool, tail_lo: int) {
-	w: Pass(.Csv, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
+run_val_part :: #force_inline proc "contextless" (src: []u8, $S: Spec, from, to: int, end: bool, p: Pass_Options, width: int) -> (close: u64, err: tape.Error, astray, in_quote_out: bool, tail_lo: int) {
+	w: Pass(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
 	none: hook.No_Hooks
 	regs: hook.Regs
 	pass_start(&w, to, &none, p, 0)
@@ -174,7 +175,7 @@ run_csv_val_part :: proc "contextless" (src: []u8, from, to: int, end: bool, p: 
 	astray = part_astray(end, r, w.held, w.rec_lo, to)
 	in_quote_out = w.in_quote != 0
 	tail_lo = w.held - 1 if w.held != 0 else w.rec_lo
-	_, err, _ = hook.walk_error(r, &RULES)
+	close, err, _ = hook.walk_error(r, &RULES)
 	return
 }
 
@@ -200,7 +201,7 @@ validate_csv_speculative :: proc(src: []u8, start, head_end, width: int, p: Pass
 	tape.fan_each(opts.runner, len(parts), proc(arg: rawptr, k: int) {
 		j := (^Job)(arg)
 		pt := &j.parts[k]
-		pt.err, pt.astray, pt.in_quote_out, pt.tail_lo = run_csv_val_part(j.src, pt.from, pt.to, k == len(j.parts) - 1, j.p, j.width)
+		_, pt.err, pt.astray, pt.in_quote_out, pt.tail_lo = run_val_part(j.src, .Csv, pt.from, pt.to, k == len(j.parts) - 1, j.p, j.width)
 	}, &job)
 
 	k := 0
@@ -217,7 +218,7 @@ validate_csv_speculative :: proc(src: []u8, start, head_end, width: int, p: Pass
 			continue
 		}
 		seam := find_csv_seam_from(src, pt.to, pt.in_quote_out, p)
-		tail_err, tail_astray, _, _ := run_csv_val_part(src, pt.tail_lo, seam, seam == len(src), p, width)
+		_, tail_err, tail_astray, _, _ := run_val_part(src, .Csv, pt.tail_lo, seam, seam == len(src), p, width)
 		if tail_astray {
 			return nil, false
 		}
@@ -234,13 +235,10 @@ validate_csv_speculative :: proc(src: []u8, start, head_end, width: int, p: Pass
 		for m < len(parts) && seam > parts[m].to {
 			m += 1
 		}
-		if m >= len(parts) {
-			return nil, true
-		}
 		if seam < parts[m].to {
 			next_pt := &parts[m]
 			next_pt.from = seam
-			next_pt.err, next_pt.astray, next_pt.in_quote_out, next_pt.tail_lo = run_csv_val_part(src, seam, next_pt.to, m == len(parts) - 1, p, width)
+			_, next_pt.err, next_pt.astray, next_pt.in_quote_out, next_pt.tail_lo = run_val_part(src, .Csv, seam, next_pt.to, m == len(parts) - 1, p, width)
 			k = m
 		} else {
 			k = m + 1
@@ -252,12 +250,6 @@ validate_csv_speculative :: proc(src: []u8, start, head_end, width: int, p: Pass
 // Validates `src` in parts on the threads of `opts.runner`, returning `done` false to fall back to one thread.
 @(private = "file")
 validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (err: tape.Error, done: bool) {
-	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
-		return e, true
-	}
-	if !tape.validate_dups(&FORMATS[S], opts) {
-		return tape.Bad_Option{"dups"}, true
-	}
 	m: hook.Read_Budget
 	allocator, _ := hook.read_budget(&m, opts, caller)
 	p := options_resolved(S, opts)
@@ -270,7 +262,7 @@ validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 	}
 	parts, planned := plan_dsv_parts(src, start, head.line_end + 1, opts.runner, allocator)
 	defer delete(parts, allocator)
-	if !planned || len(parts) < 2 {
+	if !planned {
 		return nil, false
 	}
 	Ctx :: struct {
@@ -280,21 +272,7 @@ validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 	walk :: proc(src: []u8, parts: []build.Part, k: int, _: Options, data: rawptr) {
 		c := (^Ctx)(data)
 		part := &parts[k]
-		w: Pass(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
-		none: hook.No_Hooks
-		regs: hook.Regs
-		pass_start(&w, part.to, &none, c.p, 0)
-		w.p = c.p
-		if k == 0 {
-			w.in_header = !c.p.no_header
-		} else {
-			w.opened, w.width = true, c.width
-		}
-		end := k == len(parts) - 1
-		w.unclosed = !end
-		r := run(&w, src[:part.to], u64(part.from), c.p, &regs, hook.no_hook)
-		part.astray = part_astray(end, r, w.held, w.rec_lo, part.to)
-		part.close, part.err, _ = hook.walk_error(r, &RULES)
+		part.close, part.err, part.astray, _, _ = run_val_part(src, S, part.from, part.to, k == len(parts) - 1, c.p, c.width)
 	}
 	ctx := Ctx{p = p, width = head.cells}
 	return build.parts_validate(src, parts, opts, &ctx, walk)
@@ -322,7 +300,7 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 	if !ok {
 		return {}, nil, false
 	}
-	want := dsv_chunk_count(opts.runner, len(src) - start, 10)
+	want := tape.chunk_want(opts.runner, u64(max(len(src) - start, 0)), 10, tape.PARALLEL_FROM)
 	if want < 2 {
 		return {}, nil, false
 	}
@@ -341,6 +319,9 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 		return {}, nil, false
 	}
 	count := 0 if p.no_header else head.cells
+	if count > max(int) / 2 {
+		return {}, nil, false
+	}
 	keys, kerr := make([]tape.Token, 2 * count, allocator)
 	if kerr != nil || count > 0 && raw_data(keys) == nil {
 		return {}, nil, false
@@ -371,7 +352,7 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 		return attach_and_finish_table(doc, d.keys, wide, doc.src, opts)
 	}
 	doc, err, built = build.parts_build(src, &FORMATS[S], &RULES, parts, opts, 0, allocator, caller, walk, finish, &data)
-	err = repeat_first(err, src, S, p, data.keys, opts, allocator)
+	err = hook.memory_budget_error(&m.main, repeat_first(err, src, S, p, data.keys, opts, allocator))
 	return
 }
 
@@ -384,9 +365,7 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 @(private = "file")
 walk_part :: proc "contextless" (src: []u8, $S: Spec, p: Pass_Options, h: ^build.Builder, regs: ^hook.Regs, from: int, keys: []tape.Token, width: int, end: bool) -> (r: hook.Walk_Result, widest: int, tolerated, astray: bool) {
 	w: Pass(S, build.Rows_Builder, false, build.BUILDER_CAPS + {.Unkeyed})
-	pass_start(&w, len(src), build.rows_of(h), p, 0)
-	w.p, w.keys, w.width, w.in_header = p, keys, width, !p.no_header && from == 0
-	w.opened, w.unclosed = from > 0, !end
+	part_pass_start(&w, len(src), build.rows_of(h), p, keys, width, from, end)
 	r = run(&w, src, u64(from), p, regs, build.builder_hook_rows)
 	return r, w.widest, w.tolerated, part_astray(end, r, w.held, w.rec_lo, len(src))
 }
@@ -425,12 +404,12 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 	defer if len(keys) > len(frame) {
 		delete(keys, scratch)
 	}
-	raw_chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk
+	raw_chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
 	nc := plan_dsv_records_chunks(src, data_start, S, p, opts.runner, raw_chunks[:], scratch)
 	if nc < 2 || mb.refused {
 		return false
 	}
-	parts: [typed.MAX_PARALLEL_PARTS]typed.Parallel_Part
+	parts: [typed.MAX_PARALLEL_PARTS]typed.Parallel_Part = ---
 	for k in 0 ..< nc {
 		parts[k] = {from = int(raw_chunks[k].lo), to = int(raw_chunks[k].hi)}
 	}
@@ -445,18 +424,9 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		d := (^Typed_Data)(data)
 		C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(typed.Cells_Reader, hook.PROTOCOL_FIELD), 0)
 		w: Pass(S, typed.Cells_Reader, false, C)
-		pass_start(&w, part.to, hk, d.p, 0)
-		w.p, w.keys, w.head_src, w.width = d.p, d.keys, d.src, d.width
-		w.in_header, w.opened, w.unclosed = false, true, k != d.n_parts - 1
-		cells: [hook.COLUMN_BITS]tape.Token = ---
-		hk.replay.fixed, hk.replay.cells = .Ragged not_in d.p.tolerate, cells[:]
-		r: hook.Walk_Result
-		if hook_alike(hk) && len(w.keys) >= MASKED_WIDTH {
-			r = run((^Pass(S, typed.Cells_Reader, false, C + MASK_COLUMNS))(&w), d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)
-		} else {
-			r = run(&w, d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)
-		}
-		hk.replay.cells = nil
+		part_pass_start(&w, part.to, hk, d.p, d.keys, d.width, part.from, k == d.n_parts - 1)
+		w.head_src = d.src
+		r := run_columns_hook(&w, d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)
 		_, err, _ := hook.walk_error(r, &RULES)
 		return {err = err, astray = part_astray(k == d.n_parts - 1, r, w.held, w.rec_lo, part.to)}
 	}

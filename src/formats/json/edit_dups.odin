@@ -303,14 +303,6 @@ json_has_edited_duplicate_key :: proc(cx: ^Json_Compose_Cx, n: ^edit.Edit_Node) 
 			return false
 		}
 	} else if nk > 64 {
-		if n_distinct, p, lerr := tape.length(edit.base_reader(cx.ov), n.base, cx.allocator); lerr == nil && p == .Found {
-			if n_distinct == nk {
-				return false
-			}
-			if n.state == .Container_Delta {
-				return true
-			}
-		}
 		if has_dup, ok := object_probe_edited_dup(cx.doc, n.base, end, nk, cx.ov, n.state == .Container_Delta, nil, nil, false, 0, cx.allocator, false); ok {
 			return has_dup
 		}

@@ -152,7 +152,7 @@ st_tag_name :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer
 	q := p
 	for {
 		for q < end && CLASS[q[0]] & (C_WS | C_UPPER | C_JUDGE | C_TAG_END) == 0 { q = q[1:] }
-		if q >= end { return eof_in_tag(t, on, end) }
+		if q >= end { return eof_error(t, on, end, .Eof_In_Tag) }
 		c := q[0]
 		switch {
 		case CLASS[c] & C_WS != 0:
@@ -380,7 +380,7 @@ st_attr_name :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenize
 @(private, enable_target_feature = STATE_FEATURES)
 st_after_attr_name :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action) -> u64 {
 	q := skip_ws(p, end)
-	if q >= end { return eof_in_tag(t, on, end) }
+	if q >= end { return eof_error(t, on, end, .Eof_In_Tag) }
 	switch q[0] {
 	case '/': return #must_tail st_self_closing(q[1:], end, t, on)
 	case '=': return #must_tail st_before_attr_value(q[1:], end, t, on)
@@ -444,7 +444,7 @@ attr_quoted_loop :: #force_inline proc "contextless" (p, end: [^]u8, t: ^Tokeniz
 	q := p
 	for {
 		q = stop_at(q, end, STOP_DOUBLE when Q == '"' else STOP_SINGLE, t.tier)
-		if q >= end { return nil, 0, eof_in_tag(t, on, end) }
+		if q >= end { return nil, 0, eof_error(t, on, end, .Eof_In_Tag) }
 		switch q[0] {
 		case Q:
 			end_value(t, q)
@@ -468,7 +468,7 @@ attr_quoted_loop :: #force_inline proc "contextless" (p, end: [^]u8, t: ^Tokeniz
 st_attr_value_unquoted :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action) -> u64 {
 	q := p
 	for {
-		if q >= end { return eof_in_tag(t, on, end) }
+		if q >= end { return eof_error(t, on, end, .Eof_In_Tag) }
 		c := q[0]
 		switch {
 		case CLASS[c] & C_WS != 0:
@@ -500,7 +500,7 @@ st_attr_value_unquoted :: #force_no_inline proc "contextless" (p, end: [^]u8, t:
 
 @(private, enable_target_feature = STATE_FEATURES)
 st_after_attr_value :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action) -> u64 {
-	if p >= end { return eof_in_tag(t, on, end) }
+	if p >= end { return eof_error(t, on, end, .Eof_In_Tag) }
 	switch {
 	case CLASS[p[0]] & C_WS != 0: return #must_tail st_before_attr_name(p[1:], end, t, on)
 	case p[0] == '/':             return #must_tail st_self_closing(p[1:], end, t, on)
@@ -514,7 +514,7 @@ st_after_attr_value :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^T
 
 @(private, enable_target_feature = STATE_FEATURES)
 st_self_closing :: #force_no_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, $STREAM), $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action) -> u64 {
-	if p >= end { return eof_in_tag(t, on, end) }
+	if p >= end { return eof_error(t, on, end, .Eof_In_Tag) }
 	if p[0] == '>' {
 		t.tok.flags += {.Self_Closing}
 		if emit_tag(t, on, p) { return halt(t, p[1:]) }

@@ -12,7 +12,6 @@ Embed_Scan_Error :: enum u8 {
 	Depth_Exceeded,
 }
 
-@(private)
 Embed_Scan_Result :: struct {
 	body_lo: int, // first byte inside `{ ... }`
 	body_hi: int, // byte offset of closing `}`
@@ -28,36 +27,6 @@ is_embed_tag_byte :: #force_inline proc "contextless" (c: u8) -> bool {
 	return is_embed_tag_start(c) || (c >= '0' && c <= '9')
 }
 
-@(private = "file")
-Scan_Profile :: enum u8 {
-	Generic,
-	Sql,
-	Jq,
-	Css,
-	Jsonpath,
-	Xpath,
-	Sq,
-	Peg,
-}
-
-@(private = "file")
-scan_profile_of :: proc "contextless" (tag: string, case_insensitive: bool) -> Scan_Profile {
-	lang, _, ok := embed_lang_from_tag(tag, case_insensitive)
-	if !ok {
-		return .Generic
-	}
-	switch lang {
-	case .Sql:      return .Sql
-	case .Jq:       return .Jq
-	case .Css:      return .Css
-	case .Jsonpath: return .Jsonpath
-	case .Xpath:    return .Xpath
-	case .Sq:       return .Sq
-	case .Peg:      return .Peg
-	}
-	return .Generic
-}
-
 // Checks whether `src[open_pos:]` begins an immediately-adjacent `{` or `#+{` raw embed block
 // for `tag`, and if so scans to its closing delimiter.
 scan_embed_raw :: proc "contextless" (
@@ -67,7 +36,19 @@ scan_embed_raw :: proc "contextless" (
 	case_insensitive := false,
 	max_depth: u8 = 0,
 ) -> (res: Embed_Scan_Result, matched: bool) {
-	return scan_embed_raw_inner(src, tag, open_pos, case_insensitive, int(effective_embed_depth(max_depth)))
+	return scan_embed_raw_inner(src, tag, open_pos, case_insensitive, int(effective_embed_depth(max_depth)) + 1, interp_rem = 64)
+}
+
+@(private = "file")
+scan_raw_hash_prefix :: #force_inline proc "contextless" (src: []u8, open_pos: int) -> (hashes, body_lo: int, ok: bool) {
+	for open_pos + hashes < len(src) && src[open_pos + hashes] == '#' {
+		hashes += 1
+	}
+	brace_pos := open_pos + hashes
+	if brace_pos >= len(src) || src[brace_pos] != '{' {
+		return 0, 0, false
+	}
+	return hashes, brace_pos + 1, true
 }
 
 @(private = "file")
@@ -77,34 +58,36 @@ scan_embed_raw_inner :: proc "contextless" (
 	open_pos: int,
 	case_insensitive: bool,
 	depth_rem: int,
+	interp_rem: int,
 ) -> (res: Embed_Scan_Result, matched: bool) {
-	hashes := 0
-	for open_pos + hashes < len(src) && src[open_pos + hashes] == '#' {
-		hashes += 1
-	}
-	brace_pos := open_pos + hashes
-	if brace_pos >= len(src) || src[brace_pos] != '{' {
+	hashes, body_lo, ok := scan_raw_hash_prefix(src, open_pos)
+	if !ok {
 		return {}, false
 	}
-	body_lo := brace_pos + 1
+	if depth_rem <= 0 {
+		return {body_lo = body_lo, body_hi = body_lo, end_pos = body_lo, err = .Depth_Exceeded}, true
+	}
 	if hashes > 0 {
-		if body_hi, end_pos, ok := scan_raw_hash_close(src, body_lo, hashes); ok {
+		if body_hi, end_pos, cok := scan_raw_hash_close(src, body_lo, hashes); cok {
 			return {body_lo = body_lo, body_hi = body_hi, end_pos = end_pos, err = .None}, true
 		}
 		return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}, true
 	}
 
-	profile := scan_profile_of(tag, case_insensitive)
-	switch profile {
+	lang, _, lok := embed_lang_from_tag(tag, case_insensitive)
+	if !lok {
+		return scan_balanced_simple(src, body_lo, {.Quote_Escapes}), true
+	}
+	switch lang {
 	case .Sql:
-		return scan_balanced_sql(src, body_lo, depth_rem), true
+		return scan_balanced_sql(src, body_lo, depth_rem, interp_rem), true
 	case .Jq:
-		return scan_balanced_jq(src, body_lo, depth_rem), true
+		return scan_balanced_jq(src, body_lo, depth_rem, interp_rem), true
 	case .Sq:
-		return scan_balanced_sq(src, body_lo, depth_rem), true
+		return scan_balanced_sq(src, body_lo, depth_rem, interp_rem), true
 	case .Peg:
-		bhi, end, _, _, ok := scan_peg_balanced_body(string(src), body_lo)
-		if ok {
+		bhi, end, _, _, pok := scan_peg_balanced_body(string(src), body_lo)
+		if pok {
 			return {body_lo = body_lo, body_hi = bhi, end_pos = end, err = .None}, true
 		}
 		return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}, true
@@ -118,33 +101,8 @@ scan_embed_raw_inner :: proc "contextless" (
 			r.body_lo, r.body_hi = trim_ascii_ws(src, r.body_lo, r.body_hi)
 		}
 		return r, true
-	case .Generic:
-		return scan_balanced_simple(src, body_lo, {.Quote_Escapes}), true
 	}
-	return scan_balanced_simple(src, body_lo, {.Quote_Escapes}), true
-}
-
-// Extracts `(tag_lo, tag_hi, body_lo, body_hi)` from a validated `~<lang>{...}` or `~<lang>#{...}#` span `src[lo:hi]`.
-embed_raw_parts :: proc "contextless" (
-	src: []u8,
-	lo, hi: int,
-	case_insensitive := false,
-) -> (tag_lo, tag_hi, body_lo, body_hi: int) {
-	tag_lo = lo + 1
-	tag_hi = tag_lo
-	for tag_hi < hi && is_embed_tag_byte(src[tag_hi]) {
-		tag_hi += 1
-	}
-	hashes := 0
-	for tag_hi + hashes < hi && src[tag_hi + hashes] == '#' {
-		hashes += 1
-	}
-	body_lo = tag_hi + hashes + 1
-	body_hi = hi - 1 - hashes
-	if hashes == 0 && scan_profile_of(string(src[tag_lo:tag_hi]), case_insensitive) == .Jsonpath {
-		body_lo, body_hi = trim_ascii_ws(src, body_lo, body_hi)
-	}
-	return
+	unreachable()
 }
 
 // RFC 9535 forbids leading/trailing whitespace on JSONPath queries; trim padding inside balanced `~jsonpath{ ... }`
@@ -167,7 +125,7 @@ try_scan_nested_embed :: proc "contextless" (
 	src: []u8,
 	tilde_pos: int,
 	case_insensitive: bool,
-	depth_rem: int,
+	depth_rem, interp_rem: int,
 ) -> (end_pos: int, err: Embed_Scan_Error, matched: bool) {
 	tag_lo := tilde_pos + 1
 	if tag_lo >= len(src) || !is_embed_tag_start(src[tag_lo]) {
@@ -177,25 +135,17 @@ try_scan_nested_embed :: proc "contextless" (
 	for tag_hi < len(src) && is_embed_tag_byte(src[tag_hi]) {
 		tag_hi += 1
 	}
-	// Quick check for adjacent `{` or `#+{` before consuming depth budget.
-	h := 0
-	for tag_hi + h < len(src) && src[tag_hi + h] == '#' {
-		h += 1
-	}
-	if tag_hi + h >= len(src) || src[tag_hi + h] != '{' {
+	sub, ok := scan_embed_raw_inner(src, string(src[tag_lo:tag_hi]), tag_hi, case_insensitive, depth_rem - 1, interp_rem)
+	if !ok {
 		return 0, .None, false
 	}
-	if depth_rem <= 0 {
-		return tag_hi + h + 1, .Depth_Exceeded, true
-	}
-	sub, _ := scan_embed_raw_inner(src, string(src[tag_lo:tag_hi]), tag_hi, case_insensitive, depth_rem - 1)
 	return sub.end_pos, sub.err, true
 }
 
 // SQL profile: `'...'`, `"..."`, `` `...` `` with doubled-quote escaping (no `\`), `--` line comments,
 // nested `/* ... */` block comments, and recursive nested embeds.
 @(private = "file")
-scan_balanced_sql :: proc "contextless" (src: []u8, body_lo: int, depth_rem: int) -> Embed_Scan_Result {
+scan_balanced_sql :: proc "contextless" (src: []u8, body_lo: int, depth_rem, interp_rem: int) -> Embed_Scan_Result {
 	i := body_lo
 	brace_depth := 1
 	for i < len(src) {
@@ -259,7 +209,7 @@ scan_balanced_sql :: proc "contextless" (src: []u8, body_lo: int, depth_rem: int
 				i += 1
 			}
 		case '~':
-			if next_i, serr, matched := try_scan_nested_embed(src, i, case_insensitive = true, depth_rem = depth_rem); matched {
+			if next_i, serr, matched := try_scan_nested_embed(src, i, case_insensitive = true, depth_rem = depth_rem, interp_rem = interp_rem); matched {
 				if serr != .None {
 					return {body_lo = body_lo, body_hi = next_i, end_pos = next_i, err = serr}
 				}
@@ -277,8 +227,8 @@ scan_balanced_sql :: proc "contextless" (src: []u8, body_lo: int, depth_rem: int
 // jq profile: `"..."` strings with `\"`/`\\` and recursive `\(` ... `)` interpolation,
 // `#...\n` comments respecting `\` line continuations, and recursive nested embeds.
 @(private = "file")
-scan_balanced_jq :: proc "contextless" (src: []u8, body_lo: int, depth_rem: int) -> Embed_Scan_Result {
-	close_pos, end_pos, err := scan_jq_delim(src, body_lo, '{', '}', depth_rem, interp_rem = 64)
+scan_balanced_jq :: proc "contextless" (src: []u8, body_lo: int, depth_rem, interp_rem: int) -> Embed_Scan_Result {
+	close_pos, end_pos, err := scan_jq_delim(src, body_lo, '{', '}', depth_rem, interp_rem)
 	return {body_lo = body_lo, body_hi = close_pos, end_pos = end_pos, err = err}
 }
 
@@ -306,9 +256,9 @@ scan_jq_delim :: proc "contextless" (src: []u8, start_pos: int, open_ch, close_c
 				}
 				i = next_i
 			case '#':
-				i = skip_jq_comment(src, i)
+				i = skip_line_comment(src, i, continuations = true)
 			case '~':
-				if next_i, serr, matched := try_scan_nested_embed(src, i, case_insensitive = false, depth_rem = depth_rem); matched {
+				if next_i, serr, matched := try_scan_nested_embed(src, i, case_insensitive = false, depth_rem = depth_rem, interp_rem = interp_rem); matched {
 					if serr != .None {
 						return next_i, next_i, serr
 					}
@@ -325,16 +275,13 @@ scan_jq_delim :: proc "contextless" (src: []u8, start_pos: int, open_ch, close_c
 }
 
 @(private = "file")
-skip_jq_comment :: proc "contextless" (src: []u8, pos: int) -> int {
+skip_line_comment :: proc "contextless" (src: []u8, pos: int, continuations: bool) -> int {
 	i := pos + 1
 	for i < len(src) {
 		if src[i] == '\n' {
 			return i + 1
 		}
-		if src[i] == '\r' && i + 1 < len(src) && src[i + 1] == '\n' {
-			return i + 2
-		}
-		if src[i] == '\\' && i + 1 < len(src) {
+		if continuations && src[i] == '\\' && i + 1 < len(src) {
 			if src[i + 1] == '\\' || src[i + 1] == '\n' {
 				i += 2
 				continue
@@ -384,8 +331,8 @@ scan_jq_string :: proc "contextless" (src: []u8, quote_pos: int, depth_rem: int,
 // `f"..."` / `f'...'` interpolated strings with recursive `{...}` interpolation, `~r/.../flags` and `~g/.../`
 // pattern literals, and recursive nested embeds.
 @(private = "file")
-scan_balanced_sq :: proc "contextless" (src: []u8, body_lo: int, depth_rem: int) -> Embed_Scan_Result {
-	close_pos, end_pos, err := scan_sq_braced(src, body_lo, depth_rem, interp_rem = 65)
+scan_balanced_sq :: proc "contextless" (src: []u8, body_lo: int, depth_rem, interp_rem: int) -> Embed_Scan_Result {
+	close_pos, end_pos, err := scan_sq_braced(src, body_lo, depth_rem, interp_rem)
 	return {body_lo = body_lo, body_hi = close_pos, end_pos = end_pos, err = err}
 }
 
@@ -406,7 +353,7 @@ scan_sq_braced :: proc "contextless" (src: []u8, start_pos: int, depth_rem: int,
 			}
 			i += 1
 		case '#':
-			i = skip_sq_comment(src, i)
+			i = skip_line_comment(src, i, continuations = false)
 		case '"':
 			next_i, serr := scan_sq_double_string(src, i)
 			if serr != .None {
@@ -439,7 +386,7 @@ scan_sq_braced :: proc "contextless" (src: []u8, start_pos: int, depth_rem: int,
 					return p_next, p_next, p_err
 				}
 				i = p_next
-			} else if e_next, e_err, e_ok := try_scan_nested_embed(src, i, case_insensitive = false, depth_rem = depth_rem); e_ok {
+			} else if e_next, e_err, e_ok := try_scan_nested_embed(src, i, case_insensitive = false, depth_rem = depth_rem, interp_rem = interp_rem); e_ok {
 				if e_err != .None {
 					return e_next, e_next, e_err
 				}
@@ -452,21 +399,6 @@ scan_sq_braced :: proc "contextless" (src: []u8, start_pos: int, depth_rem: int,
 		}
 	}
 	return len(src), len(src), .Unterminated
-}
-
-@(private = "file")
-skip_sq_comment :: proc "contextless" (src: []u8, pos: int) -> int {
-	i := pos + 1
-	for i < len(src) {
-		if src[i] == '\n' {
-			return i + 1
-		}
-		if src[i] == '\r' && i + 1 < len(src) && src[i + 1] == '\n' {
-			return i + 2
-		}
-		i += 1
-	}
-	return i
 }
 
 @(private = "file")
@@ -600,7 +532,7 @@ try_scan_sq_pattern :: proc "contextless" (src: []u8, tilde_pos, depth_rem, inte
 
 @(private = "file")
 scan_raw_hash_close :: proc "contextless" (src: []u8, body_lo, hashes: int) -> (body_hi, end_pos: int, ok: bool) {
-	for i := body_lo; i + hashes < len(src); i += 1 {
+	for i := body_lo; i < len(src) - hashes; i += 1 {
 		if src[i] != '}' { continue }
 		matched := true
 		for k in 1 ..= hashes {
@@ -655,11 +587,9 @@ scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo
 	if tilde_pos < 0 || tilde_pos + 4 >= n || src[tilde_pos:tilde_pos + 4] != "~peg" {
 		return 0, 0, 0, 0, "", false
 	}
-	hashes := 0
-	for tilde_pos + 4 + hashes < n && src[tilde_pos + 4 + hashes] == '#' { hashes += 1 }
-	brace_pos := tilde_pos + 4 + hashes
-	if brace_pos >= n || src[brace_pos] != '{' { return 0, 0, 0, 0, "", false }
-	body_lo = brace_pos + 1
+	hashes, blo, hok := scan_raw_hash_prefix(transmute([]u8)src, tilde_pos + 4)
+	if !hok { return 0, 0, 0, 0, "", false }
+	body_lo = blo
 	if hashes > 0 {
 		if bhi, end, ok := scan_raw_hash_close(transmute([]u8)src, body_lo, hashes); ok {
 			return body_lo, bhi, end, 0, "", true

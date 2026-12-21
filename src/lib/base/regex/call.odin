@@ -6,6 +6,8 @@ package regex
 // through calls (recursive_call_check_trav), and a recursion that never ends, in a group every path of
 // which calls it again, or calls it before reading a byte (infinite_recursive_call_check_trav).
 
+import "stury:lib/base/stack"
+
 @(private = "file")
 REC_WORK_LIMIT :: 1 << 19
 
@@ -104,13 +106,13 @@ reach :: proc(r: ^Calls, root: ^Node) -> bool {
 		node: ^Node,
 		top:  bool,
 	}
-	st: Small_Stack(Item, 32)
-	stack_init(&st)
-	defer stack_destroy(&st)
+	st: stack.Small_Stack(Item, 32) = ---
+	st.sp, st.dyn = 0, {}
+	defer delete(st.dyn)
 	stack_push(&st, Item{root, true}) or_return
-	for st.len > 0 {
-		it := stack_top(&st)^
-		stack_pop(&st)
+	for stack.len(&st) > 0 {
+		it := stack.top(&st)^
+		stack.pop(&st)
 		n := it.node
 		if it.top && n.kind == .Repeat && n.max == 0 {
 			continue
@@ -162,12 +164,13 @@ find_recursion :: proc(r: ^Calls, n: ^Node, in_recursion: bool) -> bool {
 reaches_mark1 :: proc(r: ^Calls, root: ^Node) -> bool {
 	r.rec_gen += 1
 	gen := r.rec_gen
-	st: Small_Stack(^Node, 32)
-	stack_init(&st, &r.reach_stack)
+	st: stack.Small_Stack(^Node, 32) = ---
+	st.sp, st.dyn = 0, r.reach_stack
+	defer { clear(&st.dyn); r.reach_stack = st.dyn }
 	stack_push(&st, root) or_return
-	for st.len > 0 {
-		n := stack_top(&st)^
-		stack_pop(&st)
+	for stack.len(&st) > 0 {
+		n := stack.top(&st)^
+		stack.pop(&st)
 		#partial switch n.kind {
 		case .Call:
 			stack_push(&st, n.target) or_return
@@ -196,15 +199,16 @@ reaches_mark1 :: proc(r: ^Calls, root: ^Node) -> bool {
 recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 	r.rec_gen += 1
 	gen := r.rec_gen
-	st: Small_Stack(Rec_Frame, 32)
-	stack_init(&st, &r.rec_stack)
-	defer for st.len > 0 {
-		if f := stack_top(&st); f.kind == .Group {
+	st: stack.Small_Stack(Rec_Frame, 32) = ---
+	st.sp, st.dyn = 0, r.rec_stack
+	defer { clear(&st.dyn); r.rec_stack = st.dyn }
+	defer for stack.len(&st) > 0 {
+		if f := stack.top(&st); f.kind == .Group {
 			g := f.node.group
 			r.state[g] -= {.Mark2}
 			r.rec_cache[g].mark2_depth = 0
 		}
-		stack_pop(&st)
+		stack.pop(&st)
 	}
 	cur, head := root, true
 	g_depth := u16(0)
@@ -281,8 +285,8 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 			break
 		}
 
-		for st.len > 0 {
-			top := stack_top(&st)
+		for stack.len(&st) > 0 {
+			top := stack.top(&st)
 			switch top.kind {
 			case .Group:
 				g := top.node.group
@@ -359,7 +363,7 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 					val_dep = merge_dep(top.dep, val_dep)
 				}
 			}
-			stack_pop(&st)
+			stack.pop(&st)
 		}
 		return val
 	}
@@ -371,15 +375,15 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 // `.Mark1` with `find_recursion` and caches `.Measured`/`.Empty` matching Oniguruma/`jq-1.8.2`. Without `r`, a
 // look-around, backreference or call may.
 can_be_empty :: proc(root: ^Node, r: ^Calls = nil) -> bool {
-	st: Small_Stack(Empty_Frame, 32) = ---
-	stack_init(&st, &r.empty_stack if r != nil else nil)
-	defer stack_destroy(&st)
+	st: stack.Small_Stack(Empty_Frame, 32) = ---
+	st.sp, st.dyn = 0, r.empty_stack if r != nil else {}
+	defer if r != nil { clear(&st.dyn); r.empty_stack = st.dyn } else { delete(st.dyn) }
 	defer if r != nil {
-		for st.len > 0 {
-			if f := stack_top(&st); f.kind == .Group {
+		for stack.len(&st) > 0 {
+			if f := stack.top(&st); f.kind == .Group {
 				r.state[f.node.group] -= {.Mark1}
 			}
-			stack_pop(&st)
+			stack.pop(&st)
 		}
 	}
 
@@ -468,8 +472,8 @@ can_be_empty :: proc(root: ^Node, r: ^Calls = nil) -> bool {
 			break
 		}
 
-		for st.len > 0 {
-			top := stack_top(&st)
+		for stack.len(&st) > 0 {
+			top := stack.top(&st)
 			switch top.kind {
 			case .Group:
 				g := top.node.group
@@ -503,7 +507,7 @@ can_be_empty :: proc(root: ^Node, r: ^Calls = nil) -> bool {
 				}
 				val = top.acc
 			}
-			stack_pop(&st)
+			stack.pop(&st)
 		}
 		return val
 	}

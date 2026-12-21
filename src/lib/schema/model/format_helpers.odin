@@ -38,6 +38,9 @@ load_stream_one :: proc(
 	if mv.plan == nil || format == nil || out == nil || mv.ti == nil || len(mv.plan.nodes) == 0 {
 		return Model_Error{kind = .Bad_Option, want = {text = "target"}}
 	}
+	if tape.options_refused(format, {format = opts.format}) != nil {
+		return Model_Error{kind = .Bad_Option, want = {text = "format"}}
+	}
 	policy, ok := resolve_dups(opts.dups, format)
 	if !ok {
 		return Model_Error{kind = .Bad_Option, want = {text = "dups"}}
@@ -46,6 +49,19 @@ load_stream_one :: proc(
 		return load_via_build_raw(mv.plan, mv.judging, src, out, mv.ti, sink, opts, walk_opts, policy, allocator, build_fallback)
 	}
 	return stream_walk_load(mv, src, format, out, sink, opts, walk_opts, allocator, policy, H, walk, build_fallback)
+}
+
+// Probes `hook.READ_STACK`, builds `tape.Options` from `opts`, and delegates to `load_stream_one`.
+@(require_results)
+load_stream_checked :: proc(
+	mv: Model_View, src: []u8, format: ^tape.Format, out: rawptr, sink: ^Sink, opts: Load_Opts, allocator: runtime.Allocator,
+	$H: typeid,
+	$walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	$build_fallback: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error),
+) -> Error {
+	hook.probe_stack(hook.READ_STACK)
+	walk_opts := tape.Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
+	return load_stream_one(mv, src, format, out, sink, opts, walk_opts, allocator, H, walk, build_fallback)
 }
 
 // Unwraps `runtime.Allocator_Error` from `write.Error` into `model.Error` so OOM surfaces directly.
@@ -95,4 +111,31 @@ dump_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, b
 dump_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, bool) #no_bounds_check {
 	n, ok := spell.put_f32(p, f)
 	return dump_finish_float(p, n, ok)
+}
+
+// No-op pre-encoded key hook for formats using `KEY_MODE = .None`.
+dump_noop_fast_key :: #force_inline proc(_: ^$W, buf, p, limit: [^]u8, _: ^u32, _: int, _: [^]u8, _: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	return buf, p, limit
+}
+
+// Writes a validated raw JSON number `text` directly into `w` (`write.Fast_Out`), spilling from stack safely if needed.
+@(cold)
+dump_put_json_number :: #force_no_inline proc(w: ^$W, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	if !tape.is_json_number(transmute([]u8)text) {
+		return buf, p, limit, false
+	}
+	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	avail := w.out.size - w.out.cursor
+	if w.on_stack && len(text) > max(avail - slop, 0) {
+		need := max(len(text), 0)
+		if slop > max(int) - need || !write.fast_spill_to_heap(&w.fast, max(need + slop, write.ROOM_MAX)) {
+			sc := w.oom_scratch
+			return sc, sc, sc, true
+		}
+	} else if !write.fast_ensure_heap(&w.fast, len(text) + slop) {
+		sc := w.oom_scratch
+		return sc, sc, sc, true
+	}
+	write.put(&w.out, transmute([]u8)text)
+	return write.fast_resync_room(&w.fast, slop)
 }

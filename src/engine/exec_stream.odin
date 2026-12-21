@@ -190,12 +190,18 @@ eval_serial_whole_batch :: proc(
 		stats_flush(opts.stats, batch_nodes, batch_scanned, batch_matched, 0)
 	}
 	cur_ro := rec_ro
+	nodes_exhausted := false
 	for r_info in out_recs {
 		if r_info.err != nil {
 			if !handle_bad_record(opts, src, r_info, res) {
 				return false
 			}
 			continue
+		}
+		if nodes_exhausted {
+			res.err = .Read_Error
+			res.read_err = tape.Exceeded{at = r_info.lo, kind = .Nodes}
+			return false
 		}
 		raw := record_slice(src, r_info)
 		t_build := stats_tick_now() if (track_stats && time_stages) else {}
@@ -218,7 +224,7 @@ eval_serial_whole_batch :: proc(
 			nodes_acc^ += dn
 			if cur_ro.budget.nodes > 0 {
 				if dn >= u64(cur_ro.budget.nodes) {
-					cur_ro.budget.nodes = 1
+					nodes_exhausted = true
 				} else {
 					cur_ro.budget.nodes -= u32(dn)
 				}

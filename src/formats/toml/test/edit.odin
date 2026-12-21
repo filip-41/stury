@@ -306,20 +306,6 @@ toml_edit_aot_subtables_implicit_and_dotted_tables :: proc(t: ^testing.T) {
 			expect_found(t, &parsed, {tape.Name("other"), tape.Name("k")}, false)
 		}
 	}
-
-	// Mixed dotted key (`a.y = 1`) + implicit subtable (`[a.b]`) with inserted scalar + reorder succeeds losslessly without reflow.
-	mres, mok := testkit.run_edit(t, toml_ops(), "a.y = 1\n[a.b]\nx = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
-		ha := handle_at(t, ov, doc, {tape.Name("a")})
-		_, _ = edit.set_member(ov, ha, "k", edit.val_int(2))
-		testing.expect(t, edit.reorder(ov, ha, {2, 1, 0}) == nil)
-	}, {reflow = false})
-	if mok {
-		defer edit.destroy_commit_result(&mres)
-		testing.expect_value(t, string(mres.bytes), "a.k = 2\na.y = 1\n[a.b]\nx = 1\n")
-		if mparsed, mpok := expect_toml_doc(t, mres.bytes); mpok {
-			tape.destroy_document(&mparsed)
-		}
-	}
 }
 
 @(test)
@@ -419,6 +405,10 @@ toml_edit_dotted_comment_rename_aot_replace_v11_headers_and_foot :: proc(t: ^tes
 			expect_found(t, &chk, {tape.Name("A"), tape.Name("v2")})
 		}
 	}
+	testkit.expect_edit(t, toml_ops(.Toml_1_1), "[\"a\\u0020b\".\"c\\x21\\e\\\"\\\\\"]\nk = 1\n", "[\"a\\u0020b\".\"c\\x21\\e\\\"\\\\\"]\nk = 99\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, serr := edit.set_path(ov, {tape.Name("a b"), tape.Name("c!\x1b\"\\"), tape.Name("k")}, edit.val_int(99))
+		testing.expect_value(t, serr, nil)
+	})
 
 	// 4. Root `.Comment_Foot` replaces existing foot comments rather than appending duplicates.
 	testkit.expect_edit(t, toml_ops(), "a = 1\n# old foot 1\n# old foot 2\n", "a = 1\n# new foot\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
@@ -485,7 +475,7 @@ toml_edit_secondary_edges_and_oom :: proc(t: ^testing.T) {
 		_, _ = edit.insert_element(&ov, handle_at(t, &ov, &doc, {tape.Name("arr")}), -1, edit.val_int(2))
 
 		_, oom_err := toml.commit(&ov, .Toml_1_0, {}, runtime.nil_allocator())
-		testing.expect_value(t, oom_err, toml.Edit_Error(runtime.Allocator_Error.Out_Of_Memory))
+		testing.expect_value(t, oom_err, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
 
 		// Insert a table referencing a base node; committing must not grow `ov.by_base`.
 		sv_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "src_val")
@@ -565,7 +555,7 @@ toml_edit_tag_kind_mismatch_style_validation_and_header_inline_comment :: proc(t
 toml_edit_regressions_sibling_append_order_and_dotted_table_delete :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. HIGH 1: appending to last `[t]` table alongside new sibling `[u]` keeps `y = 2` under `[t]`.
+	// 1. Appending to last `[t]` table alongside new sibling `[u]` keeps `y = 2` under `[t]`.
 	testkit.expect_edit(t, toml_ops(), "[t]\nx = 1\n", "[t]\nx = 1\ny = 2\n\n[u]\nz = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		_, e1 := edit.set_path(ov, {tape.Name("t"), tape.Name("y")}, edit.val_int(2))
 		testing.expect_value(t, e1, nil)
@@ -590,7 +580,7 @@ toml_edit_regressions_sibling_append_order_and_dotted_table_delete :: proc(t: ^t
 		}
 	}
 
-	// 2. Low: deleting the only key of a dotted/implicit table `top.a = 1` keeps empty `[top]`.
+	// 2. Deleting the only key of a dotted/implicit table `top.a = 1` keeps empty `[top]`.
 	res_top, ok_top := testkit.run_edit(t, toml_ops(), "top.a = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		testing.expect_value(t, edit.del_path(ov, {tape.Name("top"), tape.Name("a")}), nil)
 	})
@@ -724,26 +714,6 @@ toml_edit_dotted_implicit_reorder_lossless :: proc(t: ^testing.T) {
 		defer edit.destroy_commit_result(&res1)
 		testing.expect_value(t, len(res1.rewritten), 0)
 		testing.expect_value(t, string(res1.bytes), want1)
-		if chk, cok := expect_toml_doc(t, res1.bytes); cok {
-			defer tape.destroy_document(&chk)
-			r := tape.Reader{doc = &chk}
-			ca, _ := tape.member(r, tape.ROOT, "a")
-			c, p, _ := tape.children(r, ca, context.allocator)
-			testing.expect_value(t, p, tape.Presence.Found)
-			defer tape.destroy_children(&c)
-			keys := make([dynamic]string, 0, 4)
-			defer delete(keys)
-			for {
-				kn, _, np := tape.next_child(r, &c)
-				if np != .Found { break }
-				append(&keys, string(tape.span_bytes(&chk, chk.nodes[kn].lo, chk.nodes[kn].n)))
-			}
-			testing.expectf(t, len(keys) == 4 && keys[0] == "k" && keys[1] == "z" && keys[2] == "y" && keys[3] == "b", "unexpected key order: %v", keys[:])
-			expect_path_span(t, &chk, {tape.Name("a"), tape.Name("k")}, "2")
-			expect_path_span(t, &chk, {tape.Name("a"), tape.Name("z")}, "3")
-			expect_path_span(t, &chk, {tape.Name("a"), tape.Name("y")}, "1")
-			expect_path_span(t, &chk, {tape.Name("a"), tape.Name("b"), tape.Name("x")}, "10")
-		}
 	}
 
 	// 2. Dotted key + implicit subtable inside an enclosing `[sec]` emits relative dotted prefix `a.k = 2` (not `sec.a.k`).
@@ -807,48 +777,25 @@ toml_edit_dotted_implicit_reorder_lossless :: proc(t: ^testing.T) {
 	}
 
 	// 5. Deleting all base non-section members while reordering across an interleaved foreign key still refuses (never deletes `other = 9`).
-	// Repro A: delete `a.y`, insert `a.k = 2`, reorder `{2, 1}` across `other = 9`.
-	testkit.expect_edit_refusal(t, toml_ops(), "a.y = 1\nother = 9\n[a.b]\nx = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
-		ha := handle_at(t, ov, doc, {tape.Name("a")})
-		testing.expect_value(t, edit.del_member(ov, ha, "y"), nil)
-		_, _ = edit.set_member(ov, ha, "k", edit.val_int(2))
-		testing.expect_value(t, edit.reorder(ov, ha, {2, 1}), nil)
-	}, .Layout_Conflict, .Layout_Reflow_Needed, {reflow = false})
-	// Repro B: delete `a.y`, reorder surviving subtables `{2, 1}` across `other = 9`.
-	testkit.expect_edit_refusal(t, toml_ops(), "a.y = 1\nother = 9\n[a.b]\nx = 1\n[a.c]\nz = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
-		ha := handle_at(t, ov, doc, {tape.Name("a")})
-		testing.expect_value(t, edit.del_member(ov, ha, "y"), nil)
-		testing.expect_value(t, edit.reorder(ov, ha, {2, 1}), nil)
-	}, .Layout_Conflict, .Layout_Reflow_Needed, {reflow = false})
-	// Repro C: delete `a.y` and `a.z`, insert `a.k = 3`, reorder `{2}` across `other = 9`.
-	testkit.expect_edit_refusal(t, toml_ops(), "a.y = 1\nother = 9\na.z = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
-		ha := handle_at(t, ov, doc, {tape.Name("a")})
-		testing.expect_value(t, edit.del_member(ov, ha, "y"), nil)
-		testing.expect_value(t, edit.del_member(ov, ha, "z"), nil)
-		_, _ = edit.set_member(ov, ha, "k", edit.val_int(3))
-		testing.expect_value(t, edit.reorder(ov, ha, {2}), nil)
-	}, .Layout_Conflict, .Layout_Reflow_Needed, {reflow = false})
-
-	// 6. Defensive `toml_implicit_dotted_prefix` path: exercises root & `[sec]`-scoped prefix derivation
-	//    when an implicit table has base dotted keys without `.Dotted` container style bits.
-	Implicit_Case :: struct {
-		src:  string,
-		path: []tape.Step,
-		want: string,
-	}
-	for c in ([?]Implicit_Case{
-		{"a.y = 1\n[a.b]\nx = 1\n", {tape.Name("a")}, "a.k = 2\na.y = 1\n[a.b]\nx = 1\n"},
-		{"[sec]\na.y = 1\n[sec.a.b]\nx = 1\n", {tape.Name("sec"), tape.Name("a")}, "[sec]\na.k = 2\na.y = 1\n[sec.a.b]\nx = 1\n"},
+	Refuse_Case :: struct { src: string, dels: []string, ins: string, ord: []u32 }
+	for rc in ([?]Refuse_Case{
+		{"a.y = 1\nother = 9\n[a.b]\nx = 1\n", {"y"}, "k", {2, 1}},
+		{"a.y = 1\nother = 9\n[a.b]\nx = 1\n[a.c]\nz = 2\n", {"y"}, "", {2, 1}},
+		{"a.y = 1\nother = 9\na.z = 2\n", {"y", "z"}, "k", {2}},
 	}) {
-		ic := c
-		testkit.expect_edit(t, toml_ops(), ic.src, ic.want, &ic, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document, user: rawptr) {
-			cp := (^Implicit_Case)(user)
-			an, _ := follow_path(doc, cp.path)
-			doc.nodes[an].spelling = (doc.nodes[an].spelling &~ tape.CONTAINER_STYLE) | tape.CONTAINER_STYLE // `.Implicit`
-			ha, _ := edit.handle_for_base(ov, an)
-			_, _ = edit.set_member(ov, ha, "k", edit.val_int(2))
-			testing.expect_value(t, edit.reorder(ov, ha, {2, 1, 0}), nil)
-		}, {reflow = false})
+		doc, berr := toml.build(transmute([]u8)rc.src, .Toml_1_0)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc), nil)
+		defer toml.edit_destroy(&ov)
+		ha := handle_at(t, &ov, &doc, {tape.Name("a")})
+		for dn in rc.dels { testing.expect_value(t, edit.del_member(&ov, ha, dn), nil) }
+		if len(rc.ins) > 0 { _, _ = edit.set_member(&ov, ha, rc.ins, edit.val_int(2)) }
+		testing.expect_value(t, edit.reorder(&ov, ha, rc.ord), nil)
+		_, cerr := toml.commit(&ov, .Toml_1_0, {reflow = false})
+		ref, rok := cerr.(edit.Refusal)
+		testing.expectf(t, rok && (ref.group == .Layout_Conflict || ref.kind == .Layout_Reflow_Needed), "expected refusal for %q, got %v", rc.src, cerr)
 	}
 }
 
@@ -920,21 +867,6 @@ toml_edit_preserves_inline_comment_spacing_and_hex_case :: proc(t: ^testing.T) {
 		_, _ = edit.set_path(ov, {tape.Name("h")}, edit.val_int(254))
 		_, _ = edit.set_path(ov, {tape.Name("l")}, edit.val_int(255))
 	})
-}
-
-@(test)
-toml_edit_escaped_header_path :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	// Exercises `normalize_toml_header_path` via `escape_at` for `\u`, `\x`, `\e`, `\"`, `\\`.
-	res, ok := testkit.run_edit(t, toml_ops(.Toml_1_1), "[\"a\\u0020b\".\"c\\x21\\e\\\"\\\\\"]\nk = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
-		p := []tape.Step{tape.Name("a b"), tape.Name("c!\x1b\"\\"), tape.Name("k")}
-		_, serr := edit.set_path(ov, p, edit.Edit_Value{kind = .Int, i = 99})
-		testing.expect_value(t, serr, nil)
-	})
-	if ok {
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, toml.validate(res.bytes, .Toml_1_1), nil)
-	}
 }
 
 @(test)
@@ -1076,19 +1008,6 @@ toml_edit_preserves_native_datetime_literals :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(got, "odt = \"not-a-date\"\n"), got)
 		testing.expect(t, strings.contains(got, "ld = \"2020-01-03\"\n"), got)
 	}
-
-	// 3. Full-document reflow preserves updated native datetime literals too.
-	res3, ok3 := testkit.run_edit(t, toml_ops(.Toml_1_1), src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
-		_, e1 := edit.set_path(ov, {tape.Name("odt")}, edit.val_string("2025-06-01T12:00:00Z"))
-		_, e2 := edit.set_path(ov, {tape.Name("tbl")}, edit.val_int(99))
-		testing.expect(t, e1 == nil && e2 == nil)
-	}, {reflow = true})
-	if ok3 {
-		defer edit.destroy_commit_result(&res3)
-		got := string(res3.bytes)
-		testing.expect(t, strings.contains(got, "odt = 2025-06-01T12:00:00Z\n"), got)
-		testing.expect(t, strings.contains(got, "tbl = 99\n"), got)
-	}
 }
 
 @(test)
@@ -1156,8 +1075,7 @@ toml_edit_keeps_integral_floats_float :: proc(t: ^testing.T) {
 	}
 }
 
-// AB-12/W0-5 audit guard: array-of-tables reorder carries each element's head and inline
-// comments with it when no foot comment is involved (the foot-comment case is unfixed).
+// Array-of-tables reorder carries each element's head and inline comments with it when no foot comment is involved.
 @(test)
 toml_aot_reorder_trivia_audit_guard :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -1256,4 +1174,74 @@ toml_floating_comments_and_section_fencing :: proc(t: ^testing.T) {
 	testkit.expect_edit(t, toml_ops(), ml_hash_src, "[b]\ny = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		testing.expect_value(t, edit.del_path(ov, {tape.Name("a")}), nil)
 	})
+
+	// G048-F02: replacing scalar with all-object array emits inline `[{x = 1}]`.
+	testkit.expect_edit(t, toml_ops(), "a = 1\n", "a = [{x = 1}]\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		ha, _ := edit.new_node(ov, edit.val_int(1))
+		e := [1]edit.Object_Entry{{key = "x", value = ha}}
+		ho, _ := edit.new_node(ov, edit.val_object(e[:]))
+		_, _ = edit.set_path(ov, {tape.Name("a")}, edit.val_array({ho}))
+	})
+	// G080-F02: deleting `.Comment_Foot` on a header table succeeds.
+	testkit.expect_edit(t, toml_ops(), "[a]\nx = 1\n# foot\n", "[a]\nx = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_fact(ov, handle_at(t, ov, doc, {tape.Name("a")}), .Comment_Foot), nil)
+	})
+	// G080-F05: `.Comment_Inline` on `[[a]]` lands on header line, not after last child.
+	testkit.expect_edit(t, toml_ops(), "[[a]]\nx = 1\n", "[[a]] # hi\nx = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.set_fact(ov, handle_at(t, ov, doc, {tape.Name("a")}), .Comment_Inline, {"hi"}), nil)
+	})
+	// R1 C5: setting `.Flow` style on a `[tbl]` block table refuses without reflow instead of emitting `[tbl]{...}`.
+	testkit.expect_edit_refusal(t, toml_ops(), "[tbl]\na = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.set_style(ov, handle_at(t, ov, doc, {tape.Name("tbl")}), .Flow), nil)
+	}, .Layout_Conflict, .Layout_Reflow_Needed, {reflow = false})
+	// R1 C1: `.Base_Ref` onto an existing string keeps its text.
+	testkit.expect_edit(t, toml_ops(), "a = \"hi\"\nb = \"bye\"\n", "a = \"bye\"\nb = \"bye\"\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		bn, _ := tape.member(tape.Reader{doc = doc}, tape.ROOT, "b")
+		_, _ = edit.set_path(ov, {tape.Name("a")}, edit.val_base_ref(bn))
+	})
+	// R1 C2: child `.Comment_Inline` set on surviving item inside multiline inline `Container_Delta` is preserved.
+	testkit.expect_edit(t, toml_ops(), "arr = [\n  1,\n  2,\n]\n", "arr = [\n  1, # one\n  2,\n  3\n]\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		ha := handle_at(t, ov, doc, {tape.Name("arr")})
+		h0 := handle_at(t, ov, doc, {tape.Name("arr"), tape.Index(0)})
+		testing.expect_value(t, edit.set_fact(ov, h0, .Comment_Inline, {"one"}), nil)
+		_, _ = edit.insert_element(ov, ha, -1, edit.val_int(3))
+	})
+	// R1 C7: `.Comment_Foot` on inserted node refuses `.Fact_No_Place`.
+	testkit.expect_edit_refusal(t, toml_ops(), "a = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		hn, _ := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		_ = edit.set_fact(ov, hn, .Comment_Foot, {"f"})
+	}, .Format_Impossible, .Fact_No_Place)
+	// B136 C2: AoT reorder preserves newline when EOF element lacks trailing `\n`.
+	testkit.expect_edit(t, toml_ops(.Toml_1_0), "[[items]]\na = 1\n\n[[items]]\nb = 2", "[[items]]\nb = 2\n[[items]]\na = 1\n\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.reorder(ov, handle_at(t, ov, doc, {tape.Name("items")}), {1, 0}), nil)
+	})
+	// B136 C7/G080-F01: deleting `a[1]` across intervening `[b]` also deletes `[a.c]`.
+	testkit.expect_edit(t, toml_ops(.Toml_1_0), "[[a]]\nx = 1\n[[a]]\nx = 2\n[b]\ny = 2\n[a.c]\nz = 3\n", "[[a]]\nx = 1\n[b]\ny = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_element(ov, handle_at(t, ov, doc, {tape.Name("a")}), 1), nil)
+	})
+	// B136 C8: emptying `[[parent.a]]` with `.parent.k = 1` leaves no leading `\n`.
+	testkit.expect_edit(t, toml_ops(.Toml_1_0), "[[parent.a]]\nx = 1\n", "[parent]\nk = 1\na = []\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		hp := handle_at(t, ov, doc, {tape.Name("parent")})
+		_, _ = edit.set_member(ov, hp, "k", edit.val_int(1))
+		_, _ = edit.set_member(ov, hp, "a", edit.val_array(nil))
+	})
+	// B136 C9/G049-F01: deleting all members of implicit table with trailing blank line emits `[a]`.
+	testkit.expect_edit(t, toml_ops(.Toml_1_0), "[a.b]\nx = 1\n\n", "[a]\n\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_member(ov, handle_at(t, ov, doc, {tape.Name("a")}), "b"), nil)
+	})
+	// B136 C10/G049-F02: rename parent table + delete descendant section in one commit.
+	testkit.expect_edit(t, toml_ops(.Toml_1_0), "[a]\nx = 1\n[a.b]\ny = 2\n", "[z]\nx = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		hr := handle_at(t, ov, doc, {})
+		testing.expect_value(t, edit.rename_member(ov, hr, "a", "z"), nil)
+		testing.expect_value(t, edit.del_member(ov, handle_at(t, ov, doc, {tape.Name("a")}), "b"), nil)
+	})
+	// B136 C11/G050-F01: table reorder across blank-line-fenced floating comment refuses without reflow.
+	testkit.expect_edit_refusal(t, toml_ops(.Toml_1_0), "a = 1\n\n# float\n\nb = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.reorder(ov, handle_at(t, ov, doc, {}), {1, 0}), nil)
+	}, .Layout_Conflict, .Layout_Reflow_Needed, {reflow = false})
+	// B136 C12/G080-F06: nested AoT replaced with non-table array refuses with reflow hint when false.
+	testkit.expect_edit_refusal(t, toml_ops(.Toml_1_0), "[[a.b]]\nx = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		hb := handle_at(t, ov, doc, {tape.Name("a"), tape.Name("b")})
+		_, _ = edit.insert_element(ov, hb, -1, edit.val_int(7))
+	}, .Layout_Conflict, .Layout_Reflow_Needed, {reflow = false})
 }

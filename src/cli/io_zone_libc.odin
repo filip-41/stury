@@ -4,6 +4,7 @@
 package cli
 
 import "core:c/libc"
+import "core:math"
 import "core:strings"
 import "core:sync"
 import "stury:lang/jq"
@@ -27,22 +28,12 @@ when ODIN_OS == .Windows {
 		win_localtime64_s :: proc(tm_out: ^libc.tm, timer: ^libc.time_t) -> i32 ---
 	}
 	@(private = "file")
-	floor_div_i64 :: proc "contextless" (a, b: i64) -> i64 {
-		q := a / b
-		return q - 1 if (a % b != 0 && (a < 0) != (b < 0)) else q
-	}
-	@(private = "file")
-	floor_mod_i64 :: proc "contextless" (a, b: i64) -> i64 {
-		m := a % b
-		return m + b if m < 0 else m
-	}
-	@(private = "file")
 	civil_to_unix :: proc "contextless" (y, m, d, hr, mn, sc: i64) -> i64 {
 		return spell.days_from_civil_i64(y, m, d) * 86400 + hr * 3600 + mn * 60 + sc
 	}
 	@(private = "file")
 	unix_to_civil :: proc "contextless" (secs: i64) -> (y, m, d, hr, mn, sc: i64) {
-		z := floor_div_i64(secs, 86400)
+		z := math.floor_div(secs, 86400)
 		rem := secs - z * 86400
 		hr, mn, sc = rem / 3600, (rem % 3600) / 60, rem % 60
 		y, m, d = spell.civil_from_days_i64(z)
@@ -75,13 +66,14 @@ local_zone_at :: proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 	when ODIN_OS == .Windows {
 		WIN_MAX_TIME :: i64(32535215999)
 		query_secs := secs
+		// Pre-1970 and >3000 instants remap calendar fields to 1996-2023 (modern DST rules).
 		if query_secs < 0 || query_secs > WIN_MAX_TIME {
 			y, m, d, hr, mn, sc := unix_to_civil(secs)
 			is_leap := spell.is_leap_year(y)
-			jan1_wd := floor_mod_i64(floor_div_i64(civil_to_unix(y, 1, 1, 0, 0, 0), 86400) + 4, 7)
+			jan1_wd := math.floor_mod(math.floor_div(civil_to_unix(y, 1, 1, 0, 0, 0), 86400) + 4, 7)
 			eq_y := i64(1996)
 			for cand := i64(1996); cand <= 2023; cand += 1 {
-				if (cand % 4 == 0) == is_leap && floor_mod_i64(floor_div_i64(civil_to_unix(cand, 1, 1, 0, 0, 0), 86400) + 4, 7) == jan1_wd {
+				if (cand % 4 == 0) == is_leap && math.floor_mod(math.floor_div(civil_to_unix(cand, 1, 1, 0, 0, 0), 86400) + 4, 7) == jan1_wd {
 					eq_y = cand
 					break
 				}

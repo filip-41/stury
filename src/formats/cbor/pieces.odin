@@ -14,11 +14,14 @@ import "stury:lib/ops/build"
 @(private)
 Piece :: struct {
 	using base: binary.Piece,
-	chunks:     struct {
+	chunks:      struct {
 		at, read: u64,
 		lax:      bool,
 	},
-	indefinite: bool,
+	date_chunks: struct {
+		at, read: u64,
+	},
+	indefinite:  bool,
 }
 
 @(private)
@@ -55,7 +58,12 @@ count_short :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), 
 @(private)
 date_short :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), q: u64) -> bool {
 	when .Windows in C {
-		return w.piece[0] != nil && w.piece[0].more && date_open(w.src, q)
+		if p := w.piece[0]; p != nil && p.more {
+			from := p.date_chunks.read if p.date_chunks.at == q && p.date_chunks.read > q else 0
+			open, resume := date_open(w.src, q, from)
+			p.date_chunks = {q, resume} if open && resume > q else {}
+			return open
+		}
 	}
 	return false
 }
@@ -91,17 +99,6 @@ piece_nest :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r
 }
 
 @(private)
-piece_track :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), s: ^Piece, t: tape.Token) -> bool #no_bounds_check {
-	if t.role > .Key {
-		return true
-	}
-	if t.kind > .Plain || t.kind == .End {
-		return hook.piece_track_container(w.ctx, &s.state, &s.refused, t)
-	}
-	return hook.piece_track_scalar(&s.state, t)
-}
-
-@(private)
 piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	context = ctx^
 	walk_fn :: proc "contextless" (text: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, s: ^Piece) -> hook.Walk_Result {
@@ -113,7 +110,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	return binary.piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, DETAILS, Piece, walk_fn, keep_fn)
 }
 
-@(private)
+@(private = "file")
 piece_walk :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), s: ^Piece) -> (r: hook.Walk_Result) {
 	hook.check(H)
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)

@@ -2,11 +2,33 @@ package toml
 
 import "base:runtime"
 import base_sort "stury:lib/base/sort"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Member, dotted-key table, inline container (`[...]`, `{...}`), and child collection helpers for `toml.write`.
+
+// An open dotted-key table walked iteratively by `put_member`.
+@(private = "file")
+Dotted_Frame :: struct {
+	lo, cur, hi: int,
+	dots_len:    int,
+}
+
+@(private)
+Inline_Frame :: struct {
+	lo, cur, hi: int,
+	node:        tape.Node_Index,
+	last:        tape.Node_Index, // the element of a broken array written last, whose comma and comment are still to come
+	level:       int, // the indent of the line the container opens on
+	object:      bool,
+	first:       bool,
+	broken:      bool, // an array with comments, one element a line
+	dotted:      bool, // the members of a table of dotted keys, written in the table around it
+	dots_len:    int, // the length of `Writing.dots` before its key
+	// The dotted keys around a container in braces or brackets, which are its line's and not its members', while it is
+	// open.
+	outer:       [dynamic]u8,
+}
 
 // Opens the children of container `at` as written (`.Group`), refusing partial containers.
 @(private)
@@ -17,7 +39,7 @@ open_children :: proc(t: ^Writing, at: tape.Node_Index) -> (c: tape.Children, ok
 	}
 	p: tape.Presence
 	aerr: runtime.Allocator_Error
-	c, p, aerr = tape.children(t.reader, at, t.w.allocator, .Group)
+	c, p, aerr = tape.children(t.w.reader, at, t.w.allocator, .Group)
 	if aerr != nil {
 		t.w.err = aerr
 		return {}, false
@@ -26,6 +48,8 @@ open_children :: proc(t: ^Writing, at: tape.Node_Index) -> (c: tape.Children, ok
 		tape.destroy_children(&c)
 		if p == .Not_Loaded {
 			t.w.err = write.Refused{at, .Partial}
+		} else {
+			t.w.err = write.Refused{at, .Malformed}
 		}
 		return {}, false
 	}
@@ -55,7 +79,7 @@ all_tables :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 	defer tape.destroy_children(&c)
 	any := false
 	for {
-		_, value, p := tape.next_child(t.reader, &c, .Group)
+		_, value, p := tape.next_child(t.w.reader, &c, .Group)
 		if p != .Found {
 			return any
 		}
@@ -64,6 +88,23 @@ all_tables :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 		}
 		any = true
 	}
+}
+
+// Whether the value at `at` is written under a table header (non-flow/non-dotted object or non-flow array of tables).
+@(private)
+is_header_table :: proc(t: ^Writing, at: tape.Node_Index) -> (header, ok: bool) {
+	kind := t.w.nodes[at].kind
+	if kind < .Array {
+		return false, true
+	}
+	st := tape.style(t.w.doc, at) if t.styled else .None
+	if kind == .Object && st != .Flow && st != .Dotted {
+		return true, true
+	}
+	if kind == .Array && st != .Flow && all_tables(t, at) {
+		return true, true
+	}
+	return false, t.w.err == nil
 }
 
 // Whether every member of the table at `at` is itself written under a header, so that a header of the table says
@@ -76,15 +117,10 @@ only_tables :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 	}
 	defer release(t, lo)
 	for m in t.members[lo:hi] {
-		kind := t.w.nodes[m.value].kind
-		st := tape.style(t.w.doc, m.value) if t.styled else .None
-		if kind == .Object && st != .Flow && st != .Dotted {
-			continue
+		header, hok := is_header_table(t, m.value)
+		if !hok || !header {
+			return false
 		}
-		if kind == .Array && st != .Flow && all_tables(t, m.value) {
-			continue
-		}
-		return false
 	}
 	return true
 }
@@ -119,7 +155,7 @@ collect :: proc(t: ^Writing, at: tape.Node_Index, object: bool) -> (lo, hi: int,
 		}
 		defer tape.destroy_children(&c)
 		for {
-			key, value, p := tape.next_child(t.reader, &c, .Group)
+			key, value, p := tape.next_child(t.w.reader, &c, .Group)
 			if p != .Found {
 				break
 			}
@@ -130,7 +166,12 @@ collect :: proc(t: ^Writing, at: tape.Node_Index, object: bool) -> (lo, hi: int,
 	}
 	hi = len(t.members)
 	if object && t.sort {
-		for &m in t.members[lo:hi] {
+		key_buf := &t.w.key_buf
+		clear(key_buf)
+		buf_refs: [dynamic][3]int
+		buf_refs.allocator = t.w.allocator
+		defer delete(buf_refs)
+		for &m, idx in t.members[lo:hi] {
 			if m.key == tape.NO_NODE || t.w.nodes[m.key].kind > .Plain {
 				refuse(t, m.key if m.key != tape.NO_NODE else at)
 				return lo, hi, false
@@ -139,11 +180,17 @@ collect :: proc(t: ^Writing, at: tape.Node_Index, object: bool) -> (lo, hi: int,
 			if !good {
 				return lo, hi, false
 			}
-			aerr: runtime.Allocator_Error
-			if m.name, aerr = strings.clone(s, t.w.allocator); aerr != nil {
-				t.w.err = aerr
-				return lo, hi, false
+			if write.in_scratch(&t.w, s) {
+				off := len(key_buf)
+				if !push_slice(t, key_buf, transmute([]u8)s) || !push_val(t, &buf_refs, [3]int{lo + idx, off, len(s)}) {
+					return lo, hi, false
+				}
+			} else {
+				m.name = s
 			}
+		}
+		for r in buf_refs {
+			t.members[r[0]].name = string(key_buf^[r[1]:][:r[2]])
 		}
 		base_sort.stable_by(t.members[lo:hi], proc(a, b: Member) -> bool {return a.name < b.name})
 		if !t.toml {
@@ -160,14 +207,9 @@ collect :: proc(t: ^Writing, at: tape.Node_Index, object: bool) -> (lo, hi: int,
 	return lo, hi, true
 }
 
-// Drops the members from `lo` on and the key texts they hold.
+// Drops the members from `lo` on.
 @(private)
 release :: proc(t: ^Writing, lo: int) {
-	if t.sort {
-		for m in t.members[lo:] {
-			delete(m.name, t.w.allocator)
-		}
-	}
 	resize(&t.members, lo)
 }
 
@@ -215,6 +257,7 @@ put_dotted_member :: proc(t: ^Writing, m: Member, level: int) -> bool {
 			return false
 		}
 		put_comments(t, cur.value, .Comment, level)
+		skip_comment_kinds(t, cur.value, {.Comment_Inline, .Comment_Foot})
 		dots_len := len(t.dots)
 		if !push_slice(t, &t.dots, t.key) || !push_val(t, &t.dots, u8('.')) {
 			return false
@@ -258,12 +301,12 @@ put_dotted_member :: proc(t: ^Writing, m: Member, level: int) -> bool {
 @(private = "file")
 put_inline :: proc(t: ^Writing, at: tape.Node_Index, level: int) -> bool #no_bounds_check {
 	// Fast path for flat inline arrays of scalars (e.g. `dependencies = ["a", "b"]`) with no comments/dotted prefix.
-	if t.toml && !t.comments && !t.has_fact_tags && .Held not_in t.w.doc.flags && len(t.dots) == 0 && t.out.buf != nil && t.w.nodes[at].kind == .Array && t.w.nodes[at].spelling & tape.CONTAINER_PARTIAL == 0 && is_flat_array(t.w.doc, t.w.nodes, at, false) {
+	if t.toml && !t.sort && !t.comments && !t.has_fact_tags && .Held not_in t.w.doc.flags && len(t.dots) == 0 && t.out.buf != nil && t.w.nodes[at].kind == .Array && t.w.nodes[at].spelling & tape.CONTAINER_PARTIAL == 0 && is_flat_array(t.w.doc, t.w.nodes, at) {
 		oom_buf: [WRITE_SLOP]u8 = ---
 		oom := &oom_buf[0]
 		buf, p, limit := write.fast_buf_reload(t.out, oom)
 		ok: bool
-		buf, p, _, ok = put_flat_array_fast(t, t.out, oom, t.w.doc, t.w.nodes, raw_data(t.w.doc.src), at, buf, p, limit, false)
+		buf, p, _, ok = put_flat_array_fast(t, t.out, oom, t.w.doc, t.w.nodes, raw_data(t.w.doc.src), at, buf, p, limit)
 		write.fast_buf_sync(t.out, buf, p)
 		return ok
 	}
@@ -329,11 +372,7 @@ put_inline :: proc(t: ^Writing, at: tape.Node_Index, level: int) -> bool #no_bou
 					put_comments(t, f.node, .Comment_Foot, f.level + 1)
 					put_indent(t, f.level)
 				} else if t.comments {
-					for fact in comments_of(t, f.node) {
-						if fact.kind == .Comment_Foot {
-							t.skipped += {.Comment_Foot}
-						}
-					}
+					skip_comment_kinds(t, f.node, {.Comment_Foot})
 				}
 				if f.dotted {
 					resize(&t.dots, f.dots_len)

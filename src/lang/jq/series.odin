@@ -1,5 +1,8 @@
 package jq
 
+import "base:intrinsics"
+import "base:runtime"
+import "core:math"
 import "stury:lib/query"
 
 // Series & streaming builtins: `windows/1`, `windows/2`, `moving_avg/1`, `moving_avg/2`,
@@ -71,7 +74,7 @@ v_series :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	case "pct_change":
 		return query.pct_change(m.h, x, tick, tick_data)
 	}
-	return query.NULL, .Ok
+	unreachable()
 }
 
 // ---- Native streaming generator builtins (`windows/2`, `moving_avg/2`, `deltas/1`, `cumsum/1`, `cummin/1`, `cummax/1`, `pct_change/1`)
@@ -166,6 +169,49 @@ emit_windows_stream :: proc(m: ^Machine, r: ^Regs, f: ^Window_Frame) {
 	r.k = f.k
 }
 
+@(private = "file")
+MOVING_AVG_REFRESH_LIMIT :: 4096
+
+@(private = "file")
+is_finite_f64 :: #force_inline proc "contextless" (x: f64) -> bool {
+	return !math.is_nan(x) && !math.is_inf(x, 0)
+}
+
+@(private = "file")
+moving_avg_needs_window :: proc(st: ^query.Moving_Avg_State, entering: query.Value, has_leaving: bool, leaving: query.Value) -> bool {
+	fc := st.float_count
+	if has_leaving && leaving.kind == .Double { fc -= 1 }
+	if entering.kind == .Double { fc += 1 }
+	switch st.mode {
+	case .Int:
+		if entering.kind != .Int && entering.kind != .Double {
+			return true
+		}
+		if has_leaving {
+			tmp, over := intrinsics.overflow_sub(st.sum_int, leaving.i)
+			if over { return true }
+			if entering.kind == .Int {
+				_, over2 := intrinsics.overflow_add(tmp, entering.i)
+				return over2
+			}
+			return false
+		}
+		if entering.kind == .Int {
+			_, over2 := intrinsics.overflow_add(st.sum_int, entering.i)
+			return over2
+		}
+		return false
+	case .Float:
+		return fc == 0 || entering.kind == .Big || st.steps_since + 1 >= MOVING_AVG_REFRESH_LIMIT || (has_leaving && !is_finite_f64(query.as_f64(leaving))) || !is_finite_f64(st.sum_f64)
+	case .Exact:
+		return (has_leaving && fc == 0 && leaving.kind == .Double) ||
+			(has_leaving && leaving.kind == .Double && !is_finite_f64(leaving.f)) ||
+			(has_leaving && leaving.kind == .Big && st.sum_exact.kind != .Big) ||
+			(st.sum_exact.kind == .Double && (!is_finite_f64(st.sum_exact.f) || st.steps_since + 1 >= MOVING_AVG_REFRESH_LIMIT))
+	}
+	return false
+}
+
 @(private)
 emit_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, f: ^Moving_Avg_Frame) {
 	h := m.h
@@ -215,7 +261,23 @@ emit_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, f: ^Moving_Avg_Frame) {
 	}
 	defer if has_leaving { query.release(h, leaving) }
 
-	if query.moving_avg_step(h, &f.state, nv, has_leaving, leaving, f.ring[:]) != .Ok {
+	window := f.ring[:]
+	tmp_win: []query.Value
+	if f.head != 0 && moving_avg_needs_window(&f.state, nv, has_leaving, leaving) {
+		aerr: runtime.Allocator_Error
+		tmp_win, aerr = make([]query.Value, len(f.ring), h.allocator)
+		if aerr != nil {
+			_ = query.fail_memory(h)
+			r.sig, r.mode = .Fail, .Ret
+			return
+		}
+		copy(tmp_win, f.ring[f.head:])
+		copy(tmp_win[len(f.ring) - f.head:], f.ring[:f.head])
+		window = tmp_win
+	}
+	defer if tmp_win != nil { delete(tmp_win, h.allocator) }
+
+	if query.moving_avg_step(h, &f.state, nv, has_leaving, leaving, window) != .Ok {
 		r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
 		return
 	}
@@ -268,20 +330,22 @@ emit_deltas_stream :: proc(m: ^Machine, r: ^Regs, f: ^Delta_Frame) {
 	r.k = f.k
 }
 
+@(private = "file")
+release_ring :: proc(h: ^query.Heap, ring: ^[dynamic]query.Value) {
+	for it in ring {
+		query.release(h, it)
+	}
+	delete(ring^)
+}
+
 @(private)
 drop_windows_frame :: proc(m: ^Machine, f: ^Window_Frame) {
-	for it in f.ring {
-		query.release(m.h, it)
-	}
-	delete(f.ring)
+	release_ring(m.h, &f.ring)
 }
 
 @(private)
 drop_moving_avg_frame :: proc(m: ^Machine, f: ^Moving_Avg_Frame) {
-	for it in f.ring {
-		query.release(m.h, it)
-	}
-	delete(f.ring)
+	release_ring(m.h, &f.ring)
 	query.moving_avg_destroy(m.h, &f.state)
 }
 

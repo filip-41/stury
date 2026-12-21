@@ -64,46 +64,109 @@ Toml_Date_Kind :: enum u8 {
 	Local_Time,
 }
 
+// Scans a TOML / RFC 3339 date-time prefix starting at `at`. On success returns `err_at == -1`;
+// on failure `err_at` is the byte offset of the invalid field and `kind` is `.None`.
+@(require_results)
+scan_toml_datetime_prefix :: proc "contextless" (s: string, at: int, optional_seconds := true) -> (end: int, kind: Toml_Date_Kind, err_at: int) #no_bounds_check {
+	n := len(s)
+	if at + 2 < n && s[at + 2] == ':' {
+		if e, _, _, _, ok := parse_clock_hm_s(s, at, optional_seconds, 0); ok {
+			return e, .Local_Time, -1
+		}
+		return toml_time_err_at(s, at, optional_seconds)
+	}
+	if at + 10 > n {
+		return toml_date_err_at(s, at)
+	}
+	if _, _, _, dok := parse_full_date(s[at:]); !dok {
+		return toml_date_err_at(s, at)
+	}
+	k := at + 10
+	if k >= n {
+		return k, .Local_Date, -1
+	}
+	sep := s[k]
+	if !(sep == 'T' || sep == 't' || (sep == ' ' && k + 1 < n && s[k + 1] - '0' < 10)) {
+		return k, .Local_Date, -1
+	}
+	e, mins, sec, _, tok := parse_clock_hm_s(s, k + 1, optional_seconds, 0)
+	if !tok {
+		return toml_time_err_at(s, k + 1, optional_seconds)
+	}
+	if e < n && (s[e] == 'Z' || s[e] == 'z' || s[e] == '+' || s[e] == '-') {
+		tz_len := 1 if (s[e] == 'Z' || s[e] == 'z') else 6
+		if e + tz_len > n {
+			return toml_offset_err_at(s, e)
+		}
+		off, _, ook := parse_tz_offset(s[:e + tz_len], e)
+		if !ook {
+			return toml_offset_err_at(s, e)
+		}
+		if sec == 60 && !valid_leap_second(mins, off) {
+			return k + 7, .None, k + 7
+		}
+		return e + tz_len, .Datetime, -1
+	}
+	return e, .Local_Datetime, -1
+}
+
+@(private = "file", cold)
+toml_hhmm_err_at :: proc "contextless" (s: string, at: int) -> (end: int, kind: Toml_Date_Kind, err_at: int) #no_bounds_check {
+	n := len(s)
+	if at + 2 > n { return at, .None, at }
+	if h, ok := digits2(s[at], s[at + 1]); !ok || h > 23 { return at, .None, at }
+	if at + 2 >= n || s[at + 2] != ':' { return at + 2, .None, at + 2 }
+	if at + 5 > n { return at + 3, .None, at + 3 }
+	if mi, ok := digits2(s[at + 3], s[at + 4]); !ok || mi > 59 { return at + 3, .None, at + 3 }
+	return at + 5, .None, -1
+}
+
+@(private = "file", cold)
+toml_time_err_at :: proc "contextless" (s: string, at: int, optional_seconds: bool) -> (end: int, kind: Toml_Date_Kind, err_at: int) #no_bounds_check {
+	k, _, err := toml_hhmm_err_at(s, at)
+	if err >= 0 { return k, .None, err }
+	n := len(s)
+	if k < n && s[k] == ':' {
+		if k + 3 > n { return k + 1, .None, k + 1 }
+		if sec, ok := digits2(s[k + 1], s[k + 2]); !ok || sec > 60 { return k + 1, .None, k + 1 }
+		return k + 4, .None, k + 4
+	}
+	if !optional_seconds { return k, .None, k }
+	return k, .None, -1
+}
+
+@(private = "file", cold)
+toml_offset_err_at :: proc "contextless" (s: string, at: int) -> (end: int, kind: Toml_Date_Kind, err_at: int) #no_bounds_check {
+	k, _, err := toml_hhmm_err_at(s, at + 1)
+	if err >= 0 { return k, .None, err }
+	return k, .None, -1
+}
+
+@(private = "file", cold)
+toml_date_err_at :: proc "contextless" (s: string, at: int) -> (end: int, kind: Toml_Date_Kind, err_at: int) #no_bounds_check {
+	n := len(s)
+	if at + 4 > n { return at, .None, at }
+	yh, ok1 := digits2(s[at], s[at + 1])
+	yl, ok2 := digits2(s[at + 2], s[at + 3])
+	if !ok1 || !ok2 { return at, .None, at }
+	if at + 5 >= n || s[at + 4] != '-' { return at + 5, .None, at + 5 }
+	if at + 7 > n { return at + 5, .None, at + 5 }
+	mo, mok := digits2(s[at + 5], s[at + 6])
+	if !mok || mo < 1 || mo > 12 { return at + 5, .None, at + 5 }
+	if at + 7 >= n || s[at + 7] != '-' { return at + 7, .None, at + 7 }
+	if at + 10 > n { return at + 8, .None, at + 8 }
+	day, dok := digits2(s[at + 8], s[at + 9])
+	if !dok || day < 1 || day > days_in_month(yh * 100 + yl, mo) { return at + 8, .None, at + 8 }
+	return at + 10, .None, -1
+}
+
 // Classifies `s` as one of the four TOML / RFC 3339 date-time forms (offset date-time, local date-time,
 // local date, or local time), or `.None` if `s` is not a valid literal. When `optional_seconds` is true
 // (TOML 1.1), `:SS` may be omitted on times.
 @(require_results)
 classify_toml_datetime :: proc "contextless" (s: string, optional_seconds := true) -> Toml_Date_Kind #no_bounds_check {
-	n := len(s)
-	if n < 5 {
-		return .None
-	}
-	// Local time: `HH:MM[:SS[.frac]]`.
-	if s[2] == ':' {
-		end, _, _, _, ok := parse_clock_hm_s(s, 0, optional_seconds, 0)
-		return .Local_Time if ok && end == n else .None
-	}
-	// Date prefix: `YYYY-MM-DD`.
-	if n < 10 {
-		return .None
-	}
-	if _, _, _, dok := parse_full_date(s); !dok {
-		return .None
-	}
-	if n == 10 {
-		return .Local_Date
-	}
-	sep := s[10]
-	if !(sep == 'T' || sep == 't' || sep == ' ') {
-		return .None
-	}
-	end, mins, sec, _, tok := parse_clock_hm_s(s, 11, optional_seconds, 0)
-	if !tok {
-		return .None
-	}
-	if end == n {
-		return .Local_Datetime
-	}
-	off, _, ook := parse_tz_offset(s, end)
-	if !ook || (sec == 60 && !valid_leap_second(mins, off)) {
-		return .None
-	}
-	return .Datetime
+	end, kind, err_at := scan_toml_datetime_prefix(s, 0, optional_seconds)
+	return kind if err_at < 0 && end == len(s) else .None
 }
 
 // Parses RFC 3339 date-time (also allowing `' '` for `T`, and omitted `:SS` when `optional_seconds`)

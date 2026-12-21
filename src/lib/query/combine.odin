@@ -1,6 +1,6 @@
 package query
 
-import "base:runtime"
+import "stury:lib/base/stack"
 
 // Operations that make a container out of others: concatenation, merging, removal, and freezing a constant.
 
@@ -64,26 +64,23 @@ object_merge :: proc(h: ^Heap, a, b: Value, deep: bool) -> (res: Value, status: 
 		into, over, key: Value,
 		c:               Cursor,
 	}
-	stack := make([dynamic]Merge, 0, 4, heap_allocator(h))
-	defer {
-		for &m in stack {
-			cursor_close(&m.c)
-			release(h, m.into)
-			release(h, m.over)
-			release(h, m.key)
-		}
-		delete(stack)
-	}
-	push :: proc(h: ^Heap, stack: ^[dynamic]Merge, a, b, key: Value) -> Status {
+	st: stack.Small_Stack(Merge, 4)
+	defer stack.drain(&st, h, proc(h: ^Heap, m: ^Merge) {
+		cursor_close(&m.c)
+		release(h, m.into)
+		release(h, m.over)
+		release(h, m.key)
+	})
+	push :: proc(h: ^Heap, st: ^stack.Small_Stack(Merge, 4), a, b, key: Value) -> Status {
 		into, s := built(h, a)
 		c: Cursor
 		if s == .Ok {
 			c, s = cursor_open(h, b)
 		}
 		if s == .Ok {
-			if _, err := append(stack, Merge{into = into, over = b, key = key, c = c}); err != nil {
+			if ps := small_stack_push(h, st, Merge{into = into, over = b, key = key, c = c}); ps != .Ok {
 				cursor_close(&c)
-				s = fail_memory(h)
+				s = ps
 			}
 		}
 		if s != .Ok {
@@ -93,19 +90,19 @@ object_merge :: proc(h: ^Heap, a, b: Value, deep: bool) -> (res: Value, status: 
 		}
 		return s
 	}
-	push(h, &stack, a, retain(b), ABSENT) or_return
+	push(h, &st, a, retain(b), ABSENT) or_return
 	for {
-		m := &stack[len(stack) - 1]
+		m := stack.top(&st)
 		k, x, more := cursor_next(h, &m.c) or_return
 		if !more {
 			done, key := m.into, m.key
 			cursor_close(&m.c)
 			release(h, m.over)
-			pop(&stack)
-			if len(stack) == 0 {
+			stack.pop(&st)
+			if stack.len(&st) == 0 {
 				return done, .Ok
 			}
-			object_put(h, &stack[len(stack) - 1].into, key, done) or_return
+			object_put(h, &stack.top(&st).into, key, done) or_return
 			continue
 		}
 		if type_of(x) == .Object {
@@ -116,13 +113,13 @@ object_merge :: proc(h: ^Heap, a, b: Value, deep: bool) -> (res: Value, status: 
 				return NULL, ms
 			}
 			if type_of(mine) == .Object {
-				if len(stack) > depth_limit(h) {
+				if stack.len(&st) > depth_limit(h) {
 					release(h, mine)
 					release(h, x)
 					release(h, k)
 					return NULL, fail(h, .Depth, .Merge)
 				}
-				s := push(h, &stack, mine, x, k)
+				s := push(h, &st, mine, x, k)
 				release(h, mine)
 				s or_return
 				continue
@@ -165,36 +162,16 @@ array_without :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
 	defer release(h, bv)
 	bs := items_of(bv)
 
-	slots: []int
-	hashes: []u64
-	alloc := heap_allocator(h)
-	defer delete(slots, alloc)
-	defer delete(hashes, alloc)
-	mask := 0
+	idx: Equal_Index
+	defer equal_index_destroy(h, &idx)
 	if nb > 16 {
-		size := 32
-		for size < 2 * len(bs) {
-			size <<= 1
-		}
-		slots = make([]int, size, alloc)
-		hashes = make([]u64, len(bs), alloc)
-		if slots == nil || hashes == nil {
-			return NULL, fail_memory(h)
-		}
-		mask = size - 1
+		idx = equal_index_init(h, bs, 32) or_return
 		for y, i in bs {
-			hy := hash(h, y) or_return
-			hashes[i] = hy
-			for at := int(hy) & mask; ; at = (at + 1) & mask {
-				j := slots[at] - 1
-				if j < 0 {
-					slots[at] = i + 1
-					break
-				}
-				if hashes[j] == hy && (equal(h, bs[j], y) or_return) {
-					break
-				}
+			if is_nan_value(y) {
+				continue
 			}
+			hy := hash(h, y) or_return
+			_ = equal_index_insert(h, &idx, i, y, hy) or_return
 		}
 	}
 
@@ -207,19 +184,12 @@ array_without :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
 		}
 		found := false
 		s := Status.Ok
-		if slots != nil {
-			hx: u64
-			hx, s = hash(h, x)
-			for at := int(hx) & mask; s == .Ok; at = (at + 1) & mask {
-				j := slots[at] - 1
-				if j < 0 {
-					break
-				}
-				if hashes[j] == hx {
-					found, s = equal(h, x, bs[j])
-					if found {
-						break
-					}
+		if idx.slots != nil {
+			if !is_nan_value(x) {
+				hx: u64
+				hx, s = hash(h, x)
+				if s == .Ok {
+					found, s = equal_index_contains(h, &idx, x, hx)
 				}
 			}
 		} else {
@@ -239,8 +209,9 @@ array_without :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
 	}
 }
 
-// `v` as a constant: every container inside it held by no count, so no run frees or changes them. Strings, documents
-// and other leaves keep their counts, which the constant never gives back.
+// `v` as a constant: every container inside it is frozen in place (must be uniquely owned) so no run frees or changes them.
+// Strings, documents, and other leaves keep their counts, which the constant never gives back.
+// On `.Error`, `v` and all reachable container refcounts/held flags are left untouched.
 @(require_results)
 freeze :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	out := v
@@ -248,55 +219,68 @@ freeze :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	if !v.held || (v.kind != .Array && v.kind != .Object) {
 		return out, .Ok
 	}
-	stack_buf: [32]Value
-	sp := 1
-	stack_buf[0] = v
-	dyn := make([dynamic]Value, heap_allocator(h))
-	defer delete(dyn)
-	block_of(v).rc = FROZEN_RC
-	freeze_child :: proc(slot: ^Value, buf: ^[32]Value, sp: ^int, dyn: ^[dynamic]Value) -> runtime.Allocator_Error {
-		if !slot.held {
-			return nil
+	Saved_RC :: struct {
+		val: Value,
+		rc:  u32,
+	}
+	alloc := heap_allocator(h)
+	saved := make([dynamic]Saved_RC, 0, 8, alloc)
+	defer delete(saved)
+	st: stack.Small_Stack(Value, 32)
+	defer delete(st.dyn)
+	defer if status != .Ok {
+		for s in saved {
+			block_of(s.val).rc = s.rc
 		}
-		child := slot^
-		slot.held = false
-		if child.kind != .Array && child.kind != .Object {
-			return nil
+	}
+	freeze_child :: proc(h: ^Heap, child: Value, st: ^stack.Small_Stack(Value, 32), saved: ^[dynamic]Saved_RC) -> Status {
+		if !child.held || (child.kind != .Array && child.kind != .Object) {
+			return .Ok
 		}
 		b := block_of(child)
 		if b.rc == FROZEN_RC {
-			return nil
+			return .Ok
+		}
+		if _, err := append(saved, Saved_RC{val = child, rc = b.rc}); err != nil {
+			return fail_memory(h)
 		}
 		b.rc = FROZEN_RC
-		if len(dyn^) == 0 && sp^ < len(buf) {
-			buf[sp^] = child
-			sp^ += 1
-			return nil
-		}
-		_, err := append(dyn, child)
-		return err
+		return small_stack_push(h, st, child)
 	}
-	for sp > 0 || len(dyn) > 0 {
-		cur: Value
-		if len(dyn) > 0 {
-			cur = pop(&dyn)
-		} else {
-			sp -= 1
-			cur = stack_buf[sp]
-		}
+	if s := freeze_child(h, v, &st, &saved); s != .Ok {
+		return v, s
+	}
+	for stack.len(&st) > 0 {
+		cur := stack.top(&st)^
+		stack.pop(&st)
 		if cur.kind == .Object {
-			for &e in object_entries((^Object_Block)(cur.p)) {
-				e.key.held = false
-				if freeze_child(&e.value, &stack_buf, &sp, &dyn) != nil {
-					return out, fail_memory(h)
+			for e in object_entries((^Object_Block)(cur.p)) {
+				if s := freeze_child(h, e.value, &st, &saved); s != .Ok {
+					return v, s
 				}
 			}
 		} else {
-			for &x in array_items((^Array_Block)(cur.p)) {
-				if freeze_child(&x, &stack_buf, &sp, &dyn) != nil {
-					return out, fail_memory(h)
+			for x in array_items((^Array_Block)(cur.p)) {
+				if s := freeze_child(h, x, &st, &saved); s != .Ok {
+					return v, s
 				}
 			}
+		}
+	}
+	for s in saved {
+		if s.val.kind == .Object {
+			ob := (^Object_Block)(s.val.p)
+			for &e in object_entries(ob) {
+				e.key.held = false
+				e.value.held = false
+			}
+			ob.flags &= ~BLOCK_HAS_HELD
+		} else {
+			ab := (^Array_Block)(s.val.p)
+			for &x in array_items(ab) {
+				x.held = false
+			}
+			ab.flags &= ~BLOCK_HAS_HELD
 		}
 	}
 	return out, .Ok

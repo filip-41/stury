@@ -18,18 +18,20 @@ Json_Compose_Cx :: struct {
 	spec:               Spec,
 	allows_comments:    bool,
 	trailing_comma:     bool,
-	has_comment_strips: bool,
-	doc_layout_checked: bool,
-	doc_compact_empty:  bool,
-	opts:               Edit_Options,
-	eol:                string,
-	splices:            ^[dynamic]edit.Splice,
-	dropped:            tape.Facts,
-	allocator:          runtime.Allocator,
+	has_comment_strips:    bool,
+	doc_multiline_checked: bool,
+	doc_multiline:         bool,
+	doc_layout_checked:    bool,
+	doc_compact_empty:     bool,
+	opts:                  edit.Options,
+	eol:                   string,
+	splices:               ^[dynamic]edit.Splice,
+	dropped:               tape.Facts,
+	allocator:             runtime.Allocator,
 }
 
 @(private)
-commit_json :: proc(ov: ^Overlay, spec: Spec, opts := Edit_Options{}, allocator := context.allocator) -> (Commit_Result, Edit_Error) {
+commit_json :: proc(ov: ^Overlay, spec: Spec, opts := edit.Options{}, allocator := context.allocator) -> (edit.Commit_Result, edit.Error) {
 	allows_comments := spec != .Json
 	extra_clean := ov != nil && ov.base != nil && (allows_comments || (ov.base.present & tape.COMMENTS) == {})
 	cx := Json_Compose_Cx {
@@ -56,7 +58,7 @@ commit_json :: proc(ov: ^Overlay, spec: Spec, opts := Edit_Options{}, allocator 
 }
 
 @(private = "file")
-json_fast_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, splices: ^[dynamic]edit.Splice, scratch: runtime.Allocator) -> (ok: bool, err: Edit_Error) {
+json_fast_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, splices: ^[dynamic]edit.Splice, scratch: runtime.Allocator) -> (ok: bool, err: edit.Error) {
 	cx := (^Json_Compose_Cx)(user)
 	if !cx.allows_comments && (doc.present & tape.COMMENTS) != {} {
 		return false, nil
@@ -74,25 +76,23 @@ json_fast_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, splices:
 			emit_json_replace(cx, n.handle, n) or_return
 		}
 	}
-	if !json_fast_has_duplicate_key(doc, cx.splices^[:], sorted_bases, scratch) {
+	if cx.dropped == {} && !json_fast_has_duplicate_key(doc, cx.splices^[:], sorted_bases, scratch) {
 		return true, nil
 	}
 	clear(cx.splices)
+	cx.dropped = {}
+	cx.has_comment_strips = false
 	return false, nil
 }
 
 @(private = "file")
-json_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Edit_Error {
+json_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> edit.Error {
 	cx := (^Json_Compose_Cx)(user)
 	cx.allocator, cx.splices, cx.eol = scratch, splices, eol
 	if !cx.allows_comments && (doc.present & tape.COMMENTS) != {} {
 		cx.dropped += doc.present & tape.COMMENTS
-		for f in doc.facts {
-			if f.kind in tape.COMMENTS {
-				lo, hi := edit.comment_delete_span(cx.src, f.lo, f.lo + u64(f.n), !edit.first_on_line(cx.src, f.lo))
-				edit.push_splice(cx.splices, lo, hi, base_node = f.node, full_rewalk = true) or_return
-				cx.has_comment_strips = true
-			}
+		if edit.strip_comments(cx.splices, cx.src, doc.facts, -1, tape.NO_NODE) or_return {
+			cx.has_comment_strips = true
 		}
 	}
 	if ov.root != edit.NO_HANDLE {
@@ -131,7 +131,7 @@ is_simple_json_scalar :: proc "contextless" (frag: []u8) -> bool {
 }
 
 @(private = "file")
-json_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, Edit_Error) {
+json_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, edit.Error) {
 	cx := (^Json_Compose_Cx)(user)
 	for rec in recs {
 		frag := out[rec.dst_lo:rec.dst_hi]
@@ -157,11 +157,11 @@ is_eol_at :: proc "contextless" (src: []u8, p: u64, spec: Spec) -> bool {
 	if src[p] == '\n' || src[p] == '\r' {
 		return true
 	}
-	return spec == .Json5 && is_line_separator(src[p:])
+	return spec == .Json5 && line_sep5(raw_data(src)[p:], raw_data(src)[len(src):])
 }
 
 @(private)
-append_block_comment :: proc(b: ^[dynamic]u8, body: string, padded: bool, node: tape.Node_Index = tape.NO_NODE) -> Edit_Error {
+append_block_comment :: proc(b: ^[dynamic]u8, body: string, padded: bool) -> edit.Error {
 	if bytes.index(transmute([]u8)body, transmute([]u8)string("*/")) >= 0 {
 		return edit.refuse(.Fact_No_Place, "block comment body cannot contain */")
 	}
@@ -178,11 +178,11 @@ append_block_comment :: proc(b: ^[dynamic]u8, body: string, padded: bool, node: 
 }
 
 @(private)
-append_comment_line :: proc(b: ^[dynamic]u8, spec: Spec, body: string, padded: bool, node: tape.Node_Index = tape.NO_NODE) -> Edit_Error {
+append_comment_line :: proc(b: ^[dynamic]u8, spec: Spec, body: string, padded: bool) -> edit.Error {
 	raw := transmute([]u8)body
 	if bytes.index_byte(raw, '\n') >= 0 || bytes.index_byte(raw, '\r') >= 0 ||
 		(spec == .Json5 && holds_line_separator(raw)) {
-		return append_block_comment(b, body, padded, node)
+		return append_block_comment(b, body, padded)
 	}
 	append(b, "//") or_return
 	if padded && len(body) > 0 {
@@ -199,8 +199,7 @@ append_indented_comments :: proc(
 	f: edit.Fact_Override,
 	indent, extra_indent, eol: string,
 	lead_first, trailing_eol: bool,
-	node: tape.Node_Index = tape.NO_NODE,
-) -> Edit_Error {
+) -> edit.Error {
 	for line, i in f.values {
 		if i > 0 && !trailing_eol {
 			append(b, eol) or_return
@@ -211,34 +210,12 @@ append_indented_comments :: proc(
 				append(b, extra_indent) or_return
 			}
 		}
-		append_comment_line(b, spec, line, f.padded, node) or_return
+		append_comment_line(b, spec, line, f.padded) or_return
 		if trailing_eol {
 			append(b, eol) or_return
 		}
 	}
 	return nil
-}
-
-@(private)
-skip_json_comment :: proc "contextless" (src: []u8, p, hi: u64, json5: bool) -> (end: u64, ok: bool) {
-	if p + 1 >= hi || src[p] != '/' {
-		return p, false
-	}
-	if src[p + 1] == '/' {
-		q := p + 2
-		for q < hi && src[q] != '\n' && src[q] != '\r' && !(json5 && is_line_separator(src[q:hi])) {
-			q += 1
-		}
-		return q, true
-	}
-	if src[p + 1] == '*' {
-		q := p + 2
-		for q + 1 < hi && !(src[q] == '*' && src[q + 1] == '/') {
-			q += 1
-		}
-		return min(q + 2, hi), true
-	}
-	return p, false
 }
 
 @(private)
@@ -257,8 +234,8 @@ scan_for_comma :: proc "contextless" (src: []u8, lo, hi: u64, json5: bool) -> i6
 }
 
 @(private = "file")
-compose_json_walk :: proc(cx: ^Json_Compose_Cx, root: Handle) -> Edit_Error {
-	stack := make([dynamic]Handle, 0, 32, cx.allocator) or_return
+compose_json_walk :: proc(cx: ^Json_Compose_Cx, root: edit.Handle) -> edit.Error {
+	stack := make([dynamic]edit.Handle, 0, 32, cx.allocator) or_return
 	defer delete(stack)
 	append(&stack, root) or_return
 	for len(stack) > 0 {
@@ -294,7 +271,7 @@ compose_json_walk :: proc(cx: ^Json_Compose_Cx, root: Handle) -> Edit_Error {
 }
 
 @(private)
-push_edited_base_children :: proc(cx: ^Json_Compose_Cx, parent_h: Handle, base_container: tape.Node_Index, stack: ^[dynamic]Handle) -> Edit_Error {
+push_edited_base_children :: proc(cx: ^Json_Compose_Cx, parent_h: edit.Handle, base_container: tape.Node_Index, stack: ^[dynamic]edit.Handle) -> edit.Error {
 	node := cx.doc.nodes[base_container]
 	if node.kind < .Array {
 		return nil
@@ -345,7 +322,7 @@ json5_base_style :: proc "contextless" (src: []u8, lo, hi: u64) -> tape.Style {
 }
 
 @(private = "file")
-emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
+emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: edit.Handle, n: ^edit.Edit_Node) -> edit.Error {
 	if n.base == tape.NO_NODE {
 		return nil
 	}
@@ -368,16 +345,18 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 		}
 		text = raw_bytes
 		if has_foot && cx.allows_comments {
-			injected, iok := inject_raw_json_foot(cx, text, lo, foot_override, n.base) or_return
+			injected, iok := inject_raw_json_foot(cx, text, lo, foot_override) or_return
 			if iok {
 				text = injected
+			} else {
+				cx.dropped += {.Comment_Foot}
 			}
 		}
 	} else {
 		needs_indent := n.val.kind == .Array || n.val.kind == .Object ||
-			(n.val.kind == .Base_Ref && n.val.base_ref != tape.NO_NODE && cx.doc.nodes[n.val.base_ref].kind >= .Array) ||
+			(n.val.kind == .Base_Ref && uint(n.val.base_ref) < uint(len(cx.doc.nodes)) && cx.doc.nodes[n.val.base_ref].kind >= .Array) ||
 			(has_foot && cx.allows_comments)
-		pretty_doc := (has_foot && cx.allows_comments) || json_is_multiline_doc(cx.src)
+		pretty_doc := (has_foot && cx.allows_comments) || json_is_multiline_doc(cx)
 		use_indent := needs_indent && pretty_doc
 		eol := cx.eol
 		if use_indent && len(eol) == 0 {
@@ -392,7 +371,7 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 				style = base_st
 			}
 		}
-		json_spell_value(cx.spec, cx.ov, h, &buf, edit.line_indent(cx.src, lo) if use_indent else "", edit.default_indent_unit(cx.opts) if use_indent else "", eol, style) or_return
+		json_spell_value(cx, h, &buf, edit.line_indent(cx.src, lo) if use_indent else "", edit.default_indent_unit(cx.opts) if use_indent else "", eol, style) or_return
 		text = buf[:]
 	}
 	// Drop pre-emitted comment-strip splices inside the replaced span while keeping
@@ -408,16 +387,20 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 }
 
 @(private)
-json_is_multiline_doc :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
-	hi := len(src)
-	for hi > 0 && (src[hi - 1] == '\n' || src[hi - 1] == '\r') {
-		hi -= 1
+json_is_multiline_doc :: proc "contextless" (cx: ^Json_Compose_Cx) -> bool #no_bounds_check {
+	if !cx.doc_multiline_checked {
+		cx.doc_multiline_checked = true
+		hi := len(cx.src)
+		for hi > 0 && (cx.src[hi - 1] == '\n' || cx.src[hi - 1] == '\r') {
+			hi -= 1
+		}
+		cx.doc_multiline = bytes.index_byte(cx.src[:hi], '\n') >= 0
 	}
-	return bytes.index_byte(src[:hi], '\n') >= 0
+	return cx.doc_multiline
 }
 
 @(private = "file")
-inject_raw_json_foot :: proc(cx: ^Json_Compose_Cx, raw: []u8, base_lo: u64, f: edit.Fact_Override, node: tape.Node_Index) -> (out: []u8, ok: bool, err: Edit_Error) {
+inject_raw_json_foot :: proc(cx: ^Json_Compose_Cx, raw: []u8, base_lo: u64, f: edit.Fact_Override) -> (out: []u8, ok: bool, err: edit.Error) {
 	if len(raw) < 2 {
 		return nil, false, nil
 	}
@@ -428,21 +411,24 @@ inject_raw_json_foot :: proc(cx: ^Json_Compose_Cx, raw: []u8, base_lo: u64, f: e
 	if raw[close_idx] != ']' && raw[close_idx] != '}' {
 		return nil, false, nil
 	}
-	eol := cx.eol if len(cx.eol) > 0 else "\n"
+	if len(cx.eol) == 0 {
+		cx.eol = edit.detect_eol(cx.src)
+	}
+	eol := cx.eol
 	c_indent := edit.line_indent(cx.src, base_lo)
 	b := make([dynamic]u8, 0, len(raw) + 32, cx.allocator) or_return
 	append(&b, ..raw[:close_idx]) or_return
 	if close_idx > 0 && raw[close_idx - 1] != '\n' {
 		append(&b, eol) or_return
 	}
-	append_indented_comments(&b, cx.spec, f, c_indent, edit.default_indent_unit(cx.opts), eol, true, true, node) or_return
+	append_indented_comments(&b, cx.spec, f, c_indent, edit.default_indent_unit(cx.opts), eol, true, true) or_return
 	append(&b, c_indent) or_return
 	append(&b, ..raw[close_idx:]) or_return
 	return b[:], true, nil
 }
 
 @(private)
-emit_json_facts :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node, skip_foot := false, skip_span := edit.Byte_Range{}) -> Edit_Error {
+emit_json_facts :: proc(cx: ^Json_Compose_Cx, h: edit.Handle, n: ^edit.Edit_Node, skip_foot := false, skip_span := edit.Byte_Range{}) -> edit.Error {
 	if n.base == tape.NO_NODE {
 		return nil
 	}
@@ -469,14 +455,20 @@ emit_json_facts :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node, ski
 				emit_json_comment_fact(cx, n.base, f, head_anchor, hi, skip_span) or_return
 			}
 		case .Style:
-			if n.state == .Ancestor && cx.doc.nodes[n.base].kind < .Array {
-				if !f.deleted && f.style != .None {
+			bk := cx.doc.nodes[n.base].kind
+			if n.state == .Ancestor && bk < .Array {
+				clear_style := f.deleted || f.style == .None
+				can_apply := clear_style && cx.spec == .Json5 && json5_base_style(cx.src, lo, hi) != .None
+				if !clear_style {
+					if cx.spec == .Json5 && ((f.style == .Single && (bk == .String || bk == .Plain)) || (f.style == .Hex && bk == .Number && func_nonneg_int(cx.doc, n.base))) {
+						can_apply = true
+					} else {
+						cx.dropped += {.Style}
+					}
+				}
+				if can_apply {
 					buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
-					json_spell_value(cx.spec, cx.ov, h, &buf, "", "", cx.eol, f.style) or_return
-					edit.push_splice(cx.splices, lo, hi, buf[:], n.base, subtree_only = true) or_return
-				} else if cx.spec == .Json5 && json5_base_style(cx.src, lo, hi) != .None {
-					buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
-					json_spell_value(cx.spec, cx.ov, h, &buf, "", "", cx.eol, .None) or_return
+					json_spell_value(cx, h, &buf, "", "", cx.eol, .None if clear_style else f.style) or_return
 					edit.push_splice(cx.splices, lo, hi, buf[:], n.base, subtree_only = true) or_return
 				}
 			} else if n.state != .Replaced && !f.deleted && f.style != .None {
@@ -492,7 +484,13 @@ emit_json_facts :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node, ski
 }
 
 @(private = "file")
-emit_json_comment_fact :: proc(cx: ^Json_Compose_Cx, node: tape.Node_Index, f: edit.Fact_Override, head_anchor, val_hi: u64, skip_span := edit.Byte_Range{}) -> Edit_Error {
+func_nonneg_int :: #force_inline proc "contextless" (doc: ^tape.Document, node: tape.Node_Index) -> bool {
+	num, ok := tape.node_number(doc, node)
+	return ok && (num.kind == .Uint || (num.kind == .Int && i64(num.bits) >= 0))
+}
+
+@(private = "file")
+emit_json_comment_fact :: proc(cx: ^Json_Compose_Cx, node: tape.Node_Index, f: edit.Fact_Override, head_anchor, val_hi: u64, skip_span := edit.Byte_Range{}) -> edit.Error {
 	existing := edit.collect_base_facts(cx.doc, node, f.kind, cx.allocator) or_return
 	defer delete(existing)
 	if f.deleted || len(f.values) == 0 {
@@ -505,13 +503,14 @@ emit_json_comment_fact :: proc(cx: ^Json_Compose_Cx, node: tape.Node_Index, f: e
 		}
 		return nil
 	}
+	edit.validate_comment_lines(f.values, false) or_return
 
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	#partial switch f.kind {
 	case .Comment:
 		anchor := existing[0].lo if len(existing) > 0 else head_anchor
 		fol := edit.first_on_line(cx.src, anchor)
-		append_indented_comments(&buf, cx.spec, f, edit.line_indent(cx.src, head_anchor), "", cx.eol, fol, true, node) or_return
+		append_indented_comments(&buf, cx.spec, f, edit.line_indent(cx.src, head_anchor), "", cx.eol, fol, true) or_return
 		lo := edit.line_start(cx.src, anchor) if fol else anchor
 		hi := lo
 		if len(existing) > 0 {
@@ -537,9 +536,9 @@ emit_json_comment_fact :: proc(cx: ^Json_Compose_Cx, node: tape.Node_Index, f: e
 				append(&buf, ' ') or_return
 			}
 			if has_following || i + 1 < len(f.values) {
-				append_block_comment(&buf, v, f.padded, node) or_return
+				append_block_comment(&buf, v, f.padded) or_return
 			} else {
-				append_comment_line(&buf, cx.spec, v, f.padded, node) or_return
+				append_comment_line(&buf, cx.spec, v, f.padded) or_return
 			}
 		}
 		edit.push_splice(cx.splices, lo, hi, buf[:], node, full_rewalk = true) or_return
@@ -548,14 +547,25 @@ emit_json_comment_fact :: proc(cx: ^Json_Compose_Cx, node: tape.Node_Index, f: e
 		base_indent := edit.line_indent(cx.src, close_at)
 		unit := edit.default_indent_unit(cx.opts)
 		if len(existing) > 0 {
-			append_indented_comments(&buf, cx.spec, f, base_indent, unit, cx.eol, true, false, node) or_return
-			lo := edit.line_start(cx.src, existing[0].lo) if edit.first_on_line(cx.src, existing[0].lo) else existing[0].lo
-			edit.push_splice(cx.splices, lo, existing[len(existing) - 1].lo + u64(existing[len(existing) - 1].n), buf[:], node, full_rewalk = true) or_return
+			ex_hi := existing[len(existing) - 1].lo + u64(existing[len(existing) - 1].n)
+			fol := edit.first_on_line(cx.src, existing[0].lo)
+			after := edit.skip_hws(cx.src, ex_hi, u64(len(cx.src)))
+			has_following := !is_eol_at(cx.src, after, cx.spec)
+			if has_following {
+				for v, i in f.values {
+					if i > 0 { append(&buf, ' ') or_return }
+					append_block_comment(&buf, v, f.padded) or_return
+				}
+			} else {
+				append_indented_comments(&buf, cx.spec, f, base_indent, unit, cx.eol, fol, false) or_return
+			}
+			lo := edit.line_start(cx.src, existing[0].lo) if (fol && !has_following) else existing[0].lo
+			edit.push_splice(cx.splices, lo, ex_hi, buf[:], node, full_rewalk = true) or_return
 		} else {
 			if !edit.first_on_line(cx.src, close_at) {
 				append(&buf, cx.eol) or_return
 			}
-			append_indented_comments(&buf, cx.spec, f, base_indent, unit, cx.eol, true, true, node) or_return
+			append_indented_comments(&buf, cx.spec, f, base_indent, unit, cx.eol, true, true) or_return
 			ins_at := edit.line_start(cx.src, close_at) if edit.first_on_line(cx.src, close_at) else close_at
 			edit.push_splice(cx.splices, ins_at, ins_at, buf[:], node, full_rewalk = true) or_return
 		}

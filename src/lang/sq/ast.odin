@@ -63,10 +63,6 @@ Compile_Error :: struct {
 @(private)
 Builtin_Id :: enum u8 {
 	Invalid = 0,
-	Host_Input,
-	Host_Inputs,
-	Host_Args,
-	Host_Sources,
 	Trim,
 	Lower,
 	Upper,
@@ -273,7 +269,7 @@ BUILTIN_VARIADIC :: u8(255)
 Builtin_Meta :: struct {
 	name:     string,
 	min_args: u8,
-	max_args: u8, // 0 defaults to 1..1 for callable builtins (id > .Host_Sources); BUILTIN_VARIADIC is unbounded
+	max_args: u8, // 0 defaults to 1..1 for callable builtins (id > .Invalid); BUILTIN_VARIADIC is unbounded
 	result:   Category,
 	seq_mask: u8, // bit i: argument i accepts a Sequence
 	flags:    Builtin_Flags,
@@ -283,10 +279,6 @@ Builtin_Meta :: struct {
 @(private)
 BUILTINS := [Builtin_Id]Builtin_Meta {
 	.Invalid            = {},
-	.Host_Input         = {},
-	.Host_Inputs        = {result = .Sequence},
-	.Host_Args          = {},
-	.Host_Sources       = {},
 	.Trim               = {name = "trim", min_args = 1, max_args = 2},
 	.Lower              = {name = "lower"},
 	.Upper              = {name = "upper"},
@@ -354,9 +346,9 @@ BUILTINS := [Builtin_Id]Builtin_Meta {
 	.Css                = {name = "css", min_args = 2, max_args = 3, result = .Sequence},
 	.Xpath              = {name = "xpath", min_args = 2, max_args = 3, result = .Sequence},
 	.Jsonpath           = {name = "jsonpath", min_args = 2, max_args = 3, result = .Sequence},
-	.Decode             = {name = "decode", min_args = 2, max_args = 3},
-	.Try_Decode         = {name = "try_decode", min_args = 2, max_args = 3},
-	.Encode             = {name = "encode", min_args = 2, max_args = 3},
+	.Decode             = {name = "decode", min_args = 2, max_args = 2},
+	.Try_Decode         = {name = "try_decode", min_args = 2, max_args = 2},
+	.Encode             = {name = "encode", min_args = 2, max_args = 2},
 	.Parse              = {name = "parse", min_args = 2, max_args = 3},
 	.Try_Parse          = {name = "try_parse", min_args = 2, max_args = 3},
 	.Ltrim              = {name = "ltrim", min_args = 1, max_args = 2},
@@ -476,11 +468,16 @@ BUILTINS := [Builtin_Id]Builtin_Meta {
 @(private)
 builtin_meta :: #force_inline proc "contextless" (id: Builtin_Id) -> Builtin_Meta {
 	m := BUILTINS[id]
-	if m.max_args == 0 && id > .Host_Sources {
+	if m.max_args == 0 && id > .Invalid {
 		m.min_args = 1
 		m.max_args = 1
 	}
 	return m
+}
+
+@(private)
+builtin_arg_accepts_seq :: #force_inline proc "contextless" (meta: Builtin_Meta, i: int) -> bool {
+	return .Seq_Any in meta.flags || (i < 8 && ((meta.seq_mask >> u8(i)) & 1) != 0)
 }
 
 @(private)
@@ -832,6 +829,7 @@ Match_Arm :: struct {
 	guard:     ^Expr,
 	has_guard: bool,
 	body:      ^Expr,
+	body_type: ^Type_Expr,
 	offset:    int,
 }
 
@@ -1057,7 +1055,6 @@ Capture_Type :: enum u8 {
 @(private)
 Compiled_Pattern :: struct {
 	kind:          Pattern_Literal_Kind,
-	source:        string, // original pattern text (regex `\/` unescaped for regex literals)
 	flags_text:    string,
 	flags:         regex.Flags,
 	pattern:       string, // compiled Oniguruma expression (expanded for regex fragments, generated for globs)
@@ -1096,9 +1093,11 @@ Program :: struct {
 	source:          string,
 	slot_count:      int,
 	max_depth:       int,
-	uses_args:       bool,
-	uses_sources:    bool,
-	uses_facts:      bool,
+	uses_args:          bool,
+	uses_sources:       bool,
+	args_whole_used:    bool,
+	sources_whole_used: bool,
+	uses_facts:         bool,
 	uses_provenance:    bool,
 	referenced_args:    []string,
 	referenced_sources: []string,

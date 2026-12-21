@@ -160,7 +160,7 @@ validate_tree_stream_pass :: proc(
 		return {}, false, runtime.Allocator_Error.Out_Of_Memory, false, 0, 0
 	}
 
-	_, tok_err, _ := tokenize(src, &tree, on_token, start, from = from, in_foreign = tree.in_foreign, allocator = allocator, ctx = &tree.ctx)
+	tok_err := tokenize(src, &tree, on_token, start, from = from, in_foreign = tree.in_foreign, allocator = allocator, ctx = &tree.ctx)
 	if vs.steps_exceeded {
 		if vs.need_repass {
 			return {}, false, nil, true, vs.repass_table_lo, vs.repass_nth
@@ -358,44 +358,14 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 		parent := f.parent
 		parent_node := tree_node(t, parent)
 
-		from: u32
-		need_scan := true
-		if f.prev_child != 0 {
-			prev_node := tree_node(t, f.prev_child)
-			nxt := prev_node.next
-			if nxt == 0 {
-				when !EOF {
-					if still_open(t, parent, top, parent_node) {
-						break outer
-					}
-				}
-				need_scan = false
-			} else {
-				when !EOF {
-					parent_node.first = nxt
-					tree_node(t, nxt).prev = 0
-					dec_elem_count(t, parent, parent_node, false)
-					reclaim_elem_slot(t, f.prev_child, prev_node)
-				}
-				f.prev_child = 0
-				from = nxt
-			}
-		} else {
-			from = parent_node.first
+		from, need_scan, pause := stream_frame_begin(t, f, parent, parent_node, top, EOF)
+		if pause {
+			break outer
 		}
 
 		if need_scan {
 			for !s.steps_exceeded && !s.hold_exceeded && !t.oom {
-				end := from
-				end_node: ^Tree_Node
-				for end != 0 {
-					en := tree_node(t, end)
-					if en.kind == .Element {
-						end_node = en
-						break
-					}
-					end = en.next
-				}
+				end, end_node := stream_find_elem(t, from)
 
 				if end == 0 {
 					when !EOF {
@@ -403,15 +373,7 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 							// Reclaim leading non-element nodes (comments/PIs/doctypes/non-last text) to bound RAM.
 							if from != 0 {
 								stop := parent_node.last if (parent_node.last != 0 && tree_node(t, parent_node.last).kind == .Text) else 0
-								if from != stop {
-									reclaim_range(t, from, stop)
-									parent_node.first = stop
-									if stop != 0 {
-										tree_node(t, stop).prev = 0
-									} else {
-										parent_node.last = 0
-									}
-								}
+								stream_reclaim_before(t, parent_node, from, stop, tree_node(t, stop) if stop != 0 else nil)
 							}
 							break outer
 						}
@@ -427,13 +389,7 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 							}
 						}
 					}
-					when !EOF {
-						if from != 0 {
-							reclaim_range(t, from, 0)
-							parent_node.first = 0
-							parent_node.last = 0
-						}
-					}
+					when !EOF { stream_reclaim_before(t, parent_node, from, 0, nil) }
 					break
 				}
 
@@ -456,11 +412,7 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 								}
 							}
 						}
-						if from != end {
-							reclaim_range(t, from, end)
-							parent_node.first = end
-							end_node.prev = 0
-						}
+						stream_reclaim_before(t, parent_node, from, end, end_node)
 						s.has_hold = true
 						s.hold_table = end
 						s.hold_parent = parent
@@ -496,13 +448,7 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 						}
 					}
 				}
-				when !EOF {
-					if from != end {
-						reclaim_range(t, from, end)
-						parent_node.first = end
-						end_node.prev = 0
-					}
-				}
+				when !EOF { stream_reclaim_before(t, parent_node, from, end, end_node) }
 
 				if .Has_Elem in end_node.flags {
 					was_target := s.target_nth != 0 && !s.in_target_table && end_node.lo == s.target_table_lo && is_html(end_node, .Table)
@@ -523,31 +469,15 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 
 				// Leaf element (no element children; closed by `elem_barrier`).
 				when !EOF {
-					if end_node.first != 0 {
-						first := tree_node(t, end_node.first)
-						if end_node.first == end_node.last && first.kind == .Text && first.a == first.b {
-							reclaim_single_text(t, end_node, first)
-						} else {
-							reclaim_children(t, end, end_node)
-						}
-					}
+					reclaim_children_or_text(t, end, end_node)
 				}
-				nxt := end_node.next
-				if nxt != 0 {
-					when !EOF {
-						parent_node.first = nxt
-						tree_node(t, nxt).prev = 0
-						dec_elem_count(t, parent, parent_node, false)
-						reclaim_elem_slot(t, end, end_node)
-					}
+				nxt, has_next, lp := stream_leaf_advance(t, f, parent, parent_node, end, end_node, top, EOF)
+				if has_next {
 					from = nxt
 					continue
 				}
-				f.prev_child = end
-				when !EOF {
-					if still_open(t, parent, top, parent_node) {
-						break outer
-					}
+				if lp {
+					break outer
 				}
 				break
 			}

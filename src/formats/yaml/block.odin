@@ -35,7 +35,6 @@ Next :: enum u8 {
 	Seq_Entry,
 	Map_Entry,
 	Map_Value,
-	Flow,
 }
 
 @(private)
@@ -47,6 +46,22 @@ Block :: struct {
 	mode:     Entry,
 	key_done: bool,
 	inline:   Comment,
+}
+
+@(private = "file")
+peek_deeper_line :: proc(p: ^Parser, n: int, seq_same: bool) -> (deeper: bool, ok: bool) {
+	if comment_here(p) {
+		c := read_comment(p) or_return
+		push_comment(p, c) or_return
+	}
+	peek_next(p) or_return
+	l := p.nl
+	return l.kind == .Content && (l.ind > n || seq_same && l.ind == n && at_seq_entry(p)), true
+}
+
+@(private = "file")
+tab_at_entry :: #force_inline proc "contextless" (p: ^Parser, lo: u64) -> bool {
+	return p.nl.tab && lo == p.nl.pos || p.sep_tab
 }
 
 @(private)
@@ -61,14 +76,8 @@ parse_node :: proc(p: ^Parser, n: int, compact, seq_same: bool, role: tape.Role)
 	props: Props
 	parse_props(p, &props, false) or_return
 	if at_eol(p) || comment_here(p) {
-		if comment_here(p) {
-			c := read_comment(p) or_return
-			push_comment(p, c) or_return
-		}
-		peek_next(p) or_return
-		l := p.nl
-		if l.kind == .Content && (l.ind > n || seq_same && l.ind == n && at_seq_entry(p)) {
-			return parse_block_at(p, l.ind, n, role, &props, seq_same)
+		if peek_deeper_line(p, n, seq_same) or_return {
+			return parse_block_at(p, p.nl.ind, n, role, &props, seq_same)
 		}
 		emit_props(p, &props) or_return
 		return emit(p, empty_plain_token(after, role))
@@ -118,14 +127,8 @@ parse_block_at :: proc(p: ^Parser, ind_in, n: int, role: tape.Role, outer: ^Prop
 		parse_props(p, &inner, false) or_return
 		if !props_empty(&inner) && (at_eol(p) || comment_here(p)) {
 			props_merge(p, outer, &inner) or_return
-			if comment_here(p) {
-				c := read_comment(p) or_return
-				push_comment(p, c) or_return
-			}
-			peek_next(p) or_return
-			l := p.nl
-			if l.kind == .Content && (l.ind > n || seq_same && l.ind == n && at_seq_entry(p)) {
-				ind = l.ind
+			if peek_deeper_line(p, n, seq_same) or_return {
+				ind = p.nl.ind
 				continue
 			}
 			emit_props(p, outer) or_return
@@ -147,6 +150,35 @@ parse_block_scalar :: proc(p: ^Parser, n: int, role: tape.Role, props: ^Props) -
 	return emit(p, tape.Token{start, u32(p.pos - start), .String, role, spelling})
 }
 
+@(private = "file")
+plain_continues :: #force_inline proc "contextless" (p: ^Parser, stop: u64, ind: int) -> bool #no_bounds_check {
+	k := break_end(p, stop)
+	m := skip_spaces(p, k)
+	return m < u64(len(p.src)) && (int(m - k) > ind && p.src[m] != '#' || is_white(p.src[m]) || is_break(p.src[m]))
+}
+
+@(private)
+stage_scalar_key :: #force_inline proc(p: ^Parser, n: int, props: ^Props, flow: bool) -> (node_lo: u64, key_idx: int, lines, ok: bool) {
+	clear(&p.stage)
+	p.staging = true
+	emit_props(p, props) or_return
+	key_idx = len(p.stage)
+	node_lo = p.pos
+	lines = parse_scalar_node(p, n, .Value, flow, true) or_return
+	return node_lo, key_idx, lines, true
+}
+
+@(private)
+check_staged_key :: #force_inline proc(p: ^Parser, node_lo, line_ls: u64, lines: bool) -> bool {
+	if lines || p.ls != line_ls {
+		return fault(p, node_lo, .Bad_Char, .Multiline_Key)
+	}
+	if p.pos - node_lo > KEY_MAX {
+		return fault(p, node_lo, .Bad_Char, .Key_Too_Long)
+	}
+	return true
+}
+
 @(private)
 parse_inline_entry :: proc(p: ^Parser, n, ind: int, lo: u64, map_ok: bool, role: tape.Role, outer, inner: ^Props) -> bool #no_bounds_check {
 	c := at(p, p.pos)
@@ -155,7 +187,7 @@ parse_inline_entry :: proc(p: ^Parser, n, ind: int, lo: u64, map_ok: bool, role:
 	if map_ok && p.pos == lo && !p.staging && props_empty(outer) && props_empty(inner) && plain_lead(c) {
 		stop, last, eol, k_ascii := scan_plain_line(p, lo + 1, false) or_return
 		if !eol && stop < u64(len(p.src)) && p.src[stop] == ':' && stop - lo <= KEY_MAX {
-			if p.nl.tab && lo == p.nl.pos || p.sep_tab {
+			if tab_at_entry(p, lo) {
 				return fault(p, lo, .Bad_Char, .Tab_Indent)
 			}
 			enter(p) or_return
@@ -168,16 +200,8 @@ parse_inline_entry :: proc(p: ^Parser, n, ind: int, lo: u64, map_ok: bool, role:
 		}
 		if eol || (stop < u64(len(p.src)) && p.src[stop] == '#') {
 			single_line := true
-			if eol && stop < u64(len(p.src)) {
-				if n < 0 {
-					single_line = false
-				} else {
-					k := break_end(p, stop)
-					m := skip_spaces(p, k)
-					if m < u64(len(p.src)) && (int(m - k) > n && p.src[m] != '#' || is_white(p.src[m]) || is_break(p.src[m])) {
-						single_line = false
-					}
-				}
+			if eol && stop < u64(len(p.src)) && (n < 0 || plain_continues(p, stop, n)) {
+				single_line = false
 			}
 			if single_line {
 				vsp := tape.text_style_bits(.Plain) | (tape.SPELLING_ASCII if k_ascii else 0)
@@ -189,7 +213,7 @@ parse_inline_entry :: proc(p: ^Parser, n, ind: int, lo: u64, map_ok: bool, role:
 	}
 	if c == '[' || c == '{' {
 		if map_ok && flow_is_key(p, true) {
-			if p.nl.tab && lo == p.nl.pos || p.sep_tab {
+			if tab_at_entry(p, lo) {
 				return fault(p, lo, .Bad_Char, .Tab_Indent)
 			}
 			return open_map(p, ind, lo, role, outer, inner, .Flow_Key, 0)
@@ -204,33 +228,23 @@ parse_inline_entry :: proc(p: ^Parser, n, ind: int, lo: u64, map_ok: bool, role:
 	if map_ok && c == ':' && indicator_at(p, p.pos) && !props_empty(inner) {
 		return open_map(p, ind, lo, role, outer, inner, .Empty_Key, 0)
 	}
-	merged := outer^
 	if !map_ok {
 		if c == '*' && !props_empty(outer) {
 			return fault(p, p.pos, .Bad_Char, .Alias_Property)
 		}
+		merged := outer^
 		props_merge(p, &merged, inner) or_return
 		emit_props(p, &merged) or_return
 		parse_scalar_node(p, n, role, false, true) or_return
 		return finish_line(p, role != .Key)
 	}
 	line_ls := p.ls
-	clear(&p.stage)
-	p.staging = true
-	emit_props(p, inner) or_return
-	key_idx := len(p.stage)
-	node_lo := p.pos
-	lines := parse_scalar_node(p, n, .Value, false, true) or_return
+	node_lo, key_idx, lines := stage_scalar_key(p, n, inner, false) or_return
 	skip_ws(p)
 	if at(p, p.pos) == ':' && indicator_at(p, p.pos) {
-		if lines || p.ls != line_ls {
-			return fault(p, node_lo, .Bad_Char, .Multiline_Key)
-		}
-		if p.nl.tab && lo == p.nl.pos || p.sep_tab {
+		check_staged_key(p, node_lo, line_ls, lines) or_return
+		if tab_at_entry(p, lo) {
 			return fault(p, lo, .Bad_Char, .Tab_Indent)
-		}
-		if p.pos - node_lo > KEY_MAX {
-			return fault(p, node_lo, .Bad_Char, .Key_Too_Long)
 		}
 		return open_map(p, ind, lo, role, outer, inner, .Staged_Key, key_idx)
 	}
@@ -238,7 +252,12 @@ parse_inline_entry :: proc(p: ^Parser, n, ind: int, lo: u64, map_ok: bool, role:
 	if c == '*' && !props_empty(outer) {
 		return fault(p, node_lo, .Bad_Char, .Alias_Property)
 	}
-	props_merge(p, &merged, inner) or_return
+	if inner.tag.n != 0 && outer.tag.n != 0 {
+		return fault(p, inner.tag.lo, .Bad_Char, .Duplicate_Property)
+	}
+	if inner.anchor.n != 0 && outer.anchor.n != 0 {
+		return fault(p, inner.anchor.lo, .Bad_Char, .Duplicate_Property)
+	}
 	emit_props(p, outer) or_return
 	flush_stage(p, -1, role) or_return
 	return finish_line(p, role != .Key)
@@ -313,8 +332,16 @@ root_head :: proc(p: ^Parser, next_in: u64) -> int #no_bounds_check {
 	for i := len(p.pending) - 1; i >= 0; i -= 1 {
 		c := p.pending[i]
 		breaks := 0
-		for b in p.src[c.lo + u64(c.n):next_at] {
-			breaks += int(b == '\n')
+		seg := p.src[c.lo + u64(c.n):next_at]
+		for k := 0; k < len(seg); k += 1 {
+			if seg[k] == '\n' {
+				breaks += 1
+			} else if seg[k] == '\r' {
+				breaks += 1
+				if k + 1 < len(seg) && seg[k + 1] == '\n' {
+					k += 1
+				}
+			}
 		}
 		if breaks > 1 {
 			blank_head = i + 1
@@ -370,10 +397,6 @@ read_blocks :: proc(p: ^Parser) -> bool #no_bounds_check {
 		case .Map_Value:
 			p.next = .After
 			map_value(p, p.blocks[p.blocks_n - 1].ind) or_return
-		case .Flow:
-			p.next = .After
-			read_flow(p) or_return
-			flow_done(p) or_return
 		case .After:
 			if p.blocks_n == 0 {
 				return true
@@ -417,6 +440,7 @@ map_entry :: proc(p: ^Parser) -> bool #no_bounds_check {
 		}
 		emit_props(p, &key) or_return
 		if c := at(p, p.pos); c == '[' || c == '{' {
+			p.flow_key_lo, p.flow_key_ls = p.pos, p.ls
 			return parse_flow(p, ind, .Key, .Key)
 		}
 		start := p.pos
@@ -455,6 +479,9 @@ after_entry :: proc(p: ^Parser) -> bool #no_bounds_check {
 		peek_next(p) or_return
 		l := p.nl
 		if l.kind == .Content && l.ind == ind && at(p, p.pos) == ':' && indicator_at(p, p.pos) {
+			if l.tab {
+				return fault(p, p.pos, .Bad_Char, .Tab_Indent)
+			}
 			p.pos += 1
 			return parse_node(p, ind, true, true, .Value)
 		}
@@ -524,18 +551,8 @@ map_entry_after_colon :: #force_inline proc(p: ^Parser, ind: int, colon: u64) ->
 	switch c := src[v]; c {
 	case '\'', '"':
 		p.pos = v
-		spelling: u16
-		ok: bool
-		if c == '\'' {
-			spelling, ok = scan_single(p, ind)
-		} else {
-			spelling, ok = scan_double(p, ind)
-		}
-		if !ok {
-			return false
-		}
-		emit(p, tape.Token{v + 1, u32(p.pos - v - 2), .String, .Value, spelling}) or_return
-		return finish_line(p, true)
+		_, ok := parse_scalar_node(p, ind, .Value, false, true)
+		return ok && finish_line(p, true)
 	case:
 		if !plain_lead(c) {
 			p.next = .Map_Value
@@ -547,13 +564,9 @@ map_entry_after_colon :: #force_inline proc(p: ^Parser, ind: int, colon: u64) ->
 		p.next = .Map_Value
 		return true
 	}
-	if at_eol_val && stop < n {
-		k := break_end(p, stop)
-		m := skip_spaces(p, k)
-		if m < n && (int(m - k) > ind && src[m] != '#' || is_white(src[m]) || is_break(src[m])) {
-			p.next = .Map_Value
-			return true
-		}
+	if at_eol_val && stop < n && plain_continues(p, stop, ind) {
+		p.next = .Map_Value
+		return true
 	}
 	vsp := tape.text_style_bits(.Plain) | (tape.SPELLING_ASCII if v_ascii else 0)
 	emit(p, tape.Token{v, u32(end - v), .Plain, .Value, vsp}) or_return

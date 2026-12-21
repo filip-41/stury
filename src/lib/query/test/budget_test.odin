@@ -56,6 +56,42 @@ wide_document_tape_reads_count_against_heap_budget :: proc(t: ^testing.T) {
 	}
 	query.clear_error(h)
 
+	good := h.allocator
+	h.allocator = util.refusing_allocator()
+	n2 := query.length_of(h, unique)
+	failed := h.err.kind == .Memory
+	h.allocator = good
+	query.clear_error(h)
+	testing.expectf(t, n2 == 70 || failed, "length %d with no error", n2)
+
+	// C7: detach_borrowed surfaces .Memory when length_of fails on a wide borrowed .Node object.
+	if bdoc, berr := build_text(unique_text, allocator = h.allocator); berr == nil {
+		if bv, bs := query.document_value(h, bdoc, false); bs == .Ok {
+			h.limit = h.used
+			_, ds := query.detach_borrowed(h, bv)
+			testing.expect(t, ds == .Error && h.err.kind == .Memory)
+			query.clear_error(h)
+			h.limit = 0
+			query.release(h, bv)
+		}
+		tape.destroy_document(&bdoc)
+	}
+
+	// C1/C2/D2: max(u64) slab limit, negative-size counted alloc, size==0 & same-size resize.
+	h.limit = max(u64)
+	if blk, bs := query.alloc_block(h, 32); bs == .Ok {
+		query.give_back(h, blk, 32)
+	}
+	ha := query.heap_allocator(h)
+	_, neg_err := ha.procedure(ha.data, .Alloc, -1, 8, nil, 0)
+	testing.expect_value(t, neg_err, runtime.Allocator_Error.Out_Of_Memory)
+	raw_b, rerr := ha.procedure(ha.data, .Alloc, 16, 8, nil, 0)
+	testing.expect(t, rerr == nil && len(raw_b) == 16)
+	same_b, serr := ha.procedure(ha.data, .Resize, 16, 8, raw_data(raw_b), 16)
+	testing.expect(t, serr == nil && raw_data(same_b) == raw_data(raw_b))
+	zero_b, zerr := ha.procedure(ha.data, .Resize, 0, 8, raw_data(same_b), 16)
+	testing.expect(t, zerr == nil && zero_b == nil)
+
 	h.limit = 0
 	testing.expect_value(t, query.length_of(h, dupe), 3)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.None)

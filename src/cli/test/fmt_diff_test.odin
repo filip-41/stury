@@ -23,20 +23,18 @@ unified_diff_unit_hunks_context_and_eof :: proc(t: ^testing.T) {
 		return strings.to_string(sb)
 	}
 
-	// 1. Identical bytes produce empty diff.
-	{
-		d := run_udiff("a.json", "{\n  \"a\": 1\n}\n", "{\n  \"a\": 1\n}\n")
-		defer delete(d)
-		testing.expect_value(t, d, "")
-	}
-
-	// 2. Missing trailing newline is flagged with `\ No newline at end of file`.
-	{
-		d := run_udiff("a.json", `{"a":1}`, "{\n  \"a\": 1\n}\n")
-		defer delete(d)
-		want := "--- a.json\n+++ a.json\n@@ -1 +1,3 @@\n-{\"a\":1}\n\\ No newline at end of file\n+{\n+  \"a\": 1\n+}\n"
-		testing.expect_value(t, d, want)
-	}
+	// 1. Identical bytes empty; 2. Missing trailing newline flagged.
+	d1 := run_udiff("a.json", "{\n  \"a\": 1\n}\n", "{\n  \"a\": 1\n}\n"); defer delete(d1)
+	testing.expect_value(t, d1, "")
+	d2 := run_udiff("a.json", `{"a":1}`, "{\n  \"a\": 1\n}\n"); defer delete(d2)
+	testing.expect_value(t, d2, "--- a.json\n+++ a.json\n@@ -1 +1,3 @@\n-{\"a\":1}\n\\ No newline at end of file\n+{\n+  \"a\": 1\n+}\n")
+	// G257-F01: O(1)-memory streaming fallback (budget_bytes = 1) matches prefix/suffix/context.
+	sb := strings.builder_make(); defer strings.builder_destroy(&sb)
+	ss: cli.Out_Stream; cli.out_stream_init(&ss, strings.to_writer(&sb))
+	os2, ns2 := "1\n2\n3\n4\nX\n6\n7\n8\n9\n", "1\n2\n3\n4\nY\n6\n7\n8\n9\n"
+	testing.expect(t, cli.write_unified_diff(&ss, "b.txt", transmute([]u8)os2, transmute([]u8)ns2, false, context.allocator, budget_bytes = 1))
+	_ = cli.out_stream_flush(&ss)
+	testing.expect_value(t, strings.to_string(sb), "--- b.txt\n+++ b.txt\n@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-X\n+Y\n 6\n 7\n 8\n")
 
 	// 3. Two distant edits produce two separate hunks with 3 context lines each.
 	{
@@ -118,6 +116,15 @@ fmt_diff_cli_single_stdin_walk_check_and_guards :: proc(t: ^testing.T) {
 	{
 		rs := invoke_str({"fmt", "--diff", "-"}, `{"x":1,"y":2}`); defer run_out_destroy(&rs)
 		testing.expect_value(t, rs.code, 0)
+		// G217-F04: markdown body diff exits 1. G217-F02: --report json skips JSON5 fallback for NaN.
+		m1 := write_tmp_str(t, dir, "m1.md", "---\nt: 1\n---\nbody a\n"); defer delete(m1)
+		m2 := write_tmp_str(t, dir, "m2.md", "---\nt: 1\n---\nbody b\n"); defer delete(m2)
+		rm := invoke({"diff", m1, m2}); defer run_out_destroy(&rm)
+		testing.expect(t, rm.code == 1 && strings.contains(rm.stdout, "@body"), rm.stdout)
+		n1 := write_tmp_str(t, dir, "n1.yaml", "x: .nan\n"); defer delete(n1)
+		n2 := write_tmp_str(t, dir, "n2.yaml", "x: 1\n"); defer delete(n2)
+		rn := invoke({"diff", "--report", "json", n1, n2}); defer run_out_destroy(&rn)
+		testing.expect(t, rn.code == 1 && strings.contains(rn.stdout, `"old":null`) && !strings.contains(rn.stdout, "NaN"), rn.stdout)
 		testing.expect(t, strings.has_prefix(rs.stdout, "--- <stdin>\n+++ <stdin>\n@@ "), rs.stdout)
 		testing.expect(t, strings.contains(rs.stdout, "+  \"x\": 1,\n"), rs.stdout)
 	}

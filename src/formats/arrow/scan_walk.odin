@@ -18,6 +18,8 @@ Scan_Walk_Ctx :: struct {
 	info:             ^File_Info,
 	keep_cols:        []bool,
 	col_offs:         []Col_Offsets,
+	demand:           ^tape.Demand,
+	plan:             build.Columnar_Demand_Plan,
 	schema_tolerated: bool,
 }
 
@@ -29,6 +31,7 @@ scan_via_read_scan :: proc(
 	info: ^File_Info,
 	keep_cols: []bool,
 	col_offs: []Col_Offsets,
+	plan: build.Columnar_Demand_Plan,
 	schema_tolerated: bool,
 	read: tape.Read_Options,
 	opts: Options,
@@ -50,8 +53,22 @@ scan_via_read_scan :: proc(
 		lax_utf8 := .Invalid_Utf8 in opts.tolerate
 		tolerated := sctx.schema_tolerated
 
+		batch_hi := len(info.batches)
+		if !sctx.demand.deep && sctx.plan.row_hi < info.num_rows {
+			cur_row := i64(0)
+			batch_hi = 0
+			for &rb, bi in info.batches {
+				batch_hi = bi + 1
+				cur_row += rb.length
+				if cur_row > sctx.plan.row_hi {
+					break
+				}
+			}
+		}
+
 		steps := u64(0)
-		backing, owns_src, bdata, name_spans, berr := prepare_batches(src, info, col_offs, keep_cols, 0, len(info.batches), opts.budget, a, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps)
+		max_steps := opts.budget.steps
+		backing, owns_src, bdata, name_spans, berr := prepare_batches(src, info, col_offs, keep_cols, 0, batch_hi, opts.budget, a, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps)
 		if berr != nil {
 			return 0, berr, false
 		}
@@ -85,6 +102,13 @@ scan_via_read_scan :: proc(
 		if root_emit {
 			row_loop: for &bd in bdata {
 				for row in 0 ..< int(bd.length) {
+					if max_steps > 0 {
+						steps += 1
+						if steps > max_steps {
+							werr = tape.Exceeded{at = bd.body_offset, kind = .Steps}
+							break row_loop
+						}
+					}
 					row_mode, row_emit, row_scan_end, row_act := scan_open_container(h, &r, {kind = .Object, role = .Value}, root_mode)
 					act = row_act
 					if act == .Stop || act == .Rest { break row_loop }
@@ -94,7 +118,7 @@ scan_via_read_scan :: proc(
 						act = scan_emit_token(h, &r, {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(&fld)}, row_mode)
 						if act == .Stop || act == .Rest { break row_loop }
 						if !keep_cols[ci] {
-							// Unloaded column: key was emitted so Scanner counts it and closes the row as partial.
+							// Unloaded column: `scan_pass` counts the member and drops the dummy `.Null` when `act == .Next`.
 							if row_mode == .Scan && act != .Skip {
 								act = scan_emit_token(h, &r, {kind = .Null, role = .Value}, .Scan)
 								if act == .Stop || act == .Rest { break row_loop }
@@ -102,7 +126,7 @@ scan_via_read_scan :: proc(
 							continue
 						}
 						if row_mode == .Scan && act == .Skip { continue }
-						werr = feed_scanner_value(h, &r, &act, row_mode, backing, name_spans, &fld, &bd, col_offs[ci].node_lo, col_offs[ci].buf_lo, row, lax_utf8, &tolerated)
+						werr = feed_scanner_value(h, &r, &act, row_mode, backing, name_spans, &fld, &bd, col_offs[ci].node_lo, col_offs[ci].buf_lo, row, lax_utf8, &tolerated, &steps, max_steps)
 						if werr != nil || act == .Stop || act == .Rest { break row_loop }
 					}
 					act = scan_close_container(h, &r, row_mode, row_scan_end)
@@ -120,6 +144,8 @@ scan_via_read_scan :: proc(
 		info             = info,
 		keep_cols        = keep_cols,
 		col_offs         = col_offs,
+		demand           = demand,
+		plan             = plan,
 		schema_tolerated = schema_tolerated,
 	}
 	prev_user := context.user_ptr
@@ -154,19 +180,7 @@ scan_emit_token :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, tok:
 			return .Stop
 		}
 	}
-	if tok.role <= .Key && tok.kind != .End && uintptr(regs.a) >= hook.rooms_end(inner) {
-		if !hook.rooms_grow(inner, regs, tok.lo) {
-			return .Stop
-		}
-	}
-	r: hook.Regs
-	act: hook.Action
-	if mode == .Keep_Stubs {
-		r, act = hook.keeps_give(h, regs^, tok, true)
-	} else {
-		r, act = hook.keeps_give(h, regs^, tok, false)
-	}
-	regs^ = r
+	act, _ := hook.kept_emit(h, regs, tok, mode == .Keep_Stubs)
 	return act
 }
 
@@ -237,53 +251,62 @@ feed_scanner_value :: proc(
 	row: int,
 	lax_utf8: bool,
 	tolerated: ^bool,
+	steps: ^u64,
+	max_steps: u64,
 ) -> tape.Error {
+	if max_steps > 0 {
+		steps^ += 1
+		if steps^ > max_steps {
+			return tape.Exceeded{at = bd.body_offset, kind = .Steps}
+		}
+	}
 	#partial switch fld.kind {
 	case .List, .Large_List:
-		if row < 0 { return fault_at(bd.body_offset, .Bad_Batch) }
 		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
 			act^ = scan_emit_token(h, regs, {kind = .Null, role = .Value}, mode)
 			return nil
 		}
-		lo, hi, ook := read_list_offsets(backing, bd, fld, node_lo, buf_lo, row, fld.kind == .Large_List)
+		lo, hi: i64
+		ook: bool
+		if fld.kind == .Large_List {
+			lo, hi, ook = read_list_offsets(backing, bd, fld, node_lo, buf_lo, row, true)
+		} else {
+			lo, hi, ook = read_list_offsets(backing, bd, fld, node_lo, buf_lo, row, false)
+		}
 		if !ook { return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets) }
 		cm, emit, send_end, oact := scan_open_container(h, regs, {kind = .Array, role = .Value}, mode)
 		act^ = oact
 		if !emit { return nil }
 		for ei := int(lo); ei < int(hi); ei += 1 {
-			feed_scanner_value(h, regs, act, cm, backing, name_spans, &fld.children[0], bd, node_lo + 1, buf_lo + 2, ei, lax_utf8, tolerated) or_return
+			feed_scanner_value(h, regs, act, cm, backing, name_spans, &fld.children[0], bd, node_lo + 1, buf_lo + 2, ei, lax_utf8, tolerated, steps, max_steps) or_return
 			if act^ == .Stop || act^ == .Rest { return nil }
 		}
 		act^ = scan_close_container(h, regs, cm, send_end)
 		return nil
 	case .Fixed_Size_List:
-		if row < 0 { return fault_at(bd.body_offset, .Bad_Batch) }
 		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
 			act^ = scan_emit_token(h, regs, {kind = .Null, role = .Value}, mode)
 			return nil
 		}
-		lsz := i64(fld.bit_width)
-		if lsz < 0 || len(fld.children) != 1 || (lsz > 0 && (i64(row) >= max(i64) / lsz || (i64(row) + 1) * lsz > bd.nodes[node_lo + 1].length || (i64(row) + 1) * lsz > i64(max(int)))) {
+		base, end_i, fok := read_fixed_list_range(fld, bd, node_lo, row)
+		if !fok {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
 		cm, emit, send_end, oact := scan_open_container(h, regs, {kind = .Array, role = .Value}, mode)
 		act^ = oact
 		if !emit { return nil }
-		base := int(i64(row) * lsz)
-		end_i := int((i64(row) + 1) * lsz)
 		for ei in base ..< end_i {
-			feed_scanner_value(h, regs, act, cm, backing, name_spans, &fld.children[0], bd, node_lo + 1, buf_lo + 1, ei, lax_utf8, tolerated) or_return
+			feed_scanner_value(h, regs, act, cm, backing, name_spans, &fld.children[0], bd, node_lo + 1, buf_lo + 1, ei, lax_utf8, tolerated, steps, max_steps) or_return
 			if act^ == .Stop || act^ == .Rest { return nil }
 		}
 		act^ = scan_close_container(h, regs, cm, send_end)
 		return nil
 	case .Map:
-		if row < 0 { return fault_at(bd.body_offset, .Bad_Batch) }
 		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
 			act^ = scan_emit_token(h, regs, {kind = .Null, role = .Value}, mode)
 			return nil
 		}
-		lo, hi, ook := read_list_offsets(backing, bd, fld, node_lo, buf_lo, row)
+		lo, hi, ook := read_list_offsets(backing, bd, fld, node_lo, buf_lo, row, false)
 		if !ook { return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets) }
 		entries := &fld.children[0]
 		if map_is_string_keyed(fld) {
@@ -306,7 +329,7 @@ feed_scanner_value :: proc(
 				act^ = scan_emit_token(h, regs, kn_node, cm)
 				if act^ == .Stop || act^ == .Rest { return nil }
 				if cm != .Scan || act^ != .Skip {
-					feed_scanner_value(h, regs, act, cm, backing, name_spans, val_fld, bd, v_ni, v_bi, ei, lax_utf8, tolerated) or_return
+					feed_scanner_value(h, regs, act, cm, backing, name_spans, val_fld, bd, v_ni, v_bi, ei, lax_utf8, tolerated, steps, max_steps) or_return
 					if act^ == .Stop || act^ == .Rest { return nil }
 				}
 			}
@@ -317,7 +340,7 @@ feed_scanner_value :: proc(
 		act^ = oact
 		if !emit { return nil }
 		for ei := int(lo); ei < int(hi); ei += 1 {
-			feed_scanner_value(h, regs, act, cm, backing, name_spans, entries, bd, node_lo + 1, buf_lo + 2, ei, lax_utf8, tolerated) or_return
+			feed_scanner_value(h, regs, act, cm, backing, name_spans, entries, bd, node_lo + 1, buf_lo + 2, ei, lax_utf8, tolerated, steps, max_steps) or_return
 			if act^ == .Stop || act^ == .Rest { return nil }
 		}
 		act^ = scan_close_container(h, regs, cm, send_end)
@@ -337,7 +360,7 @@ feed_scanner_value :: proc(
 			act^ = scan_emit_token(h, regs, {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(&cf)}, cm)
 			if act^ == .Stop || act^ == .Rest { return nil }
 			if cm != .Scan || act^ != .Skip {
-				feed_scanner_value(h, regs, act, cm, backing, name_spans, &cf, bd, c_ni, c_bi, row, lax_utf8, tolerated) or_return
+				feed_scanner_value(h, regs, act, cm, backing, name_spans, &cf, bd, c_ni, c_bi, row, lax_utf8, tolerated, steps, max_steps) or_return
 				if act^ == .Stop || act^ == .Rest { return nil }
 			}
 			cn, cb := field_layout_counts_fast(&cf)

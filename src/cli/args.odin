@@ -6,6 +6,7 @@ import "core:strconv"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
@@ -176,6 +177,7 @@ Cli_Flag :: enum u8 {
 	Encoding_Lossy,
 	Fill_Merged,
 	Sq_Shadowing_Keywords,
+	Compress,
 }
 
 @(private)
@@ -257,7 +259,7 @@ Options :: struct {
 	dsv_in_set:        bool,
 	dsv_out_set:       bool,
 	format_assert:     bool,
-	no_formats:        schema.String_Formats,
+	no_formats:        rules.String_Formats,
 	ranges:            bool,
 	invalid:           bool,
 	comments:          bool,

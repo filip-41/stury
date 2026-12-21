@@ -2,6 +2,7 @@ package dsv
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -56,13 +57,18 @@ Opening :: enum u8 {
 	Next, // the empty and comment lines past the header
 }
 
+@(private = "file")
+piece_bind_lists :: proc "contextless" (s: ^Piece, lists: runtime.Allocator) {
+	s.keys.allocator, s.head.allocator, s.opened.allocator, s.names.allocator, s.steps_buf.allocator = lists, lists, lists, lists, lists
+}
+
 // The state of a read of a text in pieces, made at its first window, whose lists the read's own allocator holds.
 @(private)
 piece_open_state :: proc(p: ^tape.Pieces) -> (s: ^Piece, lists: runtime.Allocator, err: runtime.Allocator_Error) {
 	s = hook.piece_state(p, Piece) or_return
 	p.release = piece_free
 	lists = hook.piece_lists(p)
-	s.keys.allocator, s.head.allocator, s.opened.allocator, s.names.allocator, s.steps_buf.allocator = lists, lists, lists, lists, lists
+	piece_bind_lists(s, lists)
 	return
 }
 
@@ -89,27 +95,23 @@ piece_free :: proc(p: ^tape.Pieces) {
 }
 
 // Walks the window `src` of the text in pieces `opts.pieces` for hook `h` from its registers `regs`, and updates
-// `opts.pieces` (`more`, `at`, `keep`, `open`) for the next window. `head`, when given, is given the header's keys and
-// the most cells a record had. A window must start at or before `keep` and end at or after `at`, and the first window
-// must start the text. The first walk waits for a window that holds the bytes a text's opening needs: past a byte order
-// mark, and with comment lines before a header, the start of the record past the header, which says whether they are
-// the text's or its foot.
+// `opts.pieces` (`more`, `at`, `keep`, `open`) for the next window. A window must start at or before `keep` and end at
+// or after `at`, and the first window must start the text. The first walk waits for a window that holds the bytes a
+// text's opening needs: past a byte order mark, and with comment lines before a header, the start of the record past
+// the header, which says whether they are the text's or its foot.
 @(private)
-piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), head: ^Head) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	W :: Pass(S, H, true, C)
 	context = ctx^
 	p := opts.pieces
-	s, lists, serr := piece_open_state(p)
-	if serr != nil {
-		return 0, serr, false
+	s, text, to, berr := hook.piece_begin(p, Piece, piece_free, src)
+	if berr != nil {
+		return 0, berr, false
 	}
-	to, gap := tape.piece_window(p, src)
-	if gap != nil {
-		return 0, gap, false
-	}
+	lists := hook.piece_lists(p)
+	piece_bind_lists(s, lists)
 	po := options_resolved(S, opts)
-	text := tape.piece_src(src, p.from)
 	more := !p.last
 	// A build judges the header's repeats when it has built it. Another read judges them when a window first holds it.
 	refuse := refuses_dups(S, opts.dups) && !po.no_header && H != build.Rows_Builder
@@ -119,13 +121,14 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 			return 0, nil, false
 		}
 		if refuse {
-			if e := header_fault(text, S, po, lists); e != nil {
+			if e := header_fault(text, S, po, lists, opts.seed); e != nil {
 				p.more, p.open = false, nil
 				return 0, e, false
 			}
 		}
 		w, e := piece_memo_alloc(s, W, lists)
 		if e != nil {
+			p.more, p.open = false, nil
 			return 0, e, false
 		}
 		pass_start(w, int(to), h, po, opts.budget.steps)
@@ -139,9 +142,6 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 		w.rooms = hook.rooms_end(h)
 	}
 	w.keys = s.keys[:]
-	when .Walk in C {
-		h.walk = w
-	}
 	r: hook.Walk_Result
 	when H == hook.No_Hooks {
 		if w.in_header && !s.started && po.limit >= RECORD_DEPTH && u64(len(text)) <= u64(max(u32)) {
@@ -162,16 +162,11 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	} else {
 		r = steps_ended(w, run(w, text, 0, po, regs, on))
 	}
-	when .Walk in C {
-		h.walk = nil
-	}
 	s.started = true
 	s.headed, s.widest = !po.no_header && !w.in_header, w.widest
-	if head != nil {
-		head.keys, head.widest = s.keys[:], w.widest
-	}
 	if !po.no_header && !w.in_header && len(s.head) == 0 && len(s.keys) > 0 {
 		if e := piece_hold_head(s, text); e != nil {
+			p.more, p.open = false, nil
 			return 0, e, w.tolerated
 		}
 	}
@@ -183,6 +178,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	s.regs = regs^
 	p.more, p.at, p.keep = true, to, piece_keep(w)
 	if e := piece_open(p, s, w, text); e != nil {
+		p.more, p.open = false, nil
 		return 0, e, w.tolerated
 	}
 	return 0, nil, w.tolerated
@@ -207,7 +203,7 @@ piece_starts :: proc "contextless" (s: ^Piece, src: []u8, to: u64, $S: Spec, p: 
 	}
 	f := &s.frame
 	if s.opening == .Text {
-		f.i, s.opening = int(text_start(src, 0)), .Header
+		f.i, s.opening = int(spell.text_start(src, 0)), .Header
 	}
 	if s.opening == .Header {
 		if !record_start_on(src, f, p.comment, true) {
@@ -240,7 +236,7 @@ piece_keep :: proc "contextless" (w: ^Pass($S, $H, $LAX, $C)) -> u64 {
 @(private = "file", cold)
 piece_hold_head :: proc(s: ^Piece, text: []u8) -> runtime.Allocator_Error {
 	first, last := s.keys[0], s.keys[len(s.keys) - 1]
-	_, tail := quotes(text, last)
+	_, tail := tape.bounds_quoted(text, last)
 	lo, hi := key_start(text, first), last.lo + u64(last.n) + u64(tail)
 	resize(&s.head, int(hi - lo)) or_return
 	copy(s.head[:], text[lo:hi])
@@ -263,16 +259,17 @@ piece_keys :: proc "contextless" (p: ^tape.Pieces, text: []u8) -> []u8 {
 // header, at the key of the cell being read.
 @(private = "file")
 piece_open :: proc(p: ^tape.Pieces, s: ^Piece, w: ^Pass($S, $H, $LAX, $C), text: []u8) -> runtime.Allocator_Error {
+	keys_src := piece_keys(p, text)
 	clear(&s.opened)
 	append(&s.opened, hook.Open_Level{key = {kind = .End}, count = s.records, name = -1}) or_return
 	if w.open && !w.in_header {
 		lv := hook.Open_Level{key = {kind = .End}, count = u64(w.cells), object = !w.p.no_header, name = -1}
 		if lv.object {
-			lv.key = column_key(piece_keys(p, text), w.keys, w.cells, S)
+			lv.key = column_key(keys_src, w.keys, w.cells, S)
 		}
 		append(&s.opened, lv) or_return
 	}
-	return hook.piece_path(p, piece_keys(p, text), &FORMATS[S])
+	return hook.piece_path(p, keys_src, &FORMATS[S])
 }
 
 // Appends header key `t` to the keys of a walk in pieces, in the list's own allocator. False when the list cannot grow.
@@ -354,7 +351,7 @@ piece_count_record :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $
 @(private)
 validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk :: proc(src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, ctx, hook.no_hook, nil)
+		return piece_read(src, S, opts, h, regs, ctx, hook.no_hook)
 	}
 	return build.read_validate_pieces(src, &FORMATS[S], opts, allocator, Piece, walk)
 }
@@ -362,20 +359,14 @@ validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.A
 @(private)
 build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	walk :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		head: Head
-		root_close, err, tolerated := piece_read(src, S, opts, build.rows_of(h), regs, ctx, build.builder_hook_rows, &head)
-		if err == nil && !opts.pieces.more && len(head.keys) > 0 {
-			s := (^Piece)(opts.pieces.state)
-			head_src := tape.piece_src(s.head[:], s.head_lo) if s != nil && len(s.head) > 0 else h.doc.src
-			err = store_header(h, a, head, head_src, S)
+		root_close, err, tolerated := piece_read(src, S, opts, build.rows_of(h), regs, ctx, build.builder_hook_rows)
+		s := (^Piece)(opts.pieces.state)
+		if err == nil && !opts.pieces.more && len(s.keys) > 0 {
+			err = store_header(h, a, {keys = s.keys[:], widest = s.widest}, piece_keys(opts.pieces, h.doc.src), S)
 		}
-		if s := (^Piece)(opts.pieces.state); err != nil && s != nil && len(s.head) > 0 {
-			head_end := int(s.head_lo) + len(s.head)
-			if s.head[len(s.head) - 1] == '\n' {
-				head_end -= 1
-			}
+		if err != nil && s != nil && len(s.head) > 0 {
 			po := options_resolved(S, opts)
-			err = repeat_first(err, tape.piece_src(s.head[:], s.head_lo), S, po, head.keys, opts, a, head_end)
+			err = repeat_first(err, tape.piece_src(s.head[:], s.head_lo), S, po, s.keys[:], opts, a, int(s.head_lo) + len(s.head))
 		}
 		return root_close, err, tolerated
 	}
@@ -390,8 +381,7 @@ table_so_far :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) -> 
 		return nil
 	}
 	s := (^Piece)(opts.pieces.state)
-	head_src := tape.piece_src(s.head[:], s.head_lo) if s != nil && len(s.head) > 0 else doc.src
-	return attach_and_finish_table(doc, s.keys[:] if s.headed else nil, s.widest, head_src, opts, true)
+	return attach_and_finish_table(doc, s.keys[:] if s.headed else nil, s.widest, piece_keys(opts.pieces, doc.src), opts, true)
 }
 
 @(private)
@@ -402,7 +392,12 @@ scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_O
 		// A window ends between two blocks, never between a key and its value, so the scan passes a member no step
 		// takes at its key, as it does in a whole text.
 		h.key_skips = !h.facts
-		root_close, err, tolerated := piece_read(src, S, opts, h, regs, ctx, build.scanner_columns_hook, nil)
+		root_close, err, tolerated := piece_read(src, S, opts, h, regs, ctx, build.scanner_columns_hook)
+		if err == nil {
+			if aerr := attach_scan_options(h, S, opts, a, ctx); aerr != nil {
+				err = aerr
+			}
+		}
 		if s := (^Piece)(p.state); s != nil && len(s.head) > 0 {
 			h.head = {s.head_lo, s.head_lo + u64(len(s.head))}
 		}

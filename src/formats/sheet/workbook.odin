@@ -266,48 +266,27 @@ col_index_to_letters :: proc "contextless" (col: int, buf: []u8) -> string {
 @(private)
 parse_cell_ref :: proc "contextless" (ref: string) -> (col: int, row: u64, ok: bool) #no_bounds_check {
 	n := len(ref)
-	if n < 2 {
-		return 0, 0, false
-	}
+	if n < 2 { return 0, 0, false }
 	i := 0
 	acc := 0
 	for i < n {
 		c := ref[i]
-		if c >= 'a' && c <= 'z' {
-			c -= 'a' - 'A'
-		}
-		if c < 'A' || c > 'Z' {
-			break
-		}
-		if i >= 3 {
-			return 0, 0, false
-		}
+		if c >= 'a' && c <= 'z' { c -= 'a' - 'A' }
+		if c < 'A' || c > 'Z' { break }
+		if i >= 3 { return 0, 0, false }
 		acc = acc * 26 + int(c - 'A' + 1)
 		i += 1
 	}
-	if i == 0 || i >= n {
-		return 0, 0, false
-	}
+	if i == 0 || i >= n { return 0, 0, false }
 	racc := u64(0)
 	for j in i ..< n {
 		c := ref[j]
-		if c < '0' || c > '9' {
-			return 0, 0, false
-		}
+		if c < '0' || c > '9' { return 0, 0, false }
 		d := u64(c - '0')
-		if racc <= (max(u64) - d) / 10 {
-			racc = racc * 10 + d
-		} else {
-			racc = max(u64)
-		}
-	}
-	if racc == 0 {
-		return 0, 0, false
+		if racc <= (max(u64) - d) / 10 { racc = racc * 10 + d } else { racc = max(u64) }
 	}
 	col = acc - 1
-	if col < 0 || col >= MAX_SHEET_COLS {
-		return 0, 0, false
-	}
+	if racc == 0 || col < 0 || col >= MAX_SHEET_COLS { return 0, 0, false }
 	return col, racc, true
 }
 
@@ -408,76 +387,35 @@ parse_sheet_number :: proc(raw: string) -> (cell: Cell, ok: bool) #no_bounds_che
 }
 
 @(private = "file")
-decode_strict_float :: proc(b: []u8) -> (val: f64, ok: bool) {
-	num, valid := spell.number_strict(b, 0, u64(len(b)))
-	if !valid {
-		return 0, false
-	}
-	switch num.kind {
-	case .Int:   return f64(i64(num.bits)), true
-	case .Uint:  return f64(num.bits), true
-	case .Float:
-		fv := transmute(f64)num.bits
-		if math.is_nan(fv) || math.is_inf(fv, 0) {
-			return 0, false
-		}
-		return fv, true
-	case .Wide:
-		fv, fok := strconv.parse_f64(string(b))
-		if !fok || math.is_nan(fv) || math.is_inf(fv, 0) {
-			return 0, false
-		}
-		return fv, true
-	}
-	return 0, false
-}
-
-@(private = "file")
 parse_float_text :: proc(s: string) -> (val: f64, ok: bool) {
-	b := transmute([]u8)s
-	if fv, fok := decode_strict_float(b); fok {
-		return fv, true
-	}
-	// Normalize non-JSON spreadsheet forms like `.5`, `-.5`, `5.`, or `01.5`.
-	buf: [128]u8
-	if len(s) == 0 || len(s) > len(buf) - 4 {
+	if len(s) == 0 {
 		return 0, false
 	}
-	dots := 0
-	for c in b {
-		if c == '.' {
-			dots += 1
-			if dots > 1 {
-				return 0, false
+	if num, valid := spell.number_strict(transmute([]u8)s, 0, u64(len(s))); valid {
+		switch num.kind {
+		case .Int:   return f64(i64(num.bits)), true
+		case .Uint:  return f64(num.bits), true
+		case .Float:
+			fv := transmute(f64)num.bits
+			if !math.is_nan(fv) && !math.is_inf(fv, 0) {
+				return fv, true
 			}
+			return 0, false
+		case .Wide:
 		}
 	}
-	w := 0
-	i := 0
-	if s[0] == '-' {
-		buf[0] = '-'
-		w = 1
-		i = 1
-	}
-	for i + 1 < len(s) && s[i] == '0' && s[i + 1] >= '0' && s[i + 1] <= '9' {
-		i += 1
-	}
-	if i < len(s) && s[i] == '.' {
-		buf[w] = '0'
-		w += 1
-	}
-	for i < len(s) {
-		if w + 2 > len(buf) { return 0, false }
-		c := s[i]
-		buf[w] = c
-		w += 1
-		i += 1
-		if c == '.' && (i >= len(s) || s[i] < '0' || s[i] > '9') {
-			buf[w] = '0'
-			w += 1
+	// Reject underscores, hex floats, NaN/Inf, and leading/trailing whitespace that `strconv.parse_f64` accepts.
+	for c in transmute([]u8)s {
+		switch c {
+		case '0'..='9', '.', '-', '+', 'e', 'E':
+		case: return 0, false
 		}
 	}
-	return decode_strict_float(buf[:w])
+	fv, fok := strconv.parse_f64(s)
+	if !fok || math.is_nan(fv) || math.is_inf(fv, 0) {
+		return 0, false
+	}
+	return fv, true
 }
 
 @(private, require_results)

@@ -59,7 +59,7 @@ piece_free :: proc(p: ^tape.Pieces) {
 // `opts.pieces` (`more`, `at`, `keep`, `open`) for the next window. A window must start at or before `keep` and end at
 // or after `at`, and the first window must start the text.
 @(private)
-piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	hook.check(H)
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	p := opts.pieces
@@ -101,6 +101,9 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	w.in_subset, w.in_stored = false, false
 	if w.dtd != nil {
 		w.dtd.src, w.dtd.grab.ctx = text, ctx
+		if w.expansion == 0 {
+			w.dtd.limit = max(w.dtd.limit, tape.default_expansion(u64(len(text))))
+		}
 	}
 	if w.ascii_encoding && len(src) > 0 && !bytes_all_ascii(raw_data(src), raw_data(src)[len(src):]) {
 		non_at := p.from
@@ -118,7 +121,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	}
 	s.pause.end, s.pause.more = base[to:], !p.last
 	if s.pause.place == .Prolog && !p.last {
-		units_frame(&s.pause.units, base, to, true)
+		units_frame(&s.pause.units, base, to, true, p.from)
 		if !s.pause.units.rooted {
 			p.more, p.at, p.keep, p.open = true, to, 0, nil
 			return 0, nil, false
@@ -282,7 +285,7 @@ ns_own :: proc "contextless" (w: ^Walk($H, $LAX)) -> bool {
 @(private)
 validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk :: proc(src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, a, ctx, hook.no_hook)
+		return piece_read(src, S, opts, h, regs, ctx, hook.no_hook)
 	}
 	return build.read_validate_pieces(src, &FORMATS[S], opts, allocator, Piece, walk)
 }
@@ -290,7 +293,7 @@ validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.A
 @(private)
 build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	walk :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, a, ctx, build.builder_hook_facts)
+		return piece_read(src, S, opts, h, regs, ctx, build.builder_hook_facts)
 	}
 	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, build_finish)
 }
@@ -302,7 +305,7 @@ scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_O
 	// member at its key.
 	walk :: proc(src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		h.scattered = true
-		return piece_read(src, S, opts, h, regs, a, ctx, build.scanner_hook)
+		return piece_read(src, S, opts, h, regs, ctx, build.scanner_hook)
 	}
 	doc, err := build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk)
 	if err == nil {

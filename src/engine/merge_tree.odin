@@ -76,24 +76,15 @@ collect_obj_entries :: proc(
 	}
 	defer tape.destroy_children(&ch)
 
-	scratch: [128]u8 = ---
 	for i := 0; ; i += 1 {
 		kn, vn, np := tape.next_child(r, &ch)
 		if np != .Found {
 			break
 		}
 		key_tok := doc.nodes[kn] if kn != tape.NO_NODE else tape.cell_key(r, ch)
-		ks, kown, st := tape.decode_text(doc, key_tok, scratch[:], alloc)
-		if st == .Out_Of_Memory {
-			return nil, nil, false, .Out_Of_Memory
-		}
-		key_copy: string
-		if len(kown) > 0 {
-			key_copy = string(kown)
-		} else if len(ks) > 0 {
-			buf := make([]u8, len(ks), alloc) or_return
-			copy(buf, ks)
-			key_copy = string(buf)
+		key_copy, kok := decode_token_owned(doc, key_tok, alloc) or_return
+		if !kok {
+			has_dup = true
 		}
 		if _, dup := by_key[key_copy]; dup {
 			has_dup = true
@@ -308,32 +299,23 @@ collect_attr_map :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runt
 		return m, nil
 	}
 	facts := tape.facts_of(doc, node)
-	scratch: [128]u8 = ---
 	for f in facts {
 		if f.kind != .Attribute { continue }
 		name_tok, val_tok := tape.attribute(doc, f)
-		ns, nown, nst := tape.decode_text(doc, name_tok, scratch[:], alloc)
-		if nst == .Out_Of_Memory { return nil, .Out_Of_Memory }
-		nk: string
-		if len(nown) > 0 {
-			nk = string(nown)
-		} else {
-			nb := make([]u8, len(ns), alloc) or_return
-			copy(nb, ns)
-			nk = string(nb)
-		}
-		vs, vown, vst := tape.decode_text(doc, val_tok, scratch[:], alloc)
-		if vst == .Out_Of_Memory {
+		nk, nok := decode_token_owned(doc, name_tok, alloc) or_return
+		if !nok {
 			delete(nk, alloc)
-			return nil, .Out_Of_Memory
+			continue
 		}
-		vv: string
-		if len(vown) > 0 {
-			vv = string(vown)
-		} else if len(vs) > 0 {
-			vb := make([]u8, len(vs), alloc) or_return
-			copy(vb, vs)
-			vv = string(vb)
+		vv, vok, verr := decode_token_owned(doc, val_tok, alloc)
+		if verr != nil {
+			delete(nk, alloc)
+			return nil, verr
+		}
+		if !vok {
+			delete(nk, alloc)
+			delete(vv, alloc)
+			continue
 		}
 		if old_v, exists := m[nk]; exists {
 			delete(old_v, alloc)
@@ -381,16 +363,7 @@ merge_node_facts :: proc(cx: ^Merge_Cx, nb, no, nt: tape.Node_Index, ov_h: edit.
 				if (ho == ht && ov == tv) || (hb == ht && bv == tv) {
 					continue
 				}
-				if hb == ho && bv == ov {
-					if !ht {
-						edit.del_fact(cx.ov, ov_h, .Attribute, attr = k) or_return
-					} else {
-						vals := [1]string{tv}
-						edit.set_fact(cx.ov, ov_h, .Attribute, vals[:], attr = k, padded = false) or_return
-					}
-					continue
-				}
-				if cx.opts.strategy == .Theirs {
+				if (hb == ho && bv == ov) || cx.opts.strategy == .Theirs {
 					if !ht {
 						edit.del_fact(cx.ov, ov_h, .Attribute, attr = k) or_return
 					} else {
@@ -404,26 +377,25 @@ merge_node_facts :: proc(cx: ^Merge_Cx, nb, no, nt: tape.Node_Index, ov_h: edit.
 		}
 	}
 
-	// 2. Always merge YAML `.Tag` and CBOR `.Tag_Number`.
-	for fk in ([?]tape.Fact_Kind{.Tag, .Tag_Number}) {
-		if fk == .Tag_Number {
-			get_tn :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: i64, ok: bool) {
-				if doc == nil || node == tape.NO_NODE || uint(node) >= uint(len(doc.nodes)) {
-					return 0, false
-				}
-				for f in tape.facts_of(doc, node) {
-					if f.kind == .Tag_Number {
-						if fn, fok := tape.fact_number(doc, f); fok && (fn.kind == .Int || fn.kind == .Uint) {
-							return i64(fn.bits), true
-						}
-					}
-				}
+	// 2. Always merge CBOR `.Tag_Number`.
+	{
+		get_tn :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: i64, ok: bool) {
+			if doc == nil || node == tape.NO_NODE || uint(node) >= uint(len(doc.nodes)) {
 				return 0, false
 			}
-			bv, hb := get_tn(cx.base, nb)
-			ov, ho := get_tn(cx.ours, no)
-			tv, ht := get_tn(cx.theirs, nt)
-			if (ho == ht && ov == tv) || (hb == ht && bv == tv) { continue }
+			for f in tape.facts_of(doc, node) {
+				if f.kind == .Tag_Number {
+					if fn, fok := tape.fact_number(doc, f); fok && (fn.kind == .Int || fn.kind == .Uint) {
+						return i64(fn.bits), true
+					}
+				}
+			}
+			return 0, false
+		}
+		bv, hb := get_tn(cx.base, nb)
+		ov, ho := get_tn(cx.ours, no)
+		tv, ht := get_tn(cx.theirs, nt)
+		if !((ho == ht && ov == tv) || (hb == ht && bv == tv)) {
 			if (hb == ho && bv == ov) || cx.opts.strategy == .Theirs {
 				if !ht {
 					edit.del_fact(cx.ov, ov_h, .Tag_Number) or_return
@@ -433,40 +405,19 @@ merge_node_facts :: proc(cx: ^Merge_Cx, nb, no, nt: tape.Node_Index, ov_h: edit.
 			} else if cx.opts.strategy == .Marker {
 				record_conflict(cx, .Fact_Conflict, "both sides modified tag number", nb, no, nt) or_return
 			}
-			continue
 		}
+	}
+
+	// 3. Always merge YAML `.Tag`; merge comment facts only when `opts.facts` is enabled.
+	fact_kinds := [?]tape.Fact_Kind{.Tag, .Comment, .Comment_Inline, .Comment_Foot}
+	limit := len(fact_kinds) if cx.opts.facts else 1
+	for fk in fact_kinds[:limit] {
 		sb := collect_fact_text(cx.base, nb, fk, cx.alloc) or_return
 		defer delete(sb, cx.alloc)
 		so := collect_fact_text(cx.ours, no, fk, cx.alloc) or_return
 		defer delete(so, cx.alloc)
 		st := collect_fact_text(cx.theirs, nt, fk, cx.alloc) or_return
 		defer delete(st, cx.alloc)
-		if so == st || sb == st { continue }
-		if sb == so || cx.opts.strategy == .Theirs {
-			if len(st) == 0 {
-				edit.del_fact(cx.ov, ov_h, fk) or_return
-			} else {
-				lines := split_fact_lines(st, cx.alloc) or_return
-				defer delete(lines, cx.alloc)
-				edit.set_fact(cx.ov, ov_h, fk, lines, padded = false) or_return
-			}
-		} else if cx.opts.strategy == .Marker {
-			record_conflict(cx, .Fact_Conflict, "both sides modified tag fact", nb, no, nt) or_return
-		}
-	}
-
-	// 3. Comment facts are merged only when `opts.facts` is enabled.
-	if !cx.opts.facts {
-		return nil
-	}
-	for fk in ([?]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot}) {
-		sb := collect_fact_text(cx.base, nb, fk, cx.alloc) or_return
-		defer delete(sb, cx.alloc)
-		so := collect_fact_text(cx.ours, no, fk, cx.alloc) or_return
-		defer delete(so, cx.alloc)
-		st := collect_fact_text(cx.theirs, nt, fk, cx.alloc) or_return
-		defer delete(st, cx.alloc)
-
 		if so == st || sb == st {
 			continue
 		}
@@ -476,12 +427,11 @@ merge_node_facts :: proc(cx: ^Merge_Cx, nb, no, nt: tape.Node_Index, ov_h: edit.
 			} else {
 				lines := split_fact_lines(st, cx.alloc) or_return
 				defer delete(lines, cx.alloc)
-				edit.set_fact(cx.ov, ov_h, fk, lines, padded = true) or_return
+				edit.set_fact(cx.ov, ov_h, fk, lines, padded = fk != .Tag) or_return
 			}
-			continue
-		}
-		if cx.opts.strategy == .Marker {
-			record_conflict(cx, .Fact_Conflict, "both sides modified comment fact", nb, no, nt) or_return
+		} else if cx.opts.strategy == .Marker {
+			msg := "both sides modified tag fact" if fk == .Tag else "both sides modified comment fact"
+			record_conflict(cx, .Fact_Conflict, msg, nb, no, nt) or_return
 		}
 	}
 	return nil
@@ -751,20 +701,7 @@ decode_elem_key :: proc(doc: ^tape.Document, r: tape.Reader, elem: tape.Node_Ind
 	if p != .Found || uint(vn) >= uint(len(doc.nodes)) || doc.nodes[vn].kind >= .Array {
 		return "", false, nil
 	}
-	scratch: [128]u8 = ---
-	s, own, st := tape.decode_text(doc, doc.nodes[vn], scratch[:], alloc)
-	if st == .Out_Of_Memory {
-		return "", false, .Out_Of_Memory
-	}
-	if st != .Ok {
-		return "", false, nil
-	}
-	if len(own) > 0 {
-		return string(own), true, nil
-	}
-	buf := make([]u8, len(s), alloc) or_return
-	copy(buf, s)
-	return string(buf), true, nil
+	return decode_token_owned(doc, doc.nodes[vn], alloc)
 }
 
 // Applies deletions and insertions to an array overlay while tracking post-edit indices so
@@ -814,11 +751,10 @@ apply_array_edits_and_remap :: proc(
 	}
 
 	// 2. Group insertions by slot in ascending slot order (preserving relative order within each slot).
-	added_before := make([]int, orig_len + 1, cx.alloc) or_return
-	defer delete(added_before, cx.alloc)
+	added_after := make([]int, orig_len + 1, cx.alloc) or_return
+	defer delete(added_after, cx.alloc)
 	inserted_so_far := 0
 	for s in 0 ..= orig_len {
-		added_before[s] = inserted_so_far
 		for k in 0 ..< len(ins_at) {
 			norm := ins_at[k] if (ins_at[k] >= 0 && ins_at[k] <= orig_len) else orig_len
 			if norm == s {
@@ -827,6 +763,7 @@ apply_array_edits_and_remap :: proc(
 				inserted_so_far += 1
 			}
 		}
+		added_after[s] = inserted_so_far
 	}
 
 	// 3. Remap every conflict recorded inside this array from pre-edit `ours` index to post-edit index.
@@ -839,7 +776,7 @@ apply_array_edits_and_remap :: proc(
 			oi := int(idx_step)
 			if oi >= 0 && oi < orig_len && post_idx[oi] >= 0 {
 				// Surviving element shifted down by earlier deletions and up by insertions at slots <= oi.
-				final_i := post_idx[oi] + added_before[oi]
+				final_i := post_idx[oi] + added_after[oi]
 				tc.steps[arr_step_idx] = tape.Step(tape.Index(final_i))
 			}
 		}
@@ -960,7 +897,7 @@ merge_keyed_arrays :: proc(
 			defer pop(&cx.steps)
 			ch := edit.handle_for_base(cx.ov, oe[o_idx], ov_h) or_return
 			merge_node_facts(cx, tape.NO_NODE, oe[o_idx], it.node, ch) or_return
-			if ot_eq { continue }
+			if ot_eq && !cx.has_comment_facts { continue }
 			merge_objects(cx, tape.NO_NODE, oe[o_idx], it.node, ch, depth + 1) or_return
 			continue
 		}

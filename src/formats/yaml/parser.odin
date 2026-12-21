@@ -1,6 +1,9 @@
 package yaml
 
+import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -51,54 +54,38 @@ Line_Kind :: enum u8 {
 
 @(private)
 Line :: struct {
-	kind: Line_Kind,
-	ind:  int,
 	pos:  u64,
+	ind:  int,
+	kind: Line_Kind,
 	tab:  bool,
 }
 
 @(private)
-INLINE_BLOCKS :: 16
-@(private)
-INLINE_FLOWS :: 8
-
-@(private)
-Parser :: struct {
-	using state: Parser_State,
-	stage:       [dynamic]tape.Token,
-	pending:     [dynamic]Comment,
-	anchors:     [dynamic]Anchor,
-	names:       map[string]int,
-	indexed:     int,
-	log:         [dynamic]tape.Token,
-	open:        [dynamic]Open_Anchor,
-	handles:     [dynamic]Tag_Handle,
-	merges:      [dynamic]tape.Token,
-	merge_runs:  [dynamic]Merge_Run,
-	blocks:      [^]Block,
-	blocks_n:    int,
-	blocks_held: int,
-	flows:       [^]Flow,
-	flows_n:     int,
-	flows_held:  int,
-	keys:        Key_Table,
+Parser_Cfg :: struct {
+	src:                []u8,
+	lo:                 u64,
+	depth:              u32,
+	expansion:          u64,
+	mem_limit:          u64,
+	seed:               u64,
+	scratch:            runtime.Allocator,
+	sink:               Token_Sink,
+	sink_data:          rawptr,
+	inline_blocks:      [^]Block,
+	inline_flows:       [^]Flow,
+	dialect:            tape.Yaml_Dialect,
+	merge_keys:         bool,
+	allow_complex_keys: bool,
+	needs_log:          bool,
+	resolve_scalars:    bool,
 }
 
 @(private)
-Parser_State :: struct {
+Parser :: struct {
 	src:                []u8,
 	pos:                u64,
 	ls:                 u64,
 	start:              u64,
-	depth:              u32,
-	max_depth:          u32,
-	tdepth:             u32,
-	fail:               hook.Walk_Result,
-	sink:               Token_Sink,
-	sink_data:          rawptr,
-	scratch:            runtime.Allocator,
-	staging:            bool,
-	pend_anch:          int,
 	expanded:           u64,
 	tok_count:          u64,
 	limit:              u64,
@@ -106,8 +93,43 @@ Parser_State :: struct {
 	last_end:           u64,
 	root_close:         u64,
 	open_roots:         u64,
-	saw_node:           bool,
+	flow_key_lo:        u64,
+	flow_key_ls:        u64,
+	fail:               hook.Walk_Result,
+	sink:               Token_Sink,
+	sink_data:          rawptr,
+	scratch:            runtime.Allocator,
+	stage:              [dynamic]tape.Token,
+	pending:            [dynamic]Comment,
+	anchors:            [dynamic]Anchor,
+	names:              map[string]int,
+	log:                [dynamic]tape.Token,
+	open:               [dynamic]Open_Anchor,
+	handles:            [dynamic]Tag_Handle,
+	merges:             [dynamic]tape.Token,
+	merge_runs:         [dynamic]Merge_Run,
+	blocks:             [^]Block,
+	flows:              [^]Flow,
+	keys:               Key_Table,
 	nl:                 Line,
+	tag:                Prop,
+	masks:              Masks,
+	pend_anch:          int,
+	indexed:            int,
+	blocks_n:           int,
+	blocks_held:        int,
+	flows_n:            int,
+	flows_held:         int,
+	hold_open_n:        int,
+	hold_anch_lo:       int,
+	hold_log_lo:        int,
+	flow_n:             int,
+	depth:              u32,
+	max_depth:          u32,
+	tdepth:             u32,
+	hold_depth:         u32,
+	staging:            bool,
+	saw_node:           bool,
 	nl_valid:           bool,
 	has_yaml:           bool,
 	sep_tab:            bool,
@@ -121,75 +143,73 @@ Parser_State :: struct {
 	merge_keys:         bool,
 	allow_complex_keys: bool,
 	holding:            bool,
-	hold_depth:         u32,
-	hold_open_n:        int,
-	hold_anch_lo:       int,
-	hold_log_lo:        int,
-	tag:                Prop,
 	next:               Next,
-	flow_n:             int,
 	flow_step:          Flow_Step,
 	flow_then:          Flow_Then,
-	masks:              Masks,
 	stage_alias:        bool,
 }
 
 // Default cap on YAML alias expansion when `Budget.expansion == 0`, preventing comment-padded
 // inputs from scaling default alias expansion into multi-gigabyte RSS.
-@(private = "file")
+@(private)
 YAML_DEFAULT_MAX_EXPANSION :: u64(16 << 20)
 
 @(private)
-parser_init :: proc(
-	p: ^Parser,
-	src: []u8,
-	depth: u32,
-	expansion: u64,
-	mem_limit: u64,
-	merge_keys: bool,
-	allow_complex_keys: bool,
-	needs_log: bool,
-	resolve_scalars: bool,
-	dialect: tape.Yaml_Dialect,
-	scratch: runtime.Allocator,
-	sink: Token_Sink,
-	sink_data: rawptr,
-	inline_blocks: [^]Block,
-	inline_flows: [^]Flow,
-	seed: u64 = 0,
-) {
-	p.src = src
+yaml_default_expansion :: #force_inline proc "contextless" (n: u64) -> u64 {
+	return min(tape.default_expansion(n), YAML_DEFAULT_MAX_EXPANSION)
+}
+
+@(private)
+INLINE_BLOCKS :: 16
+@(private)
+INLINE_FLOWS :: 8
+
+@(private = "file")
+has_merge_key :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
+	for i := 0; i + 1 < len(src); {
+		k := kernel.index_byte(src[i:], '<')
+		if k < 0 { return false }
+		at := i + k
+		if at + 1 < len(src) && src[at + 1] == '<' { return true }
+		i = at + 1
+	}
+	return false
+}
+
+@(private)
+parser_init :: proc(p: ^Parser, cfg: Parser_Cfg) {
+	p.src = cfg.src
 	p.masks.at = NO_BLOCK
-	p.max_depth = depth if depth != 0 else tape.DEFAULT_DEPTH
-	p.limit = expansion if expansion != 0 else min(tape.default_expansion(u64(len(src))), YAML_DEFAULT_MAX_EXPANSION)
-	p.mem_limit = tape.effective_decomp_limit({memory = mem_limit})
-	p.merge_keys = merge_keys
-	p.emit_slow = merge_keys
-	p.allow_complex_keys = allow_complex_keys
-	p.needs_log = needs_log
-	p.resolve_scalars = resolve_scalars
-	p.dialect = dialect
-	p.scratch = scratch
-	p.sink = sink
-	p.sink_data = sink_data
+	p.max_depth = cfg.depth if cfg.depth != 0 else tape.DEFAULT_DEPTH
+	p.limit = cfg.expansion if cfg.expansion != 0 else yaml_default_expansion(u64(len(cfg.src)))
+	p.mem_limit = tape.effective_decomp_limit({memory = cfg.mem_limit})
+	p.merge_keys = cfg.merge_keys && has_merge_key(cfg.src[cfg.lo:])
+	p.emit_slow = p.merge_keys
+	p.allow_complex_keys = cfg.allow_complex_keys
+	p.needs_log = cfg.needs_log
+	p.resolve_scalars = cfg.resolve_scalars
+	p.dialect = cfg.dialect
+	p.scratch = cfg.scratch
+	p.sink = cfg.sink
+	p.sink_data = cfg.sink_data
 	p.pend_anch = -1
 
-	p.stage.allocator = scratch
-	p.pending.allocator = scratch
-	p.anchors.allocator = scratch
-	p.names.allocator = scratch
-	p.log.allocator = scratch
-	p.open.allocator = scratch
-	p.handles.allocator = scratch
-	p.merges.allocator = scratch
-	p.merge_runs.allocator = scratch
-	p.blocks = inline_blocks
+	p.stage.allocator = cfg.scratch
+	p.pending.allocator = cfg.scratch
+	p.anchors.allocator = cfg.scratch
+	p.names.allocator = cfg.scratch
+	p.log.allocator = cfg.scratch
+	p.open.allocator = cfg.scratch
+	p.handles.allocator = cfg.scratch
+	p.merges.allocator = cfg.scratch
+	p.merge_runs.allocator = cfg.scratch
+	p.blocks = cfg.inline_blocks
 	p.blocks_n = 0
 	p.blocks_held = INLINE_BLOCKS
-	p.flows = inline_flows
+	p.flows = cfg.inline_flows
 	p.flows_n = 0
 	p.flows_held = INLINE_FLOWS
-	keys_init(&p.keys, scratch, seed)
+	keys_init(&p.keys, cfg.scratch, cfg.seed)
 }
 
 @(private)
@@ -274,6 +294,33 @@ is_flow_indicator :: #force_inline proc "contextless" (b: u8) -> bool {
 }
 
 @(private)
+is_word :: #force_inline proc "contextless" (b: u8) -> bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-'
+}
+
+@(private)
+uri_char_step :: proc "contextless" (b: []u8, i: u64) -> (adv: u64, ok: bool) #no_bounds_check {
+	if i >= u64(len(b)) {
+		return 0, false
+	}
+	c := b[i]
+	if c == '%' {
+		if i + 2 >= u64(len(b)) || spell.HEX_NIBBLE[b[i + 1]] | spell.HEX_NIBBLE[b[i + 2]] >= 16 {
+			return 0, false
+		}
+		return 3, true
+	}
+	if is_word(c) {
+		return 1, true
+	}
+	switch c {
+	case '#', ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '_', '.', '!', '~', '*', '\'', '(', ')', '[', ']':
+		return 1, true
+	}
+	return 0, false
+}
+
+@(private)
 at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> u8 #no_bounds_check {
 	return p.src[i] if i < u64(len(p.src)) else 0
 }
@@ -332,6 +379,19 @@ step :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok:
 	return step_wide(p, i)
 }
 
+// Returns whether `cp` is a YAML 1.2 printable non-ASCII code point (or a writable one when `for_write` is true,
+// which additionally excludes NEL U+0085, LS U+2028, and PS U+2029 so writers escape them).
+@(private)
+yaml_printable :: #force_inline proc "contextless" (cp: rune, for_write := false) -> bool {
+	if cp < 0xa0 {
+		return cp == 0x85 && !for_write || cp >= 0x20 && cp < 0x7f
+	}
+	if cp == 0xfeff || for_write && (cp == 0x2028 || cp == 0x2029) {
+		return false
+	}
+	return cp <= 0xd7ff || cp >= 0xe000 && cp <= 0xfffd || cp >= 0x10000
+}
+
 @(private = "file")
 step_wide :: proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok: bool) #no_bounds_check {
 	src := p.src
@@ -339,37 +399,26 @@ step_wide :: proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok: bool) #n
 	if b < 0x80 {
 		return i, fault(p, i, .Bad_Char, .Control_Char)
 	}
-	n: u64
-	cp: u32
-	switch {
-	case b >= 0xc2 && b <= 0xdf:
-		n, cp = 2, u32(b & 0x1f)
-	case b >= 0xe0 && b <= 0xef:
-		n, cp = 3, u32(b & 0x0f)
-	case b >= 0xf0 && b <= 0xf4:
-		n, cp = 4, u32(b & 0x07)
-	case:
+	base := raw_data(src)
+	q, st := kernel.utf8_step(base[i:], base[len(src):])
+	switch st {
+	case .Truncated:
+		return i, fault(p, i, .Truncated, .Cut_Utf8)
+	case .Ill:
 		return i, fault(p, i, .Bad_Char, .Invalid_Utf8)
+	case .Ok:
 	}
-	for k in u64(1) ..< n {
-		if i + k >= u64(len(src)) {
-			return i, fault(p, i, .Truncated, .Cut_Utf8)
-		}
-		c := src[i + k]
-		if c & 0xc0 != 0x80 {
-			return i, fault(p, i, .Bad_Char, .Invalid_Utf8)
-		}
-		cp = cp << 6 | u32(c & 0x3f)
+	next = u64(intrinsics.ptr_sub(q, base))
+	cp: rune
+	switch next - i {
+	case 2: cp = rune(b & 0x1f) << 6 | rune(src[i + 1] & 0x3f)
+	case 3: cp = rune(b & 0x0f) << 12 | rune(src[i + 1] & 0x3f) << 6 | rune(src[i + 2] & 0x3f)
+	case 4: cp = rune(b & 0x07) << 18 | rune(src[i + 1] & 0x3f) << 12 | rune(src[i + 2] & 0x3f) << 6 | rune(src[i + 3] & 0x3f)
 	}
-	min_cp := u32(0x80) if n == 2 else u32(0x800) if n == 3 else u32(0x10000)
-	if cp < min_cp || cp > 0x10ffff || cp >= 0xd800 && cp <= 0xdfff {
-		return i, fault(p, i, .Bad_Char, .Invalid_Utf8)
-	}
-	printable := cp == 0x85 || cp >= 0xa0 && cp <= 0xd7ff || cp >= 0xe000 && cp <= 0xfffd && cp != 0xfeff || cp >= 0x10000
-	if !printable {
+	if !yaml_printable(cp) {
 		return i, fault(p, i, .Bad_Char, .Control_Char)
 	}
-	return i + n, true
+	return next, true
 }
 
 @(private)
@@ -394,5 +443,5 @@ complete_anchor :: proc "contextless" (p: ^Parser, i: int) #no_bounds_check {
 	a.log_hi = len(p.log)
 	src_bytes := max(p.pos, a.lo) - a.lo
 	tok_bytes := (u64(a.log_hi - a.log_lo) if p.needs_log else (p.tok_count - a.tok_base)) * size_of(tape.Token)
-	a.size = max(src_bytes + p.expanded - a.base, tok_bytes)
+	a.size = max(src_bytes + (p.expanded - a.base), tok_bytes)
 }

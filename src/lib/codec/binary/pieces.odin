@@ -33,6 +33,8 @@ Piece :: struct {
 	holding:      bool,
 	more:         bool,
 	refused:      bool,
+	skip_open:    bool,
+	skip_end:     bool,
 }
 
 #assert(offset_of(Piece, state) == 0)
@@ -106,6 +108,27 @@ piece_claims_prune :: proc "contextless" (claims: ^[dynamic][2]u64, to: u64) {
 	(^runtime.Raw_Dynamic_Array)(claims).len = keep
 }
 
+// Tracks open container steps and key names for `Pieces.open`, skipping duplicate open/end
+// tokens emitted when re-entering a container for `.Skip`/`.Rest`/`.Keep`/`.Keep_Stubs`.
+piece_track :: #force_inline proc "contextless" (ctx: ^runtime.Context, s: ^Piece, t: tape.Token, d: u64) -> bool #no_bounds_check {
+	if t.role > .Key {
+		return true
+	}
+	if t.kind > .Plain || t.kind == .End {
+		if t.kind == .End {
+			if s.skip_end && d == 1 {
+				s.skip_end = false
+				return true
+			}
+		} else if s.skip_open {
+			s.skip_open = false
+			return true
+		}
+		return hook.piece_track_container(ctx, &s.state, &s.refused, t)
+	}
+	return hook.piece_track_scalar(&s.state, t)
+}
+
 // Saves open walk frames into `s` before ending a piece window at `i`.
 piece_cut :: proc "contextless" (s: ^Piece, stack: [^]$Level, i, d, top: u64, passing: bool) -> hook.Walk_Result {
 	s.cut = {i, d, top, passing}
@@ -163,7 +186,7 @@ piece_read :: proc(
 	$walk_fn: proc "contextless" (text: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, s: ^P) -> hook.Walk_Result,
 	$keep_fn: proc "contextless" (s: ^P, to: u64) -> u64,
 ) -> (root_close: u64, err: tape.Error, took: bool) {
-	#assert(intrinsics.type_is_subtype_of(P, Piece))
+	#assert(P == Piece || intrinsics.type_is_subtype_of(P, Piece))
 	p := opts.pieces
 	s, text, to, berr := hook.piece_begin(p, P, piece_free, src)
 	if berr != nil {
@@ -248,7 +271,11 @@ piece_walk :: #force_inline proc "contextless" (
 	w: W
 	init_fn(&w, src, h, raw_data(stack[:]), min(tape.read_depth(opts), MAX_LEVELS), u64(WALK_LEVELS), opts)
 	w.allocator, w.ctx, w.steps, w.piece = allocator, ctx, {s.steps}, {s}
-	inner, ok := piece_load_frames(&w, &s.base)
+	when P == Piece {
+		inner, ok := piece_load_frames(&w, s)
+	} else {
+		inner, ok := piece_load_frames(&w, &s.base)
+	}
 	if !ok {
 		return hook.walk_result(s.cut.i, hook.WALK_NO_MEMORY)
 	}

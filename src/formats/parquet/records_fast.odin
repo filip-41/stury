@@ -2,6 +2,7 @@ package parquet
 
 import "base:runtime"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Fast direct flat-row projection for `records_scan`: pre-resolves demanded columns and builds a
 // single reusable `tape.Partial` template per batch, emitting projected row documents directly into
@@ -11,21 +12,11 @@ import "stury:lib/core/tape"
 can_fast_project_flat_row :: proc "contextless" (
 	demand: ^tape.Demand,
 	ncols_total: int,
-	dups: tape.Duplicates,
 ) -> bool {
-	if demand.deep || demand.limited || demand.facts || dups == .All || ncols_total >= int(tape.MAX_CHILDREN) {
+	if demand.deep || demand.limited || demand.facts || ncols_total >= int(tape.MAX_CHILDREN) {
 		return false
 	}
 	return tape.demand_is_flat_row_fields(demand, 0)
-}
-
-@(private = "file")
-Flat_Row_Pick :: struct {
-	col_idx:  int,
-	name:     string,
-	path_lo:  u32,
-	path_n:   u32,
-	mname_lo: u32,
 }
 
 @(private, require_results)
@@ -86,13 +77,13 @@ records_scan_flat_fast_impl :: #force_inline proc(
 ) -> int {
 	droot := &demand.nodes[0]
 	n_edges := int(droot.n_edges)
-	stack_picks: [32]Flat_Row_Pick = ---
-	heap_picks: []Flat_Row_Pick
-	picks: []Flat_Row_Pick
+	stack_picks: [32]build.Flat_Pick = ---
+	heap_picks: []build.Flat_Pick
+	picks: []build.Flat_Pick
 	if n_edges <= len(stack_picks) {
 		picks = stack_picks[:n_edges]
 	} else {
-		hp, perr := make([]Flat_Row_Pick, n_edges, r.alloc)
+		hp, perr := make([]build.Flat_Pick, n_edges, r.alloc)
 		if perr != nil {
 			r.err, r.at = perr, .Done
 			return 0
@@ -202,41 +193,8 @@ records_scan_flat_fast_impl :: #force_inline proc(
 	}
 	defer delete(heap_pc, r.alloc)
 
-	for pk in picks {
-		for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
-			path_counts[demand.ends[pi]] += 1
-		}
-	}
-	acc := u32(0)
-	for p in 0 ..< n_paths {
-		partial_tmpl.starts[p] = acc
-		acc += path_counts[p]
-		path_counts[p] = partial_tmpl.starts[p]
-	}
-	partial_tmpl.starts[n_paths] = acc
-
-	mw := 0
-	for pk in picks {
-		if pk.col_idx < 0 {
-			copy(partial_tmpl.names[pk.mname_lo:], pk.name)
-			partial_tmpl.missing[mw] = {node = tape.ROOT, lo = pk.mname_lo, n = u32(len(pk.name))}
-			mw += 1
-			for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
-				p := demand.ends[pi]
-				partial_tmpl.answers[path_counts[p]] = {node = tape.ROOT, outcome = .Missing}
-				path_counts[p] += 1
-			}
-		}
-	}
-	for pi, slot in kept_order {
-		pk := picks[pi]
-		val_node := tape.Node_Index(2 + 2 * slot)
-		for epi in pk.path_lo ..< pk.path_lo + pk.path_n {
-			p := demand.ends[epi]
-			partial_tmpl.answers[path_counts[p]] = {node = val_node, outcome = .Found}
-			path_counts[p] += 1
-		}
-	}
+	build.init_partial_starts(demand, picks, 1, partial_tmpl, path_counts)
+	build.fill_flat_row_partial(demand, picks, kept_order, partial_tmpl, path_counts)
 
 	row_sp := u16(ncols_total)
 	if kept_picks < ncols_total {
@@ -290,6 +248,8 @@ records_scan_flat_fast_impl :: #force_inline proc(
 	has_dates := tree_has_dates(&r.tree)
 
 	filled := 0
+	dated_n := 0
+	cached_rg := -1
 	for filled < limit && r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
 		rg_rows := int(rg.num_rows)
@@ -299,7 +259,7 @@ records_scan_flat_fast_impl :: #force_inline proc(
 			continue
 		}
 		when USE_FILTER {
-			if r.row_in_rg == 0 && len(active_preds) > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds, .Invalid_Utf8 in r.opts.tolerate) {
+			if r.row_in_rg == 0 && len(active_preds) > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds, .Invalid_Utf8 in r.opts.tolerate, r.meta.column_orders) {
 				r.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 				r.rg_idx += 1
 				continue
@@ -310,55 +270,53 @@ records_scan_flat_fast_impl :: #force_inline proc(
 				return filled
 			}
 		}
-		if u64(1 + 2 * r.cur_kept_count) > max_nodes {
-			r.err, r.at = tape.Exceeded{at = 0, kind = .Nodes}, .Done
-			return filled
-		}
-
-		dated_n := 0
-		for pi, slot in kept_order {
-			ci := picks[pi].col_idx
-			cidx := schema_root.children[ci]
-			ns := r.cur_names[cidx]
-			pick_keys[slot] = {
-				lo       = ns.lo,
-				n        = ns.n,
-				kind     = .String,
-				role     = .Key,
-				spelling = key_spelling_for(r.tree.nodes[cidx].name_invalid_utf8),
-			}
-			pick_cols[slot] = raw_data(r.cur_flat_cols[ci])
-			if r.cur_saw_date && is_dated_col(r.tree.leaves[ci].elem) {
-				dated_slots[dated_n] = slot
-				dated_n += 1
+		if r.loaded_rg != cached_rg {
+			cached_rg = r.loaded_rg
+			dated_n = 0
+			for pi, slot in kept_order {
+				ci := picks[pi].col_idx
+				cidx := schema_root.children[ci]
+				ns := r.cur_names[cidx]
+				pick_keys[slot] = {
+					lo       = ns.lo,
+					n        = ns.n,
+					kind     = .String,
+					role     = .Key,
+					spelling = key_spelling_for(r.tree.nodes[cidx].name_invalid_utf8),
+				}
+				pick_cols[slot] = raw_data(r.cur_flat_cols[ci])
+				if r.cur_saw_date && is_dated_col(r.tree.leaves[ci].elem) {
+					dated_slots[dated_n] = slot
+					dated_n += 1
+				}
 			}
 		}
 
-		do_filter := false
-		when USE_FILTER {
-			do_filter = filter_rows
-		}
-		if !do_filter {
-			take := min(limit - filled, rg_rows - r.row_in_rg)
-			nodes_raw, nerr := tape.alloc_exact(take * stride * size_of(tape.Node), align_of(tape.Node), balloc)
+		emit_rows :: #force_inline proc(
+			r: ^Records, f: ^tape.Format, rg: ^Row_Group, partial_tmpl: ^tape.Partial,
+			root_hdr: tape.Node, pick_keys: []tape.Node, pick_cols: [][^]tape.Node, dated_slots: []int,
+			kept_picks, stride, count, base_row: int, match_rows: []int,
+			has_dates: bool, out: []tape.Record, docs: []tape.Document, filled: int, balloc: runtime.Allocator,
+		) -> (ok: bool) #no_bounds_check {
+			if u64(count) > u64(max(int)) / size_of(tape.Node) / u64(stride) {
+				r.err, r.at = tape.Exceeded{at = 0, kind = .Memory}, .Done
+				return false
+			}
+			nodes_raw, nerr := tape.alloc_exact(count * stride * size_of(tape.Node), align_of(tape.Node), balloc)
 			if nerr != nil {
 				r.err, r.at = nerr, .Done
-				return filled
+				return false
 			}
-			nodes_all := ([^]tape.Node)(raw_data(nodes_raw))[:take * stride]
-
+			nodes_all := ([^]tape.Node)(raw_data(nodes_raw))[:count * stride]
 			flags: tape.Doc_Flags
 			if r.cur_tolerated || r.schema_tolerated { flags += {.Tolerated} }
 			if has_dates { flags += {.Dates} }
 			lo := u64(max(rg.file_offset, 0))
-			hi := lo + u64(max(rg.total_compressed_size, 0))
-			rec := tape.Record{lo = lo, hi = hi}
+			rec := tape.Record{lo = lo, hi = lo + u64(max(rg.total_compressed_size, 0))}
 			slab := r.cur_slab
 			root_close := u64(len(slab))
-			base_row := r.row_in_rg
-
-			#no_bounds_check for k in 0 ..< take {
-				row := base_row + k
+			for k in 0 ..< count {
+				row := match_rows[k] if match_rows != nil else base_row + k
 				rn := nodes_all[k * stride:][:stride]
 				rn[0] = root_hdr
 				w := 1
@@ -368,40 +326,36 @@ records_scan_flat_fast_impl :: #force_inline proc(
 					w += 2
 				}
 				row_present: tape.Facts
-				if dated_n > 0 {
-					for dslot in dated_slots[:dated_n] {
-						if pick_cols[dslot][row].kind == .String {
-							row_present = {.Tag}
-							break
-						}
+				for dslot in dated_slots {
+					if pick_cols[dslot][row].kind == .String {
+						row_present = {.Tag}
+						break
 					}
 				}
 				docs[filled + k] = {
-					src        = slab,
-					nodes      = rn,
-					format     = f,
-					partial    = partial_tmpl,
-					present    = row_present,
-					flags      = flags,
-					root_close = root_close,
-					allocator  = balloc,
+					src = slab, nodes = rn, format = f, partial = partial_tmpl,
+					present = row_present, flags = flags, root_close = root_close, allocator = balloc,
 				}
 				out[filled + k] = rec
 			}
+			return true
+		}
 
+		do_filter := false
+		when USE_FILTER {
+			do_filter = filter_rows
+		}
+		if !do_filter {
+			take := min(limit - filled, rg_rows - r.row_in_rg)
+			if !emit_rows(r, f, rg, partial_tmpl, root_hdr, pick_keys, pick_cols, dated_slots[:dated_n], kept_picks, stride, take, r.row_in_rg, nil, has_dates, out, docs, filled, balloc) {
+				return filled
+			}
 			filled += take
 			r.row_in_rg += take
 			r.index += u64(take)
 		} else {
 			when USE_FILTER {
 				slab := r.cur_slab
-				root_close := u64(len(slab))
-				flags: tape.Doc_Flags
-				if r.cur_tolerated || r.schema_tolerated { flags += {.Tolerated} }
-				if has_dates { flags += {.Dates} }
-				lo := u64(max(rg.file_offset, 0))
-				hi := lo + u64(max(rg.total_compressed_size, 0))
-				rec := tape.Record{lo = lo, hi = hi}
 				want := min(limit - filled, 256)
 				match_rows: [256]int = ---
 				m_cnt := 0
@@ -409,7 +363,7 @@ records_scan_flat_fast_impl :: #force_inline proc(
 				#no_bounds_check for row < rg_rows && m_cnt < want {
 					ok_row := true
 					for rp in active_preds {
-						if !tape.col_cell_matches_pred(slab, r.cur_flat_cols[rp.col_idx][row], rp.pred, number_value) {
+						if !tape.col_cell_matches_pred(slab, r.cur_flat_cols[rp.col_idx][row], rp.pred, tape.binary_number_value) {
 							ok_row = false
 							break
 						}
@@ -420,48 +374,13 @@ records_scan_flat_fast_impl :: #force_inline proc(
 					}
 					row += 1
 				}
-				scanned := row - r.row_in_rg
+				r.index += u64(row - r.row_in_rg)
 				r.row_in_rg = row
-				r.index += u64(scanned)
 				if m_cnt == 0 {
 					continue
 				}
-				nodes_raw, nerr := tape.alloc_exact(m_cnt * stride * size_of(tape.Node), align_of(tape.Node), balloc)
-				if nerr != nil {
-					r.err, r.at = nerr, .Done
+				if !emit_rows(r, f, rg, partial_tmpl, root_hdr, pick_keys, pick_cols, dated_slots[:dated_n], kept_picks, stride, m_cnt, 0, match_rows[:m_cnt], has_dates, out, docs, filled, balloc) {
 					return filled
-				}
-				nodes_all := ([^]tape.Node)(raw_data(nodes_raw))[:m_cnt * stride]
-				#no_bounds_check for k in 0 ..< m_cnt {
-					mrow := match_rows[k]
-					rn := nodes_all[k * stride:][:stride]
-					rn[0] = root_hdr
-					w := 1
-					for slot in 0 ..< kept_picks {
-						rn[w] = pick_keys[slot]
-						rn[w + 1] = pick_cols[slot][mrow]
-						w += 2
-					}
-					row_present: tape.Facts
-					if dated_n > 0 {
-						for dslot in dated_slots[:dated_n] {
-							if pick_cols[dslot][mrow].kind == .String {
-								row_present = {.Tag}
-								break
-							}
-						}
-					}
-					docs[filled + k] = {
-						src        = slab,
-						nodes      = rn,
-						format     = f,
-						partial    = partial_tmpl,
-						present    = row_present,
-						flags      = flags,
-						root_close = root_close,
-						allocator  = balloc,
-					}
-					out[filled + k] = rec
 				}
 				filled += m_cnt
 			}

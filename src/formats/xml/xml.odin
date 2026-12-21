@@ -86,7 +86,8 @@ build :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allo
 	hook.probe_stack(hook.READ_STACK)
 	switch spec {
 	case .Xml:
-		if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays == .Schema {
+		xo, _ := opts.format.(tape.Xml_Options)
+		if xo.arrays == .Schema {
 			return {}, tape.Bad_Option{"format"}
 		}
 		doc: tape.Document
@@ -100,12 +101,10 @@ build :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allo
 		} else {
 			doc, err = build_as(src, .Xml, false, opts, allocator)
 		}
-		if err == nil {
-			if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays == .Always {
-				if nerr := normalize_arrays(&doc, .Always, nil, nil, allocator, opts.budget); nerr != nil {
-					tape.destroy(&doc)
-					return {}, nerr
-				}
+		if err == nil && xo.arrays == .Always {
+			if nerr := normalize_arrays(&doc, .Always, nil, nil, allocator, opts.budget); nerr != nil {
+				tape.destroy(&doc)
+				return {}, nerr
 			}
 		}
 		return doc, err
@@ -153,7 +152,7 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	}
 	ctx := context
 	if opts.pieces != nil {
-		return piece_read(src, S, opts, h, regs, allocator, &ctx, on)
+		return piece_read(src, S, opts, h, regs, &ctx, on)
 	}
 	if tape.read_lax(opts) {
 		return walk_text(src, S, true, opts, h, regs, allocator, &ctx, on)
@@ -176,6 +175,10 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
 	xo, _ := opts.format.(tape.Xml_Options)
+	def_exp := tape.default_expansion(u64(len(src)))
+	if opts.budget.expansion > def_exp || u64(opts.budget.nodes) > def_exp {
+		return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound_expanded, walk, build_finish, bytes_per_node = 10, reserve = xo.arrays == .Auto)
+	}
 	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build_finish, bytes_per_node = 10, reserve = xo.arrays == .Auto)
 }
 
@@ -191,7 +194,14 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
-	doc, err := build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, walk)
+	def_exp := tape.default_expansion(u64(len(src)))
+	doc: tape.Document
+	err: tape.Error
+	if opts.budget.expansion > def_exp || u64(opts.budget.nodes) > def_exp {
+		doc, err = build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound_expanded, walk)
+	} else {
+		doc, err = build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, walk)
+	}
 	if err == nil {
 		err = keep_scopes(&doc, demand.facts)
 	}
@@ -201,12 +211,17 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 // The most nodes a text of `src` can make: a node per byte, plus 16 of slack, and past a DTD the most its entities
 // may expand to, as an entity whose text holds markup is walked at each reference to it.
 @(private)
-node_bound :: #force_inline proc "contextless" (src: []u8, depth: u64) -> u64 {
+node_bound :: #force_inline proc "contextless" (src: []u8, _: u64) -> u64 {
 	n := u64(len(src)) + 16
 	if prolog_doctype(src) {
 		n += tape.default_expansion(u64(len(src)))
 	}
 	return n
+}
+
+@(private)
+node_bound_expanded :: #force_inline proc "contextless" (_: []u8, _: u64) -> u64 {
+	return u64(tape.NO_NODE) - 1
 }
 
 // The walk of `src` from its first byte, with its result as the reads take it, and whether the walk read a reference

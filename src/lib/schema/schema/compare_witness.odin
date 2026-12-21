@@ -432,9 +432,12 @@ cand_objects :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value
 	}
 	append(&names, OTHER_NAME)
 	base := make([dynamic]rules.Member_Value, s.scratch)
+	req_picks := make(map[string][]rules.Value, len(required), s.scratch)
 	for name in required {
 		if s.budget <= 0 { break }
-		if picks := fitting(s, member_nodes(blocks[:], named, name, s.scratch), depth + 1); len(picks) > 0 {
+		picks := fitting(s, member_nodes(blocks[:], named, name, s.scratch), depth + 1)
+		req_picks[name] = picks
+		if len(picks) > 0 {
 			append(&base, rules.Member_Value{key = name, value = picks[0]})
 		}
 	}
@@ -442,7 +445,10 @@ cand_objects :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value
 	append(&out, object_with(base[:], "", rules.Null{}, s.scratch))
 	for name in names {
 		if s.budget <= 0 { break }
-		picks := fitting(s, member_nodes(blocks[:], named, name, s.scratch), depth + 1)
+		picks, cached := req_picks[name]
+		if !cached {
+			picks = fitting(s, member_nodes(blocks[:], named, name, s.scratch), depth + 1)
+		}
 		for v in picks[:min(4, len(picks))] {
 			o := object_with(base[:], name, v, s.scratch)
 			s.budget -= len(o)

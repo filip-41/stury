@@ -20,9 +20,10 @@ open_meta :: proc(
 	opts: Options,
 	allocator: runtime.Allocator,
 	dups_mode := Meta_Dups_Mode.Any,
-	check_dups := true,
 	tolerated: ^bool = nil,
 	mem_used_out: ^u64 = nil,
+	steps: ^u64 = nil,
+	has_dup_out: ^bool = nil,
 ) -> (f: ^tape.Format, info: File_Info, err: tape.Error) {
 	if spec > max(Spec) {
 		return nil, {}, tape.Bad_Option{"spec"}
@@ -41,14 +42,28 @@ open_meta :: proc(
 	if opts.pieces != nil {
 		return nil, {}, tape.Bad_Option{"pieces"}
 	}
-	meta := parse_metadata(src, spec, allocator, tape.read_depth(opts), opts.budget, mem_used_out) or_return
+	max_depth := tape.read_depth(opts)
+	meta: File_Info
+	switch spec {
+	case .File:
+		meta = parse_file_metadata(src, max_depth, opts.budget, allocator, mem_used_out, steps) or_return
+	case .Stream:
+		meta = parse_stream_metadata(src, max_depth, opts.budget, allocator, mem_used_out, steps) or_return
+	}
 	ok_ret := false
 	defer if !ok_ret {
 		destroy_file_info(&meta)
 	}
 	check_fields_utf8(meta.schema.fields, .Invalid_Utf8 in opts.tolerate, tolerated) or_return
-	if check_dups && opts.dups == .Refuse {
-		if dup_at, has_dup := find_duplicate_column(&meta.schema); has_dup {
+	if opts.dups == .Refuse || has_dup_out != nil {
+		dup_at, has_dup, derr := find_duplicate_column(&meta.schema, opts.budget, steps, opts.seed, allocator)
+		if derr != nil {
+			return nil, {}, derr
+		}
+		if has_dup_out != nil {
+			has_dup_out^ = has_dup
+		}
+		if opts.dups == .Refuse && has_dup {
 			return nil, {}, fault_at(dup_at, .Duplicate_Column)
 		}
 	}
@@ -56,16 +71,19 @@ open_meta :: proc(
 	return f, meta, nil
 }
 
-// Parses an Arrow IPC File or Stream header/footer and batch descriptors without reading column buffers.
-@(private, require_results)
-parse_metadata :: proc(src: []u8, spec: Spec, allocator := context.allocator, max_depth := u64(0), budget := tape.Budget{}, mem_used_out: ^u64 = nil) -> (info: File_Info, err: tape.Error) {
-	switch spec {
-	case .File:
-		return parse_file_metadata(src, max_depth, budget, allocator, mem_used_out)
-	case .Stream:
-		return parse_stream_metadata(src, max_depth, budget, allocator, mem_used_out)
+@(private = "file", require_results)
+decode_message_header :: proc "contextless" (src: []u8, fb_off, fb_len: u64) -> (mt: Fb_Table, ht: Message_Header, body_len: u64, err: tape.Error) {
+	mt_ok: bool
+	mt, mt_ok = fb_root(src[fb_off:][:fb_len])
+	if !mt_ok {
+		return {}, .None, 0, fault_at(fb_off, .Bad_Flatbuffer)
 	}
-	return {}, tape.Bad_Option{"spec"}
+	ht_u8 := fb_field_scalar(mt, 1, u8(0), fb_off) or_return
+	bl_i := fb_field_scalar(mt, 3, i64(0), fb_off) or_return
+	if bl_i < 0 {
+		return {}, .None, 0, fault_at(fb_off, .Bad_Message)
+	}
+	return mt, Message_Header(ht_u8), u64(bl_i), nil
 }
 
 @(private = "file", require_results)
@@ -77,12 +95,13 @@ decode_schema_slot :: proc(
 	budget: tape.Budget,
 	mem_used: ^u64,
 	allocator: runtime.Allocator,
+	steps: ^u64 = nil,
 ) -> (sch: Schema, err: tape.Error) {
 	st, st_state := fb_field_table(tbl, slot)
 	if st_state != .Present {
 		return {}, fault_at(base_off, .Bad_Flatbuffer if st_state == .Corrupt else .Missing_Schema)
 	}
-	return decode_schema_table(st, base_off, max_depth, budget, mem_used, allocator)
+	return decode_schema_table(st, base_off, max_depth, budget, mem_used, allocator, steps)
 }
 
 @(private = "file", require_results)
@@ -205,7 +224,7 @@ decode_record_batch_table :: proc(
 		if cerr := tape.charge_meta_mem(mem_used, u64(ncount) * size_of(Field_Node), budget, base_off); cerr != nil {
 			return {}, cerr
 		}
-		nodes, aerr := alloc_slice(Field_Node, int(ncount), allocator)
+		nodes, aerr := tape.alloc_slice(Field_Node, int(ncount), allocator)
 		if aerr != nil {
 			return {}, aerr
 		}
@@ -214,7 +233,7 @@ decode_record_batch_table :: proc(
 			p := npos + u64(i) * 16
 			l, _ := fb_read(i64, rb.buf, p)
 			nc, _ := fb_read(i64, rb.buf, p + 8)
-			if l < 0 || nc < 0 || nc > l {
+			if l < 0 || nc < -1 || nc > l {
 				return {}, fault_at(base_off, .Bad_Batch)
 			}
 			if l > i64(max(int)) {
@@ -236,7 +255,7 @@ decode_record_batch_table :: proc(
 		if cerr := tape.charge_meta_mem(mem_used, u64(bcount) * size_of(Buffer_Desc), budget, base_off); cerr != nil {
 			return {}, cerr
 		}
-		bufs, aerr := alloc_slice(Buffer_Desc, int(bcount), allocator)
+		bufs, aerr := tape.alloc_slice(Buffer_Desc, int(bcount), allocator)
 		if aerr != nil {
 			return {}, aerr
 		}
@@ -264,6 +283,8 @@ decode_and_validate_batch :: proc(
 	budget: tape.Budget,
 	mem_used: ^u64,
 	allocator: runtime.Allocator,
+	elems_used: ^u64,
+	max_exp: u64,
 ) -> (out: Record_Batch_Meta, err: tape.Error) {
 	rbt, rb_st := fb_field_table(mt, 2)
 	if rb_st != .Present {
@@ -275,7 +296,7 @@ decode_and_validate_batch :: proc(
 		delete(rb.nodes, allocator)
 		delete(rb.buffers, allocator)
 	}
-	validate_batch_layout(schema, &rb, base_off) or_return
+	validate_batch_layout(schema, &rb, base_off, elems_used, max_exp) or_return
 	if rb.length > max(i64) - cur_rows {
 		return {}, fault_at(base_off, .Bad_Batch)
 	}
@@ -284,7 +305,7 @@ decode_and_validate_batch :: proc(
 }
 
 @(private = "file", require_results)
-parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allocator: runtime.Allocator, mem_used_out: ^u64 = nil) -> (out: File_Info, err: tape.Error) {
+parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allocator: runtime.Allocator, mem_used_out: ^u64 = nil, steps: ^u64 = nil) -> (out: File_Info, err: tape.Error) {
 	info := File_Info{allocator = allocator}
 	ok_ret := false
 	mem_used := u64(0)
@@ -297,7 +318,7 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 		}
 	}
 	ft, footer_buf, footer_off := open_file_footer(src) or_return
-	info.schema = decode_schema_slot(ft, 1, footer_off, max_depth, budget, &mem_used, allocator) or_return
+	info.schema = decode_schema_slot(ft, 1, footer_off, max_depth, budget, &mem_used, allocator, steps) or_return
 
 	// Dictionaries (slot 2) are unsupported.
 	_, dcount, dicts_st := fb_field_vector(ft, 2)
@@ -323,14 +344,19 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 	if cerr := tape.charge_meta_mem(&mem_used, u64(bcount) * size_of(Record_Batch_Meta), budget, footer_off); cerr != nil {
 		return {}, cerr
 	}
-	batches, aerr := alloc_slice(Record_Batch_Meta, int(bcount), allocator)
+	batches, aerr := tape.alloc_slice(Record_Batch_Meta, int(bcount), allocator)
 	if aerr != nil {
 		return {}, aerr
 	}
 	info.batches = batches
 
 	prev_end := u64(FILE_HEADER_LEN)
+	max_exp := budget.expansion if budget.expansion > 0 else tape.default_expansion(u64(len(src)))
+	elems_used := u64(0)
 	for i in 0 ..< bcount {
+		if steps != nil {
+			tape.step_charge(steps, budget.steps, 1, footer_off) or_return
+		}
 		bp := bpos + u64(i) * size_of(Block_Desc)
 		blk_off, _ := fb_read(i64, footer_buf, bp + u64(offset_of(Block_Desc, offset)))
 		blk_meta, _ := fb_read(i32, footer_buf, bp + u64(offset_of(Block_Desc, meta_length)))
@@ -352,19 +378,17 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 			return {}, fault_at(off, .Bad_Message)
 		}
 		msg_off, msg_len, _ := read_message_prefix(src, off, off + mlen, allow_eos = false) or_return
-		mt, mt_ok := fb_root(src[msg_off:][:msg_len])
-		if !mt_ok {
-			return {}, fault_at(msg_off, .Bad_Flatbuffer)
+		if msg_off + msg_len != off + mlen {
+			return {}, fault_at(off, .Bad_Message)
 		}
-		ht_u8 := fb_field_scalar(mt, 1, u8(0), msg_off) or_return
-		if Message_Header(ht_u8) != .Record_Batch {
+		mt, ht, msg_body_len := decode_message_header(src, msg_off, msg_len) or_return
+		if ht != .Record_Batch {
 			return {}, fault_at(msg_off, .Bad_Message)
 		}
-		msg_body_len := fb_field_scalar(mt, 3, i64(0), msg_off) or_return
-		if msg_body_len < 0 || u64(msg_body_len) != blen {
+		if msg_body_len != blen {
 			return {}, fault_at(msg_off, .Bad_Batch)
 		}
-		rb := decode_and_validate_batch(mt, &info.schema, off + mlen, blen, msg_off, info.num_rows, budget, &mem_used, allocator) or_return
+		rb := decode_and_validate_batch(mt, &info.schema, off + mlen, blen, msg_off, info.num_rows, budget, &mem_used, allocator, &elems_used, max_exp) or_return
 		info.batches[i] = rb
 		info.num_rows += rb.length
 	}
@@ -373,7 +397,7 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 }
 
 @(private = "file", require_results)
-parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allocator: runtime.Allocator, mem_used_out: ^u64 = nil) -> (out: File_Info, err: tape.Error) {
+parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allocator: runtime.Allocator, mem_used_out: ^u64 = nil, steps: ^u64 = nil) -> (out: File_Info, err: tape.Error) {
 	info := File_Info{allocator = allocator}
 	if len(src) < 8 {
 		return {}, fault_at(0, .Truncated)
@@ -397,37 +421,33 @@ parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, al
 		}
 	}
 
+	max_exp := budget.expansion if budget.expansion > 0 else tape.default_expansion(u64(len(src)))
+	elems_used := u64(0)
 	for pos < u64(len(src)) {
+		if steps != nil {
+			tape.step_charge(steps, budget.steps, 1, pos) or_return
+		}
 		fb_start, mlen, eos := read_message_prefix(src, pos, u64(len(src)), allow_eos = true) or_return
 		if eos {
 			break
 		}
-		mt, mt_ok := fb_root(src[fb_start:][:mlen])
-		if !mt_ok {
-			return {}, fault_at(fb_start, .Bad_Flatbuffer)
-		}
-		ht := Message_Header(fb_field_scalar(mt, 1, u8(0), fb_start) or_return)
-		body_len_i := fb_field_scalar(mt, 3, i64(0), fb_start) or_return
-		if body_len_i < 0 {
-			return {}, fault_at(fb_start, .Bad_Message)
-		}
+		mt, ht, body_len := decode_message_header(src, fb_start, mlen) or_return
 		body_off := fb_start + mlen
-		body_len := u64(body_len_i)
 		if body_len > u64(len(src)) - body_off {
 			return {}, fault_at(body_off, .Truncated)
 		}
 		#partial switch ht {
 		case .Schema:
-			if got_schema {
+			if got_schema || body_len != 0 {
 				return {}, fault_at(fb_start, .Bad_Message)
 			}
-			info.schema = decode_schema_slot(mt, 2, fb_start, max_depth, budget, &mem_used, allocator) or_return
+			info.schema = decode_schema_slot(mt, 2, fb_start, max_depth, budget, &mem_used, allocator, steps) or_return
 			got_schema = true
 		case .Record_Batch:
 			if !got_schema {
 				return {}, fault_at(fb_start, .Missing_Schema)
 			}
-			rb := decode_and_validate_batch(mt, &info.schema, body_off, body_len, fb_start, info.num_rows, budget, &mem_used, allocator) or_return
+			rb := decode_and_validate_batch(mt, &info.schema, body_off, body_len, fb_start, info.num_rows, budget, &mem_used, allocator, &elems_used, max_exp) or_return
 			if merr := tape.charge_meta_mem(&mem_used, size_of(Record_Batch_Meta), budget, fb_start); merr != nil {
 				delete(rb.nodes, allocator)
 				delete(rb.buffers, allocator)
@@ -456,7 +476,7 @@ parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, al
 }
 
 @(private = "file", require_results)
-validate_field_node_lengths :: proc "contextless" (f: ^Field, expected_len: i64, exact: bool, rb: ^Record_Batch_Meta, ni: ^int, at: u64) -> tape.Error {
+validate_field_node_lengths :: proc "contextless" (f: ^Field, expected_len: i64, exact: bool, rb: ^Record_Batch_Meta, ni: ^int, at: u64, elems_used: ^u64, max_exp: u64) -> tape.Error {
 	if ni^ < 0 || ni^ >= len(rb.nodes) {
 		return fault_at(at, .Bad_Batch)
 	}
@@ -469,10 +489,17 @@ validate_field_node_lengths :: proc "contextless" (f: ^Field, expected_len: i64,
 	} else if fn.length < expected_len {
 		return fault_at(at, .Bad_Batch)
 	}
+	if f.kind == .Null && fn.null_count != -1 && fn.null_count != fn.length {
+		return fault_at(at, .Bad_Batch)
+	}
+	if u64(fn.length) > max_exp - elems_used^ {
+		return tape.Exceeded{at = at, kind = .Expansion}
+	}
+	elems_used^ += u64(fn.length)
 	#partial switch f.kind {
 	case .Struct:
 		for &c in f.children {
-			validate_field_node_lengths(&c, fn.length, false, rb, ni, at) or_return
+			validate_field_node_lengths(&c, fn.length, true, rb, ni, at, elems_used, max_exp) or_return
 		}
 	case .Fixed_Size_List:
 		if len(f.children) != 1 || f.bit_width < 0 {
@@ -482,17 +509,17 @@ validate_field_node_lengths :: proc "contextless" (f: ^Field, expected_len: i64,
 		if lsz > 0 && fn.length > max(i64) / lsz {
 			return fault_at(at, .Bad_Batch)
 		}
-		validate_field_node_lengths(&f.children[0], fn.length * lsz, false, rb, ni, at) or_return
+		validate_field_node_lengths(&f.children[0], fn.length * lsz, true, rb, ni, at, elems_used, max_exp) or_return
 	case .List, .Large_List, .Map:
 		for &c in f.children {
-			validate_field_node_lengths(&c, 0, false, rb, ni, at) or_return
+			validate_field_node_lengths(&c, 0, false, rb, ni, at, elems_used, max_exp) or_return
 		}
 	}
 	return nil
 }
 
 @(private = "file", require_results)
-validate_batch_layout :: proc "contextless" (schema: ^Schema, rb: ^Record_Batch_Meta, at: u64) -> tape.Error {
+validate_batch_layout :: proc "contextless" (schema: ^Schema, rb: ^Record_Batch_Meta, at: u64, elems_used: ^u64, max_exp: u64) -> tape.Error {
 	need_nodes, need_bufs := 0, 0
 	for &f in schema.fields {
 		cn, cb := field_layout_counts(&f)
@@ -504,7 +531,7 @@ validate_batch_layout :: proc "contextless" (schema: ^Schema, rb: ^Record_Batch_
 	}
 	ni := 0
 	for &f in schema.fields {
-		validate_field_node_lengths(&f, rb.length, true, rb, &ni, at) or_return
+		validate_field_node_lengths(&f, rb.length, true, rb, &ni, at, elems_used, max_exp) or_return
 	}
 	return nil
 }

@@ -7,38 +7,21 @@ import "stury:lib/core/tape"
 // Strings and byte strings: predicates, raw accessors, block constructors, concatenation, append, and hashing.
 
 is_text :: #force_inline proc "contextless" (v: Value) -> bool {
-	if v.kind == .String {
-		return true
-	}
-	if v.kind == .Node {
-		return node_is_text(node_token(v))
-	}
-	return v.kind == .Overlay && overlay_type(v) == .String
-}
-
-@(private)
-node_is_text :: #force_inline proc "contextless" (t: tape.Node) -> bool {
-	return t.kind == .String || t.kind == .Plain
+	return type_of(v) == .String
 }
 
 is_bytes :: #force_inline proc "contextless" (v: Value) -> bool {
-	if v.kind == .Bytes {
-		return true
-	}
-	if v.kind == .Node {
-		return node_token(v).kind == .Bytes
-	}
-	return v.kind == .Overlay && overlay_type(v) == .Bytes
+	return type_of(v) == .Bytes
 }
 
-// The raw bytes of byte string `v`, which live as long as `v`.
-bytes_of :: #force_inline proc "contextless" (v: Value) -> []u8 {
-	if v.kind == .Bytes {
+@(private = "file")
+raw_slice_of :: #force_inline proc "contextless" ($KIND: Kind, v: Value) -> []u8 {
+	if v.kind == KIND {
 		return v.s[:v.n]
 	}
 	if v.kind == .Overlay {
 		u := overlay_unwrap_scalar(v)
-		if u.kind == .Bytes {
+		if u.kind == KIND {
 			return u.s[:u.n]
 		}
 		if u.kind == .Node {
@@ -52,25 +35,14 @@ bytes_of :: #force_inline proc "contextless" (v: Value) -> []u8 {
 	return node_bytes(v)
 }
 
+// The raw bytes of byte string `v`, which live as long as `v`.
+bytes_of :: #force_inline proc "contextless" (v: Value) -> []u8 {
+	return raw_slice_of(.Bytes, v)
+}
+
 // The bytes of string `v`, which live as long as `v`.
 text_of :: #force_inline proc "contextless" (v: Value) -> string {
-	if v.kind == .String {
-		return string(v.s[:v.n])
-	}
-	if v.kind == .Overlay {
-		u := overlay_unwrap_scalar(v)
-		if u.kind == .String {
-			return string(u.s[:u.n])
-		}
-		if u.kind == .Node {
-			return string(node_bytes(u))
-		}
-		return ""
-	}
-	if v.kind != .Node || v.p == nil {
-		return ""
-	}
-	return string(node_bytes(v))
+	return string(raw_slice_of(.String, v))
 }
 
 // The raw UTF-8 bytes of `v` when it is a plain, undecoded string value (not an object key or escaped node).
@@ -105,8 +77,9 @@ node_bytes :: #force_inline proc "contextless" (v: Value) -> []u8 {
 // A string of `n` bytes the caller fills at the pointer returned, in a block of at least `room` bytes.
 @(require_results)
 make_text :: proc(h: ^Heap, n: int, room := 0) -> (Value, [^]u8, Status) {
+	MAX_WANT :: min(u64(max(int) - size_of(Str_Block) - 7), u64(max(u32)) - 7)
 	want := max(n, room)
-	if n < 0 || u64(n) > u64(max(u32)) || want > max(int) - size_of(Str_Block) - 7 {
+	if n < 0 || u64(want) > MAX_WANT {
 		return NULL, nil, fail(h, .Range, .To_Text)
 	}
 	raw_size := (size_of(Str_Block) + want + 7) & ~int(7)
@@ -151,24 +124,14 @@ text_value :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
 	return v, .Ok
 }
 
-// A byte string of `n` bytes the caller fills at the pointer returned, in a block of at least `room` bytes.
-@(require_results)
-make_bytes :: proc(h: ^Heap, n: int, room := 0) -> (Value, [^]u8, Status) {
-	v, p, st := make_text(h, n, room)
-	if st != .Ok {
-		return NULL, nil, st
-	}
-	v.kind = .Bytes
-	return v, p, .Ok
-}
-
 // A copy of byte slice `b` the run owns.
 @(require_results)
 bytes_value :: proc(h: ^Heap, b: []u8) -> (res: Value, status: Status) {
-	v, p, st := make_bytes(h, len(b))
+	v, p, st := make_text(h, len(b))
 	if st != .Ok {
 		return NULL, st
 	}
+	v.kind = .Bytes
 	if len(b) > 0 {
 		runtime.mem_copy_non_overlapping(p, raw_data(b), len(b))
 	}
@@ -182,6 +145,9 @@ concat_raw :: proc(h: ^Heap, a, b: Value, x, y: []u8, kind: Kind) -> (res: Value
 	}
 	if len(x) == 0 {
 		return retain(b), .Ok
+	}
+	if len(x) > max(int) - len(y) {
+		return NULL, fail(h, .Range, .To_Text)
 	}
 	v, p, st := make_text(h, len(x) + len(y))
 	if st != .Ok {
@@ -216,14 +182,23 @@ text_append :: proc(h: ^Heap, acc: ^Value, b: string) -> Status {
 	n := int(v.n)
 	if v.kind == .String && unique(v) {
 		x := (^Str_Block)(block_of(v))
-		if x.flags & BLOCK_HAS_ORIGIN == 0 && n + len(b) <= int(x.cap) {
+		if x.flags & BLOCK_HAS_ORIGIN == 0 && len(b) <= int(x.cap) - n {
 			runtime.mem_copy_non_overlapping(v.s[n:], raw_data(b), len(b))
 			acc.n = u32(n + len(b))
 			return .Ok
 		}
 	}
 	a := text_of(v)
-	w, p, s := make_text(h, len(a) + len(b), 2 * (len(a) + len(b)) if v.kind == .String && unique(v) else 0)
+	if len(a) > max(int) - len(b) {
+		return fail(h, .Range, .To_Text)
+	}
+	total := len(a) + len(b)
+	room := 0
+	if v.kind == .String && unique(v) {
+		max_room := int(min(u64(max(int)), u64(max(u32)) - 7))
+		room = 2 * total if total <= max_room / 2 else total
+	}
+	w, p, s := make_text(h, total, room)
 	if s != .Ok {
 		return s
 	}
@@ -236,17 +211,13 @@ text_append :: proc(h: ^Heap, acc: ^Value, b: string) -> Status {
 
 // Keyed 64-bit hash of the bytes of `s`, FNV-1a widened by a final mix.
 @(private)
-hash_text :: proc "contextless" (s: string, seed: u64 = 0) -> u64 {
-	x := u64(0xCBF29CE484222325) ~ seed
-	for c in transmute([]u8)s {
-		x = (x ~ u64(c)) * 0x100000001B3
-	}
-	return spell.mix64(x)
+hash_text :: #force_inline proc "contextless" (s: string, seed: u64) -> u64 {
+	return hash_bytes(transmute([]u8)s, seed ~ 0x9E3779B97F4A7C15)
 }
 
 // Keyed 64-bit hash of raw byte string `b`, domain-separated from `hash_text`.
 @(private)
-hash_bytes :: proc "contextless" (b: []u8, seed: u64 = 0) -> u64 {
+hash_bytes :: proc "contextless" (b: []u8, seed: u64) -> u64 {
 	x := u64(0xCBF29CE484222325) ~ 0x9E3779B97F4A7C15 ~ seed
 	for c in b {
 		x = (x ~ u64(c)) * 0x100000001B3

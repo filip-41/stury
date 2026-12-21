@@ -20,22 +20,6 @@ import "stury:lib/schema/rules"
 import "stury:testkit"
 import "stury:formats/yaml"
 
-@(private = "file")
-append_int_ascii :: proc(buf: ^[dynamic]u8, val: int) {
-	digits: [20]u8
-	k := len(digits)
-	v := val
-	for {
-		k -= 1
-		digits[k] = u8('0' + v % 10)
-		v /= 10
-		if v == 0 {
-			break
-		}
-	}
-	append(buf, ..digits[k:])
-}
-
 arrow_roundtrip_doc :: proc(
 	t: ^testing.T,
 	src_doc: ^tape.Document,
@@ -92,10 +76,7 @@ arrow_readback_json :: proc(t: ^testing.T, ipc: []u8, spec: arrow.Spec, loc := #
 	defer tape.destroy(&adoc)
 	out_json, _, jwerr := json.write(&adoc)
 	testing.expect_value(t, jwerr, nil, loc = loc)
-	defer delete(out_json)
-	out := make([]u8, len(out_json))
-	copy(out, out_json)
-	return string(out)
+	return string(out_json)
 }
 
 @(private = "file")
@@ -103,10 +84,11 @@ arrow_stream_roundtrip_json :: proc(t: ^testing.T, docs: []^tape.Document, spec:
 	acc: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc, context.allocator)
 	for d, i in docs {
-		ok, aerr := arrow.schema_accum_add(&acc, d, tape.ROOT)
+		ok, aerr := ops_write.columnar_accum_add(&acc, d, tape.ROOT)
 		testing.expectf(t, ok && aerr == nil, "%s prescan chunk %d err=%v", label, i, aerr, loc = loc)
 	}
-	schema := arrow.schema_accum_finish(&acc)
+	schema, serr := arrow.schema_accum_finish(&acc)
+	testing.expect_value(t, serr, nil, loc = loc)
 	defer arrow.destroy_schema(&schema)
 
 	buf: bytes.Buffer
@@ -162,11 +144,7 @@ arrow_file_and_stream_flat_roundtrip :: proc(t: ^testing.T) {
 			_, is_tab := adoc.ext.format.(tape.Tabular_Ext)
 			testing.expect(t, is_tab)
 
-			// Convert Arrow `tape.Document` back to JSON and check exact cell values!
-			out_json, _, jwerr := json.write(&adoc)
-			testing.expect_value(t, jwerr, nil)
-			defer delete(out_json)
-
+			// Check cell values and row count directly on the Arrow `tape.Document`.
 			r := tape.Reader{doc = &adoc}
 			row0, p0 := tape.element(r, tape.ROOT, 0)
 			testing.expect_value(t, p0, tape.Presence.Found)
@@ -184,11 +162,7 @@ arrow_file_and_stream_flat_roundtrip :: proc(t: ^testing.T) {
 			ok2, _ := tape.member(r, row2, "ok")
 			testing.expect_value(t, adoc.nodes[ok2].kind, tape.Kind.Null)
 
-			// Re-parse emitted JSON to verify structural validity and row count.
-			rt_doc, rt_err := json.build(out_json)
-			testing.expect_value(t, rt_err, nil)
-			defer tape.destroy(&rt_doc)
-			n_rows, np, _ := tape.length({doc = &rt_doc}, tape.ROOT, context.allocator)
+			n_rows, np, _ := tape.length(r, tape.ROOT, context.allocator)
 			testing.expect(t, np == .Found && n_rows == 4)
 		}
 	}
@@ -197,7 +171,7 @@ arrow_file_and_stream_flat_roundtrip :: proc(t: ^testing.T) {
 @(test)
 arrow_all_integer_and_float_widths_and_binary :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// Build a CBOR document with integers, floats, and raw byte strings.
+	// Build a JSON document with integers, floats, and raw byte strings.
 	num_json := `[
 		{"i8": -120, "i16": -30000, "i32": -100000, "i64": -9000000000, "u8": 250, "u16": 65000, "u32": 4000000000, "u64": 18000000000000000000, "f32": 1.5, "f64": 3.141592653589793}
 	]`
@@ -340,7 +314,8 @@ arrow_column_pruning_and_batch_skipping :: proc(t: ^testing.T) {
 			if c == 9 {
 				append(&jbuf, ..transmute([]u8)string("\"payload_string_0123456789_abcdef\""))
 			} else {
-				append_int_ascii(&jbuf, r * 10 + c)
+				nbuf: [24]u8
+				append(&jbuf, ..nbuf[:spell.put_i64(&nbuf[0], i64(r * 10 + c))])
 			}
 		}
 		append(&jbuf, '}')
@@ -453,6 +428,65 @@ arrow_from_rules_description :: proc(t: ^testing.T) {
 	testing.expect(t, rt.fields[4].name == "created" && rt.fields[4].kind == .Timestamp && rt.fields[4].timezone == "UTC")
 	testing.expect(t, rt.fields[5].name == "nums" && rt.fields[5].kind == .List && len(rt.fields[5].children) == 1 && rt.fields[5].children[0].bit_width == 32)
 	testing.expect(t, rt.fields[6].name == "pt" && rt.fields[6].kind == .Struct && len(rt.fields[6].children) == 2 && rt.fields[6].children[0].precision == .Double)
+	testing.expect(t, rt.has_nested && rt.has_formatted && rt.has_dates)
+
+	// C3: Decimal128/256 round-trip through arrow.write -> arrow.build.
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`[{"d128":"12.34","d256":"-12345678901234567890123456789012345678901234.123456"}]`))
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		df := []arrow.Field{
+			{name = "d128", kind = .Decimal, dec_prec = 10, dec_scale = 2, bit_width = 128},
+			{name = "d256", kind = .Decimal, dec_prec = 50, dec_scale = 6, bit_width = 256},
+		}
+		ds := arrow.Schema{fields = df}
+		ipc, _, werr := arrow.write(&jdoc, .File, {}, {schema = &ds})
+		testing.expect_value(t, werr, nil)
+		defer delete(ipc)
+		doc, derr := arrow.build(ipc, .File)
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&doc)
+	}
+	// C1/C2/C3/C5: reject map-only/mixed additional, unknown Scalar_Kind, bad Decimal bounds, and depth-64.
+	{
+		chk := proc(t: ^testing.T, fn: proc(d: ^rules.Description), loc := #caller_location) {
+			d2 := rules.description_init()
+			defer rules.description_destroy(&d2)
+			fn(&d2)
+			_, err := arrow.from_rules_description(&d2)
+			testing.expect_value(t, err, rules.Schema_Map_Error.Unsupported_Rule, loc = loc)
+		}
+		chk(t, proc(d: ^rules.Description) {
+			nv := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+			oi := i32(len(d.objects)); append(&d.objects, rules.Object{additional = nv, keys = rules.NONE})
+			nm := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = oi})
+			ms := make([]rules.Member, 1); ms[0] = {name = "m", node = nm, required = true}
+			ri := i32(len(d.objects)); append(&d.objects, rules.Object{members = ms, additional = rules.NONE, keys = rules.NONE})
+			d.root = rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = ri})
+		})
+		chk(t, proc(d: ^rules.Description) {
+			n0 := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Number}, scalar = {kind = rules.Scalar_Kind(255)}, array = -1, object = -1})
+			ms := make([]rules.Member, 1); ms[0] = {name = "x", node = n0, required = true}
+			ri := i32(len(d.objects)); append(&d.objects, rules.Object{members = ms, additional = rules.NONE, keys = rules.NONE})
+			d.root = rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = ri})
+		})
+		chk(t, proc(d: ^rules.Description) {
+			n0 := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Number}, scalar = {kind = .Decimal, precision = 77, scale = 0}, array = -1, object = -1})
+			ms := make([]rules.Member, 1); ms[0] = {name = "d", node = n0, required = true}
+			ri := i32(len(d.objects)); append(&d.objects, rules.Object{members = ms, additional = rules.NONE, keys = rules.NONE})
+			d.root = rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = ri})
+		})
+		chk(t, proc(d: ^rules.Description) {
+			cur := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+			for _ in 0 ..< 64 {
+				ai := i32(len(d.arrays)); append(&d.arrays, rules.Array{items = cur})
+				cur = rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Array}, array = ai, object = -1})
+			}
+			ms := make([]rules.Member, 1); ms[0] = {name = "deep", node = cur, required = true}
+			ri := i32(len(d.objects)); append(&d.objects, rules.Object{members = ms, additional = rules.NONE, keys = rules.NONE})
+			d.root = rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = ri})
+		})
+	}
 }
 
 @(test)
@@ -542,7 +576,7 @@ arrow_rejects_malformed_inputs :: proc(t: ^testing.T) {
 	bad_s := transmute([]u8)string("\xff\xff\xff\xff\x00\x00\x00\x00")
 	verr_s := arrow.validate(bad_s, .Stream)
 	testing.expect(t, verr_s != nil)
-	testing.expect(t, len(arrow.error_message(buf[:], verr_s, bad_s)) > 0)
+	testing.expect(t, len(arrow.error_message(buf[:], verr_s, bad_s, .Stream)) > 0)
 }
 
 @(test)
@@ -711,7 +745,8 @@ arrow_zstd_and_lz4_compress_large_table :: proc(t: ^testing.T) {
 	for i in 0 ..< 1500 {
 		if i > 0 { append(&b, ',') }
 		append(&b, `{"id":`)
-		append_int_ascii(&b, i)
+		nbuf: [24]u8
+		append(&b, ..nbuf[:spell.put_i64(&nbuf[0], i64(i))])
 		append(&b, `,"svc":"payments-eu-central-1","msg":"repeated compressible payload 0123456789abcdef"}`)
 	}
 	append(&b, ']')
@@ -925,6 +960,25 @@ arrow_write_options_nullable_and_number_edges :: proc(t: ^testing.T) {
 	_, _, w_wide_err := arrow.write(&wdoc, .File)
 	_, is_wide_ref := w_wide_err.(ops_write.Refused)
 	testing.expect(t, is_wide_ref)
+
+	// G060-F04: header-only CSV emits 2 nullable .Null fields and reads back [].
+	hdr_doc, herr := dsv.build(transmute([]u8)string("a,b\n"), .Csv); defer tape.destroy(&hdr_doc)
+	hdr_ipc, _, hwe := arrow.write(&hdr_doc, .File); defer delete(hdr_ipc)
+	hdr_json := arrow_readback_json(t, hdr_ipc, .File); defer delete(transmute([]u8)hdr_json)
+	testing.expect(t, herr == nil && hwe == nil && hdr_json == "[]")
+
+	// R1-C1: nanosecond Time/Timestamp preserved on inferred write.
+	ns_fields := [2]arrow.Field{
+		{name = "tm", kind = .Time, bit_width = 64, time_unit = .Nanosecond, nullable = true},
+		{name = "ts", kind = .Timestamp, time_unit = .Nanosecond, timezone = "UTC", nullable = true},
+	}
+	ns_schema := arrow.Schema{fields = ns_fields[:]}
+	ns_src, _ := json.build(transmute([]u8)string(`[{"tm":"10:20:30.123456789","ts":"2024-01-15T10:20:30.123456789Z"}]`)); defer tape.destroy(&ns_src)
+	ns_ipc0, _, _ := arrow.write(&ns_src, .File, {}, {schema = &ns_schema}); defer delete(ns_ipc0)
+	ns_doc, _ := arrow.build(ns_ipc0); defer tape.destroy(&ns_doc)
+	ns_ipc1, _, nw1 := arrow.write(&ns_doc, .File); defer delete(ns_ipc1)
+	ns_rb := arrow_readback_json(t, ns_ipc1, .File); defer delete(transmute([]u8)ns_rb)
+	testing.expect(t, nw1 == nil && ns_rb == `[{"tm":"10:20:30.123456789","ts":"2024-01-15T10:20:30.123456789Z"}]`)
 }
 
 @(test)
@@ -955,10 +1009,11 @@ arrow_prescan_late_gone_nullable_and_destroy :: proc(t: ^testing.T) {
 	acc: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc, context.allocator)
 	for d in ([3]^tape.Document{&d1, &d2, &d3}) {
-		ok, aerr := arrow.schema_accum_add(&acc, d, tape.ROOT)
+		ok, aerr := ops_write.columnar_accum_add(&acc, d, tape.ROOT)
 		testing.expect(t, ok && aerr == nil)
 	}
-	schema := arrow.schema_accum_finish(&acc)
+	schema, serr := arrow.schema_accum_finish(&acc)
+	testing.expect_value(t, serr, nil)
 	defer arrow.destroy_schema(&schema)
 	testing.expect_value(t, len(schema.fields), 3)
 	for &f in schema.fields {
@@ -979,23 +1034,61 @@ arrow_prescan_late_gone_nullable_and_destroy :: proc(t: ^testing.T) {
 	// Conflicting chunk abandons the prescan; destroy must be clean.
 	acc2: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc2, context.allocator)
-	ok1, e_ok1 := arrow.schema_accum_add(&acc2, &d1, tape.ROOT)
+	ok1, e_ok1 := ops_write.columnar_accum_add(&acc2, &d1, tape.ROOT)
 	testing.expect(t, ok1 && e_ok1 == nil)
-	ok2, e_ok2 := arrow.schema_accum_add(&acc2, &dbad, tape.ROOT)
+	ok2, e_ok2 := ops_write.columnar_accum_add(&acc2, &dbad, tape.ROOT)
 	testing.expect(t, !ok2 && e_ok2 == nil, "struct/int conflict must abandon prescan")
-	arrow.schema_accum_destroy(&acc2)
+	ops_write.columnar_accum_destroy(&acc2)
+
+	// R1-C2: schema_accum_finish propagates OOM instead of returning an empty Schema.
+	acc_oom: ops_write.Columnar_Accum
+	arrow.schema_accum_init(&acc_oom, context.allocator)
+	aok_o, aerr_o := ops_write.columnar_accum_add(&acc_oom, &d1, tape.ROOT)
+	testing.expect(t, aok_o && aerr_o == nil)
+	saved_alloc := acc_oom.allocator
+	acc_oom.allocator = mem.Allocator{
+		procedure = proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed { return nil, .Out_Of_Memory }
+			a := (^mem.Allocator)(data)
+			return a.procedure(a.data, mode, size, alignment, old_memory, old_size, loc)
+		},
+		data = &saved_alloc,
+	}
+	_, ferr_o := arrow.schema_accum_finish(&acc_oom)
+	testing.expect_value(t, ferr_o, runtime.Allocator_Error.Out_Of_Memory)
 }
 
-// Buffered-vs-streamed parity through the prescan stream writer (File and
-// Stream specs): widening, neg+u64 promotion, late/gone columns, and
-// all-null columns must read back byte-identically to the buffered writer.
+@(private = "file")
+check_stream_vs_buffered_json :: proc(t: ^testing.T, chunks: []string, combined: string, spec: arrow.Spec, label: string, dups := tape.Duplicates.Default, loc := #caller_location) {
+	docs: [2]tape.Document
+	ptrs: [2]^tape.Document
+	for c, i in chunks {
+		d, e := json.build(transmute([]u8)c, .Json, {dups = dups})
+		testing.expect_value(t, e, nil, loc = loc)
+		docs[i], ptrs[i] = d, &docs[i]
+	}
+	defer for i in 0 ..< len(chunks) { tape.destroy(&docs[i]) }
+	dall := ptrs[0]
+	combined_doc: tape.Document
+	if len(combined) > 0 {
+		e: tape.Error
+		combined_doc, e = json.build(transmute([]u8)combined, .Json, {dups = dups})
+		testing.expect_value(t, e, nil, loc = loc)
+		dall = &combined_doc
+	}
+	defer if len(combined) > 0 { tape.destroy(&combined_doc) }
+	bipc, _, bwerr := arrow.write(dall, spec); defer delete(bipc)
+	testing.expectf(t, bwerr == nil, "%s spec=%v buffered write: %v", label, spec, bwerr, loc = loc)
+	want := arrow_readback_json(t, bipc, spec, loc); defer delete(transmute([]u8)want)
+	got := arrow_stream_roundtrip_json(t, ptrs[:len(chunks)], spec, label, loc); defer delete(transmute([]u8)got)
+	testing.expectf(t, got == want, "%s spec=%v streamed=%s buffered=%s", label, spec, got, want, loc = loc)
+}
+
+// Buffered-vs-streamed parity through the prescan stream writer (File and Stream specs).
 @(test)
 arrow_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		name, chunk1, chunk2, combined: string,
-	}
-	cases := [?]Case{
+	cases := [?][4]string{
 		{"widening", `[{"v":1},{"v":2}]`, `[{"v":1.5}]`, `[{"v":1},{"v":2},{"v":1.5}]`},
 		{"neg_u64", `[{"v":-1}]`, `[{"v":18446744073709551615}]`, `[{"v":-1},{"v":18446744073709551615}]`},
 		{"u64", `[{"v":9223372036854775808}]`, `[{"v":5}]`, `[{"v":9223372036854775808},{"v":5}]`},
@@ -1004,77 +1097,25 @@ arrow_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
 		{"nulls", `[{"a":1,"b":10},{"a":null,"b":20}]`, `[{"a":3,"b":null}]`, `[{"a":1,"b":10},{"a":null,"b":20},{"a":3,"b":null}]`},
 	}
 	for spec in ([2]arrow.Spec{.File, .Stream}) {
-		for c in cases {
-			d1, e1 := json.build(transmute([]u8)c.chunk1)
-			testing.expect_value(t, e1, nil)
-			defer tape.destroy(&d1)
-			d2, e2 := json.build(transmute([]u8)c.chunk2)
-			testing.expect_value(t, e2, nil)
-			defer tape.destroy(&d2)
-			dall, e3 := json.build(transmute([]u8)c.combined)
-			testing.expect_value(t, e3, nil)
-			defer tape.destroy(&dall)
-
-			bipc, _, bwerr := arrow.write(&dall, spec)
-			testing.expectf(t, bwerr == nil, "%s spec=%v buffered write: %v", c.name, spec, bwerr)
-			defer delete(bipc)
-			want := arrow_readback_json(t, bipc, spec)
-			defer delete(transmute([]u8)want)
-
-			got := arrow_stream_roundtrip_json(t, {&d1, &d2}, spec, c.name)
-			defer delete(transmute([]u8)got)
-			testing.expectf(t, got == want, "%s spec=%v streamed=%s buffered=%s", c.name, spec, got, want)
-		}
+		for c in cases { check_stream_vs_buffered_json(t, {c[1], c[2]}, c[3], spec, c[0]) }
 	}
-
-	// Duplicate keys under each build policy resolve identically.
-	dup_src := `[{"a":1,"a":3},{"a":2,"a":4}]`
 	for pol in ([?]tape.Duplicates{.First, .Last, .Group, .All}) {
-		d1, e1 := json.build(transmute([]u8)dup_src, .Json, {dups = pol})
-		testing.expect_value(t, e1, nil)
-		defer tape.destroy(&d1)
-		bipc, _, bwerr := arrow.write(&d1, .File)
-		testing.expectf(t, bwerr == nil, "dups=%v buffered write: %v", pol, bwerr)
-		defer delete(bipc)
-		want := arrow_readback_json(t, bipc, .File)
-		defer delete(transmute([]u8)want)
-
-		got := arrow_stream_roundtrip_json(t, {&d1}, .File, "dups")
-		defer delete(transmute([]u8)got)
-		testing.expectf(t, got == want, "dups=%v streamed=%s buffered=%s", pol, got, want)
+		check_stream_vs_buffered_json(t, {`[{"a":1,"a":3},{"a":2,"a":4}]`}, "", .File, "dups", pol)
 	}
 }
 
-// Mixed-type duplicate values: only the policy-selected occurrence may
-// widen the schema (int+float, neg+u64) in both the prescan and the
-// buffered writer; streamed and buffered readbacks must agree.
+// Mixed-type duplicate values: only the policy-selected occurrence may widen the schema.
 @(test)
 arrow_prescan_dup_mixed_type_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	cases := [?]struct {
-		name, src: string,
-	}{
+	cases := [?][2]string{
 		{"int_float", `[{"a":1,"a":2.5},{"a":3,"a":4.5}]`},
 		{"float_int", `[{"a":2.5,"a":1},{"a":4.5,"a":3}]`},
 		{"neg_u64", `[{"a":-1,"a":18446744073709551615},{"a":-2,"a":9223372036854775808}]`},
 		{"u64_neg", `[{"a":18446744073709551615,"a":-1},{"a":9223372036854775808,"a":-2}]`},
 	}
 	for pol in ([?]tape.Duplicates{.First, .Group, .Last}) {
-		for c in cases {
-			d1, e1 := json.build(transmute([]u8)c.src, .Json, {dups = pol})
-			testing.expect_value(t, e1, nil)
-			defer tape.destroy(&d1)
-
-			bipc, _, bwerr := arrow.write(&d1, .File)
-			testing.expectf(t, bwerr == nil, "%s dups=%v buffered write: %v", c.name, pol, bwerr)
-			defer delete(bipc)
-			want := arrow_readback_json(t, bipc, .File)
-			defer delete(transmute([]u8)want)
-
-			got := arrow_stream_roundtrip_json(t, {&d1}, .File, c.name)
-			defer delete(transmute([]u8)got)
-			testing.expectf(t, got == want, "%s dups=%v streamed=%s buffered=%s", c.name, pol, got, want)
-		}
+		for c in cases { check_stream_vs_buffered_json(t, {c[1]}, "", .File, c[0], pol) }
 	}
 }
 
@@ -1163,7 +1204,7 @@ arrow_agg_scan_ci_and_dedup :: proc(t: ^testing.T) {
 @(test)
 arrow_stream_group_dup_and_validation :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// 1. Buffered vs streamed `.Group` duplicate-key parity (first occurrence wins in both).
+	// 1. Buffered `.Group` materializes repeated sibling keys into arrays; flat prescan falls back cleanly.
 	dup_src := `[{"a":1,"a":3},{"a":2,"a":4}]`
 	d1, e1 := json.build(transmute([]u8)dup_src, .Json, {dups = .All})
 	testing.expect_value(t, e1, nil)
@@ -1177,11 +1218,33 @@ arrow_stream_group_dup_and_validation :: proc(t: ^testing.T) {
 	defer delete(bipc)
 	want := arrow_readback_json(t, bipc, .File)
 	defer delete(transmute([]u8)want)
-	testing.expect_value(t, want, `[{"a":1},{"a":2}]`)
+	testing.expect_value(t, want, `[{"a":[1,3]},{"a":[2,4]}]`)
 
-	got := arrow_stream_roundtrip_json(t, {&d1}, .File, "group")
-	defer delete(transmute([]u8)got)
-	testing.expect_value(t, got, want)
+	gacc: ops_write.Columnar_Accum
+	arrow.schema_accum_init(&gacc, context.allocator)
+	gok, gerr := ops_write.columnar_accum_add(&gacc, &d1, tape.ROOT)
+	ops_write.columnar_accum_destroy(&gacc)
+	testing.expect(t, !gok && gerr == nil)
+
+	// C2: negative batch_rows rejected; max(int) batch_rows does not overflow.
+	_, _, br_err := arrow.write(&d1, .File, {}, {batch_rows = -1})
+	_, is_br_bo := br_err.(tape.Bad_Option)
+	testing.expect(t, is_br_bo)
+	big_ipc, _, big_err := arrow.write(&d1, .File, {}, {batch_rows = max(int)}); defer delete(big_ipc)
+	testing.expect_value(t, big_err, nil)
+
+	// C4: sort_keys with nil sink must not mutate caller's schema.fields order.
+	sk_fields := [2]arrow.Field{{name = "z", kind = .Int, bit_width = 64, is_signed = true}, {name = "a", kind = .Int, bit_width = 64, is_signed = true}}
+	sk_schema := arrow.Schema{fields = sk_fields[:]}
+	sk_sw: arrow.Stream_Writer
+	_, sk_err := arrow.stream_writer_begin_schema(&sk_sw, {}, .Stream, {sort_keys = true}, arrow.DEFAULT_ENCODE_OPTIONS, &sk_schema, context.allocator)
+	testing.expect(t, sk_err != nil && sk_schema.fields[0].name == "z")
+
+	// G059-F01: .Null field with nullable=false accepts null values.
+	ndoc, _ := json.build(transmute([]u8)string(`[{"n":null}]`)); defer tape.destroy(&ndoc)
+	nsc := arrow.Schema{fields = ([]arrow.Field{{name = "n", kind = .Null, nullable = false}})}
+	nipc, _, nwe := arrow.write(&ndoc, .File, {}, {schema = &nsc}); defer delete(nipc)
+	testing.expect_value(t, nwe, nil)
 
 	// 2. Nil sink, invalid codec, big-endian schema, and invalid flat field rejection (with tracking allocator).
 	make_single_field_schema :: proc(f: arrow.Field, big_endian: bool, a: runtime.Allocator) -> arrow.Schema {
@@ -1302,5 +1365,70 @@ arrow_debloat_regressions :: proc(t: ^testing.T) {
 		defer tape.destroy(&sdoc)
 		testing.expect(t, len(sdoc.nodes) > 1 && sdoc.nodes[1].spelling & tape.CONTAINER_PARTIAL == 0,
 			"complete row with extra missing demand must not set CONTAINER_PARTIAL")
+
+		// 4. G024-F01: missing column name stored once in `partial.names`, not once per row.
+		dm, dmerr := tape.demand_of({{tape.All{}, tape.Name("a")}, {tape.All{}, tape.Name("missing_col_name")}})
+		testing.expect_value(t, dmerr, nil)
+		defer tape.destroy(&dm)
+		mdoc, mderr := arrow.scan(ipc, &dm, .File)
+		testing.expect_value(t, mderr, nil)
+		defer tape.destroy(&mdoc)
+		testing.expect_value(t, len(mdoc.partial.names), len("missing_col_name"))
+		row1, r1p := tape.element(tape.Reader{doc = &mdoc}, tape.ROOT, 1)
+		testing.expect_value(t, r1p, tape.Presence.Found)
+		_, mp := tape.member(tape.Reader{doc = &mdoc}, row1, "missing_col_name")
+		testing.expect_value(t, mp, tape.Presence.Missing)
+	}
+
+	// 5. G022-F01/F02: duplicate top-level column parity for scan & records_scan under .First/.Last/.Group.
+	{
+		df := [2]arrow.Field{{name = "x", kind = .Int, bit_width = 64, is_signed = true}, {name = "x", kind = .Int, bit_width = 64, is_signed = true}}
+		v1, v2 := transmute([8]u8)i64le(11), transmute([8]u8)i64le(22)
+		fns := [2]Test_Field_Node{{length = 1}, {length = 1}}
+		bufs := [4][]u8{nil, v1[:], nil, v2[:]}
+		ds := build_custom_ipc_stream(df[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		defer delete(ds)
+		dx, _ := tape.demand_of({{tape.All{}, tape.Name("x")}})
+		defer tape.destroy(&dx)
+		drx, _ := tape.demand_of({{tape.Name("x")}})
+		defer tape.destroy(&drx)
+		for tc in ([3]struct{ d: tape.Duplicates, want: int }{{.First, 1}, {.Last, 1}, {.Group, 2}}) {
+			sd, se := arrow.scan(ds, &dx, .Stream, {}, {dups = tc.d})
+			testing.expect_value(t, se, nil)
+			testing.expect_value(t, len(sd.partial.answers), tc.want)
+			tape.destroy(&sd)
+			rr := arrow.records_open(ds, .Elements, .Stream, {dups = tc.d})
+			rm: [1]tape.Record; rd: [1]tape.Document
+			testing.expect_value(t, arrow.records_scan(&rr, &drx, rm[:], rd[:]), 1)
+			testing.expect_value(t, len(rd[0].partial.answers), tc.want)
+			tape.destroy_records(&rr)
+		}
+	}
+
+	// 6. G024-F02 + G025-F02 + R1 C3: num_rows > max(u32) and step budgets across scan paths.
+	{
+		nf := [1]arrow.Field{{name = "n", kind = .Null, nullable = true}}
+		big_fns := [1]Test_Field_Node{{length = 5_000_000_000, null_count = 5_000_000_000}}
+		bs := build_custom_ipc_stream(nf[:], []i64{5_000_000_000}, [][]Test_Field_Node{big_fns[:]}, [][][]u8{nil}, .None)
+		defer delete(bs)
+		d0, _ := tape.demand_of({{tape.Index(0), tape.Name("n")}})
+		defer tape.destroy(&d0)
+		_, berr := arrow.scan(bs, &d0, .Stream, {}, {budget = {expansion = max(u64)}})
+		bex, is_bex := berr.(tape.Exceeded)
+		testing.expectf(t, is_bex && bex.kind == .Nodes, "G024-F02 got %v", berr)
+
+		sfns := [1]Test_Field_Node{{length = 1000, null_count = 1000}}
+		ss := build_custom_ipc_stream(nf[:], []i64{1000}, [][]Test_Field_Node{sfns[:]}, [][][]u8{nil}, .None)
+		defer delete(ss)
+		dall, _ := tape.demand_of({{tape.All{}}})
+		defer tape.destroy(&dall)
+		_, werr := arrow.scan(ss, &dall, .Stream, {}, {budget = {steps = 5}})
+		wex, is_wex := werr.(tape.Exceeded)
+		testing.expect(t, is_wex && wex.kind == .Steps)
+		dfast, _ := tape.demand_of({{tape.All{}, tape.Name("n")}})
+		defer tape.destroy(&dfast)
+		_, ferr := arrow.scan(ss, &dfast, .Stream, {}, {budget = {steps = 5}})
+		fex, is_fex := ferr.(tape.Exceeded)
+		testing.expect(t, is_fex && fex.kind == .Steps)
 	}
 }

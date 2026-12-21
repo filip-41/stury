@@ -400,11 +400,12 @@ cli_value_emit :: proc(
 		}
 		e, _ := engine.entry_of_spec(cfg.to_spec)
 		clear(&w.buf)
-		ew := Emit_Writer{emit = emit}
+		ew: Emit_Writer = ---
+		ew.emit, ew.cursor, ew.last_byte, ew.wrote_any, ew.stopped = emit, 0, 0, false, false
 		ew_w := emit_writer_io(&ew)
 		val_dropped: tape.Facts
 		balloc := sh.budget_alloc if sh.budget_alloc.procedure != nil else w.alloc
-		buf_yaml := e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1
+		buf_yaml := e.family == .Yaml && sync.atomic_load(&cfg.yaml_docs_emitted) >= 1
 		ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {} if buf_yaml else ew_w, int(sh.budget.depth), balloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped)
 		if !ok {
 			defer delete(emsg, balloc)
@@ -431,7 +432,8 @@ cli_value_emit :: proc(
 			if _, werr := io.write(ew_w, nl[:]); werr != .None { return .Stopped }
 		}
 		if !emit_writer_flush(&ew) { return .Stopped }
-		if cfg.one_doc || e.family == .Yaml { _ = sync.atomic_add(&cfg.docs_emitted, 1) }
+		if cfg.one_doc { _ = sync.atomic_add(&cfg.docs_emitted, 1) }
+		if e.family == .Yaml { _ = sync.atomic_add(&cfg.yaml_docs_emitted, 1) }
 		return .None
 	}
 	if sh.o.path_out != .None && !sh.o.where_mode && allow_tabular {
@@ -453,7 +455,7 @@ cli_value_emit :: proc(
 				}
 				if rsc, rscok := value_sheet_coord(row_v, &ex.sql_sheet_sb); rscok {
 					fb_sheet = rsc
-				} else if rpl, rok := query.value_place(&w.h, row_v); rok {
+				} else if rpl, rok := query.value_place(row_v); rok {
 					if line_off != 0 && rpl.line > 0 {
 						rpl.line = u64(max(i64(rpl.line) + line_off, 1))
 					}
@@ -622,8 +624,13 @@ cli_pre_eval_mark :: proc(ctx: rawptr, cur_w: ^Query_Worker) -> bool {
 cli_post_eval :: proc(ctx: rawptr, cur_w: ^Query_Worker, was_unwritten: bool, ee: ^engine.Exec_Error) {
 	sh := (^Shared_Query_State)(ctx)
 	ex := cw_extra(cur_w)
-	if sh.lang == .Sql && sh.cfg != nil && cur_w.sql_run.ec.saw_str_num_cmp {
-		sync.atomic_store(&sh.cfg.sql_saw_str_num_cmp, 1)
+	if sh.lang == .Sql && sh.cfg != nil {
+		if cur_w.sql_run.ec.saw_str_num_cmp {
+			sync.atomic_store(&sh.cfg.sql_saw_str_num_cmp, 1)
+		}
+		if cur_w.sql_run.ec.param_str_num_mask != 0 {
+			_ = sync.atomic_or(&sh.cfg.sql_param_str_num_mask, cur_w.sql_run.ec.param_str_num_mask)
+		}
 	}
 	if sh.direct_tab_active && cur_w == sh.serial_worker && ex.tw != nil {
 		tcode := finish_tab_writer(cur_w, sh.osink, sh.stderr_w, cur_w.alloc)

@@ -5,9 +5,9 @@ import "base:runtime"
 // W3C XPath 1.0 AST, compiled immutable `Program`, namespace bindings, and compile error types.
 
 @(private)
-DEFAULT_MAX_DEPTH :: 256
+DEFAULT_MAX_DEPTH :: 192
 @(private)
-MAX_COMPILE_DEPTH :: 512
+MAX_COMPILE_DEPTH :: 192
 
 @(private)
 Expr_Id :: distinct i32

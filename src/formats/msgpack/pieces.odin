@@ -12,11 +12,7 @@ import "stury:lib/ops/build"
 // Streaming piece-by-piece MessagePack walks across arbitrarily cut input windows.
 
 @(private)
-Piece :: struct {
-	using base: binary.Piece,
-	skip_open:  bool,
-	skip_end:   bool,
-}
+Piece :: binary.Piece
 
 @(private)
 short :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), at, d, top: u64, passing: bool) -> hook.Walk_Result {
@@ -32,12 +28,7 @@ short :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), at, d, to
 count_short :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), i, hl, arg, pair: u64) -> hook.Walk_Result {
 	piece: ^binary.Piece
 	when .Windows in C {
-		if s := w.piece[0]; s != nil {
-			if s.more && s.skip_open {
-				return 0
-			}
-			piece = &s.base
-		}
+		piece = w.piece[0]
 	}
 	return binary.count_short(piece, w.whole, i, hl, arg, pair, DETAILS)
 }
@@ -45,7 +36,7 @@ count_short :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), 
 @(private = "file", cold)
 piece_cut :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), i, d, top: u64, passing: bool) -> hook.Walk_Result {
 	when .Windows in C {
-		return binary.piece_cut(&w.piece[0].base, w.stack, i, d, top, passing)
+		return binary.piece_cut(w.piece[0], w.stack, i, d, top, passing)
 	}
 	return hook.walk_result(i, hook.WALK_MORE)
 }
@@ -63,29 +54,9 @@ nested :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r: hook.
 @(private = "file", cold)
 piece_nest :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r: hook.Walk_Result, nest: hook.Nest, start, d, top: u64) -> hook.Walk_Result {
 	when .Windows in C {
-		return binary.piece_nest(&w.piece[0].base, w.stack, r, nest, start, d, top)
+		return binary.piece_nest(w.piece[0], w.stack, r, nest, start, d, top)
 	}
 	return r
-}
-
-@(private)
-piece_track :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), s: ^Piece, t: tape.Token, d: u64) -> bool #no_bounds_check {
-	if t.role > .Key {
-		return true
-	}
-	if t.kind > .Plain || t.kind == .End {
-		if t.kind == .End {
-			if s.skip_end && d == 1 {
-				s.skip_end = false
-				return true
-			}
-		} else if s.skip_open {
-			s.skip_open = false
-			return true
-		}
-		return hook.piece_track_container(w.ctx, &s.state, &s.refused, t)
-	}
-	return hook.piece_track_scalar(&s.state, t)
 }
 
 @(private)
@@ -94,13 +65,14 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	walk_fn :: proc "contextless" (text: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, s: ^Piece) -> hook.Walk_Result {
 		return piece_walk(text, S, opts, h, regs, a, ctx, on, s)
 	}
+	// When a single str/bin/ext spans a window boundary, `s.cut.i` stays pinned at its header (zero-copy view).
 	keep_fn :: proc "contextless" (s: ^Piece, to: u64) -> u64 {
 		return to if s.holding else s.cut.i
 	}
 	return binary.piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, DETAILS, Piece, walk_fn, keep_fn)
 }
 
-@(private)
+@(private = "file")
 piece_walk :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), s: ^Piece) -> (r: hook.Walk_Result) {
 	hook.check(H)
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)

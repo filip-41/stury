@@ -7,7 +7,7 @@ import "stury:lib/base/spell"
 import "stury:lib/ops/write"
 
 // Canonical shortest-form MessagePack wire encoders shared across document writing, marshaling,
-// model dumping, overlay editing, and the streaming token writer.
+// model dumping, and overlay editing.
 
 // Requires >= 9 writable bytes at `p`.
 @(private)
@@ -84,42 +84,35 @@ encode_float_bits :: #force_inline proc "contextless" (p: [^]u8, bits: u64) -> i
 	return 9
 }
 
-@(private)
-encode_str_head :: #force_inline proc "contextless" (p: [^]u8, n: u32) -> int #no_bounds_check {
+@(private = "file")
+encode_len_head :: #force_inline proc "contextless" (p: [^]u8, n: u32, $FIX: bool) -> int #no_bounds_check {
+	when FIX {
+		if n <= 31 {
+			p[0] = 0xa0 | u8(n)
+			return 1
+		}
+	}
+	BASE :: u8(0xd9) when FIX else u8(0xc4)
 	switch {
-	case n <= 31:
-		p[0] = 0xa0 | u8(n)
-		return 1
 	case n <= 0xff:
-		p[0], p[1] = 0xd9, u8(n)
+		p[0], p[1] = BASE, u8(n)
 		return 2
 	case n <= 0xffff:
-		p[0] = 0xda
+		p[0] = BASE + 1
 		endian.unchecked_put_u16be(p[1:3], u16(n))
 		return 3
 	case:
-		p[0] = 0xdb
+		p[0] = BASE + 2
 		endian.unchecked_put_u32be(p[1:5], n)
 		return 5
 	}
 }
 
 @(private)
-encode_bin_head :: #force_inline proc "contextless" (p: [^]u8, n: u32) -> int #no_bounds_check {
-	switch {
-	case n <= 0xff:
-		p[0], p[1] = 0xc4, u8(n)
-		return 2
-	case n <= 0xffff:
-		p[0] = 0xc5
-		endian.unchecked_put_u16be(p[1:3], u16(n))
-		return 3
-	case:
-		p[0] = 0xc6
-		endian.unchecked_put_u32be(p[1:5], n)
-		return 5
-	}
-}
+encode_str_head :: #force_inline proc "contextless" (p: [^]u8, n: u32) -> int #no_bounds_check { return encode_len_head(p, n, true) }
+
+@(private)
+encode_bin_head :: #force_inline proc "contextless" (p: [^]u8, n: u32) -> int #no_bounds_check { return encode_len_head(p, n, false) }
 
 @(private)
 encode_container_head :: #force_inline proc "contextless" (p: [^]u8, object: bool, count: u32) -> int #no_bounds_check {
@@ -175,22 +168,23 @@ encode_ext_head :: #force_inline proc "contextless" (p: [^]u8, ext_type: i8, n: 
 	}
 }
 
+// Requires >= 15 writable bytes at `p` and `nsec <= 999_999_999`.
 @(private)
-encode_timestamp :: #force_inline proc "contextless" (p: [^]u8, sec: i64, nsec: u32) -> (total, head_len: int) #no_bounds_check {
+encode_timestamp :: #force_inline proc "contextless" (p: [^]u8, sec: i64, nsec: u32) -> int #no_bounds_check {
 	if nsec == 0 && sec >= 0 && sec <= 0xFFFF_FFFF {
 		p[0], p[1] = 0xd6, 0xff
 		endian.unchecked_put_u32be(p[2:6], u32(sec))
-		return 6, 2
+		return 6
 	}
 	if sec >= 0 && sec <= 0x3_FFFF_FFFF {
 		p[0], p[1] = 0xd7, 0xff
 		endian.unchecked_put_u64be(p[2:10], (u64(nsec) << 34) | u64(sec))
-		return 10, 2
+		return 10
 	}
 	p[0], p[1], p[2] = 0xc7, 12, 0xff
 	endian.unchecked_put_u32be(p[3:7], nsec)
 	endian.unchecked_put_u64be(p[7:15], u64(sec))
-	return 15, 3
+	return 15
 }
 
 @(private)
@@ -212,19 +206,9 @@ put_bin_head :: #force_inline proc(out: ^write.Out, n: u32) { if p := write.room
 put_container_head :: #force_inline proc(out: ^write.Out, object: bool, count: u32) { if p := write.room(out, 5); p != nil { out.cursor += encode_container_head(p, object, count) } }
 
 @(private)
-put_ext_head :: #force_inline proc(out: ^write.Out, ext_type: i8, n: u32) { if p := write.room(out, 6); p != nil { out.cursor += encode_ext_head(p, ext_type, n) } }
-
-@(private)
-put_ext :: proc(out: ^write.Out, ext_type: i8, payload: []u8) {
-	put_ext_head(out, ext_type, u32(len(payload)))
-	write.put(out, payload)
-}
-
-@(private)
 put_timestamp :: #force_inline proc(out: ^write.Out, sec: i64, nsec: u32) {
 	if p := write.room(out, 15); p != nil {
-		total, _ := encode_timestamp(p, sec, nsec)
-		out.cursor += total
+		out.cursor += encode_timestamp(p, sec, nsec)
 	}
 }
 

@@ -148,15 +148,11 @@ test_array_key_constraints :: proc(t: ^testing.T) {
 	})
 	row_n := mock.db_node(&b, row_obj)
 
-	pk_cols := make([]string, 1)
-	pk_cols[0] = "id"
-	uk_cols := make([]string, 2)
-	uk_cols[0], uk_cols[1] = "org", "email"
-	arr_keys := make([]rules.Key_Constraint, 2)
-	arr_keys[0] = {members = pk_cols, primary = true}
-	arr_keys[1] = {members = uk_cols, primary = false}
 	arr := mock.make_node({.Array})
-	arr.array = mock.db_arr(&b, rules.Array{items = row_n, keys = arr_keys})
+	arr.array = mock.db_arr(&b, rules.Array{items = row_n, keys = {
+		{members = {"id"}, primary = true},
+		{members = {"org", "email"}, primary = false},
+	}})
 	b.d.root = mock.db_node(&b, arr)
 
 	plan := mock.db_compile(t, &b)
@@ -333,10 +329,9 @@ test_check_value_names_honors_dups_policy :: proc(t: ^testing.T) {
 	// G165-F01: `.Group` duplicate primaryKey scans forward in `check_value`, matching `check_document`.
 	{
 		bp := mock.db_init()
-		pk_cols := [1]string{"id"}
 		row_n := mock.db_node(&bp, mock.db_object(&bp, {additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
 		arr := mock.make_node({.Array})
-		arr.array = mock.db_arr(&bp, rules.Array{items = row_n, keys = slice.clone([]rules.Key_Constraint{{members = slice.clone(pk_cols[:]), primary = true}})})
+		arr.array = mock.db_arr(&bp, rules.Array{items = row_n, keys = {{members = {"id"}, primary = true}}})
 		bp.d.root = mock.db_node(&bp, arr)
 		pp := mock.db_compile(t, &bp); defer check.plan_destroy(&pp)
 		r0 := [2]rules.Member_Value{{key = "id", value = i64(1)}, {key = "id", value = i64(2)}}

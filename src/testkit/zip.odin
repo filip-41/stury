@@ -10,49 +10,56 @@ Stored_Zip_Entry :: struct {
 
 // Builds a minimal uncompressed (STORE) ZIP archive for hand-crafted XLSX/ODS test fixtures.
 build_stored_zip :: proc(entries: []Stored_Zip_Entry, allocator := context.allocator) -> []u8 {
-	put16 :: proc(buf: ^[dynamic]u8, v: u16) {
-		tmp: [2]u8
-		endian.put_u16(tmp[:], .Little, v)
-		append(buf, ..tmp[:])
+	put16 :: proc(buf: []u8, pos: ^int, v: u16) {
+		endian.put_u16(buf[pos^:], .Little, v)
+		pos^ += 2
 	}
-	put32 :: proc(buf: ^[dynamic]u8, v: u32) {
-		tmp: [4]u8
-		endian.put_u32(tmp[:], .Little, v)
-		append(buf, ..tmp[:])
+	put32 :: proc(buf: []u8, pos: ^int, v: u32) {
+		endian.put_u32(buf[pos^:], .Little, v)
+		pos^ += 4
+	}
+	put_bytes :: proc(buf: []u8, pos: ^int, raw: []u8) {
+		pos^ += copy(buf[pos^:], raw)
 	}
 
-	out := make([dynamic]u8, 0, 4096, allocator)
-	cd := make([dynamic]u8, 0, 1024, allocator)
-	defer delete(cd)
+	cd_off := 0
+	cd_len := 0
+	for e in entries {
+		cd_off += 30 + len(e.name) + len(e.data)
+		cd_len += 46 + len(e.name)
+	}
+	out := make([]u8, cd_off + cd_len + 22, allocator)
+	lp := 0
+	cp := cd_off
 
 	for e in entries {
-		off := u32(len(out))
+		off := u32(lp)
 		raw := transmute([]u8)e.data
 		crc := hash.crc32(raw)
 		sz := u32(len(raw))
-		put32(&out, 0x04034b50)
-		put16(&out, 20); put16(&out, 0); put16(&out, 0); put16(&out, 0); put16(&out, 0)
-		put32(&out, crc); put32(&out, sz); put32(&out, sz)
-		put16(&out, u16(len(e.name))); put16(&out, 0)
-		append(&out, ..transmute([]u8)e.name)
-		append(&out, ..raw)
+		name := transmute([]u8)e.name
 
-		put32(&cd, 0x02014b50)
-		put16(&cd, 20); put16(&cd, 20)
-		put16(&cd, 0); put16(&cd, 0); put16(&cd, 0); put16(&cd, 0)
-		put32(&cd, crc); put32(&cd, sz); put32(&cd, sz)
-		put16(&cd, u16(len(e.name)))
-		put16(&cd, 0); put16(&cd, 0); put16(&cd, 0); put16(&cd, 0)
-		put32(&cd, 0); put32(&cd, off)
-		append(&cd, ..transmute([]u8)e.name)
+		put32(out, &lp, 0x04034b50)
+		put16(out, &lp, 20); put16(out, &lp, 0); put16(out, &lp, 0); put16(out, &lp, 0); put16(out, &lp, 0)
+		put32(out, &lp, crc); put32(out, &lp, sz); put32(out, &lp, sz)
+		put16(out, &lp, u16(len(name))); put16(out, &lp, 0)
+		put_bytes(out, &lp, name)
+		put_bytes(out, &lp, raw)
+
+		put32(out, &cp, 0x02014b50)
+		put16(out, &cp, 20); put16(out, &cp, 20)
+		put16(out, &cp, 0); put16(out, &cp, 0); put16(out, &cp, 0); put16(out, &cp, 0)
+		put32(out, &cp, crc); put32(out, &cp, sz); put32(out, &cp, sz)
+		put16(out, &cp, u16(len(name)))
+		put16(out, &cp, 0); put16(out, &cp, 0); put16(out, &cp, 0); put16(out, &cp, 0)
+		put32(out, &cp, 0); put32(out, &cp, off)
+		put_bytes(out, &cp, name)
 	}
 
-	cd_off := u32(len(out))
-	append(&out, ..cd[:])
-	put32(&out, 0x06054b50)
-	put16(&out, 0); put16(&out, 0)
-	put16(&out, u16(len(entries))); put16(&out, u16(len(entries)))
-	put32(&out, u32(len(cd))); put32(&out, cd_off)
-	put16(&out, 0)
-	return out[:]
+	put32(out, &cp, 0x06054b50)
+	put16(out, &cp, 0); put16(out, &cp, 0)
+	put16(out, &cp, u16(len(entries))); put16(out, &cp, u16(len(entries)))
+	put32(out, &cp, u32(cd_len)); put32(out, &cp, u32(cd_off))
+	put16(out, &cp, 0)
+	return out
 }

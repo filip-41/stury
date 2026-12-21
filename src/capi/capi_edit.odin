@@ -52,33 +52,34 @@ resolve_overlay_pointer :: proc(
 ) -> (
 	steps: []tape.Step,
 	parsed: spell.Pointer,
+	noop: bool,
 	err: Err,
 ) {
 	if ov == nil {
-		return nil, {}, err_static(.Invalid_Arg, "null overlay")
+		return nil, {}, false, err_static(.Invalid_Arg, "null overlay")
 	}
 	ptr, ok := c_string(pointer, pointer_len)
 	if !ok {
-		return nil, {}, err_static(.Invalid_Arg, "invalid pointer buffer or length")
+		return nil, {}, false, err_static(.Invalid_Arg, "invalid pointer buffer or length")
 	}
 	perr: spell.Pointer_Error
 	parsed, perr = spell.pointer_split(ptr, alloc)
 	switch perr {
 	case .None:
 	case .Out_Of_Memory:
-		return nil, {}, err_static(.No_Memory, "out of memory")
+		return nil, {}, false, err_static(.No_Memory, "out of memory")
 	case .Missing_Slash, .Bad_Escape:
-		return nil, {}, err_static(.Invalid_Arg, "invalid JSON Pointer")
+		return nil, {}, false, err_static(.Invalid_Arg, "invalid JSON Pointer")
 	}
 	if len(parsed.tokens) == 0 {
-		return nil, parsed, err_ok()
+		return nil, parsed, false, err_ok()
 	}
 	out_steps, serr := make([]tape.Step, len(parsed.tokens), alloc)
 	if serr != nil {
 		spell.pointer_destroy(parsed, alloc)
-		return nil, {}, err_static(.No_Memory, "out of memory")
+		return nil, {}, false, err_static(.No_Memory, "out of memory")
 	}
-	defer if err.code != .Ok {
+	defer if err.code != .Ok || noop {
 		delete(out_steps, alloc)
 		spell.pointer_destroy(parsed, alloc)
 		parsed = {}
@@ -104,7 +105,7 @@ resolve_overlay_pointer :: proc(
 			idx, append_end, is_idx := spell.array_index(seg)
 			if append_end {
 				if for_delete {
-					return nil, parsed, err_static(.Edit_Refused, "cannot delete RFC 6901 '-' array append target")
+					return nil, parsed, false, err_static(.Edit_Refused, "cannot delete RFC 6901 '-' array append target")
 				}
 				arr_len := 0
 				if cur_h != edit.NO_HANDLE {
@@ -124,7 +125,10 @@ resolve_overlay_pointer :: proc(
 					cur_h, cur_base, have_cur = follow_base_lookup(ov, nb, p)
 				}
 			} else {
-				return nil, parsed, err_static(.Edit_Refused, "array pointer segment must be a non-negative integer or '-'")
+				if for_delete {
+					return nil, parsed, true, err_ok()
+				}
+				return nil, parsed, false, err_static(.Edit_Refused, "array pointer segment must be a non-negative integer or '-'")
 			}
 		} else if have_cur && cur_kind == .Object {
 			out_steps[i] = tape.Name(seg)
@@ -138,17 +142,20 @@ resolve_overlay_pointer :: proc(
 		} else if have_cur {
 			if seg == "-" {
 				if for_delete {
-					return nil, parsed, err_static(.Edit_Refused, "cannot delete RFC 6901 '-' array append target")
+					return nil, parsed, false, err_static(.Edit_Refused, "cannot delete RFC 6901 '-' array append target")
 				}
-				return nil, parsed, err_static(.Edit_Refused, "cannot append with '-' to non-array")
+				return nil, parsed, false, err_static(.Edit_Refused, "cannot append with '-' to non-array")
 			}
-			return nil, parsed, err_static(.Edit_Refused, "cannot traverse or edit child of non-container")
+			if for_delete {
+				return nil, parsed, true, err_ok()
+			}
+			return nil, parsed, false, err_static(.Edit_Refused, "cannot traverse or edit child of non-container")
 		} else {
 			out_steps[i] = tape.Index(0) if (seg == "-" && !for_delete) else tape.Name(seg)
 		}
 	}
 
-	return out_steps, parsed, err_ok()
+	return out_steps, parsed, false, err_ok()
 }
 
 @(private = "file")
@@ -203,7 +210,7 @@ stury_overlay_set_json :: proc "c" (
 ) -> Err {
 	context = runtime.default_context()
 	alloc := runtime.default_allocator()
-	steps, owned, perr := resolve_overlay_pointer(ov, pointer, pointer_len, false, alloc)
+	steps, owned, _, perr := resolve_overlay_pointer(ov, pointer, pointer_len, false, alloc)
 	if perr.code != .Ok { return perr }
 	defer free_pointer_steps(steps, &owned, alloc)
 	if json == nil && json_len == 0 {
@@ -260,8 +267,9 @@ stury_overlay_del_path :: proc "c" (
 ) -> Err {
 	context = runtime.default_context()
 	alloc := runtime.default_allocator()
-	steps, owned, perr := resolve_overlay_pointer(ov, pointer, pointer_len, true, alloc)
+	steps, owned, noop, perr := resolve_overlay_pointer(ov, pointer, pointer_len, true, alloc)
 	if perr.code != .Ok { return perr }
+	if noop { return err_ok() }
 	defer free_pointer_steps(steps, &owned, alloc)
 
 	if derr := edit.del_path(ov, steps); derr != nil {
@@ -311,62 +319,52 @@ stury_overlay_commit :: proc "c" (
 	return finish_arena_out(a, cres.bytes, cres.dropped, out, out_len, dropped)
 }
 
-@(export)
-stury_overlay_apply_jq :: proc "c" (
+@(private = "file")
+apply_overlay_update :: proc(
 	a: ^Arena,
 	ov: ^edit.Overlay,
 	prog: ^Query_Handle,
 	budget: ^Budget,
+	lang: Query_Lang,
 ) -> Err {
-	context = runtime.default_context()
 	if ov == nil {
 		return err_static(.Invalid_Arg, "null overlay")
 	}
-	if prog == nil || prog.lang != .Jq {
-		return err_static(.Invalid_Arg, "expected a compiled jq query")
+	is_sq := lang == .Sq
+	res: stury.Query_Result
+	alloc := runtime.default_allocator()
+	if prog == nil || prog.lang != lang {
+		return err_static(.Invalid_Arg, "expected a compiled sq query" if is_sq else "expected a compiled jq query")
 	}
-	jq_prog, ok := prog.prog.(^stury.Jq_Program)
-	if !ok || jq_prog == nil {
-		return err_static(.Invalid_Arg, "expected a compiled jq query")
+	if is_sq {
+		p, ok := prog.prog.(^stury.Sq_Program)
+		if !ok || p == nil { return err_static(.Invalid_Arg, "expected a compiled sq query") }
+		res = stury.overlay_apply_sq(ov, p, budget_from_c(budget), alloc)
+	} else {
+		p, ok := prog.prog.(^stury.Jq_Program)
+		if !ok || p == nil { return err_static(.Invalid_Arg, "expected a compiled jq query") }
+		res = stury.overlay_apply_jq(ov, p, budget_from_c(budget), alloc)
 	}
-	res := stury.overlay_apply_jq(ov, jq_prog, budget_from_c(budget), runtime.default_allocator())
 	defer stury.query_result_destroy(&res)
-
 	if res.edit_err != nil {
 		return err_from_edit(a, res.edit_err)
 	}
 	if res.err != .None {
-		return err_from_query(a, res.err, nil, res.message, nil, .Json, "jq update program halted", "jq update runtime error", false)
+		hmsg: cstring = "sq update program halted" if is_sq else "jq update program halted"
+		rmsg: cstring = "sq update runtime error" if is_sq else "jq update runtime error"
+		return err_from_query(a, res.err, nil, res.message, nil, .Json, hmsg, rmsg, false)
 	}
 	return err_ok()
 }
 
 @(export)
-stury_overlay_apply_sq :: proc "c" (
-	a: ^Arena,
-	ov: ^edit.Overlay,
-	prog: ^Query_Handle,
-	budget: ^Budget,
-) -> Err {
+stury_overlay_apply_jq :: proc "c" (a: ^Arena, ov: ^edit.Overlay, prog: ^Query_Handle, budget: ^Budget) -> Err {
 	context = runtime.default_context()
-	if ov == nil {
-		return err_static(.Invalid_Arg, "null overlay")
-	}
-	if prog == nil || prog.lang != .Sq {
-		return err_static(.Invalid_Arg, "expected a compiled sq query")
-	}
-	sq_prog, ok := prog.prog.(^stury.Sq_Program)
-	if !ok || sq_prog == nil {
-		return err_static(.Invalid_Arg, "expected a compiled sq query")
-	}
-	res := stury.overlay_apply_sq(ov, sq_prog, budget_from_c(budget), runtime.default_allocator())
-	defer stury.query_result_destroy(&res)
+	return apply_overlay_update(a, ov, prog, budget, .Jq)
+}
 
-	if res.edit_err != nil {
-		return err_from_edit(a, res.edit_err)
-	}
-	if res.err != .None {
-		return err_from_query(a, res.err, nil, res.message, nil, .Json, "sq update program halted", "sq update runtime error", false)
-	}
-	return err_ok()
+@(export)
+stury_overlay_apply_sq :: proc "c" (a: ^Arena, ov: ^edit.Overlay, prog: ^Query_Handle, budget: ^Budget) -> Err {
+	context = runtime.default_context()
+	return apply_overlay_update(a, ov, prog, budget, .Sq)
 }

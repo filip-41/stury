@@ -514,19 +514,18 @@ config_subcommand_explain_and_schema_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_old.code, 2)
 	}
 
-	// 2. `stury config --check` returns 0 on valid config, 2 when no config, and 2 on invalid flags/args.
+	// 2. `stury config --check` returns 0 on valid config, 2 when no config, invalid baseline, or invalid flags/args.
 	{
-		r_ok := invoke({"config", "--check"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_ok)
-		testing.expect_value(t, r_ok.code, 0)
-
-		r_none := invoke({"config", "--check", "--no-config"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_none)
-		testing.expect_value(t, r_none.code, 2)
-
-		r_bad_arg := invoke({"config", "extra.toml"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bad_arg)
-		testing.expect_value(t, r_bad_arg.code, 2)
-
-		r_bad_flag := invoke({"config", "-c"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bad_flag)
-		testing.expect_value(t, r_bad_flag.code, 2)
+		Case :: struct { args: []string, want: int }
+		for tc in ([?]Case{
+			{{"config", "--check"}, 0},
+			{{"config", "--check", "--no-config"}, 2},
+			{{"config", "extra.toml"}, 2},
+			{{"config", "-c"}, 2},
+		}) { expect_cli(t, tc.args, want_code = tc.want, discover_config = true, config_cwd = dir) }
+		bad_bl := write_tmp_file(t, dir, "bad_bl.json", transmute([]u8)string("{not json")); defer delete(bad_bl)
+		bad_cfg := write_tmp_file(t, dir, "bad_bl.toml", transmute([]u8)string("version = 1\n[check]\nbaseline = \"bad_bl.json\"\n")); defer delete(bad_cfg)
+		expect_cli(t, {"config", "--check", "--config", bad_cfg}, want_code = 2, stderr_contains = "invalid baseline")
 	}
 
 	// 3. `stury fmt --explain-config` and `stury --explain` print config header when active.

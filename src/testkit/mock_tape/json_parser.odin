@@ -1,5 +1,6 @@
 package mock_tape
 
+import "base:runtime"
 import "core:slice"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
@@ -24,36 +25,51 @@ Byte_Span :: struct {
 
 @(private = "file")
 Json_Parser :: struct {
-	src:        []u8,
-	pos:        u64,
-	end:        u64,
-	nodes:      ^[dynamic]tape.Node,
-	facts:      ^[dynamic]tape.Fact,
-	counts:     ^[dynamic]tape.Child_Count,
-	present:    ^tape.Facts,
-	pending:    [dynamic]Byte_Span,
-	root_close: u64,
-	opts:       Json_Parse_Options,
-	rules:      ^tape.Rules,
-	err:        tape.Error,
+	src:     []u8,
+	pos:     u64,
+	end:     u64,
+	nodes:   ^[dynamic]tape.Node,
+	facts:   ^[dynamic]tape.Fact,
+	counts:  ^[dynamic]tape.Child_Count,
+	present: ^tape.Facts,
+	pending: [dynamic]Byte_Span,
+	opts:    Json_Parse_Options,
+	rules:   ^tape.Rules,
+	err:     tape.Error,
+}
+
+@(private = "file")
+jp_skip_horiz_ws :: proc(p: ^Json_Parser) {
+	for p.pos < p.end && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t') {
+		p.pos += 1
+	}
+}
+
+@(private = "file")
+scan_line_comment :: proc(p: ^Json_Parser) -> (Byte_Span, bool) {
+	if p.pos + 1 >= p.end || p.src[p.pos] != '/' || p.src[p.pos + 1] != '/' {
+		return {}, false
+	}
+	lo := p.pos
+	for p.pos < p.end && p.src[p.pos] != '\n' {
+		p.pos += 1
+	}
+	hi := p.pos - (1 if p.pos > lo && p.src[p.pos - 1] == '\r' else 0)
+	return Byte_Span{lo, hi}, true
 }
 
 @(private = "file")
 jp_skip_ws :: proc(p: ^Json_Parser) {
 	for p.pos < p.end {
-		c := p.src[p.pos]
-		if kernel.is_ws(c) {
+		if kernel.is_ws(p.src[p.pos]) {
 			p.pos += 1
 			continue
 		}
-		if p.opts.comments && c == '/' && p.pos + 1 < p.end && p.src[p.pos + 1] == '/' {
-			lo := p.pos
-			for p.pos < p.end && p.src[p.pos] != '\n' {
-				p.pos += 1
+		if p.opts.comments {
+			if sp, ok := scan_line_comment(p); ok {
+				append(&p.pending, sp)
+				continue
 			}
-			hi := p.pos - (1 if p.pos > lo && p.src[p.pos - 1] == '\r' else 0)
-			append(&p.pending, Byte_Span{lo, hi})
-			continue
 		}
 		break
 	}
@@ -83,19 +99,12 @@ jp_take_inline_comment :: proc(p: ^Json_Parser, node: tape.Node_Index) {
 		return
 	}
 	save := p.pos
-	for p.pos < p.end && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t') {
-		p.pos += 1
-	}
-	if p.pos + 1 < p.end && p.src[p.pos] == '/' && p.src[p.pos + 1] == '/' {
-		lo := p.pos
-		for p.pos < p.end && p.src[p.pos] != '\n' {
-			p.pos += 1
-		}
-		hi := p.pos - (1 if p.pos > lo && p.src[p.pos - 1] == '\r' else 0)
+	jp_skip_horiz_ws(p)
+	if r, ok := scan_line_comment(p); ok {
 		append(p.facts, tape.Fact{
-			lo       = lo,
+			lo       = r.lo,
 			node     = node,
-			n        = u32(hi - lo),
+			n        = u32(r.hi - r.lo),
 			spelling = tape.fact_spelling(2, 0),
 			kind     = .Comment_Inline,
 		})
@@ -137,6 +146,15 @@ jp_parse_string :: proc(p: ^Json_Parser, role: tape.Role) -> (tape.Node, bool) {
 }
 
 @(private = "file")
+close_node :: proc(p: ^Json_Parser, idx: tape.Node_Index, count: int) {
+	p.nodes[idx].n = u32(len(p.nodes)) - u32(idx)
+	p.nodes[idx].spelling = u16(min(count, int(tape.MAX_CHILDREN)))
+	if count >= int(tape.MAX_CHILDREN) {
+		append(p.counts, tape.Child_Count{node = idx, count = u32(count)})
+	}
+}
+
+@(private = "file")
 jp_parse_container :: proc(p: ^Json_Parser, idx: tape.Node_Index, kind: tape.Kind) -> (tape.Node_Index, bool) {
 	is_obj := kind == .Object
 	close_ch: u8 = '}' if is_obj else ']'
@@ -158,9 +176,7 @@ jp_parse_container :: proc(p: ^Json_Parser, idx: tape.Node_Index, kind: tape.Kin
 					return tape.NO_NODE, false
 				}
 				append(p.nodes, knode)
-				for p.pos < p.end && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t' || p.src[p.pos] == '\n' || p.src[p.pos] == '\r') {
-					p.pos += 1
-				}
+				jp_skip_ws(p)
 				if p.pos >= p.end || p.src[p.pos] != ':' {
 					p.err = tape.Fault{at = p.pos, rules = p.rules, kind = .Bad_Char}
 					return tape.NO_NODE, false
@@ -173,9 +189,7 @@ jp_parse_container :: proc(p: ^Json_Parser, idx: tape.Node_Index, kind: tape.Kin
 			}
 			count += 1
 			if p.opts.comments {
-				for p.pos < p.end && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t') {
-					p.pos += 1
-				}
+				jp_skip_horiz_ws(p)
 				if p.pos < p.end && p.src[p.pos] == ',' {
 					p.pos += 1
 					jp_take_inline_comment(p, vn)
@@ -199,14 +213,15 @@ jp_parse_container :: proc(p: ^Json_Parser, idx: tape.Node_Index, kind: tape.Kin
 			return tape.NO_NODE, false
 		}
 	}
-	p.nodes[idx].n = u32(len(p.nodes)) - u32(idx)
-	p.nodes[idx].spelling = u16(min(count, int(tape.MAX_CHILDREN)))
-	if count >= int(tape.MAX_CHILDREN) {
-		append(p.counts, tape.Child_Count{node = idx, count = u32(count)})
-	}
-	p.root_close = p.pos
+	close_node(p, idx, count)
 	return idx, true
 }
+
+@(private = "file", rodata)
+JSON_WORDS := [3]string{"true", "false", "null"}
+
+@(private = "file", rodata)
+JSON_KINDS := [3]tape.Kind{.True, .False, .Null}
 
 @(private = "file")
 jp_parse_val :: proc(p: ^Json_Parser) -> (tape.Node_Index, bool) {
@@ -228,55 +243,31 @@ jp_parse_val :: proc(p: ^Json_Parser) -> (tape.Node_Index, bool) {
 		}
 		append(p.nodes, sn)
 		jp_attach_comments(p, idx, .Comment)
-		p.root_close = p.pos
 		return idx, true
 	case 't', 'f', 'n':
-		words := [3]string{"true", "false", "null"}
-		kinds := [3]tape.Kind{.True, .False, .Null}
-		for w, i in words {
+		for w, i in JSON_WORDS {
 			if p.pos + u64(len(w)) <= p.end && string(p.src[p.pos:][:len(w)]) == w {
-				append(p.nodes, tape.Node{lo = p.pos, n = u32(len(w)), kind = kinds[i], role = .Value})
+				append(p.nodes, tape.Node{lo = p.pos, n = u32(len(w)), kind = JSON_KINDS[i], role = .Value})
 				jp_attach_comments(p, idx, .Comment)
 				p.pos += u64(len(w))
-				p.root_close = p.pos
 				return idx, true
 			}
 		}
-	case '-', '0' ..= '9':
-		if !p.opts.lax_numbers {
-			lo := p.pos
-			if p.src[p.pos] == '-' {
-				p.pos += 1
-			}
-			has_point, has_exp := false, false
-			for p.pos < p.end {
-				b := p.src[p.pos]
-				if (b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
-					if b == '.' { has_point = true }
-					if b == 'e' || b == 'E' { has_exp = true }
-					p.pos += 1
-				} else {
-					break
-				}
-			}
-			sp: u16
-			if p.opts.spell_numbers {
-				if has_point { sp |= tape.NUMBER_POINT }
-				if has_exp { sp |= tape.NUMBER_EXP }
-			}
-			append(p.nodes, tape.Node{lo = lo, n = u32(p.pos - lo), kind = .Number, role = .Value, spelling = sp})
-			jp_attach_comments(p, idx, .Comment)
-			p.root_close = p.pos
-			return idx, true
-		}
 	}
-	if p.opts.lax_numbers {
+	if p.opts.lax_numbers || p.src[p.pos] == '-' || (p.src[p.pos] >= '0' && p.src[p.pos] <= '9') {
 		lo := p.pos
 		has_point, has_exp := false, false
-		has_plus := p.src[p.pos] == '+'
+		has_plus := p.opts.lax_numbers && p.src[p.pos] == '+'
+		if !p.opts.lax_numbers && p.src[p.pos] == '-' {
+			p.pos += 1
+		}
 		for p.pos < p.end {
 			b := p.src[p.pos]
-			if b == ',' || b == ']' || b == '}' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			if p.opts.lax_numbers {
+				if b == ',' || b == ']' || b == '}' || kernel.is_ws(b) {
+					break
+				}
+			} else if !((b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-') {
 				break
 			}
 			if b == '.' { has_point = true }
@@ -291,7 +282,6 @@ jp_parse_val :: proc(p: ^Json_Parser) -> (tape.Node_Index, bool) {
 			}
 			append(p.nodes, tape.Node{lo = lo, n = u32(p.pos - lo), kind = .Number, role = .Value, spelling = sp})
 			jp_attach_comments(p, idx, .Comment)
-			p.root_close = p.pos
 			return idx, true
 		}
 	}
@@ -326,6 +316,7 @@ jp_run :: proc(
 	if _, ok := jp_parse_val(&p); !ok {
 		return 0, p.err
 	}
+	root_close = p.pos
 	if opts.require_eof {
 		jp_skip_ws(&p)
 		if p.pos < p.end {
@@ -337,7 +328,12 @@ jp_run :: proc(
 			return a.node < b.node
 		})
 	}
-	return p.root_close, nil
+	if len(counts^) > 1 {
+		slice.stable_sort_by(counts[:], proc(a, b: tape.Child_Count) -> bool {
+			return a.node < b.node
+		})
+	}
+	return root_close, nil
 }
 
 // Parses `src` directly into a standalone `tape.Document` (owned by `alloc`, destroyed via `tape.destroy_document`).
@@ -347,14 +343,21 @@ parse_json_doc :: proc(
 	alloc := context.allocator,
 	opts := Json_Parse_Options{},
 ) -> (doc: tape.Document, err: tape.Error) {
-	nodes := make([dynamic]tape.Node, 0, 16, alloc) or_return
-	facts := make([dynamic]tape.Fact, 0, 4 if opts.comments else 0, alloc) or_return
-	counts := make([dynamic]tape.Child_Count, 0, 2, alloc) or_return
+	nodes: [dynamic]tape.Node
+	facts: [dynamic]tape.Fact
+	counts: [dynamic]tape.Child_Count
 	defer if err != nil {
 		delete(nodes)
 		delete(facts)
 		delete(counts)
 	}
+	aerr: runtime.Allocator_Error
+	nodes, aerr = make([dynamic]tape.Node, 0, 16, alloc)
+	if aerr != nil { return {}, aerr }
+	facts, aerr = make([dynamic]tape.Fact, 0, 4 if opts.comments else 0, alloc)
+	if aerr != nil { return {}, aerr }
+	counts, aerr = make([dynamic]tape.Child_Count, 0, 2, alloc)
+	if aerr != nil { return {}, aerr }
 	present: tape.Facts
 	root_close := jp_run(src, &nodes, &facts, &counts, &present, opts, alloc) or_return
 	n_slice := nodes[:] if len(nodes) > 0 else nil

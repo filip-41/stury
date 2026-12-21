@@ -363,14 +363,7 @@ rank_shapes :: proc(o: ^Ordering) -> Status {
 	base_sort.by_with_data(sorted, proc(a, b: u32, data: rawptr) -> bool {
 		o := (^Ordering)(data)
 		x, y := o.shapes[a], o.shapes[b]
-		xs, ys := o.names[x.at:][:x.n], o.names[y.at:][:y.n]
-		for k in 0 ..< min(len(xs), len(ys)) {
-			p, q := text_of(xs[k]), text_of(ys[k])
-			if p != q {
-				return p < q
-			}
-		}
-		return len(xs) < len(ys)
+		return compare_key_lists(o.names[x.at:][:x.n], o.names[y.at:][:y.n]) < 0
 	}, o)
 	for id, r in sorted {
 		rank[id] = u32(r)
