@@ -137,6 +137,15 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 
 Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1` and optional `no_merge`, and `tape.Sheet_Options` with `sheet`, `header_row` (1-based header worksheet row, 0 = first row), `no_header`, `all_sheets`, and `flags` (`Skip_Hidden_Sheets`/`Skip_Hidden_Rows`/`Skip_Hidden_Cols`; hidden content is included by default)). XLSX/ODS date/time cells surface as native `.Dates` values (`tape.date_kind`) and round-trip to Excel serials / ODF date values on write; spreadsheet writes are value-only and report dropped formulas/merges/styles/hidden state in their `dropped` facts. Passing options belonging to another format family returns `tape.Bad_Option`. For YAML, `validate` and `walk` accept YAML 1.2 complex collection keys (`? [a, b]: c`) while `build`/`scan` require scalar keys, and recursive aliases (`&a [*a]`) are refused as `Alias_Cycle`.
 
+Recent package-level notes (pre-1.0):
+
+- **JSON (`stury:formats/json`):** `non_finite = true` is `json.write`-only when `!jcs`; `marshal`/`dump`/`write(..., {jcs = true})` refuse it with `Bad_Option{"options"}`. `json.load` refuses non-nil `opts.format` and enforces `opts.budget.nodes` on skipped unknown fields. `json.marshal` escapes `0x7f` as `\u007f`. `json.dump`/`dump_to` route `jcs = true` through RFC 8785 canonical output.
+- **HTML (`stury:formats/html`):** `html.Handle` and `html.Edit_Value` aliases were removed; use `edit.Handle` and `edit.Edit_Value`. `html.Rewriter` handles foreign self-closing elements and all 18 HTML void elements (plus `<image>`) without counting them against `max_depth`. Streaming CSS namespace selectors (`|t`, `p|t`, `*|t`, `[|a]`, `[p|a]`, `[*|a]`) return `.Unsupported`, and `match_stream` fails closed at `65,536` steps per handler call.
+- **Arrow / Parquet (`stury:formats/arrow`, `stury:formats/parquet`):** `parquet.schema_writable` returns `(ok: bool, err: runtime.Allocator_Error)`. `arrow.schema_accum_finish` and `parquet.schema_accum_finish` return `(schema, runtime.Allocator_Error)` (`schema_accum_add`/`destroy` aliases removed). `arrow.write` enforces max nesting depth `62`, rejects negative `batch_rows`, normalizes offset-bearing ISO-8601 `Timestamp` strings to UTC (naive treated as UTC), and drops `Z` on `Time64` (FlatBuffers limitation). Inferred `Time`/`Timestamp` promote to `Nanosecond`/`Nanos` when sub-microsecond digits are non-zero (degrading to `Utf8` on `i64` ns overflow). `.Group` docs materialize repeated keys as arrays in Arrow/Parquet writers.
+- **Facade (`stury:stury`):** `jq_run` initializes `$ENV` to `{}` even with empty `build_config`. `merge_patch_apply` over bytes defaults `patch_spec` to JSON (RFC 7396). Cancelled SQL runs report `.Stopped`. Unused `Bstury_*` aliases (other than `Bstury_Framing` and `BSTURY`), unused `Query_Options.{preloaded_aux, embed_host, fold}` fields, and unused `Document`-pair `patch_apply`/`merge_patch_*` overloads were removed.
+- **Encoding & Regex (`stury:lib/base/{encoding,regex}`):** `transcode_to_utf8` returns `had_bom: bool`; `Options.keep_bom` was removed. `regex` exports `is_unicode_category`, `Property`/`in_property`, and `\y`/`\Y` grapheme cluster boundaries; RFC 9485 I-Regexp caps `{m,n}` repeats at `100,000`, and `MAX_PARSE_DEPTH` is `128` on `wasm32`/`wasm64p32` vs `1024` on native.
+- **Spreadsheets (`stury:formats/sheet`):** XLSX `lossy_extras` allowlists parts preserved by `write_xlsx` (plus `xl/vbaProject.bin`); workbooks with unpreserved parts refuse in-place rewrite. `inspect` no longer truncates headers at 128 columns. ODS reads remove the 65,536-space `<text:s>` repeat cap and rely on `budget.expansion`/`budget.memory`.
+
 `stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`, matching the `stury:formats/toml` package default, `stury:engine`, and the CLI).
 
 ## Errors
@@ -422,11 +431,11 @@ defer stury.destroy_check_result(&r3)
 
 For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For W3C XSD 1.0/1.1 subset and DTD schemas (including XML documents with internal `<!DOCTYPE [...]>` subsets), use `stury.schema_compile_xsd(xsd_bytes_or_doc)` and `stury.schema_compile_dtd(dtd_bytes)` (with optional `stury.Xsd_Meta`).
 
-JSON Schema compilation (`schema.Options`) supports `$id`/`$anchor` external `$ref` resolution (including resolution-chain error diagnostics) and selective format assertion exemptions via `skip_formats: schema.String_Formats`. Validation (`check.Options` from `stury:lib/schema/check`) supports `skip_formats` and `best_match = true` to report the closest failing branch when an `anyOf` or `oneOf` union fails to match.
+JSON Schema compilation (`schema.Options`) supports `$id`/`$anchor` external `$ref` resolution (including resolution-chain error diagnostics) and selective format assertion exemptions via `skip_formats: rules.String_Formats` (`stury:lib/schema/rules`). Validation (`check.Options` from `stury:lib/schema/check`) supports `skip_formats` and `best_match = true` (capped at 64 arms; larger unions emit plain `.No_Arm`) to report the closest failing branch when an `anyOf` or `oneOf` union fails to match.
 
 Streaming `stury.check_schema(xml_bytes, xml.Spec.Xml, sc)` validates XML attributes (including typed attributes), XSD `xs:sequence` and DTD child-element order, XSD scalar types, repeated elements, and prefixed `targetNamespace` elements directly without extra flags, and accepts optional `xml_opts = {infer = true}`. Unsupported XSD constructs (`xs:assert`/`xs:assertion`, `xs:unique`/`xs:key`/`xs:keyref`, `xs:alternative`, `xs:openContent`, `substitutionGroup`, external `xs:include`/`xs:import`) fail closed with `.Unsupported`.
 
-For schema inference (`schema.Inferred`, `schema.infer_document`, `schema.inferred`, `schema.write_schema`), sample generation (`schema.sample_each`), schema comparison (`schema.compare`), and Basic output reports (`schema.write_basic_report`), import `stury:lib/schema/schema` directly.
+For schema inference (`schema.Inferred`, `schema.infer_document`, `schema.inferred`, `schema.write_schema`), sample generation (`schema.sample`, `schema.sample_each` where `Sample_Sink` returns `bool` and `false` stops early), schema comparison (`schema.compare`), and Basic output reports (`schema.write_basic_report`), import `stury:lib/schema/schema` directly.
 
 ### Typed models (`stury:lib/schema/model`)
 
@@ -455,7 +464,7 @@ if err := model.load(&m, src, json.as(.Json), json.reads(.Json), &user, &sink); 
 }
 ```
 
-Use `model.Registry` to register naming conventions, default values, factories, extra-field policies, and named validators before calling `model.compile(&reg, T)`. `model.dump` / `model.dump_document` serialize `T` with optional `exclude_unset`, `exclude_none`, `exclude_defaults`, and `redact_paths` support.
+Use `model.Registry` to register naming conventions, default values, factories, extra-field policies, and typed `model.register` `after`/struct validators before calling `model.compile(&reg, T)`. `model.dump` / `model.dump_document` serialize `T` with optional `exclude_unset`, `exclude_none`, `exclude_defaults`, and `redact_paths` support. (Standalone named validator registries and `validate=`/`validator=` tags were removed.)
 
 ## Table and Markdown rendering (`stury:render`)
 

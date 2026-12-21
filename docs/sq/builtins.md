@@ -42,7 +42,7 @@ All aggregate builtins consume a Sequence or array and return a single Value.
 | `union(seq_a, seq_b)` | Unique elements appearing in either `seq_a` or `seq_b`, preserving first-seen order. |
 | `intersect(seq_a, seq_b)` | Unique elements appearing in both `seq_a` and `seq_b`. |
 | `except(seq_a, seq_b)` | Unique elements from `seq_a` not present in `seq_b`. |
-| `zip(seq1, seq2, ...) -> Sequence` | Variadic (`>= 1` arguments). Yields `[e1, e2, ...]` tuples across equal-length sequences/arrays (errors if lengths differ). |
+| `zip(seq1, seq2, ...) -> Sequence` | Variadic (`>= 1` arguments). Streams `[e1, e2, ...]` tuples across equal-length sequences/arrays without eagerly cloning (errors if lengths differ). |
 
 ---
 
@@ -93,7 +93,7 @@ Strict `to_*` builtins raise a runtime error on incompatible values or `absent`.
 | `to_int(x)` | `try_int(x)` | Exact `i64` from numbers (truncating finite floats toward zero) or trimmed integer strings (`+`/`-` digits). |
 | `to_float(x)` | `try_float(x)` | IEEE 754 `f64` from numbers or trimmed finite numeric strings. |
 | `to_number(x)` | `try_number(x)` | Exact integer or `f64` from numbers or trimmed finite numeric strings. |
-| `to_bool(x)` | `try_bool(x)` | From bools, finite numbers (`!= 0`), or case-insensitive `'true'`/`'false'` strings. |
+| `to_bool(x)` | `try_bool(x)` | From bools, exact/finite numbers (`!= 0`, including huge exact integers whose `f64` conversion overflows to `±Inf`), or case-insensitive `'true'`/`'false'` strings. |
 | `to_bytes(x)` | `try_bytes(x)` | From `bytes` or UTF-8 `string` bytes. |
 | `to_date(x)` | `try_date(x)` | Native calendar date (`YYYY-MM-DD`) from date value or ISO date string. |
 | `to_time(x)` | `try_time(x)` | Native local time (`HH:MM[:SS[.frac]]`) from time value or ISO time string. |
@@ -158,10 +158,10 @@ All single-series statistics accept a **Sequence** or array; bivariate statistic
 | `zscore(seq)` | Array of z-score standardized values `(x - mean) / stddev`. |
 | `minmax_scale(seq)` | Array of values scaled to `[0, 1]`. |
 | `fractions(seq)` | Array of proportions `x / sum(seq)` (`null` elements when total is `0`). |
-| `frequency(seq)` | Frequency table of distinct values and counts. |
+| `frequency(seq)` | Frequency table of distinct values and counts (sorted by `sq` value collation order). |
 | `histogram(seq, bins)` | Fixed-bin histogram over numeric values (`bins >= 1`). |
 | `ewma(seq, alpha)` | Final exponentially weighted moving average scalar with smoothing factor `alpha` (`null` on empty). |
-| `summary(seq)` | Descriptive statistics summary object (`count`, `min`, `max`, `mean`, `median`, `stddev`, etc.; `null` on empty). |
+| `summary(seq)` | Descriptive statistics summary object (`count`, `min`, `max`, `mean`, `median`, `stddev`, etc.; `null` on empty in `sq`, `[]` in `query`). |
 
 ---
 
@@ -192,7 +192,7 @@ All time-series builtins accept a **Sequence** or array and return an array.
 | `date_trunc(ts, unit)` | Truncates a UTC RFC 3339 / ISO-8601 timestamp string (or native temporal value) to `'year'`, `'month'`, `'week'` (ISO Monday), `'day'`, `'hour'`, `'minute'`, or `'second'`; returns UTC RFC 3339 string. |
 | `date_part(ts, unit)` | Extracts an integer calendar field from a UTC timestamp: `'year'`, `'month'` (`1..12`), `'day'` (`1..31`), `'dow'` (`0`=Sun..`6`=Sat), `'doy'` (`1..366`), `'hour'`, `'minute'`, `'second'`, or `'epoch'`. |
 | `parse_duration(s)` | Parses compact duration strings like `'1h30m'`, `'2d4h15s'`, `'-5m'`, `'500ms'`, `'1.5h'` into seconds (exact integer when whole, `f64` when fractional). |
-| `format_duration(seconds)` | Formats a numeric duration in seconds as a compact human-readable duration string. |
+| `format_duration(seconds)` | Formats a numeric duration in seconds as a compact human-readable duration string (sub-millisecond values truncate/round to `'0s'`). |
 
 ---
 
@@ -209,8 +209,8 @@ All digest builtins accept a `string` or `bytes` input and return lowercase hex 
 | `sha256(x)` | SHA-256 digest (64-char lowercase hex). |
 | `sha512(x)` | SHA-512 digest (128-char lowercase hex). |
 | `crc32(x)` | IEEE CRC-32 checksum (`int`). |
-| `hmac_sha256(x, key)` | HMAC-SHA256 digest (lowercase hex). |
-| `hmac_sha512(x, key)` | HMAC-SHA512 digest (lowercase hex). |
+| `hmac_sha256(x, key)` | HMAC-SHA256 digest (lowercase hex; `x` accepts `string` or `bytes`, `key` must be `string`). |
+| `hmac_sha512(x, key)` | HMAC-SHA512 digest (lowercase hex; `x` accepts `string` or `bytes`, `key` must be `string`). |
 
 ### Encodings and escaping
 
@@ -260,9 +260,9 @@ numfmt(0.00042, '%.2e')          # "4.20e-04"
 | Builtin | Description |
 | --- | --- |
 | `ip_valid(x)` | `true` if `x` is a valid IPv4 or IPv6 address string (`false` otherwise). |
-| `ip_class(s)` | Address classification (`'loopback'`, `'private'`, `'link-local'`, `'multicast'`, `'unspecified'`, or `'global'`). |
+| `ip_class(s)` | Address classification (`'loopback'`, `'private'`, `'link-local'`, `'multicast'`, `'unspecified'`, or `'global'`). Unmaps `::ffff:a.b.c.d` to IPv4. |
 | `ip_canonical(s)` | Canonical normalized IPv4/IPv6 string (compressed IPv6, stripped leading zeros). |
-| `ip_in_cidr(addr, cidr)` | `true` if IP address `addr` falls within network `cidr` (e.g. `ip_in_cidr('10.0.0.7', '10.0.0.0/8')`). |
+| `ip_in_cidr(addr, cidr)` | `true` if IP address `addr` falls within network `cidr` (e.g. `ip_in_cidr('10.0.0.7', '10.0.0.0/8')`). Treats IPv4-mapped IPv6 as IPv6 (does not match IPv4 CIDRs). |
 
 ---
 
@@ -313,8 +313,8 @@ numfmt(0.00042, '%.2e')          # "4.20e-04"
 
 | Builtin | Description |
 | --- | --- |
-| `decode(data, format[, options])` | Parses a string or bytes payload using stury's host codec for `format` (e.g. `'json'`, `'yaml'`, `'toml'`, `'csv'`, `'xml'`, `'ini'`, `'dotenv'`, `'cbor'`, `'msgpack'`). |
-| `try_decode(data, format[, options])` | Like `decode`, but returns `absent` on malformed input, non-string/bytes input, or `absent` (still raises on unsupported formats or budget errors). Composes with `??` and drops failed items when mapped over a sequence (`try_decode(seq, 'json')`). |
-| `encode(value, format[, options])` | Serializes `value` into a string or bytes using stury's host codec for `format`. |
+| `decode(data, format)` | Parses a string or bytes payload using stury's host codec for `format` (e.g. `'json'`, `'yaml'`, `'toml'`, `'csv'`, `'xml'`, `'ini'`, `'dotenv'`, `'cbor'`, `'msgpack'`). Exactly 2 arguments. |
+| `try_decode(data, format)` | Like `decode`, but returns `absent` on malformed input, non-string/bytes input, or `absent` (still raises on unsupported formats or budget errors). Exactly 2 arguments. Composes with `??` and drops failed items when mapped over a sequence (`try_decode(seq, 'json')`). |
+| `encode(value, format)` | Serializes `value` into a string or bytes using stury's host codec for `format`. Exactly 2 arguments. |
 
 > **Note on selectors:** `css`, `xpath`, and `jsonpath` are not wired as standalone builtins in `sq` (calling them raises an error without a host selector provider). Use stury's cross-language embeds `~css{ ... }`, `~xpath{ ... }`, and `~jsonpath{ ... }` from jq or SQL, or combine `~sq{ ... }` inside jq/SQL.

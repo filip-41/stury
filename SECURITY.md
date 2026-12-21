@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-`stury` is pre-1.0. Security fixes ship on the latest `0.4.x` release line; older minor releases do not receive backports.
+`stury` is pre-1.0. Security fixes ship on the latest `0.5.x` release line; older minor releases do not receive backports.
 
 | Version | Supported |
 | --- | --- |
-| `0.4.x` (latest) | Yes |
-| `< 0.4` | No |
+| `0.5.x` (latest) | Yes |
+| `< 0.5` | No |
 
 ## Reporting a Vulnerability
 

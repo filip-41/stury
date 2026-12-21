@@ -62,7 +62,7 @@ If you already use `jq` or `SQL`, most `sq` constructs map directly to idioms yo
 | Semi join (`EXISTS`) | `SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM paid p WHERE p.id = o.id)` | `for o in input.orders { semi_join p in sources.paid on o.id == p.id; yield o }` |
 | Anti join (`NOT EXISTS`) | `SELECT * FROM orders o WHERE NOT EXISTS (SELECT 1 FROM paid p WHERE p.id = o.id)` | `for o in input.orders { anti_join p in sources.paid on o.id == p.id; yield o }` |
 | Coalesce | `COALESCE(a, b, 0)` | `a ?? b ?? 0` |
-| Conditional (`CASE`) | `CASE WHEN n >= 10 THEN 'big' ELSE 'small' END` | `if n >= 10 then 'big' else 'small'` (or `match` for patterns) |
+| Conditional (`CASE`) | `CASE WHEN n >= 10 THEN 'big' ELSE 'small' END` | `if n >= 10 then 'big' elif n >= 5 then 'mid' else 'small'` (or `match` for patterns) |
 | Pattern matching (`LIKE` / regex) | `name LIKE 'prod-%'` / `REGEXP_MATCHES(s, '...')` | `matches(name, ~g/prod-*/)` / `matches(s, ~r/.../)` |
 | Set membership | `status IN ('ok', 'warn')` | `status in ['ok', 'warn']` |
 | External file source | `FROM 'owners.csv' AS o` | `source owners = 'owners.csv';` (or `--with owners=owners.csv`) |

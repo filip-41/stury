@@ -20,28 +20,32 @@ Every integer on the wire is little-endian. Document blocks and stream payloads 
 
 ```text
 ┌────────────────────────────────────────────────────────────────┐
-│ File Header (24 bytes)                                         │
+│ File Header (64 bytes)                                         │
 │   magic[8]           = "BSTURY\r\n"                            │
-│   version (u16)      = 1                                       │
-│   flags (u16)        = container flags (zstd, multi-doc, ...)  │
-│   origin_format (u8) = original tape.Format_Id (or 0)          │
-│   origin_framing(u8) = original framing (Single/Lines/Seq/...) │
+│   version (u16)      = 2                                       │
 │   reserved (u16)     = 0                                       │
 │   doc_count (u32)    = number of documents (>= 1)              │
-│   header_crc (u32)   = CRC-32C over header + directory         │
+│   file_size (u64)    = total container size in bytes           │
+│   origin_format (u16)= original tape.Format_Id (or 0)          │
+│   origin_framing (u8)= original framing (Single/Lines/Seq/...) │
+│   codec (u8)         = 0 (None) or 1 (Zstd used by any stream) │
+│   header_crc (u32)   = CRC-32 (IEEE) over file[:64]            │
+│   reserved[32..64)   = 0                                       │
 ├────────────────────────────────────────────────────────────────┤
 │ Document Directory (doc_count × 16 bytes, padded to 8 bytes)   │
 │   entry[i] = { offset: u64, length: u64 }                      │
 ├────────────────────────────────────────────────────────────────┤
 │ Document Block 0 .. doc_count - 1 (each 8-byte aligned)        │
-│   Doc Header (flags, dups, node_count, fact_count,             │
-│               arena_bytes, origin_format, stream_count, CRC)   │
-│   Stream Table (kind, codec, raw_len, stored_len, offset)      │
+│   Doc Header (64 bytes: flags, node_count, fact_count,         │
+│               arena_bytes, origin_format, dups, stream_count,  │
+│               framing, CRC)                                    │
+│   Stream Table (stream_count × 24 bytes: kind, codec, raw_len, │
+│                 stored_len, offset)                            │
 │   Streams:                                                     │
 │     • Tree mode:    Dict, Strings, Bytes, Nums, Tree,          │
 │                     [Tabular_Meta]                             │
 │     • Tabular mode: Tabular (columnar schemas + typed columns) │
-│     • Shared:       [Facts], [Markup_Ns], [Sheet], [Source]    │
+│     • Shared:       [Facts], [Markup_Ns], [Sheet], [Origin]    │
 └────────────────────────────────────────────────────────────────┘
 ```
 
@@ -52,27 +56,26 @@ Every integer on the wire is little-endian. Document blocks and stream payloads 
 
 #### Integrity and compression
 
-- **CRC-32C (Castagnoli):** The file header + directory and each document block are protected by CRC-32C (hardware-accelerated on ARM64 and x86-64). Trusted local reads can opt into `skip_crc = true` through the Odin API.
+- **CRC-32 (IEEE):** The 64-byte file header (`file[:64]`, excluding the directory) and each document block are protected by IEEE CRC-32 via `core:hash.crc32` (hardware-accelerated on ARM64 and x86-64). Trusted local reads can opt into `skip_crc = true` through the Odin API.
 - **Adaptive per-stream Zstandard (`--compress zstd`):** Each stream is compressed independently with stury's freestanding Zstandard codec and stored compressed only when it shrinks the stream. Already-compressed payloads (such as embedded XLSX/ODS ZIP archives) are automatically stored verbatim (`no_compress`) to avoid wasted CPU and size inflation.
 
 ### Lossless fidelity and provenance
 
 `.bstury` preserves the full `tape.Document` data model:
 
-- **Values and spellings:** Exact `i64`/`u64`/`f64` binary numbers as well as arbitrary-precision/raw decimal spellings (`NUM_STYLE_TEXT`), native `.Dates` (`date-local`, `time-local`, `datetime-local`, `datetime-offset`), native `.Bytes` (CBOR/MessagePack/Arrow/Parquet), and container/scalar styles (quotes, flow vs. block, heredocs).
-- **Facts:** Every `tape.Fact_Kind` is preserved in document order — comments (leading, inline, footer), tags and numeric tags (YAML tags, CBOR tags, MessagePack `ext` types), anchors and aliases, XML/HTML attributes, namespaces, processing instructions, doctypes, directives, HCL template syntax, and spreadsheet formulas, links, styles, merges, hidden flags, tables, defined names, and auto-filters.
-- **Format provenance:** Each container records its `origin_format_id` and `origin_framing`. Running `stury fmt file.bstury` without `--to` restores the original format (including RFC 7464 `0x1E` framing and multi-document YAML `---` separators), or falls back to JSON if the document was synthesized by a query.
-- **Optional raw source:** Library callers can set `preserve_source = true` to embed the verbatim source bytes inside the `Source` stream alongside the decoded representation.
+- **Values and spellings:** Exact `i64`/`u64`/`f64` binary numbers as well as arbitrary-precision/raw decimal spellings (`NUM_TEXT` when `exact_numbers = true`, or automatically for wide decimals and binary-format numbers with `BINARY_NUM_TEXT`), native `.Dates` (`date-local`, `time-local`, `datetime-local`, `datetime-offset`), native `.Bytes` (CBOR/MessagePack/Arrow/Parquet), and container/scalar styles (when `preserve_styles = true`).
+- **Facts:** Every `tape.Fact_Kind` is preserved in document order — comments (leading, inline, footer), tags and numeric tags (YAML tags, CBOR tags, MessagePack `ext` types), anchors and aliases, XML/HTML attributes, namespaces, processing instructions, doctypes, directives, HCL template syntax, and spreadsheet formulas, links, styles, merges, hidden flags, tables, defined names, and auto-filters. Note: `Html_Ext` and XML format-specific `Fact.marks` (bits 4–7) are not currently persisted in `.bstury`, and `Save_Options{}` defaults to compact output unless `preserve_styles`, `preserve_archive`, or `exact_numbers` are enabled.
+- **Format provenance:** Each container records its `origin_format_id` and `origin_framing`. Running `stury fmt file.bstury` without `--to` restores the original format (including RFC 7464 `0x1E` framing and multi-document YAML `---` separators), or falls back to JSON if the document was synthesized by a query. Raw source bytes are not embedded (semantic + fact round-trip only).
 
 ### Security and resource limits
 
-Every `.bstury` load validates all offsets, alignments, stream bounds, varints, string spans, node counts, container nesting, and CRC-32C checksums before trusting decoded slices. Untrusted inputs are bounded by `bstury.Load_Limits` (mapped automatically from CLI `--max-memory`, `--max-nodes`, and `--max-depth` flags):
+Every `.bstury` load validates all offsets, alignments, stream bounds, varints, string spans, node counts, container nesting, and CRC-32 checksums before trusting decoded slices. Untrusted inputs are bounded by `bstury.Load_Limits` (mapped automatically from CLI `--max-memory`, `--max-nodes`, and `--max-depth` flags):
 
 - `max_file_bytes`: caps total container size.
 - `max_docs`: caps document count in the directory.
 - `max_nodes` / `max_facts`: caps decoded tape nodes and facts across the container (preventing tiny all-null columnar streams from expanding unboundedly).
 - `max_depth`: caps container nesting depth.
-- `max_arena_bytes` / `max_decompressed_bytes`: caps reconstructed arena size and total Zstandard decompression output.
+- `max_arena_bytes` / `max_decompressed_bytes`: caps reconstructed arena size and total decoded stream payload bytes (both uncompressed and Zstandard-compressed streams).
 
 ---
 
@@ -212,7 +215,7 @@ for o in paid {
 
 - **`input: Type`** optionally declares and validates the primary input type.
 - **`let pat[: Type] = expr;`** binds a lexical value, destructured pattern (`let { host, port } = input.server;`, `let [head, ...rest] = xs;`), or a lazy sequence alias. A typed `let` validates semantic values without string-to-number coercion; use `to_*` or `try_*`.
-- **`def name(p1[: T1], ...) = expr`** defines a reusable, non-recursive helper (declarations are ordered and cannot call themselves). A parameter annotation is `seq` or a value type with the `let` type grammar. An untyped or value-typed parameter takes a single Value; passing a Sequence to one single-value parameter auto-maps element-wise (e.g. `def row_max(x) = max(x); [row_max([[1,9],[2,3]][*])]` -> `[9, 3]`), while passing a Sequence to two or more single-value parameters in the same call is a compile error. A value type is checked at each call like a typed `let` (`parameter 'x' of 'f' validation failed ...`) and propagates closed-shape field checks inside the body. A `p: seq` parameter, in any position, takes a Sequence or an array's elements whole (any other single value is an error: at compile time for a literal, else at run time). A function name may have one value overload and one `seq` overload (`def biggest(x) = max(x); def biggest(xs: seq) = max(xs)`), resolved statically at compile time from the first argument's category; two overloads with the same first-parameter kind are a compile error. Host bindings (`input`, `inputs`, `args`, `sources`) cannot be shadowed. Shadowing a prelude builtin emits a deterministic warning by default while contextual keywords are silent (and calling a shadowed builtin name in that scope is always a compile-time error); configure `--sq-shadowing-keywords <disabled|warn|enforce|strict-enforce>` (or `[defaults]` `sq_shadowing_keywords` in `stury.toml`) to silence or enforce shadowing rules.
+- **`def name(p1[: T1], ...)[: R] = expr`** defines a reusable, non-recursive helper (declarations are ordered and cannot call themselves). An optional `: R` return type annotation validates the returned value at runtime (`return value of '<name>'`). A parameter annotation is `seq` or a value type with the `let` type grammar. An untyped or value-typed parameter takes a single Value; passing a Sequence to one single-value parameter auto-maps element-wise (e.g. `def row_max(x) = max(x); [row_max([[1,9],[2,3]][*])]` -> `[9, 3]`), while passing a Sequence to two or more single-value parameters in the same call is a compile error. A value type is checked at each call like a typed `let` (`parameter 'x' of 'f' validation failed ...`) and propagates closed-shape field checks inside the body. A `p: seq` parameter, in any position, takes a Sequence or an array's elements whole (any other single value is an error: at compile time for a literal, else at run time). A function name may have one value overload and one `seq` overload (`def biggest(x) = max(x); def biggest(xs: seq) = max(xs)`), resolved statically at compile time from the first argument's category; two overloads with the same first-parameter kind are a compile error. Host bindings (`input`, `inputs`, `args`, `sources`) cannot be shadowed. Shadowing a prelude builtin emits a deterministic warning by default while contextual keywords are silent (and calling a shadowed builtin name in that scope is always a compile-time error); configure `--sq-shadowing-keywords <disabled|warn|enforce|strict-enforce>` (or `[defaults]` `sq_shadowing_keywords` in `stury.toml`) to silence or enforce shadowing rules.
 - **`source name[: Type] = 'path';`** binds a host-provided source by name, optionally typed; `source name = provider(args...)` is accepted for host-provided source providers. External sources also participate in demand analysis and joins.
 - **`shape Name { ... }`** is a closed structural contract unless a trailing `...` opens it. Fields are required by default; `field?: T` marks the field optional and `T?` marks the value nullable. Types are `bool`, `int` (exact integer), `float` and `number` (any JSON number), `string`, `bytes`, `date`, `time`, `datetime`, `any`, arrays `[T]`, maps `{ [K]: V }`, and named shapes. Shapes lower directly to stury's native schema engine, validating inputs up front with rich diagnostics (RFC 6901 field path, expected/actual types, and source `loc`).
 - **`source` and `--with`:** sources declared statically and sources passed through `--with` both resolve through `sources.<name>` and `source` declarations.
@@ -228,7 +231,7 @@ for o in paid {
 - **Views:** values read from documents stay views carrying origin, source span, format, and facts until they become computed values or are stripped with `plain(x)`. Access, `for`/`let`/`def`/`group`/`if`/`??`/`with`/`first`/`last`/`min`/`max`, and conversions preserve view origin and facts.
 - **Equality:**
   - `==` and `!=` compare by key/semantic equality, ignoring facts and origin: `absent == absent` is true, `absent == null` is false, numbers compare mathematically, objects compare by unique-key membership, and temporal values compare by canonical chronological instant within the same temporal kind.
-  - `same` compares semantic values plus all attached facts and attributes, member order, duplicate members, content order, and fact order, ignoring source spans and layout trivia. It errors on `absent`.
+  - `same` compares semantic values plus all attached facts and attributes, member order, duplicate members, content order, and fact order, ignoring source spans and layout trivia. It distinguishes `int` from `float` and raw numeric spellings on text-spelled formats (`1.0` vs `1.00`); binary/built floats have no raw span. It errors on `absent`.
   - `is` is true only when both operands are views of the same source node, document, or overlay origin; synthetic values return false. It errors on `absent`.
 - **Conditions** are strictly two-valued: `null` and `absent` are false, and non-boolean values in condition positions are runtime errors.
 - **Facts and attributes:**
@@ -246,7 +249,7 @@ for o in paid {
 - **Slices:** `base[lo:hi]` defaults `lo` to `0` and `hi` to length, accepts negative bounds from the end, clamps to `[0, len]`, and yields an empty container when `lo >= hi`. Slices preserve container kind: arrays slice elements, bytes slice bytes, and strings slice UTF-8 codepoints without splitting multi-byte sequences.
 - **Projection:** `base[*]` produces a lazy Sequence of elements (`null`/`absent` produce an empty sequence; non-array inputs error). Postfix operations on a sequence (`.field`, `?.field`, `.@fact`, `.&attr`, `[i]`, `?[i]`, `[lo:hi]`) apply element-wise and omit `absent` results, so `input.users[:10][*].email` slices the first ten users and projects `.email`.
 - **Prefix calls and sequence auto-mapping:** Function calls use prefix syntax with explicit `()` (`count(xs)`, `lower(trim(s))`). Passing a Sequence to a sequence-accepting parameter (`count(input.prices[*])`, `sum(input.prices[*])`, `def f(xs: seq)`) passes the sequence whole; passing a Sequence to one single-value parameter automatically maps element-wise and omits `absent` (`distinct(lower(trim(input.tags[*])))`, `replace(input.tags[*], ' ', '-')`). Passing a Sequence to more than one single-value parameter in one call is a compile error.
-- **Operators:** unary `-`; multiplicative `* / %`; additive `+ -` (`+` adds numbers, concatenates two strings, or concatenates two arrays; `null` propagates and `absent` errors); left-associative coalesce `??`; fact annotation `with { ... }`; non-associative comparisons `== != < <= > >= in not in same is`; `not`; short-circuit `and`; short-circuit `or`; and conditional `if cond then a [else b]` (omitted `else` yields `absent`).
+- **Operators:** unary `-`; multiplicative `* / %`; additive `+ -` (`+` adds numbers, concatenates two strings, or concatenates two arrays; `null` propagates and `absent` errors); left-associative coalesce `??`; fact annotation `with { ... }`; non-associative comparisons `== != < <= > >= in not in same is`; `not`; short-circuit `and`; short-circuit `or`; and conditional `if cond then a [elif cond2 then b ...] [else c]` (omitted `else` yields `absent`).
 - **Precedence, highest to lowest:**
 
 | Level | Operators |
@@ -262,7 +265,7 @@ for o in paid {
 | Logical NOT | `not` |
 | Logical AND | `and` (short-circuit) |
 | Logical OR | `or` (short-circuit) |
-| Conditional | `if cond then a [else b]` |
+| Conditional | `if cond then a [elif cond2 then b ...] [else c]` |
 
 Because `??` and arithmetic bind tighter than `with`, which binds tighter than comparisons, `to_string(x.port ?? 8080) with { @style: 'double' }` annotates the string result and `trim(s.name) with { @comment: 'a' } == 'core'` needs no parentheses.
 
@@ -387,10 +390,10 @@ check {
 `search`, `raw`, and `text` build on stury's native regex engine and structural pattern matcher across any text or document tree:
 
 - **`search(subject, pattern[, options])`** returns a Sequence of match records. `pattern` may be a regex `~r/.../flags`, a glob `~g/.../`, a structural pattern `~p{ ... }`, or a literal string (substring search).
-  - **Text matches (default for regex, glob, and literal patterns):** on a string, finds leftmost non-overlapping matches (or tests the whole string for globs). On a document tree, walks string scalar leaves in document order and yields `{ kind: 'text', value, node, path, offset, length, captures, loc }`. Offsets and lengths are codepoint units on string leaves. `comments: true` also scans comment facts in document order.
-  - **Tree matches (default for `~p{ ... }`):** walks every node in pre-order and yields `{ kind: 'node', value, path, captures, loc }` for every node matching the pattern.
+  - **Text matches (default for regex, glob, and literal patterns):** on a plain string, finds leftmost non-overlapping matches (omitting `path` on hits; globs test the whole string). On a document tree, walks string scalar leaves in document order and yields `{ kind: 'text', value, node, path, offset, length, captures, loc }`. Offsets and lengths are codepoint units on string leaves. `comments: true` also scans comment facts in document order.
+  - **Tree matches (default for `~p{ ... }`):** walks every node in pre-order (including strings structurally when `scope: 'tree'`) and yields `{ kind: 'node', value, path, captures, loc }` for every node matching the pattern.
   - **Source matches (`scope: 'source'`, or `search(raw(doc), ...)`):** scans raw source text directly with exact source byte offsets and 1-based line/column `loc`, yielding `{ kind: 'text', value, offset, length, captures, loc }`.
-  - **Options:** `{ scope?: 'text' | 'source' | 'tree', max_matches?: int, overlap?: bool, comments?: bool, ignore_case?: bool }`; unknown keys and invalid values error. `max_matches` stops early, and every match step debits the step budget and honors cancellation.
+  - **Options:** `{ scope?: 'text' | 'source' | 'tree', max_matches?: int, overlap?: bool, comments?: bool, ignore_case?: bool }`; unknown keys, invalid values, and `{ rule: '%skip' }` error. `max_matches` stops early, and every match step debits the step budget and honors cancellation.
 - **`raw(v)`** returns the original source text slice for a document-backed view, or `absent` for synthetic or binary values.
 - **`text(v)`** returns the concatenated plain text content of a view: a string as-is, markup character data in document order, or array/object scalar text joined by `\n`.
 
@@ -423,7 +426,8 @@ Builtins live once in the shared query library and use canonical `snake_case` na
 - **Facts and provenance:** `facts`, `fact`, `attr`, `copy_facts`, `loc`, `source_format`, `plain`.
 - **Math:** `abs`, `floor`, `ceil`, `round`, `trunc`, `sqrt`, `pow`, `clamp`, `log`, `log10`, `log2`, `exp`, `sin`, `cos`, `tan`.
 - **Hashing, encoding, time, and network helpers:** `md5`, `sha1`, `sha256`, `sha512`, `crc32`, `hmac_sha256`, `hmac_sha512`, `hex_encode`, `hex_decode`, `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`, `uri_encode`, `uri_decode`, `html_escape`, `to_rfc3339`, `from_rfc3339`, `date_trunc`, `date_part`, `parse_duration`, `format_duration`, `parse_url`, `parse_query_string`, `parse_logfmt`, `numfmt`, `ip_valid`, `ip_class`, `ip_canonical`, `ip_in_cidr`, `infer_type`.
-- **Host-injected codecs:** `decode` and `encode` dispatch to the host codec hooks. Selector calls `css`, `xpath`, and `jsonpath` are not wired in `sq` programs (they error without a host selector provider); use the shared `~css{ ... }` / `~xpath{ ... }` / `~jsonpath{ ... }` embeds (and their quoted `~css("...")` / `~xpath("...")` / `~jsonpath("...")` forms) from jq or SQL instead.
+- **Host-injected codecs:** `decode`, `try_decode`, and `encode` take at most 2 arguments and dispatch to the host codec hooks. Selector calls `css`, `xpath`, and `jsonpath` are not wired in `sq` programs (they error without a host selector provider); use the shared `~css{ ... }` / `~xpath{ ... }` / `~jsonpath{ ... }` embeds (and their quoted `~css("...")` / `~xpath("...")` / `~jsonpath("...")` forms) from jq or SQL instead.
+- **Note on IP helpers:** `ip_class` unmaps `::ffff:a.b.c.d` to IPv4, whereas `ip_in_cidr` treats IPv4-mapped IPv6 addresses as IPv6 (they do not match IPv4 CIDRs).
 
 ### CLI usage
 

@@ -84,7 +84,7 @@ for s in input.services { yield s.nmae }
 # error: shape 'Service' has no field 'nmae'; did you mean 'name'?
 ```
 
-Open shapes (`...`), map types (`{ [string]: V }`, any key), `any`, and expressions of unknown type are never checked, nor are facts (`.@x`), attributes (`.&x`), or update targets (`set s.new = ...`, `insert`, `rename`, `drop`). Optional fields (`f?: T`) count as declared. The check is compile-time only; runtime validation is unchanged.
+Open shapes (`...`), map types (`{ [string]: V }`, any key), `any`, and expressions of unknown type are never checked, nor are facts (`.@x`), attributes (`.&x`), or update targets (`set s.new = ...`, `insert`, `rename`, `drop`). **Without a declared shape**, a typo like `{ nmae: input.nmae }` evaluates `input.nmae` to `absent`, omits the entry, and returns `{}` with exit `0`; declare a closed `shape` on `input` (or `source`/`let`/`def`) to catch field typos statically. Optional fields (`f?: T`) count as declared. The check is compile-time only; runtime validation is unchanged.
 
 ### Rich native schema diagnostics
 

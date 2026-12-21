@@ -124,7 +124,7 @@ Interpolated expressions must produce scalar values (`absent`, arrays, and objec
 - **Arithmetic (`+ - * / %`, unary `-`):** `+` adds numbers, concatenates two strings, concatenates two byte values, or concatenates two arrays. `null` propagates; `absent` errors.
 - **Membership (`in`, `not in`):** checks whether the left operand matches an element of the right-hand array by `==` equality.
 - **Logical (`not`, `and`, `or`):** short-circuiting boolean operators.
-- **Conditional:** `if cond then a else b` (or `if cond then a`, which yields `absent` when `cond` is falsy). Parenthesize `if` when used inside a larger operand expression.
+- **Conditional:** `if cond then a [elif cond2 then b ...] [else c]` (omitting `else` yields `absent` when all conditions are falsy). Parenthesize `if` when used inside a larger operand expression.
 
 ### Operator precedence (highest to lowest)
 
@@ -141,7 +141,7 @@ Interpolated expressions must produce scalar values (`absent`, arrays, and objec
 | Logical NOT | `not` | right |
 | Logical AND | `and` (short-circuit) | left |
 | Logical OR | `or` (short-circuit) | left |
-| Conditional | `if cond then a [else b]` | right |
+| Conditional | `if cond then a [elif cond2 then b ...] [else c]` | right |
 
 Because `??` and arithmetic bind tighter than `with { ... }`, and `with { ... }` binds tighter than comparisons, fact annotations attach cleanly to expressions before comparisons:
 
@@ -189,7 +189,7 @@ sum(try_int(input.items[*].qty))
 
 ## `def` functions
 
-Declare reusable helpers at the top of a program with `def name(p1[: T1], p2[: T2], ...) = expr`:
+Declare reusable helpers at the top of a program with `def name(p1[: T1], p2[: T2], ...)[: R] = expr`:
 
 ```sq
 def slug(s: string) = replace(lower(trim(s)), ' ', '-')
@@ -211,6 +211,8 @@ def service_url(svc: { name: string, ... }) = f"https://{slug(svc.name)}.interna
   - **Untyped `x`:** takes a single Value; passing a Sequence auto-maps `f` element-wise over that argument.
   - **Value-typed `x: T`:** checked at every call against `T` with the same validation as a typed `let` (including per element when auto-mapped over a Sequence); a mismatch raises `parameter 'x' of 'f' validation failed at <path>: ...` (inside `check`, it is reported as a finding). Field reads on closed shapes are also checked at compile time inside the `def` body.
   - **`xs: seq`:** takes a Sequence, or an array value whose elements become the sequence. Any other single value is an error: at compile time for a non-array literal, otherwise at run time (`single value passed to sequence parameter 'xs' of 'f'`). Inside the body, `xs` is a Sequence (`for x in xs`, `count(xs)`, `xs.name`, `[xs]`). Any parameter may be `seq`.
+- **Optional return type `: R`:** checks the returned value against `R` at runtime; mismatches fail with `return value of '<name>'`.
+- **Arity errors:** calling a function or builtin with the wrong number of arguments reports exact expected vs got counts (e.g. `function 'f' expects 2 arguments, got 1` or `function 'decode' expects 2 arguments, got 3`).
 - **Non-recursive and ordered:** Declarations are strictly ordered with no forward references, and `def` functions are non-recursive (a `def` cannot call itself, preventing unbounded recursion at compile time). Helpers may call earlier `def` declarations; for deep tree queries, use `search(root, ~p{ ... })` or `flatten_keys(root)`.
 
 ### Overloading on the first parameter

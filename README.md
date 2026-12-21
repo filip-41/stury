@@ -13,7 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **One fast native CLI and library for all your structured data.**
-Query, losslessly edit, validate, diff, and convert JSON, YAML, TOML, XML, CSV, Parquet, and more — using `jq`, SQL, JSONPath, XPath, CSS, [`sq`](docs/sq/README.md), or inline [`~peg`](docs/sq/peg.md) grammars, mixed in a single query.
+Query, losslessly edit, validate, diff, merge, and convert JSON, YAML, TOML, XML, CSV, Parquet, and more — using `jq`, SQL, JSONPath, XPath, CSS, [`sq`](docs/sq/README.md), or inline [`~peg`](docs/sq/peg.md) grammars, mixed in a single query.
 
 Try it in the [browser playground](https://filip-41.github.io/stury/) (the real CLI compiled to WebAssembly, running locally in your tab). Sample inputs below live in [docs/demo/files](docs/demo/files).
 
@@ -70,7 +70,7 @@ grace         1         4
 | --- | --- | --- |
 | **14 formats + `.bstury`** | JSON, YAML, TOML, HCL, INI, dotenv, XML, HTML, CSV/TSV, CBOR, MessagePack, Arrow, Parquet, XLSX/ODS, and `.bstury` | [Formats](#formats) |
 | **7 composable query grammars** | Mix `jq`, SQL, [`sq`](docs/sq/README.md), JSONPath, XPath, CSS, and inline [`~peg`](docs/sq/peg.md) in one query | [Query & mix](#query-across-formats-and-mix-languages-in-one-query) |
-| **Lossless editing** | Splices only changed bytes, leaving comments, formatting, and untouched Excel formulas alone | [Edit configs](#edit-configs-html-and-spreadsheets-without-wrecking-formatting) |
+| **Lossless editing & 3-way merge** | Splices only changed bytes, leaving comments, formatting, and untouched Excel formulas alone; structural 3-way `stury merge` with Git driver support | [Edit & merge](#edit-configs-html-and-spreadsheets-without-wrecking-formatting) |
 | **Validation, diff & CI** | JSON Schema (4–2020-12), SQL DDL, XSD/DTD, `sq` rules, baselines, redaction, and SARIF | [CI & schemas](#catch-bad-configs-and-breaking-schema-changes-in-ci) |
 | **Streams & scale** | Streaming validation, partial scans, auto-threading, `--skip-bad`, `--repl`, and `stury serve` | [Logs & streams](#triage-broken-logs-and-process-large-streams-across-cores) |
 | **Embeddable library** | Modular Odin packages, C99/C++11 `libstury` ABI, and WebAssembly / WASI | [Library & C ABI](#library-c-abi-and-webassembly) |
@@ -136,10 +136,10 @@ Pass `--infer` to type numeric and boolean CSV cells, and `--where` or `--path-o
 
 ### Edit configs, HTML, and spreadsheets without wrecking formatting
 
-Update values in YAML, TOML, JSONC, HCL, INI, HTML, or Markdown frontmatter while copying every untouched byte verbatim — comments, indentation, key order, quotes, and unclosed HTML tags stay untouched, and layout-breaking edits are refused unless `--reflow` is set. On XLSX and ODS spreadsheets, surgical edits keep untouched formulas and styles intact.
+Update values in YAML, TOML, JSONC, HCL, INI, HTML, or Markdown frontmatter while copying every untouched byte verbatim — comments, indentation, key order, quotes, and unclosed HTML tags stay untouched, and layout-breaking edits are refused unless `--reflow` is set. On XLSX and ODS spreadsheets, surgical edits keep untouched formulas and styles intact. `stury merge` applies the same lossless approach to syntax- and schema-aware 3-way merges across JSON, YAML (including multi-doc Kubernetes manifests), TOML, XML, HCL, INI, dotenv, CBOR, and MessagePack — merging non-conflicting sibling edits, falling back cleanly to `diff3` on unparseable input or duplicate keys, and plugging straight into Git via `stury merge --install-git` ([details](docs/cli.md#merge)).
 
 <details>
-<summary>Examples: editing TOML with <code>--sq</code> and HTML attributes with CSS selectors</summary>
+<summary>Examples: editing TOML with <code>--sq</code>, HTML attributes with CSS selectors, and 3-way <code>stury merge</code></summary>
 
 Update a port and insert a sibling key in TOML without touching comments or timestamps, or rewrite an HTML `href` while leaving unclosed `<li>` tags alone:
 
@@ -161,6 +161,13 @@ $ stury edit '(css("a.ad") | .&href) = "/sale"' page.html     # .&href targets t
 ```
 
 Edits work with `jq` update filters, `--sq` update blocks (`set`, `drop`, `rename`, `insert`, `move`, `append`, `prepend`, `merge`), RFC 6902 `--patch`, and RFC 7396 `--merge-patch`. Target spreadsheet regions via `path#Sheet`, `#table:Name`, or `#A1:D10`. Pass `-i` for atomic in-place writes, `--diff` to preview, or `--check` in CI.
+
+For 3-way structural merges (with keyed arrays, post-merge schema validation, and Git merge driver setup):
+
+```console
+$ stury merge --key services=name --schema service.schema.json base.yaml ours.yaml theirs.yaml
+$ stury merge --install-git    # prints ~/.gitconfig and .gitattributes snippets
+```
 
 </details>
 
@@ -207,7 +214,7 @@ schema = "schemas/deploy.schema.json"
 
 ### Convert formats without losing metadata
 
-Convert between config, markup, and columnar formats while carrying comments, tags, attributes, namespaces, dates, and styles wherever the target format supports them — or pack documents into [`.bstury`](docs/native.md) for a compact binary container that round-trips every format and fact verbatim.
+Convert between config, markup, and columnar formats while carrying comments, tags, attributes, namespaces, dates, and styles wherever the target format supports them — or pack documents into [`.bstury`](docs/native.md) for a compact binary container that round-trips values, provenance, and supported facts (semantic + fact round-trip, without embedding raw source bytes).
 
 <details>
 <summary>Examples: TOML to YAML with comments, CSV to Parquet, and <code>.bstury</code> + <code>inspect</code></summary>
@@ -225,7 +232,7 @@ $ stury fmt --infer --to parquet cities.csv | stury --from parquet -c 'select(.c
 {"city":"Bergen","country":"NO","population":286000}
 ```
 
-Pack any document or multi-document stream into [`.bstury`](docs/native.md) (tree or columnar streams, optional per-stream Zstd, CRC-32C checksums, O(1) multi-doc directory, zero-copy borrow), inspect its metadata, and restore the original format verbatim:
+Pack any document or multi-document stream into [`.bstury`](docs/native.md) (tree or columnar streams, optional per-stream Zstd, CRC-32 checksums, O(1) multi-doc directory, zero-copy borrow), inspect its metadata, and convert back to its original format:
 
 ```console
 $ stury fmt server.toml -o server.bstury --compress zstd
@@ -304,7 +311,7 @@ All 14 data formats plus `.bstury` support strict `validate`, DOM `build`, `writ
 | Arrow IPC (`stury:formats/arrow`) | `arrow` (file), `arrow:stream` | None | Rewrite only | Column-pruned scan; parallel batches |
 | Parquet (`stury:formats/parquet`) | `parquet` | Key-value metadata | Rewrite only | Column-pruned scan; parallel RowGroups |
 | Spreadsheets (`stury:formats/sheet`) | `xlsx`, `xlsm`, `ods` (`path#Sheet`, `#table:Name`, `#A1:D10`, `#name:Name`) | Formulas, comments, links, styles, merges, hidden flags | Surgical (values/rows/cols) or rewrite | Row scan |
-| Native `.bstury` (`stury:lib/core/bstury`) | `bstury` (`.bstury`, `--compress zstd`) | All facts (lossless across every format) | Lossless (multi-doc) | O(1) multi-doc directory; zero-copy borrow |
+| Native `.bstury` (`stury:lib/core/bstury`) | `bstury` (`.bstury`, `--compress zstd`) | Semantic + fact round-trip across formats | Lossless (multi-doc) | O(1) multi-doc directory; zero-copy borrow |
 
 </details>
 

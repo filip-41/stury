@@ -1,6 +1,6 @@
 # Benchmarks
 
-This directory holds stury's deterministic A/B benchmark harness (`stury-bench`), its 43 committed Odin probes,
+This directory holds stury's deterministic A/B benchmark harness (`stury-bench`), its 42 committed Odin probes,
 pinned fixture generator/fetcher (`bench/fixtures.toml`), and the cross-tool CLI suite (`bench/peer/`).
 Published cross-tool figures are in [docs/benchmarks.md](../docs/benchmarks.md).
 
@@ -14,7 +14,7 @@ bench/
 ├── fixtures.toml    # SHA-256 manifest for generated and downloaded fixtures
 ├── harness/         # Odin timing, control-loop, parity, and hardware-counter harness
 ├── peer/            # Cross-tool CLI parity and benchmark suite (`run.py`, `cases.toml`)
-├── probes/          # 43 committed Odin A/B probes
+├── probes/          # 42 committed Odin A/B probes
 ├── runner/          # `stury-bench ab`, `check`, and `fixtures` Python runner
 └── tools/check_ir/  # Compiles JSON Schemas into IR for `bench/probes/check`
 ```
@@ -100,13 +100,13 @@ Each probe imports `bench "bench:harness"` (`bench/harness/harness.odin`):
 
 Every run writes `summary.md`, `result.json`, `a.asm`, `b.asm`, and `asm.diff` into `build/bench/runs/<timestamp>-<pid>/`.
 
-### Committed probes (43)
+### Committed probes (42)
 
-All 43 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
+All 42 probes under `bench/probes/` are checked by `make lint` and `stury-bench check`:
 
 | Group | Probes |
 | --- | --- |
-| Core & primitives | `kernel_scan`, `spell`, `regex`, `zstd`, `bzip2`, `encoding`, `tape`, `hook`, `build`, `bstury` |
+| Core & primitives | `kernel_scan`, `spell`, `regex`, `zstd`, `encoding`, `tape`, `hook`, `build`, `bstury` |
 | Operations & rendering | `write`, `edit`, `diff`, `css`, `typed`, `render` |
 | Query & engine | `query`, `jq`, `jsonpath`, `xpath`, `sql`, `sq`, `engine` |
 | Schema & models | `rules`, `check`, `schema`, `ddl`, `model`, `xsd` |

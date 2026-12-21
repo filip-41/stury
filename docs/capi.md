@@ -142,6 +142,9 @@ Returned by `stury_format_caps(fmt)`:
 | `STURY_CAP_FOLD_CSS` | `1u << 5` | ASCII element and attribute names fold case in CSS selector matching (HTML5) |
 | `STURY_CAP_EXT_TAGS` | `1u << 6` | Numeric tags map to MessagePack `ext` types rather than CBOR tags |
 | `STURY_CAP_PLAIN_EXPRS` | `1u << 7` | Unquoted HCL expression / template tokens |
+| `STURY_CAP_BINARY_TYPED_NUMBERS` | `1u << 8` | Binary format distinguishes exact typed numbers (`1 = int`, `2 = float`); `.Binary` alone does not |
+| `STURY_CAP_PRESERVE_FLOAT` | `1u << 9` | Format preserves distinct float values/spellings on edit/overlay |
+| `STURY_CAP_DSV_TEXT_COERCE` | `1u << 10` | Format stores cells as raw text coerced on columnar write |
 
 ### Fact bitmasks (`stury_facts_t`)
 
@@ -183,7 +186,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **Formats**: `stury_format_by_name`, `stury_format_of_path`, `stury_format_detect`, `stury_format_caps`, `stury_format_facts`
 - **Documents, inspection, & formatting**: `stury_validate`, `stury_build`, `stury_inspect`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_fmt_range` (formats only the minimal syntax node(s) covering a 1-based half-open line:col range `[start_line:start_col, end_line:end_col)` and splices the result back into `src`, taking optional `const stury_write_opts_t *opts` and `const stury_build_opts_t *build_opts`), `stury_diff`
 - **Schemas (JSON Schema Drafts 4–2020-12, SQL DDL, XSD, DTD)**: `stury_schema_compile`, `stury_schema_free`, `stury_schema_check`, `stury_schema_infer`, `stury_schema_diff`
-- **Lossless overlay editing (RFC 6901 JSON Pointer paths, jq & `sq` updates)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_json`, `stury_overlay_del_path` (deleting a missing path is an idempotent no-op and returns `STURY_OK`), `stury_overlay_apply_jq`, `stury_overlay_apply_sq`, `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
+- **Lossless overlay editing (RFC 6901 JSON Pointer paths, jq & `sq` updates)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_json`, `stury_overlay_del_path` (deleting a missing path or traversing through scalars / non-index array segments returns `STURY_OK` as an idempotent no-op; RFC 6901 `-` delete returns `STURY_ERR_EDIT_REFUSED`), `stury_overlay_apply_jq`, `stury_overlay_apply_sq`, `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
 - **Queries (jq, RFC 9535 JSONPath, stateless SQL, W3C XPath 1.0, `sq`)**: `stury_query_compile`, `stury_query_free`, `stury_query_eval`
 - **Streaming HTML Rewriter (`lol_html`-style)**: `stury_html_rewriter_new`, `stury_html_rewriter_free`, `stury_html_rewriter_on_element`, `stury_html_rewriter_on_text`, `stury_html_rewriter_write`, `stury_html_rewriter_end`, plus element (`stury_html_el_*`), text chunk (`stury_html_text_*`), and end-tag (`stury_html_end_tag_*`) mutation handles
 - **Zstandard (RFC 8878) dictionaries, compression, and decompression**: `stury_zstd_dict_new` (accepts both RFC 8878 §5 formatted dictionaries and raw content dictionaries), `stury_zstd_dict_free`, `stury_zstd_decompress` (supports concatenated frames and optional `stury_budget_t.memory` output limit), `stury_zstd_compress` (`level` `0` = default `3`, or `1..9`)
@@ -231,9 +234,9 @@ Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUE
 - `flags`: bitmask supporting `STURY_EVAL_WHERE` (`1u << 0`).
   - For jq, SQL, and `sq`, when `STURY_EVAL_WHERE` is set, each emitted result is wrapped in a compact JSON provenance envelope `{"value":<v>,"path":"/...","line":N,"col":M,"at":B}` delivered via `stury_emit_fn` (constructed or aggregated values omit `path`; binary formats and unplaced values omit `line`, `col`, and `at`).
   - For JSONPath, when `STURY_EVAL_WHERE` is set, each emitted result is wrapped in `{"value":<v>,"path":"<RFC 9535 normalized path>"}`.
-  - XPath currently accepts only `flags == 0`.
+  - XPath currently accepts only `flags == 0` (compile/eval depth limit is `192`).
 - `budget`: `stury_budget_t` resource limits.
-- `resolve` / `resolve_ctx`: optional `stury_source_resolve_fn` callback resolving referenced external sources (such as SQL `FROM 'file.csv'` / `JOIN 'file.csv'` or named bindings) to host-owned in-memory byte slices (`*out_fmt = STURY_FORMAT_UNKNOWN` auto-detects from name or bytes; `out_build_opts` is pre-zeroed). Return `false` to refuse or signal not-found.
+- `resolve` / `resolve_ctx`: optional `stury_source_resolve_fn` callback resolving referenced external sources (such as SQL `FROM 'file.csv'` / `JOIN 'file.csv'` or named bindings) to host-owned in-memory byte slices (`{NULL, 0}` empty resolved buffers are accepted; `*out_fmt = STURY_FORMAT_UNKNOWN` auto-detects from name or bytes; `out_build_opts` is pre-zeroed). Return `false` to refuse or signal not-found.
 - `primary_opts`: optional `const stury_build_opts_t *` for parsing the primary `src`.
 
 ### Overlay commits, structured JSON assignment, jq updates, and document diff

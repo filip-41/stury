@@ -2,6 +2,8 @@
 
 How **stury** performs on everyday command-line jobs and in-process library workloads, compared against established C, C\+\+, Rust, Go, and Python tools on identical inputs with verified output parity.
 
+> **Note:** The CLI tables below are the `0.4.4` baseline and the in-process library tables are the `0.3.0` baseline; both predate the current `0.5.x` cleanup series and await a fresh post-cleanup benchmark run.
+
 The CLI tables below are measured on **stury 0.4.4** across the **102-case full corpus** (`--mode full`, 27 suites covering JSON, JSONC, JSON5, NDJSON, CSV, TSV, YAML, TOML, XML, HTML, CBOR, MessagePack, Parquet, Arrow IPC, XLSX, ODS, HCL2, INI, dotenv, SQL, XPath, JSONPath, JSON Schema, XSD, lossless `edit`, ZSTD/Gzip streaming, multi-file walking, `fmt`, `diff`, `schema infer`, and `inspect`) — including both `auto` and `--threads 1` (`1T`) runs for `stury`. The in-process library tables below are the **0.3.0** external-driver baseline alongside the **0.4.4** HCL2 comparison against Go `hashicorp/hcl/v2` on the same Apple M5 Max machine. All measurements are warm-cache timings from a single Apple M5 Max machine.
 
 To run CLI peer benchmarks locally or on Linux x86-64 / ARM64 CI runners, see [bench/README.md](../bench/README.md#cross-tool-comparisons)

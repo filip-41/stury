@@ -24,6 +24,7 @@ Every program is statically checked before evaluation: expressions have a compil
 | [Shapes and Declarative Checks](shapes-and-check.md) | `shape` declarations, `input: Shape`, `source x: Shape`, rich native schema diagnostics, `check { assert / warn / for / on <view>: }`, and `stury check --sq`. |
 | [Builtins Reference](builtins.md) | Complete organized reference of all `sq` builtins — aggregates, sequences, strings, regex, math, statistics, dates/durations, encodings/digests/addresses, reshaping, facts/provenance, and codecs. |
 | [Design Decisions](design-decisions.md) | Settled language choices, their rationale, and deliberate non-features. |
+| [Syntax & Keyword Reference](reference.md) | Concise grammar summary, hard/contextual keywords, operators, and diagnostics. |
 
 ## Quick CLI reference
 

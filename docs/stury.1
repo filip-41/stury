@@ -402,7 +402,7 @@ This page covers stury's subcommands, options, formats, and differences
 from jq.
 .PP
 A subcommand (\fBcheck\fR, \fBfmt\fR, \fBedit\fR,
-\fBdiff\fR, \fBinspect\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, \fBcompletions\fR, or \fBhelp\fR) is recognized when it is the first non\-option
+\fBdiff\fR, \fBmerge\fR, \fBinspect\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, \fBcompletions\fR, or \fBhelp\fR) is recognized when it is the first non\-option
 argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
 With no
 .I file
@@ -587,6 +587,8 @@ Exits 1 if no sample can be constructed.
 Generates Odin struct types and a \fBstury:lib/schema/model\fR registration
 procedure from \fIschema\fR.
 \fB\-\-package\fR \fIname\fR sets the Odin package name.
+Unspellable \fBdefault\fR annotations are skipped, and bounded
+\fBnumber\fR without \fBmultipleOf\fR selects \fBf64\fR.
 Exits 1 if the schema uses a keyword that cannot be represented in Odin
 types.
 .TP
@@ -808,8 +810,10 @@ the reservoir, and print skipped summaries with exit 5 under
 Cannot combine with \fB\-\-where\fR or \fB\-\-path\-out\fR.
 .TP
 .B \-\-xpath\fR, \fB\-\-xpath\-ns \fIprefix=uri\fR
-Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document.
+Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document
+(compile/eval depth limit 192).
 \fB\-\-xpath\-ns\fR (repeatable) binds namespace prefixes.
+Embedded \fB~xpath(...)\fR rejects namespaced variables (\fB$p:x\fR).
 Mutually exclusive with \fB\-\-jsonpath\fR, \fB\-\-sql\fR, \fB\-\-sq\fR, and \fB\-\-css\fR.
 .TP
 .B \-\-css
@@ -1006,8 +1010,9 @@ formats). \fBauto\fR detects UTF\-8/UTF\-16/UTF\-32 BOMs as well as
 byte sequences instead of failing.
 .TP
 \fB\-\-expansion\-limit\fR \fIn\fR
-Cap total expanded bytes from YAML aliases and internal DTD entities
-(default max(1 MiB, 100 * input_bytes)).
+Cap total expanded bytes from YAML aliases, internal DTD entities, and
+ODS repeat expansion (default max(1 MiB, 100 * input_bytes); transparent
+decompression guard uses a 64 KiB floor: max(64 KiB, 100 * compressed_bytes)).
 .TP
 \fB\-\-out\-sheet\fR \fIname\fR, \fB\-\-all\-sheets\fR
 Read all worksheets as \fB{sheet_name: [rows...]}\fR (\fB\-\-all\-sheets\fR)

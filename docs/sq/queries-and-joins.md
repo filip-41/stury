@@ -44,7 +44,7 @@ order by o.priority desc, o.updated_at asc nulls last, o.id asc
 
 - Direction defaults to `asc`; specify `desc` for descending order.
 - `nulls first` and `nulls last` control placement of `null` and `absent` sort keys explicitly.
-- When paired with `limit` (and optional `offset`), `sq` automatically uses a bounded top-k heap collector instead of sorting the full dataset.
+- When paired with `limit` (and optional `offset`), `sq` uses a bounded top-K heap collector for any `limit` instead of sorting the full dataset.
 
 ### `limit` and `offset`
 

@@ -145,7 +145,7 @@ match input {
 | Scope | Default for | Walks | Match record shape |
 | --- | --- | --- | --- |
 | `'text'` | `~r/.../`, `~g/.../`, `~peg{...}`, literal string | On a string: leftmost non-overlapping matches (whole string for globs). On a document tree: every string scalar leaf in document order. | `{ kind: 'text', value, node, path, offset, length, captures, loc }` (on a plain string: `node` and `path` are omitted). `offset` and `length` are UTF-8 **codepoint** units. For `~peg`, `value` is the parsed document value and `captures` mirrors its top-level keys if it is an object (else `{}`). |
-| `'tree'` | `~p{ ... }` | Every node in pre-order across the document tree. | `{ kind: 'node', value, path, captures, loc }` |
+| `'tree'` | `~p{ ... }` | Every node in pre-order across the document tree (including strings structurally when `{ scope: 'tree' }` is passed). | `{ kind: 'node', value, path, captures, loc }` |
 | `'source'` | `search(raw(doc), ...)` or `{ scope: 'source' }` | Raw source bytes directly, with exact byte offsets and 1-based line/column `loc`. | `{ kind: 'text', value, offset, length, captures, loc }` |
 
 ### Options object
@@ -160,7 +160,7 @@ Pass an optional 3rd argument object `{ ... }`; unknown option keys or invalid t
 | `comments` | `bool` | `false` | In `'text'` tree scans, also scans comment facts (`.@comment`, `.@comment_inline`, `.@comment_foot`) in document order. |
 | `ignore_case` | `bool` | `false` | Enables case-insensitive matching for literal strings, globs, and regexes without an `i` flag. |
 
-Every search step debits `--max-steps` and honors cancellation.
+Every search step debits `--max-steps` and honors cancellation. `search()` streams matches lazily over runtime sequences; passing `{ rule: '%skip' }` for a `~peg` grammar is rejected.
 
 ### Examples
 

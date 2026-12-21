@@ -78,14 +78,14 @@ update {
   - Multiple `insert` / `append` / `prepend` operations at the same anchor are **not** conflicts — they preserve authored order.
 - **Value + facet composition:** Changing a value and its own facts composes cleanly (`set s.replicas = 3; set s.replicas.@style = 'plain'`).
 - **Right-hand views do not silently copy facts:** `set input.b = input.a` copies `input.a`'s semantic value only. Attach facts explicitly with `with { ... }` or `copy_facts(input.a, input.a)`.
-- **Root rules:** Replacing or dropping the root document itself (`set input = ...`, `drop input`) is refused. Root facts/attributes (`set input.@comment = 'generated'`) and root merge (`merge input = { version: 2 }`) are allowed.
+- **Root rules and target bounds:** Replacing or dropping the root document itself (`set input = ...`, `drop input`) is refused. Root facts/attributes (`set input.@comment = 'generated'`) and root merge (`merge input = { version: 2 }`) are allowed. `update` also rejects targets outside the input document, absent `inputs` without `--slurp`, out-of-bounds negative array indices, edits inside dropped nodes (including missing children), and rename/append collisions with intermediate object prefixes.
 
 ### CLI usage (`stury edit --sq`)
 
 Under `stury edit --sq`, explicit `update { ... }` wrappers are optional — top-level update statements (`set`, `drop`, `rename`, `insert`, `append`, `prepend`, `move`, `merge`, `for`, optionally preceded by `let`/`def`/`source`/`shape` declarations) wrap implicitly while keeping exact source `line:col` locations. Explicit `update { ... }` blocks remain valid in both `stury edit --sq` and `stury --sq`.
 
 ```sh
-# Preview unified diff without modifying files (unwrapped update statements)
+# Preview structural diff without modifying files (unwrapped update statements)
 stury edit --sq --diff 'set input.port = 9090; insert tls = true after input.port' docs/demo/files/config.jsonc
 
 # CI check mode (exit 1 if any file would change; supports --report json|sarif|github|gitlab|junit)
