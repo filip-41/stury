@@ -2326,3 +2326,39 @@ workbook_tables_defined_names_and_autofilter_drop_flags :: proc(t: ^testing.T) {
 	testing.expectf(t, owerr == nil, "ods -> xlsx write failed: %v", owerr)
 	testing.expect_value(t, odropped, tape.Facts{.Defined_Name, .Auto_Filter})
 }
+
+@(test)
+sheet_write_wide_number_overflow_refused :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	ta: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&ta, context.allocator)
+	defer {
+		testing.expect_value(t, len(ta.allocation_map), 0)
+		testing.expect_value(t, len(ta.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&ta)
+	}
+	a := mem.tracking_allocator(&ta)
+
+	overflow_src := `[{"v":312E922222222222222222222222222222222222222222222229}]`
+	odoc, oerr := json.build(transmute([]u8)overflow_src, allocator = a)
+	testing.expect_value(t, oerr, nil)
+	defer tape.destroy(&odoc)
+	for sp in ([2]sheet.Spec{.Ods, .Xlsx}) {
+		bin, _, werr := sheet.write(&odoc, sp, allocator = a)
+		defer delete(bin, a)
+		ref, is_ref := werr.(ops_write.Refused)
+		testing.expectf(t, is_ref && ref.why == .No_Spelling, "%v overflowing .Wide must refuse with .No_Spelling, got %v", sp, werr)
+	}
+
+	finite_src := `[{"v":123456789012345678901234567890}]`
+	fdoc, ferr := json.build(transmute([]u8)finite_src, allocator = a)
+	testing.expect_value(t, ferr, nil)
+	defer tape.destroy(&fdoc)
+	for sp in ([2]sheet.Spec{.Ods, .Xlsx}) {
+		bin, _, werr := sheet.write(&fdoc, sp, allocator = a)
+		defer delete(bin, a)
+		testing.expectf(t, werr == nil, "%v finite .Wide write failed: %v", sp, werr)
+		testing.expectf(t, sheet.validate(bin, sp, allocator = a) == nil, "%v finite .Wide validate failed", sp)
+	}
+}

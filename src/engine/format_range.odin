@@ -512,6 +512,13 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 		}
 	}
 
+	// Colonless YAML implicit-null member (e.g. `{a}`): no `:` separator exists in source, so splicing `null` at
+	// `it.v_lo` would fuse it onto the key and corrupt the mapping.
+	if fam == .Yaml && it.is_member && doc.nodes[it.vn].kind == .Null && it.v_lo == it.v_hi &&
+	   it.k_hi > 0 && (it.k_hi >= it.v_lo || bytes.index_byte(src[it.k_hi:it.v_lo], ':') < 0) {
+		return true, nil
+	}
+
 	if it.is_member && eff_lo <= it.k_hi && it.k_hi < it.v_lo && only_colon_and_ws(src[it.k_hi:it.v_lo]) {
 		sep_slice := src[it.k_hi:it.v_lo]
 		if style.align_col > 0 && bytes.index_byte(src[it.k_lo:it.v_lo], '\n') < 0 {

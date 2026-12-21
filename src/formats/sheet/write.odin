@@ -336,7 +336,10 @@ validate_scalar_cell :: proc(doc: ^tape.Document, node: tape.Node_Index, scratch
 			}
 			return nil
 		case .Wide:
-			_ = decode_node_text_temp(doc, node, scratch) or_return
+			s := decode_node_text_temp(doc, node, scratch) or_return
+			if _, pok := parse_sheet_number(s); !pok {
+				return ops_write.Refused{node, .No_Spelling}
+			}
 			return nil
 		}
 		return ops_write.Refused{node, .No_Spelling}
@@ -592,7 +595,14 @@ format_number_for_xml :: proc(doc: ^tape.Document, node: tape.Node_Index, buf: [
 		}
 		return s, nil
 	case .Wide:
-		return decode_node_text_temp(doc, node, scratch)
+		s, err := decode_node_text_temp(doc, node, scratch)
+		if err != nil {
+			return "", err
+		}
+		if _, pok := parse_sheet_number(s); !pok {
+			return "", ops_write.Refused{node, .No_Spelling}
+		}
+		return s, nil
 	}
 	return "", ops_write.Refused{node, .No_Spelling}
 }

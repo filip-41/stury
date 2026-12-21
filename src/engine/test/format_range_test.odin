@@ -483,3 +483,43 @@ format_range_quote_heredoc_and_fact_edge_cases :: proc(t: ^testing.T) {
 		expect_range_fmt(t, toml.Spec.Toml_1_1, toml_dot, {5, 1, 7, 2}, toml_dwant, alloc = a)
 	}
 }
+
+@(test)
+format_range_yaml_colonless_implicit_null :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	ta: mem.Tracking_Allocator
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
+
+	cases := [?]string{
+		"{\\uD0 1C\nx0=}\n",
+		"{a}\n",
+		"{a , b}\n",
+	}
+	for src in cases {
+		orig_doc, orig_err := yaml.build(transmute([]u8)src, .Yaml_1_2, allocator = a)
+		testing.expectf(t, orig_err == nil, "orig yaml.build(%q) failed: %v", src, orig_err)
+		defer tape.destroy(&orig_doc)
+		orig_json, _, owerr := json.write(&orig_doc, .Json, {}, a)
+		testing.expect_value(t, owerr, nil)
+		defer delete(orig_json, a)
+
+		out, _, rerr, ferr := engine.format_range(transmute([]u8)src, yaml.Spec.Yaml_1_2, {1, 1, 2, 10}, {}, {indent = 2}, a)
+		defer delete(out, a)
+		testing.expect_value(t, rerr, engine.Range_Error_Kind.None)
+		testing.expect_value(t, ferr, nil)
+
+		got_doc, got_err := yaml.build(out, .Yaml_1_2, allocator = a)
+		testing.expectf(t, got_err == nil, "formatted yaml.build(%q) -> %q failed: %v", src, string(out), got_err)
+		defer tape.destroy(&got_doc)
+		got_json, _, gwerr := json.write(&got_doc, .Json, {}, a)
+		testing.expect_value(t, gwerr, nil)
+		defer delete(got_json, a)
+		testing.expectf(t, string(got_json) == string(orig_json), "yaml fmt_range(%q) semantic mismatch: %q -> %q", src, string(orig_json), string(got_json))
+	}
+
+	// Entries with an explicit `:` still format cleanly (and match pre-existing behavior).
+	expect_range_fmt(t, yaml.Spec.Yaml_1_2, "{a: }\n", {1, 1, 1, 6}, "{a: null}\n", alloc = a)
+	expect_range_fmt(t, yaml.Spec.Yaml_1_2, "a:\n", {1, 1, 1, 3}, "a:\n", alloc = a)
+}

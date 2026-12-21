@@ -75,7 +75,14 @@ run_partial_scan :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	read_opts := tape.Read_Options{stop_early = stop_early}
 
 	// 1. Full build oracle.
-	doc, berr := engine.build(src, spec, opts, alloc)
+	// Build with `.All` when `dups` is `.First`/`.Last` so the reference `doc` retains raw duplicate members —
+	// matching `scan`'s contract (`laws_scan.odin`): `scan` applies `dups` to path navigation (`Name` steps) while
+	// `.Whole`-kept subtrees retain raw members just like `build(.All)` + `query(dups)`.
+	build_opts := opts
+	if dups == .First || dups == .Last {
+		build_opts.dups = .All
+	}
+	doc, berr := engine.build(src, spec, build_opts, alloc)
 	if berr != nil {
 		if !stop_early && fc.is_syntax_err(berr) {
 			probe_steps := [1]tape.Step{tape.Name("id")}
