@@ -7,7 +7,8 @@ import "stury:lib/core/tape"
 //
 // `.bstury` is a self-contained, format-independent binary container for one or more
 // `tape.Document` values (values, exact big integers / opt-in exact decimals, dates, styles,
-// all 25 fact kinds, XML namespaces, columnar tables, and optional workbook archives). Loaded
+// all 25 fact kinds (including attribute `FACT_MARKS_FORMAT` bits), XML namespaces, `Html_Ext.infer`
+// (raw HTML source byte offsets are canonicalized on save), columnar tables, and optional workbook archives). Loaded
 // documents use `SPEC_FORMATS[.Bstury]` (via `bstury.as()`), so every stury query engine, writer,
 // differ, schema checker, and editor works directly without needing the origin parser.
 

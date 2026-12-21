@@ -1,5 +1,7 @@
 package cli_tests
 
+import "base:intrinsics"
+import "core:hash"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -171,4 +173,105 @@ bstury_all_cli_verbs :: proc(t: ^testing.T) {
 	rb := invoke({"fmt", "--from", "json", "--to", "bstury", "--compress", "none"}, transmute([]u8)big_json); defer run_out_destroy(&rb)
 	testing.expect_value(t, rb.code, 0)
 	expect_cli(t, {"--from", "bstury", ".usernam"}, rb.stdout, want_code = 0, want_stdout = "null\n", stderr_not_contains = "did you mean", stderr_tty = true)
+}
+
+@(private = "file")
+patch_single_doc_crc :: proc(blob: []u8) {
+	doc_off := int(u64(intrinsics.unaligned_load((^u64le)(raw_data(blob)[64:]))))
+	doc_len := int(u64(intrinsics.unaligned_load((^u64le)(raw_data(blob)[72:]))))
+	crc := hash.crc32(blob[doc_off + 4 : doc_off + doc_len])
+	intrinsics.unaligned_store((^u32le)(raw_data(blob)[doc_off:]), u32le(crc))
+}
+
+@(test)
+bstury_demand_scan_end_to_end :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Tabular `.bstury` (6 cols x 5 rows), raw and zstd.
+	csv_src := "name,score,dept,note,flag,tag\nalice,10,eng,BADCOL,true,t1\nbob,25,ops,ok2,false,t2\ncarol,15,eng,ok3,true,t3\ndave,30,fin,ok4,false,t4\neve,20,ops,ok5,true,t5\n"
+	raw_tab: Run_Out
+	for comp in ([2]string{"none", "zstd"}) {
+		r := invoke({"fmt", "--from", "csv", "--infer", "--to", "bstury", "--compress", comp}, transmute([]u8)csv_src)
+		testing.expect_value(t, r.code, 0)
+		if comp == "none" {
+			raw_tab = r
+		}
+		expect_cli(t, {"--from", "bstury", "-r", ".[].name"}, r.stdout, want_stdout = "alice\nbob\ncarol\ndave\neve\n")
+		expect_cli(t, {"--from", "bstury", "-c", ".[].score"}, r.stdout, want_stdout = "10\n25\n15\n30\n20\n")
+		expect_cli(t, {"--from", "bstury", "-r", ".[2].name"}, r.stdout, want_stdout = "carol\n")
+		expect_cli(t, {"--from", "bstury", "-c", ".[-1].score"}, r.stdout, want_stdout = "20\n")
+		expect_cli(t, {"--from", "bstury", "-c", ".[1:3] | map(.name)"}, r.stdout, want_stdout = "[\"bob\",\"carol\"]\n")
+		expect_cli(t, {"--from", "bstury", "--sql", "-c", "SELECT name FROM _ WHERE score > 15 ORDER BY score DESC"}, r.stdout, want_stdout = "{\"name\":\"dave\"}\n{\"name\":\"bob\"}\n{\"name\":\"eve\"}\n")
+		expect_cli(t, {"--from", "bstury", "--jsonpath", "-c", "$[2].name"}, r.stdout, want_stdout = "\"carol\"\n")
+		expect_cli(t, {"--from", "bstury", "--jsonpath", "-c", "$[*].score"}, r.stdout, want_stdout = "10\n25\n15\n30\n20\n")
+		if comp != "none" {
+			run_out_destroy(&r)
+		}
+	}
+	defer run_out_destroy(&raw_tab)
+
+	// Goal 1: corrupting an unkept column (`note`) still fails validation during demand scan.
+	bad_tab := make([]u8, len(raw_tab.stdout))
+	defer delete(bad_tab)
+	copy(bad_tab, raw_tab.stdout)
+	badcol_at := strings.index(string(bad_tab), "BADCOL")
+	testing.expect(t, badcol_at >= 0)
+	bad_tab[badcol_at] = 0xFF
+	bad_tab[badcol_at + 1] = 0xFE
+	patch_single_doc_crc(bad_tab)
+	expect_cli(t, {"--from", "bstury", "-r", ".[].name"}, string(bad_tab), want_code = 5)
+
+	// 2. Tree `.bstury` (nested object + flat array of objects), raw and zstd.
+	nested_src := `{"a":{"b":1,"skip":{"txt":"SKIP_BAD","arr":[1,2,3]}},"c":{"d":"ok"}}`
+	flat_src := `[{"id":1,"name":"a","extra":"x1"},{"id":2,"name":"b","extra":"x2"},{"id":3,"name":"c","extra":"x3"}]`
+	raw_nested: Run_Out
+	for comp in ([2]string{"none", "zstd"}) {
+		rn := invoke({"fmt", "--from", "json", "--to", "bstury", "--compress", comp}, transmute([]u8)nested_src)
+		testing.expect_value(t, rn.code, 0)
+		if comp == "none" {
+			raw_nested = rn
+		}
+		expect_cli(t, {"--from", "bstury", "-r", ".c.d"}, rn.stdout, want_stdout = "ok\n")
+		expect_cli(t, {"--from", "bstury", "-c", ".a.b"}, rn.stdout, want_stdout = "1\n")
+		expect_cli(t, {"--from", "bstury", "-c", ".a.missing"}, rn.stdout, want_stdout = "null\n")
+		if comp != "none" {
+			run_out_destroy(&rn)
+		}
+
+		rf := invoke({"fmt", "--from", "json", "--to", "bstury", "--compress", comp}, transmute([]u8)flat_src)
+		testing.expect_value(t, rf.code, 0)
+		expect_cli(t, {"--from", "bstury", "-r", ".[].name"}, rf.stdout, want_stdout = "a\nb\nc\n")
+		expect_cli(t, {"--from", "bstury", "-c", ".[1].id"}, rf.stdout, want_stdout = "2\n")
+		expect_cli(t, {"--from", "bstury", "-c", ".[1:3] | map(.name)"}, rf.stdout, want_stdout = "[\"b\",\"c\"]\n")
+		run_out_destroy(&rf)
+	}
+	defer run_out_destroy(&raw_nested)
+
+	// Goal 1: corrupting an unkept subtree (`a.skip.txt`) still fails validation during demand scan.
+	bad_tree := make([]u8, len(raw_nested.stdout))
+	defer delete(bad_tree)
+	copy(bad_tree, raw_nested.stdout)
+	skip_at := strings.index(string(bad_tree), "SKIP_BAD")
+	testing.expect(t, skip_at >= 0)
+	bad_tree[skip_at] = 0xFF
+	bad_tree[skip_at + 1] = 0xFE
+	patch_single_doc_crc(bad_tree)
+	expect_cli(t, {"--from", "bstury", "-r", ".c.d"}, string(bad_tree), want_code = 5)
+
+	// 3. Multi-document `.bstury` (8 docs), raw and zstd (`records_scan` with `demand != nil` and `body_shift != 0`).
+	multi_ndjson := "{\"a\":{\"x\":1},\"pad\":\"pppppppppp\"}\n" +
+		"{\"a\":{\"y\":2},\"pad\":\"pppppppppp\"}\n" +
+		"{\"b\":3,\"pad\":\"pppppppppp\"}\n" +
+		"{\"a\":{\"x\":4,\"z\":9},\"pad\":\"pppppppppp\"}\n" +
+		"{\"a\":null,\"pad\":\"pppppppppp\"}\n" +
+		"{\"a\":{\"x\":\"five\"},\"pad\":\"pppppppppp\"}\n" +
+		"{\"a\":{\"x\":true},\"pad\":\"pppppppppp\"}\n" +
+		"{\"a\":{\"x\":8},\"pad\":\"pppppppppp\"}\n"
+	want_multi := "1\nnull\nnull\n4\nnull\n\"five\"\ntrue\n8\n"
+	for comp in ([2]string{"none", "zstd"}) {
+		rm := invoke({"fmt", "--from", "ndjson", "--to", "bstury", "--compress", comp}, transmute([]u8)multi_ndjson)
+		testing.expect_value(t, rm.code, 0)
+		expect_cli(t, {"--from", "bstury", "-c", ".a.x"}, rm.stdout, want_stdout = want_multi)
+		run_out_destroy(&rm)
+	}
 }

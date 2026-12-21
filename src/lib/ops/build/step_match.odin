@@ -12,25 +12,24 @@ path_refused :: #force_inline proc "contextless" (taken, alls_end: u64) -> tape.
 	return .Missing if taken >= alls_end else .Wrong_Kind
 }
 
-// Reports whether `step` can descend into a container of `kind`.
 @(private, require_results)
 step_enters :: #force_inline proc "contextless" (step: tape.Step, kind: tape.Kind) -> bool {
-	switch _ in step {
-	case tape.Name:
-		return kind == .Object
-	case tape.Index, tape.Slice:
-		return kind == .Array
-	case tape.All, tape.Descend:
-		return kind == .Array || kind == .Object
-	}
-	return false
+	return tape.step_enters(step, kind)
 }
 
-// Reports whether an `All` step with `limit` accepts child `index`. Under `.Last` (or any policy other than `.First`),
-// an object member is not final until the object closes, so `limit` only truncates objects under `.First`.
 @(private, require_results)
 all_takes :: #force_inline proc "contextless" (limit: i32, index: u64, object: bool, dups: tape.Duplicates) -> bool {
-	return limit <= 0 || index < u64(limit) || object && dups != .First
+	return tape.all_takes(limit, index, object, dups)
+}
+
+@(private, require_results)
+slice_bounds :: #force_inline proc "contextless" (s: tape.Slice, count: i64) -> (from, to: i64) {
+	return tape.slice_bounds(s, count)
+}
+
+@(private, require_results)
+slice_takes :: #force_inline proc "contextless" (s: tape.Slice, e, count: u64) -> bool {
+	return tape.slice_takes(s, e, count)
 }
 
 // Reports whether positional `step` selects child `e` of a `count`-child container (`object` distinguishes objects from
@@ -84,35 +83,6 @@ raw_key_short_eq :: #force_inline proc "contextless" (src: []u8, t: tape.Token, 
 @(private, require_results)
 raw_key_maybe :: #force_inline proc "contextless" (src: []u8, t: tape.Token, lengths, heads, tails: u64) -> bool #no_bounds_check {
 	return lengths & (u64(1) << (t.n & 63)) != 0 && (t.n == 0 || heads & (u64(1) << (src[t.lo] & 63)) != 0 && tails & (u64(1) << (src[t.lo + u64(t.n) - 1] & 63)) != 0)
-}
-
-// Clamps slice `s` against a known `count`-element range, returning `[from, to)`.
-@(private, require_results)
-slice_bounds :: proc "contextless" (s: tape.Slice, count: i64) -> (from, to: i64) {
-	from = max(i64(s.lo) + count if s.lo < 0 else i64(s.lo), 0)
-	to = count
-	if hi, bounded := s.hi.?; bounded {
-		to = max(i64(hi) + count, 0) if hi < 0 else min(i64(hi), count)
-	}
-	if s.limit > 0 && to > from && to - from > i64(s.limit) {
-		to = from + i64(s.limit)
-	}
-	return
-}
-
-// Reports whether slice `s` selects element `e` of a `count`-element array. When `count == 0` (length not yet known),
-// returns true for any element that a negative bound might still include.
-@(private, require_results)
-slice_takes :: proc "contextless" (s: tape.Slice, e, count: u64) -> bool {
-	if count == 0 {
-		hi, bounded := s.hi.?
-		if s.lo >= 0 && (e < u64(s.lo) || s.limit > 0 && e - u64(s.lo) >= u64(s.limit)) {
-			return false
-		}
-		return !bounded || hi < 0 || e < u64(hi)
-	}
-	from, to := slice_bounds(s, i64(count))
-	return i64(e) >= from && i64(e) < to
 }
 
 // Emits `outcome` for every path terminating under demand node `to` of `dm`. `.Missing` resolves to `.Missing` past

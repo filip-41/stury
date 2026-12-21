@@ -133,11 +133,12 @@ decode_facts_stream :: proc(
 			name_n := u32(get_u16(recs, pos + 1))
 			pos += 3
 			val_n_u, vok := read_uvarint(recs, &pos)
-			if !vok || name_n == 0 || name_n > u32(tape.ATTRIBUTE_NAME_MAX) || val_n_u > u64(max(u32)) || aflags & ~ATTR_FLAG_BOOLEAN != 0 {
+			if !vok || name_n == 0 || name_n > u32(tape.ATTRIBUTE_NAME_MAX) || val_n_u > u64(max(u32)) || aflags & ~(ATTR_FLAG_BOOLEAN | tape.FACT_MARKS_FORMAT) != 0 {
 				return {}, ierr(.Bad_Stream, "attr header fields")
 			}
 			val_n := u32(val_n_u)
 			is_bool := aflags & ATTR_FLAG_BOOLEAN != 0
+			attr_marks := transmute(tape.Fact_Marks)(aflags & tape.FACT_MARKS_FORMAT)
 			if is_bool {
 				if val_n != 0 || u64(name_n) > slab_len - slab_pos {
 					return {}, ierr(.Bad_Stream, "bool attr bounds")
@@ -148,7 +149,7 @@ decode_facts_stream :: proc(
 					return {}, ierr(.Bad_Utf8, "bool attr utf8 boundary")
 				}
 				if !validate_only {
-					facts[i] = tape.Fact{lo = lo, node = node, n = name_n, spelling = u16(name_n), kind = .Attribute}
+					facts[i] = tape.Fact{lo = lo, node = node, n = name_n, spelling = u16(name_n), kind = .Attribute, marks = attr_marks}
 				}
 			} else {
 				need := u64(name_n) + u64(val_n) + 3
@@ -164,7 +165,7 @@ decode_facts_stream :: proc(
 				lo := slab_base_lo + slab_pos
 				slab_pos += need
 				if !validate_only {
-					facts[i] = tape.Fact{lo = lo, node = node, n = u32(need), spelling = u16(name_n), kind = .Attribute}
+					facts[i] = tape.Fact{lo = lo, node = node, n = u32(need), spelling = u16(name_n), kind = .Attribute, marks = attr_marks}
 				}
 			}
 		case .Tag_Number:
@@ -367,7 +368,8 @@ decode_sheet_stream :: proc(
 	selector := raw[42]
 	flags := raw[43]
 
-	if selector > u8(tape.Sheet_Selector.Defined_Name) || flags & ~u8((1 << 7) - 1) != 0 {
+	#assert(int(max(tape.Sheet_Map_Flag)) == 7)
+	if selector > u8(tape.Sheet_Selector.Defined_Name) {
 		return {}, false, ierr(.Bad_Data, "sheet selector/flags")
 	}
 	if u64(archive_n) > lim.max_arena_bytes || u64(bytes_n) > lim.max_arena_bytes {

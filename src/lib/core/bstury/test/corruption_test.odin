@@ -326,3 +326,73 @@ corruption_truncation_crc_and_limits :: proc(t: ^testing.T) {
 	defer if len(p0_b) > 0 { delete(p0_b) }
 	testing.expect_value(t, err_p0.kind, bstury.Error_Kind.Bad_Data)
 }
+
+@(test)
+corruption_html_ext_and_attr_marks :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. DOC_FLAG_HTML_INFER without DOC_FLAG_HTML_EXT -> .Bad_Header.
+	jdoc, _ := json.build(transmute([]u8)string(`{"a":1}`))
+	defer tape.destroy(&jdoc)
+	jblob, s1 := bstury.save_document(&jdoc)
+	testing.expect_value(t, s1.kind, bstury.Error_Kind.None)
+	defer delete(jblob)
+
+	mut := make([]u8, len(jblob)); defer delete(mut); copy(mut, jblob)
+	doc_off := int(rd_u64_c(mut, 64))
+	wr_u32(mut, doc_off + 4, u32(1 << 19)) // DOC_FLAG_HTML_INFER only
+	_, err_infer := bstury.load_document(mut, {skip_crc = true})
+	testing.expect_value(t, err_infer.kind, bstury.Error_Kind.Bad_Header)
+
+	// 1b. DOC_FLAG_HTML_SCRIPTING without DOC_FLAG_HTML_EXT -> .Bad_Header.
+	wr_u32(mut, doc_off + 4, u32(1 << 20)) // DOC_FLAG_HTML_SCRIPTING only
+	_, err_script := bstury.load_document(mut, {skip_crc = true})
+	testing.expect_value(t, err_script.kind, bstury.Error_Kind.Bad_Header)
+
+	// 2. DOC_FLAG_HTML_EXT combined with STREAM_TABULAR -> .Bad_Stream.
+	cdoc, _ := dsv.build(transmute([]u8)string("a,b\n1,2\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
+	defer tape.destroy(&cdoc)
+	tblob, s2 := bstury.save_document(&cdoc)
+	testing.expect_value(t, s2.kind, bstury.Error_Kind.None)
+	defer delete(tblob)
+
+	tmut := make([]u8, len(tblob)); defer delete(tmut); copy(tmut, tblob)
+	tdoc_off := int(rd_u64_c(tmut, 64))
+	old_flags := u32(intrinsics.unaligned_load((^u32le)(raw_data(tmut)[tdoc_off + 4:])))
+	wr_u32(tmut, tdoc_off + 4, old_flags | u32(1 << 18)) // DOC_FLAG_HTML_EXT
+	_, err_h_tab := bstury.load_document(tmut, {skip_crc = true})
+	testing.expect_value(t, err_h_tab.kind, bstury.Error_Kind.Bad_Stream)
+
+	// 3. Attribute aflags reserved bits 1..3 set -> .Bad_Stream.
+	attr_src := `k="v"`
+	adoc := tape.Document{
+		src     = transmute([]u8)attr_src,
+		nodes   = []tape.Node{{n = 1, kind = .Object, role = .Value, spelling = 0}},
+		facts   = []tape.Fact{{lo = 0, n = 5, spelling = 1, node = 0, kind = .Attribute}},
+		present = {.Attribute},
+	}
+	ablob, s3 := bstury.save_document(&adoc)
+	testing.expect_value(t, s3.kind, bstury.Error_Kind.None)
+	defer delete(ablob)
+
+	amut := make([]u8, len(ablob)); defer delete(amut); copy(amut, ablob)
+	adoc_off := int(rd_u64_c(amut, 64))
+	ns := int(amut[adoc_off + 23])
+	cur := adoc_off + int((u64(64 + ns * 24) + 7) & ~u64(7))
+	facts_off := -1
+	for i in 0 ..< ns {
+		e_at := adoc_off + 64 + i * 24
+		kb := amut[e_at]
+		slen := int(rd_u64_c(amut, e_at + 16))
+		if kb == 7 { // Stream_Kind.Facts
+			facts_off = cur
+			break
+		}
+		cur += int((u64(slen) + 7) & ~u64(7))
+	}
+	testing.expect(t, facts_off >= 0)
+	// Facts layout: [fact_count:u32][slab_len:u64][kind:u8][node_varint:u8][aflags:u8]...
+	amut[facts_off + 12 + 2] = 0x02 // reserved bit 1
+	_, err_aflags := bstury.load_document(amut, {skip_crc = true})
+	testing.expect_value(t, err_aflags.kind, bstury.Error_Kind.Bad_Stream)
+}

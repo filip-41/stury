@@ -62,6 +62,117 @@ fill_dict_nodes :: proc "contextless" (
 	return {}
 }
 
+// Shared `STREAM_DICT` parser/validator for both `load_tree` and `scan_tree`.
+// When `inline_nodes` is non-empty and `dcount <= len(inline_nodes)`, populates `inline_nodes[:dcount]`
+// with `nodes_heap = false`; otherwise allocates an exact slice with `nodes_heap = true`.
+@(private)
+decode_tree_dict :: #force_inline proc(
+	dict_raw: []u8,
+	dict_off: u64,
+	doc_src: []u8,
+	src_cur: ^u64,
+	borrow: bool,
+	lim: Load_Limits,
+	inline_nodes: []tape.Node,
+	allocator: runtime.Allocator,
+	$VALIDATE: bool,
+) -> (dict_nodes: []tape.Node, dict_bytes: []u8, dict_count: u32, nodes_heap: bool, err: Error) #no_bounds_check {
+	if len(dict_raw) == 0 {
+		return nil, nil, 0, false, {}
+	}
+	if len(dict_raw) < 4 {
+		return nil, nil, 0, false, ierr(.Bad_Stream, "dict truncated")
+	}
+	dcount := get_u32(dict_raw, 0)
+	if dcount > lim.max_dict_entries {
+		return nil, nil, 0, false, limit_err(.Nodes, "dict_entries")
+	}
+	// Every dict entry has at least 1 varint length byte; check before allocating.
+	if u64(dcount) > u64(len(dict_raw) - 4) {
+		return nil, nil, 0, false, ierr(.Bad_Stream, "dict count exceeds stream")
+	}
+	if dcount == 0 {
+		if len(dict_raw) != 4 {
+			return nil, nil, 0, false, ierr(.Bad_Stream, "empty dict trailing")
+		}
+		return nil, nil, 0, false, {}
+	}
+	when !VALIDATE {
+		if len(inline_nodes) > 0 && int(dcount) <= len(inline_nodes) {
+			dict_nodes = inline_nodes[:int(dcount)]
+		} else {
+			raw_dn, derr := tape.alloc_exact(int(dcount) * size_of(tape.Node), align_of(tape.Node), allocator)
+			if derr != nil {
+				return nil, nil, 0, false, ierr(.Out_Of_Memory, "dict nodes")
+			}
+			dict_nodes = ([^]tape.Node)(raw_data(raw_dn))[:int(dcount)]
+			nodes_heap = true
+		}
+	}
+	pos := 4
+	total_b := u64(0)
+	for i in 0 ..< int(dcount) {
+		l, ok := read_uvarint(dict_raw, &pos)
+		if !ok || l > u64(max(u32)) {
+			when !VALIDATE { if nodes_heap { delete(dict_nodes, allocator) } }
+			return nil, nil, 0, false, ierr(.Bad_Stream, "dict len")
+		}
+		when !VALIDATE {
+			dict_nodes[i].n = u32(l)
+		} else {
+			_ = i
+		}
+		if l > u64(len(dict_raw) - pos) || total_b > u64(len(dict_raw) - pos) - l {
+			when !VALIDATE { if nodes_heap { delete(dict_nodes, allocator) } }
+			return nil, nil, 0, false, ierr(.Bad_Stream, "dict bytes bounds")
+		}
+		total_b += l
+	}
+	if u64(len(dict_raw) - pos) != total_b {
+		when !VALIDATE { if nodes_heap { delete(dict_nodes, allocator) } }
+		return nil, nil, 0, false, ierr(.Bad_Stream, "dict payload mismatch")
+	}
+	dict_bytes = dict_raw[pos:]
+	valid, dict_ascii := kernel.utf8_valid(dict_bytes)
+	if !valid {
+		when !VALIDATE { if nodes_heap { delete(dict_nodes, allocator) } }
+		return nil, nil, 0, false, ierr(.Bad_Utf8, "dict invalid utf8")
+	}
+	when !VALIDATE {
+		dict_base: u64
+		if borrow {
+			dict_base = dict_off + u64(pos)
+		} else {
+			if total_b > u64(len(doc_src)) - src_cur^ {
+				if nodes_heap { delete(dict_nodes, allocator) }
+				return nil, nil, 0, false, ierr(.Bad_Stream, "dict arena overflow")
+			}
+			if total_b > 0 {
+				copy(doc_src[int(src_cur^):], dict_bytes)
+			}
+			dict_base = src_cur^
+			src_cur^ += total_b
+		}
+		if ferr := fill_dict_nodes(dict_nodes, dict_bytes, dict_base, dict_ascii, .String, .Key, 0); ferr.kind != .None {
+			if nodes_heap { delete(dict_nodes, allocator) }
+			return nil, nil, 0, false, ferr
+		}
+	} else {
+		if !dict_ascii {
+			vp := 4
+			bcur := u64(0)
+			for _ in 0 ..< int(dcount) {
+				l, _ := read_uvarint(dict_raw, &vp)
+				bcur += l
+				if !utf8_boundary_ok(dict_bytes, bcur, total_b) {
+					return nil, nil, 0, false, ierr(.Bad_Utf8, "dict utf8 boundary")
+				}
+			}
+		}
+	}
+	return dict_nodes, dict_bytes, dcount, nodes_heap, {}
+}
+
 @(private)
 decode_tree_streams :: proc(
 	st: Tree_Streams,
@@ -113,90 +224,20 @@ decode_tree_streams_impl :: proc(
 
 	// 1. Decode STREAM_DICT into pre-built `.Key` `tape.Node`s (single SIMD UTF-8 + ASCII pass).
 	dict_nodes: []tape.Node
-	dict_count_val := u32(0)
+	dict_bytes: []u8
+	dict_count_val: u32
+	dict_nodes_heap: bool
+	dict_err: Error
 	defer when !VALIDATE {
-		if len(dict_nodes) > 0 { delete(dict_nodes, allocator) }
+		if dict_nodes_heap { delete(dict_nodes, allocator) }
 	}
-	if len(st.dict_raw) > 0 {
-		if len(st.dict_raw) < 4 {
-			return nil, nil, 0, ierr(.Bad_Stream, "dict truncated")
-		}
-		dcount := get_u32(st.dict_raw, 0)
-		if dcount > lim.max_dict_entries {
-			return nil, nil, 0, limit_err(.Nodes, "dict_entries")
-		}
-		// Every dict entry has at least 1 varint length byte; check before allocating.
-		if u64(dcount) > u64(len(st.dict_raw) - 4) {
-			return nil, nil, 0, ierr(.Bad_Stream, "dict count exceeds stream")
-		}
-		if dcount > 0 {
-			when !VALIDATE {
-				raw_dn, derr := tape.alloc_exact(int(dcount) * size_of(tape.Node), align_of(tape.Node), allocator)
-				if derr != nil {
-					return nil, nil, 0, ierr(.Out_Of_Memory, "dict nodes")
-				}
-				dict_nodes = ([^]tape.Node)(raw_data(raw_dn))[:int(dcount)]
-			}
-			dict_count_val = dcount
-			pos := 4
-			total_b := u64(0)
-			for i in 0 ..< int(dcount) {
-				l, ok := read_uvarint(st.dict_raw, &pos)
-				if !ok || l > u64(max(u32)) {
-					return nil, nil, 0, ierr(.Bad_Stream, "dict len")
-				}
-				when !VALIDATE {
-					dict_nodes[i].n = u32(l)
-				} else {
-					_ = i
-				}
-				if l > u64(len(st.dict_raw) - pos) || total_b > u64(len(st.dict_raw) - pos) - l {
-					return nil, nil, 0, ierr(.Bad_Stream, "dict bytes bounds")
-				}
-				total_b += l
-			}
-			if u64(len(st.dict_raw) - pos) != total_b {
-				return nil, nil, 0, ierr(.Bad_Stream, "dict payload mismatch")
-			}
-			dict_bytes := st.dict_raw[pos:]
-			valid, dict_ascii := kernel.utf8_valid(dict_bytes)
-			if !valid {
-				return nil, nil, 0, ierr(.Bad_Utf8, "dict invalid utf8")
-			}
-			when !VALIDATE {
-				dict_base: u64
-				if borrow {
-					dict_base = st.dict_off + u64(pos)
-				} else {
-					if total_b > src_cap - src_cur {
-						return nil, nil, 0, ierr(.Bad_Stream, "dict arena overflow")
-					}
-					if total_b > 0 {
-						copy(doc_src[int(src_cur):], dict_bytes)
-					}
-					dict_base = src_cur
-					src_cur += total_b
-				}
-				if ferr := fill_dict_nodes(dict_nodes, dict_bytes, dict_base, dict_ascii, .String, .Key, 0); ferr.kind != .None {
-					return nil, nil, 0, ferr
-				}
-			} else {
-				if !dict_ascii {
-					vp := 4
-					bcur := u64(0)
-					for _ in 0 ..< int(dcount) {
-						l, _ := read_uvarint(st.dict_raw, &vp)
-						bcur += l
-						if !utf8_boundary_ok(dict_bytes, bcur, total_b) {
-							return nil, nil, 0, ierr(.Bad_Utf8, "dict utf8 boundary")
-						}
-					}
-				}
-			}
-		} else if len(st.dict_raw) != 4 {
-			return nil, nil, 0, ierr(.Bad_Stream, "empty dict trailing")
-		}
+	dict_nodes, dict_bytes, dict_count_val, dict_nodes_heap, dict_err = decode_tree_dict(
+		st.dict_raw, st.dict_off, doc_src, &src_cur, borrow, lim, nil, allocator, VALIDATE,
+	)
+	if dict_err.kind != .None {
+		return nil, nil, 0, dict_err
 	}
+	_ = dict_bytes
 
 	// 2. Validate STREAM_STRINGS (single SIMD UTF-8 + ASCII pass).
 	str_cur: u64

@@ -48,6 +48,63 @@ slice_cut :: proc "contextless" (s: Slice) -> u64 {
 	return cut
 }
 
+// Reports whether `step` can descend into a container of `kind`.
+@(require_results)
+step_enters :: #force_inline proc "contextless" (step: Step, kind: Kind) -> bool {
+	switch _ in step {
+	case Name:
+		return kind == .Object
+	case Index, Slice:
+		return kind == .Array
+	case All, Descend:
+		return kind == .Array || kind == .Object
+	}
+	return false
+}
+
+// Reports whether an `All` step with `limit` accepts child `index`. Under `.Last` (or any policy other than `.First`),
+// an object member is not final until the object closes, so `limit` only truncates objects under `.First`.
+@(require_results)
+all_takes :: #force_inline proc "contextless" (limit: i32, index: u64, object: bool, dups: Duplicates) -> bool {
+	return limit <= 0 || index < u64(limit) || object && dups != .First
+}
+
+// Clamps slice `s` against a known `count`-element range, returning `[from, to)`.
+@(require_results)
+slice_bounds :: proc "contextless" (s: Slice, count: i64) -> (from, to: i64) {
+	from = max(i64(s.lo) + count if s.lo < 0 else i64(s.lo), 0)
+	to = count
+	if hi, bounded := s.hi.?; bounded {
+		to = max(i64(hi) + count, 0) if hi < 0 else min(i64(hi), count)
+	}
+	if s.limit > 0 && to > from && to - from > i64(s.limit) {
+		to = from + i64(s.limit)
+	}
+	return
+}
+
+// Reports whether slice `s` selects element `e` of a `count`-element array. When `count == 0` (length not yet known),
+// returns true for any element that a negative bound might still include.
+@(require_results)
+slice_takes :: proc "contextless" (s: Slice, e, count: u64) -> bool {
+	if count == 0 {
+		hi, bounded := s.hi.?
+		if s.lo >= 0 && (e < u64(s.lo) || s.limit > 0 && e - u64(s.lo) >= u64(s.limit)) {
+			return false
+		}
+		return !bounded || hi < 0 || e < u64(hi)
+	}
+	from, to := slice_bounds(s, i64(count))
+	return i64(e) >= from && i64(e) < to
+}
+
+// Bitmask pre-filter for a decoded key name `name`: returns false when no demanded key shares its length, first, or last byte.
+@(require_results)
+name_maybe :: #force_inline proc "contextless" (name: string, lengths, heads, tails: u64) -> bool #no_bounds_check {
+	n := len(name)
+	return lengths & (u64(1) << (uint(n) & 63)) != 0 && (n == 0 || (heads & (u64(1) << (uint(name[0]) & 63)) != 0 && tails & (u64(1) << (uint(name[n - 1]) & 63)) != 0))
+}
+
 // Effective duplicate-key policy for path and document reads: resolves `.Default` via `f.dups` (`.Last` if `f == nil`),
 // and maps build-only (`.All`/`.Refuse`) or out-of-range values to `.Last`.
 @(require_results)

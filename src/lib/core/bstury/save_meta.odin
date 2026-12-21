@@ -145,7 +145,8 @@ encode_facts_stream :: proc(
 				if !vok { return ierr(.Bad_Data, "attr val") }
 				val_b = vb
 			}
-			aflags := ATTR_FLAG_BOOLEAN if is_bool else u8(0)
+			fmt_marks := transmute(u8)f.marks & tape.FACT_MARKS_FORMAT
+			aflags := (ATTR_FLAG_BOOLEAN if is_bool else u8(0)) | fmt_marks
 			wn, wok := append_utf8_clean(slab, name_b)
 			if !wok { return ierr(.Out_Of_Memory, "attr slab") }
 			if wn == 0 || wn > u64(tape.ATTRIBUTE_NAME_MAX) { return ierr(.Bad_Data, "attr name too long") }

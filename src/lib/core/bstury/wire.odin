@@ -41,7 +41,10 @@ import "stury:lib/core/tape"
 @(private) DOC_FLAG_FOLD_CSS                :: u32(1 << 15)
 @(private) DOC_FLAG_EXT_TAGS                :: u32(1 << 16)
 @(private) DOC_FLAG_PLAIN_EXPRS             :: u32(1 << 17)
-@(private) DOC_FLAGS_KNOWN                  :: u32((1 << 18) - 1)
+@(private) DOC_FLAG_HTML_EXT                :: u32(1 << 18)
+@(private) DOC_FLAG_HTML_INFER              :: u32(1 << 19)
+@(private) DOC_FLAG_HTML_SCRIPTING          :: u32(1 << 20)
+@(private) DOC_FLAGS_KNOWN                  :: u32((1 << 21) - 1)
 
 // Stream kinds inside one Document Block.
 @(private)
@@ -170,7 +173,7 @@ Col_Encoding :: enum u8 {
 @(private) COL_FLAG_TEMPLATE  :: u8(1 << 3) // `.String` cells with `SPELLING_TEMPLATE`
 @(private) COL_FLAGS_KNOWN    :: COL_FLAG_HAS_NULLS | COL_FLAG_PLAIN | COL_FLAG_PLACED | COL_FLAG_TEMPLATE
 
-// Fact attribute sub-flags.
+// Fact attribute sub-flags. Bits 4..7 carry `tape.FACT_MARKS_FORMAT` (`0xF0`); bits 1..3 remain reserved 0.
 @(private) ATTR_FLAG_BOOLEAN :: u8(1 << 0)
 
 // --- Wire Helpers ---------------------------------------------------------------------------------------

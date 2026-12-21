@@ -716,3 +716,113 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 		bstury.destroy(&one)
 	}
 }
+
+@(test)
+roundtrip_html_ext_and_attr_marks :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `Html_Ext.infer` and `Html_Ext.scripting` round-trip across raw/zstd and owned/borrow.
+	html_src := `<!doctype html><html><body><p id="p1" data-n="42">42</p></body></html>`
+	for infer in ([2]bool{false, true}) {
+		hdoc, herr := html.build(transmute([]u8)html_src, .Html, {format = tape.Xml_Options{infer = infer}})
+		testing.expect_value(t, herr, tape.Error(nil))
+		defer tape.destroy(&hdoc)
+		testing.expect(t, hdoc.ext != nil)
+		he_ptr, is_h := &hdoc.ext.format.(tape.Html_Ext)
+		testing.expect(t, is_h)
+
+		for scripting in ([2]bool{false, true}) {
+			he_ptr.scripting = scripting
+			for comp in ([2]bstury.Compression{.None, .Zstd}) {
+				blob, serr := bstury.save_document(&hdoc, {compression = comp})
+				testing.expect_value(t, serr.kind, bstury.Error_Kind.None)
+				defer delete(blob)
+
+				for borrow in ([2]bool{false, true}) {
+					ld, lerr := bstury.load_document(blob, {borrow = borrow})
+					testing.expect_value(t, lerr.kind, bstury.Error_Kind.None)
+					defer bstury.destroy(&ld)
+					testing.expect(t, ld.document.ext != nil)
+					he, ok := ld.document.ext.format.(tape.Html_Ext)
+					testing.expect(t, ok)
+					testing.expect_value(t, he.infer, infer)
+					testing.expect_value(t, he.scripting, scripting)
+				}
+			}
+		}
+	}
+
+	// 1b. `Sheet_Map_Flag.Fill_Merged` (bit 7) round-trips without being rejected as an unknown flag.
+	sm_meta, sm_perr := tape.sheet_map_pack({
+		sheets = nil,
+		flags  = {.Fill_Merged},
+	}, context.allocator)
+	testing.expect_value(t, sm_perr, runtime.Allocator_Error.None)
+	defer delete(sm_meta)
+	sm_ext, sm_eerr := tape.ext_make({sheet = {meta = sm_meta}}, context.allocator)
+	testing.expect_value(t, sm_eerr, runtime.Allocator_Error.None)
+	sm_doc := tape.Document {
+		nodes     = []tape.Node{{n = 1, kind = .Array, role = .Value}},
+		ext       = sm_ext,
+		allocator = context.allocator,
+	}
+	defer free(sm_ext, context.allocator)
+	for comp in ([2]bstury.Compression{.None, .Zstd}) {
+		sm_blob, sm_serr := bstury.save_document(&sm_doc, {compression = comp})
+		testing.expect_value(t, sm_serr.kind, bstury.Error_Kind.None)
+		defer delete(sm_blob)
+		for borrow in ([2]bool{false, true}) {
+			sm_ld, sm_lerr := bstury.load_document(sm_blob, {borrow = borrow})
+			testing.expect_value(t, sm_lerr.kind, bstury.Error_Kind.None)
+			defer bstury.destroy(&sm_ld)
+			testing.expect(t, sm_ld.document.ext != nil)
+			view, ok := tape.sheet_map_view(&sm_ld.document.ext.sheet)
+			testing.expect(t, ok)
+			testing.expect(t, .Fill_Merged in view.flags)
+		}
+	}
+
+	// 2. Attribute `FACT_MARKS_FORMAT` bits (bits 4..7) round-trip across both valued and boolean attributes.
+	attr_src := `foo="bar"flag`
+	nodes := []tape.Node{{n = 1, kind = .Object, role = .Value, spelling = 0}}
+	want_val_marks := transmute(tape.Fact_Marks)u8(0xD0) // bits 4, 6, 7 set
+	want_bool_marks := transmute(tape.Fact_Marks)u8(0xA0) // bits 5, 7 set
+	facts := []tape.Fact{
+		{lo = 0, n = 9, spelling = 3, node = 0, kind = .Attribute, marks = want_val_marks},
+		{lo = 9, n = 4, spelling = 4, node = 0, kind = .Attribute, marks = want_bool_marks},
+	}
+	adoc := tape.Document{
+		src     = transmute([]u8)attr_src,
+		nodes   = nodes,
+		facts   = facts,
+		present = {.Attribute},
+	}
+	for comp in ([2]bstury.Compression{.None, .Zstd}) {
+		blob, serr := bstury.save_document(&adoc, {compression = comp})
+		testing.expect_value(t, serr.kind, bstury.Error_Kind.None)
+		defer delete(blob)
+		for borrow in ([2]bool{false, true}) {
+			ld, lerr := bstury.load_document(blob, {borrow = borrow})
+			testing.expect_value(t, lerr.kind, bstury.Error_Kind.None)
+			defer bstury.destroy(&ld)
+			testing.expect_value(t, len(ld.document.facts), 2)
+			testing.expect_value(t, transmute(u8)ld.document.facts[0].marks & tape.FACT_MARKS_FORMAT, u8(0xD0))
+			testing.expect_value(t, transmute(u8)ld.document.facts[1].marks & tape.FACT_MARKS_FORMAT, u8(0xA0))
+		}
+	}
+
+	// 3. Real XML DTD default attributes preserve format marks across save/load.
+	xml_src := `<!DOCTYPE r [<!ELEMENT r EMPTY><!ATTLIST r id ID "x1" xmlns:ns CDATA #FIXED "http://example.com">]><r/>`
+	xdoc, xerr := xml.build(transmute([]u8)xml_src, .Xml)
+	testing.expect_value(t, xerr, tape.Error(nil))
+	defer tape.destroy(&xdoc)
+	xld := must_save_load(t, &xdoc)
+	defer bstury.destroy(&xld)
+	testing.expect_value(t, len(xld.document.facts), len(xdoc.facts))
+	for i in 0 ..< len(xdoc.facts) {
+		if xdoc.facts[i].kind != .Attribute { continue }
+		want_bits := transmute(u8)xdoc.facts[i].marks & tape.FACT_MARKS_FORMAT
+		got_bits := transmute(u8)xld.document.facts[i].marks & tape.FACT_MARKS_FORMAT
+		testing.expect_value(t, got_bits, want_bits)
+	}
+}

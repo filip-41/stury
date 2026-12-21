@@ -87,6 +87,13 @@ compute_doc_meta :: #force_inline proc "contextless" (doc: ^tape.Document, opts:
 	} else {
 		doc_dups = .Last
 	}
+	if doc.ext != nil {
+		if he, ok := doc.ext.format.(tape.Html_Ext); ok {
+			doc_flags |= DOC_FLAG_HTML_EXT
+			if he.infer     { doc_flags |= DOC_FLAG_HTML_INFER }
+			if he.scripting { doc_flags |= DOC_FLAG_HTML_SCRIPTING }
+		}
+	}
 	return
 }
 

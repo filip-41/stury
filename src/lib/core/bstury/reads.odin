@@ -146,27 +146,37 @@ validate :: proc(src: []u8, spec := Spec.Bstury, opts := tape.Options{}, allocat
 	return nil
 }
 
+@(private = "file")
+open_single_doc :: proc "contextless" (src: []u8, spec: Spec, opts: tape.Options) -> (info: File_Info, lim: Load_Limits, err: tape.Error) {
+	if spec != .Bstury {
+		return {}, {}, tape.Bad_Option{"spec"}
+	}
+	if opts.pieces != nil {
+		return {}, {}, tape.Bad_Option{"pieces"}
+	}
+	if refused := tape.options_refused(&SPEC_FORMATS[.Bstury], opts); refused != nil {
+		return {}, {}, refused
+	}
+	lim = effective_limits(limits_from_budget(opts.budget))
+	herr: Error
+	info, herr = parse_file_header(src, lim, false)
+	if herr.kind != .None {
+		return {}, {}, tape_error_of(herr)
+	}
+	if info.doc_count > 1 {
+		second_off := u64(FILE_HEADER_SIZE) if get_u16(src, 10) & FILE_FLAG_BODY_ZSTD != 0 else get_u64(src, FILE_HEADER_SIZE + DOC_DIR_ENTRY_SIZE)
+		return {}, {}, tape.Fault{at = second_off, kind = .Bad_Char, rules = &RULES, detail = DETAIL_TRAILING}
+	}
+	return info, lim, nil
+}
+
 // Builds a single `tape.Document` from a 1-document `.bstury` container (`borrow = true` when uncompressed).
 // Refuses multi-document containers (`doc_count > 1`) with a `Trailing` fault so callers use `Records`.
 @(require_results)
 build :: proc(src: []u8, spec := Spec.Bstury, opts := tape.Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	if spec != .Bstury {
-		return {}, tape.Bad_Option{"spec"}
-	}
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
-	}
-	if refused := tape.options_refused(&SPEC_FORMATS[.Bstury], opts); refused != nil {
-		return {}, refused
-	}
-	lim := effective_limits(limits_from_budget(opts.budget))
-	info, herr := parse_file_header(src, lim, false)
-	if herr.kind != .None {
-		return {}, tape_error_of(herr)
-	}
-	if info.doc_count > 1 {
-		second_off := u64(FILE_HEADER_SIZE) if get_u16(src, 10) & FILE_FLAG_BODY_ZSTD != 0 else get_u64(src, FILE_HEADER_SIZE + DOC_DIR_ENTRY_SIZE)
-		return {}, tape.Fault{at = second_off, kind = .Bad_Char, rules = &RULES, detail = DETAIL_TRAILING}
+	info, lim, oerr := open_single_doc(src, spec, opts)
+	if oerr != nil {
+		return {}, oerr
 	}
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
@@ -186,11 +196,36 @@ build :: proc(src: []u8, spec := Spec.Bstury, opts := tape.Options{}, allocator 
 	return ld.document, nil
 }
 
-// Scans a `.bstury` container (currently delegates to `build`; container reads are already sub-millisecond).
-@(private, require_results)
+// Scans a `.bstury` container with demand-driven column/row pruning (tabular) and subtree skipping (tree).
+// Preserves Goal 1: without `read.stop_early`, every unkept byte/stream is validated identically to `validate`.
+@(require_results)
 scan :: proc(src: []u8, demand: ^tape.Demand, spec := Spec.Bstury, read := tape.Read_Options{}, opts := tape.Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	_, _ = demand, read
-	return build(src, spec, opts, allocator)
+	if demand == nil {
+		return {}, tape.Bad_Option{"demand"}
+	}
+	if demand.deep_back {
+		return {}, tape.Bad_Option{"path"}
+	}
+	info, lim, oerr := open_single_doc(src, spec, opts)
+	if oerr != nil {
+		return {}, oerr
+	}
+	zdec: zstd.Decoder
+	defer zstd.decoder_destroy(&zdec)
+	ub, uerr := unpack_body(src, info, lim, &zdec, allocator)
+	if uerr.kind != .None {
+		return {}, tape_error_of(uerr)
+	}
+	defer unpacked_body_destroy(&ub)
+	doc_off, doc_len, derr := check_doc_dir_entry(ub.data, 0, pad8(FILE_HEADER_SIZE + DOC_DIR_ENTRY_SIZE), ub.body_shift)
+	if derr.kind != .None {
+		return {}, tape_error_of(derr)
+	}
+	ld, _, _, _, _, lerr := scan_doc_block(ub.data, doc_off, doc_len, &zdec, demand, read, {limits = lim, borrow = !ub.owned, hash_seed = opts.seed}, lim, allocator, opts.dups, ub.body_shift)
+	if lerr.kind != .None {
+		return {}, tape_error_of(lerr)
+	}
+	return ld.document, nil
 }
 
 // Streaming O(1)-indexed multi-document record reader over `.bstury` containers.
@@ -374,8 +409,11 @@ records_scan :: proc(
 	read := tape.Read_Options{},
 	allocator := context.allocator,
 ) -> int {
-	_, _ = demand, read
 	if r.at == .Done {
+		return 0
+	}
+	if demand != nil && demand.deep_back {
+		r.err, r.at = tape.Bad_Option{"path"}, .Done
 		return 0
 	}
 	if !records_ensure_init(r, allocator) {
@@ -393,7 +431,15 @@ records_scan :: proc(
 		if !ok {
 			break
 		}
-		ld, un, uf, ua, ud, lerr := decode_doc_block(r.ub.data, doc_off, doc_len, &r.zdec, lopts, r.rem_lim, allocator, body_shift = r.ub.body_shift)
+		ld: Loaded_Document = ---
+		un, uf: u32 = ---, ---
+		ua, ud: u64 = ---, ---
+		lerr: Error = ---
+		if demand != nil {
+			ld, un, uf, ua, ud, lerr = scan_doc_block(r.ub.data, doc_off, doc_len, &r.zdec, demand, read, lopts, r.rem_lim, allocator, r.opts.dups, r.ub.body_shift)
+		} else {
+			ld, un, uf, ua, ud, lerr = decode_doc_block(r.ub.data, doc_off, doc_len, &r.zdec, lopts, r.rem_lim, allocator, body_shift = r.ub.body_shift)
+		}
 		if lerr.kind != .None {
 			r.err, r.at = tape_error_of(lerr), .Done
 			break
@@ -406,6 +452,7 @@ records_scan :: proc(
 		d := ld.document
 		d.flags += {.Borrowed}
 		d.flags -= {.Owns_Src}
+		d.allocator = runtime.nil_allocator()
 		out[filled] = {lo = doc_off, hi = doc_off + doc_len}
 		docs[filled] = d
 		r.prev_end = pad8(doc_off + doc_len)

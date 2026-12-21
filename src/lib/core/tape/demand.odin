@@ -451,6 +451,147 @@ demand_is_flat_row_fields :: proc "contextless" (demand: ^Demand, node_idx: u32,
 	return true
 }
 
+// Reports whether `demand` is a single-level flat-table projection eligible for fast columnar materialization.
+@(require_results)
+is_flat_table_demand :: proc "contextless" (
+	demand: ^Demand,
+	dups: Duplicates,
+	ncols: int,
+	check_ncols: bool,
+	allow_facts := false,
+	whole_only := true,
+) -> bool {
+	if demand == nil || demand.deep || demand.deep_back || demand.limited || (!allow_facts && demand.facts) || dups == .Group || dups == .All || (check_ncols && ncols >= int(MAX_CHILDREN)) {
+		return false
+	}
+	if len(demand.nodes) == 0 {
+		return false
+	}
+	root := &demand.nodes[0]
+	if root.n_edges != 1 || root.n_ends != 0 || root.descend != 0 {
+		return false
+	}
+	re := demand.edges[root.edges]
+	#partial switch _ in re.step {
+	case All, Index, Slice:
+	case:
+		return false
+	}
+	return demand_is_flat_row_fields(demand, re.to, whole_only)
+}
+
+Flat_Pick :: struct {
+	name:     string,
+	col_idx:  int,
+	path_lo:  u32,
+	path_n:   u32,
+	mname_lo: u32,
+}
+
+Flat_Pick_Summary :: struct {
+	kept_cols:          int,
+	missing_cols:       int,
+	missing_name_bytes: int,
+	ans_per_row:        int,
+	has_dates:          bool,
+	row_sp:             u16,
+}
+
+@(require_results)
+flat_row_partial :: #force_inline proc "contextless" (step: Step, num_rows: i64) -> (row_partial, is_index_step: bool) {
+	#partial switch s in step {
+	case All:
+		return s.limit > 0 && i64(s.limit) < num_rows, false
+	case Index:
+		return true, true
+	case Slice:
+		return true, false
+	}
+	return false, false
+}
+
+init_partial_starts :: #force_inline proc "contextless" (
+	demand: ^Demand,
+	picks: []Flat_Pick,
+	ans_rows: u32,
+	partial: ^Partial,
+	path_counts: []u32,
+) {
+	for pk in picks {
+		for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
+			path_counts[demand.ends[pi]] += ans_rows
+		}
+	}
+	acc := u32(0)
+	for p in 0 ..< len(path_counts) {
+		partial.starts[p] = acc
+		acc += path_counts[p]
+		path_counts[p] = partial.starts[p]
+	}
+	partial.starts[len(path_counts)] = acc
+}
+
+fill_oob_missing :: proc "contextless" (
+	demand: ^Demand,
+	picks: []Flat_Pick,
+	partial: ^Partial,
+	path_counts: []u32,
+) {
+	for pk in picks {
+		for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
+			p := demand.ends[pi]
+			partial.answers[path_counts[p]] = {node = ROOT, outcome = .Missing}
+			path_counts[p] += 1
+		}
+	}
+}
+
+// Populates `partial.names`, `partial.missing`, and `partial.answers` for a single-row flat template.
+// When `kept_order` is nil, found answers are emitted in `picks` order; otherwise in `kept_order` (schema order).
+fill_flat_row_partial :: #force_inline proc "contextless" (
+	demand: ^Demand,
+	picks: []Flat_Pick,
+	kept_order: []int,
+	partial: ^Partial,
+	path_counts: []u32,
+) {
+	mw := 0
+	ki := 0
+	for pk in picks {
+		if pk.col_idx < 0 {
+			copy(partial.names[pk.mname_lo:], pk.name)
+			partial.missing[mw] = {node = ROOT, lo = pk.mname_lo, n = u32(len(pk.name))}
+			mw += 1
+			for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
+				p := demand.ends[pi]
+				partial.answers[path_counts[p]] = {node = ROOT, outcome = .Missing}
+				path_counts[p] += 1
+			}
+			continue
+		}
+		if kept_order == nil {
+			val_node := Node_Index(2 + 2 * ki)
+			for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
+				p := demand.ends[pi]
+				partial.answers[path_counts[p]] = {node = val_node, outcome = .Found}
+				path_counts[p] += 1
+			}
+			ki += 1
+		}
+	}
+	if kept_order != nil {
+		for pi, slot in kept_order {
+			pk := picks[pi]
+			val_node := Node_Index(2 + 2 * slot)
+			for epi in pk.path_lo ..< pk.path_lo + pk.path_n {
+				p := demand.ends[epi]
+				partial.answers[path_counts[p]] = {node = val_node, outcome = .Found}
+				path_counts[p] += 1
+			}
+		}
+	}
+}
+
 // Frees what `demand_of` allocated and leaves `d` zero.
 destroy_demand :: proc(d: ^Demand) {
 	if d == nil {

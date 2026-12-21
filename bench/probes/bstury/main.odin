@@ -394,6 +394,79 @@ build_multidoc_batch :: proc(doc_count, rows_per_doc: int) -> []tape.Document {
 }
 
 // ---------------------------------------------------------------------------
+// Cases: Demand-Driven Scan (`bstury.scan` & `records_scan` with `Demand`)
+// ---------------------------------------------------------------------------
+
+Scan_Case :: struct {
+	blob:   []u8,
+	demand: ^tape.Demand,
+	read:   tape.Read_Options,
+	opts:   tape.Options,
+}
+
+@(private = "file")
+bench_scan :: proc(c: ^Scan_Case) -> u64 {
+	doc, err := bstury.scan(c.blob, c.demand, .Bstury, c.read, c.opts, context.allocator)
+	if err != nil {
+		probe_fail("bstury probe: scan failed: %v", err)
+	}
+	defer tape.destroy(&doc)
+	ans_n := u64(0)
+	if doc.partial != nil {
+		ans_n = u64(len(doc.partial.answers))
+	}
+	return u64(len(doc.nodes)) * 1315423911 + ans_n * 31 + 1
+}
+
+@(private = "file")
+parity_scan :: proc(c: ^Scan_Case) -> string {
+	doc, err := bstury.scan(c.blob, c.demand, .Bstury, c.read, c.opts, context.allocator)
+	if err != nil {
+		return fmt.tprintf("err=%v", err)
+	}
+	defer tape.destroy(&doc)
+	ans_n := len(doc.partial.answers) if doc.partial != nil else 0
+	return fmt.tprintf("nodes=%d ans=%d stopped=%v", len(doc.nodes), ans_n, .Stopped in doc.flags)
+}
+
+Multidoc_Scan_Demand_Case :: struct {
+	blob:   []u8,
+	demand: ^tape.Demand,
+}
+
+@(private = "file")
+bench_multidoc_scan_demand :: proc(c: ^Multidoc_Scan_Demand_Case) -> u64 {
+	recs := bstury.records_open(c.blob, .Concatenated, .Bstury)
+	defer tape.destroy_records(&recs)
+	if recs.err != nil {
+		probe_fail("bstury probe: records_open failed: %v", recs.err)
+	}
+	out_recs: [16]tape.Record = ---
+	out_docs: [16]tape.Document = ---
+	total_nodes := u64(0)
+	total_ans := u64(0)
+	for {
+		n := bstury.records_scan(&recs, c.demand, out_recs[:], out_docs[:], {}, context.allocator)
+		if n == 0 { break }
+		for i in 0 ..< n {
+			total_nodes += u64(len(out_docs[i].nodes))
+			if out_docs[i].partial != nil {
+				total_ans += u64(len(out_docs[i].partial.answers))
+			}
+		}
+	}
+	if recs.err != nil {
+		probe_fail("bstury probe: records_scan demand err: %v", recs.err)
+	}
+	return total_ans * 1315423911 + total_nodes + 1
+}
+
+@(private = "file")
+parity_multidoc_scan_demand :: proc(c: ^Multidoc_Scan_Demand_Case) -> string {
+	return fmt.tprintf("chk=%016x", bench_multidoc_scan_demand(c))
+}
+
+// ---------------------------------------------------------------------------
 // Entry Point
 // ---------------------------------------------------------------------------
 
@@ -406,6 +479,7 @@ main :: proc() {
 		"load_logs_owned", "load_logs_borrow", "load_logs_bor_nocrc", "load_logs_zstd",
 		"validate_logs",
 		"query_logs_bstury", "query_logs_bstury_zstd", "query_logs_json",
+		"scan_tree_pick_borrow", "scan_tree_stop_early",
 	) {
 		logs_json := read_fixture(fixtures, "logs.json")
 		defer delete(logs_json)
@@ -464,6 +538,22 @@ main :: proc() {
 				bench.run_with("query_logs_json", len(logs_json), &c, bench_query, parity_query)
 			}
 		}
+		if bench.selected("scan_tree_pick_borrow") {
+			paths := [][]tape.Step{{tape.Name("logs"), tape.All{}, tape.Name("status")}}
+			dem, derr := tape.demand_of(paths)
+			if derr != nil { probe_fail("bstury probe: demand_of failed") }
+			defer tape.destroy_demand(&dem)
+			c := Scan_Case{blob = logs_raw, demand = &dem}
+			bench.run_with("scan_tree_pick_borrow", len(logs_raw), &c, bench_scan, parity_scan)
+		}
+		if bench.selected("scan_tree_stop_early") {
+			paths := [][]tape.Step{{tape.Name("logs"), tape.Index(0), tape.Name("status")}}
+			dem, derr := tape.demand_of(paths)
+			if derr != nil { probe_fail("bstury probe: demand_of failed") }
+			defer tape.destroy_demand(&dem)
+			c := Scan_Case{blob = logs_raw, demand = &dem, read = {stop_early = true}, opts = {dups = .First}}
+			bench.run_with("scan_tree_stop_early", len(logs_raw), &c, bench_scan, parity_scan)
+		}
 	}
 
 	// 2. Typed tabular workload: table.csv with --infer (columnar .bstury streams).
@@ -472,6 +562,7 @@ main :: proc() {
 		"load_table_infer_owned", "load_table_infer_borrow", "load_table_infer_bor_nocrc", "load_table_infer_zstd",
 		"validate_table_infer",
 		"query_table_bstury", "query_table_bstury_zstd", "query_table_csv_infer",
+		"scan_table_1col_borrow", "scan_table_1col_zstd", "scan_table_row_borrow",
 	) {
 		csv_full := read_fixture(fixtures, "table.csv")
 		defer delete(csv_full)
@@ -531,6 +622,28 @@ main :: proc() {
 				bench.run_with("query_table_csv_infer", len(csv_src), &c, bench_query, parity_query)
 			}
 		}
+		if bench.selected("scan_table_1col_borrow", "scan_table_1col_zstd") {
+			paths := [][]tape.Step{{tape.All{}, tape.Name("price")}}
+			dem, derr := tape.demand_of(paths)
+			if derr != nil { probe_fail("bstury probe: demand_of failed") }
+			defer tape.destroy_demand(&dem)
+			if bench.selected("scan_table_1col_borrow") {
+				c := Scan_Case{blob = tab_raw, demand = &dem}
+				bench.run_with("scan_table_1col_borrow", len(tab_raw), &c, bench_scan, parity_scan)
+			}
+			if bench.selected("scan_table_1col_zstd") {
+				c := Scan_Case{blob = tab_zst, demand = &dem}
+				bench.run_with("scan_table_1col_zstd", len(tab_zst), &c, bench_scan, parity_scan)
+			}
+		}
+		if bench.selected("scan_table_row_borrow") {
+			paths := [][]tape.Step{{tape.Index(100), tape.Name("price")}}
+			dem, derr := tape.demand_of(paths)
+			if derr != nil { probe_fail("bstury probe: demand_of failed") }
+			defer tape.destroy_demand(&dem)
+			c := Scan_Case{blob = tab_raw, demand = &dem}
+			bench.run_with("scan_table_row_borrow", len(tab_raw), &c, bench_scan, parity_scan)
+		}
 	}
 
 	// 3. Plain string tabular workload: table.csv (no infer).
@@ -558,7 +671,7 @@ main :: proc() {
 	}
 
 	// 4. Multi-document container: O(1) random access + `records_scan` streaming.
-	if bench.selected("save_multidoc", "load_multidoc_at", "records_scan_multidoc") {
+	if bench.selected("save_multidoc", "load_multidoc_at", "records_scan_multidoc", "records_scan_demand_multidoc") {
 		docs := build_multidoc_batch(MULTIDOC_COUNT, MULTIDOC_ROWS)
 		defer {
 			for &d in docs { tape.destroy(&d) }
@@ -581,6 +694,14 @@ main :: proc() {
 		if bench.selected("records_scan_multidoc") {
 			c := Multidoc_Scan_Case{blob = multi_blob}
 			bench.run_with("records_scan_multidoc", len(multi_blob), &c, bench_multidoc_scan, parity_multidoc_scan)
+		}
+		if bench.selected("records_scan_demand_multidoc") {
+			paths := [][]tape.Step{{tape.Name("events"), tape.All{}, tape.Name("status")}}
+			dem, derr := tape.demand_of(paths)
+			if derr != nil { probe_fail("bstury probe: demand_of failed") }
+			defer tape.destroy_demand(&dem)
+			c := Multidoc_Scan_Demand_Case{blob = multi_blob, demand = &dem}
+			bench.run_with("records_scan_demand_multidoc", len(multi_blob), &c, bench_multidoc_scan_demand, parity_multidoc_scan_demand)
 		}
 	}
 }

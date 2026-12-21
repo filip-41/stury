@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 // - `load_documents`: loads all documents in a multi-doc stream with cumulative `Load_Limits` and one reused `zstd.Decoder`.
 // - Supports both owned (`.Owns_Src`) and zero-copy borrowed (`opts.borrow = true`) loads, plus zstd tabular buffer adoption.
 
-@(private = "file")
+@(private)
 tape_flags_from_doc :: proc "contextless" (df: u32) -> (out: tape.Doc_Flags) {
 	if df & DOC_FLAG_DATES                   != 0 { out += {.Dates} }
 	if df & DOC_FLAG_TEMPLATES               != 0 { out += {.Templates} }
@@ -196,21 +196,20 @@ debit_limits :: #force_inline proc "contextless" (lim: ^Load_Limits, un, uf: u32
 	lim.max_decompressed_bytes -= min(lim.max_decompressed_bytes, ud)
 }
 
-@(private = "file")
+@(private)
 Stream_Slot :: struct {
-	present:  bool,
 	owned:    bool,
 	raw:      []u8,
 	file_off: u64, // offset inside whole input `.bstury` buffer when uncompressed
 }
 
-@(private = "file")
+@(private)
 Zstd_Slot :: struct {
 	raw_len:   u64,
 	owned_cap: int, // geometric cap from zstd.decompress_exact_with when owned
 }
 
-@(private = "file", cold)
+@(private, cold)
 free_zstd_slots :: #force_no_inline proc(slots: ^[STREAM_KIND_MAX + 1]Stream_Slot, zmeta: ^[STREAM_KIND_MAX + 1]Zstd_Slot, zstd_mask: u16, allocator: runtime.Allocator) {
 	for kb in u8(1) ..= STREAM_KIND_MAX {
 		if zstd_mask & (u16(1) << kb) == 0 { continue }
@@ -227,30 +226,95 @@ free_zstd_slots :: #force_no_inline proc(slots: ^[STREAM_KIND_MAX + 1]Stream_Slo
 }
 
 @(private)
-decode_doc_block :: proc(
+Parsed_Doc_Block :: struct {
+	base_off:       u64,
+	doc_flags:      u32,
+	node_count:     u32,
+	fact_count:     u32,
+	count_overflow: u32,
+	origin_fid:     tape.Format_Id,
+	doc_dups:       tape.Duplicates,
+	arena_bytes:    u64,
+	total_decomp:   u64,
+	is_tabular:     bool,
+	has_facts:      bool,
+	present_mask:   u16,
+	zstd_mask:      u16,
+	slots:          [STREAM_KIND_MAX + 1]Stream_Slot,
+	zmeta:          [STREAM_KIND_MAX + 1]Zstd_Slot,
+}
+
+@(private = "file")
+ARENA_STREAM_MASK :: (u16(1) << u8(Stream_Kind.Dict)) |
+	(u16(1) << u8(Stream_Kind.Strings)) |
+	(u16(1) << u8(Stream_Kind.Bytes)) |
+	(u16(1) << u8(Stream_Kind.Nums)) |
+	(u16(1) << u8(Stream_Kind.Tabular)) |
+	(u16(1) << u8(Stream_Kind.Facts))
+
+@(private, cold)
+decompress_stream_slots :: #force_no_inline proc(
+	slots: ^[STREAM_KIND_MAX + 1]Stream_Slot,
+	zmeta: ^[STREAM_KIND_MAX + 1]Zstd_Slot,
+	mask: u16,
+	zdec: ^zstd.Decoder,
+	allocator: runtime.Allocator,
+) -> Error {
+	for kb in u8(1) ..= STREAM_KIND_MAX {
+		if mask & (u16(1) << kb) == 0 { continue }
+		s := &slots[kb]
+		if s.owned { continue }
+		rlen := zmeta[kb].raw_len
+		max_win := clamp(rlen, u64(256 * 1024), zstd.DEFAULT_MAX_WINDOW_SIZE)
+		out_buf: [dynamic]u8
+		out_buf.allocator = allocator
+		zopts := zstd.Options{max_window_size = max_win}
+		zerr := zstd.decompress_exact_with(zdec, s.raw, int(rlen), &out_buf, allocator, zopts)
+		if zerr != .None || u64(len(out_buf)) != rlen {
+			delete(out_buf)
+			if zerr == .Out_Of_Memory {
+				return ierr(.Out_Of_Memory, "zstd decompress")
+			}
+			return ierr(.Decompress_Failed, "zstd decompress", s.file_off)
+		}
+		s.raw = out_buf[:]
+		s.owned = true
+		zmeta[kb].owned_cap = cap(out_buf)
+		s.file_off = 0
+	}
+	return {}
+}
+
+// Parses and validates a doc block header, stream table, conflict rules, and `arena_bytes` upper bound
+// into caller-provided `p` without zeroing or copying `p.slots` / `p.zmeta`.
+// Always uses declared `raw_len` for compressed streams so the DoS guard holds even before decompression.
+@(private)
+parse_doc_block_header :: #force_inline proc "contextless" (
+	p: ^Parsed_Doc_Block,
 	file_data: []u8,
 	base_off: u64,
 	blk_len: u64,
-	zdec: ^zstd.Decoder,
 	opts: Load_Options,
 	lim: Load_Limits,
-	allocator: runtime.Allocator,
-	validate_only := false,
+	check_full_limits: bool,
 	body_shift: u64 = 0,
-) -> (loaded: Loaded_Document, used_nodes, used_facts: u32, used_arena, used_decomp: u64, err: Error) #no_bounds_check {
+) -> (err: Error) #no_bounds_check {
 	if blk_len < DOC_HEADER_SIZE || blk_len % 8 != 0 {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Header, "doc block size", base_off)
+		return ierr(.Bad_Header, "doc block size", base_off)
 	}
 	blk := file_data[int(base_off - body_shift) : int(base_off - body_shift + blk_len)]
 	if !opts.skip_crc {
 		want_crc := get_u32(blk, 0)
 		if hash.crc32(blk[4:]) != want_crc {
-			return {}, 0, 0, 0, 0, ierr(.Bad_Checksum, "doc crc", base_off)
+			return ierr(.Bad_Checksum, "doc crc", base_off)
 		}
 	}
 	doc_flags := get_u32(blk, 4)
 	if doc_flags & ~DOC_FLAGS_KNOWN != 0 {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Header, "doc flags", base_off + 4)
+		return ierr(.Bad_Header, "doc flags", base_off + 4)
+	}
+	if doc_flags & (DOC_FLAG_HTML_INFER | DOC_FLAG_HTML_SCRIPTING) != 0 && doc_flags & DOC_FLAG_HTML_EXT == 0 {
+		return ierr(.Bad_Header, "html flag without html ext", base_off + 4)
 	}
 	node_count := get_u32(blk, 8)
 	fact_count := get_u32(blk, 12)
@@ -258,51 +322,60 @@ decode_doc_block :: proc(
 	origin_fid := tape.Format_Id(get_u16(blk, 20))
 	dups_b := blk[22]
 	if dups_b > u8(tape.Duplicates.Group) || blk[32] != 0 {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Header, "doc header reserved", base_off + 22)
+		return ierr(.Bad_Header, "doc header reserved", base_off + 22)
 	}
 	doc_dups := tape.Duplicates(dups_b) if dups_b != 0 else tape.Duplicates.Last
 	stream_count := int(blk[23])
 	arena_bytes := get_u64(blk, 24)
 	framing_b := blk[33]
 	if framing_b > u8(Framing.Concatenated) {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Header, "doc framing", base_off + 33)
+		return ierr(.Bad_Header, "doc framing", base_off + 33)
 	}
 	for b in blk[34:64] {
-		if b != 0 { return {}, 0, 0, 0, 0, ierr(.Bad_Header, "doc header reserved", base_off + 34) }
+		if b != 0 { return ierr(.Bad_Header, "doc header reserved", base_off + 34) }
 	}
 	if stream_count == 0 || stream_count > int(STREAM_KIND_MAX) {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "stream_count", base_off + 23)
+		return ierr(.Bad_Stream, "stream_count", base_off + 23)
 	}
 	if node_count == 0 {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Header, "zero node_count", base_off + 8)
-	}
-	if node_count > lim.max_nodes {
-		return {}, 0, 0, 0, 0, limit_err(.Nodes, "node_count", base_off + 8)
-	}
-	if fact_count > lim.max_facts {
-		return {}, 0, 0, 0, 0, limit_err(.Nodes, "fact_count", base_off + 12)
+		return ierr(.Bad_Header, "zero node_count", base_off + 8)
 	}
 	if arena_bytes % 8 != 0 {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Header, "unaligned arena_bytes", base_off + 24)
+		return ierr(.Bad_Header, "unaligned arena_bytes", base_off + 24)
 	}
-	if arena_bytes > lim.max_arena_bytes || arena_bytes > u64(max(int)) {
-		return {}, 0, 0, 0, 0, limit_err(.Memory, "arena_bytes", base_off + 24)
+	if arena_bytes > u64(max(int)) {
+		return limit_err(.Memory, "arena_bytes", base_off + 24)
+	}
+	if check_full_limits {
+		if node_count > lim.max_nodes {
+			return limit_err(.Nodes, "node_count", base_off + 8)
+		}
+		if fact_count > lim.max_facts {
+			return limit_err(.Nodes, "fact_count", base_off + 12)
+		}
+		if arena_bytes > lim.max_arena_bytes {
+			return limit_err(.Memory, "arena_bytes", base_off + 24)
+		}
 	}
 
 	table_end := u64(DOC_HEADER_SIZE) + u64(stream_count) * STREAM_ENTRY_SIZE
 	if pad8(table_end) > blk_len {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "stream table truncated", base_off)
+		return ierr(.Bad_Stream, "stream table truncated", base_off)
 	}
 
-	// Parse stream table, enforce bounds/limits, reject conflicting stream kinds, then decompress zstd streams.
-	slots: [STREAM_KIND_MAX + 1]Stream_Slot
-	zmeta: [STREAM_KIND_MAX + 1]Zstd_Slot = ---
-	zstd_mask := u16(0)
-	defer if zstd_mask != 0 {
-		free_zstd_slots(&slots, &zmeta, zstd_mask, allocator)
-	}
+	p.base_off = base_off
+	p.doc_flags = doc_flags
+	p.node_count = node_count
+	p.fact_count = fact_count
+	p.count_overflow = count_overflow
+	p.origin_fid = origin_fid
+	p.doc_dups = doc_dups
+	p.arena_bytes = arena_bytes
 
 	total_decomp := u64(0)
+	present_mask := u16(0)
+	zstd_mask := u16(0)
+	arena_tab, arena_tree, arena_nums, arena_facts := u64(0), u64(0), u64(0), u64(0)
 	cur := pad8(table_end)
 	for i in 0 ..< stream_count {
 		e_at := DOC_HEADER_SIZE + i * STREAM_ENTRY_SIZE
@@ -310,107 +383,132 @@ decode_doc_block :: proc(
 		cb := blk[e_at + 1]
 		if get_u16(blk, e_at + 2) != 0 || get_u32(blk, e_at + 4) != 0 ||
 		   kb == 0 || kb > STREAM_KIND_MAX || cb > u8(Compression.Zstd) {
-			return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "stream entry", base_off + u64(e_at))
+			return ierr(.Bad_Stream, "stream entry", base_off + u64(e_at))
 		}
-		if slots[kb].present {
-			return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "duplicate stream kind", base_off + u64(e_at))
+		bit := u16(1) << kb
+		if present_mask & bit != 0 {
+			return ierr(.Bad_Stream, "duplicate stream kind", base_off + u64(e_at))
 		}
 		raw_len := get_u64(blk, e_at + 8)
 		stored_len := get_u64(blk, e_at + 16)
 		if cur > blk_len || stored_len > blk_len - cur {
-			return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "stream payload past block", base_off + cur)
+			return ierr(.Bad_Stream, "stream payload past block", base_off + cur)
 		}
 		if raw_len > lim.max_decompressed_bytes || total_decomp > lim.max_decompressed_bytes - raw_len {
-			return {}, 0, 0, 0, 0, limit_err(.Memory, "decompressed_bytes", base_off + cur)
+			return limit_err(.Memory, "decompressed_bytes", base_off + cur)
 		}
 		total_decomp += raw_len
+		#partial switch Stream_Kind(kb) {
+		case .Tabular:                arena_tab = raw_len
+		case .Dict, .Strings, .Bytes: arena_tree += raw_len
+		case .Nums:                   arena_nums = raw_len
+		case .Facts:                  arena_facts = raw_len
+		}
 		stream_off := base_off + cur
 		stored := blk[int(cur) : int(cur) + int(stored_len)]
 		cur = pad8(cur + stored_len)
 		if Compression(cb) == .None {
 			if stored_len != raw_len {
-				return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "raw stream length mismatch", base_off + u64(e_at))
+				return ierr(.Bad_Stream, "raw stream length mismatch", base_off + u64(e_at))
 			}
 		} else {
 			if stored_len == 0 || raw_len > u64(max(int)) {
-				return {}, 0, 0, 0, 0, ierr(.Decompress_Failed, "zstd stream size", base_off + u64(e_at))
+				return ierr(.Decompress_Failed, "zstd stream size", base_off + u64(e_at))
 			}
-			zmeta[kb] = {raw_len = raw_len, owned_cap = 0}
-			zstd_mask |= u16(1) << kb
+			p.zmeta[kb] = {raw_len = raw_len, owned_cap = 0}
+			zstd_mask |= bit
 		}
-		slots[kb] = {present = true, raw = stored, file_off = stream_off}
+		present_mask |= bit
+		p.slots[kb] = {owned = false, raw = stored, file_off = stream_off}
 	}
+	p.total_decomp = total_decomp
+	p.present_mask = present_mask
+	p.zstd_mask = zstd_mask
+	p.is_tabular = present_mask & (u16(1) << u8(Stream_Kind.Tabular)) != 0
+	p.has_facts = present_mask & (u16(1) << u8(Stream_Kind.Facts)) != 0
 
-	is_tabular := slots[u8(Stream_Kind.Tabular)].present
-	has_facts := slots[u8(Stream_Kind.Facts)].present
-	// A2: reject inapplicable/conflicting stream combinations BEFORE calling zstd.
-	if is_tabular {
-		for bad_k in ([7]Stream_Kind{.Dict, .Strings, .Bytes, .Nums, .Tree, .Markup_Ns, .Tabular_Meta}) {
-			if slots[u8(bad_k)].present {
-				return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "conflicting stream with tabular")
-			}
-		}
-	}
-	if has_facts && fact_count == 0 {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "facts stream with zero fact_count")
-	}
-
-	if zstd_mask != 0 {
-		for kb in u8(1) ..= STREAM_KIND_MAX {
-			if zstd_mask & (u16(1) << kb) == 0 { continue }
-			s := &slots[kb]
-			rlen := zmeta[kb].raw_len
-			max_win := clamp(rlen, u64(256 * 1024), zstd.DEFAULT_MAX_WINDOW_SIZE)
-			out_buf: [dynamic]u8
-			out_buf.allocator = allocator
-			zopts := zstd.Options{max_window_size = max_win}
-			zerr := zstd.decompress_exact_with(zdec, s.raw, int(rlen), &out_buf, allocator, zopts)
-			if zerr != .None || u64(len(out_buf)) != rlen {
-				delete(out_buf)
-				if zerr == .Out_Of_Memory {
-					return {}, 0, 0, 0, 0, ierr(.Out_Of_Memory, "zstd decompress")
-				}
-				return {}, 0, 0, 0, 0, ierr(.Decompress_Failed, "zstd decompress", s.file_off)
-			}
-			s.raw = out_buf[:]
-			s.owned = true
-			zmeta[kb].owned_cap = cap(out_buf)
-			s.file_off = 0
+	if p.is_tabular {
+		TAB_BAD_MASK :: (u16(1) << u8(Stream_Kind.Dict)) |
+			(u16(1) << u8(Stream_Kind.Strings)) |
+			(u16(1) << u8(Stream_Kind.Bytes)) |
+			(u16(1) << u8(Stream_Kind.Nums)) |
+			(u16(1) << u8(Stream_Kind.Tree)) |
+			(u16(1) << u8(Stream_Kind.Markup_Ns)) |
+			(u16(1) << u8(Stream_Kind.Tabular_Meta))
+		if present_mask & TAB_BAD_MASK != 0 {
+			return ierr(.Bad_Stream, "conflicting stream with tabular")
 		}
 	}
-
-	// Check upper bound on `arena_bytes` from actual stream lengths BEFORE allocating `doc_src` (DoS guard).
-	max_possible_arena := u64(0)
-	if is_tabular {
-		max_possible_arena += pad8(u64(len(slots[u8(Stream_Kind.Tabular)].raw)))
-	} else {
-		max_possible_arena += u64(len(slots[u8(Stream_Kind.Dict)].raw))
-		max_possible_arena += u64(len(slots[u8(Stream_Kind.Strings)].raw))
-		max_possible_arena += u64(len(slots[u8(Stream_Kind.Bytes)].raw))
-		max_possible_arena = pad8(max_possible_arena) + u64(len(slots[u8(Stream_Kind.Nums)].raw))
+	if p.has_facts && fact_count == 0 {
+		return ierr(.Bad_Stream, "facts stream with zero fact_count")
 	}
-	if has_facts {
-		max_possible_arena += u64(len(slots[u8(Stream_Kind.Facts)].raw))
+	if doc_flags & DOC_FLAG_HTML_EXT != 0 &&
+	   (p.is_tabular || present_mask & ((u16(1) << u8(Stream_Kind.Markup_Ns)) | (u16(1) << u8(Stream_Kind.Tabular_Meta))) != 0) {
+		return ierr(.Bad_Stream, "html ext conflict")
+	}
+
+	// Always verify `arena_bytes <= max_possible_arena` using declared raw sizes (covers zstd `Facts` too).
+	max_possible_arena := pad8(arena_tab) if p.is_tabular else (pad8(arena_tree) + arena_nums)
+	if p.has_facts {
+		max_possible_arena += arena_facts
 	}
 	max_possible_arena = pad8(max_possible_arena)
 	if arena_bytes > max_possible_arena {
-		return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "arena_bytes exceeds streams", base_off + 24)
+		return ierr(.Bad_Stream, "arena_bytes exceeds streams", base_off + 24)
+	}
+	return {}
+}
+
+@(private = "file")
+decode_doc_block_parsed :: #force_inline proc(
+	file_data: []u8,
+	p: ^Parsed_Doc_Block,
+	zdec: ^zstd.Decoder,
+	opts: Load_Options,
+	lim: Load_Limits,
+	allocator: runtime.Allocator,
+	validate_only: bool,
+	$CHECK_LIMITS: bool,
+) -> (loaded: Loaded_Document, used_nodes, used_facts: u32, used_arena, used_decomp: u64, err: Error) #no_bounds_check {
+	doc_flags := p.doc_flags
+	node_count := p.node_count
+	fact_count := p.fact_count
+	count_overflow := p.count_overflow
+	origin_fid := p.origin_fid
+	doc_dups := p.doc_dups
+	arena_bytes := p.arena_bytes
+	total_decomp := p.total_decomp
+	is_tabular := p.is_tabular
+	has_facts := p.has_facts
+	present_mask := p.present_mask
+	slots := &p.slots
+	zmeta := &p.zmeta
+
+	when CHECK_LIMITS {
+		if node_count > lim.max_nodes {
+			return {}, 0, 0, 0, 0, limit_err(.Nodes, "node_count", p.base_off + 8)
+		}
+		if fact_count > lim.max_facts {
+			return {}, 0, 0, 0, 0, limit_err(.Nodes, "fact_count", p.base_off + 12)
+		}
+		if arena_bytes > lim.max_arena_bytes {
+			return {}, 0, 0, 0, 0, limit_err(.Memory, "arena_bytes", p.base_off + 24)
+		}
+	}
+
+	if p.zstd_mask != 0 {
+		if derr := decompress_stream_slots(slots, zmeta, p.zstd_mask, zdec, allocator); derr.kind != .None {
+			return {}, 0, 0, 0, 0, derr
+		}
 	}
 
 	// Zero-copy borrow eligibility:
-	// 1. Caller requested `opts.borrow == true` AND every arena-backing stream is uncompressed (`!owned`),
+	// 1. Caller requested `opts.borrow == true` AND every arena-backing stream is uncompressed (`zstd_mask & ARENA_STREAM_MASK == 0`),
 	//    so `doc.src` slices directly into `file_data` (0 arena alloc, 0 memcpy).
-	// 2. Zstd tabular adoption: when `is_tabular && !has_facts && slots[.Tabular].owned`, adopt the
-	//    decompressed tabular buffer directly as `doc.src` (0 extra arena alloc, 0 memcpy)!
-	borrow_file := opts.borrow &&
-		!slots[u8(Stream_Kind.Dict)].owned &&
-		!slots[u8(Stream_Kind.Strings)].owned &&
-		!slots[u8(Stream_Kind.Bytes)].owned &&
-		!slots[u8(Stream_Kind.Nums)].owned &&
-		!slots[u8(Stream_Kind.Tabular)].owned &&
-		!slots[u8(Stream_Kind.Facts)].owned
-
-	adopt_zstd_tab := !borrow_file && is_tabular && !has_facts && slots[u8(Stream_Kind.Tabular)].owned
+	// 2. Zstd tabular adoption: when `is_tabular && !has_facts` and `Tabular` was zstd-decompressed (`owned`),
+	//    adopt the decompressed tabular buffer directly as `doc.src` (0 extra arena alloc, 0 memcpy)!
+	borrow_file := opts.borrow && (p.zstd_mask & ARENA_STREAM_MASK == 0)
+	adopt_zstd_tab := !borrow_file && is_tabular && !has_facts && (p.zstd_mask & (u16(1) << u8(Stream_Kind.Tabular)) != 0)
 
 	doc_src: []u8
 	owns_src := false
@@ -450,8 +548,9 @@ decode_doc_block :: proc(
 	wide_tags: []spell.Number
 	tab_ext: tape.Tabular_Ext
 	markup_ext: tape.Markup_Ext
+	html_ext: tape.Html_Ext
 	sheet_map: tape.Sheet_Map
-	have_tab, have_markup, have_sheet, has_archive := false, false, false, false
+	have_tab, have_markup, have_html, have_sheet, has_archive := false, false, false, false, false
 	origin: tape.Origin
 
 	free_temp_exts :: proc(
@@ -490,8 +589,8 @@ decode_doc_block :: proc(
 	src_end := u64(0)
 
 	if is_tabular {
+		if present_mask & (u16(1) << u8(Stream_Kind.Tabular)) == 0 { return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "missing tabular stream") }
 		ts := slots[u8(Stream_Kind.Tabular)]
-		if !ts.present { return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "missing tabular stream") }
 		tab_borrow := validate_only || borrow_file || adopt_zstd_tab
 		tab_off := ts.file_off if borrow_file else u64(0)
 		dt, derr := decode_tabular_stream(ts.raw, node_count, count_overflow, doc_flags, doc_src, tab_borrow, tab_off, lim, opts.hash_seed, allocator, validate_only)
@@ -504,18 +603,18 @@ decode_doc_block :: proc(
 			src_end = dt.src_end
 		}
 	} else {
+		if present_mask & (u16(1) << u8(Stream_Kind.Tree)) == 0 { return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "missing tree stream") }
 		ts := slots[u8(Stream_Kind.Tree)]
-		if !ts.present { return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "missing tree stream") }
 		tree_st := Tree_Streams {
-			dict_raw    = slots[u8(Stream_Kind.Dict)].raw,
-			strings_raw = slots[u8(Stream_Kind.Strings)].raw,
-			bytes_raw   = slots[u8(Stream_Kind.Bytes)].raw,
-			nums_raw    = slots[u8(Stream_Kind.Nums)].raw,
+			dict_raw    = slot_raw(slots, present_mask, .Dict),
+			strings_raw = slot_raw(slots, present_mask, .Strings),
+			bytes_raw   = slot_raw(slots, present_mask, .Bytes),
+			nums_raw    = slot_raw(slots, present_mask, .Nums),
 			tree_raw    = ts.raw,
-			dict_off    = slots[u8(Stream_Kind.Dict)].file_off,
-			strings_off = slots[u8(Stream_Kind.Strings)].file_off,
-			bytes_off   = slots[u8(Stream_Kind.Bytes)].file_off,
-			nums_off    = slots[u8(Stream_Kind.Nums)].file_off,
+			dict_off    = slot_off(slots, present_mask, .Dict),
+			strings_off = slot_off(slots, present_mask, .Strings),
+			bytes_off   = slot_off(slots, present_mask, .Bytes),
+			nums_off    = slot_off(slots, present_mask, .Nums),
 		}
 		var_n, var_c, se, derr := decode_tree_streams(tree_st, node_count, count_overflow, doc_flags, doc_src, validate_only || borrow_file, lim, allocator, validate_only)
 		if derr.kind != .None { return {}, 0, 0, 0, 0, derr }
@@ -529,8 +628,8 @@ decode_doc_block :: proc(
 	// Facts stream.
 	present := tape.Facts{}
 	if has_facts {
+		if present_mask & (u16(1) << u8(Stream_Kind.Facts)) == 0 { return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "missing facts stream") }
 		fs := slots[u8(Stream_Kind.Facts)]
-		if !fs.present { return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "missing facts stream") }
 		df, ferr := decode_facts_stream(fs.raw, fact_count, node_count, doc_src, src_end, validate_only || borrow_file, fs.file_off, lim, allocator, validate_only)
 		if ferr.kind != .None { return {}, 0, 0, 0, 0, ferr }
 		if !validate_only {
@@ -555,7 +654,7 @@ decode_doc_block :: proc(
 	}
 
 	// Markup namespaces.
-	if slots[u8(Stream_Kind.Markup_Ns)].present {
+	if present_mask & (u16(1) << u8(Stream_Kind.Markup_Ns)) != 0 {
 		if is_tabular { return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "markup ns with tabular") }
 		m, merr := decode_markup_ns_stream(slots[u8(Stream_Kind.Markup_Ns)].raw, node_count, lim, allocator)
 		if merr.kind != .None { return {}, 0, 0, 0, 0, merr }
@@ -572,8 +671,8 @@ decode_doc_block :: proc(
 	}
 
 	// Optional tabular metadata (Dsv_Options + dups) for tree-encoded ragged/headerless tables.
-	if slots[u8(Stream_Kind.Tabular_Meta)].present {
-		if is_tabular || slots[u8(Stream_Kind.Markup_Ns)].present {
+	if present_mask & (u16(1) << u8(Stream_Kind.Tabular_Meta)) != 0 {
+		if is_tabular || present_mask & (u16(1) << u8(Stream_Kind.Markup_Ns)) != 0 {
 			return {}, 0, 0, 0, 0, ierr(.Bad_Stream, "tabular meta conflict")
 		}
 		tm, tmerr := decode_tabular_meta_stream(slots[u8(Stream_Kind.Tabular_Meta)].raw)
@@ -586,7 +685,7 @@ decode_doc_block :: proc(
 
 	// Sheet map + optional archive.
 	extra_arena := u64(0)
-	if slots[u8(Stream_Kind.Sheet)].present {
+	if present_mask & (u16(1) << u8(Stream_Kind.Sheet)) != 0 {
 		borrow_sheet := opts.borrow && !slots[u8(Stream_Kind.Sheet)].owned
 		sm, ha, smerr := decode_sheet_stream(slots[u8(Stream_Kind.Sheet)].raw, lim, allocator, validate_only, borrow_sheet)
 		if smerr.kind != .None { return {}, 0, 0, 0, 0, smerr }
@@ -601,7 +700,7 @@ decode_doc_block :: proc(
 	}
 
 	// Optional Origin.
-	if slots[u8(Stream_Kind.Origin)].present {
+	if present_mask & (u16(1) << u8(Stream_Kind.Origin)) != 0 {
 		o, oerr := decode_origin_stream(slots[u8(Stream_Kind.Origin)].raw)
 		if oerr.kind != .None { return {}, 0, 0, 0, 0, oerr }
 		if !validate_only {
@@ -614,8 +713,15 @@ decode_doc_block :: proc(
 	}
 
 	// Assemble single `tape.Doc_Ext` if any extension is present.
+	if doc_flags & DOC_FLAG_HTML_EXT != 0 {
+		html_ext = tape.Html_Ext {
+			infer     = doc_flags & DOC_FLAG_HTML_INFER != 0,
+			scripting = doc_flags & DOC_FLAG_HTML_SCRIPTING != 0,
+		}
+		have_html = true
+	}
 	ext: ^tape.Doc_Ext
-	if have_tab || have_markup || have_sheet || len(wide_tags) > 0 || origin != {} {
+	if have_tab || have_markup || have_html || have_sheet || len(wide_tags) > 0 || origin != {} {
 		ev := tape.Doc_Ext {
 			tag_numbers = wide_tags,
 			origin      = origin,
@@ -625,6 +731,8 @@ decode_doc_block :: proc(
 			ev.format = tab_ext
 		} else if have_markup {
 			ev.format = markup_ext
+		} else if have_html {
+			ev.format = html_ext
 		}
 		ex, eerr := tape.ext_make(ev, allocator)
 		if eerr != nil {
@@ -668,6 +776,54 @@ decode_doc_block :: proc(
 		},
 		allocator = allocator,
 	}, node_count, fact_count, used_arena_out, total_decomp, {}
+}
+
+@(private)
+slot_raw :: #force_inline proc "contextless" (slots: ^[STREAM_KIND_MAX + 1]Stream_Slot, mask: u16, k: Stream_Kind) -> []u8 {
+	kb := u8(k)
+	return slots[kb].raw if (mask & (u16(1) << kb) != 0) else nil
+}
+
+@(private)
+slot_off :: #force_inline proc "contextless" (slots: ^[STREAM_KIND_MAX + 1]Stream_Slot, mask: u16, k: Stream_Kind) -> u64 {
+	kb := u8(k)
+	return slots[kb].file_off if (mask & (u16(1) << kb) != 0) else 0
+}
+
+@(private, cold)
+decode_doc_block_parsed_cold :: #force_no_inline proc(
+	file_data: []u8,
+	p: ^Parsed_Doc_Block,
+	zdec: ^zstd.Decoder,
+	opts: Load_Options,
+	lim: Load_Limits,
+	allocator: runtime.Allocator,
+	validate_only := false,
+) -> (loaded: Loaded_Document, used_nodes, used_facts: u32, used_arena, used_decomp: u64, err: Error) {
+	return decode_doc_block_parsed(file_data, p, zdec, opts, lim, allocator, validate_only, true)
+}
+
+@(private)
+decode_doc_block :: proc(
+	file_data: []u8,
+	base_off: u64,
+	blk_len: u64,
+	zdec: ^zstd.Decoder,
+	opts: Load_Options,
+	lim: Load_Limits,
+	allocator: runtime.Allocator,
+	validate_only := false,
+	body_shift: u64 = 0,
+) -> (loaded: Loaded_Document, used_nodes, used_facts: u32, used_arena, used_decomp: u64, err: Error) {
+	p: Parsed_Doc_Block = ---
+	herr := parse_doc_block_header(&p, file_data, base_off, blk_len, opts, lim, true, body_shift)
+	if herr.kind != .None {
+		return {}, 0, 0, 0, 0, herr
+	}
+	defer if p.zstd_mask != 0 {
+		free_zstd_slots(&p.slots, &p.zmeta, p.zstd_mask, allocator)
+	}
+	return decode_doc_block_parsed(file_data, &p, zdec, opts, lim, allocator, validate_only, false)
 }
 
 // Inspects a `.bstury` container header without decoding or allocating.

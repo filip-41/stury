@@ -364,7 +364,7 @@ key_run_next :: proc "contextless" (r: ^Bytes_Key_Run) -> ([]u8, bool) #no_bound
 }
 
 // Formats a canonical key token into `buf` when non-string, or slices `src` directly for strings/NUM_TEXT.
-@(private = "file")
+@(private)
 key_text_of :: #force_inline proc "contextless" (src: []u8, t: tape.Token, buf: ^[48]u8) -> (s: string, ok: bool) #no_bounds_check {
 	if u8(t.kind) - u8(tape.Kind.String) <= 1 && t.spelling & tape.SPELLING_DECODE == 0 {
 		if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
