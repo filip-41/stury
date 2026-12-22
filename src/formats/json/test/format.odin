@@ -526,3 +526,62 @@ write_rows_facts_nil_allocator_no_crash :: proc(t: ^testing.T) {
 	_, werr := json.write_to(strings.to_writer(&sb), &doc, .Jsonc, {indent = 2}, mem.nil_allocator())
 	testing.expect(t, werr != nil)
 }
+
+@(test)
+write_drops_comments_with_control_bytes_or_bad_utf8 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	alloc := context.allocator
+
+	base, berr := json.build(transmute([]u8)string(`{"a":1}`), .Jsonc, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&base)
+
+	// Disallowed C0 control bytes (NUL, SOH, VT) and invalid UTF-8 in lead, inline, and foot comments
+	// must be dropped cleanly in both JSONC and JSON5 (compact and pretty), while tabs stay spellable.
+	for bad in ([?]string{"nul\x00byte", "soh\x01byte", "vt\x0bbyte", "bad\xffutf8"}) {
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &base, alloc), nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		ah, _ := edit.handle_for_base(&ov, 2)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {bad}), nil)
+		testing.expect_value(t, edit.set_fact(&ov, ah, .Comment_Inline, {bad}), nil)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment_Foot, {bad}), nil)
+
+		mat, merr := edit.materialize_subtree(&ov, rh, tape.ROOT, {flags = {.Include_Root_Comments}}, alloc)
+		testing.expect_value(t, merr, nil)
+		defer tape.destroy_document(&mat)
+
+		for spec in ([?]json.Spec{.Jsonc, .Json5}) {
+			for indent in ([?]u8{0, 2}) {
+				out, dropped, werr := json.write(&mat, spec, {indent = indent}, alloc)
+				testing.expectf(t, werr == nil, "write %v indent=%d bad=%q: %v", spec, indent, bad, werr)
+				defer delete(out, alloc)
+				testing.expect_value(t, dropped, tape.Facts{.Comment, .Comment_Inline, .Comment_Foot})
+				testing.expectf(t, json.validate(out, spec, {}, alloc) == nil, "invalid %v output %q", spec, string(out))
+				if indent == 0 {
+					testing.expect_value(t, string(out), `{"a":1}`)
+				} else {
+					testing.expect_value(t, string(out), "{\n  \"a\": 1\n}")
+				}
+			}
+		}
+	}
+
+	// Tabs remain valid in JSONC/JSON5 comments and are preserved.
+	ov_ok: edit.Overlay
+	testing.expect_value(t, edit.init(&ov_ok, &base, alloc), nil)
+	defer edit.destroy(&ov_ok)
+	rh_ok, _ := edit.ensure_root(&ov_ok)
+	testing.expect_value(t, edit.set_fact(&ov_ok, rh_ok, .Comment, {"tab\tkept"}), nil)
+	mat_ok, mok := edit.materialize_subtree(&ov_ok, rh_ok, tape.ROOT, {flags = {.Include_Root_Comments}}, alloc)
+	testing.expect_value(t, mok, nil)
+	defer tape.destroy_document(&mat_ok)
+	out_ok, drop_ok, werr_ok := json.write(&mat_ok, .Jsonc, {}, alloc)
+	defer delete(out_ok, alloc)
+	testing.expect_value(t, werr_ok, nil)
+	testing.expect_value(t, drop_ok, tape.Facts{})
+	testing.expect_value(t, json.validate(out_ok, .Jsonc, {}, alloc), nil)
+	testing.expect(t, strings.contains(string(out_ok), "tab\tkept"), string(out_ok))
+}

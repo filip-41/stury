@@ -2253,3 +2253,29 @@ hcl_computed_keys_and_literal_container_surgical_edits :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(iout), `"caf\u00e9" = 1`), string(iout))
 	}
 }
+
+@(test)
+hcl_control_byte_comment_to_jsonc :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	alloc := context.allocator
+
+	for src in ([?]string{
+		"#z(#\x00\x00\x00\x01\x00\x00\x00\x00",
+		"# lead\x00ctrl\na = 1 # inline\x01ctrl\n# foot\x02ctrl\n",
+	}) {
+		doc, berr := hcl.build(transmute([]u8)src, .Hcl, {}, alloc)
+		testing.expectf(t, berr == nil, "hcl build %q: %v", src, berr)
+		defer tape.destroy(&doc)
+
+		for spec in ([?]json.Spec{.Jsonc, .Json5}) {
+			for indent in ([?]u8{0, 2}) {
+				out, dropped, werr := json.write(&doc, spec, {indent = indent}, alloc)
+				testing.expectf(t, werr == nil, "hcl->%v indent=%d: %v", spec, indent, werr)
+				defer delete(out, alloc)
+				testing.expectf(t, json.validate(out, spec, {}, alloc) == nil, "hcl->%v invalid output %q", spec, string(out))
+				testing.expect(t, dropped & tape.COMMENTS != {}, "expected unspellable control-byte comment in dropped")
+			}
+		}
+	}
+}

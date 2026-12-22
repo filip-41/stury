@@ -513,3 +513,144 @@ rename_unmodified_member_splice_matches_reflow :: proc(t: ^testing.T) {
 		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "rename splice vs reflow"))
 	}
 }
+
+@(test)
+trailing_backslash_and_continuation_splice_matches_reflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Appending a new member after a trailing lone backslash or EOF line continuation must terminate
+	// the previous logical line rather than continuing it into the inserted entry.
+	Insert_Case :: struct {
+		src:      string,
+		orig_key: string,
+		orig_val: string,
+	}
+	for c in ([?]Insert_Case{
+		{"a=1\\", "a", "1"},
+		{"a=1\\\\\\", "a", "1\\"},
+		{"a=1\\\\", "a", "1\\"},
+		{"a\\", "a", ""},
+		{"\\", "", ""},
+		{"a=1\\\n", "a", "1"},
+		{"a=1\\\r\n", "a", "1"},
+		{"a=1\\\r", "a", "1"},
+		{"a = \\\n", "a", ""},
+		{"a \\\n", "a", ""},
+	}) {
+		doc, berr := properties.build(transmute([]u8)c.src)
+		testing.expectf(t, berr == nil, "build %q: %v", c.src, berr)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("added")}, edit.val_int(117))
+		testing.expect_value(t, serr, nil)
+
+		spl_doc, spl_res, cerr := properties.commit_document(&ov)
+		testing.expectf(t, cerr == nil, "splice %q: %v", c.src, cerr)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+
+		ref_res, rerr := properties.commit(&ov, nil, {reflow = true})
+		testing.expectf(t, rerr == nil, "reflow %q: %v", c.src, rerr)
+		defer edit.destroy_commit_result(&ref_res)
+
+		rebuilt_s, bse := properties.build(spl_res.bytes)
+		testing.expectf(t, bse == nil, "rebuild splice %q -> %q: %v", c.src, string(spl_res.bytes), bse)
+		defer tape.destroy(&rebuilt_s)
+		rebuilt_r, bre := properties.build(ref_res.bytes)
+		testing.expect_value(t, bre, nil)
+		defer tape.destroy(&rebuilt_r)
+
+		testing.expect_value(t, val_text(t, &rebuilt_s, c.orig_key), c.orig_val)
+		testing.expect_value(t, val_text(t, &rebuilt_s, "added"), "117")
+		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "trailing continuation insert"))
+	}
+
+	// Rename + append on an entry whose raw value ends with a lone trailing backslash at EOF.
+	{
+		src := "\x00\x00\x00\x00\x00\"b\x00\"b\":ost\":ost = \"a\"\x14\\"
+		doc, berr := properties.build(transmute([]u8)src)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.rename_member(&ov, rh, "\x00\x00\x00\x00\x00\"b\x00\"b\"", ":"), nil)
+		_, serr := edit.set_path(&ov, {tape.Name("\"b\x00\"b\":o")}, edit.val_int(117))
+		testing.expect_value(t, serr, nil)
+
+		spl_doc, spl_res, cerr := properties.commit_document(&ov)
+		testing.expect_value(t, cerr, nil)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		ref_res, rerr := properties.commit(&ov, nil, {reflow = true})
+		testing.expect_value(t, rerr, nil)
+		defer edit.destroy_commit_result(&ref_res)
+
+		rebuilt_s, bse := properties.build(spl_res.bytes)
+		testing.expect_value(t, bse, nil)
+		defer tape.destroy(&rebuilt_s)
+		rebuilt_r, bre := properties.build(ref_res.bytes)
+		testing.expect_value(t, bre, nil)
+		defer tape.destroy(&rebuilt_r)
+		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "rename + append trailing backslash"))
+	}
+
+	// Reordering a trailing-backslash or trailing-continuation last member before an earlier member.
+	for src in ([?]string{"a=1\nb=2\\", "a=1\nb=2\\\n", "a=1\nb=2\\\r"}) {
+		doc, berr := properties.build(transmute([]u8)src)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.reorder(&ov, rh, {1, 0}), nil)
+
+		spl_doc, spl_res, cerr := properties.commit_document(&ov)
+		testing.expectf(t, cerr == nil, "reorder %q: %v", src, cerr)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		ref_res, rerr := properties.commit(&ov, nil, {reflow = true})
+		testing.expect_value(t, rerr, nil)
+		defer edit.destroy_commit_result(&ref_res)
+
+		rebuilt_s, bse := properties.build(spl_res.bytes)
+		testing.expect_value(t, bse, nil)
+		defer tape.destroy(&rebuilt_s)
+		rebuilt_r, bre := properties.build(ref_res.bytes)
+		testing.expect_value(t, bre, nil)
+		defer tape.destroy(&rebuilt_r)
+		testing.expect_value(t, val_text(t, &rebuilt_s, "a"), "1")
+		testing.expect_value(t, val_text(t, &rebuilt_s, "b"), "2")
+		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "reorder trailing continuation"))
+	}
+
+	// Adding a root foot comment after a trailing-backslash line must not be swallowed into the value.
+	{
+		doc, berr := properties.build(transmute([]u8)string("a=1\\"))
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment_Foot, {"tail note"}), nil)
+
+		spl_doc, spl_res, cerr := properties.commit_document(&ov)
+		testing.expect_value(t, cerr, nil)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		rebuilt, bse := properties.build(spl_res.bytes)
+		testing.expect_value(t, bse, nil)
+		defer tape.destroy(&rebuilt)
+		testing.expect_value(t, val_text(t, &rebuilt, "a"), "1")
+	}
+}

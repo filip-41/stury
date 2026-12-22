@@ -62,6 +62,35 @@ prop_sep_has_delim :: proc "contextless" (sep: []u8) -> bool #no_bounds_check {
 	return false
 }
 
+// Extra `eol` count (beyond the 1 emitted for non-EOL endings / 0 for EOL endings) required after `tail`
+// so a trailing line continuation (`\`, `\<LF>`, `\<CRLF>`, `\<CR>`) cannot swallow the next line.
+@(private = "file")
+prop_continuation_extra_eols :: proc "contextless" (tail: []u8, eol: string) -> int #no_bounds_check {
+	n := len(tail)
+	if n == 0 {
+		return 0
+	}
+	before := n
+	bare_cr := false
+	if tail[n - 1] == '\n' {
+		before = n - 2 if (n >= 2 && tail[n - 2] == '\r') else n - 1
+	} else if tail[n - 1] == '\r' {
+		before = n - 1
+		bare_cr = true
+	}
+	bs := 0
+	for p := before; p > 0 && tail[p - 1] == '\\'; p -= 1 {
+		bs += 1
+	}
+	if bs % 2 == 0 {
+		return 0
+	}
+	if bare_cr && len(eol) > 0 && eol[0] == '\n' {
+		return 2
+	}
+	return 1
+}
+
 @(private = "file")
 adjust_bare_key_value_splice :: proc(
 	doc: ^tape.Document,
@@ -473,6 +502,19 @@ prop_struct_emit :: proc(
 		}
 	}
 
+	eof := u64(len(doc.src))
+	last_bm_idx := len(base_list) - 1
+	last_tail: []u8
+	last_k_lo: u64
+	if last_bm_idx >= 0 && survived[last_bm_idx] {
+		last_bm := base_list[last_bm_idx]
+		last_k_lo, _, _ = tape.node_raw_span(doc, last_bm.kn)
+		_, lv_hi, _ := tape.node_raw_span(doc, last_bm.vn)
+		if lv_hi == eof {
+			last_tail = doc.src[last_k_lo:lv_hi]
+		}
+	}
+
 	// Emit in-place renames, value edits, and comment edits.
 	for m, mi in members {
 		if m.is_inserted {
@@ -486,33 +528,43 @@ prop_struct_emit :: proc(
 			vbuf = make([dynamic]u8, scratch)
 			prop_spell_value(cx, ov, m.handle, &vbuf, scratch) or_return
 		}
+		kbuf: [dynamic]u8
+		k_lo, k_hi, _ := tape.node_raw_span(doc, base_list[bm_idx].kn)
+		v_lo, v_hi, _ := tape.node_raw_span(doc, base_list[bm_idx].vn)
 		if m.renamed {
-			k_lo, k_hi, _ := tape.node_raw_span(doc, base_list[bm_idx].kn)
-			v_lo, _, _ := tape.node_raw_span(doc, base_list[bm_idx].vn)
-			kbuf := make([dynamic]u8, scratch)
+			kbuf = make([dynamic]u8, scratch)
 			emit_escaped(&kbuf, m.key, is_key = true, ascii = false) or_return
 			if len(kbuf) == 0 && (k_hi < v_lo && !prop_sep_has_delim(doc.src[k_hi:v_lo]) || k_hi == v_lo && len(vbuf) == 0) {
 				append(&kbuf, u8('=')) or_return
 			}
 			edit.push_splice(splices, k_lo, k_hi, kbuf[:], base_list[bm_idx].kn, full_rewalk = true) or_return
 		}
-		if !has_n {
-			continue
-		}
-		if has_val_edit {
-			_, v_hi, _ := tape.node_raw_span(doc, m.base_val)
-			v_lo, subtree_only := adjust_bare_key_value_splice(doc, base_list[bm_idx].kn, m.base_val, &vbuf, m.renamed) or_return
+		if has_n && has_val_edit {
+			_, mv_hi, _ := tape.node_raw_span(doc, m.base_val)
+			mv_lo, subtree_only := adjust_bare_key_value_splice(doc, base_list[bm_idx].kn, m.base_val, &vbuf, m.renamed) or_return
 			if mn.val.kind == .Raw {
 				subtree_only = false
 			}
-			edit.push_splice(splices, v_lo, v_hi, vbuf[:], m.base_val, subtree_only = subtree_only) or_return
+			edit.push_splice(splices, mv_lo, mv_hi, vbuf[:], m.base_val, subtree_only = subtree_only) or_return
+		}
+		if bm_idx == last_bm_idx && len(last_tail) > 0 {
+			if has_val_edit && len(vbuf) > 0 {
+				last_tail = vbuf[:]
+			} else if m.renamed && k_hi == v_lo && (has_val_edit || k_hi == v_hi) {
+				last_tail = kbuf[:]
+			} else if has_val_edit {
+				last_tail = doc.src[last_k_lo:v_lo]
+			}
+		}
+		if !has_n {
+			continue
 		}
 		if len(mn.facts) > 0 {
-			k_lo, _, _ := tape.node_raw_span(doc, base_list[bm_idx].kn)
-			_, v_hi, _ := tape.node_raw_span(doc, base_list[bm_idx].vn)
 			edit.emit_line_comment_splices(doc, base_list[bm_idx].vn, mn.facts[:], k_lo, v_hi, false, eol, PROP_COMMENT_SPEC, splices, scratch) or_return
 		}
 	}
+
+	last_extra_eols := prop_continuation_extra_eols(last_tail, eol)
 
 	if need_move && len(items) > 0 {
 		for dc in del_comments {
@@ -524,6 +576,27 @@ prop_struct_emit :: proc(
 				}
 			}
 			inject_at(&slots, pos, edit.Move_Slot{is_ins = true, ins_idx = dc.ins_idx}) or_return
+		}
+		if last_extra_eols > 0 {
+			last_slot := -1
+			for s, si in slots {
+				if !s.is_ins && s.base_idx == last_bm_idx {
+					last_slot = si
+					break
+				}
+			}
+			if last_slot >= 0 && last_slot + 1 < len(slots) {
+				eol_buf := make([dynamic]u8, 0, last_extra_eols * len(eol), scratch) or_return
+				for _ in 0 ..< last_extra_eols {
+					append(&eol_buf, eol) or_return
+				}
+				ins_i := len(ins_texts)
+				append(&ins_texts, eol_buf[:]) or_return
+				inject_at(&slots, last_slot + 1, edit.Move_Slot{is_ins = true, ins_idx = ins_i}) or_return
+				last_extra_eols = 0
+			} else if last_slot < 0 {
+				last_extra_eols = 0
+			}
 		}
 		lead_buf := make([dynamic]u8, scratch)
 		first_lo := items[0].lo
@@ -552,7 +625,6 @@ prop_struct_emit :: proc(
 		}
 	}
 
-	eof := u64(len(doc.src))
 	head_buf := make([dynamic]u8, scratch)
 	foot_buf := make([dynamic]u8, scratch)
 	if len(splices^) > 0 {
@@ -582,6 +654,9 @@ prop_struct_emit :: proc(
 		append(&full_eof, ..point_buf[:]) or_return
 		append(&full_eof, ..head_buf[:]) or_return
 		if edit.need_leading_eol(doc.src, splices^[:], eof, bom_len) && (len(point_buf) > 0 || len(full_eof) == 0) {
+			append(&full_eof, eol) or_return
+		}
+		for _ in 0 ..< last_extra_eols {
 			append(&full_eof, eol) or_return
 		}
 		append(&full_eof, ..insert_buf[:]) or_return

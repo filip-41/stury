@@ -1,9 +1,17 @@
 package json
 
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Comment layout for JSONC and JSON5 writes, and the rows writer's cold facts path.
+
+@(private = "file")
+Comment_Mode :: enum u8 {
+	Drop,
+	Line,
+	Block,
+}
 
 // Whether `s` holds U+2028 or U+2029.
 @(private)
@@ -14,8 +22,51 @@ holds_line_separator :: proc "contextless" (s: []u8) -> bool {
 	return false
 }
 
+// Picks how a comment with `body` can be spelled in spec `T`: line, block, or dropped.
+// Mirrors `comment_body` in `specs.odin`: rejects control bytes below 0x20 other than tab (and CR/LF in block comments)
+// as well as invalid UTF-8.
 @(private = "file")
-put_line_comment :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, f: tape.Fact, depth: int, indent_now: bool, $T: Spec, $PRETTY: bool) {
+comment_mode :: proc "contextless" (body: []u8, line, block, ascii: bool, $T: Spec) -> Comment_Mode #no_bounds_check {
+	can_line, can_block := true, true
+	high: u8 = 0
+	for c, i in body {
+		high |= c
+		switch c {
+		case '\t':
+		case '\n', '\r':
+			can_line = false
+		case '*':
+			can_block &&= i + 1 >= len(body) || body[i + 1] != '/'
+		case 0xE2:
+			if T == .Json5 && !ascii && line_sep5(raw_data(body)[i:], raw_data(body)[len(body):]) {
+				can_line = false
+			}
+		case:
+			if c < 0x20 {
+				return .Drop
+			}
+		}
+	}
+	if high >= 0x80 && !kernel.utf8_valid(body) {
+		return .Drop
+	}
+	if can_line && (line && !(block && can_block) || !can_block) {
+		return .Line
+	}
+	if can_block {
+		return .Block
+	}
+	return .Drop
+}
+
+@(private = "file")
+put_line_comment :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, f: tape.Fact, depth: int, indent_now: bool, $T: Spec, $PRETTY: bool) -> bool {
+	body, line := write.comment_body(w.doc, f)
+	mode := comment_mode(body, line, false, l.ascii, T)
+	if mode == .Drop {
+		w.dropped += {f.kind}
+		return false
+	}
 	when PRETTY {
 		if indent_now {
 			line_indent(out, l, depth)
@@ -26,7 +77,8 @@ put_line_comment :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layo
 		}
 	}
 	l.line_value = false
-	put_comment(out, w, l, f, false, T, PRETTY)
+	emit_comment(out, l, body, mode, PRETTY)
+	return true
 }
 
 // Before value `s`: the inline comments of the value before it, after its comma, then its own lead comments, each on
@@ -36,8 +88,9 @@ lead_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step
 	inline_comments(out, w, l, T, PRETTY)
 	for f in s.facts {
 		if f.kind == .Comment && !after_key(w, l, s, f) {
-			put_line_comment(out, w, l, f, s.depth, l.wrote, T, PRETTY)
-			l.wrote = true
+			if put_line_comment(out, w, l, f, s.depth, l.wrote, T, PRETTY) {
+				l.wrote = true
+			}
 		}
 	}
 }
@@ -50,12 +103,17 @@ key_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step,
 		if f.kind != .Comment || !after_key(w, l, s, f) {
 			continue
 		}
-		line_comment, wrote := put_comment(out, w, l, f, true, T, PRETTY)
-		if line_comment {
+		body, line := write.comment_body(w.doc, f)
+		mode := comment_mode(body, line, true, l.ascii, T)
+		if mode == .Drop {
+			w.dropped += {f.kind}
+			continue
+		}
+		if emit_comment(out, l, body, mode, PRETTY) {
 			when PRETTY {
 				line_indent(out, l, s.depth)
 			}
-		} else if wrote {
+		} else {
 			when PRETTY {
 				write.put_byte(out, ' ')
 			}
@@ -84,8 +142,9 @@ foot_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step
 	inline_comments(out, w, l, T, PRETTY)
 	for f in s.facts {
 		if f.kind == .Comment_Foot && !(s.depth == 0 && after_root(w, f)) {
-			put_line_comment(out, w, l, f, s.depth + 1, true, T, PRETTY)
-			feet = true
+			if put_line_comment(out, w, l, f, s.depth + 1, true, T, PRETTY) {
+				feet = true
+			}
 		}
 	}
 	return
@@ -123,16 +182,22 @@ inline_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, $
 		for g in pending[k + 1:] {
 			more ||= g.kind == .Comment_Inline
 		}
+		body, line := write.comment_body(w.doc, f)
 		// A block comment that holds U+2028 reads back as several lines in JSON5, so an inline comment after it would be read
 		// as the next value's lead comment: it is dropped.
-		if body, _ := write.comment_body(w.doc, f); T == .Json5 && more && !l.ascii && holds_line_separator(body) {
+		if T == .Json5 && more && !l.ascii && holds_line_separator(body) {
+			w.dropped += {f.kind}
+			continue
+		}
+		mode := comment_mode(body, line, more, l.ascii, T)
+		if mode == .Drop {
 			w.dropped += {f.kind}
 			continue
 		}
 		when PRETTY {
 			write.put_byte(out, ' ')
 		}
-		put_comment(out, w, l, f, more, T, PRETTY)
+		emit_comment(out, l, body, mode, PRETTY)
 	}
 }
 
@@ -146,22 +211,11 @@ put_body :: proc(out: ^write.Out, l: ^Layout, body: []u8) {
 	}
 }
 
-// Writes comment `f` as a line comment when it was one and its body holds no line end, else as a block comment when
-// its body holds no `*/`, else drops it. With `block` it takes the block form where it can. In compact text a line
-// comment ends with a line end, which pretty text writes after it anyway. Returns whether it wrote a line comment.
+// Writes a spellable comment in `mode` (`.Line` or `.Block`). In compact text a line comment ends with a line end,
+// which pretty text writes after it anyway. Returns whether it wrote a line comment.
 @(private = "file")
-put_comment :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, f: tape.Fact, block: bool, $T: Spec, $PRETTY: bool) -> (line_comment, wrote: bool) #no_bounds_check {
-	body, line := write.comment_body(w.doc, f)
-	can_line, can_block := true, true
-	for c, i in body {
-		switch c {
-		case '\n', '\r': can_line = false
-		case '*':        can_block &&= i + 1 >= len(body) || body[i + 1] != '/'
-		case 0xE2:       if T == .Json5 && !l.ascii && line_sep5(raw_data(body)[i:], raw_data(body)[len(body):]) { can_line = false }
-		}
-	}
-	switch {
-	case can_line && (line && !(block && can_block) || !can_block):
+emit_comment :: #force_inline proc(out: ^write.Out, l: ^Layout, body: []u8, mode: Comment_Mode, $PRETTY: bool) -> (line_comment: bool) {
+	if mode == .Line {
 		write.put(out, transmute([]u8)string("//"))
 		put_body(out, l, body)
 		when !PRETTY {
@@ -169,15 +223,11 @@ put_comment :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, f: tape.Fact, b
 			l.line_value = false
 		}
 		line_comment = true
-	case can_block:
+	} else {
 		write.put(out, transmute([]u8)string("/*"))
 		put_body(out, l, body)
 		write.put(out, transmute([]u8)string("*/"))
-	case:
-		l.line_comment = false
-		w.dropped += {f.kind}
-		return false, false
 	}
 	l.line_comment = line_comment
-	return line_comment, true
+	return line_comment
 }
