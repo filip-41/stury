@@ -242,6 +242,14 @@ query_output_cap_msg :: proc "contextless" (from_mem: bool) -> string {
 	return "query output exceeds memory limit (--max-memory)" if from_mem else "query output exceeds amplification limit"
 }
 
+@(private)
+out_stream_cap_exceeded_msg :: proc(from_mem: bool, limit: u64, alloc: runtime.Allocator) -> string {
+	if from_mem {
+		return fmt.aprintf("query output exceeds memory limit of %d bytes (--max-memory)", limit, allocator = alloc)
+	}
+	return fmt.aprintf("query output exceeds amplification limit of %d bytes", limit, allocator = alloc)
+}
+
 // The query-output limit for `input_bytes` of consumed input, analogous to `fmt_output_cap`.
 @(private)
 query_output_limit_for :: proc "contextless" (mem_cap, input_bytes: u64) -> (limit: u64, from_mem: bool) {

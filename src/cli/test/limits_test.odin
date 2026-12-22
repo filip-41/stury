@@ -277,3 +277,19 @@ each_parallel_output_cap_reports_diagnostic :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(r.stderr, "budget exceeded"), r.stderr)
 	testing.expect(t, strings.contains(r.stderr, "amplification limit"), r.stderr)
 }
+
+@(test)
+parallel_records_query_emit_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sb := strings.builder_make(); defer strings.builder_destroy(&sb)
+	for i in 0 ..< 4000 {
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"payload\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}}\n", i)
+	}
+	f := write_tmp_file(t, dir, "recs.ndjson", transmute([]u8)strings.to_string(sb))
+	defer delete(f)
+
+	r := expect_parallel_parity(t, {"--from", "ndjson", "-c", "{id: (.id + 1), p: .payload}", f}, threads = {"2"}, want_code = 0)
+	defer run_out_destroy(&r)
+	testing.expect(t, strings.has_prefix(r.stdout, `{"id":1,"p":"abcdefghijklmnopqrstuvwxyz0123456789"}`), r.stdout[:min(len(r.stdout), 80)])
+}

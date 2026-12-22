@@ -121,6 +121,10 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 	case .Write_Error:
 		sync.mutex_guard(&sh.merge_lock)
 		if sh.merge.err_msg != "" {
+			if sh.merge.err_query_kind == .Exceeded {
+				fmt.wprintf(stderr_w, "stury: budget exceeded: %s\n", sh.merge.err_msg)
+				return EXIT_RUNTIME
+			}
 			if sh.lang != .Jq { fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: error: %s\n", sh.merge.err_msg) }
 			return EXIT_RUNTIME
 		}

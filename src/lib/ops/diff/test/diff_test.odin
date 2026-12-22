@@ -1702,3 +1702,62 @@ diff_high_fanout_arrays_and_gumtree_recovery :: proc(t: ^testing.T) {
 		testing.expect(t, err == nil && !r.truncated && len(r.changes) == 4)
 	}
 }
+
+@(test)
+diff_normalized_wide_decimals_equal_and_hash_match :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	long_a := strings.concatenate({"1_000.", strings.repeat("1_234_", 50, context.temp_allocator), "5e500"}, context.temp_allocator)
+	long_b := strings.concatenate({"1000.", strings.repeat("1234", 50, context.temp_allocator), "5e500"}, context.temp_allocator)
+	defer free_all(context.temp_allocator)
+
+	Pair :: struct {
+		a, b: string,
+	}
+	pairs := [?]Pair{
+		{"33e3_3333", "33e33333"},
+		{"+1e500", "1e500"},
+		{"1_000.5e500", "1000.5e500"},
+		{long_a, long_b},
+	}
+
+	// Direct equality: each non-plain wide decimal equals its normalized plain decimal form.
+	for p in pairs {
+		da, db: Doc_Store
+		doc_num(&da, p.a, spelling = MOCK_NUM_DECODED)
+		doc_finalize(&da)
+		defer doc_store_destroy(&da)
+
+		doc_num(&db, p.b, spelling = tape.NUMBER_EXP)
+		doc_finalize(&db)
+		defer doc_store_destroy(&db)
+
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expectf(t, err == nil && len(r.changes) == 0, "pair (%q vs %q): err=%v changes=%d", p.a, p.b, err, len(r.changes))
+	}
+
+	// Hash equality: `.Set` matching hashes each element via `hash_number` and requires equal hashes
+	// for every equal pair (reordered so positional equality cannot hide a hash mismatch).
+	arr_a, arr_b: Doc_Store
+	ra := doc_open(&arr_a, .Array)
+	for p in pairs {
+		doc_num(&arr_a, p.a, spelling = MOCK_NUM_DECODED)
+	}
+	doc_close(&arr_a, ra, len(pairs), .Array)
+	doc_finalize(&arr_a)
+	defer doc_store_destroy(&arr_a)
+
+	rb := doc_open(&arr_b, .Array)
+	for i := len(pairs) - 1; i >= 0; i -= 1 {
+		doc_num(&arr_b, pairs[i].b, spelling = tape.NUMBER_EXP)
+	}
+	doc_close(&arr_b, rb, len(pairs), .Array)
+	doc_finalize(&arr_b)
+	defer doc_store_destroy(&arr_b)
+
+	rs, serr := diff.diff_documents(&arr_a.doc, &arr_b.doc, {arrays = .Set}, alloc)
+	defer diff.destroy_result(&rs)
+	testing.expectf(t, serr == nil && len(rs.changes) == 0, "set diff err=%v changes=%d", serr, len(rs.changes))
+}

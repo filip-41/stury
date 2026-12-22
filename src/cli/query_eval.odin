@@ -333,7 +333,7 @@ cli_value_emit :: proc(
 			return emit_static_tabular_row(w, sh, v, emit)
 		}
 		if ex.tw == nil {
-			no_hdr := sh.direct_tab_active && (sh.osink.total_written > sh.direct_tab_bytes || sh.direct_tab.suppress_hdr)
+			no_hdr := w == sh.serial_worker && sh.direct_tab_active && (sh.osink.total_written > sh.direct_tab_bytes || sh.direct_tab.suppress_hdr)
 			ok := w == sh.serial_worker && w.alloc.procedure != nil && ensure_tab_writer(sh.o, cfg, w, w.alloc, force_no_header = no_hdr)
 			if ee := ensure_serial_buffered_writer(sh, w, "tabular output requires serial execution", "cannot start tabular writer", ok); ee != .None {
 				return ee
@@ -479,12 +479,24 @@ cli_value_emit :: proc(
 	if allow_tabular {
 		maybe_record_dropped_facts(cfg, sh.o, v)
 	}
-	cap_room, cap_active := out_stream_cap_room(sh.osink)
+	direct_sink := sh.osink != nil && emit.data == rawptr(sh.osink)
+	cap_room: u64
+	cap_active: bool
+	if direct_sink {
+		cap_room, cap_active = out_stream_cap_room(sh.osink)
+	} else if sh.osink != nil && sh.osink.output_limit > 0 {
+		cap_room, cap_active = sh.osink.output_limit, true
+	}
 	cap_exceeded := false
 	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch, cap_room = cap_room, cap_active = cap_active, cap_exceeded = &cap_exceeded)
 	if cap_exceeded {
-		out_stream_trip_cap(sh.osink)
-		return .Stopped
+		if direct_sink {
+			out_stream_trip_cap(sh.osink)
+			return .Stopped
+		}
+		w.err_query_kind = .Exceeded
+		w.err_msg = out_stream_cap_exceeded_msg(sh.osink.output_from_mem, sh.osink.output_limit, w.alloc)
+		return .Write_Error
 	}
 	if stopped {
 		return .Stopped

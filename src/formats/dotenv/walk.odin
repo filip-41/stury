@@ -187,7 +187,7 @@ is_truncated_u_escape :: proc "contextless" (base: [^]u8, room: int) -> bool #no
 	}
 	if room < 12 {
 		unit, ok := spell.hex4(base[2:])
-		if !ok || !spell.high_surrogate(unit) || base[6] != '\\' || (room > 7 && base[7] != 'u') {
+		if !ok || !spell.high_surrogate(unit) || (room > 6 && base[6] != '\\') || (room > 7 && base[7] != 'u') {
 			return false
 		}
 		for k in 8 ..< room {

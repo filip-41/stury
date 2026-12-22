@@ -231,3 +231,20 @@ test_hybrid_features_zero_leaks :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track_scratch.allocation_map), 0)
 	testing.expect_value(t, len(track_scratch.bad_free_array), 0)
 }
+
+@(test)
+test_teddy_anchored_short_haystack_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for flags in ([?]Mode{{}, {ecma = true}}) {
+		for whether in ([?]bool{true, false}) {
+			for steps in ([?]u64{0, 64}) {
+				for hay in ([?]string{"", "o", "o["}) {
+					r := search(`^(?:o  |ll` + "\x02)", hay, linear = true, flags = flags, whether = whether, steps = steps)
+					testing.expectf(t, r.err == "" && r.lo == -1, "pat=o  |ll hay=%q steps=%d: %v", hay, steps, r)
+				}
+				r2 := search(`^(?:ERROR|WARN|FATAL)`, "ER", linear = true, flags = flags, whether = whether, steps = steps)
+				testing.expectf(t, r2.err == "" && r2.lo == -1, "anchored short ER steps=%d: %v", steps, r2)
+			}
+		}
+	}
+}

@@ -20,6 +20,7 @@ Rw_Ctx :: struct {
 	el_hits:  int,
 	txt_hits: int,
 	end_hits: int,
+	in_text:  bool,
 	overflow: bool,
 }
 
@@ -100,16 +101,20 @@ rw_on_text :: proc(ctx: rawptr, tc: ^html.Rewriter_Text) -> bool {
 	c_ctx := (^Rw_Ctx)(ctx)
 	// Count logical text nodes (on `text_is_last`) rather than physical chunks so small chunk
 	// sizes never exhaust the mutation cap mid-node and diverge from whole-buffer output.
+	is_first := !c_ctx.in_text
+	is_last := html.text_is_last(tc)
+	c_ctx.in_text = !is_last
 	if c_ctx.txt_hits >= 64 {
 		return true
 	}
 	_ = html.text_bytes(tc)
-	is_last := html.text_is_last(tc)
-	if (c_ctx.op & 0x10) != 0 && is_last {
-		if (c_ctx.op & 0x40) != 0 {
+	if (c_ctx.op & 0x10) != 0 {
+		if is_first && (c_ctx.op & 0x40) != 0 {
 			_ = html.text_before(tc, "[", is_html = false)
 		}
-		_ = html.text_after(tc, ".", is_html = false)
+		if is_last {
+			_ = html.text_after(tc, ".", is_html = false)
+		}
 	}
 	if (c_ctx.op & 0x20) != 0 {
 		if (c_ctx.op & 0x80) != 0 {

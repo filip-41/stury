@@ -227,8 +227,8 @@ cli_merge_real_git_integration :: proc(t: ^testing.T) {
 	run_git :: proc(t: ^testing.T, repo, tmp_dir: string, args: []string) -> (exit_code: int, stdout, stderr: string) {
 		out_path := join_path(t, tmp_dir, "git-out.txt"); defer delete(out_path)
 		err_path := join_path(t, tmp_dir, "git-err.txt"); defer delete(err_path)
-		of, oerr := os.open(out_path, {.Write, .Trunc, .Create}); testing.expect_value(t, oerr, nil)
-		ef, eerr := os.open(err_path, {.Write, .Trunc, .Create}); testing.expect_value(t, eerr, nil)
+		of, oerr := os.open(out_path, {.Write, .Trunc, .Create, .Inheritable}); testing.expect_value(t, oerr, nil)
+		ef, eerr := os.open(err_path, {.Write, .Trunc, .Create, .Inheritable}); testing.expect_value(t, eerr, nil)
 		cmd := make([]string, len(args) + 1, context.allocator); defer delete(cmd)
 		cmd[0] = "git"
 		for a, i in args { cmd[i + 1] = a }
@@ -258,7 +258,9 @@ cli_merge_real_git_integration :: proc(t: ^testing.T) {
 	must_git(t, repo, dir, {"init", "-b", "main"})
 	must_git(t, repo, dir, {"config", "user.name", "Test User"})
 	must_git(t, repo, dir, {"config", "user.email", "test@example.com"})
-	driver := strings.concatenate({`"`, bin, `" merge --git %O %A %B --marker-size %L --target-path %P`})
+	driver_bin, driver_bin_alloc := strings.replace_all(bin, "\\", "/", context.allocator)
+	defer if driver_bin_alloc { delete(driver_bin, context.allocator) }
+	driver := strings.concatenate({`"`, driver_bin, `" merge --git %O %A %B --marker-size %L --target-path %P`})
 	defer delete(driver)
 	must_git(t, repo, dir, {"config", "merge.stury.driver", driver})
 

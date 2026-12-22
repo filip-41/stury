@@ -422,6 +422,9 @@ skip_teddy_lead :: #force_no_inline proc "contextless" (
 	budget: ^Step_Budget,
 ) -> int {
 	if anchored {
+		if len(s) - i < h.teddy.min_len {
+			return -1
+		}
 		when BUDGET {
 			max_work, work_ok := budget_max_work(budget)
 			if !work_ok {

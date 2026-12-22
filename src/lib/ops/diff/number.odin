@@ -78,14 +78,13 @@ decode_number_text :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Inde
 }
 
 @(private = "file", cold, require_results)
-plain_decimal_node :: proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> (v: Num_Val, is_plain, ok: bool) #no_bounds_check {
+plain_decimal_node :: proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> (v: Num_Val, ok: bool) #no_bounds_check {
 	form, _ := tape.number_form(doc, at)
 	if form.kind != 0 || (doc.format != nil && .Binary in doc.format.caps) {
-		return {}, false, false
+		return {}, false
 	}
 	t := doc.nodes[at]
-	v, ok = parse_decimal_val(string(tape.span_bytes(doc, t.lo, t.n)), nil, nil, alloc)
-	return v, true, ok
+	return parse_decimal_val(string(tape.span_bytes(doc, t.lo, t.n)), nil, nil, alloc)
 }
 
 @(private = "file", cold, require_results)
@@ -100,6 +99,11 @@ decode_decimal_node :: proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8,
 	s, owned, decoded = decode_number_text(doc, at, buf, alloc)
 	if decoded {
 		v, parsed = parse_decimal_val(s, owned, buf, alloc)
+		if !parsed {
+			if ns, _, nst := spell.normalize_decimal_text(s, nil, alloc); nst == .Ok {
+				v, parsed = parse_decimal_val(ns, transmute([]u8)ns, nil, alloc)
+			}
+		}
 	}
 	return
 }
@@ -112,15 +116,12 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 	if math.is_nan(f) {
 		return {kind = .NaN}
 	}
-	if v, is_plain, ok := plain_decimal_node(doc, at, alloc); is_plain {
-		if ok {
-			return v
-		}
-	} else {
-		buf: [256]u8 = ---
-		if dv, _, _, dok := decode_decimal_node(doc, at, buf[:], alloc); dok {
-			return dv
-		}
+	if v, ok := plain_decimal_node(doc, at, alloc); ok {
+		return v
+	}
+	buf: [256]u8 = ---
+	if dv, _, _, dok := decode_decimal_node(doc, at, buf[:], alloc); dok {
+		return dv
 	}
 	if math.is_inf(f) {
 		return {kind = .Neg_Inf if math.sign_bit(f) else .Pos_Inf}
@@ -140,7 +141,7 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 // Invariant: `at` is a valid index in `doc.nodes`.
 @(private = "file", cold, require_results)
 node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
-	if v, _, ok := plain_decimal_node(doc, at, alloc); ok {
+	if v, ok := plain_decimal_node(doc, at, alloc); ok {
 		return v
 	}
 	buf: [256]u8 = ---

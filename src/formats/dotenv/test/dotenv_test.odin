@@ -1507,3 +1507,27 @@ dotenv_double_lax_trailing_backslash_preserved :: proc(t: ^testing.T) {
 	testing.expect(t, doc.format.same_text(src, doc.nodes[0], plain_src, plain_tok))
 	testing.expect_value(t, doc.format.key_hash(src, doc.nodes[0], 0), doc.format.key_hash(plain_src, plain_tok, 0))
 }
+
+@(test)
+dotenv_truncated_high_surrogate_escape :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		src:  string,
+		kind: tape.Fault_Kind,
+		at:   u64,
+	}
+	cases := [?]Case{
+		{"g=\"\x00\\uD800", .Truncated, 10},
+		{"g=\"\\uD800", .Truncated, 9},
+		{"g=\"\\uD800\\", .Truncated, 10},
+		{"g=\"\\uD800\\u", .Truncated, 11},
+		{"g=\"\\uD800\\uDC", .Truncated, 13},
+		{"g=\"\\uD800x\"", .Bad_Escape, 3},
+		{"g=\"\\uD800\\x\"", .Bad_Escape, 3},
+	}
+	for c in cases {
+		err := dotenv.validate(transmute([]u8)c.src)
+		f, is_f := err.(tape.Fault)
+		testing.expectf(t, is_f && f.kind == c.kind && f.at == c.at, "src=%q got=%v want=(%v,%d)", c.src, err, c.kind, c.at)
+	}
+}
