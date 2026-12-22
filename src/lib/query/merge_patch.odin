@@ -151,7 +151,19 @@ open_diff :: proc(h: ^Heap, stack: ^[dynamic]Merge_Patch_Frame, va, vb: Value) -
 		}
 	}
 	cb := cursor_open(h, vb) or_return
-	f := Merge_Patch_Frame{a = retain(va), b = retain(vb), out = out, c = cb}
+	b_held := retain(vb)
+	if cb.of.kind == .Node && !cb.children.once {
+		cursor_close(&cb)
+		release(h, b_held)
+		b_held = built(h, vb) or_return
+		cs: Status
+		cb, cs = cursor_open(h, b_held)
+		if cs != .Ok {
+			release(h, b_held)
+			return cs
+		}
+	}
+	f := Merge_Patch_Frame{a = retain(va), b = b_held, out = out, c = cb}
 	out = ABSENT
 	return push_merge_frame(h, stack, f)
 }

@@ -5,6 +5,7 @@ import "core:strings"
 import "core:testing"
 import diff "stury:lib/ops/diff"
 import "stury:lib/query"
+import mt "stury:testkit/mock_tape"
 import "stury:testkit/util"
 
 // RFC 7396 cannot write a null member, so a difference that needs one is refused instead of returned wrong.
@@ -154,4 +155,96 @@ merge_patch_walks_accept_the_depth_write_json_accepts :: proc(t: ^testing.T) {
 	unflat, us := query.unflatten_keys(h, flat, ".")
 	testing.expect_value(t, us, query.Status.Ok)
 	defer query.release(h, unflat)
+}
+
+@(test)
+merge_and_json_patch_roundtrip_clashing_key_kinds :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	make_clashing :: proc(extra_keys: int, num_first: bool) -> (ds: mt.Doc_Builder) {
+		r := mt.open(&ds, .Object, write_delim = true)
+		for i in 0 ..< extra_keys {
+			k := fmt.tprintf("k%d", i)
+			mt.str(&ds, .Key, k)
+			mt.num(&ds, "0")
+		}
+		if num_first {
+			nk := mt.num(&ds, "1")
+			ds.nodes[nk].role = .Key
+			mt.str(&ds, .Value, "j")
+			mt.str(&ds, .Key, "1")
+			mt.num(&ds, "2")
+		} else {
+			mt.str(&ds, .Key, "1")
+			mt.num(&ds, "2")
+			nk := mt.num(&ds, "1")
+			ds.nodes[nk].role = .Key
+			mt.str(&ds, .Value, "j")
+		}
+		mt.close(&ds, r, extra_keys + 2, write_delim = true)
+		mt.finalize(&ds, &MOCK)
+		return ds
+	}
+	defer free_all(context.temp_allocator)
+
+	// Test both small (<= 8 members) and wide (> 8 members) objects with clashing `"1"` and `1` keys.
+	for extra in ([2]int{0, 8}) {
+		// Case 1: clashing object as source A -> target B without `"1"`.
+		da := make_clashing(extra, num_first = false)
+		defer mt.destroy(&da)
+		va, sa := query.document_value(h, da.doc, owned = false)
+		testing.expect_value(t, sa, query.Status.Ok)
+		defer query.release(h, va)
+
+		vb := read_text(t, h, `{"e":3,"C":true}`)
+		defer query.release(h, vb)
+
+		mp, ms := query.diff_merge_patch(h, va, vb)
+		testing.expect_value(t, ms, query.Status.Ok)
+		defer query.release(h, mp)
+		applied, as := query.apply_merge_patch(h, va, mp)
+		testing.expect_value(t, as, query.Status.Ok)
+		defer query.release(h, applied)
+		eq, _ := query.equal(h, applied, vb)
+		testing.expectf(t, eq, "extra=%d merge patch A->B: got %s", extra, as_json(h, applied))
+
+		// Case 2: target B has clashing `"1":2, 1:"j"` while A already has `"1":"j"`.
+		va2 := read_text(t, h, `{"1":"j"}`)
+		defer query.release(h, va2)
+		vb2_norm, bs := query.built_deep(h, va)
+		testing.expect_value(t, bs, query.Status.Ok)
+		defer query.release(h, vb2_norm)
+
+		mp2, ms2 := query.diff_merge_patch(h, va2, va)
+		testing.expect_value(t, ms2, query.Status.Ok)
+		defer query.release(h, mp2)
+		app2, as2 := query.apply_merge_patch(h, va2, mp2)
+		testing.expect_value(t, as2, query.Status.Ok)
+		defer query.release(h, app2)
+		eq2, _ := query.equal(h, app2, vb2_norm)
+		testing.expectf(t, eq2, "extra=%d merge patch A2->B: got %s want %s", extra, as_json(h, app2), as_json(h, vb2_norm))
+
+		// Case 3: RFC 6902 diff_to_patch + apply_patch_ops round-trip on clashing B (`1:"j", "1":2`).
+		db3 := make_clashing(extra, num_first = true)
+		defer mt.destroy(&db3)
+		vb3, sb3 := query.document_value(h, db3.doc, owned = false)
+		testing.expect_value(t, sb3, query.Status.Ok)
+		defer query.release(h, vb3)
+		vb3_norm, bn3 := query.built_deep(h, vb3)
+		testing.expect_value(t, bn3, query.Status.Ok)
+		defer query.release(h, vb3_norm)
+
+		patch, perr := diff.diff_to_patch(&da.doc, &db3.doc, {}, context.allocator)
+		testing.expect_value(t, perr, nil)
+		defer diff.destroy_patch(&patch)
+		p3, ps3 := query.apply_patch_ops(h, va, patch.ops)
+		testing.expect_value(t, ps3, query.Status.Ok)
+		defer query.release(h, p3)
+		eq3, _ := query.equal(h, p3, vb3_norm)
+		testing.expectf(t, eq3, "extra=%d rfc6902 A->B3: got %s want %s", extra, as_json(h, p3), as_json(h, vb3_norm))
+	}
 }

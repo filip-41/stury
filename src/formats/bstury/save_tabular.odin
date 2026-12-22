@@ -353,7 +353,7 @@ encode_num_tile :: proc(
 			np := raw_data(nodes)[1 + r * stride + 1 + col:]
 			for r < r1 {
 				t := np[0]
-				if intrinsics.expect(t.spelling & tape.NUMBER_KIND != 0 || t.n >= 19, false) {
+				if intrinsics.expect(t.spelling & tape.NUMBER_KIND != 0 || t.n >= 17, false) {
 					break
 				}
 				sp_hi := t.spelling & ~u16(0x1FF)
@@ -367,7 +367,7 @@ encode_num_tile :: proc(
 				} else {
 					num = spell.number_exponent(src, t.lo, t.lo + u64(t.n), int_digits, frac_digits)
 				}
-				if intrinsics.expect(num.kind != .Float, false) {
+				if intrinsics.expect(num.kind != .Float || float_exp_special(num.bits), false) {
 					break
 				}
 				intrinsics.unaligned_store((^u64le)(p_base[k * 8:]), u64le(num.bits))
@@ -450,13 +450,21 @@ encode_num_tile :: proc(
 				return true
 			}
 		case .Float:
-			if intrinsics.expect(float_may_need_exact_text(is_bin, t), false) {
-				if is_bin && t.spelling & tape.BINARY_NUM_TEXT == 0 {
-					return true
-				}
-				raw := tape.span_bytes(doc, t.lo, t.n)
-				if (is_bin || needs_exact_decimal(raw)) && tape.is_json_number(raw) {
-					return true
+			if intrinsics.expect(float_may_need_exact_text(is_bin, t, num.bits), false) {
+				if is_bin {
+					if t.spelling & tape.BINARY_NUM_TEXT != 0 {
+						raw := tape.span_bytes(doc, t.lo, t.n)
+						if tape.is_json_number(raw) {
+							return true
+						}
+					} else if t.n >= 9 {
+						return true
+					}
+				} else {
+					raw := tape.span_bytes(doc, t.lo, t.n)
+					if float_loses_exact_decimal(raw, num.bits) {
+						return true
+					}
 				}
 			}
 			f := transmute(f64)num.bits

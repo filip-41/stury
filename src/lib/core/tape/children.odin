@@ -212,7 +212,7 @@ children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: run
 	}
 	if r.index != nil {
 		if e := object_entry(r, at, count); e != nil {
-			if c.once = len(e.members) == count; !c.once {
+			if c.once = len(e.members) == count && !e.clash; !c.once {
 				c.members = e.members
 			} else {
 				c.fast = object_fast(node)

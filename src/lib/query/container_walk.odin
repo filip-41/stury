@@ -376,6 +376,7 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		}
 		return out, .Ok
 	}
+	keep_first := d.doc.format != nil && d.doc.format.dups == .First
 	for {
 		k, x, more := cursor_next(h, &c) or_return
 		if !more {
@@ -383,8 +384,11 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		}
 		if array {
 			append_owned(h, &out, x) or_return
+		} else if keep_first && find_key((^Object_Block)(out.p), text_of(k)) >= 0 {
+			release(h, k)
+			release(h, x)
 		} else {
-			object_put_fresh(h, &out, k, x) or_return
+			object_put(h, &out, k, x) or_return
 		}
 	}
 }
@@ -469,9 +473,28 @@ built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool, $detach
 			return append_owned(dst_h, &f.out, val)
 		}
 		when detach_only {
+			if f.c.of.kind == .Node {
+				d := (^Doc_Block)(f.c.of.p)
+				if d.doc.format != nil && d.doc.format.dups == .First && find_key((^Object_Block)(f.out.p), text_of(k)) >= 0 {
+					release(dst_h, k)
+					release(dst_h, val)
+					return .Ok
+				}
+			}
 			return object_put(dst_h, &f.out, k, val)
 		} else {
-			return object_put_fresh(dst_h, &f.out, k, val)
+			if f.c.of.kind == .Object || (f.c.of.kind == .Node && f.c.children.once && f.c.children.keys_n == 0) {
+				return object_put_fresh(dst_h, &f.out, k, val)
+			}
+			if f.c.of.kind == .Node {
+				d := (^Doc_Block)(f.c.of.p)
+				if d.doc.format != nil && d.doc.format.dups == .First && find_key((^Object_Block)(f.out.p), text_of(k)) >= 0 {
+					release(dst_h, k)
+					release(dst_h, val)
+					return .Ok
+				}
+			}
+			return object_put(dst_h, &f.out, k, val)
 		}
 	}
 	raw_text_copy :: #force_inline proc(dst_h: ^Heap, s: string) -> (Value, Status) {

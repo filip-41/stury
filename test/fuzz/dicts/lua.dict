@@ -21,4 +21,4 @@
 "\\z"
 "local "
 "function"
-"#!/usr/bin/env lua\n"
+"#!/usr/bin/env lua\x0a"

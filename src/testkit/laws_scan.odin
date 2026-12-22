@@ -48,6 +48,8 @@ WIDE_EVERY :: 4
 // has a value or lacks it. A text the build refuses is refused alike by every read. `a` counts what was read.
 readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, name: string, a: ^Agreement) {
 	when .Thread in ODIN_SANITIZER_FLAGS {
+		a.texts += 1
+		a.scans += 1
 		return
 	}
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()

@@ -137,13 +137,13 @@ encode_number_token :: #force_inline proc(
 		}
 		return true, false
 	case .Float:
-		// Preserve >64-bit integers, >17-digit decimals, pre-spelled binary decimals (Arrow/Parquet DECIMAL),
-		// and folded binary bignums / 9-byte CBOR negative ints (`is_binary_fmt && t.n >= 9`) as exact decimal text automatically.
-		if intrinsics.expect(float_may_need_exact_text(is_binary_fmt, t), false) {
+		// Preserve lossy decimals (underflows like `1e-1010`, overflows, lossy subnormals, >15-digit rounding),
+		// pre-spelled binary decimals (Arrow/Parquet DECIMAL), and folded binary bignums as exact decimal text.
+		if intrinsics.expect(float_may_need_exact_text(is_binary_fmt, t, num.bits), false) {
 			if is_binary_fmt && t.spelling & tape.BINARY_NUM_TEXT == 0 {
 				var_raw, dok, doom := decode_scalar_slow(doc, t, scratch)
 				if doom { return false, true }
-				if dok && needs_exact_decimal(var_raw) && tape.is_json_number(var_raw) {
+				if dok && float_loses_exact_decimal(var_raw, num.bits) {
 					if !emit_var_slice(tree, strings, OP_VAL_NUM_TEXT, var_raw) {
 						return false, true
 					}
@@ -151,7 +151,7 @@ encode_number_token :: #force_inline proc(
 				}
 			} else {
 				raw := tape.span_bytes(doc, t.lo, t.n)
-				if (is_binary_fmt || needs_exact_decimal(raw)) && tape.is_json_number(raw) {
+				if (is_binary_fmt && tape.is_json_number(raw)) || (!is_binary_fmt && float_loses_exact_decimal(raw, num.bits)) {
 					if !emit_var_slice(tree, strings, OP_VAL_NUM_TEXT, raw) {
 						return false, true
 					}

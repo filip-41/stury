@@ -23,6 +23,7 @@ import "stury:formats/yaml"
 import "stury:lib/base/spell"
 import "stury:formats/bstury"
 import "stury:lib/core/tape"
+import diff "stury:lib/ops/diff"
 import "stury:lib/ops/edit"
 import "stury:lib/ops/write"
 import "stury:lib/query"
@@ -904,4 +905,40 @@ roundtrip_namespace_and_semantic_doc_flags :: proc(t: ^testing.T) {
 	cld := must_save_load(t, &cdoc)
 	defer bstury.destroy(&cld)
 	testing.expect(t, tape.doc_dsv_text_coerce(&cld.document))
+}
+
+@(test)
+roundtrip_underflow_subnormal_and_lossy_decimals :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Underflowing non-zero decimals (`1e-1010`), lossy subnormals (`1.234567e-320`, `3e-324`),
+	// and 16-17 digit decimals that round in f64 (`9.007199254740993`, `1.0000000000000001`) must
+	// round-trip with zero semantic diff through both tabular and tree `.bstury` encoders.
+	csv_src := "v\n1.25\n1e-1010\n-1e-325\n1e-324\n3e-324\n1.234567e-320\n9.007199254740993\n1.0000000000000001\n0.0\n-0.0\n3.141592653589793\n"
+	cdoc, cerr := dsv.build(transmute([]u8)csv_src, .Csv, {format = tape.Dsv_Options{infer = true}})
+	testing.expect_value(t, cerr, tape.Error(nil))
+	defer tape.destroy(&cdoc)
+
+	json_src := `{"under":1e-1010,"nunder":-1e-325,"sub":1.234567e-320,"minsub":3e-324,"d16":9.007199254740993,"d17":1.0000000000000001,"zero":0.0,"nzero":-0.0,"pi":3.141592653589793}`
+	jdoc, jerr := json.build(transmute([]u8)json_src)
+	testing.expect_value(t, jerr, tape.Error(nil))
+	defer tape.destroy(&jdoc)
+
+	docs := [2]^tape.Document{&cdoc, &jdoc}
+	for doc in docs {
+		for comp in ([2]bstury.Compression{.None, .Zstd}) {
+			blob, serr := bstury.save_document(doc, {compression = comp})
+			testing.expect_value(t, serr.kind, bstury.Error_Kind.None)
+			defer delete(blob)
+			for borrow in ([2]bool{false, true}) {
+				ld, lerr := bstury.load_document(blob, {borrow = borrow})
+				testing.expect_value(t, lerr.kind, bstury.Error_Kind.None)
+				defer bstury.destroy(&ld)
+				dr, derr := diff.diff_documents(doc, &ld.document)
+				testing.expect_value(t, derr, nil)
+				testing.expect_value(t, len(dr.changes), 0)
+				diff.destroy_result(&dr)
+			}
+		}
+	}
 }

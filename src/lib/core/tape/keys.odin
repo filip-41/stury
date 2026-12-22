@@ -36,8 +36,8 @@ wide_members :: proc(doc: ^Document, at: Node_Index, count: int, allocator: runt
 	defer if len(slots) > len(table_room) {
 		delete(slots, allocator)
 	}
-	n, _ := distinct_keys(doc, at, nil, slots, false, seed)
-	if n == count {
+	n, clash := distinct_keys(doc, at, nil, slots, false, seed)
+	if n == count && !clash {
 		return nil, nil, nil
 	}
 	made := alloc_slice(Distinct_Member, n, allocator) or_return

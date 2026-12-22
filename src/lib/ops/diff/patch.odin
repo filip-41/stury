@@ -199,6 +199,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 		seed        = opts.seed,
 	}
 	out_arena := open_differ(&d, a, b, popts, allocator) or_return
+	d.patch_by_text = true
 	defer mem.dynamic_arena_destroy(&d.scratch_arena)
 	defer if out_arena != nil {
 		destroy_arena(&out_arena)
@@ -338,7 +339,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 
 @(private = "file", require_results)
 push_patch_object :: proc(d: ^Differ, stack: ^[dynamic]Patch_Task, a, b: tape.Node_Index, depth: int, sink: ^Patch_Sink) -> Error {
-	members, undecodable := collect_object_members(d, a, b) or_return
+	members, undecodable := collect_object_members(d, a, b, by_text = true) or_return
 	if undecodable {
 		emit_raw_op(d, sink, .Replace, val_node(a), val_node(b), u32(depth)) or_return
 		d.truncated = true

@@ -1761,3 +1761,68 @@ diff_normalized_wide_decimals_equal_and_hash_match :: proc(t: ^testing.T) {
 	defer diff.destroy_result(&rs)
 	testing.expectf(t, serr == nil && len(rs.changes) == 0, "set diff err=%v changes=%d", serr, len(rs.changes))
 }
+
+@(test)
+diff_to_patch_collapses_clashing_key_kinds_by_text :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// Object A has string key "1" -> 2 and numeric key 1 -> "j" (same JSON Pointer "/1").
+	da: Doc_Store
+	ra := doc_open(&da, .Object)
+	doc_str(&da, .Key, "1")
+	doc_num(&da, "2")
+	k1a := doc_num(&da, "1")
+	da.nodes[k1a].role = .Key
+	doc_str(&da, .Value, "j")
+	doc_close(&da, ra, 2, .Object)
+	doc_finalize(&da)
+	defer doc_store_destroy(&da)
+
+	db, bok := parse_mock_json(`{"e":3,"C":true}`)
+	testing.expect(t, bok)
+	defer doc_store_destroy(&db)
+
+	// Structural diff keeps typed keys distinct (`"1"` and `1` both removed, `"e"` and `"C"` added).
+	dr, derr := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+	defer diff.destroy_result(&dr)
+	testing.expect(t, derr == nil && len(dr.changes) == 4)
+
+	// RFC 6902 patch collapses by string key text so "/1" is removed exactly once.
+	p1, perr1 := diff.diff_to_patch(&da.doc, &db.doc, {}, alloc)
+	defer diff.destroy_patch(&p1)
+	testing.expect(t, perr1 == nil && !p1.truncated && !p1.too_deep && !p1.partial)
+	rem_1 := 0
+	for op in p1.ops {
+		if op.op == .Remove && op.path == "/1" {
+			rem_1 += 1
+		}
+	}
+	testing.expect_value(t, rem_1, 1)
+
+	// Target with numeric key 1 -> "j" followed by string key "1" -> 2 resolves to 2 (.Last).
+	dc, cok := parse_mock_json(`{"1":"x"}`)
+	testing.expect(t, cok)
+	defer doc_store_destroy(&dc)
+
+	dd: Doc_Store
+	rd := doc_open(&dd, .Object)
+	k1d := doc_num(&dd, "1")
+	dd.nodes[k1d].role = .Key
+	doc_str(&dd, .Value, "j")
+	doc_str(&dd, .Key, "1")
+	doc_num(&dd, "2")
+	doc_close(&dd, rd, 2, .Object)
+	doc_finalize(&dd)
+	defer doc_store_destroy(&dd)
+
+	p2, perr2 := diff.diff_to_patch(&dc.doc, &dd.doc, {}, alloc)
+	defer diff.destroy_patch(&p2)
+	testing.expect(t, perr2 == nil && len(p2.ops) == 1)
+	if len(p2.ops) == 1 {
+		testing.expect_value(t, p2.ops[0].op, diff.Patch_Op_Kind.Replace)
+		testing.expect_value(t, p2.ops[0].path, "/1")
+		n, nok := tape.node_number(p2.ops[0].doc, p2.ops[0].node)
+		testing.expect(t, nok && n.kind == .Int && i64(n.bits) == 2)
+	}
+}

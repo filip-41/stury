@@ -116,6 +116,7 @@ Differ :: struct {
 	too_deep:           bool,
 	has_nan:            bool,
 	explicit_max_edits: bool,
+	patch_by_text:      bool,
 }
 
 @(private = "file")

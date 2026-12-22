@@ -250,8 +250,16 @@ number_inline :: #force_inline proc "contextless" (doc: ^tape.Document, src: []u
 }
 
 @(private)
-float_may_need_exact_text :: #force_inline proc "contextless" (is_bin: bool, t: tape.Token) -> bool {
-	return (is_bin && (t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n >= 9)) || (!is_bin && t.n >= 19)
+float_exp_special :: #force_inline proc "contextless" (bits: u64) -> bool {
+	return (bits & 0x7FF0_0000_0000_0000) - 0x0010_0000_0000_0000 >= 0x7FE0_0000_0000_0000
+}
+
+@(private)
+float_may_need_exact_text :: #force_inline proc "contextless" (is_bin: bool, t: tape.Token, bits: u64) -> bool {
+	if is_bin {
+		return t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n >= 9 || float_exp_special(bits)
+	}
+	return t.n >= 17 || float_exp_special(bits)
 }
 
 @(private = "file")
@@ -430,25 +438,15 @@ canonical_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 
 	return 0
 }
 
-// Reports whether an RFC 8259 decimal number string has >17 significant digits (exceeding IEEE 754 f64
-// exact decimal precision) or is a >64-bit integer that must be kept as `NUM_TEXT` to avoid rounding.
-@(private)
-needs_exact_decimal :: proc "contextless" (raw: []u8) -> bool #no_bounds_check {
-	if len(raw) == 0 {
-		return false
-	}
-	i := 0
-	if raw[0] == '-' {
-		i = 1
-	}
+@(private = "file")
+has_over_15_sig_digits :: proc "contextless" (raw: []u8) -> bool #no_bounds_check {
 	sig := 0
 	started := false
-	for ; i < len(raw); i += 1 {
-		c := raw[i]
+	for c in raw {
 		if c == 'e' || c == 'E' {
 			break
 		}
-		if c == '.' {
+		if c == '-' || c == '.' {
 			continue
 		}
 		if c < '0' || c > '9' {
@@ -461,9 +459,47 @@ needs_exact_decimal :: proc "contextless" (raw: []u8) -> bool #no_bounds_check {
 			started = true
 		}
 		sig += 1
-		if sig >= 18 {
+		if sig > 15 {
 			return true
 		}
 	}
 	return false
+}
+
+// Reports whether storing valid RFC 8259 decimal `raw` as binary64 `bits` loses its exact decimal value
+// (e.g. underflow to ±0.0 like `1e-1010`, overflow to ±Inf, subnormal rounding, or >15-digit rounding).
+@(private, cold)
+float_loses_exact_decimal :: #force_no_inline proc "contextless" (raw: []u8, bits: u64) -> bool #no_bounds_check {
+	if len(raw) == 0 || !tape.is_json_number(raw) {
+		return false
+	}
+	if bits & 0x7FFF_FFFF_FFFF_FFFF == 0 {
+		for c in raw {
+			if c == 'e' || c == 'E' {
+				return false
+			}
+			if c >= '1' && c <= '9' {
+				return true
+			}
+		}
+		return false
+	}
+	exp := (bits >> 52) & 0x7FF
+	if exp == 0x7FF {
+		return true
+	}
+	if exp != 0 && !has_over_15_sig_digits(raw) {
+		return false
+	}
+	fbuf: [40]u8 = ---
+	fn, fok := spell.put_f64(&fbuf[0], transmute(f64)bits)
+	if !fok {
+		return true
+	}
+	da, oka := spell.decimal_parse(string(raw))
+	db, okb := spell.decimal_parse(string(fbuf[:fn]))
+	if !oka || !okb {
+		return true
+	}
+	return spell.decimal_compare(da, db) != 0
 }

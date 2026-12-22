@@ -237,10 +237,11 @@ ensure_typed_seen :: #force_no_inline proc(d: ^Differ, typed_seen: ^^[Class]map[
 }
 
 // Collects distinct members of objects `a` then `b` in text order into `d.scratch` in one pass, keying by semantic
-// `(Class, decoded text)` so e.g. YAML `1` and `"1"` stay distinct while `.Plain` and `.String` match cross-format.
+// `(Class, decoded text)` (or string text alone when `by_text` is true for RFC 6902 JSON Pointer paths) so e.g.
+// YAML `1` and `"1"` stay distinct in structural diffs while collapsing by each document's duplicate policy for patches.
 // Clones only keys decoded into the stack buffer.
 @(private, require_results)
-collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Object_Member, undecodable: bool, err: Error) {
+collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index, by_text := false) -> (res: []Object_Member, undecodable: bool, err: Error) {
 	nodes := [2]tape.Node_Index{a, b}
 	est := max(int(d.docs[0].nodes[a].spelling & tape.MAX_CHILDREN), int(d.docs[1].nodes[b].spelling & tape.MAX_CHILDREN))
 	members := make([dynamic]Object_Member, 0, est, d.scratch) or_return
@@ -279,7 +280,7 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 				val = val_node(vn)
 			}
 			tbl := &seen
-			if intrinsics.expect(kk != .String, false) {
+			if !by_text && intrinsics.expect(kk != .String, false) {
 				tbl = ensure_typed_seen(d, &typed_seen, kk) or_return
 			}
 			if idx, exists := tbl^[ks]; exists {
@@ -386,11 +387,20 @@ open_eq :: proc(d: ^Differ, stack: ^[dynamic]Eq_Frame, x, y: Val, depth: int, $S
 		if e1 != nil || p1 != .Found {
 			return false, false
 		}
+		if is_obj && d.patch_by_text && !ch_a.once {
+			tape.destroy_children(&ch_a)
+			return false, false
+		}
 		f.ca = ch_a
 	}
 	if len(y.group) == 0 && (!is_obj || (f.ca.fast != .Slow && !is_grouped(d.docs[SA]) && !is_grouped(d.docs[SB]))) {
 		ch_b, p2, e2 := tape.children(d.readers[SB], y.node, d.scratch)
 		if e2 != nil || p2 != .Found {
+			destroy_eq_frame(&f)
+			return false, false
+		}
+		if is_obj && d.patch_by_text && !ch_b.once {
+			tape.destroy_children(&ch_b)
 			destroy_eq_frame(&f)
 			return false, false
 		}
