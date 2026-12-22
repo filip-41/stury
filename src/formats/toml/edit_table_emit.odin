@@ -6,6 +6,154 @@ import "stury:lib/ops/edit"
 
 // Table reorder and member-insert splice emission for TOML 1.0 and 1.1.
 
+@(private = "file")
+toml_lazy_probe_insert_style :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, fr: Section_Frame, probed: ^edit.Sibling_Style, have_probed: ^bool) {
+	if have_probed^ {
+		return
+	}
+	probe_at := fr.span_hi
+	if c_lo, c_hi, cok := edit.node_byte_span(cx.doc, base_c); cok {
+		_ = c_lo
+		probe_at = c_hi
+	}
+	probed^ = edit.probe_sibling_style(cx.doc, toml_style_spec(cx), base_c, nil, nil, probe_at, probe_at, cx.allocator)
+	have_probed^ = true
+}
+
+@(private = "file")
+emit_toml_table_disjoint_reorder :: proc(
+	cx: ^Section_Cx,
+	base_c: tape.Node_Index,
+	d: ^edit.Container_Delta,
+	fr: Section_Frame,
+	members: []Toml_Table_Member,
+	allow_arr_owner: bool,
+	probed: ^edit.Sibling_Style,
+	have_probed: ^bool,
+) -> edit.Error {
+	// Collect owned ranges separately for non-section lines and `[section]` blocks so
+	// foreign `[other]` sections and foreign keys/comments between them stay byte-exact.
+	nonsec_ranges := make([dynamic]Member_Range, 0, len(members), cx.allocator) or_return
+	sec_ranges := make([dynamic]Member_Range, 0, len(members), cx.allocator) or_return
+	for m in members {
+		for r in m.ranges {
+			if r.is_section {
+				append(&sec_ranges, r) or_return
+			} else {
+				append(&nonsec_ranges, r) or_return
+			}
+		}
+	}
+	sort_ranges :: proc(rs: []Member_Range) {
+		for i in 1 ..< len(rs) {
+			cur := rs[i]
+			j := i
+			for j > 0 && rs[j - 1].lo > cur.lo {
+				rs[j] = rs[j - 1]
+				j -= 1
+			}
+			rs[j] = cur
+		}
+	}
+	sort_ranges(nonsec_ranges[:])
+	sort_ranges(sec_ranges[:])
+
+	_, found_sec := toml_table_insert_pos_ex(cx, fr.path_pref, fr.span_lo, fr.span_hi, allow_array = allow_arr_owner)
+	need_implicit_hdr := len(fr.dot_pref) == 0 && len(fr.path_pref) > 0 && !found_sec
+	emitted_implicit_hdr := false
+
+	// Build ordered texts for non-section items and section items separately.
+	nonsec_texts := make([dynamic][]u8, 0, len(d.order), cx.allocator) or_return
+	sec_texts := make([dynamic][]u8, 0, len(d.order), cx.allocator) or_return
+	for raw in d.order {
+		k := int(raw)
+		if k < len(members) {
+			for r in members[k].ranges {
+				chunk := cx.src[r.lo:r.hi]
+				if r.is_section {
+					append(&sec_texts, chunk) or_return
+				} else {
+					append(&nonsec_texts, chunk) or_return
+				}
+			}
+		} else {
+			ins := d.inserted_members[k - len(members)]
+			is_sec_ins := len(fr.dot_pref) == 0 && edit.node_kind(cx.ov, ins.value) == .Object
+			toml_lazy_probe_insert_style(cx, base_c, fr, probed, have_probed)
+			fb := toml_quote_style(probed^.quote)
+			ac := probed^.align_col if !is_sec_ins else 0
+			line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, fr.dot_pref, align_col = ac, fallback_style = fb) or_return
+			if is_sec_ins {
+				append(&sec_texts, line) or_return
+			} else {
+				append(&nonsec_texts, line) or_return
+			}
+		}
+	}
+
+	// Emit non-section items: if pure 1:1 count match, replace each slot in place (preserving floating comments between slots);
+	// otherwise delete old non-section slots and emit the reordered non-section block at `nonsec_ranges[0].lo` (or insert pos).
+	if len(nonsec_ranges) > 0 && len(nonsec_texts) == len(nonsec_ranges) && !need_implicit_hdr {
+		for r, i in nonsec_ranges {
+			edit.push_splice(cx.splices, r.lo, r.hi, nonsec_texts[i], base_c, full_rewalk = true, rewritten = true) or_return
+		}
+	} else if len(nonsec_texts) > 0 || len(nonsec_ranges) > 0 {
+		for r in nonsec_ranges {
+			edit.push_splice(cx.splices, r.lo, r.hi, base_node = base_c, full_rewalk = true) or_return
+		}
+		if len(nonsec_texts) > 0 {
+			ins_pos := nonsec_ranges[0].lo if len(nonsec_ranges) > 0 else (sec_ranges[0].lo if len(sec_ranges) > 0 else fr.span_hi)
+			nb := make([dynamic]u8, 0, 64, cx.allocator) or_return
+			if need_implicit_hdr {
+				if _, has_hdr := find_emitted_header(cx, fr.path_pref); !has_hdr {
+					append_toml_header(&nb, fr.out_path_pref, false, cx.eol) or_return
+					emitted_implicit_hdr = true
+				}
+			}
+			prev_no_nl := false
+			for txt in nonsec_texts {
+				if prev_no_nl {
+					append(&nb, cx.eol) or_return
+				}
+				append(&nb, ..txt) or_return
+				prev_no_nl = len(txt) > 0 && txt[len(txt) - 1] != '\n'
+			}
+			if prev_no_nl && ins_pos < u64(len(cx.src)) {
+				append(&nb, cx.eol) or_return
+			}
+			edit.push_splice(cx.splices, ins_pos, ins_pos, nb[:], base_c, full_rewalk = true, rewritten = true) or_return
+			if emitted_implicit_hdr {
+				record_emitted_header(cx, fr.path_pref, ins_pos, base_c, false) or_return
+			}
+		}
+	}
+
+	// Emit section items: per-slot in place when counts match, else delete old section ranges and insert at first section slot.
+	if len(sec_ranges) > 0 && len(sec_texts) == len(sec_ranges) {
+		for r, i in sec_ranges {
+			edit.push_splice(cx.splices, r.lo, r.hi, sec_texts[i], base_c, full_rewalk = true, rewritten = true) or_return
+		}
+	} else if len(sec_texts) > 0 || len(sec_ranges) > 0 {
+		for r in sec_ranges {
+			edit.push_splice(cx.splices, r.lo, r.hi, base_node = base_c, full_rewalk = true) or_return
+		}
+		if len(sec_texts) > 0 {
+			ins_pos := sec_ranges[0].lo if len(sec_ranges) > 0 else fr.span_hi
+			sb := make([dynamic]u8, 0, 64, cx.allocator) or_return
+			prev_no_nl := false
+			for txt in sec_texts {
+				if prev_no_nl {
+					append(&sb, cx.eol) or_return
+				}
+				append(&sb, ..txt) or_return
+				prev_no_nl = len(txt) > 0 && txt[len(txt) - 1] != '\n'
+			}
+			edit.push_splice(cx.splices, ins_pos, ins_pos, sb[:], base_c, full_rewalk = true, rewritten = true) or_return
+		}
+	}
+	return nil
+}
+
 @(private)
 emit_toml_table_reorder :: proc(
 	cx: ^Section_Cx,
@@ -45,6 +193,9 @@ emit_toml_table_reorder :: proc(
 		base_sort.by(spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
 	}
 	// O(S+R) two-pointer sweep over sections overlapping `[span_lo, span_hi)`.
+	probed: edit.Sibling_Style
+	have_probed := false
+	has_foreign := false
 	pi := 0
 	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
 		if sec.head_lo >= span_hi {
@@ -54,11 +205,18 @@ emit_toml_table_reorder :: proc(
 			pi += 1
 		}
 		if pi >= len(spans) || sec.head_lo < spans[pi][0] || sec.body_hi > spans[pi][1] {
-			return true, reflow_or_refuse(cx, "TOML table reorder spans a foreign section; pass reflow=true")
+			has_foreign = true
+			break
 		}
 	}
-	if toml_spans_have_foreign_gap(cx.src, spans) {
-		return true, reflow_or_refuse(cx, "TOML table reorder spans a foreign key or comment; pass reflow=true")
+	if !has_foreign && toml_spans_have_foreign_gap(cx.src, spans) {
+		has_foreign = true
+	}
+	if has_foreign {
+		if !cx.opts.reflow {
+			return true, edit.refuse(.Layout_Reflow_Needed, "TOML table reorder spans a foreign section or key; pass reflow=true")
+		}
+		return true, emit_toml_table_disjoint_reorder(cx, base_c, d, fr, members, allow_arr_owner, &probed, &have_probed)
 	}
 	_, found_sec := toml_table_insert_pos_ex(cx, fr.path_pref, fr.span_lo, fr.span_hi, allow_array = allow_arr_owner)
 	need_implicit_hdr := len(fr.dot_pref) == 0 && len(fr.path_pref) > 0 && !found_sec
@@ -112,7 +270,10 @@ emit_toml_table_reorder :: proc(
 						emitted_implicit_hdr = true
 					}
 				}
-				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, fr.dot_pref) or_return
+				toml_lazy_probe_insert_style(cx, base_c, fr, &probed, &have_probed)
+				fb := toml_quote_style(probed.quote)
+				ac := probed.align_col if !want_sec else 0
+				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, fr.dot_pref, align_col = ac, fallback_style = fb) or_return
 				append(&moves, edit.Move{text = line, written = true}) or_return
 			}
 		}
@@ -133,6 +294,8 @@ emit_toml_table_inserts :: proc(
 	members: []Toml_Table_Member,
 	allow_arr_owner: bool,
 ) -> edit.Error {
+	probed: edit.Sibling_Style
+	have_probed := false
 	if len(fr.dot_pref) == 0 {
 		ins_pos, found_sec := toml_table_insert_pos_ex(cx, fr.path_pref, fr.span_lo, fr.span_hi, allow_array = allow_arr_owner)
 		if !found_sec && len(fr.path_pref) > 0 {
@@ -161,7 +324,8 @@ emit_toml_table_inserts :: proc(
 						}
 						append_toml_header(&scalar_batch, fr.out_path_pref, false, cx.eol) or_return
 					}
-					line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "") or_return
+					toml_lazy_probe_insert_style(cx, base_c, fr, &probed, &have_probed)
+					line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "", align_col = probed.align_col, fallback_style = toml_quote_style(probed.quote)) or_return
 					append(&scalar_batch, ..line) or_return
 					delete(line, cx.allocator)
 				}
@@ -195,7 +359,14 @@ emit_toml_table_inserts :: proc(
 				}
 				_, has_bl := edit.preceded_by_blank_line(cx.src, pos, fr.span_lo)
 				lead_blank := is_obj_val && (emitted_any || (pos > 0 && !(pos == fr.span_lo && fr.span_lo == fr.span_hi) && !has_bl))
-				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "", lead_blank = lead_blank) or_return
+				fb := tape.Style.None
+				ac := 0
+				if !is_obj_val {
+					toml_lazy_probe_insert_style(cx, base_c, fr, &probed, &have_probed)
+					fb = toml_quote_style(probed.quote)
+					ac = probed.align_col
+				}
+				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "", lead_blank = lead_blank, align_col = ac, fallback_style = fb) or_return
 				append_toml_line_splice(cx, pos, line, base_c, end_insert = is_tail) or_return
 				emitted_any = true
 			}
@@ -224,7 +395,8 @@ emit_toml_table_inserts :: proc(
 			pos = members[ins.at].ranges[0].lo
 			is_tail = false
 		}
-		line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, fr.dot_pref) or_return
+		toml_lazy_probe_insert_style(cx, base_c, fr, &probed, &have_probed)
+		line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, fr.dot_pref, align_col = probed.align_col, fallback_style = toml_quote_style(probed.quote)) or_return
 		append_toml_line_splice(cx, pos, line, base_c, end_insert = is_tail) or_return
 	}
 	return nil

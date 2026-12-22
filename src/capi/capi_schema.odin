@@ -284,6 +284,9 @@ stury_schema_check :: proc "c" (
 	sink_ptr: ^schema_check.Sink
 	if want_json {
 		schema_check.sink_init(&sink, heap_alloc)
+		if max_errors > 0 {
+			sink.max_errors = int(min(u64(max_errors), u64(max(int))))
+		}
 		sink_ptr = &sink
 	}
 	defer if want_json { schema_check.sink_destroy(&sink) }

@@ -27,6 +27,8 @@ git config --global merge.stury.driver "stury merge --git %O %A %B --marker-size
 *.toml merge=stury
 *.xml merge=stury
 *.hcl merge=stury
+*.properties merge=stury
+*.lua merge=stury
 *.tf merge=stury
 *.tfvars merge=stury
 *.ini merge=stury

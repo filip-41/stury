@@ -252,6 +252,7 @@ Help_Topic_Entry :: struct {
 @(private, rodata)
 HELP_TOPICS := [?]Help_Topic_Entry{
 	{"jq", .Jq, true}, {"sql", .Sql, true}, {"sq", .Sq, true}, {"jsonpath", .Jsonpath, true}, {"xpath", .Xpath, true}, {"css", .Css, true},
+	{"formats", .Formats, true},
 	{"json", .Json, true}, {"jsonc", .Json, true}, {"json5", .Json, true}, {"json:jcs", .Json, false}, {"jcs", .Json, false},
 	{"ndjson", .Json, false}, {"jsonl", .Json, false}, {"json-seq", .Json, false}, {"jsonseq", .Json, false}, {"rfc7464", .Json, false},
 	{"csv", .Csv, true}, {"tsv", .Csv, false}, {"plain", .Csv, false}, {"dsv", .Csv, false},
@@ -262,6 +263,8 @@ HELP_TOPICS := [?]Help_Topic_Entry{
 	{"dotenv", .Dotenv, true}, {"env", .Dotenv, false},
 	{"ini", .Ini, true}, {"cfg", .Ini, false},
 	{"hcl", .Hcl, true}, {"tf", .Hcl, false}, {"tfvars", .Hcl, false}, {"hcl2", .Hcl, false},
+	{"properties", .Properties, true}, {"props", .Properties, false}, {"java-properties", .Properties, false},
+	{"lua", .Lua, true}, {"lua5.4", .Lua, false}, {"lua-config", .Lua, false},
 	{"cbor", .Cbor, true},
 	{"msgpack", .Msgpack, true}, {"mpk", .Msgpack, false},
 	{"columnar", .Columnar, true}, {"parquet", .Columnar, false}, {"arrow", .Columnar, false},
@@ -273,6 +276,18 @@ HELP_TOPICS := [?]Help_Topic_Entry{
 @(private = "file", rodata)
 CONFIG_ACTION_NAMES := [?]string{"schema"}
 
+@(private = "file")
+SUPPORTED_INPUT_FORMATS :: "json, jsonc, json5, ndjson, json-seq, csv, tsv, plain, yaml, toml, xml, html, dotenv, ini, hcl, properties, lua, cbor, msgpack, parquet, arrow, xlsx, ods, bstury"
+
+@(private, optimization_mode = "favor_size")
+unknown_format_err :: proc(val: string, a: runtime.Allocator, include_renderers := false) -> string {
+	if cand := suggest_format(val, include_renderers); cand != "" {
+		return fmt.aprintf("unknown format %q; did you mean %q?", val, cand, allocator = a)
+	}
+	extra := ", json:jcs, table, markdown" if include_renderers else ""
+	return fmt.aprintf("unknown format %q (supported: %s%s)", val, SUPPORTED_INPUT_FORMATS, extra, allocator = a)
+}
+
 @(private = "file", optimization_mode = "favor_size")
 parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, string) {
 	cands: [len(COMP_SCHEMA_VERBS)]string = ---
@@ -282,6 +297,9 @@ parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, st
 	}
 	joined, _ := strings.join(cands[:], ", ", a)
 	defer delete(joined, a)
+	if val == "check" {
+		return .None, fmt.aprintf("schema takes %s, not check; to validate data against a schema, use 'stury check --schema <schema> [file...]'", joined, allocator = a)
+	}
 	if cand := spell.did_you_mean(val, cands[:]); cand != "" {
 		return .None, fmt.aprintf("schema takes %s, not %s; did you mean %q?", joined, val, cand, allocator = a)
 	}
@@ -720,6 +738,7 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 	case "yes":                 o.yes = true
 	case "check":               o.check = true
 	case "canonical-jcs":       o.canonical_jcs = true
+	case "warn":                o.warn = true
 	case "reflow":              o.reflow = true
 	case "edit-anchors":        o.edit_anchors = true
 	case "overwrite-formulas":  o.overwrite_formulas = true
@@ -907,11 +926,7 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		}
 		sp, fr, ok := parse_format(val)
 		if !ok {
-			if cand := suggest_format(val, is_to); cand != "" {
-				return fmt.aprintf("unknown format %q; did you mean %q?", val, cand, allocator = a)
-			}
-			extra := ", json:jcs, table, markdown" if is_to else ""
-			return fmt.aprintf("unknown format %q (supported: json, jsonc, json5, ndjson, json-seq, csv, tsv, plain, yaml, toml, xml, html, dotenv, ini, hcl, cbor, msgpack, parquet, arrow, xlsx, ods, bstury%s)", val, extra, allocator = a)
+			return unknown_format_err(val, a, include_renderers = is_to)
 		}
 		if is_to {
 			o.has_to, o.to_spec, o.to_framing, o.to_name, o.to_render, o.to_jcs = true, sp, fr, val, .None, false
@@ -934,6 +949,10 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		case "count":      o.count = n
 		case "sample":     o.sample = n
 		}
+	case "depth":
+		n, ok := strconv.parse_int(val, 10)
+		if !ok || n < 1 || n > 32 { return strings.clone("--depth takes an integer in 1..32", a) }
+		o.sample_depth = n
 	case "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit":
 		n, ok := strconv.parse_u64_of_base(val, 10)
 		if !ok || n == 0 || ((name == "max-depth" || name == "max-nodes") && n > u64(max(u32))) {

@@ -20,6 +20,32 @@ analyze_row_demand_tree :: proc(demand: ^tape.Demand, tree: ^Schema_Tree, keep_c
 
 @(private)
 records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []bool = nil, all_cols := true) -> (ok: bool) {
+	return records_load_rg_impl(r, rgi, retire_prev, keep_cols, all_cols, nil, false)
+}
+
+@(private)
+records_load_rg_filtered :: proc(
+	r: ^Records,
+	rgi: int,
+	retire_prev: bool,
+	keep_cols: []bool,
+	all_cols: bool,
+	active_preds: []Resolved_Pred,
+	filter_rows: bool,
+) -> (ok: bool) {
+	return records_load_rg_impl(r, rgi, retire_prev, keep_cols, all_cols, active_preds, filter_rows)
+}
+
+@(private = "file")
+records_load_rg_impl :: proc(
+	r: ^Records,
+	rgi: int,
+	retire_prev: bool,
+	keep_cols: []bool,
+	all_cols: bool,
+	active_preds: []Resolved_Pred,
+	filter_rows: bool,
+) -> (ok: bool) {
 	if r.loaded_rg == rgi && build.keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		return true
 	}
@@ -76,10 +102,95 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 		}
 		reset_parquet_page_scratch(&r.page_scratch)
 		saw_date := false
+
+		use_mask := filter_rows && len(active_preds) > 0 && rg_rows > 0 && ncols > 0
+		row_mask: []bool
+		eval_done: [tape.MAX_PUSHED_PREDS]int = ---
+		n_eval_cols := 0
+		if use_mask {
+			if len(r.row_mask_buf) < rg_rows {
+				if merr := non_zero_resize(&r.row_mask_buf, rg_rows); merr != nil {
+					r.err, r.at = merr, .Done
+					return false
+				}
+			}
+			row_mask = r.row_mask_buf[:rg_rows]
+			rmask_active := false
+			for pi in 0 ..< len(active_preds) {
+				ci := active_preds[pi].col_idx
+				seen := false
+				for k in 0 ..< n_eval_cols {
+					if eval_done[k] == ci { seen = true; break }
+				}
+				if seen { continue }
+				eval_done[n_eval_cols] = ci
+				n_eval_cols += 1
+				clear(&r.pred_scratch_buf)
+				for pj in pi ..< len(active_preds) {
+					if active_preds[pj].col_idx == ci {
+						if _, aerr := append(&r.pred_scratch_buf, active_preds[pj].pred); aerr != nil {
+							r.err, r.at = aerr, .Done
+							return false
+						}
+					}
+				}
+				need_col := kept_n > 0 && (saved_keep == nil || saved_keep[ci])
+				cnodes: []tape.Node
+				if need_col {
+					cnerr: runtime.Allocator_Error
+					cnodes, cnerr = make([]tape.Node, rg_rows, r.alloc)
+					if cnerr != nil {
+						r.err, r.at = cnerr, .Done
+						return false
+					}
+					flat_cols[ci] = cnodes
+				}
+				lf := &r.tree.leaves[ci]
+				cc := &rg.columns[ci]
+				if verr := check_flat_chunk_num_values(cc, rg_rows); verr != nil {
+					r.err, r.at = verr, .Done
+					return false
+				}
+				flt := Page_Filter{preds = r.pred_scratch_buf[:], row_mask = row_mask, row_mask_active = rmask_active, skip_masked_nodes = true}
+				if derr := decode_chunk_pages(
+					r.src, lf.elem, cc, lf.max_def, lf.max_rep, rg_rows,
+					&slab, cnodes, nil, nil, lax_utf8, &tolerated, r.opts.budget, &r.steps, &r.page_scratch, r.alloc, &saw_date, &flt,
+				); derr != nil {
+					r.err, r.at = derr, .Done
+					return false
+				}
+				rmask_active = true
+				any_row := false
+				#no_bounds_check for m in row_mask {
+					if m { any_row = true; break }
+				}
+				if !any_row {
+					// Keep empty placeholders for kept non-eval columns; callers skip all rows via `cur_row_mask`.
+					r.cur_slab = slab[:]
+					slab = {}
+					r.cur_names = names
+					r.cur_keep_cols = saved_keep
+					r.cur_kept_count = kept_n
+					r.cur_kept_indices = saved_kept_indices
+					r.cur_flat_cols = flat_cols
+					r.cur_row_mask = row_mask
+					r.cur_tolerated = tolerated
+					r.cur_saw_date = saw_date
+					r.loaded_rg = rgi
+					return true
+				}
+			}
+		}
+
 		for &lf, ci in r.tree.leaves {
 			if kept_n == 0 || (saved_keep != nil && !saved_keep[ci]) {
 				continue
 			}
+			already := false
+			for k in 0 ..< n_eval_cols {
+				if eval_done[k] == ci { already = true; break }
+			}
+			if already { continue }
 			cnodes, cnerr := make([]tape.Node, rg_rows, r.alloc)
 			if cnerr != nil {
 				r.err, r.at = cnerr, .Done
@@ -91,9 +202,15 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 				r.err, r.at = verr, .Done
 				return false
 			}
+			flt_p: ^Page_Filter
+			flt: Page_Filter
+			if use_mask {
+				flt = Page_Filter{row_mask = row_mask, row_mask_active = true, skip_masked_nodes = true}
+				flt_p = &flt
+			}
 			if derr := decode_chunk_pages(
 				r.src, lf.elem, cc, lf.max_def, lf.max_rep, rg_rows,
-				&slab, cnodes, nil, nil, lax_utf8, &tolerated, r.opts.budget, &r.steps, &r.page_scratch, r.alloc, &saw_date,
+				&slab, cnodes, nil, nil, lax_utf8, &tolerated, r.opts.budget, &r.steps, &r.page_scratch, r.alloc, &saw_date, flt_p,
 			); derr != nil {
 				r.err, r.at = derr, .Done
 				return false
@@ -106,6 +223,7 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 		r.cur_kept_count = kept_n
 		r.cur_kept_indices = saved_kept_indices
 		r.cur_flat_cols = flat_cols
+		r.cur_row_mask = row_mask
 		r.cur_tolerated = tolerated
 		r.cur_saw_date = saw_date
 		r.loaded_rg = rgi

@@ -186,11 +186,18 @@ eval_value_number_text :: proc(h: ^Checker, l: ^rules.Leaf, raw: string, want_nu
 		nt, nown, nst := spell.normalize_decimal_text(txt, num_buf[:], h.scratch)
 		if nst != .Ok {
 			if nst == .Out_Of_Memory { h.fatal = .No_Memory; return {} }
+			nf, nf_ok := spell.number_nonfinite(txt)
+			if !nf_ok {
+				fails += {.Wrong_Kind}
+				if .Has_Enum in l.flags { fails += {.Not_A_Member} }
+				return fails
+			}
 			if !want_num && !want_int {
 				if .Has_Enum in l.flags { fails += {.Not_A_Member} }
 				return fails
 			}
-			return judge_non_finite(l, false, false, want_num)
+			fv := transmute(f64)nf.bits
+			return judge_non_finite(l, math.is_inf(fv, 1), math.is_inf(fv, -1), want_num)
 		}
 		txt, owned = nt, nown
 	}

@@ -1847,3 +1847,28 @@ test_xsd_ir_flags_and_type_registry_compile :: proc(t: ^testing.T) {
 		testing.expect(t, !rb.valid && rb.err.kind == .Wrong_Kind)
 	}
 }
+
+@(test)
+sink_max_errors_caps_retained_entries :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	br := mock.db_init()
+	num_node := mock.db_node(&br, mock.make_node({.Integer}))
+	m := [4]rules.Member{
+		{name = "a", node = num_node},
+		{name = "b", node = num_node},
+		{name = "c", node = num_node},
+		{name = "d", node = num_node},
+	}
+	br.d.root = mock.db_node(&br, mock.db_object(&br, {members = m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+	pr := mock.db_compile(t, &br); defer check.plan_destroy(&pr)
+
+	s: check.Sink
+	check.sink_init(&s)
+	defer check.sink_destroy(&s)
+	s.max_errors = 2
+	r := mock.check_text(`{"a":"x","b":"y","c":"z","d":"w"}`, &pr, sink = &s)
+	defer check.result_destroy(&r)
+	testing.expect(t, !r.valid)
+	testing.expect_value(t, len(s.entries), 2)
+}

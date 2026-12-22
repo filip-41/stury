@@ -240,6 +240,7 @@ session_make_exec_opts :: proc(
 		file_path            = opts.file_path,
 		stats                = opts.stats,
 		skip_budget_errors   = opts.skip_budget_errors,
+		cancel               = s.cancel,
 		allocator            = s.budget_alloc,
 	}
 
@@ -480,35 +481,30 @@ sql_par_limit_eligible :: proc(s: ^Query_Session, opts: Session_Exec_Options, ma
 
 @(private = "file")
 Sq_Origin_Scope :: struct {
-	s:         ^Query_Session,
-	prev_src:  []u8,
-	prev_fins: []engine.File_Input,
-	prev_fidx: int,
-	prev_has:  bool,
+	w:    ^Query_Worker,
+	prev: Sq_Exec_Origin,
 }
 
 @(private = "file")
-sq_origin_begin :: proc(s: ^Query_Session, src: []u8, finputs: []engine.File_Input, file_idx: int, eopts: ^engine.Exec_Options) -> (sc: Sq_Origin_Scope) {
-	sc = {s = s, prev_src = s.sq_exec_src, prev_fins = s.sq_exec_finputs, prev_fidx = s.sq_exec_file_idx, prev_has = s.sq_has_origin}
+sq_origin_begin :: proc(s: ^Query_Session, w: ^Query_Worker, src: []u8, finputs: []engine.File_Input, file_idx: int, eopts: ^engine.Exec_Options) -> (sc: Sq_Origin_Scope) {
 	// Prefix bytes must stay readable while workers resolve chunk-start line/column origins.
 	eopts.release_input = nil
 	eopts.release_input_ctx = nil
-	s.sq_exec_src = src
-	s.sq_exec_finputs = finputs
-	s.sq_exec_file_idx = file_idx
-	s.sq_has_origin = true
-	s.sq_exec_gen += 1
+	sc = {w = w, prev = w.sq_origin}
+	w.sq_origin = {
+		src      = src,
+		finputs  = finputs,
+		file_idx = file_idx,
+		gen      = intrinsics.atomic_add_explicit(&s.sq_exec_gen, 1, .Relaxed) + 1,
+		active   = true,
+	}
 	return sc
 }
 
 @(private = "file")
 sq_origin_end :: proc(sc: ^Sq_Origin_Scope) {
-	s := sc.s
-	if s == nil { return }
-	s.sq_exec_src = sc.prev_src
-	s.sq_exec_finputs = sc.prev_fins
-	s.sq_exec_file_idx = sc.prev_fidx
-	s.sq_has_origin = sc.prev_has
+	if sc.w == nil { return }
+	sc.w.sq_origin = sc.prev
 }
 
 // Executes a planned query over `src`.
@@ -559,7 +555,7 @@ session_execute_bytes :: proc(
 		eff_dec.framing != .Single && len(src) > 0
 	sq_scope: Sq_Origin_Scope
 	if sq_needs_origin {
-		sq_scope = sq_origin_begin(s, src, nil, opts.file_index, &eopts)
+		sq_scope = sq_origin_begin(s, worker, src, nil, opts.file_index, &eopts)
 	}
 	defer sq_origin_end(&sq_scope)
 	res = engine.execute(plan, &eff_dec, src, eopts)
@@ -628,7 +624,7 @@ session_execute_files :: proc(
 		(s.sq_prog.prog.uses_provenance || len(s.sq_prog.prog.pegs) > 0) && len(finputs) > 0
 	sq_scope: Sq_Origin_Scope
 	if sq_needs_origin {
-		sq_scope = sq_origin_begin(s, nil, finputs, -1, &eopts)
+		sq_scope = sq_origin_begin(s, worker, nil, finputs, -1, &eopts)
 	}
 	defer sq_origin_end(&sq_scope)
 	res = engine.execute_files(plan, finputs, eff_route, eopts)

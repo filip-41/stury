@@ -252,7 +252,7 @@ read_scalar_text :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index,
 
 @(private, require_results)
 dsv_cell_text :: #force_inline proc "contextless" (doc: ^tape.Document, t: tape.Node, not_held: bool) -> (s: string, ok: bool) {
-	if doc.format == nil || .Dsv_Text_Coerce not_in doc.format.caps {
+	if !tape.doc_dsv_text_coerce(doc) {
 		return "", false
 	}
 	if t.kind == .True { return "true", true }

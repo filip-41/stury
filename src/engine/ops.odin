@@ -11,7 +11,8 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
-import "stury:lib/core/bstury"
+import "stury:formats/lua"
+import "stury:formats/bstury"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 import diff "stury:lib/ops/diff"
@@ -24,6 +25,7 @@ import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
+import "stury:formats/properties"
 import "stury:render"
 import "stury:formats/sheet"
 import "stury:formats/toml"
@@ -66,6 +68,7 @@ sheet_lossy_extras :: proc(src: []u8, spec: Spec, allocator := context.allocator
 	return false, false
 }
 render_to :: render.write_to
+render_empty_header_to :: render.write_empty_header
 render_docs :: render.write_docs
 token_tape_start :: ops_write.token_tape_start
 token_tape_take :: ops_write.token_tape_take
@@ -91,7 +94,7 @@ dsv_writer_drop :: dsv.writer_drop
 dsv_writer_headed :: dsv.writer_headed
 
 @(private = "file")
-VERSION_DEFINE :: #config(STURY_VERSION, "0.5.0")
+VERSION_DEFINE :: #config(STURY_VERSION, "0.5.1")
 STURY_VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
 
 Diff_Arrays :: diff.Arrays
@@ -199,8 +202,10 @@ markup_hook :: proc(_: rawptr, doc: ^tape.Document) -> (css.Options, bool) {
 // XML element name validation and W3C XInclude 1.0 expansion re-exports for thin shells.
 xml_is_valid_name             :: xml.is_valid_name
 Xinclude_Load_Status          :: xml.Xinclude_Load_Status
+Xinclude_Span                 :: xml.Xinclude_Span
 Xinclude_Options              :: xml.Xinclude_Options
 expand_xinclude               :: xml.expand_xinclude
+destroy_xinclude_source_map   :: xml.destroy_xinclude_source_map
 DEFAULT_XINCLUDE_MAX_DEPTH    :: xml.DEFAULT_XINCLUDE_MAX_DEPTH
 DEFAULT_XINCLUDE_MAX_INCLUDES :: xml.DEFAULT_XINCLUDE_MAX_INCLUDES
 DEFAULT_XINCLUDE_MAX_BYTES    :: xml.DEFAULT_XINCLUDE_MAX_BYTES
@@ -264,6 +269,21 @@ validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := con
 }
 
 validate_jcs :: json.validate_jcs
+
+// Validates HTML collecting all WHATWG parse errors as warnings (`tape.Fault` slice on `allocator`).
+// Non-HTML specs return `is_html = false`. Option/encoding/UTF-8/budget/OOM errors remain hard errors.
+@(require_results)
+validate_html_warnings :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator, decompress := false) -> (warnings: []tape.Fault, is_html: bool, hard_err: tape.Error) {
+	hspec, ok := spec.(html.Spec)
+	if !ok {
+		return nil, false, nil
+	}
+	eff, owned, derr := maybe_decompress_opt(src, spec, opts, decompress, allocator)
+	if derr != nil { return nil, true, derr }
+	defer if owned { delete(eff, allocator) }
+	ws, herr := html.validate_all(eff, hspec, opts, {}, allocator)
+	return ws, true, herr
+}
 
 // Counts rows directly from columnar container metadata (Parquet footer / Arrow IPC batches)
 // without materializing row documents. Returns `supported = false` for non-columnar specs.
@@ -422,7 +442,9 @@ write_any :: proc(to_sink: bool, sink: io.Writer, doc: ^tape.Document, to: Spec,
 	case sheet.Spec:   return write_std(to_sink, sink, doc, target, opts, allocator, sheet.write, sheet.write_to)
 	case dotenv.Spec:  return write_std(to_sink, sink, doc, target, opts, allocator, dotenv.write, dotenv.write_to)
 	case ini.Spec:     return write_std(to_sink, sink, doc, target, opts, allocator, ini.write, ini.write_to)
-	case hcl.Spec:     return write_std(to_sink, sink, doc, target, opts, allocator, hcl.write, hcl.write_to)
+	case hcl.Spec:        return write_std(to_sink, sink, doc, target, opts, allocator, hcl.write, hcl.write_to)
+	case properties.Spec: return write_std(to_sink, sink, doc, target, opts, allocator, properties.write, properties.write_to)
+	case lua.Spec:        return write_std(to_sink, sink, doc, target, opts, allocator, lua.write, lua.write_to)
 	case bstury.Spec:
 		sopts := bstury.Save_Options{preserve_styles = true, preserve_archive = true}
 		if to_sink { d, e := bstury_write_to(sink, doc, target, opts, sopts, allocator); return nil, d, e }
@@ -624,7 +646,9 @@ unmarshal :: proc(
 	case sheet.Spec:   err = sheet.unmarshal(eff, target, s, read, opts, allocator)
 	case dotenv.Spec:  err = dotenv.unmarshal(eff, target, s, read, opts, allocator)
 	case ini.Spec:     err = ini.unmarshal(eff, target, s, read, opts, allocator)
-	case hcl.Spec:     err = hcl.unmarshal(eff, target, s, read, opts, allocator)
+	case hcl.Spec:        err = hcl.unmarshal(eff, target, s, read, opts, allocator)
+	case properties.Spec: err = properties.unmarshal(eff, target, s, read, opts, allocator)
+	case lua.Spec:        err = lua.unmarshal(eff, target, s, read, opts, allocator)
 	case bstury.Spec:  err = bstury_unmarshal(eff, target, s, read, opts, allocator)
 	case nil:          err = tape.Bad_Option{"spec"}
 	}
@@ -678,7 +702,9 @@ marshal_any :: proc(
 	case sheet.Spec:   return m_std(want_sink, sink, value, s, opts, plan, allocator, sheet.marshal, sheet.marshal_to)
 	case dotenv.Spec:  return m_std(want_sink, sink, value, s, opts, plan, allocator, dotenv.marshal, dotenv.marshal_to)
 	case ini.Spec:     return m_std(want_sink, sink, value, s, opts, plan, allocator, ini.marshal, ini.marshal_to)
-	case hcl.Spec:     return m_std(want_sink, sink, value, s, opts, plan, allocator, hcl.marshal, hcl.marshal_to)
+	case hcl.Spec:        return m_std(want_sink, sink, value, s, opts, plan, allocator, hcl.marshal, hcl.marshal_to)
+	case properties.Spec: return m_std(want_sink, sink, value, s, opts, plan, allocator, properties.marshal, properties.marshal_to)
+	case lua.Spec:        return m_std(want_sink, sink, value, s, opts, plan, allocator, lua.marshal, lua.marshal_to)
 	case bstury.Spec:  return m_std(want_sink, sink, value, s, opts, plan, allocator, bstury_marshal, bstury_marshal_to)
 	case nil:
 	}
@@ -830,7 +856,9 @@ check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := sc
 	case sheet.Spec:   return sheet.check(eff, plan, s, opts, sink, allocator)
 	case dotenv.Spec:  return dotenv.check(eff, plan, s, opts, sink, allocator)
 	case ini.Spec:     return ini.check(eff, plan, s, opts, sink, allocator)
-	case hcl.Spec:     return hcl.check(eff, plan, s, opts, sink, allocator)
+	case hcl.Spec:        return hcl.check(eff, plan, s, opts, sink, allocator)
+	case properties.Spec: return properties.check(eff, plan, s, opts, sink, allocator)
+	case lua.Spec:        return lua.check(eff, plan, s, opts, sink, allocator)
 	case bstury.Spec:  return bstury_check(eff, plan, s, opts, sink, allocator)
 	case nil:
 	}
@@ -983,7 +1011,9 @@ commit_same_family_any :: proc(want_doc: bool, ov: ^edit.Overlay, resolved: Spec
 	case sheet.Spec:   return commit_std(want_doc, ov, s, eff_opts, allocator, sheet.commit, sheet.commit_document)
 	case dotenv.Spec:  return commit_std(want_doc, ov, s, eff_opts, allocator, dotenv.commit, dotenv.commit_document)
 	case ini.Spec:     return commit_std(want_doc, ov, s, eff_opts, allocator, ini.commit, ini.commit_document)
-	case hcl.Spec:     return commit_std(want_doc, ov, s, eff_opts, allocator, hcl.commit, hcl.commit_document)
+	case hcl.Spec:        return commit_std(want_doc, ov, s, eff_opts, allocator, hcl.commit, hcl.commit_document)
+	case properties.Spec: return commit_std(want_doc, ov, s, eff_opts, allocator, properties.commit, properties.commit_document)
+	case lua.Spec:        return commit_std(want_doc, ov, s, eff_opts, allocator, lua.commit, lua.commit_document)
 	case bstury.Spec:  return bstury_commit_any(want_doc, ov, s, eff_opts, allocator)
 	case nil:
 	}
@@ -1032,7 +1062,9 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 	}
 
 	wopts := ops_write.Options{indent = eff_opts.indent, tab = eff_opts.tab}
-	if _, is_dotenv := resolved.(dotenv.Spec); is_dotenv {
+	_, is_dotenv := resolved.(dotenv.Spec)
+	_, is_props := resolved.(properties.Spec)
+	if is_dotenv || is_props {
 		wopts.indent = 0
 		wopts.tab = false
 	}

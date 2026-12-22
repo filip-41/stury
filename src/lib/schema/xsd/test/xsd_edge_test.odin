@@ -802,3 +802,57 @@ xsd_calendar_dedup_value_and_bare_leaf :: proc(t: ^testing.T) {
 		bad_v := check.check_value(rules.Value(string("2023-02-29")), &plan); defer check.result_destroy(&bad_v); testing.expect(t, !bad_v.valid)
 	}
 }
+
+@(test)
+xsd_attr_ns_qualification_and_sequence_wording :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// G154-F05: attributeFormDefault="qualified", form="unqualified", and global attr ref.
+	{
+		sch_src := `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:ex" attributeFormDefault="qualified" elementFormDefault="qualified">
+			<xs:attribute name="gattr" type="xs:string"/>
+			<xs:element name="r">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="a" type="xs:string"/>
+						<xs:element name="b" type="xs:string"/>
+					</xs:sequence>
+					<xs:attribute name="qattr" type="xs:string" use="required"/>
+					<xs:attribute name="uattr" type="xs:string" form="unqualified"/>
+					<xs:attribute ref="gattr"/>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`
+		c := must_compile_xsd(t, sch_src); defer destroy(c)
+
+		expect_xml_batch(t, c,
+			{`<p:r xmlns:p="urn:ex" p:qattr="1" uattr="2" p:gattr="3"><p:a>ok</p:a><p:b>ok</p:b></p:r>`},
+			{
+				`<p:r xmlns:p="urn:ex" qattr="1"><p:a>ok</p:a><p:b>ok</p:b></p:r>`,
+				`<p:r xmlns:p="urn:ex" p:qattr="1" p:uattr="2"><p:a>ok</p:a><p:b>ok</p:b></p:r>`,
+				`<p:r xmlns:p="urn:ex" p:qattr="1" gattr="3"><p:a>ok</p:a><p:b>ok</p:b></p:r>`,
+			},
+		)
+
+		// Sequence wording: missing required element & unexpected element.
+		d_miss, err_miss := xml.build(transmute([]u8)string(`<p:r xmlns:p="urn:ex" p:qattr="1"><p:a>ok</p:a></p:r>`), .Xml); defer tape.destroy(&d_miss)
+		testing.expect(t, err_miss == nil)
+		r_miss := check.check_document(&d_miss, &c.plan); defer check.result_destroy(&r_miss)
+		testing.expect(t, !r_miss.valid)
+		{
+			m, merr := check.error_message(r_miss.err); defer delete(m)
+			testing.expect(t, merr == nil)
+			testing.expectf(t, strings.contains(m, "missing required element"), "got %q", m)
+		}
+
+		d_extra, err_extra := xml.build(transmute([]u8)string(`<p:r xmlns:p="urn:ex" p:qattr="1"><p:a>ok</p:a><p:b>ok</p:b><p:a>dup</p:a></p:r>`), .Xml); defer tape.destroy(&d_extra)
+		testing.expect(t, err_extra == nil)
+		r_extra := check.check_document(&d_extra, &c.plan); defer check.result_destroy(&r_extra)
+		testing.expect(t, !r_extra.valid)
+		{
+			m, merr := check.error_message(r_extra.err); defer delete(m)
+			testing.expect(t, merr == nil)
+			testing.expectf(t, strings.contains(m, "unexpected element"), "got %q", m)
+		}
+	}
+}

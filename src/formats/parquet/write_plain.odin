@@ -189,7 +189,7 @@ read_node_bytes_fast :: #force_inline proc(
 	t := nodes[v]
 	if is_utf8 {
 		if t.kind != .String && t.kind != .Plain {
-			if doc.format != nil && .Dsv_Text_Coerce in doc.format.caps {
+			if tape.doc_dsv_text_coerce(doc) {
 				#partial switch t.kind {
 				case .True:   return "true", nil
 				case .False:  return "false", nil

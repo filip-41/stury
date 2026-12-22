@@ -20,7 +20,7 @@ table :: proc(out: ^write.Out, doc: ^tape.Document, target: ^tape.Format, cells:
 	holds := target.facts if d.comment != 0 else {}
 	tables: Cell_Tables
 	t := Table_Write{out = out, cells = cells, d = d, tables = &tables, native = doc.format != nil && doc.format.options == .Dsv, whole = .Held not_in doc.flags}
-	t.verbatim = verbatim && t.native && t.whole && .Tolerated not_in doc.flags
+	t.verbatim = verbatim && t.native && t.whole && doc.flags & {.Tolerated, .Synthetic_Src} == {}
 	t.translate = !t.verbatim && t.native && t.whole && !d.infer
 	init_cell_tables(&tables, cells, d)
 	return table_run(&t, doc, holds, opts, opts.sort_keys, allocator)

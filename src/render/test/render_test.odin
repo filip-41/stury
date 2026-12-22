@@ -750,3 +750,62 @@ render_short_resize_oom_does_not_segfault :: proc(t: ^testing.T) {
 		testing.expect_value(t, err2, write.Error(runtime.Allocator_Error.Out_Of_Memory))
 	}
 }
+
+@(test)
+render_write_empty_header_options :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	cols := [?]string{"z|b", "a"}
+	// Plain table (default, compact, sort_keys, no_header, max_width, color)
+	{
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		err := render.write_empty_header(strings.to_writer(&sb), cols[:], .Table, {})
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, strings.to_string(sb), "z|b  a\n---  -\n")
+	}
+	{
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		err := render.write_empty_header(strings.to_writer(&sb), cols[:], .Table, {sort_keys = true, compact = true})
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, strings.to_string(sb), "a  z|b\n")
+	}
+	{
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		err := render.write_empty_header(strings.to_writer(&sb), cols[:], .Table, {no_header = true})
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, strings.to_string(sb), "")
+	}
+	{
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		err := render.write_empty_header(strings.to_writer(&sb), cols[:], .Table, {color = true})
+		testing.expect_value(t, err, nil)
+		testing.expect(t, strings.contains(strings.to_string(sb), "\x1b["), strings.to_string(sb))
+	}
+	{
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		long_cols := [?]string{"very_long_header_one", "very_long_header_two"}
+		err := render.write_empty_header(strings.to_writer(&sb), long_cols[:], .Table, {max_width = 16})
+		testing.expect_value(t, err, nil)
+		testing.expect(t, strings.contains(strings.to_string(sb), "…"), strings.to_string(sb))
+	}
+	// Markdown pipe table (GFM escaping, sort_keys, compact, ignores no_header/color)
+	{
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		err := render.write_empty_header(strings.to_writer(&sb), cols[:], .Markdown, {no_header = true})
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, strings.to_string(sb), "| z\\|b | a   |\n| ---- | --- |\n")
+	}
+	{
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		err := render.write_empty_header(strings.to_writer(&sb), cols[:], .Markdown, {sort_keys = true, compact = true})
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, strings.to_string(sb), "| a | z\\|b |\n| --- | --- |\n")
+	}
+}

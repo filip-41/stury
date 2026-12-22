@@ -15,7 +15,7 @@
                                  │
          Operations (`src/lib/ops/*`) · Codecs (`src/lib/codec/*`)
                                  │
-      Core (`src/lib/core/tape`, `src/lib/core/hook`, `src/lib/core/docbuf`, `src/lib/core/bstury`)
+      Core (`src/lib/core/tape`, `src/lib/core/hook`, `src/lib/core/docbuf`, `src/formats/bstury`)
                                  │
   Base (`src/lib/base/kernel`, `spell`, `sort`, `regex`, `zstd`, `encoding`)
 ```
@@ -26,7 +26,7 @@
 - **Core (`src/lib/core/*`):** The narrow waist of the library. `tape` defines the 16-byte `Token` tape, `Document`, lazy line and object indexes, and demand tries for selective scanning. `hook` defines the streaming walk protocol (including optional `dropped`/`alike` fields on `.Columns` hooks) and memory budgets. `docbuf` holds shared document buffers. `bstury` implements the native `.bstury` canonical binary container for document persistence and interchange across every format. (`spell.Number` `.Wide` values store the known sign in bit 63, or `0` when unknown.)
 - **Operations (`src/lib/ops/*`) and Codecs (`src/lib/codec/*`):** Format neutral algorithms built over the tape and walk protocol: document building and selective scanning (`build`), serialization (`write`), lossless byte span splicing (`edit`), single pass typed unmarshaling and marshaling (`typed`), structural diffing (`diff`), and CSS selectors (`css`). Shared binary, config, and markup helpers live under `src/lib/codec/`.
 - **Query and Schema (`src/lib/query`, `src/lang/*`, `src/lib/schema/*`):** Shared ref counted query values (`lib/query`), query language frontends (`jq`, `jsonpath`, `sql`, `sq`, `xpath`, plus CSS selectors in `lib/ops/css`), and schema validation/inference/compatibility checking across JSON Schema, SQL DDL, and XSD/DTD.
-- **Formats (`src/formats/*`):** Fourteen independent packages (`json`, `yaml`, `toml`, `hcl`, `ini`, `dotenv`, `xml`, `html`, `dsv`, `cbor`, `msgpack`, `arrow`, `parquet`, `sheet`) implementing the core walk, build, write, and edit hooks. Importing a single format lets the linker dead strip the rest.
+- **Formats (`src/formats/*`):** Sixteen independent packages (`json`, `yaml`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua`, `xml`, `html`, `dsv`, `cbor`, `msgpack`, `arrow`, `parquet`, `sheet`) implementing the core walk, build, write, and edit hooks. Importing a single format lets the linker dead strip the rest.
 - **Engine and Shells (`src/engine`, `src/host`, `src/render`, `src/stury`, `src/capi`, `src/cli`):** Dynamic format routing, multi core execution (`host`), table and Markdown output (`render`), the Odin facade (`stury`), the C ABI (`capi`), and the CLI binary (`cli`).
 
 ## See also

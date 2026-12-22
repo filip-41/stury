@@ -193,3 +193,54 @@ xml_write_at_attr_guards_ns_and_facts :: proc(t: ^testing.T) {
 		testing.expect_value(t, xml.validate(out), tape.Error(nil))
 	}
 }
+
+@(test)
+heap_sheet_archive_and_html_scripting_survive_ext_remap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `materialize_attrs` on a doc with `.Heap` `sheet.archive` must transfer ownership cleanly without double-free.
+	{
+		src := `<r a="1">hi</r>`
+		doc, berr := xml.build(transmute([]u8)src)
+		testing.expect_value(t, berr, tape.Error(nil))
+		defer tape.destroy(&doc)
+		arch := make([]u8, 16, doc.allocator)
+		for i in 0 ..< len(arch) { arch[i] = u8(i + 1) }
+		ext_in := doc.ext^ if doc.ext != nil else tape.Doc_Ext{}
+		ext_in.sheet = tape.Sheet_Map{archive = arch, archive_mode = .Heap}
+		new_ext, herr := tape.ext_make(ext_in, doc.allocator)
+		testing.expect_value(t, herr, nil)
+		tape.destroy_ext(doc.ext, doc.allocator)
+		doc.ext = new_ext
+		testing.expect_value(t, write.materialize_attrs(&doc), tape.Error(nil))
+		testing.expect(t, doc.ext != nil && doc.ext.sheet.archive_mode == .Heap && len(doc.ext.sheet.archive) == 16)
+	}
+
+	// 2. `group_members` (`remap_ext`) preserves `Html_Ext.scripting`.
+	{
+		nodes := []tape.Node{
+			{kind = .Object, role = .Value, n = 5, spelling = 2},
+			{kind = .String, role = .Key, lo = 0, n = 1},
+			{kind = .String, role = .Value, lo = 1, n = 1},
+			{kind = .String, role = .Key, lo = 0, n = 1},
+			{kind = .String, role = .Value, lo = 2, n = 1},
+		}
+		ends := []tape.Html_End{{node = 0, end = 3}}
+		hext, herr := tape.ext_make(tape.Doc_Ext{format = tape.Html_Ext{ends = ends, scripting = true}}, context.allocator)
+		testing.expect_value(t, herr, nil)
+		defer tape.destroy_ext(hext, context.allocator)
+		hdoc := tape.Document{src = transmute([]u8)string("a12"), nodes = nodes, ext = hext}
+		res, gerr := write.group_members(&hdoc, {remap_ext = true}, context.allocator, context.allocator)
+		testing.expect_value(t, gerr, nil)
+		defer {
+			delete(res.nodes)
+			delete(res.facts)
+			delete(res.counts)
+			delete(res.new_to_old)
+			tape.destroy_ext(res.ext, context.allocator)
+		}
+		testing.expect(t, res.had_dup && res.ext != nil)
+		hm, ok := res.ext.format.(tape.Html_Ext)
+		testing.expect(t, ok && hm.scripting)
+	}
+}

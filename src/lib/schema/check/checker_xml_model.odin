@@ -71,6 +71,14 @@ resolve_xml_scalar :: #force_no_inline proc(
 
 	if !want_num && !want_int { return .String, raw, false }
 
+	if want_num && .Xsd_Decimal not_in l.flags {
+		switch s {
+		case "INF", "+INF": return .Number, "Inf", false
+		case "-INF":        return .Number, "-Inf", false
+		case "NaN":         return .Number, "NaN", false
+		}
+	}
+
 	// Optional leading `+` or `-` (W3C XSD numeric lexical forms).
 	neg := false
 	i := 0

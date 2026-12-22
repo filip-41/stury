@@ -596,7 +596,7 @@ build_single_headed_table :: proc(
 
 	ext, eerr := tape.make_tabular_ext(final_src, key_nodes, opts.dups, nrows, allocator, sm_ptr, seed = opts.seed)
 	if eerr != nil { return {}, eerr }
-	defer if err != nil { free(ext, allocator) }
+	defer if err != nil { tape.destroy_ext(ext, allocator) }
 
 	facts_slice := finalize_facts_slice(facts_dyn[:], allocator) or_return
 

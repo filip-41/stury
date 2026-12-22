@@ -87,6 +87,7 @@ Option_Flag :: enum u8 {
 	Dsv_Header,   // `opts.header` / `opts.grow_header` (mutually exclusive)
 	Node,         // non-zero `opts.node` (allowed by `write`, refused by `marshal` / `Writer`)
 	Jcs,          // `opts.jcs` (RFC 8785 JSON Canonicalization Scheme; JSON only)
+	Non_Finite,   // `opts.non_finite` (allow non-finite floats in JSON output; JSON `write` only)
 }
 
 Option_Flags :: bit_set[Option_Flag; u16]
@@ -110,7 +111,7 @@ check_options :: proc "contextless" (spec, max_spec: u8, opts: Options, allowed:
 				return tape.Bad_Option{"format"}
 			}
 		} else if .Xml_Format in allowed {
-			if x, ok := opts.format.(tape.Xml_Options); !ok || x.infer || x.arrays != .Auto {
+			if x, ok := opts.format.(tape.Xml_Options); !ok || x.infer || x.arrays != .Auto || x.transcoded {
 				return tape.Bad_Option{"format"}
 			}
 		} else if .Dsv_Format in allowed {
@@ -138,6 +139,9 @@ check_options :: proc "contextless" (spec, max_spec: u8, opts: Options, allowed:
 		return tape.Bad_Option{"options"}
 	}
 	if .Jcs not_in allowed && opts.jcs {
+		return tape.Bad_Option{"options"}
+	}
+	if .Non_Finite not_in allowed && opts.non_finite {
 		return tape.Bad_Option{"options"}
 	}
 	if opts.framing != .None {

@@ -209,14 +209,14 @@ is_parallel_topk :: proc(prog: ^Program) -> bool {
 	return off >= 0 && s.limit <= MAX_TOPK_HEAP && off <= MAX_TOPK_HEAP - s.limit
 }
 
-// Returns the fixed output column names when `prog` is a streaming multi-column SELECT whose items are
-// all explicit expressions with unique aliases (no `*` or `t.*`), allowing lock-free parallel CSV/TSV formatting.
+// Returns the fixed output column names when `prog` is a SELECT whose items are
+// all explicit expressions with unique aliases (no `*` or `t.*`).
 static_select_columns :: proc(prog: ^Program, alloc: runtime.Allocator) -> (cols: []string, ok: bool) {
-	if prog == nil || prog.stmt == nil || prog.exec_mode == .Pipeline {
+	if prog == nil || prog.stmt == nil {
 		return nil, false
 	}
 	s := prog.stmt
-	if len(s.items) < 2 || !s.select_aliases_unique {
+	if len(s.items) < 1 || !s.select_aliases_unique {
 		return nil, false
 	}
 	out, aerr := make([]string, len(s.items), alloc)
@@ -308,6 +308,8 @@ expr_safe_for_offset_skip :: proc(e: ^Expr, depth := 0) -> bool {
 	switch e.kind {
 	case .Literal:
 		return e.lit_num_raw == ""
+	case .Interval:
+		return true
 	case .Param:
 		return true
 	case .Path:

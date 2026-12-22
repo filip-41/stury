@@ -325,7 +325,7 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 		h.pool, h.owns_pool = nil, false
 	}
 	if h.xml_ext_owned && h.xml_ext != nil {
-		free(h.xml_ext, h.scratch)
+		tape.destroy_ext(h.xml_ext, h.scratch)
 		h.xml_ext, h.xml_ext_owned = nil, false
 	}
 	destroy_first_arena(h)

@@ -71,7 +71,7 @@ resolve_wide_tags :: proc(src: []u8, format: ^tape.Format, facts: []tape.Fact, e
 		from.tag_numbers = numbers[:k]
 		made := tape.ext_make(from, allocator) or_return
 		if ext^ != nil {
-			free(ext^, allocator)
+			tape.destroy_ext(ext^, allocator)
 		}
 		ext^ = made
 	}

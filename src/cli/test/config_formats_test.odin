@@ -203,4 +203,72 @@ cli_hcl_ini_dotenv_surgical_edit_and_reflow_gates :: proc(t: ^testing.T) {
 	expect_cli(t, {"fmt", "--from", "dotenv"}, stdin_text = env_dup, want_stdout = env_dup)
 	expect_cli(t, {"edit", "--from", "dotenv", `.C = "4"`}, stdin_text = env_dup, want_stdout = "# header comment\nexport A=1\nexport B=2\nA=3\nC=4\n")
 	expect_cli(t, {"edit", "--from", "dotenv", `to_entries | reverse | from_entries`}, stdin_text = "# hdr\n\nexport A=1\nB=2\n", want_stdout = "# hdr\n\nB=2\nexport A=1\n")
+
+	// 4. Java `.properties`: query, fmt, edit (including bare key), ascii-output, check, diff, inspect.
+	prop_src := "! app config\nserver.host : localhost\nflag\nuni = café\n"
+	expect_cli(t, {"--from", "properties", "-r", `."server.host"`}, stdin_text = prop_src, want_stdout = "localhost\n")
+	expect_cli(t, {"fmt", "--from", "properties", "--ascii-output"}, stdin_text = prop_src, stdout_contains = `caf\u00e9`)
+	expect_cli(t, {"edit", "--from", "properties", `.flag = "yes"`}, stdin_text = prop_src, stdout_contains = "flag=yes\n")
+	expect_cli(t, {"check", "--from", "properties"}, stdin_text = prop_src, want_code = 0)
+	expect_cli(t, {"inspect", "--from", "properties"}, stdin_text = prop_src, stdout_contains = `"format": "properties"`)
+
+	// 5. Data-only Lua 5.4: query, fmt (indent/tab/compact), edit (in-place + reflow), check, inspect.
+	lua_src := "-- hdr\nreturn {\n  host = 'localhost',\n  port = 8080,\n}\n"
+	expect_cli(t, {"--from", "lua", "-r", `.host`}, stdin_text = lua_src, want_stdout = "localhost\n")
+	expect_cli(t, {"fmt", "--from", "lua", "--tab"}, stdin_text = lua_src, stdout_contains = "\thost = 'localhost'")
+	expect_cli(t, {"edit", "--from", "lua", `.port = 9090`}, stdin_text = lua_src, want_stdout = "-- hdr\nreturn {\n  host = 'localhost',\n  port = 9090,\n}\n")
+	expect_cli(t, {"edit", "--from", "lua", "--reflow", `.extra = true`}, stdin_text = lua_src, stdout_contains = "extra = true")
+	expect_cli(t, {"check", "--from", "lua"}, stdin_text = "local x = 1\n", want_code = 5)
+	expect_cli(t, {"inspect", "--from", "lua"}, stdin_text = lua_src, stdout_contains = `"format": "lua"`)
+}
+
+@(test)
+cli_properties_and_lua_full_matrix :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// P0-1: CSV/TSV -> Lua works for even (2) and odd (3) column counts, both unsorted and sorted (`-S`).
+	csv_even := "a,b\n1,two\n3,four\n"
+	csv_odd  := "z,m,a\n1,2,3\n4,5,6\n"
+	Lua_Case :: struct { from, src, want_key: string }
+	for tc in ([?]Lua_Case{
+		{"csv", csv_even, `a = "1"`},
+		{"csv", csv_odd, `z = "1"`},
+		{"tsv", "a\tb\tc\n1\t2\t3\n", `b = "2"`},
+	}) {
+		expect_cli(t, {"fmt", "--from", tc.from, "--to", "lua"}, stdin_text = tc.src, stdout_contains = tc.want_key)
+		expect_cli(t, {"fmt", "--from", tc.from, "--to", "lua", "-S"}, stdin_text = tc.src, stdout_contains = tc.want_key)
+	}
+
+	// `--indent`/`--tab` refused for Java `.properties`.
+	expect_cli(t, {"fmt", "--from", "properties", "--indent", "4"}, stdin_text = "a=1\n", want_code = 2, stderr_contains = "--tab/--indent")
+	expect_cli(t, {"fmt", "--from", "properties", "--tab"}, stdin_text = "a=1\n", want_code = 2, stderr_contains = "--tab/--indent")
+	expect_cli(t, {"fmt", "--from", "json", "--to", "properties", "--indent", "2"}, stdin_text = `{"a":"1"}`, want_code = 2, stderr_contains = "--tab/--indent")
+
+	// File autodetect, diff, fmt -i, fmt --range, merge (surgical, no --reflow), schema infer/sample, write refusals.
+	p1 := write_tmp_str(t, dir, "a.properties", "! hdr\nhost = localhost\nport = 8080\n"); defer delete(p1)
+	p2 := write_tmp_str(t, dir, "b.properties", "! hdr\nhost = localhost\nport = 9090\n"); defer delete(p2)
+	p_theirs := write_tmp_str(t, dir, "t.properties", "! hdr\nhost = prod.local\nport = 8080\n"); defer delete(p_theirs)
+	expect_cli(t, {"diff", p1, p2}, want_code = 1, stdout_contains = "port")
+	expect_cli(t, {"fmt", "--range", "2:1-2:16", p1}, stdout_contains = "host=localhost")
+	expect_cli(t, {"merge", p1, p2, p_theirs}, stdout_contains = "port = 9090")
+	expect_cli(t, {"fmt", "-i", p1})
+	expect_cli(t, {"schema", "infer", p1}, stdout_contains = `"host"`)
+	expect_cli(t, {"--to", "properties", "."}, stdin_text = `{"nested":{"a":1}}`, want_code = 5)
+
+	l_base   := write_tmp_str(t, dir, "base.lua", "-- hdr\nreturn {\n  host = 'localhost',\n  port = 8080,\n}\n"); defer delete(l_base)
+	l_ours   := write_tmp_str(t, dir, "ours.lua", "-- hdr\nreturn {\n  host = 'localhost',\n  port = 9090,\n}\n"); defer delete(l_ours)
+	l_theirs := write_tmp_str(t, dir, "theirs.lua", "-- hdr\nreturn {\n  host = 'prod.local',\n  port = 8080,\n}\n"); defer delete(l_theirs)
+	expect_cli(t, {"diff", l_base, l_ours}, want_code = 1, stdout_contains = "port")
+	expect_cli(t, {"merge", l_base, l_ours, l_theirs}, want_stdout = "-- hdr\nreturn {\n  host = 'prod.local',\n  port = 9090,\n}\n")
+	expect_cli(t, {"fmt", "--range", "3:1-3:21", l_base}, stdout_contains = "host = 'localhost'")
+	expect_cli(t, {"fmt", "-i", l_base})
+	expect_cli(t, {"schema", "infer", l_base}, stdout_contains = `"port"`)
+
+	// `serve` smoke for both formats.
+	rpc := "{\"id\":1,\"op\":\"check\",\"from\":\"properties\",\"data\":\"a=1\\n\"}\n{\"id\":2,\"op\":\"check\",\"from\":\"lua\",\"data\":\"return {a=1}\"}\n"
+	rs := invoke_str({"serve", "--stdio"}, rpc); defer run_out_destroy(&rs)
+	testing.expect_value(t, rs.code, 0)
+	testing.expect(t, strings.contains(rs.stdout, `"id":1,"ok":true`), rs.stdout)
+	testing.expect(t, strings.contains(rs.stdout, `"id":2,"ok":true`), rs.stdout)
 }

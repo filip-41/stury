@@ -119,8 +119,8 @@ static stury_err_t test_set_int(stury_arena_t *a, stury_overlay_t *ov, const cha
 static void test_abi_layout(void) {
     CHECK_EQ_U64(STURY_VERSION_MAJOR, 0);
     CHECK_EQ_U64(STURY_VERSION_MINOR, 5);
-    CHECK_EQ_U64(STURY_VERSION_PATCH, 0);
-    CHECK(strcmp(STURY_VERSION_STRING, "0.5.0") == 0);
+    CHECK_EQ_U64(STURY_VERSION_PATCH, 1);
+    CHECK(strcmp(STURY_VERSION_STRING, "0.5.1") == 0);
     CHECK(stury_version() != NULL);
     CHECK(strcmp(stury_version(), STURY_VERSION_STRING) == 0);
 
@@ -210,6 +210,8 @@ static void test_arena_and_formats(void) {
     CHECK_EQ_U64(stury_format_by_name("xlsx", 4), STURY_FORMAT_XLSX);
     CHECK_EQ_U64(stury_format_by_name("ods", 3), STURY_FORMAT_ODS);
     CHECK_EQ_U64(stury_format_by_name("bstury", 6), STURY_FORMAT_BSTURY);
+    CHECK_EQ_U64(stury_format_by_name("properties", 10), STURY_FORMAT_PROPERTIES);
+    CHECK_EQ_U64(stury_format_by_name("lua", 3), STURY_FORMAT_LUA);
     CHECK_EQ_U64(stury_format_by_name("unknown_fmt", 11), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_by_name("", 0), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_by_name(NULL, 4), STURY_FORMAT_UNKNOWN);
@@ -224,6 +226,8 @@ static void test_arena_and_formats(void) {
     CHECK_EQ_U64(stury_format_of_path("book.xlsx", 9), STURY_FORMAT_XLSX);
     CHECK_EQ_U64(stury_format_of_path("calc.ods", 8), STURY_FORMAT_ODS);
     CHECK_EQ_U64(stury_format_of_path("snap.bstury", 11), STURY_FORMAT_BSTURY);
+    CHECK_EQ_U64(stury_format_of_path("app.properties", 14), STURY_FORMAT_PROPERTIES);
+    CHECK_EQ_U64(stury_format_of_path("config.lua", 10), STURY_FORMAT_LUA);
     CHECK_EQ_U64(stury_format_of_path("noext", 5), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_of_path(NULL, 5), STURY_FORMAT_UNKNOWN);
 
@@ -258,6 +262,61 @@ static void test_arena_and_formats(void) {
         CHECK((jsonc_facts & STURY_FACTS_COMMENTS) != 0);
         CHECK_EQ_U64(json_facts, 0);
         CHECK_EQ_U64(stury_format_caps(STURY_FORMAT_UNKNOWN), 0);
+    }
+
+    /* Validate / build / write / edit smoke for Java .properties and Lua */
+    {
+        stury_arena_t *a = stury_arena_new();
+        const char *prop_in = "! app\nserver.host = localhost\nflag\n";
+        const char *lua_in = "-- lua\nreturn {\n  host = 'localhost',\n  port = 8080,\n}\n";
+        stury_doc_t *pdoc = NULL;
+        stury_doc_t *ldoc = NULL;
+        uint8_t *out_p = NULL;
+        size_t out_n = 0;
+
+        CHECK(stury_validate(a, u8_ptr(prop_in), strlen(prop_in), STURY_FORMAT_PROPERTIES, NULL).code == STURY_OK);
+        CHECK(stury_build(a, u8_ptr(prop_in), strlen(prop_in), STURY_FORMAT_PROPERTIES, NULL, &pdoc).code == STURY_OK);
+        if (pdoc != NULL) {
+            CHECK(stury_write(a, pdoc, STURY_FORMAT_PROPERTIES, NULL, &out_p, &out_n, NULL).code == STURY_OK);
+            if (out_p != NULL) {
+                CHECK(stury_validate(a, out_p, out_n, STURY_FORMAT_PROPERTIES, NULL).code == STURY_OK);
+            }
+            stury_overlay_t *ov = NULL;
+            CHECK(stury_overlay_new(a, pdoc, &ov).code == STURY_OK);
+            if (ov != NULL) {
+                uint8_t *ep = NULL;
+                size_t en = 0;
+                CHECK(stury_overlay_set_json(a, ov, "/flag", 5, u8_ptr("\"yes\""), 5).code == STURY_OK);
+                CHECK(stury_overlay_commit(a, ov, STURY_FORMAT_PROPERTIES, 0, &ep, &en, NULL).code == STURY_OK);
+                stury_overlay_free(ov);
+            }
+            stury_doc_free(pdoc);
+        }
+
+        out_p = NULL;
+        out_n = 0;
+        CHECK(stury_validate(a, u8_ptr(lua_in), strlen(lua_in), STURY_FORMAT_LUA, NULL).code == STURY_OK);
+        CHECK(stury_validate(a, u8_ptr("local x = 1"), 11, STURY_FORMAT_LUA, NULL).code != STURY_OK);
+        CHECK(stury_build(a, u8_ptr(lua_in), strlen(lua_in), STURY_FORMAT_LUA, NULL, &ldoc).code == STURY_OK);
+        if (ldoc != NULL) {
+            CHECK(stury_write(a, ldoc, STURY_FORMAT_LUA, NULL, &out_p, &out_n, NULL).code == STURY_OK);
+            if (out_p != NULL) {
+                CHECK(stury_validate(a, out_p, out_n, STURY_FORMAT_LUA, NULL).code == STURY_OK);
+            }
+            stury_overlay_t *lov = NULL;
+            CHECK(stury_overlay_new(a, ldoc, &lov).code == STURY_OK);
+            if (lov != NULL) {
+                uint8_t *ep = NULL;
+                size_t en = 0;
+                CHECK(stury_overlay_set_json(a, lov, "/port", 5, u8_ptr("9090"), 4).code == STURY_OK);
+                CHECK(stury_overlay_set_json(a, lov, "/tls", 4, u8_ptr("true"), 4).code == STURY_OK);
+                CHECK(stury_overlay_commit(a, lov, STURY_FORMAT_LUA, 0, &ep, &en, NULL).code == STURY_OK);
+                CHECK(ep != NULL && bytes_contains(ep, en, "port = 9090") && bytes_contains(ep, en, "tls = true"));
+                stury_overlay_free(lov);
+            }
+            stury_doc_free(ldoc);
+        }
+        stury_arena_free(a);
         CHECK_EQ_U64(stury_format_facts(STURY_FORMAT_UNKNOWN), 0);
     }
 }
@@ -1882,6 +1941,75 @@ static void test_extended_api(void) {
     stury_arena_free(a);
 }
 
+static bool null_zero_noop_emit(void *ctx, const uint8_t *bytes, size_t len) {
+    (void)ctx; (void)bytes; (void)len;
+    return true;
+}
+
+static bool null_zero_el_insert(void *ctx, stury_html_el_t *el) {
+    int *ok = (int *)ctx;
+    stury_err_t err = stury_html_el_insert(el, STURY_HTML_POS_BEFORE, NULL, 0, false);
+    if (err.code == STURY_OK) *ok = 1;
+    return err.code == STURY_OK;
+}
+
+static bool null_zero_noop_text(void *ctx, stury_html_text_t *tc) {
+    (void)ctx; (void)tc;
+    return true;
+}
+
+static void test_null_zero_buffer_contract(void) {
+    stury_arena_t *a = stury_arena_new();
+    stury_schema_t *sc = NULL;
+    stury_schema_t *sc_bad = NULL;
+    stury_query_t *jq_prog = NULL;
+    stury_query_t *jq_bad = NULL;
+    stury_query_t *sql_no_main = NULL;
+    stury_html_rewriter_t *rw = NULL;
+    stury_doc_t *doc = NULL;
+    stury_zstd_dict_t *dict = NULL;
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    bool valid = false;
+    int insert_ok = 0;
+
+    CHECK(a != NULL);
+    CHECK_EQ_U64(stury_schema_compile(a, u8_ptr("{\"type\":\"object\"}"), 17, STURY_SCHEMA_JSON, &sc).code, STURY_OK);
+    CHECK_EQ_U64(stury_query_compile(a, ".", 1, STURY_QUERY_JQ, &jq_prog).code, STURY_OK);
+    CHECK_EQ_U64(stury_query_compile(a, "SELECT 1 AS x", 13, STURY_QUERY_SQL, &sql_no_main).code, STURY_OK);
+    CHECK_EQ_U64(stury_html_rewriter_new(a, NULL, null_zero_noop_emit, NULL, &rw).code, STURY_OK);
+
+    CHECK_EQ_U64(stury_validate(a, NULL, 0, STURY_FORMAT_JSON, NULL).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_build(a, NULL, 0, STURY_FORMAT_JSON, NULL, &doc).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_inspect(a, NULL, 0, STURY_FORMAT_JSON, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_fmt_range(a, NULL, 0, STURY_FORMAT_JSON, 1, 1, 1, 1, NULL, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_schema_compile(a, NULL, 0, STURY_SCHEMA_JSON, &sc_bad).code, STURY_ERR_INVALID_ARG);
+    CHECK(sc_bad == NULL);
+    CHECK_EQ_U64(stury_schema_check(a, sc, NULL, 0, STURY_FORMAT_JSON, NULL, 0, &valid, NULL, NULL).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_query_compile(a, NULL, 0, STURY_QUERY_JQ, &jq_bad).code, STURY_ERR_INVALID_ARG);
+    CHECK(jq_bad == NULL);
+    CHECK_EQ_U64(stury_query_eval(a, jq_prog, NULL, 0, STURY_FORMAT_JSON, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_query_eval(a, sql_no_main, NULL, 0, STURY_FORMAT_JSON, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_query_eval(a, sql_no_main, NULL, 0, STURY_FORMAT_UNKNOWN, NULL, null_zero_noop_emit, NULL).code, STURY_OK);
+    CHECK_EQ_U64(stury_zstd_dict_new(NULL, 0, &dict).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_zstd_compress(a, NULL, 0, 0, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_zstd_decompress(a, NULL, 0, NULL, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_html_rewriter_on_element(a, rw, NULL, 0, null_zero_el_insert, &insert_ok).code, STURY_ERR_INVALID_ARG);
+    CHECK_EQ_U64(stury_html_rewriter_on_text(a, rw, NULL, 0, null_zero_noop_text, NULL).code, STURY_ERR_INVALID_ARG);
+
+    CHECK_EQ_U64(stury_html_rewriter_on_element(a, rw, "div", 3, null_zero_el_insert, &insert_ok).code, STURY_OK);
+    CHECK_EQ_U64(stury_html_rewriter_write(a, rw, NULL, 0).code, STURY_OK);
+    CHECK_EQ_U64(stury_html_rewriter_write(a, rw, u8_ptr("<div>ok</div>"), 13).code, STURY_OK);
+    CHECK_EQ_U64(stury_html_rewriter_end(a, rw).code, STURY_OK);
+    CHECK_EQ_U64((uint64_t)insert_ok, 1u);
+
+    stury_html_rewriter_free(rw);
+    stury_query_free(sql_no_main);
+    stury_query_free(jq_prog);
+    stury_schema_free(sc);
+    stury_arena_free(a);
+}
+
 int main(void) {
     test_abi_layout();
     test_arena_and_formats();
@@ -1896,6 +2024,7 @@ int main(void) {
     test_zstd_capi();
     test_fmt_range();
     test_extended_api();
+    test_null_zero_buffer_contract();
 
     if (g_failures > 0) {
         fprintf(stderr, "c_consumer_test: %d/%d checks FAILED\n", g_failures, g_checks);

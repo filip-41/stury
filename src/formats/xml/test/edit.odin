@@ -653,3 +653,16 @@ xml_edit_grouped_replace_drops_stale_attrs_and_fact_only_cdata :: proc(t: ^testi
 		testing.expect_value(t, edit.set(ov, ha, edit.val_array({ex, ey})), nil)
 	})
 }
+
+@(test)
+xml_edit_preserves_numeric_entity_spellings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	testkit.expect_edit(t, XML_EDIT_OPS, `<p>a&#8212;b</p>`, `<p>x&#8212;y &amp; z</p>`, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		hp, _ := edit.handle_for_base(ov, xml_node(doc, "p"))
+		testing.expect_value(t, edit.set(ov, hp, edit.val_string("x\u2014y & z")), nil)
+	})
+	testkit.expect_edit(t, XML_EDIT_OPS, `<p>a&#x2014;b</p>`, `<p>hello&#x2014;world</p>`, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		hp, _ := edit.handle_for_base(ov, xml_node(doc, "p"))
+		testing.expect_value(t, edit.set(ov, hp, edit.val_string("hello\u2014world")), nil)
+	})
+}

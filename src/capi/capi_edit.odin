@@ -213,9 +213,6 @@ stury_overlay_set_json :: proc "c" (
 	steps, owned, _, perr := resolve_overlay_pointer(ov, pointer, pointer_len, false, alloc)
 	if perr.code != .Ok { return perr }
 	defer free_pointer_steps(steps, &owned, alloc)
-	if json == nil && json_len == 0 {
-		return err_static(.Invalid_Arg, "null JSON buffer")
-	}
 	json_bytes, jok := c_bytes(json, json_len)
 	if !jok {
 		return err_static(.Invalid_Arg, "invalid JSON buffer or length")

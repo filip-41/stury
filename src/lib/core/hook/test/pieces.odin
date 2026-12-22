@@ -382,3 +382,52 @@ piece_path_reuse_and_edge_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.open[0], tape.Step(tape.Name("alpha")))
 	testing.expect_value(t, p.open[2], tape.Step(tape.Name("beta")))
 }
+
+@(test)
+piece_decode_key_reports_failure_and_preserves_static_text :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	decode_fail_or_static :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+		if tok.kind == .True {
+			return "true", true
+		}
+		return "", false
+	}
+	fmt := tape.Format{
+		name   = "test-decode",
+		decode = decode_fail_or_static,
+		room   = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return 0 },
+	}
+	src := transmute([]u8)string("x")
+
+	// Decode failure (`ok == false`) returns `.Out_Of_Memory` instead of silently emitting `""`.
+	{
+		p: tape.Pieces
+		p.allocator = context.allocator
+		defer tape.destroy(&p)
+		s, serr := hook.piece_state(&p, hook.Piece_State)
+		testing.expect_value(t, serr, nil)
+		s.opened.allocator = p.allocator
+		s.names.allocator = p.allocator
+		_, aerr := append(&s.opened, hook.Open_Level{key = {lo = 0, n = 1, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE}, name = -1, object = true})
+		testing.expect_value(t, aerr, nil)
+		testing.expect_value(t, hook.piece_path(&p, src, &fmt), runtime.Allocator_Error.Out_Of_Memory)
+	}
+
+	// Non-string key with `room == 0` whose static decoded text exceeds `key.n` preserves `"true"`.
+	{
+		p: tape.Pieces
+		p.allocator = context.allocator
+		defer tape.destroy(&p)
+		s, serr := hook.piece_state(&p, hook.Piece_State)
+		testing.expect_value(t, serr, nil)
+		s.opened.allocator = p.allocator
+		s.names.allocator = p.allocator
+		_, aerr := append(&s.opened, hook.Open_Level{key = {lo = 0, n = 1, kind = .True, role = .Key, spelling = tape.SPELLING_DECODE}, name = -1, object = true})
+		testing.expect_value(t, aerr, nil)
+		testing.expect_value(t, hook.piece_path(&p, src, &fmt), nil)
+		testing.expect_value(t, len(p.open), 1)
+		testing.expect_value(t, p.open[0], tape.Step(tape.Name("true")))
+	}
+}

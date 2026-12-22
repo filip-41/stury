@@ -13,13 +13,17 @@ import "stury:lib/ops/build"
 
 @(private)
 Parquet_Page_Scratch :: struct {
-	slab:       [dynamic]u8,
-	decomp_buf: [dynamic]u8,
-	def_buf:    [dynamic]u32,
-	rep_buf:    [dynamic]u32,
-	idx_buf:    [dynamic]u32,
+	slab:            [dynamic]u8,
+	decomp_buf:      [dynamic]u8,
+	def_buf:         [dynamic]u32,
+	rep_buf:         [dynamic]u32,
+	idx_buf:         [dynamic]u32,
 	i64_buf:         [dynamic]i64,
+	tmp_buf:         [dynamic]u8,
 	pred_page_nodes: [dynamic]tape.Node,
+	dict_nodes:      [dynamic]tape.Node,
+	dict_pass:       [dynamic]bool,
+	pass_scratch:    [dynamic]bool,
 	zdec:            zstd.Decoder,
 }
 
@@ -31,7 +35,11 @@ init_parquet_page_scratch :: proc(s: ^Parquet_Page_Scratch, backing: runtime.All
 	s.rep_buf.allocator = backing
 	s.idx_buf.allocator = backing
 	s.i64_buf.allocator = backing
+	s.tmp_buf.allocator = backing
 	s.pred_page_nodes.allocator = backing
+	s.dict_nodes.allocator = backing
+	s.dict_pass.allocator = backing
+	s.pass_scratch.allocator = backing
 	s.zdec.allocator = backing
 }
 
@@ -43,7 +51,11 @@ reset_parquet_page_scratch :: proc(s: ^Parquet_Page_Scratch) {
 	build.reset_buf_capped(&s.rep_buf, 256 << 10)
 	build.reset_buf_capped(&s.idx_buf, 512 << 10)
 	build.reset_buf_capped(&s.i64_buf)
+	build.reset_buf_capped(&s.tmp_buf)
 	build.reset_buf_capped(&s.pred_page_nodes)
+	build.reset_buf_capped(&s.dict_nodes)
+	build.reset_buf_capped(&s.dict_pass)
+	build.reset_buf_capped(&s.pass_scratch)
 }
 
 @(private)
@@ -54,7 +66,11 @@ destroy_parquet_page_scratch :: proc(s: ^Parquet_Page_Scratch) {
 	delete(s.rep_buf)
 	delete(s.idx_buf)
 	delete(s.i64_buf)
+	delete(s.tmp_buf)
 	delete(s.pred_page_nodes)
+	delete(s.dict_nodes)
+	delete(s.dict_pass)
+	delete(s.pass_scratch)
 	zstd.decoder_destroy(&s.zdec)
 }
 

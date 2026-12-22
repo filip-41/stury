@@ -27,6 +27,8 @@ MEMO_MASK         :: MEMO_SLOTS - 1
 @(private)
 DEFAULT_MAX_DEPTH :: 16_384
 @(private)
+DEFAULT_MAX_STEPS :: u64(10_000_000)
+@(private)
 STEP_CHUNK        :: 256
 @(private = "file")
 KEEP_BYTES        :: 1 << 20 // scratch buffers grown past 1 MiB are freed by `scratch_trim`
@@ -112,6 +114,7 @@ Rune_Range :: struct {
 Char_Class :: struct {
 	ascii:   [2]u64,       // bitmap for ASCII bytes 0..127
 	ranges:  []Rune_Range, // non-ASCII rune ranges (>= 0x80)
+	raw:     string,       // source spelling including `[` and `]` for diagnostics
 	negated: bool,
 }
 
@@ -134,6 +137,11 @@ Entry_Capture :: struct {
 	offset: int,
 }
 
+Warning :: struct {
+	message:           string,
+	offset, line, col: int,
+}
+
 // Immutable compiled PEG program. All slices live in `arena`; call `destroy_program` to release.
 Program :: struct {
 	arena:      mem.Dynamic_Arena,
@@ -146,6 +154,7 @@ Program :: struct {
 	consts:     []Const_Val,
 	rules:      []Rule_Info,
 	captures:   []Entry_Capture,
+	warnings:   []Warning,
 	entry_rule: u16,
 	skip_rule:  u16,
 	skip_pc:    i32, // PC of compiled `%skip` repetition helper ending in `End`, or -1
@@ -154,7 +163,7 @@ Program :: struct {
 }
 
 Limits :: struct {
-	max_steps:      u64,  // 0 = unlimited
+	max_steps:      u64,  // 0 = DEFAULT_MAX_STEPS
 	max_depth:      int,  // 0 = DEFAULT_MAX_DEPTH
 	max_events:     int,  // 0 = unlimited
 	max_memo_bytes: int,  // 0 = DEFAULT_MEMO_BYTES, < 0 = disabled
@@ -184,6 +193,11 @@ Run_Result :: struct {
 	furthest_pos:  int,
 	furthest_rule: u16,
 	steps_used:    u64,
+	// Cold failure diagnostic set at `furthest_pos`.
+	expected_pcs:  [8]i32,
+	expected_len:  u8,
+	expected_eof:  bool,
+	expected_more: bool,
 }
 
 // Direct-mapped packrat cache entry.
@@ -381,4 +395,137 @@ coerce_valid :: proc "contextless" (text: string, kind: Coerce_Kind) -> bool {
 		return (num.kind == .Int || num.kind == .Uint) if kind == .Int else true
 	}
 	return false
+}
+
+@(private = "file")
+fmt_buf_str :: proc "contextless" (buf: []u8, n: ^int, s: string) -> bool {
+	if len(s) > len(buf) - n^ { return false }
+	copy(buf[n^:], s)
+	n^ += len(s)
+	return true
+}
+
+@(private = "file")
+fmt_buf_byte :: proc "contextless" (buf: []u8, n: ^int, b: u8) -> bool {
+	if n^ >= len(buf) { return false }
+	buf[n^] = b
+	n^ += 1
+	return true
+}
+
+@(private = "file")
+fmt_escaped_byte :: proc "contextless" (buf: []u8, n: ^int, b: u8) -> bool {
+	switch b {
+	case '\n': return fmt_buf_str(buf, n, `\n`)
+	case '\r': return fmt_buf_str(buf, n, `\r`)
+	case '\t': return fmt_buf_str(buf, n, `\t`)
+	case '\'': return fmt_buf_str(buf, n, `\'`)
+	case '\\': return fmt_buf_str(buf, n, `\\`)
+	}
+	if b >= 0x20 && b < 0x7f { return fmt_buf_byte(buf, n, b) }
+	hex := "0123456789abcdef"
+	tmp := [4]u8{'\\', 'x', hex[b >> 4], hex[b & 0xf]}
+	return fmt_buf_str(buf, n, string(tmp[:]))
+}
+
+@(private = "file")
+format_expected_pc :: proc "contextless" (tmp: []u8, p: ^Program, pc: i32) -> (string, bool) {
+	if p == nil || pc < 0 || int(pc) >= len(p.insts) { return "", false }
+	inst := p.insts[pc]
+	n := 0
+	#partial switch inst.op {
+	case .Test_Char:
+		if int(pc) + 2 < len(p.insts) && p.insts[pc + 1].op == .Choice {
+			q := int(pc) + 2
+			for q < len(p.insts) && (p.insts[q].op == .Cap_Start || p.insts[q].op == .Emit) { q += 1 }
+			if q < len(p.insts) && p.insts[q].op == .Span {
+				sp := p.insts[q]
+				lo := int(sp.a)
+				if lo >= 0 && lo < len(p.bytes) && p.bytes[lo] == u8(inst.a) {
+					return format_expected_pc(tmp, p, i32(q))
+				}
+			}
+		}
+		if !fmt_buf_byte(tmp, &n, '\'') || !fmt_escaped_byte(tmp, &n, u8(inst.a)) || !fmt_buf_byte(tmp, &n, '\'') { return "", false }
+		return string(tmp[:n]), true
+	case .Char:
+		if !fmt_buf_byte(tmp, &n, '\'') || !fmt_escaped_byte(tmp, &n, u8(inst.a)) || !fmt_buf_byte(tmp, &n, '\'') { return "", false }
+		return string(tmp[:n]), true
+	case .Span:
+		lo := int(inst.a)
+		hi := lo + int(inst.b)
+		if lo < 0 || hi > len(p.bytes) || hi <= lo { return "", false }
+		s := p.bytes[lo:hi]
+		if !fmt_buf_byte(tmp, &n, '\'') { return "", false }
+		lim := min(len(s), 24)
+		for i in 0 ..< lim {
+			if !fmt_escaped_byte(tmp, &n, s[i]) { break }
+		}
+		if len(s) > lim { _ = fmt_buf_str(tmp, &n, "...") }
+		if !fmt_buf_byte(tmp, &n, '\'') { return "", false }
+		return string(tmp[:n]), true
+	case .Class, .Span_Class, .Test_Class:
+		cid := int(inst.a)
+		if cid < 0 || cid >= len(p.classes) { return "", false }
+		raw := p.classes[cid].raw
+		return raw if len(raw) > 0 else "character class", true
+	case .Any:
+		return "any character", true
+	case .Regex:
+		return "pattern", true
+	}
+	return "", false
+}
+
+// Formats the expected terminals recorded in `res` at `res.furthest_pos` into `buf` without allocating.
+@(cold)
+format_expected :: proc "contextless" (buf: []u8, p: ^Program, res: Run_Result) -> string {
+	if p == nil || len(buf) == 0 { return "" }
+	if res.expected_len == 0 && !res.expected_eof { return "" }
+	items_buf: [9][64]u8
+	items: [9]string
+	count := 0
+	more := res.expected_more
+	lim := min(int(res.expected_len), len(res.expected_pcs))
+	for i in 0 ..< lim {
+		s, ok := format_expected_pc(items_buf[count][:], p, res.expected_pcs[i])
+		if !ok || len(s) == 0 { continue }
+		dup := false
+		for j in 0 ..< count {
+			if items[j] == s { dup = true; break }
+		}
+		if dup { continue }
+		items[count] = s
+		count += 1
+	}
+	if res.expected_eof {
+		if count < len(items) {
+			items[count] = "end of input"
+			count += 1
+		} else {
+			more = true
+		}
+	}
+	if count == 0 { return "" }
+	n := 0
+	for i in 0 ..< count {
+		if i > 0 {
+			sep: string
+			if more {
+				sep = ", "
+			} else if count == 2 {
+				sep = " or "
+			} else if i == count - 1 {
+				sep = ", or "
+			} else {
+				sep = ", "
+			}
+			if !fmt_buf_str(buf, &n, sep) { break }
+		}
+		if !fmt_buf_str(buf, &n, items[i]) { break }
+	}
+	if more {
+		_ = fmt_buf_str(buf, &n, ", ...")
+	}
+	return string(buf[:n])
 }

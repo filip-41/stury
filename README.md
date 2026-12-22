@@ -68,7 +68,7 @@ grace         1         4
 
 | Capability | Summary | Jump to |
 | --- | --- | --- |
-| **14 formats + `.bstury`** | JSON, YAML, TOML, HCL, INI, dotenv, XML, HTML, CSV/TSV, CBOR, MessagePack, Arrow, Parquet, XLSX/ODS, and `.bstury` | [Formats](#formats) |
+| **16 formats + `.bstury`** | JSON, YAML, TOML, HCL, INI, dotenv, Java `.properties`, Lua, XML, HTML, CSV/TSV, CBOR, MessagePack, Arrow, Parquet, XLSX/ODS, and `.bstury` | [Formats](#formats) |
 | **7 composable query grammars** | Mix `jq`, SQL, [`sq`](docs/sq/README.md), JSONPath, XPath, CSS, and inline [`~peg`](docs/sq/peg.md) in one query | [Query & mix](#query-across-formats-and-mix-languages-in-one-query) |
 | **Lossless editing & 3-way merge** | Splices only changed bytes, leaving comments, formatting, and untouched Excel formulas alone; structural 3-way `stury merge` with Git driver support | [Edit & merge](#edit-configs-html-and-spreadsheets-without-wrecking-formatting) |
 | **Validation, diff & CI** | JSON Schema (4–2020-12), SQL DDL, XSD/DTD, `sq` rules, baselines, redaction, and SARIF | [CI & schemas](#catch-bad-configs-and-breaking-schema-changes-in-ci) |
@@ -301,6 +301,8 @@ All 14 data formats plus `.bstury` support strict `validate`, DOM `build`, `writ
 | YAML (`stury:formats/yaml`) | `yaml` (1.2; `--yaml-schema 1.1`), `yaml:merge` | Comments, tags, anchors, aliases, styles, directives | Lossless (multi-doc, frontmatter) | Partial scan; multi-doc stream |
 | TOML (`stury:formats/toml`) | `toml` (1.1), `toml1.0` | Comments, tags (dates/times), styles | Lossless (frontmatter) | Full doc |
 | dotenv (`stury:formats/dotenv`) | `dotenv` (`env`) | Comments, styles | Lossless | Partial scan |
+| Java Properties (`stury:formats/properties`) | `properties` (`props`, `java-properties`) | Comments (`#`/`!`), styles | Lossless | Partial scan |
+| Lua (`stury:formats/lua`) | `lua` (`lua5.4`, `lua-config`) | Comments (`--`/`--[=[...]=]`), styles | Lossless (in-place / `--reflow`) | Partial scan |
 | INI (`stury:formats/ini`) | `ini` (`cfg`) | Comments, styles | Lossless | Partial scan |
 | HCL (`stury:formats/hcl`) | `hcl` (`tf`, `tfvars`, `hcl2`) | Comments, styles, templates | Lossless | Partial scan |
 | XML (`stury:formats/xml`) | `xml` (1.0) | Comments, attributes, namespaces, PIs, doctype, directives | Lossless | Partial scan; parallel validate |

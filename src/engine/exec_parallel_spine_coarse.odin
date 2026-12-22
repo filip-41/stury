@@ -53,7 +53,11 @@ exec_spine_coarse_parallel :: proc(
 	}
 	inner := src[at + 1:]
 	n_inner := len(inner)
-	workers := opts.runner.threads + 1
+	threads, rok := tape.runner_ready(opts.runner)
+	if !rok {
+		return {}, false
+	}
+	workers := threads + 1
 	wave_parts := clamp(workers * 6, 16, tape.MAX_RECORD_CHUNKS)
 	chunk_min := max(min(SPINE_PARALLEL_FROM / 16, 16384), 2048)
 	want: int

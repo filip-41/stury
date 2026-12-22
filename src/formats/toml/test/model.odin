@@ -167,7 +167,7 @@ toml_model_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 	}, &lctx)
 	testing.expect_value(t, sw.bad, 0)
 
-	// G018-F01: `budget.nodes = 2` counts root + value (not key+value separately) on `"a = 1\n"`.
+	// `budget.nodes` matches `toml.validate`/`toml.build`: `"a = 1\n"` has 3 nodes (root + key + value).
 	Tiny :: struct { a: i64 }
 	treg: model.Registry
 	defer model.destroy(&treg)
@@ -175,5 +175,20 @@ toml_model_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 	defer model.destroy(&tm)
 	tout: Tiny
 	defer model.free_value(&tout, type_info_of(Tiny), context.allocator)
-	testing.expect_value(t, toml.load(&tm, transmute([]u8)string("a = 1\n"), &tout, .Toml_1_1, nil, {budget = {nodes = 2}}), nil)
+	testing.expect_value(t, toml.load(&tm, transmute([]u8)string("a = 1\n"), &tout, .Toml_1_1, nil, {budget = {nodes = 3}}), nil)
+	lerr1 := toml.load(&tm, transmute([]u8)string("a = 1\n"), &tout, .Toml_1_1, nil, {budget = {nodes = 2}})
+	defer model.error_destroy(lerr1)
+	te1, is_te1 := lerr1.(tape.Error)
+	exc1: tape.Exceeded
+	is_exc1 := false
+	if is_te1 { exc1, is_exc1 = te1.(tape.Exceeded) }
+	testing.expectf(t, is_exc1 && exc1.kind == .Nodes, "expected Exceeded.Nodes at nodes=2, got %v", lerr1)
+	// Skipped unknown fields must still respect `budget.nodes`.
+	lerr2 := toml.load(&tm, transmute([]u8)string("a = 1\nu1 = 2\nu2 = 3\nu3 = 4\nu4 = 5\n"), &tout, .Toml_1_1, nil, {budget = {nodes = 4}})
+	defer model.error_destroy(lerr2)
+	te, is_te := lerr2.(tape.Error)
+	exc: tape.Exceeded
+	is_exc := false
+	if is_te { exc, is_exc = te.(tape.Exceeded) }
+	testing.expectf(t, is_exc && exc.kind == .Nodes, "expected Exceeded.Nodes on skipped unknown fields, got %v", lerr2)
 }

@@ -27,7 +27,7 @@ destroy_grouped_doc :: proc(g: ^Grouped_Doc, allocator: runtime.Allocator) {
 	delete(g.doc.counts, allocator)
 	delete(g.new_to_old, allocator)
 	if g.owns_ext && g.doc.ext != nil {
-		free(g.doc.ext, allocator)
+		tape.destroy_ext(g.doc.ext, allocator)
 	}
 	g^ = {}
 }
@@ -80,7 +80,7 @@ group_doc_subtree :: proc(out: ^Grouped_Doc, doc: ^tape.Document, root: tape.Nod
 		delete(res.counts, allocator)
 		delete(res.new_to_old, allocator)
 		if res.ext != nil {
-			free(res.ext, allocator)
+			tape.destroy_ext(res.ext, allocator)
 		}
 		return false, nil
 	}

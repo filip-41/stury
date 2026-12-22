@@ -2373,3 +2373,38 @@ sq_review_regressions :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+eval_value_expr_fast_path_charges_max_steps :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	prog, errs := sq.compile(`input.a`, {}, context.allocator)
+	defer sq.destroy_errors(errs, context.allocator)
+	defer sq.destroy_program(prog)
+	testing.expect(t, prog != nil && len(errs) == 0)
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	doc, berr := json.build(transmute([]u8)string(`{"a":42}`))
+	testing.expect_value(t, berr, nil)
+	inp, dst := query.document_value(&h, doc, true)
+	testing.expect_value(t, dst, query.Status.Ok)
+	defer query.release(&h, inp)
+
+	// Fast-path member access `input.a` must charge `ctx_step`: 1-step budget goes from left=1 -> left=0.
+	sb := query.step_budget_init(1, nil)
+	st := sq.eval(prog, &h, {input = inp, steps = &sb}, proc(u: rawptr, v: query.Value) -> (bool, query.Status) {
+		query.release((^query.Heap)(u), v)
+		return true, .Ok
+	}, &h)
+	testing.expectf(t, st == .Ok && sb.left == 0, "expected input.a fast path to consume 1 step, got st=%v left=%d", st, sb.left)
+
+	// Under a 0-step budget (wait: limit=0 means unlimited), run a 2-step expression or pass `input.a` after spending 1 step.
+	sb2 := query.step_budget_init(1, nil)
+	testing.expect_value(t, query.step_budget_take(&sb2), query.Step_Status.Ok)
+	st2 := sq.eval(prog, &h, {input = inp, steps = &sb2}, proc(u: rawptr, v: query.Value) -> (bool, query.Status) {
+		query.release((^query.Heap)(u), v)
+		return true, .Ok
+	}, &h)
+	testing.expectf(t, st2 != .Ok, "expected step budget exhaustion on input.a fast path with 0 steps left, got %v", st2)
+}

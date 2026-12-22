@@ -2,6 +2,7 @@ package engine_tests
 
 import "core:strings"
 import "core:testing"
+import "stury:formats/bstury"
 import "stury:formats/cbor"
 import "stury:formats/dsv"
 import "stury:engine"
@@ -39,7 +40,7 @@ registry_entries_and_handles_complete :: proc(t: ^testing.T) {
 		rt_e, _ := engine.entry_of_spec(rt_spec)
 		testing.expect_value(t, rt_e.id, id)
 	}
-	testing.expect_value(t, len(seen), 28)
+	testing.expect_value(t, len(seen), 30)
 
 	// Scan support & format traits match v2 design (`analysis.md` §3).
 	spec_supports_scan :: proc(sp: engine.Spec) -> bool {
@@ -57,6 +58,7 @@ registry_entries_and_handles_complete :: proc(t: ^testing.T) {
 	testing.expect(t, spec_supports_scan(dsv.Spec.Plain))
 	testing.expect(t, spec_supports_scan(cbor.Spec.Cbor))
 	testing.expect(t, spec_supports_scan(cbor.Spec.Deterministic))
+	testing.expect(t, spec_supports_scan(bstury.Spec.Bstury))
 
 	// Zero / nil guards.
 	_, nil_spec_ok := engine.entry_of_spec(nil)
@@ -611,4 +613,75 @@ engine_jsonc_json5_concat_promote_capability :: proc(t: ^testing.T) {
 	// G259-F05: truncated JSON array/object must not fall through to DSV.
 	_, _, bad_j := engine.detect_format(transmute([]u8)string("[1, 2"))
 	testing.expect(t, !bad_j)
+
+	// Piped CSV/TSV auto-detection (rectangular multi-line only; single-line & ragged stay JSON).
+	dsv_ok := [?]struct {
+		name, src: string,
+		id:        engine.Format_Id,
+	}{
+		{"csv basic", "id,name,score\n1,ada,95\n2,bob,80\n", .Csv},
+		{"csv quoted", "id,note\n1,\"hello, world\"\n2,\"plain\"\n", .Csv},
+		{"csv bom crlf", "\xef\xbb\xbfid,name\r\n1,ada\r\n2,bob\r\n", .Csv},
+		{"tsv basic", "id\tname\n1\tada\n2\tbob\n", .Tsv},
+	}
+	for tc in dsv_ok {
+		e, _, ok := engine.probe_content_format(transmute([]u8)tc.src)
+		testing.expectf(t, ok && e.id == tc.id, "probe(%s) got ok=%v id=%v, want %v", tc.name, ok, e.id, tc.id)
+	}
+	dsv_no := [?]string{
+		"a,b,c",
+		"a,b,c\n",
+		"a,b\n1,2,3\n",
+		",b\n1,2\n",
+		"[1, 2\n3, 4\n",
+	}
+	for s in dsv_no {
+		e, _, ok := engine.probe_content_format(transmute([]u8)s)
+		testing.expectf(t, !ok, "probe(%q) unexpectedly probed as %v", s, e.id)
+	}
+
+	// Phase 2: Lua & Java .properties detection (must never steal YAML `---`, INI, or dotenv).
+	p2_cases := [?]struct {
+		name, src: string,
+		id:        engine.Format_Id,
+	}{
+		{"lua return", "return { a = 1, b = 'two' }\n", .Lua},
+		{"lua comment", "-- config\nreturn {}\n", .Lua},
+		{"yaml doc marker", "---\na: 1\nb: 2\n", .Yaml},
+		{"properties bang", "! app config\nserver.host = localhost\n", .Properties},
+		{"properties escaped", "a\\=b=hello\\u0020world\n", .Properties},
+		{"dotenv stays dotenv", "APP_NAME=stury\nPORT=8080\n", .Dotenv},
+		{"ini stays ini", "[db]\nhost=localhost\n", .Ini},
+	}
+	for tc in p2_cases {
+		e, _, ok := engine.detect_format(transmute([]u8)tc.src)
+		testing.expectf(t, ok && e.id == tc.id, "detect(%s) got ok=%v id=%v, want %v", tc.name, ok, e.id, tc.id)
+	}
+	// YAML tags must not be stolen as `.properties`; comment-only `-- comment` must not be stolen as Lua.
+	if pe, _, pok := engine.detect_format(transmute([]u8)string("!!map\na: 1\n")); pok && pe.id == .Properties {
+		testing.fail_now(t, "YAML tag must not auto-detect as .properties")
+	}
+	if le, _, lok := engine.detect_format(transmute([]u8)string("-- just a comment\n")); lok && le.id == .Lua {
+		testing.fail_now(t, "comment-only input must not auto-detect as Lua")
+	}
+
+	// Round 2: unambiguous `.properties` starting with `#` or JSON-start bytes still detect as `.Properties`.
+	p2_prop_ok := [?]struct {
+		name, src: string,
+	}{
+		{"hash header plus bang", "# hdr\n! bang\na=1\n"},
+		{"escaped eq starting with t", "timeout\\=ms=5000\n"},
+		{"u-escape starting with n", "name=caf\\u00e9\n"},
+		{"u-escape starting with digit", "1.key=val\\u00e9\n"},
+	}
+	for tc in p2_prop_ok {
+		e, _, ok := engine.detect_format(transmute([]u8)tc.src)
+		testing.expectf(t, ok && e.id == .Properties, "detect(%s) got ok=%v id=%v, want .Properties", tc.name, ok, e.id)
+	}
+	// Broken JSON / broken TOML must never be stolen as `.Properties`.
+	for s in ([?]string{`{"a.b=1`, `[1, 2`, `server.host = "unterminated`}) {
+		if e, _, ok := engine.detect_format(transmute([]u8)s); ok && e.id == .Properties {
+			testing.fail_now(t, "broken JSON/TOML must not auto-detect as .Properties")
+		}
+	}
 }

@@ -692,3 +692,79 @@ check_filter_stury_facade :: proc(t: ^testing.T) {
 	defer stury.destroy(&r5)
 	testing.expect(t, r5.valid && r5.truncated, "exceeding static depth cap sets truncated without false positive")
 }
+
+@(test)
+check_filter_prefix_false_and_tuple_bounds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Root Draft 2020-12 prefixItems with false slot: [0] ok, [1], [2], [-2] rejected, [-1] ok.
+	s_root := `{"type": "array", "prefixItems": [{"type": "string"}, false]}`
+	sc_root, err_root := stury.schema_compile(transmute([]u8)string(s_root))
+	testing.expect_value(t, err_root.kind, schema.Error_Kind.None)
+	defer stury.destroy(sc_root)
+
+	for ok_jq in ([?]string{`.[0]`, `.[-1]`}) {
+		r := check_jq_against_desc(t, ok_jq, sc_root.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expectf(t, r.valid, "expected valid for %s", ok_jq)
+	}
+	for bad_jq in ([?]string{`.[1]`, `.[2]`, `.[-2]`}) {
+		r := check_jq_against_desc(t, bad_jq, sc_root.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expectf(t, !r.valid && r.errors[0].kind == .Index_Out_Of_Bounds, "expected OOB for jq %s, got valid=%v errs=%v", bad_jq, r.valid, r.errors)
+	}
+	for ok_jp in ([?]string{`$[0]`, `$[-1]`}) {
+		r := check_jp_against_desc(t, ok_jp, sc_root.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expectf(t, r.valid, "expected valid for jsonpath %s", ok_jp)
+	}
+	for bad_jp in ([?]string{`$[1]`, `$[2]`, `$[-2]`}) {
+		r := check_jp_against_desc(t, bad_jp, sc_root.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expectf(t, !r.valid && r.errors[0].kind == .Index_Out_Of_Bounds, "expected OOB for jsonpath %s, got valid=%v errs=%v", bad_jp, r.valid, r.errors)
+	}
+
+	// Nested prefixItems + items: false, unevaluatedItems: false, maxItems, and Draft-07 tuple items + additionalItems: false.
+	s_nested := `{
+		"type": "object",
+		"properties": {
+			"pfalse": {"type": "array", "prefixItems": [{"type": "string"}, false]},
+			"pclosed": {"type": "array", "prefixItems": [{"type": "string"}], "items": false},
+			"puneval": {"type": "array", "prefixItems": [{"type": "string"}], "unevaluatedItems": false},
+			"pmax": {"type": "array", "maxItems": 1}
+		}
+	}`
+	sc_n, err_n := stury.schema_compile(transmute([]u8)string(s_nested))
+	testing.expect_value(t, err_n.kind, schema.Error_Kind.None)
+	defer stury.destroy(sc_n)
+	for bad in ([?]string{`.pfalse[1]`, `.pfalse[2]`, `.pfalse[-2]`, `.pclosed[1]`, `.pclosed[-2]`, `.puneval[1]`, `.puneval[-2]`, `.pmax[1]`, `.pmax[-2]`}) {
+		r := check_jq_against_desc(t, bad, sc_n.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expectf(t, !r.valid && r.errors[0].kind == .Index_Out_Of_Bounds, "expected OOB for %s", bad)
+	}
+	for bad_jp in ([?]string{`$.pfalse[1]`, `$.pfalse[-2]`, `$.pclosed[1]`, `$.pclosed[-2]`, `$.puneval[1]`, `$.puneval[-2]`, `$.pmax[1]`, `$.pmax[-2]`}) {
+		r := check_jp_against_desc(t, bad_jp, sc_n.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expectf(t, !r.valid && r.errors[0].kind == .Index_Out_Of_Bounds, "expected OOB for %s", bad_jp)
+	}
+
+	s_d7 := `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "array",
+		"items": [{"type": "string"}, {"type": "integer"}],
+		"additionalItems": false
+	}`
+	sc_d7, err_d7 := stury.schema_compile(transmute([]u8)string(s_d7))
+	testing.expect_value(t, err_d7.kind, schema.Error_Kind.None)
+	defer stury.destroy(sc_d7)
+	{
+		r := check_jq_against_desc(t, `.[2]`, sc_d7.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expect(t, !r.valid && r.errors[0].kind == .Index_Out_Of_Bounds)
+	}
+	{
+		r := check_jp_against_desc(t, `$[-3]`, sc_d7.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expect(t, !r.valid && r.errors[0].kind == .Index_Out_Of_Bounds)
+	}
+}

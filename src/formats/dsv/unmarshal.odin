@@ -62,7 +62,7 @@ unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: 
 	if e := refuse_repeat(src, S, o, scratch); e != nil {
 		return hook.memory_budget_error(&rb.main, e) if o.budget.memory > 0 else e
 	}
-	if o.runner != nil && o.runner.threads > 0 && o.pieces == nil && o.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM {
+	if _, rok := tape.runner_ready(o.runner); rok && o.pieces == nil && o.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM {
 		if unmarshal_parallel(src, target, T, S, read, o, allocator) {
 			return nil
 		}

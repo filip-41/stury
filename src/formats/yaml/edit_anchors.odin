@@ -34,8 +34,11 @@ plan_anchor_reorder :: proc(cx: ^Cx, h: edit.Handle, c: u32, items: []Item, remo
 		}
 	}
 
-	// Check for duplicate-name shadowing crossings (same name defined >1 time in doc, relative order changes).
-	Named :: struct { place: int, names: [dynamic]string }
+	// Check for duplicate-name shadowing crossings: track `(name, is_anchor, resolved_anchor_node)`
+	// so two aliases to the same definition can cross freely, while genuine shadowing conflicts
+	// refuse with `.Layout_Reflow_Needed` (or reflow under `opts.reflow`).
+	Anchor_Ref :: struct { name: string, is_anchor: bool, target: u32 }
+	Named :: struct { place: int, refs: [dynamic]Anchor_Ref }
 	named := make([dynamic]Named, 0, len(items), cx.a) or_return
 	item_of := make([]int, n_nodes, cx.a) or_return
 	slice.fill(item_of, -1)
@@ -47,27 +50,37 @@ plan_anchor_reorder :: proc(cx: ^Cx, h: edit.Handle, c: u32, items: []Item, remo
 		if removed[k] { continue }
 		first := it.key if it.key != u32(tape.NO_NODE) else it.value
 		end := u32(tape.node_after(doc, tape.Node_Index(it.value)))
-		dup_names := make([dynamic]string, 0, 4, cx.a) or_return
+		dup_refs := make([dynamic]Anchor_Ref, 0, 4, cx.a) or_return
 		for i := first; i < end; i += 1 {
 			item_of[i] = k
 			for f in tape.facts_of(doc, tape.Node_Index(i)) {
 				if f.kind == .Anchor || f.kind == .Alias {
 					raw := tape.span_bytes(doc, f.lo, f.n)
 					nm := string(raw[1:]) if len(raw) > 0 && (raw[0] == '&' || raw[0] == '*') else string(raw)
-					if def_count[nm] > 1 { append(&dup_names, nm) or_return }
+					if def_count[nm] > 1 {
+						is_anch := f.kind == .Anchor
+						targ := i if is_anch else cx.anchor_of[i]
+						append(&dup_refs, Anchor_Ref{name = nm, is_anchor = is_anch, target = targ}) or_return
+					}
 					if f.kind == .Anchor { append(&anchors_in_c, i) or_return }
 					if f.kind == .Alias { append(&aliases_in_c, i) or_return }
 				}
 			}
 		}
-		if len(dup_names) > 0 { append(&named, Named{place_of[k], dup_names}) or_return }
+		if len(dup_refs) > 0 { append(&named, Named{place_of[k], dup_refs}) or_return }
 	}
 	for a, i in named {
 		for b in named[i + 1:] {
 			if b.place > a.place { continue }
-			for x in a.names {
-				if slice.contains(b.names[:], x) {
-					return false, edit.refuse(.Bad_Order, "reorder changes shadowing order of duplicate YAML anchor", cx.lo[c])
+			for x in a.refs {
+				for y in b.refs {
+					if x.name == y.name && (x.is_anchor || y.is_anchor || x.target != y.target) {
+						if !cx.opts.reflow {
+							return false, edit.refuse(.Layout_Reflow_Needed, "reorder changes shadowing order of duplicate YAML anchor", cx.lo[c])
+						}
+						emit_yaml_reflow(cx, h, c) or_return
+						return true, nil
+					}
 				}
 			}
 		}

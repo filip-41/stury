@@ -18,7 +18,71 @@ Json_Item :: struct {
 Json_Layout :: struct {
 	multiline, trailing_comma:                   bool,
 	key_quote:                                   u8,
+	val_quote:                                   edit.Quote_Style,
 	colon, sep, item_indent, close_indent, unit: string,
+}
+
+@(private = "file")
+json_item_comment_bounds :: proc "contextless" (doc: ^tape.Document, vn: tape.Node_Index, lo, hi: u64) -> (head_lo, inline_hi: u64) #no_bounds_check {
+	head_lo, inline_hi = lo, hi
+	for f in tape.facts_of(doc, vn) {
+		if f.kind == .Comment_Inline && f.lo + u64(f.n) > inline_hi {
+			inline_hi = f.lo + u64(f.n)
+		}
+	}
+	#reverse for f in tape.facts_of(doc, vn) {
+		if f.kind != .Comment {
+			continue
+		}
+		f_end := f.lo + u64(f.n)
+		if f_end > head_lo {
+			continue
+		}
+		breaks := 0
+		for p := f_end; p < head_lo; p += 1 {
+			b := doc.src[p]
+			if b == '\n' || (b == '\r' && (p + 1 >= head_lo || doc.src[p + 1] != '\n')) {
+				breaks += 1
+				if breaks > 1 {
+					break
+				}
+			}
+		}
+		if breaks > 1 {
+			break
+		}
+		head_lo = f.lo
+	}
+	return head_lo, inline_hi
+}
+
+// Skips leading `//` file-header pragmas on item 0 of the root container when deleting,
+// while keeping contiguous inline `/*...*/` comments attached to item 0.
+@(private = "file")
+json_delete_head_lo :: proc "contextless" (doc: ^tape.Document, base_c, vn: tape.Node_Index, item_idx: int, lo, head_lo: u64) -> u64 #no_bounds_check {
+	if base_c != tape.ROOT || item_idx != 0 || head_lo >= lo {
+		return head_lo
+	}
+	out := head_lo
+	for f in tape.facts_of(doc, vn) {
+		if f.kind != .Comment || f.lo < out {
+			continue
+		}
+		f_end := f.lo + u64(f.n)
+		if f_end > lo {
+			break
+		}
+		if f.lo + 1 < u64(len(doc.src)) && doc.src[f.lo] == '/' && doc.src[f.lo + 1] == '/' {
+			q := edit.skip_hws(doc.src, f_end, lo)
+			if q < lo && doc.src[q] == '\r' { q += 1 }
+			if q < lo && doc.src[q] == '\n' { q += 1 }
+			q = edit.skip_hws(doc.src, q, lo)
+			out = q
+			continue
+		}
+		break
+	}
+	return out
 }
 
 @(private)
@@ -60,7 +124,7 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: edit.Handle, n: ^edit
 					ilo = klo
 				}
 			}
-			head_lo, inline_hi := edit.base_item_comment_bounds(cx.doc, vn, ilo, vhi)
+			head_lo, inline_hi := json_item_comment_bounds(cx.doc, vn, ilo, vhi)
 			is_del, ren_to, is_ren := false, "", false
 			if is_obj {
 				kstr := edit.decode_node_text_tmp(cx.doc, kn, cx.allocator) or_return
@@ -96,7 +160,7 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: edit.Handle, n: ^edit
 	if !has_del && ins_count == 0 && len(d.order) == 0 {
 		return push_children(cx, items[:], stack)
 	}
-	layout := detect_json_layout(cx, c_lo, c_hi, items[:], is_obj, base_c == tape.ROOT) or_return
+	layout := detect_json_layout(cx, base_c, c_lo, c_hi, items[:], is_obj, ins_count, base_c == tape.ROOT) or_return
 	ins_texts := make([][]u8, ins_count, cx.allocator) or_return
 	ins_ats := make([]int, ins_count, cx.allocator) or_return
 	for i in 0 ..< ins_count {
@@ -160,6 +224,11 @@ spell_json_insert :: proc(cx: ^Json_Compose_Cx, key: string, val_h: edit.Handle,
 	if is_obj {
 		json_spell_key(cx.spec, key, &b, layout.key_quote) or_return
 		append(&b, layout.colon) or_return
+	}
+	if style == .None && cx.spec == .Json5 && has_n && ins_n.state == .Replaced && ins_n.val.kind == .String {
+		if layout.val_quote == .Single {
+			style = .Single
+		}
 	}
 	json_spell_value(cx, val_h, &b, layout.item_indent, layout.unit, cx.eol, style) or_return
 	if has_n {
@@ -371,7 +440,9 @@ emit_json_insert_delete :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c
 
 	if last_surv < 0 {
 		for k in 0 ..< n {
-			emit_json_delete_item(cx, base_c, items[k], items[k + 1].head_lo if k + 1 < n else c_hi - 1, layout.multiline) or_return
+			it := items[k]
+			it.head_lo = json_delete_head_lo(cx.doc, base_c, it.val_node, k, it.lo, it.head_lo)
+			emit_json_delete_item(cx, base_c, it, items[k + 1].head_lo if k + 1 < n else c_hi - 1, layout.multiline) or_return
 		}
 		if len(ins_texts) == 0 {
 			return nil
@@ -403,6 +474,7 @@ emit_json_insert_delete :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c
 			continue
 		}
 		it := items[k]
+		it.head_lo = json_delete_head_lo(cx.doc, base_c, it.val_node, k, it.lo, it.head_lo)
 		if k == last_surv + 1 && !has_tail_ins && !layout.trailing_comma {
 			if comma := scan_for_comma(cx.src, items[last_surv].hi, it.lo, json5); comma >= 0 {
 				edit.push_splice(cx.splices, u64(comma), u64(comma) + 1, base_node = base_c) or_return

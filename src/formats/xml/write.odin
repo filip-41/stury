@@ -352,7 +352,7 @@ write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Wri
 			stack = &inline_stack[0], stack_held = OPEN_INLINE,
 			root_name = root_name,
 			width = width, fill = fill,
-			xml = x, raw_xml = x && !force_escaped && !opts.ascii && doc.flags & {.Held, .Tolerated} == {},
+			xml = x, raw_xml = x && !force_escaped && !opts.ascii && doc.flags & {.Held, .Tolerated, .Synthetic_Src} == {},
 			may_have_pairs = (!x || (.Attribute not_in doc.present && doc.flags & {.Owns_Src, .Borrowed} != {})) && !tables,
 			has_misc = doc.present & (tape.COMMENTS + {.Instruction, .Instruction_Foot}) != {},
 			ascii = opts.ascii,
@@ -370,7 +370,7 @@ write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Wri
 			hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
 		}
 		pretty := !write.compact(opts)
-		if force_escaped || opts.ascii || (!x && facts) || (x && facts && .Tolerated in doc.flags) || s.may_have_pairs {
+		if force_escaped || opts.ascii || (!x && facts) || (x && facts && doc.flags & {.Tolerated, .Synthetic_Src} != {}) || s.may_have_pairs {
 			if pretty {
 				write_steps_for(&s, facts, tables, true, true)
 			} else {

@@ -295,8 +295,17 @@ parse_unary :: proc(p: ^Parser) -> ^Expr {
 		if p.err.kind != .None {
 			return nil
 		}
-		// Fold unary sign into numeric literal constants so `WHERE x > -5` exposes a constant literal for hints,
+		// Fold unary sign into numeric/interval literal constants so `WHERE x > -5` exposes a constant literal for hints,
 		// and `-9223372036854775808` folds to exact `min(i64)`.
+		if rhs != nil && rhs.kind == .Interval {
+			if op == .Pos { return rhs }
+			if rhs.interval.amount == min(i64) {
+				p_fail(p, .Syntax, "INTERVAL amount overflows i64", tok)
+				return nil
+			}
+			rhs.interval.amount = -rhs.interval.amount
+			return rhs
+		}
 		if rhs != nil && rhs.kind == .Literal {
 			if op == .Pos && (rhs.literal.kind == .Int || rhs.literal.kind == .Double || rhs.lit_num_raw != "") {
 				return rhs
@@ -348,29 +357,63 @@ parse_postfix :: proc(p: ^Parser) -> ^Expr {
 			return nil
 		}
 		added += 1
-		ct, ok := parse_cast_type(p)
+		ct, scale, has_scale, ok := parse_cast_type(p)
 		if !ok {
 			return nil
 		}
-		lhs = p_new_expr(p, {kind = .Cast, offset = int(tok.lo), a = lhs, cast_type = ct})
+		lhs = p_new_expr(p, {kind = .Cast, offset = int(tok.lo), a = lhs, cast_type = ct, cast_scale = scale, cast_has_scale = has_scale})
 	}
 	return lhs
 }
 
 @(private)
-parse_cast_type :: proc(p: ^Parser) -> (Cast_Type, bool) {
+parse_cast_type :: proc(p: ^Parser) -> (ct: Cast_Type, scale: i8, has_scale: bool, ok: bool) {
 	tok := p.cur
 	if tok.kind != .Ident {
 		p_fail(p, .Syntax, "expected type name (INT, FLOAT, TEXT, BOOL, DATE, TIME, TIMESTAMP)", tok)
-		return .Int, false
+		return .Int, 0, false, false
 	}
 	raw := token_raw(p.src, tok)
 	p_advance(p)
 	switch {
 	case ascii_eq_fold(raw, "INT"), ascii_eq_fold(raw, "INTEGER"), ascii_eq_fold(raw, "BIGINT"), ascii_eq_fold(raw, "SMALLINT"):
-		return .Int, true
-	case ascii_eq_fold(raw, "FLOAT"), ascii_eq_fold(raw, "DOUBLE"), ascii_eq_fold(raw, "REAL"), ascii_eq_fold(raw, "NUMERIC"), ascii_eq_fold(raw, "DECIMAL"):
-		return .Float, true
+		return .Int, 0, false, true
+	case ascii_eq_fold(raw, "FLOAT"), ascii_eq_fold(raw, "DOUBLE"), ascii_eq_fold(raw, "REAL"):
+		return .Float, 0, false, true
+	case ascii_eq_fold(raw, "NUMERIC"), ascii_eq_fold(raw, "DECIMAL"):
+		if p.cur.kind == .LParen {
+			p_advance(p)
+			if p.cur.kind != .Int {
+				p_fail(p, .Syntax, "expected precision integer in DECIMAL/NUMERIC(p[, s])", p.cur)
+				return .Float, 0, false, false
+			}
+			prec, pok := strconv.parse_i64_of_base(token_raw(p.src, p.cur), 10)
+			if !pok || prec < 1 || prec > 38 {
+				p_fail(p, .Syntax, "DECIMAL/NUMERIC precision must be between 1 and 38", p.cur)
+				return .Float, 0, false, false
+			}
+			p_advance(p)
+			sc := i64(0)
+			if p.cur.kind == .Comma {
+				p_advance(p)
+				if p.cur.kind != .Int {
+					p_fail(p, .Syntax, "expected scale integer in DECIMAL/NUMERIC(p, s)", p.cur)
+					return .Float, 0, false, false
+				}
+				sok: bool
+				sc, sok = strconv.parse_i64_of_base(token_raw(p.src, p.cur), 10)
+				if !sok || sc < 0 || sc > prec || sc > 18 {
+					p_fail(p, .Syntax, "DECIMAL/NUMERIC scale must be between 0 and min(precision, 18)", p.cur)
+					return .Float, 0, false, false
+				}
+				p_advance(p)
+			}
+			if !p_expect(p, .RParen, "expected ')' after DECIMAL/NUMERIC parameters") {
+				return .Float, 0, false, false
+			}
+			return .Float, i8(sc), true, true
+		}
+		return .Float, 0, false, true
 	case ascii_eq_fold(raw, "TEXT"), ascii_eq_fold(raw, "VARCHAR"), ascii_eq_fold(raw, "CHAR"), ascii_eq_fold(raw, "STRING"):
 		// Skip optional VARCHAR(N) length specifier.
 		if p.cur.kind == .LParen {
@@ -380,15 +423,15 @@ parse_cast_type :: proc(p: ^Parser) -> (Cast_Type, bool) {
 			}
 			_ = p_expect(p, .RParen, "expected ')' after type length")
 		}
-		return .Text, p.err.kind == .None
+		return .Text, 0, false, p.err.kind == .None
 	case ascii_eq_fold(raw, "BOOL"), ascii_eq_fold(raw, "BOOLEAN"):
-		return .Bool, true
+		return .Bool, 0, false, true
 	case ascii_eq_fold(raw, "DATE"):
-		return .Date, true
+		return .Date, 0, false, true
 	case ascii_eq_fold(raw, "TIME"):
-		return .Time, true
+		return .Time, 0, false, true
 	case ascii_eq_fold(raw, "TIMESTAMPTZ"):
-		return .Timestamp_Tz, true
+		return .Timestamp_Tz, 0, false, true
 	case ascii_eq_fold(raw, "TIMESTAMP"), ascii_eq_fold(raw, "DATETIME"):
 		// Handle optional `WITH TIME ZONE` / `WITHOUT TIME ZONE`.
 		if p.cur.kind == .Ident {
@@ -400,17 +443,17 @@ parse_cast_type :: proc(p: ^Parser) -> (Cast_Type, bool) {
 					p_advance(p)
 					if p.cur.kind == .Ident && ascii_eq_fold(token_raw(p.src, p.cur), "ZONE") {
 						p_advance(p)
-						return .Timestamp_Tz if with_tz else .Timestamp, true
+						return .Timestamp_Tz if with_tz else .Timestamp, 0, false, true
 					}
 				}
 				p_fail(p, .Syntax, "expected TIME ZONE after WITH/WITHOUT", p.cur)
-				return .Timestamp, false
+				return .Timestamp, 0, false, false
 			}
 		}
-		return .Timestamp, true
+		return .Timestamp, 0, false, true
 	}
 	p_fail(p, .Syntax, "unsupported CAST target type (supported: INT, FLOAT, TEXT, BOOL, DATE, TIME, TIMESTAMP)", tok)
-	return .Int, false
+	return .Int, 0, false, false
 }
 
 @(private = "file")
@@ -503,6 +546,12 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		if ascii_eq_fold(raw, "EXTRACT") && p_peek(p).kind == .LParen {
 			return parse_extract_expr(p)
 		}
+		if ascii_eq_fold(raw, "INTERVAL") {
+			pk := p_peek(p).kind
+			if pk == .String || pk == .Int || pk == .Minus || pk == .Plus {
+				return parse_interval_literal(p)
+			}
+		}
 		if (ascii_eq_fold(raw, "ARRAY") || ascii_eq_fold(raw, "EXISTS")) && p_peek(p).kind == .LParen {
 			is_arr := ascii_eq_fold(raw, "ARRAY")
 			p_advance(p) // ARRAY / EXISTS
@@ -555,4 +604,114 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 
 	p_fail(p, .Syntax, "expected expression", tok)
 	return nil
+}
+
+@(private = "file")
+parse_interval_unit :: proc "contextless" (s: string) -> (unit: Interval_Unit, ok: bool) {
+	switch {
+	case ascii_eq_fold(s, "year"), ascii_eq_fold(s, "years"):     return .Year, true
+	case ascii_eq_fold(s, "month"), ascii_eq_fold(s, "months"):   return .Month, true
+	case ascii_eq_fold(s, "week"), ascii_eq_fold(s, "weeks"):     return .Week, true
+	case ascii_eq_fold(s, "day"), ascii_eq_fold(s, "days"):       return .Day, true
+	case ascii_eq_fold(s, "hour"), ascii_eq_fold(s, "hours"):     return .Hour, true
+	case ascii_eq_fold(s, "minute"), ascii_eq_fold(s, "minutes"): return .Minute, true
+	case ascii_eq_fold(s, "second"), ascii_eq_fold(s, "seconds"): return .Second, true
+	}
+	return .Day, false
+}
+
+@(private = "file")
+parse_interval_literal :: proc(p: ^Parser) -> ^Expr {
+	tok := p_advance(p) // INTERVAL
+	neg := false
+	amount: i64
+	unit: Interval_Unit
+	have_unit := false
+
+	if p.cur.kind == .String {
+		stok := p_advance(p)
+		raw, err := decode_quoted_owned(p.src, stok, p.alloc)
+		if err != nil {
+			p_fail(p, .Memory, "out of memory", stok)
+			return nil
+		}
+		i := 0
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+		num_start := i
+		if i < len(raw) && (raw[i] == '-' || raw[i] == '+') { i += 1 }
+		dig_start := i
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' { i += 1 }
+		if i == dig_start {
+			p_fail(p, .Syntax, "expected integer amount in INTERVAL literal", stok)
+			return nil
+		}
+		iv, iok := strconv.parse_i64_of_base(raw[num_start:i], 10)
+		if !iok {
+			p_fail(p, .Syntax, "INTERVAL amount out of range", stok)
+			return nil
+		}
+		amount = iv
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+		if i < len(raw) {
+			u_start := i
+			for i < len(raw) && raw[i] != ' ' && raw[i] != '\t' { i += 1 }
+			u_end := i
+			for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+			if i != len(raw) {
+				p_fail(p, .Syntax, "unexpected trailing text in INTERVAL literal", stok)
+				return nil
+			}
+			u, uok := parse_interval_unit(raw[u_start:u_end])
+			if !uok {
+				p_fail(p, .Syntax, "unsupported INTERVAL unit (supported: year, month, week, day, hour, minute, second)", stok)
+				return nil
+			}
+			unit = u
+			have_unit = true
+		}
+	} else {
+		if p.cur.kind == .Minus {
+			neg = true
+			p_advance(p)
+		} else if p.cur.kind == .Plus {
+			p_advance(p)
+		}
+		if p.cur.kind != .Int {
+			p_fail(p, .Syntax, "expected integer or string after INTERVAL", p.cur)
+			return nil
+		}
+		ntok := p_advance(p)
+		raw := token_raw(p.src, ntok)
+		if neg && raw == "9223372036854775808" {
+			amount = min(i64)
+		} else {
+			iv, iok := strconv.parse_i64_of_base(raw, 10)
+			if !iok {
+				p_fail(p, .Syntax, "INTERVAL amount out of range", ntok)
+				return nil
+			}
+			amount = -iv if neg else iv
+		}
+	}
+
+	if !have_unit {
+		utok := p.cur
+		if utok.kind != .Ident {
+			p_fail(p, .Syntax, "expected INTERVAL unit (year, month, week, day, hour, minute, second)", utok)
+			return nil
+		}
+		u, uok := parse_interval_unit(token_raw(p.src, utok))
+		if !uok {
+			p_fail(p, .Syntax, "unsupported INTERVAL unit (supported: year, month, week, day, hour, minute, second)", utok)
+			return nil
+		}
+		p_advance(p)
+		unit = u
+	}
+
+	return p_new_expr(p, {
+		kind     = .Interval,
+		offset   = int(tok.lo),
+		interval = {amount = amount, unit = unit},
+	})
 }

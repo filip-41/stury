@@ -28,6 +28,24 @@ validate_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Option
 	return validate_pieces(src, .Fragment, opts, fopts, allocator) if opts.pieces != nil else validate_as(src, .Fragment, opts, fopts, allocator)
 }
 
+// Validates HTML collecting all WHATWG parse errors as warnings (returned on `allocator`).
+// Option, encoding/UTF-8, budget, and OOM errors remain hard errors in `hard_err`.
+@(require_results)
+validate_all :: proc(src: []u8, spec := Spec.Html, opts := Options{}, fopts := Fragment_Options{}, allocator := context.allocator) -> (warnings: []tape.Fault, hard_err: tape.Error) {
+	hook.probe_stack(hook.READ_STACK)
+	if spec > max(Spec) { return nil, tape.Bad_Option{"spec"} }
+	if e := tape.options_refused(&FORMATS[spec], opts); e != nil { return nil, e }
+	if !tape.validate_dups(&FORMATS[spec], opts) { return nil, tape.Bad_Option{"dups"} }
+	m: hook.Read_Budget
+	_, tree_alloc := hook.read_budget(&m, opts, allocator)
+	tree_spec := Tree_Spec.Fragment if spec == .Fragment else .Document
+	ws, terr := validate_tree_stream_all(src, tree_spec, opts, fopts, tree_alloc, allocator)
+	if terr != nil {
+		return nil, hook.memory_budget_error(&m.main, terr)
+	}
+	return ws, nil
+}
+
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(hook.READ_STACK)

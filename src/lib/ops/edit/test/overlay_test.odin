@@ -960,3 +960,26 @@ test_apply_container_plan_positional_without_moves :: proc(t: ^testing.T) {
 	_, _, rfound := edit.lookup_member(&dov, drh, "book")
 	testing.expect(t, rfound)
 }
+
+@(test)
+trailing_comma_skips_lua_block_comment :: proc(t: ^testing.T) {
+	util.deadline(t)
+	src := "{\n  a = 1,\n  --[[cmt]]\n}"
+	fmt_stub := MOCK_JSON_FMT
+	fmt_stub.close_end = proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {
+		return u64(len(doc.src)), at == 0
+	}
+	nodes := [?]tape.Node{
+		{lo = 0, n = 2, kind = .Object, role = .Value, spelling = 1},
+		{lo = 4, n = 1, kind = .String, role = .Key},
+		{lo = 8, n = 1, kind = .Number, role = .Value},
+	}
+	doc := tape.Document{
+		src    = transmute([]u8)src,
+		format = &fmt_stub,
+		nodes  = nodes[:],
+	}
+	spec := edit.Style_Spec{syntax = {.Dash_Comments}}
+	has_comma, valid := edit.container_has_trailing_comma(&doc, spec, 0)
+	testing.expect(t, valid && has_comma)
+}

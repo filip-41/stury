@@ -52,7 +52,7 @@ Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Diff }
 @(private)
 Config_Action :: enum u8 { Show, Schema }
 @(private)
-Help_Topic :: enum u8 { None, Jq, Sql, Jsonpath, Xpath, Css, Sq, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Cbor, Msgpack, Columnar, Sheet, Bstury, Table }
+Help_Topic :: enum u8 { None, Jq, Sql, Jsonpath, Xpath, Css, Sq, Formats, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Properties, Lua, Cbor, Msgpack, Columnar, Sheet, Bstury, Table }
 @(private)
 Compat :: enum u8 { None, Backward, Forward, Full }
 @(private)
@@ -253,6 +253,7 @@ Options :: struct {
 	has_to:            bool,
 	to_jcs:            bool,
 	canonical_jcs:     bool,
+	warn:              bool,
 	skip_bad:          bool,
 	infer:             bool,
 	grow_header:       bool,
@@ -311,6 +312,7 @@ Options :: struct {
 	max_width:         int,
 	max_errors:        int,
 	count:             int,
+	sample_depth:      int,
 	sample:            int,
 	seed:              u64,
 	seed_set:          bool,

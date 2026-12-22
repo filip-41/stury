@@ -123,7 +123,15 @@ write_refusal_message :: proc(
 	case .Xml:
 		if e.node == root { return "XML requires a single-key root object (or pass --root NAME)" }
 		if nk == .Null { return "null cannot be spelled in XML" }
-		if nk == .Array { return "array value cannot be spelled in XML" }
+		if nk == .Array {
+			if tape.child_count(doc, e.node, doc.nodes[e.node]) == 0 {
+				return "empty array cannot be spelled in XML"
+			}
+			if root != tape.NO_NODE && int(root) < len(doc.nodes) && doc.nodes[root].kind == .Object && !is_nested_under_root(doc, e.node, root) {
+				return "XML cannot spell a repeated top-level element without an enclosing root (pass --root NAME)"
+			}
+			return "array value cannot be spelled in XML"
+		}
 		if nk == .Number { return "non-finite number cannot be spelled in XML" }
 		if nk == .String || nk == .Plain {
 			if doc.nodes[e.node].role == .Key {
@@ -172,7 +180,7 @@ write_refusal_message :: proc(
 		if e.node == root { return "document cannot be spelled as a spreadsheet (exceeds sheet limits or unsupported root shape)" }
 	case .Parquet, .Arrow:
 		if e.node == root && (nk == .Array || nk == .Object) && columnar_is_empty(doc, root) {
-			return "Parquet requires at least one column (cannot infer schema from empty input)" if te.family == .Parquet else "Arrow requires at least one column (cannot infer schema from empty input)"
+			return "Parquet requires at least one column (cannot infer schema from empty input) (or pass --schema FILE)" if te.family == .Parquet else "Arrow requires at least one column (cannot infer schema from empty input) (or pass --schema FILE)"
 		}
 		if e.node != root {
 			return "column values have incompatible types for Parquet" if te.family == .Parquet else "column values have incompatible types for Arrow"
@@ -199,6 +207,14 @@ write_refusal_message :: proc(
 		if nk == .Number { return "non-finite number cannot be represented in HCL" }
 		if nk == .String || nk == .Plain { return "invalid UTF-8 string cannot be represented in HCL" }
 	case .Bstury:
+	case .Properties:
+		if e.node == root && nk != .Object { return "properties root must be an object" }
+		if e.node != root && (nk == .Array || nk == .Object) { return "properties supports flat scalar key-value pairs only" }
+		if nk == .Bytes { return "binary byte string cannot be represented in properties" }
+		if nk == .Number { return "non-finite number cannot be represented in properties" }
+	case .Lua:
+		if nk == .Bytes { return "binary byte string cannot be represented in Lua" }
+		if nk == .Number { return "non-finite number cannot be represented in Lua" }
 	case .Cbor:
 		if nk == .Number { return "number cannot be encoded in CBOR" }
 		if (nk == .String || nk == .Plain) && doc.nodes[e.node].role == .Key {

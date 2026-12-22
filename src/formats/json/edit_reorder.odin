@@ -65,14 +65,45 @@ json_layout_item_indent :: proc(cx: ^Json_Compose_Cx, layout: Json_Layout) -> (r
 	return string(ib[:]), nil
 }
 
+@(private = "file")
+json_style_spec :: proc "contextless" (cx: ^Json_Compose_Cx) -> edit.Style_Spec {
+	return {
+		syntax          = {.C_Comments, .Quote_Styles, .Align_Colon, .Trim_Sel_Comma, .Value_Splice},
+		json_rules      = true,
+		trail_comma_all = cx.spec != .Json,
+		indent_override = cx.opts.indent,
+		tab_override    = cx.opts.tab,
+	}
+}
+
 @(private)
-detect_json_layout :: proc(cx: ^Json_Compose_Cx, c_lo, c_hi: u64, items: []Json_Item, is_obj: bool, is_root := false) -> (l: Json_Layout, err: edit.Error) {
+detect_json_layout :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_lo, c_hi: u64, items: []Json_Item, is_obj: bool, ins_count: int, is_root := false) -> (l: Json_Layout, err: edit.Error) {
 	l = Json_Layout {
 		key_quote    = '"',
 		colon        = ": ",
 		sep          = ", ",
 		close_indent = edit.line_indent(cx.src, c_lo),
 		unit         = edit.default_indent_unit(cx.opts),
+	}
+	probed: edit.Sibling_Style
+	did_probe := false
+	if ins_count > 0 && cx.spec == .Json5 {
+		probe_c := base_c
+		probe_lo, probe_hi := c_hi, c_hi
+		if len(items) == 0 && !is_root {
+			// Empty nested container: probe enclosing container around `[c_lo, c_hi)`.
+			for i := int(base_c) - 1; i >= 0; i -= 1 {
+				nd := cx.doc.nodes[i]
+				if nd.kind >= .Array && i + int(nd.n) > int(base_c) {
+					probe_c = tape.Node_Index(i)
+					probe_lo, probe_hi = c_lo, c_hi
+					break
+				}
+			}
+		}
+		probed = edit.probe_sibling_style(cx.doc, json_style_spec(cx), probe_c, nil, nil, probe_lo, probe_hi, cx.allocator)
+		did_probe = true
+		l.val_quote = probed.quote
 	}
 	if len(items) == 0 {
 		l.multiline = bytes.index_byte(cx.src[c_lo:c_hi], '\n') >= 0
@@ -86,6 +117,13 @@ detect_json_layout :: proc(cx: ^Json_Compose_Cx, c_lo, c_hi: u64, items: []Json_
 				l.colon = ":"
 				l.sep = ","
 			}
+		}
+		if did_probe {
+			#partial switch probed.key_quote {
+			case .Single: l.key_quote = '\''
+			case .Plain:  l.key_quote = 0
+			}
+			l.trailing_comma = cx.trailing_comma && probed.trailing_comma
 		}
 		return l, nil
 	}

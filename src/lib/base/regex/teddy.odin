@@ -62,8 +62,12 @@ build_teddy :: proc(root: ^Node, out_alloc, tmp_alloc: mem.Allocator) -> ^Teddy 
 	scratch_arena_init(&arena, tmp_alloc, block_size = 2048, initial = initial[:])
 	defer scratch_arena_destroy(&arena)
 
-	lits := make([dynamic]string, 0, 8, scratch_arena_allocator(&arena))
-	if _, ok := extract_head_literals(root, &lits, scratch_arena_allocator(&arena)); !ok {
+	arena_alloc := scratch_arena_allocator(&arena)
+	lits, lerr := make([dynamic]string, 0, 8, arena_alloc)
+	if lerr != nil || gate_failed(tmp_alloc) {
+		return nil
+	}
+	if _, ok := extract_head_literals(root, &lits, arena_alloc); !ok || gate_failed(tmp_alloc) {
 		return nil
 	}
 	if len(lits) < 2 {
@@ -71,13 +75,18 @@ build_teddy :: proc(root: ^Node, out_alloc, tmp_alloc: mem.Allocator) -> ^Teddy 
 	}
 	// Sort, deduplicate, and prune strict prefixes so `"ERR"` subsumes `"ERROR"` and shrinks bucket load.
 	base_sort.ordered(lits[:])
-	kept := make([dynamic]string, 0, len(lits), scratch_arena_allocator(&arena))
+	kept, kerr := make([dynamic]string, 0, len(lits), arena_alloc)
+	if kerr != nil || gate_failed(tmp_alloc) {
+		return nil
+	}
 	for s in lits {
 		if len(s) < TEDDY_MIN_LEN {
 			return nil
 		}
 		if len(kept) == 0 || !strings.has_prefix(s, kept[len(kept) - 1]) {
-			append(&kept, s)
+			if _, aerr := append(&kept, s); aerr != nil || gate_failed(tmp_alloc) {
+				return nil
+			}
 		}
 	}
 	if len(kept) < 2 || len(kept) > MAX_TEDDY_LITERALS {
@@ -190,15 +199,21 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 			if err != nil {
 				return false, false
 			}
-			append(out, cloned)
+			if _, aerr := append(out, cloned); aerr != nil {
+				return false, false
+			}
 			return !truncated, true
 		}
 		if n.kind == .Char && n.fold && utf8.valid_rune(n.r) && n.r < 0x80 && !folds_outside(n.r) {
 			lo := byte(fold(n.r))
 			hi := lo - 32 if lo >= 'a' && lo <= 'z' else lo
-			append(out, string(ASCII_BYTES[lo:lo + 1]))
+			if _, aerr := append(out, string(ASCII_BYTES[lo:lo + 1])); aerr != nil {
+				return false, false
+			}
 			if hi != lo {
-				append(out, string(ASCII_BYTES[hi:hi + 1]))
+				if _, aerr := append(out, string(ASCII_BYTES[hi:hi + 1])); aerr != nil {
+					return false, false
+				}
 			}
 			return true, true
 		}
@@ -213,7 +228,10 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 	case .Alt:
 		all_fixed := true
 		for k in n.kids {
-			sub := make([dynamic]string, 0, 4, alloc)
+			sub, serr := make([dynamic]string, 0, 4, alloc)
+			if serr != nil {
+				return false, false
+			}
 			sub_fixed, sub_ok := extract_head_literals(k, &sub, alloc)
 			if !sub_ok || len(sub) == 0 {
 				return false, false
@@ -222,12 +240,19 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 				return false, false
 			}
 			all_fixed &&= sub_fixed
-			append(out, ..sub[:])
+			if _, aerr := append(out, ..sub[:]); aerr != nil {
+				return false, false
+			}
 		}
 		return all_fixed, len(out^) > 0
 	case .Cat:
-		cur := make([dynamic]string, 0, 8, alloc)
-		append(&cur, "")
+		cur, cerr := make([dynamic]string, 0, 8, alloc)
+		if cerr != nil {
+			return false, false
+		}
+		if _, aerr := append(&cur, ""); aerr != nil {
+			return false, false
+		}
 		all_fixed := true
 		i := 0
 		for i < len(n.kids) {
@@ -244,7 +269,10 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 				all_fixed = false
 				break
 			}
-			sub := make([dynamic]string, 0, 4, alloc)
+			sub, serr := make([dynamic]string, 0, 4, alloc)
+			if serr != nil {
+				return false, false
+			}
 			sub_fixed, sub_ok := extract_head_literals(k, &sub, alloc)
 			if !sub_ok || len(sub) == 0 {
 				all_fixed = false
@@ -258,7 +286,10 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 				all_fixed = false
 				break
 			}
-			next := make([dynamic]string, 0, len(cur) * len(sub), alloc)
+			next, nerr := make([dynamic]string, 0, len(cur) * len(sub), alloc)
+			if nerr != nil {
+				return false, false
+			}
 			for p in cur {
 				for q in sub {
 					joined, err := strings.concatenate({p, q}, alloc)
@@ -269,7 +300,9 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 						joined = joined[:MAX_TEDDY_PREFIX]
 						sub_fixed = false
 					}
-					append(&next, joined)
+					if _, aerr := append(&next, joined); aerr != nil {
+						return false, false
+					}
 				}
 			}
 			cur = next
@@ -284,20 +317,27 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 				return false, false
 			}
 		}
-		append(out, ..cur[:])
+		if _, aerr := append(out, ..cur[:]); aerr != nil {
+			return false, false
+		}
 		return all_fixed, len(out^) > 0
 	case .Repeat:
 		if n.min == 0 {
 			return false, false
 		}
-		sub := make([dynamic]string, 0, 4, alloc)
+		sub, serr := make([dynamic]string, 0, 4, alloc)
+		if serr != nil {
+			return false, false
+		}
 		sub_fixed, sub_ok := extract_head_literals(n.kids[0], &sub, alloc)
 		if !sub_ok || len(sub) == 0 {
 			return false, false
 		}
 		fixed := n.min == n.max && sub_fixed
 		if n.min == 1 {
-			append(out, ..sub[:])
+			if _, aerr := append(out, ..sub[:]); aerr != nil {
+				return false, false
+			}
 			return fixed, true
 		}
 		if len(sub) == 1 && sub_fixed {
@@ -311,11 +351,15 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 				copy(buf[j * len(unit):], unit)
 			}
 			truncated := copies < n.min || len(buf) > MAX_TEDDY_PREFIX
-			append(out, string(buf[:min(len(buf), MAX_TEDDY_PREFIX)]))
+			if _, aerr := append(out, string(buf[:min(len(buf), MAX_TEDDY_PREFIX)])); aerr != nil {
+				return false, false
+			}
 			return fixed && !truncated, true
 		}
 		// Multiple branches repeated >= 2 times: the first iteration's branches are still mandatory prefixes.
-		append(out, ..sub[:])
+		if _, aerr := append(out, ..sub[:]); aerr != nil {
+			return false, false
+		}
 		return false, true
 	}
 	return false, false

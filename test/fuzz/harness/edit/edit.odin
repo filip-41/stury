@@ -11,6 +11,8 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
+import "stury:formats/properties"
 import "stury:formats/toml"
 import "stury:formats/xml"
 import "stury:formats/yaml"
@@ -25,10 +27,10 @@ import "stury:stury"
 // `stury.overlay_apply_jq` reconciliation, splice == reflow semantic parity) and `engine.format_range`.
 
 @(private = "file")
-EDIT_SPECS :: [19]engine.Format_Id{
+EDIT_SPECS :: [21]engine.Format_Id{
 	.Json, .Jsonc, .Json5, .Yaml, .Yaml_Merge,
 	.Toml_1_0, .Toml_1_1, .Xml, .Html, .Html_Fragment,
-	.Csv, .Tsv, .Cbor, .Msgpack, .Hcl, .Ini, .Dotenv, .Xlsx, .Ods,
+	.Csv, .Tsv, .Cbor, .Msgpack, .Hcl, .Ini, .Dotenv, .Properties, .Lua, .Xlsx, .Ods,
 }
 
 @(private = "file")
@@ -64,7 +66,7 @@ verify_commit_both :: proc(
 	exact_cmp := fid == .Json || fid == .Jsonc || fid == .Json5 ||
 		fid == .Toml_1_0 || fid == .Toml_1_1 || fid == .Yaml ||
 		fid == .Cbor || fid == .Msgpack || fid == .Hcl ||
-		fid == .Ini || fid == .Dotenv || fid == .Xml
+		fid == .Ini || fid == .Dotenv || fid == .Properties || fid == .Lua || fid == .Xml
 
 	// 1. Lossless splice commit.
 	res_s, err_s := engine.edit_commit(ov, nil, {reflow = false, edit_anchors = edit_anchors}, alloc)
@@ -280,10 +282,10 @@ stury_fuzz_fmt_range :: proc "c" (ptr: [^]u8, n: c.size_t) {
 }
 
 @(private = "file")
-RANGE_SPECS :: [10]engine.Spec{
+RANGE_SPECS :: [12]engine.Spec{
 	json.Spec.Json, json.Spec.Jsonc, json.Spec.Json5,
 	yaml.Spec.Yaml_1_2, toml.Spec.Toml_1_1, xml.Spec.Xml,
-	hcl.Spec.Hcl, ini.Spec.Ini, dotenv.Spec.Dotenv, html.Spec.Html,
+	hcl.Spec.Hcl, ini.Spec.Ini, dotenv.Spec.Dotenv, properties.Spec.Properties, lua.Spec.Lua, html.Spec.Html,
 }
 
 @(private = "file")

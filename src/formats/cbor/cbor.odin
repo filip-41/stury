@@ -65,7 +65,7 @@ error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> s
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(hook.READ_STACK)
-	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
+	if _, rok := tape.runner_ready(opts.runner); rok && spec <= max(Spec) && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
 		switch spec {
 		case .Cbor:
 			return validate_parallel(src, .Cbor, opts, allocator)
@@ -104,7 +104,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, 
 build :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(hook.READ_STACK)
 	// A text with foreign options takes the whole-text build, which refuses them.
-	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
+	if _, rok := tape.runner_ready(opts.runner); rok && spec <= max(Spec) && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
 		switch spec {
 		case .Cbor:
 			return build_parallel(src, .Cbor, opts, allocator)

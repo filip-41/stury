@@ -276,7 +276,7 @@ run_session_query :: proc(
 		res.halt_code = s.merge.halt_code if (s.merge.has_err && s.merge.err_kind == .Halted) else w.halt_code
 	}
 	if eres.err == .Stopped {
-		res.cancelled = (s.merge.cancelled || w.cancelled) && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
+		res.cancelled = opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
 	}
 }
 
@@ -329,7 +329,7 @@ jq_run :: proc(
 		t_all                = t_all,
 		t_read               = t_read,
 		load_aux             = true,
-		disable_direct_extra = opts.want_paths || opts.cancel != nil || len(opts.vars) > 0 || len(opts.aux) > 0 || opts.hooks.value_emit != nil,
+		disable_direct_extra = opts.want_paths || len(opts.vars) > 0 || len(opts.aux) > 0 || opts.hooks.value_emit != nil,
 		serial_eval          = opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0 || len(opts.vars) > 0 || len(opts.aux) > 0,
 		emit                 = {fn = emit, data = emit_ctx},
 	}, opts, allocator, &res)
@@ -455,7 +455,7 @@ sql_eval :: proc(
 		t_all                = t_all,
 		t_read               = t_read,
 		load_aux             = true,
-		disable_direct_extra = opts.want_paths || opts.cancel != nil || opts.hooks.value_emit != nil,
+		disable_direct_extra = opts.want_paths || opts.hooks.value_emit != nil,
 		serial_eval          = opts.want_paths || (prog.exec_mode == .Pipeline && !can_par_pipe) || merged_budget.memory > 0 || merged_budget.steps > 0,
 		emit                 = {fn = emit, data = emit_ctx},
 		sql_prog             = prog,

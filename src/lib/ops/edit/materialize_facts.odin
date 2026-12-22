@@ -20,7 +20,7 @@ MATERIALIZED_FORMAT := tape.Format {
 
 // The fact kinds past comments a materialized document keeps as their text.
 @(private = "file")
-MAT_TEXT_FACTS :: tape.Facts{.Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Link}
+MAT_TEXT_FACTS :: tape.Facts{.Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Merge, .Link}
 
 @(private)
 format_mat_float :: proc "contextless" (f: f64, buf: ^[64]u8) -> string {
@@ -194,7 +194,8 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 					// single-line `#` / `//` comments must not carry trailing spaces.
 					if pad && line[len(line) - 1] != ' ' && line[len(line) - 1] != '\t' {
 						eff_fmt := opts.target_format if opts.target_format != nil else base.format
-						pad_tail := eff_fmt != nil && .Attribute in eff_fmt.facts
+						// Pure markup formats (XML/HTML) declare `.Attribute` without `.Tag`; canonical `.bstury` / `MATERIALIZED_FORMAT` declare both.
+						pad_tail := eff_fmt != nil && .Attribute in eff_fmt.facts && .Tag not_in eff_fmt.facts
 						if !pad_tail && opts.target_format == nil {
 							for b in transmute([]u8)line {
 								if b == '\n' || b == '\r' {

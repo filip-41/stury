@@ -78,6 +78,30 @@ Xinclude_Xpointer_Proc :: #type proc(
 	ok:    bool,
 )
 
+// Maps a half-open byte range `[out_lo, out_hi)` in expanded XInclude output back to
+// a 1-based line and column in `file`. `included` is false for bytes from the root input.
+Xinclude_Span :: struct {
+	out_lo:   u64,
+	out_hi:   u64,
+	src_line: u64,
+	src_col:  u64,
+	file:     string,
+	included: bool,
+}
+
+// Frees all owned `file` strings and the backing array of `m`.
+destroy_xinclude_source_map :: proc(m: ^[dynamic]Xinclude_Span, allocator := context.allocator) {
+	if m == nil { return }
+	alloc := m.allocator if m.allocator.procedure != nil else allocator
+	for sp in m^ {
+		if len(sp.file) > 0 {
+			delete(sp.file, alloc)
+		}
+	}
+	delete(m^)
+	m^ = {}
+}
+
 Xinclude_Options :: struct {
 	base_uri:      string,
 	load:          Xinclude_Load_Proc,
@@ -90,6 +114,7 @@ Xinclude_Options :: struct {
 	max_includes:  int,  // 0 => DEFAULT_XINCLUDE_MAX_INCLUDES (256)
 	max_bytes:     u64,  // 0 => DEFAULT_XINCLUDE_MAX_BYTES (64 MiB)
 	no_xml_base:   bool, // when false (default), injects `xml:base="..."` on included XML elements
+	source_map:    ^[dynamic]Xinclude_Span, // optional output byte-to-source provenance map (populated only when changed)
 }
 
 @(private = "file")
@@ -150,7 +175,106 @@ expand_xinclude :: proc(
 		return nil, false, {kind = .Out_Of_Memory, message = "out of memory"}
 	}
 
-	return expand_doc(&st, src, src, opts.base_uri, 0)
+	if opts.source_map != nil && opts.source_map.allocator.procedure == nil {
+		opts.source_map.allocator = allocator
+	}
+	res_out, res_changed, res_err := expand_doc(&st, src, src, opts.base_uri, 0, nil, false, opts.source_map)
+	if (!res_changed || res_err.kind != .None) && opts.source_map != nil {
+		destroy_xinclude_source_map(opts.source_map, allocator)
+	}
+	return res_out, res_changed, res_err
+}
+
+@(private = "file")
+xi_advance_line_col :: proc "contextless" (s: []u8, line, col: ^u64) {
+	last_nl := -1
+	for b, i in s {
+		if b == '\n' {
+			line^ += 1
+			last_nl = i
+		}
+	}
+	if last_nl >= 0 {
+		col^ = u64(len(s) - last_nl)
+	} else {
+		col^ += u64(len(s))
+	}
+}
+
+@(private = "file")
+xi_emit_span :: proc(
+	smap: ^[dynamic]Xinclude_Span,
+	out_lo, out_hi: u64,
+	src_line, src_col: u64,
+	file: string,
+	included: bool,
+) -> Xinclude_Error {
+	if smap == nil || out_hi <= out_lo {
+		return {}
+	}
+	// Coalesce contiguous spans from the exact same source run.
+	if len(smap^) > 0 {
+		prev := &smap^[len(smap^) - 1]
+		if prev.out_hi == out_lo && prev.included == included && prev.file == file && src_line == prev.src_line && src_col == prev.src_col {
+			prev.out_hi = out_hi
+			return {}
+		}
+	}
+	fclone := ""
+	if len(file) > 0 {
+		fc, ferr := strings.clone(file, smap.allocator)
+		if ferr != nil {
+			return {kind = .Out_Of_Memory, message = "out of memory"}
+		}
+		fclone = fc
+	}
+	if _, aerr := append(smap, Xinclude_Span{
+		out_lo   = out_lo,
+		out_hi   = out_hi,
+		src_line = src_line,
+		src_col  = src_col,
+		file     = fclone,
+		included = included,
+	}); aerr != nil {
+		if len(fclone) > 0 { delete(fclone, smap.allocator) }
+		return {kind = .Out_Of_Memory, message = "out of memory"}
+	}
+	return {}
+}
+
+@(private = "file")
+xi_emit_remapped_spans :: proc(
+	dst: ^[dynamic]Xinclude_Span,
+	sub_src: []u8,
+	sub_spans: []Xinclude_Span,
+	src_lo, src_hi, dst_lo: u64,
+	fallback_file: string,
+	fallback_included: bool,
+) -> Xinclude_Error {
+	if dst == nil || src_hi <= src_lo {
+		return {}
+	}
+	if len(sub_spans) == 0 {
+		line, col := u64(1), u64(1)
+		end := min(src_lo, u64(len(sub_src)))
+		xi_advance_line_col(sub_src[:end], &line, &col)
+		return xi_emit_span(dst, dst_lo, dst_lo + (src_hi - src_lo), line, col, fallback_file, fallback_included)
+	}
+	for sp in sub_spans {
+		lo := max(sp.out_lo, src_lo)
+		hi := min(sp.out_hi, src_hi)
+		if hi <= lo {
+			continue
+		}
+		line, col := sp.src_line, sp.src_col
+		if lo > sp.out_lo && lo <= u64(len(sub_src)) {
+			xi_advance_line_col(sub_src[sp.out_lo:lo], &line, &col)
+		}
+		if e := xi_emit_span(dst, dst_lo + (lo - src_lo), dst_lo + (hi - src_lo), line, col, sp.file, sp.included); e.kind != .None {
+			return e
+		}
+	}
+	return {}
 }
 
 @(private = "file")
@@ -538,6 +662,8 @@ prepare_xml_fragment :: proc(
 	parent_uri: string,
 	out: ^[dynamic]u8,
 	extra_ns: []Xml_Ns_Entry = nil,
+	sub_spans: []Xinclude_Span = nil,
+	out_map: ^[dynamic]Xinclude_Span = nil,
 ) -> Xinclude_Error {
 	s := string(xml_bytes)
 	p := 0
@@ -550,7 +676,9 @@ prepare_xml_fragment :: proc(
 		ws_start := p
 		for p < len(s) && xi_is_ws(s[p]) { p += 1 }
 		if p >= len(s) {
-			return append_bytes_checked(st, out, transmute([]u8)s[ws_start:])
+			dst_lo := u64(len(out^))
+			if e := append_bytes_checked(st, out, transmute([]u8)s[ws_start:]); e.kind != .None { return e }
+			return xi_emit_remapped_spans(out_map, xml_bytes, sub_spans, u64(ws_start), u64(len(s)), dst_lo, resolved_uri, true)
 		}
 		if s[p] != '<' {
 			p = ws_start
@@ -570,7 +698,9 @@ prepare_xml_fragment :: proc(
 		}
 		if next, special, sok := skip_markup_special(s, p); special {
 			if !sok { return {kind = .Invalid_Syntax, message = "malformed markup in included XML"} }
+			dst_lo := u64(len(out^))
 			if e := append_bytes_checked(st, out, transmute([]u8)s[ws_start:next]); e.kind != .None { return e }
+			if e := xi_emit_remapped_spans(out_map, xml_bytes, sub_spans, u64(ws_start), u64(next), dst_lo, resolved_uri, true); e.kind != .None { return e }
 			p = next
 			continue
 		}
@@ -580,14 +710,18 @@ prepare_xml_fragment :: proc(
 
 	inject_base := !st.opts.no_xml_base && len(resolved_uri) > 0 && resolved_uri != parent_uri
 	if !inject_base && len(extra_ns) == 0 {
-		return append_bytes_checked(st, out, transmute([]u8)s[p:])
+		dst_lo := u64(len(out^))
+		if e := append_bytes_checked(st, out, transmute([]u8)s[p:]); e.kind != .None { return e }
+		return xi_emit_remapped_spans(out_map, xml_bytes, sub_spans, u64(p), u64(len(s)), dst_lo, resolved_uri, true)
 	}
 
 	// Locate first element start tag to inject `xml:base="..."` and/or inherited `xmlns`.
 	q := p
 	for q < len(s) && xi_is_ws(s[q]) { q += 1 }
 	if q >= len(s) || s[q] != '<' || (q + 1 < len(s) && (s[q + 1] == '/' || s[q + 1] == '!' || s[q + 1] == '?')) {
-		return append_bytes_checked(st, out, transmute([]u8)s[p:])
+		dst_lo := u64(len(out^))
+		if e := append_bytes_checked(st, out, transmute([]u8)s[p:]); e.kind != .None { return e }
+		return xi_emit_remapped_spans(out_map, xml_bytes, sub_spans, u64(p), u64(len(s)), dst_lo, resolved_uri, true)
 	}
 
 	attrs: [dynamic]Xi_Attr
@@ -610,7 +744,9 @@ prepare_xml_fragment :: proc(
 	}
 	need_base := inject_base && !has_base
 	insert_pos := tag_end - 2 if self_close else tag_end - 1
+	pre_dst_lo := u64(len(out^))
 	if e := append_bytes_checked(st, out, transmute([]u8)s[p:insert_pos]); e.kind != .None { return e }
+	if e := xi_emit_remapped_spans(out_map, xml_bytes, sub_spans, u64(p), u64(insert_pos), pre_dst_lo, resolved_uri, true); e.kind != .None { return e }
 
 	// Emit inherited `xmlns` bindings not already declared on this start tag.
 	for ns in extra_ns {
@@ -638,7 +774,9 @@ prepare_xml_fragment :: proc(
 		if e := append_escaped_xml(st, out, transmute([]u8)resolved_uri, true); e.kind != .None { return e }
 		if e := append_bytes_checked(st, out, transmute([]u8)string(`"`)); e.kind != .None { return e }
 	}
-	return append_bytes_checked(st, out, transmute([]u8)s[insert_pos:])
+	post_dst_lo := u64(len(out^))
+	if e := append_bytes_checked(st, out, transmute([]u8)s[insert_pos:]); e.kind != .None { return e }
+	return xi_emit_remapped_spans(out_map, xml_bytes, sub_spans, u64(insert_pos), u64(len(s)), post_dst_lo, resolved_uri, true)
 }
 
 // Parses a strict positive 1-based child sequence index `[1-9][0-9]*` per W3C `element()` scheme.
@@ -957,6 +1095,7 @@ extract_xpointer :: proc(
 	resolved_uri: string,
 	parent_uri: string,
 	out: ^[dynamic]u8,
+	out_map: ^[dynamic]Xinclude_Span = nil,
 ) -> Xinclude_Error {
 	doc, berr := build(xml_bytes, .Xml, xinclude_build_opts(st), st.alloc)
 	if berr != nil {
@@ -1071,7 +1210,11 @@ extract_xpointer :: proc(
 			if werr != nil {
 				return xinclude_write_error(werr, "failed to serialize xpointer root")
 			}
+			dst_lo := u64(len(out^))
 			ferr := prepare_xml_fragment(st, frag, resolved_uri, parent_uri, out)
+			if ferr.kind == .None && out_map != nil {
+				ferr = xi_emit_span(out_map, dst_lo, u64(len(out^)), 1, 1, resolved_uri, true)
+			}
 			delete(frag, st.alloc)
 			if ferr.kind != .None { return ferr }
 			continue
@@ -1085,7 +1228,11 @@ extract_xpointer :: proc(
 		if werr != nil {
 			return xinclude_write_error(werr, "failed to serialize xpointer element")
 		}
+		dst_lo := u64(len(out^))
 		perr := prepare_xml_fragment(st, frag, resolved_uri, parent_uri, out, inh_ns.entries[:])
+		if perr.kind == .None && out_map != nil {
+			perr = xi_emit_span(out_map, dst_lo, u64(len(out^)), 1, 1, resolved_uri, true)
+		}
 		delete(frag, st.alloc)
 		if perr.kind != .None { return perr }
 	}
@@ -1102,6 +1249,8 @@ expand_fallback :: proc(
 	ns_stack: ^Xml_Ns_Stack,
 	fb_ns: []Xml_Ns_Entry,
 	out_buf: ^[dynamic]u8,
+	is_included: bool,
+	out_map: ^[dynamic]Xinclude_Span,
 ) -> Xinclude_Error {
 	ns_mark := ns_stack_mark(ns_stack)
 	defer ns_stack_pop_to(ns_stack, ns_mark)
@@ -1110,11 +1259,18 @@ expand_fallback :: proc(
 			return {kind = .Out_Of_Memory, message = "out of memory"}
 		}
 	}
-	fb_out, fb_changed, fb_err := expand_doc(st, transmute([]u8)fallback_inner, doc_src, base_uri, depth + 1, ns_stack.entries[:])
+	fb_map: [dynamic]Xinclude_Span
+	if out_map != nil { fb_map.allocator = out_map.allocator }
+	defer if out_map != nil { destroy_xinclude_source_map(&fb_map, out_map.allocator) }
+	fb_out, fb_changed, fb_err := expand_doc(st, transmute([]u8)fallback_inner, doc_src, base_uri, depth + 1, ns_stack.entries[:], is_included, &fb_map if out_map != nil else nil)
 	if fb_err.kind != .None {
 		return fb_err
 	}
+	dst_lo := u64(len(out_buf^))
 	aerr := append_bytes_checked(st, out_buf, fb_out)
+	if aerr.kind == .None && out_map != nil {
+		aerr = xi_emit_remapped_spans(out_map, fb_out, fb_map[:], 0, u64(len(fb_out)), dst_lo, base_uri, is_included)
+	}
 	if fb_changed {
 		release_live_bytes(st, len(fb_out))
 		delete(fb_out, st.alloc)
@@ -1135,6 +1291,8 @@ handle_xi_include :: proc(
 	depth: int,
 	ns_stack: ^Xml_Ns_Stack,
 	out_buf: ^[dynamic]u8,
+	is_included: bool,
+	out_map: ^[dynamic]Xinclude_Span,
 ) -> Xinclude_Error {
 	href := ""
 	parse_mode := "xml"
@@ -1202,7 +1360,7 @@ handle_xi_include :: proc(
 		return {kind = .Security, message = "XInclude resource blocked by security policy"}
 	case .Not_Found, .Io_Error:
 		if has_fallback {
-			return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf)
+			return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf, is_included, out_map)
 		}
 		return {kind = .Missing_Resource, message = "XInclude resource not found"}
 	}
@@ -1231,7 +1389,12 @@ handle_xi_include :: proc(
 			text_bytes = tb
 			transcoded_owned = true
 		}
-		return append_escaped_xml(st, out_buf, text_bytes, false)
+		dst_lo := u64(len(out_buf^))
+		e := append_escaped_xml(st, out_buf, text_bytes, false)
+		if e.kind == .None && out_map != nil {
+			e = xi_emit_span(out_map, dst_lo, u64(len(out_buf^)), 1, 1, resolved_uri, true)
+		}
+		return e
 	}
 
 	// `parse="xml"` with intra-document `xpointer` (`href == ""`):
@@ -1245,7 +1408,7 @@ handle_xi_include :: proc(
 		}
 		ferr := extract_xpointer(st, doc_src, xptr, base_uri, base_uri, &frag_buf)
 		if ferr.kind == .Missing_Resource && has_fallback {
-			return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf)
+			return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf, is_included, out_map)
 		}
 		if ferr.kind != .None {
 			return ferr
@@ -1253,12 +1416,16 @@ handle_xi_include :: proc(
 		if _, aerr := append(&st.active, Xi_Active{uri = base_uri, xpointer = xptr}); aerr != nil {
 			return {kind = .Out_Of_Memory, message = "out of memory"}
 		}
-		sub_bytes, sub_changed, sub_err := expand_doc(st, frag_buf[:], doc_src, base_uri, depth + 1, nil)
+		sub_bytes, sub_changed, sub_err := expand_doc(st, frag_buf[:], doc_src, base_uri, depth + 1, nil, true, nil)
 		pop(&st.active)
 		if sub_err.kind != .None {
 			return sub_err
 		}
+		dst_lo := u64(len(out_buf^))
 		aerr := append_bytes_checked(st, out_buf, sub_bytes)
+		if aerr.kind == .None && out_map != nil {
+			aerr = xi_emit_span(out_map, dst_lo, u64(len(out_buf^)), 1, 1, base_uri, true)
+		}
 		if sub_changed {
 			release_live_bytes(st, len(sub_bytes))
 			delete(sub_bytes, st.alloc)
@@ -1290,7 +1457,10 @@ handle_xi_include :: proc(
 	if _, aerr := append(&st.active, Xi_Active{uri = resolved_uri, xpointer = xptr}); aerr != nil {
 		return {kind = .Out_Of_Memory, message = "out of memory"}
 	}
-	sub_bytes, sub_changed, sub_err := expand_doc(st, xml_bytes, xml_bytes, resolved_uri, depth + 1)
+	sub_map: [dynamic]Xinclude_Span
+	if out_map != nil { sub_map.allocator = out_map.allocator }
+	defer if out_map != nil { destroy_xinclude_source_map(&sub_map, out_map.allocator) }
+	sub_bytes, sub_changed, sub_err := expand_doc(st, xml_bytes, xml_bytes, resolved_uri, depth + 1, nil, true, &sub_map if out_map != nil else nil)
 	pop(&st.active)
 	if sub_err.kind != .None {
 		return sub_err
@@ -1302,9 +1472,9 @@ handle_xi_include :: proc(
 
 	ferr: Xinclude_Error
 	if len(xptr) > 0 {
-		ferr = extract_xpointer(st, sub_bytes, xptr, resolved_uri, base_uri, out_buf)
+		ferr = extract_xpointer(st, sub_bytes, xptr, resolved_uri, base_uri, out_buf, out_map)
 		if ferr.kind == .Missing_Resource && has_fallback {
-			return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf)
+			return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf, is_included, out_map)
 		}
 	} else if prolog_doctype(sub_bytes) {
 		// Materialize internal-subset DTD entity expansions and default attributes before DOCTYPE is stripped.
@@ -1317,10 +1487,14 @@ handle_xi_include :: proc(
 		if werr != nil {
 			return xinclude_write_error(werr, "failed to serialize included XML")
 		}
+		dst_lo := u64(len(out_buf^))
 		ferr = prepare_xml_fragment(st, frag, resolved_uri, base_uri, out_buf)
+		if ferr.kind == .None && out_map != nil {
+			ferr = xi_emit_span(out_map, dst_lo, u64(len(out_buf^)), 1, 1, resolved_uri, true)
+		}
 		delete(frag, st.alloc)
 	} else {
-		ferr = prepare_xml_fragment(st, sub_bytes, resolved_uri, base_uri, out_buf)
+		ferr = prepare_xml_fragment(st, sub_bytes, resolved_uri, base_uri, out_buf, nil, sub_map[:] if sub_changed else nil, out_map)
 	}
 	return ferr
 }
@@ -1333,6 +1507,8 @@ expand_doc :: proc(
 	base_uri: string,
 	depth: int,
 	inherited_ns: []Xml_Ns_Entry = nil,
+	is_included := false,
+	out_map: ^[dynamic]Xinclude_Span = nil,
 ) -> (
 	out: []u8,
 	changed: bool,
@@ -1368,6 +1544,7 @@ expand_doc :: proc(
 
 	elem_depth := 0
 	last_copied := 0
+	last_line, last_col := u64(1), u64(1)
 	p := 0
 
 	for {
@@ -1395,8 +1572,17 @@ expand_doc :: proc(
 
 		// Found `<xi:include ...>`!
 		changed = true
+		dst_lo := u64(len(out_buf))
 		if aerr := append_bytes_checked(st, &out_buf, transmute([]u8)s[last_copied:tag_start]); aerr.kind != .None {
 			return nil, false, aerr
+		}
+		if out_map != nil && tag_start > last_copied {
+			if serr := xi_emit_span(out_map, dst_lo, u64(len(out_buf)), last_line, last_col, base_uri, is_included); serr.kind != .None {
+				return nil, false, serr
+			}
+		}
+		if out_map != nil {
+			xi_advance_line_col(src[last_copied:tag_start], &last_line, &last_col)
 		}
 
 		after_inc := p
@@ -1413,10 +1599,13 @@ expand_doc :: proc(
 			fallback_inner = fbi
 		}
 
-		if herr := handle_xi_include(st, tag_start, attrs[:], has_fallback, fallback_inner, fb_ns.entries[:], doc_src, base_uri, depth, &ns_stack, &out_buf); herr.kind != .None {
+		if herr := handle_xi_include(st, tag_start, attrs[:], has_fallback, fallback_inner, fb_ns.entries[:], doc_src, base_uri, depth, &ns_stack, &out_buf, is_included, out_map); herr.kind != .None {
 			return nil, false, herr
 		}
 
+		if out_map != nil {
+			xi_advance_line_col(src[tag_start:after_inc], &last_line, &last_col)
+		}
 		ns_stack_pop_to(&ns_stack, ns_mark)
 		last_copied = after_inc
 		p = after_inc
@@ -1425,8 +1614,14 @@ expand_doc :: proc(
 	if !changed {
 		return src, false, {}
 	}
+	tail_dst_lo := u64(len(out_buf))
 	if aerr := append_bytes_checked(st, &out_buf, transmute([]u8)s[last_copied:]); aerr.kind != .None {
 		return nil, false, aerr
+	}
+	if out_map != nil && len(s) > last_copied {
+		if serr := xi_emit_span(out_map, tail_dst_lo, u64(len(out_buf)), last_line, last_col, base_uri, is_included); serr.kind != .None {
+			return nil, false, serr
+		}
 	}
 	// Return an exact-sized slice so caller's `delete(out, allocator)` matches allocation size.
 	exact, eerr := make([]u8, len(out_buf), st.alloc)

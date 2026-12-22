@@ -282,7 +282,7 @@ eval_embed_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		}
 		return sink.val, true
 
-	case .Literal, .Param, .Path, .Unary, .Binary, .Is_Null, .Is_Bool, .In_List, .Between, .Like, .Case, .Cast, .Call, .Subquery, .In_Subquery, .Exists_Subquery:
+	case .Literal, .Interval, .Param, .Path, .Unary, .Binary, .Is_Null, .Is_Bool, .In_List, .Between, .Like, .Case, .Cast, .Call, .Subquery, .In_Subquery, .Exists_Subquery:
 	}
 	return query.NULL, true
 }

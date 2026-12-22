@@ -1,9 +1,9 @@
 package regex
 
 // The search entry point. `search` asks the automata of dfa.odin and counting.odin first where they can answer, then
-// runs the matcher of match.odin from each start the program can match at. Under Oniguruma and I-Regexp, each start
-// is capped at ten million backtracks (ONIG_DEFAULT_RETRY_LIMIT_IN_MATCH) even when `steps` is larger; only ECMA lets
-// `steps` exceed `MAX_RETRIES`.
+// runs the matcher of match.odin from each start the program can match at. Under Oniguruma and I-Regexp, total
+// non-linear backtracking retries across start positions are capped at ten million (ONIG_DEFAULT_RETRY_LIMIT_IN_MATCH)
+// even when `steps` is larger; only ECMA lets `steps` exceed `MAX_RETRIES`.
 
 import "base:intrinsics"
 import "core:slice"
@@ -58,9 +58,9 @@ Matcher :: struct {
 // `steps` is the most work the search may do, counted in backtracks, exact-prefix skips, Teddy skips (including
 // verification), `.Map` head scans, `next_window` scans, and counting-automaton set words, and `err.kind` is `.Steps`
 // when it runs out, with the match undecided. Oniguruma and I-Regexp
-// still cap retries per start at `MAX_RETRIES` even when `steps` is larger; only ECMA lets `steps` exceed it. With
-// `steps` 0 the search keeps to the engine's own limits instead: Oniguruma's retry limit at each start, and the limits
-// that `SEARCH_RESUMES` and `COUNTING_WORK` give. A caller with a `tape.Budget` refuses a spent budget itself, as 0
+// still cap total non-linear retries across start positions at `MAX_RETRIES` even when `steps` is larger; only ECMA
+// lets `steps` exceed it. With `steps` 0 the search keeps to the engine's own limits instead: `MAX_RETRIES` total
+// non-linear retries across start positions, and the limits that `SEARCH_RESUMES` and `COUNTING_WORK` give. A caller with a `tape.Budget` refuses a spent budget itself, as 0
 // here is not a spent one, and passes what is left. The memory limits are fixed. `scratch.spent` is what the search
 // took, for the caller to charge.
 @(require_results)

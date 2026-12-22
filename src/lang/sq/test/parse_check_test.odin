@@ -2206,3 +2206,99 @@ def f(x: int): int = x + 1
 	}, &src)
 	testing.expectf(t, sw.bad == 0 && sw.refused > 0, "compile OOM sweep: runs=%d refused=%d bad=%d first_bad=%d", sw.runs, sw.refused, sw.bad, sw.first_bad)
 }
+
+@(test)
+span_sources_unclosed_blocks_match_exhaustiveness_and_def_shadow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `Program.sources`, `source_name`, `program_source_for`, `span_line_col`, and `referenced_source_spans`.
+	{
+		src := "let x = sources.cfg;\nx"
+		p := expect_ok(t, src, {source_name = "test.sq"})
+		defer sq.destroy_program(p)
+		testing.expect_value(t, len(p.sources), 1)
+		testing.expect_value(t, p.sources[0].name, "test.sq")
+		testing.expect_value(t, p.sources[0].text, p.source)
+		testing.expect_value(t, len(p.referenced_sources), 1)
+		testing.expect_value(t, len(p.referenced_source_spans), 1)
+		if len(p.referenced_source_spans) == 1 {
+			sp := p.referenced_source_spans[0]
+			sf, ok := sq.program_source_for(p, sp)
+			testing.expect(t, ok && sf.name == "test.sq")
+			l, c := sq.span_line_col(p, sp)
+			testing.expect_value(t, l, 1)
+			testing.expect_value(t, c, 9)
+			testing.expect_value(t, src[sp.lo:sp.hi], "sources.cfg")
+		}
+	}
+
+	// 2. Missing `}` before non-EOF delimiters reports unclosed `{` block.
+	for bad in ([?]string{
+		`[for x in input { yield x ]`,
+		`count(for x in input { let y = x )`,
+		`[for x in input { yield x , 1]`,
+		`for x in input { let y = x`,
+	}) {
+		e := expect_err_kind(t, bad, .Syntax)
+		testing.expect_value(t, e.message, "unclosed '{' block (expected '}')")
+	}
+
+	// 3. `match` exhaustiveness warnings.
+	{
+		p_warn := expect_ok(t, `match input { 1 -> 'a', 2 -> 'b' }`)
+		defer sq.destroy_program(p_warn)
+		testing.expect(t, len(p_warn.warnings) == 1 && strings.contains(p_warn.warnings[0].message, "non-exhaustive match"))
+
+		p_wild := expect_ok(t, `match input { 1 -> 'a', _ -> 'b' }`)
+		defer sq.destroy_program(p_wild)
+		testing.expect_value(t, len(p_wild.warnings), 0)
+
+		p_bind := expect_ok(t, `match input { 1 -> 'a', other -> other }`)
+		defer sq.destroy_program(p_bind)
+		testing.expect_value(t, len(p_bind.warnings), 0)
+
+		p_bool := expect_ok(t, `input: bool; match input { true -> 1, false -> 0 }`)
+		defer sq.destroy_program(p_bool)
+		testing.expect_value(t, len(p_bool.warnings), 0)
+
+		p_nb := expect_ok(t, `input: bool?; match input { true -> 1, false -> 0 }`)
+		defer sq.destroy_program(p_nb)
+		testing.expect(t, len(p_nb.warnings) == 1 && strings.contains(p_nb.warnings[0].message, "non-exhaustive match"))
+
+		p_nb_ok := expect_ok(t, `input: bool?; match input { true -> 1, false -> 0, null -> -1 }`)
+		defer sq.destroy_program(p_nb_ok)
+		testing.expect_value(t, len(p_nb_ok.warnings), 0)
+	}
+
+	// 4. `def`-shadows-builtin messages and no spurious builtin wrong-arity cascade under Enforce.
+	{
+		p_warn := expect_ok(t, `def count(a, b) = a + b; count(1, 2)`)
+		defer sq.destroy_program(p_warn)
+		testing.expect(t, len(p_warn.warnings) == 1 && strings.contains(p_warn.warnings[0].message, "function 'count' shadows builtin 'count'"))
+
+		p_rec, r_errs := sq.compile(`def lower(x) = lower(x); lower('A')`, {}, context.allocator)
+		testing.expect(t, p_rec == nil)
+		defer sq.destroy_errors(r_errs, context.allocator)
+		found_rec_hint := false
+		for e in r_errs {
+			if strings.contains(e.message, "rename this def") { found_rec_hint = true }
+		}
+		testing.expect(t, found_rec_hint)
+
+		p_enf, e_errs := sq.compile(`def count(a, b) = a + b; count(1, 2)`, {shadow_policy = .Enforce}, context.allocator)
+		testing.expect(t, p_enf == nil)
+		defer sq.destroy_errors(e_errs, context.allocator)
+		testing.expect_value(t, len(e_errs), 1)
+		if len(e_errs) == 1 {
+			testing.expect(t, strings.contains(e_errs[0].message, "function 'count' shadows builtin 'count'"), e_errs[0].message)
+		}
+
+		p_arity, a_errs := sq.compile(`def count(a, b) = a + b; count(1)`, {shadow_policy = .Warn}, context.allocator)
+		testing.expect(t, p_arity == nil)
+		defer sq.destroy_errors(a_errs, context.allocator)
+		testing.expect_value(t, len(a_errs), 1)
+		if len(a_errs) == 1 {
+			testing.expect(t, strings.contains(a_errs[0].message, "shadows builtin 'count'"), a_errs[0].message)
+		}
+	}
+}

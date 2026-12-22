@@ -152,8 +152,10 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 		out_ydialect, out_yset := effective_out_yaml_schema(o)
 		return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii, format = tape.Yaml_Options{dialect = out_ydialect} if out_yset else nil}
 	case .Html:        return {indent = ind, tab = tab, ascii = o.ascii}
-	case .Hcl:         return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
-	case .Dotenv:      return {sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Hcl:        return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Dotenv:     return {sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Properties: return {sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Lua:        return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
 	}
 	return {}
 }
@@ -428,6 +430,27 @@ write_json_scalar :: proc(
 }
 
 @(private)
+Count_Only_Emitter :: struct {
+	count:    u64,
+	limit:    u64,
+	exceeded: bool,
+}
+
+@(private)
+count_only_emitter :: proc(ce: ^Count_Only_Emitter) -> engine.Emitter {
+	cb :: proc(data: rawptr, b: []u8) -> bool {
+		c := (^Count_Only_Emitter)(data)
+		if c.exceeded || u64(len(b)) > c.limit - min(c.count, c.limit) {
+			c.exceeded = true
+			return false
+		}
+		c.count += u64(len(b))
+		return true
+	}
+	return {fn = cb, data = ce}
+}
+
+@(private)
 render_value_to_emitter :: proc(
 	h: ^query.Heap,
 	v: query.Value,
@@ -438,6 +461,9 @@ render_value_to_emitter :: proc(
 	stream_chunks: bool,
 	nul_err: ^bool,
 	rs: ^Render_Scratch,
+	cap_room: u64 = 0,
+	cap_active := false,
+	cap_exceeded: ^bool = nil,
 ) -> (st: query.Status, stopped: bool) {
 	clear(scratch)
 	if h.tainted { return .Error, false }
@@ -471,8 +497,32 @@ render_value_to_emitter :: proc(
 			}
 			if st = open_render_container(h, scratch, stack, query.retain(v), cfg); st != .Ok { return st, false }
 			depth_cap := query.depth_limit(h)
+			cap_checked := false
 			for len(stack^) > 0 {
 				if stream_chunks && !query.value_has_partial(v) && emit.fn != nil && len(scratch) >= STREAM_CHUNK_FLUSH {
+					if !cap_checked && cap_active {
+						cap_checked = true
+						ce := Count_Only_Emitter{limit = cap_room}
+						c_scratch := make([dynamic]u8, 0, min(STREAM_CHUNK_FLUSH, 4096), h.allocator)
+						defer delete(c_scratch)
+						c_rs: Render_Scratch
+						render_scratch_init(&c_rs, h.allocator)
+						defer render_scratch_destroy(&c_rs)
+						c_nul := false
+						c_st, _ := render_value_to_emitter(h, v, cfg, prefix, &c_scratch, count_only_emitter(&ce), true, &c_nul, &c_rs)
+						if ce.exceeded {
+							if cap_exceeded != nil { cap_exceeded^ = true }
+							return .Ok, true
+						}
+						if c_st != .Ok {
+							if c_nul { nul_err^ = true }
+							if c_rs.nf_err != "" {
+								rs.nf_err = c_rs.nf_err
+								c_rs.nf_err = ""
+							}
+							return c_st, false
+						}
+					}
 					if !engine.emit_bytes(emit, scratch[:]) { return .Ok, true }
 					clear(scratch)
 				}

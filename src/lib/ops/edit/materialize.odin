@@ -228,11 +228,11 @@ materialize_subtree :: proc(
 		}
 	}
 
-	// Marking `.Tolerated` when `target_format != nil` prevents format writers (notably `xml.write`)
+	// Marking `.Synthetic_Src` when `target_format != nil` prevents format writers (notably `xml.write`)
 	// from treating materialized decoded UTF-8 text as raw source bytes eligible for verbatim copying.
 	flags := tape.Doc_Flags{.Owns_Src}
 	if opts.target_format != nil {
-		flags += {.Tolerated}
+		flags += {.Synthetic_Src}
 	}
 	doc = docbuf.finish(&cx.buf, opts.target_format if opts.target_format != nil else &MATERIALIZED_FORMAT, flags) or_return
 	return doc, nil

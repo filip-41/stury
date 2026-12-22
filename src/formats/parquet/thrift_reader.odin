@@ -103,6 +103,46 @@ tr_list_header :: proc "contextless" (r: ^Thrift_Reader) -> (elem_type: u8, coun
 	return elem_type, count, true
 }
 
+@(private, require_results)
+tr_skip_prim_list :: #force_inline proc "contextless" (r: ^Thrift_Reader, et: u8, count: int, steps: ^u64, max_steps: u64) -> (handled: bool, ok: bool) {
+	charge :: #force_inline proc "contextless" (n: int, steps: ^u64, max_steps: u64) -> bool {
+		if max_steps > 0 && steps != nil {
+			if u64(n) > max_steps - min(steps^, max_steps) {
+				steps^ = max_steps + 1
+				return false
+			}
+			steps^ += u64(n)
+		}
+		return true
+	}
+	switch et {
+	case CT_BOOL_TRUE, CT_BOOL_FALSE, CT_BYTE:
+		if !charge(count, steps, max_steps) { return true, false }
+		r.pos += count
+	case CT_I16, CT_I32, CT_I64:
+		if !charge(count, steps, max_steps) { return true, false }
+		for _ in 0 ..< count {
+			if _, uok := tr_uvarint(r); !uok { return true, false }
+		}
+	case CT_DOUBLE:
+		if count > (len(r.buf) - r.pos) / 8 { return true, false }
+		if !charge(count, steps, max_steps) { return true, false }
+		r.pos += count * 8
+	case CT_UUID:
+		if count > (len(r.buf) - r.pos) / 16 { return true, false }
+		if !charge(count, steps, max_steps) { return true, false }
+		r.pos += count * 16
+	case CT_BINARY:
+		if !charge(count, steps, max_steps) { return true, false }
+		for _ in 0 ..< count {
+			if _, bok := tr_bytes(r); !bok { return true, false }
+		}
+	case:
+		return false, false
+	}
+	return true, true
+}
+
 // Skips one unknown Thrift Compact value iteratively (max nesting 64).
 @(private, require_results)
 tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8, steps: ^u64 = nil, max_steps: u64 = 0) -> bool {
@@ -189,8 +229,13 @@ tr_skip :: proc "contextless" (r: ^Thrift_Reader, root_ftype: u8, steps: ^u64 = 
 				if !ok || count < 0 || count > len(r.buf) - r.pos { return false }
 				if count > 0 {
 					if sp > MAX_SKIP_DEPTH { return false }
-					stack[sp] = {kind = .List, ftype = et, rem = count}
-					sp += 1
+					handled, hok := tr_skip_prim_list(r, et, count, steps, max_steps)
+					if handled {
+						if !hok { return false }
+					} else {
+						stack[sp] = {kind = .List, ftype = et, rem = count}
+						sp += 1
+					}
 				}
 			case CT_MAP:
 				count, ok := tr_uvarint(r)

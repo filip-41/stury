@@ -3,6 +3,7 @@ package cli_tests
 import "core:fmt"
 import "core:io"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:testing"
 import "stury:cli"
@@ -950,7 +951,7 @@ cli_sq_aux_parse_error_blames_aux_file_and_help_lists_sq :: proc(t: ^testing.T) 
 		r := invoke({"--help"}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, "stury --sq [options] <sq> [file...]"), r.stdout)
-		testing.expect(t, strings.contains(r.stdout, "stury help <sq|sql|jsonpath|xpath|css>"), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, "stury help <jq|sq|sql|jsonpath|xpath|css>"), r.stdout)
 	}
 }
 
@@ -1351,6 +1352,69 @@ cli_sq_unified_edit_and_check_features :: proc(t: ^testing.T) {
 		expect_cli(t, {"help", "unknown_sq_topic_xyz"}, want_code = 2, stderr_contains = "(topics: jq, sql, sq,")
 
 		sqf := write_tmp_str(t, dir, "divzero.sq", "let a = 1;\nlet b = 2;\nlet c = 3;\n1 / 0\n"); defer delete(sqf)
-		expect_cli(t, {"--sq", "-f", sqf, "-n"}, want_code = 5, stderr_contains = "query 4:3): division by zero")
+		want_rt := fmt.aprintf("query %s:4:3): division by zero", sqf); defer delete(want_rt)
+		r_rt := invoke({"--sq", "-f", sqf, "-n"})
+		defer run_out_destroy(&r_rt)
+		testing.expect_value(t, r_rt.code, 5)
+		testing.expect(t, strings.contains(r_rt.stderr, want_rt), r_rt.stderr)
+		testing.expect(t, strings.contains(r_rt.stderr, "1 / 0"), r_rt.stderr)
+
+		// Inline `<sq>` keeps `(input ..., query <line>:<col>)` without a filename.
+		expect_cli(t, {"--sq", "-n", "1 / 0"}, want_code = 5, stderr_contains = "query 1:3): division by zero")
+
+		// Unknown `sources.*` warning includes `line:col` and span snippet; `-f` preserves leading newline line numbers.
+		r_src := invoke({"--sq", "-n", `sources.missing`})
+		defer run_out_destroy(&r_src)
+		testing.expect_value(t, r_src.code, 0)
+		testing.expect(t, strings.contains(r_src.stderr, "1:1: unknown source 'sources.missing'"), r_src.stderr)
+		testing.expect(t, strings.contains(r_src.stderr, "^~~~~~~~~~~~~~~"), r_src.stderr)
+
+		sq_lead := write_tmp_str(t, dir, "leading.sq", "\nunknown_id\n"); defer delete(sq_lead)
+		r_lead := invoke({"--sq", "-f", sq_lead, "-n"})
+		defer run_out_destroy(&r_lead)
+		testing.expect_value(t, r_lead.code, 3)
+		testing.expect(t, strings.contains(r_lead.stderr, ":2:1: unknown identifier 'unknown_id'"), r_lead.stderr)
+		testing.expect(t, strings.contains(r_lead.stderr, "^~~~~~~~~~"), r_lead.stderr)
 	}
 }
+
+@(test)
+sq_cli_include_modules :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	lib_dir, _ := filepath.join({dir, "lib"}); defer delete(lib_dir)
+	_ = os.make_directory(lib_dir)
+
+	base := write_tmp_str(t, lib_dir, "helpers.sq", "def triple(x) = x * 3\n"); defer delete(base)
+	mid := write_tmp_str(t, dir, "mid.sq", "include \"helpers\"\ndef six(x) = triple(x) * 2\n"); defer delete(mid)
+	main_f := write_tmp_str(t, dir, "main.sq", "include \"mid\"\nsix(input.n)\n"); defer delete(main_f)
+
+	r_ok := invoke({"--sq", "-L", lib_dir, "-f", main_f}, transmute([]u8)string(`{"n":7}`))
+	defer run_out_destroy(&r_ok)
+	testing.expectf(t, r_ok.code == 0, "code=%d stderr=%s", r_ok.code, r_ok.stderr)
+	testing.expect_value(t, strings.trim_space(r_ok.stdout), "42")
+
+	// `--no-file-refs` rejects `include`.
+	r_deny := invoke({"--sq", "--no-file-refs", "-L", lib_dir, "-f", main_f}, transmute([]u8)string(`{"n":7}`))
+	defer run_out_destroy(&r_deny)
+	testing.expect_value(t, r_deny.code, 3)
+	testing.expect(t, strings.contains(r_deny.stderr, "--no-file-refs"), r_deny.stderr)
+
+	// Compile error snippet renders from the included file.
+	bad_inc := write_tmp_str(t, dir, "bad_inc.sq", "let ok = 1;\nlet nope = missing_var;\n"); defer delete(bad_inc)
+	bad_main := write_tmp_str(t, dir, "bad_main.sq", "include \"bad_inc.sq\"\n1\n"); defer delete(bad_main)
+	r_err := invoke({"--sq", "-f", bad_main, "-n"})
+	defer run_out_destroy(&r_err)
+	testing.expect_value(t, r_err.code, 3)
+	testing.expect(t, strings.contains(r_err.stderr, "bad_inc.sq"), r_err.stderr)
+	testing.expect(t, strings.contains(r_err.stderr, "missing_var"), r_err.stderr)
+
+	// Cycle detection works across files.
+	cyc_a := write_tmp_str(t, dir, "cyc_a.sq", "include \"cyc_b.sq\"\n1\n"); defer delete(cyc_a)
+	cyc_b := write_tmp_str(t, dir, "cyc_b.sq", "include \"cyc_a.sq\"\n"); defer delete(cyc_b)
+	r_cyc := invoke({"--sq", "-f", cyc_a, "-n"})
+	defer run_out_destroy(&r_cyc)
+	testing.expect_value(t, r_cyc.code, 3)
+	testing.expect(t, strings.contains(r_cyc.stderr, "cyclic include:"), r_cyc.stderr)
+}
+

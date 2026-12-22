@@ -439,3 +439,39 @@ test_check_value_first_error_preserves_owner_site :: proc(t: ^testing.T) {
 	testing.expect(t, !rv.valid, "expected invalid")
 	testing.expectf(t, strings.contains(rv.err.keyword_location, "/properties/foo"), "expected /properties/foo in keyword_location, got %q", rv.err.keyword_location)
 }
+
+@(test)
+test_check_value_number_text_invalid_and_nonfinite :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	compile_num := proc(t: ^testing.T, kinds: rules.Kinds, opts := rules.Rules{}) -> check.Plan {
+		b := mock.db_init()
+		b.d.root = mock.db_node(&b, mock.make_node(kinds, opts))
+		return mock.db_compile(t, &b)
+	}
+
+	p_num := compile_num(t, {.Number}); defer check.plan_destroy(&p_num)
+	p_int := compile_num(t, {.Integer}); defer check.plan_destroy(&p_int)
+	p_min := compile_num(t, {.Number}, {minimum = "0"}); defer check.plan_destroy(&p_min)
+	p_max := compile_num(t, {.Number}, {maximum = "0"}); defer check.plan_destroy(&p_max)
+
+	expect_valid := proc(t: ^testing.T, plan: ^check.Plan, txt: string, want: bool, msg: string) {
+		r := check.check_value(rules.Number_Text{text = txt}, plan)
+		defer check.result_destroy(&r)
+		testing.expectf(t, r.valid == want, "%s: Number_Text{%q} got valid=%v", msg, txt, r.valid)
+	}
+
+	expect_valid(t, &p_num, "abc", false, "invalid text must fail bare number")
+	expect_valid(t, &p_num, "12.3.4", false, "malformed decimal must fail bare number")
+	expect_valid(t, &p_num, "NaN", true, "NaN passes bare number")
+	expect_valid(t, &p_num, "Inf", true, "Inf passes bare number")
+	expect_valid(t, &p_num, "-Inf", true, "-Inf passes bare number")
+	expect_valid(t, &p_int, "NaN", false, "NaN fails integer")
+	expect_valid(t, &p_int, "Inf", false, "Inf fails integer")
+	expect_valid(t, &p_min, "Inf", true, "+Inf satisfies minimum: 0")
+	expect_valid(t, &p_min, "-Inf", false, "-Inf fails minimum: 0")
+	expect_valid(t, &p_min, "NaN", false, "NaN fails minimum: 0")
+	expect_valid(t, &p_max, "-Inf", true, "-Inf satisfies maximum: 0")
+	expect_valid(t, &p_max, "Inf", false, "+Inf fails maximum: 0")
+	expect_valid(t, &p_max, "NaN", false, "NaN fails maximum: 0")
+}

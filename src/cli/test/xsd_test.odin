@@ -292,5 +292,14 @@ cli_xsd_and_dtd_end_to_end :: proc(t: ^testing.T) {
 		f_samp := write_tmp_file(t, dir, "widget_sample.xml", transmute([]u8)r_samp.stdout); defer delete(f_samp)
 		r_rt := invoke({"check", "--schema", f_nsa, f_samp}); defer run_out_destroy(&r_rt)
 		testing.expectf(t, r_rt.code == 0, "sample XML failed check --schema: out=%s err=%s", r_samp.stdout, r_rt.stderr)
+
+		// 12. Plain `stury check file.xml` validates internal DOCTYPE subset automatically, treating entity-only subsets as valid.
+		r_plain_ok := invoke({"check", f_doc_ok}); defer run_out_destroy(&r_plain_ok)
+		testing.expect_value(t, r_plain_ok.code, 0)
+		r_plain_bad := invoke({"check", f_doc_bad}); defer run_out_destroy(&r_plain_bad)
+		testing.expect_value(t, r_plain_bad.code, 1)
+		f_ent_only := write_tmp_file(t, dir, "ent_only.xml", transmute([]u8)string("<!DOCTYPE note [<!ENTITY hi \"hello\">]><note>&hi;</note>\n")); defer delete(f_ent_only)
+		r_ent_only := invoke({"check", f_ent_only}); defer run_out_destroy(&r_ent_only)
+		testing.expect_value(t, r_ent_only.code, 0)
 	}
 }

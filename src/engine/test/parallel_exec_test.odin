@@ -6,8 +6,11 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:engine"
+import "stury:formats/cbor"
 import "stury:formats/dsv"
 import "stury:formats/json"
+import "stury:formats/msgpack"
+import "stury:formats/xml"
 import "stury:host"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
@@ -1213,4 +1216,52 @@ dsv_speculative_wave_cross_16m_boundary :: proc(t: ^testing.T) {
 	testing.expect_value(t, r_par.emitted, r_ser.emitted)
 	testing.expect_value(t, stats.fallback_reason, "")
 	testing.expect(t, string(par_buf.bytes[:]) == string(ser_buf.bytes[:]))
+}
+
+@(test)
+incomplete_runner_falls_back_single_threaded :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	no_start := tape.Runner{threads = 4, finish = proc(_: rawptr) {}}
+	no_finish := tape.Runner{threads = 4, start = proc(_: rawptr, _: int, _: proc(_: rawptr), _: rawptr) {}}
+
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 4500 {
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n", i)
+	}
+	ndjson := transmute([]u8)strings.to_string(sb)
+
+	prog, perrs := jq.compile(`.id`)
+	testing.expect_value(t, len(perrs), 0)
+	defer jq.destroy_program(prog)
+	plan := jq.analyze(prog)
+	defer jq.destroy_plan(&plan)
+
+	bads := [2]tape.Runner{no_start, no_finish}
+	for &bad in bads {
+		dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = &bad, input_bytes = len(ndjson)})
+		testing.expect(t, !dec.parallel)
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+		res := engine.execute(&plan.contract, &dec, ndjson, {
+			runner = &bad,
+			emit   = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb.lines), 4500)
+
+		// Format entry points also ignore incomplete runners safely.
+		testing.expect_value(t, json.validate(transmute([]u8)string(`{"a":1}`), .Json, {runner = &bad}), nil)
+		testing.expect_value(t, dsv.validate(transmute([]u8)string("a,b\n1,2\n"), .Csv, {runner = &bad}), nil)
+		cbor_doc, cerr := cbor.build([]u8{0x01}, .Cbor, {runner = &bad})
+		testing.expect_value(t, cerr, nil)
+		tape.destroy(&cbor_doc)
+		mp_doc, merr := msgpack.build([]u8{0x01}, .Msgpack, {runner = &bad})
+		testing.expect_value(t, merr, nil)
+		tape.destroy(&mp_doc)
+		xml_doc, xerr := xml.build(transmute([]u8)string("<r/>"), .Xml, {runner = &bad})
+		testing.expect_value(t, xerr, nil)
+		tape.destroy(&xml_doc)
+	}
 }

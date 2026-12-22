@@ -253,9 +253,9 @@ eval_serial_whole_batch :: proc(
 
 @(private = "file")
 can_eval_records_parallel :: proc "contextless" (parallel: bool, ro: tape.Options, plan: ^query.Plan, opts: ^Exec_Options) -> bool {
+	_, rok := tape.runner_ready(ro.runner)
 	return parallel &&
-		ro.runner != nil &&
-		ro.runner.threads > 0 &&
+		rok &&
 		opts.eval != nil &&
 		(plan == nil || len(plan.serial_why) == 0) &&
 		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
@@ -275,7 +275,8 @@ exec_records :: proc(
 	if !framed {
 		return exec_scan(plan, dec, src, opts) if dec.demand_mode == .Partial else exec_whole(dec, src, opts)
 	}
-	ro := build_tape_opts(opts, allow_parallel = parallel && opts.runner != nil && opts.runner.threads > 0)
+	_, opt_rok := tape.runner_ready(opts.runner)
+	ro := build_tape_opts(opts, allow_parallel = parallel && opt_rok)
 	is_container := .Container_Records in dec.entry.caps
 	force_whole_recs := force_whole
 	has_rec_budget := ro.budget.depth > 0 || ro.budget.nodes > 0 || ro.budget.steps > 0 || ro.budget.expansion > 0
@@ -384,6 +385,10 @@ exec_records :: proc(
 		can_eval_par = false
 	}
 	for {
+		if exec_cancelled(opts.cancel) {
+			res.err = .Stopped
+			return res
+		}
 		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, scan_dem, out_recs[:], docs[:], scan_read, opts.allocator)
 		if track_stats {
@@ -520,7 +525,7 @@ exec_records_next_whole :: proc(
 
 @(private)
 can_build_single_record :: proc "contextless" (dec: ^Decision, raw: []u8) -> bool {
-	return len(raw) > 0 && .Tabular_Header not_in dec.entry.caps && .Columnar_Buffered_Write not_in dec.entry.caps && dec.framing != .Members
+	return len(raw) > 0 && .Tabular_Header not_in dec.entry.caps && .Columnar_Buffered_Write not_in dec.entry.caps && .Container_Records not_in dec.entry.caps && dec.framing != .Members
 }
 
 @(private)

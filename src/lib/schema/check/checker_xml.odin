@@ -719,10 +719,19 @@ validate_one_pending_attr :: proc(
 		return true, false
 	}
 
-	idx := member_find(h.plan, am, attr_name)
-	if idx < 0 && colon > 0 && len(h.plan.target_ns) > 0 {
+	idx: i32 = -1
+	if colon < 0 {
+		if cidx := member_find(h.plan, am, attr_name); cidx >= 0 {
+			is_qual := len(h.plan.attr_ns_qual) > 0 && h.plan.attr_ns_qual[int(am.block) + int(cidx)]
+			if !is_qual {
+				idx = cidx
+			}
+		}
+	} else if len(h.plan.target_ns) > 0 && len(h.plan.attr_ns_qual) > 0 {
 		if uri, found := xml_resolve_ns(h, attr_name[:colon]); found && uri == h.plan.target_ns {
-			idx = member_find(h.plan, am, attr_name[colon + 1:])
+			if cidx := member_find(h.plan, am, attr_name[colon + 1:]); cidx >= 0 && h.plan.attr_ns_qual[int(am.block) + int(cidx)] {
+				idx = cidx
+			}
 		}
 	}
 

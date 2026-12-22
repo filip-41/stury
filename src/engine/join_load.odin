@@ -191,7 +191,7 @@ load_aux_json_lines_parallel :: proc(
 	rec_dem: ^tape.Demand,
 	alloc: runtime.Allocator,
 ) -> (res: Aux_Load_Result, handled: bool) {
-	if jspec != .Json || s.opts.runner == nil || s.opts.runner.threads <= 0 || s.opts.pieces != nil {
+	if _, rok := tape.runner_ready(s.opts.runner); jspec != .Json || !rok || s.opts.pieces != nil {
 		return {}, false
 	}
 	if len(s.src) < tape.PARALLEL_RECORDS_FROM || s.opts.budget.memory > 0 || s.opts.budget.steps > 0 {

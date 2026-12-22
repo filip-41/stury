@@ -271,6 +271,22 @@ stury edit '(css("a.ad") | .&href) = "/sale"' page.html
 stury edit --diff '(css("a.ad") | .&href) = "/sale"' page.html`,
   },
   {
+    id: 'config-formats',
+    group: 'Edit & Format',
+    title: 'Edit Java .properties and data-only Lua',
+    files: ['server.toml'],
+    script: `# Lossless edit on Java .properties (bare keys, ':' separators, and '!' comments stay intact).
+printf '! app config\\nserver.host : localhost\\nflag\\n' > app.properties
+stury edit --from properties '.flag = "yes"' app.properties
+
+# Query, format, and surgically edit data-only Lua 5.4 tables without --reflow.
+printf '-- config\\nreturn {\\n  host = '\''localhost'\'',\\n  port = 8080,\\n}\\n' > config.lua
+stury edit --from lua '.port = 9090 | .tls = true' config.lua
+
+# Convert TOML directly to a data-only Lua config table.
+stury fmt --to lua server.toml`,
+  },
+  {
     id: 'fmt',
     group: 'Edit & Format',
     title: 'Format, sort keys and check style',

@@ -136,3 +136,36 @@ test_html_rejects_xml_arrays_and_wires_check_infer :: proc(t: ^testing.T) {
 	defer check.result_destroy(&r_bad_frag)
 	testing.expect(t, !r_bad_frag.valid && r_bad_frag.err.kind == .Bad_Option && r_bad_frag.err.keyword == "format")
 }
+
+@(test)
+test_html_validate_all_warnings_and_hard_errors :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Valid HTML yields 0 warnings and nil hard error.
+	ws_ok, err_ok := html.validate_all(transmute([]u8)string(`<!DOCTYPE html><html><head><title>ok</title></head><body><p>hi</p></body></html>`))
+	defer delete(ws_ok)
+	testing.expect_value(t, err_ok, nil)
+	testing.expect_value(t, len(ws_ok), 0)
+
+	// Malformed HTML collects parse errors as warnings without failing.
+	ws_bad, err_bad := html.validate_all(transmute([]u8)string(`<div><p>unclosed</span>`))
+	defer delete(ws_bad)
+	testing.expect_value(t, err_bad, nil)
+	testing.expect(t, len(ws_bad) >= 2)
+
+	// Fragment mode works cleanly.
+	ws_frag, err_frag := html.validate_all(transmute([]u8)string(`<div>hi</span>`), .Fragment)
+	defer delete(ws_frag)
+	testing.expect_value(t, err_frag, nil)
+	testing.expect(t, len(ws_frag) >= 1)
+
+	// Option and budget errors remain hard errors even in warn mode.
+	ws_opt, err_opt := html.validate_all(transmute([]u8)string(`<p>ok</p>`), .Html, {format = tape.Xml_Options{arrays = .Always}})
+	defer delete(ws_opt)
+	testing.expect_value(t, err_opt, tape.Error(tape.Bad_Option{"format"}))
+
+	ws_b, err_b := html.validate_all(transmute([]u8)string(`<div><p>a</p><p>b</p></div>`), .Fragment, {budget = {steps = 1}})
+	defer delete(ws_b)
+	exc, is_exc := err_b.(tape.Exceeded)
+	testing.expect(t, is_exc && exc.kind == .Steps)
+}

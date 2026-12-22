@@ -100,6 +100,7 @@ Cli_Worker_Extra :: struct {
 	line_scan_pos:   u64,
 	line_scan_nl:    i64,
 	line_offset:        i64,
+	xinclude_map:       []engine.Xinclude_Span,
 	rec_index_offset:   u64,
 	stream_stdin:       bool,
 	mmap_releaser:      ^Mmap_Releaser,
@@ -451,7 +452,7 @@ shared_query_init_sql :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Sql
 	scfg.fast_json = fast_json_mode_of(o, cfg) if prog.is_select_star else .None
 	scfg.vars = sh.cli_vars
 	stury.session_init_sql(&sh.session, prog, scfg, alloc)
-	if can_direct_tabular(o, cfg, cfg.to_spec) || cfg.to_render == .Table {
+	if cfg.to_tabular || cfg.to_render != .None || cfg.to_columnar {
 		if cols, cok := stury.sql_static_select_columns(prog, alloc); cok {
 			sh.static_tab_cols = cols
 			if can_direct_tabular(o, cfg, cfg.to_spec) {

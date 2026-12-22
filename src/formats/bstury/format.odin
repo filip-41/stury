@@ -142,6 +142,9 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no
 	case NUM_U64:
 		if t.n != 8 { return {} }
 		v := kernel.load8(p)
+		if v <= u64(max(i64)) {
+			return {bits = v, kind = .Int}
+		}
 		return {bits = v, kind = .Uint}
 	case NUM_F32:
 		if t.n != 4 { return {} }

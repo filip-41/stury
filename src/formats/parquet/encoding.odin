@@ -1,7 +1,9 @@
+#+vet !unused-imports
 package parquet
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:simd"
 import "stury:lib/base/kernel"
 
 // Parquet RLE/Bit-Packed hybrid, deprecated BIT_PACKED, DELTA_BINARY_PACKED, and BYTE_STREAM_SPLIT codecs.
@@ -26,7 +28,7 @@ rle_read_val :: #force_inline proc "contextless" (src_p: [^]u8, src_len: int, po
 	return val, true
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 bit_unpack_next :: #force_inline proc "contextless" (
 	src_p: [^]u8,
 	bp: ^int,
@@ -67,7 +69,7 @@ bit_pack_put :: #force_inline proc "contextless" (
 	}
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 rle_next_run :: #force_inline proc "contextless" (
 	src: []u8,
 	pos: ^int,
@@ -95,6 +97,164 @@ rle_next_run :: #force_inline proc "contextless" (
 	return false, int(min(groups_u64 * 8, u64(rem))), 0, bp_start, bp_end, true
 }
 
+@(private = "file")
+FLOOR_TIER :: kernel.Tier.V2 when ODIN_ARCH == .amd64 else kernel.Tier.Base
+
+// Unpacks 8 values of width `bw` (`1..=32`) from `src_p[bp:bp_end]` into `dst[0..7]`.
+// Caller guarantees `bp + int(bw) <= bp_end`.
+@(private, require_results)
+unpack_bits_8_u32 :: #force_inline proc "contextless" (
+	dst: [^]u32,
+	src_p: [^]u8,
+	bp: int,
+	bp_end: int,
+	bw: uint,
+	mask: u64,
+) -> (ok: bool) #no_bounds_check {
+	V :: #simd[16]u8
+	IDX0_U32 :: V{0, 0x80, 0x80, 0x80, 1, 0x80, 0x80, 0x80, 2, 0x80, 0x80, 0x80, 3, 0x80, 0x80, 0x80}
+	IDX1_U32 :: V{4, 0x80, 0x80, 0x80, 5, 0x80, 0x80, 0x80, 6, 0x80, 0x80, 0x80, 7, 0x80, 0x80, 0x80}
+	switch bw {
+	case 1:
+		b := src_p[bp]
+		when !kernel.NO_SIMD {
+			masks := V{1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0}
+			bits := simd.bit_and(simd.lanes_ne(simd.bit_and(V(b), masks), V(0)), V(1))
+			v0 := kernel.lookup16(FLOOR_TIER, bits, IDX0_U32)
+			v1 := kernel.lookup16(FLOOR_TIER, bits, IDX1_U32)
+			kernel.store16(([^]u8)(dst), v0)
+			kernel.store16(([^]u8)(dst[4:]), v1)
+		} else {
+			#unroll for k in 0 ..< 8 {
+				dst[k] = u32((b >> uint(k)) & 1)
+			}
+		}
+		return true
+	case 2:
+		b0 := src_p[bp]
+		b1 := src_p[bp + 1]
+		when !kernel.NO_SIMD {
+			// Two bytes -> four 4-bit nibbles -> two 2-bit values per nibble via lookup16.
+			LUT_LO :: V{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}
+			LUT_HI :: V{0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3}
+			nibs := V{b0 & 0x0F, b0 >> 4, b1 & 0x0F, b1 >> 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+			lo := kernel.lookup16(FLOOR_TIER, LUT_LO, nibs)
+			hi := kernel.lookup16(FLOOR_TIER, LUT_HI, nibs)
+			vals := simd.shuffle(lo, hi, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+			kernel.store16(([^]u8)(dst), kernel.lookup16(FLOOR_TIER, vals, IDX0_U32))
+			kernel.store16(([^]u8)(dst[4:]), kernel.lookup16(FLOOR_TIER, vals, IDX1_U32))
+		} else {
+			#unroll for k in 0 ..< 4 { dst[k] = u32((b0 >> uint(k * 2)) & 3) }
+			#unroll for k in 0 ..< 4 { dst[4 + k] = u32((b1 >> uint(k * 2)) & 3) }
+		}
+		return true
+	case 4:
+		when !kernel.NO_SIMD {
+			w4 := u32(intrinsics.unaligned_load((^u32le)(src_p[bp:])))
+			v := transmute(V)[4]u32{w4, 0, 0, 0}
+			lo := simd.bit_and(v, V(0x0F))
+			hi := simd.bit_and(simd.shr(v, V(4)), V(0x0F))
+			nib := simd.shuffle(lo, hi, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+			kernel.store16(([^]u8)(dst), kernel.lookup16(FLOOR_TIER, nib, IDX0_U32))
+			kernel.store16(([^]u8)(dst[4:]), kernel.lookup16(FLOOR_TIER, nib, IDX1_U32))
+		} else {
+			#unroll for k in 0 ..< 4 {
+				b := src_p[bp + k]
+				dst[k * 2] = u32(b & 0x0F)
+				dst[k * 2 + 1] = u32(b >> 4)
+			}
+		}
+		return true
+	case 8:
+		when !kernel.NO_SIMD {
+			w8 := u64(intrinsics.unaligned_load((^u64le)(src_p[bp:])))
+			v := transmute(V)[2]u64{w8, 0}
+			kernel.store16(([^]u8)(dst), kernel.lookup16(FLOOR_TIER, v, IDX0_U32))
+			kernel.store16(([^]u8)(dst[4:]), kernel.lookup16(FLOOR_TIER, v, IDX1_U32))
+		} else {
+			#unroll for k in 0 ..< 8 { dst[k] = u32(src_p[bp + k]) }
+		}
+		return true
+	case 16:
+		when !kernel.NO_SIMD {
+			v := kernel.load16(src_p[bp:])
+			idx0 := V{0, 1, 0x80, 0x80, 2, 3, 0x80, 0x80, 4, 5, 0x80, 0x80, 6, 7, 0x80, 0x80}
+			idx1 := V{8, 9, 0x80, 0x80, 10, 11, 0x80, 0x80, 12, 13, 0x80, 0x80, 14, 15, 0x80, 0x80}
+			kernel.store16(([^]u8)(dst), kernel.lookup16(FLOOR_TIER, v, idx0))
+			kernel.store16(([^]u8)(dst[4:]), kernel.lookup16(FLOOR_TIER, v, idx1))
+		} else {
+			#unroll for k in 0 ..< 8 {
+				dst[k] = u32(u16(intrinsics.unaligned_load((^u16le)(src_p[bp + k * 2:]))))
+			}
+		}
+		return true
+	case 32:
+		intrinsics.mem_copy_non_overlapping(dst, src_p[bp:], 32)
+		return true
+	case:
+		return unpack_bits_8_swar(u32, dst, src_p, bp, bp_end, bw, mask)
+	}
+}
+
+@(private = "file", require_results)
+unpack_bits_8_swar :: #force_inline proc "contextless" (
+	$T: typeid,
+	dst: [^]T,
+	src_p: [^]u8,
+	bp: int,
+	bp_end: int,
+	bw: uint,
+	mask: u64,
+) -> (ok: bool) #no_bounds_check {
+	if bw <= 8 {
+		w: u64
+		if bp_end - bp >= 8 {
+			w = u64(intrinsics.unaligned_load((^u64le)(src_p[bp:])))
+		} else {
+			for k in 0 ..< int(bw) {
+				w |= u64(src_p[bp + k]) << uint(k * 8)
+			}
+		}
+		#unroll for k in 0 ..< 8 {
+			dst[k] = T((w >> uint(u64(k) * u64(bw))) & mask)
+		}
+		return true
+	}
+	if bp_end - bp >= int(bw) + 8 {
+		when T == u32 { m := u32(mask) }
+		#unroll for k in 0 ..< 8 {
+			bit_pos := uint(k) * bw
+			w := u64(intrinsics.unaligned_load((^u64le)(src_p[bp + int(bit_pos >> 3):])))
+			when T == u32 {
+				dst[k] = u32(w >> (bit_pos & 7)) & m
+			} else {
+				dst[k] = (w >> (bit_pos & 7)) & mask
+			}
+		}
+		return true
+	}
+	b := bp
+	bit_buf := u64(0)
+	bits_in := uint(0)
+	for k in 0 ..< 8 {
+		v := bit_unpack_next(src_p, &b, bp_end, &bit_buf, &bits_in, bw, mask) or_return
+		dst[k] = T(v)
+	}
+	return true
+}
+
+@(private = "file", require_results)
+unpack_bits_8_u64 :: #force_inline proc "contextless" (
+	dst: [^]u64,
+	src_p: [^]u8,
+	bp: int,
+	bp_end: int,
+	bw: uint,
+	mask: u64,
+) -> (ok: bool) #no_bounds_check {
+	return unpack_bits_8_swar(u64, dst, src_p, bp, bp_end, bw, mask)
+}
+
 @(private, require_results)
 rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8) -> (consumed: int, ok: bool) #no_bounds_check {
 	count := len(dst)
@@ -114,6 +274,7 @@ rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8)
 	mask := u64(0xFFFF_FFFF) if bw == 32 else (u64(1) << bw) - 1
 	byte_width := int((bw + 7) >> 3)
 	src_p := raw_data(src)
+	dst_p := raw_data(dst)
 
 	pos := 0
 	out := 0
@@ -122,14 +283,24 @@ rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8)
 		if !rok { return 0, false }
 		if is_rle {
 			for i in 0 ..< take {
-				dst[out + i] = val
+				dst_p[out + i] = val
 			}
 		} else {
-			bit_buf := u64(0)
-			bits_in := uint(0)
-			for i in 0 ..< take {
-				v := bit_unpack_next(src_p, &bp, bp_end, &bit_buf, &bits_in, bw, mask) or_return
-				dst[out + i] = u32(v)
+			i := 0
+			for i + 8 <= take {
+				if !unpack_bits_8_u32(dst_p[out + i:], src_p, bp, bp_end, bw, mask) {
+					return 0, false
+				}
+				bp += int(bw)
+				i += 8
+			}
+			if i < take {
+				bit_buf := u64(0)
+				bits_in := uint(0)
+				for ; i < take; i += 1 {
+					v := bit_unpack_next(src_p, &bp, bp_end, &bit_buf, &bits_in, bw, mask) or_return
+					dst_p[out + i] = u32(v)
+				}
 			}
 		}
 		out += take
@@ -187,6 +358,7 @@ rle_filter_dict_stream :: proc "contextless" (
 	pos := 0
 	out := 0
 	src_p := raw_data(src)
+	tmp: [8]u32 = ---
 	for out < count {
 		is_rle, take, val, bp, bp_end, rok := rle_next_run(src, &pos, count - out, bw, mask, byte_width)
 		if !rok { return 0, true, false }
@@ -202,24 +374,57 @@ rle_filter_dict_stream :: proc "contextless" (
 				for i in 0 ..< take { out_ids[out + i] = val }
 			}
 		} else {
-			bit_buf := u64(0)
-			bits_in := uint(0)
-			for i in 0 ..< take {
-				v, vok := bit_unpack_next(src_p, &bp, bp_end, &bit_buf, &bits_in, bw, mask)
-				if !vok { return 0, true, false }
-				id := u32(v)
-				if id >= d_len { return 0, false, true }
-				if !and_pass {
-					out_pass[out + i] = dict_pass[id]
-				} else if !dict_pass[id] {
-					out_pass[out + i] = false
+			i := 0
+			for i + 8 <= take {
+				if !unpack_bits_8_u32(raw_data(tmp[:]), src_p, bp, bp_end, bw, mask) {
+					return 0, true, false
 				}
-				if write_ids { out_ids[out + i] = id }
+				#unroll for k in 0 ..< 8 {
+					id := tmp[k]
+					if id >= d_len { return 0, false, true }
+					if !and_pass {
+						out_pass[out + i + k] = dict_pass[id]
+					} else if !dict_pass[id] {
+						out_pass[out + i + k] = false
+					}
+					if write_ids { out_ids[out + i + k] = id }
+				}
+				bp += int(bw)
+				i += 8
+			}
+			if i < take {
+				bit_buf := u64(0)
+				bits_in := uint(0)
+				for ; i < take; i += 1 {
+					v, vok := bit_unpack_next(src_p, &bp, bp_end, &bit_buf, &bits_in, bw, mask)
+					if !vok { return 0, true, false }
+					id := u32(v)
+					if id >= d_len { return 0, false, true }
+					if !and_pass {
+						out_pass[out + i] = dict_pass[id]
+					} else if !dict_pass[id] {
+						out_pass[out + i] = false
+					}
+					if write_ids { out_ids[out + i] = id }
+				}
 			}
 		}
 		out += take
 	}
 	return pos, false, false
+}
+
+// Validates a Boolean RLE/Bit-Packed stream (`bit_width = 1`) without allocating.
+@(private, require_results)
+rle_validate_bool :: proc "contextless" (count: int, src: []u8) -> (consumed: int, ok: bool) #no_bounds_check {
+	pos := 0
+	out := 0
+	for out < count {
+		_, take, _, _, _, rok := rle_next_run(src, &pos, count - out, 1, 1, 1)
+		if !rok { return 0, false }
+		out += take
+	}
+	return pos, true
 }
 
 // Decodes Parquet's deprecated `BIT_PACKED` (MSB-first) encoding for definition/repetition levels.
@@ -506,14 +711,238 @@ read_zigzag_i64 :: proc "contextless" (src: []u8, pos: ^int) -> (v: i64, ok: boo
 	return zigzag_decode_64(u), true
 }
 
-// Decodes `len(dst)` signed 64-bit values from a Parquet `DELTA_BINARY_PACKED` stream.
-// For `INT32`, callers pass `is_32 = true` (deltas wrap in 32-bit two's complement).
-// Returns bytes consumed from `src` so `DELTA_LENGTH_BYTE_ARRAY` can read the remaining payload bytes.
-@(private, require_results)
-delta_binary_packed_decode :: proc "contextless" (
-	dst: []i64,
+// Inclusive SIMD prefix sum over 32 packed `u32` deltas adding `min_d` and running `carry`.
+// Writes 128 unaligned little-endian bytes to `out_p`.
+@(private = "file")
+delta_prefix_sum_u32_32 :: proc "contextless" (rel: [^]u32, out_p: [^]u8, min_d, carry_in: u32) -> u32 #no_bounds_check {
+	carry := carry_in
+	when !kernel.NO_SIMD {
+		U :: #simd[4]u32
+		z := U(0)
+		md := U(min_d)
+		#unroll for g in 0 ..< 8 {
+			x := simd.add(intrinsics.unaligned_load((^U)(rel[g * 4:])), md)
+			x = simd.add(x, simd.shuffle(z, x, 0, 4, 5, 6))
+			x = simd.add(x, simd.shuffle(z, x, 0, 1, 4, 5))
+			x = simd.add(x, U(carry))
+			intrinsics.unaligned_store((^U)(out_p[g * 16:]), x)
+			carry = simd.extract(x, 3)
+		}
+	} else {
+		for k in 0 ..< 32 {
+			carry += min_d + rel[k]
+			intrinsics.unaligned_store((^u32le)(out_p[k * 4:]), u32le(carry))
+		}
+	}
+	return carry
+}
+
+@(private = "file")
+delta_prefix_sum_u64_32 :: proc "contextless" (rel: [^]u64, out_p: [^]u8, min_d, carry_in: u64) -> u64 #no_bounds_check {
+	carry := carry_in
+	when !kernel.NO_SIMD {
+		U :: #simd[2]u64
+		z := U(0)
+		md := U(min_d)
+		#unroll for g in 0 ..< 16 {
+			x := simd.add(intrinsics.unaligned_load((^U)(rel[g * 2:])), md)
+			x = simd.add(x, simd.shuffle(z, x, 0, 2))
+			x = simd.add(x, U(carry))
+			intrinsics.unaligned_store((^U)(out_p[g * 16:]), x)
+			carry = simd.extract(x, 1)
+		}
+	} else {
+		for k in 0 ..< 32 {
+			carry += min_d + rel[k]
+			intrinsics.unaligned_store((^u64le)(out_p[k * 8:]), u64le(carry))
+		}
+	}
+	return carry
+}
+
+@(private = "file", require_results)
+delta_decode_mb_u32 :: proc "contextless" (
+	src_p: [^]u8,
+	pos: int,
+	mb_bytes: int,
+	bw: u8,
+	min_d: u32,
+	carry_in: u32,
+	take: int,
+	out_p: [^]u8,
+) -> (carry: u32, ok: bool) #no_bounds_check {
+	carry = carry_in
+	if bw == 0 {
+		when !kernel.NO_SIMD {
+			U :: #simd[4]u32
+			step := U{min_d, min_d * 2, min_d * 3, min_d * 4}
+			inc := U(min_d * 4)
+			v := simd.add(U(carry), step)
+			i := 0
+			for ; i + 4 <= take; i += 4 {
+				intrinsics.unaligned_store((^U)(out_p[i * 4:]), v)
+				v = simd.add(v, inc)
+			}
+			carry += min_d * u32(i)
+			for ; i < take; i += 1 {
+				carry += min_d
+				intrinsics.unaligned_store((^u32le)(out_p[i * 4:]), u32le(carry))
+			}
+		} else {
+			for i in 0 ..< take {
+				carry += min_d
+				intrinsics.unaligned_store((^u32le)(out_p[i * 4:]), u32le(carry))
+			}
+		}
+		return carry, true
+	}
+	bw_u := uint(bw)
+	mask := u64(0xFFFF_FFFF) if bw == 32 else (u64(1) << bw_u) - 1
+	rel: [32]u32 = ---
+	bp := pos
+	bp_end := pos + mb_bytes
+	if take == 32 {
+		#unroll for g in 0 ..< 4 {
+			if !unpack_bits_8_u32(raw_data(rel[g * 8:]), src_p, bp, bp_end, bw_u, mask) {
+				return 0, false
+			}
+			bp += int(bw_u)
+		}
+		return delta_prefix_sum_u32_32(raw_data(rel[:]), out_p, min_d, carry), true
+	}
+	i := 0
+	for i + 8 <= take {
+		if !unpack_bits_8_u32(raw_data(rel[i:]), src_p, bp, bp_end, bw_u, mask) {
+			return 0, false
+		}
+		bp += int(bw_u)
+		i += 8
+	}
+	if i < take {
+		bit_buf := u64(0)
+		bits_in := uint(0)
+		for ; i < take; i += 1 {
+			v := bit_unpack_next(src_p, &bp, bp_end, &bit_buf, &bits_in, bw_u, mask) or_return
+			rel[i] = u32(v)
+		}
+	}
+	for k in 0 ..< take {
+		carry += min_d + rel[k]
+		intrinsics.unaligned_store((^u32le)(out_p[k * 4:]), u32le(carry))
+	}
+	return carry, true
+}
+
+@(private = "file", require_results)
+delta_decode_mb_u64 :: proc "contextless" (
+	src_p: [^]u8,
+	pos: int,
+	mb_bytes: int,
+	bw: u8,
+	min_d: u64,
+	carry_in: u64,
+	take: int,
+	out_p: [^]u8,
+) -> (carry: u64, ok: bool) #no_bounds_check {
+	carry = carry_in
+	if bw == 0 {
+		when !kernel.NO_SIMD {
+			U :: #simd[2]u64
+			step := U{min_d, min_d * 2}
+			inc := U(min_d * 2)
+			v := simd.add(U(carry), step)
+			i := 0
+			for ; i + 2 <= take; i += 2 {
+				intrinsics.unaligned_store((^U)(out_p[i * 8:]), v)
+				v = simd.add(v, inc)
+			}
+			carry += min_d * u64(i)
+			for ; i < take; i += 1 {
+				carry += min_d
+				intrinsics.unaligned_store((^u64le)(out_p[i * 8:]), u64le(carry))
+			}
+		} else {
+			for i in 0 ..< take {
+				carry += min_d
+				intrinsics.unaligned_store((^u64le)(out_p[i * 8:]), u64le(carry))
+			}
+		}
+		return carry, true
+	}
+	bw_u := uint(bw)
+	bp := pos
+	bp_end := pos + mb_bytes
+	if bw <= 56 {
+		mask := (u64(1) << bw_u) - 1
+		rel: [32]u64 = ---
+		if take == 32 {
+			#unroll for g in 0 ..< 4 {
+				if !unpack_bits_8_u64(raw_data(rel[g * 8:]), src_p, bp, bp_end, bw_u, mask) {
+					return 0, false
+				}
+				bp += int(bw_u)
+			}
+			return delta_prefix_sum_u64_32(raw_data(rel[:]), out_p, min_d, carry), true
+		}
+		i := 0
+		for i + 8 <= take {
+			if !unpack_bits_8_u64(raw_data(rel[i:]), src_p, bp, bp_end, bw_u, mask) {
+				return 0, false
+			}
+			bp += int(bw_u)
+			i += 8
+		}
+		if i < take {
+			bit_buf := u64(0)
+			bits_in := uint(0)
+			for ; i < take; i += 1 {
+				rel[i] = bit_unpack_next(src_p, &bp, bp_end, &bit_buf, &bits_in, bw_u, mask) or_return
+			}
+		}
+		for k in 0 ..< take {
+			carry += min_d + rel[k]
+			intrinsics.unaligned_store((^u64le)(out_p[k * 8:]), u64le(carry))
+		}
+		return carry, true
+	}
+	// 57..64 bits: read in two pieces to avoid >= 64-bit shift.
+	bit_buf := u64(0)
+	bits_in := uint(0)
+	for i in 0 ..< take {
+		rem := bw_u
+		got := uint(0)
+		val := u64(0)
+		for rem > 0 {
+			if bits_in == 0 {
+				if bp >= bp_end { return 0, false }
+				bit_buf = u64(src_p[bp])
+				bp += 1
+				bits_in = 8
+			}
+			take_b := min(rem, bits_in)
+			tmask := (u64(1) << take_b) - 1
+			val |= (bit_buf & tmask) << got
+			bit_buf >>= take_b
+			bits_in -= take_b
+			got += take_b
+			rem -= take_b
+		}
+		carry += min_d + val
+		intrinsics.unaligned_store((^u64le)(out_p[i * 8:]), u64le(carry))
+	}
+	return carry, true
+}
+
+// Parametric Parquet `DELTA_BINARY_PACKED` loop supporting raw u32/u64 decode, widened i64 decode,
+// and zero-allocation structural validation.
+@(private = "file", require_results)
+delta_binary_packed_impl :: proc "contextless" (
+	dst_p: [^]u8,
+	count: int,
 	src: []u8,
-	is_32: bool,
+	$IS_32: bool,
+	$WIDEN_I64: bool,
+	$VALIDATE_ONLY: bool,
 ) -> (consumed: int, ok: bool) #no_bounds_check {
 	pos := 0
 	block_size := kernel.read_uvarint(src, &pos) or_return
@@ -528,104 +957,124 @@ delta_binary_packed_decode :: proc "contextless" (
 		return 0, false
 	}
 	vals_per_mb := block_size / miniblocks_per_block
-	if vals_per_mb == 0 || (vals_per_mb & 31) != 0 {
+	if vals_per_mb == 0 || (vals_per_mb & 31) != 0 || total_count != u64(count) {
 		return 0, false
 	}
-	if total_count != u64(len(dst)) {
-		return 0, false
-	}
-	if len(dst) == 0 {
+	if count == 0 {
 		return pos, true
 	}
-
-	max_bw := u8(32) if is_32 else u8(64)
-	if is_32 && (first_val < i64(min(i32)) || first_val > i64(max(i32))) {
-		return 0, false
+	when IS_32 {
+		if first_val < i64(min(i32)) || first_val > i64(max(i32)) {
+			return 0, false
+		}
+	} else when VALIDATE_ONLY {
+		_ = first_val
 	}
-	cur := first_val
-	dst[0] = cur
+	when !VALIDATE_ONLY {
+		when IS_32 && WIDEN_I64 {
+			cur := u32(i32(first_val))
+			dst_i64 := ([^]i64)(dst_p)
+			dst_i64[0] = i64(i32(cur))
+			tmp32: [32]u32 = ---
+		} else when IS_32 {
+			cur := u32(i32(first_val))
+			intrinsics.unaligned_store((^u32le)(dst_p), u32le(cur))
+		} else {
+			cur := u64(first_val)
+			intrinsics.unaligned_store((^u64le)(dst_p), u64le(cur))
+		}
+	}
+	src_p := raw_data(src)
+	max_bw := u8(32) if IS_32 else u8(64)
 	out := 1
-
-	for out < len(dst) {
+	for out < count {
 		min_delta := read_zigzag_i64(src, &pos) or_return
-		if is_32 && (min_delta < i64(min(i32)) || min_delta > i64(max(i32))) {
-			return 0, false
+		when IS_32 {
+			if min_delta < i64(min(i32)) || min_delta > i64(max(i32)) {
+				return 0, false
+			}
+		} else when VALIDATE_ONLY {
+			_ = min_delta
 		}
-		if miniblocks_per_block > u64(len(src) - pos) {
-			return 0, false
+		when !VALIDATE_ONLY {
+			when IS_32 {
+				min_d := u32(i32(min_delta))
+			} else {
+				min_d := u64(min_delta)
+			}
 		}
+		if miniblocks_per_block > u64(len(src) - pos) { return 0, false }
 		bw_start := pos
 		pos += int(miniblocks_per_block)
-
 		for m in 0 ..< int(miniblocks_per_block) {
-			if out >= len(dst) {
-				break
-			}
-			bw := src[bw_start + m]
-			if bw > max_bw {
-				return 0, false
-			}
-			if bw > 0 && (vals_per_mb >> 3) > u64(len(src) - pos) / u64(bw) {
-				return 0, false
-			}
+			if out >= count { break }
+			bw := src_p[bw_start + m]
+			if bw > max_bw { return 0, false }
+			if bw > 0 && (vals_per_mb >> 3) > u64(len(src) - pos) / u64(bw) { return 0, false }
 			mb_bytes := int((vals_per_mb >> 3) * u64(bw))
-			take := int(min(vals_per_mb, u64(len(dst) - out)))
-			if bw == 0 {
-				for _ in 0 ..< take {
-					if is_32 {
-						cur = i64(i32(u32(cur) + u32(min_delta)))
-					} else {
-						cur = i64(u64(cur) + u64(min_delta))
-					}
-					dst[out] = cur
-					out += 1
-				}
-			} else {
-				mask := ~u64(0) if bw == 64 else (u64(1) << uint(bw)) - 1
-				bp := pos
-				bp_end := pos + mb_bytes
-				bit_buf := u64(0)
-				bits_in := uint(0)
-				bw_u := uint(bw)
-				for _ in 0 ..< take {
-					delta: u64
-					if bw_u <= 56 {
-						delta = bit_unpack_next(raw_data(src), &bp, bp_end, &bit_buf, &bits_in, bw_u, mask) or_return
-					} else {
-						// 57..64 bits: read in two pieces to avoid >64-bit shift.
-						rem := bw_u
-						got := uint(0)
-						val := u64(0)
-						for rem > 0 {
-							if bits_in == 0 {
-								if bp >= bp_end { return 0, false }
-								bit_buf = u64(src[bp])
-								bp += 1
-								bits_in = 8
-							}
-							take_b := min(rem, bits_in)
-							tmask := (u64(1) << take_b) - 1
-							val |= (bit_buf & tmask) << got
-							bit_buf >>= take_b
-							bits_in -= take_b
-							got += take_b
-							rem -= take_b
+			mb_rem := int(min(vals_per_mb, u64(count - out)))
+			when !VALIDATE_ONLY {
+				off := 0
+				for off < mb_rem {
+					take := min(32, mb_rem - off)
+					sub_bytes := 4 * int(bw) if take == 32 else mb_bytes - (off >> 3) * int(bw)
+					when IS_32 && WIDEN_I64 {
+						cur, ok = delta_decode_mb_u32(src_p, pos + (off >> 3) * int(bw), sub_bytes, bw, min_d, cur, take, ([^]u8)(raw_data(tmp32[:])))
+						if !ok { return 0, false }
+						for k in 0 ..< take {
+							dst_i64[out + off + k] = i64(i32(tmp32[k]))
 						}
-						delta = val
-					}
-					if is_32 {
-						cur = i64(i32(u32(cur) + u32(min_delta) + u32(delta)))
+					} else when IS_32 {
+						cur, ok = delta_decode_mb_u32(src_p, pos + (off >> 3) * int(bw), sub_bytes, bw, min_d, cur, take, dst_p[(out + off) * 4:])
+						if !ok { return 0, false }
 					} else {
-						cur = i64(u64(cur) + u64(min_delta) + delta)
+						cur, ok = delta_decode_mb_u64(src_p, pos + (off >> 3) * int(bw), sub_bytes, bw, min_d, cur, take, dst_p[(out + off) * 8:])
+						if !ok { return 0, false }
 					}
-					dst[out] = cur
-					out += 1
+					off += take
 				}
 			}
 			pos += mb_bytes
+			out += mb_rem
 		}
 	}
 	return pos, true
+}
+
+// Validates `count` values from a Parquet `DELTA_BINARY_PACKED` stream without decoding or allocating.
+@(private, require_results)
+delta_binary_packed_validate :: proc "contextless" (count: int, src: []u8, is_32: bool) -> (consumed: int, ok: bool) {
+	if is_32 {
+		return delta_binary_packed_impl(nil, count, src, true, false, true)
+	}
+	return delta_binary_packed_impl(nil, count, src, false, false, true)
+}
+
+// Decodes `count` values from a Parquet `DELTA_BINARY_PACKED` stream directly into little-endian raw bytes
+// (`count * 4` bytes when `IS_32`, `count * 8` bytes otherwise).
+@(private, require_results)
+delta_binary_packed_decode_raw :: proc "contextless" (
+	dst_p: [^]u8,
+	count: int,
+	src: []u8,
+	$IS_32: bool,
+) -> (consumed: int, ok: bool) {
+	return delta_binary_packed_impl(dst_p, count, src, IS_32, false, false)
+}
+
+// Decodes `len(dst)` signed 64-bit values from a Parquet `DELTA_BINARY_PACKED` stream.
+// For `INT32`, callers pass `is_32 = true` (deltas wrap in 32-bit two's complement).
+// Returns bytes consumed from `src` so `DELTA_LENGTH_BYTE_ARRAY` can read the remaining payload bytes.
+@(private, require_results)
+delta_binary_packed_decode :: proc "contextless" (
+	dst: []i64,
+	src: []u8,
+	is_32: bool,
+) -> (consumed: int, ok: bool) {
+	if is_32 {
+		return delta_binary_packed_impl(([^]u8)(raw_data(dst)), len(dst), src, true, true, false)
+	}
+	return delta_binary_packed_impl(([^]u8)(raw_data(dst)), len(dst), src, false, false, false)
 }
 
 // Untangles `width` contiguous byte streams of length `count` from `src` into `count`
@@ -648,7 +1097,27 @@ byte_stream_split_decode :: proc "contextless" (dst: []u8, src: []u8, count, wid
 		s2 := s1[count:]
 		s3 := s2[count:]
 		d := raw_data(dst)
-		for i in 0 ..< count {
+		i := 0
+		when !kernel.NO_SIMD {
+			V :: #simd[16]u8
+			U16 :: #simd[8]u16
+			for ; i + 16 <= count; i += 16 {
+				a := kernel.load16(s0[i:])
+				b := kernel.load16(s1[i:])
+				c := kernel.load16(s2[i:])
+				e := kernel.load16(s3[i:])
+				ab_lo := transmute(U16)simd.shuffle(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+				ab_hi := transmute(U16)simd.shuffle(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+				cd_lo := transmute(U16)simd.shuffle(c, e, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+				cd_hi := transmute(U16)simd.shuffle(c, e, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+				j := i * 4
+				kernel.store16(d[j:],      transmute(V)simd.shuffle(ab_lo, cd_lo, 0, 8, 1, 9, 2, 10, 3, 11))
+				kernel.store16(d[j + 16:], transmute(V)simd.shuffle(ab_lo, cd_lo, 4, 12, 5, 13, 6, 14, 7, 15))
+				kernel.store16(d[j + 32:], transmute(V)simd.shuffle(ab_hi, cd_hi, 0, 8, 1, 9, 2, 10, 3, 11))
+				kernel.store16(d[j + 48:], transmute(V)simd.shuffle(ab_hi, cd_hi, 4, 12, 5, 13, 6, 14, 7, 15))
+			}
+		}
+		for ; i < count; i += 1 {
 			j := i * 4
 			d[j + 0] = s0[i]
 			d[j + 1] = s1[i]
@@ -665,7 +1134,48 @@ byte_stream_split_decode :: proc "contextless" (dst: []u8, src: []u8, count, wid
 		s6 := s5[count:]
 		s7 := s6[count:]
 		d := raw_data(dst)
-		for i in 0 ..< count {
+		i := 0
+		when !kernel.NO_SIMD {
+			V :: #simd[16]u8
+			U16 :: #simd[8]u16
+			U32 :: #simd[4]u32
+			for ; i + 16 <= count; i += 16 {
+				v0 := kernel.load16(s0[i:])
+				v1 := kernel.load16(s1[i:])
+				v2 := kernel.load16(s2[i:])
+				v3 := kernel.load16(s3[i:])
+				v4 := kernel.load16(s4[i:])
+				v5 := kernel.load16(s5[i:])
+				v6 := kernel.load16(s6[i:])
+				v7 := kernel.load16(s7[i:])
+				p01_l := transmute(U16)simd.shuffle(v0, v1, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+				p01_h := transmute(U16)simd.shuffle(v0, v1, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+				p23_l := transmute(U16)simd.shuffle(v2, v3, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+				p23_h := transmute(U16)simd.shuffle(v2, v3, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+				p45_l := transmute(U16)simd.shuffle(v4, v5, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+				p45_h := transmute(U16)simd.shuffle(v4, v5, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+				p67_l := transmute(U16)simd.shuffle(v6, v7, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+				p67_h := transmute(U16)simd.shuffle(v6, v7, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+				q03_0 := transmute(U32)simd.shuffle(p01_l, p23_l, 0, 8, 1, 9, 2, 10, 3, 11)
+				q03_1 := transmute(U32)simd.shuffle(p01_l, p23_l, 4, 12, 5, 13, 6, 14, 7, 15)
+				q03_2 := transmute(U32)simd.shuffle(p01_h, p23_h, 0, 8, 1, 9, 2, 10, 3, 11)
+				q03_3 := transmute(U32)simd.shuffle(p01_h, p23_h, 4, 12, 5, 13, 6, 14, 7, 15)
+				q47_0 := transmute(U32)simd.shuffle(p45_l, p67_l, 0, 8, 1, 9, 2, 10, 3, 11)
+				q47_1 := transmute(U32)simd.shuffle(p45_l, p67_l, 4, 12, 5, 13, 6, 14, 7, 15)
+				q47_2 := transmute(U32)simd.shuffle(p45_h, p67_h, 0, 8, 1, 9, 2, 10, 3, 11)
+				q47_3 := transmute(U32)simd.shuffle(p45_h, p67_h, 4, 12, 5, 13, 6, 14, 7, 15)
+				j := i * 8
+				kernel.store16(d[j:],       transmute(V)simd.shuffle(q03_0, q47_0, 0, 4, 1, 5))
+				kernel.store16(d[j + 16:],  transmute(V)simd.shuffle(q03_0, q47_0, 2, 6, 3, 7))
+				kernel.store16(d[j + 32:],  transmute(V)simd.shuffle(q03_1, q47_1, 0, 4, 1, 5))
+				kernel.store16(d[j + 48:],  transmute(V)simd.shuffle(q03_1, q47_1, 2, 6, 3, 7))
+				kernel.store16(d[j + 64:],  transmute(V)simd.shuffle(q03_2, q47_2, 0, 4, 1, 5))
+				kernel.store16(d[j + 80:],  transmute(V)simd.shuffle(q03_2, q47_2, 2, 6, 3, 7))
+				kernel.store16(d[j + 96:],  transmute(V)simd.shuffle(q03_3, q47_3, 0, 4, 1, 5))
+				kernel.store16(d[j + 112:], transmute(V)simd.shuffle(q03_3, q47_3, 2, 6, 3, 7))
+			}
+		}
+		for ; i < count; i += 1 {
 			j := i * 8
 			d[j + 0] = s0[i]
 			d[j + 1] = s1[i]

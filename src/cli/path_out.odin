@@ -271,9 +271,9 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			case .Attribute:
 				a := tape.node_path_seg_key(path, seg)
 				if !has_any { strings.write_string(b, ":root") }
-				strings.write_byte(b, '[')
-				write_css_ident(b, a)
-				strings.write_byte(b, ']')
+				strings.write_string(b, " attr{")
+				strings.write_string(b, a)
+				strings.write_byte(b, '}')
 				has_any = true
 				prev_was_key = false
 			}
@@ -494,6 +494,62 @@ value_sheet_coord :: proc(v: query.Value, sb: ^strings.Builder) -> (string, bool
 	return doc_node_sheet_coord(d, at, sb)
 }
 
+@(private = "file", optimization_mode = "favor_size")
+map_xinclude_place :: proc(
+	smap: []engine.Xinclude_Span,
+	cur_src: []u8,
+	disp_file: string,
+	pl: tape.Place,
+) -> (mapped_file: string, mapped_pl: tape.Place, ok: bool) {
+	if len(smap) == 0 || !pl.ok {
+		return disp_file, pl, false
+	}
+	lo, hi := 0, len(smap)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if smap[mid].out_hi <= pl.byte {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	idx := lo
+	if idx >= len(smap) {
+		idx = len(smap) - 1
+	} else if pl.byte < smap[idx].out_lo {
+		if idx == 0 {
+			return disp_file, pl, false
+		}
+		idx -= 1
+	}
+	sp := smap[idx]
+	byte_off := min(pl.byte, sp.out_hi)
+	if byte_off < sp.out_lo {
+		byte_off = sp.out_lo
+	}
+	line, col := sp.src_line, sp.src_col
+	if byte_off > sp.out_lo && byte_off <= u64(len(cur_src)) {
+		seg := cur_src[sp.out_lo:byte_off]
+		last_nl := -1
+		for b, i in seg {
+			if b == '\n' {
+				line += 1
+				last_nl = i
+			}
+		}
+		if last_nl >= 0 {
+			col = u64(len(seg) - last_nl)
+		} else {
+			col += u64(len(seg))
+		}
+	}
+	out_file := disp_file
+	if disp_file != "" && sp.included && sp.file != "" {
+		out_file = sp.file
+	}
+	return out_file, tape.Place{byte = pl.byte, line = line, col = col, ok = true}, true
+}
+
 @(private, optimization_mode = "favor_size")
 build_provenance_prefix :: proc(
 	h: ^query.Heap,
@@ -509,6 +565,8 @@ build_provenance_prefix :: proc(
 	used_fallback: ^i32 = nil,
 	fb_sheet_coord := "",
 	line_offset: i64 = 0,
+	xinclude_map: []engine.Xinclude_Span = nil,
+	cur_src: []u8 = nil,
 ) -> (prefix: []u8, oom: bool) {
 	strings.builder_reset(prefix_sb)
 	append_each_join_label(&prefix_sb.buf, each_join, cfg.color)
@@ -527,13 +585,19 @@ build_provenance_prefix :: proc(
 		if coord, cok := value_sheet_coord(v, &val_coord_sb); cok {
 			write_coord(prefix_sb, disp_file, coord)
 		} else if pl, pok := query.value_place(v); pok {
-			if line_offset != 0 && pl.line > 0 {
-				pl.line = u64(max(i64(pl.line) + line_offset, 1))
+			if mfile, mpl, mok := map_xinclude_place(xinclude_map, cur_src, disp_file, pl); mok {
+				where_prefix(prefix_sb, mfile, mpl)
+			} else {
+				if line_offset != 0 && pl.line > 0 {
+					pl.line = u64(max(i64(pl.line) + line_offset, 1))
+				}
+				where_prefix(prefix_sb, disp_file, pl)
 			}
-			where_prefix(prefix_sb, disp_file, pl)
 		} else {
 			if fb_sheet_coord != "" {
 				write_coord(prefix_sb, disp_file, fb_sheet_coord)
+			} else if mfile, mpl, mok := map_xinclude_place(xinclude_map, cur_src, disp_file, fb_pl); mok {
+				where_prefix(prefix_sb, mfile, mpl, computed = true, rec_index = rec_index, is_framed = rec_is_framed)
 			} else {
 				where_prefix(prefix_sb, disp_file, fb_pl, computed = true, rec_index = rec_index, is_framed = rec_is_framed)
 			}

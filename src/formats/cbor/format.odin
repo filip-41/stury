@@ -32,7 +32,10 @@ cbor_head_len :: proc "contextless" (src: []u8, at: u64) -> u64 {
 @(private)
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	if at == tape.ROOT {
-		return doc.root_close, true
+		if len(doc.nodes) > 0 && doc.root_close > doc.nodes[at].lo && doc.root_close <= u64(len(doc.src)) {
+			return doc.root_close, true
+		}
+		return 0, false
 	}
 	if .Held in doc.flags {
 		return 0, false

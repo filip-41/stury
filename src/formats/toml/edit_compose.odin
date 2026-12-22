@@ -41,6 +41,28 @@ Section_Cx :: struct {
 	allocator:       runtime.Allocator,
 }
 
+@(private)
+toml_style_spec :: proc "contextless" (cx: ^Section_Cx) -> edit.Style_Spec {
+	return {
+		syntax          = {.Hash_Comments, .Quote_Styles, .Align_Eq, .Default_No_Indent, .Trim_Sel_Comma, .Block_Section},
+		toml_rules      = true,
+		trail_comma_fn  = proc "contextless" (doc: ^tape.Document, vn: tape.Node_Index) -> bool {
+			return doc.nodes[vn].kind == .Array || (doc.format != nil && doc.format.id == tape.FORMAT_ID_TOML + 1)
+		},
+		indent_override = cx.opts.indent,
+		tab_override    = cx.opts.tab,
+	}
+}
+
+@(private)
+toml_quote_style :: proc "contextless" (q: edit.Quote_Style) -> tape.Style {
+	#partial switch q {
+	case .Single: return .Single
+	case .Double: return .Double
+	}
+	return .None
+}
+
 // Walk frame for structural TOML edits:
 // - `path_pref`: canonical dotted path in `cx.src` (used to match existing `cx.sections`).
 // - `out_path_pref`: canonical dotted path in the emitted output (tracks ancestor renames for new headers).
@@ -55,6 +77,8 @@ Section_Frame :: struct {
 	parent_path, parent_out_path, parent_owner_sec, parent_dot_pref: string,
 	leaf_key:                                                        string,
 	span_lo, span_hi:                                                u64,
+	inline_lo, inline_hi:                                            u64,
+	inline_h:                                                        edit.Handle,
 	in_inline, inline_multiline, inline_is_obj, in_inline_delta:     bool,
 }
 
@@ -238,13 +262,16 @@ scan_value_overrides :: proc(n: ^edit.Edit_Node) -> (style: tape.Style, tag: str
 }
 
 @(private)
-spell_toml_val :: proc(cx: ^Section_Cx, h: edit.Handle, out: ^[dynamic]u8, base_node := tape.NO_NODE) -> edit.Error {
+spell_toml_val :: proc(cx: ^Section_Cx, h: edit.Handle, out: ^[dynamic]u8, base_node := tape.NO_NODE, fallback_style := tape.Style.None) -> edit.Error {
 	style := tape.Style.None
 	tag := ""
 	tag_deleted := false
 	if h != edit.NO_HANDLE {
 		if n, ok := edit.get_node(cx.ov, h); ok {
 			style, tag, tag_deleted = scan_value_overrides(n)
+			if style == .None && fallback_style != .None && n.state == .Replaced && n.val.kind == .String {
+				style = fallback_style
+			}
 		}
 	}
 	return toml_spell_value(cx.spec, cx.ov, h, out, style, tag, cx.allocator, base_node, tag_deleted, cx.opts.budget)
@@ -266,6 +293,124 @@ emit_section_full_reflow :: proc(cx: ^Section_Cx) -> edit.Error {
 	toml_spell_document(cx.spec, cx.ov, &buf, cx.allocator) or_return
 	edit.push_splice(cx.splices, 0, u64(len(cx.src)), buf[:], tape.ROOT, full_rewalk = true, rewritten = true) or_return
 	cx.reflowed = true
+	return nil
+}
+
+@(private = "file")
+emit_toml_inline_reflow :: proc(cx: ^Section_Cx, fr: Section_Frame) -> edit.Error {
+	if fr.inline_h == edit.NO_HANDLE || fr.inline_hi <= fr.inline_lo {
+		return emit_section_full_reflow(cx)
+	}
+	edit.drop_splices_in_range(cx.splices, fr.inline_lo, fr.inline_hi)
+	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
+	toml_spell_value(cx.spec, cx.ov, fr.inline_h, &buf, .Flow, "", cx.allocator, budget = cx.opts.budget) or_return
+	edit.push_splice(cx.splices, fr.inline_lo, fr.inline_hi, buf[:], tape.NO_NODE, subtree_only = true, rewritten = true) or_return
+	return nil
+}
+
+// Deletes only the target's owned section/dotted `Member_Range`s and inserts the materialized
+// replacement in place, keeping every unrelated section byte-for-byte intact.
+@(private = "file")
+emit_section_local_replace :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, fr: Section_Frame, force_flow := false) -> edit.Error {
+	if len(fr.leaf_key) == 0 || n.base == tape.NO_NODE {
+		return emit_section_full_reflow(cx)
+	}
+	ensure_toml_sections(cx) or_return
+	base_kind := cx.doc.nodes[n.base].kind
+	bst := tape.style(cx.doc, n.base)
+	del_spans := make([dynamic][2]u64, 0, 4, cx.allocator) or_return
+	defer delete(del_spans)
+	if base_kind == .Array {
+		aot_items := collect_aot_items(cx, fr.path_pref, fr.span_lo, fr.span_hi, nil) or_return
+		defer delete(aot_items)
+		for it in aot_items {
+			append_aot_item_spans(cx, fr.path_pref, fr.span_hi, it, &del_spans) or_return
+		}
+	} else {
+		mr := make([dynamic]Member_Range, 0, 4, cx.allocator) or_return
+		defer delete(mr)
+		if bst == .Dotted {
+			collect_dotted_member_ranges(cx, n.base, fr.path_pref, fr.span_lo, fr.span_hi, &mr) or_return
+		} else {
+			append_section_ranges(cx, fr.path_pref, fr.span_lo, fr.span_hi, &mr) or_return
+		}
+		for r in mr {
+			append(&del_spans, [2]u64{r.lo, r.hi}) or_return
+		}
+	}
+	if len(del_spans) == 0 {
+		return emit_section_full_reflow(cx)
+	}
+	if len(del_spans) > 1 {
+		// Sort ascending by lo so `push_deleted_section_splices` sees ordered spans.
+		for i in 1 ..< len(del_spans) {
+			cur := del_spans[i]
+			j := i
+			for j > 0 && del_spans[j - 1][0] > cur[0] {
+				del_spans[j] = del_spans[j - 1]
+				j -= 1
+			}
+			del_spans[j] = cur
+		}
+	}
+	// Refuse fallback if any pre-existing move splice overlaps our deleted spans.
+	for s in cx.splices^ {
+		if len(s.moves) == 0 { continue }
+		for sp in del_spans {
+			if sp[0] < s.hi && s.lo < sp[1] {
+				return emit_section_full_reflow(cx)
+			}
+		}
+	}
+	val_kind := edit.node_kind(cx.ov, h)
+	as_section := !force_flow && val_kind == .Object && len(fr.parent_dot_pref) == 0
+	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
+	if as_section {
+		if n.state == .Replaced || force_flow {
+			append_toml_header(&buf, fr.out_path_pref, false, cx.eol) or_return
+			spell_toml_table_body_pub(cx, h, &buf) or_return
+		} else {
+			return emit_section_full_reflow(cx)
+		}
+	} else {
+		if len(fr.parent_dot_pref) > 0 {
+			append(&buf, fr.parent_dot_pref) or_return
+			append(&buf, '.') or_return
+		}
+		append(&buf, fr.leaf_key) or_return
+		append(&buf, " = ") or_return
+		if force_flow {
+			toml_spell_value(cx.spec, cx.ov, h, &buf, .Flow, "", cx.allocator, budget = cx.opts.budget) or_return
+		} else {
+			spell_toml_val(cx, h, &buf) or_return
+		}
+		append(&buf, cx.eol) or_return
+	}
+	ins_pos := del_spans[0][0]
+	is_end := false
+	if !as_section {
+		if len(fr.parent_dot_pref) > 0 {
+			if p, ok := toml_table_insert_pos_ex(cx, fr.parent_owner_sec, fr.span_lo, fr.span_hi, allow_array = true); ok {
+				ins_pos, is_end = p, true
+			}
+		} else if len(fr.parent_path) == 0 {
+			ins_pos, _ = toml_table_insert_pos_ex(cx, "", fr.span_lo, fr.span_hi)
+			is_end = true
+		} else if p, ok := toml_table_insert_pos_ex(cx, fr.parent_path, fr.span_lo, fr.span_hi, allow_array = true); ok {
+			ins_pos, is_end = p, true
+		} else {
+			hb := make([dynamic]u8, 0, len(fr.parent_out_path) + len(buf) + 6, cx.allocator) or_return
+			append_toml_header(&hb, fr.parent_out_path, false, cx.eol) or_return
+			append(&hb, ..buf[:]) or_return
+			buf = hb
+		}
+	}
+	edit.drop_splices_in_range(cx.splices, del_spans[0][0], del_spans[0][1])
+	for sp in del_spans[1:] {
+		edit.drop_splices_in_range(cx.splices, sp[0], sp[1])
+	}
+	push_deleted_section_splices(cx, del_spans[:], fr.span_lo, n.base, false) or_return
+	append_toml_line_splice(cx, ins_pos, buf[:], n.base, end_insert = is_end) or_return
 	return nil
 }
 
@@ -315,7 +460,10 @@ compose_section_walk :: proc(cx: ^Section_Cx, root: edit.Handle) -> edit.Error {
 			if (node.kind == .Array || node.kind == .Object) && st == .Flow {
 				emit_toml_inline_delta(cx, n, fr, &stack) or_return
 			} else if fr.in_inline {
-				reflow_or_refuse(cx, "editing a dotted table inside a TOML inline table requires reflow") or_return
+				if !cx.opts.reflow {
+					return edit.refuse(.Layout_Reflow_Needed, "editing a dotted table inside a TOML inline table requires reflow")
+				}
+				emit_toml_inline_reflow(cx, fr) or_return
 			} else if node.kind == .Object {
 				emit_toml_table_delta(cx, n, fr, &stack) or_return
 			} else if node.kind == .Array {
@@ -408,6 +556,7 @@ push_section_children :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, fr: Sect
 				child_base.in_inline = true
 				child_base.inline_is_obj = node.kind == .Object
 				if c_lo, c_hi, cok := edit.node_byte_span(cx.doc, base_c); cok && c_hi >= c_lo + 2 {
+					child_base.inline_lo, child_base.inline_hi, child_base.inline_h = c_lo, c_hi, fr.h
 					child_base.inline_multiline = detect_inline_multiline_spans(cx, c_lo, c_hi, node.kind == .Object, base_c) or_return
 				}
 			}
@@ -431,7 +580,10 @@ emit_section_replace :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node
 			return emit_toml_aot_replace_empty(cx, n.base, fr)
 		}
 		msg := "replacing a TOML array of tables requires reflow" if base_kind == .Array else "replacing a TOML header table requires reflow"
-		return reflow_or_refuse(cx, msg)
+		if !cx.opts.reflow {
+			return edit.refuse(.Layout_Reflow_Needed, msg)
+		}
+		return emit_section_local_replace(cx, h, n, fr, force_flow = false)
 	}
 	lo, hi, ok := edit.node_byte_span(cx.doc, n.base)
 	if !ok {
@@ -509,7 +661,13 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 			} else {
 				if (nd.kind == .Object || nd.kind == .Array) && bst != .None && f.style != bst {
 					if (f.style == .Flow || f.style == .Block || f.style == .Dotted || f.style == .Implicit) && !(bst == .Implicit && f.style == .Block) {
-						return reflow_or_refuse(cx, "changing TOML container style requires reflow")
+						if !cx.opts.reflow {
+							return edit.refuse(.Layout_Reflow_Needed, "changing TOML container style requires reflow")
+						}
+						if f.style == .Flow && nd.kind == .Object && bst == .Block {
+							return emit_section_local_replace(cx, h, n, fr, force_flow = true)
+						}
+						return emit_section_full_reflow(cx)
 					}
 				}
 				style_override = f.style

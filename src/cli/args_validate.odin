@@ -394,7 +394,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape), "--report on diff --compat requires two schemas (--shape or schema diff)"},
 		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape), "--compat requires two schemas (--shape or schema diff)"},
 		{o.facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && cmd != .Merge && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, merge, fmt, and edit --patch/--merge-patch"},
-		{o.records && !is_check && !(cmd == .Schema && sv == .Infer), "--records only applies to check and schema infer"},
+		{o.records && !is_check && !(cmd == .Schema && sv == .Infer) && !(cmd == .Run && o.sq), "--records only applies to check, check --sq, and schema infer"},
 		{o.records && o.slurp, "--records and -s/--slurp are mutually exclusive"},
 		{o.with_attrs && cmd != .Run && cmd != .Fmt && !(cmd == .Schema && sv == .Infer), "--with-attrs only applies to queries, fmt, and schema infer"},
 		{(.Xml_Mixed in o.cli_set) && cmd != .Run && cmd != .Fmt, "--xml-mixed only applies to queries and fmt"},
@@ -438,6 +438,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.canonical_jcs && (o.skip_bad || o.quarantine != ""), "--canonical-jcs cannot be combined with --skip-bad or --quarantine"},
 		{o.canonical_jcs && o.slurp, "--canonical-jcs cannot be combined with -s/--slurp"},
 		{o.canonical_jcs && (.Encoding in o.cli_set || o.encoding != .Auto || o.encoding_lossy), "--canonical-jcs cannot be combined with --encoding or --encoding-lossy"},
+		{o.warn && !is_check, "--warn only applies to check"},
+		{o.warn && o.canonical_jcs, "--warn cannot be combined with --canonical-jcs"},
 	}
 	for r in rules { if r.bad { return strings.clone(r.msg, a) } }
 	if o.canonical_jcs && o.has_from {
@@ -526,6 +528,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.allow_unknown && is_diff && o.compat == .None, "--allow-unknown requires --compat"},
 		{o.ranges && !(is_diff || is_infer), "--ranges only applies to schema infer and diff"},
 		{o.count > 0 && !is_sample, "--count only applies to schema sample"},
+		{o.sample_depth > 0 && !is_sample, "--depth only applies to schema sample"},
 		{o.sample > 0 && cmd != .Run, "--sample only applies to query execution"},
 		{o.sample > 0 && o.follow, "--sample cannot be combined with --follow"},
 		{o.repl && cmd != .Run, "--repl only applies to query execution"},
@@ -817,6 +820,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 				if te.id == .Json && o.to_framing == .Lines && (o.tab || (o.indent_set && o.indent > 0)) {
 					return fmt.aprintf("--tab/--indent cannot be combined with --to %s", o.to_name, allocator = a)
 				}
+				if te.family == .Properties && (o.tab || o.indent_set) {
+					return fmt.aprintf("--tab/--indent cannot be combined with --to %s", o.to_name, allocator = a)
+				}
 			}
 			if !te.tabular {
 				if bad_dsv := first_dsv_out_flag(o); bad_dsv != "" {
@@ -826,6 +832,20 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 					return fmt.aprintf("--out-no-header applies to CSV/TSV/DSV/XLSX/ODS/table output, not --to %s", o.to_name, allocator = a)
 				}
 			}
+		}
+	} else if cmd == .Fmt && (o.tab || o.indent_set) {
+		is_prop := false
+		if o.has_from {
+			if fe, fok := engine.entry_of_spec(o.from_spec); fok && fe.family == .Properties {
+				is_prop = true
+			}
+		} else if len(o.files) == 1 && o.files[0] != "-" {
+			if fe, _, fok := engine.format_of_path(o.files[0]); fok && fe.family == .Properties {
+				is_prop = true
+			}
+		}
+		if is_prop {
+			return strings.clone("--tab/--indent cannot be combined with properties output", a)
 		}
 	} else if cmd == .Run {
 		if bad_dsv := first_dsv_out_flag(o); bad_dsv != "" {
@@ -896,7 +916,9 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator, skip_fs := false) -> 
 			return {name = name, path = p1, has_fmt = true, spec = sp1, framing = fr1}, ""
 		}
 		if !skip_fs && os.exists(rhs) { return {name = name, path = rhs}, "" }
-		return {}, fmt.aprintf("invalid --with %q: unknown format %q", raw, fmt1, allocator = a)
+		msg := unknown_format_err(fmt1, a)
+		defer delete(msg, a)
+		return {}, fmt.aprintf("invalid --with %q: %s", raw, msg, allocator = a)
 	}
 	return {name = name, path = rhs}, ""
 }

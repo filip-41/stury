@@ -228,6 +228,9 @@ run_xpath_css_query :: proc(
 		defer sh.o = o
 		sh.session.budget = file_o.budget
 		ex.file_name = disp
+		ex.cur_src = v.data
+		ex.xinclude_map = v.xinclude_map[:]
+		defer { ex.cur_src = nil; ex.xinclude_map = nil }
 		ex.rec_place = tape.node_place(&d_block.doc, &d_block.index, tape.ROOT) if d_block != nil && needs_provenance(&file_o) else {}
 		ectx.meta = {file_path = disp}
 		ectx.emitted, ectx.failed, ectx.budget_exceeded = 0, false, false

@@ -102,6 +102,10 @@ execute_files_parallel :: proc(
 
 	run_file :: proc(arg: rawptr, k: int) {
 		j := (^File_Job)(arg)
+		if exec_cancelled(j.opts.cancel) {
+			j.file_res[k] = {err = .Stopped}
+			return
+		}
 		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		sb := &j.slots[k]
 		coarse_chunk_slot_init_alloc(sb, lalloc)

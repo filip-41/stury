@@ -26,8 +26,9 @@ Check_Error :: struct {
 // `sink_destroy`. A zero `Sink` takes the checker's allocator on first use. A copied `Sink` shares the arena, so only
 // one copy is destroyed.
 Sink :: struct {
-	entries: [dynamic]Check_Error,
-	using _: rules.Sink_Base,
+	entries:    [dynamic]Check_Error,
+	max_errors: int, // 0 = unlimited; caps retained top-level (non-buffering) entries to prevent unbounded memory growth
+	using _:    rules.Sink_Base,
 }
 
 // With a sink, `err` is the sink's first entry after ordering and lives in the sink's arena. Without one, `err` is the
@@ -83,6 +84,7 @@ sink_clear :: proc(s: ^Sink) {
 // here. False when allocation failed (`s.oom` is then set).
 sink_push_error :: proc(s: ^Sink, e: Check_Error) -> bool {
 	if s == nil { return false }
+	if s.max_errors > 0 && len(s.entries) >= s.max_errors { return true }
 	arena := sink_ensure(s, context.allocator)
 	entry := e
 	p_err, kp_err, il_err, kl_err, kw_err, ex_err: runtime.Allocator_Error
@@ -217,8 +219,14 @@ error_message_parts :: proc "contextless" (e: Check_Error) -> (prefix, detail: s
 		}
 		return "value did not match any branch of anyOf; closest: ", e.expected, false
 	}
-	if e.kind == .Not_Allowed && e.keyword == "sequence" && e.expected != "" {
-		return "expected element", e.expected, true
+	if e.kind == .Missing_Field && e.keyword == "sequence" {
+		return "missing required element", e.expected, e.expected != ""
+	}
+	if e.kind == .Not_Allowed && e.keyword == "sequence" {
+		if e.expected != "" {
+			return "expected element", e.expected, true
+		}
+		return "unexpected element", "", false
 	}
 	if e.kind == .Not_Allowed && e.keyword == "check" && e.expected != "" {
 		return "check constraint failed: ", e.expected, false

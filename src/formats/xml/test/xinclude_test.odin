@@ -272,4 +272,22 @@ xinclude_internal_dtd_entities_and_fragment_rejection :: proc(t: ^testing.T) {
 	defer if lc { delete(lo) }
 	testing.expect_value(t, le.kind, xml.Xinclude_Error_Kind.None)
 	testing.expect_value(t, string(lo), `<r xmlns:xi="http://www.w3.org/2001/XInclude"><x>café</x><ok/></r>`)
+
+	// Source map tracks root vs included file spans and line numbers.
+	fs.files["part.xml"] = "<part>\n  <v>42</v>\n</part>"
+	smap: [dynamic]xml.Xinclude_Span
+	defer xml.destroy_xinclude_source_map(&smap)
+	so, sc, se := xi_run("<r xmlns:xi=\"http://www.w3.org/2001/XInclude\">\n  <xi:include href=\"part.xml\"/>\n  <end/>\n</r>", &fs, {no_xml_base = true, source_map = &smap})
+	defer if sc { delete(so) }
+	testing.expect_value(t, se.kind, xml.Xinclude_Error_Kind.None)
+	testing.expect(t, sc && len(smap) >= 3)
+	found_part := false
+	for sp in smap {
+		if sp.included && sp.file == "part.xml" {
+			found_part = true
+			testing.expect_value(t, sp.src_line, u64(1))
+			testing.expect(t, strings.contains(string(so[sp.out_lo:sp.out_hi]), "<v>42</v>"))
+		}
+	}
+	testing.expect(t, found_part)
 }

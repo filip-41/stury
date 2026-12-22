@@ -322,6 +322,10 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 	out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 	docs: [RECORD_BATCH_SIZE]tape.Document = ---
 	for {
+		if exec_cancelled(j.opts.cancel) {
+			slot.err = .Stopped
+			return true
+		}
 		t_parse := stats_tick_now() if track_stats else {}
 		n := json.records_scan(&lr, j.dem, out_recs[:], docs[:], {}, chunk_alloc)
 		if track_stats {

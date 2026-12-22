@@ -12,7 +12,7 @@ is_section_or_dotted :: proc "contextless" (vnode: tape.Node, st: tape.Style) ->
 	return (vnode.kind == .Object || vnode.kind == .Array) && (st == .Block || st == .None || st == .Implicit || (vnode.kind == .Object && st == .Dotted))
 }
 
-@(private = "file")
+@(private)
 append_section_ranges :: proc(cx: ^Section_Cx, path: string, span_lo, span_hi: u64, ranges: ^[dynamic]Member_Range) -> edit.Error {
 	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
 		if sec.head_lo >= span_hi {
@@ -60,7 +60,7 @@ leaf_line_range :: proc(cx: ^Section_Cx, kn, vn: tape.Node_Index) -> (Member_Ran
 	return {lo = ls, hi = edit.next_line(cx.src, vhi), key_lo = klo, is_section = false}, true
 }
 
-@(private = "file")
+@(private)
 collect_dotted_member_ranges :: proc(cx: ^Section_Cx, base_d: tape.Node_Index, base_path: string, span_lo, span_hi: u64, ranges: ^[dynamic]Member_Range) -> edit.Error {
 	Frame :: struct {
 		node: tape.Node_Index,

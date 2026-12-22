@@ -62,6 +62,7 @@ Workbook_Info :: struct {
 	pivot_cache_count: int,
 	full_calc_on_load: bool,
 	defined_names:     []Defined_Name_Info,
+	is_macro_enabled:  bool,
 }
 
 @(private = "file", optimization_mode = "favor_size")

@@ -15,7 +15,7 @@ SNIPPET_TAB_WIDTH :: len(SNIPPET_TAB_SPACES)
 // Expands tabs to 4 spaces, strips `\r\n`/`\n`, windows long lines around `at` with `...`, handles EOF
 // (`at == u64(len(src))`), and returns `ok = false` for empty, binary, or non-UTF8 inputs (or if `buf` is too small).
 @(cold, require_results)
-error_snippet :: #force_no_inline proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 120) -> (snippet: string, ok: bool) {
+error_snippet :: #force_no_inline proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 120, end_at: u64 = 0) -> (snippet: string, ok: bool) {
 	if len(src) == 0 || at == tape.NO_BYTE || len(buf) < 7 {
 		return "", false
 	}
@@ -66,7 +66,17 @@ error_snippet :: #force_no_inline proc "contextless" (buf: []u8, src: []u8, at: 
 	}
 
 	rel_pos := pos - scan_lo
-	ctrl_cnt, char_cnt, pre_cols, total_cols := 0, 0, 0, 0
+	has_span := end_at != tape.NO_BYTE && end_at > at
+	end_rel := rel_pos
+	if has_span {
+		end_pos := int(min(end_at, u64(scan_hi)))
+		if end_pos < pos { end_pos = pos }
+		for end_pos > pos && end_pos < scan_hi && spell.is_continuation(src[end_pos]) {
+			end_pos += 1
+		}
+		end_rel = end_pos - scan_lo
+	}
+	ctrl_cnt, char_cnt, pre_cols, end_cols, total_cols := 0, 0, 0, 0, 0
 	for i := 0; i < len(line); {
 		b := line[i]
 		if b == 0 {
@@ -84,6 +94,9 @@ error_snippet :: #force_no_inline proc "contextless" (buf: []u8, src: []u8, at: 
 		}
 		if i < rel_pos {
 			pre_cols += w
+		}
+		if i < end_rel {
+			end_cols += w
 		}
 		total_cols += w
 		char_cnt += 1
@@ -121,6 +134,13 @@ error_snippet :: #force_no_inline proc "contextless" (buf: []u8, src: []u8, at: 
 	}
 
 	caret_col := (3 if has_left else 0) + clamp(pre_cols - win_lo, 0, win_hi - win_lo)
+	tildes := 0
+	if has_span && end_cols > pre_cols {
+		caret_end_col := (3 if has_left else 0) + clamp(end_cols - win_lo, 0, win_hi - win_lo)
+		if caret_end_col > caret_col + 1 {
+			tildes = caret_end_col - caret_col - 1
+		}
+	}
 
 	n := 0
 	if !buf_put(buf, &n, "  ") || (has_left && !buf_put(buf, &n, "...")) {
@@ -154,7 +174,7 @@ error_snippet :: #force_no_inline proc "contextless" (buf: []u8, src: []u8, at: 
 	if has_right && !buf_put(buf, &n, "...") {
 		return "", false
 	}
-	if caret_col + 5 > len(buf) - n {
+	if caret_col + tildes + 5 > len(buf) - n {
 		return "", false
 	}
 	buf[n], buf[n + 1], buf[n + 2] = '\n', ' ', ' '
@@ -163,8 +183,14 @@ error_snippet :: #force_no_inline proc "contextless" (buf: []u8, src: []u8, at: 
 		buf[n + k] = ' '
 	}
 	n += caret_col
-	buf[n], buf[n + 1] = '^', '\n'
-	n += 2
+	buf[n] = '^'
+	n += 1
+	for k in 0 ..< tildes {
+		buf[n + k] = '~'
+	}
+	n += tildes
+	buf[n] = '\n'
+	n += 1
 	return string(buf[:n]), true
 }
 

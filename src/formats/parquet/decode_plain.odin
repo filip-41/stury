@@ -1,7 +1,9 @@
+#+vet !unused-imports
 package parquet
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
@@ -80,6 +82,47 @@ decode_plain_num :: #force_inline proc(
 	return nil
 }
 
+// Single-pass copy with inline ASCII check. Returns non-zero when any byte has the high bit set
+// (caller must then run `kernel.utf8_valid` on the copied/source slice).
+@(private, require_results)
+copy_utf8_check_ascii :: #force_inline proc "contextless" (dst_p, src_p: [^]u8, blen: int) -> (non_ascii: u64) #no_bounds_check {
+	if blen < 8 {
+		or_acc := u8(0)
+		for j in 0 ..< blen {
+			b := src_p[j]
+			dst_p[j] = b
+			or_acc |= b
+		}
+		return u64(or_acc & 0x80)
+	}
+	if blen <= 16 {
+		lo := kernel.load8(src_p)
+		hi := kernel.load8(src_p[blen - 8:])
+		intrinsics.unaligned_store((^u64le)(dst_p), u64le(lo))
+		intrinsics.unaligned_store((^u64le)(dst_p[blen - 8:]), u64le(hi))
+		return (lo | hi) & kernel.SWAR_HIGH
+	}
+	when !kernel.NO_SIMD {
+		V :: #simd[16]u8
+		hi := V(0)
+		j := 0
+		for ; j + 16 <= blen; j += 16 {
+			v := kernel.load16(src_p[j:])
+			kernel.store16(dst_p[j:], v)
+			hi = simd.bit_or(hi, v)
+		}
+		if j < blen {
+			tail := kernel.load16(src_p[blen - 16:])
+			kernel.store16(dst_p[blen - 16:], tail)
+			hi = simd.bit_or(hi, tail)
+		}
+		return 1 if kernel.any_lane16(hi) else 0
+	} else {
+		intrinsics.mem_copy_non_overlapping(dst_p, src_p, blen)
+		return 1
+	}
+}
+
 @(private = "file", require_results)
 decode_plain_ba_bulk :: #force_inline proc(
 	$NULLABLE, $IS_UTF8: bool, src: []u8, src_p, dst_p: [^]u8, w_in: int,
@@ -107,25 +150,11 @@ decode_plain_ba_bulk :: #force_inline proc(
 		when IS_UTF8 {
 			sp := u16(0)
 			if blen > 0 {
-				if blen <= 16 {
-					or_acc := u8(0)
-					for j in 0 ..< blen {
-						b := src_p[pos + j]
-						dst_p[w + j] = b
-						or_acc |= b
-					}
-					if or_acc & 0x80 != 0 && !kernel.utf8_valid(src[pos:][:blen]) {
-						if !lax_utf8 { return 0, fault_at(at, .Invalid_Utf8) }
-						sp = tape.SPELLING_DECODE | tape.SPELLING_LAX
-						tolerated^ = true
-					}
-				} else {
-					intrinsics.mem_copy_non_overlapping(dst_p[w:], src_p[pos:], blen)
-					if !kernel.utf8_valid(src[pos:][:blen]) {
-						if !lax_utf8 { return 0, fault_at(at, .Invalid_Utf8) }
-						sp = tape.SPELLING_DECODE | tape.SPELLING_LAX
-						tolerated^ = true
-					}
+				non_ascii := copy_utf8_check_ascii(dst_p[w:], src_p[pos:], blen)
+				if non_ascii != 0 && !kernel.utf8_valid(src[pos:][:blen]) {
+					if !lax_utf8 { return 0, fault_at(at, .Invalid_Utf8) }
+					sp = tape.SPELLING_DECODE | tape.SPELLING_LAX
+					tolerated^ = true
 				}
 			}
 			dst[i] = {lo = u64(w), n = blen_u32, kind = .String, role = .Value, spelling = sp}
@@ -304,11 +333,12 @@ decode_delta_byte_array :: proc(
 	nv, non_nulls: int,
 	dst: []tape.Node,
 	slab: ^[dynamic]u8,
+	i64_buf: ^[dynamic]i64,
+	cur_buf: ^[dynamic]u8,
 	lax_utf8: bool,
 	tolerated: ^bool,
 	budget: tape.Budget,
 	at: u64,
-	allocator: runtime.Allocator,
 ) -> tape.Error {
 	is_flba := valid_dba_type(se, at) or_return
 	max_bytes := tape.effective_decomp_limit(budget)
@@ -319,11 +349,9 @@ decode_delta_byte_array :: proc(
 	if lens_bytes > remaining_budget(budget, u64(len(slab^))) {
 		return tape.Exceeded{at = at, kind = .Memory}
 	}
-	lens_buf, aerr := make([]i64, non_nulls * 2, allocator)
-	if aerr != nil { return aerr }
-	defer delete(lens_buf, allocator)
-	prefix_lens := lens_buf[:non_nulls]
-	suffix_lens := lens_buf[non_nulls:]
+	if rerr := non_zero_resize(i64_buf, non_nulls * 2); rerr != nil { return rerr }
+	prefix_lens := i64_buf[:non_nulls]
+	suffix_lens := i64_buf[non_nulls:][:non_nulls]
 
 	consumed1, ok1 := delta_binary_packed_decode(prefix_lens, vals_bytes, true)
 	if !ok1 {
@@ -334,8 +362,7 @@ decode_delta_byte_array :: proc(
 		return fault_at(at, .Bad_Data)
 	}
 
-	cur_buf := make([dynamic]u8, allocator)
-	defer delete(cur_buf)
+	clear(cur_buf)
 
 	has_def := max_def > 0
 	flba_len := u64(se.type_length) if is_flba else 0
@@ -356,7 +383,7 @@ decode_delta_byte_array :: proc(
 		}
 		plen := u64(plen_i)
 		slen := u64(slen_i)
-		if plen > u64(len(cur_buf)) || slen > u64(len(vals_bytes) - pos) {
+		if plen > u64(len(cur_buf^)) || slen > u64(len(vals_bytes) - pos) {
 			return fault_at(at, .Bad_Data)
 		}
 		if plen > max(u64) - slen {
@@ -377,9 +404,9 @@ decode_delta_byte_array :: proc(
 		}
 		page_expanded += total_len
 
-		if rerr := non_zero_resize(&cur_buf, int(plen)); rerr != nil { return rerr }
+		if rerr := non_zero_resize(cur_buf, int(plen)); rerr != nil { return rerr }
 		if slen > 0 {
-			if _, serr := append(&cur_buf, ..vals_bytes[pos:][:int(slen)]); serr != nil { return serr }
+			if _, serr := append(cur_buf, ..vals_bytes[pos:][:int(slen)]); serr != nil { return serr }
 			pos += int(slen)
 		}
 		if is_flba {
@@ -394,7 +421,80 @@ decode_delta_byte_array :: proc(
 	return nil
 }
 
-@(private, cold, require_results)
+// Zero-copy validator for PLAIN-encoded values when `out_nodes == nil`.
+// Returns `handled = false` if logical formatting (`Date`/`Time`/`Timestamp`/`Decimal`/`Uuid`)
+// requires decoding the values to validate them.
+@(private, require_results)
+validate_plain_values :: proc(
+	src: []u8,
+	se: ^Schema_Element,
+	is_utf8: bool,
+	cnt: int,
+	lax_utf8: bool,
+	at: u64,
+) -> (handled: bool, err: tape.Error) {
+	switch se.phys_type {
+	case .Boolean:
+		if u64(cnt) > max(u64) - 7 || (u64(cnt) + 7) >> 3 > u64(len(src)) {
+			return true, fault_at(at, .Bad_Data)
+		}
+		return true, nil
+	case .Int32, .Float:
+		if u64(cnt) > u64(len(src)) / 4 {
+			return true, fault_at(at, .Bad_Data)
+		}
+		if se.logical.kind != .Null && se.phys_type == .Int32 && needs_logical_int_format(se) {
+			return false, nil
+		}
+		return true, nil
+	case .Int64, .Double:
+		if u64(cnt) > u64(len(src)) / 8 {
+			return true, fault_at(at, .Bad_Data)
+		}
+		if se.logical.kind != .Null && se.phys_type == .Int64 && needs_logical_int_format(se) {
+			return false, nil
+		}
+		return true, nil
+	case .Fixed_Len_Byte_Array, .Int96:
+		w := 12 if se.phys_type == .Int96 else int(se.type_length)
+		if w <= 0 || u64(cnt) > u64(len(src)) / u64(w) {
+			return true, fault_at(at, .Bad_Data)
+		}
+		if se.logical.kind != .Null && se.phys_type == .Fixed_Len_Byte_Array && is_decimal_col(se) {
+			return false, nil
+		}
+		return true, nil
+	case .Byte_Array:
+		if se.logical.kind != .Null && is_decimal_col(se) {
+			return false, nil
+		}
+		if u64(cnt) > u64(len(src)) / 4 {
+			return true, fault_at(at, .Bad_Data)
+		}
+		src_p := raw_data(src)
+		src_len := len(src)
+		pos := 0
+		check_utf8 := is_utf8 && !lax_utf8 && se.logical.kind != .Null
+		#no_bounds_check for _ in 0 ..< cnt {
+			if src_len - pos < 4 {
+				return true, fault_at(at, .Bad_Data)
+			}
+			blen := u64(u32(intrinsics.unaligned_load((^u32le)(src_p[pos:]))))
+			pos += 4
+			if blen > u64(src_len - pos) {
+				return true, fault_at(at, .Bad_Data)
+			}
+			if check_utf8 && blen > 0 && !kernel.utf8_valid(src[pos:][:int(blen)]) {
+				return true, fault_at(at, .Invalid_Utf8)
+			}
+			pos += int(blen)
+		}
+		return true, nil
+	}
+	return true, fault_at(at, .Unsupported_Type)
+}
+
+@(private, require_results)
 decode_byte_stream_split :: proc(
 	vals_bytes: []u8,
 	se: ^Schema_Element,
@@ -420,13 +520,48 @@ decode_byte_stream_split :: proc(
 	if u64(need) > max_bytes || u64(need) > remaining_budget(budget, u64(len(slab^))) {
 		return tape.Exceeded{at = at, kind = .Memory}
 	}
+	has_def := max_def > 0
+	// Fast direct-to-slab path: untangle straight into `slab` without temporary buffer or second copy.
+	direct_ok := !needs_logical_int_format(se) && !(se.phys_type == .Fixed_Len_Byte_Array && (is_decimal_col(se) || is_uuid_col(se)))
+	if direct_ok {
+		base_w := len(slab^)
+		if budget.memory > 0 && (u64(base_w) > budget.memory || u64(need) > budget.memory - u64(base_w)) {
+			return tape.Exceeded{at = at, kind = .Memory}
+		}
+		if need > 0 {
+			ensure_reserve(slab, need, budget.memory) or_return
+			non_zero_resize(slab, base_w + need) or_return
+			if !byte_stream_split_decode(slab[base_w:][:need], vals_bytes, non_nulls, w) {
+				return fault_at(at, .Bad_Data)
+			}
+		}
+		base := u64(base_w)
+		kind := tape.Kind.Bytes if se.phys_type == .Fixed_Len_Byte_Array else tape.Kind.Number
+		sp := u16(0) if kind == .Bytes else num_sp
+		wu := u32(w)
+		if !has_def || non_nulls == nv {
+			#no_bounds_check for i in 0 ..< nv {
+				dst[i] = {lo = base + u64(i * w), n = wu, kind = kind, role = .Value, spelling = sp}
+			}
+		} else {
+			vi := 0
+			#no_bounds_check for i in 0 ..< nv {
+				if defs[i] < max_def {
+					dst[i] = {kind = .Null, role = .Value}
+				} else {
+					dst[i] = {lo = base + u64(vi * w), n = wu, kind = kind, role = .Value, spelling = sp}
+					vi += 1
+				}
+			}
+		}
+		return nil
+	}
 	tmp, aerr := make([]u8, need, allocator)
 	if aerr != nil { return aerr }
 	defer delete(tmp, allocator)
 	if !byte_stream_split_decode(tmp, vals_bytes, non_nulls, w) {
 		return fault_at(at, .Bad_Data)
 	}
-	has_def := max_def > 0
 	if !has_def || non_nulls == nv {
 		return decode_plain(false, tmp, se, is_utf8, num_sp, 0, nil, nv, dst, slab, lax_utf8, tolerated, budget, at)
 	}

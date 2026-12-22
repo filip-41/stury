@@ -69,8 +69,11 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 					msg := clean_budget_msg(m.err_msg, o.budget, mem_hit)
 					fmt.wprintf(stderr_w, "stury: budget exceeded: %s%s\n", msg, budget_flag_hint(o.budget, msg))
 				} else if m.err_msg != "" {
-					prefix := "stury" if (sh.lang != .Jq || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
-					fmt.wprintf(stderr_w, "%s: error: %s\n", prefix, m.err_msg)
+					if sh.lang == .Jq && m.err_kind != .Write_Error && m.err_kind != .Read_Error {
+						write_jq_error_line(stderr_w, "<unknown>", 0, m.err_msg, m.err_not_string)
+					} else {
+						fmt.wprintf(stderr_w, "stury: error: %s\n", m.err_msg)
+					}
 				}
 			}
 			return EXIT_RUNTIME
@@ -145,7 +148,7 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 			rt_label := "sql" if sh.lang == .Sql else ("sq" if sh.lang == .Sq else "jsonpath")
 			if sh.merge.err_msg != "" {
 				if sh.lang == .Sq {
-					write_sq_runtime_error(stderr_w, file, sh.merge.err_msg)
+					write_sq_runtime_error(stderr_w, file, sh.merge.err_msg, sh.session.sq_prog)
 				} else {
 					fmt.wprintf(stderr_w, "stury: %s (%s): %s\n", err_prefix, file, sh.merge.err_msg)
 				}
@@ -156,7 +159,7 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 			}
 		} else {
 			msg := sh.merge.err_msg if (sh.merge.has_err && sh.merge.err_msg != "") else ("partial scan did not load a required field" if res.err == .Tainted else "execution failed")
-			fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", file, msg)
+			write_jq_error_line(stderr_w, file, 0, msg, sh.merge.err_not_string)
 		}
 		return EXIT_RUNTIME
 	}
@@ -332,6 +335,11 @@ run_query_into :: proc(
 		if stury.sq_program_is_check(sq_prog) {
 			defer stury.sq_destroy(sq_prog)
 			return run_check_compiled_sq(o, sq_prog, stdin_override, stdout_w, stderr_w, base_runner, alloc, rctx)
+		}
+		if o.records {
+			stury.sq_destroy(sq_prog)
+			fmt.wprintln(stderr_w, "stury: error: --records only applies to check, check --sq, and schema infer")
+			return EXIT_USAGE
 		}
 		plan_ptr = &sq_prog.plan
 		serr: string
@@ -733,7 +741,7 @@ run_query_into :: proc(
 
 		_ = take_dropped_facts(cfg)
 		releaser := mmap_releaser_init(&v)
-		res := exec_query_on_bytes(&file_o, cfg, plan_ptr, sh, worker, osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, stderr_w, alloc, releaser = &releaser, xml_transcoded = v.transcoded, probed = probed, read_ms = file_read_ms)
+		res := exec_query_on_bytes(&file_o, cfg, plan_ptr, sh, worker, osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, stderr_w, alloc, releaser = &releaser, xml_transcoded = v.transcoded, probed = probed, read_ms = file_read_ms, xinclude_map = v.xinclude_map[:])
 		if releaser.released > 0 && (want_tty_hint || (res.err != .None && res.err != .Stopped)) {
 			mmap_releaser_restore(&releaser)
 		}

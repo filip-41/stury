@@ -163,6 +163,7 @@ emit_check_error_steps :: proc(
 		return
 	}
 	if target == nil && h.first_recorded { return }
+	if target != nil && !buffering && target.max_errors > 0 && len(target.entries) >= target.max_errors { return }
 	if !(buffering && target != nil) && h.mem_budget != nil {
 		est := u64(size_of(Check_Error)) + u64(len(expected) + len(keyword)) + u64(len(inst_steps) + len(kw_steps)) * u64(size_of(tape.Step))
 		for s in inst_steps {

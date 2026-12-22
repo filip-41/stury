@@ -2,6 +2,7 @@ package xml
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
@@ -288,6 +289,116 @@ validate_materialized_names :: proc(doc: ^tape.Document) -> Edit_Error {
 	return nil
 }
 
+Entity_Map :: struct {
+	r:   rune,
+	raw: string,
+}
+
+@(private = "file")
+collect_xml_entities :: proc "contextless" (orig: []u8, out: ^[32]Entity_Map) -> int #no_bounds_check {
+	cnt := 0
+	for i := 0; i < len(orig) && cnt < len(out^); i += 1 {
+		if orig[i] != '&' {
+			continue
+		}
+		n, r, named, ok := decode_reference(orig[i:])
+		if !ok || n < 3 {
+			continue
+		}
+		raw := string(orig[i : i + n])
+		i += n - 1
+		// Skip the 5 built-in XML entities (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`) and named refs without a known rune.
+		if named || orig[i - n + 2] != '#' {
+			continue
+		}
+		if r == 0 || r > 0x10FFFF || r == '<' || r == '>' || r == '&' || r == '"' || r == '\'' || r == '\r' || r == '\n' || r == '\t' {
+			continue
+		}
+		dup := false
+		for j in 0 ..< cnt {
+			if out[j].r == r {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out[cnt] = {r = r, raw = raw}
+			cnt += 1
+		}
+	}
+	return cnt
+}
+
+@(private = "file")
+spell_xml_text_with_entities :: proc(
+	text: string,
+	emap: []Entity_Map,
+	alloc: runtime.Allocator,
+	out: ^[dynamic]u8,
+) -> (used: bool, err: edit.Error) {
+	if len(emap) == 0 || len(text) == 0 {
+		return false, nil
+	}
+	// Check if any mapped rune appears in `text`; if not, let the normal writer handle it.
+	has_hit := false
+	for r in text {
+		for e in emap {
+			if e.r == r {
+				has_hit = true
+				break
+			}
+		}
+		if has_hit { break }
+	}
+	if !has_hit {
+		return false, nil
+	}
+	wo: ops_write.Out
+	ops_write.out_start(&wo, alloc, {}, len(text) + 16) or_return
+	run_start := 0
+	i := 0
+	for i < len(text) {
+		r, w := utf8.decode_rune_in_string(text[i:])
+		if r == utf8.RUNE_ERROR && w == 1 {
+			ops_write.out_drop(&wo)
+			return false, edit.refuse(.Unspellable_Value, "XML 1.0 cannot encode invalid UTF-8")
+		}
+		matched_raw := ""
+		for e in emap {
+			if e.r == r {
+				matched_raw = e.raw
+				break
+			}
+		}
+		if len(matched_raw) > 0 {
+			if i > run_start {
+				if !put_xml_escaped(&wo, text[run_start:i], false, 0, false) {
+					ops_write.out_drop(&wo)
+					return false, edit.refuse(.Unspellable_Value, "XML 1.0 cannot encode control character, invalid UTF-8, or noncharacter")
+				}
+			}
+			ops_write.put(&wo, transmute([]u8)matched_raw)
+			i += w
+			run_start = i
+			continue
+		}
+		i += w
+	}
+	if run_start < len(text) {
+		if !put_xml_escaped(&wo, text[run_start:], false, 0, false) {
+			ops_write.out_drop(&wo)
+			return false, edit.refuse(.Unspellable_Value, "XML 1.0 cannot encode control character, invalid UTF-8, or noncharacter")
+		}
+	}
+	encoded, werr := ops_write.out_finish(&wo)
+	if werr != nil {
+		return false, edit.convert_write_error(werr, Refused, "XML 1.0 cannot encode text node")
+	}
+	defer delete(encoded, alloc)
+	append(out, ..encoded) or_return
+	return true, nil
+}
+
 // Reuses `xml.write` via `edit.materialize_subtree` wrapped in `<_>...</_>` (stripping outer wrapper tags),
 // handling `\r -> &#13;`, nonchar validation, child elements, attributes, `#text`, and arrays.
 @(private = "file")
@@ -296,10 +407,31 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node:
 	if h == edit.NO_HANDLE && base_node == tape.NO_NODE {
 		return nil
 	}
+	alloc := out.allocator if out.allocator.procedure != nil else ov.allocator
 	if h != edit.NO_HANDLE {
-		if n, ok := edit.get_node(ov, h); ok && n.state == .Replaced && n.val.kind == .Raw {
-			append(out, n.val.text) or_return
-			return nil
+		if n, ok := edit.get_node(ov, h); ok {
+			if n.state == .Replaced && n.val.kind == .Raw {
+				append(out, n.val.text) or_return
+				return nil
+			}
+			if n.state == .Replaced && n.val.kind == .String {
+				bn := base_node if base_node != tape.NO_NODE else n.base
+				if bn != tape.NO_NODE && u64(bn) < u64(len(ov.base.nodes)) {
+					bt := ov.base.nodes[bn]
+					if bt.kind == .String || bt.kind == .Plain {
+						orig := tape.span_bytes(ov.base, bt.lo, bt.n)
+						if kernel.index_byte(orig, '&') >= 0 {
+							emap: [32]Entity_Map
+							ecnt := collect_xml_entities(orig, &emap)
+							if ecnt > 0 {
+								if used := spell_xml_text_with_entities(n.val.text, emap[:ecnt], alloc, out) or_return; used {
+									return nil
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 		if edit.node_kind(ov, h) == .Null {
 			return nil
@@ -307,7 +439,6 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node:
 	} else if u64(base_node) < u64(len(ov.base.nodes)) && ov.base.nodes[base_node].kind == .Null {
 		return nil
 	}
-	alloc := out.allocator if out.allocator.procedure != nil else ov.allocator
 	tmp_doc := edit.materialize_subtree(ov, h, base_node, {
 		wrap_key      = "_",
 		flags         = {.Attributes, .Skip_Root_Attributes},

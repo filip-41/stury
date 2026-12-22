@@ -4,20 +4,29 @@
 
 ## Building `libstury`
 
-Build a native shared library with Odin (requires Odin `dev-2026-12-bf8d7f893` / LLVM 22):
+Build a native shared library with `make build-capi-shared` (writes the versioned SONAME/install-name library plus the unversioned symlink under `build/capi/`) or invoke Odin directly (requires Odin `dev-2026-12-bf8d7f893` / LLVM 22):
 
 ```sh
-# macOS
+# Preferred (sets install_name/SONAME, version script, strip, and symlink)
+make build-capi-shared
+
+# macOS (direct)
 odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/capi/libstury.dylib
 
-# Linux
+# Linux (direct)
 odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/capi/libstury.so
 
-# Windows
+# Windows (direct)
 odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/capi/stury.dll
 ```
 
-For static linking, use `make build-capi-static` (writes `build/capi/libstury.a`) or replace `-build-mode:shared` with `-build-mode:static` (`build/capi/libstury.a` / `build/capi/stury.lib`). When linking `libstury.a` into a C/C\+\+ binary, pass `-pthread` on macOS or `-pthread -lm -ldl` on Linux.
+Release archives place the C ABI under `capi/`:
+- **macOS:** `capi/stury.h`, `capi/libstury.0.dylib`, `capi/libstury.dylib` (symlink)
+- **Linux (glibc):** `capi/stury.h`, `capi/libstury.so.0`, `capi/libstury.so` (symlink)
+- **Linux (musl):** `capi/stury.h`, `capi/libstury.a`
+- **Windows:** `capi/stury.h`, `capi/stury.dll` (plus `capi/stury.lib` if present)
+
+For static linking, use `make build-capi-static` (writes `build/capi/libstury.a`) or replace `-build-mode:shared` with `-build-mode:static` (`build/capi/libstury.a` / `build/capi/stury.lib`). When linking `libstury.a` into a C/C\+\+ binary, pass `-pthread` on macOS or `-pthread -lm -ldl` on Linux. When linking the shared library from a directory like `capi/` or `build/capi/`, pass `-Wl,-rpath,<dir>` (e.g. `-Wl,-rpath,'$ORIGIN/capi'` on Linux or `-Wl,-rpath,@executable_path/capi` on macOS).
 
 Run the C99, C11, C\+\+11, static archive (`libstury.a`), Python `ctypes`, and Clang ASan FFI tests:
 
@@ -29,10 +38,10 @@ python3 tools/test_capi.py
 
 ### Version
 
-`src/capi/stury.h` defines `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`5`), `STURY_VERSION_PATCH` (`0`), and `STURY_VERSION_STRING` (`"0.5.0"`), and exports:
+`src/capi/stury.h` defines `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`5`), `STURY_VERSION_PATCH` (`1`), and `STURY_VERSION_STRING` (`"0.5.1"`), and exports:
 
 ```c
-const char *stury_version(void);     /* returns static NUL-terminated "0.5.0" */
+const char *stury_version(void);     /* returns static NUL-terminated "0.5.1" */
 ```
 
 ## Ownership, lifetimes, and thread safety
@@ -41,7 +50,7 @@ const char *stury_version(void);     /* returns static NUL-terminated "0.5.0" */
 
 - **Caller arena (`stury_arena_t`)**: Created with `stury_arena_new()`, reused with `stury_arena_reset(a)`, and destroyed with `stury_arena_free(a)`.
   - Output byte buffers returned by `stury_write`, `stury_fmt_range`, `stury_overlay_commit`, `stury_inspect`, `stury_schema_check` (when `out_errors_json != NULL`), `stury_schema_infer`, `stury_schema_diff`, `stury_diff`, `stury_zstd_decompress`, and `stury_zstd_compress` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
-  - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings.
+  - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings. Entry points that take no `stury_arena_t *` parameter (`stury_zstd_dict_new`, `stury_html_{el,text,end_tag}_*`) always return static NUL-terminated error strings.
 - **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
 - **Borrowing contracts**:
   - `stury_doc_t` borrows the caller's `src` byte buffer; keep `src` alive until `stury_doc_free(doc)`.
@@ -67,13 +76,13 @@ typedef struct stury_err {
 | --- | --- | --- |
 | `STURY_OK` | `0` | Success. |
 | `STURY_ERR_INVALID_ARG` | `1` | `NULL` pointer, unknown format ID, invalid JSON Pointer, or length overflow. |
-| `STURY_ERR_SYNTAX` | `2` | Input syntax error or schema/jq/JSONPath/SQL/XPath compile error. |
+| `STURY_ERR_SYNTAX` | `2` | Input syntax error, schema/jq/JSONPath/SQL/XPath/`sq` compile error, invalid HTML CSS selector, or malformed Zstd frame/dictionary. |
 | `STURY_ERR_BUDGET` | `3` | Depth, node, memory, step, or entity/alias expansion budget exceeded. |
 | `STURY_ERR_NO_MEMORY` | `4` | Allocator out of memory. |
 | `STURY_ERR_UNSPELLABLE` | `5` | Target format cannot represent a value (e.g. non-object root for TOML). |
 | `STURY_ERR_SCHEMA_INVALID` | `6` | Input parsed cleanly but failed schema validation in `stury_schema_check`. |
 | `STURY_ERR_EDIT_REFUSED` | `7` | Overlay mutation or commit refused (e.g. layout conflict without `reflow`). |
-| `STURY_ERR_QUERY_RUNTIME` | `8` | Runtime error during jq, JSONPath, SQL, or XPath evaluation. |
+| `STURY_ERR_QUERY_RUNTIME` | `8` | Runtime error during jq, JSONPath, SQL, XPath, or `sq` evaluation, or HTML rewriter handler failure. |
 | `STURY_ERR_STOPPED` | `9` | Emit callback returned `false` to stop early. |
 | `STURY_ERR_UNSUPPORTED` | `10` | Unsupported operation or schema feature. |
 | `STURY_ERR_HALTED` | `11` | jq program terminated explicitly via `halt` / `halt_error`. |
@@ -123,6 +132,8 @@ Sentinel: `STURY_NO_BYTE` (`UINT64_MAX`).
 | `STURY_FORMAT_XLSX` | `22` | Excel Workbook (`.xlsx`) |
 | `STURY_FORMAT_ODS` | `23` | OpenDocument Spreadsheet (`.ods`) |
 | `STURY_FORMAT_DOTENV` | `24` | dotenv (`.env`, `.env.*`) |
+| `STURY_FORMAT_PROPERTIES` | `28` | Java `.properties` (`java.util.Properties`) |
+| `STURY_FORMAT_LUA` | `29` | Data-only Lua 5.4 config tables (`.lua`) |
 | `STURY_FORMAT_INI` | `25` | INI (`.ini`, `.cfg`) |
 | `STURY_FORMAT_HCL` | `26` | HCL2 / Terraform (`.hcl`, `.tf`, `.tfvars`) |
 | `STURY_FORMAT_BSTURY` | `27` | Native `.bstury` canonical binary container (see [docs/native.md](native.md)) |
@@ -205,7 +216,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
   - `dups_policy`: `STURY_DUPS_DEFAULT` (`0`), `STURY_DUPS_LAST` (`1`), `STURY_DUPS_FIRST` (`2`), `STURY_DUPS_ALL` (`3`), `STURY_DUPS_REFUSE` (`4`), or `STURY_DUPS_GROUP` (`5`).
 - `stury_write(a, doc, to, opts, &out, &out_len, &dropped)`: serializes `doc` into format `to` using an optional `stury_write_opts_t` (`NULL` or zero-initialized = compact defaults):
   - `flags`: bitmask of `STURY_WRITE_TAB` (`1u << 0`), `STURY_WRITE_SORT_KEYS` (`1u << 1`), `STURY_WRITE_ASCII` (`1u << 2`), `STURY_WRITE_NO_HEADER` (`1u << 3`), `STURY_WRITE_CRLF` (`1u << 4`), and `STURY_WRITE_ALLOW_MIXED` (`1u << 5`).
-  - `indent`: spaces per indent level (`0` with `!STURY_WRITE_TAB` = compact). Formats that do not support indentation (`CSV`, `TSV`, `PLAIN`, `CBOR`, `MSGPACK`, `PARQUET`, `ARROW`, `XLSX`, `ODS`, `DOTENV`) reject non-zero `indent` / `STURY_WRITE_TAB` with `STURY_ERR_INVALID_ARG`.
+  - `indent`: spaces per indent level (`0` with `!STURY_WRITE_TAB` = compact). Formats that do not support indentation (`CSV`, `TSV`, `PLAIN`, `CBOR`, `MSGPACK`, `PARQUET`, `ARROW`, `XLSX`, `ODS`, `DOTENV`, `PROPERTIES`, `BSTURY`) reject non-zero `indent` / `STURY_WRITE_TAB` with `STURY_ERR_INVALID_ARG`.
   - `framing`: JSON record framing — `STURY_FRAMING_NONE` (`0`), `STURY_FRAMING_LINES` (`1`, NDJSON; requires compact output and emits one record per line for root arrays), or `STURY_FRAMING_SEQ` (`2`, RFC 7464 JSON-seq).
   - `delim`: DSV delimiter byte for `CSV`/`TSV`/`PLAIN` (`0` = spec default).
   - `yaml_dialect`: `STURY_YAML_CORE` (`0`), `STURY_YAML_JSON` (`1`), `STURY_YAML_FAILSAFE` (`2`), or `STURY_YAML_1_1` (`3`).
@@ -217,7 +228,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 Schema language selector `stury_schema_lang_t`: `STURY_SCHEMA_JSON` (`0`), `STURY_SCHEMA_DDL` (`1`), `STURY_SCHEMA_XSD` (`2`), and `STURY_SCHEMA_DTD` (`3`).
 
 - `stury_schema_compile(a, schema_src, schema_len, lang, &out)`: compiles a schema in any supported language. `STURY_SCHEMA_DDL` compiles with `as_array = true` so the schema validates whole tabular documents (arrays of row objects) directly.
-- `stury_schema_check(a, schema, src, len, fmt, build_opts, max_errors, &out_valid, &out_errors_json, &out_errors_json_len)`: validates `src` against `schema`. Pass `out_errors_json == NULL && out_errors_json_len == NULL` for the fast streaming path (`a` is optional; `max_errors` is ignored). Pass non-`NULL` `a`, `out_errors_json`, and `out_errors_json_len` to collect up to `max_errors` (`0` = unlimited) structured diagnostics into `a` as a UTF-8 JSON array `[{"path":"...","line":N,"col":M,"at":U,"keyword":"...","message":"..."}]`. On validation failure, sets `*out_valid = false`, populates `out_errors_json` (if requested), and returns `STURY_ERR_SCHEMA_INVALID`.
+- `stury_schema_check(a, schema, src, len, fmt, build_opts, max_errors, &out_valid, &out_errors_json, &out_errors_json_len)`: validates `src` against `schema`. Pass `out_errors_json == NULL && out_errors_json_len == NULL` for the fast streaming path (`a` is optional; `max_errors` is ignored). If either `out_errors_json` or `out_errors_json_len` is non-`NULL`, both pointers and `a` must be non-`NULL` (otherwise `STURY_ERR_INVALID_ARG`); stury collects up to `max_errors` (`0` = unlimited) structured diagnostics into `a` as a UTF-8 JSON array `[{"path":"...","line":N,"col":M,"at":U,"keyword":"...","message":"..."}]`. On validation failure, sets `*out_valid = false`, populates `out_errors_json` (if requested), and returns `STURY_ERR_SCHEMA_INVALID`.
 - `stury_schema_infer(a, doc, &out, &out_len)`: infers a JSON Schema (Draft 2020-12) from `doc` and writes UTF-8 JSON into `a`.
 - `stury_schema_diff(a, old_schema, new_schema, &out_json, &out_json_len)`: compares two compiled schemas for backward/forward compatibility and writes `{"backward":...,"forward":...,"changes":[...],"witness_backward"?:...,"witness_forward"?:...}` into `a`.
 
@@ -227,7 +238,7 @@ Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUE
 
 - `stury_query_compile(a, src, len, lang, &out)` / `stury_query_free(prog)`: compiles a query in `lang` into an immutable, thread-safe `stury_query_t` handle. For `STURY_QUERY_SQ`, query expressions run with `stury_query_eval` and `update { ... }` blocks run with `stury_overlay_apply_sq`.
 - `stury_query_eval(a, prog, src, len, fmt, opts, emit, emit_ctx)`: evaluates `prog` against `src` with optional `stury_eval_opts_t`. In `STURY_QUERY_SQL`, the primary input document `src` is bound to both table names `input` and `_` (e.g. `SELECT * FROM _` or `SELECT * FROM input`). For `STURY_QUERY_SQL`, `src == NULL`, `len == 0`, and `fmt == STURY_FORMAT_UNKNOWN` are permitted when querying solely resolved external sources.
-- **Buffer pointer contract:** Required input buffers (`src`, `pointer`, `json`, `schema_src`, `name`, `path`) reject `NULL` with `STURY_ERR_INVALID_ARG` even when `len == 0` (to pass an empty RFC 6901 root pointer or empty string, pass a non-`NULL` pointer such as `""` with `len == 0`). Optional string fields inside option structs (`opts.sheet_name`, `opts.xml_root`) and optional attribute/chunk values may be `{NULL, 0}`.
+- **Buffer pointer contract:** Required input buffers (`src`, `pointer`, `json`, `schema_src`, `selector`, `dict_bytes`, `name`, `path`) reject `NULL` with `STURY_ERR_INVALID_ARG` even when `len == 0` (to pass an empty RFC 6901 root pointer or empty string, pass a non-`NULL` pointer such as `""` with `len == 0`). The sole required-input exception is `stury_query_eval` for `STURY_QUERY_SQL` with `src == NULL`, `len == 0`, and `fmt == STURY_FORMAT_UNKNOWN` when the query does not reference the main input. Optional struct string fields (`opts.sheet_name`, `opts.xml_root`), `stury_source_resolve_fn` output buffers, `stury_html_rewriter_write` chunks, `stury_html_el_set_attr` `val`, and `stury_html_*_insert` `content` accept `{NULL, 0}`.
 
 `stury_eval_opts_t` configures query evaluation:
 
@@ -257,25 +268,25 @@ Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUE
 
 Rewrites HTML chunks in a single streaming pass via CSS selector callbacks, delivering output bytes through `stury_emit_fn`:
 
-- **Options (`stury_html_rewriter_opts_t`)**: `{ stury_budget_t budget; }` (`NULL` = defaults).
+- **Options (`stury_html_rewriter_opts_t`)**: `{ size_t max_depth; size_t max_buffer_bytes; size_t max_memory; }` (`NULL` or zero fields = defaults: `512`, `1 MiB`, `32 MiB`).
 - **Insertion positions (`stury_html_pos_t`)**: `STURY_HTML_POS_BEFORE` (`0`), `STURY_HTML_POS_AFTER` (`1`), `STURY_HTML_POS_PREPEND` (`2`), `STURY_HTML_POS_APPEND` (`3`), `STURY_HTML_POS_SET_INNER` (`4`), `STURY_HTML_POS_REPLACE` (`5`).
 - **Lifecycle & streaming**:
-  - `stury_html_rewriter_new(a, opts, emit, emit_ctx, &out)` / `stury_html_rewriter_free(rw)`
-  - `stury_html_rewriter_on_element(a, rw, selector, selector_len, fn, ctx)`
-  - `stury_html_rewriter_on_text(a, rw, selector, selector_len, fn, ctx)`
-  - `stury_html_rewriter_write(a, rw, chunk, n)` / `stury_html_rewriter_end(a, rw)`
+  - `stury_html_rewriter_new(a, opts, sink, sink_ctx, &out)` / `stury_html_rewriter_free(rw)`
+  - `stury_html_rewriter_on_element(a, rw, selector, selector_len, fn, ctx)` (rejects lookahead selectors such as `:has()` with `STURY_ERR_UNSUPPORTED` and invalid selectors or `(NULL, 0)` with `STURY_ERR_SYNTAX` / `STURY_ERR_INVALID_ARG`)
+  - `stury_html_rewriter_on_text(a, rw, selector, selector_len, fn, ctx)` (same selector rules as `on_element`)
+  - `stury_html_rewriter_write(a, rw, chunk, len)` (accepts `(NULL, 0)` as a no-op) / `stury_html_rewriter_end(a, rw)`
 - **Element handles (`stury_html_el_t`, valid only inside `stury_html_el_fn`)**:
-  - `stury_html_el_tag_name(el, &out, &out_len)` / `stury_html_el_set_tag_name(el, name, len)`
-  - `stury_html_el_get_attr(el, name, name_len, &val, &val_len)` / `stury_html_el_set_attr(el, name, name_len, val, val_len)` / `stury_html_el_remove_attr(el, name, name_len)`
-  - `stury_html_el_insert(el, pos, content, len, is_html)` (all 6 `STURY_HTML_POS_*` positions)
+  - `stury_html_el_tag_name(el, &out, &out_len)` / `stury_html_el_set_tag_name(el, name, len)` (borrowed `tag_name` slice is invalidated immediately by `set_tag_name`)
+  - `stury_html_el_get_attr(el, name, name_len, &val, &val_len)` (`val` and `val_len` may be `NULL` to test attribute existence; borrowed `val` slice is invalidated immediately by `set_attr` or `remove_attr`) / `stury_html_el_set_attr(el, name, name_len, val, val_len)` (`val` accepts `(NULL, 0)`) / `stury_html_el_remove_attr(el, name, name_len)`
+  - `stury_html_el_insert(el, pos, content, len, is_html)` (all 6 `STURY_HTML_POS_*` positions; `content` accepts `(NULL, 0)`)
   - `stury_html_el_remove(el)` / `stury_html_el_remove_and_keep_content(el)`
   - `stury_html_el_on_end_tag(el, fn, ctx)`
 - **Text chunk handles (`stury_html_text_t`, valid only inside `stury_html_text_fn`)**:
   - `stury_html_text_bytes(tc, &out, &out_len)` / `stury_html_text_is_last(tc)`
-  - `stury_html_text_insert(tc, pos, content, len, is_html)` (`BEFORE`, `AFTER`, `REPLACE`) / `stury_html_text_remove(tc)`
+  - `stury_html_text_insert(tc, pos, content, len, is_html)` (`BEFORE`, `AFTER`, `REPLACE`; `content` accepts `(NULL, 0)`) / `stury_html_text_remove(tc)`
 - **End-tag handles (`stury_html_end_tag_t`, valid only inside `stury_html_end_tag_fn`)**:
   - `stury_html_end_tag_name(et, &out, &out_len)`
-  - `stury_html_end_tag_insert(et, pos, content, len, is_html)` (`BEFORE`, `AFTER`, `REPLACE`) / `stury_html_end_tag_remove(et)`
+  - `stury_html_end_tag_insert(et, pos, content, len, is_html)` (`BEFORE`, `AFTER` only; `REPLACE` and other positions return `STURY_ERR_INVALID_ARG`; `content` accepts `(NULL, 0)`) / `stury_html_end_tag_remove(et)`
 
 ## C99 / C\+\+11 quickstart
 

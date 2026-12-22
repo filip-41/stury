@@ -58,3 +58,13 @@ jobs:
         with:
           need-sanitizers: "true"
       - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --force --shard ${{ matrix.shard }}
+
+  diff-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+      - name: Install differential oracle tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq libxml2-utils xmlstarlet python3-yaml
+      - run: make diff-smoke

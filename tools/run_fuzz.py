@@ -106,6 +106,7 @@ TARGETS: dict[str, TargetSpec] = {
     "parquet": TargetSpec("parquet", "columnar", "codecs", dict_name="parquet", max_len=65536, min_cov=120),
     "arrow": TargetSpec("arrow", "columnar", "codecs", dict_name="arrow", max_len=65536, min_cov=120),
     "sheet": TargetSpec("sheet", "sheet", "codecs", dict_name="sheet", max_len=65536, min_cov=120),
+    "bstury": TargetSpec("bstury", "bstury", "codecs", dict_name="bstury", max_len=65536, min_cov=100),
     # Formats: per-family text, markup, and binary codecs.
     "json": TargetSpec("json", "text", "formats", dict_name="json", max_len=16384, min_cov=120),
     "toml": TargetSpec("toml", "text", "formats", dict_name="toml", max_len=16384, min_cov=120),
@@ -113,6 +114,8 @@ TARGETS: dict[str, TargetSpec] = {
     "hcl": TargetSpec("hcl", "text", "formats", dict_name="hcl", max_len=16384, min_cov=100),
     "ini": TargetSpec("ini", "text", "formats", dict_name="ini", max_len=16384, min_cov=80),
     "dotenv": TargetSpec("dotenv", "text", "formats", dict_name="dotenv", max_len=16384, min_cov=80),
+    "properties": TargetSpec("properties", "text", "formats", dict_name="properties", max_len=16384, min_cov=80),
+    "lua": TargetSpec("lua", "text", "formats", dict_name="lua", max_len=16384, min_cov=100),
     "yaml": TargetSpec("yaml", "markup", "formats", dict_name="yaml", max_len=16384, min_cov=120),
     "xml": TargetSpec("xml", "markup", "formats", dict_name="xml", max_len=16384, min_cov=120),
     "html": TargetSpec("html", "markup", "formats", dict_name="html", max_len=16384, min_cov=120),
@@ -335,7 +338,8 @@ def _compile_ir_module(
     h = hashlib.sha256()
     h.update(raw)
     opt_pass = "default<O2>" if opt_level == "speed" else "default<O1>"
-    if sanitize == "address":
+    is_asan = sanitize in ("address", "address,undefined")
+    if is_asan:
         passes = f"{opt_pass},sancov-module,asan" if sancov else f"{opt_pass},asan"
     else:
         passes = "sancov-module" if sancov else ""
@@ -356,7 +360,7 @@ def _compile_ir_module(
     tmp_obj = cache_dir / f".tmp-{os.getpid()}-{ll_path.stem}-{digest}.o"
     try:
         if passes:
-            ir_in = _inject_sanitize_address(raw) if sanitize == "address" else raw
+            ir_in = _inject_sanitize_address(raw) if is_asan else raw
             opt_cmd = [opt_bin, f"-passes={passes}", *(SANCOV_OPTS if sancov else ()), "-o", "-"]
             llc_cmd = [llc_bin, *LLC_BASE_FLAGS, llc_opt, "-o", str(tmp_obj)]
             p_opt = subprocess.Popen(opt_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -434,7 +438,7 @@ def build_odin_archive(
     # ourselves so stack locals are SSA-promoted and ASan shadow checks are never sancov-instrumented.
     defines = list(extra_defines)
     odin_san_flags: list[str] = []
-    if sanitize == "address":
+    if sanitize in ("address", "address,undefined"):
         defines.append("STURY_ASAN=true")
     else:
         odin_san_flags.append(f"-sanitize:{sanitize}")
@@ -559,6 +563,7 @@ def compile_driver(
         "-g",
         "-O2",
         f"-fsanitize=fuzzer,{sanitize}",
+        *(("-fno-sanitize-recover=all",) if "undefined" in sanitize else ()),
         f"-DFUZZ_ENTRY={entry_sym}",
     ]
     if is_capi:
@@ -687,7 +692,7 @@ def main() -> int:
     ap.add_argument("--fork", type=int, default=1, help="libFuzzer -fork=N worker processes per target")
     ap.add_argument("--max-len", type=int, default=0, help="Override per-target -max_len")
     ap.add_argument("--opt", choices=("minimal", "speed"), default="minimal", help="LLVM opt level (minimal=O1, speed=O2)")
-    ap.add_argument("--sanitize", choices=("address", "thread"), default="address", help="Sanitizer mode")
+    ap.add_argument("--sanitize", choices=("address", "address,undefined", "thread"), default="address", help="Sanitizer mode")
     ap.add_argument("--no-sancov", action="store_true", help="Disable LLVM SanitizerCoverage IR instrumentation")
     ap.add_argument("--replay", action="store_true", help="Deterministic -runs=0 replay of corpus and regressions")
     ap.add_argument("--merge", action="store_true", help="Minimize work-corpus into merged-corpus")
@@ -717,8 +722,9 @@ def main() -> int:
     if extra_bin_dir:
         env["PATH"] = f"{extra_bin_dir}{os.pathsep}{env.get('PATH', '')}"
 
+    is_asan = args.sanitize in ("address", "address,undefined")
     if not args.build_only:
-        if args.sanitize == "address":
+        if is_asan:
             with tempfile.TemporaryDirectory(dir=BUILD_FUZZ_DIR, prefix="lsan-") as probe_tmp:
                 lsan_flag = "1" if test_capi.probe_lsan_supported(cc, env, pathlib.Path(probe_tmp)) else "0"
             _merge_sanitizer_env(env, "ASAN_OPTIONS", [
@@ -731,13 +737,20 @@ def main() -> int:
                 supp_path.write_text("leak:fuzzer::StartRssThread\n", encoding="utf-8")
                 if "suppressions=" not in env.get("LSAN_OPTIONS", ""):
                     _merge_sanitizer_env(env, "LSAN_OPTIONS", [f"suppressions={supp_path}"])
+            if "undefined" in args.sanitize:
+                _merge_sanitizer_env(env, "UBSAN_OPTIONS", [
+                    "print_stacktrace=1",
+                    "halt_on_error=1",
+                    "abort_on_error=1",
+                ])
         else:
             _merge_sanitizer_env(env, "TSAN_OPTIONS", ["halt_on_error=1", "abort_on_error=1"])
 
     if args.sanitize == "thread" and not args.no_sancov:
         print("== note: disabling SanitizerCoverage under --sanitize thread (use --replay for TSan verification)")
-    sancov = not args.no_sancov and args.sanitize == "address"
-    mode_dir = BUILD_FUZZ_DIR / f"{args.opt}-{args.sanitize}-{'sancov' if sancov else 'nosancov'}"
+    sancov = not args.no_sancov and is_asan
+    san_slug = args.sanitize.replace(",", "-")
+    mode_dir = BUILD_FUZZ_DIR / f"{args.opt}-{san_slug}-{'sancov' if sancov else 'nosancov'}"
     mode_dir.mkdir(parents=True, exist_ok=True)
 
     needed_groups: list[str] = []

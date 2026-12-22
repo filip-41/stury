@@ -231,7 +231,7 @@ stream_value_fits :: proc(
 	case .Byte_Array:
 		if !inf.is_utf8 { return n.kind == .Bytes, nil }
 		if n.kind == .String || n.kind == .Plain { return true, nil }
-		return doc.format != nil && .Dsv_Text_Coerce in doc.format.caps && (n.kind == .Number || n.kind == .True || n.kind == .False), nil
+		return tape.doc_dsv_text_coerce(doc) && (n.kind == .Number || n.kind == .True || n.kind == .False), nil
 	}
 	return false, nil
 }

@@ -217,6 +217,7 @@ expand_xinclude_input :: proc(
 	o: ^Options,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	source_map: ^[dynamic]engine.Xinclude_Span = nil,
 ) -> (out: []u8, changed: bool, ok: bool) {
 	if o == nil || !o.xinclude || len(src) == 0 {
 		return src, false, true
@@ -282,6 +283,7 @@ expand_xinclude_input :: proc(
 		max_depth     = engine.DEFAULT_XINCLUDE_MAX_DEPTH,
 		max_includes  = engine.DEFAULT_XINCLUDE_MAX_INCLUDES,
 		max_bytes     = max_bytes,
+		source_map    = source_map,
 	}
 	expanded, did_change, xerr := engine.expand_xinclude(src, xi_opts, alloc)
 	if xerr.kind != .None {

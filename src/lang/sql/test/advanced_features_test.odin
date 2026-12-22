@@ -393,3 +393,35 @@ guardrails_and_self_embedded_sql :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+sql_date_toolkit_intervals_and_temporal_compare :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	expect_sql_cases(t, []Sql_Case{
+		// INTERVAL literals + date/ts +/- INTERVAL + DATE_ADD/DATE_SUB + month-end clamping.
+		{
+			sql = `SELECT CAST('2026-01-31' AS DATE) + INTERVAL '1 month' AS m1, CAST('2024-02-29' AS DATE) + INTERVAL '1 year' AS y1, CAST('2026-01-10' AS DATE) - INTERVAL 3 DAY AS d1, CAST('2026-01-10T10:00:00Z' AS TIMESTAMPTZ) + INTERVAL '2 hours' AS ts1, DATE_ADD('2026-01-01', INTERVAL '1 week') AS da, DATE_SUB('2026-01-15', INTERVAL '5 days') AS ds, DATE_ADD('2026-01-01', 4) AS dai, DATE_SUB('2026-01-10', 4) AS dsi, CAST('2026-01-01' AS DATE) + 5 AS di, 5 + CAST('2026-01-01' AS DATE) AS id, CAST('2026-01-10' AS DATE) - 3 AS dm, CAST('2026-01-10' AS DATE) - CAST('2026-01-01' AS DATE) AS dd, CAST('2026-01-01T01:00:00Z' AS TIMESTAMPTZ) - CAST('2026-01-01T00:00:00Z' AS TIMESTAMPTZ) AS tsdiff FROM input`,
+			doc = `[{}]`,
+			want = {`{"m1":"2026-02-28","y1":"2025-02-28","d1":"2026-01-07","ts1":"2026-01-10T12:00:00Z","da":"2026-01-08","ds":"2026-01-10","dai":"2026-01-05","dsi":"2026-01-06","di":"2026-01-06","id":"2026-01-06","dm":"2026-01-07","dd":9,"tsdiff":3600}`},
+		},
+		// Unary negation on INTERVAL and commutative INTERVAL + date.
+		{
+			sql = `SELECT '2026-03-10' + (-INTERVAL '2 days') AS neg, INTERVAL '3' DAY + '2026-03-10' AS comm FROM input`,
+			doc = `[{}]`,
+			want = {`{"neg":"2026-03-08","comm":"2026-03-13"}`},
+		},
+		// STRFTIME `%z` emits ±HHMM without colon; DATE_DIFF uses civil offsets for day/week/month/year.
+		{
+			sql = `SELECT STRFTIME('2026-03-15T14:05:09+05:30', '%Y-%m-%d %z') AS sfp, STRFTIME('2026-03-15T14:05:09-04:00', '%z') AS sfn, STRFTIME('2026-03-15T14:05:09Z', '%z') AS sfz, DATE_DIFF('day', '2026-01-01T23:30:00+02:00', '2026-01-02T00:30:00+02:00') AS dday, DATE_DIFF('month', '2026-01-31T23:30:00+02:00', '2026-02-01T00:30:00+02:00') AS dmo, DATE_DIFF('year', '2025-12-31T23:30:00+02:00', '2026-01-01T00:30:00+02:00') AS dyr, DATE_DIFF('hour', '2026-01-01T23:30:00+02:00', '2026-01-02T00:30:00+02:00') AS dhr FROM input`,
+			doc = `[{}]`,
+			want = {`{"sfp":"2026-03-15 +0530","sfn":"-0400","sfz":"+0000","dday":1,"dmo":1,"dyr":1,"dhr":1}`},
+		},
+		// Date_Kind-tagged timestamps compare by instant; untagged strings stay lexicographic.
+		{
+			sql = `SELECT CAST('2026-01-01T00:00:00Z' AS TIMESTAMPTZ) = CAST('2026-01-01T01:00:00+01:00' AS TIMESTAMPTZ) AS eq_ts, CAST('2026-01-01T02:00:00+05:00' AS TIMESTAMPTZ) < CAST('2026-01-01T00:00:00Z' AS TIMESTAMPTZ) AS lt_ts, '2026-01-01T02:00:00+05:00' < '2026-01-01T00:00:00Z' AS lt_lex FROM input`,
+			doc = `[{}]`,
+			want = {`{"eq_ts":true,"lt_ts":true,"lt_lex":false}`},
+		},
+	})
+}

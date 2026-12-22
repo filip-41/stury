@@ -763,6 +763,47 @@ xsd_decimal_and_gmonthday_validation :: proc(t: ^testing.T) {
 	err := xsd_compile_error(t, bad_dec_src)
 	testing.expect_value(t, err.kind, xsd.Error_Kind.Bad_Facet)
 	xsd.error_destroy(&err)
+
+	// xs:float and xs:double accept INF, +INF, -INF, NaN (with surrounding whitespace) and honor bounds,
+	// while rejecting non-XSD spellings (`inf`, `Infinity`, `nan`).
+	nf_src := wrap_xsd_root(`
+		<xs:sequence>
+			<xs:element name="f" type="xs:float" minOccurs="0"/>
+			<xs:element name="d" type="xs:double" minOccurs="0"/>
+			<xs:element name="pos" minOccurs="0">
+				<xs:simpleType><xs:restriction base="xs:double"><xs:minInclusive value="0"/></xs:restriction></xs:simpleType>
+			</xs:element>
+			<xs:element name="neg" minOccurs="0">
+				<xs:simpleType><xs:restriction base="xs:float"><xs:maxInclusive value="0"/></xs:restriction></xs:simpleType>
+			</xs:element>
+			<xs:element name="i" type="xs:integer" minOccurs="0"/>
+		</xs:sequence>
+		<xs:attribute name="fa" type="xs:float"/>
+		<xs:attribute name="da" type="xs:double"/>
+	`, root = "r")
+	defer delete(nf_src)
+	nfc := must_compile_xsd(t, nf_src)
+	defer destroy(nfc)
+	expect_xml_batch(t, nfc,
+		{
+			`<r fa="INF" da="-INF"><f>INF</f><d>-INF</d></r>`,
+			`<r fa=" +INF " da=" NaN "><f>+INF</f><d>NaN</d></r>`,
+			`<r><f> NaN </f><d> +INF </d><pos>INF</pos><neg>-INF</neg></r>`,
+		},
+		{
+			`<r><f>inf</f></r>`,
+			`<r><f>Infinity</f></r>`,
+			`<r><d>nan</d></r>`,
+			`<r><pos>-INF</pos></r>`,
+			`<r><pos>NaN</pos></r>`,
+			`<r><neg>INF</neg></r>`,
+			`<r><neg>NaN</neg></r>`,
+			`<r><i>INF</i></r>`,
+			`<r><i>NaN</i></r>`,
+			`<r fa="Infinity"/>`,
+			`<r da="nan"/>`,
+		},
+	)
 }
 
 @(test)

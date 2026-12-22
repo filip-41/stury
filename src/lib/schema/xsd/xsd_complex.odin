@@ -268,7 +268,7 @@ xc_collect_attrs :: proc(
 			gidx, ok := xc_resolve_local(c, a.ref, &c.schema.global_attr_map, a.node, "xs:attribute ref uses an external namespace", "unresolved xs:attribute ref")
 			if !ok { return }
 			g := c.schema.global_attrs[gidx]
-			resolved.name, resolved.ref = g.name, {}
+			resolved.name, resolved.ref, resolved.from_global = g.name, {}, true
 			if resolved.type_ref.local == "" && resolved.inline_type == nil { resolved.type_ref, resolved.inline_type = g.type_ref, g.inline_type }
 			if !resolved.has_default && !resolved.has_fixed && g.has_default { resolved.default_val, resolved.has_default = g.default_val, true }
 			if !resolved.has_fixed && !resolved.has_default && g.has_fixed { resolved.fixed_val, resolved.has_fixed = g.fixed_val, true }
@@ -490,7 +490,8 @@ xc_compile_attrs :: proc(c: ^Xsd_Compiler, attrs: []Xsd_Attr, depth: int) -> []r
 		nid := db_singleton(&c.b, .False) if a.use == .Prohibited else xc_compile_attr_node(c, a, depth)
 		if db_failed(&c.b) { return nil }
 		prop_name := db_keep(&c.b, a.name)
-		if db_failed(&c.b) || !db_push(&c.b, &out, rules.Member{name = prop_name, node = nid, required = a.use == .Required}) {
+		ns_qual := c.schema.target_namespace != "" && (a.from_global || (a.form_qualified if a.has_form else c.schema.attr_form_qualified))
+		if db_failed(&c.b) || !db_push(&c.b, &out, rules.Member{name = prop_name, node = nid, required = a.use == .Required, ns_qualified = ns_qual}) {
 			return nil
 		}
 	}

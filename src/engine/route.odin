@@ -135,7 +135,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	}
 	main := plan.main if plan != nil else query.whole_demand(false, .Identity)
 	keep_facts := opts.comments_out || opts.facts || main.facts
-	has_runner := opts.runner != nil && opts.runner.threads > 0
+	_, has_runner := tape.runner_ready(opts.runner)
 	serial_blocked := plan != nil && len(plan.serial_why) > 0
 	parallel_eval_blocked := serial_blocked || opts.serial_eval_ctx
 	dups_build := dups_needs_build(entry, opts.dups)
@@ -419,7 +419,7 @@ xml_demand_has_clark :: proc "contextless" (main: query.Source_Demand) -> bool {
 
 @(private = "file")
 can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, framing: Framing, opts: Route_Options, serial_blocked: bool, whys: ^Route_Whys) -> bool {
-	if framing != .Single && .Columnar_Buffered_Write in entry.caps {
+	if framing != .Single && (.Columnar_Buffered_Write in entry.caps || .Container_Records in entry.caps) {
 		return false
 	}
 	cw := &plan.hints.conditional

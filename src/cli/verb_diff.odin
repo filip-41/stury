@@ -349,25 +349,27 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 			if !out_stream_bytes_nl(&osink, transmute([]u8)string("[]")) || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 			return EXIT_OK
 		}
-		any_ops := false
-		warned_attrs := false
-		for i in 0 ..< len(ads) {
-			if markup_attrs && !warned_attrs && ((.Attribute in ads[i].present) || (.Attribute in bds[i].present)) {
-				adopts := dopts
-				adopts.attributes = true
-				if adiff, aderr := engine.diff_documents(&ads[i], &bds[i], adopts, alloc); aderr == nil {
-					defer engine.destroy_diff_result(&adiff)
-					for ch in adiff.changes {
-						if ch.fact_kind == .Attribute {
-							warned_attrs = true
-							if stderr_w.procedure != nil {
-								fmt.wprintln(stderr_w, "stury: warning: XML/HTML attributes differ; RFC 6902 JSON Patch cannot represent attribute changes")
+		if markup_attrs {
+			for i in 0 ..< len(ads) {
+				if (.Attribute in ads[i].present) || (.Attribute in bds[i].present) {
+					adopts := dopts
+					adopts.attributes = true
+					if adiff, aderr := engine.diff_documents(&ads[i], &bds[i], adopts, alloc); aderr == nil {
+						defer engine.destroy_diff_result(&adiff)
+						for ch in adiff.changes {
+							if ch.fact_kind == .Attribute {
+								if stderr_w.procedure != nil {
+									fmt.wprintln(stderr_w, "stury: error: XML/HTML attributes differ; RFC 6902 JSON Patch cannot represent attribute changes (use 'stury diff' or 'stury edit --sq')")
+								}
+								return EXIT_RUNTIME
 							}
-							break
 						}
 					}
 				}
 			}
+		}
+		any_ops := false
+		for i in 0 ..< len(ads) {
 			patch, perr := engine.diff_to_patch(&ads[i], &bds[i], dopts, alloc)
 			if perr != nil { return EXIT_RUNTIME }
 			if patch.too_deep {

@@ -1,6 +1,6 @@
 package stury
 
-import "stury:lib/core/bstury"
+import "stury:engine"
 
 // `.bstury` canonical binary container facade.
 //
@@ -8,13 +8,13 @@ import "stury:lib/core/bstury"
 // container. Loaded documents use `bstury.as()` (`SPEC_FORMATS[.Bstury]`) and work directly with `write`, `find`, `diff`,
 // `edit`, `check`, and all query frontends without needing the origin parser.
 
-BSTURY         :: bstury.Spec.Bstury
-Bstury_Framing :: bstury.Framing
+BSTURY         :: engine.Bstury_Spec.Bstury
+Bstury_Framing :: engine.Bstury_Framing
 
-save_bstury           :: bstury.save_document
-save_bstury_documents :: bstury.save_documents
-peek_bstury           :: bstury.peek
-load_bstury           :: bstury.load_document
-load_bstury_at        :: bstury.load_document_at
-load_bstury_all       :: bstury.load_documents
-destroy_bstury        :: bstury.destroy
+save_bstury           :: engine.bstury_save_document
+save_bstury_documents :: engine.bstury_save_documents
+peek_bstury           :: engine.bstury_peek
+load_bstury           :: engine.bstury_load_document
+load_bstury_at        :: engine.bstury_load_document_at
+load_bstury_all       :: engine.bstury_load_documents
+destroy_bstury        :: engine.bstury_destroy

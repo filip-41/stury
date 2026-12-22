@@ -5,7 +5,7 @@ import "core:testing"
 import "stury:testkit"
 
 @(test)
-cli_ux_polish2_hints_sql_where_empty_stdin_facts_tty_and_serve_help :: proc(t: ^testing.T) {
+cli_hints_sql_where_empty_stdin_facts_tty_and_serve_help :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
@@ -29,6 +29,25 @@ cli_ux_polish2_hints_sql_where_empty_stdin_facts_tty_and_serve_help :: proc(t: ^
 		r_walk := invoke({".v", d}); defer run_out_destroy(&r_walk)
 		testing.expect_value(t, r_walk.code, 5)
 		testing.expect(t, strings.contains(r_walk.stderr, HINT), r_walk.stderr)
+	}
+
+	// Non-string jq errors match jq 1.8.2 spacing without sniffing message text.
+	{
+		re := invoke_str({"-c", "error({a:1})"}, "null"); defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 5)
+		testing.expect_value(t, re.stderr, "jq: error (at <stdin>:1) (not a string): {\"a\":1}\n")
+
+		rs := invoke_str({"-c", `error("(not a string): foo")`}, "null"); defer run_out_destroy(&rs)
+		testing.expect_value(t, rs.code, 5)
+		testing.expect_value(t, rs.stderr, "jq: error (at <stdin>:1): (not a string): foo\n")
+
+		rn_obj := invoke_str({"-n", "error({a:1})"}, ""); defer run_out_destroy(&rn_obj)
+		testing.expect_value(t, rn_obj.code, 5)
+		testing.expect_value(t, rn_obj.stderr, "jq: error (at <unknown>) (not a string): {\"a\":1}\n")
+
+		rn_str := invoke_str({"-n", `error("boom")`}, ""); defer run_out_destroy(&rn_str)
+		testing.expect_value(t, rn_str.code, 5)
+		testing.expect_value(t, rn_str.stderr, "jq: error (at <unknown>): boom\n")
 	}
 
 	// 2. Empty and whitespace-only stdin wording is consistent across fmt, edit, edit --patch, and check,

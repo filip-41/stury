@@ -433,6 +433,14 @@ parse_xsd_document :: proc(
 	}
 
 	if tns, has_tns := xp_attr_in(&p, root_facts, "targetNamespace"); has_tns { p.schema.target_namespace = strings.trim_space(tns) }
+	if afd, has_afd := xp_attr_in(&p, root_facts, "attributeFormDefault"); has_afd {
+		v := strings.trim_space(afd)
+		switch v {
+		case "qualified":   p.schema.attr_form_qualified = true
+		case "unqualified": p.schema.attr_form_qualified = false
+		case: xp_fail(&p, .Syntax, "invalid attributeFormDefault value (expected qualified or unqualified)", root_val, v)
+		}
+	}
 	if bd, has_bd := xp_attr_in(&p, root_facts, "blockDefault"); has_bd {
 		p.schema.block_default, _ = xp_parse_deriv_set(&p, bd, {.Extension, .Restriction, .Substitution}, root_val)
 	}

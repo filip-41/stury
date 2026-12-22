@@ -668,7 +668,7 @@ edit_and_diff_patch_and_merge_patch :: proc(t: ^testing.T) {
 	rchk0 := invoke({"edit", "--check", "--merge-patch", pnoop, jc}); defer run_out_destroy(&rchk0)
 	testing.expect_value(t, rchk0.code, 0)
 	rdiff := invoke({"edit", "--diff", "--merge-patch", p7396, jc}); defer run_out_destroy(&rdiff)
-	testing.expect(t, rdiff.code == 0 && strings.contains(rdiff.stdout, "- .b") && strings.contains(rdiff.stdout, "+ .c"), rdiff.stdout)
+	testing.expect(t, rdiff.code == 0 && strings.contains(rdiff.stdout, "--- ") && strings.contains(rdiff.stdout, "+++ ") && strings.contains(rdiff.stdout, "-  \"b\"") && strings.contains(rdiff.stdout, "+  \"c\": 99"), rdiff.stdout)
 	rpin := invoke_str({"edit", "--patch", "-", jc}, `[{"op":"replace","path":"/a","value":42}]`); defer run_out_destroy(&rpin)
 	testing.expect(t, rpin.code == 0 && strings.contains(rpin.stdout, "\"a\": 42"), rpin.stdout)
 	rdin := invoke_str({"edit", "--patch", p6902}, `{"a":1,"b":2}`); defer run_out_destroy(&rdin)
@@ -1206,7 +1206,7 @@ edit_yaml_reflow_unshare_visibility :: proc(t: ^testing.T) {
 		rd := invoke_str({"--from", "yaml", "edit", "--reflow", "--diff", ".service.cfg.x = 9"}, src)
 		defer run_out_destroy(&rd)
 		testing.expect_value(t, rd.code, 0)
-		testing.expect(t, strings.contains(rd.stdout, "# unshared") && strings.contains(rd.stdout, "*def") && strings.contains(rd.stdout, ".service.cfg"), rd.stdout)
+		testing.expect(t, strings.contains(rd.stdout, "# unshared") && strings.contains(rd.stdout, "*def") && strings.contains(rd.stdout, ".service.cfg") && strings.contains(rd.stdout, "--- ") && strings.contains(rd.stdout, "+    x: 9"), rd.stdout)
 		testing.expect(t, strings.contains(rd.stderr, "unshared") && strings.contains(rd.stderr, "*def"), rd.stderr)
 	}
 
@@ -1215,7 +1215,7 @@ edit_yaml_reflow_unshare_visibility :: proc(t: ^testing.T) {
 		rd := invoke_str({"--from", "yaml", "edit", "--reflow", "--diff", "del(.defaults)"}, src)
 		defer run_out_destroy(&rd)
 		testing.expect_value(t, rd.code, 0)
-		testing.expect(t, strings.contains(rd.stdout, "# unshared anchor &def at .defaults") && strings.contains(rd.stdout, ".service.cfg"), rd.stdout)
+		testing.expect(t, strings.contains(rd.stdout, "# unshared anchor &def at .defaults") && strings.contains(rd.stdout, ".service.cfg") && strings.contains(rd.stdout, "--- "), rd.stdout)
 		testing.expect(t, strings.contains(rd.stderr, "unshared anchor &def at .defaults"), rd.stderr)
 	}
 
@@ -1287,11 +1287,11 @@ edit_docindex_fileindex_filename_and_markdown_frontmatter :: proc(t: ^testing.T)
 		defer run_out_destroy(&rchk0)
 		testing.expect_value(t, rchk0.code, 0)
 
-		// `--diff` reports frontmatter diff cleanly.
+		// `--diff` emits a unified diff against the full file (frontmatter delimiters + context).
 		rdiff := invoke({"edit", "--diff", `.draft = false`, mdf})
 		defer run_out_destroy(&rdiff)
 		testing.expect_value(t, rdiff.code, 0)
-		testing.expect(t, strings.contains(rdiff.stdout, "draft: false") || strings.contains(rdiff.stdout, "false"), rdiff.stdout)
+		testing.expect(t, strings.contains(rdiff.stdout, "--- ") && strings.contains(rdiff.stdout, "-draft: true") && strings.contains(rdiff.stdout, "+draft: false") && strings.contains(rdiff.stdout, " # keep comment") && strings.contains(rdiff.stdout, " ---\n"), rdiff.stdout)
 
 		// `-i` updates in place while preserving exact body bytes.
 		ri := invoke({"edit", "-i", `.draft = false | .title = "New Title"`, mdf})
@@ -1760,7 +1760,7 @@ edit_markdown_empty_comment_frontmatter_multidoc_json5_and_budget :: proc(t: ^te
 
 	rdiff := invoke({"edit", "--diff", `.title = "Hi"`, p_cmt}); defer run_out_destroy(&rdiff)
 	testing.expect_value(t, rdiff.code, 0)
-	testing.expect(t, strings.contains(rdiff.stdout, `"title":"Hi"`), rdiff.stdout)
+	testing.expect(t, strings.contains(rdiff.stdout, "--- ") && strings.contains(rdiff.stdout, "+title: Hi") && strings.contains(rdiff.stdout, " body"), rdiff.stdout)
 
 	p7396 := write_tmp_str(t, dir, "merge.json", `{"title":"Hi"}`); defer delete(p7396)
 	rmp := invoke({"edit", "--merge-patch", p7396, p_elf}); defer run_out_destroy(&rmp)
@@ -1925,7 +1925,7 @@ edit_sq_commented_set_and_sibling_insert :: proc(t: ^testing.T) {
 	ra_diff := invoke({"edit", "--sq", "--diff", "set input.port = 9090; insert tls = true after input.port", jf})
 	defer run_out_destroy(&ra_diff)
 	testing.expectf(t, ra_diff.code == 0, "stderr=%q", ra_diff.stderr)
-	testing.expect_value(t, ra_diff.stdout, "~ .port: 8080 -> 9090\n+ .tls: true\n")
+	testing.expect(t, strings.contains(ra_diff.stdout, "--- ") && strings.contains(ra_diff.stdout, "-  \"port\": 8080,") && strings.contains(ra_diff.stdout, "+  \"port\": 9090,") && strings.contains(ra_diff.stdout, "+  \"tls\": true,"), ra_diff.stdout)
 
 	ra := invoke({"edit", "--sq", "set input.port = 9090; insert tls = true after input.port", jf})
 	defer run_out_destroy(&ra)
@@ -2006,4 +2006,16 @@ edit_sq_commented_set_and_sibling_insert :: proc(t: ^testing.T) {
 		"  # the port the server listens on\n" +
 		"  port = 9090\n" +
 		"  hosts = [\"a\", \"b\"]\n")
+}
+
+@(test)
+edit_patch_error_uses_stury_prefix :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	p := write_tmp_str(t, dir, "bad_patch.json", `[{"op":"replace","path":"/missing","value":1}]`)
+	defer delete(p)
+	r := invoke_str({"edit", "--patch", p}, `{"a":1}`)
+	defer run_out_destroy(&r)
+	testing.expect_value(t, r.code, 5)
+	testing.expectf(t, strings.contains(r.stderr, "stury: patch error") && !strings.contains(r.stderr, "jq:"), "stderr=%q", r.stderr)
 }

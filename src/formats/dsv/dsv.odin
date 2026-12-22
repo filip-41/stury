@@ -75,6 +75,9 @@ spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> Spec {
 @(private = "file")
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	if at == tape.ROOT {
+		if len(doc.nodes) == 0 || (doc.root_close == 0 && (len(doc.src) > 0 || doc.flags & {.Cut, .Stopped} != {})) || doc.root_close > u64(len(doc.src)) {
+			return 0, false
+		}
 		return doc.root_close, true
 	}
 	if .Held in doc.flags {
@@ -189,7 +192,7 @@ check_read_opts :: #force_inline proc(src: []u8, $S: Spec, opts: Options, alloca
 @(private = "file")
 validate_as :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	check_read_opts(src, S, opts, allocator) or_return
-	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM {
+	if _, rok := tape.runner_ready(opts.runner); rok && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM {
 		return validate_parallel(src, S, opts, allocator)
 	}
 	when S == .Plain {
@@ -261,7 +264,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options, caller: ru
 	if _, refused := pass_options(S, opts); refused != nil {
 		return {}, refused
 	}
-	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM {
+	if _, rok := tape.runner_ready(opts.runner); rok && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM {
 		return build_parallel(src, S, opts, caller)
 	}
 	when S == .Plain {

@@ -68,15 +68,74 @@ match_at :: proc(p: ^Program, s: ^Scratch, input: string, start: int, rule_id: u
 	return vm_run(p, s, input, start, rule_id, emit, limits, 0, memo_enabled, max_slab_events)
 }
 
-// If `rule_id` unconditionally begins with a possessive `Span_Class` (`+`, min_count >= 1)
-// with no prior `Choice` and no coercing `Cap_Start`, returns the class index. When `match_at`
-// fails at `pos`, any suffix inside that contiguous run reaches the same end offset and fails
-// identically, so `search()` can skip straight past the run in O(1) per byte.
-@(require_results)
-leading_greedy_class :: proc "contextless" (p: ^Program, rule_id: u16) -> (class_idx: int, ok: bool) {
-	if p == nil || int(rule_id) >= len(p.rules) { return -1, false }
-	pc := int(p.rules[rule_id].entry_pc)
-	hops := 0
+@(private = "file", require_results)
+class_contains_byte :: proc "contextless" (cc: ^Char_Class, b: u8) -> bool {
+	if b >= 0x80 { return false }
+	return ((cc.ascii[b >> 6] & (u64(1) << (b & 63))) != 0) != cc.negated
+}
+
+@(private = "file", require_results)
+ranges_subset :: proc "contextless" (sub, sup: []Rune_Range) -> bool {
+	for r in sub {
+		covered := false
+		for sr in sup {
+			if r.lo >= sr.lo && r.hi <= sr.hi { covered = true; break }
+		}
+		if !covered { return false }
+	}
+	return true
+}
+
+@(private = "file", require_results)
+ranges_disjoint :: proc "contextless" (a, b: []Rune_Range) -> bool {
+	for ra in a {
+		for rb in b {
+			if ra.lo <= rb.hi && rb.lo <= ra.hi { return false }
+		}
+	}
+	return true
+}
+
+// Conservative check that every codepoint accepted by `sub` is also accepted by `sup`.
+@(private = "file", require_results)
+class_is_subset :: proc "contextless" (sub, sup: ^Char_Class) -> bool {
+	if sub == sup { return true }
+	if !sub.negated && !sup.negated {
+		if (sub.ascii[0] & ~sup.ascii[0]) != 0 || (sub.ascii[1] & ~sup.ascii[1]) != 0 { return false }
+		return len(sub.ranges) == 0 || ranges_subset(sub.ranges, sup.ranges)
+	}
+	if sub.negated && sup.negated {
+		if (sup.ascii[0] & ~sub.ascii[0]) != 0 || (sup.ascii[1] & ~sub.ascii[1]) != 0 { return false }
+		return len(sup.ranges) == 0 || ranges_subset(sup.ranges, sub.ranges)
+	}
+	if !sub.negated && sup.negated {
+		if (sub.ascii[0] & sup.ascii[0]) != 0 || (sub.ascii[1] & sup.ascii[1]) != 0 { return false }
+		return ranges_disjoint(sub.ranges, sup.ranges)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+class_equal :: proc "contextless" (a, b: ^Char_Class) -> bool {
+	if a == b { return true }
+	if a.negated != b.negated || a.ascii != b.ascii || len(a.ranges) != len(b.ranges) { return false }
+	for i in 0 ..< len(a.ranges) {
+		if a.ranges[i] != b.ranges[i] { return false }
+	}
+	return true
+}
+
+@(private = "file", require_results)
+leading_greedy_class_at :: proc "contextless" (p: ^Program, start_pc: int, hops, choice_depth: int) -> (class_idx: int, ok: bool) {
+	pc := start_pc
+	h := hops
+	prefixed_char := i32(-1)
+	prefixed_class := -1
+	check_prefix :: #force_inline proc "contextless" (p: ^Program, cid: int, pref_ch: i32, pref_cls: int) -> bool {
+		if pref_ch >= 0 && !class_contains_byte(&p.classes[cid], u8(pref_ch)) { return false }
+		if pref_cls >= 0 && !class_is_subset(&p.classes[pref_cls], &p.classes[cid]) { return false }
+		return true
+	}
 	for steps := 0; steps < 32 && pc >= 0 && pc < len(p.insts); steps += 1 {
 		inst := p.insts[pc]
 		#partial switch inst.op {
@@ -88,14 +147,39 @@ leading_greedy_class :: proc "contextless" (p: ^Program, rule_id: u16) -> (class
 		case .Jmp:
 			pc = int(inst.a)
 		case .Call:
-			if hops >= 4 { return -1, false }
+			if h >= 4 { return -1, false }
 			rid := u16(inst.a)
 			if int(rid) >= len(p.rules) || (p.has_skip && rid == p.skip_rule) { return -1, false }
-			hops += 1
+			h += 1
 			pc = int(p.rules[rid].entry_pc)
+		case .Char:
+			if prefixed_char >= 0 || prefixed_class >= 0 { return -1, false }
+			prefixed_char = inst.a
+			pc += 1
+		case .Class:
+			if prefixed_char >= 0 || prefixed_class >= 0 { return -1, false }
+			if int(inst.a) < 0 || int(inst.a) >= len(p.classes) { return -1, false }
+			prefixed_class = int(inst.a)
+			pc += 1
+		case .Test_Char, .Test_Class:
+			// Choice peephole: follow both guarded and alternate branches when no prefix has been consumed.
+			if prefixed_char >= 0 || prefixed_class >= 0 || choice_depth >= 8 { return -1, false }
+			c1, ok1 := leading_greedy_class_at(p, pc + 1, h, choice_depth + 1)
+			if !ok1 { return -1, false }
+			c2, ok2 := leading_greedy_class_at(p, int(inst.b), h, choice_depth + 1)
+			if !ok2 || !class_equal(&p.classes[c1], &p.classes[c2]) { return -1, false }
+			return c1, true
+		case .Choice:
+			if prefixed_char >= 0 || prefixed_class >= 0 || choice_depth >= 8 { return -1, false }
+			c1, ok1 := leading_greedy_class_at(p, pc + 1, h, choice_depth + 1)
+			if !ok1 { return -1, false }
+			c2, ok2 := leading_greedy_class_at(p, int(inst.a), h, choice_depth + 1)
+			if !ok2 || !class_equal(&p.classes[c1], &p.classes[c2]) { return -1, false }
+			return c1, true
 		case .Span_Class:
-			if inst.b >= 1 && int(inst.a) >= 0 && int(inst.a) < len(p.classes) {
-				return int(inst.a), true
+			cid := int(inst.a)
+			if inst.b >= 0 && cid >= 0 && cid < len(p.classes) && check_prefix(p, cid, prefixed_char, prefixed_class) {
+				return cid, true
 			}
 			return -1, false
 		case:
@@ -103,6 +187,17 @@ leading_greedy_class :: proc "contextless" (p: ^Program, rule_id: u16) -> (class
 		}
 	}
 	return -1, false
+}
+
+// If `rule_id` unconditionally begins with a possessive `Span_Class` (`*`, `+`, `{m,}`),
+// optionally preceded by a single char/class that is a subset of the span class, or a uniform
+// choice whose branches share the same leading greedy class, returns that class index.
+// When `match_at` fails at `pos`, any suffix inside that contiguous run reaches the same end
+// offset and fails identically, so `search()` can skip straight past the run in O(1) per byte.
+@(require_results)
+leading_greedy_class :: proc "contextless" (p: ^Program, rule_id: u16) -> (class_idx: int, ok: bool) {
+	if p == nil || int(rule_id) >= len(p.rules) { return -1, false }
+	return leading_greedy_class_at(p, int(p.rules[rule_id].entry_pc), 0, 0)
 }
 
 // Advances `pos` past all contiguous bytes matching `p.classes[class_idx]` starting at `pos`.
@@ -151,6 +246,8 @@ match_full :: proc(p: ^Program, s: ^Scratch, input: string, rule_id: u16, emit: 
 			clear(&s.events)
 			if res.furthest_pos > r_trail.furthest_pos {
 				r_trail.furthest_pos, r_trail.furthest_rule = res.furthest_pos, res.furthest_rule
+				r_trail.expected_pcs, r_trail.expected_len = res.expected_pcs, res.expected_len
+				r_trail.expected_eof, r_trail.expected_more = res.expected_eof, res.expected_more
 			}
 			return r_trail
 		}
@@ -159,9 +256,18 @@ match_full :: proc(p: ^Program, s: ^Scratch, input: string, rule_id: u16, emit: 
 
 	if end_pos != len(input) {
 		clear(&s.events)
-		fp := max(res.furthest_pos, end_pos)
-		fr := res.furthest_rule if res.furthest_pos >= end_pos else rule_id
-		return Run_Result{status = .No_Match, end_pos = end_pos, furthest_pos = fp, furthest_rule = fr, steps_used = steps}
+		if end_pos > res.furthest_pos {
+			return Run_Result{
+				status = .No_Match, end_pos = end_pos, furthest_pos = end_pos, furthest_rule = rule_id,
+				steps_used = steps, expected_eof = true,
+			}
+		}
+		eof := res.expected_eof || end_pos == res.furthest_pos
+		return Run_Result{
+			status = .No_Match, end_pos = end_pos, furthest_pos = res.furthest_pos, furthest_rule = res.furthest_rule,
+			steps_used = steps, expected_pcs = res.expected_pcs, expected_len = res.expected_len,
+			expected_eof = eof, expected_more = res.expected_more,
+		}
 	}
 
 	res.end_pos, res.steps_used = end_pos, steps
@@ -237,9 +343,44 @@ class_match :: #force_inline proc "contextless" (cc: ^Char_Class, input: string,
 	return max(w, 1), in_set != cc.negated
 }
 
+@(private = "file")
+Expected_Tracker :: struct {
+	pcs:  [8]i32,
+	len:  u8,
+	more: bool,
+}
+
+@(private = "file", cold)
+is_expected_op :: proc "contextless" (op: Op) -> bool {
+	#partial switch op {
+	case .Char, .Span, .Class, .Any, .Regex, .Span_Class, .Test_Char, .Test_Class:
+		return true
+	}
+	return false
+}
+
+@(private = "file", cold)
+record_expected :: #force_no_inline proc "contextless" (exp: ^Expected_Tracker, insts: []Inst, pc: i32, reset: bool) {
+	if reset { exp.len = 0; exp.more = false }
+	if pc < 0 || int(pc) >= len(insts) || !is_expected_op(insts[pc].op) { return }
+	for i in 0 ..< int(exp.len) {
+		if exp.pcs[i] == pc { return }
+	}
+	if int(exp.len) < len(exp.pcs) {
+		exp.pcs[exp.len] = pc
+		exp.len += 1
+	} else {
+		exp.more = true
+	}
+}
+
 @(private = "file", cold, require_results)
-vm_abort :: #force_no_inline proc "contextless" (status: Status, furthest_pos, start: int, furthest_rule: u16, steps: u64) -> Run_Result {
-	return Run_Result{status = status, furthest_pos = max(furthest_pos, start), furthest_rule = furthest_rule, steps_used = steps}
+vm_abort :: #force_no_inline proc "contextless" (status: Status, furthest_pos, start: int, furthest_rule: u16, steps: u64, exp: ^Expected_Tracker = nil) -> Run_Result {
+	r := Run_Result{status = status, furthest_pos = max(furthest_pos, start), furthest_rule = furthest_rule, steps_used = steps}
+	if exp != nil && furthest_pos >= start {
+		r.expected_pcs, r.expected_len, r.expected_more = exp.pcs, exp.len, exp.more
+	}
+	return r
 }
 
 @(private = "file", require_results)
@@ -258,6 +399,8 @@ vm_rechunk :: #force_inline proc "contextless" (steps, max_steps: u64) -> (chunk
 @(private = "file", cold, require_results)
 vm_fail :: #force_no_inline proc(
 	s: ^Scratch,
+	insts: []Inst,
+	fail_pc: i32,
 	memo_enabled: bool,
 	pos, pc: ^int,
 	suppress_depth: ^i32,
@@ -265,9 +408,17 @@ vm_fail :: #force_no_inline proc(
 	in_skip: ^bool,
 	furthest_pos: ^int,
 	furthest_rule: ^u16,
+	exp: ^Expected_Tracker,
 	$EMIT: bool,
 ) -> bool {
-	if !in_skip^ && pos^ > furthest_pos^ { furthest_pos^, furthest_rule^ = pos^, cur_rule^ }
+	if !in_skip^ {
+		if pos^ > furthest_pos^ {
+			furthest_pos^, furthest_rule^ = pos^, cur_rule^
+			record_expected(exp, insts, fail_pc, reset = true)
+		} else if pos^ == furthest_pos^ {
+			record_expected(exp, insts, fail_pc, reset = false)
+		}
+	}
 	if len(s.choices) == 0 { return false }
 	ch := pop(&s.choices)
 	if memo_enabled {
@@ -305,7 +456,8 @@ vm_exec :: proc(
 	insts, bytes_pool, classes, rules := p.insts, p.bytes, p.classes, p.rules
 
 	max_depth := limits.max_depth if limits.max_depth > 0 else DEFAULT_MAX_DEPTH
-	max_steps, cancel := limits.max_steps, limits.cancel
+	max_steps := limits.max_steps if limits.max_steps > 0 else DEFAULT_MAX_STEPS
+	cancel := limits.cancel
 	steps := initial_steps
 	if cancel != nil && intrinsics.atomic_load_explicit(cancel, .Relaxed) != 0 {
 		return vm_abort(.Cancelled, start, start, entry_rule, steps)
@@ -315,6 +467,7 @@ vm_exec :: proc(
 	chunk_size, chunk := vm_rechunk(steps, max_steps)
 	pc, pos, cur_rule, suppress_depth, furthest_pos, furthest_rule := entry_pc, start, entry_rule, init_suppress, -1, entry_rule
 	in_skip := p.has_skip && entry_rule == p.skip_rule
+	exp: Expected_Tracker
 
 	for {
 		if chunk == 0 {
@@ -377,10 +530,13 @@ vm_exec :: proc(
 
 		case .Span_Class:
 			cc := &classes[inst.a]
+			min_c := int(inst.b)
 			start_pos := pos
+			matched_count := 0
 			a0, a1 := cc.ascii[0], cc.ascii[1]
 			if cc.negated { a0, a1 = ~a0, ~a1 }
 			ascii_only := !cc.negated && len(cc.ranges) == 0
+			need_count := !ascii_only && min_c > 1
 			base_steps := steps + u64(chunk_size - chunk - 1)
 			span_loop: for pos < n {
 				chunk_end := pos + min(n - pos, 16384)
@@ -389,6 +545,19 @@ vm_exec :: proc(
 						b := input[pos]
 						if b >= 0x80 || ((a0 if b < 64 else a1) & (u64(1) << (b & 63))) == 0 { break span_loop }
 						pos += 1
+					}
+				} else if need_count {
+					for pos < chunk_end {
+						b := input[pos]
+						if b < 0x80 {
+							if ((a0 if b < 64 else a1) & (u64(1) << (b & 63))) == 0 { break span_loop }
+							pos += 1
+						} else {
+							w, ok := class_match(cc, input, pos)
+							if !ok { break span_loop }
+							pos += w
+						}
+						matched_count += 1
 					}
 				} else {
 					for pos < chunk_end {
@@ -423,7 +592,8 @@ vm_exec :: proc(
 				}
 				chunk_size, chunk = vm_rechunk(steps, max_steps)
 			}
-			if inst.b > 0 && pos == start_pos { failed = true } else { pc += 1 }
+			short := (matched_count < min_c) if need_count else (pos - start_pos < min_c)
+			if min_c > 0 && short { failed = true } else { pc += 1 }
 
 		case .Test_Char, .Test_Class:
 			matched: bool
@@ -435,7 +605,14 @@ vm_exec :: proc(
 			if matched {
 				pc += 1
 			} else {
-				if !in_skip && pos > furthest_pos { furthest_pos, furthest_rule = pos, cur_rule }
+				if !in_skip {
+					if pos > furthest_pos {
+						furthest_pos, furthest_rule = pos, cur_rule
+						record_expected(&exp, insts, i32(pc), reset = true)
+					} else if pos == furthest_pos {
+						record_expected(&exp, insts, i32(pc), reset = false)
+					}
+				}
 				pc = int(inst.b)
 			}
 
@@ -602,8 +779,8 @@ vm_exec :: proc(
 		}
 
 		if failed {
-			if !vm_fail(s, memo_enabled, &pos, &pc, &suppress_depth, &cur_rule, &in_skip, &furthest_pos, &furthest_rule, EMIT) {
-				return vm_abort(.No_Match, furthest_pos, start, furthest_rule, steps + u64(chunk_size - chunk))
+			if !vm_fail(s, insts, i32(pc), memo_enabled, &pos, &pc, &suppress_depth, &cur_rule, &in_skip, &furthest_pos, &furthest_rule, &exp, EMIT) {
+				return vm_abort(.No_Match, furthest_pos, start, furthest_rule, steps + u64(chunk_size - chunk), &exp)
 			}
 		}
 	}

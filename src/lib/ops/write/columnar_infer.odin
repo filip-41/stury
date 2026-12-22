@@ -522,7 +522,7 @@ columnar_merge_value :: proc(
 ) -> (err: Error) {
 	cfg := cfg
 	t0 := doc.nodes[at]
-	is_dsv := doc.format != nil && .Dsv_Text_Coerce in doc.format.caps
+	is_dsv := tape.doc_dsv_text_coerce(doc)
 	if cfg.start_depth <= cfg.max_depth {
 		if handled, serr := columnar_merge_scalar(doc, doc.src, at, t0, dst, fast_text_num, cfg.check_time_utc, is_dsv, text_scratch); handled {
 			return serr
@@ -549,7 +549,7 @@ columnar_infer_object_rows :: proc(
 ) -> (has_nested: bool, err: Error) {
 	cfg := cfg
 	fast_text_num := tape.has_fast_text_numbers(doc)
-	is_dsv := doc.format != nil && .Dsv_Text_Coerce in doc.format.caps
+	is_dsv := tape.doc_dsv_text_coerce(doc)
 	dups_policy := tape.read_dups(doc.format, .Default)
 	keep_first_dup := dups_policy == .First || dups_policy == .Group
 	r := tape.Reader{doc = doc}
@@ -688,7 +688,7 @@ columnar_infer_tabular_rows :: proc(
 		return false, false, nil
 	}
 
-	is_dsv := doc.format != nil && .Dsv_Text_Coerce in doc.format.caps
+	is_dsv := tape.doc_dsv_text_coerce(doc)
 	nodes := raw_data(doc.nodes)
 	src := doc.src
 	cols_p := raw_data(root.children)

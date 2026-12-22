@@ -458,7 +458,7 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 	// Fast path for native un-held, un-sorted, un-indented, comment-free INI documents.
 	if doc.format == &FORMATS[.Ini] &&
 	   .Held not_in doc.flags &&
-	   .Tolerated not_in doc.flags &&
+	   doc.flags & {.Tolerated, .Synthetic_Src} == {} &&
 	   .Cut not_in doc.flags &&
 	   doc.partial == nil &&
 	   !opts.sort_keys &&

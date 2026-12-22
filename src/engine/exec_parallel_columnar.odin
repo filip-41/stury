@@ -226,7 +226,8 @@ exec_columnar_projection_direct :: proc(
 	}
 
 	flat_ok := is_flat_name_projection(pr) && !dups_needs_build(dec.entry, dups) && ro.budget.steps == 0
-	want_par := dec.parallel && ro.runner != nil && ro.runner.threads > 0 && unit_count >= 2
+	r_threads, rok := tape.runner_ready(ro.runner)
+	want_par := dec.parallel && rok && unit_count >= 2
 	if !flat_ok && !want_par {
 		return {}, false
 	}
@@ -244,7 +245,7 @@ exec_columnar_projection_direct :: proc(
 	}
 	defer delete(batch_cols, opts.allocator)
 
-	n_tasks := min(unit_count, max(ro.runner.threads * 2, 1)) if want_par else 1
+	n_tasks := min(unit_count, max(r_threads * 2, 1)) if want_par else 1
 	slots, serr := direct_slots_make(n_tasks, opts.allocator, {}, with_events = false)
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}, true
@@ -264,6 +265,7 @@ exec_columnar_projection_direct :: proc(
 		obj_prefixes:   [][]u8,
 		direct_out:     Direct_Output,
 		direct_append:  bool,
+		cancel:         ^u32,
 		base_alloc:     runtime.Allocator,
 		unit_count:     int,
 		n_tasks:        int,
@@ -286,6 +288,7 @@ exec_columnar_projection_direct :: proc(
 		obj_prefixes  = obj_prefixes,
 		direct_out    = opts.direct_out,
 		direct_append = opts.direct_append_nl,
+		cancel        = opts.cancel,
 		base_alloc    = opts.allocator,
 		unit_count    = unit_count,
 		n_tasks       = n_tasks,
@@ -327,6 +330,10 @@ exec_columnar_projection_direct :: proc(
 			out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 			docs: [RECORD_BATCH_SIZE]tape.Document = ---
 			for {
+				if exec_cancelled(j.cancel) {
+					slot.err = .Stopped
+					return
+				}
 				n := scan_fn(recs, j.dem, out_recs[:], docs[:], lalloc)
 				if n == 0 { break }
 				for i in 0 ..< n {
@@ -517,10 +524,10 @@ exec_columnar_records :: proc(
 		}
 	}
 
+	r_threads, rok := tape.runner_ready(ro.runner)
 	can_par := parallel &&
 		unit_count >= 2 &&
-		ro.runner != nil &&
-		ro.runner.threads > 0 &&
+		rok &&
 		(plan == nil || len(plan.serial_why) == 0) &&
 		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
 
@@ -755,7 +762,7 @@ exec_columnar_records :: proc(
 		return res, true, false
 	}
 
-	n_tasks := min(unit_count, max(ro.runner.threads * 2, 1))
+	n_tasks := min(unit_count, max(r_threads * 2, 1))
 	Col_Task_Stats :: struct #align(tape.CACHE_LINE) {
 		nodes_built:  u64,
 		scanned:      u64,
@@ -772,6 +779,7 @@ exec_columnar_records :: proc(
 		col_filter:     ^tape.Col_Filter,
 		eval:           Eval_Doc_Proc,
 		eval_ctx:       rawptr,
+		cancel:         ^u32,
 		agg_batch:      Agg_Batch_Proc,
 		batch_cols_req: []tape.Batch_Col,
 		agg_filter:     ^tape.Col_Filter,
@@ -799,6 +807,7 @@ exec_columnar_records :: proc(
 		agg_filter     = agg_filter_ptr,
 		eval           = opts.eval,
 		eval_ctx       = opts.eval_ctx,
+		cancel         = opts.cancel,
 		agg_batch      = opts.agg_batch,
 		batch_cols_req = batch_cols_req,
 		use_agg        = use_agg && agg_par_ok,
@@ -834,6 +843,10 @@ exec_columnar_records :: proc(
 
 	run_col_rec_task :: proc(arg: rawptr, k: int) {
 		j := (^Col_Rec_Job)(arg)
+		if exec_cancelled(j.cancel) {
+			j.slots[k].err = .Stopped
+			return
+		}
 		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		slot := &j.slots[k]
 		lo := (k * j.unit_count) / j.n_tasks

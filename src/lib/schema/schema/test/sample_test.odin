@@ -332,3 +332,76 @@ sample_and_report_sql_cross_column_checks :: proc(t: ^testing.T) {
 		expect_samples_valid(t, c, out)
 	}
 }
+
+@(test)
+sample_default_depth_8_and_explicit_depth :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	s := `{"type":"object","required":["a"],"properties":{"a":{"type":"object","required":["b"],"properties":{"b":{"type":"object","required":["c"],"properties":{"c":{"type":"object","required":["d"],"properties":{"d":{"type":"object","required":["e"],"properties":{"e":{"type":"object","required":["f"],"properties":{"f":{"type":"integer","const":7}}}}}}}}}}}}}`
+	c := compile_or_fail(t, s)
+	defer schema.destroy(c)
+
+	out, serr := schema.sample(c.description, {seed = 1, count = 1})
+	defer schema.error_destroy(&serr)
+	testing.expectf(t, serr.kind == .None, "default depth 8 failed: %v (%s)", serr.kind, serr.message)
+	defer samples_destroy(out)
+	testing.expect_value(t, len(out), 1)
+	expect_samples_valid(t, c, out)
+
+	out_hi, serr_hi := schema.sample(c.description, {seed = 1, count = 1, depth = 16})
+	defer schema.error_destroy(&serr_hi)
+	testing.expectf(t, serr_hi.kind == .None, "depth 16 failed: %v (%s)", serr_hi.kind, serr_hi.message)
+	defer samples_destroy(out_hi)
+	expect_samples_valid(t, c, out_hi)
+}
+
+@(test)
+sample_invalid_tiers_and_optional_only_object :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Tier 1: numeric/string constraint violations prefer same-type values instead of null or wrong-type.
+	{
+		c := compile_or_fail(t, `{"type":"object","properties":{"age":{"type":"integer","minimum":18,"maximum":120},"name":{"type":"string","minLength":3}},"required":["age","name"],"additionalProperties":false}`)
+		defer schema.destroy(c)
+		bad, err := schema.sample(c.description, {seed = 5, count = 8, invalid = true})
+		defer schema.error_destroy(&err)
+		testing.expect_value(t, err.kind, schema.Error_Kind.None)
+		defer samples_destroy(bad)
+		for &doc in bad {
+			txt := written(t, &doc)
+			testing.expectf(t, !strings.contains(txt, "null"), "unexpected null in invalid sample: %s", txt)
+			res := mock.check_text(txt, &c.plan)
+			testing.expect(t, !res.valid)
+			check.result_destroy(&res)
+		}
+	}
+
+	// Empty optional-only object synthesizes a populated object and mutates a property (no null / bare {}).
+	{
+		c := compile_or_fail(t, `{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer","minimum":10}},"additionalProperties":false}`)
+		defer schema.destroy(c)
+		bad, err := schema.sample(c.description, {seed = 9, count = 6, invalid = true})
+		defer schema.error_destroy(&err)
+		testing.expect_value(t, err.kind, schema.Error_Kind.None)
+		defer samples_destroy(bad)
+		for &doc in bad {
+			txt := written(t, &doc)
+			testing.expectf(t, !strings.contains(txt, "null") && txt != "{}", "expected populated non-null invalid sample, got %s", txt)
+			res := mock.check_text(txt, &c.plan)
+			testing.expect(t, !res.valid)
+			check.result_destroy(&res)
+		}
+	}
+
+	// Tier 3: `null` is still used when it is the only failing value (`{"not":{"type":"null"}}`).
+	{
+		c := compile_or_fail(t, `{"not":{"type":"null"}}`)
+		defer schema.destroy(c)
+		bad, err := schema.sample(c.description, {seed = 1, count = 1, invalid = true})
+		defer schema.error_destroy(&err)
+		testing.expect_value(t, err.kind, schema.Error_Kind.None)
+		defer samples_destroy(bad)
+		testing.expect_value(t, written(t, &bad[0]), "null")
+	}
+}

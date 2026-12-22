@@ -24,6 +24,31 @@ Shadow_Policy :: enum u8 {
 	Strict_Enforce, // compile error on ALL shadows (both builtins and contextual keywords)
 }
 
+Span :: struct {
+	file_id: u32,
+	lo:      int,
+	hi:      int,
+}
+
+Source_File :: struct {
+	name: string,
+	text: string,
+}
+
+// Resolves a top-level `include "path"` declaration. Returned strings are allocated with `allocator`
+// and freed by `sq.compile` (which clones `disp_name` and `source_text` into `Program`'s arena).
+Module_Resolve_Proc :: #type proc(
+	user: rawptr,
+	from_file: string,
+	include_path: string,
+	allocator: runtime.Allocator,
+) -> (canon_id, disp_name, source_text, err_msg: string, ok: bool)
+
+Module_Resolver :: struct {
+	user:    rawptr,
+	resolve: Module_Resolve_Proc,
+}
+
 Compile_Options :: struct {
 	// Maximum parser and static-checker nesting depth (0 defaults to DEFAULT_MAX_DEPTH).
 	max_depth:     int,
@@ -31,13 +56,19 @@ Compile_Options :: struct {
 	shadow_policy: Shadow_Policy,
 	// Implicit body mode when invoked via subcommands (e.g. `.Check` for `check --sq`, `.Update` for `edit --sq`).
 	implicit_mode: Body_Kind,
+	// Optional display name for the primary source file (stored in `Program.sources[0].name`).
+	source_name:   string,
+	// Optional resolver for top-level `include "path"` declarations. Nil rejects `include`.
+	resolver:      Module_Resolver,
 }
 
 Compile_Warning :: struct {
+	file:    string,
 	message: string,
 	offset:  int,
 	line:    int,
 	col:     int,
+	span:    Span,
 }
 
 Compile_Error_Kind :: enum u8 {
@@ -56,6 +87,11 @@ Compile_Error :: struct {
 	offset:        int,
 	line:          int,
 	col:           int,
+	span:          Span,
+	file:          string,
+	file_owned:    bool,
+	source:        string,
+	source_owned:  bool,
 	message:       string,
 	message_owned: bool,
 }
@@ -597,6 +633,7 @@ With_Entry :: struct {
 Expr :: struct {
 	kind:   Expr_Kind,
 	offset: int,
+	span:   Span,
 	cat:    Category,
 
 	// Literal payloads (integers and floats are parsed once at compile time).
@@ -697,6 +734,7 @@ Pattern_Capture :: struct {
 Pattern :: struct {
 	kind:    Pattern_Kind,
 	offset:  int,
+	span:    Span,
 	name:    string,
 	bool_val: bool,
 	int_val: i64,
@@ -727,6 +765,7 @@ Group_Key :: struct {
 	has_name: bool,
 	expr:     ^Expr,
 	offset:   int,
+	span:     Span,
 	slot:     int,
 }
 
@@ -760,6 +799,7 @@ Order_Item :: struct {
 Clause :: struct {
 	kind:   Clause_Kind,
 	offset: int,
+	span:   Span,
 
 	// Let / Where / Limit / Offset.
 	name:      string,
@@ -794,6 +834,7 @@ For_Block :: struct {
 	nested:               ^Expr, // nested `for` or `group` expression when terminal == .Nested
 	cat:                  Category,
 	offset:               int,
+	span:                 Span,
 	// Precomputed static-checker metadata for evaluator fast paths.
 	bind_slot:            int,
 	has_join:             bool,
@@ -807,6 +848,7 @@ For_Block :: struct {
 Group_Block :: struct {
 	is_nested:     bool,
 	offset:        int,
+	span:          Span,
 	pattern:       ^Pattern,
 	source:        ^Expr,
 	element:       ^Expr, // nested group element expression
@@ -831,6 +873,7 @@ Match_Arm :: struct {
 	body:      ^Expr,
 	body_type: ^Type_Expr,
 	offset:    int,
+	span:      Span,
 }
 
 @(private)
@@ -854,6 +897,7 @@ Type_Kind :: enum u8 {
 Type_Expr :: struct {
 	kind:          Type_Kind,
 	offset:        int,
+	span:          Span,
 	name:          string,        // Named shape name (or synthetic name for compiled inline object)
 	element:       ^Type_Expr,
 	key:           ^Type_Expr,
@@ -872,6 +916,7 @@ Shape_Field :: struct {
 	optional:  bool,
 	type_expr: ^Type_Expr,
 	offset:    int,
+	span:      Span,
 }
 
 @(private)
@@ -880,6 +925,7 @@ Shape_Decl :: struct {
 	fields:  []Shape_Field,
 	open:    bool,
 	offset:  int,
+	span:    Span,
 }
 
 @(private)
@@ -895,6 +941,7 @@ Source_Spec :: struct {
 	name:   string,
 	args:   []^Expr,
 	offset: int,
+	span:   Span,
 }
 
 @(private)
@@ -904,6 +951,7 @@ Decl_Kind :: enum u8 {
 	Shape,
 	Source,
 	Def,
+	Include,
 }
 
 // A `def` parameter. `p: seq` takes a Sequence or an array's elements; `p: T` checks a value at call time.
@@ -911,6 +959,7 @@ Decl_Kind :: enum u8 {
 Def_Param :: struct {
 	name:      string,
 	offset:    int,
+	span:      Span,
 	type_expr: ^Type_Expr,
 	is_seq:    bool,
 	label:     string, // "parameter 'p' of 'f'" when annotated
@@ -920,6 +969,7 @@ Def_Param :: struct {
 Decl :: struct {
 	kind:        Decl_Kind,
 	offset:      int,
+	span:        Span,
 	name:        string,
 	name_offset: int,
 
@@ -950,6 +1000,7 @@ LValue_Kind :: enum u8 {
 LValue :: struct {
 	kind:   LValue_Kind,
 	offset: int,
+	span:   Span,
 	base:   ^LValue,
 	name:   string,
 	index:  ^Expr,
@@ -976,6 +1027,7 @@ Change_Kind :: enum u8 {
 Change :: struct {
 	kind:            Change_Kind,
 	offset:          int,
+	span:            Span,
 	lvalue:          ^LValue,
 	value:           ^Expr,
 	before:          bool,
@@ -996,6 +1048,7 @@ Update_Item_Kind :: enum u8 {
 Update_Item :: struct {
 	kind:    Update_Item_Kind,
 	offset:  int,
+	span:    Span,
 	change:  Change,
 	pattern: ^Pattern,
 	source:  ^Expr,
@@ -1007,6 +1060,7 @@ Update_Item :: struct {
 Update_Block :: struct {
 	items:  []Update_Item,
 	offset: int,
+	span:   Span,
 }
 
 @(private)
@@ -1021,6 +1075,7 @@ Check_Item :: struct {
 	kind:     Check_Item_Kind,
 	is_let:   bool, // True for a block-level `let` item (stored in `clauses[0]` with `source == nil`)
 	offset:   int,
+	span:     Span,
 	target:   ^Expr,
 	has_on:   bool,
 	cond:     ^Expr,
@@ -1036,6 +1091,7 @@ Check_Item :: struct {
 Check_Block :: struct {
 	items:  []Check_Item,
 	offset: int,
+	span:   Span,
 }
 
 Body_Kind :: enum u8 {
@@ -1089,23 +1145,44 @@ Program :: struct {
 	struct_patterns: []^Pattern,
 	pegs:            []Compiled_Peg,
 	shapes:          []Compiled_Shape,
-	warnings:        []Compile_Warning,
-	source:          string,
-	slot_count:      int,
-	max_depth:       int,
-	uses_args:          bool,
-	uses_sources:       bool,
-	args_whole_used:    bool,
-	sources_whole_used: bool,
-	uses_facts:         bool,
-	uses_provenance:    bool,
-	referenced_args:    []string,
-	referenced_sources: []string,
+	warnings:                []Compile_Warning,
+	sources:                 []Source_File,
+	source:                  string, // aliases `sources[0].text` when `len(sources) > 0`
+	slot_count:              int,
+	max_depth:               int,
+	uses_args:               bool,
+	uses_sources:            bool,
+	args_whole_used:         bool,
+	sources_whole_used:      bool,
+	uses_facts:              bool,
+	uses_provenance:         bool,
+	referenced_args:         []string,
+	referenced_sources:      []string,
+	referenced_source_spans: []Span,
 
 	arena:     mem.Dynamic_Arena,
 	arena_ready: bool,
 	allocator: runtime.Allocator,
 	backing:   runtime.Allocator,
+}
+
+// Returns the `Source_File` referenced by `span.file_id` (falling back to `prog.source` for file 0).
+program_source_for :: proc "contextless" (prog: ^Program, span: Span) -> (sf: Source_File, ok: bool) {
+	if prog == nil { return {}, false }
+	if int(span.file_id) < len(prog.sources) {
+		return prog.sources[span.file_id], true
+	}
+	if span.file_id == 0 && len(prog.source) > 0 {
+		return Source_File{text = prog.source}, true
+	}
+	return {}, false
+}
+
+// Computes 1-based `(line, col)` for `span.lo` within its owning `Source_File`.
+span_line_col :: proc "contextless" (prog: ^Program, span: Span) -> (line, col: int) {
+	sf, ok := program_source_for(prog, span)
+	if !ok { return 1, 1 }
+	return peg.offset_to_line_col(sf.text, span.lo)
 }
 
 // Default maximum recursive-nesting depth for parser and static checker frames.
@@ -1337,7 +1414,7 @@ program_walk :: proc(prog: ^Program, fn: Expr_Walk_Proc, user: rawptr, max_depth
 					if st := expr_walk(arg, fn, user, max_depth); st != .Done { return st }
 				}
 			}
-		case .Input, .Shape:
+		case .Input, .Shape, .Include:
 		}
 	}
 	switch prog.body_kind {

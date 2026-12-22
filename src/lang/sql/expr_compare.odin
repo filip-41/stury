@@ -121,6 +121,16 @@ sql_equal :: proc(h: ^query.Heap, a, b: query.Value, saw_str_num: ^bool = nil) -
 		cmp, valid := sql_compare_numbers(h, a, b)
 		return valid && cmp == 0, .Ok
 	case .String:
+		dka, dkb := query.value_date_kind(h, a), query.value_date_kind(h, b)
+		if dka != .None && dkb != .None {
+			if ka, oka := query.parse_temporal_key(query.text_of(a), dka); oka {
+				if kb, okb := query.parse_temporal_key(query.text_of(b), dkb); okb {
+					if cmp, cok := query.temporal_compare(ka, kb); cok {
+						return cmp == 0, .Ok
+					}
+				}
+			}
+		}
 		return query.text_of(a) == query.text_of(b), .Ok
 	}
 	return query.equal(h, a, b)
@@ -148,6 +158,16 @@ sql_compare_non_null :: proc(h: ^query.Heap, a, b: query.Value, saw_str_num: ^bo
 		cmp, valid = sql_compare_numbers(h, a, b)
 		return cmp, valid, .Ok
 	case .String:
+		dka, dkb := query.value_date_kind(h, a), query.value_date_kind(h, b)
+		if dka != .None && dkb != .None {
+			if ka, oka := query.parse_temporal_key(query.text_of(a), dka); oka {
+				if kb, okb := query.parse_temporal_key(query.text_of(b), dkb); okb {
+					if tc, cok := query.temporal_compare(ka, kb); cok {
+						return tc, true, .Ok
+					}
+				}
+			}
+		}
 		return query.compare_bytes(transmute([]u8)query.text_of(a), transmute([]u8)query.text_of(b)), true, .Ok
 	case .Bytes:
 		return query.compare_bytes(query.bytes_of(a), query.bytes_of(b)), true, .Ok

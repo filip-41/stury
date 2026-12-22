@@ -192,6 +192,52 @@ cap_writer :: proc(cw: ^Cap_Writer) -> io.Writer {
 }
 
 @(private)
+Count_Writer :: struct {
+	count:    u64,
+	limit:    u64,
+	exceeded: bool,
+}
+
+@(private)
+count_writer :: proc(cw: ^Count_Writer) -> io.Writer {
+	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		c := (^Count_Writer)(data)
+		#partial switch mode {
+		case .Query:
+			return io.query_utility({.Write})
+		case .Write:
+			if c.exceeded || (c.limit > 0 && u64(len(p)) > c.limit - min(c.count, c.limit)) {
+				c.exceeded = true
+				return 0, .Short_Write
+			}
+			c.count += u64(len(p))
+			return i64(len(p)), .None
+		}
+		return 0, .Empty
+	}
+	return {procedure = stream_proc, data = cw}
+}
+
+@(private)
+out_stream_cap_room :: proc "contextless" (s: ^Out_Stream) -> (room: u64, active: bool) {
+	if s == nil || s.output_limit == 0 {
+		return 0, false
+	}
+	return s.output_limit - min(s.total_written, s.output_limit), true
+}
+
+@(private)
+out_stream_trip_cap :: proc "contextless" (s: ^Out_Stream) {
+	if s == nil { return }
+	s.output_exceeded = true
+	s.cursor = 0
+	s.failed = true
+	if s.io_err == .None {
+		s.io_err = .Short_Write
+	}
+}
+
+@(private)
 query_output_cap_msg :: proc "contextless" (from_mem: bool) -> string {
 	return "query output exceeds memory limit (--max-memory)" if from_mem else "query output exceeds amplification limit"
 }
@@ -524,6 +570,22 @@ promote_single_framing :: proc "contextless" (e: engine.Format_Entry, fr: engine
 	return fr
 }
 
+// Reports whether a single YAML input actually holds multiple documents (`---`),
+// or fails to frame cleanly (so callers fall through to the normal multi-doc path).
+@(private)
+yaml_has_multiple_docs :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, alloc: runtime.Allocator) -> bool {
+	it, ok := rec_loop_open(src, sp, .Concatenated, ro, false, "", {}, alloc)
+	if !ok { return false }
+	defer rec_loop_close(&it)
+	count := 0
+	for _, _, err in rec_loop_next(&it) {
+		if err != nil { return true }
+		count += 1
+		if count >= 2 { return true }
+	}
+	return false
+}
+
 // Promotes `.Yaml` to `.Yaml_Merge` when `--yaml-schema 1.1` is active or the resolved from-spec is `yaml:merge` (covers data and schema files).
 @(private)
 promote_yaml_spec :: #force_inline proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Spec {
@@ -688,6 +750,7 @@ locate_error_snippet :: proc(
 	want_snip: bool,
 	snip_buf: []u8,
 	alloc := runtime.Allocator{},
+	end_at: u64 = 0,
 ) -> (line, col: int, snippet: string) {
 	clamped := min(off, u64(len(psrc)))
 	lalloc := alloc if alloc.procedure != nil else (lidx.allocator if lidx != nil else runtime.Allocator{})
@@ -695,7 +758,7 @@ locate_error_snippet :: proc(
 	line = int(pl.line) + int(line_offset)
 	col = int(pl.col) + (int(col_offset) if pl.line == 1 else 0)
 	if want_snip && len(psrc) > 0 {
-		if s, ok := error_snippet(snip_buf, psrc, clamped); ok {
+		if s, ok := error_snippet(snip_buf, psrc, clamped, end_at = end_at); ok {
 			snippet = s
 		}
 	}
@@ -752,12 +815,12 @@ report_stdin_read_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer, err: os
 }
 
 @(private)
-print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, line_offset: i64 = 0, col_offset: i64 = 0, no_snippet := false, lidx: ^tape.Line_Index = nil) {
+print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, line_offset: i64 = 0, col_offset: i64 = 0, no_snippet := false, lidx: ^tape.Line_Index = nil, end_at: u64 = 0) {
 	if stderr_w.procedure == nil {
 		return
 	}
 	snip_buf: [1024]u8
-	line, col, snip := locate_error_snippet(src, lidx, off, line_offset, col_offset, !no_snippet, snip_buf[:])
+	line, col, snip := locate_error_snippet(src, lidx, off, line_offset, col_offset, !no_snippet, snip_buf[:], end_at = end_at)
 	if snip != "" {
 		fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, line, col, msg, snip)
 		return

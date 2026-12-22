@@ -282,7 +282,7 @@ load_program_source :: proc(
 }
 
 @(private = "file")
-report_filter_compile_err :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, label, disp, src: string, offset: int, msg: string) {
+report_filter_compile_err :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, label, disp, src: string, offset: int, msg: string, end_at: u64 = 0) {
 	if ci_rep != nil {
 		_ = ci_report_push(ci_rep, {
 			code       = "filter.compile",
@@ -294,7 +294,7 @@ report_filter_compile_err :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, label
 			exit_code  = EXIT_COMPILE,
 		})
 	} else {
-		print_located_error(stderr_w, label, disp, transmute([]u8)src, u64(max(offset, 0)), msg)
+		print_located_error(stderr_w, label, disp, transmute([]u8)src, u64(max(offset, 0)), msg, end_at = end_at)
 	}
 }
 
@@ -380,6 +380,124 @@ compile_sql_cmd :: proc(
 }
 
 
+@(private = "file")
+Cli_Sq_Resolve_Ctx :: struct {
+	no_file_refs: bool,
+	lib_dirs:     []string,
+	root_disp:    string,
+	root_canon:   string,
+	max_bytes:    u64,
+}
+
+@(private = "file")
+cli_sq_try_file :: proc(
+	cand: string,
+	ctx: ^Cli_Sq_Resolve_Ctx,
+	alloc: runtime.Allocator,
+) -> (canon_id, disp_name, source_text, err_msg: string, found, failed: bool) {
+	if len(cand) == 0 || !os.exists(cand) { return "", "", "", "", false, false }
+	f, oerr := os.open(cand)
+	if oerr != nil { return "", "", "", "", false, false }
+	defer _ = os.close(f)
+	fi, serr := os.fstat(f, alloc)
+	if serr != nil { return "", "", "", "", false, false }
+	if fi.type == .Directory {
+		os.file_info_delete(fi, alloc)
+		return "", "", "", "", false, false
+	}
+	sz := int(fi.size)
+	os.file_info_delete(fi, alloc)
+	if ctx.max_bytes > 0 && sz >= 0 && u64(sz) > ctx.max_bytes {
+		return "", "", "", strings.clone("included sq file exceeds memory budget", alloc), false, true
+	}
+	ex := false
+	raw, rok := read_open_file_heap(f, cand, sz, io.Writer{}, alloc, ctx.max_bytes, &ex)
+	if !rok {
+		if ex {
+			return "", "", "", strings.clone("included sq file exceeds memory budget", alloc), false, true
+		}
+		return "", "", "", fmt.aprintf("cannot read included sq file '%s'", cand, allocator = alloc), false, true
+	}
+	canon, cok := canonical_or_abs_clean(cand, alloc)
+	if !cok {
+		canon = strings.clone(cand, alloc)
+	}
+	if len(ctx.root_canon) > 0 && canon == ctx.root_canon {
+		delete(canon, alloc)
+		canon = strings.clone(ctx.root_disp, alloc)
+	}
+	disp, disp_err := filepath.clean(cand, alloc)
+	if disp_err != nil {
+		disp = strings.clone(cand, alloc)
+	}
+	return canon, disp, string(raw), "", true, false
+}
+
+@(private = "file")
+cli_sq_resolve :: proc(
+	user: rawptr,
+	from_file: string,
+	include_path: string,
+	alloc: runtime.Allocator,
+) -> (canon_id, disp_name, source_text, err_msg: string, ok: bool) {
+	ctx := (^Cli_Sq_Resolve_Ctx)(user)
+	if ctx == nil || ctx.no_file_refs {
+		return "", "", "", strings.clone("cannot resolve include: file references are disabled (--no-file-refs)", alloc), false
+	}
+	if strings.index_byte(include_path, 0) >= 0 {
+		return "", "", "", strings.clone("include path contains NUL byte", alloc), false
+	}
+	need_ext := !strings.has_suffix(include_path, ".sq")
+	inc_sq := strings.concatenate({include_path, ".sq"}, alloc) if need_ext else ""
+	defer if len(inc_sq) > 0 { delete(inc_sq, alloc) }
+
+	base_dir := "."
+	if len(from_file) > 0 && from_file != "<sq>" && from_file != "-" {
+		d := filepath.dir(from_file)
+		if len(d) > 0 { base_dir = d }
+	}
+	try_dir :: proc(dir, rel, rel_sq: string, ctx: ^Cli_Sq_Resolve_Ctx, alloc: runtime.Allocator) -> (canon_id, disp_name, source_text, err_msg: string, found, failed: bool) {
+		cand, cerr := filepath.join({dir, rel}, alloc)
+		if cerr == nil {
+			defer delete(cand, alloc)
+			if cid, disp, src, em, fnd, fld := cli_sq_try_file(cand, ctx, alloc); fnd || fld {
+				return cid, disp, src, em, fnd, fld
+			}
+		}
+		if len(rel_sq) > 0 {
+			cand2, cerr2 := filepath.join({dir, rel_sq}, alloc)
+			if cerr2 == nil {
+				defer delete(cand2, alloc)
+				if cid, disp, src, em, fnd, fld := cli_sq_try_file(cand2, ctx, alloc); fnd || fld {
+					return cid, disp, src, em, fnd, fld
+				}
+			}
+		}
+		return "", "", "", "", false, false
+	}
+	if filepath.is_abs(include_path) {
+		if cid, disp, src, em, fnd, fld := cli_sq_try_file(include_path, ctx, alloc); fnd || fld {
+			return cid, disp, src, em, fnd && !fld
+		}
+		if len(inc_sq) > 0 {
+			if cid, disp, src, em, fnd, fld := cli_sq_try_file(inc_sq, ctx, alloc); fnd || fld {
+				return cid, disp, src, em, fnd && !fld
+			}
+		}
+		return "", "", "", fmt.aprintf("cannot find included sq file '%s'", include_path, allocator = alloc), false
+	}
+	if cid, disp, src, em, fnd, fld := try_dir(base_dir, include_path, inc_sq, ctx, alloc); fnd || fld {
+		return cid, disp, src, em, fnd && !fld
+	}
+	for dir in ctx.lib_dirs {
+		if len(dir) == 0 { continue }
+		if cid, disp, src, em, fnd, fld := try_dir(dir, include_path, inc_sq, ctx, alloc); fnd || fld {
+			return cid, disp, src, em, fnd && !fld
+		}
+	}
+	return "", "", "", fmt.aprintf("cannot find included sq file '%s'", include_path, allocator = alloc), false
+}
+
 @(private)
 compile_sq_cmd :: proc(
 	o: ^Options,
@@ -390,7 +508,7 @@ compile_sq_cmd :: proc(
 	ci_rep: ^CI_Report = nil,
 	stdin_override: Maybe([]u8) = nil,
 ) -> (prog: ^stury.Sq_Program, ok: bool, code: int) {
-	sq_src, sq_raw, sq_disp, sq_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<sq>", stderr_w, alloc, stdin_override)
+	sq_src, sq_raw, sq_disp, sq_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<sq>", stderr_w, alloc, stdin_override, trim = false)
 	if !lok { return nil, false, EXIT_USAGE }
 	defer if sq_owned { delete(sq_raw, alloc) }
 
@@ -400,32 +518,81 @@ compile_sq_cmd :: proc(
 	} else if o.command == .Edit {
 		implicit_mode = .Update
 	}
+	root_canon := ""
+	if o.from_file && sq_disp != "-" && sq_disp != "<sq>" && os.exists(sq_disp) {
+		if rc, rok := canonical_or_abs_clean(sq_disp, alloc); rok {
+			root_canon = rc
+		}
+	}
+	defer if len(root_canon) > 0 { delete(root_canon, alloc) }
+	res_ctx := Cli_Sq_Resolve_Ctx{
+		no_file_refs = o.no_file_refs,
+		lib_dirs     = o.lib_dirs[:],
+		root_disp    = sq_disp,
+		root_canon   = root_canon,
+		max_bytes    = o.budget.memory,
+	}
 	sq_err_off := 0
+	sq_err_span: stury.Sq_Span
+	sq_err_file := ""
+	sq_err_src := ""
 	p, cerr, cmsg := stury.sq_compile(sq_src, {
 		max_depth     = int(o.budget.depth),
 		shadow_policy = o.sq_shadowing_keywords,
 		implicit_mode = implicit_mode,
-	}, alloc, err_offset = &sq_err_off)
+		source_name   = sq_disp,
+		resolver      = {user = &res_ctx, resolve = cli_sq_resolve},
+	}, alloc, err_offset = &sq_err_off, err_span = &sq_err_span, err_file = &sq_err_file, err_src = &sq_err_src)
 	if cerr != .None {
-		report_filter_compile_err(ci_rep, stderr_w, "stury: sq error", sq_disp, sq_src, sq_err_off, cmsg)
-		if cmsg != "" { delete(cmsg, alloc) }
+		defer {
+			if len(sq_err_file) > 0 { delete(sq_err_file, alloc) }
+			if len(sq_err_src) > 0 { delete(sq_err_src, alloc) }
+			if cmsg != "" { delete(cmsg, alloc) }
+		}
+		err_disp := sq_err_file if len(sq_err_file) > 0 else sq_disp
+		err_text := sq_err_src if len(sq_err_src) > 0 else sq_src
+		end_at := u64(sq_err_span.hi) if sq_err_span.hi > sq_err_span.lo else u64(0)
+		report_filter_compile_err(ci_rep, stderr_w, "stury: sq error", err_disp, err_text, sq_err_off, cmsg, end_at = end_at)
 		stury.sq_destroy(p)
 		return nil, false, EXIT_COMPILE
 	}
 	if stderr_w.procedure != nil {
+		snip_buf: [1024]u8
 		for w in stury.sq_warnings(p) {
-			fmt.wprintf(stderr_w, "stury: sq warning (%s): %d:%d: %s\n", sq_disp, w.line, w.col, w.message)
+			wdisp := w.file if len(w.file) > 0 else sq_disp
+			if sname, stext, sok := stury.sq_source_for(p, w.span); sok && len(stext) > 0 {
+				if len(sname) > 0 { wdisp = sname }
+				fmt.wprintf(stderr_w, "stury: sq warning (%s): %d:%d: %s\n", wdisp, w.line, w.col, w.message)
+				end_at := u64(w.span.hi) if w.span.hi > w.span.lo else u64(0)
+				if snip, ok_s := error_snippet(snip_buf[:], transmute([]u8)stext, u64(max(w.span.lo, 0)), end_at = end_at); ok_s {
+					_, _ = io.write_string(stderr_w, snip)
+				}
+			} else {
+				fmt.wprintf(stderr_w, "stury: sq warning (%s): %d:%d: %s\n", wdisp, w.line, w.col, w.message)
+			}
 		}
 		if stury.sq_uses_inputs(p) && !o.slurp && !o.null_input {
 			fmt.wprintf(stderr_w, "stury: sq warning (%s): 'inputs' is empty without -s/--slurp\n", sq_disp)
 		}
-		for src_name in stury.sq_referenced_sources(p) {
+		ref_spans := stury.sq_referenced_source_spans(p)
+		for src_name, i in stury.sq_referenced_sources(p) {
 			if stury.sq_has_declared_source(p, src_name) { continue }
 			found_with := false
 			for ws in o.with_sources {
 				if ws.name == src_name { found_with = true; break }
 			}
 			if !found_with {
+				if i < len(ref_spans) {
+					sp := ref_spans[i]
+					if sname, stext, sok := stury.sq_source_for(p, sp); sok && len(stext) > 0 {
+						rdisp := sname if len(sname) > 0 else sq_disp
+						end_at := u64(sp.hi) if sp.hi > sp.lo else u64(0)
+						line, col, snip := locate_error_snippet(transmute([]u8)stext, nil, u64(max(sp.lo, 0)), 0, 0, true, snip_buf[:], end_at = end_at)
+						fmt.wprintf(stderr_w, "stury: sq warning (%s): %d:%d: unknown source 'sources.%s' (not declared with 'source' or '--with')\n", rdisp, line, col, src_name)
+						if snip != "" { _, _ = io.write_string(stderr_w, snip) }
+						continue
+					}
+				}
 				fmt.wprintf(stderr_w, "stury: sq warning (%s): unknown source 'sources.%s' (not declared with 'source' or '--with')\n", sq_disp, src_name)
 			}
 		}
@@ -460,7 +627,7 @@ compile_xpath_cmd :: proc(
 		}
 		if !bound {
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: xpath error: unbound XPath namespace prefix %q (bind it with --ns %s=URI)\n", step.prefix, step.prefix)
+				fmt.wprintf(stderr_w, "stury: xpath error: unbound XPath namespace prefix %q (bind it with --xpath-ns %s=URI)\n", step.prefix, step.prefix)
 			}
 			stury.xpath_destroy(prog)
 			return nil, false, EXIT_COMPILE

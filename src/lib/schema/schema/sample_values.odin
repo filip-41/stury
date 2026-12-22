@@ -366,66 +366,121 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 		}
 	}
 
-	try_mutate_target :: proc(g: ^Gen, plan: ^check.Plan, root_v: ^rules.Value, at: ^rules.Value, defer_null: bool) -> bool {
-		// Prefer domain-specific structural mutations before generic type replacements, and try `null` last.
-		// Build each candidate lazily right before `eval_sample` to avoid O(N^2) upfront slice allocations.
+	try_same_type :: proc(g: ^Gen, plan: ^check.Plan, root_v: ^rules.Value, at: ^rules.Value) -> bool {
+		old := at^
+		#partial switch x in old {
+		case rules.Number_Text:
+			cands: [8]rules.Number_Text
+			n := 0
+			buf: [64]u8 = ---
+			if f, fok := strconv.parse_f64(x.text); fok && !math.is_nan(f) && !math.is_inf(f, 0) {
+				for delta in ([3]f64{-1, 1, 0.5}) {
+					s := strconv.write_float(buf[:], f + delta, 'g', -1, 64, {})
+					if cp, err := strings.clone(s, g.scratch); err == nil {
+						cands[n] = {text = cp}; n += 1
+					}
+				}
+			}
+			for lit in ([5]string{"-1", "0", "0.5", "-1e30", "1e30"}) {
+				if n < len(cands) { cands[n] = {text = lit}; n += 1 }
+			}
+			order: [8]int
+			shuffle_indices(g, order[:n])
+			for oi in order[:n] {
+				at^ = cands[oi]
+				if eval_sample(g, plan, root_v^, true) { return true }
+				at^ = old
+			}
+		case string:
+			cands := [4]string{
+				strings.concatenate({x, x, "x"}, g.scratch),
+				"",
+				strings.repeat("x", 300, g.scratch),
+				"!",
+			}
+			order: [4]int
+			shuffle_indices(g, order[:])
+			for oi in order {
+				at^ = cands[oi]
+				if eval_sample(g, plan, root_v^, true) { return true }
+				at^ = old
+			}
+		case bool:
+			at^ = !x
+			if eval_sample(g, plan, root_v^, true) { return true }
+			at^ = old
+		}
+		return false
+	}
+
+	try_structural :: proc(g: ^Gen, plan: ^check.Plan, root_v: ^rules.Value, at: ^rules.Value) -> bool {
 		old := at^
 		s_count := 0
 		#partial switch x in old {
 		case []rules.Value:        s_count = 1 + (1 if len(x) > (1 if g.is_xml else 0) else 0) + (1 if len(x) > 0 else 0)
 		case []rules.Member_Value: s_count = len(x) + 1
-		case string:               s_count = 1
 		}
-		if s_count > 0 {
-			order := make([]int, s_count, g.scratch)
-			shuffle_indices(g, order)
-			for slot in order {
-				cand: rules.Value = nil
-				ok := false
-				#partial switch x in old {
-				case []rules.Value:
-					if slot == 0 {
-						if ext, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
-							copy(ext, x); ext[len(x)] = rules.Null{}
-							cand, ok = ext, true
-						}
-					} else if slot == 1 && len(x) > (1 if g.is_xml else 0) {
-						cand, ok = x[:len(x) - 1], true
-					} else if len(x) > 0 {
-						if dup, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
-							copy(dup, x); dup[len(x)] = x[0]
-							cand, ok = dup, true
-						}
-					}
-				case []rules.Member_Value:
-					if slot < len(x) {
-						if wo, err := make([]rules.Member_Value, len(x) - 1, g.scratch); err == nil {
-							copy(wo[:slot], x[:slot]); copy(wo[slot:], x[slot + 1:])
-							cand, ok = wo, true
-						}
-					} else if ext, err := make([]rules.Member_Value, len(x) + 1, g.scratch); err == nil {
-						copy(ext, x); ext[len(x)] = {key = "stray", value = rules.Null{}}
+		if s_count == 0 { return false }
+		order := make([]int, s_count, g.scratch)
+		shuffle_indices(g, order)
+		for slot in order {
+			cand: rules.Value = nil
+			ok := false
+			#partial switch x in old {
+			case []rules.Value:
+				if slot == 0 {
+					if ext, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
+						copy(ext, x); ext[len(x)] = rules.Number_Text{"0"}
 						cand, ok = ext, true
 					}
-				case string:
-					cand, ok = strings.concatenate({x, x, "x"}, g.scratch), true
+				} else if slot == 1 && len(x) > (1 if g.is_xml else 0) {
+					cand, ok = x[:len(x) - 1], true
+				} else if len(x) > 0 {
+					if dup, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
+						copy(dup, x); dup[len(x)] = x[0]
+						cand, ok = dup, true
+					}
 				}
-				if !ok { continue }
-				at^ = cand
-				if eval_sample(g, plan, root_v^, true) { return true }
-				at^ = old
+			case []rules.Member_Value:
+				if slot < len(x) {
+					if wo, err := make([]rules.Member_Value, len(x) - 1, g.scratch); err == nil {
+						copy(wo[:slot], x[:slot]); copy(wo[slot:], x[slot + 1:])
+						cand, ok = wo, true
+					}
+				} else if ext, err := make([]rules.Member_Value, len(x) + 1, g.scratch); err == nil {
+					copy(ext, x); ext[len(x)] = {key = "extra", value = rules.Number_Text{"0"}}
+					cand, ok = ext, true
+				}
 			}
+			if !ok { continue }
+			at^ = cand
+			if eval_sample(g, plan, root_v^, true) { return true }
+			at^ = old
 		}
+		return false
+	}
 
-		// Generic fallback slots: 0..6 fixed, 7 empty array (skipped for XML), 8 null (when !defer_null).
-		g_slots: [9]u8 = ---
+	try_wrong_type :: proc(g: ^Gen, plan: ^check.Plan, root_v: ^rules.Value, at: ^rules.Value) -> bool {
+		old := at^
+		old_k := rules.value_kind(old)
+		g_slots: [8]u8 = ---
 		gn := 0
-		for s in u8(0) ..< 7 { g_slots[gn] = s; gn += 1 }
-		if !g.is_xml { g_slots[gn] = 7; gn += 1 }
-		if !defer_null { g_slots[gn] = 8; gn += 1 }
-		g_order := make([]int, gn, g.scratch)
-		shuffle_indices(g, g_order)
-		for oi in g_order {
+		if old_k != .True && old_k != .False { g_slots[gn] = 0; gn += 1 }
+		if old_k != .Number {
+			g_slots[gn] = 1; gn += 1
+			g_slots[gn] = 2; gn += 1
+			g_slots[gn] = 3; gn += 1
+		}
+		if old_k != .String {
+			g_slots[gn] = 4; gn += 1
+			g_slots[gn] = 5; gn += 1
+		}
+		if old_k != .Object { g_slots[gn] = 6; gn += 1 }
+		if !g.is_xml && old_k != .Array { g_slots[gn] = 7; gn += 1 }
+		if gn == 0 { return false }
+		g_order: [8]int
+		shuffle_indices(g, g_order[:gn])
+		for oi in g_order[:gn] {
 			switch g_slots[oi] {
 			case 0: at^ = bool(true)
 			case 1: at^ = rules.Number_Text{"-1e30"}
@@ -435,21 +490,24 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 			case 5: at^ = strings.repeat("x", 300, g.scratch)
 			case 6: at^ = rules.Value(([]rules.Member_Value)(nil))
 			case 7: at^ = rules.Value(([]rules.Value)(nil))
-			case 8: at^ = rules.Null{}
 			}
-			if eval_sample(g, plan, root_v^, true) { return true }
-			at^ = old
-		}
-		if defer_null {
-			at^ = rules.Null{}
 			if eval_sample(g, plan, root_v^, true) { return true }
 			at^ = old
 		}
 		return false
 	}
 
+	try_null :: proc(g: ^Gen, plan: ^check.Plan, root_v: ^rules.Value, at: ^rules.Value) -> bool {
+		old := at^
+		if rules.value_kind(old) == .Null { return false }
+		at^ = rules.Null{}
+		if eval_sample(g, plan, root_v^, true) { return true }
+		at^ = old
+		return false
+	}
+
 	// On an empty root array with an `items` subschema (e.g. a rows schema), synthesize one element
-	// so `--invalid` mutates a realistic row instead of appending `null` to `[]` to yield `[null]`.
+	// so `--invalid` mutates a realistic row instead of appending a dummy item to `[]`.
 	if arr, is_arr := v.([]rules.Value); is_arr && len(arr) == 0 && !g.is_xml {
 		rn := &g.d.nodes[g.d.root]
 		if rn.array >= 0 {
@@ -464,37 +522,88 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 		}
 	}
 
-	// First try mutating a descendant leaf/child (then its enclosing parent) when the root is a non-empty container,
-	// so `--invalid` preserves the outer shape and breaks a concrete field or element instead of replacing the whole doc.
-	at := &v
-	parent: ^rules.Value = nil
-	descended := false
-	for {
-		#partial switch &x in at^ {
-		case []rules.Value:
-			if len(x) > 0 && (!descended || below(g, 3) != 0) {
-				parent = at
-				at = &x[below(g, len(x))]
-				descended = true
-				continue
-			}
-		case []rules.Member_Value:
-			if len(x) > 0 && (!descended || below(g, 3) != 0) {
-				parent = at
-				at = &x[below(g, len(x))].value
-				descended = true
-				continue
+	// On an empty optional-only root object with declared `properties`, synthesize a populated object
+	// so `--invalid` mutates a realistic property instead of falling back to `{"extra":0}` or `null`.
+	if mems, is_obj := v.([]rules.Member_Value); is_obj && len(mems) == 0 {
+		rn := &g.d.nodes[g.d.root]
+		if rn.object >= 0 {
+			obj := &g.d.objects[rn.object]
+			if len(obj.members) > 0 {
+				built := make([dynamic]rules.Member_Value, 0, len(obj.members), g.scratch)
+				for m in obj.members {
+					if m.node == rules.NONE { continue }
+					if mv, drawn := draw_value(g, {m.node}, 3); drawn {
+						if _, aerr := append(&built, rules.Member_Value{key = m.name, value = mv}); aerr != nil { break }
+					}
+				}
+				if len(built) > 0 {
+					v = built[:]
+				}
 			}
 		}
-		break
 	}
-	if descended && try_mutate_target(g, plan, &v, at, defer_null = false) {
-		return true
+
+	// Collect bounded sets of leaf and container target pointers for shuffled 3-tier mutation:
+	//   Tier 1: same-type/domain constraint violations on leaves
+	//   Structural: non-null container add/remove/duplicate mutations
+	//   Tier 2: non-null wrong-type replacements on leaves, then containers
+	//   Tier 3: `rules.Null{}` last
+	collect_targets :: proc(cur: ^rules.Value, leaves: ^[dynamic]^rules.Value, containers: ^[dynamic]^rules.Value, depth: int) {
+		if depth > 12 { return }
+		#partial switch &x in cur^ {
+		case []rules.Value:
+			if len(containers^) < 16 { _, _ = append(containers, cur) }
+			for &el in x {
+				if len(leaves^) >= 32 && len(containers^) >= 16 { return }
+				collect_targets(&el, leaves, containers, depth + 1)
+			}
+		case []rules.Member_Value:
+			if len(containers^) < 16 { _, _ = append(containers, cur) }
+			for &m in x {
+				if len(leaves^) >= 32 && len(containers^) >= 16 { return }
+				collect_targets(&m.value, leaves, containers, depth + 1)
+			}
+		case:
+			if len(leaves^) < 32 { _, _ = append(leaves, cur) }
+		}
 	}
-	if parent != nil && parent != &v && try_mutate_target(g, plan, &v, parent, defer_null = false) {
-		return true
+
+	leaves := make([dynamic]^rules.Value, 0, 16, g.scratch)
+	containers := make([dynamic]^rules.Value, 0, 8, g.scratch)
+	collect_targets(&v, &leaves, &containers, 0)
+
+	leaf_order := make([]int, len(leaves), g.scratch)
+	shuffle_indices(g, leaf_order)
+	cont_order := make([]int, len(containers), g.scratch)
+	shuffle_indices(g, cont_order)
+
+	// Tier 1: same-type/domain violations across shuffled sibling leaves.
+	for li in leaf_order {
+		if try_same_type(g, plan, &v, leaves[li]) { return true }
 	}
-	return try_mutate_target(g, plan, &v, &v, defer_null = true)
+	// Non-null structural mutations on containers (innermost/shuffled, then root last if not tried).
+	for ci in cont_order {
+		if containers[ci] != &v && try_structural(g, plan, &v, containers[ci]) { return true }
+	}
+	if try_structural(g, plan, &v, &v) { return true }
+
+	// Tier 2: non-null wrong-type replacements.
+	for li in leaf_order {
+		if try_wrong_type(g, plan, &v, leaves[li]) { return true }
+	}
+	for ci in cont_order {
+		if containers[ci] != &v && try_wrong_type(g, plan, &v, containers[ci]) { return true }
+	}
+	if try_wrong_type(g, plan, &v, &v) { return true }
+
+	// Tier 3: `rules.Null{}` strictly last.
+	for li in leaf_order {
+		if try_null(g, plan, &v, leaves[li]) { return true }
+	}
+	for ci in cont_order {
+		if containers[ci] != &v && try_null(g, plan, &v, containers[ci]) { return true }
+	}
+	return try_null(g, plan, &v, &v)
 }
 
 @(private = "file")

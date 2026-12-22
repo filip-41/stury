@@ -245,4 +245,14 @@ bugbash_diff_args_and_config_fixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "2\n")
 	}
+
+	// 11. XML `diff --emit-patch` refuses attribute diffs with EXIT_RUNTIME instead of deceptive `[]`.
+	{
+		xa := write_tmp_file(t, dir, "xa.xml", transmute([]u8)string(`<r id="1">hi</r>`)); defer delete(xa)
+		xb := write_tmp_file(t, dir, "xb.xml", transmute([]u8)string(`<r id="2">hi</r>`)); defer delete(xb)
+		r := invoke({"diff", "--emit-patch", xa, xb}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect_value(t, r.stdout, "")
+		testing.expect(t, strings.contains(r.stderr, "stury: error: XML/HTML attributes differ; RFC 6902 JSON Patch cannot represent attribute changes (use 'stury diff' or 'stury edit --sq')"), r.stderr)
+	}
 }

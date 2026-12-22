@@ -1,32 +1,12 @@
 #!/usr/bin/env python3
-"""Differential oracle of stury's --sql engine against Python's sqlite3 (and duckdb if installed).
+"""Shared SQL differential oracle cases and engine helpers (used by tools/diff_harness/sql_diff.py)."""
 
-Run from the repository root:
-  python3 tools/sql_oracle.py [--bin build/stury-minimal] [--only GROUP] [--quick] [--show N] [--class NAME]
-
-Each query and input runs through stury (`--sql -c`) and through in-memory SQLite3 (plus DuckDB when
-installed). Answers compare row-by-row (or as sorted multisets for unordered queries). Documented
-dialect nuances between SQLite and stury (0/1 vs JSON booleans, integer vs float `/` division,
-default NULL ordering without NULLS FIRST/LAST) are accounted for in the oracle ledger, while any
-unexpected semantic discrepancy fails with exit code 1.
-"""
-
-import argparse
-import collections
-import concurrent.futures
 import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
-import sys
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ODIN = os.environ.get("ODIN", "odin")
-BUILD = os.path.join(ROOT, "build")
-JOBS = int(os.environ.get("ORACLE_JOBS", "8"))
 
 
 class Case:
@@ -39,6 +19,7 @@ class Case:
         "ordered",
         "sqlite_sql",
         "sqlite_skip",
+        "cols",
     )
 
     def __init__(
@@ -51,6 +32,7 @@ class Case:
         ordered=True,
         sqlite_sql=None,
         sqlite_skip=None,
+        cols=None,
     ):
         self.key = key
         self.group = group
@@ -60,6 +42,7 @@ class Case:
         self.ordered = ordered
         self.sqlite_sql = sqlite_sql
         self.sqlite_skip = sqlite_skip
+        self.cols = cols
 
 
 # ---- datasets
@@ -280,6 +263,13 @@ def table_ddl_info(c, for_duckdb=False):
     tables.update(c.aux)
     out = []
     for name, rows in tables.items():
+        if not rows and name == "_" and isinstance(c.cols, dict):
+            col_defs = ", ".join(
+                f'"{col}" {ty_duck if for_duckdb else ty_sq}'
+                for col, (ty_sq, ty_duck) in c.cols.items()
+            )
+            out.append((name, rows, list(c.cols.keys()), f'CREATE TABLE "{name}" ({col_defs})'))
+            continue
         cols = list(dict.fromkeys(k for r in rows for k in r.keys())) or ["_empty"]
         col_defs = ", ".join(f'"{col}" {infer_col_type(rows, col, for_duckdb=for_duckdb)}' for col in cols)
         out.append((name, rows, cols, f'CREATE TABLE "{name}" ({col_defs})'))
@@ -426,130 +416,3 @@ def has_bool_int_bridge(stury_rows, sqlite_rows):
             if isinstance(sr[k], bool) and isinstance(rr.get(k), int) and not isinstance(rr.get(k), bool):
                 return True
     return False
-
-
-def ensure_stury_bin(bin_arg):
-    if bin_arg:
-        path = bin_arg if os.path.isabs(bin_arg) else os.path.join(ROOT, bin_arg)
-        if not os.path.exists(path):
-            sys.exit(f"stury binary not found: {path}")
-        return path
-    default_bin = os.path.join(BUILD, "stury")
-    if os.path.exists(default_bin):
-        return default_bin
-    cmd = ["make", "build-cli"]
-    if ODIN != "odin":
-        cmd.append(f"ODIN={ODIN}")
-    print("building build/stury ...", file=sys.stderr)
-    r = subprocess.run(cmd, cwd=ROOT)
-    if r.returncode != 0 or not os.path.exists(default_bin):
-        sys.exit("failed to build build/stury; pass --bin build/stury-minimal or run make build-cli")
-    return default_bin
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", help="path to stury CLI binary (defaults to build/stury, building if absent)")
-    ap.add_argument("--only", action="append", help="filter to specific query groups")
-    ap.add_argument("--quick", action="store_true", help="run a fast subset per group")
-    ap.add_argument("--show", type=int, default=5, help="examples shown per mismatch class")
-    ap.add_argument("--class", dest="cls", help="show every case of this mismatch class")
-    ap.add_argument("--unique", action="store_true", help="with --class, show unique SQL text")
-    ap.add_argument("--no-duckdb", action="store_true", help="skip duckdb differential checks even if installed")
-    ap.add_argument("--workdir", default=os.path.join(BUILD, "oracle-sql"))
-    a = ap.parse_args()
-
-    stury_bin = ensure_stury_bin(a.bin)
-    duckdb_bin = None if a.no_duckdb else shutil.which("duckdb")
-
-    cases = build_cases()
-    if a.only:
-        only = set(a.only)
-        cases = [c for c in cases if c.group in only]
-    if a.quick:
-        seen = collections.Counter()
-        kept = []
-        for c in cases:
-            if seen[c.group] < 2:
-                kept.append(c)
-                seen[c.group] += 1
-        cases = kept
-
-    if os.path.exists(a.workdir):
-        shutil.rmtree(a.workdir)
-    os.makedirs(a.workdir, exist_ok=True)
-
-    print(
-        f"{len(cases)} sql queries (stury={os.path.relpath(stury_bin, ROOT)}, sqlite3={sqlite3.sqlite_version}"
-        + (f", duckdb={duckdb_bin}" if duckdb_bin else ", duckdb=none")
-        + ")",
-        file=sys.stderr,
-    )
-
-    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-        stury_res = list(pool.map(lambda c: run_stury(c, stury_bin, a.workdir), cases))
-        sqlite_res = [run_sqlite(c) for c in cases]
-        duck_res = list(pool.map(lambda c: run_duckdb(c, duckdb_bin), cases)) if duckdb_bin else [None] * len(cases)
-
-    counts = collections.Counter()
-    reasons = collections.Counter()
-    classes = collections.defaultdict(list)
-
-    for c, sr, qr, dr in zip(cases, stury_res, sqlite_res, duck_res):
-        if sr[0] != "ok":
-            counts["differ"] += 1
-            classes[(c.group, "stury-error")].append((c, sr[1]))
-            continue
-
-        s_rows = sr[1]
-        case_ledger = []
-        case_diff = []
-
-        if qr[0] == "skip":
-            case_ledger.append(f"sqlite3 skipped: {qr[1]}")
-        elif qr[0] != "ok":
-            case_diff.append(("sqlite-error", qr[1]))
-        elif not rows_match(s_rows, qr[1], c.ordered, engine="sqlite"):
-            case_diff.append(("sqlite-mismatch", f"stury={s_rows[:3]} sqlite={qr[1][:3]}"))
-        elif has_bool_int_bridge(s_rows, qr[1]):
-            case_ledger.append("sqlite3 boolean represented as 0/1 integer")
-
-        if dr is not None:
-            if dr[0] == "skip":
-                case_ledger.append(f"duckdb skipped: {dr[1]}")
-            elif dr[0] != "ok":
-                case_diff.append(("duckdb-error", dr[1]))
-            elif not rows_match(s_rows, dr[1], c.ordered, engine="duckdb"):
-                case_diff.append(("duckdb-mismatch", f"stury={s_rows[:3]} duckdb={dr[1][:3]}"))
-
-        if case_diff:
-            counts["differ"] += 1
-            for kind, detail in case_diff:
-                classes[(c.group, kind)].append((c, detail))
-        elif case_ledger:
-            counts["ledger"] += 1
-            for rsn in case_ledger:
-                reasons[rsn] += 1
-        else:
-            counts["agree"] += 1
-
-    print(f"queries {len(cases)}, agreeing {counts['agree']}, ledger {counts['ledger']}, differing {counts['differ']}")
-    for why, n in reasons.most_common():
-        print(f"  ledger {n:5}  {why}")
-    for (group, kind), items in sorted(classes.items(), key=lambda x: -len(x[1])):
-        if a.cls and a.cls != "all" and a.cls != f"{group}/{kind}":
-            continue
-        print(f"\n{group}/{kind}: {len(items)}")
-        shown, seen = [], set()
-        for c, detail in items:
-            if a.unique and c.sql in seen:
-                continue
-            seen.add(c.sql)
-            shown.append((c, detail))
-        for c, detail in shown if a.cls else shown[: a.show]:
-            print(f"  {c.key}  {c.sql!r}\n      {detail[:400]}")
-    return 1 if counts["differ"] else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

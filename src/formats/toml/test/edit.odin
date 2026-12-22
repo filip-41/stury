@@ -1245,3 +1245,78 @@ toml_floating_comments_and_section_fencing :: proc(t: ^testing.T) {
 		_, _ = edit.insert_element(ov, hb, -1, edit.val_int(7))
 	}, .Layout_Conflict, .Layout_Reflow_Needed, {reflow = false})
 }
+
+@(test)
+toml_edit_sibling_style_and_narrow_reflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Task 1: Inserting into a literal-quoted `'...'` table/array inherits single quotes.
+	testkit.expect_edit(t, toml_ops(.Toml_1_0), "a = 'one'\nb = 'two'\n", "a = 'one'\nb = 'two'\nc = 'three'\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		_, err := edit.insert_member(ov, rh, -1, "c", edit.val_string("three"))
+		testing.expect_value(t, err, nil)
+	})
+	testkit.expect_edit(t, toml_ops(.Toml_1_0), "arr = ['a', 'b']\n", "arr = ['a', 'b', 'c']\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		ha := handle_at(t, ov, doc, {tape.Name("arr")})
+		_, err := edit.insert_element(ov, ha, -1, edit.val_string("c"))
+		testing.expect_value(t, err, nil)
+	})
+
+	// Task 3a: Dotted table edit inside inline table with `reflow = true` reflows only that inline table.
+	in_src := "# keep header\nother = 1\nt = { a.x = 1, b = 2 }\ntail = 9\n"
+	if res, ok := testkit.run_edit(t, toml_ops(.Toml_1_0), in_src, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		ha := handle_at(t, ov, doc, {tape.Name("t"), tape.Name("a")})
+		_, err := edit.set_member(ov, ha, "y", edit.val_int(2))
+		testing.expect_value(t, err, nil)
+	}, {reflow = true}); ok {
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.has_prefix(got, "# keep header\nother = 1\nt = {"))
+		testing.expect(t, strings.has_suffix(got, "}\ntail = 9\n"))
+		if chk, cok := expect_toml_doc(t, res.bytes); cok {
+			defer tape.destroy_document(&chk)
+			expect_path_span(t, &chk, {tape.Name("t"), tape.Name("a"), tape.Name("x")}, "1")
+			expect_path_span(t, &chk, {tape.Name("t"), tape.Name("a"), tape.Name("y")}, "2")
+		}
+	}
+
+	// Task 3b: Replacing `[tbl]` or changing `[tbl]` -> `.Flow` with `reflow = true` leaves `[other]` byte-exact.
+	sec_src := "[tbl]\nx = 1\n\n[other]\nkeep   =   99 # exact\n"
+	if res, ok := testkit.run_edit(t, toml_ops(.Toml_1_0), sec_src, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		ht := handle_at(t, ov, doc, {tape.Name("tbl")})
+		testing.expect_value(t, edit.set_style(ov, ht, .Flow), nil)
+	}, {reflow = true}); ok {
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, "keep   =   99 # exact"), got)
+		if chk, cok := expect_toml_doc(t, res.bytes); cok {
+			defer tape.destroy_document(&chk)
+			expect_path_span(t, &chk, {tape.Name("tbl"), tape.Name("x")}, "1")
+			expect_path_span(t, &chk, {tape.Name("other"), tape.Name("keep")}, "99")
+		}
+	}
+
+	// Task 3c: Foreign-section table & AoT reorders under `reflow = true` preserve `[other]` byte-for-byte.
+	if res, ok := testkit.run_edit(t, toml_ops(.Toml_1_0), "a.y = 1\n[other]\nz   =   9 # keep\n[a.b]\nx = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		ha := handle_at(t, ov, doc, {tape.Name("a")})
+		_, _ = edit.set_member(ov, ha, "k", edit.val_int(2))
+		testing.expect_value(t, edit.reorder(ov, ha, {2, 1, 0}), nil)
+	}, {reflow = true}); ok {
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, "[other]\nz   =   9 # keep\n"), got)
+		if chk, cok := expect_toml_doc(t, res.bytes); cok {
+			defer tape.destroy_document(&chk)
+			expect_path_span(t, &chk, {tape.Name("a"), tape.Name("k")}, "2")
+			expect_path_span(t, &chk, {tape.Name("other"), tape.Name("z")}, "9")
+		}
+	}
+	if res, ok := testkit.run_edit(t, toml_ops(.Toml_1_0), "[[items]]\nx = 1\n[other]\nz   =   9 # keep\n[[items]]\nx = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.reorder(ov, handle_at(t, ov, doc, {tape.Name("items")}), {1, 0}), nil)
+	}, {reflow = true}); ok {
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, "[other]\nz   =   9 # keep\n"), got)
+		testing.expect_value(t, got, "[[items]]\nx = 2\n[other]\nz   =   9 # keep\n[[items]]\nx = 1\n")
+	}
+}

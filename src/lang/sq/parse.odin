@@ -10,19 +10,38 @@ import "stury:lib/base/spell"
 
 @(private)
 Parser :: struct {
-	src:        []u8,
-	lex:        Lexer,
-	cur:        Token,
-	peek_tok:   Token,
-	has_peek:   bool,
+	src:           []u8,
+	file_id:       u32,
+	lex:           Lexer,
+	cur:           Token,
+	last_tok:      Token,
+	peek_tok:      Token,
+	has_peek:      bool,
 	alloc:         runtime.Allocator,
 	depth:         int,
 	max_depth:     int,
 	implicit_mode: Body_Kind,
+	library_only:  bool,
 	has_err:       bool,
-	err_kind:   Compile_Error_Kind,
-	err_offset: int,
-	err_msg:    string,
+	err_kind:      Compile_Error_Kind,
+	err_offset:    int,
+	err_span:      Span,
+	err_msg:       string,
+}
+
+@(private)
+p_tok_span :: #force_inline proc "contextless" (p: ^Parser, tok: Token) -> Span {
+	return {file_id = p.file_id, lo = tok.lo, hi = max(tok.hi, tok.lo)}
+}
+
+@(private)
+p_span_to :: #force_inline proc "contextless" (p: ^Parser, lo: int, hi: int) -> Span {
+	return {file_id = p.file_id, lo = lo, hi = max(hi, lo)}
+}
+
+@(private)
+p_end_hi :: #force_inline proc "contextless" (p: ^Parser, fallback: int) -> int {
+	return p.last_tok.hi if p.last_tok.hi > fallback else fallback
 }
 
 @(private)
@@ -31,6 +50,7 @@ p_fail :: proc(p: ^Parser, kind: Compile_Error_Kind, msg: string, tok: Token) {
 	p.has_err = true
 	p.err_kind = kind
 	p.err_offset = tok.lo
+	p.err_span = p_tok_span(p, tok)
 	p.err_msg = msg
 }
 
@@ -76,11 +96,12 @@ p_append :: proc(p: ^Parser, arr: ^[dynamic]$T, elem: T) -> bool {
 }
 
 @(private)
-p_new_expr :: proc(p: ^Parser, kind: Expr_Kind, offset: int) -> ^Expr {
+p_new_expr :: proc(p: ^Parser, kind: Expr_Kind, offset: int, hi := -1) -> ^Expr {
 	e := p_new(p, Expr)
 	if e == nil { return nil }
 	e.kind = kind
 	e.offset = offset
+	e.span = {file_id = p.file_id, lo = offset, hi = hi if hi >= offset else offset}
 	e.pattern_index = -1
 	e.slot = -1
 	e.param_id = -1
@@ -90,11 +111,12 @@ p_new_expr :: proc(p: ^Parser, kind: Expr_Kind, offset: int) -> ^Expr {
 }
 
 @(private)
-p_new_pattern :: proc(p: ^Parser, kind: Pattern_Kind, offset: int) -> ^Pattern {
+p_new_pattern :: proc(p: ^Parser, kind: Pattern_Kind, offset: int, hi := -1) -> ^Pattern {
 	pat := p_new(p, Pattern)
 	if pat == nil { return nil }
 	pat.kind = kind
 	pat.offset = offset
+	pat.span = {file_id = p.file_id, lo = offset, hi = hi if hi >= offset else offset}
 	pat.pattern_index = -1
 	pat.slot = -1
 	pat.rest_slot = -1
@@ -104,6 +126,7 @@ p_new_pattern :: proc(p: ^Parser, kind: Pattern_Kind, offset: int) -> ^Pattern {
 @(private)
 p_advance :: proc(p: ^Parser) -> Token {
 	prev := p.cur
+	p.last_tok = prev
 	if p.has_peek {
 		p.cur = p.peek_tok
 		p.has_peek = false
@@ -441,6 +464,10 @@ parse_program :: proc(p: ^Parser) -> (decls: []Decl, body_kind: Body_Kind, body:
 			switch token_text(p.src, p.cur) {
 			case "input":
 				if p_peek(p).kind != .Colon { break decl_loop }
+				if p.library_only {
+					p_fail(p, .Syntax, "'input:' declarations are not allowed in an included file", p.cur)
+					return
+				}
 				d = parse_input_decl(p)
 			case "let": d = parse_let_decl(p)
 			case "def": d = parse_def_decl(p)
@@ -456,6 +483,9 @@ parse_program :: proc(p: ^Parser) -> (decls: []Decl, body_kind: Body_Kind, body:
 			case "source":
 				if p_peek(p).kind != .Ident { break decl_loop }
 				d = parse_source_decl(p)
+			case "include":
+				if p_peek(p).kind != .String { break decl_loop }
+				d = parse_include_decl(p)
 			case:
 				break decl_loop
 			}
@@ -469,6 +499,18 @@ parse_program :: proc(p: ^Parser) -> (decls: []Decl, body_kind: Body_Kind, body:
 	if p.has_err { return }
 	is_update_blk := p_is_contextual(p, "update") && p_peek(p).kind == .LBrace
 	is_check_blk := p_is_contextual(p, "check") && p_peek(p).kind == .LBrace
+	if p.library_only {
+		if p.cur.kind != .Eof {
+			if is_update_blk {
+				p_fail(p, .Syntax, "update blocks are not allowed in an included file", p.cur)
+			} else if is_check_blk {
+				p_fail(p, .Syntax, "check blocks are not allowed in an included file", p.cur)
+			} else {
+				p_fail(p, .Syntax, "only declarations (def, shape, let, source, include) are allowed in an included file", p.cur)
+			}
+		}
+		return
+	}
 	switch p.implicit_mode {
 	case .Expr:
 		if p.cur.kind == .Eof {
@@ -555,18 +597,35 @@ parse_program :: proc(p: ^Parser) -> (decls: []Decl, body_kind: Body_Kind, body:
 }
 
 @(private)
+parse_include_decl :: proc(p: ^Parser) -> Decl {
+	tok := p_advance(p) // include
+	if p.cur.kind != .String {
+		p_fail(p, .Syntax, "expected string path after 'include'", p.cur)
+		return {}
+	}
+	ptok := p_advance(p)
+	path := p_decode_string(p, ptok)
+	if p.has_err { return {} }
+	if len(path) == 0 {
+		p_fail(p, .Syntax, "include path cannot be empty", ptok)
+		return {}
+	}
+	return {kind = .Include, offset = tok.lo, span = p_span_to(p, tok.lo, p_end_hi(p, ptok.hi)), name = path, name_offset = ptok.lo}
+}
+
+@(private)
 parse_input_decl :: proc(p: ^Parser) -> Decl {
 	tok := p_advance(p) // input
 	if !p_expect_kind(p, .Colon, "expected ':' after 'input'") { return {} }
 	te := parse_type_expr(p)
-	return {kind = .Input, offset = tok.lo, name = "input", type_expr = te, has_type = true}
+	return {kind = .Input, offset = tok.lo, span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi)), name = "input", type_expr = te, has_type = true}
 }
 
 @(private)
 parse_let_decl :: proc(p: ^Parser) -> Decl {
 	cl := parse_let_clause(p)
 	if p.has_err { return {} }
-	return {kind = .Let, offset = cl.offset, name = cl.name, pattern = cl.pattern, type_expr = cl.type_expr, has_type = cl.has_type, expr = cl.expr, slot = -1}
+	return {kind = .Let, offset = cl.offset, span = cl.span, name = cl.name, pattern = cl.pattern, type_expr = cl.type_expr, has_type = cl.has_type, expr = cl.expr, slot = -1}
 }
 
 @(private)
@@ -612,8 +671,8 @@ parse_shape_decl :: proc(p: ^Parser) -> Decl {
 	if !fok { return {} }
 	sd := p_new(p, Shape_Decl)
 	if sd == nil { return {} }
-	sd^ = Shape_Decl{name = name, fields = fields, open = open, offset = tok.lo}
-	return {kind = .Shape, offset = tok.lo, name = name, shape = sd}
+	sd^ = Shape_Decl{name = name, fields = fields, open = open, offset = tok.lo, span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi))}
+	return {kind = .Shape, offset = tok.lo, span = sd.span, name = name, shape = sd}
 }
 
 @(private)
@@ -651,7 +710,7 @@ parse_source_decl :: proc(p: ^Parser) -> Decl {
 	if !p_expect_kind(p, .Assign, "expected '=' in source declaration") { return {} }
 	spec := parse_source_spec(p)
 	if p.has_err { return {} }
-	return {kind = .Source, offset = tok.lo, name = name, name_offset = ntok.lo, type_expr = te, has_type = has_type, source_spec = spec}
+	return {kind = .Source, offset = tok.lo, span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi)), name = name, name_offset = ntok.lo, type_expr = te, has_type = has_type, source_spec = spec}
 }
 
 @(private)
@@ -697,7 +756,7 @@ parse_def_decl :: proc(p: ^Parser) -> Decl {
 	if !p_expect_kind(p, .Assign, "expected '=' in def declaration") { return {} }
 	body := parse_expr(p)
 	if p.has_err { return {} }
-	return {kind = .Def, offset = tok.lo, name = name, name_offset = ntok.lo, type_expr = ret_type, has_type = has_ret_type, params = params[:], expr = body}
+	return {kind = .Def, offset = tok.lo, span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi)), name = name, name_offset = ntok.lo, type_expr = ret_type, has_type = has_ret_type, params = params[:], expr = body}
 }
 
 @(private)
@@ -840,25 +899,25 @@ parse_pattern_atom :: proc(p: ^Parser) -> ^Pattern {
 	#partial switch tok.kind {
 	case .Underscore:
 		p_advance(p)
-		return p_new_pattern(p, .Wildcard, tok.lo)
+		return p_new_pattern(p, .Wildcard, tok.lo, tok.hi)
 	case .Ident:
 		p_advance(p)
-		pat := p_new_pattern(p, .Bind, tok.lo)
+		pat := p_new_pattern(p, .Bind, tok.lo, tok.hi)
 		if pat != nil { pat.name = p_clone(p, token_text(p.src, tok)) }
 		return pat
 	case .Keyword:
 		word := token_text(p.src, tok)
 		if word == "absent" {
 			p_advance(p)
-			return p_new_pattern(p, .Absent, tok.lo)
+			return p_new_pattern(p, .Absent, tok.lo, tok.hi)
 		}
 		if word == "null" {
 			p_advance(p)
-			return p_new_pattern(p, .Null, tok.lo)
+			return p_new_pattern(p, .Null, tok.lo, tok.hi)
 		}
 		if word == "true" || word == "false" {
 			p_advance(p)
-			pat := p_new_pattern(p, .Bool, tok.lo)
+			pat := p_new_pattern(p, .Bool, tok.lo, tok.hi)
 			if pat != nil { pat.bool_val = word == "true" }
 			return pat
 		}
@@ -1018,14 +1077,20 @@ block_begin :: proc() -> Block_Loop {
 	return {first = true, separated = false}
 }
 
+@(private)
+is_unclosed_brace_delim :: #force_inline proc "contextless" (kind: Token_Kind) -> bool {
+	return kind == .Eof || kind == .RBracket || kind == .RParen || kind == .Comma
+}
+
 // Consumes separators and reports whether the next item is legally separated.
 @(private)
-block_sep :: proc(p: ^Parser, loop: ^Block_Loop) -> bool {
+block_sep :: proc(p: ^Parser, loop: ^Block_Loop, in_brace := false) -> bool {
 	for p.cur.kind == .Semi {
 		p_advance(p)
 		loop.separated = true
 	}
 	if p.cur.kind == .RBrace || p.cur.kind == .Eof { return true }
+	if in_brace && is_unclosed_brace_delim(p.cur.kind) { return true }
 	if !loop.first && !p.cur.newline_before && !loop.separated {
 		p_fail(p, .Syntax, "expected ';' or newline between statements", p.cur)
 		return false
@@ -1070,11 +1135,13 @@ parse_for_expr :: proc(p: ^Parser) -> ^Expr {
 	fb.pattern = pat
 	fb.source = src
 	fb.offset = tok.lo
+	fb.span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi))
 	fb.bind_slot = -1
 	fb.order_idx = -1
 	fb.clauses, fb.terminal, fb.terminal_expr, fb.nested = parse_flow_body(p, true, hw, has_hw)
 	if p.has_err { return nil }
-	e := p_new_expr(p, .For, tok.lo)
+	fb.span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi))
+	e := p_new_expr(p, .For, tok.lo, fb.span.hi)
 	if e == nil { return nil }
 	e.for_block = fb
 	return e
@@ -1084,7 +1151,7 @@ parse_for_expr :: proc(p: ^Parser) -> ^Expr {
 p_finish_flow_terminal :: proc(p: ^Parser, err_msg: string) -> bool {
 	for p.cur.kind == .Semi { p_advance(p) }
 	if p.cur.kind != .RBrace {
-		if p.cur.kind == .Eof {
+		if is_unclosed_brace_delim(p.cur.kind) {
 			p_fail(p, .Syntax, "unclosed '{' block (expected '}')", p.cur)
 		} else {
 			p_fail(p, .Syntax, err_msg, p.cur)
@@ -1109,7 +1176,7 @@ parse_flow_body :: proc(
 	}
 	loop := block_begin()
 	for !p.has_err && p.cur.kind != .RBrace {
-		if !block_sep(p, &loop) { return }
+		if !block_sep(p, &loop, in_brace = true) { return }
 		if p.cur.kind == .RBrace { break }
 		if p_kw(p, "let") {
 			lc := parse_let_clause(p)
@@ -1158,7 +1225,7 @@ parse_flow_body :: proc(
 			return list[:], .Nested, nil, ne
 		}
 		if p_reject_misplaced_verb(p) { return }
-		if p.cur.kind == .Eof {
+		if is_unclosed_brace_delim(p.cur.kind) {
 			p_fail(p, .Syntax, "unclosed '{' block (expected '}')", p.cur)
 			return
 		}
@@ -1166,7 +1233,7 @@ parse_flow_body :: proc(
 		return
 	}
 	if !p.has_err {
-		if p.cur.kind == .Eof {
+		if is_unclosed_brace_delim(p.cur.kind) {
 			p_fail(p, .Syntax, "unclosed '{' block (expected '}')", p.cur)
 		} else {
 			p_fail(p, .Syntax, "for block is missing a terminal yield/nested block" if allow_for_extras else "group block is missing a terminal yield", p.cur)
@@ -1190,7 +1257,7 @@ parse_let_clause :: proc(p: ^Parser) -> Clause {
 	if !p_expect_kind(p, .Assign, "expected '=' in let clause") { return {} }
 	e := parse_expr(p)
 	if p.has_err { return {} }
-	return {kind = .Let, offset = tok.lo, name = name, pattern = pat, type_expr = te, has_type = has_type, expr = e, slot = -1}
+	return {kind = .Let, offset = tok.lo, span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi)), name = name, pattern = pat, type_expr = te, has_type = has_type, expr = e, slot = -1}
 }
 
 @(private)
@@ -1310,7 +1377,8 @@ parse_group_tail :: proc(p: ^Parser, gb: ^Group_Block, tok: Token, into_msg: str
 	if !p_expect_kind(p, .LBrace, "expected '{' to open group block") { return nil }
 	gb.clauses, gb.terminal, gb.terminal_expr, _ = parse_flow_body(p, false, hw, has_hw)
 	if p.has_err { return nil }
-	e := p_new_expr(p, .Group, tok.lo)
+	gb.span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi))
+	e := p_new_expr(p, .Group, tok.lo, gb.span.hi)
 	if e == nil { return nil }
 	e.group_block = gb
 	return e
@@ -1654,6 +1722,7 @@ parse_update_block :: proc(p: ^Parser) -> ^Update_Block {
 	if ub == nil { return nil }
 	ub.items = items
 	ub.offset = tok.lo
+	ub.span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi))
 	return ub
 }
 
@@ -1738,5 +1807,6 @@ parse_check_block :: proc(p: ^Parser) -> ^Check_Block {
 	if cb == nil { return nil }
 	cb.items = items
 	cb.offset = tok.lo
+	cb.span = p_span_to(p, tok.lo, p_end_hi(p, tok.hi))
 	return cb
 }

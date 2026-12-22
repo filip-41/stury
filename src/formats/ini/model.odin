@@ -31,11 +31,9 @@ check_as :: proc(
 	$H: typeid,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> schema_check.Result {
-	walk_opts := Options{dups = .Default if H == schema_check.Refusing_Checker else opts.dups}
+	walk_opts := Options{dups = .Default if H == schema_check.Refusing_Checker else opts.dups, budget = opts.budget, scratch = opts.scratch, seed = opts.seed}
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		o := opts
-		o.budget.nodes = 0
-		return walk_text(src, o, h, regs, a, ctx, on)
+		return walk_text(src, opts, h, regs, a, ctx, on)
 	}
 	return schema_check.check_stream(src, plan, &FORMATS[spec], opts, walk_opts, sink, allocator, H, walk_fn, build_ini, refuse_all_dups = true)
 }
@@ -76,7 +74,6 @@ load_run :: #force_no_inline proc(
 			return model.loader_hook(h, s, t, tape.number_strict)
 		}
 		o := opts
-		o.budget.nodes = 0
 		when H == model.Refusing_Loader {
 			o.dups = .Default
 		}

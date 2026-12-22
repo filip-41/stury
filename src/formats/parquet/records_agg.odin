@@ -193,9 +193,8 @@ agg_scan_rgs :: #force_no_inline proc(
 	if ederr != nil { return true, ederr }
 	defer delete(eval_done, allocator)
 
-	sc: Parquet_Page_Scratch
-	init_parquet_page_scratch(&sc, allocator)
-	defer destroy_parquet_page_scratch(&sc)
+	sc := &r.page_scratch
+	reset_parquet_page_scratch(sc)
 	col_preds := make([dynamic]tape.Col_Pred, allocator)
 	defer delete(col_preds)
 
@@ -271,7 +270,7 @@ agg_scan_rgs :: #force_no_inline proc(
 				}
 				if derr := agg_decode_rg_col(
 					&r, rg, ci, rg_rows, proj_cols[ci], col_preds[:], row_mask,
-					rmask_active, true, lax_utf8, &sc, col_nodes_bufs, col_ids_bufs,
+					rmask_active, true, lax_utf8, sc, col_nodes_bufs, col_ids_bufs,
 					col_dicts, &tolerated, allocator,
 				); derr != nil {
 					return true, derr
@@ -297,8 +296,8 @@ agg_scan_rgs :: #force_no_inline proc(
 		for ci in 0 ..< ncols_total {
 			if !proj_cols[ci] || eval_done[ci] { continue }
 			if derr := agg_decode_rg_col(
-				&r, rg, ci, rg_rows, true, nil, nil,
-				false, false, lax_utf8, &sc, col_nodes_bufs, col_ids_bufs,
+				&r, rg, ci, rg_rows, true, nil, row_mask,
+				row_mask != nil, row_mask != nil, lax_utf8, sc, col_nodes_bufs, col_ids_bufs,
 				col_dicts, &tolerated, allocator,
 			); derr != nil {
 				return true, derr

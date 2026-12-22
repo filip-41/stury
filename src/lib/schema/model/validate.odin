@@ -272,7 +272,7 @@ walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr, tt: ^write.To
 				if is_emit && !walk_emit_tok(w, tt, .Key, fld.name) { return }
 				if !push_step(w, tape.Step(tape.Name(fld.name))) { return }
 				if is_emit && ((w.redact && .Secret in fld.flags) || (has_redact_paths && redact_steps_match(w.steps[:], w.redact_paths))) { if !budget_node(&w.budget, 0) { return }; _ = walk_emit_tok(w, tt, .String, w.redact_mask); pop_step(w); continue }
-				fdest, field_secret := rawptr(uintptr(top.ptr) + fld.offset), is_val && .Secret in fld.flags
+				fdest, field_secret := rawptr(uintptr(top.ptr) + fld.offset), .Secret in fld.flags
 				if field_secret { w.secret_depth += 1 }
 				if ftn := leaf_node(w.plan, fld.node); ftn != nil {
 					start_fails := w.fail_count
@@ -284,7 +284,7 @@ walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr, tt: ^write.To
 					if walk_stopped(w) { return }
 					pop_step(w); continue
 				}
-				if w.track_steps && !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Pop_Step, flags = {.Pop_Secret} if field_secret else {}}) { return }
+				if (w.track_steps || field_secret) && !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Pop_Step, flags = {.Pop_Secret} if field_secret else {}}) { return }
 				if is_val && len(fld.afters) > 0 && !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Field_After, si = si, fi = u32(fi), ptr = fdest, start_fails = w.fail_count}) { return }
 				if !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Node, node_idx = fld.node, ptr = fdest, field_rule_idx = fld.rule_idx, flags = frame_flags(.Has_Unique in fld.flags, .Not_Null in fld.flags)}) { return }
 				continue walk
@@ -372,17 +372,24 @@ walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr, tt: ^write.To
 				if len(entries) > 0 && !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Map_Entries, node_idx = tn.child, entries = entries}) { return }
 			case .Bit_Set: walk_bit_set(w, tt, f.node_idx, tn, ptr, rule_idx)
 			case .Union:
-				u := &w.plan.unions[tn.union_idx]; arm_idx := int(read_union_tag(ptr, u.tag_offset, u.tag_size)) - (0 if u.no_nil else 1)
-				if arm_idx < 0 {
+				u := &w.plan.unions[tn.union_idx]
+				raw_tag := u64(read_union_tag(ptr, u.tag_offset, u.tag_size))
+				if !u.no_nil && raw_tag == 0 {
 					if is_emit {
 						_ = walk_emit_tok(w, tt, .Null, "")
 					} else if tn.judged && !val_run_judged(w, tn, f.node_idx, false, ptr) {
 						w.fail_count += 1
 					}
-				} else if arm_idx >= len(u.arms) { _ = walk_fail(w, .No_Arm) } else {
-					arm := u.arms[arm_idx]; tagged := is_emit && u.mode == .Tag && u.tag_key != "" && arm.is_struct && arm.name != ""
-					if is_val && tn.judged && !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Run_Judged, node_idx = f.node_idx, ptr = ptr}) { return }
-					if !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Node, node_idx = arm.node, ptr = ptr, field_rule_idx = rule_idx, tag = u if tagged else nil, fi = u32(arm_idx)}) { return }
+				} else {
+					arm_u := raw_tag - (0 if u.no_nil else 1)
+					if arm_u >= u64(len(u.arms)) {
+						_ = walk_fail(w, .No_Arm)
+					} else {
+						arm_idx := int(arm_u)
+						arm := u.arms[arm_idx]; tagged := is_emit && u.mode == .Tag && u.tag_key != "" && arm.is_struct && arm.name != ""
+						if is_val && tn.judged && !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Run_Judged, node_idx = f.node_idx, ptr = ptr}) { return }
+						if !push_frame(w, &frames, &sp, &cap_frames, Walk_Frame{kind = .Node, node_idx = arm.node, ptr = ptr, field_rule_idx = rule_idx, tag = u if tagged else nil, fi = u32(arm_idx)}) { return }
+					}
 				}
 			case .Custom:
 				c, ctn := &w.plan.customs[tn.custom_idx], &w.plan.nodes[tn.child]

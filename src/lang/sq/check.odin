@@ -32,6 +32,7 @@ host_lookup :: proc(name: string) -> (host: Host_Binding_Kind, cat: Category, ok
 Raw_Error :: struct {
 	kind:    Compile_Error_Kind,
 	offset:  int,
+	span:    Span,
 	message: string,
 }
 
@@ -98,6 +99,7 @@ Checker :: struct {
 	shadow_policy:        Shadow_Policy,
 	suppress_shadow_warn: bool,
 	source:               string,
+	cur_file_id:          u32,
 
 	scopes:        [dynamic]Scope,
 	cur_scope:     int,
@@ -114,8 +116,9 @@ Checker :: struct {
 	shapes:     [dynamic]Compiled_Shape,
 	shape_asts: [dynamic]Shape_Ref,
 	shape_names:     [dynamic]string,
-	referenced_args:    [dynamic]string,
-	referenced_sources: [dynamic]string,
+	referenced_args:         [dynamic]string,
+	referenced_sources:      [dynamic]string,
+	referenced_source_spans: [dynamic]Span,
 	args_uses:          int,
 	args_static_uses:   int,
 	sources_uses:       int,
@@ -139,6 +142,26 @@ record_referenced :: proc(c: ^Checker, list: ^[dynamic]string, name: string) -> 
 	return list[:]
 }
 
+@(private = "file")
+record_referenced_source :: proc(c: ^Checker, name: string, span: Span) {
+	if len(name) == 0 { return }
+	for prev in c.referenced_sources {
+		if prev == name { return }
+	}
+	if c.referenced_sources.allocator.procedure == nil { c.referenced_sources.allocator = c.alloc }
+	if c.referenced_source_spans.allocator.procedure == nil { c.referenced_source_spans.allocator = c.alloc }
+	if _, err := append(&c.referenced_sources, name); err != nil {
+		c_error(c, .Memory, span.lo, "out of memory")
+		return
+	}
+	if _, err := append(&c.referenced_source_spans, span); err != nil {
+		c_error(c, .Memory, span.lo, "out of memory")
+		return
+	}
+	c.prog.referenced_sources = c.referenced_sources[:]
+	c.prog.referenced_source_spans = c.referenced_source_spans[:]
+}
+
 @(private)
 c_clone :: proc(c: ^Checker, s: string) -> string {
 	if len(s) == 0 { return "" }
@@ -148,10 +171,24 @@ c_clone :: proc(c: ^Checker, s: string) -> string {
 }
 
 @(private)
-c_error :: proc(c: ^Checker, kind: Compile_Error_Kind, offset: int, msg: string) {
+c_error :: proc(c: ^Checker, kind: Compile_Error_Kind, offset: int, msg: string, span := Span{}) {
 	c.had_error = true
 	if len(c.errors) >= MAX_CHECK_ERRORS { return }
-	append(&c.errors, Raw_Error{kind = kind, offset = offset, message = msg})
+	eff := span if span.hi > span.lo || span.lo != 0 || span.file_id != 0 else Span{file_id = c.cur_file_id, lo = offset, hi = offset}
+	append(&c.errors, Raw_Error{kind = kind, offset = offset, span = eff, message = msg})
+}
+
+@(private)
+c_error_span :: proc(c: ^Checker, kind: Compile_Error_Kind, span: Span, msg: string) {
+	c_error(c, kind, span.lo, msg, span)
+}
+
+@(private)
+c_warn :: proc(c: ^Checker, offset: int, msg: string, span := Span{}) {
+	eff := span if span.hi > span.lo || span.lo != 0 || span.file_id != 0 else Span{file_id = c.cur_file_id, lo = offset, hi = offset}
+	sf, _ := program_source_for(c.prog, eff)
+	line, col := peg.offset_to_line_col(sf.text, eff.lo)
+	append(&c.warnings, Compile_Warning{file = sf.name, message = msg, offset = offset, line = line, col = col, span = eff})
 }
 
 @(private)
@@ -163,6 +200,17 @@ c_error_parts :: proc(c: ^Checker, kind: Compile_Error_Kind, offset: int, fallba
 		return
 	}
 	c_error(c, kind, offset, msg)
+}
+
+@(private)
+c_error_span_parts :: proc(c: ^Checker, kind: Compile_Error_Kind, span: Span, fallback: string, parts: ..string) {
+	if len(c.errors) >= MAX_CHECK_ERRORS { return }
+	msg, err := strings.concatenate(parts, c.alloc)
+	if err != nil || len(msg) == 0 {
+		c_error_span(c, kind, span, fallback)
+		return
+	}
+	c_error_span(c, kind, span, msg)
 }
 
 @(private)
@@ -226,22 +274,28 @@ bind_find_ptr_in :: proc(c: ^Checker, scope_idx: int, name: string) -> ^Binding 
 }
 
 @(private)
-c_check_shadow :: proc(c: ^Checker, name: string, offset: int) -> bool {
+c_check_shadow :: proc(c: ^Checker, name: string, offset: int, kind: Binding_Kind = .Var, span := Span{}) -> bool {
 	if c.suppress_shadow_warn || c.shadow_policy == .Disabled { return true }
 	_, is_builtin := builtin_lookup(name)
 	is_ctx := !is_builtin && is_contextual_keyword(name)
 	if !is_builtin && !is_ctx { return true }
+	eff := span if span.hi > span.lo || span.lo != 0 || span.file_id != 0 else Span{lo = offset, hi = offset + len(name)}
 	if is_builtin {
-		msg, merr := strings.concatenate({"binding '", name, "' shadows builtin '", name, "'"}, c.alloc)
+		msg: string
+		merr: runtime.Allocator_Error
+		if kind == .Def {
+			msg, merr = strings.concatenate({"function '", name, "' shadows builtin '", name, "' (calls resolve to this def, not the builtin)"}, c.alloc)
+		} else {
+			msg, merr = strings.concatenate({"binding '", name, "' shadows builtin '", name, "'"}, c.alloc)
+		}
 		if merr != nil || len(msg) == 0 {
-			msg = "binding shadows builtin"
+			msg = "function shadows builtin" if kind == .Def else "binding shadows builtin"
 		}
 		if c.shadow_policy == .Enforce || c.shadow_policy == .Strict_Enforce {
-			c_error(c, .Scope, offset, msg)
+			c_error(c, .Scope, offset, msg, eff)
 			return false
 		}
-		line, col := peg.offset_to_line_col(c.source, offset)
-		append(&c.warnings, Compile_Warning{message = msg, offset = offset, line = line, col = col})
+		c_warn(c, offset, msg, eff)
 		return true
 	}
 	// Contextual keyword: silent under Warn and Enforce, compile error under Strict_Enforce.
@@ -250,7 +304,7 @@ c_check_shadow :: proc(c: ^Checker, name: string, offset: int) -> bool {
 	if merr != nil || len(msg) == 0 {
 		msg = "binding shadows keyword"
 	}
-	c_error(c, .Scope, offset, msg)
+	c_error(c, .Scope, offset, msg, eff)
 	return false
 }
 
@@ -277,9 +331,8 @@ add_binding :: proc(
 		c_error_parts(c, .Scope, offset, "duplicate binding", "duplicate binding '", name, "'")
 		return -1, false
 	}
-	if !c_check_shadow(c, name, offset) {
-		return -1, false
-	}
+	_ = c_check_shadow(c, name, offset, kind, Span{lo = offset, hi = offset + len(name)})
+	// Keep the binding in scope even after a shadow error so later calls do not cascade into the shadowed builtin.
 	slot = c.next_slot
 	c.next_slot += 1
 	b := Binding{
@@ -844,6 +897,12 @@ intern_peg :: proc(c: ^Checker, body: string, body_lo: int) -> int {
 		c_error(c, .Memory, body_lo, "out of memory")
 		return -1
 	}
+	for w in compiled.warnings {
+		woff := body_lo + max(w.offset, 0)
+		msg := c_clone(c, w.message)
+		if msg == "" { msg = w.message }
+		c_warn(c, woff, msg, Span{file_id = c.cur_file_id, lo = woff, hi = woff})
+	}
 	return idx
 }
 
@@ -958,7 +1017,8 @@ bind_pattern_depth :: proc(c: ^Checker, pat: ^Pattern, depth: int, is_row: bool)
 			for i in 1 ..< len(names) {
 				nm := names[i]
 				if nm == "" { continue }
-				cap_off := regex_capture_name_offset(c.source, pat.offset, nm)
+				sf, _ := program_source_for(c.prog, pat.span)
+				cap_off := regex_capture_name_offset(sf.text, pat.offset, nm)
 				if slot, ok := bind_capture_name(c, nm, cap_off, is_row); ok {
 					append(&caps, Pattern_Capture{name = c_clone(c, nm), slot = slot})
 				} else {
@@ -1195,7 +1255,7 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 		}
 		if b, ok := lookup_binding(c, e.name); ok {
 			if b.kind == .Def {
-				c_error_parts(c, .Scope, e.offset, "function must be called", "function '", e.name, "' must be called")
+				c_error_span_parts(c, .Scope, e.span, "function must be called", "function '", e.name, "' must be called")
 				e.cat = .Value
 				return .Value
 			}
@@ -1207,10 +1267,10 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 			return b.cat
 		}
 		if lookup_hidden_row_binding(c, e.name) {
-			c_error_parts(c, .Scope, e.offset, "row variable out of scope",
+			c_error_span_parts(c, .Scope, e.span, "row variable out of scope",
 				"row variable '", e.name, "' is out of scope here (in group/limit/offset bodies, reference the group's 'into <rows>' sequence or rows[*])")
 		} else {
-			c_error_parts(c, .Scope, e.offset, "unknown identifier", "unknown identifier '", e.name, "'")
+			c_error_span_parts(c, .Scope, e.span, "unknown identifier", "unknown identifier '", e.name, "'")
 		}
 		e.cat = .Value
 		return .Value
@@ -1224,7 +1284,8 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 			c.prog.referenced_args = record_referenced(c, &c.referenced_args, e.name)
 			c.args_static_uses += 1
 		} else if sq_is_host_ident(e.base, .Sources) {
-			c.prog.referenced_sources = record_referenced(c, &c.referenced_sources, e.name)
+			src_span := Span{file_id = e.span.file_id, lo = e.base.span.lo, hi = e.span.hi}
+			record_referenced_source(c, e.name, src_span)
 			c.sources_static_uses += 1
 		}
 		check_field(c, e.base, e.name, e.offset + (1 if e.kind == .Member else 2))
@@ -1244,7 +1305,8 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 			c.prog.referenced_args = record_referenced(c, &c.referenced_args, e.lo.text)
 			c.args_static_uses += 1
 		} else if sq_is_host_ident(e.base, .Sources) && e.lo != nil && e.lo.kind == .String {
-			c.prog.referenced_sources = record_referenced(c, &c.referenced_sources, e.lo.text)
+			src_span := Span{file_id = e.span.file_id, lo = e.base.span.lo, hi = e.span.hi}
+			record_referenced_source(c, e.lo.text, src_span)
 			c.sources_static_uses += 1
 		}
 		if e.lo != nil && e.lo.kind == .String { check_field(c, e.base, e.lo.text, e.lo.offset) }
@@ -1331,7 +1393,11 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 				if len(e.args) != len(params) {
 					buf: [64]u8
 					want_s := fmt.bprintf(buf[:], "%d argument%s, got %d", len(params), "" if len(params) == 1 else "s", len(e.args))
-					c_error_parts(c, .Type, e.offset, "wrong number of arguments", "function '", e.call_name, "' expects ", want_s)
+					if _, is_b := builtin_lookup(e.call_name); is_b {
+						c_error_span_parts(c, .Type, e.span, "wrong number of arguments", "function '", e.call_name, "' expects ", want_s, " (note: user def shadows builtin '", e.call_name, "')")
+					} else {
+						c_error_span_parts(c, .Type, e.span, "wrong number of arguments", "function '", e.call_name, "' expects ", want_s)
+					}
 				}
 				map_idx := -1
 				multi_seq := false
@@ -1365,14 +1431,19 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 			}
 			return e.cat
 		}
-		c_error_parts(c, .Scope, e.offset, "variable is not a function", "'", e.call_name, "' is a variable, not a function")
+		c_error_span_parts(c, .Scope, e.span, "variable is not a function", "'", e.call_name, "' is a variable, not a function")
 		for arg in e.args { check_value_expr(c, arg) }
 		e.cat = .Value
 		return .Value
 	}
 	if c.cur_def_name != "" && e.call_name == c.cur_def_name {
-		c_error_parts(c, .Scope, e.offset, "def functions are non-recursive",
-			"def functions are non-recursive ('", e.call_name, "' cannot call itself)")
+		if _, is_b := builtin_lookup(e.call_name); is_b {
+			c_error_span_parts(c, .Scope, e.span, "def functions are non-recursive",
+				"def functions are non-recursive ('", e.call_name, "' cannot call itself; to call the shadowed builtin, rename this def)")
+		} else {
+			c_error_span_parts(c, .Scope, e.span, "def functions are non-recursive",
+				"def functions are non-recursive ('", e.call_name, "' cannot call itself)")
+		}
 		for arg in e.args { check_value_expr(c, arg) }
 		e.cat = .Value
 		return .Value
@@ -1396,7 +1467,7 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 			} else {
 				want_s = fmt.bprintf(buf[:], "%d to %d arguments, got %d", meta.min_args, meta.max_args, len(e.args))
 			}
-			c_error_parts(c, .Type, e.offset, "wrong number of arguments", "function '", e.call_name, "' expects ", want_s)
+			c_error_span_parts(c, .Type, e.span, "wrong number of arguments", "function '", e.call_name, "' expects ", want_s)
 		}
 		map_idx := -1
 		multi_seq := false
@@ -1415,15 +1486,45 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 		e.cat = .Sequence if map_idx >= 0 else meta.result
 		return e.cat
 	}
-	c_error_parts(c, .Scope, e.offset, "unknown function", "unknown function '", e.call_name, "'")
+	c_error_span_parts(c, .Scope, e.span, "unknown function", "unknown function '", e.call_name, "'")
 	for arg in e.args { check_value_expr(c, arg) }
 	e.cat = .Value
 	return .Value
 }
 
+@(private = "file")
+pattern_is_irrefutable :: proc(pat: ^Pattern) -> bool {
+	if pat == nil { return false }
+	#partial switch pat.kind {
+	case .Wildcard, .Bind:
+		return true
+	case .Or:
+		for alt in pat.alts {
+			if pattern_is_irrefutable(alt) { return true }
+		}
+	}
+	return false
+}
+
+@(private = "file")
+pattern_note_bool_cover :: proc(pat: ^Pattern, has_true, has_false, has_null: ^bool) {
+	if pat == nil { return }
+	#partial switch pat.kind {
+	case .Bool:
+		if pat.bool_val { has_true^ = true } else { has_false^ = true }
+	case .Null:
+		has_null^ = true
+	case .Or:
+		for alt in pat.alts {
+			pattern_note_bool_cover(alt, has_true, has_false, has_null)
+		}
+	}
+}
+
 @(private)
 check_match :: proc(c: ^Checker, e: ^Expr) {
 	check_value_expr(c, e.subject)
+	has_catchall, has_true, has_false, has_null := false, false, false, false
 	for &arm in e.arms {
 		if arm.pattern != nil && arm.pattern.kind == .Bind && c.shadow_policy != .Disabled && !c.suppress_shadow_warn {
 			if outer_b, ok := lookup_binding(c, arm.pattern.name); ok && outer_b.is_pattern_val {
@@ -1435,8 +1536,14 @@ check_match :: proc(c: ^Checker, e: ^Expr) {
 				if merr != nil || len(msg) == 0 {
 					msg = "match arm pattern binds a new variable rather than matching outer pattern"
 				}
-				line, col := peg.offset_to_line_col(c.source, arm.pattern.offset)
-				append(&c.warnings, Compile_Warning{message = msg, offset = arm.pattern.offset, line = line, col = col})
+				c_warn(c, arm.pattern.offset, msg, arm.pattern.span)
+			}
+		}
+		if !arm.has_guard {
+			if pattern_is_irrefutable(arm.pattern) {
+				has_catchall = true
+			} else {
+				pattern_note_bool_cover(arm.pattern, &has_true, &has_false, &has_null)
 			}
 		}
 		old := c.cur_scope
@@ -1447,6 +1554,13 @@ check_match :: proc(c: ^Checker, e: ^Expr) {
 		check_value_expr(c, arm.body)
 		arm.body_type = static_type(c, arm.body)
 		c.cur_scope = old
+	}
+	if !has_catchall {
+		subj_t := static_type(c, e.subject)
+		exhaustive_bool := subj_t != nil && subj_t.kind == .Bool && has_true && has_false && (!subj_t.nullable || has_null)
+		if !exhaustive_bool {
+			c_warn(c, e.offset, "non-exhaustive match expression (no matching arm returns absent)", e.span)
+		}
 	}
 }
 
@@ -1711,6 +1825,8 @@ check_decl :: proc(c: ^Checker, decl: ^Decl) -> bool {
 		return true
 	case .Shape:
 		return compile_shape_decl(c, decl)
+	case .Include:
+		return true
 	case .Def:
 		old := c.cur_scope
 		push_scope(c, .Def, old)

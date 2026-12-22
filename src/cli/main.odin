@@ -70,6 +70,9 @@ auto_pool_workers :: proc(opts_threads: int, input_bytes: i64) -> int {
 	if opts_threads > 0 || input_bytes <= 0 || input_bytes >= 24 << 20 {
 		return opts_threads
 	}
+	when ODIN_OS == .WASI {
+		return opts_threads
+	}
 	cores := host.effective_core_count()
 	if cores <= 2 {
 		return opts_threads

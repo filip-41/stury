@@ -68,6 +68,7 @@ FORMATS := [Spec]tape.Format{
 	.Parquet = {
 		name      = "parquet",
 		id        = ID,
+		facts     = {.Tag},
 		caps      = CAPS,
 		dups      = .Last,
 		bounds    = tape.zero_bounds,

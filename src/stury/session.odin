@@ -79,6 +79,7 @@ Session_Merge :: struct {
 	halt_msg:       string,
 	err_kind:       engine.Exec_Error,
 	err_query_kind: Query_Error,
+	err_not_string: bool,
 	has_last:       bool,
 	last_falsy:     bool,
 	has_last_rec:   bool,
@@ -175,12 +176,17 @@ Query_Session :: struct {
 	with_attrs:        bool,
 	seed:              u64,
 	sq_slurp:            bool,
-	sq_has_origin:       bool,
-	sq_source_file:   string,
-	sq_exec_src:      []u8,
-	sq_exec_finputs:  []engine.File_Input,
-	sq_exec_file_idx: int,
-	sq_exec_gen:      u64,
+	sq_source_file:      string,
+	sq_exec_gen:         u64,
+}
+
+@(private)
+Sq_Exec_Origin :: struct {
+	src:      []u8,
+	finputs:  []engine.File_Input,
+	file_idx: int,
+	gen:      u64,
+	active:   bool,
 }
 
 @(private)
@@ -229,6 +235,7 @@ Query_Worker :: struct {
 	max_ok_key:         Order_Key,
 	alloc:              runtime.Allocator,
 	err_query_kind:     Query_Error,
+	err_not_string:     bool,
 	sql_framed:         bool,
 	sql_reset_on_taint: bool,
 	sq_args:            query.Value,
@@ -237,6 +244,7 @@ Query_Worker :: struct {
 	sq_steps:           query.Step_Budget,
 	sq_doc_ext:         tape.Doc_Ext,
 	sq_src_lines:       tape.Line_Index,
+	sq_origin:          Sq_Exec_Origin,
 	sq_chunk_ptr:       rawptr,
 	sq_chunk_len:       int,
 	sq_chunk_gen:       u64,
@@ -428,7 +436,7 @@ session_clear_merge_err :: proc(s: ^Query_Session) {
 	m := &s.merge
 	if m.err_msg != "" { delete(m.err_msg, s.locked_alloc); m.err_msg = "" }
 	if m.halt_msg != "" { delete(m.halt_msg, s.locked_alloc); m.halt_msg = "" }
-	m.has_err, m.err_kind, m.err_query_kind, m.read_err, m.halt_code = false, .None, .None, nil, 0
+	m.has_err, m.err_kind, m.err_query_kind, m.err_not_string, m.read_err, m.halt_code = false, .None, .None, false, nil, 0
 }
 
 @(private)
@@ -462,9 +470,9 @@ session_discard_from :: proc(s: ^Query_Session, discard_file_idx: int, discard_f
 }
 
 @(private)
-session_set_merge_err_locked :: proc(s: ^Query_Session, key: Order_Key, ee: engine.Exec_Error, qkind: Query_Error, err_msg, halt_msg: string, has_halt: bool, halt_code: int) {
+session_set_merge_err_locked :: proc(s: ^Query_Session, key: Order_Key, ee: engine.Exec_Error, qkind: Query_Error, err_msg, halt_msg: string, has_halt: bool, halt_code: int, err_not_string := false) {
 	m := &s.merge
-	m.has_err, m.err_key, m.err_kind, m.err_query_kind = true, key, ee, qkind
+	m.has_err, m.err_key, m.err_kind, m.err_query_kind, m.err_not_string = true, key, ee, qkind, err_not_string
 	if m.err_msg != "" { delete(m.err_msg, s.locked_alloc); m.err_msg = "" }
 	if err_msg != "" { m.err_msg = strings.clone(err_msg, s.locked_alloc) }
 	if m.halt_msg != "" { delete(m.halt_msg, s.locked_alloc); m.halt_msg = "" }
@@ -492,7 +500,7 @@ session_merge_outcome :: proc(s: ^Query_Session, w: ^Query_Worker, key: Order_Ke
 	}
 	if w.cancelled { m.cancelled = true }
 	if ee != .None && ee != .Stopped && (!m.has_err || order_key_lt(key, m.err_key)) {
-		session_set_merge_err_locked(s, key, ee, w.err_query_kind, w.err_msg, w.halt_msg, w.has_halt, w.halt_code)
+		session_set_merge_err_locked(s, key, ee, w.err_query_kind, w.err_msg, w.halt_msg, w.has_halt, w.halt_code, w.err_not_string)
 	}
 }
 

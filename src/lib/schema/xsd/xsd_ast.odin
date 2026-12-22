@@ -89,9 +89,12 @@ Xsd_Attr :: struct {
 	doc_text:    string,
 	inline_type: ^Xsd_Simple_Type,
 	node:        tape.Node_Index,
-	use:         Xsd_Attr_Use,
-	has_default: bool,
-	has_fixed:   bool,
+	use:            Xsd_Attr_Use,
+	has_default:    bool,
+	has_fixed:      bool,
+	has_form:       bool,
+	form_qualified: bool,
+	from_global:    bool,
 }
 
 @(private)
@@ -186,8 +189,9 @@ Xsd_Group :: struct {
 
 @(private)
 Xsd_Schema :: struct {
-	target_namespace: string,
-	block_default:    Xsd_Deriv_Flags,
+	target_namespace:    string,
+	attr_form_qualified: bool,
+	block_default:       Xsd_Deriv_Flags,
 	final_default:    Xsd_Deriv_Flags,
 	elements:         [dynamic]^Xsd_Element,
 	complex_types:    [dynamic]^Xsd_Complex_Type,

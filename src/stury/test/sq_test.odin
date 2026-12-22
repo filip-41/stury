@@ -12,7 +12,7 @@ import "stury:formats/toml"
 import "stury:formats/xml"
 import "stury:formats/yaml"
 import "stury:host"
-import "stury:lib/core/bstury"
+import "stury:formats/bstury"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
@@ -1174,5 +1174,30 @@ sq_edit_options_target_spec_and_session_workers :: proc(t: ^testing.T) {
 		items, r := eval_sq_items(t, p_loc, transmute([]u8)rs_src, json.Spec.Json, {framing = .Seq})
 		defer delete(items); defer stury.query_result_destroy(&r)
 		assert_items_equal(t, items, {`2`, `2`})
+	}
+}
+
+@(test)
+sq_compile_source_name_and_err_span :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	span: stury.Sq_Span
+	p, err, msg := stury.sq_compile("let x = 1;\nunknown_fn(x)", {source_name = "demo.sq"}, err_span = &span)
+	testing.expect(t, p == nil && err == .Bad_Option)
+	defer if msg != "" { delete(msg) }
+	testing.expect_value(t, span.file_id, u32(0))
+	testing.expect_value(t, span.lo, 11)
+	testing.expect_value(t, span.hi, 24)
+	testing.expect(t, !strings.has_prefix(msg, "2:1:"), msg)
+
+	p2, err2, msg2 := stury.sq_compile("sources.cfg", {source_name = "refs.sq"})
+	testing.expect_value(t, err2, stury.Query_Error.None)
+	if msg2 != "" { delete(msg2) }
+	defer stury.sq_destroy(p2)
+	spans := stury.sq_referenced_source_spans(p2)
+	testing.expect_value(t, len(spans), 1)
+	if len(spans) == 1 {
+		nm, txt, ok := stury.sq_source_for(p2, spans[0])
+		testing.expect(t, ok && nm == "refs.sq" && txt == "sources.cfg")
+		testing.expect_value(t, txt[spans[0].lo:spans[0].hi], "sources.cfg")
 	}
 }

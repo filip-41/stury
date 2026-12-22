@@ -91,14 +91,11 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 		}
 		h.zero = zero
 	}
-	// The map grows in the read's allocator, and keeps the caller's for its owner.
-	if raw.allocator.procedure == nil {
-		raw.allocator = h.caller
-	}
-	held := raw.allocator
+	// The map grows in the read's allocator, and keeps `h.caller` for its owner (pre-populated maps from a
+	// different allocator were already migrated into `h.allocator` in `open_target_map`).
 	raw.allocator = h.allocator
 	_, slot, inserted, err := raw_map_entry(raw, m.map_info, &k, raw_data(h.zero))
-	raw.allocator = held
+	raw.allocator = h.caller
 	if err != nil || slot == nil {
 		free_block(h, owned, h.allocator)
 		return refuse_memory(h, s, t)

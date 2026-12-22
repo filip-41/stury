@@ -149,6 +149,7 @@ ci_record_tape_error :: proc(
 	no_snippet := false,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	suggestion := "",
 ) -> bool {
 	e, _ := engine.entry_of_spec(sp)
 	psrc := place_src if len(place_src) > 0 else src
@@ -173,6 +174,7 @@ ci_record_tape_error :: proc(
 		col        = col,
 		detail_key = detail_key,
 		message    = final_msg,
+		suggestion = suggestion,
 		snippet    = snippet,
 		exit_code  = EXIT_RUNTIME,
 	})
@@ -195,6 +197,7 @@ report_tape_error :: proc(
 	no_snippet := false,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	suggestion := "",
 ) -> bool {
 	if max_errors > 0 && errs_shown != nil {
 		if errs_shown^ >= max_errors {
@@ -207,7 +210,7 @@ report_tape_error :: proc(
 		errs_shown^ += 1
 	}
 	if ci_rep != nil {
-		return ci_record_tape_error(ci_rep, file, err, src, sp, place_src, place_off, lidx, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
+		return ci_record_tape_error(ci_rep, file, err, src, sp, place_src, place_off, lidx, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset, suggestion = suggestion)
 	}
 	_ = print_tape_error(stderr_w, file, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 	return true

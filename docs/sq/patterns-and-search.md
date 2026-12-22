@@ -209,4 +209,4 @@ Three companion builtins bridge structured views, plain text, and source provena
 }
 ```
 
-Text formats include 1-based `line` and `column`; binary formats (CBOR, MessagePack, `.bstury`) include byte `offset` and omit `line`/`column`. `file` is included when reading from a named file.
+Text formats include 1-based `line` and `column` (the key is `column`, not `col`); root nodes start after leading skipped whitespace or comments (`%skip` in `~peg`, matching JSON/YAML/TOML), while `raw(root)` covers the full input span. Synthetic values without an input span (including `k = lit` constants in `~peg`) return `absent` from `loc()`. Binary formats (CBOR, MessagePack, `.bstury`) include byte `offset` and omit `line`/`column`. `file` is included when reading from a named file.

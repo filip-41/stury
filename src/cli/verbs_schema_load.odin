@@ -536,6 +536,50 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 	return built, true, true, {}
 }
 
+// Returns true when XML bytes begin with a prolog containing `<!DOCTYPE ... [...]>` (an internal DTD subset).
+@(private, optimization_mode = "favor_size")
+has_internal_doctype_subset :: proc(data: []u8) -> bool {
+	s := string(data)
+	i := 3 if has_utf8_bom(data) else 0
+	is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+	}
+	for {
+		for i < len(s) && is_ws(s[i]) { i += 1 }
+		if i >= len(s) || s[i] != '<' { return false }
+		if strings.has_prefix(s[i:], "<?") {
+			end := strings.index(s[i + 2:], "?>")
+			if end < 0 { return false }
+			i += 4 + end
+			continue
+		}
+		if strings.has_prefix(s[i:], "<!--") {
+			end := strings.index(s[i + 4:], "-->")
+			if end < 0 { return false }
+			i += 7 + end
+			continue
+		}
+		if strings.has_prefix(s[i:], "<!DOCTYPE") && i + 9 < len(s) && is_ws(s[i + 9]) {
+			j, quote := i + 9, byte(0)
+			for j < len(s) {
+				c := s[j]
+				if quote != 0 {
+					if c == quote { quote = 0 }
+				} else if c == '"' || c == '\'' {
+					quote = c
+				} else if c == '[' {
+					return true
+				} else if c == '>' {
+					return false
+				}
+				j += 1
+			}
+			return false
+		}
+		return false
+	}
+}
+
 // Sniffs XML/stdin schema bytes to distinguish W3C XSD (`<*:schema ... http://www.w3.org/2001/XMLSchema ...>`),
 // an XML document with an internal DTD subset (`<!DOCTYPE ... [...]>`), or standalone DTD declarations
 // (`<!ELEMENT` / `<!ATTLIST` / `<!ENTITY` / `<!NOTATION`).

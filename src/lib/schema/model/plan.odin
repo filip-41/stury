@@ -299,6 +299,12 @@ compile_type_node :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info) -> i32 {
 		b.nodes[idx].kind, b.nodes[idx].key_node, b.nodes[idx].child = .Map, kn, vn
 	case ^runtime.Type_Info_Enum: eidx := compile_enum(b, ti, v^); b.nodes[idx].kind, b.nodes[idx].enum_idx = .Enum, eidx
 	case ^runtime.Type_Info_Bit_Set:
+		if v.underlying != nil {
+			if iv, is_int := runtime.type_info_base(v.underlying).variant.(^runtime.Type_Info_Integer); is_int && !typed.is_platform_int(iv) {
+				b.err = Model_Error{kind = .Unsupported, want = {ti.id, "bit_set"}}
+				return idx
+			}
+		}
 		tn.kind, tn.bit_lower, tn.count = .Bit_Set, v.lower, int(v.upper - v.lower + 1)
 		if e, is_enum := runtime.type_info_base(v.elem).variant.(^runtime.Type_Info_Enum); is_enum { b.nodes[idx].enum_idx = compile_enum(b, v.elem, e^) }
 	case ^runtime.Type_Info_Union:

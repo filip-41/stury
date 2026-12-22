@@ -139,7 +139,7 @@ keep_scopes :: proc(doc: ^tape.Document, whole: bool) -> (err: tape.Error) {
 	}
 	kept := tape.Markup_Ext{scopes = scopes, uris = uris[:d], uri_text = text[:], dtd = dtd, whole = whole}
 	ext := tape.ext_make({held = held, origin = origin, format = kept}, alloc) or_return
-	free(doc.ext, alloc)
+	tape.destroy_ext(doc.ext, alloc)
 	doc.ext = ext
 	return nil
 }
@@ -175,6 +175,9 @@ expanded_demand :: proc "contextless" (d: ^tape.Demand) -> bool {
 @(private)
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {
 	if at == tape.ROOT {
+		if len(doc.nodes) == 0 || (doc.root_close == 0 && (len(doc.src) > 0 || doc.flags & {.Cut, .Stopped} != {})) || doc.root_close > u64(len(doc.src)) {
+			return 0, false
+		}
 		return doc.root_close, true
 	}
 	if .Held in doc.flags {

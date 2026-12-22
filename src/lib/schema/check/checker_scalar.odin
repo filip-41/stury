@@ -358,6 +358,11 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 			}
 		}
 		if non_finite {
+			if nf_num.kind != .Float {
+				if parsed, ok := spell.number_nonfinite(num_text); ok {
+					nf_num = parsed
+				}
+			}
 			fv := transmute(f64)nf_num.bits
 			is_pos_inf := nf_num.kind == .Float && math.is_inf(fv, 1)
 			is_neg_inf := nf_num.kind == .Float && math.is_inf(fv, -1)

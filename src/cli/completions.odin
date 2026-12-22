@@ -234,6 +234,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Schema, check, baselines & CI reporting
 	{"filter",          "",  "Statically check filter against --schema", .Any, {.Check}, .Modes, "<expr>", false, false},
 	{"canonical-jcs",   "",  "Validate strict RFC 8785 canonical JSON (JCS)", .None, {.Check}, .Checks_CI, "", false, false},
+	{"warn",            "",  "Emit HTML parse errors as warnings and exit 0", .None, {.Check}, .Checks_CI, "", false, false},
 	{"schema",          "",  "Schema file (JSON Schema, SQL DDL, XSD, DTD)", .File, {.Root, .Check, .Fmt, .Merge}, .Checks_CI, "", false, false},
 	{"table",           "",  "Select SQL DDL schema table name", .Any, {.Root, .Check, .Fmt, .Schema_Diff, .Sample, .Odin}, .Checks_CI, "<name>", false, false},
 	{"schema-ref",      "",  "Base directory for external schema references", .Dir, SC_SCHEMA_OPTS + {.Serve, .Merge}, .Checks_CI, "", false, false},
@@ -286,6 +287,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"ranges",          "",  "Record observed numeric and string bounds", .None, {.Diff, .Schema_Diff, .Infer}, .Modes, "", false, false},
 	{"seed",            "",  "Deterministic RNG seed", .Any, {.Root, .Sample}, .Query, "<N>", false, false},
 	{"count",           "",  "Number of samples to generate", .Any, {.Sample}, .Modes, "<N>", false, false},
+	{"depth",           "",  "Maximum sample nesting depth (1..32, default 8)", .Any, {.Sample}, .Modes, "<N>", false, false},
 	{"invalid",         "",  "Generate schema-violating samples", .None, {.Sample}, .Modes, "", false, false},
 	{"comments",        "",  "Emit schema descriptions as comments", .None, {.Sample}, .Modes, "", false, false},
 	{"package",         "",  "Generated Odin package name", .Any, {.Odin}, .Modes, "<name>", false, false},

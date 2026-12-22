@@ -130,8 +130,8 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Library version.
-	testing.expect_value(t, capi.STURY_VERSION, "0.5.0")
-	testing.expect_value(t, string(capi.stury_version()), "0.5.0")
+	testing.expect_value(t, capi.STURY_VERSION, "0.5.1")
+	testing.expect_value(t, string(capi.stury_version()), "0.5.1")
 
 	a := test_arena(t)
 	capi.stury_arena_reset(a)
@@ -157,6 +157,12 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 		{"tf", u32(engine.Format_Id.Hcl)},
 		{"tfvars", u32(engine.Format_Id.Hcl)},
 		{"hcl2", u32(engine.Format_Id.Hcl)},
+		{"properties", u32(engine.Format_Id.Properties)},
+		{"props", u32(engine.Format_Id.Properties)},
+		{"java-properties", u32(engine.Format_Id.Properties)},
+		{"lua", u32(engine.Format_Id.Lua)},
+		{"lua5.4", u32(engine.Format_Id.Lua)},
+		{"lua-config", u32(engine.Format_Id.Lua)},
 		{"ini", u32(engine.Format_Id.Ini)},
 		{"cfg", u32(engine.Format_Id.Ini)},
 		{"nope", capi.FORMAT_UNKNOWN},
@@ -179,6 +185,10 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 		{"prod.tfvars", u32(engine.Format_Id.Hcl)},
 		{"nomad.hcl", u32(engine.Format_Id.Hcl)},
 		{"main.tf.zst", u32(engine.Format_Id.Hcl)},
+		{"app.properties", u32(engine.Format_Id.Properties)},
+		{"app.properties.gz", u32(engine.Format_Id.Properties)},
+		{"config.lua", u32(engine.Format_Id.Lua)},
+		{"config.lua.zst", u32(engine.Format_Id.Lua)},
 		{"app.ini", u32(engine.Format_Id.Ini)},
 		{"service.cfg.gz", u32(engine.Format_Id.Ini)},
 		{"noext", capi.FORMAT_UNKNOWN},
@@ -192,6 +202,8 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 		{`{"hello":1}`, u32(engine.Format_Id.Json)},
 		{`<r><a/></r>`, u32(engine.Format_Id.Xml)},
 		{"---\nname: ada\n", u32(engine.Format_Id.Yaml)},
+		{"name: ada\nport: 8080\n", u32(engine.Format_Id.Yaml)},
+		{"- one\n- two\n", u32(engine.Format_Id.Yaml)},
 		{"<!DOCTYPE html><html><body><p>ok</p></body></html>", u32(engine.Format_Id.Html)},
 	}) {
 		p, n := c_slice(tc.s)
@@ -207,6 +219,8 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	for tc in ([?]Config_Fmt{
 		{capi.STURY_FORMAT_DOTENV, .Dotenv, "export APP_ENV=prod\nPORT=8080\n"},
 		{capi.STURY_FORMAT_HCL, .Hcl, "resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n}\n"},
+		{capi.STURY_FORMAT_PROPERTIES, .Properties, "! app config\nserver.host = localhost\nserver.port: 8080\n"},
+		{capi.STURY_FORMAT_LUA, .Lua, "-- lua config\nreturn {\n  host = 'localhost',\n  port = 8080,\n}\n"},
 		{capi.STURY_FORMAT_INI, .Ini, "; header\n[server]\nport = 8080\n"},
 	}) {
 		testing.expect_value(t, tc.c_id, u32(tc.id))
@@ -1653,4 +1667,82 @@ capi_sq_query_and_overlay :: proc(t: ^testing.T) {
 	jq_prog := test_query_compile(t, a, ".", capi.STURY_QUERY_JQ)
 	defer capi.stury_query_free(jq_prog)
 	testing.expect_value(t, capi.stury_overlay_apply_sq(a, ov, jq_prog, nil).code, capi.Err_Code.Invalid_Arg)
+}
+
+@(test)
+capi_null_zero_buffer_contract :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a := test_arena(t)
+	defer capi.stury_arena_free(a)
+
+	sc := test_schema_compile(t, a, `{"type":"object"}`)
+	defer capi.stury_schema_free(sc)
+
+	jq_prog := test_query_compile(t, a, ".", capi.STURY_QUERY_JQ)
+	defer capi.stury_query_free(jq_prog)
+	jp_prog := test_query_compile(t, a, "$", capi.STURY_QUERY_JSONPATH)
+	defer capi.stury_query_free(jp_prog)
+	xp_prog := test_query_compile(t, a, "/", capi.STURY_QUERY_XPATH)
+	defer capi.stury_query_free(xp_prog)
+	sq_prog := test_query_compile(t, a, "input", capi.STURY_QUERY_SQ)
+	defer capi.stury_query_free(sq_prog)
+	sql_no_main := test_query_compile(t, a, "SELECT 1 AS x", capi.STURY_QUERY_SQL)
+	defer capi.stury_query_free(sql_no_main)
+
+	doc: ^tape.Document
+	out_p: [^]u8
+	out_n: c.size_t
+	valid: bool
+	sc_out: ^schema_pkg.Compiled
+	q_out: ^capi.Query_Handle
+	dict_out: ^engine.Zstd_Dict
+
+	Case :: struct {
+		name: string,
+		code: capi.Err_Code,
+	}
+
+	noop_emit :: proc "c" (_: rawptr, _: [^]u8, _: c.size_t) -> bool { return true }
+	noop_el :: proc "c" (_: rawptr, el: ^engine.Html_Rewriter_Element) -> bool {
+		return capi.stury_html_el_insert(el, capi.STURY_HTML_POS_BEFORE, nil, 0, false).code == .Ok
+	}
+	noop_text :: proc "c" (_: rawptr, _: ^engine.Html_Rewriter_Text) -> bool { return true }
+
+	rw: ^capi.C_Html_Rewriter
+	testing.expect_value(t, capi.stury_html_rewriter_new(a, nil, noop_emit, nil, &rw).code, capi.Err_Code.Ok)
+	defer capi.stury_html_rewriter_free(rw)
+
+	cases := [?]Case{
+		{"validate",             capi.stury_validate(a, nil, 0, capi.STURY_FORMAT_JSON, nil).code},
+		{"build",                capi.stury_build(a, nil, 0, capi.STURY_FORMAT_JSON, nil, &doc).code},
+		{"inspect",              capi.stury_inspect(a, nil, 0, capi.STURY_FORMAT_JSON, nil, &out_p, &out_n).code},
+		{"fmt_range",            capi.stury_fmt_range(a, nil, 0, capi.STURY_FORMAT_JSON, 1, 1, 1, 1, nil, nil, &out_p, &out_n).code},
+		{"schema_compile",       capi.stury_schema_compile(a, nil, 0, capi.STURY_SCHEMA_JSON, &sc_out).code},
+		{"schema_check",         capi.stury_schema_check(a, sc, nil, 0, capi.STURY_FORMAT_JSON, nil, 0, &valid, nil, nil).code},
+		{"query_compile_jq",     capi.stury_query_compile(a, nil, 0, capi.STURY_QUERY_JQ, &q_out).code},
+		{"query_eval_jq",        capi.stury_query_eval(a, jq_prog, nil, 0, capi.STURY_FORMAT_JSON, nil, nil, nil).code},
+		{"query_eval_jsonpath",  capi.stury_query_eval(a, jp_prog, nil, 0, capi.STURY_FORMAT_JSON, nil, nil, nil).code},
+		{"query_eval_xpath",     capi.stury_query_eval(a, xp_prog, nil, 0, capi.STURY_FORMAT_XML, nil, nil, nil).code},
+		{"query_eval_sq",        capi.stury_query_eval(a, sq_prog, nil, 0, capi.STURY_FORMAT_JSON, nil, nil, nil).code},
+		{"query_eval_sql_json",  capi.stury_query_eval(a, sql_no_main, nil, 0, capi.STURY_FORMAT_JSON, nil, nil, nil).code},
+		{"zstd_dict_new",        capi.stury_zstd_dict_new(nil, 0, &dict_out).code},
+		{"zstd_compress",        capi.stury_zstd_compress(a, nil, 0, 0, nil, &out_p, &out_n).code},
+		{"zstd_decompress",      capi.stury_zstd_decompress(a, nil, 0, nil, nil, &out_p, &out_n).code},
+		{"html_on_element",      capi.stury_html_rewriter_on_element(a, rw, nil, 0, noop_el, nil).code},
+		{"html_on_text",         capi.stury_html_rewriter_on_text(a, rw, nil, 0, noop_text, nil).code},
+	}
+	for tc in cases {
+		testing.expectf(t, tc.code == .Invalid_Arg, "%s: expected Invalid_Arg, got %v", tc.name, tc.code)
+	}
+
+	// SQL exception: (NULL, 0, FORMAT_UNKNOWN) succeeds when main input is unused.
+	testing.expect_value(t, capi.stury_query_eval(a, sql_no_main, nil, 0, capi.FORMAT_UNKNOWN, nil, noop_emit, nil).code, capi.Err_Code.Ok)
+
+	// HTML rewriter optional (NULL, 0) chunk & insert content succeed.
+	div_sel, div_n := c_slice("div")
+	testing.expect_value(t, capi.stury_html_rewriter_on_element(a, rw, div_sel, div_n, noop_el, nil).code, capi.Err_Code.Ok)
+	testing.expect_value(t, capi.stury_html_rewriter_write(a, rw, nil, 0).code, capi.Err_Code.Ok)
+	html_in, html_n := c_slice("<div>ok</div>")
+	testing.expect_value(t, capi.stury_html_rewriter_write(a, rw, html_in, html_n).code, capi.Err_Code.Ok)
+	testing.expect_value(t, capi.stury_html_rewriter_end(a, rw).code, capi.Err_Code.Ok)
 }

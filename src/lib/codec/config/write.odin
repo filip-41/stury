@@ -16,35 +16,39 @@ put_str :: #force_inline proc(out: ^write.Out, s: string) {
 }
 
 @(private = "file")
-effective_comment_prefix :: #force_inline proc "contextless" (doc: ^tape.Document, f: tape.Fact, preserve_semi: bool) -> u8 {
-	if preserve_semi && doc != nil && .Held not_in doc.flags && tape.fact_lead(f.spelling) > 0 && f.lo < u64(len(doc.src)) && doc.src[f.lo] == ';' {
-		return ';'
+effective_comment_prefix :: #force_inline proc "contextless" (doc: ^tape.Document, f: tape.Fact, preserve_semi: bool, prefix: string, alt_prefix: u8, alt_buf: ^[1]u8) -> string {
+	alt := alt_prefix if alt_prefix != 0 else (u8(';') if preserve_semi else u8(0))
+	if alt != 0 && doc != nil && .Held not_in doc.flags && tape.fact_lead(f.spelling) > 0 && f.lo < u64(len(doc.src)) && doc.src[f.lo] == alt {
+		alt_buf[0] = alt
+		return string(alt_buf[:])
 	}
-	return '#'
+	return prefix if len(prefix) > 0 else "#"
 }
 
 // Writes comment facts of `KIND` (default `.Comment`, or `.Comment_Foot`) attached to `node`, each ending with `\n`.
 // Returns true if at least one comment line was emitted.
-write_comments :: #force_inline proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, indent: string, kind: tape.Fact_Kind = .Comment, preserve_semi := false) -> (wrote: bool) {
+write_comments :: #force_inline proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, indent: string, kind: tape.Fact_Kind = .Comment, preserve_semi := false, prefix := "#", alt_prefix: u8 = 0) -> (wrote: bool) {
 	if kind not_in w.doc.present {
 		return false
 	}
+	alt_buf: [1]u8
 	for f in tape.facts_of(w.doc, node) {
 		if f.kind != kind {
 			continue
 		}
-		write_comment_body(w.doc, f, out, indent, effective_comment_prefix(w.doc, f, preserve_semi))
+		write_comment_body(w.doc, f, out, indent, effective_comment_prefix(w.doc, f, preserve_semi, prefix, alt_prefix, &alt_buf))
 		wrote = true
 	}
 	return wrote
 }
 
-// Writes the first single-line `.Comment_Inline` fact attached to `node` as ` # body`, if present.
+// Writes the first single-line `.Comment_Inline` fact attached to `node` as ` <prefix> body`, if present.
 // Any multi-line or extra `.Comment_Inline` fact that cannot be placed inline is recorded in `w.dropped`.
-write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, preserve_semi := false) -> (wrote: bool) {
+write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, preserve_semi := false, prefix := "#", alt_prefix: u8 = 0) -> (wrote: bool) {
 	if .Comment_Inline not_in w.doc.present {
 		return false
 	}
+	alt_buf: [1]u8
 	for f in tape.facts_of(w.doc, node) {
 		if f.kind != .Comment_Inline {
 			continue
@@ -55,7 +59,7 @@ write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_In
 			continue
 		}
 		write.put_byte(out, ' ')
-		write.put_byte(out, effective_comment_prefix(w.doc, f, preserve_semi))
+		put_str(out, effective_comment_prefix(w.doc, f, preserve_semi, prefix, alt_prefix, &alt_buf))
 		if len(body) > 0 && body[0] != ' ' && body[0] != '\t' {
 			write.put_byte(out, ' ')
 		}
@@ -66,14 +70,14 @@ write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_In
 }
 
 @(private = "file")
-write_comment_body :: proc(doc: ^tape.Document, f: tape.Fact, out: ^write.Out, indent: string, prefix: u8) {
+write_comment_body :: proc(doc: ^tape.Document, f: tape.Fact, out: ^write.Out, indent: string, prefix: string) {
 	rem := tape.fact_body(doc, f)
 	for {
 		seg, rest, more := write.next_comment_line(rem)
 		if len(indent) > 0 {
 			put_str(out, indent)
 		}
-		write.put_byte(out, prefix)
+		put_str(out, prefix)
 		if len(seg) > 0 && seg[0] != ' ' && seg[0] != '\t' {
 			write.put_byte(out, ' ')
 		}
@@ -212,7 +216,7 @@ append_double_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool, escape_h
 }
 
 // Formats rune `r` as `\uXXXX`, `\UXXXXXXXX` (when `hcl` is true), or UTF-16 surrogate pair `\uXXXX\uYYYY`.
-@(private = "file", cold)
+@(cold)
 unicode_escape_bytes :: #force_no_inline proc "contextless" (r: rune, buf: ^[12]u8, hcl := false) -> []u8 #no_bounds_check {
 	cp := u32(r)
 	if cp <= 0xFFFF {
@@ -360,4 +364,79 @@ write_hcl_raw_quoted_ascii :: proc(out: ^write.Out, raw: string) #no_bounds_chec
 	if seg < n {
 		write.put(out, raw_b[seg:])
 	}
+}
+
+// Buffered member entry for sorted object writers whose decoded keys may live in `w.scratch`.
+Member_Item :: struct {
+	val_node: tape.Node_Index,
+	name:     string,
+	buf_lo:   u32,
+	buf_n:    u32,
+	buffered: bool,
+	exported: bool,
+}
+
+@(require_results)
+copy_scratch_key :: #force_inline proc(w: ^write.Tree, key_buf: ^[dynamic]u8, kname: string, allocator: runtime.Allocator) -> (safe: string, err: runtime.Allocator_Error) {
+	if !write.in_scratch(w, kname) {
+		return kname, nil
+	}
+	if key_buf.allocator.procedure == nil {
+		key_buf.allocator = allocator
+	}
+	clear(key_buf)
+	append(key_buf, kname) or_return
+	return string(key_buf^[:]), nil
+}
+
+@(require_results)
+push_member_item :: #force_inline proc(
+	w: ^write.Tree,
+	items: ^[dynamic]Member_Item,
+	key_buf: ^[dynamic]u8,
+	vn: tape.Node_Index,
+	kname: string,
+	allocator: runtime.Allocator,
+	exported := false,
+) -> write.Error {
+	item := Member_Item{val_node = vn, exported = exported}
+	if write.in_scratch(w, kname) {
+		if key_buf.allocator.procedure == nil {
+			key_buf.allocator = allocator
+		}
+		item.buf_lo = u32(len(key_buf^))
+		item.buf_n = u32(len(kname))
+		item.buffered = true
+		append(key_buf, kname) or_return
+	} else {
+		item.name = kname
+	}
+	append(items, item) or_return
+	return nil
+}
+
+resolve_member_items :: proc "contextless" (items: []Member_Item, key_buf: []u8) {
+	for &it in items {
+		if it.buffered {
+			it.name = string(key_buf[it.buf_lo:][:it.buf_n])
+		}
+	}
+}
+
+@(require_results)
+read_table_key :: #force_inline proc(w: ^write.Tree, c: tape.Children, kn, root: tape.Node_Index) -> (kname: string, ref_node: tape.Node_Index, err: write.Error) {
+	ref_node = kn if kn != tape.NO_NODE else root
+	kok: bool
+	if kn == tape.NO_NODE {
+		kname, kok = write.text_of_token(w, tape.cell_key(w.reader, c))
+	} else {
+		if w.doc.nodes[kn].kind > .Plain {
+			return "", ref_node, write.Refused{kn, .No_Spelling}
+		}
+		kname, kok = write.text_of(w, kn)
+	}
+	if !kok {
+		return "", ref_node, w.err if w.err != nil else write.Refused{ref_node, .No_Spelling}
+	}
+	return kname, ref_node, nil
 }

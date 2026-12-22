@@ -12,7 +12,7 @@ import "stury:lib/schema/model"
 // Duplicate keys are refused by the TOML walk.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Toml_1_1, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	lax := opts.budget.steps != 0
+	lax := opts.budget.steps != 0 || opts.budget.nodes != 0
 	switch spec {
 	case .Toml_1_0: return check_as(src, plan, .Toml_1_0, true, opts, sink, allocator) if lax else check_as(src, plan, .Toml_1_0, false, opts, sink, allocator)
 	case .Toml_1_1: return check_as(src, plan, .Toml_1_1, true, opts, sink, allocator) if lax else check_as(src, plan, .Toml_1_1, false, opts, sink, allocator)
@@ -24,9 +24,7 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.To
 check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, $LAX: bool, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
 	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, seed = opts.seed}
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^schema_check.Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		o := opts
-		o.budget.nodes = 0
-		return walk_text(src, S, LAX, o, h, regs, a, ctx, schema_check.checker_hook)
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, schema_check.checker_hook)
 	}
 	build_last :: proc(src: []u8, opts: Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
 		return build(src, S, opts, a)
@@ -50,7 +48,7 @@ load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
 ) -> model.Error {
-	lax := opts.budget.steps != 0
+	lax := opts.budget.steps != 0 || opts.budget.nodes != 0
 	switch spec {
 	case .Toml_1_0: return load_run(mv, src, out, .Toml_1_0, true, sink, opts, allocator) if lax else load_run(mv, src, out, .Toml_1_0, false, sink, opts, allocator)
 	case .Toml_1_1: return load_run(mv, src, out, .Toml_1_1, true, sink, opts, allocator) if lax else load_run(mv, src, out, .Toml_1_1, false, sink, opts, allocator)
@@ -66,9 +64,7 @@ load_run :: #force_no_inline proc(
 	build_fb :: proc(src: []u8, opts: Options, a: runtime.Allocator) -> (tape.Document, tape.Error) { return build(src, S, opts, a) }
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^model.Stream_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		on :: #force_inline proc "contextless" (h: ^model.Stream_Loader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) { return model.loader_hook(h, s, t, number_value) }
-		o := opts
-		o.budget.nodes = 0
-		return walk_text(src, S, LAX, o, h, regs, a, ctx, on)
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
 	}
 	return model.load_stream_checked(mv, src, &FORMATS[S], out, sink, opts, allocator, model.Stream_Loader, walk, build_fb)
 }

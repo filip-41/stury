@@ -251,7 +251,7 @@ hold_spans :: proc(h: ^Scanner, doc: ^tape.Document) -> runtime.Allocator_Error 
 	from := doc.ext^ if doc.ext != nil else {}
 	from.held = h.held[:]
 	ext := tape.ext_make(from, doc.allocator) or_return
-	free(doc.ext, doc.allocator)
+	tape.destroy_ext(doc.ext, doc.allocator)
 	doc.ext = ext
 	doc.flags += {.Held}
 	return nil

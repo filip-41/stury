@@ -10,6 +10,35 @@ import "stury:lib/ops/edit"
 // YAML edit frozen-node detection, container item indexing, and line/indent/comment layout helpers.
 
 @(private)
+yaml_style_spec :: proc "contextless" (cx: ^Cx) -> edit.Style_Spec {
+	return {
+		syntax          = {.Hash_Comments, .Quote_Styles, .Align_Colon, .Value_Splice},
+		yaml_rules      = true,
+		indent_override = cx.opts.indent,
+	}
+}
+
+@(private)
+yaml_probe_style :: proc(cx: ^Cx, c: u32, items_empty: bool) -> edit.Sibling_Style {
+	probe_c := tape.Node_Index(c)
+	probe_lo, probe_hi := cx.hi[c], cx.hi[c]
+	if items_empty && cx.parent[c] != u32(tape.NO_NODE) {
+		probe_c = tape.Node_Index(cx.parent[c])
+		probe_lo, probe_hi = cx.lo[c], cx.hi[c]
+	}
+	return edit.probe_sibling_style(cx.doc, yaml_style_spec(cx), probe_c, nil, nil, probe_lo, probe_hi, cx.a)
+}
+
+@(private)
+yaml_quote_to_style :: proc "contextless" (q: edit.Quote_Style) -> tape.Style {
+	#partial switch q {
+	case .Single: return .Single
+	case .Double: return .Double
+	}
+	return .None
+}
+
+@(private)
 mark_deleted_items :: proc(cx: ^Cx, items: []Item, d: ^edit.Container_Delta, removed: []bool, is_obj: bool) -> edit.Error {
 	if is_obj && len(d.deleted_keys) > 0 {
 		del_set := make(map[string]struct{}, len(d.deleted_keys), cx.a) or_return

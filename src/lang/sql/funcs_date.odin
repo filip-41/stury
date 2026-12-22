@@ -3,10 +3,11 @@ package sql
 import "core:fmt"
 import "core:strings"
 import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // Built-in ISO-8601 date/time SQL functions (`DATE`, `DATE_PART`, `DATE_TRUNC`,
-// `DATE_DIFF`, `STRFTIME`, `EPOCH_SECONDS`, `TO_TIMESTAMP`), zero OS calls.
+// `DATE_DIFF`, `DATE_ADD`, `DATE_SUB`, `STRFTIME`, `EPOCH_SECONDS`, `TO_TIMESTAMP`), zero OS calls.
 
 // Extracts an explicit trailing `±HH:MM` timezone offset from an ISO-8601 string,
 // returning `(offset_seconds, raw_suffix, true)` when present (and `0, "", false` for `Z` or local).
@@ -115,8 +116,10 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if query.type_of(uv) != .String || query.type_of(av) != .String || query.type_of(bv) != .String {
 			return ec_fail(ec, .Failed, "DATE_DIFF expects (unit, start_iso8601, end_iso8601)")
 		}
-		sa, oka := query.parse_iso8601_utc_sec(query.text_of(av))
-		sb, okb := query.parse_iso8601_utc_sec(query.text_of(bv))
+		raw_a := query.text_of(av)
+		raw_b := query.text_of(bv)
+		sa, oka := query.parse_iso8601_utc_sec(raw_a)
+		sb, okb := query.parse_iso8601_utc_sec(raw_b)
 		if !oka || !okb {
 			return ec_fail(ec, .Failed, "invalid ISO-8601 date/timestamp string")
 		}
@@ -129,22 +132,58 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			return query.int_value(diff / 60), true
 		case ascii_eq_fold(unit, "hour"), ascii_eq_fold(unit, "hours"):
 			return query.int_value(diff / 3600), true
+		}
+		tza, _, has_tza := extract_iso_tz_offset(raw_a)
+		tzb, _, has_tzb := extract_iso_tz_offset(raw_b)
+		eff_a := sa + tza if has_tza else sa
+		eff_b := sb + tzb if has_tzb else sb
+		switch {
 		case ascii_eq_fold(unit, "day"), ascii_eq_fold(unit, "days"):
-			return query.int_value(diff / 86400), true
+			da, _ := spell.split_utc_days(eff_a)
+			db, _ := spell.split_utc_days(eff_b)
+			return query.int_value(db - da), true
 		case ascii_eq_fold(unit, "week"), ascii_eq_fold(unit, "weeks"):
-			return query.int_value(diff / (86400 * 7)), true
+			da, _ := spell.split_utc_days(eff_a)
+			db, _ := spell.split_utc_days(eff_b)
+			return query.int_value((db - da) / 7), true
 		case ascii_eq_fold(unit, "month"), ascii_eq_fold(unit, "months"):
-			ya, _ := query.date_part_sec(sa, "year")
-			ma, _ := query.date_part_sec(sa, "month")
-			yb, _ := query.date_part_sec(sb, "year")
-			mb, _ := query.date_part_sec(sb, "month")
+			ya, _ := query.date_part_sec(eff_a, "year")
+			ma, _ := query.date_part_sec(eff_a, "month")
+			yb, _ := query.date_part_sec(eff_b, "year")
+			mb, _ := query.date_part_sec(eff_b, "month")
 			return query.int_value((yb - ya) * 12 + (mb - ma)), true
 		case ascii_eq_fold(unit, "year"), ascii_eq_fold(unit, "years"):
-			ya, _ := query.date_part_sec(sa, "year")
-			yb, _ := query.date_part_sec(sb, "year")
+			ya, _ := query.date_part_sec(eff_a, "year")
+			yb, _ := query.date_part_sec(eff_b, "year")
 			return query.int_value(yb - ya), true
 		}
 		return ec_fail(ec, .Failed, "unsupported DATE_DIFF unit (supported: year, month, week, day, hour, minute, second)")
+
+	case .Date_Add, .Date_Sub:
+		lv, ok1 := eval_expr(ec, e.list[0])
+		if !ok1 { return query.ABSENT, false }
+		defer query.release(h, lv)
+		if is_sql_null(lv) { return query.NULL, true }
+		sign: i64 = 1 if e.func_kind == .Date_Add else -1
+		if e.list[1].kind == .Interval {
+			iv := e.list[1].interval
+			if sign < 0 && iv.amount == min(i64) {
+				return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+			}
+			return eval_temporal_add_interval(ec, lv, iv.amount * sign, iv.unit)
+		}
+		rv, ok2 := eval_expr(ec, e.list[1])
+		if !ok2 { return query.ABSENT, false }
+		defer query.release(h, rv)
+		if is_sql_null(rv) { return query.NULL, true }
+		if query.type_of(rv) == .Number && query.is_integer(rv) {
+			days, dok := query.as_i64(rv)
+			if !dok || (sign < 0 && days == min(i64)) {
+				return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+			}
+			return eval_temporal_add_interval(ec, lv, days * sign, .Day)
+		}
+		return ec_fail(ec, .Failed, "DATE_ADD/DATE_SUB expects (date_or_timestamp, INTERVAL ... | integer_days)")
 
 	case .Strftime:
 		av, ok1 := eval_expr(ec, e.list[0])
@@ -201,7 +240,13 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			case 'u': fmt.sbprintf(&sb, "%d", iso_dw)
 			case 'j': fmt.sbprintf(&sb, "%03d", dj)
 			case 's': fmt.sbprintf(&sb, "%d", sec)
-			case 'z': strings.write_string(&sb, tz_suf if has_off else "+0000")
+			case 'z':
+				if has_off {
+					strings.write_string(&sb, tz_suf[:3])
+					strings.write_string(&sb, tz_suf[4:])
+				} else {
+					strings.write_string(&sb, "+0000")
+				}
 			case:
 				strings.write_byte(&sb, '%')
 				strings.write_byte(&sb, fmt_s[i])
@@ -253,4 +298,104 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return out, true
 	}
 	return ec_fail(ec, .Failed, "unexpected function call")
+}
+
+@(private)
+eval_temporal_add_interval :: proc(ec: ^Eval_Ctx, base: query.Value, amount: i64, unit: Interval_Unit) -> (query.Value, bool) {
+	h := ec.h
+	if query.type_of(base) != .String {
+		return ec_fail(ec, .Failed, "DATE_ADD/DATE_SUB and INTERVAL arithmetic require an ISO-8601 date/timestamp string")
+	}
+	raw := query.text_of(base)
+	sec, dok := query.parse_iso8601_utc_sec(raw)
+	if !dok || sec < spell.MIN_YEAR0_SEC || sec > spell.MAX_YEAR9999_SEC {
+		return ec_fail(ec, .Failed, "invalid ISO-8601 date/timestamp string")
+	}
+	in_dk := query.value_date_kind(h, base)
+	tz_off, tz_suf, has_off := extract_iso_tz_offset(raw)
+	has_z := len(raw) > 10 && (raw[len(raw) - 1] == 'Z' || raw[len(raw) - 1] == 'z')
+	is_date_only := len(raw) == 10
+	local_sec := sec + tz_off if has_off else sec
+
+	new_local: i64
+	switch unit {
+	case .Year, .Month:
+		days, sod := spell.split_utc_days(local_sec)
+		yr, mo, dy := spell.civil_from_days_i64(days)
+		months_delta: i64
+		if unit == .Year {
+			if amount > 10000 || amount < -10000 {
+				return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+			}
+			months_delta = amount * 12
+		} else {
+			if amount > 120000 || amount < -120000 {
+				return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+			}
+			months_delta = amount
+		}
+		total_m := yr * 12 + (mo - 1) + months_delta
+		ny := total_m / 12
+		nm := total_m % 12
+		if nm < 0 {
+			nm += 12
+			ny -= 1
+		}
+		nm += 1
+		if ny < 0 || ny > 9999 {
+			return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+		}
+		max_d := i64(spell.days_in_month(int(ny), int(nm)))
+		nd := min(dy, max_d)
+		new_local = spell.days_from_civil_i64(ny, nm, nd) * 86400 + sod
+	case .Week, .Day, .Hour, .Minute, .Second:
+		mult: i64
+		switch unit {
+		case .Week:   mult = 86400 * 7
+		case .Day:    mult = 86400
+		case .Hour:   mult = 3600
+		case .Minute: mult = 60
+		case .Second: mult = 1
+		case .Year, .Month: mult = 0
+		}
+		max_amt := (spell.MAX_YEAR9999_SEC - spell.MIN_YEAR0_SEC) / mult + 2
+		if amount > max_amt || amount < -max_amt {
+			return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+		}
+		new_local = local_sec + amount * mult
+	}
+	if new_local < spell.MIN_YEAR0_SEC || new_local > spell.MAX_YEAR9999_SEC {
+		return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+	}
+	buf: [40]u8
+	n, fok := spell.put_rfc3339_utc_sec(buf[:32], new_local)
+	if !fok || n < 19 {
+		return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+	}
+	out_s: string
+	out_dk: tape.Date_Kind = .None
+	if is_date_only && (unit == .Year || unit == .Month || unit == .Week || unit == .Day) {
+		out_s = string(buf[:10])
+		if in_dk == .Local_Date { out_dk = .Local_Date }
+	} else if has_off {
+		copy(buf[n - 1:], tz_suf)
+		out_s = string(buf[:n - 1 + len(tz_suf)])
+		if in_dk == .Datetime { out_dk = .Datetime }
+	} else if has_z {
+		out_s = string(buf[:n])
+		if in_dk == .Datetime { out_dk = .Datetime }
+	} else {
+		// Strip trailing 'Z' for naive local timestamps.
+		out_s = string(buf[:n - 1])
+		if in_dk == .Local_Datetime || in_dk == .Local_Date { out_dk = .Local_Datetime }
+	}
+	out: query.Value
+	st: query.Status
+	if out_dk != .None {
+		out, st = query.date_tagged_value(h, out_s, out_dk)
+	} else {
+		out, st = query.text_value(h, out_s)
+	}
+	if st != .Ok { return ec_fail_heap(ec) }
+	return out, true
 }

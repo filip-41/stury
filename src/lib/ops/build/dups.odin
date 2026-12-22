@@ -217,7 +217,10 @@ partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^
 	if dups_scan(&view, .Refuse, &r, seed) != nil || r.at == tape.NO_NODE {
 		return fault
 	}
-	head, _ := view.format.bounds(view.src, view.nodes[r.at])
+	head: u8
+	if view.format != nil && view.format.bounds != nil {
+		head, _ = view.format.bounds(view.src, view.nodes[r.at])
+	}
 	if at := view.nodes[r.at].lo - u64(head); at < fault.at {
 		return tape.Fault{at = at, rules = rules, kind = .Duplicate_Key}
 	}
@@ -253,7 +256,10 @@ dups_end :: proc(doc: ^tape.Document, r: ^Repeats, refused: runtime.Allocator_Er
 	if refused != nil {
 		err = refused
 	} else if r.at != tape.NO_NODE {
-		head, _ := doc.format.bounds(doc.src, doc.nodes[r.at])
+		head: u8
+		if doc.format != nil && doc.format.bounds != nil {
+			head, _ = doc.format.bounds(doc.src, doc.nodes[r.at])
+		}
 		err = tape.Fault{at = doc.nodes[r.at].lo - u64(head), rules = rules, kind = .Duplicate_Key}
 	}
 	if err != nil {

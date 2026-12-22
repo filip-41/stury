@@ -281,7 +281,7 @@ run_jq_each_one_file :: proc(
 		size_hint := i64(len(b)) if single_total_paths else i64(0)
 		cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, file_o, size_hint) if (runner == nil && parallel_allowed && lazy_pool != nil && len(b) >= parallel_min_bytes) else runner
 		bad_ctx: Quarantine_Bad_Ctx
-		res := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, file_idx, 1, &bad_ctx, stderr_w, alloc, xml_transcoded = v.transcoded, probed = probed)
+		res := exec_query_on_bytes(file_o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, file_idx, 1, &bad_ctx, stderr_w, alloc, xml_transcoded = v.transcoded, probed = probed, xinclude_map = v.xinclude_map[:])
 		fcode = handle_shared_result(file_o, sh, res, disp, b, sp, stderr_w, alloc)
 		if sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline && (res.err == .None || res.err == .Stopped) && !osink.failed {
 			if cfg.to_tabular && !ensure_tab_writer(file_o, cfg, worker, alloc) {

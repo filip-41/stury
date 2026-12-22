@@ -240,7 +240,7 @@ block_delete_and_reorder_lossless :: proc(t: ^testing.T) {
 		lh, _ := edit.handle_for_base(ov, base_at(doc, "l"))
 		testing.expect_value(t, edit.del_element(ov, lh, 2), nil)
 		testing.expect_value(t, edit.reorder(ov, lh, {1, 0}), nil)
-	}, .Format_Impossible, .Bad_Order)
+	}, .Layout_Conflict, .Layout_Reflow_Needed)
 }
 
 @(test)
@@ -296,11 +296,11 @@ multiline_flow_head_comments_on_reorder :: proc(t: ^testing.T) {
 		edit.destroy_commit_result(&res)
 	}
 
-	// 3. Refusals stay intact, plus AB-12/W0-5 multi-per-line EOL comment refusal + reflow to block sequence.
+	// 3. Non-1-per-line flow collections with head/EOL comments now reorder losslessly; detached/footer comments still refuse.
 	expect_edit_rules(t, {
-		{src = "f: [\n  # head\n  1, 2\n  ]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
-		{src = "f: [\n  # head 1\n  1, # inline 1\n  # head 2\n  2]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
-		{src = "f: [1, # one\n  2]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
+		{src = "f: [\n  # head\n  1, 2\n  ]\n", op = .Reorder, path = "f", text = "10", want = "f: [\n  2,\n  # head\n  1\n  ]\n"},
+		{src = "f: [\n  # head 1\n  1, # inline 1\n  # head 2\n  2]\n", op = .Reorder, path = "f", text = "10", want = "f: [\n  # head 2\n  2,\n  # head 1\n  1 # inline 1\n  ]\n"},
+		{src = "f: [1, # one\n  2]\n", op = .Reorder, path = "f", text = "10", want = "f: [2, 1 # one\n  ]\n"},
 		{src = "f: [\n  1,\n  # detached\n\n  2\n  ]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
 		{src = "f: [\n  1,\n  2 # tail\n  # footer\n  ]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
 		{src = "f: [\n  # keep\n  1\n  ]\n", op = .Remove, path = "f.0", refused = .Layout_Reflow_Needed},
@@ -310,8 +310,7 @@ multiline_flow_head_comments_on_reorder :: proc(t: ^testing.T) {
 		fh, _ := edit.handle_for_base(ov, base_at(doc, "f"))
 		testing.expect_value(t, edit.reorder(ov, fh, {3, 2, 1, 0}), nil)
 	}
-	testkit.expect_edit_refusal(t, yaml_ops(), audit_src, rev4, .Layout_Conflict, .Layout_Reflow_Needed)
-	testkit.expect_edit(t, yaml_ops(), audit_src, "f:\n  - v3\n  - v2\n  - v1 # line0\n  - v0\ntail: ok\n", rev4, {reflow = true})
+	testkit.expect_edit(t, yaml_ops(), audit_src, "f: [v3, v2, v1, # line0\n  v0]\ntail: ok\n", rev4)
 }
 
 // Opt-in `edit_anchors = true`: edits an anchored node in place so all `*alias` and `<<: *alias`
@@ -911,4 +910,28 @@ yaml_reflow_unshare_preserves_comments :: proc(t: ^testing.T) {
 		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
 		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Foot, "# foot x"), string(res.bytes))
 	}
+}
+
+@(test)
+yaml_edit_sibling_quote_and_same_anchor_alias_crossing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Task 1: Inserting a string into a single-quoted YAML sequence/mapping inherits `'...'`.
+	testkit.expect_edit_str(t, yaml_ops(), "a: 'one'\nb: 'two'\n", "a: 'one'\nb: 'two'\nc: 'three'\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		_, err := edit.insert_member(ov, rh, -1, "c", edit.val_string("three"))
+		testing.expect_value(t, err, nil)
+	})
+	testkit.expect_edit_str(t, yaml_ops(), "['a', 'b']\n", "['a', 'b', 'c']\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		_, err := edit.insert_element(ov, rh, -1, edit.val_string("c"))
+		testing.expect_value(t, err, nil)
+	})
+
+	// Task 4: Two aliases pointing to the SAME anchor definition can cross freely even when `&x` is defined >1 time in doc.
+	src := "d1: &x 1\nl:\n  - *x\n  - *x\nd2: &x 2\n"
+	testkit.expect_edit_str(t, yaml_ops(), src, src, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		lh, _ := edit.handle_for_base(ov, base_at(doc, "l"))
+		testing.expect_value(t, edit.reorder(ov, lh, {1, 0}), nil)
+	})
 }

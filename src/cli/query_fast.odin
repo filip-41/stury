@@ -91,7 +91,7 @@ static_tab_emit :: proc(d: rawptr, b: []u8) -> bool {
 
 @(private = "file")
 can_parallel_static_tab :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, total_files: int) -> bool {
-	return sh != nil && len(sh.static_tab_cols) >= 2 && can_direct_tabular(o, cfg, cfg.to_spec) && total_files == 1 && !o.exit_status && !needs_provenance(o)
+	return sh != nil && sh.sql_prog != nil && sh.sql_prog.exec_mode != .Pipeline && len(sh.static_tab_cols) >= 2 && can_direct_tabular(o, cfg, cfg.to_spec) && total_files == 1 && !o.exit_status && !needs_provenance(o)
 }
 
 @(private)
@@ -416,6 +416,7 @@ exec_query_on_bytes :: proc(
 	xml_transcoded := false,
 	probed := false,
 	read_ms := f64(0),
+	xinclude_map: []engine.Xinclude_Span = nil,
 ) -> (res: engine.Exec_Result) {
 	net_bytes := u64(len(b)) - min(hdr_bytes, u64(len(b)))
 	out_stream_note_input(osink, net_bytes)
@@ -431,6 +432,7 @@ exec_query_on_bytes :: proc(
 	ex.line_scan_pos = 0
 	ex.line_scan_nl = 0
 	ex.line_offset = line_offset
+	ex.xinclude_map = xinclude_map
 	ex.mmap_releaser = releaser
 	ex.first_rec_place = {}
 	strings.builder_reset(&ex.rec_sheet_sb)
@@ -447,6 +449,7 @@ exec_query_on_bytes :: proc(
 		ex.cur_src = nil
 		ex.mmap_releaser = nil
 		ex.line_offset = 0
+		ex.xinclude_map = nil
 		tape.destroy_line_index(&ex.rec_lines)
 		ex.rec_lines_src_ptr, ex.rec_lines_src_len = nil, 0
 	}
@@ -827,8 +830,9 @@ try_run_slurp_fold :: proc(
 	releaser := mmap_releaser_init(&v)
 	ex := cw_extra(worker)
 	ex.file_name, ex.cur_src, ex.mmap_releaser = disp, b, &releaser
+	ex.xinclude_map = v.xinclude_map[:]
 	ex.hook_ctx = {o = &file_o, file_path = disp, xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc, budget_alloc = sh.budget_alloc}
-	defer { ex.cur_src = nil; ex.mmap_releaser = nil; ex.hook_ctx = {} }
+	defer { ex.cur_src = nil; ex.xinclude_map = nil; ex.mmap_releaser = nil; ex.hook_ctx = {} }
 
 	analyze_t0 := time.tick_now() if file_o.explain_analyze else {}
 	analyze_stats := engine.Exec_Stats{source = disp, bytes_in = u64(len(b)), read_ms = read_ms, plan_ms = plan_ms}

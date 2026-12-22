@@ -36,7 +36,7 @@ filter_expand_into :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index, out: ^[
 }
 
 // Maximum valid array length allowed by conjunction `br` when bounded by `maxItems`, `items: false`,
-// or `unevaluatedItems: false` (without `contains` evaluation).
+// `unevaluatedItems: false` (without `contains` evaluation), or a `false` `prefixItems[k]` entry.
 @(private)
 filter_branch_max_len :: proc "contextless" (d: ^rules.Description, br: Filter_Branch) -> (max_len: int, bounded: bool) {
 	max_len = -1
@@ -56,6 +56,12 @@ filter_branch_max_len :: proc "contextless" (d: ^rules.Description, br: Filter_B
 			if is_false_node(d, arr.items) {
 				plen := len(arr.prefix)
 				if !bounded || plen < max_len { max_len, bounded = plen, true }
+			}
+		}
+		for pnode, pk in arr.prefix {
+			if pnode != rules.NONE && is_false_node(d, pnode) {
+				if !bounded || pk < max_len { max_len, bounded = pk, true }
+				break
 			}
 		}
 	}
@@ -85,10 +91,15 @@ filter_resolve_branch_index :: proc(d: ^rules.Description, br: Filter_Branch, id
 		if n.array < 0 { continue }
 		arr := &d.arrays[n.array]
 		if arr.evaluates_contains && arr.contains != nil { has_eval_contains = true }
+		for pnode, pk in arr.prefix {
+			if pk > idx { break }
+			if pnode != rules.NONE && is_false_node(d, pnode) {
+				return true, pk
+			}
+		}
 		if idx < len(arr.prefix) {
 			evaluated = true
 			if pnode := arr.prefix[idx]; pnode != rules.NONE {
-				if is_false_node(d, pnode) { return true, idx }
 				append_unique_node(child_ids, pnode)
 			}
 		} else if arr.items != rules.NONE {

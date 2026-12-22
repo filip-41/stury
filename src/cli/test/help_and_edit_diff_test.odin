@@ -10,7 +10,7 @@ import "stury:engine"
 import "stury:testkit"
 
 @(test)
-batch1_help_typos_enums_and_wrapping :: proc(t: ^testing.T) {
+cli_help_typos_enums_and_wrapping :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1, 2, 9, 14: Help text, grouping, width <= 80, no literal schema_verb, odin wording, --indent -1 tabs.
@@ -29,6 +29,7 @@ batch1_help_typos_enums_and_wrapping :: proc(t: ^testing.T) {
 		{"help", "config"},
 		{"help", "serve"},
 		{"help", "completions"},
+		{"help", "sq"},
 	}
 	for args in help_cases {
 		r := invoke(args); defer run_out_destroy(&r)
@@ -108,7 +109,7 @@ batch1_help_typos_enums_and_wrapping :: proc(t: ^testing.T) {
 }
 
 @(test)
-batch1_each_empty_stdin_tty_hints_and_schema_odin :: proc(t: ^testing.T) {
+cli_each_empty_stdin_tty_hints_and_schema_odin :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
@@ -177,7 +178,7 @@ batch1_each_empty_stdin_tty_hints_and_schema_odin :: proc(t: ^testing.T) {
 }
 
 @(test)
-batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing.T) {
+cli_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
@@ -243,6 +244,7 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		rmem := invoke_str({"fmt", "--max-memory", "65536"}, strings.to_string(sb_mem)); defer run_out_destroy(&rmem)
 		testing.expect_value(t, rmem.code, 5)
 		testing.expect(t, strings.contains(rmem.stderr, "budget exceeded"), rmem.stderr)
+		testing.expect_value(t, len(rmem.stdout), 0)
 
 		// Deeply nested JSON without `--max-memory` trips default 64 MiB / 100x amplification cap.
 		NEST_DEF :: 3400
@@ -252,11 +254,13 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		rdef := invoke_str({"fmt", "--indent", "7"}, strings.to_string(sb_def)); defer run_out_destroy(&rdef)
 		testing.expect_value(t, rdef.code, 5)
 		testing.expect(t, strings.contains(rdef.stderr, "amplification limit"), rdef.stderr)
+		testing.expect_value(t, len(rdef.stdout), 0)
 
 		// A large `--max-memory` must not raise the output cap above the 64 MiB / 100x amplification guard.
 		rbig := invoke_str({"fmt", "--max-memory", "268435456", "--indent", "7"}, strings.to_string(sb_def)); defer run_out_destroy(&rbig)
 		testing.expect_value(t, rbig.code, 5)
 		testing.expect(t, strings.contains(rbig.stderr, "amplification limit"), rbig.stderr)
+		testing.expect_value(t, len(rbig.stdout), 0)
 	}
 
 	// 20b: `stury check --from yaml` validates YAML 1.2 complex collection keys, while query and `fmt` refuse them.
@@ -425,4 +429,80 @@ cli_args_mutex_each_refusal_and_check_filter_hint :: proc(t: ^testing.T) {
 
 	// 3. `check --filter ... -f FILE` gives a clear hint about passing the filter file path to `--filter`.
 	expect_cli(t, {"check", "-f", "--filter", ".a", "--schema", "s.json", "f.jq"}, want_code = 2, stderr_contains = "pass the filter file path to --filter")
+}
+
+@(test)
+cli_help_formats_check_and_jcs_hints :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. New/updated help topics wrap within 80 columns.
+	topics := [?][]string{
+		{"--help"},
+		{"-h"},
+		{"help", "jq"},
+		{"help", "formats"},
+		{"help", "table"},
+		{"help", "json"},
+		{"help", "sql"},
+		{"help", "csv"},
+		{"help", "check"},
+	}
+	for args in topics {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "help %v failed: %d %s", args, r.code, r.stderr)
+		s := r.stdout
+		for line in strings.split_lines_iterator(&s) {
+			testing.expectf(t, len(line) <= 80, "help %v line > 80 cols (%d): %q", args, len(line), line)
+		}
+	}
+
+	// 2. `help formats` lists input/output format tokens, aliases, and output-only renderers.
+	rf := invoke({"help", "formats"}); defer run_out_destroy(&rf)
+	for want in ([]string{"json", "yaml", "toml", "bstury", "json:jcs", "table", "markdown", "aliases:"}) {
+		testing.expectf(t, strings.contains(rf.stdout, want), "help formats missing %q:\n%s", want, rf.stdout)
+	}
+
+	// 3. Root `--help` and `-h` include docs pointer; `check --help` uses check-specific examples.
+	rmain := invoke({"--help"}); defer run_out_destroy(&rmain)
+	testing.expect(t, strings.contains(rmain.stdout, "Docs: man stury  |  docs/cli.md"), rmain.stdout)
+	testing.expect(t, strings.contains(rmain.stdout, "jq|sq|sql|jsonpath|xpath|css"), rmain.stdout)
+	testing.expect(t, strings.contains(rmain.stdout, "formats|table|markdown"), rmain.stdout)
+
+	rshort := invoke({"-h"}); defer run_out_destroy(&rshort)
+	testing.expect(t, strings.contains(rshort.stdout, "Docs: man stury  |  docs/cli.md"), rshort.stdout)
+
+	rcheck := invoke({"check", "--help"}); defer run_out_destroy(&rcheck)
+	testing.expect(t, strings.contains(rcheck.stdout, "stury check --canonical-jcs"), rcheck.stdout)
+	testing.expect(t, !strings.contains(rcheck.stdout, "stury edit -i"), rcheck.stdout)
+
+	rjq := invoke({"help", "jq"}); defer run_out_destroy(&rjq)
+	testing.expect(t, strings.contains(rjq.stdout, "RFC 8259"), rjq.stdout)
+	testing.expect(t, strings.contains(rjq.stdout, "--argjson"), rjq.stdout)
+	testing.expect(t, strings.contains(rjq.stdout, "Divergences"), rjq.stdout)
+
+	rjson := invoke({"help", "json"}); defer run_out_destroy(&rjson)
+	testing.expect(t, strings.contains(rjson.stdout, "JSON-seq"), rjson.stdout)
+
+	rsql := invoke({"help", "sql"}); defer run_out_destroy(&rsql)
+	testing.expect(t, strings.contains(rsql.stdout, ".bstury"), rsql.stdout)
+
+	rcsv := invoke({"help", "csv"}); defer run_out_destroy(&rcsv)
+	testing.expect(t, strings.contains(rcsv.stdout, "--where"), rcsv.stdout)
+	testing.expect(t, strings.contains(rcsv.stdout, "--path-out"), rcsv.stdout)
+
+	// 4. `check --canonical-jcs` emits trailing-whitespace hint for newline, space, and tab,
+	//    surfaces `suggestion` in `--report json`, and skips hint for whitespace-only input.
+	HINT :: "RFC 8785 JCS forbids trailing whitespace including a final newline"
+	for bad in ([]string{"{}\n", "{}\r\n", "{} ", "{}\t"}) {
+		r := invoke_str({"check", "--canonical-jcs"}, bad); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expectf(t, strings.contains(r.stderr, HINT), "input=%q stderr=%q", bad, r.stderr)
+
+		rr := invoke_str({"check", "--canonical-jcs", "--report", "json"}, bad); defer run_out_destroy(&rr)
+		testing.expect_value(t, rr.code, 5)
+		testing.expectf(t, strings.contains(rr.stdout, HINT), "report json input=%q stdout=%q", bad, rr.stdout)
+	}
+	rws := invoke_str({"check", "--canonical-jcs"}, "   "); defer run_out_destroy(&rws)
+	testing.expect_value(t, rws.code, 5)
+	testing.expect(t, !strings.contains(rws.stderr, HINT), rws.stderr)
 }

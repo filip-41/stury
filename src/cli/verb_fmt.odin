@@ -167,7 +167,7 @@ apply_yaml_merge_preserve :: proc(o: ^Options, sp, to_sp: ^engine.Spec, e, to_e:
 @(private = "file")
 fmt_write_fail :: proc(c: ^Fmt_Emit_Ctx) -> (code: int, changed: bool, io_err: bool) {
 	if c.cap_w.exceeded {
-		if c.stream_direct { _ = out_stream_flush(c.osink) }
+		if c.stream_direct { c.osink.cursor = 0 }
 		report_fmt_cap_exceeded(c.ci_rep, c.stderr_w, c.disp, c.cap_from_mem)
 		return EXIT_RUNTIME, false, false
 	}
@@ -779,6 +779,76 @@ fmt_finish_emit :: proc(
 }
 
 @(private = "file")
+Fmt_Spill_Guard :: struct {
+	dst:          io.Writer,
+	osink:        ^Out_Stream,
+	cap_w:        ^Cap_Writer,
+	start_written: u64,
+	dry_run:      proc(user: rawptr, room: u64) -> bool,
+	user:         rawptr,
+	checked:      bool,
+}
+
+@(private = "file")
+fmt_spill_guard_writer :: proc(g: ^Fmt_Spill_Guard) -> io.Writer {
+	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		sg := (^Fmt_Spill_Guard)(data)
+		#partial switch mode {
+		case .Query:
+			return io.query_utility({.Write})
+		case .Write:
+			if !sg.checked && sg.cap_w != nil && sg.cap_w.armed && sg.osink != nil && sg.osink.total_written == u64(sg.osink.cursor) {
+				would_spill := sg.osink.unbuffered || (len(p) + sg.osink.cursor >= len(sg.osink.buf))
+				if would_spill {
+					sg.checked = true
+					room := sg.cap_w.limit - min(sg.start_written, sg.cap_w.limit)
+					if !sg.dry_run(sg.user, room) {
+						sg.cap_w.exceeded = true
+						sg.osink.cursor = 0
+						return 0, .Short_Write
+					}
+				}
+			}
+			n, err := io.write(sg.dst, p)
+			return i64(n), err
+		}
+		return 0, .Empty
+	}
+	return {procedure = stream_proc, data = g}
+}
+
+@(private = "file")
+Fmt_Rec_Dry_Run :: struct {
+	c:             ^Fmt_Emit_Ctx,
+	rec:           []u8,
+	is_single_doc: bool,
+}
+
+@(private = "file")
+fmt_rec_dry_run_ok :: proc(user: rawptr, room: u64) -> bool {
+	dr := (^Fmt_Rec_Dry_Run)(user)
+	c := dr.c
+	cw := Count_Writer{limit = room}
+	_, _, _ = format_single_doc_to(count_writer(&cw), c.o, c.sc, dr.rec, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
+	return !cw.exceeded
+}
+
+@(private = "file")
+Fmt_Doc_Dry_Run :: struct {
+	c:   ^Fmt_Emit_Ctx,
+	doc: ^tape.Document,
+}
+
+@(private = "file")
+fmt_doc_dry_run_ok :: proc(user: rawptr, room: u64) -> bool {
+	dr := (^Fmt_Doc_Dry_Run)(user)
+	c := dr.c
+	cw := Count_Writer{limit = room}
+	_, _, _ = write_built_doc_to(count_writer(&cw), dr.doc, c.o, c.sc, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
+	return !cw.exceeded
+}
+
+@(private = "file")
 fmt_emit_record :: proc(
 	c: ^Fmt_Emit_Ctx,
 	rec, place_src: []u8,
@@ -808,7 +878,13 @@ fmt_emit_record :: proc(
 		return fc, false, fio
 	}
 	before_bytes := c.osink.total_written if c.stream_direct else u64(bytes.buffer_length(c.fb_buf))
-	dr, key_fact, ferr := format_single_doc_to(c.dst_w, c.o, c.sc, rec, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, stderr_w = c.stderr_w if is_single_doc else {}, disp = c.disp if is_single_doc else "", bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
+	emit_w := c.dst_w
+	dr_ctx := Fmt_Rec_Dry_Run{c = c, rec = rec, is_single_doc = is_single_doc}
+	sg := Fmt_Spill_Guard{dst = c.dst_w, osink = c.osink, cap_w = c.cap_w, start_written = c.cap_w.written, dry_run = fmt_rec_dry_run_ok, user = &dr_ctx}
+	if c.stream_direct && c.cap_w.armed && c.osink != nil && c.osink.total_written == u64(c.osink.cursor) {
+		emit_w = fmt_spill_guard_writer(&sg)
+	}
+	dr, key_fact, ferr := format_single_doc_to(emit_w, c.o, c.sc, rec, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, stderr_w = c.stderr_w if is_single_doc else {}, disp = c.disp if is_single_doc else "", bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
 	return fmt_finish_emit(c, dr, key_fact, ferr, rec, place_src, place_off, before_bytes, line_offset, col_offset, suppress_empty_nl)
 }
 
@@ -853,7 +929,13 @@ fmt_emit_doc :: proc(
 			}
 		}
 	} else {
-		dr, key_fact, ferr = write_built_doc_to(c.dst_w, doc, c.o, c.sc, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, stderr_w = c.stderr_w, disp = c.disp, bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
+		emit_w := c.dst_w
+		dr_ctx := Fmt_Doc_Dry_Run{c = c, doc = doc}
+		sg := Fmt_Spill_Guard{dst = c.dst_w, osink = c.osink, cap_w = c.cap_w, start_written = c.cap_w.written, dry_run = fmt_doc_dry_run_ok, user = &dr_ctx}
+		if c.stream_direct && c.cap_w.armed && c.osink != nil && c.osink.total_written == u64(c.osink.cursor) {
+			emit_w = fmt_spill_guard_writer(&sg)
+		}
+		dr, key_fact, ferr = write_built_doc_to(emit_w, doc, c.o, c.sc, c.sp, c.to_sp, c.ro, c.wopts, c.balloc, guard_yaml_key_fact = c.guard_yaml_fmt, stderr_w = c.stderr_w, disp = c.disp, bstury_origin_framing = c.bstury_origin_framing, bstury_origin_fmt_id = c.bstury_origin_fmt_id)
 	}
 	return fmt_finish_emit(c, dr, key_fact, ferr, place_src, place_src, place_off, before_bytes)
 }

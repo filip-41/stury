@@ -22,6 +22,7 @@ Test_Xlsx_Spec :: struct {
 	table_xml:     string,
 	comments_xml:  string,
 	vba_payload:   string,
+	macro_enabled: bool,
 }
 
 @(private = "file")
@@ -31,7 +32,7 @@ make_test_xlsx :: proc(spec: Test_Xlsx_Spec) -> []u8 {
 	rels := strings.builder_make(); defer strings.builder_destroy(&rels)
 
 	strings.write_string(&ct, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>`)
-	if spec.vba_payload != "" {
+	if spec.vba_payload != "" || spec.macro_enabled {
 		strings.write_string(&ct, `<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/>`)
 	} else {
 		strings.write_string(&ct, `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>`)
@@ -741,4 +742,31 @@ cli_sheet_tables_defined_names_autofilter_drop_warnings :: proc(t: ^testing.T) {
 	ods_f := write_tmp_file(t, dir, "drops.ods", ods_bytes); defer delete(ods_f)
 	ro := invoke({"fmt", "--to", "xlsx", ods_f}); defer run_out_destroy(&ro)
 	testing.expectf(t, ro.code == 0 && strings.contains(ro.stderr, "value-only") && strings.contains(ro.stderr, "defined names") && strings.contains(ro.stderr, "auto-filters"), "expected defined names + auto-filters drops on ods -> xlsx, got: %s", ro.stderr)
+}
+
+@(test)
+cli_inspect_xlsm_single_file_macro_free :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Macro-free workbook with `.xlsm` extension reports `"format": "xlsm"` without `"file"`.
+	plain_bytes := make_test_xlsx({
+		sheets = {{name = "Sheet1", body = `<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row></sheetData>`}},
+	})
+	defer delete(plain_bytes)
+	xlsm_f := write_tmp_file(t, dir, "plain.xlsm", plain_bytes); defer delete(xlsm_f)
+	r1 := invoke({"inspect", xlsm_f}); defer run_out_destroy(&r1)
+	testing.expectf(t, r1.code == 0, "inspect plain.xlsm failed: %s", r1.stderr)
+	testing.expectf(t, strings.contains(r1.stdout, `"format": "xlsm"`) && !strings.contains(r1.stdout, `"file"`), "stdout=%q", r1.stdout)
+
+	// 2. Macro-free workbook with `macroEnabled` ContentType (even named `.xlsx`) reports `"format": "xlsm"` without `"file"`.
+	me_bytes := make_test_xlsx({
+		sheets = {{name = "Sheet1", body = `<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row></sheetData>`}},
+		macro_enabled = true,
+	})
+	defer delete(me_bytes)
+	me_f := write_tmp_file(t, dir, "macrofree.xlsx", me_bytes); defer delete(me_f)
+	r2 := invoke({"inspect", me_f}); defer run_out_destroy(&r2)
+	testing.expectf(t, r2.code == 0, "inspect macrofree.xlsx failed: %s", r2.stderr)
+	testing.expectf(t, strings.contains(r2.stdout, `"format": "xlsm"`) && !strings.contains(r2.stdout, `"file"`), "stdout=%q", r2.stdout)
 }

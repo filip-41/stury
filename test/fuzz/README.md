@@ -8,11 +8,11 @@ Coverage-guided, leak-checked fuzzing across every `stury` surface using **Odin 
 - **Per-Iteration Leak & Temp-Allocator Guard ([runtime.odin](harness/common/runtime.odin))**: Every Odin fuzz entry wraps execution in a lock-free (single-threaded) or mutex-guarded (`parallel`) `Fuzz_Allocator` that traps on any memory leak or bad/double free with exact source call-sites, and poisons `context.temp_allocator` for library targets (`allow_temp = false`).
 - **Real Coverage Assertion**: Every libFuzzer campaign asserts that peak `cov:` meets the target's minimum threshold so broken instrumentation fails loudly.
 
-## Target Matrix (6 Suites, 40 Targets, 22 Lean Groups)
+## Target Matrix (6 Suites, 41 Targets, 23 Lean Groups)
 
 | Suite | Group(s) | Targets | What It Tests |
 | :--- | :--- | :--- | :--- |
-| **codecs** | `zstd`, `compress`, `columnar`, `sheet` | `zstd`, `encoding`, `compress`, `parquet`, `arrow`, `sheet` | Zstd/Bzip2/multi-codec decompression & binary-safe dict round-trip, UTF-8/16/32 & Latin-1/Windows-1252 transcoding, Parquet/Arrow decode/scan/stats-pushdown/find/records & value-diff round-trip, raw & container-aware ZIP XLSX/ODS + `xlsx_stream` records + surgical `xlsx_patch`/`ods_patch` |
+| **codecs** | `zstd`, `compress`, `columnar`, `sheet`, `bstury` | `zstd`, `encoding`, `compress`, `parquet`, `arrow`, `sheet`, `bstury` | Zstd/Bzip2/multi-codec decompression & binary-safe dict round-trip, UTF-8/16/32 & Latin-1/Windows-1252 transcoding, Parquet/Arrow decode/scan/stats-pushdown/find/records & value-diff round-trip, raw & container-aware ZIP XLSX/ODS + `xlsx_stream` records + surgical `xlsx_patch`/`ods_patch`, `.bstury` wire container validation/scan/records & round-trip |
 | **formats** | `text`, `markup`, `binary` | `json`, `toml`, `dsv`, `hcl`, `ini`, `dotenv`, `yaml`, `xml`, `html`, `cbor`, `msgpack` | Bidirectional `validate` == `build` parity, all 6 `Duplicates` policies, write/re-parse semantic round-trip (NaN-aware), cross-format `X -> Y` fact conservation, `render` aligned tables & Markdown, XML XInclude (`xpointer` + `transcode` + `.Security` confinement) |
 | **ops** | `edit`, `diff`, `html_rw` | `edit`, `diff_patch`, `fmt_range`, `html_rewrite` | Dynamic path-harvesting overlays across all 19 editable formats (including ODS/XLSX, container ops, `overlay_apply_jq`, splice-vs-reflow parity), engine-free RFC 6902 & RFC 7396 diff/patch round-trip, `format_range` semantic preservation, streaming `html.Rewriter` chunk-boundary invariance |
 | **query** | `regex`, `peg`, `query`, `jsonpath`, `markup_query` | `regex`, `peg`, `jq`, `sql`, `sq`, `jsonpath`, `xpath`, `css` | Onig/ECMA/I-Regexp DFA-vs-VM differential + `regex.sample`, `~peg` grammar compile/match/event/memo differential, `jq`/`sql`/`sq` unlocked fast-path vs serial-whole differential + columnar SQL/Parquet + `Aux_Source` multi-table joins + `~embeds` (`~sq`), `sq` `update` lossless splice-vs-reflow & `overlay_apply_sq` + `check`/`shape` `sq_check`-vs-`sq_check_doc` parity + universal `search`, engine-free `jsonpath` fast-vs-general differential + RFC 9535 singular path checks, `xpath` namespaces, `css` order/uniqueness |
@@ -37,6 +37,9 @@ python3 tools/run_fuzz.py --targets parquet --seconds 120 --fork 4
 
 # ThreadSanitizer replay on parallel target
 python3 tools/run_fuzz.py --targets parallel --sanitize thread --replay
+
+# ASan + UBSan replay on a target
+python3 tools/run_fuzz.py --targets bstury --sanitize address,undefined --replay
 
 # Replay a single crash artifact
 python3 tools/run_fuzz.py --targets html_rewrite --repro build/fuzz/artifacts/html_rewrite-crash-...

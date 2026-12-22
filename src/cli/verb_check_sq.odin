@@ -29,10 +29,52 @@ split_sq_query_loc :: proc(msg: string) -> (q_loc, rest: string, ok: bool) {
 	return msg[:i], msg[i + 2:], true
 }
 
+@(private = "file")
+line_col_to_offset :: proc "contextless" (src: string, line, col: int) -> (off: u64, ok: bool) {
+	if line <= 0 || col <= 0 || len(src) == 0 { return 0, false }
+	cur_line, cur_col := 1, 1
+	for i := 0; i < len(src); i += 1 {
+		if cur_line == line && cur_col == col { return u64(i), true }
+		b := src[i]
+		if b == '\n' {
+			if cur_line == line { return u64(i), true }
+			cur_line += 1
+			cur_col = 1
+		} else if (b & 0xc0) != 0x80 {
+			cur_col += 1
+		}
+	}
+	if cur_line == line { return u64(len(src)), true }
+	return 0, false
+}
+
+@(private = "file")
+parse_q_loc :: proc(q_loc: string) -> (line, col: int, ok: bool) {
+	sep := strings.index_byte(q_loc, ':')
+	if sep <= 0 || sep + 1 >= len(q_loc) { return 0, 0, false }
+	l, lok := strconv.parse_int(q_loc[:sep], 10)
+	c, cok := strconv.parse_int(q_loc[sep + 1:], 10)
+	if !lok || !cok || l <= 0 || c <= 0 { return 0, 0, false }
+	return l, c, true
+}
+
 @(private)
-write_sq_runtime_error :: proc(stderr_w: io.Writer, file, msg: string) {
+write_sq_runtime_error :: proc(stderr_w: io.Writer, file, msg: string, sq_prog: ^stury.Sq_Program = nil) {
 	if stderr_w.procedure == nil { return }
 	if q_loc, rest, ok := split_sq_query_loc(msg); ok {
+		qname, qtext, has_src := stury.sq_source_for(sq_prog, {file_id = 0})
+		if has_src && qname != "" && qname != "<sq>" {
+			fmt.wprintf(stderr_w, "stury: sq error (input %s, query %s:%s): %s\n", file, qname, q_loc, rest)
+			if ql, qc, lok := parse_q_loc(q_loc); lok {
+				if qoff, ook := line_col_to_offset(qtext, ql, qc); ook {
+					snip_buf: [1024]u8
+					if snip, sok := error_snippet(snip_buf[:], transmute([]u8)qtext, qoff); sok {
+						_, _ = io.write_string(stderr_w, snip)
+					}
+				}
+			}
+			return
+		}
 		fmt.wprintf(stderr_w, "stury: sq error (input %s, query %s): %s\n", file, q_loc, rest)
 	} else {
 		fmt.wprintf(stderr_w, "stury: sq error (input %s): %s\n", file, msg)
@@ -322,7 +364,7 @@ check_bytes_sq :: proc(
 		} else if res.err == .Exceeded {
 			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", disp, msg, budget_flag_hint(o.budget, msg))
 		} else {
-			write_sq_runtime_error(stderr_w, disp, msg)
+			write_sq_runtime_error(stderr_w, disp, msg, sq_chk.prog)
 		}
 		if qw != nil && qw.active {
 			_ = quarantine_write_sq_invalid(qw, rec_no, disp, nil, msg, src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset, col_offset, lidx)

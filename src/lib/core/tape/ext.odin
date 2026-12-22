@@ -258,6 +258,17 @@ ext_bytes :: proc "contextless" (ext: ^Doc_Ext) -> u64 {
 	return u64(size) if size > 0 else 0
 }
 
+// Frees `ext` and any separately heap-allocated payload it owns (`.Heap` sheet archive), then no-ops on nil.
+destroy_ext :: proc(ext: ^Doc_Ext, allocator: runtime.Allocator) {
+	if ext == nil {
+		return
+	}
+	if ext.sheet.archive_mode == .Heap && raw_data(ext.sheet.archive) != nil {
+		delete(ext.sheet.archive, allocator)
+	}
+	free(ext, allocator)
+}
+
 // Clones `src` and all owned lists into `allocator`, normalizing `.Heap` sheet archives to `.Inline`
 // so the clone never aliases `src.sheet.archive`.
 @(require_results)

@@ -590,6 +590,9 @@ compile_attr_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Al
 		for x, i in o.members {
 			site := [2]tape.Step{tape.Name("attributes"), tape.Name(x.name)}
 			fill_checked(b, d, arena, int(m.block) + i, x.node, x.name, site[:])
+			if x.ns_qualified {
+				_ = put_checked(b, &b.attr_ns_qual, m.block + i32(i), true)
+			}
 		}
 	}
 	if m.required_end > 0 { f.flags += {.Required} }

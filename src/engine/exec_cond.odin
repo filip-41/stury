@@ -13,7 +13,7 @@ import "stury:lib/query"
 exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
 	cw := &plan.hints.conditional if plan != nil else nil
 	can_dsv_num := cw != nil && cw.num_pred.active && .Tabular_Header in dec.entry.caps && dec.framing == .Lines && opts.coalesce_emit && (opts.direct_tabular_cond || opts.fast_json != .None)
-	if cw == nil || !cw.active || (!query.conditional_has_fast_pred(cw) && opts.pred_eval == nil && !can_dsv_num) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
+	if cw == nil || !cw.active || (!query.conditional_has_fast_pred(cw) && opts.pred_eval == nil && !can_dsv_num) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) || (dec.framing != .Single && .Container_Records in dec.entry.caps) {
 		fb := opts^
 		fb.fast_json = .None
 		return exec_whole(dec, src, &fb) if dec.framing == .Single else exec_records(plan, dec, src, &fb, dec.parallel)
@@ -82,7 +82,8 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		return wres
 	}
 
-	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
+	_, allow_par := tape.runner_ready(opts.runner)
+	ro := build_tape_opts(opts, allow_parallel = allow_par)
 	res: Exec_Result
 	cur_start := u64(0)
 	if .Tabular_Header in dec.entry.caps && tf == .Lines && ro.pieces == nil {
@@ -99,7 +100,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			cur_start = tail_pos
 		}
 	}
-	if cur_start == 0 && dec.parallel && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && (tf == .Lines || tf == .Seq) {
+	if _, rok := tape.runner_ready(ro.runner); rok && cur_start == 0 && dec.parallel && ro.pieces == nil && (tf == .Lines || tf == .Seq) {
 		if cres, handled := exec_json_conditional_parallel(plan, dec, src, tf, ro, &dem, cw, opts); handled {
 			return cres
 		}

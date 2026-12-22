@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke fuzz-replay build-cli build-cli-minimal build-cli-wasi build-capi-static build-capi-shared playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke fuzz-replay diff-smoke diff-extended build-cli build-cli-minimal build-cli-wasi build-capi-static build-capi-shared playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -36,6 +36,8 @@ help:
 	@echo "make bench-peer [PEER_ARGS=...]   cross-tool CLI parity and benchmark suite (bench/peer/run.py)"
 	@echo "make fuzz-smoke [FUZZ_SECONDS=5]  run coverage-guided libFuzzer + ASan smoke sweep (FUZZ_TARGETS=...)"
 	@echo "make fuzz-replay [FUZZ_TARGETS=all] deterministic ASan replay of all fuzz corpora and regressions"
+	@echo "make diff-smoke                   run external differential & metamorphic harnesses (--cases 200 --seed 42)"
+	@echo "make diff-extended                run extended external differential harnesses (--cases 2000 --extended)"
 	@echo "make build-cli                    build optimized CLI binary at build/stury (OPT=$(OPT))"
 	@echo "make build-cli-minimal            build fast-compile CLI binary at build/stury-minimal (-o:minimal)"
 	@echo "make build-cli-wasi               build the CLI as a WASI Wasm module at build/stury.wasm"
@@ -115,7 +117,14 @@ fuzz-smoke:
 fuzz-replay:
 	@python3 tools/run_fuzz.py --replay --targets $(if $(FUZZ_TARGETS),$(FUZZ_TARGETS),all)
 
-STURY_VERSION ?= 0.5.0
+DIFF_BIN ?= $(firstword $(wildcard build/stury-minimal build/stury))
+diff-smoke:
+	@$(if $(DIFF_BIN),,$(MAKE) build-cli-minimal &&) python3 tools/diff_harness/run.py --cases 200 --seed 42 $(if $(DIFF_BIN),--bin $(DIFF_BIN),)
+
+diff-extended:
+	@$(if $(DIFF_BIN),,$(MAKE) build-cli-minimal &&) python3 tools/diff_harness/run.py --cases 2000 --extended $(if $(DIFF_BIN),--bin $(DIFF_BIN),)
+
+STURY_VERSION ?= 0.5.1
 ifeq ($(origin STURY_GIT_HASH), undefined)
 STURY_GIT_HASH := $(shell git rev-parse --short HEAD 2>/dev/null)
 endif

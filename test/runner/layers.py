@@ -10,6 +10,7 @@ LAYERS = ["lib/base", "lib/core", "lib/ops", "lib/schema", "lib/query"]
 CODECS = frozenset({"lib/codec/binary", "lib/codec/config", "lib/codec/markup"})
 FORMATS = frozenset({
     "formats/arrow",
+    "formats/bstury",
     "formats/cbor",
     "formats/dotenv",
     "formats/dsv",
@@ -17,8 +18,10 @@ FORMATS = frozenset({
     "formats/html",
     "formats/ini",
     "formats/json",
+    "formats/lua",
     "formats/msgpack",
     "formats/parquet",
+    "formats/properties",
     "formats/sheet",
     "formats/toml",
     "formats/xml",
@@ -31,6 +34,8 @@ FORMAT_CODECS = {
     "formats/html": "lib/codec/markup",
     "formats/dotenv": "lib/codec/config",
     "formats/ini": "lib/codec/config",
+    "formats/lua": "lib/codec/config",
+    "formats/properties": "lib/codec/config",
     "formats/hcl": "lib/codec/config",
     "formats/toml": "lib/codec/config",
     "formats/yaml": "lib/codec/config",
@@ -117,13 +122,11 @@ def _allowed(src: str, dst: str) -> bool:
     if s < len(LAYERS):
         if s == 0:
             return d == 0
-        # Keep Layer 1 (`lib/core/*`) acyclic: `tape` depends only on `lib/base/*`; `hook`/`docbuf` add `tape`; `bstury` adds `docbuf`.
+        # Keep Layer 1 (`lib/core/*`) acyclic: `tape` depends only on `lib/base/*`; `hook`/`docbuf` add `tape`.
         if src == "lib/core/tape":
             return d == 0
         if src in ("lib/core/hook", "lib/core/docbuf"):
             return d == 0 or dst == "lib/core/tape"
-        if src == "lib/core/bstury":
-            return d == 0 or dst in ("lib/core/tape", "lib/core/docbuf")
         # `lib/ops/*` packages are independent consumers of core; never depend on sibling ops.
         return d < s or (d == s and LAYERS[s] != "lib/ops")
     if is_codec(src):

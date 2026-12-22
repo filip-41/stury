@@ -83,6 +83,8 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 			dacc.sum_int = sacc.sum_int
 			dacc.sum_dbl = sacc.sum_dbl
 			dacc.sum_is_dbl = sacc.sum_is_dbl
+			dacc.sum_is_dec = sacc.sum_is_dec
+			dacc.sum_dec_scale = sacc.sum_dec_scale
 			if sacc.sum_is_big {
 				sv, sst := query.copy_to_heap(dst_h, src_h, sacc.sum_big)
 				if sst != .Ok {
@@ -94,13 +96,41 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 			return .Done
 		}
 		if !dacc.sum_is_dbl && !sacc.sum_is_dbl {
-			if !dacc.sum_is_big && !sacc.sum_is_big {
+			if (dacc.sum_is_dec || sacc.sum_is_dec) && !dacc.sum_is_big && !sacc.sum_is_big {
+				ds := dacc.sum_dec_scale if dacc.sum_is_dec else i8(0)
+				ss := sacc.sum_dec_scale if sacc.sum_is_dec else i8(0)
+				if next, ns, ok := dec_i128_add(dacc.sum_int, ds, sacc.sum_int, ss); ok {
+					dacc.sum_int = next
+					dacc.sum_dec_scale = ns
+					dacc.sum_is_dec = ns > 0
+					return .Done
+				}
+				dacc.sum_dbl = agg_sum_as_f64(dacc) + agg_sum_as_f64(sacc)
+				dacc.sum_is_dec = false
+				dacc.sum_is_dbl = true
+				return .Done
+			}
+			if !dacc.sum_is_big && !sacc.sum_is_big && !dacc.sum_is_dec && !sacc.sum_is_dec {
 				iv := sacc.sum_int
 				overflow := (iv > 0 && dacc.sum_int > max(i128) - iv) || (iv < 0 && dacc.sum_int < min(i128) - iv)
 				if !overflow {
 					dacc.sum_int += iv
 					return .Done
 				}
+			}
+			if dacc.sum_is_dec || sacc.sum_is_dec {
+				if dacc.sum_is_big {
+					dacc.sum_dbl = query.as_f64(dacc.sum_big)
+					query.release(dst_h, dacc.sum_big)
+					dacc.sum_big = {}
+					dacc.sum_is_big = false
+				} else {
+					dacc.sum_dbl = agg_sum_as_f64(dacc)
+				}
+				dacc.sum_dbl += agg_sum_as_f64(sacc)
+				dacc.sum_is_dec = false
+				dacc.sum_is_dbl = true
+				return .Done
 			}
 			dv: query.Value
 			if dacc.sum_is_big {
@@ -138,7 +168,8 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 				dacc.sum_big = {}
 				dacc.sum_is_big = false
 			} else {
-				dacc.sum_dbl = f64(dacc.sum_int)
+				dacc.sum_dbl = agg_sum_as_f64(dacc)
+				dacc.sum_is_dec = false
 			}
 			dacc.sum_is_dbl = true
 		}
@@ -359,14 +390,16 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> que
 					return .Failed
 				}
 				entry.aggs[ai] = {
-					spec       = sacc.spec,
-					count      = sacc.count,
-					sum_int    = sacc.sum_int,
-					sum_dbl    = sacc.sum_dbl,
-					w_mean     = sacc.w_mean,
-					w_m2       = sacc.w_m2,
-					sum_is_dbl = sacc.sum_is_dbl,
-					has_val    = sacc.has_val,
+					spec          = sacc.spec,
+					count         = sacc.count,
+					sum_int       = sacc.sum_int,
+					sum_dbl       = sacc.sum_dbl,
+					w_mean        = sacc.w_mean,
+					w_m2          = sacc.w_m2,
+					sum_is_dbl    = sacc.sum_is_dbl,
+					sum_is_dec    = sacc.sum_is_dec,
+					sum_dec_scale = sacc.sum_dec_scale,
+					has_val       = sacc.has_val,
 				}
 				if sacc.has_val && sacc.sum_is_big {
 					sv, sst := query.copy_to_heap(dst_h, src_h, sacc.sum_big)

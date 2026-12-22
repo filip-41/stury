@@ -98,23 +98,37 @@ peg_limits :: proc "contextless" (h: ^Heap, budget: ^Step_Budget, max_nodes: u32
 peg_place_msg :: proc(buf: []u8, label, input: string, prog: ^peg.Program, res: peg.Run_Result, with_steps: bool) -> string {
 	line, col := peg.offset_to_line_col(input, res.furthest_pos)
 	rule_name := prog.rules[res.furthest_rule].name if int(res.furthest_rule) < len(prog.rules) else ""
+	head: string
 	if len(rule_name) > 0 {
 		if with_steps {
-			return fmt.bprintf(buf, "%s at line %d, col %d (rule '%s', %d steps)", label, line, col, rule_name, res.steps_used)
+			head = fmt.bprintf(buf, "%s at line %d, col %d (rule '%s', %d steps)", label, line, col, rule_name, res.steps_used)
+		} else {
+			head = fmt.bprintf(buf, "%s at line %d, col %d (rule '%s')", label, line, col, rule_name)
 		}
-		return fmt.bprintf(buf, "%s at line %d, col %d (rule '%s')", label, line, col, rule_name)
+	} else if with_steps {
+		head = fmt.bprintf(buf, "%s at line %d, col %d (%d steps)", label, line, col, res.steps_used)
+	} else {
+		head = fmt.bprintf(buf, "%s at line %d, col %d", label, line, col)
 	}
-	if with_steps {
-		return fmt.bprintf(buf, "%s at line %d, col %d (%d steps)", label, line, col, res.steps_used)
+	if !with_steps {
+		exp_buf: [192]u8 = ---
+		if exp := peg.format_expected(exp_buf[:], prog, res); len(exp) > 0 {
+			rem := buf[len(head):]
+			if len(rem) > 11 + len(exp) {
+				n := copy(rem, ": expected ")
+				n += copy(rem[n:], exp)
+				return string(buf[:len(head) + n])
+			}
+		}
 	}
-	return fmt.bprintf(buf, "%s at line %d, col %d", label, line, col)
+	return head
 }
 
 @(private = "file", require_results)
 peg_fail_budget :: proc(h: ^Heap, kind: tape.Budget_Kind, prog: ^peg.Program = nil, input := "", res: peg.Run_Result = {}) -> Status {
 	if prog != nil && res.steps_used > 0 {
 		label := "PEG step limit exceeded" if kind == .Steps else "PEG node limit exceeded"
-		buf: [256]u8 = ---
+		buf: [384]u8 = ---
 		msg := peg_place_msg(buf[:], label, input, prog, res, with_steps = true)
 		if tv, tst := text_value(h, msg); tst == .Ok {
 			_ = fail(h, .Budget, .Match, a = tv, detail = text_of(tv))
@@ -685,7 +699,7 @@ peg_embed_run :: proc(req: Embed_Run_Request, emit: Emit_Proc, emit_data: rawptr
 		return .Failed
 	}
 	if res.status != .Ok {
-		buf: [256]u8 = ---
+		buf: [384]u8 = ---
 		msg := peg_place_msg(buf[:], "~peg: PEG parse failed", text, prog, res, with_steps = false)
 		peg_embed_set_err(req, h, msg, "~peg: PEG parse failed")
 		return .Failed

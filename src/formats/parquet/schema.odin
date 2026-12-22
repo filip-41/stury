@@ -78,6 +78,12 @@ FLBA_DECIMAL_MAX_PREC := [33]u8{
 
 @(private = "file", require_results)
 validate_meta_rows :: proc "contextless" (meta: ^File_Meta_Data, n_leaves: int) -> tape.Error {
+	if meta.row_groups == nil && meta.rg_count > 0 {
+		if meta.rg_meta_invalid || meta.rg_col_count != n_leaves || meta.rg_row_sum != meta.num_rows {
+			return fault_at(0, .Bad_Schema)
+		}
+		return nil
+	}
 	sum := i64(0)
 	for &rg in meta.row_groups {
 		if rg.num_rows < 0 || rg.num_rows > i64(max(int)) || len(rg.columns) != n_leaves {
@@ -518,9 +524,10 @@ open_validated_meta :: proc(
 	allocator: runtime.Allocator,
 	mem_used_out: ^u64 = nil,
 	steps_out: ^u64 = nil,
+	footer_flags := Footer_Flags{},
 ) -> (meta: File_Meta_Data, tree: Schema_Tree, schema_tolerated: bool, has_dup: bool, steps: u64, err: tape.Error) {
 	steps_p := steps_out if steps_out != nil else &steps
-	meta = parse_footer(src, allocator, opts.budget, mem_used_out, steps_p) or_return
+	meta = parse_footer(src, allocator, opts.budget, mem_used_out, steps_p, footer_flags) or_return
 	defer if err != nil { destroy_file_meta(&meta) }
 	check_schema_utf8(meta.schema, .Invalid_Utf8 in opts.tolerate, &schema_tolerated) or_return
 	if mem_used_out != nil {

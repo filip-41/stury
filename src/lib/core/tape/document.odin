@@ -66,10 +66,7 @@ destroy_document :: proc(doc: ^Document) {
 		free(p, a)
 	}
 	if doc.ext != nil {
-		if doc.ext.sheet.archive_mode == .Heap && raw_data(doc.ext.sheet.archive) != nil {
-			delete(doc.ext.sheet.archive, a)
-		}
-		free(doc.ext, a)
+		destroy_ext(doc.ext, a)
 	}
 	if .Owns_Src in doc.flags && raw_data(doc.src) != nil {
 		free(raw_data(doc.src), a)
@@ -307,9 +304,26 @@ Doc_Flag :: enum u8 {
 	Tables,                  // source spreadsheet had Excel Tables (`<tableParts>`)
 	Defined_Names,           // source spreadsheet had workbook defined names / named expressions
 	Auto_Filter,             // source spreadsheet had autoFilter / filter-button database ranges
+	// Per-document semantic flags preserved across `.bstury` without expanding static format tables.
+	Preserve_Float,          // preserve float vs int spelling during overlay writes (YAML, TOML)
+	Dsv_Text_Coerce,         // unquoted numeric/bool scalar cells may coerce to UTF-8 text (DSV)
+	// `Document.src` holds synthesized decoded UTF-8 bytes rather than verbatim wire bytes.
+	Synthetic_Src,
 }
 
 Doc_Flags :: bit_set[Doc_Flag; u32]
+
+// True when `doc` preserves float vs integer spelling during overlay writes (YAML, TOML, or `.bstury` loaded from them).
+@(require_results)
+doc_preserve_float :: #force_inline proc "contextless" (doc: ^Document) -> bool {
+	return doc != nil && (.Preserve_Float in doc.flags || (doc.format != nil && .Preserve_Float in doc.format.caps))
+}
+
+// True when `doc` allows unquoted numeric/bool scalar cells to coerce to UTF-8 text when widening/writing string columns.
+@(require_results)
+doc_dsv_text_coerce :: #force_inline proc "contextless" (doc: ^Document) -> bool {
+	return doc != nil && (.Dsv_Text_Coerce in doc.flags || (doc.format != nil && .Dsv_Text_Coerce in doc.format.caps))
+}
 
 // Side metadata attached to a partial (path-scanned) document, allocated in one block with its slices.
 Partial :: struct {

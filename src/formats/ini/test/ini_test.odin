@@ -1885,3 +1885,47 @@ test_edit_ini_surgical_reorder_and_reflow_gate :: proc(t: ^testing.T) {
 		testing.expect(t, werr == nil && .Tag in dropped)
 	}
 }
+
+@(test)
+ini_edit_bad_reorder_refused_and_model_node_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ops := ini_ops()
+	testkit.expect_edit_refusal(t, ops, "a = 1\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.reorder(ov, rh, {0, 0}), nil)
+	}, .Format_Impossible, .Bad_Order)
+
+	Cfg :: struct { a: i64 `ini:"a"` }
+	m, cerr := model.compile(nil, Cfg)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+	out: Cfg
+	lerr := ini.load(&m, transmute([]u8)string("a = 1\nu1 = 2\nu2 = 3\nu3 = 4\nu4 = 5\n"), &out, .Ini, nil, {budget = {nodes = 4}})
+	defer model.error_destroy(lerr)
+	te, is_te := lerr.(tape.Error)
+	exc: tape.Exceeded
+	is_exc := false
+	if is_te { exc, is_exc = te.(tape.Exceeded) }
+	testing.expectf(t, is_exc && exc.kind == .Nodes, "expected Exceeded.Nodes on skipped unknown fields, got %v", lerr)
+}
+
+@(test)
+ini_edit_delete_respects_blank_line_comment_fence :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ops := ini_ops()
+	// Deleting `[a]` preserves a comment attached to `[b]` and stops at blank lines.
+	src := "# banner\n\n[a]\nx = 1\n\n# b header\n[b]\ny = 2\n"
+	testkit.expect_edit(t, ops, src, "# banner\n\n# b header\n[b]\ny = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("a")}), nil)
+	})
+	// Global insert when no global keys exist does NOT steal `# banner` separated by a blank line.
+	src2 := "# banner\n\n[s]\nk = v\n"
+	res, ok := testkit.run_edit(t, ops, src2, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("g")}, edit.val_int(1))
+		testing.expect_value(tt, err, nil)
+	})
+	if ok {
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, strings.contains(string(res.bytes), "# banner\n\ng = 1\n\n[s]"), string(res.bytes))
+	}
+}

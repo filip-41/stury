@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:io"
+import "core:slice"
 import "stury:lib/base/spell"
 import "core:strings"
 import "core:sync"
@@ -397,7 +398,7 @@ cw_report_schema_errors :: proc(sink: ^engine.Check_Sink, stderr_w: io.Writer, a
 }
 
 @(private)
-columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (err: engine.Write_Error, msg: string, schema_failed: bool) {
+columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}, empty_cols: []string = nil, sort_keys := false) -> (err: engine.Write_Error, msg: string, schema_failed: bool) {
 	if cw == nil { return nil, "", false }
 	defer columnar_writer_drop(cw)
 	if cw.failed { return nil, "", false }
@@ -468,6 +469,49 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (
 		if !valid_all {
 			cw_report_schema_errors(&check_sink, stderr_w, cw.allocator)
 			return nil, "", true
+		}
+	}
+	empty_desc: rules.Description
+	has_empty_desc := false
+	defer if has_empty_desc {
+		for &obj in empty_desc.objects { delete(obj.members, cw.allocator) }
+		delete(empty_desc.nodes)
+		delete(empty_desc.arrays)
+		delete(empty_desc.objects)
+	}
+	if schema_desc == nil && cw.count == 0 && len(empty_cols) > 0 {
+		if te, tok := engine.entry_of_spec(cw.to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
+			cols := empty_cols
+			sorted_cols: []string
+			if sort_keys && len(cols) > 1 {
+				if sc, serr := make([]string, len(cols), cw.allocator); serr == nil {
+					copy(sc, cols)
+					slice.sort(sc)
+					sorted_cols = sc
+					cols = sorted_cols
+				} else {
+					return serr, "", false
+				}
+			}
+			defer delete(sorted_cols, cw.allocator)
+			empty_desc = rules.description_init(cw.allocator)
+			has_empty_desc = true
+			row_members, merr := make([]rules.Member, len(cols), cw.allocator)
+			if merr != nil { return merr, "", false }
+			if _, aerr := append(&empty_desc.objects, rules.Object{members = row_members, additional = rules.NONE, keys = rules.NONE}); aerr != nil {
+				delete(row_members, cw.allocator)
+				return aerr, "", false
+			}
+			for cname, ci in cols {
+				row_members[ci] = {name = cname, node = 2, required = false}
+			}
+			if _, aerr := append(&empty_desc.arrays, rules.Array{items = 1}); aerr != nil { return aerr, "", false }
+			root_node := rules.Node{kinds = {.Array}, array = 0, object = -1, attributes = -1, resource = rules.NONE}
+			row_node := rules.Node{kinds = {.Object}, array = -1, object = 0, attributes = -1, resource = rules.NONE}
+			str_node := rules.Node{kinds = {.String, .Null}, array = -1, object = -1, attributes = -1, resource = rules.NONE}
+			if _, aerr := append(&empty_desc.nodes, root_node, row_node, str_node); aerr != nil { return aerr, "", false }
+			empty_desc.root = 0
+			schema_desc = &empty_desc
 		}
 	}
 	_, werr := engine.write_to(cw.sink, &doc, cw.to_spec, wopts, cw.allocator, schema_desc = schema_desc)

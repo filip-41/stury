@@ -7,6 +7,17 @@ import "base:runtime"
 @(private)
 MAGIC :: "PAR1"
 
+@(private)
+Footer_Flag :: enum u8 {
+	Kv_Meta,   // key_value_metadata, created_by
+	Encodings, // ColumnMetaData.encodings
+	Stats,     // statistics, column_orders
+	Skip_RGs,  // validate row_groups/column_chunks without allocating arrays
+}
+
+@(private)
+Footer_Flags :: bit_set[Footer_Flag; u8]
+
 Physical_Type :: enum i32 {
 	Boolean              = 0,
 	Int32                = 1,
@@ -193,6 +204,10 @@ File_Meta_Data :: struct {
 	schema:             []Schema_Element,
 	num_rows:           i64,
 	row_groups:         []Row_Group,
+	rg_count:           int,
+	rg_row_sum:         i64,
+	rg_col_count:       int,
+	rg_meta_invalid:    bool,
 	key_value_metadata: []Key_Value,
 	created_by:         string,
 	column_orders:      []Column_Order,
@@ -258,18 +273,12 @@ Page_Header :: struct {
 @(private)
 destroy_column_meta_data :: proc(cm: ^Column_Meta_Data, a: runtime.Allocator) {
 	delete(cm.encodings, a)
-	for p in cm.path_in_schema {
-		delete(p, a)
-	}
 	delete(cm.path_in_schema, a)
-	delete(cm.statistics.min_value, a)
-	delete(cm.statistics.max_value, a)
 	cm^ = {}
 }
 
 @(private)
 destroy_column_chunk :: proc(cc: ^Column_Chunk, a: runtime.Allocator) {
-	delete(cc.file_path, a)
 	destroy_column_meta_data(&cc.meta_data, a)
 	cc^ = {}
 }
@@ -297,16 +306,12 @@ destroy_file_meta :: proc(m: ^File_Meta_Data) {
 		return
 	}
 	a := m.allocator
-	for se in m.schema {
-		delete(se.name, a)
-	}
 	delete(m.schema, a)
 	for &rg in m.row_groups {
 		destroy_row_group(&rg, a)
 	}
 	delete(m.row_groups, a)
-	destroy_key_value_metadata(m.key_value_metadata, a)
-	delete(m.created_by, a)
+	delete(m.key_value_metadata, a)
 	delete(m.column_orders, a)
 	m^ = {}
 }

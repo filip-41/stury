@@ -28,6 +28,8 @@ tape_flags_from_doc :: proc "contextless" (df: u32) -> (out: tape.Doc_Flags) {
 	if df & DOC_FLAG_TABLES                  != 0 { out += {.Tables} }
 	if df & DOC_FLAG_DEFINED_NAMES           != 0 { out += {.Defined_Names} }
 	if df & DOC_FLAG_AUTO_FILTER             != 0 { out += {.Auto_Filter} }
+	if df & DOC_FLAG_PRESERVE_FLOAT          != 0 { out += {.Preserve_Float} }
+	if df & DOC_FLAG_DSV_TEXT_COERCE         != 0 { out += {.Dsv_Text_Coerce} }
 	return
 }
 
@@ -666,7 +668,7 @@ decode_doc_block_parsed :: #force_inline proc(
 			present += {.Namespace}
 		}
 	}
-	if .Attribute in present || doc_flags & DOC_FLAG_NAMESPACED != 0 {
+	if doc_flags & DOC_FLAG_NAMESPACED != 0 {
 		present += {.Namespace}
 	}
 

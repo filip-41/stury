@@ -178,8 +178,12 @@ dotenv_struct_emit :: proc(
 	}
 	root_node, _ := edit.get_node(ov, ov.root)
 
-	members, owned_keys := edit.effective_members(ov, ov.root, scratch) or_return
+	order_err: edit.Error
+	members, owned_keys := edit.effective_members(ov, ov.root, scratch, &order_err) or_return
 	defer edit.destroy_effective_members(members, owned_keys, scratch)
+	if order_err != nil {
+		return order_err
+	}
 
 	base_list, _ := edit.collect_base_members(doc, tape.ROOT, scratch, dups = .Group) or_return
 	survived := make([]bool, len(base_list), scratch) or_return

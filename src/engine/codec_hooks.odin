@@ -301,7 +301,7 @@ encode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 		return query.text_value(h, string(out))
 	}
 
-	indent := u8(2) if (tgt.entry.family == .Yaml || tgt.entry.family == .Xml || tgt.entry.family == .Html) else u8(0)
+	indent := u8(2) if (tgt.entry.family == .Yaml || tgt.entry.family == .Xml || tgt.entry.family == .Html || tgt.entry.family == .Lua) else u8(0)
 	out, _, werr := write(&doc, tgt.entry.spec, {indent = indent}, alloc)
 	if werr != nil {
 		delete(out, alloc)

@@ -98,3 +98,27 @@ error_snippet_eof_windowing_and_binary_guards :: proc(t: ^testing.T) {
 		testing.expect(t, !ok)
 	}
 }
+
+@(test)
+error_snippet_span_underlines :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [1024]u8
+	s1, ok1 := cli.error_snippet(buf[:], transmute([]u8)string("let x = foo + 1"), 8, end_at = 11)
+	testing.expect(t, ok1)
+	testing.expect_value(t, s1, "  let x = foo + 1\n          ^~~\n")
+
+	// Single-byte or empty end_at emits a single caret.
+	s2, ok2 := cli.error_snippet(buf[:], transmute([]u8)string("abc"), 1, end_at = 2)
+	testing.expect(t, ok2)
+	testing.expect_value(t, s2, "  abc\n   ^\n")
+
+	// Clamps underline at newline boundary.
+	s3, ok3 := cli.error_snippet(buf[:], transmute([]u8)string("abc\ndef"), 1, end_at = 6)
+	testing.expect(t, ok3)
+	testing.expect_value(t, s3, "  abc\n   ^~\n")
+
+	// Multi-byte UTF-8 columns align properly.
+	s4, ok4 := cli.error_snippet(buf[:], transmute([]u8)string("a é中 b"), 2, end_at = u64(len("a é中")))
+	testing.expect(t, ok4)
+	testing.expect_value(t, s4, "  a é中 b\n    ^~\n")
+}

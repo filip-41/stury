@@ -43,6 +43,7 @@ Ast_Rule :: struct {
 Ast_Grammar :: struct {
 	rules:      [dynamic]Ast_Rule,
 	classes:    [dynamic]Char_Class,
+	warnings:   [dynamic]Warning,
 	entry_rule: u16,
 	skip_rule:  u16,
 	has_skip:   bool,
@@ -79,6 +80,7 @@ Parser :: struct {
 	in_lexical:  bool,
 	in_obj:      bool,
 	classes:     [dynamic]Char_Class,
+	warnings:    [dynamic]Warning,
 }
 
 @(private = "file")
@@ -668,6 +670,8 @@ parse_char_class :: proc(p: ^Parser, tok: Token) -> i32 {
 		i = next1
 	}
 	cc.ranges = ranges[:]
+	raw_clone, _ := strings.clone(p.src[tok.lo:tok.hi], p.out_alloc)
+	cc.raw = raw_clone
 	id := i32(len(p.classes))
 	append(&p.classes, cc)
 	if p.oom^ { fail_parse(p, tok.lo, "out of memory"); return -1 }
@@ -719,6 +723,7 @@ parse_grammar :: proc(src: string, arena_alloc, out_alloc, err_alloc: runtime.Al
 		err_alloc   = err_alloc,
 		oom         = oom,
 		classes     = make([dynamic]Char_Class, 0, 0, out_alloc),
+		warnings    = make([dynamic]Warning, 0, 0, out_alloc),
 	}
 	p.cur = lex_next(&p)
 	p.peek = lex_next(&p)
@@ -785,6 +790,7 @@ parse_grammar :: proc(src: string, arena_alloc, out_alloc, err_alloc: runtime.Al
 	if p.has_err { return {}, p.err, false }
 	if !has_entry { return {}, make_error(src, 0, "PEG grammar must define at least one non-%skip rule"), false }
 	g.classes = p.classes
+	g.warnings = p.warnings
 	return g, {}, true
 }
 
@@ -811,6 +817,16 @@ parse_choice :: proc(p: ^Parser) -> ^Ast_Node {
 }
 
 @(private = "file")
+is_consuming_atom :: proc "contextless" (n: ^Ast_Node) -> bool {
+	if n == nil { return false }
+	#partial switch n.kind {
+	case .Lit, .Class, .Any, .Regex, .Call, .Repeat, .Obj, .Arr:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
 parse_seq :: proc(p: ^Parser) -> ^Ast_Node {
 	start_off := p.cur.lo
 	if p.cur.kind == .Error { fail_parse(p, p.cur.lo, p.cur.err); return nil }
@@ -819,8 +835,18 @@ parse_seq :: proc(p: ^Parser) -> ^Ast_Node {
 	terms := make([dynamic]^Ast_Node, 0, 4, p.arena_alloc)
 	for !is_seq_end(p) && !p.has_err {
 		if p.cur.kind == .Error { fail_parse(p, p.cur.lo, p.cur.err); return nil }
+		term_tok := p.cur
 		term := parse_term(p)
 		if p.has_err || term == nil { return nil }
+		if len(terms) > 0 && terms[len(terms) - 1].kind == .Field && !term_tok.spaced && is_consuming_atom(term) {
+			line, col := offset_to_line_col(p.src, term_tok.lo)
+			append(&p.warnings, Warning{
+				message = "adjacent uncaptured term immediately follows field capture (add whitespace or group inside the field value)",
+				offset  = term_tok.lo,
+				line    = line,
+				col     = col,
+			})
+		}
 
 		if p.cur.kind == .Colon {
 			kind, coerce_off, ok_c := parse_coerce_suffix(p)

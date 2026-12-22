@@ -216,7 +216,7 @@ group_members :: proc(
 
 	new_ext: ^tape.Doc_Ext
 	defer if !committed && new_ext != nil {
-		free(new_ext, doc_alloc)
+		tape.destroy_ext(new_ext, doc_alloc)
 	}
 	if opts.remap_ext && doc.ext != nil {
 		new_ext = remap_ext(doc, root, root_end, old_to_new, st.new_nodes[:], fact_entries[:], doc_alloc, scratch) or_return

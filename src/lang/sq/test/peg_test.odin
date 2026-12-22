@@ -1,5 +1,7 @@
 package sq_tests
 
+import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -1410,3 +1412,286 @@ check {
 		}
 	}
 }
+
+@(test)
+peg_tree_search_rule_warning_propagation_and_expected :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `{scope: 'tree', rule: 'name'}` uses the specified PEG entry rule.
+	{
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		inp, iok := build_json_input(&h, `{"a":"123","b":"abc","c":{"d":"456"}}`)
+		testing.expect(t, iok)
+		defer query.release(&h, inp)
+		res := run_eval_src(t, `[for m in search(input, ~peg{ root <- [a-z]+; num <- [0-9]+ }, {scope: 'tree', rule: 'num'}) { yield m.value }]`, &h, inp)
+		defer release_result(&h, &res)
+		testing.expect_value(t, res.status, query.Status.Ok)
+		testing.expect_value(t, len(res.vals), 1)
+		if len(res.vals) == 1 {
+			testing.expect_value(t, query.length_of(&h, res.vals[0]), 2)
+		}
+	}
+
+	// 2. PEG warnings propagate into `sq.Program.warnings` with grammar-relative offset shifted to sq source.
+	{
+		p := expect_ok(t, "let g = ~peg{\n  e <- { k: [a-z]+':' }\n};\n1")
+		defer sq.destroy_program(p)
+		testing.expect_value(t, len(p.warnings), 1)
+		if len(p.warnings) == 1 {
+			testing.expect(t, strings.contains(p.warnings[0].message, "adjacent uncaptured"), p.warnings[0].message)
+			testing.expect_value(t, p.warnings[0].line, 2)
+		}
+	}
+
+	// 3. `parse` failure appends `: expected ...` after `(rule '...')`.
+	expect_eval_err_contains(t, `parse('abc', ~peg{ num <- [0-9]+ })`, `null`, `PEG parse failed at line 1, col 1 (rule 'num'): expected [0-9]`)
+}
+
+@(test)
+peg_cookbook_nginx_and_git_diff_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+
+	// 1. Nginx cookbook grammar: valid config parses with typed args & quotes; missing `;` fails cleanly.
+	nginx_prog := `
+let nginx = ~peg##{
+  %skip     := [ \t]+
+  file      <- _ws @[ (stmt _ws)* ] !.
+  stmt      <- block / directive
+  block     <- { kind = "block", name: ident, args: @[ arg* ], "{" _ws body: @[ (stmt _ws)* ] "}" }
+  directive <- { kind = "directive", name: ident, args: @[ arg+ ] ";" }
+  ident     := [a-zA-Z_][a-zA-Z0-9_-]*
+  arg       <- num / bool_kw / dquoted / squoted / bare
+  num       := [0-9]+ ![^\s;{}#"'] :int
+  bool_kw   := ("on" / "off") ![^\s;{}#"'] :bool
+  dquoted   := "\"" <~r/(?:[^"\\]|\\.)*/> "\""
+  squoted   := "'" <~r/(?:[^'\\]|\\.)*/> "'"
+  bare      := [^\s;{}#"']+
+  _ws       := ([ \t\r\n] / "#" [^\n]*)*
+}##;
+parse(input, nginx)`
+
+	ok_cfg, ok_ok := query.text_value(&h, "# comment\nserver {\n  listen 8080;\n  server_name \"api.example\" 'internal';\n  gzip on;\n}\n")
+	testing.expect(t, ok_ok == .Ok)
+	defer query.release(&h, ok_cfg)
+	r_ok := run_eval_src(t, nginx_prog, &h, ok_cfg)
+	defer release_result(&h, &r_ok)
+	testing.expect_value(t, r_ok.status, query.Status.Ok)
+	testing.expect_value(t, len(r_ok.vals), 1)
+	if len(r_ok.vals) == 1 {
+		srv, _ := query.element(&h, r_ok.vals[0], 0); defer query.release(&h, srv)
+		body, _ := query.member(&h, srv, "body"); defer query.release(&h, body)
+		testing.expect_value(t, query.length_of(&h, body), 3)
+		d1, _ := query.element(&h, body, 1); defer query.release(&h, d1)
+		args1, _ := query.member(&h, d1, "args"); defer query.release(&h, args1)
+		a0, _ := query.element(&h, args1, 0); defer query.release(&h, a0)
+		a1, _ := query.element(&h, args1, 1); defer query.release(&h, a1)
+		testing.expect_value(t, query.text_of(a0), "api.example")
+		testing.expect_value(t, query.text_of(a1), "internal")
+	}
+
+	// Missing semicolon must NOT merge `listen 8080` and `gzip on;` into one directive.
+	bad_cfg, bad_ok := query.text_value(&h, "server {\n  listen 8080\n  gzip on;\n}\n")
+	testing.expect(t, bad_ok == .Ok)
+	defer query.release(&h, bad_cfg)
+	r_bad := run_eval_src(t, nginx_prog, &h, bad_cfg)
+	defer release_result(&h, &r_bad)
+	testing.expect_value(t, r_bad.status, query.Status.Error)
+
+	// 2. Git-diff cookbook grammar preserves text, binary, mode-only, rename-only, empty, and no-trailing-NL entries.
+	diff_prog := `
+let git_diff = ~peg{
+  diff      <- @[ file_blk* ] !.
+  file_blk  <- {
+    "diff --git " old: path_tok " " new: path_tok _nl_eof
+    _meta*
+    ("--- " [^\r\n]* _nl_eof "+++ " [^\r\n]* _nl_eof hunks: @[ hunk* ])?
+  }
+  _meta     := !("diff --git " / "--- ") ([^\r\n]+ _nl_eof / _nl)
+  hunk      <- {
+    "@@ -" old_start: uint ("," old_len: uint)?
+    " +"   new_start: uint ("," new_len: uint)?
+    " @@" [^\r\n]* _nl_eof
+    lines: @[ hunk_line* ]
+  }
+  hunk_line <- { op: <[+\- ]>, text: line_val _nl_eof } / _noeol
+  _noeol    := "\\ No newline at end of file" _nl_eof
+  path_tok  := [^\r\n ]+
+  uint      := [0-9]+ :int
+  line_val  := [^\r\n]*
+  _nl       := "\r"? "\n"
+  _nl_eof   := _nl / !.
+};
+let files = parse(input, git_diff);
+[group f in files[*] by path = f.new into fs {
+  let adds = count(for x in fs[*] { for h in x.hunks[*] { for l in h.lines[*] where l.op == "+" { yield l } } });
+  let dels = count(for x in fs[*] { for h in x.hunks[*] { for l in h.lines[*] where l.op == "-" { yield l } } });
+  yield { path, adds, dels, first_hunk_line: loc(first(fs).hunks[0]).line ?? null }
+}]`
+	diff_text := strings.concatenate({
+		"diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1,2 +1,2 @@\n-old\n+new\n",
+		"diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n",
+		"diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n",
+		"diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n",
+		"diff --git a/empty.txt b/empty.txt\n",
+		"diff --git a/tail.sh b/tail.sh\nold mode 100644\nnew mode 100755",
+	})
+	defer delete(diff_text)
+	dv, dok := query.text_value(&h, diff_text)
+	testing.expect(t, dok == .Ok)
+	defer query.release(&h, dv)
+	r_diff := run_eval_src(t, diff_prog, &h, dv)
+	defer release_result(&h, &r_diff)
+	testing.expect_value(t, r_diff.status, query.Status.Ok)
+	testing.expect_value(t, len(r_diff.vals), 1)
+	if len(r_diff.vals) == 1 {
+		testing.expect_value(t, query.length_of(&h, r_diff.vals[0]), 6)
+		e0, _ := query.element(&h, r_diff.vals[0], 0); defer query.release(&h, e0)
+		hl0, _ := query.member(&h, e0, "first_hunk_line"); defer query.release(&h, hl0)
+		testing.expect_value(t, hl0.kind, query.Kind.Int)
+		e1, _ := query.element(&h, r_diff.vals[0], 1); defer query.release(&h, e1)
+		hl1, _ := query.member(&h, e1, "first_hunk_line"); defer query.release(&h, hl1)
+		testing.expect_value(t, hl1.kind, query.Kind.Null)
+		e5, _ := query.element(&h, r_diff.vals[0], 5); defer query.release(&h, e5)
+		p5, _ := query.member(&h, e5, "path"); defer query.release(&h, p5)
+		testing.expect_value(t, query.text_of(p5), "b/tail.sh")
+	}
+}
+
+@(test)
+sq_include_module_expansion_errors_and_guards :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Mem_Resolver :: struct {
+		files: map[string]string,
+	}
+	mem_resolve :: proc(user: rawptr, from_file, include_path: string, alloc: runtime.Allocator) -> (canon_id, disp_name, source_text, err_msg: string, ok: bool) {
+		_ = from_file
+		mr := (^Mem_Resolver)(user)
+		if text, found := mr.files[include_path]; found {
+			return strings.clone(include_path, alloc), strings.clone(include_path, alloc), strings.clone(text, alloc), "", true
+		}
+		return "", "", "", strings.clone("not found", alloc), false
+	}
+
+	mr := Mem_Resolver{files = make(map[string]string)}
+	defer delete(mr.files)
+	mr.files["common.sq"] = "let BASE = 10;\ndef add_base(x) = x + BASE\n"
+	mr.files["left.sq"] = "include \"common.sq\"\ndef from_left(x) = add_base(x) + 1\n"
+	mr.files["right.sq"] = "include \"common.sq\";\ndef from_right(x) = add_base(x) + 2;\n"
+	mr.files["cyc_a.sq"] = "include \"cyc_b.sq\"\n"
+	mr.files["cyc_b.sq"] = "include \"cyc_a.sq\"\n"
+	mr.files["bad_input.sq"] = "input: int;\n"
+	mr.files["bad_body.sq"] = "def f() = 1;\n1 + 2\n"
+	mr.files["bad_update.sq"] = "update { set input.a = 1 }\n"
+	mr.files["bad_check.sq"] = "check { assert true }\n"
+	mr.files["bad_err.sq"] = "let ok = 1;\nlet bad = unknown_sym;\n"
+	mr.files["warn_mod.sq"] = "let g = ~peg{ e <- { k: [a-z]+':' } };\n"
+	mr.files["rt_err.sq"] = "def boom(x) =\n  x / 0\n"
+	res := sq.Module_Resolver{user = &mr, resolve = mem_resolve}
+
+	// 1. Diamond dedup + source-order splicing + contextual variable named `include`.
+	{
+		p, errs := sq.compile("include \"left.sq\"\ninclude \"right.sq\";\nlet include = 100;\nfrom_left(include) + from_right(0)", {source_name = "main.sq", resolver = res})
+		testing.expect_value(t, len(errs), 0)
+		defer sq.destroy_program(p)
+		testing.expect(t, p != nil)
+		if p != nil {
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer query.heap_destroy(&h)
+			out: [dynamic]query.Value
+			defer {
+				for v in out { query.release(&h, v) }
+				delete(out)
+			}
+			Cap :: struct { h: ^query.Heap, out: ^[dynamic]query.Value }
+			cap := Cap{h = &h, out = &out}
+			st := sq.eval(p, &h, {input = query.NULL}, proc(u: rawptr, v: query.Value) -> (bool, query.Status) {
+				c := (^Cap)(u)
+				append(c.out, v)
+				return true, .Ok
+			}, &cap)
+			testing.expect_value(t, st, query.Status.Ok)
+			testing.expect_value(t, len(out), 1)
+			if len(out) == 1 {
+				testing.expect_value(t, out[0].i, i64(123))
+			}
+		}
+	}
+
+	// 2. Cycle detection reports full cycle chain.
+	{
+		p, errs := sq.compile("include \"cyc_a.sq\"\n1", {source_name = "main.sq", resolver = res})
+		defer sq.destroy_errors(errs)
+		testing.expect(t, p == nil)
+		testing.expect(t, len(errs) > 0)
+		if len(errs) > 0 {
+			testing.expect(t, strings.contains(errs[0].message, "cyclic include: cyc_a.sq -> cyc_b.sq -> cyc_a.sq"), errs[0].message)
+		}
+	}
+
+	// 3. Nil resolver rejects `include`.
+	{
+		p, errs := sq.compile("include \"common.sq\"\n1")
+		defer sq.destroy_errors(errs)
+		testing.expect(t, p == nil)
+		testing.expect(t, len(errs) > 0)
+		if len(errs) > 0 {
+			testing.expect(t, strings.contains(errs[0].message, "no module resolver"), errs[0].message)
+		}
+	}
+
+	// 4. Library-only mode rejects `input:`, body expressions, `update`, and `check`.
+	for inc in ([?]string{"bad_input.sq", "bad_body.sq", "bad_update.sq", "bad_check.sq"}) {
+		src := fmt.aprintf("include \"%s\"\n1", inc)
+		defer delete(src)
+		p, errs := sq.compile(src, {source_name = "main.sq", resolver = res})
+		defer sq.destroy_errors(errs)
+		testing.expectf(t, p == nil && len(errs) > 0, "expected rejection for %s", inc)
+		if len(errs) > 0 {
+			testing.expect_value(t, errs[0].file, inc)
+		}
+	}
+
+	// 5. Compile errors, warnings, and runtime errors attribute file, line, and source text.
+	{
+		p, errs := sq.compile("include \"bad_err.sq\"\n1", {source_name = "main.sq", resolver = res})
+		defer sq.destroy_errors(errs)
+		testing.expect(t, p == nil && len(errs) > 0)
+		if len(errs) > 0 {
+			testing.expect_value(t, errs[0].file, "bad_err.sq")
+			testing.expect_value(t, errs[0].line, 2)
+			testing.expect(t, strings.contains(errs[0].source, "unknown_sym"), errs[0].source)
+		}
+	}
+	{
+		p, errs := sq.compile("include \"warn_mod.sq\"\n1", {source_name = "main.sq", resolver = res})
+		defer sq.destroy_errors(errs)
+		testing.expect_value(t, len(errs), 0)
+		defer sq.destroy_program(p)
+		testing.expect_value(t, len(p.warnings), 1)
+		if len(p.warnings) == 1 {
+			testing.expect_value(t, p.warnings[0].file, "warn_mod.sq")
+			testing.expect_value(t, p.warnings[0].line, 1)
+		}
+	}
+	{
+		p, errs := sq.compile("include \"rt_err.sq\"\nboom(5)", {source_name = "main.sq", resolver = res})
+		defer sq.destroy_errors(errs)
+		testing.expect_value(t, len(errs), 0)
+		defer sq.destroy_program(p)
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		st := sq.eval(p, &h, {input = query.NULL}, proc(_: rawptr, _: query.Value) -> (bool, query.Status) { return true, .Ok }, nil)
+		testing.expect_value(t, st, query.Status.Error)
+		e := query.take_error(&h)
+		defer query.destroy_error(&h, &e)
+		testing.expect(t, strings.contains(query.error_summary(&e, ""), "rt_err.sq:2:5"), query.error_summary(&e, ""))
+	}
+}
+

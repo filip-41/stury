@@ -559,8 +559,12 @@ plan_sheet_edits :: proc(
 		return edit.refuse(.Root_Shape, "worksheet value must remain an array of rows")
 	}
 
-	elems := edit.effective_elements(ov, sheet_h, allocator) or_return
+	order_err: edit.Error
+	elems := edit.effective_elements(ov, sheet_h, allocator, &order_err) or_return
 	defer delete(elems, allocator)
+	if order_err != nil {
+		return order_err
+	}
 
 	n_base := int(entry.row_n)
 	row_nums := sm.row_nums[entry.row_lo:][:entry.row_n]
@@ -765,8 +769,12 @@ plan_sheet_edits :: proc(
 			if base_row_n != tape.NO_NODE && uint(base_row_n) < uint(len(ov.base.nodes)) {
 				orig_cols = tape.child_count(ov.base, base_row_n, ov.base.nodes[base_row_n])
 			}
-			row_elems := edit.effective_elements(ov, el.handle, allocator) or_return
+			row_order_err: edit.Error
+			row_elems := edit.effective_elements(ov, el.handle, allocator, &row_order_err) or_return
 			defer delete(row_elems, allocator)
+			if row_order_err != nil {
+				return row_order_err
+			}
 
 			c_kept := 0
 			for cel, ci in row_elems {
@@ -820,8 +828,12 @@ plan_sheet_edits :: proc(
 		if edit.node_kind(ov, el.handle) != .Object {
 			return edit.refuse(.Wrong_Container, "headed worksheet row must be an object")
 		}
-		members, owned_keys := edit.effective_members(ov, el.handle, allocator) or_return
+		m_order_err: edit.Error
+		members, owned_keys := edit.effective_members(ov, el.handle, allocator, &m_order_err) or_return
 		defer edit.destroy_effective_members(members, owned_keys, allocator)
+		if m_order_err != nil {
+			return m_order_err
+		}
 
 		seen_col := make([dynamic]bool, len(headers), allocator) or_return
 		defer delete(seen_col)
@@ -911,8 +923,12 @@ plan_sheet_edits :: proc(
 				if edit.node_kind(ov, ah) != .Array {
 					return edit.refuse(.Wrong_Container, "appended row in headerless sheet must be an array")
 				}
-				relems := edit.effective_elements(ov, ah, allocator) or_return
+				a_order_err: edit.Error
+				relems := edit.effective_elements(ov, ah, allocator, &a_order_err) or_return
 				defer delete(relems, allocator)
+				if a_order_err != nil {
+					return a_order_err
+				}
 				for cel, ci in relems {
 					if entry.col_limit > 0 && u32(ci) >= entry.col_limit {
 						return edit.refuse(.Bad_Position, "appended row exceeds selected table/range width")
@@ -932,8 +948,12 @@ plan_sheet_edits :: proc(
 				if len(headers) == 0 && !can_add_cols {
 					return edit.refuse(.Invalid_Result, "cannot append object row to sheet with no headers")
 				}
-				members, owned_keys := edit.effective_members(ov, ah, allocator) or_return
+				am_order_err: edit.Error
+				members, owned_keys := edit.effective_members(ov, ah, allocator, &am_order_err) or_return
 				defer edit.destroy_effective_members(members, owned_keys, allocator)
+				if am_order_err != nil {
+					return am_order_err
+				}
 				seen_col := make([dynamic]bool, len(headers), allocator) or_return
 				defer delete(seen_col)
 				for m in members {
@@ -1322,8 +1342,12 @@ build_sheet_patch_plans :: proc(
 		if edit.node_kind(ov, root_h) != .Object {
 			return false, edit.refuse(.Root_Shape, "workbook root must remain an object in --all-sheets mode")
 		}
-		members, owned_keys := edit.effective_members(ov, root_h, allocator) or_return
+		root_order_err: edit.Error
+		members, owned_keys := edit.effective_members(ov, root_h, allocator, &root_order_err) or_return
 		defer edit.destroy_effective_members(members, owned_keys, allocator)
+		if root_order_err != nil {
+			return false, root_order_err
+		}
 
 		if len(members) == 0 {
 			return false, edit.refuse(.Invalid_Result, "cannot delete all worksheets from workbook")

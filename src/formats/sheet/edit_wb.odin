@@ -975,8 +975,12 @@ collect_added_sheet_rows :: proc(
 	if edit.node_kind(ov, sheet_h) != .Array {
 		return edit.refuse(.Root_Shape, "added worksheet value must be an array of rows")
 	}
-	elems := edit.effective_elements(ov, sheet_h, allocator) or_return
+	order_err: edit.Error
+	elems := edit.effective_elements(ov, sheet_h, allocator, &order_err) or_return
 	defer delete(elems, allocator)
+	if order_err != nil {
+		return order_err
+	}
 	if len(elems) == 0 {
 		return nil
 	}
@@ -993,8 +997,12 @@ collect_added_sheet_rows :: proc(
 			if edit.node_kind(ov, el.handle) != .Array {
 				return edit.refuse(.Wrong_Container, "headerless worksheet row must be an array")
 			}
-			relems := edit.effective_elements(ov, el.handle, allocator) or_return
+			r_order_err: edit.Error
+			relems := edit.effective_elements(ov, el.handle, allocator, &r_order_err) or_return
 			defer delete(relems, allocator)
+			if r_order_err != nil {
+				return r_order_err
+			}
 			if len(relems) > MAX_SHEET_COLS {
 				return edit.refuse(.Bad_Position, "added worksheet exceeds spreadsheet column limit")
 			}
@@ -1034,8 +1042,12 @@ collect_added_sheet_rows :: proc(
 		if edit.node_kind(ov, el.handle) != .Object {
 			return edit.refuse(.Wrong_Container, "headed worksheet row must be an object")
 		}
-		members, owned_keys := edit.effective_members(ov, el.handle, allocator) or_return
+		m_order_err: edit.Error
+		members, owned_keys := edit.effective_members(ov, el.handle, allocator, &m_order_err) or_return
 		defer edit.destroy_effective_members(members, owned_keys, allocator)
+		if m_order_err != nil {
+			return m_order_err
+		}
 
 		row_cells := make([dynamic]Cell_Patch, 0, len(members), allocator)
 		row_pushed := false

@@ -114,7 +114,7 @@ run_inspect :: proc(
 		}
 		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		label := disp if multi else ""
-		json_bytes, ierr := engine.inspect_to_json(v.data, sp, ro, label, alloc, framing = fr)
+		json_bytes, ierr := engine.inspect_to_json(v.data, sp, ro, label, alloc, framing = fr, path_hint = disp)
 		if ierr != nil {
 			_ = print_tape_error(stderr_w, disp, ierr, v.data, sp)
 			has_exec_err = true

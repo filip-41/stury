@@ -98,7 +98,10 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 			f.run = lo
 			return s, .Skip
 		}
-		head, tail := h.format.bounds(h.base[:h.len], t)
+		head, tail: u8
+		if h.format != nil && h.format.bounds != nil {
+			head, tail = h.format.bounds(h.base[:h.len], t)
+		}
 		if !store_raw(h, lo - u64(head), t.lo + u64(t.n) + u64(tail), dest) {
 			return refuse_memory(h, s, t)
 		}
@@ -224,10 +227,37 @@ positional :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, $numb
 @(private = "file")
 open_target_map :: proc "contextless" (h: ^Reader, dest: uintptr, info: ^runtime.Map_Info) -> (seen: u64, ok: bool) {
 	raw := (^runtime.Raw_Map)(dest)
-	if len(h.before) > 0 && raw_map_data(raw^) != 0 && !hold_map(h, dest, info) {
+	already_held := len(h.before) > 0 && held_of(h, dest, true) != nil
+	if len(h.before) > 0 && !already_held && raw_map_data(raw^) != 0 && !hold_map(h, dest, info) {
 		return 0, false
 	}
+	if !already_held && raw_map_data(raw^) != 0 && (raw.allocator.procedure != h.allocator.procedure || raw.allocator.data != h.allocator.data) {
+		if !migrate_target_map(h, raw, info) {
+			return 0, false
+		}
+	}
 	return u64(raw.len != 0), true
+}
+
+@(private = "file", cold)
+migrate_target_map :: proc "contextless" (h: ^Reader, raw: ^runtime.Raw_Map, info: ^runtime.Map_Info) -> bool {
+	context = h.ctx
+	old_map := raw^
+	new_map, err := raw_map_alloc(info, raw_map_log2_cap(old_map), h.allocator)
+	if err != nil {
+		return false
+	}
+	if old_map.len > 0 {
+		raw_map_rehash(old_map, &new_map, info)
+		new_map.len = old_map.len
+	}
+	new_map.allocator = h.caller
+	if old_map.allocator.procedure == nil {
+		old_map.allocator = h.caller
+	}
+	_ = raw_map_free(old_map, info)
+	raw^ = new_map
+	return true
 }
 
 @(private = "file")

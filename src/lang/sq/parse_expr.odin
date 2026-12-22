@@ -55,7 +55,7 @@ parse_if_chain :: proc(p: ^Parser) -> ^Expr {
 	if p.has_err || !p_expect_kw(p, "then", "expected 'then' after if condition") { return nil }
 	then_e := parse_expr(p)
 	if p.has_err { return nil }
-	e := p_new_expr(p, .If, tok.lo)
+	e := p_new_expr(p, .If, tok.lo, p_end_hi(p, tok.hi))
 	if e == nil { return nil }
 	e.cond = cond
 	e.then_expr = then_e
@@ -64,12 +64,14 @@ parse_if_chain :: proc(p: ^Parser) -> ^Expr {
 		if p.has_err { return nil }
 		e.else_expr = el
 		e.has_else = true
+		e.span.hi = max(e.span.hi, el.span.hi)
 	} else if p_kw(p, "else") {
 		p_advance(p)
 		el := parse_expr(p)
 		if p.has_err { return nil }
 		e.else_expr = el
 		e.has_else = true
+		e.span.hi = max(e.span.hi, el.span.hi)
 	}
 	return e
 }
@@ -108,9 +110,10 @@ parse_left_binop :: proc(p: ^Parser, min_prec, max_prec: int, leaf: proc(^Parser
 		tok := p_advance(p)
 		rhs := parse_left_binop(p, prec + 1, max_prec, leaf) if prec < max_prec else leaf(p)
 		if p.has_err { return nil }
-		e := p_new_expr(p, .Binary, tok.lo)
+		e := p_new_expr(p, .Binary, tok.lo, tok.hi)
 		if e == nil { return nil }
 		e.op, e.a, e.b = op, lhs, rhs
+		e.span = p_span_to(p, lhs.span.lo, rhs.span.hi)
 		lhs = e
 	}
 	return lhs
@@ -132,7 +135,7 @@ parse_not :: proc(p: ^Parser) -> ^Expr {
 	res := parse_comparison(p)
 	if p.has_err { return nil }
 	for _ in 0 ..< count {
-		u := p_new_expr(p, .Unary, first_tok.lo)
+		u := p_new_expr(p, .Unary, first_tok.lo, res.span.hi)
 		if u == nil { return nil }
 		u.unop, u.a = .Not, res
 		res = u
@@ -177,9 +180,10 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 	if two_tokens { p_advance(p) }
 	rhs := parse_with(p)
 	if p.has_err { return nil }
-	e := p_new_expr(p, .Binary, op_tok.lo)
+	e := p_new_expr(p, .Binary, op_tok.lo, op_tok.hi)
 	if e == nil { return nil }
 	e.op, e.a, e.b = op, lhs, rhs
+	e.span = p_span_to(p, lhs.span.lo, rhs.span.hi)
 	if _, _, more := peek_comparison_op(p); more {
 		p_fail(p, .Syntax, "comparisons are non-associative; use parentheses", p.cur)
 		return nil
@@ -221,9 +225,10 @@ parse_with_clause :: proc(p: ^Parser, lhs: ^Expr) -> ^Expr {
 		break
 	}
 	if !p_expect_kind(p, .RBrace, "expected '}' to close with block") { return nil }
-	e := p_new_expr(p, .With, wtok.lo)
+	e := p_new_expr(p, .With, wtok.lo, p_end_hi(p, wtok.hi))
 	if e == nil { return nil }
 	e.base, e.with_entries = lhs, entries[:]
+	e.span = p_span_to(p, lhs.span.lo, p_end_hi(p, wtok.hi))
 	return e
 }
 
@@ -268,7 +273,7 @@ parse_unary :: proc(p: ^Parser) -> ^Expr {
 	res := parse_postfix(p)
 	if p.has_err { return nil }
 	for _ in 0 ..< count {
-		u := p_new_expr(p, .Unary, first_tok.lo)
+		u := p_new_expr(p, .Unary, first_tok.lo, res.span.hi)
 		if u == nil { return nil }
 		u.unop, u.a = .Neg, res
 		res = u
@@ -302,7 +307,7 @@ parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 			fname, ok := p_parse_dot_word(p, dot, msg)
 			if !ok { return nil }
 			ekind: Expr_Kind = .Member if tok_kind == .Dot else (.Opt_Member if tok_kind == .Opt_Dot else .Fact)
-			ne := p_new_expr(p, ekind, dot.lo)
+			ne := p_new_expr(p, ekind, dot.lo, p_end_hi(p, dot.hi))
 			if ne == nil { return nil }
 			ne.base = e
 			ne.name = fname
@@ -316,7 +321,7 @@ parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 			dot := p_advance(p)
 			aname, ok := p_parse_dot_attr_name(p, dot)
 			if !ok { return nil }
-			ne := p_new_expr(p, .Attr, dot.lo)
+			ne := p_new_expr(p, .Attr, dot.lo, p_end_hi(p, dot.hi))
 			if ne == nil { return nil }
 			ne.base = e
 			ne.name = aname
@@ -328,7 +333,7 @@ parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 			}
 			chain_depth += 1
 			tok := p_advance(p)
-			ne := p_new_expr(p, .Projection, tok.lo)
+			ne := p_new_expr(p, .Projection, tok.lo, tok.hi)
 			if ne == nil { return nil }
 			ne.base = e
 			e = ne
@@ -353,14 +358,14 @@ parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 					if p.has_err { return nil }
 				}
 				if !p_expect_kind(p, .RBracket, "expected ']' to close slice") { return nil }
-				ne := p_new_expr(p, .Opt_Slice if opt else .Slice, btok.lo)
+				ne := p_new_expr(p, .Opt_Slice if opt else .Slice, btok.lo, p_end_hi(p, btok.hi))
 				if ne == nil { return nil }
 				ne.base, ne.lo, ne.hi = e, lo, hi
 				e = ne
 				continue
 			}
 			if !p_expect_kind(p, .RBracket, "expected ']' to close index") { return nil }
-			ne := p_new_expr(p, .Opt_Index if opt else .Index, btok.lo)
+			ne := p_new_expr(p, .Opt_Index if opt else .Index, btok.lo, p_end_hi(p, btok.hi))
 			if ne == nil { return nil }
 			ne.base, ne.lo = e, lo
 			e = ne
@@ -380,19 +385,19 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		switch word {
 		case "absent":
 			p_advance(p)
-			return p_new_expr(p, .Absent, tok.lo)
+			return p_new_expr(p, .Absent, tok.lo, tok.hi)
 		case "null":
 			p_advance(p)
-			return p_new_expr(p, .Null, tok.lo)
+			return p_new_expr(p, .Null, tok.lo, tok.hi)
 		case "true", "false":
 			p_advance(p)
-			e := p_new_expr(p, .Bool, tok.lo)
+			e := p_new_expr(p, .Bool, tok.lo, tok.hi)
 			if e == nil { return nil }
 			e.bool_val = word == "true"
 			return e
 		case "input":
 			p_advance(p)
-			e := p_new_expr(p, .Ident, tok.lo)
+			e := p_new_expr(p, .Ident, tok.lo, tok.hi)
 			if e == nil { return nil }
 			e.name = p_clone(p, "input")
 			return e
@@ -420,11 +425,11 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		if !p.cur.newline_before && p_eat_kind(p, .LParen) {
 			args, aok := parse_call_args(p, "expected ')' after call arguments")
 			if !aok { return nil }
-			e := p_new_expr(p, .Call, tok.lo)
+			e := p_new_expr(p, .Call, tok.lo, p_end_hi(p, tok.hi))
 			if e != nil { e.call_name, e.args = name, args }
 			return e
 		}
-		e := p_new_expr(p, .Ident, tok.lo)
+		e := p_new_expr(p, .Ident, tok.lo, tok.hi)
 		if e != nil { e.name = name }
 		return e
 
@@ -436,12 +441,12 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		num := parse_number_literal(p, tok)
 		if p.has_err { return nil }
 		if num.kind == .Int {
-			e := p_new_expr(p, .Int, tok.lo)
+			e := p_new_expr(p, .Int, tok.lo, tok.hi)
 			if e == nil { return nil }
 			e.int_val = num.int_val
 			return e
 		}
-		e := p_new_expr(p, .Float, tok.lo)
+		e := p_new_expr(p, .Float, tok.lo, tok.hi)
 		if e == nil { return nil }
 		e.float_val = num.float_val
 		return e
@@ -450,7 +455,7 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		p_advance(p)
 		text := p_decode_string(p, tok)
 		if p.has_err { return nil }
-		e := p_new_expr(p, .String, tok.lo)
+		e := p_new_expr(p, .String, tok.lo, tok.hi)
 		if e == nil { return nil }
 		e.text = text
 		return e
@@ -462,7 +467,7 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		p_advance(p)
 		pat_text, flags_text, rflags, rok := p_parse_regex_fields(p, tok)
 		if !rok { return nil }
-		e := p_new_expr(p, .Pattern_Literal, tok.lo)
+		e := p_new_expr(p, .Pattern_Literal, tok.lo, max(tok.hi, tok.flags_hi))
 		if e != nil {
 			e.pattern_kind, e.pattern_text, e.pattern_flags, e.regex_flags = .Regex, pat_text, flags_text, rflags
 		}
@@ -471,7 +476,7 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 	case .Glob:
 		p_advance(p)
 		raw := string(p.src[tok.lo:tok.hi])
-		e := p_new_expr(p, .Pattern_Literal, tok.lo)
+		e := p_new_expr(p, .Pattern_Literal, tok.lo, tok.hi)
 		if e == nil { return nil }
 		e.pattern_kind = .Glob
 		e.pattern_text = p_clone(p, raw)
@@ -481,7 +486,7 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		p_advance(p)
 		inner := parse_structural_pattern(p)
 		if p.has_err { return nil }
-		e := p_new_expr(p, .Pattern_Literal, tok.lo)
+		e := p_new_expr(p, .Pattern_Literal, tok.lo, p_end_hi(p, tok.hi))
 		if e == nil { return nil }
 		e.pattern_kind = .Structural
 		e.pattern = inner
@@ -490,7 +495,7 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 	case .Peg_Literal:
 		p_advance(p)
 		raw := string(p.src[tok.lo:tok.hi])
-		e := p_new_expr(p, .Pattern_Literal, tok.lo)
+		e := p_new_expr(p, .Pattern_Literal, tok.lo, tok.hi)
 		if e == nil { return nil }
 		e.pattern_kind = .Peg
 		e.pattern_text = p_clone(p, raw)
@@ -536,7 +541,7 @@ parse_array_literal :: proc(p: ^Parser) -> ^Expr {
 		break
 	}
 	if !p_expect_kind(p, .RBracket, "expected ']' to close array literal") { return nil }
-	e := p_new_expr(p, .Array, tok.lo)
+	e := p_new_expr(p, .Array, tok.lo, p_end_hi(p, tok.hi))
 	if e == nil { return nil }
 	e.items = items[:]
 	return e
@@ -598,7 +603,7 @@ parse_object_literal :: proc(p: ^Parser) -> ^Expr {
 		return nil
 	}
 	if !p_expect_kind(p, .RBrace, "expected '}' to close object literal") { return nil }
-	e := p_new_expr(p, .Object, tok.lo)
+	e := p_new_expr(p, .Object, tok.lo, p_end_hi(p, tok.hi))
 	if e == nil { return nil }
 	e.fields = fields[:]
 	return e
@@ -637,7 +642,7 @@ parse_interp_expr :: proc(p: ^Parser) -> ^Expr {
 		return nil
 	}
 	p_advance(p)
-	e := p_new_expr(p, .Interp, start.lo)
+	e := p_new_expr(p, .Interp, start.lo, p_end_hi(p, start.hi))
 	if e == nil { return nil }
 	e.parts = parts[:]
 	return e
@@ -672,7 +677,7 @@ parse_match_expr :: proc(p: ^Parser) -> ^Expr {
 		return nil
 	}
 	if !p_expect_kind(p, .RBrace, "expected '}' to close match expression") { return nil }
-	e := p_new_expr(p, .Match, tok.lo)
+	e := p_new_expr(p, .Match, tok.lo, p_end_hi(p, tok.hi))
 	if e == nil { return nil }
 	e.subject = subject
 	e.arms = arms[:]

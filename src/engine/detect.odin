@@ -13,11 +13,13 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
 import "stury:lib/base/spell"
-import "stury:lib/core/bstury"
+import "stury:formats/bstury"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
+import "stury:formats/properties"
 import "stury:formats/sheet"
 import "stury:formats/toml"
 import "stury:formats/xml"
@@ -311,13 +313,16 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 		}
 	}
 
+	if looks_like_lua(src[p:]) && lua.validate(src, .Lua, {}, allocator) == nil {
+		return entry_of_detect(.Lua, .Single)
+	}
 	if looks_like_hcl(src[p:]) && hcl.validate(src, .Hcl, {}, allocator) == nil {
 		return entry_of_detect(.Hcl, .Single)
 	}
 	if looks_like_ini(src[p:]) && ini.validate(src, .Ini, {}, allocator) == nil {
 		return entry_of_detect(.Ini, .Single)
 	}
-	if looks_like_dotenv(src[p:]) && dotenv.validate(src, .Dotenv, {}, allocator) == nil {
+	if !looks_like_properties(src[p:]) && looks_like_dotenv(src[p:]) && dotenv.validate(src, .Dotenv, {}, allocator) == nil {
 		return entry_of_detect(.Dotenv, .Single)
 	}
 
@@ -334,6 +339,10 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 				return e, fr, true
 			}
 		}
+	}
+
+	if !(tried_json && (first == '[' || first == '{')) && looks_like_properties(src[p:]) && properties.validate(src, .Properties, {}, allocator) == nil {
+		return entry_of_detect(.Properties, .Single)
 	}
 
 	if tried_json {
@@ -509,6 +518,145 @@ looks_like_ini :: proc "contextless" (s: []u8) -> bool {
 		}
 	}
 	return false
+}
+
+@(private = "file")
+looks_like_lua :: proc "contextless" (s: []u8) -> bool #no_bounds_check {
+	n := len(s)
+	if n == 0 {
+		return false
+	}
+	// Line-1 shebang referencing lua.
+	if n >= 5 && s[0] == '#' && s[1] == '!' {
+		eol := min(n, 128)
+		for i in 2 ..< eol {
+			if s[i] == '\n' || s[i] == '\r' { eol = i; break }
+		}
+		line := string(s[2:eol])
+		for i := 0; i + 3 <= len(line); i += 1 {
+			if spell.ascii_eq_fold(line[i:i + 3], "lua") {
+				return true
+			}
+		}
+		return false
+	}
+	// Skip leading `--` line comments (never `---`, which is a YAML document marker) and block comments.
+	p := 0
+	saw_dash_comment := false
+	for p < n {
+		for p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') {
+			p += 1
+		}
+		if p + 1 < n && s[p] == '-' && s[p + 1] == '-' {
+			if p + 2 < n && s[p + 2] == '-' {
+				return false
+			}
+			saw_dash_comment = true
+			p += 2
+			if p < n && s[p] == '[' {
+				if end, matched := scan_lua_long_close(s, p); matched {
+					p = end
+					continue
+				}
+			}
+			for p < n && s[p] != '\n' {
+				p += 1
+			}
+			continue
+		}
+		break
+	}
+	if p >= n {
+		return false // comment-only input must not be stolen as Lua
+	}
+	rest := s[p:]
+	if len(rest) >= 7 && string(rest[:6]) == "return" && (rest[6] == ' ' || rest[6] == '\t' || rest[6] == '\n' || rest[6] == '\r' || rest[6] == '{') {
+		return true
+	}
+	if saw_dash_comment && ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z') || rest[0] == '_') {
+		q := 1
+		for q < len(rest) && ((rest[q] >= 'A' && rest[q] <= 'Z') || (rest[q] >= 'a' && rest[q] <= 'z') || (rest[q] >= '0' && rest[q] <= '9') || rest[q] == '_') {
+			q += 1
+		}
+		for q < len(rest) && (rest[q] == ' ' || rest[q] == '\t') {
+			q += 1
+		}
+		if q < len(rest) && rest[q] == '=' && (q + 1 >= len(rest) || rest[q + 1] != '=') {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+looks_like_properties :: proc "contextless" (s: []u8) -> bool #no_bounds_check {
+	n := len(s)
+	if n == 0 {
+		return false
+	}
+	limit := min(n, 512)
+	i := 0
+	saw_bang_comment := false
+	saw_prop_entry := false
+	for i < limit {
+		for i < limit && (s[i] == ' ' || s[i] == '\t' || s[i] == '\f' || s[i] == '\r' || s[i] == '\n') {
+			i += 1
+		}
+		if i >= limit {
+			break
+		}
+		if s[i] == '#' {
+			for i < limit && s[i] != '\n' {
+				i += 1
+			}
+			continue
+		}
+		if s[i] == '!' {
+			// Reject YAML tags (`!tag`, `!!str`, `!foo bar`) — Java bang comments start with `! `, `!\t`, or bare `!`.
+			if i + 1 < limit && s[i + 1] != ' ' && s[i + 1] != '\t' && s[i + 1] != '\r' && s[i + 1] != '\n' {
+				return false
+			}
+			saw_bang_comment = true
+			for i < limit && s[i] != '\n' {
+				i += 1
+			}
+			continue
+		}
+		// Reject JSON / XML / HTML / TOML table headers.
+		if s[i] == '{' || s[i] == '[' || s[i] == '<' {
+			return false
+		}
+		line_lo := i
+		saw_esc := false
+		saw_u_esc := false
+		saw_eq_colon := false
+		for i < limit && s[i] != '\n' && s[i] != '\r' {
+			if s[i] == '\\' && i + 1 < limit {
+				nx := s[i + 1]
+				if nx == 'u' {
+					saw_u_esc = true
+				}
+				if nx == '=' || nx == ':' || nx == ' ' || nx == 't' || nx == 'n' || nx == 'r' || nx == 'f' || nx == '\\' {
+					saw_esc = true
+				}
+				i += 2
+				continue
+			}
+			if (s[i] == '=' || s[i] == ':') && i > line_lo {
+				saw_eq_colon = true
+			}
+			i += 1
+		}
+		if saw_eq_colon {
+			saw_prop_entry = true
+			if saw_bang_comment || saw_esc || saw_u_esc {
+				return true
+			}
+		} else {
+			return false
+		}
+	}
+	return saw_bang_comment && saw_prop_entry
 }
 
 @(private = "file")
@@ -1260,7 +1408,124 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 		}
 	}
 
+	// 4. Multi-line rectangular CSV/TSV (verified by candidate parse).
+	if e, fr, hit := probe_dsv_format(win, body, p, truncated, allocator); hit {
+		return e, fr, true
+	}
+
+	// 5. Unambiguous Lua (`return {` or `--` + `return {` / `ident =`) or `.properties` (`! ` comment + `k=v` or escaped `k=v`).
+	if looks_like_lua(rest) {
+		cand := probe_trim_last_nl(win, p + 1) if truncated else win
+		if lua.validate(cand, .Lua, {}, allocator) == nil {
+			return entry_of_detect(.Lua, .Single)
+		}
+	}
+	if looks_like_properties(rest) {
+		cand := probe_trim_last_nl(win, p + 1) if truncated else win
+		if properties.validate(cand, .Properties, {}, allocator) == nil {
+			return entry_of_detect(.Properties, .Single)
+		}
+	}
+
 	return {}, .Single, false
+}
+
+// Probes a bounded prefix for rectangular multi-line CSV or TSV (>= 2 non-empty lines,
+// >= 2 columns, non-empty header cells, no unquoted JSON/XML openers in header, identical
+// column counts across up to 8 sampled rows, and clean `dsv.validate`).
+@(private = "file")
+probe_dsv_format :: proc(win, body: []u8, p: int, truncated: bool, allocator: runtime.Allocator) -> (entry: Format_Entry, framing: Framing, ok: bool) {
+	dsv_id, hit := detect_dsv_spec(body)
+	if !hit {
+		return {}, .Single, false
+	}
+	delim := u8('\t') if dsv_id == .Tsv else u8(',')
+	// Restrict inspection to `cand` so a truncated trailing line cannot spoil validation.
+	cand := probe_trim_last_nl(win, p + 1) if truncated else win
+	start := max(0, len(win) - len(body))
+	if start >= len(cand) {
+		return {}, .Single, false
+	}
+	scan := cand[start:]
+
+	in_quote := false
+	line_idx := 0
+	want_cols := 0
+	i := 0
+	for i < len(scan) && line_idx < 8 {
+		// Skip empty/CRLF-only lines outside quotes.
+		if !in_quote {
+			for i < len(scan) && (scan[i] == '\r' || scan[i] == '\n') {
+				i += 1
+			}
+			if i >= len(scan) {
+				break
+			}
+		}
+		cols := 1
+		cell_start := i
+		has_empty_header := false
+		for i < len(scan) {
+			b := scan[i]
+			if b == '"' {
+				in_quote = !in_quote
+				i += 1
+				continue
+			}
+			if !in_quote {
+				if line_idx == 0 && (b == '{' || b == '}' || b == '[' || b == ']' || b == '<') {
+					return {}, .Single, false
+				}
+				if b == delim {
+					if line_idx == 0 && cell_start == i {
+						has_empty_header = true
+					}
+					cols += 1
+					i += 1
+					cell_start = i
+					continue
+				}
+				if b == '\r' || b == '\n' {
+					if line_idx == 0 && cell_start == i {
+						has_empty_header = true
+					}
+					if b == '\r' && i + 1 < len(scan) && scan[i + 1] == '\n' {
+						i += 2
+					} else {
+						i += 1
+					}
+					break
+				}
+			}
+			i += 1
+		}
+		if in_quote {
+			return {}, .Single, false
+		}
+		if line_idx == 0 {
+			if cols < 2 || has_empty_header {
+				return {}, .Single, false
+			}
+			if cell_start == len(scan) && i == len(scan) {
+				return {}, .Single, false
+			}
+			want_cols = cols
+		} else if cols != want_cols {
+			return {}, .Single, false
+		}
+		line_idx += 1
+	}
+	if line_idx < 2 || in_quote {
+		return {}, .Single, false
+	}
+	e, fr, ok_d := entry_of_detect(dsv_id, .Single)
+	if !ok_d {
+		return {}, .Single, false
+	}
+	if dsv.validate(cand, e.spec.(dsv.Spec), {}, allocator) != nil {
+		return {}, .Single, false
+	}
+	return e, fr, true
 }
 
 // True when a bounded prefix looks unambiguously like dotenv env assignments rather than typed TOML

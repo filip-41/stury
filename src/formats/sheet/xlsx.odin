@@ -212,6 +212,9 @@ xlsx_open_ctx :: proc(
 	ct_bytes := zip_extract(&ctx.z, ct_entry, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return
 	ct_tol := xml_validate_well_formed(ct_bytes, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return
 	if ct_tol { ctx.tolerated = true }
+	if inspect_info != nil && strings.contains(string(ct_bytes), "macroEnabled") {
+		inspect_info.is_macro_enabled = true
+	}
 
 	// 2. Parse `xl/workbook.xml` for sheet list in document order.
 	wb_bytes := zip_extract(&ctx.z, wb_entry, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return

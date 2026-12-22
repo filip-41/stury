@@ -14,8 +14,10 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
+import "stury:formats/properties"
 import "stury:formats/toml"
 import "stury:formats/xml"
 import "stury:formats/yaml"
@@ -34,7 +36,7 @@ import "stury:lib/schema/schema"
 // ---- 1. Demand-Driven Partial Scan vs Full Build + Query Parity ----
 
 @(private = "file")
-SCAN_SPECS :: [12]engine.Spec{
+SCAN_SPECS :: [14]engine.Spec{
 	json.Spec.Json,
 	json.Spec.Jsonc,
 	json.Spec.Json5,
@@ -47,6 +49,8 @@ SCAN_SPECS :: [12]engine.Spec{
 	hcl.Spec.Hcl,
 	ini.Spec.Ini,
 	dotenv.Spec.Dotenv,
+	properties.Spec.Properties,
+	lua.Spec.Lua,
 }
 
 @(export)

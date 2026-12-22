@@ -14,7 +14,7 @@ Always reserved in expression positions (usable as field names after `.`, or in 
 
 Reserved only in clause-head, declaration, or verb positions; usable elsewhere as ordinary names (configured via `--sq-shadowing-keywords`):
 
-- **Clauses & declarations:** `order`, `limit`, `offset`, `by`, `into`, `on`, `before`, `after`, `join`, `left_join`, `semi_join`, `anti_join`, `shape`, `source`, `update`, `check`, `nulls`, `asc`, `desc`, `from`, `to`
+- **Clauses & declarations:** `order`, `limit`, `offset`, `by`, `into`, `on`, `before`, `after`, `join`, `left_join`, `semi_join`, `anti_join`, `shape`, `source`, `include`, `update`, `check`, `nulls`, `asc`, `desc`, `from`, `to`
 - **Update verbs (`update { ... }`):** `set`, `drop`, `rename`, `insert`, `append`, `prepend`, `move`, `merge`
 - **Check verbs (`check { ... }`):** `assert`, `warn`
 
@@ -27,13 +27,15 @@ Reserved only in clause-head, declaration, or verb positions; usable elsewhere a
 ```text
 program := decl* (expr | update_block | check_block)
 
-decl    := shape Name { field[?]: Type[,] ..., [...] }
+decl    := include "path" [;]
+         | shape Name { field[?]: Type[,] ..., [...] }
          | input: Type [;]
          | source name[: Type] = 'path' | provider(args...) [;]
          | let pat[: Type] = expr [;]
          | def name(p1[: seq | T1], ...)[: R] = expr [;]
 ```
 
+- `include "path"` splices declarations from another `.sq` file (library-only: `def`, `shape`, `let`, `source`, and nested `include`; `input:`, body expressions, `update`, and `check` are rejected). Files are searched relative to the including file (CWD for inline scripts) then `-L` / `stury.toml` library dirs, auto-appending `.sq` if missing. Repeated includes are deduplicated by canonical path; cycles, depth > 16, > 64 unique includes, `--no-file-refs`, and self-contained `~sq{...}` embeds are rejected.
 - Declarations are strictly ordered (no forward references, no recursion in `def`).
 - `def` accepts an optional `: R` return type annotation validated at runtime (`return value of '<name>'`).
 - Calling a function or builtin with the wrong number of arguments reports exact expected vs got counts (e.g. `function 'decode' expects 2 arguments, got 3`).

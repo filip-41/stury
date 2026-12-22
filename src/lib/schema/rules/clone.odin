@@ -175,6 +175,7 @@ graft_objects :: proc(into, from: ^Description, nb: Node_Index, own: bool) -> ru
 					node          = at_index(m.node, nb),
 					required      = m.required,
 					only_required = m.only_required,
+					ns_qualified  = m.ns_qualified,
 				}
 			}
 		}

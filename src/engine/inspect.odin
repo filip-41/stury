@@ -6,7 +6,7 @@ import "core:unicode/utf8"
 import "stury:formats/arrow"
 import "stury:formats/dsv"
 import "stury:lib/base/spell"
-import "stury:lib/core/bstury"
+import "stury:formats/bstury"
 import "stury:lib/core/tape"
 import "stury:formats/parquet"
 import "stury:formats/sheet"
@@ -380,6 +380,7 @@ inspect_sheet_json :: proc(
 	opts: tape.Options,
 	file_label: string,
 	allocator: runtime.Allocator,
+	path_hint := "",
 ) -> tape.Error {
 	info, serr := sheet.inspect(src, sp, opts, allocator)
 	if serr != nil {
@@ -388,7 +389,8 @@ inspect_sheet_json :: proc(
 	defer sheet.workbook_info_destroy(&info)
 
 	first: bool
-	is_xlsm := sp == .Xlsx && (info.has_macros || (len(file_label) >= 5 && strings.equal_fold(file_label[len(file_label) - 5:], ".xlsm")))
+	hint := path_hint if path_hint != "" else file_label
+	is_xlsm := sp == .Xlsx && (info.has_macros || info.is_macro_enabled || (len(hint) >= 5 && strings.equal_fold(hint[len(hint) - 5:], ".xlsm")))
 	fmt_name := "xlsm" if is_xlsm else ("xlsx" if sp == .Xlsx else "ods")
 	jb_open_inspect(b, &first, file_label, fmt_name, len(src)) or_return
 	jb_field_bool(b, &first, "date_1904", info.date_1904) or_return
@@ -862,6 +864,7 @@ inspect_to_json :: proc(
 	file_label := "",
 	allocator := context.allocator,
 	framing := Framing.Single,
+	path_hint := "",
 ) -> (json_bytes: []u8, err: tape.Error) {
 	entry, ok := entry_of_spec(spec)
 	if !ok {
@@ -879,7 +882,7 @@ inspect_to_json :: proc(
 	case arrow.Spec:
 		terr = inspect_arrow_json(&buf, src, opts, file_label, allocator)
 	case sheet.Spec:
-		terr = inspect_sheet_json(&buf, src, s, opts, file_label, allocator)
+		terr = inspect_sheet_json(&buf, src, s, opts, file_label, allocator, path_hint = path_hint)
 	case dsv.Spec:
 		terr = inspect_dsv_json(&buf, src, s, opts, file_label, allocator)
 	case bstury.Spec:

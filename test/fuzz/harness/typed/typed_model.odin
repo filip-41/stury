@@ -12,7 +12,9 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
 import "stury:formats/msgpack"
+import "stury:formats/properties"
 import "stury:formats/toml"
 import "stury:formats/xml"
 import "stury:formats/yaml"
@@ -416,18 +418,31 @@ run_typed_model :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 			}
 		}
 	case slot == 9:
-		// INI / Dotenv typed reflection.
+		// INI / Dotenv / Properties / Lua typed reflection.
 		row: Fuzz_Flat_Row
 		defer delete(row.name, alloc)
-		if (flags & 0x10) == 0 {
+		switch (flags >> 4) & 3 {
+		case 0:
 			if ini.unmarshal(src, &row, .Ini, uopts, opts, alloc) == nil {
 				if out, merr := ini.marshal(&row, .Ini, write.Options{}, nil, alloc); merr == nil {
 					delete(out, alloc)
 				}
 			}
-		} else {
+		case 1:
 			if dotenv.unmarshal(src, &row, .Dotenv, uopts, opts, alloc) == nil {
 				if out, merr := dotenv.marshal(&row, .Dotenv, write.Options{}, nil, alloc); merr == nil {
+					delete(out, alloc)
+				}
+			}
+		case 2:
+			if properties.unmarshal(src, &row, .Properties, uopts, opts, alloc) == nil {
+				if out, merr := properties.marshal(&row, .Properties, write.Options{}, nil, alloc); merr == nil {
+					delete(out, alloc)
+				}
+			}
+		case 3:
+			if lua.unmarshal(src, &row, .Lua, uopts, opts, alloc) == nil {
+				if out, merr := lua.marshal(&row, .Lua, write.Options{}, nil, alloc); merr == nil {
 					delete(out, alloc)
 				}
 			}

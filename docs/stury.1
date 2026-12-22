@@ -1,4 +1,4 @@
-.TH STURY 1 "2026-12-18" "stury 0.5.0" "General Commands Manual"
+.TH STURY 1 "2026-12-21" "stury 0.5.1" "General Commands Manual"
 .SH NAME
 stury \- multi\-format data processor for JSON, YAML, TOML, dotenv, INI, HCL, XML, HTML,
 CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
@@ -304,6 +304,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 [\-\-to
 .IR format ]
 [\-\-count
+.IR n ]
+[\-\-depth
 .IR n ]
 [\-\-seed
 .IR n ]
@@ -638,7 +640,7 @@ to standard output, dynamically including all formats and options.
 .B help \fR[\fIsubcommand\fR]
 Prints top\-level, per\-subcommand, \fBschema\fR subverb, query-mode, or
 format usage (\fBstury help schema \fIinfer|sample|odin|diff\fR;
-\fBstury help jq|sql|sq|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet|table|markdown\fR), wrapped to
+\fBstury help jq|sql|sq|jsonpath|xpath|css|formats|json|csv|yaml|xml|html|toml|dotenv|ini|hcl|properties|lua|cbor|msgpack|bstury|columnar|sheet|table|markdown\fR), wrapped to
 \fB$COLUMNS\fR or terminal width (default 80).
 .SH OPTIONS
 Single\-argument long options accept both \fB\-\-opt value\fR and
@@ -655,7 +657,7 @@ Supported values: \fBjson\fR (default), \fBjsonc\fR, \fBjson5\fR,
 \fBndjson\fR (\fBjsonl\fR, \fBldjson\fR, \fBjsonlines\fR),
 \fBjson\-seq\fR (\fBjsonseq\fR, \fBrfc7464\fR), \fBcsv\fR, \fBtsv\fR,
 \fBplain\fR (\fBdsv\fR), \fBtoml\fR (\fBtoml:1.1\fR, the default),
-\fBtoml:1.0\fR (\fBtoml1.0\fR), \fBdotenv\fR (\fBenv\fR), \fBini\fR (\fBcfg\fR), \fBhcl\fR (\fBtf\fR, \fBtfvars\fR, \fBhcl2\fR), \fByaml\fR (\fByml\fR, \fByaml:1.2\fR),
+\fBtoml:1.0\fR (\fBtoml1.0\fR), \fBdotenv\fR (\fBenv\fR), \fBini\fR (\fBcfg\fR), \fBhcl\fR (\fBtf\fR, \fBtfvars\fR, \fBhcl2\fR), \fBproperties\fR (\fBprops\fR, \fBjava-properties\fR), \fBlua\fR (\fBlua5.4\fR, \fBlua-config\fR), \fByaml\fR (\fByml\fR, \fByaml:1.2\fR),
 \fByaml:merge\fR, \fBxml\fR (\fBxml1.0\fR), \fBhtml\fR (\fBhtm\fR,
 \fBhtml5\fR), \fBhtml:fragment\fR, \fBcbor\fR, \fBcbor:preferred\fR,
 \fBcbor:deterministic\fR, \fBcbor:length_first\fR, \fBmsgpack\fR
@@ -1068,8 +1070,9 @@ changes while other aliases keep the original value (reporting
 referencing aliases and \fB<<\fR merge keys follow the change;
 \fB\-\-doc\-where\fR \fIexpr\fR selects multi\-doc targets where jq predicate
 \fIexpr\fR evaluates truthy while leaving other documents untouched;
-\fB\-d\fR/\fB\-\-diff\fR previews structural and fact changes without
-writing the edited document.
+\fB\-d\fR/\fB\-\-diff\fR previews a POSIX unified diff (full file context,
+including Markdown body context for frontmatter) without writing the
+edited document.
 Mutually exclusive with \fB\-i\fR/\fB\-\-in\-place\fR and structured CI
 \fB\-\-report\fR formats.
 .TP
@@ -1094,10 +1097,10 @@ emits line\-delimited JSON on \fBdiff\fR without \fB\-\-compat\fR).
 JSON Schema formats across \fBcheck\fR, \fBschema\fR, \fBdiff\fR,
 \fBfmt\fR, and \fBserve\fR.
 .TP
-\fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
+\fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-depth\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
 Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),
-\fBschema sample\fR (\fB\-\-count\fR, \fB\-\-seed\fR, \fB\-\-invalid\fR,
-\fB\-\-comments\fR), and \fBschema odin\fR (\fB\-\-package\fR).
+\fBschema sample\fR (\fB\-\-count\fR, \fB\-\-depth\fR 1..32 default 8,
+\fB\-\-seed\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR), and \fBschema odin\fR (\fB\-\-package\fR).
 .TP
 \fBstury merge\fR [\fB\-\-git\fR] [\fB\-\-install\-git\fR] [\fB\-\-target\-path\fR \fIpath\fR] [\fB\-\-marker\-size\fR \fIn\fR] [\fB\-\-ours\fR|\fB\-\-theirs\fR] [\fB\-\-diff3\fR] [\fB\-\-no\-fallback\fR] [\fB\-\-ours\-label\fR|\fB\-\-base\-label\fR|\fB\-\-theirs\-label\fR \fIs\fR]
 Syntax\- and schema\-aware 3\-way structural merge across JSON, JSONC, JSON5, YAML (including multi\-document \fB\-\-\-\fR Kubernetes matching), TOML, XML, HCL, INI, Dotenv, CBOR, and MessagePack.

@@ -7,9 +7,9 @@
 #        docker build -t stury .
 #   2. Prebuilt static musl binary (fast multi-arch release target `release`):
 #        docker buildx build --target release --platform linux/amd64,linux/arm64 \
-#          --build-arg VERSION=0.5.0 --build-arg BINARY_DIR=dist-docker .
+#          --build-arg VERSION=0.5.1 --build-arg BINARY_DIR=dist-docker .
 
-ARG VERSION=0.5.0
+ARG VERSION=0.5.1
 ARG REVISION=""
 ARG CREATED=""
 ARG ODIN_COMMIT=bf8d7f8930418a4dffa2c93ef05a3a5fa37869c6
@@ -68,7 +68,7 @@ FROM scratch AS release
 
 ARG TARGETARCH
 ARG BINARY_DIR=dist-docker
-ARG VERSION=0.5.0
+ARG VERSION=0.5.1
 ARG REVISION=""
 ARG CREATED=""
 
@@ -92,7 +92,7 @@ ENTRYPOINT ["/usr/local/bin/stury"]
 # ---------------------------------------------------------------------------
 FROM scratch AS runtime
 
-ARG VERSION=0.5.0
+ARG VERSION=0.5.1
 ARG REVISION=""
 ARG CREATED=""
 

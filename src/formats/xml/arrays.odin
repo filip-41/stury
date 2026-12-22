@@ -73,7 +73,14 @@ normalize_arrays :: proc(
 	free(raw_data(doc.counts), doc_alloc)
 	doc.nodes, doc.facts, doc.counts, doc.present = res.nodes, res.facts, res.counts, res.present
 	if res.ext != nil {
-		free(doc.ext, doc_alloc)
+		if doc.ext != nil {
+			if doc.ext.sheet.archive_mode == .Heap && raw_data(res.ext.sheet.archive) == raw_data(doc.ext.sheet.archive) {
+				res.ext.sheet.archive_mode = .Heap
+				doc.ext.sheet.archive_mode = .Borrowed
+				doc.ext.sheet.archive = nil
+			}
+			tape.destroy_ext(doc.ext, doc_alloc)
+		}
 		doc.ext = res.ext
 	}
 	if doc.allocator.procedure == nil {

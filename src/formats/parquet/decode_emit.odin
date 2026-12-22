@@ -206,7 +206,7 @@ format_logical_bytes :: #force_inline proc(
 @(private, require_results)
 emit_int32_node :: proc(val: i32, se: ^Schema_Element, num_sp: u16, slab: ^[dynamic]u8, budget: tape.Budget, at: u64) -> (n: tape.Node, err: tape.Error) {
 	if se.logical.kind == .Null { return {kind = .Null, role = .Value}, nil }
-	tmp: [192]u8
+	tmp: [192]u8 = ---
 	if k, kind, sp, matched, ok := format_logical_int(i64(val), true, se, tmp[:]); matched {
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
@@ -222,7 +222,7 @@ emit_int32_node :: proc(val: i32, se: ^Schema_Element, num_sp: u16, slab: ^[dyna
 @(private, require_results)
 emit_int64_node :: proc(val: i64, se: ^Schema_Element, num_sp: u16, slab: ^[dynamic]u8, budget: tape.Budget, at: u64) -> (n: tape.Node, err: tape.Error) {
 	if se.logical.kind == .Null { return {kind = .Null, role = .Value}, nil }
-	tmp: [192]u8
+	tmp: [192]u8 = ---
 	if k, kind, sp, matched, ok := format_logical_int(val, false, se, tmp[:]); matched {
 		if !ok { return {}, fault_at(at, .Bad_Data) }
 		lo := slab_append_checked(slab, tmp[:k], budget, at) or_return
@@ -236,7 +236,7 @@ emit_int64_node :: proc(val: i64, se: ^Schema_Element, num_sp: u16, slab: ^[dyna
 
 @(private = "file", require_results)
 emit_logical_bytes_node :: proc(bytes: []u8, se: ^Schema_Element, slab: ^[dynamic]u8, budget: tape.Budget, at: u64) -> (n: tape.Node, matched: bool, err: tape.Error) {
-	tmp: [256]u8
+	tmp: [256]u8 = ---
 	k, kind, sp, m, ok := format_logical_bytes(bytes, se, tmp[:])
 	if !m { return {}, false, nil }
 	if !ok { return {}, true, fault_at(at, .Bad_Data) }

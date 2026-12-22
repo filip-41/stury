@@ -41,7 +41,7 @@ collect_aot_items :: proc(cx: ^Section_Cx, path_pref: string, span_lo, span_hi: 
 	return items, nil
 }
 
-@(private = "file")
+@(private)
 append_aot_item_spans :: proc(cx: ^Section_Cx, path_pref: string, span_hi: u64, it: Aot_Item, out: ^[dynamic][2]u64) -> runtime.Allocator_Error {
 	if it.sec_idx < 0 || it.sec_idx >= len(cx.sections) {
 		append(out, [2]u64{it.lo, it.hi}) or_return
@@ -205,7 +205,7 @@ spell_toml_table_body :: proc(cx: ^Section_Cx, obj_h: edit.Handle, out: ^[dynami
 }
 
 @(private)
-spell_toml_member_line :: proc(cx: ^Section_Cx, key: string, val_h: edit.Handle, out_path_pref, dot_pref: string, lead_blank := true) -> (out: []u8, err: edit.Error) {
+spell_toml_member_line :: proc(cx: ^Section_Cx, key: string, val_h: edit.Handle, out_path_pref, dot_pref: string, lead_blank := true, align_col := 0, fallback_style := tape.Style.None) -> (out: []u8, err: edit.Error) {
 	b := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	defer if err != nil {
 		delete(b)
@@ -235,18 +235,75 @@ spell_toml_member_line :: proc(cx: ^Section_Cx, key: string, val_h: edit.Handle,
 	if vok {
 		emit_inserted_head_comments(cx, vn, &b) or_return
 	}
+	key_start := len(b)
 	if len(dot_pref) > 0 {
 		append(&b, dot_pref) or_return
 		append(&b, '.') or_return
 	}
 	toml_spell_key(key, &b) or_return
-	append(&b, " = ") or_return
-	spell_toml_val(cx, val_h, &b) or_return
+	if align_col > 0 {
+		cur_col := edit.utf8_cols(b[key_start:])
+		if cur_col < align_col {
+			for _ in cur_col ..< align_col {
+				append(&b, ' ') or_return
+			}
+		} else {
+			append(&b, ' ') or_return
+		}
+		append(&b, "= ") or_return
+	} else {
+		append(&b, " = ") or_return
+	}
+	spell_toml_val(cx, val_h, &b, fallback_style = fallback_style) or_return
 	if vok {
 		emit_inserted_inline_comments(cx, vn, &b) or_return
 	}
 	append(&b, cx.eol) or_return
 	return b[:], nil
+}
+
+@(private)
+spell_toml_table_body_pub :: proc(cx: ^Section_Cx, obj_h: edit.Handle, out: ^[dynamic]u8) -> edit.Error {
+	return spell_toml_table_body(cx, obj_h, out)
+}
+
+@(private = "file")
+emit_toml_aot_disjoint_reorder :: proc(
+	cx: ^Section_Cx,
+	base_c: tape.Node_Index,
+	aot_items: []Aot_Item,
+	order: []u32,
+	ins_texts: [][]u8,
+) -> edit.Error {
+	// Per-slot disjoint replacement so foreign sections/comments between `[[aot]]` blocks stay byte-exact.
+	n_slots := len(aot_items)
+	n_ord := len(order)
+	for si in 0 ..< n_slots {
+		it := aot_items[si]
+		slot_buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
+		prev_no_nl := false
+		emit_from := si
+		emit_to := min(si + 1, n_ord)
+		if si == n_slots - 1 && n_ord > n_slots {
+			emit_to = n_ord
+		}
+		for oi := emit_from; oi < emit_to; oi += 1 {
+			if prev_no_nl {
+				append(&slot_buf, cx.eol) or_return
+				prev_no_nl = false
+			}
+			k := int(order[oi])
+			if k < n_slots {
+				src_it := aot_items[k]
+				append(&slot_buf, ..cx.src[src_it.lo:src_it.hi]) or_return
+				prev_no_nl = src_it.hi > src_it.lo && cx.src[src_it.hi - 1] != '\n'
+			} else {
+				append(&slot_buf, ..ins_texts[k - n_slots]) or_return
+			}
+		}
+		edit.push_splice(cx.splices, it.lo, it.hi, slot_buf[:], base_c, full_rewalk = true, rewritten = true) or_return
+	}
+	return nil
 }
 
 @(private)
@@ -311,22 +368,30 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 		edit.validate_delta_order(d.order[:], aot_items[:], len(d.inserted_elems), cx.allocator) or_return
 		if len(aot_items) > 0 {
 			span_lo, span_hi := aot_items[0].lo, aot_items[len(aot_items) - 1].hi
+			has_foreign := false
 			for sec in cx.sections[sections_from_lo(cx, span_lo):] {
 				if sec.head_lo >= span_hi {
 					break
 				}
 				if !path_matches_or_child(sec.path, path_pref) {
-					return reflow_or_refuse(cx, "TOML array-of-tables reorder spans a foreign section; pass reflow=true")
+					has_foreign = true
+					break
 				}
 			}
-			aot_spans := make([][2]u64, len(aot_items), cx.allocator) or_return
-			defer delete(aot_spans, cx.allocator)
-			for it, ai in aot_items {
-				aot_spans[ai] = {it.lo, it.hi}
+			if !has_foreign {
+				aot_spans := make([][2]u64, len(aot_items), cx.allocator) or_return
+				defer delete(aot_spans, cx.allocator)
+				for it, ai in aot_items {
+					aot_spans[ai] = {it.lo, it.hi}
+				}
+				base_sort.by(aot_spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
+				has_foreign = toml_spans_have_foreign_gap(cx.src, aot_spans)
 			}
-			base_sort.by(aot_spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
-			if toml_spans_have_foreign_gap(cx.src, aot_spans) {
-				return reflow_or_refuse(cx, "TOML array-of-tables reorder spans a foreign section or comment; pass reflow=true")
+			if has_foreign {
+				if !cx.opts.reflow {
+					return edit.refuse(.Layout_Reflow_Needed, "TOML array-of-tables reorder spans a foreign section or comment; pass reflow=true")
+				}
+				return emit_toml_aot_disjoint_reorder(cx, n.base, aot_items[:], d.order[:], ins_texts)
 			}
 			moves := make([dynamic]edit.Move, 0, len(d.order), cx.allocator) or_return
 			prev_no_nl := false

@@ -101,6 +101,8 @@ exprs_structurally_equal :: proc(a, b: ^Expr, depth, max_depth: int) -> bool {
 		case .String:                        return a.literal.n == b.literal.n && string(a.literal.s[:a.literal.n]) == string(b.literal.s[:b.literal.n])
 		}
 		return false
+	case .Interval:
+		return a.interval == b.interval
 	case .Param:
 		return a.param_name == b.param_name
 	case .Path:
@@ -119,7 +121,7 @@ exprs_structurally_equal :: proc(a, b: ^Expr, depth, max_depth: int) -> bool {
 	case .Is_Bool:
 		return a.negated == b.negated && a.bool_target == b.bool_target && exprs_structurally_equal(a.a, b.a, depth + 1, max_depth)
 	case .Cast:
-		return a.cast_type == b.cast_type && a.try_cast == b.try_cast && exprs_structurally_equal(a.a, b.a, depth + 1, max_depth)
+		return a.cast_type == b.cast_type && a.cast_has_scale == b.cast_has_scale && a.cast_scale == b.cast_scale && a.try_cast == b.try_cast && exprs_structurally_equal(a.a, b.a, depth + 1, max_depth)
 	case .Like:
 		return a.negated == b.negated && a.case_insensitive == b.case_insensitive && a.escape == b.escape &&
 			exprs_structurally_equal(a.a, b.a, depth + 1, max_depth) &&

@@ -782,3 +782,54 @@ emit_doc_subtree_iterative_and_skip_rest :: proc(t: ^testing.T) {
 	testing.expect_value(t, typed.read_via_build(transmute([]u8)string(`{true:1}`), &km, map[string]i64, Emit_Spec.Non_Str_Key, &fmts, tape.Format_Id(150), "json", {}, {}, context.allocator, build_mock, mock_number), nil)
 	testing.expect_value(t, km["true"], 1)
 }
+
+@(test)
+typed_prepopulated_map_cross_allocator_migration :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ta_a, ta_b: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&ta_a, context.allocator)
+	mem.tracking_allocator_init(&ta_b, context.allocator)
+	defer {
+		testing.expect_value(t, len(ta_a.allocation_map), 0)
+		testing.expect_value(t, len(ta_a.bad_free_array), 0)
+		testing.expect_value(t, len(ta_b.allocation_map), 0)
+		testing.expect_value(t, len(ta_b.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&ta_a)
+		mem.tracking_allocator_destroy(&ta_b)
+	}
+	alloc_a := mem.tracking_allocator(&ta_a)
+	alloc_b := mem.tracking_allocator(&ta_b)
+
+	dst := make(map[string]i64, 4, alloc_a)
+	dst["k0"] = 10
+	defer {
+		for k in dst {
+			if k != "k0" { delete(k, alloc_b) }
+		}
+		delete(dst)
+	}
+
+	src := transmute([]u8)string(`{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12}`)
+	err := mock_json_unmarshal(src, &dst, {}, {}, alloc_b)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, dst["k0"], 10)
+	testing.expect_value(t, dst["k12"], 12)
+	testing.expect_value(t, len(dst), 13)
+	// Also test with a `.Last` duplicate outer map and tight memory budget tracking on alloc_b.
+	Wrap :: struct {
+		m: map[string]i64 `json:"m"`,
+	}
+	w := Wrap{m = make(map[string]i64, 2, alloc_a)}
+	w.m["keep"] = 99
+	defer {
+		for k in w.m {
+			if k != "keep" { delete(k, alloc_b) }
+		}
+		delete(w.m)
+	}
+	wsrc := transmute([]u8)string(`{"m":{"a":1,"b":2,"c":3,"d":4},"m":{"e":5,"f":6,"g":7,"h":8}}`)
+	werr := mock_json_unmarshal(wsrc, &w, {}, {dups = .Last, budget = {memory = 1 << 20}}, alloc_b)
+	testing.expect_value(t, werr, nil)
+	testing.expect_value(t, w.m["keep"], 99)
+	testing.expect_value(t, w.m["h"], 8)
+}

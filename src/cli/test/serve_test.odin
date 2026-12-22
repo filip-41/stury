@@ -6,6 +6,7 @@ import "core:c"
 import "core:fmt"
 import "core:io"
 import "core:os"
+import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -1224,3 +1225,47 @@ serve_csv_tsv_output_and_ratio_cap :: proc(t: ^testing.T) {
 		_ = expect_rpc_err(sc, `{"id":5,"op":"fmt","from":"json","file":"bomb.json.gz"}`, "BUDGET_EXCEEDED")
 	})
 }
+
+@(test)
+serve_sq_compile_and_query :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	p_helper := write_tmp_str(t, dir, "helper.sq", "def scale(x) = x * 2\n"); defer delete(p_helper)
+
+	with_serve_client(t, dir, {"--allow-files", "-L", dir}, proc(sc: ^Serve_Client) {
+		if !check_rpc(sc, `{"id":1,"op":"query","lang":"sq","filter":"input.a + 1","data":{"a":41}}`, {`"ok":true`, `"results":[42]`}) { return }
+		resp, rok := sock_rpc(sc.fd, &sc.rbuf, `{"id":2,"op":"compile","kind":"sq","source":"input.name"}`, sc.ctx.alloc)
+		if !rok { serve_fail(sc.ctx, "compile sq rpc failed"); return }
+		prefix := `"key":"`
+		idx := strings.index(resp, prefix)
+		if idx < 0 { serve_failf(sc.ctx, "compile sq missing key: %s", resp); return }
+		rest := resp[idx + len(prefix):]
+		end := strings.index_byte(rest, '"')
+		if end < 0 { serve_failf(sc.ctx, "compile sq bad key: %s", resp); return }
+		key := rest[:end]
+		req := fmt.aprintf(`{{"id":3,"op":"query","lang":"sq","key":"%s","data":{{"name":"ada"}}}}`, key, allocator = sc.ctx.alloc)
+		defer delete(req, sc.ctx.alloc)
+		if !check_rpc(sc, req, {`"ok":true`, `"results":["ada"]`}) { return }
+
+		// Compile errors for sq report real line and column.
+		bad_resp, brok := sock_rpc(sc.fd, &sc.rbuf, `{"id":4,"op":"compile","kind":"sq","source":"let x = 1;\nunknown_fn(x)"}`, sc.ctx.alloc)
+		if !brok { serve_fail(sc.ctx, "compile bad sq rpc failed"); return }
+		if !strings.contains(bad_resp, `"code":"COMPILE_ERROR"`) || !strings.contains(bad_resp, `"line":2`) || !strings.contains(bad_resp, `"col":1`) {
+			serve_failf(sc.ctx, "expected COMPILE_ERROR at 2:1, got: %s", bad_resp)
+		}
+
+		// `include` works with `--allow-files`, auto-appends `.sq`, and invalidates cache on edit.
+		lib_path, _ := filepath.join({sc.ctx.dir, "helper.sq"}, sc.ctx.alloc)
+		defer delete(lib_path, sc.ctx.alloc)
+		if !check_rpc(sc, `{"id":5,"op":"query","lang":"sq","filter":"include \"helper\"\nscale(input.v)","data":{"v":5}}`, {`"ok":true`, `"results":[10]`}) { return }
+		// Modify helper.sq (advance size so mtime+size definitely differ even on coarse filesystems).
+		_ = os.write_entire_file(lib_path, transmute([]u8)string("def scale(x) = x * 10   \n"))
+		if !check_rpc(sc, `{"id":6,"op":"query","lang":"sq","filter":"include \"helper\"\nscale(input.v)","data":{"v":5}}`, {`"ok":true`, `"results":[50]`}) { return }
+	})
+
+	// Without `--allow-files`, `include` is refused with FORBIDDEN_IO.
+	with_serve_client(t, dir, {}, proc(sc: ^Serve_Client) {
+		_ = expect_rpc_err(sc, `{"id":1,"op":"query","lang":"sq","filter":"include \"helper\"\nscale(input.v)","data":{"v":5}}`, "FORBIDDEN_IO")
+	})
+}
+

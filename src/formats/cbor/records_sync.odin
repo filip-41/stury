@@ -235,7 +235,7 @@ concat_plan_window :: proc(r: ^tape.Records, cap: int, chunks: []tape.Record_Chu
 	src := r.src
 	n := u64(len(src))
 	pos := r.pos
-	_, rok := tape.runner_ready(r.opts.runner)
+	threads, rok := tape.runner_ready(r.opts.runner)
 	if pos >= n || cap < build.PARALLEL_MIN_RECORDS || !rok {
 		return 0, 0, 0, false
 	}
@@ -274,7 +274,7 @@ concat_plan_window :: proc(r: ^tape.Records, cap: int, chunks: []tape.Record_Chu
 			return 0, 0, 0, false
 		}
 		pj := Plan_Job{src = src, pos = pos, rem = win_rem, want = want, hint = hint, parts = parts[:want]}
-		workers := min(r.opts.runner.threads, want - 1) + 1
+		workers := min(threads, want - 1) + 1
 		build.fan_workers(r.opts.runner, workers, &pj, proc(j: ^Plan_Job, _: int) {
 			n_all := u64(len(j.src))
 			for {

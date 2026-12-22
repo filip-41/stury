@@ -654,4 +654,14 @@ xpath_w8_regressions :: proc(t: ^testing.T) {
 	if vres.handle != nil { prov.destroy(vres.handle, context.allocator) }
 	for s in vres.referenced_vars { delete(s) }
 	delete(vres.referenced_vars)
+
+	// Unbound element prefix in embedded `~xpath(...)` fails at compile time.
+	_, bad_pfx := prov.compile({src = `//ns:item`, allocator = context.allocator})
+	testing.expect_value(t, bad_pfx.kind, query.Compile_Error_Kind.Semantic)
+	// Built-in `xml:` prefix is allowed.
+	xres, xerr := prov.compile({src = `//xml:lang`, allocator = context.allocator})
+	testing.expect_value(t, xerr.kind, query.Compile_Error_Kind.None)
+	if xres.handle != nil { prov.destroy(xres.handle, context.allocator) }
+	for s in xres.referenced_vars { delete(s) }
+	delete(xres.referenced_vars)
 }

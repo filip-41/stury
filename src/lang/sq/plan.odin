@@ -339,7 +339,7 @@ sq_init_analyzer :: proc(a: ^Sq_Analyzer, prog: ^Program, scratch: runtime.Alloc
 			} else if d.slot >= 0 && d.expr != nil {
 				sq_env_add_alias(a.top_env, d.slot, false, d.expr, a.top_env)
 			}
-		case .Input, .Shape, .Def:
+		case .Input, .Shape, .Def, .Include:
 		}
 	}
 }

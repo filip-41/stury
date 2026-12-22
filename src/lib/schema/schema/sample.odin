@@ -297,7 +297,7 @@ repair_sql_checks :: proc(v: rules.Value, checks: []rules.Sql_Check, scratch: ru
 
 @(private = "file")
 draw_verified :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> bool {
-	depth := min(opts.depth if opts.depth > 0 else 4, 32)
+	depth := min(opts.depth if opts.depth > 0 else 8, 32)
 	tries := opts.tries if opts.tries > 0 else 64
 	sql_checks: []rules.Sql_Check
 	if sext, is_sql := g.d.ext.(rules.Sql_Table_Ext); is_sql {
@@ -323,12 +323,17 @@ draw_verified :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> bool 
 		return false
 	}
 	rn := &g.d.nodes[g.d.root]
-	if rn.array >= 0 && break_value(g, plan, []rules.Value{}) {
-		return true
+	if rn.array >= 0 {
+		if break_value(g, plan, []rules.Value{rules.Number_Text{"0"}}) { return true }
+		if break_value(g, plan, []rules.Value{}) { return true }
 	}
-	if rn.object >= 0 && break_value(g, plan, []rules.Member_Value{}) {
-		return true
+	if rn.object >= 0 {
+		if break_value(g, plan, []rules.Member_Value{{key = "extra", value = rules.Number_Text{"0"}}}) { return true }
+		if break_value(g, plan, []rules.Member_Value{}) { return true }
 	}
+	if break_value(g, plan, string("invalid")) { return true }
+	if break_value(g, plan, rules.Number_Text{"0"}) { return true }
+	if break_value(g, plan, bool(true)) { return true }
 	return break_value(g, plan, rules.Null{})
 }
 

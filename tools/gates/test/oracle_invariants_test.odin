@@ -12,6 +12,8 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
+import "stury:formats/properties"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 import diff "stury:lib/ops/diff"
@@ -185,6 +187,31 @@ gen_hcl_doc :: proc() -> []u8 {
 		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
 		rand.int_max(500),
 		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+	)
+	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
+gen_properties_doc :: proc() -> []u8 {
+	b := strings.builder_make()
+	fmt.sbprintf(&b, "! seed header\nid = %d\nname: %s\nflag = %s\nscore = %d\n",
+		rand.int_max(1000),
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+		rand.int_max(500),
+	)
+	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
+gen_lua_doc :: proc() -> []u8 {
+	b := strings.builder_make()
+	fmt.sbprintf(&b, "-- seed header\nreturn {{\n  id = %d,\n  name = '%s',\n  flag = %s,\n  score = %d, -- inline\n  hex = 0x%x,\n}}\n",
+		rand.int_max(1000),
+		ORACLE_STRS[rand.int_max(len(ORACLE_STRS))],
+		"true" if rand.int_max(2) == 0 else "false",
+		rand.int_max(500),
+		rand.int_max(4096),
 	)
 	return transmute([]u8)strings.to_string(b)
 }
@@ -495,6 +522,8 @@ ORACLE_FORMATS := [?]Oracle_Format{
 	{"dotenv", dotenv.Spec.Dotenv, proc(_: int) -> []u8 { return gen_dotenv_doc() }, P_ID[:], P_ID[:], true, false, false},
 	{"ini", ini.Spec.Ini, proc(_: int) -> []u8 { return gen_ini_doc() }, P_ID[:], P_ID[:], false, false, false},
 	{"hcl", hcl.Spec.Hcl, proc(_: int) -> []u8 { return gen_hcl_doc() }, P_ID[:], P_ID[:], false, false, false},
+	{"properties", properties.Spec.Properties, proc(_: int) -> []u8 { return gen_properties_doc() }, P_ID[:], P_ID[:], true, false, false},
+	{"lua", lua.Spec.Lua, proc(_: int) -> []u8 { return gen_lua_doc() }, P_ID[:], P_ID[:], false, false, false},
 	{"xml", xml.Spec.Xml, proc(_: int) -> []u8 { return gen_xml_doc() }, P_XML_INV[:], P_XML_EDIT[:], true, false, false},
 	{"csv", dsv.Spec.Csv, proc(_: int) -> []u8 { return gen_dsv_doc(false) }, P_DSV_INV[:], P_DSV_EDIT[:], true, false, false},
 	{"tsv", dsv.Spec.Tsv, proc(_: int) -> []u8 { return gen_dsv_doc(true) }, P_DSV_INV[:], nil, false, false, false},

@@ -228,10 +228,13 @@ Inline_Insert :: struct {
 }
 
 @(private = "file")
-spell_toml_inline_inserts :: proc(cx: ^Section_Cx, d: ^edit.Container_Delta, is_obj, allow_comments: bool, ins_count: int) -> (ins_texts: []Inline_Insert, err: edit.Error) {
+spell_toml_inline_inserts :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, c_lo, c_hi: u64, d: ^edit.Container_Delta, is_obj, allow_comments: bool, ins_count: int) -> (ins_texts: []Inline_Insert, probed: edit.Sibling_Style, err: edit.Error) {
 	if ins_count == 0 {
-		return nil, nil
+		return nil, {}, nil
 	}
+	_ = c_lo
+	probed = edit.probe_sibling_style(cx.doc, toml_style_spec(cx), base_c, nil, nil, c_hi, c_hi, cx.allocator)
+	fb := toml_quote_style(probed.quote)
 	ins_texts = make([]Inline_Insert, ins_count, cx.allocator) or_return
 	defer if err != nil {
 		delete(ins_texts, cx.allocator)
@@ -253,16 +256,16 @@ spell_toml_inline_inserts :: proc(cx: ^Section_Cx, d: ^edit.Container_Delta, is_
 			for f in vn.facts {
 				if !f.deleted && (f.kind == .Comment || f.kind == .Comment_Inline) && !allow_comments {
 					msg := "cannot place comment inside TOML 1.0 inline table" if (is_obj && cx.spec != .Toml_1_1) else "cannot place comment inside single-line TOML inline container"
-					return nil, edit.refuse(.Fact_No_Place, msg)
+					return nil, {}, edit.refuse(.Fact_No_Place, msg)
 				}
 			}
 			emit_inserted_head_comments(cx, vn, &hb) or_return
 			emit_inserted_inline_comments(cx, vn, &ib) or_return
 		}
-		spell_toml_val(cx, vh, &b) or_return
+		spell_toml_val(cx, vh, &b, fallback_style = fb) or_return
 		ins_texts[i] = {head = hb[:], body = b[:], inline = ib[:]}
 	}
-	return ins_texts, nil
+	return ins_texts, probed, nil
 }
 
 @(private)
@@ -292,6 +295,9 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 					h                = ch,
 					span_lo          = fr.span_lo,
 					span_hi          = fr.span_hi,
+					inline_lo        = c_lo,
+					inline_hi        = c_hi,
+					inline_h         = n.handle,
 					in_inline        = true,
 					inline_multiline = multiline,
 					inline_is_obj    = is_obj,
@@ -302,7 +308,7 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 	}
 
 	ins_count := len(d.inserted_members) if is_obj else len(d.inserted_elems)
-	ins_texts := spell_toml_inline_inserts(cx, d, is_obj, allow_comments, ins_count) or_return
+	ins_texts, probed := spell_toml_inline_inserts(cx, base_c, c_lo, c_hi, d, is_obj, allow_comments, ins_count) or_return
 	defer delete(ins_texts, cx.allocator)
 
 	deleted_flags := edit.make_deleted_flags(items[:], cx.allocator) or_return
@@ -534,6 +540,10 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 				append(&moves, edit.Move{text = ins.inline, written = true}) or_return
 			}
 		}
+	}
+	if multiline && ins_count > 0 && probed.trailing_comma && len(order) > 0 && (!is_obj || cx.spec == .Toml_1_1) && .Prev_Comma not_in gs && .At_Line_Start not_in gs {
+		append(&moves, edit.Move{text = comma_tok, written = true}) or_return
+		gs += {.Prev_Comma}
 	}
 	if multiline {
 		for g_idx := next_gap; g_idx < len(gaps); g_idx += 1 {

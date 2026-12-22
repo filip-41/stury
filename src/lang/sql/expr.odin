@@ -325,6 +325,9 @@ eval_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (res: query.Value, ok: bool) {
 		}
 		return e.literal, true
 
+	case .Interval:
+		return ec_fail(ec, .Failed, "INTERVAL literal is only valid in date arithmetic or DATE_ADD/DATE_SUB")
+
 	case .Param:
 		// Prefer explicit `$param` / arg-2 bindings (`!pv.is_aux`) over `--with` / URI aux tables.
 		for pv in ec.params {

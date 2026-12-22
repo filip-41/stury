@@ -347,22 +347,35 @@ eval_cast :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			return ec_fail(ec, .Failed, "cannot CAST value to INT")
 		}
 	case .Float:
+		fv: f64
 		switch vt {
 		case .Number:
-			return query.double_value(query.as_f64(v)), true
-		case .True:  return query.double_value(1.0), true
-		case .False: return query.double_value(0.0), true
+			fv = query.as_f64(v)
+		case .True:  fv = 1.0
+		case .False: fv = 0.0
 		case .String:
 			s := strings.trim_space(query.text_of(v))
-			if fv, fok := strconv.parse_f64(s); fok {
-				return query.double_value(fv), true
+			fok: bool
+			if fv, fok = strconv.parse_f64(s); !fok {
+				if e.try_cast { return query.NULL, true }
+				return ec_fail(ec, .Failed, "invalid float string in CAST(... AS FLOAT)")
 			}
-			if e.try_cast { return query.NULL, true }
-			return ec_fail(ec, .Failed, "invalid float string in CAST(... AS FLOAT)")
 		case .Absent, .Null, .Bytes, .Array, .Object:
 			if e.try_cast { return query.NULL, true }
 			return ec_fail(ec, .Failed, "cannot CAST value to FLOAT")
 		}
+		if e.cast_has_scale && e.cast_scale >= 0 && e.cast_scale <= 18 && !math.is_nan(fv) && !math.is_inf(fv, 0) {
+			if e.cast_scale == 0 {
+				fv = math.round(fv)
+			} else {
+				factor := f64(POW10_I128[e.cast_scale])
+				fv = math.round(fv * factor) / factor
+			}
+			if fv == 0 {
+				fv = 0
+			}
+		}
+		return query.double_value(fv), true
 	case .Text:
 		return value_to_text(ec, v)
 	case .Bool:
@@ -513,6 +526,30 @@ eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return (query.NULL if tb == .Unknown else query.bool_value(tb == .True)), true
 	}
 
+	if e.binary_op == .Add || e.binary_op == .Sub {
+		if e.b.kind == .Interval {
+			lv, ok1 := eval_expr(ec, e.a)
+			if !ok1 { return query.ABSENT, false }
+			defer query.release(h, lv)
+			if is_sql_null(lv) { return query.NULL, true }
+			sign: i64 = 1 if e.binary_op == .Add else -1
+			if sign < 0 && e.b.interval.amount == min(i64) {
+				return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+			}
+			return eval_temporal_add_interval(ec, lv, e.b.interval.amount * sign, e.b.interval.unit)
+		}
+		if e.a.kind == .Interval {
+			if e.binary_op != .Add {
+				return ec_fail(ec, .Failed, "INTERVAL cannot be the left operand of '-'")
+			}
+			rv, ok2 := eval_expr(ec, e.b)
+			if !ok2 { return query.ABSENT, false }
+			defer query.release(h, rv)
+			if is_sql_null(rv) { return query.NULL, true }
+			return eval_temporal_add_interval(ec, rv, e.a.interval.amount, e.a.interval.unit)
+		}
+	}
+
 	lv, ok1 := eval_expr(ec, e.a)
 	if !ok1 {
 		return query.ABSENT, false
@@ -531,6 +568,44 @@ eval_binary :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 
 	switch e.binary_op {
 	case .Add, .Sub, .Mul, .Div, .Mod:
+		if e.binary_op == .Add || e.binary_op == .Sub {
+			lt, rt := query.type_of(lv), query.type_of(rv)
+			if lt == .String || rt == .String {
+				ldk := query.value_date_kind(h, lv) if lt == .String else .None
+				rdk := query.value_date_kind(h, rv) if rt == .String else .None
+				if ldk == .Local_Date && rt == .Number && query.is_integer(rv) {
+					days, dok := query.as_i64(rv)
+					sign: i64 = 1 if e.binary_op == .Add else -1
+					if !dok || (sign < 0 && days == min(i64)) {
+						return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+					}
+					return eval_temporal_add_interval(ec, lv, days * sign, .Day)
+				}
+				if e.binary_op == .Add && rdk == .Local_Date && lt == .Number && query.is_integer(lv) {
+					days, dok := query.as_i64(lv)
+					if !dok {
+						return ec_fail(ec, .Failed, "timestamp out of supported ISO-8601 range (0000..9999)")
+					}
+					return eval_temporal_add_interval(ec, rv, days, .Day)
+				}
+				if e.binary_op == .Sub && ldk != .None && rdk != .None {
+					if ldk == .Local_Date && rdk == .Local_Date {
+						da, oka := spell.parse_date_days(query.text_of(lv))
+						db, okb := spell.parse_date_days(query.text_of(rv))
+						if oka && okb {
+							return query.int_value(da - db), true
+						}
+					}
+					if (ldk == .Datetime || ldk == .Local_Datetime) && (rdk == .Datetime || rdk == .Local_Datetime) {
+						sa, oka := query.parse_iso8601_utc_sec(query.text_of(lv))
+						sb, okb := query.parse_iso8601_utc_sec(query.text_of(rv))
+						if oka && okb {
+							return query.int_value(sa - sb), true
+						}
+					}
+				}
+			}
+		}
 		if query.type_of(lv) != .Number || query.type_of(rv) != .Number {
 			return ec_fail(ec, .Failed, "arithmetic operator requires numeric operands")
 		}

@@ -427,6 +427,8 @@ Func_Kind :: enum u8 {
 	Date_Part,
 	Date_Trunc,
 	Date_Diff,
+	Date_Add,
+	Date_Sub,
 	Strftime,
 	Epoch_Seconds,
 	To_Timestamp,
@@ -465,8 +467,26 @@ Case_When :: struct {
 }
 
 @(private)
+Interval_Unit :: enum u8 {
+	Year,
+	Month,
+	Week,
+	Day,
+	Hour,
+	Minute,
+	Second,
+}
+
+@(private)
+Interval_Lit :: struct {
+	amount: i64,
+	unit:   Interval_Unit,
+}
+
+@(private)
 Expr_Kind :: enum u8 {
 	Literal,
+	Interval,
 	Param,
 	Path,
 	Unary,
@@ -492,6 +512,7 @@ Expr :: struct {
 	kind:             Expr_Kind,
 	offset:           int,
 	literal:          query.Value,   // `.Literal` (frozen scalar or arena-backed borrowed string)
+	interval:         Interval_Lit,  // `.Interval` (`INTERVAL '5 days'`, `INTERVAL 5 DAY`)
 	lit_num_raw:      string,        // `.Literal` raw decimal text for wide integers past `i64` (parsed via `query.parse_number`)
 	param_name:       string,        // `.Param` (`$name` without leading `$`)
 	parts:            []Path_Part,   // `.Path` raw parsed path
@@ -512,6 +533,8 @@ Expr :: struct {
 	list:             []^Expr,       // `.In_List`, `.Call` args
 	whens:            []Case_When,   // `.Case`
 	cast_type:        Cast_Type,     // `.Cast`
+	cast_scale:       i8,            // `.Cast` scale for DECIMAL(p,s) / NUMERIC(p,s) when `cast_has_scale` is true
+	cast_has_scale:   bool,          // `.Cast`
 	try_cast:         bool,          // `.Cast` (`TRY_CAST` returns NULL on parse failure)
 	func_kind:        Func_Kind,     // `.Call`
 	is_distinct:      bool,          // `.Call` (`COUNT(DISTINCT x)`, `ARRAY_AGG(DISTINCT x)`, `STRING_AGG(DISTINCT x, ',')`)
@@ -628,7 +651,7 @@ expr_any :: proc(
 		return false
 	}
 	switch e.kind {
-	case .Literal, .Param, .Path:
+	case .Literal, .Interval, .Param, .Path:
 		return false
 	case .Unary, .Is_Null, .Is_Bool, .Cast, .Embed, .Array_Embed, .Exists_Embed:
 		return expr_any(e.a, pred, ctx, max_depth, on_depth, depth + 1)

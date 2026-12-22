@@ -1196,7 +1196,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		out          = out,
 		opts         = opts,
 		is_hcl       = doc.format == &FORMATS[.Hcl],
-		native_clean = doc.format == &FORMATS[.Hcl] && .Tolerated not_in doc.flags,
+		native_clean = doc.format == &FORMATS[.Hcl] && doc.flags & {.Tolerated, .Synthetic_Src} == {},
 	}
 	t.members.allocator = allocator
 	t.key_pool.allocator = allocator

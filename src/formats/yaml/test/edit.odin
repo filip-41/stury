@@ -249,7 +249,6 @@ group1_and_group2_refusals_and_reflow :: proc(t: ^testing.T) {
 
 	// Group 1 (`Format_Impossible`): MUST still refuse even when `Options.reflow = true`!
 	g1 := []Edit_Rule {
-		{src = "l:\n  - &x 1\n  - &x 2\nb: *x\n", op = .Reorder, path = "l", text = "10", refused = .Bad_Order},
 		{src = "a: 1\n", path = "a", text = "bad\n---\ntwo", refused = .Unspellable_Value},
 		{src = "a: 1\n", op = .Fact, path = "a", fact = .Comment, text = "bad\x01c", refused = .Fact_No_Place},
 	}
@@ -260,6 +259,14 @@ group1_and_group2_refusals_and_reflow :: proc(t: ^testing.T) {
 			testing.expectf(t, ok && ref.group == .Format_Impossible && ref.kind == r.refused, "g1 reflow=%v %q: got %v", reflow, r.src, err)
 		}
 	}
+
+	// Duplicate-anchor shadowing crossing: `.Layout_Reflow_Needed` when `reflow = false`, reflows when `reflow = true`.
+	dup_shadow_rule := Edit_Rule{src = "l:\n  - &x 1\n  - &x 2\nb: *x\n", op = .Reorder, path = "l", text = "10"}
+	_, ds_err := run_rule(dup_shadow_rule, .Yaml_1_2, {reflow = false})
+	ds_ref, ds_ok := ds_err.(edit.Refusal)
+	testing.expectf(t, ds_ok && ds_ref.group == .Layout_Conflict && ds_ref.kind == .Layout_Reflow_Needed, "dup shadow reflow=false: got %v", ds_err)
+	_, ds_err_yes := run_rule(dup_shadow_rule, .Yaml_1_2, {reflow = true})
+	testing.expectf(t, ds_err_yes == nil, "dup shadow reflow=true: got %v", ds_err_yes)
 
 	// Group 3 (`Alias_Unshare`): refused when `reflow = false`, accepted cleanly when `reflow = true`!
 	g3 := []Edit_Rule {
@@ -293,7 +300,6 @@ group1_and_group2_refusals_and_reflow :: proc(t: ^testing.T) {
 	// Group 2 (`Layout_Reflow_Needed`): refused without `reflow = true`, rewritten cleanly WITH `reflow = true`!
 	g2 := []Edit_Rule {
 		{src = "f: [a: 1]\n", op = .Insert_Raw, path = "f.0", at = 1, key = "b", text = "2", refused = .Layout_Reflow_Needed},
-		{src = "f: [1, # one\n  2]\n", op = .Reorder, path = "f", text = "10", refused = .Layout_Reflow_Needed},
 		{src = "f: [1, 2]\n", op = .Fact, path = "f.0", fact = .Comment, text = "note", refused = .Layout_Reflow_Needed},
 		{src = "f: [1, 2]\n", op = .Fact, path = "f", fact = .Style, text = "block", refused = .Layout_Reflow_Needed},
 	}

@@ -823,3 +823,76 @@ omitempty_bit_set_decimal_and_array :: proc(t: ^testing.T) {
 	jne, _ := dumped(&mo, &non_empty)
 	testing.expect_value(t, jne, `{"bs":["A"],"dec":1.5,"arr":[0,2,0],"pad":[{"a":0,"b":0},{"a":0,"b":0}],"ev":"C","k":7}`)
 }
+
+@(test)
+model_dump_secret_error_endian_bitset_and_union_tag :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Secret field failing during `dump_document` does not leak its value into `Model_Error` or `Sink`,
+	//    and `secret_depth` balances so a later non-secret error still reports normally.
+	Kind :: enum u8 { A = 1, B = 2 }
+	Nested_Secret :: struct {
+		inner: Kind,
+	}
+	Doc_With_Secret :: struct {
+		tok:    string        `model:"secret"`,
+		ns:     Nested_Secret `model:"secret"`,
+		public: Kind,
+	}
+	ms, ems := model.compile(nil, Doc_With_Secret)
+	defer model.destroy(&ms)
+	testing.expect_value(t, ems, nil)
+
+	val_bad_secret := Doc_With_Secret{
+		tok    = "top-secret-value",
+		ns     = {inner = Kind(99)},
+		public = .A,
+	}
+	sink: model.Sink
+	defer model.destroy(&sink)
+	d1, e1 := model.dump_document(&ms, &val_bad_secret, {}, &sink)
+	defer model.error_destroy(e1)
+	defer tape.destroy(&d1)
+	testing.expect(t, e1 != nil, "invalid secret enum must fail dump_document")
+	testing.expect(t, len(sink.entries) > 0, "sink must capture error")
+	for ent in sink.entries {
+		testing.expect(t, ent.secret, "error inside secret field must be flagged secret")
+		testing.expect(t, !strings.contains(ent.operand, "99"), ent.operand)
+		testing.expect(t, !strings.contains(ent.operand, "top-secret-value"), ent.operand)
+	}
+
+	// 2. Non-native-endian `bit_set` backing integer is rejected at compile time.
+	when ODIN_ENDIAN == .Little {
+		Bad_BS :: struct {
+			bits: bit_set[0 ..= 7; u32be],
+		}
+	} else {
+		Bad_BS :: struct {
+			bits: bit_set[0 ..= 7; u32le],
+		}
+	}
+	_, ebs := model.compile(nil, Bad_BS)
+	defer model.error_destroy(ebs)
+	merr, is_merr := ebs.(model.Model_Error)
+	testing.expectf(t, is_merr && merr.kind == .Unsupported, "expected Unsupported for non-native-endian bit_set, got %v", ebs)
+
+	// 3. Out-of-range union tag returns `.No_Arm`.
+	U :: union { i64, string }
+	U_Wrap :: struct { u: U }
+	mu, emu := model.compile(nil, U_Wrap)
+	defer model.destroy(&mu)
+	testing.expect_value(t, emu, nil)
+	uw: U_Wrap
+	info := runtime.type_info_base(type_info_of(U)).variant.(^runtime.Type_Info_Union)
+	tag_ptr := (^u8)(uintptr(&uw.u) + info.tag_offset)
+	tag_ptr^ = 200
+	verr := model.validate(&mu, &uw)
+	defer model.error_destroy(verr)
+	vm, vok := verr.(model.Model_Error)
+	testing.expectf(t, vok && vm.kind == .No_Arm, "expected No_Arm on validate, got %v", vm)
+	du, eu := model.dump_document(&mu, &uw)
+	defer model.error_destroy(eu)
+	defer tape.destroy(&du)
+	um, uok := eu.(model.Model_Error)
+	testing.expectf(t, uok && um.kind == .No_Arm, "expected No_Arm on dump_document, got %v", eu)
+}

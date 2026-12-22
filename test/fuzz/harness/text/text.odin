@@ -10,6 +10,8 @@ import "stury:formats/dsv"
 import "stury:formats/hcl"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
+import "stury:formats/properties"
 import "stury:formats/toml"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -228,5 +230,19 @@ stury_fuzz_ini :: proc "c" (ptr: [^]u8, n: c.size_t) {
 stury_fuzz_dotenv :: proc "c" (ptr: [^]u8, n: c.size_t) {
 	fc.fuzz_dispatch(ptr, n, "dotenv", proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		run_kv_format(cur, dotenv.Spec.Dotenv, dotenv.validate, dotenv.build, dotenv.write, "dotenv", alloc)
+	})
+}
+
+@(export)
+stury_fuzz_properties :: proc "c" (ptr: [^]u8, n: c.size_t) {
+	fc.fuzz_dispatch(ptr, n, "properties", proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
+		run_kv_format(cur, properties.Spec.Properties, properties.validate, properties.build, properties.write, "properties", alloc)
+	})
+}
+
+@(export)
+stury_fuzz_lua :: proc "c" (ptr: [^]u8, n: c.size_t) {
+	fc.fuzz_dispatch(ptr, n, "lua", proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
+		run_kv_format(cur, lua.Spec.Lua, lua.validate, lua.build, lua.write, "lua", alloc)
 	})
 }

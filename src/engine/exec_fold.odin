@@ -128,6 +128,10 @@ validate_remaining_records :: proc(recs: ^tape.Records, src: []u8, opts: ^Exec_O
 	bad: [RECORD_BATCH_SIZE]tape.Record = ---
 	track_stats := opts.stats != nil
 	for {
+		if exec_cancelled(opts.cancel) {
+			res.err = .Stopped
+			return false
+		}
 		t_parse := stats_tick_now() if track_stats else {}
 		nbad := tape.records_validate(recs, bad[:], opts.allocator)
 		if track_stats {
@@ -365,6 +369,10 @@ exec_fold_count_if :: proc(
 	track_stats := opts.stats != nil
 
 	for {
+		if exec_cancelled(opts.cancel) {
+			res.err = .Stopped
+			return res
+		}
 		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
 		if track_stats {
@@ -453,7 +461,7 @@ exec_fold_json_parallel :: proc(
 		return {}, false
 	}
 	ro := build_tape_opts(opts, allow_parallel = true)
-	if ro.runner == nil || ro.runner.threads <= 0 {
+	if _, rok := tape.runner_ready(ro.runner); !rok {
 		return {}, false
 	}
 	if fold.kind == .Count_If {
@@ -707,7 +715,7 @@ exec_fold_select :: proc(
 ) -> Exec_Result {
 	is_columnar := .Columnar_Buffered_Write in dec.entry.caps
 	is_tabular := .Tabular_Header in dec.entry.caps
-	is_sliceable := !is_columnar && !is_tabular && dec.framing != .Members && .Cross_Record_Refs not_in dec.entry.caps
+	is_sliceable := !is_columnar && !is_tabular && dec.framing != .Members && .Cross_Record_Refs not_in dec.entry.caps && .Container_Records not_in dec.entry.caps
 	// `records_scan` does not apply `.First` dedup; non-sliceable formats must fall back.
 	if opts.eval_each == nil || (fold.kind == .Index && fold.index < 0) || (opts.read.dups == .First && !is_sliceable) {
 		return fold_fallback(plan, dec, src, opts)
@@ -1175,6 +1183,10 @@ exec_fold_aggregate :: proc(
 	can_fast_answer := has_path && !dec.entry.groups_dups
 
 	for {
+		if exec_cancelled(opts.cancel) {
+			res.err = .Stopped
+			return res
+		}
 		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
 		if track_stats {

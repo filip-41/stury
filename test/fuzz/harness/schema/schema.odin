@@ -103,6 +103,169 @@ check_schema_parity :: proc(
 	if r_doc.valid != r_verdict.valid {
 		fc.fuzz_abort("%s: streaming verdict=%v != check_document=%v", label, r_verdict.valid, r_doc.valid)
 	}
+
+	// 4th parity leg: `check.check_value` on JSON/YAML/TOML/CBOR (skipping XML/CSV lexical coercions).
+	if kind == 0 || kind == 3 || kind == 4 || kind == 5 {
+		if len(doc.nodes) > 0 && len(doc.nodes) <= 256 {
+			rem := 256
+			if val, ok := doc_to_rules_value(&doc, tape.ROOT, 0, &rem, alloc); ok {
+				defer destroy_rules_value(val, alloc)
+				r_val := check.check_value(val, &compiled.plan, copts, nil, alloc)
+				defer check.result_destroy(&r_val)
+				if r_val.err.kind == .None && r_val.valid != r_verdict.valid {
+					fc.fuzz_abort("%s: streaming verdict=%v != check_value=%v", label, r_verdict.valid, r_val.valid)
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+doc_to_rules_value :: proc(doc: ^tape.Document, at: tape.Node_Index, depth: int, rem: ^int, alloc: runtime.Allocator) -> (rules.Value, bool) {
+	if depth > 32 || rem^ <= 0 || at == tape.NO_NODE || uint(at) >= uint(len(doc.nodes)) {
+		return nil, false
+	}
+	rem^ -= 1
+	tok := doc.nodes[at]
+	#partial switch tok.kind {
+	case .Null:
+		return rules.Null{}, true
+	case .False:
+		return false, true
+	case .True:
+		return true, true
+	case .Number:
+		num, ok := tape.node_number(doc, at)
+		if !ok {
+			return nil, false
+		}
+		switch num.kind {
+		case .Int:   return i64(num.bits), true
+		case .Uint:  return num.bits, true
+		case .Float: return transmute(f64)num.bits, true
+		case .Wide:
+			s, buf, st := tape.decode_text(doc, tok, nil, alloc)
+			if st != .Ok {
+				return nil, false
+			}
+			if buf != nil {
+				defer delete(buf, alloc)
+			}
+			cloned, cerr := strings.clone(s, alloc)
+			if cerr != nil {
+				return nil, false
+			}
+			return rules.Number_Text{text = cloned}, true
+		}
+	case .String, .Plain:
+		s, buf, st := tape.decode_text(doc, tok, nil, alloc)
+		if st != .Ok {
+			return nil, false
+		}
+		if buf != nil {
+			defer delete(buf, alloc)
+		}
+		cloned, cerr := strings.clone(s, alloc)
+		if cerr != nil {
+			return nil, false
+		}
+		return cloned, true
+	case .Bytes:
+		s, buf, st := tape.decode_text(doc, tok, nil, alloc)
+		if st != .Ok {
+			return nil, false
+		}
+		if buf != nil {
+			defer delete(buf, alloc)
+		}
+		raw, rerr := make([]u8, len(s), alloc)
+		if rerr != nil {
+			return nil, false
+		}
+		copy(raw, s)
+		return rules.Bytes(raw), true
+	case .Array:
+		r := tape.Reader{doc = doc}
+		ch, cpres, cerr := tape.children(r, at, alloc)
+		if cerr != nil || cpres != .Found {
+			return nil, false
+		}
+		defer tape.destroy_children(&ch)
+		elems := make([dynamic]rules.Value, 0, 8, alloc)
+		for {
+			_, vn, np := tape.next_child(r, &ch)
+			if np != .Found {
+				break
+			}
+			v, vok := doc_to_rules_value(doc, vn, depth + 1, rem, alloc)
+			if !vok {
+				for e in elems { destroy_rules_value(e, alloc) }
+				delete(elems)
+				return nil, false
+			}
+			append(&elems, v)
+		}
+		return elems[:], true
+	case .Object:
+		r := tape.Reader{doc = doc}
+		ch, cpres, cerr := tape.children(r, at, alloc)
+		if cerr != nil || cpres != .Found {
+			return nil, false
+		}
+		defer tape.destroy_children(&ch)
+		members := make([dynamic]rules.Member_Value, 0, 8, alloc)
+		for {
+			kn, vn, np := tape.next_child(r, &ch)
+			if np != .Found {
+				break
+			}
+			ktok := tape.cell_key(r, ch) if kn == tape.NO_NODE else doc.nodes[kn]
+			ks, kbuf, kst := tape.decode_text(doc, ktok, nil, alloc)
+			if kst != .Ok {
+				for m in members { delete(m.key, alloc); destroy_rules_value(m.value, alloc) }
+				delete(members)
+				return nil, false
+			}
+			key_copy, kerr := strings.clone(ks, alloc)
+			if kbuf != nil {
+				delete(kbuf, alloc)
+			}
+			if kerr != nil {
+				for m in members { delete(m.key, alloc); destroy_rules_value(m.value, alloc) }
+				delete(members)
+				return nil, false
+			}
+			v, vok := doc_to_rules_value(doc, vn, depth + 1, rem, alloc)
+			if !vok {
+				delete(key_copy, alloc)
+				for m in members { delete(m.key, alloc); destroy_rules_value(m.value, alloc) }
+				delete(members)
+				return nil, false
+			}
+			append(&members, rules.Member_Value{key = key_copy, value = v})
+		}
+		return members[:], true
+	}
+	return nil, false
+}
+
+@(private = "file")
+destroy_rules_value :: proc(v: rules.Value, alloc: runtime.Allocator) {
+	switch x in v {
+	case rules.Null, bool, i64, u64, f64, rules.Node_Ref:
+	case rules.Number_Text:
+		delete(x.text, alloc)
+	case string:
+		delete(x, alloc)
+	case rules.Bytes:
+		delete(([]u8)(x), alloc)
+	case []rules.Value:
+		for e in x { destroy_rules_value(e, alloc) }
+		delete(x, alloc)
+	case []rules.Member_Value:
+		for m in x { delete(m.key, alloc); destroy_rules_value(m.value, alloc) }
+		delete(x, alloc)
+	}
 }
 
 // Exercises `schema.write_schema` (Draft 2020-12 serializer -> recompile) and `gen.write_odin` codegen.

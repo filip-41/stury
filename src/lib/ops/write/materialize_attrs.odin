@@ -283,13 +283,16 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 
 	new_ext: ^tape.Doc_Ext
 	defer if !committed && new_ext != nil {
-		free(new_ext, doc_alloc)
+		tape.destroy_ext(new_ext, doc_alloc)
 	}
 	if doc.ext != nil {
 		new_ext = remap_ext(doc, tape.ROOT, tape.Node_Index(len(doc.nodes)), old_to_new, new_nodes[:], fact_entries[:], doc_alloc, scratch) or_return
 	}
 	if is_held {
 		base_ext := new_ext^ if new_ext != nil else doc.ext^
+		if base_ext.sheet.archive_mode == .Heap {
+			base_ext.sheet.archive_mode = .Borrowed
+		}
 		held_buf := make([dynamic]tape.Held_Span, 0, len(base_ext.held) + 1, scratch) or_return
 		defer delete(held_buf)
 		append(&held_buf, ..base_ext.held) or_return
@@ -297,7 +300,7 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 		base_ext.held = held_buf[:]
 		ext_with_held := tape.ext_make(base_ext, doc_alloc) or_return
 		if new_ext != nil {
-			free(new_ext, doc_alloc)
+			tape.destroy_ext(new_ext, doc_alloc)
 		}
 		new_ext = ext_with_held
 	}
@@ -315,7 +318,14 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 		free(raw_data(doc.src), doc_alloc)
 	}
 	if new_ext != nil {
-		free(doc.ext, doc_alloc)
+		if doc.ext != nil {
+			if doc.ext.sheet.archive_mode == .Heap && raw_data(new_ext.sheet.archive) == raw_data(doc.ext.sheet.archive) {
+				new_ext.sheet.archive_mode = .Heap
+				doc.ext.sheet.archive_mode = .Borrowed
+				doc.ext.sheet.archive = nil
+			}
+			tape.destroy_ext(doc.ext, doc_alloc)
+		}
 		doc.ext = new_ext
 	}
 	doc.nodes = new_nodes[:]

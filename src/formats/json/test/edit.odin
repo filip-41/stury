@@ -1124,3 +1124,29 @@ json_edit_permute_multiline_corpus_guard :: proc(t: ^testing.T) {
 		testing.expect(t, edit.reorder(ov, root_h, order) == nil)
 	})
 }
+
+@(test)
+json_edit_sibling_quote_style_and_root_header_delete :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Task 1: JSON5 inserting a string into a single-quoted object inherits `'...'`; explicit `.Double` overrides it.
+	testkit.expect_edit(t, json_ops(.Json5), "{\n  a: 'one',\n  b: 'two',\n}\n", "{\n  a: 'one',\n  b: 'two',\n  c: 'three',\n  d: \"four\",\n}\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		_, e1 := edit.insert_member(ov, rh, -1, "c", edit.val_string("three"))
+		hd, e2 := edit.insert_member(ov, rh, -1, "d", edit.val_string("four"))
+		testing.expect(t, e1 == nil && e2 == nil)
+		testing.expect_value(t, edit.set_style(ov, hd, .Double), nil)
+	})
+
+	// Task 2: Deleting item 0 preserves top-of-root `//` file-header pragmas and blank-line-separated comments.
+	testkit.expect_edit(t, json_ops(.Jsonc), "{\n  // file header\n  \"a\": 1,\n  \"b\": 2\n}\n", "{\n  // file header\n  \"b\": 2\n}\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.del_member(ov, rh, "a"), nil)
+	})
+	testkit.expect_edit(t, json_ops(.Jsonc), "{\n  /* banner */\n\n  \"a\": 1,\n  \"b\": 2\n}\n", "{\n  /* banner */\n\n  \"b\": 2\n}\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.del_member(ov, rh, "a"), nil)
+	})
+	// Contiguous inline `/*c0*/` comment on item 0 stays attached when reordering single-line arrays (verified above).
+	permute_jsonc_case(t, {"[/*c0*/ 0, 1]", "", {1, 0}, "[1,\n/*c0*/ 0]"})
+}

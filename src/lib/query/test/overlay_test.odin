@@ -979,3 +979,96 @@ overlay_preserves_negative_zero_without_coercing_to_int :: proc(t: ^testing.T) {
 	testing.expect(t, eok2 && en2.state == .Replaced && en2.val.kind == .Float)
 	testing.expect_value(t, transmute(u64)en2.val.f, u64(0x8000_0000_0000_0000))
 }
+
+@(test)
+grouped_overlay_non_fact_multi_match_edits_linear :: proc(t: ^testing.T) {
+	util.deadline(t)
+	th: Test_Heap
+	heap_start(&th)
+	defer heap_done(t, &th)
+	h := &th.h
+
+	// Build a 2,000-element grouped markup document `{"ul":{"li":"0", "li":"1", ...}}`.
+	N :: 2000
+	sb := make([dynamic]u8, 0, N * 16, h.allocator)
+	defer delete(sb)
+	append(&sb, `{"ul":{`)
+	for i in 0 ..< N {
+		if i > 0 { append(&sb, ',') }
+		append(&sb, `"li":"v"`)
+	}
+	append(&sb, `}}`)
+
+	root, _ := overlay_of(t, h, string(sb[:]), &MOCK_MARKUP)
+	defer {
+		query.release(h, root)
+	}
+
+	// Branch B: 2,000 non-fact multi-match value edits `ul.li[i] = "updated"`.
+	for i in 0 ..< N {
+		p, ps := query.make_array(h, 3)
+		testing.expect_value(t, ps, query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &p, query.text_borrowed("ul")), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &p, query.text_borrowed("li")), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &p, query.int_value(i64(i))), query.Status.Ok)
+		next, ns := query.set_path(h, root, p, query.text_borrowed("updated"))
+		query.release(h, p)
+		testing.expect_value(t, ns, query.Status.Ok)
+		root = next
+	}
+
+	// Verify first, middle, and last elements.
+	ul_v, uls := query.member(h, root, "ul")
+	testing.expect_value(t, uls, query.Status.Ok)
+	defer query.release(h, ul_v)
+	lis_v, liss := query.member(h, ul_v, "li")
+	testing.expect_value(t, liss, query.Status.Ok)
+	defer query.release(h, lis_v)
+	for idx in ([3]int{0, N / 2, N - 1}) {
+		ev, es := query.element(h, lis_v, idx)
+		testing.expect_value(t, es, query.Status.Ok)
+		defer query.release(h, ev)
+		testing.expect_value(t, query.text_of(ev), "updated")
+	}
+
+	// Branch C: 2,000 direct new-child insertions `ul.li[i].badge = "new"` on grouped object elements.
+	sb2 := make([dynamic]u8, 0, N * 16, h.allocator)
+	defer delete(sb2)
+	append(&sb2, `{"ul":{`)
+	for i in 0 ..< N {
+		if i > 0 { append(&sb2, ',') }
+		append(&sb2, `"li":{}`)
+	}
+	append(&sb2, `}}`)
+	root2, _ := overlay_of(t, h, string(sb2[:]), &MOCK_MARKUP)
+	defer query.release(h, root2)
+	for i in 0 ..< N {
+		p, ps := query.make_array(h, 4)
+		testing.expect_value(t, ps, query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &p, query.text_borrowed("ul")), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &p, query.text_borrowed("li")), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &p, query.int_value(i64(i))), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &p, query.text_borrowed("badge")), query.Status.Ok)
+		next, ns := query.set_path(h, root2, p, query.text_borrowed("new"))
+		query.release(h, p)
+		root2 = next
+		testing.expect_value(t, ns, query.Status.Ok)
+		if ns != .Ok { return }
+	}
+
+	ul2, ul2s := query.member(h, root2, "ul")
+	testing.expect_value(t, ul2s, query.Status.Ok)
+	defer query.release(h, ul2)
+	lis2, lis2s := query.member(h, ul2, "li")
+	testing.expect_value(t, lis2s, query.Status.Ok)
+	defer query.release(h, lis2)
+	for idx in ([3]int{0, N / 2, N - 1}) {
+		ev, es := query.element(h, lis2, idx)
+		testing.expect_value(t, es, query.Status.Ok)
+		defer query.release(h, ev)
+		bv, bs := query.member(h, ev, "badge")
+		testing.expect_value(t, bs, query.Status.Ok)
+		defer query.release(h, bv)
+		testing.expect_value(t, query.text_of(bv), "new")
+	}
+}

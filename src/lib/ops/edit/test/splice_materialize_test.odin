@@ -559,7 +559,7 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		testing.expect(t, merr == nil)
 		defer tape.destroy_document(&mat)
 
-		testing.expect(t, .Tolerated in mat.flags)
+		testing.expect(t, .Synthetic_Src in mat.flags && .Tolerated not_in mat.flags)
 		testing.expect(t, tracked != tape.NO_NODE)
 		testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[tracked].lo, mat.nodes[tracked].n)), "1.0")
 		f_cmts := tape.facts_of(&mat, tracked)

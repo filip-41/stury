@@ -144,7 +144,7 @@ is_contextual_keyword :: proc "contextless" (s: string) -> bool {
 	switch s {
 	case "order", "limit", "offset", "by", "into", "on", "before", "after",
 		"join", "left_join", "semi_join", "anti_join",
-		"shape", "source", "update", "check",
+		"shape", "source", "include", "update", "check",
 		"nulls", "asc", "desc", "from", "to":
 		return true
 	}

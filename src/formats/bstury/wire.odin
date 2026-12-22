@@ -44,7 +44,9 @@ import "stury:lib/core/tape"
 @(private) DOC_FLAG_HTML_EXT                :: u32(1 << 18)
 @(private) DOC_FLAG_HTML_INFER              :: u32(1 << 19)
 @(private) DOC_FLAG_HTML_SCRIPTING          :: u32(1 << 20)
-@(private) DOC_FLAGS_KNOWN                  :: u32((1 << 21) - 1)
+@(private) DOC_FLAG_PRESERVE_FLOAT          :: u32(1 << 21)
+@(private) DOC_FLAG_DSV_TEXT_COERCE         :: u32(1 << 22)
+@(private) DOC_FLAGS_KNOWN                  :: u32((1 << 23) - 1)
 
 // Stream kinds inside one Document Block.
 @(private)

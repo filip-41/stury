@@ -360,10 +360,22 @@ peg_match_compiled :: proc(
 	pat_captures: []Pattern_Capture,
 	bind_slots: bool,
 	caps: ^Pattern_Caps,
+	rule_name := "",
 ) -> (bool, query.Status) {
 	h := ctx.h
 	pp, ppst := get_compiled_peg(ctx, peg_idx)
 	if ppst != .Ok { return false, ppst }
+	entry := pp.entry_rule
+	if len(rule_name) > 0 {
+		if rule_name == "%skip" {
+			return false, ctx_raise(ctx, "cannot use '%skip' as a parse entry rule")
+		}
+		rid, rok := peg.find_rule(pp, rule_name)
+		if !rok {
+			return false, ctx_raise(ctx, "unknown PEG rule '", rule_name, "'")
+		}
+		entry = rid
+	}
 	if val.kind == .Absent || query.type_of(val) != .String {
 		return false, .Ok
 	}
@@ -372,14 +384,14 @@ peg_match_compiled :: proc(
 	if scst != .Ok { return false, scst }
 	need_caps := (bind_slots && len(pat_captures) > 0) || caps != nil
 	if !need_caps {
-		res, st := query.peg_match_full(h, pp, sc, s, pp.entry_rule, emit = false, budget = ctx.steps)
+		res, st := query.peg_match_full(h, pp, sc, s, entry, emit = false, budget = ctx.steps)
 		if st != .Ok { return false, st }
 		return res.status == .Ok, .Ok
 	}
 	origin, spans, has_source := peg_provenance_for_value(ctx, val)
 	defer if spans != nil { delete(spans, query.heap_allocator(h)) }
 	doc_val, res, st := query.peg_parse_to_document(
-		h, pp, sc, s, pp.entry_rule,
+		h, pp, sc, s, entry,
 		partial = false, start = 0,
 		budget = ctx.steps, max_nodes = ctx.opts.max_nodes,
 		origin = origin, synthetic = !has_source, origin_spans = spans,

@@ -1,5 +1,6 @@
 package engine
 
+import "base:intrinsics"
 import "base:runtime"
 import "stury:formats/json"
 import "stury:lib/core/hook"
@@ -116,10 +117,15 @@ Exec_Options :: struct {
 	rerun_whole_on_taint:    bool,
 	eval_ctx_thread_safe:    bool,
 	need_record_index:       bool,
+	cancel:                  ^u32,
 	file_index:              int,
 	file_path:               string,
 	stats:                   ^Exec_Stats,
 	allocator:               runtime.Allocator,
+}
+
+exec_cancelled :: #force_inline proc "contextless" (c: ^u32) -> bool {
+	return c != nil && intrinsics.atomic_load_explicit(c, .Relaxed) != 0
 }
 
 Exec_Result :: struct {
@@ -210,7 +216,7 @@ execute_files :: proc(
 		r_opts.runner = opts.runner if opts.runner != nil else opts.read.runner
 	}
 	runner := r_opts.runner
-	if len(files) > 1 && parallel_eval_ok && runner != nil && runner.threads > 0 {
+	if _, rok := tape.runner_ready(runner); rok && len(files) > 1 && parallel_eval_ok {
 		if first_dec := decide(plan, files[0].spec, files[0].framing, r_opts); first_dec.kind == .Files_Parallel {
 			return execute_files_parallel(plan, files, r_opts, opts, runner, alloc)
 		}
@@ -284,7 +290,8 @@ merge_result :: proc "contextless" (dst: ^Exec_Result, src: Exec_Result) {
 build_tape_opts :: proc "contextless" (opts: ^Exec_Options, allow_parallel: bool) -> tape.Options {
 	ro := opts.read
 	runner := opts.runner if opts.runner != nil else opts.read.runner
-	ro.runner = runner if (allow_parallel && runner != nil && runner.threads > 0) else nil
+	_, rok := tape.runner_ready(runner)
+	ro.runner = runner if (allow_parallel && rok) else nil
 	return ro
 }
 

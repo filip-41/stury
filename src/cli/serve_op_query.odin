@@ -225,8 +225,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `missing required "filter" or "key" field`, alloc = alloc)
 		return
 	}
-	if has_lang && lang_str != "jq" && lang_str != "jsonpath" && lang_str != "sql" {
-		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `invalid query lang %q (expected jq, jsonpath, or sql)`, lang_str)
+	if has_lang && lang_str != "jq" && lang_str != "jsonpath" && lang_str != "sql" && lang_str != "sq" {
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `invalid query lang %q (expected jq, jsonpath, sql, or sq)`, lang_str)
 		return
 	}
 	if !has_key && !has_lang {
@@ -292,8 +292,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		delete(var_raws)
 	}
 	if has_vars {
-		if has_lang && lang_str != "jq" && lang_str != "sql" {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq" and "sql"`, alloc = alloc)
+		if has_lang && lang_str != "jq" && lang_str != "sql" && lang_str != "sq" {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq", "sql", and "sq"`, alloc = alloc)
 			return
 		}
 		vch, _, vcerr := tape.children(it.r, vars_node, alloc, .Group)
@@ -340,9 +340,9 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 
 	eff_lang := lang_str
 	if has_key {
-		hit, ok := serve_cache_take_key(srv, key_str, {.Jq, .Jsonpath, .Sql}, "compiled filter key not found in cache", `"key" refers to a compiled schema, not a query filter`, w, id_raw, alloc)
+		hit, ok := serve_cache_take_key(srv, key_str, {.Jq, .Jsonpath, .Sql, .Sq}, "compiled filter key not found in cache", `"key" refers to a compiled schema, not a query filter`, w, id_raw, alloc)
 		if !ok { return }
-		entry_lang := "jq" if hit.kind == .Jq else ("jsonpath" if hit.kind == .Jsonpath else "sql")
+		entry_lang := "jq" if hit.kind == .Jq else ("jsonpath" if hit.kind == .Jsonpath else ("sq" if hit.kind == .Sq else "sql"))
 		if has_lang && lang_str != entry_lang {
 			serve_cache_entry_release(hit)
 			serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `"key" refers to a %s program, not %q`, entry_lang, lang_str)
@@ -350,7 +350,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 		if has_vars && hit.kind == .Jsonpath {
 			serve_cache_entry_release(hit)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq" and "sql"`, alloc = alloc)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq", "sql", and "sq"`, alloc = alloc)
 			return
 		}
 		entry, cached, eff_lang = hit, true, entry_lang
@@ -362,6 +362,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, filter_str, alloc)
 		case "sql":
 			entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, filter_str, alloc, null_missing_columns = null_missing_columns, var_names = sorted_var_names)
+		case "sq":
+			entry, cached, ec, em, el, ecol = serve_compile_or_get_sq(srv, filter_str, alloc)
 		}
 		if ec != "" {
 			serve_write_error(w, id_raw, ec, em, el, ecol, alloc)
@@ -423,7 +425,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 
 	cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
 	svars: []stury.Session_Var
-	if len(var_names) > 0 && (eff_lang == "jq" || eff_lang == "sql") {
+	if len(var_names) > 0 && (eff_lang == "jq" || eff_lang == "sql" || eff_lang == "sq") {
 		svars = make([]stury.Session_Var, len(var_names), alloc)
 	}
 	defer {
@@ -448,13 +450,16 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		vars            = svars,
 	}
 	switch eff_lang {
-	case "jq", "sql":
+	case "jq", "sql", "sq":
 		qres: stury.Query_Result
 		if eff_lang == "jq" {
 			qopts.build_config = BUILD_CONFIG
 			qopts.hooks = {worker_setup = serve_jq_worker_setup}
 			qres = stury.jq_run(entry.jq_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, qopts, balloc)
 			halt_code = qres.halt_code
+		} else if eff_lang == "sq" {
+			qopts.slurp = stury.sq_uses_inputs(entry.sq_prog)
+			qres = stury.sq_eval(entry.sq_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, qopts, balloc)
 		} else {
 			qres = stury.sql_eval(entry.sql_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, qopts, balloc)
 		}

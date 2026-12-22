@@ -4,7 +4,207 @@ import "core:math"
 import "core:strconv"
 import "core:strings"
 import base_sort "stury:lib/base/sort"
+import "stury:lib/core/tape"
 import "stury:lib/query"
+
+@(private, rodata)
+POW10_I128 := [19]i128{
+	1,
+	10,
+	100,
+	1_000,
+	10_000,
+	100_000,
+	1_000_000,
+	10_000_000,
+	100_000_000,
+	1_000_000_000,
+	10_000_000_000,
+	100_000_000_000,
+	1_000_000_000_000,
+	10_000_000_000_000,
+	100_000_000_000_000,
+	1_000_000_000_000_000,
+	10_000_000_000_000_000,
+	100_000_000_000_000_000,
+	1_000_000_000_000_000_000,
+}
+
+@(private)
+parse_plain_decimal_i128 :: proc "contextless" (s: string) -> (val: i128, scale: i8, ok: bool) {
+	if len(s) == 0 {
+		return 0, 0, false
+	}
+	i := 0
+	neg := false
+	if s[i] == '-' {
+		neg = true
+		i += 1
+	} else if s[i] == '+' {
+		i += 1
+	}
+	if i >= len(s) {
+		return 0, 0, false
+	}
+	saw_digit := false
+	saw_dot := false
+	frac_digits := 0
+	mag := u128(0)
+	max_mag := u128(max(i128)) + (1 if neg else 0)
+	for i < len(s) {
+		c := s[i]
+		i += 1
+		if c == '.' {
+			if saw_dot {
+				return 0, 0, false
+			}
+			saw_dot = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			return 0, 0, false
+		}
+		saw_digit = true
+		if saw_dot {
+			frac_digits += 1
+			if frac_digits > 18 {
+				return 0, 0, false
+			}
+		}
+		d := u128(c - '0')
+		if mag > (max_mag - d) / 10 {
+			return 0, 0, false
+		}
+		mag = mag * 10 + d
+	}
+	if !saw_digit {
+		return 0, 0, false
+	}
+	if neg {
+		if mag == u128(max(i128)) + 1 {
+			val = min(i128)
+		} else {
+			val = -i128(mag)
+		}
+	} else {
+		val = i128(mag)
+	}
+	return val, i8(frac_digits), true
+}
+
+@(private)
+i128_mul_checked :: proc "contextless" (a, b: i128) -> (i128, bool) {
+	if a == 0 || b == 0 { return 0, true }
+	if a == min(i128) && b == -1 { return 0, false }
+	if b == min(i128) && a == -1 { return 0, false }
+	res := a * b
+	if res / b != a { return 0, false }
+	return res, true
+}
+
+@(private)
+dec_i128_add :: proc "contextless" (a: i128, sa: i8, b: i128, sb: i8) -> (res: i128, sr: i8, ok: bool) {
+	if sa < 0 || sa > 18 || sb < 0 || sb > 18 {
+		return 0, 0, false
+	}
+	sr = max(sa, sb)
+	aa := a
+	if sa < sr {
+		aa, ok = i128_mul_checked(a, POW10_I128[sr - sa])
+		if !ok { return 0, 0, false }
+	}
+	bb := b
+	if sb < sr {
+		bb, ok = i128_mul_checked(b, POW10_I128[sr - sb])
+		if !ok { return 0, 0, false }
+	}
+	if (bb > 0 && aa > max(i128) - bb) || (bb < 0 && aa < min(i128) - bb) {
+		return 0, 0, false
+	}
+	return aa + bb, sr, true
+}
+
+@(private = "file")
+node_plain_decimal_i128 :: proc "contextless" (v: query.Value) -> (val: i128, scale: i8, ok: bool) {
+	if v.kind != .Node || v.p == nil {
+		return 0, 0, false
+	}
+	d := (^query.Doc_Block)(v.p)
+	doc := &d.doc
+	at := tape.Node_Index(v.n)
+	if u64(at) >= u64(len(doc.nodes)) {
+		return 0, 0, false
+	}
+	t := doc.nodes[at]
+	if t.kind != .Number {
+		return 0, 0, false
+	}
+	is_bin_text := (t.spelling & tape.BINARY_NUM_TEXT) != 0 && (t.spelling & tape.NUMBER_KIND) == tape.BIN_NUM_TEXT
+	if !is_bin_text {
+		if doc.format != nil && .Binary in doc.format.caps {
+			return 0, 0, false
+		}
+		if (t.spelling & tape.NUMBER_KIND) != 0 {
+			return 0, 0, false
+		}
+	}
+	raw := string(tape.span_bytes(doc, t.lo, t.n))
+	return parse_plain_decimal_i128(raw)
+}
+
+@(private = "file")
+dec_i128_to_query_value :: proc(h: ^query.Heap, v: i128, scale: i8) -> (query.Value, query.Status) {
+	if scale <= 0 {
+		return i128_to_query_value(h, v)
+	}
+	buf: [64]u8 = ---
+	neg := v < 0
+	mag := u128(-(v + 1)) + 1 if neg else u128(v)
+	digits: [48]u8 = ---
+	ds := strconv.write_u128(digits[:], mag, 10)
+	s_i := int(scale)
+	pos := 0
+	if neg {
+		buf[pos] = '-'
+		pos += 1
+	}
+	if len(ds) <= s_i {
+		buf[pos] = '0'
+		pos += 1
+		buf[pos] = '.'
+		pos += 1
+		for _ in len(ds) ..< s_i {
+			buf[pos] = '0'
+			pos += 1
+		}
+		copy(buf[pos:], ds)
+		pos += len(ds)
+	} else {
+		int_len := len(ds) - s_i
+		copy(buf[pos:], ds[:int_len])
+		pos += int_len
+		buf[pos] = '.'
+		pos += 1
+		copy(buf[pos:], ds[int_len:])
+		pos += s_i
+	}
+	// Strip trailing fractional zeros (and the dot if none remain).
+	for pos > 0 && buf[pos - 1] == '0' {
+		pos -= 1
+	}
+	if pos > 0 && buf[pos - 1] == '.' {
+		pos -= 1
+	}
+	s := string(buf[:pos])
+	out, ok, st := query.parse_number(h, s)
+	if st != .Ok {
+		return query.ABSENT, st
+	}
+	if !ok {
+		return query.double_value(f64(v) / f64(POW10_I128[scale])), .Ok
+	}
+	return out, .Ok
+}
 
 @(private)
 i128_to_query_value :: proc(h: ^query.Heap, v: i128) -> (query.Value, query.Status) {
@@ -190,6 +390,25 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> q
 			acc.sum_is_dbl = true
 			return .Done
 		}
+		if acc.sum_is_dec {
+			if dv, ds, dok := node_plain_decimal_i128(v); dok {
+				if next, ns, ok := dec_i128_add(acc.sum_int, acc.sum_dec_scale, dv, ds); ok {
+					acc.sum_int = next
+					acc.sum_dec_scale = ns
+					return .Done
+				}
+			} else if iv, exact := query.as_exact_i64(v); exact {
+				if next, ns, ok := dec_i128_add(acc.sum_int, acc.sum_dec_scale, i128(iv), 0); ok {
+					acc.sum_int = next
+					acc.sum_dec_scale = ns
+					return .Done
+				}
+			}
+			acc.sum_dbl = agg_sum_as_f64(acc) + query.as_f64(v)
+			acc.sum_is_dec = false
+			acc.sum_is_dbl = true
+			return .Done
+		}
 		if iv, exact := query.as_exact_i64(v); exact {
 			iv128 := i128(iv)
 			overflow := (iv128 > 0 && acc.sum_int > max(i128) - iv128) || (iv128 < 0 && acc.sum_int < min(i128) - iv128)
@@ -211,6 +430,14 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> q
 			acc.sum_big = next
 			acc.sum_is_big = true
 			return .Done
+		}
+		if dv, ds, dok := node_plain_decimal_i128(v); dok {
+			if next, ns, ok := dec_i128_add(acc.sum_int, 0, dv, ds); ok {
+				acc.sum_int = next
+				acc.sum_dec_scale = ns
+				acc.sum_is_dec = true
+				return .Done
+			}
 		}
 		acc.sum_dbl = f64(acc.sum_int) + query.as_f64(v)
 		acc.sum_is_dbl = true
@@ -371,6 +598,9 @@ agg_feed_median :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc, v: query.Valu
 agg_sum_as_f64 :: proc(acc: ^Agg_Acc) -> f64 {
 	if acc.sum_is_dbl { return acc.sum_dbl }
 	if acc.sum_is_big { return query.as_f64(acc.sum_big) }
+	if acc.sum_is_dec && acc.sum_dec_scale > 0 && acc.sum_dec_scale <= 18 {
+		return f64(acc.sum_int) / f64(POW10_I128[acc.sum_dec_scale])
+	}
 	return f64(acc.sum_int)
 }
 
@@ -389,6 +619,13 @@ finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: qu
 		}
 		if acc.sum_is_big {
 			return query.retain(acc.sum_big), .Done
+		}
+		if acc.sum_is_dec {
+			sv, sst := dec_i128_to_query_value(h, acc.sum_int, acc.sum_dec_scale)
+			if sst != .Ok {
+				return query.ABSENT, map_heap_end(h)
+			}
+			return sv, .Done
 		}
 		sv, sst := i128_to_query_value(h, acc.sum_int)
 		if sst != .Ok {

@@ -28,6 +28,8 @@ Agg_Acc :: struct {
 	w_m2:         f64,
 	sum_is_big:   bool,
 	sum_is_dbl:   bool,
+	sum_is_dec:   bool,
+	sum_dec_scale: i8,
 	has_val:      bool,
 	ext_val:      query.Value,
 	arr_val:      query.Value,

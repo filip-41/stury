@@ -622,6 +622,10 @@ parse_pseudo :: proc(p: ^Parser) -> (t: Test, sub_depth: int, ok: bool) {
 			return {kind = .Root}, 0, true
 		case spell.ascii_eq_fold(name, "empty"):
 			return {kind = .Empty}, 0, true
+		case spell.ascii_eq_fold(name, "checked"):
+			return {kind = .Checked}, 0, true
+		case spell.ascii_eq_fold(name, "disabled"):
+			return {kind = .Disabled}, 0, true
 		case spell.ascii_eq_fold(name, "first-child"):
 			t = {kind = .Nth}
 			t.payload.nth = {0, 1}
@@ -685,6 +689,20 @@ parse_pseudo :: proc(p: ^Parser) -> (t: Test, sub_depth: int, ok: bool) {
 			list, ld := parse_list(p, false) or_return
 			t.list, sub_depth = list, ld
 		}
+	case spell.ascii_eq_fold(name, "contains"):
+		if peek(p) != '"' && peek(p) != '\'' {
+			return {}, 0, refuse(p, p.at, .Syntax)
+		}
+		val_run := parse_string(p) or_return
+		flags: Test_Flags
+		skip_spaces(p)
+		if (peek(p) | 0x20) == 'i' && !name_continues_at(p, 1) {
+			flags += {.Fold}
+			p.at += 1
+			skip_spaces(p)
+		}
+		t = {kind = .Contains, flags = flags}
+		t.payload.match.value = val_run
 	case:
 		return {}, 0, refuse(p, start, .Pseudo_Class)
 	}

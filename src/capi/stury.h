@@ -32,6 +32,16 @@
  * - Callback slices (`bytes`) delivered to `stury_emit_fn` are borrowed only for
  *   the duration of the callback invocation and are NOT guaranteed to be
  *   NUL-terminated; callers that keep them must copy `len` bytes.
+ * - Buffer `(NULL, 0)` contract: required input buffers (`src`, `pointer`,
+ *   `json`, `schema_src`, `selector`, `dict_bytes`, `name`, `path`) reject
+ *   `(NULL, 0)` with `STURY_ERR_INVALID_ARG` (to pass an empty buffer, pass a
+ *   non-NULL pointer with `len == 0`). The sole required-input exception is
+ *   `stury_query_eval` for `STURY_QUERY_SQL` with `src == NULL`, `len == 0`,
+ *   and `fmt == STURY_FORMAT_UNKNOWN` when the query does not reference the
+ *   main input. Optional struct string fields (`sheet_name`, `xml_root`),
+ *   `stury_source_resolve_fn` output buffers, `stury_html_rewriter_write`
+ *   chunks, `stury_html_el_set_attr` `val`, and `stury_html_*_insert`
+ *   `content` accept `(NULL, 0)`.
  */
 
 #ifndef STURY_H
@@ -64,8 +74,8 @@ extern "C" {
 /* Library version. */
 #define STURY_VERSION_MAJOR  0
 #define STURY_VERSION_MINOR  5
-#define STURY_VERSION_PATCH  0
-#define STURY_VERSION_STRING "0.5.0"
+#define STURY_VERSION_PATCH  1
+#define STURY_VERSION_STRING "0.5.1"
 
 /* Sentinel value. */
 #define STURY_NO_BYTE UINT64_MAX
@@ -113,6 +123,8 @@ enum {
     STURY_FORMAT_INI                = 25,
     STURY_FORMAT_HCL                = 26,
     STURY_FORMAT_BSTURY             = 27,
+    STURY_FORMAT_PROPERTIES         = 28,
+    STURY_FORMAT_LUA                = 29,
     STURY_FORMAT_UNKNOWN            = 255
 };
 
@@ -208,7 +220,7 @@ typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, size_t len);
  * Version
  * ------------------------------------------------------------------------- */
 
-/* Returns the NUL-terminated library version string (e.g. "0.5.0"). */
+/* Returns the NUL-terminated library version string (e.g. "0.5.1"). */
 STURY_API const char *stury_version(void);
 
 /* -------------------------------------------------------------------------

@@ -50,7 +50,7 @@ embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, query.embed_lang_name(.Peg), "peg")
 
 	// Data format guardrails MUST be refused with `is_format == true`.
-	formats := [?]string{"json", "JSON", "yaml", "toml", "xml", "html", "csv", "tsv", "cbor", "msgpack", "parquet", "arrow", "ndjson", "dotenv", "hcl", "ini", "xlsx", "ods"}
+	formats := [?]string{"json", "JSON", "yaml", "toml", "xml", "html", "csv", "tsv", "cbor", "msgpack", "parquet", "arrow", "ndjson", "dotenv", "hcl", "ini", "properties", "lua", "xlsx", "ods"}
 	for f in formats {
 		_, is_fmt, ok := query.embed_lang_from_tag(f, true)
 		testing.expectf(t, !ok && is_fmt, "expected %q to be flagged as a data format", f)

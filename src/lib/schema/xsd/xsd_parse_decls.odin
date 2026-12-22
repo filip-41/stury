@@ -513,7 +513,7 @@ xp_parse_attribute :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global:
 	if !ok_e { return {} }
 	defer xp_pop_ns(p, mark)
 
-	attr := Xsd_Attr{node = val_node, use = .Optional}
+	attr := Xsd_Attr{node = val_node, use = .Optional, from_global = is_global}
 	for f in facts {
 		aname, vt, ok_a := xp_attr_kv(p, f)
 		if !ok_a { if xp_failed(p) { return {} }; continue }
@@ -521,6 +521,13 @@ xp_parse_attribute :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global:
 		case "name":    attr.name = strings.trim_space(xp_token_text(p, vt))
 		case "default": attr.default_val, attr.has_default = xp_token_text(p, vt), true
 		case "fixed":   attr.fixed_val, attr.has_fixed = xp_token_text(p, vt), true
+		case "form":
+			fs := strings.trim_space(xp_token_text(p, vt))
+			switch fs {
+			case "qualified":   attr.has_form, attr.form_qualified = true, true
+			case "unqualified": attr.has_form, attr.form_qualified = true, false
+			case: xp_fail(p, .Syntax, "invalid xs:attribute form value (expected qualified or unqualified)", val_node, fs); return {}
+			}
 		case "ref":
 			rf := xp_token_text(p, vt)
 			if is_global { xp_fail(p, .Syntax, "global xs:attribute cannot use ref attribute", val_node, rf); return {} }

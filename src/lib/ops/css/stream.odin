@@ -35,7 +35,7 @@ is_streamable :: proc "contextless" (sel: ^Selector) -> bool {
 	}
 	for t in sel.tests {
 		#partial switch t.kind {
-		case .Has, .Empty, .Type_Ns, .Attribute_Ns:
+		case .Has, .Empty, .Type_Ns, .Attribute_Ns, .Contains:
 			return false
 		case .Nth:
 			if .Last in t.flags || t.list.n > 0 {
@@ -157,11 +157,97 @@ stream_match_compound :: proc "contextless" (
 			if depth >= MAX_NESTING || stream_match_list(sel, t.list, stack, idx, sib_idx, depth + 1, steps) || steps^ <= 0 {
 				return false
 			}
-		case .Has, .Empty, .Type_Ns, .Attribute_Ns:
+		case .Checked:
+			if !stream_match_checked(tag, attrs) {
+				return false
+			}
+		case .Disabled:
+			if !stream_match_disabled(stack, idx, sib_idx, tag, attrs) {
+				return false
+			}
+		case .Has, .Empty, .Type_Ns, .Attribute_Ns, .Contains:
 			return false
 		}
 	}
 	return true
+}
+
+@(private = "file")
+stream_has_attr :: #force_inline proc "contextless" (attrs: []Stream_Attr, want: string) -> bool {
+	for a in attrs {
+		if spell.ascii_eq_fold(a.name, want) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+stream_attr_eq_fold :: #force_inline proc "contextless" (attrs: []Stream_Attr, name, want: string) -> bool {
+	for a in attrs {
+		if spell.ascii_eq_fold(a.name, name) {
+			return spell.ascii_eq_fold(a.value, want)
+		}
+	}
+	return false
+}
+
+@(private = "file")
+stream_match_checked :: proc "contextless" (tag: string, attrs: []Stream_Attr) -> bool {
+	if spell.ascii_eq_fold(tag, "input") {
+		return stream_has_attr(attrs, "checked") && (stream_attr_eq_fold(attrs, "type", "checkbox") || stream_attr_eq_fold(attrs, "type", "radio"))
+	}
+	if spell.ascii_eq_fold(tag, "option") {
+		return stream_has_attr(attrs, "selected")
+	}
+	return false
+}
+
+@(private = "file")
+stream_is_first_legend :: proc "contextless" (child_tag: string, prev_sibs: []Stream_Sibling) -> bool {
+	if !spell.ascii_eq_fold(child_tag, "legend") {
+		return false
+	}
+	for sb in prev_sibs {
+		if spell.ascii_eq_fold(sb.tag, "legend") {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+stream_match_disabled :: proc "contextless" (stack: []Stream_Element, idx: int, sib_idx: int, tag: string, attrs: []Stream_Attr) -> bool {
+	if !is_disableable_tag(tag, true) {
+		return false
+	}
+	if stream_has_attr(attrs, "disabled") {
+		return true
+	}
+	if spell.ascii_eq_fold(tag, "option") {
+		if idx > 0 && spell.ascii_eq_fold(stack[idx - 1].tag, "optgroup") && stream_has_attr(stack[idx - 1].attrs, "disabled") {
+			return true
+		}
+		return false
+	}
+	if !is_fieldset_disabled_target(tag, true) {
+		return false
+	}
+	// If testing a previous sibling (`sib_idx >= 0`), its parent is `stack[idx - 1]` and its own
+	// preceding siblings are `stack[idx].prev_siblings[:sib_idx]`.
+	child_tag := tag
+	child_prevs := stack[idx].prev_siblings if sib_idx < 0 else stack[idx].prev_siblings[:sib_idx]
+	for anc := idx - 1; anc >= 0; anc -= 1 {
+		ael := &stack[anc]
+		if spell.ascii_eq_fold(ael.tag, "fieldset") && stream_has_attr(ael.attrs, "disabled") {
+			if !stream_is_first_legend(child_tag, child_prevs) {
+				return true
+			}
+		}
+		child_tag = ael.tag
+		child_prevs = ael.prev_siblings
+	}
+	return false
 }
 
 // Matches `comps[0..<j]` given that `comps[j]` already matched `(idx, sib_idx)`.

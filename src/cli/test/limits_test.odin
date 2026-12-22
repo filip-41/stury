@@ -27,7 +27,7 @@ query_output_amplification_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, rdef.code, 5)
 	testing.expect(t, strings.contains(rdef.stderr, "budget exceeded"), rdef.stderr)
 	testing.expect(t, strings.contains(rdef.stderr, "amplification limit"), rdef.stderr)
-	testing.expectf(t, len(rdef.stdout) <= 64 * 1024 * 1024, "stdout escaped the cap: %d bytes", len(rdef.stdout))
+	testing.expect_value(t, len(rdef.stdout), 0)
 
 	// With `--max-memory`, the output cap drops to the memory limit for a small document
 	// (200-deep input: 100x is 40 KB, below the 64 KiB memory limit, which then binds).
@@ -35,7 +35,7 @@ query_output_amplification_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, rmem.code, 5)
 	testing.expect(t, strings.contains(rmem.stderr, "budget exceeded"), rmem.stderr)
 	testing.expect(t, strings.contains(rmem.stderr, "--max-memory"), rmem.stderr)
-	testing.expectf(t, len(rmem.stdout) <= 65536, "stdout escaped the memory cap: %d bytes", len(rmem.stdout))
+	testing.expect_value(t, len(rmem.stdout), 0)
 
 	// Same cap on the file-input path.
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
@@ -43,7 +43,7 @@ query_output_amplification_cap :: proc(t: ^testing.T) {
 	rfile := invoke({"--max-memory", "65536", "-c", ".", "--indent", "7", nest_p}); defer run_out_destroy(&rfile)
 	testing.expect_value(t, rfile.code, 5)
 	testing.expect(t, strings.contains(rfile.stderr, "budget exceeded"), rfile.stderr)
-	testing.expectf(t, len(rfile.stdout) <= 65536, "file stdout escaped the cap: %d bytes", len(rfile.stdout))
+	testing.expect_value(t, len(rfile.stdout), 0)
 }
 
 @(private = "file")

@@ -68,6 +68,19 @@ xp_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_
 	if cerr.kind != .None {
 		return {}, cerr
 	}
+	for step in prog.steps {
+		if len(step.prefix) == 0 || step.prefix == "xml" {
+			continue
+		}
+		bound := false
+		for b in prog.namespaces {
+			if b.prefix == step.prefix { bound = true; break }
+		}
+		if !bound {
+			destroy_program(prog)
+			return {}, {kind = .Semantic, message = "unbound XPath namespace prefix"}
+		}
+	}
 	ref_vars, rerr := collect_referenced_vars(prog, req.allocator)
 	if rerr.kind != .None {
 		destroy_program(prog)

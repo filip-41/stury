@@ -984,4 +984,25 @@ namespace_selectors_comments_forgiving_and_html_case_folding :: proc(t: ^testing
 		testing.expect_value(t, described(t, &md.doc, `[class="x"]`, tape.ROOT, folded), "")
 		testing.expect_value(t, described(t, &md.doc, `[class="x" i]`, tape.ROOT, folded), "div#d2")
 	}
+
+	// Document `xmlns:` bindings override built-in `svg`/`xlink` prefix fallbacks in XML,
+	// and `same_element_type` distinguishes custom XML namespace URIs even under `fold = true`.
+	{
+		xml_src := `<root xmlns:svg="urn:custom"><svg:item id="c1"/><item id="s1" xmlns="http://www.w3.org/2000/svg"/></root>`
+		md := mock_parse(xml_src)
+		defer mock_doc_destroy(&md)
+		testing.expect_value(t, described(t, &md.doc, `svg|item`, tape.ROOT), "svg:item#c1")
+
+		xl_src := `<root xmlns:xlink="urn:custom"><child id="x1" xlink:href="u"/></root>`
+		md_xl := mock_parse(xl_src)
+		defer mock_doc_destroy(&md_xl)
+		testing.expect_value(t, described(t, &md_xl.doc, `[xlink|href="u"]`, tape.ROOT), "child#x1")
+
+		ns_src := `<r><a id="a1" xmlns="urn:1"/><a id="a2" xmlns="urn:2"/><a id="a3" xmlns="urn:1"/></r>`
+		md_ns := mock_parse(ns_src)
+		defer mock_doc_destroy(&md_ns)
+		folded := css.Options{fold = true}
+		testing.expect_value(t, described(t, &md_ns.doc, `r > :nth-of-type(1)`, tape.ROOT, folded), "a#a1 a#a2")
+		testing.expect_value(t, described(t, &md_ns.doc, `r > :nth-of-type(2)`, tape.ROOT, folded), "a#a3")
+	}
 }

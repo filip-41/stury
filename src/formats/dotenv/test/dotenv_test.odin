@@ -1463,3 +1463,47 @@ test_dotenv_export_write_duplicate_append_reorder_and_reflow_gate :: proc(t: ^te
 		})
 	}
 }
+
+@(test)
+dotenv_edit_bad_reorder_refused_and_model_node_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ops := dotenv_ops()
+	testkit.expect_edit_refusal(t, ops, "A=1\nB=2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.reorder(ov, rh, {0, 0}), nil)
+	}, .Format_Impossible, .Bad_Order)
+
+	Cfg :: struct { a: string `stury:"A"` }
+	m, cerr := model.compile(nil, Cfg)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+	out: Cfg
+	lerr := dotenv.load(&m, transmute([]u8)string("A=1\nU1=2\nU2=3\nU3=4\nU4=5\n"), &out, .Dotenv, nil, {budget = {nodes = 4}})
+	defer model.error_destroy(lerr)
+	te, is_te := lerr.(tape.Error)
+	exc: tape.Exceeded
+	is_exc := false
+	if is_te { exc, is_exc = te.(tape.Exceeded) }
+	testing.expectf(t, is_exc && exc.kind == .Nodes, "expected Exceeded.Nodes on skipped unknown fields, got %v", lerr)
+}
+
+@(test)
+dotenv_double_lax_trailing_backslash_preserved :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(`abc\`)
+	sp := tape.SPELLING_QUOTED | tape.text_style_bits(.Double) | tape.SPELLING_DECODE | tape.SPELLING_LAX
+	doc := tape.Document{
+		src    = src,
+		nodes  = {tape.Node{lo = 0, n = u32(len(src)), kind = .String, role = .Value, spelling = sp}},
+		format = dotenv.as(.Dotenv),
+	}
+	buf: [16]u8
+	got, ok := tape.node_text(&doc, doc.nodes[0], buf[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, got, `abc\`)
+
+	plain_src := transmute([]u8)string(`abc\`)
+	plain_tok := tape.Node{lo = 0, n = u32(len(plain_src)), kind = .String, role = .Value}
+	testing.expect(t, doc.format.same_text(src, doc.nodes[0], plain_src, plain_tok))
+	testing.expect_value(t, doc.format.key_hash(src, doc.nodes[0], 0), doc.format.key_hash(plain_src, plain_tok, 0))
+}

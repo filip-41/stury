@@ -6,7 +6,7 @@ import "core:testing"
 import "stury:formats/dsv"
 import "stury:formats/json"
 import "stury:formats/sheet"
-import "stury:lib/core/bstury"
+import "stury:formats/bstury"
 import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
 

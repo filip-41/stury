@@ -353,10 +353,12 @@ run_prepared_eval :: proc(
 
 	bridge := Emit_Bridge{fn = emit, ctx = emit_ctx}
 	spec := engine.spec_of_id(id)
+	pe, _ := engine.entry_of_id(id)
 	hooks := stury.Session_Hooks{ctx = &prep.wctx, value_emit = where_value_emit} if prep.want_where else {}
 	qopts := stury.Query_Options{
 		want_paths = prep.want_where,
 		slurp      = stury.sq_uses_inputs(sq_prog) if sq_prog != nil else false,
+		framing    = pe.default_framing if is_sql else .Single,
 		read       = prep.primary_opts,
 		budget     = prep.eff_budget,
 		aux        = prep.aux_sources[:],
@@ -545,18 +547,12 @@ stury_query_eval :: proc "c" (
 		bytes: []u8
 		id: engine.Format_Id
 		has_primary := true
-		if src == nil && n == 0 {
-			if fmt_id == FORMAT_UNKNOWN {
-				if stury.sql_uses_main_input(p) {
-					return err_static(.Invalid_Arg, "SQL query references main input but src is NULL")
-				}
-				has_primary = false
-				id = .Json
-			} else {
-				fid, ok := format_id_from_c(fmt_id)
-				if !ok { return err_static(.Invalid_Arg, "unknown format id") }
-				id = fid
+		if src == nil && n == 0 && fmt_id == FORMAT_UNKNOWN {
+			if stury.sql_uses_main_input(p) {
+				return err_static(.Invalid_Arg, "SQL query references main input but src is NULL")
 			}
+			has_primary = false
+			id = .Json
 		} else {
 			b, fid, arg_err := parse_input_and_format(src, n, fmt_id)
 			if arg_err.code != .Ok { return arg_err }

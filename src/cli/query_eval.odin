@@ -473,13 +473,19 @@ cli_value_emit :: proc(
 			}
 		}
 		oom: bool
-		prefix, oom = build_provenance_prefix(&w.h, v, sh.o, cfg, sh.each_join_label, wfile, norm_path, fb_pl, ex.rec_index, ex.rec_is_framed, &ex.where_sb, &ex.path_sb, &ex.path_scratch, &sh.where_used_fallback, fb_sheet, line_offset = line_off)
+		prefix, oom = build_provenance_prefix(&w.h, v, sh.o, cfg, sh.each_join_label, wfile, norm_path, fb_pl, ex.rec_index, ex.rec_is_framed, &ex.where_sb, &ex.path_sb, &ex.path_scratch, &sh.where_used_fallback, fb_sheet, line_offset = line_off, xinclude_map = sex.xinclude_map, cur_src = sex.cur_src)
 		if oom { return .No_Memory }
 	}
 	if allow_tabular {
 		maybe_record_dropped_facts(cfg, sh.o, v)
 	}
-	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch)
+	cap_room, cap_active := out_stream_cap_room(sh.osink)
+	cap_exceeded := false
+	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch, cap_room = cap_room, cap_active = cap_active, cap_exceeded = &cap_exceeded)
+	if cap_exceeded {
+		out_stream_trip_cap(sh.osink)
+		return .Stopped
+	}
 	if stopped {
 		return .Stopped
 	}
@@ -499,10 +505,12 @@ cli_value_emit :: proc(
 		}
 		if sh.lang == .Jq {
 			e := query.take_error(&w.h)
+			w.err_not_string = e.kind == .Raised && e.detail == "" && !query.is_text(e.a)
 			w.err_msg = jq.error_message(&w.h, &e, w.alloc)
 			query.destroy_error(&w.h, &e)
 		} else if w.h.err.kind != .None {
 			e := query.take_error(&w.h)
+			w.err_not_string = false
 			w.err_msg = strings.clone(query.error_summary(&e), w.alloc)
 			query.destroy_error(&w.h, &e)
 		}
@@ -666,11 +674,12 @@ record_error_line_no :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, meta
 }
 
 @(private)
-write_jq_error_line :: proc(w: io.Writer, disp: string, loc: i64, msg: string) {
+write_jq_error_line :: proc(w: io.Writer, disp: string, loc: i64, msg: string, not_a_string := false) {
+	sep := " " if not_a_string else ": "
 	if disp != "<null>" && loc > 0 {
-		fmt.wprintf(w, "jq: error (at %s:%d): %s\n", disp, loc, msg)
+		fmt.wprintf(w, "jq: error (at %s:%d)%s%s\n", disp, loc, sep, msg)
 	} else {
-		fmt.wprintf(w, "jq: error (at %s): %s\n", disp, msg)
+		fmt.wprintf(w, "jq: error (at %s)%s%s\n", disp, sep, msg)
 	}
 }
 
@@ -686,11 +695,11 @@ report_jq_record_error :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, me
 		if sh.osink != nil { _ = out_stream_flush(sh.osink) }
 		if sh.stderr_w.procedure != nil {
 			sync.mutex_guard(&sh.stderr_lock)
-			write_jq_error_line(sh.stderr_w, fdisp, loc_num, msg)
+			write_jq_error_line(sh.stderr_w, fdisp, loc_num, msg, cur_w.err_not_string)
 		}
 	} else {
 		sb := strings.builder_make(sh.locked_alloc)
-		write_jq_error_line(strings.to_writer(&sb), fdisp, loc_num, msg)
+		write_jq_error_line(strings.to_writer(&sb), fdisp, loc_num, msg, cur_w.err_not_string)
 		sync.mutex_lock(&sh.merge_lock)
 		if sh.deferred_errs.allocator.procedure == nil { sh.deferred_errs.allocator = sh.locked_alloc }
 		append(&sh.deferred_errs, Deferred_Err{key = stury.order_key_of(meta), msg = strings.to_string(sb)})

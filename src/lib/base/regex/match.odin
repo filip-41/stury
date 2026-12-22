@@ -108,11 +108,9 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 		if m.retries != 0 {
 			m.earlier += u64(m.retries)
 			m.retries = 0
-			if m.limited {
-				allowed := u64(m.allowed)
-				left := allowed - m.earlier if m.earlier < allowed else 0
-				m.retry_cap = min(m.retry_cap, int(left))
-			}
+			allowed := u64(m.allowed) if m.limited else u64(MAX_RETRIES)
+			left := allowed - m.earlier if m.earlier < allowed else 0
+			m.retry_cap = min(m.retry_cap, int(left))
 		}
 	}
 	when EXT {

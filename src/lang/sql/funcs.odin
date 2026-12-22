@@ -273,7 +273,7 @@ eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		}
 		return query.FALSE, true
 
-	case .Date, .Date_Part, .Date_Trunc, .Date_Diff, .Strftime, .Epoch_Seconds, .To_Timestamp:
+	case .Date, .Date_Part, .Date_Trunc, .Date_Diff, .Date_Add, .Date_Sub, .Strftime, .Epoch_Seconds, .To_Timestamp:
 		return eval_date_func(ec, e)
 
 	case .Unknown, .Count, .Sum, .Avg, .Min, .Max, .Array_Agg, .String_Agg, .Median,

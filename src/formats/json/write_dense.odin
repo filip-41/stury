@@ -54,7 +54,7 @@ Dense_State :: struct {
 // JSON spec.
 @(private)
 dense_route :: proc "contextless" (doc: ^tape.Document, opts: Write_Options) -> []u8 {
-	if !write.compact(opts) || opts.node != 0 || opts.sort_keys || opts.ascii || doc.format != &FORMATS[.Json] || doc.partial != nil || doc.flags & {.Stopped, .Tolerated, .Cut, .Held, .Dropped} != {} || len(doc.nodes) == 0 {
+	if !write.compact(opts) || opts.node != 0 || opts.sort_keys || opts.ascii || doc.format != &FORMATS[.Json] || doc.partial != nil || doc.flags & {.Stopped, .Tolerated, .Cut, .Held, .Dropped, .Synthetic_Src} != {} || len(doc.nodes) == 0 {
 		return nil
 	}
 	root := doc.nodes[0]

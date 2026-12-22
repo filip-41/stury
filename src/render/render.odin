@@ -40,6 +40,49 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, mode := Mode.Table, opts 
 	return err
 }
 
+// Streams a 0-row header for explicit column names as a plain-text table or GitHub-Flavored Markdown pipe table into `sink`.
+// Honors `sort_keys`, `compact`, `color`, `max_width`, `no_header` (plain-text tables only), and cell escaping.
+@(require_results)
+write_empty_header :: proc(sink: io.Writer, headers: []string, mode := Mode.Table, opts := Options{}, allocator := context.allocator) -> write.Error {
+	if sink.procedure == nil {
+		return tape.Bad_Option{"sink"}
+	}
+	if allocator.procedure == nil {
+		return .Out_Of_Memory
+	}
+	if len(headers) == 0 || (mode == .Table && opts.no_header) {
+		return nil
+	}
+	grid: Render_Grid
+	grid.text_buf.allocator, grid.headers.allocator, grid.cells.allocator = allocator, allocator, allocator
+	defer grid_destroy(&grid)
+	if opts.sort_keys && len(headers) > 1 {
+		key_buf := make([dynamic]u8, 0, 64, allocator)
+		defer delete(key_buf)
+		spans := make([]Key_Span, len(headers), allocator) or_return
+		defer delete(spans, allocator)
+		for h, i in headers {
+			lo := len(key_buf)
+			append(&key_buf, h) or_return
+			spans[i] = {lo = lo, n = len(h)}
+		}
+		sort_spans(spans, key_buf[:])
+		for sp in spans {
+			lo := len(grid.text_buf)
+			w := append_escaped(&grid.text_buf, key_buf[sp.lo:][:sp.n], mode) or_return
+			append(&grid.headers, Cell_Span{lo = lo, n = len(grid.text_buf) - lo, width = w, kind = .Text}) or_return
+		}
+	} else {
+		for h in headers {
+			lo := len(grid.text_buf)
+			w := append_escaped(&grid.text_buf, transmute([]u8)h, mode) or_return
+			append(&grid.headers, Cell_Span{lo = lo, n = len(grid.text_buf) - lo, width = w, kind = .Text}) or_return
+		}
+	}
+	_, err := render_grid_emit(&grid, mode, opts, sink, allocator)
+	return err
+}
+
 // Writes a batch of record documents as one unified aligned plain-text or Markdown table into a buffer owned by the caller.
 @(require_results)
 write_docs :: proc(docs: []tape.Document, mode := Mode.Table, opts := Options{}, allocator := context.allocator) -> (text: []u8, err: write.Error) {

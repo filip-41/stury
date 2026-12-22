@@ -63,7 +63,9 @@ FORMAT_ID_SHEET   :: Format_Id(23) // 23..24: Xlsx, Ods
 FORMAT_ID_DOTENV  :: Format_Id(25) // 25: Dotenv
 FORMAT_ID_INI     :: Format_Id(26) // 26: Ini
 FORMAT_ID_HCL     :: Format_Id(27) // 27: Hcl
-FORMAT_ID_BSTURY  :: Format_Id(28) // 28: Bstury canonical binary container
+FORMAT_ID_BSTURY     :: Format_Id(28) // 28: Bstury canonical binary container
+FORMAT_ID_PROPERTIES :: Format_Id(29) // 29: Java .properties
+FORMAT_ID_LUA        :: Format_Id(30) // 30: Lua config tables
 
 // Common options accepted by every format's read entry points (`validate`, `build`, `find`, `scan`, `records`).
 Options :: struct {

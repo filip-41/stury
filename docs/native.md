@@ -8,7 +8,7 @@ This document specifies stury's native formats and languages. It covers **`.bstu
 
 `.bstury` is a self-contained, canonical binary container for one or more `stury` documents. It is designed for three goals simultaneously:
 
-1. **Lossless cross-format fidelity:** Any document built from any of stury's 14 supported formats (JSON, JSONC, JSON5, YAML, TOML, XML, HTML, CSV/TSV/DSV, CBOR, MessagePack, Arrow, Parquet, XLSX/ODS, HCL, INI, Dotenv) round-trips through `.bstury` without dropping values, numbers, dates, raw byte strings, comments, tags, anchors/aliases, namespaces, quotes/styles, tabular column metadata, or spreadsheet workbook metadata and archives.
+1. **Lossless cross-format fidelity:** Any document built from any of stury's 16 source format families (JSON, JSONC, JSON5, YAML, TOML, XML, HTML, CSV/TSV/DSV, CBOR, MessagePack, Arrow, Parquet, XLSX/ODS, HCL, INI, Dotenv, Properties, Lua — 29 format variants) round-trips through `.bstury` without dropping values, numbers, dates, raw byte strings, comments, tags, anchors/aliases, namespaces, quotes/styles, tabular column metadata, or spreadsheet workbook metadata and archives.
 2. **Compact on disk:** Adaptive stream layouts choose between a compact prefix-encoded tree bytecode (with string/key dictionary deduplication and packed binary numbers) and a columnar tabular layout for uniform flat tables, with optional per-stream Zstandard compression (`--compress zstd`).
 3. **Fast to read and query:** Loading reconstructs `tape.Document` directly with minimal allocations and optional zero-copy borrowing of string/byte/number slices from the container buffer. Multi-document containers carry an O(1) random-access directory so individual documents can be loaded without scanning preceding blocks.
 
@@ -23,25 +23,30 @@ Every integer on the wire is little-endian. Document blocks and stream payloads 
 │ File Header (64 bytes)                                         │
 │   magic[8]           = "BSTURY\r\n"                            │
 │   version (u16)      = 2                                       │
-│   reserved (u16)     = 0                                       │
+│   flags (u16)        = bit 0: FILE_FLAG_BODY_ZSTD              │
 │   doc_count (u32)    = number of documents (>= 1)              │
 │   file_size (u64)    = total container size in bytes           │
 │   origin_format (u16)= original tape.Format_Id (or 0)          │
 │   origin_framing (u8)= original framing (Single/Lines/Seq/...) │
 │   codec (u8)         = 0 (None) or 1 (Zstd used by any stream) │
-│   header_crc (u32)   = CRC-32 (IEEE) over file[:64]            │
+│   header_crc (u32)   = IEEE CRC-32 over file[:64] with [28:32] │
+│                        zeroed                                  │
 │   reserved[32..64)   = 0                                       │
 ├────────────────────────────────────────────────────────────────┤
 │ Document Directory (doc_count × 16 bytes, padded to 8 bytes)   │
 │   entry[i] = { offset: u64, length: u64 }                      │
 ├────────────────────────────────────────────────────────────────┤
 │ Document Block 0 .. doc_count - 1 (each 8-byte aligned)        │
-│   Doc Header (64 bytes: flags, node_count, fact_count,         │
-│               arena_bytes, origin_format, dups, stream_count,  │
-│               framing, CRC)                                    │
-│   Stream Table (stream_count × 24 bytes: kind, codec, raw_len, │
-│                 stored_len, offset)                            │
-│   Streams:                                                     │
+│   Doc Header (64 bytes):                                       │
+│     crc (u32), doc_flags (u32), node_count (u32),              │
+│     fact_count (u32), count_overflow (u32),                    │
+│     origin_format (u16), doc_dups (u8), stream_count (u8),     │
+│     arena_bytes (u64), reserved (u8), framing (u8),            │
+│     reserved[34..64) = 0                                       │
+│   Stream Table (stream_count × 24 bytes, padded to 8 bytes):   │
+│     kind (u8), codec (u8), reserved (u16 + u32 = 0),           │
+│     raw_len (u64), stored_len (u64)                            │
+│   Streams (sequential 8-byte-aligned payloads, no offset field):│
 │     • Tree mode:    Dict, Strings, Bytes, Nums, Tree,          │
 │                     [Tabular_Meta]                             │
 │     • Tabular mode: Tabular (columnar schemas + typed columns) │
@@ -52,19 +57,19 @@ Every integer on the wire is little-endian. Document blocks and stream payloads 
 #### Adaptive tree vs. columnar tabular encoding
 
 - **General tree mode** encodes the document's node tape as compact opcodes with inline small integers, a deduplicated key/string dictionary (`Dict`), contiguous string/byte/number pools (`Strings`, `Bytes`, `Nums`), and an optional `Tabular_Meta` stream when tabular hints exist on non-uniform trees.
-- **Columnar tabular mode** activates automatically when a document is a uniform array of flat objects (such as inferred or plain CSV/TSV, Arrow, Parquet, or tabular spreadsheets). Columns are stored homogeneously (`All_Null`, `Bool`, `I64`, `U64`, `F64`, `Dict_Str`, `Plain_Str`, `Mixed`) with bitmap validity masks, avoiding per-row key repetition and enabling vectorized decoding back into the `tape.Document` node array.
+- **Columnar tabular mode** activates automatically when a document is a uniform array of flat objects (such as inferred or plain CSV/TSV, Arrow, Parquet, or tabular spreadsheets). Columns are stored homogeneously (`All_Null`, `Bool`, `I32`, `I64`, `U64`, `F32`, `F64`, `Dict_Str`, `Str`, `Bytes`, `Mixed`) with bitmap validity masks, avoiding per-row key repetition and enabling vectorized decoding back into the `tape.Document` node array.
 
 #### Integrity and compression
 
-- **CRC-32 (IEEE):** The 64-byte file header (`file[:64]`, excluding the directory) and each document block are protected by IEEE CRC-32 via `core:hash.crc32` (hardware-accelerated on ARM64 and x86-64). Trusted local reads can opt into `skip_crc = true` through the Odin API.
-- **Adaptive per-stream Zstandard (`--compress zstd`):** Each stream is compressed independently with stury's freestanding Zstandard codec and stored compressed only when it shrinks the stream. Already-compressed payloads (such as embedded XLSX/ODS ZIP archives) are automatically stored verbatim (`no_compress`) to avoid wasted CPU and size inflation.
+- **CRC-32 (IEEE):** The 64-byte file header (`header_crc` over `file[:64]` with `file[28:32]` zeroed, excluding the directory) and each document block (`crc` over `blk[4:]`) are protected by IEEE CRC-32 via `core:hash.crc32` (hardware-accelerated on ARM64 and x86-64). Trusted local reads can opt into `skip_crc = true` through the Odin API.
+- **Body / per-stream Zstandard (`--compress zstd`):** When `FILE_FLAG_BODY_ZSTD` (bit 0 of `file[10:12]`, requiring `codec == 1`) is set, the container body at `file[64:]` is `[raw_body_len:u64][zstd_frame]` covering the directory and all document blocks. Otherwise, each stream is compressed independently with stury's freestanding Zstandard codec and stored compressed only when it shrinks the stream. Already-compressed payloads (such as embedded XLSX/ODS ZIP archives) are automatically stored verbatim (`no_compress`) to avoid wasted CPU and size inflation.
 
 ### Lossless fidelity and provenance
 
 `.bstury` preserves the full `tape.Document` data model:
 
 - **Values and spellings:** Exact `i64`/`u64`/`f64` binary numbers as well as arbitrary-precision/raw decimal spellings (`NUM_TEXT` when `exact_numbers = true`, or automatically for wide decimals and binary-format numbers with `BINARY_NUM_TEXT`), native `.Dates` (`date-local`, `time-local`, `datetime-local`, `datetime-offset`), native `.Bytes` (CBOR/MessagePack/Arrow/Parquet), and container/scalar styles (when `preserve_styles = true`).
-- **Facts:** Every `tape.Fact_Kind` is preserved in document order — comments (leading, inline, footer), tags and numeric tags (YAML tags, CBOR tags, MessagePack `ext` types), anchors and aliases, XML/HTML attributes, namespaces, processing instructions, doctypes, directives, HCL template syntax, and spreadsheet formulas, links, styles, merges, hidden flags, tables, defined names, and auto-filters. Note: `Html_Ext` and XML format-specific `Fact.marks` (bits 4–7) are not currently persisted in `.bstury`, and `Save_Options{}` defaults to compact output unless `preserve_styles`, `preserve_archive`, or `exact_numbers` are enabled.
+- **Facts and HTML metadata:** Every `tape.Fact_Kind` is preserved in document order — comments (leading, inline, footer), tags and numeric tags (YAML tags, CBOR tags, MessagePack `ext` types), anchors and aliases, XML/HTML attributes (including format-specific `Fact.marks` bits 4–7 via `tape.FACT_MARKS_FORMAT`), namespaces, processing instructions, doctypes, directives, HCL template syntax, and spreadsheet formulas, links, styles, merges, hidden flags, tables, defined names, and auto-filters. HTML document flags persist as `DOC_FLAG_HTML_EXT | DOC_FLAG_HTML_INFER | DOC_FLAG_HTML_SCRIPTING` in `doc_flags`. `Save_Options{}` defaults to compact output unless `preserve_styles`, `preserve_archive`, or `exact_numbers` are enabled.
 - **Format provenance:** Each container records its `origin_format_id` and `origin_framing`. Running `stury fmt file.bstury` without `--to` restores the original format (including RFC 7464 `0x1E` framing and multi-document YAML `---` separators), or falls back to JSON if the document was synthesized by a query. Raw source bytes are not embedded (semantic + fact round-trip only).
 
 ### Security and resource limits
@@ -76,6 +81,7 @@ Every `.bstury` load validates all offsets, alignments, stream bounds, varints, 
 - `max_nodes` / `max_facts`: caps decoded tape nodes and facts across the container (preventing tiny all-null columnar streams from expanding unboundedly).
 - `max_depth`: caps container nesting depth.
 - `max_arena_bytes` / `max_decompressed_bytes`: caps reconstructed arena size and total decoded stream payload bytes (both uncompressed and Zstandard-compressed streams).
+- `max_cols` / `max_dict_entries`: caps columnar table column count and dictionary entry count.
 
 ---
 
@@ -118,7 +124,7 @@ Like other binary formats, writing raw `.bstury` bytes directly to a TTY is refu
 
 ## Odin and C API
 
-### Odin library (`stury:stury` / `stury:lib/core/bstury`)
+### Odin library (`stury:stury` / `stury:formats/bstury`)
 
 `.bstury` works through both the universal `stury` spec operations (`stury.BSTURY` / `bstury.Spec.Bstury`) and the direct container APIs re-exported on `stury:stury`:
 
@@ -460,7 +466,7 @@ stury --sql "SELECT * FROM ~sq{ input.services[*] } WHERE replicas >= 2" service
 - `--arg NAME VALUE` and `--argjson NAME JSON` populate `args`; `--with NAME=[FORMAT:]PATH` populates `sources`.
 - `--sq-shadowing-keywords <disabled|warn|enforce|strict-enforce>` (or `sq_shadowing_keywords` under `[defaults]` in `stury.toml`) configures `sq` builtin/keyword shadowing diagnostics (default `warn`: silent on contextual keywords, warning on builtins; `enforce`/`strict-enforce` exit `3`).
 - `--sq` is mutually exclusive with `--jsonpath`, `--sql`, `--xpath`, `--css`, and `check --filter`; use standalone `stury check --sq [-f rules.sq] [--max-errors N] [file...]` rules for declarative validation.
-- `~sq("...")` and `~sq{ ... }` run inside jq and SQL (raw-brace form accepts unmatched quotes/braces inside strings with balanced scanning, and `~sq#{ ... }#` is available as a raw hash-delimited form). Demand analysis propagates paths across `sq` embeds.
+- `~sq("...")` and `~sq{ ... }` run inside jq and SQL (raw-brace form accepts unmatched quotes/braces inside strings with balanced scanning, and `~sq#{ ... }#` is available as a raw hash-delimited form). Demand analysis propagates paths across `sq` embeds. Embedded `~sq{ ... }` and `~peg{ ... }` programs are self-contained and do not support filesystem `include`.
 - Cross-language embeds `~css{ ... }`, `~xpath{ ... }`, `~jsonpath{ ... }`, and `~peg{ ... }` (or quoted `~css("...")`, `~xpath("...")`, `~jsonpath("...")`, `~peg("...")`) run inside jq and SQL; `sq` programs do not wire `css()`, `xpath()`, or `jsonpath()` calls, and use `~peg{ ... }` directly as first-class grammar values.
 
 ---

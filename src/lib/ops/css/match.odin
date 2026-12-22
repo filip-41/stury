@@ -327,15 +327,22 @@ test :: proc(m: ^Matcher, t: ^Test, f: i32) -> bool {
 	case .Nth:
 		return nth(t.payload.nth.a, t.payload.nth.b, position(m, t^, f))
 	case .Type_Ns:
-		return match_type_ns(m, t, m.frames[f])
+		return match_type_ns(m, t, f)
 	case .Attribute_Ns:
 		return attribute_ns(m, t^, f)
+	case .Checked:
+		return match_checked(m, f)
+	case .Disabled:
+		return match_disabled(m, f)
+	case .Contains:
+		return match_contains(m, t^, f)
 	}
 	return false
 }
 
 @(private = "file", cold)
-match_type_ns :: #force_no_inline proc(m: ^Matcher, t: ^Test, at: Frame) -> bool {
+match_type_ns :: #force_no_inline proc(m: ^Matcher, t: ^Test, f: i32) -> bool {
+	at := m.frames[f]
 	tok := m.doc.nodes[at.key]
 	buf: [64]u8 = ---
 	s, ok := read_node_string(m, tok, buf[:])
@@ -360,9 +367,46 @@ match_type_ns :: #force_no_inline proc(m: ^Matcher, t: ^Test, at: Frame) -> bool
 		return len(epfx) == 0
 	}
 	want_pfx := text(m, t.list)
-	if want_uri, has_uri := resolve_selector_ns(want_pfx); has_uri && .Namespace in m.doc.present {
-		if uri, p := tape.namespace(m.doc, at.value); p == .Found {
-			return uri == want_uri
+	if .Namespace in m.doc.present {
+		if want_pfx == "xml" {
+			if uri, p := tape.namespace(m.doc, at.value); p == .Found {
+				return uri == tape.XML_NAMESPACE
+			}
+		} else {
+			epfx_buf: [64]u8 = ---
+			epfx_heap: []u8
+			defer delete(epfx_heap, m.scratch.allocator)
+			if len(epfx) > 0 && raw_data(s) != raw_data(buf[:]) {
+				if len(epfx) <= len(epfx_buf) {
+					copy(epfx_buf[:], epfx)
+					epfx = string(epfx_buf[:len(epfx)])
+				} else {
+					eb, eerr := make([]u8, len(epfx), m.scratch.allocator)
+					if eerr != nil {
+						m.err = eerr
+						return false
+					}
+					epfx_heap = eb
+					copy(epfx_heap, epfx)
+					epfx = string(epfx_heap)
+				}
+			}
+			vbuf: [256]u8 = ---
+			if want_uri, found := lookup_xmlns_in_scope(m, f, want_pfx, vbuf[:]); found {
+				if len(want_uri) == 0 {
+					return false
+				}
+				uri, p := tape.namespace(m.doc, at.value)
+				return p == .Found && uri == want_uri
+			}
+			if m.err != nil {
+				return false
+			}
+			if want_uri, has_uri := resolve_selector_ns(want_pfx); has_uri {
+				if uri, p := tape.namespace(m.doc, at.value); p == .Found {
+					return uri == want_uri
+				}
+			}
 		}
 	}
 	return len(epfx) > 0 && epfx == want_pfx
@@ -613,4 +657,310 @@ subtree_matches :: proc(m: ^Matcher, c: Complex, g: i32, anchor: i32) -> bool {
 	shrink_to(&m.levels, base)
 	shrink_to(&m.frames, frames)
 	return found
+}
+
+@(private)
+is_disableable_tag :: #force_inline proc "contextless" (tag: string, fold: bool) -> bool {
+	return names_equal(fold, tag, "button") || names_equal(fold, tag, "input") ||
+	       names_equal(fold, tag, "select") || names_equal(fold, tag, "textarea") ||
+	       names_equal(fold, tag, "optgroup") || names_equal(fold, tag, "option") ||
+	       names_equal(fold, tag, "fieldset")
+}
+
+@(private)
+is_fieldset_disabled_target :: #force_inline proc "contextless" (tag: string, fold: bool) -> bool {
+	return names_equal(fold, tag, "button") || names_equal(fold, tag, "input") ||
+	       names_equal(fold, tag, "select") || names_equal(fold, tag, "textarea") ||
+	       names_equal(fold, tag, "fieldset")
+}
+
+@(private = "file")
+frame_has_attr :: proc(m: ^Matcher, f: i32, want: string) -> bool {
+	if len(m.doc.facts) == 0 {
+		return false
+	}
+	at := m.frames[f]
+	fold := m.opts.fold && frame_known_ns(m, at) == 0
+	nbuf: [64]u8 = ---
+	for fact in tape.facts_of(m.doc, at.value) {
+		if fact.kind != .Attribute {
+			continue
+		}
+		name, _ := tape.attribute(m.doc, fact)
+		ns, nok := read_node_string(m, name, nbuf[:])
+		if !nok {
+			return false
+		}
+		if names_equal(fold, ns, want) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+frame_attr_eq_fold :: proc(m: ^Matcher, f: i32, attr_name, want_val: string) -> bool {
+	if len(m.doc.facts) == 0 {
+		return false
+	}
+	at := m.frames[f]
+	fold := m.opts.fold && frame_known_ns(m, at) == 0
+	nbuf: [64]u8 = ---
+	vbuf: [64]u8 = ---
+	for fact in tape.facts_of(m.doc, at.value) {
+		if fact.kind != .Attribute {
+			continue
+		}
+		name, val := tape.attribute(m.doc, fact)
+		ns, nok := read_node_string(m, name, nbuf[:])
+		if !nok {
+			return false
+		}
+		if names_equal(fold, ns, attr_name) {
+			vs, vok := read_node_string(m, val, vbuf[:])
+			return vok && spell.ascii_eq_fold(vs, want_val)
+		}
+	}
+	return false
+}
+
+@(private = "file")
+match_checked :: #force_no_inline proc(m: ^Matcher, f: i32) -> bool {
+	at := m.frames[f]
+	if m.opts.fold && frame_known_ns(m, at) != 0 {
+		return false
+	}
+	fold := m.opts.fold
+	tbuf: [64]u8 = ---
+	tag, ok := read_node_string(m, m.doc.nodes[at.key], tbuf[:])
+	if !ok {
+		return false
+	}
+	if names_equal(fold, tag, "input") {
+		if !frame_has_attr(m, f, "checked") {
+			return false
+		}
+		return frame_attr_eq_fold(m, f, "type", "checkbox") || frame_attr_eq_fold(m, f, "type", "radio")
+	}
+	if names_equal(fold, tag, "option") {
+		return frame_has_attr(m, f, "selected")
+	}
+	return false
+}
+
+@(private = "file")
+is_first_legend_in_fieldset :: proc(m: ^Matcher, fs_f: i32, child_f: i32) -> bool {
+	child := m.frames[child_f]
+	fold := m.opts.fold && frame_known_ns(m, child) == 0
+	tbuf: [64]u8 = ---
+	ctag, cok := read_node_string(m, m.doc.nodes[child.key], tbuf[:])
+	if !cok || !names_equal(fold, ctag, "legend") {
+		return false
+	}
+	// Check that no earlier element sibling of `child` inside `fs_f` is a `<legend>`.
+	it := children_at(m.doc, m.frames[fs_f].value)
+	idx := u32(0)
+	for g in next_element(m.doc, &it) {
+		if !take_step(m) {
+			return false
+		}
+		idx += 1
+		if idx >= child.index {
+			break
+		}
+		gtag, gok := read_node_string(m, m.doc.nodes[g.key], tbuf[:])
+		if !gok {
+			return false
+		}
+		if names_equal(fold, gtag, "legend") {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+match_disabled :: #force_no_inline proc(m: ^Matcher, f: i32) -> bool {
+	at := m.frames[f]
+	if m.opts.fold && frame_known_ns(m, at) != 0 {
+		return false
+	}
+	fold := m.opts.fold
+	tbuf: [64]u8 = ---
+	tag, ok := read_node_string(m, m.doc.nodes[at.key], tbuf[:])
+	if !ok || !is_disableable_tag(tag, fold) {
+		return false
+	}
+	if frame_has_attr(m, f, "disabled") {
+		return true
+	}
+	if m.err != nil {
+		return false
+	}
+	if names_equal(fold, tag, "option") {
+		if pf := at.parent; pf >= 0 {
+			p := m.frames[pf]
+			if !m.opts.fold || frame_known_ns(m, p) == 0 {
+				ptag, pok := read_node_string(m, m.doc.nodes[p.key], tbuf[:])
+				if pok && names_equal(fold, ptag, "optgroup") && frame_has_attr(m, pf, "disabled") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !is_fieldset_disabled_target(tag, fold) {
+		return false
+	}
+	child_f := f
+	for anc := at.parent; anc >= 0; child_f, anc = anc, m.frames[anc].parent {
+		if !take_step(m) {
+			return false
+		}
+		a := m.frames[anc]
+		if m.opts.fold && frame_known_ns(m, a) != 0 {
+			continue
+		}
+		atag, aok := read_node_string(m, m.doc.nodes[a.key], tbuf[:])
+		if !aok {
+			return false
+		}
+		if names_equal(fold, atag, "fieldset") && frame_has_attr(m, anc, "disabled") {
+			if !is_first_legend_in_fieldset(m, anc, child_f) {
+				return m.err == nil
+			}
+		}
+		if m.err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file")
+contains_text :: proc "contextless" (hay, needle: string, fold: bool) -> bool {
+	if len(needle) == 0 {
+		return true
+	}
+	if len(hay) < len(needle) {
+		return false
+	}
+	if !fold {
+		return kernel.index_bytes(transmute([]u8)hay, transmute([]u8)needle) >= 0
+	}
+	for i in 0 ..= len(hay) - len(needle) {
+		if spell.ascii_eq_fold(hay[i:][:len(needle)], needle) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+match_contains :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32) -> bool {
+	needle := text(m, t.payload.match.value)
+	fold := .Fold in t.flags
+	if len(needle) == 0 {
+		return true
+	}
+	at := m.frames[f]
+	v := m.doc.nodes[at.value]
+	#partial switch v.kind {
+	case .String, .Plain:
+		if s, plain := node_string_plain(m, v); plain {
+			return contains_text(s, needle, fold)
+		}
+		sbuf: [256]u8 = ---
+		s := node_string(m, v, sbuf[:])
+		return m.err == nil && contains_text(s, needle, fold)
+	case .Object:
+		// Iterative linear scan across descendant text tokens using a rolling tail of size `len(needle) - 1`.
+		need_tail := len(needle) - 1
+		tail_stack: [512]u8 = ---
+		tail_heap: []u8
+		defer delete(tail_heap, m.scratch.allocator)
+		tail: []u8
+		if need_tail * 2 <= len(tail_stack) {
+			tail = tail_stack[:need_tail * 2]
+		} else {
+			th, terr := make([]u8, need_tail * 2, m.scratch.allocator)
+			if terr != nil {
+				m.err = terr
+				return false
+			}
+			tail_heap = th
+			tail = tail_heap
+		}
+		tail_len := 0
+		tok_stack: [256]u8 = ---
+		tok_heap: []u8
+		defer delete(tok_heap, m.scratch.allocator)
+		end := tape.node_after(m.doc, at.value)
+		for i := at.value + 1; i < end; i += 1 {
+			if !take_step(m) {
+				return false
+			}
+			tok := m.doc.nodes[i]
+			if tok.role == .Key || (tok.kind != .String && tok.kind != .Plain) {
+				continue
+			}
+			frag: string
+			if s, plain := node_string_plain(m, tok); plain {
+				frag = s
+			} else if s2, ok := tape.node_text(m.doc, tok, tok_stack[:]); ok {
+				frag = s2
+			} else {
+				room := tape.text_room(m.doc, tok)
+				if len(tok_heap) < room {
+					delete(tok_heap, m.scratch.allocator)
+					nb, nerr := make([]u8, room, m.scratch.allocator)
+					if nerr != nil {
+						m.err = nerr
+						return false
+					}
+					tok_heap = nb
+				}
+				frag, _ = tape.node_text(m.doc, tok, tok_heap)
+			}
+			if len(frag) == 0 {
+				continue
+			}
+			if tail_len == 0 {
+				if contains_text(frag, needle, fold) {
+					return true
+				}
+				if need_tail > 0 {
+					k := min(len(frag), need_tail)
+					copy(tail[:k], frag[len(frag) - k:])
+					tail_len = k
+				}
+			} else {
+				head_n := min(len(frag), need_tail)
+				copy(tail[tail_len:tail_len + head_n], frag[:head_n])
+				if contains_text(string(tail[:tail_len + head_n]), needle, fold) {
+					return true
+				}
+				if len(frag) >= len(needle) && contains_text(frag, needle, fold) {
+					return true
+				}
+				if len(frag) >= need_tail {
+					copy(tail[:need_tail], frag[len(frag) - need_tail:])
+					tail_len = need_tail
+				} else {
+					total := tail_len + len(frag)
+					if total <= need_tail {
+						copy(tail[tail_len:total], frag)
+						tail_len = total
+					} else {
+						drop := total - need_tail
+						keep := tail_len - drop
+						copy(tail[:keep], tail[drop:tail_len])
+						copy(tail[keep:need_tail], frag)
+						tail_len = need_tail
+					}
+				}
+			}
+		}
+	}
+	return false
 }

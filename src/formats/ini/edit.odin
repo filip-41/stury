@@ -208,19 +208,63 @@ ini_nonmonotonic :: proc "contextless" (doc: ^tape.Document) -> bool {
 }
 
 // Returns the earliest line start among `kind` comment facts on `node`, clamped by `cur`.
-// Crosses blank lines, unlike `edit.leading_comment_line_lo`.
+// Stops at blank-line fences unless `cross_blank` is true (used when computing upper deletion
+// bounds so comments attached to a following section or root footer are never deleted).
 @(private = "file")
-earliest_comment_line :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, kind: tape.Fact_Kind, cur: u64) -> u64 #no_bounds_check {
+earliest_comment_line :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, kind: tape.Fact_Kind, cur: u64, cross_blank := false) -> u64 #no_bounds_check {
 	if kind not_in doc.present || node == tape.NO_NODE {
 		return cur
 	}
-	lo := cur
-	for f in tape.facts_of(doc, node) {
-		if f.kind == kind {
-			cl := edit.line_start(doc.src, f.lo)
-			if cl < lo {
-				lo = cl
+	if cross_blank {
+		lo := cur
+		for f in tape.facts_of(doc, node) {
+			if f.kind == kind {
+				cl := edit.line_start(doc.src, f.lo)
+				if cl < lo {
+					lo = cl
+				}
 			}
+		}
+		return lo
+	}
+	if kind == .Comment {
+		return edit.leading_comment_line_lo(doc, node, cur, 0)
+	}
+	lo := cur
+	found_any := false
+	#reverse for f in tape.facts_of(doc, node) {
+		if f.kind != kind {
+			continue
+		}
+		f_end := f.lo + u64(f.n)
+		if f_end > lo {
+			continue
+		}
+		if found_any {
+			breaks := 0
+			non_ws := false
+			for p := f_end; p < lo; p += 1 {
+				b := doc.src[p]
+				if b == '\n' || (b == '\r' && (p + 1 >= lo || doc.src[p + 1] != '\n')) {
+					breaks += 1
+					if breaks > 1 {
+						break
+					}
+				} else if b != ' ' && b != '\t' && b != '\r' {
+					non_ws = true
+					break
+				}
+			}
+			if breaks > 1 || non_ws {
+				break
+			}
+		} else if !edit.range_only_ws(doc.src, f_end, lo) {
+			break
+		}
+		cl := edit.line_start(doc.src, f.lo)
+		if cl < lo {
+			lo = cl
+			found_any = true
 		}
 	}
 	return lo
@@ -338,8 +382,12 @@ emit_container_splices :: proc(
 ) -> (need_full: bool, err: edit.Error) {
 	spec := cx.spec
 	budget := cx.opts.budget
-	members, owned_keys := edit.effective_members(ov, container_handle, scratch) or_return
+	order_err: edit.Error
+	members, owned_keys := edit.effective_members(ov, container_handle, scratch, &order_err) or_return
 	defer edit.destroy_effective_members(members, owned_keys, scratch)
+	if order_err != nil {
+		return false, order_err
+	}
 
 	base_list, has_dups := edit.collect_base_members(doc, base_container, scratch, bail_on_dups = true) or_return
 	if has_dups {
@@ -829,9 +877,9 @@ emit_container_splices :: proc(
 				}
 			}
 			if next_sec_node != tape.NO_NODE {
-				sec_hi = earliest_comment_line(doc, next_sec_node, .Comment, sec_hi)
+				sec_hi = earliest_comment_line(doc, next_sec_node, .Comment, sec_hi, cross_blank = true)
 			} else {
-				sec_hi = earliest_comment_line(doc, tape.ROOT, .Comment_Foot, sec_hi)
+				sec_hi = earliest_comment_line(doc, tape.ROOT, .Comment_Foot, sec_hi, cross_blank = true)
 			}
 			if sec_hi < sec_lo {
 				return true, nil

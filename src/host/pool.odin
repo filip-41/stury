@@ -33,7 +33,8 @@ Pool :: struct {
 	active:       bool,
 	// Handed helpers that have not returned or been taken back, isolated on its own cache line from read-mostly fields.
 	_pad_pending: [CACHE_LINE]u8,
-	pending:      int,
+	pending:      sync.Futex,
+	lock:         sync.Mutex,
 }
 
 // How long an idle helper spins before it sleeps: a sleeping thread takes longer to wake than a small call takes
@@ -110,7 +111,7 @@ spawn_helpers :: proc(pool: ^Pool, n: int) {
 		pool.runner.threads = alive
 	}
 	pool.handed = clamp(n, 0, alive)
-	intrinsics.atomic_store_explicit(&pool.pending, pool.handed, .Relaxed)
+	intrinsics.atomic_store_explicit(&pool.pending, sync.Futex(pool.handed), .Relaxed)
 	for &h in pool.helpers[:pool.handed] {
 		intrinsics.atomic_store_explicit(&h.ready, HANDED, .Release)
 	}
@@ -150,6 +151,7 @@ pool_destroy :: proc(pool: ^Pool) {
 @(private = "file")
 start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 	pool := (^Pool)(data)
+	sync.mutex_lock(&pool.lock)
 	assert(!intrinsics.atomic_exchange_explicit(&pool.active, true, .Acquire), "host.Pool concurrent or nested call")
 	intrinsics.atomic_store_explicit(&pool.spin, pool.ended == {} || time.tick_since(pool.ended) < SPIN, .Relaxed)
 	pool.task, pool.arg = task, arg
@@ -164,7 +166,7 @@ start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 		return
 	}
 	pool.handed = clamp(n, 0, pool.runner.threads)
-	intrinsics.atomic_store_explicit(&pool.pending, pool.handed, .Relaxed)
+	intrinsics.atomic_store_explicit(&pool.pending, sync.Futex(pool.handed), .Relaxed)
 	for &h in pool.helpers[:pool.handed] {
 		if intrinsics.atomic_exchange_explicit(&h.ready, HANDED, .Release) == SLEEPING {
 			sync.futex_signal(&h.ready)
@@ -193,17 +195,21 @@ finish :: proc(data: rawptr) {
 		pending = intrinsics.atomic_load_explicit(&pool.pending, .Acquire)
 	}
 	if pending > 0 {
-		for spins := 0; intrinsics.atomic_load_explicit(&pool.pending, .Relaxed) > 0; spins += 1 {
+		for spins := 0; ; spins += 1 {
+			cur := intrinsics.atomic_load_explicit(&pool.pending, .Acquire)
+			if cur == 0 {
+				break
+			}
 			if spins < FINISH_SPINS {
 				intrinsics.cpu_relax()
 			} else {
-				thread.yield()
+				sync.futex_wait(&pool.pending, u32(cur))
 			}
 		}
-		_ = intrinsics.atomic_load_explicit(&pool.pending, .Acquire)
 	}
 	pool.ended = time.tick_now()
 	assert(intrinsics.atomic_exchange_explicit(&pool.active, false, .Release), "host.Pool finish without start")
+	sync.mutex_unlock(&pool.lock)
 }
 
 @(private = "file")
@@ -225,7 +231,9 @@ helper_main :: proc(t: ^thread.Thread) {
 		// Set to idle before the helper counts as done, so the next `start` cannot hand it a task that this store
 		// overwrites. The `.Release` decrement below orders this store and task writes before `finish` returns.
 		intrinsics.atomic_store_explicit(&h.ready, IDLE, .Relaxed)
-		intrinsics.atomic_sub_explicit(&pool.pending, 1, .Release)
+		if intrinsics.atomic_sub_explicit(&pool.pending, 1, .Release) == 1 {
+			sync.futex_signal(&pool.pending)
+		}
 	}
 }
 

@@ -77,6 +77,7 @@ finish_jq_end :: proc(w: ^Query_Worker, run_ptr: ^jq.Run, end: jq.Run_End) -> en
 			w.err_query_kind = .Failed
 		}
 		if w.err_msg != "" { delete(w.err_msg, w.alloc); w.err_msg = "" }
+		w.err_not_string = e.kind == .Raised && e.detail == "" && !query.is_text(e.a)
 		w.err_msg = jq.error_message(&w.h, &e, w.alloc)
 		return .Failed
 	}

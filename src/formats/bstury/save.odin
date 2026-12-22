@@ -68,6 +68,8 @@ doc_flags_from_tape :: proc "contextless" (f: tape.Doc_Flags) -> (out: u32) {
 	if .Tables                  in f { out |= DOC_FLAG_TABLES }
 	if .Defined_Names           in f { out |= DOC_FLAG_DEFINED_NAMES }
 	if .Auto_Filter             in f { out |= DOC_FLAG_AUTO_FILTER }
+	if .Preserve_Float          in f { out |= DOC_FLAG_PRESERVE_FLOAT }
+	if .Dsv_Text_Coerce         in f { out |= DOC_FLAG_DSV_TEXT_COERCE }
 	return
 }
 
@@ -80,9 +82,11 @@ compute_doc_meta :: #force_inline proc "contextless" (doc: ^tape.Document, opts:
 	origin_fid = opts.origin_format_id
 	if doc.format != nil {
 		doc_dups = doc.format.dups
-		if .Fold_Css    in doc.format.caps { doc_flags |= DOC_FLAG_FOLD_CSS }
-		if .Ext_Tags    in doc.format.caps { doc_flags |= DOC_FLAG_EXT_TAGS }
-		if .Plain_Exprs in doc.format.caps { doc_flags |= DOC_FLAG_PLAIN_EXPRS }
+		if .Fold_Css        in doc.format.caps { doc_flags |= DOC_FLAG_FOLD_CSS }
+		if .Ext_Tags        in doc.format.caps { doc_flags |= DOC_FLAG_EXT_TAGS }
+		if .Plain_Exprs     in doc.format.caps { doc_flags |= DOC_FLAG_PLAIN_EXPRS }
+		if .Preserve_Float  in doc.format.caps { doc_flags |= DOC_FLAG_PRESERVE_FLOAT }
+		if .Dsv_Text_Coerce in doc.format.caps { doc_flags |= DOC_FLAG_DSV_TEXT_COERCE }
 		if origin_fid == 0 { origin_fid = doc.format.id }
 	} else {
 		doc_dups = .Last

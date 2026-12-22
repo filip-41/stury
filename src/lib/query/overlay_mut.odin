@@ -369,7 +369,7 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 	case .False:         edit.set(ov, target, edit.val_bool(false)) or_return
 	case .True:          edit.set(ov, target, edit.val_bool(true)) or_return
 	case .Number:
-		preserve_float := ov.base != nil && ov.base.format != nil && .Preserve_Float in ov.base.format.caps
+		preserve_float := ov.base != nil && tape.doc_preserve_float(ov.base)
 		if preserve_float && v.kind == .Overlay {
 			if _, _, sn, sok := resolve_overlay(v); sok && sn.state == .Replaced {
 				#partial switch sn.val.kind {

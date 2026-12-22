@@ -168,7 +168,7 @@ inspect :: proc(
 	max_depth := tape.read_depth(opts)
 	ctx := Inspect_Ctx{budget = opts.budget, allocator = allocator}
 
-	meta, tree, _, _, _ := open_validated_meta(src, opts, max_depth, allocator, &ctx.mem_used, &ctx.steps) or_return
+	meta, tree, _, _, _ := open_validated_meta(src, opts, max_depth, allocator, &ctx.mem_used, &ctx.steps, {.Kv_Meta, .Encodings, .Stats}) or_return
 	defer destroy_file_meta(&meta)
 	defer destroy_schema_tree(&tree)
 

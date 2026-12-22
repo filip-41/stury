@@ -124,14 +124,15 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		return res
 	}
 
-	ro := build_tape_opts(opts, allow_parallel = dec.parallel && opts.runner != nil && opts.runner.threads > 0)
+	_, opt_rok := tape.runner_ready(opts.runner)
+	ro := build_tape_opts(opts, allow_parallel = dec.parallel && opt_rok)
 	cur_start := u64(0)
 	if ro.pieces == nil {
 		if .Parallel_Elements in dec.entry.caps && tf == .Elements {
 			if cres, handled := exec_columnar_projection_direct(dec, src, ro, pr, &dem, need_header, dups, obj_prefixes, opts); handled {
 				return cres
 			}
-		} else if dec.parallel && ro.runner != nil && ro.runner.threads > 0 && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) && ((tf == .Lines && .Parallel_Lines in dec.entry.caps && .Tabular_Header not_in dec.entry.caps) || (tf == .Seq && .Parallel_Seq in dec.entry.caps)) {
+		} else if _, rok := tape.runner_ready(ro.runner); rok && dec.parallel && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) && ((tf == .Lines && .Parallel_Lines in dec.entry.caps && .Tabular_Header not_in dec.entry.caps) || (tf == .Seq && .Parallel_Seq in dec.entry.caps)) {
 			if cres, handled := exec_direct_coarse_parallel(dec, src, tf, ro, pr, &dem, need_header, dups, obj_prefixes, opts); handled {
 				return cres
 			}
@@ -170,6 +171,10 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_scanned, 0)
 	}
 	for {
+		if exec_cancelled(opts.cancel) {
+			res.err = .Stopped
+			return res
+		}
 		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
 		if track_stats {

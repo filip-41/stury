@@ -209,7 +209,7 @@ path_out_unit_formatting_all_dialects :: proc(t: ^testing.T) {
 		".html.body.p[1].a.&href",
 		"$.html.body.p[1].a['@href']",
 		"/html/body/p[2]/a/@href",
-		"html > body > p:nth-of-type(2) > a[href]",
+		"html > body > p:nth-of-type(2) > a attr{href}",
 		true,
 	)
 	// JSON keeps the last duplicate key under `.Last`, so jq/JSONPath must not index it.
@@ -234,7 +234,7 @@ path_out_unit_formatting_all_dialects :: proc(t: ^testing.T) {
 		`.root.a.&["aria-label"]`,
 		`$.root.a['@aria-label']`,
 		`/root/a/@aria-label`,
-		`root > a[aria-label]`,
+		`root > a attr{aria-label}`,
 	)
 }
 
@@ -289,7 +289,7 @@ path_out_cli_dialects_formats_and_validation :: proc(t: ^testing.T) {
 			{{"--xpath", "--path-out", "xpath", "//item/@id", xml_f}, nil, "/root/item[1]/@id\n/root/item[2]/@id\n"},
 			{{"--css", "--path-out", "css", "a", html_f}, nil, "html > body > p:nth-of-type(2) > a\n"},
 			{{"--css", "--path-out", "xpath", "a attr{href}", html_f}, nil, "/html/body/p[2]/a/@href\n"},
-			{{"--path-out", "css", `css("a") | .&href`, html_f}, nil, "html > body > p:nth-of-type(2) > a[href]\n"},
+			{{"--path-out", "css", `css("a") | .&href`, html_f}, nil, "html > body > p:nth-of-type(2) > a attr{href}\n"},
 			{{"--jsonpath", "--path-out", "jq", "$.users[*].name"}, `{"users":[{"name":"Ada"},{"name":"Bob"}]}`, ".users[0].name\n.users[1].name\n"},
 			{{"--from", "csv", "--path-out", "jq", ".score"}, "name,score\nada,10\nbob,20\n", ".score\n.score\n"},
 		}) {
@@ -308,6 +308,26 @@ path_out_cli_dialects_formats_and_validation :: proc(t: ^testing.T) {
 		re := invoke_str({"--from", "xml", "edit", filter}, xml_src); defer run_out_destroy(&re)
 		testing.expect_value(t, re.code, 0)
 		testing.expect_value(t, re.stdout, `<r><i id="a">1</i><i id="z">2</i></r>`)
+	}
+
+	// 5b. CSS attr{} path-out round-trips through `--css`, and default-ns repeated XML sibling `--path-out xpath` round-trips through `--xpath`.
+	{
+		html_f := write_tmp_str(t, dir, "css_rt.html", "<html><body><p>1</p><p><a href=\"/about\">About</a></p></body></html>"); defer delete(html_f)
+		rp := invoke({"--path-out", "css", `css("a") | .&href`, html_f}); defer run_out_destroy(&rp)
+		testing.expect_value(t, rp.code, 0)
+		sel := strings.trim_space(rp.stdout)
+		rc := invoke({"-r", "--css", sel, html_f}); defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 0)
+		testing.expect_value(t, rc.stdout, "/about\n")
+
+		ns_xml := `<root><item>first</item><item xmlns="urn:ns">second</item></root>`
+		rxp := invoke_str({"--from", "xml", "--path-out", "xpath", `.root.item[1]`}, ns_xml); defer run_out_destroy(&rxp)
+		testing.expect_value(t, rxp.code, 0)
+		xp_sel := strings.trim_space(rxp.stdout)
+		testing.expect_value(t, xp_sel, "/root/*[local-name()='item'][2]")
+		rx := invoke_str({"-r", "--xpath", xp_sel}, ns_xml); defer run_out_destroy(&rx)
+		testing.expect_value(t, rx.code, 0)
+		testing.expect_value(t, rx.stdout, "second\n")
 	}
 
 	// 6. Validation rejections and help documentation.

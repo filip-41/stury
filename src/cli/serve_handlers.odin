@@ -166,7 +166,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	defer if em != "" { delete(em, alloc) }
 
 	switch kind_str {
-	case "jq", "jsonpath", "sql":
+	case "jq", "jsonpath", "sql", "sq":
 		src, sok := decode_node_str(doc, source_node, alloc)
 		if !sok {
 			serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `"source" must be a string for kind %q`, kind_str)
@@ -185,7 +185,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			defer serve_obj_close(&oit)
 			oseen: u32
 			fields := SERVE_COMPILE_SQL_OPTS[:1] if kind_str == "jq" else (SERVE_COMPILE_SQL_OPTS[:] if kind_str == "sql" else nil)
-			unk_fmt := `unknown compile option %q for jq` if kind_str == "jq" else (`unknown compile option %q for sql` if kind_str == "sql" else `unknown compile option %q for jsonpath`)
+			unk_fmt := `unknown compile option %q for jq` if kind_str == "jq" else (`unknown compile option %q for sql` if kind_str == "sql" else (`unknown compile option %q for sq` if kind_str == "sq" else `unknown compile option %q for jsonpath`))
 			dup_fmt := `duplicate option %q` if kind_str == "jq" else `duplicate compile option %q`
 			for {
 				ok_name, ocv, more, ok := serve_req_next_field(&oit, nil, fields, &oseen, w, id_raw, key_err = `invalid key in "opts"`, unknown_fmt = unk_fmt, dup_fmt = dup_fmt)
@@ -205,6 +205,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		case "jq":       entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, src, vars[:], alloc)
 		case "jsonpath": entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, src, alloc)
 		case "sql":      entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, src, alloc, null_missing_columns = null_missing, var_names = vars[:])
+		case "sq":       entry, cached, ec, em, el, ecol = serve_compile_or_get_sq(srv, src, alloc)
 		}
 
 	case "schema":
@@ -261,7 +262,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		entry, cached, ec, em, el, ecol = serve_compile_or_get_schema(srv, src_str, sfmt, draft, format_assert, dups, srv.budget, alloc)
 
 	case:
-		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `invalid compile kind %q (expected jq, jsonpath, sql, or schema)`, kind_str)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `invalid compile kind %q (expected jq, jsonpath, sql, sq, or schema)`, kind_str)
 		return
 	}
 
@@ -467,7 +468,7 @@ serve_apply_sheet_opts :: proc(
 // When `allow_framed` is false, rejects non-single framing unless tabular or columnar-buffered.
 @(private)
 serve_no_indent_family :: #force_inline proc "contextless" (fam: engine.Family) -> bool {
-	return fam == .Toml || fam == .Dotenv || fam == .Ini || fam == .Dsv
+	return fam == .Toml || fam == .Dotenv || fam == .Ini || fam == .Properties || fam == .Dsv
 }
 
 @(private, optimization_mode = "favor_size")

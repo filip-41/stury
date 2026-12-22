@@ -93,6 +93,27 @@ parity_validate :: proc(c: ^Validate_Case) -> string {
 	return fmt.tprintf("ok=%v bytes=%d", err == nil, len(c.src))
 }
 
+@(private = "file")
+bench_records_validate :: proc(c: ^Validate_Case) -> u64 {
+	r := parquet.records_open(c.src, .Elements, .Parquet)
+	defer tape.destroy_records(&r)
+	out: [4]tape.Record
+	n := parquet.records_validate(&r, out[:], context.allocator)
+	if n != 0 || r.err != nil {
+		probe_fail("parquet probe: records_validate failed: n=%d err=%v", n, r.err)
+	}
+	return r.index * 31 + u64(len(c.src)) + 1
+}
+
+@(private = "file")
+parity_records_validate :: proc(c: ^Validate_Case) -> string {
+	r := parquet.records_open(c.src, .Elements, .Parquet)
+	defer tape.destroy_records(&r)
+	out: [4]tape.Record
+	n := parquet.records_validate(&r, out[:], context.allocator)
+	return fmt.tprintf("n=%d err=%v rows=%d", n, r.err, r.index)
+}
+
 // ---------------------------------------------------------------------------
 // Group 2: DOM Build (Serial, Parallel, LZ4_RAW, GZIP)
 // ---------------------------------------------------------------------------
@@ -305,6 +326,128 @@ parity_write :: proc(c: ^Write_Case) -> string {
 	return fmt.tprintf("bytes=%d chk=%016x", len(out), bytes_checksum(out))
 }
 
+@(private = "file")
+bench_agg_dict_filtered :: proc(c: ^Agg_Filter_Case) -> u64 {
+	stats: tape.Agg_Scan_Stats
+	rows: u64
+	handled, err := parquet.agg_scan_rgs(c.src, 0, c.n_rgs, &c.filter, .Parquet, {}, c.cols, agg_count_sink, &rows, context.allocator, &stats)
+	if err != nil || !handled {
+		probe_fail("parquet probe: agg_scan_rgs dict failed: handled=%v err=%v", handled, err)
+	}
+	return rows * 31 + stats.bytes_pruned + 1
+}
+
+// Minimal Thrift Compact Protocol writer to synthesize a BYTE_STREAM_SPLIT DOUBLE fixture in setup.
+@(private = "file")
+tw_uvar :: proc(out: ^[dynamic]u8, v: u64) {
+	u := v
+	for u >= 0x80 {
+		append(out, u8((u & 0x7F) | 0x80))
+		u >>= 7
+	}
+	append(out, u8(u))
+}
+
+@(private = "file")
+tw_zi64 :: proc(out: ^[dynamic]u8, v: i64) {
+	tw_uvar(out, (u64(v) << 1) ~ u64(v >> 63))
+}
+
+@(private = "file")
+tw_fhdr :: proc(out: ^[dynamic]u8, last: ^i16, fid: i16, ft: u8) {
+	d := fid - last^
+	if d > 0 && d <= 15 {
+		append(out, u8((d << 4)) | ft)
+	} else {
+		append(out, ft)
+		tw_zi64(out, i64(fid))
+	}
+	last^ = fid
+}
+
+@(private = "file")
+tw_str :: proc(out: ^[dynamic]u8, s: string) {
+	tw_uvar(out, u64(len(s)))
+	append(out, ..transmute([]u8)s)
+}
+
+@(private = "file")
+build_bss_f64_fixture :: proc(n: int) -> []u8 {
+	out := make([dynamic]u8, 0, n * 8 + 1024, context.allocator)
+	append(&out, "PAR1")
+
+	bss_pay := make([]u8, n * 8, context.allocator)
+	defer delete(bss_pay)
+	for i in 0 ..< n {
+		v := f64(i) * 0.125 - 100.5
+		bits := transmute(u64)v
+		for b in 0 ..< 8 {
+			bss_pay[b * n + i] = u8(bits >> uint(b * 8))
+		}
+	}
+
+	// PageHeader (DATA_PAGE v1, BYTE_STREAM_SPLIT = 9)
+	data_off := i64(len(out))
+	last := i16(0)
+	tw_fhdr(&out, &last, 1, 5); tw_zi64(&out, 0) // DATA_PAGE
+	tw_fhdr(&out, &last, 2, 5); tw_zi64(&out, i64(len(bss_pay)))
+	tw_fhdr(&out, &last, 3, 5); tw_zi64(&out, i64(len(bss_pay)))
+	tw_fhdr(&out, &last, 5, 12) // DataPageHeader
+	dlast := i16(0)
+	tw_fhdr(&out, &dlast, 1, 5); tw_zi64(&out, i64(n))
+	tw_fhdr(&out, &dlast, 2, 5); tw_zi64(&out, 9) // BYTE_STREAM_SPLIT
+	tw_fhdr(&out, &dlast, 3, 5); tw_zi64(&out, 3) // RLE
+	tw_fhdr(&out, &dlast, 4, 5); tw_zi64(&out, 3) // RLE
+	append(&out, 0) // end DataPageHeader
+	append(&out, 0) // end PageHeader
+	append(&out, ..bss_pay)
+	total_chunk := i64(len(out)) - data_off
+
+	// FileMetaData
+	meta_start := len(out)
+	last = 0
+	tw_fhdr(&out, &last, 1, 5); tw_zi64(&out, 2) // version
+	tw_fhdr(&out, &last, 2, 9); append(&out, (2 << 4) | 12) // schema[2]
+	// root SchemaElement
+	sl := i16(0)
+	tw_fhdr(&out, &sl, 4, 8); tw_str(&out, "schema")
+	tw_fhdr(&out, &sl, 5, 5); tw_zi64(&out, 1)
+	append(&out, 0)
+	// leaf SchemaElement: DOUBLE x REQUIRED
+	sl = 0
+	tw_fhdr(&out, &sl, 1, 5); tw_zi64(&out, 5) // DOUBLE
+	tw_fhdr(&out, &sl, 3, 5); tw_zi64(&out, 0) // REQUIRED
+	tw_fhdr(&out, &sl, 4, 8); tw_str(&out, "x")
+	append(&out, 0)
+	tw_fhdr(&out, &last, 3, 6); tw_zi64(&out, i64(n)) // num_rows
+	tw_fhdr(&out, &last, 4, 9); append(&out, (1 << 4) | 12) // row_groups[1]
+	rgl := i16(0)
+	tw_fhdr(&out, &rgl, 1, 9); append(&out, (1 << 4) | 12) // columns[1]
+	ccl := i16(0)
+	tw_fhdr(&out, &ccl, 2, 6); tw_zi64(&out, data_off) // file_offset
+	tw_fhdr(&out, &ccl, 3, 12) // ColumnMetaData
+	cml := i16(0)
+	tw_fhdr(&out, &cml, 1, 5); tw_zi64(&out, 5) // DOUBLE
+	tw_fhdr(&out, &cml, 2, 9); append(&out, (1 << 4) | 5); tw_zi64(&out, 9) // encodings=[BSS]
+	tw_fhdr(&out, &cml, 3, 9); append(&out, (1 << 4) | 8); tw_str(&out, "x") // path_in_schema=["x"]
+	tw_fhdr(&out, &cml, 4, 5); tw_zi64(&out, 0) // UNCOMPRESSED
+	tw_fhdr(&out, &cml, 5, 6); tw_zi64(&out, i64(n))
+	tw_fhdr(&out, &cml, 6, 6); tw_zi64(&out, total_chunk)
+	tw_fhdr(&out, &cml, 7, 6); tw_zi64(&out, total_chunk)
+	tw_fhdr(&out, &cml, 9, 6); tw_zi64(&out, data_off)
+	append(&out, 0) // end ColumnMetaData
+	append(&out, 0) // end ColumnChunk
+	tw_fhdr(&out, &rgl, 2, 6); tw_zi64(&out, total_chunk)
+	tw_fhdr(&out, &rgl, 3, 6); tw_zi64(&out, i64(n))
+	append(&out, 0) // end RowGroup
+	append(&out, 0) // end FileMetaData
+
+	flen := u32(len(out) - meta_start)
+	append(&out, u8(flen), u8(flen >> 8), u8(flen >> 16), u8(flen >> 24))
+	append(&out, "PAR1")
+	return out[:]
+}
+
 // ---------------------------------------------------------------------------
 // Entry Point
 // ---------------------------------------------------------------------------
@@ -315,8 +458,10 @@ main :: proc() {
 	if !bench.selected(
 		"validate_table", "build_table", "build_table_par",
 		"build_table_lz4", "build_table_gzip",
-		"scan_table_two_cols", "scan_table_filtered", "records_scan_table",
+		"scan_table_two_cols", "scan_table_filtered", "scan_table_filtered_unproj", "records_scan_table",
 		"write_table", "write_table_lz4", "write_table_gzip",
+		"validate_many_rg", "records_validate_table", "build_table_snappy", "write_table_snappy",
+		"build_table_delta", "validate_table_delta", "build_bss_f64", "scan_table_dict_filtered",
 	) {
 		return
 	}
@@ -340,8 +485,8 @@ main :: proc() {
 	}
 
 	if bench.selected(
-		"validate_table", "build_table", "build_table_par",
-		"scan_table_two_cols", "scan_table_filtered", "records_scan_table",
+		"validate_table", "records_validate_table", "build_table", "build_table_par",
+		"scan_table_two_cols", "scan_table_filtered", "scan_table_filtered_unproj", "records_scan_table",
 	) {
 		pq_plain := encode_parquet(&table_doc, {row_group_rows = ROW_GROUP_ROWS, codec = .Uncompressed})
 		defer delete(pq_plain)
@@ -349,6 +494,10 @@ main :: proc() {
 		if bench.selected("validate_table") {
 			c := Validate_Case{src = pq_plain}
 			bench.run_with("validate_table", len(pq_plain), &c, bench_validate, parity_validate)
+		}
+		if bench.selected("records_validate_table") {
+			c := Validate_Case{src = pq_plain}
+			bench.run_with("records_validate_table", len(pq_plain), &c, bench_records_validate, parity_records_validate)
 		}
 		if bench.selected("build_table") {
 			c := Build_Case{src = pq_plain}
@@ -383,6 +532,21 @@ main :: proc() {
 				n_rgs  = n_rgs,
 			}
 			bench.run_with("scan_table_filtered", len(pq_plain), &c, bench_agg_filtered, parity_agg_filtered)
+		}
+		if bench.selected("scan_table_filtered_unproj") {
+			n_rgs, rerr := parquet.row_group_count(pq_plain, .Parquet, {}, context.allocator)
+			if rerr != nil {
+				probe_fail("parquet probe: row_group_count failed: %v", rerr)
+			}
+			cols := [1]tape.Batch_Col{{name = "price"}}
+			preds := [1]tape.Col_Pred{{column = "id", op = .Ge, value = i64(36000)}}
+			c := Agg_Filter_Case{
+				src    = pq_plain,
+				cols   = cols[:],
+				filter = {preds = preds[:], filter_rows = true},
+				n_rgs  = n_rgs,
+			}
+			bench.run_with("scan_table_filtered_unproj", len(pq_plain), &c, bench_agg_filtered, parity_agg_filtered)
 		}
 		if bench.selected("records_scan_table") {
 			p_id := [1]tape.Step{tape.Name("id")}
@@ -436,5 +600,65 @@ main :: proc() {
 		delete(probe_out)
 		c := Write_Case{doc = &table_doc, enc = enc}
 		bench.run_with("write_table_gzip", nbytes, &c, bench_write, parity_write)
+	}
+
+	if bench.selected("validate_many_rg") {
+		pq_many := encode_parquet(&table_doc, {row_group_rows = 256, codec = .Uncompressed})
+		defer delete(pq_many)
+		c := Validate_Case{src = pq_many}
+		bench.run_with("validate_many_rg", len(pq_many), &c, bench_validate, parity_validate)
+	}
+
+	if bench.selected("build_table_snappy", "scan_table_dict_filtered") {
+		pq_snappy := encode_parquet(&table_doc, {row_group_rows = ROW_GROUP_ROWS, codec = .Snappy, use_dictionary = true})
+		defer delete(pq_snappy)
+		if bench.selected("build_table_snappy") {
+			c := Build_Case{src = pq_snappy}
+			bench.run_with("build_table_snappy", len(pq_snappy), &c, bench_build, parity_build)
+		}
+		if bench.selected("scan_table_dict_filtered") {
+			n_rgs, rerr := parquet.row_group_count(pq_snappy, .Parquet, {}, context.allocator)
+			if rerr != nil {
+				probe_fail("parquet probe: row_group_count dict failed: %v", rerr)
+			}
+			cols := [2]tape.Batch_Col{{name = "id"}, {name = "code"}}
+			preds := [1]tape.Col_Pred{{column = "code", op = .Eq, value = "GSJ"}}
+			c := Agg_Filter_Case{
+				src    = pq_snappy,
+				cols   = cols[:],
+				filter = {preds = preds[:], filter_rows = true},
+				n_rgs  = n_rgs,
+			}
+			bench.run_with("scan_table_dict_filtered", len(pq_snappy), &c, bench_agg_dict_filtered, parity_agg_filtered)
+		}
+	}
+
+	if bench.selected("write_table_snappy") {
+		enc := parquet.Encode_Options{row_group_rows = ROW_GROUP_ROWS, codec = .Snappy, use_dictionary = true}
+		probe_out := encode_parquet(&table_doc, enc)
+		nbytes := len(probe_out)
+		delete(probe_out)
+		c := Write_Case{doc = &table_doc, enc = enc}
+		bench.run_with("write_table_snappy", nbytes, &c, bench_write, parity_write)
+	}
+
+	if bench.selected("build_table_delta", "validate_table_delta") {
+		pq_delta := encode_parquet(&table_doc, {row_group_rows = ROW_GROUP_ROWS, codec = .Uncompressed, use_delta = true})
+		defer delete(pq_delta)
+		if bench.selected("build_table_delta") {
+			c := Build_Case{src = pq_delta}
+			bench.run_with("build_table_delta", len(pq_delta), &c, bench_build, parity_build)
+		}
+		if bench.selected("validate_table_delta") {
+			c := Validate_Case{src = pq_delta}
+			bench.run_with("validate_table_delta", len(pq_delta), &c, bench_validate, parity_validate)
+		}
+	}
+
+	if bench.selected("build_bss_f64") {
+		pq_bss := build_bss_f64_fixture(65536)
+		defer delete(pq_bss)
+		c := Build_Case{src = pq_bss}
+		bench.run_with("build_bss_f64", len(pq_bss), &c, bench_build, parity_build)
 	}
 }

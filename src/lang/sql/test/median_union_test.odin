@@ -445,3 +445,24 @@ sql_func_error_messages :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(cerr.message, "NO_SUCH_FN"))
 	}
 }
+
+@(test)
+sql_exact_decimal_sum_and_cast_decimal :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Exact decimal SUM() eliminates IEEE-754 float drift (`0.1 + 0.2 == 0.3`, not `0.30000000000000004`).
+	eval_sql_case(t, {sql = `SELECT SUM(x) AS s FROM _`, doc = `[{"x":0.1},{"x":0.2}]`, want = {`{"s":0.3}`}})
+	eval_sql_case(t, {sql = `SELECT SUM(x) AS s FROM _`, doc = `[{"x":19.99},{"x":0.01},{"x":100.00}]`, want = {`{"s":120}`}})
+	eval_sql_case(t, {sql = `SELECT SUM(x) AS s FROM _`, doc = `[{"x":0.1},{"x":0.2},{"x":0.3},{"x":0.4}]`, want = {`{"s":1}`}})
+	// Mixed int + decimal stays exact.
+	eval_sql_case(t, {sql = `SELECT SUM(x) AS s FROM _`, doc = `[{"x":1},{"x":0.1},{"x":0.2}]`, want = {`{"s":1.3}`}})
+	// Scientific notation falls back to f64 cleanly.
+	eval_sql_case(t, {sql = `SELECT SUM(x) AS s FROM _`, doc = `[{"x":1e2},{"x":0.5}]`, want = {`{"s":100.5}`}})
+
+	// CAST(... AS DECIMAL(p[, s])) / NUMERIC(p[, s]) rounds to scale `s` when provided.
+	eval_sql_case(t, {
+		sql  = `SELECT CAST(1.234 AS DECIMAL(10, 2)) AS a, CAST('1.235' AS NUMERIC(10, 2)) AS b, CAST(1.6 AS DECIMAL(10)) AS c FROM _`,
+		doc  = `[{}]`,
+		want = {`{"a":1.23,"b":1.24,"c":2}`},
+	})
+}

@@ -174,7 +174,7 @@ dotenv_stream_next :: proc "contextless" (r: ^Dotenv_Stream) -> ([]u8, bool) #no
 			}
 			if i + 1 >= n {
 				r.pos = n
-				return nil, false
+				return raw[i:n], true
 			}
 			q, st := kernel.utf8_step(base[i + 1:], end_p)
 			if st == .Ok {

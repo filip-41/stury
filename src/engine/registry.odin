@@ -8,11 +8,13 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
 import "stury:lib/base/spell"
-import "stury:lib/core/bstury"
+import "stury:formats/bstury"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
+import "stury:formats/properties"
 import "stury:formats/sheet"
 import "stury:formats/toml"
 import "stury:formats/xml"
@@ -37,6 +39,8 @@ Family :: enum u8 {
 	Ini,
 	Hcl,
 	Bstury,
+	Properties,
+	Lua,
 }
 
 Format_Id :: enum u8 {
@@ -68,6 +72,8 @@ Format_Id :: enum u8 {
 	Ini,
 	Hcl,
 	Bstury,
+	Properties,
+	Lua,
 }
 
 Spec :: union {
@@ -86,6 +92,8 @@ Spec :: union {
 	ini.Spec,
 	hcl.Spec,
 	bstury.Spec,
+	properties.Spec,
+	lua.Spec,
 }
 
 Framing :: enum u8 {
@@ -170,7 +178,9 @@ FORMATS := [Format_Id]Format_Entry {
 	.Dotenv             = {.Dotenv, .Dotenv, dotenv.Spec.Dotenv, tape.FORMAT_ID_DOTENV, "dotenv", "dotenv", {"env"}, {"env"}, .Single, true, false, false, false, {.Single_Doc_Write}, nil, nil},
 	.Ini                = {.Ini, .Ini, ini.Spec.Ini, tape.FORMAT_ID_INI, "ini", "INI", {"cfg"}, {"ini", "cfg"}, .Single, true, false, false, false, {.Single_Doc_Write}, nil, nil},
 	.Hcl                = {.Hcl, .Hcl, hcl.Spec.Hcl, tape.FORMAT_ID_HCL, "hcl", "HCL", {"tf", "tfvars", "hcl2"}, {"hcl", "tf", "tfvars"}, .Single, true, false, false, false, {.Single_Doc_Write}, nil, nil},
-	.Bstury             = {.Bstury, .Bstury, bstury.Spec.Bstury, tape.FORMAT_ID_BSTURY, "bstury", "stury binary (bstury)", nil, {"bstury"}, .Concatenated, false, true, false, false, {.Container_Records}, nil, nil},
+	.Bstury             = {.Bstury, .Bstury, bstury.Spec.Bstury, tape.FORMAT_ID_BSTURY, "bstury", "stury binary (bstury)", nil, {"bstury"}, .Concatenated, true, true, false, false, {.Container_Records}, nil, nil},
+	.Properties         = {.Properties, .Properties, properties.Spec.Properties, tape.FORMAT_ID_PROPERTIES, "properties", "Java Properties", {"props", "java-properties"}, {"properties"}, .Single, true, false, false, false, {.Single_Doc_Write}, nil, nil},
+	.Lua                = {.Lua, .Lua, lua.Spec.Lua, tape.FORMAT_ID_LUA, "lua", "Lua", {"lua5.4", "lua-config"}, {"lua"}, .Single, true, false, false, false, {.Single_Doc_Write}, nil, nil},
 }
 
 to_tape_framing :: proc "contextless" (f: Framing) -> (tf: tape.Framing, framed: bool) {
@@ -204,7 +214,9 @@ handles_of_spec :: proc "contextless" (spec: Spec) -> (fmt_handle: ^tape.Format,
 	case dotenv.Spec:  return dotenv.as(s), dotenv.reads(s)
 	case ini.Spec:     return ini.as(s), ini.reads(s)
 	case hcl.Spec:     return hcl.as(s), hcl.reads(s)
-	case bstury.Spec:  return bstury.as(s), bstury.reads(s)
+	case bstury.Spec:     return bstury.as(s), bstury.reads(s)
+	case properties.Spec: return properties.as(s), properties.reads(s)
+	case lua.Spec:        return lua.as(s), lua.reads(s)
 	case nil:
 	}
 	return nil, nil

@@ -106,6 +106,62 @@ validate_state_finish :: proc(s: ^Validate_State) {
 	}
 }
 
+// Collects all WHATWG HTML parse errors as warnings while keeping option/encoding/UTF-8/budget/OOM errors hard.
+@(private)
+validate_tree_stream_all :: proc(
+	src: []u8,
+	tree_spec: Tree_Spec,
+	opts: Options,
+	fopts: Fragment_Options,
+	tree_alloc: runtime.Allocator,
+	out_alloc: runtime.Allocator,
+) -> (
+	warnings: []tape.Fault,
+	terr: tape.Error,
+) {
+	tree: Html_Tree
+	from, start, ierr := tree_start_sniff(&tree, src, tree_spec, opts, fopts, 0, .All, tree_alloc, streaming = true)
+	if ierr != nil {
+		return nil, ierr
+	}
+	defer tree_destroy(&tree)
+
+	frames_buf: [STREAM_FRAMES_INLINE]Stream_Frame = ---
+	hold_buf: [64]u64 = ---
+	vs: Validate_State
+	validate_state_init(&vs, &tree, tree_spec, opts, false, frames_buf[:], hold_buf[:], tree_alloc, 0, 0)
+	defer validate_state_destroy(&vs)
+	if tree.oom {
+		return nil, runtime.Allocator_Error.Out_Of_Memory
+	}
+
+	tok_err := tokenize(src, &tree, on_token, start, from = from, in_foreign = tree.in_foreign, allocator = tree_alloc, ctx = &tree.ctx)
+	if vs.steps_exceeded {
+		return nil, tape.Exceeded{at = vs.steps_at, kind = .Steps}
+	}
+	if ferr := tree_finish(&tree, u64(len(src)), tok_err); ferr != nil {
+		return nil, ferr
+	}
+	validate_state_finish(&vs)
+	if tree.oom {
+		return nil, runtime.Allocator_Error.Out_Of_Memory
+	}
+	if vs.steps_exceeded {
+		return nil, tape.Exceeded{at = vs.steps_at, kind = .Steps}
+	}
+	if len(tree.errors) == 0 {
+		return nil, nil
+	}
+	out, aerr := make([]tape.Fault, len(tree.errors), out_alloc)
+	if aerr != nil {
+		return nil, aerr
+	}
+	for pe, i in tree.errors {
+		out[i] = parse_error_fault(pe)
+	}
+	return out, nil
+}
+
 // Streaming HTML5 validation: builds the WHATWG tree while periodically reclaiming closed non-barrier
 // subtrees and dead attributes so peak memory stays O(depth) both with and without `budget.steps`.
 @(private)

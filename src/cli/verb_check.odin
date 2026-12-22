@@ -7,6 +7,7 @@ import "stury:engine"
 import "stury:host"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
+import "stury:lib/schema/xsd"
 import "stury:stury"
 
 @(private = "file")
@@ -112,11 +113,12 @@ check_report_fatal_err :: proc(
 	unrecorded_worst: ^int = nil,
 	line_offset: i64 = 0,
 	already_printed := false,
+	suggestion := "",
 ) -> int {
 	no_snip := len(o.redact_paths) > 0
 	prev_f := len(ci_rep.findings) if ci_rep != nil else 0
 	rep_w := (stderr_w if (ci_rep == nil && no_snip) else io.Writer{}) if already_printed else stderr_w
-	if !report_tape_error(ci_rep, rep_w, disp, err, src, sp, false, nil, 0, file_lidx, cap_errs, errs_shown, no_snippet = no_snip, line_offset = line_offset) {
+	if !report_tape_error(ci_rep, rep_w, disp, err, src, sp, false, nil, 0, file_lidx, cap_errs, errs_shown, no_snippet = no_snip, line_offset = line_offset, suggestion = suggestion) {
 		return EXIT_RUNTIME
 	}
 	note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)
@@ -568,7 +570,7 @@ check_one_file :: proc(
 	if !o.canonical_jcs && e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 		return report_empty_json_check(o, ci_rep, disp, stderr_w), false
 	}
-	eff_fr := fr if (o.records && fr == .Single) else promote_single_framing(e, fr)
+	eff_fr := fr if (o.records && fr == .Single && (e.family != .Yaml || !yaml_has_multiple_docs(src, sp, ro, alloc))) else promote_single_framing(e, fr)
 	if !o.canonical_jcs && fr == .Single && eff_fr == .Concatenated && .Concat_Try_Single in e.caps && !o.slurp && !o.skip_bad {
 		if verr := engine.validate(src, sp, ro, alloc); verr == nil || !is_bad_char_fault(verr) {
 			eff_fr = .Single
@@ -636,13 +638,32 @@ check_one_file :: proc(
 				for cur < end {
 					rec_no += 1
 					prev_f := len(ci_rep.findings) if ci_rep != nil else 0
+					elem_bytes: []u8
+					has_elem_bytes := false
+					if qw.active {
+						if eb, _, eerr := engine.write(&doc, sp, {node = cur}, alloc); eerr == nil {
+							elem_bytes = eb
+							has_elem_bytes = true
+						}
+					}
+					rec_src := elem_bytes if has_elem_bytes else src
 					rc: int
 					if sq_chk != nil {
-						rc = check_bytes_sq(o, sq_chk, disp, src, sp, e, rec_no, qw, osink, stderr_w, alloc, place_src = src, errs_shown = &errs_shown, max_errs_noted = &max_errs_noted, ci_rep = ci_rep, lidx = &file_lidx, xml_transcoded = v.transcoded, pre_doc = &doc, pre_node = cur)
+						rc = check_bytes_sq(o, sq_chk, disp, rec_src, sp, e, rec_no, qw, osink, stderr_w, alloc, place_src = src, errs_shown = &errs_shown, max_errs_noted = &max_errs_noted, ci_rep = ci_rep, lidx = &file_lidx, xml_transcoded = v.transcoded, pre_doc = &doc, pre_node = cur)
 					} else {
-						rc = check_bytes_schema(o, sc, disp, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src = src, errs_shown = &errs_shown, max_errs_noted = &max_errs_noted, ci_rep = ci_rep, lidx = &file_lidx, xml_transcoded = v.transcoded, pre_doc = &doc, pre_node = cur)
+						rc = check_bytes_schema(o, sc, disp, rec_src, sp, rec_no, qw, osink, stderr_w, alloc, place_src = src, errs_shown = &errs_shown, max_errs_noted = &max_errs_noted, ci_rep = ci_rep, lidx = &file_lidx, xml_transcoded = v.transcoded, pre_doc = &doc, pre_node = cur)
 					}
 					note_check_unrecorded(ci_rep, caps.cap_ci_errs, prev_f, rc, unrecorded_worst)
+					if rc == EXIT_OK && qw.active && has_elem_bytes {
+						if !check_pass_through_record(osink, elem_bytes, e, .Lines) {
+							delete(elem_bytes, alloc)
+							return EXIT_USAGE, false
+						}
+						if qw.path == "/dev/stdout" { _ = out_stream_flush(osink) }
+					} else if rc == EXIT_RUNTIME && o.skip_bad && bad_cnt != nil {
+						bad_cnt^ += 1
+					}
+					if has_elem_bytes { delete(elem_bytes, alloc) }
 					if rc == EXIT_USAGE { return EXIT_USAGE, false }
 					if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false }
 					worst = max(worst, rc)
@@ -666,6 +687,49 @@ check_one_file :: proc(
 	if o.canonical_jcs {
 		err_sp = engine.spec_of_id(.Json)
 		err = engine.validate_jcs(src, ro, alloc)
+	} else if o.warn && e.family == .Html {
+		ws, is_html, herr := engine.validate_html_warnings(src, sp, ro, alloc)
+		if is_html {
+			if herr != nil {
+				return check_report_fatal_err(o, ci_rep, stderr_w, disp, herr, src, sp, &file_lidx), false
+			}
+			defer delete(ws, alloc)
+			no_snip := len(o.redact_paths) > 0
+			for wf in ws {
+				err_buf: [512]u8
+				note_buf: [1024]u8
+				id_buf: [96]u8
+				at, has_place, code, rule_name, final_msg, detail_key := ci_tape_finding_parts(tape.Error(wf), src, sp, src, &err_buf, &note_buf, &id_buf)
+				line, col := 0, 0
+				snip_buf: [1024]u8
+				snippet := ""
+				if has_place && at != tape.NO_BYTE && len(src) > 0 {
+					keep_snip := ci_rep != nil && ci_rep.keep_snippets && !no_snip
+					line, col, snippet = locate_error_snippet(src, &file_lidx, at, 0, 0, keep_snip, snip_buf[:], alloc)
+				}
+				if ci_rep != nil {
+					_ = ci_report_push(ci_rep, {
+						code       = code,
+						rule_name  = rule_name,
+						level      = .Warning,
+						file       = disp,
+						line       = line,
+						col        = col,
+						detail_key = detail_key,
+						message    = final_msg,
+						snippet    = snippet,
+						exit_code  = EXIT_OK,
+					})
+				} else if stderr_w.procedure != nil {
+					if has_place && line > 0 {
+						fmt.wprintf(stderr_w, "stury: warning (%s:%d:%d): %s\n", disp, line, col, final_msg)
+					} else {
+						fmt.wprintf(stderr_w, "stury: warning (%s): %s\n", disp, final_msg)
+					}
+				}
+			}
+			return EXIT_OK, false
+		}
 	} else if o.dups != .Default && (e.format == nil || !tape.validate_dups(e.format, ro)) {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		err = berr
@@ -674,16 +738,54 @@ check_one_file :: proc(
 		err = engine.validate(src, sp, ro, alloc)
 	}
 	if err != nil {
-		rc := check_report_fatal_err(o, ci_rep, stderr_w, disp, err, src, err_sp, &file_lidx)
-		if o.canonical_jcs && ci_rep == nil && stderr_w.procedure != nil && len(src) > 0 && (src[len(src) - 1] == '\n' || src[len(src) - 1] == '\r') {
+		jcs_ws_hint := ""
+		if o.canonical_jcs && len(src) > 0 {
 			end := len(src)
 			for end > 0 && (src[end - 1] == '\n' || src[end - 1] == '\r' || src[end - 1] == ' ' || src[end - 1] == '\t') {
 				end -= 1
 			}
-			if end < len(src) && engine.validate_jcs(src[:end], ro, alloc) == nil {
-				fmt.wprintln(stderr_w, "hint: RFC 8785 JCS forbids trailing whitespace including a final newline")
+			if f, is_f := err.(tape.Fault); is_f && end > 0 && end < len(src) && f.at == u64(end) {
+				jcs_ws_hint = "RFC 8785 JCS forbids trailing whitespace including a final newline"
 			}
 		}
+		rc := check_report_fatal_err(o, ci_rep, stderr_w, disp, err, src, err_sp, &file_lidx, suggestion = jcs_ws_hint)
+		if jcs_ws_hint != "" && ci_rep == nil && stderr_w.procedure != nil {
+			fmt.wprintfln(stderr_w, "hint: %s", jcs_ws_hint)
+		}
+		return rc, false
+	}
+	if !o.canonical_jcs && e.id == .Xml && has_internal_doctype_subset(src) {
+		dtd_sc, derr := stury.schema_compile_dtd(src, {budget = o.budget}, alloc)
+		if derr.kind == .No_Schema {
+			xsd.error_destroy(&derr)
+			if dtd_sc != nil { stury.schema_destroy(dtd_sc) }
+			return EXIT_OK, false
+		}
+		if derr.kind != .None || dtd_sc == nil {
+			defer xsd.error_destroy(&derr)
+			if dtd_sc != nil { stury.schema_destroy(dtd_sc) }
+			msg := derr.message if derr.message != "" else "DTD compilation failed"
+			if ci_rep != nil {
+				_ = ci_report_push(ci_rep, {
+					code       = "dtd.error",
+					rule_name  = "DTD error",
+					level      = .Error,
+					file       = disp,
+					line       = int(derr.line),
+					col        = int(derr.col),
+					detail_key = "dtd",
+					message    = msg,
+					exit_code  = EXIT_RUNTIME,
+				})
+			} else if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error (%s): %s\n", disp, msg)
+			}
+			return EXIT_RUNTIME, false
+		}
+		defer stury.schema_destroy(dtd_sc)
+		prev_f := len(ci_rep.findings) if ci_rep != nil else 0
+		rc := check_bytes_schema(o, dtd_sc, disp, src, sp, 1, qw, osink, stderr_w, alloc, ci_rep = ci_rep, lidx = &file_lidx, xml_transcoded = v.transcoded)
+		note_check_unrecorded(ci_rep, caps.cap_ci_errs, prev_f, rc, unrecorded_worst)
 		return rc, false
 	}
 	return EXIT_OK, false

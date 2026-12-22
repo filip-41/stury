@@ -48,7 +48,7 @@ error_message :: tape.error_message
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(hook.READ_STACK)
-	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && opts.budget.nodes == 0 && len(src) >= tape.PARALLEL_FROM {
+	if _, rok := tape.runner_ready(opts.runner); rok && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && opts.budget.nodes == 0 && len(src) >= tape.PARALLEL_FROM {
 		return validate_on_threads(src, spec, opts, allocator)
 	}
 	lax := json_lax(opts)
@@ -70,7 +70,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, 
 build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(hook.READ_STACK)
 	// A text with foreign options takes the whole-text build, which refuses them.
-	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && opts.budget.nodes == 0 && len(src) >= tape.PARALLEL_FROM {
+	if _, rok := tape.runner_ready(opts.runner); rok && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && opts.budget.nodes == 0 && len(src) >= tape.PARALLEL_FROM {
 		return build_on_threads(src, spec, opts, allocator)
 	}
 	// `build` uses `tape.read_lax` instead of `json_lax` because `Builder` enforces `Budget.nodes` directly.

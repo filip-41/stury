@@ -18,11 +18,16 @@ Sq_Body_Kind :: sq.Body_Kind
 Sq_Check_Finding :: sq.Check_Finding
 Sq_Check_Severity :: sq.Check_Severity
 Sq_Compile_Warning :: sq.Compile_Warning
+Sq_Span :: sq.Span
+Sq_Module_Resolve_Proc :: sq.Module_Resolve_Proc
+Sq_Module_Resolver :: sq.Module_Resolver
 
 Sq_Compile_Options :: struct {
 	max_depth:     int,
 	shadow_policy: Sq_Shadow_Policy,
 	implicit_mode: Sq_Body_Kind,
+	source_name:   string,
+	resolver:      Sq_Module_Resolver,
 }
 
 Sq_Program :: struct {
@@ -64,6 +69,16 @@ sq_referenced_sources :: proc "contextless" (p: ^Sq_Program) -> []string {
 	return p.prog.referenced_sources if (p != nil && p.prog != nil) else nil
 }
 
+sq_referenced_source_spans :: proc "contextless" (p: ^Sq_Program) -> []Sq_Span {
+	return p.prog.referenced_source_spans if (p != nil && p.prog != nil) else nil
+}
+
+sq_source_for :: proc "contextless" (p: ^Sq_Program, span: Sq_Span) -> (name, text: string, ok: bool) {
+	if p == nil || p.prog == nil { return "", "", false }
+	sf, sok := sq.program_source_for(p.prog, span)
+	return sf.name, sf.text, sok
+}
+
 sq_has_declared_source :: proc "contextless" (p: ^Sq_Program, name: string) -> bool {
 	if p == nil || p.prog == nil { return false }
 	for d in p.prog.decls {
@@ -72,18 +87,35 @@ sq_has_declared_source :: proc "contextless" (p: ^Sq_Program, name: string) -> b
 	return false
 }
 
-sq_compile :: proc(src: string, opts := Sq_Compile_Options{}, allocator := context.allocator, err_offset: ^int = nil) -> (prog: ^Sq_Program, err: Query_Error, msg: string) {
-	inner, errs := sq.compile(src, {max_depth = opts.max_depth, shadow_policy = opts.shadow_policy, implicit_mode = opts.implicit_mode}, allocator)
+sq_compile :: proc(src: string, opts := Sq_Compile_Options{}, allocator := context.allocator, err_offset: ^int = nil, err_span: ^Sq_Span = nil, err_file: ^string = nil, err_src: ^string = nil) -> (prog: ^Sq_Program, err: Query_Error, msg: string) {
+	inner, errs := sq.compile(src, {
+		max_depth     = opts.max_depth,
+		shadow_policy = opts.shadow_policy,
+		implicit_mode = opts.implicit_mode,
+		source_name   = opts.source_name,
+		resolver      = opts.resolver,
+	}, allocator)
 	if len(errs) > 0 {
 		first := errs[0]
-		if err_offset != nil {
-			err_offset^ = first.offset
+		if err_offset != nil { err_offset^ = first.offset }
+		if err_span != nil { err_span^ = first.span }
+		if err_file != nil && len(first.file) > 0 {
+			err_file^ = strings.clone(first.file, allocator)
+		}
+		if err_src != nil && len(first.source) > 0 {
+			err_src^ = strings.clone(first.source, allocator)
+		}
+		if err_offset != nil || err_span != nil || err_file != nil || err_src != nil {
 			out_msg := strings.clone(first.message, allocator)
 			sq.destroy_errors(errs, allocator)
 			return nil, .Bad_Option, out_msg
 		}
 		sb := strings.builder_make(allocator)
-		fmt.sbprintf(&sb, "%d:%d: %s", first.line, first.col, first.message)
+		if first.span.file_id > 0 && len(first.file) > 0 {
+			fmt.sbprintf(&sb, "%s:%d:%d: %s", first.file, first.line, first.col, first.message)
+		} else {
+			fmt.sbprintf(&sb, "%d:%d: %s", first.line, first.col, first.message)
+		}
 		sq.destroy_errors(errs, allocator)
 		return nil, .Bad_Option, strings.to_string(sb)
 	}
@@ -402,7 +434,7 @@ sq_eval :: proc(prog: ^Sq_Program, src: []u8, spec: Spec, emit: Query_Emit_Proc,
 	run_session_query(&s, {
 		plan = &prog.plan, spec = spec, eff_src = eff_src, merged_budget = merged_budget,
 		t_all = t_all, t_read = t_read, load_aux = true,
-		disable_direct_extra = opts.want_paths || opts.cancel != nil || opts.hooks.value_emit != nil,
+		disable_direct_extra = opts.want_paths || opts.hooks.value_emit != nil,
 		serial_eval = serial_eval, emit = {fn = emit, data = emit_ctx},
 	}, opts, allocator, &res)
 	return res
@@ -695,13 +727,13 @@ sq_rebase_chunk_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.
 	if doc.ext != nil && (doc.ext.origin.byte != 0 || doc.ext.origin.line != 0 || doc.ext.origin.col != 0) {
 		return doc
 	}
-	s := w.session
-	if s == nil { return doc }
+	orig_ctx := &w.sq_origin
+	if !orig_ctx.active { return doc }
 	full_src: []u8
-	if len(s.sq_exec_src) > 0 && meta.file_index == s.sq_exec_file_idx {
-		full_src = s.sq_exec_src
-	} else if meta.file_index >= 0 && meta.file_index < len(s.sq_exec_finputs) {
-		full_src = s.sq_exec_finputs[meta.file_index].src
+	if len(orig_ctx.src) > 0 && meta.file_index == orig_ctx.file_idx {
+		full_src = orig_ctx.src
+	} else if meta.file_index >= 0 && meta.file_index < len(orig_ctx.finputs) {
+		full_src = orig_ctx.finputs[meta.file_index].src
 	} else {
 		return doc
 	}
@@ -715,11 +747,11 @@ sq_rebase_chunk_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.
 	if chunk_byte == 0 { return doc }
 
 	orig: tape.Origin
-	if w.sq_chunk_gen == s.sq_exec_gen && w.sq_chunk_file_idx == meta.file_index &&
+	if w.sq_chunk_gen == orig_ctx.gen && w.sq_chunk_file_idx == meta.file_index &&
 	   w.sq_chunk_ptr == rawptr(raw_data(doc.src)) && w.sq_chunk_len == len(doc.src) {
 		orig = w.sq_chunk_origin
 	} else {
-		if w.sq_chunk_gen != s.sq_exec_gen || w.sq_chunk_file_idx != meta.file_index {
+		if w.sq_chunk_gen != orig_ctx.gen || w.sq_chunk_file_idx != meta.file_index {
 			tape.destroy_line_index(&w.sq_src_lines)
 		}
 		pl := tape.offset_place(full_src, &w.sq_src_lines, chunk_byte, 0, 1, w.alloc)
@@ -729,7 +761,7 @@ sq_rebase_chunk_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.
 			line = pl.line - 1 if pl.line > 0 else 0,
 			col  = pl.col - 1 if pl.col > 0 else 0,
 		}
-		w.sq_chunk_gen = s.sq_exec_gen
+		w.sq_chunk_gen = orig_ctx.gen
 		w.sq_chunk_file_idx = meta.file_index
 		w.sq_chunk_ptr = rawptr(raw_data(doc.src))
 		w.sq_chunk_len = len(doc.src)
@@ -749,7 +781,7 @@ eval_sq_with :: proc(w: ^Query_Worker, use_each: bool, doc: ^tape.Document, meta
 	s := w.session
 	doc_copy: tape.Document = ---
 	eff_doc := doc
-	if intrinsics.expect(s.sq_has_origin, false) {
+	if intrinsics.expect(w.sq_origin.active, false) {
 		eff_doc = sq_rebase_chunk_doc(w, doc, meta, &doc_copy)
 	}
 	inp, release_inp, oerr := open_worker_doc(w, eff_doc, meta, true)
@@ -777,7 +809,7 @@ sq_eval_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Re
 	s := w.session
 	doc_copy: tape.Document = ---
 	eff_doc := doc
-	if intrinsics.expect(s.sq_has_origin, false) {
+	if intrinsics.expect(w.sq_origin.active, false) {
 		eff_doc = sq_rebase_chunk_doc(w, doc, meta, &doc_copy)
 	}
 	inp, release_inp, oerr := open_worker_doc(w, eff_doc, meta, false)

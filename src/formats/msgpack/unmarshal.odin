@@ -47,7 +47,7 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 @(private = "file")
 unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	lax := opts.budget.steps != 0
-	if !lax && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM {
+	if _, rok := tape.runner_ready(opts.runner); rok && !lax && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM {
 		if opts.dups == .Refuse {
 			if unmarshal_parallel(src, target, T, S, true, read, opts, allocator) {
 				return nil

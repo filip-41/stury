@@ -2362,3 +2362,23 @@ sheet_write_wide_number_overflow_refused :: proc(t: ^testing.T) {
 		testing.expectf(t, sheet.validate(bin, sp, allocator = a) == nil, "%v finite .Wide validate failed", sp)
 	}
 }
+
+@(test)
+sheet_edit_bad_reorder_refused :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	zb := write_json_sheet(t, `[{"a":1,"b":2},{"a":3,"b":4}]`, .Xlsx)
+	defer delete(zb)
+	doc, berr := sheet.build(zb, .Xlsx)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&doc)
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &doc), nil)
+	defer edit.destroy(&ov)
+	rh, herr := edit.handle_for_base(&ov, tape.ROOT)
+	testing.expect_value(t, herr, nil)
+	testing.expect_value(t, edit.reorder(&ov, rh, {0, 0}), nil)
+	cm_res, cerr := sheet.commit(&ov, .Xlsx)
+	defer edit.destroy_commit_result(&cm_res)
+	ref, is_ref := cerr.(edit.Refusal)
+	testing.expectf(t, is_ref && ref.kind == .Bad_Order, "expected Refused{.Bad_Order}, got %v", cerr)
+}

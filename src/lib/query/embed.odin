@@ -281,6 +281,7 @@ embed_lang_from_tag :: proc "contextless" (tag: string, case_insensitive := fals
 	   eq(tag, "csv", true) || eq(tag, "tsv", true) || eq(tag, "cbor", true) ||
 	   eq(tag, "msgpack", true) || eq(tag, "parquet", true) || eq(tag, "arrow", true) ||
 	   eq(tag, "dotenv", true) || eq(tag, "hcl", true) || eq(tag, "ini", true) ||
+	   eq(tag, "properties", true) || eq(tag, "lua", true) ||
 	   eq(tag, "xlsx", true) || eq(tag, "ods", true) {
 		return .Jq, true, false
 	}

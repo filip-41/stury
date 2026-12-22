@@ -31,43 +31,56 @@ is_html_ci_attr :: #force_no_inline proc "contextless" (name: string) -> bool {
 	return false
 }
 
+// Resolves `xmlns:<pfx>` in scope at frame `f`. Returns `found = true` with `uri = ""` when explicitly undeclared.
+@(private)
+lookup_xmlns_in_scope :: proc(m: ^Matcher, f: i32, pfx: string, vbuf: []u8) -> (uri: string, found: bool) {
+	if len(m.doc.facts) == 0 {
+		return "", false
+	}
+	nbuf: [64]u8 = ---
+	for g := f; g >= 0; g = m.frames[g].parent {
+		if !take_step(m) {
+			return "", false
+		}
+		for fact in tape.facts_of(m.doc, m.frames[g].value) {
+			if !take_step(m) {
+				return "", false
+			}
+			if fact.kind != .Attribute {
+				continue
+			}
+			name, val := tape.attribute(m.doc, fact)
+			ns_name, nok := read_node_string(m, name, nbuf[:])
+			if !nok {
+				return "", false
+			}
+			if ns_pfx, ok := tape.xmlns_prefix(ns_name); ok && ns_pfx == pfx {
+				val_s, vok := read_node_string(m, val, vbuf)
+				if !vok {
+					return "", false
+				}
+				return val_s, true
+			}
+		}
+	}
+	return "", false
+}
+
 // Resolves attribute prefix `pfx` in scope at frame `f` against `want_uri`.
 @(private = "file")
 attr_ns_matches :: proc(m: ^Matcher, f: i32, pfx, want_uri: string) -> (matched, resolved: bool) {
 	if pfx == "xml" {
 		return want_uri == tape.XML_NAMESPACE, true
 	}
-	if len(m.doc.facts) > 0 {
-		nbuf: [64]u8 = ---
-		vbuf: [256]u8 = ---
-		for g := f; g >= 0; g = m.frames[g].parent {
-			if !take_step(m) {
-				return false, false
-			}
-			for fact in tape.facts_of(m.doc, m.frames[g].value) {
-				if !take_step(m) {
-					return false, false
-				}
-				if fact.kind != .Attribute {
-					continue
-				}
-				name, val := tape.attribute(m.doc, fact)
-				ns_name, nok := read_node_string(m, name, nbuf[:])
-				if !nok {
-					return false, false
-				}
-				if ns_pfx, ok := tape.xmlns_prefix(ns_name); ok && ns_pfx == pfx {
-					val_s, vok := read_node_string(m, val, vbuf[:])
-					if !vok {
-						return false, false
-					}
-					if len(val_s) == 0 {
-						return false, true
-					}
-					return val_s == want_uri, true
-				}
-			}
+	vbuf: [256]u8 = ---
+	if val_s, found := lookup_xmlns_in_scope(m, f, pfx, vbuf[:]); found {
+		if len(val_s) == 0 {
+			return false, true
 		}
+		return val_s == want_uri, true
+	}
+	if m.err != nil {
+		return false, false
 	}
 	if pfx == "xlink" && frame_known_ns(m, m.frames[f]) != 0 {
 		return want_uri == tape.XLINK_NAMESPACE, true
@@ -91,26 +104,57 @@ attr_name_matches_ns :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32, fold
 	if len(apfx) == 0 {
 		return false
 	}
+	apfx_buf: [64]u8 = ---
+	apfx_heap: []u8
+	defer delete(apfx_heap, m.scratch.allocator)
+	if name_in_scratch {
+		if len(apfx) <= len(apfx_buf) {
+			copy(apfx_buf[:], apfx)
+			apfx = string(apfx_buf[:len(apfx)])
+		} else {
+			var_buf, aerr := make([]u8, len(apfx), m.scratch.allocator)
+			if aerr != nil {
+				m.err = aerr
+				return false
+			}
+			apfx_heap = var_buf
+			copy(apfx_heap, apfx)
+			apfx = string(apfx_heap)
+		}
+	}
 	want_pfx := text(m, t.list)
-	if want_uri, has_uri := resolve_selector_ns(want_pfx); has_uri {
-		apfx_buf: [64]u8 = ---
-		apfx_heap: []u8
-		defer delete(apfx_heap, m.scratch.allocator)
-		if name_in_scratch {
-			if len(apfx) <= len(apfx_buf) {
-				copy(apfx_buf[:], apfx)
-				apfx = string(apfx_buf[:len(apfx)])
-			} else {
-				var_buf, aerr := make([]u8, len(apfx), m.scratch.allocator)
-				if aerr != nil {
-					m.err = aerr
+	want_uri := ""
+	has_uri := false
+	want_vbuf: [256]u8 = ---
+	want_heap: []u8
+	defer delete(want_heap, m.scratch.allocator)
+	if want_pfx == "xml" {
+		want_uri, has_uri = tape.XML_NAMESPACE, true
+	} else {
+		if uri, found := lookup_xmlns_in_scope(m, f, want_pfx, want_vbuf[:]); found {
+			if len(uri) == 0 {
+				return false
+			}
+			if raw_data(uri) != raw_data(want_vbuf[:]) {
+				wb, werr := make([]u8, len(uri), m.scratch.allocator)
+				if werr != nil {
+					m.err = werr
 					return false
 				}
-				apfx_heap = var_buf
-				copy(apfx_heap, apfx)
-				apfx = string(apfx_heap)
+				want_heap = wb
+				copy(want_heap, uri)
+				want_uri = string(want_heap)
+			} else {
+				want_uri = uri
 			}
+			has_uri = true
+		} else if m.err != nil {
+			return false
+		} else {
+			want_uri, has_uri = resolve_selector_ns(want_pfx)
 		}
+	}
+	if has_uri {
 		matched, resolved := attr_ns_matches(m, f, apfx, want_uri)
 		if m.err != nil {
 			return false

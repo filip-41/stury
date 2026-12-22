@@ -117,8 +117,9 @@ handle_fmt :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"tab" and positive "indent" cannot be combined with ndjson output`, alloc = alloc)
 			return
 		}
-		if te.family == .Dotenv && (tab || (has_indent && indent > 0)) {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"tab" and positive "indent" cannot be combined with dotenv output`, alloc = alloc)
+		if (te.family == .Dotenv || te.family == .Properties) && (tab || (has_indent && indent > 0)) {
+			msg := `"tab" and positive "indent" cannot be combined with dotenv output` if te.family == .Dotenv else `"tab" and positive "indent" cannot be combined with properties output`
+			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
 			return
 		}
 	}

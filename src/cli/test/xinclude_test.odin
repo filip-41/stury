@@ -87,4 +87,21 @@ xinclude_entities_percent_decoding_and_fragment_rejection :: proc(t: ^testing.T)
 		testing.expectf(t, rf.code != 0, "expected fragment href %q to fail", frag_href)
 		testing.expectf(t, !strings.contains(rf.stdout, "SWALLOWED"), "fallback swallowed fragment %q: %s", frag_href, rf.stdout)
 	}
+
+	// 5. `--where --xinclude` maps included elements to the included file/line and root elements to the root file/line.
+	{
+		inc_f := write_tmp_str(t, box, "inc_where.xml", "<part>\n  <val>hit</val>\n</part>\n"); defer delete(inc_f)
+		root_f := write_tmp_str(t, box, "root_where.xml",
+			"<root xmlns:xi=\"http://www.w3.org/2001/XInclude\">\n" +
+			"  <xi:include href=\"inc_where.xml\"/>\n" +
+			"  <tail>ok</tail>\n" +
+			"</root>\n",
+		); defer delete(root_f)
+		rw := invoke({"--xinclude", "--xinclude-base", box, "--where", "-c", ".root.part.val", root_f}); defer run_out_destroy(&rw)
+		testing.expect_value(t, rw.code, 0)
+		testing.expectf(t, strings.contains(rw.stdout, "inc_where.xml:2:"), "expected inc_where.xml:2: in %q", rw.stdout)
+		rt := invoke({"--xinclude", "--xinclude-base", box, "--where", "-c", ".root.tail", root_f}); defer run_out_destroy(&rt)
+		testing.expect_value(t, rt.code, 0)
+		testing.expectf(t, strings.contains(rt.stdout, "root_where.xml:3:"), "expected root_where.xml:3: in %q", rt.stdout)
+	}
 }

@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:os"
+import "core:slice"
 import "core:sync"
 import "core:time"
 import "stury:engine"
@@ -200,9 +201,53 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 	if ex.tw != nil {
 		code = finish_tab_writer(w, osink, stderr_w, alloc)
 	}
-	if flush_render && code == EXIT_OK && sh != nil && sh.o != nil && sh.o.sql && len(sh.static_tab_header) > 0 && sh.cfg != nil && sh.cfg.to_tabular && !sh.o.dsv_out.no_header && osink.total_written == 0 && !sh.static_tab_sink.header_emitted {
+	if flush_render && code == EXIT_OK && sh != nil && sh.o != nil && sh.o.sql && len(sh.static_tab_cols) > 0 && sh.cfg != nil && sh.cfg.to_tabular && !sh.o.dsv_out.no_header && osink.total_written == 0 && !sh.static_tab_sink.header_emitted {
 		sh.static_tab_sink.header_emitted = true
-		out_stream_write(osink, sh.static_tab_header)
+		if len(sh.static_tab_header) > 0 {
+			out_stream_write(osink, sh.static_tab_header)
+		} else {
+			delim := sh.o.dsv_out.delimiter
+			if delim == 0 {
+				if te, tok := engine.entry_of_spec(sh.cfg.to_spec); tok && te.id == .Tsv {
+					delim = '\t'
+				} else {
+					delim = ','
+				}
+			}
+			cols_buf := sh.static_tab_cols
+			sorted_cols: []string
+			if sh.o.sort_keys && len(cols_buf) > 1 {
+				if sc, serr := make([]string, len(cols_buf), alloc); serr == nil {
+					copy(sc, cols_buf)
+					slice.sort(sc)
+					sorted_cols = sc
+					cols_buf = sorted_cols
+				}
+			}
+			defer delete(sorted_cols, alloc)
+			hbuf := make([dynamic]u8, 0, 64, alloc)
+			defer delete(hbuf)
+			hok := true
+			for cname, ci in cols_buf {
+				if ci > 0 {
+					if _, aerr := append(&hbuf, delim); aerr != nil { hok = false; break }
+				}
+				if cerr := engine.append_dsv_cell_text(&hbuf, cname, delim, is_hdr = true, at_start = ci == 0); cerr != nil {
+					hok = false
+					break
+				}
+			}
+			if hok {
+				if sh.o.dsv_out.crlf {
+					if _, aerr := append(&hbuf, '\r'); aerr != nil { hok = false }
+				}
+				if hok {
+					if _, aerr := append(&hbuf, '\n'); aerr == nil {
+						out_stream_write(osink, hbuf[:])
+					}
+				}
+			}
+		}
 	}
 	emitted_rtw_rows := ex.rtw != nil && ex.rtw.count > 0
 	if ex.rtw != nil {
@@ -217,22 +262,13 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		free(ex.rtw, ra)
 		ex.rtw = nil
 	}
-	if flush_render && code == EXIT_OK && !emitted_rtw_rows && sh != nil && sh.o != nil && sh.o.sql && sh.cfg != nil && sh.cfg.to_render == .Table && len(sh.static_tab_cols) > 0 && osink.total_written == 0 && !sh.o.dsv_out.no_header {
-		hbuf := make([dynamic]u8, 0, 128, alloc)
-		defer delete(hbuf)
-		for cname, ci in sh.static_tab_cols {
-			if ci > 0 { append(&hbuf, "  ") }
-			append(&hbuf, cname)
+	if flush_render && code == EXIT_OK && !emitted_rtw_rows && sh != nil && sh.o != nil && sh.o.sql && sh.cfg != nil && (sh.cfg.to_render == .Table || sh.cfg.to_render == .Markdown) && len(sh.static_tab_cols) > 0 && osink.total_written == 0 {
+		rmode: engine.Render_Mode = .Markdown if sh.cfg.to_render == .Markdown else .Table
+		ropts := cli_render_opts(sh.o)
+		if rerr := engine.render_empty_header_to(out_stream_writer(osink), sh.static_tab_cols, rmode, ropts, alloc); rerr != nil {
+			rcode := report_writer_end_err(rerr, osink, stderr_w, alloc, sh = sh)
+			if rcode != EXIT_OK && code == EXIT_OK { code = rcode }
 		}
-		append(&hbuf, '\n')
-		if !sh.o.compact {
-			for cname, ci in sh.static_tab_cols {
-				if ci > 0 { append(&hbuf, "  ") }
-				for _ in 0 ..< max(len(cname), 1) { append(&hbuf, '-') }
-			}
-			append(&hbuf, '\n')
-		}
-		out_stream_write(osink, hbuf[:])
 	}
 	if flush_columnar {
 		flush_col := flush_render && (sh == nil || sync.atomic_load(&sh.had_any_err) == 0)
@@ -248,7 +284,13 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		if ex.cw != nil {
 			ca := ex.cw.allocator if ex.cw.allocator.procedure != nil else alloc
 			if flush_col {
-				cerr, cmsg, schema_fail := columnar_writer_end(ex.cw, stderr_w)
+				empty_cols: []string
+				sort_k := false
+				if sh != nil && sh.o != nil && sh.o.sql && len(sh.static_tab_cols) > 0 {
+					empty_cols = sh.static_tab_cols
+					sort_k = sh.o.sort_keys
+				}
+				cerr, cmsg, schema_fail := columnar_writer_end(ex.cw, stderr_w, empty_cols, sort_k)
 				if schema_fail {
 					if sh != nil { rctx_set_abort_output(sh.rctx) }
 					if code == EXIT_OK { code = EXIT_FALSY }

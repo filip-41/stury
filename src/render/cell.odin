@@ -306,7 +306,7 @@ find_escape_byte :: #force_inline proc "contextless" (p: [^]u8, n: int, $MD: boo
 }
 
 // Appends `raw` escaped for `mode` into `dst` and returns its terminal display width.
-@(private = "file", require_results)
+@(private, require_results)
 append_escaped :: proc(dst: ^[dynamic]u8, raw: []u8, mode: Mode) -> (width: int, err: runtime.Allocator_Error) {
 	n := len(raw)
 	if n == 0 {

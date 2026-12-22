@@ -184,7 +184,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 		eff_xml_desc = xd
 	}
 	ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
-	eff_fr := fr if (file_o.records && fr == .Single) else (promote_single_framing(se, fr) if ok_e else fr)
+	eff_fr := fr if (file_o.records && fr == .Single && (!ok_e || se.family != .Yaml || !yaml_has_multiple_docs(src, sp, ro, alloc))) else (promote_single_framing(se, fr) if ok_e else fr)
 	no_snip := len(file_o.redact_paths) > 0
 	if ok_e && !se.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		it, ok := rec_loop_open(src, sp, eff_fr, ro, file_o.skip_bad, display, stderr_w, alloc, no_snippet = no_snip)
@@ -356,7 +356,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		defer if !fast_exit { schema.destroy(sc) }
 
 		if o.schema_verb == .Sample {
-			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid, format_assert = o.format_assert, comments = o.comments}
+			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, depth = o.sample_depth, invalid = o.invalid, format_assert = o.format_assert, comments = o.comments}
 			to_is_yaml := false
 			if o.has_to && o.to_render == .None {
 				if te, tok := engine.entry_of_spec(o.to_spec); tok {

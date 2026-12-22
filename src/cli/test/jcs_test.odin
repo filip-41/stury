@@ -157,4 +157,33 @@ cli_jcs_check_rejects_and_option_guards :: proc(t: ^testing.T) {
 	testing.expect_value(t, r_comp.code, 0)
 	testing.expect(t, strings.contains(r_comp.stdout, "json:jcs"))
 	testing.expect(t, strings.contains(r_comp.stdout, "--canonical-jcs"))
+	testing.expect(t, strings.contains(r_comp.stdout, "--warn"))
+}
+
+@(test)
+cli_check_html_warn_mode :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	bad_html := `<div><p>unclosed</span>`
+	// Default strict check exits non-zero.
+	r_strict := invoke({"check", "--from", "html"}, transmute([]u8)bad_html)
+	defer run_out_destroy(&r_strict)
+	testing.expect(t, r_strict.code != 0)
+
+	// `--warn` exits 0 and emits warnings to stderr.
+	r_warn := invoke({"check", "--warn", "--from", "html"}, transmute([]u8)bad_html)
+	defer run_out_destroy(&r_warn)
+	testing.expect_value(t, r_warn.code, 0)
+	testing.expect(t, strings.contains(r_warn.stderr, "warning"), r_warn.stderr)
+
+	// `--warn --from html:fragment --report json` exits 0 with warning findings.
+	r_rep := invoke({"check", "--warn", "--from", "html:fragment", "--report", "json"}, transmute([]u8)bad_html)
+	defer run_out_destroy(&r_rep)
+	testing.expect_value(t, r_rep.code, 0)
+	testing.expect(t, strings.contains(r_rep.stdout, `"severity": "warning"`), r_rep.stdout)
+
+	// `--warn` outside `check` is a usage error.
+	r_bad := invoke({"fmt", "--warn"}, transmute([]u8)string(`{}`))
+	defer run_out_destroy(&r_bad)
+	testing.expect_value(t, r_bad.code, 2)
 }

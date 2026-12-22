@@ -194,11 +194,9 @@ validate_format_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, raw_fmt: st
 	}
 	sp, fr, ok := parse_format(raw_fmt)
 	if !ok {
-		if sug := suggest_format(raw_fmt, false); sug != "" {
-			print_config_error_field(lc, base_ptr, field, "unknown format %q; did you mean %q?", raw_fmt, sug)
-		} else {
-			print_config_error_field(lc, base_ptr, field, "unknown format %q", raw_fmt)
-		}
+		msg := unknown_format_err(raw_fmt, lc.alloc)
+		print_config_error_field(lc, base_ptr, field, "%s", msg)
+		delete(msg, lc.alloc)
 		return nil, .Single, false
 	}
 	return sp, fr, true

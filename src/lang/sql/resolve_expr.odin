@@ -388,7 +388,7 @@ resolve_expr :: proc(
 		return
 	}
 	switch e.kind {
-	case .Literal:
+	case .Literal, .Interval:
 	case .Param:
 		record_ref_var(a, e.param_name)
 	case .Path:

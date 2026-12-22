@@ -10,14 +10,16 @@ import "stury:formats/dotenv"
 import "stury:formats/hcl"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
 import "stury:formats/msgpack"
+import "stury:formats/properties"
 import "stury:formats/toml"
 import "stury:formats/xml"
 import "stury:formats/yaml"
 
 @(private = "file")
 spec_of_idx :: proc "contextless" (idx: u8) -> (engine.Spec, bool) {
-	switch idx % 11 {
+	switch idx % 13 {
 	case 0:  return json.Spec.Json, false
 	case 1:  return json.Spec.Jsonc, false
 	case 2:  return json.Spec.Json5, false
@@ -29,6 +31,8 @@ spec_of_idx :: proc "contextless" (idx: u8) -> (engine.Spec, bool) {
 	case 8:  return dotenv.Spec.Dotenv, false
 	case 9:  return cbor.Spec.Cbor, true
 	case 10: return msgpack.Spec.Msgpack, true
+	case 11: return properties.Spec.Properties, false
+	case 12: return lua.Spec.Lua, false
 	}
 	return json.Spec.Json, false
 }

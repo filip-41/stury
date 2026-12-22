@@ -788,6 +788,12 @@ tree_walk_value :: proc(wc: ^Tree_Walk_Ctx, v: query.Value) -> (bool, query.Stat
 					}
 				}
 			}
+		} else if wc.pat.kind == .Peg {
+			if _, peg_idx, ok := pattern_marker_decode(wc.pat_val); ok {
+				hit, hst = peg_match_compiled(ctx, peg_idx, v, nil, false, &caps, wc.st.rule)
+			} else {
+				hit, hst = match_pattern_value(ctx, wc.pat_val, v, &caps)
+			}
 		} else {
 			hit, hst = match_pattern_value(ctx, wc.pat_val, v, &caps)
 		}

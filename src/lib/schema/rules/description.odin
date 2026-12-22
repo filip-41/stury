@@ -399,6 +399,7 @@ Member :: struct {
 	name:                    string,
 	node:                    Node_Index,
 	required, only_required: bool,
+	ns_qualified:            bool,
 }
 
 when size_of(int) == 8 {

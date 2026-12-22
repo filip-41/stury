@@ -23,7 +23,8 @@ eval_record_batch_parallel :: proc(
 	base_rec_idx := u64(0),
 ) -> Exec_Result {
 	n := len(out_recs)
-	threads := opts.runner.threads if (opts.runner != nil && opts.runner.threads > 0) else 0
+	threads, rok := tape.runner_ready(opts.runner)
+	if !rok { threads = 0 }
 	nw := min(n, threads + 1)
 	slots, serr := coarse_slots_make(nw, opts.allocator, {})
 	if serr != nil {

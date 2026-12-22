@@ -29,6 +29,7 @@ _PRUNED_TARGETS: set[str] = set()
 _CLI_GENERATED_SEEDS: dict[str, set[str]] = {
     "parquet": {"01_valid_parquet.seed"},
     "arrow": {"02_valid_arrow_file.seed", "03_valid_arrow_stream.seed"},
+    "bstury": {"02_cli_json.seed", "03_cli_csv.seed"},
     "schema_json": {"30_cli_sample_valid_00.seed", "30_cli_sample_valid_01.seed", "31_cli_sample_invalid_00.seed", "31_cli_sample_invalid_01.seed"},
     "schema_ops": {"30_cli_infer_sample_00.seed", "30_cli_infer_sample_01.seed", "31_cli_diff_witness_00.seed", "31_cli_diff_witness_01.seed"},
 }
@@ -269,6 +270,9 @@ def seed_codecs_and_formats() -> None:
 
     write_seed("ini", "00_basic.seed", b"\x00# cfg\n[server]\nhost = localhost\nport = 8080\n; note\n")
     write_seed("dotenv", "00_basic.seed", b'\x00# env\nexport APP="stury"\nPORT=8080\nRAW=\'a\\nb\'\n')
+    write_seed("properties", "00_basic.seed", b"\x00! app\nserver.host = localhost\nport: 8080\nflag\nmsg = hi \\\n  world\\u0021\n")
+    write_seed("lua", "00_table.seed", b"\x00-- cfg\nreturn {\n  host = 'localhost',\n  port = 0x1f90,\n  tags = { 'a', 'b' },\n  s = [[hello]],\n}\n")
+    write_seed("lua", "01_assign.seed", b"\x00host = 'localhost'\nport = 8080;\n")
 
     # Codecs & Formats Dictionaries
     write_dict("json", [b"null", b"true", b"false", b"NaN", b"Infinity", b"-Infinity", b"\\u0000", b"\\uD800", b"\\uDC00", b"//", b"/*", b"*/", b"0x", b"1e309", b"-0"])
@@ -280,6 +284,8 @@ def seed_codecs_and_formats() -> None:
     write_dict("dsv", [b",", b"\t", b"\r\n", b'""', b"#", b"true", b"false", b"null", b"1.5"])
     write_dict("ini", [b"[", b"]", b"=", b":", b";", b"#", b"\\", b'"', b"'", b"\r\n"])
     write_dict("dotenv", [b"export ", b"=", b"#", b'"', b"'", b"`", b"${", b"\\n", b"\\r", b"\r\n"])
+    write_dict("properties", [b"=", b":", b"#", b"!", b"\\", b"\\u00e9", b"\\uD83D\\uDE00", b"\\n", b"\\r", b"\\t", b"\\f", b"\\\n", b"\\\r\n", b"\r\n"])
+    write_dict("lua", [b"return ", b"{", b"}", b"[", b"]", b"=", b",", b";", b"--", b"--[[", b"]]", b"[=[", b"]=]", b"nil", b"true", b"false", b"0x", b"0x1.8p1", b"\\u{1F600}", b"\\x41", b"\\z", b"local ", b"function", b"#!/usr/bin/env lua\n"])
     write_dict("cbor", [b"\xbf", b"\x9f", b"\xff", b"\xf5", b"\xf6", b"\xf9", b"\xfa", b"\xfb", b"\xc0", b"\xc1", b"\xc2", b"\xc3", b"\xd9\xd9\xf7"])
     write_dict("msgpack", [b"\xc0", b"\xc2", b"\xc3", b"\xc4", b"\xc7", b"\xca", b"\xcb", b"\xcc", b"\xd4", b"\xd9", b"\xdc", b"\xde"])
     write_dict("encoding", [b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff", b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xd8\x00\xdc\x00", b"\x80", b"\xff"])
@@ -757,9 +763,45 @@ def seed_merge() -> None:
     )
 
 
+def seed_bstury(cli: pathlib.Path | None) -> None:
+    bp = _preserve("bstury", cli)
+    # Round-trip seeds: JSON (flag 0x01) and inferred CSV with zstd (flag 0x0f).
+    write_seed("bstury", "00_json_rt.seed", b'\x01{"id":1,"name":"ada","scores":[1,2,3],"ok":true}', preserve=bp)
+    write_seed("bstury", "01_csv_rt.seed", b"\x0fid,name,score\n1,ada,9.5\n2,grace,10\n", preserve=bp)
+    # Hostile header seeds exercising BSTR magic dispatch.
+    write_seed("bstury", "10_bad_header.seed", b"\x00BSTR\x02\x00\x00\x00" + b"\x00" * 56, preserve=bp)
+    write_dict("bstury", [
+        b"BSTR",
+        b"\x02\x00",
+        b"\x28\xb5\x2f\xfd",
+        b'{"id":1}',
+        b"id,name\n1,a\n",
+        b"null",
+        b"true",
+        b"false",
+    ])
+    if cli is None:
+        return
+    with tempfile.TemporaryDirectory(prefix="stury-bstr-seed-") as tmp_str:
+        tmp = pathlib.Path(tmp_str)
+        j_in = tmp / "in.json"
+        j_out = tmp / "out.bstury"
+        j_in.write_bytes(b'{"id":42,"name":"ada","tags":["a","b"],"nested":{"ok":true}}\n')
+        r1 = subprocess.run([str(cli), "fmt", "--to", "bstury", "-o", str(j_out), str(j_in)], capture_output=True)
+        if r1.returncode == 0 and j_out.is_file():
+            write_seed("bstury", "02_cli_json.seed", b"\x00" + j_out.read_bytes())
+        c_in = tmp / "in.csv"
+        c_out = tmp / "table.bstury"
+        c_in.write_bytes(b"id,name,score\n1,ada,9.5\n2,bob,4.0\n3,grace,10.0\n")
+        r2 = subprocess.run([str(cli), "fmt", "--infer", "--to", "bstury", "-o", str(c_out), str(c_in)], capture_output=True)
+        if r2.returncode == 0 and c_out.is_file():
+            write_seed("bstury", "03_cli_csv.seed", b"\x02" + c_out.read_bytes())
+
+
 if __name__ == "__main__":
     seed_codecs_and_formats()
     cli = _find_stury_cli()
+    seed_bstury(cli)
     seed_ops_query_schema(cli)
     seed_merge()
     seed_runtime()

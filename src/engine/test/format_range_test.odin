@@ -8,6 +8,8 @@ import "stury:formats/cbor"
 import "stury:formats/hcl"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
+import "stury:formats/properties"
 import "stury:formats/toml"
 import "stury:formats/xml"
 import "stury:formats/yaml"
@@ -522,4 +524,49 @@ format_range_yaml_colonless_implicit_null :: proc(t: ^testing.T) {
 	// Entries with an explicit `:` still format cleanly (and match pre-existing behavior).
 	expect_range_fmt(t, yaml.Spec.Yaml_1_2, "{a: }\n", {1, 1, 1, 6}, "{a: null}\n", alloc = a)
 	expect_range_fmt(t, yaml.Spec.Yaml_1_2, "a:\n", {1, 1, 1, 3}, "a:\n", alloc = a)
+}
+
+@(test)
+format_range_properties_and_lua :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	ta: mem.Tracking_Allocator
+	a := tracking_init(&ta)
+	defer tracking_done(t, &ta)
+
+	// Properties: formats only the selected line, leaving untouched siblings verbatim.
+	expect_range_fmt(
+		t,
+		properties.Spec.Properties,
+		"keep   =   1\nfmt :  hello\ntail = 2\n",
+		{2, 1, 2, 13},
+		"keep   =   1\nfmt=hello\ntail = 2\n",
+		alloc = a,
+	)
+
+	// Lua: value splice strips `return `, aligns `=`, preserves single quotes, and applies trailing commas.
+	expect_range_fmt(
+		t,
+		lua.Spec.Lua,
+		"return {\n  keep = 'alpha',\n  other = 'beta',\n  list = {\n    1,\n    2,\n  },\n  fmt={a=1,b=\"hi\"},\n}\n",
+		{8, 1, 8, 19},
+		"return {\n  keep = 'alpha',\n  other = 'beta',\n  list = {\n    1,\n    2,\n  },\n  fmt = {a = 1, b = 'hi'},\n}\n",
+		alloc = a,
+	)
+	expect_range_fmt(
+		t,
+		lua.Spec.Lua,
+		"return {\n  keep = 'alpha',\n  other = 'beta',\n  list = {\n    1,\n    2,\n  },\n  fmt={\n    a=1,\n    b=\"hi\"\n  },\n}\n",
+		{8, 1, 11, 4},
+		"return {\n  keep = 'alpha',\n  other = 'beta',\n  list = {\n    1,\n    2,\n  },\n  fmt = {\n    a = 1,\n    b = 'hi',\n  },\n}\n",
+		alloc = a,
+	)
+	expect_range_fmt(
+		t,
+		lua.Spec.Lua,
+		"return {\n  host    = 'localhost',\n  port=8080,\n  timeout = 30,\n}\n",
+		{3, 1, 3, 12},
+		"return {\n  host    = 'localhost',\n  port    = 8080,\n  timeout = 30,\n}\n",
+		alloc = a,
+	)
 }

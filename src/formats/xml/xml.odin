@@ -66,7 +66,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, a
 		if opts.pieces != nil {
 			return validate_pieces(src, .Xml, opts, allocator)
 		}
-		if opts.runner != nil && opts.runner.threads > 0 && len(src) >= tape.PARALLEL_FROM && opts.budget.steps == 0 && opts.budget.nodes == 0 && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
+		if _, rok := tape.runner_ready(opts.runner); rok && len(src) >= tape.PARALLEL_FROM && opts.budget.steps == 0 && opts.budget.nodes == 0 && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
 			return validate_parallel(src, opts, allocator)
 		}
 		if tape.read_lax(opts) {
@@ -94,7 +94,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allo
 		err: tape.Error
 		if opts.pieces != nil {
 			doc, err = build_pieces(src, .Xml, opts, allocator)
-		} else if opts.runner != nil && opts.runner.threads > 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
+		} else if _, rok := tape.runner_ready(opts.runner); rok && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
 			doc, err = build_parallel(src, .Xml, opts, allocator)
 		} else if tape.read_lax(opts) {
 			doc, err = build_as(src, .Xml, true, opts, allocator)

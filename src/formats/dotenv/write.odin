@@ -36,16 +36,6 @@ write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> write.Error
 	return write.check_options(spec, u8(max(Spec)), opts, {.Sort_Keys, .Ascii, .Node})
 }
 
-@(private = "file")
-Member_Item :: struct {
-	val_node: tape.Node_Index,
-	name:     string,
-	buf_lo:   u32,
-	buf_n:    u32,
-	buffered: bool,
-	exported: bool,
-}
-
 @(private)
 write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
 	if e := write_check(spec, opts); e != nil {
@@ -73,7 +63,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	styled := .Style in doc.present
 	has_comments := doc.present & tape.COMMENTS != {}
 
-	if styled && doc.format == &FORMATS[.Dotenv] && !opts.sort_keys && .Held not_in doc.flags && .Tolerated not_in doc.flags && !has_comments {
+	if styled && doc.format == &FORMATS[.Dotenv] && !opts.sort_keys && doc.flags & {.Held, .Tolerated, .Synthetic_Src} == {} && !has_comments {
 		if err := write_dotenv_fast(&w, out, root, opts.ascii); err != nil {
 			return {}, err
 		}
@@ -231,7 +221,6 @@ write_unsorted_tabular :: proc(
 	ascii, styled, has_comments: bool,
 	allocator: runtime.Allocator,
 ) -> write.Error {
-	doc := w.doc
 	key_buf: [dynamic]u8
 	defer delete(key_buf)
 
@@ -240,32 +229,14 @@ write_unsorted_tabular :: proc(
 		if q != .Found {
 			break
 		}
-		kname: string
-		kok: bool
-		ref_node := kn if kn != tape.NO_NODE else root
-		if kn == tape.NO_NODE {
-			kname, kok = write.text_of_token(w, tape.cell_key(w.reader, c^))
-		} else {
-			if doc.nodes[kn].kind > .Plain {
-				return write.Refused{kn, .No_Spelling}
-			}
-			kname, kok = write.text_of(w, kn)
-		}
-		if !kok {
-			return w.err if w.err != nil else write.Refused{ref_node, .No_Spelling}
+		kname, ref_node, kerr := config.read_table_key(w, c^, kn, root)
+		if kerr != nil {
+			return kerr
 		}
 		if !is_valid_key(kname) {
 			return write.Refused{ref_node, .No_Spelling}
 		}
-		safe_key := kname
-		if write.in_scratch(w, kname) {
-			if key_buf.allocator.procedure == nil {
-				key_buf.allocator = allocator
-			}
-			clear(&key_buf)
-			append(&key_buf, kname) or_return
-			safe_key = string(key_buf[:])
-		}
+		safe_key := config.copy_scratch_key(w, &key_buf, kname, allocator) or_return
 		write_member(w, out, safe_key, vn, ascii, styled, has_comments) or_return
 	}
 	return nil
@@ -310,15 +281,7 @@ write_unsorted :: proc(
 			return write.Refused{k, .No_Spelling}
 		}
 		// Copy out of `w.scratch` if decoded so `write_member` cannot clobber `safe_key`.
-		safe_key := kname
-		if write.in_scratch(w, kname) {
-			if key_buf.allocator.procedure == nil {
-				key_buf.allocator = allocator
-			}
-			clear(&key_buf)
-			append(&key_buf, kname) or_return
-			safe_key = string(key_buf[:])
-		}
+		safe_key := config.copy_scratch_key(w, &key_buf, kname, allocator) or_return
 		is_export := doc.format == &FORMATS[.Dotenv] && (kn.spelling & SPELLING_EXPORT) != 0
 		write_member(w, out, safe_key, val, ascii, styled, has_comments, is_export) or_return
 		k = tape.node_after(doc, val)
@@ -340,29 +303,16 @@ write_sorted :: proc(
 	if n < 0 {
 		n = int(rn.n) / 2
 	}
-	items := make([dynamic]Member_Item, 0, max(n, 0), allocator) or_return
+	items := make([dynamic]config.Member_Item, 0, max(n, 0), allocator) or_return
 	defer delete(items)
 	key_buf: [dynamic]u8
 	defer delete(key_buf)
 
-	add_member :: proc(w: ^write.Tree, items: ^[dynamic]Member_Item, key_buf: ^[dynamic]u8, vn, ref_node: tape.Node_Index, kname: string, exported: bool, allocator: runtime.Allocator) -> write.Error {
+	add_member :: proc(w: ^write.Tree, items: ^[dynamic]config.Member_Item, key_buf: ^[dynamic]u8, vn, ref_node: tape.Node_Index, kname: string, exported: bool, allocator: runtime.Allocator) -> write.Error {
 		if !is_valid_key(kname) {
 			return write.Refused{ref_node, .No_Spelling}
 		}
-		item := Member_Item{val_node = vn, exported = exported}
-		if write.in_scratch(w, kname) {
-			if key_buf.allocator.procedure == nil {
-				key_buf.allocator = allocator
-			}
-			item.buf_lo = u32(len(key_buf^))
-			item.buf_n = u32(len(kname))
-			item.buffered = true
-			append(key_buf, kname) or_return
-		} else {
-			item.name = kname
-		}
-		append(items, item) or_return
-		return nil
+		return config.push_member_item(w, items, key_buf, vn, kname, allocator, exported)
 	}
 
 	listed := false
@@ -379,19 +329,9 @@ write_sorted :: proc(
 				if q != .Found {
 					break
 				}
-				ref_node := kn if kn != tape.NO_NODE else root
-				kname: string
-				kok: bool
-				if kn == tape.NO_NODE {
-					kname, kok = write.text_of_token(w, tape.cell_key(w.reader, c))
-				} else {
-					if doc.nodes[kn].kind > .Plain {
-						return write.Refused{kn, .No_Spelling}
-					}
-					kname, kok = write.text_of(w, kn)
-				}
-				if !kok {
-					return w.err if w.err != nil else write.Refused{ref_node, .No_Spelling}
+				kname, ref_node, kerr := config.read_table_key(w, c, kn, root)
+				if kerr != nil {
+					return kerr
 				}
 				add_member(w, &items, &key_buf, vn, ref_node, kname, false, allocator) or_return
 			}
@@ -414,12 +354,8 @@ write_sorted :: proc(
 		}
 	}
 
-	for &it in items {
-		if it.buffered {
-			it.name = string(key_buf[it.buf_lo:][:it.buf_n])
-		}
-	}
-	base_sort.stable_by(items[:], proc(a, b: Member_Item) -> bool {
+	config.resolve_member_items(items[:], key_buf[:])
+	base_sort.stable_by(items[:], proc(a, b: config.Member_Item) -> bool {
 		return a.name < b.name
 	})
 	for it in items {
@@ -480,7 +416,7 @@ write_member :: proc(
 		if !ok {
 			return w.err if w.err != nil else write.Refused{val_node, .No_Spelling}
 		}
-		if w.doc.format != &FORMATS[.Dotenv] || .Tolerated in w.doc.flags {
+		if w.doc.format != &FORMATS[.Dotenv] || w.doc.flags & {.Tolerated, .Synthetic_Src} != {} {
 			if valid, _ := kernel.utf8_valid(transmute([]u8)s); !valid {
 				return write.Refused{val_node, .No_Spelling}
 			}

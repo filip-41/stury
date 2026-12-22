@@ -381,15 +381,18 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 	defer delete(chain_dyn)
 	cur, s := cur_root, Status.Ok
 	_, _, last_is_fact := fact_step(h, keys[len(keys) - 1])
-	// O(1) fast path for in-place fact/attribute writes through untouched grouped overlay containers
-	// (e.g. CSS multi-match edits `(css("li") | .&class) = "x"`), avoiding O(M) sibling array rebuilds.
-	if cur.kind == .Overlay && last_is_fact && len(keys) >= 2 {
+	// O(1) fast path through untouched grouped overlay containers (e.g. CSS multi-match edits
+	// `(css("li") | .&class) = "x"`, `(css("li") |= "ok")`, or `(css("li") | .badge) = "new"`),
+	// avoiding O(M) sibling array rebuilds per match.
+	if cur.kind == .Overlay && len(keys) >= 2 {
 		if ob, eh, tn, ok := resolve_overlay(cur); ok && ob.ov != nil && ob.doc_block != nil {
 			cur_h := eh
+			cur_b := edit.node_base_container(tn)
 			cur_n := tn
 			ki := 0
+			stop := len(keys) - 1 if last_is_fact else len(keys)
 			fast_ok := true
-			for ki < len(keys) - 1 {
+			for ki < stop {
 				if cur_n == nil || cur_n.state != .Ancestor || cur_n.delta != nil {
 					fast_ok = false
 					break
@@ -411,17 +414,18 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 					break
 				}
 				child_node := tape.NO_NODE
-				if len(sibs) == 1 && (ki + 1 == len(keys) - 1 || type_of(keys[ki + 1]) != .Number) {
+				step_n := 0
+				if len(sibs) == 1 && (ki + 1 == stop || type_of(keys[ki + 1]) != .Number) {
 					child_node = sibs[0]
-					ki += 1
-				} else if ki + 1 < len(keys) - 1 && type_of(keys[ki + 1]) == .Number {
+					step_n = 1
+				} else if ki + 1 < stop && type_of(keys[ki + 1]) == .Number {
 					iv, iok := as_exact_i64(keys[ki + 1])
 					if !iok || iv < 0 || iv >= i64(len(sibs)) {
 						fast_ok = false
 						break
 					}
 					child_node = sibs[int(iv)]
-					ki += 2
+					step_n = 2
 				} else {
 					fast_ok = false
 					break
@@ -439,9 +443,11 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 					return NULL, overlay_fail_edit(h, herr)
 				}
 				cur_h = nh
+				cur_b = child_node
 				cur_n, _ = edit.get_node(ob.ov, cur_h)
+				ki += step_n
 			}
-			if fast_ok && ki == len(keys) - 1 {
+			if fast_ok && last_is_fact && ki == len(keys) - 1 {
 				target_v := overlay_child_ref(ob, cur_h)
 				target_v_out, _, fs := write_fact_step(h, target_v, keys[len(keys) - 1], x, overlay_depth = 1)
 				if fs != .Ok {
@@ -449,6 +455,29 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 					return NULL, fs
 				}
 				release(h, target_v_out)
+				return cur, .Ok
+			}
+			if fast_ok && !last_is_fact && ki == len(keys) && type_of(x) != .Array {
+				if x.kind == .Overlay && (^Overlay_Block)(x.p).ov == ob.ov && cur_h.idx == x.n {
+					release(h, x)
+					return cur, .Ok
+				}
+				rerr := reconcile_node(h, ob.ov, cur_h, cur_b, x)
+				release(h, x)
+				if rerr != nil {
+					release(h, cur)
+					return NULL, overlay_fail_edit(h, rerr)
+				}
+				return cur, .Ok
+			}
+			if !last_is_fact && ki == len(keys) - 1 && ki > 0 && cur_n != nil && type_of(keys[len(keys) - 1]) == .String {
+				target_v := overlay_child_ref(ob, cur_h)
+				out_v, os := overlay_set_at(h, target_v, text_of(keys[len(keys) - 1]), 0, true, x)
+				if os != .Ok {
+					release(h, cur)
+					return NULL, os
+				}
+				release(h, out_v)
 				return cur, .Ok
 			}
 		}

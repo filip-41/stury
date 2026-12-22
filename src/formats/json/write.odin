@@ -206,7 +206,7 @@ write_walked :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: 
 	l.json5 = whole && doc.format == &FORMATS[.Json5]
 	l.numbers = !opts.jcs && doc.format != nil && .Json_Numbers in doc.format.caps
 	facts, tables := write.tree_facts(&w), write.tree_tables(&w)
-	if !facts && !tables && (l.copy_text || l.json5 && T == .Json5 && !l.ascii) && !opts.sort_keys && .Tolerated not_in doc.flags {
+	if !facts && !tables && (l.copy_text || l.json5 && T == .Json5 && !l.ascii) && !opts.sort_keys && doc.flags & {.Tolerated, .Synthetic_Src} == {} {
 		switch {
 		case write.compact(opts):
 			write_rows_of_text(out, &w, &l, false, 0, T)

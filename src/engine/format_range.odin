@@ -25,14 +25,7 @@ Range_Error_Kind :: enum u8 {
 }
 
 @(private)
-Range_Item :: struct {
-	kn, vn:     tape.Node_Index,
-	k_lo, k_hi: u64,
-	v_lo, v_hi: u64,
-	item_lo:    u64,
-	item_hi:    u64,
-	is_member:  bool,
-}
+Range_Item :: edit.Style_Item
 
 @(private) is_ascii_ws :: #force_inline proc "contextless" (b: u8) -> bool { return kernel.is_ws(b) }
 @(private) is_hws :: #force_inline proc "contextless" (b: u8) -> bool { return b == ' ' || b == '\t' }
@@ -149,7 +142,7 @@ reindent_lines :: proc(out: ^[dynamic]u8, fam: Family, text, base_indent: []u8, 
 			append(out, ..base_indent) or_return
 		}
 		append(out, ..(text[i:line_end] if in_verbatim else line)) or_return
-		if c_comments || fam == .Toml {
+		if c_comments || fam == .Toml || fam == .Lua {
 			j := max(0, verbatim_until - i) if in_verbatim else 0
 			for j < len(line) {
 				b := line[j]
@@ -171,6 +164,34 @@ reindent_lines :: proc(out: ^[dynamic]u8, fam: Family, text, base_indent: []u8, 
 						j += 2
 						continue
 					}
+				}
+				if fam == .Lua && b == '-' && j + 1 < len(line) && line[j + 1] == '-' {
+					if j + 2 < len(line) && line[j + 2] == '[' {
+						if end, matched := scan_lua_long_close(text, i + j + 2); matched {
+							if end > line_end {
+								verbatim_until = end
+								break
+							}
+							j = end - i
+							continue
+						}
+					}
+					break
+				}
+				if fam == .Lua && b == '[' {
+					if end, matched := scan_lua_long_close(text, i + j); matched {
+						if end > line_end {
+							verbatim_until = end
+							break
+						}
+						j = end - i
+						continue
+					}
+				}
+				if fam == .Lua && (b == '"' || b == '\'') {
+					end := scan_quote_close(text, i + j, .Lua)
+					j = min(len(line), end - i + 1)
+					continue
 				}
 				if fam == .Hcl && b == '<' && j + 1 < len(line) && line[j + 1] == '<' {
 					if end, matched := hcl.skip_heredoc(text, i + j, true); matched {
@@ -241,10 +262,7 @@ trim_trailing_eols :: proc "contextless" (b: []u8) -> []u8 {
 
 @(private)
 has_comment_bytes :: proc "contextless" (b: []u8, fam: Family) -> bool {
-	syn := RANGE_SYNTAX[fam]
-	return (.C_Comments in syn && bytes.index_byte(b, '/') >= 0) ||
-		(.Hash_Comments in syn && bytes.index_byte(b, '#') >= 0) ||
-		(.Semi_Comments in syn && bytes.index_byte(b, ';') >= 0)
+	return edit.has_comment_bytes(b, RANGE_SYNTAX[fam])
 }
 
 @(private = "file")
@@ -266,25 +284,7 @@ expand_html_item_hi :: proc "contextless" (doc: ^tape.Document, it: ^Range_Item)
 
 @(private)
 item_span_for_child :: proc(doc: ^tape.Document, fam: Family, kn, vn: tape.Node_Index) -> (Range_Item, bool) {
-	vlo, vhi, vok := edit.node_byte_span(doc, vn)
-	if !vok {
-		if fam == .Html && doc.nodes[vn].kind == .Object && tape.child_count(doc, vn, doc.nodes[vn]) > 0 { vlo, vhi, vok = 0, u64(len(doc.src)), true }
-		else { return {}, false }
-	}
-	it := Range_Item{kn = kn, vn = vn, v_lo = vlo, v_hi = vhi, item_lo = vlo, item_hi = vhi, is_member = kn != tape.NO_NODE}
-	if kn != tape.NO_NODE && !tape.is_doc_text_key(doc, doc.nodes[kn]) {
-		if klo, khi, kok := edit.node_byte_span(doc, kn); kok && khi > klo {
-			it.k_lo, it.k_hi, it.item_lo, it.item_hi = klo, khi, min(klo, vlo), max(khi, vhi)
-		}
-	}
-	syn := RANGE_SYNTAX[fam]
-	if .Markup in syn && it.item_lo > 0 && doc.src[it.item_lo - 1] == '<' { it.item_lo -= 1 }
-	if .Block_Section in syn && doc.nodes[vn].kind == .Object && tape.style(doc, vn) == .Block {
-		p := edit.line_start(doc.src, it.item_lo)
-		for p < u64(len(doc.src)) && is_hws(doc.src[p]) { p += 1 }
-		if p < u64(len(doc.src)) && doc.src[p] == '[' { it.item_lo = p }
-	}
-	return it, true
+	return edit.item_span_for_child(doc, range_style_spec(.Json, fam), kn, vn)
 }
 
 @(private = "file")
@@ -363,11 +363,14 @@ write_with_width_check :: proc(write_doc: ^tape.Document, sp: Spec, fam: Family,
 }
 
 @(private = "file")
-make_sub_wopts :: proc "contextless" (wopts: ops_write.Options, node: tape.Node_Index, style: Range_Style) -> ops_write.Options {
+make_sub_wopts :: proc "contextless" (wopts: ops_write.Options, fam: Family, node: tape.Node_Index, style: Range_Style) -> ops_write.Options {
 	sub := wopts
 	sub.node = node
 	sub.framing = .None
-	if style.compact {
+	if fam == .Properties || fam == .Dotenv {
+		sub.tab = false
+		sub.indent = 0
+	} else if style.compact {
 		sub.tab = false
 		sub.indent = 0
 	} else {
@@ -409,7 +412,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 		}
 		for &c in base_indent { c = ' ' }
 	}
-	sub_wopts := make_sub_wopts(wopts, it.vn, style)
+	sub_wopts := make_sub_wopts(wopts, fam, it.vn, style)
 
 	// Suppress facts in `[it.vn ..< node_after(it.vn))` that lie outside `[it.v_lo, it.v_hi)` (kept in `src`).
 	write_doc := doc
@@ -446,7 +449,13 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 	defer delete(fmt_buf)
 	dropped^ += sub_drop
 
-	if (id == .Json5 || fam == .Yaml) && (style.quote != .Default || style.key_quote != .Default) {
+	// `lua.write` always prepends `"return "` for standalone Lua chunks; strip it for in-place value splices.
+	if fam == .Lua && len(fmt_buf) >= 7 && string(fmt_buf[:7]) == "return " {
+		copy(fmt_buf[:], fmt_buf[7:])
+		resize(&fmt_buf, len(fmt_buf) - 7)
+	}
+
+	if (id == .Json5 || fam == .Yaml || fam == .Lua) && (style.quote != .Default || style.key_quote != .Default) {
 		if qerr := normalize_quotes(&fmt_buf, id, fam, style, wopts.ascii, cur_in_flow, scratch, doc.nodes[it.vn].kind < .Array); qerr != nil {
 			return false, ops_write.Error(qerr)
 		}
@@ -519,7 +528,47 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 		return true, nil
 	}
 
-	if it.is_member && eff_lo <= it.k_hi && it.k_hi < it.v_lo && only_colon_and_ws(src[it.k_hi:it.v_lo]) {
+	if it.is_member && eff_lo <= it.k_hi && it.k_hi < it.v_lo && fam == .Lua {
+		sep_slice := src[it.k_hi:it.v_lo]
+		seen_eq := false
+		clean_eq := true
+		eq_pos := u64(0)
+		for b, off in sep_slice {
+			if b == '=' && !seen_eq {
+				seen_eq = true
+				eq_pos = it.k_hi + u64(off)
+			} else if !is_ascii_ws(b) {
+				clean_eq = false
+				break
+			}
+		}
+		if seen_eq && clean_eq {
+			if style.align_col > 0 && bytes.index_byte(src[it.k_lo:it.v_lo], '\n') < 0 {
+				pad := max(1, style.align_col - line_byte_col(src, it.k_hi))
+				sbuf, serr := make([dynamic]u8, 0, pad + 2, scratch)
+				if serr != nil { return false, ops_write.Error(serr) }
+				pushed_s := false
+				defer if !pushed_s { delete(sbuf) }
+				fill_eq :: proc(b: ^[dynamic]u8, pad: int) -> runtime.Allocator_Error {
+					for _ in 0 ..< pad { append(b, ' ') or_return }
+					append(b, "= ") or_return
+					return nil
+				}
+				if aerr := fill_eq(&sbuf, pad); aerr != nil { return false, ops_write.Error(aerr) }
+				if string(sep_slice) != string(sbuf[:]) {
+					if aerr := push_owned_splice(splices, owned, it.k_hi, it.v_lo, sbuf, it.kn); aerr != nil {
+						return false, ops_write.Error(aerr)
+					}
+					pushed_s = true
+				}
+			} else if want_sep := "=" if (sub_wopts.indent == 0 && !sub_wopts.tab) else " = "; string(sep_slice) != want_sep {
+				if _, aerr := append(splices, edit.Splice{lo = it.k_hi, hi = it.v_lo, text = transmute([]u8)want_sep, seq = len(splices), base_node = it.kn}); aerr != nil {
+					return false, ops_write.Error(aerr)
+				}
+			}
+			_ = eq_pos
+		}
+	} else if it.is_member && eff_lo <= it.k_hi && it.k_hi < it.v_lo && only_colon_and_ws(src[it.k_hi:it.v_lo]) {
 		sep_slice := src[it.k_hi:it.v_lo]
 		if style.align_col > 0 && bytes.index_byte(src[it.k_lo:it.v_lo], '\n') < 0 {
 			pad := max(1, style.align_col - (line_byte_col(src, it.k_hi) + 1))
@@ -590,7 +639,7 @@ build_standalone_item_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_I
 	if berr != nil { return false, nil }
 	defer tape.destroy_document(&sub_doc)
 
-	raw_fmt, sub_drop, werr := write(&sub_doc, sub_sp, make_sub_wopts(wopts, tape.ROOT, style), scratch)
+	raw_fmt, sub_drop, werr := write(&sub_doc, sub_sp, make_sub_wopts(wopts, fam, tape.ROOT, style), scratch)
 	if werr != nil { return false, nil }
 	defer delete(raw_fmt, scratch)
 	dropped^ += sub_drop
@@ -758,7 +807,7 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 			if _, aerr := append(&targets, only); aerr != nil { return nil, {}, .None, ops_write.Error(aerr) }
 			break
 		}
-		if cur != tape.ROOT && len(hits) == all_n && (e.family == .Json || e.family == .Yaml) && eff_lo <= cur_item.v_lo {
+		if cur != tape.ROOT && len(hits) == all_n && (e.family == .Json || e.family == .Yaml || e.family == .Lua) && eff_lo <= cur_item.v_lo {
 			delete(hits)
 			if _, aerr := append(&targets, cur_item); aerr != nil { return nil, {}, .None, ops_write.Error(aerr) }
 			break
@@ -794,7 +843,7 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 	}
 	if cur_max_before > env_lo || cur_min_after < env_hi { return clone_src(src, {}, allocator) }
 
-	style := probe_sibling_style(&doc, e.id, e.family, cur, ancestors[:], targets[:], eff_lo, eff_hi, wopts, allocator)
+	style := edit.probe_sibling_style(&doc, range_style_spec(e.id, e.family, wopts), cur, ancestors[:], targets[:], eff_lo, eff_hi, allocator)
 	splices, sp_err := make([dynamic]edit.Splice, 0, len(targets) * 2, allocator)
 	if sp_err != nil { return nil, {}, .None, ops_write.Error(sp_err) }
 	defer delete(splices)

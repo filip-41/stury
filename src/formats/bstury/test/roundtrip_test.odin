@@ -12,13 +12,16 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:formats/lua"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
+import "stury:formats/properties"
 import "stury:formats/sheet"
 import "stury:formats/toml"
 import "stury:formats/xml"
 import "stury:formats/yaml"
-import "stury:lib/core/bstury"
+import "stury:lib/base/spell"
+import "stury:formats/bstury"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/ops/write"
@@ -666,6 +669,31 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	defer delete(got_env)
 	testing.expect_value(t, string(got_env), string(want_env))
 
+	// 8b. Java `.properties` & Lua native writer parity with `preserve_styles = true`.
+	prop_src := "# prop\n! bang\na.b=1\nc.d:hello\n"
+	propdoc, properr := properties.build(transmute([]u8)prop_src, .Properties)
+	testing.expect_value(t, properr, tape.Error(nil))
+	defer tape.destroy(&propdoc)
+	want_prop, _, _ := properties.write(&propdoc, .Properties)
+	defer delete(want_prop)
+	propld := must_save_load(t, &propdoc, {preserve_styles = true})
+	defer bstury.destroy(&propld)
+	got_prop, _, _ := properties.write(&propld.document, .Properties)
+	defer delete(got_prop)
+	testing.expect_value(t, string(got_prop), string(want_prop))
+
+	lua_src := "-- lua\nreturn {\n  host = 'localhost',\n  port = 0x10,\n}\n"
+	luadoc, luaerr := lua.build(transmute([]u8)lua_src, .Lua)
+	testing.expect_value(t, luaerr, tape.Error(nil))
+	defer tape.destroy(&luadoc)
+	want_lua, _, _ := lua.write(&luadoc, .Lua)
+	defer delete(want_lua)
+	luald := must_save_load(t, &luadoc, {preserve_styles = true})
+	defer bstury.destroy(&luald)
+	got_lua, _, _ := lua.write(&luald.document, .Lua)
+	defer delete(got_lua)
+	testing.expect_value(t, string(got_lua), string(want_lua))
+
 	// 9. High-precision fractional decimal auto-preserved even under default `exact_numbers = false`.
 	dec_src := `{"amt":12345678901234567890.12345}`
 	decdoc, decerr := json.build(transmute([]u8)dec_src)
@@ -825,4 +853,55 @@ roundtrip_html_ext_and_attr_marks :: proc(t: ^testing.T) {
 		got_bits := transmute(u8)xld.document.facts[i].marks & tape.FACT_MARKS_FORMAT
 		testing.expect_value(t, got_bits, want_bits)
 	}
+}
+
+@(test)
+number_value_u64_classifies_i64_range_as_int :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	vals := [3]u64{0, u64(max(i64)), u64(max(i64)) + 1}
+	want_kinds := [3]spell.Number_Kind{.Int, .Int, .Uint}
+	for v, i in vals {
+		buf: [8]u8
+		(^[8]u8)(&buf[0])^ = transmute([8]u8)u64le(v)
+		node := tape.Node{lo = 0, n = 8, kind = .Number, role = .Value, spelling = 2} // NUM_U64
+		got := bstury.number_value(buf[:], node)
+		testing.expect_value(t, got.kind, want_kinds[i])
+		testing.expect_value(t, got.bits, v)
+	}
+}
+
+@(test)
+roundtrip_namespace_and_semantic_doc_flags :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Non-namespaced doc with attributes must NOT gain `.Namespace` on `.bstury` load.
+	xsrc := `<r a="1">hi</r>`
+	xdoc, xerr := xml.build(transmute([]u8)xsrc, .Xml)
+	testing.expect_value(t, xerr, tape.Error(nil))
+	defer tape.destroy(&xdoc)
+	xdoc.present -= {.Namespace}
+	testing.expect(t, .Attribute in xdoc.present)
+	testing.expect(t, .Namespace not_in xdoc.present)
+	xld := must_save_load(t, &xdoc)
+	defer bstury.destroy(&xld)
+	testing.expect(t, .Attribute in xld.document.present)
+	testing.expect(t, .Namespace not_in xld.document.present)
+
+	// 2. `.Preserve_Float` (YAML) and `.Dsv_Text_Coerce` (CSV) survive `.bstury` round-trip via `Doc_Flags`.
+	ydoc, yerr := yaml.build(transmute([]u8)string("x: 1.0\n"))
+	testing.expect_value(t, yerr, tape.Error(nil))
+	defer tape.destroy(&ydoc)
+	testing.expect(t, tape.doc_preserve_float(&ydoc))
+	yld := must_save_load(t, &ydoc)
+	defer bstury.destroy(&yld)
+	testing.expect(t, tape.doc_preserve_float(&yld.document))
+
+	cdoc, cerr := dsv.build(transmute([]u8)string("a,b\n1,2\n"), .Csv)
+	testing.expect_value(t, cerr, tape.Error(nil))
+	defer tape.destroy(&cdoc)
+	testing.expect(t, tape.doc_dsv_text_coerce(&cdoc))
+	cld := must_save_load(t, &cdoc)
+	defer bstury.destroy(&cld)
+	testing.expect(t, tape.doc_dsv_text_coerce(&cld.document))
 }

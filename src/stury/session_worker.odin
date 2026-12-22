@@ -429,7 +429,7 @@ free_worker_err_msgs :: #force_no_inline proc(w: ^Query_Worker) {
 
 @(private)
 session_reset_worker_errs :: #force_inline proc(w: ^Query_Worker) {
-	w.out_count, w.last_falsy, w.has_halt, w.halt_code, w.nul_err, w.cancelled = 0, false, false, 0, false, false
+	w.out_count, w.last_falsy, w.has_halt, w.halt_code, w.nul_err, w.cancelled, w.err_not_string = 0, false, false, 0, false, false, false
 	w.err_query_kind = .None
 	if intrinsics.expect(len(w.err_msg) != 0 || len(w.halt_msg) != 0, false) {
 		free_worker_err_msgs(w)
@@ -490,6 +490,7 @@ session_worker_hook_init :: proc(pctx: rawptr, _: int, _: runtime.Allocator) -> 
 	c.sql_run.emitted_count = 0
 	c.sql_run.seen_matched = 0
 	c.sql_run.limit_reached = false
+	c.sq_origin = p.sq_origin
 	return c
 }
 

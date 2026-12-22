@@ -855,4 +855,81 @@ check {
 		testing.expect(t, strings.contains(r_ljson.stdout, `"column": 5`), r_ljson.stdout)
 		testing.expect(t, strings.contains(r_ljson.stdout, "PEG parse failed at line 3, col 5"), r_ljson.stdout)
 	}
+
+	// 8. CLI PEG parse errors include `: expected ...` and adjacent field-term warnings render snippets.
+	{
+		r_exp := invoke({"--sq", "-n", `parse("x", ~peg{ num <- [0-9]+ })`})
+		defer run_out_destroy(&r_exp)
+		testing.expect_value(t, r_exp.code, 5)
+		testing.expect(t, strings.contains(r_exp.stderr, "PEG parse failed at line 1, col 1 (rule 'num'): expected [0-9]"), r_exp.stderr)
+
+		r_warn := invoke({"--sq", "-n", `let g = ~peg{ e <- { k: [a-z]+':' } }; 1`})
+		defer run_out_destroy(&r_warn)
+		testing.expect_value(t, r_warn.code, 0)
+		testing.expect(t, strings.contains(r_warn.stderr, "adjacent uncaptured"), r_warn.stderr)
+		testing.expect(t, strings.contains(r_warn.stderr, "^"), r_warn.stderr)
+	}
 }
+
+@(test)
+sq_peg_cli_cookbook_nginx_and_git_diff :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	nginx_sq := `
+let nginx = ~peg##{
+  %skip     := [ \t]+
+  file      <- _ws @[ (stmt _ws)* ] !.
+  stmt      <- block / directive
+  block     <- { kind = "block", name: ident, args: @[ arg* ], "{" _ws body: @[ (stmt _ws)* ] "}" }
+  directive <- { kind = "directive", name: ident, args: @[ arg+ ] ";" }
+  ident     := [a-zA-Z_][a-zA-Z0-9_-]*
+  arg       <- num / bool_kw / dquoted / squoted / bare
+  num       := [0-9]+ ![^\s;{}#"'] :int
+  bool_kw   := ("on" / "off") ![^\s;{}#"'] :bool
+  dquoted   := "\"" <~r/(?:[^"\\]|\\.)*/> "\""
+  squoted   := "'" <~r/(?:[^'\\]|\\.)*/> "'"
+  bare      := [^\s;{}#"']+
+  _ws       := ([ \t\r\n] / "#" [^\n]*)*
+}##;
+parse(raw(input), nginx)`
+	r_ng_bad := invoke({"-R", "-s", "--sq", nginx_sq}, transmute([]u8)string("server {\n  listen 8080\n  location / {\n    return 200;\n  }\n}\n"))
+	defer run_out_destroy(&r_ng_bad)
+	testing.expect(t, r_ng_bad.code != 0, r_ng_bad.stdout)
+	testing.expect(t, strings.contains(r_ng_bad.stderr, "line 2"), r_ng_bad.stderr)
+
+	diff_sq := `
+let git_diff = ~peg{
+  diff      <- @[ file_blk* ] !.
+  file_blk  <- {
+    "diff --git " old: path_tok " " new: path_tok _nl_eof
+    _meta*
+    ("--- " [^\r\n]* _nl_eof "+++ " [^\r\n]* _nl_eof hunks: @[ hunk* ])?
+  }
+  _meta     := !("diff --git " / "--- ") ([^\r\n]+ _nl_eof / _nl)
+  hunk      <- {
+    "@@ -" old_start: uint ("," old_len: uint)?
+    " +"   new_start: uint ("," new_len: uint)?
+    " @@" [^\r\n]* _nl_eof
+    lines: @[ hunk_line* ]
+  }
+  hunk_line <- { op: <[+\- ]>, text: line_val _nl_eof } / _noeol
+  _noeol    := "\\ No newline at end of file" _nl_eof
+  path_tok  := [^\r\n ]+
+  uint      := [0-9]+ :int
+  line_val  := [^\r\n]*
+  _nl       := "\r"? "\n"
+  _nl_eof   := _nl / !.
+};
+let files = parse(raw(input), git_diff);
+[group f in files[*] by path = f.new into fs {
+  let adds = count(for x in fs[*] { for h in x.hunks[*] { for l in h.lines[*] where l.op == "+" { yield l } } });
+  let dels = count(for x in fs[*] { for h in x.hunks[*] { for l in h.lines[*] where l.op == "-" { yield l } } });
+  yield { path, adds, dels, first_hunk_line: loc(first(fs).hunks[0]).line ?? null }
+}]`
+	diff_in := "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1,2 +1,3 @@\n keep\n-old\n+n1\n+n2\n\\ No newline at end of file\ndiff --git a/bin.dat b/bin.dat\nBinary files a/bin.dat and b/bin.dat differ\ndiff --git a/mod.sh b/mod.sh\nold mode 100644\nnew mode 100755\ndiff --git a/a.txt b/b.txt\nrename from a.txt\nrename to b.txt\ndiff --git a/e.txt b/e.txt\ndiff --git a/t.sh b/t.sh\nnew mode 100755"
+	r_df := invoke({"-R", "-s", "--sq", diff_sq, "--to", "csv"}, transmute([]u8)diff_in)
+	defer run_out_destroy(&r_df)
+	testing.expectf(t, r_df.code == 0, "code=%d stderr=%s", r_df.code, r_df.stderr)
+	want := "path,adds,dels,first_hunk_line\nb/app.go,2,1,4\nb/bin.dat,0,0,\nb/mod.sh,0,0,\nb/b.txt,0,0,\nb/e.txt,0,0,\nb/t.sh,0,0,\n"
+	testing.expect_value(t, r_df.stdout, want)
+}
+

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.1 (2026-12-21)
+
+### Formats
+
+- Added native Java `.properties` (`properties` / `props` / `java-properties`, `STURY_FORMAT_PROPERTIES = 28`) and data-only Lua 5.4 config tables (`lua` / `lua5.4` / `lua-config`, `STURY_FORMAT_LUA = 29`) across parsing, validation, formatting, querying, `typed`, `model`, `.bstury`, C API, CLI, Wasm probes, and lossless editing.
+
+### `sq`, `~peg` & SQL
+
+- Added **`sq` `include "path"`** for reusable `def`, `shape`, `let`, and `source` libraries (sandboxed resolution with `-L`/`--library-path`, diamond deduplication, cycle detection, and `serve` support under `--allow-files` with cache invalidation).
+- Improved `sq` diagnostics with multi-file `line:col` spans and `^~~~` source snippets, `-f` file locations on runtime errors, unclosed `{` errors before non-EOF delimiters, `match` exhaustiveness warnings, undefined `sources.*` warnings, and clearer `def`-shadows-builtin messages.
+- Improved inline `~peg` with `{scope: 'tree', rule: 'name'}` support, field-capture truncation warnings, `: expected ...` parse-failure details, faster negated-class matching, updated nginx and git-diff cookbook grammars, and default 10M step/retry safeguards (overridable via `--max-steps`).
+- Expanded SQL date and decimal support: `INTERVAL` literals, `DATE_ADD`/`DATE_SUB`, date/timestamp arithmetic, timezone-aware civil `DATE_DIFF`, `%z` `±HHMM` consistency in `STRFTIME`, temporal comparisons on date-typed strings, exact decimal `SUM()`, `CAST(... AS DECIMAL(p[, s]))`, and zero-row output headers across CSV/TSV/DSV, `table`, `markdown`, and schema-less Parquet/Arrow.
+
+### Editing, markup, schemas & `.bstury`
+
+- Switched `edit --diff` to unified diffs with full frontmatter context; inferred sibling quotes/indent/alignment on JSON5, YAML, and TOML insertions; preserved blank-line-fenced header comments on delete in JSONC/JSON5 and INI; narrowed TOML `--reflow` with disjoint foreign-section/key reorders; relaxed safe YAML alias crossings and flow-collection comments; and preserved numeric/named XML entities in edited text nodes.
+- Added CSS `:checked`, `:disabled`, and `:contains(...)`; added `stury check --warn` for non-fatal HTML5 parse warnings (default `check` stays strict); enabled internal `<!DOCTYPE ... [...]>` validation in plain `stury check file.xml`; refined XSD sequence wording and attribute namespace qualification; fixed `--xpath-ns` hints, compile-time unbound `~xpath` checks, `--to xml` repeated-root hints, XML/HTML `diff --emit-patch` attribute refusal, `--path-out xpath`/`css`, and `--where` provenance across `--xinclude`.
+- Raised `schema sample` default depth from `4` to `8` (cap `32`) with `--depth <N>`, preferred domain-level non-null violations in `schema sample --invalid`, and fixed `false` tuple entries in `check --filter`.
+- Added demand-driven `.bstury` scanning (column/row pruning and tree subtree skipping) and updated `docs/native.md` to match the wire format.
+
+### CLI, C API & reliability
+
+- Added `stury help formats`, expanded `help jq` and `help sq`, split `check --help` examples, unified unknown-format error lists, auto-detected piped CSV, improved `--records` on JSON/YAML arrays (including `stury --sq 'check { ... }' --records` and `--quarantine` pass-through), detected macro-enabled `.xlsm` workbooks in `inspect`, and widened `check --canonical-jcs` trailing-whitespace hints (including `--report`).
+- Updated pretty-output amplification guards to emit 0 bytes to stdout when a single value or document exceeds the cap, added `sq` support to `stury serve`, tightened the C API `(NULL, 0)` contract (SQL empty input requires `STURY_FORMAT_UNKNOWN`), and refreshed `docs/capi.md` with release layout and linking details.
+- Fixed ownership, cancellation, thread-pool synchronization, and cross-format round-trip edge cases across YAML, MsgPack, ODS, HTML, XML, and Parquet.
+- Accelerated Parquet reading and writing with zero-copy selective footer parsing, zero-copy `validate`, reusable page decode scratch, single-run definition-level shortcuts, SIMD bit-unpacking, vectorized `DELTA_BINARY_PACKED` and `BYTE_STREAM_SPLIT` decoding, direct numeric predicate pushdown, single-pass UTF-8 plain byte-array decoding, and faster Snappy compression and decompression.
+
 ## 0.5.0 (2026-12-18)
 
 ### `sq` (Stury Query) & inline `~peg` grammars

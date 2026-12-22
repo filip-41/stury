@@ -40,6 +40,8 @@ STURY_FORMAT_DOTENV             :: u32(24)
 STURY_FORMAT_INI                :: u32(25)
 STURY_FORMAT_HCL                :: u32(26)
 STURY_FORMAT_BSTURY             :: u32(27)
+STURY_FORMAT_PROPERTIES         :: u32(28)
+STURY_FORMAT_LUA                :: u32(29)
 FORMAT_UNKNOWN :: u32(255)
 
 STURY_CAP_REWALK       :: u32(1) << 0
@@ -117,7 +119,7 @@ Arena :: struct {
 
 Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
 
-#assert(len(engine.Format_Id) == 28)
+#assert(len(engine.Format_Id) == 30)
 #assert(len(tape.Cap) == 11)
 #assert(len(tape.Fact_Kind) == 25)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
@@ -185,7 +187,8 @@ parse_input_and_format :: proc "contextless" (src: [^]u8, n: c.size_t, fmt_id: u
 	u32(engine.Format_Id.Arrow) == STURY_FORMAT_ARROW && u32(engine.Format_Id.Arrow_Stream) == STURY_FORMAT_ARROW_STREAM && u32(engine.Format_Id.Parquet) == STURY_FORMAT_PARQUET &&
 	u32(engine.Format_Id.Xlsx) == STURY_FORMAT_XLSX && u32(engine.Format_Id.Ods) == STURY_FORMAT_ODS &&
 	u32(engine.Format_Id.Dotenv) == STURY_FORMAT_DOTENV && u32(engine.Format_Id.Ini) == STURY_FORMAT_INI &&
-	u32(engine.Format_Id.Hcl) == STURY_FORMAT_HCL && u32(engine.Format_Id.Bstury) == STURY_FORMAT_BSTURY,
+	u32(engine.Format_Id.Hcl) == STURY_FORMAT_HCL && u32(engine.Format_Id.Bstury) == STURY_FORMAT_BSTURY &&
+	u32(engine.Format_Id.Properties) == STURY_FORMAT_PROPERTIES && u32(engine.Format_Id.Lua) == STURY_FORMAT_LUA,
 )
 #assert(
 	(u32(1) << u32(tape.Cap.Rewalk)) == STURY_CAP_REWALK && (u32(1) << u32(tape.Cap.Names_Ahead)) == STURY_CAP_NAMES_AHEAD &&

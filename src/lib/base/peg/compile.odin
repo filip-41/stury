@@ -198,7 +198,7 @@ compile :: proc(src: string, alloc: runtime.Allocator) -> (prog: ^Program, err: 
 	}
 
 	p.insts, p.bytes, p.classes, p.regexes = c.insts[:], string(c.bytes[:]), g.classes[:], c.regexes[:]
-	p.keys, p.consts, p.rules, p.captures = c.keys[:], c.consts[:], rules_out, captures
+	p.keys, p.consts, p.rules, p.captures, p.warnings = c.keys[:], c.consts[:], rules_out, captures, g.warnings[:]
 	p.entry_rule, p.skip_rule, p.skip_pc, p.has_skip, p.has_memo = g.entry_rule, g.skip_rule, skip_pc, g.has_skip, has_memo
 	return p, {}, true
 }
@@ -904,7 +904,7 @@ emit_node :: proc(c: ^Compiler, n: ^Ast_Node) {
 			emit_opt_choice(c, ch_pc)
 			return
 		}
-		if max_c < 0 && min_c <= 1 && !need_skip && n.child.kind == .Class {
+		if max_c < 0 && min_c >= 0 && !need_skip && n.child.kind == .Class {
 			emit_inst(c, Inst{op = .Span_Class, a = n.child.id, b = i32(min_c)})
 			return
 		}

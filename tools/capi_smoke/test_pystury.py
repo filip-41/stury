@@ -40,6 +40,12 @@ STURY_FORMAT_ARROW_STREAM = 20
 STURY_FORMAT_PARQUET = 21
 STURY_FORMAT_XLSX = 22
 STURY_FORMAT_ODS = 23
+STURY_FORMAT_DOTENV = 24
+STURY_FORMAT_INI = 25
+STURY_FORMAT_HCL = 26
+STURY_FORMAT_BSTURY = 27
+STURY_FORMAT_PROPERTIES = 28
+STURY_FORMAT_LUA = 29
 STURY_FORMAT_UNKNOWN = 255
 
 STURY_CAP_REWALK = 1 << 0
@@ -267,7 +273,7 @@ def run_smoke(lib_path: str) -> None:
 
     lib = bind_lib(lib_path)
 
-    assert lib.stury_version() == b"0.5.0", f"unexpected stury_version: {lib.stury_version()!r}"
+    assert lib.stury_version() == b"0.5.1", f"unexpected stury_version: {lib.stury_version()!r}"
 
     arena = lib.stury_arena_new()
     assert arena, "stury_arena_new returned NULL"
@@ -284,6 +290,12 @@ def run_smoke(lib_path: str) -> None:
         assert lib.stury_format_by_name(b"html:fragment", 13) == STURY_FORMAT_HTML_FRAGMENT
         assert lib.stury_format_by_name(b"msgpack", 7) == STURY_FORMAT_MSGPACK
         assert lib.stury_format_by_name(b"msgpack:compact", 15) == STURY_FORMAT_MSGPACK_COMPACT
+        assert lib.stury_format_by_name(b"dotenv", 6) == STURY_FORMAT_DOTENV
+        assert lib.stury_format_by_name(b"ini", 3) == STURY_FORMAT_INI
+        assert lib.stury_format_by_name(b"hcl", 3) == STURY_FORMAT_HCL
+        assert lib.stury_format_by_name(b"bstury", 6) == STURY_FORMAT_BSTURY
+        assert lib.stury_format_by_name(b"properties", 10) == STURY_FORMAT_PROPERTIES
+        assert lib.stury_format_by_name(b"lua", 3) == STURY_FORMAT_LUA
         assert lib.stury_format_by_name(b"nope", 4) == STURY_FORMAT_UNKNOWN
 
         assert lib.stury_format_of_path(b"data.json.gz", 12) == STURY_FORMAT_JSON
@@ -291,6 +303,36 @@ def run_smoke(lib_path: str) -> None:
         assert lib.stury_format_of_path(b"compose.yml", 11) == STURY_FORMAT_YAML
         assert lib.stury_format_of_path(b"index.html", 10) == STURY_FORMAT_HTML
         assert lib.stury_format_of_path(b"payload.msgpack", 15) == STURY_FORMAT_MSGPACK
+        assert lib.stury_format_of_path(b"app.properties", 14) == STURY_FORMAT_PROPERTIES
+        assert lib.stury_format_of_path(b"config.lua", 10) == STURY_FORMAT_LUA
+        # Validate / build / write smoke for Java .properties and data-only Lua 5.4
+        prop_src = b"! app\nserver.host = localhost\nflag\n"
+        assert lib.stury_validate(arena, prop_src, len(prop_src), STURY_FORMAT_PROPERTIES, None).code == STURY_OK
+        pdoc = ctypes.c_void_p()
+        assert lib.stury_build(arena, prop_src, len(prop_src), STURY_FORMAT_PROPERTIES, None, ctypes.byref(pdoc)).code == STURY_OK
+        try:
+            pout = ctypes.POINTER(ctypes.c_uint8)()
+            plen = ctypes.c_size_t()
+            assert lib.stury_write(arena, pdoc, STURY_FORMAT_PROPERTIES, None, ctypes.byref(pout), ctypes.byref(plen), None).code == STURY_OK
+            pbytes = ctypes.string_at(pout, plen.value)
+            assert b"server.host=localhost" in pbytes
+            assert lib.stury_validate(arena, pbytes, len(pbytes), STURY_FORMAT_PROPERTIES, None).code == STURY_OK
+        finally:
+            lib.stury_doc_free(pdoc)
+        lua_src = b"-- cfg\nreturn {\n  host = 'localhost',\n  port = 8080,\n}\n"
+        assert lib.stury_validate(arena, lua_src, len(lua_src), STURY_FORMAT_LUA, None).code == STURY_OK
+        assert lib.stury_validate(arena, b"local x = 1", 11, STURY_FORMAT_LUA, None).code != STURY_OK
+        ldoc = ctypes.c_void_p()
+        assert lib.stury_build(arena, lua_src, len(lua_src), STURY_FORMAT_LUA, None, ctypes.byref(ldoc)).code == STURY_OK
+        try:
+            lout = ctypes.POINTER(ctypes.c_uint8)()
+            llen = ctypes.c_size_t()
+            assert lib.stury_write(arena, ldoc, STURY_FORMAT_LUA, None, ctypes.byref(lout), ctypes.byref(llen), None).code == STURY_OK
+            lbytes = ctypes.string_at(lout, llen.value)
+            assert b"host='localhost'" in lbytes or b"host = 'localhost'" in lbytes
+            assert lib.stury_validate(arena, lbytes, len(lbytes), STURY_FORMAT_LUA, None).code == STURY_OK
+        finally:
+            lib.stury_doc_free(ldoc)
         assert lib.stury_format_detect(b'{"k":1}', 7) == STURY_FORMAT_JSON
         assert lib.stury_format_detect(b"<r><a/></r>", 11) == STURY_FORMAT_XML
         assert lib.stury_format_detect(b"---\na: 1\n", 9) == STURY_FORMAT_YAML

@@ -51,7 +51,7 @@ columnar_infer_uniform_tabular_col :: proc(
 	}
 
 	// Fast column-major specialization based on the first non-null value kind.
-	is_dsv := doc.format != nil && .Dsv_Text_Coerce in doc.format.caps
+	is_dsv := tape.doc_dsv_text_coerce(doc)
 	first_kind := nodes[at].kind
 	#partial switch first_kind {
 	case .String, .Plain:

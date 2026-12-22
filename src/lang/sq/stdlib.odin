@@ -1406,8 +1406,16 @@ parse_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, is_try: bool) -> (que
 	rule_name := pp.rules[res.furthest_rule].name if int(res.furthest_rule) < len(pp.rules) else ""
 	loc_buf: [64]u8
 	loc_str := fmt.bprintf(loc_buf[:], "PEG parse failed at line %d, col %d", line, col)
+	exp_buf: [192]u8
+	exp := peg.format_expected(exp_buf[:], pp, res)
+	if len(rule_name) > 0 && len(exp) > 0 {
+		return query.ABSENT, ctx_raise(ctx, loc_str, " (rule '", rule_name, "'): expected ", exp)
+	}
 	if len(rule_name) > 0 {
 		return query.ABSENT, ctx_raise(ctx, loc_str, " (rule '", rule_name, "')")
+	}
+	if len(exp) > 0 {
+		return query.ABSENT, ctx_raise(ctx, loc_str, ": expected ", exp)
 	}
 	return query.ABSENT, ctx_raise(ctx, loc_str)
 }

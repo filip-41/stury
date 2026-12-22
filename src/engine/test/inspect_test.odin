@@ -115,4 +115,15 @@ engine_inspect_malformed_ndjson_returns_error :: proc(t: ^testing.T) {
 	jbm, errm := engine.inspect_to_json(transmute([]u8)strings.to_string(sb), engine.spec_of_id(.Json))
 	defer delete(jbm)
 	testing.expect(t, errm == nil && strings.contains(string(jbm), `"keys_truncated":true`), string(jbm))
+
+	// `path_hint` identifies `.xlsm` without emitting `"file"` when `file_label` is empty.
+	xdoc, xerr := engine.build(transmute([]u8)string(`[{"a":1}]`), engine.spec_of_id(.Json))
+	testing.expect_value(t, xerr, nil)
+	defer tape.destroy_document(&xdoc)
+	xlsx_bytes, _, werr := engine.write(&xdoc, engine.spec_of_id(.Xlsx))
+	testing.expect_value(t, werr, nil)
+	defer delete(xlsx_bytes)
+	jbx, errx := engine.inspect_to_json(xlsx_bytes, engine.spec_of_id(.Xlsx), path_hint = "report.xlsm")
+	defer delete(jbx)
+	testing.expectf(t, errx == nil && strings.contains(string(jbx), `"format":"xlsm"`) && !strings.contains(string(jbx), `"file"`), "got=%q err=%v", string(jbx), errx)
 }

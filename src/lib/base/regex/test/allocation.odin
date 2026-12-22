@@ -472,3 +472,25 @@ test_inclusion_survives_a_failing_allocator :: proc(t: ^testing.T) {
 	r3, _, _ := regex.conjunction_included(bits[:], "^$", alloc, alloc)
 	testing.expect_value(t, r3, regex.Inclusion.Unknown)
 }
+
+@(test)
+test_teddy_scratch_oom_no_false_negatives :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pattern := "alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa"
+	haystack := "prefix kappa suffix"
+	for at in 0 ..< 64 {
+		out_arena: mem.Dynamic_Arena
+		defer mem.dynamic_arena_destroy(&out_arena)
+		arena: mem.Dynamic_Arena
+		defer mem.dynamic_arena_destroy(&arena)
+		f := testkit.Failing{fail_at = at}
+		scratch := failing_over(&f, &arena)
+		re, err := regex.compile(pattern, .Oniguruma, {}, growing(&out_arena), scratch)
+		if err.kind != .None {
+			testing.expect_value(t, err.kind, regex.Error_Kind.Memory)
+			continue
+		}
+		ans := run_search(&re, haystack)
+		testing.expectf(t, ans.err.kind == .None && ans.found, "at=%d: teddy OOM caused false negative found=%v err=%v", at, ans.found, ans.err)
+	}
+}

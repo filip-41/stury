@@ -133,7 +133,10 @@ bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 @(private = "file")
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) #no_bounds_check {
 	if at == tape.ROOT {
-		return doc.root_close, true
+		if len(doc.nodes) > 0 && doc.root_close > doc.nodes[at].lo && doc.root_close <= u64(len(doc.src)) {
+			return doc.root_close, true
+		}
+		return 0, false
 	}
 	if .Held in doc.flags {
 		return 0, false
@@ -150,7 +153,7 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(hook.READ_STACK)
-	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
+	if _, rok := tape.runner_ready(opts.runner); rok && spec <= max(Spec) && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
 		switch spec {
 		case .Msgpack:
 			return validate_parallel(src, .Msgpack, opts, allocator)
@@ -172,7 +175,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(hook.READ_STACK)
-	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
+	if _, rok := tape.runner_ready(opts.runner); rok && spec <= max(Spec) && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
 		switch spec {
 		case .Msgpack:
 			return build_parallel(src, .Msgpack, opts, allocator)

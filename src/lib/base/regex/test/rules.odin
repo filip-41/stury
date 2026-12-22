@@ -760,4 +760,17 @@ test_conditional_utf8_callout_sample_and_spill_edges :: proc(t: ^testing.T) {
 		hit, hserr := regex.search(&re_han, s, 0, nil, &scratch)
 		testing.expect(t, hit && hserr == {})
 	}
+
+	// 9. Unlimited Oniguruma search caps total non-linear retries across start positions at MAX_RETRIES.
+	{
+		re, err := regex.compile(`^(a|a)*\1b`, .Oniguruma, {multiline = true}, alloc, alloc)
+		testing.expect_value(t, err, regex.Error{})
+		line := strings.concatenate({strings.repeat("a", 21, context.temp_allocator), "x"}, context.temp_allocator)
+		parts := [12]string{line, line, line, line, line, line, line, line, line, line, line, line}
+		body := strings.join(parts[:], "\n", context.temp_allocator)
+		text := strings.concatenate({body, "\nb"}, context.temp_allocator)
+		_, serr := regex.search(&re, text, 0, nil, &scratch)
+		testing.expect_value(t, serr.kind, regex.Error_Kind.Steps)
+		testing.expect_value(t, serr.message, "retry-limit-in-match over")
+	}
 }

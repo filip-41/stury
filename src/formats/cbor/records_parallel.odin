@@ -17,6 +17,10 @@ CONCAT_VALIDATE_CHUNKS_PER_WORKER :: 6
 // boundaries in source order to preserve exact earliest-fault, `max_bytes`, `r.index`, and `r.pos` semantics.
 @(private)
 records_validate_parallel :: #force_no_inline proc(r: ^Records, $S: Spec, caller: runtime.Allocator) -> bool {
+	threads, rok := tape.runner_ready(r.opts.runner)
+	if !rok {
+		return false
+	}
 	n := u64(len(r.src))
 	pos := r.pos
 	rem := n - pos
@@ -25,7 +29,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, $S: Spec, caller
 	if nc < 2 {
 		return false
 	}
-	workers := min(r.opts.runner.threads, nc - 1) + 1
+	workers := min(threads, nc - 1) + 1
 
 	hint := sample_concat_hint(r.src, pos, S)
 

@@ -25,7 +25,7 @@ free_synthetic_doc :: proc(h: ^Checker, sdoc: ^tape.Document) {
 	delete(sdoc.nodes, h.scratch)
 	delete(sdoc.facts, h.scratch)
 	delete(sdoc.counts, h.scratch)
-	if sdoc.ext != nil { free(sdoc.ext, h.scratch) }
+	if sdoc.ext != nil { tape.destroy_ext(sdoc.ext, h.scratch) }
 	free(sdoc, h.scratch)
 }
 
@@ -57,7 +57,7 @@ build_synthetic_array_doc :: proc(h: ^Checker, src_doc: ^tape.Document, vals: []
 		delete(facts)
 		delete(counts)
 		delete(nodes, h.scratch)
-		if ext_copy != nil { free(ext_copy, h.scratch) }
+		if ext_copy != nil { tape.destroy_ext(ext_copy, h.scratch) }
 		free(sdoc, h.scratch)
 	}
 	if derr != nil || eerr != nil {
@@ -71,6 +71,9 @@ build_synthetic_array_doc :: proc(h: ^Checker, src_doc: ^tape.Document, vals: []
 			origin       = src_doc.ext.origin,
 			origin_spans = src_doc.ext.origin_spans,
 			sheet        = src_doc.ext.sheet,
+		}
+		if ext_copy.sheet.archive_mode == .Heap {
+			ext_copy.sheet.archive_mode = .Borrowed
 		}
 		switch f in src_doc.ext.format {
 		case tape.Tabular_Ext:

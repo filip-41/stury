@@ -459,15 +459,6 @@ edit_should_skip_doc :: proc(
 }
 
 @(private)
-edit_diff_read_opts :: proc(o: ^Options, out_sp: engine.Spec, runner: ^tape.Runner) -> tape.Options {
-	out_ro := read_opts_of(o, out_sp, runner)
-	if out_e, ok_oe := engine.entry_of_spec(out_sp); ok_oe && out_e.family == .Yaml && o.out_yaml_schema_set {
-		out_ro.format = tape.Yaml_Options{dialect = o.out_yaml_schema}
-	}
-	return out_ro
-}
-
-@(private)
 Edit_Eval_Ctx :: struct {
 	h:     query.Heap,
 	globs: []query.Value,
@@ -648,7 +639,8 @@ edit_run_doc :: proc(
 			} else {
 				msg := sq_res.message if len(sq_res.message) > 0 else "execution failed"
 				if ci_rep == nil {
-					write_sq_runtime_error(stderr_w, display, msg)
+					sq_p := worker.session.sq_prog if (worker != nil && worker.session != nil) else nil
+					write_sq_runtime_error(stderr_w, display, msg, sq_p)
 				} else {
 					edit_fail_msg(ci_rep, stderr_w, display, "stury: sq error", msg)
 				}
@@ -1226,6 +1218,7 @@ edit_handle_jq_end :: proc(
 			return false, EXIT_RUNTIME
 		}
 		is_budget := e.kind == .Budget || e.kind == .Depth || (e.kind == .Memory && o.budget.memory > 0)
+		not_a_string := e.kind == .Raised && e.detail == "" && !query.is_text(e.a)
 		msg := jq.error_message(h, &e, alloc)
 		query.destroy_error(h, &e)
 		if ci_rep != nil {
@@ -1243,7 +1236,7 @@ edit_handle_jq_end :: proc(
 		} else if o.patch_file != "" || o.merge_patch_file != "" {
 			fmt.wprintf(stderr_w, "stury: patch error (at %s): %s\n", display, msg)
 		} else {
-			fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", display, msg)
+			write_jq_error_line(stderr_w, display, 0, msg, not_a_string)
 		}
 		delete(msg, alloc)
 		return false, EXIT_RUNTIME
@@ -1531,25 +1524,15 @@ edit_markdown_finish :: proc(
 	}
 	maybe_write_inferred_facts_note(file_o, ci_rep, stderr_w, disp, fm_sp)
 	edit_emit_unshare_notes(unshared, disp, stderr_w, ci_rep, alloc)
+	out_e, _ := engine.entry_of_spec(fm_sp if fm_same_fmt else file_o.to_spec)
+	out_bin := out_e.binary if (!fm_same_fmt && file_o.to_render == .None) else false
 	if file_o.diff_preview && !(skipped && fm_same_fmt) {
-		out_sp := fm_sp if fm_same_fmt else file_o.to_spec
-		out_fr := engine.Framing.Single if fm_same_fmt else file_o.to_framing
-		db_eff: []u8
-		db_owned := false
-		if file_o.to_render == .None {
-			db_eff, _, db_owned, _ = markdown_fm_build_bytes(fm.kind if fm_same_fmt else .None, fm.eol, stripped_fm if fm_same_fmt else edited_fm, alloc)
-		}
-		defer if db_owned { delete(db_eff, alloc) }
-		diff_a := src if file_o.to_render != .None else fm_eff
-		diff_b := out_bytes if file_o.to_render != .None else db_eff
-		if !edit_emit_diff_preview(file_o, diff_a, diff_b, disp, fm_sp, .Single, out_sp, out_fr, fm_ro, runner, unshared, multi_files, file_o.to_render != .None, false, fm_same_fmt, false, 1, 1, osink, stderr_w, alloc) {
+		if !edit_emit_diff_preview(file_o, src, out_bytes, disp, unshared, out_bin, 1, 1, osink, stderr_w, alloc) {
 			if osink.failed { return EXIT_USAGE, true }
 			edit_report_oom(ci_rep, stderr_w, disp, file_o, bguard, true)
 			return EXIT_RUNTIME, false
 		}
 	}
-	out_e, _ := engine.entry_of_spec(fm_sp if fm_same_fmt else file_o.to_spec)
-	out_bin := out_e.binary if (!fm_same_fmt && file_o.to_render == .None) else false
 	out_code := commit_file_output(base_o, p, disp, src, out_bytes, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", out_bin, iv = iv, ip = {batch = ip_batch})
 	return out_code, out_code == EXIT_USAGE && osink.failed
 }
@@ -1952,10 +1935,8 @@ edit_one_file :: proc(
 	edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_rep, alloc)
 
 	if o.diff_preview {
-		out_sp := sp if same_fmt else o.to_spec
-		out_fr := fr if same_fmt else o.to_framing
-		diff_as_array := !is_patch && !e.tabular && fr != .Lines && fr != .Seq && (in_doc_count != out_doc_count || in_doc_count > 1 || out_doc_count > 1)
-		if !edit_emit_diff_preview(o, src, edited, disp, sp, fr, out_sp, out_fr, ro, runner, unshared[:], multi_files, o.raw_input || o.to_render != .None, e.binary, same_fmt, diff_as_array, in_doc_count, out_doc_count, osink, stderr_w, alloc) {
+		diff_bin := e.binary || (!same_fmt && o.to_render == .None && out_e.binary)
+		if !edit_emit_diff_preview(o, src, edited, disp, unshared[:], diff_bin, in_doc_count, out_doc_count, osink, stderr_w, alloc) {
 			if osink.failed { return EXIT_USAGE, false, false, true }
 			edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
 			return EXIT_RUNTIME, false, false, false
@@ -2033,18 +2014,8 @@ edit_emit_diff_preview :: proc(
 	o: ^Options,
 	src, edited: []u8,
 	disp: string,
-	in_sp: engine.Spec,
-	in_fr: engine.Framing,
-	out_sp: engine.Spec,
-	out_fr: engine.Framing,
-	ro: tape.Options,
-	runner: ^tape.Runner,
 	unshared: []engine.Edit_Unshare_Event,
-	multi_files: bool,
-	use_unified: bool,
 	is_binary: bool,
-	include_facts: bool,
-	force_array: bool,
 	in_doc_count, out_doc_count: int,
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
@@ -2062,22 +2033,7 @@ edit_emit_diff_preview :: proc(
 		delete(hdr, alloc)
 		if !ok_hdr { return false }
 	}
-	if use_unified {
-		return write_unified_diff(osink, disp, src, edited, is_binary, alloc, o.budget.memory, color = o.color_mode == .Always)
-	}
-	da, ok_da := build_diff_document(o, src, disp, in_sp, in_fr, ro, stderr_w, alloc, force_array = force_array)
-	defer if ok_da { diff_doc_destroy(&da) }
-	db, ok_db := build_diff_document(o, edited, disp, out_sp, out_fr, edit_diff_read_opts(o, out_sp, runner), stderr_w, alloc, force_array = force_array)
-	defer if ok_db { diff_doc_destroy(&db) }
-	if ok_da && ok_db {
-		if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = include_facts, max_depth = int(o.budget.depth), seed = tape.random_seed()}, alloc); derr == nil {
-			defer engine.destroy_diff_result(&dr)
-			if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
-				return false
-			}
-		}
-	}
-	return true
+	return write_unified_diff(osink, disp, src, edited, is_binary, alloc, o.budget.memory, color = o.color_mode == .Always)
 }
 
 // Epilogue for `run_edit`: CI report flush, stdout flush, multi-file summary, and exit status.

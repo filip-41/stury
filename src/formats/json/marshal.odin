@@ -44,7 +44,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, opts: Write_Optio
 
 @(private)
 check_write_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Write_Error {
-	if err := write.check_options(0, 0, opts, {.Indent, .Sort_Keys, .Ascii, .Framing, .Node, .Jcs}); err != nil {
+	if err := write.check_options(0, 0, opts, {.Indent, .Sort_Keys, .Ascii, .Framing, .Node, .Jcs, .Non_Finite}); err != nil {
 		return err
 	}
 	if opts.jcs && (!write.compact(opts) || opts.ascii || opts.framing != .None || opts.non_finite) {

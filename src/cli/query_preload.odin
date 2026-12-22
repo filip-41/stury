@@ -242,7 +242,9 @@ collect_aux_spec_items :: proc(
 				sp, fr, ok := parse_format(pa.format_hint)
 				if !ok {
 					if stderr_w.procedure != nil {
-						fmt.wprintf(stderr_w, "stury: error: unknown format %q for source '%s'\n", pa.format_hint, pa.name)
+						msg := unknown_format_err(pa.format_hint, alloc)
+						fmt.wprintf(stderr_w, "stury: error: source '%s': %s\n", pa.name, msg)
+						delete(msg, alloc)
 					}
 					if owned_path { delete(eff_path, alloc) }
 					destroy_aux_spec_items(&items, alloc)

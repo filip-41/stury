@@ -45,7 +45,7 @@ held_bytes :: proc "contextless" (h: ^Reader, at: uintptr) -> uintptr {
 
 // Finds the `Held` entry at `at` matching `is_map`. A `^map[K]V` can hold both a pointee (`info == nil`) and a map
 // (`info != nil`) entry at the same `at` address, so `is_map` disambiguates them.
-@(private = "file")
+@(private)
 held_of :: proc "contextless" (h: ^Reader, at: uintptr, is_map: bool) -> ^Held {
 	for &b in h.held {
 		if b.at == at && (b.info != nil) == is_map {

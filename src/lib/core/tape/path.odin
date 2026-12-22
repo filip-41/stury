@@ -484,8 +484,18 @@ node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator
 						is_def_ns := false
 						if doc.ext != nil && (doc.format == nil || .Fold_Css not_in doc.format.caps) {
 							ns_node := v
-							if doc.nodes[v].kind == .Array && v + 1 < v_end {
-								ns_node = v + 1
+							if doc.nodes[v].kind == .Array {
+								for elem := v + 1; elem < v_end; {
+									elem_end := node_after(doc, elem)
+									if target >= elem && target < elem_end {
+										ns_node = elem
+										break
+									}
+									elem = elem_end
+								}
+								if ns_node == v && v + 1 < v_end {
+									ns_node = v + 1
+								}
 							}
 							if ns_uri, np := namespace(doc, ns_node); np == .Found && len(ns_uri) > 0 {
 								key_s := string(out.text[lo:][:n])

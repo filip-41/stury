@@ -160,13 +160,21 @@ regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items:
 	ins_n := len(d.inserted_members) if is_obj else len(d.inserted_elems)
 	ins_texts := make([][]u8, ins_n, cx.a) or_return
 	ins_ats := make([]int, ins_n, cx.a) or_return
+	probed: edit.Sibling_Style
+	have_probed := false
 	for i in 0 ..< ins_n {
 		raw_val := d.inserted_members[i].value if is_obj else d.inserted_elems[i].value
 		raw_at := d.inserted_members[i].at if is_obj else d.inserted_elems[i].at
 		if inserted_has_comment(cx, raw_val) {
 			return edit.refuse(.Unspellable_Value, "a comment on an inserted value cannot be spelled inside a YAML flow collection")
 		}
-		t := trim_break(spell_inserted_value(cx, raw_val) or_return)
+		if cn, cok := edit.get_node(cx.ov, raw_val); cok && cn.state == .Replaced && cn.val.kind == .String {
+			if st, _ := edit.explicit_style(cn); st == .None && !have_probed {
+				probed = yaml_probe_style(cx, c, num_base == 0)
+				have_probed = true
+			}
+		}
+		t := trim_break(spell_inserted_value(cx, raw_val, yaml_quote_to_style(probed.quote) if have_probed else .None) or_return)
 		ft := flow_text(cx, c, t, shape_text(cx, t)) or_return
 		if is_obj {
 			k := spell_key(d.inserted_members[i].key, true, cx.a) or_return
@@ -231,18 +239,25 @@ regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items:
 	if has_order {
 		item_lo := make([]u64, num_base, cx.a) or_return
 		item_hi := make([]u64, num_base, cx.a) or_return
+		on_own_line := make([]bool, num_base, cx.a) or_return
+		item_has_eol_cmt := make([]bool, num_base, cx.a) or_return
 		one_per_line := multiline && item_lines && yaml_first_on_line(src, inner_hi)
-		if one_per_line {
-			for it in items[1:] {
-				if !yaml_first_on_line(src, it.start) {
-					one_per_line = false
-					break
-				}
+		eol_indent := item_indent
+		for it, k in items {
+			own := multiline && yaml_first_on_line(src, it.start)
+			on_own_line[k] = own
+			if !own {
+				one_per_line = false
+			} else if len(eol_indent) == 0 {
+				eol_indent = yaml_line_indent(src, it.start)
 			}
+		}
+		if multiline && len(eol_indent) == 0 {
+			eol_indent = string(yaml_line_indent(src, c_lo))
 		}
 		open_next := edit.next_line(src, c_lo)
 		for it, k in items {
-			if !one_per_line {
+			if !on_own_line[k] {
 				item_lo[k] = it.start
 				continue
 			}
@@ -254,12 +269,14 @@ regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items:
 			ilo, ihi := item_lo[k], it.end
 			next_bound := item_lo[k + 1] if k + 1 < num_base else inner_hi
 			comma_pos := scan_flow_comma(src, ihi, next_bound)
-			if comma_pos >= 0 || !removed[k] || one_per_line {
+			allow_eol := edit.line_start(src, next_bound) > edit.line_start(src, ihi)
+			if comma_pos >= 0 || !removed[k] || allow_eol {
 				start_c := u64(comma_pos) + 1 if comma_pos >= 0 else ihi
-				if end_c, ref := flow_eol_comment_end(cx, h, n, c, start_c, next_bound, one_per_line) or_return; ref {
+				if end_c, ref := flow_eol_comment_end(cx, h, n, c, start_c, next_bound, allow_eol) or_return; ref {
 					return nil
 				} else if end_c > 0 {
 					ihi = end_c
+					item_has_eol_cmt[k] = true
 				}
 			}
 			prev_end := item_hi[k - 1] if k > 0 else inner_lo
@@ -275,11 +292,17 @@ regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items:
 		for raw, pos in d.order {
 			k := int(raw)
 			if pos > 0 {
+				prev_k := int(d.order[pos - 1])
+				prev_has_eol := prev_k < num_base && item_has_eol_cmt[prev_k]
+				cur_has_own_indent := k < num_base && on_own_line[k]
 				sb := make([dynamic]u8, 0, 16, cx.a) or_return
 				if one_per_line {
 					append(&sb, cx.eol) or_return
-				} else if item_lines {
-					append(&sb, cx.eol) or_return; append(&sb, item_indent) or_return
+				} else if prev_has_eol || item_lines {
+					append(&sb, cx.eol) or_return
+					if !cur_has_own_indent {
+						append(&sb, eol_indent) or_return
+					}
 				} else if ins_n == 0 && pos < num_base {
 					sp := scan_flow_comma(src, items[pos - 1].end, items[pos].start)
 					gap := src[u64(sp) + 1 : items[pos].start] if sp >= 0 else nil
@@ -294,20 +317,31 @@ regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items:
 					append(&sb, ' ') or_return
 				}
 				append(&moves, edit.Move{text = sb[:], written = true}) or_return
+			} else if item_lines && !one_per_line && k < num_base && !on_own_line[k] && len(eol_indent) > 0 {
+				// First slot starts at line start (`item_lo[0]`); keep moved mid-line items indented.
+				edit.push_move_str(&moves, eol_indent, cx.a) or_return
 			}
 			want_comma := pos + 1 < len(d.order)
 			if k < num_base {
 				it := items[k]
+				move_lo := item_lo[k]
+				// Strip leading line-indent when moving a commentless own-line item onto an inline slot (pos == 0 or after `, `).
+				prev_k := int(d.order[pos - 1]) if pos > 0 else -1
+				prev_eol := prev_k >= 0 && prev_k < num_base && item_has_eol_cmt[prev_k]
+				inline_dest := !one_per_line && ((pos == 0 && !item_lines) || (pos > 0 && !item_lines && !prev_eol))
+				if inline_dest && on_own_line[k] && move_lo == yaml_line_start(src, it.start) {
+					move_lo = it.start
+				}
 				cp := scan_flow_comma(src, it.end, item_hi[k])
 				if cp >= 0 && !want_comma {
-					append(&moves, edit.Move{lo = item_lo[k], hi = u64(cp)}) or_return
+					append(&moves, edit.Move{lo = move_lo, hi = u64(cp)}) or_return
 					if u64(cp) + 1 < item_hi[k] { append(&moves, edit.Move{lo = u64(cp) + 1, hi = item_hi[k]}) or_return }
 				} else if cp < 0 && want_comma {
-					append(&moves, edit.Move{lo = item_lo[k], hi = it.end}) or_return
+					append(&moves, edit.Move{lo = move_lo, hi = it.end}) or_return
 					append(&moves, edit.Move{text = comma_slice, written = true}) or_return
 					if it.end < item_hi[k] { append(&moves, edit.Move{lo = it.end, hi = item_hi[k]}) or_return }
 				} else {
-					append(&moves, edit.Move{lo = item_lo[k], hi = item_hi[k]}) or_return
+					append(&moves, edit.Move{lo = move_lo, hi = item_hi[k]}) or_return
 				}
 			} else {
 				txt := ins_texts[k - num_base]
@@ -320,6 +354,13 @@ regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items:
 		}
 		span_hi := item_hi[num_base - 1]
 		if tc := scan_flow_comma(src, span_hi, inner_hi); tc >= 0 { span_hi = u64(tc) + 1 }
+		last_k := int(d.order[len(d.order) - 1])
+		if last_k < num_base && item_has_eol_cmt[last_k] && span_hi < u64(len(src)) && src[span_hi] != '\n' && src[span_hi] != '\r' {
+			eb := make([dynamic]u8, 0, len(cx.eol) + len(eol_indent), cx.a) or_return
+			append(&eb, cx.eol) or_return
+			append(&eb, eol_indent) or_return
+			append(&moves, edit.Move{text = eb[:], written = true}) or_return
+		}
 		append(cx.splices, edit.Splice{lo = item_lo[0], hi = span_hi, moves = moves[:], seq = len(cx.splices), base_node = tape.Node_Index(c)}) or_return
 		return nil
 	}
@@ -347,7 +388,8 @@ regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items:
 			}
 		}
 		del_lo, del_hi := it.start, it.end
-		if last_surv >= 0 && item_lines && yaml_first_on_line(src, del_lo) {
+		on_own := multiline && yaml_first_on_line(src, del_lo)
+		if last_surv >= 0 && on_own {
 			head_lo, head_hash := edit.comment_head(src, yaml_line_start(src, del_lo), prev_bound)
 			if head_lo < yaml_line_start(src, del_lo) { del_lo = head_hash }
 		}
@@ -360,7 +402,7 @@ regroup_flow :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items:
 				del_hi = u64(cp) + 1
 			}
 		}
-		if item_lines && yaml_first_on_line(src, del_lo) {
+		if on_own {
 			q := del_hi
 			for q < bound && (src[q] == ' ' || src[q] == '\t') { q += 1 }
 			if q < bound && src[q] == '#' {

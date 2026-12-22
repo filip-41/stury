@@ -170,6 +170,9 @@ remap_ext :: proc(doc: ^tape.Document, root, root_end: tape.Node_Index, old_to_n
 		}
 
 		out_ext := doc.ext^
+		if out_ext.sheet.archive_mode == .Heap {
+			out_ext.sheet.archive_mode = .Borrowed
+		}
 		out_ext.format = tape.Markup_Ext{
 			scopes   = new_scopes[:],
 			uris     = new_uris[:],
@@ -201,7 +204,10 @@ remap_ext :: proc(doc: ^tape.Document, root, root_end: tape.Node_Index, old_to_n
 			docbuf.sort_by_node(new_ends[:], false)
 		}
 		out_ext := doc.ext^
-		out_ext.format = tape.Html_Ext{ends = new_ends[:], texts = f.texts, pieces = f.pieces, infer = f.infer}
+		if out_ext.sheet.archive_mode == .Heap {
+			out_ext.sheet.archive_mode = .Borrowed
+		}
+		out_ext.format = tape.Html_Ext{ends = new_ends[:], texts = f.texts, pieces = f.pieces, infer = f.infer, scripting = f.scripting}
 		return tape.ext_make(out_ext, doc_alloc)
 	case tape.Tabular_Ext, nil:
 	}

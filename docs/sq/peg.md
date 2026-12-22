@@ -6,17 +6,19 @@ Custom configs, diffs, and multi-line logs don't fit JSON, YAML, or TOML, and re
 printf '# edge proxy\nserver {\n  listen 8080;\n  location /api {\n    proxy_pass http://backend:9000;\n    proxy_buffering off;\n  }\n}\n' \
 | stury -R -s --sq '
 let nginx = ~peg##{
-  %skip     := ([ \t\r\n] / "#" [^\n]*)+
-  file      <- @[ stmt* ] !.
+  %skip     := [ \t]+
+  file      <- _ws @[ (stmt _ws)* ] !.
   stmt      <- block / directive
-  block     <- { kind = "block", name: ident, args: @[ arg* ], "{" body: @[ stmt* ] "}" }
+  block     <- { kind = "block", name: ident, args: @[ arg* ], "{" _ws body: @[ (stmt _ws)* ] "}" }
   directive <- { kind = "directive", name: ident, args: @[ arg+ ] ";" }
   ident     := [a-zA-Z_][a-zA-Z0-9_-]*
-  arg       <- num / bool_kw / quoted / bare
-  num       := [0-9]+ ![^\s;{}#"] :int
-  bool_kw   := ("on" / "off") ![^\s;{}#"] :bool
-  quoted    := "\"" <~r/(?:[^"\\]|\\.)*/> "\""
-  bare      := [^\s;{}#"]+
+  arg       <- num / bool_kw / dquoted / squoted / bare
+  num       := [0-9]+ ![^\s;{}#"'] :int
+  bool_kw   := ("on" / "off") ![^\s;{}#"'] :bool
+  dquoted   := "\"" <~r/(?:[^"\\]|\\.)*/> "\""
+  squoted   := "'" <~r/(?:[^'\\]|\\.)*/> "'"
+  bare      := [^\s;{}#"']+
+  _ws       := ([ \t\r\n] / "#" [^\n]*)*
 }##;
 let cfg = parse(raw(input), nginx);
 [for srv in cfg[*] where matches(srv, ~p{ kind: "block", name: "server" }) {
@@ -106,13 +108,17 @@ Validate an embedded `nginx.conf: |` inside a Kubernetes YAML `ConfigMap` — `a
 printf 'apiVersion: v1\nkind: ConfigMap\ndata:\n  nginx.conf: |\n    server {\n      listen 80;\n      proxy_pass http://insecure;\n    }\n' \
 | stury check --from yaml --sq '
 let nginx = ~peg##{
-  %skip     := ([ \t\r\n] / "#" [^\n]*)+
-  file      <- @[ stmt* ] !.
+  %skip     := [ \t]+
+  file      <- _ws @[ (stmt _ws)* ] !.
   stmt      <- block / directive
-  block     <- { name: ident, args: @[ arg* ], "{" body: @[ stmt* ] "}" }
+  block     <- { name: ident, args: @[ arg* ], "{" _ws body: @[ (stmt _ws)* ] "}" }
   directive <- { name: ident, args: @[ arg+ ] ";" }
   ident     := [a-zA-Z_][a-zA-Z0-9_-]*
-  arg       := '"' ('\\' . / [^"\\\r\n])* '"' / "'" ('\\' . / [^'\\\r\n])* "'" / [^\s;{}#"']+
+  arg       <- dquoted / squoted / bare
+  dquoted   := "\"" <~r/(?:[^"\\]|\\.)*/> "\""
+  squoted   := "'" <~r/(?:[^'\\]|\\.)*/> "'"
+  bare      := [^\s;{}#"']+
+  _ws       := ([ \t\r\n] / "#" [^\n]*)*
 }##;
 let cfg = parse(input.data["nginx.conf"], nginx);
 check {
@@ -141,29 +147,30 @@ printf 'diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1,3 +1,4 @
 let git_diff = ~peg{
   diff      <- @[ file_blk* ] !.
   file_blk  <- {
-    "diff --git " _hdr_line
+    "diff --git " old: path_tok " " new: path_tok _nl_eof
     _meta*
-    ("--- " old: line_val _nl "+++ " new: line_val _nl hunks: @[ hunk+ ])?
+    ("--- " [^\r\n]* _nl_eof "+++ " [^\r\n]* _nl_eof hunks: @[ hunk* ])?
   }
-  _hdr_line := [^\r\n]* _nl
-  _meta     := !("diff --git " / "--- ") [^\r\n]* _nl
+  _meta     := !("diff --git " / "--- ") ([^\r\n]+ _nl_eof / _nl)
   hunk      <- {
     "@@ -" old_start: uint ("," old_len: uint)?
     " +"   new_start: uint ("," new_len: uint)?
-    " @@" [^\r\n]* _nl
+    " @@" [^\r\n]* _nl_eof
     lines: @[ hunk_line* ]
   }
-  hunk_line <- { op: <[+\- ]>, text: line_val (_nl / !.) } / _noeol
-  _noeol    := "\\ No newline at end of file" (_nl / !.)
+  hunk_line <- { op: <[+\- ]>, text: line_val _nl_eof } / _noeol
+  _noeol    := "\\ No newline at end of file" _nl_eof
+  path_tok  := [^\r\n ]+
   uint      := [0-9]+ :int
   line_val  := [^\r\n]*
   _nl       := "\r"? "\n"
+  _nl_eof   := _nl / !.
 };
 let files = parse(raw(input), git_diff);
 [group f in files[*] by path = f.new into fs {
   let adds = count(for x in fs[*] { for h in x.hunks[*] { for l in h.lines[*] where l.op == "+" { yield l } } });
   let dels = count(for x in fs[*] { for h in x.hunks[*] { for l in h.lines[*] where l.op == "-" { yield l } } });
-  yield { path, adds, dels, first_hunk_line: loc(first(fs).hunks[0]).line }
+  yield { path, adds, dels, first_hunk_line: loc(first(fs).hunks[0]).line ?? null }
 }]
 ' --to csv
 ```
@@ -250,7 +257,7 @@ let sexp = ~peg{
 - **`matches(subject, g)`:** Whole-string recognition without allocating a parse tree (`false` for non-strings and `absent`).
 - **`search(subject, g[, opts])`:** Scans strings, `raw(input)`, or document string leaves (`{ scope: 'tree' }` matches whole leaves), skipping non-starting bytes via a compiled `FIRST` byte set. Each hit has `{ kind: 'text', value, offset, length, captures, loc }` (plus `node`/`path` on trees; `captures` mirrors top-level keys of object `value`; honors `scope`, `max_matches`, `overlap`, `comments`).
 - **`match` arms:** Inline `~peg{ ... }` / `~peg#{ ... }#` literals bind top-level `k: e` and `k = lit` fields directly into guards and bodies (unmatched optionals bind `absent`; works in `or`-patterns with matching names, including alongside `~r/.../`). To match a `let`-bound grammar variable `g`, use a guard: `x if matches(x, g) -> parse(x, g)`.
-- **Provenance & export:** `type(g)` is `'grammar'`. `parse()` returns a native document (`format: "peg"`) whose nodes carry `loc()` (propagating origin from `raw(input)` or document string fields; `k = lit` returns `absent`) and `raw(root)`. Outputs convert via `--to json/yaml/toml/csv/parquet` (`--to toml` requires an object root).
+- **Provenance & export:** `type(g)` is `'grammar'`. `parse()` returns a native document (`format: "peg"`) whose nodes carry `loc()` (1-based `line` and `column` plus byte `offset`, propagating origin from `raw(input)` or document string fields; the root node starts after leading `%skip` matching JSON/YAML/TOML, while `raw(root)` covers the full input span; synthetic `k = lit` fields have no input span so `loc()` returns `absent`). Outputs convert via `--to json/yaml/toml/csv/parquet` (`--to toml` requires an object root).
 - **Direct embedding in `jq` and `SQL`:** `~peg{ ... }`, `~peg#{ ... }#`, and `~peg("...")` are also registered as a cross-language `Embed_Lang` (parses string input with the entry rule, raising a `line, col` error on mismatch or non-string input; SQL scalar position propagates `NULL`). Wrap in `try ~peg{ ... }` in jq for fallible parsing, `UNNEST(~peg{ ... }(col))` in SQL for array roots, or `~sq{ ... }` when you need `search()`, `try_parse()`, or `{ rule, partial }`.
 
 ```sq
@@ -312,7 +319,7 @@ Comments start with `#` to end of line; `;` between rules is optional.
 ### Static checks and runtime budgets
 
 - **Compile-time checks:** Every `~peg` literal compiles once with `line:col` errors. Direct and mutual left recursion (reporting the cycle path) and empty-matching loops (`e*`, `e+`, `e{m,}`) are rejected statically. Compile limits: 512 rules, 16,384 bytecode instructions, 64 nesting levels, repeat bounds `0..1024`.
-- **Runtime safety:** Execution runs on an iterative bytecode VM (no native stack overflow) with a bounded selective memo cache (at most 320 KiB, scaled down under tight `--max-memory`). All operations enforce `--max-steps`, `--max-depth` (grammar call frames), `--max-nodes`, `--max-memory`, and cancellation.
+- **Runtime safety:** Execution runs on an iterative bytecode VM (no native stack overflow) with a bounded selective memo cache (at most 320 KiB, scaled down under tight `--max-memory`) and a default step safeguard of `10,000,000` VM steps (matching the `10,000,000` total non-linear regex retry safeguard across start positions). All operations enforce `--max-steps` (which overrides the default both tighter and looser), `--max-depth` (grammar call frames), `--max-nodes`, `--max-memory`, and cancellation.
 - **Planner & threads:** `parse(raw(input), g)` and `search(raw(input), g)` skip full-DOM parsing; compiled grammars are immutable and thread-safe under `--threads N`.
 
 ### Gotchas

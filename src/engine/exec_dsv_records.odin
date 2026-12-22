@@ -171,8 +171,8 @@ run_dsv_slot_waves :: proc(
 
 	wave: Delim_Wave
 	wave_ok := false
-	if runner != nil && runner.threads > 0 && len(src) - int(data_start) >= max(RECORDS_PARALLEL_FROM, 4096) {
-		wave, wave_ok = delim_wave_open_from(src, data_start, '\n', DSV_WAVE_BYTES, runner, (runner.threads + 1) * 4)
+	if r_threads, rok := tape.runner_ready(runner); rok && len(src) - int(data_start) >= max(RECORDS_PARALLEL_FROM, 4096) {
+		wave, wave_ok = delim_wave_open_from(src, data_start, '\n', DSV_WAVE_BYTES, runner, (r_threads + 1) * 4)
 	}
 	if !wave_ok {
 		slots_one: [1]Dsv_Slot
@@ -255,7 +255,8 @@ exec_dsv_records_coarse_parallel :: proc(
 	opts: ^Exec_Options,
 ) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
 	dspec, is_dsv := dec.spec.(dsv.Spec)
-	if !is_dsv || ro.runner == nil || ro.runner.threads <= 0 || !dsv_fast_eligible(dspec, ro, opts, allow_infer = true) {
+	r_threads, rok := tape.runner_ready(ro.runner)
+	if !is_dsv || !rok || !dsv_fast_eligible(dspec, ro, opts, allow_infer = true) {
 		return {}, 0, false
 	}
 
@@ -279,7 +280,7 @@ exec_dsv_records_coarse_parallel :: proc(
 	if len(src) - int(hdr.data_start) < max(RECORDS_PARALLEL_FROM, 4096) {
 		return {}, 0, false
 	}
-	wave, w_ok := delim_wave_open_from(src, hdr.data_start, '\n', DSV_WAVE_BYTES, ro.runner, (ro.runner.threads + 1) * 4)
+	wave, w_ok := delim_wave_open_from(src, hdr.data_start, '\n', DSV_WAVE_BYTES, ro.runner, (r_threads + 1) * 4)
 	if !w_ok {
 		return {}, 0, false
 	}

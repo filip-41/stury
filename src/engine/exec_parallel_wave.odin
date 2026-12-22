@@ -271,7 +271,7 @@ Delim_Wave :: struct {
 // Returns `ok = false` when fewer than 2 parallel chunks exist.
 @(private)
 delim_wave_open_from :: proc(src: []u8, start_pos: u64, delim: u8, wave_bytes: u64, runner: ^tape.Runner, max_chunks := tape.MAX_RECORD_CHUNKS) -> (w: Delim_Wave, ok: bool) {
-	if runner == nil || runner.threads <= 0 || start_pos >= u64(len(src)) {
+	if _, rok := tape.runner_ready(runner); !rok || start_pos >= u64(len(src)) {
 		return {}, false
 	}
 	cap_n := clamp(max_chunks, 0, tape.MAX_RECORD_CHUNKS)
@@ -379,11 +379,8 @@ pipeline_open :: proc(
 	release_ctx: rawptr = nil,
 	release_minus: u64 = 0,
 ) -> bool {
-	if runner == nil || runner.start == nil || runner.finish == nil {
-		return false
-	}
-	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed)
-	if threads <= 0 {
+	threads, rok := tape.runner_ready(runner)
+	if !rok {
 		return false
 	}
 	bom := u64(spell.bom_length(src))
@@ -567,9 +564,11 @@ pipeline_run :: proc(
 		}
 	}
 
-	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed)
-	n_helpers := min(threads, max(p.est_chunks - 1, 1))
-	runner.start(runner.data, n_helpers, helper_fn, &rc)
+	threads, rok := tape.runner_ready(runner)
+	n_helpers := min(threads, max(p.est_chunks - 1, 1)) if rok else 0
+	if n_helpers > 0 {
+		runner.start(runner.data, n_helpers, helper_fn, &rc)
+	}
 
 	coord_arena: mem.Dynamic_Arena
 	if use_arena {
@@ -619,5 +618,7 @@ pipeline_run :: proc(
 		pipeline_wait_slot(p, s)
 	}
 	pipeline_stop(p)
-	runner.finish(runner.data)
+	if n_helpers > 0 {
+		runner.finish(runner.data)
+	}
 }

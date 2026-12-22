@@ -93,8 +93,9 @@ Eval_Ctx :: struct {
 	// Non-zero while a streaming caller holds a cached regex pointer across callbacks.
 	regex_cache_pinned: int,
 
-	// Current AST byte offset for runtime error `line:col` reporting (-1 when unset).
-	cur_offset: int,
+	// Current AST byte offset and source file id for runtime error `line:col` reporting (-1 when unset).
+	cur_offset:  int,
+	cur_file_id: u32,
 
 	// Active source filename override while validating a `source` declaration.
 	cur_source_file: string,
@@ -103,12 +104,24 @@ Eval_Ctx :: struct {
 @(private = "file")
 has_line_col_prefix :: proc(s: string) -> bool {
 	i := 0
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' { i += 1 }
-	if i == 0 || i >= len(s) || s[i] != ':' { return false }
-	i += 1
-	j := i
-	for j < len(s) && s[j] >= '0' && s[j] <= '9' { j += 1 }
-	return j > i && j + 1 < len(s) && s[j] == ':' && s[j + 1] == ' '
+	for i < len(s) {
+		j := i
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' { j += 1 }
+		if j > i && j < len(s) && s[j] == ':' {
+			k := j + 1
+			for k < len(s) && s[k] >= '0' && s[k] <= '9' { k += 1 }
+			if k > j + 1 && k + 1 < len(s) && s[k] == ':' && s[k + 1] == ' ' {
+				return true
+			}
+		}
+		// Allow one leading `filename:` prefix before `line:col: `.
+		if i > 0 { break }
+		col := strings.index_byte(s, ':')
+		if col < 0 { break }
+		if sp := strings.index_byte(s, ' '); sp >= 0 && sp < col { break }
+		i = col + 1
+	}
+	return false
 }
 
 // Attaches `line:col: ` from `offset` to raw `lib/query` errors (e.g. `.Zero_Divisor`, `.Parse`,
@@ -118,7 +131,10 @@ has_line_col_prefix :: proc(s: string) -> bool {
 ctx_wrap_query_err :: proc(ctx: ^Eval_Ctx, offset: int) -> query.Status {
 	h := ctx.h
 	if h == nil || h.tainted { return .Error }
-	if ctx.prog == nil || len(ctx.prog.source) == 0 || offset < 0 { return .Error }
+	if ctx.prog == nil || offset < 0 { return .Error }
+	if sf, ok := program_source_for(ctx.prog, Span{file_id = ctx.cur_file_id, lo = offset}); !ok || len(sf.text) == 0 {
+		return .Error
+	}
 	#partial switch h.err.kind {
 	case .None, .Memory, .Budget, .Depth:
 		return .Error
@@ -165,21 +181,28 @@ resolve_doc_file :: proc(ctx: ^Eval_Ctx, doc: ^tape.Document) -> string {
 
 @(private)
 ctx_raise_at :: proc(ctx: ^Eval_Ctx, offset: int, parts: ..string) -> query.Status {
-	if ctx.prog != nil && len(ctx.prog.source) > 0 && offset >= 0 {
-		line, col := peg.offset_to_line_col(ctx.prog.source, offset)
-		buf: [32]u8
-		prefix := fmt.bprintf(buf[:], "%d:%d: ", line, col)
-		if len(parts) < 16 {
-			all: [16]string
-			all[0] = prefix
-			copy(all[1:], parts)
-			return query.raise_text(ctx.h, ..all[:len(parts) + 1])
-		}
-		if all_dyn, err := make([]string, len(parts) + 1, query.heap_allocator(ctx.h)); err == nil {
-			defer delete(all_dyn, query.heap_allocator(ctx.h))
-			all_dyn[0] = prefix
-			copy(all_dyn[1:], parts)
-			return query.raise_text(ctx.h, ..all_dyn)
+	if ctx.prog != nil && offset >= 0 {
+		if sf, ok := program_source_for(ctx.prog, Span{file_id = ctx.cur_file_id, lo = offset}); ok && len(sf.text) > 0 {
+			line, col := peg.offset_to_line_col(sf.text, offset)
+			buf: [512]u8
+			prefix: string
+			if ctx.cur_file_id > 0 && len(sf.name) > 0 && len(sf.name) + 32 < len(buf) {
+				prefix = fmt.bprintf(buf[:], "%s:%d:%d: ", sf.name, line, col)
+			} else {
+				prefix = fmt.bprintf(buf[:], "%d:%d: ", line, col)
+			}
+			if len(parts) < 16 {
+				all: [16]string
+				all[0] = prefix
+				copy(all[1:], parts)
+				return query.raise_text(ctx.h, ..all[:len(parts) + 1])
+			}
+			if all_dyn, err := make([]string, len(parts) + 1, query.heap_allocator(ctx.h)); err == nil {
+				defer delete(all_dyn, query.heap_allocator(ctx.h))
+				all_dyn[0] = prefix
+				copy(all_dyn[1:], parts)
+				return query.raise_text(ctx.h, ..all_dyn)
+			}
 		}
 	}
 	return query.raise_text(ctx.h, ..parts)
@@ -858,11 +881,16 @@ eval_root_expr :: proc(ctx: ^Eval_Ctx, e: ^Expr, emit: Emit_Proc, user: rawptr) 
 @(private)
 eval_declarations :: proc(ctx: ^Eval_Ctx) -> query.Status {
 	prev_off := ctx.cur_offset
-	defer ctx.cur_offset = prev_off
+	prev_fid := ctx.cur_file_id
+	defer {
+		ctx.cur_offset = prev_off
+		ctx.cur_file_id = prev_fid
+	}
 	for &decl in ctx.prog.decls {
 		ctx.cur_offset = decl.offset
+		ctx.cur_file_id = decl.span.file_id
 		#partial switch decl.kind {
-		case .Shape, .Input, .Def:
+		case .Shape, .Input, .Def, .Include:
 			continue
 		case .Let:
 			is_destruct := decl.pattern != nil && decl.pattern.kind != .Bind
@@ -968,8 +996,9 @@ eval_borrowed_ident :: #force_inline proc "contextless" (ctx: ^Eval_Ctx, e: ^Exp
 @(private)
 eval_value_expr :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (res_val: query.Value, res_status: query.Status) #no_bounds_check {
 	if e == nil { return query.ABSENT, .Ok }
+	if st := ctx_step(ctx); st != .Ok { return query.ABSENT, st }
 	// Fast path for infallible leaf expressions and direct local-slot member reads:
-	// skip depth/step tracking, cur_offset save/restore, and error-wrapping defers.
+	// skip depth tracking, cur_offset save/restore, and error-wrapping defers.
 	#partial switch e.kind {
 	case .Absent:
 		return query.ABSENT, .Ok
@@ -1012,14 +1041,16 @@ eval_value_expr :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (res_val: query.Value, res_
 	}
 	if st := ctx_enter(ctx); st != .Ok { return query.ABSENT, st }
 	defer ctx.depth -= 1
-	if st := ctx_step(ctx); st != .Ok { return query.ABSENT, st }
 	prev_off := ctx.cur_offset
+	prev_fid := ctx.cur_file_id
 	ctx.cur_offset = e.offset
+	ctx.cur_file_id = e.span.file_id
 	defer {
 		if res_status != .Ok {
 			_ = ctx_wrap_query_err(ctx, e.offset)
 		}
 		ctx.cur_offset = prev_off
+		ctx.cur_file_id = prev_fid
 	}
 
 	#partial switch e.kind {
@@ -1074,12 +1105,15 @@ eval_seq_expr :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr) -
 	defer ctx.depth -= 1
 	if st := ctx_step(ctx); st != .Ok { return false, st }
 	prev_off := ctx.cur_offset
+	prev_fid := ctx.cur_file_id
 	ctx.cur_offset = e.offset
+	ctx.cur_file_id = e.span.file_id
 	defer {
 		if res_status != .Ok {
 			_ = ctx_wrap_query_err(ctx, e.offset)
 		}
 		ctx.cur_offset = prev_off
+		ctx.cur_file_id = prev_fid
 	}
 
 	#partial switch e.kind {

@@ -242,6 +242,19 @@ serve_compile_or_get_jsonpath :: proc(
 }
 
 
+@(private = "file", optimization_mode = "favor_size")
+build_sq_opts_key :: proc(allow_files: bool, root_dir: string, alloc: runtime.Allocator) -> string {
+	sb := strings.builder_make(0, 32, alloc)
+	strings.write_string(&sb, "sq:")
+	if allow_files {
+		strings.write_string(&sb, "f=1:")
+		strings.write_string(&sb, root_dir)
+	} else {
+		strings.write_string(&sb, "f=0")
+	}
+	return strings.to_string(sb)
+}
+
 @(private, optimization_mode = "favor_size")
 serve_compile_or_get_sq :: proc(
 	srv: ^Serve_State,
@@ -253,19 +266,48 @@ serve_compile_or_get_sq :: proc(
 	err_code, err_msg: string,
 	err_line, err_col: u64,
 ) {
-	opts_key := "sq"
+	opts_key := build_sq_opts_key(srv.allow_files, srv.root_dir, req_alloc)
+	defer delete(opts_key, req_alloc)
 	if hit, ok := serve_cache_get(&srv.cache, .Sq, opts_key, source); ok {
-		return hit, true, "", "", 0, 0
+		if len(hit.deps) == 0 || serve_deps_fresh(hit.deps, req_alloc) {
+			return hit, true, "", "", 0, 0
+		}
+		serve_cache_remove(&srv.cache, hit)
+		serve_cache_entry_release(hit)
 	}
 	ca := srv.cache.s3.alloc
-	prog, cerr, cmsg := stury.sq_compile(source, {}, ca)
+	mod_ctx := Serve_Mod_Compile_Ctx{srv = srv, dep_alloc = ca}
+	mod_ctx.deps.allocator = ca
+	keep_owned := false
+	defer if !keep_owned {
+		for d in mod_ctx.deps { delete(d.canon_path, ca) }
+		delete(mod_ctx.deps)
+	}
+	sq_span: stury.Sq_Span
+	sq_err_file := ""
+	sq_err_src := ""
+	prog, cerr, cmsg := stury.sq_compile(source, {
+		resolver = {user = &mod_ctx, resolve = serve_sq_resolve_compile},
+	}, ca, err_span = &sq_span, err_file = &sq_err_file, err_src = &sq_err_src)
 	if cerr != .None || prog == nil {
 		if prog != nil { stury.sq_destroy(prog) }
-		msg := strings.clone(cmsg if cmsg != "" else "invalid sq program", req_alloc)
-		if cmsg != "" { delete(cmsg, ca) }
-		return nil, false, "COMPILE_ERROR", msg, 0, 0
+		defer {
+			if cmsg != "" { delete(cmsg, ca) }
+			if sq_err_file != "" { delete(sq_err_file, ca) }
+			if sq_err_src != "" { delete(sq_err_src, ca) }
+		}
+		if mod_ctx.budget_exceeded {
+			return nil, false, "BUDGET_EXCEEDED", strings.clone("included sq file exceeds memory budget", req_alloc), 0, 0
+		}
+		if mod_ctx.denied {
+			msg := "sq include file access is disabled (start server with --allow-files)" if !srv.allow_files else "sq include file access denied outside allowed directories"
+			return nil, false, "FORBIDDEN_IO", strings.clone(msg, req_alloc), 0, 0
+		}
+		err_text := sq_err_src if len(sq_err_src) > 0 else source
+		return serve_compile_offset_err(cerr != .None, err_text, sq_span.lo, cmsg, "invalid sq program", "out of memory compiling sq program", req_alloc)
 	}
-	return serve_cache_finish_entry(srv, {kind = .Sq, sq_prog = prog}, opts_key, source, req_alloc)
+	keep_owned = true
+	return serve_cache_finish_entry(srv, {kind = .Sq, sq_prog = prog, deps = mod_ctx.deps[:]}, opts_key, source, req_alloc)
 }
 
 @(private, optimization_mode = "favor_size")

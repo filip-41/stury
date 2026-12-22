@@ -298,23 +298,32 @@ piece_decode_key :: proc(dst: ^[dynamic]u8, f: ^tape.Format, src: []u8, key: tap
 	if room > max(int) - at {
 		return 0, 0, .Out_Of_Memory
 	}
-	if room == 0 {
+	if room == 0 && key.kind == .String && key.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 {
 		return at, 0, nil
 	}
 	if at + room > raw.cap {
 		non_zero_reserve(dst, at + room) or_return
 	}
 	raw.len = at + room
-	text, ok := tape.node_text(f, src, key, dst[at:])
+	text, ok := tape.node_text(f, src, key, dst[at:at + room])
 	if !ok {
-		text = ""
-	}
-	if len(text) > room {
-		text = text[:room]
-	}
-	if u64(len(text)) > u64(max(u32)) {
 		raw.len = at
 		return 0, 0, .Out_Of_Memory
+	}
+	if u64(len(text)) > u64(max(u32)) || len(text) > max(int) - at {
+		raw.len = at
+		return 0, 0, .Out_Of_Memory
+	}
+	if len(text) > room {
+		if room > 0 && raw_data(text) == raw_data(dst[at:]) {
+			raw.len = at
+			return 0, 0, .Out_Of_Memory
+		}
+		raw.len = at
+		non_zero_reserve(dst, at + len(text)) or_return
+		raw.len = at + len(text)
+		copy(dst[at:], text)
+		return at, len(text), nil
 	}
 	if len(text) > 0 && raw_data(text) != raw_data(dst[at:]) {
 		copy(dst[at:], text)

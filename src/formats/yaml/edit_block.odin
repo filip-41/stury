@@ -71,7 +71,7 @@ apply_container_delta :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, stack
 }
 
 @(private)
-spell_inserted_value :: proc(cx: ^Cx, ins_h: edit.Handle) -> (out: []u8, err: edit.Error) {
+spell_inserted_value :: proc(cx: ^Cx, ins_h: edit.Handle, fallback_style: tape.Style = .None) -> (out: []u8, err: edit.Error) {
 	cn, ok := edit.get_node(cx.ov, ins_h)
 	if !ok { return nil, edit.refuse(.Bad_Handle, "invalid inserted handle") }
 	validate_overlay_comments(cx.ov, ins_h) or_return
@@ -82,6 +82,9 @@ spell_inserted_value :: proc(cx: ^Cx, ins_h: edit.Handle) -> (out: []u8, err: ed
 	}
 	b := make([dynamic]u8, 0, 64, cx.a) or_return
 	cn_st, _ := edit.explicit_style(cn)
+	if cn_st == .None && fallback_style != .None && cn.state == .Replaced && cn.val.kind == .String {
+		cn_st = fallback_style
+	}
 	spell_overlay_value(cx, ins_h, cn, cn_st, &b) or_return
 	return b[:], nil
 }
@@ -253,15 +256,31 @@ block_insert_text :: proc(cx: ^Cx, key: string, is_obj: bool, vt: []u8, col: int
 }
 
 @(private = "file")
-spell_block_insert :: proc(cx: ^Cx, d: ^edit.Container_Delta, is_obj: bool, ins_idx, col: int) -> (text: []u8, at: int, err: edit.Error) {
+spell_block_insert :: proc(cx: ^Cx, d: ^edit.Container_Delta, is_obj: bool, ins_idx, col: int, fallback_style: tape.Style = .None) -> (text: []u8, at: int, err: edit.Error) {
 	if is_obj {
 		ins := d.inserted_members[ins_idx]
-		vt := spell_inserted_value(cx, ins.value) or_return
+		vt := spell_inserted_value(cx, ins.value, fallback_style) or_return
 		return block_insert_text(cx, ins.key, true, vt, col) or_return, ins.at, nil
 	}
 	ins := d.inserted_elems[ins_idx]
-	vt := spell_inserted_value(cx, ins.value) or_return
+	vt := spell_inserted_value(cx, ins.value, fallback_style) or_return
 	return block_insert_text(cx, "", false, vt, col) or_return, ins.at, nil
+}
+
+@(private = "file")
+yaml_lazy_insert_style :: proc(cx: ^Cx, c: u32, items_empty: bool, vh: edit.Handle, probed: ^edit.Sibling_Style, have_probed: ^bool) -> tape.Style {
+	cn, cok := edit.get_node(cx.ov, vh)
+	if !cok || cn.state != .Replaced || cn.val.kind != .String {
+		return .None
+	}
+	if st, _ := edit.explicit_style(cn); st != .None {
+		return .None
+	}
+	if !have_probed^ {
+		probed^ = yaml_probe_style(cx, c, items_empty)
+		have_probed^ = true
+	}
+	return yaml_quote_to_style(probed^.quote)
 }
 
 @(private = "file")
@@ -297,6 +316,8 @@ reorder_block :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items
 	end := hi[count_base - 1]
 	open_end := end > 0 && src[end - 1] != '\n'
 	moves := make([dynamic]edit.Move, 0, 3 * len(d.order), cx.a) or_return
+	probed: edit.Sibling_Style
+	have_probed := false
 
 	for raw, p in d.order {
 		if p > 0 {
@@ -313,7 +334,10 @@ reorder_block :: proc(cx: ^Cx, h: edit.Handle, n: ^edit.Edit_Node, c: u32, items
 		}
 		last, k := p == len(d.order) - 1, int(raw)
 		if k >= count_base {
-			m, _ := spell_block_insert(cx, d, is_obj, k - count_base, col) or_return
+			ins_idx := k - count_base
+			vh := d.inserted_members[ins_idx].value if is_obj else d.inserted_elems[ins_idx].value
+			fb := yaml_lazy_insert_style(cx, c, count_base == 0, vh, &probed, &have_probed)
+			m, _ := spell_block_insert(cx, d, is_obj, ins_idx, col, fb) or_return
 			b := make([dynamic]u8, 0, len(m) + col + 2, cx.a) or_return
 			if !(compact && p == 0) { put_spaces_to(&b, col) or_return }
 			append(&b, ..m) or_return
@@ -394,8 +418,12 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 
 	Block_Ins :: struct { at: int, text: []u8 }
 	sorted_ins := make([]Block_Ins, ins_n, cx.a) or_return
+	probed: edit.Sibling_Style
+	have_probed := false
 	for i in 0 ..< ins_n {
-		mt, raw_at := spell_block_insert(cx, d, is_obj, i, col) or_return
+		vh := d.inserted_members[i].value if is_obj else d.inserted_elems[i].value
+		fb := yaml_lazy_insert_style(cx, c, num_items == 0, vh, &probed, &have_probed)
+		mt, raw_at := spell_block_insert(cx, d, is_obj, i, col, fb) or_return
 		sorted_ins[i] = {at = num_items if raw_at < 0 || raw_at > num_items else raw_at, text = mt}
 	}
 	base_sort.stable_by(sorted_ins, proc(a, b: Block_Ins) -> bool { return a.at < b.at })

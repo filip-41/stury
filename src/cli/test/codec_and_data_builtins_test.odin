@@ -88,6 +88,18 @@ cli_decode_encode_and_data_builtins :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r_env)
 		testing.expectf(t, r_env.code == 0, "dotenv decode failed: %s", r_env.stderr)
 		testing.expect_value(t, r_env.stdout, "3000\n")
+
+		r_prop := invoke_str({"-c", `decode("properties") | ."a.b"`}, `"a.b=hello\\u0020world\n"`)
+		defer run_out_destroy(&r_prop)
+		testing.expectf(t, r_prop.code == 0 && r_prop.stdout == "\"hello world\"\n", "properties decode failed: rc=%d out=%q err=%s", r_prop.code, r_prop.stdout, r_prop.stderr)
+
+		r_lua := invoke_str({"-c", `decode("lua") | .port`}, `"return { port = 8080 }\n"`)
+		defer run_out_destroy(&r_lua)
+		testing.expectf(t, r_lua.code == 0 && r_lua.stdout == "8080\n", "lua decode failed: rc=%d out=%q err=%s", r_lua.code, r_lua.stdout, r_lua.stderr)
+
+		r_lua_enc := invoke_str({"-r", `encode("lua")`}, `{"host":"localhost","port":8080}`)
+		defer run_out_destroy(&r_lua_enc)
+		testing.expectf(t, r_lua_enc.code == 0 && strings.contains(r_lua_enc.stdout, "\n  "), "lua encode should indent nicely: rc=%d out=%q err=%s", r_lua_enc.code, r_lua_enc.stdout, r_lua_enc.stderr)
 	}
 	{
 		r_bin := invoke_str(

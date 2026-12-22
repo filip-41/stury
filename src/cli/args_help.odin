@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:io"
 import "core:strconv"
 import "core:strings"
+import "stury:engine"
 
 @(private = "file", optimization_mode = "favor_size")
 flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
@@ -188,22 +189,21 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 	switch long {
 	case "from", "to", "output", "dups", "config", "no-config", "decompress", "zstd-dict", "encoding",
 	     "glob", "files-from", "no-ignore", "compress", "compress-level",
+	     "where", "path-out",
 	     "threads", "max-depth", "max-memory", "max-nodes", "expansion-limit", "help":
 		return true
 	case "encoding-lossy":
-		return topic in (bit_set[Help_Topic]{.Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl})
+		return topic in (bit_set[Help_Topic]{.Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Properties, .Lua})
 	case "compact-output", "indent", "tab", "sort-keys", "ascii-output":
-		return topic in (bit_set[Help_Topic]{.Json, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl})
+		return topic in (bit_set[Help_Topic]{.Json, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Properties, .Lua})
 	case "facts":
-		return topic in (bit_set[Help_Topic]{.Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar, .Bstury})
-	case "where", "path-out":
-		return topic in (bit_set[Help_Topic]{.Json, .Xml, .Html, .Cbor, .Msgpack, .Bstury})
+		return topic in (bit_set[Help_Topic]{.Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Properties, .Lua, .Cbor, .Msgpack, .Columnar, .Bstury})
 	}
 	#partial switch topic {
 	case .Json:
 		switch long {
 		case "seq", "non-finite", "color-output", "monochrome-output", "raw-output",
-		     "join-output", "raw-output0", "unbuffered", "with", "stream", "stream-errors", "canonical-jcs":
+		     "join-output", "raw-output0", "unbuffered", "with", "stream", "stream-errors", "canonical-jcs", "warn":
 			return true
 		}
 	case .Csv:
@@ -234,7 +234,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool {
 	head := ""
 	#partial switch topic {
-	case .Json:     head = "JSON / JSONC / JSON5 / NDJSON / JCS input and output\n"
+	case .Json:     head = "JSON / JSONC / JSON5 / NDJSON / JSON-seq / JCS input and output\n"
 	case .Csv:      head = "CSV / TSV / plain delimited input and output\n"
 	case .Yaml:     head = "YAML 1.2 input and output (merge keys via --from yaml:merge or --yaml-schema 1.1)\n"
 	case .Xml:      head = "XML 1.0 input and output\n"
@@ -242,7 +242,9 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	case .Toml:     head = "TOML 1.0 / 1.1 input and output\n"
 	case .Dotenv:   head = "dotenv (.env) key-value input and output\n"
 	case .Ini:      head = "INI (.ini / .cfg) section/key-value input and output\n"
-	case .Hcl:      head = "HCL2 / Terraform (.hcl / .tf / .tfvars) input and output\n"
+	case .Hcl:        head = "HCL2 / Terraform (.hcl / .tf / .tfvars) input and output\n"
+	case .Properties: head = "Java Properties (.properties) key-value input and output\n"
+	case .Lua:        head = "Data-only Lua 5.4 (.lua) config table input and output\n"
 	case .Cbor:     head = "CBOR (RFC 8949: cbor, cbor:preferred, cbor:deterministic, cbor:length_first) binary input and output\n"
 	case .Msgpack:  head = "MessagePack (msgpack, msgpack:compact) binary input and output\n"
 	case .Columnar: head = "Parquet / Arrow IPC input and output\n"
@@ -253,6 +255,42 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	if !write_wrapped_lines(w, head, width) { return false }
 	if !write_scope_flags(w, .Root, width, topic) { return false }
 	return write_wrapped_lines(w, "Note: per-format options are accepted by query, check, fmt, edit, and diff where applicable; run 'stury <subcommand> --help' for the full list.\n", width)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+write_formats_topic :: proc(w: io.Writer, width: int) -> bool {
+	if !write_wrapped_lines(w, "Input and output formats (--from / --to):\n", width) { return false }
+	col := min(24, max(20, width / 2))
+	buf: [64]u8
+	abuf: [192]u8
+	for id in engine.Format_Id {
+		e, ok := engine.entry_of_id(id)
+		if !ok || e.name == "" { continue }
+		lhs := fmt.bprintf(buf[:], "  %s", e.name)
+		desc := e.title
+		if len(e.aliases) > 0 {
+			sb := strings.builder_from_bytes(abuf[:])
+			strings.write_string(&sb, e.title)
+			strings.write_string(&sb, " (aliases: ")
+			first := true
+			for al in e.aliases {
+				if al == e.name { continue }
+				if !first { strings.write_string(&sb, ", ") }
+				strings.write_string(&sb, al)
+				first = false
+			}
+			if !first {
+				strings.write_byte(&sb, ')')
+				desc = strings.to_string(sb)
+			}
+		}
+		if !write_table_row(w, lhs, desc, col, width) { return false }
+	}
+	if !write_wrapped_lines(w, "\nOutput-only renderers (--to):\n", width) { return false }
+	if !write_table_row(w, "  json:jcs", "RFC 8785 canonical JSON (single doc, no trailing newline)", col, width) { return false }
+	if !write_table_row(w, "  table", "Aligned terminal table (auto-fits TTY; --max-width N)", col, width) { return false }
+	if !write_table_row(w, "  markdown", "GitHub-flavored Markdown pipe table (alias: md)", col, width) { return false }
+	return write_wrapped_lines(w, "\nRun 'stury help <format>' (e.g. 'stury help csv') for format-specific flags.\n", width)
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -338,15 +376,16 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		case .Jsonpath: return write_wrapped_lines(w, HELP_JSONPATH, eff_w)
 		case .Xpath:    return write_wrapped_lines(w, HELP_XPATH, eff_w)
 		case .Css:      return write_wrapped_lines(w, HELP_CSS, eff_w)
+		case .Formats:  return write_formats_topic(w, eff_w)
 		case .Table:    return write_wrapped_lines(w, HELP_TABLE, eff_w)
-		case .Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar, .Sheet, .Bstury:
+		case .Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Properties, .Lua, .Cbor, .Msgpack, .Columnar, .Sheet, .Bstury:
 			return write_format_topic(w, topic, eff_w)
 		}
 		if !write_wrapped_lines(w, HELP_MAIN_HEAD, eff_w) { return false }
 		if !write_cmd_table(w, "Subcommands:\n", COMP_SUBCOMMANDS[:], eff_w) { return false }
 		if concise {
 			if !write_concise_root_flags(w, eff_w) { return false }
-			return write_wrapped_lines(w, "Run 'stury --help' for all options, or 'stury help <subcommand|topic>' for focused help.\n", eff_w)
+			return write_wrapped_lines(w, "Run 'stury --help' for all options, or 'stury help <subcommand|topic>' for focused help.\nDocs: man stury  |  docs/cli.md\n", eff_w)
 		}
 		if !write_scope_flags(w, .Root, eff_w) { return false }
 		return write_wrapped_lines(w, HELP_MAIN_FOOT, eff_w)
@@ -355,7 +394,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 }
 
 @(private = "file")
-HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, ODS, and .bstury processor [version " + VERSION + "]\n" +
+HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, properties, Lua, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, ODS, and .bstury processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...]
         stury --repl [options] [file...]
         stury --sq [options] <sq> [file...]
@@ -365,14 +404,25 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/
         stury --css [options] <selector> [file...]
         stury <subcommand> [options] ...
         stury help [subcommand]
-        stury help <sq|sql|jsonpath|xpath|css>
+        stury help <jq|sq|sql|jsonpath|xpath|css>
+        stury help <formats|table|markdown>
         stury help <json|csv|yaml|xml|html|toml|columnar|sheet>
-        stury help <dotenv|ini|hcl|cbor|msgpack|bstury>
+        stury help <dotenv|ini|hcl|properties|lua|cbor|msgpack|bstury>
         stury help schema <infer|sample|odin|diff>
 `
 
 @(private = "file")
 HELP_CSV_LINE :: "CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.\n"
+
+@(private = "file")
+HELP_EXIT_CODES :: `Exit codes:
+  0  ok / valid / clean
+  1  check/diff/schema findings, or falsy under -e
+  2  usage, flag, config, or I/O error
+  3  filter / query compile error
+  4  no output produced under -e
+  5  parse, runtime, or budget error
+`
 
 @(private = "file")
 HELP_MAIN_FOOT :: `Examples:
@@ -382,17 +432,10 @@ HELP_MAIN_FOOT :: `Examples:
   stury edit -i '.port = 9090' config.toml
   stury check --schema schema.json data.yaml
 
-Exit codes:
-  0  ok / valid / clean
-  1  check/diff/schema findings, or falsy under -e
-  2  usage, flag, config, or I/O error
-  3  filter / query compile error
-  4  no output produced under -e
-  5  parse, runtime, or budget error
-
+` + HELP_EXIT_CODES + `
 Notes:
   --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
-  ` + HELP_CSV_LINE
+  ` + HELP_CSV_LINE + "Docs: man stury  |  docs/cli.md\n"
 
 @(private = "file")
 HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
@@ -403,7 +446,18 @@ HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
 `
 
 @(private = "file")
-HELP_CHECK_FOOT :: HELP_MAIN_FOOT + "  With -f / --from-file (--filter -f FILE or -f --filter FILE), --filter reads the filter from a file (or - for stdin).\n"
+HELP_CHECK_FOOT :: `Examples:
+  stury check data.json
+  stury check --schema schema.json data.yaml
+  stury check --canonical-jcs payload.json
+  stury check --sq 'assert on input.port: input.port > 0' config.toml
+  stury check --filter '.user.name' --schema user.schema.json
+
+` + HELP_EXIT_CODES + `
+Notes:
+  --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
+  With -f / --from-file (--filter -f FILE or -f --filter FILE), --filter reads the filter from a file (or - for stdin).
+  ` + HELP_CSV_LINE
 
 @(private = "file")
 HELP_FMT_HEAD :: "Usage: stury fmt [options] [file...]\n"
@@ -426,13 +480,22 @@ HELP_EDIT_FOOT :: `Notes:
 HELP_JQ :: `Usage: stury [options] <jq filter> [file...]
 
 Default jq 1.8.2-compatible filter language across every supported format.
+Strict RFC 8259 JSON by default (use --from jsonc/json5 or --non-finite for relaxed input).
 Supports standard jq builtins plus date/stats/regex/hash/join extensions, fact access (.@comment, .&attr),
 cross-file lookups (--with name=file), and embedded ~sq{...}, ~sql{...}, ~jsonpath{...}, ~xpath{...}, ~css{...}, ~peg{...}.
+
+Common flags:
+  -c  compact output              -n  null input
+  -r  raw string output           -e  set exit code from output
+  -s  slurp inputs into array     -f  read filter from file
+  --arg NAME VAL                  --argjson NAME JSON
 
 Examples:
   stury '.services[] | {name, replicas}' services.yaml
   stury -c '.a.b' data.json
   stury --with owners=owners.csv '.items[] | left_join($owners; .team; .team)' items.json
+
+Divergences from jq: see docs/cli.md or 'man stury'.
 `
 
 @(private = "file")
@@ -461,6 +524,11 @@ Notes:
   Under 'stury check --sq', shape-only programs, check statements (assert, warn, for, ...), and plain boolean expressions work without wrapping in check { ... }.
   Use -f/--from-file to load an .sq file (auto-selects --sq).
   Use --sq-shadowing-keywords <disabled|warn|enforce|strict-enforce> (or defaults.sq_shadowing_keywords in stury.toml) to configure builtin/keyword shadowing policy.
+
+Examples:
+  stury --sq 'for x in input.items where x.n > 0 { yield x.name }' data.json
+  stury edit --sq -i 'set input.port = 9090' config.yaml
+  stury check --sq 'assert on input.port: input.port > 0' config.toml
 `
 
 @(private = "file")
@@ -469,8 +537,10 @@ HELP_TABLE :: `Usage: stury --to table [options] [filter] [file...]
        stury fmt --to table|markdown [options] [file...]
 
 Output-only human-readable renderers:
-  table         aligned terminal table (auto-fits TTY width; override with --max-width N; --out-no-header omits header)
-  markdown (md) GitHub-flavored Markdown pipe table (width-cappable via --max-width N)
+  table         aligned terminal table (auto-fits TTY width; override with
+                --max-width N; --out-no-header omits header)
+  markdown (md) GitHub-flavored Markdown pipe table (width-cappable via
+                --max-width N)
 
 A single object renders as a two-column key/value table; arrays or streams of objects render one column per field.
 `
@@ -506,7 +576,7 @@ Example Git setup (see 'stury merge --install-git'):
 
 @(private = "file")
 HELP_INSPECT_HEAD :: `Usage: stury inspect [options] [file...]
-Inspect schema and metadata of any supported format (Parquet, Arrow, XLSX, ODS, .bstury, CSV/TSV without full decode; JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL structural summary).
+Inspect schema and metadata of any supported format (Parquet, Arrow, XLSX, ODS, .bstury, CSV/TSV without full decode; JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL, properties, Lua structural summary).
 `
 
 @(private = "file")
@@ -566,7 +636,7 @@ Note: Socket mode binds owner-only (0600 on Unix; current-user DACL + PIPE_REJEC
 @(private = "file")
 HELP_SQL :: `Usage: stury --sql [options] <sql> [file...]
 Run stateless SQL queries over JSON, NDJSON, CSV/TSV, Parquet, Arrow, XLSX/ODS,
-YAML, TOML, dotenv, INI, HCL, XML, HTML, CBOR, and MessagePack inputs.
+YAML, TOML, dotenv, INI, HCL, properties, Lua, XML, HTML, CBOR, MessagePack, and .bstury inputs.
 
 Tables & bindings:
   _ or input        Default input table (array of rows or record stream)

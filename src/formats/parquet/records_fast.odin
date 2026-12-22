@@ -266,8 +266,14 @@ records_scan_flat_fast_impl :: #force_inline proc(
 			}
 		}
 		if r.loaded_rg != r.rg_idx {
-			if !records_load_rg(r, r.rg_idx, filled > 0, keep_cols, all_cols) {
-				return filled
+			when USE_FILTER {
+				if !records_load_rg_filtered(r, r.rg_idx, filled > 0, keep_cols, all_cols, active_preds, filter_rows) {
+					return filled
+				}
+			} else {
+				if !records_load_rg(r, r.rg_idx, filled > 0, keep_cols, all_cols) {
+					return filled
+				}
 			}
 		}
 		if r.loaded_rg != cached_rg {
@@ -313,18 +319,23 @@ records_scan_flat_fast_impl :: #force_inline proc(
 			if has_dates { flags += {.Dates} }
 			lo := u64(max(rg.file_offset, 0))
 			rec := tape.Record{lo = lo, hi = lo + u64(max(rg.total_compressed_size, 0))}
+			#assert(size_of(tape.Node) == 16 && align_of(tape.Node) == 8)
 			slab := r.cur_slab
 			root_close := u64(len(slab))
+			root_u := transmute([2]u64)root_hdr
+			key_u := ([^][2]u64)(raw_data(pick_keys))
+			rn_u := ([^][2]u64)(raw_data(nodes_all))
 			for k in 0 ..< count {
 				row := match_rows[k] if match_rows != nil else base_row + k
 				rn := nodes_all[k * stride:][:stride]
-				rn[0] = root_hdr
+				rn_u[0] = root_u
 				w := 1
 				for slot in 0 ..< kept_picks {
-					rn[w] = pick_keys[slot]
-					rn[w + 1] = pick_cols[slot][row]
+					rn_u[w] = key_u[slot]
+					rn_u[w + 1] = ([^][2]u64)(pick_cols[slot])[row]
 					w += 2
 				}
+				rn_u = rn_u[stride:]
 				row_present: tape.Facts
 				for dslot in dated_slots {
 					if pick_cols[dslot][row].kind == .String {
@@ -360,19 +371,30 @@ records_scan_flat_fast_impl :: #force_inline proc(
 				match_rows: [256]int = ---
 				m_cnt := 0
 				row := r.row_in_rg
-				#no_bounds_check for row < rg_rows && m_cnt < want {
-					ok_row := true
-					for rp in active_preds {
-						if !tape.col_cell_matches_pred(slab, r.cur_flat_cols[rp.col_idx][row], rp.pred, tape.binary_number_value) {
-							ok_row = false
-							break
+				if r.cur_row_mask != nil {
+					rmask := r.cur_row_mask
+					#no_bounds_check for row < rg_rows && m_cnt < want {
+						if rmask[row] {
+							match_rows[m_cnt] = row
+							m_cnt += 1
 						}
+						row += 1
 					}
-					if ok_row {
-						match_rows[m_cnt] = row
-						m_cnt += 1
+				} else {
+					#no_bounds_check for row < rg_rows && m_cnt < want {
+						ok_row := true
+						for rp in active_preds {
+							if !tape.col_cell_matches_pred(slab, r.cur_flat_cols[rp.col_idx][row], rp.pred, tape.binary_number_value) {
+								ok_row = false
+								break
+							}
+						}
+						if ok_row {
+							match_rows[m_cnt] = row
+							m_cnt += 1
+						}
+						row += 1
 					}
-					row += 1
 				}
 				r.index += u64(row - r.row_in_rg)
 				r.row_in_rg = row

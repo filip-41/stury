@@ -1,0 +1,83 @@
+package properties
+
+import "base:runtime"
+import "core:io"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
+import "stury:lib/ops/write"
+
+// Typed reads (`unmarshal`) and typed writes (`marshal`, `marshal_to`) for Java `.properties`.
+// Struct members are named by their `properties` tag, falling back to `stury` or field name.
+
+Plan :: typed.Plan
+Unmarshal_Options :: typed.Unmarshal_Options
+plan_destroy :: typed.plan_destroy
+
+@(private)
+TAG :: "properties"
+
+@(require_results)
+plan_make :: proc($T: typeid, opts := typed.Plan_Options{}, allocator := context.allocator) -> (Plan, tape.Error) {
+	return typed.plan_make(T, TAG, opts, allocator)
+}
+
+@(require_results)
+unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Properties, read := Unmarshal_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
+	return unmarshal_type(src, target, T, spec, read, opts, allocator)
+}
+
+@(private = "file")
+unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
+	if spec > max(Spec) {
+		return tape.Bad_Option{"spec"}
+	}
+	lax := walk_lax(opts)
+	if opts.dups == .Refuse {
+		return unmarshal_as(src, target, T, true, true, read, opts, allocator) if lax else unmarshal_as(src, target, T, false, true, read, opts, allocator)
+	}
+	return unmarshal_as(src, target, T, true, false, read, opts, allocator) if lax else unmarshal_as(src, target, T, false, false, read, opts, allocator)
+}
+
+@(private = "file")
+unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $LAX, $REFUSE: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
+	H :: typed.Refusing_Reader when REFUSE else typed.Text_Reader
+	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+			when REFUSE {
+				return typed.refusing_hook(h, s, t, tape.number_strict)
+			} else {
+				return typed.text_hook(h, s, t, tape.number_strict)
+			}
+		}
+		end, err, tolerated := walk_text(src, LAX, opts, h, regs, a, ctx, on)
+		when REFUSE {
+			err = typed.refusing_end(h, err, &RULES)
+		}
+		return end, err, tolerated
+	}
+	return typed.read(src, target, T, &FORMATS[.Properties], TAG, opts, read, allocator, H, walk)
+}
+
+@(require_results)
+marshal :: proc(value: ^$T, spec := Spec.Properties, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> (text: []u8, err: write.Error) {
+	return marshal_run({}, value, T, spec, opts, plan, allocator)
+}
+
+@(require_results)
+marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Properties, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> write.Error {
+	if sink.procedure == nil {
+		return tape.Bad_Option{"sink"}
+	}
+	_, err := marshal_run(sink, value, T, spec, opts, plan, allocator)
+	return err
+}
+
+@(private = "file")
+marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: write.Error) {
+	write_check(u8(spec), opts) or_return
+	emit :: proc(w: ^write.Tape_Writer, v: rawptr, Ti: typeid, p: ^Plan, a: runtime.Allocator) -> (write.Error, tape.Error) {
+		return typed.marshal(v, Ti, TAG, p, w, write.tape_writer_take, a)
+	}
+	return write.marshal_via_tape_writer(u8(spec), opts, sink, allocator, write_out, value, T, plan, emit)
+}

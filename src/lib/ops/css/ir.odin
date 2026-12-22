@@ -66,6 +66,9 @@ Test_Kind :: enum u8 {
 	Nth,          // every `:nth-*` and the child and type positions, by `flags` and `list`
 	Type_Ns,      // namespaced type selector (`*|local`, `|local`, `p|local`, `|*`, `p|*`)
 	Attribute_Ns, // namespaced attribute selector (`[*|attr]`, `[|attr]`, `[p|attr]`)
+	Checked,      // HTML `:checked`
+	Disabled,     // HTML `:disabled`
+	Contains,     // `:contains("..." [i])`
 }
 
 @(private)

@@ -79,11 +79,15 @@ Input_View :: struct {
 	has_pre_digest: bool,
 	pre_digest:     [32]u8,
 	map_handle:     rawptr,
+	xinclude_map:   [dynamic]engine.Xinclude_Span,
 	alloc:          runtime.Allocator,
 }
 
 input_view_release :: proc(v: ^Input_View) {
 	if v == nil { return }
+	if len(v.xinclude_map) > 0 || v.xinclude_map.allocator.procedure != nil {
+		engine.destroy_xinclude_source_map(&v.xinclude_map, v.alloc)
+	}
 	switch v.backing {
 	case .Borrowed:
 	case .Heap:
@@ -578,6 +582,7 @@ transcode_input_view :: proc(
 @(private = "file")
 input_view_replace_heap :: proc(v: ^Input_View, data: []u8, alloc: runtime.Allocator) {
 	keep := v^
+	v.xinclude_map = {}
 	input_view_release(v)
 	keep.data, keep.backing, keep.map_handle, keep.alloc = data, .Heap, nil, alloc
 	v^ = keep
@@ -648,7 +653,12 @@ finish_input_view :: proc(
 			return false
 		}
 		if len(v.data) > 0 && xinclude_is_xml_target(spec_hint, v.data) {
-			expanded, did_change, xok := expand_xinclude_input(v.data, path, opts, stderr_w, alloc)
+			smap: ^[dynamic]engine.Xinclude_Span
+			if opts.where_mode {
+				v.xinclude_map.allocator = alloc
+				smap = &v.xinclude_map
+			}
+			expanded, did_change, xok := expand_xinclude_input(v.data, path, opts, stderr_w, alloc, smap)
 			if !xok {
 				input_view_release(v)
 				v.data_err = true

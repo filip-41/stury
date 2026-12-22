@@ -73,6 +73,8 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "COALESCE"): return .Coalesce
 		case ascii_eq_fold(name, "GREATEST"): return .Greatest
 		case ascii_eq_fold(name, "CONTAINS"): return .Contains
+		case ascii_eq_fold(name, "DATE_ADD"): return .Date_Add
+		case ascii_eq_fold(name, "DATE_SUB"): return .Date_Sub
 		case ascii_eq_fold(name, "STRFTIME"): return .Strftime
 		case ascii_eq_fold(name, "VARIANCE"), ascii_eq_fold(name, "VAR_SAMP"): return .Var_Samp
 		case ascii_eq_fold(name, "QUANTILE"): return .Quantile
@@ -273,14 +275,14 @@ parse_cast_expr :: proc(p: ^Parser, is_try: bool) -> ^Expr {
 		p_fail(p, .Syntax, "expected AS in CAST expression", p.cur)
 		return nil
 	}
-	ct, ok := parse_cast_type(p)
+	ct, scale, has_scale, ok := parse_cast_type(p)
 	if !ok {
 		return nil
 	}
 	if !p_expect(p, .RParen, "expected ')' after CAST type") {
 		return nil
 	}
-	return p_new_expr(p, {kind = .Cast, offset = int(tok.lo), a = inner, cast_type = ct, try_cast = is_try})
+	return p_new_expr(p, {kind = .Cast, offset = int(tok.lo), a = inner, cast_type = ct, cast_scale = scale, cast_has_scale = has_scale, try_cast = is_try})
 }
 
 @(private)
@@ -409,7 +411,7 @@ validate_func_arity :: proc(p: ^Parser, name: string, fk: Func_Kind, argc: int, 
 	case .Concat_Ws:
 		min_a, max_a = 2, 64
 	case .Nullif, .Ifnull, .Starts_With, .Ends_With, .Contains, .Left_Str, .Right_Str,
-	     .Instr, .Mod, .Power, .Array_Contains, .Date_Part, .Date_Trunc, .Strftime:
+	     .Instr, .Mod, .Power, .Array_Contains, .Date_Part, .Date_Trunc, .Date_Add, .Date_Sub, .Strftime:
 		min_a, max_a = 2, 2
 	case .Replace, .Split_Part, .Date_Diff:
 		min_a, max_a = 3, 3

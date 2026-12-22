@@ -81,7 +81,7 @@ attach_ext :: proc(doc: ^tape.Document, he: tape.Html_Ext, allocator: runtime.Al
 		from.origin = doc.ext.origin
 	}
 	new_ext := tape.ext_make(from, allocator) or_return
-	if doc.ext != nil { free(doc.ext, doc.allocator) }
+	if doc.ext != nil { tape.destroy_ext(doc.ext, doc.allocator) }
 	doc.ext = new_ext
 	return nil
 }
@@ -400,7 +400,12 @@ build_text_ext :: proc(src: []u8, spec: Tree_Spec, allocator: runtime.Allocator)
 
 @(private)
 close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (end: u64, ok: bool) {
-	if at == tape.ROOT { return doc.root_close, true }
+	if at == tape.ROOT {
+		if len(doc.nodes) == 0 || (doc.root_close == 0 && (len(doc.src) > 0 || doc.flags & {.Cut, .Stopped} != {})) || doc.root_close > u64(len(doc.src)) {
+			return 0, false
+		}
+		return doc.root_close, true
+	}
 	if .Held in doc.flags || doc.ext == nil { return 0, false }
 	he := html_ext(&doc.ext.format) or_return
 	lo, hi := 0, len(he.ends)

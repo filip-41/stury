@@ -273,7 +273,7 @@ collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, g
 		return
 	}
 	switch e.kind {
-	case .Literal:
+	case .Literal, .Interval:
 	case .Param:
 		ds.has_param = true
 	case .Path:

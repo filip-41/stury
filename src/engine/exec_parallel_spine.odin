@@ -53,7 +53,7 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	if dups_needs_build(dec.entry, opts.read.dups) || opts.read.dups == .First || (!is_count && opts.eval_each == nil) {
 		return spine_fallback_whole(dec, src, opts)
 	}
-	if opts.runner == nil || opts.runner.threads <= 0 || len(src) < SPINE_PARALLEL_FROM ||
+	if _, rok := tape.runner_ready(opts.runner); !rok || len(src) < SPINE_PARALLEL_FROM ||
 	   opts.read.budget.nodes != 0 ||
 	   (sp.kind == .Collect && gather_cb == nil && (!opts.spine_collect_compact || sp.has_tail)) ||
 	   (is_length && (opts.emit_total == nil || (!is_count && opts.eval_each_count == nil))) {
@@ -152,6 +152,10 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	track_stats := opts.stats != nil
 
 	for {
+		if exec_cancelled(opts.cancel) {
+			res.err = .Stopped
+			return res
+		}
 		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
 		if track_stats {
@@ -271,7 +275,8 @@ eval_spine_count_batch :: proc(
 		err:     Exec_Error,
 	}
 	n := len(out_recs)
-	threads := each_opts.runner.threads if (each_opts.runner != nil && each_opts.runner.threads > 0) else 0
+	threads, rok := tape.runner_ready(each_opts.runner)
+	if !rok { threads = 0 }
 	nw := min(n, threads + 1)
 	slots, serr := make([]Count_Slot, nw, each_opts.allocator)
 	if serr != nil {

@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -1135,7 +1136,7 @@ Serve_Mod_Compile_Ctx :: struct {
 	budget_exceeded: bool,
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 serve_read_module_in_dirs :: proc(
 	dirs: []string,
 	budget: tape.Budget,
@@ -1143,6 +1144,7 @@ serve_read_module_in_dirs :: proc(
 	alloc: runtime.Allocator,
 	deps: ^[dynamic]Serve_Dep_Stat = nil,
 	dep_alloc: runtime.Allocator = {},
+	out_canon: ^string = nil,
 ) -> (text: string, ok, denied, exceeded: bool) {
 	for d in dirs {
 		if d == "" { continue }
@@ -1166,11 +1168,90 @@ serve_read_module_in_dirs :: proc(
 		}
 		os.file_info_delete(tfi, alloc)
 		_ = os.close(tf)
-		delete(op, alloc)
+		if rok && out_canon != nil {
+			out_canon^ = op
+		} else {
+			delete(op, alloc)
+		}
 		if rok { return string(raw), true, false, false }
 		if ex { return "", false, false, true }
 	}
 	return "", false, denied, false
+}
+
+// Compile-time sq `include` loader (uses `open_contained_in_dir` and records deps/denied/budget).
+@(private, optimization_mode = "favor_size")
+serve_sq_resolve_compile :: proc(
+	data: rawptr,
+	from_file: string,
+	include_path: string,
+	alloc: runtime.Allocator,
+) -> (canon_id, disp_name, source_text, err_msg: string, ok: bool) {
+	ctx := (^Serve_Mod_Compile_Ctx)(data)
+	if ctx == nil || ctx.srv == nil || !ctx.srv.allow_files {
+		if ctx != nil { ctx.denied = true }
+		return "", "", "", strings.clone("sq include file access is disabled (start server with --allow-files)", alloc), false
+	}
+	if strings.index_byte(include_path, 0) >= 0 {
+		return "", "", "", strings.clone("include path contains NUL byte", alloc), false
+	}
+	try_path :: proc(ctx: ^Serve_Mod_Compile_Ctx, rel: string, alloc: runtime.Allocator) -> (canon_id, disp_name, source_text: string, found, denied, exceeded: bool) {
+		op := ""
+		text, rok, den, ex := serve_read_module_in_dirs(
+			ctx.srv.mod_search_dirs[:], ctx.srv.budget, rel, alloc,
+			&ctx.deps if ctx.dep_alloc.procedure != nil else nil, ctx.dep_alloc, &op,
+		)
+		if rok {
+			return op, strings.clone(rel, alloc), text, true, false, false
+		}
+		if len(op) > 0 { delete(op, alloc) }
+		return "", "", "", false, den, ex
+	}
+	cands: [4]string
+	owned_cands: [4]bool
+	nc := 0
+	defer for i in 0 ..< nc {
+		if owned_cands[i] { delete(cands[i], alloc) }
+	}
+	need_ext := !strings.has_suffix(include_path, ".sq")
+	if len(from_file) > 0 {
+		dir := filepath.dir(from_file)
+		if len(dir) > 0 && dir != "." {
+			if joined, jerr := filepath.join({dir, include_path}, alloc); jerr == nil {
+				cands[nc], owned_cands[nc] = joined, true
+				nc += 1
+				if need_ext {
+					if jsq, serr := strings.concatenate({joined, ".sq"}, alloc); serr == nil {
+						cands[nc], owned_cands[nc] = jsq, true
+						nc += 1
+					}
+				}
+			}
+		}
+	}
+	cands[nc], owned_cands[nc] = include_path, false
+	nc += 1
+	if need_ext {
+		if psq, serr := strings.concatenate({include_path, ".sq"}, alloc); serr == nil {
+			cands[nc], owned_cands[nc] = psq, true
+			nc += 1
+		}
+	}
+	any_denied := false
+	for i in 0 ..< nc {
+		cid, disp, text, found, den, ex := try_path(ctx, cands[i], alloc)
+		if found { return cid, disp, text, "", true }
+		if ex {
+			ctx.budget_exceeded = true
+			return "", "", "", strings.clone("included sq file exceeds memory budget", alloc), false
+		}
+		if den { any_denied = true }
+	}
+	if any_denied {
+		ctx.denied = true
+		return "", "", "", strings.clone("sq include file access denied outside allowed directories", alloc), false
+	}
+	return "", "", "", fmt.aprintf("cannot find included sq file '%s'", include_path, allocator = alloc), false
 }
 
 // Compile-time jq module loader (records `denied` / `budget_exceeded` on stack context).

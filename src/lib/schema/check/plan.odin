@@ -155,6 +155,7 @@ Plan :: struct {
 	nothing:     i32,     // `b` offset (1 past record) of the trivial accept-everything record
 	target_ns:        string,                    // XML Schema `targetNamespace` (empty for JSON Schema / DDL / no-namespace XSD)
 	attr_blocks:      []i32,                     // per-record `1 + rec_idx` of compiled XML attribute object block (`nil` when plan has no attrs)
+	attr_ns_qual:     []bool,                    // per-record: true when an XML attribute member requires namespace qualification (`nil` when none)
 	content_models:   []rules.Xml_Content_Model, // arena-owned ordered XML content models (`nil` on JSON/DDL/YAML)
 	cm_blocks:        []i32,                     // per-record `1 + cm_idx` into `content_models` (`nil` when plan has no ordered models)
 	attr_wildcards:   []rules.Xml_Wildcard,      // arena-owned constrained XML `anyAttribute` wildcards (`nil` when absent)
@@ -206,6 +207,7 @@ plan_destroy :: proc(p: ^Plan) {
 		delete(p.leaves, p.allocator)
 		delete(p.slots, p.allocator)
 		delete(p.attr_blocks, p.allocator)
+		delete(p.attr_ns_qual, p.allocator)
 		delete(p.cm_blocks, p.allocator)
 		delete(p.attr_wc_blocks, p.allocator)
 		delete(p.xml_rec_info, p.allocator)
@@ -275,6 +277,7 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		nothing_stack = make([dynamic]Nothing_Frame, tables),
 		eval_queue = make([dynamic]Eval_Work, tables),
 		attr_blocks = make(map[i32]i32, 0, tables),
+		attr_ns_qual = make(map[i32]bool, 0, tables),
 		xml_rec_info = make(map[i32]Xml_Rec_Info, 0, tables),
 		xml_leaf_info = make(map[i32]Xml_Rec_Info, 0, tables),
 	}
@@ -454,6 +457,7 @@ Builder :: struct {
 	nothing_stack: [dynamic]Nothing_Frame,
 	eval_queue:    [dynamic]Eval_Work,
 	attr_blocks:    map[i32]i32, // record index -> 1 + attribute object block record index (empty on JSON/DDL)
+	attr_ns_qual:   map[i32]bool, // attribute member record index -> true when namespace-qualified (empty on JSON/DDL)
 	obj_cms:        map[i32]i32, // `Description.objects` index -> 1 + content model index (empty on JSON/DDL)
 	cm_blocks:      map[i32]i32, // record index -> 1 + content model index (empty on JSON/DDL)
 	obj_attr_wcs:   map[i32]i32, // `Description.objects` index -> 1 + attr wildcard index (empty on JSON/DDL)
@@ -548,6 +552,8 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 		}
 	}
 	p.has_attrs = scatter_map(b, b.attr_blocks, len(b.records), &p.attr_blocks)
+	if b.err.kind != .None { return }
+	_ = scatter_map(b, b.attr_ns_qual, len(b.records), &p.attr_ns_qual)
 	if b.err.kind != .None { return }
 	p.has_cms = scatter_map(b, b.cm_blocks, len(b.records), &p.cm_blocks)
 	if b.err.kind != .None { return }

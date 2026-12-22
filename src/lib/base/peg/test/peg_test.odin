@@ -1510,4 +1510,118 @@ test_neg_lookahead_col_and_lexical_struct_errors :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+peg_warnings_expected_and_leading_greedy_generalization :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	s: peg.Scratch
+	init_scratch(&s)
+
+	// 1. Adjacent uncaptured consuming atom immediately following a field term warns; spaced does not.
+	{
+		p_warn := compile_ok(t, `entry <- { k: [a-z]+':' }`)
+		defer peg.destroy_program(p_warn)
+		testing.expect_value(t, len(p_warn.warnings), 1)
+		if len(p_warn.warnings) == 1 {
+			testing.expect(t, strings.contains(p_warn.warnings[0].message, "adjacent uncaptured"), p_warn.warnings[0].message)
+		}
+
+		p_ok := compile_ok(t, `entry <- { k: [a-z]+ ':' }`)
+		defer peg.destroy_program(p_ok)
+		testing.expect_value(t, len(p_ok.warnings), 0)
+	}
+
+	// 2. Expected-set formatting (single char class, choice, end of input, and dedup).
+	{
+		p_num := compile_ok(t, `doc <- [0-9]+`)
+		defer peg.destroy_program(p_num)
+		r := peg.match_full(p_num, &s, "abc", p_num.entry_rule, false)
+		testing.expect_value(t, r.status, peg.Status.No_Match)
+		buf: [128]u8
+		testing.expect_value(t, peg.format_expected(buf[:], p_num, r), `[0-9]`)
+
+		p_ch := compile_ok(t, `doc <- 'foo' / 'bar'`)
+		defer peg.destroy_program(p_ch)
+		r_ch := peg.match_full(p_ch, &s, "baz", p_ch.entry_rule, false)
+		testing.expect_value(t, r_ch.status, peg.Status.No_Match)
+		testing.expect_value(t, peg.format_expected(buf[:], p_ch, r_ch), `'foo' or 'bar'`)
+
+		p_eof := compile_ok(t, `doc <- [a-z]+`)
+		defer peg.destroy_program(p_eof)
+		r_eof := peg.match_full(p_eof, &s, "abc!", p_eof.entry_rule, false)
+		testing.expect_value(t, r_eof.status, peg.Status.No_Match)
+		testing.expect_value(t, peg.format_expected(buf[:], p_eof, r_eof), "end of input")
+	}
+
+	// 3. `Span_Class` handles `{m,}` for both ASCII and UTF-8 classes.
+	{
+		p_min := compile_ok(t, `tok <- [a-z]{3,}`)
+		defer peg.destroy_program(p_min)
+		testing.expect_value(t, peg.match_full(p_min, &s, "ab", p_min.entry_rule, false).status, peg.Status.No_Match)
+		testing.expect_value(t, peg.match_full(p_min, &s, "abc", p_min.entry_rule, false).status, peg.Status.Ok)
+		testing.expect_value(t, peg.match_full(p_min, &s, "abcdef", p_min.entry_rule, false).status, peg.Status.Ok)
+
+		p_u := compile_ok(t, `tok <- [^\n]{3,}`)
+		defer peg.destroy_program(p_u)
+		testing.expect_value(t, peg.match_full(p_u, &s, "é中", p_u.entry_rule, false).status, peg.Status.No_Match)
+		testing.expect_value(t, peg.match_full(p_u, &s, "é中!", p_u.entry_rule, false).status, peg.Status.Ok)
+	}
+
+	// 4. `leading_greedy_class` covers `*`, `{m,}`, prefixed subset class/char, and uniform choices.
+	{
+		for src in ([?]string{
+			`r <- [^:]* ':'`,
+			`r <- [a-z]{3,} ':'`,
+			`r <- [A-Za-z][A-Za-z0-9_]* ':'`,
+			`r <- 'a'[a-z]* ':'`,
+			`r <- [^\n]+ ':' / [^\n]+ '='`,
+			`r <- [^\n]+ ':' / [^\n]+ '=' / [^\n]+ ';'`,
+		}) {
+			p := compile_ok(t, src)
+			_, ok := peg.leading_greedy_class(p, p.entry_rule)
+			testing.expectf(t, ok, "expected leading_greedy_class for %s", src)
+			peg.destroy_program(p)
+		}
+
+		// Non-subset prefix or mismatched choice classes must remain rejected.
+		for src in ([?]string{
+			`r <- [0-9][a-z]+`,
+			`r <- [a-z]+ ':' / [0-9]+ '='`,
+		}) {
+			p := compile_ok(t, src)
+			_, ok := peg.leading_greedy_class(p, p.entry_rule)
+			testing.expectf(t, !ok, "expected no leading_greedy_class for %s", src)
+			peg.destroy_program(p)
+		}
+	}
+}
+
+@(test)
+default_max_steps_safeguard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	s: peg.Scratch
+	_ = peg.scratch_init(&s, context.allocator)
+	defer peg.scratch_destroy(&s)
+
+	// Pathological backtracking grammar with memo disabled: default `Limits{}` stops at DEFAULT_MAX_STEPS (10M).
+	p := compile_ok(t, `s <- a 'z'; a <- 'a' a 'a' / 'a' a / 'a'`)
+	defer peg.destroy_program(p)
+	evil := strings.repeat("a", 30)
+	defer delete(evil)
+
+	r_def := peg.match_full(p, &s, evil, p.entry_rule, false, peg.Limits{max_memo_bytes = -1})
+	testing.expect_value(t, r_def.status, peg.Status.Steps_Limit)
+	testing.expect(t, r_def.steps_used <= 10_000_000 + 256, "default safeguard should cap near 10M steps")
+
+	// Explicit `max_steps` overrides tighter.
+	r_tight := peg.match_full(p, &s, evil, p.entry_rule, false, peg.Limits{max_steps = 1_000, max_memo_bytes = -1})
+	testing.expect_value(t, r_tight.status, peg.Status.Steps_Limit)
+	testing.expect(t, r_tight.steps_used <= 1_000 + 256)
+
+	// Explicit `max_steps` overrides looser past DEFAULT_MAX_STEPS.
+	r_loose := peg.match_full(p, &s, evil, p.entry_rule, false, peg.Limits{max_steps = 10_500_000, max_memo_bytes = -1})
+	testing.expect_value(t, r_loose.status, peg.Status.Steps_Limit)
+	testing.expect(t, r_loose.steps_used > 10_000_000)
+}
+
+
 

@@ -80,7 +80,7 @@ token_tape_drop :: proc(t: ^Token_Tape) {
 	delete(t.texts)
 	delete(t.counts)
 	delete(t.facts)
-	free(t.ext, a)
+	tape.destroy_ext(t.ext, a)
 	t^ = {}
 }
 
@@ -287,7 +287,7 @@ token_text_ok :: #force_inline proc "contextless" (kind: Token_Kind, text: strin
 // `token_tape_document` preserves them and a later spreadsheet write reports those extras as
 // dropped instead of losing the warning in the tape.
 token_tape_absorb_flags :: proc(t: ^Token_Tape, flags: tape.Doc_Flags) {
-	t.flags += flags & {.Formulas, .Merged_Cells, .Styled_Cells, .Hidden_Content, .Tables, .Defined_Names, .Auto_Filter}
+	t.flags += flags & {.Formulas, .Missing_Cached_Formulas, .Merged_Cells, .Styled_Cells, .Hidden_Content, .Tables, .Defined_Names, .Auto_Filter}
 }
 
 // Resets a framed `t` for reuse, retaining its backing capacity. Precondition: `t.seq.framed && cap(t.nodes) >= 1`.
@@ -297,7 +297,7 @@ token_tape_reset :: proc(t: ^Token_Tape) {
 	clear(&t.texts)
 	clear(&t.counts)
 	clear(&t.facts)
-	free(t.ext, t.seq.allocator)
+	tape.destroy_ext(t.ext, t.seq.allocator)
 	t.ext = nil
 	t.present = {}
 	t.flags = {}

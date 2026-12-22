@@ -16,7 +16,7 @@ odin build . -collection:stury=vendor/stury/src -o:speed
 
 You can import either:
 
-- **Per-format packages** (`stury:formats/json`, `stury:formats/dsv`, `stury:formats/toml`, `stury:formats/dotenv`, `stury:formats/ini`, `stury:formats/hcl`, `stury:formats/yaml`, `stury:formats/xml`, `stury:formats/html`, `stury:formats/cbor`, `stury:formats/msgpack`, `stury:formats/arrow`, `stury:formats/parquet`, `stury:formats/sheet`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
+- **Per-format packages** (`stury:formats/json`, `stury:formats/dsv`, `stury:formats/toml`, `stury:formats/dotenv`, `stury:formats/properties`, `stury:formats/lua`, `stury:formats/ini`, `stury:formats/hcl`, `stury:formats/yaml`, `stury:formats/xml`, `stury:formats/html`, `stury:formats/cbor`, `stury:formats/msgpack`, `stury:formats/arrow`, `stury:formats/parquet`, `stury:formats/sheet`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
 - **The unified facade** (`stury:stury`): dynamically dispatches across all registered formats via `stury:engine`, adding format detection, cross-format conversion (`stury.format`), diffing, schema checking, CSS selection, table/Markdown rendering, and jq/JSONPath evaluation.
 
 ## Quick start
@@ -87,6 +87,8 @@ main :: proc() {
 | `stury:formats/dsv` | CSV (RFC 4180), TSV, and plain delimited text |
 | `stury:formats/toml` | TOML 1.0 and TOML 1.1 |
 | `stury:formats/dotenv` | `.env` configuration files (`export`, single/double/backtick quotes, `#` comments, lossless edits) |
+| `stury:formats/properties` | Java `.properties` files (`=`/`:`/whitespace delimiters, `\` continuations, `\uXXXX` escapes, `#`/`!` comments, lossless edits) |
+| `stury:formats/lua` | Data-only Lua 5.4 config tables (`return <expr>` or bare assignments, long strings/comments, hex numbers, lossless edits) |
 | `stury:formats/ini` | INI / `.cfg` configuration files (`[section]` merging, `=`/`:` separators, `#`/`;` comments, continuations, lossless edits) |
 | `stury:formats/hcl` | HCL2 / Terraform (`.hcl`, `.tf`, `.tfvars`) with labeled blocks, expressions, heredocs, templates, `#`/`//`/`/* */` comments, and lossless edits |
 | `stury:formats/yaml` | YAML 1.2 and YAML 1.1 (`core`, `json`, `failsafe`, `1.1` dialects; `<<` merge keys; multi-document streams) |
@@ -106,7 +108,7 @@ main :: proc() {
 | `stury:host` | Adaptive worker thread pool (`host.Pool`) implementing `tape.Runner` |
 | `stury:render` | Aligned plain-text table and GFM Markdown pipe-table renderers |
 | `stury:lib/core/tape` | Concrete `Document`, `Node`, `Fact`, `Reader`, `Step`, `Demand`, `Records`, `Options`, `Error` |
-| `stury:lib/core/bstury` | Native `.bstury` canonical binary container codec (`save_document`, `save_documents`, `load_document`, `load_document_at`, `load_documents`, `peek`, `validate`, `build`, `records_open`; also re-exported on `stury:stury`) — see [docs/native.md](native.md) |
+| `stury:formats/bstury` | Native `.bstury` canonical binary container codec (`save_document`, `save_documents`, `load_document`, `load_document_at`, `load_documents`, `peek`, `validate`, `build`, `records_open`; also re-exported on `stury:stury`) — see [docs/native.md](native.md) |
 | `stury:lib/schema/schema` | JSON Schema (Drafts 4–2020-12): compile, infer, sample, compare, Basic reports |
 | `stury:lib/schema/ddl` | SQL `CREATE TABLE` DDL compiler producing compiled schema plans (`stury.schema_compile_ddl`) |
 | `stury:lib/schema/xsd` | W3C XML Schema 1.0/1.1 subset (XSD) and DTD compiler producing compiled schema plans (`stury.schema_compile_xsd`, `stury.schema_compile_dtd`) |
@@ -123,6 +125,8 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 | `stury:formats/dsv` | `.Csv`, `.Tsv`, `.Plain` |
 | `stury:formats/toml` | `.Toml_1_0`, `.Toml_1_1` (default) |
 | `stury:formats/dotenv` | `.Dotenv` |
+| `stury:formats/properties` | `.Properties` |
+| `stury:formats/lua` | `.Lua` |
 | `stury:formats/ini` | `.Ini` |
 | `stury:formats/hcl` | `.Hcl` |
 | `stury:formats/yaml` | `.Yaml_1_2`, `.Yaml_Merge` |
@@ -133,7 +137,7 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 | `stury:formats/arrow` | `.File`, `.Stream` |
 | `stury:formats/parquet` | `.Parquet` |
 | `stury:formats/sheet` | `.Xlsx`, `.Ods` |
-| `stury:lib/core/bstury` | `.Bstury` (`stury.BSTURY`) |
+| `stury:formats/bstury` | `.Bstury` (`stury.BSTURY`) |
 
 Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1` and optional `no_merge`, and `tape.Sheet_Options` with `sheet`, `header_row` (1-based header worksheet row, 0 = first row), `no_header`, `all_sheets`, and `flags` (`Skip_Hidden_Sheets`/`Skip_Hidden_Rows`/`Skip_Hidden_Cols`; hidden content is included by default)). XLSX/ODS date/time cells surface as native `.Dates` values (`tape.date_kind`) and round-trip to Excel serials / ODF date values on write; spreadsheet writes are value-only and report dropped formulas/merges/styles/hidden state in their `dropped` facts. Passing options belonging to another format family returns `tape.Bad_Option`. For YAML, `validate` and `walk` accept YAML 1.2 complex collection keys (`? [a, b]: c`) while `build`/`scan` require scalar keys, and recursive aliases (`&a [*a]`) are refused as `Alias_Cycle`.
 

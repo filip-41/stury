@@ -7,11 +7,11 @@ import bench "bench:harness"
 import "stury:formats/dsv"
 import "stury:formats/json"
 import "stury:lang/jq"
-import "stury:lib/core/bstury"
+import "stury:formats/bstury"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Benchmark probe for `stury:lib/core/bstury`: lossless save/load (owned, borrow, bor+nocrc, zstd),
+// Benchmark probe for `stury:formats/bstury`: lossless save/load (owned, borrow, bor+nocrc, zstd),
 // container validation, O(1) multi-document random access & `records_scan`, and end-to-end query
 // comparison against JSON and inferred CSV on identical fixtures and exact output parity.
 

@@ -398,20 +398,15 @@ frame_known_ns :: #force_no_inline proc "contextless" (m: ^Matcher, at: Frame) -
 @(private)
 same_element_type :: proc(m: ^Matcher, a, b: Frame) -> bool {
 	if .Namespace in m.doc.present {
-		if m.opts.fold {
-			nsa := frame_known_ns(m, a)
-			nsb := frame_known_ns(m, b)
-			if nsa != nsb {
-				return false
-			}
-			return same_type(m, a.key, b.key, nsa == 0)
-		}
 		ua, pa := tape.namespace(m.doc, a.value)
 		ub, pb := tape.namespace(m.doc, b.value)
 		if pa != pb || ua != ub {
 			return false
 		}
 		if pa == .Found {
+			if m.opts.fold && ua == tape.KNOWN_NAMESPACES[.Html] {
+				return same_type(m, a.key, b.key, true)
+			}
 			ta, tb := m.doc.nodes[a.key], m.doc.nodes[b.key]
 			abuf, bbuf: [64]u8 = ---, ---
 			sa, sb, ok := decode_pair(m, ta, tb, abuf[:], bbuf[:])
@@ -421,6 +416,14 @@ same_element_type :: proc(m: ^Matcher, a, b: Frame) -> bool {
 			_, la := tape.split_qname(sa)
 			_, lb := tape.split_qname(sb)
 			return la == lb
+		}
+		if m.opts.fold {
+			nsa := frame_known_ns(m, a)
+			nsb := frame_known_ns(m, b)
+			if nsa != nsb {
+				return false
+			}
+			return same_type(m, a.key, b.key, nsa == 0)
 		}
 	}
 	return same_type(m, a.key, b.key, m.opts.fold)

@@ -25,7 +25,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		for tok in ([?]string{
 			"check", "fmt", "edit", "diff", "merge", "schema", "config", "serve", "completions",
 			"socket", "max-cache", "allow-files",
-			"infer", "sample", "odin",
+			"infer", "sample", "odin", "depth",
 			"table", "markdown", "ndjson", "jsonl",
 			"sarif", "github", "gitlab", "junit",
 			"backward", "forward", "full",
@@ -91,7 +91,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 				`(\\\\.\\pipe\\<name>)`,
 				"-l out-yaml-schema -x -a 'core json 1.1'",
 				"Emit error events instead of stopping (requires --stream)",
-				"__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check fmt edit diff merge inspect schema config serve completions jq sql sq jsonpath xpath css json jsonc json5 csv yaml xml html toml dotenv ini hcl cbor msgpack columnar sheet bstury table markdown'",
+				"__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check fmt edit diff merge inspect schema config serve completions jq sql sq jsonpath xpath css formats json jsonc json5 csv yaml xml html toml dotenv ini hcl properties lua cbor msgpack columnar sheet bstury table markdown'",
 			}) {
 				testing.expectf(t, strings.contains(r.stdout, tok), "fish missing %q", tok)
 			}

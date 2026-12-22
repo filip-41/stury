@@ -34,10 +34,13 @@ Records :: struct {
 	cur_kept_count:     int,           // number of loaded top-level columns in `loaded_rg`
 	cur_kept_indices:   []int,         // ascending kept top-level column indices when pruned
 	cur_flat_cols:      [][]tape.Node, // used when `tree.is_flat`
+	cur_row_mask:       []bool,        // optional RG row mask when loaded with `filter_rows`
 	cur_streams:        []Leaf_Stream, // used when `!tree.is_flat`
 	// Persistent demand scratch buffers reused across `records_scan` calls.
 	demand_keep_buf:    [dynamic]bool,
 	demand_missing_buf: [dynamic]string,
+	row_mask_buf:       [dynamic]bool,
+	pred_scratch_buf:   [dynamic]tape.Col_Pred,
 	// Retired slabs kept alive until the next `records_scan` call (when one call spans RowGroups).
 	retired_slabs:      [dynamic][]u8,
 	// Reusable page decode scratch across RowGroups.
@@ -65,6 +68,7 @@ free_loaded_rg :: proc(r: ^Records, retire_slab: bool) -> bool {
 	delete(r.cur_kept_indices, r.alloc)
 	r.cur_kept_indices = nil
 	r.cur_kept_count = 0
+	r.cur_row_mask = nil
 	ok := true
 	if raw_data(r.cur_slab) != nil {
 		if retire_slab {
@@ -92,6 +96,8 @@ records_release :: proc(base: ^tape.Records) {
 	delete(r.retired_slabs)
 	delete(r.demand_keep_buf)
 	delete(r.demand_missing_buf)
+	delete(r.row_mask_buf)
+	delete(r.pred_scratch_buf)
 	destroy_parquet_page_scratch(&r.page_scratch)
 	destroy_schema_tree(&r.tree)
 	destroy_file_meta(&r.meta)
@@ -155,10 +161,10 @@ row_group_count :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allo
 	if u8(spec) > u8(max(Spec)) { return 0, tape.Bad_Option{"spec"} }
 	if e := tape.options_refused(&FORMATS[spec], opts); e != nil { return 0, e }
 	if opts.pieces != nil { return 0, tape.Bad_Option{"pieces"} }
-	meta, tree, _, _, _ := open_validated_meta(src, opts, tape.read_depth(opts), allocator) or_return
+	meta, tree, _, _, _ := open_validated_meta(src, opts, tape.read_depth(opts), allocator, footer_flags = {.Skip_RGs}) or_return
 	defer destroy_file_meta(&meta)
 	defer destroy_schema_tree(&tree)
-	return len(meta.row_groups), nil
+	return meta.rg_count, nil
 }
 
 // Counts total rows from Parquet footer metadata after running the same footer, schema UTF-8,
@@ -168,7 +174,7 @@ count_rows :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator
 	if u8(spec) > u8(max(Spec)) { return 0, tape.Bad_Option{"spec"} }
 	if e := tape.options_refused(&FORMATS[spec], opts); e != nil { return 0, e }
 	if opts.pieces != nil { return 0, tape.Bad_Option{"pieces"} }
-	meta, tree, _, _, _ := open_validated_meta(src, opts, tape.read_depth(opts), allocator) or_return
+	meta, tree, _, _, _ := open_validated_meta(src, opts, tape.read_depth(opts), allocator, footer_flags = {.Skip_RGs}) or_return
 	defer destroy_file_meta(&meta)
 	defer destroy_schema_tree(&tree)
 	return u64(meta.num_rows), nil
@@ -186,8 +192,11 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 	r.retired_slabs.allocator = allocator
 	r.demand_keep_buf.allocator = allocator
 	r.demand_missing_buf.allocator = allocator
+	r.row_mask_buf.allocator = allocator
+	r.pred_scratch_buf.allocator = allocator
 	init_parquet_page_scratch(&r.page_scratch, allocator)
-	meta, tree, schema_tol, has_dup, _, oerr := open_validated_meta(r.src, r.opts, tape.read_depth(r.opts), allocator)
+	fflags := Footer_Flags{.Stats} if r.filter != nil else Footer_Flags{}
+	meta, tree, schema_tol, has_dup, _, oerr := open_validated_meta(r.src, r.opts, tape.read_depth(r.opts), allocator, footer_flags = fflags)
 	if oerr != nil {
 		r.err, r.at = oerr, .Done
 		return false
@@ -236,13 +245,37 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	check_map_dups := r.opts.dups == .Refuse && tree_has_str_map(&r.tree)
 	max_nodes := tape.node_limit(r.opts)
 	max_depth := tape.read_depth(r.opts)
+	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
 	for r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
 		rem_rows := max(int(rg.num_rows) - r.row_in_rg, 0)
-		if !records_load_rg(r, r.rg_idx, false) {
-			return record_rg_error(r, rg, out, r.err)
-		}
-		if !r.tree.is_flat {
+		if r.tree.is_flat {
+			if _, _, nerr := build.check_flat_nodes(rg.num_rows, 1 + u64(len(r.tree.leaves)), r.opts.budget); nerr != nil {
+				return record_rg_error(r, rg, out, nerr)
+			}
+			if serr := tape.step_charge(&r.steps, r.opts.budget.steps); serr != nil {
+				return record_rg_error(r, rg, out, serr)
+			}
+			nrows := int(rg.num_rows)
+			reset_parquet_page_scratch(&r.page_scratch)
+			tolerated := r.schema_tolerated
+			for &lf, ci in r.tree.leaves {
+				cc := &rg.columns[ci]
+				if verr := check_flat_chunk_num_values(cc, nrows); verr != nil {
+					return record_rg_error(r, rg, out, verr)
+				}
+				clear(&r.page_scratch.slab)
+				if derr := decode_chunk_pages(
+					r.src, lf.elem, cc, lf.max_def, lf.max_rep, nrows,
+					&r.page_scratch.slab, nil, nil, nil, lax_utf8, &tolerated, r.opts.budget, &r.steps, &r.page_scratch, allocator,
+				); derr != nil {
+					return record_rg_error(r, rg, out, derr)
+				}
+			}
+		} else {
+			if !records_load_rg(r, r.rg_idx, false) {
+				return record_rg_error(r, rg, out, r.err)
+			}
 			if verr := validate_nested_rg_streams(
 				&r.tree, r.cur_names, r.cur_streams, rem_rows, r.cur_slab,
 				max_nodes, max_depth, &r.steps, r.opts.budget.steps, check_map_dups, r.opts.budget, r.opts.seed,
@@ -412,10 +445,14 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		if filter_rows {
 			matched := true
 			if r.tree.is_flat {
-				for rp in active_preds {
-					if !tape.col_cell_matches_pred(r.cur_slab, r.cur_flat_cols[rp.col_idx][r.row_in_rg], rp.pred, tape.binary_number_value) {
-						matched = false
-						break
+				if r.cur_row_mask != nil {
+					matched = r.cur_row_mask[r.row_in_rg]
+				} else {
+					for rp in active_preds {
+						if !tape.col_cell_matches_pred(r.cur_slab, r.cur_flat_cols[rp.col_idx][r.row_in_rg], rp.pred, tape.binary_number_value) {
+							matched = false
+							break
+						}
 					}
 				}
 			} else {

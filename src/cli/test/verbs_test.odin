@@ -116,7 +116,7 @@ edit_preserves_formatting_and_reflow :: proc(t: ^testing.T) {
 		p := write_tmp_file(t, dir, "e.json", transmute([]u8)string("{\n  \"a\": 1\n}\n")); defer delete(p)
 		rc := invoke({"edit", "--check", ".a = 2", p}); defer run_out_destroy(&rc); testing.expect_value(t, rc.code, 1)
 		rd := invoke({"edit", "--diff", ".a = 2", p}); defer run_out_destroy(&rd); testing.expect_value(t, rd.code, 0)
-		testing.expect(t, strings.contains(rd.stdout, ".a: 1 -> 2"), rd.stdout)
+		testing.expect(t, strings.contains(rd.stdout, "--- ") && strings.contains(rd.stdout, "+++ ") && strings.contains(rd.stdout, "-  \"a\": 1") && strings.contains(rd.stdout, "+  \"a\": 2"), rd.stdout)
 		ri := invoke({"edit", "-i", ".a = 2", p}); defer run_out_destroy(&ri); testing.expect_value(t, ri.code, 0)
 		got, rerr := os.read_entire_file_from_path(p, context.allocator); testing.expect(t, rerr == nil, "read edited")
 		defer delete(got)
@@ -334,6 +334,24 @@ verbs_comments_diff_and_edit_behavior :: proc(t: ^testing.T) {
 
 		rf := invoke_str({"fmt", "--comments"}, `{}`); defer run_out_destroy(&rf)
 		testing.expect_value(t, rf.code, 2)
+
+		// `schema sample --depth`: default 8 succeeds on depth-6 schema; `--depth 2` fails; out-of-range/non-sample rejected.
+		deep_sch := write_tmp_file(t, dir, "deep6.json", transmute([]u8)string(
+			`{"type":"object","required":["a"],"properties":{"a":{"type":"object","required":["b"],"properties":{"b":{"type":"object","required":["c"],"properties":{"c":{"type":"object","required":["d"],"properties":{"d":{"type":"object","required":["e"],"properties":{"e":{"type":"object","required":["f"],"properties":{"f":{"type":"integer","const":7}}}}}}}}}}}}}`,
+		)); defer delete(deep_sch)
+		rd_def := invoke({"schema", "sample", deep_sch}); defer run_out_destroy(&rd_def)
+		testing.expectf(t, rd_def.code == 0 && strings.contains(rd_def.stdout, `"f":7`), "code=%d out=%q err=%q", rd_def.code, rd_def.stdout, rd_def.stderr)
+		rd_exp := invoke({"schema", "sample", "--depth", "10", deep_sch}); defer run_out_destroy(&rd_exp)
+		testing.expectf(t, rd_exp.code == 0 && strings.contains(rd_exp.stdout, `"f":7`), "code=%d out=%q err=%q", rd_exp.code, rd_exp.stdout, rd_exp.stderr)
+		rd_bad0 := invoke({"schema", "sample", "--depth", "0", deep_sch}); defer run_out_destroy(&rd_bad0)
+		testing.expect_value(t, rd_bad0.code, 2)
+		rd_bad33 := invoke({"schema", "sample", "--depth", "33", deep_sch}); defer run_out_destroy(&rd_bad33)
+		testing.expect_value(t, rd_bad33.code, 2)
+		rd_scope := invoke_str({"fmt", "--depth", "4"}, `{}`); defer run_out_destroy(&rd_scope)
+		testing.expect_value(t, rd_scope.code, 2)
+		rd_chk := invoke({"schema", "check", deep_sch}); defer run_out_destroy(&rd_chk)
+		testing.expect_value(t, rd_chk.code, 2)
+		testing.expect(t, strings.contains(rd_chk.stderr, "stury check --schema"), rd_chk.stderr)
 	}
 
 	// `stury schema diff` compares two schemas directly; the old `diff --schema`/`schema diff --schema` spelling is rejected with a hint, and `--report json` emits JSON lines (or CI JSON with `--compat`).
@@ -387,7 +405,7 @@ verbs_comments_diff_and_edit_behavior :: proc(t: ^testing.T) {
 	{
 		red := invoke_str({"edit", "--diff", "--from", "ndjson", ".a += 10"}, "{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&red)
 		testing.expect_value(t, red.code, 0)
-		testing.expect(t, strings.contains(red.stdout, "[0].a: 1 -> 11") && strings.contains(red.stdout, "[1].a: 2 -> 12"), red.stdout)
+		testing.expect(t, strings.contains(red.stdout, "--- ") && strings.contains(red.stdout, "+++ ") && strings.contains(red.stdout, "-{\"a\":1}") && strings.contains(red.stdout, "+{\"a\":11}") && strings.contains(red.stdout, "+{\"a\":12}"), red.stdout)
 
 		rlead := invoke_str({"edit", "--from", "ndjson", "select(.a > 1)"}, "\n\n{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&rlead)
 		testing.expect_value(t, rlead.code, 0)
@@ -550,8 +568,7 @@ csv_array_output_html_attr_diff_and_yaml_reflow :: proc(t: ^testing.T) {
 
 		red := invoke({"edit", "--diff", `(css("a.ad") | .&href) = "/sale"`, h1}); defer run_out_destroy(&red)
 		testing.expectf(t, red.code == 0, "edit --diff html: code=%d stderr=%q", red.code, red.stderr)
-		testing.expectf(t, strings.contains(red.stdout, `.&href: "/x" -> "/sale"`), "expected .&href diff, got: %q", red.stdout)
-		testing.expectf(t, !strings.contains(red.stdout, `class`), "unchanged attr should not appear: %q", red.stdout)
+		testing.expectf(t, strings.contains(red.stdout, "--- ") && strings.contains(red.stdout, `href="/x"`) && strings.contains(red.stdout, `+`+`<a class="ad" href="/sale"`), "expected unified html diff, got: %q", red.stdout)
 
 		rd := invoke({"diff", h1, h2}); defer run_out_destroy(&rd)
 		testing.expectf(t, rd.code == 1, "diff html attr-only: code=%d stdout=%q stderr=%q", rd.code, rd.stdout, rd.stderr)

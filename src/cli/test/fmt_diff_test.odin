@@ -146,7 +146,7 @@ fmt_diff_cli_single_stdin_walk_check_and_guards :: proc(t: ^testing.T) {
 	{
 		re := invoke({"edit", "-d", ".a = 99", clean_f}); defer run_out_destroy(&re)
 		testing.expect_value(t, re.code, 0)
-		testing.expect(t, strings.contains(re.stdout, "~ .a: 1 -> 99"), re.stdout)
+		testing.expect(t, strings.contains(re.stdout, "--- ") && strings.contains(re.stdout, `-  "a": 1,`) && strings.contains(re.stdout, `+  "a": 99,`), re.stdout)
 	}
 
 	// 7. Mutually exclusive / invalid combinations exit 2.
