@@ -143,6 +143,52 @@ def _prune_bin_cache(prefix: str, keep: Path, max_keep: int = 2) -> None:
         shutil.rmtree(Path(f"{old}.dSYM"), ignore_errors=True)
 
 
+def _ensure_cli_minimal_bin(odin: str, cid: str) -> tuple[bool, Path | None, str]:
+    """Builds and caches a host `-o:minimal` CLI binary for subprocess tests in `src/cli/test`."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cli_key = hash_packages(("src/cli",), (HOST_ARCH,), f"cli-bin|{cid}|{HOST_OS}_{HOST_ARCH}|minimal", oses=(HOST_OS,))
+    cache_prefix = f"stury-cli-host-minimal-"
+    bin_path = CACHE_DIR / f"{cache_prefix}{cli_key[:12]}{EXE_SUFFIX}"
+    if bin_path.is_file():
+        return True, bin_path, ""
+    tmp_path = CACHE_DIR / f".{os.getpid()}-{threading.get_ident()}-{cache_prefix}{cli_key[:12]}{EXE_SUFFIX}"
+    tmp_dsym = Path(f"{tmp_path}.dSYM")
+    bin_dsym = Path(f"{bin_path}.dSYM")
+    cmd = [
+        odin,
+        "build",
+        str(REPO_ROOT / "src/cli"),
+        f"-collection:stury={SRC_ROOT}",
+        "-o:minimal",
+        "-strict-style",
+        "-warnings-as-errors",
+        BUILD_THREADS,
+        f"-out:{tmp_path}",
+    ]
+    if HOST_OS == "windows":
+        cmd.append("-extra-linker-flags:/STACK:8388608")
+    ok, err = _run_cmd(cmd)
+    if not ok:
+        tmp_path.unlink(missing_ok=True)
+        shutil.rmtree(tmp_dsym, ignore_errors=True)
+        return False, None, err
+    try:
+        os.replace(tmp_path, bin_path)
+        if tmp_dsym.is_dir():
+            shutil.rmtree(bin_dsym, ignore_errors=True)
+            try:
+                os.replace(tmp_dsym, bin_dsym)
+            except OSError:
+                shutil.rmtree(tmp_dsym, ignore_errors=True)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        shutil.rmtree(tmp_dsym, ignore_errors=True)
+        if not bin_path.is_file():
+            raise
+    _prune_bin_cache(cache_prefix, bin_path)
+    return True, bin_path, ""
+
+
 def _build_and_run_odin_test(
     odin: str,
     pkg: str,
@@ -161,6 +207,7 @@ def _build_and_run_odin_test(
     names: str | None = None,
     timeout: int = 120,
     run_prefix: tuple[str, ...] = (),
+    cid: str = "",
 ) -> tuple[bool, str]:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     slug = pkg.replace("/", "-")
@@ -169,6 +216,12 @@ def _build_and_run_odin_test(
     cache_prefix = f"{slug}-{variant}-{opt}-"
     bin_path = CACHE_DIR / f"{cache_prefix}{key[:12]}{EXE_SUFFIX}"
     env = sanitizer_env() if sanitize else None
+    if pkg == "src/cli/test" and target is None and sanitize is None and not os.environ.get("STURY_BINARY"):
+        ok_cli, cli_bin, cli_err = _ensure_cli_minimal_bin(odin, cid or compiler_identity(odin))
+        if not ok_cli or cli_bin is None:
+            return False, cli_err
+        env = dict(env if env is not None else os.environ)
+        env["STURY_BINARY"] = str(cli_bin)
 
     if not bin_path.is_file():
         tmp_path = CACHE_DIR / f".{os.getpid()}-{threading.get_ident()}-{cache_prefix}{key[:12]}{EXE_SUFFIX}"
@@ -495,7 +548,7 @@ def _host_test_jobs(
         def _fn(p: str = pkg, k: str = key, ne: bool = no_esc) -> tuple[bool, str]:
             return _build_and_run_odin_test(
                 odin, p, k, opt=opt, vet=vet, no_escape=ne, separate_modules=sep, sanitize=sanitize,
-                rounds=rounds, seed=seed, threads=threads, names=names, timeout=timeout,
+                rounds=rounds, seed=seed, threads=threads, names=names, timeout=timeout, cid=cid,
             )
 
         host_slots = DEEP_SPEED_SLOTS if opt == "speed" else (2 if sanitize else 1)

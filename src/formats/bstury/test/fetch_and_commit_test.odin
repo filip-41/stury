@@ -372,3 +372,114 @@ fetch_rows_validation_dup_col_and_arena_cap :: proc(t: ^testing.T) {
 	_, lim_err := bstury.fetch_rows(dblob, refs[:], nil, lim, context.allocator)
 	testing.expect_value(t, lim_err.kind, bstury.Error_Kind.Limit)
 }
+
+@(test)
+bstury_commit_dates_zero_row_and_fetch_rows_dup_policies :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Tabular document with date-typed cells keeps DOC_FLAG_DATES + STYLE_DATED + STREAM_TABULAR across bstury.commit!
+	//    Construct a tabular doc with a canonical date cell (like Parquet/Arrow/TOML date).
+	d_csv := "id,when\n1,2026-05-01\n2,2026-05-02\n"
+	ddoc, dberr := dsv.build(transmute([]u8)d_csv, .Csv, {format = tape.Dsv_Options{infer = true}}, context.allocator)
+	testing.expect(t, dberr == nil)
+	defer tape.destroy_document(&ddoc)
+	// Tag both date string nodes with canonical Local_Date bits so DOC_FLAG_DATES is set.
+	ddoc.flags += {.Dates}
+	for i in 0 ..< len(ddoc.nodes) {
+		if ddoc.nodes[i].kind == .String {
+			tok := ddoc.nodes[i]
+			s := ddoc.src[tok.lo : tok.lo + u64(tok.n)]
+			if strings.has_prefix(string(s), "2026-05-") {
+				ddoc.nodes[i].spelling |= tape.date_bits(.Local_Date)
+			}
+		}
+	}
+	dblob, dserr := bstury.save_document(&ddoc, {compression = .Zstd}, context.allocator)
+	testing.expect_value(t, dserr.kind, bstury.Error_Kind.None)
+	defer delete(dblob)
+	dld, dlerr := bstury.load_document(dblob, {}, context.allocator)
+	testing.expect_value(t, dlerr.kind, bstury.Error_Kind.None)
+	defer bstury.destroy(&dld)
+	testing.expect(t, .Dates in dld.document.flags)
+
+	dov: ops_edit.Overlay
+	testing.expect(t, ops_edit.init(&dov, &dld.document, context.allocator) == nil)
+	defer ops_edit.destroy(&dov)
+	dp := [?]tape.Step{tape.Index(0), tape.Name("id")}
+	_, dperr := ops_edit.set_path(&dov, dp[:], ops_edit.val_int(99))
+	testing.expect(t, dperr == nil)
+
+	drebuilt, dcres, dcerr := bstury.commit(true, &dov, .Bstury, {own_src = true}, context.allocator)
+	testing.expect(t, dcerr == nil)
+	defer ops_edit.destroy_commit_result(&dcres)
+	defer tape.destroy_document(&drebuilt)
+	testing.expect(t, .Dates in drebuilt.flags, "edited doc must preserve DOC_FLAG_DATES")
+	testing.expect(t, bstury.is_tabular_doc(&drebuilt), "edited dated tabular doc must stay STREAM_TABULAR")
+	found_dated := false
+	for i in 0 ..< len(drebuilt.nodes) {
+		if drebuilt.nodes[i].kind == .String && tape.date_kind(&drebuilt, tape.Node_Index(i)) == .Local_Date {
+			found_dated = true
+		}
+	}
+	testing.expect(t, found_dated, "edited doc must preserve STYLE_DATED on date cells")
+
+	// 2. 0-row tabular document with escaped header (`"a""b",c\n`) decodes header cleanly on bstury.commit.
+	z_csv := "\"a\"\"b\",c\n"
+	zdoc, zberr := dsv.build(transmute([]u8)z_csv, .Csv, {}, context.allocator)
+	testing.expect(t, zberr == nil)
+	defer tape.destroy_document(&zdoc)
+	zblob, zserr := bstury.save_document(&zdoc, {compression = .None}, context.allocator)
+	testing.expect_value(t, zserr.kind, bstury.Error_Kind.None)
+	defer delete(zblob)
+	zld, zlerr := bstury.load_document(zblob, {}, context.allocator)
+	testing.expect_value(t, zlerr.kind, bstury.Error_Kind.None)
+	defer bstury.destroy(&zld)
+
+	zov: ops_edit.Overlay
+	testing.expect(t, ops_edit.init(&zov, &zld.document, context.allocator) == nil)
+	defer ops_edit.destroy(&zov)
+	zrebuilt, zcres, zcerr := bstury.commit(true, &zov, .Bstury, {own_src = true}, context.allocator)
+	testing.expect(t, zcerr == nil)
+	defer ops_edit.destroy_commit_result(&zcres)
+	defer tape.destroy_document(&zrebuilt)
+	testing.expect(t, zrebuilt.ext != nil)
+	if zrebuilt.ext != nil {
+		if te, ok := zrebuilt.ext.format.(tape.Tabular_Ext); ok && len(te.keys) > 0 {
+			k0 := te.keys[0]
+			hdr0 := zrebuilt.src[k0.lo : k0.lo + u64(k0.n)]
+			testing.expect_value(t, string(hdr0), `a"b`)
+		}
+	}
+
+	// 3. `fetch_rows` duplicate header parity: `.Refuse` checks ALL ncols even with `col_names`; `.All` keeps all matching dup columns.
+	dup3_csv := "u,k,k\n1,10,100\n"
+	d3doc, d3berr := dsv.build(transmute([]u8)dup3_csv, .Csv, {dups = .All, format = tape.Dsv_Options{infer = true}}, context.allocator)
+	testing.expect(t, d3berr == nil)
+	defer tape.destroy_document(&d3doc)
+	d3blob, d3serr := bstury.save_document(&d3doc, {compression = .None}, context.allocator)
+	testing.expect_value(t, d3serr.kind, bstury.Error_Kind.None)
+	defer delete(d3blob)
+
+	// Under .All, projecting "k" keeps both k columns in document order!
+	refs := [?]u32{0}
+	proj_k := [?]string{"k"}
+	d3_all, d3_all_err := bstury.fetch_rows(d3blob, refs[:], proj_k[:], bstury.DEFAULT_LOAD_LIMITS, context.allocator)
+	testing.expect_value(t, d3_all_err.kind, bstury.Error_Kind.None)
+	defer tape.destroy_document(&d3_all)
+	j_all := row_obj_json(t, &d3_all)
+	defer delete(j_all)
+	testing.expect_value(t, j_all, `[{"k":10,"k":100}]`)
+
+	// Save the same duplicate-header tabular doc with `dups = .Refuse` metadata:
+	// projecting only non-duplicate column "u" must STILL reject the duplicate "k" header!
+	if te3, ok := &d3doc.ext.format.(tape.Tabular_Ext); ok {
+		te3.dups = .Refuse
+	}
+	d3ref_blob, d3ref_serr := bstury.save_document(&d3doc, {compression = .None}, context.allocator)
+	testing.expect_value(t, d3ref_serr.kind, bstury.Error_Kind.None)
+	defer delete(d3ref_blob)
+	proj_u := [?]string{"u"}
+	d3_ref_doc, d3_ref_err := bstury.fetch_rows(d3ref_blob, refs[:], proj_u[:], bstury.DEFAULT_LOAD_LIMITS, context.allocator)
+	if d3_ref_err.kind == .None { tape.destroy_document(&d3_ref_doc) }
+	testing.expect_value(t, d3_ref_err.kind, bstury.Error_Kind.Bad_Data)
+}

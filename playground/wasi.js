@@ -45,14 +45,22 @@ export function resolve(base, rel) {
 let lastStamp = 0;
 const touch = (file) => ((file.stamp = ++lastStamp), file);
 
-// In-memory file tree. Directories exist implicitly whenever a file lies beneath them.
+// In-memory file tree. Directories exist explicitly in `dirs` or implicitly whenever a file lies beneath them.
 export class Tree {
   constructor(files = []) {
     this.files = new Map();
+    this.dirs = new Set();
     for (const [path, bytes] of files) if (this.blocked(path) === null) this.write(path, bytes);
   }
 
+  ensureParents(path) {
+    for (let slash = path.indexOf('/'); slash >= 0; slash = path.indexOf('/', slash + 1)) {
+      this.dirs.add(path.slice(0, slash));
+    }
+  }
+
   write(path, bytes) {
+    this.ensureParents(path);
     this.files.set(path, touch({ buf: bytes.slice(), len: bytes.length }));
   }
 
@@ -81,9 +89,10 @@ export class Tree {
   }
 
   isDir(path) {
-    if (path === '') return true;
+    if (path === '' || this.dirs.has(path)) return true;
     const prefix = path + '/';
     for (const key of this.files.keys()) if (key.startsWith(prefix)) return true;
+    for (const d of this.dirs) if (d.startsWith(prefix)) return true;
     return false;
   }
 
@@ -96,6 +105,13 @@ export class Tree {
       const rest = key.slice(prefix.length);
       const slash = rest.indexOf('/');
       names.set(slash < 0 ? rest : rest.slice(0, slash), slash >= 0);
+    }
+    for (const d of this.dirs) {
+      if (!d.startsWith(prefix)) continue;
+      const rest = d.slice(prefix.length);
+      if (rest === '') continue;
+      const slash = rest.indexOf('/');
+      names.set(slash < 0 ? rest : rest.slice(0, slash), true);
     }
     return [...names].sort((a, b) => (a[0] < b[0] ? -1 : 1));
   }
@@ -276,6 +292,8 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
         } else {
           if (tree.blocked(path) !== null) return E.NOTDIR;
           if (!(oflags & O_CREAT)) return E.NOENT;
+          const slash = path.lastIndexOf('/');
+          if (slash >= 0 && !tree.isDir(path.slice(0, slash))) return E.NOENT;
           file = touch({ buf: EMPTY, len: 0 });
           tree.files.set(path, file);
         }
@@ -417,11 +435,32 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
       return E.OK;
     },
 
+    path_create_directory(dirfd, ptr, len) {
+      const path = pathOf(dirfd, ptr, len);
+      if (path === null) return E.NOENT;
+      if (path === '' || tree.isDir(path) || tree.files.has(path)) return E.EXIST;
+      const slash = path.lastIndexOf('/');
+      if (slash >= 0) {
+        const parent = path.slice(0, slash);
+        if (tree.files.has(parent)) return E.NOTDIR;
+        for (let s = parent.indexOf('/'); s >= 0; s = parent.indexOf('/', s + 1)) {
+          if (tree.files.has(parent.slice(0, s))) return E.NOTDIR;
+        }
+        if (!tree.isDir(parent)) return E.NOENT;
+      }
+      tree.dirs.add(path);
+      return E.OK;
+    },
+
     path_remove_directory(dirfd, ptr, len) {
       const path = pathOf(dirfd, ptr, len);
       if (path === null) return E.NOENT;
+      if (path === '') return E.INVAL;
       if (tree.files.has(path)) return E.NOTDIR;
-      return tree.isDir(path) ? E.NOTEMPTY : E.NOENT;
+      if (!tree.isDir(path)) return E.NOENT;
+      if (tree.list(path).length > 0) return E.NOTEMPTY;
+      tree.dirs.delete(path);
+      return E.OK;
     },
   };
 

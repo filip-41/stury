@@ -1590,3 +1590,39 @@ write_full_document_doctype_and_materialized_attrs :: proc(t: ^testing.T) {
 	xout, _, xwerr := html.write(&xdoc, .Html, {}, context.temp_allocator)
 	testing.expect(t, xwerr == nil && strings.has_prefix(string(xout), "<!DOCTYPE html>") && html.validate(xout, .Html) == nil)
 }
+
+@(test)
+preserves_preformatted_and_inline_whitespace_nodes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	cases := [?]struct {
+		src:  string,
+		spec: html.Spec,
+		want: string,
+	}{
+		{"<pre> <b>x</b> </pre>", .Fragment, "<pre> <b>x</b> </pre>"},
+		{"<pre><span> <b>x</b> </span></pre>", .Fragment, "<pre><span> <b>x</b> </span></pre>"},
+		{"<p><b>x</b> <i>y</i></p>", .Fragment, "<p><b>x</b> <i>y</i></p>"},
+		{"<!DOCTYPE html><html><head></head><body><pre> <b>x</b> </pre></body></html>", .Html, "<!DOCTYPE html><html><head></head><body><pre> <b>x</b> </pre></body></html>"},
+		{"<!DOCTYPE html><html><head></head><body><p><b>x</b> <i>y</i></p></body></html>", .Html, "<!DOCTYPE html><html><head></head><body><p><b>x</b> <i>y</i></p></body></html>"},
+	}
+	for c in cases {
+		doc, berr := html.build(transmute([]u8)c.src, c.spec, {}, context.temp_allocator)
+		testing.expectf(t, berr == nil, "build %q: %v", c.src, berr)
+		if berr != nil { continue }
+
+		compact, _, werr := html.write(&doc, c.spec, {}, context.temp_allocator)
+		testing.expectf(t, werr == nil, "write compact %q: %v", c.src, werr)
+		testing.expectf(t, string(compact) == c.want, "compact %q:\n got=%q\nwant=%q", c.src, string(compact), c.want)
+
+		pretty, _, perr := html.write(&doc, c.spec, {indent = 2}, context.temp_allocator)
+		testing.expectf(t, perr == nil, "write pretty %q: %v", c.src, perr)
+		rebuilt, rerr := html.build(pretty, c.spec, {}, context.temp_allocator)
+		testing.expectf(t, rerr == nil, "rebuild pretty %q: %v", c.src, rerr)
+		if rerr == nil {
+			compact2, _, werr2 := html.write(&rebuilt, c.spec, {}, context.temp_allocator)
+			testing.expectf(t, werr2 == nil && string(compact2) == c.want, "pretty roundtrip %q:\npretty=%q\n got=%q\nwant=%q", c.src, string(pretty), string(compact2), c.want)
+		}
+	}
+}

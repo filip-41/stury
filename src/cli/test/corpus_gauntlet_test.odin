@@ -196,29 +196,33 @@ cli_stderr_hygiene_no_internal_leaks :: proc(t: ^testing.T) {
 
 when ODIN_OS != .Windows {
 	@(private = "file")
-	find_cli_bin :: proc() -> string {
+	find_cli_bin :: proc(alloc := context.allocator) -> (bin: string, owned: bool) {
+		if env_bin, ok := os.lookup_env("STURY_BINARY", alloc); ok && env_bin != "" {
+			return env_bin, true
+		} else if ok {
+			delete(env_bin, alloc)
+		}
 		cands := [?]string{
 			"build/stury-minimal",
 			"build/stury",
-			"/Users/filip/Projects/stury/build/stury-minimal",
-			"/Users/filip/Projects/stury/build/stury",
 		}
 		for p in cands {
 			if os.exists(p) {
-				return p
+				return p, false
 			}
 		}
-		return ""
+		return "", false
 	}
 
 	@(test)
 	campaign2_real_process_sigpipe_and_fifo :: proc(t: ^testing.T) {
 		testkit.deadline(t)
-		bin := find_cli_bin()
+		alloc := context.allocator
+		bin, bin_owned := find_cli_bin(alloc)
+		defer if bin_owned { delete(bin, alloc) }
 		if bin == "" {
 			return
 		}
-		alloc := context.allocator
 
 		// 1. SIGPIPE / EPIPE: piping large output to `head -n 1` produces clean "0\n" with no crash/panic.
 		{

@@ -94,19 +94,53 @@ apply_compiled_edit :: proc(ov: ^ops_edit.Overlay, ce: ^Compiled_Store_Edit, bud
 }
 
 @(private = "file")
-dsv_opts_from_bstury_blob :: proc(blob: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (dsv_opts: tape.Dsv_Options, has_dsv: bool) {
+Restored_Read_Opts :: struct {
+	dsv_opts: tape.Dsv_Options,
+	has_dsv:  bool,
+	infer:    bool,
+	dups:     tape.Duplicates,
+}
+
+@(private = "file")
+read_opts_from_bstury_blob :: proc(blob: []u8, fam: engine.Family, budget: tape.Budget, allocator: runtime.Allocator) -> Restored_Read_Opts {
 	lopts := engine.Bstury_Load_Options{limits = engine.bstury_limits_from_budget(budget)}
 	ld, lerr := engine.bstury_load_document(blob, lopts, allocator)
 	if lerr.kind != .None {
-		return {}, false
+		return {}
 	}
 	defer engine.bstury_destroy(&ld)
+	res: Restored_Read_Opts
+	if ld.document.format != nil {
+		res.dups = ld.document.format.dups
+	}
 	if ld.document.ext != nil {
-		if te, ok := &ld.document.ext.format.(tape.Tabular_Ext); ok {
-			return te.options, true
+		#partial switch f in ld.document.ext.format {
+		case tape.Tabular_Ext:
+			res.dsv_opts = f.options
+			res.has_dsv = true
+			res.infer = f.options.infer
+		case tape.Html_Ext:
+			res.infer = f.infer
 		}
 	}
-	return {}, false
+	if fam == .Xml && !res.infer {
+		for nd in ld.document.nodes {
+			if nd.role == .Value && (nd.kind == .Number || nd.kind == .True || nd.kind == .False) {
+				res.infer = true
+				break
+			}
+		}
+	}
+	return res
+}
+
+@(private = "file")
+is_json_delim_or_ws :: proc "contextless" (b: u8) -> bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '{', '}', '[', ']', '"', '\'':
+		return true
+	}
+	return false
 }
 
 @(private = "file")
@@ -115,15 +149,16 @@ store_edit_raw_bytes :: proc(
 	fe: engine.Format_Entry,
 	record_mode: query.Store_Record_Mode,
 	origin_framing: engine.Framing,
-	dsv_opts: tape.Dsv_Options,
-	has_dsv: bool,
+	restored: Restored_Read_Opts,
 	ce: ^Compiled_Store_Edit,
 	budget: tape.Budget,
 	allocator: runtime.Allocator,
 ) -> (edited: []u8, err: Store_Error) {
-	ro := tape.Options{budget = budget}
-	if fe.family == .Dsv && has_dsv {
-		ro.format = dsv_opts
+	ro := tape.Options{budget = budget, dups = restored.dups}
+	if fe.family == .Dsv && restored.has_dsv {
+		ro.format = restored.dsv_opts
+	} else if (fe.family == .Xml || fe.family == .Html) && restored.infer {
+		ro.format = tape.Xml_Options{infer = true}
 	}
 	eopts := engine.Edit_Options{budget = budget}
 
@@ -177,6 +212,21 @@ store_edit_raw_bytes :: proc(
 					engine.destroy_commit_result(&cres)
 					msg := edit_format_error(cerr, allocator)
 					return nil, serr_owned(.Edit_Error, msg, allocator)
+				}
+				// Prevent adjacent edited records with zero inter-record bytes from merging tokens.
+				if r.lo == prev_end && len(out) > 0 {
+					if origin_framing == .Concatenated && fe.family == .Json && len(cres.bytes) > 0 &&
+					   !is_json_delim_or_ws(out[len(out) - 1]) && !is_json_delim_or_ws(cres.bytes[0]) {
+						if _, serr_sp := append(&out, ' '); serr_sp != nil {
+							engine.destroy_commit_result(&cres)
+							return nil, serr_static(.Out_Of_Memory, "out of memory separating concatenated records")
+						}
+					} else if fe.family == .Yaml && out[len(out) - 1] != '\n' {
+						if _, serr_nl := append(&out, '\n'); serr_nl != nil {
+							engine.destroy_commit_result(&cres)
+							return nil, serr_static(.Out_Of_Memory, "out of memory separating yaml records")
+						}
+					}
 				}
 				_, ap_err := append(&out, ..cres.bytes)
 				engine.destroy_commit_result(&cres)
@@ -281,6 +331,7 @@ store_edit :: proc(
 	new_byte_size := entry.byte_size
 	new_root_kind := entry.root_kind
 	new_record_mode := entry.record_mode
+	new_origin_framing := entry.origin_framing
 	defer if len(new_bst_bytes) > 0 { delete(new_bst_bytes, s.allocator) }
 	defer if len(new_raw_zst) > 0 { delete(new_raw_zst, s.allocator) }
 	defer {
@@ -306,33 +357,31 @@ store_edit :: proc(
 		}
 		defer if len(raw_buf) > 0 { delete(raw_buf, s.allocator) }
 
-		dsv_opts: tape.Dsv_Options
-		has_dsv := false
-		if orig_fe.family == .Dsv {
-			if old_bst, berr := s.io.read_file(s.io.ctx, old_bst_rel, s.allocator); berr == .None {
-				dsv_opts, has_dsv = dsv_opts_from_bstury_blob(old_bst, opts.budget, s.allocator)
-				delete(old_bst, s.allocator)
-			}
+		restored: Restored_Read_Opts
+		if old_bst, berr := s.io.read_file(s.io.ctx, old_bst_rel, s.allocator); berr == .None {
+			restored = read_opts_from_bstury_blob(old_bst, orig_fe.family, opts.budget, s.allocator)
+			delete(old_bst, s.allocator)
 		}
 
 		orig_fr := engine.Framing(entry.origin_framing) if entry.origin_framing <= u8(engine.Framing.Concatenated) else engine.Framing.Single
-		edited_raw, eerr := store_edit_raw_bytes(raw_buf, orig_fe, entry.record_mode, orig_fr, dsv_opts, has_dsv, &ce, opts.budget, s.allocator)
+		edited_raw, eerr := store_edit_raw_bytes(raw_buf, orig_fe, entry.record_mode, orig_fr, restored, &ce, opts.budget, s.allocator)
 		if eerr.kind != .None {
 			return eerr
 		}
 		defer delete(edited_raw, s.allocator)
 
-		// Re-ingest edited raw bytes into canonical binary form while preserving format/DSV options.
+		// Re-ingest edited raw bytes into canonical binary form while preserving format/dups/infer/DSV options.
 		put_opts := Store_Put_Options {
 			spec        = orig_fe.spec,
 			framing     = orig_fr,
 			has_framing = true,
+			infer       = restored.infer,
+			dups        = restored.dups,
 			budget      = opts.budget,
 		}
-		if has_dsv {
-			put_opts.delimiter = dsv_opts.delimiter
-			put_opts.infer = dsv_opts.infer
-			put_opts.no_header = dsv_opts.no_header
+		if restored.has_dsv {
+			put_opts.delimiter = restored.dsv_opts.delimiter
+			put_opts.no_header = restored.dsv_opts.no_header
 		}
 		ib, plain, plain_owned, ierr := store_ingest_bytes(entry.path, edited_raw, put_opts, s.allocator, already_decompressed = true)
 		if ierr.kind != .None {
@@ -347,6 +396,7 @@ store_edit :: proc(
 		new_byte_size = u64(len(edited_raw))
 		new_root_kind = ib.root_kind
 		new_record_mode = ib.record_mode
+		new_origin_framing = ib.origin_framing
 		destroy_ingested_blob(&ib)
 
 		comp, zerr := engine.compress_bytes(.Zstd, edited_raw, {checksum = true}, s.allocator)
@@ -403,13 +453,16 @@ store_edit :: proc(
 				}
 			}
 
+			total_src := 0
+			for &d in new_docs { total_src += len(d.src) }
+			orig_fid := stream.info.origin_format_id if stream.info.origin_format_id != 0 else entry.origin_format
 			sopts := engine.Bstury_Save_Options {
 				compression         = .Zstd,
 				preserve_styles     = true,
 				preserve_archive    = true,
 				origin_framing      = stream.info.origin_framing,
-				origin_format_id    = entry.origin_format,
-				per_doc_compression = true,
+				origin_format_id    = orig_fid,
+				per_doc_compression = store_framed_per_doc_compression(len(new_docs), total_src),
 			}
 			blob, serr := engine.bstury_save_documents(new_docs[:], sopts, s.allocator)
 			if serr.kind != .None {
@@ -468,10 +521,11 @@ store_edit :: proc(
 					new_byte_size = u64(len(cres.bytes))
 				}
 				cols, rows, cok := extract_doc_columns(&patched_doc, s.allocator)
-				if cok {
-					new_cols = cols
-					new_rows = rows
+				if !cok {
+					return serr_static(.Out_Of_Memory, "out of memory extracting columns")
 				}
+				new_cols = cols
+				new_rows = rows
 				new_record_mode = .Tabular_Rows if engine.bstury_is_tabular_doc(&patched_doc) else .Single_Doc
 				if len(patched_doc.nodes) > 0 {
 					new_root_kind = patched_doc.nodes[0].kind
@@ -493,10 +547,11 @@ store_edit :: proc(
 				engine.destroy_commit_result(&cres)
 
 				cols, rows, cok := extract_doc_columns(&rebuilt_doc, s.allocator)
-				if cok {
-					new_cols = cols
-					new_rows = rows
+				if !cok {
+					return serr_static(.Out_Of_Memory, "out of memory extracting columns")
 				}
+				new_cols = cols
+				new_rows = rows
 				new_record_mode = .Tabular_Rows if engine.bstury_is_tabular_doc(&rebuilt_doc) else .Single_Doc
 				if len(rebuilt_doc.nodes) > 0 {
 					new_root_kind = rebuilt_doc.nodes[0].kind
@@ -530,6 +585,7 @@ store_edit :: proc(
 	entry.row_count = new_rows
 	entry.root_kind = new_root_kind
 	entry.record_mode = new_record_mode
+	entry.origin_framing = new_origin_framing
 	for c in entry.columns {
 		if len(c) > 0 { delete(c, s.allocator) }
 	}

@@ -72,9 +72,9 @@ peg_raw_span :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) ->
 	return 0, min(doc.root_close, u64(len(doc.src))), true
 }
 
-// Builds `peg.Limits` from heap depth/memory caps, step budget, cancellation flag, and optional node cap.
+// Builds `peg.Limits` from heap depth/memory caps, step budget, cancellation flag, and optional node/step caps.
 @(private, require_results)
-peg_limits :: proc "contextless" (h: ^Heap, budget: ^Step_Budget, max_nodes: u32 = 0) -> peg.Limits {
+peg_limits :: proc "contextless" (h: ^Heap, budget: ^Step_Budget, max_nodes: u32 = 0, max_steps: u64 = 0) -> peg.Limits {
 	lim := peg.Limits{max_depth = depth_limit(h) if h != nil else tape.DEFAULT_DEPTH}
 	if max_nodes > 0 {
 		// Containers emit 2 events (Open + Close), scalars/keys/consts emit 1; exact node cap is checked on build.
@@ -85,6 +85,9 @@ peg_limits :: proc "contextless" (h: ^Heap, budget: ^Step_Budget, max_nodes: u32
 		if rem, limited := step_budget_remaining(budget); limited {
 			lim.max_steps = max(rem, u64(1))
 		}
+	}
+	if max_steps > 0 {
+		lim.max_steps = min(lim.max_steps, max_steps) if lim.max_steps > 0 else max_steps
 	}
 	if h != nil && h.limit > 0 {
 		rem_heap := h.limit - h.used if h.used < h.limit else u64(0)
@@ -146,7 +149,7 @@ peg_fail_budget :: proc(h: ^Heap, kind: tape.Budget_Kind, prog: ^peg.Program = n
 peg_run :: proc(
 	h: ^Heap, prog: ^peg.Program, scratch: ^peg.Scratch,
 	input: string, start: int, rule_id: u16, emit, partial: bool,
-	budget: ^Step_Budget, max_nodes: u32, keep_memo := false,
+	budget: ^Step_Budget, max_nodes: u32, keep_memo := false, max_steps: u64 = 0,
 ) -> (res: peg.Run_Result, status: Status) {
 	if h == nil { return {status = .Memory}, .Error }
 	if scratch == nil || (!scratch.initialized && !peg.scratch_init(scratch, heap_allocator(h))) {
@@ -160,7 +163,7 @@ peg_run :: proc(
 			return {status = .Steps_Limit}, peg_fail_budget(h, .Steps)
 		}
 	}
-	lim := peg_limits(h, budget, max_nodes)
+	lim := peg_limits(h, budget, max_nodes, max_steps)
 	res = peg.match_at(prog, scratch, input, start, rule_id, emit, lim, keep_memo = keep_memo) if partial else peg.match_full(prog, scratch, input, rule_id, emit, lim)
 	if budget != nil && res.steps_used > 0 { step_budget_spend(budget, res.steps_used) }
 	switch res.status {
@@ -180,9 +183,9 @@ peg_run :: proc(
 peg_match_at :: proc(
 	h: ^Heap, prog: ^peg.Program, scratch: ^peg.Scratch,
 	input: string, start: int, rule_id: u16, emit: bool,
-	budget: ^Step_Budget = nil, max_nodes: u32 = 0, keep_memo := false,
+	budget: ^Step_Budget = nil, max_nodes: u32 = 0, keep_memo := false, max_steps: u64 = 0,
 ) -> (res: peg.Run_Result, status: Status) {
-	return peg_run(h, prog, scratch, input, start, rule_id, emit, true, budget, max_nodes, keep_memo = keep_memo)
+	return peg_run(h, prog, scratch, input, start, rule_id, emit, true, budget, max_nodes, keep_memo = keep_memo, max_steps = max_steps)
 }
 
 // Runs `peg.match_full` with query budgets, deducting spent steps and mapping fatal VM statuses into `Heap.err`.

@@ -369,4 +369,28 @@ store_fuzzy_scorer_ranking_utf8_long_strings_and_snippets :: proc(t: ^testing.T)
 	alt_h := strings.repeat("aAbB ", 400)
 	defer delete(alt_h)
 	_ = query.store_fuzzy_score(alt_q, alt_h, context.allocator)
+
+	// 8. Exported separator predicate covers punctuation/path separators used by fuzzy tokenization.
+	testing.expect(t, query.store_fuzzy_is_sep('/'))
+	testing.expect(t, query.store_fuzzy_is_sep('_'))
+	testing.expect(t, query.store_fuzzy_is_sep('-'))
+	testing.expect(t, !query.store_fuzzy_is_sep('a'))
+
+	// 9. Layered trigram probe enforces tight step budget cleanly with .Budget_Exceeded.
+	{
+		tb: query.Store_Trigram_Builder
+		query.store_trigram_builder_init(&tb, context.allocator)
+		defer query.store_trigram_builder_destroy(&tb)
+		for i in u32(1) ..= 8 {
+			testing.expect_value(t, query.store_trigram_builder_add_string(&tb, i, 0, "timeout_service_error", {.Value}), query.Store_Trigram_Error.None)
+		}
+		seg, serr := query.store_trigram_builder_finish(&tb, context.allocator)
+		testing.expect_value(t, serr, query.Store_Trigram_Error.None)
+		defer query.destroy_store_trigram_segment(&seg)
+		act := [?]query.Store_Active_File{{file_id = 1, file_gen = 1}, {file_id = 2, file_gen = 1}, {file_id = 3, file_gen = 1}}
+		steps: u64
+		cands, perr := query.store_trigram_probe_layered(&seg, nil, act[:], "timeout", {.Value}, 16, context.allocator, step_limit = 1, steps_used = &steps)
+		delete(cands)
+		testing.expect_value(t, perr, query.Store_Trigram_Error.Budget_Exceeded)
+	}
 }

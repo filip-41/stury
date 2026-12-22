@@ -1855,9 +1855,10 @@ edit_one_file :: proc(
 			return EXIT_RUNTIME, false, false, false
 		}
 		if len(recs) == 0 && !(e.family == .Json && fr == .Single && is_empty_after_bom(src)) {
-			// Valid zero-doc stream (comment-only YAML, empty CBOR, etc.): emit empty output, or keep unchanged under -i.
+			// Valid zero-doc stream (comment-only YAML, empty CBOR, etc.): preserve YAML comment bytes
+			// when keeping the same format (both stdout and `-i`); other zero-doc streams keep unchanged under `-i`.
 			in_doc_count, out_doc_count = 0, 0
-			if o.in_place && same_fmt {
+			if same_fmt && (o.in_place || e.family == .Yaml) {
 				cl_ed, cl_err := slice.clone(src, alloc)
 				if cl_err != nil {
 					edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)

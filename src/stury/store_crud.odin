@@ -2,6 +2,7 @@ package stury
 
 import "base:runtime"
 import "core:fmt"
+import "core:io"
 import "core:slice"
 import "core:strings"
 import "stury:engine"
@@ -156,8 +157,15 @@ store_tape_opts_for :: proc "contextless" (fe: engine.Format_Entry, opts: Store_
 	return ro
 }
 
+// Enables per-doc compression only for modest doc counts or medium/large docs; large streams of
+// tiny records (e.g. 100k-line NDJSON) use monolithic `FILE_FLAG_BODY_ZSTD` to avoid frame inflation.
+@(private)
+store_framed_per_doc_compression :: proc "contextless" (doc_count: int, total_bytes: int) -> bool {
+	return doc_count <= 64 || total_bytes / max(doc_count, 1) >= 4096
+}
+
 // Collects all framed documents via `engine.records_open` and saves them into one multi-doc `.bstury`
-// blob with `per_doc_compression = true` so random-access `load_document_at` stays O(1).
+// blob, using per-doc compression for modest counts or large docs and monolithic Zstd otherwise.
 @(private)
 ingest_framed_docs :: proc(
 	plain: []u8,
@@ -217,7 +225,7 @@ ingest_framed_docs :: proc(
 		preserve_archive    = true,
 		origin_framing      = engine.bstury_framing_of(fr),
 		origin_format_id    = fe.tape_id,
-		per_doc_compression = true,
+		per_doc_compression = store_framed_per_doc_compression(len(docs), len(plain)),
 	}
 	blob: []u8
 	serr: engine.Bstury_Error
@@ -291,6 +299,10 @@ store_ingest_bytes :: proc(
 			if fe, ok := engine.entry_of_spec(opts.spec); ok && .Magic_Decomp_Collide in fe.caps {
 				allow_magic = false
 			}
+		} else if path_comp == .None {
+			if fe, _, ok := engine.format_of_path(path); ok && .Magic_Decomp_Collide in fe.caps {
+				allow_magic = false
+			}
 		}
 		if path_comp != .None {
 			comp = path_comp
@@ -352,7 +364,7 @@ store_ingest_bytes :: proc(
 			preserve_archive    = true,
 			origin_framing      = stream.info.origin_framing,
 			origin_format_id    = orig_fid,
-			per_doc_compression = true,
+			per_doc_compression = store_framed_per_doc_compression(len(stream.docs), len(plain)),
 		}
 		blob: []u8
 		serr: engine.Bstury_Error
@@ -373,7 +385,10 @@ store_ingest_bytes :: proc(
 			}
 			rm = .Tabular_Rows if stream.docs[0].meta.is_tabular else .Single_Doc
 		} else {
-			docs := make([]tape.Document, len(stream.docs), allocator)
+			docs, derr := make([]tape.Document, len(stream.docs), allocator)
+			if derr != nil {
+				return {}, nil, false, serr_static(.Out_Of_Memory, "out of memory collecting multi-document stream")
+			}
 			defer delete(docs, allocator)
 			for i in 0 ..< len(stream.docs) {
 				docs[i] = stream.docs[i].document
@@ -385,7 +400,7 @@ store_ingest_bytes :: proc(
 		}
 		return Ingested_Blob {
 			bstury_bytes       = blob,
-			origin_format      = orig_fid,
+			origin_format      = tape.FORMAT_ID_BSTURY,
 			origin_framing     = u8(stream.info.origin_framing),
 			origin_compression = u8(comp),
 			record_mode        = rm,
@@ -795,7 +810,12 @@ store_write_opts_for :: proc "contextless" (fe: engine.Format_Entry, framed: boo
 }
 
 @(private = "file")
-write_doc_for_spec :: proc(doc: ^tape.Document, spec: engine.Spec, allocator: runtime.Allocator) -> (out: []u8, err: Store_Error) {
+write_doc_for_spec :: proc(
+	doc: ^tape.Document,
+	spec: engine.Spec,
+	wopts_override: Maybe(ops_write.Options),
+	allocator: runtime.Allocator,
+) -> (out: []u8, err: Store_Error) {
 	fe, ok := engine.entry_of_spec(spec)
 	if !ok {
 		return nil, serr_static(.Invalid_Option, "unknown output format")
@@ -807,7 +827,40 @@ write_doc_for_spec :: proc(doc: ^tape.Document, spec: engine.Spec, allocator: ru
 		}
 		return blob, {}
 	}
-	wopts := store_write_opts_for(fe, false)
+	wopts, has_wopts := wopts_override.?
+	if !has_wopts {
+		wopts = store_write_opts_for(fe, false)
+	}
+	// When converting a tabular root array document to line/seq JSON framing, emit one JSON record per row.
+	if fe.family == .Json && wopts.framing != .None && engine.bstury_is_tabular_doc(doc) && len(doc.nodes) > 0 && doc.nodes[0].kind == .Array {
+		r := tape.Reader{doc = doc}
+		ch, pres, cerr := tape.children(r, tape.ROOT, allocator)
+		if cerr != nil {
+			return nil, serr_static(.Out_Of_Memory, "out of memory iterating tabular rows")
+		}
+		out_buf := make([dynamic]u8, 0, 256, allocator)
+		defer if err.kind != .None { delete(out_buf) }
+		if pres == .Found {
+			defer tape.destroy_children(&ch)
+			row_opts := wopts
+			for {
+				_, vn, np := tape.next_child(r, &ch)
+				if np != .Found { break }
+				row_opts.node = vn
+				part, _, werr := engine.write(doc, spec, row_opts, allocator)
+				if werr != nil {
+					return nil, serr_static(.Write_Error, "failed to encode tabular row")
+				}
+				_, aerr := append(&out_buf, ..part)
+				delete(part, allocator)
+				if aerr != nil {
+					return nil, serr_static(.Out_Of_Memory, "out of memory appending tabular row")
+				}
+			}
+		}
+		shrink(&out_buf)
+		return out_buf[:], {}
+	}
 	bytes, _, werr := engine.write(doc, spec, wopts, allocator)
 	if werr != nil {
 		return nil, serr_static(.Write_Error, "failed to encode document in requested format")
@@ -816,7 +869,7 @@ write_doc_for_spec :: proc(doc: ^tape.Document, spec: engine.Spec, allocator: ru
 }
 
 // Reads a stored entry's output bytes under a held shared or exclusive lock.
-// Returns verbatim `.raw.zst` when `to_spec == nil && fe.has_raw`, else decodes `.bstury` and encodes.
+// Returns verbatim `.raw.zst` when `to_spec == nil && !has_wopts && fe.has_raw`, else decodes `.bstury` and encodes.
 @(private)
 store_read_entry_bytes_locked :: proc(
 	s: ^Store,
@@ -824,9 +877,11 @@ store_read_entry_bytes_locked :: proc(
 	to_spec: engine.Spec,
 	allocator: runtime.Allocator,
 	budget: tape.Budget,
+	wopts_override: Maybe(ops_write.Options) = nil,
 ) -> (data: []u8, err: Store_Error) {
-	// Fast path: byte-verbatim raw source when no format conversion was requested.
-	if to_spec == nil && fe.has_raw {
+	_, has_wopts := wopts_override.?
+	// Fast path: byte-verbatim raw source when no format conversion or write options override was requested.
+	if to_spec == nil && !has_wopts && fe.has_raw {
 		raw_rel, ok := store_blob_rel_path(fe.file_id, fe.generation, ".raw.zst", allocator)
 		if !ok { return nil, serr_static(.Out_Of_Memory, "out of memory formatting raw source path") }
 		defer delete(raw_rel, allocator)
@@ -873,16 +928,56 @@ store_read_entry_bytes_locked :: proc(
 		oe, _ := engine.entry_of_spec(out_spec)
 		out_buf := make([dynamic]u8, 0, len(blob), allocator)
 		defer if err.kind != .None { delete(out_buf) }
-		wopts := store_write_opts_for(oe, true)
-		for i in 0 ..< len(stream.docs) {
-			if oe.family == .Yaml && i > 0 {
-				if _, aerr := append(&out_buf, ..(transmute([]u8)string("---\n"))); aerr != nil {
-					return nil, serr_static(.Out_Of_Memory, "out of memory writing framed output")
+		wopts, ok_wo := wopts_override.?
+		if !ok_wo {
+			wopts = store_write_opts_for(oe, true)
+		}
+		// When targeting a tabular/columnar format (CSV/Parquet/Arrow/Sheet) from a framed stream,
+		// materialize as one JSON array and encode once so headers/schema are emitted once.
+		if oe.tabular {
+			jbuf := make([dynamic]u8, 0, len(blob), allocator)
+			defer delete(jbuf)
+			if _, aerr := append(&jbuf, '['); aerr != nil { return nil, serr_static(.Out_Of_Memory, "out of memory") }
+			json_sp := engine.spec_of_id(.Json)
+			for i in 0 ..< len(stream.docs) {
+				if i > 0 {
+					if _, aerr := append(&jbuf, ','); aerr != nil { return nil, serr_static(.Out_Of_Memory, "out of memory") }
 				}
+				part, _, werr := engine.write(&stream.docs[i].document, json_sp, {}, allocator)
+				if werr != nil { return nil, serr_static(.Write_Error, "failed to encode framed document") }
+				_, aerr := append(&jbuf, ..part)
+				delete(part, allocator)
+				if aerr != nil { return nil, serr_static(.Out_Of_Memory, "out of memory") }
 			}
+			if _, aerr := append(&jbuf, ']'); aerr != nil { return nil, serr_static(.Out_Of_Memory, "out of memory") }
+			arr_doc, berr := engine.build(jbuf[:], json_sp, {budget = budget}, allocator, decompress = false)
+			if berr != nil { return nil, serr_static(.Write_Error, "failed to build framed array for tabular output") }
+			defer tape.destroy_document(&arr_doc)
+			out_bytes, _, werr := engine.write(&arr_doc, out_spec, wopts, allocator)
+			if werr != nil { return nil, serr_static(.Write_Error, "failed to encode tabular output") }
+			delete(out_buf)
+			return out_bytes, {}
+		}
+		for i in 0 ..< len(stream.docs) {
 			part, _, werr := engine.write(&stream.docs[i].document, out_spec, wopts, allocator)
 			if werr != nil {
 				return nil, serr_static(.Write_Error, "failed to encode framed document")
+			}
+			if oe.family == .Json && wopts.framing == .None && !has_wopts && fe.origin_framing == u8(engine.Framing.Seq) {
+				if _, aerr := append(&out_buf, 0x1E); aerr != nil {
+					delete(part, allocator)
+					return nil, serr_static(.Out_Of_Memory, "out of memory writing json-seq separator")
+				}
+			} else if oe.family == .Yaml && i > 0 {
+				starts_hdr := (len(part) >= 1 && part[0] == '%') ||
+					(len(part) >= 3 && part[0] == '-' && part[1] == '-' && part[2] == '-' &&
+						(len(part) == 3 || part[3] == ' ' || part[3] == '\t' || part[3] == '\n' || part[3] == '\r'))
+				if !starts_hdr {
+					if _, aerr := append(&out_buf, ..(transmute([]u8)string("---\n"))); aerr != nil {
+						delete(part, allocator)
+						return nil, serr_static(.Out_Of_Memory, "out of memory writing framed output")
+					}
+				}
 			}
 			_, aerr := append(&out_buf, ..part)
 			delete(part, allocator)
@@ -906,7 +1001,7 @@ store_read_entry_bytes_locked :: proc(
 	defer engine.bstury_destroy(&ld)
 
 	// Spreadsheets keep their original ZIP archive: return verbatim when no output format override.
-	if to_spec == nil && ld.document.ext != nil && len(ld.document.ext.sheet.archive) > 0 {
+	if to_spec == nil && !has_wopts && ld.document.ext != nil && len(ld.document.ext.sheet.archive) > 0 {
 		if oe, ook := engine.entry_of_spec(out_spec); ook && oe.family == .Sheet {
 			cp, clerr := slice.clone(ld.document.ext.sheet.archive, allocator)
 			if clerr != nil {
@@ -916,7 +1011,7 @@ store_read_entry_bytes_locked :: proc(
 		}
 	}
 
-	return write_doc_for_spec(&ld.document, out_spec, allocator)
+	return write_doc_for_spec(&ld.document, out_spec, wopts_override, allocator)
 }
 
 // Retrieves a stored file under `lock_shared`: returns verbatim stored source when `to_spec == nil && entry.has_raw`,
@@ -946,6 +1041,137 @@ store_get :: proc(
 		return nil, serr_static(.Not_Found, "entry not found in store")
 	}
 	return store_read_entry_bytes_locked(s, &s.manifest.files[idx], to_spec, allocator, budget)
+}
+
+// Retrieves a stored file decoded directly from `.bstury` and encoded with explicit `wopts`,
+// preserving format-native facts, tags, dates, styles, and framed multi-doc structure.
+@(require_results)
+store_get_formatted :: proc(
+	s: ^Store,
+	path_or_alias: string,
+	to_spec: engine.Spec,
+	wopts: ops_write.Options,
+	allocator := context.allocator,
+	budget := tape.Budget{},
+) -> (data: []u8, err: Store_Error) {
+	if s == nil || !s.opened {
+		return nil, serr_static(.Invalid_Option, "store is not open")
+	}
+	tok, lerr := s.io.lock_shared(s.io.ctx)
+	if lerr != .None {
+		return nil, serr_from_io(lerr, "failed to acquire shared store lock")
+	}
+	defer _ = s.io.unlock(s.io.ctx, tok)
+
+	if _, rerr := store_reload_locked(s); rerr.kind != .None {
+		return nil, rerr
+	}
+	idx, found := query.store_find_entry(&s.manifest, path_or_alias)
+	if !found {
+		return nil, serr_static(.Not_Found, "entry not found in store")
+	}
+	return store_read_entry_bytes_locked(s, &s.manifest.files[idx], to_spec, allocator, budget, wopts)
+}
+
+// Renders a stored entry directly from its decoded `.bstury` document(s) using `render_mode`
+// (`.Table` or `.Markdown`), preserving tabular schemas, dates, and multi-doc streams.
+@(require_results)
+store_render_entry :: proc(
+	s: ^Store,
+	path_or_alias: string,
+	render_mode: engine.Render_Mode,
+	ropts: engine.Render_Options,
+	allocator := context.allocator,
+	budget := tape.Budget{},
+) -> (data: []u8, err: Store_Error) {
+	if s == nil || !s.opened {
+		return nil, serr_static(.Invalid_Option, "store is not open")
+	}
+	tok, lerr := s.io.lock_shared(s.io.ctx)
+	if lerr != .None {
+		return nil, serr_from_io(lerr, "failed to acquire shared store lock")
+	}
+	defer _ = s.io.unlock(s.io.ctx, tok)
+
+	if _, rerr := store_reload_locked(s); rerr.kind != .None {
+		return nil, rerr
+	}
+	idx, found := query.store_find_entry(&s.manifest, path_or_alias)
+	if !found {
+		return nil, serr_static(.Not_Found, "entry not found in store")
+	}
+	fe := &s.manifest.files[idx]
+	bst_rel, ok := store_blob_rel_path(fe.file_id, fe.generation, ".bstury", allocator)
+	if !ok { return nil, serr_static(.Out_Of_Memory, "out of memory formatting blob path") }
+	defer delete(bst_rel, allocator)
+
+	blob, rerr := s.io.read_file(s.io.ctx, bst_rel, allocator)
+	if rerr != .None {
+		return nil, serr_from_io(rerr, "failed to read stored document")
+	}
+	defer delete(blob, allocator)
+
+	out := make([dynamic]u8, 0, 256, allocator)
+	defer if err.kind != .None { delete(out) }
+	w := strings.builder_from_bytes(out[:])
+	// Use a simple io.Writer backed by `out`.
+	write_to_buf :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+		_ = offset; _ = whence
+		if mode == .Write {
+			dst := (^[dynamic]u8)(stream_data)
+			if _, aerr := append(dst, ..p); aerr != nil {
+				return 0, .Short_Write
+			}
+			return i64(len(p)), .None
+		}
+		return 0, .Empty
+	}
+	_ = w
+	sink := io.Writer{procedure = write_to_buf, data = &out}
+
+	lopts := engine.Bstury_Load_Options{limits = engine.bstury_limits_from_budget(budget)}
+	if fe.record_mode == .Framed_Docs {
+		stream, lerr2 := engine.bstury_load_documents(blob, lopts, allocator)
+		if lerr2.kind != .None {
+			return nil, serr_static(.Corrupt_Blob, "failed to decode stored framed document")
+		}
+		defer engine.bstury_destroy(&stream)
+
+		jbuf := make([dynamic]u8, 0, len(blob), allocator)
+		defer delete(jbuf)
+		if _, aerr := append(&jbuf, '['); aerr != nil { return nil, serr_static(.Out_Of_Memory, "out of memory") }
+		json_sp := engine.spec_of_id(.Json)
+		for i in 0 ..< len(stream.docs) {
+			if i > 0 {
+				if _, aerr := append(&jbuf, ','); aerr != nil { return nil, serr_static(.Out_Of_Memory, "out of memory") }
+			}
+			part, _, werr := engine.write(&stream.docs[i].document, json_sp, {}, allocator)
+			if werr != nil { return nil, serr_static(.Write_Error, "failed to encode framed document for render") }
+			_, aerr := append(&jbuf, ..part)
+			delete(part, allocator)
+			if aerr != nil { return nil, serr_static(.Out_Of_Memory, "out of memory") }
+		}
+		if _, aerr := append(&jbuf, ']'); aerr != nil { return nil, serr_static(.Out_Of_Memory, "out of memory") }
+		arr_doc, berr := engine.build(jbuf[:], json_sp, {budget = budget}, allocator, decompress = false)
+		if berr != nil { return nil, serr_static(.Write_Error, "failed to prepare framed records for render") }
+		defer tape.destroy_document(&arr_doc)
+		if werr := engine.render_to(sink, &arr_doc, render_mode, ropts, allocator); werr != nil {
+			return nil, serr_static(.Write_Error, "failed to render framed document")
+		}
+		shrink(&out)
+		return out[:], {}
+	}
+
+	ld, lerr2 := engine.bstury_load_document(blob, lopts, allocator)
+	if lerr2.kind != .None {
+		return nil, serr_static(.Corrupt_Blob, "failed to decode stored document")
+	}
+	defer engine.bstury_destroy(&ld)
+	if werr := engine.render_to(sink, &ld.document, render_mode, ropts, allocator); werr != nil {
+		return nil, serr_static(.Write_Error, "failed to render document")
+	}
+	shrink(&out)
+	return out[:], {}
 }
 
 // Removes an entry from the catalog (blobs remain until `store_compact` for active readers).

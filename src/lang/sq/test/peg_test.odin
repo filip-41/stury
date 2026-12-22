@@ -1693,5 +1693,50 @@ sq_include_module_expansion_errors_and_guards :: proc(t: ^testing.T) {
 		defer query.destroy_error(&h, &e)
 		testing.expect(t, strings.contains(query.error_summary(&e, ""), "rt_err.sq:2:5"), query.error_summary(&e, ""))
 	}
+
+	// 6. Included `source` declarations record the declaring file's path in `plan.aux`.
+	{
+		mr.files["sub/lib.sq"] = "source data = \"data.csv\"\ndef first_row() = data[0]\n"
+		p, errs := sq.compile("include \"sub/lib.sq\"\nfirst_row()", {source_name = "main.sq", resolver = res})
+		defer sq.destroy_errors(errs)
+		testing.expect_value(t, len(errs), 0)
+		if p != nil {
+			defer sq.destroy_program(p)
+			plan := sq.analyze_plan(p, context.allocator)
+			defer query.destroy_plan(&plan)
+			testing.expect_value(t, len(plan.aux), 1)
+			if len(plan.aux) == 1 {
+				testing.expect_value(t, plan.aux[0].name, "data")
+				testing.expect_value(t, plan.aux[0].path, "data.csv")
+				testing.expect_value(t, plan.aux[0].source_file, "sub/lib.sq")
+			}
+		}
+	}
+}
+
+@(test)
+sq_peg_search_cumulative_step_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	p, errs := sq.compile(`search(input, ~peg{ start <- ('a' / 'b')* '!' })`)
+	defer sq.destroy_errors(errs)
+	testing.expect_value(t, len(errs), 0)
+	if p == nil { return }
+	defer sq.destroy_program(p)
+
+	big := strings.repeat("a", 20_000)
+	defer delete(big)
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	inp, tst := query.text_value(&h, big)
+	testing.expect_value(t, tst, query.Status.Ok)
+	defer query.release(&h, inp)
+
+	st := sq.eval(p, &h, {input = inp}, proc(_: rawptr, _: query.Value) -> (bool, query.Status) { return true, .Ok }, nil)
+	testing.expect_value(t, st, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Budget)
+	testing.expect_value(t, h.err.budget, tape.Budget_Kind.Steps)
+	query.clear_error(&h)
 }
 

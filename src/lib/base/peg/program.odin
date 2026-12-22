@@ -26,7 +26,6 @@ MEMO_SLOTS        :: 4096 // 4096 * 16 B = 64 KiB direct-mapped table
 MEMO_MASK         :: MEMO_SLOTS - 1
 @(private)
 DEFAULT_MAX_DEPTH :: 16_384
-@(private)
 DEFAULT_MAX_STEPS :: u64(10_000_000)
 @(private)
 STEP_CHUNK        :: 256

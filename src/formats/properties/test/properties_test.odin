@@ -388,3 +388,75 @@ phase2_inline_comment_refused_and_surgical_reorder :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), "second: 2\nfirst: 1\nthird: 3\n")
 	}
 }
+
+@(test)
+space_separator_leading_delim_values :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Space- or tab-separated key edited to a value starting with `=` or `:` must escape the leading delimiter
+	// so re-parsing yields the exact value instead of consuming `=`/`:` as the key-value separator.
+	cases := [?]struct {
+		src:  string,
+		val:  string,
+		want: string,
+	}{
+		{"a 1\n", "=0", "a \\=0\n"},
+		{"a 1\n", ":0", "a \\:0\n"},
+		{"a 1\n", " x", "a \\ x\n"},
+		{"a 1\n", " =0", "a \\ =0\n"},
+		{"a\t1\n", "=0", "a\t\\=0\n"},
+		{"a\t1\n", ":0", "a\t\\:0\n"},
+		{"a = 1\n", "=0", "a = =0\n"},
+		{"a: 1\n", ":0", "a: :0\n"},
+		{"a\n", "=0", "a==0\n"},
+	}
+	for c in cases {
+		doc, berr := properties.build(transmute([]u8)c.src)
+		testing.expectf(t, berr == nil, "build %q: %v", c.src, berr)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("a")}, edit.val_string(c.val))
+		testing.expect_value(t, serr, nil)
+
+		spl, res, cerr := properties.commit_document(&ov)
+		testing.expectf(t, cerr == nil, "commit %q -> %q: %v", c.src, c.val, cerr)
+		defer tape.destroy(&spl)
+		defer edit.destroy_commit_result(&res)
+		testing.expectf(t, string(res.bytes) == c.want, "src=%q val=%q: got %q want %q", c.src, c.val, string(res.bytes), c.want)
+
+		rebuilt, rerr := properties.build(res.bytes)
+		testing.expect_value(t, rerr, nil)
+		defer tape.destroy(&rebuilt)
+		got := val_text(t, &rebuilt, "a")
+		testing.expectf(t, got == c.val, "reparse src=%q val=%q: got %q want %q", c.src, c.val, got, c.val)
+	}
+
+	// Inserting a new key into a space-separated file with a value starting with `=` or `:` must also escape it.
+	{
+		doc, berr := properties.build(transmute([]u8)string("a 1\nb 2\n"))
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("c")}, edit.val_string("=0"))
+		_, e2 := edit.set_path(&ov, {tape.Name("d")}, edit.val_string(":0"))
+		testing.expect_value(t, e1, nil)
+		testing.expect_value(t, e2, nil)
+		spl, res, cerr := properties.commit_document(&ov)
+		testing.expect_value(t, cerr, nil)
+		defer tape.destroy(&spl)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a 1\nb 2\nc \\=0\nd \\:0\n")
+
+		rebuilt, rerr := properties.build(res.bytes)
+		testing.expect_value(t, rerr, nil)
+		defer tape.destroy(&rebuilt)
+		testing.expect_value(t, val_text(t, &rebuilt, "c"), "=0")
+		testing.expect_value(t, val_text(t, &rebuilt, "d"), ":0")
+	}
+}

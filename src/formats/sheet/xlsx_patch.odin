@@ -17,6 +17,7 @@ Cell_Write_Kind :: enum u8 {
 	Clear,
 	Bool,
 	Int,
+	Uint,
 	Float,
 	String,
 	Date,
@@ -27,6 +28,7 @@ Cell_Write_Val :: struct {
 	kind:      Cell_Write_Kind,
 	b:         bool,
 	i:         i64,
+	u:         u64,
 	f:         f64,
 	s:         string,
 	date_kind: tape.Date_Kind,
@@ -612,6 +614,13 @@ format_patched_cell :: proc(
 	case .Int:
 		nbuf: [32]u8
 		nk := spell.put_i64(raw_data(nbuf[:]), val.i)
+		emit_open_and_formula(dst, "", has_formula, ce.formula_text) or_return
+		append(dst, ..transmute([]u8)string(`<v>`)) or_return
+		append(dst, ..nbuf[:nk]) or_return
+		append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
+	case .Uint:
+		nbuf: [32]u8
+		nk := spell.put_u64(raw_data(nbuf[:]), val.u)
 		emit_open_and_formula(dst, "", has_formula, ce.formula_text) or_return
 		append(dst, ..transmute([]u8)string(`<v>`)) or_return
 		append(dst, ..nbuf[:nk]) or_return

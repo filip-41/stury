@@ -438,6 +438,15 @@ ods_format_patched_cell :: proc(
 			append(&body_buf, ..transmute([]u8)string(`<text:p>`)) or_return
 			append(&body_buf, ..nbuf[:nk]) or_return
 			append(&body_buf, ..transmute([]u8)string(`</text:p>`)) or_return
+		case .Uint:
+			nbuf: [32]u8
+			nk := spell.put_u64(raw_data(nbuf[:]), val.u)
+			append(dst, ..transmute([]u8)string(` office:value-type="float" office:value="`)) or_return
+			append(dst, ..nbuf[:nk]) or_return
+			append(dst, '"') or_return
+			append(&body_buf, ..transmute([]u8)string(`<text:p>`)) or_return
+			append(&body_buf, ..nbuf[:nk]) or_return
+			append(&body_buf, ..transmute([]u8)string(`</text:p>`)) or_return
 		case .Float:
 			nbuf: [48]u8
 			ns, nok := format_f64_for_xlsx(val.f, &nbuf)

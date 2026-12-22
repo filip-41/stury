@@ -71,9 +71,18 @@ validate :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := c
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
 
+	dict_slab: [dynamic]u8
+	dict_slab.allocator = allocator
+	defer delete(dict_slab)
+	pdicts: []Prepared_Dict
+	defer destroy_prepared_dicts(pdicts, allocator)
+	if len(info.dicts) > 0 {
+		pdicts = prepare_dicts(src, &info, &dict_slab, &tmp, &zdec, opts.budget, tape.effective_decomp_limit(opts.budget), allocator, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps, seed = opts.seed) or_return
+	}
+
 	for &rb in info.batches {
 		for &fld, ci in info.schema.fields {
-			validate_field_data(src, &rb, &fld, col_offs[ci], lax_utf8, opts.budget, &steps, &scratch, &tmp, allocator, &zdec, opts.dups, opts.seed) or_return
+			validate_field_data(src, &rb, &fld, col_offs[ci], lax_utf8, opts.budget, &steps, &scratch, &tmp, allocator, &zdec, opts.dups, opts.seed, pdicts, dict_slab[:]) or_return
 		}
 	}
 	return nil
@@ -94,7 +103,7 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 
 	// Parallel RecordBatch decoding for flat tables with >= 2 batches when a `tape.Runner` is supplied
 	// (skipped when `opts.budget.steps != 0` so step accounting stays deterministic).
-	if _, rok := tape.runner_ready(opts.runner); !info.schema.has_nested && rok && len(info.batches) >= 2 && opts.budget.steps == 0 {
+	if _, rok := tape.runner_ready(opts.runner); !info.schema.has_nested && !info.schema.has_dict && rok && len(info.batches) >= 2 && opts.budget.steps == 0 {
 		return build_flat_parallel(src, f, &info, col_offs, opts, tolerated, allocator)
 	}
 
@@ -117,10 +126,7 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 	}
 	backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, nil, 0, len(info.batches), opts.budget, allocator, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps, seed = opts.seed) or_return
 	defer {
-		for bd in bdata {
-			delete(bd.bufs, allocator)
-		}
-		delete(bdata, allocator)
+		destroy_bdata(bdata, allocator)
 		delete(name_spans, allocator)
 		if err != nil && owns_src && raw_data(backing) != nil {
 			free(raw_data(backing), allocator)

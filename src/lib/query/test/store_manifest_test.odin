@@ -248,4 +248,50 @@ store_path_validation_and_helpers :: proc(t: ^testing.T) {
 	evil_pat := "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"
 	evil_txt := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	testing.expect(t, !spell.glob_match(evil_pat, evil_txt, false))
+
+	// Index invariant checks on decode_manifest:
+	// (a) next_seg_gen <= max_seg_gen rejected; (b) duplicate index name rejected;
+	// (c) Hash with file_id == 0 rejected; (d) Trigram with file_id != 0 rejected.
+	{
+		m1 := query.store_manifest_init(context.allocator)
+		defer query.destroy_manifest(&m1)
+		m1.next_file_id = 3
+		m1.next_idx_id = 3
+		m1.next_seg_gen = 5 // <= base_seg_gen 5 -> invalid
+		append(&m1.files, query.Store_File_Entry{file_id = 1, path = strings.clone("a.json")})
+		append(&m1.indexes, query.Store_Index_Entry{
+			idx_id = 1, kind = .Hash, name = strings.clone("idx_a"), file_id = 1, path_expr = strings.clone("id"), base_seg_gen = 5,
+		})
+		b1, _ := query.encode_manifest(&m1, context.allocator)
+		defer delete(b1)
+		_, e1 := query.decode_manifest(b1, context.allocator)
+		testing.expect_value(t, e1, query.Store_Manifest_Error.Bad_Data)
+
+		// Fix next_seg_gen, add duplicate index name.
+		m1.next_seg_gen = 10
+		append(&m1.indexes, query.Store_Index_Entry{
+			idx_id = 2, kind = .Hash, name = strings.clone("idx_a"), file_id = 1, path_expr = strings.clone("id"), base_seg_gen = 6,
+		})
+		b2, _ := query.encode_manifest(&m1, context.allocator)
+		defer delete(b2)
+		_, e2 := query.decode_manifest(b2, context.allocator)
+		testing.expect_value(t, e2, query.Store_Manifest_Error.Bad_Data)
+
+		// Hash with file_id == 0 rejected.
+		delete(m1.indexes[1].name)
+		m1.indexes[1].name = strings.clone("idx_b")
+		m1.indexes[1].file_id = 0
+		b3, _ := query.encode_manifest(&m1, context.allocator)
+		defer delete(b3)
+		_, e3 := query.decode_manifest(b3, context.allocator)
+		testing.expect_value(t, e3, query.Store_Manifest_Error.Bad_Data)
+
+		// Trigram with file_id != 0 rejected.
+		m1.indexes[1].kind = .Trigram
+		m1.indexes[1].file_id = 1
+		b4, _ := query.encode_manifest(&m1, context.allocator)
+		defer delete(b4)
+		_, e4 := query.decode_manifest(b4, context.allocator)
+		testing.expect_value(t, e4, query.Store_Manifest_Error.Bad_Data)
+	}
 }

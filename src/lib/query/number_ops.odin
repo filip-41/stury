@@ -723,11 +723,11 @@ num_abs :: proc(h: ^Heap, x: Value) -> (res: Value, status: Status) {
 	return retain(x), .Ok
 }
 
-// Exact `i64` fast-path + Neumaier compensated `f64` numeric accumulator for `sum` / `avg`.
+// Exact `i128` fast-path + Neumaier compensated `f64` numeric accumulator for `sum` / `avg`.
 Num_Accum :: struct {
 	count:    u64,
 	is_float: bool,
-	sum_i:    i64,
+	sum_i:    i128,
 	sum_f:    f64,
 	comp_f:   f64,
 }
@@ -747,8 +747,7 @@ num_accum_neumaier :: #force_inline proc "contextless" (a: ^Num_Accum, x: f64) {
 	a.sum_f = t
 }
 
-@(private = "file")
-num_accum_add_i64 :: proc "contextless" (a: ^Num_Accum, v: i64) {
+num_accum_add_i128 :: proc "contextless" (a: ^Num_Accum, v: i128) {
 	if a.count == 0 {
 		a.count, a.is_float, a.sum_i = 1, false, v
 		return
@@ -768,6 +767,11 @@ num_accum_add_i64 :: proc "contextless" (a: ^Num_Accum, v: i64) {
 }
 
 @(private = "file")
+num_accum_add_i64 :: proc "contextless" (a: ^Num_Accum, v: i64) {
+	num_accum_add_i128(a, i128(v))
+}
+
+@(private = "file")
 num_accum_add_f64 :: proc "contextless" (a: ^Num_Accum, x: f64) {
 	if a.count == 0 {
 		a.count, a.is_float, a.sum_f, a.comp_f = 1, true, x, 0
@@ -784,13 +788,9 @@ num_accum_add_f64 :: proc "contextless" (a: ^Num_Accum, x: f64) {
 num_accum_add_spell :: proc "contextless" (a: ^Num_Accum, num: spell.Number) -> bool {
 	switch num.kind {
 	case .Int:
-		num_accum_add_i64(a, i64(num.bits))
+		num_accum_add_i128(a, i128(i64(num.bits)))
 	case .Uint:
-		if num.bits <= u64(max(i64)) {
-			num_accum_add_i64(a, i64(num.bits))
-		} else {
-			num_accum_add_f64(a, f64(num.bits))
-		}
+		num_accum_add_i128(a, i128(num.bits))
 	case .Float:
 		num_accum_add_f64(a, transmute(f64)num.bits)
 	case .Wide:
@@ -807,14 +807,51 @@ num_accum_add_value :: proc(a: ^Num_Accum, v: Value) {
 	}
 }
 
+i128_to_value :: proc(h: ^Heap, v: i128) -> (Value, Status) {
+	if v >= i128(min(i64)) && v <= i128(max(i64)) {
+		return int_value(i64(v)), .Ok
+	}
+	buf: [64]u8 = ---
+	s: string
+	if v < 0 {
+		buf[0] = '-'
+		mag := u128(-(v + 1)) + 1
+		rest := strconv.write_u128(buf[1:], mag, 10)
+		s = string(buf[:1 + len(rest)])
+	} else {
+		s = strconv.write_u128(buf[:], u128(v), 10)
+	}
+	out, ok, st := parse_number(h, s)
+	if st != .Ok {
+		return ABSENT, st
+	}
+	if !ok {
+		return double_value(f64(v)), .Ok
+	}
+	return out, .Ok
+}
+
 num_accum_sum :: proc "contextless" (a: ^Num_Accum) -> Value {
 	if a.count == 0 {
 		return NULL
 	}
 	if !a.is_float {
-		return int_value(a.sum_i)
+		if a.sum_i >= i128(min(i64)) && a.sum_i <= i128(max(i64)) {
+			return int_value(i64(a.sum_i))
+		}
+		return double_value(f64(a.sum_i))
 	}
 	return double_value(a.sum_f + a.comp_f)
+}
+
+num_accum_sum_exact :: proc(h: ^Heap, a: ^Num_Accum) -> (Value, Status) {
+	if a.count == 0 {
+		return NULL, .Ok
+	}
+	if !a.is_float {
+		return i128_to_value(h, a.sum_i)
+	}
+	return double_value(a.sum_f + a.comp_f), .Ok
 }
 
 num_accum_avg :: proc "contextless" (a: ^Num_Accum) -> Value {
@@ -822,15 +859,30 @@ num_accum_avg :: proc "contextless" (a: ^Num_Accum) -> Value {
 		return NULL
 	}
 	if !a.is_float {
-		if a.count <= u64(max(i64)) {
-			den := i64(a.count)
-			if a.sum_i % den == 0 {
-				return int_value(a.sum_i / den)
+		den := i128(a.count)
+		if a.sum_i % den == 0 {
+			q := a.sum_i / den
+			if q >= i128(min(i64)) && q <= i128(max(i64)) {
+				return int_value(i64(q))
 			}
 		}
 		return double_value(f64(a.sum_i) / f64(a.count))
 	}
 	return double_value((a.sum_f + a.comp_f) / f64(a.count))
+}
+
+num_accum_avg_exact :: proc(h: ^Heap, a: ^Num_Accum) -> (Value, Status) {
+	if a.count == 0 {
+		return NULL, .Ok
+	}
+	if !a.is_float {
+		den := i128(a.count)
+		if a.sum_i % den == 0 {
+			return i128_to_value(h, a.sum_i / den)
+		}
+		return double_value(f64(a.sum_i) / f64(a.count)), .Ok
+	}
+	return double_value((a.sum_f + a.comp_f) / f64(a.count)), .Ok
 }
 
 @(private = "file")

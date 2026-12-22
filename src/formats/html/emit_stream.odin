@@ -21,6 +21,7 @@ Stream_Frame :: struct {
 	prev:        bool,
 	opening:     bool,
 	foster_hold: bool,
+	keeps:       bool,
 }
 
 @(private)
@@ -85,7 +86,12 @@ stream_driver_init :: #force_inline proc(
 	}
 	d.late = late
 	d.top = DOCUMENT if tree_spec == .Document else tree_node(t, DOCUMENT).first
-	d.sf.frames[0] = Stream_Frame{parent = d.top, opening = true}
+	top_keeps := false
+	if tree_spec == .Fragment {
+		top_node := tree_node(t, d.top)
+		top_keeps = keeps_space_tag(top_node.ns, top_node.tag)
+	}
+	d.sf.frames[0] = Stream_Frame{parent = d.top, opening = true, keeps = top_keeps}
 	d.sf.frame_len = 1
 }
 
@@ -238,7 +244,10 @@ stream_checkpoint :: #force_no_inline proc "contextless" (
 		when H == Verify_Hook {
 			if !d.has_hold && is_html(bn, .Table) {
 				context = t.ctx
-				allow_table = bn.prev == 0 || (bn.parent != 0 && !has_non_ws_or_misc(t, tree_node(t, bn.parent).first, d.blocked_on))
+				p_keeps := d.sf.frame_len > 0 && d.sf.frames[d.sf.frame_len - 1].keeps
+				p_prev := d.sf.frame_len > 0 && d.sf.frames[d.sf.frame_len - 1].prev
+				p_inline := !p_keeps && p_prev && bn.parent != d.top && bn.parent != 0 && is_inline_ws_parent(tree_node(t, bn.parent))
+				allow_table = bn.prev == 0 || (bn.parent != 0 && !has_non_ws_or_misc(t, tree_node(t, bn.parent).first, d.blocked_on, p_keeps, p_inline))
 			}
 		}
 		blocked, _ := elem_barrier_state(t, d.blocked_on, bn, allow_table, d.e.mute != 0, false)
@@ -469,7 +478,7 @@ stream_flush :: proc(
 							break
 						}
 					}
-					shut := stream_emit_content(d, on, parent, from, 0, f.prev, f.opening)
+					shut := stream_emit_content(d, on, parent, from, 0, f.prev, f.opening, f.keeps)
 					if e.stopped {
 						return
 					}
@@ -504,7 +513,8 @@ stream_flush :: proc(
 						}
 					} else when H == Verify_Hook {
 						if intrinsics.expect(foster_hold, false) {
-							if from != end && has_non_ws_or_misc(t, from, end) {
+							inline_ws := !f.keeps && f.prev && parent != top && is_inline_ws_parent(parent_node)
+							if from != end && has_non_ws_or_misc(t, from, end, f.keeps, inline_ws) {
 								if t.oom {
 									e.no_memory = true
 									e.stopped = true
@@ -546,7 +556,7 @@ stream_flush :: proc(
 				}
 
 				if from != end {
-					shut := stream_emit_content(d, on, parent, from, end, f.prev, f.opening)
+					shut := stream_emit_content(d, on, parent, from, end, f.prev, f.opening, f.keeps)
 					if e.stopped {
 						return
 					}

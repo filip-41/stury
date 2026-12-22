@@ -63,6 +63,10 @@ check_single_doc_refusal :: proc(t: ^testing.T, data: []u8, name: string, a: ^te
 		return false
 	}
 	a.refused += 1
+	if faults_with(berr, .Complex_Key) {
+		verr := yaml.validate(data, .Yaml_1_2)
+		testing.expectf(t, testkit.same_refusal(verr, berr), "%s: validate disagrees with build on complex key: got %v, want %v", name, verr, berr)
+	}
 	d, _ := tape.demand_of({{tape.Name("a")}})
 	defer tape.destroy(&d)
 	for dups in ([2]tape.Duplicates{.Last, .First}) {

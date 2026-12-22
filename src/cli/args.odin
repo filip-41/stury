@@ -285,6 +285,7 @@ Options :: struct {
 	non_serve_flag_seen:  bool,
 	db_flag_seen:         bool,
 	non_db_flag_seen:     bool,
+	non_db_flag_name:     string,
 	db_keep_raw:          stury.Keep_Raw_Policy,
 	db_keep_raw_set:      bool,
 	db_alias:             string,

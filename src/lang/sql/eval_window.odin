@@ -358,11 +358,9 @@ eval_win_agg_partition :: proc(
 		run.ec.select_vals = nil
 		run.ec.win_vals = nil
 		if aspec.filter != nil {
-			fv, fok := eval_expr(&run.ec, aspec.filter)
+			tb, fok := eval_predicate(&run.ec, aspec.filter)
 			if !fok { return run.ec.end }
-			keep := fv.kind == .True
-			query.release(h, fv)
-			if !keep {
+			if tb != .True {
 				skip_vals[j] = true
 				continue
 			}

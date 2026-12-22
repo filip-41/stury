@@ -95,6 +95,11 @@ Field :: struct {
 	time_unit:         Time_Unit,
 	timezone:          string, // Timestamp
 	children:          []Field, // List/Large_List/Fixed_Size_List (1 child), Struct (N children), or Map (1 entry struct)
+	dict_id:           i64,     // DictionaryEncoding.id (valid when `has_dict`)
+	dict_index_bits:   i32,     // DictionaryEncoding.indexType bitWidth (8/16/32/64)
+	dict_signed:       bool,    // DictionaryEncoding.indexType isSigned
+	dict_ordered:      bool,    // DictionaryEncoding.isOrdered
+	has_dict:          bool,
 }
 
 Schema :: struct {
@@ -103,6 +108,7 @@ Schema :: struct {
 	has_nested:    bool, // decoder-internal: true if any top-level column is List/Large_List/Fixed_Size_List/Struct/Map
 	has_formatted: bool, // decoder-internal: true if any column needs slab formatting (Decimal/Date/Time/Timestamp)
 	has_dates:     bool, // decoder-internal: true if any column carries Date/Time/Timestamp logical types
+	has_dict:      bool, // decoder-internal: true if any field is dictionary-encoded
 	allocator:     runtime.Allocator, // decoder-internal
 }
 
@@ -140,8 +146,16 @@ Record_Batch_Meta :: struct {
 }
 
 @(private)
+Dict_Batch_Meta :: struct {
+	id:       i64,
+	is_delta: bool,
+	data:     Record_Batch_Meta,
+}
+
+@(private)
 File_Info :: struct {
 	schema:    Schema,
+	dicts:     []Dict_Batch_Meta,
 	batches:   []Record_Batch_Meta,
 	num_rows:  i64,
 	allocator: runtime.Allocator,
@@ -175,6 +189,11 @@ destroy_file_info :: proc(info: ^File_Info) {
 		return
 	}
 	destroy_schema(&info.schema)
+	for d in info.dicts {
+		delete(d.data.nodes, info.allocator)
+		delete(d.data.buffers, info.allocator)
+	}
+	delete(info.dicts, info.allocator)
 	for b in info.batches {
 		delete(b.nodes, info.allocator)
 		delete(b.buffers, info.allocator)
@@ -184,8 +203,12 @@ destroy_file_info :: proc(info: ^File_Info) {
 }
 
 // Returns how many `Field_Node` and `Buffer_Desc` entries `f` (and its descendants) consume in a `RecordBatch`.
+// Dictionary-encoded fields always occupy 1 node and 2 buffers (validity + index array) in a `RecordBatch`.
 @(private, require_results)
 field_layout_counts_fast :: #force_inline proc "contextless" (f: ^Field) -> (nodes, buffers: int) {
+	if f.has_dict {
+		return 1, 2
+	}
 	if len(f.children) == 0 {
 		#partial switch f.kind {
 		case .Null:
@@ -203,6 +226,16 @@ field_layout_counts_fast :: #force_inline proc "contextless" (f: ^Field) -> (nod
 
 @(private, require_results)
 field_layout_counts :: proc "contextless" (f: ^Field) -> (nodes, buffers: int) {
+	if f.has_dict {
+		return 1, 2
+	}
+	return field_value_layout_counts(f)
+}
+
+// Returns how many `Field_Node` and `Buffer_Desc` entries `f`'s underlying value type consumes
+// (ignoring `f.has_dict`; used to validate and load a `DictionaryBatch`).
+@(private, require_results)
+field_value_layout_counts :: proc "contextless" (f: ^Field) -> (nodes, buffers: int) {
 	nodes = 1
 	#partial switch f.kind {
 	case .Null:
@@ -228,6 +261,19 @@ field_layout_counts :: proc "contextless" (f: ^Field) -> (nodes, buffers: int) {
 		buffers = 2
 	}
 	return
+}
+
+@(private, require_results)
+field_has_dict :: proc "contextless" (f: ^Field) -> bool {
+	if f.has_dict {
+		return true
+	}
+	for &c in f.children {
+		if field_has_dict(&c) {
+			return true
+		}
+	}
+	return false
 }
 
 @(private, require_results)
@@ -278,6 +324,9 @@ MAX_SCHEMA_FIELDS :: u64(65_536)
 set_schema_flags :: proc "contextless" (s: ^Schema, f: ^Field) {
 	if f.kind == .List || f.kind == .Large_List || f.kind == .Struct || f.kind == .Map || f.kind == .Fixed_Size_List {
 		s.has_nested = true
+	}
+	if field_has_dict(f) {
+		s.has_dict = true
 	}
 	if field_needs_format(f) {
 		s.has_formatted = true
@@ -342,8 +391,105 @@ decode_schema_table :: proc(
 		set_schema_flags(&res, &f)
 		res.fields[i] = f
 	}
+	if res.has_dict {
+		small: [16]^Field = ---
+		small_n := 0
+		seen_map: map[i64]^Field
+		seen_map.allocator = allocator
+		defer delete(seen_map)
+		validate_schema_dicts(res.fields, false, &small, &small_n, &seen_map, base_off) or_return
+	}
 	ok_ret = true
 	return res, nil
+}
+
+@(private = "file", require_results)
+field_value_types_equal :: proc "contextless" (a, b: ^Field) -> bool {
+	if a.kind != b.kind || len(a.children) != len(b.children) {
+		return false
+	}
+	#partial switch a.kind {
+	case .Int:
+		if a.bit_width != b.bit_width || a.is_signed != b.is_signed { return false }
+	case .Floating_Point:
+		if a.precision != b.precision { return false }
+	case .Decimal:
+		if a.dec_prec != b.dec_prec || a.dec_scale != b.dec_scale || a.bit_width != b.bit_width { return false }
+	case .Date:
+		if a.date_unit != b.date_unit { return false }
+	case .Time:
+		if a.time_unit != b.time_unit || a.bit_width != b.bit_width { return false }
+	case .Timestamp:
+		if a.time_unit != b.time_unit || a.timezone != b.timezone { return false }
+	case .Fixed_Size_Bin, .Fixed_Size_List:
+		if a.bit_width != b.bit_width { return false }
+	}
+	for i in 0 ..< len(a.children) {
+		if a.kind == .Struct && a.children[i].name != b.children[i].name {
+			return false
+		}
+		if !field_value_types_equal(&a.children[i], &b.children[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+validate_schema_dicts :: proc(
+	fields: []Field,
+	in_dict: bool,
+	small: ^[16]^Field,
+	small_n: ^int,
+	seen_map: ^map[i64]^Field,
+	base_off: u64,
+) -> tape.Error {
+	for &f in fields {
+		if f.has_dict {
+			if in_dict {
+				return fault_at(base_off, .Unsupported_Type)
+			}
+			if len(seen_map^) > 0 {
+				if prev, ok := seen_map^[f.dict_id]; ok {
+					if !field_value_types_equal(prev, &f) {
+						return fault_at(base_off, .Unsupported_Type)
+					}
+				} else {
+					if _, merr := map_insert(seen_map, f.dict_id, &f); merr != nil {
+						return merr
+					}
+				}
+			} else {
+				found: ^Field
+				for i in 0 ..< small_n^ {
+					if small[i].dict_id == f.dict_id {
+						found = small[i]
+						break
+					}
+				}
+				if found != nil {
+					if !field_value_types_equal(found, &f) {
+						return fault_at(base_off, .Unsupported_Type)
+					}
+				} else if small_n^ < len(small^) {
+					small[small_n^] = &f
+					small_n^ += 1
+				} else {
+					if rerr := reserve(seen_map, len(small^) * 2); rerr != nil {
+						return rerr
+					}
+					for i in 0 ..< small_n^ {
+						seen_map^[small[i].dict_id] = small[i]
+					}
+					seen_map^[f.dict_id] = &f
+				}
+			}
+		}
+		if len(f.children) > 0 {
+			validate_schema_dicts(f.children, in_dict || f.has_dict, small, small_n, seen_map, base_off) or_return
+		}
+	}
+	return nil
 }
 
 @(private = "file", require_results)
@@ -393,9 +539,33 @@ decode_field_table :: proc(
 	}
 	f.kind = tk
 
-	// Dictionary-encoded Arrow fields (slot 4) are rejected even if the dict table itself is malformed.
-	if _, dict_st := fb_field_pos(ft, 4, 4); dict_st != .Absent {
-		return {}, fault_at(base_off, .Bad_Flatbuffer if dict_st == .Corrupt else .Unsupported_Type)
+	// Optional DictionaryEncoding (slot 4).
+	dt, dict_st := fb_field_table(ft, 4)
+	if dict_st == .Corrupt {
+		return {}, fault_at(base_off, .Bad_Flatbuffer)
+	}
+	if dict_st == .Present {
+		f.has_dict = true
+		f.dict_id = fb_field_scalar(dt, 0, i64(0), base_off) or_return
+		// Schema.fbs: absent indexType defaults to signed 32-bit integer.
+		f.dict_index_bits = 32
+		f.dict_signed = true
+		it, it_st := fb_field_table(dt, 1)
+		if it_st == .Corrupt {
+			return {}, fault_at(base_off, .Bad_Flatbuffer)
+		}
+		if it_st == .Present {
+			f.dict_index_bits = fb_field_scalar(it, 0, i32(32), base_off) or_return
+			f.dict_signed = fb_field_scalar(it, 1, true, base_off) or_return
+		}
+		if f.dict_index_bits != 8 && f.dict_index_bits != 16 && f.dict_index_bits != 32 && f.dict_index_bits != 64 {
+			return {}, fault_at(base_off, .Unsupported_Type)
+		}
+		f.dict_ordered = fb_field_scalar(dt, 2, false, base_off) or_return
+		dkind := fb_field_scalar(dt, 3, i16(0), base_off) or_return
+		if dkind != 0 {
+			return {}, fault_at(base_off, .Unsupported_Type)
+		}
 	}
 
 	// Schema.fbs defaults: Date.unit = MILLISECOND (1), Time.unit = MILLISECOND (1), Time.bitWidth = 32.
@@ -509,7 +679,7 @@ decode_field_table :: proc(
 	case .List, .Large_List, .Fixed_Size_List:
 		bad_field = len(f.children) != 1
 	case .Map:
-		bad_field = len(f.children) != 1 || f.children[0].kind != .Struct || len(f.children[0].children) != 2
+		bad_field = len(f.children) != 1 || f.children[0].kind != .Struct || f.children[0].has_dict || len(f.children[0].children) != 2
 	case:
 		bad_field = len(f.children) != 0
 	}
@@ -554,7 +724,7 @@ field_key_spelling :: #force_inline proc "contextless" (f: ^Field) -> u16 {
 
 @(private, require_results)
 map_is_string_keyed :: #force_inline proc "contextless" (f: ^Field) -> bool {
-	return len(f.children) == 1 && f.children[0].kind == .Struct && len(f.children[0].children) == 2 &&
+	return len(f.children) == 1 && f.children[0].kind == .Struct && !f.children[0].has_dict && len(f.children[0].children) == 2 &&
 		(f.children[0].children[0].kind == .Utf8 || f.children[0].children[0].kind == .Large_Utf8)
 }
 

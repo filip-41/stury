@@ -318,6 +318,114 @@ markers :: proc "contextless" (lo, hi, body_lo, body_hi: u64) -> u16 {
 }
 
 @(private)
+keeps_space_tag :: #force_inline proc "contextless" (ns: Namespace, tag: Tag) -> bool {
+	return ns == .Html && (tag == .Pre || tag == .Listing || tag == .Textarea)
+}
+
+// Known HTML containers where horizontal spaces between sibling elements (e.g. `<p><b>x</b> <i>y</i></p>`)
+// are visually significant. Excludes custom/XML tags (`.Other`) and structural layout containers.
+@(private)
+is_inline_ws_parent :: #force_inline proc "contextless" (node: ^Tree_Node) -> bool {
+	if node.ns != .Html || node.tag == .Other {
+		return false
+	}
+	#partial switch node.tag {
+	case .Html, .Head, .Table, .Tbody, .Thead, .Tfoot, .Tr, .Colgroup, .Frameset, .Select, .Optgroup, .Datalist:
+		return false
+	}
+	return true
+}
+
+@(private)
+text_has_bytes :: proc "contextless" (t: ^Html_Tree, n: u32) -> bool {
+	node := tree_node(t, n)
+	for p := node.a;; p = t.pieces[p].next {
+		if t.pieces[p].span.n > 0 {
+			return true
+		}
+		if p == node.b {
+			break
+		}
+	}
+	return false
+}
+
+// Reports whether text node `n` carries significant content inside a mixed container:
+// - inside preformatted (`keeps`) elements: any non-empty text (including whitespace/newlines);
+// - between sibling elements in HTML content containers (`inline_ws`): any non-empty text without `\n`/`\r`;
+// - otherwise: any non-space byte (`has_char`).
+@(private)
+text_is_significant :: proc(t: ^Html_Tree, n: u32, keeps, inline_ws: bool) -> bool {
+	if !keeps && !inline_ws {
+		return has_char(t, n)
+	}
+	node := tree_node(t, n)
+	has_byte := false
+	has_nl := false
+	for p := node.a;; p = t.pieces[p].next {
+		s := t.pieces[p].span
+		if s.flags & DECODED == {} {
+			for c in t.src[s.lo:s.lo + u64(s.n)] {
+				has_byte = true
+				if !is_space(c) {
+					return true
+				}
+				if c == '\n' || c == '\r' {
+					has_nl = true
+				}
+			}
+		} else {
+			text := decoded(t, s, 0)
+			if t.oom {
+				return false
+			}
+			for c in transmute([]u8)text {
+				has_byte = true
+				if !is_space(c) {
+					return true
+				}
+				if c == '\n' || c == '\r' {
+					has_nl = true
+				}
+			}
+		}
+		if p == node.b {
+			break
+		}
+	}
+	return has_byte && (keeps || !has_nl)
+}
+
+@(private)
+text_has_newline :: proc(t: ^Html_Tree, n: u32) -> bool {
+	node := tree_node(t, n)
+	for p := node.a;; p = t.pieces[p].next {
+		s := t.pieces[p].span
+		if s.flags & DECODED == {} {
+			for c in t.src[s.lo:s.lo + u64(s.n)] {
+				if c == '\n' || c == '\r' {
+					return true
+				}
+			}
+		} else {
+			text := decoded(t, s, 0)
+			if t.oom {
+				return false
+			}
+			for c in transmute([]u8)text {
+				if c == '\n' || c == '\r' {
+					return true
+				}
+			}
+		}
+		if p == node.b {
+			break
+		}
+	}
+	return false
+}
+
+@(private)
 has_char :: proc(t: ^Html_Tree, n: u32) -> bool {
 	node := tree_node(t, n)
 	for p := node.a;; p = t.pieces[p].next {

@@ -180,7 +180,7 @@ run_schema_post_check :: proc(res: ^Merge_Result, spec: Spec, opts: Merge_Option
 		if e, eok := entry_of_spec(spec); eok && e.family == .Yaml {
 			ro := opts.read
 			if ro.budget == {} { ro.budget = opts.budget }
-			if docs, ok := split_yaml_docs(res.bytes, spec, ro, alloc); ok && len(docs) > 1 {
+			if docs, _, ok := split_yaml_docs(res.bytes, spec, ro, alloc); ok && len(docs) > 1 {
 				defer { for &d in docs { tape.destroy_document(&d) }; delete(docs) }
 				schema_check.result_destroy(&sres)
 				all_conflicts: [dynamic]Merge_Conflict
@@ -408,13 +408,19 @@ read_k8s_doc_key :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (key:
 }
 
 @(private = "file")
-split_yaml_docs :: proc(src: []u8, spec: Spec, ro: tape.Options, alloc: runtime.Allocator) -> (docs: [dynamic]tape.Document, ok: bool) {
+split_yaml_docs :: proc(src: []u8, spec: Spec, ro: tape.Options, alloc: runtime.Allocator) -> (docs: [dynamic]tape.Document, dup_key: bool, ok: bool) {
 	docs.allocator = alloc
 	ys, is_y := spec.(yaml.Spec)
 	if !is_y {
-		return docs, false
+		return docs, false, false
 	}
-	rec := yaml.records_open(src, .Concatenated, ys, ro)
+	// `records_next` only frames document spans and rejects `dups = .Refuse`; enforce `ro.dups`
+	// when building each split document below.
+	rec_ro := ro
+	if rec_ro.dups == .Refuse {
+		rec_ro.dups = .Default
+	}
+	rec := yaml.records_open(src, .Concatenated, ys, rec_ro)
 	defer tape.destroy_records(&rec)
 	spans: [16]tape.Record = ---
 	for {
@@ -426,24 +432,30 @@ split_yaml_docs :: proc(src: []u8, spec: Spec, ro: tape.Options, alloc: runtime.
 			sp := spans[i]
 			d, derr := build(src[sp.lo:sp.hi], spec, ro, alloc)
 			if derr != nil {
+				if f, is_f := derr.(tape.Fault); is_f && f.kind == .Duplicate_Key {
+					dup_key = true
+				}
 				for &prev in docs { tape.destroy_document(&prev) }
 				delete(docs)
-				return nil, false
+				return nil, dup_key, false
 			}
 			if _, aerr := append(&docs, d); aerr != nil {
 				tape.destroy_document(&d)
 				for &prev in docs { tape.destroy_document(&prev) }
 				delete(docs)
-				return nil, false
+				return nil, false, false
 			}
 		}
 	}
 	if rec.err != nil {
+		if f, is_f := rec.err.(tape.Fault); is_f && f.kind == .Duplicate_Key {
+			dup_key = true
+		}
 		for &prev in docs { tape.destroy_document(&prev) }
 		delete(docs)
-		return nil, false
+		return nil, dup_key, false
 	}
-	return docs, true
+	return docs, false, true
 }
 
 @(private = "file")
@@ -513,14 +525,29 @@ emit_k8s_conflict_block :: proc(
 
 @(private = "file")
 merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, opts: Merge_Options, ro: tape.Options, alloc: runtime.Allocator) -> (res: Merge_Result, handled: bool) {
-	bd, bok := split_yaml_docs(base_src, spec, ro, alloc)
-	if !bok { return {}, false }
+	bd, bdup, bok := split_yaml_docs(base_src, spec, ro, alloc)
+	if !bok {
+		if ro.dups == .Refuse && bdup {
+			return {outcome = .Error, err_detail = clone_str_opt("duplicate key refused in base document", alloc), allocator = alloc}, true
+		}
+		return {}, false
+	}
 	defer { for &d in bd { tape.destroy_document(&d) }; delete(bd) }
-	od, ook := split_yaml_docs(ours_src, spec, ro, alloc)
-	if !ook { return {}, false }
+	od, odup, ook := split_yaml_docs(ours_src, spec, ro, alloc)
+	if !ook {
+		if ro.dups == .Refuse && odup {
+			return {outcome = .Error, err_detail = clone_str_opt("duplicate key refused in ours document", alloc), allocator = alloc}, true
+		}
+		return {}, false
+	}
 	defer { for &d in od { tape.destroy_document(&d) }; delete(od) }
-	td, tok := split_yaml_docs(theirs_src, spec, ro, alloc)
-	if !tok { return {}, false }
+	td, tdup, tok := split_yaml_docs(theirs_src, spec, ro, alloc)
+	if !tok {
+		if ro.dups == .Refuse && tdup {
+			return {outcome = .Error, err_detail = clone_str_opt("duplicate key refused in theirs document", alloc), allocator = alloc}, true
+		}
+		return {}, false
+	}
 	defer { for &d in td { tape.destroy_document(&d) }; delete(td) }
 
 	if len(bd) <= 1 && len(od) <= 1 && len(td) <= 1 {
@@ -555,12 +582,78 @@ merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, op
 		delete(out^)
 	}
 
+	Doc_Start_Kind :: enum u8 {
+		None,
+		Marker,
+		Directive,
+	}
+
+	chunk_doc_start_kind :: proc "contextless" (chunk: []u8) -> Doc_Start_Kind #no_bounds_check {
+		i := 0
+		n := len(chunk)
+		for i < n {
+			// Skip blank lines and comment lines before checking for a YAML document start marker or directive.
+			line_start := i
+			for i < n && (chunk[i] == ' ' || chunk[i] == '\t') { i += 1 }
+			if i >= n { return .None }
+			if chunk[i] == '\n' { i += 1; continue }
+			if chunk[i] == '\r' {
+				i += 1
+				if i < n && chunk[i] == '\n' { i += 1 }
+				continue
+			}
+			if chunk[i] == '#' {
+				for i < n && chunk[i] != '\n' && chunk[i] != '\r' { i += 1 }
+				continue
+			}
+			if i == line_start {
+				if chunk[i] == '%' { return .Directive }
+				if i + 3 <= n && chunk[i] == '-' && chunk[i + 1] == '-' && chunk[i + 2] == '-' {
+					if i + 3 == n || chunk[i + 3] == ' ' || chunk[i + 3] == '\t' || chunk[i + 3] == '\n' || chunk[i + 3] == '\r' {
+						return .Marker
+					}
+				}
+			}
+			return .None
+		}
+		return .None
+	}
+
+	out_ends_with_doc_end :: proc "contextless" (buf: []u8) -> bool #no_bounds_check {
+		i := len(buf)
+		for i > 0 {
+			for i > 0 && (buf[i - 1] == '\n' || buf[i - 1] == '\r') { i -= 1 }
+			if i == 0 { return false }
+			line_end := i
+			for i > 0 && buf[i - 1] != '\n' && buf[i - 1] != '\r' { i -= 1 }
+			line := buf[i:line_end]
+			j := 0
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t') { j += 1 }
+			if j >= len(line) || line[j] == '#' {
+				continue
+			}
+			if j == 0 && len(line) >= 3 && line[0] == '.' && line[1] == '.' && line[2] == '.' {
+				return len(line) == 3 || line[3] == ' ' || line[3] == '\t'
+			}
+			return false
+		}
+		return false
+	}
+
 	append_doc_bytes :: proc(out: ^[dynamic]u8, chunk: []u8, doc_idx: int) -> runtime.Allocator_Error {
 		if doc_idx > 0 {
 			if len(out^) > 0 && out^[len(out^) - 1] != '\n' {
 				append(out, '\n') or_return
 			}
-			append(out, "---\n") or_return
+			switch chunk_doc_start_kind(chunk) {
+			case .None:
+				append(out, "---\n") or_return
+			case .Directive:
+				if !out_ends_with_doc_end(out^[:]) {
+					append(out, "...\n") or_return
+				}
+			case .Marker:
+			}
 		}
 		append(out, ..chunk) or_return
 		if len(chunk) > 0 && chunk[len(chunk) - 1] != '\n' {
@@ -719,18 +812,53 @@ merge_bytes :: proc(
 		return {outcome = .Error, err_detail = clone_str_opt("unknown format spec", allocator), allocator = allocator}
 	}
 
-	// Fast paths: identical sides.
+	ro := opts.read
+	if ro.budget == {} { ro.budget = opts.budget }
+
+	// Fast paths: identical sides. When `--dups refuse` is active, build-check the distinct sides
+	// before accepting a side verbatim (zero-alloc `validate` does not track duplicate keys).
 	if same_ours := bytes.equal(ours_src, theirs_src) || bytes.equal(base_src, theirs_src); same_ours || bytes.equal(base_src, ours_src) {
 		winner := ours_src if same_ours else theirs_src
+		if ro.dups == .Refuse {
+			bd, berr := build(base_src, spec, ro, allocator)
+			if berr == nil {
+				tape.destroy_document(&bd)
+			} else if f, is_f := berr.(tape.Fault); is_f && f.kind == .Duplicate_Key {
+				return {outcome = .Error, err_detail = clone_str_opt("duplicate key refused in base document", allocator), allocator = allocator}
+			} else if e.family == .Yaml {
+				bdocs, bdup, bok := split_yaml_docs(base_src, spec, ro, allocator)
+				if bok {
+					for &d in bdocs { tape.destroy_document(&d) }
+					delete(bdocs)
+				} else if bdup {
+					return {outcome = .Error, err_detail = clone_str_opt("duplicate key refused in base document", allocator), allocator = allocator}
+				}
+			}
+			if !bytes.equal(winner, base_src) {
+				wd, werr := build(winner, spec, ro, allocator)
+				if werr == nil {
+					tape.destroy_document(&wd)
+				} else if f, is_f := werr.(tape.Fault); is_f && f.kind == .Duplicate_Key {
+					msg := "duplicate key refused in ours document" if same_ours else "duplicate key refused in theirs document"
+					return {outcome = .Error, err_detail = clone_str_opt(msg, allocator), allocator = allocator}
+				} else if e.family == .Yaml {
+					wdocs, wdup, wok := split_yaml_docs(winner, spec, ro, allocator)
+					if wok {
+						for &d in wdocs { tape.destroy_document(&d) }
+						delete(wdocs)
+					} else if wdup {
+						msg := "duplicate key refused in ours document" if same_ours else "duplicate key refused in theirs document"
+						return {outcome = .Error, err_detail = clone_str_opt(msg, allocator), allocator = allocator}
+					}
+				}
+			}
+		}
 		out, berr := clone_bytes(winner, allocator)
 		if berr != nil { return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator} }
 		res := Merge_Result{bytes = out, outcome = .Clean, allocator = allocator}
 		run_schema_post_check(&res, spec, opts, allocator)
 		return res
 	}
-
-	ro := opts.read
-	if ro.budget == {} { ro.budget = opts.budget }
 
 	base_doc, berr := build(base_src, spec, ro, allocator)
 	ours_doc, oerr := build(ours_src, spec, ro, allocator)
@@ -740,6 +868,23 @@ merge_bytes :: proc(
 		if berr == nil { tape.destroy_document(&base_doc) }
 		if oerr == nil { tape.destroy_document(&ours_doc) }
 		if terr == nil { tape.destroy_document(&theirs_doc) }
+
+		// Explicit `--dups refuse` duplicate-key rejections must fail cleanly, never degrade to diff3.
+		if ro.dups == .Refuse {
+			is_dup :: proc "contextless" (err: tape.Error) -> bool {
+				f, ok := err.(tape.Fault)
+				return ok && f.kind == .Duplicate_Key
+			}
+			if is_dup(berr) {
+				return {outcome = .Error, err_detail = clone_str_opt("duplicate key refused in base document", allocator), allocator = allocator}
+			}
+			if is_dup(oerr) {
+				return {outcome = .Error, err_detail = clone_str_opt("duplicate key refused in ours document", allocator), allocator = allocator}
+			}
+			if is_dup(terr) {
+				return {outcome = .Error, err_detail = clone_str_opt("duplicate key refused in theirs document", allocator), allocator = allocator}
+			}
+		}
 
 		// Multi-document YAML (`---`) stream merge.
 		if e.family == .Yaml {

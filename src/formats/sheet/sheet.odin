@@ -20,6 +20,7 @@ Sheet_Selector :: tape.Sheet_Selector
 // Binary numeric kinds packed into `tape.Node.spelling & tape.NUMBER_KIND` (4 bits).
 @(private) NUM_I64 :: u16(0)
 @(private) NUM_F64 :: u16(1)
+@(private) NUM_U64 :: u16(2)
 
 // Hard structural caps protecting against pathological spreadsheet expansion attacks.
 @(private) MAX_SHEET_COLS      :: 16_384
@@ -124,6 +125,9 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no
 	case NUM_F64:
 		if t.n < 8 { return {} }
 		return {u64(intrinsics.unaligned_load((^u64le)(p))), .Float}
+	case NUM_U64:
+		if t.n < 8 { return {} }
+		return {u64(intrinsics.unaligned_load((^u64le)(p))), .Uint}
 	}
 	return {}
 }

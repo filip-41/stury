@@ -83,10 +83,7 @@ scan :: proc(
 		steps := u64(0)
 		backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, keep_cols, batch_lo, batch_hi, opts.budget, allocator, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps) or_return
 		defer {
-			for bd in bdata {
-				delete(bd.bufs, allocator)
-			}
-			delete(bdata, allocator)
+			destroy_bdata(bdata, allocator)
 			delete(name_spans, allocator)
 			if err != nil && owns_src && raw_data(backing) != nil {
 				free(raw_data(backing), allocator)

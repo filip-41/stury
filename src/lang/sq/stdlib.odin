@@ -1,5 +1,6 @@
 package sq
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:math"
 import "core:strings"
@@ -94,12 +95,209 @@ req_array :: proc(ctx: ^Eval_Ctx, v: query.Value, what: string) -> query.Status 
 }
 
 @(private)
+Sq_Agg_State :: struct {
+	op:        Agg_Op,
+	count:     i64,
+	num:       query.Num_Accum,
+	big_sum:   query.Value,
+	use_big:   bool,
+	best:      query.Value,
+	has_value: bool,
+	any_true:  bool,
+	all_true:  bool,
+}
+
+@(private)
+sq_agg_init :: proc(acc: ^Sq_Agg_State, op: Agg_Op) {
+	acc^ = {op = op, best = query.ABSENT, big_sum = query.ABSENT, all_true = true}
+}
+
+@(private)
+sq_agg_destroy :: proc(h: ^query.Heap, acc: ^Sq_Agg_State) {
+	if acc.has_value {
+		query.release(h, acc.best)
+		acc.best = query.ABSENT
+		acc.has_value = false
+	}
+	if acc.use_big {
+		query.release(h, acc.big_sum)
+		acc.big_sum = query.ABSENT
+		acc.use_big = false
+	}
+}
+
+@(private = "file")
+sq_exact_big_int :: proc(h: ^query.Heap, v: query.Value) -> (big_v: query.Value, is_big: bool, status: query.Status) {
+	if v.kind == .Big {
+		return query.retain(v), true, .Ok
+	}
+	if v.kind == .Node || v.kind == .Overlay {
+		num, st := query.number_of(h, v)
+		if st != .Ok { return query.ABSENT, false, st }
+		if num.kind == .Big {
+			return num, true, .Ok
+		}
+		query.release(h, num)
+	}
+	return query.ABSENT, false, .Ok
+}
+
+@(private = "file")
+sq_agg_add_num :: proc(ctx: ^Eval_Ctx, acc: ^Sq_Agg_State, v: query.Value) -> query.Status {
+	h := ctx.h
+	if acc.use_big {
+		if iv, exact := query.as_exact_i64(v); exact {
+			ns, st := query.num_add(h, acc.big_sum, query.int_value(iv))
+			if st != .Ok { return st }
+			query.release(h, acc.big_sum)
+			acc.big_sum = ns
+			acc.num.count += 1
+			return .Ok
+		}
+		bv, is_b, bst := sq_exact_big_int(h, v)
+		if bst != .Ok { return bst }
+		if is_b {
+			defer query.release(h, bv)
+			ns, st := query.num_add(h, acc.big_sum, bv)
+			if st != .Ok { return st }
+			query.release(h, acc.big_sum)
+			acc.big_sum = ns
+			acc.num.count += 1
+			return .Ok
+		}
+		// Float encountered after big integer: convert accumulated sum to f64.
+		f := query.as_f64(acc.big_sum)
+		query.release(h, acc.big_sum)
+		acc.big_sum = query.ABSENT
+		acc.use_big = false
+		acc.num.is_float = true
+		acc.num.sum_f = f
+		acc.num.comp_f = 0
+		query.num_accum_add_value(&acc.num, v)
+		return .Ok
+	}
+	if !acc.num.is_float {
+		if iv, exact := query.as_exact_i64(v); exact {
+			if acc.num.count == 0 {
+				acc.num.count, acc.num.sum_i = 1, i128(iv)
+				return .Ok
+			}
+			if r, ov := intrinsics.overflow_add(acc.num.sum_i, i128(iv)); !ov {
+				acc.num.sum_i = r
+				acc.num.count += 1
+				return .Ok
+			}
+			// Spill `i128` overflow into exact arbitrary-precision `Big`.
+			cur_big, cst := query.i128_to_value(h, acc.num.sum_i)
+			if cst != .Ok { return cst }
+			ns, nst := query.num_add(h, cur_big, query.int_value(iv))
+			query.release(h, cur_big)
+			if nst != .Ok { return nst }
+			acc.big_sum = ns
+			acc.use_big = true
+			acc.num.count += 1
+			return .Ok
+		}
+		bv, is_b, bst := sq_exact_big_int(h, v)
+		if bst != .Ok { return bst }
+		if is_b {
+			defer query.release(h, bv)
+			if acc.num.count == 0 {
+				acc.big_sum = query.retain(bv)
+			} else {
+				cur_big, cst := query.i128_to_value(h, acc.num.sum_i)
+				if cst != .Ok { return cst }
+				ns, nst := query.num_add(h, cur_big, bv)
+				query.release(h, cur_big)
+				if nst != .Ok { return nst }
+				acc.big_sum = ns
+			}
+			acc.use_big = true
+			acc.num.count += 1
+			return .Ok
+		}
+	}
+	query.num_accum_add_value(&acc.num, v)
+	return .Ok
+}
+
+@(private)
+sq_agg_update :: proc(ctx: ^Eval_Ctx, acc: ^Sq_Agg_State, v: query.Value) -> query.Status {
+	t := query.type_of(v)
+	if t == .Absent { return .Ok }
+	#partial switch acc.op {
+	case .Count:
+		acc.count += 1
+	case .Any, .All:
+		if t == .Null { return .Ok }
+		if t != .True && t != .False {
+			return ctx_raise(ctx, "any/all requires booleans")
+		}
+		if t == .True { acc.any_true = true } else { acc.all_true = false }
+	case .Sum, .Avg:
+		if t == .Null { return .Ok }
+		if !query.is_number(v) {
+			return ctx_raise(ctx, "'sum'/'avg' requires numbers, got ", type_name_of(ctx, v))
+		}
+		return sq_agg_add_num(ctx, acc, v)
+	case .Min, .Max:
+		if t == .Null { return .Ok }
+		if !acc.has_value {
+			acc.best = query.retain(v)
+			acc.has_value = true
+			return .Ok
+		}
+		cmp, cst := query.compare(ctx.h, acc.best, v, SQ_VALUE_COLL, ctx.steps)
+		if cst != .Ok { return cst }
+		if (acc.op == .Min && cmp > 0) || (acc.op == .Max && cmp < 0) {
+			query.release(ctx.h, acc.best)
+			acc.best = query.retain(v)
+		}
+	case .First:
+		if !acc.has_value {
+			acc.best = query.retain(v)
+			acc.has_value = true
+		}
+	case .Last:
+		if acc.has_value { query.release(ctx.h, acc.best) }
+		acc.best = query.retain(v)
+		acc.has_value = true
+	}
+	return .Ok
+}
+
+@(private)
+sq_agg_value :: proc(ctx: ^Eval_Ctx, acc: ^Sq_Agg_State) -> (query.Value, query.Status) {
+	h := ctx.h
+	#partial switch acc.op {
+	case .Count:      return query.int_value(acc.count), .Ok
+	case .Sum:
+		if acc.use_big { return query.retain(acc.big_sum), .Ok }
+		return query.num_accum_sum_exact(h, &acc.num)
+	case .Avg:
+		if acc.use_big {
+			if acc.num.count == 0 { return query.NULL, .Ok }
+			if acc.num.count <= u64(max(i64)) {
+				return query.num_div(h, acc.big_sum, query.int_value(i64(acc.num.count)))
+			}
+			return query.double_value(query.as_f64(acc.big_sum) / f64(acc.num.count)), .Ok
+		}
+		return query.num_accum_avg_exact(h, &acc.num)
+	case .Min, .Max:  return (query.retain(acc.best) if acc.has_value else query.NULL), .Ok
+	case .First, .Last: return (query.retain(acc.best) if acc.has_value else query.ABSENT), .Ok
+	case .Any:        return query.bool_value(acc.any_true), .Ok
+	case .All:        return query.bool_value(acc.all_true), .Ok
+	}
+	return query.NULL, .Ok
+}
+
+@(private)
 aggregate_array_builtin :: proc(ctx: ^Eval_Ctx, arr: query.Value, op: Agg_Op, what: string) -> (res: query.Value, status: query.Status) {
 	h := ctx.h
 	if st := req_array(ctx, arr, what); st != .Ok { return query.ABSENT, st }
-	acc: Alg_State
-	alg_acc_init(&acc, op)
-	defer if acc.has_value { query.release(h, acc.best); acc.has_value = false }
+	acc: Sq_Agg_State
+	sq_agg_init(&acc, op)
+	defer sq_agg_destroy(h, &acc)
 	c, cst := query.cursor_open(h, arr)
 	if cst != .Ok { return query.NULL, cst }
 	defer query.cursor_close(&c)
@@ -112,11 +310,11 @@ aggregate_array_builtin :: proc(ctx: ^Eval_Ctx, arr: query.Value, op: Agg_Op, wh
 			return query.NULL, nst
 		}
 		if !more { break }
-		ust := alg_acc_update(ctx, &acc, x)
+		ust := sq_agg_update(ctx, &acc, x)
 		query.release(h, x)
 		if ust != .Ok { return query.NULL, ust }
 	}
-	return alg_acc_value(ctx, &acc)
+	return sq_agg_value(ctx, &acc)
 }
 
 // ---------------------------------------------------------------------------

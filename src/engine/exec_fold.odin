@@ -1320,8 +1320,20 @@ exec_fold_aggregate :: proc(
 	emit_err: Exec_Error
 	switch fold_kind {
 	case .Sum:
+		if !acc.is_float && (acc.sum_i < i128(min(i64)) || acc.sum_i > i128(max(i64))) {
+			return fold_type_fallback(plan, dec, src, opts, t_emit)
+		}
 		emit_err = emit_fold_value(opts, query.num_accum_sum(&acc), &res)
 	case .Avg:
+		if !acc.is_float && acc.count > 0 {
+			den := i128(acc.count)
+			if acc.sum_i % den == 0 {
+				q := acc.sum_i / den
+				if q < i128(min(i64)) || q > i128(max(i64)) {
+					return fold_type_fallback(plan, dec, src, opts, t_emit)
+				}
+			}
+		}
 		emit_err = emit_fold_value(opts, query.num_accum_avg(&acc), &res)
 	case .Min, .Max:
 		emit_err = emit_fold_extreme(opts, &ext, &res)

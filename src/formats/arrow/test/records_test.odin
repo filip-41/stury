@@ -2,6 +2,7 @@
 package arrow_tests
 
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "stury:formats/arrow"
@@ -305,4 +306,61 @@ arrow_scan_and_records_preserve_date_flags :: proc(t: ^testing.T) {
 	np := arrow.records_scan(&rec_p, &rdem, out[:], docs[:])
 	testing.expect_value(t, np, 2)
 	testing.expect(t, .Dates in docs[0].flags && .Tag in docs[0].present)
+}
+
+@(test)
+arrow_records_scan_dict_is_null_pushdown :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Dictionary = [null, "a"]; rows = [idx 0 (valid idx -> null dict entry), idx 1 ("a"), null idx].
+	fields := [2]arrow.Field{
+		{name = "s", kind = .Utf8, nullable = true, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		{name = "id", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+	}
+	dict_val := [1]u8{0x02} // entry 0 is null, entry 1 is valid ("a")
+	dict_offs := [3]i32le{0, 0, 1}
+	dict_data := "a"
+	dict_nodes := [1]Test_Field_Node{{length = 2, null_count = 1}}
+	dict_bufs := [3][]u8{dict_val[:], slice.to_bytes(dict_offs[:]), transmute([]u8)dict_data}
+
+	row_val := [1]u8{0x03} // rows 0 & 1 valid, row 2 null
+	row_idx := [3]i8{0, 1, 1}
+	ids := [3]i64le{10, 20, 30}
+	rec_nodes := [2]Test_Field_Node{{length = 3, null_count = 1}, {length = 3, null_count = 0}}
+	rec_bufs := [4][]u8{row_val[:], slice.to_bytes(row_idx[:]), nil, slice.to_bytes(ids[:])}
+
+	ipc := build_custom_dict_ipc(false, fields[:], 0, false, 2, dict_nodes[:], dict_bufs[:], 3, rec_nodes[:], rec_bufs[:])
+	defer delete(ipc)
+
+	p_null := [1]tape.Col_Pred{{column = "s", op = .Is_Null}}
+	p_nn   := [1]tape.Col_Pred{{column = "s", op = .Is_Not_Null}}
+	f_null := tape.Col_Filter{preds = p_null[:], filter_rows = true}
+	f_nn   := tape.Col_Filter{preds = p_nn[:], filter_rows = true}
+
+	dem, derr := tape.demand_of({{tape.Name("id")}, {tape.Name("s")}})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dem)
+
+	// Check both general path (`demand == nil`) and fast flat path (`demand != nil`).
+	for use_dem in ([2]bool{false, true}) {
+		dptr := &dem if use_dem else nil
+		r_null := arrow.records_open_range(ipc, 0, -1, &f_null, .Elements, .Stream)
+		defer tape.destroy_records(&r_null)
+		out: [4]tape.Record
+		docs: [4]tape.Document
+		n_null := arrow.records_scan(&r_null, dptr, out[:], docs[:])
+		testing.expect_value(t, r_null.err, nil)
+		testing.expectf(t, n_null == 2, "IS NULL use_dem=%v got %d want 2", use_dem, n_null)
+
+		r_nn := arrow.records_open_range(ipc, 0, -1, &f_nn, .Elements, .Stream)
+		defer tape.destroy_records(&r_nn)
+		n_nn := arrow.records_scan(&r_nn, dptr, out[:], docs[:])
+		testing.expect_value(t, r_nn.err, nil)
+		testing.expectf(t, n_nn == 1, "IS NOT NULL use_dem=%v got %d want 1", use_dem, n_nn)
+		if n_nn == 1 {
+			idn, _ := tape.member(tape.Reader{doc = &docs[0]}, tape.ROOT, "id")
+			num, ok := tape.node_number(&docs[0], idn)
+			testing.expect(t, ok && i64(num.bits) == 20)
+		}
+	}
 }

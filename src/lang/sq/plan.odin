@@ -40,6 +40,7 @@ Sq_Env :: struct {
 Aux_State :: struct {
 	name:        string,
 	path:        string,
+	source_file: string,
 	format_hint: string,
 	is_uri:      bool,
 	slot:        int,
@@ -247,7 +248,7 @@ sq_find_def_decl :: proc(prog: ^Program, def_index: int) -> ^Decl {
 }
 
 @(private)
-sq_aux_add :: proc(a: ^Sq_Analyzer, name: string, is_uri: bool, slot := -1, path := "", format_hint := "") -> int {
+sq_aux_add :: proc(a: ^Sq_Analyzer, name: string, is_uri: bool, slot := -1, path := "", format_hint := "", source_file := "") -> int {
 	if name == "" {
 		return -1
 	}
@@ -256,11 +257,12 @@ sq_aux_add :: proc(a: ^Sq_Analyzer, name: string, is_uri: bool, slot := -1, path
 			if is_uri { au.is_uri = true }
 			if slot >= 0 && au.slot < 0 { au.slot = slot }
 			if path != "" && au.path == "" { au.path = path }
+			if source_file != "" && au.source_file == "" { au.source_file = source_file }
 			if format_hint != "" && au.format_hint == "" { au.format_hint = format_hint }
 			return i
 		}
 	}
-	append(&a.aux, Aux_State{name = name, path = path, format_hint = format_hint, is_uri = is_uri, slot = slot})
+	append(&a.aux, Aux_State{name = name, path = path, source_file = source_file, format_hint = format_hint, is_uri = is_uri, slot = slot})
 	return len(a.aux) - 1
 }
 
@@ -320,8 +322,10 @@ sq_init_analyzer :: proc(a: ^Sq_Analyzer, prog: ^Program, scratch: runtime.Alloc
 		d := &prog.decls[i]
 		switch d.kind {
 		case .Source:
+			sf, has_sf := program_source_for(prog, d.span)
+			decl_file := sf.name if has_sf else ""
 			if d.source_spec.kind == .Text {
-				sq_aux_add(a, d.name, true, d.slot, path = d.source_spec.text)
+				sq_aux_add(a, d.name, true, d.slot, path = d.source_spec.text, source_file = decl_file)
 			} else if d.source_spec.kind == .Call {
 				src_path := ""
 				if len(d.source_spec.args) >= 1 {
@@ -329,9 +333,9 @@ sq_init_analyzer :: proc(a: ^Sq_Analyzer, prog: ^Program, scratch: runtime.Alloc
 						src_path = query.text_of(v)
 					}
 				}
-				sq_aux_add(a, d.name, false, d.slot, path = src_path, format_hint = d.source_spec.name)
+				sq_aux_add(a, d.name, false, d.slot, path = src_path, format_hint = d.source_spec.name, source_file = decl_file)
 			} else {
-				sq_aux_add(a, d.name, false, d.slot)
+				sq_aux_add(a, d.name, false, d.slot, source_file = decl_file)
 			}
 		case .Let:
 			if d.pattern != nil && d.pattern.kind != .Bind {
@@ -1275,6 +1279,7 @@ analyze_plan :: proc(
 			append(&entries, query.Named_Demand{
 				name        = au.name,
 				path        = au.path,
+				source_file = au.source_file,
 				format_hint = au.format_hint,
 				demand      = query.finalize_need(au.need, allocator, facts_only_whole = false),
 				is_uri      = au.is_uri,

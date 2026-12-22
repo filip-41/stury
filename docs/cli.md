@@ -681,22 +681,83 @@ Errors return `{"id":..., "ok":false, "error":{"code":"<CODE>","message":"...","
 
 ### `db`
 
-Manages a directory-backed, indexed, lossless multi-format filestore (`my.stdb/`). Documents from any supported input format are stored as immutable `.bstury` blobs alongside optional Zstd raw text sidecars (for byte-verbatim surgical edits), an IEEE CRC-32 verified `manifest.stdb`, advisory OS `LOCK` coordination, user-declared equality hash indexes accelerating SQL/`sq` equi-joins, and an automatically maintained store-wide UTF-8 trigram fuzzy search index.
+Manages a directory-backed, indexed, lossless multi-format filestore (`my.stdb/`). Documents from any supported input format are stored as immutable `.bstury` blobs alongside optional Zstd raw text sidecars (for byte-verbatim surgical edits), an IEEE CRC-32 verified `manifest.stdb`, advisory OS `LOCK` coordination, user-declared equality hash indexes accelerating SQL/`sq` equi-joins, and an automatically maintained store-wide UTF-8 trigram fuzzy search index (`_trigram`). For the exact on-disk directory layout and binary wire formats (`STDBMAN`, `STDBHIDX`, `STDBTRIG`), see [docs/native.md](native.md#stdb-stury-db-directory-backed-indexed-filestore).
 
-**Actions:**
+**Synopsis:**
 
-- `stury db init <store>` — initialize store directory, `LOCK`, and `manifest.stdb`.
-- `stury db put <store> <path> [input|-]` — insert or replace a document (`--from`, `--alias`, `--tag`, `--keep-raw`/`--no-keep-raw`, `--infer`, `--no-header`, `--delimiter`, `--dups`).
-- `stury db get <store> <path|alias> [--to fmt]` — return the raw sidecar verbatim when present and no `--to` is given, else encode from `.bstury`.
-- `stury db edit <store> <path|alias> [--sq] <expr>` — surgical raw-sidecar edit when `has_raw`, else semantic `.bstury` edit.
-- `stury db rm <store> <path|alias>` / `stury db mv <store> <old> <new> [--alias name]` — remove or rename catalog entries.
-- `stury db ls <store> [--prefix p] [-g/--glob pat]...` / `stury db stat <store> [path|alias]` — inspect catalog entries and store statistics from `manifest.stdb` without opening blobs.
-- `stury db sync <store> <dir> [-g/--glob pat]... [--no-ignore] [--delete] [--force] [--keep-raw|--no-keep-raw] [--infer]` — incrementally ingest changed/new files in one atomic commit (refusing to overwrite or delete locally edited entries without `--force`).
-- `stury db export <store> <dir> [--changed]` — export stored files back to `<dir>` (with path-traversal, symlink, and case-collision guards).
-- `stury db compact <store>` — merge all remaining index delta segments into clean bases and garbage-collect unreferenced blobs, index segments, and orphan temp files.
-- `stury db index add <store> <name> --file <path|alias> --path <col_or_ptr> [--unique]` / `rm <store> <name>` / `ls <store>` — manage persistent equality hash indexes accelerating SQL and `sq` joins.
-- `stury db query <store> [--sql [--null-missing-columns] | --sq | --file <path|alias> | -g/--glob pat] [-r/--raw-output] <query>` — query the catalog lazily with SQL (including virtual `_files`), `sq` (`sources.<alias>`), or `jq`.
-- `stury db search <store> <query> [--limit N] [-g/--glob pat]... [--keys-only | --values-only]` — ranked UTF-8 fuzzy search across all stored files using the incremental trigram index (supports `--to`, `-o`, `-c`, `-S`, `-a`, `--indent`, `--tab`, `--max-width`).
+```sh
+stury db init    <store>
+stury db put     <store> <path> [input|-] [--from <fmt>] [--alias <name>] [--tag <t>]... [--keep-raw|--no-keep-raw] [--infer] [--no-header] [--delimiter <c>] [--dups <p>]
+stury db get     <store> <path|alias> [--to <fmt>] [-o <file>] [-c|-S|-a|--indent N|--tab|--max-width N|-C|-M]
+stury db edit    <store> <path|alias> [--sq] [-f] <expr|file>
+stury db rm      <store> <path|alias>
+stury db mv      <store> <old> <new> [--alias <name>]
+stury db ls      <store> [--prefix <p>] [-g <glob>]... [--to <fmt>] [-o <file>]
+stury db stat    <store> [path|alias] [--to <fmt>] [-o <file>]
+stury db compact <store> [--to <fmt>] [-o <file>]
+stury db sync    <store> <dir> [-g <glob>]... [--no-ignore] [--delete] [--force] [--keep-raw|--no-keep-raw] [--infer] [--to <fmt>] [-o <file>]
+stury db export  <store> <dir> [--changed] [--to <fmt>] [-o <file>]
+stury db index   add <store> <name> --file <path|alias> --path <col_or_ptr> [--unique]
+stury db index   rm  <store> <name>
+stury db index   ls  <store> [--to <fmt>] [-o <file>]
+stury db query   <store> [--sql [--null-missing-columns] | --sq | --file <ref> | -g <glob>] [-f] <query|file> [--to <fmt>] [-r] [-o <file>]
+stury db search  <store> <query> [--limit N] [-g <glob>]... [--keys-only | --values-only] [--to <fmt>] [-o <file>]
+```
+
+**Storage & synchronization invariants:**
+
+- **Raw text sidecars (`.raw.zst`) & `origin_compression`**: Under the default `--keep-raw` auto policy, text inputs up to **16 MiB** (`raw_cap_bytes = 16,777,216`) retain a Zstd-compressed `.raw.zst` sidecar (`has_raw: true`), enabling byte-verbatim `db get` and surgical comment/layout-preserving `db edit`. Binary inputs and text files above 16 MiB omit `.raw.zst` (use `--keep-raw` to force on text or `--no-keep-raw` to disable). Compressed inputs (`.gz`, `.zst`, `.lz4`, `.bz2`, `.xz`, `.zlib`) decompress transparently on ingest and record `origin_compression`; `db export` re-compresses `.gz`, `.zst`, and `.lz4` entries and pre-flight refuses read-only codecs (`.bz2`, `.xz`, `.zlib`) before writing any file.
+- **Sync & export tracking (`synced_gen` / `exported_gen`)**: Every entry has a monotonic `gen` incremented on `put`, `sync`, and `edit`. `db sync` skips unchanged files by `(mtime, size)` + content hash, honors `.gitignore`/`.sturyignore` and `stury.toml` `[files].exclude` (`--no-ignore` skips ignore files while keeping `[files].exclude`), and refuses to overwrite or `--delete` locally edited entries (`gen > synced_gen`) unless `--force` is passed. `db export` validates path safety, symlink traversal, and case-folded/prefix collisions before writing; `--changed` exports only entries with `gen > exported_gen`.
+- **Indexes & built-in `_trigram`**: Every store maintains a built-in store-wide UTF-8 trigram index (`_trigram`, `kind: "trigram"`) powering `db search` (with bounded direct-scan fallback for short `< 3`-rune tokens or `<= 6`-rune typo queries). User-declared equality hash indexes (`db index add`) accelerate SQL and `sq` equi-joins with O(1) batched lookups and optional `--unique` enforcement. Delta segments auto-merge on writes and fully coalesce on `db compact`.
+- **Virtual `_files` table in SQL**: `db query --sql` exposes a lazily materialized `_files` catalog table with columns `path`, `alias`, `format`, `framing`, `rows`, `bytes`, `has_raw`, `tags`, `source_path`, and `mtime`. (An exact stored entry named `_files` shadows the virtual table; case-folded entries such as `_FILES.csv` never hijack `_files`.)
+
+**JSON output shapes:**
+
+- `ls`: `[{"path","alias","format","mode","rows","bytes","bstury_bytes","has_raw","gen","tags"}]`
+- `stat <store>`: `{"manifest_gen","files","indexes","rows","bytes","bstury_bytes","raw_files","raw_cap_bytes"}`
+- `stat <store> <ref>`: `{"path","alias","file_id","gen","synced_gen","exported_gen","format","mode","rows","bytes","bstury_bytes","has_raw","tags","columns"}`
+- `compact`: `{"blobs_removed","indexes_removed","indexes_merged","temps_removed","bytes_reclaimed"}`
+- `sync`: `{"added","updated","unchanged","deleted"}`
+- `export`: `{"exported","skipped","bytes"}`
+- `index ls`: `[{"name","kind","file","file_id","path","unique","base_seg_gen","deltas"}]`
+- `search`: `[{"path","alias","record_ref","field_path","matched_kind","score","snippet"}]`
+
+**Flag matrix:**
+
+| Action | Action-specific flags | Output / formatting flags |
+| --- | --- | --- |
+| `init`, `rm` | — | — |
+| `put` | `--from`, `--alias`, `--tag`, `--keep-raw`/`--no-keep-raw`, `--infer`, `--no-header`, `--delimiter`, `--dups` | — |
+| `get` | — | `--to`, `-o`, `-c`, `-S`, `-a`, `--indent`, `--tab`, `--max-width`, `-C`/`-M` (layout flags require `--to` and are rejected on binary / `csv`/`tsv`/`plain`) |
+| `edit` | `--sq`, `-f`/`--from-file`, `--max-steps` | — |
+| `mv` | `--alias` | — |
+| `ls` | `--prefix`, `-g`/`--glob` | `--to`, `-o`, layout flags, `--max-width`, `-C`/`-M` |
+| `stat`, `compact`, `index ls` | — | `--to`, `-o`, layout flags, `--max-width`, `-C`/`-M` |
+| `sync` | `-g`/`--glob`, `--no-ignore`, `--delete`, `--force`, `--keep-raw`/`--no-keep-raw`, `--infer` | `--to`, `-o`, layout flags, `--max-width`, `-C`/`-M` |
+| `export` | `--changed` | `--to`, `-o`, layout flags, `--max-width`, `-C`/`-M` |
+| `index add` / `rm` | `--file`, `--path`, `--unique` (`add` only) | — |
+| `query` | `--sql`, `--null-missing-columns`, `--sq`, `--file` (jq only), `-g`/`--glob` (jq only), `-f`/`--from-file`, `-r`, `--max-steps` | `--to`, `-o`, layout flags, `--max-width`, `-C`/`-M` |
+| `search` | `--limit`, `-g`/`--glob`, `--keys-only`, `--values-only` | `--to`, `-o`, layout flags, `--max-width`, `-C`/`-M` |
+
+All actions also accept `--config`, `--no-config`, and resource budgets (`--max-depth`, `--max-memory`, `--max-nodes`, `--expansion-limit`). `-o/--output` writes atomically and refuses paths inside `<store>` or an export target directory. Exit codes follow the standard CLI table: `0` success, `2` usage/invalid path/alias conflict/I/O error, `3` query/edit compile error, `5` parse/runtime/conflict/unique-violation/corrupt/budget error.
+
+**Examples:**
+
+```sh
+stury db init app.stdb
+stury db sync app.stdb ./configs -g '*.yaml' -g '*.csv' --infer
+stury db put app.stdb services/auth.yaml auth.yaml --tag prod
+stury db get app.stdb auth --to yaml -S
+stury db edit app.stdb auth '.port = 9090'
+stury db index add app.stdb idx_user_id --file users --path id --unique
+stury db query app.stdb --sql 'SELECT u.name, e.kind FROM events e JOIN users u ON e.user_id = u.id' --to table
+stury db query app.stdb --sql 'SELECT path, format, rows FROM _files ORDER BY path' --to table
+stury db query app.stdb --sq 'for e in sources.events { join u in sources.users on e.user_id == u.id; yield { u.name, e.kind } }'
+stury db query app.stdb -g 'services/*.yaml' '{file: input_filename, port: .port}'
+stury db search app.stdb timout --limit 10 --to table
+stury db export app.stdb ./out --changed
+stury db compact app.stdb
+```
 
 ### `help`
 

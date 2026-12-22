@@ -3,7 +3,6 @@ package stury
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
-import "core:unicode"
 import "core:unicode/utf8"
 import "stury:engine"
 import base_sort "stury:lib/base/sort"
@@ -877,13 +876,13 @@ score_tape_record :: proc(
 	return {}
 }
 
-// Reports whether `q` contains any whitespace-delimited token shorter than 3 runes
-// (e.g. `"co ti"`), which cannot rely on 3-gram matching across token separators.
+// Reports whether `q` contains any separator-delimited token shorter than 3 runes
+// (e.g. `"co ti"` or `"a_b"`), which cannot rely on 3-gram matching across token separators.
 @(private = "file")
 query_has_short_token :: proc(q: string) -> bool {
 	tok_runes := 0
 	for r in q {
-		if unicode.is_space(r) {
+		if query.store_fuzzy_is_sep(r) {
 			if tok_runes > 0 && tok_runes < 3 {
 				return true
 			}
@@ -917,9 +916,15 @@ search_direct_scan_locked :: proc(
 	records_scanned := u64(0)
 
 	for slot in allowed_indices {
-		if step_limit == 0 && records_scanned >= STORE_SEARCH_DEFAULT_FALLBACK_RECORDS {
+		if step_limit > 0 {
+			if steps_used^ >= step_limit {
+				return serr_static(.Query_Error, "store search exceeded step budget")
+			}
+			steps_used^ += 1
+		} else if records_scanned >= STORE_SEARCH_DEFAULT_FALLBACK_RECORDS {
 			break
 		}
+		records_scanned += 1
 		fe := &s.manifest.files[slot]
 		bst_rel, brok := store_blob_rel_path(fe.file_id, fe.generation, ".bstury", allocator)
 		if !brok { return serr_static(.Out_Of_Memory, "out of memory formatting blob path") }
@@ -1119,6 +1124,8 @@ store_search :: proc(
 			flag_mask,
 			top_k,
 			allocator,
+			step_limit,
+			&steps_used,
 		)
 		if perr != .None { return nil, serr_from_trigram_index(perr) }
 		defer delete(cands, allocator)

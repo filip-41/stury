@@ -315,6 +315,7 @@ Hints :: struct {
 Named_Demand :: struct {
 	name:            string,
 	path:            string, // optional file/URI path declared by `source name = "path"` or `source name = fmt("path")`
+	source_file:     string, // optional declaring script path (e.g. included `.sq` file) for relative `path` resolution
 	format_hint:     string, // optional format name declared by `source name = csv("path")`
 	demand:          Source_Demand,
 	is_uri:          bool, // true when `name` came from a quoted file/URI literal in SQL (`FROM 'users.json'`) or a `source` path
@@ -544,6 +545,7 @@ destroy_aux :: proc(p: ^Plan, alloc: runtime.Allocator) {
 	for &a in p.aux {
 		delete(a.name, alloc)
 		delete(a.path, alloc)
+		delete(a.source_file, alloc)
 		delete(a.format_hint, alloc)
 		destroy_source_demand(&a.demand)
 	}
@@ -623,26 +625,34 @@ set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_
 		if nerr == nil && len(e.path) > 0 {
 			path_copy, perr = strings.clone(e.path, alloc)
 		}
+		src_copy: string
+		serr: runtime.Allocator_Error
+		if nerr == nil && perr == nil && len(e.source_file) > 0 {
+			src_copy, serr = strings.clone(e.source_file, alloc)
+		}
 		fmt_copy: string
 		ferr: runtime.Allocator_Error
-		if nerr == nil && perr == nil && len(e.format_hint) > 0 {
+		if nerr == nil && perr == nil && serr == nil && len(e.format_hint) > 0 {
 			fmt_copy, ferr = strings.clone(e.format_hint, alloc)
 		}
-		if nerr != nil || perr != nil || ferr != nil {
+		if nerr != nil || perr != nil || serr != nil || ferr != nil {
 			delete(name_copy, alloc)
 			delete(path_copy, alloc)
+			delete(src_copy, alloc)
 			delete(fmt_copy, alloc)
 			for j in 0 ..< i {
 				delete(out[j].name, alloc)
 				delete(out[j].path, alloc)
+				delete(out[j].source_file, alloc)
 				delete(out[j].format_hint, alloc)
 			}
 			delete(out, alloc)
-			return nerr if nerr != nil else (perr if perr != nil else ferr)
+			return nerr if nerr != nil else (perr if perr != nil else (serr if serr != nil else ferr))
 		}
 		out[i] = {
 			name            = name_copy,
 			path            = path_copy,
+			source_file     = src_copy,
 			format_hint     = fmt_copy,
 			demand          = e.demand,
 			is_uri          = e.is_uri,

@@ -1,6 +1,6 @@
 # Native stury formats and languages
 
-This document specifies stury's native formats and languages. It covers **`.bstury`**, stury's canonical lossless binary container format, and **`sq` (Stury Query)**, stury's query language over every supported format.
+This document specifies stury's native formats and languages. It covers **`.bstury`**, stury's canonical lossless binary container format, **`.stdb/` (`stury db`)**, stury's directory-backed indexed multi-format filestore, and **`sq` (Stury Query)**, stury's query language over every supported format.
 
 ---
 
@@ -160,6 +160,172 @@ For multi-document containers, use `stury.save_bstury_documents`, `stury.peek_bs
 ### C API (`libstury`)
 
 `src/capi/stury.h` exposes `STURY_FORMAT_BSTURY` (`27`). All standard C API entry points — `stury_format_by_name("bstury", 6)`, `stury_format_of_path("snap.bstury", 11)`, `stury_format_detect`, `stury_validate`, `stury_build`, `stury_write`, `stury_overlay_commit`, `stury_diff`, `stury_inspect`, `stury_schema_check`, and `stury_query_eval` — support `STURY_FORMAT_BSTURY` directly.
+
+---
+
+## `.stdb/` (`stury db`) directory-backed indexed filestore
+
+A `stury db` store is a self-contained directory (conventionally `*.stdb/`) holding immutable `.bstury` document blobs, optional compressed raw text sidecars, persistent equality hash and UTF-8 trigram index segments, a CRC-protected binary manifest, and an advisory lock file. All binary formats are little-endian and freestanding (`wasm32`-clean via the injected `tape.Store_IO` interface; OS durability is provided by `host.OS_Store_IO`).
+
+### Directory layout and atomic commit protocol
+
+```text
+my.stdb/
+├── LOCK                               # Advisory OS lock (flock / LockFileEx), never unlinked
+├── manifest.stdb                      # Atomic CRC-32 binary catalog & generation snapshot
+├── blobs/
+│   ├── <file_id>.<gen>.bstury         # Immutable .bstury container (Single_Doc / Tabular_Rows / Framed_Docs)
+│   └── <file_id>.<gen>.raw.zst        # Optional Zstd-compressed original text sidecar
+└── indexes/
+    └── <idx_id>.<seg_gen>.idx         # Immutable hash (STDBHIDX) or trigram (STDBTRIG) segment
+```
+
+- **Concurrency & locking (`LOCK`):** Created once during `store_init` and never unlinked (`remove("LOCK")` is refused case-insensitively with `.Permission`). Readers acquire a shared lock (`flock(LOCK_SH)` on Unix; `LockFileEx(0)` on Windows — opening read-only first so read-only store directories remain queryable). Writers acquire an exclusive lock (`LOCK_EX` / `LOCKFILE_EXCLUSIVE_LOCK`) before creating blobs/segments or swapping `manifest.stdb`.
+- **Atomic commit protocol:** Every mutating operation (`put`, `edit`, `rm`, `mv`, `sync`, `export`, `index add|rm`, `compact`) writes all new immutable blobs (`blobs/<file_id>.<gen>.bstury`, optional `.raw.zst`), index segments (`indexes/<idx_id>.<seg_gen>.idx`), and finally `manifest.stdb` via `write_atomic`: write to a unique `.stdb-<rand>.tmp` sibling, `fsync` file, atomic rename (`rename` on POSIX; `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows), and `fsync` parent directory (POSIX-only).
+- **Crash recovery & `compact` garbage collection:** Because `manifest.stdb` is swapped last and existing blobs/segments are never overwritten in place, any crash before the manifest rename leaves the prior manifest generation 100% consistent. Unreferenced blobs, superseded index segments, and stale `*.tmp` files (in the store root, `blobs/`, and `indexes/`) are reclaimed by `stury db compact` (which also coalesces every index's base + delta segments into a single clean base segment).
+- **Raw text sidecars (`.raw.zst`) and `origin_compression`:** Under the default `Auto` policy (`raw_cap_bytes = 16 MiB` = `16,777,216` bytes), text files up to `raw_cap_bytes` store a Zstd-compressed `.raw.zst` sidecar (`has_raw = true`) so `db get` returns exact original bytes and `db edit` applies surgical span edits preserving comments and formatting. Binary formats (CBOR, MessagePack, Arrow, Parquet, XLSX/ODS, `.bstury`) and text files above `raw_cap_bytes` omit `.raw.zst` (spreadsheets preserve their embedded ZIP archive inside `.bstury` instead). Compressed inputs (`.gz`, `.zst`, `.lz4`, `.bz2`, `.xz`, `.zlib`) decompress on ingest and record `origin_compression`; `db export` re-compresses `.gz`, `.zst`, and `.lz4` entries and pre-flight rejects read-only codecs (`.bz2`, `.xz`, `.zlib`) before writing any file.
+
+### Manifest wire format (`manifest.stdb`, `STDBMAN\x00` v1)
+
+Minimum valid size is 56 bytes (52-byte header + 4-byte trailer). Every string is encoded as `[len:u32le][utf8_bytes]`.
+
+```text
+┌────────────────────────────────────────────────────────────────┐
+│ Header (52 bytes)                                              │
+│   magic[8]           = "STDBMAN\x00"                           │
+│   version (u16)      = 1                                       │
+│   reserved (u16)     = 0                                       │
+│   manifest_gen (u64) = monotonic commit counter                │
+│   next_file_id (u32) = strictly > max(entry.file_id)           │
+│   next_idx_id (u32)  = strictly > max(index.idx_id)            │
+│   next_seg_gen (u64) = strictly > max(base_seg_gen, delta.seg) │
+│   raw_cap_bytes (u64)= auto raw sidecar cap (default 16 MiB)   │
+│   file_count (u32)   = number of file entries (cap 4,194,304)  │
+│   index_count (u32)  = number of index entries (cap 65,536)    │
+├────────────────────────────────────────────────────────────────┤
+│ File Entries (file_count × variable length)                    │
+│   file_id (u32), generation (u64), synced_gen (u64),           │
+│   exported_gen (u64), path (str), alias (str),                 │
+│   origin_format (u16), origin_framing (u8),                    │
+│   origin_compression (u8),                                     │
+│   record_mode (u8: 0=Single_Doc, 1=Tabular_Rows, 2=Framed_Docs)│
+│   has_raw (u8: 0|1), root_kind (u8: tape.Kind), reserved (u8=0)│
+│   row_count (u64), byte_size (u64), bstury_size (u64),         │
+│   tag_count (u32, cap 4,096) + tags[] (str),                   │
+│   source_path (str), source_mtime (i64), source_size (u64),    │
+│   source_hash (u64),                                           │
+│   col_count (u32, cap 262,144) + columns[] (str)               │
+├────────────────────────────────────────────────────────────────┤
+│ Index Entries (index_count × variable length)                  │
+│   idx_id (u32), kind (u8: 0=Hash, 1=Trigram), unique (u8: 0|1),│
+│   key_mode (u8), reserved (u8=0),                              │
+│   file_id (u32: non-zero for Hash; 0 for store-wide Trigram),  │
+│   name (str), path_expr (str), seed (u64), base_seg_gen (u64), │
+│   delta_count (u32, cap 65,536) + delta_segs[]:                │
+│     { seg_gen (u64), file_id (u32), file_gen (u64),            │
+│       tombstone (u8: 0|1) }   (21 bytes each)                  │
+├────────────────────────────────────────────────────────────────┤
+│ Trailer (4 bytes)                                              │
+│   crc32 (u32)        = IEEE CRC-32 over buf[0 .. len-4)        │
+└────────────────────────────────────────────────────────────────┘
+```
+
+**Manifest validation invariants:**
+- Enforced on both encode and decode: version `1`, valid UTF-8 on every string (`path`, `alias`, `tags`, `source_path`, `columns`, `name`, `path_expr`), enum bounds and count caps, non-zero `file_id`/`idx_id`, non-empty index `name`, strict store paths (max 4,096 bytes: relative POSIX `/`-separated, no leading/trailing `/`, no `//`, no `.` or `..` segments, no `\`, no NUL or control characters, no Windows drive prefixes (`C:`), no Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`), no trailing space or dot on any segment, and no `< > " | ? * :`), and valid aliases (non-control UTF-8 without `/` or `\`, max 4,096 bytes).
+- Additionally enforced on decode: exact magic, zero reserved fields, matching IEEE CRC-32, zero trailing bytes, strict uniqueness of `file_id`, `path`, non-empty `alias`, `idx_id`, and index `name`, monotonicity (`next_file_id > max(file_id)`, `next_idx_id > max(idx_id)`, `next_seg_gen > max(seg_gen)`, all `!= 0`), and index target rules (`.Hash` requires `file_id != 0`; `.Trigram` requires `file_id == 0`).
+
+### Equality hash index segment format (`STDBHIDX` v1)
+
+Stored at `indexes/<idx_id>.<seg_gen>.idx` to accelerate SQL and `sq` equi-joins with batched O(1) lookups without loading the entire build-side file.
+
+```text
+┌────────────────────────────────────────────────────────────────┐
+│ Header (40 bytes)                                              │
+│   magic[8]           = "STDBHIDX"                              │
+│   version (u16)      = 1                                       │
+│   flags (u16)        = bit 0: STORE_HASH_FLAG_HAS_TEMPORAL     │
+│   seed (u64)         = non-zero 64-bit hash seed               │
+│   key_mode (u8)      = query.Key_Mode bitmask                  │
+│                        (canonical: Temporal|Distinct_Absent|   │
+│                         Nan_Equal)                             │
+│   unique (u8)        = 0 | 1                                   │
+│   reserved (u16)     = 0                                       │
+│   bucket_count (u32) = 0 when empty, else power of 2 >= entries│
+│                        (<= 50% load factor, cap 2^26)          │
+│   entry_count (u32)  = distinct keys (cap 2^25)                │
+│   posting_count (u32)= total (file_id, record_ref) (cap 2^26)  │
+│   key_arena_bytes(u32)= byte size of canonical keys (cap 512M) │
+├────────────────────────────────────────────────────────────────┤
+│ Bucket Table  (bucket_count × 4 bytes, linear probing)         │
+│   slot = 0 (empty) | entry_idx + 1                             │
+├────────────────────────────────────────────────────────────────┤
+│ Entry Table   (entry_count × 24 bytes)                         │
+│   { hash (u64), key_off (u32), key_len (u32),                  │
+│     post_off (u32), post_len (u32) }                           │
+├────────────────────────────────────────────────────────────────┤
+│ Posting Table (posting_count × 8 bytes, sorted ascending)      │
+│   { file_id (u32), record_ref (u32) }                          │
+├────────────────────────────────────────────────────────────────┤
+│ Key Arena     (key_arena_bytes bytes of canonical scalar keys) │
+├────────────────────────────────────────────────────────────────┤
+│ Trailer       (4 bytes): IEEE CRC-32 over all preceding bytes  │
+└────────────────────────────────────────────────────────────────┘
+```
+
+#### Canonical scalar key encoding (`Store_Key_Tag`)
+
+Keys are stored verbatim in canonical typed form alongside their 64-bit hash so every probe verifies exact equality under the querying dialect's `Key_Mode` and resolves hash collisions cleanly:
+
+| Tag | Name | Payload |
+| --- | --- | --- |
+| `0` | `Absent` | *(none)* |
+| `1` | `Null` | *(none)* |
+| `2` | `False` | *(none)* |
+| `3` | `True` | *(none)* |
+| `4` | `Int64` | `i64le` (all exact integers fitting in `i64`, including integral floats) |
+| `5` | `NaN` | *(none)* |
+| `6` | `BigInt` | `neg (u8: 0\|1)` + canonical base-10 ASCII digits |
+| `7` | `F64` | `u64le` IEEE-754 bits (non-`NaN`, `-0.0` normalized to `Int64(0)`, excludes all finite integral floats — large finite integral floats are encoded as `BigInt`) |
+| `8` | `Str_Plain` | UTF-8 bytes |
+| `9` | `Str_Temporal` | `Date_Kind (u8)` + `sec (i64le)` + `nsec (u32le)` |
+| `10` | `Str_Temp_Raw` | `Date_Kind (u8)` + raw UTF-8 bytes (unparseable temporal fallback) |
+| `11` | `Bytes` | raw byte slice |
+
+#### Layered base + delta maintenance
+
+Each index tracks one `base_seg_gen` plus up to **16** chronological `delta_segs`. Updating or deleting an indexed file appends a tombstone (`tombstone = true`) masking prior `(file_id, file_gen)` postings and (on update) a new delta segment for the updated file generation. Probes merge results across base + live deltas while filtering against active `(file_id, file_gen)` pairs. Whenever `len(delta_segs) > 16` (or on `db compact`), the base segment and all live deltas merge into a single fresh base segment.
+
+### Trigram fuzzy search index segment format (`STDBTRIG` v1)
+
+Every store maintains a built-in store-wide index (`name = "_trigram"`, `kind = Trigram`, `file_id = 0`) storing inverted UTF-8 rune trigrams across every key and string value in the store.
+
+```text
+┌────────────────────────────────────────────────────────────────┐
+│ Header (24 bytes)                                              │
+│   magic[8]           = "STDBTRIG"                              │
+│   version (u16)      = 1                                       │
+│   reserved (u16)     = 0                                       │
+│   entry_count (u32)  = distinct trigrams (cap 2^24)            │
+│   total_postings(u32)= total postings across entries (cap 2^26)│
+│   postings_bytes(u32)= byte length of postings stream (cap512M)│
+├────────────────────────────────────────────────────────────────┤
+│ Sorted Trigram Table (entry_count × 16 bytes, ascending gram)  │
+│   gram (u64)         = (r0 << 42) | (r1 << 21) | r2  (bit63=0) │
+│   post_byte_off (u32)= byte offset into postings stream        │
+│   post_count (u32)   = postings for this trigram (>= 1)        │
+├────────────────────────────────────────────────────────────────┤
+│ Delta + ULEB128 Postings Stream (postings_bytes bytes)         │
+│   For each trigram, post_count strictly ascending entries:     │
+│     delta_file_id    (canonical ULEB128 u32, <= 5 bytes)       │
+│     delta_record_ref (canonical ULEB128 u32; relative if df==0)│
+│     flags (u8)       = bit 0: Key, bit 1: Value (non-zero)     │
+├────────────────────────────────────────────────────────────────┤
+│ Trailer (4 bytes): IEEE CRC-32 over all preceding bytes        │
+└────────────────────────────────────────────────────────────────┘
+```
+
+- **Trigram extraction:** Each string is folded via `unicode.to_lower`, capped to a **512-byte** UTF-8 rune-aligned prefix, and decomposed into 63-bit packed Unicode scalar triples (`r <= 0x10FFFF`, surrogates rejected). Duplicate trigrams within the same `(file_id, record_ref)` merge into one posting by OR-ing `flags`.
+- **Candidate selection & short-query fallback:** Queries with `>= 3` runes (and no separator-delimited token shorter than 3 runes) probe the layered trigram index first and cap candidate records at `top_k = max(limit * 8, 256)` (with `limit` defaulting to 20, clamped to `10,000`) before opening any `.bstury` blobs. Queries with `< 3` runes, multi-token queries containing a `< 3`-rune token, or `<= 6`-rune queries returning zero trigram hits use a bounded direct scan (default cap `100,000` records, bounded by `budget.steps`/`budget.memory`); longer absent queries (`> 6` runes) open zero blobs. Hits sort deterministically by `(score DESC, path ASC, record_ref ASC, field_path ASC, matched_kind ASC)`.
 
 ---
 

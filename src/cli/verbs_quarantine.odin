@@ -31,6 +31,13 @@ MAX_QUARANTINE_TEXT_BYTES :: 64 * 1024
 
 @(private, optimization_mode = "favor_size")
 quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Writer, redact := false) -> bool {
+	if path == "-" {
+		if stderr_w.procedure != nil {
+			fmt.wprintln(stderr_w, "stury: error: --quarantine requires a file path (use /dev/stderr to stream to stderr), not '-'")
+		}
+		qw^ = {}
+		return false
+	}
 	if path == "/dev/stdout" || path == "/dev/stderr" {
 		qw^ = {file = os.stdout if path == "/dev/stdout" else os.stderr, active = true, redact = redact, path = path}
 		return true

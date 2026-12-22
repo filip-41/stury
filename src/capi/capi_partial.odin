@@ -132,8 +132,113 @@ is_open_spine_deferred_error :: proc "contextless" (e: schema_check.Check_Error)
 	}
 	switch e.keyword {
 	case "required", "minProperties", "minItems", "dependentRequired", "dependencies",
-	     "contains", "minContains", "anyOf", "oneOf", "not", "const", "enum", "dependentSchemas":
+	     "contains", "minContains", "anyOf", "oneOf", "not", "const", "enum", "dependentSchemas",
+	     "check":
 		return true
+	}
+	return false
+}
+
+@(private = "file")
+kw_skips_map_key :: proc "contextless" (seg: string) -> (skips_key: bool, descends_inst: bool) {
+	switch seg {
+	case "properties", "patternProperties", "attributes":
+		return true, true
+	case "$defs", "definitions", "dependentSchemas", "dependencies":
+		return true, false
+	case "additionalProperties", "unevaluatedProperties", "items", "prefixItems",
+	     "additionalItems", "unevaluatedItems", "contains":
+		return false, true
+	}
+	return false, false
+}
+
+@(private = "file")
+rfc6901_prefix_at_depth :: proc "contextless" (eff: string, depth: int) -> (string, bool) {
+	if depth <= 0 {
+		return "", true
+	}
+	if len(eff) == 0 || eff[0] != '/' {
+		return "", false
+	}
+	seen := 0
+	for i := 0; i < len(eff); i += 1 {
+		if eff[i] == '/' {
+			if seen == depth {
+				return eff[:i], true
+			}
+			seen += 1
+		}
+	}
+	if seen == depth {
+		return eff, true
+	}
+	return "", false
+}
+
+@(private = "file")
+loc_on_open_spine :: proc "contextless" (loc: string, err_at: u64, spine: []Open_Spine_Entry) -> bool {
+	for sp in spine {
+		if sp.loc == loc && (err_at == tape.NO_BYTE || err_at >= sp.at) {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns true iff `e` originates from an actual schema `"then"` / `"else"` keyword
+// (skipping map keys under `"properties"`, `"$defs"`, `"definitions"`, `"dependentSchemas"`,
+// `"patternProperties"`, `"dependencies"`, and `"attributes"`) whose owning container is on `spine`.
+@(private = "file")
+then_else_on_open_spine :: proc "contextless" (e: schema_check.Check_Error, spine: []Open_Spine_Entry) -> bool {
+	eff := "" if e.instance_location == "/" else e.instance_location
+	inst_depth := 0
+	if len(e.keyword_path) > 0 {
+		skip_next := false
+		for st in e.keyword_path {
+			if skip_next {
+				skip_next = false
+				continue
+			}
+			nm, ok := st.(tape.Name)
+			if !ok { continue }
+			s := string(nm)
+			if s == "then" || s == "else" {
+				if cond_loc, pok := rfc6901_prefix_at_depth(eff, inst_depth); pok && loc_on_open_spine(cond_loc, e.at, spine) {
+					return true
+				}
+				continue
+			}
+			skips_key, descends := kw_skips_map_key(s)
+			if skips_key { skip_next = true }
+			if descends { inst_depth += 1 }
+		}
+		return false
+	}
+	loc := e.keyword_location
+	skip_next := false
+	for i := 0; i < len(loc); {
+		if loc[i] != '/' {
+			i += 1
+			continue
+		}
+		j := i + 1
+		for j < len(loc) && loc[j] != '/' { j += 1 }
+		seg := loc[i + 1 : j]
+		i = j
+		if skip_next {
+			skip_next = false
+			continue
+		}
+		if seg == "then" || seg == "else" {
+			if cond_loc, pok := rfc6901_prefix_at_depth(eff, inst_depth); pok && loc_on_open_spine(cond_loc, e.at, spine) {
+				return true
+			}
+			continue
+		}
+		skips_key, descends := kw_skips_map_key(seg)
+		if skips_key { skip_next = true }
+		if descends { inst_depth += 1 }
 	}
 	return false
 }
@@ -243,10 +348,8 @@ partial_open_depth :: proc(ps: ^Partial_Handle, doc: ^tape.Document, open_steps:
 	if doc.nodes[0].kind < .Array {
 		return 0
 	}
-	if doc.format != nil && doc.format.close_end != nil {
-		if ce, cok := doc.format.close_end(doc, tape.ROOT); cok && ce < doc.root_close {
-			return 0
-		}
+	if ps.fmt_id == .Xml && len(open_steps) == 0 {
+		return 0
 	}
 	return len(open_steps) + 1
 }
@@ -324,6 +427,9 @@ validate_partial_schema :: proc(
 
 	for e in entries {
 		if is_open_spine_deferred_error(e) && err_on_open_spine(e, spine[:]) {
+			continue
+		}
+		if then_else_on_open_spine(e, spine[:]) {
 			continue
 		}
 		return Err{code = .Schema_Invalid, at = e.at, message = partial_schema_err_msg(a, e, alloc)}
@@ -435,16 +541,15 @@ partial_ensure_snapshot :: proc(a: ^Arena, ps: ^Partial_Handle) -> Err {
 		if ps.status != STURY_PARTIAL_INCOMPLETE || !ps.fed || !ps.pieces.more || ps.pieces.state == nil {
 			return err_static(.Invalid_Arg, "no partial document snapshot available yet")
 		}
-		ps.pieces.from = 0
-		ps.pieces.last = false
-		ps.pieces.so_far = true
+		// Build the snapshot using a fresh temporary `tape.Pieces` so a tight-budget snapshot failure
+		// never corrupts `ps.pieces` or transitions `ps` to `STURY_PARTIAL_ERROR`.
+		tmp_pieces := tape.Pieces{from = 0, last = false, so_far = true, allocator = ps.allocator}
+		defer tape.destroy(&tmp_pieces)
 		opts := ps.base_opts
-		opts.pieces = &ps.pieces
+		opts.pieces = &tmp_pieces
 		opts.scratch = ps.allocator
 		doc, berr := ps.reads.build(ps.fmt_handle, ps.buf[:], opts, ps.allocator)
 		if berr != nil {
-			tape.destroy(&ps.pieces)
-			ps.status = STURY_PARTIAL_ERROR
 			return err_from_tape(a, berr, ps.buf[:], ps.fmt_id)
 		}
 		if len(doc.nodes) == 0 {
@@ -665,7 +770,7 @@ stury_partial_snapshot_json :: proc "c" (
 		snap.flags += {.Synthetic_Src}
 	}
 	wopts := engine.Write_Options{
-		non_finite = ps.fmt_id == .Json5 || .Non_Finite in ps.base_opts.tolerate,
+		non_finite = ps.fmt_id == .Json5 || ps.fmt_id == .Toml_1_0 || ps.fmt_id == .Toml_1_1 || .Non_Finite in ps.base_opts.tolerate,
 	}
 	text, _, werr := engine.write(&snap, engine.spec_of_id(.Json), wopts, heap_alloc)
 	if werr != nil {
@@ -697,14 +802,14 @@ stury_partial_snapshot_doc :: proc "c" (
 		snap := ps.doc
 		snap.flags -= {.Cut}
 		snap.flags += {.Synthetic_Src}
-		use_json5 := ps.fmt_id == .Json5 || .Non_Finite in ps.base_opts.tolerate
+		use_json5 := ps.fmt_id == .Json5 || ps.fmt_id == .Toml_1_0 || ps.fmt_id == .Toml_1_1 || .Non_Finite in ps.base_opts.tolerate
 		mat_id := engine.Format_Id.Json5 if use_json5 else engine.Format_Id.Json
 		mat_spec := engine.spec_of_id(mat_id)
 		text, _, werr := engine.write(&snap, mat_spec, {}, heap_alloc)
 		if werr != nil {
 			return err_from_write(a, werr, &snap, mat_spec)
 		}
-		built, berr := engine.build(text, mat_spec, {scratch = heap_alloc}, heap_alloc)
+		built, berr := engine.build(text, mat_spec, {dups = ps.base_opts.dups, scratch = heap_alloc}, heap_alloc)
 		if berr != nil {
 			delete(text, heap_alloc)
 			return err_from_tape(a, berr, nil, mat_id)

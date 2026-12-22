@@ -1,5 +1,6 @@
 package stury_tests
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
@@ -1199,5 +1200,26 @@ sq_compile_source_name_and_err_span :: proc(t: ^testing.T) {
 		nm, txt, ok := stury.sq_source_for(p2, spans[0])
 		testing.expect(t, ok && nm == "refs.sq" && txt == "sources.cfg")
 		testing.expect_value(t, txt[spans[0].lo:spans[0].hi], "sources.cfg")
+	}
+
+	// Included `source` declarations carry their declaring file path in `plan.aux`.
+	resolve_mod :: proc(_: rawptr, _, inc: string, alloc: runtime.Allocator) -> (canon_id, disp_name, source_text, err_msg: string, ok: bool) {
+		if inc == "sub/mod.sq" {
+			return strings.clone(inc, alloc), strings.clone(inc, alloc), strings.clone("source rows = \"rows.csv\"\ndef first_row() = rows[0]\n", alloc), "", true
+		}
+		return "", "", "", strings.clone("not found", alloc), false
+	}
+	p3, err3, msg3 := stury.sq_compile("include \"sub/mod.sq\"\nfirst_row()", {source_name = "main.sq", resolver = {resolve = resolve_mod}})
+	testing.expect_value(t, err3, stury.Query_Error.None)
+	if msg3 != "" { delete(msg3) }
+	if p3 != nil {
+		defer stury.sq_destroy(p3)
+		plan := stury.sq_plan(p3)
+		testing.expect_value(t, len(plan.aux), 1)
+		if len(plan.aux) == 1 {
+			testing.expect_value(t, plan.aux[0].name, "rows")
+			testing.expect_value(t, plan.aux[0].path, "rows.csv")
+			testing.expect_value(t, plan.aux[0].source_file, "sub/mod.sq")
+		}
 	}
 }

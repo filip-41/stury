@@ -1,6 +1,7 @@
 package bstury
 
 import "base:intrinsics"
+import "core:strings"
 import "stury:lib/base/kernel"
 import base_sort "stury:lib/base/sort"
 import "stury:lib/base/zstd"
@@ -124,6 +125,7 @@ Kept_Col :: struct {
 	key_ascii: bool,
 	payload:   []u8,
 	out_slot:  int,
+	orig_col:  int,
 }
 
 // Fetches `row_refs` (preserving caller order, supporting unsorted & duplicate refs) and optional
@@ -169,6 +171,12 @@ fetch_rows :: proc(
 	}
 
 	tab_bit := u16(1) << u8(Stream_Kind.Tabular)
+	EXTRA_STREAMS_MASK :: (u16(1) << u8(Stream_Kind.Facts)) |
+		(u16(1) << u8(Stream_Kind.Sheet)) |
+		(u16(1) << u8(Stream_Kind.Origin))
+	if p.has_facts || (p.present_mask & EXTRA_STREAMS_MASK) != 0 || (p.present_mask & ~tab_bit) != 0 {
+		return {}, ierr(.Unsupported, "tabular document has extra metadata streams")
+	}
 	if p.zstd_mask & tab_bit != 0 {
 		if zerr := decompress_stream_slots(&p.slots, &p.zmeta, tab_bit, &zdec, allocator); zerr.kind != .None {
 			return {}, zerr
@@ -242,6 +250,22 @@ fetch_rows :: proc(
 	dups := tape.Duplicates(hdr.dups_b)
 	overwrite_dup := dups == .Last || dups == .Default
 
+	seen_headers: map[string]struct{}
+	owned_hdr_keys: [dynamic]string
+	if dups == .Refuse && ncols > 1 {
+		sh, sherr := make(map[string]struct{}, int(ncols), allocator)
+		if sherr != nil {
+			return {}, ierr(.Out_Of_Memory, "refuse header set")
+		}
+		seen_headers = sh
+		owned_hdr_keys.allocator = allocator
+	}
+	defer {
+		for k in owned_hdr_keys { delete(k, allocator) }
+		delete(owned_hdr_keys)
+		delete(seen_headers)
+	}
+
 	pos := 12
 	rlen := len(raw)
 	for c in 0 ..< int(ncols) {
@@ -291,6 +315,27 @@ fetch_rows :: proc(
 		cp := raw[pos : pos + int(col_payload_len)]
 		pos += int(col_payload_len)
 
+		if dups == .Refuse && ncols > 1 {
+			if key_str in seen_headers {
+				return {}, ierr(.Bad_Data, "duplicate headers under dups=.Refuse")
+			}
+			map_key := key_str
+			if col_flags & COL_FLAG_PLACED != 0 {
+				cl, clerr := strings.clone(key_str, allocator)
+				if clerr != nil {
+					return {}, ierr(.Out_Of_Memory, "refuse header key")
+				}
+				if _, aerr := append(&owned_hdr_keys, cl); aerr != nil {
+					delete(cl, allocator)
+					return {}, ierr(.Out_Of_Memory, "refuse header key")
+				}
+				map_key = cl
+			}
+			if _, merr := map_insert(&seen_headers, map_key, struct{}{}); merr != nil {
+				return {}, ierr(.Out_Of_Memory, "refuse header set")
+			}
+		}
+
 		col_entry := Kept_Col {
 			col_flags = col_flags,
 			enc       = enc,
@@ -301,6 +346,7 @@ fetch_rows :: proc(
 			key_ascii = key_ascii,
 			payload   = cp,
 			out_slot  = c,
+			orig_col  = c,
 		}
 
 		keep := false
@@ -318,6 +364,9 @@ fetch_rows :: proc(
 					return {}, ierr(.Bad_Data, "duplicate headers under dups=.Refuse")
 				} else if overwrite_dup {
 					replace_idx = want_pos[qi]
+					col_entry.out_slot = qi
+					keep = true
+				} else if dups == .All || dups == .Group {
 					col_entry.out_slot = qi
 					keep = true
 				}
@@ -347,7 +396,9 @@ fetch_rows :: proc(
 
 	// Reorder `kept` into compact `0 ..< len(kept)` slots matching `col_names` order.
 	if col_names != nil && len(kept) > 1 {
-		base_sort.by(kept[:], proc(a, b: Kept_Col) -> bool { return a.out_slot < b.out_slot })
+		base_sort.by(kept[:], proc(a, b: Kept_Col) -> bool {
+			return a.out_slot < b.out_slot || (a.out_slot == b.out_slot && a.orig_col < b.orig_col)
+		})
 	}
 	for i in 0 ..< len(kept) {
 		kept[i].out_slot = i

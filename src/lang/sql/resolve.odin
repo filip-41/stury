@@ -113,6 +113,10 @@ resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: b
 						resolve_expr(a, &syn, arg, allow_agg = false, allow_alias = false, max_table = 1, allow_win = false)
 						if a.err.kind != .None { return }
 					}
+					if pa.expr.filter != nil {
+						resolve_expr(a, &syn, pa.expr.filter, allow_agg = false, allow_alias = false, max_table = 1, allow_win = false)
+						if a.err.kind != .None { return }
+					}
 				}
 			}
 			for ge in tbl.pivot.group_by {

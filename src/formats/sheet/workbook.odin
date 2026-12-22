@@ -14,6 +14,7 @@ Cell_Kind :: enum u8 {
 	Empty,
 	Bool,
 	Int,
+	Uint,
 	Float,
 	String,
 }
@@ -29,6 +30,7 @@ Cell_Span :: struct {
 Cell_Payload :: struct #raw_union {
 	b:   bool,
 	i:   i64,
+	u:   u64,
 	f:   f64,
 	str: Cell_Span,
 }
@@ -49,6 +51,11 @@ cell_bool :: #force_inline proc "contextless" (v: bool) -> Cell {
 @(private)
 cell_int :: #force_inline proc "contextless" (v: i64) -> Cell {
 	return {val = {i = v}, kind = .Int}
+}
+
+@(private)
+cell_uint :: #force_inline proc "contextless" (v: u64) -> Cell {
+	return {val = {u = v}, kind = .Uint}
 }
 
 @(private)
@@ -353,8 +360,9 @@ parse_sheet_number :: proc(raw: string) -> (cell: Cell, ok: bool) #no_bounds_che
 		return {}, false
 	}
 
-	// Single-pass exact signed 64-bit integer fast path; falls back to float on `.`, `e`/`E`, or i64 overflow.
-	limit := u64(1) << 63 if neg else u64(max(i64))
+	// Single-pass exact 64-bit integer fast path (signed `i64` or unsigned `u64` above `max(i64)`);
+	// falls back to finite `f64` on `.`, `e`/`E`, or 64-bit overflow.
+	limit := (u64(1) << 63) if neg else max(u64)
 	acc := u64(0)
 	is_int := true
 	overflow := false
@@ -374,8 +382,14 @@ parse_sheet_number :: proc(raw: string) -> (cell: Cell, ok: bool) #no_bounds_che
 		}
 	}
 	if is_int && !overflow {
-		val := min(i64) if (neg && acc == (u64(1) << 63)) else (-i64(acc) if neg else i64(acc))
-		return cell_int(val), true
+		if neg {
+			val := min(i64) if acc == (u64(1) << 63) else -i64(acc)
+			return cell_int(val), true
+		}
+		if acc <= u64(max(i64)) {
+			return cell_int(i64(acc)), true
+		}
+		return cell_uint(acc), true
 	}
 
 	norm := s[1:] if s[0] == '+' else s
@@ -610,6 +624,9 @@ cell_header_text :: proc "contextless" (wb: ^Parsed_Workbook, cell: Cell, col: i
 		return wb_str(wb, cell.val.str.lo, cell.val.str.n)
 	case .Int:
 		k := spell.put_i64(raw_data(scratch), cell.val.i)
+		return string(scratch[:k])
+	case .Uint:
+		k := spell.put_u64(raw_data(scratch), cell.val.u)
 		return string(scratch[:k])
 	case .Float:
 		s, ok := spell.float64_text(cell.val.f, scratch)

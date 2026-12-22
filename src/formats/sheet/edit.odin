@@ -240,7 +240,7 @@ extract_base_cell_val :: proc(
 			if num.bits <= u64(max(i64)) {
 				return {kind = .Int, i = i64(num.bits)}, nil
 			}
-			return {kind = .Float, f = f64(num.bits)}, nil
+			return {kind = .Uint, u = num.bits}, nil
 		case .Float:
 			fv := transmute(f64)num.bits
 			if math.is_nan(fv) || math.is_inf(fv, 0) {
@@ -385,7 +385,7 @@ extract_cell_patch :: proc(
 			if n.val.u <= u64(max(i64)) {
 				cp.val = {kind = .Int, i = i64(n.val.u)}
 			} else {
-				cp.val = {kind = .Float, f = f64(n.val.u)}
+				cp.val = {kind = .Uint, u = n.val.u}
 			}
 		case .Float:
 			if math.is_nan(n.val.f) || math.is_inf(n.val.f, 0) {
@@ -399,6 +399,8 @@ extract_cell_patch :: proc(
 			}
 			if c.kind == .Int {
 				cp.val = {kind = .Int, i = c.val.i}
+			} else if c.kind == .Uint {
+				cp.val = {kind = .Uint, u = c.val.u}
 			} else {
 				cp.val = {kind = .Float, f = c.val.f}
 			}

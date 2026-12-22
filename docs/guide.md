@@ -82,7 +82,7 @@ main :: proc() {
 
 | Package | Role |
 | --- | --- |
-| `stury:stury` | Unified facade over all formats: `validate`, `build`, `scan`, `write`, `format`, `unmarshal`, `marshal`, `diff`, `commit`, `check_schema`, `comments`, `attributes`, `namespace`, `css`, `jq_run`, `jsonpath_eval`, `sql_eval`, `sq_compile`, `sq_eval`, `sq_edit`, `sq_check`, `embed_registry` |
+| `stury:stury` | Unified facade over all formats: `validate`, `build`, `scan`, `write`, `format`, `unmarshal`, `marshal`, `diff`, `commit`, `check_schema`, `comments`, `attributes`, `namespace`, `css`, `jq_run`, `jsonpath_eval`, `sql_eval`, `sq_compile`, `sq_eval`, `sq_edit`, `sq_check`, `embed_registry`, and the freestanding indexed filestore (`Store`, `Mem_Store_IO`, `store_*`) |
 | `stury:formats/json` | JSON (RFC 8259), JSONC, and JSON5 |
 | `stury:formats/dsv` | CSV (RFC 4180), TSV, and plain delimited text |
 | `stury:formats/toml` | TOML 1.0 and TOML 1.1 |
@@ -96,7 +96,7 @@ main :: proc() {
 | `stury:formats/html` | WHATWG HTML5 document and fragment parser/serializer with CSS selectors |
 | `stury:formats/cbor` | CBOR (RFC 8949) with preferred, deterministic, and length-first specs |
 | `stury:formats/msgpack` | MessagePack and compact shortest-encoding MessagePack |
-| `stury:formats/arrow` | Apache Arrow IPC File (`.File`) and Stream (`.Stream`) with LZ4/Zstd compression and decompression, column pruning, parallel batches, and `rules.Description` schema mapping |
+| `stury:formats/arrow` | Apache Arrow IPC File (`.File`) and Stream (`.Stream`) with LZ4/Zstd compression and decompression, column pruning, parallel batches, Arrow C Data / C Stream Interface export and import, and `rules.Description` schema mapping |
 | `stury:formats/parquet` | Apache Parquet with Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd compression and decompression, v1/v2/dictionary/delta pages, nested Dremel assembly, row-group statistics pushdown, parallel row-group scans, and `rules.Description` schema mapping |
 | `stury:formats/sheet` | Freestanding Excel (`.xlsx`) and OpenDocument Spreadsheet (`.ods`) workbooks with ZIP/DEFLATE validation, shared/inline strings, sparse columns, multi-sheet selection, and rewrite-only tabular writing |
 | `stury:lib/base/zstd` | Freestanding pure-Odin RFC 8878 Zstandard codec with strict decompression-bomb bounds |
@@ -104,11 +104,11 @@ main :: proc() {
 | `stury:lang/jsonpath` | RFC 9535 JSONPath compiler, demand analyzer, and evaluator |
 | `stury:lang/sql` | Stateless read-only SQL compiler (`SELECT`/`JOIN`/`UNNEST`/`LATERAL`/`GROUP BY`/`ORDER BY`), demand analyzer, frozen shared hash joins, and `~<lang>(...)` embedding |
 | `stury:lang/sq` | Stury Query (`sq`) compiler, static checker, demand planner, streaming evaluator (`for`/`group`/joins/`match`), lossless `update` overlays, declarative `check` findings, universal pattern search, and `~<lang>(...)` embedding — see [docs/native.md](native.md) |
-| `stury:engine` | Format registry, path/content detection (`engine.probe_content_format`), range formatting (`engine.format_range`), demand-driven execution routing, `--explain` plan serialization, and runtime actuals (`engine.Exec_Stats` / `engine.explain_analyze_to`) |
-| `stury:host` | Adaptive worker thread pool (`host.Pool`) implementing `tape.Runner` |
+| `stury:engine` | Format registry, path/content detection (`engine.probe_content_format`), range formatting (`engine.format_range`), Arrow C Data/Stream bridging, demand-driven execution routing, `--explain` plan serialization, and runtime actuals (`engine.Exec_Stats` / `engine.explain_analyze_to`) |
+| `stury:host` | Adaptive worker thread pool (`host.Pool`) implementing `tape.Runner` and crash-safe directory `tape.Store_IO` (`host.OS_Store_IO`) |
 | `stury:render` | Aligned plain-text table and GFM Markdown pipe-table renderers |
-| `stury:lib/core/tape` | Concrete `Document`, `Node`, `Fact`, `Reader`, `Step`, `Demand`, `Records`, `Options`, `Error` |
-| `stury:formats/bstury` | Native `.bstury` canonical binary container codec (`save_document`, `save_documents`, `load_document`, `load_document_at`, `load_documents`, `peek`, `validate`, `build`, `records_open`; also re-exported on `stury:stury`) — see [docs/native.md](native.md) |
+| `stury:lib/core/tape` | Concrete `Document`, `Node`, `Fact`, `Reader`, `Step`, `Demand`, `Records`, `Options`, `Error`, `Store_IO` |
+| `stury:formats/bstury` | Native `.bstury` canonical binary container codec (`save_document`, `save_documents`, `load_document`, `load_document_at`, `load_documents`, `fetch_rows`, `fetch_documents`, `commit`, `peek`, `validate`, `build`, `records_open`; also re-exported on `stury:stury`) — see [docs/native.md](native.md) |
 | `stury:lib/schema/schema` | JSON Schema (Drafts 4–2020-12): compile, infer, sample, compare, Basic reports |
 | `stury:lib/schema/ddl` | SQL `CREATE TABLE` DDL compiler producing compiled schema plans (`stury.schema_compile_ddl`) |
 | `stury:lib/schema/xsd` | W3C XML Schema 1.0/1.1 subset (XSD) and DTD compiler producing compiled schema plans (`stury.schema_compile_xsd`, `stury.schema_compile_dtd`) |
@@ -497,9 +497,9 @@ if merr == nil {
 }
 ```
 
-## Indexed multi-format store (`stury:stury`)
+## Indexed multi-format store (`stury:stury`, `stury db`)
 
-`stury:stury` provides a freestanding directory-backed filestore (`Store`) backed by an injected `tape.Store_IO` vtable (`host.os_store_io_init` on native OSes or `stury.mem_store_io_init` in memory / Wasm). It supports CRUD (`store_init`, `store_open`, `store_put`, `store_get`, `store_edit`, `store_rm`, `store_mv`, `store_ls`, `store_stat`, `store_compact`), incremental directory `store_sync` / `store_export`, persistent equality hash indexes (`store_index_add` / `store_index_rm` / `store_index_ls`) accelerating catalog-backed `store_query_sql` / `store_query_sq` joins, and store-wide UTF-8 trigram fuzzy search (`store_search`):
+`stury:stury` provides a freestanding directory-backed filestore (`Store`) backed by an injected `tape.Store_IO` vtable (`host.os_store_io_init` on native OSes or `stury.mem_store_io_init` in memory / Wasm). It supports CRUD (`store_init`, `store_open`, `store_put`, `store_get`, `store_get_formatted`, `store_render_entry`, `store_edit`, `store_rm`, `store_mv`, `store_ls`, `store_stat`, `store_compact`), incremental directory `store_sync` / `store_export`, persistent equality hash indexes (`store_index_add` / `store_index_rm` / `store_index_ls`) accelerating catalog-backed `store_query_sql` / `store_query_sq` joins, `store_query_jq`, and store-wide UTF-8 trigram fuzzy search (`store_search`):
 
 ```odin
 import "stury:host"
@@ -515,6 +515,10 @@ if err.kind != .None { stury.store_error_destroy(&err); return }
 defer stury.store_close(&store)
 
 _, _ = stury.store_put(&store, "services/auth.yaml", transmute([]u8)string("port: 8080\nstatus: timeout\n"))
+_, _ = stury.store_put(&store, "users.csv", transmute([]u8)string("id,name\n1,ada\n2,bob\n"), {infer = true})
+_, _ = stury.store_index_add(&store, "idx_user_id", "users", "id", unique = true)
+_ = stury.store_edit(&store, "auth", ".port = 9090")
+
 hits, serr := stury.store_search(&store, "timout", {limit = 10})
 if serr.kind == .None {
 	defer stury.store_destroy_search_hits(hits)

@@ -413,6 +413,42 @@ sql_aux_is_shadowed :: proc(run: ^Run, tbl_name: string) -> bool {
 	return false
 }
 
+// Conservatively reports whether evaluating `e` can raise a runtime error.
+@(private = "file")
+sql_expr_can_error :: proc(e: ^Expr, permissive: bool) -> bool {
+	if e == nil {
+		return false
+	}
+	#partial switch e.kind {
+	case .Literal, .Interval, .Param:
+		return false
+	case .Path:
+		return !permissive
+	case .Is_Null, .Is_Bool:
+		return sql_expr_can_error(e.a, permissive)
+	case .Unary:
+		if e.unary_op == .Not {
+			return sql_expr_can_error(e.a, permissive)
+		}
+		return true
+	case .Binary:
+		#partial switch e.binary_op {
+		case .And, .Or, .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+			return sql_expr_can_error(e.a, permissive) || sql_expr_can_error(e.b, permissive)
+		}
+		return true
+	case .In_List:
+		if sql_expr_can_error(e.a, permissive) { return true }
+		for item in e.list {
+			if sql_expr_can_error(item, permissive) { return true }
+		}
+		return false
+	case .Between:
+		return sql_expr_can_error(e.a, permissive) || sql_expr_can_error(e.b, permissive) || sql_expr_can_error(e.c, permissive)
+	}
+	return true
+}
+
 // Lazily probes the persistent store index for `pj` on the current left key in O(1) amortized time
 // (no Hash_Index unseal/re-seal). Returns matched `pj.rows` ordinals sorted in original table `record_ref` order.
 @(private = "file")
@@ -428,15 +464,36 @@ store_lazy_lookup_ords :: proc(
 	if sp == nil || sp.probe_batch == nil {
 		return nil, .Done
 	}
-	ek := j.equi_keys[pj.store_key_idx]
 	run.ec.rows = tuple[:right_idx]
 	run.ec.agg_vals = nil
 	run.ec.select_vals = nil
+	// Evaluate earlier composite-ON left keys first so NULL/NaN short-circuit and error order match unindexed SQL.
+	for prev_i in 0 ..< pj.store_key_idx {
+		pv, pok := eval_operand_borrowed(&run.ec, j.equi_keys[prev_i].left_expr)
+		if !pok { return nil, run.ec.end }
+		null_or_nan := is_sql_null(pv) || (query.type_of(pv) == .Number && query.is_nan_value(pv))
+		if pv.held { query.release(h, pv) }
+		if null_or_nan {
+			return nil, .Done
+		}
+	}
+	ek := j.equi_keys[pj.store_key_idx]
 	skey, sok := eval_expr(&run.ec, ek.left_expr)
 	if !sok { return nil, run.ec.end }
 	defer query.release(h, skey)
 	if is_sql_null(skey) || (query.type_of(skey) == .Number && query.is_nan_value(skey)) {
 		return nil, .Done
+	}
+	// Evaluate trailing composite-ON left keys as well so runtime errors and NULL/NaN
+	// short-circuits match unindexed SQL even when the store probe matches 0 rows.
+	for next_i in pj.store_key_idx + 1 ..< len(j.equi_keys) {
+		nv, nok := eval_operand_borrowed(&run.ec, j.equi_keys[next_i].left_expr)
+		if !nok { return nil, run.ec.end }
+		null_or_nan := is_sql_null(nv) || (query.type_of(nv) == .Number && query.is_nan_value(nv))
+		if nv.held { query.release(h, nv) }
+		if null_or_nan {
+			return nil, .Done
+		}
 	}
 
 	is_temp := query.type_of(skey) == .String && query.value_date_kind(h, skey) != .None
@@ -588,26 +645,57 @@ prepare_stmt_joins :: proc(
 		   j.table.source == .Aux && !j.table.is_param && !sql_aux_is_shadowed(run, j.table.name) &&
 		   len(j.table.path) == 0 && len(j.equi_keys) > 0 &&
 		   (j.kind == .Inner || j.kind == .Left || j.kind == .Semi || j.kind == .Anti) {
+			permissive := run.prog.permissive
+			req_cols: [dynamic]query.Store_Join_Col_Req
+			req_cols.allocator = alloc
+			defer delete(req_cols)
+			all_right_cols_valid := true
+			if !permissive {
+				for ek in j.equi_keys {
+					pexpr, powned, pfold, pok := sql_expr_to_store_path(ek.right_expr, right_idx, alloc)
+					if !pok || powned || (len(pexpr) > 0 && pexpr[0] == '/') {
+						if powned { delete(pexpr, alloc) }
+						all_right_cols_valid = false
+						break
+					}
+					if _, aerr := append(&req_cols, query.Store_Join_Col_Req{name = pexpr, case_fold = pfold}); aerr != nil {
+						all_right_cols_valid = false
+						break
+					}
+				}
+			}
 			matched_handle: query.Store_Join_Index_Handle
 			matched_ek_idx := -1
-			for ek, eki in j.equi_keys {
-				pexpr, powned, pfold, pok := sql_expr_to_store_path(ek.right_expr, right_idx, alloc)
-				if !pok { continue }
-				hnd, hok := sp.find_index(sp.ctx, j.table.name, pexpr, pfold, false, .Sql)
-				if powned { delete(pexpr, alloc) }
-				if hok {
-					matched_handle = hnd
-					matched_ek_idx = eki
-					break
+			if all_right_cols_valid {
+				for ek, eki in j.equi_keys {
+					pexpr, powned, pfold, pok := sql_expr_to_store_path(ek.right_expr, right_idx, alloc)
+					if !pok { continue }
+					hnd, hok := sp.find_index(sp.ctx, j.table.name, pexpr, pfold, false, .Sql, permissive, req_cols[:])
+					if powned { delete(pexpr, alloc) }
+					if hok {
+						matched_handle = hnd
+						matched_ek_idx = eki
+						break
+					}
 				}
 			}
 			if matched_ek_idx >= 0 {
 				proj_cols, proj_owned := sql_slot_proj_cols(s, right_idx, alloc)
-				// Skip eager full-left pre-batch when an un-ordered LIMIT can short-circuit early.
+				// Skip eager full-left pre-batch when an un-ordered LIMIT, max_outputs, subquery/CTE,
+				// or potentially-erroring `pre_where`/left key expression could diverge from lazy row order.
 				short_circuit_limit := s.has_limit && len(s.order_by) == 0 && len(s.group_by) == 0 && !s.is_distinct && !s.has_aggregates && !s.has_windows
-				if ji == 0 && allow_left_swap && !short_circuit_limit {
+				must_lazy := s != run.prog.stmt || run.opts.max_outputs > 0 || short_circuit_limit || sql_expr_can_error(s.pre_where, permissive)
+				if !must_lazy {
+					for prev_i in 0 ..= matched_ek_idx {
+						if sql_expr_can_error(j.equi_keys[prev_i].left_expr, permissive) {
+							must_lazy = true
+							break
+						}
+					}
+				}
+				if ji == 0 && allow_left_swap && !must_lazy {
 					defer if proj_owned { delete(proj_cols, alloc) }
-					// Collect all non-null, non-NaN left probe keys (respecting `s.pre_where`).
+					// Collect all non-null, non-NaN left probe keys (respecting `s.pre_where` and earlier equi keys).
 					probe_keys := make([dynamic]query.Value, 0, len(left_slice), alloc)
 					defer {
 						for pk in probe_keys { query.release(h, pk) }
@@ -625,6 +713,18 @@ prepare_stmt_joins :: proc(
 							if !pok { return run.ec.end }
 							if tb != .True { continue }
 						}
+						skip_row := false
+						for prev_i in 0 ..< matched_ek_idx {
+							pv, pok := eval_operand_borrowed(&run.ec, j.equi_keys[prev_i].left_expr)
+							if !pok { return run.ec.end }
+							null_or_nan := is_sql_null(pv) || (query.type_of(pv) == .Number && query.is_nan_value(pv))
+							if pv.held { query.release(h, pv) }
+							if null_or_nan {
+								skip_row = true
+								break
+							}
+						}
+						if skip_row { continue }
 						kv, kok := eval_expr(&run.ec, ek.left_expr)
 						if !kok { return run.ec.end }
 						if is_sql_null(kv) || (query.type_of(kv) == .Number && query.is_nan_value(kv)) {

@@ -1893,7 +1893,9 @@ edit_doc_where_predicate_and_out_yaml_schema :: proc(t: ^testing.T) {
 		rcsv := invoke_str({"--from", "csv", "edit", `.a |= (tonumber | strflocaltime("%Y-%m-%d"))`}, "a\n1700000000\n"); defer run_out_destroy(&rcsv)
 		testing.expect(t, rcsv.code == 0 && strings.contains(rcsv.stdout, "2023-11-1"), rcsv.stdout)
 		ryc := invoke_str({"edit", "--from", "yaml", `.`}, "# comment only\n"); defer run_out_destroy(&ryc)
-		testing.expect(t, ryc.code == 0 && ryc.stdout == "", ryc.stdout)
+		testing.expect(t, ryc.code == 0 && ryc.stdout == "# comment only\n", ryc.stdout)
+		rye := invoke_str({"edit", "--from", "yaml", `.`}, ""); defer run_out_destroy(&rye)
+		testing.expect(t, rye.code == 0 && rye.stdout == "", rye.stdout)
 		yc_f := write_tmp_str(t, dir, "c.yaml", "# comment only\n"); defer delete(yc_f)
 		ryci := invoke({"edit", "-i", `.`, yc_f}); defer run_out_destroy(&ryci)
 		yc_after, _ := os.read_entire_file(yc_f, context.allocator); defer delete(yc_after)
@@ -2018,4 +2020,13 @@ edit_patch_error_uses_stury_prefix :: proc(t: ^testing.T) {
 	defer run_out_destroy(&r)
 	testing.expect_value(t, r.code, 5)
 	testing.expectf(t, strings.contains(r.stderr, "stury: patch error") && !strings.contains(r.stderr, "jq:"), "stderr=%q", r.stderr)
+}
+
+@(test)
+hcl_duplicate_key_error_omits_dups_hint :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	r := invoke_str({"--from", "hcl", `.`}, "a = 1\na = 2\n")
+	defer run_out_destroy(&r)
+	testing.expectf(t, r.code != 0, "expected error on duplicate HCL key, got code=%d stdout=%q", r.code, r.stdout)
+	testing.expectf(t, !strings.contains(r.stderr, "--dups"), "HCL duplicate-key error must not suggest --dups: stderr=%q", r.stderr)
 }

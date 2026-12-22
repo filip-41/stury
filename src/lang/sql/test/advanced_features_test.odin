@@ -423,5 +423,61 @@ sql_date_toolkit_intervals_and_temporal_compare :: proc(t: ^testing.T) {
 			doc = `[{}]`,
 			want = {`{"eq_ts":true,"lt_ts":true,"lt_lex":false}`},
 		},
+		// Standard SQL DATE / TIME / TIMESTAMP / TIMESTAMPTZ typed literals alongside DATE() calls and column names.
+		{
+			sql = `SELECT DATE '2020-01-01' AS d, TIMESTAMP '2020-01-01 10:00:00' AS t, TIMESTAMP '2020-01-01T10:00:00Z' AS tz, TIME '08:30:00' AS tm, TIMESTAMPTZ '2020-01-01 10:00:00' AS tz2, TIMESTAMP WITH TIME ZONE '2020-01-01 10:00:00' AS tz3, TIMESTAMP WITHOUT TIME ZONE '2020-01-01 10:00:00' AS nt, DATE '2020-01-01' + INTERVAL '1 day' AS d_next, DATE '2020-01-10' - DATE '2020-01-01' AS d_diff, DATE('2020-01-01T12:00:00Z') AS fn_d, date, timestamp FROM input`,
+			doc = `[{"date":"dcol","timestamp":"tcol"}]`,
+			want = {`{"d":"2020-01-01","t":"2020-01-01T10:00:00","tz":"2020-01-01T10:00:00Z","tm":"08:30:00","tz2":"2020-01-01T10:00:00Z","tz3":"2020-01-01T10:00:00Z","nt":"2020-01-01T10:00:00","d_next":"2020-01-02","d_diff":9,"fn_d":"2020-01-01","date":"dcol","timestamp":"tcol"}`},
+		},
+	})
+
+	for bad in ([?]string{
+		`SELECT DATE 'not-a-date'`,
+		`SELECT TIMESTAMP 'bogus'`,
+		`SELECT TIME '99:99:99'`,
+	}) {
+		p, cerr := sql.compile(bad)
+		testing.expectf(t, cerr.kind == .Syntax, "expected syntax error for %s, got %v", bad, cerr.kind)
+		if p != nil { sql.destroy_program(p) }
+	}
+}
+
+@(test)
+sql_filter_bare_column_and_pivot_filter :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	expect_sql_cases(t, []Sql_Case{
+		// Bare boolean and numeric column predicates inside aggregate FILTER.
+		{
+			sql  = `SELECT COUNT(*) FILTER (WHERE b) AS c FROM _`,
+			doc  = `[{"b":true},{"b":false}]`,
+			want = {`{"c":1}`},
+		},
+		{
+			sql  = `SELECT SUM(i) FILTER (WHERE b) AS s FROM _`,
+			doc  = `[{"b":true,"i":5},{"b":false,"i":7}]`,
+			want = {`{"s":5}`},
+		},
+		{
+			sql  = `SELECT COUNT(*) FILTER (WHERE i) AS c FROM _`,
+			doc  = `[{"i":5},{"i":0},{"i":7}]`,
+			want = {`{"c":2}`},
+		},
+		{
+			sql  = `SELECT COUNT(*) FILTER (WHERE i) OVER () AS c FROM _`,
+			doc  = `[{"i":5},{"i":0},{"i":7}]`,
+			want = {`{"c":2}`, `{"c":2}`, `{"c":2}`},
+		},
+		// PIVOT with FILTER resolves filter predicates and excludes filter columns from implicit GROUP BY.
+		{
+			sql  = `SELECT * FROM (SELECT s, i FROM _) PIVOT (SUM(i) FILTER (WHERE i > 0) FOR s IN ('a','b'))`,
+			doc  = `[{"s":"a","i":1},{"s":"a","i":2},{"s":"b","i":-1},{"s":"b","i":3}]`,
+			want = {`{"a":3,"b":3}`},
+		},
+		{
+			sql  = `SELECT * FROM (SELECT s, i, b FROM _) PIVOT (SUM(i) FILTER (WHERE b) FOR s IN ('a','b'))`,
+			doc  = `[{"s":"a","i":1,"b":true},{"s":"a","i":2,"b":false},{"s":"b","i":3,"b":true},{"s":"b","i":4,"b":false}]`,
+			want = {`{"a":1,"b":3}`},
+		},
 	})
 }

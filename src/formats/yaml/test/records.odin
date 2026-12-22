@@ -324,15 +324,19 @@ parallel_concatenated_streams_agree_with_serial :: proc(t: ^testing.T) {
 		testing.expect(t, bad_err != nil)
 	}
 
-	// 5. `records_validate` accepts YAML 1.2 complex collection keys (matching `yaml.validate`), while `records_scan` refuses them.
+	// 5. Both `records_validate` and `records_scan` refuse YAML complex collection keys consistently.
 	{
 		ck_src := transmute([]u8)string("? [a, b]\n: c\n---\n? {x: 1}\n: y\n")
 		rv := yaml.records_open(ck_src, .Concatenated)
 		defer tape.destroy(&rv)
 		recs: [8]tape.Record
 		testing.expect_value(t, yaml.records_validate(&rv, recs[:]), 0)
-		testing.expect(t, rv.err == nil)
-		testing.expect_value(t, rv.index, u64(2))
+		testing.expect_value(t, testkit.code_of(rv.err), "complex_key")
+
+		rn := yaml.records_open(ck_src, .Concatenated)
+		defer tape.destroy(&rn)
+		testing.expect_value(t, yaml.records_next(&rn, recs[:]), 0)
+		testing.expect_value(t, testkit.code_of(rn.err), "complex_key")
 
 		rs := yaml.records_open(ck_src, .Concatenated)
 		defer tape.destroy(&rs)

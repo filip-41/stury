@@ -1,5 +1,6 @@
 package capi_test
 
+import "base:intrinsics"
 import "core:c"
 import "core:strings"
 import "core:testing"
@@ -283,4 +284,388 @@ capi_store_memory_crud_index_search_and_query :: proc(t: ^testing.T) {
 	rp, rn := c_slice("people")
 	err = capi.stury_store_rm(a, store, rp, rn)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
+}
+
+@(test)
+capi_partial_recovery_toml_xml_schema_and_store_io_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a := test_arena(t)
+	defer capi.stury_arena_free(a)
+
+	// 1. Tight-budget `stury_partial_snapshot_json` failure must NOT corrupt `ps` — subsequent feeds & snapshots still work!
+	{
+		ps: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_JSON, nil, nil, &ps).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps)
+
+		st: capi.Partial_State_C
+		p1, n1 := c_slice(`{"a":1,"b":2,"c":3,`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps, p1, n1, false, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_INCOMPLETE)
+
+		// Force a tight node budget on snapshot build -> fails cleanly without destroying `ps.pieces` or setting `STURY_PARTIAL_ERROR`!
+		ps.base_opts.budget.nodes = 3
+		out_p: [^]u8
+		out_n: c.size_t
+		snap_err := capi.stury_partial_snapshot_json(a, ps, &out_p, &out_n)
+		testing.expect_value(t, snap_err.code, capi.Err_Code.Budget)
+
+		// Subsequent feed on the SAME `ps` handle still succeeds cleanly!
+		ps.base_opts.budget.nodes = 0
+		p2, n2 := c_slice(`"d":true}`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps, p2, n2, true, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_COMPLETE)
+		testing.expect_value(t, capi.stury_partial_snapshot_json(a, ps, &out_p, &out_n).code, capi.Err_Code.Ok)
+		testing.expect(t, strings.contains(string(out_p[:out_n]), `"d":true`))
+	}
+
+	// 2. TOML partial snapshot with `nan` and `inf` succeeds for both JSON and Doc snapshots on `is_last = true`.
+	{
+		ps_toml: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_TOML_1_0, nil, nil, &ps_toml).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps_toml)
+
+		st: capi.Partial_State_C
+		tp, tn := c_slice("x = nan\ny = inf\n")
+		testing.expect_value(t, capi.stury_partial_feed(a, ps_toml, tp, tn, true, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_COMPLETE)
+
+		out_p: [^]u8
+		out_n: c.size_t
+		testing.expect_value(t, capi.stury_partial_snapshot_json(a, ps_toml, &out_p, &out_n).code, capi.Err_Code.Ok)
+		testing.expect(t, strings.contains(string(out_p[:out_n]), `"x":null`))
+
+		tdoc: ^tape.Document
+		testing.expect_value(t, capi.stury_partial_snapshot_doc(a, ps_toml, &tdoc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(tdoc)
+	}
+
+	// 3. XML open-spine schema validation: defers missing required child while `<root>` is open, rejects closed invalid sibling eagerly.
+	{
+		xml_schema := `{"type":"object","required":["root"],"properties":{"root":{"type":"object","required":["a","b"],"properties":{"a":{"type":"object","required":["ok"]}}}}}`
+		xsc := test_schema_compile(t, a, xml_schema)
+		defer capi.stury_schema_free(xsc)
+
+		ps_xml: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_XML, xsc, nil, &ps_xml).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps_xml)
+
+		st: capi.Partial_State_C
+		xp, xn := c_slice("<root><a><ok>1</ok></a>")
+		testing.expect_value(t, capi.stury_partial_feed(a, ps_xml, xp, xn, false, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_INCOMPLETE)
+
+		xp2, xn2 := c_slice("<b>2</b></root>")
+		testing.expect_value(t, capi.stury_partial_feed(a, ps_xml, xp2, xn2, true, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_COMPLETE)
+	}
+
+	// 4. Schema `if`/`then`/`else` on an open object spine defers until the object closes.
+	{
+		cond_schema := `{"type":"object","if":{"properties":{"kind":{"const":"a"}},"required":["kind"]},"then":{"required":["payload"],"properties":{"payload":{"type":"string"}}}}`
+		sc := test_schema_compile(t, a, cond_schema)
+		defer capi.stury_schema_free(sc)
+
+		ps_if: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_JSON, sc, nil, &ps_if).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps_if)
+
+		st: capi.Partial_State_C
+		c1, n1 := c_slice(`{"kind":"a",`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps_if, c1, n1, false, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_INCOMPLETE)
+
+		c2, n2 := c_slice(`"payload":"ok"}`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps_if, c2, n2, true, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_COMPLETE)
+	}
+
+	// 5. `stury_store_query_json` rejects non-empty `file_opt` for SQL and `sq` with `STURY_ERR_INVALID_ARG`.
+	{
+		store: ^capi.Store_Handle
+		testing.expect_value(t, capi.stury_store_open_memory(a, &store).code, capi.Err_Code.Ok)
+		defer capi.stury_store_free(store)
+		up, un := c_slice("a.json")
+		udp, udn := c_slice(`[{"id":1}]`)
+		testing.expect_value(t, capi.stury_store_put(a, store, up, un, udp, udn, capi.STURY_FORMAT_JSON, "a", capi.STURY_STORE_KEEP_RAW_AUTO, nil).code, capi.Err_Code.Ok)
+
+		out_p: [^]u8
+		out_n: c.size_t
+		q1p, q1n := c_slice("SELECT 1")
+		testing.expect_value(t, capi.stury_store_query_json(a, store, q1p, q1n, capi.STURY_QUERY_SQL, "a", &out_p, &out_n).code, capi.Err_Code.Invalid_Arg)
+
+		q2p, q2n := c_slice("for x in sources.a { yield x }")
+		testing.expect_value(t, capi.stury_store_query_json(a, store, q2p, q2n, capi.STURY_QUERY_SQ, "a", &out_p, &out_n).code, capi.Err_Code.Invalid_Arg)
+	}
+}
+
+@(private = "file")
+build_tiny_dict_arrow_stream :: proc() -> []u8 {
+	// Minimal FlatBuffers encoder producing a valid dictionary-encoded Arrow IPC Stream:
+	// Schema: [{name="color", type=Utf8, dict_id=0, indexType=i8 signed}, {name="n", type=Int64}]
+	// Dict 0: ["red", "green"]
+	// Record: [{"color":"red","n":10},{"color":null,"n":20},{"color":"green","n":30}]
+	Fbb :: struct { buf: [dynamic]u8, head: int, slots: [dynamic]u32, obj_end: u32 }
+	init :: proc(b: ^Fbb) { b.buf = make([dynamic]u8, 256); b.head = 256 }
+	destroy :: proc(b: ^Fbb) { delete(b.buf); delete(b.slots); b^ = {} }
+	off :: proc(b: ^Fbb) -> u32 { return u32(len(b.buf) - b.head) }
+	prep :: proc(b: ^Fbb, align, extra: int) {
+		used := len(b.buf) - b.head
+		pad := (-(used + extra)) & (align - 1)
+		need := pad + extra
+		if b.head < need {
+			nl := len(b.buf) * 2
+			for nl - used < need { nl *= 2 }
+			nb := make([dynamic]u8, nl)
+			copy(nb[nl - used:], b.buf[b.head:])
+			delete(b.buf)
+			b.buf = nb
+			b.head = nl - used
+		}
+		b.head -= pad
+		for i in 0 ..< pad { b.buf[b.head + i] = 0 }
+	}
+	put :: proc(b: ^Fbb, v: $T) {
+		prep(b, size_of(T), size_of(T))
+		b.head -= size_of(T)
+		when T == u8 || T == i8 { b.buf[b.head] = u8(v) }
+		else when T == u16 || T == i16 { intrinsics.unaligned_store((^u16le)(&b.buf[b.head]), u16le(v)) }
+		else when T == u32 || T == i32 { intrinsics.unaligned_store((^u32le)(&b.buf[b.head]), u32le(v)) }
+		else when T == i64 { intrinsics.unaligned_store((^i64le)(&b.buf[b.head]), i64le(v)) }
+	}
+	str :: proc(b: ^Fbb, s: string) -> u32 {
+		put(b, u8(0)); prep(b, 4, len(s) + 4); b.head -= len(s); copy(b.buf[b.head:], s); put(b, u32(len(s))); return off(b)
+	}
+	start :: proc(b: ^Fbb, n: int) { resize(&b.slots, n); for i in 0 ..< n { b.slots[i] = 0 }; b.obj_end = off(b) }
+	slot :: proc(b: ^Fbb, s: int, v: $T, def: T = {}) {
+		if v == def { return }
+		when T == bool { put(b, u8(1 if v else 0)) } else { put(b, v) }
+		b.slots[s] = off(b)
+	}
+	slot_off :: proc(b: ^Fbb, s: int, o: u32) {
+		if o != 0 { prep(b, 4, 4); put(b, off(b) - o + 4); b.slots[s] = off(b) }
+	}
+	end :: proc(b: ^Fbb) -> u32 {
+		put(b, i32(0)); o := off(b); n := len(b.slots)
+		for n > 0 && b.slots[n - 1] == 0 { n -= 1 }
+		for i := n - 1; i >= 0; i -= 1 { put(b, u16(o - b.slots[i]) if b.slots[i] != 0 else 0) }
+		put(b, u16(o - b.obj_end)); put(b, u16((n + 2) * 2))
+		vt := off(b); intrinsics.unaligned_store((^i32le)(&b.buf[len(b.buf) - int(o)]), i32le(i32(vt) - i32(o)))
+		return o
+	}
+	finish :: proc(b: ^Fbb, root: u32) -> []u8 { prep(b, 4, 4); put(b, off(b) - root + 4); return b.buf[b.head:] }
+	emit_msg :: proc(dst: ^[dynamic]u8, fb, body: []u8) {
+		pm := (-len(fb)) & 7
+		hdr: [8]u8
+		intrinsics.unaligned_store((^u32le)(&hdr[0]), u32le(0xFFFFFFFF))
+		intrinsics.unaligned_store((^i32le)(&hdr[4]), i32le(i32(len(fb) + pm)))
+		append(dst, ..hdr[:]); append(dst, ..fb)
+		for _ in 0 ..< pm { append(dst, 0) }
+		if len(body) > 0 {
+			append(dst, ..body)
+			for _ in 0 ..< ((-len(body)) & 7) { append(dst, 0) }
+		}
+	}
+
+	out := make([dynamic]u8)
+	b: Fbb; init(&b); defer destroy(&b)
+
+	// 1. Schema message.
+	c_name := str(&b, "color")
+	start(&b, 0); utf8_t := end(&b)
+	start(&b, 2); slot(&b, 0, i32(8), i32(0)); slot(&b, 1, true, false); idx_t := end(&b)
+	start(&b, 4); slot(&b, 0, i64(0), i64(0)); slot_off(&b, 1, idx_t); dict_enc := end(&b)
+	start(&b, 7); slot_off(&b, 0, c_name); slot(&b, 1, true, false); slot(&b, 2, u8(5), u8(0)); slot_off(&b, 3, utf8_t); slot_off(&b, 4, dict_enc); f0 := end(&b)
+
+	n_name := str(&b, "n")
+	start(&b, 2); slot(&b, 0, i32(64), i32(0)); slot(&b, 1, true, false); int_t := end(&b)
+	start(&b, 7); slot_off(&b, 0, n_name); slot(&b, 2, u8(2), u8(0)); slot_off(&b, 3, int_t); f1 := end(&b)
+
+	prep(&b, 4, 12); put(&b, off(&b) - f1 + 4); put(&b, off(&b) - f0 + 4); put(&b, u32(2)); fvec := off(&b)
+	start(&b, 4); slot_off(&b, 1, fvec); sch := end(&b)
+	start(&b, 5); slot(&b, 0, i16(4), i16(0)); slot(&b, 1, u8(1), u8(0)); slot_off(&b, 2, sch); smsg := end(&b)
+	emit_msg(&out, finish(&b, smsg), nil)
+
+	// 2. DictionaryBatch message: ["red", "green"].
+	destroy(&b); init(&b)
+	dbody := make([dynamic]u8); defer delete(dbody)
+	doffs := transmute([12]u8)[3]i32le{0, 3, 8}
+	ddata := "redgreen"
+	append(&dbody, ..doffs[:])
+	for len(dbody) & 7 != 0 { append(&dbody, 0) }
+	ddata_off := i64(len(dbody))
+	append(&dbody, ..transmute([]u8)ddata)
+	for len(dbody) & 7 != 0 { append(&dbody, 0) }
+	prep(&b, 8, 48)
+	put(&b, i64(len(ddata))); put(&b, ddata_off)
+	put(&b, i64(len(doffs))); put(&b, i64(0))
+	put(&b, i64(0)); put(&b, i64(0))
+	put(&b, u32(3)); dboff := off(&b)
+	prep(&b, 8, 16); put(&b, i64(0)); put(&b, i64(2)); put(&b, u32(1)); dnoff := off(&b)
+	start(&b, 4); slot(&b, 0, i64(2), i64(0)); slot_off(&b, 1, dnoff); slot_off(&b, 2, dboff); drb := end(&b)
+	start(&b, 3); slot(&b, 0, i64(0), i64(0)); slot_off(&b, 1, drb); db := end(&b)
+	start(&b, 5); slot(&b, 0, i16(4), i16(0)); slot(&b, 1, u8(2), u8(0)); slot_off(&b, 2, db); slot(&b, 3, i64(len(dbody)), i64(0)); dmsg := end(&b)
+	emit_msg(&out, finish(&b, dmsg), dbody[:])
+
+	// 3. RecordBatch message: color=[0, null, 1], n=[10, 20, 30].
+	destroy(&b); init(&b)
+	rbody := make([dynamic]u8); defer delete(rbody)
+	append(&rbody, u8(0x05)) // bits 0 and 2 valid, bit 1 null
+	for len(rbody) & 7 != 0 { append(&rbody, 0) }
+	idx_off := i64(len(rbody))
+	append(&rbody, u8(0), u8(0), u8(1))
+	for len(rbody) & 7 != 0 { append(&rbody, 0) }
+	n_off := i64(len(rbody))
+	nvals := transmute([24]u8)[3]i64le{10, 20, 30}
+	append(&rbody, ..nvals[:])
+	prep(&b, 8, 64)
+	put(&b, i64(24)); put(&b, n_off)
+	put(&b, i64(0)); put(&b, i64(0))
+	put(&b, i64(3)); put(&b, idx_off)
+	put(&b, i64(1)); put(&b, i64(0))
+	put(&b, u32(4)); rboff := off(&b)
+	prep(&b, 8, 32)
+	put(&b, i64(0)); put(&b, i64(3))
+	put(&b, i64(1)); put(&b, i64(3))
+	put(&b, u32(2)); rnoff := off(&b)
+	start(&b, 4); slot(&b, 0, i64(3), i64(0)); slot_off(&b, 1, rnoff); slot_off(&b, 2, rboff); rb := end(&b)
+	start(&b, 5); slot(&b, 0, i16(4), i16(0)); slot(&b, 1, u8(3), u8(0)); slot_off(&b, 2, rb); slot(&b, 3, i64(len(rbody)), i64(0)); rmsg := end(&b)
+	emit_msg(&out, finish(&b, rmsg), rbody[:])
+
+	eos := [8]u8{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}
+	append(&out, ..eos[:])
+	return out[:]
+}
+
+@(test)
+capi_arrow_stream_open_dictionary_ipc :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a := test_arena(t)
+	defer capi.stury_arena_free(a)
+
+	ipc := build_tiny_dict_arrow_stream()
+	defer delete(ipc)
+
+	stream: engine.Arrow_Array_Stream
+	err := capi.stury_arrow_stream_open(a, raw_data(ipc), c.size_t(len(ipc)), capi.STURY_FORMAT_ARROW_STREAM, 0, nil, &stream)
+	testing.expect_value(t, err.code, capi.Err_Code.Ok)
+	defer capi.stury_arrow_stream_release(&stream)
+
+	sch: engine.Arrow_Schema
+	testing.expect_value(t, stream.get_schema(&stream, &sch), 0)
+	defer capi.stury_arrow_schema_release(&sch)
+	testing.expect_value(t, sch.n_children, i64(2))
+	testing.expect_value(t, string(sch.children[0].format), "u")
+
+	arr: engine.Arrow_Array
+	testing.expect_value(t, stream.get_next(&stream, &arr), 0)
+	testing.expect(t, arr.release != nil)
+	defer capi.stury_arrow_array_release(&arr)
+
+	doc: ^tape.Document
+	testing.expect_value(t, capi.stury_doc_from_arrow(a, &sch, &arr, &doc).code, capi.Err_Code.Ok)
+	defer capi.stury_doc_free(doc)
+	testing.expect_value(t, test_write(t, a, doc, capi.STURY_FORMAT_JSON), `[{"color":"red","n":10},{"color":null,"n":20},{"color":"green","n":30}]`)
+}
+
+@(test)
+capi_partial_then_else_and_snapshot_dups :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a := test_arena(t)
+	defer capi.stury_arena_free(a)
+
+	// 1. Properties literally named `"then"` or `"else"` must NOT be deferred on an open object.
+	{
+		sc := test_schema_compile(t, a, `{"type":"object","properties":{"then":{"type":"integer"},"else":{"type":"string"}}}`)
+		defer capi.stury_schema_free(sc)
+
+		for bad_chunk in ([2]string{`{"then":"not-an-int",`, `{"else":123,`}) {
+			ps: ^capi.Partial_Handle
+			testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_JSON, sc, nil, &ps).code, capi.Err_Code.Ok)
+			defer capi.stury_partial_free(ps)
+			st: capi.Partial_State_C
+			p, n := c_slice(bad_chunk)
+			err := capi.stury_partial_feed(a, ps, p, n, false, &st)
+			testing.expectf(t, err.code == .Schema_Invalid, "chunk %q expected Schema_Invalid, got %v", bad_chunk, err.code)
+			testing.expect_value(t, st.status, capi.STURY_PARTIAL_ERROR)
+		}
+	}
+
+	// 2. Closed array item `/0` failing `if`/`then` must fail immediately even while root `""` and `/1` are open.
+	{
+		sc := test_schema_compile(t, a, `{"type":"array","items":{"type":"object","if":{"properties":{"k":{"const":"a"}},"required":["k"]},"then":{"properties":{"v":{"type":"integer"}}}}}`)
+		defer capi.stury_schema_free(sc)
+
+		ps_bad: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_JSON, sc, nil, &ps_bad).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps_bad)
+		st: capi.Partial_State_C
+		bp, bn := c_slice(`[{"k":"a","v":"BAD"},{"k":"a"`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps_bad, bp, bn, false, &st).code, capi.Err_Code.Schema_Invalid)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_ERROR)
+
+		// While valid closed `/0` + open `/1` continues cleanly and completes.
+		ps_ok: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_JSON, sc, nil, &ps_ok).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps_ok)
+		p1, n1 := c_slice(`[{"k":"a","v":1},{"k":"a",`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps_ok, p1, n1, false, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_INCOMPLETE)
+		p2, n2 := c_slice(`"v":2}]`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps_ok, p2, n2, true, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_COMPLETE)
+	}
+
+	// 3. Closed nested object property failing `if`/`then` while root object is open must fail immediately.
+	{
+		sc := test_schema_compile(t, a, `{"type":"object","properties":{"sub":{"type":"object","if":{"properties":{"k":{"const":"a"}},"required":["k"]},"then":{"properties":{"v":{"type":"integer"}}}}}}`)
+		defer capi.stury_schema_free(sc)
+
+		ps: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_JSON, sc, nil, &ps).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps)
+		st: capi.Partial_State_C
+		p, n := c_slice(`{"sub":{"k":"a","v":"BAD"},"other":`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps, p, n, false, &st).code, capi.Err_Code.Schema_Invalid)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_ERROR)
+	}
+
+	// 4. Root-level `if`/`then`/`else` still defers while root is open even when `else` fails on a child property.
+	{
+		sc := test_schema_compile(t, a, `{"type":"object","if":{"required":["kind"]},"then":{"properties":{"v":{"type":"string"}}},"else":{"properties":{"v":{"type":"integer"}}}}`)
+		defer capi.stury_schema_free(sc)
+
+		ps: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_JSON, sc, nil, &ps).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps)
+		st: capi.Partial_State_C
+		p1, n1 := c_slice(`{"v":"hello",`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps, p1, n1, false, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_INCOMPLETE)
+		p2, n2 := c_slice(`"kind":1}`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps, p2, n2, true, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_COMPLETE)
+	}
+
+	// 5. `stury_partial_snapshot_doc` preserves `STURY_DUPS_FIRST` on cut partial documents.
+	{
+		bopts := capi.Build_Opts{dups_policy = capi.STURY_DUPS_FIRST}
+		ps: ^capi.Partial_Handle
+		testing.expect_value(t, capi.stury_partial_new(a, capi.STURY_FORMAT_JSON, nil, &bopts, &ps).code, capi.Err_Code.Ok)
+		defer capi.stury_partial_free(ps)
+
+		st: capi.Partial_State_C
+		p, n := c_slice(`{"a":1,"a":2,`)
+		testing.expect_value(t, capi.stury_partial_feed(a, ps, p, n, false, &st).code, capi.Err_Code.Ok)
+		testing.expect_value(t, st.status, capi.STURY_PARTIAL_INCOMPLETE)
+
+		snap_doc: ^tape.Document
+		testing.expect_value(t, capi.stury_partial_snapshot_doc(a, ps, &snap_doc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(snap_doc)
+
+		an, ap := tape.member(tape.Reader{doc = snap_doc}, tape.ROOT, "a")
+		testing.expect_value(t, ap, tape.Presence.Found)
+		num, nok := tape.node_number(snap_doc, an)
+		testing.expect(t, nok && num.kind == .Int && i64(num.bits) == 1)
+	}
 }

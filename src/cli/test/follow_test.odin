@@ -1035,3 +1035,28 @@ follow_multi_rotation_reopen_resilience_and_retired_prune :: proc(t: ^testing.T)
 	testing.expect(t, strings.count(out, "3\n") == 1, out)
 	testing.expect(t, strings.contains(err, "file replaced\n"), err)
 }
+
+@(test)
+follow_single_file_positional_arg :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	log_path := write_tmp_file(t, dir, "app.log", transmute([]u8)string("{\"level\":\"info\"}\n")); defer delete(log_path)
+
+	// Single existing file argument with `--follow` uses identity filter `.`.
+	code, out, err := run_follow_script(t, {"--follow", "-c", log_path}, log_path, {
+		{.Wait_Out, "{\"level\":\"info\"}\n", nil, 0},
+		{.Append, "{\"level\":\"warn\"}\n", nil, 0},
+		{.Wait_Out, "{\"level\":\"info\"}\n{\"level\":\"warn\"}\n", nil, 0},
+	})
+	defer { delete(out); delete(err) }
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, out, "{\"level\":\"info\"}\n{\"level\":\"warn\"}\n")
+
+	// Explicit filter plus file still selects `.level`.
+	code2, out2, err2 := run_follow_script(t, {"--follow", "-c", ".level", log_path}, log_path, {
+		{.Wait_Out, "\"info\"\n\"warn\"\n", nil, 0},
+	})
+	defer { delete(out2); delete(err2) }
+	testing.expect_value(t, code2, 0)
+	testing.expect_value(t, out2, "\"info\"\n\"warn\"\n")
+}

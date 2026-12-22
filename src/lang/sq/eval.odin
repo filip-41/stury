@@ -103,6 +103,9 @@ Eval_Ctx :: struct {
 
 	// Active source filename override while validating a `source` declaration.
 	cur_source_file: string,
+
+	// Cumulative PEG VM steps spent across `search()` calls when no explicit step budget is active.
+	peg_steps_used: u64,
 }
 
 @(private = "file")
@@ -1809,14 +1812,14 @@ eval_builtin_args :: proc(ctx: ^Eval_Ctx, e: ^Expr, out: []query.Value) -> query
 @(private)
 Seq_Agg_Sink :: struct {
 	ctx: ^Eval_Ctx,
-	acc: Alg_State,
+	acc: Sq_Agg_State,
 	op:  Agg_Op,
 }
 
 @(private)
 seq_agg_sink :: proc(raw: rawptr, v: query.Value) -> (bool, query.Status) {
 	sa := (^Seq_Agg_Sink)(raw)
-	if ust := alg_acc_update(sa.ctx, &sa.acc, v); ust != .Ok {
+	if ust := sq_agg_update(sa.ctx, &sa.acc, v); ust != .Ok {
 		return false, ust
 	}
 	#partial switch sa.op {
@@ -1833,15 +1836,13 @@ seq_agg_sink :: proc(raw: rawptr, v: query.Value) -> (bool, query.Status) {
 @(private)
 eval_stream_aggregate :: proc(ctx: ^Eval_Ctx, e: ^Expr, op: Agg_Op) -> (query.Value, query.Status) {
 	sa := Seq_Agg_Sink{ctx = ctx, op = op}
-	alg_acc_init(&sa.acc, op)
+	sq_agg_init(&sa.acc, op)
+	defer sq_agg_destroy(ctx.h, &sa.acc)
 	_, st := eval_seq_expr(ctx, e.args[0], seq_agg_sink, &sa)
 	if st != .Ok {
-		if sa.acc.has_value { query.release(ctx.h, sa.acc.best) }
 		return query.ABSENT, st
 	}
-	res, rst := alg_acc_value(ctx, &sa.acc)
-	if sa.acc.has_value { query.release(ctx.h, sa.acc.best) }
-	return res, rst
+	return sq_agg_value(ctx, &sa.acc)
 }
 
 @(private)

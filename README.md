@@ -72,8 +72,8 @@ grace         1         4
 | **7 composable query grammars** | Mix `jq`, SQL, [`sq`](docs/sq/README.md), JSONPath, XPath, CSS, and inline [`~peg`](docs/sq/peg.md) in one query | [Query & mix](#query-across-formats-and-mix-languages-in-one-query) |
 | **Lossless editing & 3-way merge** | Splices only changed bytes, leaving comments, formatting, and untouched Excel formulas alone; structural 3-way `stury merge` with Git driver support | [Edit & merge](#edit-configs-html-and-spreadsheets-without-wrecking-formatting) |
 | **Validation, diff & CI** | JSON Schema (4–2020-12), SQL DDL, XSD/DTD, `sq` rules, baselines, redaction, and SARIF | [CI & schemas](#catch-bad-configs-and-breaking-schema-changes-in-ci) |
-| **Streams & scale** | Streaming validation, partial scans, auto-threading, `--skip-bad`, `--repl`, and `stury serve` | [Logs & streams](#triage-broken-logs-and-process-large-streams-across-cores) |
-| **Embeddable library** | Modular Odin packages, C99/C++11 `libstury` ABI, and WebAssembly / WASI | [Library & C ABI](#library-c-abi-and-webassembly) |
+| **Streams, stores & scale** | Streaming validation, partial scans, auto-threading, `--skip-bad`, `--repl`, `stury serve`, and indexed `stury db` filestores | [Logs & streams](#triage-broken-logs-and-process-large-streams-across-cores) |
+| **Embeddable library** | Modular Odin packages, C99/C++11 `libstury` ABI (Arrow C Data/Stream, partial streaming, filestore), and WebAssembly / WASI | [Library & C ABI](#library-c-abi-and-webassembly) |
 
 ## Install
 
@@ -282,7 +282,7 @@ project/deploy/worker.yaml:{"image":"worker:2.0","replicas":0}
 
 Multi-record inputs (NDJSON, CSV, Parquet RowGroups, large arrays) and multi-file runs parallelize automatically with deterministic output order (`--threads N` overrides). Compressed inputs (`.gz`, `.zst` with optional `--zstd-dict`, `.zlib`, `.lz4`, `.bz2`, `.xz`) decompress on the fly within `--max-memory` (256 MiB default); `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16, UTF-32, Latin-1, and Windows-1252.
 
-For interactive and long-running workflows, `--repl` opens an interactive prompt (`:mode`, `:explain`, `:analyze`), `--follow` tails growing files, and `stury serve --socket PATH` / `--stdio` keeps compiled filters, schemas, and parsed documents warm over a Unix socket, Windows named pipe, or stdio. Cap untrusted inputs with `--max-memory`, `--max-depth`, `--max-nodes`, and `--max-steps`.
+For interactive and long-running workflows, `--repl` opens an interactive prompt (`:mode`, `:explain`, `:analyze`), `--follow` tails growing files, `stury serve --socket PATH` / `--stdio` keeps compiled filters, schemas, and parsed documents warm over a Unix socket, Windows named pipe, or stdio, and `stury db` maintains a directory-backed indexed multi-format filestore (`.stdb/`) with incremental directory `sync`/`export`, lossless edits, equality hash indexes accelerating SQL/`sq` joins, and store-wide UTF-8 trigram fuzzy `search` ([details](docs/cli.md#db)). Cap untrusted inputs with `--max-memory`, `--max-depth`, `--max-nodes`, and `--max-steps`.
 
 </details>
 
@@ -290,10 +290,10 @@ For interactive and long-running workflows, `--repl` opens an interactive prompt
 
 ## Formats
 
-All 14 data formats plus `.bstury` support strict `validate`, DOM `build`, `write`, `inspect`, and typed Odin `unmarshal`/`marshal`. Each lives in its own Odin package so you can import just what you need, or dispatch dynamically through `stury:stury`. Output-only renderers: `--to table` and `--to markdown`.
+All 16 data formats plus `.bstury` support strict `validate`, DOM `build`, `write`, `inspect`, and typed Odin `unmarshal`/`marshal`. Each lives in its own Odin package so you can import just what you need, or dispatch dynamically through `stury:stury`. Output-only renderers: `--to table` and `--to markdown`.
 
 <details>
-<summary>Full format matrix (14 data formats + native <code>.bstury</code>)</summary>
+<summary>Full format matrix (16 data formats + native <code>.bstury</code>)</summary>
 
 | Format (`package`) | Specs (`--from` / `--to`) | Facts | Edit | Scan / Parallel |
 | --- | --- | --- | --- | --- |
@@ -313,7 +313,7 @@ All 14 data formats plus `.bstury` support strict `validate`, DOM `build`, `writ
 | Arrow IPC (`stury:formats/arrow`) | `arrow` (file), `arrow:stream` | None | Rewrite only | Column-pruned scan; parallel batches |
 | Parquet (`stury:formats/parquet`) | `parquet` | Key-value metadata | Rewrite only | Column-pruned scan; parallel RowGroups |
 | Spreadsheets (`stury:formats/sheet`) | `xlsx`, `xlsm`, `ods` (`path#Sheet`, `#table:Name`, `#A1:D10`, `#name:Name`) | Formulas, comments, links, styles, merges, hidden flags | Surgical (values/rows/cols) or rewrite | Row scan |
-| Native `.bstury` (`stury:lib/core/bstury`) | `bstury` (`.bstury`, `--compress zstd`) | Semantic + fact round-trip across formats | Lossless (multi-doc) | O(1) multi-doc directory; zero-copy borrow |
+| Native `.bstury` (`stury:formats/bstury`) | `bstury` (`.bstury`, `--compress zstd`) | Semantic + fact round-trip across formats | Lossless (multi-doc) | O(1) multi-doc directory; zero-copy borrow |
 
 </details>
 
@@ -395,7 +395,7 @@ See [docs/guide.md](docs/guide.md) for cross-format `stury:stury` dispatch, loss
 <details>
 <summary><b>C99 / C++11 / Python <code>ctypes</code> (<code>libstury</code>) and WebAssembly</b></summary>
 
-`src/capi/stury.h` exposes a C99/C11/C++11 ABI with caller-owned arenas covering validation, conversion, lossless overlays, JSON Schema / DDL / XSD / DTD, jq/JSONPath/SQL/XPath queries, streaming HTML rewriting (`lol_html`-style), and Zstandard compression. Build the static archive (`make build-capi-static`) or shared library (`make build-capi-shared`) and link directly; Python uses `ctypes` against `libstury` ([docs/capi.md](docs/capi.md)):
+`src/capi/stury.h` exposes a C99/C11/C++11 ABI with caller-owned arenas covering validation, conversion, lossless overlays, JSON Schema / DDL / XSD / DTD, jq/JSONPath/SQL/XPath/`sq` queries, streaming HTML rewriting (`lol_html`-style), Zstandard compression, Apache Arrow C Data / C Stream Interface export and import, incremental partial-document streaming (`stury_partial_*`), and indexed multi-format filestore handles (`stury_store_*`). Build the static archive (`make build-capi-static`) or shared library (`make build-capi-shared`) and link directly; Python uses `ctypes` against `libstury` ([docs/capi.md](docs/capi.md)):
 
 ```sh
 make build-capi-static
@@ -463,7 +463,7 @@ jq 1.8.2's answers, messages, and exit codes are the baseline ([src/lang/jq/dive
 | [docs/cli.md](docs/cli.md) | CLI options, subcommands (`stury help [subcommand]`), formats, facts, `stury.toml`, `serve`, and differences from jq |
 | [docs/sq/README.md](docs/sq/README.md) | `sq` query, lossless `update`, `shape`, and declarative `check` language guide |
 | [docs/sq/peg.md](docs/sq/peg.md) | Inline `~peg` grammars for custom configs, diffs, and multi-line logs |
-| [docs/native.md](docs/native.md) | Native `.bstury` canonical binary container specification and `sq` overview |
+| [docs/native.md](docs/native.md) | Native `.bstury` binary container, `.stdb/` (`stury db`) wire format specification, and `sq` overview |
 | [docs/stury.1](docs/stury.1) | Unix manual page (`man ./docs/stury.1`) |
 | [docs/schema-conformance.md](docs/schema-conformance.md) | JSON-Schema-Test-Suite pass matrix (Drafts 4 to 2020-12) |
 | [docs/guide.md](docs/guide.md) | Odin library packages and APIs |

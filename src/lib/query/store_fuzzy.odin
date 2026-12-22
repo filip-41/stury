@@ -31,8 +31,7 @@ Store_Fuzzy_Match :: struct {
 	match_hi: int,
 }
 
-@(private = "file")
-fuzzy_is_sep :: proc(r: rune) -> bool {
+store_fuzzy_is_sep :: proc(r: rune) -> bool {
 	if r <= ' ' || unicode.is_space(r) {
 		return true
 	}
@@ -41,6 +40,11 @@ fuzzy_is_sep :: proc(r: rune) -> bool {
 		return true
 	}
 	return false
+}
+
+@(private = "file")
+fuzzy_is_sep :: #force_inline proc(r: rune) -> bool {
+	return store_fuzzy_is_sep(r)
 }
 
 @(private = "file")

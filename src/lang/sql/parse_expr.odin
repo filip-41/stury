@@ -1,6 +1,8 @@
 package sql
 
 import "core:strconv"
+import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 
 // Precedence-climbing expression parser: OR, AND, NOT, IS, comparisons/IN/BETWEEN/LIKE,
@@ -552,6 +554,9 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 				return parse_interval_literal(p)
 			}
 		}
+		if tlit, tok_lit := try_parse_typed_temporal_literal(p, tok, raw); tok_lit {
+			return tlit
+		}
 		if (ascii_eq_fold(raw, "ARRAY") || ascii_eq_fold(raw, "EXISTS")) && p_peek(p).kind == .LParen {
 			is_arr := ascii_eq_fold(raw, "ARRAY")
 			p_advance(p) // ARRAY / EXISTS
@@ -714,4 +719,119 @@ parse_interval_literal :: proc(p: ^Parser) -> ^Expr {
 		offset   = int(tok.lo),
 		interval = {amount = amount, unit = unit},
 	})
+}
+
+@(private = "file")
+try_parse_typed_temporal_literal :: proc(p: ^Parser, tok: Token, raw: string) -> (^Expr, bool) {
+	ct: Cast_Type
+	matched := false
+	is_ts_tz_candidate := false
+	switch {
+	case ascii_eq_fold(raw, "DATE"):
+		ct, matched = .Date, true
+	case ascii_eq_fold(raw, "TIME"):
+		ct, matched = .Time, true
+	case ascii_eq_fold(raw, "TIMESTAMPTZ"):
+		ct, matched = .Timestamp_Tz, true
+	case ascii_eq_fold(raw, "TIMESTAMP"):
+		ct, matched, is_ts_tz_candidate = .Timestamp, true, true
+	}
+	if !matched {
+		return nil, false
+	}
+	pk := p_peek(p)
+	if pk.kind == .String {
+		p_advance(p)
+		return finish_typed_temporal_literal(p, tok, ct), true
+	}
+	if is_ts_tz_candidate && pk.kind == .Ident {
+		pkr := token_raw(p.src, pk)
+		if ascii_eq_fold(pkr, "WITH") || ascii_eq_fold(pkr, "WITHOUT") {
+			saved_lex := p.lex
+			saved_cur := p.cur
+			saved_peek := p.peek
+			saved_has_peek := p.has_peek
+			with_tz := ascii_eq_fold(pkr, "WITH")
+			p_advance(p) // TIMESTAMP
+			p_advance(p) // WITH / WITHOUT
+			if p.cur.kind == .Ident && ascii_eq_fold(token_raw(p.src, p.cur), "TIME") {
+				p_advance(p)
+				if p.cur.kind == .Ident && ascii_eq_fold(token_raw(p.src, p.cur), "ZONE") {
+					p_advance(p)
+					if p.cur.kind == .String {
+						return finish_typed_temporal_literal(p, tok, .Timestamp_Tz if with_tz else .Timestamp), true
+					}
+				}
+			}
+			p.lex = saved_lex
+			p.cur = saved_cur
+			p.peek = saved_peek
+			p.has_peek = saved_has_peek
+		}
+	}
+	return nil, false
+}
+
+@(private = "file")
+finish_typed_temporal_literal :: proc(p: ^Parser, kw_tok: Token, ct: Cast_Type) -> ^Expr {
+	stok := p_advance(p)
+	s, err := decode_quoted_owned(p.src, stok, p.alloc)
+	if err != nil {
+		p_fail(p, .Memory, "out of memory", stok)
+		return nil
+	}
+	trimmed := strings.trim_space(s)
+	valid := false
+	#partial switch ct {
+	case .Date:
+		days, consumed, dok := spell.parse_date_days_prefix(trimmed)
+		if dok && (consumed == len(trimmed) || trimmed[consumed] == 'T' || trimmed[consumed] == 't' || trimmed[consumed] == ' ') {
+			ts_ok := true
+			if consumed < len(trimmed) {
+				_, _, ts_ok = spell.parse_timestamp(trimmed, 6)
+			}
+			dbuf: [32]u8
+			_, fok := spell.format_date_days(days, dbuf[:])
+			valid = ts_ok && fok
+		}
+	case .Time:
+		tv, _, tok := spell.parse_time_of_day(trimmed, 6)
+		if tok {
+			tbuf: [32]u8
+			_, fok := spell.format_time_of_day(tv, 6, false, tbuf[:])
+			valid = fok
+		}
+	case .Timestamp, .Timestamp_Tz:
+		ts, has_off, tok := spell.parse_timestamp(trimmed, 6)
+		if !tok {
+			if days, dok := spell.parse_date_days(trimmed); dok {
+				MAX_DAY :: max(i64) / 86_400_000_000
+				MIN_DAY :: min(i64) / 86_400_000_000
+				if days >= MIN_DAY && days <= MAX_DAY {
+					ts = days * 86_400_000_000
+					has_off = ct == .Timestamp_Tz
+					tok = true
+				}
+			}
+		}
+		if tok {
+			tsbuf: [64]u8
+			_, fok := spell.format_timestamp(ts, 6, ct == .Timestamp_Tz || has_off, tsbuf[:])
+			valid = fok
+		}
+	}
+	if !valid {
+		msg := "invalid DATE literal"
+		#partial switch ct {
+		case .Time:                     msg = "invalid TIME literal"
+		case .Timestamp, .Timestamp_Tz: msg = "invalid TIMESTAMP literal"
+		}
+		p_fail(p, .Syntax, msg, stok)
+		return nil
+	}
+	lit := p_new_expr(p, {kind = .Literal, offset = int(stok.lo), literal = query.text_borrowed(s)})
+	if p.err.kind != .None {
+		return nil
+	}
+	return p_new_expr(p, {kind = .Cast, offset = int(kw_tok.lo), a = lit, cast_type = ct})
 }

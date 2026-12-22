@@ -174,6 +174,9 @@ emit_json_reflow :: proc(cx: ^Json_Compose_Cx, h: edit.Handle, n: ^edit.Edit_Nod
 	if reemit_outer && len(n.facts) > 0 {
 		emit_json_facts(cx, h, n, skip_foot = true, skip_span = {c_lo, c_hi}) or_return
 	}
+	if len(n.facts) > 0 {
+		strip_post_root_foot_comments(cx, n, {c_lo, c_hi}, drop_prior = !reemit_outer) or_return
+	}
 	return nil
 }
 

@@ -351,11 +351,9 @@ pivot_update_cell_aggs :: proc(
 	for ai in 0 ..< n_aggs {
 		acc := &aggs[matched_pi * n_aggs + ai]
 		if acc.spec.filter != nil {
-			fv, fok := eval_expr(&run.ec, acc.spec.filter)
+			tb, fok := eval_predicate(&run.ec, acc.spec.filter)
 			if !fok { return run.ec.end }
-			keep := fv.kind == .True
-			query.release(h, fv)
-			if !keep { continue }
+			if tb != .True { continue }
 		}
 		if acc.spec.kind == .Count_Star {
 			if uend := update_agg_acc(run, acc, query.ABSENT, query.ABSENT); uend != .Done {

@@ -939,9 +939,12 @@ typedef struct stury_partial_state {
 /*
  * Creates an incremental partial-document decoder for a piece-capable format
  * (`JSON`, `JSONC`, `JSON5`, `TOML_1_0`, `TOML_1_1`, `XML`, `HTML`, `HTML_FRAGMENT`,
- * `CSV`, `TSV`, `PLAIN`). Optional `schema_opt` (borrowed until `stury_partial_free`)
- * enables open-spine schema validation. Internal buffer is bounded by `opts_opt->budget.memory`
- * (default 64 MiB). `stury_partial_t` is not thread-safe: serialize all calls on a given handle.
+ * `CSV`, `TSV`, `PLAIN`). JSON, JSONC, JSON5, XML, and DSV (`CSV`, `TSV`, `PLAIN`)
+ * emit incremental snapshots mid-stream; `TOML_1_0`, `TOML_1_1`, `HTML`, and
+ * `HTML_FRAGMENT` emit snapshots upon `is_last = true`. Optional `schema_opt`
+ * (borrowed until `stury_partial_free`) enables open-spine schema validation.
+ * Internal buffer is bounded by `opts_opt->budget.memory` (default 64 MiB).
+ * `stury_partial_t` is not thread-safe: serialize all calls on a given handle.
  */
 STURY_API stury_err_t stury_partial_new(
     stury_arena_t            *a,
@@ -1078,6 +1081,8 @@ typedef struct stury_store_io {
         stury_store_dir_emit_fn  emit_fn,
         void                    *emit_ctx
     );
+    /* Reports metadata for `rel_path`. Missing paths may return either `STURY_STORE_IO_OK`
+     * with `out_stat->exists = 0` or `STURY_STORE_IO_NOT_FOUND` (both are accepted). */
     stury_store_io_err_t (*stat_path)(
         void               *ctx,
         const char         *rel_path,
@@ -1226,6 +1231,12 @@ STURY_API stury_err_t stury_store_search_json(
     size_t                     *out_len
 );
 
+/*
+ * Evaluates a `STURY_QUERY_SQL`, `STURY_QUERY_SQ`, or `STURY_QUERY_JQ` query over `store` and
+ * writes a JSON array of result values into `a` (arena-owned).
+ * `file_opt` (path or alias) is valid ONLY for `STURY_QUERY_JQ` (passing a non-empty `file_opt`
+ * with `STURY_QUERY_SQL` or `STURY_QUERY_SQ` fails with `STURY_ERR_INVALID_ARG`).
+ */
 STURY_API stury_err_t stury_store_query_json(
     stury_arena_t      *a,
     stury_store_t      *store,

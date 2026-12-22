@@ -561,7 +561,7 @@ cell_slab_bytes :: #force_inline proc "contextless" (c: Cell) -> u64 {
 	switch c.kind {
 	case .Empty, .Bool:
 		return 0
-	case .Int, .Float:
+	case .Int, .Uint, .Float:
 		return 8
 	case .String:
 		return u64(c.val.str.n)

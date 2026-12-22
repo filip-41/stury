@@ -98,6 +98,7 @@ db_emit_structured_json :: proc(
 
 @(private = "file", optimization_mode = "favor_size")
 db_read_input_bytes :: proc(
+	action: string,
 	src_path: string,
 	stdin_override: Maybe([]u8),
 	stderr_w: io.Writer,
@@ -109,14 +110,14 @@ db_read_input_bytes :: proc(
 		}
 		raw, rerr := os.read_entire_file_from_file(os.stdin, alloc)
 		if rerr != nil {
-			fmt.wprintf(stderr_w, "stury: db put: failed to read stdin: %s\n", format_os_error(rerr))
+			fmt.wprintf(stderr_w, "stury: db %s: failed to read stdin: %s\n", action, format_os_error(rerr))
 			return nil, false, false
 		}
 		return raw, true, true
 	}
 	raw, rerr := os.read_entire_file_from_path(src_path, alloc)
 	if rerr != nil {
-		fmt.wprintf(stderr_w, "stury: db put: cannot read %s: %s\n", src_path, format_os_error(rerr))
+		fmt.wprintf(stderr_w, "stury: db %s: cannot read %s: %s\n", action, src_path, format_os_error(rerr))
 		return nil, false, false
 	}
 	return raw, true, true
@@ -168,7 +169,7 @@ run_db :: proc(
 
 		logical_path := o.files[1]
 		input_arg := o.files[2] if len(o.files) >= 3 else "-"
-		raw, owned, ok := db_read_input_bytes(input_arg, stdin_override, stderr_w, alloc)
+		raw, owned, ok := db_read_input_bytes("put", input_arg, stdin_override, stderr_w, alloc)
 		if !ok {
 			return EXIT_USAGE
 		}
@@ -187,6 +188,16 @@ run_db :: proc(
 			dups        = o.dups,
 			budget      = o.budget,
 		}
+		// Fall back to `input_arg` extension for format detection when `logical_path` has no known extension.
+		if !o.has_from && input_arg != "" && input_arg != "-" {
+			if _, _, lok := engine.format_of_path(logical_path); !lok {
+				if ife, ifr, iok := engine.format_of_path(input_arg); iok {
+					popts.spec = ife.spec
+					popts.framing = ifr
+					popts.has_framing = true
+				}
+			}
+		}
 		_, perr := stury.store_put(&store, logical_path, raw, popts)
 		if perr.kind != .None {
 			defer stury.store_error_destroy(&perr)
@@ -200,15 +211,18 @@ run_db :: proc(
 		defer stury.store_close(&store)
 
 		ref := o.files[1]
-		layout_used := o.compact || o.indent_set || o.tab || o.sort_keys || o.ascii
-		if o.to_render != .None || o.to_jcs || (o.has_to && layout_used) {
-			json_bytes, gerr := stury.store_get(&store, ref, engine.spec_of_id(.Json), alloc, o.budget)
-			if gerr.kind != .None {
-				defer stury.store_error_destroy(&gerr)
-				return db_report_err(stderr_w, "get", &gerr)
+		if o.to_render != .None {
+			rmode := engine.Render_Mode.Table if o.to_render == .Table else engine.Render_Mode.Markdown
+			rendered, rerr := stury.store_render_entry(&store, ref, rmode, cli_render_opts(o), alloc, o.budget)
+			if rerr.kind != .None {
+				defer stury.store_error_destroy(&rerr)
+				return db_report_err(stderr_w, "get", &rerr)
 			}
-			defer delete(json_bytes, alloc)
-			return db_emit_structured_json(o, json_bytes, ref, &osink, stderr_w, alloc)
+			defer delete(rendered, alloc)
+			if !out_stream_bytes(&osink, rendered) {
+				return report_stdout_error(stderr_w, osink.io_err)
+			}
+			return db_flush_stdout(&osink, stderr_w)
 		}
 
 		// Guard binary output to a TTY when retrieving in native origin format (no `--to`).
@@ -225,20 +239,28 @@ run_db :: proc(
 			}
 		}
 
-		to_sp := o.to_spec if o.has_to else nil
-		data, gerr := stury.store_get(&store, ref, to_sp, alloc, o.budget)
-		if gerr.kind != .None {
-			defer stury.store_error_destroy(&gerr)
-			return db_report_err(stderr_w, "get", &gerr)
+		data: []u8
+		gerr: stury.Store_Error
+		add_nl := false
+		if o.has_to {
+			wopts := make_write_opts(o, o.to_spec, o.indent)
+			data, gerr = stury.store_get_formatted(&store, ref, o.to_spec, wopts, alloc, o.budget)
+			if gerr.kind != .None {
+				defer stury.store_error_destroy(&gerr)
+				return db_report_err(stderr_w, "get", &gerr)
+			}
+			if te, ok := engine.entry_of_spec(o.to_spec); ok && !te.binary && !o.to_jcs && wopts.framing == .None {
+				add_nl = len(data) > 0 && data[len(data) - 1] != '\n'
+			}
+		} else {
+			data, gerr = stury.store_get(&store, ref, nil, alloc, o.budget)
+			if gerr.kind != .None {
+				defer stury.store_error_destroy(&gerr)
+				return db_report_err(stderr_w, "get", &gerr)
+			}
 		}
 		defer delete(data, alloc)
 
-		add_nl := false
-		if o.has_to {
-			if te, ok := engine.entry_of_spec(o.to_spec); ok && !te.binary {
-				add_nl = true
-			}
-		}
 		wrote := out_stream_bytes_nl(&osink, data) if add_nl else out_stream_bytes(&osink, data)
 		if !wrote {
 			return report_stdout_error(stderr_w, osink.io_err)
@@ -251,7 +273,17 @@ run_db :: proc(
 		defer stury.store_close(&store)
 
 		ref := o.files[1]
-		expr := o.files[2]
+		expr_arg := o.files[2]
+		expr := expr_arg
+		expr_owned := false
+		if o.from_file {
+			raw, owned, ok := db_read_input_bytes("edit", expr_arg, stdin_override, stderr_w, alloc)
+			if !ok { return EXIT_USAGE }
+			expr = string(raw)
+			expr_owned = owned
+		}
+		defer if expr_owned { delete(expr, alloc) }
+
 		eerr := stury.store_edit(&store, ref, expr, {is_sq = o.sq, budget = o.budget})
 		if eerr.kind != .None {
 			defer stury.store_error_destroy(&eerr)
@@ -352,7 +384,7 @@ run_db :: proc(
 		return run_db_index(o, vtable, store_dir, &osink, stderr_w, alloc)
 
 	case .Query:
-		return run_db_query(o, vtable, store_dir, &osink, stderr_w, alloc)
+		return run_db_query(o, stdin_override, vtable, store_dir, &osink, stderr_w, alloc)
 
 	case .Search:
 		return run_db_search(o, vtable, store_dir, &osink, stderr_w, alloc)
@@ -490,7 +522,7 @@ run_db_sync :: proc(
 	defer stury.store_close(&store)
 
 	roots := [1]string{sync_dir}
-	wr := walk_paths(roots[:], o.globs[:], false, nil, .Single, !o.no_ignore, alloc)
+	wr := walk_paths(roots[:], o.globs[:], false, nil, .Single, !o.no_ignore, alloc, cfg = o.project_config)
 	defer walk_result_destroy(&wr)
 
 	if len(wr.unlisted) > 0 {
@@ -785,27 +817,44 @@ run_db_index :: proc(
 }
 
 @(private = "file")
+Db_Query_Collect :: enum u8 {
+	Stream_Json,
+	Array_Wrap,
+	Per_Doc,
+}
+
+@(private = "file")
 Db_Query_Sink :: struct {
-	osink:         ^Out_Stream,
-	collect_array: bool,
-	raw_output:    bool,
-	seq_prefix:    bool,
-	buf:           [dynamic]u8,
-	count:         u64,
-	write_failed:  bool,
-	alloc:         runtime.Allocator,
+	osink:        ^Out_Stream,
+	mode:         Db_Query_Collect,
+	raw_output:   bool,
+	seq_prefix:   bool,
+	buf:          [dynamic]u8,
+	item_ranges:  [dynamic][2]int,
+	count:        u64,
+	write_failed: bool,
+	alloc:        runtime.Allocator,
 }
 
 @(private = "file", optimization_mode = "favor_size")
 db_query_emit :: proc(ctx_raw: rawptr, json_bytes: []u8) -> bool {
 	s := (^Db_Query_Sink)(ctx_raw)
-	if s.collect_array {
+	switch s.mode {
+	case .Array_Wrap:
 		if s.count > 0 {
 			append(&s.buf, ',')
 		}
 		append(&s.buf, ..json_bytes)
 		s.count += 1
 		return true
+	case .Per_Doc:
+		lo := len(s.buf)
+		append(&s.buf, ..json_bytes)
+		hi := len(s.buf)
+		append(&s.item_ranges, [2]int{lo, hi})
+		s.count += 1
+		return true
+	case .Stream_Json:
 	}
 	if s.seq_prefix {
 		rs := [1]u8{0x1e}
@@ -842,8 +891,23 @@ db_query_emit :: proc(ctx_raw: rawptr, json_bytes: []u8) -> bool {
 }
 
 @(private = "file", optimization_mode = "favor_size")
+db_query_allows_multi_doc :: proc "contextless" (o: ^Options, te: engine.Format_Entry) -> bool {
+	if o.to_jcs {
+		return false
+	}
+	#partial switch te.family {
+	case .Yaml, .Cbor, .Msgpack, .Bstury:
+		return true
+	case .Json:
+		return true
+	}
+	return false
+}
+
+@(private = "file", optimization_mode = "favor_size")
 run_db_query :: proc(
 	o: ^Options,
+	stdin_override: Maybe([]u8),
 	vtable: tape.Store_IO,
 	store_dir: string,
 	osink: ^Out_Stream,
@@ -854,14 +918,39 @@ run_db_query :: proc(
 	if !ok_s { return code }
 	defer stury.store_close(&store)
 
-	query_src := o.files[1]
-	is_json_stream := o.has_to && o.to_render == .None && !o.to_jcs && o.to_spec == engine.spec_of_id(.Json) && (o.to_framing == .Lines || o.to_framing == .Seq)
-	collect_array := o.to_render != .None || o.to_jcs || (o.has_to && !is_json_stream && !o.raw)
-	is_seq := is_json_stream && o.to_framing == .Seq
-	is_framed_stream := is_json_stream
+	query_arg := o.files[1]
+	query_src := query_arg
+	query_owned := false
+	if o.from_file {
+		raw, owned, ok := db_read_input_bytes("query", query_arg, stdin_override, stderr_w, alloc)
+		if !ok { return EXIT_USAGE }
+		query_src = string(raw)
+		query_owned = owned
+	}
+	defer if query_owned { delete(query_src, alloc) }
+
+	to_e: engine.Format_Entry
+	has_to_e := false
+	if o.has_to && o.to_render == .None {
+		to_e, has_to_e = engine.entry_of_spec(o.to_spec)
+	}
+
+	is_plain_json_stream := (!o.has_to && o.to_render == .None) ||
+		(o.has_to && o.to_render == .None && !o.to_jcs && o.to_spec == engine.spec_of_id(.Json))
+	is_tabular_target := o.to_render != .None || (has_to_e && to_e.tabular)
+
+	mode := Db_Query_Collect.Stream_Json
+	if is_tabular_target {
+		mode = .Array_Wrap
+	} else if !is_plain_json_stream {
+		mode = .Per_Doc
+	}
+
+	is_framed_stream := is_plain_json_stream && o.has_to && (o.to_framing == .Lines || o.to_framing == .Seq)
+	is_seq := is_framed_stream && o.to_framing == .Seq
 
 	qjson := query.Json_Options{}
-	if !collect_array {
+	if mode == .Stream_Json {
 		qjson = {
 			indent    = 0 if (o.compact || is_framed_stream) else int(max(o.indent, 0)),
 			tab       = o.tab && !o.compact && !is_framed_stream,
@@ -871,15 +960,17 @@ run_db_query :: proc(
 	}
 
 	sink := Db_Query_Sink {
-		osink         = osink,
-		collect_array = collect_array,
-		raw_output    = o.raw,
-		seq_prefix    = is_seq,
-		alloc         = alloc,
+		osink      = osink,
+		mode       = mode,
+		raw_output = o.raw,
+		seq_prefix = is_seq,
+		alloc      = alloc,
 	}
 	sink.buf.allocator = alloc
+	sink.item_ranges.allocator = alloc
 	defer delete(sink.buf)
-	if collect_array {
+	defer delete(sink.item_ranges)
+	if mode == .Array_Wrap {
 		append(&sink.buf, '[')
 	}
 
@@ -909,9 +1000,92 @@ run_db_query :: proc(
 		return db_report_err(stderr_w, "query", &qerr)
 	}
 
-	if collect_array {
+	if mode == .Array_Wrap {
 		append(&sink.buf, ']')
 		return db_emit_structured_json(o, sink.buf[:], store_dir, osink, stderr_w, alloc)
+	}
+	if mode == .Per_Doc {
+		fmt_label := "json:jcs" if o.to_jcs else (to_e.name if has_to_e else "target format")
+		multi_ok := has_to_e && db_query_allows_multi_doc(o, to_e)
+		if sink.count == 0 {
+			if !multi_ok || (has_to_e && to_e.family == .Bstury) {
+				if has_to_e && to_e.family == .Bstury {
+					fmt.wprintf(stderr_w, "stury: db query: --to %s requires at least 1 output value (got 0)\n", fmt_label)
+				} else {
+					fmt.wprintf(stderr_w, "stury: db query: --to %s requires exactly 1 output value (got 0)\n", fmt_label)
+				}
+				return EXIT_RUNTIME
+			}
+			return db_flush_stdout(osink, stderr_w)
+		}
+		if sink.count == 1 {
+			r0 := sink.item_ranges[0]
+			return db_emit_structured_json(o, sink.buf[r0[0]:r0[1]], store_dir, osink, stderr_w, alloc)
+		}
+		if !multi_ok {
+			fmt.wprintf(stderr_w, "stury: db query: --to %s requires a single output value (got %d)\n", fmt_label, sink.count)
+			return EXIT_RUNTIME
+		}
+		// Multi-document output (YAML `---`, CBOR/MessagePack concatenated, JSONC/JSON5 lines, .bstury stream).
+		json_sp := engine.spec_of_id(.Json)
+		if to_e.family == .Bstury {
+			docs := make([dynamic]tape.Document, 0, len(sink.item_ranges), alloc)
+			defer {
+				for &d in docs { tape.destroy_document(&d) }
+				delete(docs)
+			}
+			for r in sink.item_ranges {
+				doc, berr := engine.build(sink.buf[r[0]:r[1]], json_sp, {}, alloc)
+				if berr != nil {
+					_ = print_tape_error(stderr_w, store_dir, berr, sink.buf[r[0]:r[1]], json_sp)
+					return EXIT_RUNTIME
+				}
+				append(&docs, doc)
+			}
+			blob, serr := engine.bstury_save_documents(docs[:], {compression = .Zstd, preserve_styles = true}, alloc)
+			if serr.kind != .None {
+				fmt.wprintln(stderr_w, "stury: db query: failed to encode .bstury output")
+				return EXIT_RUNTIME
+			}
+			defer delete(blob, alloc)
+			if !out_stream_bytes(osink, blob) {
+				return report_stdout_error(stderr_w, osink.io_err)
+			}
+			return db_flush_stdout(osink, stderr_w)
+		}
+		wopts := make_write_opts(o, o.to_spec, o.indent)
+		for r, idx in sink.item_ranges {
+			item_bytes := sink.buf[r[0]:r[1]]
+			doc, berr := engine.build(item_bytes, json_sp, {}, alloc)
+			if berr != nil {
+				_ = print_tape_error(stderr_w, store_dir, berr, item_bytes, json_sp)
+				return EXIT_RUNTIME
+			}
+			part, _, werr := engine.write(&doc, o.to_spec, wopts, alloc)
+			if werr != nil {
+				code_w := report_format_error(werr, store_dir, item_bytes, json_sp, osink, stderr_w, alloc, ref_doc = &doc)
+				tape.destroy_document(&doc)
+				return code_w
+			}
+			tape.destroy_document(&doc)
+			if to_e.family == .Yaml && idx > 0 {
+				starts_hdr := (len(part) >= 1 && part[0] == '%') ||
+					(len(part) >= 3 && part[0] == '-' && part[1] == '-' && part[2] == '-' &&
+						(len(part) == 3 || part[3] == ' ' || part[3] == '\t' || part[3] == '\n' || part[3] == '\r'))
+				if !starts_hdr {
+					if !out_stream_bytes(osink, transmute([]u8)string("---\n")) {
+						delete(part, alloc)
+						return report_stdout_error(stderr_w, osink.io_err)
+					}
+				}
+			}
+			wrote := out_stream_bytes(osink, part) if to_e.binary else out_stream_bytes_nl(osink, part)
+			delete(part, alloc)
+			if !wrote {
+				return report_stdout_error(stderr_w, osink.io_err)
+			}
+		}
+		return db_flush_stdout(osink, stderr_w)
 	}
 	return db_flush_stdout(osink, stderr_w)
 }

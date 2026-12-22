@@ -30,6 +30,11 @@ cell_to_node_slab :: #force_inline proc "contextless" (wb: ^Parsed_Workbook, cel
 		intrinsics.unaligned_store((^i64le)(raw_data(slab)[lo:]), i64le(cell.val.i))
 		pos^ = lo + 8
 		return {lo = lo, n = 8, kind = .Number, role = .Value, spelling = NUM_I64}
+	case .Uint:
+		lo := pos^
+		intrinsics.unaligned_store((^u64le)(raw_data(slab)[lo:]), u64le(cell.val.u))
+		pos^ = lo + 8
+		return {lo = lo, n = 8, kind = .Number, role = .Value, spelling = NUM_U64}
 	case .Float:
 		lo := pos^
 		intrinsics.unaligned_store((^u64le)(raw_data(slab)[lo:]), u64le(transmute(u64)cell.val.f))

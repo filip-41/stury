@@ -163,7 +163,7 @@ validate_stream_from :: proc "contextless" (src: []u8, lo, steps: u64, $S: Spec,
 	sink_data: rawptr = &w when LAX else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	init_parser_opts(&w.p, src, lo, opts, scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], S == .Yaml_Merge && sink != nil, true, LAX, S == .Yaml_Merge && sink != nil)
+	init_parser_opts(&w.p, src, lo, opts, scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], S == .Yaml_Merge && sink != nil, false, LAX, S == .Yaml_Merge && sink != nil)
 	defer parser_destroy(&w.p)
 	for w.p.pos < u64(len(src)) {
 		found, ok := read_document(&w.p)

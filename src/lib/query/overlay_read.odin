@@ -141,6 +141,29 @@ overlay_as_f64 :: #force_no_inline proc(v: Value) -> f64 {
 }
 
 @(private, cold)
+overlay_as_exact_i64 :: #force_no_inline proc(v: Value) -> (i64, bool) {
+	ob, _, n, ok := resolve_overlay(v)
+	if !ok { return 0, false }
+	if n.state == .Replaced {
+		#partial switch n.val.kind {
+		case .Int: return n.val.i, true
+		case .Uint:
+			if n.val.u <= u64(max(i64)) { return i64(n.val.u), true }
+			return 0, false
+		case .Number_Text:
+			b := transmute([]u8)n.val.text
+			if sn, valid := spell.number_loose(b, 0, u64(len(b))); valid && sn.kind == .Int {
+				return i64(sn.bits), true
+			}
+			return 0, false
+		}
+		return 0, false
+	}
+	if bv, has_base := overlay_base_node(ob, n); has_base { return as_exact_i64(bv) }
+	return 0, false
+}
+
+@(private, cold)
 overlay_as_i64 :: #force_no_inline proc(v: Value) -> (i64, bool) {
 	ob, _, n, ok := resolve_overlay(v)
 	if !ok { return 0, false }

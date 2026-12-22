@@ -144,12 +144,37 @@ def main() -> int:
         )
         print("  ok  jcs trailing newline hint")
 
-        # 3b. Smoke `stury db` init -> put -> search workflow.
+        # 3b. Smoke full `stury db` workflow (help, init, put, get, edit, index, query, search, sync, export, mv, rm, compact).
         db_dir = tmp / "smoke.stdb"
-        run_cmd(bin_path, "db init", ["db", "init", str(db_dir)], expect_rc=0)
-        run_cmd(bin_path, "db put", ["db", "put", str(db_dir), "deploy.yaml", str(deploy_yaml)], expect_rc=0)
-        run_cmd(bin_path, "db search", ["db", "search", str(db_dir), "Deploym", "-c"], expect_rc=0, expect_substr="deploy.yaml")
-        print("  ok  db init/put/search")
+        sync_dir = tmp / "sync_src"
+        export_dir = tmp / "export_out"
+        sync_dir.mkdir()
+        (sync_dir / "synced.yaml").write_text("service: api\nport: 8080\n", encoding="utf-8")
+
+        db_checks = [
+            ("help db", ["help", "db"], 0, "stury db init"),
+            ("help db index", ["help", "db", "index"], 0, "stury db index add"),
+            ("db init", ["db", "init", str(db_dir)], 0, ""),
+            ("db put yaml", ["db", "put", str(db_dir), "deploy.yaml", str(deploy_yaml)], 0, ""),
+            ("db put csv", ["db", "put", str(db_dir), "users.csv", str(users_csv), "--infer"], 0, ""),
+            ("db get", ["db", "get", str(db_dir), "deploy", "--to", "json", "-c"], 0, '"kind":"Deployment"'),
+            ("db edit", ["db", "edit", str(db_dir), "deploy", '.metadata.name = "api"'], 0, ""),
+            ("db index add", ["db", "index", "add", str(db_dir), "idx_uid", "--file", "users", "--path", "id", "--unique"], 0, ""),
+            ("db index ls", ["db", "index", "ls", str(db_dir), "-c"], 0, "idx_uid"),
+            ("db query sql", ["db", "query", str(db_dir), "--sql", "SELECT name FROM users WHERE id = 1", "-c"], 0, '"ada"'),
+            ("db query sql _files", ["db", "query", str(db_dir), "--sql", "SELECT path FROM _files ORDER BY path", "-c"], 0, "deploy.yaml"),
+            ("db query sq", ["db", "query", str(db_dir), "--sq", "for u in sources.users where u.id == 1 { yield u.name }", "-c"], 0, '"ada"'),
+            ("db search", ["db", "search", str(db_dir), "Deploym", "-c"], 0, "deploy.yaml"),
+            ("db sync", ["db", "sync", str(db_dir), str(sync_dir), "-c"], 0, '"added":1'),
+            ("db export --changed", ["db", "export", str(db_dir), str(export_dir), "--changed", "-c"], 0, '"exported":3'),
+            ("db mv", ["db", "mv", str(db_dir), "deploy.yaml", "apps/deploy.yaml"], 0, ""),
+            ("db index rm", ["db", "index", "rm", str(db_dir), "idx_uid"], 0, ""),
+            ("db rm", ["db", "rm", str(db_dir), "apps/deploy.yaml"], 0, ""),
+            ("db compact", ["db", "compact", str(db_dir), "-c"], 0, '"blobs_removed":'),
+        ]
+        for label, cmd_args, rc, want in db_checks:
+            run_cmd(bin_path, label, cmd_args, expect_rc=rc, expect_substr=want)
+            print(f"  ok  {label}")
 
         # 4. Smoke representative `docs/demo/files/` Quick examples from docs/cli.md.
         demo_checks = [
@@ -172,7 +197,7 @@ def main() -> int:
             run_cmd(bin_path, label, cmd_args, stdin_data=stdin_b, expect_rc=rc, expect_substr=want, cwd=REPO_ROOT)
             print(f"  ok  {label}")
 
-    print(f"== {len(checks) + 1 + len(demo_checks)} CLI doc smoke checks passed")
+    print(f"== {len(checks) + 1 + len(db_checks) + len(demo_checks)} CLI doc smoke checks passed")
     return 0
 
 

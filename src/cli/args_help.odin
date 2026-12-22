@@ -420,6 +420,7 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, propertie
         stury help <json|csv|yaml|xml|html|toml|columnar|sheet>
         stury help <dotenv|ini|hcl|properties|lua|cbor|msgpack|bstury>
         stury help schema <infer|sample|odin|diff>
+        stury help db index
 `
 
 @(private = "file")
@@ -737,9 +738,20 @@ Examples:
 
 @(private = "file")
 HELP_DB_HEAD :: `Usage: stury db <action> [options] ...
-       stury db index <add|rm|ls> [options] ...
-       stury db query <store> [--sql | --sq | --file <ref> | -g <glob>] <query>
-       stury db search <store> <query> [--limit N] [-g <glob>] [--keys-only | --values-only]
+       stury db init    <store>
+       stury db put     <store> <path> [input|-] [--from <fmt>] [--alias <name>] [--tag <t>] [--keep-raw|--no-keep-raw] [--infer]
+       stury db get     <store> <path|alias> [--to <fmt>] [-o <file>]
+       stury db edit    <store> <path|alias> [--sq] [-f] <expr|file>
+       stury db rm      <store> <path|alias>
+       stury db mv      <store> <old> <new> [--alias <name>]
+       stury db ls      <store> [--prefix <p>] [-g <glob>] [--to <fmt>]
+       stury db stat    <store> [path|alias] [--to <fmt>]
+       stury db compact <store> [--to <fmt>]
+       stury db sync    <store> <dir> [-g <glob>] [--delete] [--force] [--infer] [--no-ignore] [--keep-raw|--no-keep-raw]
+       stury db export  <store> <dir> [--changed]
+       stury db index   <add|rm|ls> <store> ...
+       stury db query   <store> [--sql|--sq|--file <ref>|-g <glob>] [-f] <query|file> [--to <fmt>] [-r]
+       stury db search  <store> <query> [--limit N] [-g <glob>] [--keys-only|--values-only] [--to <fmt>]
 Directory-backed indexed multi-format filestore (.stdb/).
 `
 
@@ -747,6 +759,7 @@ Directory-backed indexed multi-format filestore (.stdb/).
 HELP_DB_FOOT :: `Examples:
   stury db init my.stdb
   stury db put my.stdb services/auth.yaml auth.yaml --tag prod
+  stury db get my.stdb auth --to yaml -S
   stury db sync my.stdb ./configs -g '*.yaml' -g '*.csv' --infer
   stury db export my.stdb ./out --changed
   stury db index add my.stdb idx_user_id --file users --path id --unique
@@ -758,7 +771,11 @@ HELP_DB_FOOT :: `Examples:
   stury db ls my.stdb --prefix services/ --to table
   stury db compact my.stdb
 
-Run 'stury help db index' for index management details.
+` + HELP_EXIT_CODES + `
+Notes:
+  -o/--output writes output atomically to a file on get, ls, stat, compact, sync, export, index ls, query, and search
+  (target paths inside <store> or an export target directory are rejected).
+  Run 'stury help db index' for index management details.
 `
 
 @(private = "file")

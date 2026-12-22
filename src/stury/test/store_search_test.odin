@@ -435,4 +435,15 @@ store_search_limit_clamp_short_recall_batch_sync_and_budgets :: proc(t: ^testing
 
 	_, err_steps := stury.store_search(&s, "co ti", {budget = {steps = 2}}, context.allocator)
 	testing.expect_value(t, err_steps.kind, stury.Store_Error_Kind.Query_Error)
+
+	// Separator-delimited short token ("a/timeout") uses store_fuzzy_is_sep and recalls cleanly; tight trigram step budget fails cleanly.
+	_, p_sep := stury.store_put(&s, "sep/path.json", transmute([]u8)string(`{"endpoint":"v1/timeout/api"}`))
+	testing.expect_value(t, p_sep.kind, stury.Store_Error_Kind.None)
+	h_sep, err_sep := stury.store_search(&s, "v1/timeout", {}, context.allocator)
+	testing.expect_value(t, err_sep.kind, stury.Store_Error_Kind.None)
+	testing.expect(t, len(h_sep) >= 1)
+	stury.store_destroy_search_hits(h_sep)
+
+	_, err_tsteps := stury.store_search(&s, "record_12", {budget = {steps = 1}}, context.allocator)
+	testing.expect_value(t, err_tsteps.kind, stury.Store_Error_Kind.Query_Error)
 }

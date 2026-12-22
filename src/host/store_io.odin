@@ -36,6 +36,9 @@ os_store_io_init :: proc(s: ^OS_Store_IO, root_dir: string, allocator := context
 	trimmed := strings.trim_right(root_dir, "/\\")
 	if len(trimmed) == 0 {
 		trimmed = root_dir
+	} else if len(trimmed) == 2 && trimmed[1] == ':' && len(root_dir) > 2 {
+		// Preserve trailing separator on Windows drive roots (`C:\` / `C:/`).
+		trimmed = root_dir[:3]
 	}
 	cl, cerr := strings.clone(trimmed, allocator)
 	if cerr != nil {
@@ -93,7 +96,10 @@ sio_map_os_err :: proc "contextless" (err: os.Error) -> tape.Store_IO_Error {
 	case os.Platform_Error:
 		return sio_map_platform_err(e)
 	case io.Error:
-		if e == .Unsupported { return .Unsupported }
+		#partial switch e {
+		case .Permission_Denied: return .Permission
+		case .Unsupported:       return .Unsupported
+		}
 	case runtime.Allocator_Error:
 		return .Out_Of_Memory
 	}
@@ -110,7 +116,8 @@ sio_join_path :: proc(s: ^OS_Store_IO, rel: string, allow_empty: bool, alloc: ru
 		if cerr != nil { return "", .Out_Of_Memory }
 		return cl, .None
 	}
-	out, cerr := strings.concatenate({s.root, "/", rel}, alloc)
+	sep := "" if (s.root[len(s.root) - 1] == '/' || s.root[len(s.root) - 1] == '\\') else "/"
+	out, cerr := strings.concatenate({s.root, sep, rel}, alloc)
 	if cerr != nil {
 		return "", .Out_Of_Memory
 	}
@@ -122,10 +129,35 @@ sio_parent_dir :: proc "contextless" (path: string) -> string {
 	for i := len(path) - 1; i >= 0; i -= 1 {
 		if path[i] == '/' || path[i] == '\\' {
 			if i == 0 { return path[:1] }
+			if i == 2 && path[1] == ':' { return path[:3] }
 			return path[:i]
 		}
 	}
 	return "."
+}
+
+@(private = "file")
+sio_open_file :: proc(path: string, flags: os.File_Flags, perm: os.Permissions) -> (f: ^os.File, err: os.Error) {
+	for {
+		f, err = os.open(path, flags, perm)
+		if err == nil || !sio_is_eintr(err) {
+			return f, err
+		}
+	}
+}
+
+@(private = "file")
+sio_sync_file :: proc(f: ^os.File) -> os.Error {
+	for {
+		serr := os.sync(f)
+		if serr == nil || serr == io.Error.Unsupported {
+			return nil
+		}
+		if sio_is_eintr(serr) {
+			continue
+		}
+		return serr
+	}
 }
 
 @(private = "file")
@@ -165,15 +197,13 @@ os_sio_write_new :: proc(ctx: rawptr, rel_path: string, data: []u8) -> tape.Stor
 	defer delete(full, s.allocator)
 
 	perm := os.Permissions{.Read_User, .Write_User, .Read_Group, .Read_Other}
-	f, oerr := os.open(full, {.Write, .Create, .Excl}, perm)
+	f, oerr := sio_open_file(full, {.Write, .Create, .Excl}, perm)
 	if oerr != nil {
 		return sio_map_os_err(oerr)
 	}
 	werr := sio_write_all(f, data)
 	if werr == nil {
-		if serr := os.sync(f); serr != nil && serr != io.Error.Unsupported {
-			werr = serr
-		}
+		werr = sio_sync_file(f)
 	}
 	cerr := os.close(f)
 	if werr == nil && cerr != nil {
@@ -208,7 +238,7 @@ os_sio_write_atomic :: proc(ctx: rawptr, rel_path: string, data: []u8) -> tape.S
 		if aerr != nil {
 			return .Out_Of_Memory
 		}
-		f, oerr = os.open(cand, {.Write, .Create, .Excl}, perm)
+		f, oerr = sio_open_file(cand, {.Write, .Create, .Excl}, perm)
 		if oerr == nil {
 			tmp = cand
 			break
@@ -225,9 +255,7 @@ os_sio_write_atomic :: proc(ctx: rawptr, rel_path: string, data: []u8) -> tape.S
 
 	werr := sio_write_all(f, data)
 	if werr == nil {
-		if serr := os.sync(f); serr != nil && serr != io.Error.Unsupported {
-			werr = serr
-		}
+		werr = sio_sync_file(f)
 	}
 	cerr := os.close(f)
 	if werr == nil && cerr != nil {

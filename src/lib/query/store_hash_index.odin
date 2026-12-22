@@ -117,6 +117,12 @@ Store_Join_Dialect :: enum u8 {
 Store_Join_Index_Handle :: struct {
 	file_id: u32,
 	idx_id:  u32,
+	empty:   bool,
+}
+
+Store_Join_Col_Req :: struct {
+	name:      string,
+	case_fold: bool,
 }
 
 // Matched right-side rows fetched in one batch from a persistent store index.
@@ -136,6 +142,8 @@ Store_Join_Provider :: struct {
 		case_fold_path: bool,
 		strict_path: bool,
 		dialect: Store_Join_Dialect,
+		permissive: bool,
+		req_cols: []Store_Join_Col_Req,
 	) -> (handle: Store_Join_Index_Handle, ok: bool),
 
 	probe_batch: proc(

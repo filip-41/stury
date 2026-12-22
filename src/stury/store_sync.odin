@@ -114,21 +114,6 @@ store_sync :: proc(
 	}
 	alloc := s.allocator
 
-	// Pre-validate all incoming logical paths and reject duplicates before locking.
-	incoming_set := make(map[string]struct{}, len(entries) + 4, alloc)
-	defer delete(incoming_set)
-	for e in entries {
-		if !query.validate_store_path(e.logical_path) {
-			msg := fmt.aprintf("invalid store path %q in sync", e.logical_path, allocator = alloc)
-			return {}, serr_owned(.Invalid_Path, msg, alloc)
-		}
-		if e.logical_path in incoming_set {
-			msg := fmt.aprintf("duplicate logical path %q in sync input", e.logical_path, allocator = alloc)
-			return {}, serr_owned(.Invalid_Path, msg, alloc)
-		}
-		incoming_set[e.logical_path] = {}
-	}
-
 	compiled_globs := opts.compiled_globs
 	owned_globs: []spell.Glob
 	if len(compiled_globs) == 0 && len(opts.globs) > 0 {
@@ -139,6 +124,24 @@ store_sync :: proc(
 		compiled_globs = cg
 	}
 	defer if len(owned_globs) > 0 { delete(owned_globs, alloc) }
+
+	// Pre-validate all matching incoming logical paths and reject duplicates before locking.
+	incoming_set := make(map[string]struct{}, len(entries) + 4, alloc)
+	defer delete(incoming_set)
+	for e in entries {
+		if len(compiled_globs) > 0 && !spell.glob_list_matches(compiled_globs, e.logical_path, false) {
+			continue
+		}
+		if !query.validate_store_path(e.logical_path) {
+			msg := fmt.aprintf("invalid store path %q in sync", e.logical_path, allocator = alloc)
+			return {}, serr_owned(.Invalid_Path, msg, alloc)
+		}
+		if e.logical_path in incoming_set {
+			msg := fmt.aprintf("duplicate logical path %q in sync input", e.logical_path, allocator = alloc)
+			return {}, serr_owned(.Invalid_Path, msg, alloc)
+		}
+		incoming_set[e.logical_path] = {}
+	}
 
 	tok, lerr := s.io.lock_exclusive(s.io.ctx)
 	if lerr != .None {
@@ -172,6 +175,9 @@ store_sync :: proc(
 	mtime_updated := false
 
 	for e in entries {
+		if len(compiled_globs) > 0 && !spell.glob_list_matches(compiled_globs, e.logical_path, false) {
+			continue
+		}
 		ex_idx, exists := query.store_find_by_path(&next_man, e.logical_path)
 		bypass_skip := false
 		if exists {
@@ -487,6 +493,24 @@ store_export :: proc(
 		if k in seen_dirs {
 			msg := fmt.aprintf("export path %q collides with a directory prefix of another entry", orig, allocator = alloc)
 			return {}, serr_owned(.Conflict, msg, alloc)
+		}
+	}
+
+	// Pre-flight check that every target's `origin_compression` is compressible before writing any file.
+	for tgt in targets {
+		fe := &next_man.files[tgt.file_idx]
+		if fe.origin_compression != 0 {
+			if fe.origin_compression > u8(max(engine.Compression_Kind)) {
+				msg := fmt.aprintf("cannot re-compress %q: unknown compression codec", fe.path, allocator = alloc)
+				return {}, serr_owned(.Write_Error, msg, alloc)
+			}
+			comp := engine.Compression_Kind(fe.origin_compression)
+			#partial switch comp {
+			case .None, .Gzip, .Zstd, .Lz4:
+			case:
+				msg := fmt.aprintf("cannot re-compress %q: compression codec %v is read-only", fe.path, comp, allocator = alloc)
+				return {}, serr_owned(.Write_Error, msg, alloc)
+			}
 		}
 	}
 

@@ -382,6 +382,51 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: edit.Handle, n: ^edit.Edit_No
 	edit.push_splice(cx.splices, lo, hi, text, n.base, subtree_only = true) or_return
 	if len(n.facts) > 0 {
 		emit_json_facts(cx, h, n, skip_foot = true, skip_span = {lo, hi}) or_return
+		strip_post_root_foot_comments(cx, n, {lo, hi}) or_return
+	}
+	return nil
+}
+
+// Deletes base root `.Comment_Foot` comments sitting at or after `cx.doc.root_close` (outside
+// the root container span) whenever root is rewritten with a `.Comment_Foot` override so stale
+// trailing post-root comments are not left behind after the closing brace.
+@(private)
+strip_post_root_foot_comments :: proc(cx: ^Json_Compose_Cx, n: ^edit.Edit_Node, skip_span: edit.Byte_Range, drop_prior := false) -> edit.Error {
+	if !cx.allows_comments || n.base != tape.ROOT || cx.doc.root_close == 0 {
+		return nil
+	}
+	has_foot_override := false
+	for f in n.facts {
+		if f.kind == .Comment_Foot {
+			has_foot_override = true
+			break
+		}
+	}
+	if !has_foot_override {
+		return nil
+	}
+	if drop_prior {
+		first_dlo := max(u64)
+		last_dhi := u64(0)
+		for bf in tape.facts_of(cx.doc, tape.ROOT) {
+			if bf.kind == .Comment_Foot && bf.lo >= cx.doc.root_close {
+				dlo, dhi := edit.comment_delete_span(cx.src, bf.lo, bf.lo + u64(bf.n), false)
+				if dlo < first_dlo { first_dlo = dlo }
+				if dhi > last_dhi { last_dhi = dhi }
+			}
+		}
+		if last_dhi > first_dlo {
+			edit.drop_splices_in_range(cx.splices, first_dlo, last_dhi)
+		}
+	}
+	for bf in tape.facts_of(cx.doc, tape.ROOT) {
+		if bf.kind == .Comment_Foot && bf.lo >= cx.doc.root_close {
+			dlo, dhi := edit.comment_delete_span(cx.src, bf.lo, bf.lo + u64(bf.n), false)
+			if !(skip_span.hi > skip_span.lo && dlo >= skip_span.lo && dhi <= skip_span.hi) {
+				edit.push_splice(cx.splices, dlo, dhi, base_node = tape.ROOT, full_rewalk = true) or_return
+				cx.has_comment_strips = true
+			}
+		}
 	}
 	return nil
 }

@@ -132,7 +132,7 @@ infer_parquet_columns :: proc(
 			fell_back := ops_write.columnar_decode_tab_cols(doc, tab_keys, &root, text_scratch, a) or_return
 			if !fell_back {
 				for nf, j in root.children {
-					fk := ops_write.columnar_infer_uniform_tabular_col(doc, tab_tbl.first_row + 1 + tape.Node_Index(j), stride, len(rows), fast_text_num, nf, text_scratch, true) or_return
+					fk := ops_write.columnar_infer_uniform_tabular_col(doc, tab_tbl.first_row + 1 + tape.Node_Index(j), stride, len(rows), fast_text_num, nf, text_scratch, true, false) or_return
 					if fk >= 0 {
 						return nil, true, nil
 					}

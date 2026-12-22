@@ -1220,7 +1220,13 @@ ipc_validate_offsets_slice :: proc "contextless" (
 ) -> (first, last: i64, ok: bool) #no_bounds_check {
 	w :: u64(size_of(T))
 	V :: i32 when size_of(T) == 4 else i64
-	if length <= 0 {
+	if length < 0 {
+		return 0, 0, false
+	}
+	if length == 0 {
+		if len(offs) > 0 && len(offs) < size_of(T) {
+			return 0, 0, false
+		}
 		return 0, 0, true
 	}
 	if u64(length) > max(u64) / w - 1 || u64(len(offs)) < (u64(length) + 1) * w {
@@ -1415,7 +1421,7 @@ ipc_export_field_array :: proc(
 		}
 		bufs := make([]rawptr, 2, a) or_return
 		bufs[0] = val_ptr
-		bufs[1] = raw_data(offs) if len(offs) > 0 else &blk.empty_sentinel
+		bufs[1] = &blk.empty_sentinel if fn.length == 0 else (raw_data(offs) if len(offs) > 0 else &blk.empty_sentinel)
 		dst.n_buffers = 2
 		dst.buffers = raw_data(bufs)
 	case .Utf8, .Binary, .Large_Utf8, .Large_Binary:
@@ -1472,7 +1478,7 @@ ipc_export_field_array :: proc(
 		} else {
 			bufs := make([]rawptr, 3, a) or_return
 			bufs[0] = val_ptr
-			bufs[1] = raw_data(offs) if len(offs) > 0 else &blk.empty_sentinel
+			bufs[1] = &blk.empty_sentinel if fn.length == 0 else (raw_data(offs) if len(offs) > 0 else &blk.empty_sentinel)
 			bufs[2] = raw_data(data) if len(data) > 0 else &blk.empty_sentinel
 			dst.n_buffers = 3
 			dst.buffers = raw_data(bufs)
@@ -1717,6 +1723,9 @@ c_open_ipc_stream :: proc(
 
 	_, info := open_meta(st.backing, spec, opts, allocator) or_return
 	st.info = info
+	if st.info.schema.has_dict {
+		return fault_at(0, .Unsupported_Type)
+	}
 
 	out_stream^ = {
 		get_schema     = ipc_stream_get_schema,

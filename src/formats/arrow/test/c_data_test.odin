@@ -1,6 +1,7 @@
 package arrow_tests
 
 import "base:intrinsics"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "stury:formats/arrow"
@@ -439,5 +440,97 @@ arrow_c_import_rejects_hostile_inputs_and_handles_zero_width_bin :: proc(t: ^tes
 		testing.expect_value(t, err, nil)
 		defer tape.destroy(&doc)
 		testing.expect_value(t, len(doc.nodes), 3)
+	}
+
+	// 7. Stride overflow checks on variable-width / list / view types -> rejected cleanly before indexing.
+	{
+		for tc in ([?]struct { fmt_s: cstring, nb: i64, off: i64 }{
+			{"u",  3, max(i64) / 4},
+			{"z",  3, max(i64) / 4},
+			{"U",  3, max(i64) / 8},
+			{"Z",  3, max(i64) / 8},
+			{"vu", 2, max(i64) / 16},
+			{"vz", 2, max(i64) / 16},
+		}) {
+			s := arrow.C_Arrow_Schema{format = tc.fmt_s, name = "ov", release = noop_schema_release}
+			dummy: u64
+			bufs := [3]rawptr{nil, &dummy, &dummy}
+			a := arrow.C_Arrow_Array{
+				length    = 1,
+				offset    = tc.off,
+				n_buffers = tc.nb,
+				buffers   = &bufs[0],
+				release   = noop_array_release,
+			}
+			_, err := arrow.c_import_doc(&s, &a)
+			testing.expectf(t, err != nil, "expected stride overflow rejection for format %q", tc.fmt_s)
+		}
+	}
+
+	// 8. 0-row Utf8 IPC export emits non-nil offsets sentinel buffer; short (2-byte) 0-row offsets IPC buffer is rejected.
+	{
+		// Build a 1-row Utf8 Arrow IPC file, then verify 0-row IPC export sentinel and short-offsets rejection.
+		src := `[{"s":"hi"}]`
+		jdoc, jerr := json.build(transmute([]u8)src, .Json, {}, context.allocator)
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		ipc, _, werr := arrow.write(&jdoc, .File, {}, {compression = .None})
+		testing.expect_value(t, werr, nil)
+		defer delete(ipc)
+
+		// Patch RecordBatch row count (1 -> 0) and Utf8 offsets buffer length (8 -> 2) in a copy -> rejected!
+		bad := make([]u8, len(ipc))
+		defer delete(bad)
+		copy(bad, ipc)
+		patched := false
+		for i := 8; i + 16 <= len(bad); i += 1 {
+			off := i64(intrinsics.unaligned_load((^i64le)(&bad[i])))
+			blen := i64(intrinsics.unaligned_load((^i64le)(&bad[i + 8])))
+			if off == 0 && blen == 8 {
+				if i >= 16 && i64(intrinsics.unaligned_load((^i64le)(&bad[i - 16]))) == 0 &&
+				   i64(intrinsics.unaligned_load((^i64le)(&bad[i - 8]))) == 0 {
+					intrinsics.unaligned_store((^i64le)(&bad[i + 8]), i64le(2))
+					patched = true
+					break
+				}
+			}
+		}
+		if patched {
+			stream: arrow.C_Arrow_Array_Stream
+			if arrow.c_open_ipc_stream(bad, .File, {.Borrow_Src}, {}, &stream) == nil {
+				defer arrow.c_stream_release(&stream)
+				arr: arrow.C_Arrow_Array
+				rc := stream.get_next(&stream, &arr)
+				testing.expect(t, rc != 0)
+			}
+		}
+	}
+}
+
+@(test)
+arrow_c_open_ipc_stream_rejects_dictionary :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	fields := [1]arrow.Field{
+		{name = "color", kind = .Utf8, nullable = false, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+	}
+	dict_offs := [3]i32le{0, 3, 7}
+	dict_data := "redblue"
+	dict_nodes := [1]Test_Field_Node{{length = 2}}
+	dict_bufs := [3][]u8{nil, slice.to_bytes(dict_offs[:]), transmute([]u8)dict_data}
+	idxs := [2]i8{0, 1}
+	rec_nodes := [1]Test_Field_Node{{length = 2}}
+	rec_bufs := [2][]u8{nil, slice.to_bytes(idxs[:])}
+
+	for as_file in ([2]bool{true, false}) {
+		spec := arrow.Spec.File if as_file else .Stream
+		ipc := build_custom_dict_ipc(as_file, fields[:], 0, false, 2, dict_nodes[:], dict_bufs[:], 2, rec_nodes[:], rec_bufs[:])
+		defer delete(ipc)
+
+		stream: arrow.C_Arrow_Array_Stream
+		oerr := arrow.c_open_ipc_stream(ipc, spec, {}, {}, &stream)
+		flt, ok := oerr.(tape.Fault)
+		testing.expectf(t, ok && flt.detail == 9, "expected Unsupported_Type for dict IPC as_file=%v, got %v", as_file, oerr)
+		testing.expect(t, stream.release == nil)
 	}
 }

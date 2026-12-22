@@ -42,4 +42,12 @@ if [ -n "$man_src" ]; then
   cp "$man_src" "${install_path}/share/man/man1/stury.1"
 fi
 
+for notice in LICENSE THIRD_PARTY_NOTICES; do
+  notice_src="$(find "$tmp_dir" -maxdepth 3 -type f -name "$notice" | head -n 1 || true)"
+  if [ -n "$notice_src" ]; then
+    mkdir -p "${install_path}/share/licenses/stury"
+    cp "$notice_src" "${install_path}/share/licenses/stury/${notice}"
+  fi
+done
+
 "${install_path}/bin/stury" --version >/dev/null

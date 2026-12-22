@@ -1072,3 +1072,42 @@ grouped_overlay_non_fact_multi_match_edits_linear :: proc(t: ^testing.T) {
 		testing.expect_value(t, query.text_of(bv), "new")
 	}
 }
+
+@(test)
+overlay_as_exact_i64_preserves_wide_integers :: proc(t: ^testing.T) {
+	util.deadline(t)
+	th: Test_Heap
+	heap_start(&th)
+	defer heap_done(t, &th)
+	h := &th.h
+
+	root, ov := overlay_of(t, h, `{"base_wide":9007199254740993,"base_flt":1.0,"rep_i":0,"rep_u":0,"rep_txt":0,"rep_f":0,"rep_bigu":0}`)
+	defer query.release(h, root)
+
+	rh, rerr := edit.ensure_root(ov)
+	testing.expect_value(t, rerr, nil)
+	_, _ = edit.set_member(ov, rh, "rep_i", {kind = .Int, i = 9007199254740995})
+	_, _ = edit.set_member(ov, rh, "rep_u", {kind = .Uint, u = 9007199254740997})
+	_, _ = edit.set_member(ov, rh, "rep_txt", {kind = .Number_Text, text = "9007199254740999"})
+	_, _ = edit.set_member(ov, rh, "rep_f", {kind = .Float, f = 2.0})
+	_, _ = edit.set_member(ov, rh, "rep_bigu", {kind = .Uint, u = u64(max(i64)) + 5})
+
+	check_exact :: proc(t: ^testing.T, h: ^query.Heap, root: query.Value, k: string, want_ok: bool, want_val: i64 = 0) {
+		v, st := query.member(h, root, k)
+		testing.expect_value(t, st, query.Status.Ok)
+		defer query.release(h, v)
+		got, ok := query.as_exact_i64(v)
+		testing.expectf(t, ok == want_ok, "as_exact_i64(%s) ok=%v, want %v", k, ok, want_ok)
+		if want_ok {
+			testing.expectf(t, got == want_val, "as_exact_i64(%s) got %d, want %d", k, got, want_val)
+		}
+	}
+
+	check_exact(t, h, root, "base_wide", true, 9007199254740993)
+	check_exact(t, h, root, "base_flt", false)
+	check_exact(t, h, root, "rep_i", true, 9007199254740995)
+	check_exact(t, h, root, "rep_u", true, 9007199254740997)
+	check_exact(t, h, root, "rep_txt", true, 9007199254740999)
+	check_exact(t, h, root, "rep_f", false)
+	check_exact(t, h, root, "rep_bigu", false)
+}

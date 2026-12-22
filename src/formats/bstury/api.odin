@@ -225,11 +225,61 @@ BSTURY_COMMIT_SEMANTIC_FLAGS :: tape.Doc_Flags {
 	.Dsv_Text_Coerce,
 }
 
+// Folds canonical date `.Tag` facts (and `.Template_Syntax` facts) emitted by
+// `edit.materialize_subtree` back into node spellings so `DOC_FLAG_DATES`, `STYLE_DATED`,
+// and `DOC_FLAG_TEMPLATES` survive edits without extra synthetic facts.
+@(private = "file")
+fold_canonical_facts :: proc(doc: ^tape.Document) {
+	if doc == nil || len(doc.facts) == 0 {
+		return
+	}
+	w := 0
+	folded_date := false
+	folded_tmpl := false
+	rem_present: tape.Facts
+	for f in doc.facts {
+		folded := false
+		if f.node != tape.NO_NODE && int(f.node) < len(doc.nodes) {
+			tok := &doc.nodes[f.node]
+			if f.kind == .Tag && tok.kind == .String && tok.role == .Value && tok.spelling & tape.TEXT_STYLE == 0 {
+				tag_str := string(tape.fact_body(doc, f))
+				dk := tape.date_kind_from_tag(tag_str, aliases = false)
+				if dk == .None && tag_str == "date-offset" {
+					dk = .Datetime
+				}
+				if dk != .None {
+					tok.spelling |= tape.date_bits(dk)
+					doc.flags += {.Dates}
+					folded_date = true
+					folded = true
+				}
+			} else if f.kind == .Template_Syntax && f.value_at != 0 && tok.kind == .String && tok.role == .Value {
+				tok.spelling |= tape.SPELLING_TEMPLATE
+				doc.flags += {.Templates}
+				folded_tmpl = true
+				folded = true
+			}
+		}
+		if !folded {
+			doc.facts[w] = f
+			w += 1
+			rem_present += {f.kind}
+		}
+	}
+	if w != len(doc.facts) {
+		doc.facts = doc.facts[:w]
+		doc.present = rem_present
+		if folded_date { doc.present += {.Tag} }
+		if folded_tmpl { doc.present += {.Template_Syntax} }
+	}
+}
+
 @(private = "file")
 Packed_Tabular_Doc :: struct {
 	doc:       tape.Document,
 	nodes:     []tape.Node,
 	counts:    []tape.Child_Count,
+	facts:     []tape.Fact,
 	tables:    [1]tape.Table,
 	keys:      []tape.Node,
 	key_src:   [dynamic]u8,
@@ -241,6 +291,7 @@ Packed_Tabular_Doc :: struct {
 packed_tabular_destroy :: proc(p: ^Packed_Tabular_Doc) {
 	if len(p.nodes) > 0  { delete(p.nodes, p.allocator) }
 	if len(p.counts) > 0 { delete(p.counts, p.allocator) }
+	if len(p.facts) > 0  { delete(p.facts, p.allocator) }
 	if len(p.keys) > 0   { delete(p.keys, p.allocator) }
 	delete(p.key_src)
 	p^ = {}
@@ -258,11 +309,14 @@ try_pack_materialized_tabular :: proc(
 	allocator: runtime.Allocator,
 ) -> bool {
 	out^ = {}
-	if mat == nil || len(mat.nodes) == 0 || mat.nodes[0].kind != .Array || len(mat.facts) > 0 {
+	if mat == nil || len(mat.nodes) == 0 || mat.nodes[0].kind != .Array {
 		return false
 	}
 	out.allocator = allocator
 	if len(mat.nodes) == 1 {
+		if len(mat.facts) > 0 {
+			return false
+		}
 		if len(base_tab.tables) != 1 || base_tab.tables[0].keys_n == 0 ||
 		   u64(base_tab.tables[0].keys_lo) + u64(base_tab.tables[0].keys_n) > u64(len(base_tab.keys)) {
 			return false
@@ -274,18 +328,25 @@ try_pack_materialized_tabular :: proc(
 		keys, kerr := make([]tape.Node, ncols, allocator)
 		if kerr != nil { delete(nodes, allocator); return false }
 		ksrc := make([dynamic]u8, 0, ncols * 16, allocator)
+		scratch := make([dynamic]u8, 0, 64, allocator)
+		defer delete(scratch)
 		for c in 0 ..< ncols {
 			bk := base_tab.keys[int(tbl.keys_lo) + c]
 			if bk.spelling & tape.SPELLING_PLACED != 0 {
 				keys[c] = bk
 			} else {
-				bs := tape.span_bytes(base_doc, bk.lo, bk.n)
-				lo := u64(len(ksrc))
-				if _, aerr := append(&ksrc, ..bs); aerr != nil {
+				ks, st := tape.decode_text_into(base_doc, bk, &scratch)
+				if st != .Ok {
 					delete(ksrc); delete(keys, allocator); delete(nodes, allocator)
 					return false
 				}
-				keys[c] = {lo = lo, n = u32(len(bs)), kind = bk.kind, role = .Key, spelling = bk.spelling}
+				lo := u64(len(ksrc))
+				if _, aerr := append(&ksrc, ..(transmute([]u8)ks)); aerr != nil {
+					delete(ksrc); delete(keys, allocator); delete(nodes, allocator)
+					return false
+				}
+				sp := bk.spelling &~ tape.SPELLING_DECODE
+				keys[c] = {lo = lo, n = u32(len(ks)), kind = bk.kind, role = .Key, spelling = sp}
 			}
 		}
 		nodes[0] = {lo = 0, n = 1, kind = .Array, role = .Value, spelling = 0}
@@ -362,6 +423,24 @@ try_pack_materialized_tabular :: proc(
 		return false
 	}
 
+	// Verify any remaining facts attach only to root, row objects, cell values, or NO_NODE
+	// (never to row keys, which are hoisted into `Tabular_Ext.keys`).
+	src_stride := 1 + 2 * ncols
+	if len(mat.facts) > 0 {
+		for f in mat.facts {
+			if f.node == tape.NO_NODE || f.node == tape.ROOT {
+				continue
+			}
+			if int(f.node) >= len(mat.nodes) {
+				return false
+			}
+			off := (int(f.node) - 1) % src_stride
+			if off > 0 && (off & 1) == 1 {
+				return false
+			}
+		}
+	}
+
 	// Pass 2: Build compact tabular nodes array and `Tabular_Ext`.
 	stride := ncols + 1
 	out_n := 1 + nrows * stride
@@ -375,6 +454,31 @@ try_pack_materialized_tabular :: proc(
 		cs, cerr := make([]tape.Child_Count, want_ov, allocator)
 		if cerr != nil { delete(keys, allocator); delete(nodes, allocator); return false }
 		counts = cs
+	}
+	facts: []tape.Fact
+	if len(mat.facts) > 0 {
+		fs, ferr := make([]tape.Fact, len(mat.facts), allocator)
+		if ferr != nil {
+			if len(counts) > 0 { delete(counts, allocator) }
+			delete(keys, allocator); delete(nodes, allocator)
+			return false
+		}
+		for f, fi in mat.facts {
+			nf := f
+			if f.node != tape.NO_NODE && f.node != tape.ROOT {
+				rel := int(f.node) - 1
+				r := rel / src_stride
+				off := rel % src_stride
+				if off == 0 {
+					nf.node = tape.Node_Index(1 + r * stride)
+				} else {
+					c := (off - 2) / 2
+					nf.node = tape.Node_Index(1 + r * stride + 1 + c)
+				}
+			}
+			fs[fi] = nf
+		}
+		facts = fs
 	}
 	for c in 0 ..< ncols {
 		keys[c] = mat.nodes[first_row_start + c * 2]
@@ -403,6 +507,7 @@ try_pack_materialized_tabular :: proc(
 	}
 	out.nodes = nodes
 	out.counts = counts
+	out.facts = facts
 	out.keys = keys
 	out.tables[0] = tape.Table {
 		node      = tape.ROOT,
@@ -422,6 +527,7 @@ try_pack_materialized_tabular :: proc(
 	out.doc = mat^
 	out.doc.nodes = out.nodes
 	out.doc.counts = out.counts
+	out.doc.facts = out.facts
 	out.doc.ext = &out.ext
 	return true
 }
@@ -450,7 +556,8 @@ commit :: proc(
 		return {}, {}, rerr
 	}
 	mopts := edit.Materialize_Options {
-		flags = {.Attributes, .Include_Root_Comments, .Include_Root_Foot},
+		flags          = {.Attributes, .Include_Root_Comments, .Include_Root_Foot},
+		preserve_plain = true,
 	}
 	mat, merr := edit.materialize_subtree(ov, root_h, tape.ROOT, mopts, allocator)
 	if merr != nil {
@@ -458,8 +565,10 @@ commit :: proc(
 	}
 	defer tape.destroy_document(&mat)
 
-	// Preserve semantic flags, format dups/caps, and `doc.ext` across materialization.
+	// Preserve semantic flags, fold canonical date/template facts back into spellings,
+	// and preserve format dups/caps and `doc.ext` across materialization.
 	mat.flags |= ov.base.flags & BSTURY_COMMIT_SEMANTIC_FLAGS
+	fold_canonical_facts(&mat)
 	orig_mat_fmt := mat.format
 	mat_fmt: tape.Format
 	if orig_mat_fmt != nil && ov.base.format != nil {

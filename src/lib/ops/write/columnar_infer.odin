@@ -30,6 +30,9 @@ Columnar_Node :: struct {
 	time_utc:       bool,
 	has_nanos:      bool,
 	ns_overflow:    bool,
+	dec_seen:       bool, // column holds exact `BINARY_NUM_TEXT` decimal numbers (e.g. from Arrow/Parquet)
+	dec_int_digits: u8,   // max significant integer digits observed
+	dec_scale:      u8,   // max fractional digits observed
 	nullable:       bool,
 	seen:           bool,
 	non_null_count: u32, // `< 2^32` row/instance bound
@@ -56,6 +59,7 @@ Columnar_Infer_Config :: struct {
 	depth_refusal:          Refusal,
 	nested_struct_nullable: bool,          // mark newly discovered nested struct children nullable immediately
 	check_time_utc:         bool,
+	preserve_decimal:       bool,          // keep exact `BINARY_NUM_TEXT` decimals as Decimal (Arrow) instead of widening to Int64/Double (Parquet)
 	nested:                 Nested_Policy,
 }
 
@@ -205,7 +209,101 @@ columnar_node_date_kind :: proc(
 
 @(private)
 dsv_widen_utf8 :: #force_inline proc "contextless" (dst: ^Columnar_Node) {
-	dst.kind, dst.num, dst.date_kind, dst.time_utc, dst.has_nanos, dst.ns_overflow, dst.seen = .Utf8, .None, .None, false, false, false, true
+	dst.kind, dst.num, dst.date_kind, dst.time_utc, dst.has_nanos, dst.ns_overflow, dst.dec_seen, dst.dec_int_digits, dst.dec_scale, dst.seen = .Utf8, .None, .None, false, false, false, false, 0, 0, true
+}
+
+@(private = "file", require_results)
+columnar_measure_decimal :: proc "contextless" (raw: []u8) -> (int_dig, frac_dig: u8, ok: bool) #no_bounds_check {
+	n := len(raw)
+	if n == 0 {
+		return 0, 0, false
+	}
+	i := 0
+	if raw[0] == '-' || raw[0] == '+' {
+		i = 1
+		if i >= n {
+			return 0, 0, false
+		}
+	}
+	// Strip leading zeros in integer part.
+	for i < n && raw[i] == '0' {
+		i += 1
+	}
+	idig := 0
+	for i < n && raw[i] >= '0' && raw[i] <= '9' {
+		idig += 1
+		i += 1
+	}
+	fdig := 0
+	if i < n {
+		if raw[i] != '.' {
+			return 0, 0, false
+		}
+		i += 1
+		for i < n && raw[i] >= '0' && raw[i] <= '9' {
+			fdig += 1
+			i += 1
+		}
+	}
+	if i != n || idig > 76 || fdig > 76 || idig + fdig > 76 {
+		return 0, 0, false
+	}
+	return u8(idig), u8(fdig), true
+}
+
+@(private = "file", cold, require_results)
+columnar_merge_decimal :: #force_no_inline proc(
+	doc: ^tape.Document,
+	src: []u8,
+	at: tape.Node_Index,
+	t: tape.Node,
+	is_dsv: bool,
+	dst: ^Columnar_Node,
+) -> (handled: bool, err: Error) {
+	if dst.seen && !dst.dec_seen && dst.num == .Float {
+		// Already widened to approximate float64; keep widening as normal number.
+		return false, nil
+	}
+	raw: []u8
+	num_buf: [64]u8 = ---
+	if doc.format != nil && .Binary in doc.format.caps && (t.spelling & tape.BINARY_NUM_TEXT != 0) {
+		raw = tape.span_bytes(doc, t.lo, t.n)
+	} else {
+		ds, dok := tape.node_text(doc, t, num_buf[:])
+		if !dok {
+			dst.dec_seen = false
+			return false, nil
+		}
+		raw = transmute([]u8)ds
+	}
+	idig, fdig, dok := columnar_measure_decimal(raw)
+	if !dok {
+		dst.dec_seen = false
+		return false, nil
+	}
+	prev_idig := dst.dec_int_digits
+	prev_fdig := dst.dec_scale
+	if dst.seen && !dst.dec_seen {
+		// Earlier non-decimal integer values exist in this column; reserve full 64-bit integer width.
+		prev_idig = 20 if dst.num == .Uint else 19
+		prev_fdig = 0
+	}
+	new_idig := max(prev_idig, idig)
+	new_fdig := max(prev_fdig, fdig)
+	if int(new_idig) + int(new_fdig) > 76 {
+		dst.dec_seen = false
+		return false, nil
+	}
+	dst.dec_seen = true
+	dst.dec_int_digits = new_idig
+	dst.dec_scale = new_fdig
+	dst.num = .Float
+	dst.kind = .Double
+	dst.seen = true
+	_ = src
+	_ = at
+	_ = is_dsv
+	return true, nil
 }
 
 @(private = "file", require_results)
@@ -215,6 +313,7 @@ columnar_merge_number :: #force_inline proc(
 	at: tape.Node_Index,
 	t: tape.Node,
 	fast_text_num: bool,
+	preserve_decimal: bool,
 	is_dsv: bool,
 	dst: ^Columnar_Node,
 ) -> Error {
@@ -225,6 +324,14 @@ columnar_merge_number :: #force_inline proc(
 			return nil
 		}
 		return Refused{at, .No_Spelling}
+	}
+	if preserve_decimal {
+		is_bin_dec := doc.format != nil && .Binary in doc.format.caps && (t.spelling & tape.BINARY_NUM_TEXT != 0)
+		if intrinsics.expect(dst.dec_seen || is_bin_dec, false) {
+			if handled, derr := columnar_merge_decimal(doc, src, at, t, is_dsv, dst); handled || derr != nil {
+				return derr
+			}
+		}
 	}
 	next, ok := tape.widen_number_node(cur, doc, src, at, t, fast_text_num)
 	if intrinsics.expect(!ok, false) {
@@ -317,6 +424,7 @@ columnar_merge_scalar :: #force_inline proc(
 	dst: ^Columnar_Node,
 	fast_text_num: bool,
 	check_time_utc: bool,
+	preserve_decimal: bool,
 	is_dsv: bool,
 	text_scratch: ^[dynamic]u8,
 ) -> (handled: bool, err: Error) {
@@ -336,7 +444,7 @@ columnar_merge_scalar :: #force_inline proc(
 		}
 		return true, nil
 	case .Number:
-		return true, columnar_merge_number(doc, src, at, t, fast_text_num, is_dsv, dst)
+		return true, columnar_merge_number(doc, src, at, t, fast_text_num, preserve_decimal, is_dsv, dst)
 	case .String, .Plain:
 		if !dst.seen {
 			dst.kind, dst.seen = .Utf8, true
@@ -467,6 +575,7 @@ columnar_merge_container :: #force_no_inline proc(
 	src := doc.src
 	nodes := raw_data(doc.nodes)
 	check_utc := cfg.check_time_utc
+	preserve_dec := cfg.preserve_decimal
 	max_depth := cfg.max_depth
 	nested_null := cfg.nested_struct_nullable
 	for len(stack^) > 0 {
@@ -496,7 +605,7 @@ columnar_merge_container :: #force_no_inline proc(
 		}
 		vt := nodes[val]
 		if intrinsics.expect(depth <= max_depth, true) {
-			if handled, serr := columnar_merge_scalar(doc, src, val, vt, target, fast_text_num, check_utc, is_dsv, text_scratch); handled {
+			if handled, serr := columnar_merge_scalar(doc, src, val, vt, target, fast_text_num, check_utc, preserve_dec, is_dsv, text_scratch); handled {
 				if serr != nil { return serr }
 				continue
 			}
@@ -524,7 +633,7 @@ columnar_merge_value :: proc(
 	t0 := doc.nodes[at]
 	is_dsv := tape.doc_dsv_text_coerce(doc)
 	if cfg.start_depth <= cfg.max_depth {
-		if handled, serr := columnar_merge_scalar(doc, doc.src, at, t0, dst, fast_text_num, cfg.check_time_utc, is_dsv, text_scratch); handled {
+		if handled, serr := columnar_merge_scalar(doc, doc.src, at, t0, dst, fast_text_num, cfg.check_time_utc, cfg.preserve_decimal, is_dsv, text_scratch); handled {
 			return serr
 		}
 	}
@@ -608,7 +717,7 @@ columnar_infer_object_rows :: proc(
 			col.occ_count += 1
 			vt := doc.nodes[val]
 			if intrinsics.expect(cfg.start_depth <= cfg.max_depth, true) {
-				if handled, serr := columnar_merge_scalar(doc, doc.src, val, vt, col, fast_text_num, cfg.check_time_utc, is_dsv, text_scratch); handled {
+				if handled, serr := columnar_merge_scalar(doc, doc.src, val, vt, col, fast_text_num, cfg.check_time_utc, cfg.preserve_decimal, is_dsv, text_scratch); handled {
 					if serr != nil { return false, serr }
 					continue
 				}
@@ -711,7 +820,7 @@ columnar_infer_tabular_rows :: proc(
 			val := row_at + 1 + tape.Node_Index(j)
 			vt := nodes[val]
 			if cfg.nested == .Stop {
-				handled, serr := columnar_merge_scalar(doc, src, val, vt, cols_p[j], fast_text_num, cfg.check_time_utc, is_dsv, text_scratch)
+				handled, serr := columnar_merge_scalar(doc, src, val, vt, cols_p[j], fast_text_num, cfg.check_time_utc, cfg.preserve_decimal, is_dsv, text_scratch)
 				if handled {
 					if serr != nil { return false, false, serr }
 					continue

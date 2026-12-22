@@ -978,7 +978,13 @@ probe_rest_is_fast_json :: proc "contextless" (rest: []u8) -> bool {
 		if len(rest) == 1 {
 			return false
 		}
-		return !probe_looks_like_toml_section(rest, allow_header_only = true)
+		if probe_looks_like_toml_section(rest, allow_header_only = true) {
+			return false
+		}
+		if probe_looks_like_ini_section_header(rest) && probe_looks_like_ini(rest) {
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -1036,6 +1042,72 @@ probe_header_inner_is_json :: proc "contextless" (inner: []u8) -> bool {
 		if exp == 0 { return false }
 	}
 	return i == len(s)
+}
+
+// Matches a single-line INI `[section]` header (non-empty bracketed name with no unquoted `,`,
+// followed only by horizontal whitespace and an optional `;` or `#` inline comment to EOL).
+@(private = "file")
+probe_looks_like_ini_section_header :: proc "contextless" (s: []u8) -> bool {
+	if len(s) < 3 || s[0] != '[' {
+		return false
+	}
+	i := 1
+	has_name := false
+	in_q: u8
+	closed := false
+	for i < len(s) {
+		c := s[i]
+		if in_q != 0 {
+			if c == '\n' || c == '\r' {
+				return false
+			}
+			if c == '\\' && in_q == '"' {
+				i += 2
+				continue
+			}
+			if c == in_q {
+				in_q = 0
+			}
+			i += 1
+			continue
+		}
+		if c == '\n' || c == '\r' {
+			return false
+		}
+		if c == ']' {
+			if !has_name {
+				return false
+			}
+			i += 1
+			closed = true
+			break
+		}
+		if c == ',' {
+			return false
+		}
+		if c == '"' || c == '\'' {
+			in_q = c
+			has_name = true
+			i += 1
+			continue
+		}
+		if c != ' ' && c != '\t' {
+			has_name = true
+		}
+		i += 1
+	}
+	if !closed {
+		return false
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i += 1
+	}
+	if i < len(s) && (s[i] == ';' || s[i] == '#') {
+		for i < len(s) && s[i] != '\n' && s[i] != '\r' {
+			i += 1
+		}
+	}
+	return i == len(s) || s[i] == '\n' || s[i] == '\r'
 }
 
 @(private = "file")
@@ -1413,11 +1485,25 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 		return e, fr, true
 	}
 
-	// 5. Unambiguous Lua (`return {` or `--` + `return {` / `ident =`) or `.properties` (`! ` comment + `k=v` or escaped `k=v`).
+	// 5. Unambiguous Lua (`return {` or `--` + `return {` / `ident =`), HCL (`block {` / `resource "a" "b" {`),
+	// INI (`[section]` / `; comment` + key-value line), or `.properties` (`! ` comment + `k=v` or escaped `k=v`).
 	if looks_like_lua(rest) {
 		cand := probe_trim_last_nl(win, p + 1) if truncated else win
 		if lua.validate(cand, .Lua, {}, allocator) == nil {
 			return entry_of_detect(.Lua, .Single)
+		}
+	}
+	if looks_like_hcl(rest) {
+		cand := probe_trim_last_nl(win, p + 1) if truncated else win
+		if hcl.validate(cand, .Hcl, {}, allocator) == nil {
+			return entry_of_detect(.Hcl, .Single)
+		}
+	}
+	if probe_looks_like_ini(rest) {
+		cand := probe_trim_last_nl(win, p + 1) if truncated else win
+		if !(first == '[' && (json.validate(win, .Json, {}, allocator) == nil || valid_json_records(cand, .Lines, .Json, allocator))) &&
+		   ini.validate(cand, .Ini, {}, allocator) == nil {
+			return entry_of_detect(.Ini, .Single)
 		}
 	}
 	if looks_like_properties(rest) {
@@ -1428,6 +1514,40 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 	}
 
 	return {}, .Single, false
+}
+
+// Guards stdin/extensionless INI probing: requires an INI marker (`[section]` or `; comment`
+// at line start via `looks_like_ini`) AND at least one non-comment, non-section key-value line
+// (`=` or `:`) so single-line broken JSON (`[broken]`) or comment-only inputs never match.
+@(private = "file")
+probe_looks_like_ini :: proc "contextless" (s: []u8) -> bool {
+	if !looks_like_ini(s) {
+		return false
+	}
+	limit := min(len(s), 4096)
+	i := 0
+	for i < limit {
+		for i < limit && (s[i] == ' ' || s[i] == '\t') {
+			i += 1
+		}
+		line_start := i
+		for i < limit && s[i] != '\n' && s[i] != '\r' {
+			i += 1
+		}
+		line := s[line_start:i]
+		for i < limit && (s[i] == '\n' || s[i] == '\r') {
+			i += 1
+		}
+		if len(line) == 0 || line[0] == ';' || line[0] == '#' || line[0] == '[' {
+			continue
+		}
+		for b, k in line {
+			if (b == '=' || b == ':') && k > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Probes a bounded prefix for rectangular multi-line CSV or TSV (>= 2 non-empty lines,

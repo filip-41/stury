@@ -79,6 +79,9 @@ fill_flat_column :: proc "contextless" (
 	if r_lo < 0 {
 		return false, fault_at(bd.body_offset, .Bad_Batch)
 	}
+	if intrinsics.expect(fld.has_dict, false) {
+		return fill_flat_column_fallback(backing, fld, bd, node_lo, buf_lo, r_lo, r_hi, dst, stride, lax_utf8)
+	}
 
 	#partial switch fld.kind {
 	case .Null:

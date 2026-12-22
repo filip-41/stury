@@ -129,6 +129,12 @@ validate_follow_options :: proc(o: ^Options) -> string {
 	if o.to_render != .None || (o.has_to && tok && .Columnar_Buffered_Write in te.caps) {
 		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with --to %s", o.to_name, allocator = a)
 	}
+	if len(o.files) == 0 && !o.from_file && !o.sql && !o.sq && !o.jsonpath && !o.xpath && !o.css {
+		if f, has_f := o.filter.?; has_f && f != "" && f != "." && f != ".." && f != "-" && !o.skip_fs && os.exists(f) {
+			append(&o.files, f)
+			o.filter = "."
+		}
+	}
 	if len(o.files) == 0 {
 		return strings.clone("--follow follows named files, directories, or globs, and none was given", a)
 	}

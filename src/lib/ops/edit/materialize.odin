@@ -29,6 +29,7 @@ Materialize_Options :: struct {
 	flags:                     Materialize_Flags,
 	key_spelling_mask:         u16,
 	keep_renamed_key_spelling: bool,
+	preserve_plain:            bool,
 }
 
 // Ownership invariant: `elems`, `members`, and `owned_keys` are only populated and owned when
@@ -379,7 +380,8 @@ mat_emit_one :: proc(cx: ^Mat_Cx, h: Handle, bn: tape.Node_Index, role: tape.Rol
 		}
 	case .String, .Plain, .Bytes:
 		tk := mat_decode_node(cx, base, eff_bn) or_return
-		docbuf.append_text_node(&cx.buf, tk, .Bytes if bt.kind == .Bytes else .String, role) or_return
+		out_kind := tape.Kind.Bytes if bt.kind == .Bytes else (tape.Kind.Plain if (bt.kind == .Plain && cx.opts.preserve_plain) else tape.Kind.String)
+		docbuf.append_text_node(&cx.buf, tk, out_kind, role) or_return
 	case .Array, .Object:
 		append(&cx.nodes, tape.Node{kind = bt.kind, role = role}) or_return
 		if bt.kind == .Object && base.ext != nil {

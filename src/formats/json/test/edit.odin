@@ -1150,3 +1150,117 @@ json_edit_sibling_quote_style_and_root_header_delete :: proc(t: ^testing.T) {
 	// Contiguous inline `/*c0*/` comment on item 0 stays attached when reordering single-line arrays (verified above).
 	permute_jsonc_case(t, {"[/*c0*/ 0, 1]", "", {1, 0}, "[1,\n/*c0*/ 0]"})
 }
+
+@(test)
+jsonc_reflow_duplicate_key_does_not_duplicate_root_foot :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Post-root foot comment after `}` must appear once after `}`, never duplicated inside `}`.
+	{
+		src := "{\n  \"a\": 1,\n  \"dup\": 1,\n  \"dup\": 2\n}\n// foot\n"
+		doc, berr := json.build(transmute([]u8)src, .Jsonc, {dups = .All})
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &doc), nil)
+		defer edit.destroy(&ov)
+
+		rh, rerr := edit.ensure_root(&ov)
+		testing.expect_value(t, rerr, nil)
+		_, derr := edit.set_member(&ov, rh, "dup", edit.val_int(9))
+		testing.expect_value(t, derr, nil)
+
+		res, cerr := json.commit(&ov, .Jsonc, {reflow = true})
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+
+		want := "{\n  \"a\": 1,\n  \"dup\": 9\n}\n// foot\n"
+		testing.expect_value(t, string(res.bytes), want)
+		expect_json_rebuild(t, res.bytes, .Jsonc)
+	}
+
+	// 2. Inside-root foot comment stays inside `}`, while post-root foot comment stays outside `}` without duplication.
+	{
+		src := "{\n  \"a\": 1,\n  \"dup\": 1,\n  \"dup\": 2\n  // inside\n}\n// outside\n"
+		doc, berr := json.build(transmute([]u8)src, .Jsonc, {dups = .All})
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &doc), nil)
+		defer edit.destroy(&ov)
+
+		rh, _ := edit.ensure_root(&ov)
+		_, derr := edit.set_member(&ov, rh, "dup", edit.val_int(9))
+		testing.expect_value(t, derr, nil)
+
+		res, cerr := json.commit(&ov, .Jsonc, {reflow = true})
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+
+		got := string(res.bytes)
+		testing.expect_value(t, strings.count(got, "// inside"), 1)
+		testing.expect_value(t, strings.count(got, "// outside"), 1)
+		testing.expectf(t, strings.has_suffix(got, "}\n// outside\n"), "got=%q", got)
+		expect_json_rebuild(t, res.bytes, .Jsonc)
+	}
+
+	// 3. Reflow and root replace with `.Comment_Foot` override delete old post-root foot comment after `}`.
+	{
+		// 3a: duplicate-key reflow with `.Comment_Foot` override replaces old post-root foot.
+		src := "{\n  \"a\": 1,\n  \"dup\": 1,\n  \"dup\": 2\n}\n// old foot\n"
+		doc, berr := json.build(transmute([]u8)src, .Jsonc, {dups = .All})
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &doc), nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, _ = edit.set_member(&ov, rh, "dup", edit.val_int(9))
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment_Foot, {"new foot"}, padded = true), nil)
+		res, cerr := json.commit(&ov, .Jsonc, {reflow = true})
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, !strings.contains(got, "old foot"), got)
+		testing.expect_value(t, strings.count(got, "// new foot"), 1)
+		expect_json_rebuild(t, res.bytes, .Jsonc)
+	}
+	{
+		// 3b: root replace with `.Comment_Foot` override (set and delete) strips old post-root foot.
+		src := "{\n  \"a\": 1\n}\n// old foot\n"
+		doc, berr := json.build(transmute([]u8)src, .Jsonc, {})
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov1: edit.Overlay
+		testing.expect_value(t, edit.init(&ov1, &doc), nil)
+		defer edit.destroy(&ov1)
+		rh1, _ := edit.ensure_root(&ov1)
+		testing.expect_value(t, edit.set(&ov1, rh1, edit.val_object()), nil)
+		_, _ = edit.set_member(&ov1, rh1, "b", edit.val_int(2))
+		testing.expect_value(t, edit.set_fact(&ov1, rh1, .Comment_Foot, {"fresh foot"}, padded = true), nil)
+		res1, cerr1 := json.commit(&ov1, .Jsonc, {})
+		testing.expect_value(t, cerr1, nil)
+		defer edit.destroy_commit_result(&res1)
+		got1 := string(res1.bytes)
+		testing.expect(t, !strings.contains(got1, "old foot"), got1)
+		testing.expect_value(t, strings.count(got1, "// fresh foot"), 1)
+		expect_json_rebuild(t, res1.bytes, .Jsonc)
+
+		ov2: edit.Overlay
+		testing.expect_value(t, edit.init(&ov2, &doc), nil)
+		defer edit.destroy(&ov2)
+		rh2, _ := edit.ensure_root(&ov2)
+		testing.expect_value(t, edit.set(&ov2, rh2, edit.val_object()), nil)
+		_, _ = edit.set_member(&ov2, rh2, "b", edit.val_int(2))
+		testing.expect_value(t, edit.del_fact(&ov2, rh2, .Comment_Foot), nil)
+		res2, cerr2 := json.commit(&ov2, .Jsonc, {})
+		testing.expect_value(t, cerr2, nil)
+		defer edit.destroy_commit_result(&res2)
+		got2 := string(res2.bytes)
+		testing.expect(t, !strings.contains(got2, "old foot"), got2)
+		expect_json_rebuild(t, res2.bytes, .Jsonc)
+	}
+}

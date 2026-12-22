@@ -552,8 +552,22 @@ run_peg_text_search :: proc(sc: ^Text_Hit_Scan, s: string, prog: ^peg.Program) -
 			rem := u64(hit_max_nodes) - sc.st.peg_nodes if u64(hit_max_nodes) > sc.st.peg_nodes else u64(1)
 			hit_max_nodes = u32(min(rem, u64(max(u32))))
 		}
-		res, pst := query.peg_match_at(h, prog, peg_sc, s, pos, entry, emit = true, budget = ctx.steps, max_nodes = hit_max_nodes, keep_memo = tried_any)
+		step_cap := u64(0)
+		has_step_limit := false
+		if ctx.steps != nil {
+			_, has_step_limit = query.step_budget_remaining(ctx.steps)
+		}
+		if !has_step_limit {
+			if ctx.peg_steps_used >= peg.DEFAULT_MAX_STEPS {
+				_ = query.fail(h, .Budget, .Match)
+				h.err.budget = .Steps
+				return false, .Error
+			}
+			step_cap = peg.DEFAULT_MAX_STEPS - ctx.peg_steps_used
+		}
+		res, pst := query.peg_match_at(h, prog, peg_sc, s, pos, entry, emit = true, budget = ctx.steps, max_nodes = hit_max_nodes, keep_memo = tried_any, max_steps = step_cap)
 		tried_any = true
+		ctx.peg_steps_used += max(res.steps_used, u64(1))
 		if pst != .Ok { return false, pst }
 		if res.status != .Ok {
 			if has_lead_cc {

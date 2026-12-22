@@ -224,6 +224,43 @@ sq_expr_to_store_table :: proc(e: ^Expr) -> (name: string, ok: bool) {
 	return "", false
 }
 
+// Reports whether `s` is a canonical RFC 6901 array index token (`"0"` or `[1-9][0-9]*`).
+@(private = "file")
+is_rfc6901_array_index :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	if s == "0" {
+		return true
+	}
+	if s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i in 1 ..< len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Conservatively reports whether evaluating `e` can raise a runtime error in `sq`.
+@(private = "file")
+sq_expr_can_error :: proc(e: ^Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	#partial switch e.kind {
+	case .Absent, .Null, .Bool, .Int, .Float, .String, .Ident:
+		return false
+	case .Opt_Member:
+		return sq_expr_can_error(e.base)
+	case .Opt_Index:
+		return sq_expr_can_error(e.base) || sq_expr_can_error(e.lo)
+	}
+	return true
+}
+
 @(private = "file")
 sq_expr_to_store_path :: proc(e: ^Expr, right_slot: int, alloc: runtime.Allocator) -> (path_expr: string, owned: bool, strict_path: bool, ok: bool) {
 	if e == nil || right_slot < 0 {
@@ -272,6 +309,13 @@ sq_expr_to_store_path :: proc(e: ^Expr, right_slot: int, alloc: runtime.Allocato
 	}
 	if n == 0 {
 		return "", false, false, false
+	}
+	// Reject paths containing an RFC 6901 array-index token (`"0"` or `[1-9][0-9]*`),
+	// which would match array elements in JSON Pointer but only object keys in `sq`.
+	for i in 0 ..< n {
+		if is_rfc6901_array_index(steps[i]) {
+			return "", false, false, false
+		}
 	}
 	// Single top-level member name not starting with `/` uses plain column syntax directly.
 	if n == 1 && len(steps[0]) > 0 && steps[0][0] != '/' {
@@ -459,6 +503,10 @@ try_prefetch_for_store_join :: proc(st: ^For_Row_State, left_arr: query.Value) -
 	if cst != .Ok || c == nil || !c.is_store_indexed || c.store_pre_batched {
 		return cst
 	}
+	// Fall back to lazy probing if `probe_key_expr` can error or the target index is empty.
+	if c.store_handle.empty || sq_expr_can_error(c.probe_key_expr) {
+		return .Ok
+	}
 	h := ctx.h
 	alloc := query.heap_allocator(h)
 	n := query.length_of(h, left_arr)
@@ -558,7 +606,7 @@ try_build_join_cache :: proc(st: ^For_Row_State, cl: ^Clause, allow_store_only :
 	   cl.pattern != nil && cl.pattern.kind == .Bind {
 		if tbl_name, tok := sq_expr_to_store_table(cl.expr); tok {
 			if pexpr, powned, strict_p, pok := sq_expr_to_store_path(right_key, cl.pattern.slot, alloc); pok {
-				hnd, hok := sp.find_index(sp.ctx, tbl_name, pexpr, false, strict_p, .Sq)
+				hnd, hok := sp.find_index(sp.ctx, tbl_name, pexpr, false, strict_p, .Sq, true, nil)
 				if powned { delete(pexpr, alloc) }
 				if hok {
 					single_eq := cl.on != nil && cl.on.kind == .Binary && cl.on.op == .Eq

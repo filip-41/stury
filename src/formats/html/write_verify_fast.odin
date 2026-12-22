@@ -56,6 +56,7 @@ Fast_Frame :: struct {
 	text_seen:    bool,
 	next_line:    bool,
 	ws_seen:      bool,
+	keeps:        bool,
 }
 
 @(private = "file")
@@ -336,6 +337,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 					if !body_was_obj { return false }
 				} else if stack_n > 0 {
 					pf := &stack[stack_n - 1]
+					if pf.keeps || (!has_nl && pf.seen_elem) { return false }
 					pf.ws_seen = true
 					if has_nl { pf.next_line = true }
 				}
@@ -937,6 +939,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 			}
 		}
 
+		parent_keeps := stack_n > 0 && stack[stack_n - 1].keeps
 		stack[stack_n] = Fast_Frame {
 			name         = name_str,
 			expected_end = cursor + tape.Node_Index(na.n),
@@ -948,6 +951,7 @@ fast_verify_html_tree :: #force_no_inline proc(
 			foreign_kind = child_fk,
 			prev_mode    = mode,
 			is_marker    = is_marker,
+			keeps        = parent_keeps || keeps_space_tag(elem_ns, tag),
 		}
 		stack_n += 1
 		cursor += 1

@@ -323,14 +323,19 @@ validate_c_array_tree :: proc(f: ^C_Imp_Field, arr: ^C_Arrow_Array, depth: int) 
 	case .List, .Large_List, .Map:
 		if arr.n_buffers != 2 { return fault_at(0, .Bad_Batch) }
 		if arr.offset > max(i64) - arr.length - 1 { return fault_at(0, .Bad_Batch) }
+		ow := i64(8) if f.kind == .Large_List else i64(4)
+		if arr.offset + arr.length + 1 > max(i64) / ow { return fault_at(0, .Bad_Batch) }
 		if arr.length > 0 && arr.buffers[1] == nil { return fault_at(0, .Bad_Batch) }
 	case .Utf8, .Large_Utf8, .Binary, .Large_Binary:
 		if arr.n_buffers != 3 { return fault_at(0, .Bad_Batch) }
 		if arr.offset > max(i64) - arr.length - 1 { return fault_at(0, .Bad_Batch) }
+		is_large := f.kind == .Large_Utf8 || f.kind == .Large_Binary
+		ow := i64(8) if is_large else i64(4)
+		if arr.offset + arr.length + 1 > max(i64) / ow { return fault_at(0, .Bad_Batch) }
 		if arr.length > 0 && arr.buffers[1] == nil { return fault_at(0, .Bad_Batch) }
 		first_o, last_o: i64
 		ok_o: bool
-		if f.kind == .Large_Utf8 || f.kind == .Large_Binary {
+		if is_large {
 			first_o, last_o, ok_o = c_imp_validate_offsets(i64le, arr.buffers[1], arr.offset, arr.length, false, 0)
 		} else {
 			first_o, last_o, ok_o = c_imp_validate_offsets(i32le, arr.buffers[1], arr.offset, arr.length, false, 0)
@@ -340,6 +345,7 @@ validate_c_array_tree :: proc(f: ^C_Imp_Field, arr: ^C_Arrow_Array, depth: int) 
 	case .Utf8_View, .Binary_View:
 		// Mandatory buffers: [validity, views, data_0..data_{k-1}, variadic_lengths].
 		if arr.n_buffers < 3 || arr.n_buffers > 3 + 65_536 { return fault_at(0, .Bad_Batch) }
+		if arr.offset + arr.length > max(i64) / 16 { return fault_at(0, .Bad_Batch) }
 		if arr.length > 0 && arr.buffers[1] == nil { return fault_at(0, .Bad_Batch) }
 		k := arr.n_buffers - 3
 		if k > 0 && arr.buffers[2 + k] == nil { return fault_at(0, .Bad_Batch) }

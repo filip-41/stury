@@ -684,4 +684,32 @@ engine_jsonc_json5_concat_promote_capability :: proc(t: ^testing.T) {
 			testing.fail_now(t, "broken JSON/TOML must not auto-detect as .Properties")
 		}
 	}
+
+	// Unambiguous INI and HCL content probing on stdin/extensionless inputs.
+	ini_hcl_ok := [?]struct {
+		name, src: string,
+		id:        engine.Format_Id,
+	}{
+		{"ini section unquoted", "[section]\nk = v\n", .Ini},
+		{"ini semicolon comment", "; config\n[db]\nhost = localhost\n", .Ini},
+		{"ini inline semicolon comment", "[section]\n; comment\nk = v\n", .Ini},
+		{"ini slash section", "[section/sub]\nk = v\n", .Ini},
+		{"ini colon section", "[host:8080]\nk = v\n", .Ini},
+		{"ini plus section", "[a+b]\nk = v\n", .Ini},
+		{"ini header semicolon comment", "[section] ; inline\nk = v\n", .Ini},
+		{"hcl resource block", "resource \"aws_s3_bucket\" \"b\" {\n  bucket = \"demo\"\n}\n", .Hcl},
+		{"hcl bare block", "block {\n  x = 1\n}\n", .Hcl},
+		{"hcl c-comment attr", "// hcl header\nport = 8080\n", .Hcl},
+		{"toml stays toml", "[section]\nk = \"v\"\n", .Toml_1_1},
+		{"lua stays lua", "return { a = 1 }\n", .Lua},
+		{"yaml stays yaml", "a: 1\nb: 2\n", .Yaml},
+	}
+	for tc in ini_hcl_ok {
+		e, _, ok := engine.probe_content_format(transmute([]u8)tc.src)
+		testing.expectf(t, ok && e.id == tc.id, "probe(%s) got ok=%v id=%v, want %v", tc.name, ok, e.id, tc.id)
+	}
+	for s in ([?]string{"[1, 2]", "[1, 2", "[broken]", "; only a comment\n", "// only a comment\n", "{\"a\": 1}", "// c\n{\"a\": 1}\n"}) {
+		e, _, ok := engine.probe_content_format(transmute([]u8)s)
+		testing.expectf(t, !ok, "probe(%q) unexpectedly probed as %v", s, e.id)
+	}
 }

@@ -1185,6 +1185,17 @@ auxiliary_output_same_path_and_fmt_yaml_separator :: proc(t: ^testing.T) {
 		testing.expect(t, err == nil && string(data) == original, "input remains intact after symlink refusal")
 	}
 
+	// `-o/--output` and `--quarantine` targeting the same path must be refused.
+	same_out := join_path(t, dir, "same.jsonl"); defer delete(same_out)
+	expect_cli(t, {"-o", same_out, "--quarantine", same_out, "-c", ".a", input}, want_code = 2, stderr_contains = "cannot target the same file")
+	expect_cli(t, {"fmt", "-o", same_out, "--quarantine", same_out, input}, want_code = 2, stderr_contains = "cannot target the same file")
+
+	// `--quarantine -` must be refused cleanly with exit 2.
+	expect_cli(t, {"--quarantine", "-", "-c", ".a", input}, want_code = 2, stderr_contains = "--quarantine requires a file path")
+
+	// CLI SQL standard DATE / TIMESTAMP typed literals.
+	expect_cli(t, {"-c", "--sql", "SELECT DATE '2020-01-01' AS d, TIMESTAMP '2020-01-01 10:00:00' AS t"}, stdin_text = `{}`, want_code = 0, want_stdout = "{\"d\":\"2020-01-01\",\"t\":\"2020-01-01T10:00:00\"}\n")
+
 	// `fmt --to yaml` separates documents across files.
 	f1 := write_tmp_str(t, dir, "a.json", `{"a":1}`); defer delete(f1)
 	f2 := write_tmp_str(t, dir, "b.json", `{"a":2}`); defer delete(f2)

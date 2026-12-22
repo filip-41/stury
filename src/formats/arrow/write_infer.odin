@@ -15,16 +15,18 @@ ARROW_INFER_CFG :: ops_write.Columnar_Infer_Config{
 	list_depth_step        = 1,
 	depth_refusal          = .No_Spelling,
 	nested_struct_nullable = false,
+	preserve_decimal       = true,
 	nested                 = .Allow,
 }
 
 @(private)
 ARROW_FLAT_INFER_CFG :: ops_write.Columnar_Infer_Config{
-	elem_name       = "item",
-	max_depth       = MAX_WRITE_DEPTH,
-	list_depth_step = 1,
-	depth_refusal   = .No_Spelling,
-	nested          = .Refuse,
+	elem_name        = "item",
+	max_depth        = MAX_WRITE_DEPTH,
+	list_depth_step  = 1,
+	depth_refusal    = .No_Spelling,
+	preserve_decimal = true,
+	nested           = .Refuse,
 }
 
 @(private, require_results)
@@ -61,6 +63,15 @@ materialize_inferred_field :: proc(inf: ^ops_write.Columnar_Node, a: runtime.All
 		f.bit_width, f.is_signed = 64, false
 	case .Float:
 		f.precision = .Double
+	}
+	if inf.dec_seen {
+		total_prec := max(int(inf.dec_int_digits) + int(inf.dec_scale), 1)
+		if total_prec <= 76 {
+			f.kind = .Decimal
+			f.dec_prec = i32(total_prec)
+			f.dec_scale = i32(inf.dec_scale)
+			f.bit_width = 128 if total_prec <= 38 else 256
+		}
 	}
 	if f.kind == .Utf8 && inf.date_kind != .None {
 		#partial switch inf.date_kind {
@@ -127,7 +138,7 @@ infer_table_schema :: proc(
 			r := tape.Reader{doc = doc}
 			for nf, j in root.children {
 				first_cell := tab_tbl.first_row + 1 + tape.Node_Index(j)
-				fk := ops_write.columnar_infer_uniform_tabular_col(doc, first_cell, stride, uniform_nrows, fast_text_num, nf, key_scratch, false) or_return
+				fk := ops_write.columnar_infer_uniform_tabular_col(doc, first_cell, stride, uniform_nrows, fast_text_num, nf, key_scratch, false, true) or_return
 				if fk >= 0 {
 					at := first_cell + tape.Node_Index(fk) * stride
 					for k := fk; k < uniform_nrows; k += 1 {

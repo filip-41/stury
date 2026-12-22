@@ -1,11 +1,15 @@
 package stury_tests
 
+import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:engine"
+import "stury:formats/bstury"
 import "stury:formats/json"
 import "stury:formats/parquet"
 import "stury:formats/sheet"
+import "stury:formats/yaml"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
@@ -382,4 +386,167 @@ store_regressions_compressed_suffix_high_ratio_and_index_rm :: proc(t: ^testing.
 	testing.expect_value(t, ge2.kind, stury.Store_Error_Kind.None)
 	defer delete(g_json)
 	testing.expect_value(t, string(g_json), `{"v":1}`)
+}
+
+@(test)
+store_framed_zstd_raw_boundaries_bstury_origin_and_sync_export :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	mem_io: stury.Mem_Store_IO
+	vt := stury.mem_store_io_init(&mem_io, context.allocator)
+	defer stury.mem_store_io_destroy(&mem_io)
+
+	s, ierr := stury.store_init(vt, context.allocator)
+	testing.expect_value(t, ierr.kind, stury.Store_Error_Kind.None)
+	defer stury.store_close(&s)
+
+	// 1. Large small-doc NDJSON stream (200 lines) uses monolithic Zstd rather than 200 tiny per-doc Zstd frames.
+	sb := strings.builder_make(0, 12_000, context.allocator)
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 200 {
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"msg\":\"repeated_payload_text\"}}\n", i)
+	}
+	nd_bytes := transmute([]u8)strings.to_string(sb)
+	_, pnd := stury.store_put(&s, "logs.ndjson", nd_bytes, {keep_raw = .Never})
+	testing.expect_value(t, pnd.kind, stury.Store_Error_Kind.None)
+	st_nd, _ := stury.store_stat(&s, "logs.ndjson", context.allocator)
+	defer stury.store_stat_destroy(&st_nd)
+	testing.expectf(t, st_nd.file.bstury_size < u64(len(nd_bytes)) / 2,
+		"expected monolithic Zstd compression on 200-line NDJSON: blob=%d plain=%d", st_nd.file.bstury_size, len(nd_bytes))
+
+	// 2. Raw-sidecar multi-doc edit preserves concatenated JSON token separation & YAML doc newline + dups/infer options.
+	_, pcj := stury.store_put(&s, "concat.json", transmute([]u8)string("1 2"), {keep_raw = .Always})
+	testing.expect_value(t, pcj.kind, stury.Store_Error_Kind.None)
+	testing.expect_value(t, stury.store_edit(&s, "concat.json", `. + 10`).kind, stury.Store_Error_Kind.None)
+	gcj, gcj_err := stury.store_get(&s, "concat.json", nil, context.allocator)
+	testing.expect_value(t, gcj_err.kind, stury.Store_Error_Kind.None)
+	defer delete(gcj)
+	testing.expect(t, strings.contains(string(gcj), "11") && strings.contains(string(gcj), "12") && string(gcj) != "1112", string(gcj))
+
+	_, py := stury.store_put(&s, "multi.yaml", transmute([]u8)string("a: 1\n---\na: 2\n"), {keep_raw = .Never})
+	testing.expect_value(t, py.kind, stury.Store_Error_Kind.None)
+	gy, gy_err := stury.store_get(&s, "multi.yaml", yaml.Spec.Yaml_1_2, context.allocator)
+	testing.expect_value(t, gy_err.kind, stury.Store_Error_Kind.None)
+	defer delete(gy)
+	testing.expect(t, !strings.contains(string(gy), "---\n---\n"), string(gy))
+
+	// `!has_raw` RFC 7464 `.jsonseq` emits 0x1E before each record.
+	seq_in := "\x1e{\"a\":1}\n\x1e{\"a\":2}\n"
+	_, pseq := stury.store_put(&s, "stream.jsonseq", transmute([]u8)seq_in, {keep_raw = .Never})
+	testing.expect_value(t, pseq.kind, stury.Store_Error_Kind.None)
+	gseq, gseq_err := stury.store_get(&s, "stream.jsonseq", nil, context.allocator)
+	testing.expect_value(t, gseq_err.kind, stury.Store_Error_Kind.None)
+	defer delete(gseq)
+	testing.expect_value(t, strings.count(string(gseq), "\x1e"), 2)
+
+	// 3. Native `.bstury` ingest preserves origin_format == FORMAT_ID_BSTURY.
+	jdoc, jberr := json.build(transmute([]u8)string(`{"snap":1}`), .Json, {}, context.allocator)
+	testing.expect(t, jberr == nil)
+	defer tape.destroy_document(&jdoc)
+	bblob, bserr := bstury.save_document(&jdoc, {origin_format_id = tape.FORMAT_ID_JSON}, context.allocator)
+	testing.expect_value(t, bserr.kind, bstury.Error_Kind.None)
+	defer delete(bblob)
+	_, pbst := stury.store_put(&s, "snap.bstury", bblob)
+	testing.expect_value(t, pbst.kind, stury.Store_Error_Kind.None)
+	st_bst, _ := stury.store_stat(&s, "snap.bstury", context.allocator)
+	defer stury.store_stat_destroy(&st_bst)
+	testing.expect_value(t, st_bst.file.origin_format, tape.Format_Id(tape.FORMAT_ID_BSTURY))
+	gbst, gbst_err := stury.store_get(&s, "snap.bstury", nil, context.allocator)
+	testing.expect_value(t, gbst_err.kind, stury.Store_Error_Kind.None)
+	defer delete(gbst)
+	testing.expect(t, len(gbst) >= 8 && string(gbst[:6]) == "BSTURY", "native .bstury get must emit binary .bstury")
+
+	// 4. `.msgpack` ingest succeeds cleanly with `origin_compression == .None`.
+	mp_bytes := [3]u8{0x92, 0x01, 0x02}
+	_, pmp := stury.store_put(&s, "vals.msgpack", mp_bytes[:])
+	testing.expect_value(t, pmp.kind, stury.Store_Error_Kind.None)
+	st_mp, _ := stury.store_stat(&s, "vals.msgpack", context.allocator)
+	defer stury.store_stat_destroy(&st_mp)
+	testing.expect_value(t, st_mp.file.origin_compression, u8(engine.Compression_Kind.None))
+
+	// 5. `store_sync` applies `globs` to incoming entries (not only `--delete`).
+	inc := [2]stury.Store_Sync_Entry{
+		{logical_path = "inc/a.json", source_path = "inc/a.json", mtime_ns = 1, size = 7, data = transmute([]u8)string(`{"k":1}`)},
+		{logical_path = "inc/b.yaml", source_path = "inc/b.yaml", mtime_ns = 1, size = 5, data = transmute([]u8)string("k: 2\n")},
+	}
+	sy_globs := [1]string{"*.json"}
+	sy_st, sy_err := stury.store_sync(&s, inc[:], {globs = sy_globs[:]})
+	testing.expect_value(t, sy_err.kind, stury.Store_Error_Kind.None)
+	testing.expect_value(t, sy_st.added, u64(1))
+	_, no_yaml := stury.store_stat(&s, "inc/b.yaml", context.allocator)
+	testing.expect_value(t, no_yaml.kind, stury.Store_Error_Kind.Not_Found)
+
+	// 6. `store_export` pre-flight rejects read-only compression (`.Bzip2`) BEFORE writing any file!
+	{
+		bz_io: stury.Mem_Store_IO
+		bz_vt := stury.mem_store_io_init(&bz_io, context.allocator)
+		defer stury.mem_store_io_destroy(&bz_io)
+		sbz, _ := stury.store_init(bz_vt, context.allocator)
+		defer stury.store_close(&sbz)
+		_, _ = stury.store_put(&sbz, "a.json", transmute([]u8)string(`{"a":1}`), {keep_raw = .Never})
+		_, _ = stury.store_put(&sbz, "b.json", transmute([]u8)string(`{"b":2}`), {keep_raw = .Never})
+		sbz.manifest.files[1].origin_compression = u8(engine.Compression_Kind.Bzip2)
+
+		exp_cnt := 0
+		exp_sink :: proc(ctx: rawptr, rel: string, data: []u8) -> tape.Store_IO_Error {
+			(^int)(ctx)^ += 1
+			return .None
+		}
+		_, exp_err := stury.store_export(&sbz, {write_ctx = &exp_cnt, write_file = exp_sink})
+		defer stury.store_error_destroy(&exp_err)
+		testing.expect_value(t, exp_err.kind, stury.Store_Error_Kind.Write_Error)
+		testing.expect_value(t, exp_cnt, 0)
+	}
+
+	// 7. `store_init` succeeds when `stat_path` returns `.Not_Found` for missing `manifest.stdb`.
+	{
+		NF_Ctx :: struct {
+			inner: tape.Store_IO,
+		}
+		nf_ctx := NF_Ctx{inner = vt}
+		nf_io: stury.Mem_Store_IO
+		nf_base := stury.mem_store_io_init(&nf_io, context.allocator)
+		defer stury.mem_store_io_destroy(&nf_io)
+		nf_ctx.inner = nf_base
+		nf_vt := nf_base
+		nf_vt.ctx = &nf_ctx
+		nf_vt.stat_path = proc(ctx: rawptr, rel: string) -> (tape.Store_Stat, tape.Store_IO_Error) {
+			c := (^NF_Ctx)(ctx)
+			st, err := c.inner.stat_path(c.inner.ctx, rel)
+			if err == .None && !st.exists {
+				return {}, .Not_Found
+			}
+			return st, err
+		}
+		nf_vt.read_file = proc(ctx: rawptr, rel: string, alloc: runtime.Allocator) -> ([]u8, tape.Store_IO_Error) {
+			c := (^NF_Ctx)(ctx); return c.inner.read_file(c.inner.ctx, rel, alloc)
+		}
+		nf_vt.write_new = proc(ctx: rawptr, rel: string, data: []u8) -> tape.Store_IO_Error {
+			c := (^NF_Ctx)(ctx); return c.inner.write_new(c.inner.ctx, rel, data)
+		}
+		nf_vt.write_atomic = proc(ctx: rawptr, rel: string, data: []u8) -> tape.Store_IO_Error {
+			c := (^NF_Ctx)(ctx); return c.inner.write_atomic(c.inner.ctx, rel, data)
+		}
+		nf_vt.remove = proc(ctx: rawptr, rel: string) -> tape.Store_IO_Error {
+			c := (^NF_Ctx)(ctx); return c.inner.remove(c.inner.ctx, rel)
+		}
+		nf_vt.mkdir_all = proc(ctx: rawptr, rel: string) -> tape.Store_IO_Error {
+			c := (^NF_Ctx)(ctx); return c.inner.mkdir_all(c.inner.ctx, rel)
+		}
+		nf_vt.list_dir = proc(ctx: rawptr, rel: string, alloc: runtime.Allocator) -> ([]tape.Store_Dir_Entry, tape.Store_IO_Error) {
+			c := (^NF_Ctx)(ctx); return c.inner.list_dir(c.inner.ctx, rel, alloc)
+		}
+		nf_vt.lock_shared = proc(ctx: rawptr) -> (tape.Store_Lock_Token, tape.Store_IO_Error) {
+			c := (^NF_Ctx)(ctx); return c.inner.lock_shared(c.inner.ctx)
+		}
+		nf_vt.lock_exclusive = proc(ctx: rawptr) -> (tape.Store_Lock_Token, tape.Store_IO_Error) {
+			c := (^NF_Ctx)(ctx); return c.inner.lock_exclusive(c.inner.ctx)
+		}
+		nf_vt.unlock = proc(ctx: rawptr, tok: tape.Store_Lock_Token) -> tape.Store_IO_Error {
+			c := (^NF_Ctx)(ctx); return c.inner.unlock(c.inner.ctx, tok)
+		}
+		snf, snf_err := stury.store_init(nf_vt, context.allocator)
+		testing.expect_value(t, snf_err.kind, stury.Store_Error_Kind.None)
+		if snf_err.kind == .None { stury.store_close(&snf) }
+	}
 }

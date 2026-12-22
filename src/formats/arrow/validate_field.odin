@@ -45,6 +45,8 @@ validate_field_data :: proc(
 	zdec: ^zstd.Decoder,
 	dups: tape.Duplicates = .Last,
 	seed := u64(0),
+	dicts: []Prepared_Dict = nil,
+	dict_backing: []u8 = nil,
 ) -> tape.Error {
 	stack_bufs: [64]Buf_Span = ---
 	bufs: []Buf_Span
@@ -76,15 +78,17 @@ validate_field_data :: proc(
 	backing := scratch[:] if need_slab else src
 
 	bd := Batch_Data{
-		length      = rb.length,
-		body_offset = rb.body_offset,
-		compression = rb.compression,
-		nodes       = rb.nodes,
-		raw_bufs    = rb.buffers,
-		bufs        = bufs,
+		length       = rb.length,
+		body_offset  = rb.body_offset,
+		compression  = rb.compression,
+		nodes        = rb.nodes,
+		raw_bufs     = rb.buffers,
+		bufs         = bufs,
+		dicts        = dicts,
+		dict_backing = dict_backing,
 	}
 	validate_prepared_field(backing, fld, &bd, co.node_lo, co.buf_lo, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator, seed = seed) or_return
-	if field_needs_format(fld) {
+	if !fld.has_dict && field_needs_format(fld) {
 		format_field_into_slab(backing, nil, fld, &bd, co.node_lo, co.buf_lo, steps = steps, budget = budget) or_return
 	}
 	return nil
@@ -105,11 +109,13 @@ validate_map_no_dup_keys_prepared :: proc(
 	allocator: runtime.Allocator,
 	seed: u64,
 ) -> tape.Error {
-	if map_len == 0 || k_ni < 0 || k_ni >= len(bd.nodes) || k_bi + 2 >= len(bd.bufs) {
+	need_k_last := k_bi + (1 if key_fld.has_dict else 2)
+	if map_len == 0 || k_ni < 0 || k_ni >= len(bd.nodes) || k_bi < 0 || need_k_last >= len(bd.bufs) {
 		return nil
 	}
 	kfn := bd.nodes[k_ni]
-	kdat_span := bd.bufs[k_bi + 2]
+	kdat_span := Buf_Span{} if key_fld.has_dict else bd.bufs[k_bi + 2]
+	key_backing := bd.dict_backing if (key_fld.has_dict && bd.dict_backing != nil) else backing
 	seen := make([dynamic]tape.Token, allocator)
 	defer delete(seen)
 	spill := make([dynamic]u32, allocator)
@@ -167,11 +173,15 @@ validate_map_no_dup_keys_prepared :: proc(
 			}
 			append(&seen, ktok) or_return
 		}
-		if rep := tape.fill_tabular_slots(backing, &lax_fmt, seen[:], slots, seed); rep >= 0 {
+		if rep := tape.fill_tabular_slots(key_backing, &lax_fmt, seen[:], slots, seed); rep >= 0 {
 			ktok := seen[rep]
 			dup_at := batch_buf_src_off(bd, k_bi)
 			if bit_is_valid(backing, bd.bufs[k_bi], int(lo) + rep) {
-				dup_at = batch_utf8_src_off(bd, k_bi + 2, ktok.lo - kdat_span.lo)
+				if key_fld.has_dict {
+					dup_at = batch_buf_src_off(bd, k_bi + 1)
+				} else {
+					dup_at = batch_utf8_src_off(bd, k_bi + 2, ktok.lo - kdat_span.lo)
+				}
 			}
 			return fault_at(dup_at, .Duplicate_Column)
 		}
@@ -289,6 +299,38 @@ validate_prepared_field :: proc(
 		}
 	}
 	need_bitmap := u64(fn.length / 8 + (1 if (fn.length & 7) != 0 else 0))
+
+	if fld.has_dict {
+		vspan := bd.bufs[buf_lo]
+		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
+			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
+		}
+		w := int(fld.dict_index_bits / 8)
+		if w <= 0 || u64(fn.length) > max(u64) / u64(w) {
+			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
+		}
+		dspan := bd.bufs[buf_lo + 1]
+		if dspan.n < u64(fn.length) * u64(w) {
+			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+		}
+		pd, dok := find_prepared_dict(bd.dicts, fld.dict_id)
+		if !dok {
+			return fault_at(bd.body_offset, .Bad_Batch)
+		}
+		if budget.steps > 0 && steps != nil {
+			tape.step_charge(steps, budget.steps, u64(fn.length), bd.body_offset) or_return
+		}
+		for r in 0 ..< int(fn.length) {
+			if !bit_is_valid(backing, vspan, r) {
+				continue
+			}
+			didx, iok := read_dict_index(backing, fld, dspan, r)
+			if !iok || didx < 0 || didx >= pd.bd.length {
+				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+			}
+		}
+		return nil
+	}
 
 	if fld.kind == .Null {
 		return nil

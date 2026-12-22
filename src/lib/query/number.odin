@@ -221,6 +221,9 @@ as_exact_i64 :: proc(v: Value) -> (i64, bool) {
 			return i64(n.bits), true
 		}
 	}
+	if v.kind == .Overlay {
+		return overlay_as_exact_i64(v)
+	}
 	return 0, false
 }
 

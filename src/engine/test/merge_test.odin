@@ -638,4 +638,151 @@ merge_review_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(mr.bytes), theirs_s)
 	}
 
+	// 13. Multi-document YAML merge preserves exact document count without injecting spurious null docs.
+	{
+		base := tb("a: 1\n---\nb: 2\n")
+		ours := tb("a: 10\n---\nb: 2\n")
+		theirs := tb("a: 1\n---\nb: 20\n")
+		mr := engine.merge_bytes(base, ours, theirs, yaml.Spec.Yaml_1_2, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
+		testing.expect(t, !strings.contains(string(mr.bytes), "---\n---"), string(mr.bytes))
+		rec := yaml.records_open(mr.bytes, .Concatenated, .Yaml_1_2, {})
+		defer tape.destroy_records(&rec)
+		spans: [8]tape.Record
+		n := yaml.records_next(&rec, spans[:], alloc)
+		testing.expect_value(t, rec.err, nil)
+		testing.expect_value(t, n, 2)
+	}
+	{
+		base := tb("a: 1\n---\nb: 2\n---\nc: 3\n")
+		ours := tb("a: 10\n---\nb: 2\n---\nc: 3\n")
+		theirs := tb("a: 1\n---\nb: 20\n---\nc: 30\n")
+		mr := engine.merge_bytes(base, ours, theirs, yaml.Spec.Yaml_1_2, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
+		rec := yaml.records_open(mr.bytes, .Concatenated, .Yaml_1_2, {})
+		defer tape.destroy_records(&rec)
+		spans: [8]tape.Record
+		n := yaml.records_next(&rec, spans[:], alloc)
+		testing.expect_value(t, rec.err, nil)
+		testing.expect_value(t, n, 3)
+	}
+
+	// 14. Unkeyed array container modify-vs-delete and move-vs-delete report conflicts instead of dropping deletes.
+	{
+		// Container modify-vs-delete (both directions).
+		b := tb("[{\"x\":1}]\n")
+		o := tb("[{\"x\":2}]\n")
+		th := tb("[]\n")
+		mr1 := engine.merge_bytes(b, o, th, json.Spec.Json, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr1)
+		testing.expect(t, mr1.outcome == .Conflict || mr1.outcome == .Fallback_Conflict)
+		mr2 := engine.merge_bytes(b, th, o, json.Spec.Json, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr2)
+		testing.expect(t, mr2.outcome == .Conflict || mr2.outcome == .Fallback_Conflict)
+		// Strategy .Theirs on modify-vs-delete accepts theirs' deletion.
+		mt := engine.merge_bytes(b, o, th, json.Spec.Json, {strategy = .Theirs, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mt)
+		testing.expect_value(t, mt.outcome, engine.Merge_Outcome.Clean)
+		testing.expect_value(t, strings.trim_space(string(mt.bytes)), "[]")
+
+		// Move-vs-delete (both directions).
+		mb := tb("[1,2,3]\n")
+		mm := tb("[1,3,2]\n")
+		md := tb("[1,3]\n")
+		mr3 := engine.merge_bytes(mb, mm, md, json.Spec.Json, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr3)
+		testing.expect(t, mr3.outcome == .Conflict || mr3.outcome == .Fallback_Conflict)
+		mr4 := engine.merge_bytes(mb, md, mm, json.Spec.Json, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr4)
+		testing.expect(t, mr4.outcome == .Conflict || mr4.outcome == .Fallback_Conflict)
+	}
+
+	// 15. `merge --facts` strips existing comment markers before writing so markers are never doubled.
+	{
+		fb := tb("a: 1\nb: 2\n")
+		fo := tb("a: 1\nb: 2\n# ours comment\n")
+		ft := tb("# theirs comment\na: 1\nb: 2\n")
+		mr := engine.merge_bytes(fb, fo, ft, yaml.Spec.Yaml_1_2, {facts = true, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
+		s := string(mr.bytes)
+		testing.expect(t, strings.contains(s, "# theirs comment") && !strings.contains(s, "# #"), s)
+	}
+	{
+		fb := tb("a = 1\nb = 2\n")
+		fo := tb("a = 1\nb = 2\n# ours\n")
+		ft := tb("# theirs\na = 1\nb = 2\n")
+		mr := engine.merge_bytes(fb, fo, ft, toml.Spec.Toml_1_0, {facts = true, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
+		s := string(mr.bytes)
+		testing.expect(t, strings.contains(s, "# theirs") && !strings.contains(s, "# #"), s)
+	}
+	{
+		fb := tb("{\n  \"a\": 1,\n  \"b\": 2\n}\n")
+		fo := tb("{\n  \"a\": 1,\n  \"b\": 2\n}\n// ours\n")
+		ft := tb("// theirs\n{\n  \"a\": 1,\n  \"b\": 2\n}\n")
+		mr := engine.merge_bytes(fb, fo, ft, json.Spec.Jsonc, {facts = true, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
+		s := string(mr.bytes)
+		testing.expect(t, strings.contains(s, "// theirs") && !strings.contains(s, "// //"), s)
+	}
+
+	// 16. `merge --dups refuse` refuses duplicate keys even on pair-equal fast path and never degrades to diff3.
+	{
+		b := tb("{\"a\":1,\"a\":2}\n")
+		o := tb("{\"a\":1,\"a\":2}\n")
+		th := tb("{\"a\":1,\"a\":3}\n")
+		mr := engine.merge_bytes(b, o, th, json.Spec.Json, {read = {dups = .Refuse}, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Error)
+
+		o2 := tb("{\"a\":1,\"a\":4}\n")
+		mr2 := engine.merge_bytes(b, o2, th, json.Spec.Json, {read = {dups = .Refuse}, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr2)
+		testing.expect_value(t, mr2.outcome, engine.Merge_Outcome.Error)
+	}
+
+	// 17. Multi-doc YAML with `--dups refuse` refuses duplicate keys on both pair-equal and 3-way paths without diff3 fallback.
+	{
+		yb := tb("a: 1\n---\nk: 1\nk: 2\n")
+		yo := tb("a: 1\n---\nk: 1\nk: 2\n")
+		yt := tb("a: 2\n---\nk: 1\nk: 3\n")
+		mr_fast := engine.merge_bytes(yb, yo, yt, yaml.Spec.Yaml_1_2, {read = {dups = .Refuse}, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr_fast)
+		testing.expect_value(t, mr_fast.outcome, engine.Merge_Outcome.Error)
+
+		yb2 := tb("a: 1\n---\nk: 1\n")
+		yo2 := tb("a: 1\n---\nk: 1\n")
+		yt2 := tb("a: 2\n---\nk: 1\nk: 2\n")
+		mr_win := engine.merge_bytes(yb2, yo2, yt2, yaml.Spec.Yaml_1_2, {read = {dups = .Refuse}, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr_win)
+		testing.expect_value(t, mr_win.outcome, engine.Merge_Outcome.Error)
+
+		yo3 := tb("a: 10\n---\nk: 1\n")
+		mr_3way := engine.merge_bytes(yb2, yo3, yt2, yaml.Spec.Yaml_1_2, {read = {dups = .Refuse}, fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr_3way)
+		testing.expect_value(t, mr_3way.outcome, engine.Merge_Outcome.Error)
+	}
+
+	// 18. Multi-doc YAML merge emits `...` before `%YAML`/`%TAG` directives when preceding doc lacks an end marker.
+	{
+		base := tb("a: 1\n...\n%YAML 1.2\n---\nb: 2\n")
+		ours := tb("a: 10\n...\n%YAML 1.2\n---\nb: 2\n")
+		theirs := tb("a: 1\n...\n%YAML 1.2\n---\nb: 20\n")
+		mr := engine.merge_bytes(base, ours, theirs, yaml.Spec.Yaml_1_2, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
+		s := string(mr.bytes)
+		testing.expect(t, strings.contains(s, "...\n%YAML 1.2"), s)
+		rec := yaml.records_open(mr.bytes, .Concatenated, .Yaml_1_2, {})
+		defer tape.destroy_records(&rec)
+		spans: [8]tape.Record
+		n := yaml.records_next(&rec, spans[:], alloc)
+		testing.expect_value(t, rec.err, nil)
+		testing.expect_value(t, n, 2)
+	}
 }

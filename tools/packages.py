@@ -287,6 +287,7 @@ def formula(found):
         "  def install\n"
         '    bin.install "stury"\n'
         '    man1.install "docs/stury.1"\n'
+        '    prefix.install "LICENSE", "THIRD_PARTY_NOTICES"\n'
         "  end\n"
         "\n"
         "  test do\n"

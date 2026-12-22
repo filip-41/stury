@@ -169,3 +169,43 @@ os_store_io_concurrent_readers_and_writer :: proc(t: ^testing.T) {
 	testing.expect_value(t, sh.bad_reads, i32(0))
 	testing.expect_value(t, sh.writes_ok, i32(25))
 }
+
+@(test)
+os_store_io_readonly_lock_shared :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	when ODIN_OS != .Windows {
+		dir := make_store_tmp_dir(t)
+		defer {
+			_ = os.chmod(dir, {.Read_User, .Write_User, .Execute_User})
+			lock_p, _ := filepath.join({dir, "LOCK"}, context.allocator)
+			if len(lock_p) > 0 {
+				_ = os.chmod(lock_p, {.Read_User, .Write_User})
+				delete(lock_p)
+			}
+			_ = os.remove_all(dir)
+			delete(dir)
+		}
+
+		sio: host.OS_Store_IO
+		vt, ierr := host.os_store_io_init(&sio, dir, runtime.heap_allocator())
+		testing.expect_value(t, ierr, tape.Store_IO_Error.None)
+		defer host.os_store_io_destroy(&sio)
+
+		// Create LOCK file and manifest, then make LOCK and dir read-only.
+		tok0, lerr0 := vt.lock_exclusive(vt.ctx)
+		testing.expect_value(t, lerr0, tape.Store_IO_Error.None)
+		testing.expect_value(t, vt.unlock(vt.ctx, tok0), tape.Store_IO_Error.None)
+
+		lock_p, jerr := filepath.join({dir, "LOCK"}, context.allocator)
+		testing.expect(t, jerr == nil)
+		defer delete(lock_p)
+		testing.expect(t, os.chmod(lock_p, {.Read_User, .Read_Group, .Read_Other}) == nil)
+		testing.expect(t, os.chmod(dir, {.Read_User, .Execute_User}) == nil)
+
+		// lock_shared must succeed on read-only LOCK + read-only store directory!
+		tok_ro, lerr_ro := vt.lock_shared(vt.ctx)
+		testing.expect_value(t, lerr_ro, tape.Store_IO_Error.None)
+		testing.expect_value(t, vt.unlock(vt.ctx, tok_ro), tape.Store_IO_Error.None)
+	}
+}

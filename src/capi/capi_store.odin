@@ -368,6 +368,9 @@ c_bridge_stat_path :: proc(ctx: rawptr, rel_path: string) -> (st: tape.Store_Sta
 	defer nul_path_destroy(&np)
 	cst: Store_Stat_C
 	rc := b.io.stat_path(b.io.ctx, np.ptr, c.size_t(len(rel_path)), &cst)
+	if rc == STURY_STORE_IO_NOT_FOUND {
+		return {exists = false}, .None
+	}
 	if rc != STURY_STORE_IO_OK {
 		return {}, io_err_from_c(rc)
 	}
@@ -999,6 +1002,9 @@ stury_store_query_json :: proc "c" (
 	}
 	if query_lang != STURY_QUERY_SQL && query_lang != STURY_QUERY_SQ && query_lang != STURY_QUERY_JQ {
 		return err_static(.Invalid_Arg, "store_query_json supports STURY_QUERY_SQL, STURY_QUERY_SQ, or STURY_QUERY_JQ")
+	}
+	if len(file_opt) > 0 && query_lang != STURY_QUERY_JQ {
+		return err_static(.Invalid_Arg, "file_opt is only supported for STURY_QUERY_JQ")
 	}
 
 	heap_alloc := runtime.default_allocator()

@@ -181,27 +181,32 @@ stury_arrow_stream_open :: proc "c" (
 	}
 	spec := engine.spec_of_id(id)
 
-	// Fast path for Arrow IPC File and Stream: expose RecordBatches directly without building a `tape.Document`.
-	if id == .Arrow || id == .Arrow_Stream {
-		eff_src, _, owned_src, derr := engine.maybe_decompress(bytes, spec, engine.decompress_opts_for_budget(tape_opts.budget), heap_alloc)
-		if derr != .None {
-			return err_from_decompress(derr, "decompression limit exceeded", "unsupported compression", "invalid compressed input")
-		}
-		defer if owned_src { delete(eff_src, heap_alloc) }
-		ipc_flags := eflags - {.Borrow_Src} if owned_src else eflags
-		if oerr := engine.arrow_open_ipc_stream(eff_src, id == .Arrow_Stream, ipc_flags, tape_opts, out_stream, heap_alloc); oerr != nil {
-			return err_from_tape(a, oerr, eff_src, id, decompressed = owned_src)
-		}
-		return err_ok()
-	}
-
-	// General path for all other formats (Parquet, DSV, JSON, NDJSON, XLSX, ODS, YAML, CBOR, .bstury, etc.).
 	eff_src, _, owned_src, derr := engine.maybe_decompress(bytes, spec, engine.decompress_opts_for_budget(tape_opts.budget), heap_alloc)
 	if derr != .None {
 		return err_from_decompress(derr, "decompression limit exceeded", "unsupported compression", "invalid compressed input")
 	}
 	src_adopted := false
 	defer if owned_src && !src_adopted { delete(eff_src, heap_alloc) }
+
+	// Fast path for Arrow IPC File and Stream: expose RecordBatches directly without building a `tape.Document`.
+	// Dictionary-encoded IPC returns `.Unsupported_Type` and falls through to the general decode path below.
+	if id == .Arrow || id == .Arrow_Stream {
+		ipc_flags := eflags - {.Borrow_Src} if owned_src else eflags
+		oerr := engine.arrow_open_ipc_stream(eff_src, id == .Arrow_Stream, ipc_flags, tape_opts, out_stream, heap_alloc)
+		if oerr == nil {
+			return err_ok()
+		}
+		is_unsupported_type := false
+		if flt, ok := oerr.(tape.Fault); ok && flt.rules != nil && int(flt.detail) < len(flt.rules.details) {
+			is_unsupported_type = flt.rules.details[flt.detail].code == "unsupported_type"
+		}
+		if !is_unsupported_type {
+			return err_from_tape(a, oerr, eff_src, id, decompressed = owned_src)
+		}
+	}
+
+	// General path for all other formats (Parquet, DSV, JSON, NDJSON, XLSX, ODS, YAML, CBOR, .bstury, etc.)
+	// and dictionary-encoded Arrow IPC.
 
 	doc, berr := engine.build(eff_src, spec, tape_opts, heap_alloc)
 	if berr != nil && id == .Json {

@@ -649,7 +649,8 @@ xml_strictness_controls_entities_dup_attrs_and_hex_case :: proc(t: ^testing.T) {
 @(test)
 wide_integer_roundtrip_and_non_trailing_all_null_rows :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// 1. Wide integer `100000000000000000000` round-trips cleanly as finite f64.
+	// 1. Wide integer `100000000000000000000` round-trips cleanly as finite f64,
+	// while exact 64-bit unsigned integers in `(max(i64) ..= max(u64)]` stay lossless `.Uint`.
 	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
 		raw := write_json_sheet(t, `[{"x":100000000000000000000}]`, sp)
 		defer delete(raw)
@@ -659,6 +660,35 @@ wide_integer_roundtrip_and_non_trailing_all_null_rows :: proc(t: ^testing.T) {
 		num, nok := tape.node_number(&doc, 2)
 		testing.expect(t, nok && num.kind == .Float, "wide int reads back as finite Float")
 		testing.expect_value(t, transmute(f64)num.bits, 1e20)
+
+		// Boundary values: max(i64), max(i64)+1, max(u64), plus rewrite (fmt-style round-trip).
+		u64_src := `[{"i64max":9223372036854775807,"u64lo":9223372036854775808,"u64max":18446744073709551615}]`
+		uraw := write_json_sheet(t, u64_src, sp)
+		defer delete(uraw)
+		udoc, ube := sheet.build(uraw, sp)
+		testing.expectf(t, ube == nil, "%v read u64 boundary: %v", sp, ube)
+		defer tape.destroy(&udoc)
+
+		rewritten, _, rwerr := sheet.write(&udoc, sp)
+		testing.expectf(t, rwerr == nil, "%v rewrite u64 boundary: %v", sp, rwerr)
+		defer delete(rewritten)
+		udoc2, ube2 := sheet.build(rewritten, sp)
+		testing.expectf(t, ube2 == nil, "%v re-read u64 boundary: %v", sp, ube2)
+		defer tape.destroy(&udoc2)
+
+		for d in ([2]^tape.Document{&udoc, &udoc2}) {
+			r := tape.Reader{doc = d}
+			n0, p0 := tape.member(r, 1, "i64max")
+			n1, p1 := tape.member(r, 1, "u64lo")
+			n2, p2 := tape.member(r, 1, "u64max")
+			testing.expect(t, p0 == .Found && p1 == .Found && p2 == .Found)
+			v0, ok0 := tape.node_number(d, n0)
+			v1, ok1 := tape.node_number(d, n1)
+			v2, ok2 := tape.node_number(d, n2)
+			testing.expectf(t, ok0 && v0.kind == .Int && i64(v0.bits) == max(i64), "%v i64max got %v", sp, v0)
+			testing.expectf(t, ok1 && v1.kind == .Uint && v1.bits == u64(max(i64)) + 1, "%v u64lo got %v", sp, v1)
+			testing.expectf(t, ok2 && v2.kind == .Uint && v2.bits == max(u64), "%v u64max got %v", sp, v2)
+		}
 	}
 
 	// Overflowing float `1e999` is rejected.

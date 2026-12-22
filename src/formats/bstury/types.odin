@@ -26,6 +26,7 @@ Error_Kind :: enum u8 {
 	Bad_Data,
 	Limit,
 	Bad_Option,
+	Unsupported,
 	Out_Of_Memory,
 }
 

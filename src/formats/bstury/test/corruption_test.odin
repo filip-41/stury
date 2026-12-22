@@ -395,4 +395,50 @@ corruption_html_ext_and_attr_marks :: proc(t: ^testing.T) {
 	amut[facts_off + 12 + 2] = 0x02 // reserved bit 1
 	_, err_aflags := bstury.load_document(amut, {skip_crc = true})
 	testing.expect_value(t, err_aflags.kind, bstury.Error_Kind.Bad_Stream)
+
+	// 4. `fetch_rows` rejects tabular blobs with extra metadata streams (`Facts`, valid or corrupt).
+	fdoc, fberr := dsv.build(transmute([]u8)string("a,b\n1,2\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
+	testing.expect_value(t, fberr, nil)
+	defer tape.destroy(&fdoc)
+	fsrc := "a,b\n1,2\n# trailing note\n"
+	orig_src := fdoc.src
+	orig_facts := fdoc.facts
+	orig_present := fdoc.present
+	note_lo := u64(8)
+	note_n := u32(len("# trailing note"))
+	manual_facts := [1]tape.Fact{{lo = note_lo, n = note_n, node = 0, kind = .Comment}}
+	fdoc.src = transmute([]u8)fsrc
+	fdoc.facts = manual_facts[:]
+	fdoc.present = {.Comment}
+	fblob, s4 := bstury.save_document(&fdoc, {compression = .None})
+	fdoc.src = orig_src
+	fdoc.facts = orig_facts
+	fdoc.present = orig_present
+	testing.expect_value(t, s4.kind, bstury.Error_Kind.None)
+	defer delete(fblob)
+
+	refs := [1]u32{0}
+	_, ferr_valid := bstury.fetch_rows(fblob, refs[:])
+	testing.expect_value(t, ferr_valid.kind, bstury.Error_Kind.Unsupported)
+
+	// Corrupt the `Facts` stream inside the tabular blob: `fetch_rows` must still refuse it (never bypass validation).
+	fmut := make([]u8, len(fblob)); defer delete(fmut); copy(fmut, fblob)
+	fdoc_off := int(rd_u64_c(fmut, 64))
+	fns := int(fmut[fdoc_off + 23])
+	fcur := fdoc_off + int((u64(64 + fns * 24) + 7) & ~u64(7))
+	ffacts_off := -1
+	for i in 0 ..< fns {
+		e_at := fdoc_off + 64 + i * 24
+		kb := fmut[e_at]
+		slen := int(rd_u64_c(fmut, e_at + 16))
+		if kb == 7 { // Stream_Kind.Facts
+			ffacts_off = fcur
+			break
+		}
+		fcur += int((u64(slen) + 7) & ~u64(7))
+	}
+	testing.expect(t, ffacts_off >= 0)
+	fmut[ffacts_off + 12] = 0xFF // invalid fact kind
+	_, ferr_corrupt := bstury.fetch_rows(fmut, refs[:])
+	testing.expect(t, ferr_corrupt.kind != .None)
 }

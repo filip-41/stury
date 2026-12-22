@@ -7,6 +7,8 @@ import "core:slice"
 import "core:strings"
 import "core:testing"
 import "stury:formats/arrow"
+import "stury:formats/parquet"
+import "stury:formats/toml"
 import "stury:host"
 import "stury:formats/json"
 import "stury:lib/core/tape"
@@ -278,11 +280,24 @@ encode_test_field :: proc(b: ^Test_Fbb, f: ^arrow.Field) -> u32 {
 		tfbb_start(b, 0)
 		type_off = tfbb_end(b)
 	}
+	dict_off: u32
+	if f.has_dict {
+		tfbb_start(b, 2)
+		tfbb_slot(b, 0, f.dict_index_bits, i32(0))
+		tfbb_slot(b, 1, f.dict_signed, false)
+		idx_off := tfbb_end(b)
+		tfbb_start(b, 4)
+		tfbb_slot(b, 0, f.dict_id, i64(0))
+		tfbb_slot_off(b, 1, idx_off)
+		tfbb_slot(b, 2, f.dict_ordered, false)
+		dict_off = tfbb_end(b)
+	}
 	tfbb_start(b, 7)
 	tfbb_slot_off(b, 0, name_off)
 	tfbb_slot(b, 1, f.nullable, false)
 	tfbb_slot(b, 2, u8(f.kind), u8(0))
 	tfbb_slot_off(b, 3, type_off)
+	tfbb_slot_off(b, 4, dict_off)
 	tfbb_slot_off(b, 5, ch_off)
 	return tfbb_end(b)
 }
@@ -2122,5 +2137,990 @@ arrow_null_map_key_and_budget_memory :: proc(t: ^testing.T) {
 		ds := build_custom_ipc_stream(cols, nil, nil, nil, .None)
 		defer delete(ds)
 		testing.expect(t, arrow.validate(ds, .Stream, {dups = .Refuse}) != nil)
+	}
+}
+
+@(private)
+build_custom_dict_ipc :: proc(
+	as_file: bool,
+	fields: []arrow.Field,
+	dict_id: i64,
+	dict_is_delta: bool,
+	dict_rows: i64,
+	dict_nodes: []Test_Field_Node,
+	dict_raw_bufs: [][]u8,
+	batch_rows: i64,
+	batch_nodes: []Test_Field_Node,
+	batch_raw_bufs: [][]u8,
+) -> []u8 {
+	out := make([dynamic]u8)
+	if as_file {
+		append(&out, ..transmute([]u8)string("ARROW1\x00\x00"))
+	}
+
+	b: Test_Fbb
+	tfbb_init(&b)
+	defer tfbb_destroy(&b)
+	fo := make([]u32, len(fields))
+	defer delete(fo)
+	for &f, i in fields { fo[i] = encode_test_field(&b, &f) }
+	fv := tfbb_off_vec(&b, fo)
+	tfbb_start(&b, 4)
+	tfbb_slot_off(&b, 1, fv)
+	sch := tfbb_end(&b)
+	tfbb_start(&b, 5)
+	tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0))
+	tfbb_slot(&b, 1, TEST_HDR_SCHEMA, u8(0))
+	tfbb_slot_off(&b, 2, sch)
+	msg := tfbb_end(&b)
+	append_encapsulated_msg(&out, tfbb_finish(&b, msg), nil)
+
+	encode_rb_table :: proc(b: ^Test_Fbb, rows: i64, nodes: []Test_Field_Node, raw_bufs: [][]u8) -> (rb_off: u32, body: [dynamic]u8) {
+		bdescs := make([]Test_Buffer_Desc, len(raw_bufs))
+		defer delete(bdescs)
+		for raw, k in raw_bufs {
+			for len(body) & 7 != 0 { append(&body, 0) }
+			off := i64(len(body))
+			if len(raw) > 0 { append(&body, ..raw) }
+			bdescs[k] = {offset = off, length = i64(len(raw))}
+		}
+		for len(body) & 7 != 0 { append(&body, 0) }
+		tfbb_prep(b, 8, len(bdescs) * 16)
+		for k := len(bdescs) - 1; k >= 0; k -= 1 {
+			tfbb_put(b, bdescs[k].length)
+			tfbb_put(b, bdescs[k].offset)
+		}
+		tfbb_put(b, u32(len(bdescs)))
+		boff := tfbb_offset(b)
+		tfbb_prep(b, 8, len(nodes) * 16)
+		for k := len(nodes) - 1; k >= 0; k -= 1 {
+			tfbb_put(b, nodes[k].null_count)
+			tfbb_put(b, nodes[k].length)
+		}
+		tfbb_put(b, u32(len(nodes)))
+		noff := tfbb_offset(b)
+		tfbb_start(b, 4)
+		tfbb_slot(b, 0, rows, i64(0))
+		tfbb_slot_off(b, 1, noff)
+		tfbb_slot_off(b, 2, boff)
+		rb_off = tfbb_end(b)
+		return rb_off, body
+	}
+
+	Test_Block :: struct {
+		offset:      i64,
+		meta_length: i32,
+		body_length: i64,
+	}
+
+	// DictionaryBatch message (header type 2).
+	dict_off := i64(len(out))
+	tfbb_destroy(&b)
+	tfbb_init(&b)
+	drb_off, dbody := encode_rb_table(&b, dict_rows, dict_nodes, dict_raw_bufs)
+	defer delete(dbody)
+	tfbb_start(&b, 3)
+	tfbb_slot(&b, 0, dict_id, i64(0))
+	tfbb_slot_off(&b, 1, drb_off)
+	tfbb_slot(&b, 2, dict_is_delta, false)
+	db_off := tfbb_end(&b)
+	tfbb_start(&b, 5)
+	tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0))
+	tfbb_slot(&b, 1, u8(2), u8(0)) // DictionaryBatch
+	tfbb_slot_off(&b, 2, db_off)
+	tfbb_slot(&b, 3, i64(len(dbody)), i64(0))
+	dmsg := tfbb_end(&b)
+	dfb := tfbb_finish(&b, dmsg)
+	dict_meta_len := i32(8 + len(dfb) + ((-len(dfb)) & 7))
+	append_encapsulated_msg(&out, dfb, dbody[:])
+	dict_blk := Test_Block{offset = dict_off, meta_length = dict_meta_len, body_length = i64(len(dbody))}
+
+	// RecordBatch message (header type 3).
+	rb_off_pos := i64(len(out))
+	tfbb_destroy(&b)
+	tfbb_init(&b)
+	rb_off, rbody := encode_rb_table(&b, batch_rows, batch_nodes, batch_raw_bufs)
+	defer delete(rbody)
+	tfbb_start(&b, 5)
+	tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0))
+	tfbb_slot(&b, 1, TEST_HDR_RECORD_BATCH, u8(0))
+	tfbb_slot_off(&b, 2, rb_off)
+	tfbb_slot(&b, 3, i64(len(rbody)), i64(0))
+	rmsg := tfbb_end(&b)
+	rfb := tfbb_finish(&b, rmsg)
+	rb_meta_len := i32(8 + len(rfb) + ((-len(rfb)) & 7))
+	append_encapsulated_msg(&out, rfb, rbody[:])
+	rb_blk := Test_Block{offset = rb_off_pos, meta_length = rb_meta_len, body_length = i64(len(rbody))}
+
+	if as_file {
+		// EOS marker + Footer + footer_len + ARROW1.
+		eos := [8]u8{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}
+		append(&out, ..eos[:])
+		tfbb_destroy(&b)
+		tfbb_init(&b)
+		// recordBatches block vector.
+		tfbb_prep(&b, 8, 24)
+		tfbb_put(&b, rb_blk.body_length)
+		tfbb_put(&b, i32(0))
+		tfbb_put(&b, rb_blk.meta_length)
+		tfbb_put(&b, rb_blk.offset)
+		tfbb_put(&b, u32(1))
+		rbs_off := tfbb_offset(&b)
+		// dictionaries block vector.
+		tfbb_prep(&b, 8, 24)
+		tfbb_put(&b, dict_blk.body_length)
+		tfbb_put(&b, i32(0))
+		tfbb_put(&b, dict_blk.meta_length)
+		tfbb_put(&b, dict_blk.offset)
+		tfbb_put(&b, u32(1))
+		dbs_off := tfbb_offset(&b)
+		// schema.
+		for &f, i in fields { fo[i] = encode_test_field(&b, &f) }
+		fv2 := tfbb_off_vec(&b, fo)
+		tfbb_start(&b, 4)
+		tfbb_slot_off(&b, 1, fv2)
+		sch2 := tfbb_end(&b)
+		tfbb_start(&b, 5)
+		tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0))
+		tfbb_slot_off(&b, 1, sch2)
+		tfbb_slot_off(&b, 2, dbs_off)
+		tfbb_slot_off(&b, 3, rbs_off)
+		foot := tfbb_end(&b)
+		ffb := tfbb_finish(&b, foot)
+		append(&out, ..ffb)
+		flen: [4]u8
+		intrinsics.unaligned_store((^i32le)(&flen[0]), i32le(len(ffb)))
+		append(&out, ..flen[:])
+		append(&out, ..transmute([]u8)string("ARROW1"))
+	} else {
+		eos := [8]u8{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}
+		append(&out, ..eos[:])
+	}
+	return out[:]
+}
+
+@(test)
+arrow_dictionary_ipc_read_and_validation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Dictionary: ["red", "green", "blue"], rows: ["red", "green", null, "blue", "red"] + n: [10, 20, 30, 40, 50].
+	fields := [2]arrow.Field{
+		{name = "color", kind = .Utf8, nullable = true, has_dict = true, dict_id = 0, dict_index_bits = 32, dict_signed = true},
+		{name = "n", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+	}
+	dict_offs := [4]i32le{0, 3, 8, 12}
+	dict_data := "redgreenblue"
+	dict_nodes := [1]Test_Field_Node{{length = 3, null_count = 0}}
+	dict_bufs := [3][]u8{nil, slice.to_bytes(dict_offs[:]), transmute([]u8)dict_data}
+
+	// Row validity bitmap for `color`: bit 2 is 0 (null), bits 0,1,3,4 are 1 -> 0b11011 = 0x1B.
+	color_val := [1]u8{0x1B}
+	color_idx := [5]i32le{0, 1, 0, 2, 0}
+	n_vals := [5]i64le{10, 20, 30, 40, 50}
+	batch_nodes := [2]Test_Field_Node{{length = 5, null_count = 1}, {length = 5, null_count = 0}}
+	batch_bufs := [4][]u8{color_val[:], slice.to_bytes(color_idx[:]), nil, slice.to_bytes(n_vals[:])}
+
+	want_colors := [5]string{"red", "green", "", "blue", "red"}
+	for as_file in ([2]bool{true, false}) {
+		spec := arrow.Spec.File if as_file else .Stream
+		ipc := build_custom_dict_ipc(as_file, fields[:], 0, false, 3, dict_nodes[:], dict_bufs[:], 5, batch_nodes[:], batch_bufs[:])
+		defer delete(ipc)
+
+		// 1. validate
+		testing.expectf(t, arrow.validate(ipc, spec) == nil, "validate as_file=%v failed", as_file)
+
+		// 2. inspect
+		info, ierr := arrow.inspect(ipc)
+		testing.expect_value(t, ierr, nil)
+		defer arrow.inspect_destroy(&info)
+		testing.expect_value(t, info.num_rows, i64(5))
+		testing.expect_value(t, len(info.columns), 2)
+		testing.expect_value(t, info.columns[0].name, "color")
+		testing.expect_value(t, info.columns[0].type_name, "dictionary<values=utf8, indices=int32>")
+		testing.expect_value(t, info.columns[0].null_count, i64(1))
+
+		// 3. build
+		doc, berr := arrow.build(ipc, spec)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+		r := tape.Reader{doc = &doc}
+		for ri in 0 ..< 5 {
+			row, rp := tape.element(r, tape.ROOT, ri)
+			testing.expect_value(t, rp, tape.Presence.Found)
+			cn, cp := tape.member(r, row, "color")
+			testing.expect_value(t, cp, tape.Presence.Found)
+			if ri == 2 {
+				testing.expect_value(t, doc.nodes[cn].kind, tape.Kind.Null)
+			} else {
+				tbuf: [32]u8
+				s, sok := tape.node_text(&doc, doc.nodes[cn], tbuf[:])
+				testing.expectf(t, sok && s == want_colors[ri], "row %d got %q want %q", ri, s, want_colors[ri])
+			}
+			nn, _ := tape.member(r, row, "n")
+			num, nok := tape.node_number(&doc, nn)
+			testing.expect(t, nok && i64(num.bits) == i64((ri + 1) * 10))
+		}
+
+		// 4. scan
+		dem, derr := tape.demand_of({{tape.All{}, tape.Name("color")}})
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&dem)
+		sdoc, serr := arrow.scan(ipc, &dem, spec)
+		testing.expect_value(t, serr, nil)
+		defer tape.destroy(&sdoc)
+		testing.expect_value(t, len(sdoc.partial.answers), 5)
+
+		// 5. records
+		rec := arrow.records_open(ipc, .Elements, spec)
+		defer tape.destroy_records(&rec)
+		rm: [8]tape.Record
+		rd: [8]tape.Document
+		got_n := arrow.records_scan(&rec, nil, rm[:], rd[:])
+		testing.expect_value(t, rec.err, nil)
+		testing.expect_value(t, got_n, 5)
+	}
+
+	// Out-of-range dictionary index must be rejected by both validate and build.
+	bad_idx := [5]i32le{0, 1, 0, 99, 0}
+	bad_bufs := [4][]u8{color_val[:], slice.to_bytes(bad_idx[:]), nil, slice.to_bytes(n_vals[:])}
+	bad_ipc := build_custom_dict_ipc(true, fields[:], 0, false, 3, dict_nodes[:], dict_bufs[:], 5, batch_nodes[:], bad_bufs[:])
+	defer delete(bad_ipc)
+	testing.expect(t, arrow.validate(bad_ipc, .File) != nil)
+	_, berr_oob := arrow.build(bad_ipc, .File)
+	testing.expect(t, berr_oob != nil)
+
+	// Unsupported `isDelta = true` dictionary batch must be refused cleanly.
+	delta_ipc := build_custom_dict_ipc(true, fields[:], 0, true, 3, dict_nodes[:], dict_bufs[:], 5, batch_nodes[:], batch_bufs[:])
+	defer delete(delta_ipc)
+	testing.expect(t, arrow.validate(delta_ipc, .File) != nil)
+}
+
+@(test)
+arrow_decimal_write_preservation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Decimal128(10, 2): write with explicit schema -> read -> rewrite with inferred schema -> verify Decimal128 preserved!
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`[{"d":"123.45"},{"d":"-0.01"},{"d":"99999999.99"}]`))
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		flds := [1]arrow.Field{{name = "d", kind = .Decimal, dec_prec = 10, dec_scale = 2, bit_width = 128, nullable = true}}
+		sch := arrow.Schema{fields = flds[:]}
+		ipc1, _, werr1 := arrow.write(&jdoc, .File, {}, {schema = &sch})
+		testing.expect_value(t, werr1, nil)
+		defer delete(ipc1)
+
+		doc1, berr1 := arrow.build(ipc1, .File)
+		testing.expect_value(t, berr1, nil)
+		defer tape.destroy(&doc1)
+
+		// Rewrite with inferred schema (no explicit schema!).
+		ipc2, _, werr2 := arrow.write(&doc1, .File)
+		testing.expect_value(t, werr2, nil)
+		defer delete(ipc2)
+
+		info, ierr := arrow.inspect(ipc2)
+		testing.expect_value(t, ierr, nil)
+		defer arrow.inspect_destroy(&info)
+		testing.expectf(t, strings.has_prefix(info.columns[0].type_name, "decimal128("), "expected decimal128, got %q", info.columns[0].type_name)
+
+		doc2, berr2 := arrow.build(ipc2, .File)
+		testing.expect_value(t, berr2, nil)
+		defer tape.destroy(&doc2)
+		want := [3]string{"123.45", "-0.01", "99999999.99"}
+		r := tape.Reader{doc = &doc2}
+		for ri in 0 ..< 3 {
+			row, _ := tape.element(r, tape.ROOT, ri)
+			dn, _ := tape.member(r, row, "d")
+			testing.expect_value(t, string(tape.span_bytes(&doc2, doc2.nodes[dn].lo, doc2.nodes[dn].n)), want[ri])
+		}
+	}
+
+	// 2. Decimal128(38, 9) high-precision values beyond f64 53-bit mantissa must round-trip losslessly!
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`[{"d381":"12345678901234567890.123456789"},{"d381":"1.000000000"}]`))
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		flds := [1]arrow.Field{{name = "d381", kind = .Decimal, dec_prec = 38, dec_scale = 9, bit_width = 128, nullable = true}}
+		sch := arrow.Schema{fields = flds[:]}
+		ipc1, _, werr1 := arrow.write(&jdoc, .File, {}, {schema = &sch})
+		testing.expect_value(t, werr1, nil)
+		defer delete(ipc1)
+
+		doc1, berr1 := arrow.build(ipc1, .File)
+		testing.expect_value(t, berr1, nil)
+		defer tape.destroy(&doc1)
+
+		ipc2, _, werr2 := arrow.write(&doc1, .File)
+		testing.expect_value(t, werr2, nil)
+		defer delete(ipc2)
+
+		info, ierr := arrow.inspect(ipc2)
+		testing.expect_value(t, ierr, nil)
+		defer arrow.inspect_destroy(&info)
+		testing.expectf(t, strings.has_prefix(info.columns[0].type_name, "decimal128("), "expected decimal128, got %q", info.columns[0].type_name)
+
+		doc2, berr2 := arrow.build(ipc2, .File)
+		testing.expect_value(t, berr2, nil)
+		defer tape.destroy(&doc2)
+		r := tape.Reader{doc = &doc2}
+		row0, _ := tape.element(r, tape.ROOT, 0)
+		dn0, _ := tape.member(r, row0, "d381")
+		testing.expect_value(t, string(tape.span_bytes(&doc2, doc2.nodes[dn0].lo, doc2.nodes[dn0].n)), "12345678901234567890.123456789")
+		row1, _ := tape.element(r, tape.ROOT, 1)
+		dn1, _ := tape.member(r, row1, "d381")
+		testing.expect_value(t, string(tape.span_bytes(&doc2, doc2.nodes[dn1].lo, doc2.nodes[dn1].n)), "1.000000000")
+	}
+}
+
+@(private = "file")
+build_dict_ipc_custom :: proc(
+	as_file: bool,
+	fields: []arrow.Field,
+	dict_ids: []i64,
+	dict_rows: []i64,
+	dict_nodes: [][]Test_Field_Node,
+	dict_raw_bufs: [][][]u8,
+	batch_rows: []i64,
+	batch_nodes: [][]Test_Field_Node,
+	batch_raw_bufs: [][][]u8,
+	batch_codec := arrow.Compression_Codec.None,
+	dicts_after_batches := false,
+) -> []u8 {
+	out := make([dynamic]u8)
+	if as_file {
+		append(&out, ..transmute([]u8)string("ARROW1\x00\x00"))
+	}
+
+	b: Test_Fbb
+	tfbb_init(&b)
+	defer tfbb_destroy(&b)
+	fo := make([]u32, len(fields))
+	defer delete(fo)
+	for &f, i in fields { fo[i] = encode_test_field(&b, &f) }
+	fv := tfbb_off_vec(&b, fo)
+	tfbb_start(&b, 4)
+	tfbb_slot_off(&b, 1, fv)
+	sch := tfbb_end(&b)
+	tfbb_start(&b, 5)
+	tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0))
+	tfbb_slot(&b, 1, TEST_HDR_SCHEMA, u8(0))
+	tfbb_slot_off(&b, 2, sch)
+	msg := tfbb_end(&b)
+	append_encapsulated_msg(&out, tfbb_finish(&b, msg), nil)
+
+	encode_rb :: proc(b: ^Test_Fbb, rows: i64, nodes: []Test_Field_Node, raw_bufs: [][]u8, codec: arrow.Compression_Codec) -> (rb_off: u32, body: [dynamic]u8) {
+		bdescs := make([]Test_Buffer_Desc, len(raw_bufs))
+		defer delete(bdescs)
+		for raw, k in raw_bufs {
+			for len(body) & 7 != 0 { append(&body, 0) }
+			off := i64(len(body))
+			if len(raw) > 0 { append(&body, ..raw) }
+			bdescs[k] = {offset = off, length = i64(len(raw))}
+		}
+		for len(body) & 7 != 0 { append(&body, 0) }
+		tfbb_prep(b, 8, len(bdescs) * 16)
+		for k := len(bdescs) - 1; k >= 0; k -= 1 {
+			tfbb_put(b, bdescs[k].length)
+			tfbb_put(b, bdescs[k].offset)
+		}
+		tfbb_put(b, u32(len(bdescs)))
+		boff := tfbb_offset(b)
+		tfbb_prep(b, 8, len(nodes) * 16)
+		for k := len(nodes) - 1; k >= 0; k -= 1 {
+			tfbb_put(b, nodes[k].null_count)
+			tfbb_put(b, nodes[k].length)
+		}
+		tfbb_put(b, u32(len(nodes)))
+		noff := tfbb_offset(b)
+		comp_off: u32
+		if codec == .Zstd {
+			tfbb_start(b, 2)
+			tfbb_slot(b, 0, i8(1), i8(0))
+			comp_off = tfbb_end(b)
+		} else if codec == .LZ4_Frame {
+			tfbb_start(b, 2)
+			comp_off = tfbb_end(b)
+		}
+		tfbb_start(b, 4)
+		tfbb_slot(b, 0, rows, i64(0))
+		tfbb_slot_off(b, 1, noff)
+		tfbb_slot_off(b, 2, boff)
+		tfbb_slot_off(b, 3, comp_off)
+		rb_off = tfbb_end(b)
+		return rb_off, body
+	}
+
+	Test_Block :: struct {
+		offset:      i64,
+		meta_length: i32,
+		body_length: i64,
+	}
+	dict_blks := make([dynamic]Test_Block)
+	defer delete(dict_blks)
+	rb_blks := make([dynamic]Test_Block)
+	defer delete(rb_blks)
+
+	emit_dicts := proc(
+		out: ^[dynamic]u8,
+		b: ^Test_Fbb,
+		dict_ids: []i64,
+		dict_rows: []i64,
+		dict_nodes: [][]Test_Field_Node,
+		dict_raw_bufs: [][][]u8,
+		dict_blks: ^[dynamic]Test_Block,
+		encode_rb: proc(b: ^Test_Fbb, rows: i64, nodes: []Test_Field_Node, raw_bufs: [][]u8, codec: arrow.Compression_Codec) -> (u32, [dynamic]u8),
+	) {
+		for di in 0 ..< len(dict_ids) {
+			dict_off := i64(len(out^))
+			tfbb_destroy(b)
+			tfbb_init(b)
+			drb_off, dbody := encode_rb(b, dict_rows[di], dict_nodes[di], dict_raw_bufs[di], .None)
+			defer delete(dbody)
+			tfbb_start(b, 3)
+			tfbb_slot(b, 0, dict_ids[di], i64(0))
+			tfbb_slot_off(b, 1, drb_off)
+			db_off := tfbb_end(b)
+			tfbb_start(b, 5)
+			tfbb_slot(b, 0, TEST_METADATA_VERSION_V5, i16(0))
+			tfbb_slot(b, 1, u8(2), u8(0))
+			tfbb_slot_off(b, 2, db_off)
+			tfbb_slot(b, 3, i64(len(dbody)), i64(0))
+			dmsg := tfbb_end(b)
+			dfb := tfbb_finish(b, dmsg)
+			dict_meta_len := i32(8 + len(dfb) + ((-len(dfb)) & 7))
+			append_encapsulated_msg(out, dfb, dbody[:])
+			append(dict_blks, Test_Block{offset = dict_off, meta_length = dict_meta_len, body_length = i64(len(dbody))})
+		}
+	}
+
+	emit_rbs := proc(
+		out: ^[dynamic]u8,
+		b: ^Test_Fbb,
+		batch_rows: []i64,
+		batch_nodes: [][]Test_Field_Node,
+		batch_raw_bufs: [][][]u8,
+		batch_codec: arrow.Compression_Codec,
+		rb_blks: ^[dynamic]Test_Block,
+		encode_rb: proc(b: ^Test_Fbb, rows: i64, nodes: []Test_Field_Node, raw_bufs: [][]u8, codec: arrow.Compression_Codec) -> (u32, [dynamic]u8),
+	) {
+		for bi in 0 ..< len(batch_rows) {
+			rb_off_pos := i64(len(out^))
+			tfbb_destroy(b)
+			tfbb_init(b)
+			rb_off, rbody := encode_rb(b, batch_rows[bi], batch_nodes[bi], batch_raw_bufs[bi], batch_codec)
+			defer delete(rbody)
+			tfbb_start(b, 5)
+			tfbb_slot(b, 0, TEST_METADATA_VERSION_V5, i16(0))
+			tfbb_slot(b, 1, TEST_HDR_RECORD_BATCH, u8(0))
+			tfbb_slot_off(b, 2, rb_off)
+			tfbb_slot(b, 3, i64(len(rbody)), i64(0))
+			rmsg := tfbb_end(b)
+			rfb := tfbb_finish(b, rmsg)
+			rb_meta_len := i32(8 + len(rfb) + ((-len(rfb)) & 7))
+			append_encapsulated_msg(out, rfb, rbody[:])
+			append(rb_blks, Test_Block{offset = rb_off_pos, meta_length = rb_meta_len, body_length = i64(len(rbody))})
+		}
+	}
+
+	if dicts_after_batches {
+		emit_rbs(&out, &b, batch_rows, batch_nodes, batch_raw_bufs, batch_codec, &rb_blks, encode_rb)
+		emit_dicts(&out, &b, dict_ids, dict_rows, dict_nodes, dict_raw_bufs, &dict_blks, encode_rb)
+	} else {
+		emit_dicts(&out, &b, dict_ids, dict_rows, dict_nodes, dict_raw_bufs, &dict_blks, encode_rb)
+		emit_rbs(&out, &b, batch_rows, batch_nodes, batch_raw_bufs, batch_codec, &rb_blks, encode_rb)
+	}
+
+	eos := [8]u8{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}
+	append(&out, ..eos[:])
+	if as_file {
+		tfbb_destroy(&b)
+		tfbb_init(&b)
+		rbs_off: u32
+		if len(rb_blks) > 0 {
+			tfbb_prep(&b, 8, len(rb_blks) * 24)
+			for i := len(rb_blks) - 1; i >= 0; i -= 1 {
+				tfbb_put(&b, rb_blks[i].body_length)
+				tfbb_put(&b, i32(0))
+				tfbb_put(&b, rb_blks[i].meta_length)
+				tfbb_put(&b, rb_blks[i].offset)
+			}
+			tfbb_put(&b, u32(len(rb_blks)))
+			rbs_off = tfbb_offset(&b)
+		}
+		dbs_off: u32
+		if len(dict_blks) > 0 {
+			tfbb_prep(&b, 8, len(dict_blks) * 24)
+			for i := len(dict_blks) - 1; i >= 0; i -= 1 {
+				tfbb_put(&b, dict_blks[i].body_length)
+				tfbb_put(&b, i32(0))
+				tfbb_put(&b, dict_blks[i].meta_length)
+				tfbb_put(&b, dict_blks[i].offset)
+			}
+			tfbb_put(&b, u32(len(dict_blks)))
+			dbs_off = tfbb_offset(&b)
+		}
+		for &f, i in fields { fo[i] = encode_test_field(&b, &f) }
+		fv2 := tfbb_off_vec(&b, fo)
+		tfbb_start(&b, 4)
+		tfbb_slot_off(&b, 1, fv2)
+		sch2 := tfbb_end(&b)
+		tfbb_start(&b, 5)
+		tfbb_slot(&b, 0, TEST_METADATA_VERSION_V5, i16(0))
+		tfbb_slot_off(&b, 1, sch2)
+		tfbb_slot_off(&b, 2, dbs_off)
+		tfbb_slot_off(&b, 3, rbs_off)
+		foot := tfbb_end(&b)
+		ffb := tfbb_finish(&b, foot)
+		append(&out, ..ffb)
+		flen: [4]u8
+		intrinsics.unaligned_store((^i32le)(&flen[0]), i32le(len(ffb)))
+		append(&out, ..flen[:])
+		append(&out, ..transmute([]u8)string("ARROW1"))
+	}
+	return out[:]
+}
+
+@(test)
+arrow_dict_temporal_decimal_and_nested_slab_growth :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Dictionary-encoded Date32 with 256 entries forces slab reallocations inside `format_field_into_slab`.
+	{
+		N :: 256
+		fields := [1]arrow.Field{
+			{name = "d", kind = .Date, date_unit = .Day, nullable = true, has_dict = true, dict_id = 0, dict_index_bits = 16, dict_signed = true},
+		}
+		days := make([]i32le, N)
+		defer delete(days)
+		for i in 0 ..< N {
+			days[i] = i32le(i)
+		}
+		dict_nodes := [1]Test_Field_Node{{length = N, null_count = 0}}
+		dict_bufs := [2][]u8{nil, slice.to_bytes(days)}
+		idxs := [4]i16le{0, 31, 59, 255}
+		rec_nodes := [1]Test_Field_Node{{length = 4, null_count = 0}}
+		rec_bufs := [2][]u8{nil, slice.to_bytes(idxs[:])}
+
+		ipc := build_custom_dict_ipc(true, fields[:], 0, false, N, dict_nodes[:], dict_bufs[:], 4, rec_nodes[:], rec_bufs[:])
+		defer delete(ipc)
+		testing.expect_value(t, arrow.validate(ipc, .File), nil)
+		doc, berr := arrow.build(ipc, .File)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		want := [4]string{"1970-01-01", "1970-02-01", "1970-03-01", "1970-09-13"}
+		r := tape.Reader{doc = &doc}
+		for ri in 0 ..< 4 {
+			row, _ := tape.element(r, tape.ROOT, ri)
+			dn, _ := tape.member(r, row, "d")
+			testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[dn].lo, doc.nodes[dn].n)), want[ri])
+		}
+	}
+
+	// 2. Dictionary-encoded Decimal128(18, 2) with 256 entries triggers slab growth during formatting.
+	{
+		N :: 256
+		fields := [1]arrow.Field{
+			{name = "amt", kind = .Decimal, dec_prec = 18, dec_scale = 2, bit_width = 128, nullable = true, has_dict = true, dict_id = 0, dict_index_bits = 16, dict_signed = true},
+		}
+		dec_vals := make([]i128le, N)
+		defer delete(dec_vals)
+		for i in 0 ..< N {
+			dec_vals[i] = i128le(i * 100 + 25)
+		}
+		dict_nodes := [1]Test_Field_Node{{length = N, null_count = 0}}
+		dict_bufs := [2][]u8{nil, slice.to_bytes(dec_vals)}
+		idxs := [3]i16le{0, 12, 255}
+		rec_nodes := [1]Test_Field_Node{{length = 3, null_count = 0}}
+		rec_bufs := [2][]u8{nil, slice.to_bytes(idxs[:])}
+
+		ipc := build_custom_dict_ipc(false, fields[:], 0, false, N, dict_nodes[:], dict_bufs[:], 3, rec_nodes[:], rec_bufs[:])
+		defer delete(ipc)
+		testing.expect_value(t, arrow.validate(ipc, .Stream), nil)
+		doc, berr := arrow.build(ipc, .Stream)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		want := [3]string{"0.25", "12.25", "255.25"}
+		r := tape.Reader{doc = &doc}
+		for ri in 0 ..< 3 {
+			row, _ := tape.element(r, tape.ROOT, ri)
+			an, _ := tape.member(r, row, "amt")
+			testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[an].lo, doc.nodes[an].n)), want[ri])
+		}
+	}
+
+	// 3. Nested List<Date32> with 256 elements triggers slab reallocation in `prepare_batch_columns`.
+	{
+		N :: 256
+		child := [1]arrow.Field{{name = "item", kind = .Date, date_unit = .Day, nullable = false}}
+		fields := [1]arrow.Field{{name = "ds", kind = .List, nullable = false, children = child[:]}}
+		offs := [2]i32le{0, N}
+		days := make([]i32le, N)
+		defer delete(days)
+		for i in 0 ..< N { days[i] = i32le(i) }
+		fns := [2]Test_Field_Node{{length = 1}, {length = N}}
+		bufs := [4][]u8{nil, slice.to_bytes(offs[:]), nil, slice.to_bytes(days)}
+		ipc := build_custom_ipc_stream(fields[:], []i64{1}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
+		defer delete(ipc)
+		doc, berr := arrow.build(ipc, .Stream)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+		r := tape.Reader{doc = &doc}
+		row0, _ := tape.element(r, tape.ROOT, 0)
+		arr, _ := tape.member(r, row0, "ds")
+		e0, _ := tape.element(r, arr, 0)
+		e255, _ := tape.element(r, arr, 255)
+		testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[e0].lo, doc.nodes[e0].n)), "1970-01-01")
+		testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[e255].lo, doc.nodes[e255].n)), "1970-09-13")
+	}
+}
+
+@(test)
+arrow_map_dict_entries_and_dict_key_dups :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Hostile IPC: Map with dictionary-encoded `entries` struct must be rejected cleanly.
+	{
+		kv := [2]arrow.Field{
+			{name = "key", kind = .Utf8, nullable = false},
+			{name = "value", kind = .Int, bit_width = 64, is_signed = true, nullable = true},
+		}
+		entries := [1]arrow.Field{
+			{name = "entries", kind = .Struct, nullable = false, children = kv[:], has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		}
+		fields := [1]arrow.Field{{name = "m", kind = .Map, nullable = true, children = entries[:]}}
+		bad := build_custom_ipc_stream(fields[:], nil, nil, nil, .None)
+		defer delete(bad)
+		err := arrow.validate(bad, .Stream)
+		flt, is_flt := err.(tape.Fault)
+		testing.expectf(t, is_flt && flt.detail == 9, "expected Unsupported_Type fault, got %v", err)
+		_, berr := arrow.build(bad, .Stream)
+		testing.expect(t, berr != nil)
+	}
+
+	// 2. Map<Dict<i8, Utf8>, Int64> and Map<Dict<i8, Utf8>, Null> under `dups = .Refuse` (uncompressed & compressed).
+	dict_offs := [3]i32le{0, 1, 2}
+	dict_data := "ab"
+	dict_nodes := [1]Test_Field_Node{{length = 2}}
+	dict_bufs := [3][]u8{nil, slice.to_bytes(dict_offs[:]), transmute([]u8)dict_data}
+	map_offs := [2]i32le{0, 2}
+	uniq_idx := [2]i8{0, 1}
+	dup_idx := [2]i8{0, 0}
+	int_vals := [2]i64le{10, 20}
+
+	// 2a: Map<Dict<i8, Utf8>, Int64>
+	{
+		kv := [2]arrow.Field{
+			{name = "key", kind = .Utf8, nullable = false, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "value", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
+		}
+		entries := [1]arrow.Field{{name = "entries", kind = .Struct, nullable = false, children = kv[:]}}
+		fields := [1]arrow.Field{{name = "m", kind = .Map, nullable = false, children = entries[:]}}
+		rec_nodes := [4]Test_Field_Node{{length = 1}, {length = 2}, {length = 2}, {length = 2}}
+		uniq_bufs := [7][]u8{nil, slice.to_bytes(map_offs[:]), nil, nil, slice.to_bytes(uniq_idx[:]), nil, slice.to_bytes(int_vals[:])}
+		dup_bufs := [7][]u8{nil, slice.to_bytes(map_offs[:]), nil, nil, slice.to_bytes(dup_idx[:]), nil, slice.to_bytes(int_vals[:])}
+
+		ipc_ok := build_custom_dict_ipc(false, fields[:], 0, false, 2, dict_nodes[:], dict_bufs[:], 1, rec_nodes[:], uniq_bufs[:])
+		defer delete(ipc_ok)
+		testing.expect_value(t, arrow.validate(ipc_ok, .Stream, {dups = .Refuse}), nil)
+		doc_ok, berr_ok := arrow.build(ipc_ok, .Stream, {dups = .Refuse})
+		testing.expect_value(t, berr_ok, nil)
+		tape.destroy(&doc_ok)
+
+		ipc_dup := build_custom_dict_ipc(false, fields[:], 0, false, 2, dict_nodes[:], dict_bufs[:], 1, rec_nodes[:], dup_bufs[:])
+		defer delete(ipc_dup)
+		verr := arrow.validate(ipc_dup, .Stream, {dups = .Refuse})
+		vflt, vok := verr.(tape.Fault)
+		testing.expectf(t, vok && vflt.kind == .Duplicate_Key, "expected Duplicate_Key, got %v", verr)
+		_, berr_dup := arrow.build(ipc_dup, .Stream, {dups = .Refuse})
+		bflt, bok := berr_dup.(tape.Fault)
+		testing.expectf(t, bok && bflt.kind == .Duplicate_Key, "expected Duplicate_Key in build, got %v", berr_dup)
+
+		rec_v := arrow.records_open(ipc_dup, .Elements, .Stream, {dups = .Refuse})
+		defer tape.destroy_records(&rec_v)
+		rout: [2]tape.Record
+		testing.expect_value(t, arrow.records_validate(&rec_v, rout[:]), 1)
+		rflt, rok := rec_v.err.(tape.Fault)
+		testing.expectf(t, rok && rflt.kind == .Duplicate_Key, "expected Duplicate_Key in records_validate, got %v", rec_v.err)
+	}
+
+	// 2b: Map<Dict<i8, Utf8>, Null> (value has 0 buffers -> `k_bi + 2 == len(bd.bufs)`), uncompressed and compressed.
+	{
+		kv := [2]arrow.Field{
+			{name = "key", kind = .Utf8, nullable = false, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "value", kind = .Null, nullable = true},
+		}
+		entries := [1]arrow.Field{{name = "entries", kind = .Struct, nullable = false, children = kv[:]}}
+		fields := [1]arrow.Field{{name = "m", kind = .Map, nullable = false, children = entries[:]}}
+		rec_nodes := [4]Test_Field_Node{{length = 1}, {length = 2}, {length = 2}, {length = 2, null_count = 2}}
+
+		for compressed in ([2]bool{false, true}) {
+			mo_raw := wrap_ipc_compressed(-1, slice.to_bytes(map_offs[:])) if compressed else slice.to_bytes(map_offs[:])
+			defer if compressed { delete(mo_raw) }
+			ui_raw := wrap_ipc_compressed(-1, slice.to_bytes(uniq_idx[:])) if compressed else slice.to_bytes(uniq_idx[:])
+			defer if compressed { delete(ui_raw) }
+			di_raw := wrap_ipc_compressed(-1, slice.to_bytes(dup_idx[:])) if compressed else slice.to_bytes(dup_idx[:])
+			defer if compressed { delete(di_raw) }
+
+			codec := arrow.Compression_Codec.LZ4_Frame if compressed else .None
+			uniq_bufs := [5][]u8{nil, mo_raw, nil, nil, ui_raw}
+			dup_bufs := [5][]u8{nil, mo_raw, nil, nil, di_raw}
+
+			ipc_ok := build_dict_ipc_custom(
+				false, fields[:],
+				[]i64{0}, []i64{2}, [][]Test_Field_Node{dict_nodes[:]}, [][][]u8{dict_bufs[:]},
+				[]i64{1}, [][]Test_Field_Node{rec_nodes[:]}, [][][]u8{uniq_bufs[:]},
+				batch_codec = codec,
+			)
+			defer delete(ipc_ok)
+			testing.expectf(t, arrow.validate(ipc_ok, .Stream, {dups = .Refuse}) == nil, "Map<Dict,Null> unique failed compressed=%v", compressed)
+			doc_ok, berr_ok := arrow.build(ipc_ok, .Stream, {dups = .Refuse})
+			testing.expect_value(t, berr_ok, nil)
+			tape.destroy(&doc_ok)
+
+			ipc_dup := build_dict_ipc_custom(
+				false, fields[:],
+				[]i64{0}, []i64{2}, [][]Test_Field_Node{dict_nodes[:]}, [][][]u8{dict_bufs[:]},
+				[]i64{1}, [][]Test_Field_Node{rec_nodes[:]}, [][][]u8{dup_bufs[:]},
+				batch_codec = codec,
+			)
+			defer delete(ipc_dup)
+			verr := arrow.validate(ipc_dup, .Stream, {dups = .Refuse})
+			vflt, vok := verr.(tape.Fault)
+			testing.expectf(t, vok && vflt.kind == .Duplicate_Key, "Map<Dict,Null> dup validate compressed=%v got %v", compressed, verr)
+			_, berr_dup := arrow.build(ipc_dup, .Stream, {dups = .Refuse})
+			bflt, bok := berr_dup.(tape.Fault)
+			testing.expectf(t, bok && bflt.kind == .Duplicate_Key, "Map<Dict,Null> dup build compressed=%v got %v", compressed, berr_dup)
+		}
+	}
+}
+
+@(test)
+arrow_dict_schema_shared_id_nested_and_order_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Shared `dict_id` with identical value type (different index widths i8 vs i32) succeeds.
+	{
+		fields := [2]arrow.Field{
+			{name = "a", kind = .Utf8, nullable = false, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "b", kind = .Utf8, nullable = false, has_dict = true, dict_id = 0, dict_index_bits = 32, dict_signed = true},
+		}
+		dict_offs := [3]i32le{0, 1, 2}
+		dict_data := "xy"
+		dnodes := [1]Test_Field_Node{{length = 2}}
+		dbufs := [3][]u8{nil, slice.to_bytes(dict_offs[:]), transmute([]u8)dict_data}
+		idx8 := [2]i8{0, 1}
+		idx32 := [2]i32le{1, 0}
+		rnodes := [2]Test_Field_Node{{length = 2}, {length = 2}}
+		rbufs := [4][]u8{nil, slice.to_bytes(idx8[:]), nil, slice.to_bytes(idx32[:])}
+		ipc := build_custom_dict_ipc(false, fields[:], 0, false, 2, dnodes[:], dbufs[:], 2, rnodes[:], rbufs[:])
+		defer delete(ipc)
+		testing.expect_value(t, arrow.validate(ipc, .Stream), nil)
+		doc, berr := arrow.build(ipc, .Stream)
+		testing.expect_value(t, berr, nil)
+		tape.destroy(&doc)
+	}
+
+	// 2. Shared `dict_id` with mismatched value types or parameters must be rejected.
+	bad_pairs := [?][2]arrow.Field{
+		{
+			{name = "a", kind = .Utf8, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "b", kind = .Int, bit_width = 64, is_signed = true, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		},
+		{
+			{name = "a", kind = .Int, bit_width = 32, is_signed = true, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "b", kind = .Int, bit_width = 64, is_signed = true, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		},
+		{
+			{name = "a", kind = .Int, bit_width = 32, is_signed = true, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "b", kind = .Int, bit_width = 32, is_signed = false, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		},
+		{
+			{name = "a", kind = .Decimal, dec_prec = 10, dec_scale = 2, bit_width = 128, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "b", kind = .Decimal, dec_prec = 10, dec_scale = 3, bit_width = 128, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		},
+		{
+			{name = "a", kind = .Timestamp, time_unit = .Microsecond, timezone = "UTC", has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "b", kind = .Timestamp, time_unit = .Microsecond, timezone = "", has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		},
+	}
+	for &pair, pi in bad_pairs {
+		bad := build_custom_ipc_stream(pair[:], nil, nil, nil, .None)
+		defer delete(bad)
+		err := arrow.validate(bad, .Stream)
+		flt, ok := err.(tape.Fault)
+		testing.expectf(t, ok && flt.detail == 9, "bad shared dict pair %d expected Unsupported_Type, got %v", pi, err)
+	}
+
+	// 3. Nested dictionary-encoded descendant (including bypass via second field sharing dict_id) must be rejected.
+	{
+		inner := [1]arrow.Field{{name = "item", kind = .Utf8, has_dict = true, dict_id = 1, dict_index_bits = 8, dict_signed = true}}
+		fields := [2]arrow.Field{
+			{name = "a", kind = .Utf8, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+			{name = "b", kind = .List, children = inner[:], has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		}
+		bad := build_custom_ipc_stream(fields[:], nil, nil, nil, .None)
+		defer delete(bad)
+		err := arrow.validate(bad, .Stream)
+		flt, ok := err.(tape.Fault)
+		testing.expectf(t, ok && flt.detail == 9, "nested dict bypass expected Unsupported_Type, got %v", err)
+
+		direct := [1]arrow.Field{fields[1]}
+		bad2 := build_custom_ipc_stream(direct[:], nil, nil, nil, .None)
+		defer delete(bad2)
+		err2 := arrow.validate(bad2, .Stream)
+		flt2, ok2 := err2.(tape.Fault)
+		testing.expectf(t, ok2 && flt2.detail == 9, "direct nested dict expected Unsupported_Type, got %v", err2)
+	}
+
+	// 4. Out-of-order streaming IPC (RecordBatch arriving before DictionaryBatch) must be rejected.
+	{
+		fields := [1]arrow.Field{
+			{name = "s", kind = .Utf8, nullable = false, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		}
+		dict_offs := [2]i32le{0, 2}
+		dict_data := "ok"
+		dnodes := [1]Test_Field_Node{{length = 1}}
+		dbufs := [3][]u8{nil, slice.to_bytes(dict_offs[:]), transmute([]u8)dict_data}
+		idx := [1]i8{0}
+		rnodes := [1]Test_Field_Node{{length = 1}}
+		rbufs := [2][]u8{nil, slice.to_bytes(idx[:])}
+
+		ooo := build_dict_ipc_custom(
+			false, fields[:],
+			[]i64{0}, []i64{1}, [][]Test_Field_Node{dnodes[:]}, [][][]u8{dbufs[:]},
+			[]i64{1}, [][]Test_Field_Node{rnodes[:]}, [][][]u8{rbufs[:]},
+			dicts_after_batches = true,
+		)
+		defer delete(ooo)
+		testing.expect(t, arrow.validate(ooo, .Stream) != nil)
+		_, berr := arrow.build(ooo, .Stream)
+		testing.expect(t, berr != nil)
+	}
+
+	// 5. Corrupt DictionaryBatch (invalid UTF-8) with 0 RecordBatches and with skipped-row `scan` must fail across all entry points.
+	{
+		fields := [1]arrow.Field{
+			{name = "s", kind = .Utf8, nullable = false, has_dict = true, dict_id = 0, dict_index_bits = 8, dict_signed = true},
+		}
+		dict_offs := [2]i32le{0, 2}
+		bad_utf8 := [2]u8{'a', 0xFF}
+		dnodes := [1]Test_Field_Node{{length = 1}}
+		dbufs := [3][]u8{nil, slice.to_bytes(dict_offs[:]), bad_utf8[:]}
+
+		zero_ipc := build_dict_ipc_custom(
+			true, fields[:],
+			[]i64{0}, []i64{1}, [][]Test_Field_Node{dnodes[:]}, [][][]u8{dbufs[:]},
+			nil, nil, nil,
+		)
+		defer delete(zero_ipc)
+		testing.expect(t, arrow.validate(zero_ipc, .File) != nil)
+		_, berr := arrow.build(zero_ipc, .File)
+		testing.expect(t, berr != nil)
+
+		dem, derr := tape.demand_of({{tape.Index(0), tape.Name("s")}})
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&dem)
+		_, serr := arrow.scan(zero_ipc, &dem, .File)
+		testing.expect(t, serr != nil)
+
+		rec_v := arrow.records_open(zero_ipc, .Elements, .File)
+		defer tape.destroy_records(&rec_v)
+		rout: [2]tape.Record
+		testing.expect_value(t, arrow.records_validate(&rec_v, rout[:]), 1)
+		testing.expect(t, rec_v.err != nil)
+
+		rec_s := arrow.records_open(zero_ipc, .Elements, .File)
+		defer tape.destroy_records(&rec_s)
+		rdocs: [2]tape.Document
+		_ = arrow.records_scan(&rec_s, nil, rout[:], rdocs[:])
+		testing.expect(t, rec_s.err != nil)
+
+		// Also with 1 valid row, when `scan` asks for out-of-range row 99 (skipped rows): must still reject corrupt dictionary.
+		idx := [1]i8{0}
+		rnodes := [1]Test_Field_Node{{length = 1}}
+		rbufs := [2][]u8{nil, slice.to_bytes(idx[:])}
+		one_ipc := build_custom_dict_ipc(true, fields[:], 0, false, 1, dnodes[:], dbufs[:], 1, rnodes[:], rbufs[:])
+		defer delete(one_ipc)
+		dem_skip, dserr := tape.demand_of({{tape.Index(99), tape.Name("s")}})
+		testing.expect_value(t, dserr, nil)
+		defer tape.destroy(&dem_skip)
+		_, skip_err := arrow.scan(one_ipc, &dem_skip, .File)
+		testing.expect(t, skip_err != nil)
+	}
+}
+
+@(test)
+arrow_decimal_parquet_int64_and_toml_underscore :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Scale-0 Decimal128(18, 0) with 2^53 + 1: Arrow write preserves Decimal128, Parquet write infers exact INT64.
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`[{"v":"9007199254740993"},{"v":"-9007199254740993"}]`))
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		flds := [1]arrow.Field{{name = "v", kind = .Decimal, dec_prec = 18, dec_scale = 0, bit_width = 128, nullable = false}}
+		sch := arrow.Schema{fields = flds[:]}
+		ipc, _, werr := arrow.write(&jdoc, .File, {}, {schema = &sch})
+		testing.expect_value(t, werr, nil)
+		defer delete(ipc)
+
+		adoc, berr := arrow.build(ipc, .File)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&adoc)
+
+		// Arrow inferred rewrite keeps Decimal128.
+		ipc2, _, werr2 := arrow.write(&adoc, .File)
+		testing.expect_value(t, werr2, nil)
+		defer delete(ipc2)
+		ainfo, aierr := arrow.inspect(ipc2)
+		testing.expect_value(t, aierr, nil)
+		defer arrow.inspect_destroy(&ainfo)
+		testing.expectf(t, strings.has_prefix(ainfo.columns[0].type_name, "decimal128("), "expected decimal128, got %q", ainfo.columns[0].type_name)
+
+		// Parquet write must infer exact INT64 (not DOUBLE!) and preserve 2^53 + 1 bit-for-bit.
+		pq, _, pwerr := parquet.write(&adoc)
+		testing.expect_value(t, pwerr, nil)
+		defer delete(pq)
+		pinfo, pierr := parquet.inspect(pq)
+		testing.expect_value(t, pierr, nil)
+		defer parquet.inspect_destroy(&pinfo)
+		testing.expect_value(t, pinfo.columns[0].phys_type, parquet.Physical_Type.Int64)
+
+		pdoc, pberr := parquet.build(pq)
+		testing.expect_value(t, pberr, nil)
+		defer tape.destroy(&pdoc)
+		pr := tape.Reader{doc = &pdoc}
+		r0, _ := tape.element(pr, tape.ROOT, 0)
+		v0, _ := tape.member(pr, r0, "v")
+		n0, ok0 := tape.node_number(&pdoc, v0)
+		testing.expect(t, ok0 && n0.kind == .Int && i64(n0.bits) == 9007199254740993)
+		r1, _ := tape.element(pr, tape.ROOT, 1)
+		v1, _ := tape.member(pr, r1, "v")
+		n1, ok1 := tape.node_number(&pdoc, v1)
+		testing.expect(t, ok1 && n1.kind == .Int && i64(n1.bits) == -9007199254740993)
+	}
+
+	// 2. TOML underscore number (`10_000`) written with explicit Arrow `.Decimal` schema must decode via `node_text`.
+	{
+		tdoc, terr := toml.build(transmute([]u8)string("v = 10_000\n"))
+		testing.expect_value(t, terr, nil)
+		defer tape.destroy(&tdoc)
+		flds := [1]arrow.Field{{name = "v", kind = .Decimal, dec_prec = 10, dec_scale = 2, bit_width = 128, nullable = false}}
+		sch := arrow.Schema{fields = flds[:]}
+		ipc, _, werr := arrow.write(&tdoc, .File, {}, {schema = &sch})
+		testing.expect_value(t, werr, nil)
+		defer delete(ipc)
+		adoc, berr := arrow.build(ipc, .File)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&adoc)
+		r := tape.Reader{doc = &adoc}
+		row0, _ := tape.element(r, tape.ROOT, 0)
+		vn, _ := tape.member(r, row0, "v")
+		testing.expect_value(t, string(tape.span_bytes(&adoc, adoc.nodes[vn].lo, adoc.nodes[vn].n)), "10000.00")
 	}
 }

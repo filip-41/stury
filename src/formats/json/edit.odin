@@ -181,6 +181,45 @@ json_spell_value :: proc(
 		flags = {.Dedup_Keys, .Include_Root_Foot} if spec != .Json else {.Dedup_Keys},
 	}, alloc) or_return
 	defer tape.destroy_document(&tmp_doc)
+	orig_facts := tmp_doc.facts
+	defer tmp_doc.facts = orig_facts
+
+	// Root foot comments at or after `ov.base.root_close` sit outside the spliced `[c_lo, c_hi]`
+	// root container span and stay untouched in `ov.base.src`; exclude them from `tmp_doc` so
+	// `json.write` does not also emit them inside the closing brace during reflow or replacement.
+	if spec != .Json && len(tmp_doc.facts) > 0 && ov.base.root_close > 0 {
+		if rn, rok := edit.get_node(ov, h); rok && rn.base == tape.ROOT {
+			has_foot_override := false
+			for fo in rn.facts {
+				if fo.kind == .Comment_Foot {
+					has_foot_override = true
+					break
+				}
+			}
+			if !has_foot_override {
+				base_facts := tape.facts_of(ov.base, tape.ROOT)
+				bf_i := 0
+				w := 0
+				for f in tmp_doc.facts {
+					if f.node == tape.ROOT && f.kind == .Comment_Foot {
+						for bf_i < len(base_facts) && base_facts[bf_i].kind != .Comment_Foot {
+							bf_i += 1
+						}
+						is_after_root := bf_i < len(base_facts) && base_facts[bf_i].lo >= ov.base.root_close
+						if bf_i < len(base_facts) {
+							bf_i += 1
+						}
+						if is_after_root {
+							continue
+						}
+					}
+					tmp_doc.facts[w] = f
+					w += 1
+				}
+				tmp_doc.facts = tmp_doc.facts[:w]
+			}
+		}
+	}
 
 	wopts: Write_Options
 	if len(unit) > 0 {

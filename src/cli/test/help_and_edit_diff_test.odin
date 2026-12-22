@@ -263,13 +263,15 @@ cli_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing.T)
 		testing.expect_value(t, len(rbig.stdout), 0)
 	}
 
-	// 20b: `stury check --from yaml` validates YAML 1.2 complex collection keys, while query and `fmt` refuse them.
+	// 20b: `stury check --from yaml` agrees with query and `fmt` in refusing YAML complex collection keys.
 	{
 		rc1 := invoke_str({"check", "--from", "yaml"}, "? [a, b]: c\n"); defer run_out_destroy(&rc1)
-		testing.expectf(t, rc1.code == 0, "check yaml complex key failed: %d %s", rc1.code, rc1.stderr)
+		testing.expect_value(t, rc1.code, 5)
+		testing.expect(t, strings.contains(rc1.stderr, "collection as a key"), rc1.stderr)
 
 		rc2 := invoke_str({"check", "--from", "yaml"}, "? [a, b]: c\n---\n? {x: 1}: y\n"); defer run_out_destroy(&rc2)
-		testing.expectf(t, rc2.code == 0, "check multi-doc yaml complex key failed: %d %s", rc2.code, rc2.stderr)
+		testing.expect_value(t, rc2.code, 5)
+		testing.expect(t, strings.contains(rc2.stderr, "collection as a key"), rc2.stderr)
 
 		rq := invoke_str({"--from", "yaml", "."}, "? [a, b]: c\n"); defer run_out_destroy(&rq)
 		testing.expect_value(t, rq.code, 5)
@@ -280,33 +282,35 @@ cli_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing.T)
 		testing.expect(t, strings.contains(rq.stderr, "collection as a key"), rq.stderr)
 		testing.expect(t, strings.contains(rf.stderr, "collection as a key"), rf.stderr)
 
-		// Multi-file check (parallel route) accepts complex keys too.
+		// Multi-file check (parallel route) refuses complex keys consistently too.
 		ck1 := write_tmp_file(t, dir, "ck1.yaml", transmute([]u8)string("? [a, b]: c\n")); defer delete(ck1)
 		ck2 := write_tmp_file(t, dir, "ck2.yaml", transmute([]u8)string("? {x: 1}: y\n")); defer delete(ck2)
 		rpar := invoke({"check", "--threads", "2", ck1, ck2}); defer run_out_destroy(&rpar)
-		testing.expect_value(t, rpar.code, 0)
+		testing.expect_value(t, rpar.code, 5)
 
-		// The schema path builds a document, so complex keys are refused there as in query/fmt.
+		// The schema path also refuses complex keys consistently.
 		sch_f := write_tmp_file(t, dir, "ck_schema.json", transmute([]u8)string(`{"type":"object"}`)); defer delete(sch_f)
 		rsc := invoke({"check", "--from", "yaml", "--schema", sch_f, ck1}); defer run_out_destroy(&rsc)
 		testing.expect_value(t, rsc.code, 5)
 		testing.expect(t, strings.contains(rsc.stderr, "collection as a key"), rsc.stderr)
 
-		// `--skip-bad` and `--quarantine` frame via `records_next` without building documents, so complex keys pass.
+		// `--skip-bad` and `--quarantine` reject/quarantine complex-key YAML records consistently.
 		rskip := invoke_str({"check", "--from", "yaml", "--skip-bad"}, "? [a, b]: c\n"); defer run_out_destroy(&rskip)
-		testing.expect_value(t, rskip.code, 0)
+		testing.expect_value(t, rskip.code, 5)
 
 		qpath := join_path(t, dir, "ck_quarantine.jsonl"); defer delete(qpath)
 		rquar := invoke_str({"check", "--from", "yaml", "--quarantine", qpath}, "? [a, b]: c\n"); defer run_out_destroy(&rquar)
-		testing.expect_value(t, rquar.code, 0)
+		testing.expect_value(t, rquar.code, 5)
+		qraw, qerr := os.read_entire_file_from_path(qpath, context.allocator)
+		testing.expect(t, qerr == nil && strings.contains(string(qraw), "collection as a key"), string(qraw))
+		if qerr == nil { delete(qraw) }
 
-		// `--dups refuse` builds a document to check duplicate keys, so complex keys are refused.
+		// Both `--dups refuse` and `--dups last` refuse complex keys consistently.
 		rdups := invoke_str({"check", "--from", "yaml", "--dups", "refuse"}, "? [a, b]: c\n"); defer run_out_destroy(&rdups)
 		testing.expect_value(t, rdups.code, 5)
 
-		// `--dups last` validates natively (no document build), so complex keys still pass.
 		rdupsl := invoke_str({"check", "--from", "yaml", "--dups", "last"}, "? [a, b]: c\n"); defer run_out_destroy(&rdupsl)
-		testing.expect_value(t, rdupsl.code, 0)
+		testing.expect_value(t, rdupsl.code, 5)
 	}
 
 	// 21: `--redact` allowed on `fmt`, `edit`, and `diff` and suppresses raw source snippets on error.

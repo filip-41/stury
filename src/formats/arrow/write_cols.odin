@@ -510,12 +510,22 @@ col_append_node :: proc(
 		if t.kind == .String || t.kind == .Plain {
 			s = read_scalar_text(doc, at, t, text_scratch) or_return
 		} else if t.kind == .Number {
-			if t.spelling & tape.BINARY_NUM_TEXT != 0 {
-				s = string(tape.span_bytes(doc, t.lo, t.n))
+			if doc.format != nil && .Binary in doc.format.caps {
+				if t.spelling & tape.BINARY_NUM_TEXT != 0 {
+					s = string(tape.span_bytes(doc, t.lo, t.n))
+				} else {
+					ds, dok := tape.node_text(doc, t, num_buf[:])
+					if !dok { return ops_write.Refused{at, .No_Spelling} }
+					s = ds
+				}
+			} else if raw := tape.span_bytes(doc, t.lo, t.n); tape.is_json_number(raw) {
+				s = string(raw)
 			} else {
-				ds, dok := tape.node_text(doc, t, num_buf[:])
-				if !dok { return ops_write.Refused{at, .No_Spelling} }
-				s = ds
+				num, nok := tape.node_number(doc, at)
+				if !nok { return ops_write.Refused{at, .No_Spelling} }
+				fs, fok := spell.format_number_text(num, num_buf[:])
+				if !fok { return ops_write.Refused{at, .No_Spelling} }
+				s = fs
 			}
 		} else {
 			return ops_write.Refused{at, .No_Spelling}

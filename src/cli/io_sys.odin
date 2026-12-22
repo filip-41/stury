@@ -868,7 +868,7 @@ tape_error_hint :: proc "contextless" (err: tape.Error, src: []u8, sp: engine.Sp
 	}
 	e, ok := engine.entry_of_spec(sp)
 	if f.kind == .Duplicate_Key {
-		if ok && (e.id == .Cbor_Deterministic || e.id == .Cbor_Length_First) {
+		if ok && (e.id == .Cbor_Deterministic || e.id == .Cbor_Length_First || e.id == .Hcl || e.family == .Toml) {
 			return ""
 		}
 		return "hint: pass --dups last or --dups first to allow duplicate keys"

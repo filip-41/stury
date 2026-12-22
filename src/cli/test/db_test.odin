@@ -337,7 +337,7 @@ cli_db_sync_export_index_and_query :: proc(t: ^testing.T) {
 	defer run_out_destroy(&r_q_jcs)
 	testing.expectf(t, r_q_jcs.code == 0, "db query --to json:jcs failed: %s", r_q_jcs.stderr)
 	testing.expect(t, len(r_q_jcs.stdout) > 0 && r_q_jcs.stdout[len(r_q_jcs.stdout) - 1] != '\n', "JCS output must not have trailing newline")
-	testing.expect_value(t, r_q_jcs.stdout, `[{"name":"auth","port":7070}]`)
+	testing.expect_value(t, r_q_jcs.stdout, `{"name":"auth","port":7070}`)
 
 	r_q_seq := invoke({"db", "query", store, "--file", "auth", "--to", "json-seq", `.port`})
 	defer run_out_destroy(&r_q_seq)
@@ -539,4 +539,177 @@ cli_db_search_and_validation :: proc(t: ^testing.T) {
 		defer run_out_destroy(&rb)
 		testing.expectf(t, rb.code == 2 && len(rb.stderr) > 0, "expected exit 2 for %v, got %d (%q)", bad_args, rb.code, rb.stderr)
 	}
+}
+
+@(test)
+cli_db_formatting_from_file_and_polish :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	tmp := make_tmp_dir(t)
+	defer drop_tmp_dir(tmp)
+
+	store := join_path(t, tmp, "polish.stdb")
+	defer delete(store)
+
+	ri := invoke({"db", "init", store})
+	defer run_out_destroy(&ri)
+	testing.expect_value(t, ri.code, 0)
+
+	// 1. `db put` falls back to input file extension when logical_path has no extension.
+	raw_toml := join_path(t, tmp, "service.toml")
+	defer delete(raw_toml)
+	testing.expect(t, os.write_entire_file_from_string(raw_toml, "z = 1\na = 2\nwhen = 2026-05-01\n") == nil)
+	rp_fb := invoke({"db", "put", store, "service_cfg", raw_toml})
+	defer run_out_destroy(&rp_fb)
+	testing.expectf(t, rp_fb.code == 0, "db put fallback ext failed: %s", rp_fb.stderr)
+
+	// 2. `db get --to yaml -S` sorts keys and preserves native TOML date facts; `--to table` works directly.
+	rg_y := invoke({"db", "get", store, "service_cfg", "--to", "yaml", "-S"})
+	defer run_out_destroy(&rg_y)
+	testing.expectf(t, rg_y.code == 0, "db get --to yaml -S failed: %s", rg_y.stderr)
+	idx_a := strings.index(rg_y.stdout, "a: 2")
+	idx_z := strings.index(rg_y.stdout, "z: 1")
+	testing.expectf(t, idx_a >= 0 && idx_z > idx_a, "expected sorted YAML keys, got: %q", rg_y.stdout)
+	testing.expect(t, strings.contains(rg_y.stdout, "when: !!timestamp 2026-05-01"), rg_y.stdout)
+
+	rg_tbl := invoke({"db", "get", store, "service_cfg", "--to", "table"})
+	defer run_out_destroy(&rg_tbl)
+	testing.expectf(t, rg_tbl.code == 0, "db get --to table failed: %s", rg_tbl.stderr)
+	testing.expect(t, strings.contains(rg_tbl.stdout, "2026-05-01"), rg_tbl.stdout)
+
+	// Put tabular CSV for multi-doc / streaming query format checks.
+	rp_csv := invoke_str({"db", "put", store, "items.csv", "-", "--from", "csv", "--infer"}, "id,name\n1,ada\n2,bob\n")
+	defer run_out_destroy(&rp_csv)
+	testing.expect_value(t, rp_csv.code, 0)
+
+	// `db get --to ndjson` emits row-per-line NDJSON for tabular entries.
+	rg_nd := invoke({"db", "get", store, "items", "--to", "ndjson"})
+	defer run_out_destroy(&rg_nd)
+	testing.expectf(t, rg_nd.code == 0, "db get --to ndjson failed: %s", rg_nd.stderr)
+	testing.expect(t, strings.contains(rg_nd.stdout, "{\"id\":1,\"name\":\"ada\"}\n{\"id\":2,\"name\":\"bob\"}\n"), rg_nd.stdout)
+
+	// 3. `db query --to json` streams values (not wrapped in `[...]`); `--to toml`/`--to json:jcs` unwrap 1 doc and refuse !=1; `--to yaml` emits `---` for multi-doc.
+	rq_js := invoke({"db", "query", store, "--sql", "SELECT id, name FROM items ORDER BY id", "--to", "json", "-c"})
+	defer run_out_destroy(&rq_js)
+	testing.expectf(t, rq_js.code == 0, "db query --to json failed: %s", rq_js.stderr)
+	testing.expect(t, !strings.has_prefix(strings.trim_space(rq_js.stdout), "["), rq_js.stdout)
+	testing.expect(t, strings.contains(rq_js.stdout, `{"id":1,"name":"ada"}`), rq_js.stdout)
+
+	rq_toml1 := invoke({"db", "query", store, "--sql", "SELECT id, name FROM items WHERE id = 1", "--to", "toml"})
+	defer run_out_destroy(&rq_toml1)
+	testing.expectf(t, rq_toml1.code == 0, "db query --to toml (1 row) failed: %s", rq_toml1.stderr)
+	testing.expect(t, strings.contains(rq_toml1.stdout, `name = "ada"`), rq_toml1.stdout)
+
+	rq_toml2 := invoke({"db", "query", store, "--sql", "SELECT id, name FROM items ORDER BY id", "--to", "toml"})
+	defer run_out_destroy(&rq_toml2)
+	testing.expect(t, rq_toml2.code != 0, "db query --to toml with 2 rows must fail")
+
+	rq_jcs2 := invoke({"db", "query", store, "--sql", "SELECT id FROM items ORDER BY id", "--to", "json:jcs"})
+	defer run_out_destroy(&rq_jcs2)
+	testing.expect(t, rq_jcs2.code != 0, "db query --to json:jcs with 2 rows must fail")
+
+	rq_yaml2 := invoke({"db", "query", store, "--sql", "SELECT id, name FROM items ORDER BY id", "--to", "yaml"})
+	defer run_out_destroy(&rq_yaml2)
+	testing.expectf(t, rq_yaml2.code == 0, "db query --to yaml (2 rows) failed: %s", rq_yaml2.stderr)
+	testing.expect(t, strings.contains(rq_yaml2.stdout, "---\n"), rq_yaml2.stdout)
+
+	// 4. `-f`/`--from-file` on `db query` (auto-selecting --sq for `.sq`!) and `db edit`.
+	sq_file := join_path(t, tmp, "q.sq")
+	defer delete(sq_file)
+	testing.expect(t, os.write_entire_file_from_string(sq_file, "for r in sources.items where r.id == 2 { yield r.name }\n") == nil)
+	rq_f := invoke({"db", "query", store, "-f", sq_file, "-r"})
+	defer run_out_destroy(&rq_f)
+	testing.expectf(t, rq_f.code == 0, "db query -f .sq failed: %s", rq_f.stderr)
+	testing.expect_value(t, rq_f.stdout, "bob\n")
+
+	ed_file := join_path(t, tmp, "ed.jq")
+	defer delete(ed_file)
+	testing.expect(t, os.write_entire_file_from_string(ed_file, ".z = 99\n") == nil)
+	re_f := invoke({"db", "edit", store, "service_cfg", "-f", ed_file})
+	defer run_out_destroy(&re_f)
+	testing.expectf(t, re_f.code == 0, "db edit -f failed: %s", re_f.stderr)
+	rg_ed := invoke({"db", "get", store, "service_cfg", "--to", "json", "-c"})
+	defer run_out_destroy(&rg_ed)
+	testing.expect_value(t, rg_ed.code, 0)
+	testing.expect(t, strings.contains(rg_ed.stdout, `"z":99`), rg_ed.stdout)
+
+	// 5. `-C`/`-M` accepted on output actions (`db query`), rejected on non-output (`db rm`); tabular `--to csv -c` rejected; offending non-db flag named; `db index` error hints `stury help db index`.
+	rq_m := invoke({"db", "query", store, "--file", "service_cfg", "-M", ".z"})
+	defer run_out_destroy(&rq_m)
+	testing.expect_value(t, rq_m.code, 0)
+	testing.expect_value(t, rq_m.stdout, "99\n")
+
+	r_bad_c := invoke({"db", "rm", store, "service_cfg", "-C"})
+	defer run_out_destroy(&r_bad_c)
+	testing.expect_value(t, r_bad_c.code, 2)
+
+	r_bad_csv_c := invoke({"db", "query", store, "--sql", "SELECT id FROM items", "--to", "csv", "-c"})
+	defer run_out_destroy(&r_bad_csv_c)
+	testing.expect_value(t, r_bad_csv_c.code, 2)
+
+	r_non_db := invoke({"db", "ls", store, "--slurp"})
+	defer run_out_destroy(&r_non_db)
+	testing.expect_value(t, r_non_db.code, 2)
+	testing.expect(t, strings.contains(r_non_db.stderr, "--slurp"), r_non_db.stderr)
+
+	r_idx_hint := invoke({"db", "index", "add", store, "--bogus-flag"})
+	defer run_out_destroy(&r_idx_hint)
+	testing.expect_value(t, r_idx_hint.code, 2)
+	testing.expect(t, strings.contains(r_idx_hint.stderr, "stury help db index"), r_idx_hint.stderr)
+
+	// 6. `db sync` honors project config `[files].exclude` via `--config`.
+	sync_dir := join_path(t, tmp, "sync_cfg")
+	defer delete(sync_dir)
+	testing.expect(t, os.make_directory_all(sync_dir) == nil)
+	keep_p := join_path(t, sync_dir, "keep.json")
+	skip_p := join_path(t, sync_dir, "skip.json")
+	cfg_toml := join_path(t, tmp, "stury.toml")
+	defer delete(keep_p); defer delete(skip_p); defer delete(cfg_toml)
+	testing.expect(t, os.write_entire_file_from_string(keep_p, `{"ok":1}`) == nil)
+	testing.expect(t, os.write_entire_file_from_string(skip_p, `{"ok":2}`) == nil)
+	testing.expect(t, os.write_entire_file_from_string(cfg_toml, "[files]\nexclude = [\"skip.json\"]\n") == nil)
+
+	r_sy_cfg := invoke({"db", "sync", store, sync_dir, "--config", cfg_toml})
+	defer run_out_destroy(&r_sy_cfg)
+	testing.expectf(t, r_sy_cfg.code == 0, "db sync --config failed: %s", r_sy_cfg.stderr)
+	testing.expect(t, strings.contains(r_sy_cfg.stdout, `"added": 1`), r_sy_cfg.stdout)
+	r_ls_cfg := invoke({"db", "ls", store})
+	defer run_out_destroy(&r_ls_cfg)
+	testing.expect(t, strings.contains(r_ls_cfg.stdout, `"keep.json"`))
+	testing.expect(t, !strings.contains(r_ls_cfg.stdout, `"skip.json"`))
+
+	// 7. `db query --to bstury` with 0 results fails cleanly instead of exiting 0 with 0 bytes.
+	rq_bst0 := invoke({"db", "query", store, "--sql", "SELECT id FROM items WHERE id = 999", "--to", "bstury"})
+	defer run_out_destroy(&rq_bst0)
+	testing.expect(t, rq_bst0.code != 0, "empty db query --to bstury must fail")
+	testing.expect_value(t, len(rq_bst0.stdout), 0)
+	testing.expect(t, strings.contains(rq_bst0.stderr, "bstury"), rq_bst0.stderr)
+
+	// 8. `db edit -f` and `db query -f` report their own subcommand in read-error diagnostics.
+	missing_f := join_path(t, tmp, "does_not_exist.sq")
+	defer delete(missing_f)
+	re_miss := invoke({"db", "edit", store, "service_cfg", "-f", missing_f})
+	defer run_out_destroy(&re_miss)
+	testing.expect_value(t, re_miss.code, 2)
+	testing.expect(t, strings.contains(re_miss.stderr, "stury: db edit:"), re_miss.stderr)
+
+	rq_miss := invoke({"db", "query", store, "-f", missing_f})
+	defer run_out_destroy(&rq_miss)
+	testing.expect_value(t, rq_miss.code, 2)
+	testing.expect(t, strings.contains(rq_miss.stderr, "stury: db query:"), rq_miss.stderr)
+
+	// 9. `-C/--color-output` on `db` requires `--to table` (rejected on JSON/JCS/binary outputs).
+	for bad_c_args in ([?][]string{
+		{"db", "ls", store, "-C"},
+		{"db", "query", store, "--file", "service_cfg", "-C", ".z"},
+		{"db", "query", store, "--sql", "SELECT id FROM items WHERE id = 1", "--to", "json:jcs", "-C"},
+		{"db", "query", store, "--sql", "SELECT id FROM items WHERE id = 1", "--to", "cbor", "-C"},
+	}) {
+		rbc := invoke(bad_c_args)
+		defer run_out_destroy(&rbc)
+		testing.expectf(t, rbc.code == 2 && strings.contains(rbc.stderr, "--to table"), "expected exit 2 for %v, got %d (%q)", bad_c_args, rbc.code, rbc.stderr)
+	}
+	r_tbl_c := invoke({"db", "ls", store, "--to", "table", "-C"})
+	defer run_out_destroy(&r_tbl_c)
+	testing.expectf(t, r_tbl_c.code == 0, "db ls --to table -C failed: %s", r_tbl_c.stderr)
 }

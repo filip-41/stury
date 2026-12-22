@@ -115,11 +115,19 @@ same_file_path :: proc(a, b: string, alloc: runtime.Allocator) -> bool {
 	return paths_equal(a, b)
 }
 
-// An auxiliary output (`--quarantine`, `-o/--output`) must never point at an input:
-// the output is opened before the input is read, so a same-path typo destroys the source.
+// An auxiliary output (`--quarantine`, `-o/--output`) must never point at an input or at each other:
+// outputs are opened before inputs finish, so a same-path collision destroys data.
 @(private = "file", optimization_mode = "favor_size")
 auxiliary_output_conflict :: proc(o: ^Options, path, flag: string, alloc: runtime.Allocator) -> string {
+	if flag == "--quarantine" && path == "-" {
+		return strings.clone("--quarantine requires a file path (use /dev/stderr to stream to stderr), not '-'", alloc)
+	}
 	if path == "" || path == "-" || path == "/dev/stdout" || path == "/dev/stderr" { return "" }
+	if flag == "--quarantine" && o.output_file != "" && o.output_file != "-" && o.output_file != "/dev/stdout" && o.output_file != "/dev/stderr" {
+		if same_file_path(o.output_file, path, alloc) {
+			return fmt.aprintf("--quarantine and -o/--output cannot target the same file %s", path, allocator = alloc)
+		}
+	}
 	if o.command == .Db {
 		if len(o.files) >= 1 && (same_file_path(o.files[0], path, alloc) || db_path_resolves_inside(path, o.files[0], alloc)) {
 			return fmt.aprintf("%s would write inside store path %s", flag, o.files[0], allocator = alloc)

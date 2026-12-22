@@ -160,6 +160,7 @@ serr_from_trigram_index :: proc "contextless" (err: query.Store_Trigram_Error) -
 	case .Truncated:           return serr_static(.Corrupt_Index, "trigram index segment truncated")
 	case .Trailing_Bytes:      return serr_static(.Corrupt_Index, "trigram index segment has trailing bytes")
 	case .Bad_Data:            return serr_static(.Corrupt_Index, "trigram index segment contains invalid data")
+	case .Budget_Exceeded:     return serr_static(.Query_Error, "store search exceeded step budget")
 	}
 	return serr_static(.Corrupt_Index, "corrupt trigram index segment")
 }
@@ -260,10 +261,11 @@ store_init :: proc(io: tape.Store_IO, allocator := context.allocator) -> (s: Sto
 
 	st, serr := io.stat_path(io.ctx, "manifest.stdb")
 	if serr != .None {
-		if serr == .Not_Found || serr == .Not_Dir {
-			return {}, serr_static(.Not_Found, "store not initialized (manifest.stdb missing)", serr)
+		if serr == .Not_Found {
+			st = {exists = false}
+		} else {
+			return {}, serr_from_io(serr, "failed to stat manifest.stdb")
 		}
-		return {}, serr_from_io(serr, "failed to stat manifest.stdb")
 	}
 	if st.exists {
 		return {}, serr_static(.Already_Exists, "store already initialized")

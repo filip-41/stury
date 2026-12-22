@@ -813,7 +813,11 @@ decode_manifest :: proc(data: []u8, allocator := context.allocator) -> (m: Store
 	seen_idx_ids, sierr := make(map[u32]bool, int(index_count), allocator)
 	if sierr != nil { return {}, .Out_Of_Memory }
 	defer delete(seen_idx_ids)
+	seen_idx_names, sinerr := make(map[string]bool, int(index_count), allocator)
+	if sinerr != nil { return {}, .Out_Of_Memory }
+	defer delete(seen_idx_names)
 	max_idx_id := u32(0)
+	max_seg_gen := u64(0)
 
 	for _ in 0 ..< index_count {
 		ix: Store_Index_Entry
@@ -835,11 +839,15 @@ decode_manifest :: proc(data: []u8, allocator := context.allocator) -> (m: Store
 		p_b, ok_p := man_read_u8(payload, &pos); if !ok_p { return {}, .Truncated }
 		if p_b != 0 { return {}, .Bad_Data }
 		ix.file_id, ok = man_read_u32(payload, &pos); if !ok { return {}, .Truncated }
+		if ix.kind == .Hash && ix.file_id == 0 { return {}, .Bad_Data }
+		if ix.kind == .Trigram && ix.file_id != 0 { return {}, .Bad_Data }
 		ix.name = man_read_str(payload, &pos, allocator) or_return
 		if len(ix.name) == 0 { return {}, .Bad_Data }
+		if _, dup := seen_idx_names[ix.name]; dup { return {}, .Bad_Data }
 		ix.path_expr = man_read_str(payload, &pos, allocator) or_return
 		ix.seed, ok = man_read_u64(payload, &pos); if !ok { return {}, .Truncated }
 		ix.base_seg_gen, ok = man_read_u64(payload, &pos); if !ok { return {}, .Truncated }
+		if ix.base_seg_gen > max_seg_gen { max_seg_gen = ix.base_seg_gen }
 
 		dn, ok_dn := man_read_u32(payload, &pos); if !ok_dn { return {}, .Truncated }
 		if dn > STORE_MANIFEST_MAX_DELTAS || u64(dn) * 21 > u64(len(payload) - pos) {
@@ -851,6 +859,7 @@ decode_manifest :: proc(data: []u8, allocator := context.allocator) -> (m: Store
 			ix.delta_segs = ds
 			for di in 0 ..< int(dn) {
 				sg, ok_sg := man_read_u64(payload, &pos); if !ok_sg { return {}, .Truncated }
+				if sg > max_seg_gen { max_seg_gen = sg }
 				fid, ok_fid := man_read_u32(payload, &pos); if !ok_fid { return {}, .Truncated }
 				fg, ok_fg := man_read_u64(payload, &pos); if !ok_fg { return {}, .Truncated }
 				tb, ok_tb := man_read_u8(payload, &pos); if !ok_tb { return {}, .Truncated }
@@ -864,8 +873,12 @@ decode_manifest :: proc(data: []u8, allocator := context.allocator) -> (m: Store
 		}
 		ix_ok = true
 		seen_idx_ids[ix.idx_id] = true
+		seen_idx_names[ix.name] = true
 	}
 	if res.next_idx_id == 0 || res.next_idx_id <= max_idx_id {
+		return {}, .Bad_Data
+	}
+	if res.next_seg_gen == 0 || res.next_seg_gen <= max_seg_gen {
 		return {}, .Bad_Data
 	}
 

@@ -1045,12 +1045,22 @@ regression_round3_eval_fixes :: proc(t: ^testing.T) {
 	expect_one(t, `[group x in input.items by k = x.k into rows { yield [group y in [1, 2] by j = y into r2 { yield count(r2) }] }]`, `{"items":[{"k":"a"},{"k":"a"},{"k":"b"}]}`, `[[1,1],[1,1]]`)
 	expect_one(t, `[group x in input.items by k = x.k into rows { where k == 'a'; yield sum(rows[*].v) }]`, `{"items":[{"k":"a","v":1},{"k":"a","v":2},{"k":"b","v":"x"}]}`, `[3]`)
 
+	expect_one(t, `sum([9223372036854775800, 100])`, `null`, `9223372036854775900`)
+	expect_one(t, `avg([9223372036854775800, 100])`, `null`, `4611686018427387950`)
+	expect_one(t, `avg([9223372036854775800, 9223372036854775802])`, `null`, `9223372036854775801`)
+	expect_one(t, `sum(for x in [9223372036854775800, 100] { yield x })`, `null`, `9223372036854775900`)
+	expect_one(t, `avg(for x in [9223372036854775800, 9223372036854775802] { yield x })`, `null`, `9223372036854775801`)
+	expect_one(t, `min([1, 'a', true])`, `null`, `true`)
+	expect_one(t, `max([1, 'a', true])`, `null`, `"a"`)
+	expect_one(t, `min([1, 'a', [1], {a: 1}])`, `null`, `1`)
+	expect_one(t, `max([1, 'a', [1], {a: 1}])`, `null`, `{"a":1}`)
+	expect_one(t, `min([to_date('2026-01-01'), 'x']) == sort([to_date('2026-01-01'), 'x'])[0]`, `null`, `true`)
+	expect_one(t, `min([to_date('2026-01-01'), to_datetime('2026-01-01T00:00:00Z')]) == sort([to_date('2026-01-01'), to_datetime('2026-01-01T00:00:00Z')])[0]`, `null`, `true`)
+
 	h: query.Heap
 	query.heap_init(&h, context.allocator)
 	defer query.heap_destroy(&h)
 	bad_srcs := [?]string{
-		`min([to_date('2026-01-01'), 'x'])`,
-		`min([to_date('2026-01-01'), to_datetime('2026-01-01T00:00:00Z')])`,
 		`for x in 42 { limit 0; yield x }`,
 	}
 	for src in bad_srcs {
@@ -2407,4 +2417,47 @@ eval_value_expr_fast_path_charges_max_steps :: proc(t: ^testing.T) {
 		return true, .Ok
 	}, &h)
 	testing.expectf(t, st2 != .Ok, "expected step budget exhaustion on input.a fast path with 0 steps left, got %v", st2)
+}
+
+@(test)
+algebraic_group_big_int_mixed_minmax_and_large_big_avg :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Algebraic `group ... by ...` preserves exact i128/BigInt precision for sum/avg and total order for mixed-kind min/max.
+	wide_in := `{"nums":[` +
+		`{"k":"w","v":9007199254740993},{"k":"w","v":1},` +
+		`{"k":"b","v":9223372036854775807},{"k":"b","v":9223372036854775807},{"k":"b","v":9223372036854775807},{"k":"b","v":9223372036854775807}` +
+		`],"mixed":[` +
+		`{"k":"m","v":10},{"k":"m","v":"alpha"},{"k":"m","v":true}` +
+		`]}`
+	expect_one(t,
+		`[group x in input.nums by k = x.k into rows { yield { k, s: sum(rows[*].v), a: avg(rows[*].v) } }]`,
+		wide_in,
+		`[{"k":"w","s":9007199254740994,"a":4503599627370497},{"k":"b","s":36893488147419103228,"a":9223372036854775807}]`,
+	)
+	// Mixed-kind min/max inside algebraic group (matches standalone `min`/`max` total order).
+	expect_one(t,
+		`[group x in input.mixed by k = x.k into rows { yield { k, mn: min(rows[*].v), mx: max(rows[*].v) } }]`,
+		wide_in,
+		`[{"k":"m","mn":true,"mx":"alpha"}]`,
+	)
+
+	// 2. `avg([10^308, 10^308, 10^308, 1])` over `.Big` integers stays finite (never overflows to Inf).
+	zeros308 := strings.repeat("0", 308, context.temp_allocator)
+	ten308 := strings.concatenate({"1", zeros308}, context.temp_allocator)
+	huge_arr := strings.concatenate({"[", ten308, ",", ten308, ",", ten308, ",1]"}, context.temp_allocator)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	inp, ok := build_json_input(&h, huge_arr)
+	testing.expect(t, ok)
+	defer query.release(&h, inp)
+	res := run_eval_src(t, `avg(input)`, &h, inp)
+	defer release_result(&h, &res)
+	testing.expect_value(t, res.status, query.Status.Ok)
+	testing.expect_value(t, len(res.vals), 1)
+	if len(res.vals) == 1 {
+		f := query.as_f64(res.vals[0])
+		testing.expectf(t, f > 7.4e307 && f < 7.6e307, "expected finite ~7.5e307, got %v", f)
+	}
 }

@@ -104,10 +104,31 @@ resolve_catalog_entry :: proc "contextless" (
 	return -1, false
 }
 
+@(private = "file")
+is_rfc6901_array_index :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	if len(s) == 1 {
+		return s[0] >= '0' && s[0] <= '9'
+	}
+	if s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i in 1 ..< len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // Matches a store index `ix.path_expr` against query `path_expr` (handling plain-vs-single-segment
 // RFC 6901 pointer equivalence like `"id"` <-> `"/id"`, plus optional ASCII case-folding for SQL).
+// When `allow_numeric_equiv` is false (non-tabular files), `"0"` and `"/0"` are not equated because
+// RFC 6901 `"/0"` matches array elements as well as object keys.
 @(private = "file")
-index_path_matches :: proc "contextless" (ix_path, q_path: string, case_fold: bool) -> bool {
+index_path_matches :: proc "contextless" (ix_path, q_path: string, case_fold: bool, allow_numeric_equiv := true) -> bool {
 	eq :: proc "contextless" (a, b: string, fold: bool) -> bool {
 		return spell.ascii_eq_fold(a, b) if fold else (a == b)
 	}
@@ -118,12 +139,18 @@ index_path_matches :: proc "contextless" (ix_path, q_path: string, case_fold: bo
 	if len(ix_path) > 1 && ix_path[0] == '/' && len(q_path) > 0 && q_path[0] != '/' {
 		rest := ix_path[1:]
 		if strings.index_byte(rest, '/') < 0 && strings.index_byte(rest, '~') < 0 {
+			if !allow_numeric_equiv && is_rfc6901_array_index(rest) {
+				return false
+			}
 			return eq(rest, q_path, case_fold)
 		}
 	}
 	if len(q_path) > 1 && q_path[0] == '/' && len(ix_path) > 0 && ix_path[0] != '/' {
 		rest := q_path[1:]
 		if strings.index_byte(rest, '/') < 0 && strings.index_byte(rest, '~') < 0 {
+			if !allow_numeric_equiv && is_rfc6901_array_index(rest) {
+				return false
+			}
 			return eq(ix_path, rest, case_fold)
 		}
 	}
@@ -235,6 +262,34 @@ resolve_tabular_column :: proc "contextless" (columns: []string, name: string) -
 }
 
 @(private = "file")
+catalog_index_is_empty :: proc(p: ^Store_Catalog_Provider, fe: ^query.Store_File_Entry, ix: ^query.Store_Index_Entry) -> bool {
+	if fe.row_count == 0 {
+		return true
+	}
+	last_delta_idx := -1
+	for ds, di in ix.delta_segs {
+		if ds.file_id == fe.file_id {
+			last_delta_idx = di
+		}
+	}
+	if last_delta_idx < 0 {
+		if ix.base_seg_gen == 0 { return true }
+		if bs, bok := catalog_get_segment(p, ix.idx_id, ix.base_seg_gen); bok && bs != nil {
+			return len(bs.entries) == 0
+		}
+		return false
+	}
+	ds := ix.delta_segs[last_delta_idx]
+	if ds.tombstone || ds.file_gen != fe.generation || ds.seg_gen == 0 {
+		return true
+	}
+	if dseg, dok := catalog_get_segment(p, ix.idx_id, ds.seg_gen); dok && dseg != nil {
+		return len(dseg.entries) == 0
+	}
+	return false
+}
+
+@(private = "file")
 catalog_find_index :: proc(
 	ctx: rawptr,
 	table_name: string,
@@ -242,10 +297,18 @@ catalog_find_index :: proc(
 	case_fold_path: bool,
 	strict_path: bool,
 	dialect: query.Store_Join_Dialect,
+	permissive: bool,
+	req_cols: []query.Store_Join_Col_Req,
 ) -> (handle: query.Store_Join_Index_Handle, ok: bool) {
 	p := (^Store_Catalog_Provider)(ctx)
 	if p == nil || p.disable_indexes || p.store == nil {
 		return {}, false
+	}
+	// Guard virtual `_files` table in SQL: never let a case-folded file like `_FILES.csv` hijack `_files`.
+	if dialect == .Sql && spell.ascii_eq_fold(table_name, "_files") {
+		if _, exact_file := resolve_catalog_entry(&p.store.manifest, table_name, false); !exact_file {
+			return {}, false
+		}
 	}
 	allow_fold := dialect == .Sql
 	fidx, found := resolve_catalog_entry(&p.store.manifest, table_name, allow_fold)
@@ -254,12 +317,38 @@ catalog_find_index :: proc(
 	}
 	fe := &p.store.manifest.files[fidx]
 	// `sq` joins iterate arrays; single non-array objects cannot be iterated directly.
-	if dialect == .Sq && fe.record_mode == .Single_Doc && fe.root_kind != .Array {
+	// Also skip empty tables in `sq` so unindexed empty-table short-circuit semantics stay exact.
+	if dialect == .Sq && ((fe.record_mode == .Single_Doc && fe.root_kind != .Array) || fe.row_count == 0) {
 		return {}, false
 	}
 
 	eff_path := path_expr
 	if dialect == .Sql {
+		if !permissive {
+			// Strict SQL raises missing-column errors on non-uniform rows; restrict acceleration
+			// to uniform `.Tabular_Rows` and verify all right-side composite-ON columns exist.
+			if fe.record_mode != .Tabular_Rows || len(fe.columns) == 0 || (len(path_expr) > 0 && path_expr[0] == '/') {
+				return {}, false
+			}
+			for rc in req_cols {
+				if rc.case_fold {
+					if _, rok := resolve_tabular_column(fe.columns, rc.name); !rok {
+						return {}, false
+					}
+				} else {
+					exact_found := false
+					for c in fe.columns {
+						if c == rc.name {
+							exact_found = true
+							break
+						}
+					}
+					if !exact_found {
+						return {}, false
+					}
+				}
+			}
+		}
 		if case_fold_path {
 			// Unquoted SQL column: ONLY accelerate on tabular files where `fe.columns` defines the
 			// exact schema, resolving the column via SQL's exact-then-first-case-fold rule.
@@ -274,6 +363,21 @@ catalog_find_index :: proc(
 				return {}, false
 			}
 			eff_path = resolved
+		} else if !permissive {
+			exact_found := false
+			for c in fe.columns {
+				if c == path_expr {
+					exact_found = true
+					break
+				}
+			}
+			if !exact_found {
+				return {}, false
+			}
+		}
+		// Reject SQL acceleration on non-tabular files for synthetic scalar `"value"` column.
+		if fe.record_mode != .Tabular_Rows && (spell.ascii_eq_fold(eff_path, "value") || spell.ascii_eq_fold(eff_path, "/value")) {
+			return {}, false
 		}
 	} else if dialect == .Sq && strict_path {
 		// On schemaless non-tabular files, strict `.Member`/`.Index` raises a type error on non-object
@@ -294,12 +398,14 @@ catalog_find_index :: proc(
 		}
 	}
 
+	allow_num_equiv := fe.record_mode == .Tabular_Rows
 	for &ix in p.store.manifest.indexes {
 		if ix.kind != .Hash || ix.file_id != fe.file_id {
 			continue
 		}
-		if index_path_matches(ix.path_expr, eff_path, false) {
-			return {file_id = fe.file_id, idx_id = ix.idx_id}, true
+		if index_path_matches(ix.path_expr, eff_path, false, allow_num_equiv) {
+			is_empty := catalog_index_is_empty(p, fe, &ix)
+			return {file_id = fe.file_id, idx_id = ix.idx_id, empty = is_empty}, true
 		}
 	}
 	return {}, false
@@ -366,7 +472,10 @@ catalog_probe_batch :: proc(
 	alloc := query.heap_allocator(h)
 	// Load base & live deltas lazily through the provider cache and probe via `store_hash_probe_layered`.
 	active := [1]query.Store_Active_File{{file_id = fe.file_id, file_gen = fe.generation}}
-	loaded_deltas := make([]query.Store_Loaded_Delta, len(ix.delta_segs), alloc)
+	loaded_deltas, lderr := make([]query.Store_Loaded_Delta, len(ix.delta_segs), alloc)
+	if lderr != nil {
+		return {}, query.fail_memory(h)
+	}
 	defer delete(loaded_deltas, alloc)
 
 	last_delta_idx := -1
@@ -464,20 +573,44 @@ catalog_probe_batch :: proc(
 	case .Tabular_Rows:
 		eff_cols := proj_cols if proj_cols_exact_in_entry(fe, proj_cols) else nil
 		doc, ferr := engine.bstury_fetch_rows(blob, unique_refs, eff_cols, limits, alloc)
-		if ferr.kind != .None {
+		if ferr.kind == .Unsupported {
+			// Tabular blob carries extra metadata streams (`Facts`, `Sheet`, `Origin`):
+			// fall back to full document decode so facts are validated and preserved.
+			ld, lerr := engine.bstury_load_document(blob, lopts, alloc)
+			if lerr.kind != .None {
+				return {}, query.raise_text(h, "failed to decode stored tabular document")
+			}
+			dv, dst := query.document_value(h, ld.document, owned = true)
+			if dst != .Ok {
+				tape.destroy_document(&ld.document)
+				return {}, dst
+			}
+			defer query.release(h, dv)
+			arr_len := u64(max(query.length_of(h, dv), 0))
+			for ref, i in unique_refs {
+				if u64(ref) >= arr_len {
+					return {}, query.raise_text(h, "corrupt index record reference out of bounds")
+				}
+				el, est := query.element(h, dv, int(ref))
+				if est != .Ok { return {}, est }
+				out_rows[i] = el
+				n_filled = i + 1
+			}
+		} else if ferr.kind != .None {
 			return {}, query.raise_text(h, "failed to fetch matched rows from tabular blob")
-		}
-		dv, dst := query.document_value(h, doc, owned = true)
-		if dst != .Ok {
-			tape.destroy_document(&doc)
-			return {}, dst
-		}
-		defer query.release(h, dv)
-		for i in 0 ..< len(unique_refs) {
-			el, est := query.element(h, dv, i)
-			if est != .Ok { return {}, est }
-			out_rows[i] = el
-			n_filled = i + 1
+		} else {
+			dv, dst := query.document_value(h, doc, owned = true)
+			if dst != .Ok {
+				tape.destroy_document(&doc)
+				return {}, dst
+			}
+			defer query.release(h, dv)
+			for i in 0 ..< len(unique_refs) {
+				el, est := query.element(h, dv, i)
+				if est != .Ok { return {}, est }
+				out_rows[i] = el
+				n_filled = i + 1
+			}
 		}
 
 	case .Framed_Docs:
@@ -681,39 +814,52 @@ catalog_load_table :: proc(
 		return query.ABSENT, false, .Error
 	}
 	// Bare `sources` dynamic reference in `sq`: load entire catalog object on demand.
+	// Populate aliases first and exact paths second so exact paths always win after `store_mv`.
 	if dialect == .Sq && len(table_name) == 0 {
-		obj, ost := query.make_object(h, len(p.store.manifest.files) * 2)
+		n_files := len(p.store.manifest.files)
+		obj, ost := query.make_object(h, n_files * 2)
 		if ost != .Ok { return query.ABSENT, false, ost }
-		for &fe in p.store.manifest.files {
+		vals, verr := make([]query.Value, n_files, query.heap_allocator(h))
+		if verr != nil {
+			query.release(h, obj)
+			return query.ABSENT, false, query.fail_memory(h)
+		}
+		loaded_n := 0
+		defer {
+			for i in 0 ..< loaded_n { query.release(h, vals[i]) }
+			delete(vals, query.heap_allocator(h))
+		}
+		for &fe, i in p.store.manifest.files {
 			v, vst := load_catalog_entry_value(p, &fe, h)
 			if vst != .Ok {
 				query.release(h, obj)
 				return query.ABSENT, false, vst
 			}
-			pk, pkst := query.text_value(h, fe.path)
-			if pkst != .Ok {
-				query.release(h, v)
-				query.release(h, obj)
-				return query.ABSENT, false, pkst
-			}
-			if pst := query.object_put(h, &obj, pk, query.retain(v)); pst != .Ok {
-				query.release(h, v)
-				query.release(h, obj)
-				return query.ABSENT, false, pst
-			}
+			vals[i] = v
+			loaded_n = i + 1
+		}
+		for &fe, i in p.store.manifest.files {
 			if len(fe.alias) > 0 && fe.alias != fe.path {
 				ak, akst := query.text_value(h, fe.alias)
 				if akst != .Ok {
-					query.release(h, v)
 					query.release(h, obj)
 					return query.ABSENT, false, akst
 				}
-				if pst := query.object_put(h, &obj, ak, v); pst != .Ok {
+				if pst := query.object_put(h, &obj, ak, query.retain(vals[i])); pst != .Ok {
 					query.release(h, obj)
 					return query.ABSENT, false, pst
 				}
-			} else {
-				query.release(h, v)
+			}
+		}
+		for &fe, i in p.store.manifest.files {
+			pk, pkst := query.text_value(h, fe.path)
+			if pkst != .Ok {
+				query.release(h, obj)
+				return query.ABSENT, false, pkst
+			}
+			if pst := query.object_put(h, &obj, pk, query.retain(vals[i])); pst != .Ok {
+				query.release(h, obj)
+				return query.ABSENT, false, pst
 			}
 		}
 		return obj, true, .Ok
@@ -1052,10 +1198,12 @@ store_query_jq :: proc(
 	defer query.heap_destroy(&h)
 
 	run: jq.Run
+	jq_steps := int(min(opts.budget.steps, u64(max(int))))
 	jq.run_init(&run, prog.prog, &h, nil, {
-		hooks  = &hooks,
-		steps  = int(opts.budget.steps),
-		cancel = opts.cancel,
+		hooks            = &hooks,
+		steps            = jq_steps,
+		cumulative_steps = opts.budget.steps > 0,
+		cancel           = opts.cancel,
 	})
 	defer jq.run_destroy(&run)
 
@@ -1081,7 +1229,14 @@ store_query_jq :: proc(
 			return true, serr_static(.Out_Of_Memory, "out of memory wrapping document")
 		}
 		end := jq.run_value(run, dv, jq_sink, bridge)
-		if (end == .Stopped && bridge.stopped) || end == .Halted {
+		if end == .Stopped && bridge.stopped {
+			return true, {}
+		}
+		if end == .Halted {
+			hs := jq.run_halt(run)
+			if hs.code != 0 {
+				return true, serr_static(.Query_Error, "jq filter halted with non-zero exit code")
+			}
 			return true, {}
 		}
 		if end != .Done {

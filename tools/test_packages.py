@@ -259,6 +259,7 @@ class PackagesTest(unittest.TestCase):
             self.assertNotIn("-musl.tar.gz", rb)
             self.assertIn('bin.install "stury"', rb)
             self.assertIn('man1.install "docs/stury.1"', rb)
+            self.assertIn('prefix.install "LICENSE", "THIRD_PARTY_NOTICES"', rb)
 
         # macOS 26 (tahoe) and forward-compat 27/28 handling.
         for major, want_symbol in ((26, "tahoe"), (27, "tahoe"), (28, "tahoe")):

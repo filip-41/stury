@@ -198,7 +198,11 @@ format_field_into_slab :: proc(
 	budget: tape.Budget = {},
 	shared_mem: ^u64 = nil,
 	steps: ^u64 = nil,
+	backing_is_slab := false,
 ) -> tape.Error {
+	if fld.has_dict {
+		return nil
+	}
 	#partial switch fld.kind {
 	case .Date, .Time, .Timestamp, .Decimal:
 		fn := bd.nodes[node_lo]
@@ -245,7 +249,8 @@ format_field_into_slab :: proc(
 			if !bit_is_valid(slab^[:], bd.bufs[buf_lo], r) {
 				continue
 			}
-			fl, fok := format_temporal_decimal_cell(backing, fld, vspan.lo + u64(r) * w, tmp_buf[:])
+			src_buf := slab^[:] if backing_is_slab else backing
+			fl, fok := format_temporal_decimal_cell(src_buf, fld, vspan.lo + u64(r) * w, tmp_buf[:])
 			if !fok {
 				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
 			}
@@ -277,18 +282,18 @@ format_field_into_slab :: proc(
 		return nil
 	case .List, .Large_List, .Map:
 		if len(fld.children) == 1 {
-			return format_field_into_slab(backing, slab, &fld.children[0], bd, node_lo + 1, buf_lo + 2, budget, shared_mem)
+			return format_field_into_slab(backing, slab, &fld.children[0], bd, node_lo + 1, buf_lo + 2, budget, shared_mem, steps, backing_is_slab)
 		}
 	case .Fixed_Size_List:
 		if len(fld.children) == 1 {
-			return format_field_into_slab(backing, slab, &fld.children[0], bd, node_lo + 1, buf_lo + 1, budget, shared_mem)
+			return format_field_into_slab(backing, slab, &fld.children[0], bd, node_lo + 1, buf_lo + 1, budget, shared_mem, steps, backing_is_slab)
 		}
 	case .Struct:
 		c_ni := node_lo + 1
 		c_bi := buf_lo + 1
 		for &cf in fld.children {
 			if field_needs_format(&cf) {
-				format_field_into_slab(backing, slab, &cf, bd, c_ni, c_bi, budget, shared_mem) or_return
+				format_field_into_slab(backing, slab, &cf, bd, c_ni, c_bi, budget, shared_mem, steps, backing_is_slab) or_return
 			}
 			cn, cb := field_layout_counts(&cf)
 			c_ni += cn
@@ -296,6 +301,30 @@ format_field_into_slab :: proc(
 		}
 	}
 	return nil
+}
+
+@(private = "file", cold, require_results)
+dict_scalar_node_for_cell :: #force_no_inline proc "contextless" (
+	backing: []u8,
+	fld: ^Field,
+	bd: ^Batch_Data,
+	buf_lo: int,
+	row: int,
+	lax_utf8: bool,
+) -> (node: tape.Node, tolerated: bool, err: tape.Error) #no_bounds_check {
+	if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
+		return {kind = .Null, role = .Value}, false, nil
+	}
+	didx, iok := read_dict_index(backing, fld, bd.bufs[buf_lo + 1], row)
+	if !iok || didx < 0 {
+		return {}, false, fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+	}
+	pd, dok := find_prepared_dict(bd.dicts, fld.dict_id)
+	if !dok || didx >= pd.bd.length {
+		return {}, false, fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+	}
+	val_backing := bd.dict_backing if bd.dict_backing != nil else backing
+	return scalar_node_for_cell(val_backing, &pd.val_fld, &pd.bd, 0, 0, int(didx), lax_utf8)
 }
 
 @(private, require_results)
@@ -310,6 +339,9 @@ scalar_node_for_cell :: #force_inline proc "contextless" (
 ) -> (node: tape.Node, tolerated: bool, err: tape.Error) #no_bounds_check {
 	if row < 0 {
 		return {}, false, fault_at(bd.body_offset, .Bad_Batch)
+	}
+	if intrinsics.expect(fld.has_dict, false) {
+		return dict_scalar_node_for_cell(backing, fld, bd, buf_lo, row, lax_utf8)
 	}
 	#partial switch fld.kind {
 	case .Null:
@@ -471,6 +503,21 @@ emit_value_nodes :: proc(
 		if steps^ > lim.max_steps {
 			return tape.Exceeded{at = bd.body_offset, kind = .Steps}
 		}
+	}
+	if intrinsics.expect(fld.has_dict, false) {
+		if row < 0 { return fault_at(bd.body_offset, .Bad_Batch) }
+		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
+			return push_node(nodes, tape.Node{kind = .Null, role = .Value})
+		}
+		didx, iok := read_dict_index(backing, fld, bd.bufs[buf_lo + 1], row)
+		if !iok || didx < 0 {
+			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+		}
+		pd, dok := find_prepared_dict(bd.dicts, fld.dict_id)
+		if !dok || didx >= pd.bd.length {
+			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+		}
+		return emit_value_nodes(nodes, counts, backing, pd.name_spans, &pd.val_fld, &pd.bd, 0, 0, int(didx), lax_utf8, tolerated, depth, steps, lim)
 	}
 	#partial switch fld.kind {
 	case .List:

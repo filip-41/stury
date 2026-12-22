@@ -232,8 +232,17 @@ collect_aux_spec_items :: proc(
 			}
 			eff_path := file_path
 			owned_path := false
-			if sq_script_dir != "" && file_path != "" && file_path != "-" && !filepath.is_abs(file_path) {
-				if joined, jerr := filepath.join({sq_script_dir, file_path}, alloc); jerr == nil {
+			base_dir := ""
+			if o.sq && pa.source_file != "" && pa.source_file != "-" && pa.source_file != "<sq>" {
+				d := filepath.dir(pa.source_file)
+				if d != "" && d != "." {
+					base_dir = d
+				}
+			} else if pa.source_file == "" && sq_script_dir != "" {
+				base_dir = sq_script_dir
+			}
+			if base_dir != "" && file_path != "" && file_path != "-" && !filepath.is_abs(file_path) {
+				if joined, jerr := filepath.join({base_dir, file_path}, alloc); jerr == nil {
 					eff_path, owned_path = joined, true
 				}
 			}

@@ -49,10 +49,7 @@ free_loaded_batch :: proc(r: ^Records, retire_slab: bool) -> bool {
 	if r.loaded_batch < 0 {
 		return true
 	}
-	for bd in r.cur_bdata {
-		delete(bd.bufs, r.alloc)
-	}
-	delete(r.cur_bdata, r.alloc)
+	destroy_bdata(r.cur_bdata, r.alloc)
 	delete(r.cur_names, r.alloc)
 	r.cur_bdata = nil
 	r.cur_names = nil
@@ -261,7 +258,11 @@ records_advance_batch :: #force_inline proc "contextless" (r: ^Records) -> bool 
 // Validates all rows across batches, recording any faulting record in `out` and counting every row in `r.index`.
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
-	if !records_ensure_init(r, allocator) {
+	if r.at == .Done {
+		return 0
+	}
+	has_batches := records_ensure_init(r, allocator)
+	if !has_batches && (r.err != nil || !r.inited || len(r.info.dicts) == 0) {
 		return 0
 	}
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
@@ -272,10 +273,28 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
 
+	dict_slab: [dynamic]u8
+	dict_slab.allocator = allocator
+	defer delete(dict_slab)
+	pdicts: []Prepared_Dict
+	defer destroy_prepared_dicts(pdicts, allocator)
+	if len(r.info.dicts) > 0 {
+		derr: tape.Error
+		pdicts, derr = prepare_dicts(r.src, &r.info, &dict_slab, &tmp, &zdec, r.opts.budget, tape.effective_decomp_limit(r.opts.budget), allocator, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = r.opts.dups, steps = &r.steps, seed = r.opts.seed)
+		if derr != nil {
+			r.err, r.at = derr, .Done
+			if len(out) > 0 {
+				out[0] = {err = derr}
+				return 1
+			}
+			return 0
+		}
+	}
+
 	for r.batch_idx < r.batch_end {
 		rb := &r.info.batches[r.batch_idx]
 		for &fld, ci in r.info.schema.fields {
-			if err := validate_field_data(r.src, rb, &fld, r.col_offs[ci], lax_utf8, r.opts.budget, &r.steps, &scratch, &tmp, allocator, &zdec, r.opts.dups, r.opts.seed); err != nil {
+			if err := validate_field_data(r.src, rb, &fld, r.col_offs[ci], lax_utf8, r.opts.budget, &r.steps, &scratch, &tmp, allocator, &zdec, r.opts.dups, r.opts.seed, pdicts, dict_slab[:]); err != nil {
 				r.err, r.at = err, .Done
 				if len(out) > 0 {
 					out[0] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length, err = err}
@@ -321,7 +340,25 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> int {
 	_ = read
+	if r.at == .Done {
+		return 0
+	}
 	if !records_ensure_init(r, allocator) {
+		if r.err == nil && r.inited && len(r.info.dicts) > 0 {
+			lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
+			tmp := make([dynamic]u8, allocator)
+			defer delete(tmp)
+			zdec: zstd.Decoder
+			defer zstd.decoder_destroy(&zdec)
+			dict_slab: [dynamic]u8
+			dict_slab.allocator = allocator
+			defer delete(dict_slab)
+			pdicts, derr := prepare_dicts(r.src, &r.info, &dict_slab, &tmp, &zdec, r.opts.budget, tape.effective_decomp_limit(r.opts.budget), allocator, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = r.opts.dups, steps = &r.steps, seed = r.opts.seed)
+			destroy_prepared_dicts(pdicts, allocator)
+			if derr != nil {
+				r.err = derr
+			}
+		}
 		return 0
 	}
 	f := &FORMATS[r.spec]
@@ -416,10 +453,27 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 				ci := rp.col_idx
 				fld := &r.info.schema.fields[ci]
 				if rp.pred.op == .Is_Null || rp.pred.op == .Is_Not_Null {
-					is_null := fld.kind == .Null || !bit_is_valid(r.cur_backing, bd.bufs[r.col_offs[ci].buf_lo], r.row_in_batch)
-					matched = is_null if rp.pred.op == .Is_Null else !is_null
-					if !matched { break }
-					continue
+					if !fld.has_dict {
+						is_null := fld.kind == .Null || !bit_is_valid(r.cur_backing, bd.bufs[r.col_offs[ci].buf_lo], r.row_in_batch)
+						matched = is_null if rp.pred.op == .Is_Null else !is_null
+						if !matched { break }
+						continue
+					}
+					if fld.kind == .List || fld.kind == .Large_List || fld.kind == .Fixed_Size_List || fld.kind == .Struct || fld.kind == .Map {
+						is_null := !bit_is_valid(r.cur_backing, bd.bufs[r.col_offs[ci].buf_lo], r.row_in_batch)
+						if !is_null {
+							didx, iok := read_dict_index(r.cur_backing, fld, bd.bufs[r.col_offs[ci].buf_lo + 1], r.row_in_batch)
+							pd, dok := find_prepared_dict(bd.dicts, fld.dict_id)
+							if !iok || !dok || didx < 0 || didx >= pd.bd.length {
+								r.err, r.at = fault_at(batch_buf_src_off(bd, r.col_offs[ci].buf_lo + 1), .Bad_Batch), .Done
+								return filled
+							}
+							is_null = !bit_is_valid(r.cur_backing, pd.bd.bufs[0], int(didx))
+						}
+						matched = is_null if rp.pred.op == .Is_Null else !is_null
+						if !matched { break }
+						continue
+					}
 				}
 				cell, _, cerr := scalar_node_for_cell(r.cur_backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, r.row_in_batch, lax_utf8)
 				if cerr != nil {

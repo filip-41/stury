@@ -53,6 +53,16 @@ PROP_COMMENT_SPEC :: edit.Line_Comment_Spec{
 }
 
 @(private = "file")
+prop_sep_has_delim :: proc "contextless" (sep: []u8) -> bool #no_bounds_check {
+	for b in sep {
+		if b == '=' || b == ':' {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
 adjust_bare_key_value_splice :: proc(
 	doc: ^tape.Document,
 	kn, vn: tape.Node_Index,
@@ -79,6 +89,14 @@ adjust_bare_key_value_splice :: proc(
 			return 0, false, ierr
 		}
 		subtree_only = false
+	} else if k_hi < val_lo && val_lo <= u64(len(doc.src)) && len(vbuf^) > 0 && (vbuf^[0] == '=' || vbuf^[0] == ':') {
+		// Whitespace-only separator: escape leading `=` / `:` so re-parsing does not consume it as delimiter.
+		if !prop_sep_has_delim(doc.src[k_hi:val_lo]) {
+			if _, ierr := inject_at(vbuf, 0, u8('\\')); ierr != nil {
+				return 0, false, ierr
+			}
+			subtree_only = false
+		}
 	}
 	return val_lo, subtree_only, nil
 }
@@ -375,7 +393,11 @@ prop_struct_emit :: proc(
 			}
 			emit_escaped(&line, m.key, is_key = true, ascii = false) or_return
 			append(&line, ins_sep) or_return
+			val_start := len(line)
 			prop_spell_value(cx, ov, m.handle, &line, scratch) or_return
+			if !prop_sep_has_delim(transmute([]u8)ins_sep) && len(line) > val_start && (line[val_start] == '=' || line[val_start] == ':') {
+				inject_at(&line, val_start, u8('\\')) or_return
+			}
 			append(&line, eol) or_return
 			ins_i := len(ins_texts)
 			append(&ins_texts, line[:]) or_return

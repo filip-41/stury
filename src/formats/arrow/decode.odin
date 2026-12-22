@@ -18,6 +18,15 @@ Buf_Span :: struct {
 	n:  u64,
 }
 
+// Prepared dictionary values for one `DictionaryBatch` (buffers point into the active slab).
+@(private)
+Prepared_Dict :: struct {
+	id:         i64,
+	val_fld:    Field,      // shallow copy of schema field with `has_dict = false` (non-owning)
+	bd:         Batch_Data, // buffers loaded/formatted into the same backing slab
+	name_spans: []Buf_Span, // child field name spans when `len(val_fld.children) > 0`
+}
+
 // Per-batch resolved column buffers for the subset of columns loaded.
 @(private)
 Batch_Data :: struct {
@@ -25,9 +34,73 @@ Batch_Data :: struct {
 	body_offset:  u64,
 	compression:  Compression_Codec,
 	utf8_checked: bool,
+	owns_dicts:   bool,
 	nodes:        []Field_Node,
-	raw_bufs:     []Buffer_Desc, // original `rb.buffers` so faults always report true `src` offsets even when slab-backed
-	bufs:         []Buf_Span,    // indexed identically to `Record_Batch_Meta.buffers`; unloaded columns stay zero
+	raw_bufs:     []Buffer_Desc,   // original `rb.buffers` so faults always report true `src` offsets even when slab-backed
+	bufs:         []Buf_Span,      // indexed identically to `Record_Batch_Meta.buffers`; unloaded columns stay zero
+	dicts:        []Prepared_Dict, // shared prepared dictionaries (owned by the batch with `owns_dicts == true`)
+	dict_backing: []u8,            // separate backing slice for `dicts` during validation (nil when dicts share `backing`)
+}
+
+@(private)
+destroy_prepared_dicts :: proc(dicts: []Prepared_Dict, allocator: runtime.Allocator) {
+	for pd in dicts {
+		delete(pd.bd.bufs, allocator)
+		delete(pd.name_spans, allocator)
+	}
+	delete(dicts, allocator)
+}
+
+@(private)
+destroy_bdata :: proc(bdata: []Batch_Data, allocator: runtime.Allocator) {
+	for bd in bdata {
+		if bd.owns_dicts {
+			destroy_prepared_dicts(bd.dicts, allocator)
+		}
+		delete(bd.bufs, allocator)
+	}
+	delete(bdata, allocator)
+}
+
+@(private, require_results)
+find_prepared_dict :: #force_inline proc "contextless" (dicts: []Prepared_Dict, id: i64) -> (^Prepared_Dict, bool) #no_bounds_check {
+	for &pd in dicts {
+		if pd.id == id {
+			return &pd, true
+		}
+	}
+	return nil, false
+}
+
+@(private, require_results)
+read_dict_index :: #force_inline proc "contextless" (backing: []u8, fld: ^Field, vspan: Buf_Span, row: int) -> (idx: i64, ok: bool) #no_bounds_check {
+	w := u64(fld.dict_index_bits / 8)
+	off := u64(row) * w
+	if w == 0 || off > vspan.n || vspan.n - off < w {
+		return 0, false
+	}
+	p := raw_data(backing)[vspan.lo + off:]
+	if fld.dict_signed {
+		switch fld.dict_index_bits {
+		case 8:  return i64(i8(p[0])), true
+		case 16: return i64(i16(intrinsics.unaligned_load((^i16le)(p)))), true
+		case 32: return i64(i32(intrinsics.unaligned_load((^i32le)(p)))), true
+		case 64: return i64(intrinsics.unaligned_load((^i64le)(p))), true
+		}
+	} else {
+		switch fld.dict_index_bits {
+		case 8:  return i64(p[0]), true
+		case 16: return i64(u16(intrinsics.unaligned_load((^u16le)(p)))), true
+		case 32: return i64(u32(intrinsics.unaligned_load((^u32le)(p)))), true
+		case 64:
+			u := u64(intrinsics.unaligned_load((^u64le)(p)))
+			if u > u64(max(i64)) {
+				return 0, false
+			}
+			return i64(u), true
+		}
+	}
+	return 0, false
 }
 
 // Layout offsets (node index & buffer index) of each top-level column inside a `RecordBatch`.
@@ -131,7 +204,7 @@ field_subtree_has_duplicate_struct_name :: proc(
 			}
 		}
 	case .Map:
-		if len(f.children) == 1 && f.children[0].kind == .Struct && len(f.children[0].children) == 2 {
+		if len(f.children) == 1 && f.children[0].kind == .Struct && !f.children[0].has_dict && len(f.children[0].children) == 2 {
 			entries := &f.children[0]
 			if !map_is_string_keyed(f) {
 				return fields_have_duplicate_name(entries.children, budget, steps, seed, allocator)
@@ -253,7 +326,7 @@ batches_need_slab :: proc "contextless" (info: ^File_Info, batch_lo, batch_hi: i
 	if batch_lo >= batch_hi {
 		return false
 	}
-	if info.schema.has_formatted {
+	if info.schema.has_formatted || info.schema.has_dict {
 		return true
 	}
 	for bi in batch_lo ..< batch_hi {
@@ -353,7 +426,7 @@ prepare_batch_columns :: proc(
 			continue
 		}
 		co := col_offs[ci]
-		if need_slab && (fld.kind == .Date || fld.kind == .Time || fld.kind == .Timestamp || fld.kind == .Decimal) {
+		if need_slab && !fld.has_dict && (fld.kind == .Date || fld.kind == .Time || fld.kind == .Timestamp || fld.kind == .Decimal) {
 			co_bm := Col_Offsets{node_lo = co.node_lo, buf_lo = co.buf_lo, buf_n = 1}
 			load_column_buffers(src, rb, co_bm, true, slab, tmp, zdec, dst.bufs, budget, max_decomp, allocator, shared_mem) or_return
 			vi := co.buf_lo + 1
@@ -378,11 +451,72 @@ prepare_batch_columns :: proc(
 		load_column_buffers(src, rb, co, need_slab, slab, tmp, zdec, dst.bufs, budget, max_decomp, allocator, shared_mem) or_return
 		cur_backing := slab[:] if need_slab else src
 		validate_prepared_field(cur_backing, &fld, dst, co.node_lo, co.buf_lo, check_utf8 = check_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator, seed = seed) or_return
-		if need_slab && field_needs_format(&fld) {
-			format_field_into_slab(cur_backing, slab, &fld, dst, co.node_lo, co.buf_lo, budget, shared_mem, steps) or_return
+		if need_slab && !fld.has_dict && field_needs_format(&fld) {
+			format_field_into_slab(cur_backing, slab, &fld, dst, co.node_lo, co.buf_lo, budget, shared_mem, steps, backing_is_slab = true) or_return
 		}
 	}
 	return nil
+}
+
+// Loads, validates, and slab-formats all `DictionaryBatch`es in `info.dicts` into `slab`.
+@(private, require_results)
+prepare_dicts :: proc(
+	src: []u8,
+	info: ^File_Info,
+	slab: ^[dynamic]u8,
+	tmp: ^[dynamic]u8,
+	zdec: ^zstd.Decoder,
+	budget: tape.Budget,
+	max_decomp: u64,
+	allocator: runtime.Allocator,
+	check_utf8 := false,
+	lax_utf8 := false,
+	dups := tape.Duplicates.Last,
+	steps: ^u64 = nil,
+	seed := u64(0),
+) -> (out: []Prepared_Dict, err: tape.Error) {
+	if len(info.dicts) == 0 {
+		return nil, nil
+	}
+	dicts := tape.alloc_slice(Prepared_Dict, len(info.dicts), allocator) or_return
+	defer if err != nil {
+		destroy_prepared_dicts(dicts, allocator)
+	}
+	for &dm, di in info.dicts {
+		df, df_ok := find_dict_field(info.schema.fields, dm.id)
+		if !df_ok {
+			return nil, fault_at(dm.data.body_offset, .Bad_Batch)
+		}
+		pd := &dicts[di]
+		pd.id = dm.id
+		pd.val_fld = df^
+		pd.val_fld.has_dict = false
+		pd.bd = {
+			length       = dm.data.length,
+			body_offset  = dm.data.body_offset,
+			compression  = dm.data.compression,
+			utf8_checked = check_utf8 && !lax_utf8,
+			nodes        = dm.data.nodes,
+			raw_bufs     = dm.data.buffers,
+		}
+		bufs := tape.alloc_slice(Buf_Span, len(dm.data.buffers), allocator) or_return
+		pd.bd.bufs = bufs
+		co := Col_Offsets{node_lo = 0, buf_lo = 0, buf_n = len(dm.data.buffers)}
+		load_column_buffers(src, &dm.data, co, true, slab, tmp, zdec, pd.bd.bufs, budget, max_decomp, allocator) or_return
+		validate_prepared_field(slab^[:], &pd.val_fld, &pd.bd, 0, 0, check_utf8 = check_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator, seed = seed) or_return
+		if field_needs_format(&pd.val_fld) {
+			format_field_into_slab(nil, slab, &pd.val_fld, &pd.bd, 0, 0, budget, nil, steps, backing_is_slab = true) or_return
+		}
+		if len(pd.val_fld.children) > 0 {
+			cn, _ := field_value_layout_counts(&pd.val_fld)
+			ns := tape.alloc_slice(Buf_Span, cn, allocator) or_return
+			pd.name_spans = ns
+			ni := 0
+			single := [1]Field{pd.val_fld}
+			copy_all_names(single[:], slab, pd.name_spans, &ni, budget) or_return
+		}
+	}
+	return dicts, nil
 }
 
 @(private, require_results)
@@ -408,13 +542,10 @@ prepare_batches :: proc(
 	name_spans: []Buf_Span
 	slab: [dynamic]u8
 	slab.allocator = allocator
+	defer delete(slab)
 	defer if err != nil {
-		for bd in bdata {
-			delete(bd.bufs, allocator)
-		}
-		delete(bdata, allocator)
+		destroy_bdata(bdata, allocator)
 		delete(name_spans, allocator)
-		delete(slab)
 	}
 
 	bdata = tape.alloc_slice(Batch_Data, batch_hi - batch_lo, allocator) or_return
@@ -435,6 +566,18 @@ prepare_batches :: proc(
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
 
+	pdicts: []Prepared_Dict
+	if len(info.dicts) > 0 {
+		pdicts = prepare_dicts(src, info, &slab, &tmp, &zdec, budget, max_decomp, allocator, check_utf8, lax_utf8, dups, steps, seed) or_return
+		if batch_hi > batch_lo {
+			bdata[0].dicts = pdicts
+			bdata[0].owns_dicts = true
+		} else {
+			destroy_prepared_dicts(pdicts, allocator)
+			pdicts = nil
+		}
+	}
+
 	for bi in batch_lo ..< batch_hi {
 		rb := &info.batches[bi]
 		dst := &bdata[bi - batch_lo]
@@ -444,6 +587,7 @@ prepare_batches :: proc(
 		dst.utf8_checked = check_utf8 && !lax_utf8
 		dst.nodes = rb.nodes
 		dst.raw_bufs = rb.buffers
+		dst.dicts = pdicts
 		bufs, berr := tape.alloc_slice(Buf_Span, len(rb.buffers), allocator)
 		if berr != nil {
 			return nil, false, nil, nil, berr
@@ -466,7 +610,6 @@ prepare_batches :: proc(
 			if slab_len > 0 {
 				copy(exact, slab[:])
 			}
-			delete(slab)
 			backing = exact[:slab_len]
 		}
 	} else {
@@ -489,7 +632,7 @@ copy_all_names :: proc(fields: []Field, slab: ^[dynamic]u8, out_spans: []Buf_Spa
 		}
 		out_spans[ni^] = {lo = lo, n = u64(len(f.name))}
 		ni^ += 1
-		if len(f.children) > 0 {
+		if !f.has_dict && len(f.children) > 0 {
 			copy_all_names(f.children, slab, out_spans, ni, budget) or_return
 		}
 	}

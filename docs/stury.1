@@ -1,7 +1,7 @@
-.TH STURY 1 "2026-12-21" "stury 0.5.1" "General Commands Manual"
+.TH STURY 1 "2026-12-22" "stury 0.5.1" "General Commands Manual"
 .SH NAME
-stury \- multi\-format data processor for JSON, YAML, TOML, dotenv, INI, HCL, XML, HTML,
-CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
+stury \- multi\-format data processor for JSON, YAML, TOML, dotenv, INI, HCL, properties, Lua, XML, HTML,
+CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, ODS, and .bstury
 .SH SYNOPSIS
 .B stury
 [\-cCMnRrsSaej] [\-\-raw\-output0] [\-\-tab|\-\-indent
@@ -375,7 +375,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 [\fIbudget options\fR]
 .br
 .B stury db
-\fIaction\fR [\fIoptions\fR] ...
+\fIinit|put|get|edit|rm|mv|ls|stat|compact|sync|export|index|query|search\fR [\fIoptions\fR] ...
 .br
 .B stury completions
 .I bash|zsh|fish
@@ -383,10 +383,12 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury help
 [\fIsubcommand\fR] |
 .B stury help schema
-.I infer|sample|odin|check|diff
+.I infer|sample|odin|diff
+|
+.B stury help db index
 .br
 .B stury help
-.I sql|sq|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet
+.I jq|sql|sq|jsonpath|xpath|css|formats|json|csv|yaml|xml|html|toml|dotenv|ini|hcl|properties|lua|cbor|msgpack|bstury|columnar|sheet|table|markdown
 .br
 .B stury
 \-h | \-\-help | \-V | \-\-version | \-\-build\-configuration
@@ -394,9 +396,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury
 evaluates jq 1.8.2 filters, Stury Query (\fBsq\fR) programs, stateless SQL queries, RFC 9535 JSONPath
 queries, W3C XPath 1.0 queries, and CSS selector queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences,
-CSV, TSV, plain DSV, TOML (1.0 and 1.1, defaulting to 1.1), dotenv, INI, HCL, YAML 1.2,
+CSV, TSV, plain DSV, TOML (1.0 and 1.1, defaulting to 1.1), dotenv, INI, HCL, Java properties, Lua 5.4 tables, YAML 1.2,
 XML 1.0, HTML5, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet,
-Excel (XLSX), and OpenDocument (ODS).
+Excel (XLSX), OpenDocument (ODS), and native \fB.bstury\fR containers.
 It accepts jq 1.8.2's standard command\-line options (excluding
 \-\-argfile, \-\-run\-tests, \-\-debug\-dump\-disasm, and \-\-debug\-trace)
 and follows jq's exit codes (with \-\-indent defaulting to 2, or \-1 for
@@ -639,23 +641,36 @@ for JSON or \fB"output"\fR for non\-tabular text formats), \fBcheck\fR,
 .B db \fIaction\fR [\fIoptions\fR] ...
 Manages a directory\-backed, indexed multi\-format filestore (\fB.stdb/\fR)
 storing documents as immutable \fB.bstury\fR blobs with optional Zstd raw text
-sidecars (\fB\-\-keep\-raw\fR/\fB\-\-no\-keep\-raw\fR), CRC\-32 verified
-\fBmanifest.stdb\fR, equality hash indexes accelerating SQL/\fBsq\fR joins, and
-an incremental UTF\-8 trigram fuzzy search index.
-Supported actions are \fBinit\fR, \fBput\fR, \fBget\fR, \fBedit\fR, \fBrm\fR,
-\fBmv\fR, \fBls\fR, \fBstat\fR, \fBcompact\fR, \fBsync\fR, \fBexport\fR,
-\fBindex\fR (\fBadd\fR|\fBrm\fR|\fBls\fR), \fBquery\fR
-(\fB\-\-sql\fR|\fB\-\-sq\fR|\fB\-\-file\fR|\fB\-g\fR), and \fBsearch\fR
-(\fB\-\-limit\fR \fIn\fR, \fB\-g\fR/\fB\-\-glob\fR, \fB\-\-keys\-only\fR,
-\fB\-\-values\-only\fR).
+sidecars (kept automatically for text files <= 16 MiB unless
+\fB\-\-keep\-raw\fR or \fB\-\-no\-keep\-raw\fR is set), CRC\-32 verified
+\fBmanifest.stdb\fR, advisory OS \fBLOCK\fR locking, user\-declared equality hash
+indexes accelerating SQL/\fBsq\fR equi\-joins, and an automatically maintained
+store\-wide UTF\-8 trigram fuzzy search index (\fB_trigram\fR).
+Actions: \fBinit\fR \fIstore\fR;
+\fBput\fR \fIstore path\fR [\fIinput\fR|\fB\-\fR] (\fB\-\-from\fR, \fB\-\-alias\fR, \fB\-\-tag\fR, \fB\-\-keep\-raw\fR/\fB\-\-no\-keep\-raw\fR, \fB\-\-infer\fR, \fB\-\-no\-header\fR, \fB\-\-delimiter\fR, \fB\-\-dups\fR);
+\fBget\fR \fIstore ref\fR [\fB\-\-to\fR \fIfmt\fR] [\fB\-o\fR \fIfile\fR];
+\fBedit\fR \fIstore ref\fR [\fB\-\-sq\fR] [\fB\-f\fR] \fIexpr\fR;
+\fBrm\fR \fIstore ref\fR;
+\fBmv\fR \fIstore old new\fR [\fB\-\-alias\fR \fIname\fR];
+\fBls\fR \fIstore\fR [\fB\-\-prefix\fR \fIp\fR] [\fB\-g\fR \fIglob\fR]...;
+\fBstat\fR \fIstore\fR [\fIref\fR];
+\fBcompact\fR \fIstore\fR;
+\fBsync\fR \fIstore dir\fR [\fB\-g\fR \fIglob\fR]... [\fB\-\-no\-ignore\fR] [\fB\-\-delete\fR] [\fB\-\-force\fR] [\fB\-\-keep\-raw\fR|\fB\-\-no\-keep\-raw\fR] [\fB\-\-infer\fR];
+\fBexport\fR \fIstore dir\fR [\fB\-\-changed\fR];
+\fBindex\fR (\fBadd\fR \fIstore name\fR \fB\-\-file\fR \fIref\fR \fB\-\-path\fR \fIcol_or_ptr\fR [\fB\-\-unique\fR] | \fBrm\fR \fIstore name\fR | \fBls\fR \fIstore\fR);
+\fBquery\fR \fIstore\fR [\fB\-\-sql\fR [\fB\-\-null\-missing\-columns\fR] | \fB\-\-sq\fR | \fB\-\-file\fR \fIref\fR | \fB\-g\fR \fIglob\fR] [\fB\-f\fR] \fIquery\fR [\fB\-r\fR] [\fB\-\-to\fR \fIfmt\fR] (exposing virtual \fB_files\fR in SQL and \fBsources\fR in \fBsq\fR);
+and \fBsearch\fR \fIstore query\fR [\fB\-\-limit\fR \fIn\fR] [\fB\-g\fR \fIglob\fR]... [\fB\-\-keys\-only\fR|\fB\-\-values\-only\fR].
+Exits \fB0\fR on success, \fB2\fR on usage/path/alias/I/O error, \fB3\fR on query/edit compile error, and \fB5\fR on parse/runtime/conflict/unique\-violation/budget error.
+Run \fBstury help db index\fR for index management details.
 .TP
 .B completions \fIbash|zsh|fish\fR
 Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR
 to standard output, dynamically including all formats and options.
 .TP
 .B help \fR[\fIsubcommand\fR]
-Prints top\-level, per\-subcommand, \fBschema\fR subverb, query-mode, or
+Prints top\-level, per\-subcommand, \fBschema\fR subverb, \fBdb index\fR, query\-mode, or
 format usage (\fBstury help schema \fIinfer|sample|odin|diff\fR;
+\fBstury help db index\fR;
 \fBstury help jq|sql|sq|jsonpath|xpath|css|formats|json|csv|yaml|xml|html|toml|dotenv|ini|hcl|properties|lua|cbor|msgpack|bstury|columnar|sheet|table|markdown\fR), wrapped to
 \fB$COLUMNS\fR or terminal width (default 80).
 .SH OPTIONS
@@ -685,7 +700,7 @@ Without \fB\-\-from\fR, each named file's extension picks the format
 (\fB.json\fR, \fB.jsonc\fR, \fB.json5\fR,
 \fB.ndjson\fR/\fB.jsonl\fR/\fB.ldjson\fR/\fB.jsonlines\fR,
 \fB.jsonseq\fR, \fB.csv\fR, \fB.tsv\fR/\fB.tab\fR, \fB.dsv\fR,
-\fB.toml\fR, \fB.env\fR/\fB.env.*\fR, \fB.ini\fR/\fB.cfg\fR, \fB.hcl\fR/\fB.tf\fR/\fB.tfvars\fR, \fB.yaml\fR/\fB.yml\fR,
+\fB.toml\fR, \fB.env\fR/\fB.env.*\fR, \fB.ini\fR/\fB.cfg\fR, \fB.hcl\fR/\fB.tf\fR/\fB.tfvars\fR, \fB.properties\fR, \fB.lua\fR, \fB.yaml\fR/\fB.yml\fR,
 \fB.xml\fR/\fB.xhtml\fR/\fB.svg\fR/\fB.rss\fR/\fB.atom\fR/\fB.plist\fR,
 \fB.html\fR/\fB.htm\fR, \fB.cbor\fR, \fB.msgpack\fR/\fB.mpk\fR,
 \fB.arrow\fR/\fB.feather\fR/\fB.ipc\fR, \fB.arrows\fR,
@@ -1123,6 +1138,10 @@ Syntax\- and schema\-aware 3\-way structural merge across JSON, JSONC, JSON5, YA
 With \fB\-\-git\fR, atomically overwrites \fIours\fR (\fB%A\fR) on both clean and conflicted merges; \fB\-\-install\-git\fR prints ready\-to\-paste Git configuration and \fB.gitattributes\fR snippets.
 Reads matching \fBstury.toml\fR \fBmerge_keys\fR, \fBschema\fR, and \fBformat\fR rules via \fB\-\-target\-path\fR (\fB%P\fR) or \fIours\fR.
 Exits \fB0\fR on clean merge, \fB1\fR on merge conflict or post\-merge schema violation, \fB2\fR on usage/config error, and \fB5\fR on I/O or parse error with \fB\-\-no\-fallback\fR.
+.TP
+\fBstury db\fR flags: \fB\-\-alias\fR \fIname\fR, \fB\-\-tag\fR \fItag\fR, \fB\-\-keep\-raw\fR, \fB\-\-no\-keep\-raw\fR, \fB\-\-prefix\fR \fIp\fR, \fB\-\-delete\fR, \fB\-\-force\fR, \fB\-\-changed\fR, \fB\-\-file\fR \fIref\fR, \fB\-\-path\fR \fIcol_or_ptr\fR, \fB\-\-unique\fR, \fB\-\-limit\fR \fIn\fR, \fB\-\-keys\-only\fR, \fB\-\-values\-only\fR
+Options scoped to \fBstury db\fR actions (see \fBstury help db\fR and \fBstury help db index\fR).
+Output actions also accept \fB\-\-to\fR, \fB\-o\fR/\fB\-\-output\fR, \fB\-c\fR, \fB\-S\fR, \fB\-a\fR, \fB\-\-indent\fR, \fB\-\-tab\fR, \fB\-\-max\-width\fR, \fB\-C\fR/\fB\-M\fR; \fBdb query\fR and \fBdb edit\fR also accept \fB\-f\fR/\fB\-\-from\-file\fR.
 .SS Parallelism and Budgets
 .TP
 .BI \-\-threads " n"
@@ -1249,6 +1268,19 @@ Compare two files by element key or check backward schema compatibility:
 .EX
 stury diff \-\-key .users=id old.yaml new.yaml
 stury schema diff \-\-compat backward v1.schema.json v2.schema.json
+.EE
+.RE
+.PP
+Initialize an indexed multi\-format store, sync a directory, index a join key, query with SQL, and fuzzy\-search:
+.PP
+.RS
+.EX
+stury db init app.stdb
+stury db sync app.stdb ./configs \-g '*.yaml' \-g '*.csv' \-\-infer
+stury db index add app.stdb idx_user_id \-\-file users \-\-path id \-\-unique
+stury db query app.stdb \-\-sql 'SELECT path, format, rows FROM _files ORDER BY path' \-\-to table
+stury db search app.stdb timout \-\-limit 10 \-\-to table
+stury db export app.stdb ./out \-\-changed
 .EE
 .RE
 .SH ENVIRONMENT

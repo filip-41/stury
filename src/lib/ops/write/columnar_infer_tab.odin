@@ -31,6 +31,7 @@ columnar_infer_uniform_tabular_col :: proc(
 	dst: ^Columnar_Node,
 	key_scratch: ^[dynamic]u8,
 	$CHECK_TIME_UTC: bool,
+	$PRESERVE_DECIMAL: bool,
 ) -> (fallback_k: int, err: Error) #no_bounds_check {
 	nodes := raw_data(doc.nodes)
 	src := doc.src
@@ -143,6 +144,14 @@ columnar_infer_uniform_tabular_col :: proc(
 		return -1, nil
 
 	case .Number:
+		is_bin_fmt := doc.format != nil && .Binary in doc.format.caps
+		when PRESERVE_DECIMAL {
+			if intrinsics.expect(is_bin_fmt && (nodes[at].spelling & tape.BINARY_NUM_TEXT != 0), false) {
+				return k, nil
+			}
+		} else {
+			_ = is_bin_fmt
+		}
 		// Register-resident numeric inference with a tight float64 validation loop once widened.
 		domain := tape.Number_Domain.None
 		nullable := dst.nullable
@@ -161,6 +170,17 @@ columnar_infer_uniform_tabular_col :: proc(
 					return -1, widen_tab_dsv(nodes, dst, k, nrows, at, stride)
 				}
 				return -1, Refused{at, .No_Spelling}
+			}
+			when PRESERVE_DECIMAL {
+				if intrinsics.expect(is_bin_fmt && (t.spelling & tape.BINARY_NUM_TEXT != 0), false) {
+					if domain != .None {
+						dst.num = domain
+						dst.kind = .Double if domain == .Float else .Int64
+						dst.seen = true
+					}
+					dst.nullable = nullable
+					return k, nil
+				}
 			}
 
 			next, ok := tape.widen_number_node(domain, doc, src, at, t, fast_text_num)

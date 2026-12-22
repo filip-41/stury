@@ -4,6 +4,8 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:formats/dsv"
+import "stury:formats/json"
 import "stury:engine"
 import "stury:formats/parquet"
 import "stury:lib/core/tape"
@@ -702,5 +704,246 @@ store_indexed_joins_differential_parity_and_probe_counters :: proc(t: ^testing.T
 		testing.expect_value(t, len(jctx.lines), 2)
 		testing.expect(t, strings.contains(jctx.lines[0], `"data/events.json"`))
 		testing.expect(t, strings.contains(jctx.lines[1], `"data/items.json"`))
+	}
+}
+
+@(test)
+store_indexed_join_parity_edge_cases_and_jq_halt_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	mem_io: stury.Mem_Store_IO
+	vt := stury.mem_store_io_init(&mem_io, context.allocator)
+	defer stury.mem_store_io_destroy(&mem_io)
+
+	s, ierr := stury.store_init(vt, context.allocator)
+	testing.expect_value(t, ierr.kind, stury.Store_Error_Kind.None)
+	defer stury.store_close(&s)
+
+	// 1. `_FILES.csv` must NOT hijack virtual `_files` table in SQL indexed joins!
+	_, e1 := stury.store_put(&s, "_FILES.csv", transmute([]u8)string("alias,extra\nusers,wrong\n"), {alias = "files_csv"})
+	testing.expect_value(t, e1.kind, stury.Store_Error_Kind.None)
+	_, e2 := stury.store_put(&s, "data/users.csv", transmute([]u8)string("id,name\n1,ada\n2,bob\n"), {infer = true})
+	testing.expect_value(t, e2.kind, stury.Store_Error_Kind.None)
+	_, e3 := stury.store_put(&s, "data/events.json", transmute([]u8)string(`[{"eid":10,"user_id":1,"alias":"users"}]`))
+	testing.expect_value(t, e3.kind, stury.Store_Error_Kind.None)
+	_, ix1 := stury.store_index_add(&s, "idx_fcsv_alias", "files_csv", "alias")
+	testing.expect_value(t, ix1.kind, stury.Store_Error_Kind.None)
+
+	q_vf := `SELECT e.eid, f.path FROM events e JOIN _files f ON e.alias = f.alias`
+	vf_i := run_sql_collect(t, &s, q_vf, false, nil, null_missing = true)
+	vf_u := run_sql_collect(t, &s, q_vf, true, nil, null_missing = true)
+	expect_lines_equal(t, "virtual _files vs _FILES.csv", vf_i[:], vf_u[:])
+	testing.expect_value(t, len(vf_i), 1)
+	testing.expect(t, strings.contains(vf_i[0], `"data/users.csv"`))
+	destroy_lines(&vf_i); destroy_lines(&vf_u)
+
+	// 2. Non-tabular JSON array with column `"value"` must match unindexed SQL identically (not falsely accelerated).
+	_, ev := stury.store_put(&s, "vals.json", transmute([]u8)string(`[1, 2]`))
+	testing.expect_value(t, ev.kind, stury.Store_Error_Kind.None)
+	_, ixv := stury.store_index_add(&s, "idx_vals_v", "vals", "value")
+	testing.expect_value(t, ixv.kind, stury.Store_Error_Kind.None)
+	q_val := `SELECT e.eid, v.value FROM events e JOIN vals v ON e.user_id = v.value`
+	vi := run_sql_collect(t, &s, q_val, false, nil, null_missing = true)
+	vu := run_sql_collect(t, &s, q_val, true, nil, null_missing = true)
+	expect_lines_equal(t, "non-tabular value column", vi[:], vu[:])
+	destroy_lines(&vi); destroy_lines(&vu)
+
+	// 3. Strict SQL (!permissive) with missing column in composite ON fails identically indexed vs unindexed.
+	_, ixu := stury.store_index_add(&s, "idx_users_id", "users", "id")
+	testing.expect_value(t, ixu.kind, stury.Store_Error_Kind.None)
+	q_strict := `SELECT e.eid FROM events e JOIN users u ON e.user_id = u.id AND e.eid = u.missing_col`
+	se_i := stury.store_query_sql(&s, q_strict, nil, nil, {disable_indexes = false, null_missing_columns = false}, context.allocator)
+	se_u := stury.store_query_sql(&s, q_strict, nil, nil, {disable_indexes = true, null_missing_columns = false}, context.allocator)
+	defer stury.store_error_destroy(&se_i)
+	defer stury.store_error_destroy(&se_u)
+	testing.expect(t, se_i.kind != .None && se_u.kind != .None, "strict SQL missing composite-ON column must error both indexed and unindexed")
+
+	// 4. Earlier equi-key NULL skips later error-prone equi-key identically indexed vs unindexed.
+	_, el2 := stury.store_put(&s, "null_left.json", transmute([]u8)string(`[{"a":null,"b":0,"id":1}]`))
+	testing.expect_value(t, el2.kind, stury.Store_Error_Kind.None)
+	q_ek := `SELECT l.id FROM null_left l JOIN users u ON l.a = u.name AND (1 / l.b) = u.id`
+	ek_i := run_sql_collect(t, &s, q_ek, false, nil, null_missing = true)
+	ek_u := run_sql_collect(t, &s, q_ek, true, nil, null_missing = true)
+	expect_lines_equal(t, "earlier equi-key NULL short-circuits later error", ek_i[:], ek_u[:])
+	destroy_lines(&ek_i); destroy_lines(&ek_u)
+
+	// 5. `sq` nested path containing array-index token (`arr?['0']?.id` vs RFC 6901 `/arr/0/id`) and empty indexed table match unindexed.
+	_, earr := stury.store_put(&s, "nested_arr.json", transmute([]u8)string(`[{"arr":[{"id":1}],"tag":"arr"},{"arr":{"0":{"id":1}},"tag":"obj"}]`))
+	testing.expect_value(t, earr.kind, stury.Store_Error_Kind.None)
+	_, ix_arr := stury.store_index_add(&s, "idx_narr", "nested_arr", "/arr/0/id")
+	testing.expect_value(t, ix_arr.kind, stury.Store_Error_Kind.None)
+	sq_arr_q := `for x in [1] { join n in sources.nested_arr on x == n?.arr?['0']?.id; yield n.tag }`
+	sqa_i := run_sq_collect(t, &s, sq_arr_q, false)
+	sqa_u := run_sq_collect(t, &s, sq_arr_q, true)
+	expect_lines_equal(t, "sq nested array index path", sqa_i[:], sqa_u[:])
+	testing.expect_value(t, len(sqa_i), 1)
+	if len(sqa_i) == 1 { testing.expect_value(t, sqa_i[0], `"obj"`) }
+	destroy_lines(&sqa_i); destroy_lines(&sqa_u)
+
+	_, eemp := stury.store_put(&s, "empty_tbl.json", transmute([]u8)string(`[]`))
+	testing.expect_value(t, eemp.kind, stury.Store_Error_Kind.None)
+	_, ix_emp := stury.store_index_add(&s, "idx_emp", "empty_tbl", "id")
+	testing.expect_value(t, ix_emp.kind, stury.Store_Error_Kind.None)
+	sq_emp_q := `for x in [1] { join m in sources.empty_tbl on x == m?.id; yield m?.name }`
+	sqe_i := run_sq_collect(t, &s, sq_emp_q, false)
+	sqe_u := run_sq_collect(t, &s, sq_emp_q, true)
+	expect_lines_equal(t, "sq empty indexed table", sqe_i[:], sqe_u[:])
+	destroy_lines(&sqe_i); destroy_lines(&sqe_u)
+
+	// 6. Bare `sources`: exact path takes precedence over another file's alias after `store_mv`.
+	_, emv1 := stury.store_put(&s, "dir/foo.json", transmute([]u8)string(`{"who":"alias_foo"}`), {alias = "bar"})
+	testing.expect_value(t, emv1.kind, stury.Store_Error_Kind.None)
+	_, emv2 := stury.store_put(&s, "tmp_bar", transmute([]u8)string(`{"who":"exact_bar"}`), {spec = json.Spec.Json, alias = "tmp_bar_alias"})
+	testing.expect_value(t, emv2.kind, stury.Store_Error_Kind.None)
+	testing.expect_value(t, stury.store_mv(&s, "tmp_bar", "bar").kind, stury.Store_Error_Kind.None)
+	bare_who := run_sq_collect(t, &s, `sources["bar"].who`, false)
+	defer destroy_lines(&bare_who)
+	testing.expect_value(t, len(bare_who), 1)
+	if len(bare_who) == 1 {
+		testing.expect_value(t, bare_who[0], `"exact_bar"`)
+	}
+
+	// 7. `store_query_jq` returns `.Query_Error` on `halt_error(1)` and enforces cumulative `budget.steps`.
+	hctx := Collect_Ctx{alloc = context.allocator}
+	hctx.lines.allocator = context.allocator
+	defer collect_destroy(&hctx)
+	herr := stury.store_query_jq(&s, `halt_error(1)`, collect_emit, &hctx, {file_ref = "data/events.json"}, context.allocator)
+	defer stury.store_error_destroy(&herr)
+	testing.expect_value(t, herr.kind, stury.Store_Error_Kind.Query_Error)
+
+	bctx := Collect_Ctx{alloc = context.allocator}
+	bctx.lines.allocator = context.allocator
+	defer collect_destroy(&bctx)
+	berr := stury.store_query_jq(&s, `[range(1000)] | length`, collect_emit, &bctx, {
+		file_ref = "data/events.json",
+		budget   = {steps = 5},
+	}, context.allocator)
+	defer stury.store_error_destroy(&berr)
+	testing.expect_value(t, berr.kind, stury.Store_Error_Kind.Query_Error)
+
+	// 8. `sq` indexed join over tabular `.bstury` with `Facts` falls back cleanly and preserves `@comment`/`@formula`/`facts()`.
+	{
+		csv_src := "id,val\n1,10\n2,20\n// row comment\n=SUM(A1:A2)\n"
+		// Build a 2-row tabular doc from the first 3 lines and attach `.Comment` + `.Formula` facts from the full buffer.
+		cdoc, cerr := dsv.build(transmute([]u8)string("id,val\n1,10\n2,20\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
+		testing.expect_value(t, cerr, nil)
+		defer tape.destroy_document(&cdoc)
+
+		r0, p0 := tape.element(tape.Reader{doc = &cdoc}, tape.ROOT, 0)
+		r1, p1 := tape.element(tape.Reader{doc = &cdoc}, tape.ROOT, 1)
+		v0, pv0 := tape.member(tape.Reader{doc = &cdoc}, r0, "val")
+		v1, pv1 := tape.member(tape.Reader{doc = &cdoc}, r1, "val")
+		testing.expect(t, p0 == .Found && p1 == .Found && pv0 == .Found && pv1 == .Found)
+
+		// Append fact text onto a combined buffer so `cdoc.src` holds both CSV and fact text spans.
+		full_buf := make([]u8, len(csv_src))
+		defer delete(full_buf)
+		copy(full_buf, csv_src)
+		orig_src := cdoc.src
+		orig_facts := cdoc.facts
+		orig_present := cdoc.present
+		c_off := u64(strings.index(csv_src, "// row comment"))
+		f_off := u64(strings.index(csv_src, "=SUM(A1:A2)"))
+		facts := [2]tape.Fact{
+			{lo = c_off, n = u32(len("// row comment")), node = v0, kind = .Comment},
+			{lo = f_off, n = u32(len("=SUM(A1:A2)")), node = v1, kind = .Formula},
+		}
+		cdoc.src = full_buf
+		cdoc.facts = facts[:]
+		cdoc.present = {.Comment, .Formula}
+		tblob, tserr := engine.bstury_save_document(&cdoc, {compression = .Zstd}, context.allocator)
+		cdoc.src = orig_src
+		cdoc.facts = orig_facts
+		cdoc.present = orig_present
+		testing.expect(t, tserr.kind == .None)
+		defer delete(tblob)
+
+		_, ep_tf := stury.store_put(&s, "tab_facts.bstury", tblob, {alias = "tab_facts"})
+		testing.expect_value(t, ep_tf.kind, stury.Store_Error_Kind.None)
+		_, ix_tf := stury.store_index_add(&s, "idx_tab_facts_id", "tab_facts", "id")
+		testing.expect_value(t, ix_tf.kind, stury.Store_Error_Kind.None)
+
+		sq_fq := `for k in [1, 2] { join u in sources.tab_facts on k == u.id; yield { id: u.id, c: u.val.@comment ?? "", f: u.val.@formula ?? "" } }`
+		st_fq: stury.Store_Query_Stats
+		fq_i := run_sq_collect(t, &s, sq_fq, false, &st_fq)
+		fq_u := run_sq_collect(t, &s, sq_fq, true)
+		expect_lines_equal(t, "sq indexed join tabular facts preservation", fq_i[:], fq_u[:])
+		testing.expect(t, st_fq.index_probes >= 1)
+		testing.expect_value(t, len(fq_i), 2)
+		if len(fq_i) == 2 {
+			testing.expect(t, strings.contains(fq_i[0], "row comment"), fq_i[0])
+			testing.expect(t, strings.contains(fq_i[1], "=SUM(A1:A2)"), fq_i[1])
+		}
+		destroy_lines(&fq_i); destroy_lines(&fq_u)
+	}
+
+	// 9. `sq` single-segment numeric-string path `u?["0"]` vs `/0` hash index matches unindexed `sq`.
+	{
+		_, ep_num := stury.store_put(&s, "num_key_arr.json", transmute([]u8)string(`[[10], {"0": 20}]`), {alias = "num_key_arr"})
+		testing.expect_value(t, ep_num.kind, stury.Store_Error_Kind.None)
+		_, ix_num := stury.store_index_add(&s, "idx_num_zero", "num_key_arr", "/0")
+		testing.expect_value(t, ix_num.kind, stury.Store_Error_Kind.None)
+
+		sq_num_q := `for k in [10, 20] { join u in sources.num_key_arr on k == u?["0"]; yield u }`
+		ni := run_sq_collect(t, &s, sq_num_q, false)
+		nu := run_sq_collect(t, &s, sq_num_q, true)
+		expect_lines_equal(t, "sq single-segment numeric-string path vs /0 index", ni[:], nu[:])
+		testing.expect_value(t, len(ni), 1)
+		if len(ni) == 1 {
+			testing.expect_value(t, ni[0], `{"0":20}`)
+		}
+		destroy_lines(&ni); destroy_lines(&nu)
+	}
+
+	// 10. SQL lazy store-indexed join evaluates trailing composite-ON left keys on 0-row probe (division by zero parity + NULL short-circuit).
+	{
+		_, ep_tr := stury.store_put(&s, "trail_left.json", transmute([]u8)string(`[{"k1":999,"z":0,"n":null}]`), {alias = "trail_left"})
+		testing.expect_value(t, ep_tr.kind, stury.Store_Error_Kind.None)
+
+		q_div0 := `SELECT l.k1 FROM trail_left l JOIN users u ON l.k1 = u.id AND (1 / l.z) = u.name LIMIT 10`
+		de_i := stury.store_query_sql(&s, q_div0, nil, nil, {disable_indexes = false, null_missing_columns = true}, context.allocator)
+		de_u := stury.store_query_sql(&s, q_div0, nil, nil, {disable_indexes = true, null_missing_columns = true}, context.allocator)
+		defer stury.store_error_destroy(&de_i)
+		defer stury.store_error_destroy(&de_u)
+		testing.expect(t, de_i.kind != .None && de_u.kind != .None, "trailing composite-ON left div-by-zero must fail identically on 0-row probe")
+
+		q_tnull := `SELECT l.k1 FROM trail_left l JOIN users u ON l.k1 = u.id AND l.n = u.name LIMIT 10`
+		st_tn: stury.Store_Query_Stats
+		tn_i := run_sql_collect(t, &s, q_tnull, false, &st_tn, null_missing = true)
+		tn_u := run_sql_collect(t, &s, q_tnull, true, nil, null_missing = true)
+		expect_lines_equal(t, "trailing composite-ON NULL short-circuit", tn_i[:], tn_u[:])
+		testing.expect_value(t, len(tn_i), 0)
+		testing.expect_value(t, st_tn.index_probes, u64(0))
+		destroy_lines(&tn_i); destroy_lines(&tn_u)
+	}
+
+	// 11. `store_edit` on non-raw multi-doc native `.bstury` preserves inner `origin_format_id`.
+	{
+		d1, e_d1 := json.build(transmute([]u8)string(`{"v":1}`), .Json)
+		d2, e_d2 := json.build(transmute([]u8)string(`{"v":2}`), .Json)
+		testing.expect(t, e_d1 == nil && e_d2 == nil)
+		defer tape.destroy_document(&d1)
+		defer tape.destroy_document(&d2)
+		docs := [2]tape.Document{d1, d2}
+		mblob, mserr := engine.bstury_save_documents(docs[:], {
+			compression      = .Zstd,
+			origin_format_id = tape.FORMAT_ID_JSON,
+			origin_framing   = .Lines,
+		}, context.allocator)
+		testing.expect(t, mserr.kind == .None)
+		defer delete(mblob)
+
+		_, ep_mb := stury.store_put(&s, "multi_origin.bstury", mblob, {keep_raw = .Never})
+		testing.expect_value(t, ep_mb.kind, stury.Store_Error_Kind.None)
+		ee_mb := stury.store_edit(&s, "multi_origin.bstury", `.v = .v + 10`)
+		testing.expect_value(t, ee_mb.kind, stury.Store_Error_Kind.None)
+
+		got_mb, eg_mb := stury.store_get(&s, "multi_origin.bstury", {}, context.allocator)
+		testing.expect_value(t, eg_mb.kind, stury.Store_Error_Kind.None)
+		defer delete(got_mb)
+		pinfo, perr := engine.bstury_peek(got_mb)
+		testing.expect(t, perr.kind == .None)
+		testing.expect_value(t, pinfo.origin_format_id, tape.FORMAT_ID_JSON)
+		testing.expect_value(t, pinfo.doc_count, u32(2))
 	}
 }

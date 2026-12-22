@@ -274,6 +274,99 @@ decode_record_batch_table :: proc(
 	return meta, nil
 }
 
+@(private, require_results)
+find_dict_field :: proc "contextless" (fields: []Field, id: i64) -> (^Field, bool) {
+	for &f in fields {
+		if f.has_dict && f.dict_id == id {
+			return &f, true
+		}
+		if len(f.children) > 0 {
+			if cf, ok := find_dict_field(f.children, id); ok {
+				return cf, true
+			}
+		}
+	}
+	return nil, false
+}
+
+@(private = "file", require_results)
+field_children_have_dict :: proc "contextless" (f: ^Field) -> bool {
+	for &c in f.children {
+		if field_has_dict(&c) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+verify_all_dicts_present :: proc "contextless" (fields: []Field, dicts: []Dict_Batch_Meta, at: u64) -> tape.Error {
+	for &f in fields {
+		if f.has_dict {
+			found := false
+			for &d in dicts {
+				if d.id == f.dict_id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fault_at(at, .Bad_Batch)
+			}
+		}
+		if len(f.children) > 0 {
+			verify_all_dicts_present(f.children, dicts, at) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+decode_and_validate_dict_batch :: proc(
+	mt: Fb_Table,
+	schema: ^Schema,
+	body_off, body_len, base_off: u64,
+	budget: tape.Budget,
+	mem_used: ^u64,
+	allocator: runtime.Allocator,
+	elems_used: ^u64,
+	max_exp: u64,
+) -> (out: Dict_Batch_Meta, err: tape.Error) {
+	dbt, db_st := fb_field_table(mt, 2)
+	if db_st != .Present {
+		return {}, fault_at(base_off, .Bad_Flatbuffer if db_st == .Corrupt else .Bad_Batch)
+	}
+	id := fb_field_scalar(dbt, 0, i64(0), base_off) or_return
+	is_delta := fb_field_scalar(dbt, 2, false, base_off) or_return
+	if is_delta {
+		return {}, fault_at(base_off, .Unsupported_Type)
+	}
+	df, df_ok := find_dict_field(schema.fields, id)
+	if !df_ok {
+		return {}, fault_at(base_off, .Bad_Batch)
+	}
+	if field_children_have_dict(df) {
+		return {}, fault_at(base_off, .Unsupported_Type)
+	}
+	rbt, rb_st := fb_field_table(dbt, 1)
+	if rb_st != .Present {
+		return {}, fault_at(base_off, .Bad_Flatbuffer if rb_st == .Corrupt else .Bad_Batch)
+	}
+	rb := decode_record_batch_table(rbt, body_off, body_len, base_off, budget, mem_used, allocator) or_return
+	ok_ret := false
+	defer if !ok_ret {
+		delete(rb.nodes, allocator)
+		delete(rb.buffers, allocator)
+	}
+	val_f := df^
+	val_f.has_dict = false
+	val_fields := [1]Field{val_f}
+	val_schema := Schema{fields = val_fields[:]}
+	validate_batch_layout(&val_schema, &rb, base_off, elems_used, max_exp) or_return
+	ok_ret = true
+	return {id = id, is_delta = false, data = rb}, nil
+}
+
 @(private = "file", require_results)
 decode_and_validate_batch :: proc(
 	mt: Fb_Table,
@@ -320,13 +413,72 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 	ft, footer_buf, footer_off := open_file_footer(src) or_return
 	info.schema = decode_schema_slot(ft, 1, footer_off, max_depth, budget, &mem_used, allocator, steps) or_return
 
-	// Dictionaries (slot 2) are unsupported.
-	_, dcount, dicts_st := fb_field_vector(ft, 2)
+	max_exp := budget.expansion if budget.expansion > 0 else tape.default_expansion(u64(len(src)))
+	elems_used := u64(0)
+
+	// Dictionaries (slot 2): vector of 24-byte `Block` structs pointing to `DictionaryBatch` messages.
+	dpos, dcount, dicts_st := fb_field_vector(ft, 2)
 	if dicts_st == .Corrupt {
 		return {}, fault_at(footer_off, .Bad_Footer)
 	}
 	if dicts_st == .Present && dcount > 0 {
-		return {}, fault_at(footer_off, .Unsupported_Type)
+		if dpos > u64(len(footer_buf)) || u64(dcount) > (u64(len(footer_buf)) - dpos) / size_of(Block_Desc) || u64(dcount) > u64(max(int)) {
+			return {}, fault_at(footer_off, .Bad_Footer)
+		}
+		if cerr := tape.charge_meta_mem(&mem_used, u64(dcount) * size_of(Dict_Batch_Meta), budget, footer_off); cerr != nil {
+			return {}, cerr
+		}
+		dicts, daerr := tape.alloc_slice(Dict_Batch_Meta, int(dcount), allocator)
+		if daerr != nil {
+			return {}, daerr
+		}
+		info.dicts = dicts
+		prev_dict_end := u64(FILE_HEADER_LEN)
+		for i in 0 ..< dcount {
+			if steps != nil {
+				tape.step_charge(steps, budget.steps, 1, footer_off) or_return
+			}
+			bp := dpos + u64(i) * size_of(Block_Desc)
+			blk_off, _ := fb_read(i64, footer_buf, bp + u64(offset_of(Block_Desc, offset)))
+			blk_meta, _ := fb_read(i32, footer_buf, bp + u64(offset_of(Block_Desc, meta_length)))
+			blk_body, _ := fb_read(i64, footer_buf, bp + u64(offset_of(Block_Desc, body_length)))
+			if blk_off < FILE_HEADER_LEN || blk_meta <= 0 || blk_body < 0 {
+				return {}, fault_at(footer_off, .Bad_Batch)
+			}
+			off := u64(blk_off)
+			mlen := u64(blk_meta)
+			blen := u64(blk_body)
+			if off < prev_dict_end {
+				return {}, fault_at(off, .Bad_Batch)
+			}
+			if off > footer_off || mlen > footer_off - off || blen > footer_off - off - mlen {
+				return {}, fault_at(off, .Truncated)
+			}
+			prev_dict_end = off + mlen + blen
+			if mlen < 8 {
+				return {}, fault_at(off, .Bad_Message)
+			}
+			msg_off, msg_len, _ := read_message_prefix(src, off, off + mlen, allow_eos = false) or_return
+			if msg_off + msg_len != off + mlen {
+				return {}, fault_at(off, .Bad_Message)
+			}
+			mt, ht, msg_body_len := decode_message_header(src, msg_off, msg_len) or_return
+			if ht != .Dictionary_Batch {
+				return {}, fault_at(msg_off, .Bad_Message)
+			}
+			if msg_body_len != blen {
+				return {}, fault_at(msg_off, .Bad_Batch)
+			}
+			dm := decode_and_validate_dict_batch(mt, &info.schema, off + mlen, blen, msg_off, budget, &mem_used, allocator, &elems_used, max_exp) or_return
+			for j in 0 ..< i {
+				if info.dicts[j].id == dm.id {
+					delete(dm.data.nodes, allocator)
+					delete(dm.data.buffers, allocator)
+					return {}, fault_at(msg_off, .Unsupported_Type)
+				}
+			}
+			info.dicts[i] = dm
+		}
 	}
 
 	// RecordBatches (slot 3): vector of 24-byte `Block` structs.
@@ -350,9 +502,11 @@ parse_file_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, allo
 	}
 	info.batches = batches
 
+	if info.schema.has_dict {
+		verify_all_dicts_present(info.schema.fields, info.dicts, footer_off) or_return
+	}
+
 	prev_end := u64(FILE_HEADER_LEN)
-	max_exp := budget.expansion if budget.expansion > 0 else tape.default_expansion(u64(len(src)))
-	elems_used := u64(0)
 	for i in 0 ..< bcount {
 		if steps != nil {
 			tape.step_charge(steps, budget.steps, 1, footer_off) or_return
@@ -406,6 +560,7 @@ parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, al
 	got_schema := false
 	mem_used := u64(0)
 	batches := make([dynamic]Record_Batch_Meta, allocator)
+	dicts := make([dynamic]Dict_Batch_Meta, allocator)
 	ok_ret := false
 	defer {
 		if mem_used_out != nil {
@@ -417,6 +572,11 @@ parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, al
 				delete(b.buffers, allocator)
 			}
 			delete(batches)
+			for d in dicts {
+				delete(d.data.nodes, allocator)
+				delete(d.data.buffers, allocator)
+			}
+			delete(dicts)
 			destroy_file_info(&info)
 		}
 	}
@@ -447,6 +607,9 @@ parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, al
 			if !got_schema {
 				return {}, fault_at(fb_start, .Missing_Schema)
 			}
+			if info.schema.has_dict {
+				verify_all_dicts_present(info.schema.fields, dicts[:], fb_start) or_return
+			}
 			rb := decode_and_validate_batch(mt, &info.schema, body_off, body_len, fb_start, info.num_rows, budget, &mem_used, allocator, &elems_used, max_exp) or_return
 			if merr := tape.charge_meta_mem(&mem_used, size_of(Record_Batch_Meta), budget, fb_start); merr != nil {
 				delete(rb.nodes, allocator)
@@ -460,7 +623,37 @@ parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, al
 			}
 			info.num_rows += rb.length
 		case .Dictionary_Batch:
-			return {}, fault_at(fb_start, .Unsupported_Type)
+			if !got_schema {
+				return {}, fault_at(fb_start, .Missing_Schema)
+			}
+			dm := decode_and_validate_dict_batch(mt, &info.schema, body_off, body_len, fb_start, budget, &mem_used, allocator, &elems_used, max_exp) or_return
+			replaced := false
+			for &prev in dicts {
+				if prev.id == dm.id {
+					if len(batches) > 0 {
+						delete(dm.data.nodes, allocator)
+						delete(dm.data.buffers, allocator)
+						return {}, fault_at(fb_start, .Unsupported_Type)
+					}
+					delete(prev.data.nodes, allocator)
+					delete(prev.data.buffers, allocator)
+					prev = dm
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				if merr := tape.charge_meta_mem(&mem_used, size_of(Dict_Batch_Meta), budget, fb_start); merr != nil {
+					delete(dm.data.nodes, allocator)
+					delete(dm.data.buffers, allocator)
+					return {}, merr
+				}
+				if _, aerr := append(&dicts, dm); aerr != nil {
+					delete(dm.data.nodes, allocator)
+					delete(dm.data.buffers, allocator)
+					return {}, aerr
+				}
+			}
 		case:
 			return {}, fault_at(fb_start, .Bad_Message)
 		}
@@ -469,6 +662,11 @@ parse_stream_metadata :: proc(src: []u8, max_depth: u64, budget: tape.Budget, al
 	if !got_schema {
 		return {}, fault_at(0, .Missing_Schema)
 	}
+	if len(batches) > 0 && info.schema.has_dict {
+		verify_all_dicts_present(info.schema.fields, dicts[:], pos) or_return
+	}
+	shrink(&dicts)
+	info.dicts = dicts[:]
 	shrink(&batches)
 	info.batches = batches[:]
 	ok_ret = true
@@ -496,6 +694,9 @@ validate_field_node_lengths :: proc "contextless" (f: ^Field, expected_len: i64,
 		return tape.Exceeded{at = at, kind = .Expansion}
 	}
 	elems_used^ += u64(fn.length)
+	if f.has_dict {
+		return nil
+	}
 	#partial switch f.kind {
 	case .Struct:
 		for &c in f.children {

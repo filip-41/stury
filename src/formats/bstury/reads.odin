@@ -30,6 +30,7 @@ ERROR_DETAIL := [Error_Kind]u8 {
 	.Bad_Data            = 9,
 	.Limit               = 0,
 	.Bad_Option          = 0,
+	.Unsupported         = 11,
 	.Out_Of_Memory       = 0,
 }
 
@@ -46,6 +47,7 @@ RULES := tape.Rules{"bstury", {
 	{"decompress_failed", "Zstd decompression failed inside .bstury stream"},
 	{"bad_data", "Invalid .bstury document payload"},
 	{"trailing", "Container holds multiple documents; use framed record streaming"},
+	{"unsupported", "Operation not supported for this .bstury document"},
 }}
 
 // Returns the static `tape.Format` handle for `spec`, or nil if out of range.
@@ -96,7 +98,7 @@ tape_error_of :: proc "contextless" (err: Error) -> tape.Error {
 	case .Bad_Stream:
 		return tape.Fault{at = err.at, kind = .Truncated, rules = &RULES, detail = ERROR_DETAIL[.Bad_Stream]}
 	case .Bad_Magic, .Unsupported_Version, .Bad_Header, .Bad_Checksum, .Bad_Directory,
-	     .Bad_Utf8, .Decompress_Failed, .Compress_Failed, .Bad_Data:
+	     .Bad_Utf8, .Decompress_Failed, .Compress_Failed, .Bad_Data, .Unsupported:
 		return tape.Fault{at = err.at, kind = .Bad_Char, rules = &RULES, detail = ERROR_DETAIL[err.kind]}
 	}
 	return tape.Fault{at = err.at, kind = .Bad_Char, rules = &RULES, detail = ERROR_DETAIL[.Bad_Data]}

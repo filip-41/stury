@@ -73,10 +73,7 @@ scan_via_read_scan :: proc(
 			return 0, berr, false
 		}
 		defer {
-			for bd in bdata {
-				delete(bd.bufs, a)
-			}
-			delete(bdata, a)
+			destroy_bdata(bdata, a)
 			delete(name_spans, a)
 		}
 
@@ -259,6 +256,22 @@ feed_scanner_value :: proc(
 		if steps^ > max_steps {
 			return tape.Exceeded{at = bd.body_offset, kind = .Steps}
 		}
+	}
+	if fld.has_dict {
+		if row < 0 { return fault_at(bd.body_offset, .Bad_Batch) }
+		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
+			act^ = scan_emit_token(h, regs, {kind = .Null, role = .Value}, mode)
+			return nil
+		}
+		didx, iok := read_dict_index(backing, fld, bd.bufs[buf_lo + 1], row)
+		if !iok || didx < 0 {
+			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+		}
+		pd, dok := find_prepared_dict(bd.dicts, fld.dict_id)
+		if !dok || didx >= pd.bd.length {
+			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+		}
+		return feed_scanner_value(h, regs, act, mode, backing, pd.name_spans, &pd.val_fld, &pd.bd, 0, 0, int(didx), lax_utf8, tolerated, steps, max_steps)
 	}
 	#partial switch fld.kind {
 	case .List, .Large_List:

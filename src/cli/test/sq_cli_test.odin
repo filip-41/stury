@@ -1204,6 +1204,24 @@ cli_sq_relative_sources_embed_shadow_prefix_and_inputs_warn :: proc(t: ^testing.
 		defer run_out_destroy(&r_over)
 		testing.expect_value(t, r_over.code, 0)
 		testing.expect_value(t, strings.trim_space(r_over.stdout), `"override"`)
+
+		// Relative `source` inside an included `.sq` module resolves relative to the included file's directory.
+		mod_dir := strings.concatenate({sub, "/nested"}); defer delete(mod_dir)
+		testing.expect_value(t, os.make_directory(mod_dir), os.ERROR_NONE)
+		nested_csv := write_tmp_str(t, mod_dir, "items.csv", "k,v\nx,from_included\n"); defer delete(nested_csv)
+		mod_sq := write_tmp_str(t, mod_dir, "mod.sq", "source items = \"items.csv\";\ndef first_val() = items[0].v\n"); defer delete(mod_sq)
+		main_inc_sq := write_tmp_str(t, sub, "main_inc.sq", "include \"nested/mod.sq\";\nfirst_val()\n"); defer delete(main_inc_sq)
+
+		r_inc := invoke({"-f", main_inc_sq, data})
+		defer run_out_destroy(&r_inc)
+		testing.expect_value(t, r_inc.code, 0)
+		testing.expect_value(t, strings.trim_space(r_inc.stdout), `"from_included"`)
+
+		inline_inc := fmt.tprintf("include %q; first_val()", mod_sq)
+		r_inline := invoke({"--sq", inline_inc, data})
+		defer run_out_destroy(&r_inline)
+		testing.expect_value(t, r_inline.code, 0)
+		testing.expect_value(t, strings.trim_space(r_inline.stdout), `"from_included"`)
 	}
 
 	// 2. Item 7b: `--sq-shadowing-keywords` and `stury.toml` `[defaults].sq_shadowing_keywords` apply inside `~sq{}` embeds (jq + SQL).

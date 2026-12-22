@@ -78,24 +78,6 @@ jobs:
       - uses: ./.github/actions/setup-odin
         with:
           need-sanitizers: ${{ matrix.cli_capi && matrix.os != 'windows-2025' && 'true' || 'false' }}
-      - name: Run tests
-        shell: bash
-        run: |
-          PY=$(command -v python3 || command -v python)
-          # PRs run all host tests and x86 SIMD tiers at -o:minimal; push to main, releases, and nightly add -o:speed x86 tiers and deep-stack sweeps.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
-              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal --no-layers --no-deep --force --shard ${{ matrix.shard }}
-            else
-              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --no-deep --force --shard ${{ matrix.shard }}
-            fi
-          else
-            if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
-              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
-            else
-              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --force --shard ${{ matrix.shard }}
-            fi
-          fi
       - name: Build CLI and run smoke check
         if: matrix.cli_capi
         shell: bash
@@ -116,6 +98,24 @@ jobs:
           [ "$ver" = "stury-$expected_ver" ]
           [ "$(printf '{"a":2}' | "$bin" '.a' | tr -d '\r')" = "2" ]
           [ "$(printf '{"a":2}' | "$bin" --jsonpath '$.a' | tr -d '\r')" = "2" ]
+      - name: Run tests
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          # PRs run all host tests and x86 SIMD tiers at -o:minimal; push to main, releases, and nightly add -o:speed x86 tiers and deep-stack sweeps.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal --no-layers --no-deep --force --shard ${{ matrix.shard }}
+            else
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --no-deep --force --shard ${{ matrix.shard }}
+            fi
+          else
+            if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
+            else
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --force --shard ${{ matrix.shard }}
+            fi
+          fi
       - name: Run C API smoke tests
         if: matrix.cli_capi
         shell: bash

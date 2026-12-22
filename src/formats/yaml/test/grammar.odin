@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:math"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
 import "stury:lib/base/spell"
@@ -284,6 +285,9 @@ collection_close_end_and_fault_details :: proc(t: ^testing.T) {
 
 	_, ckey_err := yaml.build(transmute([]u8)string("? [a]\n: b\n"))
 	testing.expect(t, faults_with(ckey_err, .Complex_Key))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("? [a]\n: b\n")), .Complex_Key))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("a: &a [1]\n? *a\n: b\n")), .Complex_Key))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("a: &a [1]\n*a : b\n")), .Complex_Key))
 	_, ex_doc := yaml.build(transmute([]u8)string("a: 1\n---\nb: 2\n"))
 	testing.expect(t, faults_with(ex_doc, .Extra_Document))
 	_, no_doc := yaml.build(transmute([]u8)string("# comment only\n"))
@@ -299,11 +303,22 @@ collection_close_end_and_fault_details :: proc(t: ^testing.T) {
 		testing.expectf(t, faults_with(yaml.validate(transmute([]u8)bad_dir), .Bad_Directive), "bad directive %q", bad_dir)
 	}
 	expect_nil(t, yaml.validate(transmute([]u8)string("%TAG !m! !my-\n---\n!m!a 1\n")))
-	for ok_fk in ([]string{"['a'']']: 1\n", "[!!str 'a]']: 1\n", "[&a \"}\"]: 1\n", "[it's]: 1\n", "[a\"b]: 1\n", "# c\r\r[1]\n"}) {
-		expect_nil(t, yaml.validate(transmute([]u8)ok_fk))
+	nh: hook.No_Hooks
+	for ok_fk in ([]string{"['a'']']: 1\n", "[!!str 'a]']: 1\n", "[&a \"}\"]: 1\n", "[it's]: 1\n", "[a\"b]: 1\n"}) {
+		testing.expectf(t, faults_with(yaml.validate(transmute([]u8)ok_fk), .Complex_Key), "complex key %q", ok_fk)
+		regs: hook.Regs
+		_, werr, _ := yaml.walk(transmute([]u8)ok_fk, .Yaml_1_2, {}, &nh, &regs, hook.no_hook)
+		expect_nil(t, werr)
 	}
-	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("a: 1\n[b,\n c]: 2\n")), .Multiline_Key))
-	testing.expect(t, faults_with(yaml.validate(transmute([]u8)strings.concatenate({"a: 1\n[", strings.repeat("x", 1025, context.temp_allocator), "]: 2\n"}, context.temp_allocator)), .Key_Too_Long))
+	expect_nil(t, yaml.validate(transmute([]u8)string("# c\r\r[1]\n")))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("a: 1\n\"b\n c\": 2\n")), .Multiline_Key))
+	testing.expect(t, faults_with(yaml.validate(transmute([]u8)strings.concatenate({"a: 1\n", strings.repeat("x", 1025, context.temp_allocator), ": 2\n"}, context.temp_allocator)), .Key_Too_Long))
+	ml_regs: hook.Regs
+	_, ml_err, _ := yaml.walk(transmute([]u8)string("a: 1\n[b,\n c]: 2\n"), .Yaml_1_2, {}, &nh, &ml_regs, hook.no_hook)
+	testing.expect(t, faults_with(ml_err, .Multiline_Key))
+	kl_regs: hook.Regs
+	_, kl_err, _ := yaml.walk(transmute([]u8)strings.concatenate({"a: 1\n[", strings.repeat("x", 1025, context.temp_allocator), "]: 2\n"}, context.temp_allocator), .Yaml_1_2, {}, &nh, &kl_regs, hook.no_hook)
+	testing.expect(t, faults_with(kl_err, .Key_Too_Long))
 	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("? a\n\t: b\n")), .Tab_Indent))
 	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("m:\n  ? a\n  \t: b\n")), .Tab_Indent))
 }

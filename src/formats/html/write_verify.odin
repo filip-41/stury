@@ -362,10 +362,10 @@ verify_same_text_slow :: #force_no_inline proc "contextless" (h: ^Verify_Hook, i
 }
 
 @(private)
-has_non_ws_or_misc :: proc(t: ^Html_Tree, from, end: u32) -> bool {
+has_non_ws_or_misc :: proc(t: ^Html_Tree, from, end: u32, keeps, inline_ws: bool) -> bool {
 	for k := from; k != end; k = tree_node(t, k).next {
 		n := tree_node(t, k)
-		if n.kind != .Text || has_char(t, k) || t.oom { return true }
+		if n.kind != .Text || text_is_significant(t, k, keeps, inline_ws) || t.oom { return true }
 	}
 	return false
 }
@@ -376,7 +376,10 @@ verify_table_hold_finish :: proc(d: ^Stream_Driver(Verify_Hook, $LAX), hold: Fos
 	e := &d.e
 	parent_node_h := tree_node(t, hold.parent_node)
 	if first := parent_node_h.first; first != hold.table_node {
-		if has_non_ws_or_misc(t, first, hold.table_node) {
+		p_keeps := d.sf.frame_len > 0 && d.sf.frames[d.sf.frame_len - 1].keeps
+		p_prev := d.sf.frame_len > 0 && d.sf.frames[d.sf.frame_len - 1].prev
+		inline_ws := !p_keeps && p_prev && hold.parent_node != d.top && is_inline_ws_parent(parent_node_h)
+		if has_non_ws_or_misc(t, first, hold.table_node, p_keeps, inline_ws) {
 			if t.oom { e.no_memory = true } else { e.h.mismatch = true }
 			e.stopped = true
 			return false

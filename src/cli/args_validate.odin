@@ -330,7 +330,13 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			return strings.clone("db requires an action (init, put, get, edit, rm, mv, ls, stat, compact, sync, export, index, query, search)", a)
 		}
 		if o.non_db_flag_seen {
+			if o.non_db_flag_name != "" {
+				return fmt.aprintf("--%s does not apply to db; run 'stury help db' for supported options", o.non_db_flag_name, allocator = a)
+			}
 			return strings.clone("flag does not apply to db; run 'stury help db' for supported options", a)
+		}
+		if o.from_file && o.db_action != .Query && o.db_action != .Edit {
+			return strings.clone("-f/--from-file in db only applies to db query and db edit", a)
 		}
 		if o.config_file != "" && o.no_config {
 			return strings.clone("--config and --no-config are mutually exclusive", a)
@@ -415,6 +421,12 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		if layout_used && !is_output_action {
 			return strings.clone("output formatting flags only apply to db get, ls, stat, compact, sync, export, index ls, query, and search", a)
 		}
+		if o.color_mode != .Auto && !is_output_action {
+			return strings.clone("-C/--color-output and -M/--monochrome-output only apply to db output actions", a)
+		}
+		if o.color_mode == .Always && o.to_render != .Table {
+			return strings.clone("-C/--color-output on db commands requires --to table", a)
+		}
 		if layout_used && o.db_action == .Get && !o.has_to {
 			return strings.clone("output formatting flags on db get require --to", a)
 		}
@@ -425,6 +437,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			if te, tok := engine.entry_of_spec(o.to_spec); tok {
 				if te.binary && layout_used {
 					return strings.clone("output formatting flags do not apply to binary --to formats", a)
+				}
+				if te.family == .Dsv && (o.compact || o.indent_set || o.tab || o.ascii) {
+					return strings.clone("output formatting flags do not apply to tabular --to csv/tsv/plain", a)
 				}
 				if te.id == .Json && (o.to_framing == .Lines || o.to_framing == .Seq) && (o.tab || (o.indent_set && o.indent > 0)) {
 					return strings.clone("--indent > 0 and --tab cannot be combined with line-framed --to ndjson/json-seq", a)

@@ -49,16 +49,18 @@ const char *stury_version(void);     /* returns static NUL-terminated "0.5.1" */
 `libstury` holds no global mutable state and never panics across FFI boundaries; every entry point checks `NULL` pointers, format IDs, and length overflow.
 
 - **Caller arena (`stury_arena_t`)**: Created with `stury_arena_new()`, reused with `stury_arena_reset(a)`, and destroyed with `stury_arena_free(a)`.
-  - Output byte buffers returned by `stury_write`, `stury_fmt_range`, `stury_overlay_commit`, `stury_inspect`, `stury_schema_check` (when `out_errors_json != NULL`), `stury_schema_infer`, `stury_schema_diff`, `stury_diff`, `stury_zstd_decompress`, and `stury_zstd_compress` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
-  - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings. Entry points that take no `stury_arena_t *` parameter (`stury_zstd_dict_new`, `stury_html_{el,text,end_tag}_*`) always return static NUL-terminated error strings.
-- **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
+  - Output byte buffers returned by `stury_write`, `stury_fmt_range`, `stury_overlay_commit`, `stury_inspect`, `stury_schema_check` (when `out_errors_json != NULL`), `stury_schema_infer`, `stury_schema_diff`, `stury_diff`, `stury_zstd_decompress`, `stury_zstd_compress`, `stury_partial_snapshot_json`, `stury_store_get`, `stury_store_ls_json`, `stury_store_stat_json`, `stury_store_index_ls_json`, `stury_store_search_json`, and `stury_store_query_json` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
+  - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the buffer-producing calls above (including `stury_partial_feed`, where `a == NULL` falls back to a `ps`-owned `open_path` buffer valid until the next feed/free), passing `a == NULL` is allowed and falls back to static NUL-terminated error strings. Entry points that take no `stury_arena_t *` parameter (`stury_zstd_dict_new`, `stury_html_{el,text,end_tag}_*`, `stury_arrow_*_release`) always return static NUL-terminated error strings or `void`.
+- **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`, `stury_partial_t`, `stury_store_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles. Exported Apache Arrow `struct ArrowSchema`, `struct ArrowArray`, and `struct ArrowArrayStream` values are likewise independent of `stury_arena_t` and are released via their `.release` callbacks (or `stury_arrow_{schema,array,stream}_release`).
 - **Borrowing contracts**:
-  - `stury_doc_t` borrows the caller's `src` byte buffer; keep `src` alive until `stury_doc_free(doc)`.
+  - `stury_doc_t` created by `stury_build` borrows the caller's `src` byte buffer; keep `src` alive until `stury_doc_free(doc)`. (`stury_doc_from_arrow` and `stury_partial_snapshot_doc` return self-contained owned `stury_doc_t` handles.)
   - `stury_overlay_t` borrows its base `stury_doc_t`; keep `doc` alive until `stury_overlay_free(ov)`.
+  - `stury_partial_t` borrows its optional `schema_opt` (`const stury_schema_t *`); keep `schema_opt` alive until `stury_partial_free(ps)`. When `stury_partial_feed` is called with `a == NULL`, `out_state->open_path` is backed by `ps` and remains valid only until the next `stury_partial_feed` or `stury_partial_free`.
+  - When `STURY_ARROW_BORROW_SRC` is passed to `stury_doc_export_arrow` / `stury_doc_export_arrow_stream` (or `stury_arrow_stream_open`), the caller must keep `doc` and its backing source buffer (or `data`) pinned alive until the stream and every exported `ArrowArray` / moved child is released.
   - Callback slices (`bytes`) passed to `stury_emit_fn` are valid only for the duration of that callback invocation and are **not** guaranteed to be NUL-terminated; copy `len` bytes if retaining them.
 - **Thread safety**:
-  - Built `stury_doc_t`, compiled `stury_schema_t`, `stury_query_t`, and parsed `stury_zstd_dict_t` are immutable and safe to share concurrently across threads.
-  - Distinct `stury_arena_t`, `stury_overlay_t`, and `stury_html_rewriter_t` handles may be used concurrently from different threads; do not mutate the same arena, overlay, or rewriter concurrently without external synchronization.
+  - Built `stury_doc_t`, compiled `stury_schema_t`, compiled `stury_query_t` (including `STURY_QUERY_JQ`, `STURY_QUERY_JSONPATH`, `STURY_QUERY_SQL`, `STURY_QUERY_XPATH`, and `STURY_QUERY_SQ`), and parsed `stury_zstd_dict_t` are immutable and safe to share concurrently across threads.
+  - Distinct `stury_arena_t`, `stury_overlay_t`, `stury_html_rewriter_t`, `stury_partial_t`, and `stury_store_t` handles may be used concurrently from different threads; do not mutate or call methods on the same arena, overlay, rewriter, partial decoder, or store handle concurrently without external synchronization. Exported Arrow `ArrowArray` trees share atomic refcounts and may be moved or released from any thread in any order.
 
 ## Errors and budgets
 
@@ -132,11 +134,11 @@ Sentinel: `STURY_NO_BYTE` (`UINT64_MAX`).
 | `STURY_FORMAT_XLSX` | `22` | Excel Workbook (`.xlsx`) |
 | `STURY_FORMAT_ODS` | `23` | OpenDocument Spreadsheet (`.ods`) |
 | `STURY_FORMAT_DOTENV` | `24` | dotenv (`.env`, `.env.*`) |
-| `STURY_FORMAT_PROPERTIES` | `28` | Java `.properties` (`java.util.Properties`) |
-| `STURY_FORMAT_LUA` | `29` | Data-only Lua 5.4 config tables (`.lua`) |
 | `STURY_FORMAT_INI` | `25` | INI (`.ini`, `.cfg`) |
 | `STURY_FORMAT_HCL` | `26` | HCL2 / Terraform (`.hcl`, `.tf`, `.tfvars`) |
 | `STURY_FORMAT_BSTURY` | `27` | Native `.bstury` canonical binary container (see [docs/native.md](native.md)) |
+| `STURY_FORMAT_PROPERTIES` | `28` | Java `.properties` (`java.util.Properties`) |
+| `STURY_FORMAT_LUA` | `29` | Data-only Lua 5.4 config tables (`.lua`) |
 | `STURY_FORMAT_UNKNOWN` | `255` | Sentinel returned on failed lookup/detection |
 
 ### Capabilities (`stury_caps_t`)
@@ -293,37 +295,125 @@ Rewrites HTML chunks in a single streaming pass via CSS selector callbacks, deli
 
 ### Apache Arrow C Data Interface & C Stream Interface
 
-`stury.h` defines the canonical `struct ArrowSchema` (72 B), `struct ArrowArray` (80 B), and `struct ArrowArrayStream` (40 B) ABI layouts inside standard `#ifndef ARROW_C_DATA_INTERFACE` and `#ifndef ARROW_C_STREAM_INTERFACE` guards so `stury.h` composes cleanly with PyArrow, DuckDB, Polars, Arrow C++, and nanoarrow.
+`stury.h` defines the canonical `struct ArrowSchema` (72 B on 64-bit), `struct ArrowArray` (80 B), and `struct ArrowArrayStream` (40 B) ABI layouts inside standard `#ifndef ARROW_C_DATA_INTERFACE` and `#ifndef ARROW_C_STREAM_INTERFACE` guards so `stury.h` composes cleanly with PyArrow, DuckDB, Polars, Arrow C++, and nanoarrow.
 
-- **Export flags (`stury_arrow_flags_t`)**:
-  - `0` (default): exports owned standard Arrow buffers (`"u"` / `"z"` for strings/binaries) backed by an atomic refcounted arena with zero dependency on `stury_doc_t` or caller input bytes after export.
-  - `STURY_ARROW_UTF8_VIEW` (`1u << 0`): exports strings and binaries as German 16-byte `Utf8View` (`"vu"`) / `BinaryView` (`"vz"`) views (`n_buffers = 3 + k` with mandatory `const int64_t[k]` variadic buffer lengths at `buffers[2 + k]`).
-  - `STURY_ARROW_BORROW_SRC` (`1u << 1`): opt-in zero-copy borrowing of caller-pinned input/document bytes where valid (including direct RecordBatch buffer pointers for uncompressed Arrow IPC). On `stury_doc_export_arrow` and `stury_doc_export_arrow_stream`, callers must keep `doc` (and its backing source buffer if non-owning) alive until the stream and all exported `ArrowArray` batches/children are released; on `stury_arrow_stream_open`, callers must keep `data` alive until the stream and all yielded batches are released.
-- **Entry points**:
-  - `stury_doc_export_arrow(a, doc, flags, &out_schema, &out_array)`: exports any tabular/structured `stury_doc_t` as a top-level `"+s"` Struct. Children and parents share an atomic refcounted arena and may be moved or released in any order.
-  - `stury_doc_export_arrow_stream(a, doc, flags, batch_rows, &out_stream)`: exports `doc` as a batched `ArrowArrayStream` (`batch_rows == 0` defaults to `65,536`).
-  - `stury_arrow_stream_open(a, data, len, fmt, flags, opts, &out_stream)`: opens an `ArrowArrayStream` directly from bytes in any tabular format (zero-copy RecordBatches for uncompressed Arrow IPC with `STURY_ARROW_BORROW_SRC`, plus Parquet, CSV/TSV/DSV, JSON/NDJSON, XLSX/ODS, YAML, CBOR, `.bstury`, etc.).
-  - `stury_doc_from_arrow(a, &schema, &array, &out_doc)`: imports an Arrow C Data Interface schema/array pair (primitives, bool, null, `"u"`/`"U"`/`"vu"`, `"z"`/`"Z"`/`"vz"`, `"w:N"`, dates/times/timestamps, decimals, `"+l"`/`"+L"`/`"+w:N"`/`"+s"`/`"+m"`, and non-zero slice offsets) into an owned `stury_doc_t` without releasing the input.
-  - `stury_arrow_schema_release`, `stury_arrow_array_release`, `stury_arrow_stream_release`: null-safe convenience helpers invoking `.release` and zeroing `.release = NULL`.
+| Flag (`stury_arrow_flags_t`) | Value | Meaning |
+| --- | --- | --- |
+| `0` (default) | `0` | Owned standard Arrow buffers (`"u"`/`"z"` for strings/binaries) backed by an atomic refcounted arena; zero dependency on `doc` or `data` after export. |
+| `STURY_ARROW_UTF8_VIEW` | `1u << 0` | Export strings/binaries as 16-byte `Utf8View` (`"vu"`) / `BinaryView` (`"vz"`) (`n_buffers = 3 + k` with mandatory `const int64_t[k]` lengths at `buffers[2 + k]`). |
+| `STURY_ARROW_BORROW_SRC` | `1u << 1` | Opt-in zero-copy borrowing of caller-pinned `doc` / `data` (including uncompressed Arrow IPC RecordBatch buffers). Caller must keep source alive until stream and all yielded arrays/children are released. |
+
+| Entry point | Behavior & ownership |
+| --- | --- |
+| `stury_doc_export_arrow(a, doc, flags, &out_schema, &out_array)` | Exports a tabular/structured `stury_doc_t` as a top-level `"+s"` Struct. Children share an atomic refcounted arena and may be moved or released in any order. |
+| `stury_doc_export_arrow_stream(a, doc, flags, batch_rows, &out_stream)` | Exports `doc` as a batched `ArrowArrayStream` (`batch_rows == 0` defaults to `65,536`). |
+| `stury_arrow_stream_open(a, data, len, fmt, flags, opts, &out_stream)` | Opens an `ArrowArrayStream` directly from bytes (zero-copy RecordBatches for uncompressed Arrow IPC under `STURY_ARROW_BORROW_SRC`; also Parquet, CSV/TSV/DSV, JSON/NDJSON, XLSX/ODS, YAML, CBOR, `.bstury`, etc.). |
+| `stury_doc_from_arrow(a, &schema, &array, &out_doc)` | Imports an `ArrowSchema` + `ArrowArray` (primitives, bool, null, `"u"`/`"U"`/`"vu"`, `"z"`/`"Z"`/`"vz"`, `"w:N"`, dates/times/timestamps, decimals, `"+l"`/`"+L"`/`"+w:N"`/`"+s"`/`"+m"`, non-zero slice offsets) into an owned `stury_doc_t` without releasing `schema`/`array`. |
+| `stury_arrow_{schema,array,stream}_release(ptr)` | Null-safe helpers invoking `.release` and setting `.release = NULL`. |
+
+Errors map to `STURY_ERR_INVALID_ARG` (null/malformed structs, negative lengths/offsets, stride overflow), `STURY_ERR_UNSUPPORTED` (unsupported Arrow types such as dictionary-encoded arrays), `STURY_ERR_UNSPELLABLE` (non-tabular root), `STURY_ERR_SYNTAX` (invalid IPC/UTF-8/offsets), `STURY_ERR_BUDGET`, or `STURY_ERR_NO_MEMORY`.
+
+```c
+/* Export a CSV document to an ArrowArrayStream and import each batch back into a stury_doc_t */
+struct ArrowArrayStream stream = {0};
+if (stury_arrow_stream_open(arena, csv_bytes, csv_len, STURY_FORMAT_CSV,
+                            STURY_ARROW_UTF8_VIEW, &bopts, &stream).code == STURY_OK) {
+    struct ArrowSchema schema = {0};
+    if (stream.get_schema(&stream, &schema) == 0) {
+        struct ArrowArray batch = {0};
+        while (stream.get_next(&stream, &batch) == 0 && batch.release != NULL) {
+            stury_doc_t *imported = NULL;
+            if (stury_doc_from_arrow(arena, &schema, &batch, &imported).code == STURY_OK) {
+                stury_doc_free(imported);
+            }
+            stury_arrow_array_release(&batch);
+        }
+        stury_arrow_schema_release(&schema);
+    }
+    stury_arrow_stream_release(&stream);
+}
+```
 
 ### Incremental partial streaming (`stury_partial_*`)
 
-Feeds arbitrary byte chunks (e.g. 1-byte or token streams) into piece-capable formats (`JSON`, `JSONC`, `JSON5`, `TOML_1_0`, `TOML_1_1`, `XML`, `HTML`, `HTML_FRAGMENT`, `CSV`, `TSV`, `PLAIN`) with optional open-spine schema validation. `stury_partial_t` is not thread-safe; serialize all calls on a given handle.
+Feeds arbitrary byte chunks (including 1-byte or token streams) into piece-capable formats with optional open-spine schema validation. `stury_partial_t` is not thread-safe; serialize calls per handle.
 
-- **Status (`stury_partial_status_t`)**: `STURY_PARTIAL_INCOMPLETE` (`0`), `STURY_PARTIAL_COMPLETE` (`1`), `STURY_PARTIAL_ERROR` (`2`).
-- **State (`stury_partial_state_t`)**: `{ status, _pad, consumed_bytes, open_path, open_path_len }` where `open_path` is an RFC 6901 JSON Pointer to the currently open value (allocated in `a` when `a != NULL`, or backed by `ps` and valid only until the next `stury_partial_feed` or `stury_partial_free` when `a == NULL`).
-- `stury_partial_new(a, fmt, schema_opt, opts_opt, &out_partial)` / `stury_partial_free(ps)`: creates and destroys a partial decoder (internal prefix buffer capped by `opts_opt->budget.memory`, default `64 MiB`; optional `schema_opt` is borrowed until `stury_partial_free`).
-- `stury_partial_feed(a, ps, chunk, chunk_len, is_last, &out_state)`: pushes a chunk (`(NULL, 0)` allowed to flush), validates closed values eagerly while deferring close-only and whole-container constraints (`required`, `minProperties`, `minItems`, `anyOf`, `oneOf`, `not`, `const`, `enum`, `dependentSchemas`, etc.) strictly on truly open containers, and updates `out_state`. Schema violations return `STURY_ERR_SCHEMA_INVALID`; feeding after `STURY_PARTIAL_COMPLETE` or `STURY_PARTIAL_ERROR` returns `STURY_ERR_INVALID_ARG`.
-- `stury_partial_snapshot_json(a, ps, &out_json, &out_len)`: returns arena-owned compact valid JSON of the document parsed so far in `a` (rejected once `ps` enters `STURY_PARTIAL_ERROR`).
-- `stury_partial_snapshot_doc(a, ps, &out_doc)`: materializes an independent owned `stury_doc_t` (freed by `stury_doc_free`) usable across `stury_write`, `stury_diff`, `stury_overlay_new`, and `stury_doc_export_arrow`.
+| Format group | Snapshot availability |
+| --- | --- |
+| `JSON`, `JSONC`, `JSON5`, `XML`, `CSV`, `TSV`, `PLAIN` | Incremental snapshots emitted mid-stream (`STURY_PARTIAL_INCOMPLETE`) as well as on completion. |
+| `TOML_1_0`, `TOML_1_1`, `HTML`, `HTML_FRAGMENT` | Buffered until `is_last = true`; snapshots become available upon completion (`STURY_PARTIAL_COMPLETE`). |
+
+| Type / constant | Definition |
+| --- | --- |
+| `stury_partial_status_t` | `STURY_PARTIAL_INCOMPLETE` (`0`), `STURY_PARTIAL_COMPLETE` (`1`), `STURY_PARTIAL_ERROR` (`2`). |
+| `stury_partial_state_t` | `{ stury_partial_status_t status; uint32_t _pad; uint64_t consumed_bytes; const char *open_path; size_t open_path_len; }` (`open_path` is an RFC 6901 pointer, arena-owned when `a != NULL` or backed by `ps` until next feed/free when `a == NULL`). |
+
+- `stury_partial_new(a, fmt, schema_opt, opts_opt, &out_partial)` / `stury_partial_free(ps)`: creates and destroys a partial decoder (buffer capped by `opts_opt->budget.memory`, default `64 MiB`; `schema_opt` is borrowed until `stury_partial_free`).
+- `stury_partial_feed(a, ps, chunk, chunk_len, is_last, &out_state)`: pushes a chunk (`(NULL, 0)` allowed to flush), validates closed values eagerly while deferring close-only and whole-container constraints (`required`, `minProperties`, `minItems`, `dependentRequired`, `dependencies`, `contains`, `minContains`, `anyOf`, `oneOf`, `not`, `const`, `enum`, `dependentSchemas`, DDL `check`, and `then`/`else` branches under an open container) strictly on truly open containers. Schema violations return `STURY_ERR_SCHEMA_INVALID`; feeding after `STURY_PARTIAL_COMPLETE` or `STURY_PARTIAL_ERROR` returns `STURY_ERR_INVALID_ARG`.
+- `stury_partial_snapshot_json(a, ps, &out_json, &out_len)` / `stury_partial_snapshot_doc(a, ps, &out_doc)`: returns arena-owned compact JSON or an independent owned `stury_doc_t` (freed by `stury_doc_free`). Non-finite floats (`NaN`/`Infinity`) are preserved for JSON5, TOML, and `--non-finite`. Snapshot failures (such as a tight node/memory budget) are non-destructive: `ps` stays usable for subsequent `stury_partial_feed` calls.
+
+```c
+stury_partial_t *ps = NULL;
+stury_partial_state_t st = {0};
+if (stury_partial_new(arena, STURY_FORMAT_JSON, schema, NULL, &ps).code == STURY_OK) {
+    const char *c1 = "{\"name\":\"ada\",\"scores\":[10,";
+    const char *c2 = "20]}";
+    if (stury_partial_feed(arena, ps, (const uint8_t *)c1, strlen(c1), false, &st).code == STURY_OK) {
+        /* st.status == STURY_PARTIAL_INCOMPLETE, st.open_path == "/scores" */
+        uint8_t *snap = NULL;
+        size_t snap_len = 0;
+        if (stury_partial_snapshot_json(arena, ps, &snap, &snap_len).code == STURY_OK) {
+            /* snap == "{\"name\":\"ada\",\"scores\":[10]}" */
+        }
+        stury_partial_feed(arena, ps, (const uint8_t *)c2, strlen(c2), true, &st);
+    }
+    stury_partial_free(ps);
+}
+```
 
 ### Indexed multi-format filestore (`stury_store_*`)
 
-Exposes `stury.Store` across the C ABI without any OS/filesystem dependency inside `libstury`. `stury_store_t` is not thread-safe; serialize all calls on a given handle. Byte/JSON outputs returned by `stury_store_get` and `stury_store_*_json` are allocated in the caller's arena `a`.
+Exposes `stury.Store` across the C ABI without any OS/filesystem dependency inside `libstury`. `stury_store_t` is not thread-safe; serialize calls per handle. Byte and JSON outputs returned by `stury_store_get` and `stury_store_*_json` are allocated in the caller's arena `a`.
 
-- **Opening & closing**: `stury_store_open_memory(a, &out_store)` (built-in in-memory backend), `stury_store_open_io(a, &io, create_if_missing, &out_store)` (caller-supplied `stury_store_io_t` callback vtable with `stury_store_alloc_fn` and `stury_store_dir_emit_fn`), and `stury_store_free(store)`. `io->destroy_ctx(io->ctx)` is invoked by `stury_store_free` only after a successful `stury_store_open_io`; on open failure, `destroy_ctx` is not called and the caller retains ownership of `io->ctx`.
-- **CRUD & maintenance**: `stury_store_put`, `stury_store_get`, `stury_store_edit` (`STURY_QUERY_JQ` or `STURY_QUERY_SQ`), `stury_store_rm`, `stury_store_mv`, `stury_store_ls_json`, `stury_store_stat_json`, `stury_store_compact`.
-- **Indexes, fuzzy search, and queries**: `stury_store_index_add`, `stury_store_index_rm`, `stury_store_index_ls_json`, `stury_store_search_json` (`STURY_STORE_SEARCH_KEYS_ONLY`, `STURY_STORE_SEARCH_VALUES_ONLY`; `limit == 0` defaults to 20 and values above 10,000 clamp to 10,000), and `stury_store_query_json` (`STURY_QUERY_SQL`, `STURY_QUERY_SQ`, or `STURY_QUERY_JQ`).
+| Enum / struct | Values / fields |
+| --- | --- |
+| `stury_store_io_err_t` | `OK` (`0`), `NOT_FOUND` (`1`), `ALREADY_EXISTS` (`2`), `PERMISSION` (`3`), `INVALID_PATH` (`4`), `NOT_DIR` (`5`), `IS_DIR` (`6`), `BUSY` (`7`), `FAILED` (`8`), `NO_MEMORY` (`9`), `UNSUPPORTED` (`10`). |
+| `stury_store_keep_raw_t` | `STURY_STORE_KEEP_RAW_AUTO` (`0`, keep raw Zstd sidecar for text files <= 16 MiB), `STURY_STORE_KEEP_RAW_ALWAYS` (`1`), `STURY_STORE_KEEP_RAW_NEVER` (`2`). |
+| `stury_store_search_flags_t` | `0` (keys + values), `STURY_STORE_SEARCH_KEYS_ONLY` (`1u << 0`), `STURY_STORE_SEARCH_VALUES_ONLY` (`1u << 1`). Passing both flags returns `STURY_ERR_INVALID_ARG`. |
+| `stury_store_stat_t` | `{ uint64_t size; int64_t mtime_ns; uint8_t is_dir; uint8_t exists; uint8_t _pad[6]; }`. In `stury_store_io_t.stat_path`, missing paths may return either `STURY_STORE_IO_OK` with `exists = 0` or `STURY_STORE_IO_NOT_FOUND`. |
+| `stury_store_io_t` | Pluggable storage vtable (`ctx`, `read_file`, `write_new`, `write_atomic`, `remove_file`, `list_dir`, `stat_path`, `mkdir_all`, `lock_shared`, `lock_exclusive`, `unlock`, optional `destroy_ctx`). `destroy_ctx` is invoked by `stury_store_free` only after a successful `stury_store_open_io`. |
+
+| Store condition | `stury_err_code_t` |
+| --- | --- |
+| Invalid path, invalid option, unknown format, non-empty `file_opt` with SQL/`sq` | `STURY_ERR_INVALID_ARG` |
+| Input parse failure, query compile error, corrupt manifest/blob/index | `STURY_ERR_SYNTAX` |
+| Overlay edit refusal | `STURY_ERR_EDIT_REFUSED` |
+| Target encoding/write refusal | `STURY_ERR_UNSPELLABLE` |
+| Allocator OOM | `STURY_ERR_NO_MEMORY` |
+| Not found, already exists, alias/sync conflict, unique index violation, query runtime error, storage I/O error | `STURY_ERR_QUERY_RUNTIME` |
+
+- **Opening & closing**: `stury_store_open_memory(a, &out_store)`, `stury_store_open_io(a, &io, create_if_missing, &out_store)`, `stury_store_free(store)`.
+- **CRUD & maintenance**: `stury_store_put`, `stury_store_get` (`to_fmt == STURY_FORMAT_UNKNOWN` returns verbatim raw sidecar or origin format), `stury_store_edit` (`STURY_QUERY_JQ` or `STURY_QUERY_SQ`), `stury_store_rm`, `stury_store_mv`, `stury_store_ls_json`, `stury_store_stat_json`, `stury_store_compact`.
+- **Indexes, search, and queries**: `stury_store_index_add`, `stury_store_index_rm`, `stury_store_index_ls_json`, `stury_store_search_json` (`limit == 0` defaults to 20, clamped at 10,000), and `stury_store_query_json` (`STURY_QUERY_SQL`, `STURY_QUERY_SQ`, or `STURY_QUERY_JQ`; `file_opt` is valid only for `STURY_QUERY_JQ` and returns `STURY_ERR_INVALID_ARG` for SQL/`sq`).
+
+```c
+stury_store_t *store = NULL;
+if (stury_store_open_memory(arena, &store).code == STURY_OK) {
+    const char *yaml = "port: 8080\nstatus: timeout\n";
+    stury_store_put(arena, store, "services/auth.yaml", 18,
+                    (const uint8_t *)yaml, strlen(yaml),
+                    STURY_FORMAT_UNKNOWN, NULL, STURY_STORE_KEEP_RAW_AUTO, NULL);
+    stury_store_edit(arena, store, "auth", 4, ".port = 9090", 12, STURY_QUERY_JQ);
+
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    if (stury_store_query_json(arena, store, "SELECT path, format FROM _files", 31,
+                               STURY_QUERY_SQL, NULL, &out, &out_len).code == STURY_OK) {
+        printf("%.*s\n", (int)out_len, (const char *)out);
+    }
+    stury_store_free(store);
+}
+```
 
 ## C99 / C\+\+11 quickstart
 

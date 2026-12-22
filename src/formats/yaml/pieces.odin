@@ -208,7 +208,7 @@ piece_read :: proc(
 @(private)
 validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk :: proc(src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, a, ctx, hook.no_hook, allow_empty = true, check_tail = false, allow_complex = true)
+		return piece_read(src, S, opts, h, regs, a, ctx, hook.no_hook, allow_empty = true, check_tail = false, allow_complex = false)
 	}
 	return build.read_validate_pieces(src, &FORMATS[S], opts, allocator, Piece, walk)
 }

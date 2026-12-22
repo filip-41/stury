@@ -242,11 +242,9 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 		agg_skip[ai] = false
 		filled_aggs = ai + 1
 		if spec.filter != nil {
-			fv, fok := eval_expr(&run.ec, spec.filter)
+			tb, fok := eval_predicate(&run.ec, spec.filter)
 			if !fok { return run.ec.end }
-			keep := fv.kind == .True
-			query.release(h, fv)
-			if !keep {
+			if tb != .True {
 				agg_skip[ai] = true
 				continue
 			}

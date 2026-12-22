@@ -667,7 +667,7 @@ xlsx_finish_cell :: proc(
 		if styles != nil && cell_style >= 0 && cell_style < len(styles.xf_kinds) {
 			dk := styles.xf_kinds[cell_style]
 			if dk != .None {
-				serial := f64(c.val.i) if c.kind == .Int else c.val.f
+				serial := f64(c.val.i) if c.kind == .Int else (f64(c.val.u) if c.kind == .Uint else c.val.f)
 				dbuf: [64]u8
 				if iso, tdk, dok := xlsx_format_serial_date(serial, dk, styles.date_1904, &dbuf); dok {
 					lo, n := wb_intern(wb, iso, budget) or_return

@@ -151,7 +151,7 @@ stream_skip_element :: #force_no_inline proc(
 	if reclaim && node.b > 0 {
 		stream_release_attrs(t, n, node, true)
 	}
-	if !stream_frame_push(&d.sf, Stream_Frame{parent = n, opening = false}, t.ctx.allocator) {
+	if !stream_frame_push(&d.sf, Stream_Frame{parent = n, opening = false, keeps = f.keeps || keeps_space_tag(node.ns, node.tag)}, t.ctx.allocator) {
 		e.no_memory = true
 		e.hi = node.lo
 		e.stopped = true
@@ -201,7 +201,7 @@ stream_emit_content :: proc(
 	d: ^Stream_Driver($H, $LAX),
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 	parent, from, end: u32,
-	prev, opening: bool,
+	prev, opening, keeps: bool,
 ) -> (shut: bool) {
 	EMITS_FACTS :: H != hook.No_Hooks
 	t := d.t
@@ -215,18 +215,40 @@ stream_emit_content :: proc(
 		}
 		return false
 	}
+	inline_ws := !keeps && prev && end != 0 && parent != top && is_inline_ws_parent(tree_node(t, parent))
 	last_text := u32(0)
+	inline_ws_last := u32(0)
+	inline_ws_ok := inline_ws
 	for k := from; k != end; k = tree_node(t, k).next {
 		if tree_node(t, k).kind == .Text {
-			if has_char(t, k) {
+			if keeps {
+				if text_has_bytes(t, k) {
+					last_text = k
+				}
+			} else if has_char(t, k) {
 				last_text = k
 			} else if intrinsics.expect(t.oom, false) {
 				e.no_memory = true
 				e.hi = tree_node(t, k).lo
 				e.stopped = true
 				return true
+			} else if inline_ws_ok {
+				if text_has_newline(t, k) {
+					inline_ws_ok = false
+					inline_ws_last = 0
+				} else if intrinsics.expect(t.oom, false) {
+					e.no_memory = true
+					e.hi = tree_node(t, k).lo
+					e.stopped = true
+					return true
+				} else if text_has_bytes(t, k) {
+					inline_ws_last = k
+				}
 			}
 		}
+	}
+	if last_text == 0 && inline_ws_ok {
+		last_text = inline_ws_last
 	}
 	when EMITS_FACTS {
 		if opening && parent != top && end != 0 {
@@ -257,7 +279,7 @@ stream_emit_content :: proc(
 					seen = true
 					text_seen = true
 				} else if !text_seen && last_text != 0 {
-					if has_char(t, k) {
+					if text_is_significant(t, k, keeps, inline_ws_ok) {
 						text_seen = true
 					} else if intrinsics.expect(t.oom, false) {
 						e.no_memory = true
@@ -446,7 +468,7 @@ stream_emit_element :: #force_inline proc(
 				}
 				e.mute = u64(n)
 				e.mute_end = true
-				if !stream_frame_push(&d.sf, Stream_Frame{parent = n, opening = false}, t.ctx.allocator) {
+				if !stream_frame_push(&d.sf, Stream_Frame{parent = n, opening = false, keeps = f.keeps || keeps_space_tag(node.ns, node.tag)}, t.ctx.allocator) {
 					e.no_memory = true
 					e.hi = node.lo
 					e.stopped = true
@@ -455,7 +477,7 @@ stream_emit_element :: #force_inline proc(
 				return true, true
 			}
 		}
-		if !stream_frame_push(&d.sf, Stream_Frame{parent = n, opening = true}, t.ctx.allocator) {
+		if !stream_frame_push(&d.sf, Stream_Frame{parent = n, opening = true, keeps = f.keeps || keeps_space_tag(node.ns, node.tag)}, t.ctx.allocator) {
 			e.no_memory = true
 			e.hi = node.lo
 			e.stopped = true

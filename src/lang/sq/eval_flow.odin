@@ -824,21 +824,10 @@ Alg_Spec :: struct {
 }
 
 @(private)
-Alg_State :: struct {
-	op:        Agg_Op,
-	count:     i64,
-	num:       query.Num_Accum,
-	has_value: bool,
-	best:      query.Value,
-	any_true:  bool,
-	all_true:  bool,
-}
-
-@(private)
 Group_State :: struct {
 	key_vals: []query.Value,
-	rows:     query.Value, // general path
-	accs:     []Alg_State, // algebraic path
+	rows:     query.Value,    // general path
+	accs:     []Sq_Agg_State, // algebraic path
 }
 
 @(private)
@@ -956,93 +945,12 @@ group_body_uses_rows_ok :: proc(ctx: ^Eval_Ctx, gb: ^Group_Block, rows_slot: int
 }
 
 @(private)
-alg_acc_init :: proc(acc: ^Alg_State, op: Agg_Op) {
-	acc^ = {op = op, best = query.ABSENT, all_true = true}
-}
-
-@(private)
-agg_same_kind :: proc(ctx: ^Eval_Ctx, a, b: query.Value) -> bool {
-	ta, tb := query.type_of(a), query.type_of(b)
-	if (ta == .False || ta == .True) && (tb == .False || tb == .True) { return true }
-	if ta != tb { return false }
-	if ta == .String {
-		return value_temporal_kind(ctx, a) == value_temporal_kind(ctx, b)
-	}
-	return true
-}
-
-@(private)
-alg_acc_update :: proc(ctx: ^Eval_Ctx, acc: ^Alg_State, v: query.Value) -> query.Status {
-	t := query.type_of(v)
-	if t == .Absent { return .Ok }
-	#partial switch acc.op {
-	case .Count:
-		acc.count += 1
-	case .Any, .All:
-		if t == .Null { return .Ok }
-		if t != .True && t != .False {
-			return ctx_raise(ctx, "any/all requires booleans")
-		}
-		if t == .True { acc.any_true = true } else { acc.all_true = false }
-	case .Sum, .Avg:
-		if t == .Null { return .Ok }
-		if !query.is_number(v) {
-			return ctx_raise(ctx, "'sum'/'avg' requires numbers, got ", type_name_of(ctx, v))
-		}
-		query.num_accum_add_value(&acc.num, v)
-	case .Min, .Max:
-		if t == .Null { return .Ok }
-		if t == .Array || t == .Object {
-			return ctx_raise(ctx, "'min'/'max' requires scalar values")
-		}
-		if !acc.has_value {
-			acc.best = query.retain(v)
-			acc.has_value = true
-			return .Ok
-		}
-		if !agg_same_kind(ctx, acc.best, v) {
-			return ctx_raise(ctx, "'min'/'max' values must have the same kind")
-		}
-		cmp, cst := query.compare(ctx.h, acc.best, v, SQ_VALUE_COLL, ctx.steps)
-		if cst != .Ok { return cst }
-		if (acc.op == .Min && cmp > 0) || (acc.op == .Max && cmp < 0) {
-			query.release(ctx.h, acc.best)
-			acc.best = query.retain(v)
-		}
-	case .First:
-		if !acc.has_value {
-			acc.best = query.retain(v)
-			acc.has_value = true
-		}
-	case .Last:
-		if acc.has_value { query.release(ctx.h, acc.best) }
-		acc.best = query.retain(v)
-		acc.has_value = true
-	}
-	return .Ok
-}
-
-@(private)
-alg_acc_value :: proc(ctx: ^Eval_Ctx, acc: ^Alg_State) -> (query.Value, query.Status) {
-	#partial switch acc.op {
-	case .Count:      return query.int_value(acc.count), .Ok
-	case .Sum:        return query.num_accum_sum(&acc.num), .Ok
-	case .Avg:        return query.num_accum_avg(&acc.num), .Ok
-	case .Min, .Max:  return (query.retain(acc.best) if acc.has_value else query.NULL), .Ok
-	case .First, .Last: return (query.retain(acc.best) if acc.has_value else query.ABSENT), .Ok
-	case .Any:        return query.bool_value(acc.any_true), .Ok
-	case .All:        return query.bool_value(acc.all_true), .Ok
-	}
-	return query.NULL, .Ok
-}
-
-@(private)
 alg_try_intercept :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (val: query.Value, handled: bool, status: query.Status) {
 	ge, gs := ctx.alg_engine, ctx.alg_group
 	if ge == nil || gs == nil { return query.ABSENT, false, .Ok }
 	for spec, i in ge.specs {
 		if spec.call == e && i < len(gs.accs) {
-			v, st := alg_acc_value(ctx, &gs.accs[i])
+			v, st := sq_agg_value(ctx, &gs.accs[i])
 			return v, true, st
 		}
 	}
@@ -1094,7 +1002,7 @@ group_state_destroy :: proc(ge: ^Group_Engine, gs: ^Group_State) {
 	if gs.key_vals != nil { delete(gs.key_vals, alloc) }
 	if gs.rows.kind != .Absent { query.release(h, gs.rows) }
 	for &acc in gs.accs {
-		if acc.has_value { query.release(h, acc.best); acc.has_value = false }
+		sq_agg_destroy(h, &acc)
 	}
 	if gs.accs != nil { delete(gs.accs, alloc) }
 	gs^ = {}
@@ -1106,10 +1014,10 @@ group_state_init :: proc(ge: ^Group_Engine, gs: ^Group_State, key_vals: []query.
 	gs^ = {key_vals = key_vals}
 	if ge.algebraic {
 		if len(ge.specs) > 0 {
-			accs, aerr := make([]Alg_State, len(ge.specs), query.heap_allocator(h))
+			accs, aerr := make([]Sq_Agg_State, len(ge.specs), query.heap_allocator(h))
 			if aerr != nil { return query.fail_memory(h) }
 			gs.accs = accs
-			for spec, i in ge.specs { alg_acc_init(&gs.accs[i], spec.op) }
+			for spec, i in ge.specs { sq_agg_init(&gs.accs[i], spec.op) }
 		}
 	} else {
 		rows, rst := query.make_array(h, 0)
@@ -1299,12 +1207,12 @@ group_engine_add :: proc(ge: ^Group_Engine, elem: query.Value, elem_owned := fal
 		for spec, i in ge.specs {
 			if i >= len(gs.accs) { break }
 			if spec.direct {
-				if ust := alg_acc_update(ctx, &gs.accs[i], elem); ust != .Ok { return ust }
+				if ust := sq_agg_update(ctx, &gs.accs[i], elem); ust != .Ok { return ust }
 			} else {
 				val, owned, vst := eval_projection_chain_borrowed(ctx, spec.chain_expr, elem)
 				if vst != .Ok { return vst }
 				if val.kind == .Absent { continue }
-				ust := alg_acc_update(ctx, &gs.accs[i], val)
+				ust := sq_agg_update(ctx, &gs.accs[i], val)
 				if owned { query.release(h, val) }
 				if ust != .Ok { return ust }
 			}

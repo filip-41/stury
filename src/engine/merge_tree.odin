@@ -455,7 +455,11 @@ collect_fact_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fk: tape.F
 			append(&sb, '\n') or_return
 		}
 		first = false
-		append(&sb, ..tape.span_bytes(doc, f.lo, f.n)) or_return
+		if fk == .Comment || fk == .Comment_Inline || fk == .Comment_Foot {
+			append(&sb, tape.comment_text(doc, f)) or_return
+		} else {
+			append(&sb, ..tape.span_bytes(doc, f.lo, f.n)) or_return
+		}
 	}
 	return string(sb[:]), nil
 }
@@ -956,22 +960,39 @@ merge_ordered_arrays :: proc(
 
 	nb, no, nt := len(be), len(oe), len(te)
 
-	Gap :: struct { o_lo, o_hi, t_lo, t_hi: int }
+	Gap :: struct {
+		o_lo, o_hi:   int,
+		t_lo, t_hi:   int,
+		b_both_first: int,
+		b_both_n:     int,
+	}
 	gaps := make([]Gap, nb + 1, cx.alloc) or_return
 	defer delete(gaps, cx.alloc)
 
 	o_pos, t_pos := 0, 0
+	b_both_first := -1
+	b_both_n := 0
 	for bi in 0 ..< nb {
+		if b2o[bi] < 0 && b2t[bi] < 0 {
+			gaps[bi] = {o_lo = o_pos, o_hi = o_pos, t_lo = t_pos, t_hi = t_pos, b_both_first = -1}
+			if b_both_n == 0 { b_both_first = bi }
+			b_both_n += 1
+			continue
+		}
 		o_end := b2o[bi] if (b2o[bi] >= 0 && b2o[bi] >= o_pos) else o_pos
 		t_end := b2t[bi] if (b2t[bi] >= 0 && b2t[bi] >= t_pos) else t_pos
-		gaps[bi] = {o_lo = o_pos, o_hi = o_end, t_lo = t_pos, t_hi = t_end}
+		gaps[bi] = {o_lo = o_pos, o_hi = o_end, t_lo = t_pos, t_hi = t_end, b_both_first = b_both_first, b_both_n = b_both_n}
+		b_both_first = -1
+		b_both_n = 0
 		if b2o[bi] >= 0 && b2o[bi] >= o_pos { o_pos = b2o[bi] + 1 }
 		if b2t[bi] >= 0 && b2t[bi] >= t_pos { t_pos = b2t[bi] + 1 }
 	}
-	gaps[nb] = {o_lo = o_pos, o_hi = no, t_lo = t_pos, t_hi = nt}
+	gaps[nb] = {o_lo = o_pos, o_hi = no, t_lo = t_pos, t_hi = nt, b_both_first = b_both_first, b_both_n = b_both_n}
 
 	deleted := make([]bool, no, cx.alloc) or_return
 	defer delete(deleted, cx.alloc)
+	skip_theirs_ins := make([]bool, nt, cx.alloc) or_return
+	defer delete(skip_theirs_ins, cx.alloc)
 	ins_at := make([dynamic]int, 0, 4, cx.alloc) or_return
 	defer delete(ins_at)
 	ins_nodes := make([dynamic]tape.Node_Index, 0, 4, cx.alloc) or_return
@@ -980,14 +1001,104 @@ merge_ordered_arrays :: proc(
 	c_start := len(cx.conflicts)
 	arr_step_idx := len(cx.steps)
 
+	// Detect cross-gap move-vs-delete: a base element deleted in one branch (`b2o[bi] < 0 && b2t[bi] < 0`,
+	// with neither branch replacing it in-place in its own gap) that reappears as an unmatched element
+	// in another gap of the opposite branch.
+	moved_o_used := make([]bool, no, cx.alloc) or_return
+	defer delete(moved_o_used, cx.alloc)
+	moved_t_used := make([]bool, nt, cx.alloc) or_return
+	defer delete(moved_t_used, cx.alloc)
+	for g_idx in 0 ..= nb {
+		g := gaps[g_idx]
+		if g.b_both_n == 0 || (g.o_hi > g.o_lo) || (g.t_hi > g.t_lo) {
+			continue
+		}
+		for bi := g.b_both_first; bi < g.b_both_first + g.b_both_n; bi += 1 {
+			if b2o[bi] >= 0 || b2t[bi] >= 0 { continue }
+			// Search unmatched elements in ours and theirs across all gaps.
+			match_oi := -1
+			for og in gaps {
+				for oi in og.o_lo ..< og.o_hi {
+					if moved_o_used[oi] { continue }
+					if nodes_sem_eq(cx, cx.base, cx.ours, be[bi], oe[oi]) or_return {
+						match_oi = oi
+						break
+					}
+				}
+				if match_oi >= 0 { break }
+			}
+			match_tj := -1
+			for tg in gaps {
+				for tj in tg.t_lo ..< tg.t_hi {
+					if moved_t_used[tj] { continue }
+					if nodes_sem_eq(cx, cx.base, cx.theirs, be[bi], te[tj]) or_return {
+						match_tj = tj
+						break
+					}
+				}
+				if match_tj >= 0 { break }
+			}
+			if match_oi >= 0 && match_tj >= 0 {
+				// Both sides kept/moved it (same-gap equality or gap conflict handles placement).
+				moved_o_used[match_oi] = true
+				moved_t_used[match_tj] = true
+			} else if match_oi >= 0 && match_tj < 0 {
+				moved_o_used[match_oi] = true
+				switch cx.opts.strategy {
+				case .Ours:
+				case .Theirs:
+					deleted[match_oi] = true
+				case .Marker:
+					record_conflict(cx, .Modify_Delete, "ours moved array element that theirs deleted", be[bi], oe[match_oi], tape.NO_NODE, has_extra = true, extra_step = tape.Index(match_oi)) or_return
+				}
+			} else if match_oi < 0 && match_tj >= 0 {
+				moved_t_used[match_tj] = true
+				switch cx.opts.strategy {
+				case .Ours:
+					skip_theirs_ins[match_tj] = true
+				case .Theirs:
+				case .Marker:
+					skip_theirs_ins[match_tj] = true
+					record_conflict(cx, .Delete_Modify, "ours deleted array element that theirs moved", be[bi], tape.NO_NODE, te[match_tj]) or_return
+				}
+			}
+		}
+	}
+
 	for g_idx in 0 ..= nb {
 		g := gaps[g_idx]
 		o_n := g.o_hi - g.o_lo
 		t_n := g.t_hi - g.t_lo
-		if t_n > 0 {
+		if g.b_both_n > 0 && o_n > 0 && t_n == 0 {
+			// Ours replaced base element(s) in this span while theirs deleted them.
+			switch cx.opts.strategy {
+			case .Ours:
+			case .Theirs:
+				for oi in g.o_lo ..< g.o_hi {
+					deleted[oi] = true
+				}
+			case .Marker:
+				record_conflict(cx, .Modify_Delete, "ours modified array element that theirs deleted", be[g.b_both_first], oe[g.o_lo], tape.NO_NODE, has_extra = true, extra_step = tape.Index(g.o_lo)) or_return
+			}
+		} else if g.b_both_n > 0 && o_n == 0 && t_n > 0 {
+			// Ours deleted base element(s) in this span while theirs replaced them.
+			switch cx.opts.strategy {
+			case .Ours:
+			case .Theirs:
+				anchor := g.o_lo if g.o_lo <= no else no
+				for tj in g.t_lo ..< g.t_hi {
+					if skip_theirs_ins[tj] { continue }
+					append(&ins_at, anchor) or_return
+					append(&ins_nodes, te[tj]) or_return
+				}
+			case .Marker:
+				record_conflict(cx, .Delete_Modify, "ours deleted array element that theirs modified", be[g.b_both_first], tape.NO_NODE, te[g.t_lo]) or_return
+			}
+		} else if t_n > 0 {
 			if o_n == 0 {
 				anchor := g.o_lo if g.o_lo <= no else no
 				for tj in g.t_lo ..< g.t_hi {
+					if skip_theirs_ins[tj] { continue }
 					append(&ins_at, anchor) or_return
 					append(&ins_nodes, te[tj]) or_return
 				}
@@ -1011,6 +1122,7 @@ merge_ordered_arrays :: proc(
 						}
 						anchor := g.o_lo if g.o_lo <= no else no
 						for tj in g.t_lo ..< g.t_hi {
+							if skip_theirs_ins[tj] { continue }
 							append(&ins_at, anchor) or_return
 							append(&ins_nodes, te[tj]) or_return
 						}

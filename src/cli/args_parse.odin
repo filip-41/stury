@@ -228,10 +228,13 @@ parse_subcommand :: proc "contextless" (s: string) -> (Command, bool) {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-usage_help_hint :: proc(buf: []u8, cmd: Command, sv: Schema_Verb) -> string {
+usage_help_hint :: proc(buf: []u8, cmd: Command, sv: Schema_Verb, da: Db_Action = .None) -> string {
 	if cmd == .Run { return "Use 'stury --help' for usage." }
 	if cmd == .Schema && sv != .None {
 		return fmt.bprintf(buf, "Use 'stury schema %s --help' for usage.", COMP_SCHEMA_VERBS[int(sv) - 1].name)
+	}
+	if cmd == .Db && da == .Index {
+		return "Use 'stury help db index' for usage."
 	}
 	return fmt.bprintf(buf, "Use 'stury %s --help' for usage.", CMD_NAMES[cmd])
 }
@@ -574,6 +577,13 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 			o.sq = true
 		}
 	}
+	if o.command == .Db && o.from_file && !o.sql && !o.sq {
+		if o.db_action == .Query && len(o.files) == 2 && strings.has_suffix(o.files[1], ".sq") {
+			o.sq = true
+		} else if o.db_action == .Edit && len(o.files) == 3 && strings.has_suffix(o.files[2], ".sq") {
+			o.sq = true
+		}
+	}
 	if ke := compile_key_rules(&o); ke != "" {
 		return o, ke
 	}
@@ -665,7 +675,10 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 	o.any_flag_seen = true
 	if !long_flag_in_scope(name, .Config) { o.non_config_flag_seen = true }
 	if !long_flag_in_scope(name, .Serve) { o.non_serve_flag_seen = true }
-	if !long_flag_in_scope(name, .Db) { o.non_db_flag_seen = true }
+	if !long_flag_in_scope(name, .Db) {
+		o.non_db_flag_seen = true
+		if o.non_db_flag_name == "" { o.non_db_flag_name = name }
+	}
 	switch name {
 	case "version":             o.show_version = true
 	case "build-configuration": o.show_build_config = true
@@ -1150,7 +1163,7 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		o.allow_unknown = true
 	case:
 		hbuf: [64]u8 = ---
-		hint := usage_help_hint(hbuf[:], o.command, o.schema_verb)
+		hint := usage_help_hint(hbuf[:], o.command, o.schema_verb, o.db_action)
 		base_name := name
 		if eq := strings.index_byte(name, '='); eq > 0 {
 			base_name = name[:eq]
@@ -1187,7 +1200,7 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int, rest_mode: ^Rest_Mod
 		}
 		if long_name == "" {
 			hbuf: [64]u8 = ---
-			return fmt.aprintf("Unknown option -%c\n%s", a[k], usage_help_hint(hbuf[:], o.command, o.schema_verb), allocator = o.allocator)
+			return fmt.aprintf("Unknown option -%c\n%s", a[k], usage_help_hint(hbuf[:], o.command, o.schema_verb, o.db_action), allocator = o.allocator)
 		}
 		val := ""
 		if takes_val {

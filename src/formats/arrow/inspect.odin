@@ -56,8 +56,7 @@ Inspect_Ctx :: struct {
 	budget:   tape.Budget,
 }
 
-// Inspects an Arrow IPC File or Stream buffer by reading only schema and RecordBatch headers.
-// Note: Arrow IPC inputs containing DictionaryBatches are rejected with `.Unsupported_Type` (matching `build`/`validate`).
+// Inspects an Arrow IPC File or Stream buffer by reading only schema and RecordBatch/DictionaryBatch headers.
 @(require_results, optimization_mode = "favor_size")
 inspect :: proc(
 	src: []u8,
@@ -228,6 +227,19 @@ FLOAT_PREC_NAME := [Float_Precision]string{
 @(private = "file", require_results, optimization_mode = "favor_size")
 format_arrow_type :: proc(ctx: ^Inspect_Ctx, f: ^Field) -> tape.Error {
 	tape.step_charge(&ctx.steps, ctx.budget.steps) or_return
+	if f.has_dict {
+		sb_put_str(ctx, "dictionary<values=") or_return
+		val_f := f^
+		val_f.has_dict = false
+		format_arrow_type(ctx, &val_f) or_return
+		sb_put_str(ctx, ", indices=") or_return
+		sb_put_str(ctx, "int" if f.dict_signed else "uint") or_return
+		sb_put_i64(ctx, i64(f.dict_index_bits)) or_return
+		if f.dict_ordered {
+			sb_put_str(ctx, ", ordered") or_return
+		}
+		return sb_put_byte(ctx, '>')
+	}
 	#partial switch f.kind {
 	case .Null:   return sb_put_str(ctx, "null")
 	case .Bool:   return sb_put_str(ctx, "bool")

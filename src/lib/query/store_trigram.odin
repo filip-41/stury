@@ -46,6 +46,7 @@ Store_Trigram_Error :: enum u8 {
 	Trailing_Bytes,
 	Bad_Data,
 	Out_Of_Memory,
+	Budget_Exceeded,
 }
 
 Store_Trigram_Flag :: enum u8 {
@@ -948,6 +949,8 @@ store_trigram_probe_layered :: proc(
 	flag_mask: Store_Trigram_Flags,
 	top_k: int,
 	allocator := context.allocator,
+	step_limit: u64 = 0,
+	steps_used: ^u64 = nil,
 ) -> (cands: []Store_Trigram_Candidate, err: Store_Trigram_Error) {
 	if len(active_files) == 0 || flag_mask == {} || top_k <= 0 {
 		return nil, .None
@@ -978,15 +981,29 @@ store_trigram_probe_layered :: proc(
 		want_layer: int,
 		flag_mask: Store_Trigram_Flags,
 		counts: ^map[Rec_Key]u32,
+		step_limit: u64,
+		steps_used: ^u64,
 		only_file_id: u32 = 0,
 		filter_file := false,
-	) {
+	) -> Store_Trigram_Error {
 		if seg == nil || len(seg.entries) == 0 {
-			return
+			return .None
 		}
 		for g in q_grams {
+			if step_limit > 0 && steps_used != nil {
+				if steps_used^ >= step_limit {
+					return .Budget_Exceeded
+				}
+				steps_used^ += 1
+			}
 			ps := store_trigram_segment_lookup(seg, g)
 			for p in ps {
+				if step_limit > 0 && steps_used != nil {
+					if steps_used^ >= step_limit {
+						return .Budget_Exceeded
+					}
+					steps_used^ += 1
+				}
 				if filter_file && p.file_id != only_file_id {
 					continue
 				}
@@ -1001,10 +1018,13 @@ store_trigram_probe_layered :: proc(
 				counts^[rk] = counts^[rk] + 1
 			}
 		}
+		return .None
 	}
 
 	if base_needed && base != nil {
-		score_seg(base, q_grams, &owners, 0, flag_mask, &counts)
+		if serr := score_seg(base, q_grams, &owners, 0, flag_mask, &counts, step_limit, steps_used); serr != .None {
+			return nil, serr
+		}
 	}
 	for d, di in deltas {
 		if d.meta.tombstone || d.seg == nil {
@@ -1013,7 +1033,9 @@ store_trigram_probe_layered :: proc(
 		if layer, active := owners[d.meta.file_id]; !active || layer != di + 1 {
 			continue
 		}
-		score_seg(d.seg, q_grams, &owners, di + 1, flag_mask, &counts, d.meta.file_id, true)
+		if serr := score_seg(d.seg, q_grams, &owners, di + 1, flag_mask, &counts, step_limit, steps_used, d.meta.file_id, true); serr != .None {
+			return nil, serr
+		}
 	}
 
 	if len(counts) == 0 {

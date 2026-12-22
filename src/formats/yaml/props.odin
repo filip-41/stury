@@ -241,6 +241,14 @@ parse_alias :: proc(p: ^Parser, role: tape.Role) -> bool {
 	}
 	emit(p, tape.Token{lo, u32(p.pos - lo), .Plain, .Alias, tape.fact_spelling(1, 0)}) or_return
 	if !p.needs_log {
+		if !p.allow_complex_keys && a.rel_depth > 0 {
+			if p.staging {
+				emit(p, tape.Token{a.lo, 0, .Array, role, 0}) or_return
+				emit(p, tape.Token{a.lo, 0, .End, .Value, 0}) or_return
+			} else if role == .Key {
+				return fault(p, a.lo, .Bad_Char, .Complex_Key)
+			}
+		}
 		return true
 	}
 	patched := false

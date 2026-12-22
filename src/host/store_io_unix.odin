@@ -50,11 +50,21 @@ sio_sync_dir :: proc(dir: string, alloc: runtime.Allocator) {
 		return
 	}
 	defer delete(cdir, alloc)
-	dfd := posix.open(cdir, {.DIRECTORY, .CLOEXEC})
+	dfd: posix.FD
+	for {
+		dfd = posix.open(cdir, {.DIRECTORY, .CLOEXEC})
+		if dfd >= 0 || posix.errno() != .EINTR {
+			break
+		}
+	}
 	if dfd < 0 {
 		return
 	}
-	_ = posix.fsync(dfd)
+	for {
+		if posix.fsync(dfd) == .OK || posix.errno() != .EINTR {
+			break
+		}
+	}
 	posix.close(dfd)
 }
 
@@ -77,7 +87,31 @@ sio_lock_file :: proc(lock_path: string, exclusive: bool, alloc: runtime.Allocat
 	defer delete(cpath, alloc)
 
 	mode := posix.mode_t{.IRUSR, .IWUSR, .IRGRP, .IROTH}
-	fd := posix.open(cpath, {.RDWR, .CREAT, .CLOEXEC}, mode)
+	fd := posix.FD(-1)
+	if !exclusive {
+		// Try read-only first so shared locks succeed on read-only stores; create only on ENOENT.
+		for {
+			fd = posix.open(cpath, {.CLOEXEC})
+			if fd >= 0 || posix.errno() != .EINTR {
+				break
+			}
+		}
+		if fd < 0 {
+			e := posix.errno()
+			if e != .ENOENT {
+				if e == .EACCES || e == .EPERM { return {}, .Permission }
+				return {}, .IO_Failed
+			}
+		}
+	}
+	if fd < 0 {
+		for {
+			fd = posix.open(cpath, {.RDWR, .CREAT, .CLOEXEC}, mode)
+			if fd >= 0 || posix.errno() != .EINTR {
+				break
+			}
+		}
+	}
 	if fd < 0 {
 		e := posix.errno()
 		if e == .ENOENT { return {}, .Not_Found }

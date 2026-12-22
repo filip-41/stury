@@ -261,7 +261,7 @@ foster_hold_begin :: proc(
 	if !stream_emit_element_head(d, on, tbl, tbl_node, parent == d.top, tree_node(t, parent).ns, false) {
 		return false
 	}
-	if !stream_frame_push(&d.sf, Stream_Frame{parent = tbl, opening = true, foster_hold = true}, t.ctx.allocator) {
+	if !stream_frame_push(&d.sf, Stream_Frame{parent = tbl, opening = true, foster_hold = true, keeps = f.keeps || keeps_space_tag(tbl_node.ns, tbl_node.tag)}, t.ctx.allocator) {
 		e.no_memory = true
 		e.hi = tbl_node.lo
 		e.stopped = true
@@ -312,7 +312,7 @@ foster_splice :: proc(
 			next_el = tree_node(t, next_el).next
 		}
 		if cur != next_el {
-			_ = stream_emit_content(d, on, parent, cur, next_el, prev, false)
+			_ = stream_emit_content(d, on, parent, cur, next_el, prev, false, pf.keeps)
 			if e.stopped {
 				return
 			}
