@@ -771,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
                 ))
             if args.tsan:
                 jobs.extend(_host_test_jobs(
-                    odin, cid, test_pkgs, opt="speed", vet=False, sanitize="thread",
+                    odin, cid, test_pkgs, opt="minimal", vet=False, sanitize="thread",
                     rounds=args.rounds, seed=args.seed, names=args.test_name,
                 ))
         else:
@@ -812,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"note: skipping ASan on {HOST_OS}")
             if HOST_OS == "linux":
-                jobs.extend(_host_test_jobs(odin, cid, pkgs.test, opt="speed", vet=False, sanitize="thread"))
+                jobs.extend(_host_test_jobs(odin, cid, pkgs.test, opt="minimal", vet=False, sanitize="thread"))
             else:
                 print(f"note: skipping TSan on {HOST_OS}")
             jobs.extend(_host_test_jobs(odin, cid, pkgs.test, opt="minimal", vet=False, rounds=16))

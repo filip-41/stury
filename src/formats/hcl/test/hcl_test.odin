@@ -2279,3 +2279,23 @@ hcl_control_byte_comment_to_jsonc :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+hcl_leading_zero_numbers_to_json :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	alloc := context.allocator
+
+	src := "a = 08\nb = -007\nc = 00.5\nd = 00\n"
+	doc, berr := hcl.build(transmute([]u8)src, .Hcl, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&doc)
+
+	for spec in ([?]json.Spec{.Json, .Jsonc, .Json5}) {
+		out, _, werr := json.write(&doc, spec, {}, alloc)
+		testing.expectf(t, werr == nil, "hcl->%v: %v", spec, werr)
+		defer delete(out, alloc)
+		testing.expectf(t, json.validate(out, spec, {}, alloc) == nil, "hcl->%v invalid output %q", spec, string(out))
+		testing.expect_value(t, string(out), `{"a":8,"b":-7,"c":0.5,"d":0}`)
+	}
+}

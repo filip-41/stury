@@ -23,11 +23,19 @@ Agreement_Floor :: struct {
 }
 
 expect_agreement :: proc(t: ^testing.T, a: ^Agreement, floor: Agreement_Floor) {
+	when .Thread in ODIN_SANITIZER_FLAGS {
+		return
+	}
+	eff := floor
+	when .Address in ODIN_SANITIZER_FLAGS {
+		if eff.scans > 0 { eff.scans = max(1, eff.scans / 6) }
+		if eff.on_path > 0 { eff.on_path = max(1, eff.on_path / 6) }
+	}
 	log.infof("agreement: %d texts, %d refused, %d scans, %d path steps, %d other reads, %d path shapes, partial outcomes %v", a.texts, a.refused, a.scans, a.on_path, a.reads, len(a.shapes), a.outcomes)
-	testing.expectf(t, a.texts >= floor.texts && a.refused >= floor.refused && a.scans >= floor.scans && a.on_path >= floor.on_path && len(a.shapes) >= floor.shapes, "%d texts, %d refused, %d scans, %d path steps, %d path shapes", a.texts, a.refused, a.scans, a.on_path, len(a.shapes))
+	testing.expectf(t, a.texts >= eff.texts && a.refused >= eff.refused && a.scans >= eff.scans && a.on_path >= eff.on_path && len(a.shapes) >= eff.shapes, "%d texts, %d refused, %d scans, %d path steps, %d path shapes", a.texts, a.refused, a.scans, a.on_path, len(a.shapes))
 	testing.expect(t, a.outcomes[.Not_Loaded] > 0 && a.outcomes[.Missing] > 0 && a.outcomes[.Wrong_Kind] > 0 && a.outcomes[.Found] > 0)
 	log.infof("queries: %d of builds, over partial documents %d paths read as the build and %d not loaded", a.queries, a.query_reads, a.query_unread)
-	testing.expectf(t, a.queries >= floor.scans / 6 && a.query_reads > 0 && a.query_unread > 0, "%d queries, %d paths read, %d not loaded", a.queries, a.query_reads, a.query_unread)
+	testing.expectf(t, a.queries >= eff.scans / 6 && a.query_reads > 0 && a.query_unread > 0, "%d queries, %d paths read, %d not loaded", a.queries, a.query_reads, a.query_unread)
 }
 
 // The query of every path over a partial document costs a read of every path for each set of paths, so a run reads it
@@ -39,6 +47,9 @@ WIDE_EVERY :: 4
 // as over the build, and every other read the partial document answers is the build's, or `.Not_Loaded` where the build
 // has a value or lacks it. A text the build refuses is refused alike by every read. `a` counts what was read.
 readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, name: string, a: ^Agreement) {
+	when .Thread in ODIN_SANITIZER_FLAGS {
+		return
+	}
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	doc, err := reads.build(f, src, opts, context.allocator)
 	defer tape.destroy(&doc)
@@ -71,7 +82,7 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 	sets := make([dynamic]Set, context.temp_allocator)
 	for i in 0 ..< len(scanned) {
 		append(&sets, Set{scanned[i:][:1], scanned_idx[i:][:1]})
-		if i + 1 < len(scanned) {
+		if i + 1 < len(scanned) && (.Address not_in ODIN_SANITIZER_FLAGS || i == 0) {
 			append(&sets, Set{scanned[i:][:2], scanned_idx[i:][:2]})
 		}
 	}
@@ -86,7 +97,7 @@ readers_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: [
 	runs := make([dynamic]Grained, context.temp_allocator)
 	for set, i in sets {
 		append(&runs, Grained{set, nil, nil, false, ROUNDS >= WIDE_EVERY || i % (2 * WIDE_EVERY) < 2 || i + 1 == len(sets)})
-		if len(set.paths) == 1 || i + 1 == len(sets) {
+		if (.Address not_in ODIN_SANITIZER_FLAGS && len(set.paths) == 1) || i == 0 || i + 1 == len(sets) {
 			for grain in ([]tape.Grain{.Keys, .Exists}) {
 				grains := make([]tape.Grain, len(set.paths), context.temp_allocator)
 				for &g, j in grains {

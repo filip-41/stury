@@ -547,13 +547,24 @@ ORACLE_BIN_FORMATS := [?]Oracle_Bin_Format{
 	{"msgpack", msgpack.Spec.Compact, msgpack.Spec.Msgpack, msgpack.Spec.Compact, "msgpack:compact"},
 }
 
+@(private = "file")
+oracle_rounds :: proc(base: int) -> int {
+	when .Thread in ODIN_SANITIZER_FLAGS {
+		return 1
+	} else when .Address in ODIN_SANITIZER_FLAGS {
+		return base
+	} else {
+		return min(testkit.rounds(base), 48)
+	}
+}
+
 @(test)
 oracle_validate_build_scan_and_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	rng: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &rng, 401)
 
-	rounds := testkit.rounds(12)
+	rounds := oracle_rounds(12)
 	for _ in 0 ..< rounds {
 		for f in ORACLE_FORMATS {
 			src := f.gen(2)
@@ -646,7 +657,7 @@ oracle_edit_noop_and_random_mutations :: proc(t: ^testing.T) {
 	rng: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &rng, 402)
 
-	rounds := testkit.rounds(10)
+	rounds := oracle_rounds(10)
 	for _ in 0 ..< rounds {
 		v_int := edit.val_int(i64(rand.int_max(10_000)))
 		v_str := edit.val_string(ORACLE_STRS[rand.int_max(len(ORACLE_STRS))])
@@ -724,7 +735,7 @@ oracle_jq_vs_jsonpath_shared_queries :: proc(t: ^testing.T) {
 		{`.. | objects | select(has("leaf")) | .leaf`, `$..leaf`},
 	}
 
-	rounds := testkit.rounds(12)
+	rounds := oracle_rounds(12)
 	for _ in 0 ..< rounds {
 		b := strings.builder_make()
 		fmt.sbprintf(

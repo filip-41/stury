@@ -654,3 +654,232 @@ trailing_backslash_and_continuation_splice_matches_reflow :: proc(t: ^testing.T)
 		testing.expect_value(t, val_text(t, &rebuilt, "a"), "1")
 	}
 }
+
+@(test)
+duplicate_rename_collision_and_splice_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Duplicate-key rename collisions whose physical last-occurrence order contradicts logical
+	// first-seen order must require `--reflow` rather than diverging from reflow semantics.
+	Inv_Case :: struct {
+		src, old_key, new_key, want_val: string,
+	}
+	for c in ([?]Inv_Case{
+		{"a=1\nb=1\nb=2\na=3\n", "b", "a", "2"},
+		{"a=1\nb=2\na=3\n", "a", "b", "2"},
+		{"C0022222\n- first\n:\n+- \n: second\n- y\n.", "", "-", "second"},
+	}) {
+		doc, berr := properties.build(transmute([]u8)c.src)
+		testing.expectf(t, berr == nil, "build %q: %v", c.src, berr)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.rename_member(&ov, rh, c.old_key, c.new_key), nil)
+
+		_, serr := properties.commit(&ov, nil, {reflow = false})
+		refusal, is_refusal := serr.(edit.Refusal)
+		testing.expectf(t, is_refusal && refusal.kind == .Layout_Reflow_Needed, "src=%q rename %q->%q: got %v, want Layout_Reflow_Needed", c.src, c.old_key, c.new_key, serr)
+
+		ref_res, rerr := properties.commit(&ov, nil, {reflow = true})
+		testing.expectf(t, rerr == nil, "reflow %q: %v", c.src, rerr)
+		defer edit.destroy_commit_result(&ref_res)
+
+		rebuilt, rberr := properties.build(ref_res.bytes)
+		testing.expect_value(t, rberr, nil)
+		defer tape.destroy(&rebuilt)
+		testing.expect_value(t, val_text(t, &rebuilt, c.new_key), c.want_val)
+	}
+
+	// Non-inverted rename collisions (unique base keys) still splice losslessly and match reflow.
+	for c in ([?]Inv_Case{
+		{"a=1\nb=2\n", "a", "b", "2"},
+		{"a=1\nb=2\n", "b", "a", "2"},
+	}) {
+		doc, berr := properties.build(transmute([]u8)c.src)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.rename_member(&ov, rh, c.old_key, c.new_key), nil)
+
+		spl_doc, spl_res, serr := properties.commit_document(&ov)
+		testing.expect_value(t, serr, nil)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		ref_res, rerr := properties.commit(&ov, nil, {reflow = true})
+		testing.expect_value(t, rerr, nil)
+		defer edit.destroy_commit_result(&ref_res)
+
+		rebuilt_s, bse := properties.build(spl_res.bytes)
+		testing.expect_value(t, bse, nil)
+		defer tape.destroy(&rebuilt_s)
+		rebuilt_r, bre := properties.build(ref_res.bytes)
+		testing.expect_value(t, bre, nil)
+		defer tape.destroy(&rebuilt_r)
+		testing.expect_value(t, val_text(t, &rebuilt_s, c.new_key), c.want_val)
+		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "non-inverted rename collision"))
+	}
+
+	// Inserting an empty key into a space-separated file must emit `=` instead of `" "` so
+	// re-parsing does not skip the leading space and misread the value as a key.
+	{
+		doc, berr := properties.build(transmute([]u8)string("a 1\nb 2\n"))
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("")}, edit.val_string("hello"))
+		testing.expect_value(t, e1, nil)
+
+		spl_doc, spl_res, serr := properties.commit_document(&ov)
+		testing.expect_value(t, serr, nil)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		ref_res, rerr := properties.commit(&ov, nil, {reflow = true})
+		testing.expect_value(t, rerr, nil)
+		defer edit.destroy_commit_result(&ref_res)
+		testing.expect_value(t, string(spl_res.bytes), "a 1\nb 2\n=hello\n")
+
+		rebuilt_s, bse := properties.build(spl_res.bytes)
+		testing.expect_value(t, bse, nil)
+		defer tape.destroy(&rebuilt_s)
+		rebuilt_r, bre := properties.build(ref_res.bytes)
+		testing.expect_value(t, bre, nil)
+		defer tape.destroy(&rebuilt_r)
+		testing.expect_value(t, val_text(t, &rebuilt_s, ""), "hello")
+		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "empty key insert in space-sep file"))
+	}
+
+	// Replacing or renaming an EOF line-continuation entry strips its trailing EOL; appending,
+	// adding a root foot comment, or reordering must still emit a separating line break.
+	Cont_Edit_Case :: struct {
+		src, new_val, want_a, want_b: string,
+	}
+	for c in ([?]Cont_Edit_Case{
+		{"a=1\\\n", "9", "9", "2"},
+		{"a=1\\\n", "", "", "2"},
+		{"a=1\\\r", "9", "9", "2"},
+		{"a = \\\n", "yes", "yes", "2"},
+		{"a\\\n", "yes", "yes", "2"},
+	}) {
+		doc, berr := properties.build(transmute([]u8)c.src)
+		testing.expectf(t, berr == nil, "build %q: %v", c.src, berr)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_string(c.new_val))
+		_, e2 := edit.set_path(&ov, {tape.Name("b")}, edit.val_string("2"))
+		testing.expect_value(t, e1, nil)
+		testing.expect_value(t, e2, nil)
+
+		spl_doc, spl_res, serr := properties.commit_document(&ov)
+		testing.expectf(t, serr == nil, "splice %q: %v", c.src, serr)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		ref_res, rerr := properties.commit(&ov, nil, {reflow = true})
+		testing.expect_value(t, rerr, nil)
+		defer edit.destroy_commit_result(&ref_res)
+
+		rebuilt_s, bse := properties.build(spl_res.bytes)
+		testing.expectf(t, bse == nil, "rebuild %q -> %q: %v", c.src, string(spl_res.bytes), bse)
+		defer tape.destroy(&rebuilt_s)
+		rebuilt_r, bre := properties.build(ref_res.bytes)
+		testing.expect_value(t, bre, nil)
+		defer tape.destroy(&rebuilt_r)
+		testing.expect_value(t, val_text(t, &rebuilt_s, "a"), c.want_a)
+		testing.expect_value(t, val_text(t, &rebuilt_s, "b"), c.want_b)
+		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "eof continuation edit + append"))
+	}
+
+	// Bare key with EOF continuation renamed + appended.
+	{
+		doc, berr := properties.build(transmute([]u8)string("a\\\n"))
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.rename_member(&ov, rh, "a", "x"), nil)
+		_, e2 := edit.set_path(&ov, {tape.Name("b")}, edit.val_string("2"))
+		testing.expect_value(t, e2, nil)
+
+		spl_doc, spl_res, serr := properties.commit_document(&ov)
+		testing.expect_value(t, serr, nil)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		testing.expect_value(t, string(spl_res.bytes), "x\nb=2\n")
+	}
+
+	// Value edit on EOF continuation + reorder before earlier entry.
+	for src in ([?]string{"x=0\na=1\\\n", "x=0\na = \\\n"}) {
+		doc, berr := properties.build(transmute([]u8)src)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_string("9"))
+		testing.expect_value(t, e1, nil)
+		testing.expect_value(t, edit.reorder(&ov, rh, {1, 0}), nil)
+
+		spl_doc, spl_res, serr := properties.commit_document(&ov)
+		testing.expectf(t, serr == nil, "reorder %q: %v", src, serr)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		ref_res, rerr := properties.commit(&ov, nil, {reflow = true})
+		testing.expect_value(t, rerr, nil)
+		defer edit.destroy_commit_result(&ref_res)
+
+		rebuilt_s, bse := properties.build(spl_res.bytes)
+		testing.expect_value(t, bse, nil)
+		defer tape.destroy(&rebuilt_s)
+		rebuilt_r, bre := properties.build(ref_res.bytes)
+		testing.expect_value(t, bre, nil)
+		defer tape.destroy(&rebuilt_r)
+		testing.expect_value(t, val_text(t, &rebuilt_s, "a"), "9")
+		testing.expect_value(t, val_text(t, &rebuilt_s, "x"), "0")
+		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "eof continuation edit + reorder"))
+	}
+
+	// Renaming an empty key at line start while attaching a head comment must order the comment first.
+	{
+		doc, berr := properties.build(transmute([]u8)string("=1\n"))
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		vh, verr := edit.set_path(&ov, {tape.Name("")}, edit.val_string("1"))
+		testing.expect_value(t, verr, nil)
+		testing.expect_value(t, edit.set_fact(&ov, vh, .Comment, {"note"}), nil)
+		testing.expect_value(t, edit.rename_member(&ov, rh, "", "foo"), nil)
+
+		spl_doc, spl_res, serr := properties.commit_document(&ov)
+		testing.expect_value(t, serr, nil)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		testing.expect_value(t, string(spl_res.bytes), "# note\nfoo=1\n")
+
+		rebuilt, rerr := properties.build(spl_res.bytes)
+		testing.expect_value(t, rerr, nil)
+		defer tape.destroy(&rebuilt)
+		testing.expect_value(t, val_text(t, &rebuilt, "foo"), "1")
+	}
+}

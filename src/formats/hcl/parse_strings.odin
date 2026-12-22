@@ -485,6 +485,9 @@ scan_number_literal :: proc "contextless" (p: ^Parser) -> (tok: tape.Token, ok: 
 		}
 	}
 	p.pos = cur
-	spelling := tape.number_spelling(0, int_digits, frac_digits) | (tape.NUMBER_EXP if has_exp else 0)
+	// Leading-zero literals (e.g. `08`, `-007`) are valid in HCL2 but not RFC 8259 JSON;
+	// non-zero NUMBER_KIND forces `write.number_text` through `hcl_number` normalization.
+	leading_zero := int_digits > 1 && p.src[int_start] == '0'
+	spelling := tape.number_spelling(1 if leading_zero else 0, int_digits, frac_digits) | (tape.NUMBER_EXP if has_exp else 0)
 	return {lo = u64(start), n = u32(cur - start), kind = .Number, spelling = spelling}, true
 }

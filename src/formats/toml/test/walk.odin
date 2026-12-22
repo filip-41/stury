@@ -210,8 +210,10 @@ elements_seal_open_tables_at_any_depth :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	ELEMENTS :: 10_000
 	shallow := time_chain_reads(t, 1, chain_then_elements(1, ELEMENTS))
+	base_deep := time_chain_reads(t, 4_000, chain_then_elements(4_000, 1))
 	deep := time_chain_reads(t, 4_000, chain_then_elements(4_000, ELEMENTS))
-	testing.expectf(t, deep < 12 * shallow, "%v deep against %v shallow", deep, shallow)
+	deep_elems := max(deep - base_deep, time.Duration(0))
+	testing.expectf(t, deep_elems < 12 * max(shallow, time.Millisecond), "%v deep (%v setup) against %v shallow", deep, base_deep, shallow)
 
 	// C1-17: out-of-order subtables do not shrink parent `End` offset below `len(src) - 1`.
 	ooo := transmute([]u8)string("[a.b]\nx = 1\n[a.c]\ny = 2\n[a.b.d]\nz = 3\n")

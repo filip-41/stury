@@ -394,6 +394,7 @@ prop_struct_emit :: proc(
 	prev_base_idx := -1
 	saw_insert := false
 	need_move := false
+	any_renamed := false
 	resolved_bm := make([]int, len(members), scratch)
 	for m, mi in members {
 		resolved_bm[mi] = -1
@@ -421,10 +422,11 @@ prop_struct_emit :: proc(
 				edit.append_line_comments(&line, mn.facts[:], "#", nil, eol) or_return
 			}
 			emit_escaped(&line, m.key, is_key = true, ascii = false) or_return
-			append(&line, ins_sep) or_return
+			sep := "=" if (len(m.key) == 0 && !prop_sep_has_delim(transmute([]u8)ins_sep)) else ins_sep
+			append(&line, sep) or_return
 			val_start := len(line)
 			prop_spell_value(cx, ov, m.handle, &line, scratch) or_return
-			if !prop_sep_has_delim(transmute([]u8)ins_sep) && len(line) > val_start && (line[val_start] == '=' || line[val_start] == ':') {
+			if !prop_sep_has_delim(transmute([]u8)sep) && len(line) > val_start && (line[val_start] == '=' || line[val_start] == ':') {
 				inject_at(&line, val_start, u8('\\')) or_return
 			}
 			append(&line, eol) or_return
@@ -447,6 +449,9 @@ prop_struct_emit :: proc(
 		if saw_insert || m.base_idx < prev_base_idx {
 			need_move = true
 		}
+		if m.renamed {
+			any_renamed = true
+		}
 		prev_base_idx = m.base_idx
 		resolved_bm[mi] = bm_idx
 		survived[bm_idx] = true
@@ -458,6 +463,33 @@ prop_struct_emit :: proc(
 				if !edit.facts_only_comments(child.facts[:], false) {
 					return edit.reflow_or_refuse(cx.opts.reflow, ov, doc, same_format, "properties fact edit requires --reflow", splices, dropped, scratch, cx, prop_spell_doc)
 				}
+			}
+		}
+	}
+
+	if !need_move && any_renamed {
+		// Under `.Last`, a rename onto a colliding key can invert logical vs physical last-occurrence order
+		// when duplicate base keys moved a surviving key's physical winner after an earlier-seen key.
+		Key_Span :: struct {
+			last_phys, max_phys: int,
+		}
+		key_spans := make(map[string]Key_Span, max(len(members), 1), scratch) or_return
+		ins_ord := 0
+		for m, mi in members {
+			phys := len(base_list) + ins_ord if m.is_inserted else resolved_bm[mi]
+			if m.is_inserted {
+				ins_ord += 1
+			}
+			ks := key_spans[m.key] or_else Key_Span{last_phys = -1, max_phys = -1}
+			ks.last_phys = phys
+			if phys > ks.max_phys {
+				ks.max_phys = phys
+			}
+			key_spans[m.key] = ks
+		}
+		for _, ks in key_spans {
+			if ks.last_phys < ks.max_phys {
+				return edit.reflow_or_refuse(cx.opts.reflow, ov, doc, same_format, "properties duplicate-key rename collision requires --reflow", splices, dropped, scratch, cx, prop_spell_doc)
 			}
 		}
 	}
@@ -515,7 +547,9 @@ prop_struct_emit :: proc(
 		}
 	}
 
-	// Emit in-place renames, value edits, and comment edits.
+	// Emit in-place comment edits, renames, and value edits (comments before renames so equal-offset
+	// empty-key splices at line start order head comments before the renamed key).
+	last_point_eof := false
 	for m, mi in members {
 		if m.is_inserted {
 			continue
@@ -531,19 +565,26 @@ prop_struct_emit :: proc(
 		kbuf: [dynamic]u8
 		k_lo, k_hi, _ := tape.node_raw_span(doc, base_list[bm_idx].kn)
 		v_lo, v_hi, _ := tape.node_raw_span(doc, base_list[bm_idx].vn)
+		if has_n && len(mn.facts) > 0 {
+			edit.emit_line_comment_splices(doc, base_list[bm_idx].vn, mn.facts[:], k_lo, v_hi, false, eol, PROP_COMMENT_SPEC, splices, scratch) or_return
+		}
 		if m.renamed {
 			kbuf = make([dynamic]u8, scratch)
 			emit_escaped(&kbuf, m.key, is_key = true, ascii = false) or_return
 			if len(kbuf) == 0 && (k_hi < v_lo && !prop_sep_has_delim(doc.src[k_hi:v_lo]) || k_hi == v_lo && len(vbuf) == 0) {
 				append(&kbuf, u8('=')) or_return
 			}
-			edit.push_splice(splices, k_lo, k_hi, kbuf[:], base_list[bm_idx].kn, full_rewalk = true) or_return
+			rename_base := base_list[bm_idx].vn if k_lo == k_hi else base_list[bm_idx].kn
+			edit.push_splice(splices, k_lo, k_hi, kbuf[:], rename_base, full_rewalk = true) or_return
 		}
 		if has_n && has_val_edit {
 			_, mv_hi, _ := tape.node_raw_span(doc, m.base_val)
 			mv_lo, subtree_only := adjust_bare_key_value_splice(doc, base_list[bm_idx].kn, m.base_val, &vbuf, m.renamed) or_return
 			if mn.val.kind == .Raw {
 				subtree_only = false
+			}
+			if bm_idx == last_bm_idx && mv_lo == eof && mv_hi == eof && len(vbuf) > 0 {
+				last_point_eof = true
 			}
 			edit.push_splice(splices, mv_lo, mv_hi, vbuf[:], m.base_val, subtree_only = subtree_only) or_return
 		}
@@ -556,15 +597,12 @@ prop_struct_emit :: proc(
 				last_tail = doc.src[last_k_lo:v_lo]
 			}
 		}
-		if !has_n {
-			continue
-		}
-		if len(mn.facts) > 0 {
-			edit.emit_line_comment_splices(doc, base_list[bm_idx].vn, mn.facts[:], k_lo, v_hi, false, eol, PROP_COMMENT_SPEC, splices, scratch) or_return
-		}
 	}
 
 	last_extra_eols := prop_continuation_extra_eols(last_tail, eol)
+	orig_eol_stripped := len(last_tail) > 0 && eof > bom_len &&
+		(doc.src[eof - 1] == '\n' || doc.src[eof - 1] == '\r') &&
+		last_tail[len(last_tail) - 1] != '\n' && last_tail[len(last_tail) - 1] != '\r'
 
 	if need_move && len(items) > 0 {
 		for dc in del_comments {
@@ -577,7 +615,8 @@ prop_struct_emit :: proc(
 			}
 			inject_at(&slots, pos, edit.Move_Slot{is_ins = true, ins_idx = dc.ins_idx}) or_return
 		}
-		if last_extra_eols > 0 {
+		move_eols := last_extra_eols + (1 if (orig_eol_stripped && !last_point_eof) else 0)
+		if move_eols > 0 {
 			last_slot := -1
 			for s, si in slots {
 				if !s.is_ins && s.base_idx == last_bm_idx {
@@ -586,16 +625,18 @@ prop_struct_emit :: proc(
 				}
 			}
 			if last_slot >= 0 && last_slot + 1 < len(slots) {
-				eol_buf := make([dynamic]u8, 0, last_extra_eols * len(eol), scratch) or_return
-				for _ in 0 ..< last_extra_eols {
+				eol_buf := make([dynamic]u8, 0, move_eols * len(eol), scratch) or_return
+				for _ in 0 ..< move_eols {
 					append(&eol_buf, eol) or_return
 				}
 				ins_i := len(ins_texts)
 				append(&ins_texts, eol_buf[:]) or_return
 				inject_at(&slots, last_slot + 1, edit.Move_Slot{is_ins = true, ins_idx = ins_i}) or_return
 				last_extra_eols = 0
+				orig_eol_stripped = false
 			} else if last_slot < 0 {
 				last_extra_eols = 0
+				orig_eol_stripped = false
 			}
 		}
 		lead_buf := make([dynamic]u8, scratch)
@@ -653,7 +694,7 @@ prop_struct_emit :: proc(
 		full_eof := make([dynamic]u8, scratch)
 		append(&full_eof, ..point_buf[:]) or_return
 		append(&full_eof, ..head_buf[:]) or_return
-		if edit.need_leading_eol(doc.src, splices^[:], eof, bom_len) && (len(point_buf) > 0 || len(full_eof) == 0) {
+		if (edit.need_leading_eol(doc.src, splices^[:], eof, bom_len) || orig_eol_stripped) && (len(point_buf) > 0 || len(full_eof) == 0) {
 			append(&full_eof, eol) or_return
 		}
 		for _ in 0 ..< last_extra_eols {
