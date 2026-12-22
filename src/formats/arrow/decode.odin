@@ -154,7 +154,7 @@ find_duplicate_column :: proc(
 }
 
 // Loads buffer `bi` from `rb` into `scratch` when compressed or returns a slice of `src`, capping output at `max_decomp`.
-@(private = "file", require_results)
+@(private, require_results)
 load_buffer_raw :: proc(
 	src: []u8,
 	rb: ^Record_Batch_Meta,

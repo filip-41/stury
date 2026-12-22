@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`src/capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` engine across all supported formats, with caller owned arenas and no mutable global state. It covers validation, document inspection, cross format conversion, range formatting, surgical overlay editing (including jq and `sq` updates), document diffing, multi-language schema validation/inference/diffing (JSON Schema, SQL DDL, XSD, DTD), jq/JSONPath/SQL/XPath/`sq` queries (with sandboxed external source resolution and `--where` provenance), streaming HTML rewriting, and Zstandard compression.
+`src/capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` engine across all supported formats, with caller owned arenas and no mutable global state. It covers validation, document inspection, cross format conversion, range formatting, surgical overlay editing (including jq and `sq` updates), document diffing, multi-language schema validation/inference/diffing (JSON Schema, SQL DDL, XSD, DTD), jq/JSONPath/SQL/XPath/`sq` queries (with sandboxed external source resolution and `--where` provenance), streaming HTML rewriting, Zstandard compression, Apache Arrow C Data / C Stream Interface export and import, incremental partial-document streaming, and indexed multi-format filestore handles.
 
 ## Building `libstury`
 
@@ -201,6 +201,9 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **Queries (jq, RFC 9535 JSONPath, stateless SQL, W3C XPath 1.0, `sq`)**: `stury_query_compile`, `stury_query_free`, `stury_query_eval`
 - **Streaming HTML Rewriter (`lol_html`-style)**: `stury_html_rewriter_new`, `stury_html_rewriter_free`, `stury_html_rewriter_on_element`, `stury_html_rewriter_on_text`, `stury_html_rewriter_write`, `stury_html_rewriter_end`, plus element (`stury_html_el_*`), text chunk (`stury_html_text_*`), and end-tag (`stury_html_end_tag_*`) mutation handles
 - **Zstandard (RFC 8878) dictionaries, compression, and decompression**: `stury_zstd_dict_new` (accepts both RFC 8878 §5 formatted dictionaries and raw content dictionaries), `stury_zstd_dict_free`, `stury_zstd_decompress` (supports concatenated frames and optional `stury_budget_t.memory` output limit), `stury_zstd_compress` (`level` `0` = default `3`, or `1..9`)
+- **Apache Arrow C Data & C Stream Interface**: `stury_doc_export_arrow`, `stury_doc_export_arrow_stream`, `stury_arrow_stream_open`, `stury_doc_from_arrow`, `stury_arrow_schema_release`, `stury_arrow_array_release`, `stury_arrow_stream_release`
+- **Incremental partial streaming**: `stury_partial_new`, `stury_partial_free`, `stury_partial_feed`, `stury_partial_snapshot_json`, `stury_partial_snapshot_doc`
+- **Indexed multi-format filestore (`stury_store_*`)**: `stury_store_open_memory`, `stury_store_open_io`, `stury_store_free`, `stury_store_put`, `stury_store_get`, `stury_store_edit`, `stury_store_rm`, `stury_store_mv`, `stury_store_ls_json`, `stury_store_stat_json`, `stury_store_compact`, `stury_store_index_add`, `stury_store_index_rm`, `stury_store_index_ls_json`, `stury_store_search_json`, `stury_store_query_json`
 
 ## Extended inspection, schema, query, and editing APIs
 
@@ -287,6 +290,40 @@ Rewrites HTML chunks in a single streaming pass via CSS selector callbacks, deli
 - **End-tag handles (`stury_html_end_tag_t`, valid only inside `stury_html_end_tag_fn`)**:
   - `stury_html_end_tag_name(et, &out, &out_len)`
   - `stury_html_end_tag_insert(et, pos, content, len, is_html)` (`BEFORE`, `AFTER` only; `REPLACE` and other positions return `STURY_ERR_INVALID_ARG`; `content` accepts `(NULL, 0)`) / `stury_html_end_tag_remove(et)`
+
+### Apache Arrow C Data Interface & C Stream Interface
+
+`stury.h` defines the canonical `struct ArrowSchema` (72 B), `struct ArrowArray` (80 B), and `struct ArrowArrayStream` (40 B) ABI layouts inside standard `#ifndef ARROW_C_DATA_INTERFACE` and `#ifndef ARROW_C_STREAM_INTERFACE` guards so `stury.h` composes cleanly with PyArrow, DuckDB, Polars, Arrow C++, and nanoarrow.
+
+- **Export flags (`stury_arrow_flags_t`)**:
+  - `0` (default): exports owned standard Arrow buffers (`"u"` / `"z"` for strings/binaries) backed by an atomic refcounted arena with zero dependency on `stury_doc_t` or caller input bytes after export.
+  - `STURY_ARROW_UTF8_VIEW` (`1u << 0`): exports strings and binaries as German 16-byte `Utf8View` (`"vu"`) / `BinaryView` (`"vz"`) views (`n_buffers = 3 + k` with mandatory `const int64_t[k]` variadic buffer lengths at `buffers[2 + k]`).
+  - `STURY_ARROW_BORROW_SRC` (`1u << 1`): opt-in zero-copy borrowing of caller-pinned input/document bytes where valid (including direct RecordBatch buffer pointers for uncompressed Arrow IPC). On `stury_doc_export_arrow` and `stury_doc_export_arrow_stream`, callers must keep `doc` (and its backing source buffer if non-owning) alive until the stream and all exported `ArrowArray` batches/children are released; on `stury_arrow_stream_open`, callers must keep `data` alive until the stream and all yielded batches are released.
+- **Entry points**:
+  - `stury_doc_export_arrow(a, doc, flags, &out_schema, &out_array)`: exports any tabular/structured `stury_doc_t` as a top-level `"+s"` Struct. Children and parents share an atomic refcounted arena and may be moved or released in any order.
+  - `stury_doc_export_arrow_stream(a, doc, flags, batch_rows, &out_stream)`: exports `doc` as a batched `ArrowArrayStream` (`batch_rows == 0` defaults to `65,536`).
+  - `stury_arrow_stream_open(a, data, len, fmt, flags, opts, &out_stream)`: opens an `ArrowArrayStream` directly from bytes in any tabular format (zero-copy RecordBatches for uncompressed Arrow IPC with `STURY_ARROW_BORROW_SRC`, plus Parquet, CSV/TSV/DSV, JSON/NDJSON, XLSX/ODS, YAML, CBOR, `.bstury`, etc.).
+  - `stury_doc_from_arrow(a, &schema, &array, &out_doc)`: imports an Arrow C Data Interface schema/array pair (primitives, bool, null, `"u"`/`"U"`/`"vu"`, `"z"`/`"Z"`/`"vz"`, `"w:N"`, dates/times/timestamps, decimals, `"+l"`/`"+L"`/`"+w:N"`/`"+s"`/`"+m"`, and non-zero slice offsets) into an owned `stury_doc_t` without releasing the input.
+  - `stury_arrow_schema_release`, `stury_arrow_array_release`, `stury_arrow_stream_release`: null-safe convenience helpers invoking `.release` and zeroing `.release = NULL`.
+
+### Incremental partial streaming (`stury_partial_*`)
+
+Feeds arbitrary byte chunks (e.g. 1-byte or token streams) into piece-capable formats (`JSON`, `JSONC`, `JSON5`, `TOML_1_0`, `TOML_1_1`, `XML`, `HTML`, `HTML_FRAGMENT`, `CSV`, `TSV`, `PLAIN`) with optional open-spine schema validation. `stury_partial_t` is not thread-safe; serialize all calls on a given handle.
+
+- **Status (`stury_partial_status_t`)**: `STURY_PARTIAL_INCOMPLETE` (`0`), `STURY_PARTIAL_COMPLETE` (`1`), `STURY_PARTIAL_ERROR` (`2`).
+- **State (`stury_partial_state_t`)**: `{ status, _pad, consumed_bytes, open_path, open_path_len }` where `open_path` is an RFC 6901 JSON Pointer to the currently open value (allocated in `a` when `a != NULL`, or backed by `ps` and valid only until the next `stury_partial_feed` or `stury_partial_free` when `a == NULL`).
+- `stury_partial_new(a, fmt, schema_opt, opts_opt, &out_partial)` / `stury_partial_free(ps)`: creates and destroys a partial decoder (internal prefix buffer capped by `opts_opt->budget.memory`, default `64 MiB`; optional `schema_opt` is borrowed until `stury_partial_free`).
+- `stury_partial_feed(a, ps, chunk, chunk_len, is_last, &out_state)`: pushes a chunk (`(NULL, 0)` allowed to flush), validates closed values eagerly while deferring close-only and whole-container constraints (`required`, `minProperties`, `minItems`, `anyOf`, `oneOf`, `not`, `const`, `enum`, `dependentSchemas`, etc.) strictly on truly open containers, and updates `out_state`. Schema violations return `STURY_ERR_SCHEMA_INVALID`; feeding after `STURY_PARTIAL_COMPLETE` or `STURY_PARTIAL_ERROR` returns `STURY_ERR_INVALID_ARG`.
+- `stury_partial_snapshot_json(a, ps, &out_json, &out_len)`: returns arena-owned compact valid JSON of the document parsed so far in `a` (rejected once `ps` enters `STURY_PARTIAL_ERROR`).
+- `stury_partial_snapshot_doc(a, ps, &out_doc)`: materializes an independent owned `stury_doc_t` (freed by `stury_doc_free`) usable across `stury_write`, `stury_diff`, `stury_overlay_new`, and `stury_doc_export_arrow`.
+
+### Indexed multi-format filestore (`stury_store_*`)
+
+Exposes `stury.Store` across the C ABI without any OS/filesystem dependency inside `libstury`. `stury_store_t` is not thread-safe; serialize all calls on a given handle. Byte/JSON outputs returned by `stury_store_get` and `stury_store_*_json` are allocated in the caller's arena `a`.
+
+- **Opening & closing**: `stury_store_open_memory(a, &out_store)` (built-in in-memory backend), `stury_store_open_io(a, &io, create_if_missing, &out_store)` (caller-supplied `stury_store_io_t` callback vtable with `stury_store_alloc_fn` and `stury_store_dir_emit_fn`), and `stury_store_free(store)`. `io->destroy_ctx(io->ctx)` is invoked by `stury_store_free` only after a successful `stury_store_open_io`; on open failure, `destroy_ctx` is not called and the caller retains ownership of `io->ctx`.
+- **CRUD & maintenance**: `stury_store_put`, `stury_store_get`, `stury_store_edit` (`STURY_QUERY_JQ` or `STURY_QUERY_SQ`), `stury_store_rm`, `stury_store_mv`, `stury_store_ls_json`, `stury_store_stat_json`, `stury_store_compact`.
+- **Indexes, fuzzy search, and queries**: `stury_store_index_add`, `stury_store_index_rm`, `stury_store_index_ls_json`, `stury_store_search_json` (`STURY_STORE_SEARCH_KEYS_ONLY`, `STURY_STORE_SEARCH_VALUES_ONLY`; `limit == 0` defaults to 20 and values above 10,000 clamp to 10,000), and `stury_store_query_json` (`STURY_QUERY_SQL`, `STURY_QUERY_SQ`, or `STURY_QUERY_JQ`).
 
 ## C99 / C\+\+11 quickstart
 

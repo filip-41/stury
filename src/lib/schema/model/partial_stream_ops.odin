@@ -13,6 +13,19 @@ partial_fail_stream :: proc(st: ^Partial_Stream_Core, ps: ^Partial_State, trunc_
 	return {status = .Error, at = at, keep = keep, err = err}
 }
 
+// Fails and rolls back an active `Partial_Stream_Core` on an adapter-level option error.
+@(require_results)
+partial_fail :: proc(st: ^Partial_Stream_Core, err: Error) -> Partial_Result {
+	if st == nil || st.state == nil {
+		return {status = .Error, err = err}
+	}
+	ps := st.state
+	if ps.flags & {.Finished, .Failed} != {} {
+		return {status = .Error, at = st.pieces.at, keep = st.pieces.keep, err = err}
+	}
+	return partial_fail_stream(st, ps, true, err)
+}
+
 @(private)
 partial_detach_frames :: proc(h: ^Stream_Loader, write_target: bool) {
 	if !write_target {

@@ -28,7 +28,7 @@ Mem_Store_IO :: struct {
 	allocator:        runtime.Allocator,
 	shared_locks:     int,
 	exclusive_locked: bool,
-	next_lock_id:     uintptr,
+	next_lock_id:     u64,
 	// Deterministic fault / crash injection controls:
 	fail_on_op:       Mem_Store_Op,       // if != .None, fail next matching op with `fail_err`
 	fail_path_prefix: string,             // optional rel_path prefix filter for `fail_on_op`

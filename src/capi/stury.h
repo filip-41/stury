@@ -91,6 +91,8 @@ typedef struct stury_html_el       stury_html_el_t;       /* Borrowed element ha
 typedef struct stury_html_text     stury_html_text_t;     /* Borrowed text chunk handle during callback */
 typedef struct stury_html_end_tag  stury_html_end_tag_t;  /* Borrowed end-tag handle during callback */
 typedef struct stury_zstd_dict     stury_zstd_dict_t;     /* Immutable parsed Zstandard dictionary (freed by stury_zstd_dict_free) */
+typedef struct stury_partial       stury_partial_t;       /* Incremental streaming partial-document decoder (freed by stury_partial_free) */
+typedef struct stury_store         stury_store_t;         /* Indexed multi-format filestore handle (freed by stury_store_free) */
 
 /* Format and specification identifier. */
 typedef uint32_t stury_format_t;
@@ -787,6 +789,452 @@ STURY_API stury_err_t stury_zstd_compress(
     const stury_zstd_dict_t *dict,
     uint8_t                **out,
     size_t                  *out_len
+);
+
+/* -------------------------------------------------------------------------
+ * Apache Arrow C Data Interface & C Stream Interface
+ * ------------------------------------------------------------------------- */
+
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE           2
+#define ARROW_FLAG_MAP_KEYS_SORTED    4
+
+struct ArrowSchema {
+    const char          *format;
+    const char          *name;
+    const char          *metadata;
+    int64_t              flags;
+    int64_t              n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema  *dictionary;
+
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+
+struct ArrowArray {
+    int64_t             length;
+    int64_t             null_count;
+    int64_t             offset;
+    int64_t             n_buffers;
+    int64_t             n_children;
+    const void        **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray  *dictionary;
+
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+
+#endif /* ARROW_C_DATA_INTERFACE */
+
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
+
+struct ArrowArrayStream {
+    int (*get_schema)(struct ArrowArrayStream *, struct ArrowSchema *out);
+    int (*get_next)(struct ArrowArrayStream *, struct ArrowArray *out);
+    const char *(*get_last_error)(struct ArrowArrayStream *);
+
+    void (*release)(struct ArrowArrayStream *);
+    void *private_data;
+};
+
+#endif /* ARROW_C_STREAM_INTERFACE */
+
+/* Flags for Arrow C Data Interface export. */
+typedef uint32_t stury_arrow_flags_t;
+enum {
+    STURY_ARROW_UTF8_VIEW  = 1u << 0, /* Export strings/binaries as Utf8View ("vu") / BinaryView ("vz") */
+    STURY_ARROW_BORROW_SRC = 1u << 1  /* Opt-in zero-copy borrow of caller-pinned `data` or `doc` (caller must keep alive until stream & all exported arrays are released) */
+};
+
+/*
+ * Exports a tabular/structured `stury_doc_t` as a top-level "+s" Struct `ArrowSchema`
+ * and `ArrowArray`. Default `flags == 0` produces fully owned buffers with zero
+ * dependency on `doc` after export. With `STURY_ARROW_BORROW_SRC`, caller must keep
+ * `doc` (and its backing source buffer if non-owning) alive until `out_array` and
+ * all moved children are released. `a` is optional (error messages only).
+ */
+STURY_API stury_err_t stury_doc_export_arrow(
+    stury_arena_t       *a,
+    const stury_doc_t   *doc,
+    stury_arrow_flags_t  flags,
+    struct ArrowSchema  *out_schema,
+    struct ArrowArray   *out_array
+);
+
+/*
+ * Exports a `stury_doc_t` as a streaming `ArrowArrayStream` yielding batches of up
+ * to `batch_rows` rows (`0` = default 65,536). Default `flags == 0` owns its data
+ * independently of `doc`. With `STURY_ARROW_BORROW_SRC`, caller must keep `doc` (and
+ * its backing source buffer if non-owning) alive until `out_stream` and all yielded
+ * `ArrowArray` batches are released. `a` is optional (error messages only).
+ */
+STURY_API stury_err_t stury_doc_export_arrow_stream(
+    stury_arena_t           *a,
+    const stury_doc_t       *doc,
+    stury_arrow_flags_t      flags,
+    uint64_t                 batch_rows,
+    struct ArrowArrayStream *out_stream
+);
+
+/*
+ * Opens a streaming `ArrowArrayStream` directly from input bytes in format `fmt`.
+ * For uncompressed Arrow IPC (`STURY_FORMAT_ARROW` / `STURY_FORMAT_ARROW_STREAM`),
+ * `STURY_ARROW_BORROW_SRC` exposes RecordBatch buffers with zero copy directly into
+ * caller-pinned `data`; default `flags == 0` owns its buffers independently of `data`.
+ * Also supports Parquet, CSV/TSV/DSV, JSON/NDJSON, XLSX/ODS, YAML, CBOR, `.bstury`, etc.
+ */
+STURY_API stury_err_t stury_arrow_stream_open(
+    stury_arena_t            *a,
+    const uint8_t            *data,
+    size_t                    len,
+    stury_format_t            fmt,
+    stury_arrow_flags_t       flags,
+    const stury_build_opts_t *opts,
+    struct ArrowArrayStream  *out_stream
+);
+
+/*
+ * Imports an Arrow C Data Interface `ArrowSchema` + `ArrowArray` into an independent
+ * owned `stury_doc_t` (freed by `stury_doc_free`). Does not release `schema` or `array`.
+ */
+STURY_API stury_err_t stury_doc_from_arrow(
+    stury_arena_t            *a,
+    const struct ArrowSchema *schema,
+    const struct ArrowArray  *array,
+    stury_doc_t             **out_doc
+);
+
+/* Null-safe convenience helpers calling `.release` and setting `.release = NULL`. */
+STURY_API void stury_arrow_schema_release(struct ArrowSchema *schema);
+STURY_API void stury_arrow_array_release(struct ArrowArray *array);
+STURY_API void stury_arrow_stream_release(struct ArrowArrayStream *stream);
+
+/* -------------------------------------------------------------------------
+ * Incremental Partial Streaming API (`stury_partial_*`)
+ * ------------------------------------------------------------------------- */
+
+/* Partial streaming status codes for `stury_partial_state_t.status`. */
+typedef uint32_t stury_partial_status_t;
+enum {
+    STURY_PARTIAL_INCOMPLETE = 0,
+    STURY_PARTIAL_COMPLETE   = 1,
+    STURY_PARTIAL_ERROR      = 2
+};
+
+/* State reported after each `stury_partial_feed` call. */
+typedef struct stury_partial_state {
+    stury_partial_status_t status;         /* STURY_PARTIAL_* */
+    uint32_t               _pad;           /* Reserved (0) */
+    uint64_t               consumed_bytes; /* Total bytes consumed so far */
+    const char            *open_path;      /* RFC 6901 JSON Pointer to open value (in arena), or "" when closed */
+    size_t                 open_path_len;  /* Byte length of open_path */
+} stury_partial_state_t;
+
+/*
+ * Creates an incremental partial-document decoder for a piece-capable format
+ * (`JSON`, `JSONC`, `JSON5`, `TOML_1_0`, `TOML_1_1`, `XML`, `HTML`, `HTML_FRAGMENT`,
+ * `CSV`, `TSV`, `PLAIN`). Optional `schema_opt` (borrowed until `stury_partial_free`)
+ * enables open-spine schema validation. Internal buffer is bounded by `opts_opt->budget.memory`
+ * (default 64 MiB). `stury_partial_t` is not thread-safe: serialize all calls on a given handle.
+ */
+STURY_API stury_err_t stury_partial_new(
+    stury_arena_t            *a,
+    stury_format_t            fmt,
+    const stury_schema_t     *schema_opt,
+    const stury_build_opts_t *opts_opt,
+    stury_partial_t         **out_partial
+);
+
+STURY_API void stury_partial_free(stury_partial_t *ps);
+
+/*
+ * Feeds an arbitrary byte chunk (`(NULL, 0)` allowed to flush with `is_last = true`)
+ * into `ps`, running incremental parsing and optional open-spine schema validation
+ * (returning `STURY_ERR_SCHEMA_INVALID` on schema rejection). Populates optional
+ * `out_state`: `open_path` is allocated in `a` when non-NULL, or backed by `ps`
+ * (valid only until the next `stury_partial_feed` or `stury_partial_free`) when `a == NULL`.
+ * Feeding after `STURY_PARTIAL_COMPLETE` or `STURY_PARTIAL_ERROR` fails with `STURY_ERR_INVALID_ARG`.
+ */
+STURY_API stury_err_t stury_partial_feed(
+    stury_arena_t         *a,
+    stury_partial_t       *ps,
+    const uint8_t         *chunk,
+    size_t                 chunk_len,
+    bool                   is_last,
+    stury_partial_state_t *out_state
+);
+
+/* Writes compact valid JSON of the partial/complete document parsed so far into `a` (arena-owned). */
+STURY_API stury_err_t stury_partial_snapshot_json(
+    stury_arena_t         *a,
+    const stury_partial_t *ps,
+    uint8_t              **out_json,
+    size_t                *out_len
+);
+
+/* Materializes an independent owned `stury_doc_t` of the document parsed so far (freed by `stury_doc_free`). */
+STURY_API stury_err_t stury_partial_snapshot_doc(
+    stury_arena_t         *a,
+    const stury_partial_t *ps,
+    stury_doc_t          **out_doc
+);
+
+/* -------------------------------------------------------------------------
+ * Indexed Multi-Format Filestore API (`stury_store_*`)
+ * ------------------------------------------------------------------------- */
+
+/* Storage I/O error codes returned by `stury_store_io_t` callbacks. */
+typedef uint32_t stury_store_io_err_t;
+enum {
+    STURY_STORE_IO_OK             = 0,
+    STURY_STORE_IO_NOT_FOUND      = 1,
+    STURY_STORE_IO_ALREADY_EXISTS = 2,
+    STURY_STORE_IO_PERMISSION     = 3,
+    STURY_STORE_IO_INVALID_PATH   = 4,
+    STURY_STORE_IO_NOT_DIR        = 5,
+    STURY_STORE_IO_IS_DIR         = 6,
+    STURY_STORE_IO_BUSY           = 7,
+    STURY_STORE_IO_FAILED         = 8,
+    STURY_STORE_IO_NO_MEMORY      = 9,
+    STURY_STORE_IO_UNSUPPORTED    = 10
+};
+
+/* Raw source retention policy for `stury_store_put`. */
+typedef uint32_t stury_store_keep_raw_t;
+enum {
+    STURY_STORE_KEEP_RAW_AUTO   = 0,
+    STURY_STORE_KEEP_RAW_ALWAYS = 1,
+    STURY_STORE_KEEP_RAW_NEVER  = 2
+};
+
+/* Scope flags for `stury_store_search_json`. */
+typedef uint32_t stury_store_search_flags_t;
+enum {
+    STURY_STORE_SEARCH_KEYS_ONLY   = 1u << 0,
+    STURY_STORE_SEARCH_VALUES_ONLY = 1u << 1
+};
+
+/* File/directory metadata returned by `stury_store_io_t.stat_path`. */
+typedef struct stury_store_stat {
+    uint64_t size;
+    int64_t  mtime_ns;
+    uint8_t  is_dir;
+    uint8_t  exists;
+    uint8_t  _pad[6];
+} stury_store_stat_t;
+
+/* Allocator callback passed into `stury_store_io_t.read_file` to allocate file bytes directly in stury. */
+typedef uint8_t *(*stury_store_alloc_fn)(void *alloc_ctx, size_t len);
+
+/* Directory entry sink passed into `stury_store_io_t.list_dir`. Return false to abort on OOM. */
+typedef bool (*stury_store_dir_emit_fn)(
+    void       *emit_ctx,
+    const char *name,
+    size_t      name_len,
+    bool        is_dir
+);
+
+/* Pluggable storage I/O vtable for `stury_store_open_io` (mirrors `tape.Store_IO` without OS deps in libstury). */
+typedef struct stury_store_io {
+    void *ctx;
+    stury_store_io_err_t (*read_file)(
+        void                 *ctx,
+        const char           *rel_path,
+        size_t                rel_path_len,
+        stury_store_alloc_fn  alloc_fn,
+        void                 *alloc_ctx,
+        uint8_t             **out_data,
+        size_t               *out_len
+    );
+    stury_store_io_err_t (*write_new)(
+        void          *ctx,
+        const char    *rel_path,
+        size_t         rel_path_len,
+        const uint8_t *data,
+        size_t         data_len
+    );
+    stury_store_io_err_t (*write_atomic)(
+        void          *ctx,
+        const char    *rel_path,
+        size_t         rel_path_len,
+        const uint8_t *data,
+        size_t         data_len
+    );
+    stury_store_io_err_t (*remove_file)(
+        void       *ctx,
+        const char *rel_path,
+        size_t      rel_path_len
+    );
+    stury_store_io_err_t (*list_dir)(
+        void                    *ctx,
+        const char              *rel_dir,
+        size_t                   rel_dir_len,
+        stury_store_dir_emit_fn  emit_fn,
+        void                    *emit_ctx
+    );
+    stury_store_io_err_t (*stat_path)(
+        void               *ctx,
+        const char         *rel_path,
+        size_t              rel_path_len,
+        stury_store_stat_t *out_stat
+    );
+    stury_store_io_err_t (*mkdir_all)(
+        void       *ctx,
+        const char *rel_dir,
+        size_t      rel_dir_len
+    );
+    stury_store_io_err_t (*lock_shared)(void *ctx, uint64_t *out_handle);
+    stury_store_io_err_t (*lock_exclusive)(void *ctx, uint64_t *out_handle);
+    stury_store_io_err_t (*unlock)(void *ctx, uint64_t handle, uint8_t exclusive);
+    void (*destroy_ctx)(void *ctx); /* Optional: invoked by `stury_store_free` only after a successful `stury_store_open_io` (NOT on open failure) */
+} stury_store_io_t;
+
+/* Creates and opens an initialized in-memory filestore. `stury_store_t` is not thread-safe; serialize calls per handle. */
+STURY_API stury_err_t stury_store_open_memory(
+    stury_arena_t  *a,
+    stury_store_t **out_store
+);
+
+/*
+ * Opens (or initializes if `create_if_missing` is true and store is absent) a filestore over `io`.
+ * On success, `stury_store_free` owns calling `io->destroy_ctx(io->ctx)` if non-NULL.
+ * On failure, `destroy_ctx` is NOT called and caller retains ownership of `io->ctx`.
+ */
+STURY_API stury_err_t stury_store_open_io(
+    stury_arena_t          *a,
+    const stury_store_io_t *io,
+    bool                    create_if_missing,
+    stury_store_t         **out_store
+);
+
+STURY_API void stury_store_free(stury_store_t *store);
+
+/* Inserts or replaces `path` in `store`. `fmt == STURY_FORMAT_UNKNOWN` auto-detects; `alias_opt` and `out_file_id` are optional. */
+STURY_API stury_err_t stury_store_put(
+    stury_arena_t          *a,
+    stury_store_t          *store,
+    const char             *path,
+    size_t                  path_len,
+    const uint8_t          *data,
+    size_t                  data_len,
+    stury_format_t          fmt,
+    const char             *alias_opt,
+    stury_store_keep_raw_t  keep_raw_mode,
+    uint32_t               *out_file_id
+);
+
+/* Reads `ref` (path or alias) into `a`. Pass `to_fmt == STURY_FORMAT_UNKNOWN` for origin/verbatim output. */
+STURY_API stury_err_t stury_store_get(
+    stury_arena_t  *a,
+    stury_store_t  *store,
+    const char     *ref,
+    size_t          ref_len,
+    stury_format_t  to_fmt,
+    uint8_t       **out_bytes,
+    size_t         *out_len
+);
+
+/* Edits `ref` in place using a `STURY_QUERY_JQ` filter or `STURY_QUERY_SQ` update program. */
+STURY_API stury_err_t stury_store_edit(
+    stury_arena_t      *a,
+    stury_store_t      *store,
+    const char         *ref,
+    size_t              ref_len,
+    const char         *expr,
+    size_t              expr_len,
+    stury_query_lang_t  query_lang
+);
+
+STURY_API stury_err_t stury_store_rm(
+    stury_arena_t *a,
+    stury_store_t *store,
+    const char    *ref,
+    size_t         ref_len
+);
+
+STURY_API stury_err_t stury_store_mv(
+    stury_arena_t *a,
+    stury_store_t *store,
+    const char    *old_ref,
+    size_t         old_len,
+    const char    *new_path,
+    size_t         new_len,
+    const char    *alias_opt
+);
+
+STURY_API stury_err_t stury_store_ls_json(
+    stury_arena_t  *a,
+    stury_store_t  *store,
+    const char     *prefix_opt,
+    uint8_t       **out_json,
+    size_t         *out_len
+);
+
+STURY_API stury_err_t stury_store_stat_json(
+    stury_arena_t  *a,
+    stury_store_t  *store,
+    const char     *ref_opt,
+    uint8_t       **out_json,
+    size_t         *out_len
+);
+
+STURY_API stury_err_t stury_store_compact(
+    stury_arena_t *a,
+    stury_store_t *store
+);
+
+STURY_API stury_err_t stury_store_index_add(
+    stury_arena_t *a,
+    stury_store_t *store,
+    const char    *name,
+    const char    *file_ref,
+    const char    *path_expr,
+    bool           unique_flag
+);
+
+STURY_API stury_err_t stury_store_index_rm(
+    stury_arena_t *a,
+    stury_store_t *store,
+    const char    *name
+);
+
+STURY_API stury_err_t stury_store_index_ls_json(
+    stury_arena_t  *a,
+    stury_store_t  *store,
+    uint8_t       **out_json,
+    size_t         *out_len
+);
+
+/*
+ * Full-text/trigram search across the store, returning a JSON array in `a` (arena-owned).
+ * `limit == 0` uses default 20; values above 10,000 are clamped to 10,000.
+ */
+STURY_API stury_err_t stury_store_search_json(
+    stury_arena_t              *a,
+    stury_store_t              *store,
+    const char                 *query,
+    size_t                      query_len,
+    uint32_t                    limit,
+    stury_store_search_flags_t  flags,
+    uint8_t                   **out_json,
+    size_t                     *out_len
+);
+
+STURY_API stury_err_t stury_store_query_json(
+    stury_arena_t      *a,
+    stury_store_t      *store,
+    const char         *query,
+    size_t              query_len,
+    stury_query_lang_t  query_lang,
+    const char         *file_opt,
+    uint8_t           **out_json,
+    size_t             *out_len
 );
 
 #ifdef __cplusplus

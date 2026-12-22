@@ -29,24 +29,6 @@ db_report_err :: proc(stderr_w: io.Writer, action: string, err: ^stury.Store_Err
 }
 
 @(private = "file", optimization_mode = "favor_size")
-db_format_name :: proc "contextless" (tid: tape.Format_Id) -> string {
-	if fe, ok := engine.entry_of_tape_id(tid); ok {
-		return fe.name
-	}
-	return "unknown"
-}
-
-@(private = "file", optimization_mode = "favor_size")
-db_mode_name :: proc "contextless" (m: query.Store_Record_Mode) -> string {
-	switch m {
-	case .Single_Doc:   return "single"
-	case .Tabular_Rows: return "tabular"
-	case .Framed_Docs:  return "framed"
-	}
-	return "single"
-}
-
-@(private = "file", optimization_mode = "favor_size")
 db_flush_stdout :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if !out_stream_flush(osink) {
 		return report_stdout_error(stderr_w, osink.io_err)
@@ -313,29 +295,13 @@ run_db :: proc(
 		}
 		defer stury.store_destroy_entries(entries, alloc)
 
-		sb := strings.builder_make(0, 256, alloc)
-		defer strings.builder_destroy(&sb)
-		strings.write_byte(&sb, '[')
-		for &e, i in entries {
-			if i > 0 { strings.write_byte(&sb, ',') }
-			strings.write_string(&sb, `{"path":`)
-			write_json_escaped_string(&sb, e.path)
-			strings.write_string(&sb, `,"alias":`)
-			write_json_escaped_string(&sb, e.alias)
-			strings.write_string(&sb, `,"format":`)
-			write_json_escaped_string(&sb, db_format_name(e.origin_format))
-			strings.write_string(&sb, `,"mode":`)
-			write_json_escaped_string(&sb, db_mode_name(e.record_mode))
-			fmt.sbprintf(&sb, `,"rows":%d,"bytes":%d,"bstury_bytes":%d,"has_raw":%s,"gen":%d,"tags":[`,
-				e.row_count, e.byte_size, e.bstury_size, "true" if e.has_raw else "false", e.generation)
-			for tg, ti in e.tags {
-				if ti > 0 { strings.write_byte(&sb, ',') }
-				write_json_escaped_string(&sb, tg)
-			}
-			strings.write_string(&sb, "]}")
+		json_bytes, jerr := stury.store_ls_json(entries, alloc)
+		if jerr != nil {
+			fmt.wprintln(stderr_w, "stury: db ls: out of memory")
+			return EXIT_RUNTIME
 		}
-		strings.write_byte(&sb, ']')
-		return db_emit_structured_json(o, sb.buf[:], store_dir, &osink, stderr_w, alloc)
+		defer delete(json_bytes, alloc)
+		return db_emit_structured_json(o, json_bytes, store_dir, &osink, stderr_w, alloc)
 
 	case .Stat:
 		store, code, ok_s := db_open_store(vtable, "stat", stderr_w, alloc)
@@ -350,38 +316,13 @@ run_db :: proc(
 		}
 		defer stury.store_stat_destroy(&st)
 
-		sb := strings.builder_make(0, 256, alloc)
-		defer strings.builder_destroy(&sb)
-		if st.is_file {
-			f := &st.file
-			strings.write_string(&sb, `{"path":`)
-			write_json_escaped_string(&sb, f.path)
-			strings.write_string(&sb, `,"alias":`)
-			write_json_escaped_string(&sb, f.alias)
-			fmt.sbprintf(&sb, `,"file_id":%d,"gen":%d,"synced_gen":%d,"exported_gen":%d,"format":`,
-				f.file_id, f.generation, f.synced_gen, f.exported_gen)
-			write_json_escaped_string(&sb, db_format_name(f.origin_format))
-			strings.write_string(&sb, `,"mode":`)
-			write_json_escaped_string(&sb, db_mode_name(f.record_mode))
-			fmt.sbprintf(&sb, `,"rows":%d,"bytes":%d,"bstury_bytes":%d,"has_raw":%s,"tags":[`,
-				f.row_count, f.byte_size, f.bstury_size, "true" if f.has_raw else "false")
-			for tg, ti in f.tags {
-				if ti > 0 { strings.write_byte(&sb, ',') }
-				write_json_escaped_string(&sb, tg)
-			}
-			strings.write_string(&sb, `],"columns":[`)
-			for col, ci in f.columns {
-				if ci > 0 { strings.write_byte(&sb, ',') }
-				write_json_escaped_string(&sb, col)
-			}
-			strings.write_string(&sb, "]}")
-		} else {
-			strings.write_byte(&sb, '{')
-			fmt.sbprintf(&sb, `"manifest_gen":%d,"files":%d,"indexes":%d,"rows":%d,"bytes":%d,"bstury_bytes":%d,"raw_files":%d,"raw_cap_bytes":%d`,
-				st.manifest_gen, st.file_count, st.index_count, st.total_rows, st.total_bytes, st.total_bstury_bytes, st.raw_count, st.raw_cap_bytes)
-			strings.write_byte(&sb, '}')
+		json_bytes, jerr := stury.store_stat_json(&st, alloc)
+		if jerr != nil {
+			fmt.wprintln(stderr_w, "stury: db stat: out of memory")
+			return EXIT_RUNTIME
 		}
-		return db_emit_structured_json(o, sb.buf[:], store_dir, &osink, stderr_w, alloc)
+		defer delete(json_bytes, alloc)
+		return db_emit_structured_json(o, json_bytes, store_dir, &osink, stderr_w, alloc)
 
 	case .Compact:
 		store, code, ok_s := db_open_store(vtable, "compact", stderr_w, alloc)
@@ -832,33 +773,13 @@ run_db_index :: proc(
 		}
 		defer stury.store_destroy_index_entries(indexes, alloc)
 
-		sb := strings.builder_make(0, 256, alloc)
-		defer strings.builder_destroy(&sb)
-		strings.write_byte(&sb, '[')
-		for &ix, i in indexes {
-			if i > 0 { strings.write_byte(&sb, ',') }
-			file_path := ""
-			for &fe in store.manifest.files {
-				if fe.file_id == ix.file_id {
-					file_path = fe.path
-					break
-				}
-			}
-			strings.write_string(&sb, `{"name":`)
-			write_json_escaped_string(&sb, ix.name)
-			kind_name := "trigram" if ix.kind == .Trigram else "hash"
-			strings.write_string(&sb, `,"kind":`)
-			write_json_escaped_string(&sb, kind_name)
-			strings.write_string(&sb, `,"file":`)
-			write_json_escaped_string(&sb, file_path)
-			fmt.sbprintf(&sb, `,"file_id":%d,"path":`, ix.file_id)
-			write_json_escaped_string(&sb, ix.path_expr)
-			fmt.sbprintf(&sb, `,"unique":%s,"base_seg_gen":%d,"deltas":%d`,
-				"true" if ix.unique else "false", ix.base_seg_gen, len(ix.delta_segs))
-			strings.write_byte(&sb, '}')
+		json_bytes, jerr := stury.store_index_ls_json(&store, indexes, alloc)
+		if jerr != nil {
+			fmt.wprintln(stderr_w, "stury: db index ls: out of memory")
+			return EXIT_RUNTIME
 		}
-		strings.write_byte(&sb, ']')
-		return db_emit_structured_json(o, sb.buf[:], store_dir, osink, stderr_w, alloc)
+		defer delete(json_bytes, alloc)
+		return db_emit_structured_json(o, json_bytes, store_dir, osink, stderr_w, alloc)
 	}
 	return EXIT_USAGE
 }
@@ -1027,23 +948,11 @@ run_db_search :: proc(
 	}
 	defer stury.store_destroy_search_hits(hits, alloc)
 
-	sb := strings.builder_make(0, 256, alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '[')
-	for &h, i in hits {
-		if i > 0 { strings.write_byte(&sb, ',') }
-		strings.write_string(&sb, `{"path":`)
-		write_json_escaped_string(&sb, h.path)
-		strings.write_string(&sb, `,"alias":`)
-		write_json_escaped_string(&sb, h.alias)
-		fmt.sbprintf(&sb, `,"record_ref":%d,"field_path":`, h.record_ref)
-		write_json_escaped_string(&sb, h.field_path)
-		strings.write_string(&sb, `,"matched_kind":`)
-		write_json_escaped_string(&sb, h.matched_kind)
-		fmt.sbprintf(&sb, `,"score":%d,"snippet":`, h.score)
-		write_json_escaped_string(&sb, h.snippet)
-		strings.write_byte(&sb, '}')
+	json_bytes, jerr := stury.store_search_json(hits, alloc)
+	if jerr != nil {
+		fmt.wprintln(stderr_w, "stury: db search: out of memory")
+		return EXIT_RUNTIME
 	}
-	strings.write_byte(&sb, ']')
-	return db_emit_structured_json(o, sb.buf[:], store_dir, osink, stderr_w, alloc)
+	defer delete(json_bytes, alloc)
+	return db_emit_structured_json(o, json_bytes, store_dir, osink, stderr_w, alloc)
 }

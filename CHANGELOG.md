@@ -2,8 +2,10 @@
 
 ## 0.5.1 (2026-12-21)
 
-### Formats
+### Formats & Filestore (`stury db`)
 
+- Added **`stury db`**, a directory-backed indexed multi-format filestore (`.stdb/`) storing documents from all supported formats as canonical `.bstury` blobs with optional Zstd raw-source sidecars (`--keep-raw`/`--no-keep-raw`) for byte-verbatim `jq`/`sq` surgical edits.
+- Added file CRUD (`init`, `put`, `get`, `edit`, `rm`, `mv`, `ls`, `stat`, `compact`), incremental directory `sync` (with conflict guards and `-g`/`--glob` filtering) and `export --changed`, persistent incremental equality hash indexes (`index add|rm|ls`) accelerating cross-file SQL and `sq` joins in `db query`, and store-wide UTF-8 trigram fuzzy search (`db search`).
 - Added native Java `.properties` (`properties` / `props` / `java-properties`, `STURY_FORMAT_PROPERTIES = 28`) and data-only Lua 5.4 config tables (`lua` / `lua5.4` / `lua-config`, `STURY_FORMAT_LUA = 29`) across parsing, validation, formatting, querying, `typed`, `model`, `.bstury`, C API, CLI, Wasm probes, and lossless editing.
 
 ### `sq`, `~peg` & SQL
@@ -23,7 +25,7 @@
 ### CLI, C API & reliability
 
 - Added `stury help formats`, expanded `help jq` and `help sq`, split `check --help` examples, unified unknown-format error lists, auto-detected piped CSV, improved `--records` on JSON/YAML arrays (including `stury --sq 'check { ... }' --records` and `--quarantine` pass-through), detected macro-enabled `.xlsm` workbooks in `inspect`, and widened `check --canonical-jcs` trailing-whitespace hints (including `--report`).
-- Updated pretty-output amplification guards to emit 0 bytes to stdout when a single value or document exceeds the cap, added `sq` support to `stury serve`, tightened the C API `(NULL, 0)` contract (SQL empty input requires `STURY_FORMAT_UNKNOWN`), and refreshed `docs/capi.md` with release layout and linking details.
+- Updated pretty-output amplification guards to emit 0 bytes to stdout when a single value or document exceeds the cap, added `sq` support to `stury serve`, tightened the C API `(NULL, 0)` contract (SQL empty input requires `STURY_FORMAT_UNKNOWN`), added zero-copy **Arrow C Data & Stream Interface** export/import (`ArrowSchema`, `ArrowArray`, `ArrowArrayStream`, including `Utf8View` / `BinaryView`), incremental **`stury_partial_*`** chunked streaming with optional schema validation, **`stury_store_*`** filestore handles (in-memory and custom VFS callbacks), and refreshed `docs/capi.md` with release layout and linking details.
 - Fixed ownership, cancellation, thread-pool synchronization, and cross-format round-trip edge cases across YAML, MsgPack, ODS, HTML, XML, and Parquet.
 - Accelerated Parquet reading and writing with zero-copy selective footer parsing, zero-copy `validate`, reusable page decode scratch, single-run definition-level shortcuts, SIMD bit-unpacking, vectorized `DELTA_BINARY_PACKED` and `BYTE_STREAM_SPLIT` decoding, direct numeric predicate pushdown, single-pass UTF-8 plain byte-array decoding, and faster Snappy compression and decompression.
 

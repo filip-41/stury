@@ -70,7 +70,7 @@ sio_lock_file :: proc(lock_path: string, exclusive: bool, alloc: runtime.Allocat
 		windows.CloseHandle(h)
 		return {}, .IO_Failed
 	}
-	return tape.Store_Lock_Token{handle = uintptr(h), exclusive = exclusive}, .None
+	return tape.Store_Lock_Token{handle = u64(uintptr(h)), exclusive = exclusive}, .None
 }
 
 @(private)
@@ -78,7 +78,7 @@ sio_unlock_file :: proc(tok: tape.Store_Lock_Token) -> tape.Store_IO_Error {
 	if tok.handle == 0 {
 		return .None
 	}
-	h := windows.HANDLE(tok.handle)
+	h := windows.HANDLE(uintptr(tok.handle))
 	ov: windows.OVERLAPPED
 	_ = windows.UnlockFileEx(h, 0, 1, 0, &ov)
 	windows.CloseHandle(h)

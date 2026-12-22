@@ -93,7 +93,7 @@ def header_declared_symbols(header_path: pathlib.Path) -> set[str]:
     src = header_path.read_text(encoding="utf-8")
     src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
     src = re.sub(r"//.*", "", src)
-    syms = set(re.findall(r"(?<!\(\*)\b(stury_[a-z0-9_]+)\s*\(", src))
+    syms = set(re.findall(r"(?<!\(\*)\b(stury_[a-z0-9_]+)\s*\((?!\*)", src))
     if not syms:
         raise SystemExit(f"FAILED: no stury_* declarations parsed from {header_path}")
     return syms

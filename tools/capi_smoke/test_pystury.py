@@ -101,6 +101,72 @@ STURY_QUERY_SQ = 4
 
 STURY_EVAL_WHERE = 1 << 0
 
+STURY_ARROW_UTF8_VIEW = 1 << 0
+STURY_ARROW_BORROW_SRC = 1 << 1
+
+STURY_PARTIAL_INCOMPLETE = 0
+STURY_PARTIAL_COMPLETE = 1
+STURY_PARTIAL_ERROR = 2
+
+STURY_STORE_KEEP_RAW_AUTO = 0
+STURY_STORE_KEEP_RAW_ALWAYS = 1
+STURY_STORE_KEEP_RAW_NEVER = 2
+
+
+class ArrowSchema(ctypes.Structure):
+    pass
+
+
+ArrowSchema._fields_ = [
+    ("format", ctypes.c_char_p),
+    ("name", ctypes.c_char_p),
+    ("metadata", ctypes.c_char_p),
+    ("flags", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("children", ctypes.POINTER(ctypes.POINTER(ArrowSchema))),
+    ("dictionary", ctypes.POINTER(ArrowSchema)),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+class ArrowArray(ctypes.Structure):
+    pass
+
+
+ArrowArray._fields_ = [
+    ("length", ctypes.c_int64),
+    ("null_count", ctypes.c_int64),
+    ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+    ("children", ctypes.POINTER(ctypes.POINTER(ArrowArray))),
+    ("dictionary", ctypes.POINTER(ArrowArray)),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+class ArrowArrayStream(ctypes.Structure):
+    _fields_ = [
+        ("get_schema", ctypes.c_void_p),
+        ("get_next", ctypes.c_void_p),
+        ("get_last_error", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+class SturyPartialState(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+        ("consumed_bytes", ctypes.c_uint64),
+        ("open_path", ctypes.c_char_p),
+        ("open_path_len", ctypes.c_size_t),
+    ]
+
 
 class SturyErr(ctypes.Structure):
     _fields_ = [
@@ -240,6 +306,56 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_query_free.restype = None
     lib.stury_query_eval.argtypes = [vp, vp, cp, sz, u32, vp, EMIT_FN, vp]
     lib.stury_query_eval.restype = SturyErr
+
+    # Arrow C Data Interface & Stream Interface
+    lib.stury_doc_export_arrow.argtypes = [vp, vp, u32, ctypes.POINTER(ArrowSchema), ctypes.POINTER(ArrowArray)]
+    lib.stury_doc_export_arrow.restype = SturyErr
+    lib.stury_doc_export_arrow_stream.argtypes = [vp, vp, u32, ctypes.c_uint64, ctypes.POINTER(ArrowArrayStream)]
+    lib.stury_doc_export_arrow_stream.restype = SturyErr
+    lib.stury_arrow_stream_open.argtypes = [vp, cp, sz, u32, u32, vp, ctypes.POINTER(ArrowArrayStream)]
+    lib.stury_arrow_stream_open.restype = SturyErr
+    lib.stury_doc_from_arrow.argtypes = [vp, ctypes.POINTER(ArrowSchema), ctypes.POINTER(ArrowArray), ctypes.POINTER(vp)]
+    lib.stury_doc_from_arrow.restype = SturyErr
+    lib.stury_arrow_schema_release.argtypes = [ctypes.POINTER(ArrowSchema)]
+    lib.stury_arrow_schema_release.restype = None
+    lib.stury_arrow_array_release.argtypes = [ctypes.POINTER(ArrowArray)]
+    lib.stury_arrow_array_release.restype = None
+    lib.stury_arrow_stream_release.argtypes = [ctypes.POINTER(ArrowArrayStream)]
+    lib.stury_arrow_stream_release.restype = None
+
+    # Incremental partial streaming
+    lib.stury_partial_new.argtypes = [vp, u32, vp, vp, ctypes.POINTER(vp)]
+    lib.stury_partial_new.restype = SturyErr
+    lib.stury_partial_free.argtypes = [vp]
+    lib.stury_partial_free.restype = None
+    lib.stury_partial_feed.argtypes = [vp, vp, cp, sz, ctypes.c_bool, ctypes.POINTER(SturyPartialState)]
+    lib.stury_partial_feed.restype = SturyErr
+    lib.stury_partial_snapshot_json.argtypes = [vp, vp, ctypes.POINTER(u8p), ctypes.POINTER(sz)]
+    lib.stury_partial_snapshot_json.restype = SturyErr
+    lib.stury_partial_snapshot_doc.argtypes = [vp, vp, ctypes.POINTER(vp)]
+    lib.stury_partial_snapshot_doc.restype = SturyErr
+
+    # Filestore handles
+    lib.stury_store_open_memory.argtypes = [vp, ctypes.POINTER(vp)]
+    lib.stury_store_open_memory.restype = SturyErr
+    lib.stury_store_free.argtypes = [vp]
+    lib.stury_store_free.restype = None
+    lib.stury_store_put.argtypes = [vp, vp, cp, sz, cp, sz, u32, cp, u32, ctypes.POINTER(u32)]
+    lib.stury_store_put.restype = SturyErr
+    lib.stury_store_get.argtypes = [vp, vp, cp, sz, u32, ctypes.POINTER(u8p), ctypes.POINTER(sz)]
+    lib.stury_store_get.restype = SturyErr
+    lib.stury_store_edit.argtypes = [vp, vp, cp, sz, cp, sz, u32]
+    lib.stury_store_edit.restype = SturyErr
+    lib.stury_store_ls_json.argtypes = [vp, vp, cp, ctypes.POINTER(u8p), ctypes.POINTER(sz)]
+    lib.stury_store_ls_json.restype = SturyErr
+    lib.stury_store_stat_json.argtypes = [vp, vp, cp, ctypes.POINTER(u8p), ctypes.POINTER(sz)]
+    lib.stury_store_stat_json.restype = SturyErr
+    lib.stury_store_index_add.argtypes = [vp, vp, cp, cp, cp, ctypes.c_bool]
+    lib.stury_store_index_add.restype = SturyErr
+    lib.stury_store_search_json.argtypes = [vp, vp, cp, sz, u32, u32, ctypes.POINTER(u8p), ctypes.POINTER(sz)]
+    lib.stury_store_search_json.restype = SturyErr
+    lib.stury_store_query_json.argtypes = [vp, vp, cp, sz, u32, cp, ctypes.POINTER(u8p), ctypes.POINTER(sz)]
+    lib.stury_store_query_json.restype = SturyErr
 
     return lib
 
@@ -866,7 +982,69 @@ def run_smoke(lib_path: str) -> None:
         finally:
             lib.stury_query_free(sq_upd)
 
-        # 11. NULL arena rejection on output-allocating call
+        # 11. Arrow C Data Interface (standard + Utf8View round-trip), partial streaming, and filestore
+        assert ctypes.sizeof(ArrowSchema) == 72
+        assert ctypes.sizeof(ArrowArray) == 80
+        assert ctypes.sizeof(ArrowArrayStream) == 40
+        assert ctypes.sizeof(SturyPartialState) == 32
+
+        arrow_rows = b'[{"id":1,"txt":"hello world beyond twelve bytes"},{"id":2,"txt":"ok"}]'
+        adoc = ctypes.c_void_p()
+        assert lib.stury_build(arena, arrow_rows, len(arrow_rows), STURY_FORMAT_JSON, None, ctypes.byref(adoc)).code == STURY_OK
+        try:
+            a_sch = ArrowSchema()
+            a_arr = ArrowArray()
+            assert lib.stury_doc_export_arrow(arena, adoc, STURY_ARROW_UTF8_VIEW, ctypes.byref(a_sch), ctypes.byref(a_arr)).code == STURY_OK
+            try:
+                assert a_sch.format == b"+s" and a_sch.n_children == 2
+                assert a_sch.children[1].contents.format == b"vu"
+                assert a_arr.length == 2
+                imp = ctypes.c_void_p()
+                assert lib.stury_doc_from_arrow(arena, ctypes.byref(a_sch), ctypes.byref(a_arr), ctypes.byref(imp)).code == STURY_OK
+                try:
+                    assert lib.stury_write(arena, imp, STURY_FORMAT_JSON, None, ctypes.byref(out_p), ctypes.byref(out_len), None).code == STURY_OK
+                    assert ctypes.string_at(out_p, out_len.value) == arrow_rows
+                finally:
+                    lib.stury_doc_free(imp)
+            finally:
+                lib.stury_arrow_schema_release(ctypes.byref(a_sch))
+                lib.stury_arrow_array_release(ctypes.byref(a_arr))
+        finally:
+            lib.stury_doc_free(adoc)
+
+        # Partial streaming
+        ps = ctypes.c_void_p()
+        assert lib.stury_partial_new(arena, STURY_FORMAT_JSON, None, None, ctypes.byref(ps)).code == STURY_OK
+        try:
+            pst = SturyPartialState()
+            assert lib.stury_partial_feed(arena, ps, b'{"a":1,"b":"hi', 14, False, ctypes.byref(pst)).code == STURY_OK
+            assert pst.status == STURY_PARTIAL_INCOMPLETE
+            assert pst.open_path == b"/b"
+            assert lib.stury_partial_snapshot_json(arena, ps, ctypes.byref(out_p), ctypes.byref(out_len)).code == STURY_OK
+            assert ctypes.string_at(out_p, out_len.value) == b'{"a":1}'
+            assert lib.stury_partial_feed(arena, ps, b'"}', 2, True, ctypes.byref(pst)).code == STURY_OK
+            assert pst.status == STURY_PARTIAL_COMPLETE
+        finally:
+            lib.stury_partial_free(ps)
+
+        # Filestore
+        store = ctypes.c_void_p()
+        assert lib.stury_store_open_memory(arena, ctypes.byref(store)).code == STURY_OK
+        try:
+            u_in = b'[{"id":"u1","name":"Ada"},{"id":"u2","name":"Grace"}]'
+            fid = ctypes.c_uint32()
+            assert lib.stury_store_put(arena, store, b"users.json", 10, u_in, len(u_in), STURY_FORMAT_JSON, b"users", STURY_STORE_KEEP_RAW_AUTO, ctypes.byref(fid)).code == STURY_OK
+            assert fid.value > 0
+            assert lib.stury_store_index_add(arena, store, b"idx_id", b"users", b"id", True).code == STURY_OK
+            assert lib.stury_store_search_json(arena, store, b"Grace", 5, 10, 0, ctypes.byref(out_p), ctypes.byref(out_len)).code == STURY_OK
+            assert b"users.json" in ctypes.string_at(out_p, out_len.value)
+            q_sql = b"SELECT name FROM users WHERE id = 'u1'"
+            assert lib.stury_store_query_json(arena, store, q_sql, len(q_sql), STURY_QUERY_SQL, None, ctypes.byref(out_p), ctypes.byref(out_len)).code == STURY_OK
+            assert b'"Ada"' in ctypes.string_at(out_p, out_len.value)
+        finally:
+            lib.stury_store_free(store)
+
+        # 12. NULL arena rejection on output-allocating call
         err = _test_convert(lib, 
             None,
             json_bytes,

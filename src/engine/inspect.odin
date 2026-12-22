@@ -118,7 +118,7 @@ jb_field_opt_str :: proc(b: ^[dynamic]u8, first: ^bool, key: string, has: bool, 
 	return jb_json_string(b, val) if has else jb_str(b, "null")
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_field_i64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: i64) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_i64(b, val)
@@ -136,7 +136,7 @@ jb_field_u64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: u64) -> ru
 	return jb_u64(b, val)
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_field_bool :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: bool) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_bool(b, val)
@@ -157,7 +157,7 @@ jb_steps :: proc(b: ^[dynamic]u8, steps: []tape.Step) -> runtime.Allocator_Error
 	return jb_byte(b, ']')
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_field_str_array :: proc(b: ^[dynamic]u8, first: ^bool, key: string, items: []string) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	jb_byte(b, '[') or_return

@@ -34,6 +34,19 @@ STURY_API const stury_eval_opts_t *stury_abi_probe_eval_opts(const stury_eval_op
 STURY_API stury_emit_fn stury_abi_probe_emit(stury_emit_fn fn) { return fn; }
 STURY_API stury_query_lang_t stury_abi_probe_query_lang(stury_query_lang_t lang) { return lang; }
 STURY_API stury_source_resolve_fn stury_abi_probe_resolve(stury_source_resolve_fn fn) { return fn; }
+STURY_API const struct ArrowSchema *stury_abi_probe_arrow_schema(const struct ArrowSchema *p) { return p; }
+STURY_API const struct ArrowArray *stury_abi_probe_arrow_array(const struct ArrowArray *p) { return p; }
+STURY_API const struct ArrowArrayStream *stury_abi_probe_arrow_stream(const struct ArrowArrayStream *p) { return p; }
+STURY_API stury_arrow_flags_t stury_abi_probe_arrow_flags(stury_arrow_flags_t f) { return f; }
+STURY_API stury_partial_status_t stury_abi_probe_partial_status(stury_partial_status_t s) { return s; }
+STURY_API const stury_partial_state_t *stury_abi_probe_partial_state(const stury_partial_state_t *p) { return p; }
+STURY_API stury_store_io_err_t stury_abi_probe_store_io_err(stury_store_io_err_t e) { return e; }
+STURY_API stury_store_keep_raw_t stury_abi_probe_store_keep_raw(stury_store_keep_raw_t m) { return m; }
+STURY_API stury_store_search_flags_t stury_abi_probe_store_search_flags(stury_store_search_flags_t f) { return f; }
+STURY_API const stury_store_stat_t *stury_abi_probe_store_stat(const stury_store_stat_t *p) { return p; }
+STURY_API stury_store_alloc_fn stury_abi_probe_store_alloc_fn(stury_store_alloc_fn fn) { return fn; }
+STURY_API stury_store_dir_emit_fn stury_abi_probe_store_dir_emit_fn(stury_store_dir_emit_fn fn) { return fn; }
+STURY_API const stury_store_io_t *stury_abi_probe_store_io(const stury_store_io_t *p) { return p; }
 """
 
 

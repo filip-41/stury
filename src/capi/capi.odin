@@ -134,7 +134,7 @@ when size_of(rawptr) == 8 {
 }
 
 // Rejects signed-negative-to-size_t wraparound and lengths that cannot fit safely in Odin `int`.
-@(private = "file")
+@(private)
 MAX_C_LEN :: c.size_t(max(int) >> 1)
 
 @(private)
@@ -274,7 +274,7 @@ budget_from_c :: proc "contextless" (b: ^Budget) -> tape.Budget {
 	}
 }
 
-@(private = "file")
+@(private)
 arena_allocator :: #force_inline proc(a: ^Arena) -> runtime.Allocator {
 	return mem.dynamic_arena_allocator(&a.dyn)
 }

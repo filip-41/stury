@@ -62,6 +62,51 @@ load_run :: #force_no_inline proc(
 	return model.load_stream_one(mv, src, &FORMATS[S], out, sink, opts, walk_opts, allocator, H, walk, build_fb)
 }
 
+// Feeds window `src` starting at whole-stream byte offset `from` (with `last = true` on the final window)
+// into resumable partial stream `st` for JSON, JSONC, or JSON5 (`spec`).
+@(require_results)
+partial_feed :: #force_inline proc(
+	st: ^model.Partial_Stream($T), src: []u8, from: u64, last: bool, spec := Spec.Json,
+) -> model.Partial_Result {
+	if st == nil { return {status = .Error, err = model.Model_Error{kind = .Bad_Option, want = {text = "stream"}}} }
+	return partial_feed_raw(&st.core, src, from, last, spec)
+}
+
+@(private = "file")
+partial_feed_raw :: #force_inline proc(
+	st: ^model.Partial_Stream_Core, src: []u8, from: u64, last: bool, spec: Spec,
+) -> model.Partial_Result {
+	hook.probe_stack(hook.READ_STACK)
+	if st.opts.format != nil {
+		return model.partial_fail(st, model.Model_Error{kind = .Bad_Option, want = {text = "format"}})
+	}
+	refuse := st.opts.dups == .Default || st.opts.dups == .Refuse
+	switch spec {
+	case .Json:  return partial_feed_run(st, src, from, last, .Json, model.Partial_Refusing_Hook) if refuse else partial_feed_run(st, src, from, last, .Json, model.Partial_Stream_Hook)
+	case .Jsonc: return partial_feed_run(st, src, from, last, .Jsonc, model.Partial_Refusing_Hook) if refuse else partial_feed_run(st, src, from, last, .Jsonc, model.Partial_Stream_Hook)
+	case .Json5: return partial_feed_run(st, src, from, last, .Json5, model.Partial_Refusing_Hook) if refuse else partial_feed_run(st, src, from, last, .Json5, model.Partial_Stream_Hook)
+	}
+	return model.partial_fail(st, model.Model_Error{kind = .Bad_Option, want = {text = "spec"}})
+}
+
+@(private = "file")
+partial_feed_run :: #force_no_inline proc(
+	st: ^model.Partial_Stream_Core, src: []u8, from: u64, last: bool,
+	$S: Spec, $H: typeid,
+) -> model.Partial_Result {
+	walk_opts := Options{dups = st.opts.dups, budget = st.opts.budget, scratch = st.opts.scratch, pieces = &st.pieces}
+	build_fb :: proc(src: []u8, opts: Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+		return build_pieces(src, S, opts, a)
+	}
+	walk :: proc(src: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+			return model.loader_hook(h, s, t, number_value)
+		}
+		return piece_read(src, S, opts, h, regs, a, ctx, on)
+	}
+	return model.partial_feed_one(st, src, from, last, &FORMATS[S], walk_opts, H, walk, build_fb)
+}
+
 @(private = "file")
 check_dump_opts :: #force_inline proc "contextless" (wopts: Write_Options) -> Write_Error {
 	if wopts.non_finite {

@@ -152,6 +152,63 @@ static void test_abi_layout(void) {
     CHECK_EQ_U64(offsetof(stury_html_rewriter_opts_t, max_depth), 0);
     CHECK_EQ_U64(offsetof(stury_html_rewriter_opts_t, max_buffer_bytes), 8);
     CHECK_EQ_U64(offsetof(stury_html_rewriter_opts_t, max_memory), 16);
+
+    CHECK_EQ_U64(sizeof(struct ArrowSchema), 72);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, format), 0);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, name), 8);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, metadata), 16);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, flags), 24);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, n_children), 32);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, children), 40);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, dictionary), 48);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, release), 56);
+    CHECK_EQ_U64(offsetof(struct ArrowSchema, private_data), 64);
+
+    CHECK_EQ_U64(sizeof(struct ArrowArray), 80);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, length), 0);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, null_count), 8);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, offset), 16);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, n_buffers), 24);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, n_children), 32);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, buffers), 40);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, children), 48);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, dictionary), 56);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, release), 64);
+    CHECK_EQ_U64(offsetof(struct ArrowArray, private_data), 72);
+
+    CHECK_EQ_U64(sizeof(struct ArrowArrayStream), 40);
+    CHECK_EQ_U64(offsetof(struct ArrowArrayStream, get_schema), 0);
+    CHECK_EQ_U64(offsetof(struct ArrowArrayStream, get_next), 8);
+    CHECK_EQ_U64(offsetof(struct ArrowArrayStream, get_last_error), 16);
+    CHECK_EQ_U64(offsetof(struct ArrowArrayStream, release), 24);
+    CHECK_EQ_U64(offsetof(struct ArrowArrayStream, private_data), 32);
+
+    CHECK_EQ_U64(sizeof(stury_partial_state_t), 32);
+    CHECK_EQ_U64(offsetof(stury_partial_state_t, status), 0);
+    CHECK_EQ_U64(offsetof(stury_partial_state_t, _pad), 4);
+    CHECK_EQ_U64(offsetof(stury_partial_state_t, consumed_bytes), 8);
+    CHECK_EQ_U64(offsetof(stury_partial_state_t, open_path), 16);
+    CHECK_EQ_U64(offsetof(stury_partial_state_t, open_path_len), 24);
+
+    CHECK_EQ_U64(sizeof(stury_store_stat_t), 24);
+    CHECK_EQ_U64(offsetof(stury_store_stat_t, size), 0);
+    CHECK_EQ_U64(offsetof(stury_store_stat_t, mtime_ns), 8);
+    CHECK_EQ_U64(offsetof(stury_store_stat_t, is_dir), 16);
+    CHECK_EQ_U64(offsetof(stury_store_stat_t, exists), 17);
+
+    CHECK_EQ_U64(sizeof(stury_store_io_t), 96);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, ctx), 0);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, read_file), 8);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, write_new), 16);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, write_atomic), 24);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, remove_file), 32);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, list_dir), 40);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, stat_path), 48);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, mkdir_all), 56);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, lock_shared), 64);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, lock_exclusive), 72);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, unlock), 80);
+    CHECK_EQ_U64(offsetof(stury_store_io_t, destroy_ctx), 88);
 #endif
 
     CHECK_EQ_U64(sizeof(stury_format_t), 4);
@@ -2010,6 +2067,634 @@ static void test_null_zero_buffer_contract(void) {
     stury_arena_free(a);
 }
 
+/* -------------------------------------------------------------------------
+ * 14. Apache Arrow C Data Interface & C Stream Interface
+ * ------------------------------------------------------------------------- */
+static void test_arrow_c_data_interface(void) {
+    stury_arena_t *a = stury_arena_new();
+    CHECK(a != NULL);
+
+    /* 1. Owned export ("u" and "vu") survives freeing source doc & input buffer immediately. */
+    {
+        const char *lit =
+            "[{\"id\":1,\"short\":\"ada\",\"long\":\"this string is longer than twelve bytes\",\"ok\":true},"
+            "{\"id\":2,\"short\":null,\"long\":\"another string exceeding twelve bytes\",\"ok\":false}]";
+        size_t n = strlen(lit);
+        uint8_t *heap_src = (uint8_t *)malloc(n);
+        CHECK(heap_src != NULL);
+        memcpy(heap_src, lit, n);
+
+        stury_doc_t *doc = NULL;
+        CHECK_EQ_U64(stury_build(a, heap_src, n, STURY_FORMAT_JSON, NULL, &doc).code, STURY_OK);
+
+        struct ArrowSchema sch_u, sch_vu;
+        struct ArrowArray arr_u, arr_vu;
+        memset(&sch_u, 0, sizeof(sch_u));
+        memset(&arr_u, 0, sizeof(arr_u));
+        memset(&sch_vu, 0, sizeof(sch_vu));
+        memset(&arr_vu, 0, sizeof(arr_vu));
+
+        CHECK_EQ_U64(stury_doc_export_arrow(a, doc, 0, &sch_u, &arr_u).code, STURY_OK);
+        CHECK_EQ_U64(stury_doc_export_arrow(a, doc, STURY_ARROW_UTF8_VIEW, &sch_vu, &arr_vu).code, STURY_OK);
+
+        /* Free both doc and input buffer before inspecting/importing exported Arrow structs! */
+        stury_doc_free(doc);
+        free(heap_src);
+
+        /* Verify standard "u" export */
+        CHECK(strcmp(sch_u.format, "+s") == 0);
+        CHECK_EQ_U64((uint64_t)sch_u.n_children, 4u);
+        CHECK(strcmp(sch_u.children[1]->format, "u") == 0);
+        CHECK_EQ_U64((uint64_t)arr_u.length, 2u);
+        CHECK_EQ_U64((uint64_t)arr_u.children[1]->n_buffers, 3u);
+
+        /* Verify Utf8View "vu" export: n_buffers == 3 + k and mandatory int64_t[k] lengths buffer */
+        CHECK(strcmp(sch_vu.children[1]->format, "vu") == 0);
+        CHECK(strcmp(sch_vu.children[2]->format, "vu") == 0);
+        /* Column 1 ("short") has only <= 12 byte strings -> k = 0 -> n_buffers = 3 */
+        CHECK_EQ_U64((uint64_t)arr_vu.children[1]->n_buffers, 3u);
+        CHECK(arr_vu.children[1]->buffers[0] != NULL); /* 1 null */
+        CHECK(arr_vu.children[1]->buffers[2] != NULL); /* mandatory variadic lengths slot */
+        /* Column 2 ("long") has > 12 byte strings -> k = 1 -> n_buffers = 4 */
+        CHECK_EQ_U64((uint64_t)arr_vu.children[2]->n_buffers, 4u);
+        CHECK(arr_vu.children[2]->buffers[0] == NULL); /* 0 nulls */
+        {
+            const int64_t *vlens = (const int64_t *)arr_vu.children[2]->buffers[3];
+            CHECK(vlens != NULL && vlens[0] >= 70);
+        }
+
+        /* Round-trip import both "u" and "vu" back into stury_doc_t */
+        stury_doc_t *imp_u = NULL;
+        stury_doc_t *imp_vu = NULL;
+        CHECK_EQ_U64(stury_doc_from_arrow(a, &sch_u, &arr_u, &imp_u).code, STURY_OK);
+        CHECK_EQ_U64(stury_doc_from_arrow(a, &sch_vu, &arr_vu, &imp_vu).code, STURY_OK);
+
+        /* Out-of-order release: move child 2 out, release parent first, then release moved child */
+        {
+            struct ArrowSchema moved_s = *sch_vu.children[2];
+            struct ArrowArray moved_a = *arr_vu.children[2];
+            sch_vu.children[2]->release = NULL;
+            arr_vu.children[2]->release = NULL;
+            stury_arrow_schema_release(&sch_vu);
+            stury_arrow_array_release(&arr_vu);
+            CHECK(sch_vu.release == NULL && arr_vu.release == NULL);
+            CHECK(strcmp(moved_s.format, "vu") == 0);
+            CHECK_EQ_U64((uint64_t)moved_a.length, 2u);
+            stury_arrow_schema_release(&moved_s);
+            stury_arrow_array_release(&moved_a);
+        }
+        stury_arrow_schema_release(&sch_u);
+        stury_arrow_array_release(&arr_u);
+
+        uint8_t *j1 = NULL, *j2 = NULL;
+        size_t j1_len = 0, j2_len = 0;
+        CHECK_EQ_U64(stury_write(a, imp_u, STURY_FORMAT_JSON, NULL, &j1, &j1_len, NULL).code, STURY_OK);
+        CHECK_EQ_U64(stury_write(a, imp_vu, STURY_FORMAT_JSON, NULL, &j2, &j2_len, NULL).code, STURY_OK);
+        CHECK(bytes_eq(j1, j1_len, lit));
+        CHECK(bytes_eq(j2, j2_len, lit));
+
+        stury_doc_free(imp_u);
+        stury_doc_free(imp_vu);
+    }
+
+    /* 2. ArrowArrayStream from doc (batch_rows = 2) + Arrow IPC stream zero-copy borrow vs owned. */
+    {
+        const char *rows = "[{\"k\":1,\"v\":\"a\"},{\"k\":2,\"v\":\"b\"},{\"k\":3,\"v\":\"c\"}]";
+        stury_doc_t *doc = NULL;
+        CHECK_EQ_U64(stury_build(a, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, &doc).code, STURY_OK);
+
+        /* Export Arrow IPC bytes (uncompressed via stury_write uses LZ4; build doc stream with batch_rows=2) */
+        struct ArrowArrayStream stream;
+        memset(&stream, 0, sizeof(stream));
+        CHECK_EQ_U64(stury_doc_export_arrow_stream(a, doc, 0, 2, &stream).code, STURY_OK);
+
+        /* Free doc immediately — default owned stream must survive */
+        stury_doc_free(doc);
+
+        struct ArrowSchema ss;
+        memset(&ss, 0, sizeof(ss));
+        CHECK_EQ_U64((uint64_t)stream.get_schema(&stream, &ss), 0u);
+        CHECK_EQ_U64((uint64_t)ss.n_children, 2u);
+        stury_arrow_schema_release(&ss);
+
+        int64_t total_rows = 0;
+        int batches = 0;
+        for (;;) {
+            struct ArrowArray batch;
+            memset(&batch, 0, sizeof(batch));
+            CHECK_EQ_U64((uint64_t)stream.get_next(&stream, &batch), 0u);
+            if (batch.release == NULL) break;
+            total_rows += batch.length;
+            batches += 1;
+            stury_arrow_array_release(&batch);
+        }
+        CHECK_EQ_U64((uint64_t)batches, 2u);
+        CHECK_EQ_U64((uint64_t)total_rows, 3u);
+        CHECK(stream.get_last_error(&stream) == NULL);
+        stury_arrow_stream_release(&stream);
+        CHECK(stream.release == NULL);
+
+        /* Open stream directly from CSV and Arrow IPC */
+        const char *csv = "x,y\n10,alpha\n20,beta\n";
+        stury_build_opts_t bopts;
+        memset(&bopts, 0, sizeof(bopts));
+        bopts.flags = STURY_BUILD_INFER_TYPES;
+        CHECK_EQ_U64(stury_arrow_stream_open(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_CSV, STURY_ARROW_UTF8_VIEW, &bopts, &stream).code, STURY_OK);
+        struct ArrowArray csv_batch;
+        memset(&csv_batch, 0, sizeof(csv_batch));
+        CHECK_EQ_U64((uint64_t)stream.get_next(&stream, &csv_batch), 0u);
+        CHECK_EQ_U64((uint64_t)csv_batch.length, 2u);
+        stury_arrow_array_release(&csv_batch);
+        stury_arrow_stream_release(&stream);
+
+        /* Release stream BEFORE yielded batch for NDJSON opened with BORROW_SRC | UTF8_VIEW (no UAF under ASan!) */
+        {
+            const char *nd = "{\"k\":\"long-string-value-over-twelve-bytes-1\"}\n{\"k\":\"long-string-value-over-twelve-bytes-2\"}\n";
+            struct ArrowArrayStream nd_stream;
+            struct ArrowSchema nd_sch;
+            struct ArrowArray nd_batch;
+            memset(&nd_stream, 0, sizeof(nd_stream));
+            memset(&nd_sch, 0, sizeof(nd_sch));
+            memset(&nd_batch, 0, sizeof(nd_batch));
+            CHECK_EQ_U64(stury_arrow_stream_open(a, u8_ptr(nd), strlen(nd), STURY_FORMAT_JSON,
+                STURY_ARROW_BORROW_SRC | STURY_ARROW_UTF8_VIEW, NULL, &nd_stream).code, STURY_OK);
+            CHECK_EQ_U64((uint64_t)nd_stream.get_schema(&nd_stream, &nd_sch), 0u);
+            CHECK_EQ_U64((uint64_t)nd_stream.get_next(&nd_stream, &nd_batch), 0u);
+            CHECK(nd_batch.release != NULL);
+            /* Free stream BEFORE reading/importing nd_batch! */
+            stury_arrow_stream_release(&nd_stream);
+            stury_doc_t *nd_doc = NULL;
+            CHECK_EQ_U64(stury_doc_from_arrow(a, &nd_sch, &nd_batch, &nd_doc).code, STURY_OK);
+            uint8_t *nd_out = NULL;
+            size_t nd_out_len = 0;
+            CHECK_EQ_U64(stury_write(a, nd_doc, STURY_FORMAT_JSON, NULL, &nd_out, &nd_out_len, NULL).code, STURY_OK);
+            CHECK(bytes_contains(nd_out, nd_out_len, "long-string-value-over-twelve-bytes-2"));
+            stury_doc_free(nd_doc);
+            stury_arrow_schema_release(&nd_sch);
+            stury_arrow_array_release(&nd_batch);
+        }
+
+        /* Error checks */
+        CHECK_EQ_U64(stury_doc_export_arrow(a, NULL, 0, &ss, &csv_batch).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_arrow_stream_open(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_CSV, 0xFFu, NULL, &stream).code, STURY_ERR_INVALID_ARG);
+        stury_doc_t *bad_doc = NULL;
+        CHECK_EQ_U64(stury_doc_from_arrow(a, NULL, NULL, &bad_doc).code, STURY_ERR_INVALID_ARG);
+        stury_arrow_schema_release(NULL);
+        stury_arrow_array_release(NULL);
+        stury_arrow_stream_release(NULL);
+    }
+
+    stury_arena_free(a);
+}
+
+/* -------------------------------------------------------------------------
+ * 15. Incremental `stury_partial_*` streaming API
+ * ------------------------------------------------------------------------- */
+static void test_partial_streaming(void) {
+    stury_arena_t *a = stury_arena_new();
+    CHECK(a != NULL);
+
+    const char *schema_src =
+        "{\"type\":\"object\",\"required\":[\"user\",\"score\"],"
+        "\"properties\":{\"user\":{\"type\":\"object\",\"required\":[\"name\"],"
+        "\"properties\":{\"name\":{\"type\":\"string\"}}},\"score\":{\"type\":\"integer\",\"minimum\":0}}}";
+    stury_schema_t *sc = NULL;
+    CHECK_EQ_U64(stury_schema_compile(a, u8_ptr(schema_src), strlen(schema_src), STURY_SCHEMA_JSON, &sc).code, STURY_OK);
+
+    /* 1-byte streaming with open-spine schema validation + snapshots */
+    {
+        const char *full = "{\"user\":{\"name\":\"ada\"},\"score\":42}";
+        size_t full_len = strlen(full);
+        stury_partial_t *ps = NULL;
+        CHECK_EQ_U64(stury_partial_new(a, STURY_FORMAT_JSON, sc, NULL, &ps).code, STURY_OK);
+        CHECK(ps != NULL);
+
+        stury_partial_state_t st;
+        size_t i;
+        bool saw_open_user_name = false;
+        for (i = 0; i < full_len; i += 1) {
+            bool is_last = (i + 1 == full_len);
+            stury_err_t ferr = stury_partial_feed(a, ps, u8_ptr(full + i), 1, is_last, &st);
+            CHECK_EQ_U64(ferr.code, STURY_OK);
+            if (!is_last && st.open_path_len == 10 && memcmp(st.open_path, "/user/name", 10) == 0) {
+                saw_open_user_name = true;
+            }
+            if (i == 22) {
+                /* After `{"user":{"name":"ada"},` take JSON & owned doc snapshots */
+                uint8_t *sj = NULL;
+                size_t sj_len = 0;
+                CHECK_EQ_U64(stury_partial_snapshot_json(a, ps, &sj, &sj_len).code, STURY_OK);
+                CHECK(bytes_eq(sj, sj_len, "{\"user\":{\"name\":\"ada\"}}"));
+
+                stury_doc_t *sdoc = NULL;
+                CHECK_EQ_U64(stury_partial_snapshot_doc(a, ps, &sdoc).code, STURY_OK);
+                CHECK(sdoc != NULL);
+                uint8_t *wout = NULL;
+                size_t wlen = 0;
+                CHECK_EQ_U64(stury_write(a, sdoc, STURY_FORMAT_JSON, NULL, &wout, &wlen, NULL).code, STURY_OK);
+                CHECK(bytes_eq(wout, wlen, "{\"user\":{\"name\":\"ada\"}}"));
+                stury_doc_free(sdoc);
+            }
+        }
+        CHECK(saw_open_user_name);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_COMPLETE);
+        CHECK_EQ_U64(st.open_path_len, 0u);
+        /* Feeding after COMPLETE must be rejected without mutating status */
+        CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr(" "), 1, true, &st).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_COMPLETE);
+        stury_partial_free(ps);
+    }
+
+    /* Closed invalid root with is_last = false must fail immediately (not deferred) */
+    {
+        stury_partial_t *ps = NULL;
+        stury_partial_state_t st;
+        const char *closed_invalid = "{\"user\":{\"name\":\"ada\"}}";
+        CHECK_EQ_U64(stury_partial_new(a, STURY_FORMAT_JSON, sc, NULL, &ps).code, STURY_OK);
+        CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr(closed_invalid), strlen(closed_invalid), false, &st).code, STURY_ERR_SCHEMA_INVALID);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_ERROR);
+        stury_partial_free(ps);
+    }
+
+    /* Reallocation + parse error must clear cached snapshot so snapshot calls cannot UAF under ASan */
+    {
+        stury_partial_t *ps = NULL;
+        stury_partial_state_t st;
+        uint8_t *sj = NULL;
+        size_t sj_len = 0;
+        stury_doc_t *sdoc = NULL;
+        CHECK_EQ_U64(stury_partial_new(a, STURY_FORMAT_JSON, NULL, NULL, &ps).code, STURY_OK);
+        CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr("{\"a\":\"ok\","), 10, false, &st).code, STURY_OK);
+        CHECK_EQ_U64(stury_partial_snapshot_json(a, ps, &sj, &sj_len).code, STURY_OK);
+        CHECK(bytes_eq(sj, sj_len, "{\"a\":\"ok\"}"));
+        /* Force ps.buf reallocation with >4 KiB garbage that fails parsing */
+        {
+            char big_bad[4096];
+            memset(big_bad, ' ', sizeof(big_bad) - 1);
+            big_bad[sizeof(big_bad) - 1] = '@';
+            CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr(big_bad), sizeof(big_bad), false, &st).code, STURY_ERR_SYNTAX);
+            CHECK_EQ_U64(st.status, STURY_PARTIAL_ERROR);
+            CHECK_EQ_U64(stury_partial_snapshot_json(a, ps, &sj, &sj_len).code, STURY_ERR_INVALID_ARG);
+            CHECK_EQ_U64(stury_partial_snapshot_doc(a, ps, &sdoc).code, STURY_ERR_INVALID_ARG);
+            CHECK(sdoc == NULL);
+        }
+        stury_partial_free(ps);
+    }
+
+    /* Incomplete object under anyOf/enum defers whole-container combinators until close */
+    {
+        const char *enum_schema = "{\"enum\":[{\"k\":1,\"v\":\"yes\"},{\"k\":2,\"v\":\"no\"}]}";
+        stury_schema_t *esc = NULL;
+        stury_partial_t *ps = NULL;
+        stury_partial_state_t st;
+        CHECK_EQ_U64(stury_schema_compile(a, u8_ptr(enum_schema), strlen(enum_schema), STURY_SCHEMA_JSON, &esc).code, STURY_OK);
+        CHECK_EQ_U64(stury_partial_new(a, STURY_FORMAT_JSON, esc, NULL, &ps).code, STURY_OK);
+        CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr("{\"k\":1,"), 7, false, &st).code, STURY_OK);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_INCOMPLETE);
+        CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr("\"v\":\"yes\"}"), 10, true, &st).code, STURY_OK);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_COMPLETE);
+        stury_partial_free(ps);
+        stury_schema_free(esc);
+    }
+
+    /* Eager failure on closed nested object missing required field while root is still open */
+    {
+        stury_partial_t *ps = NULL;
+        stury_partial_state_t st;
+        const char *bad = "{\"user\":{},\"score\":";
+        CHECK_EQ_U64(stury_partial_new(a, STURY_FORMAT_JSON, sc, NULL, &ps).code, STURY_OK);
+        stury_err_t ferr = stury_partial_feed(a, ps, u8_ptr(bad), strlen(bad), false, &st);
+        CHECK_EQ_U64(ferr.code, STURY_ERR_SCHEMA_INVALID);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_ERROR);
+        stury_partial_free(ps);
+    }
+
+    /* Memory cap enforcement & unsupported format check */
+    {
+        stury_build_opts_t bopts;
+        memset(&bopts, 0, sizeof(bopts));
+        bopts.budget.memory = 8;
+        stury_partial_t *ps = NULL;
+        stury_partial_state_t st;
+        CHECK_EQ_U64(stury_partial_new(a, STURY_FORMAT_JSON, NULL, &bopts, &ps).code, STURY_OK);
+        CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr("{\"hello\":\"world\"}"), 17, false, &st).code, STURY_ERR_BUDGET);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_ERROR);
+        stury_partial_free(ps);
+
+        stury_partial_t *bad_ps = NULL;
+        CHECK_EQ_U64(stury_partial_new(a, STURY_FORMAT_PARQUET, NULL, NULL, &bad_ps).code, STURY_ERR_UNSUPPORTED);
+        CHECK(bad_ps == NULL);
+    }
+
+    /* Non-JSON piece-capable format: TOML */
+    {
+        stury_partial_t *ps = NULL;
+        stury_partial_state_t st;
+        CHECK_EQ_U64(stury_partial_new(a, STURY_FORMAT_TOML_1_1, NULL, NULL, &ps).code, STURY_OK);
+        CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr("a = 1\n"), 6, false, &st).code, STURY_OK);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_INCOMPLETE);
+        CHECK_EQ_U64(stury_partial_feed(a, ps, u8_ptr("b = \"ok\"\n"), 9, true, &st).code, STURY_OK);
+        CHECK_EQ_U64(st.status, STURY_PARTIAL_COMPLETE);
+        uint8_t *sj = NULL;
+        size_t sj_len = 0;
+        CHECK_EQ_U64(stury_partial_snapshot_json(a, ps, &sj, &sj_len).code, STURY_OK);
+        CHECK(bytes_eq(sj, sj_len, "{\"a\":1,\"b\":\"ok\"}"));
+        stury_partial_free(ps);
+    }
+
+    stury_schema_free(sc);
+    stury_arena_free(a);
+}
+
+/* -------------------------------------------------------------------------
+ * 16. `stury_store_*` filestore handles (memory + custom C callback VFS)
+ * ------------------------------------------------------------------------- */
+typedef struct c_vfs_entry {
+    char    *path;
+    uint8_t *data;
+    size_t   len;
+    bool     is_dir;
+} c_vfs_entry_t;
+
+typedef struct c_vfs {
+    c_vfs_entry_t *entries;
+    size_t         count;
+    size_t         cap;
+    int            destroy_calls;
+} c_vfs_t;
+
+static c_vfs_entry_t *c_vfs_find(c_vfs_t *v, const char *path, size_t len) {
+    size_t i;
+    for (i = 0; i < v->count; i += 1) {
+        if (strlen(v->entries[i].path) == len && memcmp(v->entries[i].path, path, len) == 0) {
+            return &v->entries[i];
+        }
+    }
+    return NULL;
+}
+
+static stury_store_io_err_t c_vfs_put_entry(c_vfs_t *v, const char *path, size_t plen, const uint8_t *data, size_t dlen, bool is_dir, bool overwrite) {
+    c_vfs_entry_t *existing = c_vfs_find(v, path, plen);
+    if (existing != NULL) {
+        if (is_dir) return existing->is_dir ? STURY_STORE_IO_OK : STURY_STORE_IO_NOT_DIR;
+        if (existing->is_dir) return STURY_STORE_IO_IS_DIR;
+        if (!overwrite) return STURY_STORE_IO_ALREADY_EXISTS;
+        uint8_t *cp = NULL;
+        if (dlen > 0) {
+            cp = (uint8_t *)malloc(dlen);
+            if (!cp) return STURY_STORE_IO_NO_MEMORY;
+            memcpy(cp, data, dlen);
+        }
+        free(existing->data);
+        existing->data = cp;
+        existing->len = dlen;
+        return STURY_STORE_IO_OK;
+    }
+    if (v->count == v->cap) {
+        size_t ncap = v->cap == 0 ? 16 : v->cap * 2;
+        c_vfs_entry_t *ne = (c_vfs_entry_t *)realloc(v->entries, ncap * sizeof(c_vfs_entry_t));
+        if (!ne) return STURY_STORE_IO_NO_MEMORY;
+        v->entries = ne;
+        v->cap = ncap;
+    }
+    char *pcp = (char *)malloc(plen + 1);
+    if (!pcp) return STURY_STORE_IO_NO_MEMORY;
+    if (plen > 0) memcpy(pcp, path, plen);
+    pcp[plen] = '\0';
+    uint8_t *dcp = NULL;
+    if (!is_dir && dlen > 0) {
+        dcp = (uint8_t *)malloc(dlen);
+        if (!dcp) { free(pcp); return STURY_STORE_IO_NO_MEMORY; }
+        memcpy(dcp, data, dlen);
+    }
+    v->entries[v->count].path = pcp;
+    v->entries[v->count].data = dcp;
+    v->entries[v->count].len = is_dir ? 0 : dlen;
+    v->entries[v->count].is_dir = is_dir;
+    v->count += 1;
+    return STURY_STORE_IO_OK;
+}
+
+static stury_store_io_err_t c_vfs_read(void *ctx, const char *rel, size_t rlen, stury_store_alloc_fn alloc_fn, void *alloc_ctx, uint8_t **out_data, size_t *out_len) {
+    c_vfs_entry_t *e = c_vfs_find((c_vfs_t *)ctx, rel, rlen);
+    if (!e) return STURY_STORE_IO_NOT_FOUND;
+    if (e->is_dir) return STURY_STORE_IO_IS_DIR;
+    *out_len = e->len;
+    if (e->len == 0) { *out_data = NULL; return STURY_STORE_IO_OK; }
+    uint8_t *dst = alloc_fn(alloc_ctx, e->len + 17); /* intentionally over-allocate to test exact-size bridge copy */
+    if (!dst) return STURY_STORE_IO_NO_MEMORY;
+    memcpy(dst, e->data, e->len);
+    *out_data = dst;
+    return STURY_STORE_IO_OK;
+}
+
+static stury_store_io_err_t c_vfs_write_new(void *ctx, const char *rel, size_t rlen, const uint8_t *data, size_t dlen) {
+    return c_vfs_put_entry((c_vfs_t *)ctx, rel, rlen, data, dlen, false, false);
+}
+
+static stury_store_io_err_t c_vfs_write_atomic(void *ctx, const char *rel, size_t rlen, const uint8_t *data, size_t dlen) {
+    return c_vfs_put_entry((c_vfs_t *)ctx, rel, rlen, data, dlen, false, true);
+}
+
+static stury_store_io_err_t c_vfs_remove(void *ctx, const char *rel, size_t rlen) {
+    c_vfs_t *v = (c_vfs_t *)ctx;
+    size_t i;
+    for (i = 0; i < v->count; i += 1) {
+        if (!v->entries[i].is_dir && strlen(v->entries[i].path) == rlen && memcmp(v->entries[i].path, rel, rlen) == 0) {
+            free(v->entries[i].path);
+            free(v->entries[i].data);
+            v->entries[i] = v->entries[v->count - 1];
+            v->count -= 1;
+            return STURY_STORE_IO_OK;
+        }
+    }
+    return STURY_STORE_IO_NOT_FOUND;
+}
+
+static stury_store_io_err_t c_vfs_list_dir(void *ctx, const char *rel, size_t rlen, stury_store_dir_emit_fn emit_fn, void *emit_ctx) {
+    c_vfs_t *v = (c_vfs_t *)ctx;
+    size_t i;
+    for (i = 0; i < v->count; i += 1) {
+        const char *p = v->entries[i].path;
+        size_t plen = strlen(p);
+        if (plen == 0) continue;
+        const char *rest = NULL;
+        if (rlen == 0) {
+            rest = p;
+        } else if (plen > rlen + 1 && memcmp(p, rel, rlen) == 0 && p[rlen] == '/') {
+            rest = p + rlen + 1;
+        } else {
+            continue;
+        }
+        if (strchr(rest, '/') != NULL) continue;
+        if (!emit_fn(emit_ctx, rest, strlen(rest), v->entries[i].is_dir)) {
+            return STURY_STORE_IO_NO_MEMORY;
+        }
+    }
+    return STURY_STORE_IO_OK;
+}
+
+static stury_store_io_err_t c_vfs_stat(void *ctx, const char *rel, size_t rlen, stury_store_stat_t *out) {
+    c_vfs_entry_t *e = c_vfs_find((c_vfs_t *)ctx, rel, rlen);
+    memset(out, 0, sizeof(*out));
+    if (e != NULL) {
+        out->exists = 1;
+        out->is_dir = e->is_dir ? 1 : 0;
+        out->size = (uint64_t)e->len;
+    }
+    return STURY_STORE_IO_OK;
+}
+
+static stury_store_io_err_t c_vfs_mkdir(void *ctx, const char *rel, size_t rlen) {
+    c_vfs_t *v = (c_vfs_t *)ctx;
+    stury_store_io_err_t e = c_vfs_put_entry(v, "", 0, NULL, 0, true, true);
+    if (e != STURY_STORE_IO_OK || rlen == 0) return e;
+    return c_vfs_put_entry(v, rel, rlen, NULL, 0, true, true);
+}
+
+static stury_store_io_err_t c_vfs_lock(void *ctx, uint64_t *out_handle) {
+    (void)ctx;
+    *out_handle = 1;
+    return STURY_STORE_IO_OK;
+}
+
+static stury_store_io_err_t c_vfs_unlock(void *ctx, uint64_t handle, uint8_t exclusive) {
+    (void)ctx; (void)handle; (void)exclusive;
+    return STURY_STORE_IO_OK;
+}
+
+static void c_vfs_destroy_cb(void *ctx) {
+    c_vfs_t *v = (c_vfs_t *)ctx;
+    v->destroy_calls += 1;
+}
+
+static void c_vfs_free_all(c_vfs_t *v) {
+    size_t i;
+    for (i = 0; i < v->count; i += 1) {
+        free(v->entries[i].path);
+        free(v->entries[i].data);
+    }
+    free(v->entries);
+    memset(v, 0, sizeof(*v));
+}
+
+static void test_store_capi(void) {
+    stury_arena_t *a = stury_arena_new();
+    CHECK(a != NULL);
+
+    /* 1. Built-in memory store: CRUD, jq/sq edit, hash index + SQL & sq joins, trigram search, compact */
+    {
+        stury_store_t *st = NULL;
+        CHECK_EQ_U64(stury_store_open_memory(a, &st).code, STURY_OK);
+        CHECK(st != NULL);
+
+        const char *users = "[{\"id\":\"u1\",\"name\":\"Ada Lovelace\",\"role\":\"eng\"},{\"id\":\"u2\",\"name\":\"Grace Hopper\",\"role\":\"adm\"}]";
+        const char *orders = "order_id,user_id,total\n10,u1,250\n11,u2,900\n";
+        uint32_t fid1 = 0, fid2 = 0;
+        CHECK_EQ_U64(stury_store_put(a, st, "users.json", 10, u8_ptr(users), strlen(users), STURY_FORMAT_JSON, "users", STURY_STORE_KEEP_RAW_AUTO, &fid1).code, STURY_OK);
+        CHECK_EQ_U64(stury_store_put(a, st, "orders.csv", 10, u8_ptr(orders), strlen(orders), STURY_FORMAT_CSV, "orders", STURY_STORE_KEEP_RAW_AUTO, &fid2).code, STURY_OK);
+        CHECK(fid1 > 0 && fid2 > 0 && fid1 != fid2);
+
+        CHECK_EQ_U64(stury_store_index_add(a, st, "idx_uid", "users", "id", true).code, STURY_OK);
+
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        CHECK_EQ_U64(stury_store_index_ls_json(a, st, &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"idx_uid\""));
+
+        /* SQL join using hash index */
+        const char *sql_q = "SELECT u.name, o.total FROM orders o JOIN users u ON o.user_id = u.id ORDER BY o.order_id";
+        CHECK_EQ_U64(stury_store_query_json(a, st, sql_q, strlen(sql_q), STURY_QUERY_SQL, NULL, &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"Ada Lovelace\""));
+        CHECK(bytes_contains(out, out_len, "\"Grace Hopper\""));
+
+        /* sq join query */
+        const char *sq_q = "for o in sources.orders { join u in sources.users on o.user_id == u.id; yield { who: u.name, total: o.total } }";
+        CHECK_EQ_U64(stury_store_query_json(a, st, sq_q, strlen(sq_q), STURY_QUERY_SQ, NULL, &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"Ada Lovelace\""));
+
+        /* jq query scoped to a single file */
+        const char *jq_q = ".[].name";
+        CHECK_EQ_U64(stury_store_query_json(a, st, jq_q, strlen(jq_q), STURY_QUERY_JQ, "users", &out, &out_len).code, STURY_OK);
+        CHECK(bytes_eq(out, out_len, "[\"Ada Lovelace\",\"Grace Hopper\"]"));
+
+        /* Trigram fuzzy search */
+        CHECK_EQ_U64(stury_store_search_json(a, st, "Hopper", 6, 5, 0, &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"users.json\""));
+
+        /* In-place jq edit & sq edit */
+        const char *jq_ed = ".[0].role = \"principal\"";
+        CHECK_EQ_U64(stury_store_edit(a, st, "users", 5, jq_ed, strlen(jq_ed), STURY_QUERY_JQ).code, STURY_OK);
+        const char *sq_ed = "update { set input[1].role = \"fellow\" }";
+        CHECK_EQ_U64(stury_store_edit(a, st, "users", 5, sq_ed, strlen(sq_ed), STURY_QUERY_SQ).code, STURY_OK);
+
+        CHECK_EQ_U64(stury_store_get(a, st, "users", 5, STURY_FORMAT_JSON, &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"principal\""));
+        CHECK(bytes_contains(out, out_len, "\"fellow\""));
+
+        /* ls, stat, mv, index_rm, compact, rm */
+        CHECK_EQ_U64(stury_store_ls_json(a, st, NULL, &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"users.json\""));
+        CHECK(bytes_contains(out, out_len, "\"mode\":\"tabular\""));
+        CHECK_EQ_U64(stury_store_stat_json(a, st, NULL, &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"files\":2"));
+        CHECK_EQ_U64(stury_store_stat_json(a, st, "users", &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"alias\":\"users\""));
+
+        CHECK_EQ_U64(stury_store_mv(a, st, "users", 5, "dir/users.json", 14, "people").code, STURY_OK);
+        CHECK_EQ_U64(stury_store_index_rm(a, st, "idx_uid").code, STURY_OK);
+        CHECK_EQ_U64(stury_store_compact(a, st).code, STURY_OK);
+        CHECK_EQ_U64(stury_store_rm(a, st, "people", 6).code, STURY_OK);
+
+        stury_store_free(st);
+    }
+
+    /* 2. Custom callback `stury_store_io_t` VFS: create, persist, reopen with create_if_missing=false */
+    {
+        c_vfs_t vfs;
+        memset(&vfs, 0, sizeof(vfs));
+        stury_store_io_t io;
+        memset(&io, 0, sizeof(io));
+        io.ctx = &vfs;
+        io.read_file = c_vfs_read;
+        io.write_new = c_vfs_write_new;
+        io.write_atomic = c_vfs_write_atomic;
+        io.remove_file = c_vfs_remove;
+        io.list_dir = c_vfs_list_dir;
+        io.stat_path = c_vfs_stat;
+        io.mkdir_all = c_vfs_mkdir;
+        io.lock_shared = c_vfs_lock;
+        io.lock_exclusive = c_vfs_lock;
+        io.unlock = c_vfs_unlock;
+        io.destroy_ctx = c_vfs_destroy_cb;
+
+        stury_store_t *st1 = NULL;
+        CHECK_EQ_U64(stury_store_open_io(a, &io, false, &st1).code, STURY_ERR_QUERY_RUNTIME);
+        CHECK(st1 == NULL);
+        CHECK_EQ_U64((uint64_t)vfs.destroy_calls, 0u); /* destroy_ctx not called on open failure */
+
+        CHECK_EQ_U64(stury_store_open_io(a, &io, true, &st1).code, STURY_OK);
+        const char *cfg = "host = \"vfs\"\nport = 8080\n";
+        CHECK_EQ_U64(stury_store_put(a, st1, "cfg.toml", 8, u8_ptr(cfg), strlen(cfg), STURY_FORMAT_TOML_1_1, "cfg", STURY_STORE_KEEP_RAW_ALWAYS, NULL).code, STURY_OK);
+        stury_store_free(st1);
+        CHECK_EQ_U64((uint64_t)vfs.destroy_calls, 1u);
+
+        /* Reopen existing store without create_if_missing and read back in JSON */
+        stury_store_t *st2 = NULL;
+        CHECK_EQ_U64(stury_store_open_io(a, &io, false, &st2).code, STURY_OK);
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        CHECK_EQ_U64(stury_store_get(a, st2, "cfg", 3, STURY_FORMAT_JSON, &out, &out_len).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"host\""));
+        CHECK(bytes_contains(out, out_len, "\"vfs\""));
+        stury_store_free(st2);
+        CHECK_EQ_U64((uint64_t)vfs.destroy_calls, 2u);
+        c_vfs_free_all(&vfs);
+    }
+
+    stury_arena_free(a);
+}
+
 int main(void) {
     test_abi_layout();
     test_arena_and_formats();
@@ -2025,6 +2710,9 @@ int main(void) {
     test_fmt_range();
     test_extended_api();
     test_null_zero_buffer_contract();
+    test_arrow_c_data_interface();
+    test_partial_streaming();
+    test_store_capi();
 
     if (g_failures > 0) {
         fprintf(stderr, "c_consumer_test: %d/%d checks FAILED\n", g_failures, g_checks);

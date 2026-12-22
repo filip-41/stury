@@ -36,7 +36,7 @@ Store_Dir_Entry :: struct {
 }
 
 Store_Lock_Token :: struct {
-	handle:    uintptr,
+	handle:    u64,
 	exclusive: bool,
 }
 

@@ -3,10 +3,17 @@ EXPORTS
   stury_arena_free
   stury_arena_new
   stury_arena_reset
+  stury_arrow_array_release
+  stury_arrow_schema_release
+  stury_arrow_stream_open
+  stury_arrow_stream_release
   stury_build
   stury_diff
+  stury_doc_export_arrow
+  stury_doc_export_arrow_stream
   stury_doc_facts
   stury_doc_free
+  stury_doc_from_arrow
   stury_doc_node_count
   stury_fmt_range
   stury_format_by_name
@@ -44,6 +51,11 @@ EXPORTS
   stury_overlay_free
   stury_overlay_new
   stury_overlay_set_json
+  stury_partial_feed
+  stury_partial_free
+  stury_partial_new
+  stury_partial_snapshot_doc
+  stury_partial_snapshot_json
   stury_query_compile
   stury_query_eval
   stury_query_free
@@ -52,6 +64,22 @@ EXPORTS
   stury_schema_diff
   stury_schema_free
   stury_schema_infer
+  stury_store_compact
+  stury_store_edit
+  stury_store_free
+  stury_store_get
+  stury_store_index_add
+  stury_store_index_ls_json
+  stury_store_index_rm
+  stury_store_ls_json
+  stury_store_mv
+  stury_store_open_io
+  stury_store_open_memory
+  stury_store_put
+  stury_store_query_json
+  stury_store_rm
+  stury_store_search_json
+  stury_store_stat_json
   stury_validate
   stury_version
   stury_write

@@ -88,7 +88,7 @@ sio_lock_file :: proc(lock_path: string, exclusive: bool, alloc: runtime.Allocat
 	op := FLOCK_EX if exclusive else FLOCK_SH
 	for {
 		if flock(c.int(fd), op) == 0 {
-			return tape.Store_Lock_Token{handle = uintptr(int(fd) + 1), exclusive = exclusive}, .None
+			return tape.Store_Lock_Token{handle = u64(int(fd) + 1), exclusive = exclusive}, .None
 		}
 		e := posix.errno()
 		if e == .EINTR {
