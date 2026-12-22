@@ -63,13 +63,16 @@ collect_obj_entries :: proc(
 	defer if err != nil {
 		destroy_obj_entries(entries[:], &by_key, alloc)
 		entries = nil
+		by_key = nil
+		has_dup = false
 	}
 	if obj == tape.NO_NODE || uint(obj) >= uint(len(doc.nodes)) {
 		return entries, by_key, false, nil
 	}
 	ch, p, cerr := tape.children(r, obj, alloc)
 	if cerr != nil {
-		return nil, nil, false, cerr
+		err = cerr
+		return
 	}
 	if p != .Found {
 		return entries, by_key, false, nil
@@ -98,7 +101,8 @@ collect_obj_entries :: proc(
 			idx      = i,
 		}); aerr != nil {
 			delete(key_copy, alloc)
-			return nil, nil, false, aerr
+			err = aerr
+			return
 		}
 	}
 	return entries, by_key, has_dup, nil
@@ -310,7 +314,8 @@ collect_attr_map :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runt
 		vv, vok, verr := decode_token_owned(doc, val_tok, alloc)
 		if verr != nil {
 			delete(nk, alloc)
-			return nil, verr
+			err = verr
+			return
 		}
 		if !vok {
 			delete(nk, alloc)
@@ -815,6 +820,8 @@ merge_keyed_arrays :: proc(
 		defer if err != nil {
 			free_keyed(items[:], &m, alloc)
 			items = nil
+			m = nil
+			ok = false
 		}
 		for el, i in elems {
 			k, has_k := decode_elem_key(doc, r, el, member, alloc) or_return
@@ -829,7 +836,8 @@ merge_keyed_arrays :: proc(
 			if _, aerr := append(&items, Keyed_Item{key = k, node = el, idx = i}); aerr != nil {
 				delete_key(&m, k)
 				delete(k, alloc)
-				return nil, nil, false, aerr
+				err = aerr
+				return
 			}
 		}
 		return items, m, true, nil

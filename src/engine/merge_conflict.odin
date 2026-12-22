@@ -556,9 +556,9 @@ splice_pinpoint_conflicts :: proc(
 
 		key_name := ""
 		key_owned: []u8
+		key_scratch: [128]u8 = ---
 		if has_key && key_node != tape.NO_NODE && uint(key_node) < uint(len(committed_doc.nodes)) {
-			scratch: [128]u8 = ---
-			s, own, st := tape.decode_text(committed_doc, committed_doc.nodes[key_node], scratch[:], alloc)
+			s, own, st := tape.decode_text(committed_doc, committed_doc.nodes[key_node], key_scratch[:], alloc)
 			if st == .Out_Of_Memory {
 				return nil, false, .Out_Of_Memory
 			}

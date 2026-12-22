@@ -789,8 +789,14 @@ merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, op
 		}
 	}
 
+	out_bytes: []u8
+	if len(out) > 0 {
+		out_bytes = out[:]
+	} else {
+		delete(out)
+	}
 	res = {
-		bytes     = out[:],
+		bytes     = out_bytes,
 		outcome   = .Conflict if any_conflict else .Clean,
 		conflicts = all_conflicts[:],
 		allocator = alloc,

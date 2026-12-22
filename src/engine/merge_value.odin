@@ -11,20 +11,20 @@ import "stury:lib/ops/edit"
 decode_bytes_owned :: proc(doc: ^tape.Document, t: tape.Token, alloc: runtime.Allocator) -> (b: []u8, ok: bool, err: runtime.Allocator_Error) {
 	scratch: [256]u8 = ---
 	text, owned, st := tape.decode_text(doc, t, scratch[:], alloc)
+	defer if owned != nil { delete(owned, alloc) }
 	if st == .Out_Of_Memory {
 		return nil, false, .Out_Of_Memory
 	}
 	if st != .Ok {
 		return nil, false, nil
 	}
-	if owned != nil {
-		if len(owned) == len(text) && raw_data(owned) == raw_data(text) {
-			return owned, true, nil
-		}
-		defer delete(owned, alloc)
-	}
 	if len(text) == 0 {
 		return nil, true, nil
+	}
+	if owned != nil && len(owned) == len(text) && raw_data(owned) == raw_data(text) {
+		res := owned
+		owned = nil
+		return res, true, nil
 	}
 	out := make([]u8, len(text), alloc) or_return
 	copy(out, text)

@@ -499,4 +499,37 @@ rewriter_ampersand_in_preceding_tag_chunk_invariance :: proc(t: ^testing.T) {
 			testing.expectf(t, strings.to_string(out) == c.want, "src=%q step=%d: got %q want %q", c.src, step, strings.to_string(out), c.want)
 		}
 	}
+
+	// Empty end tag (`</>`) inside a text run must keep one logical text node across all chunk sizes.
+	{
+		src := `<div><p>d</> p</p></div>`
+		want := `<div><p>[d p.</p></div>`
+		bytes := transmute([]u8)src
+		for step in ([]int{len(bytes), 1, 2, 3, 4, 7}) {
+			out := strings.builder_make()
+			defer strings.builder_destroy(&out)
+			rw, err := html.rewriter_new(rw_buf_sink, &out)
+			testing.expect_value(t, err.kind, html.Rewriter_Error_Kind.None)
+			defer html.rewriter_free(rw)
+
+			Txt_State :: struct { in_text: bool }
+			st: Txt_State
+			wrap_text :: proc(ctx: rawptr, tc: ^html.Rewriter_Text) -> bool {
+				s := (^Txt_State)(ctx)
+				is_first := !s.in_text
+				is_last := html.text_is_last(tc)
+				s.in_text = !is_last
+				if is_first { _ = html.text_before(tc, "[", false) }
+				if is_last { _ = html.text_after(tc, ".", false) }
+				return true
+			}
+			testing.expect_value(t, html.rewriter_on_text(rw, "div > p", wrap_text, &st).kind, html.Rewriter_Error_Kind.None)
+			for i := 0; i < len(bytes); i += step {
+				hi := min(i + step, len(bytes))
+				testing.expect_value(t, html.rewriter_write(rw, bytes[i:hi]).kind, html.Rewriter_Error_Kind.None)
+			}
+			testing.expect_value(t, html.rewriter_end(rw).kind, html.Rewriter_Error_Kind.None)
+			testing.expectf(t, strings.to_string(out) == want, "step=%d: got %q want %q", step, strings.to_string(out), want)
+		}
+	}
 }

@@ -631,7 +631,7 @@ merge_review_regressions :: proc(t: ^testing.T) {
 	// 12. Escaped >256B string merged from theirs has exact length (no trailing garbage bytes).
 	{
 		long_esc := strings.repeat("\\n", 150, alloc); defer delete(long_esc, alloc)
-		theirs_s := fmt.aprintf("{\n  \"a\": \"%s\"\n}\n", long_esc, allocator = alloc); defer delete(theirs_s, alloc)
+		theirs_s := fmt.aprintf("{{\n  \"a\": \"%s\"\n}}\n", long_esc, allocator = alloc); defer delete(theirs_s, alloc)
 		mr := engine.merge_bytes(tb("{\n  \"a\": \"x\"\n}\n"), tb("{\n  \"a\": \"x\"\n}\n"), tb(theirs_s), json.Spec.Json, {fallback_diff3 = true}, alloc)
 		defer engine.merge_result_destroy(&mr)
 		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Clean)
@@ -784,5 +784,67 @@ merge_review_regressions :: proc(t: ^testing.T) {
 		n := yaml.records_next(&rec, spans[:], alloc)
 		testing.expect_value(t, rec.err, nil)
 		testing.expect_value(t, n, 2)
+	}
+}
+
+@(test)
+merge_long_escaped_strings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	track: mem.Tracking_Allocator
+	alloc := tracking_init(&track)
+	defer tracking_done(t, &track)
+
+	// Decoded length (300 bytes) exceeds the 256-byte stack scratch buffer while raw encoded
+	// length (600 bytes) is strictly larger, exercising the heap-allocated copy path in
+	// `decode_bytes_owned`. All three sides differ so `merge_bytes` runs the full tree merge.
+	long_esc := strings.repeat("\\n", 300, alloc)
+	defer delete(long_esc, alloc)
+	want_decoded := strings.repeat("\n", 300, alloc)
+	defer delete(want_decoded, alloc)
+
+	// 1. Update an existing member and insert a new member with >256B escaped strings.
+	{
+		base := tb("{\n  \"k\": 1,\n  \"a\": \"x\"\n}\n")
+		ours := tb("{\n  \"k\": 2,\n  \"a\": \"x\"\n}\n")
+		theirs := strings.concatenate({"{\n  \"k\": 1,\n  \"a\": \"", long_esc, "\",\n  \"", long_esc, "\": \"", long_esc, "\"\n}\n"}, alloc)
+		defer delete(theirs, alloc)
+
+		mr := engine.merge_bytes(base, ours, tb(theirs), json.Spec.Json, {fallback_diff3 = false}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expectf(t, mr.outcome == .Clean, "outcome=%v err=%q bytes=%q", mr.outcome, mr.err_detail, string(mr.bytes))
+		testing.expect_value(t, len(mr.conflicts), 0)
+
+		doc, berr := engine.build(mr.bytes, json.Spec.Json, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		r := tape.Reader{doc = &doc}
+		a_node, a_p := tape.member(r, tape.ROOT, "a")
+		testing.expect_value(t, a_p, tape.Presence.Found)
+		scratch: [64]u8 = ---
+		a_text, a_own, a_st := tape.decode_text(&doc, a_node, scratch[:], alloc)
+		defer if a_own != nil { delete(a_own, alloc) }
+		testing.expect_value(t, a_st, tape.Text_Decode_Status.Ok)
+		testing.expect_value(t, a_text, want_decoded)
+
+		ek_node, ek_p := tape.member(r, tape.ROOT, want_decoded)
+		testing.expect_value(t, ek_p, tape.Presence.Found)
+		ek_text, ek_own, ek_st := tape.decode_text(&doc, ek_node, scratch[:], alloc)
+		defer if ek_own != nil { delete(ek_own, alloc) }
+		testing.expect_value(t, ek_st, tape.Text_Decode_Status.Ok)
+		testing.expect_value(t, ek_text, want_decoded)
+	}
+
+	// 2. Pinpoint conflict on a member with a short escaped key (uses stack scratch in splicer).
+	{
+		base := tb("{\n  \"a\\nb\": 1,\n  \"keep\": 0\n}\n")
+		ours := tb("{\n  \"a\\nb\": 2,\n  \"keep\": 0\n}\n")
+		theirs := tb("{\n  \"a\\nb\": 3,\n  \"keep\": 9\n}\n")
+		mr := engine.merge_bytes(base, ours, theirs, json.Spec.Json, {fallback_diff3 = true}, alloc)
+		defer engine.merge_result_destroy(&mr)
+		testing.expect_value(t, mr.outcome, engine.Merge_Outcome.Conflict)
+		s := string(mr.bytes)
+		testing.expect(t, strings.contains(s, "<<<<<<<") && strings.contains(s, ">>>>>>>"), s)
+		testing.expect(t, strings.contains(s, `"keep": 9`), s)
 	}
 }

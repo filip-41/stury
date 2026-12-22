@@ -608,14 +608,11 @@ rw_handle_text :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 		return .Next
 	}
 	top := &r.stack[len(r.stack) - 1]
-	// Text flushed at a streaming chunk pause (before EOF) may continue in the next `write()` call.
-	is_last := r.ended || !r.stream.paused
-	if is_last {
-		top.flags -= {.In_Text_Run}
-	} else {
-		top.flags += {.In_Text_Run}
-	}
-	if !rw_dispatch_text(r, top.active_text_handlers[:], raw, is_last) {
+	// Always keep the text run open until a non-text token or EOF calls `rw_finish_text_run`,
+	// so consecutive flushes across chunk pauses, `</>` parse errors, or CDATA boundaries
+	// deliver a single logical text node regardless of chunking.
+	top.flags += {.In_Text_Run}
+	if !rw_dispatch_text(r, top.active_text_handlers[:], raw, false) {
 		return .Stop
 	}
 	return .Next
