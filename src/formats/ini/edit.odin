@@ -52,6 +52,100 @@ Ini_Edit_Cx :: struct {
 	spec:         Spec,
 	opts:         edit.Options,
 	nonmonotonic: bool,
+	eof_raw_bs:   bool,
+}
+
+@(private = "file")
+Ini_Tail_Fix :: struct {
+	need_space: bool,
+	need_eol:   bool,
+	extra_eols: int,
+}
+
+// Computes trailing-line fixes needed before emitting a new line after source offset `pos`
+// (given all in-place non-move splices already in `splices`), handling:
+// - unquoted values ending in literal `\` at `pos` (need `' '` before EOL so `\` stays literal),
+// - unquoted open `\<eol>` continuations at `pos` (need 1 extra EOL, or 2 for bare `\r` with `\n` EOL),
+// - value replacements/deletions that stripped a trailing EOL at `pos` (need `eol` even though `src[pos-1]` is EOL).
+@(private = "file")
+ini_tail_fix :: proc "contextless" (
+	doc: ^tape.Document,
+	splices: []edit.Splice,
+	pos, bom_len: u64,
+	eol: string,
+	raw_bs_at_pos: bool,
+) -> (fix: Ini_Tail_Fix) #no_bounds_check {
+	src := doc.src
+	if pos <= bom_len || pos > u64(len(src)) {
+		return {}
+	}
+	eff := pos
+	for _ in 0 ..< len(splices) {
+		found_del := false
+		for sp in splices {
+			if len(sp.moves) > 0 || sp.lo >= sp.hi || sp.hi != eff {
+				continue
+			}
+			if len(sp.text) > 0 {
+				last_b := sp.text[len(sp.text) - 1]
+				if last_b != '\n' && last_b != '\r' {
+					if src[pos - 1] == '\n' || src[pos - 1] == '\r' {
+						fix.need_eol = true
+					}
+					if last_b == '\\' && raw_bs_at_pos {
+						fix.need_space = true
+					}
+				}
+				return fix
+			}
+			eff = sp.lo
+			found_del = true
+			break
+		}
+		if !found_del || eff <= bom_len {
+			break
+		}
+	}
+	if eff <= bom_len {
+		return {}
+	}
+	if eff < pos && (src[pos - 1] == '\n' || src[pos - 1] == '\r') && src[eff - 1] != '\n' && src[eff - 1] != '\r' {
+		fix.need_eol = true
+	}
+	#reverse for nd in doc.nodes {
+		if nd.kind == .String && nd.role == .Value && (nd.spelling & tape.SPELLING_QUOTED) == 0 && nd.n > 0 && nd.lo + u64(nd.n) == eff {
+			raw := src[nd.lo:eff]
+			rn := len(raw)
+			if raw[rn - 1] == '\\' {
+				fix.need_space = true
+			} else if rn >= 2 && raw[rn - 1] == '\n' {
+				if raw[rn - 2] == '\\' || (rn >= 3 && raw[rn - 2] == '\r' && raw[rn - 3] == '\\') {
+					fix.extra_eols = 1
+				}
+			} else if rn >= 2 && raw[rn - 1] == '\r' && raw[rn - 2] == '\\' {
+				fix.extra_eols = 2 if (len(eol) > 0 && eol[0] == '\n') else 1
+			}
+			break
+		}
+	}
+	return fix
+}
+
+// Extracts root head-comment point splices at `at` into `out` so a move block starting at `at`
+// does not absorb root leading comments into its first moved item.
+@(private = "file")
+extract_root_head_splices :: proc(splices: ^[dynamic]edit.Splice, at: u64, out: ^[dynamic]u8) -> runtime.Allocator_Error {
+	w := 0
+	for sp in splices^ {
+		if sp.lo == at && sp.hi == at && sp.base_node == tape.ROOT && len(sp.moves) == 0 && .End_Insert not_in sp.flags {
+			append(out, ..sp.text) or_return
+			continue
+		}
+		splices^[w] = sp
+		w += 1
+	}
+	resize(splices, w)
+	return nil
 }
 
 @(private = "file")
@@ -545,6 +639,20 @@ emit_container_splices :: proc(
 		}
 	}
 
+	if is_root && len(sec_slots) > 1 {
+		sec_seen := make(map[string]struct{}, len(sec_slots), scratch) or_return
+		for m in members {
+			is_sec := (edit.node_kind(ov, m.handle) == .Object) if m.is_inserted else (m.base_idx >= 0 && m.base_idx < len(base_list) && base_list[m.base_idx].is_obj)
+			if !is_sec {
+				continue
+			}
+			if m.key in sec_seen {
+				return false, edit.refuse(.Unspellable_Value, "duplicate INI section name")
+			}
+			sec_seen[m.key] = {}
+		}
+	}
+
 	if is_root && (sec_need_move || len(sec_slots) > 0) {
 		for bm, idx in base_list {
 			if bm.is_obj && (!survived[idx] || sec_need_move) {
@@ -738,7 +846,8 @@ emit_container_splices :: proc(
 					}
 				}
 				// Emit value replacement before inline comment splices so equal-offset empty-value EOF splices order value first.
-				if child.state == .Replaced || (child.has_edits && len(child.facts) == 0) {
+				has_val_edit := child.state == .Replaced || (child.has_edits && len(child.facts) == 0)
+				if has_val_edit {
 					vbuf := make([dynamic]u8, scratch)
 					is_sc := ini_spell_scalar(ov, m.handle, spec, budget, &vbuf, scratch) or_return
 					if !is_sc {
@@ -752,6 +861,14 @@ emit_container_splices :: proc(
 						subtree_only = false
 					}
 					is_quoted := len(vbuf) >= 2 && ((vbuf[0] == '"' && vbuf[len(vbuf) - 1] == '"') || (vbuf[0] == '\'' && vbuf[len(vbuf) - 1] == '\''))
+					if !is_quoted && len(vbuf) > 0 && vbuf[len(vbuf) - 1] == '\\' {
+						if val_hi < u64(len(doc.src)) && (doc.src[val_hi] == '\n' || doc.src[val_hi] == '\r') {
+							append(&vbuf, ' ') or_return
+							subtree_only = false
+						} else if val_hi == u64(len(doc.src)) {
+							cx.eof_raw_bs = true
+						}
+					}
 					if !is_quoted && val_hi < u64(len(doc.src)) && (doc.src[val_hi] == '#' || doc.src[val_hi] == ';') && len(vbuf) > 0 {
 						append(&vbuf, ' ') or_return
 						subtree_only = false
@@ -773,8 +890,24 @@ emit_container_splices :: proc(
 				if len(child.facts) > 0 {
 					kt := doc.nodes[bm.kn]
 					vt := doc.nodes[bm.vn]
-					_, val_hi := ini_value_span(doc.src, vt)
+					val_lo, val_hi := ini_value_span(doc.src, vt)
+					pre_n := len(splices^)
 					edit.emit_line_comment_splices(doc, bm.vn, child.facts[:], kt.lo, val_hi, false, eol, INI_COMMENT_SPEC, splices, scratch) or_return
+					// Keep one space when deleting an inline comment after an unquoted value ending in `\` so `\` cannot turn into a line continuation.
+					if !has_val_edit && vt.kind == .String && (vt.spelling & tape.SPELLING_QUOTED) == 0 && val_hi > val_lo && doc.src[val_hi - 1] == '\\' {
+						for &sp in splices^[pre_n:] {
+							if len(sp.moves) == 0 && len(sp.text) == 0 && sp.lo == val_hi && sp.hi > val_hi + 1 && config.is_hws(doc.src[val_hi]) {
+								sp.lo = val_hi + 1
+							}
+						}
+					}
+					if val_hi == u64(len(doc.src)) {
+						for f in child.facts {
+							if f.kind == .Comment_Inline && !f.deleted && len(f.values) > 0 {
+								cx.eof_raw_bs = false
+							}
+						}
+					}
 				}
 			}
 		}
@@ -782,7 +915,50 @@ emit_container_splices :: proc(
 
 	// Emit scalar deletions / move-reorder, and section deletions / move-reorder.
 	if scalar_need_move && len(scalar_items) > 0 {
-		edit.emit_line_reorder_moves(doc.src, scalar_items[:], scalar_slots[:], ins_scalar_texts[:], eol, base_container, last_scalar_bm >= 0 && survived[last_scalar_bm], splices, scratch, base_to_scalar) or_return
+		move_hi := scalar_items[len(scalar_items) - 1].hi
+		if last_scalar_bm >= 0 && survived[last_scalar_bm] && move_hi == u64(len(doc.src)) {
+			last_slot := -1
+			for sr, si in scalar_slots {
+				if !sr.is_ins && sr.base_idx == last_scalar_bm {
+					last_slot = si
+					break
+				}
+			}
+			if last_slot >= 0 && last_slot + 1 < len(scalar_slots) {
+				has_point_eof := false
+				for sp in splices^ {
+					if sp.lo == move_hi && sp.hi == move_hi && len(sp.moves) == 0 && len(sp.text) > 0 && .End_Insert not_in sp.flags {
+						has_point_eof = true
+						break
+					}
+				}
+				if has_point_eof {
+					if cx.eof_raw_bs {
+						edit.push_splice(splices, move_hi, move_hi, transmute([]u8)string(" "), base_list[last_scalar_bm].vn) or_return
+					}
+				} else {
+					tfix := ini_tail_fix(doc, splices^[:], move_hi, bom_len, eol, cx.eof_raw_bs)
+					if tfix.need_space {
+						edit.push_splice(splices, move_hi, move_hi, transmute([]u8)string(" "), base_list[last_scalar_bm].vn) or_return
+					}
+					move_eols := tfix.extra_eols + (1 if tfix.need_eol else 0)
+					if move_eols > 0 {
+						eol_buf := make([dynamic]u8, 0, move_eols * len(eol), scratch) or_return
+						for _ in 0 ..< move_eols {
+							append(&eol_buf, eol) or_return
+						}
+						ins_i := len(ins_scalar_texts)
+						append(&ins_scalar_texts, eol_buf[:]) or_return
+						inject_at(&scalar_slots, last_slot + 1, edit.Move_Slot{is_ins = true, ins_idx = ins_i}) or_return
+					}
+				}
+			}
+		}
+		lead_buf := make([dynamic]u8, scratch)
+		if is_root {
+			extract_root_head_splices(splices, scalar_items[0].lo, &lead_buf) or_return
+		}
+		edit.emit_line_reorder_moves(doc.src, scalar_items[:], scalar_slots[:], ins_scalar_texts[:], eol, base_container, last_scalar_bm >= 0 && survived[last_scalar_bm], splices, scratch, base_to_scalar, leading_text = lead_buf[:]) or_return
 		clear(&insert_buf)
 	} else {
 		for bm, idx in base_list {
@@ -805,8 +981,17 @@ emit_container_splices :: proc(
 		if last_sec_bm >= 0 && survived[last_sec_bm] {
 			has_eof = edit.extract_point_splices_suffix(splices, move_hi, &eof_buf) or_return
 		}
+		last_sec_fix: Ini_Tail_Fix
+		if last_sec_bm >= 0 && survived[last_sec_bm] && move_hi == u64(len(doc.src)) && !has_eof {
+			last_sec_fix = ini_tail_fix(doc, splices^[:], move_hi, bom_len, eol, cx.eof_raw_bs)
+		}
 
-		moves := make([dynamic]edit.Move, 0, len(sec_slots) * 3 + 3, scratch)
+		moves := make([dynamic]edit.Move, 0, len(sec_slots) * 3 + 4, scratch)
+		lead_buf := make([dynamic]u8, scratch)
+		extract_root_head_splices(splices, sec_items[0].head_lo, &lead_buf) or_return
+		if len(lead_buf) > 0 {
+			append(&moves, edit.Move{text = lead_buf[:], written = true}) or_return
+		}
 
 		// Prepend root scalar insertions whenever `ins_pos` equals `sec_items[0].head_lo` so
 		// `apply_move_splices` (`lo < s.hi`) does not absorb them into the first moved `[section]`.
@@ -842,12 +1027,32 @@ emit_container_splices :: proc(
 				si_idx := base_to_sec[sr.base_idx]
 				it := &sec_items[si_idx]
 				append(&moves, edit.Move{lo = it.head_lo, hi = it.body_hi}) or_return
-				sec_eof := si_idx == len(sec_items) - 1 && has_eof
+				is_last_sec := si_idx == len(sec_items) - 1
+				sec_eof := is_last_sec && has_eof
 				if sec_eof {
 					append(&moves, edit.Move{text = eof_buf[:], written = true}) or_return
 				}
 				end_b := eof_buf[len(eof_buf) - 1] if sec_eof else (doc.src[it.body_hi - 1] if it.body_hi > it.head_lo else u8('\n'))
 				ended_nl := end_b == '\n' || end_b == '\r'
+				followed := len(it.tail_append) > 0 || pos + 1 < len(sec_slots)
+				if is_last_sec && followed {
+					if sec_eof {
+						if !ended_nl && end_b == '\\' && cx.eof_raw_bs {
+							append(&moves, edit.Move{text = transmute([]u8)string(" "), written = true}) or_return
+						}
+					} else {
+						if last_sec_fix.need_space {
+							append(&moves, edit.Move{text = transmute([]u8)string(" "), written = true}) or_return
+							ended_nl = false
+						}
+						if last_sec_fix.need_eol {
+							ended_nl = false
+						}
+						for _ in 0 ..< last_sec_fix.extra_eols {
+							append(&moves, edit.Move{text = transmute([]u8)eol, written = true}) or_return
+						}
+					}
+				}
 				if len(it.tail_append) > 0 {
 					if !ended_nl {
 						append(&moves, edit.Move{text = transmute([]u8)eol, written = true}) or_return
@@ -888,46 +1093,41 @@ emit_container_splices :: proc(
 		}
 	}
 
+	eof := u64(len(doc.src))
 	if len(insert_buf) > 0 {
-		full_ins := make([dynamic]u8, scratch)
-		if edit.need_leading_eol(doc.src, splices^[:], ins_pos, bom_len) {
-			append(&full_ins, eol) or_return
-		}
-		append(&full_ins, ..insert_buf[:]) or_return
-		if is_root && ins_before_section {
-			append(&full_ins, eol) or_return
-		}
 		if out_tail_append != nil {
-			append(out_tail_append, ..full_ins[:]) or_return
+			append(out_tail_append, ..insert_buf[:]) or_return
+		} else if ins_pos == eof && !(is_root && ins_before_section) {
+			// Defer leading EOL / continuation termination to `ini_struct_emit`'s EOF consolidation.
+			edit.push_splice(splices, eof, eof, insert_buf[:], end_insert = true) or_return
 		} else {
-			edit.push_splice(splices, ins_pos, ins_pos, full_ins[:], end_insert = ins_pos == u64(len(doc.src))) or_return
+			full_ins := make([dynamic]u8, scratch)
+			if edit.need_leading_eol(doc.src, splices^[:], ins_pos, bom_len) {
+				append(&full_ins, eol) or_return
+			}
+			append(&full_ins, ..insert_buf[:]) or_return
+			if is_root && ins_before_section {
+				append(&full_ins, eol) or_return
+			}
+			edit.push_splice(splices, ins_pos, ins_pos, full_ins[:], end_insert = ins_pos == eof) or_return
 		}
 	}
 	if len(section_buf) > 0 {
-		eof := u64(len(doc.src))
 		sec_ins_pos := max(earliest_comment_line(doc, tape.ROOT, .Comment_Foot, eof), bom_len)
-		full_sec := make([dynamic]u8, scratch)
-		scalar_at_eof := len(insert_buf) > 0 && ins_pos == eof && !ins_before_section
-		eof_nl := false
-		for sp in splices^ {
-			if .End_Insert in sp.flags && sp.lo == eof && len(sp.text) > 0 {
-				b := sp.text[len(sp.text) - 1]
-				if b == '\n' || b == '\r' {
-					eof_nl = true
-					break
+		if sec_ins_pos == eof {
+			// Defer leading EOL / continuation termination to `ini_struct_emit`'s EOF consolidation.
+			edit.push_splice(splices, eof, eof, section_buf[:], end_insert = true) or_return
+		} else {
+			full_sec := make([dynamic]u8, scratch)
+			if edit.need_leading_eol(doc.src, splices^[:], sec_ins_pos, bom_len) {
+				if section_buf[0] != '\n' && section_buf[0] != '\r' {
+					append(&full_sec, eol) or_return
 				}
 			}
-		}
-		if !eof_nl && (scalar_at_eof || edit.need_leading_eol(doc.src, splices^[:], sec_ins_pos, bom_len)) {
-			if section_buf[0] != '\n' && section_buf[0] != '\r' {
-				append(&full_sec, eol) or_return
-			}
-		}
-		append(&full_sec, ..section_buf[:]) or_return
-		if sec_ins_pos < eof {
+			append(&full_sec, ..section_buf[:]) or_return
 			append(&full_sec, eol) or_return
+			edit.push_splice(splices, sec_ins_pos, sec_ins_pos, full_sec[:]) or_return
 		}
-		edit.push_splice(splices, sec_ins_pos, sec_ins_pos, full_sec[:], end_insert = sec_ins_pos == eof) or_return
 	}
 
 	return false, nil
@@ -977,6 +1177,72 @@ ini_struct_emit :: proc(
 	need_full := emit_container_splices(cx, ov, doc, ov.root, tape.ROOT, true, eol, splices, scratch) or_return
 	if need_full {
 		return ini_reflow_or_refuse(cx, ov, doc, same_format, "INI structural edit requires --reflow", splices, dropped, scratch)
+	}
+
+	// Consolidate all EOF appends (child/root scalar inserts, new sections, root foot comments) after any
+	// non-End_Insert EOF point splices (empty-value edits, inline comments), terminating trailing `\` / `\<eol>`.
+	eof := u64(len(doc.src))
+	bom_len := u64(spell.bom_length(doc.src))
+	head_buf := make([dynamic]u8, scratch)
+	append_buf := make([dynamic]u8, scratch)
+	foot_buf := make([dynamic]u8, scratch)
+	if len(splices^) > 0 {
+		w := 0
+		for sp in splices^ {
+			if sp.lo == eof && sp.hi == eof && len(sp.moves) == 0 {
+				if .End_Insert in sp.flags {
+					if sp.base_node == tape.ROOT {
+						txt := sp.text
+						if len(eol) > 0 && len(txt) >= len(eol) && string(txt[:len(eol)]) == eol {
+							txt = txt[len(eol):]
+						}
+						append(&foot_buf, ..txt) or_return
+						continue
+					}
+					append(&append_buf, ..sp.text) or_return
+					continue
+				}
+				if sp.base_node == tape.ROOT {
+					append(&head_buf, ..sp.text) or_return
+					continue
+				}
+			}
+			splices^[w] = sp
+			w += 1
+		}
+		resize(splices, w)
+	}
+	if len(append_buf) > 0 || len(foot_buf) > 0 {
+		point_buf := make([dynamic]u8, scratch)
+		_ = edit.extract_point_splices_suffix(splices, eof, &point_buf) or_return
+		full_eof := make([dynamic]u8, scratch)
+		append(&full_eof, ..head_buf[:]) or_return
+		append(&full_eof, ..point_buf[:]) or_return
+		if len(point_buf) > 0 {
+			last_b := point_buf[len(point_buf) - 1]
+			if last_b != '\n' && last_b != '\r' {
+				if last_b == '\\' && cx.eof_raw_bs {
+					append(&full_eof, ' ') or_return
+				}
+				append(&full_eof, eol) or_return
+			}
+		} else if len(head_buf) == 0 {
+			tfix := ini_tail_fix(doc, splices^[:], eof, bom_len, eol, cx.eof_raw_bs)
+			if tfix.need_space {
+				append(&full_eof, ' ') or_return
+			}
+			if tfix.need_eol || edit.need_leading_eol(doc.src, splices^[:], eof, bom_len) {
+				append(&full_eof, eol) or_return
+			}
+			for _ in 0 ..< tfix.extra_eols {
+				append(&full_eof, eol) or_return
+			}
+		}
+		append(&full_eof, ..append_buf[:]) or_return
+		append(&full_eof, ..foot_buf[:]) or_return
+		edit.push_splice(splices, eof, eof, full_eof[:], tape.ROOT, full_rewalk = true, end_insert = true) or_return
+	} else if len(head_buf) > 0 {
+		edit.push_splice(splices, eof, eof, head_buf[:], tape.ROOT) or_return
 	}
 
 	has_subtree_only := false

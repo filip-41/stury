@@ -1929,3 +1929,175 @@ ini_edit_delete_respects_blank_line_comment_fence :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(res.bytes), "# banner\n\ng = 1\n\n[s]"), string(res.bytes))
 	}
 }
+
+@(test)
+ini_edit_trailing_backslash_and_eof_continuations :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ops := ini_ops()
+
+	// 1. Literal trailing `\` at EOF (no newline): insert scalar, insert section, and add root foot comment.
+	{
+		src := "BBBBBBBBBBB:BBBBBBBBBBBBBBBBBBBBB\\"
+		want := "B:BBBBBBBBBBBBBBBBBBBBB\\ \nBBBBBBBB = 117\n"
+		testkit.expect_edit(t, ops, src, want, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, _ := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, edit.rename_member(ov, rh, "BBBBBBBBBBB", "B"), nil)
+			_, err := edit.set_path(ov, {tape.Name("BBBBBBBB")}, edit.val_int(117))
+			testing.expect_value(tt, err, nil)
+		})
+		if doc, berr := ini.build(transmute([]u8)want); berr == nil {
+			defer tape.destroy(&doc)
+			expect_member_str(t, &doc, tape.ROOT, "B", "BBBBBBBBBBBBBBBBBBBBB\\")
+		} else {
+			testing.expect_value(t, berr, nil)
+		}
+	}
+	testkit.expect_edit(t, ops, "k = val\\", "k = val\\ \n\n[s]\nx = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("s"), tape.Name("x")}, edit.val_int(1))
+		testing.expect_value(tt, err, nil)
+	})
+	testkit.expect_edit(t, ops, "k = val\\", "k = val\\ \n# foot\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment_Foot, {"foot"}), nil)
+	})
+	// Section scalar ending in literal `\` at EOF: child insert, new section, and root foot comment.
+	testkit.expect_edit(t, ops, "[a]\nk = val\\", "[a]\nk = val\\ \nm = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("a"), tape.Name("m")}, edit.val_int(2))
+		testing.expect_value(tt, err, nil)
+	})
+	testkit.expect_edit(t, ops, "[a]\nk = val\\", "[a]\nk = val\\ \n\n[b]\ny = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("b"), tape.Name("y")}, edit.val_int(2))
+		testing.expect_value(tt, err, nil)
+	})
+	testkit.expect_edit(t, ops, "[a]\nk = val\\", "[a]\nk = val\\ \n# foot\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment_Foot, {"foot"}), nil)
+	})
+	// Multi-line continuation ending in literal `\` at EOF.
+	testkit.expect_edit(t, ops, "k = foo\\\n  bar\\", "k = foo\\\n  bar\\ \nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(tt, err, nil)
+	})
+
+	// 2. Open `\<eol>` continuation at EOF (LF, CRLF, bare CR): insert scalar, root foot comment, and value replacement stripping EOL.
+	testkit.expect_edit(t, ops, "k = foo\\\n", "k = foo\\\n\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(tt, err, nil)
+	})
+	testkit.expect_edit(t, ops, "k = foo\\\r\n", "k = foo\\\r\n\r\nb = 2\r\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(tt, err, nil)
+	})
+	testkit.expect_edit(t, ops, "k = foo\\\r", "k = foo\\\r\n\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(tt, err, nil)
+	})
+	testkit.expect_edit(t, ops, "k = foo\\\n", "k = foo\\\n\n# foot\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment_Foot, {"foot"}), nil)
+	})
+	testkit.expect_edit(t, ops, "k = foo\\\n", "k = 42\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {tape.Name("k")}, edit.val_int(42))
+		_, e2 := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect(tt, e1 == nil && e2 == nil)
+	})
+	testkit.expect_edit(t, ops, "k = foo\\\n", "k = \nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {tape.Name("k")}, edit.val_string(""))
+		_, e2 := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect(tt, e1 == nil && e2 == nil)
+	})
+
+	// 3. Reordering EOF scalars and sections ending in `\` or `\<eol>`.
+	testkit.expect_edit(t, ops, "a = 1\nb = foo\\", "b = foo\\ \na = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+	})
+	testkit.expect_edit(t, ops, "a = 1\nb = foo\\\n", "b = foo\\\n\na = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+	})
+	testkit.expect_edit(t, ops, "a = 1\nb = foo\\\n", "b = 42\na = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {tape.Name("b")}, edit.val_int(42))
+		testing.expect_value(tt, e1, nil)
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+	})
+	testkit.expect_edit(t, ops, "[a]\nx = 1\n[b]\ny = foo\\", "[b]\ny = foo\\ \n[a]\nx = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+	})
+	testkit.expect_edit(t, ops, "[a]\nx = 1\n[b]\ny = foo\\\n", "[b]\ny = foo\\\n\n[a]\nx = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+	})
+	testkit.expect_edit(t, ops, "[a]\nx = 1\n[b]\ny = foo\\", "[b]\ny = foo\\ \nz = 2\n[a]\nx = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {tape.Name("b"), tape.Name("z")}, edit.val_int(2))
+		testing.expect_value(tt, e1, nil)
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+	})
+
+	// 4. Deleting an inline comment after a trailing `\` or open continuation does not swallow the next line.
+	testkit.expect_edit(t, ops, "k = foo\\ # old\nb = 2\n", "k = foo\\ \nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		kn, _ := tape.member({doc = doc}, tape.ROOT, "k")
+		kh, _ := edit.handle_for_base(ov, kn)
+		testing.expect_value(tt, edit.del_fact(ov, kh, .Comment_Inline), nil)
+	})
+	testkit.expect_edit(t, ops, "k = foo\\\n  # old", "k = foo\\\n\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		kn, _ := tape.member({doc = doc}, tape.ROOT, "k")
+		kh, _ := edit.handle_for_base(ov, kn)
+		testing.expect_value(tt, edit.del_fact(ov, kh, .Comment_Inline), nil)
+		_, err := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(tt, err, nil)
+	})
+
+	// 5. EOF point splice ordering (empty value edit, inline comment) before EOF appends and root foot comments.
+	testkit.expect_edit(t, ops, "k =", "k = 42\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {tape.Name("k")}, edit.val_int(42))
+		_, e2 := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect(tt, e1 == nil && e2 == nil)
+	})
+	testkit.expect_edit(t, ops, "k = 1", "k = 1 # hi\nb = 2\n# foot\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		kn, _ := tape.member({doc = doc}, tape.ROOT, "k")
+		kh, _ := edit.handle_for_base(ov, kn)
+		testing.expect_value(tt, edit.set_fact(ov, kh, .Comment_Inline, {"hi"}), nil)
+		_, e1 := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(tt, e1, nil)
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment_Foot, {"foot"}), nil)
+	})
+	testkit.expect_edit(t, ops, "k = foo\\\n", "k = foo\\\n # hi\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		kn, _ := tape.member({doc = doc}, tape.ROOT, "k")
+		kh, _ := edit.handle_for_base(ov, kn)
+		testing.expect_value(tt, edit.set_fact(ov, kh, .Comment_Inline, {"hi"}), nil)
+		_, e1 := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(tt, e1, nil)
+	})
+
+	// 6. Raw value ending in `\` before newline or EOF insert stays literal.
+	testkit.expect_edit(t, ops, "k = 1\nb = 2\n", "k = foo\\ \nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("k")}, edit.Edit_Value{kind = .Raw, text = "foo\\"})
+		testing.expect_value(tt, err, nil)
+	})
+	testkit.expect_edit(t, ops, "k = 1", "k = foo\\ \nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {tape.Name("k")}, edit.Edit_Value{kind = .Raw, text = "foo\\"})
+		_, e2 := edit.set_path(ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect(tt, e1 == nil && e2 == nil)
+	})
+
+	// 7. Root head comment stays at top on scalar or section reorder; duplicate section rename refuses.
+	testkit.expect_edit(t, ops, "a = 1\nb = 2\n", "# banner\nb = 2\na = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment, {"banner"}), nil)
+		testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+	})
+	testkit.expect_edit(t, ops, "[a]\nx = 1\n\n[b]\ny = 2\n", "# banner\n[b]\ny = 2\n\n[a]\nx = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment, {"banner"}), nil)
+		testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+	})
+	testkit.expect_edit_refusal(t, ops, "[a]\nx = 1\n[b]\ny = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, edit.rename_member(ov, rh, "a", "b"), nil)
+	}, .Format_Impossible, .Unspellable_Value)
+}
