@@ -694,10 +694,44 @@ eval_for_stream :: proc(ctx: ^Eval_Ctx, fb: ^For_Block, sink: Emit_Proc, user: r
 		return true, .Ok
 	}
 
+	if st.order_mode && st.has_limit && st.limit == 0 {
+		if nested_engine_ptr != nil { return group_engine_emit(nested_engine_ptr, sink, user) }
+		return true, .Ok
+	}
+
+	// When the `for` source is a non-sequence value and clause 0 is a store-indexed join (and not
+	// an un-ordered `limit` that can short-circuit early), evaluate the source array once and
+	// batch-prefetch all matched right rows in a single probe.
+	prefetched_src := query.ABSENT
+	has_prefetched_src := false
+	defer if has_prefetched_src { query.release(h, prefetched_src) }
+	if ctx.opts.store_join != nil && len(fb.clauses) > 0 && fb.clauses[0].kind == .Join &&
+	   !(st.has_limit && !st.order_mode) && !expr_is_seq_runtime(ctx, fb.source) {
+		sv, svst := eval_value_expr(ctx, fb.source)
+		if svst != .Ok { return false, svst }
+		prefetched_src = sv
+		has_prefetched_src = true
+		if sv.kind != .Absent && query.type_of(sv) != .Null {
+			if query.type_of(sv) != .Array {
+				return false, ctx_raise(ctx, "cannot iterate value: expected an array or sequence")
+			}
+			if pfst := try_prefetch_for_store_join(&st, sv); pfst != .Ok {
+				return false, pfst
+			}
+		}
+	}
+
 	source_cb_state := For_Source_Ctx{st = &st}
 	if !st.order_mode {
-		_, sst := eval_source_seq(ctx, fb.source, for_source_cb, &source_cb_state)
-		if sst != .Ok { return false, sst }
+		if has_prefetched_src {
+			if prefetched_src.kind != .Absent && query.type_of(prefetched_src) == .Array {
+				_, sst := eval_array_items(ctx, prefetched_src, for_source_cb, &source_cb_state)
+				if sst != .Ok { return false, sst }
+			}
+		} else {
+			_, sst := eval_source_seq(ctx, fb.source, for_source_cb, &source_cb_state)
+			if sst != .Ok { return false, sst }
+		}
 		if source_cb_state.stopped_sink { return false, .Ok }
 		if nested_engine_ptr != nil {
 			return group_engine_emit(nested_engine_ptr, sink, user)
@@ -705,16 +739,19 @@ eval_for_stream :: proc(ctx: ^Eval_Ctx, fb: ^For_Block, sink: Emit_Proc, user: r
 		return true, .Ok
 	}
 
-	if st.has_limit && st.limit == 0 {
-		if nested_engine_ptr != nil { return group_engine_emit(nested_engine_ptr, sink, user) }
-		return true, .Ok
-	}
 	oc: Order_Collector
 	order_collector_init(&oc, ctx, fb.clauses[fb.order_idx].order_items, st.has_limit, st.limit, st.has_offset, st.offset)
 	defer order_collector_destroy(&oc)
 	st.order = &oc
-	_, sst := eval_source_seq(ctx, fb.source, for_source_cb, &source_cb_state)
-	if sst != .Ok { return false, sst }
+	if has_prefetched_src {
+		if prefetched_src.kind != .Absent && query.type_of(prefetched_src) == .Array {
+			_, sst := eval_array_items(ctx, prefetched_src, for_source_cb, &source_cb_state)
+			if sst != .Ok { return false, sst }
+		}
+	} else {
+		_, sst := eval_source_seq(ctx, fb.source, for_source_cb, &source_cb_state)
+		if sst != .Ok { return false, sst }
+	}
 	if source_cb_state.stopped_sink { return false, .Ok }
 	start, end, fst := order_collector_finish(&oc, st.has_limit, st.limit, st.has_offset, st.offset)
 	if fst != .Ok { return false, fst }

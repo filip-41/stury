@@ -14,6 +14,7 @@ Eval_Options :: struct {
 	cancel:          ^u32,
 	params:          []query.Embed_Var,
 	shared_joins:    ^Shared_Join_Cache,
+	store_join:      ^query.Store_Join_Provider,
 	embed_host:      ^query.Embed_Host,
 	embed_depth:     u8,
 	max_embed_depth: u8,
@@ -79,6 +80,7 @@ Run :: struct {
 	opts:                    Eval_Options,
 	ec:                      Eval_Ctx,
 	aux:                     []Aux_Table,
+	lazy_aux:                ^[dynamic]Aux_Table, // lazily loaded catalog tables (owned by root `Run`)
 	joins:                   []Prepared_Join,
 	// Streaming LIMIT/OFFSET & max_outputs counters
 	stream_limit:            bool,
@@ -610,6 +612,15 @@ run_destroy :: proc(run: ^Run) {
 	eval_ctx_destroy_err(&run.ec)
 	destroy_subquery_cache(h, run.subquery_cache)
 	run.subquery_cache = nil
+	if run.lazy_aux != nil {
+		for a in run.lazy_aux^ {
+			query.release(h, a.value)
+			if len(a.name) > 0 { delete(a.name, alloc) }
+		}
+		delete(run.lazy_aux^)
+		free(run.lazy_aux, alloc)
+		run.lazy_aux = nil
+	}
 	destroy_prepared_joins(h, run.joins)
 	group_table_destroy(&run.groups)
 	query.value_set_destroy(&run.distinct_set)

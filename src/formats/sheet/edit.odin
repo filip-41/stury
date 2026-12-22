@@ -233,7 +233,7 @@ extract_base_cell_val :: proc(
 	case .False:
 		return {kind = .Bool, b = false}, nil
 	case .Number:
-		num := number_value(doc.src, tok)
+		num := doc.format.number(doc.src, tok) if (doc.format != nil && doc.format.number != nil) else number_value(doc.src, tok)
 		switch num.kind {
 		case .Int:   return {kind = .Int, i = i64(num.bits)}, nil
 		case .Uint:

@@ -105,6 +105,7 @@ comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scop
 	case .Inspect:     return .Inspect
 	case .Config:      return .Config
 	case .Serve:       return .Serve
+	case .Db:          return .Db
 	case .Completions: return .Root
 	case .Schema:
 		switch sv {
@@ -215,7 +216,7 @@ suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string
 @(private, rodata)
 CMD_NAMES := [Command]string{
 	.Run = "", .Check = "check", .Fmt = "fmt", .Edit = "edit", .Schema = "schema",
-	.Diff = "diff", .Merge = "merge", .Inspect = "inspect", .Completions = "completions", .Config = "config", .Serve = "serve",
+	.Diff = "diff", .Merge = "merge", .Inspect = "inspect", .Completions = "completions", .Config = "config", .Serve = "serve", .Db = "db",
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -289,6 +290,36 @@ unknown_format_err :: proc(val: string, a: runtime.Allocator, include_renderers 
 }
 
 @(private = "file", optimization_mode = "favor_size")
+parse_db_action :: proc(val: string, a: runtime.Allocator) -> (Db_Action, string) {
+	cands: [len(COMP_DB_ACTIONS)]string = ---
+	for da, i in COMP_DB_ACTIONS {
+		if val == da.name { return Db_Action(i + 1), "" }
+		cands[i] = da.name
+	}
+	joined, _ := strings.join(cands[:], ", ", a)
+	defer delete(joined, a)
+	if cand := spell.did_you_mean(val, cands[:]); cand != "" {
+		return .None, fmt.aprintf("db takes %s, not %s; did you mean %q?", joined, val, cand, allocator = a)
+	}
+	return .None, fmt.aprintf("db takes %s, not %s", joined, val, allocator = a)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+parse_db_index_action :: proc(val: string, a: runtime.Allocator) -> (Db_Index_Action, string) {
+	cands: [len(COMP_DB_INDEX_ACTIONS)]string = ---
+	for ia, i in COMP_DB_INDEX_ACTIONS {
+		if val == ia.name { return Db_Index_Action(i + 1), "" }
+		cands[i] = ia.name
+	}
+	joined, _ := strings.join(cands[:], ", ", a)
+	defer delete(joined, a)
+	if cand := spell.did_you_mean(val, cands[:]); cand != "" {
+		return .None, fmt.aprintf("db index takes %s, not %s; did you mean %q?", joined, val, cand, allocator = a)
+	}
+	return .None, fmt.aprintf("db index takes %s, not %s", joined, val, allocator = a)
+}
+
+@(private = "file", optimization_mode = "favor_size")
 parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, string) {
 	cands: [len(COMP_SCHEMA_VERBS)]string = ---
 	for sv, i in COMP_SCHEMA_VERBS {
@@ -319,7 +350,7 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 			return fmt.aprintf("help does not accept option %s", arg, allocator = a)
 		}
 		if n_topics >= 2 {
-			return strings.clone("help takes at most one subcommand (or 'schema <subcommand>')", a)
+			return strings.clone("help takes at most one subcommand (or 'schema <subcommand>' / 'db index')", a)
 		}
 		topics[n_topics] = arg
 		n_topics += 1
@@ -362,6 +393,13 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 		return fmt.aprintf("unknown help topic %q %s", topics[0], strings.to_string(hint), allocator = a)
 	}
 	if n_topics == 2 {
+		if o.command == .Db {
+			if topics[1] == "index" {
+				o.db_action = .Index
+				return ""
+			}
+			return fmt.aprintf("help db only supports topic \"index\", not %q", topics[1], allocator = a)
+		}
 		if o.command != .Schema {
 			return fmt.aprintf("help %s does not take a second topic %q", topics[0], topics[1], allocator = a)
 		}
@@ -449,6 +487,7 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 		diff_ignore_paths = make([dynamic]string, allocator),
 		xpath_ns      = make([dynamic]stury.Xpath_Ns_Binding, allocator),
 		schema_ref_maps = make([dynamic]Schema_Ref_Map, allocator),
+		db_tags       = make([dynamic]string, allocator),
 		allocator     = allocator,
 	}
 	sub_cmd, sub_idx, is_help_cmd := detect_subcommand(args)
@@ -471,6 +510,14 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 				sv, serr := parse_schema_verb(a, allocator)
 				if serr != "" { return o, serr }
 				o.schema_verb = sv
+			case o.command == .Db && o.db_action == .None && !args_done:
+				da, derr := parse_db_action(a, allocator)
+				if derr != "" { return o, derr }
+				o.db_action = da
+			case o.command == .Db && o.db_action == .Index && o.db_index_action == .None && !args_done:
+				dia, derr := parse_db_index_action(a, allocator)
+				if derr != "" { return o, derr }
+				o.db_index_action = dia
 			case o.command == .Config && o.config_action == .Show && len(o.files) == 0 && !args_done:
 				if idx, ok := choice_idx(a, CONFIG_ACTION_NAMES[:]); ok {
 					o.config_action = Config_Action(idx + 1)
@@ -542,7 +589,7 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 apply_output_file_inferences :: proc(opts: ^Options) {
 	if opts.output_file == "" || opts.output_file == "-" { return }
 	stripped, comp := engine.strip_compression_suffix(opts.output_file)
-	if .Compress not_in opts.cli_set && comp != .None && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions && !opts.check && !opts.diff_preview {
+	if .Compress not_in opts.cli_set && comp != .None && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Db && opts.command != .Completions && !opts.check && !opts.diff_preview {
 		#partial switch comp {
 		case .Gzip: opts.compress = .Gzip
 		case .Zstd: opts.compress = .Zstd
@@ -618,6 +665,7 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 	o.any_flag_seen = true
 	if !long_flag_in_scope(name, .Config) { o.non_config_flag_seen = true }
 	if !long_flag_in_scope(name, .Serve) { o.non_serve_flag_seen = true }
+	if !long_flag_in_scope(name, .Db) { o.non_db_flag_seen = true }
 	switch name {
 	case "version":             o.show_version = true
 	case "build-configuration": o.show_build_config = true
@@ -1004,6 +1052,67 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 	case "allow-files":
 		o.serve_allow_files = true
 		o.serve_flag_seen = true
+	case "alias":
+		if val == "" { return strings.clone("--alias takes a non-empty alias name", a) }
+		o.db_alias = val
+		o.db_alias_set = true
+		o.db_flag_seen = true
+	case "tag":
+		if val == "" { return strings.clone("--tag takes a non-empty tag name", a) }
+		append(&o.db_tags, val)
+		o.db_flag_seen = true
+	case "prefix":
+		o.db_prefix = val
+		o.db_prefix_set = true
+		o.db_flag_seen = true
+	case "delete":
+		o.db_delete = true
+		o.db_flag_seen = true
+	case "force":
+		o.db_force = true
+		o.db_flag_seen = true
+	case "changed":
+		o.db_changed = true
+		o.db_flag_seen = true
+	case "unique":
+		o.db_unique = true
+		o.db_flag_seen = true
+	case "file":
+		if val == "" { return strings.clone("--file takes a non-empty file path or alias", a) }
+		o.db_file = val
+		o.db_file_set = true
+		o.db_flag_seen = true
+	case "path":
+		if val == "" { return strings.clone("--path takes a non-empty column name or JSON Pointer", a) }
+		o.db_path = val
+		o.db_path_set = true
+		o.db_flag_seen = true
+	case "limit":
+		n, ok := strconv.parse_int(val, 10)
+		if !ok || n < 1 { return strings.clone("--limit takes a positive integer", a) }
+		o.db_limit = n
+		o.db_limit_set = true
+		o.db_flag_seen = true
+	case "keys-only":
+		o.db_keys_only = true
+		o.db_flag_seen = true
+	case "values-only":
+		o.db_values_only = true
+		o.db_flag_seen = true
+	case "keep-raw":
+		if o.db_keep_raw_set && o.db_keep_raw == .Never {
+			return strings.clone("--keep-raw and --no-keep-raw are mutually exclusive", a)
+		}
+		o.db_keep_raw = .Always
+		o.db_keep_raw_set = true
+		o.db_flag_seen = true
+	case "no-keep-raw":
+		if o.db_keep_raw_set && o.db_keep_raw == .Always {
+			return strings.clone("--keep-raw and --no-keep-raw are mutually exclusive", a)
+		}
+		o.db_keep_raw = .Never
+		o.db_keep_raw_set = true
+		o.db_flag_seen = true
 	case "max-cache", "idle-timeout", "conn-timeout", "request-timeout":
 		n, ok := strconv.parse_u64_of_base(val, 10)
 		if !ok || (name == "max-cache" && n > u64(max(int))) {

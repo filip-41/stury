@@ -124,11 +124,16 @@ shared_join_cache_build :: proc(
 			return nil, cend
 		}
 		c.slots[ji].ready = true
-		iend := build_equi_index(&tmp_run, &c.slots[ji].index, rows[:], tmp_tuple, right_idx, j.equi_keys, use_right = true, freeze = true)
+		had_temporal := false
+		iend := build_equi_index(&tmp_run, &c.slots[ji].index, rows[:], tmp_tuple, right_idx, j.equi_keys, use_right = true, freeze = true, had_temporal_out = &had_temporal)
 		for r in rows { query.release(&c.h, r) }
 		delete(rows)
 		if iend != .Done {
 			return nil, iend
+		}
+		if had_temporal {
+			query.hash_index_destroy(&c.slots[ji].index)
+			c.slots[ji].ready = false
 		}
 	}
 	ok = true

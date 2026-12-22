@@ -944,6 +944,32 @@ apply_access_value :: proc(ctx: ^Eval_Ctx, e: ^Expr, base: query.Value, aa: Acce
 
 @(private)
 eval_access_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status) {
+	// Lazy catalog resolution for `sources.<alias>` and `sources["path/with/slashes.yaml"]`
+	// without materializing the entire store.
+	if ctx.opts.store_join != nil && ctx.opts.store_join.load_table != nil && sq_is_host_ident(e.base, .Sources) {
+		#partial switch e.kind {
+		case .Member, .Opt_Member:
+			v, found, st := ctx_load_store_source(ctx, e.name)
+			if st != .Ok { return query.ABSENT, st }
+			return (v if found else query.ABSENT), .Ok
+		case .Index, .Opt_Index:
+			aa, ast := eval_access_args(ctx, e)
+			if ast != .Ok { return query.ABSENT, ast }
+			defer release_access_args(ctx, &aa)
+			opt := e.kind == .Opt_Index
+			if aa.idx.kind == .Absent {
+				if opt { return query.ABSENT, .Ok }
+				return query.ABSENT, ctx_raise(ctx, "index cannot be absent")
+			}
+			if query.type_of(aa.idx) != .String {
+				if opt { return query.ABSENT, .Ok }
+				return query.ABSENT, ctx_raise(ctx, "object index must be a string")
+			}
+			v, found, st := ctx_load_store_source(ctx, query.text_of(aa.idx))
+			if st != .Ok { return query.ABSENT, st }
+			return (v if found else query.ABSENT), .Ok
+		}
+	}
 	base, bst := eval_value_expr(ctx, e.base)
 	if bst != .Ok { return query.ABSENT, bst }
 	aa, ast := eval_access_args(ctx, e)

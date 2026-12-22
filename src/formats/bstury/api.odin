@@ -165,8 +165,269 @@ overlay_has_raw :: proc "contextless" (ov: ^edit.Overlay) -> bool {
 	return false
 }
 
+// Rebuilds valid `Markup_Scope` entries for a materialized XML/HTML document by scanning its
+// sorted `.Attribute` (`xmlns` / `xmlns:*`) and `.Namespace` facts.
+@(private = "file")
+rebuild_markup_scopes :: proc(doc: ^tape.Document, allocator: runtime.Allocator) -> (scopes: [dynamic]tape.Markup_Scope, ok: bool) {
+	scopes.allocator = allocator
+	if doc == nil || len(doc.facts) == 0 {
+		return scopes, true
+	}
+	stack := make([dynamic]u32, 0, 16, allocator)
+	defer delete(stack)
+	last_node := tape.NO_NODE
+	for f in doc.facts {
+		if f.node == tape.NO_NODE || f.node == last_node || int(f.node) >= len(doc.nodes) {
+			continue
+		}
+		declares := f.kind == .Namespace
+		if !declares && f.kind == .Attribute {
+			aname := string(tape.span_bytes(doc, f.lo, u32(f.spelling)))
+			if aname == "xmlns" || (len(aname) > 6 && aname[:6] == "xmlns:") {
+				declares = true
+			}
+		}
+		if !declares {
+			continue
+		}
+		last_node = f.node
+		for len(stack) > 0 && scopes[stack[len(stack) - 1]].end <= f.node {
+			pop(&stack)
+		}
+		parent := stack[len(stack) - 1] if len(stack) > 0 else tape.NO_SCOPE
+		end := tape.node_after(doc, f.node)
+		idx := u32(len(scopes))
+		if _, aerr := append(&scopes, tape.Markup_Scope{node = f.node, end = end, parent = parent}); aerr != nil {
+			delete(scopes)
+			return nil, false
+		}
+		if _, aerr := append(&stack, idx); aerr != nil {
+			delete(scopes)
+			return nil, false
+		}
+	}
+	return scopes, true
+}
+
+@(private = "file")
+BSTURY_COMMIT_SEMANTIC_FLAGS :: tape.Doc_Flags {
+	.Dates,
+	.Templates,
+	.Formulas,
+	.Missing_Cached_Formulas,
+	.Merged_Cells,
+	.Styled_Cells,
+	.Hidden_Content,
+	.Tables,
+	.Defined_Names,
+	.Auto_Filter,
+	.Preserve_Float,
+	.Dsv_Text_Coerce,
+}
+
+@(private = "file")
+Packed_Tabular_Doc :: struct {
+	doc:       tape.Document,
+	nodes:     []tape.Node,
+	counts:    []tape.Child_Count,
+	tables:    [1]tape.Table,
+	keys:      []tape.Node,
+	key_src:   [dynamic]u8,
+	ext:       tape.Doc_Ext,
+	allocator: runtime.Allocator,
+}
+
+@(private = "file")
+packed_tabular_destroy :: proc(p: ^Packed_Tabular_Doc) {
+	if len(p.nodes) > 0  { delete(p.nodes, p.allocator) }
+	if len(p.counts) > 0 { delete(p.counts, p.allocator) }
+	if len(p.keys) > 0   { delete(p.keys, p.allocator) }
+	delete(p.key_src)
+	p^ = {}
+}
+
+// Packs a materialized array-of-objects document back into canonical tabular layout (keys moved
+// into `Tabular_Ext.keys`, row objects containing only scalar value tokens) when every row is a
+// flat object with the same key sequence, or a 0-row array preserving `base_tab` headers.
+@(private = "file")
+try_pack_materialized_tabular :: proc(
+	out: ^Packed_Tabular_Doc,
+	mat: ^tape.Document,
+	base_doc: ^tape.Document,
+	base_tab: tape.Tabular_Ext,
+	allocator: runtime.Allocator,
+) -> bool {
+	out^ = {}
+	if mat == nil || len(mat.nodes) == 0 || mat.nodes[0].kind != .Array || len(mat.facts) > 0 {
+		return false
+	}
+	out.allocator = allocator
+	if len(mat.nodes) == 1 {
+		if len(base_tab.tables) != 1 || base_tab.tables[0].keys_n == 0 ||
+		   u64(base_tab.tables[0].keys_lo) + u64(base_tab.tables[0].keys_n) > u64(len(base_tab.keys)) {
+			return false
+		}
+		tbl := base_tab.tables[0]
+		ncols := int(tbl.keys_n)
+		nodes, nerr := make([]tape.Node, 1, allocator)
+		if nerr != nil { return false }
+		keys, kerr := make([]tape.Node, ncols, allocator)
+		if kerr != nil { delete(nodes, allocator); return false }
+		ksrc := make([dynamic]u8, 0, ncols * 16, allocator)
+		for c in 0 ..< ncols {
+			bk := base_tab.keys[int(tbl.keys_lo) + c]
+			if bk.spelling & tape.SPELLING_PLACED != 0 {
+				keys[c] = bk
+			} else {
+				bs := tape.span_bytes(base_doc, bk.lo, bk.n)
+				lo := u64(len(ksrc))
+				if _, aerr := append(&ksrc, ..bs); aerr != nil {
+					delete(ksrc); delete(keys, allocator); delete(nodes, allocator)
+					return false
+				}
+				keys[c] = {lo = lo, n = u32(len(bs)), kind = bk.kind, role = .Key, spelling = bk.spelling}
+			}
+		}
+		nodes[0] = {lo = 0, n = 1, kind = .Array, role = .Value, spelling = 0}
+		out.nodes = nodes
+		out.keys = keys
+		out.key_src = ksrc
+		out.tables[0] = tape.Table {
+			node      = tape.ROOT,
+			keys_lo   = 0,
+			keys_n    = u32(ncols),
+			first_row = 0,
+			width     = 0,
+		}
+		out.ext = tape.Doc_Ext {
+			format = tape.Tabular_Ext {
+				tables  = out.tables[:],
+				keys    = out.keys,
+				dups    = base_tab.dups,
+				options = base_tab.options,
+			},
+		}
+		out.doc = mat^
+		out.doc.src = out.key_src[:]
+		out.doc.nodes = out.nodes
+		out.doc.counts = nil
+		out.doc.root_close = u64(len(out.key_src))
+		out.doc.ext = &out.ext
+		return true
+	}
+
+	// Pass 1: Verify every root element is a flat object with identical key names & count.
+	nrows := 0
+	ncols := -1
+	first_row_start := 0
+	idx := u32(1)
+	total := u32(len(mat.nodes))
+	for idx < total {
+		rt := mat.nodes[idx]
+		if rt.kind != .Object || rt.role != .Value || rt.n < 1 || idx + rt.n > total {
+			return false
+		}
+		body := int(rt.n) - 1
+		if body == 0 || (body & 1) != 0 {
+			return false
+		}
+		row_cols := body / 2
+		if ncols < 0 {
+			ncols = row_cols
+			first_row_start = int(idx) + 1
+		} else if row_cols != ncols {
+			return false
+		}
+		p := int(idx) + 1
+		for c in 0 ..< row_cols {
+			kt := mat.nodes[p]
+			vt := mat.nodes[p + 1]
+			if kt.role != .Key || vt.role != .Value || vt.kind == .Object || vt.kind == .Array {
+				return false
+			}
+			if nrows > 0 {
+				fb, kb: [48]u8 = ---, ---
+				fk, fok := key_text_of(mat.src, mat.nodes[first_row_start + c * 2], &fb)
+				ck, cok := key_text_of(mat.src, kt, &kb)
+				if !fok || !cok || fk != ck {
+					return false
+				}
+			}
+			p += 2
+		}
+		nrows += 1
+		idx += rt.n
+	}
+	if nrows == 0 || ncols <= 0 {
+		return false
+	}
+
+	// Pass 2: Build compact tabular nodes array and `Tabular_Ext`.
+	stride := ncols + 1
+	out_n := 1 + nrows * stride
+	nodes, nerr := make([]tape.Node, out_n, allocator)
+	if nerr != nil { return false }
+	keys, kerr := make([]tape.Node, ncols, allocator)
+	if kerr != nil { delete(nodes, allocator); return false }
+	want_ov := (1 if u32(nrows) >= u32(tape.MAX_CHILDREN) else 0) + (nrows if u32(ncols) >= u32(tape.MAX_CHILDREN) else 0)
+	counts: []tape.Child_Count
+	if want_ov > 0 {
+		cs, cerr := make([]tape.Child_Count, want_ov, allocator)
+		if cerr != nil { delete(keys, allocator); delete(nodes, allocator); return false }
+		counts = cs
+	}
+	for c in 0 ..< ncols {
+		keys[c] = mat.nodes[first_row_start + c * 2]
+	}
+	nodes[0] = {lo = 0, n = u32(out_n), kind = .Array, role = .Value, spelling = u16(min(u32(nrows), u32(tape.MAX_CHILDREN)))}
+	ci := 0
+	if u32(nrows) >= u32(tape.MAX_CHILDREN) {
+		counts[ci] = {node = tape.ROOT, count = u32(nrows)}
+		ci += 1
+	}
+	row_tok := tape.Node{lo = 0, n = u32(stride), kind = .Object, role = .Value, spelling = u16(min(u32(ncols), u32(tape.MAX_CHILDREN)))}
+	idx = 1
+	for r in 0 ..< nrows {
+		dst_r := 1 + r * stride
+		nodes[dst_r] = row_tok
+		if u32(ncols) >= u32(tape.MAX_CHILDREN) {
+			counts[ci] = {node = tape.Node_Index(dst_r), count = u32(ncols)}
+			ci += 1
+		}
+		p := int(idx) + 1
+		for c in 0 ..< ncols {
+			nodes[dst_r + 1 + c] = mat.nodes[p + 1]
+			p += 2
+		}
+		idx += mat.nodes[idx].n
+	}
+	out.nodes = nodes
+	out.counts = counts
+	out.keys = keys
+	out.tables[0] = tape.Table {
+		node      = tape.ROOT,
+		keys_lo   = 0,
+		keys_n    = u32(ncols),
+		first_row = 1,
+		width     = u32(ncols),
+	}
+	out.ext = tape.Doc_Ext {
+		format = tape.Tabular_Ext {
+			tables  = out.tables[:],
+			keys    = out.keys,
+			dups    = base_tab.dups,
+			options = base_tab.options,
+		},
+	}
+	out.doc = mat^
+	out.doc.nodes = out.nodes
+	out.doc.counts = out.counts
+	out.doc.ext = &out.ext
+	return true
+}
+
 // Commits an `edit.Overlay` targeting `.bstury` by materializing the edited document and re-encoding it
-// losslessly (preserving styles, facts, and metadata).
+// losslessly (preserving styles, facts, `doc.ext`, and provenance metadata).
 @(require_results)
 commit :: proc(
 	want_doc: bool,
@@ -197,17 +458,109 @@ commit :: proc(
 	}
 	defer tape.destroy_document(&mat)
 
+	// Preserve semantic flags, format dups/caps, and `doc.ext` across materialization.
+	mat.flags |= ov.base.flags & BSTURY_COMMIT_SEMANTIC_FLAGS
+	orig_mat_fmt := mat.format
+	mat_fmt: tape.Format
+	if orig_mat_fmt != nil && ov.base.format != nil {
+		mat_fmt = orig_mat_fmt^
+		mat_fmt.dups = ov.base.format.dups
+		mat_fmt.caps = ov.base.format.caps - {.Binary}
+		mat.format = &mat_fmt
+	}
+	defer mat.format = orig_mat_fmt
+
+	orig_mat_ext := mat.ext
+	rebuilt_scopes: [dynamic]tape.Markup_Scope
+	defer delete(rebuilt_scopes)
+	tmp_ext: tape.Doc_Ext
+	use_tmp_ext := false
+	base_tab: tape.Tabular_Ext
+	has_base_tab := false
+	if orig_mat_ext != nil {
+		tmp_ext.tag_numbers = orig_mat_ext.tag_numbers
+		use_tmp_ext = true
+	}
+	if ov.base.ext != nil {
+		be := ov.base.ext
+		tmp_ext.origin = be.origin
+		// Never copy a stale unedited spreadsheet archive onto a dirty direct `.bstury` commit;
+		// spreadsheet edits that preserve the archive must go through `sheet.commit`.
+		if !ov.dirty {
+			tmp_ext.sheet = be.sheet
+			tmp_ext.sheet.archive_mode = .Borrowed
+		}
+		tmp_ext.container_origin_format = be.container_origin_format
+		tmp_ext.container_origin_framing = be.container_origin_framing
+		tmp_ext.container_compression = be.container_compression
+		switch f in be.format {
+		case tape.Html_Ext:
+			tmp_ext.format = tape.Html_Ext{infer = f.infer, scripting = f.scripting}
+		case tape.Tabular_Ext:
+			tmp_ext.format = tape.Tabular_Ext{dups = f.dups, options = f.options}
+			base_tab = f
+			has_base_tab = true
+		case tape.Markup_Ext:
+			sok: bool
+			rebuilt_scopes, sok = rebuild_markup_scopes(&mat, allocator)
+			if !sok {
+				return {}, {}, runtime.Allocator_Error.Out_Of_Memory
+			}
+			tmp_ext.format = tape.Markup_Ext{scopes = rebuilt_scopes[:], whole = f.whole}
+			if f.whole || len(rebuilt_scopes) > 0 {
+				mat.present += {.Namespace}
+			}
+		case nil:
+		}
+		use_tmp_ext = true
+	}
+	if .Namespace in ov.base.present {
+		mat.present += {.Namespace}
+	}
+	if use_tmp_ext {
+		mat.ext = &tmp_ext
+	}
+	defer mat.ext = orig_mat_ext
+
 	sopts := Save_Options {
 		preserve_styles  = true,
-		preserve_archive = true,
+		preserve_archive = !ov.dirty,
 		exact_numbers    = true,
 	}
-	if info, perr := peek(ov.base.src); perr.kind == .None {
-		sopts.origin_format_id = info.origin_format_id
-		sopts.origin_framing = info.origin_framing
-		sopts.compression = info.codec
+	if ov.base.ext != nil && (ov.base.ext.container_origin_format != 0 || ov.base.ext.container_origin_framing != 0 || ov.base.ext.container_compression != 0) {
+		sopts.origin_format_id = ov.base.ext.container_origin_format
+		if ov.base.ext.container_origin_framing <= u8(Framing.Concatenated) {
+			sopts.origin_framing = Framing(ov.base.ext.container_origin_framing)
+		}
+		if ov.base.ext.container_compression <= u8(Compression.Zstd) {
+			sopts.compression = Compression(ov.base.ext.container_compression)
+		}
+	} else if .Owns_Src not_in ov.base.flags {
+		if info, perr := peek(ov.base.src); perr.kind == .None {
+			sopts.origin_format_id = info.origin_format_id
+			sopts.origin_framing = info.origin_framing
+			sopts.compression = info.codec
+		}
 	}
-	blob, serr := save_document(&mat, sopts, allocator)
+
+	save_target := &mat
+	packed_tab: Packed_Tabular_Doc
+	has_packed_tab := false
+	defer if has_packed_tab { packed_tabular_destroy(&packed_tab) }
+	if has_base_tab {
+		if try_pack_materialized_tabular(&packed_tab, &mat, ov.base, base_tab, allocator) {
+			packed_tab.ext.origin = tmp_ext.origin
+			packed_tab.ext.sheet = tmp_ext.sheet
+			packed_tab.ext.container_origin_format = tmp_ext.container_origin_format
+			packed_tab.ext.container_origin_framing = tmp_ext.container_origin_framing
+			packed_tab.ext.container_compression = tmp_ext.container_compression
+			packed_tab.doc.ext = &packed_tab.ext
+			has_packed_tab = true
+			save_target = &packed_tab.doc
+		}
+	}
+
+	blob, serr := save_document(save_target, sopts, allocator)
 	if serr.kind != .None {
 		return {}, {}, edit.convert_write_error(write_err(serr), ops_write.Refused, "cannot encode edited .bstury document")
 	}
@@ -216,12 +569,12 @@ commit :: proc(
 		allocator = allocator,
 	}
 	if want_doc {
-		rebuilt, berr := build(blob, .Bstury, {budget = opts.budget}, allocator)
-		if berr != nil {
+		ld, lerr := load_document(blob, {limits = limits_from_budget(opts.budget), borrow = !opts.own_src}, allocator)
+		if lerr.kind != .None {
 			edit.destroy_commit_result(&res)
 			return {}, {}, edit.refuse(.Invalid_Result, "re-reading committed .bstury document failed")
 		}
-		return rebuilt, res, nil
+		return ld.document, res, nil
 	}
 	return {}, res, nil
 }

@@ -64,6 +64,34 @@ Col_Scan :: struct {
 	total_str:     u64,
 }
 
+// Returns true when `doc` is eligible for `STREAM_TABULAR` encoding (uniform flat single-root table).
+@(require_results)
+is_tabular_doc :: proc "contextless" (doc: ^tape.Document) -> bool #no_bounds_check {
+	plan, ok := can_encode_tabular(doc)
+	if !ok {
+		return false
+	}
+	if plan.nrows == 0 {
+		return true
+	}
+	ncols := int(plan.ncols)
+	stride := int(plan.stride)
+	for r in 0 ..< int(plan.nrows) {
+		row_idx := 1 + r * stride
+		rt := doc.nodes[row_idx]
+		if rt.kind != .Object || rt.role != .Value || rt.n != plan.stride {
+			return false
+		}
+		for c in 0 ..< ncols {
+			vt := doc.nodes[row_idx + 1 + c]
+			if vt.role != .Value || vt.kind == .Object || vt.kind == .Array {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Fast structural check for uniform single-root flat table eligibility (including 0-row tables with headers).
 @(private)
 can_encode_tabular :: proc "contextless" (doc: ^tape.Document) -> (plan: Tabular_Plan, ok: bool) #no_bounds_check {

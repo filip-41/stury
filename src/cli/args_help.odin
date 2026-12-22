@@ -131,6 +131,7 @@ ROOT_GROUP_TITLES := [Root_Help_Group]string{
 	.Checks_CI  = "Checks/CI:\n",
 	.Modes      = "Modes:\n",
 	.Serve      = "Serve:\n",
+	.Db         = "Store (db):\n",
 	.General    = "General:\n",
 }
 
@@ -321,7 +322,7 @@ write_concise_root_flags :: proc(w: io.Writer, width: int) -> bool {
 }
 
 @(optimization_mode = "favor_size")
-write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false, topic := Help_Topic.None, concise := false) -> bool {
+write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false, topic := Help_Topic.None, concise := false, db_action := Db_Action.None) -> bool {
 	if short {
 		sub := ""
 		#partial switch cmd {
@@ -356,6 +357,16 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 	case .Completions: return write_wrapped_lines(w, HELP_COMPLETIONS, eff_w)
 	case .Config:      return write_scoped_help(w, HELP_CONFIG_HEAD, .Config, "", eff_w)
 	case .Serve:       return write_scoped_help(w, HELP_SERVE_HEAD, .Serve, HELP_SERVE_FOOT, eff_w)
+	case .Db:
+		if db_action == .Index {
+			if !write_wrapped_lines(w, HELP_DB_INDEX_HEAD, eff_w) { return false }
+			if !write_cmd_table(w, "Index actions:\n", COMP_DB_INDEX_ACTIONS[:], eff_w) { return false }
+			return write_wrapped_lines(w, HELP_DB_INDEX_FOOT, eff_w)
+		}
+		if !write_wrapped_lines(w, HELP_DB_HEAD, eff_w) { return false }
+		if !write_cmd_table(w, "Actions:\n", COMP_DB_ACTIONS[:], eff_w) { return false }
+		if !write_scope_flags(w, .Db, eff_w) { return false }
+		return write_wrapped_lines(w, HELP_DB_FOOT, eff_w)
 	case .Schema:
 		switch schema_verb {
 		case .None:
@@ -722,4 +733,50 @@ Key options:
 Examples:
   stury --css 'article h2 text{}' -r page.html
   stury --css 'a[href] attr{href}' -r index.html
+`
+
+@(private = "file")
+HELP_DB_HEAD :: `Usage: stury db <action> [options] ...
+       stury db index <add|rm|ls> [options] ...
+       stury db query <store> [--sql | --sq | --file <ref> | -g <glob>] <query>
+       stury db search <store> <query> [--limit N] [-g <glob>] [--keys-only | --values-only]
+Directory-backed indexed multi-format filestore (.stdb/).
+`
+
+@(private = "file")
+HELP_DB_FOOT :: `Examples:
+  stury db init my.stdb
+  stury db put my.stdb services/auth.yaml auth.yaml --tag prod
+  stury db sync my.stdb ./configs -g '*.yaml' -g '*.csv' --infer
+  stury db export my.stdb ./out --changed
+  stury db index add my.stdb idx_user_id --file users --path id --unique
+  stury db query my.stdb --sql 'SELECT u.name, e.kind FROM events e JOIN users u ON e.user_id = u.id'
+  stury db query my.stdb --sq 'for e in sources.events { join u in sources.users on e.user_id == u.id; yield { u.name, e.kind } }'
+  stury db query my.stdb -g 'services/*.yaml' '{file: input_filename, port: .port}'
+  stury db search my.stdb timout --limit 10 --to table
+  stury db edit my.stdb auth '.port = 9090'
+  stury db ls my.stdb --prefix services/ --to table
+  stury db compact my.stdb
+
+Run 'stury help db index' for index management details.
+`
+
+@(private = "file")
+HELP_DB_INDEX_HEAD :: `Usage: stury db index add <store> <name> --file <path|alias> --path <col_or_ptr> [--unique]
+       stury db index rm  <store> <name>
+       stury db index ls  <store> [--to table|json]
+Manage persistent equality hash indexes accelerating SQL and sq joins.
+`
+
+@(private = "file")
+HELP_DB_INDEX_FOOT :: `Options:
+  --file <path|alias>   Target stored file (required for add)
+  --path <col_or_ptr>   Plain column name (e.g. id) or RFC 6901 JSON Pointer (e.g. /meta/owner)
+  --unique              Refuse duplicate non-null/non-absent keys on index add, put, edit, and sync
+
+Examples:
+  stury db index add my.stdb idx_users_id --file users --path id --unique
+  stury db index add my.stdb idx_owner --file services/auth.yaml --path /meta/owner
+  stury db index ls my.stdb --to table
+  stury db index rm my.stdb idx_owner
 `

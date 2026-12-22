@@ -322,6 +322,159 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			}
 		}
 	}
+	if o.db_flag_seen && cmd != .Db {
+		return strings.clone("--alias, --tag, --keep-raw, --no-keep-raw, --prefix, --delete, --force, --changed, --file, --path, --unique, --limit, --keys-only, and --values-only only apply to db", a)
+	}
+	if cmd == .Db {
+		if o.db_action == .None {
+			return strings.clone("db requires an action (init, put, get, edit, rm, mv, ls, stat, compact, sync, export, index, query, search)", a)
+		}
+		if o.non_db_flag_seen {
+			return strings.clone("flag does not apply to db; run 'stury help db' for supported options", a)
+		}
+		if o.config_file != "" && o.no_config {
+			return strings.clone("--config and --no-config are mutually exclusive", a)
+		}
+		is_output_action := o.db_action == .Get || o.db_action == .Ls || o.db_action == .Stat || o.db_action == .Compact || o.db_action == .Sync || o.db_action == .Export || o.db_action == .Query || o.db_action == .Search || (o.db_action == .Index && o.db_index_action == .Ls)
+		if o.output_file != "" && !is_output_action {
+			return strings.clone("-o/--output only applies to db get, ls, stat, compact, sync, export, index ls, query, and search", a)
+		}
+		if o.sql && o.db_action != .Query {
+			return strings.clone("--sql only applies to db query", a)
+		}
+		if o.null_missing_columns && !(o.db_action == .Query && o.sql) {
+			return strings.clone("--null-missing-columns in db requires db query --sql", a)
+		}
+		if o.sq && o.db_action != .Edit && o.db_action != .Query {
+			return strings.clone("--sq only applies to db edit and db query", a)
+		}
+		if o.sql && o.sq {
+			return strings.clone("--sql and --sq are mutually exclusive", a)
+		}
+		if .Max_Steps in o.cli_set && o.db_action != .Edit && o.db_action != .Query {
+			return strings.clone("--max-steps only applies to db edit and db query", a)
+		}
+		if o.raw {
+			if o.db_action != .Query {
+				return strings.clone("-r/--raw-output only applies to db query", a)
+			}
+			if o.to_render != .None || o.to_jcs || (o.has_to && (o.to_spec != engine.spec_of_id(.Json) || o.to_framing != .Single)) {
+				return strings.clone("-r/--raw-output cannot be combined with --to renderers or non-JSON formats", a)
+			}
+		}
+		if (o.db_keep_raw_set || o.infer) && o.db_action != .Put && o.db_action != .Sync {
+			return strings.clone("--keep-raw, --no-keep-raw, and --infer only apply to db put and db sync", a)
+		}
+		if (len(o.db_tags) > 0 || o.has_from || o.dsv_in.no_header || o.dsv_in.delimiter != 0 || .Dups in o.cli_set) && o.db_action != .Put {
+			return strings.clone("--from, --tag, --no-header, --delimiter, and --dups only apply to db put", a)
+		}
+		if o.db_alias_set && o.db_action != .Put && o.db_action != .Mv {
+			return strings.clone("--alias only applies to db put and db mv", a)
+		}
+		if o.db_prefix_set && o.db_action != .Ls {
+			return strings.clone("--prefix only applies to db ls", a)
+		}
+		if len(o.globs) > 0 {
+			if o.db_action != .Ls && o.db_action != .Sync && o.db_action != .Query && o.db_action != .Search {
+				return strings.clone("-g/--glob only applies to db ls, db sync, db query, and db search", a)
+			}
+			if o.db_action == .Query && (o.sql || o.sq || o.db_file_set) {
+				return strings.clone("-g/--glob in db query only applies to jq streaming mode (not --sql, --sq, or --file)", a)
+			}
+		}
+		if (o.no_ignore || o.db_delete || o.db_force) && o.db_action != .Sync {
+			return strings.clone("--no-ignore, --delete, and --force only apply to db sync", a)
+		}
+		if o.db_changed && o.db_action != .Export {
+			return strings.clone("--changed only applies to db export", a)
+		}
+		if o.db_file_set {
+			if !(o.db_action == .Query || (o.db_action == .Index && o.db_index_action == .Add)) {
+				return strings.clone("--file only applies to db index add and db query", a)
+			}
+			if o.db_action == .Query && (o.sql || o.sq) {
+				return strings.clone("--file in db query only applies to jq mode (not --sql or --sq)", a)
+			}
+		}
+		if (o.db_path_set || o.db_unique) && !(o.db_action == .Index && o.db_index_action == .Add) {
+			return strings.clone("--path and --unique only apply to db index add", a)
+		}
+		if (o.db_limit_set || o.db_keys_only || o.db_values_only) && o.db_action != .Search {
+			return strings.clone("--limit, --keys-only, and --values-only only apply to db search", a)
+		}
+		if o.db_keys_only && o.db_values_only {
+			return strings.clone("--keys-only and --values-only are mutually exclusive", a)
+		}
+		if (o.has_to || o.to_render != .None) && !is_output_action {
+			return strings.clone("--to only applies to db get, ls, stat, compact, sync, export, index ls, query, and search", a)
+		}
+		if o.max_width > 0 && o.to_render == .None {
+			return strings.clone("--max-width requires --to table or --to markdown", a)
+		}
+		layout_used := o.compact || o.indent_set || o.tab || o.sort_keys || o.ascii
+		if layout_used && !is_output_action {
+			return strings.clone("output formatting flags only apply to db get, ls, stat, compact, sync, export, index ls, query, and search", a)
+		}
+		if layout_used && o.db_action == .Get && !o.has_to {
+			return strings.clone("output formatting flags on db get require --to", a)
+		}
+		if o.to_jcs && (o.indent_set || o.tab || o.ascii) {
+			return strings.clone("--indent, --tab, and --ascii-output cannot be combined with --to json:jcs", a)
+		}
+		if o.has_to && o.to_render == .None {
+			if te, tok := engine.entry_of_spec(o.to_spec); tok {
+				if te.binary && layout_used {
+					return strings.clone("output formatting flags do not apply to binary --to formats", a)
+				}
+				if te.id == .Json && (o.to_framing == .Lines || o.to_framing == .Seq) && (o.tab || (o.indent_set && o.indent > 0)) {
+					return strings.clone("--indent > 0 and --tab cannot be combined with line-framed --to ndjson/json-seq", a)
+				}
+			}
+		}
+		switch o.db_action {
+		case .None:
+		case .Init:
+			if len(o.files) != 1 { return strings.clone("db init requires <store>", a) }
+		case .Put:
+			if len(o.files) < 2 || len(o.files) > 3 { return strings.clone("db put requires <store> <path> [input|-]", a) }
+		case .Get:
+			if len(o.files) != 2 { return strings.clone("db get requires <store> <path|alias>", a) }
+		case .Edit:
+			if len(o.files) != 3 { return strings.clone("db edit requires <store> <path|alias> <expr>", a) }
+		case .Rm:
+			if len(o.files) != 2 { return strings.clone("db rm requires <store> <path|alias>", a) }
+		case .Mv:
+			if len(o.files) != 3 { return strings.clone("db mv requires <store> <old> <new>", a) }
+		case .Ls:
+			if len(o.files) != 1 { return strings.clone("db ls requires <store>", a) }
+		case .Stat:
+			if len(o.files) < 1 || len(o.files) > 2 { return strings.clone("db stat requires <store> [path|alias]", a) }
+		case .Compact:
+			if len(o.files) != 1 { return strings.clone("db compact requires <store>", a) }
+		case .Sync:
+			if len(o.files) != 2 { return strings.clone("db sync requires <store> <dir>", a) }
+		case .Export:
+			if len(o.files) != 2 { return strings.clone("db export requires <store> <dir>", a) }
+		case .Query:
+			if len(o.files) != 2 { return strings.clone("db query requires <store> <query>", a) }
+		case .Search:
+			if len(o.files) != 2 { return strings.clone("db search requires <store> <query>", a) }
+		case .Index:
+			switch o.db_index_action {
+			case .None:
+				return strings.clone("db index requires an action (add, rm, ls)", a)
+			case .Add:
+				if len(o.files) != 2 { return strings.clone("db index add requires <store> <name> --file <ref> --path <col_or_ptr>", a) }
+				if !o.db_file_set { return strings.clone("db index add requires --file <path|alias>", a) }
+				if !o.db_path_set { return strings.clone("db index add requires --path <col_or_ptr>", a) }
+			case .Rm:
+				if len(o.files) != 2 { return strings.clone("db index rm requires <store> <name>", a) }
+			case .Ls:
+				if len(o.files) != 1 { return strings.clone("db index ls requires <store>", a) }
+			}
+		}
+		return ""
+	}
 	if cmd == .Merge {
 		if o.merge_has_ours && o.merge_has_theirs {
 			return strings.clone("--ours and --theirs are mutually exclusive", a)
@@ -616,7 +769,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		case .Sample:              verb_msg = "does not apply to schema sample"
 		case .Odin:                verb_msg = "does not apply to schema odin"
 		case .Inspect:             verb_msg = "does not apply to inspect"
-		case .Root, .Config, .Serve:
+		case .Root, .Config, .Serve, .Db:
 		}
 		if verb_msg != "" {
 			for so in scope_opts {

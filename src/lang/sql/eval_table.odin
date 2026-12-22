@@ -1,6 +1,7 @@
 package sql
 
 import "base:runtime"
+import "core:strings"
 import "stury:lib/query"
 
 // Materialized table collection (CTEs, aux tables, subqueries, UNNEST, table embeds)
@@ -12,24 +13,71 @@ Cte_Table :: struct {
 }
 
 @(private = "file")
-lookup_aux_value :: proc(run: ^Run, name: string) -> (query.Value, bool) {
+lookup_aux_value :: proc(run: ^Run, name: string) -> (val: query.Value, found: bool, end: query.Run_End) {
+	// Exact match first, then case-insensitive fallback on caller-supplied aux tables.
+	for a in run.aux {
+		if a.name == name {
+			return a.value, true, .Done
+		}
+	}
 	for a in run.aux {
 		if ascii_eq_fold(a.name, name) {
-			return a.value, true
+			return a.value, true, .Done
 		}
 	}
 	// Prefer explicit `--with` / URI aux entries (`pv.is_aux`) over lexical `$var` / arg-2 bindings.
 	for pv in run.opts.params {
 		if pv.is_aux && ascii_eq_fold(pv.name, name) {
-			return pv.value, true
+			return pv.value, true, .Done
 		}
 	}
 	for pv in run.opts.params {
 		if !pv.is_aux && ascii_eq_fold(pv.name, name) {
-			return pv.value, true
+			return pv.value, true, .Done
 		}
 	}
-	return query.ABSENT, false
+	// Check previously lazily loaded catalog tables.
+	if run.lazy_aux != nil {
+		for a in run.lazy_aux^ {
+			if a.name == name {
+				return a.value, true, .Done
+			}
+		}
+	}
+	// Lazy store catalog fallback (`stury db query --sql`).
+	if sp := run.opts.store_join; sp != nil && sp.load_table != nil {
+		lv, lok, st := sp.load_table(sp.ctx, name, .Sql, run.h)
+		if st != .Ok {
+			return query.ABSENT, false, map_heap_end(run.h)
+		}
+		if lok {
+			alloc := query.heap_allocator(run.h)
+			if run.lazy_aux == nil {
+				la, aerr := new([dynamic]Aux_Table, alloc)
+				if aerr != nil {
+					query.release(run.h, lv)
+					run.err_msg = "memory budget exceeded"
+					return query.ABSENT, false, .Exceeded
+				}
+				la.allocator = alloc
+				run.lazy_aux = la
+			}
+			cl_name, nerr := strings.clone(name, alloc)
+			if nerr != nil {
+				query.release(run.h, lv)
+				run.err_msg = "memory budget exceeded"
+				return query.ABSENT, false, .Exceeded
+			}
+			if _, perr := append(run.lazy_aux, Aux_Table{name = cl_name, value = lv}); perr != nil {
+				delete(cl_name, alloc)
+				query.release(run.h, lv)
+				run.err_msg = "memory budget exceeded"
+				return query.ABSENT, false, .Exceeded
+			}
+			return lv, true, .Done
+		}
+	}
+	return query.ABSENT, false, .Done
 }
 
 @(private = "file")
@@ -352,7 +400,8 @@ collect_table_rows :: proc(
 			return .Done
 		}
 		if tbl.embed_src.source == .Aux {
-			av, found := lookup_aux_value(run, tbl.embed_src.name)
+			av, found, lend := lookup_aux_value(run, tbl.embed_src.name)
+			if lend != .Done { return lend }
 			if !found {
 				if tbl.embed_src.is_uri {
 					run.err_msg = "unbound external source URI in FROM/JOIN"
@@ -406,7 +455,8 @@ collect_table_rows :: proc(
 		return .Done
 
 	case .Aux:
-		val, found := lookup_aux_value(run, tbl.name)
+		val, found, lend := lookup_aux_value(run, tbl.name)
+		if lend != .Done { return lend }
 		if !found {
 			if tbl.is_uri {
 				run.err_msg = "unbound external source URI in FROM/JOIN"
@@ -599,7 +649,8 @@ exec_materialized_stmt :: proc(
 		}
 		left_slice = left_rows[:]
 	} else if s.from.source == .Aux && len(s.from.path) == 0 && len(s.joins) == 0 {
-		val, found := lookup_aux_value(run, s.from.name)
+		val, found, lend := lookup_aux_value(run, s.from.name)
+		if lend != .Done { return lend }
 		if !found {
 			if s.from.is_uri {
 				run.err_msg = "unbound external source URI in FROM/JOIN"
@@ -638,6 +689,7 @@ exec_materialized_stmt :: proc(
 		h              = h,
 		opts           = run.opts,
 		aux            = run.aux,
+		lazy_aux       = run.lazy_aux,
 		main_rows      = run.main_rows, // borrowed read-only view for nested `.Main` / LATERAL subqueries
 		main_is_framed = run.main_is_framed,
 		use_groups     = sub_uses_groups,
@@ -659,6 +711,7 @@ exec_materialized_stmt :: proc(
 	sub.win_inputs.allocator = alloc
 	if lend := resolve_run_limit_offset(&sub, s); lend != .Done {
 		run.subquery_cache = sub.subquery_cache
+		run.lazy_aux = sub.lazy_aux
 		run.ec = sub.ec
 		run.ec.run = run
 		run.ec.ctes = prev_ctes
@@ -670,6 +723,7 @@ exec_materialized_stmt :: proc(
 	configure_topk(&sub, s)
 	defer {
 		run.subquery_cache = sub.subquery_cache
+		run.lazy_aux = sub.lazy_aux
 		run.ec = sub.ec
 		run.ec.run = run
 		run.ec.ctes = prev_ctes

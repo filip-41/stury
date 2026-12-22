@@ -19,6 +19,10 @@ Doc_Ext :: struct {
 	format:       Format_Ext,
 	// Compact spreadsheet archive & packed OOXML coordinate map (XLSX/XLSM surgical editing); zero for other formats.
 	sheet:        Sheet_Map,
+	// Optional container provenance carried by loaded `.bstury` documents (zero for other formats).
+	container_origin_format:  Format_Id,
+	container_origin_framing: u8,
+	container_compression:    u8,
 }
 
 // Per-format data beside the nodes, nil for formats that store none.

@@ -923,46 +923,13 @@ decode_tabular_stream_impl :: proc(
 		}
 	}
 
-	// Build `Tabular_Ext.slots` ONCE with an unpredictable hash seed when `hash_seed == 0`.
-	slots_n, sok := tape.tabular_slots_len(int(ncols))
-	if !sok {
-		return {}, limit_err(.Nodes, "tabular slots")
+	tab_ext, te_err := build_tabular_ext(
+		doc_src, tables, keys, nrows, ncols, dups_b, delim, comment, dsv_flags, hash_seed, allocator,
+	)
+	if te_err.kind != .None {
+		return {}, te_err
 	}
-	if slots_n > 0 {
-		sl, serr := make([]u32, slots_n, allocator)
-		if serr != nil { return {}, ierr(.Out_Of_Memory, "tabular slots") }
-		slots = sl
-	}
-	seed := hash_seed
-	if seed == 0 {
-		seed = tape.random_seed()
-		if seed == 0 {
-			seed = 0x517C_C1B7_2722_0A95 ~ (u64(nrows) << 17) ~ u64(ncols)
-		}
-	}
-	repeat := tape.fill_tabular_slots(doc_src, &SPEC_FORMATS[.Bstury], keys, slots, seed)
-	if tape.Duplicates(dups_b) == .Refuse && repeat >= 0 {
-		return {}, ierr(.Bad_Data, "duplicate headers under dups=.Refuse")
-	}
-	tables[0] = tape.Table {
-		node        = tape.ROOT,
-		keys_lo     = 0,
-		keys_n      = ncols,
-		first_row   = 1 if nrows > 0 else 0,
-		width       = ncols if nrows > 0 else 0,
-		slots_lo    = 0,
-		slots_len   = u32(slots_n),
-		unique_keys = b32(ncols > 0 && repeat < 0),
-	}
-
-	tab_ext := tape.Tabular_Ext {
-		tables  = tables,
-		keys    = keys,
-		slots   = slots,
-		seed    = seed,
-		dups    = tape.Duplicates(dups_b),
-		options = unpack_dsv_flags(delim, comment, dsv_flags),
-	}
+	slots = tab_ext.slots
 
 	src_end_out := u64(0)
 	if !borrow {
@@ -979,5 +946,58 @@ decode_tabular_stream_impl :: proc(
 		counts  = counts,
 		tab_ext = tab_ext,
 		src_end = src_end_out,
+	}, {}
+}
+
+// Shared `Tabular_Ext` + slot table builder for `load_tabular` and `fetch_rows` (cold path).
+@(private)
+build_tabular_ext :: proc(
+	doc_src: []u8,
+	tables: []tape.Table,
+	keys: []tape.Node,
+	nrows, ncols: u32,
+	dups_b, delim, comment, dsv_flags: u8,
+	hash_seed: u64,
+	allocator: runtime.Allocator,
+) -> (tab_ext: tape.Tabular_Ext, err: Error) {
+	slots_n, sok := tape.tabular_slots_len(int(ncols))
+	if !sok {
+		return {}, limit_err(.Nodes, "tabular slots")
+	}
+	slots: []u32
+	if slots_n > 0 {
+		sl, serr := make([]u32, slots_n, allocator)
+		if serr != nil { return {}, ierr(.Out_Of_Memory, "tabular slots") }
+		slots = sl
+	}
+	seed := hash_seed
+	if seed == 0 {
+		seed = tape.random_seed()
+		if seed == 0 {
+			seed = 0x517C_C1B7_2722_0A95 ~ (u64(nrows) << 17) ~ u64(ncols)
+		}
+	}
+	repeat := tape.fill_tabular_slots(doc_src, &SPEC_FORMATS[.Bstury], keys, slots, seed)
+	if tape.Duplicates(dups_b) == .Refuse && repeat >= 0 {
+		if len(slots) > 0 { delete(slots, allocator) }
+		return {}, ierr(.Bad_Data, "duplicate headers under dups=.Refuse")
+	}
+	tables[0] = tape.Table {
+		node        = tape.ROOT,
+		keys_lo     = 0,
+		keys_n      = ncols,
+		first_row   = 1 if nrows > 0 else 0,
+		width       = ncols if nrows > 0 else 0,
+		slots_lo    = 0,
+		slots_len   = u32(slots_n),
+		unique_keys = b32(ncols > 0 && repeat < 0),
+	}
+	return tape.Tabular_Ext {
+		tables  = tables,
+		keys    = keys,
+		slots   = slots,
+		seed    = seed,
+		dups    = tape.Duplicates(dups_b),
+		options = unpack_dsv_flags(delim, comment, dsv_flags),
 	}, {}
 }

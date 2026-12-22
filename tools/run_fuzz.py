@@ -107,6 +107,7 @@ TARGETS: dict[str, TargetSpec] = {
     "arrow": TargetSpec("arrow", "columnar", "codecs", dict_name="arrow", max_len=65536, min_cov=120),
     "sheet": TargetSpec("sheet", "sheet", "codecs", dict_name="sheet", max_len=65536, min_cov=120),
     "bstury": TargetSpec("bstury", "bstury", "codecs", dict_name="bstury", max_len=65536, min_cov=100),
+    "store": TargetSpec("store", "store", "codecs", max_len=65536, min_cov=80),
     # Formats: per-family text, markup, and binary codecs.
     "json": TargetSpec("json", "text", "formats", dict_name="json", max_len=16384, min_cov=120),
     "toml": TargetSpec("toml", "text", "formats", dict_name="toml", max_len=16384, min_cov=120),

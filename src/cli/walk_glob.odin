@@ -3,190 +3,21 @@ package cli
 import "base:runtime"
 import "core:strings"
 import "stury:engine"
+import "stury:lib/base/spell"
 
-@(optimization_mode = "favor_size")
-glob_of :: proc(text: string) -> (g: Glob) {
-	p := text
-	if strings.has_prefix(p, "!") {
-		g.negated = true
-		p = p[1:]
-	}
-	if len(p) > 1 && strings.has_suffix(p, "/") {
-		g.dir_only = true
-		p = p[:len(p) - 1]
-	}
-	g.anchored = strings.contains_rune(p, '/')
-	g.pattern = strings.trim_prefix(p, "/")
-	return g
-}
+glob_of :: spell.glob_of
 
 @(optimization_mode = "favor_size")
 glob_matches :: proc(g: Glob, rel: string, dir: bool, ignore_case := DEFAULT_IGNORE_CASE) -> bool {
-	if g.pattern == "" {
-		return false
-	}
-	if g.dir_only && !dir {
-		return false
-	}
-	target := rel if g.anchored else rel[strings.last_index_byte(rel, '/') + 1:]
-	return glob_match(g.pattern, target, ignore_case)
+	return spell.glob_matches(g, rel, dir, ignore_case)
 }
 
 @(optimization_mode = "favor_size")
 glob_match :: proc(p, s: string, ignore_case := DEFAULT_IGNORE_CASE) -> bool {
-	pi, si := 0, 0
-	seg := true
-	star_p, star_s := -1, 0
-	dstar_p, dstar_s := -1, 0
-	for {
-		if pi < len(p) {
-			if seg && strings.has_prefix(p[pi:], "**/") {
-				for seg && strings.has_prefix(p[pi:], "**/") {
-					pi += 3
-				}
-				dstar_p, dstar_s = pi, si
-				star_p = -1
-				continue
-			}
-			if seg && p[pi:] == "**" {
-				return true
-			}
-			if p[pi] == '*' {
-				for pi + 1 < len(p) && p[pi + 1] == '*' {
-					pi += 1
-				}
-				pi += 1
-				star_p, star_s = pi, si
-				seg = false
-				continue
-			}
-			if si < len(s) {
-				if p[pi] == '?' {
-					if s[si] != '/' {
-						pi += 1
-						si += 1
-						seg = false
-						continue
-					}
-				} else if ce := class_end(p[pi:]) if p[pi] == '[' else 0; ce > 0 {
-					if s[si] != '/' && class_match(p[pi:pi + ce], s[si], ignore_case) {
-						pi += ce
-						si += 1
-						seg = false
-						continue
-					}
-				} else {
-					next_pi := pi + 1
-					pc := p[pi]
-					if pc == '\\' && next_pi < len(p) {
-						pc = p[next_pi]
-						next_pi += 1
-					}
-					sc := s[si]
-					matched := (fold_ascii(pc) == fold_ascii(sc)) if ignore_case else (pc == sc)
-					if matched {
-						pi = next_pi
-						si += 1
-						seg = (pc == '/')
-						continue
-					}
-				}
-			}
-		} else if si == len(s) {
-			return true
-		}
-
-		if star_p >= 0 && star_s < len(s) && s[star_s] != '/' {
-			star_s += 1
-			pi, si = star_p, star_s
-			seg = false
-			continue
-		}
-		if dstar_p >= 0 && dstar_s < len(s) {
-			if rel := strings.index_byte(s[dstar_s:], '/'); rel >= 0 {
-				dstar_s += rel + 1
-				pi, si = dstar_p, dstar_s
-				star_p = -1
-				seg = true
-				continue
-			}
-		}
-		return false
-	}
+	return spell.glob_match(p, s, ignore_case)
 }
 
-@(private = "file")
-fold_ascii :: #force_inline proc "contextless" (c: byte) -> byte {
-	return c + 32 if ('A' <= c && c <= 'Z') else c
-}
-
-// Length of a `[...]` class at the start of `p`, or 0 when unclosed.
-// `!` or `^` after `[` negates the class; a literal `]` right after `[` or `[!` is a member.
-@(private, optimization_mode = "favor_size")
-class_end :: proc(p: string) -> int {
-	if len(p) < 2 || p[0] != '[' {
-		return 0
-	}
-	i := 1
-	if i < len(p) && (p[i] == '!' || p[i] == '^') {
-		i += 1
-	}
-	first := true
-	for i < len(p) {
-		if p[i] == ']' && !first {
-			return i + 1
-		}
-		if p[i] == '\\' && i + 1 < len(p) {
-			i += 2
-		} else {
-			i += 1
-		}
-		first = false
-	}
-	return 0
-}
-
-@(private = "file", optimization_mode = "favor_size")
-class_match :: proc(p: string, c: byte, ignore_case: bool) -> bool {
-	end := len(p) - 1
-	negated := p[1] == '!' || p[1] == '^'
-	in_class := false
-	i := 1 + int(negated)
-	for i < end {
-		lo := p[i]
-		if lo == '\\' && i + 1 < end {
-			i += 1
-			lo = p[i]
-		}
-		i += 1
-		hi := lo
-		if i + 1 < end && p[i] == '-' {
-			i += 1
-			hi = p[i]
-			if hi == '\\' && i + 1 < end {
-				i += 1
-				hi = p[i]
-			}
-			i += 1
-		}
-		if lo > hi { continue }
-		if lo <= c && c <= hi {
-			in_class = true
-		} else if ignore_case {
-			fc := fold_ascii(c)
-			flo, fhi := fold_ascii(lo), fold_ascii(hi)
-			if (flo <= fc && fc <= fhi) || (lo <= fc && fc <= hi) {
-				in_class = true
-			} else if 'a' <= fc && fc <= 'z' {
-				uc := fc - 32
-				if lo <= uc && uc <= hi {
-					in_class = true
-				}
-			}
-		}
-	}
-	return in_class != negated
-}
+class_end :: spell.glob_class_end
 
 @(private, optimization_mode = "favor_size")
 glob_matches_dir_ancestor :: proc(g: Glob, rel: string) -> bool {

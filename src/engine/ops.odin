@@ -1088,21 +1088,82 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 	}, nil
 }
 
+@(private = "file")
+bstury_has_sheet_archive :: proc "contextless" (ov: ^edit.Overlay, target: sheet.Spec) -> bool {
+	if ov == nil || ov.base == nil || ov.base.ext == nil {
+		return false
+	}
+	sm := &ov.base.ext.sheet
+	if len(sm.archive) == 0 || len(sm.meta) == 0 {
+		return false
+	}
+	if ov.base.ext.container_origin_format != 0 {
+		return ov.base.ext.container_origin_format == tape.FORMAT_ID_SHEET + tape.Format_Id(target)
+	}
+	view, ok := tape.sheet_map_view(sm)
+	if !ok {
+		return false
+	}
+	if len(view.sheets) > 0 {
+		e := view.sheets[0]
+		if u64(e.target_lo) + u64(e.target_n) <= u64(len(view.bytes)) {
+			tgt := string(view.bytes[e.target_lo : e.target_lo + e.target_n])
+			return (tgt == "content.xml") == (target == .Ods)
+		}
+	}
+	return true
+}
+
 @(require_results)
 edit_commit :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator) -> (res: edit.Commit_Result, err: edit.Error) {
+	_, res, err = edit_commit_any(false, ov, target, opts, allocator)
+	return
+}
+
+// Same as `edit_commit`, also returning the re-built `tape.Document` (for same-family and
+// `.bstury`-backed sheet archive commits, avoiding redundant re-parsing or re-loading).
+@(require_results)
+edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
+	return edit_commit_any(true, ov, target, opts, allocator)
+}
+
+@(private = "file")
+edit_commit_any :: proc(want_doc: bool, ov: ^edit.Overlay, target: Spec, opts: edit.Options, allocator: runtime.Allocator) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
 	if ov == nil || ov.base == nil {
-		return {}, edit.refuse(.No_Document, "edit_commit requires an initialized overlay")
+		return {}, {}, edit.refuse(.No_Document, "edit_commit requires an initialized overlay")
 	}
 	resolved, eff_opts, ok := resolve_edit_target(ov, target, opts)
 	if !ok {
-		return {}, tape.Bad_Option{"target"}
+		return {}, {}, tape.Bad_Option{"target"}
 	}
 	base_spec, has_base := spec_of(ov.base.format)
 	if has_base && same_edit_family(base_spec, resolved) {
-		_, res, err = commit_same_family_any(false, ov, resolved, eff_opts, allocator)
-		return
+		return commit_same_family_any(want_doc, ov, resolved, eff_opts, allocator)
 	}
-	return commit_cross_format(ov, base_spec, has_base, resolved, eff_opts, allocator)
+	if _, is_bstury := base_spec.(bstury.Spec); has_base && is_bstury {
+		if sspec, is_sheet := resolved.(sheet.Spec); is_sheet && bstury_has_sheet_archive(ov, sspec) {
+			return commit_same_family_any(want_doc, ov, resolved, eff_opts, allocator)
+		}
+	}
+	res, err = commit_cross_format(ov, base_spec, has_base, resolved, eff_opts, allocator)
+	if err != nil || !want_doc {
+		return {}, res, err
+	}
+	rebuilt, berr := build(res.bytes, resolved, {budget = eff_opts.budget}, allocator)
+	if berr != nil {
+		edit.destroy_commit_result(&res)
+		return {}, {}, edit.refuse(.Invalid_Result, "re-reading committed document failed")
+	}
+	if eff_opts.own_src {
+		if tape.adopt_src(&rebuilt, res.bytes) {
+			res.bytes = nil
+		} else {
+			tape.clear_borrowed_archive(&rebuilt, res.bytes)
+		}
+	} else {
+		tape.clear_borrowed_archive(&rebuilt, res.bytes)
+	}
+	return rebuilt, res, nil
 }
 
 @(require_results)

@@ -275,7 +275,6 @@ entry_of_spec :: proc "contextless" (spec: Spec) -> (entry: Format_Entry, ok: bo
 	return entry_of_id(id)
 }
 
-@(private)
 entry_of_tape_id :: proc "contextless" (tid: tape.Format_Id) -> (entry: Format_Entry, ok: bool) {
 	for m in FORMATS {
 		if m.tape_id == tid {

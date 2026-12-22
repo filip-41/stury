@@ -511,7 +511,7 @@ save_documents :: proc(
 			}
 		}
 	}
-	use_body_zstd := opts.compression == .Zstd && !has_archive
+	use_body_zstd := opts.compression == .Zstd && !has_archive && !opts.per_doc_compression
 
 	any_zstd := false
 	first_fid := tape.Format_Id(0)

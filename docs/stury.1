@@ -374,6 +374,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR file |\-\-no\-config]
 [\fIbudget options\fR]
 .br
+.B stury db
+\fIaction\fR [\fIoptions\fR] ...
+.br
 .B stury completions
 .I bash|zsh|fish
 .br
@@ -404,7 +407,7 @@ This page covers stury's subcommands, options, formats, and differences
 from jq.
 .PP
 A subcommand (\fBcheck\fR, \fBfmt\fR, \fBedit\fR,
-\fBdiff\fR, \fBmerge\fR, \fBinspect\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, \fBcompletions\fR, or \fBhelp\fR) is recognized when it is the first non\-option
+\fBdiff\fR, \fBmerge\fR, \fBinspect\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, \fBdb\fR, \fBcompletions\fR, or \fBhelp\fR) is recognized when it is the first non\-option
 argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
 With no
 .I file
@@ -632,6 +635,19 @@ Supported operations are \fBping\fR, \fBstats\fR, \fBcompile\fR,
 \fBquery\fR (including streaming \fB"stream":true\fR emitting \fB"value"\fR
 for JSON or \fB"output"\fR for non\-tabular text formats), \fBcheck\fR,
 \fBfmt\fR, \fBinspect\fR, \fBdiff\fR, and \fBedit\fR.
+.TP
+.B db \fIaction\fR [\fIoptions\fR] ...
+Manages a directory\-backed, indexed multi\-format filestore (\fB.stdb/\fR)
+storing documents as immutable \fB.bstury\fR blobs with optional Zstd raw text
+sidecars (\fB\-\-keep\-raw\fR/\fB\-\-no\-keep\-raw\fR), CRC\-32 verified
+\fBmanifest.stdb\fR, equality hash indexes accelerating SQL/\fBsq\fR joins, and
+an incremental UTF\-8 trigram fuzzy search index.
+Supported actions are \fBinit\fR, \fBput\fR, \fBget\fR, \fBedit\fR, \fBrm\fR,
+\fBmv\fR, \fBls\fR, \fBstat\fR, \fBcompact\fR, \fBsync\fR, \fBexport\fR,
+\fBindex\fR (\fBadd\fR|\fBrm\fR|\fBls\fR), \fBquery\fR
+(\fB\-\-sql\fR|\fB\-\-sq\fR|\fB\-\-file\fR|\fB\-g\fR), and \fBsearch\fR
+(\fB\-\-limit\fR \fIn\fR, \fB\-g\fR/\fB\-\-glob\fR, \fB\-\-keys\-only\fR,
+\fB\-\-values\-only\fR).
 .TP
 .B completions \fIbash|zsh|fish\fR
 Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR

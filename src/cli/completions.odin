@@ -22,6 +22,7 @@ Comp_Scope :: enum u8 {
 	Odin,
 	Config,
 	Serve,
+	Db,
 }
 
 @(private)
@@ -37,6 +38,7 @@ Root_Help_Group :: enum u8 {
 	Checks_CI,
 	Modes,
 	Serve,
+	Db,
 	General,
 }
 
@@ -51,7 +53,7 @@ SC_DSV_OUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}
 @(private = "file")
 SC_YAML_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}
 @(private = "file")
-SC_LAYOUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Diff, .Inspect, .Infer, .Sample}
+SC_LAYOUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Diff, .Inspect, .Infer, .Sample, .Db}
 @(private)
 SC_SCHEMA_OPTS :: Comp_Scopes{.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Sample, .Odin}
 @(private = "file")
@@ -112,6 +114,7 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"schema",      "Infer, sample, emit Odin (odin), or diff schemas"},
 	{"config",      "Print, validate, or export schema for project configuration"},
 	{"serve",       "Run persistent NDJSON server over a socket, named pipe, or --stdio"},
+	{"db",          "Manage a directory-backed indexed multi-format filestore (.stdb/)"},
 	{"completions", "Generate shell completion scripts"},
 	{"help",        "Show help for stury or a subcommand"},
 }
@@ -124,16 +127,41 @@ COMP_SCHEMA_VERBS := [?]Comp_Cmd{
 	{"diff",   "Compare two schemas for compatibility"},
 }
 
+@(private, rodata)
+COMP_DB_ACTIONS := [?]Comp_Cmd{
+	{"init",    "Initialize a store directory, LOCK, and manifest.stdb"},
+	{"put",     "Insert or replace a document from any supported format"},
+	{"get",     "Retrieve a stored document (verbatim or converted via --to)"},
+	{"edit",    "Edit a stored document in place with jq or --sq"},
+	{"rm",      "Remove a document entry from the catalog"},
+	{"mv",      "Rename a logical path and optionally update its alias"},
+	{"ls",      "List stored entries from manifest.stdb"},
+	{"stat",    "Show store-wide or per-file statistics"},
+	{"compact", "Merge index deltas and garbage-collect unreferenced files"},
+	{"sync",    "Incrementally sync a directory tree into the store"},
+	{"export",  "Export stored documents back to a directory tree"},
+	{"index",   "Manage persistent equality hash indexes (add, rm, ls)"},
+	{"query",   "Query stored documents with jq, --sql, or --sq"},
+	{"search",  "Fuzzy-search keys and string values across stored files"},
+}
+
+@(private, rodata)
+COMP_DB_INDEX_ACTIONS := [?]Comp_Cmd{
+	{"add", "Build and register an equality hash index on a stored file"},
+	{"rm",  "Remove a registered index from the catalog"},
+	{"ls",  "List registered indexes from manifest.stdb"},
+}
+
 // Single source of truth for CLI flag metadata across --help and bash, zsh, and fish completions.
 // Hidden flags (binary) stay in COMP_FLAGS for arity/pattern generation but are skipped in help and completion candidates.
 @(private, rodata)
 COMP_FLAGS := [?]Comp_Flag{
 	// Formats & framing
-	{"from",            "",  "Input format", .Format_In, SC_ALL + {.Merge}, .Input, "", false, false},
-	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample, .Config}, .Output, "", false, false},
-	{"output",          "o", "Write output atomically to file (infers format/compression from extension)", .File, SC_COMPRESS_OUT + {.Check, .Config, .Merge}, .Output, "", false, false},
+	{"from",            "",  "Input format", .Format_In, SC_ALL + {.Merge, .Db}, .Input, "", false, false},
+	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample, .Config, .Db}, .Output, "", false, false},
+	{"output",          "o", "Write output atomically to file (infers format/compression from extension)", .File, SC_COMPRESS_OUT + {.Check, .Config, .Merge, .Db}, .Output, "", false, false},
 	{"seq",             "",  "Use RFC 7464 JSON text sequences", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}, .Input, "", false, false},
-	{"dups",            "",  "Duplicate object key policy (default, last, first, all, refuse)", .Dups, SC_ALL + {.Serve, .Merge}, .Input, "", false, false},
+	{"dups",            "",  "Duplicate object key policy (default, last, first, all, refuse)", .Dups, SC_ALL + {.Serve, .Merge, .Db}, .Input, "", false, false},
 	// Query & input modes
 	{"null-input",      "n", "Use null as single input", .None, {.Root, .Check}, .Input, "", false, false},
 	{"raw-input",       "R", "Read lines as raw strings", .None, {.Root, .Check, .Edit}, .Input, "", false, false},
@@ -149,10 +177,10 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"args",            "",  "Remaining arguments as string array", .None, {.Root, .Edit}, .Query, "", false, false},
 	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root, .Edit}, .Query, "", false, false},
 	{"jsonpath",        "",  "Evaluate filter as RFC 9535 JSONPath", .None, {.Root, .Check}, .Query, "", false, false},
-	{"sql",             "",  "Evaluate filter as stateless SQL", .None, {.Root, .Check}, .Query, "", false, false},
-	{"sq",              "",  "Evaluate filter as Stury Query (sq)", .None, {.Root, .Check, .Edit}, .Query, "", false, false},
+	{"sql",             "",  "Evaluate filter as stateless SQL", .None, {.Root, .Check, .Db}, .Query, "", false, false},
+	{"sq",              "",  "Evaluate filter as Stury Query (sq)", .None, {.Root, .Check, .Edit, .Db}, .Query, "", false, false},
 	{"sq-shadowing-keywords", "", "sq keyword/builtin shadowing policy (disabled, warn, enforce, strict-enforce)", .Sq_Shadowing, {.Root, .Check, .Edit}, .Query, "", false, false},
-	{"null-missing-columns", "", "Treat missing SQL columns as NULL instead of errors", .None, {.Root, .Check}, .Query, "", false, false},
+	{"null-missing-columns", "", "Treat missing SQL columns as NULL instead of errors", .None, {.Root, .Check, .Db}, .Query, "", false, false},
 	{"xpath",           "",  "Evaluate filter as W3C XPath 1.0", .None, {.Root}, .Query, "", false, false},
 	{"xpath-ns",        "",  "Bind XML namespace prefix=uri for --xpath", .Any, {.Root}, .Query, "<p=uri>", true, false},
 	{"css",             "",  "Evaluate filter as CSS selector with optional display function", .None, {.Root}, .Query, "", false, false},
@@ -177,8 +205,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"ascii-output",    "a", "Escape non-ASCII characters in output", .None, SC_LAYOUT, .Output, "", false, false},
 	{"color-output",    "C", "Colorize output (JSON, diff, --diff, --to table)", .None, {.Root, .Fmt, .Edit, .Diff, .Inspect}, .Output, "", false, false},
 	{"monochrome-output", "M", "Disable colored output", .None, {.Root, .Fmt, .Edit, .Diff, .Inspect}, .Output, "", false, false},
-	{"max-width",       "",  "Maximum display width for --to table and --to markdown", .Any, {.Root, .Fmt, .Inspect}, .Output, "", false, false},
-	{"raw-output",      "r", "Output raw strings without JSON quotes", .None, {.Root}, .Output, "", false, false},
+	{"max-width",       "",  "Maximum display width for --to table and --to markdown", .Any, {.Root, .Fmt, .Inspect, .Db}, .Output, "<N>", false, false},
+	{"raw-output",      "r", "Output raw strings without JSON quotes", .None, {.Root, .Db}, .Output, "", false, false},
 	{"join-output",     "j", "Raw output without trailing newline", .None, {.Root}, .Output, "", false, false},
 	{"raw-output0",     "",  "Raw output terminated by NUL byte", .None, {.Root}, .Output, "", false, false},
 	{"unbuffered",      "",  "Flush output after each value", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Inspect}, .Output, "", false, false},
@@ -191,13 +219,13 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"encoding",        "",  "Input character encoding (auto, utf-8, utf-16le/be, utf-32le/be, latin1, windows-1252)", .Encoding, SC_ALL, .Input, "", false, false},
 	{"encoding-lossy",  "",  "Replace invalid byte sequences with U+FFFD during transcoding", .None, SC_ALL, .Tolerances, "", false, false},
 	// Project config
-	{"config",          "",  "Load explicit project configuration file", .File, SC_ALL + {.Config, .Serve, .Merge}, .Checks_CI, "", false, false},
-	{"no-config",       "",  "Disable project configuration discovery", .None, SC_ALL + {.Config, .Serve, .Merge}, .Checks_CI, "", false, false},
+	{"config",          "",  "Load explicit project configuration file", .File, SC_ALL + {.Config, .Serve, .Merge, .Db}, .Checks_CI, "", false, false},
+	{"no-config",       "",  "Disable project configuration discovery", .None, SC_ALL + {.Config, .Serve, .Merge, .Db}, .Checks_CI, "", false, false},
 	{"no-file-refs",    "",  "Disable SQL quoted file URI table loads", .None, {.Root}, .Query, "", false, false},
 	// Walking
-	{"glob",            "g", "Filter walked directory files by glob", .Any, SC_WALK, .Input, "<pat>", true, false},
+	{"glob",            "g", "Filter walked directory files by glob", .Any, SC_WALK + {.Db}, .Input, "<pat>", true, false},
 	{"files-from",      "",  "Read input file paths from file", .File, SC_WALK, .Input, "", false, false},
-	{"no-ignore",       "",  "Do not honor .gitignore, .ignore, or .sturyignore when walking", .None, SC_WALK, .Input, "", false, false},
+	{"no-ignore",       "",  "Do not honor .gitignore, .ignore, or .sturyignore when walking", .None, SC_WALK + {.Db}, .Input, "", false, false},
 	// Format-specific options
 	{"non-finite",      "",  "Tolerate NaN and Infinity in JSON/JSONC input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Merge, .Infer}, .Tolerances, "", false, false},
 	{"xml-arrays",      "",  "XML repeated-element array policy (auto, always, schema)", .Xml_Arrays, {.Root, .Check, .Fmt}, .Input, "", false, false},
@@ -209,9 +237,9 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"unread-entities", "",  "Tolerate unknown XML entities", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Merge, .Infer}, .Tolerances, "", false, false},
 	{"yaml-schema",     "",  "YAML tag resolution dialect (core, json, failsafe, 1.1)", .Yaml_Schema, SC_YAML_IN + {.Merge}, .Input, "", false, false},
 	{"out-yaml-schema", "",  "Output YAML tag resolution dialect (core, json, 1.1)", .Out_Yaml_Schema, {.Root, .Fmt, .Edit, .Infer, .Sample}, .Output, "", false, false},
-	{"delimiter",       "",  "Input DSV field delimiter", .Any, SC_DSV_IN, .Input, "<c>", false, false},
+	{"delimiter",       "",  "Input DSV field delimiter", .Any, SC_DSV_IN + {.Db}, .Input, "<c>", false, false},
 	{"comment",         "",  "Input DSV comment character", .Any, SC_DSV_IN, .Input, "<c>", false, false},
-	{"no-header",       "",  "Treat CSV/TSV/XLSX/ODS input as headerless", .None, SC_DSV_IN, .Input, "", false, false},
+	{"no-header",       "",  "Treat CSV/TSV/XLSX/ODS input as headerless", .None, SC_DSV_IN + {.Db}, .Input, "", false, false},
 	{"out-sheet",       "",  "Worksheet name for single-sheet XLSX/ODS output", .Any, {.Root, .Fmt}, .Output, "", false, false},
 	{"all-sheets",      "",  "Read all worksheets as an object (XLSX/ODS)", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, .Input, "", false, false},
 	{"header-row",      "",  "1-based worksheet row holding the header (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer, .Inspect}, .Input, "<N>", false, false},
@@ -223,7 +251,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"xlsx-autofilter", "",  "Add Excel autoFilter covering written table on XLSX output", .None, {.Root, .Fmt}, .Output, "", false, false},
 	{"xlsx-auto-width", "",  "Auto-size column widths on XLSX output", .None, {.Root, .Fmt}, .Output, "", false, false},
 	{"xlsx-shared-strings", "", "Deduplicate strings via xl/sharedStrings.xml on XLSX output", .None, {.Root, .Fmt}, .Output, "", false, false},
-	{"infer",           "",  "Infer scalar types in CSV/TSV/XML/HTML", .None, SC_DSV_IN, .Input, "", false, false},
+	{"infer",           "",  "Infer scalar types in CSV/TSV/XML/HTML", .None, SC_DSV_IN + {.Db}, .Input, "", false, false},
 	{"ragged",          "",  "Tolerate ragged CSV/TSV rows", .None, SC_DSV_IN, .Tolerances, "", false, false},
 	{"lazy-quotes",     "",  "Tolerate bare quotes in CSV/TSV", .None, SC_DSV_IN, .Tolerances, "", false, false},
 	{"out-delimiter",   "",  "Output DSV field delimiter", .Any, SC_DSV_OUT, .Output, "<c>", false, false},
@@ -301,19 +329,34 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"request-timeout",   "",  "Per-request evaluation timeout in milliseconds (0 disables)", .Any, {.Serve}, .Serve, "<ms>", false, false},
 	{"max-conns",         "",  "Maximum concurrent client connections", .Any, {.Serve}, .Serve, "<N>", false, false},
 	{"allow-files",       "",  "Allow contained file paths, jq imports, and external $ref loads", .None, {.Serve}, .Serve, "", false, false},
+	// Store (`db`)
+	{"alias",             "",  "Logical short alias for a stored file", .Any, {.Db}, .Db, "<name>", false, false},
+	{"tag",               "",  "Attach a tag to a stored file (repeatable)", .Any, {.Db}, .Db, "<tag>", true, false},
+	{"keep-raw",          "",  "Always store Zstd raw text sidecar for byte-verbatim edits", .None, {.Db}, .Db, "", false, false},
+	{"no-keep-raw",       "",  "Do not store Zstd raw text sidecar", .None, {.Db}, .Db, "", false, false},
+	{"prefix",            "",  "Filter listed store paths by prefix", .Any, {.Db}, .Db, "<prefix>", false, false},
+	{"delete",            "",  "Remove store entries missing from synced directory", .None, {.Db}, .Db, "", false, false},
+	{"force",             "",  "Overwrite or delete locally edited entries during db sync", .None, {.Db}, .Db, "", false, false},
+	{"changed",           "",  "Export only entries modified since last export", .None, {.Db}, .Db, "", false, false},
+	{"file",              "",  "Target file path or alias for db index add or db query", .Any, {.Db}, .Db, "<ref>", false, false},
+	{"path",              "",  "Column name or RFC 6901 JSON Pointer for db index add", .Any, {.Db}, .Db, "<path>", false, false},
+	{"unique",            "",  "Enforce uniqueness on non-null indexed keys", .None, {.Db}, .Db, "", false, false},
+	{"limit",             "",  "Maximum number of hits returned by db search (default 20)", .Any, {.Db}, .Db, "<N>", false, false},
+	{"keys-only",         "",  "Match keys only in db search", .None, {.Db}, .Db, "", false, false},
+	{"values-only",       "",  "Match string values only in db search", .None, {.Db}, .Db, "", false, false},
 	// Resilience & resource budgets
 	{"skip-bad",        "",  "Skip malformed records", .None, {.Root, .Check, .Fmt, .Infer}, .Budgets, "", false, false},
 	{"quarantine",      "",  "Write bad or invalid records to JSONL file", .File, {.Root, .Check, .Fmt, .Infer}, .Budgets, "", false, false},
 	{"threads",         "",  "Number of worker threads", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, .Budgets, "<N>", false, false},
-	{"max-depth",       "",  "Maximum container nesting depth", .Any, SC_ALL + {.Serve, .Merge}, .Budgets, "<N>", false, false},
-	{"max-memory",      "",  "Maximum memory budget in bytes", .Any, SC_ALL + {.Serve, .Merge}, .Budgets, "<N>", false, false},
-	{"max-steps",       "",  "Maximum jq execution steps", .Any, {.Root, .Check, .Edit, .Serve}, .Budgets, "<N>", false, false},
-	{"max-nodes",       "",  "Maximum tape node budget", .Any, SC_ALL + {.Serve, .Merge}, .Budgets, "<N>", false, false},
-	{"expansion-limit", "",  "Maximum YAML alias or XML entity expansion budget", .Any, SC_ALL + {.Serve}, .Budgets, "<N>", false, false},
+	{"max-depth",       "",  "Maximum container nesting depth", .Any, SC_ALL + {.Serve, .Merge, .Db}, .Budgets, "<N>", false, false},
+	{"max-memory",      "",  "Maximum memory budget in bytes", .Any, SC_ALL + {.Serve, .Merge, .Db}, .Budgets, "<N>", false, false},
+	{"max-steps",       "",  "Maximum jq execution steps", .Any, {.Root, .Check, .Edit, .Serve, .Db}, .Budgets, "<N>", false, false},
+	{"max-nodes",       "",  "Maximum tape node budget", .Any, SC_ALL + {.Serve, .Merge, .Db}, .Budgets, "<N>", false, false},
+	{"expansion-limit", "",  "Maximum YAML alias or XML entity expansion budget", .Any, SC_ALL + {.Serve, .Db}, .Budgets, "<N>", false, false},
 	// Meta
 	{"build-configuration", "", "Print build configuration", .None, {.Root}, .General, "", false, false},
 	{"version",         "V", "Print version", .None, {.Root}, .General, "", false, false},
-	{"help",            "h", "Show help", .None, SC_ALL + {.Config, .Serve, .Merge}, .General, "", false, false},
+	{"help",            "h", "Show help", .None, SC_ALL + {.Config, .Serve, .Merge, .Db}, .General, "", false, false},
 }
 
 // Collects deduplicated format (and optional renderer) names into `out`, returning the count written.
@@ -413,7 +456,11 @@ Comp_Domains :: struct {
 	subcmds_pat:       string,
 	sverbs:            string,
 	sverbs_pat:        string,
-	help_topics:       string,
+	db_actions:           string,
+	db_actions_pat:       string,
+	db_index_actions:     string,
+	db_index_actions_pat: string,
+	help_topics:          string,
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -462,14 +509,18 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		subcmds_pat       = join_cmd_names(COMP_SUBCOMMANDS[:], '|', alloc),
 		sverbs            = join_cmd_names(COMP_SCHEMA_VERBS[:], ' ', alloc),
 		sverbs_pat        = join_cmd_names(COMP_SCHEMA_VERBS[:], '|', alloc),
-		help_topics       = build_help_topics_words(alloc),
+		db_actions           = join_cmd_names(COMP_DB_ACTIONS[:], ' ', alloc),
+		db_actions_pat       = join_cmd_names(COMP_DB_ACTIONS[:], '|', alloc),
+		db_index_actions     = join_cmd_names(COMP_DB_INDEX_ACTIONS[:], ' ', alloc),
+		db_index_actions_pat = join_cmd_names(COMP_DB_INDEX_ACTIONS[:], '|', alloc),
+		help_topics          = build_help_topics_words(alloc),
 	}
 	defer {
 		for s in ([?]string{
 			dom.from_fmts, dom.to_fmts, dom.reports,
 			dom.compats, dom.xml_arrays, dom.xml_mixed, dom.yaml_schemas, dom.out_yaml_schemas,
 			dom.dups, dom.drafts, dom.compress, dom.decompress, dom.encodings, dom.path_outs, dom.sq_shadowings, dom.shells,
-			dom.subcmds, dom.subcmds_pat, dom.sverbs, dom.sverbs_pat, dom.help_topics,
+			dom.subcmds, dom.subcmds_pat, dom.sverbs, dom.sverbs_pat, dom.db_actions, dom.db_actions_pat, dom.db_index_actions, dom.db_index_actions_pat, dom.help_topics,
 		}) { delete(s, alloc) }
 	}
 

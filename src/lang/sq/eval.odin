@@ -22,6 +22,7 @@ Eval_Options :: struct {
 	args:           query.Value,
 	sources:        map[string]query.Value,
 	source_files:   map[string]string,
+	store_join:     ^query.Store_Join_Provider,
 	host:           ^query.Embed_Host,
 	steps:          ^query.Step_Budget,
 	max_depth:       int,
@@ -53,9 +54,12 @@ Run :: struct {
 	regex_cache:         query.Regex_Cache,
 	empty_args:          query.Value,
 	empty_args_ready:    bool,
-	empty_sources:       query.Value,
-	empty_sources_ready: bool,
-	decls_slots:         []query.Value,
+	empty_sources:          query.Value,
+	empty_sources_ready:    bool,
+	lazy_sources:           map[string]query.Value,
+	lazy_all_sources:       query.Value,
+	lazy_all_sources_ready: bool,
+	decls_slots:            []query.Value,
 	decls_seq:           []^Expr,
 	decls_checked:       bool,
 	decls_pure:          bool,
@@ -346,6 +350,20 @@ run_release_heap_state :: proc(run: ^Run) {
 		run.empty_sources = query.ABSENT
 		run.empty_sources_ready = false
 	}
+	if len(run.lazy_sources) > 0 {
+		h_alloc := query.heap_allocator(h)
+		for k, v in run.lazy_sources {
+			query.release(h, v)
+			delete(k, h_alloc)
+		}
+		delete(run.lazy_sources)
+		run.lazy_sources = nil
+	}
+	if run.lazy_all_sources_ready {
+		query.release(h, run.lazy_all_sources)
+		run.lazy_all_sources = query.ABSENT
+		run.lazy_all_sources_ready = false
+	}
 	for &v in run.decls_slots {
 		if v.kind != .Absent { query.release(h, v); v = query.ABSENT }
 	}
@@ -430,6 +448,74 @@ ctx_build_sources_value :: proc(ctx: ^Eval_Ctx, h: ^query.Heap, opts: Eval_Optio
 	return .Ok
 }
 
+// Lazily loads a single catalog entry from `ctx.opts.store_join` and caches it in `ctx.run.lazy_sources`.
+@(private)
+ctx_load_store_source :: proc(ctx: ^Eval_Ctx, name: string) -> (val: query.Value, found: bool, status: query.Status) {
+	if sv, sok := ctx.opts.sources[name]; sok {
+		return query.retain(sv), true, .Ok
+	}
+	if ctx.run != nil {
+		if lv, lok := ctx.run.lazy_sources[name]; lok {
+			return query.retain(lv), true, .Ok
+		}
+	}
+	sp := ctx.opts.store_join
+	if sp == nil || sp.load_table == nil || len(name) == 0 {
+		return query.ABSENT, false, .Ok
+	}
+	lv, lok, st := sp.load_table(sp.ctx, name, .Sq, ctx.h)
+	if st != .Ok {
+		return query.ABSENT, false, st
+	}
+	if !lok {
+		return query.ABSENT, false, .Ok
+	}
+	if ctx.run != nil {
+		alloc := query.heap_allocator(ctx.h)
+		if ctx.run.lazy_sources == nil {
+			m, merr := make(map[string]query.Value, 8, alloc)
+			if merr != nil {
+				query.release(ctx.h, lv)
+				return query.ABSENT, false, query.fail_memory(ctx.h)
+			}
+			ctx.run.lazy_sources = m
+		}
+		cl, cerr := strings.clone(name, alloc)
+		if cerr != nil {
+			query.release(ctx.h, lv)
+			return query.ABSENT, false, query.fail_memory(ctx.h)
+		}
+		ctx.run.lazy_sources[cl] = lv
+		return query.retain(lv), true, .Ok
+	}
+	return lv, true, .Ok
+}
+
+// Lazily materializes the full catalog object when bare `sources` is referenced dynamically.
+@(private)
+ctx_load_all_store_sources :: proc(ctx: ^Eval_Ctx) -> (val: query.Value, status: query.Status) {
+	if ctx.run != nil && ctx.run.lazy_all_sources_ready {
+		return query.retain(ctx.run.lazy_all_sources), .Ok
+	}
+	sp := ctx.opts.store_join
+	if sp == nil || sp.load_table == nil {
+		return run_empty_object(ctx.run, ctx.h, false)
+	}
+	lv, lok, st := sp.load_table(sp.ctx, "", .Sq, ctx.h)
+	if st != .Ok {
+		return query.ABSENT, st
+	}
+	if !lok {
+		return run_empty_object(ctx.run, ctx.h, false)
+	}
+	if ctx.run != nil {
+		ctx.run.lazy_all_sources = lv
+		ctx.run.lazy_all_sources_ready = true
+		return query.retain(lv), .Ok
+	}
+	return lv, .Ok
+}
+
 @(private = "file", cold)
 mark_raw_string_input :: proc(ctx: ^Eval_Ctx) {
 	if ctx.opts.input.mark == 0 && ctx.opts.source_file != "<null>" {
@@ -480,12 +566,18 @@ ctx_init_run :: proc(ctx: ^Eval_Ctx, run: ^Run, h: ^query.Heap, opts: Eval_Optio
 	}
 	if prog.uses_sources {
 		if len(opts.sources) == 0 {
-			sv, sst := run_empty_object(run, h, false)
-			if sst != .Ok {
-				ctx_destroy(ctx)
-				return sst
+			if opts.store_join != nil && opts.store_join.load_table != nil {
+				// Leave `sources_value` as `.Absent` so `sources.<name>` / `sources["path"]` resolve
+				// lazily via `ctx_load_store_source` and bare `sources` loads on demand.
+				ctx.sources_value = query.ABSENT
+			} else {
+				sv, sst := run_empty_object(run, h, false)
+				if sst != .Ok {
+					ctx_destroy(ctx)
+					return sst
+				}
+				ctx.sources_value = sv
 			}
-			ctx.sources_value = sv
 		} else {
 			if sst := ctx_build_sources_value(ctx, h, opts); sst != .Ok {
 				ctx_destroy(ctx)
@@ -932,6 +1024,27 @@ eval_declarations :: proc(ctx: ^Eval_Ctx) -> query.Status {
 					}
 				}
 			}
+			if !found && ctx.opts.store_join != nil && ctx.opts.store_join.load_table != nil {
+				if lv, lfound, lst := ctx_load_store_source(ctx, decl.name); lst != .Ok {
+					return lst
+				} else if lfound {
+					val, found = lv, true
+				} else if decl.source_spec.kind == .Text && len(decl.source_spec.text) > 0 {
+					if lv2, lf2, lst2 := ctx_load_store_source(ctx, decl.source_spec.text); lst2 != .Ok {
+						return lst2
+					} else if lf2 {
+						val, found = lv2, true
+					}
+				} else if decl.source_spec.kind == .Call && len(decl.source_spec.args) >= 1 {
+					if lit, lok := sq_static_literal_value(decl.source_spec.args[0]); lok && lit.kind == .String {
+						if lv2, lf2, lst2 := ctx_load_store_source(ctx, query.text_of(lit)); lst2 != .Ok {
+							return lst2
+						} else if lf2 {
+							val, found = lv2, true
+						}
+					}
+				}
+			}
 			if !found {
 				return ctx_raise_at(ctx, decl.offset, "source '", decl.name, "' was not provided by the host")
 			}
@@ -1244,6 +1357,9 @@ eval_ident_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status
 			return query.retain(ctx.args_value), .Ok
 		case .Sources:
 			if ctx.sources_value.kind == .Absent {
+				if ctx.opts.store_join != nil && ctx.opts.store_join.load_table != nil {
+					return ctx_load_all_store_sources(ctx)
+				}
 				return run_empty_object(ctx.run, ctx.h, false)
 			}
 			return query.retain(ctx.sources_value), .Ok

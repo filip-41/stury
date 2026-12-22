@@ -2,7 +2,7 @@
 
 `stury` queries, edits, validates, and converts structured data from the command line using jq, SQL, Stury Query (`sq`), JSONPath, XPath, or CSS across JSON, YAML, TOML, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet, spreadsheet, and native `.bstury` formats. Diagnostic messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq 1.8.2 ([Errors and exit codes](#errors-and-exit-codes)).
 
-Besides running filters, `stury` has eleven subcommands:
+Besides running filters, `stury` has twelve subcommands:
 
 - **`stury check`**: validates syntax, duplicate-key policy, and optional JSON Schema, SQL DDL, XSD, or DTD schemas, with `lines`, structured `json`, SARIF v2.1.0 (`sarif`), GitHub Actions (`github`), GitLab Code Quality (`gitlab`), or JUnit XML (`junit`) reports, plus `--baseline` / `--update-baseline` suppression.
 - **`stury fmt`**: reformats or transcodes inputs across formats, optionally validating against a schema first, with `--in-place`, `--check`, and unified `--diff` (`-d`).
@@ -13,8 +13,9 @@ Besides running filters, `stury` has eleven subcommands:
 - **`stury schema`**: infers a JSON Schema from data (`infer`), generates valid or invalid samples (`sample`), generates Odin types (`odin`), or runs `check` and `diff`.
 - **`stury config`**: prints or validates the active project configuration (`stury.toml`), or prints the bundled JSON Schema (`stury config schema`).
 - **`stury serve`**: runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (Unix), named pipe (Windows), or `--stdio` (all platforms) with S3-FIFO caching for compiled filters, schemas, and parsed documents.
+- **`stury db`**: manages a directory-backed, indexed, lossless multi-format filestore (`.stdb/`) with CRUD, directory `sync`/`export`, surgical raw-sidecar edits, equality hash indexes accelerating SQL/`sq` joins, and store-wide UTF-8 trigram fuzzy `search`.
 - **`stury completions`**: prints shell completion scripts for `bash`, `zsh`, or `fish` to stdout.
-- **`stury help`**: prints top-level or per-subcommand usage (`stury help [subcommand]`, `stury help schema <verb>`).
+- **`stury help`**: prints top-level or per-subcommand usage (`stury help [subcommand]`, `stury help schema <verb>`, `stury help db index`).
 
 **Contents:** [Quick examples](#quick-examples) · [Positional arguments and subcommands](#positional-arguments-and-subcommands) · [Options](#options) · [Formats](#supported-formats) · [Subcommands](#subcommands) · [Project configuration](#project-configuration-sturytoml--sturytoml) · [Builtins beyond jq 1.8.2](#builtins-beyond-jq-182) · [Errors and exit codes](#errors-and-exit-codes) · [Differences from jq 1.8.2](#differences-from-jq-182)
 
@@ -108,9 +109,11 @@ stury serve (--socket PATH | --stdio) [--max-cache N] [--max-request-bytes N]
             [--schema-draft D] [--format-assert] [--no-format NAME[,NAME...]]... [-L DIR]... [BUDGET OPTIONS]
             [--config FILE|--no-config]
 
+stury db <init|put|get|edit|rm|mv|ls|stat|compact|sync|export|index|query|search> [OPTIONS] ...
+
 stury completions <bash|zsh|fish>
 
-stury help [SUBCOMMAND] | stury help schema <infer|sample|odin|diff>
+stury help [SUBCOMMAND] | stury help schema <infer|sample|odin|diff> | stury help db index
 stury help <jq|sql|sq|jsonpath|xpath|css|formats|json|csv|yaml|xml|html|toml|dotenv|ini|hcl|properties|lua|cbor|msgpack|bstury|columnar|sheet|table|markdown>
 
 stury -h | -V | --build-configuration
@@ -169,7 +172,7 @@ stury --with o=docs/demo/files/owners.csv '.services[] | left_join($o; .team; .t
 
 ## Positional arguments and subcommands
 
-Subcommands (`check`, `fmt`, `edit`, `diff`, `merge`, `inspect`, `schema`, `config`, `serve`, `completions`, `help`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
+Subcommands (`check`, `fmt`, `edit`, `diff`, `merge`, `inspect`, `schema`, `config`, `serve`, `db`, `completions`, `help`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
 
 For filter execution:
 
@@ -676,9 +679,28 @@ Runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain s
 
 Errors return `{"id":..., "ok":false, "error":{"code":"<CODE>","message":"...","line":L?,"col":C?}}` with stable codes `INVALID_JSON`, `INVALID_REQUEST`, `UNKNOWN_OP`, `CACHE_MISS`, `REQUEST_TOO_LARGE`, `COMPILE_ERROR`, `PARSE_ERROR`, `RUNTIME_ERROR`, `BUDGET_EXCEEDED`, `TIMEOUT`, `FORBIDDEN_IO`, `UNSUPPORTED_FORMAT`, and `INTERNAL_ERROR`. Non-framing errors keep the persistent connection open.
 
+### `db`
+
+Manages a directory-backed, indexed, lossless multi-format filestore (`my.stdb/`). Documents from any supported input format are stored as immutable `.bstury` blobs alongside optional Zstd raw text sidecars (for byte-verbatim surgical edits), an IEEE CRC-32 verified `manifest.stdb`, advisory OS `LOCK` coordination, user-declared equality hash indexes accelerating SQL/`sq` equi-joins, and an automatically maintained store-wide UTF-8 trigram fuzzy search index.
+
+**Actions:**
+
+- `stury db init <store>` — initialize store directory, `LOCK`, and `manifest.stdb`.
+- `stury db put <store> <path> [input|-]` — insert or replace a document (`--from`, `--alias`, `--tag`, `--keep-raw`/`--no-keep-raw`, `--infer`, `--no-header`, `--delimiter`, `--dups`).
+- `stury db get <store> <path|alias> [--to fmt]` — return the raw sidecar verbatim when present and no `--to` is given, else encode from `.bstury`.
+- `stury db edit <store> <path|alias> [--sq] <expr>` — surgical raw-sidecar edit when `has_raw`, else semantic `.bstury` edit.
+- `stury db rm <store> <path|alias>` / `stury db mv <store> <old> <new> [--alias name]` — remove or rename catalog entries.
+- `stury db ls <store> [--prefix p] [-g/--glob pat]...` / `stury db stat <store> [path|alias]` — inspect catalog entries and store statistics from `manifest.stdb` without opening blobs.
+- `stury db sync <store> <dir> [-g/--glob pat]... [--no-ignore] [--delete] [--force] [--keep-raw|--no-keep-raw] [--infer]` — incrementally ingest changed/new files in one atomic commit (refusing to overwrite or delete locally edited entries without `--force`).
+- `stury db export <store> <dir> [--changed]` — export stored files back to `<dir>` (with path-traversal, symlink, and case-collision guards).
+- `stury db compact <store>` — merge all remaining index delta segments into clean bases and garbage-collect unreferenced blobs, index segments, and orphan temp files.
+- `stury db index add <store> <name> --file <path|alias> --path <col_or_ptr> [--unique]` / `rm <store> <name>` / `ls <store>` — manage persistent equality hash indexes accelerating SQL and `sq` joins.
+- `stury db query <store> [--sql [--null-missing-columns] | --sq | --file <path|alias> | -g/--glob pat] [-r/--raw-output] <query>` — query the catalog lazily with SQL (including virtual `_files`), `sq` (`sources.<alias>`), or `jq`.
+- `stury db search <store> <query> [--limit N] [-g/--glob pat]... [--keys-only | --values-only]` — ranked UTF-8 fuzzy search across all stored files using the incremental trigram index (supports `--to`, `-o`, `-c`, `-S`, `-a`, `--indent`, `--tab`, `--max-width`).
+
 ### `help`
 
-Prints top-level help (`stury help`), per-subcommand help (`stury help <subcommand>`), query-mode and format help (`stury help <jq|sql|sq|jsonpath|xpath|css|formats|json|csv|yaml|xml|html|toml|dotenv|ini|hcl|properties|lua|cbor|msgpack|bstury|columnar|sheet|table|markdown>` or `stury --<mode> --help`), or `schema` subverb help (`stury help schema <infer|sample|odin|diff>`). Top-level and subcommand help wrap to `$COLUMNS` (or terminal width, default 80 columns).
+Prints top-level help (`stury help`), per-subcommand help (`stury help <subcommand>`), query-mode and format help (`stury help <jq|sql|sq|jsonpath|xpath|css|formats|json|csv|yaml|xml|html|toml|dotenv|ini|hcl|properties|lua|cbor|msgpack|bstury|columnar|sheet|table|markdown>` or `stury --<mode> --help`), `schema` subverb help (`stury help schema <infer|sample|odin|diff>`), or `db index` help (`stury help db index`). Top-level and subcommand help wrap to `$COLUMNS` (or terminal width, default 80 columns).
 
 ### `completions`
 

@@ -1,20 +1,30 @@
 package sq
 
+import "base:runtime"
+import "core:strings"
 import "stury:lib/query"
 
 // Join clauses: equality-conjunct recognition over `query.Hash_Index` with deterministic
-// left-then-right output order, nested-loop fallback for lateral/non-equi joins, and
-// outer-join unmatched handling (right bindings bound to absent).
+// left-then-right output order, batched lazy persistent store hash-index probing, nested-loop
+// fallback for lateral/non-equi joins, and outer-join unmatched handling (right bindings bound to absent).
 
 @(private)
 Join_Cache :: struct {
-	h:               ^query.Heap,
-	clause:          ^Clause,
-	hashable:        bool,
-	single_eq:       bool,
-	has_pattern_key: bool,
-	index:           query.Hash_Index,
-	probe_key_expr:  ^Expr,
+	h:                 ^query.Heap,
+	clause:            ^Clause,
+	hashable:          bool,
+	single_eq:         bool,
+	has_pattern_key:   bool,
+	index:             query.Hash_Index,
+	probe_key_expr:    ^Expr,
+	right_key_expr:    ^Expr,
+	is_store_indexed:  bool,
+	store_pre_batched: bool,
+	store_handle:      query.Store_Join_Index_Handle,
+	store_probed:      query.Value_Set,
+	store_rows:        [dynamic]query.Value,
+	store_key_ords:    [dynamic][dynamic]u32, // parallel to `store_probed.entries` for O(1) lazy lookups
+	store_seen_refs:   map[u32]u32,           // `record_ref` -> 0-based index in `store_rows`
 }
 
 @(private = "file")
@@ -70,6 +80,14 @@ join_cache_destroy :: proc(c: ^Join_Cache) {
 	if c == nil { return }
 	if c.h != nil {
 		query.hash_index_destroy(&c.index)
+		if c.is_store_indexed {
+			query.value_set_destroy(&c.store_probed)
+			for r in c.store_rows { query.release(c.h, r) }
+			delete(c.store_rows)
+			for &ol in c.store_key_ords { delete(ol) }
+			delete(c.store_key_ords)
+			delete(c.store_seen_refs)
+		}
 		free(c, query.heap_allocator(c.h))
 	}
 }
@@ -190,12 +208,308 @@ join_build_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status) {
 	return true, .Ok
 }
 
+@(private = "file")
+sq_expr_to_store_table :: proc(e: ^Expr) -> (name: string, ok: bool) {
+	if e == nil || !sq_is_host_ident(e.base, .Sources) {
+		return "", false
+	}
+	#partial switch e.kind {
+	case .Member, .Opt_Member:
+		if len(e.name) > 0 { return e.name, true }
+	case .Index, .Opt_Index:
+		if e.lo != nil && e.lo.kind == .String && len(e.lo.text) > 0 {
+			return e.lo.text, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
+sq_expr_to_store_path :: proc(e: ^Expr, right_slot: int, alloc: runtime.Allocator) -> (path_expr: string, owned: bool, strict_path: bool, ok: bool) {
+	if e == nil || right_slot < 0 {
+		return "", false, false, false
+	}
+	steps: [32]string
+	n := 0
+	has_strict := false
+	cur := e
+	for cur != nil {
+		if cur.kind == .Ident {
+			if !cur.is_builtin && cur.slot == right_slot && n > 0 {
+				break
+			}
+			return "", false, false, false
+		}
+		if n >= len(steps) {
+			return "", false, false, false
+		}
+		#partial switch cur.kind {
+		case .Member:
+			has_strict = true
+			steps[n] = cur.name
+			n += 1
+			cur = cur.base
+		case .Opt_Member:
+			steps[n] = cur.name
+			n += 1
+			cur = cur.base
+		case .Index:
+			// Only object string-key indexing maps unambiguously to RFC 6901 member paths;
+			// integer indexing differs between arrays and numeric-key objects in sq.
+			if cur.lo == nil || cur.lo.kind != .String { return "", false, false, false }
+			has_strict = true
+			steps[n] = cur.lo.text
+			n += 1
+			cur = cur.base
+		case .Opt_Index:
+			if cur.lo == nil || cur.lo.kind != .String { return "", false, false, false }
+			steps[n] = cur.lo.text
+			n += 1
+			cur = cur.base
+		case:
+			return "", false, false, false
+		}
+	}
+	if n == 0 {
+		return "", false, false, false
+	}
+	// Single top-level member name not starting with `/` uses plain column syntax directly.
+	if n == 1 && len(steps[0]) > 0 && steps[0][0] != '/' {
+		return steps[0], false, has_strict, true
+	}
+	sb := strings.builder_make(0, 32, alloc)
+	for i := n - 1; i >= 0; i -= 1 {
+		strings.write_byte(&sb, '/')
+		for b in transmute([]u8)steps[i] {
+			if b == '~' {
+				strings.write_string(&sb, "~0")
+			} else if b == '/' {
+				strings.write_string(&sb, "~1")
+			} else {
+				strings.write_byte(&sb, b)
+			}
+		}
+	}
+	return strings.to_string(sb), true, has_strict, true
+}
+
+// Inserts rows returned by `store_join.probe_batch` into `c.index` (pre-batched clause-0 path), deduplicating by `record_ref`.
+@(private = "file")
+sq_store_join_ingest_batch :: proc(
+	ctx: ^Eval_Ctx,
+	c: ^Join_Cache,
+	cl: ^Clause,
+	bres: query.Store_Join_Batch_Result,
+) -> query.Status {
+	h := ctx.h
+	alloc := query.heap_allocator(h)
+	defer {
+		delete(bres.rows, alloc)
+		delete(bres.refs, alloc)
+	}
+	if len(bres.rows) == 0 {
+		return .Ok
+	}
+	bind_slot := cl.pattern.slot if cl.pattern != nil && cl.pattern.kind == .Bind else -1
+	jb := Join_Build_Ctx{ctx = ctx, cl = cl, right_key = c.right_key_expr, index = &c.index, bind_slot = bind_slot}
+	for elem, i in bres.rows {
+		if i < len(bres.refs) {
+			ref := bres.refs[i]
+			if ref in c.store_seen_refs {
+				query.release(h, elem)
+				continue
+			}
+			c.store_seen_refs[ref] = u32(i)
+		}
+		_, bst := join_build_cb(&jb, elem)
+		query.release(h, elem)
+		if bst != .Ok {
+			for j in i + 1 ..< len(bres.rows) {
+				query.release(h, bres.rows[j])
+			}
+			return bst
+		}
+	}
+	if jb.has_pattern_key {
+		c.has_pattern_key = true
+	}
+	return .Ok
+}
+
+// O(1)-amortized lazy store join lookup for `store_key`: probes the store index once per distinct key
+// and caches verified matching row ordinals in `c.store_key_ords` (no Hash_Index unseal/re-seal).
+@(private = "file")
+sq_store_join_lazy_lookup :: proc(
+	ctx: ^Eval_Ctx,
+	c: ^Join_Cache,
+	cl: ^Clause,
+	store_key: query.Value,
+) -> (ords: []u32, status: query.Status) {
+	h := ctx.h
+	alloc := query.heap_allocator(h)
+	if gid, already, fst := query.value_set_find(&c.store_probed, store_key); fst != .Ok {
+		return nil, fst
+	} else if already {
+		return c.store_key_ords[gid][:], .Ok
+	}
+
+	sp := ctx.opts.store_join
+	keys := [1]query.Value{store_key}
+	bres, bst := sp.probe_batch(sp.ctx, c.store_handle, .Sq, h, keys[:], nil)
+	if bst != .Ok {
+		return nil, bst
+	}
+	consumed := 0
+	defer {
+		for ci in consumed ..< len(bres.rows) {
+			query.release(h, bres.rows[ci])
+		}
+		delete(bres.rows, alloc)
+		delete(bres.refs, alloc)
+	}
+
+	gid, _, ast := query.value_set_add(&c.store_probed, store_key, detach = true)
+	if ast != .Ok {
+		return nil, ast
+	}
+	for len(c.store_key_ords) <= gid {
+		empty: [dynamic]u32
+		empty.allocator = alloc
+		if _, aerr := append(&c.store_key_ords, empty); aerr != nil {
+			return nil, query.fail_memory(h)
+		}
+	}
+	if len(bres.rows) == 0 {
+		return nil, .Ok
+	}
+
+	bind_slot := cl.pattern.slot if cl.pattern != nil && cl.pattern.kind == .Bind else -1
+	key_ords := make([dynamic]u32, 0, len(bres.rows), alloc)
+	ok_ords := false
+	defer if !ok_ords { delete(key_ords) }
+
+	for elem, i in bres.rows {
+		ref := bres.refs[i] if i < len(bres.refs) else u32(len(c.store_rows))
+		ord: u32
+		if existing_ord, seen := c.store_seen_refs[ref]; seen {
+			query.release(h, elem)
+			consumed = i + 1
+			ord = existing_ord
+		} else {
+			if _, aerr := append(&c.store_rows, elem); aerr != nil {
+				return nil, query.fail_memory(h)
+			}
+			consumed = i + 1
+			ord = u32(len(c.store_rows) - 1)
+			c.store_seen_refs[ref] = ord
+		}
+
+		// Verify right key matches `store_key` under `SQ_KEY_MODE`.
+		row_v := c.store_rows[ord]
+		if bind_slot >= 0 {
+			if row_v.kind == .Absent {
+				return nil, ctx_raise(ctx, "join pattern did not match a right-side row")
+			}
+			ctx_set_slot(ctx, bind_slot, query.retain(row_v))
+		} else {
+			matched, mst := match_pattern(ctx, cl.pattern, row_v, 0, true)
+			if mst != .Ok { return nil, mst }
+			if !matched {
+				return nil, ctx_raise(ctx, "join pattern did not match a right-side row")
+			}
+		}
+		rk, kst := eval_value_expr(ctx, c.right_key_expr)
+		if kst != .Ok { return nil, kst }
+		if rk.mark == SQ_PATTERN_MARK { c.has_pattern_key = true }
+		eq, eqst := query.equal_with(h, rk, store_key, SQ_KEY_MODE)
+		query.release(h, rk)
+		if eqst != .Ok { return nil, eqst }
+		if eq {
+			if _, aerr := append(&key_ords, ord); aerr != nil {
+				return nil, query.fail_memory(h)
+			}
+		}
+	}
+	c.store_key_ords[gid] = key_ords
+	ok_ords = true
+	return c.store_key_ords[gid][:], .Ok
+}
+
+// Pre-batches clause 0 store-indexed joins over a materialized outer `for` array so all matched
+// right rows are fetched in ONE sorted `bstury.fetch_rows` / `fetch_documents` batch.
 @(private)
-try_build_join_cache :: proc(st: ^For_Row_State, cl: ^Clause) -> (cache: ^Join_Cache, status: query.Status) {
+try_prefetch_for_store_join :: proc(st: ^For_Row_State, left_arr: query.Value) -> query.Status {
+	ctx := st.ctx
+	sp := ctx.opts.store_join
+	if sp == nil || sp.find_index == nil || sp.probe_batch == nil {
+		return .Ok
+	}
+	fb := st.fb
+	if len(fb.clauses) == 0 || fb.clauses[0].kind != .Join {
+		return .Ok
+	}
+	cl := &fb.clauses[0]
+	if find_join_cache(st, cl) != nil {
+		return .Ok
+	}
+	if cl.pattern == nil || cl.pattern.kind != .Bind || fb.bind_slot < 0 {
+		return .Ok
+	}
+	c, cst := try_build_join_cache(st, cl, allow_store_only = true)
+	if cst != .Ok || c == nil || !c.is_store_indexed || c.store_pre_batched {
+		return cst
+	}
+	h := ctx.h
+	alloc := query.heap_allocator(h)
+	n := query.length_of(h, left_arr)
+	if n == 0 {
+		c.store_pre_batched = true
+		return query.hash_index_seal(&c.index)
+	}
+	probe_keys := make([dynamic]query.Value, 0, n, alloc)
+	defer {
+		for pk in probe_keys { query.release(h, pk) }
+		delete(probe_keys)
+	}
+	cur, cur_st := query.cursor_open(h, left_arr)
+	if cur_st != .Ok { return cur_st }
+	defer query.cursor_close(&cur)
+	for {
+		k, elem, more, nst := query.cursor_next(h, &cur)
+		query.release(h, k)
+		if nst != .Ok {
+			query.release(h, elem)
+			return nst
+		}
+		if !more { break }
+		if elem.kind == .Absent {
+			query.release(h, elem)
+			return ctx_raise(ctx, "for pattern did not match row value")
+		}
+		ctx_set_slot(ctx, fb.bind_slot, elem) // transfers `elem` ownership to slot
+		pv, pst := eval_value_expr(ctx, c.probe_key_expr)
+		if pst != .Ok { return pst }
+		if _, aerr := append(&probe_keys, pv); aerr != nil {
+			query.release(h, pv)
+			return query.fail_memory(h)
+		}
+	}
+	bres, bst := sp.probe_batch(sp.ctx, c.store_handle, .Sq, h, probe_keys[:], nil)
+	if bst != .Ok { return bst }
+	if ist := sq_store_join_ingest_batch(ctx, c, cl, bres); ist != .Ok {
+		return ist
+	}
+	c.store_pre_batched = true
+	return query.hash_index_seal(&c.index)
+}
+
+@(private)
+try_build_join_cache :: proc(st: ^For_Row_State, cl: ^Clause, allow_store_only := false) -> (cache: ^Join_Cache, status: query.Status) {
 	ctx := st.ctx
 	h := ctx.h
 	alloc := query.heap_allocator(h)
 	if expr_uses_slot_set(cl.expr, st.block_slots) {
+		if allow_store_only { return nil, .Ok }
 		return make_join_cache_sentinel(st, cl)
 	}
 	right_slots: [dynamic]int
@@ -234,7 +548,48 @@ try_build_join_cache :: proc(st: ^For_Row_State, cl: ^Clause) -> (cache: ^Join_C
 		}
 	}
 	if right_key == nil || probe_key == nil {
+		if allow_store_only { return nil, .Ok }
 		return make_join_cache_sentinel(st, cl)
+	}
+
+	// Check for an active persistent store equality hash index on `cl.expr` (`sources.<alias>` or
+	// `sources["path"]`) so we avoid eagerly loading 100% of the build file.
+	if sp := ctx.opts.store_join; sp != nil && sp.find_index != nil && sp.probe_batch != nil &&
+	   cl.pattern != nil && cl.pattern.kind == .Bind {
+		if tbl_name, tok := sq_expr_to_store_table(cl.expr); tok {
+			if pexpr, powned, strict_p, pok := sq_expr_to_store_path(right_key, cl.pattern.slot, alloc); pok {
+				hnd, hok := sp.find_index(sp.ctx, tbl_name, pexpr, false, strict_p, .Sq)
+				if powned { delete(pexpr, alloc) }
+				if hok {
+					single_eq := cl.on != nil && cl.on.kind == .Binary && cl.on.op == .Eq
+					c := new(Join_Cache, alloc)
+					if c == nil { return nil, query.fail_memory(h) }
+					c^ = {
+						h                = h,
+						clause           = cl,
+						hashable         = true,
+						single_eq        = single_eq,
+						probe_key_expr   = probe_key,
+						right_key_expr   = right_key,
+						is_store_indexed = true,
+						store_handle     = hnd,
+					}
+					query.hash_index_init(&c.index, h, SQ_KEY_MODE)
+					query.value_set_init(&c.store_probed, h, SQ_KEY_MODE)
+					c.store_rows.allocator = alloc
+					c.store_key_ords.allocator = alloc
+					c.store_seen_refs = make(map[u32]u32, 16, alloc)
+					if _, aerr := append(&st.join_caches, c); aerr != nil {
+						join_cache_destroy(c)
+						return nil, query.fail_memory(h)
+					}
+					return c, .Ok
+				}
+			}
+		}
+	}
+	if allow_store_only {
+		return nil, .Ok
 	}
 	persistent := false
 	if ctx.run != nil {
@@ -320,18 +675,40 @@ for_handle_join :: proc(st: ^For_Row_State, cl: ^Clause, next_ci: int) -> (bool,
 		cache = c
 	}
 	if cache != nil && cache.hashable {
-		if len(cache.index.groups) == 0 {
+		if (!cache.is_store_indexed || cache.store_pre_batched) && len(cache.index.groups) == 0 {
 			return join_finish_row(st, cl, next_ci, false)
 		}
 		probe_val, probe_owned, pst := eval_borrowed_leaf(ctx, cache.probe_key_expr)
 		if pst != .Ok { return false, pst }
-		matches, lst := query.hash_index_lookup(&cache.index, probe_val)
+		use_lazy_ords := cache.is_store_indexed && !cache.store_pre_batched
+		lazy_ords: []u32
+		matches: []query.Value
+		if use_lazy_ords {
+			store_key := probe_val
+			if !probe_owned && store_key.kind == .Node {
+				store_key.held = true
+			}
+			ords, lst := sq_store_join_lazy_lookup(ctx, cache, cl, store_key)
+			if lst != .Ok {
+				if probe_owned { query.release(h, probe_val) }
+				return false, lst
+			}
+			lazy_ords = ords
+		} else {
+			m, lst := query.hash_index_lookup(&cache.index, probe_val)
+			if lst != .Ok {
+				if probe_owned { query.release(h, probe_val) }
+				return false, lst
+			}
+			matches = m
+		}
 		skip_on := cache.single_eq && !cache.has_pattern_key && probe_val.mark != SQ_PATTERN_MARK
 		if probe_owned { query.release(h, probe_val) }
-		if lst != .Ok { return false, lst }
 		bind_slot := cl.pattern.slot if cl.pattern != nil && cl.pattern.kind == .Bind else -1
 		matched_any := false
-		for elem in matches {
+		n_cands := len(lazy_ords) if use_lazy_ords else len(matches)
+		for ci in 0 ..< n_cands {
+			elem := cache.store_rows[lazy_ords[ci]] if use_lazy_ords else matches[ci]
 			if sst := ctx_step(ctx); sst != .Ok { return false, sst }
 			if bind_slot >= 0 {
 				if elem.kind == .Absent {

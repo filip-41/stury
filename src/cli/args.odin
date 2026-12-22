@@ -46,7 +46,11 @@ SERVE_DEFAULT_EXPANSION :: u64(1_000_000)
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
 
 @(private)
-Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Merge, Inspect, Completions, Config, Serve }
+Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Merge, Inspect, Completions, Config, Serve, Db }
+@(private)
+Db_Action :: enum u8 { None, Init, Put, Get, Edit, Rm, Mv, Ls, Stat, Compact, Sync, Export, Index, Query, Search }
+@(private)
+Db_Index_Action :: enum u8 { None, Add, Rm, Ls }
 @(private)
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Diff }
 @(private)
@@ -193,6 +197,8 @@ Options :: struct {
 	command:           Command,
 	schema_verb:       Schema_Verb,
 	config_action:     Config_Action,
+	db_action:         Db_Action,
+	db_index_action:   Db_Index_Action,
 	help_topic:        Help_Topic,
 	jsonpath:          bool,
 	sql:               bool,
@@ -277,6 +283,27 @@ Options :: struct {
 	non_config_flag_seen: bool,
 	serve_flag_seen:      bool,
 	non_serve_flag_seen:  bool,
+	db_flag_seen:         bool,
+	non_db_flag_seen:     bool,
+	db_keep_raw:          stury.Keep_Raw_Policy,
+	db_keep_raw_set:      bool,
+	db_alias:             string,
+	db_alias_set:         bool,
+	db_prefix:            string,
+	db_prefix_set:        bool,
+	db_delete:            bool,
+	db_force:             bool,
+	db_changed:           bool,
+	db_unique:            bool,
+	db_file:              string,
+	db_file_set:          bool,
+	db_path:              string,
+	db_path_set:          bool,
+	db_limit:             int,
+	db_limit_set:         bool,
+	db_keys_only:         bool,
+	db_values_only:       bool,
+	db_tags:              [dynamic]string,
 	no_config:            bool,
 	no_baseline:          bool,
 	no_file_refs:         bool,
@@ -402,6 +429,7 @@ options_destroy :: proc(o: ^Options) {
 	delete(o.lib_dirs)
 	delete(o.schema_ref_maps)
 	delete(o.xpath_ns)
+	delete(o.db_tags)
 	o^ = {}
 }
 

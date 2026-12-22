@@ -64,7 +64,6 @@ Load_Limits :: struct {
 	max_dict_entries:       u32,
 }
 
-@(private)
 DEFAULT_LOAD_LIMITS :: Load_Limits {
 	max_file_bytes         = 1 << 30,
 	max_decompressed_bytes = 2 << 30,
@@ -92,7 +91,11 @@ Save_Options :: struct {
 	origin_framing:    Framing,
 	// Optional provenance format override (`0` = derive from `doc.format`). Useful when re-saving a
 	// loaded `.bstury` document while preserving its original source format id.
-	origin_format_id:  tape.Format_Id,
+	origin_format_id:    tape.Format_Id,
+	// When true on multi-document saves (`save_documents`), compress individual document streams
+	// instead of wrapping the directory + all doc blocks in a monolithic `FILE_FLAG_BODY_ZSTD` frame,
+	// keeping `load_document_at` O(1) for random-access stores.
+	per_doc_compression: bool,
 }
 
 Load_Options :: struct {
@@ -121,6 +124,8 @@ File_Info :: struct {
 // Per-document provenance metadata.
 Doc_Meta :: struct {
 	origin_format_id: tape.Format_Id,
+	origin_framing:   Framing,
+	compression:      Compression,
 	is_tabular:       bool,
 	has_archive:      bool,
 }

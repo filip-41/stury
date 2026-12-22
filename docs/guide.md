@@ -497,6 +497,30 @@ if merr == nil {
 }
 ```
 
+## Indexed multi-format store (`stury:stury`)
+
+`stury:stury` provides a freestanding directory-backed filestore (`Store`) backed by an injected `tape.Store_IO` vtable (`host.os_store_io_init` on native OSes or `stury.mem_store_io_init` in memory / Wasm). It supports CRUD (`store_init`, `store_open`, `store_put`, `store_get`, `store_edit`, `store_rm`, `store_mv`, `store_ls`, `store_stat`, `store_compact`), incremental directory `store_sync` / `store_export`, persistent equality hash indexes (`store_index_add` / `store_index_rm` / `store_index_ls`) accelerating catalog-backed `store_query_sql` / `store_query_sq` joins, and store-wide UTF-8 trigram fuzzy search (`store_search`):
+
+```odin
+import "stury:host"
+import "stury:stury"
+
+os_io: host.OS_Store_IO
+vt, io_err := host.os_store_io_init(&os_io, "my.stdb")
+if io_err != .None { return }
+defer host.os_store_io_destroy(&os_io)
+
+store, err := stury.store_init(vt)
+if err.kind != .None { stury.store_error_destroy(&err); return }
+defer stury.store_close(&store)
+
+_, _ = stury.store_put(&store, "services/auth.yaml", transmute([]u8)string("port: 8080\nstatus: timeout\n"))
+hits, serr := stury.store_search(&store, "timout", {limit = 10})
+if serr.kind == .None {
+	defer stury.store_destroy_search_hits(hits)
+}
+```
+
 ## See also
 
 - [CLI reference](cli.md): `stury` command line reference

@@ -23,7 +23,8 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expectf(t, strings.contains(r.stdout, e.name), "completions %s missing format %q", sh, e.name)
 		}
 		for tok in ([?]string{
-			"check", "fmt", "edit", "diff", "merge", "schema", "config", "serve", "completions",
+			"check", "fmt", "edit", "diff", "merge", "schema", "config", "serve", "db", "completions",
+			"search", "limit", "keys-only", "values-only",
 			"socket", "max-cache", "allow-files",
 			"infer", "sample", "odin", "depth",
 			"table", "markdown", "ndjson", "jsonl",
@@ -47,7 +48,14 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		}
 
 		testing.expect(t, !strings.contains(r.stdout, "--alias-limit"), r.stdout)
-		testing.expect(t, !strings.contains(r.stdout, "--path "), r.stdout)
+		if sh == "bash" {
+			// `--path` is scoped strictly to `db` (root uses `--path-out`).
+			if root_idx := strings.index(r.stdout, "*) opts="); root_idx >= 0 {
+				testing.expect(t, !strings.contains(r.stdout[root_idx:], "--path "), r.stdout)
+			}
+		} else {
+			testing.expect(t, !strings.contains(r.stdout, "--path "), r.stdout)
+		}
 		switch sh {
 		case "bash":
 			for tok in ([?]string{
@@ -91,7 +99,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 				`(\\\\.\\pipe\\<name>)`,
 				"-l out-yaml-schema -x -a 'core json 1.1'",
 				"Emit error events instead of stopping (requires --stream)",
-				"__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check fmt edit diff merge inspect schema config serve completions jq sql sq jsonpath xpath css formats json jsonc json5 csv yaml xml html toml dotenv ini hcl properties lua cbor msgpack columnar sheet bstury table markdown'",
+				"__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check fmt edit diff merge inspect schema config serve db completions jq sql sq jsonpath xpath css formats json jsonc json5 csv yaml xml html toml dotenv ini hcl properties lua cbor msgpack columnar sheet bstury table markdown'",
 			}) {
 				testing.expectf(t, strings.contains(r.stdout, tok), "fish missing %q", tok)
 			}

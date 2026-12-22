@@ -14,6 +14,7 @@ import "core:os"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:engine"
+import "stury:lib/base/spell"
 
 @(private)
 DEFAULT_IGNORE_CASE :: ODIN_OS == .Darwin || ODIN_OS == .Windows
@@ -39,16 +40,8 @@ walk_entries_delete :: proc(entries: ^[dynamic]Walk_Dir_Entry, alloc: runtime.Al
 	delete(entries^)
 }
 
-// A glob in gitignore(5) syntax: `*` and `?` within a segment, `[...]` a character class,
-// `**` across directories. Leading `!` negates, trailing `/` matches directories only, and a
-// leading or internal `/` anchors the pattern to the walk root (or ignore file's directory).
-@(private)
-Glob :: struct {
-	pattern:  string,
-	negated:  bool,
-	dir_only: bool,
-	anchored: bool,
-}
+// A glob in gitignore(5) syntax (shared with `stury:lib/base/spell`).
+Glob :: spell.Glob
 
 @(private)
 Walk_Filter_Hit :: struct {

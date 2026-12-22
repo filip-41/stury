@@ -120,6 +120,15 @@ same_file_path :: proc(a, b: string, alloc: runtime.Allocator) -> bool {
 @(private = "file", optimization_mode = "favor_size")
 auxiliary_output_conflict :: proc(o: ^Options, path, flag: string, alloc: runtime.Allocator) -> string {
 	if path == "" || path == "-" || path == "/dev/stdout" || path == "/dev/stderr" { return "" }
+	if o.command == .Db {
+		if len(o.files) >= 1 && (same_file_path(o.files[0], path, alloc) || db_path_resolves_inside(path, o.files[0], alloc)) {
+			return fmt.aprintf("%s would write inside store path %s", flag, o.files[0], allocator = alloc)
+		}
+		if (o.db_action == .Sync || o.db_action == .Export) && len(o.files) >= 2 && (same_file_path(o.files[1], path, alloc) || db_path_resolves_inside(path, o.files[1], alloc)) {
+			return fmt.aprintf("%s would write inside target directory %s", flag, o.files[1], allocator = alloc)
+		}
+		return ""
+	}
 	for p in o.files {
 		if p == "-" { continue }
 		open_p, _, _ := resolve_file_sheet_fragment(o, p)
@@ -150,7 +159,7 @@ check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_fl
 
 @(private = "file", optimization_mode = "favor_size")
 should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_pool: bool, size_hint: i64) {
-	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Serve || opts.command == .Inspect {
+	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Serve || opts.command == .Inspect || opts.command == .Db {
 		return false, 0
 	}
 	if opts.command == .Schema && (opts.schema_verb == .Sample || opts.schema_verb == .Odin) {
@@ -263,7 +272,7 @@ run_with_options :: proc(
 			case opts.css:      topic = .Css
 			}
 		}
-		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic, concise = opts.concise_help), stdout_w, stderr_w, wrote_ptr)
+		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic, concise = opts.concise_help, db_action = opts.db_action), stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.show_version || opts.show_build_config {
 		_, werr := io.write_string(stdout_w, VERSION_LINE if opts.show_version else BUILD_CONFIG_LINE)
@@ -338,7 +347,7 @@ run_with_options :: proc(
 		}
 	}
 	out_comp := compress_mode_to_kind(opts.compress)
-	compress_stdout := out_comp != .None && !is_bstury_to && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Serve && opts.command != .Merge
+	compress_stdout := out_comp != .None && !is_bstury_to && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Serve && opts.command != .Merge && opts.command != .Db
 	if compress_stdout && eff_stdout_is_tty {
 		fmt.wprintf(stderr_w, "stury: refusing to write compressed %s output to a terminal; redirect stdout or pipe to a file/command\n", engine.compression_name(out_comp))
 		return EXIT_USAGE
@@ -468,6 +477,8 @@ run_with_options :: proc(
 		code = run_inspect(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Schema:
 		code = run_schema(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
+	case .Db:
+		code = run_db(&eff, stdin_override, eff_stdout_w, stderr_w, alloc, eff_rctx)
 	case .Serve:
 		if eff.serve_allow_files {
 			for m in eff.schema_ref_maps {

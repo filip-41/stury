@@ -58,8 +58,8 @@ def main() -> int:
     bin_path = args.bin.resolve()
     print(f"== checking CLI docs against {bin_path}")
 
-    # 1. Verify all 11 documented top-level verbs appear in `--help`.
-    all_verbs = ("check", "fmt", "edit", "diff", "merge", "inspect", "schema", "config", "serve", "completions", "help")
+    # 1. Verify all 12 documented top-level verbs appear in `--help`.
+    all_verbs = ("check", "fmt", "edit", "diff", "merge", "inspect", "schema", "config", "serve", "db", "completions", "help")
     help_out = run_cmd(bin_path, "help", ["--help"])
     for verb in all_verbs:
         if not re.search(rf"(?m)^\s*{re.escape(verb)}\b", help_out):
@@ -143,6 +143,13 @@ def main() -> int:
             expect_stderr_substr="RFC 8785 JCS forbids trailing whitespace",
         )
         print("  ok  jcs trailing newline hint")
+
+        # 3b. Smoke `stury db` init -> put -> search workflow.
+        db_dir = tmp / "smoke.stdb"
+        run_cmd(bin_path, "db init", ["db", "init", str(db_dir)], expect_rc=0)
+        run_cmd(bin_path, "db put", ["db", "put", str(db_dir), "deploy.yaml", str(deploy_yaml)], expect_rc=0)
+        run_cmd(bin_path, "db search", ["db", "search", str(db_dir), "Deploym", "-c"], expect_rc=0, expect_substr="deploy.yaml")
+        print("  ok  db init/put/search")
 
         # 4. Smoke representative `docs/demo/files/` Quick examples from docs/cli.md.
         demo_checks = [

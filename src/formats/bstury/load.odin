@@ -236,6 +236,8 @@ Parsed_Doc_Block :: struct {
 	count_overflow: u32,
 	origin_fid:     tape.Format_Id,
 	doc_dups:       tape.Duplicates,
+	doc_framing:    Framing,
+	body_zstd:      bool,
 	arena_bytes:    u64,
 	total_decomp:   u64,
 	is_tabular:     bool,
@@ -372,6 +374,8 @@ parse_doc_block_header :: #force_inline proc "contextless" (
 	p.count_overflow = count_overflow
 	p.origin_fid = origin_fid
 	p.doc_dups = doc_dups
+	p.doc_framing = Framing(framing_b)
+	p.body_zstd = body_shift != 0
 	p.arena_bytes = arena_bytes
 
 	total_decomp := u64(0)
@@ -723,11 +727,16 @@ decode_doc_block_parsed :: #force_inline proc(
 		have_html = true
 	}
 	ext: ^tape.Doc_Ext
-	if have_tab || have_markup || have_html || have_sheet || len(wide_tags) > 0 || origin != {} {
+	has_zstd := p.zstd_mask != 0 || p.body_zstd
+	need_provenance := owns_src && (origin_fid != 0 || p.doc_framing != .Single || has_zstd)
+	if have_tab || have_markup || have_html || have_sheet || len(wide_tags) > 0 || origin != {} || need_provenance {
 		ev := tape.Doc_Ext {
-			tag_numbers = wide_tags,
-			origin      = origin,
-			sheet       = sheet_map,
+			tag_numbers              = wide_tags,
+			origin                   = origin,
+			sheet                    = sheet_map,
+			container_origin_format  = origin_fid,
+			container_origin_framing = u8(p.doc_framing),
+			container_compression    = u8(Compression.Zstd) if has_zstd else u8(Compression.None),
 		}
 		if have_tab {
 			ev.format = tab_ext
@@ -773,6 +782,8 @@ decode_doc_block_parsed :: #force_inline proc(
 		document = doc,
 		meta = Doc_Meta {
 			origin_format_id = origin_fid,
+			origin_framing   = p.doc_framing,
+			compression      = .Zstd if has_zstd else .None,
 			is_tabular       = is_tabular,
 			has_archive      = has_archive,
 		},
@@ -832,6 +843,42 @@ decode_doc_block :: proc(
 @(require_results)
 peek :: proc "contextless" (data: []u8, lim := Load_Limits{}, skip_crc := false) -> (File_Info, Error) {
 	return parse_file_header(data, effective_limits(lim), skip_crc)
+}
+
+// Inspects document `doc_index`'s block header without decoding payloads (allocates only for `FILE_FLAG_BODY_ZSTD`).
+@(require_results)
+peek_doc_meta :: proc(data: []u8, doc_index: u32 = 0, lim := Load_Limits{}, allocator := context.allocator) -> (meta: Doc_Meta, err: Error) #no_bounds_check {
+	eff := effective_limits(lim)
+	info, herr := parse_file_header(data, eff, false)
+	if herr.kind != .None {
+		return {}, herr
+	}
+	if doc_index >= info.doc_count {
+		return {}, ierr(.Bad_Directory, "doc_index out of range", u64(doc_index))
+	}
+	zdec: zstd.Decoder
+	defer zstd.decoder_destroy(&zdec)
+	ub, uerr := unpack_body(data, info, eff, &zdec, allocator)
+	if uerr.kind != .None {
+		return {}, uerr
+	}
+	defer unpacked_body_destroy(&ub)
+	dir_end := pad8(u64(FILE_HEADER_SIZE) + u64(info.doc_count) * DOC_DIR_ENTRY_SIZE)
+	doc_off, doc_len, derr := check_doc_dir_entry(ub.data, int(doc_index), dir_end, ub.body_shift)
+	if derr.kind != .None {
+		return {}, derr
+	}
+	p: Parsed_Doc_Block = ---
+	if perr := parse_doc_block_header(&p, ub.data, doc_off, doc_len, {limits = eff, skip_crc = true}, eff, false, ub.body_shift); perr.kind != .None {
+		return {}, perr
+	}
+	return Doc_Meta {
+		origin_format_id = p.origin_fid,
+		origin_framing   = p.doc_framing,
+		compression      = .Zstd if (p.zstd_mask != 0 || p.body_zstd) else .None,
+		is_tabular       = p.is_tabular,
+		has_archive      = p.present_mask & (u16(1) << u8(Stream_Kind.Sheet)) != 0,
+	}, {}
 }
 
 // Loads document 0 from a `.bstury` container.
