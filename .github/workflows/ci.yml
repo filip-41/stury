@@ -49,9 +49,9 @@ jobs:
       # Push/PR runs stay fast; slow -o:speed tier-isolation and Wasm probe compiles run in nightly and direct release gates.
       - run: |
           if [ "${{ github.event_name }}" = "workflow_call" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            PYTHONPATH=test python3 -m runner.cli lint -j 3 --force --shard ${{ matrix.shard }}
+            PYTHONPATH=test python3 -m runner.cli lint -j 2 --force --shard ${{ matrix.shard }}
           else
-            PYTHONPATH=test python3 -m runner.cli lint --layers --vet --bench -j 3 --force --shard ${{ matrix.shard }}
+            PYTHONPATH=test python3 -m runner.cli lint --layers --vet --bench -j 2 --force --shard ${{ matrix.shard }}
           fi
       - if: matrix.shard == '1/2'
         run: |
@@ -105,22 +105,18 @@ jobs:
         shell: bash
         run: |
           PY=$(command -v python3 || command -v python)
-          JOBS=3
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            JOBS=2
-          fi
           # Push/PR runs all host tests and x86 SIMD tiers at -o:minimal; nightly and direct release gates add -o:speed x86 tiers and deep-stack sweeps.
           if [ "${{ github.event_name }}" = "workflow_call" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
-              PYTHONPATH=test "$PY" -m runner.cli test -j "$JOBS" --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
             else
-              PYTHONPATH=test "$PY" -m runner.cli test -j "$JOBS" --target host --no-layers --force --shard ${{ matrix.shard }}
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --force --shard ${{ matrix.shard }}
             fi
           else
             if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
-              PYTHONPATH=test "$PY" -m runner.cli test -j "$JOBS" --target host,x86 --x86-opts minimal --no-layers --no-deep --force --shard ${{ matrix.shard }}
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal --no-layers --no-deep --force --shard ${{ matrix.shard }}
             else
-              PYTHONPATH=test "$PY" -m runner.cli test -j "$JOBS" --target host --no-layers --no-deep --force --shard ${{ matrix.shard }}
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --no-deep --force --shard ${{ matrix.shard }}
             fi
           fi
       - name: Run C API smoke tests
