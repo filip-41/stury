@@ -14,7 +14,7 @@
 
 #include "stury.h"
 
-enum { FUZZ_FORMAT_COUNT = STURY_FORMAT_BSTURY + 1 };
+enum { FUZZ_FORMAT_COUNT = STURY_FORMAT_LUA + 1 };
 
 typedef struct {
     int count;

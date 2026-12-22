@@ -148,9 +148,7 @@ doc_to_rules_value :: proc(doc: ^tape.Document, at: tape.Node_Index, depth: int,
 			if st != .Ok {
 				return nil, false
 			}
-			if buf != nil {
-				defer delete(buf, alloc)
-			}
+			defer if buf != nil { delete(buf, alloc) }
 			cloned, cerr := strings.clone(s, alloc)
 			if cerr != nil {
 				return nil, false
@@ -162,9 +160,7 @@ doc_to_rules_value :: proc(doc: ^tape.Document, at: tape.Node_Index, depth: int,
 		if st != .Ok {
 			return nil, false
 		}
-		if buf != nil {
-			defer delete(buf, alloc)
-		}
+		defer if buf != nil { delete(buf, alloc) }
 		cloned, cerr := strings.clone(s, alloc)
 		if cerr != nil {
 			return nil, false
@@ -175,9 +171,7 @@ doc_to_rules_value :: proc(doc: ^tape.Document, at: tape.Node_Index, depth: int,
 		if st != .Ok {
 			return nil, false
 		}
-		if buf != nil {
-			defer delete(buf, alloc)
-		}
+		defer if buf != nil { delete(buf, alloc) }
 		raw, rerr := make([]u8, len(s), alloc)
 		if rerr != nil {
 			return nil, false

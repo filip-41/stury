@@ -460,3 +460,56 @@ space_separator_leading_delim_values :: proc(t: ^testing.T) {
 		testing.expect_value(t, val_text(t, &rebuilt, "d"), ":0")
 	}
 }
+
+@(test)
+rename_unmodified_member_splice_matches_reflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	Case :: struct {
+		src:       string,
+		old_key:   string,
+		new_key:   string,
+		want_text: string,
+		want_val:  string,
+	}
+	for c in ([?]Case{
+		{"u003u ,}}", "u003u", "u", "u ,}}", ",}}"},
+		{"a = 1\nb = 2\n", "a", "renamed", "renamed = 1\nb = 2\n", "1"},
+		{"a = 1\n", "a", "", " = 1\n", "1"},
+		{"a 1\n", "a", "", "= 1\n", "1"},
+		{"a\n", "a", "", "=\n", ""},
+	}) {
+		doc, berr := properties.build(transmute([]u8)c.src)
+		testing.expectf(t, berr == nil, "build %q: %v", c.src, berr)
+		defer tape.destroy(&doc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, properties.edit_init(&ov, &doc), nil)
+		defer properties.edit_destroy(&ov)
+		root_h, rerr := edit.ensure_root(&ov)
+		testing.expect_value(t, rerr, nil)
+		testing.expect_value(t, edit.rename_member(&ov, root_h, c.old_key, c.new_key), nil)
+
+		spl_doc, spl_res, serr := properties.commit_document(&ov)
+		testing.expectf(t, serr == nil, "splice %q: %v", c.src, serr)
+		defer tape.destroy(&spl_doc)
+		defer edit.destroy_commit_result(&spl_res)
+		testing.expectf(t, string(spl_res.bytes) == c.want_text, "splice %q: got %q want %q", c.src, string(spl_res.bytes), c.want_text)
+
+		ref_res, rferr := properties.commit(&ov, nil, {reflow = true})
+		testing.expectf(t, rferr == nil, "reflow %q: %v", c.src, rferr)
+		defer edit.destroy_commit_result(&ref_res)
+
+		rebuilt_s, bse := properties.build(spl_res.bytes)
+		testing.expect_value(t, bse, nil)
+		defer tape.destroy(&rebuilt_s)
+		rebuilt_r, bre := properties.build(ref_res.bytes)
+		testing.expect_value(t, bre, nil)
+		defer tape.destroy(&rebuilt_r)
+
+		testing.expect_value(t, val_text(t, &rebuilt_s, c.new_key), c.want_val)
+		testing.expect_value(t, val_text(t, &rebuilt_r, c.new_key), c.want_val)
+		testing.expect(t, testkit.values_agree(t, &rebuilt_s, tape.ROOT, &rebuilt_r, tape.ROOT, {}, "rename splice vs reflow"))
+	}
+}

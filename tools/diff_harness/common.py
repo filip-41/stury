@@ -333,7 +333,7 @@ class Env:
         self.caps["stury"] = Capability("stury", True, f"{stury_ver} ({os.path.relpath(self.stury_bin, self.root)})", path=self.stury_bin)
 
         for cap_name, exe, vargs in (
-            ("jq", "jq", ["--version"]),
+            ("jq", os.environ.get("JQ") or "jq", ["--version"]),
             ("duckdb", "duckdb", ["--version"]),
             ("xmllint", "xmllint", ["--version"]),
             ("xmlstarlet", "xmlstarlet", ["--version"]),
@@ -341,6 +341,7 @@ class Env:
         ):
             p = shutil.which(exe)
             if p:
+                p = os.path.abspath(p)
                 self.caps[cap_name] = Capability(cap_name, True, _cmd_version([p, *vargs]), path=p)
             else:
                 self.caps[cap_name] = Capability(cap_name, False, f"{exe} not found on PATH")

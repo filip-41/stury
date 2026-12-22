@@ -1779,9 +1779,7 @@ arrow_validate_build_parity_and_fault_offsets :: proc(t: ^testing.T) {
 	expect_exact_parity :: proc(t: ^testing.T, src: []u8, spec: arrow.Spec, opts := arrow.Options{}, label := "") {
 		verr := arrow.validate(src, spec, opts)
 		doc, berr := arrow.build(src, spec, opts)
-		if berr == nil {
-			defer tape.destroy(&doc)
-		}
+		defer if berr == nil { tape.destroy(&doc) }
 		if verr == nil {
 			testing.expectf(t, berr == nil, "%s: validate ok but build failed: %v", label, berr)
 			return

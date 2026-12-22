@@ -480,18 +480,26 @@ prop_struct_emit :: proc(
 		}
 		bm_idx := resolved_bm[mi]
 		mn, has_n := edit.get_node(ov, m.handle)
-		if !has_n {
-			continue
+		vbuf: [dynamic]u8
+		has_val_edit := has_n && mn.state == .Replaced && mn.has_edits
+		if has_val_edit {
+			vbuf = make([dynamic]u8, scratch)
+			prop_spell_value(cx, ov, m.handle, &vbuf, scratch) or_return
 		}
 		if m.renamed {
 			k_lo, k_hi, _ := tape.node_raw_span(doc, base_list[bm_idx].kn)
+			v_lo, _, _ := tape.node_raw_span(doc, base_list[bm_idx].vn)
 			kbuf := make([dynamic]u8, scratch)
 			emit_escaped(&kbuf, m.key, is_key = true, ascii = false) or_return
+			if len(kbuf) == 0 && (k_hi < v_lo && !prop_sep_has_delim(doc.src[k_hi:v_lo]) || k_hi == v_lo && len(vbuf) == 0) {
+				append(&kbuf, u8('=')) or_return
+			}
 			edit.push_splice(splices, k_lo, k_hi, kbuf[:], base_list[bm_idx].kn, full_rewalk = true) or_return
 		}
-		if mn.state == .Replaced && mn.has_edits {
-			vbuf := make([dynamic]u8, scratch)
-			prop_spell_value(cx, ov, m.handle, &vbuf, scratch) or_return
+		if !has_n {
+			continue
+		}
+		if has_val_edit {
 			_, v_hi, _ := tape.node_raw_span(doc, m.base_val)
 			v_lo, subtree_only := adjust_bare_key_value_splice(doc, base_list[bm_idx].kn, m.base_val, &vbuf, m.renamed) or_return
 			if mn.val.kind == .Raw {

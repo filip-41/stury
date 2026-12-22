@@ -28,7 +28,7 @@ env:
 
 concurrency:
   group: sanitizers-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   asan:
@@ -37,8 +37,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, shard: 1/2 }
-          - { os: ubuntu-24.04, shard: 2/2 }
+          - { os: ubuntu-24.04, shard: 1/4 }
+          - { os: ubuntu-24.04, shard: 2/4 }
+          - { os: ubuntu-24.04, shard: 3/4 }
+          - { os: ubuntu-24.04, shard: 4/4 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -66,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/2", "2/2"]
+        shard: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

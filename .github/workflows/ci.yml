@@ -27,7 +27,7 @@ env:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   lint:
@@ -39,19 +39,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - if: github.event_name != 'pull_request'
+      - if: github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
       - uses: ./.github/actions/setup-odin
         with:
-          need-llvm-tools: ${{ github.event_name != 'pull_request' && 'true' || 'false' }}
-      # PRs skip slow -o:speed tier-isolation and Wasm probe compiles; push to main, releases, and nightly run the full lint.
+          need-llvm-tools: ${{ (github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
+      # Push/PR runs stay fast; slow -o:speed tier-isolation and Wasm probe compiles run in nightly and direct release gates.
       - run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            PYTHONPATH=test python3 -m runner.cli lint --layers --vet --bench -j 2 --force --shard ${{ matrix.shard }}
+          if [ "${{ github.event_name }}" = "workflow_call" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PYTHONPATH=test python3 -m runner.cli lint -j 3 --force --shard ${{ matrix.shard }}
           else
-            PYTHONPATH=test python3 -m runner.cli lint -j 2 --force --shard ${{ matrix.shard }}
+            PYTHONPATH=test python3 -m runner.cli lint --layers --vet --bench -j 3 --force --shard ${{ matrix.shard }}
           fi
       - if: matrix.shard == '1/2'
         run: |
@@ -67,17 +67,20 @@ jobs:
       matrix:
         # `shard` is K/N for `--shard`: raise N (and add the K entries) where a leg's jobs grow.
         include:
-          - { os: ubuntu-24.04, shard: 1/2, cli_capi: true }
-          - { os: ubuntu-24.04, shard: 2/2, cli_capi: false }
-          - { os: ubuntu-24.04-arm, shard: 1/1, cli_capi: true }
-          - { os: macos-15, shard: 1/1, cli_capi: true }
-          - { os: windows-2025, shard: 1/1, cli_capi: true }
+          - { os: ubuntu-24.04, shard: 1/4, cli_capi: true, extra_gates: true }
+          - { os: ubuntu-24.04, shard: 2/4, cli_capi: false, extra_gates: false }
+          - { os: ubuntu-24.04, shard: 3/4, cli_capi: false, extra_gates: false }
+          - { os: ubuntu-24.04, shard: 4/4, cli_capi: false, extra_gates: false }
+          - { os: ubuntu-24.04-arm, shard: 1/2, cli_capi: true, extra_gates: false }
+          - { os: ubuntu-24.04-arm, shard: 2/2, cli_capi: false, extra_gates: false }
+          - { os: macos-15, shard: 1/1, cli_capi: true, extra_gates: false }
+          - { os: windows-2025, shard: 1/1, cli_capi: true, extra_gates: false }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
         with:
-          need-sanitizers: ${{ matrix.cli_capi && matrix.os != 'windows-2025' && 'true' || 'false' }}
+          need-sanitizers: ${{ matrix.extra_gates && 'true' || 'false' }}
       - name: Build CLI and run smoke check
         if: matrix.cli_capi
         shell: bash
@@ -102,18 +105,22 @@ jobs:
         shell: bash
         run: |
           PY=$(command -v python3 || command -v python)
-          # PRs run all host tests and x86 SIMD tiers at -o:minimal; push to main, releases, and nightly add -o:speed x86 tiers and deep-stack sweeps.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          JOBS=3
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            JOBS=2
+          fi
+          # Push/PR runs all host tests and x86 SIMD tiers at -o:minimal; nightly and direct release gates add -o:speed x86 tiers and deep-stack sweeps.
+          if [ "${{ github.event_name }}" = "workflow_call" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
-              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal --no-layers --no-deep --force --shard ${{ matrix.shard }}
+              PYTHONPATH=test "$PY" -m runner.cli test -j "$JOBS" --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
             else
-              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --no-deep --force --shard ${{ matrix.shard }}
+              PYTHONPATH=test "$PY" -m runner.cli test -j "$JOBS" --target host --no-layers --force --shard ${{ matrix.shard }}
             fi
           else
             if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
-              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
+              PYTHONPATH=test "$PY" -m runner.cli test -j "$JOBS" --target host,x86 --x86-opts minimal --no-layers --no-deep --force --shard ${{ matrix.shard }}
             else
-              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --force --shard ${{ matrix.shard }}
+              PYTHONPATH=test "$PY" -m runner.cli test -j "$JOBS" --target host --no-layers --no-deep --force --shard ${{ matrix.shard }}
             fi
           fi
       - name: Run C API smoke tests
@@ -126,11 +133,13 @@ jobs:
             odin build src/capi -build-mode:shared -collection:stury=src -o:minimal -extra-linker-flags:"/DEF:src/capi/stury.def" -out:build/capi/stury.dll
             python tools/test_capi.py --verify-shared "$(cygpath -w "$(pwd)/build/capi/stury.dll")"
             python tools/capi_smoke/test_pystury.py --lib "$(cygpath -w "$(pwd)/build/capi/stury.dll")"
-          else
+          elif [ "${{ matrix.extra_gates }}" = "true" ]; then
             python3 tools/test_capi.py
+          else
+            python3 tools/test_capi.py --skip-asan
           fi
       - name: Check C ABI hygiene (Linux)
-        if: matrix.cli_capi && runner.os == 'Linux'
+        if: matrix.extra_gates
         shell: bash
         run: |
           set -euo pipefail
@@ -146,18 +155,18 @@ jobs:
       # `tools/gates/test` also runs multi-threaded inside `runner.cli test` above; running `make test-gates`
       # single-threaded (`ODIN_TEST_THREADS=1`) activates the deterministic POSIX `ru_maxrss` (`CHECK_OS_MAXRSS`) gate.
       - name: Run bounded-RSS OS maxrss gate
-        if: matrix.cli_capi && runner.os != 'Windows'
+        if: matrix.extra_gates
         shell: bash
         run: make test-gates
       # Fetch and verify the external W3C XML Conformance Test Suite on non-PR runs so all 1,542 cases run in CI.
       - name: Cache W3C XML Conformance Test Suite
-        if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
+        if: matrix.extra_gates && github.event_name != 'pull_request'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: src/formats/xml/test/conformance/files
           key: xmlts-20130923-${{ hashFiles('src/formats/xml/test/conformance/fetch.py', 'src/formats/xml/test/conformance/cases.tsv') }}
       - name: Run W3C XML Conformance Test Suite
-        if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
+        if: matrix.extra_gates && github.event_name != 'pull_request'
         shell: bash
         env:
           STURY_REQUIRE_XML_CONFORMANCE: "1"
@@ -169,13 +178,13 @@ jobs:
           PYTHONPATH=test python3 -m runner.cli test src/formats/xml --target host --no-layers --no-deep --force -t conformance_cases
       # Differential jq oracle runs against pinned jq 1.8.2 on main pushes, releases, and manual dispatches.
       - name: Cache pinned jq 1.8.2
-        if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
+        if: matrix.extra_gates && github.event_name != 'pull_request'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: build/tools/jq-1.8.2
           key: jq-1.8.2-${{ runner.os }}-${{ runner.arch }}
       - name: Run jq differential oracle
-        if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
+        if: matrix.extra_gates && github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail

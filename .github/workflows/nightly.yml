@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
-      - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --target host --opt minimal,speed --rounds 16 --no-layers --force --shard ${{ matrix.shard }}
+      - run: PYTHONPATH=test python3 -m runner.cli test -j 3 --target host --opt minimal,speed --rounds 16 --no-layers --force --shard ${{ matrix.shard }}
 
   tiers-and-wasm:
     runs-on: ubuntu-24.04
@@ -43,7 +43,7 @@ jobs:
       - uses: ./.github/actions/setup-odin
         with:
           need-llvm-tools: "true"
-      - run: PYTHONPATH=test python3 -m runner.cli lint --tiers --wasm -j 2 --force --shard ${{ matrix.shard }}
+      - run: PYTHONPATH=test python3 -m runner.cli lint --tiers --wasm -j 3 --force --shard ${{ matrix.shard }}
 
   tsan:
     runs-on: ubuntu-24.04
@@ -51,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/2", "2/2"]
+        shard: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
@@ -66,5 +66,56 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
       - name: Install differential oracle tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq libxml2-utils xmlstarlet python3-yaml
-      - run: make diff-smoke
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxml2-utils xmlstarlet python3-yaml
+      - name: Cache pinned jq 1.8.2
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: build/tools/jq-1.8.2
+          key: jq-1.8.2-${{ runner.os }}-${{ runner.arch }}
+      - name: Run diff-smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq_bin=$(command -v jq || true)
+          jq_ver=$("$jq_bin" --version 2>/dev/null || true)
+          if [ "$jq_ver" != "jq-1.8.2" ]; then
+            mkdir -p build/tools
+            jq_bin="$PWD/build/tools/jq-1.8.2"
+            case "${RUNNER_OS}-${RUNNER_ARCH}" in
+              Linux-X64)
+                asset="jq-linux-amd64"
+                sha="b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f"
+                ;;
+              Linux-ARM64)
+                asset="jq-linux-arm64"
+                sha="8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309"
+                ;;
+              macOS-X64)
+                asset="jq-macos-amd64"
+                sha="e94b266e3c26690550006abe63152b782280f4e14374accdf04cbde844f00bc0"
+                ;;
+              macOS-ARM64)
+                asset="jq-macos-arm64"
+                sha="2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e"
+                ;;
+              *)
+                echo "unsupported runner for jq 1.8.2: ${RUNNER_OS}-${RUNNER_ARCH}" >&2
+                exit 1
+                ;;
+            esac
+            if [ ! -x "$jq_bin" ]; then
+              curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/$asset" -o "$jq_bin"
+              if command -v sha256sum >/dev/null 2>&1; then
+                echo "$sha  $jq_bin" | sha256sum -c -
+              else
+                echo "$sha  $jq_bin" | shasum -a 256 -c -
+              fi
+              chmod +x "$jq_bin"
+            fi
+            jq_ver=$("$jq_bin" --version)
+          fi
+          if [ "$jq_ver" != "jq-1.8.2" ]; then
+            echo "diff-smoke requires jq-1.8.2 (found '${jq_ver:-none}')" >&2
+            exit 1
+          fi
+          JQ="$jq_bin" make diff-smoke

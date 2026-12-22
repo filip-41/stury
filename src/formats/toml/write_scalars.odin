@@ -307,24 +307,25 @@ put_number :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 		put_str(t, strconv.write_bits(buf[:], value.bits, base, false, 64, spell.HEX_LOWER, {}))
 		return true
 	}
-	s, ok := write.number_text(&t.w, at, &buf)
-	if !ok && t.toml && Number_Spelling(t.w.nodes[at].spelling & tape.NUMBER_KIND) == .Decimal {
+	if t.toml && Number_Spelling(t.w.nodes[at].spelling & tape.NUMBER_KIND) == .Decimal {
 		raw := tape.span_bytes(t.w.doc, t.w.nodes[at].lo, t.w.nodes[at].n)
-		clear(&t.tmp)
-		for c, i in raw {
-			if c == '_' || (i == 0 && c == '+') {
-				continue
+		// Preserve TOML decimal float digits verbatim (stripping `_` and leading `+`) so high-precision
+		// floats never round through f64; integers (including `-0`) still normalize via `write.number_text`.
+		if strings.contains_any(string(raw), ".eE") {
+			clear(&t.tmp)
+			for c, i in raw {
+				if c == '_' || (i == 0 && c == '+') {
+					continue
+				}
+				if !push_val(t, &t.tmp, c) {
+					return false
+				}
 			}
-			if !push_val(t, &t.tmp, c) {
-				return false
-			}
-		}
-		if strings.contains_any(string(t.tmp[:]), ".eE") {
 			write.put(t.out, t.tmp[:])
 			return t.w.err == nil && t.out.err == nil
 		}
-		return refuse(t, at)
 	}
+	s, ok := write.number_text(&t.w, at, &buf)
 	if !ok || !t.toml && (!tape.is_json_number(transmute([]u8)s) || value.kind != .Int && !strings.contains_any(s, ".eE")) {
 		return refuse(t, at)
 	}

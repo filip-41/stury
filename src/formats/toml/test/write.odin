@@ -9,6 +9,7 @@ import "core:testing"
 import "stury:formats/cbor"
 import "stury:formats/json"
 import "stury:lib/core/tape"
+import "stury:lib/ops/diff"
 import "stury:lib/ops/write"
 import "stury:formats/msgpack"
 import "stury:testkit"
@@ -720,4 +721,27 @@ dotted_inline_write_oom_sweep :: proc(t: ^testing.T) {
 		}
 	}, &doc)
 	testing.expectf(t, sww.bad == 0 && sww.refused >= 1, "dotted inline write OOM sweep: %v", sww)
+}
+
+@(test)
+underscored_decimal_float_preserves_digits :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := "a = 2399399.99999999999_3333\nb = 33e3_3333\nc = +1_0.5_5\nd = -0.0_0\ne = +0\nf = +42\ng = 1_000\nh = -0\n"
+	want := "a = 2399399.999999999993333\nb = 33e33333\nc = 10.55\nd = -0.00\ne = 0\nf = 42\ng = 1000\nh = -0\n"
+	doc, err := toml.build(transmute([]u8)src)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, err, nil)
+
+	out, _, werr := toml.write(&doc)
+	defer delete(out)
+	testing.expectf(t, werr == nil && string(out) == want, "toml.write: err=%v\ngot:\n%s\nwant:\n%s", werr, out, want)
+	testing.expect_value(t, toml.validate(out), nil)
+
+	back, berr := toml.build(out)
+	defer tape.destroy(&back)
+	testing.expect_value(t, berr, nil)
+
+	dres, derr := diff.diff_documents(&doc, &back)
+	defer diff.destroy_result(&dres)
+	testing.expectf(t, derr == nil && len(dres.changes) == 0, "diff after roundtrip: err=%v changes=%d", derr, len(dres.changes))
 }
