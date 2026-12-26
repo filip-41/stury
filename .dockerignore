@@ -1,15 +1,17 @@
 .git
 .github
 .DS_Store
+target/
 build/
 dist/
 wheels/
 !dist-docker/
 bench/
-docs/demo/
+docs/
+fuzz/
 lab/
 playground/
-test/
+tests/
 tools/
 **/__pycache__/
 **/.venv/
@@ -20,3 +22,4 @@ tools/
 *.rpm
 *.apk
 *.sha256
+*.wasm

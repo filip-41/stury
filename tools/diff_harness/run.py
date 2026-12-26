@@ -67,7 +67,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--suites", default=",".join(ALL_SUITES), help=f"Comma-separated suites ({','.join(ALL_SUITES)})")
     ap.add_argument("--cases", type=int, default=200, help="Base case budget per suite (default: 200)")
     ap.add_argument("--seed", type=int, default=42, help="RNG seed (default: 42)")
-    ap.add_argument("--bin", dest="bin_path", default=None, help="Path to stury CLI binary (defaults to build/stury-minimal else build/stury)")
+    ap.add_argument("--bin", dest="bin_path", default=None, help="Path to stury CLI binary (defaults to target/release/stury else target/debug/stury)")
     ap.add_argument("--extended", action="store_true", help="Run extended depth/volume checks")
     ap.add_argument("--require-all", action="store_true", help="Exit 2 if any external tool/library capability is missing")
     ap.add_argument("--repro-dir", default=DEFAULT_REPRO_DIR, help="Directory to write failure repro artifacts")

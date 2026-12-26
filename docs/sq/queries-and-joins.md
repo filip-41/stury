@@ -1,227 +1,130 @@
-# Queries, Grouping, and Joins
+# Queries, Joins, Grouping & Windows
 
-`sq` models iteration, filtering, sorting, pagination, grouping, and multi-source joins as braced comprehension blocks (`for` and `group`) that compose cleanly and stream lazily.
+`sq` provides composable relational query blocks (`for`, `group`, joins, and declarative `over (...)` windows) that execute directly on `stury`'s vectorized push morsel engine when operating on tabular sources, and fall back seamlessly to the iterative VM for arbitrary nested JSON/YAML/XML trees.
 
----
-
-## `for` blocks
-
-A `for` block iterates an array or Sequence, binds each element to a pattern, optionally gates entry with a header `where <cond>` right before `{`, runs ordered body clauses, and ends with a single terminal (`yield` or a nested `for`/`group` block):
+## `for` Blocks
 
 ```sq
-# Concise header `where` gates which rows enter the block
-for r in input.services where r.active {
-  yield r.name
-}
-
-# Multi-stage pipeline: header `where` composes with `let`, joins, and body `where`
-for o in input.orders where o.paid {
-  let label = f"{o.name}-{o.id}"
-  left_join c in sources.customers on o.cid == c.id
-  where o.total > 10 and present(c)
-  order by o.total desc, o.name asc nulls last
-  limit 5
-  offset 1
-  yield { o.id, label, customer: c.name ?? null }
+for pat in source [where cond] {
+  [let pat[: Type] = expr]
+  [where cond]
+  [join | left_join | right_join | full_join | semi_join | anti_join pat in rhs on cond]
+  [order by expr [asc | desc] [nulls first | nulls last], ...]
+  [limit expr]
+  [offset expr]
+  yield expr | for ... | group ...
 }
 ```
 
-### Clause ordering and syntax
-
-- An optional header `where <cond>` immediately before `{` is semantically identical to a leading `where <cond>` inside `{ ... }` (including full scan and Parquet predicate pushdown). Bare `where <cond>` clauses inside `{ ... }` remain valid for multi-stage filtering — especially after `let` bindings or `left_join` — and compose naturally with a header `where`.
-- Clauses, like top-level statements, end at `;` or a newline: clauses on separate lines need no semicolons, and `;` separates clauses written on a single line.
-- `let`, `where`, and join clauses (`join`, `left_join`, `semi_join`, `anti_join`) may appear in any order **before** `order by`, `limit`, and `offset`.
-- `where` or join clauses after `order by`, `limit`, or `offset` are compile-time errors.
-- Pattern destructuring works directly in the `for` header: `for { name, replicas } in input.services { ... }`.
-
-### `order by`
-
-`order by` performs a stable total-order sort over one or more comma-separated sort keys:
-
-```sq
-order by o.priority desc, o.updated_at asc nulls last, o.id asc
-```
-
-- Direction defaults to `asc`; specify `desc` for descending order.
-- `nulls first` and `nulls last` control placement of `null` and `absent` sort keys explicitly.
-- When paired with `limit` (and optional `offset`), `sq` uses a bounded top-K heap collector for any `limit` instead of sorting the full dataset.
-
-### `limit` and `offset`
-
-- `limit` and `offset` expressions evaluate **once in the enclosing scope** (they cannot reference per-row or per-group bindings) and must produce non-negative integers (never `absent`).
-- **`limit` must precede `offset` in clause order** (`order by` -> `limit` -> `offset`; writing `offset` before `limit` is a compile-time error). At runtime, **`offset` is applied before `limit`**, matching SQL: `limit 5; offset 10` skips the first 10 rows and emits up to 5 rows after them.
-
-### Terminals
-
-| Terminal | Behavior |
-| --- | --- |
-| `yield expr` | Emits each non-`absent` result; `absent` items are omitted, and yielding a Sequence flattens it into the outer stream. |
-| Nested `for` / `group` | Streams the nested block's results without extra flattening boilerplate. |
-
-Every `for` and `group` block is a **Sequence**. To take the first match and stop scanning, wrap the block in `first(...)`: it stops the loop at the first non-`absent` result and is `absent` when none survives.
-
-```sq
-first(for s in input.services where not s.healthy {
-  yield { s.name, reason: s.error ?? 'unknown' }
-})
-```
-
----
-
-## `group ... into rows`
-
-`group` partitions rows into groups and exposes each group's rows as a **Sequence** binding (`rows`) alongside any group key bindings.
-
-### Standalone `group`
-
-An optional header `where <cond>` right before `{` filters groups (acting like SQL `HAVING`) and composes with any `let` and `where` clauses inside the block:
-
-```sq
-group o in input.orders by region = o.region, tier = o.tier ?? 'standard' into rows where count(rows) >= 2 {
-  order by sum(rows[*].total) desc
-  yield {
-    region,
-    tier,
-    orders: count(rows),
-    revenue: sum(rows[*].total),
-    avg_order: round(avg(rows[*].total), 2),
-  }
-}
-```
-
-- `by` accepts one or more comma-separated keys (`name = expr` or unnamed `expr`).
-- Omit `by ...` to aggregate the entire input as a single group:
-
-```sq
-group r in inputs into rows {
-  yield { n: count(rows), total: sum(rows[*].amount), p95: percentile(rows[*].amount, 0.95) }
-}
-```
-
-### Nested `group` inside `for`
-
-Use a nested `group` as the terminal of a `for` block when you want to filter, join, or compute `let` values before grouping:
-
-```sq
-for o in input.orders where o.paid {
-  left_join c in sources.customers on o.cid == c.id
-  group o by region = c.region ?? 'unknown' into rows where count(rows) > 1 {
-    order by region asc
-    yield { region, n: count(rows), revenue: sum(rows[*].total) }
-  }
-}
-```
-
-### Group scoping rules
-
-- Inside a nested `group` body, enclosing `for` row variables are **out of scope** — only group keys, the `into` sequence (`rows`), and outer declarations/`let` bindings are visible.
-- In a standalone `group pat in seq by ... into rows [where cond] { ... }`, `pat` is in scope only inside the `by` key expressions, not inside the header `where` or `{ ... }`.
-- `rows` has static category **Sequence**, so aggregates (`count(rows)`, `sum(rows[*].amt)`) consume it whole, single-value calls auto-map element-wise over it, and value-only operators (like `+` or object fields) reject it unless collected with `[rows]`.
-- Group bodies support optional header `where` (immediately before `{`) as well as body `let`, `where` (both acting as SQL `HAVING`), `order by`, `limit`, `offset`, and a `yield` terminal.
-
----
+- `where` may appear in the header (`for r in input where r.active`) and/or inside the body after `let` or `join` clauses.
+- `order by` supports multiple keys, `asc`/`desc`, and explicit `nulls first` / `nulls last`.
+- `limit` + `order by` lowers to dynamic vectorized `TopK` pushdown on tabular sources.
+- `yield` may emit a structured object (`yield { id: r.id, total: r.total }`) or a bare scalar (`yield r.id`).
 
 ## Joins
 
-Join clauses appear inside `for` blocks before `order by`/`limit`/`offset`:
+Six join kinds are supported directly inside `for` blocks:
 
-| Clause | Semantics | Right-side bindings |
-| --- | --- | --- |
-| `join pat in expr on cond` | Inner join: emits one combined row for every matching right-side row. | Always bound to matched row. |
-| `left_join pat in expr on cond` | Left outer join: keeps every left row; if no right row matches, emits once with right bindings set to `absent`. | Bound to matched row or `absent` (test with `present(c)` or coalesce with `c.name ?? null`). |
-| `semi_join pat in expr on cond` | Keeps left rows that have **at least one** matching right row (emitted once per left row). | In scope inside `on` only. |
-| `anti_join pat in expr on cond` | Keeps left rows that have **no** matching right row. | In scope inside `on` only. |
+| Keyword | Semantics |
+| --- | --- |
+| `join` | Inner join |
+| `left_join` | Left outer join (unmatched right binding is `absent`/`null`) |
+| `right_join` | Right outer join (unmatched left binding is `absent`/`null`) |
+| `full_join` | Full outer join |
+| `semi_join` | Left semi join (keep left rows with at least one match) |
+| `anti_join` | Left anti join (keep left rows with no match) |
 
 ```sq
-# Enrich services with owner info, keeping only services that have no open incident
-for s in input.services {
-  left_join o in sources.owners on s.team == o.team
-  anti_join inc in sources.incidents on inc.service == s.name and inc.open
+source users = "users.csv"
+
+for o in input {
+  left_join u in users on o.user_id == u.id
+  where o.amount > 0
+  order by o.amount desc
+  yield { order_id: o.id, user: u?.name ?? "unknown", amount: o.amount }
+}
+```
+
+## Grouping (`group`, `rollup`, `cube`, `grouping_sets`)
+
+`group` partitions an input sequence into groups bound to `into <name>` (a `Sequence` of rows in that group):
+
+```sq
+group r in input by dept = r.dept, role = r.role into rows {
+  where count(rows) >= 5
+  order by dept asc
   yield {
-    service: s.name,
-    team: s.team,
-    owner: o.owner ?? 'unassigned',
-    has_owner: present(o),
+    dept,
+    role,
+    headcount: count(rows),
+    avg_salary: avg(rows[*].salary)
   }
 }
 ```
 
-### Join execution details
+### Multi-Dimensional Grouping Extensions
 
-- `on` uses standard two-valued `sq` condition semantics (`null` and `absent` are falsy).
-- Equality conjuncts (`left_key == right_key`) automatically build a shared hash index (`query.Hash_Index`) for O(N + M) evaluation, with deterministic left-then-right output order.
-- Non-equi joins (such as range joins `a.ts >= b.start and a.ts < b.end`) and lateral joins (where the right source expression depends on a left binding) automatically fall back to nested-loop evaluation.
-- For right or full outer joins, swap the left and right sides or use `stury --sql` (which can embed `~sq{ ... }` sources directly).
-
----
-
-## External sources (`source`, `sources`, `--with`)
-
-Combine multiple files — even in completely different formats — using `--with` on the CLI or `source` declarations in a `.sq` program:
-
-```sh
-# Bind auxiliary files on the command line
-stury --sq --with owners=docs/demo/files/owners.csv \
-  'for s in input.services { join o in sources.owners on s.team == o.team; yield { s.name, o.owner } }' \
-  docs/demo/files/services.yaml
-```
-
-Inside a `.sq` file, you can also declare sources statically (and optionally validate them against a `shape`):
+`group` natively supports SQL-style OLAP grouping sets (capped at `MAX_CUBE_KEYS = 12` for `cube` to prevent combinatorial blowup):
 
 ```sq
-shape Owner { team: string, owner: string }
+# Hierarchical subtotals + grand total
+group r in input by rollup(region = r.region, country = r.country) into rows {
+  yield { region, country, total: sum(rows[*].sales) }
+}
 
-source owners: [Owner] = 'docs/demo/files/owners.csv';
+# Full power-set cross-tabulation
+group r in input by cube(region = r.region, tier = r.tier) into rows {
+  yield { region, tier, n: count(rows) }
+}
 
-for s in input.services {
-  left_join o in owners on s.team == o.team
-  yield { s.name, owner: o.owner ?? 'none' }
+# Explicit grouping sets
+group r in input by grouping_sets((region = r.region), (tier = r.tier), ()) into rows {
+  yield { region, tier, n: count(rows) }
 }
 ```
 
-- `--with NAME=[FORMAT:]PATH` populates `sources.<NAME>` and satisfies a matching `source NAME = ...;` declaration (paths passed to `--with` always resolve against the current working directory).
-- When a `sq` program is loaded via `-f /path/to/script.sq` (in query, `check`, or `edit` modes), relative `source` paths (e.g. `source owners = 'owners.csv';`) resolve relative to `/path/to/` (the `.sq` script's directory). Inline `--sq` expressions and `-f -` resolve relative `source` paths against the current working directory.
-- Single-document sources bind to their document value; framed sources (CSV, TSV, NDJSON, Parquet, Arrow, spreadsheets) load as an array of row objects.
-- External sources participate in demand analysis, so only referenced fields are projected when scanning large lookup files.
-- Host-provided source providers use call syntax: `source events = provider(args...);`.
-- CLI parameters passed via `--arg NAME VALUE` (string) and `--argjson NAME JSON` (typed JSON) are available on the prebound `args` object (`args.env ?? 'dev'`, `args.limit ?? 20`).
-- When embedding `sq` inside jq or `--sql` (`~sq{ ... }`), `--sq-shadowing-keywords` (and `stury.toml` `[defaults].sq_shadowing_keywords`) applies to the embedded `sq` body, and runtime errors are prefixed with `~sq: `. When an embedded body itself contains `}` or `}#`, use hash-delimited raw braces `~sq#{ ... }#` or `~sq##{ ... }##`.
+## Declarative Windows (`over (...)`)
 
----
+Analytical window functions use declarative SQL-style `over (...)` clauses directly inside `yield` / `let` expressions in `for` blocks:
 
-## Framed vs slurped execution (`input` vs `inputs`)
-
-Stury treats data formats in two framing modes:
-
-| Mode | Formats | Default behavior | Slurped (`-s` / `--slurp`) |
-| --- | --- | --- | --- |
-| **Single-document** | JSON, JSONC, JSON5, YAML (single doc), TOML, XML, HTML, HCL, INI, dotenv | Evaluates once with `input` = the document. | `inputs` = Sequence of all input documents (across concatenated docs or multiple files). |
-| **Framed records** | NDJSON, `--seq` (JSON-seq), CSV, TSV, Plain DSV, Parquet, Arrow IPC, XLSX/ODS (single sheet), multi-doc YAML, CBOR/MessagePack sequences | Evaluates **once per record** with `input` = the current row/record (streaming with bounded memory). | Evaluates **once** across the entire stream with `inputs` = lazy Sequence of all records. |
-
-### Patterns for framed streams
-
-```sh
-# 1. Per-record filter & transform (streaming, bounded memory):
-#    Top-level `absent` emits nothing, so `if` without `else` filters records.
-stury --sq -c 'if input.ms >= 100 then { input.url, input.ms }' docs/demo/files/access.ndjson
-
-#    Equivalently, wrap `input` in a 1-element `for` block to use `let` and `where`:
-stury --sq -c '
-  for r in [input] {
-    let u = parse_url(r.url)
-    where u.path == "/cart"
-    yield { path: u.path, ms: r.ms }
+```sq
+for r in input {
+  yield {
+    dept: r.dept,
+    emp: r.emp,
+    salary: r.salary,
+    rn: row_number() over (partition by r.dept order by r.salary desc),
+    running_total: sum(r.salary) over (
+      partition by r.dept
+      order by r.hired_at asc
+      rows between unbounded preceding and current row
+    ),
+    prev_salary: lag(r.salary, 1) over (partition by r.dept order by r.hired_at asc)
   }
-' docs/demo/files/access.ndjson
-
-# 2. Whole-stream aggregation, sorting, or grouping (pass -s and use `inputs`):
-stury -s --sq -c '
-  for r in inputs {
-    order by r.ms desc
-    limit 2
-    yield r
-  }
-' docs/demo/files/access.ndjson
+}
 ```
 
-> **Note:** On multi-file runs without `-s`, each file is processed in order (use `--each` to prefix output lines with `FILE:`). With `-s`, `inputs` yields records from every input file in order as one Sequence. Referencing `inputs` without `-s`/`--slurp` (and without `-n`) prints a one-time warning on stderr (`'inputs' is empty without -s/--slurp`).
+### Supported Window Functions
+
+- **Ranking & distribution:** `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`
+- **Aggregates:** `count()`, `count(x)`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`
+- **Value navigation:** `first_value(x)`, `last_value(x)`, `nth_value(x, n)`, `lag(x[, offset[, default]])`, `lead(x[, offset[, default]])`
+
+### Window Modifiers & Frames
+
+- **Null treatment:** `ignore nulls` / `respect nulls`
+- **Frame units:** `rows`, `range`, `groups`
+- **Frame bounds:** `unbounded preceding`, `<N> preceding`, `current row`, `<N> following`, `unbounded following` (both single-bound and `between <start> and <end>`)
+- **Frame exclusion:** `exclude current row`, `exclude group`, `exclude ties`, `exclude no others`
+
+On columnar tabular sources, `stury` coalesces compatible window specifications and executes sliding aggregates in `O(P log P)` using segment trees.
+
+## Streaming Multi-Document `inputs`
+
+When processing multi-document streams (NDJSON, RFC 7464, multi-doc YAML, CBOR, MessagePack), `inputs` exposes the sequence directly without buffering all documents under `-s`:
+
+```sq
+for doc in inputs where doc.level == "ERROR" {
+  yield { ts: doc.ts, msg: doc.msg }
+}
+```

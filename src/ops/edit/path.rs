@@ -1,0 +1,80 @@
+//! Unified [`EditTarget`] path, live CST node, and tape-provenance resolution.
+
+#![forbid(unsafe_code)]
+
+use alloc::vec::Vec;
+
+use crate::model::cst::driver::{CstEditDriver, UnshareEvent};
+use crate::model::cst::editor::TapeProvenance;
+use crate::model::cst::layout::EditError;
+use crate::model::cst::tree::{ChildId, CstTree, NodeId};
+
+pub use crate::model::cst::driver::EditStep;
+
+/// Identifies a target node or token inside an [`crate::ops::edit::EditSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditTarget<'a> {
+    /// Direct CST child reference (branch node or leaf token).
+    Node(ChildId),
+    /// Logical path from the document root value.
+    Path(&'a [EditStep<'a>]),
+}
+
+/// Returns `true` if `nid` is live and reachable from `tree.root()`.
+#[inline]
+#[must_use]
+pub fn is_node_reachable_from_root(tree: &CstTree, nid: NodeId) -> bool {
+    tree.is_node_reachable_from_root(nid)
+}
+
+pub(crate) enum ResolveMode<'a> {
+    Read,
+    Mutate {
+        allow_unshare: bool,
+        unshared: &'a mut Vec<UnshareEvent>,
+    },
+}
+
+pub(crate) fn resolve_provenance_read(
+    tree: &CstTree,
+    entry: TapeProvenance,
+) -> Result<ChildId, EditError> {
+    match entry {
+        TapeProvenance::Direct(cid) => tree
+            .is_child_reachable_from_root(cid)
+            .then_some(cid)
+            .ok_or(EditError::NotFound),
+        TapeProvenance::YamlAlias { .. } | TapeProvenance::YamlInherited { .. } => {
+            Err(EditError::AliasUnshare)
+        }
+    }
+}
+
+pub(crate) fn resolve_target_with_driver(
+    tree: &mut CstTree,
+    driver: &dyn CstEditDriver,
+    target: EditTarget<'_>,
+    mut mode: ResolveMode<'_>,
+) -> Result<ChildId, EditError> {
+    match target {
+        EditTarget::Node(cid) => tree
+            .is_child_reachable_from_root(cid)
+            .then_some(cid)
+            .ok_or(EditError::NotFound),
+        EditTarget::Path(steps) => {
+            let mut cur = driver
+                .root_value_node(tree)
+                .ok_or(EditError::InvalidTarget)?;
+            for &step in steps {
+                cur = match &mut mode {
+                    ResolveMode::Read => driver.resolve_step(tree, cur, step)?,
+                    ResolveMode::Mutate {
+                        allow_unshare,
+                        unshared,
+                    } => driver.resolve_step_mut(tree, cur, step, *allow_unshare, unshared)?,
+                };
+            }
+            Ok(ChildId::node(cur)?)
+        }
+    }
+}

@@ -1,0 +1,315 @@
+//! Cross-option compatibility matrix and validation rules for CLI arguments.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+
+use stury::model::format::FormatId;
+
+use super::{
+    CliOptions, DbIndexKindArg, DbIndexSubcmd, DbSubcmd, OutputFormat, QueryLang, SchemaSubcmd,
+    Subcommand, uerr,
+};
+use crate::cli::diag::CliError;
+
+macro_rules! deny {
+    ($($cond:expr => $msg:expr;)+) => {{
+        $(if $cond { return Err(uerr($msg)); })+
+    }};
+}
+
+macro_rules! conflicts {
+    ($($cond:expr => ($a:literal, $b:literal);)+) => {{
+        $(if $cond {
+            return Err(uerr(concat!($a, " and ", $b, " cannot be combined")));
+        })+
+    }};
+}
+
+macro_rules! ban {
+    ($sub:literal: $($cond:expr => $flag:literal;)+) => {{
+        $(if $cond {
+            return Err(uerr(concat!($flag, " is not supported with ", $sub)));
+        })+
+    }};
+}
+
+fn promote_mode(
+    active: bool,
+    target: Subcommand,
+    flag: &str,
+    sub: &mut Subcommand,
+) -> Result<(), CliError> {
+    if active {
+        if *sub == Subcommand::Query {
+            *sub = target;
+        } else if *sub != target {
+            return Err(uerr(format!(
+                "{flag} cannot be combined with another subcommand"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
+    promote_mode(o.repl, Subcommand::Repl, "--repl", &mut o.subcommand)?;
+    promote_mode(o.mcp, Subcommand::Mcp, "--mcp", &mut o.subcommand)?;
+
+    conflicts! {
+        o.in_place && o.check => ("--in-place", "--check");
+        o.in_place && o.output_file.is_some() => ("--in-place", "--output");
+        o.check && o.output_file.is_some() && o.report.is_none() => ("--check", "--output");
+        o.in_place && o.diff_preview => ("--in-place", "--diff");
+        o.check && o.diff_preview => ("--check", "--diff");
+    }
+
+    match o.subcommand {
+        Subcommand::Validate => {
+            let sq_check = (o.filter_file.is_some() || o.explicit_lang) && o.lang == QueryLang::Sq;
+            ban!("'validate'/'check'":
+                o.in_place => "--in-place";
+                o.check => "--check";
+                o.output_file.is_some() && o.schema_path.is_none() && o.report.is_none() => "--output";
+            );
+            deny! {
+                sq_check && o.schema_path.is_some() => "--schema cannot be combined with 'check --sq'";
+                o.null_input && o.schema_path.is_some() => "-n/--null-input is not supported with 'check --schema'";
+                o.cli_set.max_steps && !sq_check && o.schema_path.is_none() => "--max-steps is only supported with 'check --sq'";
+            }
+        }
+        Subcommand::Diff => ban!("'diff'":
+            o.in_place => "--in-place";
+            o.check => "--check";
+        ),
+        Subcommand::Rewrite => ban!("'rewrite'":
+            o.check => "--check";
+            o.diff_preview => "--diff";
+        ),
+        Subcommand::Merge => ban!("'merge'":
+            o.check => "--check";
+            o.diff_preview => "--diff";
+            o.keys.len() > 1 => "composite --key with multiple columns";
+        ),
+        Subcommand::Fmt => {
+            if o.files.len() > 1
+                && let Some(OutputFormat::Format(
+                    f @ (FormatId::Parquet
+                    | FormatId::ArrowIpc
+                    | FormatId::Xlsx
+                    | FormatId::Ods
+                    | FormatId::Sty),
+                )) = o.to
+            {
+                return Err(uerr(format!(
+                    "fmt --to {} does not support multiple input files (use --sql 'SELECT * FROM _' to union files)",
+                    f.name()
+                )));
+            }
+        }
+        Subcommand::Inspect => ban!("'inspect'":
+            o.sheet.is_some() => "--sheet";
+            o.explain || o.explain_analyze => "--explain";
+        ),
+        Subcommand::Db(None) => {
+            return Err(uerr(
+                "db requires a subcommand (init, import, export, compact, verify, status, index)",
+            ));
+        }
+        Subcommand::Db(Some(DbSubcmd::Index(None))) => {
+            return Err(uerr("db index requires a subcommand (create, list, drop)"));
+        }
+        Subcommand::Db(Some(_)) => ban!("'db'":
+            o.in_place => "--in-place";
+            o.check => "--check";
+            o.diff_preview => "--diff";
+        ),
+        Subcommand::Schema(None) => {
+            return Err(uerr("schema requires: infer, impact, migrate, or codegen"));
+        }
+        Subcommand::Schema(Some(sub)) => {
+            deny! {
+                o.in_place || o.check || o.diff_preview => "--in-place/--check/--diff not supported with 'schema'";
+            }
+            let (name, is_inf, is_imp, is_cg) = (
+                match sub {
+                    SchemaSubcmd::Infer => "infer",
+                    SchemaSubcmd::Impact => "impact",
+                    SchemaSubcmd::Migrate => "migrate",
+                    SchemaSubcmd::Codegen => "codegen",
+                },
+                sub == SchemaSubcmd::Infer,
+                sub == SchemaSubcmd::Impact,
+                sub == SchemaSubcmd::Codegen,
+            );
+            let rules = [
+                (o.schema_dialect.is_some(), "--dialect", is_inf),
+                (o.schema_two_pass, "--two-pass", is_inf),
+                (o.schema_mode.is_some(), "--mode", is_imp),
+                (o.schema_table.is_some(), "--table", !is_imp),
+                (o.schema_target.is_some(), "--target", is_cg),
+                (o.schema_name.is_some(), "--name", is_inf || is_cg),
+                (o.schema_serde.is_some(), "--serde/--no-serde", is_cg),
+                (o.schema_python_style.is_some(), "--python-style", is_cg),
+                (o.schema_json.is_some(), "--format", !is_inf && !is_cg),
+            ];
+            if let Some(&(_, flag, _)) = rules.iter().find(|&&(set, _, ok)| set && !ok) {
+                return Err(uerr(format!(
+                    "{flag} is not supported with 'schema {name}'"
+                )));
+            }
+        }
+        Subcommand::Completions(None) => {
+            return Err(uerr(
+                "completions requires a shell argument (bash, zsh, fish, powershell, elvish)",
+            ));
+        }
+        Subcommand::Serve => deny! {
+            o.in_place || o.check || o.diff_preview => "--in-place/--check/--diff not supported with 'serve'";
+            o.serve_stdio && o.serve_socket.is_some() => "--stdio and --socket cannot be combined";
+            !o.serve_stdio && o.serve_socket.is_none() => "serve requires either --stdio or --socket PATH";
+        },
+        Subcommand::Mcp => deny! {
+            o.in_place || o.check || o.diff_preview || o.follow || o.repl => "--in-place/--check/--diff/--follow/--repl not supported with 'mcp'";
+            o.serve_socket.is_some() => "--socket is not supported with 'mcp' (MCP uses stdio)";
+        },
+        Subcommand::Repl => deny! {
+            o.in_place || o.check || o.diff_preview || o.follow || o.mcp => "--in-place/--check/--diff/--follow/--mcp not supported with 'repl'";
+            o.files.len() > 1 => "repl accepts at most one initial FILE (use :load inside REPL to switch files)";
+        },
+        _ => {}
+    }
+
+    let is_serve_or_mcp = matches!(o.subcommand, Subcommand::Serve | Subcommand::Mcp);
+    deny! {
+        !is_serve_or_mcp && (o.serve_stdio || o.serve_socket.is_some() || o.serve_max_cache.is_some() || o.serve_max_request_bytes.is_some()
+            || o.serve_conn_timeout.is_some() || o.serve_idle_timeout.is_some()
+            || o.serve_request_timeout.is_some() || o.serve_max_conns.is_some())
+            => "--stdio/--socket/--max-cache/--max-request-bytes/--conn-timeout/--idle-timeout/--request-timeout/--max-conns require 'serve' or 'mcp'";
+        !o.follow && (o.follow_poll_ms.is_some() || o.from_start || o.follow_max_events.is_some())
+            => "--follow-poll-ms/--from-start/--follow-max-events require -F/--follow";
+        o.subcommand != Subcommand::Rewrite && (o.rewrite_html || !o.rewrite_rules.is_empty())
+            => "--html and rewrite action flags require 'rewrite'";
+        o.subcommand == Subcommand::Rewrite && !o.rewrite_html
+            => "rewrite requires --html";
+        !o.ignore_paths.is_empty() && o.subcommand != Subcommand::Diff
+            => "--ignore-path is only supported with 'diff'";
+        o.subcommand != Subcommand::Merge && (o.merge_diff3 || o.merge_base_label.is_some()
+            || o.merge_ours_label.is_some() || o.merge_theirs_label.is_some()
+            || o.merge_marker_size.is_some() || o.merge_favor.is_some() || o.merge_git)
+            => "--diff3/--base-label/--ours-label/--theirs-label/--marker-size/--ours/--theirs/--git are only supported with 'merge'";
+        o.canonical_jcs && o.to.is_some_and(|t| t != OutputFormat::Format(FormatId::Json))
+            => "--canonical-jcs requires JSON output (--to json or --to json:jcs)";
+        o.all_sheets && o.sheet.is_some() => "--all-sheets and --sheet cannot be combined";
+        o.compress_level.is_some() && o.compress.is_none() => "--compress-level requires --compress";
+        o.compress.is_some() && (o.in_place || o.check || o.diff_preview)
+            => "--compress cannot be combined with --in-place, --check, or --diff";
+        o.schema_dtd && o.subcommand != Subcommand::Validate
+            => "--dtd is only supported with 'check'/'validate'";
+        o.schema_draft.is_some() && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Schema(Some(_)))
+            => "--schema-draft requires 'check --schema' or 'schema'";
+    }
+
+    if o.follow {
+        deny! {
+            o.subcommand != Subcommand::Query => "--follow cannot be combined with subcommands";
+            o.slurp || o.null_input || o.stream || o.in_place || o.check || o.diff_preview
+                => "--follow cannot be combined with --slurp, --null-input, --stream, --in-place, --check, or --diff";
+        }
+        if o.files.is_empty()
+            && o.filter_file.is_none()
+            && let Some(ref f) = o.filter
+        {
+            deny! { f == "-" => "--follow follows named files, not stdin ('-')"; }
+            let p = Path::new(f);
+            let looks_like_path = !p.is_dir()
+                && !f.starts_with('.')
+                && (f.contains('/')
+                    || f.contains('\\')
+                    || crate::cli::io::detect_format_from_path(Some(f)).is_some()
+                    || f.ends_with(".log")
+                    || f.ends_with(".txt"));
+            if o.lang.default_identity().is_some() && (p.is_file() || looks_like_path) {
+                o.files.push(f.clone());
+                o.filter = None;
+            }
+        }
+        deny! {
+            o.files.is_empty() => "--follow requires at least one file path";
+            o.files.iter().any(|p| p == "-") => "--follow follows named files, not stdin ('-')";
+        }
+    }
+
+    let is_schema = matches!(o.subcommand, Subcommand::Schema(Some(_)));
+    let has_sf = o.schema_dialect.is_some()
+        || o.schema_two_pass
+        || o.schema_mode.is_some()
+        || o.schema_table.is_some()
+        || o.schema_target.is_some()
+        || o.schema_name.is_some()
+        || o.schema_serde.is_some()
+        || o.schema_python_style.is_some();
+    let is_idx_create = matches!(
+        o.subcommand,
+        Subcommand::Db(Some(DbSubcmd::Index(Some(DbIndexSubcmd::Create))))
+    );
+    deny! {
+        o.schema_path.is_some() && o.subcommand != Subcommand::Validate => "--schema is only supported with 'check'/'validate'";
+        !is_schema && has_sf => "schema option requires 'stury schema <subcmd>'";
+        o.schema_json.is_some() && !is_schema && o.schema_path.is_none() => "--format requires 'check --schema' or 'schema'";
+        o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact))) => "--budget-bytes is only supported with 'db compact'";
+        !is_idx_create && (!o.index_cols.is_empty() || o.index_kind.is_some() || !o.index_weights.is_empty())
+            => "--cols/--unique/--secondary/--search/--weights are only supported with 'db index create'";
+        !o.index_weights.is_empty() && o.index_kind != Some(DbIndexKindArg::Search) => "--weights is only supported with 'db index create --search'";
+    }
+    if let Some(OutputFormat::Format(fmt @ (FormatId::Ndjson | FormatId::Rfc7464))) = o.to
+        && (o.tab || o.explicit_indent.is_some_and(|n| n > 0))
+    {
+        return Err(uerr(format!(
+            "--to {} cannot be combined with --tab or --indent > 0",
+            fmt.name()
+        )));
+    }
+    conflicts! {
+        o.baseline.is_some() && o.update_baseline.is_some() => ("--baseline", "--update-baseline");
+        o.no_config && o.config_file.is_some() => ("--no-config", "--config");
+        o.emit_merge_patch && o.emit_patch => ("--emit-merge-patch", "--emit-patch");
+    }
+    deny! {
+        o.xinclude_base.is_some() && !o.xinclude => "--xinclude-base requires --xinclude";
+        o.xinclude && matches!(o.subcommand, Subcommand::Edit | Subcommand::Patch | Subcommand::Inspect | Subcommand::Config(_))
+            => "--xinclude is not supported with 'edit', 'patch', 'inspect', or 'config'";
+        o.emit_merge_patch && o.subcommand != Subcommand::Diff => "--emit-merge-patch is only supported with 'diff'";
+    }
+
+    if o.merge_patch.is_some() {
+        deny! {
+            !matches!(o.subcommand, Subcommand::Edit | Subcommand::Patch) => "--merge-patch is only supported with 'edit' or 'patch'";
+            o.filter_file.is_some() => "--merge-patch cannot be combined with -f/--from-file";
+        }
+        // If a positional FILE appeared before `--merge-patch`, treat it as an input file.
+        if let Some(f) = o.filter.take() {
+            o.files.insert(0, f);
+        }
+    }
+    if o.each {
+        let needs_no_filename = !o.no_filename
+            && match o.to {
+                Some(OutputFormat::Table | OutputFormat::Markdown) => true,
+                Some(OutputFormat::Format(f)) => {
+                    crate::cli::io::is_binary_format(f)
+                        || matches!(f, FormatId::Csv | FormatId::Tsv)
+                }
+                _ => false,
+            };
+        deny! {
+            o.subcommand != Subcommand::Query => "--each is only supported in query mode";
+            needs_no_filename => "--each with binary, CSV/TSV, table, or markdown output requires --no-filename";
+        }
+    }
+    if o.seq {
+        o.from.get_or_insert(FormatId::Rfc7464);
+        o.to.get_or_insert(OutputFormat::Format(FormatId::Rfc7464));
+    }
+    Ok(())
+}

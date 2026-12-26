@@ -1,0 +1,17 @@
+[package]
+name = "stury-derive"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Zero-dependency SturyDecode / SturyEncode derive macros for stury"
+repository = "https://github.com/filip-41/stury"
+
+[lib]
+proc-macro = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

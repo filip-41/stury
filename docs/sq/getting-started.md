@@ -1,6 +1,8 @@
 # Getting Started with `sq`
 
-This 5-minute tour introduces `sq` through runnable `stury --sq` commands across JSON, YAML, TOML, XML, CSV, and NDJSON. All file examples use the sample files shipped in [docs/demo/files/](../demo/files/).
+This 5-minute tour introduces `sq` — `stury`'s default query, validation, and lossless update language — through runnable `stury` commands across JSON, YAML, TOML, XML, CSV, and NDJSON. All file examples use the sample files shipped in [playground/files/](../../playground/files/).
+
+Because `sq` is the default language in `stury 0.6.0`, you can pass `sq` expressions directly without `--sq` (passing `--sq` explicitly is also accepted).
 
 ---
 
@@ -11,7 +13,7 @@ In `sq`, the current document is bound to `input`. Use `.field` to read members,
 ```sh
 # Read a nested field with a fallback default
 echo '{"user": {"name": "  Ada  ", "role": null}}' \
-  | stury --sq '{ name: lower(trim(input.user.name)), role: input.user.role ?? "member" }'
+  | stury '{ name: lower(trim(input.user.name)), role: input.user.role ?? "member" }'
 # {
 #   "name": "ada",
 #   "role": "member"
@@ -23,7 +25,7 @@ Project an array into a lazy sequence with `[*]`. Passing a sequence to a single
 ```sh
 # Auto-map trim() and upper() over elements, then collect into an array
 echo '{"tags": [" api ", " core", "web "]}' \
-  | stury --sq '[upper(trim(input.tags[*]))]'
+  | stury '[upper(trim(input.tags[*]))]'
 # [
 #   "API",
 #   "CORE",
@@ -32,7 +34,7 @@ echo '{"tags": [" api ", " core", "web "]}' \
 
 # Reduce a sequence with aggregates
 echo '{"prices": [12, 25, 8, 15]}' \
-  | stury --sq '{ n: count(input.prices[*]), total: sum(input.prices[*]), avg: avg(input.prices[*]) }'
+  | stury '{ n: count(input.prices[*]), total: sum(input.prices[*]), avg: avg(input.prices[*]) }'
 # {
 #   "n": 4,
 #   "total": 60,
@@ -44,49 +46,49 @@ echo '{"prices": [12, 25, 8, 15]}' \
 
 ## 2. YAML: `for` queries, ordering, and comments
 
-`docs/demo/files/services.yaml` contains comments alongside service definitions. A `for` block filters, computes `let` bindings, sorts with `order by`, and streams outputs with `yield`:
+[playground/files/services.yaml](../../playground/files/services.yaml) contains comments alongside service definitions. A `for` block filters, computes `let` bindings, sorts with `order by`, and streams outputs with `yield`:
 
 ```sh
-stury --sq -c '
+stury -c '
   for s in input.services {
     let r = try_int(s.replicas) ?? 0
     where r >= 2
     order by r desc, s.name asc
     yield { s.name, s.team, replicas: r, note: first(s.name.@comment_inline) ?? null }
   }
-' docs/demo/files/services.yaml
+' playground/files/services.yaml
 # {"name":"worker","team":"data","replicas":4,"note":null}
 # {"name":"api","team":"core","replicas":3,"note":null}
-# {"name":"web","team":"core","replicas":2,"note":"behind the CDN"}
+# {"name":"web","team":"core","replicas":2,"note":"# behind the CDN"}
 ```
 
 Notice three details:
+
 - `try_int(s.replicas)` converts `"4"` to `4` (returning `absent` on invalid text instead of raising an error), and `?? 0` provides a fallback.
-- `.@comment_inline` reads the YAML inline comment directly from the view without losing document provenance.
-- Both `for` and `group` also accept an optional header `where <cond>` immediately before `{` (e.g. `for s in input.services where s.team == "core" { ... }` or `group ... into rows where count(rows) > 1 { ... }`), while bare `where` clauses inside `{ ... }` stay available for filtering after `let` or `left_join`.
+- `.@comment_inline` reads YAML inline comments directly from the view without losing document provenance.
+- Both `for` and `group` accept an optional header `where <cond>` immediately before `{` (e.g. `for s in input.services where s.team == "core" { ... }` or `group ... into rows where count(rows) > 1 { ... }`), while bare `where` clauses inside `{ ... }` stay available for filtering after `let` or `left_join`.
 
 ---
 
-## 3. TOML: lossless edits and declarative checks
+## 3. TOML: lossless edits, `doc update`, and declarative checks
 
-`docs/demo/files/server.toml` holds a `[server]` table with a comment, a port, and a native RFC 3339 timestamp:
+[playground/files/server.toml](../../playground/files/server.toml) holds a `[server]` table with a comment, a port, and a native RFC 3339 timestamp:
 
 ```sh
-# Query fields and format the native datetime
-stury --sq '{ host: input.server.host, port: input.server.port, day: date_trunc(input.server.started, "day") }' \
-  docs/demo/files/server.toml
-
 # Validate rules declaratively with stury check --sq (check { ... } is optional under check --sq)
 stury check --sq '
   assert on input.server.port: input.server.port > 0 and input.server.port < 65536 else "port out of range"
   warn on input.server.host: not ends_with(input.server.host, ".example") else "placeholder host"
-' docs/demo/files/server.toml
+' playground/files/server.toml
 
-# Preview a lossless edit (update { ... } is optional under edit --sq; comments stay byte-for-byte intact)
+# Preview a lossless file edit (update { ... } is optional under edit --sq; comments stay byte-for-byte intact)
 stury edit --sq --diff '
   set input.server.port = 9090
   insert tls = true after input.server.port
-' docs/demo/files/server.toml
+' playground/files/server.toml
+
+# Or evaluate an in-memory expression-level update inside a query
+stury 'input update { set input.port = 9090 }' playground/files/old.json
 ```
 
 Use `-i` / `--in-place` on `stury edit --sq` to write the surgical edit back to disk atomically. Plain boolean checks (e.g. `stury check --sq 'input.server.port > 0' ...`) and shape-only checks (`shape ... input: ...;`) also work directly without wrapping in `check { ... }`.
@@ -95,10 +97,10 @@ Use `-i` / `--in-place` on `stury edit --sq` to write the surgical edit back to 
 
 ## 4. XML: attributes and element text
 
-Read XML attributes directly with `.&attr`, read element text with `text()`, and destructure records with `match` or `let`:
+Read XML attributes directly with `.&attr`, read element text with `text()`, and inspect values cleanly:
 
 ```sh
-stury --sq -c '
+stury -c '
   for item in input.order.item {
     yield {
       order_id: input.order.&id,
@@ -107,26 +109,26 @@ stury --sq -c '
       valid_qty: present(try_int(text(item))),
     }
   }
-' docs/demo/files/order.xml
+' playground/files/order.xml
 # {"order_id":"42","sku":"A1","qty":3,"valid_qty":true}
 # {"order_id":"42","sku":"B2","qty":0,"valid_qty":false}
 ```
 
 ---
 
-## 5. CSV: framed rows vs slurped grouping and joins
+## 5. CSV: tabular `input` vs streaming `inputs`, grouping, windows (`over`), and joins
 
-CSV, TSV, and NDJSON are **framed** formats: by default, `sq` evaluates once per record with `input` bound to the current row. Pass `-s` / `--slurp` to bind all records as the lazy sequence `inputs` for cross-row grouping, sorting, or aggregation. Remember `--infer` when you want numeric CSV cells typed as numbers rather than strings.
+Tabular formats (CSV, TSV, Parquet, Arrow, and spreadsheets) bind `input` to the **whole array of row objects**, and also expose the row sequence as `inputs` for streaming relational queries. By contrast, per-record streaming formats (NDJSON, RFC 7464 JSON-seq, multi-doc YAML) evaluate `input` once per record and stream all records via `inputs` without requiring `-s`. CSV infers numeric and boolean columns automatically (pass `--all-strings` to keep everything as strings).
 
 ```sh
-# Per-record filtering on CSV (top-level absent emits nothing)
-stury --infer --sq -c 'if input.population >= 500000 then { input.city, input.population }' \
-  docs/demo/files/cities.csv
+# Row filtering on CSV (input is the array of row objects)
+stury -c 'for c in input where c.population >= 500000 { yield { c.city, c.population } }' \
+  playground/files/cities.csv
 # {"city":"Oslo","population":709000}
 # {"city":"Stockholm","population":984000}
 
-# Cross-row grouping with -s + inputs, rendered as a Markdown table
-stury -s --infer --sq --to markdown '
+# Cross-row grouping over inputs, rendered as an aligned table (or --to markdown)
+stury --to table '
   group c in inputs by country = c.country into rows {
     order by sum(rows[*].population) desc
     yield {
@@ -136,38 +138,52 @@ stury -s --infer --sq --to markdown '
       largest: max(rows[*].population),
     }
   }
-' docs/demo/files/cities.csv
+' playground/files/cities.csv
+
+# Analytical window ranking with over (...)
+stury -c '
+  for c in inputs {
+    yield {
+      c.country,
+      c.city,
+      rank: row_number() over (partition by c.country order by c.population desc),
+    }
+  }
+' playground/files/cities.csv
+# {"country":"NO","city":"Oslo","rank":1}
+# {"country":"NO","city":"Bergen","rank":2}
+# {"country":"SE","city":"Stockholm","rank":1}
 ```
 
-You can also join any file against a CSV lookup table with `--with`:
+Join any file against a CSV lookup table with `--with` (`join`, `left_join`, `right_join`, `full_join`, `semi_join`, `anti_join`):
 
 ```sh
-stury --sq -c --with owners=docs/demo/files/owners.csv '
+stury -c --with owners=playground/files/owners.csv '
   for s in input.services {
     left_join o in sources.owners on s.team == o.team
     yield { service: s.name, team: s.team, owner: o.owner ?? "unassigned" }
   }
-' docs/demo/files/services.yaml
+' playground/files/services.yaml
 ```
 
 ---
 
 ## 6. NDJSON: streaming log analysis
 
-`docs/demo/files/access.ndjson` is line-delimited JSON. Per-record queries stream line by line with bounded memory; `-s` collects across the log stream:
+[playground/files/access.ndjson](../../playground/files/access.ndjson) is line-delimited JSON. Per-record queries stream line by line with bounded memory, and `inputs` aggregates across the whole stream:
 
 ```sh
 # Parse URLs and classify IP addresses per record
-stury --sq -c '
+stury -c '
   let u = parse_url(input.url);
   { path: u.path, ms: input.ms, ip_class: ip_class(input.ip) }
-' docs/demo/files/access.ndjson
+' playground/files/access.ndjson
 # {"path":"/cart","ms":120,"ip_class":"private"}
 # {"path":"/home","ms":80,"ip_class":"global"}
 # {"path":"/cart","ms":340,"ip_class":"private"}
 
 # Compute p95 latency per path across the whole stream
-stury -s --sq -c '
+stury -c '
   group r in inputs by path = parse_url(r.url).path into rows {
     order by path
     yield {
@@ -177,21 +193,23 @@ stury -s --sq -c '
       p95_ms: percentile(rows[*].ms, 0.95),
     }
   }
-' docs/demo/files/access.ndjson
+' playground/files/access.ndjson
+# {"path":"/cart","requests":2,"avg_ms":230,"p95_ms":329}
+# {"path":"/home","requests":1,"avg_ms":80,"p95_ms":80}
 ```
 
 ---
 
 ## 7. Saving programs in `.sq` files
 
-For anything longer than a one-liner, save your program in a `.sq` file. Passing a `.sq` file to `-f` automatically selects `--sq`:
+For anything longer than a one-liner, save your program in a `.sq` file (passing a `.sq` file to `-f` selects `sq` automatically, and `import "helpers.sq" as h` / `import "std/net" as net` organize reusable libraries):
 
 ```sq
 # report.sq
 shape Service {
   name: string,
   team: string,
-  replicas: any,
+  replicas: int | string,
   ...
 }
 
@@ -212,7 +230,7 @@ for s in input.services {
 ```
 
 ```sh
-stury -f report.sq docs/demo/files/services.yaml
+stury -f report.sq playground/files/services.yaml
 ```
 
 ---
@@ -220,5 +238,5 @@ stury -f report.sq docs/demo/files/services.yaml
 ## Next steps
 
 - Already know `jq` or `SQL`? Read [Coming from jq & SQL](coming-from-jq-sql.md) for a side-by-side translation table.
-- Dive into the language semantics in [Expressions and Values](expressions.md).
-- Explore [Queries, Grouping, and Joins](queries-and-joins.md), [Patterns and Universal Search](patterns-and-search.md), [Lossless Updates and Metadata Facts](update-and-facts.md), and [Shapes and Declarative Checks](shapes-and-check.md).
+- Dive into the language semantics and operator precedence in [Expressions, Types, Closures, Modules & Embeds](expressions.md).
+- Explore [Queries, Joins, Grouping & Windows](queries-and-joins.md), [Patterns and Universal Search](patterns-and-search.md), [Parsing Expression Grammars (`~peg`)](peg.md), [Lossless Updates & Semantic Facts](update-and-facts.md), and [Shapes & Declarative Checks](shapes-and-check.md).

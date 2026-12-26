@@ -12,7 +12,7 @@ Sleep 300ms
 Enter
 Sleep 1800ms
 
-Type `stury edit '.services[].replicas |= tonumber' services.yaml > fixed.yaml`
+Type `stury edit '.services[2].replicas = 4' services.yaml > fixed.yaml`
 Sleep 300ms
 Enter
 Sleep 1000ms
@@ -22,11 +22,9 @@ Sleep 300ms
 Enter
 Sleep 1600ms
 
-Type `stury --sql --to table "SELECT o.owner, COUNT(*) AS services, SUM(s.replicas) AS replicas`
+Type `stury --jq -c '.services[]' fixed.yaml | stury --from ndjson --sql --with owners=owners.csv --to table \`
 Enter
-Type `  FROM ~jq('.services[]') AS s JOIN 'owners.csv' AS o ON o.team = s.team`
-Enter
-Type `  GROUP BY o.owner ORDER BY replicas DESC" fixed.yaml`
+Type `  "SELECT o.owner, COUNT(*) AS services, SUM(s.replicas) AS replicas FROM input AS s JOIN owners AS o ON o.team = s.team GROUP BY o.owner ORDER BY replicas DESC"`
 Sleep 300ms
 Enter
 Sleep 3200ms

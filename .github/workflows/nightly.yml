@@ -1,121 +1,140 @@
 name: nightly
 
+# Nightly deep tests, full Miri sweep (Stacked + Tree Borrows), and Wasm SIMD / playground verification.
 on:
   schedule:
-    - cron: "0 4 * * *"
+    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  PYTHONUTF8: "1"
-
 concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: false
 
-jobs:
-  deep:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/setup-odin
-      - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --target host --opt minimal,speed --rounds 16 --no-layers --force --shard ${{ matrix.shard }}
+env:
+  CARGO_TERM_COLOR: always
+  NO_STD_ALL: cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sty,dbsty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,schema,io-gzip,io-zstd
 
-  tiers-and-wasm:
+jobs:
+  deep-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/2", "2/2"]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          node-version: "22"
-      - uses: ./.github/actions/setup-odin
-        with:
-          need-llvm-tools: "true"
-      - run: PYTHONPATH=test python3 -m runner.cli lint --tiers --wasm -j 2 --force --shard ${{ matrix.shard }}
-
-  tsan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/setup-odin
-        with:
-          need-sanitizers: "true"
-      - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --force --shard ${{ matrix.shard }}
-
-  diff-smoke:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/setup-odin
-      - name: Install differential oracle tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxml2-utils xmlstarlet python3-yaml
-      - name: Cache pinned jq 1.8.2
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: build/tools/jq-1.8.2
-          key: jq-1.8.2-${{ runner.os }}-${{ runner.arch }}
-      - name: Run diff-smoke
-        shell: bash
+          key: nightly-deep
+      - name: Release-mode full workspace & all-features tests
         run: |
           set -euo pipefail
-          jq_bin=$(command -v jq || true)
-          jq_ver=$("$jq_bin" --version 2>/dev/null || true)
-          if [ "$jq_ver" != "jq-1.8.2" ]; then
-            mkdir -p build/tools
-            jq_bin="$PWD/build/tools/jq-1.8.2"
-            case "${RUNNER_OS}-${RUNNER_ARCH}" in
-              Linux-X64)
-                asset="jq-linux-amd64"
-                sha="b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f"
-                ;;
-              Linux-ARM64)
-                asset="jq-linux-arm64"
-                sha="8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309"
-                ;;
-              macOS-X64)
-                asset="jq-macos-amd64"
-                sha="e94b266e3c26690550006abe63152b782280f4e14374accdf04cbde844f00bc0"
-                ;;
-              macOS-ARM64)
-                asset="jq-macos-arm64"
-                sha="2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e"
-                ;;
-              *)
-                echo "unsupported runner for jq 1.8.2: ${RUNNER_OS}-${RUNNER_ARCH}" >&2
-                exit 1
-                ;;
-            esac
-            if [ ! -x "$jq_bin" ]; then
-              curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/$asset" -o "$jq_bin"
-              if command -v sha256sum >/dev/null 2>&1; then
-                echo "$sha  $jq_bin" | sha256sum -c -
-              else
-                echo "$sha  $jq_bin" | shasum -a 256 -c -
-              fi
-              chmod +x "$jq_bin"
-            fi
-            jq_ver=$("$jq_bin" --version)
-          fi
-          if [ "$jq_ver" != "jq-1.8.2" ]; then
-            echo "diff-smoke requires jq-1.8.2 (found '${jq_ver:-none}')" >&2
-            exit 1
-          fi
-          JQ="$jq_bin" make diff-smoke
+          cargo test --release --workspace --all-features
+          cargo test --release --test guard_page
+          cargo test --release --test dbsty_dst
+          cargo test --release --lib --no-default-features --features "${NO_STD_ALL}"
+      - name: Test C ABI bindings (Rust integration + C99 smoke)
+        run: |
+          set -euo pipefail
+          cargo test -p stury-c --release
+          cargo build -p stury-c --release --lib
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            -I bindings/c/include \
+            bindings/c/tests/smoke.c \
+            target/release/libstury_c.a \
+            -lpthread -ldl -lm \
+            -o /tmp/stury_c_smoke
+          /tmp/stury_c_smoke /tmp/stury_c_smoke_nightly_db
+          rm -rf /tmp/stury_c_smoke /tmp/stury_c_smoke_nightly_db
+
+  miri-full:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          - name: stacked
+            flags: ""
+          - name: tree-borrows
+            flags: -Zmiri-strict-provenance -Zmiri-tree-borrows
+        shard:
+          - name: kern
+            filter: "kern::"
+          - name: model
+            filter: "model::"
+          - name: formats-core
+            filter: "formats:: --skip formats::sty::"
+          - name: formats-sty
+            filter: "formats::sty::"
+          - name: engine
+            filter: "engine::"
+          - name: host-io-ir-lang
+            filter: "host:: io:: ir:: lang:: api:: serde_bridge:: --skip ops::schema::"
+          - name: ops-core
+            filter: "ops:: --skip ops::store:: --skip ops::schema:: --skip engine::"
+          - name: ops-store-core
+            filter: "ops::store::wire:: ops::store::wal:: ops::store::vlog:: ops::store::manifest:: ops::store::btree:: ops::store::sidx::"
+          - name: ops-store-db
+            filter: "ops::store::db:: ops::store::query:: ops::store::tests::"
+          - name: ops-schema-core
+            filter: "ops::schema::ir:: ops::schema::parse_ ops::schema::validate::"
+          - name: ops-schema-tools
+            filter: "ops::schema:: --skip ops::schema::ir:: --skip ops::schema::parse_ --skip ops::schema::validate::"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          components: rust-src, miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: nightly-miri-${{ matrix.mode.name }}-${{ matrix.shard.name }}
+      - name: Run Miri (${{ matrix.mode.name }} / ${{ matrix.shard.name }})
+        env:
+          MIRIFLAGS: ${{ matrix.mode.flags }}
+        run: |
+          set -euo pipefail
+          cargo +nightly miri test --lib --no-default-features \
+            --features "std,${NO_STD_ALL},serde,libm/force-soft-floats" \
+            -- ${{ matrix.shard.filter }}
+      - name: Run Miri no_std model slice
+        if: matrix.shard.name == 'model'
+        env:
+          MIRIFLAGS: ${{ matrix.mode.flags }}
+        run: |
+          cargo +nightly miri test --lib --no-default-features \
+            --features cst,fmt-json,fmt-yaml,fmt-xml -- model::
+
+  wasm-simd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: nightly-wasm-simd
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: wasmtime
+      - name: Test wasm32-wasip1 scalar and SIMD128 under wasmtime
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime \
+            cargo test --lib --target wasm32-wasip1
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C target-feature=+simd128" \
+            CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime \
+            cargo test --lib --target wasm32-wasip1
+      - name: Build wasm32-wasip1 SIMD128 CLI and run playground check
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          set -euo pipefail
+          cargo build --target wasm32-wasip1 --bin stury --profile release-cli
+          node playground/check.mjs

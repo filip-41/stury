@@ -1,4 +1,4 @@
-"""Differential format-parser harness (JSON, NDJSON/JSONC/JSON5, YAML, TOML, CBOR, MsgPack, Parquet, CSV/TSV, INI, .bstury, .properties, Lua)."""
+"""Differential format-parser harness (JSON, NDJSON/JSONC/JSON5, YAML, TOML, CBOR, MsgPack, Parquet, CSV/TSV, INI, .sty, .properties, Lua)."""
 
 from __future__ import annotations
 
@@ -529,20 +529,20 @@ def _parse_properties(text: str) -> dict[str, str]:
     return out
 
 
-def _run_bstury_props_lua_diff(env: Env, repro: ReproRecorder, res: SuiteResult) -> None:
-    # .bstury roundtrip + scan parity
+def _run_sty_props_lua_diff(env: Env, repro: ReproRecorder, res: SuiteResult) -> None:
+    # .sty roundtrip + scan parity
     obj = {"a": 1, "b": [True, False, None, 2.5, "hello"], "nested": {"k": 42}}
     raw_json = json.dumps(obj).encode("utf-8")
-    rc1, b_out, _ = run_cli(env.stury_bin, ["fmt", "--from", "json", "--to", "bstury"], input_bytes=raw_json)
-    ok_rt, val_rt = _stury_to_json(env, "bstury", b_out) if rc1 == 0 else (False, None)
+    rc1, b_out, _ = run_cli(env.stury_bin, ["fmt", "--from", "json", "--to", "sty"], input_bytes=raw_json)
+    ok_rt, val_rt = _stury_to_json(env, "sty", b_out) if rc1 == 0 else (False, None)
     with tempfile.TemporaryDirectory() as td:
-        bp = os.path.join(td, "d.bstury")
+        bp = os.path.join(td, "d.sty")
         with open(bp, "wb") as f:
             f.write(b_out)
-        rc_scan, scan_out, _ = run_cli(env.stury_bin, ["-c", ".nested.k", bp]) if rc1 == 0 else (rc1, b"", b"")
+        rc_scan, scan_out, _ = run_cli(env.stury_bin, ["--jq", "-c", ".nested.k", bp]) if rc1 == 0 else (rc1, b"", b"")
     if rc1 != 0 or not ok_rt or not same_value(val_rt, obj) or rc_scan != 0 or scan_out.strip() != b"42":
-        rp = repro.save("parsers", "bstury:roundtrip", "bstury_mismatch", f"rc1={rc1} rt={val_rt!r} scan=({rc_scan},{scan_out!r})")
-        res.note_failure("bstury:roundtrip", "bstury_mismatch", f"rc1={rc1} scan={scan_out!r}", rp)
+        rp = repro.save("parsers", "sty:roundtrip", "sty_mismatch", f"rc1={rc1} rt={val_rt!r} scan=({rc_scan},{scan_out!r})")
+        res.note_failure("sty:roundtrip", "sty_mismatch", f"rc1={rc1} scan={scan_out!r}", rp)
     else:
         res.passed += 1
 
@@ -599,7 +599,7 @@ def run_parsers_suite(
     _run_msgpack_diff(env, rng, repro, res)
     _run_parquet_diff(env, repro, res)
     _run_dsv_ini_diff(env, repro, res)
-    _run_bstury_props_lua_diff(env, repro, res)
+    _run_sty_props_lua_diff(env, repro, res)
 
     res.elapsed_s = time.monotonic() - t0
     return res

@@ -13,7 +13,7 @@ import tempfile
 import time
 from typing import Any, Optional
 
-import sql_oracle
+from . import _sql_oracle as sql_oracle
 
 from .common import Env, ReproRecorder, ServeClient, SuiteResult, run_cli, same_value
 

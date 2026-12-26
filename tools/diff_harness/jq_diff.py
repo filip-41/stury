@@ -1,6 +1,6 @@
 """Differential jq harness against jq 1.8.2.
 
-Reuses ``tools/jq_oracle.py``'s divergence ledger (``src/lang/jq/divergences.tsv``),
+Reuses the divergence rules for ``tests/fixtures/jq/divergences.tsv``,
 ``JQ_ERROR`` regex, and ``known()`` classifier directly without masking real bugs.
 """
 
@@ -17,7 +17,7 @@ import tempfile
 import time
 from typing import Any, Optional
 
-import jq_oracle
+from . import _jq_oracle as jq_oracle
 
 from .common import Env, ReproRecorder, ServeClient, SuiteResult, run_cli, same_value, strict_json_loads
 
@@ -584,9 +584,10 @@ def _run_module_and_serve_checks(env: Env, jq_bin: str, repro: ReproRecorder, re
             ("mod_include", 'include "helper"; double + 1', "10\n"),
         ]
         for cid, prog, inp in mod_cases:
-            args = ["-c", "-L", td, "--", prog]
-            sr = run_cli(env.stury_bin, args, input_bytes=inp.encode("utf-8"), timeout=5.0, env=utc_env)
-            jr = run_cli(jq_bin, args, input_bytes=inp.encode("utf-8"), timeout=5.0, env=utc_env)
+            jq_args = ["-c", "-L", td, "--", prog]
+            stury_args = ["--jq", *jq_args]
+            sr = run_cli(env.stury_bin, stury_args, input_bytes=inp.encode("utf-8"), timeout=5.0, env=utc_env)
+            jr = run_cli(jq_bin, jq_args, input_bytes=inp.encode("utf-8"), timeout=5.0, env=utc_env)
             status, kind, detail = _compare_cli_run(["-c"], prog, inp, sr, jr)
             if status is None:
                 res.passed += 1
@@ -606,7 +607,7 @@ def _run_module_and_serve_checks(env: Env, jq_bin: str, repro: ReproRecorder, re
             ('error("boom")', None),
         ]):
             inp = json.dumps(data) + "\n"
-            src, sout_b, _ = run_cli(env.stury_bin, ["-c", "--", prog], input_bytes=inp.encode("utf-8"), timeout=5.0, env=utc_env)
+            src, sout_b, _ = run_cli(env.stury_bin, ["--jq", "-c", "--", prog], input_bytes=inp.encode("utf-8"), timeout=5.0, env=utc_env)
             resp = srv.request({"op": "query", "lang": "jq", "filter": prog, "data": data})
             cli_ok = (src == 0)
             srv_ok = bool(resp.get("ok"))
@@ -673,7 +674,7 @@ def run_jq_suite(
         cid, flags, prog, inp = item
         inp_bytes = (inp + ("\n" if inp and not inp.endswith("\n") else "")).encode("utf-8", "replace")
         args = [*flags, prog] if "--no-such-flag-xyz" in flags else [*flags, "--", prog]
-        sr = run_cli(env.stury_bin, args, input_bytes=inp_bytes, timeout=5.0, env=utc_env)
+        sr = run_cli(env.stury_bin, ["--jq", *args], input_bytes=inp_bytes, timeout=5.0, env=utc_env)
         jr = run_cli(jq_bin, args, input_bytes=inp_bytes, timeout=5.0, env=utc_env)
         return item, sr, jr
 
@@ -688,7 +689,7 @@ def run_jq_suite(
                 res.note_ledger(kind or "ledger")
             else:
                 repro_cmd = (
-                    f"printf %s {json.dumps(inp)} | {env.stury_bin} {' '.join(flags)} -- {json.dumps(prog)}"
+                    f"printf %s {json.dumps(inp)} | {env.stury_bin} --jq {' '.join(flags)} -- {json.dumps(prog)}"
                 )
                 rpath = repro.save(
                     "jq", cid, kind or "mismatch", f"flags={flags} prog={prog!r} {detail}",

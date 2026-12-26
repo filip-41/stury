@@ -1,0 +1,1321 @@
+//! Sub-quadratic semantic & columnar diff, RFC 6902 / lossless CST patch application, and
+//! guarded semistructured 3-way CST merge (`no_std + alloc`, `#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "__columnar")]
+mod columnar;
+mod merge;
+mod patch;
+mod semantic;
+mod tape;
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{format, string::String, vec, vec::Vec};
+use core::{cmp::Ordering, fmt};
+
+use crate::model::columnar::hash::{
+    cmp_i64_f64, cmp_u64_f64, hash_bytes, mersenne_residue_f64, mersenne_residue_i64,
+    mersenne_residue_u64, mix64,
+};
+use crate::model::cst::{driver::ValueSpec, helpers::canonical_decimal, layout::EditError};
+use crate::model::write::{
+    format_decimal128, write_f64_display_bytes, write_i64_bytes, write_json_escaped_str_sink,
+    write_u64_bytes,
+};
+use crate::model::{Node, NodeKind, NodeRole, TreeTape};
+
+#[cfg(feature = "__columnar")]
+pub use columnar::{
+    ColumnarDiffOptions, ColumnarDiffResult, ColumnarRowChange, diff_batches,
+    diff_batches_with_options,
+};
+pub use merge::{
+    ConflictKind, ConflictStrategy, MergeConflict, MergeFavor, MergeOptions, MergeResult,
+    merge_cst, merge_values,
+};
+#[cfg(feature = "__columnar")]
+pub use patch::apply_patch_scalar;
+pub use patch::{
+    PatchOptions, apply_patch_cst, apply_patch_to_session, apply_patch_to_session_with_options,
+    apply_patch_value, apply_patch_value_with_options,
+};
+#[cfg(feature = "__columnar")]
+pub use semantic::diff_scalars;
+pub use semantic::{diff_tapes, diff_to_json_patch, diff_values, parse_json_patch};
+
+/// Default maximum container nesting depth for diff, patch, and merge traversals.
+pub const DEFAULT_MAX_DEPTH: usize = 1024;
+/// Default Myers edit-distance cutoff before switching to Patience/Histogram LCS.
+const DEFAULT_MAX_MYERS_EDITS: usize = 128;
+/// Golden-ratio mixing constant shared across diff hashing and seeding.
+pub(crate) const GOLDEN_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Format-neutral owned semantic value used across [`DiffOp`], patching, and 3-way merge.
+#[derive(Debug, Clone)]
+pub enum DiffValue {
+    /// Null literal.
+    Null,
+    /// Boolean literal.
+    Bool(bool),
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// Unsigned 64-bit integer.
+    UInt(u64),
+    /// IEEE-754 64-bit floating-point number.
+    Float(f64),
+    /// Owned UTF-8 string.
+    String(String),
+    /// Owned raw binary byte sequence.
+    Bytes(Vec<u8>),
+    /// Ordered list of values.
+    Array(Vec<DiffValue>),
+    /// Ordered list of `(key, value)` object/mapping entries.
+    Object(Vec<(String, DiffValue)>),
+}
+
+impl Drop for DiffValue {
+    fn drop(&mut self) {
+        let mut stack = match self {
+            Self::Array(xs) if !xs.is_empty() => core::mem::take(xs),
+            Self::Object(es) if !es.is_empty() => {
+                core::mem::take(es).into_iter().map(|(_, v)| v).collect()
+            }
+            _ => return,
+        };
+        while let Some(mut val) = stack.pop() {
+            match &mut val {
+                Self::Array(xs) => stack.append(xs),
+                Self::Object(es) => stack.extend(es.drain(..).map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl PartialEq for DiffValue {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.semantically_eq(other)
+    }
+}
+
+impl DiffValue {
+    /// Returns `true` if this value is a primitive scalar (not `Array` or `Object`).
+    #[inline]
+    #[must_use]
+    pub const fn is_scalar(&self) -> bool {
+        !matches!(self, Self::Array(_) | Self::Object(_))
+    }
+    /// Returns a coarse structural kind tag for type-change detection.
+    #[inline]
+    #[must_use]
+    pub const fn kind_tag(&self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Int(_) | Self::UInt(_) | Self::Float(_) => 2,
+            Self::String(_) => 3,
+            Self::Bytes(_) => 4,
+            Self::Array(_) => 5,
+            Self::Object(_) => 6,
+        }
+    }
+    /// Materializes the subtree rooted at `idx` in a [`TreeTape`] into an owned [`DiffValue`].
+    #[must_use]
+    pub fn from_tape(tape: &TreeTape<'_>, idx: usize) -> Self {
+        from_tape_depth(tape, idx, 0, DEFAULT_MAX_DEPTH).unwrap_or(Self::Null)
+    }
+    /// Converts this value into a CST [`ValueSpec`].
+    pub fn to_value_spec(&self) -> Result<ValueSpec, PatchError> {
+        to_value_spec_depth(self, 0)
+    }
+    /// Converts a [`crate::model::columnar::ScalarValue`] into a [`DiffValue`].
+    #[cfg(feature = "__columnar")]
+    #[must_use]
+    pub fn from_scalar(val: &crate::model::columnar::ScalarValue) -> Self {
+        from_scalar_depth(val, 0)
+    }
+    /// Converts this [`DiffValue`] into a [`crate::model::columnar::ScalarValue`].
+    #[cfg(feature = "__columnar")]
+    #[must_use]
+    pub fn to_scalar(&self) -> crate::model::columnar::ScalarValue {
+        to_scalar_depth(self, 0)
+    }
+    /// Semantic equality across numeric encodings, `-0.0 == +0.0`, canonical `NaN == NaN`,
+    /// and last-key-wins order-insensitive object comparison.
+    #[must_use]
+    pub fn semantically_eq(&self, other: &Self) -> bool {
+        semantically_eq_iter(self, other)
+    }
+    /// Computes a deterministic seeded 64-bit content hash consistent with [`Self::semantically_eq`].
+    #[must_use]
+    pub fn content_hash(&self, seed: u64) -> u64 {
+        content_hash_depth(self, seed, 0)
+    }
+    #[must_use]
+    pub(crate) fn to_display_json(&self) -> String {
+        let mut out = Vec::new();
+        let _ = write_diff_value_fmt(self, &mut out, 0, false);
+        String::from_utf8(out).unwrap_or_default()
+    }
+    pub(crate) fn to_key_string(&self) -> String {
+        match self {
+            Self::String(s) => s.clone(),
+            other => other.to_display_json(),
+        }
+    }
+    /// Looks up an object field by key name (last occurrence wins if duplicates exist).
+    #[must_use]
+    pub fn get_field(&self, key: &str) -> Option<&Self> {
+        match self {
+            Self::Object(es) => es.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub(crate) fn get_path(&self, segs: &[String], path: &str) -> Result<&Self, PatchError> {
+        let mut cur = self;
+        for seg in segs {
+            cur = match cur {
+                Self::Object(_) => cur
+                    .get_field(seg)
+                    .ok_or_else(|| PatchError::NotFound { path: path.into() })?,
+                Self::Array(xs) => parse_rfc6901_index(seg)
+                    .and_then(|i| xs.get(i))
+                    .ok_or_else(|| PatchError::IndexOutOfBounds { path: path.into() })?,
+                _ => return Err(PatchError::NotFound { path: path.into() }),
+            };
+        }
+        Ok(cur)
+    }
+}
+
+/// Single structural diff or RFC 6902 JSON Patch operation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiffOp {
+    /// Adds a value at RFC 6901 JSON Pointer `path`.
+    Add {
+        /// Destination pointer.
+        path: String,
+        /// Value to insert.
+        value: DiffValue,
+    },
+    /// Removes the value at RFC 6901 JSON Pointer `path`.
+    Remove {
+        /// Target pointer.
+        path: String,
+    },
+    /// Replaces the existing value at RFC 6901 JSON Pointer `path`.
+    Replace {
+        /// Target pointer.
+        path: String,
+        /// Previous value when known.
+        old_value: Option<DiffValue>,
+        /// Replacement value.
+        value: DiffValue,
+    },
+    /// Moves a value from RFC 6901 pointer `from` to `path`.
+    Move {
+        /// Source pointer.
+        from: String,
+        /// Destination pointer.
+        path: String,
+    },
+    /// Copies the value at RFC 6901 pointer `from` to `path`.
+    Copy {
+        /// Source pointer.
+        from: String,
+        /// Destination pointer.
+        path: String,
+    },
+    /// Asserts that the value at RFC 6901 pointer `path` equals `value`.
+    Test {
+        /// Target pointer.
+        path: String,
+        /// Expected value.
+        value: DiffValue,
+    },
+}
+
+impl DiffOp {
+    #[inline]
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Self::Add { path, .. }
+            | Self::Remove { path }
+            | Self::Replace { path, .. }
+            | Self::Move { path, .. }
+            | Self::Copy { path, .. }
+            | Self::Test { path, .. } => path,
+        }
+    }
+}
+
+/// Options controlling semantic and cross-format [`diff_tapes`] / [`diff_values`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffOptions<'a> {
+    /// Optional primary-key field name for `O(N)` object-array matching.
+    pub array_key: Option<&'a str>,
+    /// Enable content-hash move detection.
+    pub detect_moves: bool,
+    /// Maximum Myers edit distance before falling back to Patience/Histogram LCS.
+    pub max_myers_edits: usize,
+    /// Maximum container nesting depth.
+    pub max_depth: usize,
+    /// Seed for content hashing (`0` uses a deterministic built-in seed).
+    pub seed: u64,
+    /// Optional upper bound on emitted operations.
+    pub max_ops: Option<usize>,
+    /// Populate [`DiffOp::Replace::old_value`] (set `false` to skip materializing old values).
+    pub include_old_values: bool,
+    /// Paths to skip during diffing (RFC 6901 JSON Pointers, dot paths, or `*`/`**` wildcards).
+    pub ignore_paths: Vec<String>,
+}
+
+impl Default for DiffOptions<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            array_key: None,
+            detect_moves: true,
+            max_myers_edits: DEFAULT_MAX_MYERS_EDITS,
+            max_depth: DEFAULT_MAX_DEPTH,
+            seed: 0,
+            max_ops: None,
+            include_old_values: true,
+            ignore_paths: Vec::new(),
+        }
+    }
+}
+
+/// Error returned by semantic or columnar diff operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiffError {
+    /// Document nesting exceeded [`DiffOptions::max_depth`].
+    DepthExceeded,
+    /// Value cannot be serialized into strict RFC 6902 JSON.
+    UnspellableValue(&'static str),
+    /// Invalid key column index or mismatched schema in columnar diff.
+    InvalidColumn {
+        /// Human-readable explanation.
+        message: String,
+    },
+    /// Duplicate primary key encountered when uniqueness is strictly enforced.
+    DuplicateKey {
+        /// Row index where the duplicate key was observed.
+        row: usize,
+    },
+}
+
+impl fmt::Display for DiffError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DepthExceeded => f.write_str("maximum diff nesting depth exceeded"),
+            Self::UnspellableValue(m) => write!(f, "value cannot be serialized to JSON: {m}"),
+            Self::InvalidColumn { message } => write!(f, "invalid columnar diff schema: {message}"),
+            Self::DuplicateKey { row } => write!(f, "duplicate primary key at row {row}"),
+        }
+    }
+}
+impl core::error::Error for DiffError {}
+
+/// Error returned by RFC 6902 / lossless CST patch application or patch parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PatchError {
+    /// Malformed RFC 6901 JSON Pointer syntax.
+    InvalidPointer {
+        /// Offending pointer string.
+        pointer: String,
+    },
+    /// Malformed RFC 6902 JSON Patch input.
+    InvalidPatchJson {
+        /// Diagnostic description.
+        message: String,
+    },
+    /// Target path, member, or array index does not exist.
+    NotFound {
+        /// Target pointer.
+        path: String,
+    },
+    /// Invalid operation target.
+    InvalidTarget {
+        /// Target pointer.
+        path: String,
+        /// Explanation.
+        reason: &'static str,
+    },
+    /// Array index is out of bounds or invalid.
+    IndexOutOfBounds {
+        /// Target pointer.
+        path: String,
+    },
+    /// RFC 6902 `test` operation failed.
+    TestFailed {
+        /// Target pointer.
+        path: String,
+    },
+    /// Value cannot be converted into the target CST format.
+    UnspellableValue(&'static str),
+    /// Nesting depth exceeded during patch conversion or application.
+    DepthExceeded,
+    /// Cumulative node/memory budget exceeded.
+    BudgetExceeded,
+    /// Underlying lossless CST [`EditError`].
+    CstEdit(EditError),
+}
+
+impl From<EditError> for PatchError {
+    #[inline]
+    fn from(err: EditError) -> Self {
+        Self::CstEdit(err)
+    }
+}
+impl fmt::Display for PatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPointer { pointer } => write!(f, "invalid JSON Pointer: {pointer:?}"),
+            Self::InvalidPatchJson { message } => write!(f, "invalid JSON Patch: {message}"),
+            Self::NotFound { path } => write!(f, "patch target not found: {path:?}"),
+            Self::InvalidTarget { path, reason } => {
+                write!(f, "invalid patch target {path:?}: {reason}")
+            }
+            Self::IndexOutOfBounds { path } => write!(f, "array index out of bounds at {path:?}"),
+            Self::TestFailed { path } => write!(f, "RFC 6902 test operation failed at {path:?}"),
+            Self::UnspellableValue(m) => write!(f, "unspellable patch value: {m}"),
+            Self::DepthExceeded => f.write_str("maximum patch nesting depth exceeded"),
+            Self::BudgetExceeded => f.write_str("patch node budget exceeded"),
+            Self::CstEdit(e) => write!(f, "CST edit failed during patch application: {e}"),
+        }
+    }
+}
+impl core::error::Error for PatchError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::CstEdit(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Error returned by guarded 3-way CST merge operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MergeError {
+    /// Duplicate object/mapping key detected by the duplicate-key safety guard.
+    DuplicateKey {
+        /// Revision where the duplicate was found.
+        revision: &'static str,
+        /// Container pointer.
+        path: String,
+        /// Duplicate normalized key name.
+        key: String,
+    },
+    /// YAML anchor, alias, or merge-key (`<<`) safety guard refused silent unsharing.
+    YamlAnchorGuard {
+        /// Affected pointer.
+        path: String,
+        /// Reason explaining the refusal.
+        reason: &'static str,
+    },
+    /// Nesting depth exceeded [`MergeOptions::max_depth`].
+    DepthExceeded,
+    /// Patch lowering failure while applying merged edits onto the CST.
+    Patch(PatchError),
+    /// Underlying lossless CST [`EditError`].
+    CstEdit(EditError),
+}
+
+impl From<EditError> for MergeError {
+    #[inline]
+    fn from(err: EditError) -> Self {
+        Self::CstEdit(err)
+    }
+}
+impl From<PatchError> for MergeError {
+    #[inline]
+    fn from(err: PatchError) -> Self {
+        match err {
+            PatchError::CstEdit(EditError::AliasUnshare) => Self::YamlAnchorGuard {
+                path: String::new(),
+                reason: "merge mutation would unshare a YAML alias or anchor",
+            },
+            other => Self::Patch(other),
+        }
+    }
+}
+impl fmt::Display for MergeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateKey {
+                revision,
+                path,
+                key,
+            } => write!(
+                f,
+                "duplicate-key guard refused merge: duplicate key {key:?} at {path:?} in {revision}"
+            ),
+            Self::YamlAnchorGuard { path, reason } => {
+                write!(f, "YAML anchor guard refused merge at {path:?}: {reason}")
+            }
+            Self::DepthExceeded => f.write_str("maximum merge nesting depth exceeded"),
+            Self::Patch(e) => write!(f, "merge patch error: {e}"),
+            Self::CstEdit(e) => write!(f, "merge CST edit error: {e}"),
+        }
+    }
+}
+impl core::error::Error for MergeError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Patch(e) => Some(e),
+            Self::CstEdit(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+// Shared O(1) open-addressing hash table & primary-key index
+
+const EMPTY_SLOT: u32 = u32::MAX;
+
+/// Flat open-addressing hash table supporting unique lookups and `O(1)` FIFO duplicate chaining.
+pub(crate) struct IndexTable {
+    mask: usize,
+    slots: Vec<(u64, u32)>,
+    queue: Vec<(u32, u32)>,
+    next: Vec<u32>,
+}
+
+impl IndexTable {
+    pub(crate) fn new(expected_keys: usize, fifo_cap: usize) -> Self {
+        let cap = expected_keys
+            .saturating_mul(2)
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap_or(1usize << (usize::BITS - 1));
+        Self {
+            mask: cap - 1,
+            slots: vec![(0, EMPTY_SLOT); cap],
+            queue: vec![(EMPTY_SLOT, EMPTY_SLOT); if fifo_cap > 0 { cap } else { 0 }],
+            next: vec![EMPTY_SLOT; fifo_cap],
+        }
+    }
+    #[inline]
+    fn probe(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> (usize, bool) {
+        let mut s = (hash as usize) & self.mask;
+        loop {
+            let (sh, rep) = self.slots[s];
+            if rep == EMPTY_SLOT || (sh == hash && eq(rep as usize)) {
+                return (s, rep != EMPTY_SLOT);
+            }
+            s = (s + 1) & self.mask;
+        }
+    }
+    pub(crate) fn insert_unique(
+        &mut self,
+        idx: usize,
+        h: u64,
+        eq: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let (s, found) = self.probe(h, eq);
+        if !found {
+            self.slots[s] = (h, idx as u32);
+        }
+        !found
+    }
+    pub(crate) fn insert_fifo(
+        &mut self,
+        idx: usize,
+        h: u64,
+        eq: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let (id, (s, found)) = (idx as u32, self.probe(h, eq));
+        if !found {
+            (self.slots[s], self.queue[s]) = ((h, id), (id, id));
+        } else {
+            (self.next[self.queue[s].1 as usize], self.queue[s].1) = (id, id);
+        }
+        !found
+    }
+    pub(crate) fn get(&self, h: u64, eq: impl FnMut(usize) -> bool) -> Option<usize> {
+        let (s, found) = self.probe(h, eq);
+        found.then(|| self.slots[s].1 as usize)
+    }
+    pub(crate) fn pop_fifo(&mut self, h: u64, eq: impl FnMut(usize) -> bool) -> Option<usize> {
+        let (s, found) = self.probe(h, eq);
+        let head = found
+            .then(|| self.queue[s].0)
+            .filter(|&x| x != EMPTY_SLOT)?;
+        self.queue[s].0 = self.next[head as usize];
+        Some(head as usize)
+    }
+}
+
+/// `O(N)` unique scalar primary-key index over object arrays, shared by diff & 3-way merge.
+pub(crate) struct KeyedIndex<K> {
+    pub(crate) keys: Vec<(K, u64)>,
+    table: IndexTable,
+}
+
+impl<K: Copy> KeyedIndex<K> {
+    pub(crate) fn build_with<'a, T>(
+        items: &'a [T],
+        mut key_of: impl FnMut(&'a T) -> Option<(K, u64)>,
+        mut eq: impl FnMut(K, K) -> bool,
+    ) -> Option<Self> {
+        let (mut keys, mut table) = (
+            Vec::<(K, u64)>::with_capacity(items.len()),
+            IndexTable::new(items.len(), 0),
+        );
+        for (idx, item) in items.iter().enumerate() {
+            let (kv, h) = key_of(item)?;
+            if !table.insert_unique(idx, h, |p| eq(keys[p].0, kv)) {
+                return None;
+            }
+            keys.push((kv, h));
+        }
+        Some(Self { keys, table })
+    }
+    #[inline]
+    pub(crate) fn find_with(&self, hash: u64, mut eq: impl FnMut(K) -> bool) -> Option<usize> {
+        self.table.get(hash, |p| eq(self.keys[p].0))
+    }
+}
+
+// RFC 6901 JSON Pointer utilities
+
+#[inline]
+#[must_use]
+fn encode_pointer<S: AsRef<str>>(segments: &[S]) -> String {
+    crate::model::pointer::encode(segments)
+}
+
+#[inline]
+#[must_use]
+fn join_pointer(parent: &str, seg: &str) -> String {
+    crate::model::pointer::join(parent, seg)
+}
+
+fn decode_pointer(pointer: &str) -> Result<Vec<String>, PatchError> {
+    crate::model::pointer::parse_segments(pointer).ok_or_else(|| PatchError::InvalidPointer {
+        pointer: pointer.into(),
+    })
+}
+
+pub(crate) use crate::model::cst::driver::parse_canonical_index as parse_rfc6901_index;
+
+// Canonical numeric equality, iterative semantic equality, and content hashing
+
+pub(crate) const HASH_TAG_NULL: u64 = 0x1111_2222_3333_4444;
+pub(crate) const HASH_TAG_BOOL: u64 = 0x2222_3333_4444_5555;
+pub(crate) const HASH_TAG_NUM: u64 = 0x3333_4444_5555_6666;
+const HASH_TAG_NAN: u64 = 0x4444_5555_6666_7777;
+const HASH_TAG_POS_INF: u64 = 0x5555_6666_7777_8888;
+const HASH_TAG_NEG_INF: u64 = 0x6666_7777_8888_9999;
+pub(crate) const HASH_TAG_STR: u64 = 0x7777_8888_9999_aaaa;
+const HASH_TAG_BYTES: u64 = 0x8888_9999_aaaa_bbbb;
+pub(crate) const HASH_TAG_ARR: u64 = 0x9999_aaaa_bbbb_cccc;
+pub(crate) const HASH_TAG_OBJ: u64 = 0xaaaa_bbbb_cccc_dddd;
+
+#[inline]
+pub(crate) fn eq_f64_canonical(a: f64, b: f64) -> bool {
+    (a == b) || (a.is_nan() && b.is_nan())
+}
+
+fn content_hash_depth(val: &DiffValue, seed: u64, depth: usize) -> u64 {
+    enum Frame<'a> {
+        Arr(&'a [DiffValue], usize, u64),
+        Obj(Vec<(u64, &'a DiffValue)>, usize, u64),
+    }
+
+    #[inline]
+    fn hash_scalar(v: &DiffValue, seed: u64) -> Option<u64> {
+        Some(match v {
+            DiffValue::Null => mix64(seed ^ HASH_TAG_NULL),
+            DiffValue::Bool(b) => mix64(u64::from(*b) ^ seed ^ HASH_TAG_BOOL),
+            DiffValue::Int(i) => mix64(mersenne_residue_i64(*i) ^ seed ^ HASH_TAG_NUM),
+            DiffValue::UInt(u) => mix64(mersenne_residue_u64(*u) ^ seed ^ HASH_TAG_NUM),
+            DiffValue::Float(f) => match mersenne_residue_f64(*f) {
+                Some(r) => mix64(r ^ seed ^ HASH_TAG_NUM),
+                None if f.is_nan() => mix64(seed ^ HASH_TAG_NAN),
+                None if f.is_sign_negative() => mix64(seed ^ HASH_TAG_NEG_INF),
+                None => mix64(seed ^ HASH_TAG_POS_INF),
+            },
+            DiffValue::String(s) => mix64(hash_bytes(s.as_bytes(), seed) ^ HASH_TAG_STR),
+            DiffValue::Bytes(b) => mix64(hash_bytes(b.as_slice(), seed) ^ HASH_TAG_BYTES),
+            DiffValue::Array(_) | DiffValue::Object(_) => return None,
+        })
+    }
+
+    let (mut stack, mut next, mut done) = (Vec::<Frame<'_>>::new(), Some(val), None::<u64>);
+    loop {
+        if let Some(cur) = next.take() {
+            if depth + stack.len() >= DEFAULT_MAX_DEPTH {
+                done = Some(mix64(seed ^ HASH_TAG_NULL));
+            } else if let Some(h) = hash_scalar(cur, seed) {
+                done = Some(h);
+            } else if let DiffValue::Array(xs) = cur {
+                stack.push(Frame::Arr(
+                    xs,
+                    0,
+                    mix64(seed ^ HASH_TAG_ARR ^ (xs.len() as u64)),
+                ));
+            } else if let DiffValue::Object(es) = cur {
+                let mut seen = (es.len() > 8).then(BTreeSet::new);
+                let mut entries = Vec::with_capacity(es.len());
+                for (ri, (k, v)) in es.iter().rev().enumerate() {
+                    if seen.as_mut().map_or_else(
+                        || !es[es.len() - ri..].iter().any(|(k2, _)| k2 == k),
+                        |s| s.insert(k.as_str()),
+                    ) {
+                        entries.push((hash_bytes(k.as_bytes(), seed), v));
+                    }
+                }
+                stack.push(Frame::Obj(entries, 0, 0));
+            }
+            continue;
+        }
+        let child_depth = depth + stack.len();
+        let mut vh = done.take();
+        match stack.last_mut() {
+            None => return vh.unwrap_or_else(|| mix64(seed ^ HASH_TAG_NULL)),
+            Some(Frame::Arr(items, idx, acc)) => loop {
+                if let Some(h) = vh.take() {
+                    *acc =
+                        mix64(acc.wrapping_add(h ^ ((*idx - 1) as u64).wrapping_mul(GOLDEN_SEED)));
+                }
+                if *idx >= items.len() {
+                    done = Some(*acc);
+                    stack.pop();
+                    break;
+                }
+                let cur = &items[*idx];
+                *idx += 1;
+                if child_depth >= DEFAULT_MAX_DEPTH {
+                    vh = Some(mix64(seed ^ HASH_TAG_NULL));
+                } else if let Some(h) = hash_scalar(cur, seed) {
+                    vh = Some(h);
+                } else {
+                    next = Some(cur);
+                    break;
+                }
+            },
+            Some(Frame::Obj(entries, idx, sum)) => loop {
+                if let Some(h) = vh.take() {
+                    *sum = sum.wrapping_add(mix64(entries[*idx - 1].0 ^ mix64(h)));
+                }
+                if *idx >= entries.len() {
+                    done = Some(mix64(
+                        mix64(seed ^ HASH_TAG_OBJ ^ (entries.len() as u64)).wrapping_add(*sum),
+                    ));
+                    stack.pop();
+                    break;
+                }
+                let v = entries[*idx].1;
+                *idx += 1;
+                if child_depth >= DEFAULT_MAX_DEPTH {
+                    vh = Some(mix64(seed ^ HASH_TAG_NULL));
+                } else if let Some(h) = hash_scalar(v, seed) {
+                    vh = Some(h);
+                } else {
+                    next = Some(v);
+                    break;
+                }
+            },
+        }
+    }
+}
+
+fn semantically_eq_iter(a: &DiffValue, b: &DiffValue) -> bool {
+    let mut stack = vec![(a, b)];
+    while let Some((lhs, rhs)) = stack.pop() {
+        match (lhs, rhs) {
+            (DiffValue::Null, DiffValue::Null) => {}
+            (DiffValue::Bool(x), DiffValue::Bool(y)) if x == y => {}
+            (DiffValue::Int(x), DiffValue::Int(y)) if x == y => {}
+            (DiffValue::UInt(x), DiffValue::UInt(y)) if x == y => {}
+            (DiffValue::Int(x), DiffValue::UInt(y)) | (DiffValue::UInt(y), DiffValue::Int(x))
+                if *x >= 0 && (*x as u64) == *y => {}
+            (DiffValue::Int(x), DiffValue::Float(y)) | (DiffValue::Float(y), DiffValue::Int(x))
+                if cmp_i64_f64(*x, *y) == Some(Ordering::Equal) => {}
+            (DiffValue::UInt(x), DiffValue::Float(y))
+            | (DiffValue::Float(y), DiffValue::UInt(x))
+                if cmp_u64_f64(*x, *y) == Some(Ordering::Equal) => {}
+            (DiffValue::Float(x), DiffValue::Float(y)) if eq_f64_canonical(*x, *y) => {}
+            (DiffValue::String(x), DiffValue::String(y)) if x == y => {}
+            (DiffValue::Bytes(x), DiffValue::Bytes(y)) if x == y => {}
+            (DiffValue::Array(xs), DiffValue::Array(ys)) if xs.len() == ys.len() => {
+                stack.extend(xs.iter().zip(ys))
+            }
+            (DiffValue::Object(xs), DiffValue::Object(ys)) => {
+                if xs.len() == ys.len()
+                    && xs.len() <= 8
+                    && xs.iter().zip(ys).all(|((kx, _), (ky, _))| kx == ky)
+                    && (1..xs.len()).all(|i| !xs[..i].iter().any(|(k, _)| k == &xs[i].0))
+                {
+                    stack.extend(xs.iter().zip(ys).map(|((_, vx), (_, vy))| (vx, vy)));
+                    continue;
+                }
+                let mx: BTreeMap<_, _> = xs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                let my: BTreeMap<_, _> = ys.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                if mx.len() != my.len() {
+                    return false;
+                }
+                for (k, vx) in mx {
+                    let Some(&vy) = my.get(k) else { return false };
+                    stack.push((vx, vy));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+// TreeTape / ValueSpec / ScalarValue conversions
+
+#[inline]
+fn raw_node_str(tape: &TreeTape<'_>, n: Node) -> String {
+    tape.raw_bytes(n)
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default()
+}
+#[inline]
+fn elem_tag(tape: &TreeTape<'_>, idx: usize) -> String {
+    tape.nodes()
+        .get(idx + 1)
+        .map(|&tn| raw_node_str(tape, tn))
+        .unwrap_or_default()
+}
+
+fn parse_tape_number(raw: &[u8]) -> Option<DiffValue> {
+    let s = core::str::from_utf8(raw).ok()?;
+    if let Ok(i) = s.parse::<i64>() {
+        return Some(DiffValue::Int(i));
+    }
+    if let Ok(u) = s.parse::<u64>() {
+        return Some(DiffValue::UInt(u));
+    }
+    if let Some((neg, digits, exp)) = canonical_decimal(raw) {
+        if digits.is_empty() {
+            return Some(DiffValue::Int(0));
+        }
+        if exp >= 0
+            && (digits.len() as i128).saturating_add(exp) <= 20
+            && let Some(acc) = 10u128.checked_pow(exp as u32).and_then(|p| {
+                digits
+                    .iter()
+                    .fold(0u128, |a, &d| a * 10 + u128::from(d - b'0'))
+                    .checked_mul(p)
+            })
+        {
+            let sv = if neg {
+                (acc as i128).wrapping_neg()
+            } else {
+                acc as i128
+            };
+            if let Ok(i) = i64::try_from(sv) {
+                return Some(DiffValue::Int(i));
+            }
+            if !neg && let Ok(u) = u64::try_from(acc) {
+                return Some(DiffValue::UInt(u));
+            }
+        }
+    }
+    s.parse::<f64>().ok().map(DiffValue::Float)
+}
+
+#[inline]
+fn scalar_from_tape(tape: &TreeTape<'_>, n: Node, buf: &mut Vec<u8>) -> Option<DiffValue> {
+    Some(match n.kind() {
+        Some(NodeKind::False | NodeKind::True) => DiffValue::Bool(n.kind() == Some(NodeKind::True)),
+        Some(NodeKind::Int | NodeKind::Timestamp64) => DiffValue::Int(n.lo() as i64),
+        Some(NodeKind::Date32) => DiffValue::Int(i64::from(n.lo() as i32)),
+        Some(NodeKind::Uint) => DiffValue::UInt(n.lo()),
+        Some(NodeKind::Float) => DiffValue::Float(f64::from_bits(n.lo())),
+        Some(NodeKind::Number) => tape
+            .raw_bytes(n)
+            .and_then(parse_tape_number)
+            .unwrap_or(DiffValue::Null),
+        Some(NodeKind::String) => DiffValue::String(tape.decode_string_lossy(n, buf)),
+        Some(NodeKind::Bytes) => {
+            DiffValue::Bytes(tape.raw_bytes(n).map(<[u8]>::to_vec).unwrap_or_default())
+        }
+        Some(NodeKind::Decimal64) => {
+            decimal_to_diff_value(i128::from(n.lo() as i64), ((n.n() >> 8) & 0xFF) as i8)
+        }
+        Some(NodeKind::Text | NodeKind::Attr) => DiffValue::String(raw_node_str(tape, n)),
+        Some(NodeKind::Array | NodeKind::Object | NodeKind::Document | NodeKind::Element) => {
+            return None;
+        }
+        _ => DiffValue::Null,
+    })
+}
+
+pub(crate) fn from_tape_depth(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    depth: usize,
+    max_depth: usize,
+) -> Result<DiffValue, ()> {
+    enum Frame {
+        Arr(usize, usize, Vec<DiffValue>),
+        Obj(usize, usize, Vec<(String, DiffValue)>, Option<String>),
+        Doc(String),
+        Elem(
+            Vec<(String, DiffValue)>,
+            Vec<(String, Vec<usize>)>,
+            usize,
+            usize,
+            Option<Vec<DiffValue>>,
+        ),
+    }
+
+    let nodes = tape.nodes();
+    let (mut buf, mut stack, mut next, mut done) =
+        (Vec::new(), Vec::<Frame>::new(), Some(idx), None);
+
+    loop {
+        if let Some(cur_idx) = next.take() {
+            if depth + stack.len() > max_depth {
+                return Err(());
+            }
+            let Some(&n) = nodes.get(cur_idx) else {
+                done = Some(DiffValue::Null);
+                continue;
+            };
+            if let Some(v) = scalar_from_tape(tape, n, &mut buf) {
+                done = Some(v);
+                continue;
+            }
+            let end = cur_idx.saturating_add(n.n() as usize).min(nodes.len());
+            match n.kind() {
+                Some(NodeKind::Array) => stack.push(Frame::Arr(end, cur_idx + 1, Vec::new())),
+                Some(NodeKind::Object) => {
+                    stack.push(Frame::Obj(end, cur_idx + 1, Vec::new(), None))
+                }
+                Some(NodeKind::Document) => {
+                    let mut cur = cur_idx + 1;
+                    while cur < end && nodes[cur].kind() != Some(NodeKind::Element) {
+                        cur = tape.next_sibling(cur);
+                    }
+                    if cur < end {
+                        stack.push(Frame::Doc(elem_tag(tape, cur)));
+                        next = Some(cur);
+                    } else {
+                        done = Some(DiffValue::Null);
+                    }
+                }
+                Some(NodeKind::Element) => {
+                    let (mut cur, mut attrs, mut groups) =
+                        (cur_idx + 2, Vec::new(), Vec::<(String, Vec<usize>)>::new());
+                    let (mut all_text, mut non_ws) = (String::new(), String::new());
+                    while cur < end {
+                        let cn = nodes[cur];
+                        match cn.kind() {
+                            Some(NodeKind::String) if cn.role() == Some(NodeRole::Key) => {
+                                if cur + 1 < end && nodes[cur + 1].kind() == Some(NodeKind::Attr) {
+                                    attrs.push((
+                                        format!("@{}", tape.decode_string_lossy(cn, &mut buf)),
+                                        DiffValue::String(raw_node_str(tape, nodes[cur + 1])),
+                                    ));
+                                }
+                                cur += 2;
+                            }
+                            Some(NodeKind::Element) => {
+                                let tag = elem_tag(tape, cur);
+                                if let Some((_, list)) = groups.iter_mut().find(|(t, _)| *t == tag)
+                                {
+                                    list.push(cur);
+                                } else {
+                                    groups.push((tag, vec![cur]));
+                                }
+                                cur = tape.next_sibling(cur);
+                            }
+                            Some(NodeKind::Text) => {
+                                if let Some(b) = tape.raw_bytes(cn) {
+                                    let s = String::from_utf8_lossy(b);
+                                    all_text.push_str(&s);
+                                    if !cn.is_ws_only() {
+                                        non_ws.push_str(&s);
+                                    }
+                                }
+                                cur += 1;
+                            }
+                            _ => cur = tape.next_sibling(cur),
+                        }
+                    }
+                    if attrs.is_empty() && groups.is_empty() {
+                        done = Some(DiffValue::String(all_text));
+                    } else {
+                        if !non_ws.is_empty() {
+                            attrs.push((String::from("#text"), DiffValue::String(non_ws)));
+                        }
+                        if groups.is_empty() {
+                            done = Some(DiffValue::Object(attrs));
+                        } else {
+                            stack.push(Frame::Elem(attrs, groups, 0, 0, None));
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            continue;
+        }
+
+        let child_depth = depth + stack.len();
+        match stack.last_mut() {
+            None => return Ok(done.unwrap_or(DiffValue::Null)),
+            Some(Frame::Arr(end, cur, items)) => {
+                if let Some(v) = done.take() {
+                    items.push(v);
+                    *cur = tape.next_sibling(*cur);
+                }
+                while *cur < *end {
+                    let Some(v) = scalar_from_tape(tape, nodes[*cur], &mut buf) else {
+                        next = Some(*cur);
+                        break;
+                    };
+                    if child_depth > max_depth {
+                        return Err(());
+                    }
+                    items.push(v);
+                    *cur = tape.next_sibling(*cur);
+                }
+                if next.is_none()
+                    && let Some(Frame::Arr(_, _, items)) = stack.pop()
+                {
+                    done = Some(DiffValue::Array(items));
+                }
+            }
+            Some(Frame::Obj(end, ki, entries, pending_key)) => {
+                if let Some(v) = done.take() {
+                    if let Some(k) = pending_key.take() {
+                        entries.push((k, v));
+                    } else {
+                        let vi = tape.next_sibling(*ki);
+                        if vi >= *end {
+                            *ki = *end;
+                        } else {
+                            (*ki, *pending_key, next) =
+                                (tape.next_sibling(vi), Some(v.to_key_string()), Some(vi));
+                            continue;
+                        }
+                    }
+                }
+                while *ki < *end {
+                    let cur_ki = *ki;
+                    let Some(kv) = scalar_from_tape(tape, nodes[cur_ki], &mut buf) else {
+                        next = Some(cur_ki);
+                        break;
+                    };
+                    if child_depth > max_depth {
+                        return Err(());
+                    }
+                    let vi = tape.next_sibling(cur_ki);
+                    if vi >= *end {
+                        *ki = *end;
+                        break;
+                    }
+                    *ki = tape.next_sibling(vi);
+                    let k = kv.to_key_string();
+                    if let Some(vv) = scalar_from_tape(tape, nodes[vi], &mut buf) {
+                        entries.push((k, vv));
+                    } else {
+                        (*pending_key, next) = (Some(k), Some(vi));
+                        break;
+                    }
+                }
+                if next.is_none()
+                    && let Some(Frame::Obj(_, _, entries, _)) = stack.pop()
+                {
+                    done = Some(DiffValue::Object(entries));
+                }
+            }
+            Some(Frame::Doc(_)) => {
+                let v = done.take().unwrap_or(DiffValue::Null);
+                if let Some(Frame::Doc(tag)) = stack.pop() {
+                    done = Some(DiffValue::Object(vec![(tag, v)]));
+                }
+            }
+            Some(Frame::Elem(attrs, groups, gi, ei, arr)) => {
+                if let Some(v) = done.take() {
+                    if let Some(a) = arr.as_mut() {
+                        a.push(v);
+                        *ei += 1;
+                        if *ei >= groups[*gi].1.len() {
+                            let tag = core::mem::take(&mut groups[*gi].0);
+                            attrs.push((tag, DiffValue::Array(arr.take().unwrap())));
+                            (*gi, *ei) = (*gi + 1, 0);
+                        }
+                    } else {
+                        attrs.push((core::mem::take(&mut groups[*gi].0), v));
+                        (*gi, *ei) = (*gi + 1, 0);
+                    }
+                }
+                if *gi >= groups.len() {
+                    if let Some(Frame::Elem(attrs, ..)) = stack.pop() {
+                        done = Some(DiffValue::Object(attrs));
+                    }
+                } else {
+                    let indices = &groups[*gi].1;
+                    if indices.len() > 1 && arr.is_none() {
+                        *arr = Some(Vec::with_capacity(indices.len()));
+                    }
+                    next = Some(indices[*ei]);
+                }
+            }
+        }
+    }
+}
+
+fn decimal_to_diff_value(value: i128, scale: i8) -> DiffValue {
+    if scale == 0 {
+        if let Ok(v) = i64::try_from(value) {
+            return DiffValue::Int(v);
+        }
+        if let Ok(v) = u64::try_from(value) {
+            return DiffValue::UInt(v);
+        }
+    }
+    let mut s = String::new();
+    format_decimal128(value, scale, &mut s);
+    DiffValue::String(s)
+}
+
+fn to_value_spec_depth(val: &DiffValue, depth: usize) -> Result<ValueSpec, PatchError> {
+    if depth >= DEFAULT_MAX_DEPTH {
+        return Err(PatchError::DepthExceeded);
+    }
+    match val {
+        DiffValue::Null => Ok(ValueSpec::Null),
+        DiffValue::Bool(b) => Ok(ValueSpec::Bool(*b)),
+        DiffValue::Int(i) => Ok(ValueSpec::Int(*i)),
+        DiffValue::UInt(u) => Ok(i64::try_from(*u)
+            .map(ValueSpec::Int)
+            .unwrap_or_else(|_| ValueSpec::Raw(format!("{u}")))),
+        DiffValue::Float(f) => Ok(ValueSpec::Float(*f)),
+        DiffValue::String(s) => Ok(ValueSpec::String(s.clone())),
+        DiffValue::Bytes(_) => Err(PatchError::UnspellableValue(
+            "binary bytes cannot be lowered to text CST ValueSpec",
+        )),
+        DiffValue::Array(xs) => xs
+            .iter()
+            .map(|it| to_value_spec_depth(it, depth + 1))
+            .collect::<Result<_, _>>()
+            .map(ValueSpec::Array),
+        DiffValue::Object(es) => es
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), to_value_spec_depth(v, depth + 1)?)))
+            .collect::<Result<_, _>>()
+            .map(ValueSpec::Object),
+    }
+}
+
+#[cfg(feature = "__columnar")]
+fn from_scalar_depth(val: &crate::model::columnar::ScalarValue, depth: usize) -> DiffValue {
+    use crate::model::columnar::ScalarValue as SV;
+    if depth >= DEFAULT_MAX_DEPTH {
+        return DiffValue::Null;
+    }
+    match val {
+        SV::Null | SV::Absent => DiffValue::Null,
+        SV::Bool(b) => DiffValue::Bool(*b),
+        SV::Int32(i) | SV::Date32(i) => DiffValue::Int(i64::from(*i)),
+        SV::Int64(i) | SV::Timestamp64 { ticks: i, .. } => DiffValue::Int(*i),
+        SV::UInt64(u) => DiffValue::UInt(*u),
+        SV::Int128(i) => decimal_to_diff_value(*i, 0),
+        SV::Decimal128 { value, scale, .. } => decimal_to_diff_value(*value, *scale),
+        SV::Float64(f) => DiffValue::Float(*f),
+        SV::Utf8(s) => DiffValue::String(s.clone()),
+        SV::Binary(b) | SV::Variant(b) => DiffValue::Bytes(b.clone()),
+        SV::List(xs) => {
+            DiffValue::Array(xs.iter().map(|x| from_scalar_depth(x, depth + 1)).collect())
+        }
+        SV::Struct(fs) => DiffValue::Object(
+            fs.iter()
+                .map(|(k, v)| (String::from(k.as_ref()), from_scalar_depth(v, depth + 1)))
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(feature = "__columnar")]
+fn to_scalar_depth(val: &DiffValue, depth: usize) -> crate::model::columnar::ScalarValue {
+    use crate::model::columnar::ScalarValue as SV;
+    if depth >= DEFAULT_MAX_DEPTH {
+        return SV::Null;
+    }
+    match val {
+        DiffValue::Null => SV::Null,
+        DiffValue::Bool(b) => SV::Bool(*b),
+        DiffValue::Int(i) => SV::Int64(*i),
+        DiffValue::UInt(u) => SV::UInt64(*u),
+        DiffValue::Float(f) => SV::Float64(*f),
+        DiffValue::String(s) => SV::Utf8(s.clone()),
+        DiffValue::Bytes(b) => SV::Binary(b.clone()),
+        DiffValue::Array(xs) => {
+            SV::List(xs.iter().map(|x| to_scalar_depth(x, depth + 1)).collect())
+        }
+        DiffValue::Object(es) => SV::Struct(
+            es.iter()
+                .map(|(k, v)| {
+                    (
+                        alloc::boxed::Box::from(k.as_str()),
+                        to_scalar_depth(v, depth + 1),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+// JSON serialization & strict RFC 8259 JSON parser (delegating scalar formatting to model::write)
+
+#[inline]
+pub(crate) fn write_json_str(s: &str, out: &mut Vec<u8>) {
+    write_json_escaped_str_sink(s.as_bytes(), false, out);
+}
+
+pub(crate) fn write_diff_value_fmt(
+    val: &DiffValue,
+    out: &mut Vec<u8>,
+    depth: usize,
+    strict: bool,
+) -> Result<(), DiffError> {
+    enum Frame<'a> {
+        Arr(&'a [DiffValue], usize),
+        Obj(&'a [(String, DiffValue)], usize),
+    }
+
+    let (sep, colon): (&[u8], &[u8]) = if strict { (b",", b":") } else { (b", ", b": ") };
+    let (mut stack, mut next) = (Vec::<Frame<'_>>::new(), Some(val));
+    loop {
+        if let Some(v) = next.take() {
+            if depth + stack.len() >= DEFAULT_MAX_DEPTH {
+                if strict {
+                    return Err(DiffError::DepthExceeded);
+                }
+                out.extend_from_slice(b"...");
+                continue;
+            }
+            match v {
+                DiffValue::Null => out.extend_from_slice(b"null"),
+                DiffValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+                DiffValue::Int(i) => write_i64_bytes(*i, out),
+                DiffValue::UInt(u) => write_u64_bytes(*u, out),
+                DiffValue::Float(f) if !f.is_finite() => {
+                    if strict {
+                        return Err(DiffError::UnspellableValue(
+                            "non-finite float cannot be serialized to strict JSON",
+                        ));
+                    }
+                    out.extend_from_slice(if f.is_nan() {
+                        b"NaN"
+                    } else if f.is_sign_negative() {
+                        b"-Infinity"
+                    } else {
+                        b"Infinity"
+                    });
+                }
+                DiffValue::Float(f) if *f == 0.0 => out.push(b'0'),
+                DiffValue::Float(f) => write_f64_display_bytes(*f, out),
+                DiffValue::String(s) => write_json_str(s, out),
+                DiffValue::Bytes(b) => {
+                    if strict {
+                        return Err(DiffError::UnspellableValue(
+                            "raw binary bytes cannot be serialized to strict JSON",
+                        ));
+                    }
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    out.extend_from_slice(b"\"0x");
+                    for &byte in b {
+                        out.extend_from_slice(&[
+                            HEX[(byte >> 4) as usize],
+                            HEX[(byte & 15) as usize],
+                        ]);
+                    }
+                    out.push(b'"');
+                }
+                DiffValue::Array(xs) => {
+                    out.push(b'[');
+                    stack.push(Frame::Arr(xs, 0));
+                }
+                DiffValue::Object(es) => {
+                    out.push(b'{');
+                    stack.push(Frame::Obj(es, 0));
+                }
+            }
+            continue;
+        }
+        match stack.last_mut() {
+            None => return Ok(()),
+            Some(Frame::Arr(xs, i)) if *i < xs.len() => {
+                if *i > 0 {
+                    out.extend_from_slice(sep);
+                }
+                (next, *i) = (Some(&xs[*i]), *i + 1);
+            }
+            Some(Frame::Obj(es, i)) if *i < es.len() => {
+                if *i > 0 {
+                    out.extend_from_slice(sep);
+                }
+                write_json_str(&es[*i].0, out);
+                out.extend_from_slice(colon);
+                (next, *i) = (Some(&es[*i].1), *i + 1);
+            }
+            Some(f) => {
+                out.push(if matches!(f, Frame::Arr(..)) {
+                    b']'
+                } else {
+                    b'}'
+                });
+                stack.pop();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+pub(crate) fn parse_json_value(input: &[u8]) -> Result<DiffValue, PatchError> {
+    let tape = crate::formats::json::build_with_options(
+        input,
+        crate::formats::json::ParseOptions {
+            max_depth: DEFAULT_MAX_DEPTH,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| {
+        if e.kind == crate::model::ParseErrorKind::DepthExceeded {
+            PatchError::DepthExceeded
+        } else {
+            PatchError::InvalidPatchJson {
+                message: format!("{e}"),
+            }
+        }
+    })?;
+    let val =
+        from_tape_depth(&tape, 0, 0, DEFAULT_MAX_DEPTH).map_err(|()| PatchError::DepthExceeded)?;
+    let mut stack = vec![&val];
+    while let Some(v) = stack.pop() {
+        match v {
+            DiffValue::Float(f) if !f.is_finite() => {
+                return Err(PatchError::InvalidPatchJson {
+                    message: String::from("JSON number overflows finite f64"),
+                });
+            }
+            DiffValue::Array(xs) => stack.extend(xs),
+            DiffValue::Object(es) => stack.extend(es.iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+    Ok(val)
+}
+
+#[cfg(not(feature = "fmt-json"))]
+pub(crate) fn parse_json_value(_input: &[u8]) -> Result<DiffValue, PatchError> {
+    Err(PatchError::InvalidPatchJson {
+        message: String::from("JSON Patch parsing requires the `fmt-json` feature"),
+    })
+}

@@ -1,46 +1,11 @@
-# Build outputs
+/target/
 /build/
-*.o
-*.obj
-*.exe
-*.a
-
-# Debug symbols that sanitizer builds (built with -debug) leave on macOS.
-*.dSYM/
-
-# Benchmark inputs: `bench fixtures` writes the synthetic ones and fetches the downloaded ones.
 /bench/fixtures/
-/bench/.venv/
-/test/.venv/
-/tools/.venv/
-# A driver built in place with cargo, without CARGO_TARGET_DIR.
-/bench/target/
-/bench/lanes/schema/rust/target/
+/bench/results/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+/fuzz/Cargo.lock
 __pycache__/
-
-# Logs, dumps and crash output.
-*.log
-*.out
-*.bin
-!/src/lib/base/regex/tables/*.bin
-!/src/lib/base/spell/entities/*.bin
-!/src/lib/base/spell/zmij/*.bin
-!/src/lib/schema/rules/tables/*.bin
-*.dmp
-
-# Editor and OS droppings
 .DS_Store
-*~
-.#*
-\#*\#
 *.swp
-*.swo
-
-# Patch and merge leftovers
-*.orig
-*.rej
-
-# Scratch temporaries.
-*.tmp
-*.temp
-tmp/

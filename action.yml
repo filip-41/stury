@@ -7,11 +7,11 @@ branding:
 
 inputs:
   version:
-    description: 'stury release version to install (e.g. "0.5.1", "v0.5.1", or "latest"; defaults to the action ref tag when pinned to v*, otherwise "latest")'
+    description: 'stury release version to install (e.g. "0.6.0", "v0.6.0", or "latest"; defaults to the action ref tag when pinned to vX.Y.Z, otherwise "latest")'
     required: false
     default: ""
   command:
-    description: 'stury subcommand to run (check, fmt, edit, diff, schema; leave empty to only install stury on PATH)'
+    description: 'stury subcommand to run (check, fmt, edit, patch, diff, schema; leave empty to only install stury on PATH)'
     required: false
     default: ""
   args:
@@ -19,7 +19,7 @@ inputs:
     required: false
     default: ""
   report:
-    description: 'CI report format passed via --report (github, sarif, gitlab, json, junit, lines, basic, problem, ndjson, or none to omit; default "github" is applied automatically only to commands/flags that accept --report)'
+    description: 'CI report format passed via --report (github, sarif, gitlab, json, junit, lines, or none to omit; default "github" is applied automatically only to commands/flags that accept --report)'
     required: false
     default: "github"
   baseline:
@@ -113,18 +113,18 @@ runs:
 
         case "${RUNNER_OS}-${RUNNER_ARCH}" in
           Linux-X64)
-            platform="linux-amd64"
-            if linux_use_musl; then platform="linux-amd64-musl"; fi
+            platform="linux-x86_64"
+            if linux_use_musl; then platform="linux-x86_64-musl"; fi
             ext="tar.gz"; exe=""
             ;;
           Linux-ARM64)
-            platform="linux-arm64"
-            if linux_use_musl; then platform="linux-arm64-musl"; fi
+            platform="linux-aarch64"
+            if linux_use_musl; then platform="linux-aarch64-musl"; fi
             ext="tar.gz"; exe=""
             ;;
-          macOS-ARM64)  platform="darwin-arm64";  ext="tar.gz"; exe="" ;;
-          macOS-X64)    platform="darwin-amd64";  ext="tar.gz"; exe="" ;;
-          Windows-X64)  platform="windows-amd64"; ext="zip";    exe=".exe" ;;
+          macOS-ARM64)  platform="macos-aarch64"; ext="tar.gz"; exe="" ;;
+          macOS-X64)    platform="macos-x86_64";  ext="tar.gz"; exe="" ;;
+          Windows-X64)  platform="windows-x86_64"; ext="zip";   exe=".exe" ;;
           *)
             echo "::error::Unsupported platform: ${RUNNER_OS}-${RUNNER_ARCH}"
             exit 1
@@ -140,8 +140,8 @@ runs:
         ver="${ver#v}"
         if [ -z "$ver" ]; then
           case "${ACTION_REF:-}" in
-            v[0-9]*) ver="${ACTION_REF#v}" ;;
-            *)       ver="latest" ;;
+            v[0-9]*.[0-9]*.[0-9]*) ver="${ACTION_REF#v}" ;;
+            *)                     ver="latest" ;;
           esac
         fi
         if [ "$ver" = "latest" ]; then
@@ -308,7 +308,6 @@ runs:
         has_config=0
         has_check_flag=0
         has_diff_flag=0
-        has_compat_flag=0
         expect_report=0
         for tok in ${arg_tokens[@]+"${arg_tokens[@]}"}; do
           if [ "$expect_report" -eq 1 ]; then
@@ -318,18 +317,18 @@ runs:
           fi
           case "$tok" in
             --) break ;;
-            --report)
+            --report|--ci-format)
               has_report=1
               expect_report=1
               ;;
-            --report=*)
+            --report=*|--ci-format=*)
               has_report=1
-              arg_report="${tok#--report=}"
+              arg_report="${tok#*=}"
               ;;
             --baseline|--baseline=*|--no-baseline)
               has_baseline=1
               ;;
-            --update-baseline|--update-baseline=*)
+            --update-baseline|--update-baseline=*|--write-baseline|--write-baseline=*)
               has_baseline=1
               has_update_baseline=1
               ;;
@@ -345,21 +344,13 @@ runs:
             -d|--diff)
               has_diff_flag=1
               ;;
-            --compat|--compat=*)
-              has_compat_flag=1
-              ;;
           esac
         done
 
         # Detect whether the target subcommand + flags accept `--report` so default `report: github`
-        # does not break commands like `fmt`, `edit`, `diff`, `schema infer|sample|odin`, or `check --update-baseline`.
+        # does not break commands like `fmt`/`edit`/`patch` without `--check`, `diff`,
+        # `schema infer|migrate|codegen`, or `--update-baseline`.
         cmd0="${cmd_tokens[0]:-}"
-        cmd1="${cmd_tokens[1]:-}"
-        if [ "$cmd0" = "schema" ] && [ -z "$cmd1" ] && [ "${#arg_tokens[@]}" -gt 0 ]; then
-          case "${arg_tokens[0]}" in
-            infer|sample|odin|check|diff) cmd1="${arg_tokens[0]}" ;;
-          esac
-        fi
         supports_report=0
         case "$cmd0" in
           check|validate)
@@ -367,29 +358,10 @@ runs:
               supports_report=1
             fi
             ;;
-          fmt|edit)
-            if [ "$has_check_flag" -eq 1 ] && [ "$has_diff_flag" -eq 0 ]; then
+          fmt|edit|patch)
+            if [ "$has_check_flag" -eq 1 ] && [ "$has_diff_flag" -eq 0 ] && [ "$has_update_baseline" -eq 0 ]; then
               supports_report=1
             fi
-            ;;
-          diff)
-            if [ "$has_compat_flag" -eq 1 ]; then
-              supports_report=1
-            fi
-            ;;
-          schema)
-            case "$cmd1" in
-              check)
-                if [ "$has_update_baseline" -eq 0 ] && [ "$has_quarantine" -eq 0 ]; then
-                  supports_report=1
-                fi
-                ;;
-              diff)
-                if [ "$has_compat_flag" -eq 1 ]; then
-                  supports_report=1
-                fi
-                ;;
-            esac
             ;;
         esac
 
@@ -433,8 +405,8 @@ runs:
             mv "$tmp_sarif" "$sarif_file"
             sarif_created="$sarif_file"
             if [ "$report" = "github" ]; then
-              "$STURY_BIN" --no-config -r '
-                def uridecode: sub("^file:///(?=[A-Za-z]:/)"; "") | gsub("(?<h>(?:%[0-9A-Fa-f]{2})+)"; (.h | gsub("%"; "") | hex_decode));
+              "$STURY_BIN" --no-config --jq -r '
+                def uridecode: sub("^file:///(?<d>[A-Za-z]:/)"; .d) | gsub("(?<h>(?:%[0-9A-Fa-f]{2})+)"; (.h | try (gsub("%"; "") | hex_decode | @base64 | @base64d) catch .));
                 def esc_data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
                 def esc_prop: esc_data | gsub(":"; "%3A") | gsub(","; "%2C");
                 .runs[]?.results[]? |
