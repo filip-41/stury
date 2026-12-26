@@ -265,12 +265,12 @@ def resolve_stury_bin(bin_arg: Optional[str], root: str = ROOT) -> str:
         if not os.path.isfile(p) or not os.access(p, os.X_OK):
             raise FileNotFoundError(f"stury binary not found or not executable: {p}")
         return p
-    for rel in ("build/stury-minimal", "build/stury"):
+    for rel in ("target/release/stury", "target/debug/stury", "build/stury"):
         p = os.path.join(root, rel)
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     raise FileNotFoundError(
-        "no stury binary found (expected build/stury-minimal or build/stury); run `make build-cli-minimal`"
+        "no stury binary found (expected target/release/stury, target/debug/stury, or build/stury); run `cargo build --bin stury`"
     )
 
 

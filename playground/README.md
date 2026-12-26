@@ -1,24 +1,22 @@
 # The playground (`playground/`)
 
-A static page that runs the stury command line in the browser. `make playground` compiles `src/cli/` to `wasi_wasm32` and
-assembles the module, this page, and the demo files from [docs/demo/files](../docs/demo/files) into `build/playground`.
-[pages.yml](../.github/workflows/pages.yml) publishes that directory to GitHub Pages on pushes to `main` (set the
-repository's Pages source to "GitHub Actions").
+A static page that runs the `stury` CLI directly in the browser via WASI (`wasm32-wasip1`).
+[pages.yml](../.github/workflows/pages.yml) compiles `stury` to `wasm32-wasip1`, optimizes the module with `wasm-opt`,
+runs `node playground/check.mjs`, and deploys a content-hashed bundle to GitHub Pages on pushes to `main`.
 
 ## Running locally
 
 ```sh
-make playground
-python3 -m http.server 8000 -d build/playground
+rustup target add wasm32-wasip1
+cargo build --target wasm32-wasip1 --bin stury --profile release-cli
+cp target/wasm32-wasip1/release-cli/stury.wasm playground/stury.wasm
+node playground/check.mjs
+python3 -m http.server 8000 -d playground
 ```
 
-`make build-cli-wasi` needs `wasm-ld` on `PATH` and ~11 GB of memory. While editing the page, run `make playground-page`
-to reassemble `build/playground` around the existing `build/stury.wasm`. `node playground/check.mjs` verifies the built
-site's assets, WASI imports, and every example. Serve the directory over HTTP rather than `file://` so module fetches
-and workers load.
-
-All versioned assets (scripts, CSS, Wasm module, and demo files) sit inside one content-hashed directory referenced by
-`index.html`, so cached pages never mix files across deploys.
+`playground/stury.wasm` is gitignored — do not commit compiled `.wasm` binaries. Serve `playground/` over HTTP rather
+than `file://` so ES modules, `fetch()`, and Web Workers load. You can also pass a custom module path via `STURY_WASM`
+when running `node playground/check.mjs`, or pass an assembled Pages directory (`node playground/check.mjs dist/playground`).
 
 ## Files
 
@@ -29,8 +27,8 @@ All versioned assets (scripts, CSS, Wasm module, and demo files) sit inside one 
 | [worker.js](worker.js) | Web Worker running scripts off the main thread |
 | [shell.js](shell.js) | Subset shell for the command box (`stury` and `cat`) |
 | [wasi.js](wasi.js) | In-memory WASI preview1 host covering the imports `stury.wasm` requests |
-| [examples.js](examples.js) | Sidebar examples backed by files in `docs/demo/files` |
-| [check.mjs](check.mjs) | Node smoke test run by `pages.yml` before deploy |
+| [examples.js](examples.js) | Sidebar examples backed by sample files in `playground/files/` |
+| [check.mjs](check.mjs) | Node smoke test verifying WASI imports and running every example |
 
 ## Shell and limits
 
@@ -41,4 +39,4 @@ All versioned assets (scripts, CSS, Wasm module, and demo files) sit inside one 
 - Runs single-threaded (GitHub Pages does not send COOP/COEP headers), with no network and UTC as local time.
 - Per-command timeout: 8 s (terminates and respawns the worker, preserving earlier results).
 - Output caps: 2 MiB per command to screen, 4 MiB total displayed per run, 64 MiB for pipes and file redirects.
-- Requires WebAssembly tail calls and SIMD128 (Chrome 112+, Firefox 121+, Safari 18.2+).
+- Requires WebAssembly SIMD128 when built with `+simd128` (Chrome 91+, Firefox 89+, Safari 16.4+).

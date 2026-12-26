@@ -1,48 +1,71 @@
 # Contributing to stury
 
-Contributions, bug reports, and small focused pull requests are welcome.
+Contributions, bug reports, and cohesive pull requests are welcome.
 
 ## Toolchain Requirements
 
-- **Odin `dev-2026-12-bf8d7f893` built against LLVM 22** (older Odin checkouts fail to build). Set `ODIN=/path/to/odin` if it is not on `PATH`, and ensure LLVM 22 tools (`llvm-objdump`, `wasm-ld`) are available when running `make lint` or Wasm targets.
-- **Python 3** and **[`uv`](https://docs.astral.sh/uv/)** for the test, benchmark, and generator runners.
+- **Rust 1.89.0+** (`rust-version = "1.89"`, `edition = "2024"`). Install via [rustup](https://rustup.rs/).
+- **Nightly Rust** (optional, for `make miri`, `make asan`, and `make fuzz-smoke`).
+- **WebAssembly targets** (`wasm32-unknown-unknown`, `wasm32-wasip1`) and `wasmtime` (optional, for `make wasm` / `make gate`).
+- **`cargo-nextest`** (optional; `make check` uses it automatically when installed).
 
 ## Building & Testing
 
-Run `make help` for the full list of targets. The main development loop:
+The `Makefile` defines the standard verification targets:
 
 ```sh
-make build-cli-minimal  # fast compile for probing CLI behaviour (build/stury-minimal)
-make build-cli          # optimized CLI binary at build/stury (-o:speed)
-make check              # fast compile/check edit loop (layers, due host tests, cross-checks)
-make test               # full test suite: host, x86-64 tiers / Rosetta, Wasm, and conformance
-make lint               # layer rules, multi-target strict vet, x86 tiers, Wasm, generated tables
-make test-capi          # C99/C++11/Python/ASan C-API smoke tests
-make test-gates         # bounded-RSS, deep-stack, and oracle invariant gates
-make gate               # full merge gate before landing a branch
+make check        # fast edit loop: cargo fmt --check, workspace tests, clippy -D warnings
+make test         # workspace tests + derive/serde + no_std full/minimal feature-slice tests
+make lint         # clippy across 15 feature-slice matrices, rustdoc -D warnings, serde-not-in-default check
+make wasm         # wasm32-unknown-unknown (+simd128) & wasm32-wasip1 checks and wasmtime tests
+make msrv         # verifies workspace & no_std feature slices under rustc +1.89.0
+make gate         # full pre-merge gate: fmt + test + lint + wasm + msrv
+make miri         # nightly Miri + strict-provenance + tree-borrows checks
+make asan         # nightly AddressSanitizer on lib, integration tests, and dbsty_dst
+make fuzz-smoke   # 15s smoke pass across all 24 libFuzzer targets in fuzz/
 ```
 
-Pass `P=<pkg>` (and `T=<name>`) to narrow runs, e.g.:
+To run a single integration test file or case:
 
 ```sh
-make test-one P=formats/json
-make test-one P=lib/schema/schema T=json_schema_test_suite_conformance
+cargo test --test it layers
+cargo test --test it sq_conformance
+cargo test --test dbsty_dst
 ```
 
-## Conformance Suites
+To build and test the C99/C11 bindings (`bindings/c`):
 
-- **JSON Schema:** Vendored official [JSON-Schema-Test-Suite](docs/schema-conformance.md) (Drafts 4, 6, 7, 2019-09, and 2020-12), executed by `make test`, `make gate`, and CI.
-- **jq 1.8.2 parity:** Runs against jq 1.8.2 test cases with intentional differences tracked in [src/lang/jq/divergences.tsv](src/lang/jq/divergences.tsv).
-- **XML 1.0:** W3C XML conformance suite under `src/formats/xml/test/conformance/` (fetched on demand in CI via `python3 src/formats/xml/test/conformance/fetch.py`).
+```sh
+cargo test --manifest-path bindings/c/Cargo.toml
+```
 
-## Pull Request Guidelines
+## Architectural & Safety Invariants
 
-- **Correctness first:** Strict RFC 8259 JSON and format fidelity take priority over speedups. Add regression tests for every bug fix and new behaviour.
-- **Code style:** All Odin packages compile with `-strict-style -warnings-as-errors` and respect the architectural layer boundaries in [docs/architecture.md](docs/architecture.md) (checked by `make lint`). Avoid mutable global state in library packages.
-- **Performance changes:** Verify with `make bench-ab` (`stury-bench ab`) rather than ad-hoc shell loops, and do not add unmeasured benchmark claims to code or docs.
-- **Keep PRs focused:** One logical change per PR. Run `make test` and `make lint` (or `make gate`) before opening a PR; docs-only changes do not need a full gate.
-- **Version bumps:** Run `make release-check` when touching release versions.
+All contributions must uphold the invariants enforced by CI:
+
+1. **Strict 12-Layer Acyclic DAG (`tests/it/layers.rs`):**
+   - Imports flow strictly bottom-up: `kern`, `host` -> `model` -> `io` -> `formats` / `ir` -> `engine` / `lang` -> `ops` -> `api` -> `cli` (see [docs/architecture.md](docs/architecture.md)).
+   - Sibling formats under `src/formats/*` never import each other (only `formats::dispatch` and the `yaml -> json` flow fast-path may cross format boundaries).
+   - No ambient OS I/O (`std::fs`, `std::net`, `std::env`, `std::process`, `std::thread`, `std::time`, stdio macros) outside `host`, `cli`, and `main.rs`.
+   - Zero global or thread-local mutable state (`static mut`, `thread_local!`, `OnceLock`, `LazyLock`, `Mutex`, `Atomic*`, `RefCell`, `UnsafeCell`) anywhere in library modules.
+2. **`#![forbid(unsafe_code)]` Core Policy:**
+   - All parsers, writers, CST editors, diff/merge, query frontends, optimizer, schema engine, `.sty`, `.dbsty/`, `api`, and `serde_bridge` enforce `#![forbid(unsafe_code)]`.
+   - `unsafe` is strictly isolated to SIMD intrinsics (`src/kern`), explicit low-level concurrency/buffer primitives, and the C/Python FFI boundaries (`bindings/`), where `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"` are enforced workspace-wide.
+   - Any change touching `unsafe` code must pass `make miri` (including `-Zmiri-strict-provenance -Zmiri-tree-borrows`) and `make asan`.
+3. **`no_std + alloc` & Opt-In `serde`:**
+   - Library modules must compile cleanly with `--no-default-features` across feature slices and on `wasm32-unknown-unknown`.
+   - `serde` must remain strictly opt-in (never pulled into default features; enforced by `make lint`).
+4. **Fuzzing & Deterministic Simulation Testing:**
+   - New parsers, binary codecs, or untrusted-input paths should add or extend a fuzz target in `fuzz/` and pass `make fuzz-smoke`.
+   - Storage engine changes (`.dbsty/`) must pass `cargo test --test dbsty_dst` (seeded VOPR DST).
+
+## Commit & PR Guidelines
+
+- **Correctness first:** Strict RFC 8259 JSON, format fidelity, and memory/depth budgets take priority over speedups. Add regression tests for every bug fix and new feature.
+- **Commit messages:** Short, plain, capitalized imperative one-liner (~50–75 characters, no `feat:`/`fix:` prefix, no trailing period — e.g. `Add ...`, `Fix ...`, `Optimize ...`).
+- **Cohesive batches:** Group related changes into clean, reviewable commits; run `make gate` before opening a PR (docs-only changes do not require a full gate).
+- **Documentation & benchmarks:** Do not add unmeasured benchmark numbers or speculative claims to code or documentation.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE). Third-party attributions live in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE). Third-party attributions are tracked in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

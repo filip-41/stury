@@ -1,5 +1,0 @@
-base: &b
-  k: yes
-child:
-  <<: *b
-  v: 0755

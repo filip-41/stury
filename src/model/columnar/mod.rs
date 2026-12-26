@@ -1,0 +1,739 @@
+//! Arrow-compatible columnar data model (`no_std + alloc`, Miri-verified).
+//!
+//! Provides fixed-size 2,048-row [`VectorBatch`] chunks, zero-copy [`BufferBacking`] slices backed
+//! by budget-tracked [`TrackedBuf`] allocations, relocatable 16-byte [`StringView`] values,
+//! LSB-ordered [`ValidityBitmap`]s, format-agnostic [`ScanPredicate`] evaluation and statistics
+//! pruning, and seeded hashing/sortable encodings.
+
+#[cfg(feature = "__columnar")]
+mod backing;
+#[cfg(feature = "__columnar")]
+mod batch;
+#[cfg(feature = "__columnar")]
+mod bitmap;
+#[cfg(feature = "__columnar")]
+pub(crate) mod decoded;
+#[cfg(feature = "__columnar")]
+mod dynamic_filter;
+pub(crate) mod encoding;
+#[doc(hidden)]
+pub mod hash;
+#[cfg(feature = "__columnar")]
+mod morsel;
+#[cfg(feature = "__columnar")]
+pub(crate) mod parse_num;
+#[cfg(feature = "__columnar")]
+mod predicate;
+#[cfg(feature = "__columnar")]
+mod project_sink;
+#[cfg(feature = "__columnar")]
+mod scalar;
+#[cfg(feature = "__columnar")]
+mod string_view;
+#[cfg(feature = "__columnar")]
+#[allow(rustdoc::broken_intra_doc_links)]
+mod variant;
+#[cfg(feature = "__columnar")]
+mod vector;
+
+#[cfg(feature = "__columnar")]
+use alloc::boxed::Box;
+#[cfg(feature = "__columnar")]
+use alloc::sync::Arc;
+#[cfg(feature = "__columnar")]
+use alloc::vec::Vec;
+
+#[cfg(feature = "__columnar")]
+pub use backing::*;
+#[cfg(feature = "__columnar")]
+pub use batch::{BatchSeq, OutlierRows, OwnedBatch, VectorBatch};
+#[cfg(feature = "__columnar")]
+pub use bitmap::ValidityBitmap;
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use decoded::{DecodedSlice, EncodingMap, PhysData};
+#[cfg(feature = "__columnar")]
+pub use dynamic_filter::{
+    DynamicFilter, DynamicFilterConfig, DynamicFilterTier, SelectivityGate,
+    apply_dynamic_filters_to_batch,
+};
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use dynamic_filter::{
+    SELECTIVITY_WINDOW, Sbbf256, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS,
+    TIER3_MAX_KEYS, eval_between_is_tautology, intersect_dict_bitset, ln_f64, prefetch_read,
+};
+#[allow(unused_imports)]
+pub(crate) use hash::{DEFAULT_HASH_SEED, mersenne_residue_u64};
+#[doc(hidden)]
+pub use hash::{
+    MERSENNE_P, cmp_i64_f64, cmp_u64_f64, mersenne_residue_decimal128, mersenne_residue_f64,
+    mersenne_residue_i64,
+};
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub use hash::{hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash_numeric_u64};
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use morsel::impl_format_morsel_source;
+#[cfg(feature = "__columnar")]
+pub use morsel::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource};
+#[cfg(feature = "__columnar")]
+pub use predicate::{
+    CmpOp, ColumnPredicate, ColumnStats, DynamicFilterSlot, IndexStats, PredicateOp, PruningStats,
+    ScanPredicate, TableStats, eval_column_predicate,
+};
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use predicate::{cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match};
+#[cfg(feature = "__columnar")]
+pub use project_sink::{
+    ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
+};
+#[cfg(feature = "__columnar")]
+pub use scalar::*;
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use scalar::{frame_variant_into, timestamp_to_nanos};
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use string_view::MAX_BUFFER_CHUNK_BYTES;
+#[cfg(feature = "__columnar")]
+pub use string_view::{BufIdxRemap, StringView};
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub use variant::encode_variant_metadata;
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use variant::*;
+#[cfg(feature = "__columnar")]
+pub use variant::{
+    NumericDriftMode, VARIANT_EMPTY_METADATA, VariantArrayRef, VariantColumn, VariantMeta,
+    VariantMetadataBuilder, VariantObjectRef, VariantRef, VariantSubtreeEncoder, merge_and_promote,
+    variant_enc,
+};
+#[cfg(feature = "__columnar")]
+pub use vector::{ColumnData, ColumnVector, DictKeys};
+
+/// Default row capacity for vectorized morsel batches.
+pub const BATCH_SIZE: usize = 2048;
+
+/// Memory-budget accounting hook for [`TrackedBuf`] reservations.
+///
+/// Defined in `crate::model::columnar` so higher modules (such as `crate::engine::BudgetPool`) can
+/// attach memory reservations to owned buffers without creating an upward module dependency.
+pub trait BudgetAccount: Send + Sync {
+    /// Atomically reserves `bytes`, returning `true` on success or `false` if the budget would be
+    /// exceeded.
+    fn try_reserve(&self, bytes: usize) -> bool;
+
+    /// Releases `bytes` previously reserved for a [`TrackedBuf`].
+    fn release(&self, bytes: usize);
+}
+
+/// Policy governing how fixed-schema stream exporters (e.g. Arrow C-Data `ArrowArrayStream` and
+/// Python PyCapsule streams) reconcile upstream batch schema drift against a fixed output schema.
+#[cfg(feature = "__columnar")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum StreamSchemaPolicy {
+    /// Pin the output schema from the query plan / source metadata upfront and coerce compatible
+    /// later batches to match it (failing on incompatible drift).
+    #[default]
+    PinFromPlan,
+    /// Pin the output schema from the first non-empty batch (falling back to the plan schema if
+    /// the stream is empty) and coerce compatible subsequent batches to match it.
+    PinFromFirstBatch,
+    /// Promote drifting or incompatible columns to [`LogicalType::Variant`] so heterogeneous
+    /// streams preserve every value losslessly under a single fixed schema.
+    PromoteToVariant,
+    /// Reject any batch whose column count or logical types differ from the target schema.
+    StrictError,
+}
+
+#[cfg(feature = "__columnar")]
+fn can_coerce_logical_type(src: &LogicalType, dst: &LogicalType) -> bool {
+    if src == dst {
+        return true;
+    }
+    let s = src.unwrap_dict();
+    let d = dst.unwrap_dict();
+    if *s == LogicalType::Null || *d == LogicalType::Variant {
+        return true;
+    }
+    if s == d {
+        return true;
+    }
+    if let (
+        LogicalType::Timestamp64 { tz_id: sz, .. },
+        LogicalType::Timestamp64 { tz_id: dz, .. },
+    ) = (s, d)
+    {
+        return sz == dz;
+    }
+    widen_logical_type(d, s) == *d
+}
+
+#[cfg(feature = "__columnar")]
+fn coerce_column_for_stream(
+    col: ColumnVector<'_>,
+    target: &LogicalType,
+    raw_len: usize,
+) -> Result<ColumnVector<'static>, crate::model::SourceError> {
+    use crate::model::{SourceError, SourceErrorKind};
+    if col.logical_type == *target {
+        return Ok(col.into_owned());
+    }
+    let abs = col.absent().cloned().map(Box::new);
+    if let LogicalType::Dict {
+        key_bits,
+        value_type,
+    } = target
+    {
+        let val = col.validity().cloned();
+        if col.logical_type.unwrap_dict() == &LogicalType::Null {
+            let empty_vals = ColumnVector::try_from_scalars((**value_type).clone(), &[])
+                .ok_or_else(|| SourceError::new("stream", SourceErrorKind::OutOfMemory, "OOM"))?;
+            let keys = if *key_bits <= 16 {
+                DictKeys::U16(alloc::vec![0u16; raw_len])
+            } else {
+                DictKeys::U32(alloc::vec![0u32; raw_len])
+            };
+            return Ok(ColumnVector::with_validity_and_absent(
+                target.clone(),
+                ColumnData::Dictionary {
+                    keys,
+                    values: Arc::new(empty_vals),
+                },
+                (raw_len > 0).then(|| ValidityBitmap::all_null(raw_len)),
+                abs,
+            ));
+        }
+        if let ColumnData::Dictionary { keys, values } = &col.data {
+            let coerced_vals = if values.logical_type == **value_type {
+                (**values).clone().into_owned()
+            } else {
+                coerce_column_for_stream((**values).clone(), value_type, values.len())?
+            };
+            let new_keys = match (*key_bits <= 16, keys) {
+                (true, DictKeys::U16(v)) => DictKeys::U16(v.clone()),
+                (false, DictKeys::U32(v)) => DictKeys::U32(v.clone()),
+                (false, DictKeys::U16(v)) => {
+                    DictKeys::U32(v.iter().map(|&k| u32::from(k)).collect())
+                }
+                (true, DictKeys::U32(v)) => {
+                    let mut out = Vec::with_capacity(v.len());
+                    for (r, &k) in v.iter().enumerate() {
+                        if val.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
+                            out.push(0);
+                        } else {
+                            out.push(u16::try_from(k).map_err(|_| {
+                                SourceError::new(
+                                    "stream",
+                                    SourceErrorKind::TypeMismatch,
+                                    "dictionary key overflows pinned 16-bit dictionary schema",
+                                )
+                            })?);
+                        }
+                    }
+                    DictKeys::U16(out)
+                }
+            };
+            return Ok(ColumnVector::with_validity_and_absent(
+                target.clone(),
+                ColumnData::Dictionary {
+                    keys: new_keys,
+                    values: Arc::new(coerced_vals),
+                },
+                val,
+                abs,
+            ));
+        }
+        let coerced_flat = coerce_column_for_stream(col, value_type, raw_len)?;
+        let flat_val = coerced_flat.validity().cloned();
+        let flat_abs = coerced_flat.absent().cloned().map(Box::new);
+        let keys = if *key_bits <= 16 {
+            if raw_len > usize::from(u16::MAX) + 1 {
+                return Err(SourceError::new(
+                    "stream",
+                    SourceErrorKind::TypeMismatch,
+                    "batch too large to encode into pinned 16-bit dictionary schema",
+                ));
+            }
+            DictKeys::U16((0..raw_len as u16).collect())
+        } else {
+            DictKeys::U32((0..raw_len as u32).collect())
+        };
+        return Ok(ColumnVector::with_validity_and_absent(
+            target.clone(),
+            ColumnData::Dictionary {
+                keys,
+                values: Arc::new(coerced_flat),
+            },
+            flat_val,
+            flat_abs,
+        ));
+    }
+    if col.logical_type.unwrap_dict() == &LogicalType::Null {
+        return Ok(ColumnVector::with_validity_and_absent(
+            target.clone(),
+            ColumnData::Constant {
+                value: ScalarValue::Null,
+                len: raw_len,
+            },
+            (raw_len > 0).then(|| ValidityBitmap::all_null(raw_len)),
+            abs,
+        ));
+    }
+    let val = col.validity().cloned();
+    macro_rules! widen_flat {
+        ($lt:expr, $var:ident, $v:expr, $cast:expr) => {
+            return Ok(ColumnVector::with_validity_and_absent(
+                $lt,
+                ColumnData::$var($v.iter().map($cast).collect()),
+                val,
+                abs,
+            ))
+        };
+    }
+    match (target, &col.data) {
+        (LogicalType::Int64, ColumnData::FlatI32(v)) => {
+            widen_flat!(LogicalType::Int64, FlatI64, v, |&x| i64::from(x));
+        }
+        (LogicalType::Float64, ColumnData::FlatI32(v)) => {
+            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| f64::from(x));
+        }
+        (LogicalType::Float64, ColumnData::FlatI64(v)) => {
+            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| x as f64);
+        }
+        (LogicalType::Float64, ColumnData::FlatU64(v)) => {
+            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| x as f64);
+        }
+        _ => {}
+    }
+    let vals: Vec<ScalarValue> = (0..raw_len)
+        .map(|r| coerce_scalar_to_type(target, col.slice_row_typed_scalar(r)))
+        .collect();
+    ColumnVector::try_from_scalars(target.clone(), &vals).ok_or_else(|| {
+        SourceError::new(
+            "stream",
+            SourceErrorKind::OutOfMemory,
+            "out of memory coercing column to fixed stream schema",
+        )
+    })
+}
+
+/// Resolves the fixed output schema for a stream given the compiled `plan_schema`, an optional
+/// peeked `first_batch`, whether the upstream source `may_drift` mid-stream, and `policy`.
+#[cfg(feature = "__columnar")]
+pub fn resolve_stream_schema(
+    plan_schema: &[LogicalType],
+    first_batch: Option<&VectorBatch<'_>>,
+    may_drift: bool,
+    policy: StreamSchemaPolicy,
+) -> Result<Vec<LogicalType>, crate::model::SourceError> {
+    use crate::model::{SourceError, SourceErrorKind};
+    if let Some(b) = first_batch
+        && !plan_schema.is_empty()
+        && b.columns.len() != plan_schema.len()
+    {
+        return Err(SourceError::new(
+            "stream",
+            SourceErrorKind::TypeMismatch,
+            alloc::format!(
+                "stream column count mismatch: plan has {}, first batch has {}",
+                plan_schema.len(),
+                b.columns.len()
+            ),
+        ));
+    }
+    match policy {
+        StreamSchemaPolicy::PinFromPlan => Ok(plan_schema.to_vec()),
+        StreamSchemaPolicy::PinFromFirstBatch => match first_batch {
+            Some(b) => Ok(b
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if c.logical_type == LogicalType::Null
+                        && let Some(p) = plan_schema.get(i)
+                        && *p != LogicalType::Null
+                    {
+                        p.clone()
+                    } else {
+                        c.logical_type.clone()
+                    }
+                })
+                .collect()),
+            None => Ok(plan_schema.to_vec()),
+        },
+        StreamSchemaPolicy::PromoteToVariant => {
+            if may_drift {
+                let len = first_batch
+                    .map(|b| b.columns.len())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(plan_schema.len());
+                Ok(alloc::vec![LogicalType::Variant; len])
+            } else if let Some(b) = first_batch {
+                if plan_schema.is_empty() {
+                    return Ok(b.columns.iter().map(|c| c.logical_type.clone()).collect());
+                }
+                Ok(plan_schema
+                    .iter()
+                    .zip(&b.columns)
+                    .map(|(p, c)| {
+                        if can_coerce_logical_type(&c.logical_type, p) {
+                            p.clone()
+                        } else {
+                            LogicalType::Variant
+                        }
+                    })
+                    .collect())
+            } else {
+                Ok(plan_schema.to_vec())
+            }
+        }
+        StreamSchemaPolicy::StrictError => {
+            if let Some(b) = first_batch
+                && !plan_schema.is_empty()
+            {
+                for (ci, (p, c)) in plan_schema.iter().zip(&b.columns).enumerate() {
+                    if *p != c.logical_type {
+                        return Err(SourceError::new(
+                            "stream",
+                            SourceErrorKind::TypeMismatch,
+                            alloc::format!(
+                                "strict stream schema mismatch at column {ci}: expected {p:?}, got {:?}",
+                                c.logical_type
+                            ),
+                        ));
+                    }
+                }
+            }
+            Ok(plan_schema.to_vec())
+        }
+    }
+}
+
+/// Aligns `batch` to `target_schema` under `policy`, returning an owned [`OwnedBatch`] matching
+/// the fixed stream schema (or promoting/failing according to `policy`).
+#[cfg(feature = "__columnar")]
+pub fn align_batch_to_schema(
+    batch: VectorBatch<'_>,
+    target_schema: &[LogicalType],
+    policy: StreamSchemaPolicy,
+) -> Result<OwnedBatch, crate::model::SourceError> {
+    use crate::model::{SourceError, SourceErrorKind};
+    if batch.columns.len() != target_schema.len() {
+        return Err(SourceError::new(
+            "stream",
+            SourceErrorKind::TypeMismatch,
+            alloc::format!(
+                "stream batch column count mismatch: expected {}, got {}",
+                target_schema.len(),
+                batch.columns.len()
+            ),
+        ));
+    }
+    if batch
+        .columns
+        .iter()
+        .zip(target_schema)
+        .all(|(c, t)| c.logical_type == *t)
+    {
+        return Ok(batch.into_owned());
+    }
+    let raw_len = batch.raw_len;
+    let mut columns = Vec::with_capacity(target_schema.len());
+    for (ci, (col, target)) in batch.columns.into_iter().zip(target_schema).enumerate() {
+        if col.logical_type == *target {
+            columns.push(col.into_owned());
+            continue;
+        }
+        match policy {
+            StreamSchemaPolicy::StrictError => {
+                return Err(SourceError::new(
+                    "stream",
+                    SourceErrorKind::TypeMismatch,
+                    alloc::format!(
+                        "strict stream schema mismatch at column {ci}: expected {target:?}, got {:?}",
+                        col.logical_type
+                    ),
+                ));
+            }
+            StreamSchemaPolicy::PinFromPlan
+            | StreamSchemaPolicy::PinFromFirstBatch
+            | StreamSchemaPolicy::PromoteToVariant => {
+                // Once `target_schema[ci]` is pinned (e.g. sent to an Arrow C-Stream consumer),
+                // emitting a `Variant` column for a non-Variant target would violate the fixed
+                // stream schema contract; only emit `Variant` when `target == LogicalType::Variant`.
+                if !can_coerce_logical_type(&col.logical_type, target) {
+                    return Err(SourceError::new(
+                        "stream",
+                        SourceErrorKind::TypeMismatch,
+                        alloc::format!(
+                            "cannot coerce column {ci} from {:?} to pinned schema type {target:?}",
+                            col.logical_type
+                        ),
+                    ));
+                }
+                columns.push(coerce_column_for_stream(col, target, raw_len)?);
+            }
+        }
+    }
+    let outlier_rows = batch
+        .outlier_rows
+        .and_then(|o| o.into_owned_with_budget(None));
+    Ok(VectorBatch {
+        columns,
+        sel: batch.sel,
+        raw_len,
+        batch_seq: batch.batch_seq,
+        batch_sub_seq: batch.batch_sub_seq,
+        outlier_mask: batch.outlier_mask,
+        outlier_rows,
+    })
+}
+
+/// Maps a [`LogicalType`] to a [`ColSpec`] for JSON/NDJSON columnar projection.
+#[cfg(all(feature = "__columnar", feature = "fmt-json"))]
+pub(crate) fn col_spec_for_logical_type(ty: &LogicalType, adaptive_ints: bool) -> ColSpec {
+    use LogicalType as L;
+    match ty.unwrap_dict() {
+        L::Bool => ColSpec::Bool,
+        L::Int32 | L::Int64 => {
+            if adaptive_ints {
+                ColSpec::AdaptiveNumeric
+            } else {
+                ColSpec::Int64
+            }
+        }
+        L::UInt64 if !adaptive_ints => ColSpec::Decimal128 {
+            precision: 20,
+            scale: 0,
+        },
+        &L::Decimal { precision, scale } if !adaptive_ints => {
+            ColSpec::Decimal128 { precision, scale }
+        }
+        L::Float64 => ColSpec::Float64,
+        L::Utf8 => ColSpec::Utf8,
+        _ => ColSpec::Dynamic,
+    }
+}
+
+#[cfg(all(test, feature = "__columnar"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_schema_policies_align_and_reject_as_specified() {
+        let mk_i32 = |xs: &[i32]| {
+            VectorBatch::dense(
+                alloc::vec![ColumnVector::new(
+                    LogicalType::Int32,
+                    ColumnData::FlatI32(xs.to_vec()),
+                )],
+                xs.len(),
+                1,
+            )
+        };
+        let mk_utf8 = |xs: &[&str]| {
+            let vals: Vec<ScalarValue> =
+                xs.iter().map(|s| ScalarValue::Utf8((*s).into())).collect();
+            VectorBatch::dense(
+                alloc::vec![ColumnVector::try_from_scalars(LogicalType::Utf8, &vals).unwrap()],
+                xs.len(),
+                2,
+            )
+        };
+        let mk_null = |n: usize| {
+            VectorBatch::dense(
+                alloc::vec![ColumnVector::with_validity(
+                    LogicalType::Null,
+                    ColumnData::Constant {
+                        value: ScalarValue::Null,
+                        len: n,
+                    },
+                    Some(ValidityBitmap::all_null(n)),
+                )],
+                n,
+                3,
+            )
+        };
+
+        let plan = [LogicalType::Int64];
+
+        // 1. PinFromPlan: compatible widening (Int32 -> Int64, Null -> Int64) succeeds; Utf8 fails.
+        let pinned =
+            resolve_stream_schema(&plan, None, false, StreamSchemaPolicy::PinFromPlan).unwrap();
+        assert_eq!(pinned, alloc::vec![LogicalType::Int64]);
+        let widened =
+            align_batch_to_schema(mk_i32(&[10, -20]), &pinned, StreamSchemaPolicy::PinFromPlan)
+                .unwrap();
+        assert_eq!(widened.columns[0].logical_type, LogicalType::Int64);
+        assert_eq!(
+            widened.columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Int64(-20)
+        );
+        let null_aligned =
+            align_batch_to_schema(mk_null(2), &pinned, StreamSchemaPolicy::PinFromPlan).unwrap();
+        assert_eq!(null_aligned.columns[0].logical_type, LogicalType::Int64);
+        assert!(!null_aligned.columns[0].is_valid(0));
+        assert!(
+            align_batch_to_schema(mk_utf8(&["oops"]), &pinned, StreamSchemaPolicy::PinFromPlan)
+                .is_err()
+        );
+
+        // 2. PinFromFirstBatch: pins from first batch (even overriding plan's narrower Int32).
+        let first_f64 = VectorBatch::dense(
+            alloc::vec![ColumnVector::new(
+                LogicalType::Float64,
+                ColumnData::FlatF64(alloc::vec![1.5, 2.5]),
+            )],
+            2,
+            0,
+        );
+        let from_first = resolve_stream_schema(
+            &[LogicalType::Int32],
+            Some(&first_f64),
+            true,
+            StreamSchemaPolicy::PinFromFirstBatch,
+        )
+        .unwrap();
+        assert_eq!(from_first, alloc::vec![LogicalType::Float64]);
+        let coerced = align_batch_to_schema(
+            mk_i32(&[3, 4]),
+            &from_first,
+            StreamSchemaPolicy::PinFromFirstBatch,
+        )
+        .unwrap();
+        assert_eq!(coerced.columns[0].logical_type, LogicalType::Float64);
+        assert_eq!(
+            coerced.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Float64(3.0)
+        );
+        assert!(
+            align_batch_to_schema(
+                mk_utf8(&["drift"]),
+                &from_first,
+                StreamSchemaPolicy::PinFromFirstBatch
+            )
+            .is_err()
+        );
+
+        // 3. PromoteToVariant: drifting source pins Variant upfront; non-drifting keeps compatible
+        // types and promotes incompatible first-batch columns; aligning an incompatible batch to a
+        // non-Variant pinned schema MUST error rather than violating the fixed stream schema.
+        let var_schema = resolve_stream_schema(
+            &plan,
+            Some(&mk_i32(&[1])),
+            true,
+            StreamSchemaPolicy::PromoteToVariant,
+        )
+        .unwrap();
+        assert_eq!(var_schema, alloc::vec![LogicalType::Variant]);
+        let v_batch = align_batch_to_schema(
+            mk_utf8(&["hello"]),
+            &var_schema,
+            StreamSchemaPolicy::PromoteToVariant,
+        )
+        .unwrap();
+        assert_eq!(v_batch.columns[0].logical_type, LogicalType::Variant);
+        let non_drift_compat = resolve_stream_schema(
+            &plan,
+            Some(&mk_i32(&[1])),
+            false,
+            StreamSchemaPolicy::PromoteToVariant,
+        )
+        .unwrap();
+        assert_eq!(non_drift_compat, alloc::vec![LogicalType::Int64]);
+        let non_drift_incompat = resolve_stream_schema(
+            &plan,
+            Some(&mk_utf8(&["hello"])),
+            false,
+            StreamSchemaPolicy::PromoteToVariant,
+        )
+        .unwrap();
+        assert_eq!(non_drift_incompat, alloc::vec![LogicalType::Variant]);
+        assert!(
+            align_batch_to_schema(
+                mk_utf8(&["drift"]),
+                &plan,
+                StreamSchemaPolicy::PromoteToVariant,
+            )
+            .is_err()
+        );
+
+        // 3b. Pinned Dict<16, Utf8> accepts Dict<32, Utf8> and plain Utf8 batches.
+        let dict16_target = [LogicalType::Dict {
+            key_bits: 16,
+            value_type: Box::new(LogicalType::Utf8),
+        }];
+        let dict32_batch = VectorBatch::dense(
+            alloc::vec![ColumnVector::new(
+                LogicalType::Dict {
+                    key_bits: 32,
+                    value_type: Box::new(LogicalType::Utf8),
+                },
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(alloc::vec![0, 1]),
+                    values: Arc::new(
+                        ColumnVector::try_from_scalars(
+                            LogicalType::Utf8,
+                            &[ScalarValue::Utf8("a".into()), ScalarValue::Utf8("b".into()),],
+                        )
+                        .unwrap()
+                    ),
+                },
+            )],
+            2,
+            4,
+        );
+        let d16_from_d32 = align_batch_to_schema(
+            dict32_batch,
+            &dict16_target,
+            StreamSchemaPolicy::PinFromPlan,
+        )
+        .unwrap();
+        assert_eq!(d16_from_d32.columns[0].logical_type, dict16_target[0]);
+        assert_eq!(
+            d16_from_d32.columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Utf8("b".into())
+        );
+        let d16_from_utf8 = align_batch_to_schema(
+            mk_utf8(&["x", "y"]),
+            &dict16_target,
+            StreamSchemaPolicy::PinFromPlan,
+        )
+        .unwrap();
+        assert_eq!(d16_from_utf8.columns[0].logical_type, dict16_target[0]);
+        assert_eq!(
+            d16_from_utf8.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Utf8("x".into())
+        );
+
+        // 4. StrictError: exact match passes; any type or column-count difference fails.
+        assert!(
+            resolve_stream_schema(
+                &plan,
+                Some(&mk_i32(&[1])),
+                false,
+                StreamSchemaPolicy::StrictError
+            )
+            .is_err()
+        );
+        assert!(
+            align_batch_to_schema(mk_i32(&[1]), &plan, StreamSchemaPolicy::StrictError).is_err()
+        );
+        let exact = VectorBatch::dense(
+            alloc::vec![ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(alloc::vec![7]),
+            )],
+            1,
+            0,
+        );
+        let strict_ok =
+            align_batch_to_schema(exact, &plan, StreamSchemaPolicy::StrictError).unwrap();
+        assert_eq!(strict_ok.columns[0].logical_type, LogicalType::Int64);
+    }
+}

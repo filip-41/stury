@@ -1,52 +1,54 @@
-# Every fixture of the harness. [generated] holds the SHA-256 of each file runner/gen.py writes, and `bench fixtures
-# --check` fails when a generator's bytes differ. A [[download]] fetches each file under `base` into fixtures/`dir`
-# and refuses one whose SHA-256 differs; the files carry their publishers' terms, so they are fetched, not committed.
+# Deterministic fixture manifest for stury-bench.
+# [generated] pins exact SHA-256 hashes for synthetic fixtures covering all 20 format families.
+# [[download]] pins external public corpora fetched on demand and verified by SHA-256.
 
 [generated]
-"tree" = "60aac3a86fb79e0b057c2931b4ed9e598a7a2a7e0bc4a73dbdb8fc000582784b"
-"sized" = "e00ac099db460d9a6a559716ab5660f164be4a6dc27f829532c9f8f5baee3437"
-"deep.json" = "dc0739bb7d9e33108a5dee40613013564484a11ce03e67f0a557556c8a04d2a7"
-"documents.json" = "2e260477c90cb95594891b7544902e43e271dc27c38cee06b729276382f4b1f5"
-"docs.ndjson" = "d41bd0aff3d16736692591241f94c96ddce14fbbe703797d5abe7b2e2b510978"
-"escape.json" = "367630df9d2f8cad42239c04fc653c97a9b315cbc1e0b82d477b9e268e8ef32e"
-"logs.json" = "d1150a2024cc31c5fd4db652dd8deec910ddbbb81a6a13c939564f607c02fdf6"
-"logs.ndjson" = "28c0b370e9401d50352d1f847aae2a056a4d90ad9b29bd747d81c75fc2f82154"
-"logs.json5" = "aa14ad09304f3a85082a561c093b73a33109e2e5ab815f624064e073c4863822"
-"logs.jsonc" = "28d8d5def185102f9ddeb1cc72c829da6456a922edf04519ab7cabdbb89728a4"
-"logs.yaml" = "c871def307175c462907120adc74de105f4bb41bc9f062fa22b532e2d13974ce"
-"logs.toml" = "925c326ac25fc84487e616e2371f22e2b3e5d0b43dfafe7f873eb3c3b6baccaa"
-"logs.xml" = "0271aca6880ab2a85002fd65678a4d43a5cfe7844dec2ea005d3d0c304e989f7"
-"logs.html" = "5af891a86c3a3b2bd4bb4ecc257f16be639bf1b8a7156e49b8bb738594a47e58"
-"logs.cbor" = "ebf38f3ac8eef31bf0bb066e5bab974dfae9ebdc37b84eb332de0945702db07f"
-"logs.seq.cbor" = "d53a75b1db15dad390c2530312f5f06ac1738e0ba4b583eedf60189325ace760"
-"twitter.yaml" = "ece0193f56e4791bd205fd95cc05401d2f0310f4f0742e1c6cd78a1e1e9eb568"
-"twitter.cbor" = "f5f5d97edcfef852ccc85782d57834306d18525bf0357884ecf944d36332873d"
-"citm.yaml" = "a91fcc4278903fff1d0e308d8d8d4ba50dbcb17f3f61305d794627cd6e7da90d"
-"citm.cbor" = "f7a09710fba1e3ee2aad3227415d081c5b0d74aae0159a8534feda0379ad26be"
-"longtext.json" = "bb93928792010d98658a9250e6824394d2e1c4b45bb5a26e86b4b4e54f6181e7"
-"nested.json" = "bd0d6756421a3f1853bb8b26cd0b2b829cd9ae84717a98a55e9c86f3c1eb94d2"
-"pretty.json" = "dc96c6eaab05dfb92c29ae0026afbba614a28b68435e7752dbe5a9d943063af9"
-"table.csv" = "82f8fa43ffd731f2a2ef195d3fc76f31e62c6df7b70df37e45414a462a45219c"
-"text.csv" = "4e17aa82e97ccbe32e2738917e693c5ec2851119f6ec6854cdc549900e17611f"
-"table.tsv" = "3c5eb0780e0758d8bb8df57c5a33128a997b3e3c515259c18fb33061d14c6183"
-"twitter.ndjson" = "a089a17b760590cd720ba91dba8c4122090ef1c8e7d98492848a2a29823544cb"
-"utf8.json" = "ae9245882bb66fb0240945fd8ee50e95027985c3d6099dfe5171fee31140fab7"
-"wide.csv" = "a308045be8319f69479da2aa08813f4eeee298585542a2ac1fc357a27d91b56e"
-"wide.json" = "c837ba6cfc65706091933974941421a58009894404bedba12ba7f5747943b2e7"
-"model/logs.invalid.ndjson" = "d14aa721170c4f59ec7719ff1a3e706838fff72524d719ad9b4dde4d3f2e81c8"
-"model/logs.valid.ndjson" = "28c0b370e9401d50352d1f847aae2a056a4d90ad9b29bd747d81c75fc2f82154"
-"model/twitter.invalid.ndjson" = "6eefd38320fb59adc1bd46c29b012ad941068bbe93f61340bb3179f81a73a025"
-"model/twitter.valid.ndjson" = "2dd6c53f9ea8381abb39d4961cd43c21d79dba794b1087e9b589a186ba5d3a81"
-"schema/applicator.ndjson" = "26d7ca239eaa30d4fb831242b36f7fba3c6689416c6edf3c9c51d4bd70364db1"
-"schema/applicator.schema.json" = "17645382819050f27cbf39524c638451467802f43212757a76770d0e19f5adbc"
-"schema/citm.json" = "831f4a8f271d6650d49b87c3af6b6adaaea122e563dd85fa03dc62b03c3ab7ef"
-"schema/citm.schema.json" = "eed9cfdac64c4ef84db5ba4e01909fd01fe8089dfbe3c949ba391ce6f5215350"
-"schema/logs.document.schema.json" = "a1dc6f615cea1a216340c8a409b4cca245d2cf7fd60f4581fcbd4e35a5b1563d"
-"schema/logs.json" = "336e60f846cc676b434e951464f581882837e63f20a7d74e13e92e588699405c"
-"schema/logs.schema.json" = "9467fb9e558aa30ebc6b4293c53034dbba14b157f63eac572197b447021cad8c"
-"schema/logs.xml.schema.json" = "0ba7d31cacc9a06ab955ae2b03faea013348bf2f8f2688fd471aeb3d29032324"
-"schema/twitter.json" = "9592597c0cb898aca1eb3549ed31b50088f32e0f581d1bfaa79f4a7610171482"
-"schema/twitter.schema.json" = "014590edf0e601d2b7e3988c9fe3c27d74c3e55ecb683696fe55814fbb784ed7"
+"access.log" = "a68e4f440c9124a77598f12a31f24cd02221706113cca4d088a7b182a57ebe7a"
+"app.env" = "8748689c869065e4dc501206ea6ee45a22a9b66e8adf71f974eb3860d2683dd9"
+"catalog.xml" = "26b8880eacc2979863d3d56284280b968dde3e0463dcf4417d817b29bffa39b8"
+"config.toml" = "586c2cadab02277bc014028842ee9c669855b49b126bc5d3cc10ba73b503d85c"
+"config.yaml" = "e9f510322b8f8d1c8b9f607d3508ae49cfde37f8775b5cf6f82dc3987a657e5d"
+"config.yaml.bz2" = "3e493f4971bef6e85dedb3c0c1739f1eb2cee9a93b99f4462261ecb404eaf758"
+"config.yaml.gz" = "cfd077227f3b30e06d747e9fe71e60fa6b1c02c61651366a00bee17defc6d56b"
+"config.yaml.lz4" = "10a686580c34918a8de4cd90806387706516d9f9f5fd0f6649f050789d078384"
+"config.yaml.xz" = "347efd74c965c1404dd2e46b5874cf6caca473ac96e01acfb2fce2b2aa66868f"
+"config.yaml.zst" = "b6eb6db781c59179dfd087e4311a706001dfa05bbfb406af731022c4677cb98a"
+"dbsty_seed.ndjson" = "640c1e50b9d1364bc7fc50307106566a3da508802805eeab73c72cbce9c0cf14"
+"dim_dept.csv" = "c738bba759aed16fe2d2d2d2797e429bd2d629b1bf7ba0fb0e67f2a1ddac5d8d"
+"dim_dept.parquet" = "92229a45eddf1b13c252f1801dd19005a607f6e43fb1e9237c1da18226630871"
+"edit_a.json" = "ab1409b21d8e327e047741d93317e41d75dfdda3ffb6ba4247dddef8bf2a0c29"
+"edit_a.jsonc" = "484c2e20b0998f856af0d3f06d58f3272a4718f3a2d63963e1dd8dc6499db4d9"
+"edit_a.toml" = "6b7e12886bb87af7b0b3d7b50249339617ca88ad20d2a103d63db02353bfb6ee"
+"edit_a.xml" = "bdc377bb7a37728caa48b90e375b1b42e0d5a48b489b2316f759de7fb350b5cb"
+"edit_a.yaml" = "8a40f094fa197fe37a65904e48c3adf64099186a33477d31bd0a5212b95cdfe9"
+"edit_b.json" = "6b19e3b869e9f0ca7897b6b8af9b1014befcc40611a52fb38cec7646b5f24e95"
+"infra.hcl" = "be7a91222d326ba0a6e5551b6230bae0d10e550c26f312a33f7572644c803771"
+"logs.cbor" = "181167bcd473e85dccf939f7649eea0cd3923446bb757e7ba42a31259d8ecf22"
+"logs.json" = "acd22a69eff2fe6ca08d7c72c2a92437bfce1f23b11f5bf143f7e157fa4e88df"
+"logs.json5" = "1eef88b83e19633efb987aeb438b6d4edd7a82075bd438ede89b4114540726d9"
+"logs.jsonc" = "a832acbec06f27e97ed10959d7faf60c6f74a7316f0609a93ead859b0f83b2ba"
+"logs.msgpack" = "efa26a9990259a2a49f80aa0800630c6940ec402cd0e38ace592d8820e9aa443"
+"logs.ndjson" = "11d9e1250018f93a23694d8c15620bb09c6f74ff22ba502d817b3276f8c44202"
+"manifest.lua" = "efb056ab4d831f52c311d03ee5abcedd2d3df86400613c75d790da2a03306eb4"
+"messages.properties" = "74ddbbdc6934efa34f46558c17e1a65d27e50497c553ee92e2794fada3942bab"
+"nested_10k.parquet" = "deba875e7cff3489a44248487acca6619f8a596a8a097e8f042b69f53c83b92b"
+"page.html" = "bfb0614c9fcdf7fb278ee45b44f70b29293e32728b1fb7f3d14e2a29aa256768"
+"page_edit_500.html" = "d41818d2292eb3db3f99b4bf2f8e69af1db7741119d040d5cac7371cd2acfcd7"
+"schema/catalog_dtd.xml" = "a086d9449d4a554240c9ac604bfb03247a12c662a534e7de718255158c0d559c"
+"schema/events.schema.json" = "0b506b13deb76953b86a9c0c661cfa1a7b6c25f9466c8e352be4ebea8f35a3c5"
+"schema/events_draft06.schema.json" = "50919f05245f36d5a467dd8729ff9d5d3efd5e67fbd7e396400e6b87d78af718"
+"schema/events_tier2.schema.json" = "1133f0b1c50dc627ba927ca7234d08b56d4b687746efba04c37adc634553d3f4"
+"schema/events_valid.ndjson" = "85d1f13886c5b316bcc95db9e2b242e4cc275ad39f85ecde82b1d4cece4af5e2"
+"settings.ini" = "2d43646be55bb3507659abfaf24a0e53aaab72643b62577c3c7cad224c2d7101"
+"table.arrow" = "af543321832c270bd220cd30502ae8ad9a9c0bc51cee10983b0e82a0c93908d7"
+"table.csv" = "c680028ef9984bb91c8292ea2a03d7bb5e4844042c9d13b2af368cd99a0086e8"
+"table.parquet" = "f7484b003a0778d8ed27fd43e65c4358b9c16760bc11c5180580a644a7e77862"
+"table.sty" = "3b0100999248c26ec0fda8beec22de5ef92c74aaf657b255123467b595adae6e"
+"table.tsv" = "84e73000c8a171990fcecee938390942d45990199f10c92547a4e82a96031b5f"
+"table_500k.csv" = "5934aff61eba47d840304effaa4503fb97784f159cb85fc692c054cdd998e571"
+"table_500k.parquet" = "c087ba0db1ab21d1c8647f545ca3dbe228779692297e84ce321b547179277c5e"
+"workbook.ods" = "d29e64e55e6c3e24a1a9a5c423510a7c7f02e8a67f2b10e2b0502b4cd8331cab"
+"workbook.xlsx" = "23aa3670c2d010154ae4cda4ac247c1723fb241316001b3dac4292856711cae9"
 
 [[download]]
 group = "corpus"
@@ -56,134 +58,3 @@ base = "https://raw.githubusercontent.com/simdjson/simdjson-data/4197c425e857f0e
 "twitter.json" = "30721e496a8d73cfc50658923c34eb2c0fbe15ee6835005e43ee624d8dedf200"
 "citm_catalog.json" = "a73e7a883f6ea8de113dff59702975e60119b4b58d451d518a929f31c92e2059"
 "canada.json" = "f83b3b354030d5dd58740c68ac4fecef64cb730a0d12a90362a7f23077f50d78"
-
-# The schemas and instances of sourcemeta-research/jsonschema-benchmark at one commit. `bench fixtures` also writes each
-# schema-noformat.json beside schema.json: the benchmark's own derivation, every `format` keyword dropped.
-[[download]]
-group = "schemas"
-dir = "jsonschema-benchmark"
-base = "https://raw.githubusercontent.com/sourcemeta-research/jsonschema-benchmark/b1ca49ef92cea8440c795b6ceb72041c14bcd0d7/schemas"
-[download.files]
-"geojson/schema.json" = "5456d0bdf070d3b654ee6b78c7d807c2663756931cf9f5e50726ed6241535666"
-"geojson/instances.jsonl" = "52f5cb6951d305f26c880b4b415d4c3a96714943e0664bdcc177354ef07a3f5d"
-"openapi/schema.json" = "0168dd5fdda780daf644145a282bbbc0ce4828aa6060e7a2610dc70e2052fa4e"
-"openapi/instances.jsonl" = "9a93367c39914345d43ec142e210a3e447d2e19a4146beb9ff0bcf57ccb833de"
-"draft-04/schema.json" = "3be1c5b70a29bdf764622b842732d25dd793cba45250e67ddfc5e8a8c705fddc"
-"draft-04/instances.jsonl" = "86ce377648e32903f98d8bd3e4f80d1ae53bb0d13c980e76781a6affe63e9015"
-"cmake-presets/schema.json" = "2fd12b293307ecdc3175c6bcb7a982a2bf72c2fea00e5efc7fb79d21778c2dc5"
-"cmake-presets/instances.jsonl" = "05bd1c2ec9748d51ba6b2e1cb9de2875d710f15fb8ed1a37eae7b8d33c7c265f"
-"helm-chart-lock/schema.json" = "36626d1a6b84dc12e64ff62cb2e27e31d3f6dc93357ee90b45302ca53419d508"
-"helm-chart-lock/instances.jsonl" = "62ca7a69c17f0b6d9de8963104086c70f56df1b216cce6f9a12b2894c291b012"
-"cspell/schema.json" = "69f3cfdcee1b75587871768be7b16dc2fffc97851f2033c8b595eafccd22361a"
-"cspell/instances.jsonl" = "93de105af962c5c52b18204f3e19e721e50a07c72e881a8be0d63b6e95e3b52d"
-"krakend/schema.json" = "3ac99a1080970ab36aaa5e2b75747516576794299a3241932f1ecca9216f4cf1"
-"krakend/instances.jsonl" = "fc6a0c111a05d6cbe29d5a19539f20520a7b312018086239bd0c5265404d0d63"
-"deno/schema.json" = "93471b2ba7cf6f0aabe1637150e48b9aff6ee2ebbba7bc20b50c9c5774439385"
-"deno/instances.jsonl" = "6e204741f6b64dc47f636621dd1e756a0718a0f6ce62f0472c3b8cb2673c565d"
-"code-climate/schema.json" = "a5728a6f807f584f4a805258bd3ed35adb5cc9963584a5d5c5343e183264c09b"
-"code-climate/instances.jsonl" = "593f02aad9b2dbb70d57fdb3d6b718e43b3dafa017fd66f2a875dff446902aea"
-"ansible-meta/schema.json" = "e09cdfae8e4c26015c827268b008fdfafc76a7275b291ffbee75c936bd9fbd78"
-"ansible-meta/instances.jsonl" = "ffc60993478c0fcfc25a5da08e92ab141283b8a544a116b33e5a3cbf955b65f9"
-"clang-format/schema.json" = "ad4674b348679b1ac7e8feb21a96e76fb8faac7a1c9602816bfa280e95531acc"
-"clang-format/instances.jsonl" = "a3021c830fe845050be2589454aece9499f9d572229d4e8f8914f45873b55ad1"
-"ui5-manifest/schema.json" = "66ad7ceb4fb335ab76d5ec5a2702522c87be08390e8e2aabc82e0c7a463c8f5b"
-"ui5-manifest/instances.jsonl" = "cde0e068bf1ea51525705b88b20791122ecd73b7d0b2159fcd47d7cdbe2529d9"
-"pulumi/schema.json" = "8cdd1ffff43df2a8f4f816412e359624de5eaa60cc68afa20d45ad9488ee1921"
-"pulumi/instances.jsonl" = "d064ee6b380379d4e4cbe782f7f8792b2db5cd07944e8ff5644e12141370e703"
-"aws-cdk/schema.json" = "1b75ef028eb384ad2ff7aba7fa4131457422425b227b6ff369de3a9842ee7bca"
-"aws-cdk/instances.jsonl" = "a9581d49d475e99b5d77d445f1d060d9a96269ddef6866942a368710bd24f733"
-"babelrc/schema.json" = "e347cbd2d5375be71320da5a4984f70ce9ccd4f905894141845c369dfa37901b"
-"babelrc/instances.jsonl" = "7f4ddd26a06e0c7e2cab9385abf86264deb670ad875806269b230dbaee9ee92e"
-
-# The real documents of the YAML, TOML, XML and HTML lanes, each at a commit or at an exact web.archive.org snapshot
-# (an `id_` URL serves the captured bytes) so the bytes never move. A `save` entry names the local file where the
-# remote name has no extension stury reads by.
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/0419af3a5d49080c246785c760053a205d97f45c"
-[download.files]
-"bundle.yaml" = "36118bb15e8948dd87d32b80568d80d4ea80330a9d965de77374783a6d330f1d"
-[download.save]
-"bundle.yaml" = "k8s-prometheus-operator.yaml"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://raw.githubusercontent.com/argoproj/argo-cd/87e817276060bfe1a5675ee8de906fdf900589e4/manifests"
-[download.files]
-"install.yaml" = "8705e827c5b023885b63affdab4397ad5190f82c1a43443d56daba7de6a56005"
-[download.save]
-"install.yaml" = "k8s-argo-cd.yaml"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://raw.githubusercontent.com/stripe/openapi/a045100cf4af0acb548cb9c6f236bb117f83458f/latest"
-[download.files]
-"openapi.spec3.yaml" = "9f4af6778fa1e9a868da5a14c643a05de8528dfc3205645e2438955761c2680c"
-[download.save]
-"openapi.spec3.yaml" = "openapi-stripe.yaml"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://raw.githubusercontent.com/zed-industries/zed/b525067c80efa4657d29da3d5bde75350c4efbb6"
-[download.files]
-"Cargo.lock" = "2d7e1da2b2ce35963350fd3080374d1c65d147c535e332110ce5d3a0062ed8e5"
-[download.save]
-"Cargo.lock" = "cargo-lock-zed.toml"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://raw.githubusercontent.com/apache/airflow/3b35135afe9549e99088c4d557c62e5deafb125b"
-[download.files]
-"uv.lock" = "bdf45072ff617cdaf0f57748ad9d39c03812ce92ce8209dbc5e0ca9ddacc9675"
-"pyproject.toml" = "2624f7ca2fbec5b0806712b7c1e2fce8f72ba10b423229dd0600131f18f43a02"
-[download.save]
-"uv.lock" = "uv-lock-airflow.toml"
-"pyproject.toml" = "pyproject-airflow.toml"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://raw.githubusercontent.com/graphhopper/graphhopper/be1fa242a903ed417c834979c4f44da235ecc9ae/reader-gtfs/files"
-[download.files]
-"beatty.osm" = "7975e54fa0b30f5b1e23305c2c4d4fd8a04f63ba991bc18404ba0f4111ddb56f"
-[download.save]
-"beatty.osm" = "osm-beatty.xml"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://web.archive.org/web/20200920210259id_/http://aiweb.cs.washington.edu/research/projects/xmltk/xmldata/data/nasa"
-[download.files]
-"nasa.xml" = "6991713decbff76ac3044d2633c356d4717f9b43a210a8043803779f9852f243"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://web.archive.org/web/20250101084954id_/https://html.spec.whatwg.org"
-[download.files]
-"" = "f8a3d6a1794d7dee872b37d02790457bfdac597270e717bcc3d660b8f439013b"
-[download.save]
-"" = "whatwg-html.html"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://web.archive.org/web/20250101234610id_/https://en.wikipedia.org/wiki"
-[download.files]
-"United_States" = "162c454c6e20afef4f6071eb9f19a7f30a3bfa37357abe78ef4e1b05f03cf237"
-[download.save]
-"United_States" = "wikipedia-united-states.html"
-
-[[download]]
-group = "natural"
-dir = "natural"
-base = "https://web.archive.org/web/20250102235058id_/https://en.wikipedia.org/wiki"
-[download.files]
-"World_War_II" = "dffc115d3fef88a61460b2990b256e5576c4e08cbb2538ddc824e40ed1df582a"
-[download.save]
-"World_War_II" = "wikipedia-world-war-ii.html"

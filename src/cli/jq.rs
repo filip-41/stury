@@ -1,0 +1,2200 @@
+//! jq 1.8.2 execution, zero-DOM JSON `--stream` / `--stream-errors`, and hybrid columnar prefix routing.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::env;
+use std::io::{self, BufReader, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use stury::engine::EngineError;
+use stury::engine::auto::{CompiledRegex, RegexOptions, RegexScratch};
+use stury::engine::vm::{
+    JqInputSource, JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle, VmConstWatermark, VmStore,
+};
+use stury::formats::json as fjson;
+use stury::host::{ByteRead, ByteWrite, InlineExecutor, IoError, MonotonicClock};
+use stury::ir::BinaryOp;
+use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
+use stury::model::columnar::ScalarValue;
+use stury::model::format::FormatId as F;
+use stury::model::write::WriteError;
+use stury::model::{NodeKind, ParseErrorKind, TreeTape};
+use stury::ops::query::{NdjsonTableSource, QueryEngine, QueryError, TableSource};
+
+use super::RunExit;
+use super::args::{CliDupsPolicy, CliOptions};
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
+use super::diag::{CliError as E, EXIT_OK, EXIT_RUNTIME, auto_detect_hint, line_col};
+use super::input::{
+    DocCtx, Item, OptExit, ReadLineOutcome, Res, check_tape_node_cap, drive_inputs, emit_analyze,
+    existing_file_filter_hint, finish_out, for_each_doc, for_each_rs_stream, input_files, into_br,
+    is_table, jline_err, jopts, load_table, make_engine, map_write_err, read_bounded_line,
+    read_opts_from_cli, resolve_bindings, resolve_filter, scan_table_to_scalar_rows,
+    table_source_from_input,
+};
+use super::io::{
+    ByteReadToStd, FsModuleLoader, InputSource, LazyExecutor, detect_format_from_path,
+    map_stream_err, open_input_cli, resolve_library_paths,
+};
+use super::out::{OutWriter, build_write_options, is_table_output, make_cli_tree_writer};
+use super::parity::{apply_dups_to_scalar, parse_docs_with_dups};
+use super::quarantine::{QuarantineGuard, screen_ndjson_line};
+use super::render::HandleFormatter;
+use super::xinclude::maybe_expand_xinclude;
+
+// ============================================================================
+// Zero-DOM JSON `--stream` / `--stream-errors`
+// ============================================================================
+
+fn strip_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    Some(
+        s.trim()
+            .strip_prefix(name)?
+            .trim_start()
+            .strip_prefix('(')?
+            .strip_suffix(')')?
+            .trim(),
+    )
+}
+
+fn fused_fromstream_depth(flt: &str) -> Option<usize> {
+    let inn = strip_call(flt, "fromstream")?;
+    if inn == "inputs" {
+        return Some(0);
+    }
+    let (l, r) = inn.split_once('|')?;
+    let d = l.trim().parse::<usize>().ok().filter(|&d| d > 0)?;
+    (strip_call(r, "truncate_stream")? == "inputs").then_some(d)
+}
+
+enum StreamSink {
+    Raw(
+        Box<dyn stury::model::write::FormatWriter>,
+        u64,
+        Option<bool>,
+    ),
+    Jq(Box<JqRunner>),
+}
+
+impl StreamSink {
+    fn emit(&mut self, sc: &ScalarValue, out: &mut OutWriter) -> OptExit {
+        match self {
+            Self::Raw(w, em, tr) => match w.write_scalar(sc, out) {
+                Ok(_) => {
+                    let _ = out.maybe_flush();
+                    *em += 1;
+                    *tr = Some(!matches!(sc, ScalarValue::Null | ScalarValue::Bool(false)));
+                    Ok(None)
+                }
+                Err(e) => map_write_err(e).map(Some),
+            },
+            Self::Jq(r) => r.run_one_scalar(sc, None, out),
+        }
+    }
+
+    fn emit_cb(&mut self, sc: &ScalarValue, out: &mut OutWriter, stop: &mut Option<Res>) -> bool {
+        match self.emit(sc, out) {
+            Ok(None) => true,
+            Ok(Some(e)) => {
+                *stop = Some(Ok(e));
+                false
+            }
+            Err(e) => {
+                *stop = Some(Err(e));
+                false
+            }
+        }
+    }
+
+    fn finish(self, out: &mut OutWriter) -> Result<(u64, Option<bool>), WriteError> {
+        match self {
+            Self::Raw(mut w, em, tr) => w.finish(out).map(|_| (em, tr)),
+            Self::Jq(mut r) => r.fmt.finish(out).map(|()| (r.emitted, r.last_truthy)),
+        }
+    }
+}
+
+pub(crate) fn run_json_stream(o: &CliOptions) -> Res {
+    use stury::ops::query::{JsonStreamConfig, StreamEvent, stream_json_zero_dom};
+    let (out_f, wopts) = build_write_options(o);
+    let mut out = OutWriter::for_options(o)?;
+    let cfg = JsonStreamConfig {
+        stream_errors: o.stream_errors,
+        max_depth: o.max_depth.unwrap_or(512),
+        max_nodes: o.max_nodes.unwrap_or(0),
+    };
+    let (flt, lbl) = if o.filter.is_some() || o.filter_file.is_some() {
+        resolve_filter(o)?
+    } else {
+        (".".into(), "<default>".into())
+    };
+    let mut stop: Option<Res> = None;
+    let raw_sink = |out_f, wopts, o| -> Result<StreamSink, E> {
+        Ok(StreamSink::Raw(
+            make_cli_tree_writer(out_f, wopts, o).map_err(E::use_err)?,
+            0,
+            None,
+        ))
+    };
+    let parse_err = |m| E::runtime(format!("stury: parse error: {m}"));
+    if o.null_input
+        && !o.slurp
+        && !o.stream_errors
+        && !is_table_output(o)
+        && o.redact.is_empty()
+        && let Some(d) = fused_fromstream_depth(&flt)
+    {
+        let mut raw = raw_sink(out_f, wopts, o)?;
+        for fp in input_files(o) {
+            let b = open_input_cli(fp, o)?.read_all_bounded(o.max_memory)?;
+            let r = fjson::stream::stream_json_fused_truncated(&b, d, cfg, |v| {
+                raw.emit_cb(&v, &mut out, &mut stop)
+            });
+            if let Some(s) = stop {
+                return s;
+            }
+            r.map_err(parse_err)?;
+        }
+        let (em, tr) = match raw.finish(&mut out) {
+            Ok(x) => x,
+            Err(e) => return map_write_err(e),
+        };
+        return finish_out(&mut out, o.exit_status, em, tr);
+    }
+    let mut sink = if flt != "." || is_table_output(o) || !o.redact.is_empty() {
+        let (vars, names) = build_jq_bindings(o)?;
+        let sp = resolve_library_paths(&o.lib_paths);
+        let c = compile_jq_cli(o, &flt, &lbl, &names, &sp, o.explain || o.explain_analyze)?;
+        if explain_jq(o, &c, jq_hybrid_eligibility(o, &c, &vars, out_f, &wopts)) {
+            return Ok(RunExit::Code(EXIT_OK));
+        }
+        StreamSink::Jq(Box::new(JqRunner::new(
+            o,
+            make_engine(o),
+            c,
+            vars,
+            sp,
+            out_f,
+            wopts,
+        )?))
+    } else {
+        if o.explain && !o.explain_analyze {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "== jq Route ==\nmode=jq-vm hybrid_skipped=stream instructions=0 globals=0"
+            );
+            return Ok(RunExit::Code(EXIT_OK));
+        }
+        raw_sink(out_f, wopts, o)?
+    };
+    let uses_in = matches!(&sink, StreamSink::Jq(r) if jq_uses_inputs(&r.c.program));
+    let (mut ok_ev, mut err_ev) = (0u64, 0u64);
+    if o.null_input && !uses_in {
+        if let Some(ex) = sink.emit(&ScalarValue::Null, &mut out)? {
+            return Ok(ex);
+        }
+    } else {
+        let (collect, mut acc) = (uses_in || o.slurp, Vec::new());
+        for fp in input_files(o) {
+            let b = open_input_cli(fp, o)?.read_all_bounded(o.max_memory)?;
+            let r = stream_json_zero_dom(&b, cfg, |ev| {
+                let path_sc = |path: &[stury::ops::query::StreamPathStep]| {
+                    ScalarValue::List(path.iter().map(|s| s.to_scalar()).collect())
+                };
+                let sc = ScalarValue::List(match ev {
+                    StreamEvent::Leaf { path, value } => {
+                        ok_ev += 1;
+                        vec![path_sc(&path), value]
+                    }
+                    StreamEvent::Close { path } => {
+                        ok_ev += 1;
+                        vec![path_sc(&path)]
+                    }
+                    StreamEvent::Error { path, message } => {
+                        err_ev += 1;
+                        vec![ScalarValue::Utf8(message), path_sc(&path)]
+                    }
+                });
+                if collect {
+                    acc.push(sc);
+                    true
+                } else {
+                    sink.emit_cb(&sc, &mut out, &mut stop)
+                }
+            });
+            if let Some(s) = stop {
+                return s;
+            }
+            r.map_err(parse_err)?;
+        }
+        if let (true, StreamSink::Jq(r)) = (uses_in, &mut sink) {
+            let ins = if o.slurp {
+                vec![ScalarValue::List(acc)]
+            } else {
+                acc
+            };
+            if let Some(ex) = r.run_with_inputs(o, &ins, &mut out)? {
+                return Ok(ex);
+            }
+        } else if o.slurp
+            && let Some(ex) = sink.emit(&ScalarValue::List(acc), &mut out)?
+        {
+            return Ok(ex);
+        }
+    }
+    let (em, tr) = match sink.finish(&mut out) {
+        Ok(x) => x,
+        Err(e) => return map_write_err(e),
+    };
+    if o.stream_errors && err_ev > 0 && ok_ev == 0 {
+        return out
+            .flush_final()
+            .map(|()| RunExit::Code(EXIT_RUNTIME))
+            .or_else(|e| map_write_err(WriteError::Io(e)));
+    }
+    finish_out(&mut out, o.exit_status, em, tr)
+}
+
+// ============================================================================
+// jq 1.8.2 Execution
+// ============================================================================
+
+fn jq_uses_inputs(p: &stury::ir::JqProgram) -> bool {
+    p.code
+        .iter()
+        .any(|i| i.reg_a == 0 && matches!(p.builtin_name(*i), Some("input" | "inputs")))
+}
+
+fn jq_uses_hooks(p: &stury::ir::JqProgram, vars: &BTreeMap<String, ScalarValue>) -> bool {
+    p.code.iter().any(|i| match i.op {
+        stury::ir::Op::LoadGlobal => p.globals.get(i.imm32 as usize).is_some_and(|g| {
+            matches!(
+                g.as_str(),
+                "ENV" | "DOCINDEX" | "FILEINDEX" | "FILENAME" | "ARGS"
+            ) || vars.contains_key(g)
+        }),
+        stury::ir::Op::CallBuiltin => matches!(
+            p.builtin_name(*i),
+            Some(
+                "input_filename" | "input_line_number" | "debug" | "stderr" | "modulemeta" | "env"
+            )
+        ),
+        _ => false,
+    })
+}
+
+fn jq_cfg(o: &CliOptions) -> JqRunConfig {
+    let mut c = JqRunConfig {
+        exit_status: o.exit_status,
+        ..Default::default()
+    };
+    if let Some(s) = o.max_steps {
+        c.max_steps = s;
+    }
+    if let Some(m) = o.max_memory {
+        c.max_mem_bytes = m;
+    }
+    c
+}
+
+fn compile_jq_cli(
+    o: &CliOptions,
+    flt: &str,
+    lbl: &str,
+    vars: &[String],
+    paths: &[String],
+    hybrid: bool,
+) -> Result<CompiledJq, E> {
+    let sr: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let vr: Vec<&str> = vars.iter().map(String::as_str).collect();
+    let loader = FsModuleLoader;
+    let copts = JqCompileOptions {
+        file_name: lbl,
+        max_depth: o.max_depth.unwrap_or(DEFAULT_MAX_JQ_DEPTH),
+        variables: &vr,
+        search_paths: &sr,
+        loader: (!(sr.is_empty() && o.filter_file.is_none())).then_some(&loader),
+        enable_hybrid_split: hybrid,
+    };
+    stury::lang::jq::compile_jq_with_options(flt, &copts).map_err(|e| {
+        let mut err = E::compile(format!("{e}"), Some(flt), Some(e.offset));
+        if let Some(h) = existing_file_filter_hint(o, flt) {
+            err = err.with_hint(h);
+        }
+        err
+    })
+}
+
+fn map_jq_out(o: &stury::ops::query::JqStreamOutcome, out: &mut OutWriter) -> OptExit {
+    if o.broken_pipe {
+        return Ok(Some(RunExit::BrokenPipe));
+    }
+    if o.halted {
+        if let Some(ref e) = o.error
+            && !e.message.is_empty()
+        {
+            let _ = writeln!(io::stderr().lock(), "{e}");
+        }
+        let _ = out.flush_final();
+        return Ok(Some(RunExit::Code(o.exit_code as u8)));
+    }
+    if let Some(ref e) = o.error {
+        let _ = out.flush_final();
+        if cancel::is_cancelled() {
+            return Err(cancel::cancelled_error());
+        }
+        return Err(E::with_code(e.exit_code as u8, format!("{e}")));
+    }
+    Ok(None)
+}
+
+const MAX_VM_CHUNK_BYTES: usize = 1 << 30;
+
+/// Shared reusable `VmStore` + constant-watermark helper across `jq` and `sq` sessions.
+/// Invalidates the store whenever a bound document spans > 1 chunk (`> 1 GiB`) so
+/// `active_scratch_id` never desynchronizes from `chunk_buf_count` on subsequent rows.
+pub(super) struct ReusableVmStore {
+    store: Option<VmStore<'static>>,
+    wm: Option<VmConstWatermark>,
+}
+
+impl ReusableVmStore {
+    pub(super) fn new() -> Self {
+        Self {
+            store: Some(VmStore::new(b"")),
+            wm: None,
+        }
+    }
+
+    pub(super) fn take_prepared(&mut self, sess: &mut JqSession<'static>) -> VmStore<'static> {
+        let mut st = self.store.take().expect("ReusableVmStore store missing");
+        let wm = match self.wm {
+            Some(wm) if st.reset_row_keeping_consts(wm) => wm,
+            _ => sess.prepare(&mut st),
+        };
+        self.wm = Some(wm);
+        st
+    }
+
+    pub(super) fn put(&mut self, st: VmStore<'static>) {
+        self.store = Some(st);
+    }
+
+    pub(super) fn bind_tape<'a>(
+        &mut self,
+        sess: &mut JqSession<'static>,
+        src: &'a [u8],
+        tape: &'a TreeTape<'a>,
+    ) -> (VmStore<'a>, ValueHandle) {
+        let mut st = self
+            .take_prepared(sess)
+            .detach_and_rebind_with_visitor(src, |v| sess.visit_cached_roots(v));
+        let h = ValueHandle::from_tree_node(st.attach_tape(tape), 0);
+        (st, h)
+    }
+
+    pub(super) fn unbind_tape(
+        &mut self,
+        sess: &mut JqSession<'static>,
+        mut st: VmStore<'_>,
+        src_len: usize,
+    ) {
+        if src_len <= MAX_VM_CHUNK_BYTES
+            && self.wm.is_some_and(|wm| st.reset_row_keeping_consts(wm))
+        {
+            self.store =
+                Some(st.detach_and_rebind_with_visitor(b"", |v| sess.visit_cached_roots(v)));
+        } else {
+            self.wm = None;
+            self.store = Some(VmStore::new(b""));
+        }
+    }
+}
+
+const LAZY_JSON_CHUNK_BYTES: usize = 64 * 1024;
+const LAZY_JSON_COMPACT_POS: usize = 32 * 1024;
+const LAZY_JSON_MAX_KEEP_CAP: usize = 256 * 1024;
+
+type LazyStep = Result<Option<(ValueHandle, String, i64, i64)>, (E, bool)>;
+
+fn tape_to_handle(
+    t: &TreeTape<'_>,
+    eff: &CliOptions,
+    name: &str,
+    store: &mut VmStore<'_>,
+) -> Result<ValueHandle, E> {
+    check_tape_node_cap(name, eff.max_nodes, t)?;
+    let sc = if eff.dups != CliDupsPolicy::Default {
+        apply_dups_to_scalar(t.to_scalar(0), eff.dups, name)?
+    } else {
+        t.to_scalar(0)
+    };
+    Ok(store.from_scalar(&sc))
+}
+
+struct LazyJsonState {
+    reader: Box<dyn ByteRead>,
+    name: String,
+    fidx: i64,
+    eff: Box<CliOptions>,
+    po: fjson::ParseOptions,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+    started: bool,
+    ln: i64,
+    sniff: Option<stury::formats::detect::SniffResult>,
+}
+
+impl LazyJsonState {
+    fn refill(&mut self) -> Result<bool, (E, bool)> {
+        let is_mem = self.eff.max_memory.is_some();
+        if self.pos > 0 {
+            let rem = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
+        }
+        let cap = self.eff.max_memory.unwrap_or(usize::MAX);
+        if self.buf.len() >= cap {
+            return Err((
+                E::rt_at(
+                    &self.name,
+                    format!("JSON document exceeds --max-memory ({cap} bytes)"),
+                ),
+                is_mem,
+            ));
+        }
+        let want = LAZY_JSON_CHUNK_BYTES
+            .min((cap - self.buf.len()).saturating_add(1))
+            .max(1);
+        let old = self.buf.len();
+        self.buf.resize(old + want, 0);
+        match self.reader.read(&mut self.buf[old..]) {
+            Ok(0) => {
+                self.buf.truncate(old);
+                self.eof = true;
+                Ok(false)
+            }
+            Ok(n) => {
+                self.buf.truncate(old + n);
+                if self.buf.len() > cap {
+                    return Err((
+                        E::rt_at(
+                            &self.name,
+                            format!("JSON document exceeds --max-memory ({cap} bytes)"),
+                        ),
+                        is_mem,
+                    ));
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                self.buf.truncate(old);
+                Err((map_stream_err(&self.name, e), is_mem))
+            }
+        }
+    }
+
+    fn next_value(&mut self, store: &mut VmStore<'_>) -> LazyStep {
+        if !self.started {
+            self.started = true;
+            while self.buf.len() < 3 && !self.eof {
+                self.refill()?;
+            }
+            if self.buf.starts_with(b"\xEF\xBB\xBF") {
+                self.pos = 3;
+            }
+        }
+        loop {
+            cancel::check_cancelled().map_err(|e| (e, false))?;
+            while self.pos < self.buf.len() && self.buf[self.pos].is_ascii_whitespace() {
+                if self.buf[self.pos] == b'\n' {
+                    self.ln += 1;
+                }
+                self.pos += 1;
+            }
+            if self.pos >= self.buf.len() {
+                if self.eof {
+                    return Ok(None);
+                }
+                self.buf.clear();
+                self.pos = 0;
+                if !self.refill()? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let sl = &self.buf[self.pos..];
+            match fjson::build_with_options(sl, self.po) {
+                Ok(t) => {
+                    let consumed = (t.root_close() as usize).max(1);
+                    let self_delim = matches!(
+                        t.nodes().first().and_then(|n| n.kind()),
+                        Some(NodeKind::Object | NodeKind::Array | NodeKind::String)
+                    );
+                    if !self.eof && consumed >= sl.len() && !self_delim {
+                        self.refill()?;
+                        continue;
+                    }
+                    let h = if self.eff.dups == CliDupsPolicy::Default
+                        && self.eff.max_depth.is_none()
+                    {
+                        check_tape_node_cap(&self.name, self.eff.max_nodes, &t)
+                            .map_err(|e| (e, false))?;
+                        QueryEngine::json_parse_hook()
+                            .parse_json(&sl[..consumed], store)
+                            .unwrap_or_else(|_| store.from_scalar(&t.to_scalar(0)))
+                    } else {
+                        tape_to_handle(&t, &self.eff, &self.name, store).map_err(|e| (e, false))?
+                    };
+                    let val_ln = self.ln;
+                    self.ln += memchr::memchr_iter(b'\n', &sl[..consumed]).count() as i64;
+                    self.pos += consumed;
+                    if self.pos >= LAZY_JSON_COMPACT_POS || self.pos >= self.buf.len() {
+                        let rem = self.buf.len() - self.pos;
+                        self.buf.copy_within(self.pos.., 0);
+                        self.buf.truncate(rem);
+                        self.pos = 0;
+                        if self.buf.capacity() > LAZY_JSON_MAX_KEEP_CAP
+                            && self.buf.len() <= LAZY_JSON_CHUNK_BYTES
+                        {
+                            self.buf.shrink_to(LAZY_JSON_CHUNK_BYTES);
+                        }
+                    }
+                    return Ok(Some((h, self.name.clone(), self.fidx, val_ln)));
+                }
+                Err(e) => {
+                    let maybe_trunc = !self.eof
+                        && (e.kind == ParseErrorKind::UnexpectedEof
+                            || (matches!(
+                                e.kind,
+                                ParseErrorKind::InvalidLiteral
+                                    | ParseErrorKind::InvalidNumber
+                                    | ParseErrorKind::InvalidEscape
+                                    | ParseErrorKind::InvalidUnicodeEscape
+                                    | ParseErrorKind::InvalidUtf8
+                            ) && (e.offset as usize).saturating_add(16) >= sl.len()));
+                    if maybe_trunc {
+                        self.refill()?;
+                        continue;
+                    }
+                    let (dl, col) = line_col(sl, e.offset as usize);
+                    let err_line = self.ln + (dl as i64) - 1;
+                    let mut err = E::parse_with_snippet(
+                        format!(
+                            "stury: {}:{err_line}:{col}: parse error: {}",
+                            self.name, e.kind
+                        ),
+                        sl,
+                        e.offset as usize,
+                    );
+                    if let Some(h) =
+                        auto_detect_hint(self.sniff.as_ref(), self.eff.from, sl, F::Json)
+                    {
+                        err = err.with_hint(h);
+                    }
+                    return Err((err, false));
+                }
+            }
+        }
+    }
+}
+
+enum LazyFileState {
+    RawLines {
+        reader: BufReader<ByteReadToStd<Box<dyn ByteRead>>>,
+        name: String,
+        fidx: i64,
+        ln: i64,
+        cap: usize,
+    },
+    Ndjson {
+        reader: BufReader<ByteReadToStd<Box<dyn ByteRead>>>,
+        name: String,
+        fidx: i64,
+        ln: i64,
+        eff: Box<CliOptions>,
+        po: fjson::ParseOptions,
+    },
+    Json(Box<LazyJsonState>),
+    Buffered {
+        items: VecDeque<ScalarValue>,
+        name: String,
+        fidx: i64,
+        next_ln: i64,
+    },
+}
+
+impl LazyFileState {
+    const fn buffered(items: VecDeque<ScalarValue>, name: String, fidx: i64) -> Self {
+        Self::Buffered {
+            items,
+            name,
+            fidx,
+            next_ln: 1,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_lazy_ndjson(
+    reader: &mut BufReader<ByteReadToStd<Box<dyn ByteRead>>>,
+    name: &str,
+    fidx: i64,
+    ln: &mut i64,
+    eff: &CliOptions,
+    po: fjson::ParseOptions,
+    qg: &mut Option<QuarantineGuard>,
+    store: &mut VmStore<'_>,
+) -> LazyStep {
+    let cap = eff.max_memory.unwrap_or(usize::MAX);
+    loop {
+        cancel::check_cancelled().map_err(|e| (e, false))?;
+        let buf = match read_bounded_line(reader, cap, false) {
+            Ok(ReadLineOutcome::Eof) => return Ok(None),
+            Ok(ReadLineOutcome::TooLarge) => {
+                return Err((
+                    E::rt_at(name, format!("line exceeds --max-memory ({cap} bytes)")),
+                    true,
+                ));
+            }
+            Ok(ReadLineOutcome::Line(b)) => b,
+            Err(e) => return Err((map_stream_err(name, IoError::from(e)), false)),
+        };
+        *ln += 1;
+        let b = if *ln == 1 {
+            buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf)
+        } else {
+            &buf
+        };
+        if b.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if let Some(g) = qg {
+            match screen_ndjson_line(b, *ln, name, po, eff.max_nodes, true, g, |_, tape| {
+                Ok(store.from_scalar(&tape.expect("build_tape=true").to_scalar(0)))
+            }) {
+                Ok(Some(h)) => return Ok(Some((h, name.to_owned(), fidx, *ln))),
+                Ok(None) => continue,
+                Err(e) => return Err((e, false)),
+            }
+        }
+        if eff.dups == CliDupsPolicy::Default && eff.max_depth.is_none() && eff.max_nodes.is_none()
+        {
+            match QueryEngine::json_parse_hook().parse_json(b, store) {
+                Ok(h) => return Ok(Some((h, name.to_owned(), fidx, *ln))),
+                Err(_) if cancel::is_cancelled() => return Err((cancel::cancelled_error(), false)),
+                Err(_) => {}
+            }
+        }
+        let t = fjson::build_with_options(b, po).map_err(|e| {
+            let err = if cancel::is_cancelled() {
+                cancel::cancelled_error()
+            } else {
+                jline_err(name, *ln, b, e.offset, e.kind)
+            };
+            (err, false)
+        })?;
+        let h = tape_to_handle(&t, eff, name, store).map_err(|e| (e, false))?;
+        return Ok(Some((h, name.to_owned(), fidx, *ln)));
+    }
+}
+
+/// Pull-based CLI input stream backing jq `input` / `inputs` (including `reduce inputs` and
+/// `foreach inputs`) in O(1) memory for NDJSON, JSON, and raw-line streams.
+struct CliLazyInputStream<'a> {
+    o: &'a CliOptions,
+    ex: &'a LazyExecutor,
+    project_cfg: Option<&'a ProjectConfig>,
+    files: Vec<Option<String>>,
+    next_file: usize,
+    qg: Option<QuarantineGuard>,
+    active: Option<LazyFileState>,
+    raw_slurp_done: bool,
+    cur_name: String,
+    cur_fidx: i64,
+    cur_ln: i64,
+    fatal_err: Option<E>,
+}
+
+impl<'a> CliLazyInputStream<'a> {
+    fn new(
+        o: &'a CliOptions,
+        ex: &'a LazyExecutor,
+        project_cfg: Option<&'a ProjectConfig>,
+    ) -> Result<Self, E> {
+        let files: Vec<Option<String>> = input_files(o)
+            .into_iter()
+            .map(|p| p.map(str::to_owned))
+            .collect();
+        let cur_name = files
+            .first()
+            .and_then(|f| f.as_deref())
+            .unwrap_or("<stdin>")
+            .to_owned();
+        let qg = if !o.raw_input {
+            QuarantineGuard::open_if_enabled(o)?
+        } else {
+            None
+        };
+        Ok(Self {
+            o,
+            ex,
+            project_cfg,
+            files,
+            next_file: 0,
+            qg,
+            active: None,
+            raw_slurp_done: false,
+            cur_name,
+            cur_fidx: 0,
+            cur_ln: 1,
+            fatal_err: None,
+        })
+    }
+
+    fn current_doc_ctx_owned(&self) -> (String, i64, i64) {
+        (self.cur_name.clone(), self.cur_fidx, self.cur_ln)
+    }
+
+    fn take_fatal_err(&mut self) -> Option<E> {
+        self.fatal_err.take()
+    }
+
+    fn finish_quarantine(&mut self) -> Result<(), E> {
+        if let Some(mut g) = self.qg.take() {
+            g.finish()?;
+        }
+        Ok(())
+    }
+
+    fn set_loc(&mut self, name: &str, fidx: i64, ln: i64) {
+        if self.cur_name != name {
+            self.cur_name.clear();
+            self.cur_name.push_str(name);
+        }
+        self.cur_fidx = fidx;
+        self.cur_ln = ln;
+    }
+
+    fn fail(&mut self, err: E, is_mem: bool) -> String {
+        let msg = if is_mem {
+            String::from("memory limit exceeded")
+        } else if cancel::is_cancelled() {
+            String::from("cancelled")
+        } else {
+            err.message.clone()
+        };
+        self.fatal_err = Some(err);
+        msg
+    }
+
+    fn open_next_file(&mut self) -> Result<bool, E> {
+        if self.o.raw_input && self.o.slurp {
+            if self.raw_slurp_done {
+                return Ok(false);
+            }
+            self.raw_slurp_done = true;
+            let mut all = String::new();
+            for f in &self.files {
+                let raw =
+                    open_input_cli(f.as_deref(), self.o)?.read_all_bounded(self.o.max_memory)?;
+                all.push_str(&String::from_utf8_lossy(&raw));
+            }
+            let name = self
+                .files
+                .first()
+                .and_then(|f| f.as_deref())
+                .unwrap_or("<stdin>")
+                .to_owned();
+            self.active = Some(LazyFileState::buffered(
+                VecDeque::from([ScalarValue::Utf8(all)]),
+                name,
+                0,
+            ));
+            return Ok(true);
+        }
+        if self.next_file >= self.files.len() {
+            return Ok(false);
+        }
+        let fi = self.next_file;
+        self.next_file += 1;
+        let fp = self.files[fi].as_deref();
+        if self.o.raw_input {
+            let src = open_input_cli(fp, self.o)?;
+            let name = src.name().to_owned();
+            self.active = Some(LazyFileState::RawLines {
+                reader: BufReader::new(ByteReadToStd(into_br(src))),
+                name,
+                fidx: fi as i64,
+                ln: 0,
+                cap: self.o.max_memory.unwrap_or(usize::MAX),
+            });
+            return Ok(true);
+        }
+        let eff = resolve_opt_for_file(self.o, self.project_cfg, fp);
+        let mut src = open_input_cli(fp, &eff)?;
+        let (name, fmt, sniff, fidx) = (
+            src.name().to_owned(),
+            src.detect_format(eff.from, fp),
+            src.sniff_info().cloned(),
+            fi as i64,
+        );
+        self.active = Some(match fmt {
+            F::Ndjson => LazyFileState::Ndjson {
+                reader: BufReader::new(ByteReadToStd(into_br(src))),
+                name,
+                fidx,
+                ln: 0,
+                po: jopts(eff.max_depth, false),
+                eff: Box::new(eff),
+            },
+            F::Json => LazyFileState::Json(Box::new(LazyJsonState {
+                reader: into_br(src),
+                name,
+                fidx,
+                po: jopts(eff.max_depth, true),
+                eff: Box::new(eff),
+                buf: Vec::with_capacity(LAZY_JSON_CHUNK_BYTES),
+                pos: 0,
+                eof: false,
+                started: false,
+                ln: 1,
+                sniff,
+            })),
+            F::Rfc7464 => {
+                let po = jopts(eff.max_depth, false);
+                let mut r = into_br(src);
+                let mut items = VecDeque::new();
+                for_each_rs_stream(&mut *r, &name, eff.max_memory, true, |_, _, seg| {
+                    match fjson::build_with_options(seg, po) {
+                        Ok(t) => {
+                            check_tape_node_cap(&name, eff.max_nodes, &t)?;
+                            items.push_back(if eff.dups != CliDupsPolicy::Default {
+                                apply_dups_to_scalar(t.to_scalar(0), eff.dups, &name)?
+                            } else {
+                                t.to_scalar(0)
+                            });
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                io::stderr().lock(),
+                                "stury: {name}: skipping corrupt RFC 7464 record: {}",
+                                e.kind
+                            );
+                        }
+                    }
+                    Ok(None)
+                })?;
+                LazyFileState::buffered(items, name, fidx)
+            }
+            f if is_table(f) => {
+                let tbl = table_source_from_input(src, f, &eff, self.qg.as_mut())?;
+                let mut rows = Vec::new();
+                scan_table_to_scalar_rows(tbl.as_ref(), self.ex.select(None), &name, &mut rows)?;
+                LazyFileState::buffered(VecDeque::from(rows), name, fidx)
+            }
+            f => {
+                let raw =
+                    maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, fp, f, &eff)?;
+                let ro = read_opts_from_cli(&eff);
+                let items = if eff.dups != CliDupsPolicy::Default {
+                    VecDeque::from(parse_docs_with_dups(&raw, f, &name, &ro, eff.dups)?)
+                } else {
+                    let mut items = VecDeque::new();
+                    for_each_doc(&raw, f, &name, &ro, |t| {
+                        items.push_back(t.to_scalar(0));
+                        Ok(None)
+                    })?;
+                    items
+                };
+                LazyFileState::buffered(items, name, fidx)
+            }
+        });
+        Ok(true)
+    }
+}
+
+impl JqInputSource for CliLazyInputStream<'_> {
+    fn current_location(&self) -> Option<(&str, i64)> {
+        Some((self.cur_name.as_str(), self.cur_ln))
+    }
+
+    fn next_input(&mut self, store: &mut VmStore<'_>) -> Result<Option<ValueHandle>, String> {
+        loop {
+            if self.active.is_none() {
+                match self.open_next_file() {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(e) => return Err(self.fail(e, false)),
+                }
+            }
+            let step: LazyStep = match self.active.as_mut().expect("active file state") {
+                LazyFileState::RawLines {
+                    reader,
+                    name,
+                    fidx,
+                    ln,
+                    cap,
+                } => match read_bounded_line(reader, *cap, false) {
+                    Ok(ReadLineOutcome::Eof) => Ok(None),
+                    Ok(ReadLineOutcome::TooLarge) => Err((
+                        E::rt_at(name, format!("line exceeds --max-memory ({cap} bytes)")),
+                        true,
+                    )),
+                    Ok(ReadLineOutcome::Line(buf)) => {
+                        *ln += 1;
+                        let s = String::from_utf8_lossy(&buf);
+                        Ok(Some((
+                            store.alloc_owned_str(s.as_bytes()),
+                            name.clone(),
+                            *fidx,
+                            *ln,
+                        )))
+                    }
+                    Err(e) => Err((map_stream_err(name, IoError::from(e)), false)),
+                },
+                LazyFileState::Ndjson {
+                    reader,
+                    name,
+                    fidx,
+                    ln,
+                    eff,
+                    po,
+                } => step_lazy_ndjson(reader, name, *fidx, ln, eff, *po, &mut self.qg, store),
+                LazyFileState::Json(st) => st.next_value(store),
+                LazyFileState::Buffered {
+                    items,
+                    name,
+                    fidx,
+                    next_ln,
+                } => Ok(items.pop_front().map(|sc| {
+                    let ln = *next_ln;
+                    *next_ln += 1;
+                    (store.from_scalar(&sc), name.clone(), *fidx, ln)
+                })),
+            };
+            match step {
+                Ok(Some((h, name, fidx, ln))) => {
+                    self.set_loc(&name, fidx, ln);
+                    return Ok(Some(h));
+                }
+                Ok(None) => self.active = None,
+                Err((err, is_mem)) => return Err(self.fail(err, is_mem)),
+            }
+        }
+    }
+}
+
+struct JqRunner {
+    eng: QueryEngine,
+    c: CompiledJq,
+    sess: JqSession<'static>,
+    vm_store: ReusableVmStore,
+    vars: BTreeMap<String, ScalarValue>,
+    paths: Vec<String>,
+    env_map: BTreeMap<String, String>,
+    cfg: JqRunConfig,
+    clock: MonotonicClock,
+    fmt: HandleFormatter,
+    chunk: usize,
+    emitted: u64,
+    last_truthy: Option<bool>,
+    doc_idx: i64,
+}
+
+impl JqRunner {
+    fn new(
+        o: &CliOptions,
+        eng: QueryEngine,
+        c: CompiledJq,
+        mut vars: BTreeMap<String, ScalarValue>,
+        paths: Vec<String>,
+        out_f: F,
+        wopts: stury::model::write::WriteOptions,
+    ) -> Result<Self, E> {
+        vars.retain(|k, _| c.program.globals.iter().any(|g| g == k));
+        let env_map = if c.program.globals.iter().any(|g| g == "ENV") {
+            env::vars().collect()
+        } else {
+            BTreeMap::new()
+        };
+        let fmt = HandleFormatter::for_cli(o, out_f, wopts).map_err(E::use_err)?;
+        let chunk = if o.unbuffered { 1 } else { 64 };
+        let sess = JqSession::from_owned(Arc::new(c.program.clone()));
+        Ok(Self {
+            eng,
+            c,
+            sess,
+            vm_store: ReusableVmStore::new(),
+            vars,
+            paths,
+            env_map,
+            cfg: jq_cfg(o),
+            clock: MonotonicClock::new(),
+            fmt,
+            chunk,
+            emitted: 0,
+            last_truthy: None,
+            doc_idx: 0,
+        })
+    }
+
+    fn eval_in_store(
+        &mut self,
+        h: ValueHandle,
+        st: &mut VmStore<'_>,
+        ctx: Option<DocCtx<'_>>,
+        extra: Vec<ValueHandle>,
+        next_input: Option<&mut CliLazyInputStream<'_>>,
+        out: &mut OutWriter,
+    ) -> Result<(Option<RunExit>, usize), E> {
+        let loader = FsModuleLoader;
+        let meta = |n: &str| {
+            let r: Vec<&str> = self.paths.iter().map(String::as_str).collect();
+            let opts = JqCompileOptions {
+                search_paths: &r,
+                loader: Some(&loader),
+                ..Default::default()
+            };
+            stury::lang::jq::inspect_module_meta(n, &opts).map_err(|e| format!("{e}"))
+        };
+        let vars = if self.vars.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.vars
+                .iter()
+                .map(|(k, v)| (k.clone(), st.from_scalar(v)))
+                .collect()
+        };
+        let (fname, fidx, ln) = ctx.map_or((None, 0, 1), |c| (Some(c.0.into()), c.1, c.2));
+        let mut hooks = JqRuntimeHooks {
+            clock: Some(&self.clock),
+            cancel: Some(cancel::token()),
+            env: if self.env_map.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.env_map.clone()
+            },
+            vars,
+            extra_inputs: extra,
+            next_input: next_input.map(|s| s as &mut dyn JqInputSource),
+            input_filename: fname,
+            input_line_number: ln,
+            doc_index: self.doc_idx,
+            file_index: fidx,
+            modulemeta_hook: Some(&meta),
+            ..Default::default()
+        };
+        let o = self.eng.eval_jq_stream(
+            &mut self.sess,
+            h,
+            st,
+            self.cfg,
+            &mut hooks,
+            self.chunk,
+            |vh, s| self.fmt.emit(vh, s, out),
+        );
+        self.doc_idx += 1;
+        if !hooks.debug_out.is_empty() {
+            let mut se = io::stderr().lock();
+            for l in &hooks.debug_out {
+                let _ = writeln!(se, "{l}");
+            }
+        }
+        self.emitted += o.emitted;
+        if o.last_truthy.is_some() {
+            self.last_truthy = o.last_truthy;
+        }
+        Ok((map_jq_out(&o, out)?, self.sess.inputs_consumed()))
+    }
+
+    fn run_one_owned(
+        &mut self,
+        build: impl FnOnce(&mut VmStore<'static>) -> (ValueHandle, Vec<ValueHandle>),
+        ctx: Option<DocCtx<'_>>,
+        out: &mut OutWriter,
+    ) -> Result<(Option<RunExit>, usize), E> {
+        let mut st = self.vm_store.take_prepared(&mut self.sess);
+        let (h, extra) = build(&mut st);
+        let res = self.eval_in_store(h, &mut st, ctx, extra, None, out);
+        self.vm_store.put(st);
+        res
+    }
+
+    fn run_one_scalar(
+        &mut self,
+        sc: &ScalarValue,
+        ctx: Option<DocCtx<'_>>,
+        out: &mut OutWriter,
+    ) -> OptExit {
+        self.run_one_owned(|st| (st.from_scalar(sc), Vec::new()), ctx, out)
+            .map(|(e, _)| e)
+    }
+
+    fn run_one_tape(
+        &mut self,
+        src: &[u8],
+        tape: &TreeTape<'_>,
+        ctx: Option<DocCtx<'_>>,
+        out: &mut OutWriter,
+    ) -> OptExit {
+        let (mut st, h) = self.vm_store.bind_tape(&mut self.sess, src, tape);
+        let res = self.eval_in_store(h, &mut st, ctx, Vec::new(), None, out);
+        self.vm_store.unbind_tape(&mut self.sess, st, src.len());
+        res.map(|(e, _)| e)
+    }
+
+    fn eval_lazy_one(
+        &mut self,
+        first: ValueHandle,
+        mut st: VmStore<'static>,
+        stream: &mut CliLazyInputStream<'_>,
+        out: &mut OutWriter,
+    ) -> OptExit {
+        let ctx = stream.current_doc_ctx_owned();
+        let eval_res = self.eval_in_store(
+            first,
+            &mut st,
+            Some(DocCtx(&ctx.0, ctx.1, ctx.2)),
+            Vec::new(),
+            Some(stream),
+            out,
+        );
+        self.vm_store.put(st);
+        match eval_res {
+            Ok((ex, _)) => {
+                let _ = stream.take_fatal_err();
+                Ok(ex)
+            }
+            Err(e) => Err(stream.take_fatal_err().unwrap_or(e)),
+        }
+    }
+
+    fn run_with_lazy_inputs(
+        &mut self,
+        o: &CliOptions,
+        ex: &LazyExecutor,
+        project_cfg: Option<&ProjectConfig>,
+        out: &mut OutWriter,
+    ) -> OptExit {
+        if o.max_steps.is_none() {
+            self.cfg.max_steps = self.cfg.max_steps.max(1_000_000_000);
+        }
+        let mut stream = CliLazyInputStream::new(o, ex, project_cfg)?;
+        let exit = if o.null_input {
+            let st = self.vm_store.take_prepared(&mut self.sess);
+            self.eval_lazy_one(ValueHandle::NULL, st, &mut stream, out)?
+        } else {
+            let mut stop = None;
+            loop {
+                let mut st = self.vm_store.take_prepared(&mut self.sess);
+                let first = match stream.next_input(&mut st) {
+                    Ok(Some(h)) => h,
+                    Ok(None) => {
+                        self.vm_store.put(st);
+                        break;
+                    }
+                    Err(msg) => {
+                        self.vm_store.put(st);
+                        let _ = out.flush_final();
+                        return Err(stream.take_fatal_err().unwrap_or_else(|| E::runtime(msg)));
+                    }
+                };
+                if let Some(ex) = self.eval_lazy_one(first, st, &mut stream, out)? {
+                    stop = Some(ex);
+                    break;
+                }
+            }
+            stop
+        };
+        stream.finish_quarantine()?;
+        Ok(exit)
+    }
+
+    fn run_with_inputs(
+        &mut self,
+        o: &CliOptions,
+        vals: &[ScalarValue],
+        out: &mut OutWriter,
+    ) -> OptExit {
+        let first = o.files.first().map_or("<stdin>", String::as_str);
+        let mut cur = 0usize;
+        loop {
+            if !o.null_input && cur >= vals.len() {
+                return Ok(None);
+            }
+            let ln = if o.null_input { 1i64 } else { (cur + 1) as i64 };
+            let (ex, used) = self.run_one_owned(
+                |st| {
+                    if o.null_input {
+                        let extra = vals.iter().map(|v| st.from_scalar(v)).collect();
+                        (ValueHandle::NULL, extra)
+                    } else {
+                        let fh = st.from_scalar(&vals[cur]);
+                        let extra = vals[cur + 1..].iter().map(|v| st.from_scalar(v)).collect();
+                        (fh, extra)
+                    }
+                },
+                Some(DocCtx(first, 0, ln)),
+                out,
+            )?;
+            if ex.is_some() || o.null_input {
+                return Ok(ex);
+            }
+            cur = cur.saturating_add(1 + used);
+        }
+    }
+}
+
+fn parse_json_str_prefix(s: &str) -> Option<(String, &str)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'"') {
+        return None;
+    }
+    let (mut i, mut esc) = (1usize, false);
+    while i < b.len() {
+        if esc {
+            esc = false;
+        } else if b[i] == b'\\' {
+            esc = true;
+        } else if b[i] == b'"' {
+            let ScalarValue::Utf8(val) = fjson::build(&b[..=i]).ok()?.to_scalar(0) else {
+                return None;
+            };
+            return Some((val, s[i + 1..].trim_start()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_raw_select_test(flt: &str) -> Option<(String, String)> {
+    let mut s = flt.trim();
+    if let Some(after) = s
+        .strip_prefix('.')
+        .and_then(|r| r.trim_start().strip_prefix('|'))
+    {
+        s = after.trim_start();
+    }
+    let args = strip_call(strip_call(s, "select")?, "test")?;
+    let (pat, rest) = parse_json_str_prefix(args)?;
+    let flags = if rest.is_empty() {
+        String::new()
+    } else {
+        let fr = rest.strip_prefix(';')?.trim();
+        if fr == "null" {
+            String::new()
+        } else {
+            let (f, tail) = parse_json_str_prefix(fr)?;
+            tail.is_empty().then_some(f)?
+        }
+    };
+    Some((pat, flags))
+}
+
+fn try_compile_raw_select_test(flt: &str) -> Option<Arc<CompiledRegex>> {
+    let (pat, flags) = parse_raw_select_test(flt)?;
+    let (_, ignore_empty, ci, dot_all, extended) = BinaryOp::parse_jq_regex_flags(&flags)?;
+    if ignore_empty {
+        return None;
+    }
+    let translated = BinaryOp::translate_onig_pattern(&pat, extended);
+    let opts = RegexOptions {
+        unicode: true,
+        case_insensitive: ci,
+        multi_line: false,
+        dot_matches_new_line: dot_all,
+        ..RegexOptions::default()
+    };
+    CompiledRegex::compile_match_only(translated.as_ref(), &opts)
+        .ok()
+        .map(Arc::new)
+}
+
+fn scan_raw_chunk_lines<E2>(
+    re: &CompiledRegex,
+    slice: &[u8],
+    sc: &mut RegexScratch,
+    emit: impl FnMut(&[u8]) -> Result<(), E2>,
+) -> Result<(), E2> {
+    re.for_each_matching_line_raw(slice, sc, emit)
+}
+
+fn raw_regex_fast_candidate(
+    o: &CliOptions,
+    flt: &str,
+    out_f: F,
+    wopts: &stury::model::write::WriteOptions,
+) -> Option<Arc<CompiledRegex>> {
+    let ok = o.raw_input
+        && !(o.slurp || o.null_input || o.stream || o.stream_errors || is_table_output(o))
+        && o.with_tables.is_empty()
+        && o.bindings.is_empty()
+        && o.positional_jsonargs.is_empty()
+        && o.lib_paths.is_empty()
+        && o.max_steps.is_none()
+        && o.max_memory.is_none()
+        && matches!(out_f, F::Json | F::Ndjson)
+        && wopts.raw_output
+        && !(wopts.nul_terminated || wopts.color || wopts.ascii);
+    ok.then(|| try_compile_raw_select_test(flt)).flatten()
+}
+
+fn emit_raw_regex_slice(
+    re: &CompiledRegex,
+    slice: &[u8],
+    term: &[u8],
+    sc: &mut RegexScratch,
+    out: &mut OutWriter,
+    emitted: &mut u64,
+) -> OptExit {
+    scan_raw_chunk_lines(re, slice, sc, |line| {
+        out.write_all(line)?;
+        out.write_all(term)?;
+        out.maybe_flush()?;
+        *emitted += 1;
+        Ok(())
+    })
+    .map(|()| None)
+    .or_else(|e| map_write_err(WriteError::Io(e)).map(Some))
+}
+
+const RAW_REGEX_SEQ_BUF_BYTES: usize = 64 * 1024;
+const RAW_REGEX_SEQ_MAX_KEEP_CAP: usize = RAW_REGEX_SEQ_BUF_BYTES * 4;
+
+fn stream_raw_regex_seq(
+    re: &CompiledRegex,
+    name: &str,
+    term: &[u8],
+    init_buf: usize,
+    out: &mut OutWriter,
+    emitted: &mut u64,
+    mut read_next: impl FnMut(&mut [u8]) -> Result<usize, IoError>,
+) -> OptExit {
+    let mut sc = re.new_scratch();
+    let mut buf = vec![0u8; init_buf];
+    let mut filled = 0usize;
+    loop {
+        if filled == buf.len() {
+            let extra = buf.len().max(CompiledRegex::READ_AT_OVERLAP_BYTES);
+            let new_len = buf
+                .len()
+                .checked_add(extra)
+                .ok_or_else(|| E::rt_at(name, IoError::OutOfMemory))?;
+            buf.try_reserve(extra)
+                .map_err(|_| E::rt_at(name, IoError::OutOfMemory))?;
+            buf.resize(new_len, 0);
+        }
+        let n = read_next(&mut buf[filled..]).map_err(|e| E::rt_at(name, e))?;
+        if n == 0 {
+            if filled > 0
+                && let Some(ex) =
+                    emit_raw_regex_slice(re, &buf[..filled], term, &mut sc, out, emitted)?
+            {
+                return Ok(Some(ex));
+            }
+            return Ok(None);
+        }
+        filled += n;
+        if let Some(last_nl) = memchr::memrchr(b'\n', &buf[..filled]) {
+            let cut = last_nl + 1;
+            if let Some(ex) = emit_raw_regex_slice(re, &buf[..cut], term, &mut sc, out, emitted)? {
+                return Ok(Some(ex));
+            }
+            buf.copy_within(cut..filled, 0);
+            filled -= cut;
+            if buf.len() > RAW_REGEX_SEQ_MAX_KEEP_CAP && filled <= RAW_REGEX_SEQ_BUF_BYTES {
+                buf.truncate(RAW_REGEX_SEQ_BUF_BYTES);
+                buf.shrink_to_fit();
+            }
+        }
+    }
+}
+
+fn run_jq_raw_regex_fast(
+    o: &CliOptions,
+    re: &Arc<CompiledRegex>,
+    wopts: &stury::model::write::WriteOptions,
+    out: &mut OutWriter,
+    t0: Instant,
+) -> Res {
+    const PARALLEL_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+    let term: &[u8] = if wopts.join_output { b"" } else { b"\n" };
+    let mut emitted = 0u64;
+    let chunk_bytes = CompiledRegex::READ_AT_CHUNK_BYTES as u64;
+    let max_keep_cap =
+        (CompiledRegex::READ_AT_CHUNK_BYTES + CompiledRegex::READ_AT_OVERLAP_BYTES + 1) * 4;
+    let mut lazy_ex: Option<LazyExecutor> = None;
+
+    for fp in input_files(o) {
+        let src = open_input_cli(fp, o)?;
+        if let InputSource::Random {
+            ref reader,
+            ref name,
+            len,
+            ..
+        } = src
+        {
+            if len == 0 {
+                continue;
+            }
+            if len > PARALLEL_THRESHOLD_BYTES && !o.unbuffered {
+                let exec = lazy_ex
+                    .get_or_insert_with(|| LazyExecutor::new(o.threads))
+                    .select(Some(len));
+                if exec.parallelism() > 1 {
+                    let num_chunks = usize::try_from(len.div_ceil(chunk_bytes))
+                        .map_err(|_| E::rt_at(name, IoError::OutOfMemory))?;
+                    let workers = exec.parallelism().min(num_chunks.max(1));
+                    let mut wave_slots: Vec<Mutex<(Vec<u8>, u64)>> =
+                        (0..workers).map(|_| Mutex::new((Vec::new(), 0))).collect();
+                    let read_bufs: Vec<Mutex<Vec<u8>>> =
+                        (0..workers).map(|_| Mutex::new(Vec::new())).collect();
+                    let mut wave_base = 0usize;
+                    while wave_base < num_chunks {
+                        let wave_len = (num_chunks - wave_base).min(workers);
+                        let first_err: Mutex<Option<IoError>> = Mutex::new(None);
+                        let stop = AtomicBool::new(false);
+                        exec.run_parallel(wave_len, &|wid, active| {
+                            let mut sc = re.new_scratch();
+                            let mut read_buf = read_bufs[wid].lock().unwrap();
+                            let mut k = wid;
+                            while k < wave_len && !stop.load(Ordering::Relaxed) {
+                                let idx = wave_base + k;
+                                let start = (idx as u64).saturating_mul(chunk_bytes);
+                                let end = start.saturating_add(chunk_bytes).min(len);
+                                let mut slot = wave_slots[k].lock().unwrap();
+                                slot.0.clear();
+                                slot.1 = 0;
+                                match CompiledRegex::read_at_line_chunk(
+                                    reader.as_ref(),
+                                    start,
+                                    end,
+                                    &mut read_buf,
+                                ) {
+                                    Ok(Some(slice)) => {
+                                        let (ref mut obuf, ref mut cnt) = *slot;
+                                        let _ = scan_raw_chunk_lines::<core::convert::Infallible>(
+                                            re,
+                                            slice,
+                                            &mut sc,
+                                            |line| {
+                                                obuf.extend_from_slice(line);
+                                                obuf.extend_from_slice(term);
+                                                *cnt += 1;
+                                                Ok(())
+                                            },
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        let _ = first_err.lock().unwrap().get_or_insert(e);
+                                        stop.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                drop(slot);
+                                if read_buf.capacity() > max_keep_cap {
+                                    *read_buf = Vec::new();
+                                }
+                                k += active;
+                            }
+                        });
+                        if let Some(err) = first_err.into_inner().unwrap() {
+                            return Err(E::rt_at(name, err));
+                        }
+                        for slot in wave_slots.iter_mut().take(wave_len) {
+                            let (buf, cnt) = slot.get_mut().unwrap();
+                            emitted += *cnt;
+                            *cnt = 0;
+                            if !buf.is_empty() {
+                                if let Err(e) = out.write_all(buf) {
+                                    return map_write_err(WriteError::Io(e));
+                                }
+                                if buf.capacity() > max_keep_cap {
+                                    *buf = Vec::new();
+                                } else {
+                                    buf.clear();
+                                }
+                            }
+                        }
+                        wave_base += wave_len;
+                    }
+                    continue;
+                }
+            }
+            if let Some(slice) = reader.as_slice() {
+                let mut sc = re.new_scratch();
+                if let Some(ex) = emit_raw_regex_slice(re, slice, term, &mut sc, out, &mut emitted)?
+                {
+                    return Ok(ex);
+                }
+                continue;
+            }
+            let init_buf = usize::try_from(len)
+                .unwrap_or(RAW_REGEX_SEQ_BUF_BYTES)
+                .clamp(1, RAW_REGEX_SEQ_BUF_BYTES);
+            let mut off = 0u64;
+            if let Some(ex) =
+                stream_raw_regex_seq(re, name, term, init_buf, out, &mut emitted, |dst| {
+                    if off >= len {
+                        return Ok(0);
+                    }
+                    let cap = usize::try_from(len - off).map_or(dst.len(), |r| dst.len().min(r));
+                    let n = reader.read_at(off, &mut dst[..cap])?;
+                    off += n as u64;
+                    Ok(n)
+                })?
+            {
+                return Ok(ex);
+            }
+            continue;
+        }
+        let name = src.name().to_owned();
+        let mut reader = into_br(src);
+        if let Some(ex) = stream_raw_regex_seq(
+            re,
+            &name,
+            term,
+            RAW_REGEX_SEQ_BUF_BYTES,
+            out,
+            &mut emitted,
+            |dst| reader.read(dst),
+        )? {
+            return Ok(ex);
+        }
+    }
+    let last_truthy = (emitted > 0).then_some(true);
+    emit_analyze(
+        o,
+        "jq",
+        &format!("route=regex-raw-stream outputs={emitted}"),
+        t0,
+    );
+    finish_out(out, o.exit_status, emitted, last_truthy)
+}
+
+fn build_jq_bindings(o: &CliOptions) -> Result<(BTreeMap<String, ScalarValue>, Vec<String>), E> {
+    let (named, pos) = resolve_bindings(o)?;
+    let (mut vars, mut nf) = (BTreeMap::new(), Vec::with_capacity(named.len()));
+    for (n, v) in named {
+        nf.push((n.clone().into_boxed_str(), v.clone()));
+        vars.insert(n, v);
+    }
+    vars.insert(
+        "ARGS".into(),
+        ScalarValue::Struct(vec![
+            ("positional".into(), ScalarValue::List(pos)),
+            ("named".into(), ScalarValue::Struct(nf)),
+        ]),
+    );
+    let names = vars.keys().cloned().collect();
+    Ok((vars, names))
+}
+
+fn fast_json_skip_reason(
+    f: F,
+    w: &stury::model::write::WriteOptions,
+    o: &CliOptions,
+) -> Option<&'static str> {
+    let fr = matches!(
+        w.framing,
+        None | Some(stury::model::format::RecordFraming::Newline)
+    );
+    match () {
+        _ if is_table_output(o) => Some("output-format"),
+        _ if !matches!(f, F::Json | F::Ndjson) => Some("output-format"),
+        _ if !w.compact => Some("pretty-output"),
+        _ if w.color => Some("color-output"),
+        _ if w.raw_output || w.join_output || w.nul_terminated => Some("raw-output"),
+        _ if w.sort_keys
+            || w.ascii
+            || o.unbuffered
+            || !fr
+            || o.dups != CliDupsPolicy::Default
+            || !o.redact.is_empty()
+            || o.xml_root.is_some()
+            || o.crlf =>
+        {
+            Some("output-options")
+        }
+        _ => None,
+    }
+}
+
+/// Returns `Ok(true)` for tabular hybrid, `Ok(false)` for single-file NDJSON hybrid, or `Err(why)`.
+fn jq_hybrid_eligibility(
+    o: &CliOptions,
+    c: &CompiledJq,
+    vars: &BTreeMap<String, ScalarValue>,
+    out_f: F,
+    wopts: &stury::model::write::WriteOptions,
+) -> Result<bool, &'static str> {
+    let Some(ref h) = c.hybrid else {
+        return Err(c.hybrid_decline_reason.unwrap_or("non-columnar-op"));
+    };
+    let fp = o.files.first().map(String::as_str);
+    let fmt = o.from.or_else(|| detect_format_from_path(fp));
+    let out_skip = fast_json_skip_reason(out_f, wopts, o);
+    match () {
+        _ if o.stream => Err("stream"),
+        _ if o.null_input => Err("null-input"),
+        _ if o.raw_input => Err("raw-input"),
+        _ if o.slurp => Err("slurp"),
+        _ if !o.with_tables.is_empty() => Err("with-tables"),
+        _ if jq_uses_hooks(&c.program, vars) => Err("runtime-hooks"),
+        _ if jq_uses_inputs(&c.program) => Err("uses-inputs"),
+        _ if h.prefix.iterates_root => Err("iterates-root"),
+        _ if o.files.len() > 1 => Err("multi-file"),
+        _ if out_skip.is_some() => Err(out_skip.unwrap()),
+        _ if fmt.is_some_and(is_table) => Ok(true),
+        _ if o.files.is_empty() => Err("stdin-input"),
+        _ if fmt.is_some_and(|f| f != F::Ndjson) => Err("non-tabular-format"),
+        _ if o.max_depth.is_some() || o.max_nodes.is_some() => Err("parse-limits"),
+        _ if h.residual_tail.is_some() => Err("residual-tail"),
+        _ => Ok(false),
+    }
+}
+
+fn explain_jq(o: &CliOptions, c: &CompiledJq, hybrid_elig: Result<bool, &'static str>) -> bool {
+    if !(o.explain || o.explain_analyze) {
+        return false;
+    }
+    let mut se = io::stderr().lock();
+    let (m, k, w) = match (c.hybrid.is_some(), hybrid_elig) {
+        (true, Ok(_)) => ("hybrid-columnar-prefix", "", ""),
+        (true, Err(w)) => ("jq-vm", " hybrid_skipped=", w),
+        (false, Err(w)) => ("jq-vm", " reason=", w),
+        _ => unreachable!(),
+    };
+    let _ = writeln!(
+        se,
+        "== jq Route ==\nmode={m}{k}{w} instructions={} globals={}",
+        c.program.code.len(),
+        c.program.globals.len()
+    );
+    if hybrid_elig.is_ok()
+        && let Some(ref h) = c.hybrid
+    {
+        let cols: Option<Vec<_>> = (o.files.len() == 1)
+            .then(|| load_table(&o.files[0], o.from, o).ok())
+            .flatten()
+            .map(|t| {
+                t.table_schema()
+                    .columns
+                    .into_iter()
+                    .map(|c| (c.name, c.logical_type))
+                    .collect()
+            });
+        let prev: Vec<_> = h
+            .prefix
+            .referenced_cols
+            .iter()
+            .map(|n| (n.clone(), stury::model::columnar::LogicalType::Int64))
+            .collect();
+        if let Some((p, _, _, _)) = cols
+            .as_deref()
+            .and_then(|cs| h.prefix.build_plan_arena(cs))
+            .or_else(|| h.prefix.build_plan_arena(&prev))
+        {
+            let _ = writeln!(
+                se,
+                "== jq Columnar Prefix ==\n{}",
+                stury::engine::opt::format_plan_tree(&p)
+            );
+        }
+        if let Some(t) = &h.residual_tail {
+            let (i, g) = (t.code.len(), t.globals.len());
+            let _ = writeln!(se, "residual_tail=jq-vm instructions={i} globals={g}");
+        } else {
+            let _ = writeln!(se, "residual_tail=none");
+        }
+    }
+    o.explain && !o.explain_analyze
+}
+
+fn map_jq_query_err(ctx: &str, e: QueryError) -> E {
+    if cancel::is_query_cancelled(&e) {
+        cancel::cancelled_error()
+    } else {
+        E::rt_at(ctx, e)
+    }
+}
+
+pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res {
+    let (flt, lbl) = resolve_filter(o)?;
+    let (out_f, wopts) = build_write_options(o);
+    if let Some(re) = raw_regex_fast_candidate(o, &flt, out_f, &wopts) {
+        if o.explain || o.explain_analyze {
+            let _ = writeln!(io::stderr().lock(), "== jq Route ==\nmode=regex-raw-stream");
+            if o.explain && !o.explain_analyze {
+                return Ok(RunExit::Code(EXIT_OK));
+            }
+        }
+        let mut out = OutWriter::for_options(o)?;
+        return run_jq_raw_regex_fast(o, &re, &wopts, &mut out, Instant::now());
+    }
+    let ex = LazyExecutor::new(o.threads);
+    let (mut vars, mut names) = build_jq_bindings(o)?;
+    let mut eng = make_engine(o);
+    for w in &o.with_tables {
+        let tbl = load_table(&w.path, w.format, o)?;
+        eng = eng.with_table(&w.name, Arc::clone(&tbl));
+        let mut rows = Vec::new();
+        scan_table_to_scalar_rows(
+            tbl.as_ref(),
+            &InlineExecutor,
+            &format!("--with {}", w.name),
+            &mut rows,
+        )?;
+        vars.insert(w.name.clone(), ScalarValue::List(rows));
+        if !names.iter().any(|n| n == &w.name) {
+            names.push(w.name.clone());
+        }
+    }
+    let sp = resolve_library_paths(&o.lib_paths);
+    let c = compile_jq_cli(o, &flt, &lbl, &names, &sp, true)?;
+    let hybrid_elig = jq_hybrid_eligibility(o, &c, &vars, out_f, &wopts);
+    if explain_jq(o, &c, hybrid_elig) {
+        return Ok(RunExit::Code(EXIT_OK));
+    }
+
+    let (mut out, cfg, clock, t0) = (
+        OutWriter::for_options(o)?,
+        jq_cfg(o),
+        MonotonicClock::new(),
+        Instant::now(),
+    );
+    let mut route = "jq-vm";
+    let fast_json = fast_json_skip_reason(out_f, &wopts, o).is_none();
+    if hybrid_elig == Ok(false) && !QuarantineGuard::is_enabled(o) {
+        let fp = Some(o.files[0].as_str());
+        let eff = resolve_opt_for_file(o, project_cfg, fp);
+        if eff
+            .from
+            .or_else(|| detect_format_from_path(fp))
+            .is_none_or(|f| f == F::Ndjson)
+            && let Ok(mut src) = open_input_cli(fp, &eff)
+            && let InputSource::Random {
+                ref reader,
+                ref name,
+                len,
+                ..
+            } = src
+            && eff.max_memory.is_none_or(|m| len < (m as u64) / 2)
+        {
+            let (reader, name) = (Arc::clone(reader), name.clone());
+            if src.detect_format(eff.from, fp) == F::Ndjson
+                && let Ok(tbl) = NdjsonTableSource::from_read_at(reader)
+            {
+                let est = tbl.row_count_hint().unwrap_or(0) as u64;
+                let he = make_engine(o).with_primary(Arc::new(tbl));
+                match he.try_query_jq_table_hybrid_into_json(
+                    &c,
+                    cfg,
+                    ex.select(Some(len)),
+                    cancel::token(),
+                    &clock,
+                    &mut out,
+                ) {
+                    Ok(Some(oc)) => {
+                        if !oc.broken_pipe {
+                            let d = format!(
+                                "route=hybrid-columnar-prefix inputs={} outputs={}",
+                                est.max(oc.emitted),
+                                oc.emitted
+                            );
+                            emit_analyze(o, "jq", &d, t0);
+                        }
+                        if let Some(ex) = map_jq_out(&oc, &mut out)? {
+                            return Ok(ex);
+                        }
+                        return out
+                            .flush_final()
+                            .map(|()| RunExit::Code(oc.exit_code as u8))
+                            .or_else(|e| map_write_err(WriteError::Io(e)));
+                    }
+                    Ok(None)
+                    | Err(QueryError::Engine(EngineError::Source(_) | EngineError::OutOfMemory)) => {
+                        route = "jq-vm-fallback"
+                    }
+                    Err(e) => {
+                        let _ = out.flush_final();
+                        return Err(map_jq_query_err(&name, e));
+                    }
+                }
+            }
+        }
+    }
+
+    let uses_in = jq_uses_inputs(&c.program);
+    let mut r = JqRunner::new(o, eng, c, vars, sp, out_f, wopts)?;
+    if o.null_input && !uses_in {
+        if let (Some(ex), _) =
+            r.run_one_owned(|_| (ValueHandle::NULL, Vec::new()), None, &mut out)?
+        {
+            return Ok(ex);
+        }
+    } else if uses_in {
+        if let Some(ex) = r.run_with_lazy_inputs(o, &ex, project_cfg, &mut out)? {
+            return Ok(ex);
+        }
+    } else if let Some(ex) = drive_inputs(o, &ex, None, false, project_cfg, |it, ctx| match it {
+        Item::Json(s, t) => r.run_one_tape(s, t, Some(ctx), &mut out),
+        Item::Table(tbl) => {
+            if hybrid_elig == Ok(true)
+                || (r.c.hybrid.is_none()
+                    && fast_json
+                    && o.with_tables.is_empty()
+                    && !jq_uses_hooks(&r.c.program, &r.vars))
+            {
+                let est = tbl.row_count_hint().unwrap_or(0) as u64;
+                let te = make_engine(o).with_primary(Arc::clone(&tbl));
+                let oc = te
+                    .query_jq_table_into_json(
+                        &r.c,
+                        r.cfg,
+                        ex.select(None),
+                        cancel::token(),
+                        &r.clock,
+                        &mut out,
+                    )
+                    .map_err(|e| map_jq_query_err(ctx.0, e))?;
+                if oc.used_hybrid_prefix {
+                    route = "hybrid-columnar-prefix";
+                }
+                r.doc_idx += est.max(oc.emitted) as i64;
+                r.emitted += oc.emitted;
+                if oc.last_truthy.is_some() {
+                    r.last_truthy = oc.last_truthy;
+                }
+                return map_jq_out(&oc, &mut out);
+            }
+            let mut rows = Vec::new();
+            scan_table_to_scalar_rows(tbl.as_ref(), ex.select(None), ctx.0, &mut rows)?;
+            for (ri, row) in rows.iter().enumerate() {
+                if let Some(ex) =
+                    r.run_one_scalar(row, Some(DocCtx(ctx.0, ctx.1, ri as i64 + 1)), &mut out)?
+                {
+                    return Ok(Some(ex));
+                }
+            }
+            Ok(None)
+        }
+        Item::Doc(raw, f) => {
+            let mut idx = 0i64;
+            let eff = resolve_opt_for_file(o, project_cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
+            let ro = read_opts_from_cli(&eff);
+            for_each_doc(raw, f, ctx.0, &ro, |t| {
+                idx += 1;
+                if matches!(
+                    t.nodes().first().and_then(|n| n.kind()),
+                    Some(stury::model::NodeKind::Document | stury::model::NodeKind::Element)
+                ) {
+                    return r.run_one_scalar(
+                        &t.to_scalar(0),
+                        Some(DocCtx(ctx.0, ctx.1, idx)),
+                        &mut out,
+                    );
+                }
+                r.run_one_tape(t.src(), t, Some(DocCtx(ctx.0, ctx.1, idx)), &mut out)
+            })
+        }
+        Item::Scalar(sc) => r.run_one_scalar(&sc, Some(ctx), &mut out),
+        Item::Raw(s) => r
+            .run_one_owned(
+                |st| (st.alloc_owned_str(s.as_bytes()), Vec::new()),
+                Some(ctx),
+                &mut out,
+            )
+            .map(|(e, _)| e),
+    })? {
+        return Ok(ex);
+    }
+    if let Err(e) = r.fmt.finish(&mut out) {
+        return map_write_err(e);
+    }
+    emit_analyze(
+        o,
+        "jq",
+        &format!("route={route} inputs={} outputs={}", r.doc_idx, r.emitted),
+        t0,
+    );
+    finish_out(&mut out, o.exit_status, r.emitted, r.last_truthy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_select_test_parser_and_flags() {
+        assert_eq!(
+            parse_raw_select_test(r#"select(test("foo"))"#),
+            Some(("foo".into(), String::new()))
+        );
+        assert_eq!(
+            parse_raw_select_test(r#". | select(test("foo"; "i"))"#),
+            Some(("foo".into(), "i".into()))
+        );
+        assert_eq!(
+            parse_raw_select_test(r#"select(test("a;b"; null))"#),
+            Some(("a;b".into(), String::new()))
+        );
+        // Must decline unsupported flags, invalid regex, interpolation, and non-matching filters.
+        assert!(try_compile_raw_select_test(r#"select(test("foo"; "n"))"#).is_none());
+        assert!(try_compile_raw_select_test(r#"select(test("foo"; "z"))"#).is_none());
+        assert!(try_compile_raw_select_test(r#"select(test("[unclosed"))"#).is_none());
+        assert!(try_compile_raw_select_test(r#"select(test("\(.x)"))"#).is_none());
+        assert!(try_compile_raw_select_test(r#"select(test("foo")) | length"#).is_none());
+    }
+
+    #[test]
+    fn scan_raw_chunk_lines_crlf_empty_and_utf8_parity() {
+        let re_end = try_compile_raw_select_test(r#"select(test("foo$"))"#).unwrap();
+        let mut sc = re_end.new_scratch();
+        let mut out = Vec::new();
+        scan_raw_chunk_lines::<core::convert::Infallible>(
+            &re_end,
+            b"foo\r\nbar\r\nfoo\n",
+            &mut sc,
+            |l| {
+                out.push(l.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, vec![b"foo".to_vec(), b"foo".to_vec()]);
+
+        let re_empty = try_compile_raw_select_test(r#"select(test("^$"))"#).unwrap();
+        out.clear();
+        scan_raw_chunk_lines::<core::convert::Infallible>(&re_empty, b"\n\r\na\n", &mut sc, |l| {
+            out.push(l.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, vec![b"".to_vec(), b"".to_vec()]);
+
+        let re_rep = try_compile_raw_select_test(r#"select(test("\uFFFD"))"#).unwrap();
+        out.clear();
+        scan_raw_chunk_lines::<core::convert::Infallible>(
+            &re_rep,
+            b"ok\nbad\xFFline\n",
+            &mut sc,
+            |l| {
+                out.push(l.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, vec!["bad\u{FFFD}line".as_bytes().to_vec()]);
+    }
+
+    #[test]
+    fn raw_regex_fast_declines_raw_output0() {
+        let o = CliOptions {
+            raw_input: true,
+            raw_output: true,
+            raw_output0: true,
+            ..Default::default()
+        };
+        let (out_f, wopts) = build_write_options(&o);
+        assert!(wopts.nul_terminated);
+        assert!(
+            raw_regex_fast_candidate(&o, r#"select(test("foo"))"#, out_f, &wopts).is_none(),
+            "--raw-output0 must decline regex fast path so NUL bytes are rejected with exit 5"
+        );
+    }
+
+    #[test]
+    fn parallel_raw_regex_join_output_counts_empty_matches_for_exit_status() {
+        let dir = env::temp_dir().join(format!(
+            "stury_p0_2_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty_lines.txt");
+        let mut data = Vec::with_capacity(CompiledRegex::READ_AT_CHUNK_BYTES * 3);
+        while data.len() < CompiledRegex::READ_AT_CHUNK_BYTES * 3 {
+            data.extend_from_slice(b"nonempty\n\n");
+        }
+        std::fs::write(&path, &data).unwrap();
+
+        let o = CliOptions {
+            raw_input: true,
+            raw_output: true,
+            join_output: true,
+            exit_status: true,
+            threads: Some(4),
+            files: vec![path.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let (out_f, wopts) = build_write_options(&o);
+        let re = raw_regex_fast_candidate(&o, r#"select(test("^$"))"#, out_f, &wopts).unwrap();
+        let mut out = OutWriter::for_options(&o).unwrap();
+        let res = run_jq_raw_regex_fast(&o, &re, &wopts, &mut out, Instant::now()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            res,
+            RunExit::Code(EXIT_OK),
+            "-Rj -e select(test(\"^$\")) must count empty-line matches and exit 0"
+        );
+    }
+
+    #[test]
+    fn reusable_vm_store_invalidates_after_oversized_chunk_and_reuses_normal() {
+        let c = stury::lang::jq::compile_jq_with_options(".a + \"_suffix\"", &Default::default())
+            .unwrap();
+        let mut sess = JqSession::from_owned(Arc::new(c.program));
+        let mut rstore = ReusableVmStore::new();
+        let src = br#"{"a":"hello_world_long_string"}"#;
+        let tape = fjson::build(src).unwrap();
+        // Normal doc reuses watermark across rows.
+        let (mut st, h) = rstore.bind_tape(&mut sess, src, &tape);
+        let _ = st.alloc_owned_str(b"row_scratch_payload_1234567890");
+        assert!(h.as_tree_node().is_some());
+        rstore.unbind_tape(&mut sess, st, src.len());
+        assert!(rstore.wm.is_some());
+
+        // Oversized (> 1 GiB) chunk invalidates watermark and installs fresh store so
+        // active_scratch_id can never go OOB on the next row.
+        let (mut st2, _) = rstore.bind_tape(&mut sess, src, &tape);
+        let _ = st2.alloc_owned_str(b"row_scratch_payload_1234567890");
+        rstore.unbind_tape(&mut sess, st2, MAX_VM_CHUNK_BYTES + 1);
+        assert!(rstore.wm.is_none());
+
+        // Next row prepares cleanly and allocates/flushes scratch without panicking.
+        let mut st3 = rstore.take_prepared(&mut sess);
+        let s = st3.alloc_owned_str(b"next_row_after_oversized_doc");
+        st3.flush_active_scratch();
+        assert_eq!(st3.str_bytes(&s), b"next_row_after_oversized_doc");
+        rstore.put(st3);
+    }
+
+    #[test]
+    fn lazy_reduce_and_foreach_inputs_stream_bounded_memory_parity() {
+        let dir = env::temp_dir().join(format!(
+            "stury_p0_1b_lazy_inputs_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pad = "p".repeat(256);
+        let rows: usize = 16_000; // ~4.5 MiB NDJSON, 8x larger than the 512 KiB --max-memory cap
+        let mut expected_sum = 0i64;
+        let mut ndjson = String::with_capacity(rows * 290);
+        for i in 0..rows {
+            let n = (i % 97) as i64;
+            expected_sum += n;
+            use std::fmt::Write as _;
+            let _ = writeln!(ndjson, "{{\"id\":{i},\"n\":{n},\"pad\":\"{pad}\"}}");
+        }
+        assert!(ndjson.len() > 4 * 1024 * 1024);
+        let nd_path = dir.join("stream.ndjson");
+        std::fs::write(&nd_path, &ndjson).unwrap();
+
+        // 1. `stury -n --jq 'reduce inputs as $x (0; . + $x.n)'` on 4.5 MiB NDJSON with 512 KiB cap.
+        let out_reduce = dir.join("reduce.out");
+        let o_reduce = CliOptions {
+            null_input: true,
+            compact: true,
+            max_memory: Some(512 * 1024),
+            filter: Some("reduce inputs as $x (0; . + $x.n)".into()),
+            files: vec![nd_path.to_string_lossy().into_owned()],
+            output_file: Some(out_reduce.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_jq(&o_reduce, None).unwrap(),
+            RunExit::Code(EXIT_OK),
+            "lazy reduce inputs must succeed under 512 KiB --max-memory on 4.5 MiB NDJSON"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out_reduce).unwrap(),
+            format!("{expected_sum}\n")
+        );
+
+        // 2. `stury -n --jq 'foreach inputs as $x (0; . + $x.n; .)'` on the same 4.5 MiB NDJSON.
+        let out_foreach = dir.join("foreach.out");
+        let o_foreach = CliOptions {
+            null_input: true,
+            compact: true,
+            max_memory: Some(512 * 1024),
+            filter: Some("foreach inputs as $x (0; . + $x.n; .)".into()),
+            files: vec![nd_path.to_string_lossy().into_owned()],
+            output_file: Some(out_foreach.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_jq(&o_foreach, None).unwrap(),
+            RunExit::Code(EXIT_OK),
+            "lazy foreach inputs must succeed under 512 KiB --max-memory on 4.5 MiB NDJSON"
+        );
+        let fe_text = std::fs::read_to_string(&out_foreach).unwrap();
+        let fe_lines: Vec<&str> = fe_text.lines().collect();
+        assert_eq!(fe_lines.len(), rows);
+        assert_eq!(
+            fe_lines.last().copied(),
+            Some(expected_sum.to_string().as_str())
+        );
+
+        // 3. Multi-document `.json` stream (including primitives & chunk-boundary crossings) under
+        //    512 KiB --max-memory cap.
+        let json_path = dir.join("stream.json");
+        std::fs::write(&json_path, &ndjson).unwrap();
+        let out_json = dir.join("reduce_json.out");
+        let o_json = CliOptions {
+            null_input: true,
+            compact: true,
+            max_memory: Some(512 * 1024),
+            filter: Some("reduce inputs as $x (0; . + $x.n)".into()),
+            files: vec![json_path.to_string_lossy().into_owned()],
+            output_file: Some(out_json.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_jq(&o_json, None).unwrap(),
+            RunExit::Code(EXIT_OK),
+            "lazy reduce inputs must succeed under 512 KiB --max-memory on 4.5 MiB multi-doc JSON"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out_json).unwrap(),
+            format!("{expected_sum}\n")
+        );
+
+        // 4. Chunk-boundary primitive numbers (`F::Json` > 64 KiB of bare integers).
+        let mut num_stream = String::with_capacity(140_000);
+        let mut num_sum = 0i64;
+        for i in 1..=20_000i64 {
+            use std::fmt::Write as _;
+            let _ = writeln!(num_stream, "{i}");
+            num_sum += i;
+        }
+        let num_path = dir.join("nums.json");
+        std::fs::write(&num_path, &num_stream).unwrap();
+        let out_nums = dir.join("nums.out");
+        let o_nums = CliOptions {
+            null_input: true,
+            compact: true,
+            max_memory: Some(128 * 1024),
+            filter: Some("reduce inputs as $x (0; . + $x)".into()),
+            files: vec![num_path.to_string_lossy().into_owned()],
+            output_file: Some(out_nums.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(run_jq(&o_nums, None).unwrap(), RunExit::Code(EXIT_OK));
+        assert_eq!(
+            std::fs::read_to_string(&out_nums).unwrap(),
+            format!("{num_sum}\n")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

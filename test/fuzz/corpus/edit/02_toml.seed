@@ -1,4 +1,0 @@
- p# cfg
-[srv]
-host = "a"
-port = 80

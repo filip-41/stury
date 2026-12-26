@@ -1,8 +1,0 @@
-id: 7
-name: ada
-active: true
-tags: [x, y]
-child:
-  key: k
-  count: 2
-  ok: true

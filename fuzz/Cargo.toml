@@ -1,0 +1,189 @@
+[package]
+name = "stury-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+serde = { version = "1", features = ["derive"] }
+
+[dependencies.stury]
+path = ".."
+default-features = false
+features = ["std", "cst", "fmt-json", "fmt-csv", "fmt-parquet", "fmt-arrow", "fmt-sheet", "fmt-yaml", "fmt-xml", "fmt-html", "fmt-config", "fmt-binary", "fmt-sty", "dbsty", "query-nav", "query-peg", "query-core", "schema", "io-gzip", "io-zstd", "derive", "serde"]
+
+[[bin]]
+name = "json_parallel"
+path = "fuzz_targets/json_parallel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_stream_and_skip"
+path = "fuzz_targets/json_stream_and_skip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csv_parse"
+path = "fuzz_targets/csv_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parquet_parse"
+path = "fuzz_targets/parquet_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cst_roundtrip_and_edit"
+path = "fuzz_targets/cst_roundtrip_and_edit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ndjson_project"
+path = "fuzz_targets/ndjson_project.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nav_parse"
+path = "fuzz_targets/nav_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hash_join"
+path = "fuzz_targets/hash_join.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_parse"
+path = "fuzz_targets/sql_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peg_parse"
+path = "fuzz_targets/peg_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jq_parse"
+path = "fuzz_targets/jq_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sq_parse"
+path = "fuzz_targets/sq_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_and_escape"
+path = "fuzz_targets/write_and_escape.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sheet_zip_formula"
+path = "fuzz_targets/fuzz_sheet_zip_formula.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff_merge"
+path = "fuzz_targets/fuzz_diff_merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_html_parse_rewrite"
+path = "fuzz_targets/fuzz_html_parse_rewrite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config_cst_edit"
+path = "fuzz_targets/fuzz_config_cst_edit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_writers_transcode"
+path = "fuzz_targets/fuzz_writers_transcode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_binary_arrow"
+path = "fuzz_targets/fuzz_binary_arrow.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sty"
+path = "fuzz_targets/fuzz_sty.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dbsty"
+path = "fuzz_targets/fuzz_dbsty.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_compress"
+path = "fuzz_targets/fuzz_compress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cursor_serde"
+path = "fuzz_targets/fuzz_cursor_serde.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_schema"
+path = "fuzz_targets/fuzz_schema.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

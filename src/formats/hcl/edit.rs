@@ -1,0 +1,240 @@
+//! HCL2 byte-preserving CST edit driver (`CstEditDriver`) with heredoc preservation,
+//! line-comment newline equivalence, and scoped `=` alignment policies (`no_std + alloc`,
+//! `#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+
+use alloc::{vec, vec::Vec};
+
+use crate::model::TreeTape;
+use crate::model::cst::driver::{
+    CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, Position,
+    ValueSpec, impl_path_cst_adapter,
+};
+use crate::model::cst::editor::{BatchEditor, TapeProvenance};
+use crate::model::cst::helpers::{
+    build_flow_array, build_flow_object, check_depth_limit, delete_flow_or_block, ensure_node_nl,
+    ensure_slot_nl, flow_outer_trivia, has_nl, insert_body_kv, mutate_hash_comment,
+    node_outer_trivia, node_parent_and_slot, prepare_flow_insert, reorder_flow_container,
+    replace_raw_node_tok, replace_single_token, resolve_flow_index_val, slot_idx_where, synth_tok,
+    validate_assign_raw_probe,
+};
+use crate::model::cst::layout::{DelimitedFlow, EditError as EE, EditError};
+use crate::model::cst::source::SourceBuf;
+use crate::model::cst::tree::{
+    ChildId, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece, node_flags as NF,
+    token_flags as TF,
+};
+use crate::model::cst::trivia::{CommentPolicy, detect_newline_style, leading_indent_bytes};
+use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
+use crate::model::facts::TreeFacts;
+
+use super::parse::{parse_hcl_cst, validate};
+use super::project::{
+    attr_name_token, attr_value_node, block_type_and_labels, decode_hcl_key_cow, member_key_token,
+    member_value_node, project_hcl_tape,
+};
+use super::scalar::{format_hcl_scalar, is_hcl_ident, write_hcl_quoted_string};
+use super::{SK_ATTR, SK_BLOCK, SK_BLOCK_SEG, SK_EXPR, SK_HEREDOC};
+
+macro_rules! blk { ($($i:item)*) => { $($i)* }; }
+
+/// Equals-sign alignment policy applied when inserting attributes into an HCL2 body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HclAlignmentPolicy {
+    /// Surgical default: pad the newly inserted attribute's `=` to match neighboring attributes
+    /// when its key fits, leaving every sibling line byte-identical.
+    #[default]
+    MinimalDiff,
+    /// Re-pad `=` tokens strictly within the single modified contiguous attribute group (matching
+    /// `terraform fmt`), keeping all other attribute groups and blocks byte-identical.
+    CanonicalGroupFmt,
+}
+
+/// HCL2 CST adapter providing byte-preserving CST editing, heredoc preservation, and alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HclCstAdapter {
+    alignment: HclAlignmentPolicy,
+}
+
+impl_path_cst_adapter!(HclCstAdapter, |_, tree, cur, step| resolve_step_ro(
+    tree, cur, step
+));
+
+impl HclCstAdapter {
+    blk! {
+        /// Creates an adapter using `alignment`.
+        #[inline] #[must_use] pub const fn new(alignment: HclAlignmentPolicy) -> Self { Self { alignment } }
+        /// Returns the configured [`HclAlignmentPolicy`].
+        #[inline] #[must_use] pub const fn alignment(self) -> HclAlignmentPolicy { self.alignment }
+    }
+}
+
+impl CstEditDriver for HclCstAdapter {
+    blk! {
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> { parse_hcl_cst(src) }
+        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> { validate(bytes) }
+        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { project_hcl_tape(tree) }
+        fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> { Some(tree.root()) }
+        fn resolve_step(&self, tree: &mut CstTree, cur: NodeId, step: EditStep<'_>) -> Result<NodeId, EE> { resolve_step_ro(tree, cur, step) }
+        fn block_to_flow(&self, _: &mut CstTree, _: ChildId) -> Result<(), EE> { Ok(()) }
+        fn reorder(&self, tree: &mut CstTree, c: ChildId, order: &[usize]) -> Result<(), EE> { reorder_flow_container(tree, c, order) }
+        fn set_fact(&self, tree: &mut CstTree, t: ChildId, f: FactEdit) -> Result<(), EE> { let n = t.as_node().ok_or(EE::InvalidTarget)?; match f { FactEdit::HeadComment(s) => mutate_comment(tree, n, true, Some(&s)), FactEdit::InlineComment(s) => mutate_comment(tree, n, false, Some(&s)), _ => Err(EE::UnspellableValue) } }
+        fn delete_fact(&self, tree: &mut CstTree, t: ChildId, s: FactSelector) -> Result<(), EE> { let n = t.as_node().ok_or(EE::InvalidTarget)?; match s { FactSelector::HeadComment => mutate_comment(tree, n, true, None), FactSelector::InlineComment => mutate_comment(tree, n, false, None), _ => Err(EE::InvalidTarget) } }
+        fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EE> { let vn = resolve_val(tree, target)?; if let ValueSpec::Raw(raw) = value { return self.replace_raw(tree, ChildId::node(vn)?, &raw); } let ((p, slot), (l, t)) = (node_parent_and_slot(tree, vn)?, node_outer_trivia(tree, vn)); BatchEditor::run(tree, |ed| { let nv = build_val(ed, &value, &l, &t, 0)?; ed.replace_subtree(p, slot, ChildId::node(nv)?); Ok(()) }) }
+        fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EE> { let (vn, sk) = (resolve_val(tree, target)?, validate_raw(raw)?); let (_, t) = node_outer_trivia(tree, vn); let is_hd = raw_ends_hd(sk, raw.as_bytes()); if is_hd { for piece in &t { if piece.kind() == TrK::Newline { break; } else if piece.kind().is_comment() { return Err(EE::LayoutConflict); } } } let nl = (is_hd && !has_nl(&t)).then(|| detect_newline_style(tree, tree.root())); replace_raw_node_tok(tree, vn, sk, raw.as_bytes(), nl) }
+        fn delete(&self, tree: &mut CstTree, target: ChildId, policy: CommentPolicy) -> Result<DeleteOutcome, EE> { let tn = target.as_node().ok_or(EE::InvalidTarget)?; let del = match tree.kind_of(tn).ok_or(EE::InvalidTarget)? { SK_ATTR | SK_BLOCK | SK::MEMBER | SK::ITEM => tn, _ => { let p = tree.parent_of(tn); matches!(tree.kind_of(p), Some(SK_ATTR | SK::MEMBER | SK::ITEM)).then_some(p).ok_or(EE::InvalidTarget)? } }; let (ctr, idx) = node_parent_and_slot(tree, del)?; delete_flow_or_block(tree, ctr, idx, del, &[], policy) }
+        fn rename(&self, tree: &mut CstTree, target: ChildId, new_key: &str) -> Result<(), EE> { let nid = target.as_node().ok_or(EE::InvalidTarget)?; let owner = match tree.kind_of(nid) { Some(SK_ATTR | SK_BLOCK | SK::MEMBER) => nid, _ => { let p = tree.parent_of(nid); matches!(tree.kind_of(p), Some(SK_ATTR | SK::MEMBER)).then_some(p).ok_or(EE::InvalidTarget)? } }; let (parent, ok) = (tree.parent_of(owner), tree.kind_of(owner)); if matches!(ok, Some(SK_ATTR | SK_BLOCK)) { if !is_hcl_ident(new_key) { return Err(EE::BadName); } let arity = (ok == Some(SK_BLOCK)).then(|| block_type_and_labels(tree, owner).map(|(_, l)| l.len())).transpose()?; check_body_unique(tree, parent, new_key, arity, Some(owner))?; let (to, tid) = tree.first_token_with_owner(owner).ok_or(EE::InvalidTarget)?; return BatchEditor::run(tree, |ed| { ed.replace_token_bytes_in(to, tid, new_key.as_bytes().to_vec()); Ok(()) }); } check_obj_unique(tree, parent, new_key, Some(owner))?; let tid = tree.first_token(owner).ok_or(EE::InvalidTarget)?; let old = *tree.token(tid).ok_or(EE::InvalidTarget)?; let (nk, nf, b) = if old.token_kind() == TK::IDENT && is_hcl_ident(new_key) { (TK::IDENT, 0, new_key.as_bytes().to_vec()) } else { let mut v = Vec::new(); write_hcl_quoted_string(new_key.as_bytes(), false, true, &mut v); (TK::STRING, TF::DOUBLE_QUOTED, v) }; BatchEditor::run(tree, |ed| replace_single_token(ed, owner, 0, tid, nk, nf, b, None)) }
+    }
+
+    fn insert(
+        &self,
+        tree: &mut CstTree,
+        container: ChildId,
+        pos: Position,
+        spec: InsertSpec,
+    ) -> Result<NodeId, EE> {
+        let (c, nl) = (
+            container.as_node().ok_or(EE::InvalidTarget)?,
+            detect_newline_style(tree, tree.root()),
+        );
+        let ck = tree.kind_of(c).ok_or(EE::InvalidTarget)?;
+        if matches!(ck, SK::ROOT | SK_BLOCK) {
+            let InsertSpec::Member { key, value } = spec else {
+                return Err(EE::InvalidTarget);
+            };
+            if !is_hcl_ident(&key) {
+                return Err(EE::BadName);
+            }
+            check_body_unique(tree, c, &key, None, None)?;
+            let kids = tree.children_of(c);
+            let slots = slot_idx_where(tree, c, |k| matches!(k, SK_ATTR | SK_BLOCK));
+            let first = if ck == SK::ROOT {
+                0
+            } else {
+                kids.iter()
+                    .position(|x| x.as_token().is_some_and(|t| tree.token_bytes(t) == b"{"))
+                    .map_or(0, |p| p + 1)
+            };
+            let (end, ind) = (kids.len().saturating_sub(1), detect_body_indent(tree, c));
+            let attr = insert_body_kv(
+                tree,
+                c,
+                (&slots, first, end),
+                pos,
+                ck == SK::ROOT,
+                (&ind, nl),
+                |ed, ins, lead| {
+                    let pre_eq = adj_attr_group(ed.tree(), c, ins)
+                        .iter()
+                        .map(|&a| attr_eq_col(ed.tree(), a))
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_sub(key.len())
+                        .max(1);
+                    let (pad, sp, vnl) = (
+                        ed.make_synth_trivia(TrK::Space, &vec![b' '; pre_eq])?,
+                        ed.sp()?,
+                        ed.nl(nl)?,
+                    );
+                    let (kt, eq, vn) = (
+                        synth_tok(ed, TK::IDENT, 0, key.as_bytes(), &lead, &[pad])?,
+                        synth_tok(ed, TK::PUNCT, 0, b"=", &[], &[sp])?,
+                        build_val(ed, &value, &[], &[vnl], 0)?,
+                    );
+                    Ok(ed.alloc_synth_node(SK_ATTR, 0, 0, &[kt, eq, ChildId::node(vn)?])?)
+                },
+            )?;
+            if self.alignment == HclAlignmentPolicy::CanonicalGroupFmt {
+                realign_group(tree, c, attr)?;
+            }
+            return Ok(attr);
+        }
+        if !matches!(ck, SK::OBJECT | SK::ARRAY) {
+            return Err(EE::InvalidTarget);
+        }
+        if let (SK::OBJECT, InsertSpec::Member { key, .. }) = (ck, &spec) {
+            check_obj_unique(tree, c, key, None)?;
+        }
+        let (ins, multi, ind, slots) = prepare_flow_insert(tree, c, pos, true)?;
+        let prev_slot = (ins > 1).then_some(ins - 1);
+        let prev_hd = prev_slot
+            .and_then(|s| tree.child_node(c, s))
+            .is_some_and(|n| node_ends_hd(tree, n));
+        let has_next = slots.iter().any(|&s| s >= ins);
+        BatchEditor::run(tree, |ed| {
+            let (l, t) = flow_outer_trivia(ed, multi || prev_hd, &ind, nl)?;
+            let nn = match (ck, spec) {
+                (SK::OBJECT, InsertSpec::Member { key, value }) => {
+                    let ((ktk, ktf, kb), s1, s2) = (fmt_obj_key(&key), ed.sp()?, ed.sp()?);
+                    let (kt, eq, vn) = (
+                        synth_tok(ed, ktk, ktf, &kb, &l, &[s1])?,
+                        synth_tok(ed, TK::PUNCT, 0, b"=", &[], &[s2])?,
+                        build_val(ed, &value, &[], &t, 0)?,
+                    );
+                    ed.alloc_synth_node(SK::MEMBER, NF::FLOW, 0, &[kt, eq, ChildId::node(vn)?])?
+                }
+                (SK::ARRAY, InsertSpec::Item(value)) => {
+                    let vn = build_val(ed, &value, &l, &t, 0)?;
+                    ed.alloc_synth_node(SK::ITEM, NF::FLOW, 0, &[ChildId::node(vn)?])?
+                }
+                _ => return Err(EE::InvalidTarget),
+            };
+            let new_hd = node_ends_hd(ed.tree(), nn);
+            if prev_hd || new_hd {
+                if new_hd {
+                    ensure_node_nl(ed, nn, nl)?;
+                }
+                if let Some(ps) = prev_slot {
+                    let pn = ed.tree().child_node(c, ps).ok_or(EE::InvalidTarget)?;
+                    ensure_slot_nl(ed, c, ps, nl)?;
+                    if ck == SK::ARRAY
+                        && !ed.tree().last_token(pn).is_some_and(|x| {
+                            ed.tree().is_tok_kind(x, TK::PUNCT) && ed.tree().token_bytes(x) == b","
+                        })
+                    {
+                        let cnl = ed.nl(nl)?;
+                        let cm = synth_tok(ed, TK::PUNCT, 0, b",", &[], &[cnl])?;
+                        ed.push_child(pn, cm);
+                    }
+                }
+                if has_next && ck == SK::ARRAY {
+                    let tr = if !new_hd && let Some((o, tid)) = ed.tree().last_token_with_owner(nn)
+                    {
+                        let tr = ed.tree().trailing_trivia(tid).to_vec();
+                        ed.set_trail(o, tid, Vec::new());
+                        tr
+                    } else {
+                        vec![ed.nl(nl)?]
+                    };
+                    let cm = synth_tok(ed, TK::PUNCT, 0, b",", &[], &tr)?;
+                    ed.push_child(nn, cm);
+                }
+                ed.insert_child(c, ins, ChildId::node(nn)?);
+            } else {
+                DelimitedFlow::insert_item(ed, c, ins, nn, true)?;
+            }
+            Ok(nn)
+        })
+    }
+}
+
+blk! {
+    fn nth_blk_seg(t: &CstTree, b: NodeId, i: usize) -> Option<NodeId> { t.children_of(b).iter().filter_map(|c| c.as_node().filter(|&n| t.kind_of(n) == Some(SK_BLOCK_SEG))).nth(i) }
+    fn resolve_val(t: &CstTree, c: ChildId) -> Result<NodeId, EE> { let n = c.as_node().ok_or(EE::InvalidTarget)?; match t.kind_of(n) { Some(SK::SCALAR | SK::ARRAY | SK::OBJECT | SK_HEREDOC | SK_EXPR) => Ok(n), Some(SK_ATTR) => attr_value_node(t, n).ok_or(EE::InvalidTarget), Some(SK::MEMBER | SK::ITEM) => member_value_node(t, n).ok_or(EE::InvalidTarget), _ => Err(EE::InvalidTarget) } }
+    fn has_blank_before(t: &CstTree, a: NodeId) -> bool { t.first_token(a).is_some_and(|f| has_nl(t.leading_trivia(f))) }
+    fn fmt_obj_key(k: &str) -> (TK, u8, Vec<u8>) { if is_hcl_ident(k) { (TK::IDENT, 0, k.as_bytes().to_vec()) } else { let mut b = Vec::new(); write_hcl_quoted_string(k.as_bytes(), false, true, &mut b); (TK::STRING, TF::DOUBLE_QUOTED, b) } }
+    fn attr_eq_col(t: &CstTree, a: NodeId) -> usize { attr_name_token(t, a).map_or(0, |kt| t.token_bytes(kt).len() + t.trailing_trivia(kt).iter().filter(|p| p.kind().is_horizontal_ws()).map(|p| p.len() as usize).sum::<usize>()) }
+    fn validate_raw(raw: &str) -> Result<SK, EE> { let mut probe = Vec::with_capacity(raw.len() + 7); probe.extend_from_slice(b"__k = "); probe.extend_from_slice(raw.as_bytes()); probe.push(b'\n'); let tree = parse_hcl_cst(SourceBuf::from_utf8(probe)?)?; let val = validate_assign_raw_probe(&tree, SK_ATTR, attr_value_node)?; if tree.last_token(val).is_some_and(|t| tree.trailing_trivia(t).iter().any(|p| p.kind() == TrK::LineComment)) { return Err(EE::SyntaxError); } Ok(if tree.kind_of(val) == Some(SK_HEREDOC) { SK_HEREDOC } else { SK_EXPR }) }
+    fn check_body_unique(tree: &CstTree, body: NodeId, name: &str, arity: Option<usize>, skip: Option<NodeId>) -> Result<(), EE> { for &c in tree.children_of(body) { let Some(n) = c.as_node().filter(|&x| Some(x) != skip) else { continue }; match tree.kind_of(n) { Some(SK_ATTR) if attr_name_token(tree, n).is_some_and(|kt| tree.token_bytes(kt) == name.as_bytes()) => return Err(EE::BadName), Some(SK_BLOCK) if block_type_and_labels(tree, n).is_ok_and(|(bt, ls)| bt == name && arity != Some(ls.len())) => return Err(EE::BadName), _ => {} } } Ok(()) }
+    fn check_obj_unique(tree: &CstTree, obj: NodeId, key: &str, skip: Option<NodeId>) -> Result<(), EE> { for &c in tree.children_of(obj) { if let Some(m) = c.as_node().filter(|&n| Some(n) != skip && tree.kind_of(n) == Some(SK::MEMBER)) && let Some(kt) = member_key_token(tree, m) && decode_hcl_key_cow(tree, kt)? == key { return Err(EE::BadName); } } Ok(()) }
+    fn raw_ends_hd(sk: SK, b: &[u8]) -> bool { sk == SK_HEREDOC || (sk == SK_EXPR && b.len() >= 5 && !matches!(b[b.len() - 1], b'\n' | b')' | b']' | b'}' | b'"') && b.windows(2).any(|w| w == b"<<") && b.iter().rposition(|&c| c == b'\n').is_some_and(|nl| core::str::from_utf8(&b[nl + 1..]).is_ok_and(|s| is_hcl_ident(s.trim_matches([' ', '\t']))))) }
+    fn node_ends_hd(tree: &CstTree, nid: NodeId) -> bool { let vn = match tree.kind_of(nid) { Some(SK_ATTR) => attr_value_node(tree, nid), Some(SK::MEMBER | SK::ITEM) => member_value_node(tree, nid), _ => Some(nid) }; vn.and_then(|n| Some((tree.kind_of(n)?, tree.first_token(n)?))).is_some_and(|(sk, tid)| raw_ends_hd(sk, tree.token_bytes(tid))) }
+    fn mutate_comment(tree: &mut CstTree, raw: NodeId, head: bool, text: Option<&str>) -> Result<(), EE> { if tree.kind_of(raw) == Some(SK_BLOCK_SEG) { return Err(EE::InvalidTarget); } let nid = match tree.kind_of(raw) { Some(SK::SCALAR | SK::ARRAY | SK::OBJECT | SK_HEREDOC | SK_EXPR) if matches!(tree.kind_of(tree.parent_of(raw)), Some(SK_ATTR | SK::MEMBER | SK::ITEM)) => tree.parent_of(raw), _ => raw }; if !head && text.is_some() && node_ends_hd(tree, nid) { return Err(EE::LayoutConflict); } else if !head && text.is_some_and(|t| t.contains(['\n', '\r'])) { return Err(EE::UnspellableValue); } mutate_hash_comment(tree, nid, nid, head, text, true) }
+    fn block_hdr_info(tree: &CstTree, blk: NodeId, want: usize) -> (Option<TokenId>, usize) { let (mut found, mut count) = (None, 0usize); for &c in tree.children_of(blk) { let tok = if let Some(seg) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_BLOCK_SEG)) { tree.first_token(seg) } else if let Some(t) = c.as_token() { if tree.is_tok_kind(t, TK::PUNCT) && tree.token_bytes(t) == b"{" { break; } Some(t) } else { break; }; if let Some(t) = tok { if count == want { found = Some(t); } count += 1; } } (found, count.saturating_sub(1)) }
+    fn resolve_step_ro(tree: &CstTree, cur: NodeId, step: EditStep<'_>) -> Result<NodeId, EE> { match (tree.kind_of(cur).ok_or(EE::InvalidTarget)?, step) { (SK::ROOT | SK_BLOCK, EditStep::Key(k)) => { for &c in tree.children_of(cur) { if let Some(a) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_ATTR)) && attr_name_token(tree, a).is_some_and(|kt| tree.token_bytes(kt) == k.as_bytes()) { return attr_value_node(tree, a).ok_or(EE::InvalidTarget); } } for &c in tree.children_of(cur) { if let Some(b) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_BLOCK)) && let (Some(bt), nlbl) = block_hdr_info(tree, b, 0) && tree.token_bytes(bt) == k.as_bytes() { return if nlbl == 0 { Ok(b) } else { nth_blk_seg(tree, b, 0).ok_or(EE::InvalidTarget) }; } } Err(EE::NotFound) } (SK_BLOCK_SEG, EditStep::Key(k)) => { let (seg, anc) = (tree.node(cur).ok_or(EE::InvalidTarget)?.meta as usize, tree.parent_of(cur)); let wbt = tree.token_bytes(block_hdr_info(tree, anc, 0).0.ok_or(EE::InvalidTarget)?); let albls: Vec<_> = (0..seg).map(|i| decode_hcl_key_cow(tree, block_hdr_info(tree, anc, i + 1).0.ok_or(EE::InvalidTarget)?)).collect::<Result<_, _>>()?; for &c in tree.children_of(tree.parent_of(anc)) { let Some(b) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_BLOCK)) else { continue }; let (Some(st), nlbl) = block_hdr_info(tree, b, seg + 1) else { continue }; if decode_hcl_key_cow(tree, st).ok().as_deref() == Some(k) && block_hdr_info(tree, b, 0).0.map(|t| tree.token_bytes(t)) == Some(wbt) && albls.iter().enumerate().all(|(i, w)| block_hdr_info(tree, b, i + 1).0.and_then(|t| decode_hcl_key_cow(tree, t).ok()).as_deref() == Some(w.as_ref())) { return if seg + 1 == nlbl { Ok(b) } else { nth_blk_seg(tree, b, seg + 1).ok_or(EE::InvalidTarget) }; } } Err(EE::NotFound) } (SK_BLOCK, EditStep::Index(i)) => { let sig = block_type_and_labels(tree, cur)?; tree.children_of(tree.parent_of(cur)).iter().filter_map(|c| c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_BLOCK))).filter(|&b| block_type_and_labels(tree, b).ok().as_ref() == Some(&sig)).nth(i).ok_or(EE::NotFound) } (SK::OBJECT, EditStep::Key(k)) => { for &c in tree.children_of(cur) { if let Some(m) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK::MEMBER)) && let Some(kt) = member_key_token(tree, m) && decode_hcl_key_cow(tree, kt)? == k { return member_value_node(tree, m).ok_or(EE::InvalidTarget); } } Err(EE::NotFound) } (SK::ARRAY, EditStep::Index(i)) => resolve_flow_index_val(tree, cur, i, member_value_node), _ => Err(EE::NotFound) } }
+    fn detect_body_indent(tree: &CstTree, body: NodeId) -> Vec<u8> { if let Some(n) = tree.children_of(body).iter().rev().find_map(|c| c.as_node().filter(|&n| matches!(tree.kind_of(n), Some(SK_ATTR | SK_BLOCK)))) { leading_indent_bytes(tree, n) } else if tree.kind_of(body) == Some(SK_BLOCK) { let mut b = leading_indent_bytes(tree, body); b.extend_from_slice(b"  "); b } else { Vec::new() } }
+    fn adj_attr_group(tree: &CstTree, body: NodeId, ins: usize) -> Vec<NodeId> { let (kids, mut g) = (tree.children_of(body), Vec::new()); for &c in kids[..ins].iter().rev() { let Some(n) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_ATTR)) else { break }; g.push(n); if has_blank_before(tree, n) { break; } } g.reverse(); for &c in kids.get(ins..).unwrap_or(&[]) { let Some(n) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_ATTR)) else { break }; if has_blank_before(tree, n) { break; } g.push(n); } g }
+    fn realign_group(tree: &mut CstTree, body: NodeId, anchor: NodeId) -> Result<(), EE> { let ((_, slot), kids) = (node_parent_and_slot(tree, anchor)?, tree.children_of(body)); let (mut lo, mut hi) = (slot, slot + 1); while lo > 0 && kids[lo - 1].as_node().is_some_and(|n| tree.kind_of(n) == Some(SK_ATTR)) && !has_blank_before(tree, kids[lo].as_node().unwrap_or(anchor)) { lo -= 1; } while hi < kids.len() && kids[hi].as_node().is_some_and(|n| tree.kind_of(n) == Some(SK_ATTR)) && !has_blank_before(tree, kids[hi].as_node().unwrap_or(anchor)) { hi += 1; } let attrs: Vec<_> = kids[lo..hi].iter().filter_map(|c| c.as_node()).collect(); let max_k = attrs.iter().filter_map(|&a| attr_name_token(tree, a).map(|t| tree.token_bytes(t).len())).max().unwrap_or(0); if max_k == 0 { return Ok(()); } BatchEditor::run(tree, |ed| { for a in attrs { let Some(kt) = attr_name_token(ed.tree(), a) else { continue }; let (ex, kl) = (ed.tree().trailing_trivia(kt).to_vec(), ed.tree().token_bytes(kt).len()); if let Some(cm) = ex.iter().rposition(|p| p.kind().is_comment()) { let mut kept = ex[..=cm].to_vec(); let used = kl + kept.iter().map(|p| p.len() as usize).sum::<usize>(); kept.push(ed.make_synth_trivia(TrK::Space, &vec![b' '; (max_k + 1).saturating_sub(used).max(1)])?); ed.set_trail(a, kt, kept); } else { let sp = ed.make_synth_trivia(TrK::Space, &vec![b' '; max_k - kl + 1])?; ed.set_trail(a, kt, vec![sp]); } } Ok(()) }) }
+    fn build_val(ed: &mut BatchEditor<'_>, v: &ValueSpec, l: &[TriviaPiece], t: &[TriviaPiece], d: usize) -> Result<NodeId, EE> { check_depth_limit(d, 256)?; match v { ValueSpec::Null | ValueSpec::Bool(_) | ValueSpec::Int(_) | ValueSpec::Float(_) | ValueSpec::String(_) => { let (tk, tf, b) = format_hcl_scalar(v)?; let x = synth_tok(ed, tk, tf, &b, l, t)?; Ok(ed.alloc_synth_node(SK::SCALAR, 0, 0, &[x])?) } ValueSpec::Raw(r) => { let sk = validate_raw(r)?; let mut tr = t.to_vec(); if sk == SK_HEREDOC && !has_nl(&tr) { tr.insert(0, ed.nl(b"\n")?); } let x = synth_tok(ed, TK::SCALAR, 0, r.as_bytes(), l, &tr)?; Ok(ed.alloc_synth_node(sk, 0, 0, &[x])?) } ValueSpec::Array(it) => build_flow_array(ed, it, l, t, |e, x| build_val(e, x, &[], &[], d + 1)), ValueSpec::Object(ms) => build_flow_object(ed, ms, SK::MEMBER, l, t, |e, k, s1| { let (ktk, ktf, kb) = fmt_obj_key(k); synth_tok(e, ktk, ktf, &kb, &[], &[s1]) }, |e, x| build_val(e, x, &[], &[], d + 1)) } }
+}

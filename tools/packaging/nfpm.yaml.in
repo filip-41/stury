@@ -36,8 +36,8 @@ contents:
       mode: 0644
       owner: root
       group: root
-  - src: "@STAGE_DIR@/THIRD_PARTY_NOTICES"
-    dst: "/usr/share/licenses/stury/THIRD_PARTY_NOTICES"
+  - src: "@STAGE_DIR@/THIRD_PARTY_NOTICES.md"
+    dst: "/usr/share/licenses/stury/THIRD_PARTY_NOTICES.md"
     file_info:
       mode: 0644
       owner: root

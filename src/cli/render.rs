@@ -1,0 +1,756 @@
+//! Unified `HandleFormatter`, navigation result rendering, `SqValueSink`,
+//! scalar-to-table conversion, and `CliBatchSink`.
+
+#![forbid(unsafe_code)]
+
+use stury::engine::nav::{
+    NavResult, NavValue, extract_display_node, extract_display_text, node_pup_json, node_text,
+};
+use stury::engine::vm::{
+    ValueHandle, ValueTag, VmStore, handle_to_scalar, write_handle_json_checked,
+};
+use stury::engine::{BatchSink, EngineError, WriterBatchSink};
+use stury::host::{ByteWrite, Executor, InlineExecutor, IoError};
+use stury::ir::nav::DisplaySuffix;
+use stury::lang::sql::TableSchema;
+use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue, VectorBatch};
+use stury::model::format::{CapFlags, FormatId};
+use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, WriteOptions};
+use stury::model::{NodeKind, TreeTape};
+use stury::ops::query::{BatchTableSource, TableSource};
+
+use super::args::{CliOptions, OutputFormat};
+use super::cancel;
+use super::input::{batch_phys, batch_row_struct, exit_status, map_engine_err, map_source_err};
+use super::out::{
+    OutWriter, build_write_options, compact_json_scalar, is_batch_only, is_table_output,
+    make_cli_batch_writer, make_cli_tree_writer, resolve_stdout_color, table_style,
+};
+use super::parity::{compile_redact_pointers, redact_scalar};
+use super::table::{
+    TableRenderer, TableStyle, project_scalar_rows, write_scalars_as_display_table_styled,
+};
+
+#[inline]
+fn is_truthy(v: &ScalarValue) -> bool {
+    !matches!(v, ScalarValue::Null | ScalarValue::Bool(false))
+}
+
+#[inline]
+fn is_json_family(fmt: FormatId) -> bool {
+    matches!(fmt, FormatId::Json | FormatId::Ndjson | FormatId::Rfc7464)
+}
+
+pub(crate) struct HandleFormatter {
+    format: FormatId,
+    opts: WriteOptions,
+    sink: Option<SqValueSink>,
+    fast: bool,
+    scratch: String,
+    tmp: Vec<u8>,
+}
+
+impl HandleFormatter {
+    pub(crate) fn for_cli(
+        o: &CliOptions,
+        format: FormatId,
+        opts: WriteOptions,
+    ) -> Result<Self, WriteError> {
+        let sink = SqValueSink::for_cli_parts(o, format, opts.clone())?;
+        let fast = matches!(&sink, SqValueSink::Tree { redact_ptrs, .. } if redact_ptrs.is_empty())
+            && is_json_family(format)
+            && opts.compact
+            && !opts.sort_keys
+            && !opts.ascii
+            && !opts.color;
+        Ok(Self {
+            format,
+            opts,
+            sink: Some(sink),
+            fast,
+            scratch: String::new(),
+            tmp: Vec::new(),
+        })
+    }
+
+    pub(crate) fn emit(
+        &mut self,
+        h: ValueHandle,
+        st: &VmStore<'_>,
+        out: &mut OutWriter,
+    ) -> Result<(), WriteError> {
+        if self.fast {
+            if self.format == FormatId::Rfc7464 {
+                out.write_all(&[0x1E])?;
+            }
+            if !self.try_raw(h, st, out)? {
+                self.scratch.clear();
+                write_handle_json_checked(h, st, &mut self.scratch, usize::MAX, usize::MAX, None)
+                    .map_err(|_| WriteError::UnsupportedValue("JSON serialization failed"))?;
+                out.write_all(self.scratch.as_bytes())?;
+            }
+            if self.opts.nul_terminated {
+                out.write_all(&[0])?;
+            } else if !self.opts.join_output {
+                out.write_all(b"\n")?;
+            }
+            return out.maybe_flush().map_err(WriteError::Io);
+        }
+        match self.sink.as_mut().expect("HandleFormatter finished") {
+            SqValueSink::Tabular {
+                rows, redact_ptrs, ..
+            }
+            | SqValueSink::DisplayTable {
+                rows, redact_ptrs, ..
+            } => {
+                rows.push(redact_scalar(handle_to_scalar(h, st), redact_ptrs));
+                Ok(())
+            }
+            SqValueSink::Tree {
+                writer,
+                redact_ptrs,
+            } => {
+                if !redact_ptrs.is_empty() {
+                    writer
+                        .write_scalar(&redact_scalar(handle_to_scalar(h, st), redact_ptrs), out)?;
+                } else if let Some((tid, nidx)) = h.as_tree_node()
+                    && let Some(tape) = st.tape(tid)
+                {
+                    if nidx == 0 {
+                        writer.write_tree(tape, None, out)?;
+                    } else if is_json_family(self.format) {
+                        stury::model::write::write_tape_json_at(
+                            tape,
+                            nidx as usize,
+                            &self.opts,
+                            out,
+                        )?;
+                    } else {
+                        writer.write_scalar(&tape.to_scalar(nidx as usize), out)?;
+                    }
+                } else {
+                    writer.write_scalar(&handle_to_scalar(h, st), out)?;
+                }
+                out.maybe_flush().map_err(WriteError::Io)
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, out: &mut OutWriter) -> Result<(), WriteError> {
+        if let Some(sink) = self.sink.take() {
+            sink.finish(out)?;
+        }
+        Ok(())
+    }
+
+    fn try_raw(
+        &mut self,
+        h: ValueHandle,
+        st: &VmStore<'_>,
+        out: &mut OutWriter,
+    ) -> Result<bool, WriteError> {
+        if !self.opts.raw_output {
+            return Ok(false);
+        }
+        let raw = if matches!(h.tag(), ValueTag::StrInline | ValueTag::StrSpan) {
+            st.str_bytes(&h)
+        } else if let Some((tid, idx)) = h.as_tree_node() {
+            if let Some(tape) = st.tape(tid) {
+                let Some(&n) = tape
+                    .nodes()
+                    .get(idx as usize)
+                    .filter(|n| n.kind() == Some(NodeKind::String))
+                else {
+                    return Ok(false);
+                };
+                if (n.flags() & stury::model::node_flags::NEEDS_DECODE) == 0 {
+                    tape.raw_bytes(n).unwrap_or(&[])
+                } else {
+                    self.tmp.clear();
+                    let _ = tape.decode_string(n, &mut self.tmp);
+                    &self.tmp
+                }
+            } else if let ScalarValue::Utf8(s) = handle_to_scalar(h, st) {
+                self.tmp.clear();
+                self.tmp.extend_from_slice(s.as_bytes());
+                &self.tmp
+            } else {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        };
+        if self.opts.nul_terminated && raw.contains(&0) {
+            return Err(WriteError::UnsupportedValue(
+                "string contains NUL under --raw-output0",
+            ));
+        }
+        out.write_all(raw)?;
+        Ok(true)
+    }
+}
+
+/// Emits a [`NavResult`] into `sink`/`out` reusing `stury::engine::nav` display helpers.
+pub(crate) fn write_nav_result(
+    res: &NavResult,
+    tape: &TreeTape<'_>,
+    fmt: FormatId,
+    opts: &WriteOptions,
+    sink: &mut SqValueSink,
+    out: &mut OutWriter,
+) -> Result<(u64, Option<bool>), WriteError> {
+    let (mut em, mut tr) = (0u64, None);
+    let handles = match &res.value {
+        NavValue::NodeSet(h) => h,
+        scalar => {
+            let (sc, b) = match scalar {
+                NavValue::Boolean(b) => (ScalarValue::Bool(*b), *b),
+                NavValue::Number(n) => (ScalarValue::Float64(*n), true),
+                NavValue::String(s) => (ScalarValue::Utf8(s.clone()), true),
+                NavValue::NodeSet(_) => unreachable!(),
+            };
+            sink.emit_values(&[sc], out, &mut em, &mut tr)?;
+            return Ok((em, Some(b)));
+        }
+    };
+    let is_tree = matches!(sink, SqValueSink::Tree { .. });
+    let emit_line = |text: &str, out: &mut OutWriter, em: &mut u64, tr: &mut Option<bool>| {
+        out.write_all(text.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.maybe_flush()?;
+        (*em, *tr) = (*em + 1, Some(true));
+        Ok::<(), WriteError>(())
+    };
+    for &h in handles {
+        let idx = h as usize;
+        if idx >= tape.nodes().len() {
+            continue;
+        }
+        match &res.display_suffix {
+            DisplaySuffix::Table => {
+                if let Some(ScalarValue::List(rows)) =
+                    extract_display_node(tape, idx, &DisplaySuffix::Table)
+                {
+                    sink.emit_values(&rows, out, &mut em, &mut tr)?;
+                }
+            }
+            DisplaySuffix::Text | DisplaySuffix::Attr(_) | DisplaySuffix::Html => {
+                let Some(text) = extract_display_text(tape, idx, &res.display_suffix) else {
+                    continue;
+                };
+                if is_tree {
+                    emit_line(&text, out, &mut em, &mut tr)?;
+                } else {
+                    sink.emit_values(&[ScalarValue::Utf8(text)], out, &mut em, &mut tr)?;
+                }
+            }
+            DisplaySuffix::Json => {
+                sink.emit_values(&[node_pup_json(tape, idx)], out, &mut em, &mut tr)?;
+            }
+            DisplaySuffix::Default => {
+                let kind = tape.nodes()[idx].kind();
+                if opts.raw_output && kind == Some(NodeKind::Element) {
+                    let txt = node_text(tape, idx);
+                    if is_tree
+                        && !opts.nul_terminated
+                        && !opts.join_output
+                        && matches!(fmt, FormatId::Json | FormatId::Ndjson)
+                    {
+                        emit_line(&txt, out, &mut em, &mut tr)?;
+                    } else {
+                        sink.emit_values(&[ScalarValue::Utf8(txt)], out, &mut em, &mut tr)?;
+                    }
+                } else {
+                    let val = match kind {
+                        Some(NodeKind::Element) => node_pup_json(tape, idx),
+                        Some(NodeKind::Attr) => ScalarValue::Utf8(node_text(tape, idx)),
+                        _ => tape.to_scalar(idx),
+                    };
+                    sink.emit_values(&[val], out, &mut em, &mut tr)?;
+                }
+            }
+        }
+    }
+    Ok((em, tr))
+}
+
+pub(crate) enum SqValueSink {
+    Tree {
+        writer: Box<dyn FormatWriter>,
+        redact_ptrs: Vec<Vec<String>>,
+    },
+    Tabular {
+        format: FormatId,
+        wo: WriteOptions,
+        rows: Vec<ScalarValue>,
+        redact_ptrs: Vec<Vec<String>>,
+        xml_root: Option<String>,
+        crlf: bool,
+    },
+    DisplayTable {
+        rows: Vec<ScalarValue>,
+        sort_keys: bool,
+        color: bool,
+        style: TableStyle,
+        max_width: Option<usize>,
+        show_header: bool,
+        redact_ptrs: Vec<Vec<String>>,
+    },
+}
+
+impl SqValueSink {
+    pub(crate) fn for_cli(o: &CliOptions) -> Result<Self, WriteError> {
+        let (fmt, wo) = build_write_options(o);
+        Self::for_cli_parts(o, fmt, wo)
+    }
+
+    fn for_cli_parts(o: &CliOptions, fmt: FormatId, wo: WriteOptions) -> Result<Self, WriteError> {
+        let redact_ptrs = compile_redact_pointers(&o.redact);
+        if is_table_output(o) {
+            return Ok(Self::DisplayTable {
+                rows: Vec::new(),
+                sort_keys: wo.sort_keys,
+                color: resolve_stdout_color(o, false),
+                style: table_style(o),
+                max_width: o.max_width,
+                show_header: !o.out_no_header,
+                redact_ptrs,
+            });
+        }
+        if is_batch_only(fmt) {
+            let _ = make_cli_batch_writer(fmt, wo.clone(), o)?;
+            return Ok(Self::Tabular {
+                format: fmt,
+                wo,
+                rows: Vec::new(),
+                redact_ptrs,
+                xml_root: o.xml_root.clone(),
+                crlf: o.crlf,
+            });
+        }
+        Ok(Self::Tree {
+            writer: make_cli_tree_writer(fmt, wo, o)?,
+            redact_ptrs,
+        })
+    }
+
+    pub(crate) fn emit_values(
+        &mut self,
+        vs: &[ScalarValue],
+        out: &mut OutWriter,
+        em: &mut u64,
+        tr: &mut Option<bool>,
+    ) -> Result<(), WriteError> {
+        for v in vs {
+            if matches!(v, ScalarValue::Absent) {
+                continue;
+            }
+            match self {
+                Self::Tree {
+                    writer,
+                    redact_ptrs,
+                } => {
+                    if redact_ptrs.is_empty() {
+                        writer.write_scalar(v, out)?;
+                    } else {
+                        writer.write_scalar(&redact_scalar(v.clone(), redact_ptrs), out)?;
+                    }
+                    out.maybe_flush()?;
+                }
+                Self::Tabular {
+                    rows, redact_ptrs, ..
+                }
+                | Self::DisplayTable {
+                    rows, redact_ptrs, ..
+                } => {
+                    rows.push(if redact_ptrs.is_empty() {
+                        v.clone()
+                    } else {
+                        redact_scalar(v.clone(), redact_ptrs)
+                    });
+                }
+            }
+            (*em, *tr) = (*em + 1, Some(is_truthy(v)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, out: &mut OutWriter) -> Result<(), WriteError> {
+        match self {
+            Self::Tree { mut writer, .. } => writer.finish(out).map(|_| ()),
+            Self::Tabular {
+                format,
+                wo,
+                rows,
+                xml_root,
+                crlf,
+                ..
+            } => write_scalars_as_table(
+                format,
+                wo,
+                rows,
+                &CliOptions {
+                    xml_root,
+                    crlf,
+                    ..Default::default()
+                },
+                out,
+            ),
+            Self::DisplayTable {
+                rows,
+                sort_keys,
+                color,
+                style,
+                max_width,
+                show_header,
+                ..
+            } => write_scalars_as_display_table_styled(
+                &rows,
+                sort_keys,
+                color,
+                style,
+                max_width,
+                show_header,
+                out,
+            )
+            .map_err(WriteError::Io),
+        }
+    }
+}
+
+pub(crate) fn write_scalars_as_table(
+    fmt: FormatId,
+    wo: WriteOptions,
+    rows: Vec<ScalarValue>,
+    o: &CliOptions,
+    out: &mut dyn ByteWrite,
+) -> Result<(), WriteError> {
+    if rows.is_empty() {
+        if fmt == FormatId::Parquet {
+            return Err(WriteError::UnsupportedValue(
+                "cannot write Parquet output with 0 columns (empty result)",
+            ));
+        }
+        let mut w = make_cli_batch_writer(fmt, wo, o)?;
+        w.begin(&[], &[], out)?;
+        let _ = w.finish(out)?;
+        return Ok(());
+    }
+    let (names, mut trows) = project_scalar_rows(&rows, wo.sort_keys, false);
+    let tys = infer_scalar_column_types(&mut trows, names.len());
+    let sh = TableSchema::from_pairs(names.iter().cloned().zip(tys.iter().cloned()));
+    let bs = BatchTableSource::from_rows(sh, &trows)
+        .map_err(|_| WriteError::UnsupportedValue("materialize rows failed"))?
+        .scan(None, &[], &InlineExecutor, cancel::token())
+        .map_err(|_| WriteError::UnsupportedValue("scan rows failed"))?;
+    let mut w = make_cli_batch_writer(fmt, wo, o)?;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    w.begin(&refs, &tys, out)?;
+    for b in &bs {
+        w.write_batch(b, out)?;
+    }
+    let _ = w.finish(out)?;
+    Ok(())
+}
+
+fn infer_scalar_column_types(trows: &mut [Vec<ScalarValue>], ncols: usize) -> Vec<LogicalType> {
+    use stury::model::columnar::{coerce_scalar_to_type, widen_logical_type};
+    let mut tys = vec![LogicalType::Null; ncols];
+    for row in trows.iter() {
+        for (ty, val) in tys.iter_mut().zip(row) {
+            let vty = match val.logical_type() {
+                LogicalType::List(_) | LogicalType::Struct(_) => LogicalType::Variant,
+                other => other,
+            };
+            *ty = widen_logical_type(ty, &vty);
+        }
+    }
+    for ty in &mut tys {
+        if *ty == LogicalType::Null {
+            *ty = LogicalType::Utf8;
+        }
+    }
+    for row in trows.iter_mut() {
+        for (val, ty) in row.iter_mut().zip(&tys) {
+            *val = coerce_scalar_to_type(ty, core::mem::replace(val, ScalarValue::Null));
+        }
+    }
+    tys
+}
+
+fn format_raw_tsv_cell(v: &ScalarValue) -> String {
+    match v {
+        ScalarValue::Null | ScalarValue::Absent => String::new(),
+        ScalarValue::Bool(b) => if *b { "true" } else { "false" }.into(),
+        ScalarValue::Int32(n) => n.to_string(),
+        ScalarValue::Int64(n) => n.to_string(),
+        ScalarValue::UInt64(n) => n.to_string(),
+        ScalarValue::Float64(f) => format!("{f}"),
+        ScalarValue::Utf8(s) => s.clone(),
+        other => compact_json_scalar(other),
+    }
+}
+
+pub(crate) struct BatchCommon {
+    out: OutWriter,
+    names: Vec<String>,
+    redact_ptrs: Vec<Vec<String>>,
+    emitted: u64,
+    truthy: Option<bool>,
+}
+
+pub(crate) enum CliBatchSink {
+    Tree(Box<dyn FormatWriter>, BatchCommon, bool),
+    Table(
+        WriterBatchSink<Box<dyn FormatBatchWriter>, OutWriter>,
+        bool,
+        Option<bool>,
+    ),
+    DisplayTable(Option<Box<TableRenderer>>, BatchCommon),
+    RawTsv {
+        out: OutWriter,
+        nul_term: bool,
+        join: bool,
+        emitted: u64,
+        truthy: Option<bool>,
+    },
+}
+
+impl CliBatchSink {
+    pub(crate) fn new(
+        o: &CliOptions,
+        out: OutWriter,
+        names: Vec<String>,
+        schema: Vec<LogicalType>,
+        scalar: bool,
+    ) -> Result<Self, WriteError> {
+        let redact_ptrs = compile_redact_pointers(&o.redact);
+        let mk_common = |out, names, redact_ptrs| BatchCommon {
+            out,
+            names,
+            redact_ptrs,
+            emitted: 0,
+            truthy: None,
+        };
+        if is_table_output(o) {
+            let ren = TableRenderer::with_options(
+                names.clone(),
+                resolve_stdout_color(o, false),
+                table_style(o),
+                o.max_width,
+                !o.out_no_header,
+            );
+            return Ok(Self::DisplayTable(
+                Some(Box::new(ren)),
+                mk_common(out, names, redact_ptrs),
+            ));
+        }
+        let raw_mode = o.raw_output || matches!(o.to, Some(OutputFormat::Raw));
+        if raw_mode && !scalar && names.len() > 1 && matches!(o.to, None | Some(OutputFormat::Raw))
+        {
+            return Ok(Self::RawTsv {
+                out,
+                nul_term: o.raw_output0,
+                join: o.join_output,
+                emitted: 0,
+                truthy: None,
+            });
+        }
+        let eff_scalar = scalar || (raw_mode && names.len() == 1);
+        let (fmt, wo) = build_write_options(o);
+        let b_ok = fmt.caps().flags.contains(CapFlags::WRITE_BATCH);
+        if ((eff_scalar || !redact_ptrs.is_empty()) && !is_batch_only(fmt)) || !b_ok {
+            return Ok(Self::Tree(
+                make_cli_tree_writer(fmt, wo, o)?,
+                mk_common(out, names, redact_ptrs),
+                eff_scalar,
+            ));
+        }
+        Ok(Self::Table(
+            WriterBatchSink::new(make_cli_batch_writer(fmt, wo, o)?, out, names, schema),
+            eff_scalar,
+            None,
+        ))
+    }
+
+    pub(crate) const fn emitted(&self) -> u64 {
+        match self {
+            Self::Tree(_, c, _) | Self::DisplayTable(_, c) => c.emitted,
+            Self::RawTsv { emitted, .. } => *emitted,
+            Self::Table(inner, ..) => inner.rows_written(),
+        }
+    }
+
+    pub(crate) const fn last_truthy(&self) -> Option<bool> {
+        match self {
+            Self::Tree(_, c, _) | Self::DisplayTable(_, c) => c.truthy,
+            Self::Table(_, _, tr) | Self::RawTsv { truthy: tr, .. } => *tr,
+        }
+    }
+
+    /// Drains all batches from `src` into this sink, mapping `BrokenPipe` cleanly and returning
+    /// the CLI exit status (honoring `-e`/`--exit-status`).
+    pub(crate) fn drain_source(
+        mut self,
+        src: &dyn TableSource,
+        ex: &dyn Executor,
+        ctx: &str,
+        exit_status_flag: bool,
+    ) -> super::input::Res {
+        let ms = src
+            .open_source(None, &[], None, None, ex, cancel::token())
+            .map_err(|e| map_engine_err(ctx, e))?;
+        let types = ms.schema().to_vec();
+        let (mut cursor, mut batch) = (ms.new_cursor(), VectorBatch::new_with_schema(&types, 0));
+        let map_sink = |e: EngineError| match e {
+            EngineError::Io(IoError::BrokenPipe) => Ok(super::RunExit::BrokenPipe),
+            other => Err(super::diag::CliError::rt(other)),
+        };
+        while cursor
+            .next_batch(&mut batch, cancel::token())
+            .map_err(|e| map_source_err(ctx, e))?
+        {
+            if batch.is_empty() {
+                continue;
+            }
+            let owned = core::mem::replace(&mut batch, VectorBatch::new_with_schema(&types, 0));
+            if let Err(e) = self.push_batch(owned) {
+                return map_sink(e);
+            }
+        }
+        match self.finish() {
+            Ok(()) => Ok(super::RunExit::Code(exit_status(
+                exit_status_flag,
+                self.emitted(),
+                self.last_truthy(),
+            ))),
+            Err(e) => map_sink(e),
+        }
+    }
+}
+
+impl BatchSink for CliBatchSink {
+    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        match self {
+            Self::Tree(writer, c, scalar) => {
+                for r in 0..batch.len() {
+                    let sv = if *scalar {
+                        let Some(col) = batch.columns.first() else {
+                            continue;
+                        };
+                        col.slice_row_typed_scalar(batch_phys(&batch, r))
+                    } else {
+                        batch_row_struct(&batch, r, &c.names)
+                    };
+                    if matches!(sv, ScalarValue::Absent) {
+                        continue;
+                    }
+                    let sv = if c.redact_ptrs.is_empty() {
+                        sv
+                    } else {
+                        redact_scalar(sv, &c.redact_ptrs)
+                    };
+                    writer.write_scalar(&sv, &mut c.out)?;
+                    c.out.maybe_flush().map_err(WriteError::Io)?;
+                    (c.emitted, c.truthy) = (c.emitted + 1, Some(is_truthy(&sv)));
+                }
+                Ok(())
+            }
+            Self::Table(inner, scalar, truthy) => {
+                if !batch.is_empty() {
+                    if *scalar && let Some(col) = batch.columns.first() {
+                        for r in (0..batch.len()).rev() {
+                            let sv = col.slice_row_typed_scalar(batch_phys(&batch, r));
+                            if !matches!(sv, ScalarValue::Absent) {
+                                *truthy = Some(is_truthy(&sv));
+                                break;
+                            }
+                        }
+                    } else {
+                        *truthy = Some(true);
+                    }
+                }
+                inner.push_batch(batch)
+            }
+            Self::DisplayTable(renderer, c) => {
+                if !batch.is_empty() {
+                    if let Some(ren) = renderer.as_mut() {
+                        if c.redact_ptrs.is_empty() {
+                            ren.push_batch(&batch, &mut c.out).map_err(WriteError::Io)?;
+                        } else {
+                            let mut row = Vec::with_capacity(batch.columns.len());
+                            for r in 0..batch.len() {
+                                row.clear();
+                                match redact_scalar(
+                                    batch_row_struct(&batch, r, &c.names),
+                                    &c.redact_ptrs,
+                                ) {
+                                    ScalarValue::Struct(fs) => {
+                                        row.extend(fs.into_iter().map(|(_, v)| v))
+                                    }
+                                    other => row.resize(batch.columns.len(), other),
+                                }
+                                ren.push_row(&row, &mut c.out).map_err(WriteError::Io)?;
+                            }
+                        }
+                    }
+                    (c.emitted, c.truthy) = (c.emitted + batch.len() as u64, Some(true));
+                }
+                Ok(())
+            }
+            Self::RawTsv {
+                out,
+                nul_term,
+                join,
+                emitted,
+                truthy,
+            } => {
+                for r in 0..batch.len() {
+                    let p = batch_phys(&batch, r);
+                    for (ci, col) in batch.columns.iter().enumerate() {
+                        if ci > 0 {
+                            out.write_all(b"\t").map_err(WriteError::Io)?;
+                        }
+                        let cell = format_raw_tsv_cell(&col.slice_row_typed_scalar(p));
+                        if *nul_term && cell.as_bytes().contains(&0) {
+                            return Err(WriteError::UnsupportedValue(
+                                "value contains NUL under --raw-output0",
+                            )
+                            .into());
+                        }
+                        out.write_all(cell.as_bytes()).map_err(WriteError::Io)?;
+                    }
+                    if *nul_term {
+                        out.write_all(&[0]).map_err(WriteError::Io)?;
+                    } else if !*join {
+                        out.write_all(b"\n").map_err(WriteError::Io)?;
+                    }
+                    out.maybe_flush().map_err(WriteError::Io)?;
+                    (*emitted, *truthy) = (*emitted + 1, Some(true));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), EngineError> {
+        let out = match self {
+            Self::Tree(writer, c, _) => {
+                let _ = writer.finish(&mut c.out)?;
+                &mut c.out
+            }
+            Self::Table(inner, ..) => {
+                inner.finish()?;
+                inner.out_mut()
+            }
+            Self::DisplayTable(renderer, c) => {
+                if let Some(ren) = renderer.take() {
+                    ren.finish(&mut c.out).map_err(WriteError::Io)?;
+                }
+                &mut c.out
+            }
+            Self::RawTsv { out, .. } => out,
+        };
+        Ok(out.flush_final().map_err(WriteError::Io)?)
+    }
+}

@@ -1,67 +1,19 @@
 # Installing stury
 
-`stury` ships as a standalone native binary for macOS, Linux, and Windows.
+`stury` ships as a standalone native CLI binary, a Rust library crate (`crates.io`), a Python package with zero-copy Arrow PyCapsule bindings, a C99/C11 shared/static library (`libstury_c`), container images, Nix flake, and WebAssembly (`wasm32-unknown-unknown` / WASI) artifacts.
 
-## Quick install
-
-### Homebrew (macOS and Linux)
-
-Includes the `stury` binary and man page (`man stury`):
-
-```sh
-brew install filip-41/tap/stury
-```
-
-### PyPI (`uv`, `pipx`, `pip`)
-
-Prebuilt binary wheels for macOS, Linux (glibc and static musl), and Windows:
-
-```sh
-uv tool install stury               # or: pipx install stury
-uvx stury '.version' package.json   # run once without installing
-```
+## CLI Binary
 
 ### GitHub Releases
 
-Prebuilt archives and checksums for macOS, Linux, and Windows are on [GitHub Releases](https://github.com/filip-41/stury/releases).
+Prebuilt release archives (including static Linux `musl` tarballs), Linux packages (`.deb`, `.rpm`, `.apk`), `.sha256` checksums, and GitHub Artifact Attestations are published on [GitHub Releases](https://github.com/filip-41/stury/releases).
 
-> **Note (unsigned binaries):** Prebuilt macOS and Windows release binaries are currently unsigned/unnotarized, so macOS Gatekeeper or Windows SmartScreen may warn on first run. On macOS, install via Homebrew (`brew install filip-41/tap/stury`), clear the quarantine attribute (`xattr -dr com.apple.quarantine ./stury`), or build from source.
-
----
-
-## Other published installation methods
-
-<details>
-<summary>Linux packages (.deb, .rpm, .apk) and static musl tarballs (GitHub Releases)</summary>
-
-### Debian and Ubuntu (`.deb`)
+> **Note (unsigned binaries):** Prebuilt macOS and Windows release binaries may be unsigned/unnotarized when signing credentials are not configured, so macOS Gatekeeper or Windows SmartScreen may warn on first run. On macOS, install via Homebrew (`brew install filip-41/tap/stury`), clear the quarantine attribute (`xattr -dr com.apple.quarantine ./stury`), or build from source. On Windows, click **More info → Run anyway** in SmartScreen or install via `cargo install stury --locked`.
 
 ```sh
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.5.1/stury_0.5.1_amd64.deb
-sudo apt install ./stury_0.5.1_amd64.deb
-```
-
-### Fedora, RHEL, and openSUSE (`.rpm`)
-
-```sh
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.5.1/stury-0.5.1-1.x86_64.rpm
-sudo dnf install ./stury-0.5.1-1.x86_64.rpm
-```
-
-### Alpine Linux (`.apk`)
-
-```sh
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.5.1/stury-0.5.1-r0.x86_64.apk
-sudo apk add --allow-untrusted ./stury-0.5.1-r0.x86_64.apk
-```
-
-### Static Linux `musl` tarballs
-
-For minimal containers, Alpine, or older Linux distributions with glibc < 2.35:
-
-```sh
-ver=0.5.1
-arch=amd64 # or arm64
+# Example: static Linux musl tarball
+ver=0.6.0
+arch=x86_64 # or aarch64
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz"
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz.sha256"
 sha256sum -c "stury-${ver}-linux-${arch}-musl.tar.gz.sha256"
@@ -69,15 +21,60 @@ tar -xzf "stury-${ver}-linux-${arch}-musl.tar.gz"
 sudo install -m 755 "stury-${ver}-linux-${arch}-musl/stury" /usr/local/bin/stury
 ```
 
-</details>
+Verify release provenance with the GitHub CLI:
 
-<details>
-<summary>Docker / OCI container (GHCR) and Nix (Flakes)</summary>
+```sh
+gh attestation verify "stury-${ver}-linux-${arch}-musl.tar.gz" --repo filip-41/stury
+```
+
+### Cargo (`crates.io`)
+
+Requires Rust **1.89.0** or later (`edition = "2024"`):
+
+```sh
+cargo install stury --locked
+```
+
+### Homebrew (macOS & Linux)
+
+```sh
+brew install filip-41/tap/stury
+```
+
+### Linux Packages (`.deb`, `.rpm`, `.apk`)
+
+Download the package matching your distribution and architecture (`amd64`/`x86_64` or `arm64`/`aarch64`) from [GitHub Releases](https://github.com/filip-41/stury/releases):
+
+```sh
+# Debian / Ubuntu (.deb)
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.6.0/stury_0.6.0_amd64.deb
+sudo apt install ./stury_0.6.0_amd64.deb
+
+# Fedora / RHEL / openSUSE (.rpm)
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.6.0/stury-0.6.0-1.x86_64.rpm
+sudo dnf install ./stury-0.6.0-1.x86_64.rpm
+
+# Alpine Linux (.apk)
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.6.0/stury-0.6.0-r0.x86_64.apk
+sudo apk add --allow-untrusted ./stury-0.6.0-r0.x86_64.apk
+```
+
+### `mise` and `asdf`
+
+`mise` installs `stury` directly from GitHub Releases without needing a separate plugin:
+
+```sh
+mise use -g github:filip-41/stury@latest
+# or pin in a project:
+mise use github:filip-41/stury@0.6.0
+```
+
+For `asdf`, a plugin layout (`bin/list-all`, `bin/download`, `bin/install`) is provided under `tools/packaging/asdf-mise/` in the source tree to download verified GitHub Release tarballs (automatically selecting static `musl` builds on Alpine/older-glibc Linux).
 
 ### Docker / OCI Container (GHCR)
 
 ```sh
-echo '{"name":"ada","age":36}' | docker run --rm -i ghcr.io/filip-41/stury '.name'
+echo '{"name":"ada","age":36}' | docker run --rm -i ghcr.io/filip-41/stury 'input.name'
 docker run --rm -v "$PWD:/work:ro" -w /work ghcr.io/filip-41/stury check config.yaml
 ```
 
@@ -88,37 +85,114 @@ nix run github:filip-41/stury -- --version
 nix profile install github:filip-41/stury
 ```
 
-</details>
+### Shell Completions
 
-<details>
-<summary>Packaging manifests (not yet published to upstream registries)</summary>
+`stury completions` generates completion scripts for `bash`, `zsh`, `fish`, `powershell`, and `elvish` (see also [CLI Reference](cli.md#shell-completions)):
 
-The release pipeline generates manifests for **AUR** (`PKGBUILD`), **Scoop** (`stury.json`), and **winget** as workflow artifacts via `tools/packages.py`, and [tools/packaging/asdf-mise/](../tools/packaging/asdf-mise/README.md) contains an `asdf` plugin skeleton and `mise` GitHub-backend config. None of these are published to the AUR, a Scoop bucket, `winget-pkgs`, or the `asdf` plugin registry yet — on Windows and Arch Linux, use [GitHub Releases](https://github.com/filip-41/stury/releases) or PyPI (`uv tool install stury` / `pipx install stury`).
+```sh
+# Bash
+stury completions bash       > ~/.local/share/bash-completion/completions/stury
 
-</details>
+# Zsh (ensure the target directory is in $fpath before compinit)
+stury completions zsh        > "${fpath[1]}/_stury"
 
-<details>
-<summary>CI integrations (GitHub Action and pre-commit)</summary>
+# Fish
+stury completions fish       > ~/.config/fish/completions/stury.fish
+
+# PowerShell (source from $PROFILE)
+stury completions powershell > stury.ps1
+
+# Elvish
+stury completions elvish     > ~/.config/elvish/lib/stury.elv
+```
+
+## Rust Library (`crates.io`)
+
+```sh
+cargo add stury
+```
+
+For `no_std + alloc` or minimal feature slices (e.g. JSON + CST only):
+
+```toml
+[dependencies]
+stury = { version = "0.6", default-features = false, features = ["fmt-json", "cst"] }
+```
+
+To enable the zero-`syn` derive macros (`#[derive(SturyDecode, SturyEncode)]`) or the opt-in `serde` bridge:
+
+```toml
+[dependencies]
+stury = { version = "0.6", features = ["derive"] }
+# or:
+stury = { version = "0.6", features = ["serde"] }
+```
+
+## Python (`pip` / `uv`)
+
+Prebuilt free-threaded Python wheels (CPython 3.9+, including free-threaded builds, with zero-copy Apache Arrow PyCapsule interop for Polars, PyArrow, DuckDB, and Pandas without requiring `pyarrow` at install time):
+
+```sh
+uv pip install stury
+# or:
+pip install stury
+```
+
+## C99/C11 Shared & Static Library (`libstury_c`)
+
+Build `libstury_c` (`cdylib` and `staticlib`) from the repository checkout alongside the public header [`bindings/c/include/stury.h`](../bindings/c/include/stury.h):
+
+```sh
+cargo build --manifest-path bindings/c/Cargo.toml --release
+```
+
+This produces:
+
+- Header: `bindings/c/include/stury.h`
+- Shared library: `target/release/libstury_c.{so,dylib}` (or `stury_c.dll` on Windows with `bindings/c/stury.def`)
+- Static library: `target/release/libstury_c.a` (or `stury_c.lib`)
+
+See [C API Reference](capi.md#building--linking) for exact C99 compiler and linker flags.
+
+## WebAssembly (`wasm32-unknown-unknown` & WASI)
+
+`stury` builds cleanly for both browser Wasm (`wasm32-unknown-unknown`, `no_std + alloc`) and WASI Preview 1 (`wasm32-wasip1`):
+
+```sh
+rustup target add wasm32-unknown-unknown wasm32-wasip1
+
+# Freestanding library for browser Wasm with Wasm SIMD128:
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" \
+  cargo build --lib --release --target wasm32-unknown-unknown \
+  --no-default-features --features fmt-json,cst,query-core
+
+# WASI CLI / std build:
+cargo build --release --target wasm32-wasip1
+```
+
+Note: native C compression (`io-zstd-c`) and `zlib-rs` are automatically excluded on `target_family = "wasm"`; pure-Rust `miniz_oxide` (`io-gzip`) and `ruzstd` (`io-zstd`) work identically on Wasm.
+
+## CI Integrations
 
 ### GitHub Action
 
-Pin the action to a release tag such as `v0.5.1` (there is no floating `v0` tag). Validate files with inline PR annotations:
+Pin the action to an immutable release tag:
 
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v0.5.1
+  - uses: filip-41/stury@v0.6.0
     with:
       command: check
       args: "--schema schemas/deploy.schema.json deploy/"
 ```
 
-Upload SARIF results to GitHub Code Scanning:
+Upload SARIF findings to GitHub Code Scanning:
 
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v0.5.1
+  - uses: filip-41/stury@v0.6.0
     id: stury
     with:
       command: check
@@ -130,54 +204,27 @@ steps:
       sarif_file: ${{ steps.stury.outputs.sarif-file }}
 ```
 
-### `pre-commit` hooks
+### `pre-commit` Hooks
 
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v0.5.1
+    rev: v0.6.0
     hooks:
       - id: stury-check
       - id: stury-fmt-check
 ```
 
-For air-gapped or system-installed setups, use `stury-check-system`, `stury-fmt-check-system`, or `stury-edit-check-system`.
+## Building from Source
 
-</details>
-
-<details>
-<summary>Shell completions, provenance verification, and building from source</summary>
-
-### Shell completions
+Install Rust **1.89.0+**, clone the repository, and build:
 
 ```sh
-stury completions bash > ~/.local/share/bash-completion/completions/stury
-stury completions zsh  > ~/.zsh/completions/_stury
-stury completions fish > ~/.config/fish/completions/stury.fish
+cargo build --profile release-cli --bin stury
 ```
 
-### Verifying release provenance
-
-All GitHub Release archives and Linux packages include `.sha256` checksums and GitHub Artifact Attestations:
+For full verification (formatting, workspace tests, feature-slice clippy, Wasm checks, and MSRV), run:
 
 ```sh
-gh attestation verify stury-0.5.1-linux-amd64-musl.tar.gz --repo filip-41/stury
+make gate
 ```
-
-### Building from source
-
-Install [Odin](https://odin-lang.org/docs/install/) `dev-2026-12-bf8d7f893` built against LLVM 22, then run:
-
-```sh
-make build-cli
-```
-
-For a static Linux `musl` binary (`sudo apt install musl-tools`):
-
-```sh
-mkdir -p build/musl-obj
-odin build src/cli -build-mode:obj -collection:stury=src -o:speed -strict-style -warnings-as-errors -out:build/musl-obj/stury.o
-musl-gcc -static -Wl,--as-needed -Wl,--gc-sections -s build/musl-obj/*.o -o build/stury -lm -lpthread
-```
-
-</details>

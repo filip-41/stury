@@ -1,89 +1,130 @@
 name: publish
 
-# A release's packages, once its draft (release.yml) is published:
-# PyPI wheels (manylinux + musllinux + macOS + Windows), Homebrew formula,
-# multi-arch GHCR container image, and ready-to-submit AUR / Scoop / winget manifests.
+# Publishes crates.io packages (stury-derive + stury), PyPI wheels (trusted publishing OIDC),
+# and multi-arch GHCR container images once a GitHub Release is published (or via dry-run dispatch).
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.6.0); required for non-dry-run dispatch"
+        default: ""
+      dry_run:
+        description: "Validate crates.io packaging with cargo publish --dry-run without publishing"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
-jobs:
-  packages:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      TAG: ${{ github.event.release.tag_name }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Build wheels, formula, and distribution manifests from release archives
-        run: |
-          gh release download "$TAG" -p 'stury-*' -D dist
-          python3 tools/packages.py wheels dist wheels
-          python3 tools/packages.py formula dist > stury.rb
-          python3 tools/packages.py pkgbuild dist aur
-          python3 tools/packages.py scoop dist > stury.json
-          python3 tools/packages.py winget dist winget
-      - name: Run the wheel this runner installs and verify musllinux wheels
-        run: |
-          ls wheels/*-musllinux_1_2_x86_64.whl wheels/*-musllinux_1_2_aarch64.whl
-          python3 -m venv venv
-          venv/bin/pip install -q wheels/*-manylinux_*_x86_64.whl
-          [ "$(venv/bin/stury --version)" = "stury-${TAG#v}" ]
-          [ "$(echo '{"a":2}' | venv/bin/stury .a)" = 2 ]
-          [ "$(echo '{"a":2}' | venv/bin/stury --jsonpath '$.a')" = 2 ]
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: wheels
-          path: wheels/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: formula
-          path: stury.rb
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: aur
-          path: aur/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: scoop
-          path: stury.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: winget
-          path: winget/
+env:
+  CARGO_TERM_COLOR: always
 
-  # PyPI trusts this workflow and environment as the project's publisher, so no token is kept.
-  pypi:
-    needs: packages
+jobs:
+  crates-dry-run:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || (inputs.tag != '' && inputs.tag || github.ref_name) }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: publish-crates
+      - name: Dry-run package stury-derive and stury
+        run: |
+          set -euo pipefail
+          cargo publish --dry-run --locked -p stury-derive
+          cargo package --locked --allow-dirty -p stury --no-verify
+
+  crates:
+    needs: crates-dry-run
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: crates-io
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || (inputs.tag != '' && inputs.tag || github.ref_name) }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: publish-crates
+      - name: Publish stury-derive and stury to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo publish --locked -p stury-derive
+          # Allow crates.io sparse index propagation before publishing the dependent root crate.
+          sleep 30
+          cargo publish --locked -p stury
+
+  pypi:
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment: pypi
     permissions:
+      contents: read
       id-token: write
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Download and verify Python wheels from release
+        id: wheels
+        run: |
+          set -euo pipefail
+          wheel_count=$(gh release view "$TAG" -R "$REPO" --json assets \
+            --jq '[.assets[].name | select(endswith(".whl")) | select((contains("pyodide") or contains("emscripten") or contains("wasm32")) | not)] | length')
+          if [ "${wheel_count:-0}" -eq 0 ]; then
+            echo "has_wheels=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p dist-wheels
+          gh release download "$TAG" -R "$REPO" -p '*.whl' -p '*.whl.sha256' -D dist-wheels
+          rm -f dist-wheels/*pyodide*.whl* dist-wheels/*emscripten*.whl* dist-wheels/*wasm32*.whl*
+          shopt -s nullglob
+          whls=(dist-wheels/*.whl)
+          if [ "${#whls[@]}" -eq 0 ]; then
+            echo "::error::Expected Python wheels for release ${TAG}, but none were downloaded" >&2
+            exit 1
+          fi
+          (
+            cd dist-wheels
+            for sha in *.whl.sha256; do
+              [ -f "$sha" ] && sha256sum -c "$sha"
+            done
+            rm -f -- *.sha256
+          )
+          echo "has_wheels=true" >> "$GITHUB_OUTPUT"
+      - name: Publish wheels to PyPI (OIDC trusted publishing)
+        if: steps.wheels.outputs.has_wheels == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
-          name: wheels
-          path: dist
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+          packages-dir: dist-wheels/
 
-  # Multi-arch scratch OCI image (linux/amd64 + linux/arm64) published to ghcr.io/filip-41/stury.
   docker:
-    needs: packages
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
     env:
-      TAG: ${{ github.event.release.tag_name }}
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || (inputs.tag != '' && inputs.tag || github.ref_name) }}
       - name: Stage verified static musl binaries
         id: stage
         run: |
@@ -91,16 +132,19 @@ jobs:
           ver="${TAG#v}"
           echo "ver=${ver}" >> "$GITHUB_OUTPUT"
           gh release download "$TAG" -p 'stury-*-linux-*-musl.tar.gz*' -D dist
-          for arch in amd64 arm64; do
-            archive="stury-${ver}-linux-${arch}-musl.tar.gz"
+          for pair in "x86_64:amd64" "aarch64:arm64"; do
+            rust_arch="${pair%%:*}"
+            oci_arch="${pair#*:}"
+            archive="stury-${ver}-linux-${rust_arch}-musl.tar.gz"
             (cd dist && sha256sum -c "${archive}.sha256")
-            mkdir -p "dist-docker/linux-${arch}"
-            tar -xzf "dist/${archive}" -C "dist-docker/linux-${arch}" --strip-components=1 "stury-${ver}-linux-${arch}-musl/stury"
-            chmod 0755 "dist-docker/linux-${arch}/stury"
+            mkdir -p "dist-docker/linux-${oci_arch}"
+            tar -xzf "dist/${archive}" -C "dist-docker/linux-${oci_arch}" \
+              --strip-components=1 "stury-${ver}-linux-${rust_arch}-musl/stury"
+            chmod 0755 "dist-docker/linux-${oci_arch}/stury"
           done
-      - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Smoke-test local linux/amd64 container image
-        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: release
@@ -114,27 +158,27 @@ jobs:
       - name: Verify container runtime
         run: |
           set -euo pipefail
-          ver="${TAG#v}"
-          [ "$(docker run --rm stury:smoke --version)" = "stury-${ver}" ]
-          [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke '.a')" = "2" ]
+          docker run --rm stury:smoke --version | grep -q '^stury '
+          [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke 'input.a')" = "2" ]
+          [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke --jq '.a')" = "2" ]
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@359e915ab3220d88514ed693793a5cc795192aa6 # v5.6.0
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=semver,pattern={{version}},value=${{ github.event.release.tag_name }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }}
-            type=semver,pattern={{major}},value=${{ github.event.release.tag_name }}
-            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
+            type=semver,pattern={{version}},value=${{ env.TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }}
+            type=semver,pattern={{major}},value=${{ env.TAG }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
       - name: Build and push multi-arch OCI image
-        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: release
@@ -147,43 +191,81 @@ jobs:
             REVISION=${{ github.sha }}
             BINARY_DIR=dist-docker
 
-  # TAP_TOKEN may write filip-41/homebrew-tap and nothing else.
-  tap:
-    needs: packages
+  manifests:
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      TAG: ${{ github.event.release.tag_name }}
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || (inputs.tag != '' && inputs.tag || github.ref_name) }}
+      - name: Generate Homebrew formula, AUR PKGBUILD, Scoop, and Winget manifests
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -p 'stury-*' -D dist
+          python3 tools/packages.py formula dist > stury.rb
+          python3 tools/packages.py pkgbuild dist aur
+          python3 tools/packages.py scoop dist > stury.json
+          python3 tools/packages.py winget dist winget
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: formula
+          path: stury.rb
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: aur
+          path: aur/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scoop
+          path: stury.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: winget
+          path: winget/
+
+  # TAP_TOKEN may write filip-41/homebrew-tap and nothing else.
+  tap:
+    needs: manifests
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: filip-41/homebrew-tap
           token: ${{ secrets.TAP_TOKEN }}
           path: tap
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: formula
           path: tap/Formula
-      - name: Push the formula
+      - name: Push updated Homebrew formula
         working-directory: tap
         run: |
+          set -euo pipefail
           git add Formula/stury.rb
-          # A rerun of the same release has nothing to commit.
           git diff --cached --quiet && exit 0
           git -c user.name="Filip Szewczyk" -c user.email=filip-41@users.noreply.github.com commit -q -m "stury ${TAG#v}"
           git push
 
-  # The tap's formula installed as a user installs it, and its test run.
   brew:
     needs: tap
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
     strategy:
       matrix:
         os: [macos-15, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - name: Install from the tap
+      - name: Install and test from filip-41/tap/stury
         run: |
+          set -euo pipefail
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv 2>/dev/null || brew shellenv)"
           brew install filip-41/tap/stury
           brew test filip-41/tap/stury

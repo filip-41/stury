@@ -1,36 +1,44 @@
 # Stability Policy
 
-**stury is pre-1.0 (`0.x`).** No interface is frozen before `1.0.0`. We aim to keep everyday CLI workflows predictable, avoid gratuitous churn, and document every breaking change clearly in [CHANGELOG.md](CHANGELOG.md) and GitHub Release notes.
+`stury` `0.6.x` is pre-1.0 while the Rust rewrite matures toward `1.0.0`. Starting with **`1.0.0`**, Semantic Versioning (`MAJOR.MINOR.PATCH`) will formally freeze the `stury` CLI (with `sq` as the default bare query language), core parsers, query engines, lossless CST APIs, the public Rust facade (`stury::*`), and the versioned C99/C11 ABI (`STURY_ABI_VERSION`). The native `.sty` columnar container and `.dbsty/` MVCC database on-disk wire formats are explicitly **experimental** and are not subject to the `1.0.0` wire-format freeze until battle-tested in external workloads. The compatibility contracts below describe the target surface maintained across `0.6.x` and guaranteed in `1.0.0`.
 
-## Versioning (Pre-1.0)
+## Versioning Guarantees (`1.x`)
 
-- **Patch releases (`0.x.y`)**: bug fixes, performance work, new diagnostics, and backward-compatible additions. Breaking changes are avoided in patch releases unless required to fix a correctness or security defect.
-- **Minor releases (`0.x.0`)**: may add new formats, subcommands, or flags, and may rename, tighten, or remove pre-1.0 flags, Odin library symbols, or C ABI declarations. Breaking changes are called out explicitly in [CHANGELOG.md](CHANGELOG.md).
-- **1.0.0 and beyond**: once `1.0.0` is tagged, semantic versioning will govern the CLI, `libstury` C ABI, and public Odin facade.
+- **Patch releases (`1.x.y`):** Bug fixes, security hardening, performance improvements, and diagnostic refinements with no breaking changes to stable surfaces.
+- **Minor releases (`1.x.0`):** Backward-compatible additions (new formats, flags, builtins, Rust API items, additive C ABI functions, or optional wire capability bits).
+- **Major releases (`2.0.0`):** Required for breaking changes to stable CLI contracts, public Rust APIs, C ABI signatures/discriminants, or incompatible wire format majors.
 
-## Surface-by-Surface Expectations
+Security fixes follow [SECURITY.md](SECURITY.md) and may tighten malformed-input validation or default anti-DoS limits in any release.
 
-### Command-Line Interface (`stury`)
+## Surface-by-Surface Stability
 
-- **jq 1.8.2 parity floor**: core jq filter semantics, standard flags, and exit codes (`0`, `1`, `2`, `3`, `4`, `5`, `141`, and `halt_error(N)`) follow jq 1.8.2; intentional differences are cataloged in [docs/cli.md](docs/cli.md#differences-from-jq-182).
-- **Subcommands and stury-specific flags**: `check`, `fmt`, `edit`, `diff`, `inspect`, `schema`, `config`, `serve`, `completions`, and `help` are actively maintained, though flag names, defaults, and human-readable stderr wording may still be refined before `1.0`.
-- **Machine-readable outputs**:
-  - `--report json`, `sarif` (SARIF v2.1.0), `github`, `gitlab`, `junit`, `basic`, and `problem` (RFC 9457) carry stable top-level structures and diagnostic codes; new fields or codes may be added. `diff --report ndjson` lines are stable as well.
-  - `stury serve` NDJSON operations (`ping`, `stats`, `compile`, `query`, `check`, `convert`, `fmt`) and error codes are documented in [docs/cli.md](docs/cli.md#serve) (experimental; may change before 1.0). Unknown request fields are rejected strictly.
-  - `stury.toml` uses `version = 1` with strict key validation (`docs/schemas/stury.schema.json`).
+### 1. Command-Line Interface (`stury`)
 
-### C ABI (`src/capi/stury.h` / `libstury`)
+- **Core subcommands & flags:** Default `sq` querying, `--jq` (jq 1.8.2 parity floor and `0–5` / `130` / `141` / `halt_error(N)` exit codes), `--sql`, `--jsonpath`, `--xpath`, `--css`, `--peg`, and subcommands (`validate`/`check`, `fmt`, `edit`, `patch`, `diff`, `merge`, `inspect`, `schema`, `db`, `config`, `repl`, `serve`, `mcp`, `completions`, `help`) maintain backward-compatible flag semantics across `1.x`.
+- **Machine-readable reports:** `--report json`, `sarif` (SARIF v2.1.0), `github`, `gitlab`, and `junit` preserve top-level schemas and diagnostic codes across `1.x`; additive fields and new diagnostic codes may be introduced in minor releases.
+- **Project configuration (`stury.toml`):** `version = 1` schema remains backward-compatible across `1.x`. The published JSON Schema lives at [docs/schemas/stury.schema.json](docs/schemas/stury.schema.json) (reproducible via `stury config schema`), and editors supporting TOML schema comments can pin `#:schema https://raw.githubusercontent.com/filip-41/stury/main/docs/schemas/stury.schema.json` at the top of `stury.toml`.
+- **Human-readable stderr wording & `--explain` text:** Informational diagnostics and plan pretty-printing are not a machine-parsing contract and may improve in any release.
 
-- The C99/C11/C++11 API in `src/capi/stury.h` is **unstable pre-1.0**: struct layouts, enum ordinals, and function signatures may change across `0.x` minor releases.
-- Pin a specific release tag when embedding `libstury`, and rebuild C/C++/Python bindings against the matching `stury.h` header when upgrading. ABI stability guarantees begin at `1.0.0`.
+### 2. Rust Public Facade (`stury::*`)
 
-### Odin Library Packages (`src/`)
+- **Stable surface:** Crate-root facade functions (`sniff`, `validate`, `validate_with_options`, `format`, `convert`, `convert_with_read_options`, `edit`, `diff`, `diff_formats`, `patch`, `merge`), `stury::Error` / `ErrorKind`, `FormatId` / `FormatCaps`, `ReadOptions` / `WriteOptions`, `EditSession`, `QueryEngine`, `SchemaDoc` and `ops::schema::*`, `ops::store::DbEngine` and `ops::store::*`, `host::*`, `SturyDecode` / `SturyEncode` (`derive`), and `serde_bridge` (`serde`).
+- **Extensible enums & option structs:** Public enums (`FormatId`, `ErrorKind`, `QueryError`, `SchemaError`, `StyError`, `DbError`, `IsaTier`, etc.) and select option structs are marked `#[non_exhaustive]` so minor releases can add variants or fields safely.
+- **Hidden internals:** Modules marked `#[doc(hidden)]` (`engine`, `io`, `ir`, `kern`, `lang`) are internal implementation details and carry no SemVer guarantee.
 
-- `stury:stury` is the primary high-level entry point; format packages (`stury:formats/*`) and language packages (`stury:lang/*`) may also be imported directly for dead-stripping.
-- Before `1.0.0`, unused or awkward public symbols may be trimmed, renamed, or reorganized across `0.x` minor releases without shims. Internal `lib/` packages carry no compatibility guarantee.
-- Minimum Odin toolchain: tracks the Odin version pinned in [README.md](README.md#development) and CI (`dev-2026-12-bf8d7f893` on LLVM 22).
+### 3. C99/C11 ABI (`bindings/c/include/stury.h` / `libstury_c`)
 
-## Deprecations
+- **`STURY_ABI_VERSION == 1`:** All 52 exported `stury_*` symbols, error code ordinals (`STURY_OK`..`STURY_ERR_PANIC`), format ordinals (`STURY_FORMAT_JSON`..`STURY_FORMAT_STY`), node kind ordinals, flag bit positions, and opaque handle semantics (`stury_doc_t`, `StuCursorV1`, `stury_edit_t`, `stury_schema_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`) remain ABI-compatible across `1.x`.
+- **Apache Arrow C Data & C Stream:** `ArrowSchema`, `ArrowArray`, and `ArrowArrayStream` match the official Apache Arrow C ABI verbatim.
+- Minor releases may add new `stury_*` symbols without bumping `STURY_ABI_VERSION`; breaking ABI changes bump `STURY_ABI_VERSION` and major version together.
 
-- Pre-1.0, breaking changes may ship directly in a `0.x.0` minor release with migration notes in [CHANGELOG.md](CHANGELOG.md). Where a replacement exists for a widely used CLI flag or config key, we prefer documenting the migration path in release notes (and, where practical, emitting an actionable error or suggestion).
-- Security fixes follow [SECURITY.md](SECURITY.md) and may tighten input validation or default resource limits in any release.
+### 4. Native On-Disk Formats (`.sty` & `.dbsty/` — Experimental)
+
+The `.sty` single-file columnar container and `.dbsty/` embedded MVCC directory database on-disk wire formats are currently **experimental** and exempt from the initial `1.0.0` freeze until they have been battle-tested in external production workloads. Format-breaking adjustments remain possible across `0.6.x` and early `1.x` releases (announced clearly in [CHANGELOG.md](CHANGELOG.md)) before graduating to a frozen wire contract:
+
+- **`.sty` (`STYF v1.0`, experimental):** `MAJOR_VERSION = 1`, `MINOR_VERSION = 0`. Once frozen, forward compatibility will be governed by the 64-bit capability mask: bits `0..31` are mandatory reader capabilities (unknown required bits return `StyError::UnsupportedCapability`), and bits `32..63` are optional hints (safely skipped by older readers).
+- **`.dbsty/` (v1.0, experimental):** Superblock (`DBSTYSB1` v1), lock frame (`DBSTYLK1` v1), WAL (`WBTX`), Manifest (`MNFE` v1), CoW B+Tree (`DBPG`), and `.sidx` (`STYS` v1) wire formats reserve high ignorable-tag bits (`0x80` / `0x8000`) for future backward-compatible minor extensions once graduated from experimental status.
+
+### 5. Minimum Supported Rust Version (MSRV)
+
+- `stury` targets **Rust 1.89.0** (`edition = "2024"`), verified continuously by `make msrv` and CI.
+- Raising the MSRV is treated as a minor-version change (`1.x.0`), never a patch release, and is announced clearly in [CHANGELOG.md](CHANGELOG.md).

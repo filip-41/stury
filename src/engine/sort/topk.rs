@@ -1,0 +1,1455 @@
+//! Compact columnar row store and lightweight index-heap [`TopKCollector`]
+//! (`ORDER BY ... LIMIT k`).
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+use crate::ir::{CmpMode, SortKey};
+use crate::model::columnar::hash::{f64_to_minmax_u64, f64_to_sortable_u64};
+use crate::model::columnar::{
+    BATCH_SIZE, BudgetAccount, BufferBackingList, ColumnData, ColumnVector, LogicalType,
+    OwnedBatch, ScalarValue, StringView, ValidityBitmap, VectorBatch,
+};
+
+use super::super::EngineError;
+use super::super::budget::MemoryReservation;
+use super::super::row_store::{append_arena_view, flush_arena_chunk};
+use super::super::unwrap_dict_type;
+use super::gather::scalars_rows_to_owned_batch_with_budget;
+use super::{
+    check_sort_keys, cmp_col_row_vs_scalar, cmp_nulls, cmp_scalars, col_row_is_null, f64_sort_key,
+};
+
+const STATE_VALID: u8 = 0;
+const STATE_NULL: u8 = 1;
+const STATE_ABSENT: u8 = 2;
+
+#[inline(always)]
+fn prefix4_be(b: &[u8]) -> u32 {
+    let mut a = [0u8; 4];
+    let n = b.len().min(4);
+    a[..n].copy_from_slice(&b[..n]);
+    u32::from_be_bytes(a)
+}
+
+#[inline]
+fn scalar_extra_bytes(val: &ScalarValue) -> usize {
+    match val {
+        ScalarValue::Utf8(s) => s.len(),
+        ScalarValue::Binary(b) | ScalarValue::Variant(b) => b.len(),
+        ScalarValue::List(xs) => xs
+            .iter()
+            .map(|v| core::mem::size_of::<ScalarValue>().saturating_add(scalar_extra_bytes(v)))
+            .fold(0usize, usize::saturating_add),
+        ScalarValue::Struct(fs) => fs
+            .iter()
+            .map(|(k, v)| {
+                k.len()
+                    .saturating_add(core::mem::size_of::<ScalarValue>())
+                    .saturating_add(scalar_extra_bytes(v))
+            })
+            .fold(0usize, usize::saturating_add),
+        _ => 0,
+    }
+}
+
+#[derive(Debug)]
+enum SlotKind {
+    I64(Vec<i64>),
+    U64(Vec<u64>),
+    I32(Vec<i32>),
+    I128(Vec<i128>),
+    F64(Vec<f64>),
+    Bool(Vec<u8>),
+    Bytes {
+        views: Vec<StringView>,
+        arena: Vec<u8>,
+        live_bytes: usize,
+    },
+    Other {
+        vals: Vec<ScalarValue>,
+        extra_bytes: usize,
+    },
+}
+
+#[derive(Debug)]
+struct SlotCol {
+    kind: SlotKind,
+    /// Lazily allocated only when a null or absent value is stored (`0=valid, 1=null, 2=absent`).
+    states: Option<Vec<u8>>,
+}
+
+impl SlotCol {
+    fn new(ty: &LogicalType, cap: usize) -> Self {
+        let kind = match ty.unwrap_dict() {
+            LogicalType::Int64
+            | LogicalType::Timestamp64 { .. }
+            | LogicalType::Decimal {
+                precision: 10..=18, ..
+            } => SlotKind::I64(Vec::with_capacity(cap)),
+            LogicalType::UInt64 => SlotKind::U64(Vec::with_capacity(cap)),
+            LogicalType::Int32
+            | LogicalType::Date32
+            | LogicalType::Decimal {
+                precision: 0..=9, ..
+            } => SlotKind::I32(Vec::with_capacity(cap)),
+            LogicalType::Decimal { .. } => SlotKind::I128(Vec::with_capacity(cap)),
+            LogicalType::Float64 => SlotKind::F64(Vec::with_capacity(cap)),
+            LogicalType::Bool => SlotKind::Bool(Vec::with_capacity(cap)),
+            LogicalType::Utf8 | LogicalType::Binary => SlotKind::Bytes {
+                views: Vec::with_capacity(cap),
+                arena: Vec::new(),
+                live_bytes: 0,
+            },
+            _ => SlotKind::Other {
+                vals: Vec::with_capacity(cap),
+                extra_bytes: 0,
+            },
+        };
+        Self { kind, states: None }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.kind {
+            SlotKind::I64(v) => v.len(),
+            SlotKind::U64(v) => v.len(),
+            SlotKind::I32(v) => v.len(),
+            SlotKind::I128(v) => v.len(),
+            SlotKind::F64(v) => v.len(),
+            SlotKind::Bool(v) => v.len(),
+            SlotKind::Bytes { views, .. } => views.len(),
+            SlotKind::Other { vals, .. } => vals.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn state_at(&self, slot: usize) -> u8 {
+        self.states.as_ref().map_or(STATE_VALID, |s| s[slot])
+    }
+
+    #[inline(always)]
+    fn is_null_or_absent(&self, slot: usize) -> bool {
+        self.state_at(slot) != STATE_VALID
+    }
+
+    #[inline]
+    fn set_state(&mut self, slot: usize, state: u8, total_len: usize) {
+        if state == STATE_VALID {
+            if let Some(st) = self.states.as_mut() {
+                if st.len() < total_len {
+                    st.resize(total_len, STATE_VALID);
+                }
+                st[slot] = STATE_VALID;
+            }
+        } else {
+            let st = self
+                .states
+                .get_or_insert_with(|| vec![STATE_VALID; total_len]);
+            if st.len() < total_len {
+                st.resize(total_len, STATE_VALID);
+            }
+            st[slot] = state;
+        }
+    }
+
+    #[inline]
+    fn estimated_bytes(&self) -> usize {
+        let base = match &self.kind {
+            SlotKind::I64(v) => v.len().saturating_mul(8),
+            SlotKind::U64(v) => v.len().saturating_mul(8),
+            SlotKind::I32(v) => v.len().saturating_mul(4),
+            SlotKind::I128(v) => v.len().saturating_mul(16),
+            SlotKind::F64(v) => v.len().saturating_mul(8),
+            SlotKind::Bool(v) => v.len(),
+            SlotKind::Bytes { views, arena, .. } => views
+                .len()
+                .saturating_mul(core::mem::size_of::<StringView>())
+                .saturating_add(arena.len()),
+            SlotKind::Other { vals, extra_bytes } => vals
+                .len()
+                .saturating_mul(core::mem::size_of::<ScalarValue>())
+                .saturating_add(*extra_bytes),
+        };
+        base.saturating_add(self.states.as_ref().map_or(0, Vec::len))
+    }
+
+    #[inline(always)]
+    fn bytes_at(&self, slot: usize) -> &[u8] {
+        match &self.kind {
+            SlotKind::Bytes { views, arena, .. } => {
+                let sv = views[slot];
+                if let Some(inl) = sv.inline_bytes() {
+                    // `inline_bytes` borrows from local `sv`; read from `views[slot]` instead.
+                    let _ = inl;
+                    views[slot].inline_bytes().unwrap()
+                } else {
+                    let off = sv.offset().unwrap_or(0) as usize;
+                    &arena[off..off + sv.len()]
+                }
+            }
+            _ => &[],
+        }
+    }
+
+    fn store_bytes_into(
+        views: &mut Vec<StringView>,
+        arena: &mut Vec<u8>,
+        live_bytes: &mut usize,
+        slot: Option<usize>,
+        bytes: &[u8],
+    ) -> Result<(), EngineError> {
+        let old_len = slot.map_or(0, |idx| {
+            let old = views[idx];
+            if old.is_inline() { 0 } else { old.len() }
+        });
+        let sv = if let Some(inl) = StringView::try_new_inline(bytes) {
+            inl
+        } else {
+            if arena.len().saturating_add(bytes.len()) > u32::MAX as usize
+                && arena.len() > *live_bytes
+            {
+                Self::compact_bytes_arena(views, arena, live_bytes)?;
+            }
+            let off = u32::try_from(arena.len()).map_err(|_| EngineError::OutOfMemory)?;
+            if arena
+                .len()
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > u32::MAX as usize)
+            {
+                return Err(EngineError::OutOfMemory);
+            }
+            arena.extend_from_slice(bytes);
+            StringView::new_outline(bytes, 0, off)
+        };
+        if slot.is_some() {
+            *live_bytes = live_bytes.saturating_sub(old_len);
+        }
+        if !sv.is_inline() {
+            *live_bytes = live_bytes.saturating_add(bytes.len());
+        }
+        if let Some(idx) = slot {
+            views[idx] = sv;
+            if arena.len() > live_bytes.saturating_mul(2).saturating_add(4096) {
+                Self::compact_bytes_arena(views, arena, live_bytes)?;
+            }
+        } else {
+            views.push(sv);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact_bytes_arena(
+        views: &mut [StringView],
+        arena: &mut Vec<u8>,
+        live_bytes: &mut usize,
+    ) -> Result<(), EngineError> {
+        let mut new_arena = Vec::with_capacity(*live_bytes);
+        let mut live = 0usize;
+        for sv in views.iter_mut() {
+            if !sv.is_inline() && !sv.is_empty() {
+                let off = sv.offset().unwrap_or(0) as usize;
+                let len = sv.len();
+                let new_off =
+                    u32::try_from(new_arena.len()).map_err(|_| EngineError::OutOfMemory)?;
+                new_arena.extend_from_slice(&arena[off..off + len]);
+                *sv = sv.with_loc(0, new_off);
+                live = live.saturating_add(len);
+            }
+        }
+        *arena = new_arena;
+        *live_bytes = live;
+        Ok(())
+    }
+
+    fn write_from_col(
+        &mut self,
+        slot: Option<usize>,
+        col: &ColumnVector<'_>,
+        phys: usize,
+    ) -> Result<(), EngineError> {
+        let state = if col_row_is_null(col, phys) {
+            if col.is_absent(phys) {
+                STATE_ABSENT
+            } else {
+                STATE_NULL
+            }
+        } else {
+            STATE_VALID
+        };
+
+        let write_idx = slot.unwrap_or_else(|| self.len());
+        macro_rules! write_prim {
+            ($dst:expr, $read:ident, $zero:expr) => {{
+                let val = if state == STATE_VALID {
+                    $read(col, phys)
+                } else {
+                    $zero
+                };
+                if let Some(i) = slot {
+                    $dst[i] = val;
+                } else {
+                    $dst.push(val);
+                }
+            }};
+        }
+        match &mut self.kind {
+            SlotKind::I64(dst) => write_prim!(dst, read_col_i64, 0),
+            SlotKind::U64(dst) => write_prim!(dst, read_col_u64, 0),
+            SlotKind::I32(dst) => write_prim!(dst, read_col_i32, 0),
+            SlotKind::I128(dst) => write_prim!(dst, read_col_i128, 0),
+            SlotKind::F64(dst) => write_prim!(dst, read_col_f64, 0.0),
+            SlotKind::Bool(dst) => write_prim!(dst, read_col_bool, 0),
+            SlotKind::Bytes {
+                views,
+                arena,
+                live_bytes,
+            } => {
+                if state != STATE_VALID {
+                    Self::store_bytes_into(views, arena, live_bytes, slot, &[])?;
+                } else {
+                    write_col_bytes(col, phys, views, arena, live_bytes, slot)?;
+                }
+            }
+            SlotKind::Other { vals, extra_bytes } => {
+                let sv = col.slice_row_typed_scalar(phys);
+                let add = scalar_extra_bytes(&sv);
+                if let Some(i) = slot {
+                    *extra_bytes = extra_bytes
+                        .saturating_sub(scalar_extra_bytes(&vals[i]))
+                        .saturating_add(add);
+                    vals[i] = sv;
+                } else {
+                    *extra_bytes = extra_bytes.saturating_add(add);
+                    vals.push(sv);
+                }
+            }
+        }
+        let new_len = self.len();
+        self.set_state(write_idx, state, new_len);
+        Ok(())
+    }
+
+    fn write_from_slot(
+        &mut self,
+        dst_slot: Option<usize>,
+        src: &Self,
+        src_slot: usize,
+    ) -> Result<(), EngineError> {
+        let state = src.state_at(src_slot);
+        let write_idx = dst_slot.unwrap_or_else(|| self.len());
+        macro_rules! copy_prim {
+            ($d:expr, $s:expr) => {
+                if let Some(i) = dst_slot {
+                    $d[i] = $s[src_slot];
+                } else {
+                    $d.push($s[src_slot]);
+                }
+            };
+        }
+        match (&mut self.kind, &src.kind) {
+            (SlotKind::I64(d), SlotKind::I64(s)) => copy_prim!(d, s),
+            (SlotKind::U64(d), SlotKind::U64(s)) => copy_prim!(d, s),
+            (SlotKind::I32(d), SlotKind::I32(s)) => copy_prim!(d, s),
+            (SlotKind::I128(d), SlotKind::I128(s)) => copy_prim!(d, s),
+            (SlotKind::F64(d), SlotKind::F64(s)) => copy_prim!(d, s),
+            (SlotKind::Bool(d), SlotKind::Bool(s)) => copy_prim!(d, s),
+            (
+                SlotKind::Bytes {
+                    views,
+                    arena,
+                    live_bytes,
+                },
+                SlotKind::Bytes { .. },
+            ) => {
+                let bytes = if state == STATE_VALID {
+                    src.bytes_at(src_slot)
+                } else {
+                    &[]
+                };
+                Self::store_bytes_into(views, arena, live_bytes, dst_slot, bytes)?;
+            }
+            (SlotKind::Other { vals, extra_bytes }, SlotKind::Other { vals: src_vals, .. }) => {
+                let sv = src_vals[src_slot].clone();
+                let add = scalar_extra_bytes(&sv);
+                if let Some(i) = dst_slot {
+                    *extra_bytes = extra_bytes
+                        .saturating_sub(scalar_extra_bytes(&vals[i]))
+                        .saturating_add(add);
+                    vals[i] = sv;
+                } else {
+                    *extra_bytes = extra_bytes.saturating_add(add);
+                    vals.push(sv);
+                }
+            }
+            _ => unreachable!("mismatched CompactRowStore column types"),
+        }
+        let new_len = self.len();
+        self.set_state(write_idx, state, new_len);
+        Ok(())
+    }
+
+    fn to_scalar(&self, slot: usize, ty: &LogicalType) -> ScalarValue {
+        match self.state_at(slot) {
+            STATE_NULL => return ScalarValue::Null,
+            STATE_ABSENT => return ScalarValue::Absent,
+            _ => {}
+        }
+        match (&self.kind, ty.unwrap_dict()) {
+            (SlotKind::I64(v), LogicalType::Timestamp64 { unit, tz_id }) => {
+                ScalarValue::Timestamp64 {
+                    ticks: v[slot],
+                    unit: *unit,
+                    tz_id: *tz_id,
+                }
+            }
+            (SlotKind::I64(v), LogicalType::Decimal { precision, scale }) => {
+                ScalarValue::Decimal128 {
+                    value: i128::from(v[slot]),
+                    precision: *precision,
+                    scale: *scale,
+                }
+            }
+            (SlotKind::I64(v), _) => ScalarValue::Int64(v[slot]),
+            (SlotKind::U64(v), _) => ScalarValue::UInt64(v[slot]),
+            (SlotKind::I32(v), LogicalType::Date32) => ScalarValue::Date32(v[slot]),
+            (SlotKind::I32(v), LogicalType::Decimal { precision, scale }) => {
+                ScalarValue::Decimal128 {
+                    value: i128::from(v[slot]),
+                    precision: *precision,
+                    scale: *scale,
+                }
+            }
+            (SlotKind::I32(v), _) => ScalarValue::Int32(v[slot]),
+            (SlotKind::I128(v), LogicalType::Decimal { precision, scale }) => {
+                ScalarValue::Decimal128 {
+                    value: v[slot],
+                    precision: *precision,
+                    scale: *scale,
+                }
+            }
+            (SlotKind::I128(v), _) => ScalarValue::Int128(v[slot]),
+            (SlotKind::F64(v), _) => ScalarValue::Float64(v[slot]),
+            (SlotKind::Bool(v), _) => ScalarValue::Bool(v[slot] != 0),
+            (SlotKind::Bytes { .. }, LogicalType::Binary) => {
+                ScalarValue::Binary(self.bytes_at(slot).to_vec())
+            }
+            (SlotKind::Bytes { .. }, _) => ScalarValue::Utf8(
+                alloc::string::String::from_utf8_lossy(self.bytes_at(slot)).into_owned(),
+            ),
+            (SlotKind::Other { vals, .. }, _) => vals[slot].clone(),
+        }
+    }
+}
+
+macro_rules! define_read_col_prim {
+    ($name:ident, $ty:ty, $flat:ident, $flat_map:expr, $zero:expr, { $( $pat:pat => $expr:expr ),+ $(,)? }) => {
+        #[inline(always)]
+        fn $name(col: &ColumnVector<'_>, phys: usize) -> $ty {
+            let from_scalar = |v: &ScalarValue| match v {
+                $( $pat => $expr, )+
+                _ => $zero,
+            };
+            match &col.data {
+                ColumnData::$flat(v) => ($flat_map)(v[phys]),
+                ColumnData::Dictionary { keys, values } => $name(values, keys.get(phys)),
+                ColumnData::Constant { value, .. } => from_scalar(value),
+                _ => from_scalar(&col.slice_row_typed_scalar(phys)),
+            }
+        }
+    };
+}
+
+define_read_col_prim!(read_col_i64, i64, FlatI64, |x| x, 0, {
+    ScalarValue::Int64(x) | ScalarValue::Timestamp64 { ticks: x, .. } => *x,
+    ScalarValue::Decimal128 { value: x, .. } => *x as i64,
+});
+define_read_col_prim!(read_col_u64, u64, FlatU64, |x| x, 0, { ScalarValue::UInt64(x) => *x });
+define_read_col_prim!(read_col_i32, i32, FlatI32, |x| x, 0, {
+    ScalarValue::Int32(x) | ScalarValue::Date32(x) => *x,
+    ScalarValue::Decimal128 { value: x, .. } => *x as i32,
+});
+define_read_col_prim!(read_col_i128, i128, FlatI128, |x| x, 0, {
+    ScalarValue::Int128(x) | ScalarValue::Decimal128 { value: x, .. } => *x,
+});
+define_read_col_prim!(read_col_f64, f64, FlatF64, |x| x, 0.0, { ScalarValue::Float64(x) => *x });
+define_read_col_prim!(read_col_bool, u8, FlatBool, |x| u8::from(x != 0), 0, {
+    ScalarValue::Bool(x) => u8::from(*x),
+});
+
+#[inline]
+fn write_col_bytes(
+    col: &ColumnVector<'_>,
+    phys: usize,
+    views: &mut Vec<StringView>,
+    arena: &mut Vec<u8>,
+    live_bytes: &mut usize,
+    slot: Option<usize>,
+) -> Result<(), EngineError> {
+    match &col.data {
+        ColumnData::StringView {
+            views: svs,
+            buffers,
+        } => {
+            let bytes = svs[phys].as_bytes(buffers);
+            SlotCol::store_bytes_into(views, arena, live_bytes, slot, bytes)
+        }
+        ColumnData::Dictionary { keys, values } => {
+            write_col_bytes(values, keys.get(phys), views, arena, live_bytes, slot)
+        }
+        ColumnData::Constant { value, .. } => match value {
+            ScalarValue::Utf8(s) => {
+                SlotCol::store_bytes_into(views, arena, live_bytes, slot, s.as_bytes())
+            }
+            ScalarValue::Binary(b) => SlotCol::store_bytes_into(views, arena, live_bytes, slot, b),
+            _ => SlotCol::store_bytes_into(views, arena, live_bytes, slot, &[]),
+        },
+        _ => match col.slice_row_typed_scalar(phys) {
+            ScalarValue::Utf8(s) => {
+                SlotCol::store_bytes_into(views, arena, live_bytes, slot, s.as_bytes())
+            }
+            ScalarValue::Binary(b) => SlotCol::store_bytes_into(views, arena, live_bytes, slot, &b),
+            _ => SlotCol::store_bytes_into(views, arena, live_bytes, slot, &[]),
+        },
+    }
+}
+
+#[inline]
+fn cmp_slot_col_across(
+    col_a: &SlotCol,
+    a: usize,
+    col_b: &SlotCol,
+    b: usize,
+    key: &SortKey,
+    mode: CmpMode,
+) -> Ordering {
+    if let Some(ord) = cmp_nulls(
+        col_a.is_null_or_absent(a),
+        col_b.is_null_or_absent(b),
+        key,
+        mode,
+    ) {
+        return ord;
+    }
+    let ord = match (&col_a.kind, &col_b.kind) {
+        (SlotKind::I64(va), SlotKind::I64(vb)) => va[a].cmp(&vb[b]),
+        (SlotKind::U64(va), SlotKind::U64(vb)) => va[a].cmp(&vb[b]),
+        (SlotKind::I32(va), SlotKind::I32(vb)) => va[a].cmp(&vb[b]),
+        (SlotKind::I128(va), SlotKind::I128(vb)) => va[a].cmp(&vb[b]),
+        (SlotKind::F64(va), SlotKind::F64(vb)) => {
+            f64_sort_key(va[a], mode).cmp(&f64_sort_key(vb[b], mode))
+        }
+        (SlotKind::Bool(va), SlotKind::Bool(vb)) => (va[a] != 0).cmp(&(vb[b] != 0)),
+        (SlotKind::Bytes { .. }, SlotKind::Bytes { .. }) => {
+            col_a.bytes_at(a).cmp(col_b.bytes_at(b))
+        }
+        (SlotKind::Other { vals: va, .. }, SlotKind::Other { vals: vb, .. }) => {
+            return cmp_scalars(&va[a], &vb[b], key, mode);
+        }
+        _ => unreachable!("mismatched CompactRowStore column types"),
+    };
+    if key.descending { ord.reverse() } else { ord }
+}
+
+#[inline]
+fn cmp_batch_col_vs_slot(
+    bcol: &ColumnVector<'_>,
+    phys: usize,
+    scol: &SlotCol,
+    slot: usize,
+    key: &SortKey,
+    mode: CmpMode,
+) -> Ordering {
+    if let SlotKind::Other { vals, .. } = &scol.kind {
+        return cmp_col_row_vs_scalar(bcol, phys, &vals[slot], key, mode);
+    }
+    if let Some(ord) = cmp_nulls(
+        col_row_is_null(bcol, phys),
+        scol.is_null_or_absent(slot),
+        key,
+        mode,
+    ) {
+        return ord;
+    }
+    let ord = match &scol.kind {
+        SlotKind::I64(s) => read_col_i64(bcol, phys).cmp(&s[slot]),
+        SlotKind::U64(s) => read_col_u64(bcol, phys).cmp(&s[slot]),
+        SlotKind::I32(s) => read_col_i32(bcol, phys).cmp(&s[slot]),
+        SlotKind::I128(s) => read_col_i128(bcol, phys).cmp(&s[slot]),
+        SlotKind::F64(s) => {
+            f64_sort_key(read_col_f64(bcol, phys), mode).cmp(&f64_sort_key(s[slot], mode))
+        }
+        SlotKind::Bool(s) => (read_col_bool(bcol, phys) != 0).cmp(&(s[slot] != 0)),
+        SlotKind::Bytes { .. } => {
+            let rhs = scol.bytes_at(slot);
+            cmp_col_bytes_vs_slice(bcol, phys, rhs)
+        }
+        SlotKind::Other { .. } => unreachable!(),
+    };
+    if key.descending { ord.reverse() } else { ord }
+}
+
+#[inline]
+fn cmp_col_bytes_vs_slice(col: &ColumnVector<'_>, phys: usize, rhs: &[u8]) -> Ordering {
+    match &col.data {
+        ColumnData::StringView { views, buffers } => views[phys].as_bytes(buffers).cmp(rhs),
+        ColumnData::Dictionary { keys, values } => {
+            cmp_col_bytes_vs_slice(values, keys.get(phys), rhs)
+        }
+        ColumnData::Constant { value, .. } => match value {
+            ScalarValue::Utf8(s) => s.as_bytes().cmp(rhs),
+            ScalarValue::Binary(b) => b.as_slice().cmp(rhs),
+            _ => b"".as_slice().cmp(rhs),
+        },
+        _ => match col.slice_row_typed_scalar(phys) {
+            ScalarValue::Utf8(s) => s.as_bytes().cmp(rhs),
+            ScalarValue::Binary(b) => b.as_slice().cmp(rhs),
+            _ => b"".as_slice().cmp(rhs),
+        },
+    }
+}
+
+/// Compact columnar slot store backing [`TopKCollector`] (zero per-row `Vec<ScalarValue>` / `Arc`
+/// churn, reusing overwritten worst-row slots in place).
+#[derive(Debug)]
+struct CompactRowStore {
+    cols: Vec<SlotCol>,
+    len: usize,
+    has_other: bool,
+}
+
+impl CompactRowStore {
+    fn new(schema: &[LogicalType], init_cap: usize) -> Self {
+        let cols: Vec<SlotCol> = schema.iter().map(|ty| SlotCol::new(ty, init_cap)).collect();
+        let has_other = cols
+            .iter()
+            .any(|c| matches!(c.kind, SlotKind::Other { .. }));
+        Self {
+            cols,
+            len: 0,
+            has_other,
+        }
+    }
+
+    #[inline]
+    fn estimated_bytes(&self) -> usize {
+        self.cols
+            .iter()
+            .map(SlotCol::estimated_bytes)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    #[inline]
+    fn push_from_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        phys: usize,
+    ) -> Result<u32, EngineError> {
+        let slot = self.len;
+        for (scol, bcol) in self.cols.iter_mut().zip(&batch.columns) {
+            scol.write_from_col(None, bcol, phys)?;
+        }
+        self.len += 1;
+        Ok(slot as u32)
+    }
+
+    #[inline]
+    fn overwrite_from_batch(
+        &mut self,
+        slot: u32,
+        batch: &VectorBatch<'_>,
+        phys: usize,
+    ) -> Result<(), EngineError> {
+        let idx = slot as usize;
+        for (scol, bcol) in self.cols.iter_mut().zip(&batch.columns) {
+            scol.write_from_col(Some(idx), bcol, phys)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_from_store(&mut self, other: &Self, other_slot: u32) -> Result<u32, EngineError> {
+        let slot = self.len;
+        for (dst, src) in self.cols.iter_mut().zip(&other.cols) {
+            dst.write_from_slot(None, src, other_slot as usize)?;
+        }
+        self.len += 1;
+        Ok(slot as u32)
+    }
+
+    #[inline]
+    fn overwrite_from_store(
+        &mut self,
+        slot: u32,
+        other: &Self,
+        other_slot: u32,
+    ) -> Result<(), EngineError> {
+        let idx = slot as usize;
+        for (dst, src) in self.cols.iter_mut().zip(&other.cols) {
+            dst.write_from_slot(Some(idx), src, other_slot as usize)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn cmp_slots(&self, a: u32, b: u32, keys: &[SortKey], mode: CmpMode) -> Ordering {
+        for k in keys {
+            let ord = cmp_slot_col_across(
+                &self.cols[k.col],
+                a as usize,
+                &self.cols[k.col],
+                b as usize,
+                k,
+                mode,
+            );
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
+    #[inline]
+    fn cmp_slot_vs_other(
+        &self,
+        a: u32,
+        other: &Self,
+        b: u32,
+        keys: &[SortKey],
+        mode: CmpMode,
+    ) -> Ordering {
+        for k in keys {
+            let ord = cmp_slot_col_across(
+                &self.cols[k.col],
+                a as usize,
+                &other.cols[k.col],
+                b as usize,
+                k,
+                mode,
+            );
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
+    #[inline]
+    fn cmp_batch_row_vs_slot(
+        &self,
+        batch: &VectorBatch<'_>,
+        phys: usize,
+        slot: u32,
+        keys: &[SortKey],
+        mode: CmpMode,
+    ) -> Ordering {
+        for k in keys {
+            let ord = cmp_batch_col_vs_slot(
+                &batch.columns[k.col],
+                phys,
+                &self.cols[k.col],
+                slot as usize,
+                k,
+                mode,
+            );
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
+    #[inline]
+    fn extract_single_cutoff(
+        &self,
+        col_idx: usize,
+        slot: u32,
+        ty: &LogicalType,
+        data: &ColumnData<'_>,
+        mode: CmpMode,
+    ) -> Option<SingleKeyCutoff> {
+        let scol = &self.cols[col_idx];
+        let s = slot as usize;
+        if scol.is_null_or_absent(s) {
+            return None;
+        }
+        match (ty, data, &scol.kind) {
+            (LogicalType::Int64, ColumnData::FlatI64(_), SlotKind::I64(v)) => {
+                Some(SingleKeyCutoff::I64(v[s]))
+            }
+            (LogicalType::UInt64, ColumnData::FlatU64(_), SlotKind::U64(v)) => {
+                Some(SingleKeyCutoff::U64(v[s]))
+            }
+            (
+                LogicalType::Int32 | LogicalType::Date32,
+                ColumnData::FlatI32(_),
+                SlotKind::I32(v),
+            ) => Some(SingleKeyCutoff::I32(v[s])),
+            (LogicalType::Float64, ColumnData::FlatF64(_), SlotKind::F64(v)) => {
+                Some(SingleKeyCutoff::F64(f64_sort_key(v[s], mode)))
+            }
+            (
+                LogicalType::Utf8 | LogicalType::Binary,
+                ColumnData::StringView { .. },
+                SlotKind::Bytes { .. },
+            ) => Some(SingleKeyCutoff::BytesPrefix4(prefix4_be(scol.bytes_at(s)))),
+            _ => None,
+        }
+    }
+
+    fn gather_slots_to_batch(
+        &self,
+        slots: &[u32],
+        schema: &[LogicalType],
+        batch_seq: u64,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<OwnedBatch, EngineError> {
+        let n = slots.len();
+        if self.has_other {
+            let rows: Vec<Vec<ScalarValue>> = slots
+                .iter()
+                .map(|&s| {
+                    self.cols
+                        .iter()
+                        .zip(schema)
+                        .map(|(c, ty)| c.to_scalar(s as usize, ty))
+                        .collect()
+                })
+                .collect();
+            return scalars_rows_to_owned_batch_with_budget(&rows, schema, batch_seq, budget);
+        }
+
+        let mut columns = Vec::with_capacity(self.cols.len());
+        for (scol, ty) in self.cols.iter().zip(schema) {
+            let (mut val_bm, mut abs_bm) = (None, None);
+            if let Some(states) = scol.states.as_ref() {
+                for (r, &slot) in slots.iter().enumerate() {
+                    match states[slot as usize] {
+                        STATE_VALID => {}
+                        STATE_NULL => {
+                            val_bm
+                                .get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                                .set_null(r);
+                        }
+                        _ => {
+                            val_bm
+                                .get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                                .set_null(r);
+                            abs_bm
+                                .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(n)))
+                                .set_valid(r);
+                        }
+                    }
+                }
+            }
+            macro_rules! gather_prim {
+                ($src:expr, $var:ident) => {{
+                    let mut v = Vec::with_capacity(n);
+                    for &s in slots {
+                        v.push($src[s as usize]);
+                    }
+                    ColumnData::$var(v)
+                }};
+            }
+            let data = match &scol.kind {
+                SlotKind::I64(src) => gather_prim!(src, FlatI64),
+                SlotKind::U64(src) => gather_prim!(src, FlatU64),
+                SlotKind::I32(src) => gather_prim!(src, FlatI32),
+                SlotKind::I128(src) => gather_prim!(src, FlatI128),
+                SlotKind::F64(src) => gather_prim!(src, FlatF64),
+                SlotKind::Bool(src) => gather_prim!(src, FlatBool),
+                SlotKind::Bytes { .. } => {
+                    let mut views = Vec::with_capacity(n);
+                    let mut buffers = BufferBackingList::Empty;
+                    let mut str_arena = Vec::new();
+                    for &s in slots {
+                        let s = s as usize;
+                        if scol.is_null_or_absent(s) {
+                            views.push(StringView::EMPTY);
+                        } else {
+                            let bytes = scol.bytes_at(s);
+                            views.push(append_arena_view(
+                                bytes,
+                                &mut str_arena,
+                                &mut buffers,
+                                budget,
+                            )?);
+                        }
+                    }
+                    flush_arena_chunk(&mut str_arena, &mut buffers, budget)?;
+                    ColumnData::StringView { views, buffers }
+                }
+                SlotKind::Other { .. } => unreachable!(),
+            };
+            columns.push(ColumnVector::with_validity_and_absent(
+                ty.clone(),
+                data,
+                val_bm,
+                abs_bm,
+            ));
+        }
+        Ok(VectorBatch::dense(columns, n, batch_seq))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SingleKeyCutoff {
+    I64(i64),
+    U64(u64),
+    I32(i32),
+    F64(u64),
+    BytesPrefix4(u32),
+}
+
+/// Per-worker bounded binary-heap TopK collector (`ORDER BY ... LIMIT k`).
+///
+/// Backed by a compact columnar row store and a lightweight `u32` max-heap of slot indices:
+/// rejects worse rows directly against the heap root without allocating and reuses evicted slots
+/// in place, keeping memory strictly `O(limit)` per worker with zero per-insert `Vec`/`Arc` churn.
+#[derive(Debug)]
+pub struct TopKCollector {
+    schema: Vec<LogicalType>,
+    keys: Vec<SortKey>,
+    limit: usize,
+    cmp_mode: CmpMode,
+    store: CompactRowStore,
+    /// Max-heap of slot indices into `self.store` (`heap[0]` is always the worst retained row).
+    heap: Vec<u32>,
+    reservation: Option<MemoryReservation>,
+}
+
+impl TopKCollector {
+    /// Creates a new bounded TopK collector retaining at most `limit` best rows.
+    pub fn new(
+        schema: Vec<LogicalType>,
+        keys: Vec<SortKey>,
+        limit: usize,
+        cmp_mode: CmpMode,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_opt_reservation(schema, keys, limit, cmp_mode, None)
+    }
+
+    /// Creates a new bounded TopK collector with an embedded RAII [`MemoryReservation`].
+    pub fn with_reservation(
+        schema: Vec<LogicalType>,
+        keys: Vec<SortKey>,
+        limit: usize,
+        cmp_mode: CmpMode,
+        reservation: MemoryReservation,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_opt_reservation(schema, keys, limit, cmp_mode, Some(reservation))
+    }
+
+    fn new_with_opt_reservation(
+        schema: Vec<LogicalType>,
+        keys: Vec<SortKey>,
+        limit: usize,
+        cmp_mode: CmpMode,
+        reservation: Option<MemoryReservation>,
+    ) -> Result<Self, EngineError> {
+        check_sort_keys(&keys, schema.len())?;
+        let flat_schema: Vec<LogicalType> = schema.iter().map(unwrap_dict_type).collect();
+        let init_cap = limit.min(256);
+        let store = CompactRowStore::new(&flat_schema, init_cap);
+        Ok(Self {
+            schema: flat_schema,
+            keys,
+            limit,
+            cmp_mode,
+            store,
+            heap: Vec::with_capacity(init_cap),
+            reservation,
+        })
+    }
+
+    #[inline]
+    fn estimated_bytes(&self) -> usize {
+        self.store
+            .estimated_bytes()
+            .saturating_add(self.heap.len().saturating_mul(4))
+    }
+
+    #[inline]
+    fn sync_reservation(&mut self) -> Result<(), EngineError> {
+        let used = self.estimated_bytes();
+        if let Some(res) = self.reservation.as_mut() {
+            res.set_usage(used)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn sift_up(&mut self, mut pos: usize) {
+        while pos > 0 {
+            let parent = (pos - 1) >> 1;
+            if self
+                .store
+                .cmp_slots(self.heap[pos], self.heap[parent], &self.keys, self.cmp_mode)
+                == Ordering::Greater
+            {
+                self.heap.swap(pos, parent);
+                pos = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn sift_down(&mut self, mut pos: usize) {
+        let n = self.heap.len();
+        loop {
+            let left = (pos << 1) + 1;
+            if left >= n {
+                break;
+            }
+            let right = left + 1;
+            let best = if right < n
+                && self.store.cmp_slots(
+                    self.heap[right],
+                    self.heap[left],
+                    &self.keys,
+                    self.cmp_mode,
+                ) == Ordering::Greater
+            {
+                right
+            } else {
+                left
+            };
+            if self
+                .store
+                .cmp_slots(self.heap[best], self.heap[pos], &self.keys, self.cmp_mode)
+                == Ordering::Greater
+            {
+                self.heap.swap(pos, best);
+                pos = best;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn accept_batch_row(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        phys: usize,
+    ) -> Result<(), EngineError> {
+        if self.heap.len() < self.limit {
+            let slot = self.store.push_from_batch(batch, phys)?;
+            let pos = self.heap.len();
+            self.heap.push(slot);
+            self.sift_up(pos);
+        } else {
+            let worst_slot = self.heap[0];
+            self.store.overwrite_from_batch(worst_slot, batch, phys)?;
+            self.sift_down(0);
+        }
+        if self.reservation.is_some() {
+            self.sync_reservation()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn accept_store_slot(
+        &mut self,
+        other: &CompactRowStore,
+        other_slot: u32,
+    ) -> Result<(), EngineError> {
+        if self.heap.len() < self.limit {
+            let slot = self.store.push_from_store(other, other_slot)?;
+            let pos = self.heap.len();
+            self.heap.push(slot);
+            self.sift_up(pos);
+        } else {
+            let worst_slot = self.heap[0];
+            if other.cmp_slot_vs_other(
+                other_slot,
+                &self.store,
+                worst_slot,
+                &self.keys,
+                self.cmp_mode,
+            ) == Ordering::Less
+            {
+                self.store
+                    .overwrite_from_store(worst_slot, other, other_slot)?;
+                self.sift_down(0);
+            } else {
+                return Ok(());
+            }
+        }
+        if self.reservation.is_some() {
+            self.sync_reservation()?;
+        }
+        Ok(())
+    }
+
+    /// Consumes a single row `phys` from `batch` into this bounded TopK heap.
+    #[inline]
+    fn push_single_row(&mut self, batch: &VectorBatch<'_>, phys: usize) -> Result<(), EngineError> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        if self.heap.len() >= self.limit
+            && self.store.cmp_batch_row_vs_slot(
+                batch,
+                phys,
+                self.heap[0],
+                &self.keys,
+                self.cmp_mode,
+            ) != Ordering::Less
+        {
+            return Ok(());
+        }
+        self.accept_batch_row(batch, phys)
+    }
+
+    /// Consumes a batch into this worker's bounded TopK heap, enforcing any embedded
+    /// [`MemoryReservation`].
+    pub fn push_batch(&mut self, batch: &VectorBatch<'_>) -> Result<(), EngineError> {
+        if self.limit == 0 || batch.is_empty() {
+            return Ok(());
+        }
+        check_sort_keys(&self.keys, batch.columns.len())?;
+
+        let n = batch.len();
+        let sel = batch.sel.as_deref();
+
+        // Register-cached single-key non-null reject fast path.
+        if self.keys.len() == 1 {
+            let k0 = self.keys[0];
+            let col = &batch.columns[k0.col];
+            if col.is_fast_all_valid() {
+                let desc = k0.descending;
+                let cmp_mode = self.cmp_mode;
+                let mut cutoff = (self.heap.len() >= self.limit)
+                    .then(|| {
+                        self.store.extract_single_cutoff(
+                            k0.col,
+                            self.heap[0],
+                            &col.logical_type,
+                            &col.data,
+                            cmp_mode,
+                        )
+                    })
+                    .flatten();
+
+                macro_rules! fast_scalar_loop {
+                    ($vals:expr, $variant:ident, $map:expr) => {{
+                        for i in 0..n {
+                            let phys = sel.map_or(i, |s| s[i] as usize);
+                            if let Some(SingleKeyCutoff::$variant(c)) = cutoff {
+                                let v = ($map)($vals[phys]);
+                                if if desc { v <= c } else { v >= c } {
+                                    continue;
+                                }
+                            } else if self.heap.len() >= self.limit
+                                && cmp_batch_col_vs_slot(
+                                    col,
+                                    phys,
+                                    &self.store.cols[k0.col],
+                                    self.heap[0] as usize,
+                                    &k0,
+                                    cmp_mode,
+                                ) != Ordering::Less
+                            {
+                                continue;
+                            }
+                            self.accept_batch_row(batch, phys)?;
+                            if self.heap.len() >= self.limit {
+                                cutoff = self.store.extract_single_cutoff(
+                                    k0.col,
+                                    self.heap[0],
+                                    &col.logical_type,
+                                    &col.data,
+                                    cmp_mode,
+                                );
+                            }
+                        }
+                        self.sync_reservation()?;
+                        return Ok(());
+                    }};
+                }
+
+                match (&col.logical_type, &col.data) {
+                    (LogicalType::Int64, ColumnData::FlatI64(vals)) => {
+                        fast_scalar_loop!(vals, I64, |x| x);
+                    }
+                    (LogicalType::UInt64, ColumnData::FlatU64(vals)) => {
+                        fast_scalar_loop!(vals, U64, |x| x);
+                    }
+                    (LogicalType::Int32 | LogicalType::Date32, ColumnData::FlatI32(vals)) => {
+                        fast_scalar_loop!(vals, I32, |x| x);
+                    }
+                    (LogicalType::Float64, ColumnData::FlatF64(vals)) => match cmp_mode {
+                        CmpMode::Sql3vl => fast_scalar_loop!(vals, F64, f64_to_minmax_u64),
+                        CmpMode::JqTotalOrder => fast_scalar_loop!(vals, F64, f64_to_sortable_u64),
+                    },
+                    (
+                        LogicalType::Utf8 | LogicalType::Binary,
+                        ColumnData::StringView { views, buffers },
+                    ) => {
+                        for i in 0..n {
+                            let phys = sel.map_or(i, |s| s[i] as usize);
+                            if let Some(SingleKeyCutoff::BytesPrefix4(c_p4)) = cutoff {
+                                let sv = views[phys];
+                                let r_p4 = u32::from_be_bytes(sv.prefix());
+                                if if desc { r_p4 < c_p4 } else { r_p4 > c_p4 } {
+                                    continue;
+                                }
+                                if r_p4 == c_p4 {
+                                    let w_bytes =
+                                        self.store.cols[k0.col].bytes_at(self.heap[0] as usize);
+                                    let r_bytes = sv.as_bytes(buffers);
+                                    if if desc {
+                                        r_bytes <= w_bytes
+                                    } else {
+                                        r_bytes >= w_bytes
+                                    } {
+                                        continue;
+                                    }
+                                }
+                            } else if self.heap.len() >= self.limit
+                                && cmp_batch_col_vs_slot(
+                                    col,
+                                    phys,
+                                    &self.store.cols[k0.col],
+                                    self.heap[0] as usize,
+                                    &k0,
+                                    cmp_mode,
+                                ) != Ordering::Less
+                            {
+                                continue;
+                            }
+                            self.accept_batch_row(batch, phys)?;
+                            if self.heap.len() >= self.limit {
+                                cutoff = self.store.extract_single_cutoff(
+                                    k0.col,
+                                    self.heap[0],
+                                    &col.logical_type,
+                                    &col.data,
+                                    cmp_mode,
+                                );
+                            }
+                        }
+                        self.sync_reservation()?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for i in 0..n {
+            let phys = sel.map_or(i, |s| s[i] as usize);
+            self.push_single_row(batch, phys)?;
+        }
+
+        self.sync_reservation()?;
+        Ok(())
+    }
+
+    /// Merges another worker's [`TopKCollector`] into `self`, preserving the top `limit` rows.
+    pub fn merge(&mut self, other: Self) {
+        let _ = self.merge_checked(other);
+    }
+
+    /// Merges another worker's [`TopKCollector`] into `self`, enforcing any embedded
+    /// [`MemoryReservation`].
+    pub(crate) fn merge_checked(&mut self, other: Self) -> Result<(), EngineError> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        for &slot in &other.heap {
+            self.accept_store_slot(&other.store, slot)?;
+        }
+        self.sync_reservation()?;
+        Ok(())
+    }
+
+    fn into_sorted_slots(mut self) -> (CompactRowStore, Vec<LogicalType>, Vec<u32>) {
+        let keys = &self.keys;
+        let cmp_mode = self.cmp_mode;
+        let store = &self.store;
+        self.heap
+            .sort_unstable_by(|&a, &b| store.cmp_slots(a, b, keys, cmp_mode));
+        (self.store, self.schema, self.heap)
+    }
+
+    /// Emits the final sorted `<= limit` rows as [`OwnedBatch`]es, tracking newly allocated
+    /// string backing buffers against `budget` when provided.
+    pub(crate) fn finish_with_budget(
+        self,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        if self.heap.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (store, schema, sorted_slots) = self.into_sorted_slots();
+        let mut out_batches = Vec::with_capacity(sorted_slots.len().div_ceil(BATCH_SIZE));
+        for (seq, chunk) in sorted_slots.chunks(BATCH_SIZE).enumerate() {
+            out_batches.push(store.gather_slots_to_batch(chunk, &schema, seq as u64, budget)?);
+        }
+        Ok(out_batches)
+    }
+
+    /// Emits the final sorted `<= limit` rows as [`OwnedBatch`]es.
+    #[must_use]
+    pub fn finish(self) -> Vec<OwnedBatch> {
+        self.finish_with_budget(None)
+            .expect("untracked TopK finish cannot fail")
+    }
+}
+
+/// Computes the sorted top `limit` rows across `batches` using a bounded `O(limit)` heap.
+pub fn topk_batches(
+    batches: &[VectorBatch<'_>],
+    keys: &[SortKey],
+    limit: usize,
+    cmp_mode: CmpMode,
+) -> Result<Vec<OwnedBatch>, EngineError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(first) = batches.iter().find(|b| !b.columns.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let schema: Vec<LogicalType> = first
+        .columns
+        .iter()
+        .map(|c| c.logical_type.clone())
+        .collect();
+    let mut collector = TopKCollector::new(schema, keys.to_vec(), limit, cmp_mode)?;
+    for b in batches {
+        collector.push_batch(b)?;
+    }
+    Ok(collector.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+    use crate::model::columnar::{
+        BufferBacking, BufferBackingList, ColumnVector, StringView, ValidityBitmap,
+    };
+
+    #[test]
+    fn topk_single_key_cutoff_matches_full_sort_across_types() {
+        let n = if cfg!(miri) { 40 } else { 200 };
+        let i64s: Vec<i64> = (0..n).map(|i| ((i * 73 + 19) % 137) as i64 - 50).collect();
+        let f64s: Vec<f64> = (0..n)
+            .map(|i| {
+                if i == 17 {
+                    f64::NAN
+                } else if i == 33 {
+                    -0.0
+                } else {
+                    ((i * 41 + 7) % 97) as f64 * 0.5 - 20.0
+                }
+            })
+            .collect();
+        let mut arena = Vec::new();
+        let mut views = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = alloc::format!("k{:02}_suffix_{:04}", (i * 13) % 11, (i * 37) % 199);
+            if let Some(sv) = StringView::try_new_inline(s.as_bytes()) {
+                views.push(sv);
+            } else {
+                let off = arena.len() as u32;
+                arena.extend_from_slice(s.as_bytes());
+                views.push(StringView::new_outline(s.as_bytes(), 0, off));
+            }
+        }
+        let batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(i64s)),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f64s)),
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views,
+                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+                    },
+                ),
+            ],
+            n,
+            0,
+        );
+        // Also prepend a batch containing NULLs to verify NULL worst-cutoff fallback.
+        let mut bm = ValidityBitmap::all_valid(2);
+        bm.set_null(0);
+        let null_batch = VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(alloc::vec![0, 5]),
+                    Some(bm.clone()),
+                ),
+                ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(alloc::vec![0.0, 1.0]),
+                    Some(bm.clone()),
+                ),
+                ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views: alloc::vec![StringView::EMPTY, StringView::new_inline(b"k05_a")],
+                        buffers: BufferBackingList::Empty,
+                    },
+                    Some(bm),
+                ),
+            ],
+            2,
+            0,
+        );
+
+        for col in [0usize, 1, 2] {
+            for desc in [false, true] {
+                for nulls_first in [false, true] {
+                    let key = SortKey {
+                        col,
+                        descending: desc,
+                        nulls_first,
+                    };
+                    let got = topk_batches(
+                        &[null_batch.clone(), batch.clone()],
+                        &[key],
+                        7,
+                        CmpMode::Sql3vl,
+                    )
+                    .unwrap();
+                    let mut all_vals: Vec<ScalarValue> = [&null_batch, &batch]
+                        .iter()
+                        .flat_map(|b| {
+                            (0..b.len()).map(|r| b.columns[col].slice_row_typed_scalar(r))
+                        })
+                        .collect();
+                    all_vals.sort_by(|a, b| cmp_scalars(a, b, &key, CmpMode::Sql3vl));
+                    all_vals.truncate(7);
+                    let got_vals: Vec<ScalarValue> = got
+                        .iter()
+                        .flat_map(|b| {
+                            (0..b.len()).map(|r| b.columns[col].slice_row_typed_scalar(r))
+                        })
+                        .collect();
+                    assert_eq!(got_vals.len(), all_vals.len());
+                    for (g, w) in got_vals.iter().zip(all_vals.iter()) {
+                        assert_eq!(
+                            cmp_scalars(g, w, &key, CmpMode::Sql3vl),
+                            Ordering::Equal,
+                            "TopK mismatch col={col} desc={desc} nf={nulls_first}: got={got_vals:?} want={all_vals:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

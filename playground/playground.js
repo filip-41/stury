@@ -1037,7 +1037,7 @@ async function startEngine() {
     ui.timing.textContent = 'Failed to load';
     showFailure(
       err instanceof WebAssembly.CompileError
-        ? 'This browser cannot run stury. It needs WebAssembly tail calls and SIMD, which Chrome 112, Firefox 121 and Safari 18.2 have.'
+        ? 'This browser cannot run stury. It needs WebAssembly SIMD, which Chrome 91, Firefox 89 and Safari 16.4 have.'
         : `stury did not load (${err.message ?? err}).`,
       err instanceof WebAssembly.CompileError ? null : startEngine,
     );

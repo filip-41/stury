@@ -1,11 +1,23 @@
 // WASI preview1 host for the stury CLI: argv, an in-memory file tree, and captured stdout/stderr.
-// Implements only the imports the Wasm module requests. One host serves one process run.
+// Implements the imports requested by Rust's wasm32-wasip1 stdlib. One host serves one process run.
 
-const E = { OK: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, SPIPE: 70 };
+const E = {
+  OK: 0,
+  BADF: 8,
+  EXIST: 20,
+  INVAL: 28,
+  ISDIR: 31,
+  NOENT: 44,
+  NOTDIR: 54,
+  NOTEMPTY: 55,
+  NOTSUP: 58,
+  SPIPE: 70,
+};
 const TYPE = { CHARACTER_DEVICE: 2, DIRECTORY: 3, REGULAR_FILE: 4 };
 const O_CREAT = 1, O_DIRECTORY = 2, O_EXCL = 4, O_TRUNC = 8;
 const FD_APPEND = 1;
 const PREOPEN = 3;
+const ALL_RIGHTS = 0x0fff_ffffn;
 const EMPTY = new Uint8Array(0);
 
 const encoder = new TextEncoder();
@@ -242,6 +254,11 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
     environ_sizes_get: (count, size) => writeSizes(envv, count, size),
     environ_get: (ptrs, buf) => writeStrings(envv, ptrs, buf),
 
+    clock_res_get(_id, out) {
+      view().setBigUint64(out, 1000n, true);
+      return E.OK;
+    },
+
     clock_time_get(id, _precision, out) {
       const ns = id === 0 ? BigInt(Date.now()) * 1000000n : BigInt(Math.round(performance.now() * 1e6));
       view().setBigUint64(out, ns, true);
@@ -259,6 +276,7 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
       throw new Exit(code);
     },
 
+    sched_yield: () => E.OK,
     poll_oneoff: () => E.NOTSUP,
 
     fd_prestat_get(fd, buf) {
@@ -275,6 +293,28 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
       bytes(ptr, 1)[0] = 46; // '.'
       return E.OK;
     },
+
+    fd_fdstat_get(fd, buf) {
+      const h = fds.get(fd);
+      if (!h) return E.BADF;
+      bytes(buf, 24).fill(0);
+      const v = view();
+      const type = h.kind === 'file' ? TYPE.REGULAR_FILE : h.kind === 'dir' ? TYPE.DIRECTORY : TYPE.CHARACTER_DEVICE;
+      v.setUint8(buf, type);
+      v.setUint16(buf + 2, h.kind === 'file' && h.append ? FD_APPEND : 0, true);
+      v.setBigUint64(buf + 8, ALL_RIGHTS, true);
+      v.setBigUint64(buf + 16, ALL_RIGHTS, true);
+      return E.OK;
+    },
+
+    fd_fdstat_set_flags(fd, flags) {
+      const h = fds.get(fd);
+      if (!h) return E.BADF;
+      if (h.kind === 'file') h.append = (flags & FD_APPEND) !== 0;
+      return E.OK;
+    },
+
+    fd_advise: (fd) => (fds.has(fd) ? E.OK : E.BADF),
 
     path_open(dirfd, _dirflags, ptr, len, oflags, _rights, _inheriting, fdflags, out) {
       const path = pathOf(dirfd, ptr, len);
@@ -306,6 +346,7 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
 
     fd_close: (fd) => (fds.delete(fd) ? E.OK : E.BADF),
     fd_sync: (fd) => (fds.has(fd) ? E.OK : E.BADF),
+    fd_datasync: (fd) => (fds.has(fd) ? E.OK : E.BADF),
 
     fd_read(fd, iovs, count, out) {
       const h = fds.get(fd);
@@ -365,6 +406,14 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
       return E.OK;
     },
 
+    fd_tell(fd, out) {
+      const h = fds.get(fd);
+      if (!h) return E.BADF;
+      if (h.kind !== 'file') return E.SPIPE;
+      view().setBigUint64(out, BigInt(h.pos), true);
+      return E.OK;
+    },
+
     fd_filestat_get(fd, buf) {
       const h = fds.get(fd);
       if (!h) return E.BADF;
@@ -387,6 +436,13 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
       if (tree.isDir(path)) return stat(buf, TYPE.DIRECTORY, 0);
       const file = tree.files.get(path);
       return file ? stat(buf, TYPE.REGULAR_FILE, file.len) : E.NOENT;
+    },
+
+    path_readlink(dirfd, ptr, len, _buf, _bufLen, _out) {
+      const path = pathOf(dirfd, ptr, len);
+      if (path === null) return E.NOENT;
+      if (tree.isDir(path) || tree.files.has(path)) return E.INVAL;
+      return E.NOENT;
     },
 
     fd_readdir(fd, buf, bufLen, cookie, out) {
@@ -417,12 +473,13 @@ export function createHost({ args, env = [], tree, stdin = EMPTY, limits = {} })
       if (from === null || to === null) return E.NOENT;
       const file = tree.files.get(from);
       if (!file) return tree.isDir(from) ? E.NOTSUP : E.NOENT;
+      if (from === to) return E.OK;
       if (tree.isDir(to)) return E.ISDIR;
+      if (tree.blocked(to) !== null) return E.NOTDIR;
+      const slash = to.lastIndexOf('/');
+      if (slash >= 0 && !tree.isDir(to.slice(0, slash))) return E.NOENT;
       tree.files.delete(from);
-      if (tree.blocked(to) !== null) {
-        tree.files.set(from, file);
-        return E.NOTDIR;
-      }
+      tree.ensureParents(to);
       tree.files.set(to, touch(file));
       return E.OK;
     },
