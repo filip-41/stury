@@ -230,6 +230,19 @@ impl<'src> VectorBatch<'src> {
         self.outlier_rows = None;
     }
 
+    /// Resets row data, selection vector, and outlier mask/rows while preserving `Vec` capacities
+    /// and keeping shared dictionary value tables attached for cursor reuse.
+    pub(crate) fn clear_for_reuse_keep_shared_dicts(&mut self) {
+        for col in &mut self.columns {
+            col.clear_for_reuse_keep_shared_dicts();
+        }
+        self.sel = None;
+        self.raw_len = 0;
+        self.batch_sub_seq = 0;
+        self.outlier_mask = None;
+        self.outlier_rows = None;
+    }
+
     crate::model::ref_getters! {
         /// Returns `true` if any row in this batch is marked as an outlier.
         fn has_outliers -> bool = |s| s.outlier_mask.as_ref().is_some_and(|bm| bm.count_valid() > 0);

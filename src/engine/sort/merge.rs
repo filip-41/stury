@@ -17,7 +17,8 @@ use crate::model::columnar::{
 
 use super::super::EngineError;
 use super::super::budget::{
-    BudgetPool, MemoryReservation, estimate_batch_untracked_bytes, logical_type_row_width,
+    BudgetPool, MemoryReservation, SeenDictPtrs, estimate_batch_untracked_bytes,
+    logical_type_row_width,
 };
 use super::super::pipeline::{BatchSink, CollectBatchSink, take_to_owned_batch};
 use super::super::row_store::{MultiplexedSpillAppender, RowBlockStore, RowLayout};
@@ -1007,6 +1008,7 @@ pub(crate) struct SortCollector {
     in_memory: Vec<OwnedBatch>,
     in_memory_bytes: usize,
     in_memory_tracked_bytes: usize,
+    seen_dicts: SeenDictPtrs,
     spilled_runs: Vec<SpillSegment>,
     spill_appender: MultiplexedSpillAppender,
     reservation: MemoryReservation,
@@ -1028,6 +1030,7 @@ impl SortCollector {
             in_memory: Vec::new(),
             in_memory_bytes: 0,
             in_memory_tracked_bytes: 0,
+            seen_dicts: SeenDictPtrs::default(),
             spilled_runs: Vec::new(),
             spill_appender: MultiplexedSpillAppender::new(),
             reservation,
@@ -1055,12 +1058,9 @@ impl SortCollector {
             }
             None => return Err(EngineError::OutOfMemory),
         };
-        self.in_memory_bytes = self
-            .in_memory_bytes
-            .saturating_add(estimate_batch_untracked_bytes(&owned));
-        self.in_memory_tracked_bytes = self
-            .in_memory_tracked_bytes
-            .saturating_add(owned.tracked_buffer_bytes());
+        let (add_u, add_t) = self.seen_dicts.estimate_batch_bytes(&owned);
+        self.in_memory_bytes = self.in_memory_bytes.saturating_add(add_u);
+        self.in_memory_tracked_bytes = self.in_memory_tracked_bytes.saturating_add(add_t);
         self.in_memory.push(owned);
 
         let total_held = self
@@ -1114,6 +1114,7 @@ impl SortCollector {
         }
         self.in_memory_bytes = 0;
         self.in_memory_tracked_bytes = 0;
+        self.seen_dicts.clear();
         self.reservation.set_usage(0)?;
         Ok(())
     }

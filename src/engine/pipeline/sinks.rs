@@ -17,8 +17,7 @@ use crate::model::write::{BatchChunkBuilder, EncodedChunk, FormatBatchWriter, Wr
 
 use super::super::EngineError;
 use super::super::budget::{
-    BudgetPool, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation, StageCancel,
-    estimate_batch_untracked_bytes,
+    BudgetPool, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation, SeenDictPtrs, StageCancel,
 };
 use super::super::hash_agg::{
     LOCAL_HT_LIMIT, UngroupedState, WorkerGroupedState, WorkerGroupingSetsState,
@@ -615,7 +614,7 @@ impl Sink {
 }
 
 enum BuiltInWorker {
-    Collect(Vec<OwnedBatch>, MemoryReservation),
+    Collect(Vec<OwnedBatch>, MemoryReservation, SeenDictPtrs),
     Limit {
         target: Option<usize>,
         cutoff_seq: Arc<AtomicU64>,
@@ -642,7 +641,7 @@ impl WorkerSink for BuiltInWorker {
             return Ok(false);
         }
         match self {
-            Self::Collect(_, _) | Self::Limit { .. } => {
+            Self::Collect(_, _, _) | Self::Limit { .. } => {
                 if let Self::Limit {
                     target, cutoff_seq, ..
                 } = self
@@ -705,8 +704,8 @@ impl WorkerSink for BuiltInWorker {
             return Ok(false);
         }
         match self {
-            Self::Collect(batches, res) => {
-                res.track_add(estimate_batch_untracked_bytes(&batch))?;
+            Self::Collect(batches, res, seen_dicts) => {
+                res.track_add(seen_dicts.estimate_batch_untracked(&batch))?;
                 batches.push(batch);
                 Ok(false)
             }
@@ -753,7 +752,11 @@ impl WorkerSink for BuiltInWorker {
                 if cur_cut < u64::MAX {
                     batches.retain(|b| b.batch_seq <= cur_cut);
                 }
-                let bytes: usize = batches.iter().map(estimate_batch_untracked_bytes).sum();
+                let mut seen = SeenDictPtrs::default();
+                let bytes: usize = batches
+                    .iter()
+                    .map(|b| seen.estimate_batch_untracked(b))
+                    .sum();
                 res.set_usage(bytes)?;
                 if ctx.workers <= 1 && new_cut.is_some() {
                     ctx.stage_cancel.cancel();
@@ -776,7 +779,7 @@ fn collect_sorted_workers(
     let (mut all, mut res) = (Vec::new(), Vec::new());
     for w in workers {
         if let Ok(b) = w.into_any().downcast::<BuiltInWorker>()
-            && let BuiltInWorker::Collect(batches, r)
+            && let BuiltInWorker::Collect(batches, r, _)
             | BuiltInWorker::Limit {
                 batches, res: r, ..
             } = *b
@@ -876,7 +879,11 @@ impl PipelineSink for Sink {
             LOCAL_HT_LIMIT
         };
         let w = match self {
-            Self::Collect => BuiltInWorker::Collect(Vec::new(), ctx.budget.register_reservation(0)),
+            Self::Collect => BuiltInWorker::Collect(
+                Vec::new(),
+                ctx.budget.register_reservation(0),
+                SeenDictPtrs::default(),
+            ),
             Self::Window(s) if s.partition_by.is_empty() && ctx.budget.spill_io().is_some() => {
                 BuiltInWorker::WindowSingleSpill(
                     Box::new(RadixPartitionStore::new(
@@ -887,9 +894,11 @@ impl PipelineSink for Sink {
                     Vec::new(),
                 )
             }
-            Self::Window(s) if s.partition_by.is_empty() => {
-                BuiltInWorker::Collect(Vec::new(), ctx.budget.register_reservation(0))
-            }
+            Self::Window(s) if s.partition_by.is_empty() => BuiltInWorker::Collect(
+                Vec::new(),
+                ctx.budget.register_reservation(0),
+                SeenDictPtrs::default(),
+            ),
             Self::Window(spec) => {
                 BuiltInWorker::WindowPart(Box::new(WindowPartitionCollector::new(
                     schema,

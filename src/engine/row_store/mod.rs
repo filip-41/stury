@@ -14,10 +14,10 @@ use crate::host::{CancelToken, Executor, IoError, SpillFile, SpillIo, SyncLock};
 use crate::ir::{CmpMode, SortKey};
 use crate::model::columnar::hash as col_hash;
 use crate::model::columnar::{
-    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
-    MAX_BUFFER_CHUNK_BYTES, OwnedBatch, ScalarValue, StringView, VARIANT_EMPTY_METADATA,
-    ValidityBitmap, VariantMeta, VariantRef, VectorBatch, decode_variant_framed,
-    frame_variant_into, timestamp_to_nanos, variant_enc,
+    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
+    LogicalType, MAX_BUFFER_CHUNK_BYTES, OwnedBatch, ScalarValue, StringView,
+    VARIANT_EMPTY_METADATA, ValidityBitmap, VariantMeta, VariantRef, VectorBatch,
+    decode_variant_framed, frame_variant_into, timestamp_to_nanos, variant_enc,
 };
 use crate::model::value_view::ValueView;
 
@@ -1077,6 +1077,34 @@ impl RowBlockStore {
         h
     }
 
+    /// Returns `true` if any stored row has a NULL or absent value in column `col`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn col_has_nulls(&self, col: usize) -> bool {
+        self.col_has_nulls.get(col).copied().unwrap_or(false)
+    }
+
+    /// Compares stored column `rc` of `row_id` against physical row `phys` of `col`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn eq_row_col(
+        &self,
+        row_id: RowId,
+        rc: usize,
+        col: &ColumnVector<'_>,
+        phys: usize,
+        null_eq: bool,
+    ) -> bool {
+        let row = self.row_slice(row_id);
+        let row_null = RowLayout::get_state(row, rc) != 0;
+        let batch_null = col_row_is_null(col, phys);
+        if row_null || batch_null {
+            null_eq && row_null && batch_null
+        } else {
+            self.eq_valid_col(row, row_id, rc, col, phys)
+        }
+    }
+
     /// Probes key equality between stored row `row_id` and physical row `phys` of `batch` across
     /// `key_cols` without decoding a full row.
     #[must_use]
@@ -1384,6 +1412,26 @@ impl RowBlockStore {
         }
     }
 
+    /// Materializes a single stored column `c_idx` across all `0..self.len` rows as a dense
+    /// [`ColumnVector<'static>`] (used to build shared dictionary tables for low-cardinality
+    /// join build string columns).
+    pub(crate) fn materialize_col_all(
+        &self,
+        c_idx: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<ColumnVector<'static>, EngineError> {
+        let mut col = ColumnVector::new_empty(self.layout.types[c_idx].clone(), self.len);
+        self.gather_col_slow(
+            c_idx,
+            self.layout.slots[c_idx],
+            self.len,
+            |r| Some(RowId(r as u32)),
+            &mut col,
+            budget,
+        )?;
+        Ok(col)
+    }
+
     /// Vectorized column-at-a-time gather of `ids` into a dense, budget-tracked [`OwnedBatch`].
     pub(crate) fn gather_to_batch(
         &self,
@@ -1391,7 +1439,23 @@ impl RowBlockStore {
         batch_seq: u64,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<OwnedBatch, EngineError> {
-        self.gather_impl(ids, false, batch_seq, budget, |&id| Some(id))
+        self.gather_impl(ids, false, batch_seq, budget, None, &[], |&id| Some(id))
+    }
+
+    /// Projected variant of [`Self::gather_to_batch`] that emits `Constant(Null)` for unread
+    /// columns (`live_cols[c] == false`) and zero-copy `DictKeys::U16`/`U32` columns for
+    /// pre-materialized build string tables in `dict_cols`.
+    pub(crate) fn gather_to_batch_projected(
+        &self,
+        ids: &[RowId],
+        batch_seq: u64,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+        live_cols: Option<&[bool]>,
+        dict_cols: &[Option<Arc<ColumnVector<'static>>>],
+    ) -> Result<OwnedBatch, EngineError> {
+        self.gather_impl(ids, false, batch_seq, budget, live_cols, dict_cols, |&id| {
+            Some(id)
+        })
     }
 
     /// Vectorized column-at-a-time gather of `ids` (where `None` yields a SQL `NULL` row) into a
@@ -1402,9 +1466,23 @@ impl RowBlockStore {
         batch_seq: u64,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<OwnedBatch, EngineError> {
-        self.gather_impl(ids, true, batch_seq, budget, |&id| id)
+        self.gather_impl(ids, true, batch_seq, budget, None, &[], |&id| id)
     }
 
+    /// Projected variant of [`Self::gather_optional_to_batch`] skipping dead output columns and
+    /// reusing pre-materialized build string dictionaries.
+    pub(crate) fn gather_optional_to_batch_projected(
+        &self,
+        ids: &[Option<RowId>],
+        batch_seq: u64,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+        live_cols: Option<&[bool]>,
+        dict_cols: &[Option<Arc<ColumnVector<'static>>>],
+    ) -> Result<OwnedBatch, EngineError> {
+        self.gather_impl(ids, true, batch_seq, budget, live_cols, dict_cols, |&id| id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn gather_impl<I: Copy>(
         &self,
@@ -1412,10 +1490,11 @@ impl RowBlockStore {
         optional: bool,
         batch_seq: u64,
         budget: Option<&Arc<dyn BudgetAccount>>,
+        live_cols: Option<&[bool]>,
+        dict_cols: &[Option<Arc<ColumnVector<'static>>>],
         get_id: impl Fn(&I) -> Option<RowId> + Copy,
     ) -> Result<OwnedBatch, EngineError> {
         let n = ids.len();
-        let mut batch = VectorBatch::new_with_schema(&self.layout.types, n);
         let blocks = &self.blocks;
         let (shift, mask, stride) = (
             self.layout.slot_shift,
@@ -1423,7 +1502,13 @@ impl RowBlockStore {
             self.layout.stride,
         );
         // Fused 2-column fixed non-null gather: 1 cache-line fetch per RowId instead of 2.
-        if self.layout.slots.len() == 2 && !self.col_has_nulls[0] && !self.col_has_nulls[1] {
+        if live_cols.is_none()
+            && dict_cols.is_empty()
+            && self.layout.slots.len() == 2
+            && !self.col_has_nulls[0]
+            && !self.col_has_nulls[1]
+        {
+            let mut batch = VectorBatch::new_with_schema(&self.layout.types, n);
             let (off0, off1) = (self.layout.offsets[0], self.layout.offsets[1]);
             if let [c0, c1] = batch.columns.as_mut_slice() {
                 macro_rules! fused2 {
@@ -1459,12 +1544,92 @@ impl RowBlockStore {
                 fused2!(F64, FlatF64, 0.0 => f64, I64, FlatI64, 0 => i64);
             }
         }
+        let mut columns = Vec::with_capacity(self.layout.slots.len());
         for (c_idx, &sk) in self.layout.slots.iter().enumerate() {
+            let ty = &self.layout.types[c_idx];
+            if live_cols.is_some_and(|live| !live.get(c_idx).copied().unwrap_or(true)) {
+                columns.push(ColumnVector::new(
+                    ty.clone(),
+                    ColumnData::Constant {
+                        value: ScalarValue::Null,
+                        len: n,
+                    },
+                ));
+                continue;
+            }
+            if let Some(Some(dict_vals)) = dict_cols.get(c_idx)
+                && !(dict_vals.len() > 1024 && (n < 64 || n.saturating_mul(1024) < dict_vals.len()))
+            {
+                let mut bm: Option<ValidityBitmap> = None;
+                let mut any_valid = false;
+                #[inline(always)]
+                fn collect_keys<I, K: Copy>(
+                    ids: &[I],
+                    get_id: impl Fn(&I) -> Option<RowId>,
+                    bm: &mut Option<ValidityBitmap>,
+                    any_valid: &mut bool,
+                    zero: K,
+                    conv: impl Fn(u32) -> K,
+                ) -> Vec<K> {
+                    let n = ids.len();
+                    let mut ks = Vec::with_capacity(n);
+                    for (r, item) in ids.iter().enumerate() {
+                        if let Some(id) = get_id(item) {
+                            *any_valid = true;
+                            ks.push(conv(id.0));
+                        } else {
+                            bm.get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                                .set_null(r);
+                            ks.push(zero);
+                        }
+                    }
+                    ks
+                }
+                let keys = if dict_vals.len() <= u16::MAX as usize + 1 {
+                    DictKeys::U16(collect_keys(
+                        ids,
+                        get_id,
+                        &mut bm,
+                        &mut any_valid,
+                        0u16,
+                        |x| x as u16,
+                    ))
+                } else {
+                    DictKeys::U32(collect_keys(
+                        ids,
+                        get_id,
+                        &mut bm,
+                        &mut any_valid,
+                        0u32,
+                        |x| x,
+                    ))
+                };
+                if optional && !any_valid {
+                    columns.push(ColumnVector::new(
+                        ty.clone(),
+                        ColumnData::Constant {
+                            value: ScalarValue::Null,
+                            len: n,
+                        },
+                    ));
+                } else {
+                    columns.push(ColumnVector::with_validity(
+                        ty.clone(),
+                        ColumnData::Dictionary {
+                            keys,
+                            values: Arc::clone(dict_vals),
+                        },
+                        if optional { bm } else { None },
+                    ));
+                }
+                continue;
+            }
+            let mut col = ColumnVector::new_empty(ty.clone(), n);
             let off = self.layout.offsets[c_idx];
             if !self.col_has_nulls[c_idx] {
                 macro_rules! gather_fast {
                     ($($sk_pat:ident, $var:ident, $def:expr => |$b:ident, $p:ident| $rd:expr),+) => {
-                        match (sk, &mut batch.columns[c_idx].data) {
+                        match (sk, &mut col.data) {
                             $((SlotKind::$sk_pat, ColumnData::$var(v)) => {
                                 let mut bm: Option<ValidityBitmap> = None;
                                 for (r, item) in ids.iter().enumerate() {
@@ -1479,8 +1644,9 @@ impl RowBlockStore {
                                     }
                                 }
                                 if optional {
-                                    batch.columns[c_idx].set_validity_and_absent(bm, None);
+                                    col.set_validity_and_absent(bm, None);
                                 }
+                                columns.push(col);
                                 continue;
                             })+
                             _ => {}
@@ -1496,18 +1662,10 @@ impl RowBlockStore {
                     Bool, FlatBool, 0u8 => |b, p| b[p]
                 );
             }
-            self.gather_col_slow(
-                c_idx,
-                sk,
-                n,
-                |r| get_id(&ids[r]),
-                &mut batch.columns[c_idx],
-                budget,
-            )?;
+            self.gather_col_slow(c_idx, sk, n, |r| get_id(&ids[r]), &mut col, budget)?;
+            columns.push(col);
         }
-        batch.raw_len = n;
-        batch.batch_seq = batch_seq;
-        Ok(batch)
+        Ok(VectorBatch::dense(columns, n, batch_seq))
     }
 
     fn gather_col_slow(
@@ -1704,6 +1862,7 @@ pub(crate) fn validate_column_type_parity(
         (LogicalType::Dict { value_type, .. }, ColumnData::Dictionary { values, .. }) => {
             &values.logical_type == value_type.as_ref()
         }
+        (ty, ColumnData::Dictionary { values, .. }) => ty == &values.logical_type,
         (LogicalType::Struct(spec), ColumnData::Struct { fields, .. }) => {
             spec.len() == fields.len()
                 && spec

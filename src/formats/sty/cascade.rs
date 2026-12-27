@@ -1929,7 +1929,7 @@ pub(crate) fn decode_dict_page(
         matches!(value_type.unwrap_dict(), LogicalType::Utf8),
         budget,
     )?;
-    Ok(Arc::new(ColumnVector::new(
+    Ok(ColumnVector::seal_dict_arc(ColumnVector::new(
         value_type.unwrap_dict().clone(),
         ColumnData::StringView { views, buffers },
     )))

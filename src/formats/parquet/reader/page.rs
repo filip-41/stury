@@ -57,6 +57,19 @@ pub(super) fn read_page_header_at(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn decode_dict_values_at(
+    meta: &ColumnMeta,
+    codec: CompressionCodec,
+    hdr: &PageHeader,
+    payload_offset: u64,
+    comp_len: usize,
+    ctx: &mut PageReadCtx<'_, '_>,
+) -> Result<Arc<ColumnVector<'static>>, ParquetError> {
+    let payload = ctx.view.exact_at(payload_offset, comp_len)?;
+    decode_dictionary_values(meta, codec, hdr, payload, ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_dict_page_at(
     meta: &ColumnMeta,
     codec: CompressionCodec,
@@ -67,8 +80,10 @@ pub(super) fn decode_dict_page_at(
     col_dyn_filters: &[&DynamicFilter],
     ctx: &mut PageReadCtx<'_, '_>,
 ) -> Result<DictionaryState, ParquetError> {
-    let payload = ctx.view.exact_at(payload_offset, comp_len)?;
-    decode_dictionary_page(meta, codec, hdr, payload, col_preds, col_dyn_filters, ctx)
+    let values = decode_dict_values_at(meta, codec, hdr, payload_offset, comp_len, ctx)?;
+    let filter = (!col_preds.is_empty() || !col_dyn_filters.is_empty())
+        .then(|| Arc::new(build_dict_filter(&values, col_preds, col_dyn_filters)));
+    Ok(DictionaryState { values, filter })
 }
 
 #[inline]
@@ -618,15 +633,13 @@ fn validate_plain_dict_count(
     Ok(())
 }
 
-pub(super) fn decode_dictionary_page(
+fn decode_dictionary_values(
     meta: &ColumnMeta,
     codec: CompressionCodec,
     hdr: &PageHeader,
     compressed_payload: &[u8],
-    col_preds: &[&ScanPredicate],
-    col_dyn_filters: &[&DynamicFilter],
     ctx: &mut PageReadCtx<'_, '_>,
-) -> Result<DictionaryState, ParquetError> {
+) -> Result<Arc<ColumnVector<'static>>, ParquetError> {
     let dh = hdr
         .dictionary_page_header
         .as_ref()
@@ -690,12 +703,7 @@ pub(super) fn decode_dictionary_page(
     {
         let _ = buffers.push(BufferBacking::from_tracked(Arc::clone(arc)));
     }
-    let filter = (!col_preds.is_empty() || !col_dyn_filters.is_empty())
-        .then(|| build_dict_filter(&dict_vec, col_preds, col_dyn_filters));
-    Ok(DictionaryState {
-        values: Arc::new(dict_vec),
-        filter,
-    })
+    Ok(ColumnVector::seal_dict_arc(dict_vec))
 }
 
 pub(super) fn try_reserve_col_vec(
@@ -715,7 +723,7 @@ pub(super) fn try_reserve_col_vec(
         .map_err(|_| ParquetError::OutOfMemory)
 }
 
-fn build_dict_filter(
+pub(super) fn build_dict_filter(
     dict_vec: &ColumnVector<'_>,
     col_preds: &[&ScanPredicate],
     col_dyn_filters: &[&DynamicFilter],
@@ -757,10 +765,22 @@ fn build_dict_filter(
     }
     let always_false = req_null && req_not_null;
     let any_dict_match = !always_false && match_bits.iter().any(|&w| w != 0);
+    let all_dict_match = !always_false
+        && !req_null
+        && dict_len > 0
+        && match_bits.iter().enumerate().all(|(wi, &w)| {
+            let expected = if wi + 1 == n_words && (dict_len & 63) != 0 {
+                (1u64 << (dict_len & 63)) - 1
+            } else {
+                u64::MAX
+            };
+            w == expected
+        });
     DictPredicateFilter {
         match_bits,
         requires_null: req_null,
         any_dict_match,
+        all_dict_match,
         always_false,
     }
 }
@@ -1008,7 +1028,7 @@ impl SavedRleState {
 }
 
 #[inline]
-fn remaining_non_null_hint(ap: &ActivePage, already_counted: usize) -> usize {
+pub(super) fn remaining_non_null_hint(ap: &ActivePage, already_counted: usize) -> usize {
     match &ap.def_bitmap {
         None => ap.rows_remaining,
         Some(bm) => {

@@ -23,9 +23,9 @@ use super::super::row_store::{RowBlockStore, RowLayout};
 use super::super::sort::col_row_is_null;
 use super::super::unwrap_dict_type;
 use super::probe::{
-    JoinBuildArtifact, LeftDelimDedup, append_null_cols, build_mark_column, build_null_left_batch,
-    collect_unmatched_build_batches, filter_residual_candidates, gather_to_owned_batch,
-    materialize_join_chunk, probe_and_drain_to_sink,
+    JoinBuildArtifact, LeftDelimDedup, ProbeScratch, append_null_cols, build_mark_column,
+    build_null_left_batch, collect_unmatched_build_batches, filter_residual_candidates,
+    gather_to_owned_batch, materialize_join_chunk, probe_and_drain_to_sink,
 };
 use super::table::JoinHashTable;
 
@@ -272,6 +272,7 @@ pub(crate) fn execute_grace_probe_and_spill(
         drop(resident_batches);
 
         let mut gate = SelectivityGate::new();
+        let mut scratch = ProbeScratch::default();
         let mut out_q = VecDeque::new();
         let (mut res_idx, mut spill_idx, mut spill_h) = (
             Vec::with_capacity(BATCH_SIZE),
@@ -309,6 +310,7 @@ pub(crate) fn execute_grace_probe_and_spill(
                         &mut gate,
                         &mut seq,
                         budget_acct.as_ref(),
+                        &mut scratch,
                         &mut out_q,
                         sink,
                     )?;
@@ -450,8 +452,15 @@ fn process_spilled_partition(
                 for i in 0..bb.len() {
                     rids.push(store.append_row(&bb, i)?);
                 }
-                let out =
-                    build_null_left_batch(ctx.left_schema, &store, &rids, *seq, ctx.budget_acct)?;
+                let out = build_null_left_batch(
+                    ctx.left_schema,
+                    &store,
+                    &rids,
+                    *seq,
+                    ctx.budget_acct,
+                    ctx.spec.right_output_live.as_deref(),
+                    &[],
+                )?;
                 *seq += 1;
                 sink.push_batch(out)
             })?;
@@ -485,12 +494,22 @@ fn process_spilled_partition(
         drop(b_batches);
 
         let mut gate = SelectivityGate::new();
+        let mut scratch = ProbeScratch::default();
         let mut out_q = VecDeque::new();
         p_bucket.drain_batches_into(ctx.left_schema, ctx.budget_acct, |pb| {
             if ctx.cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            probe_and_drain_to_sink(&art, &pb, &mut gate, seq, ctx.budget_acct, &mut out_q, sink)
+            probe_and_drain_to_sink(
+                &art,
+                &pb,
+                &mut gate,
+                seq,
+                ctx.budget_acct,
+                &mut scratch,
+                &mut out_q,
+                sink,
+            )
         })?;
         flush_unmatched_build(&art, ctx.left_schema, seq, ctx.budget_acct, sink)?;
         return Ok(());
@@ -683,6 +702,8 @@ fn run_horizontal_chunk(
         table,
         spec: ctx.spec.clone(),
         build_schema: ctx.right_schema.to_vec(),
+        artifact_tag: Arc::new(()),
+        right_dict_cols: Vec::new(),
         dynamic_filter: None,
         df_pushed_to_scan: false,
         left_delim: None,

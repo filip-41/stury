@@ -2642,6 +2642,7 @@ fn apply_dict(
         }
         let dst = Arc::make_mut(prev);
         append_cols_in_place(dst, &delta)?;
+        dst.refresh_dict_identity();
         let exact = add(ds.bytes.saturating_sub(old_bytes), col_mem_bytes(dst))?;
         (ds.bytes, ds.clone_bytes) = (exact, next_clone);
         if add(exact, next_clone)? > opts.max_buffer_bytes {
@@ -2653,7 +2654,8 @@ fn apply_dict(
         if add(next, ds.clone_bytes)? > opts.max_buffer_bytes {
             return Err(ArrowError::OutOfMemory);
         }
-        ds.map.insert(id, Arc::new(delta));
+        ds.map
+            .insert(id, ColumnVector::seal_mutable_dict_arc(delta));
         ds.bytes = next;
     }
     Ok(())

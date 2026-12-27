@@ -14,7 +14,7 @@ use crate::model::columnar::{
 use crate::model::{SourceError, SourceErrorKind};
 
 use super::super::EngineError;
-use super::super::budget::{BudgetPool, MemoryReservation, estimate_batch_untracked_bytes};
+use super::super::budget::{BudgetPool, MemoryReservation, SeenDictPtrs};
 use super::super::row_store::MultiplexedSpillAppender;
 use super::super::spill::{SpillBatchReader, SpillSegment};
 use super::StageId;
@@ -40,6 +40,7 @@ pub(crate) struct CollectBatchSink {
     batches: Vec<OwnedBatch>,
     rows: u64,
     reservation: Option<MemoryReservation>,
+    seen_dicts: SeenDictPtrs,
 }
 
 #[allow(dead_code)]
@@ -47,21 +48,23 @@ impl CollectBatchSink {
     /// Creates an empty [`CollectBatchSink`].
     #[inline]
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             batches: Vec::new(),
             rows: 0,
             reservation: None,
+            seen_dicts: SeenDictPtrs::default(),
         }
     }
     /// Creates an empty [`CollectBatchSink`] charging buffered batch bytes to `reservation`.
     #[inline]
     #[must_use]
-    pub(crate) const fn with_reservation(reservation: MemoryReservation) -> Self {
+    pub(crate) fn with_reservation(reservation: MemoryReservation) -> Self {
         Self {
             batches: Vec::new(),
             rows: 0,
             reservation: Some(reservation),
+            seen_dicts: SeenDictPtrs::default(),
         }
     }
     crate::model::ref_getters! {
@@ -83,7 +86,7 @@ impl BatchSink for CollectBatchSink {
     #[inline]
     fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
         if let Some(res) = self.reservation.as_mut() {
-            res.track_add(estimate_batch_untracked_bytes(&batch))?;
+            res.track_add(self.seen_dicts.estimate_batch_untracked(&batch))?;
         }
         self.rows += batch.len() as u64;
         self.batches.push(batch);
@@ -171,6 +174,7 @@ pub struct BatchSpool {
     pub(super) in_memory: Vec<OwnedBatch>,
     in_memory_bytes: usize,
     in_memory_tracked_bytes: usize,
+    seen_dicts: SeenDictPtrs,
     next_seq: u64,
     spilled: Vec<SpillSegment>,
     appender: MultiplexedSpillAppender,
@@ -202,6 +206,7 @@ impl BatchSpool {
             in_memory: Vec::new(),
             in_memory_bytes: 0,
             in_memory_tracked_bytes: 0,
+            seen_dicts: SeenDictPtrs::default(),
             next_seq: 0,
             spilled: Vec::new(),
             appender: MultiplexedSpillAppender::new(),
@@ -234,12 +239,9 @@ impl BatchSpool {
         batch.batch_seq = self.next_seq;
         batch.batch_sub_seq = 0;
         self.next_seq += 1;
-        self.in_memory_bytes = self
-            .in_memory_bytes
-            .saturating_add(estimate_batch_untracked_bytes(&batch));
-        self.in_memory_tracked_bytes = self
-            .in_memory_tracked_bytes
-            .saturating_add(batch.tracked_buffer_bytes());
+        let (add_u, add_t) = self.seen_dicts.estimate_batch_bytes(&batch);
+        self.in_memory_bytes = self.in_memory_bytes.saturating_add(add_u);
+        self.in_memory_tracked_bytes = self.in_memory_tracked_bytes.saturating_add(add_t);
         self.in_memory.push(batch);
         let over = self.reservation.set_usage(self.in_memory_bytes).is_err();
         let total_held = self
@@ -261,6 +263,7 @@ impl BatchSpool {
                 self.in_memory.clear();
                 self.in_memory_bytes = 0;
                 self.in_memory_tracked_bytes = 0;
+                self.seen_dicts.clear();
                 self.reservation.set_usage(0)?;
             } else if over {
                 return Err(EngineError::OutOfMemory);

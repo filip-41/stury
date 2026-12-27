@@ -13,8 +13,9 @@ use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{JoinKind, JoinSpec};
 use crate::model::columnar::hash::{hash_numeric_i64, hash_string_view, mix64};
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilter, DynamicFilterSlot,
-    LogicalType, OwnedBatch, SelectivityGate, ValidityBitmap, VectorBatch, prefetch_read,
+    BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DictKeys, DynamicFilter,
+    DynamicFilterSlot, LogicalType, OwnedBatch, SelectivityGate, ValidityBitmap, VectorBatch,
+    prefetch_read,
 };
 
 use super::super::EngineError;
@@ -25,7 +26,10 @@ use super::super::pipeline::{
     BatchSink, OpStatus, PipelineSink, PushOperator, SinkContext, StageArtifact, WorkerSink,
 };
 use super::super::row_store::{RowBlockStore, RowId, RowLayout};
-use super::super::sort::{col_row_is_null, gather_to_owned_batch_ex, push_default_slot};
+use super::super::sort::{
+    DictOwnedCache, col_row_is_null, gather_to_owned_batch_cached, gather_to_owned_batch_ex,
+    push_default_slot,
+};
 use super::super::unwrap_dict_type;
 use super::table::{
     BuildKeyStats, JoinHashTable, JoinTableKind, PerfectArrayTable, PerfectLayout, PrimaryIndex,
@@ -60,6 +64,11 @@ pub struct JoinBuildArtifact {
     pub(crate) table: JoinHashTable,
     pub(crate) spec: JoinSpec,
     pub(crate) build_schema: Vec<LogicalType>,
+    /// Unique per-artifact identity token used by worker-local dictionary probe caches.
+    pub(crate) artifact_tag: Arc<()>,
+    /// Pre-materialized sealed build-side string/binary columns for low- to medium-cardinality
+    /// builds (`<= 262,144` rows), emitted as zero-copy `DictKeys::U16`/`U32` during probe gather.
+    pub(crate) right_dict_cols: Vec<Option<Arc<ColumnVector<'static>>>>,
     pub(crate) dynamic_filter: Option<Arc<DynamicFilter>>,
     pub(crate) df_pushed_to_scan: bool,
     pub(crate) left_delim: Option<SyncLock<Option<LeftDelimDedup>>>,
@@ -139,12 +148,57 @@ impl JoinBuildArtifact {
             )?;
             (store, table, df_opt)
         };
+        const MAX_BUILD_DICT_COL_BYTES: usize = 16 * 1024 * 1024;
+        let mut right_dict_cols = Vec::new();
+        if !table.has_inline_payload()
+            && !spec.has_residual()
+            && !store.is_empty()
+            && store.len() <= DICT_PROBE_MAX_CARD
+            && store.estimated_bytes() <= MAX_BUILD_DICT_COL_BYTES
+            && !matches!(spec.kind, JoinKind::Semi | JoinKind::Anti | JoinKind::Mark)
+        {
+            let mut any_dict = false;
+            let mut dict_bytes_total = 0usize;
+            let mut cols = Vec::with_capacity(flat_schema.len());
+            let min_col_views_bytes = store.len().saturating_mul(16);
+            for (c, ty) in flat_schema.iter().enumerate() {
+                let live = spec
+                    .right_output_live
+                    .as_deref()
+                    .is_none_or(|l| l.get(c).copied().unwrap_or(true));
+                let avail = res.pool().limit().saturating_sub(res.pool().used());
+                if live
+                    && matches!(ty, LogicalType::Utf8 | LogicalType::Binary)
+                    && !store.col_has_nulls(c)
+                    && avail >= min_col_views_bytes
+                    && dict_bytes_total.saturating_add(min_col_views_bytes)
+                        <= MAX_BUILD_DICT_COL_BYTES
+                    && let Ok(materialized) = store.materialize_col_all(c, None)
+                {
+                    let bytes = materialized.estimated_bytes();
+                    if dict_bytes_total.saturating_add(bytes) <= MAX_BUILD_DICT_COL_BYTES
+                        && res.track_add(bytes).is_ok()
+                    {
+                        dict_bytes_total = dict_bytes_total.saturating_add(bytes);
+                        cols.push(Some(ColumnVector::seal_dict_arc(materialized)));
+                        any_dict = true;
+                        continue;
+                    }
+                }
+                cols.push(None);
+            }
+            if any_dict {
+                right_dict_cols = cols;
+            }
+        }
         let df_arc = df_opt.map(Arc::new);
         let art = Self {
             store,
             table,
             spec: spec.clone(),
             build_schema: flat_schema,
+            artifact_tag: Arc::new(()),
+            right_dict_cols,
             dynamic_filter: df_arc.clone(),
             df_pushed_to_scan: df_pushed_to_scan && df_arc.is_some(),
             left_delim: (spec.kind == JoinKind::LeftDelim).then(|| SyncLock::new(None)),
@@ -299,10 +353,13 @@ fn attach_right_cols(
     left_batch: &VectorBatch<'_>,
     left_rows: &[u32],
     left_identity: bool,
+    left_live: Option<&[bool]>,
+    dict_cache: Option<&mut DictOwnedCache>,
     right_cols: Vec<ColumnVector<'static>>,
     batch_seq: u64,
 ) -> OwnedBatch {
-    let mut left_part = gather_to_owned_batch_ex(left_batch, left_rows, left_identity);
+    let mut left_part =
+        gather_to_owned_batch_cached(left_batch, left_rows, left_identity, left_live, dict_cache);
     left_part.columns.extend(right_cols);
     left_part.batch_seq = batch_seq;
     left_part
@@ -323,9 +380,207 @@ pub(crate) fn materialize_join_chunk(
         left_batch,
         left_rows,
         false,
+        None,
+        None,
         right.columns,
         batch_seq,
     ))
+}
+
+const DICT_PROBE_MAX_CARD: usize = 262_144;
+const MAX_DICT_EXTRA_RIDS: usize = 1 << 20;
+const DICT_UNPROBED: u32 = u32::MAX;
+const DICT_UNCACHED_MULTI: u32 = u32::MAX - 1;
+
+#[inline]
+fn can_use_dict_probe(
+    artifact: &JoinBuildArtifact,
+    probe_batch: &VectorBatch<'_>,
+    active_len: usize,
+    cache: &DictProbeCache,
+) -> bool {
+    let spec = &artifact.spec;
+    if spec.left_keys.len() != 1
+        || spec.has_residual()
+        || spec.key_null_eq(0)
+        || artifact.left_delim.is_some()
+        || artifact.table.has_inline_payload()
+        || !matches!(
+            spec.kind,
+            JoinKind::Inner
+                | JoinKind::Left
+                | JoinKind::Right
+                | JoinKind::Full
+                | JoinKind::Semi
+                | JoinKind::Anti
+        )
+    {
+        return false;
+    }
+    let ColumnData::Dictionary { values, .. } = &probe_batch.columns[spec.left_keys[0]].data else {
+        return false;
+    };
+    let dict_len = values.len();
+    if dict_len == 0 || dict_len > DICT_PROBE_MAX_CARD {
+        return false;
+    }
+    if let Some(tag) = values.dict_identity() {
+        dict_len <= 16_384 || active_len >= 64 || cache.matches_tag(artifact, tag, dict_len)
+    } else {
+        dict_len <= 256 || dict_len <= active_len / 2
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DictMatchEntry {
+    val: u32,
+    count: u32,
+}
+
+impl DictMatchEntry {
+    const UNPROBED: Self = Self {
+        val: 0,
+        count: DICT_UNPROBED,
+    };
+}
+
+/// Worker-local lazy cache mapping dictionary codes to matching build [`RowId`]s across batches
+/// sharing an immutable dictionary identity token.
+#[derive(Default)]
+struct DictProbeCache {
+    tag: Option<Arc<()>>,
+    artifact_tag: Option<Arc<()>>,
+    entries: Vec<DictMatchEntry>,
+    touched: Vec<u32>,
+    touched_cap: usize,
+    touched_overflow: bool,
+    extra_rids: Vec<RowId>,
+    scratch_rids: Vec<RowId>,
+    track_touched: bool,
+}
+
+impl DictProbeCache {
+    #[inline]
+    fn matches_tag(&self, artifact: &JoinBuildArtifact, tag: &Arc<()>, dict_len: usize) -> bool {
+        self.artifact_tag
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(a, &artifact.artifact_tag))
+            && self.tag.as_ref().is_some_and(|t| Arc::ptr_eq(t, tag))
+            && self.entries.len() == dict_len
+    }
+
+    #[inline]
+    fn prepare(&mut self, values: &ColumnVector<'_>, artifact: &JoinBuildArtifact) {
+        let dict_len = values.len();
+        let tag = values.dict_identity();
+        if let Some(t) = tag
+            && self.matches_tag(artifact, t, dict_len)
+        {
+            return;
+        }
+        if self.track_touched && !self.touched_overflow && self.entries.len() >= dict_len {
+            for &c in &self.touched {
+                self.entries[c as usize] = DictMatchEntry::UNPROBED;
+            }
+            self.entries.truncate(dict_len);
+            self.touched.clear();
+        } else {
+            self.touched.clear();
+            if self.entries.len() >= dict_len {
+                self.entries[..dict_len].fill(DictMatchEntry::UNPROBED);
+                self.entries.truncate(dict_len);
+            } else {
+                self.entries.clear();
+                self.entries.resize(dict_len, DictMatchEntry::UNPROBED);
+            }
+        }
+        self.tag = tag.cloned();
+        self.artifact_tag = Some(Arc::clone(&artifact.artifact_tag));
+        self.extra_rids.clear();
+        self.track_touched = dict_len > 2048;
+        self.touched_cap = dict_len / 8;
+        self.touched_overflow = false;
+    }
+
+    #[inline(never)]
+    fn resolve_code<const MARK: bool, const SAVE_MULTI: bool>(
+        &mut self,
+        code: usize,
+        values: &ColumnVector<'_>,
+        artifact: &JoinBuildArtifact,
+    ) -> DictMatchEntry {
+        artifact.table.probe_single_col_matches(
+            &artifact.store,
+            values,
+            code,
+            &artifact.spec,
+            &mut self.scratch_rids,
+        );
+        if MARK {
+            for &rid in &self.scratch_rids {
+                artifact.table.mark_matched(rid);
+            }
+        }
+        let ent = match self.scratch_rids.as_slice() {
+            [] => DictMatchEntry { val: 0, count: 0 },
+            &[rid] => DictMatchEntry {
+                val: rid.0,
+                count: 1,
+            },
+            _ if !SAVE_MULTI => DictMatchEntry { val: 0, count: 1 },
+            many => {
+                let remaining = MAX_DICT_EXTRA_RIDS.saturating_sub(self.extra_rids.len());
+                if many.len() <= remaining && many.len() < DICT_UNCACHED_MULTI as usize {
+                    let off = self.extra_rids.len() as u32;
+                    self.extra_rids.extend_from_slice(many);
+                    DictMatchEntry {
+                        val: off,
+                        count: many.len() as u32,
+                    }
+                } else {
+                    return DictMatchEntry {
+                        val: 0,
+                        count: DICT_UNCACHED_MULTI,
+                    };
+                }
+            }
+        };
+        self.entries[code] = ent;
+        if self.track_touched && !self.touched_overflow {
+            if self.touched.len() < self.touched_cap {
+                self.touched.push(code as u32);
+            } else {
+                self.touched_overflow = true;
+                self.touched.clear();
+            }
+        }
+        ent
+    }
+
+    #[inline(always)]
+    fn lookup<const MARK: bool, const SAVE_MULTI: bool>(
+        &mut self,
+        code: usize,
+        values: &ColumnVector<'_>,
+        artifact: &JoinBuildArtifact,
+    ) -> DictMatchEntry {
+        let ent = self.entries[code];
+        if ent.count == DICT_UNPROBED {
+            self.resolve_code::<MARK, SAVE_MULTI>(code, values, artifact)
+        } else {
+            ent
+        }
+    }
+
+    #[inline(always)]
+    fn multi_rids(&self, ent: DictMatchEntry) -> &[RowId] {
+        if ent.count == DICT_UNCACHED_MULTI {
+            &self.scratch_rids
+        } else {
+            let s = ent.val as usize;
+            &self.extra_rids[s..s + ent.count as usize]
+        }
+    }
 }
 
 /// Reusable worker-local scratch buffers for [`HashJoinProbeOp`].
@@ -338,6 +593,8 @@ pub(crate) struct ProbeScratch {
     out_pack8: Vec<(i64, u64)>,
     out_pack24: Vec<(i64, [u8; 24])>,
     out_nulls: Option<ValidityBitmap>,
+    dict_probe: DictProbeCache,
+    dict_col_cache: DictOwnedCache,
 }
 
 const PROBE_CHUNK: usize = 64;
@@ -376,10 +633,11 @@ impl ProbeCtx<'_> {
         flush_non_null_chunks(
             self.probe_batch,
             ident,
-            &self.artifact.store,
+            self.artifact,
             self.budget,
             &mut scratch.out_l,
             &mut scratch.out_r,
+            &mut scratch.dict_col_cache,
             out_batches,
         )
     }
@@ -394,10 +652,11 @@ impl ProbeCtx<'_> {
         flush_opt_chunks(
             self.probe_batch,
             ident,
-            &self.artifact.store,
+            self.artifact,
             self.budget,
             &mut scratch.out_l,
             &mut scratch.out_r_opt,
+            &mut scratch.dict_col_cache,
             out_batches,
         )
     }
@@ -407,7 +666,9 @@ impl ProbeCtx<'_> {
         flush_semi_anti_rows(
             self.probe_batch,
             self.active_rows,
+            self.artifact.spec.left_output_live.as_deref(),
             &mut scratch.out_l,
+            &mut scratch.dict_col_cache,
             out_batches,
         );
     }
@@ -505,25 +766,37 @@ fn set_dir_slot_prefetch(dir: &[u64], shift: u32, h: u64, slot_out: &mut usize, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn flush_non_null_chunks(
     probe_batch: &VectorBatch<'_>,
     ident: bool,
-    store: &RowBlockStore,
+    artifact: &JoinBuildArtifact,
     budget: Option<&Arc<dyn BudgetAccount>>,
     out_l: &mut Vec<u32>,
     out_r: &mut Vec<RowId>,
+    dict_cache: &mut DictOwnedCache,
     out_batches: &mut VecDeque<OwnedBatch>,
 ) -> Result<(), EngineError> {
     if out_l.is_empty() {
         return Ok(());
     }
+    let left_live = artifact.spec.left_output_live.as_deref();
+    let right_live = artifact.spec.right_output_live.as_deref();
     for (lc, rc) in out_l.chunks(BATCH_SIZE).zip(out_r.chunks(BATCH_SIZE)) {
-        let right = store.gather_to_batch(rc, 0, budget)?;
+        let right = artifact.store.gather_to_batch_projected(
+            rc,
+            0,
+            budget,
+            right_live,
+            &artifact.right_dict_cols,
+        )?;
         out_batches.push_back(attach_right_cols(
             probe_batch,
             lc,
             ident && out_l.len() <= BATCH_SIZE,
+            left_live,
+            Some(dict_cache),
             right.columns,
             0,
         ));
@@ -533,24 +806,36 @@ fn flush_non_null_chunks(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn flush_opt_chunks(
     probe_batch: &VectorBatch<'_>,
     ident: bool,
-    store: &RowBlockStore,
+    artifact: &JoinBuildArtifact,
     budget: Option<&Arc<dyn BudgetAccount>>,
     out_l: &mut Vec<u32>,
     out_r_opt: &mut Vec<Option<RowId>>,
+    dict_cache: &mut DictOwnedCache,
     out_batches: &mut VecDeque<OwnedBatch>,
 ) -> Result<(), EngineError> {
     if out_l.is_empty() {
         return Ok(());
     }
-    let right = store.gather_optional_to_batch(out_r_opt, 0, budget)?;
+    let left_live = artifact.spec.left_output_live.as_deref();
+    let right_live = artifact.spec.right_output_live.as_deref();
+    let right = artifact.store.gather_optional_to_batch_projected(
+        out_r_opt,
+        0,
+        budget,
+        right_live,
+        &artifact.right_dict_cols,
+    )?;
     out_batches.push_back(attach_right_cols(
         probe_batch,
         out_l,
         ident,
+        left_live,
+        Some(dict_cache),
         right.columns,
         0,
     ));
@@ -559,10 +844,13 @@ fn flush_opt_chunks(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn flush_pack_chunk<P>(
     probe_batch: &VectorBatch<'_>,
     ident: bool,
+    left_live: Option<&[bool]>,
+    dict_cache: &mut DictOwnedCache,
     out_l: &mut Vec<u32>,
     out_e: &mut Vec<(i64, P)>,
     out_nulls: &mut Option<ValidityBitmap>,
@@ -574,7 +862,15 @@ fn flush_pack_chunk<P>(
     }
     let bm = out_nulls.take();
     let right_cols = materialize(out_e, bm.as_ref());
-    out_batches.push_back(attach_right_cols(probe_batch, out_l, ident, right_cols, 0));
+    out_batches.push_back(attach_right_cols(
+        probe_batch,
+        out_l,
+        ident,
+        left_live,
+        Some(dict_cache),
+        right_cols,
+        0,
+    ));
     out_l.clear();
     out_e.clear();
 }
@@ -583,15 +879,19 @@ fn flush_pack_chunk<P>(
 fn flush_semi_anti_rows(
     probe_batch: &VectorBatch<'_>,
     active_rows: Option<&[u32]>,
+    left_live: Option<&[bool]>,
     out_l: &mut Vec<u32>,
+    dict_cache: &mut DictOwnedCache,
     out_batches: &mut VecDeque<OwnedBatch>,
 ) {
     let ident = active_rows.is_none() && out_l.len() == probe_batch.raw_len;
     for chunk in out_l.chunks(BATCH_SIZE) {
-        out_batches.push_back(gather_to_owned_batch_ex(
+        out_batches.push_back(gather_to_owned_batch_cached(
             probe_batch,
             chunk,
             ident && out_l.len() <= BATCH_SIZE,
+            left_live,
+            Some(dict_cache),
         ));
     }
     out_l.clear();
@@ -851,12 +1151,14 @@ fn probe_unchained_i64_inner_pack<P: Copy>(
     out_l: &mut Vec<u32>,
     out_e: &mut Vec<(i64, P)>,
     out_nulls: &mut Option<ValidityBitmap>,
+    dict_cache: &mut DictOwnedCache,
     out_batches: &mut VecDeque<OwnedBatch>,
     materialize: impl Fn(&[(i64, P)], Option<&ValidityBitmap>) -> Vec<ColumnVector<'static>> + Copy,
 ) {
     out_l.clear();
     out_e.clear();
     *out_nulls = None;
+    let left_live = ctx.artifact.spec.left_output_live.as_deref();
     let Ok(()) = probe_unchained_i64_inner_loop::<P, core::convert::Infallible>(
         ctx,
         keys,
@@ -870,6 +1172,8 @@ fn probe_unchained_i64_inner_pack<P: Copy>(
                 flush_pack_chunk(
                     ctx.probe_batch,
                     false,
+                    left_live,
+                    dict_cache,
                     out_l,
                     out_e,
                     out_nulls,
@@ -883,6 +1187,8 @@ fn probe_unchained_i64_inner_pack<P: Copy>(
     flush_pack_chunk(
         ctx.probe_batch,
         false,
+        left_live,
+        dict_cache,
         out_l,
         out_e,
         out_nulls,
@@ -924,6 +1230,7 @@ fn probe_unchained_i64_pack_left<P: Copy + Default>(
     out_l: &mut Vec<u32>,
     out_e: &mut Vec<(i64, P)>,
     out_nulls: &mut Option<ValidityBitmap>,
+    dict_cache: &mut DictOwnedCache,
     out_batches: &mut VecDeque<OwnedBatch>,
     materialize: impl Fn(&[(i64, P)], Option<&ValidityBitmap>) -> Vec<ColumnVector<'static>> + Copy,
 ) {
@@ -931,6 +1238,7 @@ fn probe_unchained_i64_pack_left<P: Copy + Default>(
     out_e.clear();
     *out_nulls = None;
     let seed = ctx.artifact.table.seed;
+    let left_live = ctx.artifact.spec.left_output_live.as_deref();
     let mut all_1to1 = ctx.active_rows.is_none();
     let Ok(()) = for_unchained_mlp_chunks::<[i64; PROBE_CHUNK], _, core::convert::Infallible>(
         ctx.active_len,
@@ -972,6 +1280,8 @@ fn probe_unchained_i64_pack_left<P: Copy + Default>(
                                 flush_pack_chunk(
                                     ctx.probe_batch,
                                     ident,
+                                    left_live,
+                                    dict_cache,
                                     out_l,
                                     out_e,
                                     out_nulls,
@@ -994,6 +1304,8 @@ fn probe_unchained_i64_pack_left<P: Copy + Default>(
                         flush_pack_chunk(
                             ctx.probe_batch,
                             false,
+                            left_live,
+                            dict_cache,
                             out_l,
                             out_e,
                             out_nulls,
@@ -1010,6 +1322,8 @@ fn probe_unchained_i64_pack_left<P: Copy + Default>(
     flush_pack_chunk(
         ctx.probe_batch,
         all_1to1 && out_l.len() == ctx.probe_batch.raw_len,
+        left_live,
+        dict_cache,
         out_l,
         out_e,
         out_nulls,
@@ -1395,6 +1709,7 @@ fn probe_batch_i64_fast(
                             &mut scratch.out_l,
                             &mut scratch.$field,
                             &mut scratch.out_nulls,
+                            &mut scratch.dict_col_cache,
                             out_batches,
                             $mat,
                         ),
@@ -1407,6 +1722,7 @@ fn probe_batch_i64_fast(
                             &mut scratch.out_l,
                             &mut scratch.$field,
                             &mut scratch.out_nulls,
+                            &mut scratch.dict_col_cache,
                             out_batches,
                             $mat,
                         ),
@@ -1509,6 +1825,223 @@ fn probe_batch_i64_fast(
             }
         }
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn emit_dict_inner_entry(
+    ctx: ProbeCtx<'_>,
+    prow: u32,
+    ent: DictMatchEntry,
+    is_last: bool,
+    all_1to1: &mut bool,
+    cache: &DictProbeCache,
+    scratch: &mut ProbeScratch,
+    out_batches: &mut VecDeque<OwnedBatch>,
+) -> Result<(), EngineError> {
+    if ent.count == 1 {
+        scratch.out_l.push(prow);
+        scratch.out_r.push(RowId(ent.val));
+        if scratch.out_l.len() >= BATCH_SIZE {
+            let ident = *all_1to1 && is_last && scratch.out_l.len() == ctx.probe_batch.raw_len;
+            ctx.flush_non_null(ident, scratch, out_batches)?;
+            *all_1to1 = false;
+        }
+    } else {
+        *all_1to1 = false;
+        if ent.count > 1 {
+            for &rid in cache.multi_rids(ent) {
+                scratch.out_l.push(prow);
+                scratch.out_r.push(rid);
+                if scratch.out_l.len() >= BATCH_SIZE {
+                    ctx.flush_non_null(false, scratch, out_batches)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn emit_dict_opt_entry(
+    ctx: ProbeCtx<'_>,
+    prow: u32,
+    ent_opt: Option<DictMatchEntry>,
+    is_last: bool,
+    all_1to1: &mut bool,
+    cache: &DictProbeCache,
+    scratch: &mut ProbeScratch,
+    out_batches: &mut VecDeque<OwnedBatch>,
+) -> Result<(), EngineError> {
+    let single_rid = match ent_opt {
+        None => None,
+        Some(ent) if ent.count == 0 => None,
+        Some(ent) if ent.count == 1 => Some(RowId(ent.val)),
+        Some(ent) => {
+            *all_1to1 = false;
+            for &rid in cache.multi_rids(ent) {
+                let _ = ctx.push_opt_rid::<false>(prow, Some(rid), false, scratch, out_batches)?;
+            }
+            return Ok(());
+        }
+    };
+    let ident = *all_1to1 && is_last && scratch.out_l.len() + 1 == ctx.probe_batch.raw_len;
+    if ctx.push_opt_rid::<false>(prow, single_rid, ident, scratch, out_batches)? {
+        *all_1to1 = false;
+    }
+    Ok(())
+}
+
+/// Dictionary-code probe core resolving each distinct code lazily at most once per dictionary
+/// identity (reused across batches sharing the same sealed dictionary table) and probing by direct
+/// array index on all remaining rows.
+#[inline(always)]
+fn run_dict_probe_mode<const MODE: u8, const MARK: bool>(
+    ctx: ProbeCtx<'_>,
+    key_col: &ColumnVector<'_>,
+    keys: &DictKeys,
+    values: &ColumnVector<'_>,
+    cache: &mut DictProbeCache,
+    scratch: &mut ProbeScratch,
+    out_batches: &mut VecDeque<OwnedBatch>,
+) -> Result<(), EngineError> {
+    scratch.out_l.clear();
+    scratch.out_r.clear();
+    scratch.out_r_opt.clear();
+    let all_valid = key_col.is_fast_all_valid();
+    let mut all_1to1 =
+        ctx.active_rows.is_none() && (all_valid || MODE == MODE_LEFT || MODE == MODE_FULL);
+    let last_pos = ctx.active_len.saturating_sub(1);
+
+    macro_rules! run_slice {
+        ($ks:expr) => {{
+            let ks = $ks;
+            if (MODE == MODE_INNER || MODE == MODE_RIGHT) && ctx.active_rows.is_none() && all_valid
+            {
+                for (r, &raw_code) in ks[..ctx.active_len].iter().enumerate() {
+                    let ent = cache.lookup::<MARK, true>(raw_code as usize, values, ctx.artifact);
+                    emit_dict_inner_entry(
+                        ctx,
+                        r as u32,
+                        ent,
+                        r == last_pos,
+                        &mut all_1to1,
+                        cache,
+                        scratch,
+                        out_batches,
+                    )?;
+                }
+                return ctx.flush_non_null(
+                    all_1to1 && scratch.out_l.len() == ctx.probe_batch.raw_len,
+                    scratch,
+                    out_batches,
+                );
+            }
+            for pos in 0..ctx.active_len {
+                let prow = ctx.active_rows.map_or(pos as u32, |s| s[pos]);
+                let r = prow as usize;
+                let valid = all_valid || key_col.is_valid(r);
+                if MODE == MODE_INNER || MODE == MODE_RIGHT {
+                    if !valid {
+                        all_1to1 = false;
+                        continue;
+                    }
+                    let ent = cache.lookup::<MARK, true>(ks[r] as usize, values, ctx.artifact);
+                    emit_dict_inner_entry(
+                        ctx,
+                        prow,
+                        ent,
+                        pos == last_pos,
+                        &mut all_1to1,
+                        cache,
+                        scratch,
+                        out_batches,
+                    )?;
+                } else if MODE == MODE_SEMI || MODE == MODE_ANTI {
+                    let hit = valid
+                        && cache
+                            .lookup::<false, false>(ks[r] as usize, values, ctx.artifact)
+                            .count
+                            > 0;
+                    if hit == (MODE == MODE_SEMI) {
+                        scratch.out_l.push(prow);
+                    }
+                } else {
+                    let ent_opt = valid
+                        .then(|| cache.lookup::<MARK, true>(ks[r] as usize, values, ctx.artifact));
+                    emit_dict_opt_entry(
+                        ctx,
+                        prow,
+                        ent_opt,
+                        pos == last_pos,
+                        &mut all_1to1,
+                        cache,
+                        scratch,
+                        out_batches,
+                    )?;
+                }
+            }
+        }};
+    }
+    match keys {
+        DictKeys::U16(ks) => run_slice!(ks),
+        DictKeys::U32(ks) => run_slice!(ks),
+    }
+
+    if MODE == MODE_INNER || MODE == MODE_RIGHT {
+        ctx.flush_non_null(
+            all_1to1 && scratch.out_l.len() == ctx.probe_batch.raw_len,
+            scratch,
+            out_batches,
+        )
+    } else if MODE == MODE_SEMI || MODE == MODE_ANTI {
+        ctx.flush_semi_anti(scratch, out_batches);
+        Ok(())
+    } else {
+        ctx.flush_opt(
+            all_1to1 && scratch.out_l.len() == ctx.probe_batch.raw_len,
+            scratch,
+            out_batches,
+        )
+    }
+}
+
+#[inline(never)]
+fn probe_batch_dict_fast(
+    ctx: ProbeCtx<'_>,
+    key_col: &ColumnVector<'_>,
+    keys: &DictKeys,
+    values: &ColumnVector<'_>,
+    scratch: &mut ProbeScratch,
+    out_batches: &mut VecDeque<OwnedBatch>,
+) -> Result<(), EngineError> {
+    let mut cache = core::mem::take(&mut scratch.dict_probe);
+    cache.prepare(values, ctx.artifact);
+    macro_rules! go {
+        ($m:expr, $mark:expr) => {
+            run_dict_probe_mode::<$m, $mark>(
+                ctx,
+                key_col,
+                keys,
+                values,
+                &mut cache,
+                scratch,
+                out_batches,
+            )
+        };
+    }
+    let res = match ctx.artifact.spec.kind {
+        JoinKind::Inner => go!(MODE_INNER, false),
+        JoinKind::Right => go!(MODE_RIGHT, true),
+        JoinKind::Left => go!(MODE_LEFT, false),
+        JoinKind::Full => go!(MODE_FULL, true),
+        JoinKind::Semi => go!(MODE_SEMI, false),
+        JoinKind::Anti => go!(MODE_ANTI, false),
+        _ => unreachable!(),
+    };
+    scratch.dict_probe = cache;
+    res
 }
 
 /// Vectorized 2-stage MLP `CHUNK = 64` probe for single-key `StringView` (`Utf8`/`Binary`)
@@ -1968,29 +2501,11 @@ pub(super) fn probe_and_drain_to_sink(
     df_gate: &mut SelectivityGate,
     seq_counter: &mut u64,
     budget: Option<&Arc<dyn BudgetAccount>>,
+    scratch: &mut ProbeScratch,
     out_q: &mut VecDeque<OwnedBatch>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    probe_batch_into_chunks(artifact, probe_batch, df_gate, seq_counter, budget, out_q)?;
-    while let Some(ob) = out_q.pop_front() {
-        sink.push_batch(ob)?;
-    }
-    Ok(())
-}
-
-/// Probes `probe_batch` against `artifact`, pushing resulting [`OwnedBatch`] chunks (`<= BATCH_SIZE`)
-/// into `out_batches` with sequential `batch_seq` for direct non-pipeline callers.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn probe_batch_into_chunks(
-    artifact: &JoinBuildArtifact,
-    probe_batch: &VectorBatch<'_>,
-    df_gate: &mut SelectivityGate,
-    seq_counter: &mut u64,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-    out_batches: &mut VecDeque<OwnedBatch>,
-) -> Result<(), EngineError> {
-    let mut scratch = ProbeScratch::default();
-    let start_len = out_batches.len();
+    let start_len = out_q.len();
     let mut sub_seq = 0u32;
     probe_batch_into_chunks_with_scratch(
         artifact,
@@ -1998,13 +2513,16 @@ pub(crate) fn probe_batch_into_chunks(
         df_gate,
         &mut sub_seq,
         budget,
-        &mut scratch,
-        out_batches,
+        scratch,
+        out_q,
     )?;
-    for b in out_batches.range_mut(start_len..) {
+    for b in out_q.range_mut(start_len..) {
         b.batch_seq = *seq_counter;
         b.batch_sub_seq = 0;
         *seq_counter += 1;
+    }
+    while let Some(ob) = out_q.pop_front() {
+        sink.push_batch(ob)?;
     }
     Ok(())
 }
@@ -2047,9 +2565,13 @@ fn probe_batch_into_chunks_inner(
     let (spec, sel) = (&artifact.spec, probe_batch.sel.as_deref());
     let kind = spec.kind;
 
-    // Semi-join fast path: exact Tier 0/1 DynamicFilter skips probe HT completely when types match.
+    let dict_direct = can_use_dict_probe(artifact, probe_batch, n, &scratch.dict_probe);
+
+    // Semi-join fast path: exact Tier 0/1 DynamicFilter skips probe HT completely when types match
+    // (skip on dictionary columns so `probe_batch_dict_fast` reuses its cross-batch dict cache).
     if kind == JoinKind::Semi
         && !spec.has_residual()
+        && !dict_direct
         && spec.left_keys.len() == 1
         && !spec.key_null_eq(0)
         && let Some(df) = &artifact.dynamic_filter
@@ -2066,7 +2588,13 @@ fn probe_batch_into_chunks_inner(
                 None,
             );
             for chunk in scratch.out_l.chunks(BATCH_SIZE) {
-                out_batches.push_back(gather_to_owned_batch(probe_batch, chunk));
+                out_batches.push_back(gather_to_owned_batch_cached(
+                    probe_batch,
+                    chunk,
+                    false,
+                    spec.left_output_live.as_deref(),
+                    Some(&mut scratch.dict_col_cache),
+                ));
             }
             return Ok(());
         }
@@ -2075,7 +2603,8 @@ fn probe_batch_into_chunks_inner(
     let use_amq = matches!(kind, JoinKind::Inner | JoinKind::Semi)
         && !spec.key_null_eq(0)
         && artifact.dynamic_filter.as_ref().is_some_and(|df| {
-            df.is_always_false() || (!artifact.df_pushed_to_scan && df_gate.is_active())
+            df.is_always_false()
+                || (!artifact.df_pushed_to_scan && !dict_direct && df_gate.is_active())
         });
     if use_amq && let Some(df) = &artifact.dynamic_filter {
         df.eval_column(
@@ -2176,6 +2705,13 @@ fn probe_batch_after_amq(
         };
         if spec.left_keys.len() == 1 {
             let key_col = &probe_batch.columns[spec.left_keys[0]];
+            // Dictionary-code probe cache for any eligible single-key dictionary probe column.
+            if can_use_dict_probe(artifact, probe_batch, active_len, &scratch.dict_probe)
+                && let ColumnData::Dictionary { keys, values } = &key_col.data
+            {
+                probe_batch_dict_fast(ctx, key_col, keys, values, scratch, out_batches)?;
+                return Ok(());
+            }
             if key_col.is_fast_all_valid() {
                 let slice_opt = match (&key_col.logical_type, &key_col.data) {
                     (LogicalType::Int64, ColumnData::FlatI64(ks)) if !table.build_key_is_date32 => {
@@ -2304,6 +2840,8 @@ fn probe_batch_after_amq(
                         probe_batch,
                         &out_l,
                         false,
+                        spec.left_output_live.as_deref(),
+                        Some(&mut scratch.dict_col_cache),
                         table.gather_inline_optional_cols(&out_r),
                         0,
                     )
@@ -2372,6 +2910,8 @@ pub(crate) fn collect_unmatched_build_batches(
             chunk,
             *seq_counter,
             budget,
+            artifact.spec.right_output_live.as_deref(),
+            &artifact.right_dict_cols,
         )?);
         *seq_counter += 1;
     }
@@ -2384,6 +2924,8 @@ pub(crate) fn build_null_left_batch(
     right_rids: &[RowId],
     batch_seq: u64,
     budget: Option<&Arc<dyn BudgetAccount>>,
+    right_live: Option<&[bool]>,
+    right_dict_cols: &[Option<Arc<ColumnVector<'static>>>],
 ) -> Result<OwnedBatch, EngineError> {
     let n = right_rids.len();
     let mut out = VectorBatch::dense(
@@ -2394,7 +2936,7 @@ pub(crate) fn build_null_left_batch(
     append_null_cols(&mut out, left_schema);
     out.columns.extend(
         right_store
-            .gather_to_batch(right_rids, batch_seq, budget)?
+            .gather_to_batch_projected(right_rids, batch_seq, budget, right_live, right_dict_cols)?
             .columns,
     );
     Ok(out)
@@ -2436,6 +2978,7 @@ impl HashJoinBuildSink {
 struct BuildWorker {
     batches: Vec<OwnedBatch>,
     res: MemoryReservation,
+    seen_dicts: super::super::budget::SeenDictPtrs,
     track_i64_key_col: Option<usize>,
     stats: BuildKeyStats,
 }
@@ -2463,7 +3006,7 @@ impl WorkerSink for BuildWorker {
     ) -> Result<bool, EngineError> {
         if !batch.is_empty() {
             self.res
-                .track_add(super::super::budget::estimate_batch_untracked_bytes(&batch))?;
+                .track_add(self.seen_dicts.estimate_batch_untracked(&batch))?;
             self.stats.record_batch(&batch, self.track_i64_key_col);
             self.batches.push(batch);
         }
@@ -2507,6 +3050,7 @@ impl PipelineSink for HashJoinBuildSink {
         Ok(Box::new(BuildWorker {
             batches: Vec::new(),
             res: ctx.budget.register_pinned_reservation(),
+            seen_dicts: super::super::budget::SeenDictPtrs::default(),
             track_i64_key_col: track_i64_key_col(&self.spec, schema),
             stats: BuildKeyStats::empty(),
         }))
@@ -2771,6 +3315,8 @@ impl MorselSource<'static> for HashJoinRightEmitSource {
             rids,
             chunk_idx as u64,
             self.budget.as_ref(),
+            self.artifact.spec.right_output_live.as_deref(),
+            &self.artifact.right_dict_cols,
         )
         .map_err(|e| {
             crate::model::SourceError::new(
@@ -3237,5 +3783,512 @@ mod tests {
             total_rows, 4,
             "all 4 rows including (NULL,2), (20,NULL), (NULL,NULL) must match"
         );
+    }
+
+    #[test]
+    fn dictionary_probe_cache_all_kinds_nulls_sel_cross_batch_and_invalidation() {
+        let long_a = b"outline_dict_key_longer_than_twelve_alpha";
+        let long_b = b"outline_dict_key_longer_than_twelve_bravo";
+        let long_miss = b"outline_dict_key_longer_than_twelve_miss!";
+
+        let build_schema = vec![LogicalType::Utf8, LogicalType::Utf8, LogicalType::Int64];
+        let build_batch = VectorBatch::dense(
+            vec![
+                make_str_col(
+                    LogicalType::Utf8,
+                    &[Some(b"k1"), Some(long_a), Some(long_a), Some(long_b)],
+                ),
+                make_str_col(
+                    LogicalType::Utf8,
+                    &[Some(b"r1"), Some(b"r2a"), Some(b"r2b"), Some(b"r3")],
+                ),
+                ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![10, 20, 30, 40]),
+                ),
+            ],
+            4,
+            0,
+        );
+
+        // Sealed dictionary 1 shared across two probe batches; batch 2 has NULLs and a selection vector.
+        let dict1_vals = ColumnVector::seal_dict_arc(make_str_col(
+            LogicalType::Utf8,
+            &[Some(b"k1"), Some(long_a), Some(long_miss), Some(long_b)],
+        ));
+        assert!(dict1_vals.dict_identity().is_some());
+        // Cloning a ColumnVector must drop its DictTag so mutated clones can never alias.
+        assert!((*dict1_vals).clone().dict_identity().is_none());
+
+        // Sealed dictionary 2 uses the SAME codes 0..2 but DIFFERENT string values (invalidation check).
+        let dict2_vals = ColumnVector::seal_dict_arc(make_str_col(
+            LogicalType::Utf8,
+            &[Some(long_miss), Some(b"k1")],
+        ));
+        // Untagged dictionary 3 (per-batch cache path).
+        let dict3_vals = Arc::new(make_str_col(LogicalType::Utf8, &[Some(long_a), Some(b"z")]));
+
+        let probe_schema = vec![LogicalType::Utf8, LogicalType::Int64];
+        // Batch 1 (sealed dict1): [k1, long_a, long_miss] -> matches: 1 + 2 + 0 = 3
+        let p1 = VectorBatch::dense(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(vec![0, 1, 2]),
+                        values: Arc::clone(&dict1_vals),
+                    },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3])),
+            ],
+            3,
+            0,
+        );
+        // Batch 2 (same sealed dict1, nullable + sel filtering out row 2 which has code 3 = long_b):
+        // Active rows: row 0 (code 0 = k1 -> 1 match), row 1 (NULL -> 0 matches).
+        // Crucially, code 3 (long_b) is filtered out by sel so Right/Full MUST leave long_b unmatched!
+        let mut p2_bm = ValidityBitmap::all_valid(3);
+        p2_bm.set_null(1);
+        let mut p2 = VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(vec![0, 3, 3]),
+                        values: Arc::clone(&dict1_vals),
+                    },
+                    Some(p2_bm),
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![4, 5, 6])),
+            ],
+            3,
+            1,
+        );
+        p2.sel = Some(vec![0, 1]);
+        // Batch 3 (different sealed dict2, U32 keys): [long_miss, k1] -> matches: 0 + 1 = 1
+        let p3 = VectorBatch::dense(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U32(vec![0, 1]),
+                        values: Arc::clone(&dict2_vals),
+                    },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![7, 8])),
+            ],
+            2,
+            2,
+        );
+        // Batch 4 (untagged dict3): [long_a, z] -> matches: 2 + 0 = 2
+        let p4 = VectorBatch::dense(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(vec![0, 1]),
+                        values: Arc::clone(&dict3_vals),
+                    },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![9, 10])),
+            ],
+            2,
+            3,
+        );
+
+        let probe_batches = [p1, p2, p3, p4];
+        // Active probe rows = 3 + 2 + 2 + 2 = 9.
+        // Matched pairs: 3 (p1) + 1 (p2) + 1 (p3) + 2 (p4) = 7.
+        // Unmatched probe rows: 1 (p1 long_miss) + 1 (p2 NULL) + 1 (p3 long_miss) + 1 (p4 z) = 4.
+        // Unmatched build rows: 1 (long_b — never hit by any active non-null probe row).
+        // Semi rows: 2 (p1) + 1 (p2) + 1 (p3) + 1 (p4) = 5. Anti rows: 4.
+        let expected = [
+            (JoinKind::Inner, 7usize),
+            (JoinKind::Left, 11),
+            (JoinKind::Right, 8),
+            (JoinKind::Full, 12),
+            (JoinKind::Semi, 5),
+            (JoinKind::Anti, 4),
+        ];
+        let budget = BudgetPool::new(usize::MAX, None);
+        for (kind, exp_rows) in expected {
+            let mut spec = JoinSpec::new(kind, vec![0], vec![0]);
+            if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                // Prune dead build key col 0 (`d.dept`), keep live right cols 1 and 2.
+                spec.right_output_live = Some(vec![false, true, true]);
+            }
+            let (out, _) = hash_join_batches(
+                &probe_batches,
+                &probe_schema,
+                core::slice::from_ref(&build_batch),
+                &build_schema,
+                &spec,
+                &budget,
+                1234,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+            let got: usize = out.iter().map(VectorBatch::len).sum();
+            assert_eq!(got, exp_rows, "dict probe mismatch for {kind:?}");
+            if kind == JoinKind::Inner {
+                // Left dict column stays Dictionary-encoded with preserved DictTag, dead right key
+                // is Constant(Null), and live low-cardinality build string col 1 is Dictionary!
+                match &out[0].columns[0].data {
+                    ColumnData::Dictionary { values, .. } => {
+                        assert!(values.dict_identity().is_some());
+                    }
+                    other => panic!("expected Dictionary for left key, got {other:?}"),
+                }
+                assert!(matches!(
+                    out[0].columns[2].data,
+                    ColumnData::Constant {
+                        value: ScalarValue::Null,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    out[0].columns[3].data,
+                    ColumnData::Dictionary { .. }
+                ));
+                let sum_r: i64 = out
+                    .iter()
+                    .flat_map(|b| (0..b.len()).map(move |r| b.columns[4].slice_row_scalar(r)))
+                    .map(|s| match s {
+                        ScalarValue::Int64(v) => v,
+                        other => panic!("unexpected right payload {other:?}"),
+                    })
+                    .sum();
+                // p1: 10 + 20 + 30 = 60; p2: 10; p3: 10; p4: 20 + 30 = 50 -> total 130.
+                assert_eq!(sum_r, 130);
+            } else if kind == JoinKind::Left {
+                let null_right = out
+                    .iter()
+                    .flat_map(|b| (0..b.len()).map(move |r| b.columns[3].slice_row_scalar(r)))
+                    .filter(|s| matches!(s, ScalarValue::Null))
+                    .count();
+                assert_eq!(null_right, 4);
+            } else if kind == JoinKind::Right {
+                let null_left = out
+                    .iter()
+                    .flat_map(|b| (0..b.len()).map(move |r| b.columns[0].slice_row_scalar(r)))
+                    .filter(|s| matches!(s, ScalarValue::Null))
+                    .count();
+                assert_eq!(null_left, 1);
+            } else if kind == JoinKind::Semi {
+                let left_ids: Vec<i64> = out
+                    .iter()
+                    .flat_map(|b| (0..b.len()).map(move |r| b.columns[1].slice_row_scalar(r)))
+                    .map(|s| match s {
+                        ScalarValue::Int64(v) => v,
+                        other => panic!("unexpected semi payload {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(left_ids, vec![1, 2, 4, 8, 9]);
+            } else if kind == JoinKind::Anti {
+                let left_ids: Vec<i64> = out
+                    .iter()
+                    .flat_map(|b| (0..b.len()).map(move |r| b.columns[1].slice_row_scalar(r)))
+                    .map(|s| match s {
+                        ScalarValue::Int64(v) => v,
+                        other => panic!("unexpected anti payload {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(left_ids, vec![3, 5, 7, 10]);
+            }
+        }
+
+        // Binary dictionary probing a Utf8 build table must NOT match.
+        let bin_dict = ColumnVector::seal_dict_arc(make_str_col(
+            LogicalType::Binary,
+            &[Some(b"k1"), Some(long_a)],
+        ));
+        let bin_probe = VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Binary,
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(vec![0, 1]),
+                    values: bin_dict,
+                },
+            )],
+            2,
+            0,
+        );
+        let (bin_out, _) = hash_join_batches(
+            core::slice::from_ref(&bin_probe),
+            &[LogicalType::Binary],
+            core::slice::from_ref(&build_batch),
+            &build_schema,
+            &JoinSpec::new(JoinKind::Inner, vec![0], vec![0]),
+            &budget,
+            1234,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(bin_out.iter().map(VectorBatch::len).sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn dict_probe_budget_fallback_large_card_untagged_growth_and_right_emit() {
+        use crate::model::columnar::MorselSource;
+
+        // 1. Tight-budget JoinBuildArtifact gracefully skips right_dict_cols instead of OOMing.
+        let build_schema = vec![LogicalType::Utf8, LogicalType::Utf8];
+        let payload_str = "build_payload_long_string_for_tight_budget_check_0123456789";
+        let n_build = 64usize;
+        let build_keys: Vec<ScalarValue> = (0..n_build)
+            .map(|i| ScalarValue::Utf8(alloc::format!("bk_{i:04}")))
+            .collect();
+        let build_vals: Vec<ScalarValue> = (0..n_build)
+            .map(|i| ScalarValue::Utf8(alloc::format!("{payload_str}_{i:04}")))
+            .collect();
+        let build_batch = VectorBatch::dense(
+            vec![
+                ColumnVector::try_from_scalars(LogicalType::Utf8, &build_keys).unwrap(),
+                ColumnVector::try_from_scalars(LogicalType::Utf8, &build_vals).unwrap(),
+            ],
+            n_build,
+            0,
+        );
+        let spec_inner = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]);
+        let probe_art = JoinBuildArtifact::build_from_batches(
+            core::slice::from_ref(&build_batch),
+            &build_schema,
+            &spec_inner,
+            7,
+            &BudgetPool::new(usize::MAX, None),
+            Some(&InlineExecutor),
+        )
+        .unwrap();
+        assert!(!probe_art.right_dict_cols.is_empty());
+        let base_bytes = probe_art
+            .store
+            .estimated_bytes()
+            .saturating_add(probe_art.table.index_memory_bytes());
+        // Give enough headroom for store + table, but less than store + table + right_dict_cols.
+        let tight_pool = BudgetPool::new(base_bytes + 512, None);
+        let tight_art = JoinBuildArtifact::build_from_batches(
+            core::slice::from_ref(&build_batch),
+            &build_schema,
+            &spec_inner,
+            7,
+            &tight_pool,
+            Some(&InlineExecutor),
+        )
+        .unwrap();
+        assert!(tight_art.right_dict_cols.is_empty());
+
+        // 2. Untagged same-size/shrinking/growing dictionaries (`3_000 -> 3_000 -> 2_500 -> 4_000`)
+        //    exercise BOTH `touched` reset (`entries.len() >= dict_len`) and resize paths.
+        let mk_untagged = |n_dict: usize, shift: usize| {
+            let vals = Arc::new(
+                ColumnVector::try_from_scalars(
+                    LogicalType::Utf8,
+                    &(0..n_dict)
+                        .map(|i| {
+                            ScalarValue::Utf8(alloc::format!("bk_{:04}", (i + shift) % n_dict))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            );
+            VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16((0..n_dict * 2).map(|i| (i % n_dict) as u16).collect()),
+                        values: vals,
+                    },
+                )],
+                n_dict * 2,
+                shift as u64,
+            )
+        };
+        let pb_u = [
+            mk_untagged(3_000, 0),
+            mk_untagged(3_000, 5),
+            mk_untagged(2_500, 11),
+            mk_untagged(4_000, 1),
+        ];
+        let unlimited = BudgetPool::new(usize::MAX, None);
+        let (u_out, _) = hash_join_batches(
+            &pb_u,
+            &[LogicalType::Utf8],
+            core::slice::from_ref(&build_batch),
+            &build_schema,
+            &spec_inner,
+            &unlimited,
+            7,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        // Each of the 4 batches hits bk_0000..bk_0063 twice = 128 -> total 512, with matching keys.
+        assert_eq!(u_out.iter().map(VectorBatch::len).sum::<usize>(), 512);
+        for b in &u_out {
+            for r in 0..b.len() {
+                assert_eq!(
+                    b.columns[0].slice_row_scalar(r),
+                    b.columns[1].slice_row_scalar(r)
+                );
+            }
+        }
+
+        // 3. Large U32 dictionary (`65_537` within dict-probe cap, and `262_145` above cap)
+        //    both return exact matched values.
+        if !cfg!(miri) {
+            for big_n in [65_537usize, 262_145usize] {
+                let big_vals = ColumnVector::seal_dict_arc(
+                    ColumnVector::try_from_scalars(
+                        LogicalType::Utf8,
+                        &(0..big_n)
+                            .map(|i| ScalarValue::Utf8(alloc::format!("bk_{i:04}")))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                );
+                let big_probe = VectorBatch::dense(
+                    vec![ColumnVector::new(
+                        LogicalType::Utf8,
+                        ColumnData::Dictionary {
+                            keys: DictKeys::U32(vec![0, 63, 64, (big_n - 1) as u32]),
+                            values: big_vals,
+                        },
+                    )],
+                    4,
+                    0,
+                );
+                let (big_out, _) = hash_join_batches(
+                    core::slice::from_ref(&big_probe),
+                    &[LogicalType::Utf8],
+                    core::slice::from_ref(&build_batch),
+                    &build_schema,
+                    &spec_inner,
+                    &unlimited,
+                    7,
+                    &InlineExecutor,
+                    &NeverCancel,
+                )
+                .unwrap();
+                let mut matched: Vec<_> = big_out
+                    .iter()
+                    .flat_map(|b| (0..b.len()).map(move |r| b.columns[0].slice_row_scalar(r)))
+                    .collect();
+                matched.sort_by(|a, b| alloc::format!("{a:?}").cmp(&alloc::format!("{b:?}")));
+                assert_eq!(
+                    matched,
+                    vec![
+                        ScalarValue::Utf8("bk_0000".into()),
+                        ScalarValue::Utf8("bk_0063".into()),
+                    ]
+                );
+            }
+        }
+
+        // 4. Tiny selective gather from a large sealed dictionary flattens to avoid pinning RAM.
+        let large_dict = ColumnVector::seal_dict_arc(
+            ColumnVector::try_from_scalars(
+                LogicalType::Utf8,
+                &(0..2_048)
+                    .map(|i| ScalarValue::Utf8(alloc::format!("pin_check_{i:04}")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let large_batch = VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16((0..2_048u16).collect()),
+                    values: large_dict,
+                },
+            )],
+            2_048,
+            0,
+        );
+        let mut dict_cache = DictOwnedCache::new();
+        let tiny_gathered = gather_to_owned_batch_cached(
+            &large_batch,
+            &[3, 19],
+            false,
+            None,
+            Some(&mut dict_cache),
+        );
+        assert!(matches!(
+            tiny_gathered.columns[0].data,
+            ColumnData::StringView { .. }
+        ));
+        assert_eq!(
+            tiny_gathered.columns[0].slice_row_scalar(0),
+            ScalarValue::Utf8("pin_check_0003".into())
+        );
+
+        // 5. HashJoinRightEmitSource honors right_output_live and emits right_dict_cols.
+        let mut spec_right = JoinSpec::new(JoinKind::Right, vec![0], vec![0]);
+        spec_right.right_output_live = Some(vec![false, true]);
+        let right_art = Arc::new(
+            JoinBuildArtifact::build_from_batches(
+                core::slice::from_ref(&build_batch),
+                &build_schema,
+                &spec_right,
+                7,
+                &unlimited,
+                Some(&InlineExecutor),
+            )
+            .unwrap(),
+        );
+        let src = HashJoinRightEmitSource::new(right_art, vec![LogicalType::Utf8]);
+        let mut morsel = src.claim_morsel().unwrap();
+        let mut wstate = src.new_worker_state();
+        let mut out = VectorBatch::new_with_schema(src.schema(), BATCH_SIZE);
+        assert!(
+            src.next_batch(&mut morsel, &mut wstate, &mut out, &NeverCancel)
+                .unwrap()
+        );
+        assert_eq!(out.len(), n_build);
+        assert!(matches!(
+            out.columns[1].data,
+            ColumnData::Constant {
+                value: ScalarValue::Null,
+                ..
+            }
+        ));
+        assert!(matches!(out.columns[2].data, ColumnData::Dictionary { .. }));
+
+        // 6. All-NULL optional gather emits Constant(Null) without pinning right_dict_cols, and
+        //    SeenDictPtrs bills shared Arc dictionary tables once across many buffered batches.
+        let all_none_batch = probe_art
+            .store
+            .gather_optional_to_batch_projected(
+                &[None, None, None],
+                0,
+                None,
+                None,
+                &probe_art.right_dict_cols,
+            )
+            .unwrap();
+        assert!(matches!(
+            all_none_batch.columns[1].data,
+            ColumnData::Constant {
+                value: ScalarValue::Null,
+                len: 3,
+            }
+        ));
+        let mut seen = super::super::super::budget::SeenDictPtrs::default();
+        let dict_batch = VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(vec![0; 16]),
+                    values: Arc::clone(probe_art.right_dict_cols[1].as_ref().unwrap()),
+                },
+            )],
+            16,
+            0,
+        );
+        let first_b = seen.estimate_batch_untracked(&dict_batch);
+        let second_b = seen.estimate_batch_untracked(&dict_batch);
+        assert!(first_b > 1000 && second_b < 128);
     }
 }

@@ -189,6 +189,12 @@ pub struct JoinSpec {
     pub dialect: EvalDialect,
     /// Runtime dynamic-filter pushdown configuration.
     pub dynamic_filter: DynamicFilterPushdown,
+    /// Optional per-column output liveness bitmap for left (probe) columns (`None` = all live).
+    /// Columns marked `false` are guaranteed unread downstream and may be emitted as null constants.
+    pub left_output_live: Option<Vec<bool>>,
+    /// Optional per-column output liveness bitmap for right (build) columns (`None` = all live).
+    /// Columns marked `false` are guaranteed unread downstream and may be emitted as null constants.
+    pub right_output_live: Option<Vec<bool>>,
 }
 
 impl JoinSpec {
@@ -204,6 +210,8 @@ impl JoinSpec {
             residual: None,
             dialect: EvalDialect::Sql3vl,
             dynamic_filter: DynamicFilterPushdown::default(),
+            left_output_live: None,
+            right_output_live: None,
         }
     }
 

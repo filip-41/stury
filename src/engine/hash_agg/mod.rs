@@ -660,8 +660,10 @@ impl WorkerGroupedState {
             .map(|&c| unwrap_dict_type(&input_schema[c]))
             .collect();
         let partial_schema = partial_batch_schema(&key_types, &agg_kinds);
+        let mut local = LocalTable::new(spec, input_schema, seed)?;
+        local.set_dict_cache_budget(reservation.pool().limit());
         Ok(Self {
-            local: Some(LocalTable::new(spec, input_schema, seed)?),
+            local: Some(local),
             local_ht_limit,
             rows_since_flush: 0,
             partitioned: false,
@@ -732,7 +734,9 @@ impl WorkerGroupedState {
                 });
             }
         } else {
-            self.local = Some(LocalTable::new(spec, &self.input_schema, seed)?);
+            let mut next = LocalTable::new(spec, &self.input_schema, seed)?;
+            next.set_dict_cache_budget(self.reservation.pool().limit());
+            self.local = Some(next);
         }
         Ok(())
     }
@@ -863,7 +867,9 @@ pub(crate) fn merge_grouped_workers_into_sink(
                               appender: &mut MultiplexedSpillAppender|
      -> Result<(), EngineError> {
         let spill_io = budget.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
-        let drained = core::mem::replace(table, LocalTable::new(spec, input_schema, seed)?);
+        let mut fresh = LocalTable::new(spec, input_schema, seed)?;
+        fresh.set_dict_cache_budget(budget.limit());
+        let drained = core::mem::replace(table, fresh);
         res.set_usage(0)?;
         if let Some(tb) = drained.into_partial_batch()
             && let Some(seg) = write_sorted_partial_run(
@@ -1114,6 +1120,7 @@ pub(crate) fn merge_grouped_workers_into_sink(
             256
         };
         let mut table = LocalTable::with_capacity(spec, input_schema, seed, init_cap)?;
+        table.set_dict_cache_budget(budget.limit());
         let mut part_res = budget.register_default_reservation();
         let mut group_ids = Vec::with_capacity(BATCH_SIZE);
         let mut runs: Vec<SpillRun> = Vec::new();

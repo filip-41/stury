@@ -200,6 +200,7 @@ pub(super) fn finish_peeled_dict<'src>(
         key_bits: keys.key_bits(),
         value_type: Box::new(dict_out.logical_type.clone()),
     };
+    dict_out.refresh_dict_identity();
     Ok(ColumnVector::with_validity_and_absent(
         lt,
         ColumnData::Dictionary {

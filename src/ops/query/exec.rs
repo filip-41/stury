@@ -4323,4 +4323,266 @@ mod tests {
             ]
         );
     }
+
+    #[cfg(feature = "fmt-parquet")]
+    #[test]
+    fn parquet_dict_string_join_groupby_left_right_count_star_parity() {
+        use crate::formats::parquet::{CompressionCodec, ParquetBatchWriter, ParquetWriteOptions};
+        use crate::host::OwnedReadAt;
+        use crate::model::write::FormatBatchWriter;
+        use crate::ops::query::{ParquetTableSource, TableSource};
+
+        let n_depts = if cfg!(miri) { 8usize } else { 1_200usize };
+        let rg_rows = n_depts * 3;
+        let total_fact = rg_rows * 2;
+
+        let write_pq = |names: &[&str], tys: &[LogicalType], batches: &[OwnedBatch], rgr: usize| {
+            let mut out = Vec::new();
+            let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
+                compression: CompressionCodec::Uncompressed,
+                row_group_rows: rgr,
+                dictionary_encoding: true,
+                ..ParquetWriteOptions::default()
+            })
+            .unwrap();
+            w.begin(names, tys, &mut out).unwrap();
+            for b in batches {
+                w.write_batch(b, &mut out).unwrap();
+            }
+            w.finish(&mut out).unwrap();
+            Arc::new(
+                ParquetTableSource::from_read_at(Arc::new(OwnedReadAt::from_vec(out))).unwrap(),
+            )
+        };
+
+        let mut fact_batches = Vec::new();
+        let mut expected_matched = 0i64;
+        let mut expected_sum_amount = 0i64;
+        for start in (0..total_fact).step_by(BATCH_SIZE) {
+            let len = (total_fact - start).min(BATCH_SIZE);
+            let mut depts = Vec::with_capacity(len);
+            let mut amts = Vec::with_capacity(len);
+            for i in start..start + len {
+                if i % 19 == 0 {
+                    depts.push(ScalarValue::Null);
+                } else {
+                    let d = (i / 2) % n_depts;
+                    depts.push(ScalarValue::Utf8(alloc::format!("dept_{d:04}")));
+                    if d < n_depts / 2 {
+                        expected_matched += 1;
+                        expected_sum_amount += (i % 100) as i64;
+                    }
+                }
+                amts.push((i % 100) as i64);
+            }
+            fact_batches.push(VectorBatch::dense(
+                vec![
+                    ColumnVector::try_from_scalars(LogicalType::Utf8, &depts).unwrap(),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(amts)),
+                ],
+                len,
+                (start / BATCH_SIZE) as u64,
+            ));
+        }
+
+        // Dimension holds half the fact depts plus 3 unmatched extra depts.
+        let dim_n = n_depts / 2 + 3;
+        let dim_depts: Vec<ScalarValue> = (0..dim_n)
+            .map(|d| {
+                if d < n_depts / 2 {
+                    ScalarValue::Utf8(alloc::format!("dept_{d:04}"))
+                } else {
+                    ScalarValue::Utf8(alloc::format!("extra_{d:04}"))
+                }
+            })
+            .collect();
+        let dim_leads: Vec<ScalarValue> = (0..dim_n)
+            .map(|d| ScalarValue::Utf8(alloc::format!("lead_{}", d % 5)))
+            .collect();
+        let dim_budgets: Vec<i64> = (0..dim_n).map(|d| (d as i64 + 1) * 100).collect();
+        let dim_batch = VectorBatch::dense(
+            vec![
+                ColumnVector::try_from_scalars(LogicalType::Utf8, &dim_depts).unwrap(),
+                ColumnVector::try_from_scalars(LogicalType::Utf8, &dim_leads).unwrap(),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(dim_budgets)),
+            ],
+            dim_n,
+            0,
+        );
+
+        let fact_src: Arc<dyn TableSource> = write_pq(
+            &["dept", "amount"],
+            &[LogicalType::Utf8, LogicalType::Int64],
+            &fact_batches,
+            rg_rows,
+        );
+        let dim_src: Arc<dyn TableSource> = write_pq(
+            &["dept", "lead", "budget"],
+            &[LogicalType::Utf8, LogicalType::Utf8, LogicalType::Int64],
+            core::slice::from_ref(&dim_batch),
+            dim_n,
+        );
+
+        let eng = QueryEngine::new()
+            .with_table("fact", Arc::clone(&fact_src))
+            .with_table("dim", Arc::clone(&dim_src));
+
+        // 1. COUNT(*) prunes all join output columns.
+        let cnt = eng
+            .query_sql_serial("SELECT COUNT(*) FROM fact i JOIN dim d ON i.dept = d.dept")
+            .unwrap();
+        assert_eq!(cnt.rows()[0][0], ScalarValue::Int64(expected_matched));
+
+        // 2. GROUP BY i.dept (left dict column) + MAX(d.budget) with dead d.dept pruned.
+        let g_left = eng
+            .query_sql_serial(
+                "SELECT i.dept, SUM(i.amount), MAX(d.budget) FROM fact i JOIN dim d ON i.dept = d.dept GROUP BY i.dept",
+            )
+            .unwrap();
+        assert_eq!(g_left.row_count(), n_depts / 2);
+        let sum_left: i64 = g_left
+            .rows()
+            .iter()
+            .map(|r| match r[1] {
+                ScalarValue::Int64(x) => x,
+                ScalarValue::Decimal128 { value, .. } => value as i64,
+                ref other => panic!("unexpected sum {other:?}"),
+            })
+            .sum();
+        assert_eq!(sum_left, expected_sum_amount);
+
+        // 3. GROUP BY d.lead (build-side dict-wrapped string column) with dead i.dept & d.dept pruned.
+        let g_right = eng
+            .query_sql_serial(
+                "SELECT d.lead, SUM(i.amount) FROM fact i JOIN dim d ON i.dept = d.dept GROUP BY d.lead ORDER BY d.lead",
+            )
+            .unwrap();
+        assert_eq!(g_right.row_count(), 5.min(n_depts / 2));
+        let sum_right: i64 = g_right
+            .rows()
+            .iter()
+            .map(|r| match r[1] {
+                ScalarValue::Int64(x) => x,
+                ScalarValue::Decimal128 { value, .. } => value as i64,
+                ref other => panic!("unexpected sum {other:?}"),
+            })
+            .sum();
+        assert_eq!(sum_right, expected_sum_amount);
+
+        // 4. LEFT / RIGHT / FULL JOIN exact row counts (verifying unmatched build rows & NULLs).
+        let left_cnt = eng
+            .query_sql_serial("SELECT COUNT(*) FROM fact i LEFT JOIN dim d ON i.dept = d.dept")
+            .unwrap();
+        assert_eq!(left_cnt.rows()[0][0], ScalarValue::Int64(total_fact as i64));
+
+        let right_cnt = eng
+            .query_sql_serial("SELECT COUNT(*) FROM fact i RIGHT JOIN dim d ON i.dept = d.dept")
+            .unwrap();
+        assert_eq!(
+            right_cnt.rows()[0][0],
+            ScalarValue::Int64(expected_matched + 3)
+        );
+
+        let full_cnt = eng
+            .query_sql_serial("SELECT COUNT(*) FROM fact i FULL JOIN dim d ON i.dept = d.dept")
+            .unwrap();
+        assert_eq!(
+            full_cnt.rows()[0][0],
+            ScalarValue::Int64(total_fact as i64 + 3)
+        );
+
+        // 5. Dead fallible Project expression referencing a pruned join column must NOT trigger
+        //    spurious errors (optimizer replaces dead Project slots with Null).
+        let dead_proj = eng
+            .query_sql_serial(
+                "SELECT amount FROM (SELECT i.amount, CASE WHEN d.dept IS NULL THEN 1 / 0 ELSE 1 END AS guard FROM fact i JOIN dim d ON i.dept = d.dept) sub",
+            )
+            .unwrap();
+        assert_eq!(dead_proj.row_count(), expected_matched as usize);
+
+        // 6. Filtered (`WHERE`) GROUP BY over a dictionary column exercises `sel.is_some()` cache.
+        let filtered_grp = eng
+            .query_sql_serial(
+                "SELECT d.lead, COUNT(*) FROM fact i JOIN dim d ON i.dept = d.dept WHERE i.amount >= 50 GROUP BY d.lead ORDER BY d.lead",
+            )
+            .unwrap();
+        let filtered_sum: i64 = filtered_grp
+            .rows()
+            .iter()
+            .map(|r| match r[1] {
+                ScalarValue::Int64(x) => x,
+                ref other => panic!("unexpected count {other:?}"),
+            })
+            .sum();
+        let expected_filtered = (0..total_fact)
+            .filter(|&i| i % 19 != 0 && ((i / 2) % n_depts) < n_depts / 2 && (i % 100) >= 50)
+            .count() as i64;
+        assert_eq!(filtered_sum, expected_filtered);
+
+        // 7. RIGHT JOIN projecting build-side dict column with dead build key pruned.
+        let right_leads = eng
+            .query_sql_serial("SELECT d.lead FROM fact i RIGHT JOIN dim d ON i.dept = d.dept")
+            .unwrap();
+        assert_eq!(right_leads.row_count(), (expected_matched + 3) as usize);
+        assert!(
+            right_leads
+                .rows()
+                .iter()
+                .all(|r| matches!(&r[0], ScalarValue::Utf8(s) if s.starts_with("lead_")))
+        );
+
+        // 8. Tight-budget spilling ORDER BY over dictionary-encoded Parquet join output
+        //    (verifying actual spill AND non-increasing sort order + decoded values).
+        if !cfg!(miri) {
+            let mut spill_opts = crate::ops::query::QueryOptions::default();
+            spill_opts.engine.memory_limit = 256 * 1024;
+            spill_opts.engine.spill_io = Some(Arc::new(crate::host::MemSpillIo::new(64 << 20)));
+            let spill_eng = QueryEngine::new()
+                .with_options(spill_opts)
+                .with_table("fact", Arc::clone(&fact_src))
+                .with_table("dim", Arc::clone(&dim_src));
+            let sorted = spill_eng
+                .query_sql_serial(
+                    "SELECT i.dept, d.lead, i.amount FROM fact i JOIN dim d ON i.dept = d.dept ORDER BY i.amount DESC, i.dept ASC",
+                )
+                .unwrap();
+            assert_eq!(sorted.row_count(), expected_matched as usize);
+            let spilled: u64 = sorted.profile.ops.iter().map(|o| o.spilled_bytes).sum();
+            assert!(
+                spilled > 0,
+                "expected tight-budget ORDER BY to spill dict batches"
+            );
+            let srows = sorted.rows();
+            for pair in srows.windows(2) {
+                let (a0, a1) = match (&pair[0][2], &pair[1][2]) {
+                    (ScalarValue::Int64(x), ScalarValue::Int64(y)) => (*x, *y),
+                    other => panic!("unexpected amount pair {other:?}"),
+                };
+                assert!(a0 >= a1, "ORDER BY amount DESC violated: {a0} < {a1}");
+                if a0 == a1 {
+                    let (d0, d1) = match (&pair[0][0], &pair[1][0]) {
+                        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => (x.as_str(), y.as_str()),
+                        other => panic!("unexpected dept pair {other:?}"),
+                    };
+                    assert!(d0 <= d1, "ORDER BY dept ASC violated: {d0} > {d1}");
+                }
+            }
+        }
+
+        // 9. Parallel execution exercising concurrent Parquet sub-morsels + RgSharedDicts +
+        //    parallel HashJoinProbeOp and StringAggTable exact parity with serial execution.
+        #[cfg(feature = "std")]
+        if !cfg!(miri) {
+            let exec = crate::host::ThreadPoolExecutor::new(4);
+            let par = eng
+                .query_sql(
+                    "SELECT d.lead, SUM(i.amount) FROM fact i JOIN dim d ON i.dept = d.dept GROUP BY d.lead ORDER BY d.lead",
+                    &exec,
+                    &crate::host::NeverCancel,
+                    &crate::host::NoopClock,
+                )
+                .unwrap();
+            assert_eq!(par.rows(), g_right.rows());
+        }
+    }
 }

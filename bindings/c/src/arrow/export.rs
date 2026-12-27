@@ -656,6 +656,18 @@ fn export_col(
             return export_col(name, Arc::new(mat), nullable, tz_table);
         }
         ColumnData::Dictionary { keys, values } => {
+            if !matches!(col.logical_type, LogicalType::Dict { .. })
+                && col.logical_type == values.logical_type
+            {
+                let scalars: Vec<_> = (0..len).map(|r| col.slice_row_typed_scalar(r)).collect();
+                let mat = ColumnVector::try_from_scalars(col.logical_type.clone(), &scalars)
+                    .ok_or_else(|| {
+                        ArrowFfiError::Runtime(
+                            "out of memory materializing dictionary column for Arrow export".into(),
+                        )
+                    })?;
+                return export_col(name, Arc::new(mat), nullable, tz_table);
+            }
             // Validate & prepare keys BEFORE exporting dictionary values so errors never leak
             // already-allocated `ArrowSchema`/`ArrowArray` children.
             let (idx_fmt, keys_ptr, owner) =

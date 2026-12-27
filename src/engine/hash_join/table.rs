@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicO
 
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{CmpMode, JoinKind, JoinSpec, SortKey};
-use crate::model::columnar::hash::{hash_bytes, hash_numeric_i64, hash_string_view};
+use crate::model::columnar::hash::{hash_bytes, hash_col_row, hash_numeric_i64, hash_string_view};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilter, DynamicFilterConfig,
     LogicalType, Sbbf256, ScalarValue, StringView, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS,
@@ -2669,21 +2669,23 @@ impl JoinHashTable {
         }
     }
 
-    /// Looks up all matching build [`RowId`]s in `htFull` for physical row `phys` of `probe_batch`.
+    /// Looks up all matching build [`RowId`]s in `htFull` for a single-key probe column value
+    /// `col[phys]` directly without constructing a wrapper [`VectorBatch`].
     #[inline]
-    pub(crate) fn probe_row_matches(
+    pub(crate) fn probe_single_col_matches(
         &self,
         store: &RowBlockStore,
-        probe_batch: &VectorBatch<'_>,
+        col: &ColumnVector<'_>,
         phys: usize,
         spec: &JoinSpec,
         out_rids: &mut Vec<RowId>,
     ) {
         out_rids.clear();
         let default_null_eq = matches!(spec.kind, JoinKind::LeftDelim | JoinKind::RightDelim);
+        let null_eq0 = spec.null_eq.first().copied().unwrap_or(default_null_eq);
+        let rc0 = spec.right_keys[0];
         match &self.primary {
             PrimaryIndex::Perfect(perf) => {
-                let col = &probe_batch.columns[spec.left_keys[0]];
                 if !col_row_is_null(col, phys)
                     && let Some(k) = exact_probe_i64_for_build(col, phys, self.build_key_is_date32)
                 {
@@ -2691,13 +2693,12 @@ impl JoinHashTable {
                 }
             }
             PrimaryIndex::Unchained(ut) => {
-                let h = hash_batch_key_cols(probe_batch, phys, &spec.left_keys, self.seed);
+                let h = hash_col_row(col, phys, self.seed);
                 let Some((s, e)) = ut.probe_range(h) else {
                     return;
                 };
                 match &ut.payload {
                     UnchainedPayload::InlineI64(pairs) => {
-                        let col = &probe_batch.columns[spec.left_keys[0]];
                         let probe_ty = unwrap_dict_type(&col.logical_type);
                         let inline_compat = if self.build_key_is_date32 {
                             probe_ty == LogicalType::Date32
@@ -2716,29 +2717,27 @@ impl JoinHashTable {
                             return;
                         }
                         for &(_, rid) in &pairs[s..e] {
-                            if store.eq_row_vs_batch_mapped(
-                                rid,
-                                probe_batch,
-                                phys,
-                                &spec.right_keys,
-                                &spec.left_keys,
-                                &spec.null_eq,
-                                default_null_eq,
-                            ) {
+                            if store.eq_row_col(rid, rc0, col, phys, null_eq0) {
                                 out_rids.push(rid);
                             }
                         }
                     }
                     UnchainedPayload::InlineStr(entries) => {
-                        let col = &probe_batch.columns[spec.left_keys[0]];
                         if !col_row_is_null(col, phys) {
-                            let probe_ty = unwrap_dict_type(&col.logical_type);
+                            let (mut base_col, mut base_phys) = (col, phys);
+                            while let ColumnData::Dictionary { keys, values } = &base_col.data {
+                                base_phys = keys.get(base_phys);
+                                base_col = values;
+                            }
+                            let probe_ty = unwrap_dict_type(&base_col.logical_type);
                             let str_compat = matches!(
                                 (self.build_key_is_binary, probe_ty),
                                 (false, LogicalType::Utf8) | (true, LogicalType::Binary)
                             );
-                            if str_compat && let ColumnData::StringView { views, .. } = &col.data {
-                                let sv = views[phys];
+                            if str_compat
+                                && let ColumnData::StringView { views, .. } = &base_col.data
+                            {
+                                let sv = views[base_phys];
                                 let (sv_lo, sv_hi) = if sv.is_inline() {
                                     sv.words_u64()
                                 } else {
@@ -2748,14 +2747,8 @@ impl JoinHashTable {
                                     if ent.lo == sv_lo
                                         && ent.hi == sv_hi
                                         && (sv.is_inline()
-                                            || store.eq_row_vs_batch_mapped(
-                                                ent.rid,
-                                                probe_batch,
-                                                phys,
-                                                &spec.right_keys,
-                                                &spec.left_keys,
-                                                &spec.null_eq,
-                                                default_null_eq,
+                                            || store.eq_row_col(
+                                                ent.rid, rc0, base_col, base_phys, null_eq0,
                                             ))
                                     {
                                         out_rids.push(ent.rid);
@@ -2764,15 +2757,7 @@ impl JoinHashTable {
                                 return;
                             }
                             for ent in &entries[s..e] {
-                                if store.eq_row_vs_batch_mapped(
-                                    ent.rid,
-                                    probe_batch,
-                                    phys,
-                                    &spec.right_keys,
-                                    &spec.left_keys,
-                                    &spec.null_eq,
-                                    default_null_eq,
-                                ) {
+                                if store.eq_row_col(ent.rid, rc0, col, phys, null_eq0) {
                                     out_rids.push(ent.rid);
                                 }
                             }
@@ -2781,38 +2766,20 @@ impl JoinHashTable {
                     UnchainedPayload::HashedRowIds(entries) => {
                         let h32 = h as u32;
                         for &(eh, rid) in &entries[s..e] {
-                            if eh == h32
-                                && store.eq_row_vs_batch_mapped(
-                                    rid,
-                                    probe_batch,
-                                    phys,
-                                    &spec.right_keys,
-                                    &spec.left_keys,
-                                    &spec.null_eq,
-                                    default_null_eq,
-                                )
-                            {
+                            if eh == h32 && store.eq_row_col(rid, rc0, col, phys, null_eq0) {
                                 out_rids.push(rid);
                             }
                         }
                     }
                     UnchainedPayload::InlinePack8 { entries, .. } => {
-                        self.probe_inline_slice(entries, s, e, probe_batch, phys, spec, out_rids);
+                        self.probe_inline_slice_col(entries, s, e, col, phys, out_rids);
                     }
                     UnchainedPayload::InlinePack24 { entries, .. } => {
-                        self.probe_inline_slice(entries, s, e, probe_batch, phys, spec, out_rids);
+                        self.probe_inline_slice_col(entries, s, e, col, phys, out_rids);
                     }
                     UnchainedPayload::RowIds(rids) => {
                         for &rid in &rids[s..e] {
-                            if store.eq_row_vs_batch_mapped(
-                                rid,
-                                probe_batch,
-                                phys,
-                                &spec.right_keys,
-                                &spec.left_keys,
-                                &spec.null_eq,
-                                default_null_eq,
-                            ) {
+                            if store.eq_row_col(rid, rc0, col, phys, null_eq0) {
                                 out_rids.push(rid);
                             }
                         }
@@ -2822,19 +2789,83 @@ impl JoinHashTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Looks up all matching build [`RowId`]s in `htFull` for physical row `phys` of `probe_batch`.
     #[inline]
-    fn probe_inline_slice<P>(
+    pub(crate) fn probe_row_matches(
         &self,
-        entries: &[(i64, P)],
-        s: usize,
-        e: usize,
+        store: &RowBlockStore,
         probe_batch: &VectorBatch<'_>,
         phys: usize,
         spec: &JoinSpec,
         out_rids: &mut Vec<RowId>,
     ) {
-        let col = &probe_batch.columns[spec.left_keys[0]];
+        if spec.left_keys.len() == 1 {
+            self.probe_single_col_matches(
+                store,
+                &probe_batch.columns[spec.left_keys[0]],
+                phys,
+                spec,
+                out_rids,
+            );
+            return;
+        }
+        out_rids.clear();
+        let default_null_eq = matches!(spec.kind, JoinKind::LeftDelim | JoinKind::RightDelim);
+        let PrimaryIndex::Unchained(ut) = &self.primary else {
+            return;
+        };
+        let h = hash_batch_key_cols(probe_batch, phys, &spec.left_keys, self.seed);
+        let Some((s, e)) = ut.probe_range(h) else {
+            return;
+        };
+        match &ut.payload {
+            UnchainedPayload::HashedRowIds(entries) => {
+                let h32 = h as u32;
+                for &(eh, rid) in &entries[s..e] {
+                    if eh == h32
+                        && store.eq_row_vs_batch_mapped(
+                            rid,
+                            probe_batch,
+                            phys,
+                            &spec.right_keys,
+                            &spec.left_keys,
+                            &spec.null_eq,
+                            default_null_eq,
+                        )
+                    {
+                        out_rids.push(rid);
+                    }
+                }
+            }
+            UnchainedPayload::RowIds(rids) => {
+                for &rid in &rids[s..e] {
+                    if store.eq_row_vs_batch_mapped(
+                        rid,
+                        probe_batch,
+                        phys,
+                        &spec.right_keys,
+                        &spec.left_keys,
+                        &spec.null_eq,
+                        default_null_eq,
+                    ) {
+                        out_rids.push(rid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn probe_inline_slice_col<P>(
+        &self,
+        entries: &[(i64, P)],
+        s: usize,
+        e: usize,
+        col: &ColumnVector<'_>,
+        phys: usize,
+        out_rids: &mut Vec<RowId>,
+    ) {
         if !col_row_is_null(col, phys)
             && let Some(pk) = exact_probe_i64_for_build(col, phys, self.build_key_is_date32)
         {

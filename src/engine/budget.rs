@@ -611,6 +611,93 @@ pub(crate) fn estimate_batch_untracked_bytes(batch: &VectorBatch<'_>) -> usize {
         .saturating_add(out_bytes)
 }
 
+/// Tracks `Arc::as_ptr` addresses of shared dictionary value tables already accounted by a
+/// multi-batch buffer or collector so shared dictionaries are billed once rather than per batch.
+#[derive(Debug, Default)]
+pub(crate) struct SeenDictPtrs {
+    ptrs: alloc::collections::BTreeSet<usize>,
+}
+
+impl SeenDictPtrs {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.ptrs.clear();
+    }
+
+    /// Estimates `(untracked_bytes, tracked_bytes)` contributed by `batch`, billing each unique
+    /// shared `Arc` dictionary value table at most once across batches held in this buffer.
+    pub(crate) fn estimate_batch_bytes(&mut self, batch: &VectorBatch<'_>) -> (usize, usize) {
+        let mut untracked = 0usize;
+        let mut tracked = 0usize;
+        for col in &batch.columns {
+            let (u, t) = self.estimate_col_bytes(col);
+            untracked = untracked.saturating_add(u);
+            tracked = tracked.saturating_add(t);
+        }
+        let sel_bytes = batch.sel.as_ref().map_or(0, |s| s.len().saturating_mul(4));
+        let out_bytes = batch.outlier_rows.as_ref().map_or(0, |o| {
+            o.entries
+                .len()
+                .saturating_mul(20)
+                .saturating_add(o.buffers.untracked_bytes())
+        });
+        (
+            untracked
+                .saturating_add(sel_bytes)
+                .saturating_add(out_bytes),
+            tracked,
+        )
+    }
+
+    /// Estimates untracked heap bytes contributed by `batch`, billing each unique shared `Arc`
+    /// dictionary value table at most once.
+    #[inline]
+    pub(crate) fn estimate_batch_untracked(&mut self, batch: &VectorBatch<'_>) -> usize {
+        self.estimate_batch_bytes(batch).0
+    }
+
+    fn estimate_col_bytes(&mut self, col: &ColumnVector<'_>) -> (usize, usize) {
+        use crate::model::columnar::ColumnData;
+        let bm = col.validity().map_or(0, |b| b.words().len() * 8)
+            + col.absent().map_or(0, |b| b.words().len() * 8);
+        match &col.data {
+            ColumnData::Dictionary { keys, values } => {
+                let (vu, vt) = if self.ptrs.insert(Arc::as_ptr(values) as usize) {
+                    (values.estimated_bytes(), values.tracked_buffer_bytes())
+                } else {
+                    (0, 0)
+                };
+                (
+                    keys.estimated_bytes().saturating_add(vu).saturating_add(bm),
+                    vt,
+                )
+            }
+            ColumnData::Struct { fields, .. } => {
+                let mut u = bm;
+                let mut t = 0usize;
+                for (_, f) in fields {
+                    let (fu, ft) = self.estimate_col_bytes(f);
+                    u = u.saturating_add(fu);
+                    t = t.saturating_add(ft);
+                }
+                (u, t)
+            }
+            ColumnData::List { offsets, values } => {
+                let (vu, vt) = self.estimate_col_bytes(values);
+                (
+                    offsets
+                        .len()
+                        .saturating_mul(4)
+                        .saturating_add(vu)
+                        .saturating_add(bm),
+                    vt,
+                )
+            }
+            _ => (col.estimated_bytes(), col.tracked_buffer_bytes()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1018,6 +1018,59 @@ fn read_views_with_bufs(
 macro_rules! flat_col_codec {
     ($($tag:literal => $var:ident($ty:ty)),+ $(,)?) => {
         fn write_column(w: &mut BufferedSpillWriter, col: &ColumnVector<'_>) -> Result<(), EngineError> {
+            if let ColumnData::Dictionary { keys, values } = &col.data
+                && !matches!(
+                    col.logical_type,
+                    LogicalType::Dict { .. } | LogicalType::Struct(_) | LogicalType::List(_)
+                )
+                && values.len() > keys.len()
+            {
+                let n = keys.len();
+                let n32 = to_u32(n)?;
+                let dict_bytes = values
+                    .estimated_bytes()
+                    .saturating_add(values.tracked_buffer_bytes())
+                    .saturating_add(keys.estimated_bytes());
+                let mut flat_bytes = n.saturating_mul(16);
+                let mut should_flatten = flat_bytes < dict_bytes;
+                if should_flatten
+                    && let ColumnData::StringView { views, .. } = &values.data
+                {
+                    let all_valid = col.is_fast_all_valid();
+                    for r in 0..n {
+                        if all_valid || col.is_valid(r) {
+                            let sv = views[keys.get(r)];
+                            if !sv.is_inline() {
+                                flat_bytes = flat_bytes.saturating_add(sv.len());
+                                if flat_bytes >= dict_bytes {
+                                    should_flatten = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if should_flatten {
+                    let mut rows = Vec::new();
+                    rows.try_reserve_exact(n)
+                        .map_err(|_| EngineError::OutOfMemory)?;
+                    rows.extend(0..n32);
+                    let mut flat = ColumnVector::new_empty(col.logical_type.clone(), n);
+                    let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
+                    super::sort::append_indexed_col_rows(
+                        col,
+                        &rows,
+                        0,
+                        &mut flat.data,
+                        &mut bm,
+                        &mut ab,
+                        &mut arena,
+                    )?;
+                    super::sort::flush_col_arena(&mut flat.data, &mut arena, None)?;
+                    flat.set_validity_and_absent(bm, ab);
+                    return write_column(w, &flat);
+                }
+            }
             write_logical_type(w, &col.logical_type)?;
             write_bitmap(w, col.validity())?;
             write_bitmap(w, col.absent())?;
@@ -1118,7 +1171,7 @@ macro_rules! flat_col_codec {
                         32 => DictKeys::U32(r.read_le_vec(u32::from_le_bytes)?),
                         _ => return Err(invalid_io()),
                     };
-                    let values = Arc::new(read_column_depth(r, budget, depth + 1)?);
+                    let values = ColumnVector::seal_dict_arc(read_column_depth(r, budget, depth + 1)?);
                     ensure_valid!((0..keys.len()).all(|i| keys.get(i) < values.len()));
                     ColumnData::Dictionary { keys, values }
                 }
@@ -1672,5 +1725,120 @@ mod tests {
             decode_scalar_slice(&huge_struct).unwrap_err(),
             EngineError::Io(IoError::InvalidInput)
         );
+    }
+
+    #[test]
+    fn spill_roundtrip_utf8_dictionary_preserves_small_and_flattens_oversized() {
+        let spill = MemSpillIo::new(16 << 20);
+        let file = spill.create_file().unwrap();
+
+        let small_vals = ColumnVector::seal_dict_arc(
+            ColumnVector::try_from_scalars(
+                LogicalType::Utf8,
+                &[
+                    ScalarValue::Utf8("alpha".into()),
+                    ScalarValue::Utf8("beta_long_outline_string_val".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let mut small_bm = ValidityBitmap::all_valid(4);
+        small_bm.set_null(2);
+        let small_col = ColumnVector::with_validity(
+            LogicalType::Utf8,
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(vec![0, 1, 0, 1]),
+                values: small_vals,
+            },
+            Some(small_bm),
+        );
+
+        let large_scalars: Vec<ScalarValue> = (0..128)
+            .map(|i| ScalarValue::Utf8(alloc::format!("oversized_dict_entry_{i:04}")))
+            .collect();
+        let large_vals = ColumnVector::seal_dict_arc(
+            ColumnVector::try_from_scalars(LogicalType::Utf8, &large_scalars).unwrap(),
+        );
+        let mut large_bm = ValidityBitmap::all_valid(4);
+        large_bm.set_null(1);
+        let large_col = ColumnVector::with_validity(
+            LogicalType::Utf8,
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(vec![5, 0, 120, 42]),
+                values: large_vals,
+            },
+            Some(large_bm),
+        );
+
+        let batch = VectorBatch::dense(vec![small_col, large_col], 4, 7);
+        let mut sw = SpillBatchWriter::new(file);
+        sw.write_batch(&batch).unwrap();
+        let written = sw.finish(None).unwrap();
+
+        let mut rdr = SpillBatchReader::new(written.as_ref());
+        let got = rdr.next_batch().unwrap().unwrap();
+        assert_eq!(got.len(), 4);
+        assert_eq!(got.columns[0].logical_type, LogicalType::Utf8);
+        assert_eq!(got.columns[1].logical_type, LogicalType::Utf8);
+        // Small dict (values.len() <= keys.len()) stays dictionary-encoded with sealed identity.
+        match &got.columns[0].data {
+            ColumnData::Dictionary { values, .. } => assert!(values.dict_identity().is_some()),
+            other => panic!("expected Dictionary for compact Utf8 dict, got {other:?}"),
+        }
+        // Oversized dict (values.len() > keys.len()) is flattened on spill to avoid per-batch dict bloat.
+        assert!(matches!(got.columns[1].data, ColumnData::StringView { .. }));
+        for r in 0..4 {
+            assert_eq!(
+                got.columns[0].slice_row_scalar(r),
+                batch.columns[0].slice_row_scalar(r)
+            );
+            assert_eq!(
+                got.columns[1].slice_row_scalar(r),
+                batch.columns[1].slice_row_scalar(r)
+            );
+        }
+
+        // Skewed dictionary where one huge string is repeated (flattening would bloat bytes)
+        // must stay dictionary-encoded on spill instead of exploding memory/spill size.
+        let huge_s = "X".repeat(4096);
+        let skewed_vals = ColumnVector::seal_dict_arc(
+            ColumnVector::try_from_scalars(
+                LogicalType::Utf8,
+                &[
+                    ScalarValue::Utf8(huge_s.clone()),
+                    ScalarValue::Utf8("a".into()),
+                    ScalarValue::Utf8("b".into()),
+                    ScalarValue::Utf8("c".into()),
+                    ScalarValue::Utf8("d".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let skewed_col = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(vec![0, 0, 0, 0]),
+                values: skewed_vals,
+            },
+        );
+        let f2 = spill.create_file().unwrap();
+        let mut sw2 = SpillBatchWriter::new(f2);
+        sw2.write_batch(&VectorBatch::dense(vec![skewed_col], 4, 8))
+            .unwrap();
+        let w2 = sw2.finish(None).unwrap();
+        let got2 = SpillBatchReader::new(w2.as_ref())
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            got2.columns[0].data,
+            ColumnData::Dictionary { .. }
+        ));
+        for r in 0..4 {
+            assert_eq!(
+                got2.columns[0].slice_row_scalar(r),
+                ScalarValue::Utf8(huge_s.clone())
+            );
+        }
     }
 }

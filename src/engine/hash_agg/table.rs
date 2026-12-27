@@ -11,7 +11,7 @@ use crate::model::columnar::hash::{
     hash_null_key, hash_numeric_decimal128, mix64, sortable_u64_to_f64,
 };
 use crate::model::columnar::{
-    BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
+    BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType,
     OwnedBatch, ScalarValue, StringView, TrackedBuf, ValidityBitmap, VariantRef, VectorBatch,
     decode_variant_framed, timestamp_to_nanos,
 };
@@ -166,6 +166,18 @@ fn consume_dict_col(
     group_ids: &mut Vec<u32>,
     mut on_entry: impl FnMut(Option<usize>) -> Result<u32, EngineError>,
 ) -> Result<(), EngineError> {
+    if values.len() > 4096 && values.len() > n.saturating_mul(2) {
+        for i in 0..n {
+            let phys = sel.map_or(i, |s| s[i] as usize);
+            let g = if !col.is_valid(phys) {
+                on_entry(None)?
+            } else {
+                on_entry(Some(keys.get(phys)))?
+            };
+            group_ids.push(g);
+        }
+        return Ok(());
+    }
     let mut dict_map = vec![EMPTY_GROUP_U32; values.len()];
     for i in 0..n {
         let phys = sel.map_or(i, |s| s[i] as usize);
@@ -1325,8 +1337,12 @@ pub(super) struct StringAggTable {
     null_group: Option<u32>,
     keys: Vec<StringView>,
     str_arena: Vec<u8>,
+    dict_tag: Option<Arc<()>>,
+    dict_cached_len: usize,
+    dict_max_card: usize,
+    dict_touched_overflow: bool,
     dict_cache: Vec<u32>,
-    dict_touched: Vec<u16>,
+    dict_touched: Vec<u32>,
     aggs: GroupAggStates,
 }
 
@@ -1351,7 +1367,7 @@ impl StringAggTable {
             + self.keys.capacity() * 16
             + self.str_arena.capacity()
             + self.dict_cache.capacity() * 4
-            + self.dict_touched.capacity() * 2
+            + self.dict_touched.capacity() * 4
             + self.aggs.estimated_bytes()
     }
 
@@ -1672,42 +1688,111 @@ impl StringAggTable {
         let sel = batch.sel.as_deref();
 
         if let ColumnData::Dictionary { keys, values } = &col.data {
-            if sel.is_none()
-                && col.is_fast_all_valid()
-                && values.is_fast_all_valid()
+            let tag = values.dict_identity();
+            if values.is_fast_all_valid()
                 && let ColumnData::StringView { views, buffers } = &values.data
-                && views.len() <= 65_536
+                && views.len() <= self.dict_max_card
+                && (tag.is_some() || views.len() <= 1024 || views.len() <= n / 2)
             {
                 let dict_len = views.len();
                 let mut code_to_gid = core::mem::take(&mut self.dict_cache);
-                if code_to_gid.len() < dict_len {
-                    code_to_gid.resize(dict_len, EMPTY_GROUP_U32);
-                }
                 let mut touched = core::mem::take(&mut self.dict_touched);
-                touched.clear();
-                let track = dict_len > 2048;
-                let res: Result<(), EngineError> = (|| {
-                    for i in 0..n {
-                        let c = keys.get(i);
-                        let mut gid = code_to_gid[c];
-                        if gid == EMPTY_GROUP_U32 {
-                            gid = self.get_or_insert_view(views[c], buffers, None)?;
-                            code_to_gid[c] = gid;
-                            if track {
-                                touched.push(c as u16);
-                            }
+                let persist = tag.is_some();
+                let cache_hit = tag.is_some_and(|t| {
+                    self.dict_tag.as_ref().is_some_and(|c| Arc::ptr_eq(c, t))
+                        && code_to_gid.len() >= dict_len
+                });
+                if !cache_hit {
+                    if !touched.is_empty() && !self.dict_touched_overflow {
+                        for &c in &touched {
+                            code_to_gid[c as usize] = EMPTY_GROUP_U32;
                         }
-                        group_ids.push(gid);
+                        touched.clear();
+                    } else if self.dict_tag.is_some() || self.dict_touched_overflow {
+                        let clear_len = self.dict_cached_len.min(code_to_gid.len());
+                        code_to_gid[..clear_len].fill(EMPTY_GROUP_U32);
+                        touched.clear();
                     }
-                    Ok(())
-                })();
-                if track {
-                    for &c in &touched {
-                        code_to_gid[c as usize] = EMPTY_GROUP_U32;
+                    if code_to_gid.len() < dict_len {
+                        let need = dict_len - code_to_gid.len();
+                        if code_to_gid.try_reserve(need).is_ok() {
+                            code_to_gid.resize(dict_len, EMPTY_GROUP_U32);
+                        } else {
+                            self.dict_tag = None;
+                            self.dict_cached_len = 0;
+                            self.dict_touched_overflow = false;
+                            self.dict_touched = touched;
+                            self.dict_cache = code_to_gid;
+                            return Err(EngineError::OutOfMemory);
+                        }
                     }
-                } else {
-                    code_to_gid[..dict_len].fill(EMPTY_GROUP_U32);
+                    self.dict_tag = tag.cloned();
+                    self.dict_cached_len = if persist { dict_len } else { 0 };
+                    self.dict_touched_overflow = false;
                 }
+                let track = dict_len > 2048;
+                let touched_cap = dict_len / 4;
+                let mut overflow = self.dict_touched_overflow;
+                let all_valid = col.is_fast_all_valid();
+                let res: Result<(), EngineError> = {
+                    let mut emit_code = |code: Option<usize>| -> Result<(), EngineError> {
+                        let gid = match code {
+                            None => self.get_or_insert_null(),
+                            Some(c) => {
+                                let mut gid = code_to_gid[c];
+                                if gid == EMPTY_GROUP_U32 {
+                                    gid = self.get_or_insert_view(views[c], buffers, None)?;
+                                    code_to_gid[c] = gid;
+                                    if track && !overflow {
+                                        if touched.len() < touched_cap {
+                                            touched.push(c as u32);
+                                        } else {
+                                            overflow = true;
+                                            touched.clear();
+                                        }
+                                    }
+                                }
+                                gid
+                            }
+                        };
+                        group_ids.push(gid);
+                        Ok(())
+                    };
+                    match (sel, all_valid, keys) {
+                        (None, true, DictKeys::U16(ks)) => ks[..n]
+                            .iter()
+                            .try_for_each(|&c| emit_code(Some(c as usize))),
+                        (Some(ix), true, DictKeys::U16(ks)) => ix
+                            .iter()
+                            .try_for_each(|&r| emit_code(Some(ks[r as usize] as usize))),
+                        (None, true, DictKeys::U32(ks)) => ks[..n]
+                            .iter()
+                            .try_for_each(|&c| emit_code(Some(c as usize))),
+                        (Some(ix), true, DictKeys::U32(ks)) => ix
+                            .iter()
+                            .try_for_each(|&r| emit_code(Some(ks[r as usize] as usize))),
+                        (None, false, _) => (0..n).try_for_each(|phys| {
+                            emit_code(col.is_valid(phys).then(|| keys.get(phys)))
+                        }),
+                        (Some(ix), false, _) => ix.iter().try_for_each(|&r| {
+                            let phys = r as usize;
+                            emit_code(col.is_valid(phys).then(|| keys.get(phys)))
+                        }),
+                    }
+                };
+                if !persist {
+                    if track && !overflow {
+                        for &c in &touched {
+                            code_to_gid[c as usize] = EMPTY_GROUP_U32;
+                        }
+                        touched.clear();
+                    } else {
+                        code_to_gid[..dict_len].fill(EMPTY_GROUP_U32);
+                        touched.clear();
+                    }
+                    overflow = false;
+                }
+                self.dict_touched_overflow = overflow;
                 self.dict_touched = touched;
                 self.dict_cache = code_to_gid;
                 res?;
@@ -1916,6 +2001,10 @@ impl_single_key_common!(
     },
     hash_stored_view,
     str_arena: Vec::new(),
+    dict_tag: None,
+    dict_cached_len: 0,
+    dict_max_card: 262_144,
+    dict_touched_overflow: false,
     dict_cache: Vec::new(),
     dict_touched: Vec::new()
 );
@@ -1953,6 +2042,15 @@ macro_rules! delegate_local {
 }
 
 impl LocalTable {
+    pub(super) fn set_dict_cache_budget(&mut self, budget_limit_bytes: usize) {
+        if let Self::String(s) = self {
+            // Cap direct-indexed `dict_cache` (`4 B/entry`) + `dict_touched` (`<= 1 B/entry`) to
+            // at most ~1/8 of the total budget (capped at `262_144` entries) so tight budgets
+            // never OOM or prematurely spill when grouping low-NDV large dictionaries.
+            s.dict_max_card = (budget_limit_bytes / 40).min(262_144);
+        }
+    }
+
     pub(super) fn new(
         spec: &AggregateSpec,
         input_schema: &[LogicalType],
@@ -2324,5 +2422,211 @@ mod tests {
         let p1 = t1.into_partial_batch().unwrap();
         t2.merge_partial_batch(&p1, &mut gids).unwrap();
         assert_eq!(t2.num_groups(), n.min(77));
+    }
+
+    #[test]
+    fn string_agg_table_cross_batch_dict_cache_switch_and_nullable_dict() {
+        let schema = [LogicalType::Utf8, LogicalType::Int64];
+        let ops = [AggOp::Sum(1)];
+        let d1 = ColumnVector::seal_dict_arc(
+            ColumnVector::try_from_scalars(
+                LogicalType::Utf8,
+                &[
+                    ScalarValue::Utf8("eng".into()),
+                    ScalarValue::Utf8("ops".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        // Second dictionary swaps code meanings to catch any stale cross-batch cache reuse.
+        let d2 = ColumnVector::seal_dict_arc(
+            ColumnVector::try_from_scalars(
+                LogicalType::Utf8,
+                &[
+                    ScalarValue::Utf8("sales".into()),
+                    ScalarValue::Utf8("eng".into()),
+                ],
+            )
+            .unwrap(),
+        );
+        let mut bm = ValidityBitmap::all_valid(3);
+        bm.set_null(1);
+        let b1 = VectorBatch::dense(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(vec![0, 1, 0]),
+                        values: Arc::clone(&d1),
+                    },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30])),
+            ],
+            3,
+            0,
+        );
+        let b2 = VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(vec![1, 0, 0]),
+                        values: Arc::clone(&d1),
+                    },
+                    Some(bm),
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![5, 7, 11])),
+            ],
+            3,
+            1,
+        );
+        let b3 = VectorBatch::dense(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(vec![0, 1]),
+                        values: Arc::clone(&d2),
+                    },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 2])),
+            ],
+            2,
+            2,
+        );
+        let mut tbl =
+            StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &schema, 55, 16).unwrap();
+        let mut gids = Vec::new();
+        for b in [&b1, &b2, &b3] {
+            tbl.consume_batch_with_hashes(b, None, &mut gids).unwrap();
+        }
+        assert_eq!(tbl.num_groups(), 4); // eng, ops, sales, NULL
+        let out = tbl.into_batches(&[LogicalType::Utf8, LogicalType::Int64]);
+        let mut by_key = alloc::collections::BTreeMap::new();
+        for b in &out {
+            for r in 0..b.len() {
+                let k = match b.columns[0].slice_row_scalar(r) {
+                    ScalarValue::Utf8(s) => Some(s),
+                    ScalarValue::Null => None,
+                    other => panic!("unexpected key {other:?}"),
+                };
+                let v = match b.columns[1].slice_row_scalar(r) {
+                    ScalarValue::Int64(x) => x,
+                    ScalarValue::Int128(x) => x as i64,
+                    ScalarValue::Decimal128 { value, .. } => value as i64,
+                    other => panic!("unexpected sum {other:?}"),
+                };
+                by_key.insert(k, v);
+            }
+        }
+        // eng: 10 + 30 + 11 + 2 = 53; ops: 20 + 5 = 25; sales: 100; NULL: 7.
+        assert_eq!(by_key.get(&Some("eng".into())), Some(&53));
+        assert_eq!(by_key.get(&Some("ops".into())), Some(&25));
+        assert_eq!(by_key.get(&Some("sales".into())), Some(&100));
+        assert_eq!(by_key.get(&None), Some(&7));
+
+        // Filtered (`sel.is_some()`) batches reuse cross-batch dict cache across dense, nullable,
+        // and switched dictionaries.
+        let mut f1 = b1.clone();
+        f1.sel = Some(vec![0, 2]); // eng(10), eng(30)
+        let mut f2 = b2.clone();
+        f2.sel = Some(vec![0, 1]); // ops(5), NULL(7)
+        let mut f3 = b3.clone();
+        f3.sel = Some(vec![1]); // eng(2)
+        let mut ftbl =
+            StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &schema, 55, 16).unwrap();
+        for b in [&f1, &f2, &f3] {
+            ftbl.consume_batch_with_hashes(b, None, &mut gids).unwrap();
+        }
+        assert_eq!(ftbl.num_groups(), 3); // eng, ops, NULL
+        let fout = ftbl.into_batches(&[LogicalType::Utf8, LogicalType::Int64]);
+        let mut fby = alloc::collections::BTreeMap::new();
+        for b in &fout {
+            for r in 0..b.len() {
+                let k = match b.columns[0].slice_row_scalar(r) {
+                    ScalarValue::Utf8(s) => Some(s),
+                    ScalarValue::Null => None,
+                    other => panic!("unexpected key {other:?}"),
+                };
+                let v = match b.columns[1].slice_row_scalar(r) {
+                    ScalarValue::Int64(x) => x,
+                    ScalarValue::Int128(x) => x as i64,
+                    ScalarValue::Decimal128 { value, .. } => value as i64,
+                    other => panic!("unexpected sum {other:?}"),
+                };
+                fby.insert(k, v);
+            }
+        }
+        assert_eq!(fby.get(&Some("eng".into())), Some(&42));
+        assert_eq!(fby.get(&Some("ops".into())), Some(&5));
+        assert_eq!(fby.get(&None), Some(&7));
+
+        // Large U32 dictionary (`> 2048` entries) exercising `track = true`, touched-overflow
+        // sequential eviction, and tight `dict_max_card` fallback.
+        if !cfg!(miri) {
+            let n_big = 3_000usize;
+            let big_d1 = ColumnVector::seal_dict_arc(
+                ColumnVector::try_from_scalars(
+                    LogicalType::Utf8,
+                    &(0..n_big)
+                        .map(|i| ScalarValue::Utf8(alloc::format!("g_{:02}", i % 10)))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            );
+            let big_d2 = ColumnVector::seal_dict_arc(
+                ColumnVector::try_from_scalars(
+                    LogicalType::Utf8,
+                    &(0..n_big)
+                        .map(|i| ScalarValue::Utf8(alloc::format!("g_{:02}", (i + 3) % 10)))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            );
+            let bb1 = VectorBatch::dense(
+                vec![
+                    ColumnVector::new(
+                        LogicalType::Utf8,
+                        ColumnData::Dictionary {
+                            keys: DictKeys::U32((0..1_000u32).collect()),
+                            values: big_d1,
+                        },
+                    ),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1; 1_000])),
+                ],
+                1_000,
+                0,
+            );
+            let bb2 = VectorBatch::dense(
+                vec![
+                    ColumnVector::new(
+                        LogicalType::Utf8,
+                        ColumnData::Dictionary {
+                            keys: DictKeys::U32((0..1_000u32).collect()),
+                            values: big_d2,
+                        },
+                    ),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![2; 1_000])),
+                ],
+                1_000,
+                1,
+            );
+            let mut btbl =
+                StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &schema, 99, 16).unwrap();
+            btbl.consume_batch_with_hashes(&bb1, None, &mut gids)
+                .unwrap();
+            assert!(btbl.dict_touched_overflow);
+            btbl.consume_batch_with_hashes(&bb2, None, &mut gids)
+                .unwrap();
+            assert_eq!(btbl.num_groups(), 10);
+            let mut tight =
+                StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &schema, 99, 16).unwrap();
+            tight.dict_max_card = 256;
+            tight
+                .consume_batch_with_hashes(&bb1, None, &mut gids)
+                .unwrap();
+            assert!(tight.dict_cache.is_empty());
+            assert_eq!(tight.num_groups(), 10);
+        }
     }
 }

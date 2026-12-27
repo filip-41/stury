@@ -10,7 +10,7 @@ use crate::host::Executor;
 use crate::host::parallel::DisjointBuf;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector,
-    LogicalType, MAX_BUFFER_CHUNK_BYTES, OwnedBatch, ScalarValue, StringView,
+    DictKeys, LogicalType, MAX_BUFFER_CHUNK_BYTES, OwnedBatch, ScalarValue, StringView,
     VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VectorBatch, decode_variant_framed,
     variant_enc,
 };
@@ -748,17 +748,107 @@ pub(crate) fn append_indexed_col_rows(
     Ok(arena_added)
 }
 
-/// Gathers `rows` (`<= BATCH_SIZE`) from `batch` into a dense [`OwnedBatch`], using fast contiguous
-/// slice copies when `is_identity` is set on flat non-null columns.
+/// Per-column cache mapping sealed dictionary identity tokens to reusable `'static` value tables
+/// across batches so indexed gathers preserve [`ColumnData::Dictionary`] in O(1) without copying
+/// dictionary values per batch.
+pub(crate) type DictOwnedCache = Vec<Option<(Arc<()>, Arc<ColumnVector<'static>>)>>;
+
 #[inline]
-pub(crate) fn gather_to_owned_batch_ex(
+fn resolve_owned_dict_values(
+    c_idx: usize,
+    values: &ColumnVector<'_>,
+    n: usize,
+    dict_cache: Option<&mut DictOwnedCache>,
+) -> Option<Arc<ColumnVector<'static>>> {
+    if values.len() > 1024 && (n < 64 || n.saturating_mul(1024) < values.len()) {
+        return None;
+    }
+    if let Some(static_arc) = values.upgrade_static_dict_arc() {
+        return Some(static_arc);
+    }
+    if let Some(tag) = values.dict_identity() {
+        if let Some(cache) = dict_cache {
+            if cache.len() <= c_idx {
+                cache.resize(c_idx + 1, None);
+            }
+            if let Some((cached_tag, cached_arc)) = &cache[c_idx]
+                && Arc::ptr_eq(cached_tag, tag)
+            {
+                return Some(Arc::clone(cached_arc));
+            }
+            let owned = values.clone_to_owned_dict_arc();
+            cache[c_idx] = Some((Arc::clone(tag), Arc::clone(&owned)));
+            return Some(owned);
+        }
+        return (values.len() <= n / 2).then(|| values.clone_to_owned_dict_arc());
+    }
+    (values.len() <= n / 2).then(|| ColumnVector::seal_dict_arc(values.clone().into_owned()))
+}
+
+/// Gathers `rows` (`<= BATCH_SIZE`) from `batch` into a dense [`OwnedBatch`], skipping columns
+/// marked `false` in `live_cols` and preserving [`ColumnData::Dictionary`] with O(1) cross-batch
+/// value-table reuse via `dict_cache`.
+#[inline]
+pub(crate) fn gather_to_owned_batch_cached(
     batch: &VectorBatch<'_>,
     rows: &[u32],
     is_identity: bool,
+    live_cols: Option<&[bool]>,
+    mut dict_cache: Option<&mut DictOwnedCache>,
 ) -> OwnedBatch {
     let n = rows.len();
     let mut columns = Vec::with_capacity(batch.columns.len());
-    for col in &batch.columns {
+    for (c_idx, col) in batch.columns.iter().enumerate() {
+        if live_cols.is_some_and(|live| !live.get(c_idx).copied().unwrap_or(true)) {
+            columns.push(ColumnVector::new(
+                col.logical_type.clone(),
+                ColumnData::Constant {
+                    value: ScalarValue::Null,
+                    len: n,
+                },
+            ));
+            continue;
+        }
+        if let ColumnData::Dictionary { keys, values } = &col.data
+            && !values.is_empty()
+            && col.absent().is_none()
+            && values.absent().is_none()
+            && let Some(owned_values) =
+                resolve_owned_dict_values(c_idx, values, n, dict_cache.as_deref_mut())
+        {
+            let out_keys = if is_identity {
+                match keys {
+                    DictKeys::U16(s) => DictKeys::U16(s[..n].to_vec()),
+                    DictKeys::U32(s) => DictKeys::U32(s[..n].to_vec()),
+                }
+            } else {
+                match keys {
+                    DictKeys::U16(s) => {
+                        DictKeys::U16(rows.iter().map(|&r| s[r as usize]).collect())
+                    }
+                    DictKeys::U32(s) => {
+                        DictKeys::U32(rows.iter().map(|&r| s[r as usize]).collect())
+                    }
+                }
+            };
+            let val_bm = col.validity().and_then(|bm| {
+                if is_identity && n == col.len() {
+                    Some(bm.clone())
+                } else {
+                    let c = bm.compact_by_sel(rows);
+                    (!c.all_are_valid()).then_some(c)
+                }
+            });
+            columns.push(ColumnVector::with_validity(
+                col.logical_type.clone(),
+                ColumnData::Dictionary {
+                    keys: out_keys,
+                    values: owned_values,
+                },
+                val_bm,
+            ));
+            continue;
+        }
         if is_identity && col.is_fast_all_valid() && col.absent().is_none() {
             macro_rules! copy_flat {
                 ($($var:ident),+) => {
@@ -775,7 +865,7 @@ pub(crate) fn gather_to_owned_batch_ex(
             }
             with_flat_fixed!(copy_flat);
         }
-        let mut dst = ColumnVector::new_empty(col.logical_type.clone(), n);
+        let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), n);
         let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
         let _ = append_indexed_col_rows(col, rows, 0, &mut dst.data, &mut bm, &mut ab, &mut arena);
         let _ = flush_col_arena(&mut dst.data, &mut arena, None);
@@ -783,6 +873,17 @@ pub(crate) fn gather_to_owned_batch_ex(
         columns.push(dst);
     }
     VectorBatch::dense(columns, n, 0)
+}
+
+/// Gathers `rows` (`<= BATCH_SIZE`) from `batch` into a dense [`OwnedBatch`], using fast contiguous
+/// slice copies when `is_identity` is set on flat non-null columns.
+#[inline]
+pub(crate) fn gather_to_owned_batch_ex(
+    batch: &VectorBatch<'_>,
+    rows: &[u32],
+    is_identity: bool,
+) -> OwnedBatch {
+    gather_to_owned_batch_cached(batch, rows, is_identity, None, None)
 }
 
 pub(crate) fn gather_to_owned_batches_chunked(

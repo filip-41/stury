@@ -13,7 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::host::{CancelToken, Executor, ReadAt};
+use crate::host::{CancelToken, Executor, ReadAt, SyncLock};
 use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnPredicate, DynamicFilter, DynamicFilterSlot, LogicalType,
@@ -29,7 +29,7 @@ use super::prune::{
 };
 use super::thrift::{CompressionCodec, FileMetaData, OffsetIndex, PhysicalType};
 
-use cursor::ColumnCursor;
+use cursor::{ColumnCursor, SharedDictEntry};
 use metadata::{
     FetchedSpan, MorselBytes, column_chunk_bounds, fetch_coalesced_ranges, for_each_offset_page,
     load_offset_index, load_page_indexes, pos_u64, read_footer,
@@ -208,6 +208,47 @@ impl MorselDynState {
     }
 }
 
+struct RgSharedDicts {
+    remaining: AtomicUsize,
+    slots: alloc::boxed::Box<[SyncLock<Option<SharedDictEntry>>]>,
+}
+
+impl RgSharedDicts {
+    fn new(num_cols: usize, num_morsels: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(num_morsels),
+            slots: (0..num_cols).map(|_| SyncLock::new(None)).collect(),
+        }
+    }
+
+    #[inline]
+    fn slot(&self, col: usize) -> Option<&SyncLock<Option<SharedDictEntry>>> {
+        self.slots.get(col)
+    }
+
+    #[inline]
+    fn is_populated(&self, col: usize) -> bool {
+        self.slots.get(col).is_some_and(|s| s.with(|g| g.is_some()))
+    }
+
+    fn release_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            for slot in &self.slots {
+                slot.with(|g| *g = None);
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for RgSharedDicts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RgSharedDicts")
+            .field("remaining", &self.remaining.load(Ordering::Relaxed))
+            .field("cols", &self.slots.len())
+            .finish()
+    }
+}
+
 /// Claimed unit of parallel work inside a [`ParquetSource`].
 #[derive(Debug)]
 pub struct ParquetMorsel {
@@ -224,6 +265,15 @@ pub struct ParquetMorsel {
     nested_cols: Vec<Option<NestedColState>>,
     tautological_preds: Vec<bool>,
     dyn_state: MorselDynState,
+    shared_dicts: Option<Arc<RgSharedDicts>>,
+}
+
+impl Drop for ParquetMorsel {
+    fn drop(&mut self) {
+        if let Some(sd) = self.shared_dicts.take() {
+            sd.release_one();
+        }
+    }
 }
 
 impl ParquetMorsel {
@@ -264,12 +314,13 @@ struct DeferredDictCol {
     raw_len: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct PlannedMorsel {
     morsel_idx: usize,
     rg_idx: usize,
     row_ranges: Vec<RowRange>,
     offset_indices: Arc<[Option<OffsetIndex>]>,
+    shared_dicts: Option<Arc<RgSharedDicts>>,
 }
 
 /// Pre-parsed Parquet footer metadata and validated hierarchical schema, shareable across opens.
@@ -537,7 +588,13 @@ impl ParquetSource {
         }
 
         let target_par = options.target_parallelism.max(1);
-        let need_sub = !has_nested && surviving_rgs.len() < 2 * target_par;
+        let num_rgs = surviving_rgs.len();
+        let need_sub = !has_nested && num_rgs < 2 * target_par;
+        let splits_per_rg = if need_sub && num_rgs > 0 {
+            (2 * target_par).div_ceil(num_rgs).max(2) as u64
+        } else {
+            1
+        };
         let mut morsels = Vec::new();
         for (rg_idx, surviving, mut offset_indices) in surviving_rgs {
             let total_rows: u64 = surviving.iter().map(|r| r.len()).sum();
@@ -555,22 +612,29 @@ impl ParquetSource {
                 (any_oi || total_rows > SUB_MORSEL_ROWS_LARGE).then(|| {
                     let max_sub =
                         (target_par.saturating_mul(8) as u64).clamp(16, MAX_SUB_MORSELS_PER_RG);
-                    let target_chunk = total_rows
-                        .div_ceil(target_par as u64)
-                        .clamp(SUB_MORSEL_ROWS_SMALL, SUB_MORSEL_ROWS_LARGE)
+                    let mut target_chunk = total_rows
+                        .div_ceil(splits_per_rg)
+                        .max(SUB_MORSEL_ROWS_SMALL)
                         .max(total_rows.div_ceil(max_sub));
+                    if reader.as_slice().is_none() {
+                        target_chunk = target_chunk.min(1_048_576);
+                    }
                     split_row_ranges(&surviving, target_chunk)
                 })
             } else {
                 None
             };
             let shared_offset_indices: Arc<[Option<OffsetIndex>]> = Arc::from(offset_indices);
-            for row_ranges in sub_chunks.unwrap_or_else(|| vec![surviving]) {
+            let chunks = sub_chunks.unwrap_or_else(|| vec![surviving]);
+            let shared_dicts = (chunks.len() > 1)
+                .then(|| Arc::new(RgSharedDicts::new(projection.len(), chunks.len())));
+            for row_ranges in chunks {
                 morsels.push(PlannedMorsel {
                     morsel_idx: morsels.len(),
                     rg_idx,
                     row_ranges,
                     offset_indices: Arc::clone(&shared_offset_indices),
+                    shared_dicts: shared_dicts.clone(),
                 });
             }
         }
@@ -790,6 +854,9 @@ impl ParquetSource {
             if !runtime_predicates.is_empty()
                 && !self.row_group_may_match(planned.rg_idx, runtime_predicates)
             {
+                if let Some(sd) = &planned.shared_dicts {
+                    sd.release_one();
+                }
                 continue;
             }
             return Some(ParquetMorsel {
@@ -810,6 +877,7 @@ impl ParquetSource {
                     applied_cols: vec![false; self.projection.len()],
                     ..Default::default()
                 },
+                shared_dicts: planned.shared_dicts.clone(),
             });
         }
     }
@@ -942,7 +1010,7 @@ impl ParquetSource {
             let batch_rows = (morsel.row_ranges[morsel.range_idx].end - row_start)
                 .min(BATCH_SIZE as u64) as usize;
             morsel.cur_row += batch_rows as u64;
-            out.clear_for_reuse();
+            out.clear_for_reuse_keep_shared_dicts();
             out.batch_seq = ((morsel.morsel_idx as u64) << 32) | u64::from(morsel.local_batch_idx);
             morsel.local_batch_idx = morsel.local_batch_idx.wrapping_add(1);
             if self.projection.is_empty() {
@@ -1092,6 +1160,20 @@ impl ParquetSource {
                 let dyn_already_in_dict =
                     dyn_gen_matches && morsel.dyn_state.col_has_dyn_filter(fcol);
                 if dict_valid
+                    && (has_static_for_col || dyn_already_in_dict)
+                    && (morsel.cursors[fcol].will_emit_dict()
+                        || (active_filter_cols.len() == 1 && !have_sel))
+                    && morsel.cursors[fcol].is_dict_filter_tautology(batch_rows, &mut ctx)?
+                {
+                    morsel.cursors[fcol].decode_rows(
+                        batch_rows,
+                        &mut ctx,
+                        &mut out.columns[fcol],
+                    )?;
+                    if dyn_gen_matches {
+                        morsel.dyn_state.applied_cols[fcol] = true;
+                    }
+                } else if dict_valid
                     && (has_static_for_col || dyn_already_in_dict)
                     && morsel.cursors[fcol].can_filter_dict_codes(batch_rows, &mut ctx)?
                 {
@@ -1366,7 +1448,12 @@ impl ParquetSource {
                     {
                         let first_off =
                             pos_u64(oi.page_locations[0].offset, "negative page offset")?;
-                        if chunk_start < first_off {
+                        if chunk_start < first_off
+                            && !planned
+                                .shared_dicts
+                                .as_ref()
+                                .is_some_and(|sd| sd.is_populated(p_col))
+                        {
                             ranges.push((chunk_start, first_off));
                         }
                         for_each_offset_page(
@@ -1465,6 +1552,11 @@ impl ParquetSource {
                 &morsel.row_ranges,
                 &col_preds,
                 &col_dyn,
+                planned
+                    .shared_dicts
+                    .as_deref()
+                    .and_then(|sd| sd.slot(p_col)),
+                morsel.dyn_state.dict_applied_gen,
                 ctx,
             )
         };
@@ -1929,5 +2021,274 @@ mod tests {
             batch.columns[0].slice_row_typed_scalar(1),
             ScalarValue::Utf8(String::from("00000000-0000-0000-0000-000000000000"))
         );
+    }
+
+    #[test]
+    fn parquet_large_nullable_dictionary_emits_sealed_u16_dict_across_row_groups() {
+        use crate::formats::parquet::{CompressionCodec, ParquetBatchWriter, ParquetWriteOptions};
+        use crate::model::columnar::ColumnVector;
+        use crate::model::write::FormatBatchWriter;
+        let n_distinct = if cfg!(miri) { 32usize } else { 1_500usize };
+        let rg_rows = n_distinct * 3;
+        let total_rows = rg_rows * 2;
+        let mut buf = Vec::new();
+        let mut writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            compression: CompressionCodec::Uncompressed,
+            row_group_rows: rg_rows,
+            dictionary_encoding: true,
+            ..ParquetWriteOptions::default()
+        })
+        .unwrap();
+        writer
+            .begin(
+                &["k", "v"],
+                &[LogicalType::Utf8, LogicalType::Int64],
+                &mut buf,
+            )
+            .unwrap();
+        let mut expected_keys = Vec::with_capacity(total_rows);
+        for chunk_start in (0..total_rows).step_by(BATCH_SIZE) {
+            let len = (total_rows - chunk_start).min(BATCH_SIZE);
+            let mut k_scalars = Vec::with_capacity(len);
+            let mut v_vals = Vec::with_capacity(len);
+            for i in chunk_start..chunk_start + len {
+                if i % 17 == 0 {
+                    k_scalars.push(ScalarValue::Null);
+                    expected_keys.push(None);
+                } else {
+                    // Repeat each key twice consecutively so the writer's initial dictionary
+                    // probe sees <= 50% distinct keys while still populating all `n_distinct` entries.
+                    let s = alloc::format!("key_{:05}", (i / 2) % n_distinct);
+                    expected_keys.push(Some(s.clone()));
+                    k_scalars.push(ScalarValue::Utf8(s));
+                }
+                v_vals.push(i as i64);
+            }
+            let batch = VectorBatch::dense(
+                vec![
+                    ColumnVector::try_from_scalars(LogicalType::Utf8, &k_scalars).unwrap(),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v_vals)),
+                ],
+                len,
+                (chunk_start / BATCH_SIZE) as u64,
+            );
+            writer.write_batch(&batch, &mut buf).unwrap();
+        }
+        writer.finish(&mut buf).unwrap();
+
+        let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf));
+        let src = ParquetSource::new(reader, None, Vec::new(), None).unwrap();
+        let mut st = src.new_worker_state();
+        let mut batch = VectorBatch::new_with_schema(&src.logical_schema(), BATCH_SIZE);
+        let mut seen_tags = Vec::new();
+        let mut decoded_rows = 0usize;
+        while let Some(mut m) = src.claim_morsel() {
+            let mut rg_tag: Option<Arc<()>> = None;
+            while src.next_batch(&mut m, &mut st, &mut batch).unwrap() {
+                if let ColumnData::Dictionary { keys, values } = &batch.columns[0].data {
+                    assert!(matches!(keys, crate::model::columnar::DictKeys::U16(_)));
+                    let tag = values
+                        .dict_identity()
+                        .expect("Parquet dictionary values must carry a sealed DictTag");
+                    if let Some(prev) = &rg_tag {
+                        assert!(
+                            Arc::ptr_eq(prev, tag),
+                            "batches within the same row group must share DictTag"
+                        );
+                    } else {
+                        rg_tag = Some(Arc::clone(tag));
+                    }
+                } else {
+                    panic!(
+                        "expected zero-copy U16 Dictionary for {n_distinct}-entry nullable column"
+                    );
+                }
+                for r in 0..batch.len() {
+                    let got = match batch.columns[0].slice_row_scalar(r) {
+                        ScalarValue::Utf8(s) => Some(s),
+                        ScalarValue::Null => None,
+                        other => panic!("unexpected scalar {other:?}"),
+                    };
+                    assert_eq!(got, expected_keys[decoded_rows]);
+                    decoded_rows += 1;
+                }
+            }
+            if let Some(t) = rg_tag {
+                seen_tags.push(t);
+            }
+        }
+        assert_eq!(decoded_rows, total_rows);
+        assert_eq!(seen_tags.len(), 2);
+        assert!(
+            !Arc::ptr_eq(&seen_tags[0], &seen_tags[1]),
+            "distinct row groups must have distinct DictTags"
+        );
+    }
+
+    #[test]
+    fn parquet_sub_morsels_share_dict_arc_and_large_dict_emits_u32() {
+        use crate::formats::parquet::{CompressionCodec, ParquetBatchWriter, ParquetWriteOptions};
+        use crate::model::columnar::{ColumnVector, DictKeys};
+        use crate::model::write::FormatBatchWriter;
+
+        if cfg!(miri) {
+            return;
+        }
+        // 1. Single large row group with non-aligned `page_rows = 3_000` split into sub-morsels:
+        //    - Every batch stays `Dictionary` across page boundaries (zero StringView thrashing).
+        //    - All sub-morsels share ONE canonical `Arc::ptr_eq` dictionary and `DictTag`.
+        //    - Every decoded scalar value matches ground truth.
+        //    - `RgSharedDicts` releases TrackedBuf budget reservations once all morsels drop
+        //      (even while `ParquetSource` is still alive!).
+        let total_rows = 160_000usize;
+        let n_distinct = 128usize;
+        let mut buf = Vec::new();
+        let mut writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            compression: CompressionCodec::Uncompressed,
+            row_group_rows: total_rows,
+            page_rows: 3_000,
+            dictionary_encoding: true,
+            ..ParquetWriteOptions::default()
+        })
+        .unwrap();
+        writer
+            .begin(&["k"], &[LogicalType::Utf8], &mut buf)
+            .unwrap();
+        for start in (0..total_rows).step_by(BATCH_SIZE) {
+            let len = (total_rows - start).min(BATCH_SIZE);
+            let scalars: Vec<ScalarValue> = (start..start + len)
+                .map(|i| ScalarValue::Utf8(alloc::format!("sub_long_prefix_{:04}", i % n_distinct)))
+                .collect();
+            let b = VectorBatch::dense(
+                vec![ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap()],
+                len,
+                (start / BATCH_SIZE) as u64,
+            );
+            writer.write_batch(&b, &mut buf).unwrap();
+        }
+        writer.finish(&mut buf).unwrap();
+
+        struct AtomicBudget(core::sync::atomic::AtomicUsize);
+        impl BudgetAccount for AtomicBudget {
+            fn try_reserve(&self, bytes: usize) -> bool {
+                self.0.fetch_add(bytes, Ordering::AcqRel);
+                true
+            }
+            fn release(&self, bytes: usize) {
+                self.0.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+        let budget_acct = Arc::new(AtomicBudget(core::sync::atomic::AtomicUsize::new(0)));
+        let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf));
+        let opts = ParquetReadOptions {
+            target_parallelism: 4,
+            budget: Some(Arc::clone(&budget_acct) as Arc<dyn BudgetAccount>),
+            ..ParquetReadOptions::default()
+        };
+        let src = ParquetSource::with_options(reader, opts).unwrap();
+        let mut st = src.new_worker_state();
+        let mut batch = VectorBatch::new_with_schema(&src.logical_schema(), BATCH_SIZE);
+        let mut morsel_count = 0usize;
+        let mut first_vals_arc: Option<Arc<ColumnVector<'static>>> = None;
+        let mut decoded = 0usize;
+        while let Some(mut m) = src.claim_morsel() {
+            morsel_count += 1;
+            while src.next_batch(&mut m, &mut st, &mut batch).unwrap() {
+                let ColumnData::Dictionary { values, .. } = &batch.columns[0].data else {
+                    panic!("expected Dictionary batch even across 3,000-row page boundaries");
+                };
+                if let Some(prev) = &first_vals_arc {
+                    assert!(
+                        Arc::ptr_eq(prev, values),
+                        "sub-morsels of the same row group must share the decoded dictionary Arc"
+                    );
+                } else {
+                    first_vals_arc = Some(Arc::clone(values));
+                }
+                for r in 0..batch.len() {
+                    let expected = alloc::format!("sub_long_prefix_{:04}", decoded % n_distinct);
+                    assert_eq!(
+                        batch.columns[0].slice_row_scalar(r),
+                        ScalarValue::Utf8(expected)
+                    );
+                    decoded += 1;
+                }
+            }
+        }
+        assert!(morsel_count >= 2, "expected sub-morsel splitting");
+        assert_eq!(decoded, total_rows);
+        // Drop local batch & test Arc ref; `RgSharedDicts` must have cleared its slots so
+        // TrackedBuf budget returns to 0 while `src` is still alive!
+        drop(first_vals_arc);
+        drop(batch);
+        assert_eq!(
+            budget_acct.0.load(Ordering::Acquire),
+            0,
+            "RgSharedDicts must release row-group dict buffers once all sub-morsels complete"
+        );
+        drop(src);
+
+        // 2. Nullable dictionary with > 65_536 entries (`66_000`) and >= 4× reuse (`264_000` rows)
+        //    emits zero-copy `DictKeys::U32` with sealed DictTag and exact scalar parity.
+        let n_u32 = 66_000usize;
+        let u32_rows = n_u32 * 4;
+        let mut buf2 = Vec::new();
+        let mut w2 = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            compression: CompressionCodec::Uncompressed,
+            row_group_rows: u32_rows,
+            page_rows: 30_000,
+            dictionary_encoding: true,
+            ..ParquetWriteOptions::default()
+        })
+        .unwrap();
+        w2.begin(&["k"], &[LogicalType::Utf8], &mut buf2).unwrap();
+        let vals_u32: Vec<ScalarValue> = (0..n_u32)
+            .map(|i| ScalarValue::Utf8(alloc::format!("k{i:06}")))
+            .collect();
+        for start in (0..u32_rows).step_by(BATCH_SIZE) {
+            let len = (u32_rows - start).min(BATCH_SIZE);
+            let scalars: Vec<ScalarValue> = (start..start + len)
+                .map(|i| {
+                    if i.is_multiple_of(37) {
+                        ScalarValue::Null
+                    } else {
+                        vals_u32[(i / 4) % n_u32].clone()
+                    }
+                })
+                .collect();
+            let b = VectorBatch::dense(
+                vec![ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap()],
+                len,
+                (start / BATCH_SIZE) as u64,
+            );
+            w2.write_batch(&b, &mut buf2).unwrap();
+        }
+        w2.finish(&mut buf2).unwrap();
+
+        let r2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf2));
+        let src2 = ParquetSource::new(r2, None, Vec::new(), None).unwrap();
+        let mut st2 = src2.new_worker_state();
+        let mut b2 = VectorBatch::new_with_schema(&src2.logical_schema(), BATCH_SIZE);
+        let mut got_rows = 0usize;
+        while let Some(mut m) = src2.claim_morsel() {
+            while src2.next_batch(&mut m, &mut st2, &mut b2).unwrap() {
+                let ColumnData::Dictionary { keys, values } = &b2.columns[0].data else {
+                    panic!("expected zero-copy U32 Dictionary for 66k-entry nullable column");
+                };
+                assert!(matches!(keys, DictKeys::U32(_)));
+                assert!(values.dict_identity().is_some());
+                assert_eq!(values.len(), n_u32);
+                for r in 0..b2.len() {
+                    let expected = if got_rows.is_multiple_of(37) {
+                        ScalarValue::Null
+                    } else {
+                        vals_u32[(got_rows / 4) % n_u32].clone()
+                    };
+                    assert_eq!(b2.columns[0].slice_row_scalar(r), expected);
+                    got_rows += 1;
+                }
+            }
+        }
+        assert_eq!(got_rows, u32_rows);
     }
 }

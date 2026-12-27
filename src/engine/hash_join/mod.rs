@@ -141,6 +141,7 @@ pub(crate) fn hash_join_batches_into_sink(
         (budget.limit() >= 4096).then(|| Arc::new(budget.clone()) as Arc<dyn BudgetAccount>);
     let flat_left: Vec<LogicalType> = left_schema.iter().map(unwrap_dict_type).collect();
     let mut gate = SelectivityGate::new();
+    let mut scratch = probe::ProbeScratch::default();
     let mut out_q = VecDeque::new();
     let mut seq = 0u64;
 
@@ -154,6 +155,7 @@ pub(crate) fn hash_join_batches_into_sink(
             &mut gate,
             &mut seq,
             budget_acct.as_ref(),
+            &mut scratch,
             &mut out_q,
             sink,
         )?;

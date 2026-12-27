@@ -234,6 +234,7 @@ impl ColumnPredicate {
 }
 
 struct DynamicFilterSlotInner {
+    generation: u64,
     predicate: Option<Arc<ColumnPredicate>>,
     filters: Option<Arc<[Arc<DynamicFilter>]>>,
     always_false: bool,
@@ -275,6 +276,7 @@ impl DynamicFilterSlot {
         Self {
             generation: AtomicU64::new(0),
             inner: SyncLock::new(DynamicFilterSlotInner {
+                generation: 0,
                 predicate: None,
                 filters: None,
                 always_false: false,
@@ -286,11 +288,14 @@ impl DynamicFilterSlot {
     /// Publishes `predicate` into this slot, bumping and returning the new generation (`>= 1`).
     #[inline]
     pub fn publish(&self, predicate: Arc<ColumnPredicate>) -> u64 {
-        self.inner.with(|slot| {
+        let next_gen = self.inner.with(|slot| {
             slot.predicate = Some(predicate);
             slot.pred_from_filters = false;
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.generation
         });
-        self.generation.fetch_add(1, AtomicOrdering::Release) + 1
+        self.generation.store(next_gen, AtomicOrdering::Release);
+        next_gen
     }
 
     /// Publishes 4-tier [`DynamicFilter`]s into this slot and synthesizes their `[min, max]` /
@@ -304,15 +309,18 @@ impl DynamicFilterSlot {
         let pred_arc = (!preds.is_empty()).then(|| Arc::new(ColumnPredicate::new(preds)));
         let filters_arc: Option<Arc<[Arc<DynamicFilter>]>> =
             (!filters.is_empty()).then(|| Arc::from(filters));
-        self.inner.with(|slot| {
+        let next_gen = self.inner.with(|slot| {
             slot.always_false = always_false;
             slot.filters = filters_arc;
             if let Some(p) = pred_arc {
                 slot.predicate = Some(p);
                 slot.pred_from_filters = true;
             }
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.generation
         });
-        self.generation.fetch_add(1, AtomicOrdering::Release) + 1
+        self.generation.store(next_gen, AtomicOrdering::Release);
+        next_gen
     }
 
     crate::model::ref_getters! {
@@ -364,8 +372,8 @@ impl DynamicFilterSlot {
                 *cached_filters = s.filters.clone();
                 *cached_always_false = s.always_false;
                 *cached_pred_from_filters = s.pred_from_filters;
+                *seen_gen = s.generation;
             });
-            *seen_gen = cur;
             true
         } else {
             false

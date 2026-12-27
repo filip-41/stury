@@ -38,7 +38,7 @@ use super::thrift::{CompressionCodec, Encoding, PageType, PhysicalType, Repetiti
 
 const MAX_WRITE_DEPTH: usize = 128;
 
-const MAX_DICT_ENTRIES: usize = 65_536;
+const MAX_DICT_ENTRIES: usize = 262_144;
 const MAX_DICT_BYTES: usize = 1024 * 1024;
 const MAX_STAT_BYTES: usize = MAX_BOUND_PREFIX;
 const DICT_HASH_SEED: u64 = 0x5041_5251_5545_5431;

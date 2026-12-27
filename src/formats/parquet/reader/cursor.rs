@@ -4,6 +4,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::host::SyncLock;
 use crate::model::columnar::{
     ColumnData, ColumnVector, DictKeys, DynamicFilter, LogicalType, ScanPredicate, ValidityBitmap,
 };
@@ -15,9 +16,10 @@ use super::super::thrift::{
 };
 use super::metadata::{column_chunk_bounds, for_each_offset_page, pos_u64, ranges_overlap};
 use super::page::{
-    ActivePage, ActivePageValues, PageReadCtx, decode_dict_page_at, decode_page_values_chunk,
-    gather_from_dict, open_data_page, page_encoding, page_num_rows, read_page_header_at,
-    read_page_validity, read_rle_dict_codes, skip_rows_in_page, try_gather_plain_selected,
+    ActivePage, ActivePageValues, PageReadCtx, build_dict_filter, decode_dict_values_at,
+    decode_page_values_chunk, gather_from_dict, open_data_page, page_encoding, page_num_rows,
+    read_page_header_at, read_page_validity, read_rle_dict_codes, remaining_non_null_hint,
+    skip_rows_in_page, try_gather_plain_selected,
 };
 
 #[derive(Debug, Clone)]
@@ -33,6 +35,7 @@ pub(super) struct DictPredicateFilter {
     pub(super) match_bits: Vec<u64>,
     pub(super) requires_null: bool,
     pub(super) any_dict_match: bool,
+    pub(super) all_dict_match: bool,
     pub(super) always_false: bool,
 }
 
@@ -40,16 +43,37 @@ pub(super) struct DictPredicateFilter {
 pub(super) struct DictionaryState {
     /// Self-contained `Arc<ColumnVector<'static>>` owning its own string buffers (shared zero-copy).
     pub(super) values: Arc<ColumnVector<'static>>,
-    pub(super) filter: Option<DictPredicateFilter>,
+    pub(super) filter: Option<Arc<DictPredicateFilter>>,
 }
 
-/// Maximum dictionary cardinality retained zero-copy as compact `DictKeys::U16`.
-const DICT_U16_MAX_LEN: usize = 1024;
+/// Row-group dictionary cache entry shared across sub-morsels belonging to the same row group so
+/// dictionary pages are decoded once and all sub-morsels share one canonical `DictTag`.
+#[derive(Debug, Clone)]
+pub(super) struct SharedDictEntry {
+    pub(super) values: Arc<ColumnVector<'static>>,
+    pub(super) filter_gen: u64,
+    pub(super) filter: Option<Arc<DictPredicateFilter>>,
+}
+
+/// Small dictionaries (`<= 1,024`) are always retained zero-copy as `DictKeys::U16`; medium
+/// dictionaries (`<= 65,536`) are retained as `DictKeys::U16` when reused >= 2× across the row
+/// group, and larger dictionaries (`65,537..=262,144`) as `DictKeys::U32` when reused >= 4×.
+const DICT_U16_SMALL_LEN: usize = 1024;
+const DICT_U16_MAX_LEN: usize = u16::MAX as usize + 1;
+const DICT_U32_MAX_LEN: usize = 262_144;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DictEmitMode {
+    None,
+    U16,
+    U32,
+}
 
 #[derive(Debug)]
 pub(super) struct ColumnCursor {
     meta: ColumnMeta,
     codec: CompressionCodec,
+    rg_rows: u64,
     dict: Option<DictionaryState>,
     pages: Vec<DataPageDesc>,
     next_page_idx: usize,
@@ -58,31 +82,186 @@ pub(super) struct ColumnCursor {
     bloom_pruned: bool,
 }
 
-fn emit_u16_dict(
-    out_col: &mut ColumnVector<'static>,
+#[inline(always)]
+fn prep_dict_keys<'a>(
+    out_col: &'a mut ColumnVector<'static>,
     dict_values: &Arc<ColumnVector<'static>>,
-    keys_iter: impl ExactSizeIterator<Item = u16>,
-) {
-    match &mut out_col.data {
-        ColumnData::Dictionary {
-            keys: DictKeys::U16(keys),
-            values,
-        } => {
+    mode: DictEmitMode,
+    reserve_len: usize,
+) -> &'a mut DictKeys {
+    let want_u16 = mode == DictEmitMode::U16;
+    let reuse = matches!(
+        (&out_col.data, want_u16),
+        (
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(_),
+                ..
+            },
+            true
+        ) | (
+            ColumnData::Dictionary {
+                keys: DictKeys::U32(_),
+                ..
+            },
+            false
+        )
+    );
+    if reuse {
+        if let ColumnData::Dictionary { keys, values } = &mut out_col.data {
             keys.clear();
-            keys.reserve(keys_iter.len());
-            keys.extend(keys_iter);
+            match keys {
+                DictKeys::U16(v) => v.reserve(reserve_len),
+                DictKeys::U32(v) => v.reserve(reserve_len),
+            }
             if !Arc::ptr_eq(values, dict_values) {
                 *values = Arc::clone(dict_values);
             }
+            return keys;
         }
-        _ => {
-            out_col.data = ColumnData::Dictionary {
-                keys: DictKeys::U16(keys_iter.collect()),
-                values: Arc::clone(dict_values),
-            };
+        unreachable!()
+    }
+    let keys = if want_u16 {
+        DictKeys::U16(Vec::with_capacity(reserve_len))
+    } else {
+        DictKeys::U32(Vec::with_capacity(reserve_len))
+    };
+    out_col.data = ColumnData::Dictionary {
+        keys,
+        values: Arc::clone(dict_values),
+    };
+    let ColumnData::Dictionary { keys, .. } = &mut out_col.data else {
+        unreachable!()
+    };
+    keys
+}
+
+#[inline(always)]
+fn append_dict_zeros(keys: &mut DictKeys, count: usize) {
+    match keys {
+        DictKeys::U16(v) => v.resize(v.len() + count, 0),
+        DictKeys::U32(v) => v.resize(v.len() + count, 0),
+    }
+}
+
+#[inline(always)]
+fn append_dict_slice(keys: &mut DictKeys, slice: &[u32]) {
+    match keys {
+        DictKeys::U16(v) => v.extend(slice.iter().map(|&c| c as u16)),
+        DictKeys::U32(v) => v.extend_from_slice(slice),
+    }
+}
+
+#[inline(always)]
+fn append_dict_nullable(keys: &mut DictKeys, take: usize, bm: &ValidityBitmap, slice: &[u32]) {
+    let mut vi = 0usize;
+    match keys {
+        DictKeys::U16(v) => {
+            for r in 0..take {
+                if bm.is_valid(r) {
+                    v.push(slice[vi] as u16);
+                    vi += 1;
+                } else {
+                    v.push(0);
+                }
+            }
+        }
+        DictKeys::U32(v) => {
+            for r in 0..take {
+                if bm.is_valid(r) {
+                    v.push(slice[vi]);
+                    vi += 1;
+                } else {
+                    v.push(0);
+                }
+            }
         }
     }
-    out_col.set_arrow_validity(None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_shared_dict_entry(
+    entry: &mut SharedDictEntry,
+    col_preds: &[&ScanPredicate],
+    col_dyn_filters: &[&DynamicFilter],
+    dyn_filter_gen: u64,
+) -> DictionaryState {
+    let needs_filter = !col_preds.is_empty() || !col_dyn_filters.is_empty();
+    if !needs_filter {
+        return DictionaryState {
+            values: Arc::clone(&entry.values),
+            filter: None,
+        };
+    }
+    if entry.filter.is_some() && entry.filter_gen == dyn_filter_gen {
+        return DictionaryState {
+            values: Arc::clone(&entry.values),
+            filter: entry.filter.clone(),
+        };
+    }
+    let built = Arc::new(build_dict_filter(&entry.values, col_preds, col_dyn_filters));
+    if entry.filter.is_none() || dyn_filter_gen > entry.filter_gen {
+        entry.filter_gen = dyn_filter_gen;
+        entry.filter = Some(Arc::clone(&built));
+    }
+    DictionaryState {
+        values: Arc::clone(&entry.values),
+        filter: Some(built),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_load_cached_dict(
+    col_preds: &[&ScanPredicate],
+    col_dyn_filters: &[&DynamicFilter],
+    shared_dict: Option<&SyncLock<Option<SharedDictEntry>>>,
+    dyn_filter_gen: u64,
+) -> Option<DictionaryState> {
+    shared_dict?.with(|g| {
+        g.as_mut().map(|entry| {
+            resolve_shared_dict_entry(entry, col_preds, col_dyn_filters, dyn_filter_gen)
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dict_page_at(
+    meta: &ColumnMeta,
+    codec: CompressionCodec,
+    hdr: &PageHeader,
+    payload_offset: u64,
+    comp_len: usize,
+    col_preds: &[&ScanPredicate],
+    col_dyn_filters: &[&DynamicFilter],
+    shared_dict: Option<&SyncLock<Option<SharedDictEntry>>>,
+    dyn_filter_gen: u64,
+    ctx: &mut PageReadCtx<'_, '_>,
+) -> Result<DictionaryState, ParquetError> {
+    if let Some(slot) = shared_dict {
+        return slot.with(|g| {
+            if let Some(entry) = g.as_mut() {
+                return Ok(resolve_shared_dict_entry(
+                    entry,
+                    col_preds,
+                    col_dyn_filters,
+                    dyn_filter_gen,
+                ));
+            }
+            let values = decode_dict_values_at(meta, codec, hdr, payload_offset, comp_len, ctx)?;
+            let mut entry = SharedDictEntry {
+                values,
+                filter_gen: 0,
+                filter: None,
+            };
+            let state =
+                resolve_shared_dict_entry(&mut entry, col_preds, col_dyn_filters, dyn_filter_gen);
+            *g = Some(entry);
+            Ok(state)
+        });
+    }
+    let values = decode_dict_values_at(meta, codec, hdr, payload_offset, comp_len, ctx)?;
+    let filter = (!col_preds.is_empty() || !col_dyn_filters.is_empty())
+        .then(|| Arc::new(build_dict_filter(&values, col_preds, col_dyn_filters)));
+    Ok(DictionaryState { values, filter })
 }
 
 impl ColumnCursor {
@@ -95,6 +274,8 @@ impl ColumnCursor {
         row_ranges: &[RowRange],
         col_preds: &[&ScanPredicate],
         col_dyn_filters: &[&DynamicFilter],
+        shared_dict: Option<&SyncLock<Option<SharedDictEntry>>>,
+        dyn_filter_gen: u64,
         ctx: &mut PageReadCtx<'_, '_>,
     ) -> Result<Self, ParquetError> {
         if col_md.physical_type != meta.physical_type {
@@ -113,6 +294,7 @@ impl ColumnCursor {
             return Ok(Self {
                 meta,
                 codec: col_md.codec,
+                rg_rows,
                 dict: None,
                 pages: Vec::new(),
                 next_page_idx: 0,
@@ -134,18 +316,27 @@ impl ColumnCursor {
                 "negative first data page offset",
             )?;
             if chunk_start < first_data_off {
-                let (hdr, payload_off, _, comp_len) = read_page_header_at(ctx.view, chunk_start)?;
-                if hdr.page_type == PageType::DictionaryPage {
-                    dict = Some(decode_dict_page_at(
-                        &meta,
-                        col_md.codec,
-                        &hdr,
-                        payload_off,
-                        comp_len,
-                        col_preds,
-                        col_dyn_filters,
-                        ctx,
-                    )?);
+                if let Some(cached) =
+                    try_load_cached_dict(col_preds, col_dyn_filters, shared_dict, dyn_filter_gen)
+                {
+                    dict = Some(cached);
+                } else {
+                    let (hdr, payload_off, _, comp_len) =
+                        read_page_header_at(ctx.view, chunk_start)?;
+                    if hdr.page_type == PageType::DictionaryPage {
+                        dict = Some(load_dict_page_at(
+                            &meta,
+                            col_md.codec,
+                            &hdr,
+                            payload_off,
+                            comp_len,
+                            col_preds,
+                            col_dyn_filters,
+                            shared_dict,
+                            dyn_filter_gen,
+                            ctx,
+                        )?);
+                    }
                 }
             }
             for_each_offset_page(oi, rg_rows, row_ranges, true, |loc, p_start, p_end| {
@@ -185,7 +376,7 @@ impl ColumnCursor {
                                 "duplicate DictionaryPage in column chunk",
                             ));
                         }
-                        dict = Some(decode_dict_page_at(
+                        dict = Some(load_dict_page_at(
                             &meta,
                             col_md.codec,
                             &hdr,
@@ -193,6 +384,8 @@ impl ColumnCursor {
                             comp_len,
                             col_preds,
                             col_dyn_filters,
+                            shared_dict,
+                            dyn_filter_gen,
                             ctx,
                         )?);
                     }
@@ -219,6 +412,7 @@ impl ColumnCursor {
         Ok(Self {
             meta,
             codec: col_md.codec,
+            rg_rows,
             dict,
             pages,
             next_page_idx: 0,
@@ -226,6 +420,66 @@ impl ColumnCursor {
             active: None,
             bloom_pruned: false,
         })
+    }
+
+    #[inline]
+    fn dict_emit_mode(&self, dict_len: usize) -> DictEmitMode {
+        if dict_len == 0
+            || !matches!(
+                self.meta.logical_type,
+                LogicalType::Utf8 | LogicalType::Binary
+            )
+        {
+            return DictEmitMode::None;
+        }
+        if dict_len <= DICT_U16_SMALL_LEN
+            || (dict_len <= DICT_U16_MAX_LEN && (dict_len as u64).saturating_mul(2) <= self.rg_rows)
+        {
+            DictEmitMode::U16
+        } else if dict_len <= DICT_U32_MAX_LEN
+            && (dict_len as u64).saturating_mul(4) <= self.rg_rows
+        {
+            DictEmitMode::U32
+        } else {
+            DictEmitMode::None
+        }
+    }
+
+    #[inline]
+    pub(super) fn will_emit_dict(&self) -> bool {
+        self.dict
+            .as_ref()
+            .is_some_and(|d| self.dict_emit_mode(d.values.len()) != DictEmitMode::None)
+    }
+
+    fn can_emit_dict_across_pages(
+        &mut self,
+        total_rows: usize,
+        ctx: &mut PageReadCtx<'_, '_>,
+    ) -> Result<bool, ParquetError> {
+        self.ensure_page_loaded(ctx)?;
+        let Some(ap) = &self.active else {
+            return Ok(false);
+        };
+        if !matches!(ap.values, ActivePageValues::RleDict { .. }) {
+            return Ok(false);
+        }
+        let mut covered = ap.rows_remaining;
+        let mut idx = self.next_page_idx;
+        while covered < total_rows {
+            let Some(p) = self.pages.get(idx) else {
+                return Ok(false);
+            };
+            if !matches!(
+                page_encoding(&p.header)?,
+                Encoding::RleDictionary | Encoding::PlainDictionary
+            ) {
+                return Ok(false);
+            }
+            covered = covered.saturating_add((p.row_end - p.row_start) as usize);
+            idx += 1;
+        }
+        Ok(true)
     }
 
     fn close_active_page(&mut self, decompress_scratch: &mut Vec<u8>) {
@@ -294,6 +548,49 @@ impl ColumnCursor {
             }
         }
         Ok(())
+    }
+
+    /// Returns `true` when the precomputed dictionary filter matches 100% of dictionary entries
+    /// and the active `RleDict` page has no nulls, so the column can be decoded directly without
+    /// allocating temporary code or selection buffers.
+    pub(super) fn is_dict_filter_tautology(
+        &mut self,
+        batch_rows: usize,
+        ctx: &mut PageReadCtx<'_, '_>,
+    ) -> Result<bool, ParquetError> {
+        if self.bloom_pruned {
+            return Ok(false);
+        }
+        if !self
+            .dict
+            .as_ref()
+            .and_then(|d| d.filter.as_ref())
+            .is_some_and(|f| f.all_dict_match)
+        {
+            return Ok(false);
+        }
+        if self.active.is_none()
+            && let Some(next) = self.pages.get(self.next_page_idx)
+        {
+            let enc = page_encoding(&next.header)?;
+            let rows = next.row_end.saturating_sub(next.row_start) as usize;
+            if matches!(enc, Encoding::RleDictionary | Encoding::PlainDictionary)
+                && rows >= batch_rows
+            {
+                self.ensure_page_loaded(ctx)?;
+            }
+        }
+        Ok(self.active.as_ref().is_some_and(|ap| {
+            ap.def_bitmap.is_none()
+                && ap.rows_remaining >= batch_rows
+                && matches!(
+                    ap.values,
+                    ActivePageValues::RleDict {
+                        all_null_page: false,
+                        ..
+                    }
+                )
+        }))
     }
 
     /// Returns `true` when the next `batch_rows` can be filtered directly via dictionary `u32`
@@ -397,6 +694,7 @@ impl ColumnCursor {
         let always_false = filter.always_false;
         let requires_null = filter.requires_null;
         let any_dict_match = filter.any_dict_match;
+        let all_dict_match = filter.all_dict_match;
 
         if !always_false && requires_null {
             if let Some(bm) = validity_out.as_ref() {
@@ -409,6 +707,19 @@ impl ColumnCursor {
                     Some(sel) => {
                         sel_out.extend(sel.iter().copied().filter(|&r| !bm.is_valid(r as usize)))
                     }
+                }
+            }
+        } else if !always_false && all_dict_match {
+            match (validity_out.as_ref(), sel_in) {
+                (None, None) => sel_out.extend(0..batch_rows as u32),
+                (None, Some(sel)) => sel_out.extend_from_slice(sel),
+                (Some(bm), None) => sel_out.extend(
+                    (0..batch_rows)
+                        .filter(|&r| bm.is_valid(r))
+                        .map(|r| r as u32),
+                ),
+                (Some(bm), Some(sel)) => {
+                    sel_out.extend(sel.iter().copied().filter(|&r| bm.is_valid(r as usize)))
                 }
             }
         } else if !always_false && any_dict_match {
@@ -443,32 +754,33 @@ impl ColumnCursor {
             "missing dictionary for materialization",
         ))?;
         let count = sel.map_or(raw_len, |s| s.len());
-        let all_surviving_valid = match (validity, sel) {
-            (None, _) => true,
-            (Some(bm), None) => bm.all_are_valid(),
-            (Some(bm), Some(indices)) => indices.iter().all(|&r| bm.is_valid(r as usize)),
+        let dict_len = dict.values.len();
+        let tiny_sel_large_dict = sel.is_some()
+            && dict_len > DICT_U16_SMALL_LEN
+            && (count < 64 || count.saturating_mul(1024) < dict_len);
+        let mode = if count > 0 && !tiny_sel_large_dict {
+            self.dict_emit_mode(dict_len)
+        } else {
+            DictEmitMode::None
         };
-        if count > 0
-            && all_surviving_valid
-            && matches!(
-                self.meta.logical_type,
-                LogicalType::Utf8 | LogicalType::Binary
-            )
-            && !dict.values.is_empty()
-            && dict.values.len() <= DICT_U16_MAX_LEN
-        {
-            match sel {
-                None => emit_u16_dict(
-                    out_col,
-                    &dict.values,
-                    codes[..raw_len].iter().map(|&c| c as u16),
-                ),
-                Some(ix) => emit_u16_dict(
-                    out_col,
-                    &dict.values,
-                    ix.iter().map(|&r| codes[r as usize] as u16),
-                ),
+        if mode != DictEmitMode::None {
+            let out_bm = match sel {
+                None => validity.filter(|bm| !bm.all_are_valid()).cloned(),
+                Some(ix) => validity.and_then(|bm| {
+                    let c = bm.compact_by_sel(ix);
+                    (!c.all_are_valid()).then_some(c)
+                }),
+            };
+            let keys = prep_dict_keys(out_col, &dict.values, mode, count);
+            match (keys, sel) {
+                (DictKeys::U16(v), None) => v.extend(codes[..raw_len].iter().map(|&c| c as u16)),
+                (DictKeys::U16(v), Some(ix)) => {
+                    v.extend(ix.iter().map(|&r| codes[r as usize] as u16))
+                }
+                (DictKeys::U32(v), None) => v.extend_from_slice(&codes[..raw_len]),
+                (DictKeys::U32(v), Some(ix)) => v.extend(ix.iter().map(|&r| codes[r as usize])),
             }
+            out_col.set_arrow_validity(out_bm);
             return Ok(());
         }
 
@@ -525,46 +837,60 @@ impl ColumnCursor {
             self.cur_row += total_rows as u64;
             return Ok(());
         }
-        if total_rows > 0
-            && matches!(
-                self.meta.logical_type,
-                LogicalType::Utf8 | LogicalType::Binary
-            )
-            && self
-                .dict
+        let emit_mode = if total_rows > 0 {
+            self.dict
                 .as_ref()
-                .is_some_and(|d| d.values.len() <= DICT_U16_MAX_LEN)
-        {
-            self.ensure_page_loaded(ctx)?;
-            let can_emit_dict = self.active.as_ref().is_some_and(|ap| {
-                ap.def_bitmap.is_none()
-                    && ap.rows_remaining >= total_rows
-                    && matches!(
-                        ap.values,
-                        ActivePageValues::RleDict {
-                            all_null_page: false,
-                            ..
-                        }
-                    )
-            });
-            if can_emit_dict {
-                let dict = self.dict.as_ref().unwrap();
+                .map_or(DictEmitMode::None, |d| self.dict_emit_mode(d.values.len()))
+        } else {
+            DictEmitMode::None
+        };
+        if emit_mode != DictEmitMode::None && self.can_emit_dict_across_pages(total_rows, ctx)? {
+            let dict_values = Arc::clone(&self.dict.as_ref().unwrap().values);
+            let dict_len = dict_values.len();
+            let keys = prep_dict_keys(out_col, &dict_values, emit_mode, total_rows);
+            let (mut rem, mut combined_bm, mut rows_written) = (total_rows, None, 0usize);
+            while rem > 0 {
+                self.ensure_page_loaded(ctx)?;
                 let ap = self.active.as_mut().unwrap();
-                let rem = ap.rows_remaining;
-                let slice = ap.take_rle_dict_codes(
-                    dict.values.len(),
-                    rem,
-                    total_rows,
-                    "RLE_DICTIONARY codes exhausted",
-                )?;
-                emit_u16_dict(out_col, &dict.values, slice.iter().map(|&c| c as u16));
-                ap.rows_remaining -= total_rows;
-                self.cur_row += total_rows as u64;
+                let take = rem.min(ap.rows_remaining);
+                let mut page_bm = None;
+                let valid_count = read_page_validity(ap, take, &mut page_bm)?;
+                match (&mut combined_bm, &page_bm) {
+                    (None, None) => {}
+                    (None, Some(pbm)) => {
+                        let mut bm = ValidityBitmap::all_valid(rows_written);
+                        (0..take).for_each(|i| bm.push(pbm.is_valid(i)));
+                        combined_bm = Some(bm);
+                    }
+                    (Some(bm), None) => (0..take).for_each(|_| bm.push(true)),
+                    (Some(bm), Some(pbm)) => (0..take).for_each(|i| bm.push(pbm.is_valid(i))),
+                }
+                if valid_count == 0 {
+                    append_dict_zeros(keys, take);
+                } else {
+                    let hint = remaining_non_null_hint(ap, valid_count);
+                    let slice = ap.take_rle_dict_codes(
+                        dict_len,
+                        hint,
+                        valid_count,
+                        "RLE_DICTIONARY codes exhausted",
+                    )?;
+                    if let Some(bm) = &page_bm {
+                        append_dict_nullable(keys, take, bm, slice);
+                    } else {
+                        append_dict_slice(keys, slice);
+                    }
+                }
+                ap.rows_remaining -= take;
+                self.cur_row += take as u64;
+                rows_written += take;
+                rem -= take;
                 if ap.rows_remaining == 0 {
                     self.close_active_page(ctx.scratch);
                 }
-                return Ok(());
             }
+            out_col.set_arrow_validity(combined_bm.filter(|bm| !bm.all_are_valid()));
+            return Ok(());
         }
 
         if matches!(out_col.data, ColumnData::Dictionary { .. }) {

@@ -214,6 +214,33 @@ impl<'src> ColumnData<'src> {
     }
 }
 
+/// Unique `'static` identity token for an immutable shared dictionary table.
+///
+/// Cloning a [`ColumnVector`] resets the token and weak self-reference to `None` so a mutated
+/// clone can never alias the original dictionary's cached probe or aggregation mappings, while
+/// sharing an immutable `Arc<ColumnVector<'static>>` preserves pointer identity and enables O(1)
+/// zero-clone `into_owned` / gather upgrades across lifetime boundaries with zero reference cycles.
+#[derive(Default)]
+struct DictTag {
+    token: Option<Arc<()>>,
+    static_self: Option<alloc::sync::Weak<ColumnVector<'static>>>,
+}
+
+impl core::fmt::Debug for DictTag {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("DictTag")
+            .field(&self.token.is_some())
+            .finish()
+    }
+}
+
+impl Clone for DictTag {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Pure Arrow typed columnar array pairing logical type, physical data (with per-column backing
 /// buffers), an inline Arrow [`ValidityBitmap`], and an optional 8-byte boxed `absent` bitmap.
 ///
@@ -226,6 +253,7 @@ pub struct ColumnVector<'src> {
     pub data: ColumnData<'src>,
     validity: Option<ValidityBitmap>,
     absent: Option<Box<ValidityBitmap>>,
+    dict_tag: DictTag,
 }
 
 const _: () = {
@@ -515,7 +543,54 @@ impl<'src> ColumnVector<'src> {
             data,
             validity,
             absent,
+            dict_tag: DictTag::default(),
         }
+    }
+
+    /// Assigns a fresh dictionary identity token after in-place dictionary updates (such as Arrow
+    /// delta dictionaries) so downstream caches invalidate prior entries.
+    #[inline]
+    pub(crate) fn refresh_dict_identity(&mut self) {
+        self.dict_tag = DictTag {
+            token: Some(Arc::new(())),
+            static_self: None,
+        };
+    }
+
+    /// Returns this dictionary value table's immutable identity token, if sealed.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn dict_identity(&self) -> Option<&Arc<()>> {
+        self.dict_tag.token.as_ref()
+    }
+
+    /// Upgrades a sealed `'static` dictionary's weak self-reference into the canonical shared
+    /// `Arc<ColumnVector<'static>>` in O(1) without cloning buffers or views.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn upgrade_static_dict_arc(&self) -> Option<Arc<ColumnVector<'static>>> {
+        self.dict_tag
+            .static_self
+            .as_ref()
+            .and_then(alloc::sync::Weak::upgrade)
+    }
+
+    /// Converts an immutable sealed dictionary table into an owned `'static` `Arc` preserving its
+    /// identity token so downstream operators reuse cross-batch caches across lifetime boundaries.
+    #[must_use]
+    pub(crate) fn clone_to_owned_dict_arc(&self) -> Arc<ColumnVector<'static>> {
+        if let Some(arc) = self.upgrade_static_dict_arc() {
+            return arc;
+        }
+        let token = self.dict_tag.token.clone();
+        let mut owned = self.clone().into_owned();
+        Arc::new_cyclic(|weak| {
+            owned.dict_tag = DictTag {
+                token,
+                static_self: Some(weak.clone()),
+            };
+            owned
+        })
     }
 
     /// Wraps `base` in a [`ColumnData::Dictionary`] indexed by `keys`, flattening nested dicts
@@ -526,7 +601,11 @@ impl<'src> ColumnVector<'src> {
             ColumnData::Dictionary { keys: ik, values } => {
                 Self::compose_dictionary(&keys, ik, Arc::clone(values), base)
             }
-            _ => Self::wrap_dictionary_arc(keys, Arc::new(base.clone())),
+            _ => {
+                let mut cloned = base.clone();
+                cloned.refresh_dict_identity();
+                Self::wrap_dictionary_arc(keys, Arc::new(cloned))
+            }
         }
     }
 
@@ -660,6 +739,7 @@ impl<'src> ColumnVector<'src> {
             data,
             validity: None,
             absent: None,
+            dict_tag: DictTag::default(),
         }
     }
 
@@ -763,6 +843,7 @@ impl<'src> ColumnVector<'src> {
         &mut self,
     ) -> (&mut ColumnData<'src>, &mut Option<ValidityBitmap>) {
         self.absent = None;
+        self.dict_tag = DictTag::default();
         (&mut self.data, &mut self.validity)
     }
 
@@ -794,16 +875,19 @@ impl<'src> ColumnVector<'src> {
         absent: Option<Box<ValidityBitmap>>,
     ) {
         (self.validity, self.absent) = normalize_data_bitmaps(&self.data, validity, absent);
+        self.dict_tag = DictTag::default();
     }
 
     /// Normalizes all `absent` rows to `null` in O(1) by dropping the optional `absent` bitmap.
     #[inline]
     pub fn normalize_absent_to_null(&mut self) {
         self.absent = None;
+        self.dict_tag = DictTag::default();
     }
 
     #[inline(always)]
     fn set_row_flags(&mut self, row: usize, valid: bool, absent: bool) {
+        self.dict_tag = DictTag::default();
         let target = self.data.len().max(row + 1);
         if valid {
             if let Some(bm) = &mut self.validity {
@@ -853,6 +937,7 @@ impl<'src> ColumnVector<'src> {
     /// Extends bitmaps (if allocated) by one valid row; zero-cost when both bitmaps are `None`.
     #[inline(always)]
     pub(crate) fn push_valid_row(&mut self) {
+        self.dict_tag = DictTag::default();
         if let Some(bm) = &mut self.validity {
             bm.push(true);
         }
@@ -861,8 +946,7 @@ impl<'src> ColumnVector<'src> {
         }
     }
 
-    /// Clears all row data while preserving allocated `Vec` capacities for morsel reuse.
-    pub fn clear_for_reuse(&mut self) {
+    fn clear_for_reuse_inner(&mut self, keep_shared_dicts: bool) {
         for_flat_data!(&mut self.data, v => v.clear(), {
             match &mut self.data {
                 ColumnData::StringView { views, buffers } => {
@@ -871,32 +955,49 @@ impl<'src> ColumnVector<'src> {
                 }
                 ColumnData::Dictionary { keys, values } => {
                     keys.clear();
-                    if let Some(v) = Arc::get_mut(values) {
-                        v.clear_for_reuse();
-                    } else {
-                        *values = Arc::new(Self::new_empty(values.logical_type.clone(), 0));
+                    if !keep_shared_dicts {
+                        if let Some(v) = Arc::get_mut(values) {
+                            v.clear_for_reuse();
+                        } else {
+                            *values = Arc::new(Self::new_empty(values.logical_type.clone(), 0));
+                        }
                     }
                 }
                 ColumnData::Constant { len, .. } => *len = 0,
                 ColumnData::Variant(v) => v.clear_for_reuse(),
                 ColumnData::Struct { fields, len } => {
-                    fields.iter_mut().for_each(|(_, f)| f.clear_for_reuse());
+                    fields
+                        .iter_mut()
+                        .for_each(|(_, f)| f.clear_for_reuse_inner(keep_shared_dicts));
                     *len = 0;
                 }
                 ColumnData::List { offsets, values } => {
                     offsets.clear();
                     offsets.push(0);
-                    values.clear_for_reuse();
+                    values.clear_for_reuse_inner(keep_shared_dicts);
                 }
                 _ => unreachable!(),
             }
         });
         self.validity = None;
         self.absent = None;
+        self.dict_tag = DictTag::default();
+    }
+
+    /// Clears all row data while preserving allocated `Vec` capacities for morsel reuse.
+    pub fn clear_for_reuse(&mut self) {
+        self.clear_for_reuse_inner(false);
+    }
+
+    /// Clears all row data while preserving allocated `Vec` capacities and keeping shared
+    /// `Arc<ColumnVector>` dictionary value tables intact for cursor reuse.
+    pub(crate) fn clear_for_reuse_keep_shared_dicts(&mut self) {
+        self.clear_for_reuse_inner(true);
     }
 
     /// Compacts this column to retain only the row indices listed in `sel`.
     pub fn compact_by_sel(&mut self, sel: &[u32]) {
+        self.dict_tag = DictTag::default();
         for_flat_data!(&mut self.data, v => compact_vec_by_sel(v, sel), {
             match &mut self.data {
                 ColumnData::StringView { views, .. } => compact_vec_by_sel(views, sel),
@@ -990,10 +1091,23 @@ impl<'src> ColumnVector<'src> {
                     buffers: buffers.into_owned_with_budget(budget)?,
                 },
                 ColumnData::Dictionary { keys, values } => {
-                    let inner = Arc::try_unwrap(values).unwrap_or_else(|arc| (*arc).clone());
-                    ColumnData::Dictionary {
-                        keys,
-                        values: Arc::new(inner.into_owned_with_budget(budget)?),
+                    if let Some(static_arc) = values.upgrade_static_dict_arc() {
+                        ColumnData::Dictionary {
+                            keys,
+                            values: static_arc,
+                        }
+                    } else {
+                        let token = values.dict_tag.token.clone();
+                        let inner = Arc::try_unwrap(values).unwrap_or_else(|arc| (*arc).clone());
+                        let mut owned = inner.into_owned_with_budget(budget)?;
+                        owned.dict_tag = DictTag {
+                            token,
+                            static_self: None,
+                        };
+                        ColumnData::Dictionary {
+                            keys,
+                            values: Arc::new(owned),
+                        }
                     }
                 }
                 ColumnData::Constant { value, len } => ColumnData::Constant { value, len },
@@ -1019,6 +1133,7 @@ impl<'src> ColumnVector<'src> {
             data,
             validity: self.validity,
             absent: self.absent,
+            dict_tag: DictTag::default(),
         })
     }
 
@@ -1404,5 +1519,35 @@ impl<'src> ColumnVector<'src> {
         Some(ColumnVector::with_validity_and_absent(
             out_ty, data, val_bm, abs_bm,
         ))
+    }
+}
+
+impl ColumnVector<'static> {
+    /// Seals an immutable `'static` dictionary value table into a shared `Arc` stamped with a
+    /// unique identity token and weak self-reference so `into_owned` and indexed gathers upgrade
+    /// to the canonical `Arc<ColumnVector<'static>>` in O(1) without cloning buffers or views.
+    #[inline]
+    #[must_use]
+    pub(crate) fn seal_dict_arc(mut self) -> Arc<Self> {
+        Arc::new_cyclic(|weak| {
+            self.dict_tag = DictTag {
+                token: Some(Arc::new(())),
+                static_self: Some(weak.clone()),
+            };
+            self
+        })
+    }
+
+    /// Seals a `'static` dictionary value table with an identity token only (no weak self-ref)
+    /// so single-owner `Arc::make_mut` callers (such as Arrow IPC delta dictionaries) can still
+    /// mutate in place when `strong_count == 1`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn seal_mutable_dict_arc(mut self) -> Arc<Self> {
+        self.dict_tag = DictTag {
+            token: Some(Arc::new(())),
+            static_self: None,
+        };
+        Arc::new(self)
     }
 }

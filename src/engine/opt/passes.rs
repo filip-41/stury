@@ -49,7 +49,7 @@ pub(crate) fn run_relational_passes(
     if config.enable_join_reorder && has_join {
         root = reorder_joins_dphyp(plan, root, config, stats)?;
     }
-    if has(plan, |o| matches!(o, PlanOp::Scan { .. })) {
+    if has(plan, |o| matches!(o, PlanOp::Scan { .. })) || has_join {
         root = prune_unused_scan_columns(plan, root, stats);
     }
     root = simplify_projects(plan, root)?;
@@ -2361,7 +2361,7 @@ fn apply_pruning(
         | PlanOp::Sort { input, .. }
         | PlanOp::TopK { input, .. }
         | PlanOp::Limit { input, .. } => {
-            apply_pruning(plan, input, live, remaps, stats).map(|map| {
+            if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
                 let new_op = match node.op {
                     PlanOp::Filter { predicate, .. } => Some(PlanOp::Filter {
                         input,
@@ -2381,18 +2381,33 @@ fn apply_pruning(
                     _ => unreachable!(),
                 };
                 copy_input_meta(plan, id, input, new_op);
-                map
-            })
+                Some(map)
+            } else {
+                if plan
+                    .node(input)
+                    .is_some_and(|in_n| in_n.output_schema != node.output_schema)
+                {
+                    copy_input_meta(plan, id, input, None);
+                }
+                None
+            }
         }
         PlanOp::Project { input, exprs } => {
-            if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
-                let live_set = live.get(&id);
+            let map = apply_pruning(plan, input, live, remaps, stats);
+            let live_set = live.get(&id);
+            let has_dead_slots =
+                live_set.is_some_and(|s| (0..exprs.len()).any(|i| !s.contains(&i)));
+            if map.is_some() || has_dead_slots {
                 let ne: Vec<_> = exprs
                     .into_iter()
                     .enumerate()
                     .map(|(i, e)| {
                         if live_set.is_none_or(|s| s.contains(&i)) {
-                            plan.exprs_mut().remap_cols(e, |c| map[c])
+                            if let Some(ref m) = map {
+                                plan.exprs_mut().remap_cols(e, |c| m[c])
+                            } else {
+                                e
+                            }
                         } else {
                             plan.exprs_mut().lit_expr(ScalarValue::Null)
                         }
@@ -2455,12 +2470,57 @@ fn apply_pruning(
             let old_rl = plan.node(right).map_or(0, |n| n.output_schema.len());
             let lmap = apply_pruning(plan, left, live, remaps, stats);
             let rmap = apply_pruning(plan, right, live, remaps, stats);
+            let ln = plan.node(left).cloned().unwrap();
+            let rn = plan.node(right).cloned().unwrap();
+            let new_ll = ln.output_schema.len();
+            let new_rl = rn.output_schema.len();
+            let emits_right =
+                !matches!(spec.kind, JoinKind::Semi | JoinKind::Anti | JoinKind::Mark);
+            if let Some(needed) = live.get(&id) {
+                let mut l_live = alloc::vec![false; new_ll];
+                let mut r_live = alloc::vec![false; new_rl];
+                for &c in needed {
+                    if c < old_ll {
+                        let nc = lmap.as_ref().map_or(c, |m| m[c]);
+                        if nc < new_ll {
+                            l_live[nc] = true;
+                        }
+                    } else if emits_right {
+                        let rc = c - old_ll;
+                        if rc < old_rl {
+                            let nrc = rmap.as_ref().map_or(rc, |m| m[rc]);
+                            if nrc < new_rl {
+                                r_live[nrc] = true;
+                            }
+                        }
+                    }
+                }
+                spec.left_output_live = l_live.iter().any(|&b| !b).then_some(l_live);
+                spec.right_output_live =
+                    (emits_right && r_live.iter().any(|&b| !b)).then_some(r_live);
+            }
             if lmap.is_none() && rmap.is_none() {
+                let (ns, nn) = PlanArena::join_output_meta(
+                    spec.kind,
+                    &ln.output_schema,
+                    &ln.output_names,
+                    &rn.output_schema,
+                    &rn.output_names,
+                );
+                let schema_changed = ns != node.output_schema;
+                if (spec.left_output_live.is_some()
+                    || spec.right_output_live.is_some()
+                    || schema_changed)
+                    && let Some(n) = plan.node_mut(id)
+                {
+                    n.op = PlanOp::HashJoin { left, right, spec };
+                    if schema_changed {
+                        n.output_schema = ns;
+                        n.output_names = nn;
+                    }
+                }
                 None
             } else {
-                let ln = plan.node(left).cloned().unwrap();
-                let rn = plan.node(right).cloned().unwrap();
-                let new_ll = ln.output_schema.len();
                 if let Some(ref lm) = lmap {
                     spec.left_keys.iter_mut().for_each(|k| *k = lm[*k]);
                 }
@@ -3836,5 +3896,103 @@ mod tests {
             p.exprs().expr_type(expr).map(|t| &t.ty),
             Some(&LogicalType::Int64)
         );
+    }
+
+    #[test]
+    fn dead_project_slots_replaced_with_null_when_join_prunes_outputs() {
+        let mut p = PlanArena::new();
+        let sa = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("a")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Utf8, LogicalType::Int64],
+            vec![String::from("k"), String::from("x")],
+        );
+        let sb = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("b")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Utf8],
+            vec![String::from("k")],
+        );
+        let join = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::HashJoin {
+                left: sa,
+                right: sb,
+                spec: JoinSpec::new(JoinKind::Inner, vec![0], vec![0]),
+            },
+            vec![LogicalType::Utf8, LogicalType::Int64, LogicalType::Utf8],
+            vec![String::from("ak"), String::from("x"), String::from("bk")],
+        );
+        // Inner project keeps `x` (col 1) and computes a dead fallible expression on `bk` (col 2).
+        let x_col = p.exprs_mut().col(ColId(1));
+        let bk_col = p.exprs_mut().col(ColId(2));
+        let is_null = p.exprs_mut().unary(UnaryOp::IsNull, bk_col);
+        let one = p.exprs_mut().lit_expr(ScalarValue::Int64(1));
+        let zero = p.exprs_mut().lit_expr(ScalarValue::Int64(0));
+        let div_zero = p.exprs_mut().binary(BinaryOp::Div, one, zero);
+        let guard = p.exprs_mut().case_expr(&[(is_null, div_zero)], Some(one));
+        let inner_proj = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Project {
+                input: join,
+                exprs: vec![x_col, guard],
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("x"), String::from("guard")],
+        );
+        let lim = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Limit {
+                input: inner_proj,
+                offset: 0,
+                limit: Some(10),
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("x"), String::from("guard")],
+        );
+        let out_x = p.exprs_mut().col(ColId(0));
+        let outer_proj = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Project {
+                input: lim,
+                exprs: vec![out_x],
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("x")],
+        );
+        p.set_root(outer_proj);
+
+        let mut stats = OptStats::default();
+        prune_unused_scan_columns(&mut p, outer_proj, &mut stats);
+
+        // Both scans had all columns needed (keys + x), so HashJoin pruned outputs in-place
+        // without changing scan schemas; InnerProject MUST still replace dead slot 1 with Null
+        // and ancestor Limit MUST refresh its output_schema to stay synchronized.
+        let inner = p.node(inner_proj).unwrap();
+        let PlanOp::Project { exprs, .. } = &inner.op else {
+            panic!("expected Project");
+        };
+        assert_eq!(inner.output_schema[1], LogicalType::Null);
+        assert_eq!(p.node(lim).unwrap().output_schema[1], LogicalType::Null);
+        assert!(matches!(
+            p.exprs().node(exprs[1]),
+            Some(ExprNode::Lit(lid)) if p.exprs().lit(lid) == Some(&ScalarValue::Null)
+        ));
+        let jn = p.node(join).unwrap();
+        let PlanOp::HashJoin { spec, .. } = &jn.op else {
+            panic!("expected HashJoin");
+        };
+        assert_eq!(spec.left_output_live.as_deref(), Some(&[false, true][..]));
+        assert_eq!(spec.right_output_live.as_deref(), Some(&[false][..]));
     }
 }
