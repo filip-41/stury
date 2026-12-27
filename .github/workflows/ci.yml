@@ -187,6 +187,11 @@ jobs:
             flags: ""
           - name: tree-borrows
             flags: -Zmiri-strict-provenance -Zmiri-tree-borrows
+        shard:
+          - name: core-io-formats
+            filter: "kern:: host:: io::compress:: io::zip:: formats::json:: formats::csv::"
+          - name: model-engine
+            filter: "model::columnar:: model::sink:: model::parallel:: model::tape_sink:: engine::sort:: engine::hash_join:: engine::hash_agg::"
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -196,13 +201,13 @@ jobs:
           components: rust-src, miri
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: miri-${{ matrix.mode.name }}
+          key: miri-${{ matrix.mode.name }}-${{ matrix.shard.name }}
       - env:
           MIRIFLAGS: ${{ matrix.mode.flags }}
         run: |
           cargo +nightly miri test --lib --no-default-features \
             --features std,cst,fmt-json,fmt-csv,query-core,io-gzip,io-zstd,libm/force-soft-floats \
-            -- kern:: host:: io::compress:: io::zip:: model::columnar:: model::sink:: model::parallel:: model::tape_sink:: formats::json:: formats::csv:: engine::sort:: engine::hash_join:: engine::hash_agg::
+            -- ${{ matrix.shard.filter }}
 
   asan:
     runs-on: ubuntu-latest

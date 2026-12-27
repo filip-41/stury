@@ -4079,20 +4079,36 @@ mod tests {
         .unwrap();
         assert!(tight_art.right_dict_cols.is_empty());
 
-        // 2. Untagged same-size/shrinking/growing dictionaries (`3_000 -> 3_000 -> 2_500 -> 4_000`)
-        //    exercise BOTH `touched` reset (`entries.len() >= dict_len`) and resize paths.
+        // 2. Untagged same-size/shrinking/growing dictionaries exercise BOTH `touched` / reuse reset
+        //    (`entries.len() >= dict_len`) and resize paths. Under Miri, keep untagged sizes compact
+        //    (`<= 256` still enters `probe_batch_dict_fast`) and verify `track_touched` (`> 2048`)
+        //    separately with a small probe count using zero-alloc inline StringViews.
+        let mk_inline_bk_col = |n_dict: usize, shift: usize| {
+            let views: Vec<crate::model::columnar::StringView> = (0..n_dict)
+                .map(|i| {
+                    let v = (i + shift) % n_dict;
+                    let bytes = [
+                        b'b',
+                        b'k',
+                        b'_',
+                        b'0' + ((v / 1000) % 10) as u8,
+                        b'0' + ((v / 100) % 10) as u8,
+                        b'0' + ((v / 10) % 10) as u8,
+                        b'0' + (v % 10) as u8,
+                    ];
+                    crate::model::columnar::StringView::new_inline(&bytes)
+                })
+                .collect();
+            ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::StringView {
+                    views,
+                    buffers: crate::model::columnar::BufferBackingList::new(),
+                },
+            )
+        };
         let mk_untagged = |n_dict: usize, shift: usize| {
-            let vals = Arc::new(
-                ColumnVector::try_from_scalars(
-                    LogicalType::Utf8,
-                    &(0..n_dict)
-                        .map(|i| {
-                            ScalarValue::Utf8(alloc::format!("bk_{:04}", (i + shift) % n_dict))
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
+            let vals = Arc::new(mk_inline_bk_col(n_dict, shift));
             VectorBatch::dense(
                 vec![ColumnVector::new(
                     LogicalType::Utf8,
@@ -4105,12 +4121,12 @@ mod tests {
                 shift as u64,
             )
         };
-        let pb_u = [
-            mk_untagged(3_000, 0),
-            mk_untagged(3_000, 5),
-            mk_untagged(2_500, 11),
-            mk_untagged(4_000, 1),
-        ];
+        let sizes: [(usize, usize); 4] = if cfg!(miri) {
+            [(96, 0), (96, 5), (80, 11), (128, 1)]
+        } else {
+            [(3_000, 0), (3_000, 5), (2_500, 11), (4_000, 1)]
+        };
+        let pb_u = sizes.map(|(n, sh)| mk_untagged(n, sh));
         let unlimited = BudgetPool::new(usize::MAX, None);
         let (u_out, _) = hash_join_batches(
             &pb_u,
@@ -4134,6 +4150,37 @@ mod tests {
                 );
             }
         }
+        // Also exercise `track_touched` (`dict_len > 2048`) selective clear on switching sealed dicts.
+        let mk_sparse_sealed = |n_dict: usize, shift: usize| {
+            let vals = ColumnVector::seal_dict_arc(mk_inline_bk_col(n_dict, shift));
+            let k0 = ((n_dict - shift) % n_dict) as u16;
+            let k1 = ((n_dict + 63 - shift) % n_dict) as u16;
+            VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(vec![k0, k1]),
+                        values: vals,
+                    },
+                )],
+                2,
+                shift as u64,
+            )
+        };
+        let pb_t = [mk_sparse_sealed(2_050, 0), mk_sparse_sealed(2_050, 7)];
+        let (t_out, _) = hash_join_batches(
+            &pb_t,
+            &[LogicalType::Utf8],
+            core::slice::from_ref(&build_batch),
+            &build_schema,
+            &spec_inner,
+            &unlimited,
+            7,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(t_out.iter().map(VectorBatch::len).sum::<usize>(), 4);
 
         // 3. Large U32 dictionary (`65_537` within dict-probe cap, and `262_145` above cap)
         //    both return exact matched values.
@@ -4187,24 +4234,17 @@ mod tests {
         }
 
         // 4. Tiny selective gather from a large sealed dictionary flattens to avoid pinning RAM.
-        let large_dict = ColumnVector::seal_dict_arc(
-            ColumnVector::try_from_scalars(
-                LogicalType::Utf8,
-                &(0..2_048)
-                    .map(|i| ScalarValue::Utf8(alloc::format!("pin_check_{i:04}")))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        );
+        let pin_n = if cfg!(miri) { 1_025usize } else { 2_048usize };
+        let large_dict = ColumnVector::seal_dict_arc(mk_inline_bk_col(pin_n, 0));
         let large_batch = VectorBatch::dense(
             vec![ColumnVector::new(
                 LogicalType::Utf8,
                 ColumnData::Dictionary {
-                    keys: DictKeys::U16((0..2_048u16).collect()),
+                    keys: DictKeys::U16((0..pin_n as u16).collect()),
                     values: large_dict,
                 },
             )],
-            2_048,
+            pin_n,
             0,
         );
         let mut dict_cache = DictOwnedCache::new();
@@ -4221,7 +4261,7 @@ mod tests {
         ));
         assert_eq!(
             tiny_gathered.columns[0].slice_row_scalar(0),
-            ScalarValue::Utf8("pin_check_0003".into())
+            ScalarValue::Utf8("bk_0003".into())
         );
 
         // 5. HashJoinRightEmitSource honors right_output_live and emits right_dict_cols.

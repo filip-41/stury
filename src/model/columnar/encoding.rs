@@ -1511,9 +1511,19 @@ mod tests {
 
         // Verify `encode_rle_hybrid_u8` is bit-for-bit identical to `encode_rle_hybrid` across
         // all widths 0..=8, lengths spanning 63-group boundaries, uniform runs, and short tails.
-        for bw in 0u8..=8 {
+        let u8_bws: &[u8] = if cfg!(miri) {
+            &[0, 1, 2, 3, 4, 5, 8]
+        } else {
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8]
+        };
+        let u8_lens: &[usize] = if cfg!(miri) {
+            &[0, 1, 7, 8, 9, 17, 64, 505]
+        } else {
+            &[0, 1, 7, 8, 9, 15, 16, 17, 64, 503, 504, 505, 513, 1029]
+        };
+        for &bw in u8_bws {
             let mask: u8 = if bw == 8 { u8::MAX } else { (1u8 << bw) - 1 };
-            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 64, 503, 504, 505, 513, 1029] {
+            for &len in u8_lens {
                 let mut u8_vals = Vec::with_capacity(len);
                 for i in 0..len {
                     let v = if (16..48).contains(&i) {
