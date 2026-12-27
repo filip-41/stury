@@ -227,7 +227,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         ));
         entries.push(measure_lib(
             "parquet-rs",
-            Some("51"),
+            Some("60"),
             pq_bytes.len() as u64,
             cfg,
             || {
@@ -327,7 +327,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         ));
         entries.push(measure_lib(
             "parquet-rs",
-            Some("51"),
+            Some("60"),
             pq_bytes.len() as u64,
             cfg,
             || {
@@ -340,9 +340,10 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     .iter()
                     .enumerate()
                     .filter(|(_, rg)| match rg.column(0).statistics() {
-                        Some(Statistics::Int64(s)) if s.has_min_max_set() => {
-                            *s.min() <= 42_000 && 42_000 <= *s.max()
-                        }
+                        Some(Statistics::Int64(s)) => match (s.min_opt(), s.max_opt()) {
+                            (Some(&min), Some(&max)) => min <= 42_000 && 42_000 <= max,
+                            _ => true,
+                        },
                         _ => true,
                     })
                     .map(|(idx, _)| idx)

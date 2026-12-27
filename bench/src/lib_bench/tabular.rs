@@ -237,7 +237,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let (rows, sum) = sum_i64_col(&batches, 3);
             ProbeOutcome::checksum(rows ^ (sum as u64))
         }));
-        entries.push(measure_lib("parquet-rs", Some("51"), pq_len, cfg, || {
+        entries.push(measure_lib("parquet-rs", Some("60"), pq_len, cfg, || {
             let reader = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
                 .expect("pq builder")
                 .build()
@@ -300,7 +300,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::checksum(rows ^ (sum as u64))
             },
         ));
-        entries.push(measure_lib("arrow-ipc", Some("51"), arrow_len, cfg, || {
+        entries.push(measure_lib("arrow-ipc", Some("60"), arrow_len, cfg, || {
             let reader = ArrowIpcFileReader::try_new(Cursor::new(arrow_bytes.as_slice()), None)
                 .expect("arrow-ipc reader");
             let mut rows = 0u64;
@@ -443,7 +443,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         ));
         entries.push(measure_lib(
             "parquet-rs",
-            Some("51"),
+            Some("60"),
             nested_len,
             cfg,
             || {
@@ -536,12 +536,12 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         ));
         let pq_props = WriterProperties::builder()
             .set_compression(PqCompression::SNAPPY)
-            .set_max_row_group_size(10_000)
+            .set_max_row_group_row_count(Some(10_000))
             .set_data_page_row_count_limit(4_096)
             .build();
         entries.push(measure_lib(
             "parquet-rs",
-            Some("51"),
+            Some("60"),
             nested_len,
             cfg,
             || {

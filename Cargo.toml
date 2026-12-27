@@ -117,7 +117,7 @@ libm = { version = "0.2", optional = true }
 memchr = { version = "2", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
 regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "dfa-build", "dfa-search", "dfa-onepass", "hybrid", "nfa-thompson", "nfa-pikevm", "perf-inline", "perf-literal", "unicode-case", "unicode-perl", "unicode-gencat", "unicode-script", "unicode-word-boundary"], optional = true }
-ruzstd = { version = "0.8", default-features = false, optional = true }
+ruzstd = { version = "0.9", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["alloc"], optional = true }
 stury-derive = { version = "0.6.0", path = "crates/stury-derive", optional = true }
 

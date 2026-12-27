@@ -101,7 +101,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let rows: u64 = batches.iter().map(|b| b.len() as u64).sum();
             ProbeOutcome::count(rows)
         }));
-        entries.push(measure_lib("calamine", Some("0.31"), len, cfg, || {
+        entries.push(measure_lib("calamine", Some("0.41"), len, cfg, || {
             let mut wb: Xlsx<_> =
                 open_workbook_from_rs(Cursor::new(data.as_slice())).expect("calamine xlsx");
             let range = wb.worksheet_range_at(0).expect("sheet 0").expect("range");
@@ -137,7 +137,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let rows: u64 = batches.iter().map(|b| b.len() as u64).sum();
             ProbeOutcome::count(rows)
         }));
-        entries.push(measure_lib("calamine", Some("0.31"), len, cfg, || {
+        entries.push(measure_lib("calamine", Some("0.41"), len, cfg, || {
             let mut wb: Ods<_> =
                 open_workbook_from_rs(Cursor::new(data.as_slice())).expect("calamine ods");
             let range = wb.worksheet_range_at(0).expect("sheet 0").expect("range");
