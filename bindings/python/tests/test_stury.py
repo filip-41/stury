@@ -779,12 +779,14 @@ def test_from_arrow_concurrent_shared_capsule_and_multibatch_array() -> None:
 @pytest.mark.skipif(not hasattr(signal, "SIGINT") or os.name == "nt", reason="POSIX SIGINT test")
 def test_ctrl_c_interrupts_blocking_query() -> None:
     """SIGINT must interrupt a long-running jq query within ~50ms polling window."""
-    timer = threading.Timer(0.08, lambda: signal.raise_signal(signal.SIGINT))
+    timer = threading.Timer(0.04, lambda: signal.raise_signal(signal.SIGINT))
     t0 = time.monotonic()
     timer.start()
     try:
         with pytest.raises(KeyboardInterrupt):
-            stury.query(b"0", "while(true; . + 1)", lang="jq")
+            # Sort a non-trivial array per iteration so the 10M VM step budget is never
+            # exhausted on fast CPUs before SIGINT fires.
+            stury.query(b"0", "[range(4000) | 4000 - .] | while(true; sort)", lang="jq")
     finally:
         timer.cancel()
     elapsed = time.monotonic() - t0

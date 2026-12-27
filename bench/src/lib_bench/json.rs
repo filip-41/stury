@@ -221,7 +221,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let data = fs::read(fixtures_dir.join("logs.ndjson"))
             .map_err(|e| format!("read logs.ndjson: {e}"))?;
         let len = data.len() as u64;
-        let pool = ThreadPoolExecutor::new(0);
+        let pool = ThreadPoolExecutor::available();
         let mut entries = Vec::new();
 
         entries.push(measure_lib("stury-1t", Some(stury_ver), len, cfg, || {

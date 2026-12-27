@@ -69,9 +69,9 @@ $ stury --jq -c '.services[]' fixed.yaml | stury --from ndjson --sql --with owne
 
 | Area | What stury supports | Read more |
 | --- | --- | --- |
-| **23 format IDs (20 families)** | JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON-seq, YAML, TOML, HCL, INI, dotenv, `.properties`, Lua, XML, HTML5, CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX/ODS, and experimental `.sty` | [Formats](#formats) |
+| **23 format IDs (17 groups)** | JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON-seq, YAML, TOML, HCL, INI, dotenv, `.properties`, Lua, XML, HTML5, CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX/ODS, and experimental `.sty` | [Formats](#formats) |
 | **7 query languages** | `jq 1.8.2` (default; configurable in `stury.toml`), [`sq`](docs/sq/README.md), SQL (joins, windows, `SUMMARIZE`), JSONPath, XPath 1.0, CSS selectors, and `~peg` grammars, mixable inline via `~lang{...}` | [Query & mix](#query-across-formats-and-mix-languages) |
-| **Lossless edits & 3-way merge** | Byte-preserving edits across 12 config/markup formats (plus `.xlsx`/`.ods` spreadsheets) keep comments, indentation, key order, CRLF, and untouched formulas intact; streaming `stury rewrite --html`; semantic 3-way `stury merge` with Git driver mode | [Edit & merge](#edit-configs-and-spreadsheets-without-breaking-diffs) |
+| **Lossless edits & 3-way merge** | Byte-preserving edits across 12 config/markup formats (plus `.xlsx`/`.ods` spreadsheets) keep comments, indentation, key order, CRLF, and untouched formulas intact; streaming `stury rewrite --html`; formatting-preserving 3-way `stury merge` across 11 text formats (plus semantic merge for HTML/CBOR/MsgPack/NDJSON) with Git driver mode | [Edit & merge](#edit-configs-and-spreadsheets-without-breaking-diffs) |
 | **Schemas & CI checks** | JSON Schema (100% required pass rate across all 5 drafts, `4,941/4,941`), XSD 1.0, XML DTD, SQL DDL, breaking-change detection (`impact`/`migrate`), `infer`, `codegen`, `stury.toml`, baselines, and SARIF/JUnit reports | [CI & schemas](#validate-configs-and-catch-breaking-schemas-in-ci) |
 | **Logs, streams & automation** | Parallel execution with `--max-memory` spill, `--quarantine` for bad rows, `.gz`/`.zst`/`.lz4`/`.bz2`/`.xz` decompression and `--compress`, `--repl`, `--follow`, `stury serve`, `stury mcp` (11 tools), and experimental `.dbsty/` local storage | [Logs, streams & automation](#handle-dirty-logs-live-streams-and-automation) |
 | **Libraries & bindings** | `no_std + alloc` Rust crate (with `#[derive(SturyDecode, SturyEncode, SturyModel)]` and opt-in `serde`), free-threaded Python wheel with Arrow PyCapsule, C99/C++11 ABI (94 symbols), and Wasm SIMD / WASI | [Library, Python, C & Wasm](#library-python-c-abi-and-webassembly) |
@@ -236,10 +236,10 @@ $ stury --sql "SELECT id FROM events WHERE search(message, 'timeout')" store.dbs
 
 ## Formats
 
-All 20 format families (23 format IDs) support validation, parsing, writing, inspection, and cross-format conversion. Three extra `--to` targets render human-readable output: `table`, `markdown`, and `raw`.
+All 23 format IDs (17 format groups) support validation, parsing, writing, inspection, and cross-format conversion. Three extra `--to` targets render human-readable output: `table`, `markdown`, and `raw`.
 
 <details>
-<summary>Full format matrix (20 format families / 23 format IDs)</summary>
+<summary>Full format matrix (17 format groups / 23 format IDs)</summary>
 
 | Format family | `--from` / `--to` IDs | Lossless edit | Notes |
 | --- | --- | --- | --- |
@@ -248,7 +248,7 @@ All 20 format families (23 format IDs) support validation, parsing, writing, ins
 | DSV | `csv`, `tsv` | Rewrite | Multi-offset delimiter sniffing and parallel scan |
 | Parquet | `parquet` | Rewrite | Nested `Struct`/`List`/`Map`, `DataPageV2`, Page Index, Bloom filters, parallel RowGroups |
 | Arrow IPC | `arrow`, `arrow:stream` | Rewrite | Full Arrow IPC types, zero-copy `StringView` and `arrow.parquet.variant` |
-| YAML | `yaml` (1.2) | Lossless | 100% YAML 1.2 (`402/402`), anchors/aliases, expansion budgets, multi-doc |
+| YAML | `yaml` (1.2) | Lossless | 100% YAML 1.2 parse/reject (`402/402`; `253/256` golden JSON), anchors/aliases, expansion budgets, multi-doc |
 | TOML | `toml` (1.1), `toml:1.0` | Lossless | Native date, time, and timestamp types |
 | HCL | `hcl` | Lossless | HCL2 blocks, attributes, heredocs, templates |
 | XML | `xml` (1.0) | Lossless | Iterative stack-safe parser, namespaces, `--dtd`, sandboxed `--xinclude` |
@@ -266,7 +266,7 @@ All 20 format families (23 format IDs) support validation, parsing, writing, ins
 
 `stury` skips work a command does not need: validation allocates no DOM, selective queries prune Parquet RowGroups, `.sty` stripes, and unused JSON keys before decoding, columnar pipelines process 2,048-row batches across cores, and `stury edit` copies untouched byte ranges directly.
 
-Highlights from the tracked 85-case [`bench/`](bench/README.md) peer suite (`Apple M5 Max`, `aarch64`, 100% output parity verified per case, **0 external peer losses across all 23 CLI cases and 62 library cases**):
+Highlights from the tracked 85-case [`bench/`](bench/README.md) suite (`Apple M5 Max`, `aarch64`; 22 peer-compared + 1 stury-only CLI cases and 36 peer-compared + 26 stury-only library cases; output parity verified across every multi-tool case; **0 external peer losses across all peer-compared CLI and library cases**):
 
 ### CLI highlights (`stury-bench cli`, fresh process per run)
 
@@ -313,8 +313,8 @@ See [docs/benchmarks.md](docs/benchmarks.md) for all 85 cases, M5 Max instructio
 
 ### Safety and verification
 
-- **Isolated `unsafe`:** 256 of 450 files in `src/` enforce `#![forbid(unsafe_code)]`, including all of `ops/`, `lang/`, `ir/`, `api.rs`, `serde_bridge.rs`, and 18 of 20 format families. The remaining `unsafe` code (SIMD kernels, hot JSON pointer loops, columnar/sort/compression internals, host concurrency, and FFI) denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, and is checked with AddressSanitizer, ThreadSanitizer, `PROT_NONE` guard-page tests, and Miri (Stacked Borrows and Tree Borrows with `-Zmiri-strict-provenance`).
-- **Portability:** Tested on Linux, macOS, Windows, MSRV `1.89.0`, and 14 WebAssembly/WASI targets (`wasmtime`).
+- **Isolated `unsafe`:** 250 direct `#![forbid(unsafe_code)]` attributes cover 331 of 450 files in `src/` via module inheritance, including all of `ops/`, `lang/`, `ir/`, `api.rs`, `serde_bridge.rs`, and 14 of 17 format modules (only `csv` and `json` contain `unsafe` blocks; 43 of 450 `src/` files total). The remaining `unsafe` code (SIMD kernels, hot JSON/CSV pointer loops, columnar/sort/compression internals, host concurrency, and FFI) denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, and is checked with AddressSanitizer, ThreadSanitizer, `PROT_NONE` guard-page tests, and Miri (Stacked Borrows and Tree Borrows, with `-Zmiri-strict-provenance` on Tree Borrows).
+- **Portability:** Tested on Linux, macOS, Windows, MSRV `1.89.0`, and 14 WebAssembly/WASI build configurations across 2 targets (`wasm32-unknown-unknown`, `wasm32-wasip1` via `wasmtime`).
 - **Fuzzing and simulation:** 24 libFuzzer targets cover parsers, writers, CST editing, compression, schemas, and storage, alongside seeded VOPR crash-recovery simulation for `.dbsty/`.
 - **Conformance:** Checked against `jq 1.8.2`, DuckDB, JSONTestSuite, yaml-test-suite, toml-test, JSON-Schema-Test-Suite, and html5lib/WPT.
 
@@ -399,7 +399,7 @@ With `--jq`, `stury` follows jq 1.8.2 answers, messages, and exit codes (`0`–`
 <details>
 <summary>Summary of intentional differences</summary>
 
-- **Strict RFC 8259 JSON by default:** Leading zeros (`01`), `NaN`/`Infinity`, lone UTF-16 surrogates, and invalid UTF-8 fail. Pass `--from jsonc` for comments/trailing commas or `--from json5` for JSON5 1.0.0.
+- **Strict RFC 8259 JSON by default:** Leading zeros (`01`), `NaN`/`Infinity`, lone UTF-16 surrogates, and invalid UTF-8 fail on `.json` files, `--from json`, and `fromjson`. Untyped stdin without `--from` runs format sniffing (auto-detecting JSON5 syntax as `json5`); pass `--from json` on stdin for strict RFC 8259 JSON, `--from jsonc` for comments/trailing commas, or `--from json5` for JSON5 1.0.0.
 - **Exact 64-bit integers and native `Decimal128`:** Integers above `2^53` stay exact; SQL, Parquet, and Arrow decimals keep fixed-point precision.
 - **Native byte strings:** Binary values from CBOR, MessagePack, and Arrow print as base64 in JSON (or hex with `--binary-format hex`).
 - **Hardened iterative VM:** Linear-time regex (no ReDoS backtracking), explicit `--max-depth`, `--max-steps`, and `--max-memory` caps, and no recursive stack overflows.
@@ -450,7 +450,7 @@ Building from source requires Rust `1.89.0+` (edition 2024). See [CONTRIBUTING.m
 
 ```sh
 make check           # fmt + workspace tests + clippy -D warnings
-make gate            # full gate: fmt, all tests, 15 clippy slices, rustdoc, fuzz clippy, 14 Wasm targets, MSRV 1.89
+make gate            # full gate: fmt, all tests, 16 clippy slices, rustdoc, fuzz clippy, 14 Wasm configs, MSRV 1.89, release-check
 cargo build --profile release-cli --bin stury   # optimized standalone CLI binary
 ```
 
@@ -458,9 +458,9 @@ cargo build --profile release-cli --bin stury   # optimized standalone CLI binar
 <summary>More development targets</summary>
 
 ```sh
-make wasm            # 14 wasm32-unknown-unknown / +simd128 / wasm32-wasip1 checks + wasmtime
+make wasm            # 14 wasm32-unknown-unknown / +simd128 / wasm32-wasip1 configs + wasmtime tests
 make msrv            # 7 Rust 1.89.0 MSRV compilation slices
-make miri            # Miri Stacked Borrows + Tree Borrows strict-provenance checks
+make miri            # Miri Stacked Borrows + Tree Borrows (-Zmiri-strict-provenance) checks
 make asan            # AddressSanitizer suite
 make fuzz-smoke      # 24 libFuzzer targets smoke sweep
 cargo run --release --manifest-path bench/Cargo.toml -- lib --quick   # peer library benchmarks

@@ -33,14 +33,23 @@ Security fixes follow [SECURITY.md](SECURITY.md) and may tighten malformed-input
 - **Apache Arrow C Data & C Stream:** `ArrowSchema`, `ArrowArray`, and `ArrowArrayStream` match the official Apache Arrow C ABI verbatim.
 - Minor releases may add new `stury_*` symbols without bumping `STURY_ABI_VERSION`; breaking ABI changes bump `STURY_ABI_VERSION` and major version together.
 
-### 4. Native on-disk formats (`.sty` and `.dbsty/`, experimental)
+### 4. Python bindings (`bindings/python`, `stury` on PyPI)
+
+- **Python API (`import stury`):** Built with PyO3 (`abi3-py39` stable ABI wheels plus free-threaded `cp314t` wheels) with zero required runtime dependencies (no `pyarrow` dependency). Top-level functions (`sniff`, `validate`, `format`, `convert`, `query`, `query_arrow`, `edit`, `open_edit`, `diff`, `patch`, `merge`, `open_db`, `load_schema`) and exception hierarchy (`SturyError` subclasses) follow the same pre-1.0 / `1.x` compatibility contract as the Rust facade.
+- **Arrow PyCapsule Interface:** Exposed via `__arrow_c_schema__`, `__arrow_c_array__`, and `__arrow_c_stream__` per the standard Arrow PyCapsule protocol for zero-copy interchange with Polars, DuckDB, PyArrow, and Pandas.
+
+### 5. WebAssembly & WASI (`wasm32-unknown-unknown`, `wasm32-wasip1`)
+
+- Core library slices (`no_std + alloc`, optional `+simd128`) target `wasm32-unknown-unknown`, and the CLI/playground builds target `wasm32-wasip1` (verified under `wasmtime`). Public Rust facade stability applies identically on WebAssembly targets; browser playground JavaScript glue (`playground/`) is app-level rather than a SemVer-frozen library ABI.
+
+### 6. Native on-disk formats (`.sty` and `.dbsty/`, experimental)
 
 The `.sty` single-file columnar container and `.dbsty/` embedded MVCC directory database on-disk wire formats are **experimental** and exempt from the initial `1.0.0` freeze until proven in external production workloads. Format-breaking adjustments remain possible across `0.6.x` and early `1.x` releases (announced clearly in [CHANGELOG.md](CHANGELOG.md)) before graduating to a frozen wire contract:
 
 - **`.sty` (`STYF v1.0`, experimental):** `MAJOR_VERSION = 1`, `MINOR_VERSION = 0`. Once frozen, forward compatibility will be governed by the 64-bit capability mask: bits `0..31` are mandatory reader capabilities (unknown required bits return `StyError::UnsupportedCapability`), and bits `32..63` are optional hints (safely skipped by older readers).
 - **`.dbsty/` (v1.0, experimental):** Superblock (`DBSTYSB1` v1), lock frame (`DBSTYLK1` v1), WAL (`WBTX`), Manifest (`MNFE` v1), CoW B+Tree (`DBPG`), and `.sidx` (`STYS` v1) wire formats reserve high ignorable-tag bits (`0x80` / `0x8000`) for future backward-compatible minor extensions once graduated from experimental status.
 
-### 5. Minimum supported Rust version (MSRV)
+### 7. Minimum supported Rust version (MSRV)
 
 - `stury` targets **Rust 1.89.0** (`edition = "2024"`), verified continuously by `make msrv` and CI.
 - Raising the MSRV is treated as a minor-version change (`1.x.0`), never a patch release, and is announced clearly in [CHANGELOG.md](CHANGELOG.md).

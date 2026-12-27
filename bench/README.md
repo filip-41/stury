@@ -1,6 +1,6 @@
 # stury Benchmark Harness (`stury-bench`)
 
-Standalone, reproducible multi-format library and CLI benchmark harness comparing `stury` against real external libraries and CLI tools across all 20 format families, embedded storage, schemas, regex/PEG extraction, and lossless CST editing.
+Standalone, reproducible multi-format library and CLI benchmark harness comparing `stury` against real external libraries and CLI tools across 17 format groups (22 of 23 `FormatId` variants; RFC 7464 JSON-seq is not separately benchmarked), embedded storage, schemas, regex/PEG extraction, and lossless CST editing.
 
 `bench/Cargo.toml` defines an isolated `[workspace]` so peer benchmark dependencies never affect the root `stury` workspace or `Cargo.lock`.
 
@@ -11,7 +11,7 @@ Standalone, reproducible multi-format library and CLI benchmark harness comparin
 cargo build --profile release-cli
 cargo build --release --manifest-path bench/Cargo.toml
 
-# 2. Generate & SHA-256-verify all 20-format synthetic fixtures (+ simdjson-data corpus)
+# 2. Generate & SHA-256-verify synthetic fixtures (+ simdjson-data corpus)
 bench/target/release/stury-bench fixtures
 bench/target/release/stury-bench fixtures --check
 
@@ -34,13 +34,13 @@ bench/target/release/stury-bench report --in bench/results/lib.json --md bench/r
 
 | Suite | Workloads | External Peers |
 | --- | --- | --- |
-| `json` | Strict validate, tape/DOM build, `#[derive(SturyDecode)]`, zero-DOM serde bridge, NDJSON stream validate (1t & mt), columnar NDJSON aggregation | `sonic-rs`, `serde_json` |
+| `json` | Strict validate, tape/DOM build, `#[derive(SturyDecode)]`, zero-DOM serde bridge, NDJSON stream validate (1t & mt), columnar NDJSON aggregation | `yyjson`, `simd-json`, `sonic-rs`, `serde_json` |
 | `tabular` | CSV/TSV scan (1t & mt), Parquet decode (1t & mt), Arrow IPC decode, SQL Group-By, Hash Join, Window `ROW_NUMBER()` | `csv`, `parquet`, `arrow-ipc` (+ `bench/py_bench.py` for Polars/PyArrow) |
-| `markup_config` | YAML, TOML, XML, HTML5, HCL, INI, Dotenv, `.properties`, Lua, JSONC, JSON5 | `saphyr`, `serde_yaml_ng`, `toml`, `roxmltree`, `quick-xml` |
+| `markup_config` | YAML, TOML, XML, HTML5 (parse + streaming rewrite), HCL, INI, Dotenv, `.properties`, Lua, JSONC, JSON5 | `saphyr`, `serde_yaml_ng`, `toml`, `roxmltree`, `quick-xml`, `lol_html` |
 | `binary_sheet` | CBOR, MessagePack, OOXML `.xlsx`, OpenDocument `.ods` | `ciborium`, `rmp-serde`, `calamine` |
-| `regex_schema` | Log extraction (`~peg` vs regex), JSON Schema Draft 2020-12 Tier 1 & Tier 2 validation | `regex`, `boon`, `jsonschema` |
+| `regex_schema` | Log extraction (`~peg` vs regex), JSON Schema Draft 2020-12 Tier 1 & Tier 2 + Draft-06 validation | `regex`, `boon`, `jsonschema` |
 | `storage` | `.dbsty/` batch insert, PK point lookups, SQL scan, `.sidx` BM25F search; `.sty` vs Parquet vs Arrow IPC write, size, scan, and selective predicate pruning | `rusqlite` (SQLite WAL + FTS5), `parquet` |
-| `edit_diff` | Lossless CST edits (JSON, JSONC, YAML, TOML, XML), semantic diff, RFC 6902 patch | — |
+| `edit_diff` | Lossless CST edits (JSON, JSONC, YAML, TOML, XML, `edit_html_500`), semantic diff, RFC 6902 patch | — |
 
 ### CLI Suites (`stury-bench cli`)
 
@@ -53,6 +53,6 @@ bench/target/release/stury-bench report --in bench/results/lib.json --md bench/r
 
 ## Methodology
 
-- **Output Parity**: Every multi-tool case computes a canonical parity digest (row count, sum, canonical table hash, or scalar answer). Mismatches fail the run with exit code `2`.
-- **Hardware Counters & RSS**: Library runs read retired instructions and CPU cycles via macOS `proc_pid_rusage(..., RUSAGE_INFO_V4)` or Linux `perf_event_open` (when permitted) and process RSS via `getrusage`. CLI runs record exact per-child peak RSS via `wait4`.
+- **Output Parity**: Every multi-tool case computes a canonical parity digest (row count, sum, canonical table hash, or scalar answer; checked on warmup for CLI cases). Mismatches fail the run with exit code `2`.
+- **Hardware Counters & RSS**: Library runs read retired instructions and CPU cycles via macOS `proc_pid_rusage(..., RUSAGE_INFO_V4)` or Linux `perf_event_open` (when permitted) and process RSS via `getrusage`. CLI runs record exact per-child peak RSS via `wait4` (`Insns/iter` is library-only). Tail columns are labeled `Max` when `rounds < 20` and `P95` for `rounds >= 20`.
 - **A/B Verdicts**: `stury-bench ab` classifies paired rounds into `faster`, `slower` (±3% wall across all rounds), `layout` (wall moved while retired instructions stayed within `max(0.2%, spread)`), and `noise` (attaching `insn+` if instructions rose past `max(0.5%, 2 * spread)`).

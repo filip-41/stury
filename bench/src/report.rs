@@ -57,10 +57,19 @@ pub fn render_markdown(report: &RunReport) -> String {
         md.push('\n');
     }
 
+    let all_small_rounds = report
+        .cases
+        .iter()
+        .flat_map(|c| &c.entries)
+        .all(|e| e.rounds < 20);
+    let tail_col = if all_small_rounds { "Max" } else { "P95" };
+
     for suite in suites {
         let cases = &by_suite[&suite];
         md.push_str(&format!("## Suite: `{suite}`\n\n"));
-        md.push_str("| Case | Tool | Median | Min | P95 | Throughput | Peak RSS | Insns/iter | vs stury | Parity |\n");
+        md.push_str(&format!(
+            "| Case | Tool | Median | Min | {tail_col} | Throughput | Peak RSS | Insns/iter | vs stury | Parity |\n"
+        ));
         md.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
 
         for c in cases {

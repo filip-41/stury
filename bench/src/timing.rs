@@ -153,6 +153,10 @@ where
 }
 
 /// Compute `(median, min, p95)` from a non-empty slice of nanosecond durations.
+///
+/// Note: for sample counts `n < 20` (such as default 5- or 7-round runs), the empirical
+/// 95th-percentile index `ceil(0.95 * n) - 1` equals `n - 1` (the sample maximum); report
+/// renderers label that column `Max` when `rounds < 20`.
 pub fn summarize_ns(samples: &[f64]) -> (f64, f64, f64) {
     assert!(!samples.is_empty());
     let mut sorted = samples.to_vec();

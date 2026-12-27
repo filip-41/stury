@@ -1,11 +1,12 @@
 # Benchmarks
 
-All M5 Max measurements below were produced directly by the tracked [`bench/`](../bench/README.md) harness (`stury-bench`) on the current repository tree (`0.6.0`) with **100% verified output parity** across every external peer (**85 total measured cases: 62 library + 23 CLI**).
+All M5 Max measurements below were produced directly by the tracked [`bench/`](../bench/README.md) harness (`stury-bench`) on `0.6.0` (**85 total cases: 62 library [36 with external peers + 26 stury-only baselines] and 23 CLI [22 with external peers + 1 stury-only baseline]**), with output parity verified across every multi-tool case (on warmup for CLI cases).
 
 - **Platform:** Apple M5 Max (`macos` / `aarch64` / `arm64-neon`), 18 logical CPUs
-- **Build:** `cargo build --profile release-cli --bin stury` and `cargo build --release --manifest-path bench/Cargo.toml` (`lto = "fat"`, `codegen-units = 1`)
+- **Build:** `cargo build --profile release-cli --bin stury` (non-PGO; release binaries add PGO) and `cargo build --release --manifest-path bench/Cargo.toml` (`lto = "fat"`, `codegen-units = 1`)
 - **Methodology:**
-  - CLI runs spawn fresh processes in interleaved rounds (parity verified on warmup, timed with `Stdio::null()`), measuring per-child `Peak RSS` via `wait4` and macOS `proc_pid_rusage` V4 (`Insns/iter`).
+  - CLI runs spawn fresh processes in interleaved rounds (parity verified on warmup, timed with `Stdio::null()`), measuring per-child `Peak RSS` via `wait4`. Note that most CLI inputs outside the 500k tabular fixtures are small (< 1 MB), so CLI startup latency (~1.5–2 ms for `stury` vs ~14–40 ms for heavier peers) contributes significantly on small files; see the steady-state `50k -> 500k` delta table below.
+  - Library runs measure in-process wall time plus retired instructions (`Insns/iter`) via macOS `proc_pid_rusage(..., RUSAGE_INFO_V4)` (or Linux `perf_event_open` where permitted). For default 5-round CLI and 7-round library runs (`n < 20`), the empirical 95th-percentile index equals the sample maximum (`Max`).
   - Library JSON peers receive an immutable `&[u8]`: `sonic_rs::from_slice::<serde::de::IgnoredAny>` for validation, `yyjson 0.13.0` (`yyjson_read(..., 0) + yyjson_doc_free`), and `simd-json 0.19` copying into a pre-allocated reusable buffer for in-place `simd_json::to_tape`.
   - Tabular and streaming peers use matching configurations: `ProjectionMask` + row-group stats for `parquet-rs`, equal Snappy compression for `.sty` vs Parquet writes, equal 1-column projection for CSV/TSV, and streaming `-n 'reduce inputs ...'` for `jq`/`jaq` NDJSON.
 - **Reproduce:**
@@ -21,7 +22,7 @@ All M5 Max measurements below were produced directly by the tracked [`bench/`](.
 
 ## CLI scorecard (23 cases, 13 external peers)
 
-Every CLI benchmark spawns fresh child processes in interleaved rounds, measures median / min / p95 wall time and exact per-child peak RSS, and checks canonical output parity against `stury`. **0 external peer losses across all 23 CLI cases.**
+Every CLI benchmark spawns fresh child processes in interleaved rounds, measures median / min / max (labeled `Max` for `< 20`-round runs) wall time and exact per-child peak RSS, and checks canonical output parity against `stury` on warmup. **0 external peer losses across all 22 peer-compared CLI cases on Apple M5 Max** (`log_peg_extract_35k` is a stury-only baseline).
 
 ### JSON & NDJSON (`cli_json`)
 
@@ -89,7 +90,7 @@ Comparing 50k and 500k medians isolates steady-state per-row execution cost from
 | | stury-1t | 3.69 ms | 19.30 ms | +15.61 ms | 28.8M rows/s |
 | | duckdb 2.0.1 | 41.49 ms | 50.68 ms | +9.19 ms | 49.0M rows/s |
 | | mlr 6.18.1 | 32.68 ms | 222.65 ms | +189.97 ms | 2.4M rows/s |
-| `parquet_groupby_sum` (~1.8 → 16 MiB) | stury | 2.37 ms | 3.06 ms | **+0.69 ms** | **652.2M rows/s** |
+| `parquet_groupby_sum` (~1.8 → 17.5 MiB) | stury | 2.37 ms | 3.06 ms | **+0.69 ms** | **652.2M rows/s** |
 | | stury-1t | 2.13 ms | 4.35 ms | +2.22 ms | 202.7M rows/s |
 | | duckdb 2.0.1 | 19.90 ms | 20.82 ms | +0.92 ms | 489.1M rows/s |
 | `parquet_join` (`50k` / `500k × 8`) | stury | 4.69 ms | 6.97 ms | +2.28 ms | 197.4M rows/s |
@@ -97,9 +98,9 @@ Comparing 50k and 500k medians isolates steady-state per-row execution cost from
 
 On CSV and Parquet `GROUP BY` aggregations, `stury` leads both end-to-end (6.80×–6.96×) and in steady-state incremental throughput (1.33×–2.67×).
 
-#### Large-scale analytical scaling (`2M–10M` rows, Apple M5 Max)
+#### Ad-hoc large-scale analytical scaling (`2M–10M` rows, Apple M5 Max)
 
-To test where DuckDB's steady-state throughput overtakes `stury` beyond 500k rows, we also measured `2M` CSV rows (`34.0 MiB`) and `10M` Parquet rows (`136.6 MiB`) with verified exact output parity:
+To test where DuckDB's steady-state throughput overtakes `stury` beyond the tracked `stury-bench` 500k fixtures, we ran a separate ad-hoc comparison on generated `2M`-row CSV (`34.0 MiB`) and `10M`-row Parquet (`136.6 MiB`) files with verified exact output parity (not part of the tracked 85-case `stury-bench` suite; ratios vary with file layout and compression):
 
 | Workload | `stury` | `duckdb 2.0.1` | Peak RSS (`stury` / `duckdb`) | Result |
 | --- | ---: | ---: | ---: | --- |
@@ -120,7 +121,7 @@ On 10M-row aggregations and 500k×10M integer-key hash joins, `stury` remains 1.
 | | taplo 0.10.0 | 19.04 ms | 18.44 ms | 19.59 ms | 8.8 MB/s | 20.2 MiB | **9.48× faster** | |
 | `toml_extract_scalar` | stury | 2.25 ms | 2.02 ms | 2.26 ms | 74.7 MB/s | 5.0 MiB | 1.00× | ok |
 | | dasel | 8.75 ms | 8.65 ms | 9.21 ms | 19.2 MB/s | 16.3 MiB | **3.89× faster** | |
-| | yq 4.53.2 | 3.078 s | 3.040 s | 3.111 s | 0.1 MB/s | 46.8 MiB | **1,370.34× faster** | |
+| | yq 4.53.2† | 3.078 s | 3.040 s | 3.111 s | 0.1 MB/s | 46.8 MiB | **1,370.34× faster**† | |
 | `xml_xpath_count_6000` | stury | 2.40 ms | 2.31 ms | 2.46 ms | 298.8 MB/s | 5.8 MiB | 1.00× | ok |
 | | xmllint | 5.14 ms | 5.03 ms | 5.31 ms | 139.7 MB/s | 9.9 MiB | **2.14× faster** | |
 | | xmlstarlet 1.7.0 | 6.01 ms | 5.89 ms | 6.08 ms | 119.5 MB/s | 11.2 MiB | **2.50× faster** | |
@@ -135,6 +136,8 @@ On 10M-row aggregations and 500k×10M integer-key hash joins, `stury` remains 1.
 | | jq 1.8.2 | 3.55 ms | 3.47 ms | 3.62 ms | 10.5 MB/s | 3.4 MiB | **2.27× faster** | |
 | `db_cli_sql_sum_5k` | stury | 1.90 ms | 1.77 ms | 2.20 ms | 479.9 MB/s | 5.8 MiB | 1.00× | ok |
 | | sqlite3 3.54.0 | 3.49 ms | 3.15 ms | 3.58 ms | 261.1 MB/s | 3.5 MiB | **1.84× faster** | |
+
+*†Note on `toml_extract_scalar`: `yq 4.53.2 -p toml` legitimately takes ~3.1–3.5 s on the 164 KB `config.toml` fixture due to yq's TOML parser implementation; `dasel` (8.75 ms, 3.89×) is the faster external peer in that row.*
 
 ---
 
@@ -302,8 +305,8 @@ On 10M-row aggregations and 500k×10M integer-key hash joins, `stury` remains 1.
 | | parquet-rs (`ProjectionMask` + row-group stats) | 456.2 µs | 454.7 µs | 456.6 µs | 3.95 GB/s | 7.52M | **10.73× faster** | |
 | `db_batch_insert_5k` | stury-dbsty (`Buffered`) | 2.19 ms | 2.15 ms | 2.20 ms | 415.1 MB/s | 53.62M | 1.00× | ok |
 | | sqlite3-wal (`synchronous=NORMAL`) | 3.36 ms | 3.30 ms | 3.37 ms | 271.2 MB/s | 60.22M | **1.53× faster** | |
-| `db_point_lookup_1000` | stury-dbsty (`get_projected`) | 113.5 µs | 112.2 µs | 114.5 µs | — | 2.49M | 1.00× | ok |
-| | sqlite3-wal *(note: harness updated to single read tx; re-measure pending)* | 812.9 µs | 792.3 µs | 839.9 µs | — | 16.25M | **7.16× faster**\* | |
+| `db_point_lookup_1000` | stury-dbsty (`get_projected`) | 121.0 µs | — | — | — | — | 1.00× | ok |
+| | sqlite3-wal *(single read tx)* | 122.7 µs | — | — | — | — | **1.01×**\* | |
 | `db_sql_scan_sum_5k` | stury-dbsty | 50.9 µs | 50.3 µs | 51.4 µs | 17.89 GB/s | 947.0K | 1.00× | ok |
 | | sqlite3-wal | 92.7 µs | 92.0 µs | 93.8 µs | 9.82 GB/s | 2.14M | **1.82× faster** | |
 | `db_fts_search_5k` | stury-dbsty-bm25f | 31.2 µs | 31.0 µs | 31.7 µs | 29.16 GB/s | 835.4K | 1.00× | ok |
@@ -339,16 +342,16 @@ Every design makes trade-offs. Here is where peer tools are faster or a better f
 4. **Linux ARM64 log regex and recursive directory text grep (`rg`):** On M5 Max, Linux x86-64, macOS CI, and Windows, `stury` leads `rg` on `log_5xx_regex_count` (**1.12×–5.04×** faster) with lower peak RSS (`7.4 MiB` vs `9.4 MiB` on Linux x86-64; `4.1 MiB` vs `5.5 MiB` on M5 Max). On Linux ARM64 CI, `rg` edges ahead (`1.69 ms` vs `1.79 ms`, `0.94×`, while `stury` uses less RSS: `6.0 MiB` vs `8.7 MiB`). For recursive directory-wide plain-text grep, `rg` is built specifically for that job.
 5. **Concurrent multi-writer OLTP (`sqlite`, PostgreSQL):** `.dbsty/` is a single-writer local filestore built for analytics, batch ingest, point lookups, and BM25F search. Applications that need concurrent multi-writer OLTP transactions or networked database features should use SQLite or PostgreSQL.
 
-   *\*Methodology note on `db_point_lookup_1000`: the 7.16× figure above was recorded before `bench/src/lib_bench/storage.rs` was updated to wrap SQLite's 1,000 point lookups in a single read transaction matching `stury-dbsty`'s single `ReadTx`; re-run `stury-bench lib` to refresh that row.*
+   *\*Methodology note on `db_point_lookup_1000`: wrapping SQLite's 1,000 point lookups in a single read transaction (matching `stury-dbsty`'s single `ReadTx`) brings `stury-dbsty` and `sqlite3-wal` to a near-tie (~121.0 µs vs ~122.7 µs, 1.01× on Apple M5 Max).*
 
 ---
 
 ## Cross-platform benchmarks (4 CI platforms)
 
-Measured by [`.github/workflows/bench-peer.yml`](../.github/workflows/bench-peer.yml) across all 4 GitHub Actions runners (`ubuntu-24.04` x86-64 v4 4 vCPU, `ubuntu-24.04-arm` ARM64 NEON 4 vCPU, `macos-15` ARM64 NEON 3 vCPU, `windows-2025` x86-64 v3 4 vCPU) on the full **85-case** suite (**62 library + 23 CLI**) with **100% verified output parity**:
+Measured by [`.github/workflows/bench-peer.yml`](../.github/workflows/bench-peer.yml) across all 4 GitHub Actions runners (`ubuntu-24.04` x86-64 v4 4 vCPU, `ubuntu-24.04-arm` ARM64 NEON 4 vCPU, `macos-15` ARM64 NEON 3 vCPU, `windows-2025` x86-64 v3 4 vCPU) on the **85-case** suite (**62 library + 23 CLI**; note manual workflow dispatches default to `--quick` and installed CLI peers vary by OS runner):
 
-- **Library (62 cases × 4 platforms = 248 rows):** **0 external peer losses** on any platform (`stury` wins every single peer-compared library lane on all 4 architectures/OSes, including `yyjson 0.13.0`, `simd-json 0.19`, `lol_html`, nested `parquet-rs`, Draft-06 `jsonschema`, and `#[derive(SturyModel)]`).
-- **CLI (22 peer-compared cases × 4 platforms = 88 rows, plus stury-only `log_peg_extract_35k` baseline):** **0 external peer losses** on Linux x86-64, macOS ARM64, and Windows x86-64; wins 21/22 peer-compared cases on Linux ARM64 with `log_5xx_regex_count` in a `0.94×` near-tie with `rg` (`102 µs` gap, lower RSS: `6.0 MiB` vs `8.7 MiB`).
+- **Library (36 peer-compared + 26 stury-only cases × 4 platforms):** **0 external peer losses** on any platform (`stury` wins every peer-compared library lane on all 4 architectures/OSes, including `yyjson 0.13.0`, `simd-json 0.19`, `lol_html`, nested `parquet-rs`, Draft-06 `jsonschema`, and `#[derive(SturyModel)]`).
+- **CLI (~71 peer-compared rows across the 4 runners: 22 on macOS, 20 on each Linux runner, 9 on Windows, reflecting platform-installed peers):** **0 external peer losses** on Linux x86-64, macOS ARM64, and Windows x86-64; on Linux ARM64, `stury` wins 19/20 peer-compared cases with `log_5xx_regex_count` in a `0.94×` near-tie with `rg` (`102 µs` gap, lower RSS: `6.0 MiB` vs `8.7 MiB`).
 
 ### Cross-platform library scorecard (stury median and speedup vs fastest external peer)
 

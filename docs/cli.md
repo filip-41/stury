@@ -53,7 +53,7 @@ stury -h | --help | -V | --version
 
 </details>
 
-Long options taking a value accept both `--opt VALUE` and `--opt=VALUE`. Subcommands are recognized when one appears as the first non-option positional argument (unless `-f`/`--from-file` or an explicit language flag such as `--jq` was given earlier). When no `FILE` is provided (or `-` is given), `stury` reads standard input. When no `FILTER` is given in query mode, each language runs its identity query (`input` for `sq`, `.` for `jq`, `SELECT * FROM _` for `sql`, `$` for `jsonpath`, `/*` for `xpath`, `*` for `css`; `--peg` requires an explicit grammar).
+Long options taking a value accept both `--opt VALUE` and `--opt=VALUE`. Subcommands are recognized when one appears as the first non-option positional argument (unless `-f`/`--from-file` or an explicit language flag such as `--jq` was given earlier). When no `FILE` is provided (or `-` is given), `stury` reads standard input. When reading stdin with no positional arguments in query mode, each language runs its identity query (`input` for `sq`, `.` for `jq`, `SELECT * FROM _` for `sql`, `$` for `jsonpath`, `/*` for `xpath`, `*` for `css`; `--peg` requires an explicit grammar). When passing a file path in query mode, pass a filter before the file (for example, `stury '.' data.json` or `stury --sql 'SELECT * FROM _' data.csv`), matching `jq`'s positional convention.
 
 ## Quick examples
 
@@ -648,9 +648,9 @@ For broader data-analysis, networking, parsing, and lossless editing builtins (1
 
 ## Differences from jq 1.8.2
 
-Under `--jq`, `stury` tracks jq 1.8.2 closely (see `tests/fixtures/jq/divergences.tsv` for the per-test catalog). The intentional differences are:
+Under `--jq`, `stury` tracks jq 1.8.2 closely (see `tests/fixtures/jq/divergences.tsv` for the 76 cataloged per-test divergences and `tests/it/jq_conformance.rs` for the 55 engine-level exclusions: 45 Oniguruma-only regexes, 4 lone-surrogate inputs, 3 overflow/Infinity cases, and 3 deep-`paths` budgets). The intentional differences are:
 
-- **Strict RFC 8259 JSON:** Rejects what jq's own parser repairs or extends: leading zeros (`01`), lone UTF-16 surrogate escapes (`\uDC00` and `\uD800`), `NaN`/`Infinity` literals in `fromjson`, and invalid UTF-8. Pass `--from jsonc` for comments/trailing commas or `--from json5` for JSON5 1.0.0.
+- **Strict RFC 8259 JSON:** Rejects what jq's own parser repairs or extends: leading zeros (`01`), lone UTF-16 surrogate escapes (`\uDC00` and `\uD800`), `NaN`/`Infinity` literals, and invalid UTF-8 whenever parsing `.json` files, `--from json`, or `fromjson`. Untyped stdin without `--from` runs format sniffing, which auto-detects JSON5 syntax (such as `NaN`, `Infinity`, `+1`, `.5`, or unquoted keys) as `json5`; pass `--from json` on stdin to enforce strict RFC 8259 JSON. Pass `--from jsonc` for comments/trailing commas or `--from json5` for JSON5 1.0.0.
 - **Exact integers and IEEE 754 doubles (no `decNumber`):** Integers stay exact past `2^53` in arithmetic (including `+ 0`), whereas non-integer decimals are IEEE 754 `f64` doubles (`have_decnum` and `have_literal_numbers` are `false`). Computed `-0.0` prints as `0` and infinities serialize as `null` in JSON.
 - **Native `bytes` type:** Binary byte strings from CBOR, MessagePack, Arrow, and YAML `!!binary` have `type == "bytes"`, `length` equal to byte count, native lexicographic ordering distinct from strings, and serialize to JSON as RFC 4648 base64 (or hex via `--binary-format hex`).
 - **Format-aware paths & `@csv`/`@tsv` diagnostics:** `{"fact": "..."}` path steps address node facts rather than failing as "cannot index with object"; `@tsv` errors name `tsv` instead of `csv`; `@base32`/`@base32d` are supported; and `builtins` includes `stury`'s extensions above.

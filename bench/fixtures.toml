@@ -1,5 +1,5 @@
 # Deterministic fixture manifest for stury-bench.
-# [generated] pins exact SHA-256 hashes for synthetic fixtures covering all 20 format families.
+# [generated] pins exact SHA-256 hashes for synthetic fixtures covering 17 format groups.
 # [[download]] pins external public corpora fetched on demand and verified by SHA-256.
 
 [generated]
@@ -15,7 +15,7 @@
 "config.yaml.zst" = "b6eb6db781c59179dfd087e4311a706001dfa05bbfb406af731022c4677cb98a"
 "dbsty_seed.ndjson" = "640c1e50b9d1364bc7fc50307106566a3da508802805eeab73c72cbce9c0cf14"
 "dim_dept.csv" = "c738bba759aed16fe2d2d2d2797e429bd2d629b1bf7ba0fb0e67f2a1ddac5d8d"
-"dim_dept.parquet" = "92229a45eddf1b13c252f1801dd19005a607f6e43fb1e9237c1da18226630871"
+"dim_dept.parquet" = "5e2b2ec80675d26a6da50cfe2823e1d36f6f2ec9a4404a8414629d206ad58660"
 "edit_a.json" = "ab1409b21d8e327e047741d93317e41d75dfdda3ffb6ba4247dddef8bf2a0c29"
 "edit_a.jsonc" = "484c2e20b0998f856af0d3f06d58f3272a4718f3a2d63963e1dd8dc6499db4d9"
 "edit_a.toml" = "6b7e12886bb87af7b0b3d7b50249339617ca88ad20d2a103d63db02353bfb6ee"
@@ -31,7 +31,7 @@
 "logs.ndjson" = "11d9e1250018f93a23694d8c15620bb09c6f74ff22ba502d817b3276f8c44202"
 "manifest.lua" = "efb056ab4d831f52c311d03ee5abcedd2d3df86400613c75d790da2a03306eb4"
 "messages.properties" = "74ddbbdc6934efa34f46558c17e1a65d27e50497c553ee92e2794fada3942bab"
-"nested_10k.parquet" = "deba875e7cff3489a44248487acca6619f8a596a8a097e8f042b69f53c83b92b"
+"nested_10k.parquet" = "f89b6cebe60d03d7fb0ca28f6146988e54f4874298533f903a1784fdc51945e1"
 "page.html" = "bfb0614c9fcdf7fb278ee45b44f70b29293e32728b1fb7f3d14e2a29aa256768"
 "page_edit_500.html" = "d41818d2292eb3db3f99b4bf2f8e69af1db7741119d040d5cac7371cd2acfcd7"
 "schema/catalog_dtd.xml" = "a086d9449d4a554240c9ac604bfb03247a12c662a534e7de718255158c0d559c"
@@ -42,11 +42,11 @@
 "settings.ini" = "2d43646be55bb3507659abfaf24a0e53aaab72643b62577c3c7cad224c2d7101"
 "table.arrow" = "af543321832c270bd220cd30502ae8ad9a9c0bc51cee10983b0e82a0c93908d7"
 "table.csv" = "c680028ef9984bb91c8292ea2a03d7bb5e4844042c9d13b2af368cd99a0086e8"
-"table.parquet" = "f7484b003a0778d8ed27fd43e65c4358b9c16760bc11c5180580a644a7e77862"
+"table.parquet" = "296913dd20eda022554dd21d009d6487f395a28789cb429100dc44c0c6feeedb"
 "table.sty" = "3b0100999248c26ec0fda8beec22de5ef92c74aaf657b255123467b595adae6e"
 "table.tsv" = "84e73000c8a171990fcecee938390942d45990199f10c92547a4e82a96031b5f"
 "table_500k.csv" = "5934aff61eba47d840304effaa4503fb97784f159cb85fc692c054cdd998e571"
-"table_500k.parquet" = "c087ba0db1ab21d1c8647f545ca3dbe228779692297e84ce321b547179277c5e"
+"table_500k.parquet" = "49da37634fbaf1ddbf0fcc10b43aaeefba3b8d84dab317c4a3b57ad6902438dd"
 "workbook.ods" = "d29e64e55e6c3e24a1a9a5c423510a7c7f02e8a67f2b10e2b0502b4cd8331cab"
 "workbook.xlsx" = "23aa3670c2d010154ae4cda4ac247c1723fb241316001b3dac4292856711cae9"
 

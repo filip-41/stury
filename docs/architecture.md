@@ -83,7 +83,7 @@ Pure-Rust chunked UTF-8/UTF-16/UTF-32/Latin-1/Windows-1252 transcoding (`io::str
 
 ### 5. Formats (`src/formats`)
 
-23 `FormatId` values across 20 format families sit behind one dispatch gateway (`formats::dispatch`) and a non-draining sniffer (`formats::detect`):
+23 `FormatId` values across 17 format groups sit behind one dispatch gateway (`formats::dispatch`) and a non-draining sniffer (`formats::detect`):
 
 | Family | `FormatId` variants | Feature | Capabilities |
 | --- | --- | --- | --- |
@@ -105,7 +105,7 @@ Pure-Rust chunked UTF-8/UTF-16/UTF-32/Latin-1/Windows-1252 transcoding (`io::str
 | CBOR | `Cbor` | `fmt-binary` | RFC 8949 streaming multi-doc, tags, raw numerics |
 | MessagePack | `MsgPack` | `fmt-binary` | Streaming multi-doc, ext types, timestamps |
 
-*(The 20 families correspond to the 17 rows above, grouping CSV/TSV, XLSX/ODS, and the 5 JSON variants into 23 `FormatId` discriminants.)*
+*(The 17 format groups above map 1-to-1 to the 17 format directories under `src/formats/` and encompass all 23 `FormatId` discriminants.)*
 
 ### 6. IR, query frontends, and execution engine (`src/ir`, `src/lang`, `src/engine`)
 

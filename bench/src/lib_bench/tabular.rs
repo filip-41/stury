@@ -57,7 +57,7 @@ fn sum_i64_col(batches: &[VectorBatch<'_>], col: usize) -> (u64, i64) {
 pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, String> {
     let mut cases = Vec::new();
     let stury_ver = stury::VERSION;
-    let pool = ThreadPoolExecutor::new(0);
+    let pool = ThreadPoolExecutor::available();
 
     // 1. CSV scan & sum (1t and parallel) vs `csv` crate
     let csv_bytes =
@@ -1081,21 +1081,35 @@ fn build_arrow_complex_10k() -> (ArrowSchema, VectorBatch<'static>) {
 }
 
 fn hash_sql_rows(rows: &[Vec<ScalarValue>]) -> u64 {
-    let mut h = rows.len() as u64;
+    // Order-independent multiset digest so parallel SQL queries without an outer ORDER BY
+    // match single-threaded runs while still detecting any value or row-count difference.
+    let mut sum = 0u64;
+    let mut xor = 0u64;
     for r in rows {
+        let mut rh = 0x517C_C1B7_2722_0A95u64;
         for v in r {
-            h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(match v {
+            let vh = match v {
                 ScalarValue::Null => 1,
                 ScalarValue::Bool(b) => u64::from(*b) + 2,
-                ScalarValue::Int64(n) => *n as u64,
-                ScalarValue::UInt64(n) => *n,
+                ScalarValue::Int64(n) => (*n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                ScalarValue::UInt64(n) => n.wrapping_mul(0xBF58_476D_1CE4_E5B9),
                 ScalarValue::Float64(f) => f.to_bits(),
                 ScalarValue::Utf8(s) => {
-                    s.len() as u64 ^ s.bytes().fold(0u64, |a, b| a.wrapping_add(u64::from(b)))
+                    let mut sh = s.len() as u64;
+                    for &b in s.as_bytes() {
+                        sh = sh.wrapping_mul(0x1000_0000_01B3).wrapping_add(u64::from(b));
+                    }
+                    sh
                 }
                 other => format!("{other:?}").len() as u64,
-            });
+            };
+            rh = rh.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ vh.rotate_left(17);
         }
+        rh ^= rh >> 30;
+        rh = rh.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        rh ^= rh >> 27;
+        sum = sum.wrapping_add(rh);
+        xor ^= rh;
     }
-    h
+    sum ^ xor.rotate_left(31) ^ ((rows.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
 }
