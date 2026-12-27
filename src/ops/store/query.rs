@@ -4,11 +4,13 @@
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use crate::engine::{DynMorselSource, EngineError};
 use crate::formats::sty::stats::stat_flags;
@@ -19,7 +21,7 @@ use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, CmpOp, ColumnPredicate, ColumnStats, DynMorselCursor, DynamicFilter,
     DynamicFilterSlot, IndexStats, LogicalType, MorselSource, OwnedBatch, PredicateOp, ScalarValue,
     ScanPredicate, SelectivityGate, TableStats, VectorBatch, apply_dynamic_filters_to_batch,
-    eval_column_predicate,
+    apply_scan_predicates,
 };
 use crate::model::sketches::UltraLogLog;
 use crate::model::{SourceError, SourceErrorKind};
@@ -31,6 +33,7 @@ use crate::ops::query::{
 use super::db::{DbEngine, ReadTx, SearchFilterOp, bitmap_get, set_bitmap_bit};
 use super::manifest::StySegmentMeta;
 use super::sidx::{CandidateDocs, SearchOptions, TrigramQuery};
+use super::wire::encode_pk_scalar;
 use super::{CommitSeq, DbError, IndexDef, IndexId, IndexKind, TableDef, ensure};
 
 fn db_err_to_engine(err: DbError) -> EngineError {
@@ -80,18 +83,6 @@ fn resolve_projection(
         )
     }));
     Ok((cols, schema))
-}
-
-fn rescale_decimal_exact(v: i128, src_scale: i8, dst_scale: i8) -> Option<i128> {
-    let diff = i32::from(dst_scale) - i32::from(src_scale);
-    if diff == 0 || v == 0 {
-        Some(v)
-    } else if diff > 0 {
-        10i128.checked_pow(diff as u32)?.checked_mul(v)
-    } else {
-        let f = 10i128.checked_pow((-diff) as u32)?;
-        (v % f == 0).then_some(v / f)
-    }
 }
 
 fn scalar_as_i128(v: &ScalarValue) -> Option<i128> {
@@ -150,11 +141,7 @@ fn coerce_pk_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarVal
                 } => (value, ss),
                 _ => (scalar_as_i128(v)?, 0),
             };
-            Some(SV::Decimal128 {
-                value: rescale_decimal_exact(raw, ss, *scale)?,
-                precision: *precision,
-                scale: *scale,
-            })
+            super::rescale_decimal(raw, ss, *precision, *scale)
         }
         (LT::Int32 | LT::Int64 | LT::UInt64, SV::Int32(_) | SV::Int64(_) | SV::UInt64(_)) => {
             let v = scalar_as_i128(val)?;
@@ -179,18 +166,6 @@ fn rows_to_batches(
         .map(|c| c.logical_type.clone())
         .collect();
     super::db::rows_to_batches(rows, &tys).map_err(db_err_to_engine)
-}
-
-fn apply_predicates(preds: &[ScanPredicate], out: &mut VectorBatch<'_>, sel: &mut Vec<u32>) {
-    for sp in preds {
-        if let Some(col) = out.columns.get(sp.col) {
-            eval_column_predicate(col, &sp.op, out.sel.as_deref(), out.raw_len, sel);
-            out.apply_selection(sel.clone());
-            if out.is_empty() {
-                break;
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -324,7 +299,7 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
                     out.apply_selection(st.sel.clone());
                 }
             }
-            apply_predicates(&self.predicates, out, &mut st.sel);
+            apply_scan_predicates(&self.predicates, out, &mut st.sel);
             if out.is_empty() {
                 continue;
             }
@@ -347,7 +322,7 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
                             &mut st.dyn_gates,
                         );
                     } else if let Some(ref pred) = st.dyn_pred {
-                        apply_predicates(pred.predicates(), out, &mut st.sel);
+                        apply_scan_predicates(pred.predicates(), out, &mut st.sel);
                     }
                 }
                 if out.is_empty() {
@@ -473,11 +448,12 @@ impl DbTableSource {
             .collect();
 
         // Derive CleanMode strictly from immutable `tx.view` snapshot state (never live status).
-        let (has_mem, has_vlogs, live_rows_est) = tx.table_clean_info(def.table_id);
+        let (has_mem, has_vlogs, seq_matches, live_rows_est) = tx.table_clean_info(def.table_id);
         let read_seq = tx.read_seq();
-        let clean_mode = if !has_mem && !has_vlogs && segments.is_empty() {
+        let clean_mode = if seq_matches && !has_mem && !has_vlogs && segments.is_empty() {
             CleanMode::ExactEmpty
-        } else if !has_mem
+        } else if seq_matches
+            && !has_mem
             && !has_vlogs
             && segments.len() == 1
             && segments[0].meta_entry.max_seq <= read_seq
@@ -545,54 +521,356 @@ impl DbTableSource {
     pub const fn table_def(&self) -> &TableDef {
         &self.def
     }
+}
 
-    fn extract_cols_lookup(
+fn col_is_pk_sql_order_safe(ty: &LogicalType) -> bool {
+    matches!(
+        ty.unwrap_dict(),
+        LogicalType::Bool
+            | LogicalType::Int32
+            | LogicalType::Int64
+            | LogicalType::UInt64
+            | LogicalType::Date32
+            | LogicalType::Timestamp64 { .. }
+            | LogicalType::Decimal { .. }
+            | LogicalType::Utf8
+            | LogicalType::Binary
+    )
+}
+
+fn encode_scalar_cmp_bytes(val: &ScalarValue) -> Option<Vec<u8>> {
+    let mut b = Vec::new();
+    encode_pk_scalar(val, &mut b).ok()?;
+    Some(b)
+}
+
+type BoundPair = (Option<(ScalarValue, bool)>, Option<(ScalarValue, bool)>);
+
+fn tighten_lower(
+    slot: &mut Option<(ScalarValue, bool)>,
+    cand: ScalarValue,
+    inc: bool,
+) -> Option<()> {
+    let cb = encode_scalar_cmp_bytes(&cand)?;
+    match slot {
+        None => *slot = Some((cand, inc)),
+        Some((cur, cur_inc)) => {
+            let cur_b = encode_scalar_cmp_bytes(cur)?;
+            match cb.cmp(&cur_b) {
+                core::cmp::Ordering::Greater => *slot = Some((cand, inc)),
+                core::cmp::Ordering::Equal => *cur_inc = *cur_inc && inc,
+                core::cmp::Ordering::Less => {}
+            }
+        }
+    }
+    Some(())
+}
+
+fn tighten_upper(
+    slot: &mut Option<(ScalarValue, bool)>,
+    cand: ScalarValue,
+    inc: bool,
+) -> Option<()> {
+    let cb = encode_scalar_cmp_bytes(&cand)?;
+    match slot {
+        None => *slot = Some((cand, inc)),
+        Some((cur, cur_inc)) => {
+            let cur_b = encode_scalar_cmp_bytes(cur)?;
+            match cb.cmp(&cur_b) {
+                core::cmp::Ordering::Less => *slot = Some((cand, inc)),
+                core::cmp::Ordering::Equal => *cur_inc = *cur_inc && inc,
+                core::cmp::Ordering::Greater => {}
+            }
+        }
+    }
+    Some(())
+}
+
+fn is_contradictory_bounds(pair: &BoundPair) -> bool {
+    let (Some((lo, lo_inc)), Some((hi, hi_inc))) = pair else {
+        return false;
+    };
+    let (Some(lb), Some(hb)) = (encode_scalar_cmp_bytes(lo), encode_scalar_cmp_bytes(hi)) else {
+        return false;
+    };
+    lb > hb || (lb == hb && (!*lo_inc || !*hi_inc))
+}
+
+fn is_exact_eq_bound(pair: &BoundPair) -> Option<ScalarValue> {
+    let (Some((lo, true)), Some((hi, true))) = pair else {
+        return None;
+    };
+    let (Some(lb), Some(hb)) = (encode_scalar_cmp_bytes(lo), encode_scalar_cmp_bytes(hi)) else {
+        return None;
+    };
+    (lb == hb).then(|| lo.clone())
+}
+
+enum IndexAccessPlan<'a> {
+    Empty,
+    Exact {
+        idx_name: Option<&'a str>,
+        vals: Vec<ScalarValue>,
+    },
+    InList {
+        idx_name: Option<&'a str>,
+        vals: Vec<Vec<ScalarValue>>,
+    },
+    Range {
+        idx_name: Option<&'a str>,
+        lo: Bound<Vec<ScalarValue>>,
+        hi: Bound<Vec<ScalarValue>>,
+        is_prefix_eq: bool,
+    },
+}
+
+fn plan_for_key_cols<'a>(
+    idx_name: Option<&'a str>,
+    is_pk: bool,
+    is_unique: bool,
+    cols: &[usize],
+    bounds: &BTreeMap<usize, BoundPair>,
+) -> Option<((u8, usize, bool, u8), IndexAccessPlan<'a>)> {
+    if cols.is_empty() {
+        return None;
+    }
+    let tier_rank = if is_pk {
+        2u8
+    } else if is_unique {
+        1u8
+    } else {
+        0u8
+    };
+    let mut eq_vals = Vec::new();
+    for &ci in cols {
+        let Some(pair) = bounds.get(&ci) else {
+            break;
+        };
+        if let Some(ev) = is_exact_eq_bound(pair) {
+            eq_vals.push(ev);
+        } else {
+            break;
+        }
+    }
+    if eq_vals.len() == cols.len() {
+        return Some((
+            (5, cols.len(), true, tier_rank),
+            IndexAccessPlan::Exact {
+                idx_name,
+                vals: eq_vals,
+            },
+        ));
+    }
+    let next_col = cols[eq_vals.len()];
+    if let Some((lo_opt, hi_opt)) = bounds.get(&next_col)
+        && (lo_opt.is_some() || hi_opt.is_some())
+    {
+        let lo = match lo_opt {
+            Some((v, inc)) => {
+                let mut k = eq_vals.clone();
+                k.push(v.clone());
+                if *inc {
+                    Bound::Included(k)
+                } else {
+                    Bound::Excluded(k)
+                }
+            }
+            None if !eq_vals.is_empty() => Bound::Included(eq_vals.clone()),
+            None => Bound::Unbounded,
+        };
+        let hi = match hi_opt {
+            Some((v, inc)) => {
+                let mut k = eq_vals.clone();
+                k.push(v.clone());
+                if *inc {
+                    Bound::Included(k)
+                } else {
+                    Bound::Excluded(k)
+                }
+            }
+            None if !eq_vals.is_empty() => Bound::Included(eq_vals.clone()),
+            None => Bound::Unbounded,
+        };
+        let bounded_both = lo_opt.is_some() && hi_opt.is_some();
+        return Some((
+            (2, eq_vals.len() + 1, bounded_both, tier_rank),
+            IndexAccessPlan::Range {
+                idx_name,
+                lo,
+                hi,
+                is_prefix_eq: false,
+            },
+        ));
+    }
+    if !eq_vals.is_empty() {
+        let n = eq_vals.len();
+        return Some((
+            (3, n, true, tier_rank),
+            IndexAccessPlan::Range {
+                idx_name,
+                lo: Bound::Included(eq_vals.clone()),
+                hi: Bound::Included(eq_vals),
+                is_prefix_eq: true,
+            },
+        ));
+    }
+    None
+}
+
+impl DbTableSource {
+    fn extract_bound_map(
         &self,
-        cols: &[usize],
         proj: Option<&[usize]>,
         preds: &[ScanPredicate],
         hint: Option<&ScanHint>,
-    ) -> Option<Vec<ScalarValue>> {
-        (!cols.is_empty()).then_some(())?;
-        cols.iter()
-            .map(|&ci| {
-                let ty = &self.def.columns[ci].logical_type;
-                hint.and_then(|h| h.point_lookup.as_ref())
-                    .filter(|(hc, _)| *hc == ci)
-                    .and_then(|(_, hv)| coerce_pk_scalar(hv, ty))
-                    .or_else(|| {
-                        preds.iter().find_map(|sp| {
-                            let orig = proj.map_or(Some(sp.col), |p| p.get(sp.col).copied());
-                            match &sp.op {
-                                PredicateOp::Cmp(CmpOp::Eq, v) if orig == Some(ci) => {
-                                    coerce_pk_scalar(v, ty)
-                                }
-                                _ => None,
-                            }
-                        })
-                    })
-            })
-            .collect()
+    ) -> (BTreeMap<usize, BoundPair>, bool) {
+        let mut map = BTreeMap::<usize, BoundPair>::new();
+        let mut empty = false;
+        let mut add_bound = |is_lo: bool, ci: usize, v: &ScalarValue, inc: bool| {
+            let Some(col) = self.def.columns.get(ci) else {
+                return;
+            };
+            if let Some(cv) = coerce_pk_scalar(v, &col.logical_type) {
+                let entry = map.entry(ci).or_default();
+                let _ = if is_lo {
+                    tighten_lower(&mut entry.0, cv, inc)
+                } else {
+                    tighten_upper(&mut entry.1, cv, inc)
+                };
+                if is_contradictory_bounds(entry) {
+                    empty = true;
+                }
+            }
+        };
+        if let Some(h) = hint {
+            if let Some((hc, hv)) = h.point_lookup.as_ref() {
+                add_bound(true, *hc, hv, true);
+                add_bound(false, *hc, hv, true);
+            }
+            for (ci, lo, hi) in &h.range_bounds {
+                if let Some((lv, li)) = lo {
+                    add_bound(true, *ci, lv, *li);
+                }
+                if let Some((hv, hi_i)) = hi {
+                    add_bound(false, *ci, hv, *hi_i);
+                }
+            }
+        }
+        for sp in preds {
+            let Some(orig) = proj.map_or(Some(sp.col), |p| p.get(sp.col).copied()) else {
+                continue;
+            };
+            match &sp.op {
+                PredicateOp::Cmp(CmpOp::Eq, v) => {
+                    add_bound(true, orig, v, true);
+                    add_bound(false, orig, v, true);
+                }
+                PredicateOp::Cmp(CmpOp::Gt, v) => add_bound(true, orig, v, false),
+                PredicateOp::Cmp(CmpOp::Ge, v) => add_bound(true, orig, v, true),
+                PredicateOp::Cmp(CmpOp::Lt, v) => add_bound(false, orig, v, false),
+                PredicateOp::Cmp(CmpOp::Le, v) => add_bound(false, orig, v, true),
+                PredicateOp::Between {
+                    lo,
+                    hi,
+                    lo_inclusive,
+                    hi_inclusive,
+                } => {
+                    add_bound(true, orig, lo, *lo_inclusive);
+                    add_bound(false, orig, hi, *hi_inclusive);
+                }
+                _ => {}
+            }
+        }
+        (map, empty)
     }
 
-    fn extract_sec_index_lookup(
-        &self,
+    fn single_col_index(&self, key_col: usize) -> Option<(Option<&str>, u8)> {
+        if self.def.pk_cols == [key_col] {
+            return Some((None, 2));
+        }
+        self.indexes
+            .iter()
+            .filter(|i| {
+                matches!(i.kind, IndexKind::Unique | IndexKind::Secondary) && i.cols == [key_col]
+            })
+            .min_by_key(|i| u8::from(i.kind != IndexKind::Unique))
+            .map(|i| (Some(i.name.as_str()), u8::from(i.kind == IndexKind::Unique)))
+    }
+
+    fn choose_index_plan<'a>(
+        &'a self,
         proj: Option<&[usize]>,
         preds: &[ScanPredicate],
         hint: Option<&ScanHint>,
-    ) -> Option<(&str, Vec<ScalarValue>)> {
-        self.indexes
-            .iter()
-            .filter(|i| matches!(i.kind, IndexKind::Unique | IndexKind::Secondary))
-            .filter_map(|i| {
-                let vals = self.extract_cols_lookup(&i.cols, proj, preds, hint)?;
-                Some((
-                    (i.kind == IndexKind::Unique, i.cols.len()),
-                    (i.name.as_str(), vals),
-                ))
-            })
-            .max_by_key(|(p, _)| *p)
-            .map(|(_, r)| r)
+    ) -> Option<IndexAccessPlan<'a>> {
+        let (bounds, empty) = self.extract_bound_map(proj, preds, hint);
+        if empty {
+            return Some(IndexAccessPlan::Empty);
+        }
+        let mut best: Option<((u8, usize, bool, u8), IndexAccessPlan<'a>)> = None;
+        let mut consider = |cand: ((u8, usize, bool, u8), IndexAccessPlan<'a>)| {
+            if best.as_ref().is_none_or(|(p, _)| cand.0 > *p) {
+                best = Some(cand);
+            }
+        };
+        if let Some(c) = plan_for_key_cols(None, true, true, &self.def.pk_cols, &bounds) {
+            consider(c);
+        }
+        for idx in &self.indexes {
+            if !matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary) {
+                continue;
+            }
+            if let Some(c) = plan_for_key_cols(
+                Some(idx.name.as_str()),
+                false,
+                idx.kind == IndexKind::Unique,
+                &idx.cols,
+                &bounds,
+            ) {
+                consider(c);
+            }
+        }
+        if let Some((in_col, raw_vals)) = hint.and_then(|h| h.in_list.as_ref())
+            && let Some((idx_name, tier_rank)) = self.single_col_index(*in_col)
+        {
+            if raw_vals.is_empty() {
+                return Some(IndexAccessPlan::Empty);
+            }
+            if let Some(coerced) = self.dedup_coerce_keys(*in_col, raw_vals) {
+                if coerced.is_empty() {
+                    return Some(IndexAccessPlan::Empty);
+                }
+                consider((
+                    (4, 1, true, tier_rank),
+                    IndexAccessPlan::InList {
+                        idx_name,
+                        vals: coerced,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    fn dedup_coerce_keys(
+        &self,
+        key_col: usize,
+        keys: &[ScalarValue],
+    ) -> Option<Vec<Vec<ScalarValue>>> {
+        let ty = &self.def.columns[key_col].logical_type;
+        let mut seen = BTreeSet::<Vec<u8>>::new();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if k.is_null_or_absent() || matches!(k, ScalarValue::Float64(f) if f.is_nan()) {
+                continue;
+            }
+            let cv = coerce_pk_scalar(k, ty)?;
+            let enc = encode_scalar_cmp_bytes(&cv)?;
+            if seen.insert(enc) {
+                out.push(vec![cv]);
+            }
+        }
+        Some(out)
     }
 
     fn fetch_lookup_batches(
@@ -670,7 +948,12 @@ impl DbTableSource {
         if proj_cols.is_empty()
             && predicates.is_empty()
             && dynamic_filter.is_none()
-            && hint.is_none_or(|h| h.point_lookup.is_none() && h.text_hints.is_empty())
+            && hint.is_none_or(|h| {
+                h.point_lookup.is_none()
+                    && h.range_bounds.is_empty()
+                    && h.in_list.is_none()
+                    && h.text_hints.is_empty()
+            })
         {
             let total = match self.exact_row_count() {
                 Some(rc) => rc,
@@ -684,20 +967,111 @@ impl DbTableSource {
                 .map_or(total, |l| total.min(l as u64));
             return Ok(Box::new(RowCountMorselSource::new("dbsty", rows)));
         }
-        let lookup = self
-            .extract_cols_lookup(&self.def.pk_cols, projection, predicates, hint)
-            .map(|v| (None, v))
-            .or_else(|| {
-                self.extract_sec_index_lookup(projection, predicates, hint)
-                    .map(|(n, v)| (Some(n), v))
-            });
-        let text_filters = if lookup.is_none() {
+        let idx_plan = self.choose_index_plan(projection, predicates, hint);
+        if matches!(idx_plan, Some(IndexAccessPlan::Empty)) {
+            return empty_source(out_schema, budget, exec, cancel);
+        }
+        let text_filters = if idx_plan.is_none() {
             self.extract_text_filters(hint)
         } else {
             Vec::new()
         };
+        let has_hint_filter = hint.is_some_and(|h| {
+            h.point_lookup.is_some()
+                || !h.range_bounds.is_empty()
+                || h.in_list.is_some()
+                || !h.text_hints.is_empty()
+        });
+        let stream_limit = if predicates.is_empty() && dynamic_filter.is_none() && !has_hint_filter
+        {
+            hint.and_then(|h| h.limit)
+        } else {
+            None
+        };
+        if let Some(plan) = idx_plan {
+            let prefer_sty = matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
+                && !predicates.is_empty()
+                && hint.is_none_or(|h| h.limit.is_none())
+                && matches!(
+                    &plan,
+                    IndexAccessPlan::Range {
+                        is_prefix_eq: false,
+                        ..
+                    }
+                );
+            if !prefer_sty {
+                match plan {
+                    IndexAccessPlan::Empty => {
+                        return empty_source(out_schema, budget, exec, cancel);
+                    }
+                    IndexAccessPlan::Exact { idx_name, vals } => {
+                        let batches =
+                            self.fetch_lookup_batches(idx_name, &vals, &proj_cols, &out_schema)?;
+                        return BatchTableSource::new(out_schema, batches).open_source(
+                            None,
+                            predicates,
+                            dynamic_filter,
+                            budget,
+                            exec,
+                            cancel,
+                        );
+                    }
+                    IndexAccessPlan::InList { idx_name, vals } => {
+                        let batches = match idx_name {
+                            None => self
+                                .tx
+                                .lookup_pk_batch(&self.def.name, &vals, &proj_cols, cancel)
+                                .map_err(db_err_to_engine)?,
+                            Some(name) => self
+                                .tx
+                                .lookup_index_batch(&self.def.name, name, &vals, &proj_cols, cancel)
+                                .map_err(db_err_to_engine)?,
+                        };
+                        return BatchTableSource::new(out_schema, batches).open_source(
+                            None,
+                            predicates,
+                            dynamic_filter,
+                            budget,
+                            exec,
+                            cancel,
+                        );
+                    }
+                    IndexAccessPlan::Range {
+                        idx_name, lo, hi, ..
+                    } => {
+                        let lo_ref = lo.as_ref().map(Vec::as_slice);
+                        let hi_ref = hi.as_ref().map(Vec::as_slice);
+                        let stream = match idx_name {
+                            None => self.tx.open_pk_range_stream(
+                                &self.def.name,
+                                lo_ref,
+                                hi_ref,
+                                &proj_cols,
+                                predicates.to_vec(),
+                                dynamic_filter,
+                                stream_limit,
+                            ),
+                            Some(name) => self.tx.open_index_range_stream(
+                                &self.def.name,
+                                name,
+                                lo_ref,
+                                hi_ref,
+                                &proj_cols,
+                                predicates.to_vec(),
+                                dynamic_filter,
+                                stream_limit,
+                            ),
+                        }
+                        .map_err(db_err_to_engine)?;
+                        return match stream {
+                            Some(s) => Ok(Box::new(s)),
+                            None => empty_source(out_schema, budget, exec, cancel),
+                        };
+                    }
+                }
+            }
+        }
         if matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
-            && lookup.is_none()
             && let Some(seg) = self.segments.first()
         {
             if !text_filters.is_empty() {
@@ -739,8 +1113,7 @@ impl DbTableSource {
                 dynamic_filter,
             )?));
         }
-        if self.clean_mode == CleanMode::StyWithDelta && lookup.is_none() && text_filters.is_empty()
-        {
+        if self.clean_mode == CleanMode::StyWithDelta && text_filters.is_empty() {
             let mut plan = self
                 .tx
                 .collect_sty_delta(self.def.table_id, cancel)
@@ -803,29 +1176,39 @@ impl DbTableSource {
                 _ => Ok(Box::new(ConcatMorselSource::new(&out_schema, sources))),
             };
         }
-        let (batches, preds, dyn_f) = if self.clean_mode == CleanMode::ExactEmpty {
-            (Vec::new(), &[][..], None)
-        } else if let Some((idx, vals)) = lookup {
-            (
-                self.fetch_lookup_batches(idx, &vals, &proj_cols, &out_schema)?,
-                predicates,
-                dynamic_filter,
-            )
-        } else if !text_filters.is_empty() {
+        if self.clean_mode == CleanMode::ExactEmpty {
+            return empty_source(out_schema, budget, exec, cancel);
+        }
+        if !text_filters.is_empty() {
             let b = self
                 .tx
                 .scan_table_text_prefiltered(&self.def.name, &proj_cols, &text_filters, cancel)
                 .map_err(db_err_to_engine)?;
-            (b, predicates, dynamic_filter)
-        } else {
-            let b = self
-                .tx
-                .scan_table(&self.def.name, projection, cancel)
-                .map_err(db_err_to_engine)?;
-            (b, predicates, dynamic_filter)
-        };
-        BatchTableSource::new(out_schema, batches)
-            .open_source(None, preds, dyn_f, budget, exec, cancel)
+            return BatchTableSource::new(out_schema, b).open_source(
+                None,
+                predicates,
+                dynamic_filter,
+                budget,
+                exec,
+                cancel,
+            );
+        }
+        let stream = self
+            .tx
+            .open_pk_range_stream(
+                &self.def.name,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                &proj_cols,
+                predicates.to_vec(),
+                dynamic_filter,
+                stream_limit,
+            )
+            .map_err(db_err_to_engine)?;
+        match stream {
+            Some(s) => Ok(Box::new(s)),
+            None => empty_source(out_schema, budget, exec, cancel),
+        }
     }
 }
 
@@ -892,7 +1275,84 @@ impl RowLookup for DbTableSource {
             .map_err(db_err_to_engine)?;
         let (mut out, mut sel) = (Vec::new(), Vec::new());
         for mut b in batches {
-            apply_predicates(&pred, &mut b, &mut sel);
+            apply_scan_predicates(&pred, &mut b, &mut sel);
+            if !b.is_empty() {
+                if extra_col {
+                    b.columns.pop();
+                }
+                out.push(b);
+            }
+        }
+        Ok(out)
+    }
+
+    fn lookup_batch(
+        &self,
+        key_col: usize,
+        keys: &[ScalarValue],
+        projection: Option<&[usize]>,
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        if key_col >= self.def.columns.len() {
+            return Err(EngineError::ColumnOutOfBounds {
+                index: key_col,
+                num_columns: self.def.columns.len(),
+            });
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (proj_cols, _out_schema) = resolve_projection(&self.def, projection)?;
+        if let Some((idx_name, _)) = self.single_col_index(key_col)
+            && let Some(coerced) = self.dedup_coerce_keys(key_col, keys)
+        {
+            if coerced.is_empty() {
+                return Ok(Vec::new());
+            }
+            return match idx_name {
+                None => self
+                    .tx
+                    .lookup_pk_batch(&self.def.name, &coerced, &proj_cols, cancel)
+                    .map_err(db_err_to_engine),
+                Some(name) => self
+                    .tx
+                    .lookup_index_batch(&self.def.name, name, &coerced, &proj_cols, cancel)
+                    .map_err(db_err_to_engine),
+            };
+        }
+        let mut scan_cols = proj_cols.clone();
+        let pred_pos = scan_cols
+            .iter()
+            .position(|&c| c == key_col)
+            .unwrap_or_else(|| {
+                scan_cols.push(key_col);
+                scan_cols.len() - 1
+            });
+        let extra_col = scan_cols.len() > proj_cols.len();
+        let valid_keys: Vec<ScalarValue> = keys
+            .iter()
+            .filter(|k| {
+                !k.is_null_or_absent() && !matches!(k, ScalarValue::Float64(f) if f.is_nan())
+            })
+            .cloned()
+            .collect();
+        if valid_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pred = [ScanPredicate {
+            col: pred_pos,
+            op: PredicateOp::InList(valid_keys),
+        }];
+        let batches = self
+            .tx
+            .scan_table(&self.def.name, Some(&scan_cols), cancel)
+            .map_err(db_err_to_engine)?;
+        let (mut out, mut sel) = (Vec::new(), Vec::new());
+        for mut b in batches {
+            apply_scan_predicates(&pred, &mut b, &mut sel);
             if !b.is_empty() {
                 if extra_col {
                     b.columns.pop();
@@ -1017,13 +1477,11 @@ impl ReadTx {
     }
 }
 
-/// Attaches every visible catalog table in `db` to `engine` by name, pinning a single shared
-/// Snapshot Isolation [`ReadTx`] across all attached tables.
-pub fn attach_db_tables(
+/// Attaches every catalog table visible at `tx`'s snapshot to `engine` by name.
+pub fn attach_read_tx_tables(
     mut engine: QueryEngine,
-    db: Arc<DbEngine>,
+    tx: Arc<ReadTx>,
 ) -> Result<QueryEngine, DbError> {
-    let tx = Arc::new(db.begin_read()?);
     let tables = tx.tables();
     let single = tables.len() == 1;
     for def in tables {
@@ -1035,6 +1493,13 @@ pub fn attach_db_tables(
         engine = engine.with_table(&def.name, src);
     }
     Ok(engine)
+}
+
+/// Attaches every visible catalog table in `db` to `engine` by name, pinning a single shared
+/// Snapshot Isolation [`ReadTx`] across all attached tables.
+pub fn attach_db_tables(engine: QueryEngine, db: Arc<DbEngine>) -> Result<QueryEngine, DbError> {
+    let tx = Arc::new(db.begin_read()?);
+    attach_read_tx_tables(engine, tx)
 }
 
 fn aggregate_table_stats(
@@ -1054,22 +1519,60 @@ fn aggregate_table_stats(
             unique: i.kind == IndexKind::Unique,
         })
         .collect();
-    if mode == CleanMode::ExactEmpty || (segments.is_empty() && !indexes.is_empty()) {
+    let clean_single = matches!(mode, CleanMode::SingleCleanSty(_));
+    let pk_types_safe = !def.pk_cols.is_empty()
+        && def
+            .pk_cols
+            .iter()
+            .all(|&ci| col_is_pk_sql_order_safe(&def.columns[ci].logical_type));
+    let sorted_prefix = match mode {
+        CleanMode::SingleCleanSty(_)
+            if pk_types_safe
+                && segments.len() == 1
+                && segments[0].sty_meta.is_sorted_by_pk()
+                && segments[0].sty_meta.stripe_count() == 1
+                && def.pk_cols.iter().all(|&ci| {
+                    !def.columns[ci].nullable
+                        || segments[0]
+                            .sty_meta
+                            .column_zone_map(ci)
+                            .is_some_and(|zm| zm.null_count == 0)
+                }) =>
+        {
+            def.pk_cols.clone()
+        }
+        CleanMode::MvccMerged
+            if pk_types_safe && def.pk_cols.iter().all(|&ci| !def.columns[ci].nullable) =>
+        {
+            def.pk_cols.clone()
+        }
+        _ => Vec::new(),
+    };
+    if mode == CleanMode::ExactEmpty
+        || (segments.is_empty() && (!indexes.is_empty() || !sorted_prefix.is_empty()))
+    {
+        let columns = def
+            .columns
+            .iter()
+            .map(|col| ColumnStats {
+                null_count: (!col.nullable).then_some(0),
+                ..ColumnStats::default()
+            })
+            .collect();
         return Some(TableStats {
             row_count: if mode == CleanMode::ExactEmpty {
                 0
             } else {
                 live_rows_est
             },
-            columns: vec![ColumnStats::default(); def.columns.len()],
+            columns,
+            sorted_prefix,
             indexes,
-            ..TableStats::default()
         });
     }
     if segments.is_empty() {
         return None;
     }
-    let clean_single = matches!(mode, CleanMode::SingleCleanSty(_));
     let columns = def
         .columns
         .iter()
@@ -1081,7 +1584,7 @@ fn aggregate_table_stats(
                         .to_min_max_scalars(&col.logical_type, segments[0].sty_meta.string_pool());
                     (lo, hi, Some(zm.null_count))
                 } else {
-                    (None, None, None)
+                    (None, None, (!col.nullable).then_some(0))
                 };
             let (mut merged_ull, mut exact_single, mut est_max) =
                 (None::<UltraLogLog>, None, None::<u64>);
@@ -1119,8 +1622,8 @@ fn aggregate_table_stats(
             _ => seg_rows,
         },
         columns,
+        sorted_prefix,
         indexes,
-        ..TableStats::default()
     })
 }
 
@@ -1882,5 +2385,1000 @@ mod tests {
             rtx2.search_source("sc", "ok_sc", "hello", &SearchOptions::default()),
             Err(DbError::InvalidArgument(_))
         ));
+    }
+
+    fn run_sql_pair(
+        db: &Arc<DbEngine>,
+        unindexed: &QueryEngine,
+        sql: &str,
+    ) -> (Vec<Vec<ScalarValue>>, Vec<Vec<ScalarValue>>) {
+        let indexed = attach_db_tables(QueryEngine::new(), Arc::clone(db)).unwrap();
+        let got = indexed.query_sql_serial(sql).unwrap().rows();
+        let exp = unindexed.query_sql_serial(sql).unwrap().rows();
+        assert_eq!(got, exp, "differential mismatch for SQL: {sql}");
+        (got, exp)
+    }
+
+    fn build_unindexed_engine(db: &Arc<DbEngine>) -> QueryEngine {
+        let rtx = db.begin_read().unwrap();
+        let mut qe = QueryEngine::new();
+        for def in rtx.tables() {
+            let schema = TableSchema::from_pairs(
+                def.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.logical_type.clone())),
+            );
+            let batches = rtx.scan_table(&def.name, None, &NeverCancel).unwrap();
+            qe = qe.with_table(
+                &def.name,
+                Arc::new(BatchTableSource::new(schema, batches)) as Arc<dyn TableSource>,
+            );
+        }
+        qe
+    }
+
+    #[test]
+    fn composite_pk_and_secondary_index_range_prefix_in_differential() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "events",
+            vec![
+                ColumnSpec {
+                    name: String::from("tenant"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("seq"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("tag"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                },
+                ColumnSpec {
+                    name: String::from("score"),
+                    logical_type: LogicalType::Int64,
+                    nullable: true,
+                },
+            ],
+            vec![0, 1],
+        )
+        .unwrap();
+        w.create_index("events", "idx_tag_score", vec![2, 3], IndexKind::Secondary)
+            .unwrap();
+        w.create_index("events", "idx_score", vec![3], IndexKind::Secondary)
+            .unwrap();
+        for t in 1..=3i64 {
+            for s in 1..=6i64 {
+                let tag = match (t + s) % 4 {
+                    0 => None,
+                    1 => Some("a"),
+                    2 => Some("b"),
+                    _ => Some("c"),
+                };
+                let score = if s == 6 { None } else { Some(s * 10 + t) };
+                w.put(
+                    "events",
+                    vec![
+                        ScalarValue::Int64(t),
+                        ScalarValue::Int64(s),
+                        tag.map_or(ScalarValue::Null, |x| ScalarValue::Utf8(String::from(x))),
+                        score.map_or(ScalarValue::Null, ScalarValue::Int64),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        w.commit().unwrap();
+
+        let queries = [
+            "SELECT tenant, seq FROM events WHERE tenant = 2 ORDER BY tenant, seq",
+            "SELECT tenant, seq FROM events WHERE tenant = 2 AND seq > 2 AND seq <= 5 ORDER BY tenant, seq",
+            "SELECT tenant, seq FROM events WHERE tenant = 2 AND seq BETWEEN 2 AND 4 ORDER BY tenant, seq",
+            "SELECT tenant, seq FROM events WHERE tenant >= 2 AND tenant < 3 ORDER BY tenant, seq",
+            "SELECT tenant, seq FROM events WHERE tenant > 3 ORDER BY tenant, seq",
+            "SELECT tenant, seq FROM events WHERE tenant = 2 AND seq > 5 AND seq < 3 ORDER BY tenant, seq",
+            "SELECT tenant, seq, tag FROM events WHERE tag = 'b' ORDER BY tenant, seq",
+            "SELECT tenant, seq, score FROM events WHERE tag = 'b' AND score >= 30 AND score < 55 ORDER BY tenant, seq",
+            "SELECT tenant, seq, score FROM events WHERE score < 35 ORDER BY tenant, seq",
+            "SELECT tenant, seq, score FROM events WHERE score BETWEEN 20 AND 40 ORDER BY tenant, seq",
+            "SELECT tenant, seq, score FROM events WHERE score IN (11, 22, 33, 999) ORDER BY tenant, seq",
+            "SELECT tenant, seq, score FROM events WHERE score IN (11, 11, NULL) ORDER BY tenant, seq",
+            "SELECT tenant, seq FROM events WHERE tenant = 1 AND seq IN (1, 3, 5) ORDER BY tenant, seq",
+            "SELECT tenant, seq FROM events ORDER BY tenant, seq LIMIT 5",
+            "SELECT tenant, seq FROM events ORDER BY tenant, seq LIMIT 10",
+            "SELECT tenant, seq FROM events ORDER BY tenant DESC, seq DESC LIMIT 5",
+        ];
+
+        for flushed in [false, true] {
+            if flushed {
+                db.flush_and_checkpoint().unwrap();
+            }
+            let unidx = build_unindexed_engine(&db);
+            for sql in queries {
+                run_sql_pair(&db, &unidx, sql);
+            }
+
+            // Direct ReadTx::scan_pk_range & scan_index_range boundary + early-stop checks.
+            let rtx = db.begin_read().unwrap();
+            let lo = [ScalarValue::Int64(2), ScalarValue::Int64(2)];
+            let hi = [ScalarValue::Int64(2), ScalarValue::Int64(5)];
+            let pk_bs = rtx
+                .scan_pk_range(
+                    "events",
+                    Bound::Excluded(&lo[..]),
+                    Bound::Included(&hi[..]),
+                    Some(&[0, 1]),
+                    None,
+                    &NeverCancel,
+                )
+                .unwrap();
+            let got_rows: usize = pk_bs.iter().map(VectorBatch::len).sum();
+            assert_eq!(got_rows, 3); // (2,3), (2,4), (2,5)
+
+            let limited = rtx
+                .scan_pk_range(
+                    "events",
+                    Bound::Unbounded,
+                    Bound::Unbounded,
+                    Some(&[0, 1]),
+                    Some(4),
+                    &NeverCancel,
+                )
+                .unwrap();
+            assert_eq!(limited.iter().map(VectorBatch::len).sum::<usize>(), 4);
+
+            let sec_lo = [ScalarValue::Utf8(String::from("b"))];
+            let sec_bs = rtx
+                .scan_index_range(
+                    "events",
+                    "idx_tag_score",
+                    Bound::Included(&sec_lo[..]),
+                    Bound::Included(&sec_lo[..]),
+                    Some(&[0, 1]),
+                    Some(2),
+                    &NeverCancel,
+                )
+                .unwrap();
+            assert_eq!(sec_bs.iter().map(VectorBatch::len).sum::<usize>(), 2);
+        }
+    }
+
+    #[test]
+    fn range_boundary_null_nan_decimal_timestamp_differential() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "dec_r",
+            vec![
+                ColumnSpec {
+                    name: String::from("d"),
+                    logical_type: LogicalType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for (raw, v) in [(100i128, 1), (1234, 2), (2500, 3), (5000, 4)] {
+            w.put(
+                "dec_r",
+                vec![
+                    ScalarValue::Decimal128 {
+                        value: raw,
+                        precision: 10,
+                        scale: 2,
+                    },
+                    ScalarValue::Int64(v),
+                ],
+            )
+            .unwrap();
+        }
+        w.create_table(
+            "flt_r",
+            vec![
+                ColumnSpec {
+                    name: String::from("f"),
+                    logical_type: LogicalType::Float64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for (f, v) in [(-1.5, 1), (-0.0, 2), (2.5, 3), (f64::NAN, 4)] {
+            w.put(
+                "flt_r",
+                vec![ScalarValue::Float64(f), ScalarValue::Int64(v)],
+            )
+            .unwrap();
+        }
+        w.create_table(
+            "ts_r",
+            vec![
+                ColumnSpec {
+                    name: String::from("ts"),
+                    logical_type: LogicalType::Timestamp64 {
+                        unit: TimeUnit::Millisecond,
+                        tz_id: 0,
+                    },
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for (t, v) in [(1000, 1), (2000, 2), (3000, 3)] {
+            w.put(
+                "ts_r",
+                vec![
+                    ScalarValue::Timestamp64 {
+                        ticks: t,
+                        tz_id: 0,
+                        unit: TimeUnit::Millisecond,
+                    },
+                    ScalarValue::Int64(v),
+                ],
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        // Float64 PK must NOT advertise sorted_prefix (NaN order differs from SQL total order).
+        let fsrc = db.table_source("flt_r").unwrap();
+        assert!(fsrc.table_stats().unwrap().sorted_prefix.is_empty());
+
+        let unidx = build_unindexed_engine(&db);
+        for sql in [
+            "SELECT v FROM dec_r WHERE d >= 10 AND d < 30 ORDER BY v",
+            "SELECT v FROM flt_r WHERE f >= 0.0 ORDER BY v",
+            "SELECT v FROM flt_r WHERE f < 2.5 ORDER BY v",
+            "SELECT v FROM flt_r WHERE f = 0.0 ORDER BY v",
+            "SELECT v FROM flt_r ORDER BY f, v",
+        ] {
+            run_sql_pair(&db, &unidx, sql);
+        }
+
+        // Direct ReadTx::scan_pk_range on Timestamp64.
+        let rtx = db.begin_read().unwrap();
+        let lo = [ScalarValue::Timestamp64 {
+            ticks: 1000,
+            tz_id: 0,
+            unit: TimeUnit::Millisecond,
+        }];
+        let hi = [ScalarValue::Timestamp64 {
+            ticks: 3000,
+            tz_id: 0,
+            unit: TimeUnit::Millisecond,
+        }];
+        let bs = rtx
+            .scan_pk_range(
+                "ts_r",
+                Bound::Excluded(&lo[..]),
+                Bound::Excluded(&hi[..]),
+                Some(&[1]),
+                None,
+                &NeverCancel,
+            )
+            .unwrap();
+        assert_eq!(bs.iter().map(VectorBatch::len).sum::<usize>(), 1);
+        assert_eq!(
+            bs[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Int64(2)
+        );
+    }
+
+    #[test]
+    fn inlj_inner_left_semi_and_edge_cases_differential() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "big",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("grp"),
+                    logical_type: LogicalType::Int64,
+                    nullable: true,
+                },
+                ColumnSpec {
+                    name: String::from("val"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.create_index("big", "idx_grp", vec![1], IndexKind::Secondary)
+            .unwrap();
+        for i in 1..=100i64 {
+            w.put(
+                "big",
+                vec![
+                    ScalarValue::Int64(i),
+                    if i % 10 == 0 {
+                        ScalarValue::Null
+                    } else {
+                        ScalarValue::Int64(i % 15)
+                    },
+                    ScalarValue::Int64(i * 10),
+                ],
+            )
+            .unwrap();
+        }
+        w.create_table(
+            "small",
+            vec![
+                ColumnSpec {
+                    name: String::from("sid"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("k"),
+                    logical_type: LogicalType::Int64,
+                    nullable: true,
+                },
+                ColumnSpec {
+                    name: String::from("min_v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for (sid, k, mv) in [
+            (1, Some(5), 100),
+            (2, Some(5), 200), // duplicate driving key
+            (3, Some(999), 0), // unmatched key
+            (4, None, 0),      // NULL key
+            (5, Some(20), 0),  // matches PK=20
+        ] {
+            w.put(
+                "small",
+                vec![
+                    ScalarValue::Int64(sid),
+                    k.map_or(ScalarValue::Null, ScalarValue::Int64),
+                    ScalarValue::Int64(mv),
+                ],
+            )
+            .unwrap();
+        }
+        w.create_table(
+            "empty_drv",
+            vec![ColumnSpec {
+                name: String::from("k"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            }],
+            vec![0],
+        )
+        .unwrap();
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let unidx = build_unindexed_engine(&db);
+        let queries = [
+            // Inner join on PK (duplicate driving keys, NULL key, unmatched key)
+            "SELECT s.sid, b.id, b.val FROM small s JOIN big b ON s.k = b.id ORDER BY s.sid, b.id",
+            // Inner join with residual predicate
+            "SELECT s.sid, b.id FROM small s JOIN big b ON s.k = b.id AND b.val >= s.min_v ORDER BY s.sid, b.id",
+            // Left join preserving NULL and unmatched driving rows
+            "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.id ORDER BY s.sid, b.id",
+            // Left join with residual rejecting some matches
+            "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.id AND b.val > 100 ORDER BY s.sid, b.id",
+            // Secondary index (1-to-many) inner + left join
+            "SELECT s.sid, b.id FROM small s JOIN big b ON s.k = b.grp ORDER BY s.sid, b.id",
+            "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.grp ORDER BY s.sid, b.id",
+            // Semi join emitting each matching left row at most once
+            "SELECT s.sid FROM small s WHERE EXISTS (SELECT 1 FROM big b WHERE b.grp = s.k) ORDER BY s.sid",
+            // Right / Full joins (must NOT use INLJ, must match exactly)
+            "SELECT s.sid, b.id FROM small s RIGHT JOIN big b ON s.k = b.id WHERE b.id <= 25 ORDER BY b.id, s.sid",
+            // Empty driving side
+            "SELECT e.k, b.id FROM empty_drv e JOIN big b ON e.k = b.id",
+            "SELECT e.k, b.id FROM empty_drv e LEFT JOIN big b ON e.k = b.id",
+        ];
+        for sql in queries {
+            run_sql_pair(&db, &unidx, sql);
+        }
+
+        // Verify INLJ actually executes on a selective single-key join!
+        let qe = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
+        let plan = qe
+            .compile_sql("SELECT s.sid, b.val FROM small s JOIN big b ON s.k = b.id")
+            .unwrap();
+        let res = qe
+            .execute(
+                &plan,
+                &crate::host::InlineExecutor,
+                &NeverCancel,
+                &crate::host::NoopClock,
+            )
+            .unwrap();
+        assert!(
+            res.profile
+                .ops
+                .iter()
+                .any(|op| op.name == "IndexNestedLoopJoin"),
+            "expected IndexNestedLoopJoin operator in profile: {:?}",
+            res.profile.ops
+        );
+    }
+
+    #[test]
+    fn streaming_mvcc_with_vlog_and_other_table_isolation() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let mut opts = test_opts();
+        opts.vlog_threshold_bytes = 64;
+        let db = DbEngine::open(vfs, opts).unwrap();
+
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "clean_t",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.create_table(
+            "vlog_t",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("payload"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for i in 1..=20i64 {
+            w.put(
+                "clean_t",
+                vec![ScalarValue::Int64(i), ScalarValue::Utf8(format!("c{i}"))],
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        // Write VLog-backed rows ONLY to `vlog_t`.
+        let big_payload = "x".repeat(256);
+        let mut w2 = db.begin_write().unwrap();
+        for i in 1..=15i64 {
+            w2.put(
+                "vlog_t",
+                vec![
+                    ScalarValue::Int64(i),
+                    ScalarValue::Utf8(format!("{i}:{big_payload}")),
+                ],
+            )
+            .unwrap();
+        }
+        w2.commit().unwrap();
+
+        // Another table having a VLog must NOT disqualify `clean_t` from SingleCleanSty!
+        let clean_src = db.table_source("clean_t").unwrap();
+        assert_eq!(clean_src.exact_row_count(), Some(20));
+
+        // Update `clean_t` in mem layer so it enters StyWithDelta — still NOT disqualified by `vlog_t`!
+        let mut w3 = db.begin_write().unwrap();
+        w3.put(
+            "clean_t",
+            vec![
+                ScalarValue::Int64(21),
+                ScalarValue::Utf8(String::from("c21")),
+            ],
+        )
+        .unwrap();
+        w3.commit().unwrap();
+        let clean_src2 = db.table_source("clean_t").unwrap();
+        assert_eq!(clean_src2.clean_mode, CleanMode::StyWithDelta);
+
+        // Flush `vlog_t` with VLog entries in B+Tree and verify streaming MvccMerged read matches exactly.
+        db.flush_and_checkpoint().unwrap();
+        let vlog_src = db.table_source("vlog_t").unwrap();
+        assert_eq!(vlog_src.clean_mode, CleanMode::MvccMerged);
+        assert_eq!(vlog_src.table_stats().unwrap().sorted_prefix, vec![0]);
+
+        let unidx = build_unindexed_engine(&db);
+        run_sql_pair(&db, &unidx, "SELECT id, payload FROM vlog_t ORDER BY id");
+        run_sql_pair(
+            &db,
+            &unidx,
+            "SELECT id FROM vlog_t WHERE id >= 5 AND id <= 10 ORDER BY id",
+        );
+        run_sql_pair(&db, &unidx, "SELECT id FROM vlog_t ORDER BY id LIMIT 4");
+        run_sql_pair(&db, &unidx, "SELECT COUNT(*) FROM clean_t");
+    }
+
+    #[test]
+    fn sorted_prefix_advertised_and_eliminates_redundant_sort() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "pk_t",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("val"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for i in (1..=30i64).rev() {
+            w.put(
+                "pk_t",
+                vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 3)],
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let src = db.table_source("pk_t").unwrap();
+        let stats = src.table_stats().unwrap();
+        assert_eq!(stats.sorted_prefix, vec![0]);
+
+        let qe = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
+        let plan = qe
+            .compile_sql("SELECT id, val FROM pk_t ORDER BY id LIMIT 5")
+            .unwrap();
+        // TopK / Sort should have been eliminated into Limit (pushed to Scan::limit).
+        assert!(
+            !plan.optimized.plan.nodes().iter().any(|n| matches!(
+                n.op,
+                crate::ir::PlanOp::Sort { .. } | crate::ir::PlanOp::TopK { .. }
+            )),
+            "expected Sort/TopK to be eliminated for ORDER BY pk LIMIT"
+        );
+        let rows = qe
+            .execute(
+                &plan,
+                &crate::host::InlineExecutor,
+                &NeverCancel,
+                &crate::host::NoopClock,
+            )
+            .unwrap()
+            .rows();
+        assert_eq!(
+            rows,
+            vec![
+                vec![ScalarValue::Int64(1), ScalarValue::Int64(3)],
+                vec![ScalarValue::Int64(2), ScalarValue::Int64(6)],
+                vec![ScalarValue::Int64(3), ScalarValue::Int64(9)],
+                vec![ScalarValue::Int64(4), ScalarValue::Int64(12)],
+                vec![ScalarValue::Int64(5), ScalarValue::Int64(15)],
+            ]
+        );
+    }
+
+    #[test]
+    fn can_stream_sty_delta_rejects_stale_read_seq() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "t",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for i in 1..=5i64 {
+            w.put("t", vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
+                .unwrap();
+        }
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let tx_old = db.begin_read().unwrap();
+        let tid = tx_old.table_def("t").unwrap().table_id;
+        assert!(tx_old.can_stream_sty_delta(tid));
+
+        // Delete + flush advances `view.mem_search_seq` and mutates `sm.deleted_bitmap` without
+        // bumping `sm.max_seq`.
+        let mut w2 = db.begin_write().unwrap();
+        w2.delete("t", &[ScalarValue::Int64(2)]).unwrap();
+        w2.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let tx_new = db.begin_read().unwrap();
+        assert!(tx_new.can_stream_sty_delta(tid));
+        // If `read_seq < view.mem_search_seq` after a delete+flush, streaming must be denied.
+        assert!(!tx_new.can_stream_sty_delta_at_seq(tid, tx_old.read_seq()));
+        assert_eq!(
+            tx_old
+                .scan_table("t", Some(&[0]), &NeverCancel)
+                .unwrap()
+                .iter()
+                .map(VectorBatch::len)
+                .sum::<usize>(),
+            5
+        );
+        assert_eq!(
+            tx_new
+                .scan_table("t", Some(&[0]), &NeverCancel)
+                .unwrap()
+                .iter()
+                .map(VectorBatch::len)
+                .sum::<usize>(),
+            4
+        );
+    }
+
+    #[test]
+    fn float_nan_inlj_matches_hash_join_inner_left_semi() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "f_big",
+            vec![
+                ColumnSpec {
+                    name: String::from("k"),
+                    logical_type: LogicalType::Float64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.put(
+            "f_big",
+            vec![ScalarValue::Float64(f64::NAN), ScalarValue::Int64(999)],
+        )
+        .unwrap();
+        for i in 1..=40i64 {
+            w.put(
+                "f_big",
+                vec![ScalarValue::Float64(i as f64), ScalarValue::Int64(i)],
+            )
+            .unwrap();
+        }
+        w.create_table(
+            "f_small",
+            vec![
+                ColumnSpec {
+                    name: String::from("sid"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("k"),
+                    logical_type: LogicalType::Float64,
+                    nullable: true,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.put(
+            "f_small",
+            vec![ScalarValue::Int64(1), ScalarValue::Float64(f64::NAN)],
+        )
+        .unwrap();
+        w.put(
+            "f_small",
+            vec![ScalarValue::Int64(2), ScalarValue::Float64(3.0)],
+        )
+        .unwrap();
+        w.put("f_small", vec![ScalarValue::Int64(3), ScalarValue::Null])
+            .unwrap();
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let unidx = build_unindexed_engine(&db);
+        for sql in [
+            "SELECT s.sid, b.v FROM f_small s JOIN f_big b ON s.k = b.k ORDER BY s.sid",
+            "SELECT s.sid, b.v FROM f_small s LEFT JOIN f_big b ON s.k = b.k ORDER BY s.sid",
+            "SELECT s.sid FROM f_small s WHERE EXISTS (SELECT 1 FROM f_big b WHERE b.k = s.k) ORDER BY s.sid",
+        ] {
+            run_sql_pair(&db, &unidx, sql);
+        }
+    }
+
+    #[test]
+    fn mvcc_stream_limit_post_filter_and_lookup_pk_batch_dedup() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "items",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("cat"),
+                    logical_type: LogicalType::Int64,
+                    nullable: true,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.create_index("items", "idx_cat", vec![1], IndexKind::Secondary)
+            .unwrap();
+        for i in 1..=20i64 {
+            w.put(
+                "items",
+                vec![
+                    ScalarValue::Int64(i),
+                    if i <= 4 {
+                        ScalarValue::Null
+                    } else {
+                        ScalarValue::Int64(i % 2)
+                    },
+                ],
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+
+        let rtx = Arc::new(db.begin_read().unwrap());
+        // Direct stream with BOTH `limit: Some(3)` and `predicates` (`id > 10`).
+        let pred = vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(10)),
+        }];
+        let src = rtx
+            .open_pk_range_stream(
+                "items",
+                Bound::Unbounded,
+                Bound::Unbounded,
+                &[0],
+                pred,
+                None,
+                Some(3),
+            )
+            .unwrap()
+            .unwrap();
+        let bs = crate::engine::PipelineGraph::new()
+            .execute_dag(
+                &[&src as &dyn DynMorselSource<'static>],
+                &crate::host::InlineExecutor,
+                &NeverCancel,
+                &crate::host::NoopClock,
+            )
+            .unwrap()
+            .0;
+        let ids: Vec<ScalarValue> = bs
+            .iter()
+            .flat_map(|b| (0..b.len()).map(|r| b.columns[0].slice_row_typed_scalar(r)))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ScalarValue::Int64(11),
+                ScalarValue::Int64(12),
+                ScalarValue::Int64(13),
+            ]
+        );
+
+        // Direct `lookup_pk_batch` deduplicates duplicate keys.
+        let dup_bs = rtx
+            .lookup_pk_batch(
+                "items",
+                &[
+                    vec![ScalarValue::Int64(5)],
+                    vec![ScalarValue::Int64(5)],
+                    vec![ScalarValue::Int64(7)],
+                ],
+                &[0],
+                &NeverCancel,
+            )
+            .unwrap();
+        let dup_ids: Vec<ScalarValue> = dup_bs
+            .iter()
+            .flat_map(|b| (0..b.len()).map(|r| b.columns[0].slice_row_typed_scalar(r)))
+            .collect();
+        assert_eq!(dup_ids, vec![ScalarValue::Int64(5), ScalarValue::Int64(7)]);
+
+        // Direct `DbTableSource::open_source_with_hint` with `range_bounds` + `limit` on nullable column.
+        let dsrc = DbTableSource::from_read_tx(Arc::clone(&rtx), "items").unwrap();
+        let hint = ScanHint {
+            limit: Some(2),
+            range_bounds: vec![(1, None, Some((ScalarValue::Int64(2), false)))],
+            ..ScanHint::default()
+        };
+        let preds = [ScanPredicate {
+            col: 1,
+            op: PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int64(2)),
+        }];
+        let ms = dsrc
+            .open_source_with_hint(
+                Some(&[0, 1]),
+                &preds,
+                None,
+                None,
+                &hint,
+                &crate::host::InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+        let rbs = crate::engine::PipelineGraph::new()
+            .execute_dag(
+                &[ms.as_ref()],
+                &crate::host::InlineExecutor,
+                &NeverCancel,
+                &crate::host::NoopClock,
+            )
+            .unwrap()
+            .0;
+        let non_null_rows: Vec<ScalarValue> = rbs
+            .iter()
+            .flat_map(|b| (0..b.len()).map(|r| b.columns[1].slice_row_typed_scalar(r)))
+            .collect();
+        assert!(non_null_rows.len() >= 2);
+        assert!(non_null_rows.iter().all(|v| !v.is_null_or_absent()));
+    }
+
+    #[test]
+    fn inlj_cross_type_int64_overflow_duplicates_and_residual() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "i32_big",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int32,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for i in 1..=50i32 {
+            w.put(
+                "i32_big",
+                vec![ScalarValue::Int32(i), ScalarValue::Int64(i64::from(i) * 10)],
+            )
+            .unwrap();
+        }
+        w.create_table(
+            "i64_small",
+            vec![
+                ColumnSpec {
+                    name: String::from("sid"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("k"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("thr"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for (sid, k, thr) in [
+            (1, 5i64, 40i64),
+            (2, 5, 60),
+            (3, i64::from(i32::MAX) + 10, 0),
+        ] {
+            w.put(
+                "i64_small",
+                vec![
+                    ScalarValue::Int64(sid),
+                    ScalarValue::Int64(k),
+                    ScalarValue::Int64(thr),
+                ],
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let unidx = build_unindexed_engine(&db);
+        for sql in [
+            "SELECT s.sid, b.id FROM i64_small s JOIN i32_big b ON s.k = b.id ORDER BY s.sid",
+            "SELECT s.sid, b.id FROM i64_small s JOIN i32_big b ON s.k = b.id AND b.v >= s.thr ORDER BY s.sid",
+            "SELECT s.sid, b.id FROM i64_small s LEFT JOIN i32_big b ON s.k = b.id ORDER BY s.sid",
+        ] {
+            run_sql_pair(&db, &unidx, sql);
+        }
+    }
+
+    #[test]
+    fn coerce_pk_scalar_rejects_out_of_precision_decimal() {
+        let dec = LogicalType::Decimal {
+            precision: 5,
+            scale: 2,
+        };
+        assert_eq!(coerce_pk_scalar(&ScalarValue::Int64(99999), &dec), None);
+        assert_eq!(
+            coerce_pk_scalar(&ScalarValue::Int64(123), &dec),
+            Some(ScalarValue::Decimal128 {
+                value: 12300,
+                precision: 5,
+                scale: 2,
+            })
+        );
     }
 }

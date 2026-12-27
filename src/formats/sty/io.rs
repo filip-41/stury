@@ -338,6 +338,12 @@ impl StyFileMeta {
     pub const fn header_flags(&self) -> u32 {
         self.header.header_flags
     }
+    /// Returns `true` when `header_flags::SORTED_BY_PK` is set on the file header.
+    #[inline]
+    #[must_use]
+    pub const fn is_sorted_by_pk(&self) -> bool {
+        (self.header.header_flags & header_flags::SORTED_BY_PK) != 0
+    }
     /// Returns `StyHeader.cap_flags`.
     #[inline]
     #[must_use]

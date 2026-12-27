@@ -55,6 +55,9 @@ mod cst_yaml;
 #[cfg(all(feature = "std", feature = "fmt-csv"))]
 mod csv_conformance;
 
+#[cfg(all(feature = "std", feature = "dbsty"))]
+mod dbsty_multiprocess;
+
 #[cfg(any(feature = "derive", feature = "serde"))]
 mod derive_conformance;
 

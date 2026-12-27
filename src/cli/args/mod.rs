@@ -52,6 +52,10 @@ pub(crate) enum DbSubcmd {
     Init,
     Import,
     Export,
+    Search,
+    Get,
+    Delete,
+    Drop,
     Compact,
     Verify,
     Status,
@@ -395,6 +399,8 @@ pub(crate) struct CliOptions {
     pub(crate) max_steps: Option<u64>,
     pub(crate) max_nodes: Option<usize>,
     pub(crate) budget_bytes: Option<usize>,
+    pub(crate) search_limit: Option<usize>,
+    pub(crate) search_require_all: bool,
     pub(crate) index_cols: Vec<String>,
     pub(crate) index_kind: Option<DbIndexKindArg>,
     pub(crate) index_weights: Vec<f64>,
@@ -436,6 +442,7 @@ pub(crate) struct CliOptions {
     pub(crate) follow_max_events: Option<u64>,
     pub(crate) serve_stdio: bool,
     pub(crate) serve_socket: Option<String>,
+    pub(crate) serve_db: Option<String>,
     pub(crate) serve_max_cache: Option<usize>,
     pub(crate) serve_max_request_bytes: Option<usize>,
     pub(crate) serve_conn_timeout: Option<u64>,
@@ -576,6 +583,8 @@ pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "max-steps",
     "max-nodes",
     "budget-bytes",
+    "limit",
+    "require-all",
     "cols",
     "unique",
     "secondary",
@@ -718,7 +727,8 @@ pub(crate) const KNOWN_FORMATS: &[&str] = &[
 pub(crate) const CONFIG_SUBCMDS: &[&str] = &["show", "validate", "schema"];
 pub(crate) const SCHEMA_SUBCMDS: &[&str] = &["infer", "impact", "migrate", "codegen"];
 pub(crate) const DB_SUBCMDS: &[&str] = &[
-    "init", "import", "export", "compact", "verify", "status", "index",
+    "init", "import", "export", "search", "get", "delete", "drop", "compact", "verify", "status",
+    "index",
 ];
 pub(super) const DB_INDEX_SUBCMDS: &[&str] = &["create", "list", "drop"];
 

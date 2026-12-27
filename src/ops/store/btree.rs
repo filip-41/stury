@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::host::{IoError, ReadAt, StoreFile, SyncLock, SyncOnceLock};
@@ -1160,6 +1161,149 @@ pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+struct BTreeRangeState {
+    ps: usize,
+    max_pages: u64,
+    domain: PageDomain,
+    lo: Vec<u8>,
+    hi: Option<Vec<u8>>,
+    visited: BTreeSet<PageId>,
+    stack: Vec<(PageId, u32, u8, Option<u8>)>,
+    buf: Vec<u8>,
+    leaf_hdr: Option<PageHeader>,
+    leaf_pfx: Vec<u8>,
+    leaf_slot: usize,
+    leaf_count: usize,
+    leaf_prev: Vec<u8>,
+    has_leaf_prev: bool,
+    branch_prev: Vec<u8>,
+}
+
+impl BTreeRangeState {
+    fn new(
+        reader_len: u64,
+        ps: usize,
+        domain: PageDomain,
+        root: PagePtr,
+        lo: Vec<u8>,
+        hi: Option<Vec<u8>>,
+    ) -> Self {
+        let max_pages = reader_len / (ps as u64);
+        let stack = if root.0 == 0 || hi.as_deref().is_some_and(|e| e <= lo.as_slice()) {
+            Vec::new()
+        } else {
+            vec![(root.0, root.1, 0u8, None::<u8>)]
+        };
+        Self {
+            ps,
+            max_pages,
+            domain,
+            lo,
+            hi,
+            visited: BTreeSet::new(),
+            stack,
+            buf: Vec::new(),
+            leaf_hdr: None,
+            leaf_pfx: Vec::new(),
+            leaf_slot: 0,
+            leaf_count: 0,
+            leaf_prev: Vec::new(),
+            has_leaf_prev: false,
+            branch_prev: Vec::new(),
+        }
+    }
+
+    fn next_entry(
+        &mut self,
+        reader: &dyn ReadAt,
+        on_page: &mut impl FnMut(PageId),
+    ) -> Result<Option<KvEntry>, DbError> {
+        loop {
+            if let Some(hdr) = self.leaf_hdr {
+                if self.leaf_slot < self.leaf_count {
+                    let i = self.leaf_slot;
+                    self.leaf_slot += 1;
+                    let (ks, v) = leaf_slot(&self.buf, hdr.slot(&self.buf, i)?)?;
+                    let key = join_bytes(&self.leaf_pfx, ks)?;
+                    ensure_idx(
+                        !self.has_leaf_prev || key.as_slice() > self.leaf_prev.as_slice(),
+                        "leaf key order",
+                    )?;
+                    if self.hi.as_deref().is_some_and(|e| key.as_slice() >= e) {
+                        self.stack.clear();
+                        self.leaf_hdr = None;
+                        return Ok(None);
+                    }
+                    self.leaf_prev.clear();
+                    self.leaf_prev.extend_from_slice(&key);
+                    self.has_leaf_prev = true;
+                    return Ok(Some((key, copy_vec(v)?)));
+                }
+                self.leaf_hdr = None;
+            }
+            let Some((pid, crc, depth, exp_lvl)) = self.stack.pop() else {
+                return Ok(None);
+            };
+            ensure_idx(
+                depth <= MAX_TREE_LEVEL
+                    && pid > 0
+                    && pid < self.max_pages
+                    && self.visited.insert(pid),
+                "invalid, cyclic, or DAG B+Tree page in scan",
+            )?;
+            on_page(pid);
+            let hdr = read_verified_page(reader, self.ps, pid, Some(crc), &mut self.buf)?;
+            check_tree_node(&hdr, self.domain, exp_lvl)?;
+            let (n, pfx) = (usize::from(hdr.slot_count), hdr.common_prefix(&self.buf)?);
+            let first = if self.lo.is_empty() {
+                0
+            } else {
+                lower_bound_slot(&hdr, &self.buf, &self.lo)?
+            };
+            match hdr.kind {
+                KIND_BRANCH => {
+                    let last = self.hi.as_deref().map_or(Ok(n), |e| {
+                        lower_bound_slot(&hdr, &self.buf, e).map(|v| v.min(n))
+                    })?;
+                    ensure_idx(first <= last, "branch bound order")?;
+                    self.branch_prev.clear();
+                    let mut has_prev = false;
+                    let mut ch = Vec::with_capacity(last - first + 1);
+                    for ci in first..=last {
+                        let ptr = if ci < n {
+                            let (p, c, ks) = branch_slot(&self.buf, hdr.slot(&self.buf, ci)?)?;
+                            let sep = join_bytes(pfx, ks)?;
+                            ensure_idx(
+                                !has_prev || sep.as_slice() > self.branch_prev.as_slice(),
+                                "branch sep order",
+                            )?;
+                            self.branch_prev.clear();
+                            self.branch_prev.extend_from_slice(&sep);
+                            has_prev = true;
+                            (p, c)
+                        } else {
+                            hdr.right_most
+                        };
+                        ch.push(ptr);
+                    }
+                    for (cp, cc) in ch.into_iter().rev() {
+                        self.stack.push((cp, cc, depth + 1, Some(hdr.level - 1)));
+                    }
+                }
+                KIND_LEAF => {
+                    self.leaf_pfx.clear();
+                    self.leaf_pfx.extend_from_slice(pfx);
+                    self.leaf_hdr = Some(hdr);
+                    self.leaf_slot = first;
+                    self.leaf_count = n;
+                    self.has_leaf_prev = false;
+                }
+                _ => return Err(DbError::CorruptIndex("unexpected page kind in scan")),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn visit_range(
     reader: &dyn ReadAt,
@@ -1169,75 +1313,47 @@ fn visit_range(
     lo: &[u8],
     hi: Option<&[u8]>,
     mut on_page: impl FnMut(PageId),
-    mut on_kv: impl FnMut(Vec<u8>, Vec<u8>) -> Result<(), DbError>,
+    mut on_kv: impl FnMut(Vec<u8>, Vec<u8>) -> Result<ControlFlow<()>, DbError>,
 ) -> Result<(), DbError> {
-    if root.0 == 0 {
-        return Ok(());
-    }
-    let max_pages = reader.len() / (ps as u64);
-    let (mut visited, mut stack, mut buf) = (
-        BTreeSet::new(),
-        vec![(root.0, root.1, 0u8, None::<u8>)],
-        Vec::new(),
+    let mut st = BTreeRangeState::new(
+        reader.len(),
+        ps,
+        domain,
+        root,
+        lo.to_vec(),
+        hi.map(<[u8]>::to_vec),
     );
-    while let Some((pid, crc, depth, exp_lvl)) = stack.pop() {
-        ensure_idx(
-            depth <= MAX_TREE_LEVEL && pid > 0 && pid < max_pages && visited.insert(pid),
-            "invalid, cyclic, or DAG B+Tree page in scan",
-        )?;
-        on_page(pid);
-        let hdr = read_verified_page(reader, ps, pid, Some(crc), &mut buf)?;
-        check_tree_node(&hdr, domain, exp_lvl)?;
-        let (n, pfx) = (usize::from(hdr.slot_count), hdr.common_prefix(&buf)?);
-        let first = if lo.is_empty() {
-            0
-        } else {
-            lower_bound_slot(&hdr, &buf, lo)?
-        };
-        match hdr.kind {
-            KIND_BRANCH => {
-                let last =
-                    hi.map_or(Ok(n), |e| lower_bound_slot(&hdr, &buf, e).map(|v| v.min(n)))?;
-                let (mut prev, mut ch) = (None::<Vec<u8>>, Vec::with_capacity(last - first + 1));
-                for ci in first..=last {
-                    let ptr = if ci < n {
-                        let (p, c, ks) = branch_slot(&buf, hdr.slot(&buf, ci)?)?;
-                        let sep = join_bytes(pfx, ks)?;
-                        ensure_idx(
-                            prev.as_deref().is_none_or(|s| sep.as_slice() > s),
-                            "branch sep order",
-                        )?;
-                        prev = Some(sep);
-                        (p, c)
-                    } else {
-                        hdr.right_most
-                    };
-                    ch.push(ptr);
-                }
-                for (cp, cc) in ch.into_iter().rev() {
-                    stack.push((cp, cc, depth + 1, Some(hdr.level - 1)));
-                }
-            }
-            KIND_LEAF => {
-                let mut prev: Option<Vec<u8>> = None;
-                for i in first..n {
-                    let (ks, v) = leaf_slot(&buf, hdr.slot(&buf, i)?)?;
-                    let key = join_bytes(pfx, ks)?;
-                    ensure_idx(
-                        prev.as_deref().is_none_or(|p| key.as_slice() > p),
-                        "leaf key order",
-                    )?;
-                    if hi.is_some_and(|e| key.as_slice() >= e) {
-                        break;
-                    }
-                    prev = Some(key.clone());
-                    on_kv(key, copy_vec(v)?)?;
-                }
-            }
-            _ => return Err(DbError::CorruptIndex("unexpected page kind in scan")),
+    while let Some((k, v)) = st.next_entry(reader, &mut on_page)? {
+        if on_kv(k, v)?.is_break() {
+            return Ok(());
         }
     }
     Ok(())
+}
+
+/// Incremental leaf-at-a-time B+Tree cursor over `[lo, hi)` in strict ascending key order.
+pub(crate) struct BTreeRangeCursor {
+    reader: Arc<dyn ReadAt>,
+    state: BTreeRangeState,
+}
+
+impl BTreeRangeCursor {
+    pub(crate) fn new(
+        reader: Arc<dyn ReadAt>,
+        exp: u8,
+        domain: PageDomain,
+        root: PagePtr,
+        lo: Vec<u8>,
+        hi: Option<Vec<u8>>,
+    ) -> Result<Self, DbError> {
+        let ps = page_size_from_exp(exp)?;
+        let state = BTreeRangeState::new(reader.len(), ps, domain, root, lo, hi);
+        Ok(Self { reader, state })
+    }
+
+    pub(crate) fn next_entry(&mut self) -> Result<Option<KvEntry>, DbError> {
+        self.state.next_entry(self.reader.as_ref(), &mut |_| {})
+    }
 }
 
 /// Scans all raw `(key, value)` entries in `domain` whose keys begin with `prefix`.
@@ -1259,7 +1375,7 @@ pub(crate) fn scan_prefix_in(
         |_| {},
         |k, v| {
             out.push((k, v));
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         },
     )?;
     Ok(out)
@@ -1431,7 +1547,7 @@ fn collect_pending_free(
         |pid| pages.push(pid),
         |k, _| {
             entries.push(decode_pf_key(&k)?);
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         },
     )?;
     Ok((pages, entries))
@@ -2097,6 +2213,12 @@ impl CowBTreeStore {
         let free_after = [old_fb, old_pf_pages].concat();
         let newly_retired = core::mem::take(&mut alloc.retired);
         // Never bypass PendingFree before the caller publishes the new view & re-samples snapshots.
+        // When gc_horizon == 0 (an external reader holds shared GC.lock), keep old FreeBitmap and
+        // old PendingFree pages in PendingFree too so repeated flips cannot reuse or overwrite
+        // pages still reachable from an older superblock.
+        if gc_horizon == 0 {
+            kept_pf.extend(free_after.iter().copied().map(|pid| (commit_seq, pid)));
+        }
         kept_pf.extend(newly_retired.into_iter().map(|pid| (commit_seq, pid)));
         kept_pf.sort_unstable();
         kept_pf.dedup();
@@ -2108,10 +2230,13 @@ impl CowBTreeStore {
             4,
             build_tree(&mut alloc, (PageDomain::PendingFree, commit_seq), pf_kv)?,
         );
-        let fb_root = write_free_bitmap_chain(&mut alloc, commit_seq, &free_after)?;
+        let fb_freed: &[u64] = if gc_horizon == 0 { &[] } else { &free_after };
+        let fb_root = write_free_bitmap_chain(&mut alloc, commit_seq, fb_freed)?;
         new_roots.set_root(3, fb_root);
         let new_alloc = alloc.allocated_pages;
-        self.protected_pages.extend(free_after);
+        if gc_horizon != 0 {
+            self.protected_pages.extend(free_after);
+        }
         Ok((new_roots, new_alloc, reclaimed))
     }
 }
@@ -2355,7 +2480,7 @@ mod tests {
             |_| {},
             |k, v| {
                 out.push((k, v));
-                Ok(())
+                Ok(ControlFlow::Continue(()))
             },
         )?;
         Ok(out)
@@ -2902,5 +3027,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn btree_range_cursor_hi_equals_separator_and_corrupt_branch_rejected() {
+        let vfs = MemStoreVfs::new();
+        let f: Arc<dyn StoreFile> =
+            Arc::from(vfs.create_file(&SegmentKind::Index.file_name(9)).unwrap());
+        let raw_r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
+        let (mut store, roots, alloc) =
+            CowBTreeStore::bootstrap(Arc::clone(&f), Arc::clone(&raw_r), 12).unwrap();
+
+        let mut ops: Vec<KvOp> = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..400u32 {
+            let mut k = i.to_be_bytes().to_vec();
+            k.extend_from_slice(&[0xAA; 16]);
+            ops.push((k.clone(), Some(vec![(i & 0xFF) as u8; 12])));
+            keys.push(k);
+        }
+        let (roots, next_alloc, _) = store
+            .apply_batch(roots, alloc, PageDomain::Pk, 1, &ops, 0)
+            .unwrap();
+        store.sync_data().unwrap();
+        store.on_superblock_synced();
+
+        // Multi-level tree: pull an internal branch separator and verify exact `[lo, sep)` bounds.
+        let ps = page_size_from_exp(12).unwrap();
+        let mut root_buf = Vec::new();
+        let root_ptr = roots.root(PageDomain::Pk.root_index());
+        let root_hdr = read_verified_page(
+            raw_r.as_ref(),
+            ps,
+            root_ptr.0,
+            Some(root_ptr.1),
+            &mut root_buf,
+        )
+        .unwrap();
+        assert_eq!(root_hdr.kind, KIND_BRANCH, "expected multi-level B+Tree");
+        let pfx = root_hdr.common_prefix(&root_buf).unwrap();
+        let (_, _, ks0) = branch_slot(&root_buf, root_hdr.slot(&root_buf, 0).unwrap()).unwrap();
+        let sep = join_bytes(pfx, ks0).unwrap();
+
+        let mut cur = BTreeRangeCursor::new(
+            Arc::clone(&raw_r),
+            12,
+            PageDomain::Pk,
+            root_ptr,
+            Vec::new(),
+            Some(sep.clone()),
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        while let Some((k, _)) = cur.next_entry().unwrap() {
+            got.push(k);
+        }
+        let expected: Vec<Vec<u8>> = keys
+            .iter()
+            .filter(|k| k.as_slice() < sep.as_slice())
+            .cloned()
+            .collect();
+        assert_eq!(got, expected);
+        assert!(cur.next_entry().unwrap().is_none());
+
+        // Corrupt branch separator order (`first > last`) must return `Err(CorruptIndex)`.
+        let bad_pid = next_alloc;
+        let seps = vec![
+            (9u64, 0u32, b"zzzz".to_vec()),
+            (10u64, 0u32, b"aaaa".to_vec()),
+        ];
+        let (bad_page, bad_crc) =
+            encode_branch(ps, bad_pid, (PageDomain::Pk, 1), 1, &seps, (11, 0)).unwrap();
+        f.write_all_at(bad_pid * (ps as u64), &bad_page).unwrap();
+        f.sync_data().unwrap();
+        let mut bad_cur = BTreeRangeCursor::new(
+            raw_r,
+            12,
+            PageDomain::Pk,
+            (bad_pid, bad_crc),
+            b"m".to_vec(),
+            Some(b"n".to_vec()),
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_cur.next_entry(),
+            Err(DbError::CorruptIndex(_))
+        ));
     }
 }

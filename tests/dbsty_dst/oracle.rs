@@ -1378,7 +1378,7 @@ impl ShadowOracle {
             let mut sidxs = 0usize;
             let mut vlogs = 0usize;
             for name in &durable {
-                if name == "LOCK" || name == "CURRENT" {
+                if name == "LOCK" || name == "GC.lock" || name == "CURRENT" {
                     continue;
                 } else if name.starts_with("MANIFEST-") && name.ends_with(".mnf") {
                     manifests += 1;

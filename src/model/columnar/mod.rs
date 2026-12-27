@@ -81,7 +81,7 @@ pub use morsel::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSourc
 #[cfg(feature = "__columnar")]
 pub use predicate::{
     CmpOp, ColumnPredicate, ColumnStats, DynamicFilterSlot, IndexStats, PredicateOp, PruningStats,
-    ScanPredicate, TableStats, eval_column_predicate,
+    ScanPredicate, TableStats, apply_scan_predicates, eval_column_predicate,
 };
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]

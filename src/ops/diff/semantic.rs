@@ -127,7 +127,11 @@ pub fn diff_scalars(
     b: &crate::model::columnar::ScalarValue,
     opts: &DiffOptions<'_>,
 ) -> Result<Vec<DiffOp>, DiffError> {
-    diff_values(&DiffValue::from_scalar(a), &DiffValue::from_scalar(b), opts)
+    let lhs = super::from_scalar_depth_checked(a, 0, opts.max_depth)
+        .map_err(|()| DiffError::DepthExceeded)?;
+    let rhs = super::from_scalar_depth_checked(b, 0, opts.max_depth)
+        .map_err(|()| DiffError::DepthExceeded)?;
+    diff_values(&lhs, &rhs, opts)
 }
 
 /// Serializes a slice of [`DiffOp`]s into an RFC 6902 JSON Patch document string.

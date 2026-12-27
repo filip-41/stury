@@ -1,6 +1,6 @@
 # C99/C11 API reference (`stury.h`)
 
-`libstury_c` exposes a versioned C99/C11 ABI (`STURY_ABI_VERSION == 1`, **94 exported symbols**) with no global mutable state, plus zero-copy Apache Arrow C Data and C Stream interfaces declared in [`bindings/c/include/stury.h`](../bindings/c/include/stury.h).
+`libstury_c` exposes a versioned C99/C11 ABI (`STURY_ABI_VERSION == 1`, **99 exported symbols**) with no global mutable state, plus zero-copy Apache Arrow C Data and C Stream interfaces declared in [`bindings/c/include/stury.h`](../bindings/c/include/stury.h).
 
 ## Safety, ownership, and threading contract
 
@@ -38,7 +38,7 @@ cc -std=c99 -Wall -Wextra -Werror -pedantic \
    -o app
 ```
 
-For static linking, define `-DSTURY_STATIC` when compiling C sources and link `libstury_c.a` (or `stury_c.lib` on Windows) plus platform system libraries. On Windows DLL builds, `bindings/c/stury.def` exports all 94 symbols.
+For static linking, define `-DSTURY_STATIC` when compiling C sources and link `libstury_c.a` (or `stury_c.lib` on Windows) plus platform system libraries. On Windows DLL builds, `bindings/c/stury.def` exports all 99 symbols.
 
 ## Types, constants, and enumerations
 
@@ -105,7 +105,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 
 ---
 
-## Exported function reference (all 94 symbols)
+## Exported function reference (all 99 symbols)
 
 ### 1. Version, error detail, and buffer management (5 symbols)
 
@@ -197,7 +197,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_schema_diff` | `stury_err_t stury_schema_diff(const stury_schema_t *old_schema, const stury_schema_t *new_schema, stury_compat_mode_t mode, stury_bytes_t *out_json)` — Analyzes backward/forward/full compatibility between two compiled schemas and returns JSON findings. |
 | `stury_schema_free` | `void stury_schema_free(stury_schema_t *schema)` — Frees a compiled schema handle (`NULL`-safe). |
 
-### 8. `.dbsty/` ACID/MVCC directory database (20 symbols)
+### 8. `.dbsty/` ACID/MVCC directory database (25 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -221,6 +221,11 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_db_search_json` | `stury_err_t stury_db_search_json(const stury_db_t *db, const char *table, size_t table_len, const char *index_name, size_t index_name_len, const char *query, size_t query_len, uint32_t limit, stury_bytes_t *out_json)` — Runs a BM25F/trigram search query against a search index. |
 | `stury_db_compact` | `stury_err_t stury_db_compact(const stury_db_t *db, stury_bytes_t *out_stats_json_opt)` — Runs full compaction and optionally emits stats JSON. |
 | `stury_db_stat_json` | `stury_err_t stury_db_stat_json(const stury_db_t *db, stury_bytes_t *out_json)` — Returns database table/storage/version statistics as JSON. |
+| `stury_db_query_stream_params` | `stury_err_t stury_db_query_stream_params(const stury_db_t *db, const char *sql, size_t sql_len, const uint8_t *params_json, size_t params_json_len, struct ArrowArrayStream *out_stream)` — Executes parameterized SQL (`$param`) against a single MVCC snapshot and streams results as an `ArrowArrayStream`. When non-empty, `params_json` must be a JSON object; `(NULL, 0)` binds no parameters. |
+| `stury_db_verify_json` | `stury_err_t stury_db_verify_json(const stury_db_t *db, stury_bytes_t *out_json)` — Verifies superblock, manifest, index pages, and segments, returning a JSON summary report. |
+| `stury_db_read_get_by_index` | `stury_err_t stury_db_read_get_by_index(const stury_db_read_t *tx, const char *table, size_t table_len, const char *index_name, size_t index_name_len, const uint8_t *key_json, size_t key_json_len, stury_bytes_t *out_rows_json)` — Looks up visible rows matching `key_json` on a unique or secondary index at `tx`'s snapshot. |
+| `stury_db_write_savepoint` | `stury_err_t stury_db_write_savepoint(stury_db_write_t *tx, size_t *out_sp)` — Records a savepoint handle inside write transaction `tx`. |
+| `stury_db_write_rollback_to` | `stury_err_t stury_db_write_rollback_to(stury_db_write_t *tx, size_t sp)` — Discards mutations made in `tx` after savepoint `sp`. |
 
 ### 9. Streaming HTML5 rewriter (`stury_html_rewriter_*`, `stury_html_el_*`, 13 symbols)
 

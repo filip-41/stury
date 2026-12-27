@@ -25,14 +25,14 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(feature = "query-core")]
 use crate::formats::sty::StyFileMeta;
 use crate::formats::sty::{StyReadOptions, StyReader, StyWriteOptions, StyWriter};
 use crate::host::{
     ByteWrite, CachePadded, CancelToken, InlineExecutor, IoError, NeverCancel, ReadAt, StoreFile,
-    StoreLock, StoreVfs, SyncLock, SyncOnceLock, WriteAtByteWrite,
+    StoreLock, StoreVfs, SyncGate, SyncLock, SyncOnceLock, WriteAtByteWrite,
 };
 use crate::io::checksum::xxh64_seed0;
 #[cfg(feature = "query-core")]
@@ -44,9 +44,9 @@ use crate::model::columnar::{
 use crate::model::write::FormatBatchWriter;
 
 use super::btree::{
-    CowBTreeStore, CowRoots, IdxHotEpoch, IdxPageCache, KvOp, PageDomain, prefix_upper_bound,
-    scan_prefix_in, seek_mvcc_cached, seek_mvcc_pk_cached, seek_mvcc_pk_cached_probe,
-    verify_index_file,
+    BTreeRangeCursor, CowBTreeStore, CowRoots, IdxHotEpoch, IdxPageCache, KvOp, PageDomain,
+    prefix_upper_bound, scan_prefix_in, seek_mvcc_cached, seek_mvcc_pk_cached,
+    seek_mvcc_pk_cached_probe, verify_index_file,
 };
 use super::manifest::{
     CatalogState, ManifestLog, SidxSegmentMeta, StySegmentMeta, VLogFileMeta, VersionEdit,
@@ -77,9 +77,9 @@ use super::wire::{
 };
 use super::{
     CURRENT_FILE_NAME, ColumnSpec, CommitSeq, CompactStats, DbError, DbOptions, DbStatus,
-    Durability, EngineState, IndexDef, IndexId, IndexKind, LOCK_FILE_NAME, SegmentId, SegmentKind,
-    TableDef, TableId, TableStatus, TxError, TxId, VerifyReport, ensure, parse_segment_name,
-    validate_row_against_cols, validate_scalar_against_col,
+    Durability, EngineState, GC_LOCK_FILE_NAME, IndexDef, IndexId, IndexKind, LOCK_FILE_NAME,
+    SegmentId, SegmentKind, TableDef, TableId, TableStatus, TxError, TxId, VerifyReport, ensure,
+    parse_segment_name, validate_row_against_cols, validate_scalar_against_col,
 };
 
 type MvccCatalog<'a> = (
@@ -574,11 +574,15 @@ fn fetch_batched_sty(
 
 struct SnapshotTracker {
     slots: [CachePadded<AtomicU64>; MAX_SNAPSHOTS],
+    overflow_active: AtomicUsize,
+    overflow: SyncLock<Vec<Option<CommitSeq>>>,
 }
 impl SnapshotTracker {
     fn new() -> Self {
         Self {
             slots: core::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
+            overflow_active: AtomicUsize::new(0),
+            overflow: SyncLock::new(Vec::new()),
         }
     }
     fn pin(&self, pub_seq: &AtomicU64) -> Result<(usize, CommitSeq), DbError> {
@@ -592,7 +596,7 @@ impl SnapshotTracker {
                 .is_ok()
             {
                 loop {
-                    let s2 = pub_seq.load(Ordering::Acquire);
+                    let s2 = pub_seq.load(Ordering::SeqCst);
                     if s2 == s {
                         return Ok((idx, s));
                     }
@@ -601,62 +605,102 @@ impl SnapshotTracker {
                 }
             }
         }
-        Err(DbError::InvalidArgument("max 64 concurrent snapshots"))
+        Ok(self.overflow.with(|ov| {
+            let ov_idx = ov.iter().position(Option::is_none).unwrap_or_else(|| {
+                let i = ov.len();
+                ov.push(None);
+                i
+            });
+            let mut s = pub_seq.load(Ordering::Acquire);
+            ov[ov_idx] = Some(s);
+            // Publish overflow_active with SeqCst before re-checking pub_seq so snapshot_stats()
+            // never skips the overflow vector for a pin that returned at or after an update.
+            self.overflow_active.fetch_add(1, Ordering::SeqCst);
+            loop {
+                let s2 = pub_seq.load(Ordering::SeqCst);
+                if s2 == s {
+                    return (MAX_SNAPSHOTS + ov_idx, s);
+                }
+                s = s2;
+                ov[ov_idx] = Some(s);
+            }
+        }))
     }
     fn unpin(&self, idx: usize) {
-        self.slots[idx].store(0, Ordering::Release);
+        if idx < MAX_SNAPSHOTS {
+            self.slots[idx].store(0, Ordering::Release);
+        } else {
+            self.overflow.with(|ov| {
+                if let Some(slot) = ov.get_mut(idx - MAX_SNAPSHOTS)
+                    && slot.take().is_some()
+                {
+                    self.overflow_active.fetch_sub(1, Ordering::Release);
+                }
+                while ov.last().is_some_and(Option::is_none) {
+                    ov.pop();
+                }
+            });
+        }
     }
     fn snapshot_stats(&self) -> (usize, Option<CommitSeq>) {
-        self.slots
-            .iter()
-            .fold((0usize, None::<CommitSeq>), |(c, m), sl| {
-                let v = sl.load(Ordering::Acquire);
-                if (v & PIN_ACTIVE_BIT) != 0 {
-                    let s = v & !PIN_ACTIVE_BIT;
-                    (c + 1, Some(m.map_or(s, |cur| cur.min(s))))
-                } else {
-                    (c, m)
+        // Pair with the SeqCst writes in pin() and published_commit_seq.store() so a concurrent
+        // reader pinning an older sequence cannot be missed by both fast slots and overflow_active.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let (mut count, mut min_s) =
+            self.slots
+                .iter()
+                .fold((0usize, None::<CommitSeq>), |(c, m), sl| {
+                    let v = sl.load(Ordering::Acquire);
+                    if (v & PIN_ACTIVE_BIT) != 0 {
+                        let s = v & !PIN_ACTIVE_BIT;
+                        (c + 1, Some(m.map_or(s, |cur| cur.min(s))))
+                    } else {
+                        (c, m)
+                    }
+                });
+        if self.overflow_active.load(Ordering::SeqCst) > 0 {
+            self.overflow.with(|ov| {
+                for &entry in ov.iter() {
+                    if let Some(s) = entry {
+                        count += 1;
+                        min_s = Some(min_s.map_or(s, |cur| cur.min(s)));
+                    }
                 }
-            })
+            });
+        }
+        (count, min_s)
     }
 }
 
-struct WritePermit<'a>(&'a AtomicBool);
+struct WritePermit<'a>(&'a SyncGate);
 impl<'a> WritePermit<'a> {
-    fn acquire(flag: &'a AtomicBool) -> Self {
-        while flag.load(Ordering::Relaxed)
-            || flag
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        Self(flag)
+    fn acquire(gate: &'a SyncGate) -> Self {
+        gate.acquire();
+        Self(gate)
     }
 }
 impl Drop for WritePermit<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.release();
     }
 }
 
 struct OwnedWritePermit(Arc<DbEngine>);
 impl OwnedWritePermit {
     fn acquire(engine: &Arc<DbEngine>) -> Self {
-        let _ = core::mem::ManuallyDrop::new(WritePermit::acquire(&engine.write_busy));
+        engine.write_busy.acquire();
         Self(Arc::clone(engine))
     }
     fn try_acquire(engine: &Arc<DbEngine>) -> Option<Self> {
         engine
             .write_busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| Self(Arc::clone(engine)))
+            .try_acquire()
+            .then(|| Self(Arc::clone(engine)))
     }
 }
 impl Drop for OwnedWritePermit {
     fn drop(&mut self) {
-        self.0.write_busy.store(false, Ordering::Release);
+        self.0.write_busy.release();
     }
 }
 
@@ -1218,6 +1262,7 @@ fn apply_sec_row_delta(
 #[derive(Default)]
 struct WriterRuntime {
     _lock: Option<Box<dyn StoreLock>>,
+    _gc_read_lock: Option<Box<dyn StoreLock>>,
     current_file: Option<Box<dyn StoreFile>>,
     manifest: Option<ManifestLog>,
     wal: Option<BlockLogWriter>,
@@ -1231,9 +1276,12 @@ struct WriterRuntime {
     sty_readers: BTreeMap<SegmentId, StyEntry>,
     sidx_readers: BTreeMap<SegmentId, Arc<SidxReader>>,
     vlog_readers: BTreeMap<SegmentId, Arc<dyn ReadAt>>,
+    vlog_tables: BTreeSet<TableId>,
+    vlog_tables_unknown: bool,
     conflict_ring: ConflictRing,
     maintenance_credit: usize,
     live_wal_ids: BTreeSet<SegmentId>,
+    last_wal_valid_len: u64,
     /// WAL-backed DDL/VLog edits flushed to `MANIFEST` ONLY when `checkpoint_commit_seq` advances.
     pending_wal_edits: Vec<VersionEdit>,
     /// Maintenance-only edits (e.g. `ClearRetiredBefore`) safe on any superblock flip.
@@ -1299,6 +1347,7 @@ impl WriterState {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Arc::new(PublishedView {
+            pub_seq: self.published_seq,
             roots: self.roots,
             page_size_exp: self.btree.page_size_exp(),
             next_table_id: self.catalog.next_table_id,
@@ -1320,6 +1369,8 @@ impl WriterState {
             sty_list,
             sidx_readers: self.rt.sidx_readers.clone(),
             vlog_readers: self.rt.vlog_readers.clone(),
+            vlog_tables: self.rt.vlog_tables.clone(),
+            vlog_tables_unknown: self.rt.vlog_tables_unknown,
         })
     }
 }
@@ -1333,7 +1384,7 @@ pub struct DbEngine {
     published_commit_seq: AtomicU64,
     next_tx_id: AtomicU64,
     logical_clock: AtomicU64,
-    write_busy: AtomicBool,
+    write_busy: SyncGate,
     snapshots: SnapshotTracker,
     published: SyncLock<Arc<PublishedView>>,
     writer: SyncLock<WriterState>,
@@ -1364,6 +1415,7 @@ fn build_live_file_set(
 ) -> BTreeSet<String> {
     let mut s = BTreeSet::from([
         String::from(LOCK_FILE_NAME),
+        String::from(GC_LOCK_FILE_NAME),
         String::from(CURRENT_FILE_NAME),
         SegmentKind::Manifest.file_name(slot.active_manifest_id),
         SegmentKind::Index.file_name(slot.index_file_id),
@@ -1622,13 +1674,24 @@ impl DbEngine {
         })
     }
 
+    pub(super) fn try_lock_gc_exclusive(&self) -> Result<Option<Box<dyn StoreLock>>, DbError> {
+        match self.vfs.try_lock_exclusive(GC_LOCK_FILE_NAME) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(IoError::WouldBlock) => Ok(None),
+            Err(e) => Err(DbError::from(e)),
+        }
+    }
+
     /// Cleanly flushes pending state, writes a `CLEAN_SHUTDOWN` superblock slot, unlinks
     /// retired files, releases `LOCK`, and transitions to [`EngineState::Closed`].
     pub fn close(&self) -> Result<(), DbError> {
         match self.state() {
             EngineState::Closed => return Ok(()),
             EngineState::ReadOnly => {
-                self.state_flag.store(STATE_CLOSED, Ordering::Release);
+                self.writer.with(|ws| {
+                    self.state_flag.store(STATE_CLOSED, Ordering::Release);
+                    ws.rt._gc_read_lock = None;
+                });
                 return Ok(());
             }
             EngineState::IoPoisoned => return Err(DbError::IoPoisoned),
@@ -1639,8 +1702,10 @@ impl DbEngine {
             if strict || ws.rt.mem_bytes >= self.opts.memtable_flush_bytes {
                 self.flush_locked_inner(ws)?;
             }
-            self.drain_pending_free(ws)?;
-            self.unlink_retired_inner(ws)?;
+            if let Some(_gc_guard) = self.try_lock_gc_exclusive()? {
+                self.drain_pending_free_locked(ws)?;
+                self.unlink_retired_locked(ws)?;
+            }
             if strict || !ws.rt.pending_maint_edits.is_empty() {
                 self.persist_superblock_flip(
                     ws,

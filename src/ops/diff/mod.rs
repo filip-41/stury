@@ -52,7 +52,7 @@ const DEFAULT_MAX_MYERS_EDITS: usize = 128;
 pub(crate) const GOLDEN_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Format-neutral owned semantic value used across [`DiffOp`], patching, and 3-way merge.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum DiffValue {
     /// Null literal.
     Null,
@@ -72,6 +72,35 @@ pub enum DiffValue {
     Array(Vec<DiffValue>),
     /// Ordered list of `(key, value)` object/mapping entries.
     Object(Vec<(String, DiffValue)>),
+}
+
+impl Clone for DiffValue {
+    fn clone(&self) -> Self {
+        map_tree_iter(
+            self,
+            0,
+            None,
+            || Ok::<_, core::convert::Infallible>(Self::Null),
+            |v| {
+                Ok(match v {
+                    Self::Array(xs) => TreeStep::Arr(xs),
+                    Self::Object(es) => TreeStep::Obj(es),
+                    Self::Null => TreeStep::Scalar(Self::Null),
+                    Self::Bool(b) => TreeStep::Scalar(Self::Bool(*b)),
+                    Self::Int(i) => TreeStep::Scalar(Self::Int(*i)),
+                    Self::UInt(u) => TreeStep::Scalar(Self::UInt(*u)),
+                    Self::Float(f) => TreeStep::Scalar(Self::Float(*f)),
+                    Self::String(s) => TreeStep::Scalar(Self::String(s.clone())),
+                    Self::Bytes(b) => TreeStep::Scalar(Self::Bytes(b.clone())),
+                })
+            },
+            Clone::clone,
+            Self::Array,
+            Self::Object,
+            || Self::Null,
+        )
+        .unwrap_or(Self::Null)
+    }
 }
 
 impl Drop for DiffValue {
@@ -128,19 +157,19 @@ impl DiffValue {
     }
     /// Converts this value into a CST [`ValueSpec`].
     pub fn to_value_spec(&self) -> Result<ValueSpec, PatchError> {
-        to_value_spec_depth(self, 0)
+        to_value_spec_depth(self, 0, DEFAULT_MAX_DEPTH)
     }
     /// Converts a [`crate::model::columnar::ScalarValue`] into a [`DiffValue`].
     #[cfg(feature = "__columnar")]
     #[must_use]
     pub fn from_scalar(val: &crate::model::columnar::ScalarValue) -> Self {
-        from_scalar_depth(val, 0)
+        from_scalar_depth(val, 0, DEFAULT_MAX_DEPTH)
     }
     /// Converts this [`DiffValue`] into a [`crate::model::columnar::ScalarValue`].
     #[cfg(feature = "__columnar")]
     #[must_use]
     pub fn to_scalar(&self) -> crate::model::columnar::ScalarValue {
-        to_scalar_depth(self, 0)
+        to_scalar_depth(self, 0, DEFAULT_MAX_DEPTH)
     }
     /// Semantic equality across numeric encodings, `-0.0 == +0.0`, canonical `NaN == NaN`,
     /// and last-key-wins order-insensitive object comparison.
@@ -1084,91 +1113,232 @@ fn decimal_to_diff_value(value: i128, scale: i8) -> DiffValue {
     DiffValue::String(s)
 }
 
-fn to_value_spec_depth(val: &DiffValue, depth: usize) -> Result<ValueSpec, PatchError> {
-    if depth >= DEFAULT_MAX_DEPTH {
-        return Err(PatchError::DepthExceeded);
+enum TreeStep<'a, S, T, K> {
+    Scalar(T),
+    Arr(&'a [S]),
+    Obj(&'a [(K, S)]),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_tree_iter<'a, S: 'a, T, K: 'a, K2, E>(
+    root: &'a S,
+    base_depth: usize,
+    max_depth: Option<usize>,
+    mut on_depth: impl FnMut() -> Result<T, E>,
+    mut classify: impl FnMut(&'a S) -> Result<TreeStep<'a, S, T, K>, E>,
+    mut map_key: impl FnMut(&K) -> K2,
+    mk_arr: impl Fn(Vec<T>) -> T,
+    mk_obj: impl Fn(Vec<(K2, T)>) -> T,
+    fallback: impl Fn() -> T,
+) -> Result<T, E> {
+    enum Frame<'a, S, T, K, K2> {
+        Arr(&'a [S], Vec<T>),
+        Obj(&'a [(K, S)], Vec<(K2, T)>),
     }
-    match val {
-        DiffValue::Null => Ok(ValueSpec::Null),
-        DiffValue::Bool(b) => Ok(ValueSpec::Bool(*b)),
-        DiffValue::Int(i) => Ok(ValueSpec::Int(*i)),
-        DiffValue::UInt(u) => Ok(i64::try_from(*u)
-            .map(ValueSpec::Int)
-            .unwrap_or_else(|_| ValueSpec::Raw(format!("{u}")))),
-        DiffValue::Float(f) => Ok(ValueSpec::Float(*f)),
-        DiffValue::String(s) => Ok(ValueSpec::String(s.clone())),
-        DiffValue::Bytes(_) => Err(PatchError::UnspellableValue(
-            "binary bytes cannot be lowered to text CST ValueSpec",
-        )),
-        DiffValue::Array(xs) => xs
-            .iter()
-            .map(|it| to_value_spec_depth(it, depth + 1))
-            .collect::<Result<_, _>>()
-            .map(ValueSpec::Array),
-        DiffValue::Object(es) => es
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), to_value_spec_depth(v, depth + 1)?)))
-            .collect::<Result<_, _>>()
-            .map(ValueSpec::Object),
+
+    let (mut stack, mut next, mut done) = (Vec::<Frame<'a, S, T, K, K2>>::new(), Some(root), None);
+    loop {
+        if let Some(cur) = next.take() {
+            let cur_depth = base_depth.saturating_add(stack.len());
+            if max_depth.is_some_and(|lim| cur_depth >= lim) {
+                done = Some(on_depth()?);
+            } else {
+                match classify(cur)? {
+                    TreeStep::Scalar(v) => done = Some(v),
+                    TreeStep::Arr([]) => done = Some(mk_arr(Vec::new())),
+                    TreeStep::Arr(xs) => stack.push(Frame::Arr(xs, Vec::with_capacity(xs.len()))),
+                    TreeStep::Obj([]) => done = Some(mk_obj(Vec::new())),
+                    TreeStep::Obj(es) => stack.push(Frame::Obj(es, Vec::with_capacity(es.len()))),
+                }
+            }
+            continue;
+        }
+        let child_depth = base_depth.saturating_add(stack.len());
+        match stack.last_mut() {
+            None => return Ok(done.unwrap_or_else(fallback)),
+            Some(Frame::Arr(src, dst)) => {
+                if let Some(v) = done.take() {
+                    dst.push(v);
+                }
+                while dst.len() < src.len() {
+                    if max_depth.is_some_and(|lim| child_depth >= lim) {
+                        dst.push(on_depth()?);
+                        continue;
+                    }
+                    let cur = &src[dst.len()];
+                    match classify(cur)? {
+                        TreeStep::Scalar(v) => dst.push(v),
+                        _ => {
+                            next = Some(cur);
+                            break;
+                        }
+                    }
+                }
+                if next.is_none()
+                    && let Some(Frame::Arr(_, dst)) = stack.pop()
+                {
+                    done = Some(mk_arr(dst));
+                }
+            }
+            Some(Frame::Obj(src, dst)) => {
+                if let Some(v) = done.take() {
+                    dst.push((map_key(&src[dst.len()].0), v));
+                }
+                while dst.len() < src.len() {
+                    let (k, cur) = &src[dst.len()];
+                    if max_depth.is_some_and(|lim| child_depth >= lim) {
+                        dst.push((map_key(k), on_depth()?));
+                        continue;
+                    }
+                    match classify(cur)? {
+                        TreeStep::Scalar(v) => dst.push((map_key(k), v)),
+                        _ => {
+                            next = Some(cur);
+                            break;
+                        }
+                    }
+                }
+                if next.is_none()
+                    && let Some(Frame::Obj(_, dst)) = stack.pop()
+                {
+                    done = Some(mk_obj(dst));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn to_value_spec_depth(
+    val: &DiffValue,
+    depth: usize,
+    max_depth: usize,
+) -> Result<ValueSpec, PatchError> {
+    map_tree_iter(
+        val,
+        depth,
+        Some(max_depth),
+        || Err(PatchError::DepthExceeded),
+        |v| {
+            Ok(match v {
+                DiffValue::Null => TreeStep::Scalar(ValueSpec::Null),
+                DiffValue::Bool(b) => TreeStep::Scalar(ValueSpec::Bool(*b)),
+                DiffValue::Int(i) => TreeStep::Scalar(ValueSpec::Int(*i)),
+                DiffValue::UInt(u) => TreeStep::Scalar(
+                    i64::try_from(*u)
+                        .map(ValueSpec::Int)
+                        .unwrap_or_else(|_| ValueSpec::Raw(format!("{u}"))),
+                ),
+                DiffValue::Float(f) => TreeStep::Scalar(ValueSpec::Float(*f)),
+                DiffValue::String(s) => TreeStep::Scalar(ValueSpec::String(s.clone())),
+                DiffValue::Bytes(_) => {
+                    return Err(PatchError::UnspellableValue(
+                        "binary bytes cannot be lowered to text CST ValueSpec",
+                    ));
+                }
+                DiffValue::Array(xs) => TreeStep::Arr(xs),
+                DiffValue::Object(es) => TreeStep::Obj(es),
+            })
+        },
+        Clone::clone,
+        ValueSpec::Array,
+        ValueSpec::Object,
+        || ValueSpec::Null,
+    )
+}
+
+#[cfg(feature = "__columnar")]
+fn classify_scalar(
+    v: &crate::model::columnar::ScalarValue,
+) -> TreeStep<'_, crate::model::columnar::ScalarValue, DiffValue, alloc::boxed::Box<str>> {
+    use crate::model::columnar::ScalarValue as SV;
+    match v {
+        SV::Null | SV::Absent => TreeStep::Scalar(DiffValue::Null),
+        SV::Bool(b) => TreeStep::Scalar(DiffValue::Bool(*b)),
+        SV::Int32(i) | SV::Date32(i) => TreeStep::Scalar(DiffValue::Int(i64::from(*i))),
+        SV::Int64(i) | SV::Timestamp64 { ticks: i, .. } => TreeStep::Scalar(DiffValue::Int(*i)),
+        SV::UInt64(u) => TreeStep::Scalar(DiffValue::UInt(*u)),
+        SV::Int128(i) => TreeStep::Scalar(decimal_to_diff_value(*i, 0)),
+        SV::Decimal128 { value, scale, .. } => {
+            TreeStep::Scalar(decimal_to_diff_value(*value, *scale))
+        }
+        SV::Float64(f) => TreeStep::Scalar(DiffValue::Float(*f)),
+        SV::Utf8(s) => TreeStep::Scalar(DiffValue::String(s.clone())),
+        SV::Binary(b) | SV::Variant(b) => TreeStep::Scalar(DiffValue::Bytes(b.clone())),
+        SV::List(xs) => TreeStep::Arr(xs),
+        SV::Struct(fs) => TreeStep::Obj(fs),
     }
 }
 
 #[cfg(feature = "__columnar")]
-fn from_scalar_depth(val: &crate::model::columnar::ScalarValue, depth: usize) -> DiffValue {
-    use crate::model::columnar::ScalarValue as SV;
-    if depth >= DEFAULT_MAX_DEPTH {
-        return DiffValue::Null;
-    }
-    match val {
-        SV::Null | SV::Absent => DiffValue::Null,
-        SV::Bool(b) => DiffValue::Bool(*b),
-        SV::Int32(i) | SV::Date32(i) => DiffValue::Int(i64::from(*i)),
-        SV::Int64(i) | SV::Timestamp64 { ticks: i, .. } => DiffValue::Int(*i),
-        SV::UInt64(u) => DiffValue::UInt(*u),
-        SV::Int128(i) => decimal_to_diff_value(*i, 0),
-        SV::Decimal128 { value, scale, .. } => decimal_to_diff_value(*value, *scale),
-        SV::Float64(f) => DiffValue::Float(*f),
-        SV::Utf8(s) => DiffValue::String(s.clone()),
-        SV::Binary(b) | SV::Variant(b) => DiffValue::Bytes(b.clone()),
-        SV::List(xs) => {
-            DiffValue::Array(xs.iter().map(|x| from_scalar_depth(x, depth + 1)).collect())
-        }
-        SV::Struct(fs) => DiffValue::Object(
-            fs.iter()
-                .map(|(k, v)| (String::from(k.as_ref()), from_scalar_depth(v, depth + 1)))
-                .collect(),
-        ),
-    }
+fn from_scalar_depth(
+    val: &crate::model::columnar::ScalarValue,
+    depth: usize,
+    max_depth: usize,
+) -> DiffValue {
+    map_tree_iter(
+        val,
+        depth,
+        Some(max_depth),
+        || Ok::<_, core::convert::Infallible>(DiffValue::Null),
+        |v| Ok(classify_scalar(v)),
+        |k| String::from(k.as_ref()),
+        DiffValue::Array,
+        DiffValue::Object,
+        || DiffValue::Null,
+    )
+    .unwrap_or(DiffValue::Null)
 }
 
 #[cfg(feature = "__columnar")]
-fn to_scalar_depth(val: &DiffValue, depth: usize) -> crate::model::columnar::ScalarValue {
+pub(crate) fn from_scalar_depth_checked(
+    val: &crate::model::columnar::ScalarValue,
+    depth: usize,
+    max_depth: usize,
+) -> Result<DiffValue, ()> {
+    map_tree_iter(
+        val,
+        depth,
+        Some(max_depth.saturating_add(1)),
+        || Err(()),
+        |v| Ok(classify_scalar(v)),
+        |k| String::from(k.as_ref()),
+        DiffValue::Array,
+        DiffValue::Object,
+        || DiffValue::Null,
+    )
+}
+
+#[cfg(feature = "__columnar")]
+fn to_scalar_depth(
+    val: &DiffValue,
+    depth: usize,
+    max_depth: usize,
+) -> crate::model::columnar::ScalarValue {
     use crate::model::columnar::ScalarValue as SV;
-    if depth >= DEFAULT_MAX_DEPTH {
-        return SV::Null;
-    }
-    match val {
-        DiffValue::Null => SV::Null,
-        DiffValue::Bool(b) => SV::Bool(*b),
-        DiffValue::Int(i) => SV::Int64(*i),
-        DiffValue::UInt(u) => SV::UInt64(*u),
-        DiffValue::Float(f) => SV::Float64(*f),
-        DiffValue::String(s) => SV::Utf8(s.clone()),
-        DiffValue::Bytes(b) => SV::Binary(b.clone()),
-        DiffValue::Array(xs) => {
-            SV::List(xs.iter().map(|x| to_scalar_depth(x, depth + 1)).collect())
-        }
-        DiffValue::Object(es) => SV::Struct(
-            es.iter()
-                .map(|(k, v)| {
-                    (
-                        alloc::boxed::Box::from(k.as_str()),
-                        to_scalar_depth(v, depth + 1),
-                    )
-                })
-                .collect(),
-        ),
-    }
+    map_tree_iter(
+        val,
+        depth,
+        Some(max_depth),
+        || Ok::<_, core::convert::Infallible>(SV::Null),
+        |v| {
+            Ok(match v {
+                DiffValue::Null => TreeStep::Scalar(SV::Null),
+                DiffValue::Bool(b) => TreeStep::Scalar(SV::Bool(*b)),
+                DiffValue::Int(i) => TreeStep::Scalar(SV::Int64(*i)),
+                DiffValue::UInt(u) => TreeStep::Scalar(SV::UInt64(*u)),
+                DiffValue::Float(f) => TreeStep::Scalar(SV::Float64(*f)),
+                DiffValue::String(s) => TreeStep::Scalar(SV::Utf8(s.clone())),
+                DiffValue::Bytes(b) => TreeStep::Scalar(SV::Binary(b.clone())),
+                DiffValue::Array(xs) => TreeStep::Arr(xs),
+                DiffValue::Object(es) => TreeStep::Obj(es),
+            })
+        },
+        |k| alloc::boxed::Box::from(k.as_str()),
+        SV::List,
+        SV::Struct,
+        || SV::Null,
+    )
+    .unwrap_or(SV::Null)
 }
 
 // JSON serialization & strict RFC 8259 JSON parser (delegating scalar formatting to model::write)
@@ -1318,4 +1488,65 @@ pub(crate) fn parse_json_value(_input: &[u8]) -> Result<DiffValue, PatchError> {
     Err(PatchError::InvalidPatchJson {
         message: String::from("JSON Patch parsing requires the `fmt-json` feature"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_nested_obj(depth: usize, leaf: DiffValue) -> DiffValue {
+        let mut cur = leaf;
+        for i in (0..depth).rev() {
+            cur = DiffValue::Object(vec![(format!("k{}", i % 7), cur)]);
+        }
+        cur
+    }
+
+    fn drop_value_spec_iter(mut root: ValueSpec) {
+        let mut stack = vec![core::mem::replace(&mut root, ValueSpec::Null)];
+        while let Some(mut val) = stack.pop() {
+            match &mut val {
+                ValueSpec::Array(xs) => stack.append(xs),
+                ValueSpec::Object(es) => stack.extend(es.drain(..).map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "__columnar")]
+    fn drop_scalar_iter(mut root: crate::model::columnar::ScalarValue) {
+        use crate::model::columnar::ScalarValue as SV;
+        let mut stack = vec![core::mem::replace(&mut root, SV::Null)];
+        while let Some(mut val) = stack.pop() {
+            match &mut val {
+                SV::List(xs) => stack.append(xs),
+                SV::Struct(es) => stack.extend(es.drain(..).map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn iterative_depth_helpers_round_trip_and_respect_limits() {
+        let depth = if cfg!(miri) { 64 } else { 5_500 };
+        let a = build_nested_obj(depth, DiffValue::Int(7));
+        let cloned = a.clone();
+        assert!(a.semantically_eq(&cloned));
+        drop(cloned);
+
+        if depth > DEFAULT_MAX_DEPTH {
+            assert_eq!(a.to_value_spec(), Err(PatchError::DepthExceeded));
+        }
+        let raised = to_value_spec_depth(&a, 0, depth + 16).unwrap();
+        assert!(matches!(raised, ValueSpec::Object(_)));
+        drop_value_spec_iter(raised);
+
+        #[cfg(feature = "__columnar")]
+        {
+            let sv = to_scalar_depth(&a, 0, depth + 16);
+            let rt = from_scalar_depth(&sv, 0, depth + 16);
+            assert!(rt.semantically_eq(&a));
+            drop_scalar_iter(sv);
+        }
+    }
 }

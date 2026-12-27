@@ -73,6 +73,11 @@ EXPORTS
     stury_db_search_json
     stury_db_compact
     stury_db_stat_json
+    stury_db_query_stream_params
+    stury_db_verify_json
+    stury_db_read_get_by_index
+    stury_db_write_savepoint
+    stury_db_write_rollback_to
     stury_html_rewriter_new
     stury_html_rewriter_on_element
     stury_html_rewriter_write

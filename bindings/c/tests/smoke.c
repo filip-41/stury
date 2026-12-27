@@ -390,6 +390,35 @@ static int test_parity_extensions(const char *db_path) {
     CHECK(stury_db_index_rm(db, "idx_val", 7) == STURY_OK);
     CHECK(stury_db_compact(db, &cstat) == STURY_OK && bytes_contains(cstat, "flushed_rows"));
     CHECK(stury_db_stat_json(db, &dstat) == STURY_OK && bytes_contains(dstat, "\"state\":\"ready\""));
+    stury_bytes_t vstat = {NULL, 0, 0};
+    CHECK(stury_db_verify_json(db, &vstat) == STURY_OK && bytes_contains(vstat, "\"status\":\"ok\""));
+    stury_bytes_free(vstat);
+
+    const char *psql = "SELECT id FROM items WHERE id = $target";
+    const char *pjson = "{\"target\":10}";
+    struct ArrowArrayStream pstream;
+    memset(&pstream, 0, sizeof(pstream));
+    CHECK(stury_db_query_stream_params(db, psql, strlen(psql), (const uint8_t *)pjson, strlen(pjson), &pstream) == STURY_OK);
+    stury_arrow_stream_release(&pstream);
+
+    stury_db_write_t *wsp = NULL;
+    CHECK(stury_db_begin_write(db, &wsp) == STURY_OK);
+    size_t sp = 0;
+    CHECK(stury_db_write_savepoint(wsp, &sp) == STURY_OK);
+    const char *tmp_row = "{\"id\":99,\"val\":\"tmp\"}";
+    CHECK(stury_db_write_put(wsp, "items", 5, (const uint8_t *)tmp_row, strlen(tmp_row)) == STURY_OK);
+    CHECK(stury_db_write_rollback_to(wsp, sp) == STURY_OK);
+    stury_db_write_abort(wsp);
+
+    CHECK(stury_db_index_add(db, "items", 5, "idx_val_sec", 11, "val", 3, STURY_DB_INDEX_SECONDARY) == STURY_OK);
+    stury_db_read_t *ridx = NULL;
+    CHECK(stury_db_begin_read(db, &ridx) == STURY_OK);
+    stury_bytes_t idx_rows = {NULL, 0, 0};
+    CHECK(stury_db_read_get_by_index(ridx, "items", 5, "idx_val_sec", 11, (const uint8_t *)"\"TEN\"", 5, &idx_rows) == STURY_OK);
+    CHECK(bytes_contains(idx_rows, "TEN"));
+    stury_bytes_free(idx_rows);
+    stury_db_read_free(ridx);
+    CHECK(stury_db_index_rm(db, "idx_val_sec", 11) == STURY_OK);
     stury_bytes_free(ls);
     stury_bytes_free(hits);
     stury_bytes_free(cstat);

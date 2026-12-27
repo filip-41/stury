@@ -15,7 +15,7 @@ use stury::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 use stury::ops::query::TableSource;
 use stury::ops::store::{
     ColumnSpec, DbEngine, DbError, DbOptions, DbStatus, DbTableSource, EngineState, IndexDef,
-    IndexKind, TableDef,
+    IndexKind, SearchOptions, TableDef, decode_key_scalar, quantize_index_weights, rescale_decimal,
 };
 
 use super::args::{CliOptions, DbIndexKindArg, DbIndexSubcmd, DbSubcmd, OutputFormat};
@@ -84,9 +84,12 @@ pub(crate) fn open_db(path: &str, rw: bool, create_if_missing: bool) -> Result<A
     let res = if rw {
         let mut opts = DbOptions::read_write();
         opts.create_if_missing = create_if_missing;
+        opts.busy_timeout_ms = 5_000;
         DbEngine::open(vfs, opts)
     } else {
-        DbEngine::open_read_only(vfs, DbOptions::read_only())
+        let mut opts = DbOptions::read_only();
+        opts.busy_timeout_ms = 5_000;
+        DbEngine::open_read_only(vfs, opts)
     };
     res.map_err(|e| match e {
         DbError::Io(IoError::NotFound) => E::usage(format!("stury: {path}: {e}")),
@@ -146,14 +149,6 @@ const fn state_name(state: EngineState) -> &'static str {
     }
 }
 
-const fn index_kind_name(kind: IndexKind) -> &'static str {
-    match kind {
-        IndexKind::Unique => "unique",
-        IndexKind::Secondary => "secondary",
-        IndexKind::Search => "search",
-    }
-}
-
 fn with_weights(obj: Obj, ws: &[u16]) -> Obj {
     obj.when(!ws.is_empty(), |o| {
         o.list(
@@ -179,7 +174,7 @@ fn index_def_to_scalar(idx: &IndexDef, table: Option<&TableDef>) -> ScalarValue 
             .u("table_id", u64::from(idx.table_id))
             .s("table", table.map_or("", |t| t.name.as_str()))
             .s("name", &idx.name)
-            .s("kind", index_kind_name(idx.kind))
+            .s("kind", idx.kind.as_str())
             .strs("columns", cols),
         &idx.col_weights,
     )
@@ -201,7 +196,7 @@ fn status_indexes_to_scalars(st: &DbStatus, filter_tid: Option<u32>) -> Vec<Scal
         .collect()
 }
 
-fn status_to_scalar(path: &str, st: &DbStatus, inspect: bool) -> ScalarValue {
+pub(crate) fn status_to_scalar(path: &str, st: &DbStatus, inspect: bool) -> ScalarValue {
     let tables = st
         .tables
         .iter()
@@ -269,6 +264,10 @@ pub(crate) fn run_db(o: &CliOptions, sub: DbSubcmd) -> Res {
         DbSubcmd::Init => run_db_init(o),
         DbSubcmd::Import => run_db_import(o),
         DbSubcmd::Export => run_db_export(o),
+        DbSubcmd::Search => run_db_search(o),
+        DbSubcmd::Get => run_db_get(o),
+        DbSubcmd::Delete => run_db_delete(o),
+        DbSubcmd::Drop => run_db_drop(o),
         DbSubcmd::Compact => run_db_compact(o),
         DbSubcmd::Verify => run_db_verify(o),
         DbSubcmd::Status => run_db_status(o),
@@ -304,29 +303,7 @@ fn run_db_init(o: &CliOptions) -> Res {
     )
 }
 
-fn rescale_decimal(val: i128, src_scale: i8, prec: u8, dst_scale: i8) -> Option<ScalarValue> {
-    if prec == 0 || prec > 38 {
-        return None;
-    }
-    let diff = i32::from(dst_scale) - i32::from(src_scale);
-    let scaled = if diff >= 0 {
-        if val == 0 {
-            0
-        } else {
-            val.checked_mul(10i128.checked_pow(u32::try_from(diff).ok()?)?)?
-        }
-    } else {
-        let f = 10i128.checked_pow(u32::try_from(-diff).ok()?)?;
-        (val % f == 0).then_some(val / f)?
-    };
-    (scaled.unsigned_abs() < 10u128.pow(u32::from(prec))).then_some(ScalarValue::Decimal128 {
-        value: scaled,
-        precision: prec,
-        scale: dst_scale,
-    })
-}
-
-fn coerce_import_scalar(
+pub(crate) fn coerce_import_scalar(
     val: ScalarValue,
     target: &LogicalType,
     col: &str,
@@ -725,30 +702,8 @@ fn run_db_index_create(o: &CliOptions) -> Res {
         Some(DbIndexKindArg::Secondary) => IndexKind::Secondary,
         Some(DbIndexKindArg::Search) => IndexKind::Search,
     };
-    let weights = if o.index_weights.is_empty() {
-        Vec::new()
-    } else if o.index_weights.len() != o.index_cols.len() {
-        return Err(E::usage(format!(
-            "stury: --weights count ({}) must match --cols count ({})",
-            o.index_weights.len(),
-            o.index_cols.len()
-        )));
-    } else {
-        o.index_weights
-            .iter()
-            .map(|&w| {
-                let q = (w * 16.0).round();
-                (1.0..=f64::from(u16::MAX))
-                    .contains(&q)
-                    .then_some(q as u16)
-                    .ok_or_else(|| {
-                        E::usage(format!(
-                            "stury: --weights value {w} out of representable fixed-point range"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>, E>>()?
-    };
+    let weights = quantize_index_weights(kind, o.index_cols.len(), &o.index_weights)
+        .map_err(|e| E::usage(format!("stury: {e}")))?;
     let (id, tbl_name, col_names) = with_db_rw(db_dir, false, |db| {
         let def = db
             .table_def(table)
@@ -770,7 +725,7 @@ fn run_db_index_create(o: &CliOptions) -> Res {
                 .u("index_id", u64::from(id))
                 .s("table", tbl_name)
                 .s("name", name)
-                .s("kind", index_kind_name(kind))
+                .s("kind", kind.as_str())
                 .strs("columns", col_names),
             &weights,
         ),
@@ -825,4 +780,381 @@ fn run_db_index_drop(o: &CliOptions) -> Res {
             .s("name", name)
             .s("status", "dropped"),
     )
+}
+
+fn decode_cli_pk(def: &TableDef, pk_json: &str) -> Result<Vec<ScalarValue>, E> {
+    let tape = stury::formats::json::build(pk_json.as_bytes())
+        .map_err(|e| E::usage(format!("stury: invalid PK JSON '{pk_json}': {e}")))?;
+    decode_key_scalar(def, &def.pk_cols, tape.to_scalar(0), true)
+        .map_err(|e| E::usage(format!("stury: {e}")))
+}
+
+fn row_to_scalar_obj(def: &TableDef, row: Vec<ScalarValue>, score: Option<f64>) -> ScalarValue {
+    let mut fields = Vec::with_capacity(def.columns.len() + usize::from(score.is_some()));
+    if let Some(s) = score {
+        fields.push((Box::from("_score"), ScalarValue::Float64(s)));
+    }
+    for (col, val) in def.columns.iter().zip(row) {
+        fields.push((col.name.clone().into_boxed_str(), val));
+    }
+    ScalarValue::Struct(fields)
+}
+
+fn run_db_search(o: &CliOptions) -> Res {
+    let [db_dir, table, index, query] = o.files.as_slice() else {
+        return Err(E::usage(
+            "stury: usage: stury db search <DB_DIR> <TABLE> <INDEX> <QUERY> [--limit N] [--require-all]",
+        ));
+    };
+    if table.is_empty() || index.is_empty() {
+        return Err(E::usage("stury: table and index name cannot be empty"));
+    }
+    let db = open_db(db_dir, false, false)?;
+    let rtx = db.begin_read().map_err(db_err(db_dir))?;
+    let def = rtx
+        .table_def(table)
+        .ok_or_else(|| E::rt_at(db_dir, DbError::NotFound(format!("table '{table}'"))))?;
+    let opts = SearchOptions {
+        limit: Some(o.search_limit.unwrap_or(20)),
+        require_all_terms: o.search_require_all,
+        ..Default::default()
+    };
+    let hits = rtx
+        .search(table, index, query, &opts)
+        .map_err(db_err(db_dir))?;
+    let rows: Vec<ScalarValue> = hits
+        .into_iter()
+        .map(|h| row_to_scalar_obj(&def, h.row, Some(h.score)))
+        .collect();
+    emit_scalar_report(o, &rows)
+}
+
+fn run_db_get(o: &CliOptions) -> Res {
+    let [db_dir, table, pk_json] = o.files.as_slice() else {
+        return Err(E::usage(
+            "stury: usage: stury db get <DB_DIR> <TABLE> <PK_JSON>",
+        ));
+    };
+    if table.is_empty() {
+        return Err(E::usage("stury: table name cannot be empty"));
+    }
+    let db = open_db(db_dir, false, false)?;
+    let rtx = db.begin_read().map_err(db_err(db_dir))?;
+    let def = rtx
+        .table_def(table)
+        .ok_or_else(|| E::rt_at(db_dir, DbError::NotFound(format!("table '{table}'"))))?;
+    let pk = decode_cli_pk(&def, pk_json)?;
+    let rows: Vec<ScalarValue> = rtx
+        .get(table, &pk)
+        .map_err(db_err(db_dir))?
+        .into_iter()
+        .map(|r| row_to_scalar_obj(&def, r, None))
+        .collect();
+    emit_scalar_report(o, &rows)
+}
+
+fn run_db_delete(o: &CliOptions) -> Res {
+    let [db_dir, table, pk_json] = o.files.as_slice() else {
+        return Err(E::usage(
+            "stury: usage: stury db delete <DB_DIR> <TABLE> <PK_JSON>",
+        ));
+    };
+    if table.is_empty() {
+        return Err(E::usage("stury: table name cannot be empty"));
+    }
+    let (deleted, commit_seq) = with_db_rw(db_dir, false, |db| {
+        let mut tx = db.begin_write().map_err(db_err(db_dir))?;
+        let def = tx
+            .table_def(table)
+            .ok_or_else(|| E::rt_at(db_dir, DbError::NotFound(format!("table '{table}'"))))?;
+        let pk = decode_cli_pk(&def, pk_json)?;
+        let existed = tx.get(table, &pk).map_err(db_err(db_dir))?.is_some();
+        if !existed {
+            tx.abort();
+            return Ok((false, db.status().published_commit_seq));
+        }
+        tx.delete(table, &pk).map_err(db_err(db_dir))?;
+        let seq = tx.commit().map_err(db_err(db_dir))?;
+        Ok((true, seq))
+    })?;
+    emit_obj(
+        o,
+        Obj::new()
+            .s("path", db_dir)
+            .s("table", table)
+            .b("deleted", deleted)
+            .u("commit_seq", commit_seq),
+    )
+}
+
+fn run_db_drop(o: &CliOptions) -> Res {
+    let [db_dir, table] = o.files.as_slice() else {
+        return Err(E::usage("stury: usage: stury db drop <DB_DIR> <TABLE>"));
+    };
+    if table.is_empty() {
+        return Err(E::usage("stury: table name cannot be empty"));
+    }
+    let commit_seq = with_db_rw(db_dir, false, |db| {
+        let mut tx = db.begin_write().map_err(db_err(db_dir))?;
+        tx.drop_table(table).map_err(db_err(db_dir))?;
+        tx.commit().map_err(db_err(db_dir))
+    })?;
+    emit_obj(
+        o,
+        Obj::new()
+            .s("path", db_dir)
+            .s("table", table)
+            .s("status", "dropped")
+            .u("commit_seq", commit_seq),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::args::{Subcommand, parse_args_from};
+    use crate::cli::diag::{EXIT_NO_OUTPUT, EXIT_OK};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let d = std::env::temp_dir().join(format!(
+            "stury_cli_db_{tag}_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn db_search_get_delete_drop_lifecycle() {
+        let dir = tmp_dir("lifecycle");
+        let db = dir.to_string_lossy().into_owned();
+        let csv = dir.with_extension("csv");
+        fs::write(
+            &csv,
+            "id,title,body\n1,Rust Engine,fast columnar arrow\n2,Python API,pycapsule bindings arrow\n",
+        )
+        .unwrap();
+        let csv_s = csv.to_string_lossy().into_owned();
+
+        let run = |args: &[&str]| {
+            let o = parse_args_from(lexopt::Parser::from_args(args.iter().copied())).unwrap();
+            let Subcommand::Db(Some(sub)) = o.subcommand else {
+                panic!("expected db subcommand");
+            };
+            run_db(&o, sub)
+        };
+
+        assert!(matches!(
+            run(&["db", "init", &db]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        assert!(matches!(
+            run(&["db", "import", &db, "docs", &csv_s, "--key", "id"]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        assert!(matches!(
+            run(&[
+                "db",
+                "index",
+                "create",
+                &db,
+                "docs",
+                "idx_fts",
+                "--cols",
+                "title,body",
+                "--search",
+            ]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+
+        let out_search = dir.with_extension("search.json");
+        let out_search_s = out_search.to_string_lossy().into_owned();
+        assert!(matches!(
+            run(&[
+                "db",
+                "search",
+                &db,
+                "docs",
+                "idx_fts",
+                "arrow columnar",
+                "--limit",
+                "5",
+                "--require-all",
+                "-o",
+                &out_search_s,
+            ]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        let txt = fs::read_to_string(&out_search).unwrap();
+        assert!(
+            txt.contains("_score") && txt.contains("Rust Engine"),
+            "{txt}"
+        );
+        assert!(!txt.contains("Python API"), "{txt}");
+
+        let out_get = dir.with_extension("get.json");
+        let out_get_s = out_get.to_string_lossy().into_owned();
+        assert!(matches!(
+            run(&["db", "get", &db, "docs", "1", "-o", &out_get_s]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        assert!(
+            fs::read_to_string(&out_get)
+                .unwrap()
+                .contains("Rust Engine")
+        );
+        assert!(matches!(
+            run(&["db", "get", &db, "docs", "999", "-e"]),
+            Ok(crate::cli::RunExit::Code(EXIT_NO_OUTPUT))
+        ));
+
+        assert!(matches!(
+            run(&["db", "delete", &db, "docs", "1"]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        assert!(matches!(
+            run(&["db", "get", &db, "docs", "1", "-e"]),
+            Ok(crate::cli::RunExit::Code(EXIT_NO_OUTPUT))
+        ));
+
+        assert!(matches!(
+            run(&["db", "drop", &db, "docs"]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        assert!(run(&["db", "get", &db, "docs", "2"]).is_err());
+
+        // Verify indexes on dropped table are removed
+        let out_idx = dir.with_extension("indexes.json");
+        let out_idx_s = out_idx.to_string_lossy().into_owned();
+        assert!(matches!(
+            run(&["db", "index", "list", &db, "-o", &out_idx_s]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        let idx_txt = fs::read_to_string(&out_idx).unwrap();
+        assert!(!idx_txt.contains("idx_fts"), "{idx_txt}");
+
+        // Composite PK get/delete, missing delete preserves commit_seq, empty table, invalid JSON
+        let comp_csv = dir.with_extension("comp.csv");
+        fs::write(&comp_csv, "a,b,val\n1,x,first\n1,y,second\n").unwrap();
+        let comp_s = comp_csv.to_string_lossy().into_owned();
+        assert!(matches!(
+            run(&["db", "import", &db, "comp", &comp_s, "--key", "a,b"]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        let out_comp = dir.with_extension("comp.json");
+        let out_comp_s = out_comp.to_string_lossy().into_owned();
+        assert!(matches!(
+            run(&["db", "get", &db, "comp", r#"[1,"y"]"#, "-o", &out_comp_s]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        assert!(fs::read_to_string(&out_comp).unwrap().contains("second"));
+
+        let seq_before = open_db(&db, false, false)
+            .unwrap()
+            .status()
+            .published_commit_seq;
+        let out_del_miss = dir.with_extension("del_miss.json");
+        let out_del_miss_s = out_del_miss.to_string_lossy().into_owned();
+        assert!(matches!(
+            run(&[
+                "db",
+                "delete",
+                &db,
+                "comp",
+                r#"[1,"nope"]"#,
+                "-o",
+                &out_del_miss_s
+            ]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        let del_miss_txt = fs::read_to_string(&out_del_miss).unwrap();
+        assert!(
+            del_miss_txt.contains("\"deleted\": false"),
+            "{del_miss_txt}"
+        );
+        assert_eq!(
+            open_db(&db, false, false)
+                .unwrap()
+                .status()
+                .published_commit_seq,
+            seq_before
+        );
+
+        assert!(matches!(
+            run(&["db", "delete", &db, "comp", r#"[1,"x"]"#]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        assert!(matches!(
+            run(&["db", "get", &db, "comp", r#"[1,"x"]"#, "-e"]),
+            Ok(crate::cli::RunExit::Code(EXIT_NO_OUTPUT))
+        ));
+
+        // Invalid PK JSON and empty table name are usage errors (exit code 2)
+        assert_eq!(
+            run(&["db", "get", &db, "comp", "{bad"])
+                .unwrap_err()
+                .exit_code,
+            crate::cli::diag::EXIT_USAGE
+        );
+        assert_eq!(
+            run(&["db", "get", &db, "", "1"]).unwrap_err().exit_code,
+            crate::cli::diag::EXIT_USAGE
+        );
+        assert_eq!(
+            run(&["db", "delete", &db, "", "1"]).unwrap_err().exit_code,
+            crate::cli::diag::EXIT_USAGE
+        );
+        assert_eq!(
+            run(&["db", "search", &db, "", "idx", "q"])
+                .unwrap_err()
+                .exit_code,
+            crate::cli::diag::EXIT_USAGE
+        );
+
+        // --limit 0 is rejected as usage error
+        let bad_lim = parse_args_from(lexopt::Parser::from_args([
+            "db", "search", &db, "comp", "idx", "q", "--limit", "0",
+        ]));
+        assert_eq!(bad_lim.unwrap_err().exit_code, crate::cli::diag::EXIT_USAGE);
+
+        // 0 search hits with -e exits 4
+        assert!(matches!(
+            run(&[
+                "db",
+                "index",
+                "create",
+                &db,
+                "comp",
+                "idx_val_fts",
+                "--cols",
+                "val",
+                "--search",
+            ]),
+            Ok(crate::cli::RunExit::Code(EXIT_OK))
+        ));
+        assert!(matches!(
+            run(&[
+                "db",
+                "search",
+                &db,
+                "comp",
+                "idx_val_fts",
+                "nonexistent_token_xyz",
+                "-e",
+            ]),
+            Ok(crate::cli::RunExit::Code(EXIT_NO_OUTPUT))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&csv);
+        let _ = fs::remove_file(&comp_csv);
+        let _ = fs::remove_file(&out_search);
+        let _ = fs::remove_file(&out_get);
+        let _ = fs::remove_file(&out_idx);
+        let _ = fs::remove_file(&out_comp);
+        let _ = fs::remove_file(&out_del_miss);
+    }
 }

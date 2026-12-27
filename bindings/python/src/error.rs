@@ -43,6 +43,12 @@ create_exception!(
 );
 create_exception!(
     stury,
+    SturyConflictError,
+    SturyError,
+    "Optimistic .dbsty/ transaction write conflict."
+);
+create_exception!(
+    stury,
     SturyIoError,
     SturyError,
     "Underlying I/O or filesystem error."
@@ -56,6 +62,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SturyQueryError", py.get_type::<SturyQueryError>())?;
     m.add("SturySchemaError", py.get_type::<SturySchemaError>())?;
     m.add("SturyBusyError", py.get_type::<SturyBusyError>())?;
+    m.add("SturyConflictError", py.get_type::<SturyConflictError>())?;
     m.add("SturyIoError", py.get_type::<SturyIoError>())?;
     Ok(())
 }
@@ -94,10 +101,12 @@ pub fn db_err(err: DbError) -> PyErr {
     }
 }
 
-/// Maps a `.dbsty/` [`TxError`] into a Python exception (`TxError::Busy` -> [`SturyBusyError`]).
+/// Maps a `.dbsty/` [`TxError`] into a Python exception (`TxError::Busy` -> [`SturyBusyError`],
+/// `TxError::WriteConflict` -> [`SturyConflictError`]).
 pub fn tx_err(err: TxError) -> PyErr {
     match err {
         TxError::Busy => SturyBusyError::new_err("exclusive write transaction already active"),
+        TxError::WriteConflict => SturyConflictError::new_err("transaction write conflict"),
         TxError::IoPoisoned => SturyIoError::new_err("database engine is I/O poisoned"),
         TxError::Db(d) => db_err(d),
         other => SturyError::new_err(other.to_string()),

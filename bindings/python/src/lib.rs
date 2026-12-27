@@ -47,6 +47,7 @@ fn _stury(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<db::Database>()?;
     m.add_class::<db::ReadTx>()?;
     m.add_class::<db::WriteTx>()?;
+    m.add_class::<db::OptimisticTx>()?;
 
     Ok(())
 }

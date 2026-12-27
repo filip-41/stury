@@ -576,6 +576,27 @@ STURY_API stury_err_t stury_db_index_ls_json(const stury_db_t *db, stury_bytes_t
 STURY_API stury_err_t stury_db_search_json(const stury_db_t *db, const char *table, size_t table_len, const char *index_name, size_t index_name_len, const char *query, size_t query_len, uint32_t limit, stury_bytes_t *out_json);
 STURY_API stury_err_t stury_db_compact(const stury_db_t *db, stury_bytes_t *out_stats_json_opt);
 STURY_API stury_err_t stury_db_stat_json(const stury_db_t *db, stury_bytes_t *out_json);
+STURY_API stury_err_t stury_db_query_stream_params(
+    const stury_db_t        *db,
+    const char              *sql,
+    size_t                   sql_len,
+    const uint8_t           *params_json,
+    size_t                   params_json_len,
+    struct ArrowArrayStream *out_stream
+);
+STURY_API stury_err_t stury_db_verify_json(const stury_db_t *db, stury_bytes_t *out_json);
+STURY_API stury_err_t stury_db_read_get_by_index(
+    const stury_db_read_t *tx,
+    const char            *table,
+    size_t                 table_len,
+    const char            *index_name,
+    size_t                 index_name_len,
+    const uint8_t         *key_json,
+    size_t                 key_json_len,
+    stury_bytes_t         *out_rows_json
+);
+STURY_API stury_err_t stury_db_write_savepoint(stury_db_write_t *tx, size_t *out_sp);
+STURY_API stury_err_t stury_db_write_rollback_to(stury_db_write_t *tx, size_t sp);
 
 /* Streaming HTML5 Rewriter (`stury_html_rewriter_*`, `stury_html_el_*`) */
 typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, size_t len);

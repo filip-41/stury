@@ -30,6 +30,8 @@ pub enum IoError {
     StorageFull,
     /// Operating system denied permission for the requested operation.
     PermissionDenied,
+    /// Underlying filesystem is mounted read-only (`EROFS`).
+    ReadOnlyFilesystem,
     /// Spill write would exceed the configured `max_spill_bytes` budget.
     SpillLimitExceeded,
     /// Memory allocation failed while servicing the I/O operation.
@@ -56,6 +58,7 @@ impl fmt::Display for IoError {
             Self::WouldBlock => "operation would block",
             Self::StorageFull => "storage full",
             Self::PermissionDenied => "permission denied",
+            Self::ReadOnlyFilesystem => "read-only filesystem",
             Self::SpillLimitExceeded => "spill byte limit exceeded",
             Self::OutOfMemory => "out of memory",
             Self::BrokenPipe => "broken pipe",
@@ -81,6 +84,7 @@ impl From<std::io::Error> for IoError {
             ErrorKind::WouldBlock => Self::WouldBlock,
             ErrorKind::StorageFull => Self::StorageFull,
             ErrorKind::PermissionDenied => Self::PermissionDenied,
+            ErrorKind::ReadOnlyFilesystem => Self::ReadOnlyFilesystem,
             ErrorKind::OutOfMemory => Self::OutOfMemory,
             ErrorKind::BrokenPipe => Self::BrokenPipe,
             ErrorKind::InvalidData => Self::Corrupt,
@@ -1314,6 +1318,67 @@ pub trait StoreVfs: Send + Sync {
     /// Attempts to acquire a non-blocking exclusive lock on `name`, returning
     /// [`IoError::WouldBlock`] if the lock is already held.
     fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError>;
+
+    /// Attempts to acquire a non-blocking shared (reader) lock on `name`, returning
+    /// [`IoError::WouldBlock`] if an exclusive lock is already held.
+    fn try_lock_shared(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError>;
+}
+
+/// Retries `try_once` with bounded exponential backoff (`1ms..50ms`) up to `busy_timeout_ms`
+/// when `try_once` returns [`IoError::WouldBlock`].
+///
+/// Under `no_std` or `wasm32-unknown-unknown`, performs a single non-blocking attempt.
+#[cfg_attr(not(feature = "dbsty"), allow(dead_code))]
+pub(crate) fn acquire_store_lock_with_timeout(
+    busy_timeout_ms: u64,
+    mut try_once: impl FnMut() -> Result<Box<dyn StoreLock>, IoError>,
+) -> Result<Box<dyn StoreLock>, IoError> {
+    #[cfg(all(
+        feature = "std",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    {
+        let deadline = if busy_timeout_ms == 0 {
+            None
+        } else {
+            Some(
+                std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_millis(busy_timeout_ms)),
+            )
+        };
+        let mut sleep_ms = 1u64;
+        loop {
+            match try_once() {
+                Ok(guard) => return Ok(guard),
+                Err(IoError::WouldBlock) => {
+                    let Some(maybe_dl) = deadline else {
+                        return Err(IoError::WouldBlock);
+                    };
+                    let wait = if let Some(dl) = maybe_dl {
+                        let now = std::time::Instant::now();
+                        if now >= dl {
+                            return Err(IoError::WouldBlock);
+                        }
+                        let rem = dl.saturating_duration_since(now);
+                        std::time::Duration::from_millis(sleep_ms).min(rem)
+                    } else {
+                        std::time::Duration::from_millis(sleep_ms)
+                    };
+                    std::thread::sleep(wait);
+                    sleep_ms = (sleep_ms * 2).min(50);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+    #[cfg(not(all(
+        feature = "std",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    )))]
+    {
+        let _ = busy_timeout_ms;
+        try_once()
+    }
 }
 
 /// Returns `true` if `name` (or its stem before the first `.`) is a Windows reserved DOS device
@@ -1629,6 +1694,27 @@ impl StoreVfs for OsStoreVfs {
             .truncate(false)
             .open(path)?;
         match file.try_lock() {
+            Ok(()) => Ok(Box::new(OsStoreLock {
+                file: OsStoreFile::from_file(file),
+            })),
+            Err(std::fs::TryLockError::WouldBlock) => Err(IoError::WouldBlock),
+            Err(std::fs::TryLockError::Error(e)) => Err(IoError::from(e)),
+        }
+    }
+
+    fn try_lock_shared(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
+        let path = self.resolve(name)?;
+        let file = match std::fs::OpenOptions::new().read(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?,
+            Err(e) => return Err(IoError::from(e)),
+        };
+        match file.try_lock_shared() {
             Ok(()) => Ok(Box::new(OsStoreLock {
                 file: OsStoreFile::from_file(file),
             })),
@@ -1995,6 +2081,7 @@ mod tests {
                 vfs.try_lock_exclusive(bad).err(),
                 Some(IoError::InvalidInput)
             );
+            assert_eq!(vfs.try_lock_shared(bad).err(), Some(IoError::InvalidInput));
         }
 
         // Create, duplicate reject, write_all_at, read_at / read_exact_at, set_len, sync.
@@ -2057,10 +2144,31 @@ mod tests {
         drop(lock1);
         let lock2 = vfs.try_lock_exclusive("LOCK").unwrap();
         assert_eq!(lock2.file_len(), Ok(64));
+        assert_eq!(vfs.try_lock_shared("LOCK").err(), Some(IoError::WouldBlock));
         drop(lock2);
+
+        let sh1 = vfs.try_lock_shared("GC.lock").unwrap();
+        let sh2 = vfs.try_lock_shared("GC.lock").unwrap();
+        assert_eq!(
+            vfs.try_lock_exclusive("GC.lock").err(),
+            Some(IoError::WouldBlock)
+        );
+        drop(sh1);
+        assert_eq!(
+            vfs.try_lock_exclusive("GC.lock").err(),
+            Some(IoError::WouldBlock)
+        );
+        drop(sh2);
+        let gx = vfs.try_lock_exclusive("GC.lock").unwrap();
+        assert_eq!(
+            vfs.try_lock_shared("GC.lock").err(),
+            Some(IoError::WouldBlock)
+        );
+        drop(gx);
 
         vfs.remove_file("seg1.wal").unwrap();
         vfs.remove_file("LOCK").unwrap();
+        vfs.remove_file("GC.lock").unwrap();
         assert!(vfs.read_dir_names().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);

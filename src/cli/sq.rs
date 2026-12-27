@@ -420,10 +420,7 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             return Ok(ex);
         }
     } else if uses_in && !(o.raw_input && o.slurp) {
-        if inputs_uses == 1
-            && !uses_load_input
-            && let Some(rn) = sq_runner.as_mut()
-        {
+        if inputs_uses == 1 && !uses_load_input {
             let mut stream = CliLazyInputStream::new(o, &prep.exec, cfg)?;
             let mut stream_ro = ro.clone();
             if o.max_steps.is_none() {
@@ -431,8 +428,8 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             }
             let mut stop_exit: Option<RunExit> = None;
             let mut io_err: Option<E> = None;
-            let res = rn.eval_stream_inputs(&prep.eng, &mut stream, &stream_ro, |sv| {
-                match sink.emit_values(&[sv], &mut out, &mut em, &mut tr) {
+            let mut emit_stream =
+                |sv: ScalarValue| match sink.emit_values(&[sv], &mut out, &mut em, &mut tr) {
                     Ok(()) => Ok(()),
                     Err(we) => {
                         match map_write_err(we) {
@@ -441,8 +438,17 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                         }
                         Err(QueryError::SqRuntime(String::from("sq output stop")))
                     }
-                }
-            });
+                };
+            let res = if let Some(rn) = sq_runner.as_mut() {
+                rn.eval_stream_inputs(&prep.eng, &mut stream, &stream_ro, &mut emit_stream)
+            } else {
+                prep.eng.eval_compiled_sq_stream_with_inputs(
+                    &prep.c,
+                    &mut stream,
+                    &stream_ro,
+                    &mut emit_stream,
+                )
+            };
             stream.finish_quarantine()?;
             if let Some(ex) = stop_exit {
                 return Ok(ex);
@@ -932,5 +938,61 @@ mod tests {
             SqSessionRunner::try_new(&c, &ro).is_none(),
             "__sq_finding queries must decline SqSessionRunner so loc.format/loc.file are preserved"
         );
+    }
+
+    #[test]
+    fn sq_for_in_inputs_streams_lazily_via_cli() {
+        let dir = std::env::temp_dir().join(format!("stury_sq_lazy_inputs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nd_path = dir.join("items.ndjson");
+        let rows = if cfg!(miri) { 20usize } else { 2_000usize };
+        let mut ndjson = String::new();
+        let pad = "p".repeat(512);
+        let mut expected_sum = 0i64;
+        for i in 0..rows {
+            use std::fmt::Write as _;
+            let _ = writeln!(ndjson, "{{\"n\":{i},\"pad\":\"{pad}\"}}");
+            expected_sum += i as i64;
+        }
+        std::fs::write(&nd_path, &ndjson).unwrap();
+
+        // 1. Fast session streaming path (`for x in inputs { ... }`).
+        let out_for = dir.join("for.out");
+        let o_for = CliOptions {
+            compact: true,
+            max_memory: Some(512 * 1024),
+            filter: Some("sum(for x in inputs { yield x.n })".into()),
+            files: vec![nd_path.to_string_lossy().into_owned()],
+            output_file: Some(out_for.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(run_sq(&o_for, None).unwrap(), RunExit::Code(EXIT_OK));
+        assert_eq!(
+            std::fs::read_to_string(&out_for).unwrap(),
+            format!("{expected_sum}\n")
+        );
+
+        // 2. Full host streaming path (`can_use_fast_sq_session == false` due to `source_format`).
+        let out_full = dir.join("full.out");
+        let o_full = CliOptions {
+            compact: true,
+            max_memory: Some(512 * 1024),
+            filter: Some("for x in inputs { yield {n: x.n, f: source_format()} }".into()),
+            files: vec![nd_path.to_string_lossy().into_owned()],
+            output_file: Some(out_full.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(run_sq(&o_full, None).unwrap(), RunExit::Code(EXIT_OK));
+        let full_text = std::fs::read_to_string(&out_full).unwrap();
+        let full_lines: Vec<&str> = full_text.lines().collect();
+        assert_eq!(full_lines.len(), rows);
+        assert!(
+            full_lines[0].contains("\"f\":\"unknown\""),
+            "expected source_format() output, got: {}",
+            full_lines[0]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

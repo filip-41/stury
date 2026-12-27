@@ -1329,6 +1329,23 @@ fn dict_match_mask(values: &ColumnVector<'_>, op: &PredicateOp) -> Vec<bool> {
     dm
 }
 
+/// Applies a slice of conjunctive [`ScanPredicate`]s to `batch` using `sel` as scratch space.
+pub fn apply_scan_predicates(
+    preds: &[ScanPredicate],
+    batch: &mut VectorBatch<'_>,
+    sel: &mut Vec<u32>,
+) {
+    for sp in preds {
+        if let Some(col) = batch.columns.get(sp.col) {
+            eval_column_predicate(col, &sp.op, batch.sel.as_deref(), batch.raw_len, sel);
+            batch.apply_selection(sel.clone());
+            if batch.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
 /// Evaluates `op` against `col`, appending every matching physical row index into `sel_out`.
 pub fn eval_column_predicate(
     col: &ColumnVector<'_>,

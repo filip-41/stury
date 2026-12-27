@@ -244,6 +244,7 @@ const FLAGS: &[FlagSpec] = &[
     ),
     flag!("stdio", "Serve JSON-RPC/NDJSON over stdin/stdout"),
     flag!("socket", File, "Unix domain socket path for serve"),
+    flag!("db", Dir, "Keep a warm .dbsty/ database open in serve"),
     flag!("max-cache", Any, "Max cached queries/schemas in serve"),
     flag!("max-request-bytes", Any, "Max request size in bytes"),
     flag!(
@@ -349,6 +350,11 @@ const FLAGS: &[FlagSpec] = &[
     flag!("edit-anchors", "Allow unsharing YAML anchors"),
     flag!("key", Any, "Primary key column(s)"),
     flag!("budget-bytes", Any, "Compaction byte budget (db compact)"),
+    flag!("limit", Any, "Maximum search hits (db search)"),
+    flag!(
+        "require-all",
+        "Require all query terms to match (db search)"
+    ),
     flag!("cols", Any, "Indexed column(s) (db index create)"),
     flag!("unique", "Create unique index"),
     flag!("secondary", "Create secondary index"),
@@ -788,6 +794,7 @@ USAGE:
 OPTIONS:
   --stdio                  Serve requests over stdin/stdout
   --socket PATH            Listen on Unix domain socket (removed cleanly on exit)
+  --db DIR                 Keep a warm .dbsty/ database open for db_* operations
   --max-cache N            Max cached compiled queries & schemas (default: 128; 0 disables)
   --max-request-bytes N    Max request payload size in bytes (default: 4194304)
   --conn-timeout SECS      Max lifetime per client connection
@@ -798,7 +805,8 @@ OPTIONS:
 
 OPERATIONS:
   ping, version, stats, query, validate/check, convert/fmt,
-  diff, edit, patch, merge, inspect, schema.check, schema.infer, schema.impact
+  diff, edit, patch, merge, inspect, schema.check, schema.infer, schema.impact,
+  db_status, db_query, db_get, db_put, db_delete, db_search, db_compact
 ";
 
 pub(crate) const HELP_MCP: &str = "\

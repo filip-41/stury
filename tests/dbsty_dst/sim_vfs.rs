@@ -858,6 +858,7 @@ struct SimVfsInner {
     volatile_dir: BTreeMap<String, u64>,
     inodes: BTreeMap<u64, Inode>,
     locked_inodes: BTreeMap<u64, u64>,
+    shared_locks: BTreeMap<u64, usize>,
     config: FaultConfig,
     io_op_count: u64,
     kind_counts: [u64; OpKind::COUNT],
@@ -879,6 +880,7 @@ impl SimVfsInner {
             volatile_dir: BTreeMap::new(),
             inodes: BTreeMap::new(),
             locked_inodes: BTreeMap::new(),
+            shared_locks: BTreeMap::new(),
             config,
             io_op_count: 0,
             kind_counts: [0; OpKind::COUNT],
@@ -1038,6 +1040,7 @@ impl SimVfsInner {
         self.crash_count += 1;
         self.last_crash_op = Some(self.io_op_count);
         self.locked_inodes.clear();
+        self.shared_locks.clear();
         self.consecutive_would_block = 0;
 
         let mut crash_rng = SimRng::new(crash_seed);
@@ -1778,7 +1781,9 @@ impl StoreVfs for SimVfs {
             id
         };
 
-        if g.locked_inodes.contains_key(&inode_id) {
+        if g.locked_inodes.contains_key(&inode_id)
+            || g.shared_locks.get(&inode_id).copied().unwrap_or(0) > 0
+        {
             g.record_trace(
                 seq,
                 epoch,
@@ -1803,7 +1808,49 @@ impl StoreVfs for SimVfs {
                 inode_id,
                 epoch,
             },
-            lock_token,
+            lock_token: Some(lock_token),
+        }))
+    }
+
+    fn try_lock_shared(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
+        validate_store_segment(name)?;
+        let mut g = self.lock_inner();
+        let (seq, epoch) = g.begin_simple_op(OpKind::TryLock, name)?;
+
+        let inode_id = if let Some(&existing) = g.volatile_dir.get(name) {
+            existing
+        } else {
+            let id = g.next_inode_id;
+            g.next_inode_id += 1;
+            g.inodes.insert(id, Inode::new(name));
+            g.volatile_dir.insert(String::from(name), id);
+            id
+        };
+
+        if g.locked_inodes.contains_key(&inode_id) {
+            g.record_trace(
+                seq,
+                epoch,
+                OpKind::TryLock,
+                name,
+                (0, 0),
+                OpOutcome::Error(IoError::WouldBlock),
+            );
+            return Err(IoError::WouldBlock);
+        }
+
+        *g.shared_locks.entry(inode_id).or_insert(0) += 1;
+        if let Some(inode) = g.inodes.get_mut(&inode_id) {
+            inode.open_handles += 1;
+        }
+        g.record_trace(seq, epoch, OpKind::TryLock, name, (0, 0), OpOutcome::Ok);
+        Ok(Box::new(SimLock {
+            file: SimFile {
+                inner: Arc::clone(&self.inner),
+                inode_id,
+                epoch,
+            },
+            lock_token: None,
         }))
     }
 }
@@ -2273,7 +2320,8 @@ impl ReadAt for SimReadOnlyFile {
     }
 }
 
-/// Exclusive advisory lock handle returned by [`SimVfs::try_lock_exclusive`].
+/// Advisory lock handle returned by [`SimVfs::try_lock_exclusive`] or
+/// [`SimVfs::try_lock_shared`].
 ///
 /// Implements [`StoreLock`] (and [`StoreFile`]). Releases the lock automatically on drop unless
 /// already detached by simulated power loss (in which case dropping never disturbs a newer
@@ -2281,7 +2329,8 @@ impl ReadAt for SimReadOnlyFile {
 #[derive(Debug)]
 pub struct SimLock {
     file: SimFile,
-    lock_token: u64,
+    /// `Some(token)` for exclusive locks, `None` for shared reader locks.
+    lock_token: Option<u64>,
 }
 
 impl ReadAt for SimLock {
@@ -2340,10 +2389,17 @@ impl StoreLock for SimLock {}
 impl Drop for SimLock {
     fn drop(&mut self) {
         let mut g = self.file.lock_inner();
-        if self.file.epoch == g.epoch
-            && g.locked_inodes.get(&self.file.inode_id) == Some(&self.lock_token)
-        {
-            g.locked_inodes.remove(&self.file.inode_id);
+        if self.file.epoch == g.epoch {
+            if let Some(token) = self.lock_token {
+                if g.locked_inodes.get(&self.file.inode_id) == Some(&token) {
+                    g.locked_inodes.remove(&self.file.inode_id);
+                }
+            } else if let Some(count) = g.shared_locks.get_mut(&self.file.inode_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    g.shared_locks.remove(&self.file.inode_id);
+                }
+            }
         }
     }
 }

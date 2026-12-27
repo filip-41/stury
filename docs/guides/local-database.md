@@ -329,6 +329,25 @@ stury db export app.dbsty users --to ndjson
 
 Pass `--threads N` to parallelize large exports, or `-e` (`--exit-status`) if a script needs exit code `4` when the exported table has zero rows.
 
+### Point reads, search, deletes, and dropping tables
+
+Use the dedicated single-row and search subcommands without writing SQL:
+
+```sh
+# Full-text BM25F/trigram search returning ranked hits with _score
+stury db search app.dbsty articles idx_articles_fts "rust arrow" --limit 10 --require-all --to table
+
+# Point-fetch one row by JSON-encoded primary key (scalar or array for composite PKs)
+stury db get app.dbsty users 42
+stury db get app.dbsty users 999 -e  # exits with code 4 when not found
+
+# Delete one row by primary key
+stury db delete app.dbsty users 42
+
+# Drop a table
+stury db drop app.dbsty temp_import
+```
+
 ### Compaction
 
 Repeated imports, upserts, and index updates create additional columnar segments, free index pages, and dead bytes in the value log. Run `stury db compact` to merge segments and reclaim disk space:

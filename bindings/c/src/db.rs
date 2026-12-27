@@ -10,17 +10,17 @@ use std::sync::atomic::AtomicBool;
 
 use stury::engine::vm::JqRunConfig;
 use stury::host::OsStoreVfs;
-use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit, coerce_scalar_to_type};
+use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::store::{
-    ColumnSpec, DbEngine, DbOptions, EngineState, IndexKind, ReadTx, SearchOptions, TableDef,
-    TxError, WriteTx, attach_db_tables,
+    ColumnSpec, DbEngine, DbOptions, EngineState, IndexDef, IndexKind, ReadTx, SearchOptions,
+    TableDef, TxError, WriteTx, attach_db_tables, decode_key_scalar,
 };
 
 use crate::arrow::ArrowArrayStream;
 use crate::arrow::stream::stream_from_query_plan;
 use crate::bytes::{
-    SturyBytes, check_out_ptr, push_u64s, req_bytes, req_str, write_json_out, write_out,
+    SturyBytes, check_out_ptr, opt_bytes, push_u64s, req_bytes, req_str, write_json_out, write_out,
 };
 use crate::error::{FfiError, PoisonableHandle, STURY_ERR_SYNTAX, SturyErr};
 use crate::ops::{STURY_LANG_JQ, STURY_LANG_SQ, SturyLang, scalar_to_json_bytes};
@@ -50,9 +50,7 @@ pub struct SturyDbRead {
 
 /// Opaque exclusive write transaction handle (`stury_db_write_t`), owning `'static` [`WriteTx`].
 pub struct SturyDbWrite {
-    engine: Arc<DbEngine>,
     tx: WriteTx,
-    created_tables: Vec<TableDef>,
     poisoned: AtomicBool,
 }
 
@@ -64,150 +62,24 @@ fn parse_json_scalar(bytes: &[u8]) -> Result<ScalarValue, FfiError> {
     Ok(tape.to_scalar(0))
 }
 
-fn ts_unit_ns(unit: TimeUnit) -> i128 {
-    match unit {
-        TimeUnit::Second => 1_000_000_000,
-        TimeUnit::Millisecond => 1_000_000,
-        TimeUnit::Microsecond => 1_000,
-        TimeUnit::Nanosecond => 1,
-    }
-}
-
 pub fn coerce_scalar_to_col(val: ScalarValue, col: &ColumnSpec) -> Result<ScalarValue, FfiError> {
-    use LogicalType as LT;
-    use ScalarValue as SV;
-    if val.is_null_or_absent() {
-        return col.nullable.then_some(SV::Null).ok_or_else(|| {
-            FfiError::type_mismatch(format!("non-nullable column `{}` received null", col.name))
-        });
-    }
-    let ty = col.logical_type.unwrap_dict();
-    let coerced = coerce_scalar_to_type(ty, val);
-    match (ty, coerced) {
-        (LT::Variant, v @ SV::Variant(_)) => Ok(v),
-        (LT::Variant, other) => stury::model::columnar::ColumnVector::try_from_scalars(
-            LT::Variant,
-            std::slice::from_ref(&other),
-        )
-        .map(|col| col.slice_row_typed_scalar(0))
-        .ok_or_else(|| {
-            FfiError::type_mismatch(format!("failed to encode variant for `{}`", col.name))
-        }),
-        (
-            LT::Decimal { precision, scale },
-            SV::Decimal128 {
-                value,
-                scale: v_scale,
-                ..
-            },
-        ) => {
-            let scaled = if v_scale == *scale {
-                value
-            } else if *scale > v_scale {
-                let factor = 10_i128
-                    .checked_pow((*scale - v_scale) as u32)
-                    .ok_or_else(|| FfiError::type_mismatch("decimal scale overflow"))?;
-                value
-                    .checked_mul(factor)
-                    .ok_or_else(|| FfiError::type_mismatch("decimal value overflow"))?
-            } else {
-                let factor = 10_i128
-                    .checked_pow((v_scale - *scale) as u32)
-                    .ok_or_else(|| FfiError::type_mismatch("decimal scale overflow"))?;
-                value / factor
-            };
-            Ok(SV::Decimal128 {
-                value: scaled,
-                precision: *precision,
-                scale: *scale,
-            })
-        }
-        (LT::Bool, v @ SV::Bool(_))
-        | (LT::Int32, v @ SV::Int32(_))
-        | (LT::Int64, v @ SV::Int64(_))
-        | (LT::UInt64, v @ SV::UInt64(_))
-        | (LT::Float64, v @ SV::Float64(_))
-        | (LT::Utf8, v @ SV::Utf8(_))
-        | (LT::Binary, v @ SV::Binary(_))
-        | (LT::Date32, v @ SV::Date32(_))
-        | (LT::List(_), v @ SV::List(_))
-        | (LT::Struct(_), v @ SV::Struct(_)) => Ok(v),
-        (LT::Int32, SV::Int64(n)) => i32::try_from(n)
-            .map(SV::Int32)
-            .map_err(|_| FfiError::type_mismatch(format!("column `{}` overflows i32", col.name))),
-        (LT::Int32, SV::UInt64(n)) => i32::try_from(n)
-            .map(SV::Int32)
-            .map_err(|_| FfiError::type_mismatch(format!("column `{}` overflows i32", col.name))),
-        (LT::Int64, SV::UInt64(n)) => i64::try_from(n)
-            .map(SV::Int64)
-            .map_err(|_| FfiError::type_mismatch(format!("column `{}` overflows i64", col.name))),
-        (LT::UInt64, SV::Int64(n)) if n >= 0 => Ok(SV::UInt64(n as u64)),
-        (LT::UInt64, SV::Int32(n)) if n >= 0 => Ok(SV::UInt64(n as u64)),
-        (LT::Date32, SV::Int64(n)) => i32::try_from(n)
-            .map(SV::Date32)
-            .map_err(|_| FfiError::type_mismatch("date32 overflows i32")),
-        (LT::Timestamp64 { unit, tz_id }, SV::Int64(ticks)) => Ok(SV::Timestamp64 {
-            ticks,
-            unit: *unit,
-            tz_id: *tz_id,
-        }),
-        (
-            LT::Timestamp64 { unit, tz_id },
-            SV::Timestamp64 {
-                ticks,
-                unit: v_unit,
-                ..
-            },
-        ) => {
-            let scaled = if v_unit == *unit {
-                ticks
-            } else {
-                let ns = i128::from(ticks) * ts_unit_ns(v_unit);
-                i64::try_from(ns.div_euclid(ts_unit_ns(*unit)))
-                    .map_err(|_| FfiError::type_mismatch("timestamp64 overflows i64"))?
-            };
-            Ok(SV::Timestamp64 {
-                ticks: scaled,
-                unit: *unit,
-                tz_id: *tz_id,
-            })
-        }
-        (LT::Binary, SV::Utf8(s)) => Ok(SV::Binary(s.into_bytes())),
-        (_, other) => Err(FfiError::type_mismatch(format!(
-            "cannot coerce {other:?} for column `{}` ({:?})",
-            col.name, col.logical_type
-        ))),
-    }
+    stury::ops::store::coerce_scalar_to_col(val, col, true).map_err(FfiError::from)
 }
 
 pub fn decode_pk_scalar(def: &TableDef, raw: ScalarValue) -> Result<Vec<ScalarValue>, FfiError> {
-    let elems = match raw {
-        ScalarValue::List(xs) => xs,
-        single if def.pk_cols.len() == 1 => vec![single],
-        _ => {
-            return Err(FfiError::invalid_arg(format!(
-                "table `{}` has composite primary key ({} columns); pass an array/sequence",
-                def.name,
-                def.pk_cols.len()
-            )));
-        }
-    };
-    if elems.len() != def.pk_cols.len() {
-        return Err(FfiError::invalid_arg(format!(
-            "PK length {} != expected {}",
-            elems.len(),
-            def.pk_cols.len()
-        )));
-    }
-    let mut pk = Vec::with_capacity(elems.len());
-    for (val, &col_idx) in elems.into_iter().zip(&def.pk_cols) {
-        pk.push(coerce_scalar_to_col(val, &def.columns[col_idx])?);
-    }
-    Ok(pk)
+    decode_key_scalar(def, &def.pk_cols, raw, true).map_err(FfiError::from)
 }
 
 fn decode_pk_values(def: &TableDef, pk_json: &[u8]) -> Result<Vec<ScalarValue>, FfiError> {
     decode_pk_scalar(def, parse_json_scalar(pk_json)?)
+}
+
+pub fn decode_index_key_scalar(
+    def: &TableDef,
+    idx: &IndexDef,
+    raw: ScalarValue,
+) -> Result<Vec<ScalarValue>, FfiError> {
+    decode_key_scalar(def, &idx.cols, raw, true).map_err(FfiError::from)
 }
 
 pub fn decode_row_scalar(def: &TableDef, raw: ScalarValue) -> Result<Vec<ScalarValue>, FfiError> {
@@ -445,9 +317,7 @@ unsafe fn begin_write_with(
         check_out_ptr(out_tx, "out_tx")?;
         let tx = open_tx(&d.engine)?;
         let handle = Box::new(SturyDbWrite {
-            engine: Arc::clone(&d.engine),
             tx,
-            created_tables: Vec::new(),
             poisoned: AtomicBool::new(false),
         });
         // SAFETY: `out_tx` was validated non-NULL above.
@@ -541,14 +411,7 @@ pub unsafe extern "C" fn stury_db_write_create_table(
         if pk_cols.is_empty() && !cols.is_empty() {
             pk_cols.push(0);
         }
-        let table_id =
-            w.tx.create_table(table_name, cols.clone(), pk_cols.clone())?;
-        w.created_tables.push(TableDef {
-            table_id,
-            name: table_name.to_owned(),
-            columns: cols,
-            pk_cols,
-        });
+        let _table_id = w.tx.create_table(table_name, cols, pk_cols)?;
         Ok(())
     })
 }
@@ -570,8 +433,9 @@ pub unsafe extern "C" fn stury_db_write_put(
         let table_name = unsafe { req_str(table, table_len, "table")? };
         // SAFETY: Same as above.
         let row_bytes = unsafe { req_bytes(row_json, row_json_len, "row_json")? };
-        // Look up the table definition (checking both committed catalog and RYOW uncommitted tables).
-        let def = resolve_write_table_def(w, table_name)?;
+        let def =
+            w.tx.table_def(table_name)
+                .ok_or_else(|| FfiError::not_found(format!("table `{table_name}` not found")))?;
         let row = decode_row_values(&def, row_bytes)?;
         w.tx.put(table_name, row)?;
         Ok(())
@@ -595,22 +459,13 @@ pub unsafe extern "C" fn stury_db_write_delete(
         let table_name = unsafe { req_str(table, table_len, "table")? };
         // SAFETY: Same as above.
         let pk_bytes = unsafe { req_bytes(pk_json, pk_json_len, "pk_json")? };
-        let def = resolve_write_table_def(w, table_name)?;
+        let def =
+            w.tx.table_def(table_name)
+                .ok_or_else(|| FfiError::not_found(format!("table `{table_name}` not found")))?;
         let pk = decode_pk_values(&def, pk_bytes)?;
         w.tx.delete(table_name, &pk)?;
         Ok(())
     })
-}
-
-/// Resolves a table's [`TableDef`] inside a write transaction, checking uncommitted tables
-/// created in the current transaction before falling back to the committed catalog.
-fn resolve_write_table_def(w: &SturyDbWrite, table_name: &str) -> Result<TableDef, FfiError> {
-    if let Some(def) = w.created_tables.iter().rev().find(|t| t.name == table_name) {
-        return Ok(def.clone());
-    }
-    w.engine
-        .table_def(table_name)
-        .ok_or_else(|| FfiError::not_found(format!("table `{table_name}` not found")))
 }
 
 /// Commits and consumes `tx` (always frees `tx`, even if commit returns an error).
@@ -672,17 +527,144 @@ pub unsafe extern "C" fn stury_db_query_stream(
     sql_len: usize,
     out_stream: *mut ArrowArrayStream,
 ) -> SturyErr {
+    // SAFETY: Forwarding pointer validity contract from caller.
+    unsafe { stury_db_query_stream_params(db, sql, sql_len, std::ptr::null(), 0, out_stream) }
+}
+
+/// Executes a parameterized SQL query against all visible tables in `db` (pinned to a single MVCC
+/// snapshot) and streams results as a zero-copy Apache Arrow `ArrowArrayStream`.
+///
+/// When non-empty, `params_json` must be a JSON object mapping parameter names (without `$`) to
+/// scalar values. Passing `(NULL, 0)` executes the query without bound parameters.
+///
+/// # Safety
+/// `db`, `sql`, and `out_stream` must be valid pointers for their declared lengths; if
+/// `params_json_len > 0`, `params_json` must be readable for `params_json_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stury_db_query_stream_params(
+    db: *const SturyDb,
+    sql: *const c_char,
+    sql_len: usize,
+    params_json: *const u8,
+    params_json_len: usize,
+    out_stream: *mut ArrowArrayStream,
+) -> SturyErr {
     ffi_guard!(ref db, |d| {
         check_out_ptr(out_stream, "out_stream")?;
         // SAFETY: Caller guarantees `sql` is readable for `sql_len` bytes.
         let sql_str = unsafe { req_str(sql, sql_len, "sql")? };
-        let eng = attach_db_tables(QueryEngine::new(), Arc::clone(&d.engine))?;
+        // SAFETY: Caller guarantees `params_json` is readable for `params_json_len` bytes (or NULL, 0).
+        let params_bytes = unsafe { opt_bytes(params_json, params_json_len, "params_json")? };
+        let mut eng = attach_db_tables(QueryEngine::new(), Arc::clone(&d.engine))?;
+        let mut bound_names = Vec::new();
+        if !params_bytes.is_empty() {
+            let ScalarValue::Struct(fields) = parse_json_scalar(params_bytes)? else {
+                return Err(FfiError::invalid_arg(
+                    "params_json must be a JSON object mapping parameter names to values",
+                ));
+            };
+            bound_names.reserve(fields.len());
+            for (k, v) in fields {
+                eng = eng.with_param(&k, v);
+                bound_names.push(k);
+            }
+        }
         let plan = eng
             .compile_sql(sql_str)
             .map_err(|e| FfiError::query(e.to_string()))?;
+        if let Some(missing) = plan
+            .param_names
+            .iter()
+            .find(|n| !bound_names.iter().any(|b| b.as_ref() == n.as_str()))
+        {
+            return Err(FfiError::query(format!(
+                "missing query parameter binding: '${missing}'"
+            )));
+        }
         let stream = stream_from_query_plan(eng, plan)?;
         // SAFETY: `out_stream` was validated non-NULL above.
         unsafe { write_out(out_stream, stream, "out_stream") }
+    })
+}
+
+/// Looks up all visible rows in `table` matching `key_json` on secondary/unique index `index_name`
+/// at `tx`'s MVCC snapshot, returning a JSON array of row objects in `*out_rows_json`.
+///
+/// # Safety
+/// `tx`, `table`, `index_name`, `key_json`, and `out_rows_json` must be valid pointers for their
+/// declared lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stury_db_read_get_by_index(
+    tx: *const SturyDbRead,
+    table: *const c_char,
+    table_len: usize,
+    index_name: *const c_char,
+    index_name_len: usize,
+    key_json: *const u8,
+    key_json_len: usize,
+    out_rows_json: *mut SturyBytes,
+) -> SturyErr {
+    ffi_guard!(ref tx, |r| {
+        check_out_ptr(out_rows_json, "out_rows_json")?;
+        // SAFETY: Caller guarantees slices are readable for their declared lengths.
+        let (table_name, idx_name, key_bytes) = unsafe {
+            (
+                req_str(table, table_len, "table")?,
+                req_str(index_name, index_name_len, "index_name")?,
+                req_bytes(key_json, key_json_len, "key_json")?,
+            )
+        };
+        let def =
+            r.tx.table_def(table_name)
+                .ok_or_else(|| FfiError::not_found(format!("table `{table_name}` not found")))?;
+        let idx =
+            r.tx.table_indexes(def.table_id)
+                .into_iter()
+                .find(|i| i.name == idx_name)
+                .ok_or_else(|| FfiError::not_found(format!("index `{idx_name}` not found")))?;
+        if !matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary) {
+            return Err(FfiError::invalid_arg(
+                "get_by_index requires Unique or Secondary index",
+            ));
+        }
+        let key_vals = decode_index_key_scalar(&def, &idx, parse_json_scalar(key_bytes)?)?;
+        let rows =
+            r.tx.get_by_index(table_name, idx_name, &key_vals)?
+                .into_iter()
+                .map(|row| row_to_struct(&def, row))
+                .collect();
+        // SAFETY: `out_rows_json` was validated non-NULL above.
+        unsafe { write_json_out(out_rows_json, &ScalarValue::List(rows), "out_rows_json") }
+    })
+}
+
+/// Records a savepoint handle inside write transaction `tx` for [`stury_db_write_rollback_to`].
+///
+/// # Safety
+/// `tx` and `out_sp` must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stury_db_write_savepoint(
+    tx: *mut SturyDbWrite,
+    out_sp: *mut usize,
+) -> SturyErr {
+    ffi_guard!(mut tx, |w| {
+        check_out_ptr(out_sp, "out_sp")?;
+        let sp = w.tx.savepoint();
+        // SAFETY: `out_sp` was validated non-NULL above.
+        unsafe { write_out(out_sp, sp, "out_sp") }
+    })
+}
+
+/// Discards all mutations made in `tx` after savepoint `sp`.
+///
+/// # Safety
+/// `tx` must be a valid non-NULL pointer returned by `stury_db_begin_write` /
+/// `stury_db_try_begin_write`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stury_db_write_rollback_to(tx: *mut SturyDbWrite, sp: usize) -> SturyErr {
+    ffi_guard!(mut tx, |w| {
+        w.tx.rollback_to(sp);
+        Ok(())
     })
 }
 
@@ -713,11 +695,7 @@ fn indexes_scalar(st: &stury::ops::store::DbStatus) -> Vec<ScalarValue> {
                         .map(|c| ScalarValue::Utf8(c.name.clone()))
                 })
                 .collect();
-            let kind = match idx.kind {
-                IndexKind::Unique => "unique",
-                IndexKind::Secondary => "secondary",
-                IndexKind::Search => "search",
-            };
+            let kind = idx.kind.as_str();
             sv_obj!(
                 "index_id" => idx.index_id, "table_id" => idx.table_id,
                 "table" => tbl.map_or("", |t| t.name.as_str()),
@@ -832,6 +810,26 @@ db_ref_fns! {
         ]);
         fs.push(("tables".into(), ScalarValue::List(tables)));
         fs.push(("indexes".into(), ScalarValue::List(indexes_scalar(&st))));
+        // SAFETY: `out_json` validated non-NULL above.
+        unsafe { write_json_out(out_json, &ScalarValue::Struct(fs), "out_json") }
+    };
+    stury_db_verify_json(out_json: *mut SturyBytes) => |d| {
+        check_out_ptr(out_json, "out_json")?;
+        let r = d.engine.verify()?;
+        let mut fs: Vec<(Box<str>, ScalarValue)> =
+            vec![("status".into(), ScalarValue::Utf8("ok".into()))];
+        push_u64s(
+            &mut fs,
+            &[
+                ("generation", r.generation),
+                ("verified_sty_segments", r.verified_sty_segments as u64),
+                ("verified_sidx_segments", r.verified_sidx_segments as u64),
+                ("verified_vlog_segments", r.verified_vlog_segments as u64),
+                ("verified_index_pages", r.verified_index_pages),
+                ("free_index_pages", r.free_index_pages),
+                ("live_tables", r.live_tables as u64),
+            ],
+        );
         // SAFETY: `out_json` validated non-NULL above.
         unsafe { write_json_out(out_json, &ScalarValue::Struct(fs), "out_json") }
     };

@@ -18,17 +18,20 @@ mod wire;
 
 pub use db::{DbEngine, OptimisticTx, ReadTx, RowIter, SearchHit, WriteTx};
 #[cfg(feature = "query-core")]
-pub use query::{DbTableSource, attach_db_tables};
+pub use query::{DbTableSource, attach_db_tables, attach_read_tx_tables};
 pub use sidx::SearchOptions;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::formats::sty::StyError;
 use crate::host::IoError;
-use crate::model::columnar::{LogicalType, ScalarValue};
+use crate::model::columnar::{
+    ColumnVector, LogicalType, ScalarValue, TimeUnit, coerce_scalar_to_type,
+};
 
 /// Stable 32-bit identifier for a table in the database catalog.
 pub type TableId = u32;
@@ -87,6 +90,16 @@ pub enum IndexKind {
 }
 
 impl IndexKind {
+    /// Returns the canonical lowercase string label for this index kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unique => "unique",
+            Self::Secondary => "secondary",
+            Self::Search => "search",
+        }
+    }
+
     #[must_use]
     pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -96,6 +109,39 @@ impl IndexKind {
             _ => None,
         }
     }
+}
+
+/// Validates and converts floating-point BM25F column weights into fixed-point `x16` `u16` values.
+pub fn quantize_index_weights(
+    kind: IndexKind,
+    col_count: usize,
+    weights: &[f64],
+) -> Result<Vec<u16>, DbError> {
+    if weights.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        kind == IndexKind::Search,
+        DbError::InvalidArgument("weights are only supported for search indexes")
+    );
+    ensure!(
+        weights.len() == col_count,
+        DbError::InvalidArgument("weights count must match cols count")
+    );
+    let mut out = Vec::with_capacity(weights.len());
+    for &w in weights {
+        ensure!(
+            w.is_finite() && w > 0.0 && w <= 4095.0,
+            DbError::InvalidArgument("weight must be finite and in (0, 4095]")
+        );
+        let q = libm::round(w * 16.0);
+        ensure!(
+            (1.0..=f64::from(u16::MAX)).contains(&q),
+            DbError::InvalidArgument("weight out of representable fixed-point range")
+        );
+        out.push(q as u16);
+    }
+    Ok(out)
 }
 
 /// Schema definition for a secondary or search index registered in the `.dbsty/` catalog.
@@ -297,6 +343,169 @@ pub(crate) fn validate_row_against_cols(
     Ok(())
 }
 
+const fn ts_unit_ns(unit: TimeUnit) -> i128 {
+    match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    }
+}
+
+/// Losslessly rescales a signed 128-bit decimal value into `(prec, dst_scale)`.
+#[must_use]
+pub fn rescale_decimal(val: i128, src_scale: i8, prec: u8, dst_scale: i8) -> Option<ScalarValue> {
+    if prec == 0 || prec > 38 {
+        return None;
+    }
+    let diff = i32::from(dst_scale) - i32::from(src_scale);
+    let scaled = if diff >= 0 {
+        if val == 0 {
+            0
+        } else {
+            val.checked_mul(10i128.checked_pow(u32::try_from(diff).ok()?)?)?
+        }
+    } else {
+        let f = 10i128.checked_pow(u32::try_from(-diff).ok()?)?;
+        (val % f == 0).then_some(val / f)?
+    };
+    (scaled.unsigned_abs() < 10u128.pow(u32::from(prec))).then_some(ScalarValue::Decimal128 {
+        value: scaled,
+        precision: prec,
+        scale: dst_scale,
+    })
+}
+
+/// Coerces an arbitrary [`ScalarValue`] to match `col`'s logical type and nullability.
+pub fn coerce_scalar_to_col(
+    val: ScalarValue,
+    col: &ColumnSpec,
+    enforce_not_null: bool,
+) -> Result<ScalarValue, DbError> {
+    use LogicalType as LT;
+    use ScalarValue as SV;
+    if val.is_null_or_absent() {
+        return (!enforce_not_null || col.nullable)
+            .then_some(SV::Null)
+            .ok_or_else(|| {
+                DbError::SchemaMismatch(format!("non-nullable column `{}` received null", col.name))
+            });
+    }
+    let ty = col.logical_type.unwrap_dict();
+    let coerced = coerce_scalar_to_type(ty, val);
+    match (ty, coerced) {
+        (LT::Variant, v @ SV::Variant(_)) => Ok(v),
+        (LT::Variant, other) => {
+            ColumnVector::try_from_scalars(LT::Variant, core::slice::from_ref(&other))
+                .map(|c| c.slice_row_typed_scalar(0))
+                .ok_or_else(|| {
+                    DbError::SchemaMismatch(format!("failed to encode variant for `{}`", col.name))
+                })
+        }
+        (
+            LT::Decimal { precision, scale },
+            SV::Decimal128 {
+                value,
+                scale: v_scale,
+                ..
+            },
+        ) => rescale_decimal(value, v_scale, *precision, *scale).ok_or_else(|| {
+            DbError::SchemaMismatch(format!(
+                "column `{}` value cannot be losslessly coerced to decimal({precision},{scale})",
+                col.name
+            ))
+        }),
+        (LT::Bool, v @ SV::Bool(_))
+        | (LT::Int32, v @ SV::Int32(_))
+        | (LT::Int64, v @ SV::Int64(_))
+        | (LT::UInt64, v @ SV::UInt64(_))
+        | (LT::Float64, v @ SV::Float64(_))
+        | (LT::Utf8, v @ SV::Utf8(_))
+        | (LT::Binary, v @ SV::Binary(_))
+        | (LT::Date32, v @ SV::Date32(_))
+        | (LT::List(_), v @ SV::List(_))
+        | (LT::Struct(_), v @ SV::Struct(_)) => Ok(v),
+        (LT::Int32, SV::Int64(n)) => i32::try_from(n)
+            .map(SV::Int32)
+            .map_err(|_| DbError::SchemaMismatch(format!("column `{}` overflows i32", col.name))),
+        (LT::Int32, SV::UInt64(n)) => i32::try_from(n)
+            .map(SV::Int32)
+            .map_err(|_| DbError::SchemaMismatch(format!("column `{}` overflows i32", col.name))),
+        (LT::Int64, SV::UInt64(n)) => i64::try_from(n)
+            .map(SV::Int64)
+            .map_err(|_| DbError::SchemaMismatch(format!("column `{}` overflows i64", col.name))),
+        (LT::UInt64, SV::Int64(n)) if n >= 0 => Ok(SV::UInt64(n as u64)),
+        (LT::UInt64, SV::Int32(n)) if n >= 0 => Ok(SV::UInt64(n as u64)),
+        (LT::Date32, SV::Int64(n)) => i32::try_from(n).map(SV::Date32).map_err(|_| {
+            DbError::SchemaMismatch(format!("column `{}` overflows date32", col.name))
+        }),
+        (LT::Timestamp64 { unit, tz_id }, SV::Int64(ticks)) => Ok(SV::Timestamp64 {
+            ticks,
+            unit: *unit,
+            tz_id: *tz_id,
+        }),
+        (
+            LT::Timestamp64 { unit, tz_id },
+            SV::Timestamp64 {
+                ticks,
+                unit: v_unit,
+                ..
+            },
+        ) => {
+            let scaled = if v_unit == *unit {
+                ticks
+            } else {
+                let ns = i128::from(ticks) * ts_unit_ns(v_unit);
+                i64::try_from(ns.div_euclid(ts_unit_ns(*unit))).map_err(|_| {
+                    DbError::SchemaMismatch(format!("column `{}` overflows timestamp64", col.name))
+                })?
+            };
+            Ok(SV::Timestamp64 {
+                ticks: scaled,
+                unit: *unit,
+                tz_id: *tz_id,
+            })
+        }
+        (LT::Binary, SV::Utf8(s)) => Ok(SV::Binary(s.into_bytes())),
+        (_, other) => Err(DbError::SchemaMismatch(format!(
+            "cannot coerce {other:?} for column `{}` ({:?})",
+            col.name, col.logical_type
+        ))),
+    }
+}
+
+/// Decodes a single scalar or list value into coerced key column values for a PK or index.
+pub fn decode_key_scalar(
+    def: &TableDef,
+    col_idxs: &[usize],
+    raw: ScalarValue,
+    enforce_not_null: bool,
+) -> Result<Vec<ScalarValue>, DbError> {
+    let elems = match raw {
+        ScalarValue::List(xs) => xs,
+        single if col_idxs.len() == 1 => vec![single],
+        _ => {
+            return Err(DbError::InvalidArgument(
+                "composite key requires an array/sequence matching key column count",
+            ));
+        }
+    };
+    if elems.len() != col_idxs.len() {
+        return Err(DbError::InvalidArgument(
+            "key length does not match expected key column count",
+        ));
+    }
+    let mut key = Vec::with_capacity(elems.len());
+    for (val, &col_idx) in elems.into_iter().zip(col_idxs) {
+        key.push(coerce_scalar_to_col(
+            val,
+            &def.columns[col_idx],
+            enforce_not_null,
+        )?);
+    }
+    Ok(key)
+}
+
 /// Configuration options for opening or bootstrapping a `.dbsty/` database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbOptions {
@@ -326,6 +535,8 @@ pub struct DbOptions {
     pub history_retention_seq: CommitSeq,
     /// Inline maintenance pacing multiplier (`0` disables automatic stepping on commit).
     pub auto_maintenance_mult: usize,
+    /// Maximum time in milliseconds to wait when acquiring `LOCK` or `GC.lock` (`0` = fail immediately).
+    pub busy_timeout_ms: u64,
 }
 
 impl DbOptions {
@@ -346,6 +557,7 @@ impl DbOptions {
             l0_compaction_trigger: 4,
             history_retention_seq: 0,
             auto_maintenance_mult: 4,
+            busy_timeout_ms: 0,
         }
     }
     /// Returns default options for opening an existing database strictly read-only.
@@ -620,6 +832,7 @@ pub struct VerifyReport {
 }
 
 pub(crate) const LOCK_FILE_NAME: &str = "LOCK";
+pub(crate) const GC_LOCK_FILE_NAME: &str = "GC.lock";
 pub(crate) const CURRENT_FILE_NAME: &str = "CURRENT";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -682,7 +895,7 @@ pub(crate) fn parse_segment_name(name: &str) -> Option<(SegmentKind, SegmentId)>
 #[cfg(test)]
 mod test_vfs {
     use alloc::boxed::Box;
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
@@ -692,7 +905,8 @@ mod test_vfs {
     #[derive(Default)]
     struct MemState {
         files: BTreeMap<String, Vec<u8>>,
-        locked: bool,
+        exclusive_locks: BTreeSet<String>,
+        shared_locks: BTreeMap<String, usize>,
         sync_data_count: usize,
         sync_dir_count: usize,
     }
@@ -777,6 +991,7 @@ mod test_vfs {
 
     struct MemLock {
         file: MemFile,
+        shared: bool,
     }
     impl ReadAt for MemLock {
         fn len(&self) -> u64 {
@@ -805,7 +1020,18 @@ mod test_vfs {
     impl StoreLock for MemLock {}
     impl Drop for MemLock {
         fn drop(&mut self) {
-            self.file.state.with(|s| s.locked = false);
+            self.file.state.with(|s| {
+                if self.shared {
+                    if let Some(c) = s.shared_locks.get_mut(&self.file.name) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            s.shared_locks.remove(&self.file.name);
+                        }
+                    }
+                } else {
+                    s.exclusive_locks.remove(&self.file.name);
+                }
+            });
         }
     }
 
@@ -868,16 +1094,35 @@ mod test_vfs {
         }
         fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
             self.state.with(|s| {
-                if s.locked {
+                if s.exclusive_locks.contains(name)
+                    || s.shared_locks.get(name).copied().unwrap_or(0) > 0
+                {
                     return Err(IoError::WouldBlock);
                 }
-                s.locked = true;
+                s.exclusive_locks.insert(String::from(name));
                 s.files.entry(String::from(name)).or_default();
                 Ok(Box::new(MemLock {
                     file: MemFile {
                         name: String::from(name),
                         state: Arc::clone(&self.state),
                     },
+                    shared: false,
+                }) as Box<dyn StoreLock>)
+            })
+        }
+        fn try_lock_shared(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
+            self.state.with(|s| {
+                if s.exclusive_locks.contains(name) {
+                    return Err(IoError::WouldBlock);
+                }
+                *s.shared_locks.entry(String::from(name)).or_insert(0) += 1;
+                s.files.entry(String::from(name)).or_default();
+                Ok(Box::new(MemLock {
+                    file: MemFile {
+                        name: String::from(name),
+                        state: Arc::clone(&self.state),
+                    },
+                    shared: true,
                 }) as Box<dyn StoreLock>)
             })
         }

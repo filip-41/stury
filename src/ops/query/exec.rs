@@ -34,7 +34,7 @@ use crate::model::columnar::{
 use crate::model::{SourceError, SourceErrorKind};
 
 use super::sources::{
-    OwnedBatchMorselSource, ScanHint, TextSearchHint, wrap_extra_dynamic_filters,
+    OwnedBatchMorselSource, RangeBoundHint, ScanHint, TextSearchHint, wrap_extra_dynamic_filters,
 };
 use super::{
     QueryEngine, QueryError, QueryPlan, QueryResult, QueryStreamResult, col_name, make_batch,
@@ -347,11 +347,13 @@ struct ExecState<'a> {
     embed_depth: usize,
 }
 
-fn extract_text_hints(
+fn extract_text_and_in_hints(
     arena: &ExprArena,
     pred: ExprId,
+    dialect: EvalDialect,
     proj: Option<&[usize]>,
-    out: &mut Vec<(usize, TextSearchHint)>,
+    out_text: &mut Vec<(usize, TextSearchHint)>,
+    out_in: &mut Option<(usize, Vec<ScalarValue>)>,
 ) {
     let col_str = |a: ExprId, b: ExprId| -> Option<(usize, &str)> {
         let (ExprNode::Col(c), ExprNode::Lit(li)) = (arena.node(a)?, arena.node(b)?) else {
@@ -367,6 +369,24 @@ fn extract_text_hints(
     while let Some(id) = stack.pop() {
         match arena.node(id) {
             Some(ExprNode::Binary(BinaryOp::And, l, r)) => stack.extend([r, l]),
+            Some(ExprNode::InList(arg, s, n))
+                if dialect == EvalDialect::Sql3vl && out_in.is_none() =>
+            {
+                if let Some(ExprNode::Col(c)) = arena.node(arg)
+                    && let Some(orig) =
+                        proj.map_or(Some(c.0 as usize), |p| p.get(c.0 as usize).copied())
+                    && let Some(vals) = arena
+                        .args(s, n)
+                        .iter()
+                        .map(|&item| match arena.node(item) {
+                            Some(ExprNode::Lit(li)) => arena.lit(li).cloned(),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()
+                {
+                    *out_in = Some((orig, vals));
+                }
+            }
             Some(ExprNode::Binary(BinaryOp::RegexMatch, l, r)) => {
                 if let Some((col, spec)) = col_str(l, r)
                     && let Some((fl, pat)) = BinaryOp::decode_regex_spec(spec)
@@ -376,7 +396,7 @@ fn extract_text_hints(
                     } else {
                         String::from(pat)
                     };
-                    out.push((col, TextSearchHint::Regex(re)));
+                    out_text.push((col, TextSearchHint::Regex(re)));
                 }
             }
             Some(ExprNode::Call(bi, s, 2)) => {
@@ -396,12 +416,175 @@ fn extract_text_hints(
                         BuiltinId::Search => TextSearchHint::FullText(p),
                         _ => continue,
                     };
-                    out.push((col, h));
+                    out_text.push((col, h));
                 }
             }
             _ => {}
         }
     }
+}
+
+type ScanBoundsAndIn = (Vec<RangeBoundHint>, Option<(usize, Vec<ScalarValue>)>);
+
+fn extract_scan_bounds_and_in(
+    preds: &[crate::model::columnar::ScanPredicate],
+    proj: Option<&[usize]>,
+) -> ScanBoundsAndIn {
+    let mut range_bounds = Vec::new();
+    let mut in_list = None;
+    for sp in preds {
+        let Some(orig) = proj.map_or(Some(sp.col), |p| p.get(sp.col).copied()) else {
+            continue;
+        };
+        let is_valid = |v: &ScalarValue| {
+            !v.is_null_or_absent() && !matches!(v, ScalarValue::Float64(f) if f.is_nan())
+        };
+        match &sp.op {
+            PredicateOp::Cmp(CmpOp::Gt, v) if is_valid(v) => {
+                range_bounds.push((orig, Some((v.clone(), false)), None));
+            }
+            PredicateOp::Cmp(CmpOp::Ge, v) if is_valid(v) => {
+                range_bounds.push((orig, Some((v.clone(), true)), None));
+            }
+            PredicateOp::Cmp(CmpOp::Lt, v) if is_valid(v) => {
+                range_bounds.push((orig, None, Some((v.clone(), false))));
+            }
+            PredicateOp::Cmp(CmpOp::Le, v) if is_valid(v) => {
+                range_bounds.push((orig, None, Some((v.clone(), true))));
+            }
+            PredicateOp::Between {
+                lo,
+                hi,
+                lo_inclusive,
+                hi_inclusive,
+            } => {
+                let lo_opt = is_valid(lo).then(|| (lo.clone(), *lo_inclusive));
+                let hi_opt = is_valid(hi).then(|| (hi.clone(), *hi_inclusive));
+                if lo_opt.is_some() || hi_opt.is_some() {
+                    range_bounds.push((orig, lo_opt, hi_opt));
+                }
+            }
+            PredicateOp::InList(vs) if in_list.is_none() => {
+                in_list = Some((orig, vs.clone()));
+            }
+            _ => {}
+        }
+    }
+    (range_bounds, in_list)
+}
+
+const INLJ_MAX_DRIVING_ROWS: usize = 1024;
+const INLJ_MIN_RATIO: usize = 8;
+
+fn estimate_driving_rows(plan: &PlanArena, id: PlanId, engine: &QueryEngine) -> Option<usize> {
+    let node = plan.node(id)?;
+    match &node.op {
+        PlanOp::Values { rows } => Some(rows.len()),
+        PlanOp::Limit {
+            input,
+            limit: Some(l),
+            ..
+        } => Some(estimate_driving_rows(plan, *input, engine).map_or(*l, |e| e.min(*l))),
+        PlanOp::TopK { input, limit, .. } => {
+            Some(estimate_driving_rows(plan, *input, engine).map_or(*limit, |e| e.min(*limit)))
+        }
+        PlanOp::Scan { source, limit, .. } => {
+            if let Some(l) = limit {
+                return Some(*l);
+            }
+            let src = engine.resolve_source(source)?;
+            let base = src
+                .exact_row_count()
+                .or_else(|| src.row_count_hint().map(|n| n as u64))?;
+            usize::try_from(base).ok()
+        }
+        PlanOp::Project { input, .. }
+        | PlanOp::Sort { input, .. }
+        | PlanOp::Distinct { input, .. } => estimate_driving_rows(plan, *input, engine),
+        _ => None,
+    }
+}
+
+fn key_types_inlj_safe(a: &LogicalType, b: &LogicalType) -> bool {
+    let (a, b) = (a.unwrap_dict(), b.unwrap_dict());
+    if a == b {
+        // Exclude `Float64` so `NaN == NaN` stays consistent with `HashJoin` total order.
+        return !matches!(
+            a,
+            LogicalType::Float64 | LogicalType::Variant | LogicalType::Null
+        );
+    }
+    matches!(
+        (a, b),
+        (
+            LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64,
+            LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64
+        )
+    )
+}
+
+struct IndexedScanInfo {
+    src: Arc<dyn super::sources::TableSource>,
+    orig_key: usize,
+    proj_cols: Vec<usize>,
+    pushed_predicates: Vec<crate::model::columnar::ScanPredicate>,
+    idx_rows: usize,
+}
+
+fn indexed_scan_for_key(
+    plan: &PlanArena,
+    id: PlanId,
+    key_col: usize,
+    engine: &QueryEngine,
+) -> Option<IndexedScanInfo> {
+    let node = plan.node(id)?;
+    let PlanOp::Scan {
+        source,
+        projection,
+        pushed_predicates,
+        limit: None,
+    } = &node.op
+    else {
+        return None;
+    };
+    let src = Arc::clone(engine.resolve_source(source)?);
+    src.row_lookup()?;
+    let orig_key = projection
+        .as_deref()
+        .map_or(Some(key_col), |p| p.get(key_col).copied())?;
+    let stats = src.table_stats()?;
+    let has_index =
+        stats.indexes.iter().any(|i| i.cols == [orig_key]) || stats.sorted_prefix == [orig_key];
+    if !has_index {
+        return None;
+    }
+    let proj_cols = projection
+        .clone()
+        .unwrap_or_else(|| (0..src.table_schema().columns.len()).collect());
+    let idx_rows = usize::try_from(stats.row_count).unwrap_or(usize::MAX);
+    Some(IndexedScanInfo {
+        src,
+        orig_key,
+        proj_cols,
+        pushed_predicates: pushed_predicates.clone(),
+        idx_rows,
+    })
+}
+
+fn collect_inlj_keys(batches: &[OwnedBatch], key_col: usize) -> Vec<ScalarValue> {
+    let mut keys = Vec::new();
+    for b in batches {
+        let Some(col) = b.columns.get(key_col) else {
+            continue;
+        };
+        for r in 0..b.len() {
+            let v = col.slice_row_typed_scalar(r);
+            if !v.is_null_or_absent() {
+                keys.push(v);
+            }
+        }
+    }
+    keys
 }
 
 pub(super) fn execute_plan_into_sink(
@@ -1752,6 +1935,7 @@ impl ExecState<'_> {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_scan_node(
         &mut self,
         plan: &PlanArena,
@@ -1760,6 +1944,7 @@ impl ExecState<'_> {
         pending_dfs: Vec<PendingDynFilter>,
         zero_col_scan: bool,
         text_hints: Vec<(usize, TextSearchHint)>,
+        extra_in_list: Option<(usize, Vec<ScalarValue>)>,
     ) -> Result<Lowered, QueryError> {
         check_cancel(self.cancel)?;
         let node = plan
@@ -1791,6 +1976,7 @@ impl ExecState<'_> {
             && pushed_predicates.is_empty()
             && active_dfs.is_empty()
             && text_hints.is_empty()
+            && extra_in_list.is_none()
         {
             Some(&[])
         } else {
@@ -1814,9 +2000,17 @@ impl ExecState<'_> {
             }
             _ => None,
         });
+        let (range_bounds, pred_in_list) = extract_scan_bounds_and_in(pushed_predicates, eff_proj);
         let hint = ScanHint {
             limit: *limit,
             point_lookup,
+            range_bounds,
+            // Withhold `in_list` when `limit` is set so unordered batch probes cannot skew early stop.
+            in_list: if limit.is_none() {
+                pred_in_list.or(extra_in_list)
+            } else {
+                None
+            },
             text_hints: if limit.is_none() {
                 text_hints
             } else {
@@ -1858,12 +2052,217 @@ impl ExecState<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_inlj(
+        &mut self,
+        plan: &PlanArena,
+        left: PlanId,
+        right: PlanId,
+        spec: &JoinSpec,
+        dialect: EvalDialect,
+        out_names: &[String],
+        out_schema: &[LogicalType],
+        dag: &mut DagBuilder,
+        pending_dfs: &mut Vec<PendingDynFilter>,
+    ) -> Result<Option<Lowered>, QueryError> {
+        if self.force_grace_join
+            || !matches!(spec.kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi)
+            || spec.left_keys.len() != 1
+            || spec.right_keys.len() != 1
+            || spec.key_null_eq(0)
+        {
+            return Ok(None);
+        }
+        let check_side = |idx_id: PlanId,
+                          drv_id: PlanId,
+                          idx_key: usize,
+                          drv_key: usize|
+         -> Option<IndexedScanInfo> {
+            let info = indexed_scan_for_key(plan, idx_id, idx_key, self.engine)?;
+            let dt = plan.node(drv_id)?.output_schema.get(drv_key)?;
+            let it = plan.node(idx_id)?.output_schema.get(idx_key)?;
+            if !key_types_inlj_safe(dt, it)
+                || plan_any(plan, drv_id, &|op| matches!(op, PlanOp::DelimGet { .. }))
+            {
+                return None;
+            }
+            let drv_est = estimate_driving_rows(plan, drv_id, self.engine)?;
+            if drv_est > INLJ_MAX_DRIVING_ROWS
+                || info.idx_rows < INLJ_MIN_RATIO.saturating_mul(drv_est.max(1))
+            {
+                return None;
+            }
+            Some(info)
+        };
+        let (indexed_is_right, info) =
+            if let Some(ri) = check_side(right, left, spec.right_keys[0], spec.left_keys[0]) {
+                (true, ri)
+            } else if spec.kind == JoinKind::Inner
+                && let Some(li) = check_side(left, right, spec.left_keys[0], spec.right_keys[0])
+            {
+                (false, li)
+            } else {
+                return Ok(None);
+            };
+        let (drv_id, idx_id, drv_key) = if indexed_is_right {
+            (left, right, spec.left_keys[0])
+        } else {
+            (right, left, spec.right_keys[0])
+        };
+        let Some(lookup) = info.src.row_lookup() else {
+            return Ok(None);
+        };
+        let (drv_names, drv_schema, drv_batches) = self.eval_node(plan, drv_id)?;
+        let drv_rows: usize = drv_batches.iter().map(OwnedBatch::len).sum();
+        if drv_rows == 0 {
+            return Ok(Some(dag.open_batches(
+                Vec::new(),
+                dialect,
+                out_names.to_vec(),
+                out_schema.to_vec(),
+            )));
+        }
+        if drv_rows <= INLJ_MAX_DRIVING_ROWS
+            && info.idx_rows >= INLJ_MIN_RATIO.saturating_mul(drv_rows)
+        {
+            let keys = collect_inlj_keys(&drv_batches, drv_key);
+            let mut idx_batches = if keys.is_empty() {
+                Vec::new()
+            } else {
+                lookup.lookup_batch(info.orig_key, &keys, Some(&info.proj_cols), self.cancel)?
+            };
+            if !info.pushed_predicates.is_empty() && !idx_batches.is_empty() {
+                let mut sel = Vec::new();
+                for b in &mut idx_batches {
+                    crate::model::columnar::apply_scan_predicates(
+                        &info.pushed_predicates,
+                        b,
+                        &mut sel,
+                    );
+                }
+                idx_batches.retain(|b| !b.is_empty());
+            }
+            let idx_schema = plan
+                .node(idx_id)
+                .map(|n| n.output_schema.clone())
+                .unwrap_or_default();
+            let (out, spilled) = if indexed_is_right {
+                self.exec_hash_join_any_keys(
+                    &drv_batches,
+                    &drv_schema,
+                    &idx_batches,
+                    &idx_schema,
+                    spec,
+                )?
+            } else {
+                self.exec_hash_join_any_keys(
+                    &idx_batches,
+                    &idx_schema,
+                    &drv_batches,
+                    &drv_schema,
+                    spec,
+                )?
+            };
+            self.record_op_with_spill(
+                "IndexNestedLoopJoin",
+                drv_rows as u64,
+                &out,
+                self.clock.now_ns(),
+                spilled,
+            );
+            return Ok(Some(dag.open_batches(
+                out,
+                dialect,
+                out_names.to_vec(),
+                out_schema.to_vec(),
+            )));
+        }
+        // Fallback when actual driving row count exceeded the bound or ratio.
+        let drv_open = dag.open_batches(drv_batches, dialect, drv_names, drv_schema.clone());
+        if !indexed_is_right {
+            let build_sid = dag.commit_open(
+                drv_open.into_open(dialect),
+                Sink::Custom(Arc::new(HashJoinBuildSink::new(spec.clone()))),
+            );
+            let left_dfs: Vec<PendingDynFilter> = core::mem::take(pending_dfs)
+                .into_iter()
+                .filter(|pdf| {
+                    plan.node(left)
+                        .is_some_and(|ln| pdf.probe_col < ln.output_schema.len())
+                })
+                .collect();
+            let l_low = self.lower_dag_node(plan, left, dag, left_dfs, false)?;
+            let left_schema = l_low.schema().to_vec();
+            return Ok(Some(Lowered::Open(Self::finish_hash_join_stage(
+                dag,
+                l_low.into_open(dialect),
+                build_sid,
+                left_schema,
+                spec.kind,
+                dialect,
+                out_names.to_vec(),
+                out_schema.to_vec(),
+            ))));
+        }
+        if spec.kind == JoinKind::Inner && !spec.has_residual() {
+            // Build on already-materialized `drv_batches` and probe with the larger `right` scan.
+            let mut swapped = spec.clone();
+            core::mem::swap(&mut swapped.left_keys, &mut swapped.right_keys);
+            core::mem::swap(
+                &mut swapped.left_output_live,
+                &mut swapped.right_output_live,
+            );
+            let build_sid = dag.commit_open(
+                drv_open.into_open(dialect),
+                Sink::Custom(Arc::new(HashJoinBuildSink::new(swapped))),
+            );
+            let r_low = self.lower_dag_node(plan, right, dag, Vec::new(), false)?;
+            let r_schema = r_low.schema().to_vec();
+            let r_len = r_schema.len();
+            let l_len = drv_schema.len();
+            let mut st = Self::finish_hash_join_stage(
+                dag,
+                r_low.into_open(dialect),
+                build_sid,
+                r_schema,
+                spec.kind,
+                dialect,
+                out_names.to_vec(),
+                out_schema.to_vec(),
+            );
+            let mut pa = ExprArena::new();
+            let exprs: Vec<ExprId> = (r_len..r_len + l_len)
+                .chain(0..r_len)
+                .map(|c| pa.col(ColId(c as u32)))
+                .collect();
+            st.push_plain(move || {
+                Box::new(ProjectOp::from_arena(pa.clone(), exprs.clone(), dialect))
+            });
+            return Ok(Some(Lowered::Open(st)));
+        }
+        let r_st = self.lower_open(plan, right, dag, dialect, false)?;
+        let build_sid = dag.commit_open(
+            r_st,
+            Sink::Custom(Arc::new(HashJoinBuildSink::new(spec.clone()))),
+        );
+        Ok(Some(Lowered::Open(Self::finish_hash_join_stage(
+            dag,
+            drv_open.into_open(dialect),
+            build_sid,
+            drv_schema,
+            spec.kind,
+            dialect,
+            out_names.to_vec(),
+            out_schema.to_vec(),
+        ))))
+    }
+
     fn lower_dag_node(
         &mut self,
         plan: &PlanArena,
         id: PlanId,
         dag: &mut DagBuilder,
-        pending_dfs: Vec<PendingDynFilter>,
+        mut pending_dfs: Vec<PendingDynFilter>,
         zero_col_scan: bool,
     ) -> Result<Lowered, QueryError> {
         check_cancel(self.cancel)?;
@@ -2002,7 +2401,7 @@ impl ExecState<'_> {
                 )))
             }
             PlanOp::Scan { .. } => {
-                self.lower_scan_node(plan, id, dag, pending_dfs, zero_col_scan, Vec::new())
+                self.lower_scan_node(plan, id, dag, pending_dfs, zero_col_scan, Vec::new(), None)
             }
             PlanOp::Filter { input, predicate } => {
                 let mut st = if let Some(in_node) = plan.node(*input)
@@ -2013,14 +2412,25 @@ impl ExecState<'_> {
                     } = &in_node.op
                 {
                     let mut text_hints = Vec::new();
-                    extract_text_hints(
+                    let mut in_hint = None;
+                    extract_text_and_in_hints(
                         plan.exprs(),
                         *predicate,
+                        dialect,
                         projection.as_deref(),
                         &mut text_hints,
+                        &mut in_hint,
                     );
-                    self.lower_scan_node(plan, *input, dag, pending_dfs, false, text_hints)?
-                        .into_open(dialect)
+                    self.lower_scan_node(
+                        plan,
+                        *input,
+                        dag,
+                        pending_dfs,
+                        false,
+                        text_hints,
+                        in_hint,
+                    )?
+                    .into_open(dialect)
                 } else {
                     self.lower_dag_node(plan, *input, dag, pending_dfs, false)?
                         .into_open(dialect)
@@ -2181,6 +2591,19 @@ impl ExecState<'_> {
                 Ok(Lowered::Stage { id, names, schema })
             }
             PlanOp::HashJoin { left, right, spec } => {
+                if let Some(lowered) = self.try_lower_inlj(
+                    plan,
+                    *left,
+                    *right,
+                    spec,
+                    dialect,
+                    &node.output_names,
+                    &node.output_schema,
+                    dag,
+                    &mut pending_dfs,
+                )? {
+                    return Ok(lowered);
+                }
                 if self.force_grace_join {
                     let l_open = self.lower_open(plan, *left, dag, dialect, false)?;
                     let r_open = self.lower_open(plan, *right, dag, dialect, false)?;
@@ -4606,6 +5029,187 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(par.rows(), g_right.rows());
+        }
+    }
+
+    #[test]
+    fn inlj_swapped_fallback_swaps_output_live_bitmaps() {
+        use super::super::sources::{BatchTableSource, RowLookup, TableSource};
+        use crate::ir::ScanSourceId;
+        use crate::lang::sql::TableSchema;
+        use crate::model::columnar::TableStats;
+
+        struct UnderEstSource {
+            inner: BatchTableSource,
+            hint_rows: usize,
+            stats: Option<TableStats>,
+        }
+        impl RowLookup for UnderEstSource {
+            fn lookup_rows(
+                &self,
+                _key_col: usize,
+                _key: &ScalarValue,
+                _projection: Option<&[usize]>,
+                _cancel: &dyn CancelToken,
+            ) -> Result<Vec<OwnedBatch>, EngineError> {
+                panic!("swapped fallback must not call RowLookup");
+            }
+        }
+        impl TableSource for UnderEstSource {
+            fn table_schema(&self) -> TableSchema {
+                self.inner.table_schema()
+            }
+            fn row_count_hint(&self) -> Option<usize> {
+                Some(self.hint_rows)
+            }
+            fn table_stats(&self) -> Option<TableStats> {
+                self.stats.clone()
+            }
+            fn row_lookup(&self) -> Option<&dyn RowLookup> {
+                self.stats.is_some().then_some(self as &dyn RowLookup)
+            }
+            fn open_source(
+                &self,
+                projection: Option<&[usize]>,
+                predicates: &[crate::model::columnar::ScanPredicate],
+                dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+                budget: Option<Arc<dyn BudgetAccount>>,
+                exec: &dyn Executor,
+                cancel: &dyn CancelToken,
+            ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+                self.inner
+                    .open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
+            }
+        }
+
+        let drv_schema = TableSchema::from_pairs([
+            (String::from("k"), LogicalType::Int64),
+            (String::from("lp"), LogicalType::Int64),
+        ]);
+        let drv_batch = make_batch(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64((1..=10).collect())),
+                ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64((101..=110).collect()),
+                ),
+            ],
+            10,
+        );
+        let idx_schema = TableSchema::from_pairs([
+            (String::from("k"), LogicalType::Int64),
+            (String::from("rp"), LogicalType::Int64),
+        ]);
+        let idx_batch = make_batch(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64((1..=20).collect())),
+                ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64((201..=220).collect()),
+                ),
+            ],
+            20,
+        );
+        let drv_src = Arc::new(UnderEstSource {
+            inner: BatchTableSource::new(drv_schema, vec![drv_batch]),
+            hint_rows: 1, // 20 >= 8 * 1 enters INLJ, then 20 < 8 * 10 forces swapped fallback!
+            stats: None,
+        });
+        let idx_src = Arc::new(UnderEstSource {
+            inner: BatchTableSource::new(idx_schema, vec![idx_batch]),
+            hint_rows: 20,
+            stats: Some(TableStats {
+                row_count: 20,
+                sorted_prefix: vec![0],
+                ..TableStats::default()
+            }),
+        });
+        let eng = QueryEngine::new()
+            .with_table("drv", drv_src)
+            .with_table("idx", idx_src);
+
+        let mut plan = PlanArena::new();
+        let l_scan = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("drv")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("k"), String::from("lp")],
+        );
+        let r_scan = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("idx")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("k"), String::from("rp")],
+        );
+        let mut spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]);
+        spec.left_output_live = Some(vec![false, true]);
+        spec.right_output_live = Some(vec![true, false]);
+        let join = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::HashJoin {
+                left: l_scan,
+                right: r_scan,
+                spec,
+            },
+            vec![LogicalType::Int64; 4],
+            vec![
+                String::from("lk"),
+                String::from("lp"),
+                String::from("rk"),
+                String::from("rp"),
+            ],
+        );
+        plan.set_root(join);
+        let qp = QueryPlan {
+            logical_plan: plan.clone(),
+            optimized: crate::engine::opt::OptimizedPlan {
+                plan,
+                stats: crate::engine::opt::OptStats::default(),
+            },
+            output_names: vec![
+                String::from("lk"),
+                String::from("lp"),
+                String::from("rk"),
+                String::from("rp"),
+            ],
+            output_schema: vec![LogicalType::Int64; 4],
+            param_names: Vec::new(),
+        };
+        let mut rows = eng
+            .execute(
+                &qp,
+                &InlineExecutor,
+                &crate::host::NeverCancel,
+                &crate::host::NoopClock,
+            )
+            .unwrap()
+            .rows();
+        rows.sort_by_key(|r| match r[2] {
+            ScalarValue::Int64(v) => v,
+            _ => panic!("expected rk Int64"),
+        });
+        assert_eq!(rows.len(), 10);
+        for (i, r) in rows.iter().enumerate() {
+            let k = (i + 1) as i64;
+            assert_eq!(
+                r,
+                &vec![
+                    ScalarValue::Null,
+                    ScalarValue::Int64(100 + k),
+                    ScalarValue::Int64(k),
+                    ScalarValue::Null,
+                ]
+            );
         }
     }
 }

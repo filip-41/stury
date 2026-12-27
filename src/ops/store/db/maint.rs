@@ -165,13 +165,32 @@ impl DbEngine {
         }
         Ok(())
     }
-    pub(super) fn drain_pending_free(&self, ws: &mut WriterState) -> Result<u64, DbError> {
+    pub(super) fn drain_pending_free_locked(&self, ws: &mut WriterState) -> Result<u64, DbError> {
         let (pub_seq, gc_h, _) = self.gc_params();
         if ws.roots.pages[4] != 0 && pub_seq < gc_h {
-            self.apply_cow_and_flip(ws, (&[], &[]), &[], (pub_seq, gc_h), None, &[], |_| {})
+            self.apply_cow_and_flip(
+                ws,
+                (&[], &[]),
+                &[],
+                (pub_seq, gc_h),
+                true,
+                None,
+                &[],
+                |_| {},
+            )
         } else {
             Ok(0)
         }
+    }
+    pub(super) fn drain_pending_free(&self, ws: &mut WriterState) -> Result<u64, DbError> {
+        let (pub_seq, gc_h, _) = self.gc_params();
+        if ws.roots.pages[4] == 0 || pub_seq >= gc_h {
+            return Ok(0);
+        }
+        let Some(_gc_guard) = self.try_lock_gc_exclusive()? else {
+            return Ok(0);
+        };
+        self.drain_pending_free_locked(ws)
     }
     pub(super) fn step_maintenance_inner(
         &self,
@@ -241,11 +260,13 @@ impl DbEngine {
             };
             prune_sec_btree(ws, None, gc_h, elide, &mut sec_ops)?;
             if !pk_ops.is_empty() || !sec_ops.is_empty() || ws.roots.pages[4] != 0 {
+                let gc_guard = self.try_lock_gc_exclusive()?;
                 let r = self.apply_cow_and_flip(
                     ws,
                     (&pk_ops, &sec_ops),
                     &[],
                     (pub_seq, gc_h),
+                    gc_guard.is_some(),
                     None,
                     &[],
                     |ws| {
@@ -254,15 +275,23 @@ impl DbEngine {
                     },
                 )?;
                 total.reclaimed_pages = total.reclaimed_pages.saturating_add(r);
+                if gc_guard.is_some() {
+                    total.reclaimed_pages = total
+                        .reclaimed_pages
+                        .saturating_add(self.drain_pending_free_locked(ws)?);
+                    total.unlinked_files = total
+                        .unlinked_files
+                        .saturating_add(self.unlink_retired_locked(ws)?);
+                }
             } else {
                 prune_dropped_indexes_mvcc(ws, None, gc_h);
+                total.reclaimed_pages = total
+                    .reclaimed_pages
+                    .saturating_add(self.drain_pending_free(ws)?);
+                total.unlinked_files = total
+                    .unlinked_files
+                    .saturating_add(self.unlink_retired_inner(ws)?);
             }
-            total.reclaimed_pages = total
-                .reclaimed_pages
-                .saturating_add(self.drain_pending_free(ws)?);
-            total.unlinked_files = total
-                .unlinked_files
-                .saturating_add(self.unlink_retired_inner(ws)?);
             Ok(total)
         })
     }
@@ -588,11 +617,13 @@ impl DbEngine {
             }
         };
         edits.push(VersionEdit::SetMinLiveWal(new_wal_id));
+        let gc_guard = self.try_lock_gc_exclusive()?;
         stats.reclaimed_pages = self.apply_cow_and_flip(
             ws,
             (&pk_ops, &sec_ops),
             &edits,
             (pub_seq, gc_h),
+            gc_guard.is_some(),
             Some((pub_seq, new_wal_id)),
             &staged_names,
             |ws| {
@@ -607,25 +638,41 @@ impl DbEngine {
         )?;
 
         let mut unlinked = 0usize;
-        for ow in old_wals {
-            unlinked += usize::from(remove_ignore_not_found(
-                self.vfs.as_ref(),
-                &SegmentKind::Wal.file_name(ow),
-            )?);
+        if gc_guard.is_some() {
+            for ow in old_wals {
+                unlinked += usize::from(remove_ignore_not_found(
+                    self.vfs.as_ref(),
+                    &SegmentKind::Wal.file_name(ow),
+                )?);
+            }
+        } else {
+            for ow in old_wals {
+                ws.catalog
+                    .retired_files
+                    .push((0, SegmentKind::Wal.file_name(ow)));
+            }
         }
         if self.opts.manifest_rollover_bytes > 0
             && ws.current_slot.active_manifest_valid_len >= self.opts.manifest_rollover_bytes
         {
-            unlinked += self.rollover_manifest(ws)?;
+            unlinked += self.rollover_manifest(ws, gc_guard.is_some())?;
         }
         if unlinked > 0 {
             self.sync_dir()?;
         }
-        stats.unlinked_files = unlinked.saturating_add(self.unlink_retired_inner(ws)?);
+        stats.unlinked_files = if gc_guard.is_some() {
+            unlinked.saturating_add(self.unlink_retired_locked(ws)?)
+        } else {
+            unlinked
+        };
         Ok(stats)
     }
 
-    fn rollover_manifest(&self, ws: &mut WriterState) -> Result<usize, DbError> {
+    fn rollover_manifest(
+        &self,
+        ws: &mut WriterState,
+        gc_lock_held: bool,
+    ) -> Result<usize, DbError> {
         let next_mid = ws.alloc_file_id();
         let (new_mlog, new_len, new_crc) = self.guard_write(
             ManifestLog::create_snapshot_unsynced(self.vfs.as_ref(), next_mid, &ws.catalog),
@@ -649,10 +696,16 @@ impl DbEngine {
         }
         let old_mid = ws.rt.manifest.as_ref().unwrap().manifest_id();
         (ws.rt.manifest, ws.current_slot) = (Some(new_mlog), next_slot);
-        Ok(usize::from(remove_ignore_not_found(
-            self.vfs.as_ref(),
-            &SegmentKind::Manifest.file_name(old_mid),
-        )?))
+        let old_name = SegmentKind::Manifest.file_name(old_mid);
+        if gc_lock_held {
+            Ok(usize::from(remove_ignore_not_found(
+                self.vfs.as_ref(),
+                &old_name,
+            )?))
+        } else {
+            ws.catalog.retired_files.push((0, old_name));
+            Ok(0)
+        }
     }
 
     fn write_sty_segment(
@@ -813,11 +866,13 @@ impl DbEngine {
                 prune_dropped_indexes_mvcc(ws, Some(tid), gc_h);
             };
             if !pk_ops.is_empty() || !sec_ops.is_empty() || !edits.is_empty() {
+                let gc_guard = self.try_lock_gc_exclusive()?;
                 stats.reclaimed_pages = self.apply_cow_and_flip(
                     ws,
                     (&pk_ops, &sec_ops),
                     &edits,
                     (pub_seq, gc_h),
+                    gc_guard.is_some(),
                     None,
                     &[],
                     finish_purge,
@@ -825,7 +880,9 @@ impl DbEngine {
                 stats.merged_segments = inputs
                     .len()
                     .max(usize::from(!pk_ops.is_empty() || !sec_ops.is_empty()));
-                stats.unlinked_files = self.unlink_retired_inner(ws)?;
+                if gc_guard.is_some() {
+                    stats.unlinked_files = self.unlink_retired_locked(ws)?;
+                }
             } else {
                 finish_purge(ws);
                 self.publish_view(ws);
@@ -907,11 +964,13 @@ impl DbEngine {
         let mut sec_ops = Vec::new();
         prune_sec_btree(ws, Some(tid), gc_h, elide_tomb, &mut sec_ops)?;
         let staged_names = staged_file_names(&staged_segs, &staged_sidxs);
+        let gc_guard = self.try_lock_gc_exclusive()?;
         stats.reclaimed_pages = self.apply_cow_and_flip(
             ws,
             (&pk_ops, &sec_ops),
             &edits,
             (pub_seq, gc_h),
+            gc_guard.is_some(),
             None,
             &staged_names,
             |ws| {
@@ -922,7 +981,9 @@ impl DbEngine {
             },
         )?;
         stats.merged_segments = inputs.len();
-        stats.unlinked_files = self.unlink_retired_inner(ws)?;
+        if gc_guard.is_some() {
+            stats.unlinked_files = self.unlink_retired_locked(ws)?;
+        }
         Ok(stats)
     }
 
@@ -1030,11 +1091,13 @@ impl DbEngine {
             .map(|(id, _, _)| SegmentKind::VLog.file_name(*id))
             .into_iter()
             .collect();
+        let gc_guard = self.try_lock_gc_exclusive()?;
         stats.reclaimed_pages = self.apply_cow_and_flip(
             ws,
             (&pk_ops, &[]),
             &edits,
             (pub_seq, gc_h),
+            gc_guard.is_some(),
             None,
             &staged_names,
             |ws| {
@@ -1052,11 +1115,23 @@ impl DbEngine {
                 }
             },
         )?;
-        stats.unlinked_files = self.unlink_retired_inner(ws)?;
+        if gc_guard.is_some() {
+            stats.unlinked_files = self.unlink_retired_locked(ws)?;
+        }
         Ok(stats)
     }
 
     pub(super) fn unlink_retired_inner(&self, ws: &mut WriterState) -> Result<usize, DbError> {
+        if ws.catalog.retired_files.is_empty() {
+            return Ok(0);
+        }
+        let Some(_gc_guard) = self.try_lock_gc_exclusive()? else {
+            return Ok(0);
+        };
+        self.unlink_retired_locked(ws)
+    }
+
+    pub(super) fn unlink_retired_locked(&self, ws: &mut WriterState) -> Result<usize, DbError> {
         if ws.catalog.retired_files.is_empty() {
             return Ok(0);
         }
@@ -1066,7 +1141,11 @@ impl DbEngine {
         let live = build_live_file_set(&ws.current_slot, &ws.catalog, &ws.rt.live_wal_ids, false);
         let (mut keep, mut drop_names) = (Vec::new(), Vec::new());
         for (rseq, name) in core::mem::take(&mut ws.catalog.retired_files) {
-            if rseq >= gc_h {
+            let is_wal_or_manifest = matches!(
+                parse_segment_name(&name),
+                Some((SegmentKind::Wal | SegmentKind::Manifest, _))
+            );
+            if !is_wal_or_manifest && rseq >= gc_h {
                 keep.push((rseq, name));
             } else if is_retirable_segment(&name) && !live.contains(&name) {
                 match parse_segment_name(&name) {
@@ -1075,6 +1154,10 @@ impl DbEngine {
                     }
                     Some((SegmentKind::VLog, id)) => {
                         ws.rt.vlog_readers.remove(&id);
+                        if ws.rt.vlog_readers.is_empty() {
+                            ws.rt.vlog_tables.clear();
+                            ws.rt.vlog_tables_unknown = false;
+                        }
                     }
                     Some((SegmentKind::Search, id)) => {
                         ws.rt.sidx_readers.remove(&id);

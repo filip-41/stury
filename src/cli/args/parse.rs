@@ -304,6 +304,10 @@ fn handle_positional(
                 "init" => DbSubcmd::Init,
                 "import" => DbSubcmd::Import,
                 "export" => DbSubcmd::Export,
+                "search" => DbSubcmd::Search,
+                "get" => DbSubcmd::Get,
+                "delete" => DbSubcmd::Delete,
+                "drop" => DbSubcmd::Drop,
                 "compact" => DbSubcmd::Compact,
                 "verify" => DbSubcmd::Verify,
                 "status" => DbSubcmd::Status,
@@ -818,6 +822,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("follow-max-events") => set_pos!(follow_max_events, "--follow-max-events"),
             Long("stdio") => o.serve_stdio = true,
             Long("socket") => set_str!(serve_socket, "--socket"),
+            Long("db") => set_str!(serve_db, "--db"),
             Long("max-cache") => o.serve_max_cache = Some(parse_nonneg(&mut p, "--max-cache")?),
             Long("max-request-bytes") => set_pos!(serve_max_request_bytes, "--max-request-bytes"),
             Long("conn-timeout") => set_pos!(serve_conn_timeout, "--conn-timeout"),
@@ -983,6 +988,8 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             }
             Long("git") => o.merge_git = true,
             Long("budget-bytes") => set_pos!(budget_bytes, "--budget-bytes"),
+            Long("limit") => set_pos!(search_limit, "--limit"),
+            Long("require-all") => o.search_require_all = true,
             Long("cols") => parse_csv_cols(&mut p, "--cols", &mut o.index_cols)?,
             Long(k @ ("unique" | "secondary" | "search")) => {
                 let next = match k {

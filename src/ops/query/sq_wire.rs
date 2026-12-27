@@ -565,6 +565,7 @@ impl QueryEngine {
             input_h,
             &mut store,
             &mut *host,
+            None,
             opts,
             0,
             0,
@@ -1016,6 +1017,30 @@ impl QueryEngine {
         Ok(vars)
     }
 
+    /// Evaluates a pre-compiled [`CompiledSq`] pulling `inputs` lazily from `next_input`
+    /// with full host capabilities (CST metadata, window eval, embeds), returning inputs consumed.
+    pub fn eval_compiled_sq_stream_with_inputs(
+        &self,
+        compiled: &CompiledSq,
+        next_input: &mut dyn crate::engine::vm::JqInputSource,
+        opts: &SqRunOptions<'_>,
+        on_val: impl FnMut(ScalarValue) -> Result<(), QueryError>,
+    ) -> Result<u64, QueryError> {
+        let mut store = Box::new(VmStore::new(b""));
+        let mut host = Box::new(SqDocHost::with_edit(opts.max_steps));
+        self.run_vm_sq_stream(
+            compiled,
+            ValueHandle::NULL,
+            &mut store,
+            &mut *host,
+            Some(next_input),
+            opts,
+            0,
+            0,
+            on_val,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_vm_sq_stream<'src>(
         &self,
@@ -1023,29 +1048,36 @@ impl QueryEngine {
         input_h: ValueHandle,
         store: &mut VmStore<'src>,
         sq_host: &mut dyn SqHostHook,
+        next_input: Option<&mut dyn crate::engine::vm::JqInputSource>,
         opts: &SqRunOptions<'_>,
         embed_depth: usize,
         doc_index: i64,
         on_val: impl FnMut(ScalarValue) -> Result<(), QueryError>,
-    ) -> Result<(), QueryError> {
+    ) -> Result<u64, QueryError> {
         let prog = compiled.bytecode.as_ref().ok_or_else(|| {
             QueryError::SqRuntime(String::from("sq program did not lower to bytecode"))
         })?;
+        let mut ni_wrap = next_input;
         let mut embed_hook = RegistryEmbedHook::from_engine(self)
             .with_runtime(sq_run_cfg(opts), opts.clock, opts.cancel)
             .with_embed_depth(embed_depth)
             .with_sq_opts(opts);
-        let extra_inputs = if opts.extra_inputs.is_empty() {
-            vec![input_h]
-        } else {
+        let extra_inputs = if !opts.extra_inputs.is_empty() {
             opts.extra_inputs
                 .iter()
                 .map(|sv| store.from_scalar(sv))
                 .collect()
+        } else if ni_wrap.is_some() {
+            Vec::new()
+        } else {
+            vec![input_h]
         };
         let mut hooks = JqRuntimeHooks {
             vars: self.build_sq_vm_vars(prog, store, opts)?,
             extra_inputs,
+            next_input: ni_wrap
+                .as_mut()
+                .map(|s| s as &mut dyn crate::engine::vm::JqInputSource),
             doc_index,
             clock: opts.clock,
             cancel: opts.cancel,
@@ -1057,7 +1089,8 @@ impl QueryEngine {
         let mut sess = JqSession::new(prog);
         self.stream_sq_session(
             &mut sess, input_h, store, &mut hooks, opts, BATCH_SIZE, true, on_val,
-        )
+        )?;
+        Ok(sess.inputs_consumed() as u64)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1077,6 +1110,7 @@ impl QueryEngine {
             input_h,
             store,
             sq_host,
+            None,
             opts,
             embed_depth,
             doc_index,

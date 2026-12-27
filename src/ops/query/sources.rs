@@ -46,6 +46,13 @@ pub enum TextSearchHint {
     FullText(String),
 }
 
+/// Single column range bound `(orig_col, lower, upper)` where each bound is `(value, inclusive)`.
+pub type RangeBoundHint = (
+    usize,
+    Option<(ScalarValue, bool)>,
+    Option<(ScalarValue, bool)>,
+);
+
 /// Optional scan hint passed to [`TableSource::open_source_with_hint`] so indexed storage engines
 /// (e.g. M4.2 `.dbsty/`) can exploit point lookups, text pre-filtering, or limit pushdown without
 /// branching on format.
@@ -56,6 +63,10 @@ pub struct ScanHint {
     pub limit: Option<usize>,
     /// Optional point-lookup candidate `(column_index, key_value)`.
     pub point_lookup: Option<(usize, ScalarValue)>,
+    /// Optional range bounds `(orig_col, lower, upper)` where each bound is `(value, inclusive)`.
+    pub range_bounds: Vec<RangeBoundHint>,
+    /// Optional `WHERE col IN (...)` candidate `(orig_col, values)`.
+    pub in_list: Option<(usize, Vec<ScalarValue>)>,
     /// Optional text-search pre-filter hints `(source_column_index, hint)` extracted from an
     /// immediately enclosing `Filter`.
     pub text_hints: Vec<(usize, TextSearchHint)>,
@@ -74,6 +85,25 @@ pub trait RowLookup: Send + Sync {
         projection: Option<&[usize]>,
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, EngineError>;
+
+    /// Batch point-lookup hook returning matching rows across all `keys` on `key_col`.
+    /// Implementations may deduplicate equivalent keys so each matching row is returned once.
+    fn lookup_batch(
+        &self,
+        key_col: usize,
+        keys: &[ScalarValue],
+        projection: Option<&[usize]>,
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        let mut out = Vec::new();
+        for key in keys {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            out.extend(self.lookup_rows(key_col, key, projection, cancel)?);
+        }
+        Ok(out)
+    }
 }
 
 /// Format-agnostic capability trait backing any queryable relation (in-memory batches, CSV,

@@ -1418,16 +1418,19 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
     assert_eq!(pinned_snap1.read_seq(), 1);
     oracle.assert_snapshot_matches(&pinned_snap1, 1, "mvcc_pin1_initial");
 
-    // 2. Saturate remaining 63 slots of the 64-slot SnapshotTracker!
-    let mut extra_snaps = Vec::with_capacity(63);
+    // 2. Saturate all 64 fast slots of SnapshotTracker and verify overflow slots track accurately.
+    let mut extra_snaps = Vec::with_capacity(70);
     for _ in 0..63 {
         extra_snaps.push(db.begin_read().unwrap());
     }
     assert_eq!(db.status().active_snapshots, 64);
-    assert!(
-        matches!(db.begin_read(), Err(DbError::InvalidArgument(_))),
-        "65th concurrent snapshot must fail cleanly"
-    );
+    let overflow_snap = db
+        .begin_read()
+        .expect("65th concurrent snapshot must spill to overflow");
+    assert_eq!(db.status().active_snapshots, 65);
+    assert_eq!(db.status().min_active_snapshot_seq, Some(1));
+    drop(overflow_snap);
+    assert_eq!(db.status().active_snapshots, 64);
     extra_snaps.pop();
     assert_eq!(db.status().active_snapshots, 63);
     let reused = db.begin_read().unwrap();

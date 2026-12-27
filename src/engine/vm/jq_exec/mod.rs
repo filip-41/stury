@@ -104,6 +104,16 @@ pub trait JqInputSource {
     }
 }
 
+impl<T: JqInputSource + ?Sized> JqInputSource for &mut T {
+    fn next_input(&mut self, store: &mut VmStore<'_>) -> Result<Option<ValueHandle>, String> {
+        (**self).next_input(store)
+    }
+
+    fn current_location(&self) -> Option<(&str, i64)> {
+        (**self).current_location()
+    }
+}
+
 /// Explicit runtime capabilities injected into jq evaluation (zero ambient OS access).
 pub struct JqRuntimeHooks<'a> {
     /// Optional monotonic/wall clock backing `now/0`.

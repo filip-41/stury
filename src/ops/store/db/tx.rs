@@ -657,6 +657,13 @@ macro_rules! tx_env {
 
 macro_rules! impl_tx_overlay_methods {
     ($eager:expr) => {
+        /// Looks up a table schema visible in this transaction (including uncommitted DDL).
+        #[must_use]
+        pub fn table_def(&self, name: &str) -> Option<TableDef> {
+            self.overlay
+                .resolve_table(tx_env!(self, $eager), name)
+                .map(|(d, _)| d)
+        }
         /// Creates a new table in the database catalog.
         pub fn create_table(
             &mut self,
@@ -679,8 +686,22 @@ macro_rules! impl_tx_overlay_methods {
             cols: Vec<usize>,
             kind: IndexKind,
         ) -> Result<IndexId, TxError> {
-            self.overlay
-                .create_index(tx_env!(self, $eager), table, (name, cols, kind, Vec::new()))
+            self.create_index_with_weights(table, name, cols, kind, Vec::new())
+        }
+        /// Creates a secondary or search index on `table` with optional BM25F column weights.
+        pub fn create_index_with_weights(
+            &mut self,
+            table: &str,
+            name: &str,
+            cols: Vec<usize>,
+            kind: IndexKind,
+            col_weights: Vec<u16>,
+        ) -> Result<IndexId, TxError> {
+            self.overlay.create_index(
+                tx_env!(self, $eager),
+                table,
+                (name, cols, kind, col_weights),
+            )
         }
         /// Drops an existing secondary or search index by globally unique `name`.
         pub fn drop_index(&mut self, name: &str) -> Result<(), TxError> {
@@ -865,23 +886,25 @@ impl DbEngine {
     }
     fn finish_begin_write(self: &Arc<Self>, permit: OwnedWritePermit) -> Result<WriteTx, TxError> {
         self.check_state(true)?;
+        let view = self.published.with(|v| Arc::clone(v));
+        let read_seq = view.pub_seq;
         Ok(WriteTx {
             engine: Arc::clone(self),
             _permit: permit,
-            read_seq: self.published_commit_seq.load(Ordering::Acquire),
-            view: self.published.with(|v| Arc::clone(v)),
+            read_seq,
+            view,
             overlay: TxOverlay::default(),
         })
     }
     /// Begins an optimistic Snapshot Isolation transaction with First-Committer-Wins detection.
     pub fn begin_optimistic_tx(self: &Arc<Self>) -> Result<OptimisticTx, TxError> {
         self.check_state(true)?;
-        let (slot_idx, read_seq) = self.snapshots.pin(&self.published_commit_seq)?;
+        let (slot_idx, read_seq, view) = self.pin_consistent_view()?;
         Ok(OptimisticTx {
             engine: Arc::clone(self),
             slot_idx: Some(slot_idx),
             read_seq,
-            view: self.published.with(|v| Arc::clone(v)),
+            view,
             overlay: TxOverlay::default(),
         })
     }
@@ -1008,10 +1031,12 @@ impl DbEngine {
         ops: (&[KvOp], &[KvOp]),
         edits: &[VersionEdit],
         seqs: (CommitSeq, CommitSeq),
+        gc_lock_held: bool,
         ckpt: Option<(CommitSeq, SegmentId)>,
         staged: &[String],
         on_synced: impl FnOnce(&mut WriterState),
     ) -> Result<u64, DbError> {
+        let effective_gc_h = if gc_lock_held { seqs.1 } else { 0 };
         let res = (|| -> Result<u64, DbError> {
             let mut batches = Vec::with_capacity(2);
             if !ops.0.is_empty() {
@@ -1025,7 +1050,7 @@ impl DbEngine {
                 ws.index_allocated_pages,
                 seqs.0,
                 &batches,
-                seqs.1,
+                effective_gc_h,
             ))?;
             self.guard_sync(ws.btree.sync_data())?;
             self.persist_superblock_flip(ws, edits, nr, na, ckpt, false)?;
@@ -1215,6 +1240,7 @@ impl DbEngine {
         let mut new_mem = BTreeMap::new();
         let (mut mem_added, mut written_bytes, mut live_delta, mut wrote_vlog) =
             (0usize, 0usize, 0i64, false);
+        let mut vlog_tids = BTreeSet::new();
         let (mut wkeys, mut ddl_t, mut cnames, mut cidx_names, mut edits, mut vdead) = (
             Vec::with_capacity(overlay.ops.len()),
             Vec::new(),
@@ -1439,6 +1465,7 @@ impl DbEngine {
                                     vw.append_frame(commit_seq, &user_key, &rb, true),
                                 )?;
                                 wrote_vlog = true;
+                                vlog_tids.insert(tid);
                                 wal_enc.put_vlog_ptr(tid, &user_key, ptr)?;
                                 MemEntry::PutVLog(ptr)
                             }
@@ -1525,6 +1552,9 @@ impl DbEngine {
             )?;
         }
         ws.apply_vdead(vdead);
+        if !vlog_tids.is_empty() {
+            ws.rt.vlog_tables.extend(vlog_tids);
+        }
         ws.live_rows = add_signed(ws.live_rows, live_delta);
         if let Some(deltas) = staged_mem_search {
             ws.rt.mem_search = deltas;
@@ -1547,7 +1577,7 @@ impl DbEngine {
         ws.published_seq = commit_seq;
         self.publish_view(ws);
         self.published_commit_seq
-            .store(commit_seq, Ordering::Release);
+            .store(commit_seq, Ordering::SeqCst);
         let need_backfill = created_search.iter().any(|sd| {
             ws.catalog.indexes.contains_key(&sd.index_id)
                 && ws

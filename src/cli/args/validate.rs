@@ -113,7 +113,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         ),
         Subcommand::Db(None) => {
             return Err(uerr(
-                "db requires a subcommand (init, import, export, compact, verify, status, index)",
+                "db requires a subcommand (init, import, export, search, get, delete, drop, compact, verify, status, index)",
             ));
         }
         Subcommand::Db(Some(DbSubcmd::Index(None))) => {
@@ -172,6 +172,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         Subcommand::Mcp => deny! {
             o.in_place || o.check || o.diff_preview || o.follow || o.repl => "--in-place/--check/--diff/--follow/--repl not supported with 'mcp'";
             o.serve_socket.is_some() => "--socket is not supported with 'mcp' (MCP uses stdio)";
+            o.serve_db.is_some() => "--db is not supported with 'mcp'";
         },
         Subcommand::Repl => deny! {
             o.in_place || o.check || o.diff_preview || o.follow || o.mcp => "--in-place/--check/--diff/--follow/--mcp not supported with 'repl'";
@@ -182,6 +183,8 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
 
     let is_serve_or_mcp = matches!(o.subcommand, Subcommand::Serve | Subcommand::Mcp);
     deny! {
+        o.subcommand != Subcommand::Serve && o.serve_db.is_some()
+            => "--db requires 'serve'";
         !is_serve_or_mcp && (o.serve_stdio || o.serve_socket.is_some() || o.serve_max_cache.is_some() || o.serve_max_request_bytes.is_some()
             || o.serve_conn_timeout.is_some() || o.serve_idle_timeout.is_some()
             || o.serve_request_timeout.is_some() || o.serve_max_conns.is_some())
@@ -258,6 +261,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         !is_schema && has_sf => "schema option requires 'stury schema <subcmd>'";
         o.schema_json.is_some() && !is_schema && o.schema_path.is_none() => "--format requires 'check --schema' or 'schema'";
         o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact))) => "--budget-bytes is only supported with 'db compact'";
+        (o.search_limit.is_some() || o.search_require_all) && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Search))) => "--limit/--require-all are only supported with 'db search'";
         !is_idx_create && (!o.index_cols.is_empty() || o.index_kind.is_some() || !o.index_weights.is_empty())
             => "--cols/--unique/--secondary/--search/--weights are only supported with 'db index create'";
         !o.index_weights.is_empty() && o.index_kind != Some(DbIndexKindArg::Search) => "--weights is only supported with 'db index create --search'";

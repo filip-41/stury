@@ -184,7 +184,7 @@ fn decode_json_str(src: &[u8], lo: u64, len: u32, flags: u16, unesc_buf: &mut Ve
 }
 
 #[inline]
-fn decode_scalar_number(raw: &[u8], flags: u16) -> ScalarValue {
+pub(crate) fn decode_scalar_number(raw: &[u8], flags: u16) -> ScalarValue {
     if (flags & node_flags::HAS_FRAC_OR_EXP) == 0 {
         if !raw.is_empty() && raw.len() <= 18 {
             let neg = raw[0] == b'-';

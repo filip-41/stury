@@ -11,8 +11,6 @@ pub(crate) mod parallel;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod pool;
 
-#[allow(unused_imports)]
-pub(crate) use io::is_windows_reserved_name;
 pub use io::{
     ByteRead, ByteWrite, Clock, IoError, MemSpillIo, NoopClock, OwnedReadAt, ReadAt,
     ReadAtByteRead, Rng, SliceReadAt, SpillFile, SpillIo, SplitMix64, StoreFile, StoreLock,
@@ -23,6 +21,8 @@ pub use io::{
     FileReadAt, MonotonicClock, OsStoreFile, OsStoreLock, OsStoreVfs, StdRead, StdWrite,
     SystemClock, TempSpillIo, os_seed,
 };
+#[allow(unused_imports)]
+pub(crate) use io::{acquire_store_lock_with_timeout, is_windows_reserved_name};
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub use pool::ThreadPoolExecutor;
 
@@ -128,6 +128,98 @@ impl<T> SyncLock<T> {
     #[inline]
     pub(crate) fn into_inner(self) -> T {
         self.data.into_inner()
+    }
+}
+
+/// Mutual-exclusion gate that parks waiters on a [`std::sync::Condvar`] when available and skips
+/// wake syscalls on uncontended releases. Falls back to an `AtomicBool` spinlock under `no_std`
+/// and `wasm32-unknown-unknown`.
+#[cfg(all(
+    feature = "std",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[cfg_attr(not(feature = "dbsty"), allow(dead_code))]
+pub(crate) struct SyncGate {
+    state: std::sync::Mutex<(bool, usize)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(all(
+    feature = "std",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[cfg_attr(not(feature = "dbsty"), allow(dead_code))]
+impl SyncGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((false, 0)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+    pub(crate) fn acquire(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.0 {
+            g.0 = true;
+            return;
+        }
+        g.1 += 1;
+        while g.0 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.1 -= 1;
+        g.0 = true;
+    }
+    pub(crate) fn try_acquire(&self) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 {
+            false
+        } else {
+            g.0 = true;
+            true
+        }
+    }
+    pub(crate) fn release(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = false;
+        if g.1 > 0 {
+            self.cv.notify_one();
+        }
+    }
+}
+
+#[cfg(not(all(
+    feature = "std",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+)))]
+#[cfg_attr(not(feature = "dbsty"), allow(dead_code))]
+pub(crate) struct SyncGate(AtomicBool);
+
+#[cfg(not(all(
+    feature = "std",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+)))]
+#[cfg_attr(not(feature = "dbsty"), allow(dead_code))]
+impl SyncGate {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+    pub(crate) fn acquire(&self) {
+        while self.0.load(Ordering::Relaxed)
+            || self
+                .0
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+    pub(crate) fn try_acquire(&self) -> bool {
+        self.0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+    pub(crate) fn release(&self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

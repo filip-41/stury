@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::{format, string::String, vec, vec::Vec};
 use core::cmp::Reverse;
@@ -14,7 +15,10 @@ use crate::model::cst::editor::{TapeProvenance, TextEdit};
 use crate::model::cst::source::{SourceBuf, SourceEncoding};
 use crate::model::cst::tree::{ChildId, CstTree, NodeId};
 use crate::model::{NodeKind, TreeTape};
-use crate::ops::diff::patch::{apply_patch_to_session, apply_patch_value, resolve_cst_steps};
+use crate::ops::diff::patch::{
+    PatchOptions, apply_patch_to_session_with_options, apply_patch_value_with_options,
+    resolve_cst_steps,
+};
 use crate::ops::diff::{
     DEFAULT_MAX_DEPTH, DiffOp, DiffValue, IndexTable, KeyedIndex, MergeError, decode_pointer,
     encode_pointer, from_tape_depth, join_pointer, parse_rfc6901_index,
@@ -163,7 +167,14 @@ pub fn merge_values(
     let mut plan = MergePlan::new(opts);
     plan.merge_node("", Some(base), Some(ours), Some(theirs), 0)?;
     let (ops, unresolved, _) = plan.finalize(opts.effective_strategy());
-    Ok((apply_patch_value(ours, &ops)?, unresolved))
+    let popts = PatchOptions {
+        max_depth: opts.max_depth,
+        ..PatchOptions::default()
+    };
+    Ok((
+        apply_patch_value_with_options(ours, &ops, &popts)?,
+        unresolved,
+    ))
 }
 
 /// Performs a guarded, lossless semistructured 3-way CST merge of `(base, ours, theirs)`.
@@ -238,7 +249,11 @@ pub fn merge_cst(
 
     ours_s.set_comment_policy(opts.edit_options.comment_policy);
     ours_s.set_edit_anchors(!check_guards && opts.edit_options.edit_anchors);
-    apply_patch_to_session(&mut ours_s, &ops)?;
+    let popts = PatchOptions {
+        max_depth: opts.max_depth,
+        ..PatchOptions::default()
+    };
+    apply_patch_to_session_with_options(&mut ours_s, &ops, &popts)?;
 
     let mut commit_opts = opts.edit_options;
     commit_opts.edit_anchors &= !check_guards;
@@ -298,95 +313,207 @@ struct CheckCtx<'a> {
     guards: &'a mut Vec<String>,
 }
 
+#[inline]
+fn fmt_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    if n == 0 {
+        return "0";
+    }
+    let mut p = buf.len();
+    while n > 0 {
+        p -= 1;
+        buf[p] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    core::str::from_utf8(&buf[p..]).unwrap_or("0")
+}
+
 impl CheckCtx<'_> {
-    fn walk(&mut self, idx: usize, path: &str, depth: usize) -> Result<DiffValue, MergeError> {
-        if depth > self.max_depth {
-            return Err(MergeError::DepthExceeded);
+    fn walk(&mut self, root_idx: usize) -> Result<DiffValue, MergeError> {
+        enum Frame {
+            Obj {
+                end: usize,
+                ki: usize,
+                base_path_len: usize,
+                entries: Vec<(String, DiffValue)>,
+                seen_keys: Vec<DiffValue>,
+                seen_strs: BTreeSet<String>,
+                tbl: Option<IndexTable>,
+                pending_key: Option<String>,
+            },
+            Arr {
+                end: usize,
+                ci: usize,
+                i: usize,
+                base_path_len: usize,
+                items: Vec<DiffValue>,
+            },
         }
-        let Some(&node) = self.tape.nodes().get(idx) else {
-            return Ok(DiffValue::Null);
-        };
-        if let Some((drv, tree, prov)) = self.guard_ctx
-            && prov
-                .get(idx)
-                .is_some_and(|&p| drv.is_merge_guarded(tree, p, false))
-        {
-            self.guards.push(String::from(path));
-        }
-        let end = idx
-            .saturating_add(node.n() as usize)
-            .min(self.tape.nodes().len());
-        match node.kind() {
-            Some(NodeKind::Object) => {
-                let (mut entries, mut ki) = (Vec::new(), idx + 1);
-                let (mut seen_keys, mut seen_strs) = (Vec::<DiffValue>::new(), BTreeSet::new());
-                let mut tbl = self
-                    .dup_rev
-                    .map(|_| IndexTable::new(((end - idx) / 2).max(8), 0));
-                while ki < end {
-                    let kv = from_tape_depth(self.tape, ki, depth + 1, self.max_depth)
-                        .map_err(|()| MergeError::DepthExceeded)?;
-                    let ks = kv.to_key_string();
-                    let cp = join_pointer(path, &ks);
-                    if let Some(revision) = self.dup_rev {
-                        let h = kv.content_hash(DEFAULT_HASH_SEED);
-                        if !seen_strs.insert(ks.clone())
-                            || !tbl
-                                .as_mut()
-                                .unwrap()
-                                .insert_unique(seen_keys.len(), h, |j| {
-                                    seen_keys[j].semantically_eq(&kv)
-                                })
+
+        let nodes = self.tape.nodes();
+        let (mut path, mut stack, mut next, mut done) = (
+            String::new(),
+            Vec::<Frame>::new(),
+            Some(root_idx),
+            None::<DiffValue>,
+        );
+        loop {
+            if let Some(idx) = next.take() {
+                let depth = stack.len();
+                if depth > self.max_depth {
+                    return Err(MergeError::DepthExceeded);
+                }
+                let Some(&node) = nodes.get(idx) else {
+                    done = Some(DiffValue::Null);
+                    continue;
+                };
+                if let Some((drv, tree, prov)) = self.guard_ctx
+                    && prov
+                        .get(idx)
+                        .is_some_and(|&p| drv.is_merge_guarded(tree, p, false))
+                {
+                    self.guards.push(path.clone());
+                }
+                let end = idx.saturating_add(node.n() as usize).min(nodes.len());
+                match node.kind() {
+                    Some(NodeKind::Object) => {
+                        let tbl = self
+                            .dup_rev
+                            .map(|_| IndexTable::new(((end - idx) / 2).max(8), 0));
+                        stack.push(Frame::Obj {
+                            end,
+                            ki: idx + 1,
+                            base_path_len: path.len(),
+                            entries: Vec::new(),
+                            seen_keys: Vec::new(),
+                            seen_strs: BTreeSet::new(),
+                            tbl,
+                            pending_key: None,
+                        });
+                    }
+                    Some(NodeKind::Array) => {
+                        stack.push(Frame::Arr {
+                            end,
+                            ci: idx + 1,
+                            i: 0,
+                            base_path_len: path.len(),
+                            items: Vec::new(),
+                        });
+                    }
+                    _ if !self.build_val => done = Some(DiffValue::Null),
+                    _ => {
+                        done = Some(
+                            from_tape_depth(self.tape, idx, depth, self.max_depth)
+                                .map_err(|()| MergeError::DepthExceeded)?,
+                        );
+                    }
+                }
+                continue;
+            }
+            let child_depth = stack.len();
+            match stack.last_mut() {
+                None => return Ok(done.unwrap_or(DiffValue::Null)),
+                Some(Frame::Obj {
+                    end,
+                    ki,
+                    base_path_len,
+                    entries,
+                    seen_keys,
+                    seen_strs,
+                    tbl,
+                    pending_key,
+                }) => {
+                    if let Some(val) = done.take() {
+                        path.truncate(*base_path_len);
+                        if self.build_val
+                            && let Some(ks) = pending_key.take()
                         {
-                            return Err(MergeError::DuplicateKey {
-                                revision,
-                                path: String::from(path),
-                                key: ks,
-                            });
+                            entries.push((ks, val));
+                        } else {
+                            *pending_key = None;
                         }
-                        seen_keys.push(kv);
                     }
-                    if let Some((drv, tree, prov)) = self.guard_ctx
-                        && prov
-                            .get(ki)
-                            .is_some_and(|&p| drv.is_merge_guarded(tree, p, true))
+                    if *ki < *end {
+                        let kv = from_tape_depth(self.tape, *ki, child_depth, self.max_depth)
+                            .map_err(|()| MergeError::DepthExceeded)?;
+                        let ks = kv.to_key_string();
+                        if let Some(revision) = self.dup_rev {
+                            let h = kv.content_hash(DEFAULT_HASH_SEED);
+                            if !seen_strs.insert(ks.clone())
+                                || !tbl
+                                    .as_mut()
+                                    .unwrap()
+                                    .insert_unique(seen_keys.len(), h, |j| {
+                                        seen_keys[j].semantically_eq(&kv)
+                                    })
+                            {
+                                return Err(MergeError::DuplicateKey {
+                                    revision,
+                                    path,
+                                    key: ks,
+                                });
+                            }
+                            seen_keys.push(kv);
+                        }
+                        push_seg(&mut path, &ks);
+                        if let Some((drv, tree, prov)) = self.guard_ctx
+                            && prov
+                                .get(*ki)
+                                .is_some_and(|&p| drv.is_merge_guarded(tree, p, true))
+                        {
+                            self.guards.push(path.clone());
+                        }
+                        let vi = self.tape.next_sibling(*ki);
+                        if vi >= *end {
+                            path.truncate(*base_path_len);
+                            *ki = *end;
+                        } else {
+                            *ki = self.tape.next_sibling(vi);
+                            if self.build_val {
+                                *pending_key = Some(ks);
+                            }
+                            next = Some(vi);
+                            continue;
+                        }
+                    }
+                    if next.is_none()
+                        && let Some(Frame::Obj { entries, .. }) = stack.pop()
                     {
-                        self.guards.push(cp.clone());
+                        done = Some(if self.build_val {
+                            DiffValue::Object(entries)
+                        } else {
+                            DiffValue::Null
+                        });
                     }
-                    let vi = self.tape.next_sibling(ki);
-                    if vi >= end {
-                        break;
-                    }
-                    let val = self.walk(vi, &cp, depth + 1)?;
-                    if self.build_val {
-                        entries.push((ks, val));
-                    }
-                    ki = self.tape.next_sibling(vi);
                 }
-                Ok(if self.build_val {
-                    DiffValue::Object(entries)
-                } else {
-                    DiffValue::Null
-                })
-            }
-            Some(NodeKind::Array) => {
-                let (mut items, mut ci, mut i) = (Vec::new(), idx + 1, 0usize);
-                while ci < end {
-                    let val = self.walk(ci, &join_pointer(path, &format!("{i}")), depth + 1)?;
-                    if self.build_val {
-                        items.push(val);
+                Some(Frame::Arr {
+                    end,
+                    ci,
+                    i,
+                    base_path_len,
+                    items,
+                }) => {
+                    if let Some(val) = done.take() {
+                        path.truncate(*base_path_len);
+                        if self.build_val {
+                            items.push(val);
+                        }
                     }
-                    (ci, i) = (self.tape.next_sibling(ci), i + 1);
+                    if *ci < *end {
+                        let mut ibuf = [0u8; 20];
+                        push_seg(&mut path, fmt_usize(*i, &mut ibuf));
+                        let cur = *ci;
+                        *ci = self.tape.next_sibling(cur);
+                        *i += 1;
+                        next = Some(cur);
+                    } else if let Some(Frame::Arr { items, .. }) = stack.pop() {
+                        done = Some(if self.build_val {
+                            DiffValue::Array(items)
+                        } else {
+                            DiffValue::Null
+                        });
+                    }
                 }
-                Ok(if self.build_val {
-                    DiffValue::Array(items)
-                } else {
-                    DiffValue::Null
-                })
             }
-            _ if !self.build_val => Ok(DiffValue::Null),
-            _ => from_tape_depth(self.tape, idx, depth, self.max_depth)
-                .map_err(|()| MergeError::DepthExceeded),
         }
     }
 }
@@ -417,10 +544,10 @@ fn project_checked(
         build_val,
         guards,
     }
-    .walk(0, "", 0)
+    .walk(0)
 }
 
-use crate::model::pointer::overlaps as pointer_overlaps;
+use crate::model::pointer::{overlaps as pointer_overlaps, push_seg};
 
 // Recursive 3-Way Structural Merge Planner
 
@@ -531,189 +658,290 @@ impl<'a> MergePlan<'a> {
         ));
     }
 
-    fn merge_node(
+    fn merge_node<'v>(
         &mut self,
-        path: &str,
-        base: Option<&DiffValue>,
-        ours: Option<&DiffValue>,
-        theirs: Option<&DiffValue>,
-        depth: usize,
+        root_path: &str,
+        base: Option<&'v DiffValue>,
+        ours: Option<&'v DiffValue>,
+        theirs: Option<&'v DiffValue>,
+        root_depth: usize,
     ) -> Result<(), MergeError> {
-        if depth > self.opts.max_depth {
-            return Err(MergeError::DepthExceeded);
+        #[derive(Clone, Copy)]
+        enum Seg<'v> {
+            Key(&'v str),
+            Index(usize),
         }
-        if opt_eq(ours, theirs) || opt_eq(theirs, base) {
-            return Ok(());
+        struct KeyedConflictData<'v> {
+            idx: usize,
+            kind: ConflictKind,
+            nodes: [Option<&'v DiffValue>; 3],
+            message: String,
+            theirs_rem: Option<(Vec<String>, usize)>,
         }
-        let ours_unchanged = opt_eq(ours, base);
-        let (kind, msg) = match (base, ours, theirs) {
-            (
-                Some(DiffValue::Object(bo)),
-                Some(DiffValue::Object(oo)),
-                Some(DiffValue::Object(to)),
-            ) => {
-                return self.merge_objects(
-                    path,
-                    if ours_unchanged { oo } else { bo },
-                    oo,
-                    to,
-                    depth,
-                );
-            }
-            (
-                Some(DiffValue::Array(ba)),
-                Some(DiffValue::Array(oa)),
-                Some(DiffValue::Array(ta)),
-            ) => {
-                if let Some(k) = self.opts.array_key
-                    && let (Some(om), Some(tm)) = (build_val_keyed(oa, k), build_val_keyed(ta, k))
-                    && let Some(bm) = if ours_unchanged {
-                        Some(None)
-                    } else {
-                        build_val_keyed(ba, k).map(Some)
-                    }
-                {
-                    let bpair = bm
-                        .as_ref()
-                        .map_or((oa.as_slice(), &om), |m| (ba.as_slice(), m));
-                    return self.merge_keyed_arrays(path, bpair, (oa, &om), (ta, &tm), depth);
-                }
-                if ours_unchanged {
-                    self.clean_ops
-                        .extend(make_transition_op(path, ours, theirs));
-                    return Ok(());
-                }
-                (
-                    ConflictKind::ArrayConcurrentEdit,
-                    format!(
-                        "concurrent edits to ordered array at {path:?} (configure array_key for keyed merge)"
-                    ),
-                )
-            }
-            _ if ours_unchanged => {
-                self.clean_ops
-                    .extend(make_transition_op(path, ours, theirs));
-                return Ok(());
-            }
-            (Some(_), None, Some(_)) => (
-                ConflictKind::DeleteModify,
-                format!("ours deleted {path:?} while theirs modified it"),
-            ),
-            (Some(_), Some(_), None) => (
-                ConflictKind::DeleteModify,
-                format!("ours modified {path:?} while theirs deleted it"),
-            ),
-            (None, Some(_), Some(_)) => (
-                ConflictKind::AddAdd,
-                format!("both ours and theirs added {path:?} with different values"),
-            ),
-            (Some(bv), Some(ov), Some(tv))
-                if bv.kind_tag() != ov.kind_tag() || ov.kind_tag() != tv.kind_tag() =>
-            {
-                (
-                    ConflictKind::TypeChange,
-                    format!("conflicting structural type change at {path:?}"),
-                )
-            }
-            (Some(_), Some(_), Some(_)) => (
-                ConflictKind::ModifyModify,
-                format!("both ours and theirs modified {path:?} to different values"),
-            ),
-            _ => return Ok(()),
-        };
-        self.push_conflict(path, kind, [base, ours, theirs], msg, None);
-        Ok(())
-    }
+        struct KeyedTailData<'v> {
+            base: &'v [DiffValue],
+            bm: Option<KeyedIndex<&'v DiffValue>>,
+            om: KeyedIndex<&'v DiffValue>,
+            theirs: &'v [DiffValue],
+            tm: KeyedIndex<&'v DiffValue>,
+        }
+        enum MergeTask<'v> {
+            TruncPath(usize),
+            Node {
+                seg: Option<Seg<'v>>,
+                base: Option<&'v DiffValue>,
+                ours: Option<&'v DiffValue>,
+                theirs: Option<&'v DiffValue>,
+                depth: usize,
+            },
+            KeyedConflict(Box<KeyedConflictData<'v>>),
+            KeyedTail(Box<KeyedTailData<'v>>),
+        }
 
-    fn merge_objects(
-        &mut self,
-        path: &str,
-        base: &[(String, DiffValue)],
-        ours: &[(String, DiffValue)],
-        theirs: &[(String, DiffValue)],
-        depth: usize,
-    ) -> Result<(), MergeError> {
-        let mb: BTreeMap<_, _> = base.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let mo: BTreeMap<_, _> = ours.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let mt: BTreeMap<_, _> = theirs.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let mut seen = BTreeSet::new();
-        for (k, _) in ours.iter().chain(base).chain(theirs) {
-            if seen.insert(k.as_str()) {
-                self.merge_node(
-                    &join_pointer(path, k),
-                    mb.get(k.as_str()).copied(),
-                    mo.get(k.as_str()).copied(),
-                    mt.get(k.as_str()).copied(),
-                    depth + 1,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    fn merge_keyed_arrays(
-        &mut self,
-        path: &str,
-        (base, bm): (&[DiffValue], &KeyedIndex<&DiffValue>),
-        (ours, om): (&[DiffValue], &KeyedIndex<&DiffValue>),
-        (theirs, tm): (&[DiffValue], &KeyedIndex<&DiffValue>),
-        depth: usize,
-    ) -> Result<(), MergeError> {
         let find = |idx: &KeyedIndex<&DiffValue>, k: &DiffValue, h: u64| {
             idx.find_with(h, |ek| ek.semantically_eq(k))
         };
-        let arr_segs = decode_pointer(path)?;
-        for (o_idx, &(ok, oh)) in om.keys.iter().enumerate() {
-            let (b, t, ov) = (
-                find(bm, ok, oh).map(|i| &base[i]),
-                find(tm, ok, oh).map(|i| &theirs[i]),
-                &ours[o_idx],
-            );
-            let ep = join_pointer(path, &format!("{o_idx}"));
-            match (b, t) {
-                (Some(bv), Some(tv)) => {
-                    self.merge_node(&ep, Some(bv), Some(ov), Some(tv), depth + 1)?
+
+        let mut ibuf = [0u8; 20];
+        let mut path = String::from(root_path);
+        let mut tasks = vec![MergeTask::Node {
+            seg: None,
+            base,
+            ours,
+            theirs,
+            depth: root_depth,
+        }];
+        while let Some(task) = tasks.pop() {
+            match task {
+                MergeTask::TruncPath(len) => path.truncate(len),
+                MergeTask::KeyedConflict(c) => {
+                    let ep = join_pointer(&path, fmt_usize(c.idx, &mut ibuf));
+                    self.push_conflict(&ep, c.kind, c.nodes, c.message, c.theirs_rem);
                 }
-                (Some(bv), None) if ov.semantically_eq(bv) => {
-                    self.clean_rems.push((arr_segs.clone(), o_idx))
+                MergeTask::KeyedTail(t) => {
+                    let bm_ref = t.bm.as_ref().unwrap_or(&t.om);
+                    for (t_idx, &(tk, th)) in t.tm.keys.iter().enumerate() {
+                        if find(&t.om, tk, th).is_some() {
+                            continue;
+                        }
+                        let tv = &t.theirs[t_idx];
+                        if let Some(bi) = find(bm_ref, tk, th) {
+                            if !tv.semantically_eq(&t.base[bi]) {
+                                self.push_conflict(
+                                    &join_pointer(&path, "-"),
+                                    ConflictKind::DeleteModify,
+                                    [Some(&t.base[bi]), None, Some(tv)],
+                                    format!(
+                                        "ours deleted keyed item in {path:?} while theirs modified it"
+                                    ),
+                                    None,
+                                );
+                            }
+                        } else {
+                            self.clean_ops.push(DiffOp::Add {
+                                path: join_pointer(&path, "-"),
+                                value: tv.clone(),
+                            });
+                        }
+                    }
                 }
-                (Some(bv), None) => self.push_conflict(
-                    &ep,
-                    ConflictKind::DeleteModify,
-                    [Some(bv), Some(ov), None],
-                    format!("ours modified keyed item at {ep:?} while theirs deleted it"),
-                    Some((arr_segs.clone(), o_idx)),
-                ),
-                (None, Some(tv)) if !ov.semantically_eq(tv) => self.push_conflict(
-                    &ep,
-                    ConflictKind::AddAdd,
-                    [None, Some(ov), Some(tv)],
-                    format!("both sides added keyed item at {ep:?} with different values"),
-                    None,
-                ),
-                _ => {}
-            }
-        }
-        for (t_idx, &(tk, th)) in tm.keys.iter().enumerate() {
-            if find(om, tk, th).is_some() {
-                continue;
-            }
-            let tv = &theirs[t_idx];
-            if let Some(bi) = find(bm, tk, th) {
-                if !tv.semantically_eq(&base[bi]) {
-                    self.push_conflict(
-                        &join_pointer(path, "-"),
-                        ConflictKind::DeleteModify,
-                        [Some(&base[bi]), None, Some(tv)],
-                        format!("ours deleted keyed item in {path:?} while theirs modified it"),
-                        None,
-                    );
+                MergeTask::Node {
+                    seg,
+                    base,
+                    ours,
+                    theirs,
+                    depth,
+                } => {
+                    if depth > self.opts.max_depth {
+                        return Err(MergeError::DepthExceeded);
+                    }
+                    if let Some(seg) = seg {
+                        let saved = path.len();
+                        match seg {
+                            Seg::Key(k) => push_seg(&mut path, k),
+                            Seg::Index(i) => push_seg(&mut path, fmt_usize(i, &mut ibuf)),
+                        }
+                        tasks.push(MergeTask::TruncPath(saved));
+                    }
+                    if opt_eq(ours, theirs) || opt_eq(theirs, base) {
+                        continue;
+                    }
+                    let ours_unchanged = opt_eq(ours, base);
+                    let (kind, msg) = match (base, ours, theirs) {
+                        (
+                            Some(DiffValue::Object(bo)),
+                            Some(DiffValue::Object(oo)),
+                            Some(DiffValue::Object(to)),
+                        ) => {
+                            let bo_eff = if ours_unchanged { oo } else { bo };
+                            let mb: BTreeMap<_, _> =
+                                bo_eff.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                            let mo: BTreeMap<_, _> =
+                                oo.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                            let mt: BTreeMap<_, _> =
+                                to.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                            let mut seen = BTreeSet::new();
+                            let mark = tasks.len();
+                            for (k, _) in oo.iter().chain(bo_eff).chain(to) {
+                                let ks = k.as_str();
+                                if seen.insert(ks) {
+                                    let (bv, ov, tv) = (
+                                        mb.get(ks).copied(),
+                                        mo.get(ks).copied(),
+                                        mt.get(ks).copied(),
+                                    );
+                                    if depth + 1 > self.opts.max_depth {
+                                        return Err(MergeError::DepthExceeded);
+                                    }
+                                    if opt_eq(ov, tv) || opt_eq(tv, bv) {
+                                        continue;
+                                    }
+                                    tasks.push(MergeTask::Node {
+                                        seg: Some(Seg::Key(ks)),
+                                        base: bv,
+                                        ours: ov,
+                                        theirs: tv,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
+                            tasks[mark..].reverse();
+                            continue;
+                        }
+                        (
+                            Some(DiffValue::Array(ba)),
+                            Some(DiffValue::Array(oa)),
+                            Some(DiffValue::Array(ta)),
+                        ) => {
+                            if let Some(k) = self.opts.array_key
+                                && let (Some(om), Some(tm)) =
+                                    (build_val_keyed(oa, k), build_val_keyed(ta, k))
+                                && let Some(bm) = if ours_unchanged {
+                                    Some(None)
+                                } else {
+                                    build_val_keyed(ba, k).map(Some)
+                                }
+                            {
+                                let arr_segs = decode_pointer(&path)?;
+                                let (b_slice, bm_ref) = bm
+                                    .as_ref()
+                                    .map_or((oa.as_slice(), &om), |m| (ba.as_slice(), m));
+                                let mark = tasks.len();
+                                for (o_idx, &(ok, oh)) in om.keys.iter().enumerate() {
+                                    let (b, t, ov) = (
+                                        find(bm_ref, ok, oh).map(|i| &b_slice[i]),
+                                        find(&tm, ok, oh).map(|i| &ta[i]),
+                                        &oa[o_idx],
+                                    );
+                                    match (b, t) {
+                                        (Some(bv), Some(tv)) => {
+                                            if depth + 1 > self.opts.max_depth {
+                                                return Err(MergeError::DepthExceeded);
+                                            }
+                                            if opt_eq(Some(ov), Some(tv))
+                                                || opt_eq(Some(tv), Some(bv))
+                                            {
+                                                continue;
+                                            }
+                                            tasks.push(MergeTask::Node {
+                                                seg: Some(Seg::Index(o_idx)),
+                                                base: Some(bv),
+                                                ours: Some(ov),
+                                                theirs: Some(tv),
+                                                depth: depth + 1,
+                                            });
+                                        }
+                                        (Some(bv), None) if ov.semantically_eq(bv) => {
+                                            self.clean_rems.push((arr_segs.clone(), o_idx));
+                                        }
+                                        (Some(bv), None) => {
+                                            let ep =
+                                                join_pointer(&path, fmt_usize(o_idx, &mut ibuf));
+                                            tasks.push(MergeTask::KeyedConflict(Box::new(
+                                                KeyedConflictData {
+                                                    idx: o_idx,
+                                                    kind: ConflictKind::DeleteModify,
+                                                    nodes: [Some(bv), Some(ov), None],
+                                                    message: format!(
+                                                        "ours modified keyed item at {ep:?} while theirs deleted it"
+                                                    ),
+                                                    theirs_rem: Some((arr_segs.clone(), o_idx)),
+                                                },
+                                            )));
+                                        }
+                                        (None, Some(tv)) if !ov.semantically_eq(tv) => {
+                                            let ep =
+                                                join_pointer(&path, fmt_usize(o_idx, &mut ibuf));
+                                            tasks.push(MergeTask::KeyedConflict(Box::new(
+                                                KeyedConflictData {
+                                                    idx: o_idx,
+                                                    kind: ConflictKind::AddAdd,
+                                                    nodes: [None, Some(ov), Some(tv)],
+                                                    message: format!(
+                                                        "both sides added keyed item at {ep:?} with different values"
+                                                    ),
+                                                    theirs_rem: None,
+                                                },
+                                            )));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                tasks.push(MergeTask::KeyedTail(Box::new(KeyedTailData {
+                                    base: b_slice,
+                                    bm,
+                                    om,
+                                    theirs: ta,
+                                    tm,
+                                })));
+                                tasks[mark..].reverse();
+                                continue;
+                            }
+                            if ours_unchanged {
+                                self.clean_ops
+                                    .extend(make_transition_op(&path, ours, theirs));
+                                continue;
+                            }
+                            (
+                                ConflictKind::ArrayConcurrentEdit,
+                                format!(
+                                    "concurrent edits to ordered array at {path:?} (configure array_key for keyed merge)"
+                                ),
+                            )
+                        }
+                        _ if ours_unchanged => {
+                            self.clean_ops
+                                .extend(make_transition_op(&path, ours, theirs));
+                            continue;
+                        }
+                        (Some(_), None, Some(_)) => (
+                            ConflictKind::DeleteModify,
+                            format!("ours deleted {path:?} while theirs modified it"),
+                        ),
+                        (Some(_), Some(_), None) => (
+                            ConflictKind::DeleteModify,
+                            format!("ours modified {path:?} while theirs deleted it"),
+                        ),
+                        (None, Some(_), Some(_)) => (
+                            ConflictKind::AddAdd,
+                            format!("both ours and theirs added {path:?} with different values"),
+                        ),
+                        (Some(bv), Some(ov), Some(tv))
+                            if bv.kind_tag() != ov.kind_tag() || ov.kind_tag() != tv.kind_tag() =>
+                        {
+                            (
+                                ConflictKind::TypeChange,
+                                format!("conflicting structural type change at {path:?}"),
+                            )
+                        }
+                        (Some(_), Some(_), Some(_)) => (
+                            ConflictKind::ModifyModify,
+                            format!("both ours and theirs modified {path:?} to different values"),
+                        ),
+                        _ => continue,
+                    };
+                    self.push_conflict(&path, kind, [base, ours, theirs], msg, None);
                 }
-            } else {
-                self.clean_ops.push(DiffOp::Add {
-                    path: join_pointer(path, "-"),
-                    value: tv.clone(),
-                });
             }
         }
         Ok(())

@@ -310,6 +310,160 @@ def test_database_mvcc_busy_and_sql_arrow(tmp_path: Path) -> None:
         ]
 
 
+def test_database_params_indexes_search_and_optimistic(tmp_path: Path) -> None:
+    db_dir = tmp_path / "parity.dbsty"
+    with stury.open_db(db_dir, create=True) as db:
+        with db.write() as w:
+            w.create_table(
+                "docs",
+                [
+                    {"name": "id", "type": "int64", "pk": True},
+                    {"name": "dept", "type": "utf8"},
+                    {"name": "title", "type": "utf8"},
+                    {"name": "body", "type": "utf8"},
+                ],
+            )
+            w.put("docs", {"id": 1, "dept": "eng", "title": "Rust Arrow", "body": "zero copy columnar engine"})
+            w.put("docs", {"id": 2, "dept": "eng", "title": "Python Bindings", "body": "free threaded pycapsule arrow"})
+            sp = w.savepoint()
+            w.put("docs", {"id": 3, "dept": "ops", "title": "Temp", "body": "should be rolled back"})
+            w.rollback_to(sp)
+            w.put("docs", {"id": 4, "dept": "sales", "title": "CRM Notes", "body": "quarterly renewal report"})
+            assert w.create_index("docs", "idx_dept", ["dept"], kind="secondary") > 0
+            assert (
+                w.create_index(
+                    "docs",
+                    "idx_fts",
+                    ["title", "body"],
+                    kind="search",
+                    weights=[2.0, 1.0],
+                )
+                > 0
+            )
+            w.create_index("docs", "idx_tmp", ["title"], kind="secondary")
+            w.drop_index("idx_tmp")
+
+        # Parameterized SQL on Database (query and query_arrow)
+        assert db.query(
+            "SELECT id, dept FROM docs WHERE dept = $d AND id >= $min_id ORDER BY id",
+            params={"d": "eng", "min_id": 2},
+        ) == [{"id": 2, "dept": "eng"}]
+        pa_param = pa.table(
+            db.query_arrow(
+                "SELECT id FROM docs WHERE dept = $d ORDER BY id",
+                params={"d": "eng"},
+            )
+        )
+        assert pa_param.to_pydict() == {"id": [1, 2]}
+
+        # Database metadata, verify, compact, indexes, search
+        st = db.status()
+        assert st["state"] == "ready"
+        assert len(st["tables"]) == 1
+        assert len(db.indexes()) == 2
+        assert len(db.indexes("docs")) == 2
+        v = db.verify()
+        assert v["status"] == "ok" and v["live_tables"] == 1
+        c = db.compact()
+        assert "flushed_rows" in c
+
+        hits = db.search("docs", "idx_fts", "arrow columnar", limit=5, require_all_terms=True)
+        assert len(hits) == 1
+        assert hits[0]["pk"] == [1]
+        assert hits[0]["row"]["dept"] == "eng"
+        assert hits[0]["score"] > 0.0
+
+        # ReadTx snapshot pinning + params + get_by_index + search
+        rtx = db.read()
+        try:
+            seq_before = rtx.read_seq
+            assert rtx.tables() == ["docs"]
+            assert len(rtx.indexes("docs")) == 2
+            eng_rows = rtx.get_by_index("docs", "idx_dept", "eng")
+            assert sorted(r["id"] for r in eng_rows) == [1, 2]
+            assert len(rtx.search("docs", "idx_fts", "arrow", limit=10)) == 2
+
+            # Commit a new row while rtx is open; rtx.query MUST remain pinned to seq_before
+            with db.write() as w2:
+                w2.put("docs", {"id": 5, "dept": "eng", "title": "Later", "body": "after snapshot"})
+            assert rtx.read_seq == seq_before
+            assert rtx.query(
+                "SELECT id FROM docs WHERE dept = $d ORDER BY id",
+                params={"d": "eng"},
+            ) == [{"id": 1}, {"id": 2}]
+            assert pa.table(
+                rtx.query_arrow("SELECT id FROM docs WHERE id = $id", params={"id": 5})
+            ).num_rows == 0
+            assert db.query(
+                "SELECT id FROM docs WHERE dept = $d ORDER BY id",
+                params={"d": "eng"},
+            ) == [{"id": 1}, {"id": 2}, {"id": 5}]
+        finally:
+            rtx.close()
+
+        # OptimisticTx: First-Committer-Wins conflict raises SturyConflictError
+        o1 = db.optimistic()
+        o2 = db.optimistic()
+        try:
+            assert o1.read_seq == o2.read_seq
+            assert o1.get_for_update("docs", 1) is not None
+            o2.put("docs", {"id": 1, "dept": "eng", "title": "Updated", "body": "winner"})
+            o2.commit()
+            o1.put("docs", {"id": 4, "dept": "sales", "title": "Stale", "body": "loser"})
+            with pytest.raises(stury.SturyConflictError):
+                o1.commit()
+        finally:
+            o1.abort()
+            o2.abort()
+
+        # OptimisticTx savepoint & rollback_to + context manager commit
+        with db.optimistic() as o3:
+            sp = o3.savepoint()
+            o3.put("docs", {"id": 99, "dept": "tmp", "title": "Drop", "body": "rollback"})
+            o3.rollback_to(sp)
+            o3.put("docs", {"id": 6, "dept": "ops", "title": "Keep", "body": "committed"})
+        with db.read() as r_check:
+            assert r_check.get("docs", 99) is None
+            assert r_check.get("docs", 6) is not None
+
+        # Database drop_index + create_index
+        db.drop_index("idx_dept")
+        assert [i["name"] for i in db.indexes("docs")] == ["idx_fts"]
+        assert db.create_index("docs", "idx_dept2", ["dept"], kind="secondary") > 0
+        assert len(db.indexes("docs")) == 2
+
+        # ReadTx.query_arrow() remains usable after rtx.close()
+        r_pin = db.read()
+        stream = r_pin.query_arrow("SELECT id FROM docs WHERE dept = $d ORDER BY id", params={"d": "eng"})
+        r_pin.close()
+        assert pa.table(stream).to_pydict() == {"id": [1, 2, 5]}
+
+        # OptimisticTx create_table -> savepoint -> drop_table -> rollback_to -> put
+        with db.optimistic() as o_ddl:
+            o_ddl.create_table("scratch", [{"name": "k", "type": "int64", "pk": True}])
+            sp_ddl = o_ddl.savepoint()
+            o_ddl.drop_table("scratch")
+            o_ddl.rollback_to(sp_ddl)
+            o_ddl.put("scratch", {"k": 7})
+        with db.read() as r_ddl:
+            assert r_ddl.get("scratch", 7) == {"k": 7}
+
+        # Invalid search parameters and get_by_index on search index
+        with pytest.raises(stury.SturyError):
+            db.search("docs", "idx_fts", "arrow", k1=-1.0)
+        with pytest.raises(stury.SturyError):
+            db.search("docs", "idx_fts", "arrow", b=1.5)
+        with pytest.raises(stury.SturyError):
+            db.search("docs", "idx_fts", "arrow", weights=[1.0])
+        with pytest.raises(stury.SturyError):
+            db.search("docs", "idx_fts", "arrow", weights=[-1.0, 1.0])
+        with pytest.raises(stury.SturyError):
+            db.search("docs", "idx_dept2", "arrow")
+        with db.read() as r_bad:
+            with pytest.raises(stury.SturyError):
+                r_bad.get_by_index("docs", "idx_fts", "arrow")
+
+
 # ---------------------------------------------------------------------------
 # LIVE Zero-Copy Arrow PyCapsule Interop: PyArrow, Polars, DuckDB, Pandas
 # ---------------------------------------------------------------------------

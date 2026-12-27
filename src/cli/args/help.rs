@@ -24,7 +24,7 @@ SUBCOMMANDS:
   inspect         Zero-scan O(1) metadata and schema inspection
   schema          Infer, impact, migrate, or codegen schemas
   config          Inspect, validate, or emit JSON Schema for stury.toml
-  db              Manage .dbsty/ databases (init, import, export, compact, verify, status, index)
+  db              Manage .dbsty/ databases (init, import, export, search, get, delete, drop, compact, verify, status, index)
   repl            Interactive cancellable query REPL (also: stury --repl)
   serve | mcp     Persistent JSON-RPC/NDJSON daemon (--stdio/--socket) & MCP server (--mcp)
   completions     Generate shell completions (bash, zsh, fish, powershell, elvish)
@@ -66,7 +66,7 @@ USAGE:
   stury merge [OPTIONS] BASE OURS THEIRS
   stury inspect [OPTIONS] [FILE...]
   stury config [show|validate|schema] [OPTIONS]
-  stury db <init|import|export|compact|verify|status|index> [OPTIONS] ...
+  stury db <init|import|export|search|get|delete|drop|compact|verify|status|index> [OPTIONS] ...
   stury repl [OPTIONS] [FILE]
   stury serve <--stdio|--socket PATH> [OPTIONS]
   stury mcp [OPTIONS]
@@ -162,6 +162,7 @@ INPUT, OUTPUT & SUBCOMMAND OPTIONS:
   --from-start                 Read followed files from byte 0
   --follow-max-events N        Stop --follow cleanly after N records
   --stdio / --socket PATH      Transport for 'stury serve' (stdio or Unix domain socket)
+  --db DIR                     Keep a warm .dbsty/ database open in 'stury serve'
   --max-cache N                Compiled query/schema LRU cap in serve/mcp (default: 128)
   --max-request-bytes N        Max request payload bytes in serve/mcp (default: 4194304)
   --mcp                        Run Model Context Protocol stdio server (same as 'stury mcp')
@@ -530,6 +531,10 @@ USAGE:
   stury db init <DB_DIR>
   stury db import <DB_DIR> <TABLE> <FILE> [--key COL[,COL...]] [--from FORMAT]
   stury db export <DB_DIR> <TABLE> [-o FILE] [--to FORMAT]
+  stury db search <DB_DIR> <TABLE> <INDEX> <QUERY> [--limit N] [--require-all]
+  stury db get <DB_DIR> <TABLE> <PK_JSON>
+  stury db delete <DB_DIR> <TABLE> <PK_JSON>
+  stury db drop <DB_DIR> <TABLE>
   stury db compact <DB_DIR> [--budget-bytes N]
   stury db verify <DB_DIR>
   stury db status <DB_DIR>
@@ -551,9 +556,11 @@ OPTIONS:
                        XLSX/ODS read options on import
   --threads N          Worker threads for import/export
   -e/--exit-status     Exit 4 if export emitted no rows
-  --to FORMAT          Output format on export/status/verify (json, ndjson, csv, parquet, arrow, sty, xlsx, yaml, toml, table)
+  --to FORMAT          Output format on export/status/verify/search/get (json, ndjson, csv, parquet, arrow, sty, xlsx, yaml, toml, table)
   -o/--output FILE     Write output to FILE instead of stdout
   --budget-bytes N     Incremental maintenance byte budget for 'db compact' (default: full compaction)
+  --limit N            Maximum ranked hits for 'db search' (default: 20)
+  --require-all        Require every query term to match in 'db search'
   --table              Shorthand for --to table
 ",
         Some(HelpTopic::Schema) => "\

@@ -123,8 +123,153 @@ impl StreamSink {
     }
 }
 
+fn stream_event_to_scalar(
+    ev: stury::ops::query::StreamEvent,
+    ok_ev: &mut u64,
+    err_ev: &mut u64,
+) -> ScalarValue {
+    use stury::ops::query::StreamEvent;
+    let path_sc = |path: &[stury::ops::query::StreamPathStep]| {
+        ScalarValue::List(path.iter().map(|s| s.to_scalar()).collect())
+    };
+    ScalarValue::List(match ev {
+        StreamEvent::Leaf { path, value } => {
+            *ok_ev += 1;
+            vec![path_sc(&path), value]
+        }
+        StreamEvent::Close { path } => {
+            *ok_ev += 1;
+            vec![path_sc(&path)]
+        }
+        StreamEvent::Error { path, message } => {
+            *err_ev += 1;
+            vec![ScalarValue::Utf8(message), path_sc(&path)]
+        }
+    })
+}
+
+struct ActiveJsonStream {
+    reader: fjson::stream::JsonStreamPull<Box<dyn ByteRead>>,
+    name: String,
+    fidx: i64,
+}
+
+/// Pull-based [`JqInputSource`] yielding zero-DOM JSON `--stream` events across input files
+/// without buffering the entire event stream in memory.
+struct JsonEventInputStream<'a> {
+    o: &'a CliOptions,
+    files: Vec<Option<String>>,
+    next_file: usize,
+    cfg: stury::ops::query::JsonStreamConfig,
+    active: Option<ActiveJsonStream>,
+    cur_name: String,
+    cur_fidx: i64,
+    cur_ln: i64,
+    ok_ev: u64,
+    err_ev: u64,
+    fatal_err: Option<(E, String)>,
+}
+
+impl<'a> JsonEventInputStream<'a> {
+    fn new(
+        o: &'a CliOptions,
+        files: Vec<Option<String>>,
+        cfg: stury::ops::query::JsonStreamConfig,
+    ) -> Self {
+        let cur_name = files
+            .first()
+            .and_then(|f| f.as_deref())
+            .unwrap_or("<stdin>")
+            .to_owned();
+        Self {
+            o,
+            files,
+            next_file: 0,
+            cfg,
+            active: None,
+            cur_name,
+            cur_fidx: 0,
+            cur_ln: 1,
+            ok_ev: 0,
+            err_ev: 0,
+            fatal_err: None,
+        }
+    }
+
+    fn current_doc_ctx_owned(&self) -> (String, i64, i64) {
+        (self.cur_name.clone(), self.cur_fidx, self.cur_ln)
+    }
+
+    fn take_fatal_err_for(&mut self, err: &E) -> Option<E> {
+        let matched = self
+            .fatal_err
+            .as_ref()
+            .is_some_and(|(_, msg)| err.message.contains(msg.as_str()));
+        if matched {
+            self.fatal_err.take().map(|(e, _)| e)
+        } else {
+            self.fatal_err = None;
+            None
+        }
+    }
+
+    fn take_fatal_err(&mut self) -> Option<E> {
+        self.fatal_err.take().map(|(e, _)| e)
+    }
+}
+
+impl JqInputSource for JsonEventInputStream<'_> {
+    fn current_location(&self) -> Option<(&str, i64)> {
+        Some((self.cur_name.as_str(), self.cur_ln))
+    }
+
+    fn next_input(&mut self, store: &mut VmStore<'_>) -> Result<Option<ValueHandle>, String> {
+        loop {
+            if self.active.is_none() {
+                if self.next_file >= self.files.len() {
+                    return Ok(None);
+                }
+                let fidx = self.next_file as i64;
+                let fp = self.files[self.next_file].as_deref();
+                self.next_file += 1;
+                let src = match open_input_cli(fp, self.o) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = e.message.clone();
+                        self.fatal_err = Some((e, msg.clone()));
+                        return Err(msg);
+                    }
+                };
+                let name = src.name().to_owned();
+                let reader = fjson::stream::JsonStreamPull::new(into_br(src), self.cfg);
+                self.active = Some(ActiveJsonStream { reader, name, fidx });
+            }
+            let ActiveJsonStream { reader, name, fidx } =
+                self.active.as_mut().expect("active stream");
+            match reader.next_event() {
+                Ok(Some(ev)) => {
+                    self.fatal_err = None;
+                    self.cur_name.clone_from(name);
+                    self.cur_fidx = *fidx;
+                    self.cur_ln = reader.line_number();
+                    let sc = stream_event_to_scalar(ev, &mut self.ok_ev, &mut self.err_ev);
+                    return Ok(Some(store.from_scalar(&sc)));
+                }
+                Ok(None) => self.active = None,
+                Err(msg) => {
+                    self.fatal_err = Some((
+                        E::runtime(format!("stury: parse error: {msg}")),
+                        msg.clone(),
+                    ));
+                    return Err(msg);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn run_json_stream(o: &CliOptions) -> Res {
-    use stury::ops::query::{JsonStreamConfig, StreamEvent, stream_json_zero_dom};
+    use stury::ops::query::{JsonStreamConfig, stream_json_zero_dom};
     let (out_f, wopts) = build_write_options(o);
     let mut out = OutWriter::for_options(o)?;
     let cfg = JsonStreamConfig {
@@ -202,28 +347,87 @@ pub(crate) fn run_json_stream(o: &CliOptions) -> Res {
         if let Some(ex) = sink.emit(&ScalarValue::Null, &mut out)? {
             return Ok(ex);
         }
+    } else if uses_in && !o.slurp {
+        let StreamSink::Jq(r) = &mut sink else {
+            unreachable!()
+        };
+        let files: Vec<Option<String>> = input_files(o)
+            .into_iter()
+            .map(|p| p.map(str::to_owned))
+            .collect();
+        let mut stream = JsonEventInputStream::new(o, files, cfg);
+        let mut stop_exit = None;
+        if o.max_steps.is_none() {
+            r.cfg.max_steps = r.cfg.max_steps.max(1_000_000_000);
+        }
+        if o.null_input {
+            let mut st = r.vm_store.take_prepared(&mut r.sess);
+            let ctx = stream.current_doc_ctx_owned();
+            let eval_res = r.eval_in_store(
+                ValueHandle::NULL,
+                &mut st,
+                Some(DocCtx(&ctx.0, ctx.1, ctx.2)),
+                Vec::new(),
+                Some(&mut stream as &mut dyn JqInputSource),
+                &mut out,
+            );
+            r.vm_store.put(st);
+            match eval_res {
+                Ok((ex, _)) => stop_exit = ex,
+                Err(e) => {
+                    let _ = out.flush_final();
+                    return Err(stream.take_fatal_err_for(&e).unwrap_or(e));
+                }
+            }
+        } else {
+            loop {
+                let mut st = r.vm_store.take_prepared(&mut r.sess);
+                let first = match stream.next_input(&mut st) {
+                    Ok(Some(h)) => h,
+                    Ok(None) => {
+                        r.vm_store.put(st);
+                        break;
+                    }
+                    Err(msg) => {
+                        r.vm_store.put(st);
+                        let _ = out.flush_final();
+                        return Err(stream.take_fatal_err().unwrap_or_else(|| parse_err(msg)));
+                    }
+                };
+                let ctx = stream.current_doc_ctx_owned();
+                let eval_res = r.eval_in_store(
+                    first,
+                    &mut st,
+                    Some(DocCtx(&ctx.0, ctx.1, ctx.2)),
+                    Vec::new(),
+                    Some(&mut stream as &mut dyn JqInputSource),
+                    &mut out,
+                );
+                r.vm_store.put(st);
+                match eval_res {
+                    Ok((Some(ex), _)) => {
+                        stop_exit = Some(ex);
+                        break;
+                    }
+                    Ok((None, _)) => {}
+                    Err(e) => {
+                        let _ = out.flush_final();
+                        return Err(stream.take_fatal_err_for(&e).unwrap_or(e));
+                    }
+                }
+            }
+        }
+        ok_ev = stream.ok_ev;
+        err_ev = stream.err_ev;
+        if let Some(ex) = stop_exit {
+            return Ok(ex);
+        }
     } else {
         let (collect, mut acc) = (uses_in || o.slurp, Vec::new());
         for fp in input_files(o) {
             let b = open_input_cli(fp, o)?.read_all_bounded(o.max_memory)?;
             let r = stream_json_zero_dom(&b, cfg, |ev| {
-                let path_sc = |path: &[stury::ops::query::StreamPathStep]| {
-                    ScalarValue::List(path.iter().map(|s| s.to_scalar()).collect())
-                };
-                let sc = ScalarValue::List(match ev {
-                    StreamEvent::Leaf { path, value } => {
-                        ok_ev += 1;
-                        vec![path_sc(&path), value]
-                    }
-                    StreamEvent::Close { path } => {
-                        ok_ev += 1;
-                        vec![path_sc(&path)]
-                    }
-                    StreamEvent::Error { path, message } => {
-                        err_ev += 1;
-                        vec![ScalarValue::Utf8(message), path_sc(&path)]
-                    }
-                });
+                let sc = stream_event_to_scalar(ev, &mut ok_ev, &mut err_ev);
                 if collect {
                     acc.push(sc);
                     true
@@ -237,12 +441,21 @@ pub(crate) fn run_json_stream(o: &CliOptions) -> Res {
             r.map_err(parse_err)?;
         }
         if let (true, StreamSink::Jq(r)) = (uses_in, &mut sink) {
-            let ins = if o.slurp {
-                vec![ScalarValue::List(acc)]
-            } else {
-                acc
-            };
-            if let Some(ex) = r.run_with_inputs(o, &ins, &mut out)? {
+            let slurped = ScalarValue::List(acc);
+            let first = o.files.first().map_or("<stdin>", String::as_str);
+            let (ex, _) = r.run_one_owned(
+                |st| {
+                    let sh = st.from_scalar(&slurped);
+                    if o.null_input {
+                        (ValueHandle::NULL, vec![sh])
+                    } else {
+                        (sh, Vec::new())
+                    }
+                },
+                Some(DocCtx(first, 0, 1)),
+                &mut out,
+            )?;
+            if let Some(ex) = ex {
                 return Ok(ex);
             }
         } else if o.slurp
@@ -1200,9 +1413,10 @@ impl JqRunner {
         st: &mut VmStore<'_>,
         ctx: Option<DocCtx<'_>>,
         extra: Vec<ValueHandle>,
-        next_input: Option<&mut CliLazyInputStream<'_>>,
+        next_input: Option<&mut dyn JqInputSource>,
         out: &mut OutWriter,
     ) -> Result<(Option<RunExit>, usize), E> {
+        let mut ni_wrap = next_input;
         let loader = FsModuleLoader;
         let meta = |n: &str| {
             let r: Vec<&str> = self.paths.iter().map(String::as_str).collect();
@@ -1232,7 +1446,7 @@ impl JqRunner {
             },
             vars,
             extra_inputs: extra,
-            next_input: next_input.map(|s| s as &mut dyn JqInputSource),
+            next_input: ni_wrap.as_mut().map(|s| s as &mut dyn JqInputSource),
             input_filename: fname,
             input_line_number: ln,
             doc_index: self.doc_idx,
@@ -1377,40 +1591,6 @@ impl JqRunner {
         };
         stream.finish_quarantine()?;
         Ok(exit)
-    }
-
-    fn run_with_inputs(
-        &mut self,
-        o: &CliOptions,
-        vals: &[ScalarValue],
-        out: &mut OutWriter,
-    ) -> OptExit {
-        let first = o.files.first().map_or("<stdin>", String::as_str);
-        let mut cur = 0usize;
-        loop {
-            if !o.null_input && cur >= vals.len() {
-                return Ok(None);
-            }
-            let ln = if o.null_input { 1i64 } else { (cur + 1) as i64 };
-            let (ex, used) = self.run_one_owned(
-                |st| {
-                    if o.null_input {
-                        let extra = vals.iter().map(|v| st.from_scalar(v)).collect();
-                        (ValueHandle::NULL, extra)
-                    } else {
-                        let fh = st.from_scalar(&vals[cur]);
-                        let extra = vals[cur + 1..].iter().map(|v| st.from_scalar(v)).collect();
-                        (fh, extra)
-                    }
-                },
-                Some(DocCtx(first, 0, ln)),
-                out,
-            )?;
-            if ex.is_some() || o.null_input {
-                return Ok(ex);
-            }
-            cur = cur.saturating_add(1 + used);
-        }
     }
 }
 
@@ -2413,6 +2593,124 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&out_nums).unwrap(),
             format!("{num_sum}\n")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_stream_fromstream_inputs_streams_and_preserves_error_exit_code() {
+        let dir = std::env::temp_dir().join(format!("stury_stream_inputs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let multi = dir.join("multi.json");
+        std::fs::write(&multi, "{\"a\":1,\"b\":[2,3]}\n{\"c\":\"hi\"}\n").unwrap();
+
+        // Non-fused `fromstream(inputs) | select(...)` streams via `JsonEventInputStream`.
+        let out_ok = dir.join("ok.out");
+        let o_ok = CliOptions {
+            stream: true,
+            null_input: true,
+            compact: true,
+            filter: Some("fromstream(inputs) | select(. != null)".into()),
+            files: vec![multi.to_string_lossy().into_owned()],
+            output_file: Some(out_ok.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(run_json_stream(&o_ok).unwrap(), RunExit::Code(EXIT_OK));
+        assert_eq!(
+            std::fs::read_to_string(&out_ok).unwrap(),
+            "{\"a\":1,\"b\":[2,3]}\n{\"c\":\"hi\"}\n"
+        );
+
+        // `--stream-errors` on malformed-only input emits error event and exits 5.
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "[bad]").unwrap();
+        let out_bad = dir.join("bad.out");
+        let o_bad = CliOptions {
+            stream: true,
+            stream_errors: true,
+            null_input: true,
+            compact: true,
+            filter: Some("inputs".into()),
+            files: vec![bad.to_string_lossy().into_owned()],
+            output_file: Some(out_bad.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_json_stream(&o_bad).unwrap(),
+            RunExit::Code(EXIT_RUNTIME)
+        );
+        let bad_txt = std::fs::read_to_string(&out_bad).unwrap();
+        assert!(
+            bad_txt.contains("[0]"),
+            "expected error path [0], got {bad_txt:?}"
+        );
+
+        // Multi-file stream: empty file before non-empty files + `input_filename`/`input_line_number`
+        // transitions + early termination via `limit(2; inputs)`.
+        let empty = dir.join("empty.json");
+        let f1 = dir.join("f1.json");
+        let f2 = dir.join("f2.json");
+        std::fs::write(&empty, "   \n").unwrap();
+        std::fs::write(&f1, "{\"k\":1}\n").unwrap();
+        std::fs::write(&f2, "\n{\"k\":2}\n").unwrap();
+        let out_loc = dir.join("loc.out");
+        let o_loc = CliOptions {
+            stream: true,
+            null_input: true,
+            compact: true,
+            filter: Some("[inputs | [input_filename, input_line_number, .]]".into()),
+            files: vec![
+                empty.to_string_lossy().into_owned(),
+                f1.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+            ],
+            output_file: Some(out_loc.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(run_json_stream(&o_loc).unwrap(), RunExit::Code(EXIT_OK));
+        let loc_txt = std::fs::read_to_string(&out_loc).unwrap();
+        assert!(loc_txt.contains("f1.json"), "missing f1.json in {loc_txt}");
+        assert!(loc_txt.contains("f2.json"), "missing f2.json in {loc_txt}");
+        assert!(
+            !loc_txt.contains("empty.json"),
+            "unexpected empty.json in {loc_txt}"
+        );
+
+        let out_lim = dir.join("lim.out");
+        let o_lim = CliOptions {
+            stream: true,
+            null_input: true,
+            compact: true,
+            filter: Some("limit(2; inputs)".into()),
+            files: vec![multi.to_string_lossy().into_owned()],
+            output_file: Some(out_lim.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(run_json_stream(&o_lim).unwrap(), RunExit::Code(EXIT_OK));
+        assert_eq!(
+            std::fs::read_to_string(&out_lim).unwrap().lines().count(),
+            2
+        );
+
+        // `try inputs catch ...` followed by a different runtime error must not report stale fatal_err.
+        let out_catch = dir.join("catch.out");
+        let o_catch = CliOptions {
+            stream: true,
+            null_input: true,
+            compact: true,
+            filter: Some("(try inputs catch empty), error(\"distinct\")".into()),
+            files: vec![bad.to_string_lossy().into_owned()],
+            output_file: Some(out_catch.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let catch_err = run_json_stream(&o_catch).unwrap_err();
+        assert!(
+            catch_err.message.contains("distinct"),
+            "stale stream fatal_err overwrote distinct error: {:?}",
+            catch_err.message
         );
 
         let _ = std::fs::remove_dir_all(&dir);

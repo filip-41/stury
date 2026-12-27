@@ -225,6 +225,280 @@ fn replay_wal_segments(
     Ok((pub_seq, max_tx, last_len))
 }
 
+fn acquire_lock_with_timeout(
+    busy_timeout_ms: u64,
+    try_once: impl FnMut() -> Result<Box<dyn StoreLock>, IoError>,
+) -> Result<Box<dyn StoreLock>, DbError> {
+    crate::host::acquire_store_lock_with_timeout(busy_timeout_ms, try_once).map_err(|e| match e {
+        IoError::WouldBlock => DbError::Locked,
+        other => DbError::from(other),
+    })
+}
+
+struct RecoveredState {
+    catalog: CatalogState,
+    btree: CowBTreeStore,
+    roots: CowRoots,
+    manifest_log: Option<ManifestLog>,
+    tables_mvcc: BTreeMap<TableId, Versioned<TableDef>>,
+    indexes_mvcc: BTreeMap<IndexId, Versioned<IndexDef>>,
+    sty_readers: BTreeMap<SegmentId, StyEntry>,
+    sidx_readers: BTreeMap<SegmentId, Arc<SidxReader>>,
+    vlog_readers: VlogMap,
+    vlog_floors: FlorMap,
+    vlog_tables: BTreeSet<TableId>,
+    vlog_tables_unknown: bool,
+    mem_search: BTreeMap<IndexId, Arc<MemSearchDelta>>,
+    redo_map: BTreeMap<Vec<u8>, MemEntry>,
+    redo_bytes: usize,
+    redo_sec_map: BTreeMap<Vec<u8>, Vec<u8>>,
+    redo_sec_bytes: usize,
+    pending_wal_edits: Vec<VersionEdit>,
+    wal_ids: Vec<SegmentId>,
+    live_rows: u64,
+    pub_seq: CommitSeq,
+    next_tx_id: u64,
+    newest_wal_len: u64,
+    strict_dur: bool,
+}
+
+fn recover_snapshot(
+    vfs: &dyn StoreVfs,
+    slot: &SuperblockSlot,
+    dir_names: &[String],
+    read_only: bool,
+    stripe_cache_budget: &Arc<StripeCacheBudget>,
+) -> Result<RecoveredState, DbError> {
+    // P2: Verify CoW B+Tree INDEX roots and truncate uncheckpointed tail (CP-07).
+    let roots = CowRoots {
+        pages: slot.root_pages,
+        crcs: slot.root_crcs,
+    };
+    let idx_name = SegmentKind::Index.file_name(slot.index_file_id);
+    let (idx_r, idx_w) = if read_only {
+        (open_ro(vfs, &idx_name)?, None)
+    } else {
+        let wf: Arc<dyn StoreFile> = Arc::from(open_rw(vfs, &idx_name)?);
+        (Arc::clone(&wf) as Arc<dyn ReadAt>, Some(wf))
+    };
+    let btree = CowBTreeStore::open_verified(
+        idx_r,
+        idx_w,
+        slot.page_size_exp,
+        slot.index_allocated_pages,
+        roots,
+    )?;
+
+    // P3: Replay MANIFEST strictly at CURRENT checkpoint and open live .sty / .vlg handles.
+    let replay = ManifestLog::open_at_checkpoint(
+        vfs,
+        slot.active_manifest_id,
+        slot.active_manifest_valid_len,
+        slot.active_manifest_crc32c_masked,
+        read_only,
+    )?;
+    let (mut catalog, manifest_log) = (replay.state, replay.log);
+    let mut pending_wal_edits = Vec::new();
+    let (sty_readers, sidx_readers) =
+        open_live_segments(vfs, &catalog, false, stripe_cache_budget)?;
+    let (mut vlog_readers, mut vlog_floors) = open_vlogs(vfs, &catalog)?;
+    let vlog_tables_unknown = !vlog_readers.is_empty();
+    let mut vlog_tables = BTreeSet::new();
+    let mut tables_mvcc: BTreeMap<TableId, Versioned<TableDef>> = catalog
+        .tables
+        .iter()
+        .map(|(&tid, d)| (tid, Versioned::born(d.clone(), 0)))
+        .collect();
+    let mut indexes_mvcc: BTreeMap<IndexId, Versioned<IndexDef>> = catalog
+        .indexes
+        .iter()
+        .map(|(&iid, d)| (iid, Versioned::born(d.clone(), 0)))
+        .collect();
+
+    // P4: Scan & redo WAL segments (`>= min_live_wal_id`) BEFORE truncating VLog tails.
+    let wal_ids =
+        collect_live_wal_ids(dir_names, slot.min_live_wal_id.max(catalog.min_live_wal_id))?;
+    let strict_dur = (slot.state_flags & SUPERBLOCK_FLAG_STRICT_DURABILITY) != 0;
+    let (idx_c_p4, exp_p4) = (btree.page_cache(), btree.page_size_exp());
+    let (mut live_rows, mut redo_map, mut redo_bytes) = (slot.live_rows, BTreeMap::new(), 0usize);
+    let (mut redo_sec_map, mut redo_sec_bytes, mut cur_seq) = (BTreeMap::new(), 0usize, 0u64);
+    let mut batch_sec = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    let mut mem_search = BTreeMap::<IndexId, Arc<MemSearchDelta>>::new();
+    let (pub_seq, max_tx, newest_wal_len) = replay_wal_segments(
+        vfs,
+        &wal_ids,
+        (slot.checkpoint_commit_seq, true, strict_dur, !read_only),
+        &mut catalog,
+        Some((&mut tables_mvcc, &mut indexes_mvcc)),
+        (&mut vlog_readers, &mut vlog_floors),
+        Some(&mut pending_wal_edits),
+        |seq, _, op, cat, vlogs| {
+            if seq != cur_seq {
+                if cur_seq != 0 {
+                    flush_sec_batch(
+                        cur_seq,
+                        &mut batch_sec,
+                        &mut redo_sec_map,
+                        &mut redo_sec_bytes,
+                    )?;
+                }
+                cur_seq = seq;
+            }
+            let rctx = StoreRead {
+                vfs,
+                idx: idx_c_p4.as_ref(),
+                idx_epoch: None,
+                exp: exp_p4,
+                roots,
+                sty: &sty_readers,
+                vlogs,
+            };
+            match op {
+                WalOp::DropIndex { index_id, .. } => {
+                    mem_search.remove(index_id);
+                    return Ok(());
+                }
+                WalOp::DropTable(_) => {
+                    mem_search.retain(|id, _| cat.indexes.contains_key(id));
+                    return Ok(());
+                }
+                WalOp::CreateIndex(def) => {
+                    if let Some(td) = cat.tables.get(&def.table_id) {
+                        if matches!(def.kind, IndexKind::Unique | IndexKind::Secondary) {
+                            let rows = rctx.collect_rows(
+                                core::iter::once(&redo_map),
+                                td,
+                                seq,
+                                None,
+                                &NeverCancel,
+                            )?;
+                            backfill_sec_index(def, rows, Some(&mut batch_sec))
+                                .map_err(tx_err_to_db)?;
+                        } else if def.kind == IndexKind::Search {
+                            populate_mem_search_from_layers(
+                                &mut mem_search,
+                                def,
+                                td,
+                                core::iter::once(&redo_map),
+                                &rctx,
+                            )?;
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+            let (tid, uk, entry, delta) = match op {
+                WalOp::PutInline(t, uk, rb) => {
+                    (*t, uk.as_slice(), MemEntry::PutInline(rb.clone()), 1)
+                }
+                WalOp::PutVLogPtr(t, uk, p) => {
+                    vlog_tables.insert(*t);
+                    (*t, uk.as_slice(), MemEntry::PutVLog(*p), 1)
+                }
+                WalOp::DeleteKey(t, uk) => (*t, uk.as_slice(), MemEntry::Delete, -1),
+                _ => return Ok(()),
+            };
+            let (active, search_idxs) = (
+                active_indexes(&cat.indexes, tid, false),
+                active_indexes(&cat.indexes, tid, true),
+            );
+            if (!active.is_empty() || !search_idxs.is_empty())
+                && let Some(td) = cat.tables.get(&tid)
+            {
+                let new_r = rctx.decode_row_src(&td.columns, uk, entry.to_row_src(), None)?;
+                if !active.is_empty() {
+                    let probe = mvcc_key(uk, seq)?;
+                    let old_r = rctx
+                        .resolve_pk(lookup_mvcc_map(&redo_map, &probe, uk, seq), uk, seq)?
+                        .and_then(|s| rctx.decode_row_src(&td.columns, uk, s, None).transpose())
+                        .transpose()?;
+                    apply_sec_row_delta(
+                        &active,
+                        uk,
+                        old_r.as_deref(),
+                        new_r.as_deref(),
+                        &mut batch_sec,
+                        |_, _, _| Ok(()),
+                    )
+                    .map_err(tx_err_to_db)?;
+                }
+                if !search_idxs.is_empty() {
+                    upsert_mem_search(&mut mem_search, &search_idxs, uk, new_r.as_deref());
+                }
+            }
+            let mk = mvcc_key(uk, seq)?;
+            redo_bytes = redo_bytes.saturating_add(mk.len() + entry.est_bytes());
+            redo_map.insert(mk, entry);
+            live_rows = add_signed(live_rows, delta);
+            Ok(())
+        },
+    )?;
+    if cur_seq != 0 {
+        flush_sec_batch(
+            cur_seq,
+            &mut batch_sec,
+            &mut redo_sec_map,
+            &mut redo_sec_bytes,
+        )?;
+    }
+    let next_tx_id = slot.next_tx_id.max(max_tx.saturating_add(1));
+    Ok(RecoveredState {
+        catalog,
+        btree,
+        roots,
+        manifest_log,
+        tables_mvcc,
+        indexes_mvcc,
+        sty_readers,
+        sidx_readers,
+        vlog_readers,
+        vlog_floors,
+        vlog_tables,
+        vlog_tables_unknown,
+        mem_search,
+        redo_map,
+        redo_bytes,
+        redo_sec_map,
+        redo_sec_bytes,
+        pending_wal_edits,
+        wal_ids,
+        live_rows,
+        pub_seq,
+        next_tx_id,
+        newest_wal_len,
+        strict_dur,
+    })
+}
+
+fn max_dir_segment_id(dir_names: &[String]) -> SegmentId {
+    dir_names
+        .iter()
+        .filter_map(|n| parse_segment_name(n).map(|(_, id)| id))
+        .max()
+        .unwrap_or(0)
+}
+
+fn populate_runtime_from_recovered(
+    rt: &mut WriterRuntime,
+    catalog: &CatalogState,
+    mut sidx_readers: BTreeMap<SegmentId, Arc<SidxReader>>,
+    redo_map: BTreeMap<Vec<u8>, MemEntry>,
+    redo_bytes: usize,
+    redo_sec_map: BTreeMap<Vec<u8>, Vec<u8>>,
+    redo_sec_bytes: usize,
+) {
+    sidx_readers.retain(|id, _| catalog.sidx_segments.contains_key(id));
+    rt.sidx_readers = sidx_readers;
+    push_layer(&mut rt.mem_layers, &mut rt.mem_bytes, redo_map, redo_bytes);
+    push_layer(
+        &mut rt.mem_sec_layers,
+        &mut rt.mem_bytes,
+        redo_sec_map,
+        redo_sec_bytes,
+    );
+}
+
 impl DbEngine {
     /// Opens an existing `.dbsty/` database or bootstraps a new one if `opts.create_if_missing`.
     pub fn open(vfs: Arc<dyn StoreVfs>, opts: DbOptions) -> Result<Arc<Self>, DbError> {
@@ -232,19 +506,17 @@ impl DbEngine {
         // P0: Acquire exclusive LOCK (RW only) and inventory directory.
         let lock = (!opts.read_only)
             .then(|| {
-                vfs.try_lock_exclusive(LOCK_FILE_NAME).map_err(|e| match e {
-                    IoError::WouldBlock => DbError::Locked,
-                    other => DbError::from(other),
+                acquire_lock_with_timeout(opts.busy_timeout_ms, || {
+                    vfs.try_lock_exclusive(LOCK_FILE_NAME)
                 })
             })
             .transpose()?;
         let mut dir_names = vfs.read_dir_names()?;
         dir_names.sort();
         if !dir_names.iter().any(|n| n == CURRENT_FILE_NAME) {
-            if dir_names
-                .iter()
-                .any(|n| n != LOCK_FILE_NAME && parse_segment_name(n).is_some())
-            {
+            if dir_names.iter().any(|n| {
+                n != LOCK_FILE_NAME && n != GC_LOCK_FILE_NAME && parse_segment_name(n).is_some()
+            }) {
                 return Err(DbError::CorruptSuperblock(
                     "missing CURRENT in non-empty directory",
                 ));
@@ -256,6 +528,32 @@ impl DbEngine {
             }
             return Self::bootstrap_fresh(vfs, opts, lock.unwrap());
         }
+
+        // For external read-only handles, acquire shared GC.lock BEFORE re-listing the directory
+        // and reading CURRENT so writers never unlink segments or reuse PendingFree pages visible
+        // to this handle.
+        let gc_read_lock = if opts.read_only {
+            match acquire_lock_with_timeout(opts.busy_timeout_ms, || {
+                vfs.try_lock_shared(GC_LOCK_FILE_NAME)
+            }) {
+                Ok(g) => {
+                    dir_names = vfs.read_dir_names()?;
+                    dir_names.sort();
+                    Some(g)
+                }
+                Err(DbError::Io(
+                    IoError::PermissionDenied | IoError::ReadOnlyFilesystem | IoError::NotFound,
+                )) if !dir_names.iter().any(|n| n == GC_LOCK_FILE_NAME) => {
+                    // Read-only mount/directory of a database created before GC.lock existed.
+                    // Without GC.lock, an external concurrent writer cannot be prevented from
+                    // unlinking segments or reclaiming PendingFree pages.
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
 
         // P1: CURRENT dual-slot quorum & advisory lock metadata.
         let (current_file, slot) = if opts.read_only {
@@ -279,184 +577,40 @@ impl DbEngine {
             )?;
         }
 
-        // P2: Verify CoW B+Tree INDEX roots and truncate uncheckpointed tail (CP-07).
-        let roots = CowRoots {
-            pages: slot.root_pages,
-            crcs: slot.root_crcs,
-        };
-        let idx_name = SegmentKind::Index.file_name(slot.index_file_id);
-        let (idx_r, idx_w) = if opts.read_only {
-            (open_ro(vfs.as_ref(), &idx_name)?, None)
-        } else {
-            let wf: Arc<dyn StoreFile> = Arc::from(open_rw(vfs.as_ref(), &idx_name)?);
-            (Arc::clone(&wf) as Arc<dyn ReadAt>, Some(wf))
-        };
-        let btree = CowBTreeStore::open_verified(
-            idx_r,
-            idx_w,
-            slot.page_size_exp,
-            slot.index_allocated_pages,
-            roots,
-        )?;
-
-        // P3: Replay MANIFEST strictly at CURRENT checkpoint and open live .sty / .vlg handles.
-        let replay = ManifestLog::open_at_checkpoint(
-            vfs.as_ref(),
-            slot.active_manifest_id,
-            slot.active_manifest_valid_len,
-            slot.active_manifest_crc32c_masked,
-            opts.read_only,
-        )?;
-        let (mut catalog, manifest_log) = (replay.state, replay.log);
-        let (mut pending_wal_edits, mut pending_maint_edits) = (Vec::new(), Vec::new());
         let stripe_cache_budget = StripeCacheBudget::new(DEFAULT_MAX_STRIPE_CACHE_BYTES);
-        let (sty_readers, mut sidx_readers) =
-            open_live_segments(vfs.as_ref(), &catalog, false, &stripe_cache_budget)?;
-        let (mut vlog_readers, mut vlog_floors) = open_vlogs(vfs.as_ref(), &catalog)?;
-        let mut tables_mvcc: BTreeMap<TableId, Versioned<TableDef>> = catalog
-            .tables
-            .iter()
-            .map(|(&tid, d)| (tid, Versioned::born(d.clone(), 0)))
-            .collect();
-        let mut indexes_mvcc: BTreeMap<IndexId, Versioned<IndexDef>> = catalog
-            .indexes
-            .iter()
-            .map(|(&iid, d)| (iid, Versioned::born(d.clone(), 0)))
-            .collect();
-
-        // P4: Scan & redo WAL segments (`>= min_live_wal_id`) BEFORE truncating VLog tails.
-        let wal_ids = collect_live_wal_ids(
-            &dir_names,
-            slot.min_live_wal_id.max(catalog.min_live_wal_id),
-        )?;
-        let strict_dur = (slot.state_flags & SUPERBLOCK_FLAG_STRICT_DURABILITY) != 0;
-        let (idx_c_p4, exp_p4) = (btree.page_cache(), btree.page_size_exp());
-        let (mut live_rows, mut redo_map, mut redo_bytes) =
-            (slot.live_rows, BTreeMap::new(), 0usize);
-        let (mut redo_sec_map, mut redo_sec_bytes, mut cur_seq) = (BTreeMap::new(), 0usize, 0u64);
-        let mut batch_sec = BTreeMap::<Vec<u8>, Vec<u8>>::new();
-        let mut mem_search = BTreeMap::<IndexId, Arc<MemSearchDelta>>::new();
-        let (pub_seq, max_tx, newest_wal_len) = replay_wal_segments(
+        let RecoveredState {
+            mut catalog,
+            btree,
+            roots,
+            manifest_log,
+            tables_mvcc,
+            indexes_mvcc,
+            sty_readers,
+            sidx_readers,
+            mut vlog_readers,
+            vlog_floors,
+            vlog_tables,
+            vlog_tables_unknown,
+            mem_search,
+            redo_map,
+            redo_bytes,
+            redo_sec_map,
+            redo_sec_bytes,
+            pending_wal_edits,
+            wal_ids,
+            live_rows,
+            pub_seq,
+            next_tx_id,
+            newest_wal_len,
+            strict_dur,
+        } = recover_snapshot(
             vfs.as_ref(),
-            &wal_ids,
-            (
-                slot.checkpoint_commit_seq,
-                true,
-                strict_dur,
-                !opts.read_only,
-            ),
-            &mut catalog,
-            Some((&mut tables_mvcc, &mut indexes_mvcc)),
-            (&mut vlog_readers, &mut vlog_floors),
-            Some(&mut pending_wal_edits),
-            |seq, _, op, cat, vlogs| {
-                if seq != cur_seq {
-                    if cur_seq != 0 {
-                        flush_sec_batch(
-                            cur_seq,
-                            &mut batch_sec,
-                            &mut redo_sec_map,
-                            &mut redo_sec_bytes,
-                        )?;
-                    }
-                    cur_seq = seq;
-                }
-                let rctx = StoreRead {
-                    vfs: vfs.as_ref(),
-                    idx: idx_c_p4.as_ref(),
-                    idx_epoch: None,
-                    exp: exp_p4,
-                    roots,
-                    sty: &sty_readers,
-                    vlogs,
-                };
-                match op {
-                    WalOp::DropIndex { index_id, .. } => {
-                        mem_search.remove(index_id);
-                        return Ok(());
-                    }
-                    WalOp::DropTable(_) => {
-                        mem_search.retain(|id, _| cat.indexes.contains_key(id));
-                        return Ok(());
-                    }
-                    WalOp::CreateIndex(def) => {
-                        if let Some(td) = cat.tables.get(&def.table_id) {
-                            if matches!(def.kind, IndexKind::Unique | IndexKind::Secondary) {
-                                let rows = rctx.collect_rows(
-                                    core::iter::once(&redo_map),
-                                    td,
-                                    seq,
-                                    None,
-                                    &NeverCancel,
-                                )?;
-                                backfill_sec_index(def, rows, Some(&mut batch_sec))
-                                    .map_err(tx_err_to_db)?;
-                            } else if def.kind == IndexKind::Search {
-                                populate_mem_search_from_layers(
-                                    &mut mem_search,
-                                    def,
-                                    td,
-                                    core::iter::once(&redo_map),
-                                    &rctx,
-                                )?;
-                            }
-                        }
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-                let (tid, uk, entry, delta) = match op {
-                    WalOp::PutInline(t, uk, rb) => {
-                        (*t, uk.as_slice(), MemEntry::PutInline(rb.clone()), 1)
-                    }
-                    WalOp::PutVLogPtr(t, uk, p) => (*t, uk.as_slice(), MemEntry::PutVLog(*p), 1),
-                    WalOp::DeleteKey(t, uk) => (*t, uk.as_slice(), MemEntry::Delete, -1),
-                    _ => return Ok(()),
-                };
-                let (active, search_idxs) = (
-                    active_indexes(&cat.indexes, tid, false),
-                    active_indexes(&cat.indexes, tid, true),
-                );
-                if (!active.is_empty() || !search_idxs.is_empty())
-                    && let Some(td) = cat.tables.get(&tid)
-                {
-                    let new_r = rctx.decode_row_src(&td.columns, uk, entry.to_row_src(), None)?;
-                    if !active.is_empty() {
-                        let probe = mvcc_key(uk, seq)?;
-                        let old_r = rctx
-                            .resolve_pk(lookup_mvcc_map(&redo_map, &probe, uk, seq), uk, seq)?
-                            .and_then(|s| rctx.decode_row_src(&td.columns, uk, s, None).transpose())
-                            .transpose()?;
-                        apply_sec_row_delta(
-                            &active,
-                            uk,
-                            old_r.as_deref(),
-                            new_r.as_deref(),
-                            &mut batch_sec,
-                            |_, _, _| Ok(()),
-                        )
-                        .map_err(tx_err_to_db)?;
-                    }
-                    if !search_idxs.is_empty() {
-                        upsert_mem_search(&mut mem_search, &search_idxs, uk, new_r.as_deref());
-                    }
-                }
-                let mk = mvcc_key(uk, seq)?;
-                redo_bytes = redo_bytes.saturating_add(mk.len() + entry.est_bytes());
-                redo_map.insert(mk, entry);
-                live_rows = add_signed(live_rows, delta);
-                Ok(())
-            },
+            &slot,
+            &dir_names,
+            opts.read_only,
+            &stripe_cache_budget,
         )?;
-        if cur_seq != 0 {
-            flush_sec_batch(
-                cur_seq,
-                &mut batch_sec,
-                &mut redo_sec_map,
-                &mut redo_sec_bytes,
-            )?;
-        }
-        let next_tx_id = slot.next_tx_id.max(max_tx.saturating_add(1));
+        let mut pending_maint_edits = Vec::new();
 
         // Recover VLog tails strictly above committed floor (P0-1).
         let mut active_vlog = None;
@@ -491,34 +645,66 @@ impl DbEngine {
             .transpose()?;
 
         // P5: Advance next_file_id and sweep unreferenced orphan/retired files.
-        let max_dir_id = dir_names
-            .iter()
-            .filter_map(|n| parse_segment_name(n).map(|(_, id)| id))
-            .max()
-            .unwrap_or(0);
-        let next_file_id = slot.next_file_id.max(max_dir_id.saturating_add(1));
+        let next_file_id = slot
+            .next_file_id
+            .max(max_dir_segment_id(&dir_names).saturating_add(1));
         let live_wal_ids: BTreeSet<SegmentId> = wal_ids.into_iter().collect();
         if !opts.read_only {
-            let live_files = build_live_file_set(&slot, &catalog, &live_wal_ids, false);
-            let mut removed = false;
-            for name in &dir_names {
-                if parse_segment_name(name).is_some() && !live_files.contains(name) {
-                    removed |= remove_ignore_not_found(vfs.as_ref(), name)?;
+            let gc_guard = match vfs.try_lock_exclusive(GC_LOCK_FILE_NAME) {
+                Ok(g) => Some(g),
+                Err(IoError::WouldBlock) => None,
+                Err(e) => return Err(DbError::from(e)),
+            };
+            if gc_guard.is_some() {
+                let live_files = build_live_file_set(&slot, &catalog, &live_wal_ids, false);
+                let mut removed = false;
+                for name in &dir_names {
+                    if parse_segment_name(name).is_some() && !live_files.contains(name) {
+                        removed |= remove_ignore_not_found(vfs.as_ref(), name)?;
+                    }
                 }
-            }
-            if !catalog.retired_files.is_empty() {
-                catalog.retired_files.clear();
-                pending_maint_edits.push(VersionEdit::ClearRetiredBefore(u64::MAX));
-            }
-            if removed {
-                vfs.sync_dir()?;
+                if !catalog.retired_files.is_empty() {
+                    catalog.retired_files.clear();
+                    pending_maint_edits.push(VersionEdit::ClearRetiredBefore(u64::MAX));
+                }
+                if removed {
+                    vfs.sync_dir()?;
+                }
             }
         }
 
-        sidx_readers.retain(|id, _| catalog.sidx_segments.contains_key(id));
         let dur_changed =
             !opts.read_only && (strict_dur != (opts.durability == Durability::Immediate));
-        let mut ws = WriterState {
+        let mut rt = WriterRuntime {
+            _lock: lock,
+            _gc_read_lock: gc_read_lock,
+            current_file,
+            manifest: manifest_log,
+            wal: wal_writer,
+            active_vlog,
+            mem_search,
+            tables_mvcc,
+            indexes_mvcc,
+            sty_readers,
+            vlog_readers,
+            vlog_tables,
+            vlog_tables_unknown,
+            live_wal_ids,
+            last_wal_valid_len: newest_wal_len,
+            pending_wal_edits,
+            pending_maint_edits,
+            ..WriterRuntime::default()
+        };
+        populate_runtime_from_recovered(
+            &mut rt,
+            &catalog,
+            sidx_readers,
+            redo_map,
+            redo_bytes,
+            redo_sec_map,
+            redo_sec_bytes,
+        );
+        let ws = WriterState {
             index_allocated_pages: slot.index_allocated_pages,
             current_slot: slot,
             catalog,
@@ -527,36 +713,8 @@ impl DbEngine {
             next_file_id,
             live_rows,
             published_seq: pub_seq,
-            rt: WriterRuntime {
-                _lock: lock,
-                current_file,
-                manifest: manifest_log,
-                wal: wal_writer,
-                active_vlog,
-                mem_search,
-                tables_mvcc,
-                indexes_mvcc,
-                sty_readers,
-                sidx_readers,
-                vlog_readers,
-                live_wal_ids,
-                pending_wal_edits,
-                pending_maint_edits,
-                ..WriterRuntime::default()
-            },
+            rt,
         };
-        push_layer(
-            &mut ws.rt.mem_layers,
-            &mut ws.rt.mem_bytes,
-            redo_map,
-            redo_bytes,
-        );
-        push_layer(
-            &mut ws.rt.mem_sec_layers,
-            &mut ws.rt.mem_bytes,
-            redo_sec_map,
-            redo_sec_bytes,
-        );
         let ro = opts.read_only;
         let eng = Self::finish_open(
             vfs,
@@ -581,13 +739,96 @@ impl DbEngine {
         Ok(eng)
     }
 
-    /// Opens an existing `.dbsty/` database strictly read-only without acquiring `LOCK`.
+    /// Opens an existing `.dbsty/` database strictly read-only, holding a shared `GC.lock`.
     pub fn open_read_only(
         vfs: Arc<dyn StoreVfs>,
         mut opts: DbOptions,
     ) -> Result<Arc<Self>, DbError> {
         (opts.read_only, opts.create_if_missing) = (true, false);
         Self::open(vfs, opts)
+    }
+
+    /// Re-reads `CURRENT` and replays new manifest/WAL/segment state on a read-only handle under
+    /// its held shared `GC.lock`. Returns `Ok(true)` if the published snapshot advanced, or
+    /// `Ok(false)` if unchanged. Returns [`DbError::InvalidArgument`] on RW or closed handles.
+    pub fn refresh(&self) -> Result<bool, DbError> {
+        if self.state() != EngineState::ReadOnly {
+            return Err(DbError::InvalidArgument(
+                "refresh requires a read-only handle",
+            ));
+        }
+        self.writer.with(|ws| {
+            if self.state() != EngineState::ReadOnly {
+                return Err(DbError::InvalidArgument(
+                    "refresh requires a read-only handle",
+                ));
+            }
+            let vfs = self.vfs.as_ref();
+            let slot = read_superblock_quorum(vfs.open_read_only(CURRENT_FILE_NAME)?.as_ref())?;
+            let mut dir_names = vfs.read_dir_names()?;
+            dir_names.sort();
+            let same_gen_ckpt = slot.generation == ws.current_slot.generation
+                && slot.checkpoint_commit_seq == ws.current_slot.checkpoint_commit_seq;
+            if same_gen_ckpt {
+                let wal_ids = collect_live_wal_ids(
+                    &dir_names,
+                    slot.min_live_wal_id.max(ws.catalog.min_live_wal_id),
+                )?;
+                let wal_set: BTreeSet<SegmentId> = wal_ids.iter().copied().collect();
+                if wal_set == ws.rt.live_wal_ids
+                    && let Some(&newest) = wal_ids.last()
+                {
+                    let raw_len = vfs
+                        .open_read_only(&SegmentKind::Wal.file_name(newest))?
+                        .len();
+                    if raw_len == ws.rt.last_wal_valid_len {
+                        return Ok(false);
+                    }
+                }
+            }
+            let old_pub = ws.published_seq;
+            let rec = recover_snapshot(vfs, &slot, &dir_names, true, &self.stripe_cache_budget)?;
+            if same_gen_ckpt && rec.pub_seq == old_pub {
+                return Ok(false);
+            }
+            let gc_read_lock = ws.rt._gc_read_lock.take();
+            let mut new_rt = WriterRuntime {
+                _gc_read_lock: gc_read_lock,
+                mem_search: rec.mem_search,
+                tables_mvcc: rec.tables_mvcc,
+                indexes_mvcc: rec.indexes_mvcc,
+                sty_readers: rec.sty_readers,
+                vlog_readers: rec.vlog_readers,
+                vlog_tables: rec.vlog_tables,
+                vlog_tables_unknown: rec.vlog_tables_unknown,
+                live_wal_ids: rec.wal_ids.into_iter().collect(),
+                last_wal_valid_len: rec.newest_wal_len,
+                ..WriterRuntime::default()
+            };
+            populate_runtime_from_recovered(
+                &mut new_rt,
+                &rec.catalog,
+                rec.sidx_readers,
+                rec.redo_map,
+                rec.redo_bytes,
+                rec.redo_sec_map,
+                rec.redo_sec_bytes,
+            );
+            ws.current_slot = slot;
+            ws.catalog = rec.catalog;
+            ws.btree = rec.btree;
+            ws.roots = rec.roots;
+            ws.index_allocated_pages = slot.index_allocated_pages;
+            ws.live_rows = rec.live_rows;
+            ws.published_seq = rec.pub_seq;
+            ws.rt = new_rt;
+
+            self.advance_logical_clock(slot.logical_clock_watermark);
+            self.publish_view(ws);
+            self.published_commit_seq
+                .store(rec.pub_seq, Ordering::SeqCst);
+            Ok(true)
+        })
     }
 
     fn finish_open(
@@ -607,7 +848,7 @@ impl DbEngine {
             published_commit_seq: AtomicU64::new(pub_seq),
             next_tx_id: AtomicU64::new(next_tx_id.max(1)),
             logical_clock: AtomicU64::new(clock),
-            write_busy: AtomicBool::new(false),
+            write_busy: SyncGate::new(),
             snapshots: SnapshotTracker::new(),
             published: SyncLock::new(view),
             writer: SyncLock::new(ws),
@@ -639,6 +880,11 @@ impl DbEngine {
         let (btree, roots, alloc_pages) =
             CowBTreeStore::bootstrap_opt_sync(idx_f, idx_r, opts.page_size_exp, sync)?;
         let wal = BlockLogWriter::create(vfs.as_ref(), &SegmentKind::Wal.file_name(wid), wid)?;
+        match vfs.try_lock_exclusive(GC_LOCK_FILE_NAME) {
+            Ok(_guard) => {}
+            Err(IoError::WouldBlock) => {}
+            Err(e) => return Err(DbError::from(e)),
+        }
         if sync {
             wal.sync_data()?;
             vfs.sync_dir()?;

@@ -53,7 +53,13 @@ pub(crate) fn run_relational_passes(
         root = prune_unused_scan_columns(plan, root, stats);
     }
     root = simplify_projects(plan, root)?;
-    if has_limit {
+    let mut sorts_eliminated = false;
+    if has(plan, |o| {
+        matches!(o, PlanOp::Sort { .. } | PlanOp::TopK { .. })
+    }) {
+        root = eliminate_redundant_sorts(plan, root, config, &mut sorts_eliminated);
+    }
+    if has_limit || sorts_eliminated {
         root = pushdown_scan_limits(plan, root);
     }
     if has_join {
@@ -1325,6 +1331,118 @@ fn scan_base_rows<'a>(
 
 fn scan_orig_col(projection: Option<&[usize]>, col: usize) -> usize {
     projection.and_then(|p| p.get(col).copied()).unwrap_or(col)
+}
+
+/// Returns `true` when `id` emits rows guaranteed to satisfy `keys` in exact ascending order.
+///
+/// Sources advertising `TableStats::sorted_prefix` must emit rows in strict monotonic order
+/// (`suggested_parallelism() == 1` for streaming sinks) under SQL total order (non-`Float64` /
+/// non-`Variant`), with nulls sorted first when nullable.
+fn is_input_sorted_by(
+    plan: &PlanArena,
+    mut id: PlanId,
+    keys: &[crate::ir::SortKey],
+    cfg: &OptimizerConfig,
+) -> bool {
+    if keys.is_empty() || keys.iter().any(|k| k.descending) {
+        return false;
+    }
+    let mut col_map: Vec<usize> = keys.iter().map(|k| k.col).collect();
+    for _ in 0..16 {
+        let Some(node) = plan.node(id) else {
+            return false;
+        };
+        match &node.op {
+            PlanOp::Limit { input, .. } => id = *input,
+            PlanOp::Project { input, exprs } => {
+                for mc in &mut col_map {
+                    let Some(c) = exprs.get(*mc).and_then(|&e| col_ref(plan.exprs(), e)) else {
+                        return false;
+                    };
+                    *mc = c;
+                }
+                id = *input;
+            }
+            PlanOp::Scan {
+                source,
+                projection,
+                pushed_predicates,
+                ..
+            } => {
+                let Some(tstats) = lookup_source_map(source, &cfg.table_stats) else {
+                    return false;
+                };
+                if col_map.len() > tstats.sorted_prefix.len() {
+                    return false;
+                }
+                // Guard against pushed predicates switching to a secondary index or unordered
+                // batch `InList` probe whose emission order differs from `sorted_prefix`.
+                let may_reorder = pushed_predicates.iter().any(|sp| {
+                    let orig = scan_orig_col(projection.as_deref(), sp.col);
+                    matches!(sp.op, PredicateOp::InList(_))
+                        || tstats.indexes.iter().any(|idx| idx.cols.contains(&orig))
+                });
+                if may_reorder {
+                    return false;
+                }
+                return col_map.iter().zip(keys).enumerate().all(|(i, (&mc, key))| {
+                    let orig = scan_orig_col(projection.as_deref(), mc);
+                    if orig != tstats.sorted_prefix[i] {
+                        return false;
+                    }
+                    if node.output_schema.get(mc).is_some_and(|t| {
+                        matches!(t.unwrap_dict(), LogicalType::Float64 | LogicalType::Variant)
+                    }) {
+                        return false;
+                    }
+                    key.nulls_first
+                        || tstats.columns.get(orig).and_then(|c| c.null_count) == Some(0)
+                });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn eliminate_redundant_sorts(
+    plan: &mut PlanArena,
+    id: PlanId,
+    cfg: &OptimizerConfig,
+    changed: &mut bool,
+) -> PlanId {
+    let Some(node) = plan.node(id).cloned() else {
+        return id;
+    };
+    let Ok(op) = node
+        .op
+        .try_map_children(&mut |c| Ok::<_, ()>(eliminate_redundant_sorts(plan, c, cfg, changed)))
+    else {
+        return id;
+    };
+    match op {
+        PlanOp::Sort { input, keys } if is_input_sorted_by(plan, input, &keys, cfg) => {
+            *changed = true;
+            return input;
+        }
+        PlanOp::TopK { input, keys, limit } if is_input_sorted_by(plan, input, &keys, cfg) => {
+            *changed = true;
+            if let Some(n) = plan.node_mut(id) {
+                n.op = PlanOp::Limit {
+                    input,
+                    limit: Some(limit),
+                    offset: 0,
+                };
+            }
+            return id;
+        }
+        other => {
+            if let Some(n) = plan.node_mut(id) {
+                n.op = other;
+            }
+        }
+    }
+    id
 }
 
 fn pushdown_scan_limits(plan: &mut PlanArena, root: PlanId) -> PlanId {
@@ -3994,5 +4112,137 @@ mod tests {
         };
         assert_eq!(spec.left_output_live.as_deref(), Some(&[false, true][..]));
         assert_eq!(spec.right_output_live.as_deref(), Some(&[false][..]));
+    }
+
+    #[test]
+    fn eliminate_redundant_sorts_guards() {
+        use crate::ir::SortKey;
+        use crate::model::columnar::{ColumnStats, IndexStats, ScanPredicate, TableStats};
+
+        let make_cfg = |null_count: Option<u64>, with_sec_idx: bool| {
+            let mut cfg = OptimizerConfig::default();
+            cfg.table_stats.insert(
+                String::from("t"),
+                TableStats {
+                    row_count: 100,
+                    columns: vec![
+                        ColumnStats {
+                            null_count,
+                            ..ColumnStats::default()
+                        },
+                        ColumnStats::default(),
+                    ],
+                    sorted_prefix: vec![0],
+                    indexes: if with_sec_idx {
+                        vec![IndexStats {
+                            name: String::from("idx_b"),
+                            cols: vec![1],
+                            unique: false,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                },
+            );
+            cfg
+        };
+        let run =
+            |preds: Vec<ScanPredicate>, sort_key: SortKey, is_topk: bool, cfg: &OptimizerConfig| {
+                let mut p = PlanArena::new();
+                let sc = p.add_named_node(
+                    EvalDialect::Sql3vl,
+                    PlanOp::Scan {
+                        source: ScanSourceId::Named(String::from("t")),
+                        projection: None,
+                        pushed_predicates: preds,
+                        limit: None,
+                    },
+                    vec![LogicalType::Int64, LogicalType::Int64],
+                    vec![String::from("a"), String::from("b")],
+                );
+                let op = if is_topk {
+                    PlanOp::TopK {
+                        input: sc,
+                        keys: vec![sort_key],
+                        limit: 5,
+                    }
+                } else {
+                    PlanOp::Sort {
+                        input: sc,
+                        keys: vec![sort_key],
+                    }
+                };
+                let root = p.add_named_node(
+                    EvalDialect::Sql3vl,
+                    op,
+                    vec![LogicalType::Int64, LogicalType::Int64],
+                    vec![String::from("a"), String::from("b")],
+                );
+                p.set_root(root);
+                let mut changed = false;
+                let nr = eliminate_redundant_sorts(&mut p, root, cfg, &mut changed);
+                p.set_root(nr);
+                (p, changed)
+            };
+
+        // 1. `WHERE pk_col = a AND sec_col = b ORDER BY pk_col` must KEEP Sort.
+        let cfg_sec = make_cfg(Some(0), true);
+        let (_, c1) = run(
+            vec![
+                ScanPredicate {
+                    col: 0,
+                    op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1)),
+                },
+                ScanPredicate {
+                    col: 1,
+                    op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(2)),
+                },
+            ],
+            SortKey::asc(0),
+            false,
+            &cfg_sec,
+        );
+        assert!(!c1);
+
+        // 2. `WHERE pk_col IN (...) ORDER BY pk_col` must KEEP Sort.
+        let cfg_plain = make_cfg(Some(0), false);
+        let (_, c2) = run(
+            vec![ScanPredicate {
+                col: 0,
+                op: PredicateOp::InList(vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]),
+            }],
+            SortKey::asc(0),
+            false,
+            &cfg_plain,
+        );
+        assert!(!c2);
+
+        // 3. Nullable PK with `NULLS LAST` must KEEP Sort; `NULLS FIRST` may eliminate.
+        let cfg_null = make_cfg(None, false);
+        let (_, c3_last) = run(Vec::new(), SortKey::asc(0), false, &cfg_null);
+        assert!(!c3_last);
+        let mut nf = SortKey::asc(0);
+        nf.nulls_first = true;
+        let (_, c3_first) = run(Vec::new(), nf, false, &cfg_null);
+        assert!(c3_first);
+
+        // 4. `TopK -> Limit` followed by `pushdown_scan_limits` pushes limit cleanly.
+        let (mut p4, c4) = run(Vec::new(), SortKey::asc(0), true, &cfg_plain);
+        assert!(c4);
+        assert!(matches!(
+            p4.node(p4.root().unwrap()).unwrap().op,
+            PlanOp::Limit {
+                limit: Some(5),
+                offset: 0,
+                ..
+            }
+        ));
+        let r4 = p4.root().unwrap();
+        let nr4 = pushdown_scan_limits(&mut p4, r4);
+        p4.set_root(nr4);
+        assert!(matches!(
+            p4.node(PlanId(0)).unwrap().op,
+            PlanOp::Scan { limit: Some(5), .. }
+        ));
     }
 }

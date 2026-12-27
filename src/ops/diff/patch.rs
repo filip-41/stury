@@ -13,7 +13,7 @@ use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, NodeId};
 use crate::ops::diff::{
     DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, from_tape_depth,
-    join_pointer, parse_json_value, parse_rfc6901_index,
+    join_pointer, parse_json_value, parse_rfc6901_index, to_value_spec_depth,
 };
 use crate::ops::edit::{
     CommitResult, EditOptions, EditSession, EditStep, EditTarget, FormatId, driver_for_format,
@@ -520,6 +520,7 @@ fn try_plan_leaf(
     segs: &[String],
     full_path: &str,
     op_val: Option<(&DiffValue, bool)>,
+    max_depth: usize,
 ) -> Result<bool, PatchError> {
     let driver = driver_for_format(session.format())?;
     let Some((last, parent_segs)) = ((driver.patch_caps() & patch_caps::SPECIAL_SEG) != 0)
@@ -530,7 +531,9 @@ fn try_plan_leaf(
         return Ok(false);
     };
     let (parent_steps, parent_nid) = resolve_cst_steps_mut(session, parent_segs, full_path)?;
-    let spec = op_val.map(|(v, _)| v.to_value_spec()).transpose()?;
+    let spec = op_val
+        .map(|(v, _)| to_value_spec_depth(v, 0, max_depth.saturating_add(1)))
+        .transpose()?;
     let value = spec.as_ref().zip(op_val).map(|(s, (_, m))| (s, m));
     let map_nf = |e| match e {
         EditError::NotFound => not_found(full_path),
@@ -557,6 +560,52 @@ fn try_plan_leaf(
     Ok(true)
 }
 
+enum SessionTask {
+    Add {
+        segs: Vec<String>,
+        path: String,
+        value: DiffValue,
+    },
+    Replace {
+        segs: Vec<String>,
+        path: String,
+        value: DiffValue,
+        check_leaf: bool,
+    },
+}
+
+fn drain_session_tasks(
+    session: &mut EditSession,
+    initial: SessionTask,
+    opts: &PatchOptions,
+) -> Result<(), PatchError> {
+    let mut stack = vec![initial];
+    while let Some(task) = stack.pop() {
+        match task {
+            SessionTask::Add { segs, path, value } => {
+                if let Some(next) = add_to_session(session, &segs, &path, &value, opts)? {
+                    stack.push(next);
+                }
+            }
+            SessionTask::Replace {
+                segs,
+                path,
+                value,
+                check_leaf,
+            } => {
+                if check_leaf
+                    && try_plan_leaf(session, &segs, &path, Some((&value, true)), opts.max_depth)?
+                {
+                    continue;
+                }
+                let (steps, nid) = resolve_cst_steps_mut(session, &segs, &path)?;
+                replace_target(session, &segs, &steps, nid, &path, &value, opts, &mut stack)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_op_session(
     session: &mut EditSession,
     op: &DiffOp,
@@ -566,23 +615,46 @@ fn apply_op_session(
     match op {
         DiffOp::Add { path, value } => {
             let segs = decode_and_charge(path, value, opts, budget)?;
-            add_to_session(session, &segs, path, value, opts, budget)
+            drain_session_tasks(
+                session,
+                SessionTask::Add {
+                    segs,
+                    path: path.clone(),
+                    value: value.clone(),
+                },
+                opts,
+            )
         }
-        DiffOp::Remove { path } => remove_from_session(session, &decode_pointer(path)?, path),
+        DiffOp::Remove { path } => {
+            remove_from_session(session, &decode_pointer(path)?, path, opts.max_depth)
+        }
         DiffOp::Replace { path, value, .. } => {
             let segs = decode_and_charge(path, value, opts, budget)?;
-            if !try_plan_leaf(session, &segs, path, Some((value, true)))? {
-                let (steps, nid) = resolve_cst_steps_mut(session, &segs, path)?;
-                replace_target(session, &segs, &steps, nid, path, value, opts, budget)?;
-            }
-            Ok(())
+            drain_session_tasks(
+                session,
+                SessionTask::Replace {
+                    segs,
+                    path: path.clone(),
+                    value: value.clone(),
+                    check_leaf: true,
+                },
+                opts,
+            )
         }
-        DiffOp::Move { from, path } => move_in_session(session, from, path, opts, budget),
+        DiffOp::Move { from, path } => move_in_session(session, from, path, opts),
         DiffOp::Copy { from, path } => {
             let (from_segs, to_segs) = (decode_pointer(from)?, decode_pointer(path)?);
             let val = read_session_value_at(session, &from_segs, from, opts.max_depth)?;
             charge_subtree(&val, to_segs.len(), opts.max_depth, budget)?;
-            add_to_session(session, &to_segs, path, &val, opts, budget)
+            drain_session_tasks(
+                session,
+                SessionTask::Add {
+                    segs: to_segs,
+                    path: path.clone(),
+                    value: val,
+                },
+                opts,
+            )
         }
         DiffOp::Test { path, value } => {
             read_session_value_at(session, &decode_pointer(path)?, path, opts.max_depth)?
@@ -599,34 +671,42 @@ fn reconcile_object_entries(
     base_path: &str,
     old_entries: &[(String, DiffValue)],
     new_entries: &[(String, DiffValue)],
-    opts: &PatchOptions,
-    budget: &mut usize,
+    max_depth: usize,
+    stack: &mut Vec<SessionTask>,
 ) -> Result<(), PatchError> {
     let mut segs = base_segs.to_vec();
     for (k, _) in old_entries {
         if !new_entries.iter().any(|(nk, _)| nk == k) {
             segs.push(k.clone());
-            remove_from_session(session, &segs, &join_pointer(base_path, k))?;
+            remove_from_session(session, &segs, &join_pointer(base_path, k), max_depth)?;
             segs.pop();
         }
     }
+    let mark = stack.len();
     for (k, new_v) in new_entries {
         let child_path = join_pointer(base_path, k);
         if let Some((_, old_v)) = old_entries.iter().find(|(ok, _)| ok == k) {
             if !old_v.semantically_eq(new_v) {
-                let op = DiffOp::Replace {
+                segs.push(k.clone());
+                stack.push(SessionTask::Replace {
+                    segs: segs.clone(),
                     path: child_path,
-                    old_value: Some(old_v.clone()),
                     value: new_v.clone(),
-                };
-                apply_op_session(session, &op, opts, budget)?;
+                    check_leaf: true,
+                });
+                segs.pop();
             }
         } else {
             segs.push(k.clone());
-            add_to_session(session, &segs, &child_path, new_v, opts, budget)?;
+            stack.push(SessionTask::Add {
+                segs: segs.clone(),
+                path: child_path,
+                value: new_v.clone(),
+            });
             segs.pop();
         }
     }
+    stack[mark..].reverse();
     Ok(())
 }
 
@@ -639,10 +719,13 @@ fn replace_target(
     full_path: &str,
     value: &DiffValue,
     opts: &PatchOptions,
-    budget: &mut usize,
+    stack: &mut Vec<SessionTask>,
 ) -> Result<(), PatchError> {
     let driver = driver_for_format(session.format())?;
-    let (spec, last) = (value.to_value_spec()?, steps.last().copied());
+    let (spec, last) = (
+        to_value_spec_depth(value, 0, opts.max_depth.saturating_add(1))?,
+        steps.last().copied(),
+    );
     match driver.plan_patch(
         session.tree(),
         target_nid,
@@ -661,6 +744,7 @@ fn replace_target(
             {
                 delete_nodes_rev(session, &nodes[new_items.len()..])?;
                 let mut item_segs = segs.to_vec();
+                let mut item_tasks = Vec::new();
                 for (i, (old_it, new_it)) in old_items.iter().zip(new_items).enumerate() {
                     let (DiffValue::Object(old_es), DiffValue::Object(new_es)) = (old_it, new_it)
                     else {
@@ -668,21 +752,30 @@ fn replace_target(
                     };
                     let idx_str = alloc::format!("{i}");
                     item_segs.push(idx_str.clone());
+                    let m = item_tasks.len();
                     reconcile_object_entries(
                         session,
                         &item_segs,
                         &join_pointer(full_path, &idx_str),
                         old_es,
                         new_es,
-                        opts,
-                        budget,
+                        opts.max_depth,
+                        &mut item_tasks,
                     )?;
+                    item_tasks[m..].reverse();
                     item_segs.pop();
                 }
+                item_tasks.reverse();
+                stack.extend(item_tasks);
                 return Ok(());
             }
             delete_nodes_rev(session, &nodes)?;
-            return add_to_session(session, segs, full_path, value, opts, budget);
+            stack.push(SessionTask::Add {
+                segs: segs.to_vec(),
+                path: String::from(full_path),
+                value: value.clone(),
+            });
+            return Ok(());
         }
         PatchPlan::ReconcileObject => {
             if let DiffValue::Object(new_es) = value
@@ -690,14 +783,25 @@ fn replace_target(
                     read_session_value_at(session, segs, full_path, opts.max_depth)?
             {
                 return reconcile_object_entries(
-                    session, segs, full_path, old_es, new_es, opts, budget,
+                    session,
+                    segs,
+                    full_path,
+                    old_es,
+                    new_es,
+                    opts.max_depth,
+                    stack,
                 );
             }
         }
         PatchPlan::DeleteNodes { nodes, then_add } => {
             delete_nodes_rev(session, &nodes)?;
             if then_add {
-                return add_to_session(session, segs, full_path, value, opts, budget);
+                stack.push(SessionTask::Add {
+                    segs: segs.to_vec(),
+                    path: String::from(full_path),
+                    value: value.clone(),
+                });
+                return Ok(());
             }
         }
         PatchPlan::ReplaceRaw { target, raw } => {
@@ -723,19 +827,29 @@ fn add_to_session(
     full_path: &str,
     value: &DiffValue,
     opts: &PatchOptions,
-    budget: &mut usize,
-) -> Result<(), PatchError> {
-    if try_plan_leaf(session, segs, full_path, Some((value, false)))? {
-        return Ok(());
+) -> Result<Option<SessionTask>, PatchError> {
+    if try_plan_leaf(
+        session,
+        segs,
+        full_path,
+        Some((value, false)),
+        opts.max_depth,
+    )? {
+        return Ok(None);
     }
+    let max_d = opts.max_depth.saturating_add(1);
     let Some((last, parent_segs)) = segs.split_last() else {
         return session
-            .set(EditTarget::Path(&[]), value.to_value_spec()?)
+            .set(EditTarget::Path(&[]), to_value_spec_depth(value, 0, max_d)?)
+            .map(|()| None)
             .map_err(Into::into);
     };
     let (parent_steps, parent_nid) = resolve_cst_steps_mut(session, parent_segs, full_path)?;
     let driver = driver_for_format(session.format())?;
-    let (spec, p_last) = (value.to_value_spec()?, parent_steps.last().copied());
+    let (spec, p_last) = (
+        to_value_spec_depth(value, 0, max_d)?,
+        parent_steps.last().copied(),
+    );
     if let PatchPlan::ReconcileAot { nodes } =
         driver.plan_patch(session.tree(), parent_nid, PatchReq::Add { last: p_last })?
     {
@@ -747,7 +861,11 @@ fn add_to_session(
         items.insert(idx, value.clone());
         let new_arr = DiffValue::Array(core::mem::take(items));
         delete_nodes_rev(session, &nodes)?;
-        return add_to_session(session, parent_segs, full_path, &new_arr, opts, budget);
+        return Ok(Some(SessionTask::Add {
+            segs: parent_segs.to_vec(),
+            path: String::from(full_path),
+            value: new_arr,
+        }));
     }
     if driver.is_array_container(session.tree(), parent_nid, p_last, Some(last)) {
         let pos = if last == "-" {
@@ -761,7 +879,7 @@ fn add_to_session(
                 EditError::NotFound => oob(full_path),
                 other => PatchError::CstEdit(other),
             })?;
-        return Ok(());
+        return Ok(None);
     }
     if !driver.is_mutable_map_container(session.tree(), parent_nid) {
         return Err(invalid_target(
@@ -773,8 +891,13 @@ fn add_to_session(
     full.push(EditStep::Key(last.as_str()));
     match session.resolve_for_edit(EditTarget::Path(&full)) {
         Ok(existing) => {
-            if let Some(nid) = existing.as_node() {
-                return replace_target(session, segs, &full, nid, full_path, value, opts, budget);
+            if existing.as_node().is_some() {
+                return Ok(Some(SessionTask::Replace {
+                    segs: segs.to_vec(),
+                    path: String::from(full_path),
+                    value: value.clone(),
+                    check_leaf: false,
+                }));
             }
         }
         Err(EditError::NotFound) => {}
@@ -788,18 +911,19 @@ fn add_to_session(
             value: spec,
         },
     )?;
-    Ok(())
+    Ok(None)
 }
 
 fn remove_from_session(
     session: &mut EditSession,
     segs: &[String],
     full_path: &str,
+    max_depth: usize,
 ) -> Result<(), PatchError> {
     if segs.is_empty() {
         return Err(invalid_target(full_path, "cannot remove document root"));
     }
-    if !try_plan_leaf(session, segs, full_path, None)? {
+    if !try_plan_leaf(session, segs, full_path, None, max_depth)? {
         let (full_steps, target_nid) = resolve_cst_steps_mut(session, segs, full_path)?;
         delete_extra_siblings(session, target_nid, full_steps.last().copied())?;
         session.delete(EditTarget::Path(&full_steps))?;
@@ -936,7 +1060,6 @@ fn move_in_session(
     from: &str,
     path: &str,
     opts: &PatchOptions,
-    budget: &mut usize,
 ) -> Result<(), PatchError> {
     let (from_segs, to_segs) = (decode_pointer(from)?, decode_pointer(path)?);
     check_move_target(&from_segs, &to_segs, path)?;
@@ -957,8 +1080,16 @@ fn move_in_session(
     }
     let val = read_session_value_at(session, &from_segs, from, opts.max_depth)?;
     charge_subtree(&val, to_segs.len(), opts.max_depth, &mut { usize::MAX })?;
-    remove_from_session(session, &from_segs, from)?;
-    add_to_session(session, &to_segs, path, &val, opts, budget)
+    remove_from_session(session, &from_segs, from, opts.max_depth)?;
+    drain_session_tasks(
+        session,
+        SessionTask::Add {
+            segs: to_segs,
+            path: String::from(path),
+            value: val,
+        },
+        opts,
+    )
 }
 
 #[cfg(all(test, feature = "fmt-json"))]

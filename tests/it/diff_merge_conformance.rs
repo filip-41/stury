@@ -2952,3 +2952,255 @@ fn merge_diff3_markers_render_native_yaml_and_toml() {
         "expected native TOML conflict marker lines:\n{t_txt}"
     );
 }
+
+#[test]
+fn deep_diff_patch_merge_and_clone_survive_1mib_stack() {
+    use stury::model::columnar::ScalarValue;
+    use stury::ops::diff::{
+        PatchOptions, apply_patch_value_with_options, diff_scalars, diff_tapes, diff_values,
+    };
+
+    fn build_nested_obj(depth: usize, leaf: DiffValue) -> DiffValue {
+        let mut cur = leaf;
+        for i in (0..depth).rev() {
+            cur = DiffValue::Object(vec![(format!("k{}", i % 7), cur)]);
+        }
+        cur
+    }
+
+    fn build_nested_arr(depth: usize, leaf: DiffValue) -> DiffValue {
+        let mut cur = leaf;
+        for _ in 0..depth {
+            cur = DiffValue::Array(vec![cur]);
+        }
+        cur
+    }
+
+    fn build_nested_scalar(depth: usize, leaf: ScalarValue) -> ScalarValue {
+        let mut cur = leaf;
+        for i in (0..depth).rev() {
+            cur = ScalarValue::Struct(vec![(format!("k{}", i % 7).into_boxed_str(), cur)]);
+        }
+        cur
+    }
+
+    fn drop_scalar_iter(mut root: ScalarValue) {
+        let mut stack = vec![core::mem::replace(&mut root, ScalarValue::Null)];
+        while let Some(mut val) = stack.pop() {
+            match &mut val {
+                ScalarValue::List(xs) => stack.append(xs),
+                ScalarValue::Struct(es) => stack.extend(es.drain(..).map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+    }
+
+    let depth = if cfg!(miri) { 128 } else { 5_500 };
+    let res = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let a = build_nested_obj(depth, DiffValue::Int(1));
+            let a_clone = a.clone();
+            assert!(a.semantically_eq(&a_clone));
+            drop(a_clone);
+
+            let arr = build_nested_arr(depth, DiffValue::String(String::from("leaf")));
+            let arr_clone = arr.clone();
+            assert!(arr.semantically_eq(&arr_clone));
+            drop(arr_clone);
+
+            // Public `to_value_spec` enforces DEFAULT_MAX_DEPTH without overflowing stack.
+            assert_eq!(a.to_value_spec(), Err(PatchError::DepthExceeded));
+
+            let b = build_nested_obj(depth, DiffValue::Int(2));
+            let dopts = DiffOptions {
+                max_depth: depth + 16,
+                detect_moves: false,
+                ..DiffOptions::default()
+            };
+            let ops = diff_values(&a, &b, &dopts).unwrap();
+            assert_eq!(ops.len(), 1);
+            assert!(matches!(
+                &ops[0],
+                DiffOp::Replace {
+                    value: DiffValue::Int(2),
+                    ..
+                }
+            ));
+
+            let popts = PatchOptions {
+                max_depth: depth + 16,
+                ..PatchOptions::default()
+            };
+            let patched = apply_patch_value_with_options(&a, &ops, &popts).unwrap();
+            assert!(patched.semantically_eq(&b));
+
+            let mopts = MergeOptions {
+                max_depth: depth + 16,
+                ..MergeOptions::default()
+            };
+            let (merged, conflicts) = merge_values(&a, &a, &b, &mopts).unwrap();
+            assert!(conflicts.is_empty());
+            assert!(merged.semantically_eq(&b));
+
+            let mut tight = mopts;
+            tight.max_depth = 16;
+            assert_eq!(
+                merge_values(&a, &a, &b, &tight),
+                Err(MergeError::DepthExceeded)
+            );
+
+            drop_scalar_iter(a.to_scalar());
+            let sv_a = build_nested_scalar(depth, ScalarValue::Int64(1));
+            let sv_b = build_nested_scalar(depth, ScalarValue::Int64(2));
+            let _ = DiffValue::from_scalar(&sv_a);
+            let sops = diff_scalars(&sv_a, &sv_b, &dopts);
+            drop_scalar_iter(sv_a);
+            drop_scalar_iter(sv_b);
+            assert_eq!(sops.unwrap().len(), 1);
+
+            let mut ja = Vec::with_capacity(depth * 7 + 8);
+            let mut jb = Vec::with_capacity(depth * 7 + 8);
+            for i in 0..depth {
+                let s = format!("{{\"k{}\":", i % 7);
+                ja.extend_from_slice(s.as_bytes());
+                jb.extend_from_slice(s.as_bytes());
+            }
+            ja.push(b'1');
+            jb.push(b'2');
+            for _ in 0..depth {
+                ja.push(b'}');
+                jb.push(b'}');
+            }
+            let po = stury::formats::json::ParseOptions {
+                max_depth: depth + 16,
+                ..Default::default()
+            };
+            let ta = stury::formats::json::build_with_options(&ja, po).unwrap();
+            let tb = stury::formats::json::build_with_options(&jb, po).unwrap();
+            let tops = diff_tapes(&ta, &tb, &dopts).unwrap();
+            assert_eq!(tops.len(), 1);
+
+            drop(a);
+            drop(b);
+            drop(arr);
+            drop(patched);
+            drop(merged);
+        })
+        .expect("spawn 1 MiB stack thread")
+        .join();
+    assert!(
+        res.is_ok(),
+        "deep diff/patch/merge/clone panicked or overflowed 1 MiB stack"
+    );
+}
+
+#[test]
+fn diff_scalars_enforces_max_depth_and_deep_merge_cst_survives_1mib_stack() {
+    use stury::model::columnar::ScalarValue;
+    use stury::ops::diff::diff_scalars;
+
+    // 1. `diff_scalars` must return DepthExceeded rather than truncating differing deep leaves.
+    let s1 = ScalarValue::List(vec![ScalarValue::List(vec![ScalarValue::Int64(1)])]);
+    let s2 = ScalarValue::List(vec![ScalarValue::List(vec![ScalarValue::Int64(2)])]);
+    let tight_dopts = DiffOptions {
+        max_depth: 1,
+        ..DiffOptions::default()
+    };
+    assert_eq!(
+        diff_scalars(&s1, &s2, &tight_dopts),
+        Err(DiffError::DepthExceeded)
+    );
+    let ok_dopts = DiffOptions {
+        max_depth: 2,
+        ..DiffOptions::default()
+    };
+    assert_eq!(diff_scalars(&s1, &s2, &ok_dopts).unwrap().len(), 1);
+
+    // 2. Deep `merge_cst` (exercising `CheckCtx::walk` duplicate-key/guard checks) + keyed-array
+    //    merge + multi-conflict ordering on a 1 MiB stack.
+    let depth = if cfg!(miri) { 32 } else { 5_000 };
+    let res = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let wrap = |leaf: &str| {
+                let mut out = String::with_capacity(depth * 7 + leaf.len());
+                for _ in 0..depth {
+                    out.push_str("{\"a\":");
+                }
+                out.push_str(leaf);
+                for _ in 0..depth {
+                    out.push('}');
+                }
+                out
+            };
+            let base = wrap("{\"x\":1,\"y\":2}");
+            let ours = wrap("{\"x\":10,\"y\":2}");
+            let theirs = wrap("{\"x\":1,\"y\":20}");
+            let mopts = MergeOptions {
+                max_depth: depth + 16,
+                guard_duplicate_keys: true,
+                guard_yaml_anchors: true,
+                ..MergeOptions::default()
+            };
+            let MergeResult::Clean(out) = merge_cst(
+                base.as_bytes(),
+                ours.as_bytes(),
+                theirs.as_bytes(),
+                FormatId::Json,
+                &mopts,
+            )
+            .unwrap() else {
+                panic!("expected clean deep merge_cst");
+            };
+            let out_s = core::str::from_utf8(&out).unwrap();
+            assert!(out_s.contains("\"x\":10") && out_s.contains("\"y\":20"));
+
+            // Duplicate key at deep leaf triggers DuplicateKey guard via iterative `CheckCtx::walk`.
+            let dup = wrap("{\"x\":1,\"x\":2}");
+            assert!(matches!(
+                merge_cst(
+                    dup.as_bytes(),
+                    ours.as_bytes(),
+                    theirs.as_bytes(),
+                    FormatId::Json,
+                    &mopts
+                ),
+                Err(MergeError::DuplicateKey { .. })
+            ));
+
+            // Keyed-array merge preserves exact multi-conflict order across nested items and tail.
+            let mk_arr = |items: Vec<DiffValue>| DiffValue::Array(items);
+            let row = |id: i64, v: i64| {
+                DiffValue::Object(vec![
+                    ("id".into(), DiffValue::Int(id)),
+                    ("v".into(), DiffValue::Int(v)),
+                ])
+            };
+            let kb = mk_arr(vec![row(1, 10), row(2, 20), row(3, 30)]);
+            let ko = mk_arr(vec![row(1, 11), row(2, 21), row(4, 40)]);
+            let kt = mk_arr(vec![row(1, 12), row(3, 31), row(4, 41), row(5, 50)]);
+            let kopts = MergeOptions {
+                array_key: Some("id"),
+                ..MergeOptions::default()
+            };
+            let (_, cs) = merge_values(&kb, &ko, &kt, &kopts).unwrap();
+            let kinds: Vec<(String, ConflictKind)> =
+                cs.into_iter().map(|c| (c.path, c.kind)).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    ("/0/v".into(), ConflictKind::ModifyModify),
+                    ("/1".into(), ConflictKind::DeleteModify),
+                    ("/2".into(), ConflictKind::AddAdd),
+                    ("/-".into(), ConflictKind::DeleteModify),
+                ]
+            );
+        })
+        .expect("spawn 1 MiB stack thread")
+        .join();
+    assert!(
+        res.is_ok(),
+        "deep merge_cst/keyed test failed or overflowed 1 MiB stack"
+    );
+}

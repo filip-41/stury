@@ -26,10 +26,13 @@ use stury_c::arrow::{
 };
 use stury_c::bytes::{SturyBytes, stury_bytes_free};
 use stury_c::db::{
-    STURY_DB_CREATE, SturyDb, SturyDbRead, SturyDbWrite, stury_db_begin_read, stury_db_begin_write,
-    stury_db_close, stury_db_open, stury_db_query_stream, stury_db_read_free, stury_db_read_get,
-    stury_db_try_begin_write, stury_db_write_abort, stury_db_write_commit,
-    stury_db_write_create_table, stury_db_write_delete, stury_db_write_put,
+    STURY_DB_CREATE, STURY_DB_INDEX_SEARCH, STURY_DB_INDEX_SECONDARY, STURY_DB_INDEX_UNIQUE,
+    SturyDb, SturyDbRead, SturyDbWrite, stury_db_begin_read, stury_db_begin_write, stury_db_close,
+    stury_db_index_add, stury_db_open, stury_db_query_stream, stury_db_query_stream_params,
+    stury_db_read_free, stury_db_read_get, stury_db_read_get_by_index, stury_db_try_begin_write,
+    stury_db_verify_json, stury_db_write_abort, stury_db_write_commit, stury_db_write_create_table,
+    stury_db_write_delete, stury_db_write_put, stury_db_write_rollback_to,
+    stury_db_write_savepoint,
 };
 use stury_c::doc::{
     STURY_KIND_ARRAY, STURY_KIND_BOOL, STURY_KIND_BYTES, STURY_KIND_FLOAT, STURY_KIND_INT,
@@ -43,8 +46,9 @@ use stury_c::edit::{
     stury_edit_open, stury_edit_set,
 };
 use stury_c::error::{
-    STURY_ERR_BUSY, STURY_ERR_INVALID_ARG, STURY_ERR_NOT_FOUND, STURY_ERR_SCHEMA_INVALID,
-    STURY_ERR_SYNTAX, STURY_OK, stury_last_error, stury_last_error_clear,
+    STURY_ERR_BUSY, STURY_ERR_INVALID_ARG, STURY_ERR_NOT_FOUND, STURY_ERR_QUERY,
+    STURY_ERR_SCHEMA_INVALID, STURY_ERR_SYNTAX, STURY_ERR_TYPE_MISMATCH, STURY_OK,
+    stury_last_error, stury_last_error_clear,
 };
 use stury_c::ops::{
     STURY_LANG_CSS, STURY_LANG_JQ, STURY_LANG_JSONPATH, STURY_LANG_PEG, STURY_LANG_SQ,
@@ -1885,4 +1889,591 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
         stury_cursor_free(croot);
         stury_doc_free(cdoc);
     }
+}
+
+#[test]
+fn dbsty_params_verify_index_lookup_and_savepoint() {
+    let dir = temp_db_path("parity");
+    let path_str = dir.to_string_lossy().into_owned();
+    let mut db: *mut SturyDb = ptr::null_mut();
+
+    // SAFETY: All pointers are valid stack locals / slices.
+    unsafe {
+        assert_eq!(
+            stury_db_open(
+                path_str.as_ptr().cast(),
+                path_str.len(),
+                STURY_DB_CREATE,
+                &mut db
+            ),
+            STURY_OK,
+            "open error: {}",
+            last_err_str()
+        );
+
+        let mut w: *mut SturyDbWrite = ptr::null_mut();
+        assert_eq!(stury_db_begin_write(db, &mut w), STURY_OK);
+
+        let cols = br#"[{"name":"id","type":"int64","pk":true},{"name":"dept","type":"utf8"},{"name":"score","type":"int64"}]"#;
+        assert_eq!(
+            stury_db_write_create_table(w, c"emp".as_ptr(), 3, cols.as_ptr(), cols.len()),
+            STURY_OK
+        );
+
+        let r1 = br#"{"id":1,"dept":"eng","score":90}"#;
+        let r2 = br#"{"id":2,"dept":"eng","score":75}"#;
+        let r3 = br#"{"id":3,"dept":"ops","score":85}"#;
+        assert_eq!(
+            stury_db_write_put(w, c"emp".as_ptr(), 3, r1.as_ptr(), r1.len()),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_db_write_put(w, c"emp".as_ptr(), 3, r2.as_ptr(), r2.len()),
+            STURY_OK
+        );
+
+        // Savepoint + rollback_to discards uncommitted insert
+        let mut sp = 0usize;
+        assert_eq!(stury_db_write_savepoint(w, &mut sp), STURY_OK);
+        assert_eq!(
+            stury_db_write_put(w, c"emp".as_ptr(), 3, r3.as_ptr(), r3.len()),
+            STURY_OK
+        );
+        assert_eq!(stury_db_write_rollback_to(w, sp), STURY_OK);
+
+        // Savepoint + rollback_to drops uncommitted created table cache entry
+        let mut sp_tbl = 0usize;
+        assert_eq!(stury_db_write_savepoint(w, &mut sp_tbl), STURY_OK);
+        let tmp_cols = br#"[{"name":"k","type":"int64","pk":true}]"#;
+        assert_eq!(
+            stury_db_write_create_table(w, c"tmp_t".as_ptr(), 5, tmp_cols.as_ptr(), tmp_cols.len()),
+            STURY_OK
+        );
+        assert_eq!(stury_db_write_rollback_to(w, sp_tbl), STURY_OK);
+        assert_eq!(
+            stury_db_write_put(w, c"tmp_t".as_ptr(), 5, br#"{"k":1}"#.as_ptr(), 7),
+            STURY_ERR_NOT_FOUND
+        );
+
+        // NULL out_sp rejected
+        assert_eq!(
+            stury_db_write_savepoint(w, ptr::null_mut()),
+            STURY_ERR_INVALID_ARG
+        );
+
+        let mut seq = 0u64;
+        assert_eq!(stury_db_write_commit(w, &mut seq), STURY_OK);
+
+        // Add secondary index on dept
+        assert_eq!(
+            stury_db_index_add(
+                db,
+                c"emp".as_ptr(),
+                3,
+                c"idx_dept".as_ptr(),
+                8,
+                c"dept".as_ptr(),
+                4,
+                STURY_DB_INDEX_SECONDARY
+            ),
+            STURY_OK,
+            "{}",
+            last_err_str()
+        );
+
+        // Verify JSON
+        let mut vjson = SturyBytes::empty();
+        assert_eq!(stury_db_verify_json(db, &mut vjson), STURY_OK);
+        let vs = String::from_utf8(take_bytes(vjson)).unwrap();
+        assert!(
+            vs.contains("\"status\":\"ok\"") && vs.contains("\"live_tables\":1"),
+            "{vs}"
+        );
+        assert_eq!(
+            stury_db_verify_json(db, ptr::null_mut()),
+            STURY_ERR_INVALID_ARG
+        );
+
+        // ReadTx get_by_index
+        let mut rtx: *mut SturyDbRead = ptr::null_mut();
+        assert_eq!(stury_db_begin_read(db, &mut rtx), STURY_OK);
+        let mut found_json = SturyBytes::empty();
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_dept".as_ptr(),
+                8,
+                br#""eng""#.as_ptr(),
+                5,
+                &mut found_json
+            ),
+            STURY_OK,
+            "{}",
+            last_err_str()
+        );
+        let fs = String::from_utf8(take_bytes(found_json)).unwrap();
+        assert!(fs.contains("\"id\":1") && fs.contains("\"id\":2"), "{fs}");
+        assert!(!fs.contains("\"id\":3"), "{fs}");
+        stury_db_read_free(rtx);
+
+        // Parameterized SQL query with object params
+        let sql = "SELECT id FROM emp WHERE dept = $d AND score >= $min_s ORDER BY id";
+        let params = br#"{"d":"eng","min_s":80}"#;
+        let mut stream = ArrowArrayStream::empty();
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql.as_ptr().cast(),
+                sql.len(),
+                params.as_ptr(),
+                params.len(),
+                &mut stream
+            ),
+            STURY_OK,
+            "{}",
+            last_err_str()
+        );
+        let mut schema = ArrowSchema::empty();
+        assert_eq!(stream.get_schema.unwrap()(&mut stream, &mut schema), 0);
+        let mut ids = Vec::new();
+        loop {
+            let mut arr = ArrowArray::empty();
+            assert_eq!(stream.get_next.unwrap()(&mut stream, &mut arr), 0);
+            if arr.release.is_none() {
+                break;
+            }
+            let (_, batch) = import_batch(&schema, &arr).unwrap();
+            for r in 0..batch.len() {
+                ids.push(batch.columns[0].slice_row_typed_scalar(r));
+            }
+            arr.release_in_place();
+        }
+        assert_eq!(ids, vec![ScalarValue::Int64(1)]);
+        schema.release_in_place();
+        stream.release_in_place();
+
+        // Non-object params_json rejected
+        let mut bad_stream = ArrowArrayStream::empty();
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql.as_ptr().cast(),
+                sql.len(),
+                b"[1,2]".as_ptr(),
+                5,
+                &mut bad_stream
+            ),
+            STURY_ERR_INVALID_ARG
+        );
+
+        // (NULL, 0) params executes query without params
+        let sql_no_p = "SELECT id FROM emp ORDER BY id";
+        let mut stream2 = ArrowArrayStream::empty();
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql_no_p.as_ptr().cast(),
+                sql_no_p.len(),
+                ptr::null(),
+                0,
+                &mut stream2
+            ),
+            STURY_OK
+        );
+        stream2.release_in_place();
+
+        assert_eq!(stury_db_close(db), STURY_OK);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
+    let dir = temp_db_path("edge");
+    let path_str = dir.to_string_lossy().into_owned();
+    let mut db: *mut SturyDb = ptr::null_mut();
+
+    // SAFETY: All pointers are valid stack locals / slices.
+    unsafe {
+        assert_eq!(
+            stury_db_open(
+                path_str.as_ptr().cast(),
+                path_str.len(),
+                STURY_DB_CREATE,
+                &mut db
+            ),
+            STURY_OK
+        );
+
+        // verify_json NULL guards
+        assert_eq!(
+            stury_db_verify_json(ptr::null(), &mut SturyBytes::empty()),
+            STURY_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            stury_db_verify_json(db, ptr::null_mut()),
+            STURY_ERR_INVALID_ARG
+        );
+
+        let mut w: *mut SturyDbWrite = ptr::null_mut();
+        assert_eq!(stury_db_begin_write(db, &mut w), STURY_OK);
+        let cols = br#"[{"name":"id","type":"int64","pk":true},{"name":"dept","type":"utf8","nullable":false},{"name":"code","type":"utf8","nullable":true},{"name":"note","type":"utf8","nullable":true}]"#;
+        assert_eq!(
+            stury_db_write_create_table(w, c"emp".as_ptr(), 3, cols.as_ptr(), cols.len()),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_db_write_put(
+                w,
+                c"emp".as_ptr(),
+                3,
+                br#"{"id":1,"dept":"eng","code":null,"note":"rust arrow"}"#.as_ptr(),
+                53
+            ),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_db_write_put(
+                w,
+                c"emp".as_ptr(),
+                3,
+                br#"{"id":2,"dept":"eng","code":"B","note":"sql engine"}"#.as_ptr(),
+                52
+            ),
+            STURY_OK
+        );
+
+        // Rollback with sp > ops.len() and repeated rollback are safe no-ops
+        let mut sp = 0usize;
+        assert_eq!(stury_db_write_savepoint(w, &mut sp), STURY_OK);
+        assert_eq!(
+            stury_db_write_rollback_to(w, sp.saturating_add(100)),
+            STURY_OK
+        );
+        assert_eq!(stury_db_write_rollback_to(w, sp), STURY_OK);
+        assert_eq!(stury_db_write_rollback_to(w, sp), STURY_OK);
+
+        // Commit emp
+        assert_eq!(stury_db_write_commit(w, ptr::null_mut()), STURY_OK);
+
+        // Create secondary composite, nullable unique, nullable secondary, and search indexes
+        assert_eq!(
+            stury_db_index_add(
+                db,
+                c"emp".as_ptr(),
+                3,
+                c"idx_comp".as_ptr(),
+                8,
+                c"dept,code".as_ptr(),
+                9,
+                STURY_DB_INDEX_SECONDARY
+            ),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_db_index_add(
+                db,
+                c"emp".as_ptr(),
+                3,
+                c"idx_code_u".as_ptr(),
+                10,
+                c"code".as_ptr(),
+                4,
+                STURY_DB_INDEX_UNIQUE
+            ),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_db_index_add(
+                db,
+                c"emp".as_ptr(),
+                3,
+                c"idx_code_s".as_ptr(),
+                10,
+                c"code".as_ptr(),
+                4,
+                STURY_DB_INDEX_SECONDARY
+            ),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_db_index_add(
+                db,
+                c"emp".as_ptr(),
+                3,
+                c"idx_dept_s".as_ptr(),
+                10,
+                c"dept".as_ptr(),
+                4,
+                STURY_DB_INDEX_SECONDARY
+            ),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_db_index_add(
+                db,
+                c"emp".as_ptr(),
+                3,
+                c"idx_fts".as_ptr(),
+                7,
+                c"note".as_ptr(),
+                4,
+                STURY_DB_INDEX_SEARCH
+            ),
+            STURY_OK
+        );
+
+        let mut rtx: *mut SturyDbRead = ptr::null_mut();
+        assert_eq!(stury_db_begin_read(db, &mut rtx), STURY_OK);
+        let mut out = SturyBytes::empty();
+
+        // NULL out_rows_json
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_dept_s".as_ptr(),
+                10,
+                br#""eng""#.as_ptr(),
+                5,
+                ptr::null_mut()
+            ),
+            STURY_ERR_INVALID_ARG
+        );
+        // Missing table / index
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"missing".as_ptr(),
+                7,
+                c"idx_dept_s".as_ptr(),
+                10,
+                br#""eng""#.as_ptr(),
+                5,
+                &mut out
+            ),
+            STURY_ERR_NOT_FOUND
+        );
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"missing_idx".as_ptr(),
+                11,
+                br#""eng""#.as_ptr(),
+                5,
+                &mut out
+            ),
+            STURY_ERR_NOT_FOUND
+        );
+        // Search index rejected before key decode
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_fts".as_ptr(),
+                7,
+                b"{not-a-key".as_ptr(),
+                10,
+                &mut out
+            ),
+            STURY_ERR_INVALID_ARG
+        );
+        // Composite key: array succeeds, scalar and wrong len fail
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_comp".as_ptr(),
+                8,
+                br#"["eng","B"]"#.as_ptr(),
+                11,
+                &mut out
+            ),
+            STURY_OK
+        );
+        assert!(
+            String::from_utf8(take_bytes(out))
+                .unwrap()
+                .contains("\"id\":2")
+        );
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_comp".as_ptr(),
+                8,
+                br#""eng""#.as_ptr(),
+                5,
+                &mut out
+            ),
+            STURY_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_comp".as_ptr(),
+                8,
+                br#"["eng"]"#.as_ptr(),
+                7,
+                &mut out
+            ),
+            STURY_ERR_INVALID_ARG
+        );
+        // NULL on nullable unique returns [], nullable secondary matches row 1, non-nullable errors
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_code_u".as_ptr(),
+                10,
+                b"null".as_ptr(),
+                4,
+                &mut out
+            ),
+            STURY_OK
+        );
+        assert_eq!(String::from_utf8(take_bytes(out)).unwrap(), "[]");
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_code_s".as_ptr(),
+                10,
+                b"null".as_ptr(),
+                4,
+                &mut out
+            ),
+            STURY_OK
+        );
+        assert!(
+            String::from_utf8(take_bytes(out))
+                .unwrap()
+                .contains("\"id\":1")
+        );
+        assert_eq!(
+            stury_db_read_get_by_index(
+                rtx,
+                c"emp".as_ptr(),
+                3,
+                c"idx_dept_s".as_ptr(),
+                10,
+                b"null".as_ptr(),
+                4,
+                &mut out
+            ),
+            STURY_ERR_TYPE_MISMATCH
+        );
+        stury_db_read_free(rtx);
+
+        // query_stream_params edge cases
+        let sql = "SELECT id FROM emp WHERE dept = $d ORDER BY id";
+        let mut st = ArrowArrayStream::empty();
+        // NULL db / NULL out_stream
+        assert_eq!(
+            stury_db_query_stream_params(
+                ptr::null(),
+                sql.as_ptr().cast(),
+                sql.len(),
+                ptr::null(),
+                0,
+                &mut st
+            ),
+            STURY_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql.as_ptr().cast(),
+                sql.len(),
+                ptr::null(),
+                0,
+                ptr::null_mut()
+            ),
+            STURY_ERR_INVALID_ARG
+        );
+        // (NULL, >0)
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql.as_ptr().cast(),
+                sql.len(),
+                ptr::null(),
+                5,
+                &mut st
+            ),
+            STURY_ERR_INVALID_ARG
+        );
+        // (non-null, 0) runs without params
+        let sql_plain = "SELECT id FROM emp ORDER BY id";
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql_plain.as_ptr().cast(),
+                sql_plain.len(),
+                b"".as_ptr(),
+                0,
+                &mut st
+            ),
+            STURY_OK
+        );
+        st.release_in_place();
+        // whitespace-only params_json is syntax error
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql_plain.as_ptr().cast(),
+                sql_plain.len(),
+                b"   ".as_ptr(),
+                3,
+                &mut st
+            ),
+            STURY_ERR_SYNTAX
+        );
+        // Missing $param fails query compilation
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql.as_ptr().cast(),
+                sql.len(),
+                b"{}".as_ptr(),
+                2,
+                &mut st
+            ),
+            STURY_ERR_QUERY
+        );
+        // SQL-injection payload stays strictly a literal value (0 rows returned)
+        let inj = br#"{"d":"1 OR 1=1"}"#;
+        assert_eq!(
+            stury_db_query_stream_params(
+                db,
+                sql.as_ptr().cast(),
+                sql.len(),
+                inj.as_ptr(),
+                inj.len(),
+                &mut st
+            ),
+            STURY_OK
+        );
+        let mut arr = ArrowArray::empty();
+        assert_eq!(st.get_next.unwrap()(&mut st, &mut arr), 0);
+        assert!(arr.release.is_none());
+        st.release_in_place();
+
+        assert_eq!(stury_db_close(db), STURY_OK);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

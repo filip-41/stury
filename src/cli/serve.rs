@@ -30,6 +30,7 @@ use stury::ops::schema::{
     SubsumptionVerdict, ValidateOptions, ValidateScratch, analyze_impact, load_json_schema,
     load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes, validate_tape,
 };
+use stury::ops::store::{DbEngine, SearchOptions, TableDef, attach_db_tables};
 use stury::{VERSION, kern};
 
 use super::RunExit;
@@ -155,6 +156,17 @@ fn s_str<'a>(v: &'a SV, key: &str) -> Option<&'a str> {
 }
 fn s_bool(v: &SV, key: &str) -> bool {
     matches!(s_get(v, key), Some(SV::Bool(true)))
+}
+fn s_u64(v: &SV, key: &str) -> Result<Option<u64>, OpError> {
+    match s_get(v, key) {
+        None | Some(SV::Null) => Ok(None),
+        Some(SV::UInt64(n)) => Ok(Some(*n)),
+        Some(SV::Int64(n)) if *n >= 0 => Ok(Some(*n as u64)),
+        Some(SV::Int32(n)) if *n >= 0 => Ok(Some(*n as u64)),
+        Some(_) => Err(OpError::invalid(format!(
+            "'{key}' must be a non-negative integer"
+        ))),
+    }
 }
 fn str_or_json(v: &SV) -> String {
     match v {
@@ -295,6 +307,16 @@ struct ServerState {
     max_file_bytes: usize,
     workspace_root: PathBuf,
     total_requests: u64,
+    db: Option<Arc<DbEngine>>,
+    db_path: Option<String>,
+}
+
+impl Drop for ServerState {
+    fn drop(&mut self) {
+        if let Some(db) = self.db.take() {
+            let _ = db.close();
+        }
+    }
 }
 
 impl ServerState {
@@ -321,7 +343,119 @@ impl ServerState {
             max_file_bytes: opts.max_memory.unwrap_or(DEFAULT_MAX_FILE_BYTES),
             workspace_root,
             total_requests: 0,
+            db: None,
+            db_path: None,
         }
+    }
+
+    fn open_warm_db(&mut self, path: &str) -> Result<(), E> {
+        let db = super::db::open_db(path, true, false)?;
+        self.db = Some(db);
+        self.db_path = Some(path.to_owned());
+        Ok(())
+    }
+
+    fn req_db(&self) -> Result<(Arc<DbEngine>, String), OpError> {
+        match (&self.db, &self.db_path) {
+            (Some(db), Some(p)) => Ok((Arc::clone(db), p.clone())),
+            _ => Err(OpError::invalid(
+                "no database attached (start server with 'stury serve --db <DB_DIR>')",
+            )),
+        }
+    }
+
+    fn coerce_pk_vals(def: &TableDef, p: &SV) -> Result<Vec<SV>, OpError> {
+        let raw = s_get(p, "pk")
+            .or_else(|| s_get(p, "key"))
+            .ok_or_else(|| OpError::invalid("missing required field 'pk' (or 'key')"))?;
+        let vals: Vec<SV> = match raw {
+            SV::List(xs) => xs.clone(),
+            single if def.pk_cols.len() == 1 => vec![single.clone()],
+            _ => {
+                return Err(OpError::invalid(format!(
+                    "'pk' must be an array of {} values",
+                    def.pk_cols.len()
+                )));
+            }
+        };
+        if vals.len() != def.pk_cols.len() {
+            return Err(OpError::invalid(format!(
+                "'pk' length {} does not match primary key length {}",
+                vals.len(),
+                def.pk_cols.len()
+            )));
+        }
+        vals.into_iter()
+            .zip(&def.pk_cols)
+            .map(|(v, &ci)| {
+                let col = &def.columns[ci];
+                super::db::coerce_import_scalar(v, &col.logical_type, &col.name)
+                    .map_err(|e| OpError::invalid(e.message))
+            })
+            .collect()
+    }
+
+    fn scalar_to_row_vec(def: &TableDef, row_val: &SV) -> Result<Vec<SV>, OpError> {
+        match row_val {
+            SV::List(xs) => {
+                if xs.len() != def.columns.len() {
+                    return Err(OpError::invalid(format!(
+                        "row length {} does not match column count {}",
+                        xs.len(),
+                        def.columns.len()
+                    )));
+                }
+                xs.iter()
+                    .zip(&def.columns)
+                    .map(|(v, col)| {
+                        super::db::coerce_import_scalar(v.clone(), &col.logical_type, &col.name)
+                            .map_err(|e| OpError::invalid(e.message))
+                    })
+                    .collect()
+            }
+            SV::Struct(fields) => {
+                let mut out = Vec::with_capacity(def.columns.len());
+                for col in &def.columns {
+                    let found = fields
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k.as_ref() == col.name)
+                        .or_else(|| {
+                            fields
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
+                        })
+                        .map(|(_, v)| v.clone());
+                    let val = match found {
+                        Some(v) => v,
+                        None if col.nullable => SV::Null,
+                        None => {
+                            return Err(OpError::invalid(format!(
+                                "missing non-nullable column '{}'",
+                                col.name
+                            )));
+                        }
+                    };
+                    out.push(
+                        super::db::coerce_import_scalar(val, &col.logical_type, &col.name)
+                            .map_err(|e| OpError::invalid(e.message))?,
+                    );
+                }
+                Ok(out)
+            }
+            _ => Err(OpError::invalid("'row' must be a JSON object or array")),
+        }
+    }
+
+    fn row_vec_to_obj(def: &TableDef, row: Vec<SV>) -> SV {
+        s_obj(
+            def.columns
+                .iter()
+                .zip(row)
+                .map(|(c, v)| sf(&c.name, v))
+                .collect(),
+        )
     }
 
     fn has_sensitive_component(path: &Path) -> bool {
@@ -523,6 +657,11 @@ impl ServerState {
             "schema.check" => self.op_schema_check(p),
             "schema.infer" => self.op_schema_infer(p),
             "schema.impact" => self.op_schema_impact(p),
+            "db_status" | "db_query" | "db_get" | "db_put" | "db_delete" | "db_search"
+            | "db_compact" => {
+                let (db, db_path) = self.req_db()?;
+                dispatch_db_op(&db, &db_path, self.max_file_bytes, op, p, &tok)
+            }
             o => Err(OpError(
                 "UNKNOWN_OP",
                 RPC_METHOD_NOT_FOUND,
@@ -1261,6 +1400,249 @@ impl ServerState {
     }
 }
 
+fn is_db_op(op: &str) -> bool {
+    matches!(
+        op,
+        "db_status" | "db_query" | "db_get" | "db_put" | "db_delete" | "db_search" | "db_compact"
+    )
+}
+
+fn dispatch_db_op(
+    db: &Arc<DbEngine>,
+    db_path: &str,
+    max_response_bytes: usize,
+    op: &str,
+    p: &SV,
+    tok: &dyn CancelToken,
+) -> Result<SV, OpError> {
+    match op {
+        "db_status" => Ok(super::db::status_to_scalar(db_path, &db.status(), false)),
+        "db_query" => op_db_query(db, max_response_bytes, p, tok),
+        "db_get" => op_db_get(db, p),
+        "db_put" => op_db_put(db, p),
+        "db_delete" => op_db_delete(db, p),
+        "db_search" => op_db_search(db, p),
+        "db_compact" => op_db_compact(db, p),
+        _ => Err(OpError(
+            "UNKNOWN_OP",
+            RPC_METHOD_NOT_FOUND,
+            format!("unknown operation '{op}'"),
+        )),
+    }
+}
+
+fn estimate_scalar_bytes(v: &SV) -> usize {
+    match v {
+        SV::Utf8(s) => s.len() + 2,
+        SV::Binary(b) => b.len() * 2 + 2,
+        SV::List(xs) => {
+            xs.iter()
+                .map(|x| estimate_scalar_bytes(x) + 1)
+                .sum::<usize>()
+                + 2
+        }
+        SV::Struct(fs) => {
+            fs.iter()
+                .map(|(k, x)| k.len() + estimate_scalar_bytes(x) + 4)
+                .sum::<usize>()
+                + 2
+        }
+        SV::Variant(b) => b.len() + 4,
+        _ => 16,
+    }
+}
+
+fn op_db_query(
+    db: &Arc<DbEngine>,
+    max_response_bytes: usize,
+    p: &SV,
+    tok: &dyn CancelToken,
+) -> Result<SV, OpError> {
+    let sql = s_str(p, "sql")
+        .or_else(|| s_str(p, "query"))
+        .ok_or_else(|| OpError::invalid("missing required string field 'sql'"))?;
+    let mut qe = attach_db_tables(QueryEngine::new(), Arc::clone(db)).map_err(OpError::rt)?;
+    if let Some(pv) = s_get(p, "params") {
+        match pv {
+            SV::Null => {}
+            SV::Struct(entries) => {
+                for (k, v) in entries {
+                    let name = k.strip_prefix('$').unwrap_or(k.as_ref());
+                    qe = qe.with_param(name, v.clone());
+                }
+            }
+            _ => {
+                return Err(OpError::invalid(
+                    "'params' must be a JSON object mapping parameter names to values",
+                ));
+            }
+        }
+    }
+    let clk = MonotonicClock::new();
+    let res = qe
+        .query_sql(sql, &InlineExecutor, tok, &clk)
+        .map_err(OpError::rt)?;
+    let cols: Vec<SV> = res
+        .column_names
+        .iter()
+        .map(|c| SV::Utf8(c.clone()))
+        .collect();
+    let mut est_bytes = cols.iter().map(estimate_scalar_bytes).sum::<usize>();
+    let mut rows = Vec::new();
+    for r in res.rows() {
+        if tok.is_cancelled() {
+            return Err(OpError::timeout());
+        }
+        let row_obj = s_obj(
+            res.column_names
+                .iter()
+                .zip(r)
+                .map(|(c, v)| sf(c, v))
+                .collect(),
+        );
+        est_bytes = est_bytes.saturating_add(estimate_scalar_bytes(&row_obj));
+        if est_bytes > max_response_bytes {
+            return Err(OpError::rt(format!(
+                "db_query result exceeds max response size ({max_response_bytes} bytes)"
+            )));
+        }
+        rows.push(row_obj);
+    }
+    let count = rows.len() as u64;
+    Ok(obj([
+        sf("columns", SV::List(cols)),
+        sf("rows", SV::List(rows)),
+        su("row_count", count),
+    ]))
+}
+
+fn op_db_get(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
+    let table = s_str(p, "table")
+        .ok_or_else(|| OpError::invalid("missing required string field 'table'"))?;
+    let tx = db.begin_read().map_err(OpError::rt)?;
+    let def = tx
+        .table_def(table)
+        .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
+    let pk = ServerState::coerce_pk_vals(&def, p)?;
+    match tx.get(table, &pk).map_err(OpError::rt)? {
+        Some(row) => Ok(obj([
+            sb("found", true),
+            sf("row", ServerState::row_vec_to_obj(&def, row)),
+        ])),
+        None => Ok(obj([sb("found", false), sf("row", SV::Null)])),
+    }
+}
+
+fn op_db_put(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
+    let table = s_str(p, "table")
+        .ok_or_else(|| OpError::invalid("missing required string field 'table'"))?;
+    let row_field = s_get(p, "row");
+    let rows_field = s_get(p, "rows");
+    if row_field.is_some() && rows_field.is_some() {
+        return Err(OpError::invalid("specify either 'row' or 'rows', not both"));
+    }
+    if row_field.is_none() && rows_field.is_none() {
+        return Err(OpError::invalid(
+            "missing required field 'row' (or 'rows' array)",
+        ));
+    }
+    let mut tx = db.begin_write().map_err(OpError::rt)?;
+    let def = tx
+        .table_def(table)
+        .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
+    let mut rows = Vec::new();
+    if let Some(rv) = row_field {
+        rows.push(ServerState::scalar_to_row_vec(&def, rv)?);
+    } else if let Some(rv) = rows_field {
+        let SV::List(list) = rv else {
+            return Err(OpError::invalid("'rows' must be a JSON array of rows"));
+        };
+        if list.is_empty() {
+            tx.abort();
+            let seq = db.status().published_commit_seq;
+            return Ok(obj([su("commit_seq", seq), su("written", 0)]));
+        }
+        for item in list {
+            rows.push(ServerState::scalar_to_row_vec(&def, item)?);
+        }
+    }
+    let written = rows.len() as u64;
+    for row in rows {
+        tx.put(table, row).map_err(OpError::rt)?;
+    }
+    let seq = tx.commit().map_err(OpError::rt)?;
+    Ok(obj([su("commit_seq", seq), su("written", written)]))
+}
+
+fn op_db_delete(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
+    let table = s_str(p, "table")
+        .ok_or_else(|| OpError::invalid("missing required string field 'table'"))?;
+    let mut tx = db.begin_write().map_err(OpError::rt)?;
+    let def = tx
+        .table_def(table)
+        .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
+    let pk = ServerState::coerce_pk_vals(&def, p)?;
+    let existed = tx.get(table, &pk).map_err(OpError::rt)?.is_some();
+    if !existed {
+        tx.abort();
+        let seq = db.status().published_commit_seq;
+        return Ok(obj([su("commit_seq", seq)]));
+    }
+    tx.delete(table, &pk).map_err(OpError::rt)?;
+    let seq = tx.commit().map_err(OpError::rt)?;
+    Ok(obj([su("commit_seq", seq)]))
+}
+
+fn op_db_search(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
+    let table = s_str(p, "table")
+        .ok_or_else(|| OpError::invalid("missing required string field 'table'"))?;
+    let index = s_str(p, "index")
+        .ok_or_else(|| OpError::invalid("missing required string field 'index'"))?;
+    let query = s_str(p, "query")
+        .ok_or_else(|| OpError::invalid("missing required string field 'query'"))?;
+    let mut sopts = SearchOptions::default();
+    if let Some(lim) = s_u64(p, "limit")? {
+        sopts.limit =
+            Some(usize::try_from(lim).map_err(|_| OpError::invalid("'limit' is out of range"))?);
+    }
+    let tx = db.begin_read().map_err(OpError::rt)?;
+    let def = tx
+        .table_def(table)
+        .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
+    let hits = tx
+        .search(table, index, query, &sopts)
+        .map_err(OpError::rt)?;
+    let count = hits.len() as u64;
+    let hit_vals: Vec<SV> = hits
+        .into_iter()
+        .map(|h| {
+            obj([
+                sf("pk", SV::List(h.pk)),
+                sf("score", SV::Float64(h.score)),
+                sf("row", ServerState::row_vec_to_obj(&def, h.row)),
+            ])
+        })
+        .collect();
+    Ok(obj([sf("hits", SV::List(hit_vals)), su("count", count)]))
+}
+
+fn op_db_compact(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
+    let stats = if let Some(b) = s_u64(p, "budget_bytes")? {
+        let budget =
+            usize::try_from(b).map_err(|_| OpError::invalid("'budget_bytes' is out of range"))?;
+        db.step_maintenance(budget).map_err(OpError::rt)?
+    } else {
+        db.compact_all().map_err(OpError::rt)?
+    };
+    Ok(obj([
+        su("flushed_rows", stats.flushed_rows),
+        su("merged_segments", stats.merged_segments as u64),
+        su("reclaimed_pages", stats.reclaimed_pages),
+        su("vlog_relocated_bytes", stats.vlog_relocated_bytes),
+        su("unlinked_files", stats.unlinked_files as u64),
+    ]))
+}
+
 fn parse_req_obj(opts: &CliOptions, payload: &[u8], rpc: bool) -> Result<Option<SV>, String> {
     let t = payload.trim_ascii();
     if t.is_empty() {
@@ -1321,25 +1703,54 @@ fn parse_rpc_envelope<'a>(
     Ok((id, method, params))
 }
 
-fn handle_serve_line(
-    srv: &mut ServerState,
+fn handle_serve_line_locked(
+    srv: &Mutex<ServerState>,
+    opts: &CliOptions,
     line: &[u8],
     req_timeout: Option<Duration>,
 ) -> Option<String> {
-    let req = match parse_req_obj(&srv.opts, line, false) {
+    let req = match parse_req_obj(opts, line, false) {
         Ok(Some(r)) => r,
         Ok(None) => return None,
         Err(e) => return Some(e),
     };
-    if s_get(&req, "jsonrpc").is_some() || s_get(&req, "method").is_some() {
+    let is_rpc = s_get(&req, "jsonrpc").is_some() || s_get(&req, "method").is_some();
+    if is_rpc {
         let empty = s_obj(Vec::new());
         let (id, method, params) = match parse_rpc_envelope(&req, &empty) {
             Ok(v) => v,
             Err(e) => return Some(e),
         };
         let id0 = id.clone().unwrap_or(SV::Null);
-        let resp = match srv.dispatch(method, params, req_timeout) {
-            Ok(res) => rpc_ok(id0, res),
+        let res = if is_db_op(method) {
+            let deadline = req_timeout.map(|d| Instant::now() + d);
+            let ctx = {
+                let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
+                g.total_requests += 1;
+                g.req_db().map(|(db, p)| (db, p, g.max_file_bytes))
+            };
+            let tok = DeadlineToken(deadline);
+            match ctx {
+                Ok((db, db_path, max_resp)) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        Err(OpError::timeout())
+                    } else {
+                        let out = dispatch_db_op(&db, &db_path, max_resp, method, params, &tok);
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            Err(OpError::timeout())
+                        } else {
+                            out
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
+            g.dispatch(method, params, req_timeout)
+        };
+        let resp = match res {
+            Ok(val) => rpc_ok(id0, val),
             Err(e) => rpc_err(id0, e.1, &e.2),
         };
         return id.map(|_| resp);
@@ -1352,7 +1763,34 @@ fn handle_serve_line(
             "missing required string field 'op'",
         ));
     };
-    Some(match srv.dispatch(op, &req, req_timeout) {
+    let res = if is_db_op(op) {
+        let deadline = req_timeout.map(|d| Instant::now() + d);
+        let ctx = {
+            let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
+            g.total_requests += 1;
+            g.req_db().map(|(db, p)| (db, p, g.max_file_bytes))
+        };
+        let tok = DeadlineToken(deadline);
+        match ctx {
+            Ok((db, db_path, max_resp)) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    Err(OpError::timeout())
+                } else {
+                    let out = dispatch_db_op(&db, &db_path, max_resp, op, &req, &tok);
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        Err(OpError::timeout())
+                    } else {
+                        out
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
+        g.dispatch(op, &req, req_timeout)
+    };
+    Some(match res {
         Ok(res) => {
             let mut fs = id.map_or_else(Vec::new, |v| vec![sf("id", v)]);
             fs.push(sb("ok", true));
@@ -1374,10 +1812,10 @@ fn serve_stream_loop<R: Read, W: Write>(
     mut on_before_read: impl FnMut(Option<Duration>),
 ) -> io::Result<()> {
     let deadline = limits.conn_timeout.map(|d| Instant::now() + d);
-    let max_req = srv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .max_request_bytes;
+    let (max_req, opts) = {
+        let g = srv.lock().unwrap_or_else(|e| e.into_inner());
+        (g.max_request_bytes, g.opts.clone())
+    };
     let mut br = BufReader::new(r);
     while !cancel::is_cancelled() && deadline.is_none_or(|d| Instant::now() < d) {
         on_before_read(effective_io_timeout(limits.idle_timeout, deadline));
@@ -1391,8 +1829,7 @@ fn serve_stream_loop<R: Read, W: Write>(
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
                 }
-                let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
-                handle_serve_line(&mut g, &line, limits.request_timeout)
+                handle_serve_line_locked(srv, &opts, &line, limits.request_timeout)
             }
             Err(e) => {
                 use io::ErrorKind as K;
@@ -1505,11 +1942,12 @@ fn bind_unix_socket(
 
 #[cfg(unix)]
 fn run_serve_unix_socket(o: &CliOptions, sock_path: &str, limits: ServeLimits) -> Res {
+    let mut state = ServerState::new(o);
+    if let Some(ref db_dir) = o.serve_db {
+        state.open_warm_db(db_dir)?;
+    }
     let (listener, _cleanup) = bind_unix_socket(sock_path)?;
-    let (srv, active) = (
-        Arc::new(Mutex::new(ServerState::new(o))),
-        Arc::new(AtomicUsize::new(0)),
-    );
+    let (srv, active) = (Arc::new(Mutex::new(state)), Arc::new(AtomicUsize::new(0)));
     while !cancel::is_cancelled() {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -1600,7 +2038,11 @@ pub(crate) fn run_serve_with_limits(o: &CliOptions, limits: ServeLimits) -> Res 
             .and_then(|()| out.flush());
         return Ok(RunExit::Code(EXIT_OK));
     };
-    let srv = Mutex::new(ServerState::new(o));
+    let mut state = ServerState::new(o);
+    if let Some(ref db_dir) = o.serve_db {
+        state.open_warm_db(db_dir)?;
+    }
+    let srv = Mutex::new(state);
     match serve_stream_loop(&srv, stdin.lock(), out, limits, |_| {}) {
         Ok(()) => Ok(RunExit::Code(EXIT_OK)),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(RunExit::BrokenPipe),
@@ -1912,5 +2354,281 @@ mod tests {
         let soon = Instant::now() + Duration::from_millis(50);
         let eff = effective_io_timeout(Some(Duration::from_secs(30)), Some(soon)).unwrap();
         assert!(eff <= Duration::from_millis(60), "{eff:?}");
+    }
+
+    #[test]
+    fn serve_db_stdio_roundtrip() {
+        use stury::host::{OsStoreVfs, os_seed};
+        use stury::model::columnar::LogicalType;
+        use stury::ops::store::{ColumnSpec, DbOptions, IndexKind};
+
+        let base = std::env::temp_dir().join(format!("stury-serve-db-{:016x}", os_seed()));
+        std::fs::create_dir_all(&base).unwrap();
+        {
+            let vfs = Arc::new(OsStoreVfs::new(base.clone()));
+            let db = DbEngine::open(vfs, DbOptions::read_write()).unwrap();
+            let mut w = db.begin_write().unwrap();
+            w.create_table(
+                "docs",
+                vec![
+                    ColumnSpec {
+                        name: "id".into(),
+                        logical_type: LogicalType::Int64,
+                        nullable: false,
+                    },
+                    ColumnSpec {
+                        name: "title".into(),
+                        logical_type: LogicalType::Utf8,
+                        nullable: false,
+                    },
+                    ColumnSpec {
+                        name: "body".into(),
+                        logical_type: LogicalType::Utf8,
+                        nullable: true,
+                    },
+                ],
+                vec![0],
+            )
+            .unwrap();
+            w.create_index("docs", "idx_docs_text", vec![1, 2], IndexKind::Search)
+                .unwrap();
+            w.commit().unwrap();
+            db.close().unwrap();
+        }
+
+        let db_str = base.to_string_lossy().into_owned();
+        let opts = CliOptions::default();
+        let mut state = ServerState::new(&opts);
+        state.open_warm_db(&db_str).unwrap();
+        let srv = Mutex::new(state);
+
+        let requests = concat!(
+            r#"{"id":1,"op":"db_put","table":"docs","row":{"id":1,"title":"Rust guide","body":"zero unsafe storage engine"}}"#,
+            "\n",
+            r#"{"id":2,"op":"db_put","table":"docs","row":{"id":2,"title":"SQL manual","body":"vectorized query planner"}}"#,
+            "\n",
+            r#"{"id":3,"op":"db_get","table":"docs","pk":1}"#,
+            "\n",
+            r#"{"id":4,"op":"db_query","sql":"SELECT id, title FROM docs WHERE id = $target","params":{"target":2}}"#,
+            "\n",
+            r#"{"id":5,"op":"db_search","table":"docs","index":"idx_docs_text","query":"storage","limit":5}"#,
+            "\n",
+            r#"{"id":6,"op":"db_delete","table":"docs","pk":2}"#,
+            "\n",
+            r#"{"id":7,"op":"db_get","table":"docs","pk":2}"#,
+            "\n",
+            r#"{"id":8,"op":"db_compact"}"#,
+            "\n",
+            r#"{"id":9,"op":"db_status"}"#,
+            "\n",
+        );
+        let mut out = Vec::new();
+        serve_stream_loop(
+            &srv,
+            requests.as_bytes(),
+            &mut out,
+            ServeLimits::default(),
+            |_| {},
+        )
+        .unwrap();
+        drop(srv);
+
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 9, "got: {text}");
+        for (i, line) in lines.iter().enumerate() {
+            assert!(line.contains("\"ok\":true"), "line {i} failed: {line}");
+        }
+        assert!(
+            lines[2].contains("\"found\":true") && lines[2].contains("Rust guide"),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("\"row_count\":1") && lines[3].contains("SQL manual"),
+            "{}",
+            lines[3]
+        );
+        assert!(
+            lines[4].contains("\"count\":1") && lines[4].contains("Rust guide"),
+            "{}",
+            lines[4]
+        );
+        assert!(lines[6].contains("\"found\":false"), "{}", lines[6]);
+        assert!(
+            lines[8].contains("\"live_rows_estimate\":1") && lines[8].contains("\"docs\""),
+            "{}",
+            lines[8]
+        );
+
+        // Reopen cleanly to verify ServerState::drop called db.close() properly.
+        let vfs = Arc::new(OsStoreVfs::new(base.clone()));
+        let ro = DbEngine::open_read_only(vfs, DbOptions::read_only()).unwrap();
+        assert_eq!(ro.verify().unwrap().live_tables, 1);
+        ro.close().unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn serve_db_flag_validation() {
+        use crate::cli::args::{parse_args_from, validate_option_matrix};
+        let parse = |args: &[&str]| {
+            let mut o = parse_args_from(lexopt::Parser::from_iter(args.iter().copied()))?;
+            validate_option_matrix(&mut o)?;
+            Ok::<_, E>(o)
+        };
+        let ok = parse(&["stury", "serve", "--stdio", "--db", "/tmp/x.dbsty"]).unwrap();
+        assert_eq!(ok.serve_db.as_deref(), Some("/tmp/x.dbsty"));
+        assert!(parse(&["stury", "mcp", "--db", "/tmp/x.dbsty"]).is_err());
+        assert!(parse(&["stury", "--db", "/tmp/x.dbsty", "."]).is_err());
+    }
+
+    #[test]
+    fn serve_db_error_paths() {
+        use stury::host::{OsStoreVfs, os_seed};
+        use stury::model::columnar::LogicalType;
+        use stury::ops::store::{ColumnSpec, DbOptions};
+
+        // db_* without --db returns INVALID_REQUEST.
+        let no_db_srv = Mutex::new(ServerState::new(&CliOptions::default()));
+        let mut out0 = Vec::new();
+        serve_stream_loop(
+            &no_db_srv,
+            br#"{"id":1,"op":"db_status"}"#.as_slice(),
+            &mut out0,
+            ServeLimits::default(),
+            |_| {},
+        )
+        .unwrap();
+        let s0 = String::from_utf8(out0).unwrap();
+        assert!(
+            s0.contains("\"ok\":false") && s0.contains("no database attached"),
+            "{s0}"
+        );
+
+        let base = std::env::temp_dir().join(format!("stury-serve-err-{:016x}", os_seed()));
+        std::fs::create_dir_all(&base).unwrap();
+        {
+            let vfs = Arc::new(OsStoreVfs::new(base.clone()));
+            let db = DbEngine::open(vfs, DbOptions::read_write()).unwrap();
+            let mut w = db.begin_write().unwrap();
+            w.create_table(
+                "pair",
+                vec![
+                    ColumnSpec {
+                        name: "k1".into(),
+                        logical_type: LogicalType::Int64,
+                        nullable: false,
+                    },
+                    ColumnSpec {
+                        name: "k2".into(),
+                        logical_type: LogicalType::Int64,
+                        nullable: false,
+                    },
+                    ColumnSpec {
+                        name: "val".into(),
+                        logical_type: LogicalType::Utf8,
+                        nullable: false,
+                    },
+                ],
+                vec![0, 1],
+            )
+            .unwrap();
+            w.commit().unwrap();
+            db.close().unwrap();
+        }
+        let opts = CliOptions {
+            max_memory: Some(1024),
+            ..Default::default()
+        };
+        let mut state = ServerState::new(&opts);
+        state.open_warm_db(&base.to_string_lossy()).unwrap();
+        let srv = Mutex::new(state);
+
+        let big_val = "a".repeat(700);
+        let reqs = format!(
+            concat!(
+                r#"{{"id":1,"op":"db_query","sql":"SELECT * FROM pair","params":[1,2]}}"#,
+                "\n",
+                r#"{{"id":2,"op":"db_get","table":"pair","pk":[1]}}"#,
+                "\n",
+                r#"{{"id":3,"op":"db_put","table":"pair","row":{{"k1":1,"k2":2}}}}"#,
+                "\n",
+                r#"{{"id":4,"op":"db_put","table":"pair","rows":"not_an_array"}}"#,
+                "\n",
+                r#"{{"id":5,"op":"db_put","table":"pair","row":{{"k1":1,"k2":2,"val":"x"}},"rows":[]}}"#,
+                "\n",
+                r#"{{"id":6,"op":"db_put","table":"pair","rows":[]}}"#,
+                "\n",
+                r#"{{"id":7,"op":"db_put","table":"pair","row":{{"k1":1,"k2":2,"val":"{}"}}}}"#,
+                "\n",
+                r#"{{"id":8,"op":"db_put","table":"pair","row":{{"k1":1,"k2":3,"val":"{}"}}}}"#,
+                "\n",
+                r#"{{"id":9,"op":"db_query","sql":"SELECT * FROM pair"}}"#,
+                "\n",
+            ),
+            big_val, big_val
+        );
+        let mut out = Vec::new();
+        serve_stream_loop(
+            &srv,
+            reqs.as_bytes(),
+            &mut out,
+            ServeLimits::default(),
+            |_| {},
+        )
+        .unwrap();
+        drop(srv);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 9, "{text}");
+        assert!(
+            lines[0].contains("\"ok\":false") && lines[0].contains("params"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("\"ok\":false") && lines[1].contains("primary key length"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("\"ok\":false") && lines[2].contains("missing non-nullable"),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("\"ok\":false") && lines[3].contains("JSON array"),
+            "{}",
+            lines[3]
+        );
+        assert!(
+            lines[4].contains("\"ok\":false") && lines[4].contains("not both"),
+            "{}",
+            lines[4]
+        );
+        assert!(
+            lines[5].contains("\"ok\":true") && lines[5].contains("\"written\":0"),
+            "{}",
+            lines[5]
+        );
+        assert!(
+            lines[6].contains("\"ok\":true") && lines[6].contains("\"written\":1"),
+            "{}",
+            lines[6]
+        );
+        assert!(
+            lines[7].contains("\"ok\":true") && lines[7].contains("\"written\":1"),
+            "{}",
+            lines[7]
+        );
+        assert!(
+            lines[8].contains("\"ok\":false") && lines[8].contains("exceeds max response size"),
+            "{}",
+            lines[8]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

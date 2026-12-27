@@ -35,6 +35,10 @@ stury inspect [OPTIONS] [FILE...]
 stury db init <DB_DIR>
 stury db import <DB_DIR> <TABLE> <FILE> [--key COL[,COL...]] [--from FORMAT]
 stury db export <DB_DIR> <TABLE> [-o FILE] [--to FORMAT]
+stury db search <DB_DIR> <TABLE> <INDEX> <QUERY> [--limit N] [--require-all]
+stury db get <DB_DIR> <TABLE> <PK_JSON>
+stury db delete <DB_DIR> <TABLE> <PK_JSON>
+stury db drop <DB_DIR> <TABLE>
 stury db compact <DB_DIR> [--budget-bytes N]
 stury db verify <DB_DIR>
 stury db status <DB_DIR>
@@ -166,6 +170,10 @@ Manages embedded ACID/MVCC `.dbsty/` directory databases (see [Native Formats](n
 - `stury db init <DB_DIR>`: initialize a new `.dbsty/` database directory.
 - `stury db import <DB_DIR> <TABLE> <FILE>`: import any readable tabular/document format into `TABLE`. Options: `--key COL[,COL...]` (default: first column), `--from FORMAT`, CSV/TSV and XLSX/ODS read options, `--threads N`.
 - `stury db export <DB_DIR> <TABLE>`: export a table (`-o FILE`, `--to FORMAT`, `--table`, `--threads N`, `-e`/`--exit-status` exits `4` if no rows emitted).
+- `stury db search <DB_DIR> <TABLE> <INDEX> <QUERY>`: run a BM25F/trigram search query against a search index and emit ranked rows with `_score` (`--limit N`, default `20`; `--require-all` for AND semantics; `--to table|markdown|json|ndjson|csv`, `-o`, `-e`).
+- `stury db get <DB_DIR> <TABLE> <PK_JSON>`: point-fetch one row by JSON-encoded primary key (scalar or array for composite PKs; `-e`/`--exit-status` exits `4` when not found; `--to`, `--table`, `-o`).
+- `stury db delete <DB_DIR> <TABLE> <PK_JSON>`: delete one row by JSON-encoded primary key and print `{path, table, deleted, commit_seq}`.
+- `stury db drop <DB_DIR> <TABLE>`: drop a table and print `{path, table, status, commit_seq}`.
 - `stury db compact <DB_DIR>`: compact storage (`--budget-bytes N` for incremental maintenance budget; omit for full compaction).
 - `stury db verify <DB_DIR>` / `stury db status <DB_DIR>`: verify checksums/integrity or inspect tables, versions, and stats (`--to`, `--table`, `-o`).
 - `stury db index create <DB_DIR> <TABLE> <NAME> --cols COL[,COL...] [--unique|--secondary|--search] [--weights W[,W...]]`: create an index (default: `--unique`; `--weights` is only valid with `--search` and takes comma-separated positive numbers in `(0, 4095]` for per-column BM25F weighting).
@@ -380,6 +388,8 @@ Writing a binary format (`cbor`, `msgpack`, `parquet`, `arrow`, `sty`, `xlsx`, `
 | `--python-style MODE` | `schema codegen` | Python codegen style: `dataclass` (default) or `typeddict`. |
 | `--budget-bytes N` | `db compact` | Incremental maintenance byte budget for compaction. |
 | `--cols COLS` | `db index create` | Comma-separated indexed column names. |
+| `--limit N` | `db search` | Maximum number of ranked search hits to return (default: `20`). |
+| `--require-all` | `db search` | Require every query term to match in at least one indexed field. |
 | `--unique`, `--secondary`, `--search` | `db index create` | Mutually exclusive index kind (default: `--unique`). |
 | `--weights W[,W...]` | `db index create --search` | Per-column positive finite BM25F weights in `(0, 4095]`. |
 
@@ -584,6 +594,7 @@ Runs a persistent request/response server with a bounded LRU cache of compiled q
 | --- | --- |
 | `--stdio` | Serve newline-delimited requests over stdin/stdout (mutually exclusive with `--socket`). |
 | `--socket PATH` | Listen on a Unix domain socket (Unix only). Atomically binds a temp socket, sets mode `0600`, renames into `PATH`, removes stale sockets safely, refuses live/non-socket paths, and unlinks `PATH` on exit. Per-connection read/write timeout is 30 s. |
+| `--db DIR` | Keep a warm `.dbsty/` database open for `db_*` operations (`busy_timeout_ms = 5000`; closed cleanly on shutdown). |
 | `--baseline-root DIR` | Workspace root jail for file path parameters (`path`, `old_path`, `new_path`, `base_path`, `ours_path`, `theirs_path`, `schema_path`; defaults to cwd). |
 | `--max-cache N` | Maximum cached compiled queries and schemas (`0` disables; default `128`). |
 | `--max-request-bytes N` | Maximum single request payload in bytes (default: `4194304` / 4 MiB, further capped by `--max-memory`). |
@@ -609,6 +620,13 @@ Runs a persistent request/response server with a bounded LRU cache of compiled q
 | `schema.check` | `schema` or `schema_path`, `data`/`raw`/`input` or `path`, optional `format`, `dialect` (`json-schema`, `sql-ddl`, `xsd`). Returns `{valid, error_count, errors, cached}`. |
 | `schema.infer` | `data`/`raw`/`input` or `path`, optional `format`, `dialect` (`json-schema`, `sql-ddl`). Returns `{schema}`. |
 | `schema.impact` | `old_schema`/`new_schema` or `old_path`/`new_path`, optional `dialect`, `mode` (`backward`, `forward`, `full`). Returns compatibility verdict and verified counterexamples. |
+| `db_status` | Requires `--db`. Returns database status (UUID, generation, commit seq, tables, indexes, segment stats). |
+| `db_query` | Requires `--db`. `sql` (or `query`), optional `params` JSON object binding `$name` parameters. Returns `{columns, rows, row_count}`. |
+| `db_get` | Requires `--db`. `table`, `pk` (scalar or array; alias `key`). Returns `{found, row}`. |
+| `db_put` | Requires `--db`. `table`, `row` (object or array) or `rows` (array of rows). Returns `{commit_seq, written}`. |
+| `db_delete` | Requires `--db`. `table`, `pk` (scalar or array; alias `key`). Returns `{commit_seq}`. |
+| `db_search` | Requires `--db`. `table`, `index`, `query`, optional `limit`. Returns `{hits, count}`. |
+| `db_compact` | Requires `--db`. Optional `budget_bytes` (incremental maintenance; omit for full compaction). Returns compaction counters. |
 
 ### `stury mcp` / `stury --mcp`
 
