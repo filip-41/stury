@@ -90,7 +90,7 @@ jobs:
               args+=("-dict=fuzz/dicts/${dict}.dict")
             fi
             echo "=== Fuzzing ${target} (${FUZZ_SECONDS}s, max_len=${maxlen}) ==="
-            cargo +nightly fuzz run "$target" -- "${args[@]}"
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" -- "${args[@]}"
           done
       - name: Upload crash artifacts on failure
         if: failure()
@@ -139,7 +139,7 @@ jobs:
           if [ -n "$dict" ] && [ -f "fuzz/dicts/${dict}.dict" ]; then
             args+=("-dict=fuzz/dicts/${dict}.dict")
           fi
-          cargo +nightly fuzz run "$FUZZ_TARGET" -- "${args[@]}"
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$FUZZ_TARGET" -- "${args[@]}"
       - name: Upload crash artifacts on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

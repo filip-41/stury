@@ -27,8 +27,8 @@ stury --jq -c '.services[]' fixed.yaml | stury --from ndjson --sql --with owners
     group: 'Query',
     title: 'Stury Query (sq): query, update and check',
     files: ['services.yaml', 'owners.csv', 'server.toml'],
-    script: `# sq is stury's default language: query YAML and join with CSV into an aligned table.
-stury --with owners=owners.csv --to table '
+    script: `# Query YAML with Stury Query (--sq) and join with CSV into an aligned table.
+stury --sq --with owners=owners.csv --to table '
   for s in input.services {
     join o in sources.owners on s.team == o.team
     yield { name: s.name, owner: o.owner, replicas: s.replicas }
@@ -162,13 +162,13 @@ stury --jq -c '[.services[].replicas | tonumber] | {count: length, sum: add, min
     title: 'Comments, YAML tags and source positions',
     files: ['server.toml', 'services.yaml'],
     script: `# Read inline comments directly via .@comment_inline on TOML and YAML.
-stury -c '{ port: input.server.port, note: first(input.server.host.@comment_inline) }' server.toml
+stury --sq -c '{ port: input.server.port, note: first(input.server.host.@comment_inline) }' server.toml
 
 # Read YAML inline comments alongside values in a single query.
-stury -c 'for s in input.services { yield { s.name, note: first(s.name.@comment_inline) ?? null } }' services.yaml
+stury --sq -c 'for s in input.services { yield { s.name, note: first(s.name.@comment_inline) ?? null } }' services.yaml
 
 # Read YAML explicit tags (.@tag) and inline comments together.
-stury -n -r '"host: api.internal # primary\\nsecret: !vault ENC_123\\n"' | stury --from yaml -c '{ host: input.host, note: first(input.host.@comment_inline), tag: input.secret.@tag }'`,
+stury -n -r '"host: api.internal # primary\\nsecret: !vault ENC_123\\n"' | stury --sq --from yaml -c '{ host: input.host, note: first(input.host.@comment_inline), tag: input.secret.@tag }'`,
   },
 
   {

@@ -1,4 +1,4 @@
-.TH STURY 1 "2026-12-26" "stury 0.6.0" "General Commands Manual"
+.TH STURY 1 "2026-12-27" "stury 0.6.0" "General Commands Manual"
 .SH NAME
 stury \- multi\-format structured data query, validation, conversion, and
 lossless edit CLI
@@ -69,9 +69,9 @@ lossless edit CLI
 .B stury
 queries, validates, formats, converts, diffs, merges, inspects, and losslessly
 edits structured
-data across 23 formats using 7 mutually exclusive query languages: Stury Query
-(\fB\-\-sq\fR,
-default), jq 1.8.2 (\fB\-\-jq\fR), stateless SQL (\fB\-\-sql\fR), RFC 9535
+data across 23 formats using 7 mutually exclusive query languages: jq 1.8.2
+(\fB\-\-jq\fR,
+default), Stury Query (\fB\-\-sq\fR), stateless SQL (\fB\-\-sql\fR), RFC 9535
 JSONPath
 (\fB\-\-jsonpath\fR), W3C XPath 1.0 (\fB\-\-xpath\fR), CSS selectors
 (\fB\-\-css\fR), and
@@ -90,15 +90,21 @@ _\fR for
 \fBcss\fR;
 \fB\-\-peg\fR requires an explicit grammar).
 .SH QUERY LANGUAGES
-Query language flags are mutually exclusive; \fB\-\-sq\fR is the default.
+Query language flags are mutually exclusive; \fB\-\-jq\fR is the default
+(configurable via \fBdefaults.query_lang\fR in \fBstury.toml\fR).
 Passing a file to \fB\-f\fR/\fB\-\-from\-file\fR without an explicit language
 flag detects
 the language from its extension (\fB.sq\fR, \fB.jq\fR, \fB.sql\fR,
 \fB.jsonpath\fR/\fB.jp\fR,
 \fB.xpath\fR/\fB.xp\fR, \fB.css\fR, \fB.peg\fR).
 .TP
+.B \-\-jq
+Evaluate as jq 1.8.2 compatible filter (default). Supports \fB\-\-stream\fR,
+\fB\-\-stream\-errors\fR,
+\fB\-L\fR modules, and variable/positional bindings.
+.TP
 .B \-\-sq
-Evaluate as Stury Query (default). Supports pipelines, joins, grouping/windows,
+Evaluate as Stury Query. Supports pipelines, joins, grouping/windows,
 declarative \fBshape\fR/\fBcheck\fR validation, lossless \fBupdate { ... }\fR
 edits, and
 inline cross\-language embeds \fB~lang[(target)][:mode][#...]{...}[#...]\fR for
@@ -108,11 +114,6 @@ and \fB~peg\fR.
 .BI \-\-sq\-shadowing\-keywords " MODE"
 Set \fBsq\fR keyword shadowing policy: \fBwarn\fR (default), \fBdisabled\fR,
 \fBenforce\fR, or \fBstrict\-enforce\fR. Implies \fB\-\-sq\fR.
-.TP
-.B \-\-jq
-Evaluate as jq 1.8.2 compatible filter. Supports \fB\-\-stream\fR,
-\fB\-\-stream\-errors\fR,
-\fB\-L\fR modules, and variable/positional bindings.
 .TP
 .B \-\-sql
 Evaluate as stateless vectorized SQL over any format (primary input bound as

@@ -265,7 +265,8 @@ def render_formula(found: list[Archive]) -> str:
         "\n"
         "  test do\n"
         '    assert_match "stury #{version}", shell_output("#{bin}/stury --version").strip\n'
-        '    assert_equal "2", pipe_output("#{bin}/stury \'input.a\'", \'{"a":2}\').strip\n'
+        '    assert_equal "2", pipe_output("#{bin}/stury \'.a\'", \'{"a":2}\').strip\n'
+        '    assert_equal "2", pipe_output("#{bin}/stury --sq \'input.a\'", \'{"a":2}\').strip\n'
         '    assert_equal "2", pipe_output("#{bin}/stury --jq \'.a\'", \'{"a":2}\').strip\n'
         '    assert_equal "2", pipe_output("#{bin}/stury --jsonpath \'$.a\'", \'{"a":2}\').strip\n'
         "  end\n"

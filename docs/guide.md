@@ -1,51 +1,51 @@
-# Rust Library Guide
+# Rust library guide
 
-This guide covers embedding `stury` in Rust applications using the unified `stury::*` facade, typed struct codecs (`derive` and opt-in `serde`), lossless CST editing and diff/merge, the multi-dialect `QueryEngine`, the `SchemaDoc` engine, and embedded `.dbsty/` storage.
+This guide covers embedding `stury` in Rust applications: the top-level `stury::*` API, lossless editing, semantic diff and merge, `QueryEngine`, typed struct codecs (`derive` and opt-in `serde`), `SchemaDoc`, and the experimental `.dbsty/` store.
 
 ## Adding `stury` to `Cargo.toml`
 
-The default feature set enables `std`, all 23 format IDs (20 format families), lossless CST editing/diffing (12 formats including HTML5), streaming `HtmlRewriter`, all query engines (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`), the 5-draft JSON Schema + XSD 1.0 + XML DTD + SQL DDL engine, pure-Rust codecs (`.gz`, `.zst`, `.lz4`, `.bz2`, `.xz`), and `.dbsty/`:
+Default features enable `std`, all 23 format IDs, lossless editing and diffing (12 text/config formats plus HTML5 and Excel/ODS writeback), streaming `HtmlRewriter`, all 7 query languages, the schema engine, pure-Rust compression (`.gz`, `.zst`, `.lz4`, `.bz2`, `.xz`), and `.dbsty/`:
 
 ```toml
 [dependencies]
 stury = "0.6"
 ```
 
-For minimal binary size or `no_std + alloc` / WebAssembly targets, disable default features and pick only the slice you need:
+For smaller binaries, `no_std + alloc`, or WebAssembly targets, disable default features and turn on only what you use:
 
 ```toml
 [dependencies]
-# JSON + lossless CST editing only (no_std + alloc compatible):
+# JSON + lossless editing only (no_std + alloc compatible):
 stury = { version = "0.6", default-features = false, features = ["fmt-json", "cst"] }
 
 # Typed JSON structs with zero-syn derive macros:
 stury = { version = "0.6", default-features = false, features = ["std", "derive"] }
 
-# Opt-in zero-DOM serde bridge (serde is never pulled in by default features):
+# Opt-in serde bridge (serde is not in default features):
 stury = { version = "0.6", default-features = false, features = ["std", "fmt-json", "serde"] }
 ```
 
-See [Architecture](architecture.md#feature-matrix-no_std--alloc--webassembly) for the complete feature matrix.
+See [Architecture](architecture.md#feature-matrix-no_std--alloc-and-webassembly) for the full feature table.
 
-## Unified Facade (`stury::*`)
+## Top-level API (`stury::*`)
 
-Every top-level facade function returns `Result<_, stury::Error>`. Module-specific errors (`EditError`, `DiffError`, `QueryError`, `SchemaError`, `StyError`, `DbError`, `TxError`, `BridgeError`) convert into `stury::Error` via `?` while preserving the original error in `core::error::Error::source()`.
+Every top-level function returns `Result<_, stury::Error>`. Specific error types (`EditError`, `DiffError`, `QueryError`, `SchemaError`, `StyError`, `DbError`, `TxError`, `BridgeError`) convert into `stury::Error` with `?` and keep the original error in `core::error::Error::source()`.
 
-### Format Detection & Validation
+### Format detection and validation
 
 ```rust
 use stury::{FormatId, ReadOptions, sniff, validate, validate_with_options};
 
 let input = br#"{"service": "api", "port": 8080}"#;
 
-// Non-destructive format, compression, and text-encoding detection
+// Detect format, compression, and text encoding without consuming the slice
 let detected = sniff(input);
 assert_eq!(detected.format, Some(FormatId::Json));
 
-// Strict RFC 8259 validation without allocating a DOM
+// Strict RFC 8259 validation without building a DOM
 validate(input, FormatId::Json)?;
 
-// Enforce explicit structural caps
+// Enforce structural limits
 let opts = ReadOptions {
     max_depth: Some(64),
     max_nodes: Some(100_000),
@@ -55,7 +55,7 @@ validate_with_options(input, FormatId::Json, &opts)?;
 # Ok::<(), stury::Error>(())
 ```
 
-### Cross-Format Conversion, Formatting & Streaming (`ByteRead -> ByteWrite`)
+### Converting, formatting, and streaming (`ByteRead` / `ByteWrite`)
 
 ```rust
 use stury::{FactsPolicy, FormatId, WriteOptions, convert, format};
@@ -77,28 +77,31 @@ let back = convert(
 )?;
 assert_eq!(back, b"{\"name\":\"ada\",\"score\":42}\n");
 
-// Refuse silent loss of format-native facts (e.g. YAML comments -> JSON)
+// Refuse silent loss of format-native metadata (such as YAML comments -> JSON)
 let strict = WriteOptions {
     facts_policy: FactsPolicy::Refuse,
     ..WriteOptions::default()
 };
 assert!(convert(b"# comment\na: 1\n", FormatId::Yaml, FormatId::Json, &strict).is_err());
 
-// Canonical formatting within a format (preserves comments for JSONC/JSON5)
+// Format within a format (keeps comments in JSONC/JSON5)
 let pretty = format(br#"{"b":2,"a":1}"#, FormatId::Json, &WriteOptions::default())?;
 # let _ = pretty;
 # Ok::<(), stury::Error>(())
 ```
 
-For unbounded inputs (including `no_std + alloc` custom transports), use the streaming `ByteRead` / `ByteWrite` APIs — `validate_stream`, `format_stream`, and `convert_stream` (plus `validate_stream_with_options`, `convert_stream_with_read_options`, and `std::io` wrappers `validate_reader`, `format_io`, and `convert_io`).
+For large or streaming inputs (including `no_std + alloc` custom transports), use `validate_stream`, `format_stream`, and `convert_stream` over `ByteRead` / `ByteWrite` (plus `validate_stream_with_options`, `convert_stream_with_read_options`, and the `std::io` wrappers `validate_reader`, `format_io`, and `convert_io`).
 
-For RFC 8785 Canonical JSON, use `stury::formats::json::jcs` (`write_jcs_tape`, `write_jcs_tape_with_options`, `validate_jcs`, `validate_jcs_with_options`, `format_jcs_f64`). For incremental chunked JSON parsing (e.g., LLM token streams or partial network payloads), use `stury::formats::json::PartialJsonParser`.
+Two extra JSON helpers live under `stury::formats::json`:
 
-Multi-document formats (`FormatId::Ndjson`, `FormatId::Rfc7464`, `FormatId::Yaml`, `FormatId::Cbor`, `FormatId::MsgPack`) stream directly into other multi-document or tabular targets (`FormatId::Parquet`, `FormatId::ArrowIpc`, `FormatId::Sty`, `FormatId::Csv`, `FormatId::Xlsx`), or wrap into a JSON array when converting to single-document `FormatId::Json`.
+- `stury::formats::json::jcs`: RFC 8785 Canonical JSON (`write_jcs_tape`, `write_jcs_tape_with_options`, `validate_jcs`, `validate_jcs_with_options`, `format_jcs_f64`).
+- `stury::formats::json::partial::PartialJsonParser`: incremental parser for chunked JSON streams (such as streamed model responses or partial network payloads).
 
-## Lossless CST Editing (`stury::edit`)
+Multi-document formats (`Ndjson`, `Rfc7464`, `Yaml`, `Cbor`, `MsgPack`) convert directly into multi-document or tabular targets (`Parquet`, `ArrowIpc`, `Sty`, `Csv`, `Xlsx`), or wrap into a JSON array when targeting single-document `Json`.
 
-`stury::edit` parses UTF-8, UTF-8 BOM, and UTF-16 LE/BE documents into a contiguous `CstTree` and splices only the targeted spans, keeping comments, key order, quote styles, whitespace, and line endings untouched:
+## Lossless editing (`stury::edit`)
+
+`stury::edit` parses UTF-8, UTF-8 BOM, and UTF-16 LE/BE documents into a `CstTree` and rewrites only the changed spans. Untouched comments, key order, quote styles, whitespace, and line endings stay intact:
 
 ```rust
 use stury::{EditOptions, EditStep, EditTarget, FormatId, InsertSpec, Position, ValueSpec, edit};
@@ -124,14 +127,14 @@ assert!(text.contains("\"tls\": true"));
 # Ok::<(), stury::Error>(())
 ```
 
-For UTF-16 or BOM inputs, `res.render_original_encoding()` re-encodes the edited bytes back into the source encoding and BOM automatically.
+For UTF-16 or BOM inputs, call `res.render_original_encoding()` to write bytes back in the original encoding and BOM.
 
-### HTML5 Lossless Editing & Constant-RAM Streaming Rewriting
+### HTML5 editing and streaming rewrites
 
-- **`HtmlEditor`** (`stury::formats::html::edit::HtmlEditor`): lossless CST editor for HTML5 preserving untouched markup, comments, attribute ordering, and whitespace (also integrated into `stury edit` across all 12 CST formats).
-- **`HtmlRewriter`** (`stury::ops::html_rewrite::HtmlRewriter`): constant-memory streaming HTML5 rewriter driven by CSS selectors with element mutation hooks (`remove`, `remove_and_keep_content`, `set_attribute`, `remove_attribute`, `set_inner_content`, `replace`, `before`, `after`, `prepend`, `append`, `set_tag_name`), exposed on the CLI as `stury rewrite --html` and in C as `stury_html_rewriter_*`.
+- **`HtmlEditor`** (`stury::formats::html::edit::HtmlEditor`): lossless CST editor for HTML5 that keeps untouched markup, comments, attribute order, and whitespace intact.
+- **`HtmlRewriter`** (`stury::ops::html_rewrite::HtmlRewriter`): constant-memory streaming HTML5 rewriter driven by CSS selectors (`remove`, `remove_and_keep_content`, `set_attribute`, `remove_attribute`, `set_inner_content`, `replace`, `before`, `after`, `prepend`, `append`, `set_tag_name`). Exposed on the CLI as `stury rewrite --html` and in C as `stury_html_rewriter_*`.
 
-## Semantic Diff, Patch & 3-Way Merge
+## Semantic diff, patch, and 3-way merge
 
 ```rust
 use stury::{
@@ -152,7 +155,7 @@ let rfc6902_json = d.to_json_patch()?;
 // Apply RFC 6902 ops losslessly onto a CST-backed document
 let patched = patch(br#"{"a":1,"b":"hi"}"#, FormatId::Json, &d.ops, EditOptions::default())?;
 
-// Guarded 3-way semantic merge preserving comments
+// 3-way semantic merge keeping comments intact
 let base   = b"// cfg\n{\n  \"a\": 1,\n  \"b\": 2\n}\n";
 let ours   = b"// cfg\n{\n  \"a\": 10,\n  \"b\": 2\n}\n";
 let theirs = b"// cfg\n{\n  \"a\": 1,\n  \"b\": 20\n}\n";
@@ -170,9 +173,9 @@ match merge(base, ours, theirs, FormatId::Jsonc, &MergeOptions::default())? {
 
 ## Querying with `QueryEngine`
 
-`QueryEngine` runs `sq`, `SQL`, `jq`, `JSONPath`, `XPath`, `CSS`, and `~peg` queries over any `TableSource` (`CsvTableSource`, `ParquetTableSource`, `ArrowTableSource`, `NdjsonTableSource`, `StyTableSource`, `SheetTableSource`, `BatchTableSource`, `UnionTableSource`, or `.dbsty/` tables) or structured values.
+`QueryEngine` runs `sq`, SQL, `jq`, JSONPath, XPath, CSS, and `~peg` queries over any `TableSource` (`CsvTableSource`, `ParquetTableSource`, `ArrowTableSource`, `NdjsonTableSource`, `StyTableSource`, `SheetTableSource`, `BatchTableSource`, `UnionTableSource`, or `.dbsty/` tables) or structured `ScalarValue`s.
 
-### SQL over Columnar Formats
+### SQL over tabular formats
 
 ```rust
 use std::sync::Arc;
@@ -194,15 +197,15 @@ assert_eq!(
 # Ok::<(), stury::ops::query::QueryError>(())
 ```
 
-For multi-core execution, supply a `stury::host::ThreadPoolExecutor` and a `CancelToken` (such as `NeverCancel` or `AtomicCancelToken`) to `query_sql` / `SqRunOptions::with_executor`.
+For multi-core execution, pass a `stury::host::ThreadPoolExecutor` and a `CancelToken` (`NeverCancel` or `AtomicCancelToken`) to `query_sql` or `SqRunOptions::with_executor`.
 
-### `sq` & `jq` Queries
+### `sq` and `jq` queries
 
 ```rust
 use stury::model::columnar::ScalarValue;
 use stury::ops::query::{QueryEngine, SqRunOptions};
 
-// sq over structured ScalarValue
+// sq over a structured ScalarValue
 let doc = ScalarValue::Struct(vec![
     ("user".into(), ScalarValue::Utf8("ada".into())),
     ("active".into(), ScalarValue::Bool(true)),
@@ -221,13 +224,13 @@ assert!(jq_out.error.is_none());
 # Ok::<(), stury::Error>(())
 ```
 
-## Typed Struct Codecs (`derive`, `TapeDecode`/`TapeEncode`, and `serde`)
+## Typed struct codecs (`derive` vs `serde`)
 
-### Zero-`syn` `#[derive(SturyDecode, SturyEncode, SturyModel)]`
+Choose between three options depending on your constraints:
 
-Enable `features = ["derive"]` to derive:
-- **`SturyDecode` / `SturyEncode`** for single-pass JSON decoding and encoding directly over `JsonCursor` / `JsonEncoder` with zero DOM allocation and zero `syn`/`quote` compile-time dependency.
-- **`SturyModel`** (plus cross-format **`TapeDecode` / `TapeEncode`**) to decode and encode Rust structs and enums directly across **every** format via `TreeTape` (YAML, TOML, XML, HCL, CBOR, MessagePack, INI, Dotenv, `.properties`, Lua, JSON/JSONC/JSON5):
+- **`#[derive(SturyDecode, SturyEncode)]`** (`features = ["derive"]`): fastest option for JSON. Decodes and encodes in one pass over `JsonCursor` / `JsonEncoder` with no intermediate DOM and no `syn`/`quote` build dependency.
+- **`#[derive(SturyModel)]`** (plus `TapeDecode` / `TapeEncode`, `features = ["derive"]`): decodes and encodes Rust structs and enums across every tree format (`TreeTape`: YAML, TOML, XML, HCL, CBOR, MessagePack, INI, Dotenv, `.properties`, Lua, JSON/JSONC/JSON5).
+- **`stury::serde_bridge`** (`features = ["serde", "fmt-json"]`): works with existing `#[derive(serde::Deserialize, serde::Serialize)]` types (`from_json_slice`, `to_json_vec`, `from_tape`, `TapeDeserializer`) without building a `serde_json::Value` tree. `serde` is never pulled in unless you opt into this feature.
 
 ```rust
 use stury::{SturyDecode, SturyEncode, SturyModel, from_json_slice, to_json_vec};
@@ -249,13 +252,9 @@ assert_eq!(encoded, br#"{"id":7,"name":"ada","active":false}"#);
 # Ok::<(), stury::model::ParseError>(())
 ```
 
-### Opt-In `serde` Bridge
+## Schema validation (`SchemaDoc`)
 
-Enable `features = ["serde", "fmt-json"]` to use `stury::serde_bridge` (`from_json_slice`, `to_json_vec`, `from_tape`, `TapeDeserializer`) with existing `#[derive(serde::Deserialize, serde::Serialize)]` types without building an intermediate JSON DOM.
-
-## Schema Engine (`SchemaDoc`)
-
-Compile JSON Schema (**100.0% required across all 5 drafts**: Draft-04, Draft-06, Draft-07, Draft 2019-09, Draft 2020-12), SQL DDL, W3C XSD 1.0, XML DTD (`load_dtd_schema` / `parse_dtd` / `validate_xml_internal_dtd` / `extract_internal_dtd_subset`), or `.sty` metadata into a single frozen `SchemaDoc` arena:
+Compile JSON Schema (Draft-04, Draft-06, Draft-07, Draft 2019-09, Draft 2020-12), SQL DDL, W3C XSD 1.0, XML DTD (`stury::ops::schema::{load_dtd_schema, parse_dtd, validate_xml_internal_dtd, extract_internal_dtd_subset}`), or `.sty` metadata into a read-only `SchemaDoc`:
 
 ```rust
 use stury::{
@@ -285,11 +284,13 @@ assert!(report.valid);
 # Ok::<(), stury::Error>(())
 ```
 
-External `$ref` / `xs:include` / `xs:import` lookups are strictly offline by default; supply a `MapResolver` or custom `SchemaResolver` to map URIs locally. For schema inference, subsumption, evolution impact, migration planning, and codegen, see [Schema Conformance](schema-conformance.md).
+External `$ref`, `xs:include`, and `xs:import` lookups are offline by default (`EmptyResolver`). Supply a `MapResolver` or custom `SchemaResolver` to map local URIs. See [Schema engine and conformance](schema-conformance.md) for inference, breaking-change analysis, migration planning, and codegen.
 
-## Embedded `.dbsty/` Database (`DbEngine`)
+## Embedded `.dbsty/` database (`DbEngine`)
 
-Open or create a crash-safe, ACID/MVCC `.dbsty/` directory database via an explicit `StoreVfs` (e.g., `OsStoreVfs` under `std`):
+> **Experimental:** The `.dbsty/` wire format is not frozen prior to `1.0.0`. See [STABILITY.md](../STABILITY.md).
+
+Open or create a single-writer ACID/MVCC `.dbsty/` directory database by passing an explicit `StoreVfs` (such as `OsStoreVfs` under `std`):
 
 ```rust
 use std::path::PathBuf;
@@ -316,7 +317,7 @@ wtx.create_table(
 wtx.put("users", vec![ScalarValue::Int64(1), ScalarValue::Utf8("ada".into())])?;
 wtx.commit()?;
 
-// Query directly with SQL pushdown over MVCC snapshots
+// Query directly with SQL over MVCC snapshots
 let engine = attach_db_tables(QueryEngine::new(), Arc::clone(&db))?;
 let res = engine.query_sql_serial("SELECT id, name FROM users WHERE id = 1")?;
 assert_eq!(res.rows().len(), 1);
@@ -324,12 +325,13 @@ db.close()?;
 # Ok::<(), stury::Error>(())
 ```
 
-See [Native Formats & Storage](native.md) for `.sty` container options, `.dbsty/` durability/compaction, secondary B+Tree indexes, and `.sidx` BM25F/trigram full-text search.
+See [Native storage formats](native.md) for `.sty` options, `.dbsty/` durability and compaction, secondary B+Tree indexes, and `.sidx` full-text search.
 
-## See Also
+## See also
 
+- [Task-oriented CLI guides](guides/README.md)
 - [Architecture](architecture.md)
-- [C API Reference](capi.md)
-- [Native Formats & Storage](native.md)
-- [Schema Conformance](schema-conformance.md)
-- [Stury Query (`sq`) Reference](sq/README.md)
+- [C API reference](capi.md)
+- [Native storage formats](native.md)
+- [Schema engine and conformance](schema-conformance.md)
+- [Stury Query (`sq`) reference](sq/README.md)

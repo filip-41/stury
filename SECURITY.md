@@ -1,6 +1,6 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Supported versions
 
 Security fixes ship on the latest `0.6.x` release line.
 
@@ -9,7 +9,7 @@ Security fixes ship on the latest `0.6.x` release line.
 | `0.6.x` (latest) | Yes |
 | `< 0.6` (0.x Odin line) | No |
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
 Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/filip-41/stury/security/advisories/new) on `filip-41/stury`. Do not open a public issue for an unpatched vulnerability.
 
@@ -20,32 +20,33 @@ Include where possible:
 - Minimal reproducer input (or crash / Miri / ASan trace)
 - Expected versus actual behavior
 
-## Threat Model & Hardening
+## Safety model and hardening
 
-`stury` is designed to process untrusted documents, archives, queries, and schemas safely without ambient network access, stack overflows, or unbounded resource amplification.
+`stury` handles untrusted documents, archives, queries, and schemas without ambient network access, recursive stack overflows, or unbounded resource expansion.
 
-### Memory Safety & `unsafe` Isolation
+### Memory safety and `unsafe` isolation
 
-- **Core `#![forbid(unsafe_code)]`:** Format parsers/writers, lossless CST editing, diff/merge, query frontends, schema validation/subsumption/codegen, `.sty`, `.dbsty/`, `api`, and `serde_bridge` forbid `unsafe` at compile time.
-- **Audited `unsafe` boundaries:** `unsafe` is confined to SIMD kernels (`src/kern`), narrow host concurrency primitives, and the C/Python FFI crates (`bindings/`). Workspace lints enforce `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`.
-- **Verification:** `make miri` runs under `-Zmiri-strict-provenance -Zmiri-tree-borrows`, `make asan` runs AddressSanitizer across unit, integration, and `.dbsty/` DST suites, and 24 libFuzzer targets hammer parsers, writers, CST editing, compression, `.sty`, `.dbsty/`, and schemas.
-- **FFI panic & poison barriers (`bindings/c`):** Every `extern "C"` entrypoint wraps execution in `ffi_guard!` (`std::panic::catch_unwind`), converting any unexpected panic into `STURY_ERR_PANIC` and poisoning mutable handles (`STURY_ERR_POISONED`) so torn state can never be observed.
+- **Core `#![forbid(unsafe_code)]`:** Format parsers and writers (18 of 20 format families), lossless CST editing, diff and merge, query frontends, schema validation/subsumption/codegen, `.sty`, `.dbsty/`, `api`, and `serde_bridge` forbid `unsafe` at compile time.
+- **Audited `unsafe` boundaries:** `unsafe` is limited to SIMD kernels (`src/kern`), hot JSON/columnar/compression internals, host concurrency primitives, and the C/Python FFI crates (`bindings/`). Workspace lints deny `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`.
+- **Verification:** `make miri` runs under `-Zmiri-strict-provenance -Zmiri-tree-borrows`, `make asan` runs AddressSanitizer across unit, integration, and `.dbsty/` simulation suites, and 24 libFuzzer targets fuzz parsers, writers, CST editing, compression, `.sty`, `.dbsty/`, and schemas.
+- **FFI panic and poison barriers (`bindings/c`):** Every `extern "C"` entrypoint wraps Rust code in `std::panic::catch_unwind`, returning `STURY_ERR_PANIC` on panic and poisoning mutable handles (`STURY_ERR_POISONED`) so torn state cannot be observed.
 
-### Input Budgets & Anti-Amplification Controls
+### Input budgets and anti-amplification controls
 
-- **Structural & execution limits:** Parsers and query engines enforce explicit depth (`max_depth`), node (`max_nodes`), step (`max_steps`), call-depth (`max_call_depth`), and memory (`max_memory` / dynamic `BudgetPool`) ceilings. The `jq`/`sq` bytecode VM (`JqVm`) and XML parser execute iteratively to prevent call-stack exhaustion.
-- **Decompression & expansion caps:** Block decompression (`.sty`, Parquet, Arrow, gzip/zstd/LZ4/Snappy, `.xlsx`/`.ods` ZIP members, `.dbsty/` WAL/VLog) enforces explicit uncompressed ceilings and ratio caps (e.g. `MAX_DECOMP_RATIO = 256` with `MIN_DECOMP_ALLOWANCE = 64 KiB` in `.sty`), rejecting decompression bombs before allocation. YAML alias and XML internal entity expansions enforce cumulative byte budgets.
-- **Fallible allocation & `wasm32` safety:** Binary container readers (`.sty`, `.dbsty/`, Parquet, Arrow, CBOR, MessagePack) use checked arithmetic and `try_reserve_exact` on untrusted lengths before allocating, preventing OOM panics from forged headers.
-- **Zero-panic checksum verification:** `.sty` headers/pages/footers/trailers/CST slabs and `.dbsty/` superblocks/WAL/VLog/B+Tree/MANIFEST/`.sidx` frames verify masked Castagnoli CRC32C checksums and reject non-zero reserved fields.
+- **Structural and execution limits:** Parsers and query engines enforce explicit depth (`max_depth`), node (`max_nodes`), step (`max_steps`), call-depth (`max_call_depth`), and memory (`max_memory` / `BudgetPool`) ceilings. The `jq`/`sq` bytecode VM and XML parser run iteratively to prevent call-stack exhaustion.
+- **Decompression and expansion caps:** Block decompression (`.sty`, Parquet, Arrow, gzip/zstd/LZ4/Snappy/bzip2/xz, `.xlsx`/`.ods` ZIP members, `.dbsty/` WAL/VLog) enforces explicit uncompressed byte limits and ratio caps (such as `MAX_DECOMP_RATIO = 256` with `MIN_DECOMP_ALLOWANCE = 64 KiB` in `.sty`) so decompression bombs fail before allocating. YAML alias and XML internal entity expansions enforce cumulative byte budgets.
+- **Fallible allocation and `wasm32` safety:** Binary container readers (`.sty`, `.dbsty/`, Parquet, Arrow, CBOR, MessagePack) use checked arithmetic and `try_reserve_exact` on untrusted lengths before allocating, preventing OOM panics on forged headers.
+- **Checksum verification:** `.sty` headers, pages, footers, trailers, and CST slabs, along with `.dbsty/` superblocks, WAL, VLog, B+Tree, MANIFEST, and `.sidx` frames, verify masked Castagnoli CRC32C checksums and reject non-zero reserved bytes.
 
-### Offline Resolution & Filesystem Jailing
+### Offline resolution and filesystem jailing
 
-- **No XXE or network fetches:** XML parsing never resolves external entities or external DTD URIs. Schema compilation (`SchemaResolver`) defaults to `EmptyResolver` (strictly offline); local URIs require explicit mapping and enforce cycle detection (`SchemaError::CyclicInclude`).
-- **Root-jailed `stury.toml`:** Project configuration enforces a 16 MiB file cap (`MAX_CONFIG_BYTES`), strict key validation, and directory-scoped rule resolution without executing arbitrary code.
-- **Root-jailed XInclude (`--xinclude`):** Disabled by default. When enabled, URI schemes (`http:`, `file:`, `://`) are rejected, included paths are validated both lexically and after symlink canonicalization against the base root directory (`--xinclude-base`), cycles are rejected, `<xi:fallback>` applies only to missing contained files, and depth (`32`), include count (`256`), and total byte (`16 MiB`, clamped by `--max-memory`) limits apply.
-- **Explicit host capabilities:** Library modules have zero ambient `std::fs`, `std::net`, `std::env`, or `std::process` access (enforced by `tests/it/layers.rs`); all I/O flows through caller-injected `stury::host` traits.
+- **No XXE or network fetches:** XML parsing never fetches external entities or external DTD URIs. Schema compilation (`SchemaResolver`) defaults to `EmptyResolver` (offline); local URIs require explicit mapping and reject cycles (`SchemaError::CyclicInclude`).
+- **Root-jailed `stury.toml`:** Auto-discovered project configs enforce a 16 MiB file cap (`MAX_CONFIG_BYTES`), reject unknown keys, and jail referenced paths to the config root directory.
+- **Root-jailed MCP file paths (`stury mcp`):** File parameters (`path`, `old_path`, `new_path`, `base_path`, `ours_path`, `theirs_path`, `schema_path`) are confined to `--baseline-root` (default: cwd), reject lexical traversal and symlink escapes, and block sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.git`).
+- **Root-jailed XInclude (`--xinclude`):** Disabled by default. When enabled, URI schemes (`http:`, `file:`, `://`) are rejected, included paths are checked both lexically and after symlink resolution against `--xinclude-base`, cycles fail, `<xi:fallback>` applies only to missing files inside the root, and depth (`32`), include count (`256`), and total byte (`16 MiB`, clamped by `--max-memory`) limits apply.
+- **Explicit host capabilities:** Library modules have no ambient `std::fs`, `std::net`, `std::env`, or `std::process` access (enforced by `tests/it/layers.rs`); callers inject all I/O through `stury::host`.
 
-## Release Verification
+## Release verification
 
 Official GitHub Release archives (`linux-x86_64`, `linux-aarch64`, `linux-x86_64-musl`, `linux-aarch64-musl`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`) ship with `.sha256` checksums and GitHub Artifact Attestations:
 

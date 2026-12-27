@@ -36,8 +36,7 @@ jobs:
       - name: Dry-run package stury-derive and stury
         run: |
           set -euo pipefail
-          cargo publish --dry-run --locked -p stury-derive
-          cargo package --locked --allow-dirty -p stury --no-verify
+          cargo publish --dry-run --locked -p stury-derive -p stury
 
   crates:
     needs: crates-dry-run
@@ -60,10 +59,28 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
-          cargo publish --locked -p stury-derive
-          # Allow crates.io sparse index propagation before publishing the dependent root crate.
-          sleep 30
-          cargo publish --locked -p stury
+          ver=$(python3 -c 'import re; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", open("Cargo.toml").read(), re.M).group(1))')
+          crate_has_version() {
+            curl -fsS -A "stury-release-ci" "https://crates.io/api/v1/crates/$1/$2" >/dev/null 2>&1
+          }
+          if crate_has_version stury-derive "$ver"; then
+            echo "stury-derive ${ver} already published on crates.io; skipping"
+          else
+            cargo publish --locked -p stury-derive
+            for _ in $(seq 1 24); do
+              if crate_has_version stury-derive "$ver"; then
+                break
+              fi
+              sleep 5
+            done
+            # Extra grace period for crates.io sparse index propagation.
+            sleep 15
+          fi
+          if crate_has_version stury "$ver"; then
+            echo "stury ${ver} already published on crates.io; skipping"
+          else
+            cargo publish --locked -p stury
+          fi
 
   pypi:
     if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
@@ -159,7 +176,8 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm stury:smoke --version | grep -q '^stury '
-          [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke 'input.a')" = "2" ]
+          [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke '.a')" = "2" ]
+          [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke --sq 'input.a')" = "2" ]
           [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke --jq '.a')" = "2" ]
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3

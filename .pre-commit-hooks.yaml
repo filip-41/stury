@@ -12,7 +12,7 @@
 
 - id: stury-fmt
   name: Format structured data with stury
-  description: Verify canonical formatting of structured data files with stury fmt --check (pass -i in args to rewrite in place).
+  description: Verify canonical formatting of structured data files with stury fmt --check (override entry to 'stury fmt -i' to rewrite in place).
   entry: stury fmt --check
   language: rust
   types: [file]
@@ -54,7 +54,7 @@
 
 - id: stury-fmt-system
   name: Format structured data with stury (system)
-  description: Verify canonical formatting of structured data files using a pre-installed stury binary.
+  description: Verify canonical formatting of structured data files using a pre-installed stury binary (override entry to 'stury fmt -i' to rewrite in place).
   entry: stury fmt --check
   language: system
   types: [file]

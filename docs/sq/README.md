@@ -1,14 +1,14 @@
-# Stury Query (`sq`) Reference
+# Stury Query (`sq`) reference
 
-`sq` is `stury`'s default query, declarative validation (`shape` + `check`), and lossless document-update (`update { ... }` / `doc update { ... }`) language.
+`sq` is `stury`'s language for querying structured data, writing declarative checks (`shape` and `check`), and making lossless document updates (`update { ... }` and `doc update { ... }`). Pass `--sq` on the CLI, load a `.sq` file with `-f`, or set `query_lang = "sq"` under `[defaults]` in `stury.toml` to make it your default.
 
-Every `sq` program runs on `stury`'s unified execution engine:
+How `sq` executes your query depends on the input:
 
-- **Vectorized relational fast path:** Eligible `for` / `group` / `join` / `over (...)` / `order by` / `limit` queries over tabular sources (CSV, Parquet, Arrow, NDJSON, `.sty`, `.dbsty/`, spreadsheets) execute directly on `stury`'s parallel columnar morsel engine.
-- **Iterative bytecode VM:** Dynamic tree expressions, closures, bounded recursion, pattern matching, `~peg` grammars, `check` rules, and `update` intent collection execute iteratively with explicit step (`10_000_000`), call-depth (`256`), and memory (`64 MiB`) budgets.
-- **Lossless CST updates:** `update { ... }` and `doc update { ... }` collect snapshot intents, check for conflicting writes, and splice only the modified byte spans so untouched formatting and comments stay byte-for-byte intact.
+- On tabular data (CSV, Parquet, Arrow, NDJSON, `.sty`, `.dbsty/`, spreadsheets), eligible `for`, `group`, `join`, `over (...)`, `order by`, and `limit` queries run directly on `stury`'s parallel columnar engine.
+- On nested documents, closures, recursion, pattern matching, `~peg` grammars, `check` rules, and `update` blocks, `sq` runs on an iterative bytecode VM with step (`10_000_000`), call-depth (`256`), and memory (`64 MiB`) limits.
+- In update mode, `update { ... }` checks for conflicting edits and rewrites only the changed byte spans, keeping untouched comments and formatting intact.
 
-## Quick Tour
+## Quick tour
 
 ```sq
 # Querying and transforming structured data
@@ -20,7 +20,7 @@ for item in input.orders where item.total >= 100 {
 ```
 
 ```sq
-# Grouping and analytical windows
+# Grouping and aggregating across a stream
 group r in inputs by region = r.region into rows {
   let rev = sum(rows[*].amount)
   order by rev desc
@@ -29,7 +29,7 @@ group r in inputs by region = r.region into rows {
 ```
 
 ```sq
-# Lossless document update preserving comments & formatting
+# Lossless document update keeping comments and formatting intact
 update {
   set input.server.port = 9090
   insert tls = true after input.server.port
@@ -37,27 +37,27 @@ update {
 }
 ```
 
-## Documentation Guide
+## Documentation map
 
-### Tutorials & Migration
+### Tutorials and migration
 
-- [Getting Started with `sq`](getting-started.md) — 5-minute hands-on tour across JSON, YAML, TOML, XML, CSV, and NDJSON
-- [Coming from `jq` and `SQL`](coming-from-jq-sql.md) — side-by-side cheat-sheets and semantic differences
+- [Getting started with `sq`](getting-started.md): Five-minute hands-on tour across JSON, YAML, TOML, XML, CSV, and NDJSON.
+- [Coming from `jq` and `SQL`](coming-from-jq-sql.md): Side-by-side cheat sheets and key differences.
 
-### Language Reference
+### Language reference
 
-- [Expressions, Types, Operator Precedence, Closures, Modules & Embeds](expressions.md)
-- [Queries, Joins, Grouping (`rollup`/`cube`/`grouping_sets`) & Windows (`over`)](queries-and-joins.md)
-- [Patterns and Universal Search (`match`, `matches`, `search`, `~r`, `~g`, `~p`, `raw`/`text`/`loc`)](patterns-and-search.md)
+- [Expressions, types, precedence, closures, modules, and embeds](expressions.md)
+- [Queries, joins, grouping (`rollup`/`cube`/`grouping_sets`), and windows (`over`)](queries-and-joins.md)
+- [Patterns and universal search (`match`, `matches`, `search`, `~r`, `~g`, `~p`, `raw`/`text`/`loc`)](patterns-and-search.md)
 - [Parsing Expression Grammars (`~peg{ ... }`)](peg.md)
-- [Structural Shapes & Declarative Validation (`shape` & `check`)](shapes-and-check.md)
-- [Lossless Document Updates (`update` / `doc update`) & Semantic Facts](update-and-facts.md)
-- [Standard Library & Builtin Functions](builtins.md)
+- [Structural shapes and declarative validation (`shape` and `check`)](shapes-and-check.md)
+- [Lossless document updates (`update` / `doc update`) and semantic facts](update-and-facts.md)
+- [Standard library and builtin functions](builtins.md)
 
-## Top-Level Execution Modes
+## Top-level execution modes
 
 A `.sq` file or inline expression runs in one of three modes:
 
-1. **Query:** Evaluates an expression and emits zero, one, or many values (top-level `absent` emits nothing).
-2. **Update:** Explicit `update { ... }` block, or unwrapped update verbs (`set`, `insert`, `drop`, `rename`) under `stury edit --sq`.
-3. **Check:** Explicit `check { ... }` block or shape-only program, or unwrapped `assert`/`warn`/`for`/boolean rules under `stury check --sq`.
+1. **Query:** Evaluates an expression and prints zero, one, or many values (top-level `absent` prints nothing).
+2. **Update:** An explicit `update { ... }` block, or bare update statements (`set`, `insert`, `drop`, `rename`) under `stury edit --sq`.
+3. **Check:** An explicit `check { ... }` block, a shape-only file, or bare `assert`/`warn`/`for`/boolean rules under `stury check --sq`.

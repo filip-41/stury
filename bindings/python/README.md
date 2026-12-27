@@ -1,27 +1,31 @@
 # stury for Python
 
-Free-threaded (`abi3-py39`, `cp313t`, `cp314t`) PyO3 bindings for the [`stury`](https://github.com/filip-41/stury) multi-format data engine, lossless CST editor, schema compiler, embedded `.dbsty/` ACID/MVCC database, and zero-copy Apache Arrow PyCapsule interface.
+Free-threaded (`abi3-py39`, `cp313t`, `cp314t`) PyO3 bindings for [`stury`](https://github.com/filip-41/stury): multi-format querying, lossless config editing, schema validation, experimental `.dbsty/` storage, and zero-copy Apache Arrow PyCapsule interop.
 
-- **Zero runtime dependencies** — Apache Arrow interop uses the [Arrow PyCapsule Interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html) (`__arrow_c_stream__`, `__arrow_c_array__`, `__arrow_c_schema__`) directly, working seamlessly with PyArrow, Polars, DuckDB, and Pandas without requiring `pyarrow` at import time.
-- **20+ formats** — JSON, JSONC, JSON5, NDJSON, YAML, TOML, XML, HTML, CSV/TSV, Parquet, Arrow IPC, CBOR, MessagePack, INI, `.env`, HCL2, `.properties`, Lua, XLSX, ODS, and `.sty`.
-- **7 query languages** — `sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`.
+- **No runtime dependencies:** Arrow interop implements the [Arrow PyCapsule Interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html) (`__arrow_c_stream__`, `__arrow_c_array__`, `__arrow_c_schema__`), so `stury` works directly with PyArrow, Polars, DuckDB, and Pandas without requiring `pyarrow` to be installed.
+- **20+ formats:** JSON, JSONC, JSON5, NDJSON, YAML, TOML, XML, HTML, CSV/TSV, Parquet, Arrow IPC, CBOR, MessagePack, INI, `.env`, HCL2, `.properties`, Lua, XLSX, ODS, and `.sty`.
+- **7 query languages:** `sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, and `peg`.
+
+For a longer walkthrough covering Arrow streams, editing, schemas, and `.dbsty/`, see [Using stury in Python](https://github.com/filip-41/stury/blob/main/docs/guides/python-and-arrow.md).
 
 ## Installation
 
 ```sh
 pip install stury
+# or:
+uv pip install stury
 ```
 
-Or build from source in a virtual environment with `maturin`:
+To build from source in a virtual environment with `maturin`:
 
 ```sh
 pip install "maturin>=1.7,<2.0"
 maturin develop --release --manifest-path bindings/python/Cargo.toml
 ```
 
-## Quick Start
+## Quick start
 
-### Querying Across Formats & Languages
+### Querying across formats and languages
 
 ```python
 import stury
@@ -40,7 +44,7 @@ stury.query(
 # [{"team": "a", "total": 25}, {"team": "b", "total": 25}]
 ```
 
-### Zero-Copy Arrow PyCapsule Interop (PyArrow, Polars, DuckDB)
+### Zero-copy Arrow PyCapsule interop
 
 ```python
 import duckdb
@@ -51,7 +55,7 @@ import stury
 csv = b"k,v,label\n1,10.5,alpha\n2,20.25,beta\n3,30.0,gamma\n"
 sql = "SELECT k, v, label FROM input WHERE k >= 2 ORDER BY k"
 
-# Export directly to PyArrow, Polars, or DuckDB with zero copies
+# Export directly to PyArrow, Polars, or DuckDB without copying buffers
 pa_table = pa.table(stury.query_arrow(csv, sql, lang="sql", format="csv"))
 pl_df = pl.DataFrame(stury.query_arrow(csv, sql, lang="sql", format="csv"))
 ddb_rows = duckdb.from_arrow(stury.query_arrow(csv, sql, lang="sql", format="csv")).fetchall()
@@ -61,7 +65,7 @@ st_tbl = stury.from_arrow(pl_df)
 parquet_bytes = st_tbl.to_bytes("parquet")
 ```
 
-### Lossless CST Editing
+### Lossless config editing
 
 ```python
 import stury
@@ -78,7 +82,7 @@ with stury.open_edit(doc, format="jsonc") as sess:
     updated = sess.commit().decode("utf-8")
 ```
 
-### Schema Validation & Embedded `.dbsty/` Database
+### Schema validation and `.dbsty/` storage
 
 ```python
 import stury
@@ -94,12 +98,12 @@ with stury.open_db("metrics.dbsty", create=True) as db:
         ])
         w.put("users", {"id": 1, "name": "alice"})
 
-    # Zero-copy Arrow SQL query over MVCC snapshot
+    # Zero-copy Arrow SQL query over an MVCC snapshot
     stream = db.query_arrow("SELECT id, name FROM users ORDER BY id")
     print(stream.read_all().to_pydict())
 ```
 
-## Running Tests
+## Running tests
 
 ```sh
 pytest -v bindings/python/tests/test_stury.py
@@ -107,4 +111,4 @@ pytest -v bindings/python/tests/test_stury.py
 
 ## License
 
-MIT — see [LICENSE](https://github.com/filip-41/stury/blob/main/LICENSE).
+MIT. See [LICENSE](https://github.com/filip-41/stury/blob/main/LICENSE).

@@ -1,8 +1,8 @@
-# Queries, Joins, Grouping & Windows
+# Queries, joins, grouping, and windows
 
-`sq` provides composable relational query blocks (`for`, `group`, joins, and declarative `over (...)` windows) that execute directly on `stury`'s vectorized push morsel engine when operating on tabular sources, and fall back seamlessly to the iterative VM for arbitrary nested JSON/YAML/XML trees.
+`sq` supports relational queries (`for`, `group`, joins, and `over (...)` window functions) directly in the language. On tabular sources (CSV, Parquet, Arrow, NDJSON, `.sty`, `.dbsty/`, spreadsheets), eligible queries run on `stury`'s parallel columnar engine. On nested JSON, YAML, or XML trees, they run on the iterative VM without changing syntax.
 
-## `for` Blocks
+## `for` blocks
 
 ```sq
 for pat in source [where cond] {
@@ -16,22 +16,22 @@ for pat in source [where cond] {
 }
 ```
 
-- `where` may appear in the header (`for r in input where r.active`) and/or inside the body after `let` or `join` clauses.
-- `order by` supports multiple keys, `asc`/`desc`, and explicit `nulls first` / `nulls last`.
-- `limit` + `order by` lowers to dynamic vectorized `TopK` pushdown on tabular sources.
-- `yield` may emit a structured object (`yield { id: r.id, total: r.total }`) or a bare scalar (`yield r.id`).
+- `where` can go in the header (`for r in input where r.active`) and/or inside the body after `let` or `join` clauses.
+- `order by` accepts multiple sort keys, `asc`/`desc`, and `nulls first` / `nulls last`.
+- `order by` paired with `limit` runs as a bounded top-K pass on tabular sources instead of sorting the entire input.
+- `yield` can emit an object (`yield { id: r.id, total: r.total }`) or a scalar (`yield r.id`).
 
 ## Joins
 
-Six join kinds are supported directly inside `for` blocks:
+Six join keywords work inside `for` blocks:
 
-| Keyword | Semantics |
+| Keyword | Behavior |
 | --- | --- |
 | `join` | Inner join |
-| `left_join` | Left outer join (unmatched right binding is `absent`/`null`) |
-| `right_join` | Right outer join (unmatched left binding is `absent`/`null`) |
+| `left_join` | Left outer join (unmatched right side is `absent`/`null`) |
+| `right_join` | Right outer join (unmatched left side is `absent`/`null`) |
 | `full_join` | Full outer join |
-| `semi_join` | Left semi join (keep left rows with at least one match) |
+| `semi_join` | Left semi join (keep left rows that match at least one right row) |
 | `anti_join` | Left anti join (keep left rows with no match) |
 
 ```sq
@@ -47,7 +47,7 @@ for o in input {
 
 ## Grouping (`group`, `rollup`, `cube`, `grouping_sets`)
 
-`group` partitions an input sequence into groups bound to `into <name>` (a `Sequence` of rows in that group):
+`group` splits an input sequence into buckets bound to `into <name>` (a `Sequence` of the rows in each group):
 
 ```sq
 group r in input by dept = r.dept, role = r.role into rows {
@@ -62,17 +62,17 @@ group r in input by dept = r.dept, role = r.role into rows {
 }
 ```
 
-### Multi-Dimensional Grouping Extensions
+### Multi-dimensional grouping
 
-`group` natively supports SQL-style OLAP grouping sets (capped at `MAX_CUBE_KEYS = 12` for `cube` to prevent combinatorial blowup):
+`group` supports SQL-style `rollup`, `cube` (capped at 12 keys to prevent combinatorial blowup), and `grouping_sets`:
 
 ```sq
-# Hierarchical subtotals + grand total
+# Hierarchical subtotals plus a grand total
 group r in input by rollup(region = r.region, country = r.country) into rows {
   yield { region, country, total: sum(rows[*].sales) }
 }
 
-# Full power-set cross-tabulation
+# All combinations of region and tier
 group r in input by cube(region = r.region, tier = r.tier) into rows {
   yield { region, tier, n: count(rows) }
 }
@@ -83,9 +83,9 @@ group r in input by grouping_sets((region = r.region), (tier = r.tier), ()) into
 }
 ```
 
-## Declarative Windows (`over (...)`)
+## Window functions (`over (...)`)
 
-Analytical window functions use declarative SQL-style `over (...)` clauses directly inside `yield` / `let` expressions in `for` blocks:
+Use SQL-style `over (...)` clauses inside `yield` or `let` expressions in `for` blocks:
 
 ```sq
 for r in input {
@@ -104,24 +104,24 @@ for r in input {
 }
 ```
 
-### Supported Window Functions
+### Supported window functions
 
-- **Ranking & distribution:** `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`
+- **Ranking and distribution:** `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`
 - **Aggregates:** `count()`, `count(x)`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`
-- **Value navigation:** `first_value(x)`, `last_value(x)`, `nth_value(x, n)`, `lag(x[, offset[, default]])`, `lead(x[, offset[, default]])`
+- **Row navigation:** `first_value(x)`, `last_value(x)`, `nth_value(x, n)`, `lag(x[, offset[, default]])`, `lead(x[, offset[, default]])`
 
-### Window Modifiers & Frames
+### Window modifiers and frames
 
-- **Null treatment:** `ignore nulls` / `respect nulls`
-- **Frame units:** `rows`, `range`, `groups`
-- **Frame bounds:** `unbounded preceding`, `<N> preceding`, `current row`, `<N> following`, `unbounded following` (both single-bound and `between <start> and <end>`)
+- **Null handling:** `ignore nulls` or `respect nulls`
+- **Frame units:** `rows`, `range`, or `groups`
+- **Frame bounds:** `unbounded preceding`, `<N> preceding`, `current row`, `<N> following`, `unbounded following` (single bound or `between <start> and <end>`)
 - **Frame exclusion:** `exclude current row`, `exclude group`, `exclude ties`, `exclude no others`
 
-On columnar tabular sources, `stury` coalesces compatible window specifications and executes sliding aggregates in `O(P log P)` using segment trees.
+On tabular sources, compatible window specs are grouped together and sliding aggregates run in `O(P log P)` using segment trees.
 
-## Streaming Multi-Document `inputs`
+## Streaming multi-document `inputs`
 
-When processing multi-document streams (NDJSON, RFC 7464, multi-doc YAML, CBOR, MessagePack), `inputs` exposes the sequence directly without buffering all documents under `-s`:
+For multi-document formats (NDJSON, RFC 7464 JSON-seq, multi-doc YAML, CBOR, MessagePack), `inputs` streams all records directly without needing `-s`:
 
 ```sq
 for doc in inputs where doc.level == "ERROR" {

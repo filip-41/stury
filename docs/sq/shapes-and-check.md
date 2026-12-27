@@ -1,23 +1,23 @@
-# Structural Shapes & Declarative Validation (`shape` & `check`)
+# Structural shapes and declarative validation (`shape` and `check`)
 
-`sq` supports lightweight structural typing (`shape`, `input:`, `source`) and declarative multi-rule validation (`check { ... }`) that emits structured findings (with path, source location, and severity) for both CLI reports (`--report json|sarif|github|gitlab|junit`) and library callers.
+`sq` lets you declare lightweight structural types (`shape`) and multi-rule validation blocks (`check { ... }`) that report every failure with its document path, source line/column, and severity. Findings work with all CLI CI reporters (`--report json|sarif|github|gitlab|junit`) and library callers.
 
-## Type Expressions
+## Type expressions
 
 | Syntax | Meaning |
 | --- | --- |
-| `bool`, `int`, `float`, `number`, `string`, `bytes`, `date`, `time`, `datetime` | Primitive scalar types |
+| `bool`, `int`, `float`, `number`, `string`, `bytes`, `date`, `time`, `datetime` | Scalar types |
 | `any`, `seq` | Dynamic value / sequence parameter |
-| `[T]` | Homogeneous list of `T` |
+| `[T]` | List of `T` |
 | `{T}` | String-keyed map with values of type `T` |
 | `{ a: int, b?: string }` / `{ a: int, ... }` | Inline closed or open (`...`) object type |
 | `T?` | Nullable `T` (`T` or `null`) |
 | `A \| B` | Union type |
-| `ShapeName` / `alias.ShapeName` | Reference to a named `shape` declaration (local or imported) |
+| `ShapeName` / `alias.ShapeName` | Reference to a named `shape` (local or imported) |
 
-## Structural `shape` Declarations
+## Structural `shape` declarations
 
-Declare reusable record contracts with `shape`. Shapes are **closed by default** (enabling compile-time field-typo checking with `did_you_mean` suggestions); append `...` to declare an open shape that permits extra keys:
+Define reusable object contracts with `shape`. Shapes are closed by default (extra keys are flagged, and typos in field names get `did_you_mean` suggestions at compile time). Append `...` to allow extra keys:
 
 ```sq
 shape Endpoint {
@@ -35,11 +35,11 @@ shape Config {
 input: Config
 ```
 
-When a program declares `shape` and `input:` with no query body, running in check mode validates the input document against the declared shape automatically.
+A program that only declares `shape` definitions and `input:` validates the document against that shape automatically in check mode (`stury check --sq`).
 
-## Declarative `check { ... }` Blocks
+## Declarative `check { ... }` blocks
 
-`check { ... }` runs all assertions and warnings against `input` and collects every finding rather than stopping at the first failure:
+`check { ... }` evaluates every `assert` and `warn` rule against `input` and reports all findings together instead of stopping at the first error:
 
 ```sq
 shape Deploy {
@@ -62,12 +62,12 @@ check {
 }
 ```
 
-### Statements Inside `check`
+### Statements inside `check`
 
 - `let pat[: Type] = expr`: Local helper bindings.
-- `where cond`: Guard skipping subsequent rules in the enclosing scope when false.
-- `assert [on view:] cond [else message]`: Records an error finding when `cond` is false; optional `on view:` pins the diagnostic location to a specific sub-node.
-- `warn [on view:] cond [else message]`: Records a warning finding when `cond` is false (non-fatal unless treated as strict by caller).
-- `for pat in source [where cond] { ... }`: Iterates rules over collections, preserving per-element paths and locations.
+- `where cond`: Skips the remaining rules in the current scope when false.
+- `assert [on view:] cond [else message]`: Emits an error when `cond` is false. Optional `on view:` pins the reported line, column, and path to a specific node.
+- `warn [on view:] cond [else message]`: Emits a warning when `cond` is false.
+- `for pat in source [where cond] { ... }`: Runs rules over each element while keeping per-element paths and locations.
 
-Under `stury check --sq`, a bare `assert`/`warn`/`for` sequence or plain boolean expression wraps automatically into `check { ... }`.
+Under `stury check --sq`, bare `assert`/`warn`/`for` statements or a plain boolean expression wrap automatically into `check { ... }`.

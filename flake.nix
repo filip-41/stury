@@ -57,7 +57,8 @@
               "stury ${version}"*) ;;
               *) echo "unexpected --version output: $ver_out" >&2; exit 1 ;;
             esac
-            test "$(printf '{"a":2}' | "$out/bin/stury" 'input.a')" = "2"
+            test "$(printf '{"a":2}' | "$out/bin/stury" '.a')" = "2"
+            test "$(printf '{"a":2}' | "$out/bin/stury" --sq 'input.a')" = "2"
             test "$(printf '{"a":2}' | "$out/bin/stury" --jq '.a')" = "2"
             runHook postInstallCheck
           '';

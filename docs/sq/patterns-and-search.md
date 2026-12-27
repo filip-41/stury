@@ -1,10 +1,10 @@
-# Patterns and Universal Search
+# Patterns and universal search
 
-`sq` uses one unified pattern grammar across `match`, `matches()`, `~p{ ... }` pattern literals, `for`/`join` destructuring, destructuring `let`, and universal `search(...)`.
+`sq` shares one pattern grammar across `match`, `matches()`, `~p{ ... }` literals, `for`/`join` destructuring, destructuring `let`, and `search(...)`.
 
 ---
 
-## Unified pattern grammar
+## Pattern grammar
 
 All pattern forms compile once with the program:
 
@@ -84,14 +84,14 @@ let core_shape = ~p{ team: "core", replicas: _ };
 
 ## Composable typed regex fragments
 
-Inside `~r/.../` literals, compile-time `let`-bound regex fragments can be spliced and optionally captured with type coercion — validated and expanded once at compile time with zero runtime template parsing:
+Inside `~r/.../` literals, compile-time `let`-bound regex fragments can be spliced and optionally captured with type coercion. Fragments expand once at compile time with no runtime template parsing:
 
 | Form | Expands to | Runtime capture value |
 | --- | --- | --- |
 | `%{frag}` | `(?:<expanded_frag>)` (non-capturing) | None |
 | `%{frag:name}` | `(?<name><expanded_frag>)` | `string` (or `null` in `captures` / `absent` in `match` if optional and unmatched) |
-| `%{frag:name:int}` | `(?<name><expanded_frag>)` | `int` (strict base-10 `i64`) |
-| `%{frag:name:float}` | `(?<name><expanded_frag>)` | `float` (finite IEEE 754 `f64`; `NaN`/`Inf` rejected) |
+| `%{frag:name:int}` | `(?<name><expanded_frag>)` | `int` (strict base-10 signed 64-bit integer) |
+| `%{frag:name:float}` | `(?<name><expanded_frag>)` | `float` (finite IEEE 754 float; `NaN`/`Inf` rejected) |
 | `%{frag:name:bool}` | `(?<name><expanded_frag>)` | `bool` (`true`/`false`, case-insensitive) |
 
 ### Rules and escaping
@@ -99,7 +99,7 @@ Inside `~r/.../` literals, compile-time `let`-bound regex fragments can be splic
 - **Compile-time resolution:** `frag` must resolve in lexical scope (`let` binding) to a compile-time `~r/.../` literal. Unknown names, non-regex bindings, and unknown type tags are compile errors.
 - **Transitive composition:** Fragments can reference earlier fragments (`a` → `b` → `c`), preserving flags and nested typed captures.
 - **Escaping:** Write `\%{` inside `~r/.../` to match literal `%{`. Bare `%` not followed by `{` (such as `~r/100%/`) passes through unchanged.
-- **Typed coercion on mismatch:** When a participating `:int`, `:float`, or `:bool` capture matches text that cannot parse as that type (or overflows `i64` / produces non-finite `f64`), the match is treated as non-matching — `match` falls through to the next arm, `matches()` returns `false`, and `search()` skips that match.
+- **Typed coercion on mismatch:** When a `:int`, `:float`, or `:bool` capture matches text that cannot parse as that type (or overflows a 64-bit integer / produces a non-finite float), the match fails cleanly. `match` falls through to the next arm, `matches()` returns `false`, and `search()` skips that hit.
 
 ### Examples
 
@@ -219,6 +219,6 @@ Three companion builtins bridge structured views, plain text, and source provena
 
 ## See also
 
-- [Parsing Expression Grammars (`~peg{ ... }`)](peg.md) — full PEG grammar cookbook and reference
-- [Expressions, Types, Closures, Modules & Embeds](expressions.md) — `sq` syntax, precedence, and `~lang{...}` embeds
-- [Standard Library & Builtin Functions](builtins.md) — `regex_match`, `regex_capture`, `regex_replace`, `matches`, `search`, `parse`, `raw`, `text`, and `loc`
+- [Parsing Expression Grammars (`~peg{ ... }`)](peg.md): PEG grammar cookbook and reference
+- [Expressions, types, precedence, closures, modules, and embeds](expressions.md): `sq` syntax, precedence, and `~lang{...}` embeds
+- [Standard library and builtin functions](builtins.md): `regex_match`, `regex_capture`, `regex_replace`, `matches`, `search`, `parse`, `raw`, `text`, and `loc`

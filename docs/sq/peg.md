@@ -4,7 +4,7 @@ Custom configs, diffs, and multi-line logs rarely fit JSON, YAML, or TOML, and r
 
 ```sh
 printf '# edge proxy\nserver {\n  listen 8080;\n  location /api {\n    proxy_pass http://backend:9000;\n    proxy_buffering off;\n  }\n}\n' \
-| stury -R -s --to yaml '
+| stury --sq -R -s --to yaml '
 let nginx = ~peg##{
   %skip     := ([ \t\r\n] / "#" [^\n]*)+
   file      <- @[ stmt* ] !.
@@ -30,7 +30,8 @@ let cfg = parse(input, nginx);
 ```
 
 ```yaml
-- route: /api
+-
+  route: /api
   target: http://backend:9000
 ```
 
@@ -69,14 +70,14 @@ Coercions validate a matched span and convert it to a native scalar:
 | `:int` | `:i64` | Signed base-10 64-bit integer |
 | `:float` | `:f64` | Finite IEEE 754 floating-point number |
 | `:bool` | — | Case-insensitive `true` / `false` |
-| `:date` | — | ISO-8601 calendar date (`YYYY-MM-DD`, native `Date32`) |
-| `:timestamp` | `:ts` | ISO-8601 / RFC 3339 timestamp (native `Timestamp64`) |
+| `:date` | — | ISO-8601 calendar date (`YYYY-MM-DD`, native date value) |
+| `:timestamp` | `:ts` | ISO-8601 / RFC 3339 timestamp (native timestamp value) |
 | `:null` | — | Case-insensitive `null` |
 | `:str` | `:string` | Explicit UTF-8 string capture |
 
 If the matched text fails coercion, the rule **backtracks** to the next `/` choice, letting typed branches cascade ahead of a string fallback:
 
-> To run any standalone `sq` snippet below without an input file, pass `-n` (`stury -n '...'`).
+> To run any standalone `sq` snippet below without an input file, pass `--sq -n` (`stury --sq -n '...'`).
 
 ```sq
 let g = ~peg{
@@ -162,7 +163,7 @@ check {
 
 ```sh
 printf 'diff --git a/app.rs b/app.rs\n--- a/app.rs\n+++ b/app.rs\n@@ -1,3 +1,4 @@\n line1\n-old\n+new1\n+new2\n line3\n' \
-| stury -R -s --to csv '
+| stury --sq -R -s --to csv '
 let git_diff = ~peg{
   diff      <- @[ file_blk* ] !.
   file_blk  <- {
@@ -205,7 +206,7 @@ Combine `search(input, g)` with a recursive balanced-brace `json_obj` rule to pu
 
 ```sh
 printf '2026-01-01T10:00:00Z INFO startup {"port":8080,"tls":true}\n2026-01-01T10:00:01Z WARN retry without json\n  detail: waiting 5s\n2026-01-01T10:00:02Z ERROR crash {\n  "code": 500,\n  "nested": {"ok": false, "note": "bad {brace}"}\n}\n' \
-| stury -R -s '
+| stury --sq -R -s '
 let log_entry = ~peg{
   entry    <- { ts: ~r/\d{4}-\d{2}-\d{2}T\S+/u, " ", level: [A-Z]+, " ", msg: <[^\n{]+>, payload: json_obj? }
   json_obj := "{" (json_str / [^{}"] / json_obj)* "}"
@@ -229,7 +230,7 @@ Use `~peg` to parse arbitrary nested S-expressions into arrays and destructure t
 
 ```sh
 printf '; service rules\n(service "api" (port 8080) (tls true))\n(service "worker" (port 9090))\n(math (+ 10 (* 3 4)))\n' \
-| stury -R -s -c '
+| stury --sq -R -s -c '
 let sexp = ~peg{
   %skip := ([ \t\r\n] / ";" [^\n]*)+
   doc   <- @[ expr* ] !.
@@ -335,7 +336,7 @@ Comments start with `#` to end of line; `;` between rules is optional.
 
 ## See also
 
-- [Patterns and Universal Search](patterns-and-search.md) — `match`, `matches()`, `~r/.../`, `~g/.../`, `~p{ ... }`, `search()`, `raw()`, `text()`, and `loc()`
-- [Expressions, Types, Closures, Modules & Embeds](expressions.md) — `sq` syntax, precedence, and `~lang{...}` embeds
-- [Shapes and Declarative Checks](shapes-and-check.md) — `check { assert on ... }` rules and diagnostic reports
-- [Standard Library & Builtin Functions](builtins.md) — `parse()`, `try_parse()`, `matches()`, `search()`, and `type()`
+- [Patterns and universal search](patterns-and-search.md): `match`, `matches()`, `~r/.../`, `~g/.../`, `~p{ ... }`, `search()`, `raw()`, `text()`, and `loc()`
+- [Expressions, types, precedence, closures, modules, and embeds](expressions.md): `sq` syntax, precedence, and `~lang{...}` embeds
+- [Structural shapes and declarative validation](shapes-and-check.md): `check { assert on ... }` rules and diagnostic reports
+- [Standard library and builtin functions](builtins.md): `parse()`, `try_parse()`, `matches()`, `search()`, and `type()`

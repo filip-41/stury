@@ -1,6 +1,8 @@
-# stury Command-Line Reference
+# stury command-line reference
 
-`stury` is a single-binary multi-format CLI for querying, validating, formatting, converting, diffing, merging, inspecting, and losslessly editing structured data across 23 text, tabular, columnar, spreadsheet, and binary formats using 7 query languages.
+`stury` is a single-binary CLI for querying, validating, formatting, converting, diffing, merging, inspecting, and editing structured data across 23 formats with 7 query languages.
+
+Looking for step-by-step walkthroughs instead of a flag reference? See the [task-oriented guides](guides/README.md) (including [MCP setup](guides/mcp.md), [3-way merge & Git driver](guides/merge.md), and [Coming from yq, jq, and other tools](guides/coming-from-other-tools.md)).
 
 **Contents:** [Synopsis](#synopsis) · [Quick examples](#quick-examples) · [Subcommands](#subcommands) · [Query languages](#query-languages) · [Supported formats](#supported-formats) · [Options](#options) · [Directory walk & ignore rules](#directory-walk--ignore-rules) · [Project configuration (`stury.toml`)](#project-configuration-sturytoml) · [CI reporting, baselines & quarantine](#ci-reporting-baselines--quarantine) · [Interactive REPL & follow mode](#interactive-repl--follow-mode) · [Persistent daemon (`serve`) & MCP server (`mcp`)](#persistent-daemon-serve--mcp-server-mcp) · [Resource limits](#resource-limits) · [Builtins beyond jq 1.8.2](#builtins-beyond-jq-182) · [Differences from jq 1.8.2](#differences-from-jq-182) · [Exit codes & environment](#exit-codes--environment) · [Shell completions](#shell-completions)
 
@@ -56,12 +58,12 @@ Long options taking a value accept both `--opt VALUE` and `--opt=VALUE`. Subcomm
 ## Quick examples
 
 ```sh
-# Query JSON with Stury Query (sq, default)
-echo '{"items":[{"name":"a","n":2},{"name":"b","n":8}]}' \
-  | stury 'for x in input.items where x.n > 5 { yield x.name }'
+# Query JSON with jq 1.8.2 (default)
+echo '{"a":{"b":[1,2,3]}}' | stury '.a.b[]'
 
-# Query with jq 1.8.2 compatibility
-echo '{"a":{"b":[1,2,3]}}' | stury --jq '.a.b[]'
+# Query with Stury Query (--sq, or set defaults.query_lang = "sq" in stury.toml)
+echo '{"items":[{"name":"a","n":2},{"name":"b","n":8}]}' \
+  | stury --sq 'for x in input.items where x.n > 5 { yield x.name }'
 
 # Query CSV/Parquet/JSON with stateless SQL and render an aligned table
 stury --sql 'SELECT team, COUNT(*) AS n FROM _ GROUP BY team ORDER BY n DESC' --table metrics.csv
@@ -89,7 +91,7 @@ stury inspect --table warehouse.parquet
 
 | Subcommand | Purpose |
 | --- | --- |
-| *(default / query)* | Evaluate a query (`--sq` default, `--jq`, `--sql`, `--jsonpath`, `--xpath`, `--css`, `--peg`) over files, directories, or stdin. Also supports `-F`/`--follow`, `--repl`, and `--mcp`. |
+| *(default / query)* | Evaluate a query (`--jq` default, `--sq`, `--sql`, `--jsonpath`, `--xpath`, `--css`, `--peg`; configurable via `stury.toml`) over files, directories, or stdin. Also supports `-F`/`--follow`, `--repl`, and `--mcp`. |
 | `validate` \| `check` | Validate syntax (`stury validate`), validate against JSON Schema / SQL DDL / XSD 1.0 (`stury check --schema`), or run declarative `sq` assertions (`stury check --sq`). |
 | `schema` | Infer schemas (`infer`), analyze backward/forward/full evolution (`impact`), generate migration plans (`migrate`), or generate Rust/TypeScript/Python/SQL/JSON Schema code (`codegen`). |
 | `fmt` | Reformat or transcode between any readable and writable formats (`--from` / `--to`), with `-i`/`--in-place`, `--check`, and `--diff`. |
@@ -103,16 +105,18 @@ stury inspect --table warehouse.parquet
 | `config` | Inspect effective project configuration (`show`, default), validate `stury.toml` and referenced schemas/baselines (`validate`), or emit its JSON Schema (`schema`). |
 | `repl` | Interactive cancellable multi-language query REPL (equivalent to `stury --repl`). |
 | `serve` | Persistent NDJSON / JSON-RPC 2.0 daemon over `--stdio` or Unix domain `--socket PATH` with bounded LRU caching. |
-| `mcp` | Model Context Protocol (MCP) JSON-RPC 2.0 stdio server exposing 7 `stury_*` tools (equivalent to `stury --mcp`). |
+| `mcp` | Model Context Protocol (MCP) JSON-RPC 2.0 stdio server exposing 11 `stury_*` tools with workspace-jailed file paths (equivalent to `stury --mcp`). |
 | `completions` | Emit shell completion scripts for `bash`, `zsh`, `fish`, `powershell`, or `elvish`. |
-| `help` | Show focused help for a subcommand or topic (`validate`, `check`, `edit`, `patch`, `fmt`, `diff`, `merge`, `inspect`, `config`, `db`, `schema`, `repl`, `follow`, `serve`, `mcp`, `completions`, `formats`, `languages`, `exit-codes`, `all`). |
+| `help` | Show focused help for a subcommand or topic (`validate`, `check`, `edit`, `rewrite`, `patch`, `fmt`, `diff`, `merge`, `inspect`, `config`, `db`, `schema`, `repl`, `follow`, `serve`, `mcp`, `completions`, `formats`, `languages`, `exit-codes`, `all`). |
 
 ### Subcommand details
 
 #### `validate` / `check`
 
 - `stury validate [OPTIONS] [FILE...]` / `stury check [OPTIONS] [FILE...]`: strict syntax validation across all readable formats (including `--from toml:1.0`, `ndjson`, `json-seq`, `csv`, etc.).
-- `stury check --schema SCHEMA [OPTIONS] [FILE...]`: validates inputs against JSON Schema (**100% required across all 5 drafts**: Draft 2020-12 / 2019-09 / Draft-07 / Draft-06 / Draft-04), SQL DDL, W3C XSD 1.0, or XML DTD. Accepts `--schema-draft 4|6|7|2019-09|2020-12` (override JSON Schema draft), `--dtd` (validate XML against external `.dtd` or internal `<!DOCTYPE [...]>` subset), `--allow-files` / `--no-file-refs` (enable or forbid local file `$ref`/`xs:include` resolution; enabled by default for CLI schema commands), `--format-assert` / `--no-format` (force JSON Schema `format` assertions on or off), `--format text|json`, `--to json`, `-o`/`--output`/`--out FILE`, `--max-steps N`, and CI reporting (`--report`, `--baseline`, `--max-errors`). Cannot combine with `-n`/`--null-input` or `--sq`.
+- `stury check --schema SCHEMA [OPTIONS] [FILE...]`: validates inputs against JSON Schema (**100% required across all 5 drafts**: Draft 2020-12 / 2019-09 / Draft-07 / Draft-06 / Draft-04), SQL DDL, W3C XSD 1.0, or XML DTD.
+  - Draft and dialect options: `--schema-draft 4|6|7|2019-09|2020-12`, `--dtd` (external `.dtd` or internal `<!DOCTYPE [...]>` subset), `--allow-files` / `--no-file-refs` (local `$ref`/`xs:include` resolution; enabled by default on CLI), `--format-assert` / `--no-format`.
+  - Output and CI options: `--format text|json`, `--to json`, `-o`/`--output`/`--out FILE`, `--max-steps N`, `--report`, `--baseline`, `--max-errors`. Cannot combine with `-n`/`--null-input` or `--sq`.
 - `stury check --sq [OPTIONS] FILTER [FILE...]` (or `stury check -f rules.sq [FILE...]`): runs declarative `sq` validation rules (`check { ... }`, `assert`, `warn`, `shape`). Accepts `--max-steps N`, `--to json`, `--report`, `--baseline`, and `--arg`/`--argjson`/`--with` bindings.
 - When `stury.toml` defines `[[rules]]` with `schema = "..."`, plain `stury check` automatically runs schema validation for matching files.
 
@@ -130,13 +134,15 @@ stury inspect --table warehouse.parquet
 
 #### `edit`, `rewrite` & `patch`
 
-- `stury edit [OPTIONS] FILTER [FILE...]` applies byte-preserving CST edits across all 12 CST formats (including HTML5).
+- `stury edit [OPTIONS] FILTER [FILE...]` applies byte-preserving edits across all 12 CST formats (JSON, JSONC, JSON5, YAML, TOML, XML, HTML5, HCL, INI, dotenv, `.properties`, Lua) and cell-level writeback on `.xlsx`/`.xlsm`/`.ods` spreadsheets (using A1 cell paths such as `.A1 = 42` or `.Sheet2.B2 = "=SUM(A1:A5)"`). See the [Lossless editing guide](guides/lossless-editing.md).
   - **Language auto-detection (`--sq` vs `--jq`):** If `--sq` or `--jq` is passed explicitly, that grammar is used. Otherwise, if `-f`/`--from-file` has a `.sq` extension, `sq` is selected. For inline scripts without an explicit language flag, scripts whose trimmed text starts with `.`, `[`, `del(`, `add(`, or `rename(` (or is empty) use the `jq`/JSON-Patch edit grammar; all other scripts (such as `set ...`, `insert ...`, `drop ...`, `update { ... }`) are parsed as `sq` update scripts.
   - `jq`/JSON-Patch edit grammar supports `.a.b = <json>`, quoted keys and negative array indices (e.g. `."a.b"[-1] = 1`), `add(.a.b; <json>)`, `del(.a.b)`, `rename(.a.b; "new")`, inline RFC 6902 JSON Patch arrays (`[{"op":...}]`), and `|` pipelines (e.g. `.a = 1 | del(.b)`).
   - `sq` update mode (`--sq`, `-f script.sq`, or auto-detected) executes `sq` `update { ... }` blocks (or unwrapped `set` / `insert` / `drop` / `rename` statements).
-  - Options: `-f`/`--from-file FILE`, `--merge-patch PATCH` (apply an RFC 7396 JSON Merge Patch losslessly via CST), `-i`/`--in-place`, `-o`/`--output FILE`, `--check`, `--diff`, `--create` / `--upsert` (create missing parent/leaf keys), `--verify` (run post-commit CST verifier), `--edit-anchors` (allow unsharing YAML anchors/aliases), `--facts-policy MODE`.
-- `stury patch [OPTIONS] PATCH [FILE...]` applies an RFC 6902 JSON Patch (inline JSON array or path to patch file, or `-f PATCH_FILE`) losslessly via CST. Supports `-i`/`--in-place`, `-o`/`--output`, `--check`, `--diff`, `--verify`, `--edit-anchors`, `--facts-policy`.
-- `stury rewrite --html [RULE...] [FILE...]` streams constant-memory HTML5 rewrites driven by CSS selectors without building a full DOM. Rule flags (repeatable, applied in match order): `--remove SEL`, `--remove-keep SEL` (strip tags, keep inner content), `--set-attr SEL K=V`, `--remove-attr SEL K`, `--set-text SEL TEXT`, `--replace SEL CONTENT`, `--before SEL CONTENT`, `--after SEL CONTENT`, `--prepend SEL CONTENT`, `--append SEL CONTENT` (prefix `text:` to escape literal text), and `--rename SEL TAG`. Also supports `-i`/`--in-place`, `-o`/`--output`, `--encoding`, `--encoding-lossy`, `--decompress`, `--compress`, and `--compress-level`.
+  - Options: `-f`/`--from-file FILE`, `--merge-patch FILE` (apply an RFC 7396 JSON Merge Patch file losslessly via CST), `-i`/`--in-place`, `-o`/`--output FILE`, `--check`, `--diff`, `--create` / `--upsert` (create missing parent/leaf keys), `--verify` (run post-commit CST verifier), `--edit-anchors` (allow unsharing YAML anchors/aliases), `--facts-policy MODE`.
+- `stury patch [OPTIONS] PATCH [FILE...]` applies an RFC 6902 JSON Patch (inline JSON array, patch file, or `-f PATCH_FILE`) or RFC 7396 JSON Merge Patch (`--merge-patch FILE`) losslessly via CST. Supports `-i`/`--in-place`, `-o`/`--output`, `--check`, `--diff`, `--verify`, `--edit-anchors`, `--facts-policy`.
+- `stury rewrite --html [RULE...] [FILE...]` streams constant-memory HTML5 rewrites driven by CSS selectors without building a DOM.
+  - Repeatable rule flags (applied in match order): `--remove SEL`, `--remove-keep SEL` (strip tags, keep inner content), `--set-attr SEL K=V`, `--remove-attr SEL K`, `--set-text SEL TEXT`, `--replace SEL CONTENT`, `--before SEL CONTENT`, `--after SEL CONTENT`, `--prepend SEL CONTENT`, `--append SEL CONTENT` (prefix `text:` to escape literal text), and `--rename SEL TAG`.
+  - I/O options: `-i`/`--in-place`, `-o`/`--output`, `--encoding`, `--encoding-lossy`, `--decompress`, `--compress`, and `--compress-level`.
 
 #### `diff` & `merge`
 
@@ -144,8 +150,9 @@ stury inspect --table warehouse.parquet
   - Options: `--from FORMAT`, `--to json`, `--table` (aligned tabular diff), `--emit-patch` (RFC 6902 JSON Patch pipeable to `stury patch`), `--emit-merge-patch` (RFC 7396 JSON Merge Patch pipeable to `stury edit --merge-patch`), `--key COLS` (comma-separated primary key columns for tabular diff), `--ignore-path PTR` (ignore an RFC 6901 JSON Pointer path during diff; repeatable), `--stat` (`+added`, `-removed`, `~modified` summary counts), `--no-moves` (disable tree move detection), `-C`/`-M`/`--color`, `-o`/`--output FILE`.
   - Exits `0` if equal, `1` if differences are found.
 - `stury merge [OPTIONS] BASE OURS THEIRS`: guarded 3-way semantic CST merge.
-  - Options: `--from FORMAT`, `--strategy strict|ours|theirs|conflict-markers` (default: `strict`; `conflict-markers` applies to CST formats only), `--key COL` (single primary key field for keyed array merging), `--diff3` (emit base section in conflict markers), `--base-label L`, `--ours-label L`, `--theirs-label L` (custom conflict marker labels), `--marker-size N` (conflict marker width in `1..=64`), `--ours` / `--theirs` (favor one side on conflict; mutually exclusive), `--git` (Git merge-driver compatibility mode), `-i`/`--in-place` (atomically writes merged result to `OURS`), `-o`/`--output FILE`.
-  - Exits `0` on clean merge, `1` on conflict.
+  - Conflict options: `--strategy strict|ours|theirs|conflict-markers` (default: `strict`; `conflict-markers` requires a CST format), `--ours` / `--theirs` (mutually exclusive), `--diff3`, `--base-label L`, `--ours-label L`, `--theirs-label L`, `--marker-size N` (`1..=64`).
+  - Format and output options: `--from FORMAT`, `--key COL` (single primary key field for keyed array merging), `--git` (Git custom merge-driver mode), `-i`/`--in-place` (atomically writes merged result to `OURS`), `-o`/`--output FILE`.
+  - Exits `0` on clean merge, `1` on conflict. See [3-way structural merging and Git merge driver](guides/merge.md).
 
 #### `inspect`
 
@@ -166,12 +173,12 @@ Manages embedded ACID/MVCC `.dbsty/` directory databases (see [Native Formats](n
 
 ## Query languages
 
-The 7 query language flags are mutually exclusive (`--sq` is the default). Passing a file to `-f`/`--from-file` without an explicit language flag auto-detects the language from its extension: `.sq`, `.jq`, `.sql`, `.jsonpath`/`.jp`, `.xpath`/`.xp`, `.css`, `.peg`.
+The 7 query language flags are mutually exclusive (`--jq` is the default; override per project with `[defaults] query_lang` in `stury.toml`). Passing a file to `-f`/`--from-file` without an explicit language flag auto-detects the language from its extension: `.sq`, `.jq`, `.sql`, `.jsonpath`/`.jp`, `.xpath`/`.xp`, `.css`, `.peg`.
 
 | Flag | Language | Default identity | Notes |
 | --- | --- | --- | --- |
-| `--sq` | Stury Query *(default)* | `input` | Readable pipelines, joins, grouping/windows, `shape`/`check`, and lossless `update { ... }` blocks. Controlled by `--sq-shadowing-keywords warn\|disabled\|enforce\|strict-enforce`. See [sq Reference](sq/README.md). |
-| `--jq` | jq 1.8.2 | `.` | Full jq 1.8.2 filter semantics, `-L`/`--library-path` modules, `--stream`/`--stream-errors`, `--arg`/`--argjson`/`--rawfile`/`--slurpfile`/`--args`/`--jsonargs`, `env`. |
+| `--jq` | jq 1.8.2 *(default)* | `.` | Full jq 1.8.2 filter semantics, `-L`/`--library-path` modules, `--stream`/`--stream-errors`, `--arg`/`--argjson`/`--rawfile`/`--slurpfile`/`--args`/`--jsonargs`, `env`. |
+| `--sq` | Stury Query | `input` | Readable pipelines, joins, grouping/windows, `shape`/`check`, and lossless `update { ... }` blocks. Controlled by `--sq-shadowing-keywords warn\|disabled\|enforce\|strict-enforce`. See [sq Reference](sq/README.md). |
 | `--sql` | Stateless SQL | `SELECT * FROM _` | Vectorized SQL over any format (primary input bound as `_` or `input`; register extra tables with `--with NAME=[FORMAT:]PATH`, add source column with `--with-filename`, handle schema drift with `--null-missing-columns`, query `.dbsty/` tables directly). |
 | `--jsonpath` | RFC 9535 JSONPath | `$` | Normalized JSONPath queries over tree formats (streams NDJSON and RFC 7464 sequences). |
 | `--xpath` | W3C XPath 1.0 | `/*` | XPath 1.0 over XML/HTML and tree formats. Bind XML namespaces with repeatable `--xpath-ns PREFIX=URI`. Emits a hint when a default `xmlns="..."` causes 0 matches. |
@@ -194,7 +201,9 @@ let rows  = ~jq(input){.records | map({id, score})}
 
 ## Supported formats
 
-`stury` supports **23** native data formats (`FormatId`), plus three output-only renderers (`table`, `markdown`, and `raw`). Format names are case-insensitive. When `--from` is omitted, `stury` infers the format from the file extension (after stripping `.gz`/`.gzip`, `.zst`/`.zstd`, `.lz4`, `.bz2`/`.bzip2`, or `.xz`) or probes magic bytes/content on stdin and extensionless files. Pure-Rust Gzip, Zstandard, LZ4, Bzip2, and XZ inputs are decompressed transparently (bounded by `--max-memory`, or explicitly with `--decompress`), output streams can be compressed with `--compress none|gzip|zstd|lz4` and `--compress-level N`, and UTF-16/UTF-32/Latin-1/Windows-1252 inputs are transcoded to UTF-8 via BOM detection or explicit `--encoding` / `--encoding-lossy`.
+`stury` supports **23** native data formats (`FormatId`), plus three output-only renderers (`table`, `markdown`, and `raw`). Format names are case-insensitive.
+
+When `--from` is omitted, `stury` detects the format from the file extension (after stripping `.gz`/`.gzip`, `.zst`/`.zstd`, `.lz4`, `.bz2`/`.bzip2`, or `.xz`) or sniffs magic bytes on stdin and extensionless files. Compressed inputs decompress automatically within `--max-memory` (or explicitly via `--decompress`), outputs compress with `--compress none|gzip|zstd|lz4` and `--compress-level N`, and UTF-16, UTF-32, Latin-1, and Windows-1252 inputs transcode to UTF-8 via BOM detection or `--encoding` / `--encoding-lossy`.
 
 | Format | `--from` / `--to` name & aliases | Extensions | Read | Write | CST Edit | Notes |
 | --- | --- | --- | :---: | :---: | :---: | --- |
@@ -330,13 +339,13 @@ Writing a binary format (`cbor`, `msgpack`, `parquet`, `arrow`, `sty`, `xlsx`, `
 
 | Option | Applies to | Description |
 | --- | --- | --- |
-| `-i`, `--in-place` | `fmt`, `edit`, `patch`, `merge` | Atomically update file(s) in place (refuses compressed files; requires `-r`/`--recursive` on directories). |
+| `-i`, `--in-place` | `fmt`, `edit`, `rewrite`, `patch`, `merge` | Atomically update file(s) in place (refuses compressed files; requires `-r`/`--recursive` on directories). |
 | `--check` | `fmt`, `edit`, `patch`, `config` | Exit `1` if any file would change (on `config`, alias for `config validate`). |
 | `--diff` | `fmt`, `edit`, `patch` | Print a unified diff preview without writing (exits `1` if changed). |
 | `--create`, `--upsert` | `edit` | Create missing parent/leaf keys when assigning paths. |
 | `--verify` | `edit`, `patch` | Run post-commit CST verification before writing. |
 | `--edit-anchors` | `edit`, `patch` | Allow unsharing YAML anchors/aliases when editing aliased nodes. |
-| `--merge-patch PATCH` | `edit` | Apply an RFC 7396 JSON Merge Patch (inline JSON object or file path) losslessly via CST. |
+| `--merge-patch FILE` | `edit`, `patch` | Apply an RFC 7396 JSON Merge Patch file losslessly via CST. |
 | `--emit-patch` | `diff` | Emit an RFC 6902 JSON Patch array. |
 | `--emit-merge-patch` | `diff` | Emit an RFC 7396 JSON Merge Patch object. |
 | `--stat` | `diff` | Print summary counts (`+added`, `-removed`, `~modified`). |
@@ -415,6 +424,7 @@ Editor autocomplete and validation are available via the generated JSON Schema a
 version = 1
 
 [defaults]
+query_lang = "jq"               # jq | sq | sql | jsonpath | xpath | css
 color = "auto"                  # auto | always | never
 lib_dirs = ["lib"]              # module search dirs (-L)
 threads = 4                     # >= 1
@@ -561,12 +571,13 @@ Tail one or more named NDJSON, RFC 7464 JSON-seq (`--seq`), or raw-line (`-R`) f
 
 ### `stury serve`
 
-Runs a persistent request/response server with a bounded LRU cache of compiled queries and parsed schemas (`--max-cache` entries, default `128`, `0` disables; byte cap `min(16 MiB, max_memory / 4)`).
+Runs a persistent request/response server with a bounded LRU cache of compiled queries and parsed schemas (`--max-cache` entries, default `128`, `0` disables; byte cap defaults to `16 MiB`, or `max_memory / 4` when `--max-memory` is set).
 
 | Option | Description |
 | --- | --- |
 | `--stdio` | Serve newline-delimited requests over stdin/stdout (mutually exclusive with `--socket`). |
 | `--socket PATH` | Listen on a Unix domain socket (Unix only). Atomically binds a temp socket, sets mode `0600`, renames into `PATH`, removes stale sockets safely, refuses live/non-socket paths, and unlinks `PATH` on exit. Per-connection read/write timeout is 30 s. |
+| `--baseline-root DIR` | Workspace root jail for file path parameters (`path`, `old_path`, `new_path`, `base_path`, `ours_path`, `theirs_path`, `schema_path`; defaults to cwd). |
 | `--max-cache N` | Maximum cached compiled queries and schemas (`0` disables; default `128`). |
 | `--max-request-bytes N` | Maximum single request payload in bytes (default: `4194304` / 4 MiB, further capped by `--max-memory`). |
 | `--conn-timeout S` | Per-connection total timeout in seconds (`>= 1`). |
@@ -580,28 +591,37 @@ Runs a persistent request/response server with a bounded LRU cache of compiled q
 | --- | --- |
 | `ping`, `version` | Returns `{version, isa}`. |
 | `stats` | Returns `{requests, cache: {entries, max, bytes, hits, misses, evictions}}`. |
-| `query` | `filter`, `data`/`raw`/`input`, optional `lang` (`sq` default), `format`, `to`. Returns `{results, cached}` or `{output, cached}`. |
-| `validate`, `check` | `data`/`raw`/`input`, optional `format` (delegates to `schema.check` if `schema` is provided). Returns `{valid, format[, error]}`. |
-| `convert`, `fmt` | `data`/`raw`/`input`, `from`, `to`, optional `compact`, `sort_keys`. Returns `{output, from, to}`. |
-| `diff` | `old` (`a`), `new` (`b`), optional `format`/`from`, `key`, `emit_patch`. Returns `{equal, ops[, patch]}`. |
-| `edit` | `data`/`raw`/`input`, `format` (must support CST), and either `patch` (RFC 6902) or `filter` (`sq` update script). Returns `{output, changed}`. |
-| `inspect` | `data`/`raw`/`input`, optional `format`. Returns `{format, bytes, root_kind[, len, keys]}`. |
-| `schema.check` | `schema`, `data`/`raw`/`input`, optional `format`, `dialect` (`json-schema`, `sql-ddl`, `xsd`). Returns `{valid, error_count, errors, cached}`. |
-| `schema.infer` | `data`/`raw`/`input`, optional `format`, `dialect` (`json-schema`, `sql-ddl`). Returns `{schema}`. |
+| `query` | `filter`, `data`/`raw`/`input` (or workspace-jailed `path`), optional `lang` (`jq` default, or `defaults.query_lang` in `stury.toml`), `format`, `to`. Returns `{results, cached}` or `{output, cached}`. |
+| `validate`, `check` | `data`/`raw`/`input` or `path`, optional `format` (delegates to `schema.check` if `schema` or `schema_path` is provided). Returns `{valid, format[, error]}`. |
+| `convert`, `fmt` | `data`/`raw`/`input` or `path`, `from`, `to`, optional `compact`, `sort_keys`. Returns `{output, from, to}`. |
+| `diff` | `old` (`a`) or `old_path`, `new` (`b`) or `new_path`, optional `format`/`from`, `key`, `emit_patch`. Returns `{equal, ops[, patch]}`. |
+| `edit` | `data`/`raw`/`input` or `path`, optional `format`/`sheet`, and `filter`, `patch`, or `merge_patch`, plus optional `create`, `verify`, `edit_anchors`, `in_place`, `dry_run`. Returns `{changed[, output, path, diff, written]}`. |
+| `patch` | `data`/`raw`/`input` or `path`, optional `format`/`sheet`, and `patch` (RFC 6902) or `merge_patch` (RFC 7396), plus optional `verify`, `edit_anchors`, `in_place`, `dry_run`. Returns `{changed[, output, path, diff, written]}`. |
+| `merge` | `base`/`ours`/`theirs` or `base_path`/`ours_path`/`theirs_path`, optional `format`, `strategy`, `diff3`, `key`, `in_place`, `dry_run`. Returns `{clean, changed[, output, path, conflicts, conflict_count, diff, written]}`. |
+| `inspect` | `data`/`raw`/`input` or `path`, optional `format`. Returns `{format, bytes, root_kind[, len, keys]}`. |
+| `schema.check` | `schema` or `schema_path`, `data`/`raw`/`input` or `path`, optional `format`, `dialect` (`json-schema`, `sql-ddl`, `xsd`). Returns `{valid, error_count, errors, cached}`. |
+| `schema.infer` | `data`/`raw`/`input` or `path`, optional `format`, `dialect` (`json-schema`, `sql-ddl`). Returns `{schema}`. |
+| `schema.impact` | `old_schema`/`new_schema` or `old_path`/`new_path`, optional `dialect`, `mode` (`backward`, `forward`, `full`). Returns compatibility verdict and verified counterexamples. |
 
 ### `stury mcp` / `stury --mcp`
 
-Runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio (accepts `--max-cache`, `--max-request-bytes`, and resource limits; `--socket` is not supported). Automatically handles both newline-delimited JSON-RPC and LSP-style `Content-Length` framing, negotiating protocol versions `2025-03-26` and `2024-11-05`.
+Runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio. Accepts `--baseline-root DIR` (workspace root jail for file path parameters; defaults to cwd), `--max-cache`, `--max-request-bytes`, and resource limits (`--socket` is not supported). Handles both newline-delimited JSON-RPC and LSP-style `Content-Length` framing, negotiating protocol versions `2025-03-26` and `2024-11-05`.
+
+See [Using stury as an MCP server](guides/mcp.md) for client configs (Claude Code, Claude Desktop, Cursor) and workspace-jail details.
 
 - **Methods:** `initialize`, `notifications/initialized` (and other notifications), `ping`, `tools/list`, `tools/call`.
-- **Exposed tools:**
-  - `stury_query` — evaluate `sq`, `jq`, `sql`, `jsonpath`, `xpath`, or `css` queries.
-  - `stury_validate` — validate syntax across supported formats.
-  - `stury_convert` — transcode between formats (`compact`, `sort_keys`).
-  - `stury_diff` — semantic structural diff and optional RFC 6902 JSON Patch.
-  - `stury_inspect` — inspect format, size, root kind, and keys.
-  - `stury_schema_check` — validate against JSON Schema, SQL DDL, or XSD.
-  - `stury_schema_infer` — infer JSON Schema or SQL DDL from sample data.
+- **Exposed tools (11):**
+  - `stury_query`: evaluate `jq` (default, or `defaults.query_lang`), `sq`, `sql`, `jsonpath`, `xpath`, or `css` queries (inline or workspace-jailed `path`).
+  - `stury_validate`: validate syntax across supported formats.
+  - `stury_convert`: convert between formats (`compact`, `sort_keys`).
+  - `stury_diff`: semantic structural diff and optional RFC 6902 JSON Patch.
+  - `stury_edit`: lossless CST or spreadsheet edit (`filter`, `patch`, `merge_patch`, `in_place`, `dry_run`).
+  - `stury_patch`: lossless RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch application (`in_place`, `dry_run`).
+  - `stury_merge`: guarded 3-way lossless CST merge (`strategy`, `diff3`, `key`, `in_place`, `dry_run`).
+  - `stury_inspect`: inspect format, size, root kind, and keys.
+  - `stury_schema_check`: validate against JSON Schema, SQL DDL, or XSD.
+  - `stury_schema_infer`: infer JSON Schema or SQL DDL from sample data.
+  - `stury_schema_impact`: check schema compatibility and return verified counterexamples.
 
 ## Resource limits
 
@@ -624,7 +644,7 @@ When invoked with `--jq`, `stury` implements the jq 1.8.2 standard library (modu
 - **Set operations & table reshaping:** `union($b)`, `intersect($b)`, `except($b)`, `fill_forward`, `melt($ids)`, `melt($ids; $kname; $vname)`, `pivot($ids; $kcol; $vcol)`.
 - **Encoding, hashing, timestamps & IDs:** `hex_encode`, `hex_decode`, `base64url_encode`, `base64url_decode`, `@base32`, `@base32d`, `md5`, `sha256`, `fromrfc3339`, `torfc3339`, `uuid_v4`, `uuid_v7`.
 
-For broader data-analysis, networking, parsing, and lossless editing builtins (170+ functions plus `std/encode`, `std/crypto`, `std/stats`, `std/net`), use default `sq` mode or embed `~sq{...}` inline.
+For broader data-analysis, networking, parsing, and lossless editing builtins (170+ functions plus `std/encode`, `std/crypto`, `std/stats`, `std/net`), use `--sq` (or set `defaults.query_lang = "sq"` in `stury.toml`) or embed `~sq{...}` inline.
 
 ## Differences from jq 1.8.2
 
@@ -686,11 +706,12 @@ See [Installing stury](install.md#shell-completions) for shell profile activatio
 
 ## See also
 
-- [Stury Query (`sq`) Reference](sq/README.md)
-- [Library & User Guide](guide.md)
+- [Task-oriented guides (`docs/guides/`)](guides/README.md)
+- [Stury Query (`sq`) reference](sq/README.md)
+- [Rust library guide](guide.md)
 - [Installing stury](install.md)
-- [Native Formats (`.sty` & `.dbsty/`)](native.md)
-- [Architecture Overview](architecture.md)
-- [C API Reference](capi.md)
-- [Schema Conformance](schema-conformance.md)
-- [Stability Policy](../STABILITY.md)
+- [Native storage formats (`.sty` & `.dbsty/`)](native.md)
+- [Architecture overview](architecture.md)
+- [C API reference](capi.md)
+- [Schema engine and conformance](schema-conformance.md)
+- [Stability policy](../STABILITY.md)

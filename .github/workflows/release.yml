@@ -320,8 +320,9 @@ jobs:
           fi
 
           run_bin --version | grep -q '^stury '
+          [ "$(printf '{"a":2}' | run_bin '.a' | tr -d '\r')" = "2" ]
           [ "$(printf '{"a":1,"b":[2,3]}' | run_bin --jq '.b | add' | tr -d '\r')" = "5" ]
-          [ "$(printf '{"a":2}' | run_bin 'input.a' | tr -d '\r')" = "2" ]
+          [ "$(printf '{"a":2}' | run_bin --sq 'input.a' | tr -d '\r')" = "2" ]
           [ "$(printf '{"items":[{"v":7},{"v":9}]}' | run_bin --jsonpath '$.items[*].v' | tr -d '\r' | paste -sd, -)" = "7,9" ]
           [ "$(printf '[{"v":10},{"v":30},{"v":20}]' | run_bin --sql -c 'SELECT SUM(v) AS s FROM input' | tr -d '\r')" = '{"s":60}' ]
           [ "$(printf 'name: ada\nage: 36\n' | run_bin --from yaml --jq -c '.' | tr -d '\r')" = '{"name":"ada","age":36}' ]

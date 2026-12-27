@@ -1,8 +1,8 @@
-# Builtin Functions & `std/*` Modules
+# Builtin functions and `std/*` modules
 
-This reference lists every builtin available in `sq`. Builtins are partitioned into **sequence-consuming** functions (accepting a `Sequence` whole), **value** functions, **fact/attribute** functions, and optional namespaced `std/*` modules.
+This reference lists every builtin in `sq`, grouped into sequence functions (which consume a whole `Sequence`), value functions, fact/attribute functions, and optional `std/*` modules.
 
-## Sequence & Aggregation Builtins
+## Sequence and aggregation builtins
 
 | Function | Arity | Category / Behavior |
 | --- | :---: | --- |
@@ -15,7 +15,7 @@ This reference lists every builtin available in `sq`. Builtins are partitioned i
 | `any(seq)`, `all(seq)` | 1 | Boolean existential / universal fold |
 | `distinct(seq)`, `dedup(seq)` | 1 | Distinct elements / adjacent deduplication |
 | `count_distinct(seq)` | 1 | Exact distinct count |
-| `approx_count_distinct(seq)` | 1 | `UltraLogLog` approximate distinct count |
+| `approx_count_distinct(seq)` | 1 | Approximate distinct count (UltraLogLog sketch) |
 | `reverse(seq)` | 1 | Reverses element order |
 | `sort(seq[, key_fn])` | 1–2 | Stable sort, optionally by key closure |
 | `flatten(seq[, depth])` | 1–2 | Flattens nested lists |
@@ -30,7 +30,7 @@ This reference lists every builtin available in `sq`. Builtins are partitioned i
 | `pivot(seq, row_k, col_k, val)` | 4 | Pivots long rows into wide table |
 | `melt(seq, id_cols[, var_name[, val_name]])` | 2–4 | Unpivots wide columns into long rows |
 
-### Statistical & Time-Series Sequence Builtins
+### Statistical and time-series sequence builtins
 
 | Function | Arity | Behavior |
 | --- | :---: | --- |
@@ -51,9 +51,9 @@ This reference lists every builtin available in `sq`. Builtins are partitioned i
 | `fill_forward(seq)`, `fill_backward(seq)` | 1 | Carry last/next non-null observation |
 | `ewma(seq, alpha)`, `moving_avg(seq, width)` | 2 | Exponentially weighted / simple moving average |
 
-## Value Builtins
+## Value builtins
 
-### Strings & Regex
+### Strings and regex
 
 | Function | Arity | Behavior |
 | --- | :---: | --- |
@@ -74,7 +74,7 @@ This reference lists every builtin available in `sq`. Builtins are partitioned i
 | `search(val, pat[, opts])` | 2–3 | Searches document recursively (returns `Sequence`) |
 | `text(node)`, `raw(node)` | 1 | Markup text content / raw source spelling |
 
-### Conversions, Math & Dates
+### Conversions, math, and dates
 
 | Function | Arity | Behavior |
 | --- | :---: | --- |
@@ -83,7 +83,7 @@ This reference lists every builtin available in `sq`. Builtins are partitioned i
 | `round(x[, digits])`, `pow(x, y)`, `clamp(x, lo, hi)` | 1–2 / 2 / 3 | Rounding, exponentiation, clamping |
 | `date_part(part, dt)` | 2 | Extracts calendar/clock component (`year`, `month`, `day`, etc.) |
 
-### Collections, Introspection & Merging
+### Collections, introspection, and merging
 
 | Function | Arity | Behavior |
 | --- | :---: | --- |
@@ -92,9 +92,9 @@ This reference lists every builtin available in `sq`. Builtins are partitioned i
 | `has(obj, key)`, `nullif(a, b)` | 2 | Key existence check, null-if-equal |
 | `prune_nulls(v)`, `prune(v)` | 1 | Strips null / empty entries recursively |
 | `deep_merge(a, b)`, `merge_patch(a, b)` | 2 | Recursive merge / RFC 7396 JSON Merge Patch |
-| `loc([v])`, `source_format([v])` | 0–1 | Source span location / input `FormatId` name |
+| `loc([v])`, `source_format([v])` | 0–1 | Source span location / input format name |
 
-### Encoding, Hashing & Networking (`std/encode`, `std/crypto`, `std/net`, `std/stats`)
+### Encoding, hashing, and networking (`std/encode`, `std/crypto`, `std/net`, `std/stats`)
 
 All functions in the four built-in `std/*` modules can be called directly from the prelude or imported explicitly under a namespace.
 
@@ -144,9 +144,9 @@ All functions in the four built-in `std/*` modules can be called directly from t
 
 #### `import "std/stats" as stats`
 
-Exposes the statistical sequence builtins documented in [Statistical & Time-Series Sequence Builtins](#statistical--time-series-sequence-builtins): `approx_count_distinct`, `approx_quantile`, `approx_median`, `approx_quantile_rel`, `mean`, `median`, `percentile`, `variance`, `stddev`, `sample_variance`, `sample_stddev`, `iqr`, `mad`, `corr`, `cov`, `linreg`, `zscore`, `minmax_scale`, `fractions`, `histogram`, `ewma`, and `summary`.
+Exposes the statistical sequence builtins documented in [Statistical and time-series sequence builtins](#statistical-and-time-series-sequence-builtins): `approx_count_distinct`, `approx_quantile`, `approx_median`, `approx_quantile_rel`, `mean`, `median`, `percentile`, `variance`, `stddev`, `sample_variance`, `sample_stddev`, `iqr`, `mad`, `corr`, `cov`, `linreg`, `zscore`, `minmax_scale`, `fractions`, `histogram`, `ewma`, and `summary`.
 
-## Fact & Attribute Builtins
+## Fact and attribute builtins
 
 | Function | Arity | Behavior |
 | --- | :---: | --- |

@@ -1,21 +1,17 @@
-# C99/C11 API Reference (`stury.h`)
+# C99/C11 API reference (`stury.h`)
 
-`libstury_c` exposes a versioned, zero-global-state C99/C11 ABI (`STURY_ABI_VERSION == 1`, **94 exported symbols**) and zero-copy **Apache Arrow C Data** and **C Stream** interfaces declared in [`bindings/c/include/stury.h`](../bindings/c/include/stury.h).
+`libstury_c` exposes a versioned C99/C11 ABI (`STURY_ABI_VERSION == 1`, **94 exported symbols**) with no global mutable state, plus zero-copy Apache Arrow C Data and C Stream interfaces declared in [`bindings/c/include/stury.h`](../bindings/c/include/stury.h).
 
-## Safety, Ownership & Threading Contract
+## Safety, ownership, and threading contract
 
-- **Zero global mutable state:** Error detail strings (`stury_last_error`) are stored per calling thread (thread-local).
-- **`ffi_guard!` panic & poison contract:** Every `extern "C"` entrypoint wraps Rust execution in `ffi_guard!` (`std::panic::catch_unwind`). A Rust panic never unwinds across C FFI:
-  - Fallible functions return `STURY_ERR_PANIC` (`17`) and record the panic message in `stury_last_error()`.
-  - Mutable handles (`stury_doc_t`, `StuCursorV1`, `stury_edit_t`, `stury_html_rewriter_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`) carry an atomic poison flag. If a panic occurs while operating on a handle, it is poisoned; subsequent calls fail immediately with `STURY_ERR_POISONED` (`16`) so torn state can never be observed. Poisoned handles may only be freed.
-- **Owned byte buffers (`stury_bytes_t`):** Every `stury_bytes_t` populated by a `stury_*` call must be released exactly once via `stury_bytes_free`. Zeroed / `NULL` buffers are safe to free.
-- **Thread safety:**
-  - Immutable handles (`stury_doc_t`, `stury_schema_t`, `stury_query_t`, `stury_db_t`) are thread-safe and may be shared concurrently across threads.
-  - Mutable handles (`StuCursorV1`, `stury_edit_t`, `stury_html_rewriter_t`, `stury_partial_t`, `stury_db_read_t`, `stury_db_write_t`) require serialized access per handle.
-- **Write-transaction consumption:** `stury_db_write_commit` and `stury_db_write_abort` both consume and free the `stury_db_write_t *` handle. Never call either more than once on the same handle.
-- **Borrowed cursor strings:** Pointers returned by `stury_cursor_str` remain valid until the next mutating call on that cursor (`stury_cursor_str`, `stury_cursor_next`) or `stury_cursor_free`.
+- **Per-thread error strings:** `stury_last_error()` stores error details in thread-local storage rather than a shared global.
+- **Panic and poison protection (`ffi_guard!`):** Every `extern "C"` entrypoint wraps Rust code in `std::panic::catch_unwind` so a panic never unwinds across C FFI. Fallible calls return `STURY_ERR_PANIC` (`17`) and record the message in `stury_last_error()`. Mutable handles (`stury_doc_t`, `StuCursorV1`, `stury_edit_t`, `stury_html_rewriter_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`) also set an atomic poison flag; later calls on a poisoned handle return `STURY_ERR_POISONED` (`16`) immediately, and the handle may only be freed.
+- **Owned byte buffers (`stury_bytes_t`):** Release every populated `stury_bytes_t` once with `stury_bytes_free`. Freeing a zeroed or `NULL` buffer is a no-op.
+- **Thread safety:** Immutable handles (`stury_doc_t`, `stury_schema_t`, `stury_query_t`, `stury_db_t`) can be shared concurrently across threads. Mutable handles (`StuCursorV1`, `stury_edit_t`, `stury_html_rewriter_t`, `stury_partial_t`, `stury_db_read_t`, `stury_db_write_t`) must be accessed from one thread at a time.
+- **Write-transaction lifetime:** `stury_db_write_commit` and `stury_db_write_abort` both consume and free the `stury_db_write_t *` handle. Do not call either twice on the same pointer.
+- **Borrowed cursor strings:** Pointers returned by `stury_cursor_str` stay valid until the next mutating call on that cursor (`stury_cursor_str`, `stury_cursor_next`) or `stury_cursor_free`.
 
-## Building & Linking
+## Building and linking
 
 Build the shared (`cdylib`) and static (`staticlib`) libraries from the checkout:
 
@@ -44,14 +40,14 @@ cc -std=c99 -Wall -Wextra -Werror -pedantic \
 
 For static linking, define `-DSTURY_STATIC` when compiling C sources and link `libstury_c.a` (or `stury_c.lib` on Windows) plus platform system libraries. On Windows DLL builds, `bindings/c/stury.def` exports all 94 symbols.
 
-## Types, Constants & Enumerations
+## Types, constants, and enumerations
 
-### ABI Version & Visibility
+### ABI version and visibility
 
 - `#define STURY_ABI_VERSION 1u`
 - `STURY_API`: expands to `__declspec(dllexport)` / `__declspec(dllimport)` on Windows, `__attribute__((visibility("default")))` on GCC/Clang, or empty under `STURY_STATIC`.
 
-### Error Codes (`stury_err_t`, `int32_t`)
+### Error codes (`stury_err_t`, `int32_t`)
 
 | Constant | Value | Meaning |
 | --- | ---: | --- |
@@ -74,19 +70,23 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `STURY_ERR_POISONED` | `16` | Handle was poisoned by a prior caught panic |
 | `STURY_ERR_PANIC` | `17` | Internal Rust panic caught cleanly at the FFI boundary |
 
-### Format Identifiers (`stury_format_t`, `uint32_t`)
+### Format identifiers (`stury_format_t`, `uint32_t`)
 
-`STURY_FORMAT_JSON` (`0`), `STURY_FORMAT_JSONC` (`1`), `STURY_FORMAT_JSON5` (`2`), `STURY_FORMAT_YAML` (`3`), `STURY_FORMAT_XML` (`4`), `STURY_FORMAT_NDJSON` (`5`), `STURY_FORMAT_RFC7464` (`6`), `STURY_FORMAT_CSV` (`7`), `STURY_FORMAT_TSV` (`8`), `STURY_FORMAT_PARQUET` (`9`), `STURY_FORMAT_TOML` (`10`), `STURY_FORMAT_HTML` (`11`), `STURY_FORMAT_CBOR` (`12`), `STURY_FORMAT_MSGPACK` (`13`), `STURY_FORMAT_INI` (`14`), `STURY_FORMAT_DOTENV` (`15`), `STURY_FORMAT_HCL` (`16`), `STURY_FORMAT_PROPERTIES` (`17`), `STURY_FORMAT_LUA` (`18`), `STURY_FORMAT_XLSX` (`19`), `STURY_FORMAT_ODS` (`20`), `STURY_FORMAT_ARROW_IPC` (`21`), `STURY_FORMAT_STY` (`22`), `STURY_FORMAT_UNKNOWN` (`255`, triggers sniffing where accepted).
+- **JSON family:** `STURY_FORMAT_JSON` (`0`), `STURY_FORMAT_JSONC` (`1`), `STURY_FORMAT_JSON5` (`2`), `STURY_FORMAT_NDJSON` (`5`), `STURY_FORMAT_RFC7464` (`6`)
+- **Config and markup:** `STURY_FORMAT_YAML` (`3`), `STURY_FORMAT_XML` (`4`), `STURY_FORMAT_TOML` (`10`), `STURY_FORMAT_HTML` (`11`), `STURY_FORMAT_INI` (`14`), `STURY_FORMAT_DOTENV` (`15`), `STURY_FORMAT_HCL` (`16`), `STURY_FORMAT_PROPERTIES` (`17`), `STURY_FORMAT_LUA` (`18`)
+- **Tabular, columnar, and spreadsheets:** `STURY_FORMAT_CSV` (`7`), `STURY_FORMAT_TSV` (`8`), `STURY_FORMAT_PARQUET` (`9`), `STURY_FORMAT_XLSX` (`19`), `STURY_FORMAT_ODS` (`20`), `STURY_FORMAT_ARROW_IPC` (`21`), `STURY_FORMAT_STY` (`22`)
+- **Binary:** `STURY_FORMAT_CBOR` (`12`), `STURY_FORMAT_MSGPACK` (`13`)
+- **Auto-detect:** `STURY_FORMAT_UNKNOWN` (`255`, triggers sniffing where accepted)
 
-### Node Kinds (`stury_node_kind_t`, `uint32_t`)
+### Node kinds (`stury_node_kind_t`, `uint32_t`)
 
 `STURY_KIND_INVALID` (`0`), `STURY_KIND_NULL` (`1`), `STURY_KIND_BOOL` (`2`), `STURY_KIND_INT` (`3`), `STURY_KIND_UINT` (`4`), `STURY_KIND_FLOAT` (`5`), `STURY_KIND_STRING` (`6`), `STURY_KIND_BYTES` (`7`), `STURY_KIND_ARRAY` (`8`), `STURY_KIND_OBJECT` (`9`), `STURY_KIND_ELEMENT` (`10`), `STURY_KIND_TEXT` (`11`), `STURY_KIND_DOCUMENT` (`12`).
 
-### Query Languages (`stury_lang_t`, `uint32_t`)
+### Query languages (`stury_lang_t`, `uint32_t`)
 
 `STURY_LANG_SQ` (`0`), `STURY_LANG_JQ` (`1`), `STURY_LANG_SQL` (`2`), `STURY_LANG_JSONPATH` (`3`), `STURY_LANG_XPATH` (`4`), `STURY_LANG_CSS` (`5`), `STURY_LANG_PEG` (`6`).
 
-### Option Flag Bitmasks
+### Option flag bitmasks
 
 - **Write flags (`stury_convert`, `stury_arrow_to_format`):** `STURY_WRITE_COMPACT` (`1 << 0`), `STURY_WRITE_SORT_KEYS` (`1 << 1`), `STURY_WRITE_ASCII` (`1 << 2`), `STURY_WRITE_TAB` (`1 << 3`), `STURY_WRITE_REFUSE_FACTS` (`1 << 4`).
 - **Edit commit flags (`stury_edit_commit`):** `STURY_EDIT_REFLOW` (`1 << 0`), `STURY_EDIT_ANCHORS` (`1 << 1`), `STURY_EDIT_VERIFY` (`1 << 2`).
@@ -98,16 +98,16 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 - **HTML rewriter positions (`stury_html_pos_t`):** `STURY_HTML_POS_BEFORE` (`0`), `STURY_HTML_POS_AFTER` (`1`), `STURY_HTML_POS_PREPEND` (`2`), `STURY_HTML_POS_APPEND` (`3`), `STURY_HTML_POS_SET_INNER` (`4`), `STURY_HTML_POS_REPLACE` (`5`).
 - **Capability & fact bitmasks (`stury_caps_t`, `stury_facts_t`):** `STURY_CAP_*` (18 bits covering stream/table/multi-doc/CST/write capabilities) and `STURY_FACT_*` (14 bits covering XML attrs/namespaces/PI/DOCTYPE/CDATA, YAML tags/anchors/aliases, style, comments, CBOR tags, MsgPack ext, raw numeric, template expressions).
 
-### Opaque Handles & Owned Buffer
+### Opaque handles and owned buffer
 
 - `stury_bytes_t`: `{ uint8_t *ptr; size_t len; size_t cap; }`
 - `stury_doc_t`, `StuCursorV1` (alias `stury_cursor_t`), `stury_edit_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_html_el_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`.
 
 ---
 
-## Exported Function Reference (All 94 Symbols)
+## Exported function reference (all 94 symbols)
 
-### 1. Version, Error Detail & Buffer Management (5 symbols)
+### 1. Version, error detail, and buffer management (5 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -117,7 +117,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_last_error_clear` | `void stury_last_error_clear(void)` — Clears the calling thread's recorded error detail. |
 | `stury_bytes_free` | `void stury_bytes_free(stury_bytes_t buf)` — Releases an owned byte buffer returned by a `stury_*` call. Safe on zeroed/`NULL` buffers. |
 
-### 2. Format Discovery, Capabilities & Inspection (4 symbols)
+### 2. Format discovery, capabilities, and inspection (4 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -126,7 +126,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_format_caps` | `stury_caps_t stury_format_caps(stury_format_t fmt)` — Returns the `STURY_CAP_*` capability bitmask for `fmt`. |
 | `stury_inspect` | `stury_err_t stury_inspect(const uint8_t *data, size_t len, stury_format_t fmt, stury_bytes_t *out_json)` — Zero-scan metadata/footer inspection returned as JSON. |
 
-### 3. Apache Arrow C Data & C Stream Helpers (3 symbols)
+### 3. Apache Arrow C Data and C Stream helpers (3 symbols)
 
 `stury.h` defines `struct ArrowSchema`, `struct ArrowArray`, and `struct ArrowArrayStream` guarded by `ARROW_C_DATA_INTERFACE` and `ARROW_C_STREAM_INTERFACE` so it composes cleanly when `<arrow/c/abi.h>` is also included.
 
@@ -136,7 +136,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_arrow_array_release` | `void stury_arrow_array_release(struct ArrowArray *array)` — Null-safe helper invoking `array->release(array)` and setting `array->release = NULL`. |
 | `stury_arrow_stream_release` | `void stury_arrow_stream_release(struct ArrowArrayStream *stream)` — Null-safe helper invoking `stream->release(stream)` and setting `stream->release = NULL`. |
 
-### 4. Document & Versioned Opaque Cursor (`StuCursorV1`, 18 symbols)
+### 4. Document and versioned opaque cursor (`StuCursorV1`, 18 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -159,7 +159,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_cursor_next` | `stury_err_t stury_cursor_next(StuCursorV1 *cur, bool *out_has_next)` — Advances `cur` to its next sibling in-place; sets `*out_has_next = false` at container end. |
 | `stury_cursor_free` | `void stury_cursor_free(StuCursorV1 *cur)` — Frees a cursor handle (`NULL`-safe). |
 
-### 5. Core Multi-Format Operations, Compiled Queries & Arrow Serialization (9 symbols)
+### 5. Core multi-format operations, compiled queries, and Arrow serialization (9 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -173,7 +173,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_query_eval` | `stury_err_t stury_query_eval(const stury_query_t *query, const uint8_t *data, size_t len, stury_format_t fmt, stury_bytes_t *out_json)` — Evaluates a pre-compiled `stury_query_t` over `data[..len]` and serializes results as JSON. |
 | `stury_query_free` | `void stury_query_free(stury_query_t *query)` — Frees a compiled query handle (`NULL`-safe). |
 
-### 6. Lossless CST Editing & Range Formatting (9 symbols)
+### 6. Lossless CST editing and range formatting (9 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -187,7 +187,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_edit_apply_sq` | `stury_err_t stury_edit_apply_sq(stury_edit_t *edit, const char *expr, size_t expr_len)` — Applies an `sq` `update { ... }` script losslessly onto `edit`. |
 | `stury_fmt_range` | `stury_err_t stury_fmt_range(const uint8_t *data, size_t len, stury_format_t fmt, size_t start_byte, size_t end_byte, uint32_t flags, stury_bytes_t *out)` — Formats only the byte range `[start_byte, end_byte)` while preserving surrounding bytes. |
 
-### 7. Schema Engine (5 symbols)
+### 7. Schema engine (5 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -197,7 +197,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_schema_diff` | `stury_err_t stury_schema_diff(const stury_schema_t *old_schema, const stury_schema_t *new_schema, stury_compat_mode_t mode, stury_bytes_t *out_json)` — Analyzes backward/forward/full compatibility between two compiled schemas and returns JSON findings. |
 | `stury_schema_free` | `void stury_schema_free(stury_schema_t *schema)` — Frees a compiled schema handle (`NULL`-safe). |
 
-### 8. `.dbsty/` ACID/MVCC Directory Database (20 symbols)
+### 8. `.dbsty/` ACID/MVCC directory database (20 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -222,7 +222,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_db_compact` | `stury_err_t stury_db_compact(const stury_db_t *db, stury_bytes_t *out_stats_json_opt)` — Runs full compaction and optionally emits stats JSON. |
 | `stury_db_stat_json` | `stury_err_t stury_db_stat_json(const stury_db_t *db, stury_bytes_t *out_json)` — Returns database table/storage/version statistics as JSON. |
 
-### 9. Streaming HTML5 Rewriter (`stury_html_rewriter_*`, `stury_html_el_*`, 13 symbols)
+### 9. Streaming HTML5 rewriter (`stury_html_rewriter_*`, `stury_html_el_*`, 13 symbols)
 
 Callback types: `typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, size_t len);` and `typedef bool (*stury_html_el_fn)(void *ctx, stury_html_el_t *el);`.
 
@@ -242,7 +242,7 @@ Callback types: `typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, 
 | `stury_html_el_remove` | `void stury_html_el_remove(stury_html_el_t *el)` — Removes the element and its content. |
 | `stury_html_el_remove_and_keep_content` | `void stury_html_el_remove_and_keep_content(stury_html_el_t *el)` — Strips only the opening/closing tags, preserving inner content. |
 
-### 10. Compression & Partial JSON Streaming (8 symbols)
+### 10. Compression and partial JSON streaming (8 symbols)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -255,13 +255,13 @@ Callback types: `typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, 
 | `stury_partial_snapshot_json` | `stury_err_t stury_partial_snapshot_json(const stury_partial_t *ps, stury_bytes_t *out_json)` — Materializes a best-effort valid JSON snapshot of the partial input received so far. |
 | `stury_partial_free` | `void stury_partial_free(stury_partial_t *ps)` — Frees a partial JSON parser handle (`NULL`-safe). |
 
-## Arrow C Data & C Stream Zero-Copy Contract
+## Arrow C Data and C Stream zero-copy contract
 
 - `stury_query_stream` and `stury_db_query_stream` populate a caller-allocated `struct ArrowArrayStream`.
 - Call `stream.get_schema(&stream, &schema)` once to inspect the top-level struct schema (`format == "+s"`, child columns using Arrow C format strings such as `"l"` for `Int64`, `"vu"` for `Utf8View`/`StringView`, `"g"` for `Float64`, `"b"` for `Bool`).
 - Pull batches in a loop with `stream.get_next(&stream, &batch)`. End-of-stream is signaled by `get_next(...) == 0` with `batch.release == NULL`.
 - Each non-empty `ArrowArray` holds direct pointers to `stury`'s owned columnar buffers (zero serialization copies); call `stury_arrow_array_release(&batch)` after consuming each batch, then `stury_arrow_schema_release(&schema)` and `stury_arrow_stream_release(&stream)`.
 
-## Complete C99 Example
+## Complete C99 example
 
 For a complete, CI-verified C99 program exercising discovery, `StuCursorV1`, lossless JSONC editing, schema validation/inference, SQL `ArrowArrayStream`, and `.dbsty/` transactions with `stury_db_try_begin_write`, see [`bindings/c/tests/smoke.c`](../bindings/c/tests/smoke.c).

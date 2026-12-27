@@ -1,6 +1,6 @@
-# Expressions, Types, Operator Precedence, Closures, Modules & Embeds
+# Expressions, types, precedence, closures, modules, and embeds
 
-## Comments, Identifiers & Keywords
+## Comments, identifiers, and keywords
 
 - Line comments start with `#`.
 - **Hard keywords** (reserved in expression position, permitted after `.` and as object/shape keys):
@@ -15,7 +15,7 @@ Predefined root bindings in scope:
 - `args`: Caller-supplied arguments object (`--arg`, `--argjson`).
 - `sources`: Bound named external sources (`--with` or `source` declarations).
 
-## Literals & Data Construction
+## Literals and data construction
 
 - **Scalars:** `null`, `absent`, `true`, `false`, integers (`42`, `-7`, arbitrary-precision `BigInt`), floats (`3.14`, `1e-5`), double-quoted JSON-escaped strings (`"hi"`), single-quoted raw strings (`'hi'`, escape `'` as `''`), and interpolated format strings (`f"hello {user.name}"`, `f'id={id}'`, escape braces as `{{`/`}}`).
 - **Arrays & spreads:** `[1, 2, ...more]`
@@ -30,7 +30,7 @@ Missing keys and unmatched optional navigations evaluate to **`absent`**, which 
 - Conditions (`if`, `where`, `and`, `or`, `not`) accept booleans, `null`, and `absent` (`null` and `absent` are falsy; non-boolean scalars/containers raise a runtime error).
 - Ordering comparisons (`<`, `<=`, `>`, `>=`) against `null` return `false`, and against `absent` raise a runtime error (coalesce with `??` or guard with `present()`).
 
-## Navigation, Optional Chaining & Operators
+## Navigation, optional chaining, and operators
 
 - **Field & index access:** `x.name`, `x?.name` (returns `absent` if missing/null/wrong type), `x[0]`, `x?[0]`, slices `x[1:4]`, `x?[1:]`, and project-all `x[*]`.
 - **Semantic facts & markup attributes:** `x.@comment`, `x.&href`, and `x with { @comment: "note", &id: "1" }` (see [Update & Facts](update-and-facts.md)).
@@ -38,9 +38,9 @@ Missing keys and unmatched optional navigations evaluate to **`absent`**, which 
 - **Comparison & membership:** `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `same` (fact-sensitive equality), `is` (type/pattern test). Plain `==` / `!=` compares semantic values only and never forces loading format facts.
 - **Logic & coalescing:** `not`, `and`, `or`, `??` (coalesces `null` and `absent`).
 - **Conditionals:** `if cond then a elif cond2 then b else c` (`else` optional; yields `absent` when omitted and no branch matches).
-- **Composition without `|>`:** `sq` intentionally rejects the `|>` pipe operator to avoid `Value`-vs-`Sequence` ambiguity — compose transformations using nested calls (`lower(trim(s))`), `let` bindings, or `for` blocks. Single-bar `|` is used in **type expressions** for union types (`int | string`, see [Shapes & Check](shapes-and-check.md)).
+- **Composition without `|>`:** `sq` rejects the `|>` pipe operator to avoid Value-vs-Sequence ambiguity. Compose steps with nested calls (`lower(trim(s))`), `let` bindings, or `for` blocks. Single-bar `|` is used inside type expressions for union types (`int | string`, see [Shapes and check](shapes-and-check.md)).
 
-## Operator Precedence (Highest to Lowest)
+## Operator precedence (highest to lowest)
 
 | Level | Operators / Forms | Associativity |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ Missing keys and unmatched optional navigations evaluate to **`absent`**, which 
 - **Arrow (`->`):** Used for anonymous closures (`x -> expr`, `(a, b) -> expr`), `match` arms (`pat -> expr`), and `update` renames (`rename target -> new_key`).
 - **Line endings & separators:** `;` is optional between statements on separate lines and required between statements on one line. A `[`, `(`, or `{` at the start of a new line starts a new statement rather than indexing or calling the previous line.
 
-## Functions (`def`), Recursion & Closures
+## Functions (`def`), recursion, and closures
 
 Define named functions (optionally typed) with `def`, including bounded recursion (bounded by `max_call_depth = 256` and `max_steps = 10_000_000`):
 
@@ -82,14 +82,14 @@ add(double(3), 4)
 
 Local bindings use `let pat[: Type] = expr` with destructuring patterns (object, array, rest `...rest`, wildcard `_`).
 
-## Pattern Matching & Pattern Literals (`match`, `~r`, `~g`, `~p`, `~peg`)
+## Pattern matching and pattern literals (`match`, `~r`, `~g`, `~p`, `~peg`)
 
-`match` supports literals, `absent`, wildcards `_`, bindings, array/object destructuring with `...rest`, `or` alternation (`p1 or p2`), optional guards (`if cond`), and first-class pattern literals (see [Patterns and Universal Search](patterns-and-search.md) and [Parsing Expression Grammars](peg.md)):
+`match` supports literals, `absent`, wildcards `_`, bindings, array and object destructuring with `...rest`, `or` alternation (`p1 or p2`), optional `if` guards, and pattern literals (see [Patterns and universal search](patterns-and-search.md) and [Parsing Expression Grammars](peg.md)):
 
 - `~r/pattern/flags`: Regular expression (with named captures `(?<name>...)` and compile-time typed fragments `%{frag:name[:type]}`).
 - `~g/glob/`: Glob pattern.
 - `~p{...}`: Structural pattern literal.
-- `~peg{...}`: Cut-bounded Parsing Expression Grammar (`PEG`) literal for structured parsing of log lines and semi-structured text.
+- `~peg{...}`: Cut-bounded Parsing Expression Grammar (`PEG`) literal for parsing log lines and semi-structured text.
 
 ```sq
 match input.event {
@@ -104,9 +104,9 @@ match input.event {
 - **Namespaced import:** `import "helpers.sq" as h` (calls `h.fn(...)`).
 - **Standard library modules:** `import "std/encode" as enc`, `import "std/crypto" as crypto`, `import "std/stats" as stats`, `import "std/net" as net` (see [Builtins](builtins.md)).
 - **Flat include:** `include "shared.sq"`.
-- Module resolution uses the caller-supplied `ModuleLoader` (`search_paths`, zero ambient filesystem access in library builds), validates relative paths against traversal, and enforces `MAX_IMPORT_DEPTH = 64` and cycle detection.
+- Module imports validate relative paths against directory traversal, detect cycles, and cap nesting at 64 levels. Rust library callers supply a custom module loader (`ModuleLoader`) so imports never read arbitrary paths silently.
 
-## Cross-Language Embeds (`~lang{...}`)
+## Cross-language embeds (`~lang{...}`)
 
 Invoke any of `stury`'s other query languages inline using `~lang[(target)][:mode][#...]{...}[#...]`:
 
