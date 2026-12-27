@@ -631,11 +631,12 @@ pub(crate) fn refuse_compressed_in_place(src: &InputSource, o: &CliOptions) -> R
             .as_ref()
             .map_or(CompressionKind::None, |s| s.compression),
     };
-    if o.in_place
+    if (o.in_place || o.merge_git)
         && (src.compression() != CompressionKind::None || sniff_comp != CompressionKind::None)
     {
+        let flag = if o.merge_git { "--git" } else { "--in-place" };
         return Err(E::usage(format!(
-            "stury: {}: --in-place is not supported on compressed files (use -o FILE)",
+            "stury: {}: {flag} is not supported on compressed files (use -o FILE)",
             src.name()
         )));
     }

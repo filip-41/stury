@@ -796,12 +796,12 @@ fn validate_html_comment(body: &[u8], in_noscript: bool) -> Result<(), WriteErro
 
 fn validate_html_pi(target: &[u8], data: &[u8], in_noscript: bool) -> Result<(), WriteError> {
     if target.is_empty()
-        || !target[0].is_ascii_alphabetic()
+        || !(target[0].is_ascii_alphabetic() || target[0] == b'_')
         || target.eq_ignore_ascii_case(b"xml")
         || target.eq_ignore_ascii_case(b"xml-stylesheet")
-        || target
+        || !target[1..]
             .iter()
-            .any(|&b| is_html_ws(b) || matches!(b, b'<' | b'>' | b'?' | b'/' | 0))
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
         return Err(WriteError::UnsupportedValue(
             "HTML processing instruction has invalid target",

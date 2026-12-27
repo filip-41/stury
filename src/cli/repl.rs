@@ -475,10 +475,10 @@ impl ReplState<'_> {
 pub(crate) fn run_repl(o: &CliOptions) -> Res {
     let _guard = ReplModeGuard::enter();
     let is_tty = io::stdin().is_terminal();
-    let lang = if o.explicit_lang && o.lang != QueryLang::Peg {
+    let lang = if o.lang != QueryLang::Peg {
         o.lang
     } else {
-        QueryLang::Sq
+        QueryLang::Jq
     };
     let doc = match o.files.first() {
         Some(path) => LoadedDoc::load_file(path, o, o.from)?,

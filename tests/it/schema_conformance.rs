@@ -2085,3 +2085,87 @@ fn json_schema_test_suite_conformance() {
         );
     }
 }
+
+#[test]
+fn schema_impact_numeric_rule_labels_and_codegen_hygiene() {
+    use stury::ops::schema::codegen::{self, CodegenOptions, CodegenTarget};
+    use stury::ops::schema::{CompatMode, SubsumptionOptions, SubsumptionVerdict, analyze_impact};
+
+    // 1. Integer minimum/maximum tightening reports exact rule name (not `multipleOf`).
+    let old_min =
+        load_js(br#"{"type":"object","properties":{"id":{"type":"integer","minimum":0}}}"#);
+    let new_min =
+        load_js(br#"{"type":"object","properties":{"id":{"type":"integer","minimum":1}}}"#);
+    let rep_min = analyze_impact(
+        &old_min,
+        &new_min,
+        CompatMode::Backward,
+        &SubsumptionOptions::default(),
+    );
+    assert_eq!(rep_min.findings.len(), 1);
+    let SubsumptionVerdict::No(ce_min) = &rep_min.findings[0].verdict else {
+        panic!("expected breaking minimum tightening");
+    };
+    assert_eq!(ce_min.witness_json, "0");
+    assert_eq!(ce_min.violated_rule, "minimum");
+
+    let old_max =
+        load_js(br#"{"type":"object","properties":{"id":{"type":"integer","maximum":10}}}"#);
+    let new_max =
+        load_js(br#"{"type":"object","properties":{"id":{"type":"integer","maximum":5}}}"#);
+    let rep_max = analyze_impact(
+        &old_max,
+        &new_max,
+        CompatMode::Backward,
+        &SubsumptionOptions::default(),
+    );
+    let SubsumptionVerdict::No(ce_max) = &rep_max.findings[0].verdict else {
+        panic!("expected breaking maximum tightening");
+    };
+    assert_eq!(ce_max.violated_rule, "maximum");
+
+    let old_mul =
+        load_js(br#"{"type":"object","properties":{"n":{"type":"integer","multipleOf":2}}}"#);
+    let new_mul =
+        load_js(br#"{"type":"object","properties":{"n":{"type":"integer","multipleOf":4}}}"#);
+    let rep_mul = analyze_impact(
+        &old_mul,
+        &new_mul,
+        CompatMode::Backward,
+        &SubsumptionOptions::default(),
+    );
+    let SubsumptionVerdict::No(ce_mul) = &rep_mul.findings[0].verdict else {
+        panic!("expected breaking multipleOf tightening");
+    };
+    assert_eq!(ce_mul.violated_rule, "multipleOf");
+
+    // 2. Rust codegen omits unused std/alloc imports on simple structs.
+    let simple = load_js(br#"{"type":"object","properties":{"id":{"type":"integer"},"ok":{"type":"boolean"}},"required":["id","ok"],"additionalProperties":false}"#);
+    let rs_std = codegen::emit(&simple, CodegenTarget::Rust, &CodegenOptions::default()).unwrap();
+    assert!(
+        !rs_std.contains("BTreeMap"),
+        "unexpected unused BTreeMap import:\n{rs_std}"
+    );
+
+    let mut nostd_opts = CodegenOptions::default();
+    nostd_opts.rust_no_std = true;
+    nostd_opts.rust_serde = false;
+    let rs_nostd = codegen::emit(&simple, CodegenTarget::Rust, &nostd_opts).unwrap();
+    assert!(
+        !rs_nostd.contains("extern crate alloc")
+            && !rs_nostd.contains("alloc::boxed::Box")
+            && !rs_nostd.contains("alloc::collections::BTreeMap")
+            && !rs_nostd.contains("alloc::vec::Vec"),
+        "unexpected unused alloc imports:\n{rs_nostd}"
+    );
+
+    // 3. TypeScript codegen widens index signature over fixed and optional fields to avoid TS2411.
+    let open = load_js(
+        br#"{"type":"object","properties":{"id":{"type":"integer"},"tag":{"type":"string"}},"required":["id"],"additionalProperties":{"type":"string"}}"#,
+    );
+    let ts = codegen::emit(&open, CodegenTarget::TypeScript, &CodegenOptions::default()).unwrap();
+    assert!(
+        ts.contains("[key: string]: string | number | undefined;"),
+        "expected TS2411-safe index signature:\n{ts}"
+    );
+}

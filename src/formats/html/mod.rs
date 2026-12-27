@@ -165,17 +165,34 @@ pub fn parse_html_with_options<'src>(
     })
 }
 
-/// Parses an HTML5 fragment in the context of `context_tag` (e.g. `"body"`, `"tbody"`, `"div"`),
-/// per WHATWG §13.4.
+/// Parses an HTML5 fragment in the context of `context_tag` in the HTML namespace (e.g.
+/// `"body"`, `"tbody"`, `"div"`), per WHATWG §13.4.
 pub fn parse_html_fragment<'src>(
     src: &'src [u8],
+    context_tag: &str,
+    opts: &HtmlParseOptions,
+) -> Result<HtmlDocument<'src>, HtmlError> {
+    parse_html_fragment_in_namespace(src, Namespace::Html, context_tag, opts)
+}
+
+/// Parses an HTML5 fragment in the context of an element `(namespace, context_tag)` (e.g.
+/// `(Namespace::Html, "tbody")`, `(Namespace::Svg, "path")`, `(Namespace::MathMl, "mi")`),
+/// per WHATWG §13.4.
+///
+/// For [`Namespace::Html`], `context_tag` is matched ASCII case-insensitively. For foreign
+/// namespaces ([`Namespace::Svg`], [`Namespace::MathMl`]), `context_tag` is matched
+/// case-sensitively per DOM/WHATWG (e.g. `"foreignObject"`, `"desc"`, `"title"`, `"mi"`,
+/// `"annotation-xml"`).
+pub fn parse_html_fragment_in_namespace<'src>(
+    src: &'src [u8],
+    namespace: Namespace,
     context_tag: &str,
     opts: &HtmlParseOptions,
 ) -> Result<HtmlDocument<'src>, HtmlError> {
     if context_tag.is_empty() {
         return Err(HtmlError::InvalidOption("context_tag must not be empty"));
     }
-    let built = tree_builder::parse_fragment(src, context_tag, opts)?;
+    let built = tree_builder::parse_fragment(src, namespace, context_tag, opts)?;
     let (tape, facts) = built.arena.finalize(src, built.root_id)?;
     Ok(HtmlDocument {
         tape,

@@ -301,6 +301,41 @@ fn jq_cfg(o: &CliOptions) -> JqRunConfig {
     c
 }
 
+fn jq_cross_dialect_hint(o: &CliOptions, src: &str) -> Option<String> {
+    if let Some(h) = existing_file_filter_hint(o, src) {
+        return Some(h);
+    }
+    if o.explicit_lang {
+        return None;
+    }
+    let t = src.trim_start();
+    let b1_alpha = t.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic);
+    let up = t.to_ascii_uppercase();
+    let msg = if up.starts_with("SELECT ") || up.starts_with("WITH ") {
+        "query looks like SQL; pass --sql"
+    } else if t.starts_with("$.") || t.starts_with("$[") {
+        "query looks like JSONPath; pass --jsonpath"
+    } else if t.starts_with("//") || (t.starts_with('/') && b1_alpha) {
+        "query looks like XPath; pass --xpath"
+    } else if t.starts_with("for ")
+        || t.starts_with("from ")
+        || t.starts_with("input.")
+        || t.starts_with("input[")
+        || t.starts_with("check ")
+        || t.starts_with("check{")
+        || t.starts_with("update ")
+        || t.starts_with("update{")
+        || t.starts_with("shape ")
+        || t.starts_with("let ")
+        || (t.starts_with("def ") && t.contains('='))
+    {
+        "expression looks like sq; pass --sq (or set defaults.query_lang = \"sq\" in stury.toml)"
+    } else {
+        return None;
+    };
+    Some(msg.to_owned())
+}
+
 fn compile_jq_cli(
     o: &CliOptions,
     flt: &str,
@@ -322,7 +357,7 @@ fn compile_jq_cli(
     };
     stury::lang::jq::compile_jq_with_options(flt, &copts).map_err(|e| {
         let mut err = E::compile(format!("{e}"), Some(flt), Some(e.offset));
-        if let Some(h) = existing_file_filter_hint(o, flt) {
+        if let Some(h) = jq_cross_dialect_hint(o, flt) {
             err = err.with_hint(h);
         }
         err

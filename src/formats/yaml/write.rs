@@ -19,7 +19,8 @@ use crate::model::write::{
 use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
 
 use super::cst::{
-    QuotingPolicy, YamlScalarStyle, format_yaml_string_bytes, is_yaml_anchor_char, needs_quoting,
+    QuotingPolicy, YamlScalarStyle, format_yaml_string_bytes, is_yaml_anchor_char,
+    needs_quoting_for_schema,
 };
 
 #[cfg(feature = "__columnar")]
@@ -46,21 +47,8 @@ fn is_fast_plain_ascii(b: &[u8], is_key: bool) -> bool {
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/'))
 }
 
+pub use super::YamlSchema;
 pub use crate::model::write::FactsPolicy;
-
-/// YAML tag-resolution schema dialect for reader/writer configuration (`--yaml-schema`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum YamlSchema {
-    /// YAML 1.2 Core Schema (default).
-    #[default]
-    Core,
-    /// YAML 1.2 JSON Schema.
-    Json,
-    /// YAML 1.2 Failsafe Schema (all scalars remain strings).
-    Failsafe,
-    /// Legacy YAML 1.1 compatibility schema.
-    Yaml11,
-}
 
 /// Extended options for [`YamlWriter`] and [`YamlBatchWriter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,16 +106,23 @@ struct YamlFmtCfg {
     sort_keys: bool,
     ascii: bool,
     quoting: QuotingPolicy,
+    schema: YamlSchema,
 }
 
 impl YamlFmtCfg {
     fn from_opts(opts: &YamlWriteOptions) -> Self {
+        let quoting = match opts.schema {
+            YamlSchema::Yaml11 => QuotingPolicy::Yaml11Safe,
+            YamlSchema::Json => QuotingPolicy::Yaml12Strict,
+            YamlSchema::Core | YamlSchema::Failsafe => opts.quoting,
+        };
         Self {
             indent_step: usize::from(opts.base.indent).max(1),
             compact: opts.base.compact,
             sort_keys: opts.base.sort_keys,
             ascii: opts.base.ascii,
-            quoting: opts.quoting,
+            quoting,
+            schema: opts.schema,
         }
     }
 }
@@ -196,6 +191,11 @@ impl<'a, 'b> YamlSink<'a, 'b> {
 
     fn emit_f64(&mut self, f: f64) -> Result<(), WriteError> {
         if !f.is_finite() {
+            if self.cfg.schema == YamlSchema::Json {
+                return Err(WriteError::UnsupportedValue(
+                    "YAML JSON schema does not support non-finite floats",
+                ));
+            }
             return self.push_bytes(if f.is_nan() {
                 b".nan"
             } else if f.is_sign_negative() {
@@ -306,7 +306,7 @@ impl<'a, 'b> YamlSink<'a, 'b> {
             .then_some(YamlScalarStyle::Literal)
             .or(preferred);
         if eff.is_none_or(|st| st == YamlScalarStyle::Plain)
-            && !needs_quoting(s, flow, is_key, self.cfg.quoting)
+            && !needs_quoting_for_schema(s, flow, is_key, self.cfg.quoting, self.cfg.schema)
         {
             return self.push_bytes(bytes);
         }
@@ -591,6 +591,13 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
         indent: usize,
         preferred: Option<YamlScalarStyle>,
     ) -> Result<(), WriteError> {
+        if self.sink.cfg.schema == YamlSchema::Failsafe
+            && !matches!(node.kind(), Some(NodeKind::String | NodeKind::Text))
+        {
+            return Err(WriteError::UnsupportedValue(
+                "YAML failsafe schema only supports string scalars",
+            ));
+        }
         if write_tape_num_bool(node, true, &mut self.sink.buf) {
             return self.sink.flush_if_full();
         }
@@ -1203,6 +1210,11 @@ impl FormatBatchWriter for YamlBatchWriter {
                     em.sink.push_sep(blk, b":\n", b": ", child_ind)?;
                     em.emit_node(0, if compact { 0 } else { child_ind }, compact, 1)?;
                 } else {
+                    if sink.cfg.schema == YamlSchema::Failsafe {
+                        return Err(WriteError::UnsupportedValue(
+                            "YAML failsafe schema only supports string scalars",
+                        ));
+                    }
                     sink.push_bytes(b": null")?;
                 }
                 if !compact {

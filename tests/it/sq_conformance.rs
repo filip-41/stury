@@ -2580,3 +2580,66 @@ fn standalone_sql_sq_embed_evaluates_once_on_null_input() {
         vec![vec![ScalarValue::Int64(11)], vec![ScalarValue::Int64(21)]]
     );
 }
+
+#[test]
+fn sq_peg_multiline_match_bindings_and_quoted_urls() {
+    let eng = QueryEngine::new();
+    let query = r#"
+        match input {
+            ~peg{
+                entry <-
+                    "https://api.example.com/"
+                    service: [a-z]+
+                    "/"
+                    version: [0-9]+ :int
+            } -> { service, version },
+            _ -> null
+        }
+    "#;
+    let res = eng
+        .query_sq_value(
+            query,
+            ScalarValue::Utf8("https://api.example.com/billing/42".into()),
+            &SqRunOptions::default(),
+        )
+        .expect("multi-line ~peg match");
+    assert_eq!(
+        scalar_to_json(&res.values[0]),
+        r#"{"service":"billing","version":42}"#
+    );
+}
+
+#[test]
+fn sq_null_coalesce_unboxes_tape_backed_null() {
+    let eng = QueryEngine::new();
+    let json = br#"{"user":{"role":null,"active":false}}"#;
+    let role = eng
+        .query_sq_doc(
+            r#"input.user.role ?? "member""#,
+            json,
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("null coalesce on tape-backed null");
+    assert_eq!(scalar_to_json(&role.values[0]), r#""member""#);
+
+    let missing = eng
+        .query_sq_doc(
+            r#"input.user.missing ?? "member""#,
+            json,
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("null coalesce on absent field");
+    assert_eq!(scalar_to_json(&missing.values[0]), r#""member""#);
+
+    let active = eng
+        .query_sq_doc(
+            r#"input.user.active ?? true"#,
+            json,
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("null coalesce preserves false");
+    assert_eq!(scalar_to_json(&active.values[0]), "false");
+}

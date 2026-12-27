@@ -128,7 +128,6 @@ pub(crate) struct Tokenizer<'a> {
     pub(crate) src_has_cr: bool,
     pub(crate) any_attr_colon: bool,
     pub(crate) attr_limit_exceeded: bool,
-    pi_close_exhausted: bool,
     last_start_tag: Vec<u8>,
     pub(crate) scratch: Vec<u8>,
     pub(crate) attrs: Vec<RawAttr>,
@@ -209,7 +208,6 @@ impl<'a> Tokenizer<'a> {
             src_has_cr,
             any_attr_colon: false,
             attr_limit_exceeded: false,
-            pi_close_exhausted: false,
             last_start_tag: Vec::new(),
             scratch: Vec::new(),
             attrs: Vec::with_capacity(8),
@@ -593,54 +591,68 @@ impl<'a> Tokenizer<'a> {
         Token::Comment(self.text_tok_from_slice(start, end, true))
     }
 
+    /// Scans `<?...` per WHATWG HTML Living Standard §13.2.5.72–76 (`Living2026`), or falls back
+    /// unconditionally to a bogus comment under `SpecMode::Html5LibLegacy`.
     fn scan_question_mark(&mut self) -> Token {
         let start = self.pos;
-        if self.spec_mode == SpecMode::Html5LibLegacy
-            || self.pi_close_exhausted
-            || !self.src.get(start).is_some_and(u8::is_ascii_alphabetic)
-        {
+        if self.spec_mode == SpecMode::Html5LibLegacy {
             self.pos = start - 1;
             return self.scan_bogus_comment();
         }
-        let mut t_end = start;
-        while t_end < self.src.len()
-            && !is_html_ws(self.src[t_end])
-            && !matches!(self.src[t_end], b'?' | b'>')
-        {
-            t_end += 1;
+        // §13.2.5.72 Processing instruction open state.
+        let Some(&first) = self.src.get(start) else {
+            return Token::Eof;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            self.pos = start - 1;
+            return self.scan_bogus_comment();
+        }
+        // §13.2.5.73 Processing instruction target state.
+        let mut t_end = start + 1;
+        while t_end < self.src.len() {
+            let b = self.src[t_end];
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+                t_end += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(&delim) = self.src.get(t_end) else {
+            self.pos = self.src.len();
+            return Token::Eof;
+        };
+        if !(is_html_ws(delim) || matches!(delim, b'?' | b'>')) {
+            self.pos = start - 1;
+            return self.scan_bogus_comment();
         }
         let target = &self.src[start..t_end];
-        if t_end >= self.src.len()
-            || self.src[t_end] == b'>'
-            || target.eq_ignore_ascii_case(b"xml")
-            || target.eq_ignore_ascii_case(b"xml-stylesheet")
-        {
+        if target.eq_ignore_ascii_case(b"xml") || target.eq_ignore_ascii_case(b"xml-stylesheet") {
             self.pos = start - 1;
             return self.scan_bogus_comment();
         }
+        // §13.2.5.74 After processing instruction target state.
         let mut d_start = t_end;
         while d_start < self.src.len() && is_html_ws(self.src[d_start]) {
             d_start += 1;
         }
-        let mut cur = d_start;
-        while let Some(off) = memchr::memchr(b'?', &self.src[cur..]) {
-            cur += off;
-            if self.src.get(cur + 1) == Some(&b'>') {
-                self.pos = cur + 2;
-                let t_lo = self.scratch.len();
-                normalize_into(&mut self.scratch, &self.src[start..t_end], true);
-                let d_lo = self.scratch.len();
-                normalize_into(&mut self.scratch, &self.src[d_start..cur], true);
-                return Token::Pi(
-                    TokSpan::Scratch(t_lo, d_lo - t_lo),
-                    TokSpan::Scratch(d_lo, self.scratch.len() - d_lo),
-                );
-            }
-            cur += 1;
-        }
-        self.pi_close_exhausted = true;
-        self.pos = start - 1;
-        self.scan_bogus_comment()
+        // §13.2.5.75–76 Processing instruction data & questionable states:
+        // terminates at the first `>` (stripping at most one immediately preceding `?`),
+        // or emits EOF if unclosed.
+        let Some(off) = memchr::memchr(b'>', &self.src[d_start..]) else {
+            self.pos = self.src.len();
+            return Token::Eof;
+        };
+        let gt = d_start + off;
+        let d_end = if gt > d_start && self.src[gt - 1] == b'?' {
+            gt - 1
+        } else {
+            gt
+        };
+        self.pos = gt + 1;
+        Token::Pi(
+            TokSpan::Src(start, t_end - start),
+            self.text_tok_from_slice(d_start, d_end, true),
+        )
     }
 
     fn scan_cdata(&mut self) -> Token {

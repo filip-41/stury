@@ -8,9 +8,14 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use stury::formats::json as fjson;
+use stury::formats::sheet::{
+    CellEdit, CellValue, PatchOptions, SheetLimits, SheetReadOptions, SheetReader, SheetSelector,
+    SheetTarget, format_a1, parse_a1, patch_workbook,
+};
 use stury::lang::did_you_mean;
 use stury::model::columnar::ScalarValue;
 use stury::model::cst::{SourceEncoding, SyntaxKind as SK};
+use stury::model::facts::FactMask;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::ops::diff::{DiffOp, DiffValue, apply_patch_to_session, parse_json_patch};
 use stury::ops::edit::{
@@ -28,7 +33,7 @@ use super::input::{
     Res, emit_bytes, input_files, jopts, map_write_err, read_opts_from_cli, resolve_filter,
 };
 use super::io::{open_input_cli, open_input_raw, read_text_file, refuse_compressed_in_place};
-use super::out::{OutWriter, resolve_diff_color};
+use super::out::{OutWriter, check_binary_stdout_tty, resolve_diff_color};
 use super::parity::{merge_patch_to_diff_ops, validate_dups_bytes};
 use super::report_ci::CiFinding;
 
@@ -130,6 +135,32 @@ fn resolve_steps<'a>(s: &mut EditSession, path: &'a [Step]) -> Result<Vec<EditSt
     Ok(out)
 }
 
+fn root_markup_tag(tape: &stury::model::TreeTape<'_>) -> Option<String> {
+    use stury::model::NodeKind;
+    let nodes = tape.nodes();
+    let root = *nodes.first()?;
+    let elem = match root.kind() {
+        Some(NodeKind::Element) => 0,
+        Some(NodeKind::Document) => {
+            let end = (root.n() as usize).min(nodes.len());
+            let mut cur = 1;
+            let mut found = None;
+            while cur < end {
+                if nodes[cur].kind() == Some(NodeKind::Element) {
+                    found = Some(cur);
+                    break;
+                }
+                cur = tape.next_sibling(cur);
+            }
+            found?
+        }
+        _ => return None,
+    };
+    let name_node = *nodes.get(elem + 1)?;
+    let raw = tape.raw_bytes(name_node)?;
+    Some(String::from_utf8_lossy(raw).into_owned())
+}
+
 fn diagnose_edit_error(nm: &str, s: &EditSession, path: &[Step], err: EditError) -> E {
     if !matches!(err, EditError::NotFound | EditError::InvalidTarget) || path.is_empty() {
         return E::rt_at(nm, err);
@@ -138,7 +169,14 @@ fn diagnose_edit_error(nm: &str, s: &EditSession, path: &[Step], err: EditError)
     let Ok((tape, _, _)) = s.project_tape() else {
         return E::rt_at(nm, format!("{err} at path '{full}'"));
     };
-    let root = tape.to_scalar(0);
+    let unwrapped_root = tape.to_scalar(0);
+    let markup_root_tag = matches!(s.format(), F::Xml | F::Html)
+        .then(|| root_markup_tag(&tape))
+        .flatten();
+    let root = match &markup_root_tag {
+        Some(tag) => ScalarValue::Struct(vec![(tag.clone().into_boxed_str(), unwrapped_root)]),
+        None => unwrapped_root,
+    };
     let mut cur = &root;
     for (idx, st) in path.iter().enumerate() {
         match (cur, st) {
@@ -156,7 +194,15 @@ fn diagnose_edit_error(nm: &str, s: &EditSession, path: &[Step], err: EditError)
                         nm,
                         format!("key '{k}' not found at '{parent}' (path '{full}')"),
                     );
-                    if let Some(sug) = did_you_mean(k, keys.iter().copied()) {
+                    if idx == 0
+                        && let Some(ref tag) = markup_root_tag
+                        && let Some((_, ScalarValue::Struct(inner))) = fs.first()
+                        && inner.iter().any(|(fk, _)| fk.as_ref() == k.as_str())
+                    {
+                        cli_err = cli_err.with_hint(format!(
+                            "XML/HTML edit paths include the root element tag; try '.{tag}{full}' (root element: '{tag}')"
+                        ));
+                    } else if let Some(sug) = did_you_mean(k, keys.iter().copied()) {
                         cli_err = cli_err.with_hint(format!(
                             "did you mean '{sug}'? (or pass --create to insert missing keys)"
                         ));
@@ -459,11 +505,15 @@ pub(crate) fn run_cst_edit_loop(
         if eff.dups == CliDupsPolicy::Refuse {
             validate_dups_bytes(&raw, fmt, &nm, &read_opts_from_cli(&eff), eff.dups)?;
         }
-        if fmt != F::Html && !fmt.caps().flags.contains(C::HAS_CST) {
+        if !matches!(fmt, F::Html | F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
             return Err(E::rt_at(
                 &nm,
                 format!("lossless edit is not supported for format '{}'", fmt.name()),
             ));
+        }
+        let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
+        if is_sheet && !o.check && !o.diff_preview && !o.in_place {
+            check_binary_stdout_tty(o, fmt)?;
         }
         docs += 1;
         let commit = match edit_one(&nm, &raw, fmt, eo)? {
@@ -506,7 +556,17 @@ pub(crate) fn run_cst_edit_loop(
             }
             continue;
         }
-        let dirty = bytes != raw.as_slice();
+        let (dirty, diff_old, diff_new) = if is_sheet {
+            let old_s = format_sheet_summary(&raw);
+            let new_s = format_sheet_summary(bytes);
+            let changed = match (&old_s, &new_s) {
+                (Some(a), Some(b)) => a != b,
+                _ => bytes != raw.as_slice(),
+            };
+            (changed, old_s, new_s)
+        } else {
+            (bytes != raw.as_slice(), None, None)
+        };
         if o.check {
             if dirty {
                 if let Some(ref mut sess) = ci {
@@ -523,7 +583,12 @@ pub(crate) fn run_cst_edit_loop(
         } else if o.diff_preview {
             dirty_any |= dirty;
             if dirty {
-                let udiff = format_unified_diff(&nm, &raw, bytes, diff_color);
+                let udiff = match (&diff_old, &diff_new) {
+                    (Some(a), Some(b)) => {
+                        format_unified_diff(&nm, a.as_bytes(), b.as_bytes(), diff_color)
+                    }
+                    _ => format_unified_diff(&nm, &raw, bytes, diff_color),
+                };
                 if let Some(ex) = emit_bytes(o, fp, udiff.as_bytes(), out.as_mut().unwrap())? {
                     return Ok((ex, docs, dirty_any));
                 }
@@ -622,9 +687,337 @@ pub(crate) fn is_sq_edit_script(o: &CliOptions, script: &str) -> bool {
         || t.starts_with("rename("))
 }
 
+pub(crate) fn is_dot_edit_script(script: &str) -> bool {
+    let t = script.trim_start();
+    t.starts_with('.') || t.starts_with("del(") || t.starts_with("add(") || t.starts_with("rename(")
+}
+
+pub(crate) fn format_sheet_summary(bytes: &[u8]) -> Option<String> {
+    use std::fmt::Write as _;
+    let reader = SheetReader::open(bytes).ok()?;
+    let wb = reader.read_workbook(&SheetReadOptions::default()).ok()?;
+    let mut out = String::new();
+    for sh in &wb.sheets {
+        for (&coord, cell) in &sh.cells {
+            let a1 = format_a1(coord);
+            let _ = write!(out, "{}!{a1} = ", sh.name);
+            if let Some(ref f) = cell.formula {
+                let _ = writeln!(out, "={f} (cached: {:?})", cell.value);
+            } else {
+                let _ = writeln!(out, "{:?}", cell.value);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn resolve_default_sheet_target(raw: &[u8], sheet_opt: Option<&str>) -> SheetTarget {
+    let Some(name) = sheet_opt else {
+        return SheetTarget::Index(0);
+    };
+    if let Ok(r) = SheetReader::open(raw)
+        && r.resolve_sheet(&SheetSelector::Name(name.to_owned()))
+            .is_ok()
+    {
+        return SheetTarget::Name(name.to_owned());
+    }
+    if let Ok(idx) = name.parse::<usize>() {
+        return SheetTarget::Index(idx);
+    }
+    SheetTarget::Name(name.to_owned())
+}
+
+fn parse_sheet_step_target(
+    raw: &[u8],
+    nm: &str,
+    steps: &[Step],
+    sheet_opt: Option<&str>,
+) -> Result<(SheetTarget, stury::formats::sheet::CellCoord), E> {
+    let bad = |msg: &str| {
+        E::rt_at(nm, msg)
+            .with_hint("use A1 cell paths like '.A1 = 42' or '.Sheet1.B2 = \"=SUM(A1:A5)\"'")
+    };
+    match steps {
+        [Step::Key(cell)] => {
+            let coord = parse_a1(cell)
+                .ok_or_else(|| bad(&format!("invalid A1 cell reference '{cell}'")))?;
+            Ok((resolve_default_sheet_target(raw, sheet_opt), coord))
+        }
+        [Step::Key(sheet), Step::Key(cell)] => {
+            let coord = parse_a1(cell)
+                .ok_or_else(|| bad(&format!("invalid A1 cell reference '{cell}'")))?;
+            Ok((SheetTarget::Name(sheet.clone()), coord))
+        }
+        [Step::Idx(idx), Step::Key(cell)] if *idx >= 0 => {
+            let coord = parse_a1(cell)
+                .ok_or_else(|| bad(&format!("invalid A1 cell reference '{cell}'")))?;
+            Ok((SheetTarget::Index(*idx as usize), coord))
+        }
+        _ => Err(bad(&format!(
+            "unsupported spreadsheet edit path '{}'",
+            format_step_path(steps)
+        ))),
+    }
+}
+
+fn value_spec_to_cell_edit(
+    nm: &str,
+    sheet: SheetTarget,
+    coord: stury::formats::sheet::CellCoord,
+    val: &ValueSpec,
+) -> Result<CellEdit, E> {
+    Ok(match val {
+        ValueSpec::Null => CellEdit::ClearCell { sheet, coord },
+        ValueSpec::Bool(b) => CellEdit::SetValue {
+            sheet,
+            coord,
+            value: CellValue::Bool(*b),
+        },
+        ValueSpec::Int(i) => CellEdit::SetValue {
+            sheet,
+            coord,
+            value: CellValue::Int(*i),
+        },
+        ValueSpec::Float(f) => CellEdit::SetValue {
+            sheet,
+            coord,
+            value: CellValue::Float(*f),
+        },
+        ValueSpec::String(s) if s.starts_with('=') => CellEdit::SetFormula {
+            sheet,
+            coord,
+            formula: s.clone(),
+        },
+        ValueSpec::String(s) => CellEdit::SetValue {
+            sheet,
+            coord,
+            value: CellValue::Str(s.clone()),
+        },
+        _ => {
+            return Err(E::rt_at(
+                nm,
+                "spreadsheet cells only accept scalar values (number, string, bool, null) or '=...' formulas",
+            ));
+        }
+    })
+}
+
+fn diff_pointer_to_steps(nm: &str, ptr: &str) -> Result<Vec<Step>, E> {
+    let rest = ptr
+        .strip_prefix('/')
+        .ok_or_else(|| E::rt_at(nm, format!("invalid JSON Pointer '{ptr}'")))?;
+    let mut out = Vec::new();
+    for seg in rest.split('/') {
+        let dec = seg.replace("~1", "/").replace("~0", "~");
+        if out.is_empty()
+            && dec.chars().all(|c| c.is_ascii_digit())
+            && !dec.is_empty()
+            && let Ok(i) = dec.parse::<isize>()
+        {
+            out.push(Step::Idx(i));
+            continue;
+        }
+        out.push(Step::Key(dec));
+    }
+    Ok(out)
+}
+
+fn diff_ops_to_cell_edits(
+    raw: &[u8],
+    nm: &str,
+    patch_ops: &[DiffOp],
+    sheet_opt: Option<&str>,
+) -> Result<Vec<CellEdit>, E> {
+    let mut out = Vec::with_capacity(patch_ops.len());
+    for op in patch_ops {
+        match op {
+            DiffOp::Add { path, value } | DiffOp::Replace { path, value, .. } => {
+                let steps = diff_pointer_to_steps(nm, path)?;
+                let (sheet, coord) = parse_sheet_step_target(raw, nm, &steps, sheet_opt)?;
+                let vs = value.to_value_spec().map_err(|e| E::rt_at(nm, e))?;
+                out.push(value_spec_to_cell_edit(nm, sheet, coord, &vs)?);
+            }
+            DiffOp::Remove { path } => {
+                let steps = diff_pointer_to_steps(nm, path)?;
+                let (sheet, coord) = parse_sheet_step_target(raw, nm, &steps, sheet_opt)?;
+                out.push(CellEdit::ClearCell { sheet, coord });
+            }
+            _ => {
+                return Err(E::rt_at(
+                    nm,
+                    "spreadsheet patching only supports 'add', 'replace', and 'remove' patch operations",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn patch_sheet_commit(
+    raw: &[u8],
+    nm: &str,
+    edits: &[CellEdit],
+    max_memory: Option<usize>,
+) -> Result<CommitResult, E> {
+    let mut limits = SheetLimits::default();
+    if let Some(cap) = max_memory {
+        limits.max_uncompressed_bytes = cap;
+    }
+    let opts = PatchOptions {
+        recalculate: true,
+        limits,
+    };
+    let bytes = patch_workbook(raw, edits, &opts).map_err(|e| E::rt_at(nm, e))?;
+    Ok(CommitResult {
+        bytes,
+        edits: Vec::new(),
+        dropped: FactMask::NONE,
+        unshared: Vec::new(),
+        encoding: SourceEncoding::Utf8 { has_bom: false },
+    })
+}
+
+fn edit_ops_to_cell_edits(
+    raw: &[u8],
+    nm: &str,
+    ops: &[EditOp],
+    sheet_opt: Option<&str>,
+) -> Result<Vec<CellEdit>, E> {
+    let mut edits = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            EditOp::Set(p, v) | EditOp::Add(p, v) => {
+                let (sheet, coord) = parse_sheet_step_target(raw, nm, p, sheet_opt)?;
+                edits.push(value_spec_to_cell_edit(nm, sheet, coord, v)?);
+            }
+            EditOp::Del(p) => {
+                let (sheet, coord) = parse_sheet_step_target(raw, nm, p, sheet_opt)?;
+                edits.push(CellEdit::ClearCell { sheet, coord });
+            }
+            EditOp::JsonPatch(patch_ops) => {
+                edits.extend(diff_ops_to_cell_edits(raw, nm, patch_ops, sheet_opt)?);
+            }
+            EditOp::Rename(..) => {
+                return Err(E::rt_at(
+                    nm,
+                    "rename() is not supported on spreadsheet cell edits",
+                ));
+            }
+        }
+    }
+    Ok(edits)
+}
+
+pub(crate) fn patch_sheet_with_script(
+    raw: &[u8],
+    nm: &str,
+    script: &str,
+    sheet_opt: Option<&str>,
+    max_memory: Option<usize>,
+) -> Result<Vec<u8>, E> {
+    let ops = parse_edit_script(script)?;
+    let edits = edit_ops_to_cell_edits(raw, nm, &ops, sheet_opt)?;
+    Ok(patch_sheet_commit(raw, nm, &edits, max_memory)?.bytes)
+}
+
+pub(crate) fn patch_sheet_with_diff_ops(
+    raw: &[u8],
+    nm: &str,
+    patch_ops: &[DiffOp],
+    sheet_opt: Option<&str>,
+    max_memory: Option<usize>,
+) -> Result<Vec<u8>, E> {
+    let edits = diff_ops_to_cell_edits(raw, nm, patch_ops, sheet_opt)?;
+    Ok(patch_sheet_commit(raw, nm, &edits, max_memory)?.bytes)
+}
+
+fn apply_edit_ops_to_session(
+    s: &mut EditSession,
+    nm: &str,
+    ops: &[EditOp],
+    create: bool,
+) -> Result<(), E> {
+    for op in ops {
+        match op {
+            EditOp::JsonPatch(patch_ops) => {
+                apply_patch_to_session(s, patch_ops).map_err(|e| E::rt_at(nm, e))?;
+            }
+            EditOp::Set(p, v) => {
+                let st = resolve_steps(s, p)?;
+                let res = if create {
+                    s.set_path(&st, v.clone(), true)
+                } else {
+                    s.set(EditTarget::Path(&st), v.clone())
+                };
+                res.map_err(|e| diagnose_edit_error(nm, s, p, e))?;
+            }
+            EditOp::Add(p, v) => {
+                let Some((leaf, parent)) = p.split_last() else {
+                    return Err(E::rt_at(nm, EditError::InvalidTarget));
+                };
+                if let Step::Idx(raw_i) = leaf {
+                    let parent_st = resolve_steps(s, parent)?;
+                    let Some(len) = seq_len_at(s, &parent_st) else {
+                        return Err(diagnose_edit_error(nm, s, p, EditError::InvalidTarget));
+                    };
+                    let idx = if *raw_i >= 0 {
+                        let i = *raw_i as usize;
+                        if i > len {
+                            return Err(diagnose_edit_error(nm, s, p, EditError::NotFound));
+                        }
+                        i
+                    } else {
+                        let abs = (-*raw_i) as usize;
+                        if abs > len {
+                            return Err(diagnose_edit_error(nm, s, p, EditError::NotFound));
+                        }
+                        len - abs
+                    };
+                    let _ = s
+                        .insert(
+                            EditTarget::Path(&parent_st),
+                            Position::At(idx),
+                            InsertSpec::Item(v.clone()),
+                        )
+                        .map_err(|e| diagnose_edit_error(nm, s, p, e))?;
+                } else {
+                    let st = resolve_steps(s, p)?;
+                    s.set_path(&st, v.clone(), create)
+                        .map_err(|e| diagnose_edit_error(nm, s, p, e))?;
+                }
+            }
+            EditOp::Del(p) => {
+                let st = resolve_steps(s, p)?;
+                s.delete(EditTarget::Path(&st))
+                    .map_err(|e| diagnose_edit_error(nm, s, p, e))?;
+            }
+            EditOp::Rename(p, k) => {
+                let st = resolve_steps(s, p)?;
+                s.rename(EditTarget::Path(&st), k)
+                    .map_err(|e| diagnose_edit_error(nm, s, p, e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_edit_script_to_session(
+    s: &mut EditSession,
+    nm: &str,
+    script: &str,
+    create: bool,
+) -> Result<(), E> {
+    let ops = parse_edit_script(script)?;
+    apply_edit_ops_to_session(s, nm, &ops, create)
+}
+
 pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str, cfg: Option<&ProjectConfig>) -> Res {
     let ops = parse_edit_script(script)?;
     let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
+        if matches!(fmt, F::Xlsx | F::Ods) {
+            let edits = edit_ops_to_cell_edits(raw, nm, &ops, o.sheet.as_deref())?;
+            return patch_sheet_commit(raw, nm, &edits, o.max_memory).map(Ok);
+        }
         let ee = |e: EditError| E::rt_at(nm, e);
         if !o.create
             && matches!(fmt, F::Json | F::Hcl)
@@ -634,67 +1027,7 @@ pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str, cfg: Option<&Projec
         }
         let mut s = EditSession::parse_encoded(raw, None, fmt).map_err(ee)?;
         s.set_edit_anchors(eo.edit_anchors);
-        for op in &ops {
-            match op {
-                EditOp::JsonPatch(patch_ops) => {
-                    apply_patch_to_session(&mut s, patch_ops).map_err(|e| E::rt_at(nm, e))?;
-                }
-                EditOp::Set(p, v) => {
-                    let st = resolve_steps(&mut s, p)?;
-                    let res = if o.create {
-                        s.set_path(&st, v.clone(), true)
-                    } else {
-                        s.set(EditTarget::Path(&st), v.clone())
-                    };
-                    res.map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
-                }
-                EditOp::Add(p, v) => {
-                    let Some((leaf, parent)) = p.split_last() else {
-                        return Err(E::rt_at(nm, EditError::InvalidTarget));
-                    };
-                    if let Step::Idx(raw_i) = leaf {
-                        let parent_st = resolve_steps(&mut s, parent)?;
-                        let Some(len) = seq_len_at(&mut s, &parent_st) else {
-                            return Err(diagnose_edit_error(nm, &s, p, EditError::InvalidTarget));
-                        };
-                        let idx = if *raw_i >= 0 {
-                            let i = *raw_i as usize;
-                            if i > len {
-                                return Err(diagnose_edit_error(nm, &s, p, EditError::NotFound));
-                            }
-                            i
-                        } else {
-                            let abs = (-*raw_i) as usize;
-                            if abs > len {
-                                return Err(diagnose_edit_error(nm, &s, p, EditError::NotFound));
-                            }
-                            len - abs
-                        };
-                        let _ = s
-                            .insert(
-                                EditTarget::Path(&parent_st),
-                                Position::At(idx),
-                                InsertSpec::Item(v.clone()),
-                            )
-                            .map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
-                    } else {
-                        let st = resolve_steps(&mut s, p)?;
-                        s.set_path(&st, v.clone(), o.create)
-                            .map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
-                    }
-                }
-                EditOp::Del(p) => {
-                    let st = resolve_steps(&mut s, p)?;
-                    s.delete(EditTarget::Path(&st))
-                        .map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
-                }
-                EditOp::Rename(p, k) => {
-                    let st = resolve_steps(&mut s, p)?;
-                    s.rename(EditTarget::Path(&st), k)
-                        .map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
-                }
-            }
-        }
+        apply_edit_ops_to_session(&mut s, nm, &ops, o.create)?;
         s.commit(eo).map(Ok).map_err(ee)
     })?;
     Ok(ex)
@@ -760,6 +1093,10 @@ pub(crate) fn run_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         )
     })?;
     let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
+        if matches!(fmt, F::Xlsx | F::Ods) {
+            let edits = diff_ops_to_cell_edits(raw, nm, &patch_ops, o.sheet.as_deref())?;
+            return patch_sheet_commit(raw, nm, &edits, o.max_memory).map(Ok);
+        }
         let mut s = EditSession::parse_encoded(raw, None, fmt).map_err(|e| E::rt_at(nm, e))?;
         s.set_edit_anchors(eo.edit_anchors);
         apply_patch_to_session(&mut s, &patch_ops).map_err(|e| E::rt_at(nm, e))?;

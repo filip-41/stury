@@ -211,6 +211,7 @@ fn set_lang(o: &mut CliOptions, l: QueryLang) -> Result<(), CliError> {
     }
     o.lang = l;
     o.explicit_lang = true;
+    o.cli_set.lang = true;
     Ok(())
 }
 
@@ -1039,6 +1040,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
         && let Some(lang) = lang_from_name(&ext.to_ascii_lowercase())
     {
         o.lang = lang;
+        o.cli_set.lang = true;
     }
     if o.subcommand == Subcommand::Validate
         && o.explicit_lang

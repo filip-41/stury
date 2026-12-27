@@ -93,26 +93,28 @@ pub(crate) type TriviaPiece = ();
 pub use format::convert_yaml_to_json;
 #[cfg(feature = "cst")]
 pub use parse::{parse_yaml_cst, parse_yaml_cst_with_depth};
-pub use parse::{validate_yaml, validate_yaml_with_depth};
+pub use parse::{validate_yaml, validate_yaml_with_depth, validate_yaml_with_depth_and_schema};
 pub use project::{
-    DuplicateKeyPolicy, YamlProjectionLimits, for_each_yaml_doc_tape, parse_yaml_to_tape,
-    parse_yaml_to_tape_with_depth,
+    DuplicateKeyPolicy, YamlProjectionLimits, for_each_yaml_doc_tape,
+    for_each_yaml_doc_tape_with_schema, parse_yaml_to_tape, parse_yaml_to_tape_with_depth,
+    parse_yaml_to_tape_with_schema,
 };
 #[cfg(feature = "cst")]
 pub use project::{
-    project_yaml_document_tape, project_yaml_document_tape_with_limits, project_yaml_tape,
-    project_yaml_tape_with_policy,
+    project_yaml_document_tape, project_yaml_document_tape_with_limits,
+    project_yaml_document_tape_with_limits_and_schema, project_yaml_document_tape_with_schema,
+    project_yaml_tape, project_yaml_tape_with_policy,
 };
 pub use scalar::QuotingPolicy;
 #[cfg(feature = "cst")]
 #[doc(hidden)]
 pub use scalar::format_yaml_string;
-pub(crate) use scalar::format_yaml_string_bytes;
 #[doc(hidden)]
 pub use scalar::{
     DecodedBlockScalar, YamlScalarStyle, decode_block_scalar, decode_double_quoted,
     decode_single_quoted, needs_quoting,
 };
+pub(crate) use scalar::{format_yaml_string_bytes, needs_quoting_for_schema};
 
 /// YAML 1.2 format adapter providing `Yaml11Safe` quoting, style inheritance, and
 /// byte-preserving CST editing support.

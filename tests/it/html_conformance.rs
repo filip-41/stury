@@ -8,8 +8,9 @@
 use std::error::Error as _;
 
 use stury::formats::html::{
-    HtmlError, HtmlParseOptions, HtmlWriter, QuirksMode, SpecMode, is_void_element, parse_html,
-    parse_html_fragment, parse_html_with_options, write_html,
+    HtmlError, HtmlParseOptions, HtmlWriter, Namespace, QuirksMode, SpecMode, is_void_element,
+    parse_html, parse_html_fragment, parse_html_fragment_in_namespace, parse_html_with_options,
+    write_html,
 };
 use stury::host::IoError;
 use stury::model::facts::{FactKind, FactMask};
@@ -855,11 +856,25 @@ fn html5_tokenizer_serializer_and_roundtrip_edge_cases() {
         "<!----><html><head></head><body></body></html>"
     );
 
-    // 2. `Living2026` PI without `?>` before `>` falls back to bogus comment without swallowing HTML.
-    let (pi_doc, _) = parse_html(b"<!DOCTYPE html><?foo><p>hi</p><?bar?>").expect("pi fallback");
+    // 2. `Living2026` PI terminates at `>` (`<?foo>` -> PI) while invalid targets (`<?foo$>`)
+    //    fall back to bogus comments without swallowing HTML; `Html5LibLegacy` keeps bogus comment.
+    let (pi_doc, _) =
+        parse_html(b"<!DOCTYPE html><?foo><?foo$><p>hi</p><?bar?>").expect("pi living 2026");
     assert_eq!(
         serialize_compact(&pi_doc),
-        "<!DOCTYPE html><!--?foo--><html><head></head><body><p>hi</p><?bar?></body></html>"
+        "<!DOCTYPE html><?foo?><!--?foo$--><html><head></head><body><p>hi</p><?bar?></body></html>"
+    );
+    let legacy_pi = parse_html_with_options(
+        b"<!DOCTYPE html><?foo><p>hi</p>",
+        &HtmlParseOptions {
+            spec_mode: SpecMode::Html5LibLegacy,
+            ..Default::default()
+        },
+    )
+    .expect("pi legacy");
+    assert_eq!(
+        serialize_compact(&legacy_pi.tape),
+        "<!DOCTYPE html><!--?foo--><html><head></head><body><p>hi</p></body></html>"
     );
 
     // 3. Malformed DOCTYPE junk / `>` inside quotes forces quirks; CR/NUL in raw DOCTYPE normalized.
@@ -988,7 +1003,7 @@ fn html5_afe_marker_unwind_and_unclosed_pi_linear_scaling() {
     let (tape, _) = parse_html(afe_src.as_bytes()).expect("bounded AFE unwind");
     assert!(!tape.nodes().is_empty());
 
-    // Repeated `<?a >` without any `?>` falls back to bogus comments in O(1) after EOF scan.
+    // Repeated `<?a >` terminates at each `>` in O(N) time without rescanning.
     let mut pi_src = String::from("<!DOCTYPE html>");
     for _ in 0..20_000 {
         pi_src.push_str("<?a >");
@@ -1014,8 +1029,9 @@ fn html5_writer_noscript_mxss_pi_rawtext_comment_doctype_and_name_guards() {
     );
     assert!(ns_out.contains("&lt;/noscript&gt;&lt;img src=x onerror=alert(1)&gt;"));
 
-    // 2. `<?pi ><img ...> ?>` rejected on serialization to prevent browser-differential mXSS.
-    let (pi_tape, _) = parse_html(b"<!DOCTYPE html><?pi ><img src=x> ?>").expect("parse pi");
+    // 2. PI data containing `>` (e.g. from an XML tape) is rejected on HTML serialization to
+    //    prevent browser-differential mXSS.
+    let (pi_tape, _) = parse_xml_to_tape(b"<?pi ><img src=x> ?><p/>").expect("parse xml pi");
     assert!(matches!(
         write_html(&pi_tape, None, &WriteOptions::default()),
         Err(WriteError::UnsupportedValue(_))
@@ -1514,8 +1530,259 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
     assert!(thtml.contains("<!--# inline note-->"), "got: {thtml}");
 }
 
+fn format_wpt_doctype(raw_inner: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw_inner);
+    let trimmed = s.trim_start();
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("doctype") {
+        trimmed[7..].trim_start()
+    } else {
+        s.trim()
+    };
+    if rest.is_empty() {
+        return String::from("<!DOCTYPE >");
+    }
+    let name_end = rest
+        .find([' ', '\t', '\n', '\r', '\x0C'])
+        .unwrap_or(rest.len());
+    let name = rest[..name_end].to_ascii_lowercase();
+    let tail = rest[name_end..].trim_start();
+    if tail.is_empty() {
+        return format!("<!DOCTYPE {name}>");
+    }
+    let mut quoted = Vec::new();
+    let b = tail.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if matches!(b[i], b'"' | b'\'') {
+            let q = b[i];
+            i += 1;
+            let st = i;
+            while i < b.len() && b[i] != q {
+                i += 1;
+            }
+            quoted.push(tail[st..i].to_owned());
+            if i < b.len() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let kw_match = |kw: &str| {
+        tail.len() > kw.len()
+            && tail[..kw.len()].eq_ignore_ascii_case(kw)
+            && matches!(
+                tail.as_bytes()[kw.len()],
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' | b'"' | b'\''
+            )
+    };
+    if kw_match("public") && !quoted.is_empty() {
+        let pub_id = &quoted[0];
+        let sys_id = quoted.get(1).map_or("", String::as_str);
+        format!("<!DOCTYPE {name} \"{pub_id}\" \"{sys_id}\">")
+    } else if kw_match("system") && !quoted.is_empty() {
+        format!("<!DOCTYPE {name} \"\" \"{}\">", quoted[0])
+    } else {
+        format!("<!DOCTYPE {name}>")
+    }
+}
+
+fn serialize_tape_as_wpt_tree(
+    tape: &TreeTape<'_>,
+    facts: Option<&stury::model::facts::TreeFacts>,
+) -> String {
+    fn emit_children(
+        tape: &TreeTape<'_>,
+        facts: Option<&stury::model::facts::TreeFacts>,
+        start: usize,
+        end: usize,
+        depth: usize,
+        out: &mut String,
+    ) {
+        let nodes = tape.nodes();
+        let pad = "  ".repeat(depth);
+        let mut cur = start;
+        while cur < end {
+            let n = nodes[cur];
+            match n.kind() {
+                Some(NodeKind::Doctype) => {
+                    let dt = format_wpt_doctype(tape.raw_bytes(n).unwrap_or_default());
+                    out.push_str("| ");
+                    out.push_str(&pad);
+                    out.push_str(&dt);
+                    out.push('\n');
+                    cur = tape.next_sibling(cur);
+                }
+                Some(NodeKind::Comment) => {
+                    let c = String::from_utf8_lossy(tape.raw_bytes(n).unwrap_or_default());
+                    out.push_str("| ");
+                    out.push_str(&pad);
+                    out.push_str("<!-- ");
+                    out.push_str(&c);
+                    out.push_str(" -->\n");
+                    cur = tape.next_sibling(cur);
+                }
+                Some(NodeKind::Text) => {
+                    let t = String::from_utf8_lossy(tape.raw_bytes(n).unwrap_or_default());
+                    out.push_str("| ");
+                    out.push_str(&pad);
+                    out.push('"');
+                    out.push_str(&t);
+                    out.push_str("\"\n");
+                    cur = tape.next_sibling(cur);
+                }
+                Some(NodeKind::Element) => {
+                    let elem_end = cur.saturating_add(n.n() as usize).min(nodes.len());
+                    let tag =
+                        String::from_utf8_lossy(tape.raw_bytes(nodes[cur + 1]).unwrap_or_default());
+                    let ns_uri = facts
+                        .and_then(|f| f.namespaces().resolve_in_scope(cur as u32, b""))
+                        .and_then(|id| facts.and_then(|f| f.namespaces().uri_bytes(id)));
+                    let (ns_pfx, is_foreign) = match ns_uri {
+                        Some(b"http://www.w3.org/2000/svg") => ("svg ", true),
+                        Some(b"http://www.w3.org/1998/Math/MathML") => ("math ", true),
+                        _ => ("", false),
+                    };
+                    out.push_str("| ");
+                    out.push_str(&pad);
+                    out.push('<');
+                    out.push_str(ns_pfx);
+                    out.push_str(&tag);
+                    out.push_str(">\n");
+
+                    let mut attrs: Vec<(String, String)> = Vec::new();
+                    let mut child = cur + 2;
+                    while child < elem_end {
+                        if nodes[child].kind() == Some(NodeKind::String)
+                            && child + 1 < elem_end
+                            && nodes[child + 1].kind() == Some(NodeKind::Attr)
+                        {
+                            let raw_k = String::from_utf8_lossy(
+                                tape.raw_bytes(nodes[child]).unwrap_or_default(),
+                            );
+                            let k = if is_foreign
+                                && matches!(
+                                    raw_k.as_ref(),
+                                    "xlink:actuate"
+                                        | "xlink:arcrole"
+                                        | "xlink:href"
+                                        | "xlink:role"
+                                        | "xlink:show"
+                                        | "xlink:title"
+                                        | "xlink:type"
+                                        | "xml:lang"
+                                        | "xml:space"
+                                        | "xmlns:xlink"
+                                ) {
+                                raw_k.replacen(':', " ", 1)
+                            } else {
+                                raw_k.into_owned()
+                            };
+                            let v = String::from_utf8_lossy(
+                                tape.raw_bytes(nodes[child + 1]).unwrap_or_default(),
+                            )
+                            .into_owned();
+                            attrs.push((k, v));
+                            child += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+                    let apad = "  ".repeat(depth + 1);
+                    for (k, v) in attrs {
+                        out.push_str("| ");
+                        out.push_str(&apad);
+                        out.push_str(&k);
+                        out.push_str("=\"");
+                        out.push_str(&v);
+                        out.push_str("\"\n");
+                    }
+                    if !is_foreign && tag == "template" {
+                        out.push_str("| ");
+                        out.push_str(&apad);
+                        out.push_str("content\n");
+                        emit_children(tape, facts, child, elem_end, depth + 2, out);
+                    } else {
+                        emit_children(tape, facts, child, elem_end, depth + 1, out);
+                    }
+                    cur = elem_end;
+                }
+                Some(NodeKind::String)
+                    if cur + 1 < end && nodes[cur + 1].kind() == Some(NodeKind::Pi) =>
+                {
+                    let target = String::from_utf8_lossy(tape.raw_bytes(n).unwrap_or_default());
+                    let data =
+                        String::from_utf8_lossy(tape.raw_bytes(nodes[cur + 1]).unwrap_or_default());
+                    out.push_str("| ");
+                    out.push_str(&pad);
+                    out.push_str("<?");
+                    out.push_str(&target);
+                    out.push(' ');
+                    out.push_str(&data);
+                    out.push_str("?>\n");
+                    cur += 2;
+                }
+                _ => {
+                    cur = tape.next_sibling(cur);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    let nodes = tape.nodes();
+    if let Some(&root) = nodes.first()
+        && root.kind() == Some(NodeKind::Document)
+    {
+        let end = (root.n() as usize).min(nodes.len());
+        emit_children(tape, facts, 1, end, 0, &mut out);
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+fn load_wpt_divergences(
+    wpt_root: &std::path::Path,
+) -> std::collections::BTreeMap<String, (String, String)> {
+    let raw = std::fs::read_to_string(wpt_root.join("divergences.tsv"))
+        .expect("read tests/fixtures/wpt/divergences.tsv");
+    let mut map = std::collections::BTreeMap::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut cols = t.split('\t');
+        let (Some(case), Some(kind), Some(reason), None) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            panic!(
+                "divergences.tsv:{}: expected 3 tab-separated columns (case, kind, reason)",
+                idx + 1
+            );
+        };
+        assert!(
+            matches!(kind, "unsupported" | "api" | "bug"),
+            "divergences.tsv:{}: invalid kind `{kind}` (expected unsupported, api, or bug)",
+            idx + 1
+        );
+        assert!(
+            !reason.trim().is_empty(),
+            "divergences.tsv:{}: reason must not be empty",
+            idx + 1
+        );
+        assert!(
+            map.insert(case.to_owned(), (kind.to_owned(), reason.to_owned()))
+                .is_none(),
+            "divergences.tsv:{}: duplicate entry `{case}`",
+            idx + 1
+        );
+    }
+    map
+}
+
 #[test]
 fn html5lib_and_wpt_conformance() {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
 
@@ -1570,7 +1837,11 @@ fn html5lib_and_wpt_conformance() {
     }
 
     // 2. Official WPT html5lib tree-construction corpus (all *.dat files, 1,973 cases).
-    let wpt_dir = manifest.join("tests/fixtures/wpt/tree-construction");
+    // Every case is verified against its golden `#document` DOM; expected divergences are tracked
+    // individually by `<file>:<line>` with a reason in `tests/fixtures/wpt/divergences.tsv`.
+    let wpt_root = manifest.join("tests/fixtures/wpt");
+    let divergences = load_wpt_divergences(&wpt_root);
+    let wpt_dir = wpt_root.join("tree-construction");
     assert!(
         wpt_dir.exists(),
         "missing tests/fixtures/wpt/tree-construction"
@@ -1583,29 +1854,33 @@ fn html5lib_and_wpt_conformance() {
     dat_files.sort();
 
     let mut wpt_total = 0usize;
-    let mut wpt_script_on = 0usize;
-    let mut wpt_ok = 0usize;
     let mut wpt_frag = 0usize;
+    let mut seen_cases: BTreeSet<String> = BTreeSet::new();
+    let mut unexpected_failures: Vec<String> = Vec::new();
+    let mut stale_divergences: Vec<String> = Vec::new();
 
     for path in &dat_files {
         let raw = fs::read(path).expect("read .dat");
         let text = String::from_utf8_lossy(&raw);
-        let mut lines = text.lines().peekable();
-        while let Some(line) = lines.next() {
+        let fname = path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut lines = text.lines().enumerate().peekable();
+        while let Some((line_idx, line)) = lines.next() {
             if line != "#data" {
                 continue;
             }
+            let key = format!("{fname}:{}", line_idx + 1);
             let mut data_lines = Vec::new();
+            let mut doc_lines = Vec::new();
             let mut fragment_ctx: Option<String> = None;
             let mut script_on = false;
             let mut section = "data";
-            while let Some(&next) = lines.peek() {
+            while let Some(&(_, next)) = lines.peek() {
                 if next == "#data" {
                     break;
                 }
-                let l = lines.next().unwrap();
+                let (_, l) = lines.next().unwrap();
                 match l {
-                    "#errors" | "#new-errors" | "#document" => {
+                    "#errors" | "#new-errors" | "#document" | "#description" => {
                         section = l;
                     }
                     "#script-on" => {
@@ -1621,6 +1896,7 @@ fn html5lib_and_wpt_conformance() {
                     }
                     _ => match section {
                         "data" => data_lines.push(l),
+                        "#document" => doc_lines.push(l),
                         "#document-fragment" if fragment_ctx.is_none() && !l.is_empty() => {
                             fragment_ctx = Some(l.to_owned());
                         }
@@ -1628,34 +1904,157 @@ fn html5lib_and_wpt_conformance() {
                     },
                 }
             }
-            wpt_total += 1;
-            if script_on {
-                wpt_script_on += 1;
-                continue;
+            while doc_lines.last().is_some_and(|l| l.is_empty()) {
+                doc_lines.pop();
             }
+            wpt_total += 1;
+            seen_cases.insert(key.clone());
             let input = data_lines.join("\n");
-            if let Some(ctx) = fragment_ctx {
-                let tag = ctx.split_whitespace().last().unwrap_or("div");
-                let fdoc = parse_html_fragment(input.as_bytes(), tag, &HtmlParseOptions::default())
-                    .expect("parse_html_fragment must not fail");
+            let expected_tree = doc_lines.join("\n");
+            let html_opts = HtmlParseOptions {
+                scripting: script_on,
+                ..HtmlParseOptions::default()
+            };
+            let got_tree = if let Some(ref ctx) = fragment_ctx {
+                let (ns, tag) = match ctx.trim().split_once(char::is_whitespace) {
+                    Some(("svg", t)) => (Namespace::Svg, t.trim_start()),
+                    Some(("math", t)) => (Namespace::MathMl, t.trim_start()),
+                    Some((other, _)) => {
+                        panic!("unknown WPT fragment namespace `{other}` in {key}")
+                    }
+                    None => (Namespace::Html, ctx.trim()),
+                };
+                let fdoc = parse_html_fragment_in_namespace(input.as_bytes(), ns, tag, &html_opts)
+                    .expect("parse_html_fragment_in_namespace must not fail");
                 assert!(!fdoc.tape.nodes().is_empty());
                 wpt_frag += 1;
-                wpt_ok += 1;
+                serialize_tape_as_wpt_tree(&fdoc.tape, fdoc.facts.as_ref())
             } else {
-                let (dtape, _) =
-                    parse_html(input.as_bytes()).expect("parse_html on WPT case must not fail");
-                assert!(!dtape.nodes().is_empty());
-                wpt_ok += 1;
+                let doc = parse_html_with_options(input.as_bytes(), &html_opts)
+                    .expect("parse_html on WPT case must not fail");
+                assert!(!doc.tape.nodes().is_empty());
+                serialize_tape_as_wpt_tree(&doc.tape, doc.facts.as_ref())
+            };
+
+            let is_expected_div = divergences.contains_key(&key);
+            if got_tree == expected_tree {
+                if is_expected_div {
+                    let (kind, reason) = &divergences[&key];
+                    stale_divergences.push(format!("{key} ({kind}): {reason}"));
+                }
+            } else if !is_expected_div {
+                unexpected_failures.push(format!(
+                    "{key} (script_on={script_on}, frag={fragment_ctx:?}): input={input:?}\n  WANT:\n{expected_tree}\n  GOT:\n{got_tree}",
+                ));
             }
         }
     }
 
-    // Official html5lib-tests tokenizer (6,824 cases) + WPT tree-construction (1,973 total,
-    // 14 `#script-on` skipped, 1,959 non-scripted cases including 206 fragment contexts).
+    let missing_cases: Vec<String> = divergences
+        .keys()
+        .filter(|k| !seen_cases.contains(*k))
+        .cloned()
+        .collect();
+
+    assert!(
+        unexpected_failures.is_empty(),
+        "unexpected WPT golden DOM failures ({}):\n{}",
+        unexpected_failures.len(),
+        unexpected_failures.join("\n---\n")
+    );
+    assert!(
+        stale_divergences.is_empty(),
+        "stale entries in tests/fixtures/wpt/divergences.tsv that now pass ({} — remove them):\n{}",
+        stale_divergences.len(),
+        stale_divergences.join("\n")
+    );
+    assert!(
+        missing_cases.is_empty(),
+        "unknown entries in tests/fixtures/wpt/divergences.tsv ({}):\n{}",
+        missing_cases.len(),
+        missing_cases.join("\n")
+    );
+
     assert_eq!(tok_cases, 6824);
     assert_eq!(tok_ok, 6824);
     assert_eq!(wpt_total, 1973);
-    assert_eq!(wpt_script_on, 14);
     assert_eq!(wpt_frag, 206);
-    assert_eq!(wpt_ok, 1959);
+}
+
+#[test]
+fn html5_foreign_namespace_fragments() {
+    let opts = HtmlParseOptions::default();
+
+    // Empty context tag is rejected.
+    assert!(matches!(
+        parse_html_fragment_in_namespace(b"x", Namespace::Svg, "", &opts),
+        Err(HtmlError::InvalidOption(_))
+    ));
+
+    // SVG non-integration context: CDATA allowed, stray `</html>` does not pop synthetic root,
+    // U+0000 becomes U+FFFD, top-level foreign elements carry SVG TreeFacts namespace scopes.
+    let cdata = parse_html_fragment_in_namespace(
+        b"<![CDATA[a<b]]></html><font></font>\0",
+        Namespace::Svg,
+        "path",
+        &opts,
+    )
+    .expect("svg path fragment");
+    assert_eq!(
+        serialize_tape_as_wpt_tree(&cdata.tape, cdata.facts.as_ref()),
+        "| \"a<b\"\n| <svg font>\n| \"\u{FFFD}\""
+    );
+
+    // SVG HTML integration points are case-sensitive (`foreignObject` vs `foreignobject`) and
+    // `svg title` does not enter HTML RCDATA mode.
+    let svg_title =
+        parse_html_fragment_in_namespace(b"<div>ok</div>\0", Namespace::Svg, "title", &opts)
+            .expect("svg title fragment");
+    assert_eq!(
+        serialize_tape_as_wpt_tree(&svg_title.tape, svg_title.facts.as_ref()),
+        "| <div>\n|   \"ok\""
+    );
+    let svg_fo =
+        parse_html_fragment_in_namespace(b"<g></g>", Namespace::Svg, "foreignObject", &opts)
+            .expect("svg foreignObject");
+    assert_eq!(
+        serialize_tape_as_wpt_tree(&svg_fo.tape, svg_fo.facts.as_ref()),
+        "| <g>"
+    );
+    let svg_fo_lc =
+        parse_html_fragment_in_namespace(b"<g></g>", Namespace::Svg, "foreignobject", &opts)
+            .expect("svg foreignobject lowercase");
+    assert_eq!(
+        serialize_tape_as_wpt_tree(&svg_fo_lc.tape, svg_fo_lc.facts.as_ref()),
+        "| <svg g>"
+    );
+
+    // Foreign context tags sharing HTML table/root names (`svg table`, `svg html`) stay in foreign
+    // content rather than switching insertion mode to InTable / BeforeHead.
+    let svg_tbl = parse_html_fragment_in_namespace(b"<g/>", Namespace::Svg, "table", &opts)
+        .expect("svg table fragment");
+    assert_eq!(
+        serialize_tape_as_wpt_tree(&svg_tbl.tape, svg_tbl.facts.as_ref()),
+        "| <svg g>"
+    );
+
+    // MathML text integration point (`math ms`) and `math annotation-xml`.
+    let math_ms =
+        parse_html_fragment_in_namespace(b"<mglyph/><b>x</b>\0", Namespace::MathMl, "ms", &opts)
+            .expect("math ms fragment");
+    assert_eq!(
+        serialize_tape_as_wpt_tree(&math_ms.tape, math_ms.facts.as_ref()),
+        "| <math mglyph>\n| <b>\n|   \"x\""
+    );
+    let math_ax = parse_html_fragment_in_namespace(
+        b"<figure></figure><svg/>\0",
+        Namespace::MathMl,
+        "annotation-xml",
+        &opts,
+    )
+    .expect("math annotation-xml fragment");
+    assert_eq!(
+        serialize_tape_as_wpt_tree(&math_ax.tape, math_ax.facts.as_ref()),
+        "| <math figure>\n| <svg svg>\n| \"\u{FFFD}\""
+    );
 }

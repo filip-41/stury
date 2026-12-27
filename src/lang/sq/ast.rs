@@ -697,34 +697,100 @@ pub(crate) fn extract_regex_named_groups(pat: &str) -> Vec<String> {
     out
 }
 
+fn peg_rule_header_rhs(trimmed: &str) -> Option<&str> {
+    let b = trimmed.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    while i < b.len() && matches!(b[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let rest = &trimmed[i..];
+    rest.strip_prefix("<-").or_else(|| rest.strip_prefix(":="))
+}
+
 pub(crate) fn extract_peg_entry_fields(src: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(body) = src.lines().map(str::trim).find_map(|t| {
-        if t.is_empty() || t.starts_with('#') || t.starts_with("%skip") {
-            return None;
+    let mut body = String::new();
+    let mut in_entry = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if !in_entry {
+            if t.is_empty() || t.starts_with('#') || t.starts_with('%') {
+                continue;
+            }
+            if let Some(rhs) = peg_rule_header_rhs(t) {
+                body.push_str(rhs);
+                body.push('\n');
+                in_entry = true;
+            }
+        } else {
+            if t.starts_with('%') || peg_rule_header_rhs(t).is_some() {
+                break;
+            }
+            body.push_str(line);
+            body.push('\n');
         }
-        t.split_once("<-")
-            .or_else(|| t.split_once(":="))
-            .map(|(_, r)| r)
-    }) else {
+    }
+    if !in_entry {
         return out;
-    };
+    }
     let (b, mut i) = (body.as_bytes(), 0usize);
     while i < b.len() {
-        if !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-            i += 1;
-        }
-        let j = i + b[i..].iter().take_while(|&&c| c == b' ').count();
-        let is_f =
-            (b.get(i) == Some(&b':') && b.get(i + 1) != Some(&b'=')) || b.get(j) == Some(&b'=');
-        let n = &body[s..i];
-        if is_f && !out.iter().any(|x| x == n) {
-            out.push(String::from(n));
+        match b[i] {
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        i += 2;
+                    } else if b[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        i += 2;
+                    } else if b[i] == b']' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let s = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                let j = i + b[i..]
+                    .iter()
+                    .take_while(|&&ch| matches!(ch, b' ' | b'\t'))
+                    .count();
+                let is_f = (b.get(i) == Some(&b':') && b.get(i + 1) != Some(&b'='))
+                    || (b.get(j) == Some(&b'=') && b.get(j + 1) != Some(&b'='));
+                let n = &body[s..i];
+                if is_f && !out.iter().any(|x| x == n) {
+                    out.push(String::from(n));
+                }
+            }
+            _ => i += 1,
         }
     }
     out

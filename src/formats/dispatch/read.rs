@@ -160,13 +160,38 @@ fn with_doc_tape_dyn(
         }
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !opts.preserve_facts => {
-            let t = fmts::yaml::cst::parse_yaml_to_tape_with_depth(
+            let schema = opts
+                .yaml_schema
+                .map(fmts::yaml::YamlSchema::from_u8)
+                .unwrap_or_default();
+            let t = fmts::yaml::cst::parse_yaml_to_tape_with_schema(
                 bytes,
                 opts.max_depth.unwrap_or(128),
                 fmts::yaml::cst::DuplicateKeyPolicy::Last,
+                schema,
             )
             .map_err(|e| ed(fmt, e))?;
             invoke(&t, None)
+        }
+        #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
+        F::Yaml => {
+            let schema = opts
+                .yaml_schema
+                .map(fmts::yaml::YamlSchema::from_u8)
+                .unwrap_or_default();
+            let tree = fmts::yaml::cst::parse_yaml_cst_with_depth(
+                source_buf(fmt, bytes)?,
+                opts.max_depth.unwrap_or(128),
+            )
+            .map_err(|e| ed(fmt, e))?;
+            let (t, fa, _) = fmts::yaml::cst::project_yaml_document_tape_with_schema(
+                &tree,
+                0,
+                fmts::yaml::cst::DuplicateKeyPolicy::Last,
+                schema,
+            )
+            .map_err(|e| ed(fmt, e))?;
+            invoke(&t, fa.as_ref())
         }
         #[cfg(feature = "fmt-html")]
         F::Html => {
@@ -390,13 +415,23 @@ fn for_each_doc_tape_dyn(
         F::Yaml if !opts.preserve_facts => {
             use fmts::yaml::cst::{self as yc, DuplicateKeyPolicy as D};
             let md = opts.max_depth.unwrap_or(128);
+            let schema = opts
+                .yaml_schema
+                .map(fmts::yaml::YamlSchema::from_u8)
+                .unwrap_or_default();
             stream_tapes!(crate::model::diag::EditError, |e| ed(fmt, e), |emit| {
-                yc::for_each_yaml_doc_tape(bytes, md, D::Last, |t| emit(t, None))
+                yc::for_each_yaml_doc_tape_with_schema(bytes, md, D::Last, schema, |t| {
+                    emit(t, None)
+                })
             })
         }
         #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
         F::Yaml => {
             use fmts::yaml::cst::{self as yc, DuplicateKeyPolicy as D};
+            let schema = opts
+                .yaml_schema
+                .map(fmts::yaml::YamlSchema::from_u8)
+                .unwrap_or_default();
             let tree = yc::parse_yaml_cst_with_depth(
                 source_buf(fmt, bytes)?,
                 opts.max_depth.unwrap_or(128),
@@ -404,7 +439,8 @@ fn for_each_doc_tape_dyn(
             .map_err(|e| ed(fmt, e))?;
             for i in 0..yc::document_nodes(&tree).len() {
                 let (t, fa, _) =
-                    yc::project_yaml_document_tape(&tree, i, D::Last).map_err(|e| ed(fmt, e))?;
+                    yc::project_yaml_document_tape_with_schema(&tree, i, D::Last, schema)
+                        .map_err(|e| ed(fmt, e))?;
                 check_tape_limits(fmt, opts, &t)?;
                 if !cb(&t, fa.as_ref()) {
                     return Ok(());
@@ -527,8 +563,16 @@ pub fn validate_bytes(
         .map_err(|e| ed(fmt, e)),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !has_node_cap => {
-            fmts::yaml::cst::validate_yaml_with_depth(bytes, opts.max_depth.unwrap_or(128))
-                .map_err(|e| ed(fmt, e))
+            let schema = opts
+                .yaml_schema
+                .map(fmts::yaml::YamlSchema::from_u8)
+                .unwrap_or_default();
+            fmts::yaml::cst::validate_yaml_with_depth_and_schema(
+                bytes,
+                opts.max_depth.unwrap_or(128),
+                schema,
+            )
+            .map_err(|e| ed(fmt, e))
         }
         #[cfg(feature = "fmt-binary")]
         F::Cbor if !has_node_cap => {

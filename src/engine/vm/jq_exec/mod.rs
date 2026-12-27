@@ -19,7 +19,7 @@ use crate::ir::{
 };
 use crate::model::NodeKind;
 
-use super::exec::{DEFAULT_MAX_STEPS, STACK_EMPTY};
+use super::exec::{DEFAULT_MAX_STEPS, STACK_EMPTY, unbox_primitive};
 use super::jq::{format_json_short, is_truthy};
 use super::store::{JsonParseHook, VmStore};
 use super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueHandle, ValueTag as VT};
@@ -861,8 +861,9 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                 }
                 Op::JumpIfAbsent => {
                     let v = self.pop_val();
-                    let is_abs =
-                        v.tag() == VT::Absent || ((instr.flags & 2) != 0 && v.tag() == VT::Null);
+                    let is_abs = v.tag() == VT::Absent
+                        || ((instr.flags & 2) != 0
+                            && unbox_primitive(v, self.store).tag() == VT::Null);
                     if is_abs {
                         pc = instr.imm32 as usize;
                         continue;

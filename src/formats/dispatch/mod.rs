@@ -63,6 +63,9 @@ pub struct ReadOptions {
     pub csv_comment: Option<u8>,
     /// Optional TOML spec minor version (`Some(0)` = TOML 1.0, `Some(1)` = TOML 1.1; `None` = 1.1).
     pub toml_spec: Option<u8>,
+    /// Optional YAML tag-resolution schema (`0` = Core, `1` = Json, `2` = Failsafe, `3` = Yaml11;
+    /// `None` = Core).
+    pub yaml_schema: Option<u8>,
 }
 
 /// Columnar tabular scan output returned by [`read_table_batches`].

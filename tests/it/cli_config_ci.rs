@@ -1272,3 +1272,127 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
         stderr_str(&out)
     );
 }
+
+#[test]
+fn stury_toml_default_query_lang_precedence_and_subcommands() {
+    let tmp = TempDir::new("default-query-lang");
+    let proj = tmp.mkdir("proj");
+    tmp.write("proj/data.json", r#"{"a":41,"name":"ada"}"#);
+    tmp.write("proj/filter.jq", ".a + 1\n");
+    tmp.write("proj/filter.sq", "input.a + 1\n");
+
+    // 1. Without stury.toml, bare query defaults to jq and hints `--sq` on sq syntax.
+    let bare_jq = run_in(Some(&proj), &[".a + 1", "data.json"], None);
+    assert_eq!(code_of(&bare_jq), 0, "stderr={}", stderr_str(&bare_jq));
+    assert_eq!(stdout_str(&bare_jq).trim(), "42");
+
+    let bare_sq_hint = run_in(
+        Some(&proj),
+        &["for x in input { yield x }", "data.json"],
+        None,
+    );
+    assert_eq!(code_of(&bare_sq_hint), 3);
+    assert!(
+        stderr_str(&bare_sq_hint).contains("--sq")
+            && stderr_str(&bare_sq_hint).contains("defaults.query_lang"),
+        "expected sq cross-dialect hint, got: {}",
+        stderr_str(&bare_sq_hint)
+    );
+
+    // 2. With `defaults.query_lang = "sq"` in stury.toml, bare query, repl, and mcp default to sq.
+    tmp.write(
+        "proj/stury.toml",
+        "version = 1\n[defaults]\nquery_lang = \"sq\"\n",
+    );
+    let cfg_sq = run_in(Some(&proj), &["input.a + 1", "data.json"], None);
+    assert_eq!(code_of(&cfg_sq), 0, "stderr={}", stderr_str(&cfg_sq));
+    assert_eq!(stdout_str(&cfg_sq).trim(), "42");
+
+    // Explicit `--jq` overrides `defaults.query_lang = "sq"`.
+    let cli_override = run_in(Some(&proj), &["--jq", ".a + 1", "data.json"], None);
+    assert_eq!(
+        code_of(&cli_override),
+        0,
+        "stderr={}",
+        stderr_str(&cli_override)
+    );
+    assert_eq!(stdout_str(&cli_override).trim(), "42");
+
+    // `-f filter.jq` extension auto-detection overrides `defaults.query_lang = "sq"`.
+    let ext_override = run_in(Some(&proj), &["-f", "filter.jq", "data.json"], None);
+    assert_eq!(
+        code_of(&ext_override),
+        0,
+        "stderr={}",
+        stderr_str(&ext_override)
+    );
+    assert_eq!(stdout_str(&ext_override).trim(), "42");
+
+    // `--no-config` ignores stury.toml and returns to jq default (while `-f filter.sq` still detects sq).
+    let no_cfg = run_in(Some(&proj), &["--no-config", ".a + 1", "data.json"], None);
+    assert_eq!(code_of(&no_cfg), 0, "stderr={}", stderr_str(&no_cfg));
+    assert_eq!(stdout_str(&no_cfg).trim(), "42");
+
+    let ext_sq = run_in(
+        Some(&proj),
+        &["--no-config", "-f", "filter.sq", "data.json"],
+        None,
+    );
+    assert_eq!(code_of(&ext_sq), 0, "stderr={}", stderr_str(&ext_sq));
+    assert_eq!(stdout_str(&ext_sq).trim(), "42");
+
+    // `stury edit` keeps dot-path edit syntax even when `defaults.query_lang = "sq"`.
+    let edit_dot = run_in(Some(&proj), &["edit", ".a = 99", "data.json"], None);
+    assert_eq!(code_of(&edit_dot), 0, "stderr={}", stderr_str(&edit_dot));
+    assert!(stdout_str(&edit_dot).contains("\"a\":99"));
+
+    // `stury repl` inherits `defaults.query_lang = "sq"`.
+    let repl_sq = run_in(
+        Some(&proj),
+        &["repl", "data.json"],
+        Some(b"input.name\n:quit\n"),
+    );
+    assert_eq!(code_of(&repl_sq), 0, "stderr={}", stderr_str(&repl_sq));
+    assert_eq!(stdout_str(&repl_sq).trim(), "\"ada\"");
+
+    // `stury --mcp` inherits `defaults.query_lang = "sq"` when `lang` is omitted.
+    let mcp_msg = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stury_query","arguments":{"filter":"input.a + 1","path":"data.json"}}}"#;
+    let mcp_sq = run_in(
+        Some(&proj),
+        &["--mcp"],
+        Some(format!("{mcp_msg}\n").as_bytes()),
+    );
+    assert_eq!(code_of(&mcp_sq), 0, "stderr={}", stderr_str(&mcp_sq));
+    assert!(
+        stdout_str(&mcp_sq).contains("42") && stdout_str(&mcp_sq).contains("\"isError\":false"),
+        "stdout={}",
+        stdout_str(&mcp_sq)
+    );
+
+    // `config show`, `config show --to json`, `config validate`, and `config schema` reflect `query_lang`.
+    let show_txt = run_in(Some(&proj), &["config", "show"], None);
+    assert_eq!(code_of(&show_txt), 0, "stderr={}", stderr_str(&show_txt));
+    assert!(stdout_str(&show_txt).contains("defaults.query_lang: sq"));
+
+    let show_json = run_in(Some(&proj), &["config", "show", "--to", "json"], None);
+    assert_eq!(code_of(&show_json), 0, "stderr={}", stderr_str(&show_json));
+    assert!(stdout_str(&show_json).contains("\"query_lang\": \"sq\""));
+
+    let val_ok = run_in(Some(&proj), &["config", "validate"], None);
+    assert_eq!(code_of(&val_ok), 0, "stderr={}", stderr_str(&val_ok));
+
+    let schema_out = run_in(Some(&proj), &["config", "schema"], None);
+    assert_eq!(code_of(&schema_out), 0);
+    assert!(stdout_str(&schema_out).contains("\"query_lang\""));
+
+    // Invalid `query_lang` in stury.toml fails with usage error exit 2.
+    let bad_dir = tmp.mkdir("bad");
+    tmp.write("bad/stury.toml", "[defaults]\nquery_lang = \"bogus\"\n");
+    let bad_cfg = run_in(Some(&bad_dir), &["config", "show"], None);
+    assert_eq!(code_of(&bad_cfg), 2);
+    assert!(
+        stderr_str(&bad_cfg).contains("invalid 'defaults.query_lang'"),
+        "stderr={}",
+        stderr_str(&bad_cfg)
+    );
+}

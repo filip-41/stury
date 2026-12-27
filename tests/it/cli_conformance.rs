@@ -128,8 +128,8 @@ fn cold_start_latency_gate() {
 
     let v_med = measure(&["--version"], None);
     let h_med = measure(&["--help"], None);
-    let q_med = measure(&["--jq", "."], Some(b"1"));
-    let sq_med = measure(&["input"], Some(b"1"));
+    let q_med = measure(&["."], Some(b"1"));
+    let sq_med = measure(&["--sq", "input"], Some(b"1"));
 
     let v_out = run_cli(&["--version"], None);
     assert!(stdout_str(&v_out).starts_with("stury "));
@@ -138,10 +138,10 @@ fn cold_start_latency_gate() {
     let h_out = run_cli(&["--help"], None);
     assert!(stdout_str(&h_out).contains("USAGE:"));
 
-    let q_out = run_cli(&["--jq", "."], Some(b"1"));
+    let q_out = run_cli(&["."], Some(b"1"));
     assert_eq!(stdout_str(&q_out), "1\n");
 
-    let sq_out = run_cli(&["input"], Some(b"1"));
+    let sq_out = run_cli(&["--sq", "input"], Some(b"1"));
     assert_eq!(stdout_str(&sq_out), "1\n");
 
     #[cfg(not(debug_assertions))]
@@ -544,8 +544,12 @@ fn jq_182_full_flag_matrix() {
 fn all_query_languages_and_cross_format_streaming() {
     let dir = TempDir::new("langs");
 
-    // Default positional `sq` runs without an explicit language flag
-    let sq_out = run_cli(&["-c", "input"], Some(b"{\"ok\":true}"));
+    // Default positional `jq` runs without an explicit language flag
+    let jq_out = run_cli(&["-c", "."], Some(b"{\"ok\":true}"));
+    assert_eq!(code_of(&jq_out), 0, "stderr: {}", stderr_str(&jq_out));
+    assert_eq!(stdout_str(&jq_out), "{\"ok\":true}\n");
+
+    let sq_out = run_cli(&["--sq", "-c", "input"], Some(b"{\"ok\":true}"));
     assert_eq!(code_of(&sq_out), 0, "stderr: {}", stderr_str(&sq_out));
     assert_eq!(stdout_str(&sq_out), "{\"ok\":true}\n");
 
@@ -1448,8 +1452,8 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
 fn sq_cli_queries_formats_and_peg_embed() {
     let dir = TempDir::new("sq_cli");
 
-    // Default positional `sq`, explicit `--sq`, `-n`, `-c`, `-r`, `-e`, `--arg`, `--argjson`
-    let bare = run_cli(&["input.a + 1"], Some(b"{\"a\":41}"));
+    // Explicit `--sq`, `-n`, `-c`, `-r`, `-e`, `--arg`, `--argjson`
+    let bare = run_cli(&["--sq", "input.a + 1"], Some(b"{\"a\":41}"));
     assert_eq!(code_of(&bare), 0, "stderr: {}", stderr_str(&bare));
     assert_eq!(stdout_str(&bare), "42\n");
 
@@ -1470,10 +1474,13 @@ fn sq_cli_queries_formats_and_peg_embed() {
     assert_eq!(code_of(&explicit), 0, "stderr: {}", stderr_str(&explicit));
     assert_eq!(stdout_str(&explicit), "ada:42!\n");
 
-    assert_eq!(stdout_str(&run_cli(&["-n", "2 * 21"], None)), "42\n");
-    assert_eq!(code_of(&run_cli(&["-ne", "false"], None)), 1);
-    assert_eq!(code_of(&run_cli(&["-ne", "absent"], None)), 4);
-    assert_eq!(code_of(&run_cli(&["-ne", "true"], None)), 0);
+    assert_eq!(
+        stdout_str(&run_cli(&["--sq", "-n", "2 * 21"], None)),
+        "42\n"
+    );
+    assert_eq!(code_of(&run_cli(&["--sq", "-ne", "false"], None)), 1);
+    assert_eq!(code_of(&run_cli(&["--sq", "-ne", "absent"], None)), 4);
+    assert_eq!(code_of(&run_cli(&["--sq", "-ne", "true"], None)), 0);
 
     // `-f script.sq` with relative `import` and `-L` module search path
     let mod_dir = dir.path("sq_mods");
@@ -1702,7 +1709,7 @@ fn sq_cli_explain_and_explain_analyze() {
     );
 
     // Unified `JqSession` VM path on JSON
-    let vm_ex = run_cli(&["--explain", "input.x + 1"], Some(br#"{"x":41}"#));
+    let vm_ex = run_cli(&["--sq", "--explain", "input.x + 1"], Some(br#"{"x":41}"#));
     assert_eq!(code_of(&vm_ex), 0, "stderr: {}", stderr_str(&vm_ex));
     assert!(stdout_str(&vm_ex).is_empty());
     let vm_err = stderr_str(&vm_ex);
@@ -1710,7 +1717,10 @@ fn sq_cli_explain_and_explain_analyze() {
     assert!(vm_err.contains("mode=jq-vm"), "{vm_err}");
     assert!(vm_err.contains("instructions="), "{vm_err}");
 
-    let vm_ea = run_cli(&["--explain-analyze", "input.x + 1"], Some(br#"{"x":41}"#));
+    let vm_ea = run_cli(
+        &["--sq", "--explain-analyze", "input.x + 1"],
+        Some(br#"{"x":41}"#),
+    );
     assert_eq!(code_of(&vm_ea), 0, "stderr: {}", stderr_str(&vm_ea));
     assert_eq!(stdout_str(&vm_ea), "42\n");
     let vm_ea_err = stderr_str(&vm_ea);
@@ -1747,9 +1757,10 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
     assert!(fail_err.contains(":2:"), "{fail_err}");
     assert!(fail_err.contains(bad_json.to_str().unwrap()), "{fail_err}");
 
-    // Standalone `stury 'check { ... }'` also works
+    // Standalone `stury --sq 'check { ... }'` also works
     let standalone_chk = run_cli(
         &[
+            "--sq",
             "check { assert input.name != '' else 'name empty' }",
             bad_json.to_str().unwrap(),
         ],
@@ -1968,6 +1979,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     // 2. Tabular `for r in input` VM fallback on CSV, NDJSON, multi-file CSV, and Parquet.
     let csv_vm = run_cli(
         &[
+            "--sq",
             "-c",
             "for r in input { yield f\"{r.a}:{r.b}\" }",
             ab_csv.to_str().unwrap(),
@@ -1979,6 +1991,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
 
     let csv_let_vm = run_cli(
         &[
+            "--sq",
             "-c",
             "let prefix = 'hi:'; for r in input { yield f\"{prefix}{r.a}\" }",
             ab_csv.to_str().unwrap(),
@@ -1995,6 +2008,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
 
     let csv_multi = run_cli(
         &[
+            "--sq",
             "-c",
             "for r in input { yield r.a }",
             ab_csv.to_str().unwrap(),
@@ -2008,6 +2022,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     let recs_nd = dir.write("recs.ndjson", "{\"a\":1}\n{\"a\":2}\n");
     let nd_for = run_cli(
         &[
+            "--sq",
             "-c",
             "for r in input { yield f\"{r.a}\" }",
             recs_nd.to_str().unwrap(),
@@ -2020,6 +2035,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     let nd_arr = dir.write("arrs.ndjson", "[1,2]\n[3,4]\n");
     let nd_arr_for = run_cli(
         &[
+            "--sq",
             "-c",
             "for x in input { yield x * 2 }",
             nd_arr.to_str().unwrap(),
@@ -2049,6 +2065,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
         {
             let pq_vm = run_cli(
                 &[
+                    "--sq",
                     "-c",
                     "for r in input { yield f\"{r.id}:{r.name}\" }",
                     pq_file.to_str().unwrap(),
@@ -2064,6 +2081,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     let seq_ok = dir.write("seq.json-seq", "\x1e{\"a\":1}\n\x1e{\"a\":2}\n");
     let seq_rt = run_cli(
         &[
+            "--sq",
             "--from",
             "json-seq",
             "input.a + \"x\"",
@@ -2079,6 +2097,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     );
     let seq_skip = run_cli(
         &[
+            "--sq",
             "--from",
             "json-seq",
             "input.a",
@@ -2128,10 +2147,15 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
         stderr_str(&chk_multi)
     );
 
-    // 5. Reject `--stream` without `--jq` (exit 2) while keeping `--jq --stream` working.
+    // 5. Reject `--stream` under non-jq languages (exit 2) while keeping default/`--jq --stream` working.
     for args in [
-        &["--stream", "input", simple.to_str().unwrap()][..],
         &["--sq", "--stream", "input", simple.to_str().unwrap()][..],
+        &[
+            "--sql",
+            "--stream",
+            "SELECT * FROM _",
+            simple.to_str().unwrap(),
+        ][..],
     ] {
         let out = run_cli(args, None);
         assert_eq!(code_of(&out), 2, "stderr: {}", stderr_str(&out));
@@ -2141,23 +2165,27 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
             stderr_str(&out)
         );
     }
-    let jq_stream = run_cli(
-        &["--jq", "--stream", "-c", ".", simple.to_str().unwrap()],
-        None,
-    );
+    let jq_stream = run_cli(&["--stream", "-c", ".", simple.to_str().unwrap()], None);
     assert_eq!(code_of(&jq_stream), 0, "stderr: {}", stderr_str(&jq_stream));
 
     // 6. `--to csv`/`--to tsv` on `sq` VM output AND `-e` on relational `yield false` with `--to csv`.
-    let vm_csv = run_cli(&["--to", "csv", "input", simple.to_str().unwrap()], None);
+    let vm_csv = run_cli(
+        &["--sq", "--to", "csv", "input", simple.to_str().unwrap()],
+        None,
+    );
     assert_eq!(code_of(&vm_csv), 0, "stderr: {}", stderr_str(&vm_csv));
     assert_eq!(stdout_str(&vm_csv), "a,b\n1,hi\n");
 
-    let vm_tsv = run_cli(&["--to", "tsv", "input", simple.to_str().unwrap()], None);
+    let vm_tsv = run_cli(
+        &["--sq", "--to", "tsv", "input", simple.to_str().unwrap()],
+        None,
+    );
     assert_eq!(code_of(&vm_tsv), 0, "stderr: {}", stderr_str(&vm_tsv));
     assert_eq!(stdout_str(&vm_tsv), "a\tb\n1\thi\n");
 
     let vm_tab_csv = run_cli(
         &[
+            "--sq",
             "--to",
             "csv",
             "for r in input { yield { tag: f\"{r.a}:{r.b}\" } }",
@@ -2175,6 +2203,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
 
     let rel_csv_false = run_cli(
         &[
+            "--sq",
             "--to",
             "csv",
             "-e",
@@ -2191,6 +2220,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     );
     let rel_csv_true = run_cli(
         &[
+            "--sq",
             "--to",
             "csv",
             "-e",
@@ -2202,6 +2232,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     assert_eq!(code_of(&rel_csv_true), 0);
     let rel_csv_empty = run_cli(
         &[
+            "--sq",
             "--to",
             "csv",
             "-e",
@@ -2213,12 +2244,13 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     assert_eq!(code_of(&rel_csv_empty), 4);
 
     // 7. `--args` / `--jsonargs` wired into `sq` `args.positional`.
-    let sq_args = run_cli(&["-n", "-c", "--args", "args", "foo", "bar"], None);
+    let sq_args = run_cli(&["--sq", "-n", "-c", "--args", "args", "foo", "bar"], None);
     assert_eq!(code_of(&sq_args), 0, "stderr: {}", stderr_str(&sq_args));
     assert_eq!(stdout_str(&sq_args), "{\"positional\":[\"foo\",\"bar\"]}\n");
 
     let sq_jsonargs = run_cli(
         &[
+            "--sq",
             "-n",
             "-c",
             "--jsonargs",
@@ -2238,7 +2270,9 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     assert_eq!(stdout_str(&sq_jsonargs), "[1,\"hi\",true]\n");
 
     let sq_mixed_args = run_cli(
-        &["-n", "-c", "--arg", "k", "v", "--args", "args", "a", "b"],
+        &[
+            "--sq", "-n", "-c", "--arg", "k", "v", "--args", "args", "a", "b",
+        ],
         None,
     );
     assert_eq!(
@@ -2654,7 +2688,12 @@ fn cli_all_formats_query_convert_and_sniff() {
     assert_eq!(stdout_str(&toml_jq), "8080\n");
 
     let toml_sq = run_cli(
-        &["-c", "input.server.host", toml_file.to_str().unwrap()],
+        &[
+            "--sq",
+            "-c",
+            "input.server.host",
+            toml_file.to_str().unwrap(),
+        ],
         None,
     );
     assert_eq!(code_of(&toml_sq), 0, "stderr: {}", stderr_str(&toml_sq));
@@ -5270,6 +5309,7 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
     let existing_nd = dir.write("out.ndjson", "{\"stale\":true}\n");
     let sq_ov = run_cli(
         &[
+            "--sq",
             "--to",
             "ndjson",
             "-o",
@@ -5453,10 +5493,16 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
     assert_eq!(code_of(&fd_clean), 0, "stdout={}", stdout_str(&fd_clean));
     assert!(stdout_str(&fd_clean).is_empty());
 
-    // P1-6: Default `--sq` & `check --sq` honor `--expand-env` (Dotenv) and `--from toml:1.0`.
+    // P1-6: `--sq` & `check --sq` honor `--expand-env` (Dotenv) and `--from toml:1.0`.
     let env_f = dir.write("sq.env", "A=hello\nB=${A}_sq\n");
     let sq_env = run_cli(
-        &["-r", "--expand-env", "input.B", env_f.to_str().unwrap()],
+        &[
+            "--sq",
+            "-r",
+            "--expand-env",
+            "input.B",
+            env_f.to_str().unwrap(),
+        ],
         None,
     );
     assert_eq!(code_of(&sq_env), 0, "stderr={}", stderr_str(&sq_env));
@@ -5477,7 +5523,13 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
     let t11 = dir.write("sq_t11.toml", "a = {\n  x = 1,\n}\n");
     assert_eq!(
         code_of(&run_cli(
-            &["--from", "toml:1.0", "input.a.x", t11.to_str().unwrap()],
+            &[
+                "--sq",
+                "--from",
+                "toml:1.0",
+                "input.a.x",
+                t11.to_str().unwrap()
+            ],
             None
         )),
         5
@@ -5748,6 +5800,7 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
 
     let sq_single = run_cli(
         &[
+            "--sq",
             "-c",
             "for r in input { where r.id == 2; yield { name: r.name } }",
             &db_arg_slash,
@@ -6604,5 +6657,159 @@ fn dbsty_cli_index_create_list_drop() {
             && after_s.contains("\"name\":\"idx_ft\"")
             && !after_s.contains("\"name\":\"idx_tag\""),
         "{after_s}"
+    );
+}
+
+#[test]
+fn cli_edit_markup_root_hint_and_spreadsheet_patch_workbook() {
+    let dir = TempDir::new("edit-markup-sheet");
+
+    // 1. XML/HTML edit error hint on unwrapped path suggests root element prefix instead of unwrapped keys.
+    let html = dir.write(
+        "doc.html",
+        "<html><head><title>Old</title></head><body><p>Hi</p></body></html>",
+    );
+    let bad_html = run_cli(
+        &["edit", ".head.title = \"New\"", html.to_str().unwrap()],
+        None,
+    );
+    assert_ne!(code_of(&bad_html), 0);
+    let se = stderr_str(&bad_html);
+    assert!(
+        se.contains(".html.head.title"),
+        "expected root-tag hint for unwrapped HTML path, got:\n{se}"
+    );
+
+    let xml = dir.write("order.xml", "<order><id>1</id></order>");
+    let bad_xml = run_cli(&["edit", ".id = 2", xml.to_str().unwrap()], None);
+    assert_ne!(code_of(&bad_xml), 0);
+    let se_xml = stderr_str(&bad_xml);
+    assert!(
+        se_xml.contains(".order.id"),
+        "expected root-tag hint for unwrapped XML path, got:\n{se_xml}"
+    );
+
+    // 2. CLI `stury edit` and `stury patch` surgically patch XLSX & ODS preserving formulas + recalculating.
+    let csv = dir.write("book.csv", "item,qty\nwidgets,10\ngadgets,20\n");
+    for ext in ["xlsx", "ods"] {
+        let conv = run_cli(&["fmt", "--to", ext, csv.to_str().unwrap()], None);
+        assert_eq!(code_of(&conv), 0, "{ext} fmt stderr: {}", stderr_str(&conv));
+        let wb_path = dir.write(&format!("book.{ext}"), &conv.stdout);
+        let wb_arg = wb_path.to_str().unwrap();
+
+        // Add a SUM formula in B4 and update B2 in one surgical edit --in-place.
+        let ed = run_cli(
+            &["edit", "-i", ".B2 = 15 | .B4 = \"=SUM(B2:B3)\"", wb_arg],
+            None,
+        );
+        assert_eq!(code_of(&ed), 0, "{ext} edit stderr: {}", stderr_str(&ed));
+
+        // Preview diff for changing B3 from 20 -> 25 without modifying file.
+        let diff_out = run_cli(&["edit", "--diff", ".B3 = 25", wb_arg], None);
+        assert_eq!(
+            code_of(&diff_out),
+            1,
+            "{ext} edit --diff stderr: {}",
+            stderr_str(&diff_out)
+        );
+        let ds = stdout_str(&diff_out);
+        assert!(ds.contains("B3") && ds.contains("B4"), "{ext} diff:\n{ds}");
+
+        // Verify formula recalculation cached value (`15 + 20 = 35`) via SheetReader.
+        let raw_after = fs::read(&wb_path).unwrap();
+        let reader = stury::formats::sheet::SheetReader::open(&raw_after).unwrap();
+        let wb = reader
+            .read_workbook(&stury::formats::sheet::SheetReadOptions::default())
+            .unwrap();
+        let sh = &wb.sheets[0];
+        let b2 = sh
+            .cells
+            .get(&stury::formats::sheet::CellCoord::new(1, 1))
+            .unwrap();
+        let b4 = sh
+            .cells
+            .get(&stury::formats::sheet::CellCoord::new(3, 1))
+            .unwrap();
+        assert_eq!(b2.value, stury::formats::sheet::CellValue::Int(15));
+        assert!(b4.formula.is_some(), "{ext} lost formula in B4");
+        let is_num_eq = |v: &stury::formats::sheet::CellValue, want: i64| match *v {
+            stury::formats::sheet::CellValue::Int(i) => i == want,
+            stury::formats::sheet::CellValue::Float(f) => (f - want as f64).abs() < 1e-9,
+            _ => false,
+        };
+        assert!(
+            is_num_eq(&b4.value, 35),
+            "{ext} expected recalculated B4=35, got {:?}",
+            b4.value
+        );
+
+        // Apply RFC 6902 patch via CLI `stury patch -i`.
+        let patched = run_cli(
+            &[
+                "patch",
+                "-i",
+                r#"[{"op":"replace","path":"/B3","value":25}]"#,
+                wb_arg,
+            ],
+            None,
+        );
+        assert_eq!(
+            code_of(&patched),
+            0,
+            "{ext} patch stderr: {}",
+            stderr_str(&patched)
+        );
+        let raw_patched = fs::read(&wb_path).unwrap();
+        let wb2 = stury::formats::sheet::SheetReader::open(&raw_patched)
+            .unwrap()
+            .read_workbook(&stury::formats::sheet::SheetReadOptions::default())
+            .unwrap();
+        let b4_2 = wb2.sheets[0]
+            .cells
+            .get(&stury::formats::sheet::CellCoord::new(3, 1))
+            .unwrap();
+        assert!(
+            is_num_eq(&b4_2.value, 40),
+            "{ext} expected recalculated B4=40 after patch, got {:?}",
+            b4_2.value
+        );
+    }
+}
+
+#[test]
+fn cli_merge_git_refuses_compressed_ours_file() {
+    let dir = TempDir::new("merge_git_gz");
+    let base = dir.write("base.json", br#"{"a":1}"#);
+    let theirs = dir.write("theirs.json", br#"{"a":2}"#);
+    let mut gz_bytes = Vec::new();
+    stury::io::compress::compress_bytes(
+        stury::io::OutputCodec::Gzip,
+        None,
+        br#"{"a":1}"#,
+        &mut gz_bytes,
+    )
+    .expect("gzip compress");
+    let ours = dir.write("ours.json.gz", &gz_bytes);
+
+    let out = run_cli(
+        &[
+            "merge",
+            "--git",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&out), 2, "stderr: {}", stderr_str(&out));
+    assert!(
+        stderr_str(&out).contains("--git is not supported on compressed files"),
+        "unexpected stderr: {}",
+        stderr_str(&out)
+    );
+    assert_eq!(
+        fs::read(&ours).unwrap(),
+        gz_bytes,
+        "compressed ours file must remain untouched"
     );
 }

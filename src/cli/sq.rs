@@ -443,7 +443,8 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                     let eff = resolve_opt_for_file(o, cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
                     let ro = read_opts_from_cli(&eff);
                     let bypass_cst = (f == F::Dotenv && eff.expand_env)
-                        || (f == F::Toml && eff.toml_spec == Some(0));
+                        || (f == F::Toml && eff.toml_spec == Some(0))
+                        || (f == F::Yaml && eff.yaml_schema.is_some());
                     if !bypass_cst && f.caps().flags.contains(C::HAS_CST) {
                         if eff.max_depth.is_some() || eff.max_nodes.is_some() {
                             for_each_doc(raw, f, ctx.0, &ro, |_| Ok(None))?;
@@ -710,7 +711,9 @@ fn run_sq_check_body(
                             .unwrap_or(None))
                         },
                     )?
-                } else if f == F::Dotenv && eff.expand_env {
+                } else if (f == F::Dotenv && eff.expand_env)
+                    || (f == F::Yaml && eff.yaml_schema.is_some())
+                {
                     for_each_doc(&raw, f, &nm, &read_opts_from_cli(&eff), |t| {
                         Ok(chk(
                             compact_json_scalar(&t.to_scalar(0)).as_bytes(),

@@ -31,8 +31,8 @@ SUBCOMMANDS:
   help            Show focused help for a subcommand or topic
 
 COMMON OPTIONS:
-  --sq | --jq | --sql | --jsonpath | --xpath | --css | --peg
-                               Select query language (default: sq)
+  --jq | --sq | --sql | --jsonpath | --xpath | --css | --peg
+                               Select query language (default: jq; configurable via stury.toml)
   --from FORMAT / --to FORMAT  Force input or output format (run 'stury help formats')
   --table                      Render aligned terminal table (--to table)
   -o/--output FILE             Write output to FILE (atomic on overwrite)
@@ -73,10 +73,11 @@ USAGE:
   stury completions <bash|zsh|fish|powershell|elvish>
   stury help [SUBCOMMAND|formats|languages|config|exit-codes|all]
 
-QUERY LANGUAGES (mutually exclusive; default: sq):
-  --sq                         Stury Query language (default)
+QUERY LANGUAGES (mutually exclusive; default: jq; configurable via stury.toml):
+  --jq                         jq 1.8.2 compatible filter language (default)
+  --sq                         Stury Query language (pipelines, update {}, check {})
   --sq-shadowing-keywords MODE warn, disabled, enforce, strict-enforce
-  --jq / --sql / --jsonpath / --xpath / --css / --peg
+  --sql / --jsonpath / --xpath / --css / --peg
   --xpath-ns PREFIX=URI        Bind XML namespace prefix (repeatable)
   CSS display suffixes:        text{}, attr{name}, html{}, json{}, table{}
 

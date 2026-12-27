@@ -787,11 +787,67 @@ impl<'a> Engine<'a> {
         if rds.iter().any(|(rd, f)| f.is_none() && ld.is_subset_of(rd)) {
             return V::Yes;
         }
+        let has_non_trivial_mult = |rd: &NumDomain| {
+            rd.multiple_of
+                .is_some_and(|m| !(int_only && m == Decimal128::from_i64(1)))
+        };
+        let has_non_trivial_frac = |rd: &NumDomain| {
+            rd.max_fraction_digits
+                .is_some_and(|fd| !(int_only && fd == 0))
+        };
+        let num_rule = |v: Decimal128| -> &'static str {
+            let fails_lo = |rd: &NumDomain| rd.lo.is_some_and(|lo| !cmp_ge(v, lo, rd.lo_excl));
+            let fails_hi = |rd: &NumDomain| rd.hi.is_some_and(|hi| !cmp_ge(hi, v, rd.hi_excl));
+            if rds.iter().all(|(rd, _)| fails_lo(rd)) {
+                return if rds.iter().all(|(rd, _)| rd.lo_excl) {
+                    "exclusiveMinimum"
+                } else {
+                    "minimum"
+                };
+            }
+            if rds.iter().all(|(rd, _)| fails_hi(rd)) {
+                return if rds.iter().all(|(rd, _)| rd.hi_excl) {
+                    "exclusiveMaximum"
+                } else {
+                    "maximum"
+                };
+            }
+            if rds.iter().all(|(rd, _)| !rd.in_bounds(v)) {
+                return "minimum/maximum";
+            }
+            if rds.iter().any(|(rd, _)| {
+                rd.in_bounds(v)
+                    && has_non_trivial_mult(rd)
+                    && rd
+                        .multiple_of
+                        .is_some_and(|m| v.is_multiple_of(m) == Some(false))
+            }) {
+                return "multipleOf";
+            }
+            if rds.iter().any(|(rd, _)| {
+                rd.in_bounds(v) && rd.max_total_digits.is_some_and(|td| v.total_digits() > td)
+            }) {
+                return "totalDigits";
+            }
+            if rds.iter().any(|(rd, _)| {
+                rd.in_bounds(v)
+                    && has_non_trivial_frac(rd)
+                    && rd
+                        .max_fraction_digits
+                        .is_some_and(|fd| v.fraction_digits() > fd)
+            }) {
+                return "fractionDigits";
+            }
+            if rds.iter().any(|(_, f)| f.is_some()) {
+                return "enum";
+            }
+            "minimum/maximum"
+        };
         if rds.iter().all(|(rd, f)| {
             f.is_none()
-                && rd.multiple_of.is_none()
+                && !has_non_trivial_mult(rd)
                 && rd.max_total_digits.is_none()
-                && rd.max_fraction_digits.is_none()
+                && !has_non_trivial_frac(rd)
         }) {
             let mut uncov = vec![(ld.lo, ld.lo_excl, ld.hi, ld.hi_excl)];
             for (rd, _) in &rds {
@@ -817,7 +873,7 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 if let Some(w) = sub.pick_witness(bit) {
-                    return ce(fmt_num(w, bit), "", "minimum/maximum");
+                    return ce(fmt_num(w, bit), "", num_rule(w));
                 }
                 unresolved = true;
             }
@@ -825,7 +881,7 @@ impl<'a> Engine<'a> {
         }
         match find_uncovered_num(&ld, &rds, bit) {
             Ok(None) => V::Yes,
-            Ok(Some(v)) => ce(fmt_num(v, bit), "", "multipleOf"),
+            Ok(Some(v)) => ce(fmt_num(v, bit), "", num_rule(v)),
             Err(r) => V::Unknown(r),
         }
     }

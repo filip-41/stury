@@ -4,9 +4,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-#[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,23 +19,27 @@ use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteOptions;
 use stury::ops::diff::{
-    DiffOptions, DiffValue, apply_patch_to_session, diff_to_json_patch, diff_values,
-    parse_json_patch,
+    ConflictStrategy, DEFAULT_MAX_DEPTH, DiffOptions, DiffValue, MergeOptions, MergeResult,
+    apply_patch_to_session, diff_to_json_patch, diff_values, merge_cst, parse_json_patch,
 };
 use stury::ops::edit::{EditOptions, EditSession};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::codegen::CodegenTarget;
 use stury::ops::schema::{
-    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
-    load_json_schema, load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes,
-    validate_tape,
+    CompatMode, CompatVerdict, EmptyResolver, SchemaDoc, SchemaLoadOptions, SubsumptionOptions,
+    SubsumptionVerdict, ValidateOptions, ValidateScratch, analyze_impact, load_json_schema,
+    load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes, validate_tape,
 };
 use stury::{VERSION, kern};
 
 use super::RunExit;
 use super::args::{CliOptions, QueryLang};
 use super::cancel;
-use super::diag::{CliError as E, EXIT_OK};
+use super::diag::{CliError as E, EXIT_OK, format_unified_diff};
+use super::edit::{
+    apply_edit_script_to_session, format_sheet_summary, is_dot_edit_script,
+    patch_sheet_with_diff_ops, patch_sheet_with_script,
+};
 use super::eval::{
     CompiledQuery, EvalError, QueryInput, compile_query, decode_doc_bytes, eval_compiled,
     infer_schema_str, parse_json_tape, parse_query_lang, write_scalars_to_format,
@@ -43,12 +47,16 @@ use super::eval::{
 use super::input::{
     ReadLineOutcome, Res, StrErr, read_bounded_line, read_opts_from_cli, s_obj, sb, sf, ss, su,
 };
+use super::io::{detect_format_from_path, write_in_place_atomic};
 use super::out::compact_json_scalar;
+use super::parity::merge_patch_to_diff_ops;
 
 const DEFAULT_MAX_CACHE_ENTRIES: usize = 128;
 const DEFAULT_MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+const SENSITIVE_DIR_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".git"];
 const DEFAULT_MAX_CONNS: usize = 64;
 const MAX_MCP_HEADERS: usize = 64;
 const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -276,10 +284,16 @@ impl OpError {
     }
 }
 
+type JailedFileRef = (String, PathBuf);
+type ResolvedDocInput = (Vec<u8>, F, Option<JailedFileRef>);
+type ResolvedBranchInput = (Vec<u8>, Option<F>, Option<JailedFileRef>);
+
 struct ServerState {
     opts: CliOptions,
     cache: ServeCache,
     max_request_bytes: usize,
+    max_file_bytes: usize,
+    workspace_root: PathBuf,
     total_requests: u64,
 }
 
@@ -293,19 +307,158 @@ impl ServerState {
             max_bytes: opts.max_memory.map_or(DEFAULT_MAX_CACHE_BYTES, |m| m / 4),
             ..ServeCache::default()
         };
+        let raw_root = opts
+            .baseline_root
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let workspace_root = fs::canonicalize(&raw_root).unwrap_or(raw_root);
         Self {
             opts: opts.clone(),
             cache,
             max_request_bytes: opts.max_memory.map_or(max_req, |m| max_req.min(m)),
+            max_file_bytes: opts.max_memory.unwrap_or(DEFAULT_MAX_FILE_BYTES),
+            workspace_root,
             total_requests: 0,
         }
+    }
+
+    fn has_sensitive_component(path: &Path) -> bool {
+        path.components().any(|c| match c {
+            Component::Normal(os) => os.to_str().is_some_and(|s| {
+                SENSITIVE_DIR_COMPONENTS
+                    .iter()
+                    .any(|&b| s.eq_ignore_ascii_case(b))
+            }),
+            _ => false,
+        })
+    }
+
+    fn resolve_jailed_path(&self, raw: &str) -> Result<PathBuf, OpError> {
+        if raw.is_empty() || raw.contains('\0') {
+            return Err(OpError::invalid("invalid empty or NUL file path"));
+        }
+        let req = Path::new(raw);
+        if Self::has_sensitive_component(req) {
+            return Err(OpError::invalid(format!(
+                "path '{raw}' references a blocked sensitive directory"
+            )));
+        }
+        let root =
+            fs::canonicalize(&self.workspace_root).unwrap_or_else(|_| self.workspace_root.clone());
+        let candidate = if req.is_absolute() {
+            req.to_path_buf()
+        } else {
+            root.join(req)
+        };
+        // Reject lexical traversal outside workspace root before touching the filesystem
+        // so existence of files outside the jail is never disclosed.
+        let mut norm = PathBuf::new();
+        for comp in candidate.components() {
+            match comp {
+                Component::Prefix(p) => norm.push(p.as_os_str()),
+                Component::RootDir => norm.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !norm.pop() {
+                        return Err(OpError::invalid(format!(
+                            "path '{raw}' escapes workspace root '{}'",
+                            root.display()
+                        )));
+                    }
+                }
+                Component::Normal(s) => norm.push(s),
+            }
+        }
+        if !norm.starts_with(&root) {
+            return Err(OpError::invalid(format!(
+                "path '{raw}' escapes workspace root '{}'",
+                root.display()
+            )));
+        }
+        let canon = fs::canonicalize(&candidate)
+            .map_err(|e| OpError::rt(format!("cannot resolve path '{raw}': {e}")))?;
+        if !canon.starts_with(&root) {
+            return Err(OpError::invalid(format!(
+                "path '{raw}' escapes workspace root '{}'",
+                root.display()
+            )));
+        }
+        if let Ok(rel) = canon.strip_prefix(&root)
+            && Self::has_sensitive_component(rel)
+        {
+            return Err(OpError::invalid(format!(
+                "path '{raw}' resolves into a blocked sensitive directory"
+            )));
+        }
+        Ok(canon)
+    }
+
+    fn read_jailed_file(&self, raw: &str) -> Result<(PathBuf, Vec<u8>), OpError> {
+        let canon = self.resolve_jailed_path(raw)?;
+        let meta =
+            fs::metadata(&canon).map_err(|e| OpError::rt(format!("cannot stat '{raw}': {e}")))?;
+        if !meta.is_file() {
+            return Err(OpError::invalid(format!(
+                "path '{raw}' is not a regular file"
+            )));
+        }
+        if meta.len() as usize > self.max_file_bytes {
+            return Err(OpError::rt(format!(
+                "file '{raw}' ({} bytes) exceeds max file size ({} bytes)",
+                meta.len(),
+                self.max_file_bytes
+            )));
+        }
+        let f =
+            fs::File::open(&canon).map_err(|e| OpError::rt(format!("cannot open '{raw}': {e}")))?;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        f.take((self.max_file_bytes as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| OpError::rt(format!("cannot read '{raw}': {e}")))?;
+        if buf.len() > self.max_file_bytes {
+            return Err(OpError::rt(format!(
+                "file '{raw}' exceeds max file size ({} bytes)",
+                self.max_file_bytes
+            )));
+        }
+        Ok((canon, buf))
+    }
+
+    fn resolve_doc_input(
+        &self,
+        p: &SV,
+        path_key: &str,
+        fmt_key: &str,
+        raw_text: bool,
+        allow_null_fallback: bool,
+    ) -> Result<ResolvedDocInput, OpError> {
+        if let Some(path_str) = s_str(p, path_key) {
+            let (canon, bytes) = self.read_jailed_file(path_str)?;
+            let fmt = if s_get(p, fmt_key).is_some() {
+                Self::parse_fmt(p, fmt_key, F::Json)?
+            } else {
+                detect_format_from_path(Some(path_str))
+                    .or_else(|| sniff_bytes_with_eof(&bytes, true).format)
+                    .unwrap_or(F::Json)
+            };
+            return Ok((bytes, fmt, Some((path_str.to_owned(), canon))));
+        }
+        let fmt = Self::parse_fmt(p, fmt_key, F::Json)?;
+        let val = if allow_null_fallback {
+            s_get(p, "data").unwrap_or(&SV::Null)
+        } else {
+            Self::req_data(p)?
+        };
+        Ok((Self::extract_bytes(p, val, fmt, raw_text), fmt, None))
     }
 
     fn req_data(p: &SV) -> Result<&SV, OpError> {
         ["data", "raw", "input"]
             .into_iter()
             .find_map(|k| s_get(p, k))
-            .ok_or_else(|| OpError::invalid("missing required field 'data'"))
+            .ok_or_else(|| OpError::invalid("missing required field 'data' (or 'path')"))
     }
 
     fn parse_fmt(p: &SV, key: &str, def: F) -> Result<F, OpError> {
@@ -364,9 +517,12 @@ impl ServerState {
             "convert" | "fmt" => self.op_convert(p),
             "diff" => self.op_diff(p),
             "edit" => self.op_edit(p, &tok),
+            "patch" => self.op_patch(p),
+            "merge" => self.op_merge(p),
             "inspect" => self.op_inspect(p),
             "schema.check" => self.op_schema_check(p),
             "schema.infer" => self.op_schema_infer(p),
+            "schema.impact" => self.op_schema_impact(p),
             o => Err(OpError(
                 "UNKNOWN_OP",
                 RPC_METHOD_NOT_FOUND,
@@ -383,14 +539,16 @@ impl ServerState {
     fn op_query(&mut self, p: &SV) -> Result<SV, OpError> {
         let filter = s_str(p, "filter")
             .ok_or_else(|| OpError::invalid("missing required string field 'filter'"))?;
-        let ls = s_str(p, "lang").unwrap_or("sq");
-        let lang = parse_query_lang(ls).ok_or_else(|| {
-            OpError::invalid(format!(
-                "unsupported lang '{ls}' (expected sq, jq, sql, jsonpath, xpath, css)"
-            ))
-        })?;
-        let fmt = Self::parse_fmt(p, "format", F::Json)?;
-        let raw = Self::extract_bytes(p, s_get(p, "data").unwrap_or(&SV::Null), fmt, false);
+        let lang = match s_str(p, "lang") {
+            Some(ls) => parse_query_lang(ls).ok_or_else(|| {
+                OpError::invalid(format!(
+                    "unsupported lang '{ls}' (expected jq, sq, sql, jsonpath, xpath, css)"
+                ))
+            })?,
+            None if self.opts.lang != QueryLang::Peg => self.opts.lang,
+            None => QueryLang::Jq,
+        };
+        let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, true)?;
         let key = CacheKey::Query(lang as u8, filter.to_owned());
         let (compiled, cached) = if lang != QueryLang::Sql
             && let Some(CacheVal::Query(c)) = self.cache.get(&key)
@@ -421,11 +579,10 @@ impl ServerState {
     }
 
     fn op_validate(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        if s_get(p, "schema").is_some() {
+        if s_get(p, "schema").is_some() || s_str(p, "schema_path").is_some() {
             return self.op_schema_check(p);
         }
-        let fmt = Self::parse_fmt(p, "format", F::Json)?;
-        let raw = Self::extract_bytes(p, Self::req_data(p)?, fmt, true);
+        let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", true, false)?;
         let ro = read_opts_from_cli(&self.opts);
         let mut fs = vec![sb("valid", true), ss("format", fmt.name())];
         if let Err(e) = validate_bytes(&raw, fmt, &ro, &InlineExecutor, tok) {
@@ -436,11 +593,8 @@ impl ServerState {
     }
 
     fn op_convert(&self, p: &SV) -> Result<SV, OpError> {
-        let (ff, tf) = (
-            Self::parse_fmt(p, "from", F::Json)?,
-            Self::parse_fmt(p, "to", F::Json)?,
-        );
-        let raw = Self::extract_bytes(p, Self::req_data(p)?, ff, false);
+        let tf = Self::parse_fmt(p, "to", F::Json)?;
+        let (raw, ff, _) = self.resolve_doc_input(p, "path", "from", false, false)?;
         let wo = WriteOptions {
             compact: s_bool(p, "compact"),
             sort_keys: s_bool(p, "sort_keys"),
@@ -456,23 +610,38 @@ impl ServerState {
     }
 
     fn op_diff(&self, p: &SV) -> Result<SV, OpError> {
-        let req2 = |a, b| {
-            s_get(p, a)
-                .or_else(|| s_get(p, b))
-                .ok_or_else(|| OpError::invalid(format!("missing required field '{a}'")))
-        };
         let fk = if s_get(p, "format").is_some() {
             "format"
         } else {
             "from"
         };
-        let fmt = Self::parse_fmt(p, fk, F::Json)?;
-        let dec = |v: &SV| {
-            let b = match v {
-                SV::Utf8(s) if fmt != F::Json => s.as_bytes().to_vec(),
-                o => compact_json_scalar(o).into_bytes(),
+        let explicit_fmt = s_get(p, fk)
+            .map(|_| Self::parse_fmt(p, fk, F::Json))
+            .transpose()?;
+        let load_side = |val_k1: &str, val_k2: &str, path_k: &str| -> Result<DiffValue, OpError> {
+            let (raw, fmt) = if let Some(ps) = s_str(p, path_k) {
+                let (_, bytes) = self.read_jailed_file(ps)?;
+                let f = explicit_fmt
+                    .or_else(|| detect_format_from_path(Some(ps)))
+                    .or_else(|| sniff_bytes_with_eof(&bytes, true).format)
+                    .unwrap_or(F::Json);
+                (bytes, f)
+            } else {
+                let v = s_get(p, val_k1)
+                    .or_else(|| s_get(p, val_k2))
+                    .ok_or_else(|| {
+                        OpError::invalid(format!(
+                            "missing required field '{val_k1}' (or '{path_k}')"
+                        ))
+                    })?;
+                let f = explicit_fmt.unwrap_or(F::Json);
+                let b = match v {
+                    SV::Utf8(s) if f != F::Json => s.as_bytes().to_vec(),
+                    o => compact_json_scalar(o).into_bytes(),
+                };
+                (b, f)
             };
-            decode_doc_bytes(&b, fmt, &self.opts)
+            decode_doc_bytes(&raw, fmt, &self.opts)
                 .map(|(s, _)| DiffValue::from_scalar(&s))
                 .map_err(OpError::rt)
         };
@@ -480,8 +649,12 @@ impl ServerState {
             array_key: s_str(p, "key"),
             ..Default::default()
         };
-        let ops = diff_values(&dec(req2("old", "a")?)?, &dec(req2("new", "b")?)?, &dop)
-            .map_err(OpError::rt)?;
+        let ops = diff_values(
+            &load_side("old", "a", "old_path")?,
+            &load_side("new", "b", "new_path")?,
+            &dop,
+        )
+        .map_err(OpError::rt)?;
         let pj = diff_to_json_patch(&ops).map_err(OpError::rt)?;
         let pt = fjson::build(pj.as_bytes()).map_err(OpError::rt)?;
         let mut fs = vec![sb("equal", ops.is_empty()), sf("ops", pt.to_scalar(0))];
@@ -491,67 +664,370 @@ impl ServerState {
         Ok(s_obj(fs))
     }
 
+    fn finish_edit_reply(
+        &self,
+        raw: &[u8],
+        out: &[u8],
+        fmt: F,
+        file: Option<(String, PathBuf)>,
+        in_place: bool,
+        dry_run: bool,
+    ) -> Result<SV, OpError> {
+        if in_place && file.is_none() {
+            return Err(OpError::invalid(
+                "'in_place' requires a workspace 'path' parameter",
+            ));
+        }
+        let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
+        let (changed, diff_text) = if is_sheet {
+            let old_s = format_sheet_summary(raw);
+            let new_s = format_sheet_summary(out);
+            let ch = match (&old_s, &new_s) {
+                (Some(a), Some(b)) => a != b,
+                _ => out != raw,
+            };
+            let d = if ch {
+                match (&old_s, &new_s) {
+                    (Some(a), Some(b)) => {
+                        let lbl = file.as_ref().map_or("workbook", |(s, _)| s.as_str());
+                        format_unified_diff(lbl, a.as_bytes(), b.as_bytes(), false)
+                    }
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            (ch, d)
+        } else {
+            let ch = out != raw;
+            let d = if ch && (dry_run || in_place || file.is_some()) {
+                let lbl = file.as_ref().map_or("document", |(s, _)| s.as_str());
+                format_unified_diff(lbl, raw, out, false)
+            } else {
+                String::new()
+            };
+            (ch, d)
+        };
+        let mut written = false;
+        if in_place
+            && !dry_run
+            && changed
+            && let Some((_, ref canon)) = file
+        {
+            write_in_place_atomic(&canon.to_string_lossy(), out)
+                .map_err(|e| OpError::rt(e.message))?;
+            written = true;
+        }
+        let mut fs = Vec::with_capacity(5);
+        if !in_place && !dry_run && !is_sheet {
+            fs.push(ss("output", String::from_utf8_lossy(out)));
+        }
+        fs.push(sb("changed", changed));
+        if let Some((req_path, _)) = file {
+            fs.push(ss("path", req_path));
+            fs.push(sb("written", written));
+        }
+        if dry_run || in_place || is_sheet {
+            fs.push(ss("diff", diff_text));
+        }
+        Ok(s_obj(fs))
+    }
+
+    fn apply_patch_bytes(
+        &self,
+        raw: &[u8],
+        fmt: F,
+        label: &str,
+        p: &SV,
+        eo: EditOptions,
+    ) -> Result<Vec<u8>, OpError> {
+        let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
+        if let Some(pv) = s_get(p, "patch") {
+            let ops = parse_json_patch(str_or_json(pv).as_bytes())
+                .map_err(|e| OpError::compile(format!("invalid JSON Patch: {e}")))?;
+            if is_sheet {
+                return patch_sheet_with_diff_ops(
+                    raw,
+                    label,
+                    &ops,
+                    s_str(p, "sheet"),
+                    self.opts.max_memory,
+                )
+                .map_err(|e| OpError::rt(e.message));
+            }
+            let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
+            sess.set_edit_anchors(eo.edit_anchors);
+            apply_patch_to_session(&mut sess, &ops).map_err(OpError::rt)?;
+            return Ok(sess.commit(eo).map_err(OpError::rt)?.bytes);
+        }
+        if let Some(mp) = s_get(p, "merge_patch") {
+            if is_sheet {
+                return Err(OpError::invalid(
+                    "merge_patch is not supported on spreadsheet workbooks (use 'patch' or 'filter')",
+                ));
+            }
+            let mp_str = str_or_json(mp);
+            let tape = fjson::build(mp_str.as_bytes())
+                .map_err(|e| OpError::compile(format!("invalid JSON Merge Patch: {e}")))?;
+            let patch_val = DiffValue::from_tape(&tape, 0);
+            let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
+            sess.set_edit_anchors(eo.edit_anchors);
+            let cur = {
+                let (t, _, _) = sess.project_tape().map_err(OpError::rt)?;
+                DiffValue::from_tape(&t, 0)
+            };
+            let ops = merge_patch_to_diff_ops(&cur, &patch_val);
+            apply_patch_to_session(&mut sess, &ops).map_err(OpError::rt)?;
+            return Ok(sess.commit(eo).map_err(OpError::rt)?.bytes);
+        }
+        Err(OpError::invalid(
+            "patch requires either 'patch' (RFC 6902 JSON Patch) or 'merge_patch' (RFC 7396 JSON Merge Patch)",
+        ))
+    }
+
+    fn op_patch(&self, p: &SV) -> Result<SV, OpError> {
+        let (raw, fmt, file) = self.resolve_doc_input(p, "path", "format", true, false)?;
+        if !matches!(fmt, F::Html | F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
+            return Err(OpError::invalid(format!(
+                "format '{}' does not support lossless patching",
+                fmt.name()
+            )));
+        }
+        let eo = EditOptions {
+            verify: s_bool(p, "verify"),
+            edit_anchors: s_bool(p, "edit_anchors"),
+            ..Default::default()
+        };
+        let label = file.as_ref().map_or("document", |(s, _)| s.as_str());
+        let out = self.apply_patch_bytes(&raw, fmt, label, p, eo)?;
+        self.finish_edit_reply(
+            &raw,
+            &out,
+            fmt,
+            file,
+            s_bool(p, "in_place"),
+            s_bool(p, "dry_run"),
+        )
+    }
+
     fn op_edit(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        let fmt = Self::parse_fmt(p, "format", F::Json)?;
-        if !fmt.caps().flags.contains(C::HAS_CST) {
+        let (raw, fmt, file) = self.resolve_doc_input(p, "path", "format", true, false)?;
+        if !matches!(fmt, F::Html | F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
             return Err(OpError::invalid(format!(
                 "format '{}' does not support lossless CST editing",
                 fmt.name()
             )));
         }
-        let raw = Self::extract_bytes(p, Self::req_data(p)?, fmt, true);
-        let eo = EditOptions::default();
-        let out = if let Some(pv) = s_get(p, "patch") {
-            let ops = parse_json_patch(str_or_json(pv).as_bytes())
-                .map_err(|e| OpError::compile(format!("invalid JSON Patch: {e}")))?;
-            let mut sess = EditSession::parse_encoded(&raw, None, fmt).map_err(OpError::rt)?;
-            apply_patch_to_session(&mut sess, &ops).map_err(OpError::rt)?;
-            sess.commit(eo).map_err(OpError::rt)?.bytes
+        let eo = EditOptions {
+            verify: s_bool(p, "verify"),
+            edit_anchors: s_bool(p, "edit_anchors"),
+            ..Default::default()
+        };
+        let label = file.as_ref().map_or("document", |(s, _)| s.as_str());
+        let out = if s_get(p, "patch").is_some() || s_get(p, "merge_patch").is_some() {
+            self.apply_patch_bytes(&raw, fmt, label, p, eo)?
         } else if let Some(filter) = s_str(p, "filter") {
-            let clk = MonotonicClock::new();
-            let mut ro = SqRunOptions {
-                clock: Some(&clk),
-                cancel: Some(tok),
-                ..Default::default()
-            };
-            ro.compile.wrap_mode = stury::lang::sq::SqWrapMode::Edit;
-            ro.compile.shadowing_policy = self.opts.sq_shadowing;
-            ro.compile.max_depth = self.opts.max_depth.unwrap_or(ro.compile.max_depth);
-            ro.max_steps = self.opts.max_steps.unwrap_or(ro.max_steps);
-            ro.max_mem_bytes = self.opts.max_memory.unwrap_or(ro.max_mem_bytes);
-            QueryEngine::new()
-                .update_doc_sq(filter, &raw, fmt, eo, &ro)
-                .map_err(OpError::rt)?
-                .bytes
+            if matches!(fmt, F::Xlsx | F::Ods) {
+                patch_sheet_with_script(
+                    &raw,
+                    label,
+                    filter,
+                    s_str(p, "sheet"),
+                    self.opts.max_memory,
+                )
+                .map_err(|e| OpError::rt(e.message))?
+            } else if is_dot_edit_script(filter) {
+                let mut sess = EditSession::parse_encoded(&raw, None, fmt).map_err(OpError::rt)?;
+                sess.set_edit_anchors(eo.edit_anchors);
+                apply_edit_script_to_session(&mut sess, label, filter, s_bool(p, "create"))
+                    .map_err(|e| OpError::rt(e.message))?;
+                sess.commit(eo).map_err(OpError::rt)?.bytes
+            } else {
+                let clk = MonotonicClock::new();
+                let mut ro = SqRunOptions {
+                    clock: Some(&clk),
+                    cancel: Some(tok),
+                    ..Default::default()
+                };
+                ro.compile.wrap_mode = stury::lang::sq::SqWrapMode::Edit;
+                ro.compile.shadowing_policy = self.opts.sq_shadowing;
+                ro.compile.max_depth = self.opts.max_depth.unwrap_or(ro.compile.max_depth);
+                ro.max_steps = self.opts.max_steps.unwrap_or(ro.max_steps);
+                ro.max_mem_bytes = self.opts.max_memory.unwrap_or(ro.max_mem_bytes);
+                QueryEngine::new()
+                    .update_doc_sq(filter, &raw, fmt, eo, &ro)
+                    .map_err(OpError::rt)?
+                    .bytes
+            }
         } else {
             return Err(OpError::invalid(
-                "edit requires either 'patch' (RFC 6902 JSON Patch) or 'filter' (sq update script)",
+                "edit requires 'filter' (dot-path edit or sq update script), 'patch' (RFC 6902), or 'merge_patch' (RFC 7396)",
             ));
         };
-        Ok(obj([
-            ss("output", String::from_utf8_lossy(&out)),
-            sb("changed", out != raw),
-        ]))
+        self.finish_edit_reply(
+            &raw,
+            &out,
+            fmt,
+            file,
+            s_bool(p, "in_place"),
+            s_bool(p, "dry_run"),
+        )
+    }
+
+    fn op_merge(&self, p: &SV) -> Result<SV, OpError> {
+        let explicit_fmt = s_get(p, "format")
+            .map(|_| Self::parse_fmt(p, "format", F::Json))
+            .transpose()?;
+        let load_branch = |val_k: &str, path_k: &str| -> Result<ResolvedBranchInput, OpError> {
+            if let Some(ps) = s_str(p, path_k) {
+                let (canon, bytes) = self.read_jailed_file(ps)?;
+                let f = detect_format_from_path(Some(ps))
+                    .or_else(|| sniff_bytes_with_eof(&bytes, true).format);
+                Ok((bytes, f, Some((ps.to_owned(), canon))))
+            } else {
+                let v = s_get(p, val_k).ok_or_else(|| {
+                    OpError::invalid(format!("missing required field '{val_k}' (or '{path_k}')"))
+                })?;
+                let b = match v {
+                    SV::Utf8(s) => s.as_bytes().to_vec(),
+                    o => compact_json_scalar(o).into_bytes(),
+                };
+                let f = sniff_bytes_with_eof(&b, true).format;
+                Ok((b, f, None))
+            }
+        };
+        let (base, bf, _) = load_branch("base", "base_path")?;
+        let (ours, of, ours_file) = load_branch("ours", "ours_path")?;
+        let (theirs, tf, _) = load_branch("theirs", "theirs_path")?;
+        let fmt = explicit_fmt.or(of).or(bf).or(tf).unwrap_or(F::Json);
+        if !fmt.caps().flags.contains(C::HAS_CST) {
+            return Err(OpError::invalid(format!(
+                "format '{}' does not support lossless 3-way CST merge",
+                fmt.name()
+            )));
+        }
+        let strategy = match s_str(p, "strategy").unwrap_or("strict") {
+            "strict" | "fail" => ConflictStrategy::Fail,
+            "ours" => ConflictStrategy::Ours,
+            "theirs" => ConflictStrategy::Theirs,
+            "conflict-markers" | "markers" => ConflictStrategy::Markers,
+            other => {
+                return Err(OpError::invalid(format!(
+                    "unknown merge strategy '{other}' (expected strict, ours, theirs, conflict-markers)"
+                )));
+            }
+        };
+        let mopts = MergeOptions {
+            strategy,
+            diff3: s_bool(p, "diff3"),
+            array_key: s_str(p, "key"),
+            max_depth: self.opts.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
+            ..Default::default()
+        };
+        let in_place = s_bool(p, "in_place");
+        let dry_run = s_bool(p, "dry_run");
+        if in_place && ours_file.is_none() {
+            return Err(OpError::invalid(
+                "'in_place' requires 'ours_path' parameter",
+            ));
+        }
+        match merge_cst(&base, &ours, &theirs, fmt, &mopts).map_err(OpError::rt)? {
+            MergeResult::Clean(out) => {
+                let changed = out != ours;
+                let mut written = false;
+                if in_place
+                    && !dry_run
+                    && changed
+                    && let Some((_, ref canon)) = ours_file
+                {
+                    write_in_place_atomic(&canon.to_string_lossy(), &out)
+                        .map_err(|e| OpError::rt(e.message))?;
+                    written = true;
+                }
+                let mut fs = vec![
+                    sb("clean", true),
+                    su("conflict_count", 0),
+                    sf("conflicts", SV::List(Vec::new())),
+                    sb("changed", changed),
+                ];
+                if !in_place && !dry_run {
+                    fs.push(ss("output", String::from_utf8_lossy(&out)));
+                }
+                if let Some((ref rp, _)) = ours_file {
+                    fs.push(ss("path", rp.as_str()));
+                    fs.push(sb("written", written));
+                }
+                if dry_run || in_place {
+                    let lbl = ours_file.as_ref().map_or("ours", |(s, _)| s.as_str());
+                    fs.push(ss("diff", format_unified_diff(lbl, &ours, &out, false)));
+                }
+                Ok(s_obj(fs))
+            }
+            MergeResult::Conflicts { output, conflicts } => {
+                let mut written = false;
+                if in_place
+                    && !dry_run
+                    && strategy == ConflictStrategy::Markers
+                    && let Some((_, ref canon)) = ours_file
+                {
+                    write_in_place_atomic(&canon.to_string_lossy(), &output)
+                        .map_err(|e| OpError::rt(e.message))?;
+                    written = true;
+                }
+                let cs: Vec<SV> = conflicts
+                    .iter()
+                    .map(|c| {
+                        obj([
+                            ss("path", c.path.as_str()),
+                            ss("kind", format!("{:?}", c.kind)),
+                        ])
+                    })
+                    .collect();
+                let mut fs = vec![
+                    sb("clean", false),
+                    su("conflict_count", cs.len() as u64),
+                    sf("conflicts", SV::List(cs)),
+                    sb("changed", output != ours),
+                ];
+                if !in_place && !dry_run {
+                    fs.push(ss("output", String::from_utf8_lossy(&output)));
+                }
+                if let Some((ref rp, _)) = ours_file {
+                    fs.push(ss("path", rp.as_str()));
+                    fs.push(sb("written", written));
+                }
+                if dry_run || in_place {
+                    let lbl = ours_file.as_ref().map_or("ours", |(s, _)| s.as_str());
+                    fs.push(ss("diff", format_unified_diff(lbl, &ours, &output, false)));
+                }
+                Ok(s_obj(fs))
+            }
+        }
     }
 
     fn op_inspect(&self, p: &SV) -> Result<SV, OpError> {
-        let dv = Self::req_data(p)?;
-        let (raw, fmt) = if s_get(p, "format").is_some() {
-            let f = Self::parse_fmt(p, "format", F::Json)?;
-            (Self::extract_bytes(p, dv, f, false), f)
-        } else if let Some(s) = s_str(p, "raw").or_else(|| s_str(p, "input")) {
-            let f = sniff_bytes_with_eof(s.as_bytes(), true)
-                .format
-                .unwrap_or(F::Json);
-            (s.as_bytes().to_vec(), f)
-        } else if let SV::Utf8(s) = dv
-            && let Some(f) = sniff_bytes_with_eof(s.as_bytes(), true)
-                .format
-                .filter(|&f| f != F::Json)
-        {
-            (s.as_bytes().to_vec(), f)
+        let (raw, fmt) = if s_str(p, "path").is_some() {
+            let (bytes, f, _) = self.resolve_doc_input(p, "path", "format", false, false)?;
+            (bytes, f)
         } else {
-            (compact_json_scalar(dv).into_bytes(), F::Json)
+            let dv = Self::req_data(p)?;
+            if s_get(p, "format").is_some() {
+                let f = Self::parse_fmt(p, "format", F::Json)?;
+                (Self::extract_bytes(p, dv, f, false), f)
+            } else if let Some(s) = s_str(p, "raw").or_else(|| s_str(p, "input")) {
+                let f = sniff_bytes_with_eof(s.as_bytes(), true)
+                    .format
+                    .unwrap_or(F::Json);
+                (s.as_bytes().to_vec(), f)
+            } else if let SV::Utf8(s) = dv
+                && let Some(f) = sniff_bytes_with_eof(s.as_bytes(), true)
+                    .format
+                    .filter(|&f| f != F::Json)
+            {
+                (s.as_bytes().to_vec(), f)
+            } else {
+                (compact_json_scalar(dv).into_bytes(), F::Json)
+            }
         };
         let (sc, _) = decode_doc_bytes(&raw, fmt, &self.opts).map_err(OpError::rt)?;
         let (kind, len) = match &sc {
@@ -581,37 +1057,52 @@ impl ServerState {
         Ok(s_obj(fs))
     }
 
-    fn op_schema_check(&mut self, p: &SV) -> Result<SV, OpError> {
-        let sv = s_get(p, "schema")
-            .ok_or_else(|| OpError::invalid("missing required field 'schema'"))?;
-        let (dv, fmt, dtag, sstr) = (
-            Self::req_data(p)?,
-            Self::parse_fmt(p, "format", F::Json)?,
-            Self::parse_dialect(p, true)?,
-            str_or_json(sv),
-        );
-        let key = CacheKey::Schema(dtag, sstr.clone());
-        let (doc, cached) = if let Some(CacheVal::Schema(s)) = self.cache.get(&key) {
-            (Arc::clone(s), true)
+    fn load_schema_from_param(
+        &mut self,
+        p: &SV,
+        val_k: &str,
+        alt_k: Option<&str>,
+        path_k: &str,
+        dtag: u8,
+    ) -> Result<(Arc<SchemaDoc>, bool), OpError> {
+        let sstr = if let Some(ps) = s_str(p, path_k) {
+            let (_, bytes) = self.read_jailed_file(ps)?;
+            String::from_utf8(bytes)
+                .map_err(|_| OpError::compile(format!("schema file '{ps}' is not valid UTF-8")))?
         } else {
-            let mut lo = SchemaLoadOptions::default();
-            lo.max_depth = self.opts.max_depth.unwrap_or(lo.max_depth);
-            lo.max_nodes = self.opts.max_nodes.unwrap_or(lo.max_nodes);
-            let loaded = match dtag {
-                0 => load_json_schema(sstr.as_bytes(), &lo, &EmptyResolver),
-                1 => parse_ddl_schema_with_options(&sstr, &lo),
-                _ => load_xsd_schema(sstr.as_bytes(), &lo, &EmptyResolver),
-            }
-            .map_err(|e| OpError::compile(format!("schema error: {e}")))?;
-            let arc = Arc::new(loaded);
-            self.cache.insert(
-                key,
-                CacheVal::Schema(Arc::clone(&arc)),
-                sstr.len() * 8 + 2048,
-            );
-            (arc, false)
+            let sv = s_get(p, val_k)
+                .or_else(|| alt_k.and_then(|k| s_get(p, k)))
+                .ok_or_else(|| {
+                    OpError::invalid(format!("missing required field '{val_k}' (or '{path_k}')"))
+                })?;
+            str_or_json(sv)
         };
-        let raw = Self::extract_bytes(p, dv, fmt, false);
+        let key = CacheKey::Schema(dtag, sstr.clone());
+        if let Some(CacheVal::Schema(s)) = self.cache.get(&key) {
+            return Ok((Arc::clone(s), true));
+        }
+        let mut lo = SchemaLoadOptions::default();
+        lo.max_depth = self.opts.max_depth.unwrap_or(lo.max_depth);
+        lo.max_nodes = self.opts.max_nodes.unwrap_or(lo.max_nodes);
+        let loaded = match dtag {
+            0 => load_json_schema(sstr.as_bytes(), &lo, &EmptyResolver),
+            1 => parse_ddl_schema_with_options(&sstr, &lo),
+            _ => load_xsd_schema(sstr.as_bytes(), &lo, &EmptyResolver),
+        }
+        .map_err(|e| OpError::compile(format!("schema error: {e}")))?;
+        let arc = Arc::new(loaded);
+        self.cache.insert(
+            key,
+            CacheVal::Schema(Arc::clone(&arc)),
+            sstr.len() * 8 + 2048,
+        );
+        Ok((arc, false))
+    }
+
+    fn op_schema_check(&mut self, p: &SV) -> Result<SV, OpError> {
+        let dtag = Self::parse_dialect(p, true)?;
+        let (doc, cached) = self.load_schema_from_param(p, "schema", None, "schema_path", dtag)?;
+        let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, false)?;
         let mut vo = ValidateOptions::default();
         vo.max_depth = self.opts.max_depth.unwrap_or(vo.max_depth);
         vo.max_steps = self
@@ -660,18 +1151,65 @@ impl ServerState {
     }
 
     fn op_schema_infer(&self, p: &SV) -> Result<SV, OpError> {
-        let fmt = Self::parse_fmt(p, "format", F::Json)?;
         let tgt = match Self::parse_dialect(p, false)? {
             0 => CodegenTarget::JsonSchema202012,
             _ => CodegenTarget::SqlDdl,
         };
-        let raw = Self::extract_bytes(p, Self::req_data(p)?, fmt, false);
+        let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, false)?;
         let out = infer_schema_str(&raw, fmt, tgt, &self.opts).map_err(OpError::rt)?;
         let val = match (tgt, fjson::build(out.as_bytes())) {
             (CodegenTarget::JsonSchema202012, Ok(t)) => t.to_scalar(0),
             _ => SV::Utf8(out),
         };
         Ok(obj([sf("schema", val)]))
+    }
+
+    fn op_schema_impact(&mut self, p: &SV) -> Result<SV, OpError> {
+        let dtag = Self::parse_dialect(p, true)?;
+        let (mode, mode_s) = match s_str(p, "mode").unwrap_or("backward") {
+            "backward" => (CompatMode::Backward, "backward"),
+            "forward" => (CompatMode::Forward, "forward"),
+            "full" => (CompatMode::Full, "full"),
+            other => {
+                return Err(OpError::invalid(format!(
+                    "unknown impact mode '{other}' (expected backward, forward, full)"
+                )));
+            }
+        };
+        let (old_doc, _) =
+            self.load_schema_from_param(p, "old_schema", Some("old"), "old_path", dtag)?;
+        let (new_doc, _) =
+            self.load_schema_from_param(p, "new_schema", Some("new"), "new_path", dtag)?;
+        let rep = analyze_impact(&old_doc, &new_doc, mode, &SubsumptionOptions::default());
+        let vstr = |v: CompatVerdict| match v {
+            CompatVerdict::Compatible => "compatible",
+            CompatVerdict::Breaking => "breaking",
+            CompatVerdict::ReviewRequired => "review-required",
+        };
+        let findings: Vec<SV> = rep
+            .findings
+            .iter()
+            .map(|f| {
+                let mut fs = vec![
+                    ss("pointer", f.pointer.as_str()),
+                    ss("change_kind", f.change_kind.as_str()),
+                    ss("classification", vstr(f.classification)),
+                    ss("summary", f.summary.as_str()),
+                ];
+                if let SubsumptionVerdict::No(ce) = &f.verdict {
+                    fs.push(ss("witness", ce.witness_json.as_str()));
+                    fs.push(ss("violated_rule", ce.violated_rule.as_str()));
+                    fs.push(ss("failing_path", ce.failing_path.as_str()));
+                }
+                s_obj(fs)
+            })
+            .collect();
+        Ok(obj([
+            ss("mode", mode_s),
+            ss("verdict", vstr(rep.verdict)),
+            sb("requires_data_scan", rep.migration.requires_data_scan),
+            sf("findings", SV::List(findings)),
+        ]))
     }
 }
 
@@ -1027,13 +1565,17 @@ pub(crate) fn run_serve_with_limits(o: &CliOptions, limits: ServeLimits) -> Res 
 // ============================================================================
 
 const MCP_TOOLS_JSON: &str = r#"{"tools":[
-{"name":"stury_query","description":"Query structured data using sq, jq, sql, jsonpath, xpath, or css.","inputSchema":{"type":"object","properties":{"filter":{"type":"string","description":"Query expression to evaluate"},"lang":{"type":"string","enum":["sq","jq","sql","jsonpath","xpath","css"],"description":"Query language (default: sq)"},"data":{"description":"Input document (JSON value or raw formatted text)"},"raw":{"type":"string","description":"Optional raw formatted document text"},"format":{"type":"string","description":"Input format name (default: json)"},"to":{"type":"string","description":"Optional output format name"}},"required":["filter","data"]}},
-{"name":"stury_validate","description":"Validate structured data syntax (JSON, YAML, TOML, XML, CSV, etc.).","inputSchema":{"type":"object","properties":{"data":{"description":"Input document text or JSON value"},"format":{"type":"string","description":"Format name (default: json)"}},"required":["data"]}},
-{"name":"stury_convert","description":"Convert structured data between formats (JSON, YAML, TOML, XML, CSV, etc.).","inputSchema":{"type":"object","properties":{"data":{"description":"Input document text or JSON value"},"from":{"type":"string","description":"Source format name (default: json)"},"to":{"type":"string","description":"Target format name (default: json)"},"compact":{"type":"boolean","description":"Compact single-line output"},"sort_keys":{"type":"boolean","description":"Sort object keys alphabetically"}},"required":["data","from","to"]}},
-{"name":"stury_diff","description":"Compute semantic structural diff or RFC 6902 JSON Patch between two documents.","inputSchema":{"type":"object","properties":{"old":{"description":"Original document"},"new":{"description":"Updated document"},"format":{"type":"string","description":"Document format (default: json)"},"emit_patch":{"type":"boolean","description":"Include RFC 6902 JSON Patch string"}},"required":["old","new"]}},
-{"name":"stury_inspect","description":"Inspect format, byte size, root structure, and keys of a document.","inputSchema":{"type":"object","properties":{"data":{"description":"Input document text or JSON value"},"format":{"type":"string","description":"Optional explicit format name"}},"required":["data"]}},
-{"name":"stury_schema_check","description":"Validate a document against a JSON Schema, SQL DDL, or XSD schema.","inputSchema":{"type":"object","properties":{"schema":{"description":"Schema document (JSON Schema object/string, DDL, or XSD)"},"data":{"description":"Instance document to validate"},"format":{"type":"string","description":"Instance format (default: json)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"}},"required":["schema","data"]}},
-{"name":"stury_schema_infer","description":"Infer a JSON Schema or SQL DDL from sample structured data.","inputSchema":{"type":"object","properties":{"data":{"description":"Sample document or NDJSON stream"},"format":{"type":"string","description":"Input format (default: json)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl"],"description":"Output schema dialect (default: json-schema)"}},"required":["data"]}}
+{"name":"stury_query","description":"Query structured data using jq, sq, sql, jsonpath, xpath, or css (inline data or workspace-jailed path).","inputSchema":{"type":"object","properties":{"filter":{"type":"string","description":"Query expression to evaluate"},"lang":{"type":"string","enum":["jq","sq","sql","jsonpath","xpath","css"],"description":"Query language (default: jq, or defaults.query_lang in stury.toml)"},"data":{"description":"Inline input document (JSON value or raw formatted text)"},"raw":{"type":"string","description":"Optional inline raw formatted document text"},"path":{"type":"string","description":"Workspace-jailed file path to read (format auto-detected if omitted)"},"format":{"type":"string","description":"Input format name (default: json or inferred from path)"},"to":{"type":"string","description":"Optional output format name"}},"required":["filter"]}},
+{"name":"stury_validate","description":"Validate structured data syntax (JSON, YAML, TOML, XML, CSV, etc.) inline or from a workspace path.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline input document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed file path to validate"},"format":{"type":"string","description":"Format name (default: json or inferred from path)"}}}},
+{"name":"stury_convert","description":"Convert structured data between formats (JSON, YAML, TOML, XML, CSV, etc.) inline or from a workspace path.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline input document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed source file path"},"from":{"type":"string","description":"Source format name (default: json or inferred from path)"},"to":{"type":"string","description":"Target format name (default: json)"},"compact":{"type":"boolean","description":"Compact single-line output"},"sort_keys":{"type":"boolean","description":"Sort object keys alphabetically"}},"required":["to"]}},
+{"name":"stury_diff","description":"Compute semantic structural diff or RFC 6902 JSON Patch between two inline documents or workspace paths.","inputSchema":{"type":"object","properties":{"old":{"description":"Original inline document"},"new":{"description":"Updated inline document"},"old_path":{"type":"string","description":"Workspace-jailed path to original document"},"new_path":{"type":"string","description":"Workspace-jailed path to updated document"},"format":{"type":"string","description":"Document format (default: json or inferred from paths)"},"key":{"type":"string","description":"Primary-key field for object array matching"},"emit_patch":{"type":"boolean","description":"Include RFC 6902 JSON Patch string"}}}},
+{"name":"stury_edit","description":"Losslessly edit configs, markup, or spreadsheets (YAML, TOML, JSON/JSONC/JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, XLSX, ODS) preserving comments and untouched formatting.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline source document text"},"path":{"type":"string","description":"Workspace-jailed file path to edit"},"format":{"type":"string","description":"Document format (inferred from path if omitted)"},"filter":{"type":"string","description":"Dot-path edit expression (e.g. '.a.b = 1 | del(.c)') or sq update script"},"patch":{"description":"RFC 6902 JSON Patch array or JSON string"},"merge_patch":{"description":"RFC 7396 JSON Merge Patch object or JSON string"},"sheet":{"type":"string","description":"Target worksheet name or 0-based index for XLSX/ODS"},"create":{"type":"boolean","description":"Create missing intermediate keys when setting a path"},"verify":{"type":"boolean","description":"Verify post-edit parse/idempotence"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases during edits"},"in_place":{"type":"boolean","description":"Atomically write changes back to 'path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
+{"name":"stury_patch","description":"Apply an RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch losslessly to inline data or a workspace file.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline source document text"},"path":{"type":"string","description":"Workspace-jailed file path to patch"},"format":{"type":"string","description":"Document format (inferred from path if omitted)"},"patch":{"description":"RFC 6902 JSON Patch array or JSON string"},"merge_patch":{"description":"RFC 7396 JSON Merge Patch object or JSON string"},"sheet":{"type":"string","description":"Target worksheet name or 0-based index for XLSX/ODS"},"verify":{"type":"boolean","description":"Verify post-patch parse/idempotence"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases during patching"},"in_place":{"type":"boolean","description":"Atomically write patched result back to 'path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
+{"name":"stury_merge","description":"Perform lossless semantic 3-way CST merge across base, ours, and theirs documents or workspace paths.","inputSchema":{"type":"object","properties":{"base":{"description":"Base revision inline text"},"ours":{"description":"Ours revision inline text"},"theirs":{"description":"Theirs revision inline text"},"base_path":{"type":"string","description":"Workspace-jailed path to base file"},"ours_path":{"type":"string","description":"Workspace-jailed path to ours file"},"theirs_path":{"type":"string","description":"Workspace-jailed path to theirs file"},"format":{"type":"string","description":"Document format (inferred from paths if omitted)"},"strategy":{"type":"string","enum":["strict","ours","theirs","conflict-markers"],"description":"Conflict resolution strategy (default: strict)"},"diff3":{"type":"boolean","description":"Include base section in conflict markers"},"key":{"type":"string","description":"Primary-key field for keyed object array merging"},"in_place":{"type":"boolean","description":"Atomically write merged output back to 'ours_path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
+{"name":"stury_inspect","description":"Inspect format, byte size, root structure, and keys of an inline document or workspace file.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed file path to inspect"},"format":{"type":"string","description":"Optional explicit format name"}}}},
+{"name":"stury_schema_check","description":"Validate a document against a JSON Schema, SQL DDL, or XSD schema (inline or workspace paths).","inputSchema":{"type":"object","properties":{"schema":{"description":"Inline schema document (JSON Schema, DDL, or XSD)"},"schema_path":{"type":"string","description":"Workspace-jailed path to schema file"},"data":{"description":"Inline instance document to validate"},"path":{"type":"string","description":"Workspace-jailed path to instance document"},"format":{"type":"string","description":"Instance format (default: json or inferred from path)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"}}}},
+{"name":"stury_schema_infer","description":"Infer a JSON Schema or SQL DDL from sample structured data (inline or workspace path).","inputSchema":{"type":"object","properties":{"data":{"description":"Inline sample document or NDJSON stream"},"path":{"type":"string","description":"Workspace-jailed sample file path"},"format":{"type":"string","description":"Input format (default: json or inferred from path)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl"],"description":"Output schema dialect (default: json-schema)"}}}},
+{"name":"stury_schema_impact","description":"Check formal schema compatibility and synthesize verified breaking-change counterexample witnesses.","inputSchema":{"type":"object","properties":{"old_schema":{"description":"Old schema (inline JSON Schema, DDL, or XSD)"},"new_schema":{"description":"New schema (inline JSON Schema, DDL, or XSD)"},"old_path":{"type":"string","description":"Workspace-jailed path to old schema file"},"new_path":{"type":"string","description":"Workspace-jailed path to new schema file"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"},"mode":{"type":"string","enum":["backward","forward","full"],"description":"Compatibility direction (default: backward)"}}}}
 ]}"#;
 
 fn handle_mcp_tool_call(srv: &mut ServerState, id: SV, params: &SV) -> String {
@@ -1056,9 +1598,13 @@ fn handle_mcp_tool_call(srv: &mut ServerState, id: SV, params: &SV) -> String {
         "stury_validate" => "validate",
         "stury_convert" => "convert",
         "stury_diff" => "diff",
+        "stury_edit" => "edit",
+        "stury_patch" => "patch",
+        "stury_merge" => "merge",
         "stury_inspect" => "inspect",
         "stury_schema_check" => "schema.check",
         "stury_schema_infer" => "schema.infer",
+        "stury_schema_impact" => "schema.impact",
         u => return rpc_err(id, RPC_INVALID_PARAMS, &format!("unknown tool '{u}'")),
     };
     match srv.dispatch(op, args, None) {

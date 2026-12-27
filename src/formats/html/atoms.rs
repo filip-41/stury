@@ -157,7 +157,7 @@ impl TagAtom {
             H1 | H2 | H3 | H4 | H5 | H6 => SPECIAL | P_CLOSER | HEADING | FOREIGN_BREAKOUT,
             Dd | Dt | Li => SPECIAL | IMPLIED_END | FOREIGN_BREAKOUT,
             Optgroup | Option | Rb | Rp | Rt | Rtc => IMPLIED_END,
-            Applet | Marquee | Object => SPECIAL | BARRIER_DEFAULT,
+            Applet | Marquee | Object | Select => SPECIAL | BARRIER_DEFAULT,
             Button => SPECIAL | BARRIER_BUTTON,
             Html | Template => SPECIAL | BARRIER_DEFAULT | BARRIER_TABLE,
             Table => SPECIAL | BARRIER_DEFAULT | BARRIER_TABLE | FOSTER_HOST | FOREIGN_BREAKOUT,
@@ -165,8 +165,9 @@ impl TagAtom {
             Tbody | Tfoot | Thead | Tr => SPECIAL | THOROUGH_IMPLIED | FOSTER_HOST,
             Colgroup => SPECIAL | THOROUGH_IMPLIED,
             Body | Head => SPECIAL | FOREIGN_BREAKOUT,
-            Basefont | Bgsound | Form | Frame | Frameset | Keygen | Noscript | Param | Select
-            | Title => SPECIAL,
+            Basefont | Bgsound | Form | Frame | Frameset | Keygen | Noscript | Param | Title => {
+                SPECIAL
+            }
             Textarea => SPECIAL | PRESERVE_WS,
             Iframe | Noembed | Noframes => SPECIAL | RAW_SERIALIZE,
             Script | Style | Xmp => SPECIAL | RAW_SERIALIZE | PRESERVE_WS,

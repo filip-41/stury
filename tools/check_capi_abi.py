@@ -40,6 +40,10 @@ STURY_API const stury_doc_t *stury_abi_probe_doc(const stury_doc_t *p) { return 
 STURY_API const StuCursorV1 *stury_abi_probe_cursor(const StuCursorV1 *p) { return p; }
 STURY_API const stury_edit_t *stury_abi_probe_edit(const stury_edit_t *p) { return p; }
 STURY_API const stury_schema_t *stury_abi_probe_schema(const stury_schema_t *p) { return p; }
+STURY_API const stury_query_t *stury_abi_probe_query(const stury_query_t *p) { return p; }
+STURY_API const stury_html_rewriter_t *stury_abi_probe_html_rewriter(const stury_html_rewriter_t *p) { return p; }
+STURY_API const stury_html_el_t *stury_abi_probe_html_el(const stury_html_el_t *p) { return p; }
+STURY_API const stury_partial_t *stury_abi_probe_partial(const stury_partial_t *p) { return p; }
 STURY_API const stury_db_t *stury_abi_probe_db(const stury_db_t *p) { return p; }
 STURY_API const stury_db_read_t *stury_abi_probe_db_read(const stury_db_read_t *p) { return p; }
 STURY_API const stury_db_write_t *stury_abi_probe_db_write(const stury_db_write_t *p) { return p; }

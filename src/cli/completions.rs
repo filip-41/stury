@@ -152,8 +152,8 @@ macro_rules! flag {
 const FLAGS: &[FlagSpec] = &[
     flag!("help", 'h', "Show help"),
     flag!("version", 'V', "Print version and ISA tier"),
-    flag!("sq", "Evaluate query as Stury Query (default)"),
-    flag!("jq", "Evaluate query as jq 1.8.2"),
+    flag!("jq", "Evaluate query as jq 1.8.2 (default)"),
+    flag!("sq", "Evaluate query as Stury Query"),
     flag!("sql", "Evaluate query as stateless SQL"),
     flag!("jsonpath", "Evaluate query as RFC 9535 JSONPath"),
     flag!("xpath", "Evaluate query as W3C XPath 1.0"),
@@ -798,7 +798,7 @@ OPTIONS:
 
 OPERATIONS:
   ping, version, stats, query, validate/check, convert/fmt,
-  diff, edit, inspect, schema.check, schema.infer
+  diff, edit, patch, merge, inspect, schema.check, schema.infer, schema.impact
 ";
 
 pub(crate) const HELP_MCP: &str = "\
@@ -811,13 +811,17 @@ USAGE:
 OPTIONS:
   --max-cache N            Max cached compiled queries & schemas (default: 128)
   --max-request-bytes N    Max JSON-RPC payload size in bytes (default: 4194304)
+  --baseline-root DIR      Workspace root jail for MCP file path parameters (default: cwd)
   --max-depth N, --max-steps N, --max-nodes N, --max-memory BYTES
 
 PROTOCOL:
   Supports both newline-delimited JSON-RPC 2.0 and Content-Length framing over stdio.
   Methods: initialize, notifications/initialized, ping, tools/list, tools/call
-  Tools:   stury_query, stury_validate, stury_convert, stury_diff,
-           stury_inspect, stury_schema_check, stury_schema_infer
+  Tools:   stury_query, stury_validate, stury_convert, stury_diff, stury_edit,
+           stury_patch, stury_merge, stury_inspect, stury_schema_check,
+           stury_schema_infer, stury_schema_impact
+  Files:   Tools accept workspace-jailed path/old_path/new_path/schema_path parameters;
+           edit, patch, and merge support in_place and dry_run unified diffs.
 ";
 
 pub(crate) const HELP_COMPLETIONS: &str = "\
@@ -868,12 +872,12 @@ OUTPUT-ONLY RENDERERS (--to):
 ";
 
 pub(crate) const HELP_LANGUAGES: &str = "\
-stury help languages - query languages (mutually exclusive; default: --sq)
+stury help languages - query languages (mutually exclusive; default: --jq; configurable via stury.toml defaults.query_lang)
 
-  --sq        Stury Query (default): readable pipelines, update {}, check {}
-              Example: stury 'for x in input.items where x.n > 0 { yield x.name }' data.json
-  --jq        jq 1.8.2 compatible filters, streaming (--stream), modules (-L)
-              Example: stury --jq '.items[] | select(.n > 0) | .name' data.json
+  --jq        jq 1.8.2 compatible filters (default), streaming (--stream), modules (-L)
+              Example: stury '.items[] | select(.n > 0) | .name' data.json
+  --sq        Stury Query: readable pipelines, update {}, check {}
+              Example: stury --sq 'for x in input.items where x.n > 0 { yield x.name }' data.json
   --sql       Stateless SQL over any format (table name: _ or input; --with NAME=PATH)
               Example: stury --sql 'SELECT team, COUNT(*) FROM _ GROUP BY team' data.csv
   --jsonpath  RFC 9535 JSONPath navigation

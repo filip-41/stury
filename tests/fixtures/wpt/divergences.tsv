@@ -1,0 +1,13 @@
+# Where the HTML5 parser answers otherwise than WPT tree-construction golden DOMs, case by case, and why.
+# case	kind	reason
+# kind: `unsupported` requires a live browser JS/DOM runtime rather than static parsing; `api` waits on a public parser API parameter; `bug` is a tokenizer or tree-builder divergence not yet fixed.
+scripted_adoption01.dat:1	unsupported	Requires executing inline JavaScript (`document.getElementById(...).id = "B"`) during tree construction.
+scripted_ark.dat:1	unsupported	Requires executing inline JavaScript (`setAttribute`) during tree construction.
+scripted_foster01.dat:1	unsupported	Requires executing inline JavaScript (`documentElement.remove` / `appendChild`) during tree construction.
+scripted_foster01.dat:12	unsupported	Requires executing inline JavaScript (`documentElement.remove` / `appendChild`) during tree construction.
+scripted_webkit01.dat:1	unsupported	Requires executing inline JavaScript (`document.write`) during tree construction.
+scripted_webkit01.dat:14	unsupported	Requires executing inline JavaScript (nested `document.write`) during tree construction.
+webkit02.dat:692	unsupported	<selectedcontent> live cloning of the selected <option> subtree requires interactive browser DOM element reactions.
+webkit02.dat:706	unsupported	<selectedcontent> live cloning of the selected <option> subtree requires interactive browser DOM element reactions.
+webkit02.dat:732	unsupported	<selectedcontent> live cloning of the selected <option> subtree requires interactive browser DOM element reactions.
+webkit02.dat:748	unsupported	<selectedcontent> live cloning of the selected <option> subtree requires interactive browser DOM element reactions.

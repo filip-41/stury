@@ -104,6 +104,7 @@ impl ReportFormat {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CliFlagsSet {
     pub(crate) from: bool,
+    pub(crate) lang: bool,
     pub(crate) schema: bool,
     pub(crate) color: bool,
     pub(crate) layout: bool,
@@ -228,8 +229,8 @@ pub(crate) enum MergeStrategyArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum QueryLang {
-    #[default]
     Sq,
+    #[default]
     Jq,
     Sql,
     JsonPath,

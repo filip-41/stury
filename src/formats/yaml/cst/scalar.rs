@@ -7,6 +7,7 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use super::{TF, TK, count_leading_spaces, has_nl_byte, is_flow_indicator, is_hws, is_nl};
+use crate::formats::yaml::YamlSchema;
 use crate::model::diag::{EditError as EE, canonical_decimal, eol_len, radix_to_decimal};
 use crate::model::hex_nibble;
 
@@ -522,40 +523,315 @@ pub(crate) fn resolve_yaml_scalar<'a>(
     style: YamlScalarStyle,
     resolved_tag: Option<&str>,
 ) -> Result<YamlScalarValue<'a>, EE> {
+    resolve_yaml_scalar_with_schema(decoded, style, resolved_tag, YamlSchema::Core)
+}
+
+pub(crate) fn resolve_yaml_scalar_with_schema<'a>(
+    decoded: Cow<'a, [u8]>,
+    style: YamlScalarStyle,
+    resolved_tag: Option<&str>,
+    schema: YamlSchema,
+) -> Result<YamlScalarValue<'a>, EE> {
+    if schema == YamlSchema::Failsafe {
+        return Ok(YamlScalarValue::String(decoded));
+    }
     let Some(tag) = resolved_tag else {
         return Ok(if style != YamlScalarStyle::Plain {
             YamlScalarValue::String(decoded)
         } else {
-            classify_core_plain(decoded)
+            classify_plain_for_schema(decoded, schema)
         });
     };
     match tag {
         "!" | "!!str" | "tag:yaml.org,2002:str" => Ok(YamlScalarValue::String(decoded)),
-        "!!null" | "tag:yaml.org,2002:null" => (decoded.is_empty()
-            || matches!(classify_core_keyword(&decoded), Some(YamlScalarValue::Null)))
-        .then_some(YamlScalarValue::Null)
-        .ok_or(EE::SyntaxError),
-        "!!bool" | "tag:yaml.org,2002:bool" => match classify_core_keyword(&decoded) {
-            Some(v @ YamlScalarValue::Bool(_)) => Ok(v),
-            _ => Err(EE::SyntaxError),
-        },
-        "!!int" | "tag:yaml.org,2002:int" => classify_core_num(&decoded)
-            .and_then(|nc| int_class_bytes(&nc))
-            .map(|(b, st)| YamlScalarValue::Int(Cow::Owned(b), st))
+        "!!null" | "tag:yaml.org,2002:null" => match schema {
+            YamlSchema::Json => (decoded.as_ref() == b"null")
+                .then_some(YamlScalarValue::Null)
+                .ok_or(EE::SyntaxError),
+            YamlSchema::Core | YamlSchema::Yaml11 => (decoded.is_empty()
+                || matches!(classify_core_keyword(&decoded), Some(YamlScalarValue::Null)))
+            .then_some(YamlScalarValue::Null)
             .ok_or(EE::SyntaxError),
-        "!!float" | "tag:yaml.org,2002:float" => match classify_core_num(&decoded) {
-            Some(NumClass::NonFinite(f)) => Ok(YamlScalarValue::NonFinite(f)),
-            Some(NumClass::Float(neg, int_p, frac_p, exp_p, _)) => Ok(YamlScalarValue::Float(
-                Cow::Owned(format_core_float(neg, int_p, frac_p, exp_p)),
-            )),
-            Some(other) => {
-                let (mut d, _) = int_class_bytes(&other).ok_or(EE::SyntaxError)?;
-                d.extend_from_slice(b".0");
-                Ok(YamlScalarValue::Float(Cow::Owned(d)))
+            YamlSchema::Failsafe => unreachable!(),
+        },
+        "!!bool" | "tag:yaml.org,2002:bool" => {
+            let kw = match schema {
+                YamlSchema::Json => match decoded.as_ref() {
+                    b"true" => Some(YamlScalarValue::Bool(true)),
+                    b"false" => Some(YamlScalarValue::Bool(false)),
+                    _ => None,
+                },
+                YamlSchema::Core => classify_core_keyword(&decoded),
+                YamlSchema::Yaml11 => classify_yaml11_keyword(&decoded),
+                YamlSchema::Failsafe => unreachable!(),
+            };
+            match kw {
+                Some(v @ YamlScalarValue::Bool(_)) => Ok(v),
+                _ => Err(EE::SyntaxError),
             }
-            None => Err(EE::SyntaxError),
+        }
+        "!!int" | "tag:yaml.org,2002:int" => match schema {
+            YamlSchema::Json => {
+                if classify_json_int(&decoded) {
+                    Ok(YamlScalarValue::Int(decoded, YamlNumStyle::Decimal))
+                } else {
+                    Err(EE::SyntaxError)
+                }
+            }
+            YamlSchema::Core => classify_core_num(&decoded)
+                .and_then(|nc| int_class_bytes(&nc))
+                .map(|(b, st)| YamlScalarValue::Int(Cow::Owned(b), st))
+                .ok_or(EE::SyntaxError),
+            YamlSchema::Yaml11 => classify_yaml11_num(&decoded)
+                .and_then(|v| matches!(v, YamlScalarValue::Int(_, _)).then_some(v))
+                .ok_or(EE::SyntaxError),
+            YamlSchema::Failsafe => unreachable!(),
+        },
+        "!!float" | "tag:yaml.org,2002:float" => match schema {
+            YamlSchema::Json => {
+                if classify_json_float(&decoded) {
+                    Ok(YamlScalarValue::Float(decoded))
+                } else if classify_json_int(&decoded) {
+                    let mut d = decoded.into_owned();
+                    d.extend_from_slice(b".0");
+                    Ok(YamlScalarValue::Float(Cow::Owned(d)))
+                } else {
+                    Err(EE::SyntaxError)
+                }
+            }
+            YamlSchema::Core => match classify_core_num(&decoded) {
+                Some(NumClass::NonFinite(f)) => Ok(YamlScalarValue::NonFinite(f)),
+                Some(NumClass::Float(neg, int_p, frac_p, exp_p, _)) => Ok(YamlScalarValue::Float(
+                    Cow::Owned(format_core_float(neg, int_p, frac_p, exp_p)),
+                )),
+                Some(other) => {
+                    let (mut d, _) = int_class_bytes(&other).ok_or(EE::SyntaxError)?;
+                    d.extend_from_slice(b".0");
+                    Ok(YamlScalarValue::Float(Cow::Owned(d)))
+                }
+                None => Err(EE::SyntaxError),
+            },
+            YamlSchema::Yaml11 => match classify_yaml11_num(&decoded) {
+                Some(v @ (YamlScalarValue::Float(_) | YamlScalarValue::NonFinite(_))) => Ok(v),
+                Some(YamlScalarValue::Int(d, _)) => {
+                    let mut out = d.into_owned();
+                    out.extend_from_slice(b".0");
+                    Ok(YamlScalarValue::Float(Cow::Owned(out)))
+                }
+                _ => Err(EE::SyntaxError),
+            },
+            YamlSchema::Failsafe => unreachable!(),
         },
         _ => Ok(YamlScalarValue::String(decoded)),
+    }
+}
+
+#[inline]
+fn classify_json_int(s: &[u8]) -> bool {
+    let body = s.strip_prefix(b"-").unwrap_or(s);
+    !body.is_empty() && (body.len() == 1 || body[0] != b'0') && body.iter().all(u8::is_ascii_digit)
+}
+
+#[inline]
+fn classify_json_float(s: &[u8]) -> bool {
+    let body = s.strip_prefix(b"-").unwrap_or(s);
+    let e_pos = body.iter().position(|&b| matches!(b, b'e' | b'E'));
+    let mantissa = e_pos.map_or(body, |p| &body[..p]);
+    let dot_pos = mantissa.iter().position(|&b| b == b'.');
+    if dot_pos.is_none() && e_pos.is_none() {
+        return false;
+    }
+    let (int_p, frac_p) = dot_pos.map_or((mantissa, None), |p| {
+        (&mantissa[..p], Some(&mantissa[p + 1..]))
+    });
+    if int_p.is_empty()
+        || (int_p.len() > 1 && int_p[0] == b'0')
+        || !int_p.iter().all(u8::is_ascii_digit)
+        || frac_p.is_some_and(|f| f.is_empty() || !f.iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    match e_pos {
+        Some(p) => {
+            let ep = &body[p + 1..];
+            let d = ep
+                .strip_prefix(b"+")
+                .or_else(|| ep.strip_prefix(b"-"))
+                .unwrap_or(ep);
+            !d.is_empty() && d.iter().all(u8::is_ascii_digit)
+        }
+        None => true,
+    }
+}
+
+#[inline]
+fn classify_yaml11_keyword(s: &[u8]) -> Option<YamlScalarValue<'static>> {
+    match s {
+        b"~" | b"null" | b"Null" | b"NULL" => Some(YamlScalarValue::Null),
+        b"y" | b"Y" | b"yes" | b"Yes" | b"YES" | b"true" | b"True" | b"TRUE" | b"on" | b"On"
+        | b"ON" => Some(YamlScalarValue::Bool(true)),
+        b"n" | b"N" | b"no" | b"No" | b"NO" | b"false" | b"False" | b"FALSE" | b"off" | b"Off"
+        | b"OFF" => Some(YamlScalarValue::Bool(false)),
+        _ => None,
+    }
+}
+
+fn strip_underscores_into(src: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend(src.iter().copied().filter(|&b| b != b'_'));
+}
+
+fn classify_yaml11_num(s: &[u8]) -> Option<YamlScalarValue<'static>> {
+    match s {
+        b".inf" | b".Inf" | b".INF" | b"+.inf" | b"+.Inf" | b"+.INF" => {
+            return Some(YamlScalarValue::NonFinite(f64::INFINITY));
+        }
+        b"-.inf" | b"-.Inf" | b"-.INF" => {
+            return Some(YamlScalarValue::NonFinite(f64::NEG_INFINITY));
+        }
+        b".nan" | b".NaN" | b".NAN" => return Some(YamlScalarValue::NonFinite(f64::NAN)),
+        _ => {}
+    }
+    let (neg, body) = match *s.first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let convert_radix =
+        |raw: &[u8], base: u32, st: YamlNumStyle| -> Option<YamlScalarValue<'static>> {
+            let valid_digit = |b: u8| match base {
+                2 => matches!(b, b'0' | b'1'),
+                8 => matches!(b, b'0'..=b'7'),
+                _ => b.is_ascii_hexdigit(),
+            };
+            if raw.is_empty() || !raw.iter().all(|&b| b == b'_' || valid_digit(b)) {
+                return None;
+            }
+            let mut clean = Vec::with_capacity(raw.len());
+            strip_underscores_into(raw, &mut clean);
+            if clean.is_empty() {
+                return None;
+            }
+            let trimmed = trim_leading_zeros(&clean);
+            if trimmed.len() > MAX_RADIX_INT_DIGITS {
+                return None;
+            }
+            let mut dec = Vec::with_capacity(trimmed.len() + 8);
+            if neg && trimmed != b"0" {
+                dec.push(b'-');
+            }
+            radix_to_decimal(trimmed, base, &mut dec).ok()?;
+            Some(YamlScalarValue::Int(Cow::Owned(dec), st))
+        };
+    if let Some(rest) = body.strip_prefix(b"0b") {
+        return convert_radix(rest, 2, YamlNumStyle::Decimal);
+    }
+    if let Some(rest) = body.strip_prefix(b"0x") {
+        return convert_radix(rest, 16, YamlNumStyle::Hex);
+    }
+    if body.len() > 1
+        && body[0] == b'0'
+        && body[1..]
+            .iter()
+            .all(|&b| b == b'_' || matches!(b, b'0'..=b'7'))
+    {
+        return convert_radix(&body[1..], 8, YamlNumStyle::Octal);
+    }
+    if body[0].is_ascii_digit() && body.iter().all(|&b| b.is_ascii_digit() || b == b'_') {
+        if body[0] == b'0' && body.len() > 1 {
+            return None;
+        }
+        let mut clean = Vec::with_capacity(body.len());
+        strip_underscores_into(body, &mut clean);
+        let trimmed = trim_leading_zeros(&clean);
+        let mut out = Vec::with_capacity(trimmed.len() + usize::from(neg));
+        if neg && trimmed != b"0" {
+            out.push(b'-');
+        }
+        out.extend_from_slice(trimmed);
+        return Some(YamlScalarValue::Int(Cow::Owned(out), YamlNumStyle::Decimal));
+    }
+    let e_pos = body.iter().position(|&b| matches!(b, b'e' | b'E'));
+    let mantissa = e_pos.map_or(body, |p| &body[..p]);
+    let dot_pos = mantissa.iter().position(|&b| b == b'.');
+    if dot_pos.is_none() && e_pos.is_none() {
+        return None;
+    }
+    let (int_raw, frac_raw) = dot_pos.map_or((mantissa, None), |p| {
+        (&mantissa[..p], Some(&mantissa[p + 1..]))
+    });
+    if !int_raw.is_empty()
+        && (int_raw[0] == b'_' || !int_raw.iter().all(|&b| b.is_ascii_digit() || b == b'_'))
+    {
+        return None;
+    }
+    if frac_raw.is_some_and(|f| !f.iter().all(|&b| b.is_ascii_digit() || b == b'_')) {
+        return None;
+    }
+    let mut int_clean = Vec::with_capacity(int_raw.len());
+    strip_underscores_into(int_raw, &mut int_clean);
+    let frac_clean = frac_raw.map(|f| {
+        let mut v = Vec::with_capacity(f.len());
+        strip_underscores_into(f, &mut v);
+        v
+    });
+    if int_clean.is_empty() && frac_clean.as_ref().is_none_or(Vec::is_empty) {
+        return None;
+    }
+    let exp_p = match e_pos {
+        Some(p) => {
+            let ep = &body[p + 1..];
+            let d = ep
+                .strip_prefix(b"+")
+                .or_else(|| ep.strip_prefix(b"-"))
+                .unwrap_or(ep);
+            if d.is_empty() || !d.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            Some(&body[p..])
+        }
+        None => None,
+    };
+    Some(YamlScalarValue::Float(Cow::Owned(format_core_float(
+        neg,
+        &int_clean,
+        frac_clean.as_deref(),
+        exp_p,
+    ))))
+}
+
+#[inline]
+pub(crate) fn classify_plain_for_schema<'a>(
+    decoded: Cow<'a, [u8]>,
+    schema: YamlSchema,
+) -> YamlScalarValue<'a> {
+    match schema {
+        YamlSchema::Core => classify_core_plain(decoded),
+        YamlSchema::Failsafe => YamlScalarValue::String(decoded),
+        YamlSchema::Json => {
+            let s = decoded.as_ref();
+            match s {
+                b"null" => YamlScalarValue::Null,
+                b"true" => YamlScalarValue::Bool(true),
+                b"false" => YamlScalarValue::Bool(false),
+                _ if classify_json_int(s) => YamlScalarValue::Int(decoded, YamlNumStyle::Decimal),
+                _ if classify_json_float(s) => YamlScalarValue::Float(decoded),
+                _ => YamlScalarValue::String(decoded),
+            }
+        }
+        YamlSchema::Yaml11 => {
+            let s = decoded.as_ref();
+            if s.is_empty() {
+                return YamlScalarValue::Null;
+            }
+            if let Some(kw) = classify_yaml11_keyword(s) {
+                return kw;
+            }
+            classify_yaml11_num(s).unwrap_or(YamlScalarValue::String(decoded))
+        }
     }
 }
 
@@ -655,6 +931,18 @@ fn canonical_float_key(raw: &[u8]) -> Vec<u8> {
 /// Returns `true` if `s` must be quoted when emitted as a YAML scalar under `policy`.
 #[must_use]
 pub fn needs_quoting(s: &str, flow: bool, is_key: bool, policy: QuotingPolicy) -> bool {
+    needs_quoting_for_schema(s, flow, is_key, policy, YamlSchema::Core)
+}
+
+/// Returns `true` if `s` must be quoted when emitted as a YAML scalar under `schema` and `policy`.
+#[must_use]
+pub(crate) fn needs_quoting_for_schema(
+    s: &str,
+    flow: bool,
+    is_key: bool,
+    policy: QuotingPolicy,
+    schema: YamlSchema,
+) -> bool {
     let b = s.as_bytes();
     let sep_at = |idx: usize| {
         b.get(idx)
@@ -681,18 +969,36 @@ pub fn needs_quoting(s: &str, flow: bool, is_key: bool, policy: QuotingPolicy) -
         }
         non_ascii |= c >= 0x80;
     }
+    if non_ascii && s.chars().any(|ch| !is_yaml_printable_char(ch)) {
+        return true;
+    }
     const Y11_TRAPS: &[&str] = &[
         "y", "n", "yes", "no", "on", "off", "true", "false", "null", "=", "<<",
     ];
-    (non_ascii && s.chars().any(|ch| !is_yaml_printable_char(ch)))
-        || !matches!(
-            classify_core_plain(Cow::Borrowed(b)),
+    let is_y11_trap = || {
+        (b.len() <= 5 && Y11_TRAPS.iter().any(|t| s.eq_ignore_ascii_case(t)))
+            || looks_numeric_yaml11(b)
+            || looks_iso_timestamp(b)
+    };
+    match schema {
+        YamlSchema::Failsafe => false,
+        YamlSchema::Json => !matches!(
+            classify_plain_for_schema(Cow::Borrowed(b), YamlSchema::Json),
             YamlScalarValue::String(_)
-        )
-        || (policy == QuotingPolicy::Yaml11Safe
-            && ((b.len() <= 5 && Y11_TRAPS.iter().any(|t| s.eq_ignore_ascii_case(t)))
-                || looks_numeric_yaml11(b)
-                || looks_iso_timestamp(b)))
+        ),
+        YamlSchema::Core => {
+            !matches!(
+                classify_core_plain(Cow::Borrowed(b)),
+                YamlScalarValue::String(_)
+            ) || (policy == QuotingPolicy::Yaml11Safe && is_y11_trap())
+        }
+        YamlSchema::Yaml11 => {
+            !matches!(
+                classify_core_plain(Cow::Borrowed(b)),
+                YamlScalarValue::String(_)
+            ) || is_y11_trap()
+        }
+    }
 }
 
 fn looks_numeric_yaml11(b: &[u8]) -> bool {

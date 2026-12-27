@@ -6,6 +6,7 @@
   "properties": {
     "version": { "type": "integer", "const": 1 },
     "defaults": { "type": "object", "additionalProperties": false, "properties": {
+      "query_lang": { "enum": ["jq", "sq", "sql", "jsonpath", "xpath", "css"] },
       "color": { "enum": ["auto", "always", "never"] },
       "lib_dirs": { "type": "array", "items": { "type": "string" } },
       "threads": { "type": "integer", "minimum": 1 }, "max_depth": { "type": "integer", "minimum": 1 },

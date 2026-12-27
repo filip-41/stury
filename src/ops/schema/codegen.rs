@@ -1080,26 +1080,19 @@ fn rs_rename(out: &mut String, ind: &str, sr: bool, wire: &str, ident: &str) {
 }
 fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
     let (ind, sr) = (&opts.indent, opts.rust_serde);
-    let mut out = String::from(if opts.rust_no_std {
-        "extern crate alloc;\nuse alloc::boxed::Box;\nuse alloc::collections::BTreeMap;\nuse alloc::string::String;\nuse alloc::vec::Vec;\n"
-    } else {
-        "use std::collections::BTreeMap;\n"
-    });
-    if sr {
-        out.push_str("use serde::{Deserialize, Serialize};\n");
-    }
     let drv = if sr {
         "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\n"
     } else {
         "#[derive(Debug, Clone, PartialEq)]\n"
     };
+    let mut body = String::new();
     if sr && ir_uses_never(ir) {
-        let _ = writeln!(out, "\n{drv}pub enum Never {{}}");
+        let _ = writeln!(body, "\n{drv}pub enum Never {{}}");
     }
     let cyclic_aliases = find_cyclic_aliases(ir);
     for decl in &ir.decls {
-        out.push('\n');
-        emit_doc(&mut out, "///", decl.name_desc().1, "");
+        body.push('\n');
+        emit_doc(&mut body, "///", decl.name_desc().1, "");
         match decl {
             D::Struct {
                 name,
@@ -1107,15 +1100,15 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                 additional,
                 ..
             } => {
-                let _ = writeln!(out, "{drv}pub struct {name} {{");
+                let _ = writeln!(body, "{drv}pub struct {name} {{");
                 let mut used_fields = BTreeSet::new();
                 for f in fields {
-                    emit_doc(&mut out, "///", f.description.as_deref(), ind);
+                    emit_doc(&mut body, "///", f.description.as_deref(), ind);
                     let id = unique_rust_field(&f.wire_name, &mut used_fields);
-                    rs_rename(&mut out, ind, sr, &f.wire_name, &id);
+                    rs_rename(&mut body, ind, sr, &f.wire_name, &id);
                     if sr && !f.required {
                         let _ = writeln!(
-                            out,
+                            body,
                             "{ind}#[serde(default, skip_serializing_if = \"Option::is_none\")]"
                         );
                     }
@@ -1125,60 +1118,92 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                     } else {
                         format!("Option<{base}>")
                     };
-                    let _ = writeln!(out, "{ind}pub {id}: {ty},");
+                    let _ = writeln!(body, "{ind}pub {id}: {ty},");
                 }
                 if let Some(a) = additional {
                     if sr {
-                        let _ = writeln!(out, "{ind}#[serde(flatten)]");
+                        let _ = writeln!(body, "{ind}#[serde(flatten)]");
                     }
                     let eid = unique_name("extra", &mut used_fields);
                     let at = rust_type(a, sr);
-                    let _ = writeln!(out, "{ind}pub {eid}: BTreeMap<String, {at}>,");
+                    let _ = writeln!(body, "{ind}pub {eid}: BTreeMap<String, {at}>,");
                 }
-                out.push_str("}\n");
+                body.push_str("}\n");
             }
             D::TaggedUnion { name, variants, .. } | D::UntaggedUnion { name, variants, .. } => {
-                out.push_str(drv);
+                body.push_str(drv);
                 if sr {
                     if let D::TaggedUnion { tag_field, .. } = decl {
-                        let _ = writeln!(out, "#[serde(tag = \"{}\")]", escape_str(tag_field));
+                        let _ = writeln!(body, "#[serde(tag = \"{}\")]", escape_str(tag_field));
                     } else {
-                        out.push_str("#[serde(untagged)]\n");
+                        body.push_str("#[serde(untagged)]\n");
                     }
                 }
-                let _ = writeln!(out, "pub enum {name} {{");
+                let _ = writeln!(body, "pub enum {name} {{");
                 for v in variants {
                     if let Some(tv) = &v.tag_value {
-                        rs_rename(&mut out, ind, sr, tv, &v.name);
+                        rs_rename(&mut body, ind, sr, tv, &v.name);
                     }
-                    let _ = writeln!(out, "{ind}{}({}),", v.name, rust_type(&v.payload, sr));
+                    let _ = writeln!(body, "{ind}{}({}),", v.name, rust_type(&v.payload, sr));
                 }
-                out.push_str("}\n");
+                body.push_str("}\n");
             }
             D::StringEnum { name, values, .. } => {
-                let _ = writeln!(out, "{drv}pub enum {name} {{");
+                let _ = writeln!(body, "{drv}pub enum {name} {{");
                 let mut used = BTreeSet::new();
                 for (i, val) in values.iter().enumerate() {
                     let vn = unique_name(&variant_name_from_tag(val, i), &mut used);
-                    rs_rename(&mut out, ind, sr, val, &vn);
-                    let _ = writeln!(out, "{ind}{vn},");
+                    rs_rename(&mut body, ind, sr, val, &vn);
+                    let _ = writeln!(body, "{ind}{vn},");
                 }
-                out.push_str("}\n");
+                body.push_str("}\n");
             }
             D::Alias { name, target, .. } => {
                 if cyclic_aliases.contains(name) {
-                    out.push_str(drv);
+                    body.push_str(drv);
                     if sr {
-                        out.push_str("#[serde(transparent)]\n");
+                        body.push_str("#[serde(transparent)]\n");
                     }
-                    let _ = writeln!(out, "pub struct {name}(pub {});", rust_type(target, sr));
+                    let _ = writeln!(body, "pub struct {name}(pub {});", rust_type(target, sr));
                 } else {
-                    let _ = writeln!(out, "pub type {name} = {};", rust_type(target, sr));
+                    let _ = writeln!(body, "pub type {name} = {};", rust_type(target, sr));
                 }
             }
         }
     }
-    out
+    let uses_box = body.contains("Box<");
+    let uses_map = body.contains("BTreeMap<");
+    let uses_str = body.contains("String");
+    let uses_vec = body.contains("Vec<");
+    let mut out = String::new();
+    if opts.rust_no_std {
+        if uses_box || uses_map || uses_str || uses_vec {
+            out.push_str("extern crate alloc;\n");
+        }
+        if uses_box {
+            out.push_str("use alloc::boxed::Box;\n");
+        }
+        if uses_map {
+            out.push_str("use alloc::collections::BTreeMap;\n");
+        }
+        if uses_str {
+            out.push_str("use alloc::string::String;\n");
+        }
+        if uses_vec {
+            out.push_str("use alloc::vec::Vec;\n");
+        }
+    } else if uses_map {
+        out.push_str("use std::collections::BTreeMap;\n");
+    }
+    if sr {
+        out.push_str("use serde::{Deserialize, Serialize};\n");
+    }
+    if out.is_empty() {
+        body.trim_start_matches('\n').into()
+    } else {
+        out.push_str(&body);
+        out
+    }
 }
 fn rust_type(ty: &CodegenType, sr: bool) -> String {
     let dt = if sr { "serde_json::Value" } else { "String" };
@@ -1255,7 +1280,27 @@ fn emit_typescript(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                     );
                 }
                 if let Some(a) = additional {
-                    let _ = writeln!(out, "{ind}[key: string]: {};", ts_type(a));
+                    let base_ty = ts_type(a);
+                    let idx_ty = if fields.is_empty() || base_ty == "unknown" {
+                        base_ty
+                    } else {
+                        let mut parts = vec![base_ty];
+                        let mut has_opt = false;
+                        for f in fields {
+                            let ft = ts_type(&f.ty);
+                            if !parts.iter().any(|p| p == &ft) {
+                                parts.push(ft);
+                            }
+                            if !f.required {
+                                has_opt = true;
+                            }
+                        }
+                        if has_opt && !parts.iter().any(|p| p == "undefined") {
+                            parts.push(String::from("undefined"));
+                        }
+                        parts.join(" | ")
+                    };
+                    let _ = writeln!(out, "{ind}[key: string]: {idx_ty};");
                 }
                 out.push_str("}\n");
             }

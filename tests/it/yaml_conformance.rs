@@ -548,3 +548,188 @@ fn yaml_test_suite_conformance() {
         "yaml-test-suite error rejection regression: {error_rejected}/{error_total} (accepts={error_accepts:?})"
     );
 }
+
+#[test]
+fn yaml_schema_dialects_read_write_and_cli() {
+    use std::process::{Command, Stdio};
+    use stury::formats::yaml::cst::{
+        DuplicateKeyPolicy, parse_yaml_cst, project_yaml_document_tape_with_schema,
+    };
+    use stury::formats::yaml::{
+        YamlSchema, YamlWriteOptions, YamlWriter, parse_yaml_to_tape_with_schema,
+    };
+    use stury::model::columnar::ScalarValue as SV;
+    use stury::model::cst::SourceBuf;
+    use stury::model::write::FormatWriter;
+
+    let sample =
+        b"enabled: yes\ncountry: NO\noctal: 010\nbin: 0b101\nunder: 1_000\nupper: True\ntilde: ~\n";
+
+    let eval_both = |schema: YamlSchema| -> SV {
+        let direct =
+            parse_yaml_to_tape_with_schema(sample, 128, DuplicateKeyPolicy::Last, schema).unwrap();
+        let tree = parse_yaml_cst(SourceBuf::from_utf8(sample.to_vec()).unwrap()).unwrap();
+        let (cst_tape, _, _) =
+            project_yaml_document_tape_with_schema(&tree, 0, DuplicateKeyPolicy::Last, schema)
+                .unwrap();
+        let d_sc = direct.to_scalar(0);
+        let c_sc = cst_tape.to_scalar(0);
+        assert_eq!(d_sc, c_sc, "direct vs CST mismatch for {schema:?}");
+        d_sc
+    };
+    let field = |sc: &SV, k: &str| -> SV {
+        let SV::Struct(fs) = sc else {
+            panic!("expected struct");
+        };
+        fs.iter()
+            .find(|(fk, _)| fk.as_ref() == k)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+
+    let y11 = eval_both(YamlSchema::Yaml11);
+    assert_eq!(field(&y11, "enabled"), SV::Bool(true));
+    assert_eq!(field(&y11, "country"), SV::Bool(false));
+    assert_eq!(field(&y11, "octal"), SV::Int64(8));
+    assert_eq!(field(&y11, "bin"), SV::Int64(5));
+    assert_eq!(field(&y11, "under"), SV::Int64(1000));
+    assert_eq!(field(&y11, "upper"), SV::Bool(true));
+    assert_eq!(field(&y11, "tilde"), SV::Null);
+
+    let core = eval_both(YamlSchema::Core);
+    assert_eq!(field(&core, "enabled"), SV::Utf8("yes".into()));
+    assert_eq!(field(&core, "country"), SV::Utf8("NO".into()));
+    assert_eq!(field(&core, "octal"), SV::Int64(10));
+    assert_eq!(field(&core, "bin"), SV::Utf8("0b101".into()));
+    assert_eq!(field(&core, "under"), SV::Utf8("1_000".into()));
+    assert_eq!(field(&core, "upper"), SV::Bool(true));
+    assert_eq!(field(&core, "tilde"), SV::Null);
+
+    let js = eval_both(YamlSchema::Json);
+    assert_eq!(field(&js, "enabled"), SV::Utf8("yes".into()));
+    assert_eq!(field(&js, "octal"), SV::Utf8("010".into()));
+    assert_eq!(field(&js, "upper"), SV::Utf8("True".into()));
+    assert_eq!(field(&js, "tilde"), SV::Utf8("~".into()));
+
+    let fs_sc = eval_both(YamlSchema::Failsafe);
+    assert_eq!(field(&fs_sc, "enabled"), SV::Utf8("yes".into()));
+    assert_eq!(field(&fs_sc, "octal"), SV::Utf8("010".into()));
+    assert_eq!(field(&fs_sc, "upper"), SV::Utf8("True".into()));
+    assert_eq!(field(&fs_sc, "tilde"), SV::Utf8("~".into()));
+
+    // Writer dialect enforcement: Failsafe rejects non-strings, Json rejects NaN/Inf, Json leaves "yes" unquoted.
+    let mut w_fs = YamlWriter::with_options(YamlWriteOptions {
+        schema: YamlSchema::Failsafe,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut buf = Vec::new();
+    assert!(w_fs.write_scalar(&SV::Int64(1), &mut buf).is_err());
+    buf.clear();
+    let str_obj = SV::Struct(vec![("flag".into(), SV::Utf8("true".into()))]);
+    w_fs.write_scalar(&str_obj, &mut buf).unwrap();
+    assert_eq!(String::from_utf8(buf).unwrap(), "flag: true\n");
+
+    let mut w_js = YamlWriter::with_options(YamlWriteOptions {
+        schema: YamlSchema::Json,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut jbuf = Vec::new();
+    assert!(
+        w_js.write_scalar(&SV::Float64(f64::INFINITY), &mut jbuf)
+            .is_err()
+    );
+    jbuf.clear();
+    let yes_obj = SV::Struct(vec![
+        ("a".into(), SV::Utf8("yes".into())),
+        ("b".into(), SV::Utf8("true".into())),
+    ]);
+    w_js.write_scalar(&yes_obj, &mut jbuf).unwrap();
+    let jtxt = String::from_utf8(jbuf).unwrap();
+    assert!(
+        jtxt.contains("a: yes\n") && jtxt.contains("b: \"true\"\n"),
+        "{jtxt}"
+    );
+
+    // CLI `--yaml-schema` and `--out-yaml-schema` end-to-end.
+    let run_yaml = |args: &[&str], input: &[u8]| -> String {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_stury"))
+            .args(args)
+            .env_remove("STURY_CONFIG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn stury");
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let cli_in = b"enabled: yes\ncountry: NO\noctal: 010\n";
+    let o11 = run_yaml(
+        &["--from", "yaml", "--yaml-schema", "1.1", "-c", "."],
+        cli_in,
+    );
+    let o11_sq = run_yaml(
+        &[
+            "--sq",
+            "--from",
+            "yaml",
+            "--yaml-schema",
+            "1.1",
+            "-c",
+            "input",
+        ],
+        cli_in,
+    );
+    let ocore = run_yaml(
+        &["--from", "yaml", "--yaml-schema", "core", "-c", "."],
+        cli_in,
+    );
+    let ojson = run_yaml(
+        &["--from", "yaml", "--yaml-schema", "json", "-c", "."],
+        cli_in,
+    );
+    let ofs = run_yaml(
+        &["--from", "yaml", "--yaml-schema", "failsafe", "-c", "."],
+        cli_in,
+    );
+    assert_eq!(o11.trim(), r#"{"enabled":true,"country":false,"octal":8}"#);
+    assert_eq!(o11_sq.trim(), o11.trim());
+    assert_eq!(
+        ocore.trim(),
+        r#"{"enabled":"yes","country":"NO","octal":10}"#
+    );
+    assert_eq!(
+        ojson.trim(),
+        r#"{"enabled":"yes","country":"NO","octal":"010"}"#
+    );
+    assert_eq!(
+        ofs.trim(),
+        r#"{"enabled":"yes","country":"NO","octal":"010"}"#
+    );
+
+    let out_y11 = run_yaml(
+        &[
+            "fmt",
+            "--from",
+            "yaml",
+            "--yaml-schema",
+            "core",
+            "--out-yaml-schema",
+            "1.1",
+        ],
+        b"a: yes\nb: no\n",
+    );
+    assert!(
+        out_y11.contains("a: \"yes\"") && out_y11.contains("b: \"no\""),
+        "expected YAML 1.1 quoted strings:\n{out_y11}"
+    );
+}

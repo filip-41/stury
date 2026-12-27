@@ -11,12 +11,13 @@ use alloc::vec::Vec;
 use super::project::{MAX_EXPANDED_TAG_BYTES, decode_scalar_token_cow};
 use super::scalar::{
     YamlScalarStyle as YSS, classify_plain_token_kind_fast, decode_double_quoted_cow,
-    parse_block_scalar_header, resolve_yaml_scalar,
+    parse_block_scalar_header, resolve_yaml_scalar_with_schema,
 };
 use super::{
     SK, TF, TK, TrK, TriviaPiece, count_leading_spaces, has_nl_byte, is_anchor_byte,
     is_flow_indicator, is_hws, is_nl, is_yaml_anchor_char, pack_yaml_meta,
 };
+use crate::formats::yaml::YamlSchema;
 #[cfg(feature = "cst")]
 use crate::model::cst::FormatId;
 #[cfg(feature = "cst")]
@@ -513,19 +514,31 @@ pub fn validate_yaml(src: &[u8]) -> Result<(), EE> {
 /// Strictly validates a YAML 1.2 document or multi-document stream without building a CST or
 /// tape, enforcing `max_depth`.
 pub fn validate_yaml_with_depth(src: &[u8], max_depth: usize) -> Result<(), EE> {
+    validate_yaml_with_depth_and_schema(src, max_depth, YamlSchema::Core)
+}
+
+/// Strictly validates a YAML document or multi-document stream under `schema`, enforcing
+/// `max_depth`.
+pub fn validate_yaml_with_depth_and_schema(
+    src: &[u8],
+    max_depth: usize,
+    schema: YamlSchema,
+) -> Result<(), EE> {
     check_yaml_input_bytes(src)?;
     let st = ValidateState {
         src,
         tag_handles: BTreeMap::new(),
         expanded_tag_bytes: 0,
         needs_full_resolve: false,
+        schema,
     };
     let (done, _, _) = parse_yaml_with_policy::<ValidatePolicy<'_>>(st, max_depth)?;
     if done.needs_full_resolve {
-        super::project::validate_yaml_docs_fast(
+        super::project::validate_yaml_docs_fast_with_schema(
             src,
             max_depth,
             super::project::DuplicateKeyPolicy::Last,
+            schema,
         )?;
     }
     Ok(())
@@ -747,6 +760,7 @@ struct ValidateState<'a> {
     tag_handles: BTreeMap<&'a str, &'a str>,
     expanded_tag_bytes: usize,
     needs_full_resolve: bool,
+    schema: YamlSchema,
 }
 
 impl<'a> ValidateState<'a> {
@@ -822,7 +836,12 @@ impl<'a> YamlModePolicy for ValidatePolicy<'a> {
     ) -> Result<(), EE> {
         if let Some((ts, te)) = props.tag {
             let tag = s.check_tag(ts, te)?;
-            resolve_yaml_scalar(Cow::Borrowed(b""), YSS::Plain, Some(tag.as_ref()))?;
+            resolve_yaml_scalar_with_schema(
+                Cow::Borrowed(b""),
+                YSS::Plain,
+                Some(tag.as_ref()),
+                s.schema,
+            )?;
         }
         Ok(())
     }
@@ -856,7 +875,7 @@ impl<'a> YamlModePolicy for ValidatePolicy<'a> {
             let raw = &s.src[start..end];
             let style = super::style_from_flags(flags, Some(raw));
             let (decoded, _) = decode_scalar_token_cow(raw, style, parent_indent)?;
-            resolve_yaml_scalar(decoded, style, Some(tag.as_ref()))?;
+            resolve_yaml_scalar_with_schema(decoded, style, Some(tag.as_ref()), s.schema)?;
         }
         Ok(())
     }

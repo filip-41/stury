@@ -703,7 +703,7 @@ impl<'a> SpanParser<'a> {
                 }
                 Some(b'?') => {
                     self.pos = lt + 2;
-                    self.skip_pi_or_bogus();
+                    self.skip_bogus_comment();
                 }
                 _ => self.pos = lt + 1,
             }
@@ -792,30 +792,6 @@ impl<'a> SpanParser<'a> {
             self.pos += 7;
             self.skip_until(b']', b"]]>", None);
         } else {
-            self.skip_bogus_comment();
-        }
-    }
-
-    fn skip_pi_or_bogus(&mut self) {
-        let start = self.pos;
-        if !self.src.get(start).is_some_and(u8::is_ascii_alphabetic) {
-            return self.skip_bogus_comment();
-        }
-        let t_end = start
-            + self.src[start..]
-                .iter()
-                .take_while(|&&b| !is_html_ws(b) && !matches!(b, b'?' | b'>'))
-                .count();
-        let target = &self.src[start..t_end];
-        if self.src.get(t_end).is_none_or(|&b| b == b'>')
-            || target.eq_ignore_ascii_case(b"xml")
-            || target.eq_ignore_ascii_case(b"xml-stylesheet")
-        {
-            return self.skip_bogus_comment();
-        }
-        self.pos = t_end;
-        if !self.skip_until(b'?', b"?>", None) {
-            self.pos = start;
             self.skip_bogus_comment();
         }
     }

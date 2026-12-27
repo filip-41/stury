@@ -23,8 +23,8 @@ use super::parse::{
 use super::scalar::YamlNumStyle;
 use super::scalar::{
     ResolvedKey as RK, YamlScalarStyle as YSS, YamlScalarValue as YSV, classify_core_plain,
-    decode_block_scalar, decode_double_quoted_cow, decode_plain_scalar_cow,
-    decode_single_quoted_cow, resolve_yaml_scalar,
+    classify_plain_for_schema, decode_block_scalar, decode_double_quoted_cow,
+    decode_plain_scalar_cow, decode_single_quoted_cow, resolve_yaml_scalar_with_schema,
 };
 use super::{SK, TF, TK, TriviaPiece};
 #[cfg(feature = "cst")]
@@ -33,6 +33,7 @@ use super::{
     entry_value_node, node_anchor_token, node_base_indent_col, node_tag_token,
     scalar_payload_token, token_style,
 };
+use crate::formats::yaml::YamlSchema;
 use crate::model::columnar::hash::{hash_bytes, mix64};
 #[cfg(feature = "cst")]
 use crate::model::cst::editor::TapeProvenance;
@@ -161,6 +162,42 @@ pub fn project_yaml_document_tape_with_limits(
     dup_policy: DuplicateKeyPolicy,
     limits: YamlProjectionLimits,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
+    project_yaml_document_tape_with_limits_and_schema(
+        tree,
+        doc_index,
+        dup_policy,
+        limits,
+        YamlSchema::Core,
+    )
+}
+
+/// Projects document `doc_index` of a YAML stream [`CstTree`] under `schema`.
+#[cfg(feature = "cst")]
+pub fn project_yaml_document_tape_with_schema(
+    tree: &CstTree,
+    doc_index: usize,
+    dup_policy: DuplicateKeyPolicy,
+    schema: YamlSchema,
+) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
+    project_yaml_document_tape_with_limits_and_schema(
+        tree,
+        doc_index,
+        dup_policy,
+        YamlProjectionLimits::for_source_len(tree.source().len()),
+        schema,
+    )
+}
+
+/// Projects document `doc_index` of a YAML stream [`CstTree`] with explicit
+/// [`YamlProjectionLimits`] and [`YamlSchema`].
+#[cfg(feature = "cst")]
+pub fn project_yaml_document_tape_with_limits_and_schema(
+    tree: &CstTree,
+    doc_index: usize,
+    dup_policy: DuplicateKeyPolicy,
+    limits: YamlProjectionLimits,
+    schema: YamlSchema,
+) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     let docs = document_nodes(tree);
     let doc_nid = *docs.get(doc_index).ok_or(EE::NotFound)?;
     let root_val = document_value_node(tree, doc_nid).ok_or(EE::InvalidTarget)?;
@@ -202,6 +239,7 @@ pub fn project_yaml_document_tape_with_limits(
         TapeSink::new(tree.source().as_bytes()),
         dup_policy,
         limits,
+        schema,
     )
     .run()?;
     let root_close = tree
@@ -535,6 +573,7 @@ struct Projector<'a, B: YamlBackend<'a>, S: DemandSink> {
     anchors: BTreeMap<&'a [u8], u32>,
     dup_policy: DuplicateKeyPolicy,
     limits: YamlProjectionLimits,
+    schema: YamlSchema,
     hash_seed: u64,
     depth: usize,
     expanding: Vec<u32>,
@@ -555,6 +594,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
         mut sink: S,
         dup_policy: DuplicateKeyPolicy,
         limits: YamlProjectionLimits,
+        schema: YamlSchema,
     ) -> Self {
         let (regs, hash_seed) = (sink.init_regs(), backend.hash_seed());
         Self {
@@ -564,6 +604,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
             anchors: BTreeMap::new(),
             dup_policy,
             limits,
+            schema,
             hash_seed,
             depth: 0,
             expanding: Vec::new(),
@@ -685,7 +726,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
         let (off, raw, style, parent_indent, mut meta) = B::scalar_parts(self.backend.tree(), nid)?;
         let (decoded, header_comment) = decode_scalar_token_cow(raw, style, parent_indent)?;
         let tag = self.resolve_tag(nid)?;
-        let val = resolve_yaml_scalar(decoded, style, tag.as_deref())?;
+        let val = resolve_yaml_scalar_with_schema(decoded, style, tag.as_deref(), self.schema)?;
         B::set_header_comment(&mut meta, header_comment);
         Ok(PreparedScalar {
             nid,
@@ -2097,13 +2138,21 @@ fn parse_fast_yaml_docs_dyn<'a>(
     Ok(())
 }
 
-pub(super) fn validate_yaml_docs_fast(
+pub(super) fn validate_yaml_docs_fast_with_schema(
     src: &[u8],
     max_depth: usize,
     dup_policy: DuplicateKeyPolicy,
+    schema: YamlSchema,
 ) -> Result<(), EE> {
     parse_fast_yaml_docs(src, max_depth, |doc, limits| {
-        let _ = Projector::new(FastBackend::new(doc), ValidateSink, dup_policy, limits).run()?;
+        let _ = Projector::new(
+            FastBackend::new(doc),
+            ValidateSink,
+            dup_policy,
+            limits,
+            schema,
+        )
+        .run()?;
         Ok(true)
     })
 }
@@ -2175,6 +2224,7 @@ struct DirectTapeSink<'a, 'f> {
     on_doc: Option<DirectDocCb<'a, 'f>>,
     doc_idx: usize,
     dup_policy: DuplicateKeyPolicy,
+    schema: YamlSchema,
     hash_seed: u64,
     root_end: u64,
     frames: Vec<DirectFrame>,
@@ -2187,6 +2237,7 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
     fn new(
         src: &'a [u8],
         dup_policy: DuplicateKeyPolicy,
+        schema: YamlSchema,
         first_only: bool,
         on_doc: Option<DirectDocCb<'a, 'f>>,
     ) -> Self {
@@ -2203,6 +2254,7 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
             on_doc,
             doc_idx: 0,
             dup_policy,
+            schema,
             hash_seed: mix64(0x9E37_79B9_7F4A_7C15 ^ (src.len() as u64)),
             root_end: src.len() as u64,
             frames: Vec::with_capacity(16),
@@ -2379,6 +2431,21 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
         ascii: bool,
     ) -> Result<(), EE> {
         let raw = &self.src[start..end];
+        let sfl = if ascii { tape_flags::PURE_ASCII } else { 0 };
+        if self.schema == YamlSchema::Failsafe {
+            return self.emit_plain_leaf(
+                start,
+                raw.len() as u32,
+                NK::String,
+                make_direct_key(DirectKeyKind::String, raw),
+                role,
+                sfl,
+            );
+        }
+        if self.schema != YamlSchema::Core {
+            let val = classify_plain_for_schema(Cow::Borrowed(raw), self.schema);
+            return self.emit_classified(start, raw, YSS::Plain, val, role, Some(ascii));
+        }
         let Some(&first) = raw.first() else {
             return self.emit_plain_leaf(
                 start,
@@ -2389,7 +2456,6 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
                 0,
             );
         };
-        let sfl = if ascii { tape_flags::PURE_ASCII } else { 0 };
         if first.is_ascii_digit() {
             if (raw.len() == 1 || first != b'0') && raw[1..].iter().all(u8::is_ascii_digit) {
                 let fl = if raw.len() <= 18 {
@@ -2721,14 +2787,25 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
         } else {
             NR::Value
         };
-        s.emit_plain_leaf(
-            pos,
-            0,
-            NK::Null,
-            make_direct_key(DirectKeyKind::Null, b""),
-            role,
-            0,
-        )
+        if matches!(s.schema, YamlSchema::Json | YamlSchema::Failsafe) {
+            s.emit_plain_leaf(
+                pos,
+                0,
+                NK::String,
+                make_direct_key(DirectKeyKind::String, b""),
+                role,
+                tape_flags::PURE_ASCII,
+            )
+        } else {
+            s.emit_plain_leaf(
+                pos,
+                0,
+                NK::Null,
+                make_direct_key(DirectKeyKind::Null, b""),
+                role,
+                0,
+            )
+        }
     }
     fn on_alias(
         s: &mut Self::Sink,
@@ -2771,7 +2848,7 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
             return if !super::has_nl_byte(raw) {
                 s.emit_plain_fast(start, end, role, raw.is_ascii())
             } else {
-                let val = classify_core_plain(decode_plain_scalar_cow(raw));
+                let val = classify_plain_for_schema(decode_plain_scalar_cow(raw), s.schema);
                 s.emit_classified(start, raw, YSS::Plain, val, role, None)
             };
         }
@@ -2823,8 +2900,19 @@ pub fn parse_yaml_to_tape_with_depth<'a>(
     max_depth: usize,
     dup_policy: DuplicateKeyPolicy,
 ) -> Result<TreeTape<'a>, EE> {
+    parse_yaml_to_tape_with_schema(src, max_depth, dup_policy, YamlSchema::Core)
+}
+
+/// Parses the first document of a YAML input directly into a zero-copy [`TreeTape`] under
+/// `schema` without building a [`CstTree`], validating any trailing documents in the stream.
+pub fn parse_yaml_to_tape_with_schema<'a>(
+    src: &'a [u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+    schema: YamlSchema,
+) -> Result<TreeTape<'a>, EE> {
     check_yaml_input_bytes(src)?;
-    let sink = DirectTapeSink::new(src, dup_policy, true, None);
+    let sink = DirectTapeSink::new(src, dup_policy, schema, true, None);
     match parse_yaml_with_policy::<DirectTapePolicy<'a, '_>>(sink, max_depth) {
         Ok((done, _, _)) if !done.fallback => return done.first_tape.ok_or(EE::InvalidTarget),
         Ok(_) => {}
@@ -2835,14 +2923,21 @@ pub fn parse_yaml_to_tape_with_depth<'a>(
     parse_fast_yaml_docs(src, max_depth, |doc, limits| {
         if first_tape.is_none() {
             let ts = TapeSink::with_capacity(doc.src, doc.nodes.len());
-            let (ts, _) = Projector::new(FastBackend::new(doc), ts, dup_policy, limits).run()?;
+            let (ts, _) =
+                Projector::new(FastBackend::new(doc), ts, dup_policy, limits, schema).run()?;
             let tape = ts
                 .finish(doc.root_close())
                 .map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))?;
             first_tape = Some(tape);
         } else {
-            let _ =
-                Projector::new(FastBackend::new(doc), ValidateSink, dup_policy, limits).run()?;
+            let _ = Projector::new(
+                FastBackend::new(doc),
+                ValidateSink,
+                dup_policy,
+                limits,
+                schema,
+            )
+            .run()?;
         }
         Ok(true)
     })?;
@@ -2855,6 +2950,18 @@ pub fn for_each_yaml_doc_tape<'a, E: From<EE>>(
     src: &'a [u8],
     max_depth: usize,
     dup_policy: DuplicateKeyPolicy,
+    on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
+) -> Result<(), E> {
+    for_each_yaml_doc_tape_with_schema(src, max_depth, dup_policy, YamlSchema::Core, on_doc)
+}
+
+/// Streams every document in a YAML input under `schema` directly into a reused zero-copy
+/// [`TreeTape`] buffer without cloning `src` or building a [`CstTree`].
+pub fn for_each_yaml_doc_tape_with_schema<'a, E: From<EE>>(
+    src: &'a [u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+    schema: YamlSchema,
     mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
     check_yaml_input_bytes(src)?;
@@ -2874,7 +2981,7 @@ pub fn for_each_yaml_doc_tape<'a, E: From<EE>>(
                 }
             }
         };
-        let sink = DirectTapeSink::new(src, dup_policy, false, Some(&mut cb));
+        let sink = DirectTapeSink::new(src, dup_policy, schema, false, Some(&mut cb));
         match parse_yaml_with_policy::<DirectTapePolicy<'a, '_>>(sink, max_depth) {
             Ok((done, _, _)) => {
                 if done.fallback {
@@ -2904,13 +3011,20 @@ pub fn for_each_yaml_doc_tape<'a, E: From<EE>>(
         let cur = doc_idx;
         doc_idx += 1;
         if cur < emitted_docs {
-            let _ =
-                Projector::new(FastBackend::new(doc), ValidateSink, dup_policy, limits).run()?;
+            let _ = Projector::new(
+                FastBackend::new(doc),
+                ValidateSink,
+                dup_policy,
+                limits,
+                schema,
+            )
+            .run()?;
             return Ok(true);
         }
         let mut ts = reusable_sink.take().unwrap();
         ts.reset();
-        let (mut ts, _) = Projector::new(FastBackend::new(doc), ts, dup_policy, limits).run()?;
+        let (mut ts, _) =
+            Projector::new(FastBackend::new(doc), ts, dup_policy, limits, schema).run()?;
         let res = {
             let tape = ts
                 .finish_in_place(doc.root_close())

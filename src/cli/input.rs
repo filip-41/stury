@@ -723,6 +723,7 @@ pub(crate) fn read_opts_from_cli(o: &CliOptions) -> ReadOptions {
         csv_all_strings: o.all_strings,
         csv_comment: o.comment,
         toml_spec: o.toml_spec,
+        yaml_schema: o.yaml_schema.map(stury::formats::yaml::YamlSchema::to_u8),
     }
 }
 

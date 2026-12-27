@@ -2916,3 +2916,39 @@ fn fast_json_root_sets_single_pass_handles_nested_same_key_dups_escapes_and_synt
         Err(EditError::SyntaxError)
     ));
 }
+
+#[test]
+fn merge_diff3_markers_render_native_yaml_and_toml() {
+    let y_base = b"service:\n  image: api:v1\n  replicas: 2\n";
+    let y_ours = b"service:\n  image: api:v2\n  replicas: 2\n";
+    let y_theirs = b"service:\n  image: api:v3\n  replicas: 2\n";
+    let opts = MergeOptions {
+        strategy: ConflictStrategy::Markers,
+        diff3: true,
+        ..MergeOptions::default()
+    };
+    let MergeResult::Conflicts { output: y_out, .. } =
+        merge_cst(y_base, y_ours, y_theirs, FormatId::Yaml, &opts).unwrap()
+    else {
+        panic!("expected YAML conflict");
+    };
+    let y_txt = core::str::from_utf8(&y_out).unwrap();
+    assert!(
+        y_txt.contains("<<<<<<< ours (/service/image)\n  image: api:v2\n||||||| base\n  image: api:v1\n=======\n  image: api:v3\n>>>>>>> theirs\n"),
+        "expected native YAML conflict marker lines:\n{y_txt}"
+    );
+
+    let t_base = b"[server]\nport = 8080\n";
+    let t_ours = b"[server]\nport = 8443\n";
+    let t_theirs = b"[server]\nport = 9000\n";
+    let MergeResult::Conflicts { output: t_out, .. } =
+        merge_cst(t_base, t_ours, t_theirs, FormatId::Toml, &opts).unwrap()
+    else {
+        panic!("expected TOML conflict");
+    };
+    let t_txt = core::str::from_utf8(&t_out).unwrap();
+    assert!(
+        t_txt.contains("<<<<<<< ours (/server/port)\nport = 8443\n||||||| base\nport = 8080\n=======\nport = 9000\n>>>>>>> theirs\n"),
+        "expected native TOML conflict marker lines:\n{t_txt}"
+    );
+}

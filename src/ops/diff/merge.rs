@@ -181,9 +181,9 @@ pub fn merge_cst(
         return Ok(MergeResult::Clean(theirs.to_vec()));
     }
     let driver = driver_for_format(format)?;
-    let base_s = EditSession::parse_encoded(base, None, format)?;
+    let mut base_s = EditSession::parse_encoded(base, None, format)?;
     let mut ours_s = EditSession::parse_encoded(ours, None, format)?;
-    let theirs_s = EditSession::parse_encoded(theirs, None, format)?;
+    let mut theirs_s = EditSession::parse_encoded(theirs, None, format)?;
 
     let check_guards =
         opts.guard_yaml_anchors && (driver.patch_caps() & patch_caps::MERGE_GUARDS) != 0;
@@ -268,10 +268,13 @@ pub fn merge_cst(
     } else {
         let output = if strategy == ConflictStrategy::Markers {
             render_conflict_markers(
+                &mut base_s,
                 &mut ours_s,
+                &mut theirs_s,
                 &committed.bytes,
                 &committed.edits,
                 &unresolved,
+                format,
                 opts,
             )
         } else {
@@ -789,18 +792,44 @@ fn rendered_node_byte_range(tree: &CstTree, target: NodeId) -> Option<(usize, us
     start.zip(end)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_conflict_markers(
+    base_s: &mut EditSession,
     ours_s: &mut EditSession,
+    theirs_s: &mut EditSession,
     src: &[u8],
     edits: &[TextEdit],
     conflicts: &[MergeConflict],
+    format: FormatId,
     opts: &MergeOptions<'_>,
 ) -> Vec<u8> {
+    let use_native_branch_lines =
+        !matches!(format, FormatId::Json | FormatId::Jsonc | FormatId::Json5);
+    let base_bytes = base_s.tree().source().as_bytes().to_vec();
+    let theirs_bytes = theirs_s.tree().source().as_bytes().to_vec();
+    let branch_slice = |sess: &mut EditSession, bytes: &[u8], path: &str| -> Vec<u8> {
+        if !use_native_branch_lines {
+            return Vec::new();
+        }
+        locate_conflict_line_range(sess, bytes, &[], path)
+            .map(|(s, e)| bytes[s..e].to_vec())
+            .unwrap_or_default()
+    };
     let (mut repls, mut unplaced) = (Vec::new(), Vec::new());
     for c in conflicts {
+        let base_sl = if opts.diff3 {
+            branch_slice(base_s, &base_bytes, &c.path)
+        } else {
+            Vec::new()
+        };
+        let theirs_sl = branch_slice(theirs_s, &theirs_bytes, &c.path);
         match locate_conflict_line_range(ours_s, src, edits, &c.path) {
-            Some((s, e)) => repls.push((s, e, format_marker_block(c, &src[s..e], opts))),
-            None => unplaced.push(c),
+            Some((s, e)) => repls.push((
+                s,
+                e,
+                format_marker_block(c, &base_sl, &src[s..e], &theirs_sl, format, opts),
+            )),
+            None => unplaced.push((c, base_sl, theirs_sl)),
         }
     }
     repls.sort_unstable_by_key(|&(s, e, _)| (s, e));
@@ -816,8 +845,10 @@ fn render_conflict_markers(
     if !unplaced.is_empty() && !out.is_empty() && !out.ends_with(b"\n") {
         out.push(b'\n');
     }
-    for c in unplaced {
-        out.extend_from_slice(&format_marker_block(c, b"", opts));
+    for (c, base_sl, theirs_sl) in unplaced {
+        out.extend_from_slice(&format_marker_block(
+            c, &base_sl, b"", &theirs_sl, format, opts,
+        ));
     }
     out
 }
@@ -859,11 +890,47 @@ fn locate_conflict_line_range(
     Some((ls, le))
 }
 
-fn format_marker_block(c: &MergeConflict, ours_slice: &[u8], opts: &MergeOptions<'_>) -> Vec<u8> {
+fn format_conflict_value(v: &DiffValue, format: FormatId) -> Vec<u8> {
+    #[cfg(not(feature = "__columnar"))]
+    let _ = format;
+    #[cfg(feature = "__columnar")]
+    if !matches!(format, FormatId::Json | FormatId::Jsonc | FormatId::Json5)
+        && let Ok(mut w) = crate::formats::dispatch::make_tree_writer(
+            format,
+            crate::model::write::WriteOptions::default(),
+        )
+    {
+        let mut buf = Vec::new();
+        if w.write_scalar(&v.to_scalar(), &mut buf).is_ok() && w.finish(&mut buf).is_ok() {
+            if !buf.ends_with(b"\n") {
+                buf.push(b'\n');
+            }
+            return buf;
+        }
+    }
+    let mut out = v.to_display_json().into_bytes();
+    out.push(b'\n');
+    out
+}
+
+fn format_marker_block(
+    c: &MergeConflict,
+    base_slice: &[u8],
+    ours_slice: &[u8],
+    theirs_slice: &[u8],
+    format: FormatId,
+    opts: &MergeOptions<'_>,
+) -> Vec<u8> {
     let (mut b, n) = (Vec::new(), opts.marker_size.clamp(1, 64));
-    let push_val = |out: &mut Vec<u8>, v: &DiffValue| {
-        out.extend_from_slice(v.to_display_json().as_bytes());
-        out.push(b'\n');
+    let push_section = |out: &mut Vec<u8>, slice: &[u8], val: Option<&DiffValue>| {
+        if !slice.is_empty() {
+            out.extend_from_slice(slice);
+            if !slice.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+        } else if let Some(v) = val {
+            out.extend_from_slice(&format_conflict_value(v, format));
+        }
     };
     let push_hdr = |out: &mut Vec<u8>, ch: u8, label: &str, path: &str| {
         out.extend(core::iter::repeat_n(ch, n));
@@ -879,24 +946,13 @@ fn format_marker_block(c: &MergeConflict, ours_slice: &[u8], opts: &MergeOptions
         out.push(b'\n');
     };
     push_hdr(&mut b, b'<', opts.ours_label.unwrap_or("ours"), &c.path);
-    if !ours_slice.is_empty() {
-        b.extend_from_slice(ours_slice);
-        if !ours_slice.ends_with(b"\n") {
-            b.push(b'\n');
-        }
-    } else if let Some(ref ov) = c.ours {
-        push_val(&mut b, ov);
-    }
+    push_section(&mut b, ours_slice, c.ours.as_ref());
     if opts.diff3 {
         push_hdr(&mut b, b'|', opts.base_label.unwrap_or("base"), "");
-        if let Some(ref bv) = c.base {
-            push_val(&mut b, bv);
-        }
+        push_section(&mut b, base_slice, c.base.as_ref());
     }
     push_hdr(&mut b, b'=', "", "");
-    if let Some(ref tv) = c.theirs {
-        push_val(&mut b, tv);
-    }
+    push_section(&mut b, theirs_slice, c.theirs.as_ref());
     push_hdr(&mut b, b'>', opts.theirs_label.unwrap_or("theirs"), "");
     b
 }

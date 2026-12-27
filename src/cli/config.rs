@@ -19,8 +19,8 @@ use stury::model::format::FormatId;
 
 use super::RunExit;
 use super::args::{
-    CliFactsPolicy, CliFlagsSet, CliOptions, ColorMode, ConfigSubcmd, OutputFormat, ReportFormat,
-    Subcommand,
+    CliFactsPolicy, CliFlagsSet, CliOptions, ColorMode, ConfigSubcmd, OutputFormat, QueryLang,
+    ReportFormat, Subcommand,
 };
 use super::baseline::load_baseline;
 use super::diag::{CliError as E, EXIT_OK};
@@ -150,6 +150,7 @@ impl FmtConfig {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ConfigDefaults {
+    pub(crate) query_lang: Option<QueryLang>,
     pub(crate) color: Option<ColorMode>,
     pub(crate) lib_dirs: Vec<String>,
     pub(crate) threads: Option<usize>,
@@ -331,6 +332,7 @@ pub(crate) fn discover_and_load(o: &CliOptions) -> Result<Option<ProjectConfig>,
 
 pub(crate) fn apply_config_to_options(o: &mut CliOptions, cfg: &ProjectConfig) {
     let (set, d) = (o.cli_set, &cfg.defaults);
+    set_val(&mut o.lang, d.query_lang, set.lang);
     set_val(&mut o.color, d.color, set.color);
     o.lib_paths.extend(d.lib_dirs.iter().cloned());
     set_opt(&mut o.threads, d.threads, set.threads);
@@ -417,7 +419,7 @@ pub(crate) fn explain_file_policy(path: &str, eff: &CliOptions, matched: &[usize
 #[rustfmt::skip]
 const TOP_KEYS: &[&str] = &["version", "defaults", "files", "check", "fmt", "rules"];
 #[rustfmt::skip]
-const DEFAULTS_KEYS: &[&str] = &["color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps", "max_nodes", "delimiter", "comment", "quote", "no_header", "ragged", "all_strings", "facts_policy", "sq_shadowing_keywords"];
+const DEFAULTS_KEYS: &[&str] = &["query_lang", "color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps", "max_nodes", "delimiter", "comment", "quote", "no_header", "ragged", "all_strings", "facts_policy", "sq_shadowing_keywords"];
 #[rustfmt::skip]
 const FILES_KEYS: &[&str] = &["include", "exclude", "respect_gitignore", "hidden"];
 #[rustfmt::skip]
@@ -432,6 +434,8 @@ const FACTS_MAP: &[(&str, CliFactsPolicy)] = &[("preserve", CliFactsPolicy::Pres
 const COLOR_MAP: &[(&str, ColorMode)] = &[("auto", ColorMode::Auto), ("always", ColorMode::Always), ("never", ColorMode::Never)];
 #[rustfmt::skip]
 const SHADOW_MAP: &[(&str, ShadowingPolicy)] = &[("warn", ShadowingPolicy::Warn), ("disabled", ShadowingPolicy::Disabled), ("enforce", ShadowingPolicy::Enforce), ("strict-enforce", ShadowingPolicy::StrictEnforce), ("strict_enforce", ShadowingPolicy::StrictEnforce)];
+#[rustfmt::skip]
+const QUERY_LANG_MAP: &[(&str, QueryLang)] = &[("jq", QueryLang::Jq), ("sq", QueryLang::Sq), ("sql", QueryLang::Sql), ("jsonpath", QueryLang::JsonPath), ("jp", QueryLang::JsonPath), ("xpath", QueryLang::XPath), ("xp", QueryLang::XPath), ("css", QueryLang::Css)];
 
 #[derive(Clone, Copy)]
 struct CfgParser<'a> {
@@ -599,6 +603,14 @@ impl<'a> CfgParser<'a> {
             }
             let fq = format!("defaults.{k}");
             match k.as_ref() {
+                "query_lang" => {
+                    out.query_lang = Some(self.enum_str(
+                        &fq,
+                        dv,
+                        QUERY_LANG_MAP,
+                        " (expected jq, sq, sql, jsonpath, xpath, or css)",
+                    )?)
+                }
                 "color" => out.color = Some(self.enum_str(&fq, dv, COLOR_MAP, "")?),
                 "lib_dirs" => {
                     for d in self.str_list(&fq, dv)? {
@@ -869,6 +881,9 @@ fn format_config_text(cfg: Option<&ProjectConfig>) -> String {
         c.version,
         f.respect_gitignore.unwrap_or(true),
     );
+    if let Some(ql) = c.defaults.query_lang {
+        let _ = writeln!(s, "defaults.query_lang: {}", ql.name());
+    }
     if !f.include_raw.is_empty() {
         let _ = writeln!(s, "files.include: {}", f.include_raw.join(", "));
     }
@@ -944,15 +959,19 @@ fn format_config_json(cfg: Option<&ProjectConfig>) -> String {
                 sf("include", sv_list(&f.include_raw)),
                 sf("exclude", sv_list(&f.exclude_raw)),
             ]);
-            s_obj(vec![
+            let mut top = vec![
                 sb("loaded", true),
                 ss("path", clean_slashes(&c.path.to_string_lossy())),
                 ss("root", clean_slashes(&c.root_dir.to_string_lossy())),
                 su("version", c.version as u64),
                 sb("explicit", c.explicit),
-                sf("files", files),
-                sf("rules", SV::List(rules)),
-            ])
+            ];
+            if let Some(ql) = c.defaults.query_lang {
+                top.push(ss("query_lang", ql.name()));
+            }
+            top.push(sf("files", files));
+            top.push(sf("rules", SV::List(rules)));
+            s_obj(top)
         }
     };
     pretty_json_scalar(&doc)
@@ -961,7 +980,7 @@ fn format_config_json(cfg: Option<&ProjectConfig>) -> String {
 const CONFIG_SCHEMA_JSON: &str = concat!(
     r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"stury.toml","type":"object","additionalProperties":false,"properties":{"#,
     r#""version":{"type":"integer","const":1},"#,
-    r#""defaults":{"type":"object","additionalProperties":false,"properties":{"color":{"enum":["auto","always","never"]},"lib_dirs":{"type":"array","items":{"type":"string"}},"threads":{"type":"integer","minimum":1},"max_depth":{"type":"integer","minimum":1},"max_memory":{"type":"integer","minimum":1},"max_steps":{"type":"integer","minimum":1},"max_nodes":{"type":"integer","minimum":1},"delimiter":{"type":"string"},"comment":{"type":"string"},"quote":{"type":"string"},"no_header":{"type":"boolean"},"ragged":{"type":"boolean"},"all_strings":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]},"sq_shadowing_keywords":{"enum":["warn","disabled","enforce","strict-enforce"]}}},"#,
+    r#""defaults":{"type":"object","additionalProperties":false,"properties":{"query_lang":{"enum":["jq","sq","sql","jsonpath","xpath","css"]},"color":{"enum":["auto","always","never"]},"lib_dirs":{"type":"array","items":{"type":"string"}},"threads":{"type":"integer","minimum":1},"max_depth":{"type":"integer","minimum":1},"max_memory":{"type":"integer","minimum":1},"max_steps":{"type":"integer","minimum":1},"max_nodes":{"type":"integer","minimum":1},"delimiter":{"type":"string"},"comment":{"type":"string"},"quote":{"type":"string"},"no_header":{"type":"boolean"},"ragged":{"type":"boolean"},"all_strings":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]},"sq_shadowing_keywords":{"enum":["warn","disabled","enforce","strict-enforce"]}}},"#,
     r#""files":{"type":"object","additionalProperties":false,"properties":{"include":{"type":"array","items":{"type":"string"}},"exclude":{"type":"array","items":{"type":"string"}},"respect_gitignore":{"type":"boolean"},"hidden":{"type":"boolean"}}},"#,
     r#""check":{"type":"object","additionalProperties":false,"properties":{"report":{"enum":["lines","json","sarif","github","gitlab","junit"]},"baseline":{"type":"string"},"max_errors":{"type":"integer","minimum":1},"skip_bad":{"type":"boolean"},"max_bad_rows":{"type":"integer","minimum":0},"max_bad_ratio":{"type":"number","minimum":0.0,"maximum":1.0}}},"#,
     r#""fmt":{"type":"object","additionalProperties":false,"properties":{"indent":{"type":"integer","minimum":0,"maximum":7},"tab":{"type":"boolean"},"compact":{"type":"boolean"},"sort_keys":{"type":"boolean"},"ascii":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]},"report":{"enum":["lines","json","sarif","github","gitlab","junit"]}}},"#,

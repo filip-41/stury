@@ -2146,10 +2146,32 @@ fn toml_direct_tape_matches_cst_projection_and_passes_toml_test_v10_v11() {
                     continue;
                 }
                 let direct_tape = direct_res.unwrap();
+                let json_rel = format!("{}.json", line.strip_suffix(".toml").unwrap());
+                let golden_bytes =
+                    std::fs::read(corpus.join(&json_rel)).expect("read toml golden json");
+                let golden_tape =
+                    stury::formats::json::build(&golden_bytes).expect("parse toml golden json");
+                let golden_val = golden_tape.to_scalar(0);
+                if let Err(e) = check_toml_tape_against_golden(&direct_tape, 0, &golden_val, "$") {
+                    failures.push(format!(
+                        "[{manifest}] GOLDEN mismatch (direct) on {line}: {e}"
+                    ));
+                    continue;
+                }
                 let cst =
                     parse_toml_cst_with_spec(SourceBuf::from_utf8(bytes.clone()).unwrap(), spec);
-                match cst.and_then(|t| project_toml_tape(&t).map(|(tp, _, _)| tape_to_json(&tp))) {
-                    Ok(cst_json) => {
+                match cst.and_then(|t| {
+                    project_toml_tape(&t).map(|(tp, _, _)| {
+                        let g_res = check_toml_tape_against_golden(&tp, 0, &golden_val, "$");
+                        (tape_to_json(&tp), g_res)
+                    })
+                }) {
+                    Ok((cst_json, g_res)) => {
+                        if let Err(e) = g_res {
+                            failures
+                                .push(format!("[{manifest}] GOLDEN mismatch (CST) on {line}: {e}"));
+                            continue;
+                        }
                         let direct_json = tape_to_json(&direct_tape);
                         if direct_json != cst_json {
                             failures.push(format!(
@@ -2189,6 +2211,328 @@ fn toml_direct_tape_matches_cst_projection_and_passes_toml_test_v10_v11() {
         } else {
             assert_eq!((valid_ok, invalid_ok), (218, 502));
         }
+    }
+}
+
+fn toml_days_to_ymd(days: i32) -> (i32, u32, u32) {
+    let z = i64::from(days) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y as i32, m as u32, d as u32)
+}
+
+fn toml_ymd_to_days(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_golden_datetime_ns(s: &str, expect_offset: bool) -> Result<(i128, u32), String> {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return Err(format!("short golden datetime: {s}"));
+    }
+    let y: i32 = s[0..4].parse().map_err(|e| format!("{s}: {e}"))?;
+    let mo: u32 = s[5..7].parse().map_err(|e| format!("{s}: {e}"))?;
+    let d: u32 = s[8..10].parse().map_err(|e| format!("{s}: {e}"))?;
+    let h: u32 = s[11..13].parse().map_err(|e| format!("{s}: {e}"))?;
+    let mi: u32 = s[14..16].parse().map_err(|e| format!("{s}: {e}"))?;
+    let sec: u32 = s[17..19].parse().map_err(|e| format!("{s}: {e}"))?;
+    let mut pos = 19usize;
+    let mut ns: u32 = 0;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let fstart = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac = &s[fstart..pos];
+        let mut mul = 100_000_000u32;
+        for ch in frac.bytes().take(9) {
+            ns += u32::from(ch - b'0') * mul;
+            mul /= 10;
+        }
+    }
+    let off_sec: i64 = if expect_offset {
+        match b.get(pos) {
+            Some(b'Z' | b'z') => 0,
+            Some(&sign @ (b'+' | b'-')) => {
+                let oh: i64 = s[pos + 1..pos + 3]
+                    .parse()
+                    .map_err(|e| format!("{s}: {e}"))?;
+                let om: i64 = s[pos + 4..pos + 6]
+                    .parse()
+                    .map_err(|e| format!("{s}: {e}"))?;
+                let mag = oh * 3600 + om * 60;
+                if sign == b'-' { -mag } else { mag }
+            }
+            _ => return Err(format!("missing offset in golden datetime: {s}")),
+        }
+    } else {
+        0
+    };
+    let days = toml_ymd_to_days(y, mo, d);
+    let wall =
+        i128::from(days) * 86_400 + i128::from(h) * 3600 + i128::from(mi) * 60 + i128::from(sec)
+            - i128::from(off_sec);
+    Ok((wall, ns))
+}
+
+fn normalize_toml_time(s: &str) -> String {
+    let base = if s.len() == 5 {
+        format!("{s}:00")
+    } else {
+        s.to_owned()
+    };
+    if let Some((hms, frac)) = base.split_once('.') {
+        let trunc = &frac[..frac.len().min(9)];
+        let trimmed = trunc.trim_end_matches('0');
+        if trimmed.is_empty() {
+            hms.to_owned()
+        } else {
+            format!("{hms}.{trimmed}")
+        }
+    } else {
+        base
+    }
+}
+
+fn check_toml_tape_against_golden(
+    tape: &stury::model::TreeTape<'_>,
+    idx: usize,
+    golden: &stury::model::columnar::ScalarValue,
+    path: &str,
+) -> Result<(), String> {
+    use stury::model::NodeKind as NK;
+    use stury::model::columnar::ScalarValue as SV;
+    let node = tape.nodes()[idx];
+    match golden {
+        SV::List(items) => {
+            if node.kind() != Some(NK::Array) {
+                return Err(format!("{path}: expected Array, got {:?}", node.kind()));
+            }
+            let end = idx + (node.n() as usize);
+            let mut cur = idx + 1;
+            let mut got_idxs = Vec::new();
+            while cur < end {
+                got_idxs.push(cur);
+                cur = tape.next_sibling(cur);
+            }
+            if got_idxs.len() != items.len() {
+                return Err(format!(
+                    "{path}: array len mismatch got {} vs want {}",
+                    got_idxs.len(),
+                    items.len()
+                ));
+            }
+            for (i, (&ci, gi)) in got_idxs.iter().zip(items.iter()).enumerate() {
+                check_toml_tape_against_golden(tape, ci, gi, &format!("{path}[{i}]"))?;
+            }
+            Ok(())
+        }
+        SV::Struct(fields) => {
+            if fields.len() == 2
+                && let (Some((_, SV::Utf8(ty))), Some((_, SV::Utf8(val)))) = (
+                    fields.iter().find(|(k, _)| k.as_ref() == "type"),
+                    fields.iter().find(|(k, _)| k.as_ref() == "value"),
+                )
+            {
+                match ty.as_str() {
+                    "string" => match tape.to_scalar(idx) {
+                        SV::Utf8(got) if got == *val => Ok(()),
+                        other => Err(format!(
+                            "{path}: string mismatch got {other:?} vs want {val:?}"
+                        )),
+                    },
+                    "bool" => {
+                        let want = val == "true";
+                        let ok = matches!(
+                            (node.kind(), want),
+                            (Some(NK::True), true) | (Some(NK::False), false)
+                        );
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{path}: bool mismatch got {:?} vs want {val}",
+                                node.kind()
+                            ))
+                        }
+                    }
+                    "integer" => {
+                        let want: i64 = val.parse().map_err(|e| format!("{path}: {e}"))?;
+                        let got = match node.kind() {
+                            Some(NK::Int) => node.lo() as i64,
+                            Some(NK::Uint) => i64::try_from(node.lo())
+                                .map_err(|_| format!("{path}: uint overflow"))?,
+                            Some(NK::Number) => {
+                                core::str::from_utf8(tape.raw_bytes(node).unwrap_or_default())
+                                    .map_err(|e| format!("{path}: {e}"))?
+                                    .parse::<i64>()
+                                    .map_err(|e| format!("{path}: {e}"))?
+                            }
+                            other => {
+                                return Err(format!("{path}: expected Int, got {other:?}"));
+                            }
+                        };
+                        if got == want {
+                            Ok(())
+                        } else {
+                            Err(format!("{path}: integer mismatch got {got} vs want {want}"))
+                        }
+                    }
+                    "float" => {
+                        let got = match node.kind() {
+                            Some(NK::Float) => f64::from_bits(node.lo()),
+                            Some(NK::Number) => {
+                                core::str::from_utf8(tape.raw_bytes(node).unwrap_or_default())
+                                    .map_err(|e| format!("{path}: {e}"))?
+                                    .parse::<f64>()
+                                    .map_err(|e| format!("{path}: {e}"))?
+                            }
+                            other => {
+                                return Err(format!("{path}: expected Float, got {other:?}"));
+                            }
+                        };
+                        let ok = match val.as_str() {
+                            "nan" | "+nan" | "-nan" => got.is_nan(),
+                            "inf" | "+inf" => got.is_infinite() && got.is_sign_positive(),
+                            "-inf" => got.is_infinite() && got.is_sign_negative(),
+                            other => {
+                                let want: f64 =
+                                    other.parse().map_err(|e| format!("{path}: {e}"))?;
+                                got == want
+                                    && (got != 0.0
+                                        || got.is_sign_negative() == want.is_sign_negative())
+                            }
+                        };
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err(format!("{path}: float mismatch got {got:?} vs want {val}"))
+                        }
+                    }
+                    "date-local" => {
+                        if node.kind() != Some(NK::Date32) {
+                            return Err(format!("{path}: expected Date32, got {:?}", node.kind()));
+                        }
+                        let (y, m, d) = toml_days_to_ymd(node.lo() as i32);
+                        let got = format!("{y:04}-{m:02}-{d:02}");
+                        if got == *val {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{path}: date-local mismatch got {got} vs want {val}"
+                            ))
+                        }
+                    }
+                    "datetime" | "datetime-local" => {
+                        if node.kind() != Some(NK::Timestamp64) {
+                            return Err(format!(
+                                "{path}: expected Timestamp64, got {:?}",
+                                node.kind()
+                            ));
+                        }
+                        let expect_off = ty == "datetime";
+                        let tz_id = (node.n() & 0xFFFF) as u16;
+                        if expect_off != (tz_id != 0) {
+                            return Err(format!(
+                                "{path}: datetime tz mismatch got tz_id={tz_id} vs type={ty}"
+                            ));
+                        }
+                        let unit = ((node.n() >> 16) & 0xFF) as u8;
+                        let ticks = i128::from(node.lo() as i64);
+                        let (got_sec, got_ns) = match unit {
+                            0 => (ticks, 0u32),
+                            1 => (
+                                ticks.div_euclid(1_000),
+                                (ticks.rem_euclid(1_000) * 1_000_000) as u32,
+                            ),
+                            2 => (
+                                ticks.div_euclid(1_000_000),
+                                (ticks.rem_euclid(1_000_000) * 1_000) as u32,
+                            ),
+                            3 => (
+                                ticks.div_euclid(1_000_000_000),
+                                ticks.rem_euclid(1_000_000_000) as u32,
+                            ),
+                            _ => return Err(format!("{path}: bad timestamp unit {unit}")),
+                        };
+                        let (want_sec, want_ns) = parse_golden_datetime_ns(val, expect_off)?;
+                        // Compare at microsecond precision if timestamp clamped to unit 2
+                        let ns_ok = if unit == 2 && want_ns % 1_000 != 0 {
+                            got_ns / 1_000 == want_ns / 1_000
+                        } else {
+                            got_ns == want_ns
+                        };
+                        if got_sec == want_sec && ns_ok {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{path}: {ty} mismatch got ({got_sec}s, {got_ns}ns) vs want ({want_sec}s, {want_ns}ns) [{val}]"
+                            ))
+                        }
+                    }
+                    "time-local" => match tape.to_scalar(idx) {
+                        SV::Utf8(got) => {
+                            if normalize_toml_time(&got) == normalize_toml_time(val) {
+                                Ok(())
+                            } else {
+                                Err(format!(
+                                    "{path}: time-local mismatch got {got:?} vs want {val:?}"
+                                ))
+                            }
+                        }
+                        other => Err(format!(
+                            "{path}: expected String for time-local, got {other:?}"
+                        )),
+                    },
+                    other => Err(format!("{path}: unknown toml-test golden type '{other}'")),
+                }
+            } else {
+                if node.kind() != Some(NK::Object) {
+                    return Err(format!("{path}: expected Object, got {:?}", node.kind()));
+                }
+                let end = idx + (node.n() as usize);
+                let mut cur = idx + 1;
+                let mut got_map = std::collections::BTreeMap::new();
+                while cur < end {
+                    let vi = tape.next_sibling(cur);
+                    let SV::Utf8(k) = tape.to_scalar(cur) else {
+                        return Err(format!("{path}: non-string object key"));
+                    };
+                    got_map.insert(k, vi);
+                    cur = tape.next_sibling(vi);
+                }
+                if got_map.len() != fields.len() {
+                    return Err(format!(
+                        "{path}: object key count mismatch got {} vs want {}",
+                        got_map.len(),
+                        fields.len()
+                    ));
+                }
+                for (gk, gv) in fields {
+                    let Some(&vi) = got_map.get(gk.as_ref()) else {
+                        return Err(format!("{path}: missing key '{gk}'"));
+                    };
+                    check_toml_tape_against_golden(tape, vi, gv, &format!("{path}.{gk}"))?;
+                }
+                Ok(())
+            }
+        }
+        other => Err(format!("{path}: unexpected golden JSON node {other:?}")),
     }
 }
 

@@ -602,14 +602,18 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             0,
             cfg,
             || {
-                let mut stmt = sq_conn
-                    .prepare_cached("SELECT score FROM docs WHERE id = ?1")
-                    .expect("prep");
+                let tx = sq_conn.unchecked_transaction().expect("read tx");
                 let mut sum = 0i64;
-                for &k in &keys {
-                    let s: i64 = stmt.query_row([k], |r| r.get(0)).expect("row");
-                    sum += s;
+                {
+                    let mut stmt = tx
+                        .prepare_cached("SELECT score FROM docs WHERE id = ?1")
+                        .expect("prep");
+                    for &k in &keys {
+                        let s: i64 = stmt.query_row([k], |r| r.get(0)).expect("row");
+                        sum += s;
+                    }
                 }
+                tx.finish().expect("finish read tx");
                 ProbeOutcome::count(sum as u64)
             },
         ));

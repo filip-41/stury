@@ -272,7 +272,7 @@ fn repl_piped_session_languages_formats_schema_and_error_recovery() {
 
     let script = format!(
         concat!(
-            "input.tag\n",
+            ".tag\n",
             ":lang jq\n",
             ".items | length\n",
             ":lang jsonpath\n",
@@ -303,7 +303,10 @@ fn repl_piped_session_languages_formats_schema_and_error_recovery() {
     let so = stdout_str(&out);
     let se = stderr_str(&out);
 
-    assert!(so.contains("\"v1\""), "sq query output missing:\n{so}");
+    assert!(
+        so.contains("\"v1\""),
+        "default jq query output missing:\n{so}"
+    );
     assert!(so.contains("\n2\n"), "jq length output missing:\n{so}");
     assert!(so.contains("\"alice\""), "jsonpath output missing:\n{so}");
     assert!(
@@ -322,11 +325,8 @@ fn repl_piped_session_languages_formats_schema_and_error_recovery() {
         "expected recovered error on stderr:\n{se}"
     );
 
-    // Also verify `stury --repl FILE` alias and empty/null context `stury repl`.
-    let out2 = run_cli(
-        &["--repl", f2.to_str().unwrap()],
-        Some(b"input.msg\n:quit\n"),
-    );
+    // Also verify `stury --repl FILE` alias (default jq) and empty/null context `stury repl`.
+    let out2 = run_cli(&["--repl", f2.to_str().unwrap()], Some(b".msg\n:quit\n"));
     assert_eq!(code_of(&out2), 0);
     assert_eq!(stdout_str(&out2).trim(), "\"hi\"");
 
@@ -394,6 +394,7 @@ fn follow_truncation_detection_and_multi_file() {
             "10",
             "--follow-max-events",
             "2",
+            "--sq",
             "input.v",
             log.to_str().unwrap(),
         ])
@@ -436,6 +437,7 @@ fn follow_truncation_detection_and_multi_file() {
             "10",
             "--follow-max-events",
             "2",
+            "--sq",
             "-r",
             "input.src",
             a.to_str().unwrap(),
@@ -677,7 +679,7 @@ fn mcp_handshake_tools_and_jsonrpc_error_codes() {
         "\n",
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_query","arguments":{"filter":"input.a + input.b","data":{"a":10,"b":32}}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_query","arguments":{"filter":".a + .b","data":{"a":10,"b":32}}}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stury_validate","arguments":{"data":"{\"ok\":1}","format":"json"}}}"#,
         "\n",
@@ -1111,4 +1113,120 @@ fn repl_load_enforces_max_memory_and_max_depth() {
         se.contains("error:"),
         "expected depth/memory errors on stderr:\n{se}"
     );
+}
+
+#[test]
+fn mcp_edit_patch_merge_impact_and_jailed_file_paths() {
+    let tmp = TempDir::new("mcp-edit-jail");
+    let yaml_p = tmp.write(
+        "deploy.yaml",
+        "# top banner\nservice:\n  image: api:v1 # bump me\n  replicas: 2\n",
+    );
+    let base_p = tmp.write("base.yaml", "a: 1\nb: 2\n");
+    let ours_p = tmp.write("ours.yaml", "a: 10\nb: 2\n");
+    let theirs_p = tmp.write("theirs.yaml", "a: 1\nb: 20\n");
+
+    let root = tmp.0.to_str().unwrap();
+    let msgs = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_owned(),
+        // 1. stury_edit dry_run on workspace-jailed path returns unified diff without writing.
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"deploy.yaml","filter":".service.image = \"api:v2\"","dry_run":true,"verify":true}}}"#.to_owned(),
+        // 2. stury_edit in_place writes atomically preserving comments.
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"deploy.yaml","filter":".service.image = \"api:v2\"","in_place":true,"verify":true}}}"#.to_owned(),
+        // 3. stury_patch via merge_patch on workspace-jailed path.
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_patch","arguments":{"path":"deploy.yaml","merge_patch":{"service":{"replicas":4}},"in_place":true}}}"#.to_owned(),
+        // 4. stury_merge clean 3-way merge via workspace paths.
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stury_merge","arguments":{"base_path":"base.yaml","ours_path":"ours.yaml","theirs_path":"theirs.yaml"}}}"#.to_owned(),
+        // 5. stury_schema_impact breaking change returns verified witness + exact rule label.
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"stury_schema_impact","arguments":{"old_schema":{"type":"object","properties":{"id":{"type":"integer","minimum":0}}},"new_schema":{"type":"object","properties":{"id":{"type":"integer","minimum":1}}}}}}"#.to_owned(),
+        // 6. Path traversal outside workspace root is rejected.
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"stury_inspect","arguments":{"path":"../../../etc/passwd"}}}"#.to_owned(),
+        // 7. Sensitive directory component is rejected.
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"stury_inspect","arguments":{"path":".ssh/id_rsa"}}}"#.to_owned(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let out = run_cli(&["mcp", "--baseline-root", root], Some(msgs.as_bytes()));
+    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    let resps: Vec<ScalarValue> = stdout_str(&out)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(parse_json)
+        .collect();
+    assert_eq!(resps.len(), 8, "resps={resps:?}");
+
+    // tools/list includes all 11 tools.
+    let ScalarValue::List(tools) = field(field(&resps[0], "result"), "tools") else {
+        panic!("expected tools list");
+    };
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| match field(t, "name") {
+            ScalarValue::Utf8(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "stury_edit",
+        "stury_patch",
+        "stury_merge",
+        "stury_schema_impact",
+    ] {
+        assert!(names.contains(&expected), "missing MCP tool {expected}");
+    }
+
+    let tool_text = |resp: &ScalarValue| -> String {
+        let ScalarValue::List(c) = field(field(resp, "result"), "content") else {
+            panic!("expected content array in {resp:?}");
+        };
+        match field(&c[0], "text") {
+            ScalarValue::Utf8(s) => s.clone(),
+            other => panic!("expected text string, got {other:?}"),
+        }
+    };
+
+    // dry_run returned unified diff & written=false.
+    let dry_txt = tool_text(&resps[1]);
+    assert!(
+        dry_txt.contains("\"written\":false") && dry_txt.contains("+  image: api:v2 # bump me"),
+        "dry_run={dry_txt}"
+    );
+    // in_place edit & merge_patch updated deploy.yaml losslessly on disk.
+    let ip_txt = tool_text(&resps[2]);
+    assert!(ip_txt.contains("\"written\":true"), "in_place={ip_txt}");
+    let patch_txt = tool_text(&resps[3]);
+    assert!(patch_txt.contains("\"written\":true"), "patch={patch_txt}");
+    let disk = std::fs::read_to_string(&yaml_p).unwrap();
+    assert_eq!(
+        disk,
+        "# top banner\nservice:\n  image: api:v2 # bump me\n  replicas: 4\n"
+    );
+
+    // stury_merge succeeded cleanly.
+    let m_txt = tool_text(&resps[4]);
+    assert!(
+        m_txt.contains("\"clean\":true") && m_txt.contains("a: 10") && m_txt.contains("b: 20"),
+        "merge={m_txt}"
+    );
+
+    // stury_schema_impact returned breaking verdict, witness "0", and rule "minimum".
+    let imp_txt = tool_text(&resps[5]);
+    assert!(
+        imp_txt.contains("\"verdict\":\"breaking\"")
+            && imp_txt.contains("\"witness\":\"0\"")
+            && imp_txt.contains("\"violated_rule\":\"minimum\""),
+        "impact={imp_txt}"
+    );
+
+    // Path traversal & sensitive path rejected cleanly as JSON-RPC invalid params (-32602).
+    assert_eq!(
+        field(field(&resps[6], "error"), "code"),
+        &ScalarValue::Int64(-32602)
+    );
+    assert_eq!(
+        field(field(&resps[7], "error"), "code"),
+        &ScalarValue::Int64(-32602)
+    );
+    let _ = (base_p, ours_p, theirs_p);
 }

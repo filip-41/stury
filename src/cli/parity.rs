@@ -161,10 +161,15 @@ pub(crate) fn parse_docs_with_dups(
             F::Yaml => {
                 let (mut docs, mut cap_err) = (Vec::new(), None);
                 let yp = to_yaml_dup_policy(dups);
-                let res = stury::formats::yaml::cst::for_each_yaml_doc_tape(
+                let schema = ro
+                    .yaml_schema
+                    .map(stury::formats::yaml::YamlSchema::from_u8)
+                    .unwrap_or_default();
+                let res = stury::formats::yaml::cst::for_each_yaml_doc_tape_with_schema(
                     raw,
                     ro.max_depth.unwrap_or(128),
                     yp,
+                    schema,
                     |t| {
                         if let Some(cap) = ro.max_nodes
                             && t.nodes().len() > cap
