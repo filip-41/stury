@@ -16,12 +16,14 @@ use stury::engine::vm::{
 };
 use stury::formats::json as fjson;
 use stury::host::{ByteRead, ByteWrite, InlineExecutor, IoError, MonotonicClock};
-use stury::ir::BinaryOp;
+use stury::ir::{BinaryOp, Op};
 use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
 use stury::model::columnar::ScalarValue;
-use stury::model::format::FormatId as F;
+use stury::model::facts::TreeFacts;
+use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteError;
 use stury::model::{NodeKind, ParseErrorKind, TreeTape};
+use stury::ops::edit::EditSession;
 use stury::ops::query::{NdjsonTableSource, QueryEngine, QueryError, TableSource};
 
 use super::RunExit;
@@ -41,7 +43,9 @@ use super::io::{
     map_stream_err, open_input_cli, resolve_library_paths,
 };
 use super::out::{OutWriter, build_write_options, is_table_output, make_cli_tree_writer};
-use super::parity::{apply_dups_to_scalar, parse_docs_with_dups};
+use super::parity::{
+    apply_dups_to_scalar, check_tape_dups, parse_docs_with_dups, to_yaml_dup_policy,
+};
 use super::quarantine::{QuarantineGuard, screen_ndjson_line};
 use super::render::HandleFormatter;
 use super::xinclude::maybe_expand_xinclude;
@@ -425,10 +429,20 @@ impl ReusableVmStore {
         src: &'a [u8],
         tape: &'a TreeTape<'a>,
     ) -> (VmStore<'a>, ValueHandle) {
+        self.bind_tape_with_facts(sess, src, tape, None)
+    }
+
+    pub(super) fn bind_tape_with_facts<'a>(
+        &mut self,
+        sess: &mut JqSession<'static>,
+        src: &'a [u8],
+        tape: &'a TreeTape<'a>,
+        facts: Option<&'a TreeFacts>,
+    ) -> (VmStore<'a>, ValueHandle) {
         let mut st = self
             .take_prepared(sess)
             .detach_and_rebind_with_visitor(src, |v| sess.visit_cached_roots(v));
-        let h = ValueHandle::from_tree_node(st.attach_tape(tape), 0);
+        let h = ValueHandle::from_tree_node(st.attach_tape_with_facts(tape, facts), 0);
         (st, h)
     }
 
@@ -1179,7 +1193,20 @@ impl JqRunner {
         ctx: Option<DocCtx<'_>>,
         out: &mut OutWriter,
     ) -> OptExit {
-        let (mut st, h) = self.vm_store.bind_tape(&mut self.sess, src, tape);
+        self.run_one_tape_with_facts(src, tape, None, ctx, out)
+    }
+
+    fn run_one_tape_with_facts(
+        &mut self,
+        src: &[u8],
+        tape: &TreeTape<'_>,
+        facts: Option<&TreeFacts>,
+        ctx: Option<DocCtx<'_>>,
+        out: &mut OutWriter,
+    ) -> OptExit {
+        let (mut st, h) = self
+            .vm_store
+            .bind_tape_with_facts(&mut self.sess, src, tape, facts);
         let res = self.eval_in_store(h, &mut st, ctx, Vec::new(), None, out);
         self.vm_store.unbind_tape(&mut self.sess, st, src.len());
         res.map(|(e, _)| e)
@@ -1868,6 +1895,11 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
     }
 
     let uses_in = jq_uses_inputs(&c.program);
+    let uses_facts = c
+        .program
+        .code
+        .iter()
+        .any(|ins| matches!(ins.op, Op::FactStep | Op::WithFacts));
     let mut r = JqRunner::new(o, eng, c, vars, sp, out_f, wopts)?;
     if o.null_input && !uses_in {
         if let (Some(ex), _) =
@@ -1925,12 +1957,65 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
             let mut idx = 0i64;
             let eff = resolve_opt_for_file(o, project_cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
             let ro = read_opts_from_cli(&eff);
+            let bypass_cst =
+                (f == F::Dotenv && eff.expand_env) || (f == F::Toml && eff.toml_spec == Some(0));
+            if uses_facts && !bypass_cst && f.caps().flags.contains(C::HAS_CST) {
+                if eff.max_depth.is_some() || eff.max_nodes.is_some() {
+                    for_each_doc(raw, f, ctx.0, &ro, |_| Ok(None))?;
+                }
+                let session =
+                    EditSession::parse_encoded(raw, None, f).map_err(|e| E::rt_at(ctx.0, e))?;
+                let src = session.tree().source().as_bytes();
+                if f == F::Yaml {
+                    let tree = session.tree();
+                    let docs = stury::formats::yaml::cst::document_nodes(tree);
+                    let mut limits = stury::formats::yaml::cst::YamlProjectionLimits::default();
+                    if let Some(md) = eff.max_depth {
+                        limits.max_depth = md;
+                    }
+                    let schema = eff
+                        .yaml_schema
+                        .unwrap_or(stury::formats::yaml::YamlSchema::Core);
+                    let dup_policy = to_yaml_dup_policy(eff.dups);
+                    for doc_idx in 0..docs.len() {
+                        idx += 1;
+                        let (tape, facts, _) =
+                            stury::formats::yaml::cst::project_yaml_document_tape_with_limits_and_schema(
+                                tree, doc_idx, dup_policy, limits, schema,
+                            )
+                            .map_err(|e| E::rt_at(ctx.0, e))?;
+                        check_tape_node_cap(ctx.0, eff.max_nodes, &tape)?;
+                        if let Some(ex) = r.run_one_tape_with_facts(
+                            src,
+                            &tape,
+                            facts.as_ref(),
+                            Some(DocCtx(ctx.0, ctx.1, idx)),
+                            &mut out,
+                        )? {
+                            return Ok(Some(ex));
+                        }
+                    }
+                    return Ok(None);
+                }
+                let (tape, facts, _) = session.project_tape().map_err(|e| E::rt_at(ctx.0, e))?;
+                check_tape_node_cap(ctx.0, eff.max_nodes, &tape)?;
+                check_tape_dups(&tape, eff.dups, ctx.0)?;
+                return r.run_one_tape_with_facts(
+                    src,
+                    &tape,
+                    facts.as_ref(),
+                    Some(DocCtx(ctx.0, ctx.1, 1)),
+                    &mut out,
+                );
+            }
             for_each_doc(raw, f, ctx.0, &ro, |t| {
                 idx += 1;
-                if matches!(
-                    t.nodes().first().and_then(|n| n.kind()),
-                    Some(stury::model::NodeKind::Document | stury::model::NodeKind::Element)
-                ) {
+                if !uses_facts
+                    && matches!(
+                        t.nodes().first().and_then(|n| n.kind()),
+                        Some(stury::model::NodeKind::Document | stury::model::NodeKind::Element)
+                    )
+                {
                     return r.run_one_scalar(
                         &t.to_scalar(0),
                         Some(DocCtx(ctx.0, ctx.1, idx)),

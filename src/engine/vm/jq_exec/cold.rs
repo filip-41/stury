@@ -526,8 +526,9 @@ impl JqVm<'_, '_, '_, '_, '_> {
             };
             return Ok(Some((npc, false)));
         }
-        let idx_res = if self.prog.dialect == crate::ir::EvalDialect::Sq
-            && let Some((tid, nidx)) = tgt.as_tree_node()
+        let idx_res = if let Some((tid, nidx)) = tgt.as_tree_node()
+            && (self.prog.dialect == crate::ir::EvalDialect::Sq
+                || self.store.tape_facts(tid).is_some())
             && let Some(idx_vh) = {
                 let real_tid = if tid == LINE_TAPE_ID {
                     self.store.materialize_line_tape().unwrap_or(tid)

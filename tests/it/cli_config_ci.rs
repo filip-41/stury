@@ -127,9 +127,10 @@ fn walk_gitignore_globs_hidden_and_deterministic_order() {
     tmp.write("sub/b.yaml", "id: b\n");
     tmp.write("sub/c.json", r#"{"id":"c"}"#);
     tmp.write(".hidden.json", r#"{"id":"hidden"}"#);
+    tmp.write(".hidden_dir/nested.json", r#"{"id":"hidden_dir"}"#);
     tmp.write("notes.txt", "ignored by extension unless globbed");
 
-    // 1. Default walk honors .gitignore, skips .git, includes dotfiles by default (Odin parity),
+    // 1. Default walk honors .gitignore, skips .git and hidden dotfiles/dotdirs,
     //    in deterministic sorted order.
     let out = run_in(
         Some(&tmp.0),
@@ -137,16 +138,33 @@ fn walk_gitignore_globs_hidden_and_deterministic_order() {
         None,
     );
     assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "hidden\na\nb\nc\nsub_root_only\n");
+    assert_eq!(stdout_str(&out), "a\nb\nc\nsub_root_only\n");
 
-    // 2. --hidden remains accepted for compatibility.
+    // 2. --hidden includes dotfiles and dotdirectories while still skipping .git.
     let out = run_in(
         Some(&tmp.0),
         &["--no-config", "--hidden", "--jq", "-r", ".id", "."],
         None,
     );
     assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "hidden\na\nb\nc\nsub_root_only\n");
+    assert_eq!(
+        stdout_str(&out),
+        "hidden\nhidden_dir\na\nb\nc\nsub_root_only\n"
+    );
+
+    // 2b. stury.toml [files] hidden = true enables hidden walk without --hidden.
+    let cfg_dir = TempDir::new("walk_hidden_cfg");
+    let cfg = cfg_dir.write("stury.toml", "[files]\nhidden = true\n");
+    let out = run_in(
+        Some(&tmp.0),
+        &["--config", cfg.to_str().unwrap(), "--jq", "-r", ".id", "."],
+        None,
+    );
+    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    assert_eq!(
+        stdout_str(&out),
+        "hidden\nhidden_dir\na\nb\nc\nsub_root_only\n"
+    );
 
     // 3. Globs with brace expansion `{json,yaml}`, `**`, `?`, `[abc]`, and `--exclude`.
     let out = run_in(
@@ -181,7 +199,7 @@ fn walk_gitignore_globs_hidden_and_deterministic_order() {
         None,
     );
     assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "hidden\na\n");
+    assert_eq!(stdout_str(&out), "a\n");
 
     // 4. --no-ignore picks up ignored.json (invalid JSON), so `check` fails!
     let out = run_in(
@@ -1191,8 +1209,8 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     fxml::validate(xml.as_bytes()).unwrap_or_else(|e| panic!("invalid JUnit XML: {e:?}\n{xml}"));
     assert!(xml.contains("tests=\"0\" failures=\"0\""), "{xml}");
 
-    // 2. Dotfiles like `.github/workflows/ci.yml` and `.eslintrc.json` are walked by default,
-    //    and `.gitignore` is NOT honored outside a git work tree.
+    // 2. Hidden dotfiles/dotdirs like `.github/workflows/ci.yml` and `.eslintrc.json` are skipped
+    //    by default until `--hidden` is passed, while `.gitignore` is NOT honored outside a git work tree.
     let nogit = tmp.mkdir("nogit");
     tmp.write("nogit/.gitignore", "ignored.json\n");
     tmp.write("nogit/ignored.json", r#"{"k":"not_ignored_outside_git"}"#);
@@ -1205,9 +1223,20 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     );
     assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
     let got = stdout_str(&out);
-    assert!(got.contains("gh_ci"), "{got}");
-    assert!(got.contains("eslint"), "{got}");
+    assert!(!got.contains("gh_ci"), "{got}");
+    assert!(!got.contains("eslint"), "{got}");
     assert!(got.contains("not_ignored_outside_git"), "{got}");
+
+    let out_hid = run_in(
+        Some(&nogit),
+        &["--no-config", "--hidden", "--jq", "-r", ".k", "."],
+        None,
+    );
+    assert_eq!(code_of(&out_hid), 0, "stderr={}", stderr_str(&out_hid));
+    let got_hid = stdout_str(&out_hid);
+    assert!(got_hid.contains("gh_ci"), "{got_hid}");
+    assert!(got_hid.contains("eslint"), "{got_hid}");
+    assert!(got_hid.contains("not_ignored_outside_git"), "{got_hid}");
 
     // 3. `stury check --output out.sarif .` succeeds when `stury.toml` sets `[check] report = "sarif"`.
     let cfgdir = tmp.mkdir("cfgprec");

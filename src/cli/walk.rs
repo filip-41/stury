@@ -367,6 +367,7 @@ struct Walker<'a> {
     has_pos_glob: bool,
     from: Option<FormatId>,
     use_ignore: bool,
+    hidden: bool,
     in_place: bool,
     cfg: Option<&'a ProjectConfig>,
     root: RootCtx,
@@ -492,6 +493,7 @@ impl<'a> Walker<'a> {
             cancel::check_cancelled()?;
             if *kind == EntryKind::Other
                 || (*kind == EntryKind::Dir && VCS_DIRS.contains(&name.as_str()))
+                || (!self.hidden && name.starts_with('.'))
             {
                 continue;
             }
@@ -653,6 +655,7 @@ pub(crate) fn resolve_input_files(
         has_pos_glob: has_positive_glob(&globs),
         from: o.from,
         use_ignore: !o.no_ignore,
+        hidden: o.hidden,
         in_place: o.in_place,
         cfg,
         root: RootCtx::default(),

@@ -392,6 +392,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
 
     #[inline]
     fn step_tree_elem(&mut self, tid: u32, cur: u32, end: u32) -> Option<(u32, VH)> {
+        let keep_tree = self.store.tape_facts(tid).is_some();
         let fast = self.store.tape_view(tid).and_then(|tv| {
             let node = *tv.nodes.get(cur as usize).filter(|_| cur < end)?;
             let nxt = cur.saturating_add(if node.is_container() {
@@ -399,7 +400,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
             } else {
                 1
             });
-            let h = if node.is_container() {
+            let h = if keep_tree || node.is_container() {
                 Some(VH::from_tree_node(tid, cur))
             } else {
                 tv.decode_scalar_inline(node)
@@ -472,8 +473,11 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         if self.path_active() && !self.check_path_target(target, target_prov) {
             return Ok(Some(self.throw_invalid_path_field(imm32, kb, target)?));
         }
-        let sq_mode = self.prog.dialect == crate::ir::EvalDialect::Sq;
-        let val_opt = self.lookup_obj_field_fast(target, kb, missing, sq_mode);
+        let preserve_tree = self.prog.dialect == crate::ir::EvalDialect::Sq
+            || target
+                .as_tree_node()
+                .is_some_and(|(tid, _)| self.store.tape_facts(tid).is_some());
+        let val_opt = self.lookup_obj_field_fast(target, kb, missing, preserve_tree);
         let Some(v) = val_opt else {
             if opt {
                 if missing == VH::ABSENT {

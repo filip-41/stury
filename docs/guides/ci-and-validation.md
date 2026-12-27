@@ -173,7 +173,7 @@ VCS directories (`.git`, `.hg`, `.svn`, `.jj`) and embedded `.dbsty/` databases 
 | `--include PAT` | Alias for adding a positive `--glob` pattern |
 | `--exclude PAT` | Add a negated glob pattern (prepends `!` if missing) |
 | `--no-ignore` | Disable `.gitignore`, `.ignore`, and `.sturyignore` filtering |
-| `--hidden` | Parsed alongside `files.hidden` in `stury.toml` (note: non-VCS dotfiles such as `.env` are currently walked by default; VCS directories stay skipped) |
+| `--hidden` | Include hidden dotfiles and dotdirectories (such as `.env` or `.github/`); VCS directories (`.git`, `.hg`, `.svn`, `.jj`) remain skipped |
 | `--files-from FILE` | Read input paths from `FILE` (or `-` for stdin; accepts newline- or NUL-delimited lists) |
 
 ## Adopting checks gradually with baselines
@@ -397,7 +397,8 @@ repos:
 Available hook IDs:
 
 - `stury-check`: runs `stury check` (automatically applies `[[rules]]` in `stury.toml`).
-- `stury-fmt-check` / `stury-fmt`: runs `stury fmt --check` (to rewrite in place instead of checking, override `entry: stury fmt -i` in your hook config).
+- `stury-fmt`: runs `stury fmt -i` to rewrite files in place.
+- `stury-fmt-check`: runs `stury fmt --check` for read-only formatting checks.
 - `stury-schema`: runs `stury check` (pass `--schema PATH` in `args` or configure `[[rules]]`).
 - `stury-edit-check`: runs `stury edit --check` (pass an edit filter or `-f` script in `args`).
 

@@ -37,7 +37,9 @@ pub(crate) const fn to_duplicates(p: CliDupsPolicy) -> Duplicates {
 }
 
 #[inline]
-fn to_yaml_dup_policy(p: CliDupsPolicy) -> stury::formats::yaml::cst::DuplicateKeyPolicy {
+pub(crate) fn to_yaml_dup_policy(
+    p: CliDupsPolicy,
+) -> stury::formats::yaml::cst::DuplicateKeyPolicy {
     use stury::formats::yaml::cst::DuplicateKeyPolicy as YD;
     match p {
         CliDupsPolicy::Default | CliDupsPolicy::Last => YD::Last,

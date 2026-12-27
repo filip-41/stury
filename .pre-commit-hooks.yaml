@@ -12,8 +12,8 @@
 
 - id: stury-fmt
   name: Format structured data with stury
-  description: Verify canonical formatting of structured data files with stury fmt --check (override entry to 'stury fmt -i' to rewrite in place).
-  entry: stury fmt --check
+  description: Format structured data files in place with stury fmt -i (use stury-fmt-check for read-only CI checks).
+  entry: stury fmt -i
   language: rust
   types: [file]
   files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
@@ -54,8 +54,8 @@
 
 - id: stury-fmt-system
   name: Format structured data with stury (system)
-  description: Verify canonical formatting of structured data files using a pre-installed stury binary (override entry to 'stury fmt -i' to rewrite in place).
-  entry: stury fmt --check
+  description: Format structured data files in place using a pre-installed stury binary (use stury-fmt-check-system for read-only CI checks).
+  entry: stury fmt -i
   language: system
   types: [file]
   files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'

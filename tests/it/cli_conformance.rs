@@ -6813,3 +6813,57 @@ fn cli_merge_git_refuses_compressed_ours_file() {
         "compressed ours file must remain untouched"
     );
 }
+
+#[test]
+fn cli_jq_reads_comments_tags_and_xml_attrs() {
+    let dir = TempDir::new("jq_facts");
+    let yaml = dir.write(
+        "cfg.yaml",
+        b"# top\nhost: api.internal # primary\nsecret: !vault ENC_123\nitems:\n  - a # first\n  - b # second\n",
+    );
+    let toml = dir.write(
+        "srv.toml",
+        b"[server]\n# bind host\nhost = \"127.0.0.1\" # loopback\n",
+    );
+    let xml = dir.write(
+        "book.xml",
+        br#"<catalog><book id="42"><title>Stury</title></book></catalog>"#,
+    );
+
+    let y = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "{note: .host.@comment_inline[0], tag: .secret.@tag, notes: [.items[] | .@comment_inline[0]]}",
+            yaml.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&y), 0, "yaml stderr: {}", stderr_str(&y));
+    assert_eq!(
+        stdout_str(&y).trim(),
+        r##"{"note":"# primary","tag":"!vault","notes":["# first","# second"]}"##
+    );
+
+    let t = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "{head: .server.host.@comment[0], inline: .server.host.@comment_inline[0]}",
+            toml.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&t), 0, "toml stderr: {}", stderr_str(&t));
+    assert_eq!(
+        stdout_str(&t).trim(),
+        r##"{"head":"# bind host","inline":"# loopback"}"##
+    );
+
+    let x = run_cli(
+        &["--jq", "-r", ".catalog.book.&id", xml.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&x), 0, "xml stderr: {}", stderr_str(&x));
+    assert_eq!(stdout_str(&x).trim(), "42");
+}

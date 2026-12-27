@@ -257,7 +257,11 @@ pub(super) fn iter_handle_elem(
                 _ => return None,
             }
         };
-        let elem = store.tree_node_to_handle(tid, vidx);
+        let elem = if store.tape_facts(tid).is_some() {
+            VH::from_tree_node(tid, vidx)
+        } else {
+            store.tree_node_to_handle(tid, vidx)
+        };
         let path_step = rec.then(|| {
             if is_obj {
                 store.tree_node_to_handle(tid, kidx)
