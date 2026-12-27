@@ -272,42 +272,42 @@ Highlights from the tracked 85-case [`bench/`](bench/README.md) suite (`Apple M5
 
 | Workload | `stury` | Peer tools | Speedup |
 | --- | ---: | --- | ---: |
-| JSON filter & count (`logs.json`) | **3.04 ms** | `jaq` 13.14 ms · `jq` 18.04 ms · `yq` 47.39 ms | **4.32×–15.57×** |
-| NDJSON filter & sum (20k rows) | **2.92 ms** (`--sql`) · **16.79 ms** (`--jq`) | `jaq -n` 20.45 ms · `jq -n` 29.11 ms · `duckdb` 37.81 ms · `mlr` 78.75 ms | **6.99×–26.93×** (`--jq`: **1.22×–1.73×**) |
-| CSV `GROUP BY` sum (50k / 500k rows) | **3.85 / 7.29 ms** (`5.15 GB/s`) | `duckdb` 41.49 / 50.68 ms · `mlr` 32.68 / 222.65 ms | **6.96×–30.56×** |
-| Parquet `GROUP BY` sum (50k / 500k rows) | **2.37 / 3.06 ms** (`6.00 GB/s`) | `duckdb` 19.90 / 20.82 ms | **6.80×–8.40×** |
-| Parquet Hash Join + `GROUP BY` (50k / 500k rows) | **4.69 / 6.97 ms** (`2.64 GB/s`) | `duckdb` 21.83 / 22.67 ms | **3.25×–4.65×** |
-| Nested Parquet query (`parquet_nested_query`) | **2.31 ms** | `duckdb` 19.01 ms | **8.23×** |
-| YAML query (`yq`) / TOML validate (`taplo`) | **2.22 / 2.01 ms** | `yq` 13.97 ms · `taplo` 19.04 ms | **6.29× / 9.48×** |
-| XML XPath / HTML CSS | **2.40 / 3.39 ms** | `xmllint` 5.14 ms · `xmlstarlet` 6.01 ms · `htmlq` 13.84 ms | **2.14×–4.08×** |
-| Regex 5xx log filter (35k lines) | **2.18 ms** (`1.52 GB/s`, `4.1 MiB` RSS) | `rg` (`ripgrep 15.2.0`) 3.23 ms (`5.5 MiB` RSS) | **1.48×** |
-| Lossless edit (YAML / JSON) | **2.08 / 1.57 ms** | `yq` 10.79 ms · `jq` 3.55 ms | **5.19× / 2.27×** |
-| Embedded DB SQL sum (5k rows) | **1.90 ms** | `sqlite3` 3.49 ms | **1.84×** |
+| JSON filter & count (`logs.json`) | **3.20 ms** | `jaq` 14.13 ms · `jq` 18.62 ms · `yq` 48.24 ms | **4.42×–15.08×** |
+| NDJSON filter & sum (20k rows) | **3.12 ms** (`--sql`) · **17.14 ms** (`--jq`) | `jaq -n` 21.31 ms · `jq -n` 30.23 ms · `duckdb` 39.60 ms · `mlr` 81.22 ms | **6.82×–26.00×** (`--jq`: **1.24×–1.76×**) |
+| CSV `GROUP BY` sum (50k / 500k rows) | **4.17 / 7.19 ms** (`5.22 GB/s`) | `duckdb` 43.53 / 52.83 ms · `mlr` 33.18 / 227.37 ms | **7.34×–31.61×** |
+| Parquet `GROUP BY` sum (50k / 500k rows) | **2.51 / 3.51 ms** (`5.23 GB/s`) | `duckdb` 21.27 / 22.92 ms | **6.53×–8.47×** |
+| Parquet Hash Join + `GROUP BY` (50k / 500k rows) | **2.91 / 4.23 ms** (`4.35 GB/s`) | `duckdb` 23.08 / 23.83 ms | **5.64×–7.92×** |
+| Nested Parquet query (`parquet_nested_query`) | **2.69 ms** | `duckdb` 21.04 ms | **7.83×** |
+| YAML query (`yq`) / TOML validate (`taplo`) | **2.38 / 2.10 ms** | `yq` 15.11 ms · `taplo` 19.62 ms | **6.35× / 9.33×** |
+| XML XPath / HTML CSS | **2.56 / 3.68 ms** | `xmllint` 5.50 ms · `xmlstarlet` 6.19 ms · `htmlq` 14.48 ms | **2.15×–3.93×** |
+| Regex 5xx log filter (35k lines) | **2.15 ms** (`1.54 GB/s`, `4.1 MiB` RSS) | `rg` (`ripgrep 15.2.0`) 3.13 ms (`5.5 MiB` RSS) | **1.45×** |
+| Lossless edit (YAML / JSON) | **2.25 / 1.61 ms** | `yq` 11.37 ms · `jq` 3.82 ms | **5.06× / 2.37×** |
+| Embedded DB SQL sum (5k rows) | **2.01 ms** | `sqlite3` 3.44 ms | **1.71×** |
 
 ### Library highlights (`stury-bench lib`, in-process with hardware instruction counters)
 
 | Workload | `stury` | Peer crates / C libraries | Speedup |
 | --- | ---: | --- | ---: |
-| JSON validate (`logs`, `twitter`, `citm`, `canada`) | **4.13–11.09 GB/s** | `yyjson 0.13.0` 2.21–5.30 GB/s · `simd-json 0.19` 1.30–3.77 GB/s · `serde_json` 1.14–2.61 GB/s · `sonic-rs` 1.03–2.93 GB/s | **1.53×–8.55×** |
-| JSON DOM build (`logs`, `twitter`, `citm`, `canada`) | **3.67–8.82 GB/s** | `yyjson 0.13.0` 2.21–5.35 GB/s · `simd-json 0.19` 1.29–3.78 GB/s · `sonic-rs` 1.98–3.73 GB/s · `serde_json` 0.33–1.03 GB/s | **1.40×–11.46×** |
-| Typed decode (`SturyDecode` JSON / `SturyModel` YAML) | **1.26 ms / 646 µs** | `sonic-rs` 1.66 ms · `serde_json` 2.34 ms · `serde_yaml_ng` 2.61 ms | **1.31×–4.04×** |
-| CSV / TSV 50k scan (1-col projection) | **967 / 957 µs** (`3.78–3.82 GB/s`) | `csv` crate 3.16 / 2.99 ms | **3.12×–3.27×** |
-| Arrow IPC / Parquet 50k read | **157.8 µs (`25.90 GB/s`) / 1.10 ms** | `arrow-ipc` 290.0 µs · `parquet-rs` 2.53 ms | **1.84× / 2.31×** |
-| Nested Parquet 10k read / write | **225.7 µs / 1.50 ms** | `parquet-rs` 642.6 µs / 1.65 ms | **2.85× / 1.10×** |
-| `.sty` write / selective prune (50k rows) | **3.07 ms (`927.6 KiB`) / 42.5 µs** | `stury-parquet` 3.01 ms (`1,757.6 KiB`) · `parquet-rs` prune 456.2 µs | **1.9× smaller / 10.73× prune** |
-| YAML / TOML / XML / CBOR / MsgPack *(lazy tape; see caveats)* | **141.7–472.1 µs** | `saphyr` 13.90× · `serde_yaml_ng` 17.23× · `toml` 17.67× · `quick-xml` 2.27× · `roxmltree` 3.10× · `ciborium` 9.90× · `rmp-serde` 7.52× | **2.27×–17.67×** |
-| Streaming HTML5 rewrite (`html_rewrite_stream_500`) | **335.5 µs** (`252.1 MB/s`) | `lol_html` 417.9 µs | **1.25×** |
-| Excel XLSX / ODS 4,000-row read | **1.55 / 4.24 ms** | `calamine` 7.29 / 7.06 ms | **4.71× / 1.66×** |
-| `~peg` extract / JSON Schema (Tier 1, 2, Draft-06) | **2.81 ms / 823–1,100 µs** | `regex` 7.94 ms · `jsonschema` 1.67–2.00 ms · `boon` 2.59–2.92 ms | **1.60×–3.14×** |
-| `.dbsty/` *(Experimental)* batch insert / SQL / BM25F | **2.19 ms / 50.9 µs / 31.2 µs** | `sqlite3-wal` 3.36 ms / 92.7 µs · `sqlite3-fts5` 79.1 µs | **1.53×–2.53×** |
+| JSON validate (`logs`, `twitter`, `citm`, `canada`) | **3.87–10.52 GB/s** | `yyjson 0.13.0` 2.09–4.88 GB/s · `simd-json 0.19` 1.23–3.56 GB/s · `serde_json` 1.05–2.42 GB/s · `sonic-rs` 0.93–2.64 GB/s | **1.49×–8.57×** |
+| JSON DOM build (`logs`, `twitter`, `citm`, `canada`) | **3.48–8.30 GB/s** | `yyjson 0.13.0` 2.07–4.94 GB/s · `simd-json 0.19` 1.23–3.57 GB/s · `sonic-rs` 1.89–3.51 GB/s · `serde_json` 0.31–0.96 GB/s | **1.39×–11.61×** |
+| Typed decode (`SturyDecode` JSON / `SturyModel` YAML) | **1.35 ms / 673.1 µs** | `sonic-rs` 1.76 ms · `serde_json` 2.50 ms · `serde_yaml_ng` 2.84 ms | **1.30×–4.21×** |
+| NDJSON 20k validate / CSV & TSV 50k scan (pool) | **114.4 µs (`23.77 GB/s`) / 661.8 & 639.3 µs** | `serde_json` 3.33 ms · `csv` crate 3.16 / 3.19 ms | **4.78×–29.11×** |
+| Arrow IPC / Parquet 50k read | **165.0 µs (`24.77 GB/s`) / 1.24 ms** | `arrow-ipc 60` 310.1 µs · `parquet-rs 60` 2.49 ms | **1.88× / 2.01×** |
+| Nested Parquet 10k read / write | **245.9 µs / 348.2 µs** | `parquet-rs 60` 579.7 µs / 1.16 ms | **2.36× / 3.33×** |
+| `.sty` write / selective prune (50k rows) | **3.29 ms (`927.6 KiB`) / 46.9 µs** | `stury-parquet` 2.27 ms (`1,757.6 KiB`) · `parquet-rs 60` prune 468.7 µs | **1.9× smaller / 10.00× prune** |
+| YAML / TOML / XML / CBOR / MsgPack *(lazy tape; see caveats)* | **148.5–512.8 µs** | `saphyr` 14.15× · `serde_yaml_ng` 18.05× · `toml` 18.15× · `quick-xml` 2.39× · `roxmltree` 3.01× · `ciborium` 9.40× · `rmp-serde` 7.65× | **2.39×–18.15×** |
+| Streaming HTML5 rewrite (`html_rewrite_stream_500`) | **370.7 µs** (`228.2 MB/s`) | `lol_html` 454.4 µs | **1.23×** |
+| Excel XLSX / ODS 4,000-row read | **1.62 / 4.65 ms** | `calamine 0.41` 6.15 / 6.98 ms | **3.80× / 1.50×** |
+| `~peg` extract / JSON Schema (Tier 1, 2, Draft-06) | **3.00 ms / 865–1,170 µs** | `regex` 8.44 ms · `jsonschema` 1.74–2.14 ms · `boon` 2.76–3.03 ms | **1.62×–3.19×** |
+| `.dbsty/` *(Experimental)* insert / 1k PK lookup / SQL / BM25F | **2.26 ms / 28.2 µs / 55.8 µs / 29.7 µs** | `sqlite3-wal` 3.47 ms / 113.4 µs / 90.6 µs · `sqlite3-fts5` 78.3 µs | **1.54×–4.03×** |
 
 ### Where other tools are faster
 
-- **Large string-key joins and heavy OLAP (`duckdb`):** `stury` leads by 3.25×–6.96× at 500k rows and stays ahead at 10M rows on Parquet `GROUP BY` (`8.8 ms` vs `31.0 ms`, 3.51×) and 500k×10M integer-key joins (`30.0 ms` vs `47.4 ms`, 1.58×) with 2.5×–3.9× lower RSS. On large string-key Parquet joins (`pq_join_dim6_10m`), DuckDB probes Parquet dictionary codes directly while `stury` hashes strings per probe row, so DuckDB overtakes `stury` around ~6M rows (`34.8 ms` vs `44.6 ms` at 10M, 1.28× DuckDB).
-- **Eager mutable DOMs (`yyjson`, `simd-json`, `saphyr`, `toml`, `ciborium`, `rmp-serde`):** `stury`'s `TreeTape` stores validated byte spans and decodes floats and escaped strings on demand. That accounts for part of its speed edge on `dom_build_*`, `validate_*`, YAML, TOML, CBOR, and MessagePack parse lanes. Eager typed decoding still wins apples-to-apples (`#[derive(SturyModel)]` 4.04× vs `serde_yaml_ng`; `#[derive(SturyDecode)]` 1.31× vs `sonic-rs`), while callers who need every number parsed and every string unescaped into a mutable DOM up front (or already own a mutable buffer for `simd-json`) can avoid per-read decode overhead with `yyjson` or `simd-json`.
-- **Generic `serde::Deserialize` (`sonic-rs` vs `stury-serde-bridge`):** `#[derive(SturyDecode)]` beats `sonic-rs` (`1.26 ms` vs `1.66 ms`, 1.31×), while going through the opt-in `serde` bridge (`1.70 ms`) trails `sonic-rs` by ~2.4%. Prefer `#[derive(SturyDecode)]` when typed decode throughput is hot.
-- **Linux ARM64 log regex and recursive directory grep (`rg`):** `stury` leads `rg` on M5 Max, Linux x86-64 (`1.68 ms` / `7.4 MiB` vs `1.89 ms` / `9.4 MiB`, 1.12×), macOS CI, and Windows (5.04×). On Linux ARM64 CI, `rg` edges ahead (`1.69 ms` vs `1.79 ms`, 0.94×, while `stury` uses `6.0 MiB` vs `8.7 MiB` RSS), and `rg` is built specifically for recursive directory plain-text search.
-- **Concurrent multi-writer OLTP (`sqlite`, PostgreSQL):** `.dbsty/` is a single-writer local filestore for analytics, batch ingest, and embedded search. Use SQLite or PostgreSQL for concurrent multi-writer OLTP workloads.
+- **Heavy multi-table OLAP and out-of-core analytics (`duckdb`):** `stury` leads DuckDB by 5.64×–7.34× at 500k rows and 1.56×–5.69× across tested 2M–10M single-join/aggregation workloads (including 10M dictionary-encoded string joins at `10.8 ms` vs `32.3 ms`, 3.01×, and 500k×10M plain string joins at `45.5 ms` vs `71.1 ms`, 1.56×) with lower RSS. DuckDB remains purpose-built for complex multi-way join plans over tens of millions of rows, multi-GB out-of-core pipelines, and rich SQL catalog/extension ecosystems.
+- **Eager mutable DOMs (`yyjson`, `simd-json`, `saphyr`, `toml`, `ciborium`, `rmp-serde`):** `stury`'s `TreeTape` stores validated byte spans and decodes floats and escaped strings on demand. That accounts for part of its speed edge on `dom_build_*`, `validate_*`, YAML, TOML, CBOR, and MessagePack parse lanes. Eager typed decoding still wins apples-to-apples (`#[derive(SturyModel)]` 4.21× vs `serde_yaml_ng`; `#[derive(SturyDecode)]` 1.30× vs `sonic-rs`), while callers who need every number parsed and every string unescaped into a mutable DOM up front (or already own a mutable buffer for `simd-json`) can avoid per-read decode overhead with `yyjson` or `simd-json`.
+- **Generic `serde::Deserialize` (`sonic-rs` vs `stury-serde-bridge`):** `#[derive(SturyDecode)]` beats `sonic-rs` (`1.35 ms` vs `1.76 ms`, 1.30×), while going through the opt-in `serde` bridge (`1.81 ms`) trails `sonic-rs` by ~2.8%. Prefer `#[derive(SturyDecode)]` when typed decode throughput is hot.
+- **Windows full-schema `parquet_read_50k` (`parquet-rs 60`) and CI log regex (`rg`):** On Windows CI, `parquet-rs 60` edges ahead on `parquet_read_50k` (`2.86 ms` vs `2.94 ms`, 0.97×; `stury` leads 1.22×–2.03× on Linux, macOS, and M5 Max). On `log_5xx_regex_count`, `stury` leads `rg` on M5 Max (1.45×), Linux x86-64 CI (1.11×, lower RSS), and Windows CI (5.04×), while `rg` edges ahead on Linux ARM64 CI (0.94×, `6.0 MiB` vs `8.7 MiB` RSS) and virtualized macOS CI (0.75×), and `rg` is built specifically for recursive directory plain-text search.
+- **Concurrent multi-writer OLTP (`sqlite`, PostgreSQL):** `.dbsty/` is a single-writer local filestore for analytics, batch ingest, point lookups (`4.03×` vs single-tx `sqlite3-wal`), and embedded search. Use SQLite or PostgreSQL for concurrent multi-writer OLTP workloads.
 
 See [docs/benchmarks.md](docs/benchmarks.md) for all 85 cases, M5 Max instruction counts, 2M–10M DuckDB scaling numbers, and 4-platform CI scorecards (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`). Multi-platform peer runs live in [bench-peer.yml](.github/workflows/bench-peer.yml).
 

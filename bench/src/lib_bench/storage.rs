@@ -395,6 +395,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     let bench_dir = temp_bench_dir("dbsty_vs_sqlite");
     let dbsty_path = bench_dir.join("bench.dbsty");
     let sqlite_path = bench_dir.join("bench.sqlite");
+    let sqlite_ver = format!("{}-bundled", rusqlite::version());
 
     let doc_cols = || {
         vec![
@@ -475,7 +476,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let ins_sq = bench_dir.join("ins.sqlite");
         entries.push(measure_lib(
             "sqlite3-wal",
-            Some("3.46-bundled"),
+            Some(sqlite_ver.as_str()),
             seed_len,
             insert_cfg,
             || {
@@ -599,7 +600,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         }));
         entries.push(measure_lib(
             "sqlite3-wal",
-            Some("3.46-bundled"),
+            Some(sqlite_ver.as_str()),
             0,
             cfg,
             || {
@@ -661,7 +662,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         ));
         entries.push(measure_lib(
             "sqlite3-wal",
-            Some("3.46-bundled"),
+            Some(sqlite_ver.as_str()),
             seed_len,
             cfg,
             || {
@@ -707,7 +708,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         ));
         entries.push(measure_lib(
             "sqlite3-fts5",
-            Some("3.46-bundled"),
+            Some(sqlite_ver.as_str()),
             seed_len,
             cfg,
             || {
