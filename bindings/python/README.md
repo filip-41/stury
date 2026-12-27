@@ -1,6 +1,6 @@
 # stury for Python
 
-Free-threaded (`abi3-py39`, `cp313t`, `cp314t`) PyO3 bindings for [`stury`](https://github.com/filip-41/stury): multi-format querying, lossless config editing, schema validation, experimental `.dbsty/` storage, and zero-copy Apache Arrow PyCapsule interop.
+Free-threaded (`abi3-py39`, `cp314t`) PyO3 bindings for [`stury`](https://github.com/filip-41/stury): multi-format querying, lossless config editing, schema validation, experimental `.dbsty/` storage, and zero-copy Apache Arrow PyCapsule interop.
 
 - **No runtime dependencies:** Arrow interop implements the [Arrow PyCapsule Interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html) (`__arrow_c_stream__`, `__arrow_c_array__`, `__arrow_c_schema__`), so `stury` works directly with PyArrow, Polars, DuckDB, and Pandas without requiring `pyarrow` to be installed.
 - **20+ formats:** JSON, JSONC, JSON5, NDJSON, YAML, TOML, XML, HTML, CSV/TSV, Parquet, Arrow IPC, CBOR, MessagePack, INI, `.env`, HCL2, `.properties`, Lua, XLSX, ODS, and `.sty`.

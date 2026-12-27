@@ -25,7 +25,7 @@ maturin develop --release --manifest-path bindings/python/Cargo.toml
 
 Because Polars, DuckDB, PyArrow, and Pandas consume those capsules directly from memory, you can pass a `stury` stream into Polars or DuckDB without installing `pyarrow`.
 
-The extension module is built for both standard CPython (3.9+ `abi3` wheels) and free-threaded CPython (`3.13t` / `3.14t`, with `gil_used = false`). Long-running Rust calls release the GIL so worker threads scale across cores, and poll Python signals every 50 ms so `Ctrl-C` interrupts queries cleanly with `KeyboardInterrupt`.
+The extension module is built for both standard CPython (3.9+ `abi3` wheels) and free-threaded CPython (`3.14t`, with `gil_used = false`). Long-running Rust calls release the GIL so worker threads scale across cores, and poll Python signals every 50 ms so `Ctrl-C` interrupts queries cleanly with `KeyboardInterrupt`.
 
 ## Querying data: Python objects vs zero-copy Arrow streams
 
