@@ -4,6 +4,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and package (e.g. v0.6.0); leave empty to run dry-run on the dispatched ref"
+        default: ""
 
 permissions:
   contents: read
@@ -19,14 +23,28 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
     outputs:
       ci: ${{ steps.find.outputs.ci }}
+      ref: ${{ steps.find.outputs.ref }}
+      version: ${{ steps.find.outputs.version }}
     steps:
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" --jq '.workflow_runs[].id')
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            version="${INPUT_TAG#refs/tags/}"
+            ref="refs/tags/${version}"
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/${version}" --jq '.sha')
+          else
+            ref="$GITHUB_REF"
+            version="$GITHUB_REF_NAME"
+            sha="$GITHUB_SHA"
+          fi
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=${sha}&branch=main&event=push&status=success" --jq '.workflow_runs[].id')
           ci=none
           for id in $runs; do
             counts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '"\(.jobs | length) \([.jobs[] | select(.conclusion != "success")] | length)"')
@@ -35,6 +53,8 @@ jobs:
             if [ "${total:-0}" -gt 0 ] && [ "$short" = 0 ]; then ci=$id; break; fi
           done
           echo "ci=$ci" | tee -a "$GITHUB_OUTPUT"
+          echo "ref=$ref" | tee -a "$GITHUB_OUTPUT"
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
 
   gate:
     needs: passed
@@ -91,13 +111,15 @@ jobs:
       run:
         shell: bash
     env:
-      VERSION: ${{ github.ref_name }}
+      VERSION: ${{ needs.passed.outputs.version }}
       TARGET: ${{ matrix.target }}
       IS_MUSL: ${{ matrix.musl }}
       ENABLE_PGO: ${{ matrix.pgo }}
       EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.passed.outputs.ref }}
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
@@ -373,9 +395,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      VERSION: ${{ github.ref_name }}
+      VERSION: ${{ needs.passed.outputs.version }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.passed.outputs.ref }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -430,6 +454,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.passed.outputs.ref }}
       - name: Check bindings/python manifest
         id: check-py
         shell: bash
@@ -556,6 +582,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.passed.outputs.ref }}
       - name: Check bindings/python manifest
         id: check-py
         run: |
@@ -594,7 +622,7 @@ jobs:
           path: wheels-pyodide/
 
   release:
-    needs: [build-cli, build-wasm, build-python, build-pyodide]
+    needs: [passed, build-cli, build-wasm, build-python, build-pyodide]
     if: ${{ !cancelled() && needs.build-cli.result == 'success' && needs.build-wasm.result == 'success' && needs.build-python.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -603,10 +631,12 @@ jobs:
       id-token: write
       attestations: write
     env:
-      VERSION: ${{ github.ref_name }}
+      VERSION: ${{ needs.passed.outputs.version }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.passed.outputs.ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
@@ -663,7 +693,7 @@ jobs:
             dist/*.wasm
             dist/*.whl
       - name: Create draft GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(needs.passed.outputs.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           ver="${VERSION#v}"
