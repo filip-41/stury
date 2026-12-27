@@ -517,6 +517,30 @@ impl EditSession {
         path::resolve_target_with_driver(&mut self.tree, driver, target, path::ResolveMode::Read)
     }
 
+    /// Resolves `target` for a mutating edit, unsharing YAML aliases/merge keys when
+    /// `edit_anchors` is enabled (or returning [`EditError::AliasUnshare`] otherwise).
+    pub(crate) fn resolve_for_edit(
+        &mut self,
+        target: EditTarget<'_>,
+    ) -> Result<ChildId, EditError> {
+        #[cfg(feature = "fmt-html")]
+        if let Some(ref hs) = self.html {
+            return html_resolve_child_id(&hs.editor, target);
+        }
+        self.with_unshare_rollback(|s| {
+            let driver = s.driver.ok_or(EditError::InvalidTarget)?;
+            path::resolve_target_with_driver(
+                &mut s.tree,
+                driver,
+                target,
+                path::ResolveMode::Mutate {
+                    allow_unshare: s.edit_anchors,
+                    unshared: &mut s.pending_unshared,
+                },
+            )
+        })
+    }
+
     /// Projects a [`TreeTape`], optional [`TreeFacts`], and [`TapeProvenance`] map from the live CST.
     pub fn project_tape(
         &self,

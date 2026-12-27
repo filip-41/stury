@@ -338,9 +338,15 @@ impl<'a> Binder<'a> {
             }
             ExprKind::Call { name, args, .. } => {
                 let bi = BuiltinId::from_name(name).ok_or_else(|| {
-                    let msg = match crate::lang::did_you_mean(name, SQL_FUNC_NAMES.split(' ')) {
-                        Some(s) => format!("unknown SQL function '{name}'; did you mean '{s}'?"),
-                        None => format!("unknown SQL function '{name}'"),
+                    let msg = if name.eq_ignore_ascii_case("unnest") {
+                        format!(
+                            "unknown SQL function '{name}' in SELECT expression (hint: UNNEST is a FROM/JOIN table function in stury SQL — write 'SELECT u.x FROM _ CROSS JOIN UNNEST(_.items) AS u(x)', or use '--sq' / '--jq -c \".items[]\"')"
+                        )
+                    } else {
+                        match crate::lang::did_you_mean(name, SQL_FUNC_NAMES.split(' ')) {
+                            Some(s) => format!("unknown SQL function '{name}'; did you mean '{s}'?"),
+                            None => format!("unknown SQL function '{name}'"),
+                        }
                     };
                     sem(expr.offset, msg)
                 })?;

@@ -35,7 +35,7 @@ use super::input::{
 use super::io::{
     FsModuleLoader as SqLoader, LazyExecutor, open_input_cli, read_text_file, resolve_library_paths,
 };
-use super::jq::ReusableVmStore;
+use super::jq::{CliLazyInputStream, DEFAULT_CLI_VM_MAX_MEM_BYTES, ReusableVmStore};
 use super::out::{OutWriter, compact_json_scalar};
 use super::render::SqValueSink;
 use super::report_ci::{CiFinding, CiLevel};
@@ -90,7 +90,15 @@ fn map_sq_err(o: &CliOptions, err: QueryError, src: &str) -> Res {
         ))),
         QueryError::Engine(EngineError::Io(IoError::BrokenPipe)) => Ok(RunExit::BrokenPipe),
         ref e if cancel::is_query_cancelled(e) => Err(cancel::cancelled_error()),
-        other => Err(E::rt(other)),
+        other => {
+            let mut cli_err = E::rt(other);
+            if cli_err.message.contains("memory limit exceeded") {
+                cli_err = cli_err.with_hint(
+                    "pass --max-memory <bytes> to raise the VM memory cap (or --max-memory 0 for unlimited)",
+                );
+            }
+            Err(cli_err)
+        }
     }
 }
 
@@ -122,9 +130,7 @@ fn sq_ro<'a>(
     if let Some(s) = o.max_steps {
         ro.max_steps = s;
     }
-    if let Some(m) = o.max_memory {
-        ro.max_mem_bytes = m;
-    }
+    ro.max_mem_bytes = o.max_memory.unwrap_or(DEFAULT_CLI_VM_MAX_MEM_BYTES);
     ro.clock = Some(ck);
     ro.cancel = Some(cancel::token());
     ro
@@ -272,6 +278,28 @@ impl SqSessionRunner {
         res
     }
 
+    fn eval_stream_inputs(
+        &mut self,
+        eng: &QueryEngine,
+        stream: &mut CliLazyInputStream<'_>,
+        ro: &SqRunOptions<'_>,
+        on_val: impl FnMut(ScalarValue) -> Result<(), QueryError>,
+    ) -> Result<u64, QueryError> {
+        let mut st = self.vm_store.take_prepared(&mut self.sess);
+        let res = eng.eval_sq_stream_with_inputs(
+            &mut self.sess,
+            ValueHandle::NULL,
+            stream,
+            &mut st,
+            &mut *self.host,
+            ro,
+            on_val,
+        );
+        let consumed = self.sess.inputs_consumed() as u64;
+        self.vm_store.put(st);
+        res.map(|()| consumed)
+    }
+
     fn eval_tape(
         &mut self,
         eng: &QueryEngine,
@@ -372,11 +400,15 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             .map(|x| x.values)
     };
     let bc = prep.c.bytecode.as_ref();
-    let uses_in = bc.is_some_and(|p| {
+    let inputs_uses = bc.map_or(0usize, |p| {
         p.code
             .iter()
-            .any(|i| p.builtin_name(*i) == Some("__sq_inputs"))
+            .filter(|i| p.builtin_name(**i) == Some("__sq_inputs"))
+            .count()
     });
+    let uses_in = inputs_uses > 0;
+    let uses_load_input =
+        bc.is_some_and(|p| p.code.iter().any(|i| i.op == stury::ir::Op::LoadInput));
     let iters = bc.is_some_and(|p| {
         p.code.windows(2).any(|w| {
             w[0].op == stury::ir::Op::LoadInput && p.builtin_name(w[1]) == Some("__sq_iter_arr")
@@ -388,15 +420,56 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             return Ok(ex);
         }
     } else if uses_in && !(o.raw_input && o.slurp) {
-        let all = collect_inputs(o, &prep.exec, prep.pt.as_ref(), cfg)?;
-        docs = all.len() as u64;
-        if let Some(ex) = emit_v(eval_sc(
-            &mut sq_runner,
-            ScalarValue::List(all.clone()),
-            &all,
-            &ro,
-        ))? {
-            return Ok(ex);
+        if inputs_uses == 1
+            && !uses_load_input
+            && let Some(rn) = sq_runner.as_mut()
+        {
+            let mut stream = CliLazyInputStream::new(o, &prep.exec, cfg)?;
+            let mut stream_ro = ro.clone();
+            if o.max_steps.is_none() {
+                stream_ro.max_steps = stream_ro.max_steps.max(1_000_000_000);
+            }
+            let mut stop_exit: Option<RunExit> = None;
+            let mut io_err: Option<E> = None;
+            let res = rn.eval_stream_inputs(&prep.eng, &mut stream, &stream_ro, |sv| {
+                match sink.emit_values(&[sv], &mut out, &mut em, &mut tr) {
+                    Ok(()) => Ok(()),
+                    Err(we) => {
+                        match map_write_err(we) {
+                            Ok(ex) => stop_exit = Some(ex),
+                            Err(ce) => io_err = Some(ce),
+                        }
+                        Err(QueryError::SqRuntime(String::from("sq output stop")))
+                    }
+                }
+            });
+            stream.finish_quarantine()?;
+            if let Some(ex) = stop_exit {
+                return Ok(ex);
+            }
+            if let Some(ce) = io_err {
+                return Err(ce);
+            }
+            match res {
+                Ok(n) => docs = n,
+                Err(e) => {
+                    if let Some(fe) = stream.take_fatal_err() {
+                        return Err(fe);
+                    }
+                    return map_sq_err(o, e, &flt);
+                }
+            }
+        } else {
+            let all = collect_inputs(o, &prep.exec, prep.pt.as_ref(), cfg)?;
+            docs = all.len() as u64;
+            if let Some(ex) = emit_v(eval_sc(
+                &mut sq_runner,
+                ScalarValue::List(all.clone()),
+                &all,
+                &ro,
+            ))? {
+                return Ok(ex);
+            }
         }
     } else if let Some(ex) =
         drive_inputs(o, &prep.exec, prep.pt.as_ref(), iters, cfg, |it, ctx| {
@@ -792,6 +865,12 @@ fn run_sq_edit_body(
         prep.paths.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     let (ex, docs, dirty) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
+        if matches!(fmt, F::Xlsx | F::Ods) {
+            return Err(E::usage(format!(
+                "stury: edit --sq is not supported on {} spreadsheets; use dot-path edits (e.g. stury edit '.A1 = \"x\"' {nm})",
+                fmt.name()
+            )));
+        }
         match prep.eng.update_compiled_doc_sq(
             &prep.c,
             raw,

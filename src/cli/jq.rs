@@ -12,13 +12,14 @@ use std::time::Instant;
 use stury::engine::EngineError;
 use stury::engine::auto::{CompiledRegex, RegexOptions, RegexScratch};
 use stury::engine::vm::{
-    JqInputSource, JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle, VmConstWatermark, VmStore,
+    JqEvalErrorKind, JqInputSource, JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle,
+    VmConstWatermark, VmStore,
 };
 use stury::formats::json as fjson;
 use stury::host::{ByteRead, ByteWrite, InlineExecutor, IoError, MonotonicClock};
 use stury::ir::{BinaryOp, Op};
 use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
-use stury::model::columnar::ScalarValue;
+use stury::model::columnar::{BATCH_SIZE, DynMorselCursor, OwnedBatch, ScalarValue};
 use stury::model::facts::TreeFacts;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteError;
@@ -32,11 +33,11 @@ use super::cancel;
 use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_OK, EXIT_RUNTIME, auto_detect_hint, line_col};
 use super::input::{
-    DocCtx, Item, OptExit, ReadLineOutcome, Res, check_tape_node_cap, drive_inputs, emit_analyze,
-    existing_file_filter_hint, finish_out, for_each_doc, for_each_rs_stream, input_files, into_br,
-    is_table, jline_err, jopts, load_table, make_engine, map_write_err, read_bounded_line,
-    read_opts_from_cli, resolve_bindings, resolve_filter, scan_table_to_scalar_rows,
-    table_source_from_input,
+    DocCtx, Item, OptExit, ReadLineOutcome, Res, batch_row_struct, check_tape_node_cap,
+    drive_inputs, emit_analyze, existing_file_filter_hint, finish_out, for_each_doc,
+    for_each_rs_stream, input_files, into_br, is_table, jline_err, jopts, load_table, make_engine,
+    map_source_err, map_write_err, read_bounded_line, read_opts_from_cli, resolve_bindings,
+    resolve_filter, scan_table_to_scalar_rows, table_source_from_input,
 };
 use super::io::{
     ByteReadToStd, FsModuleLoader, InputSource, LazyExecutor, detect_format_from_path,
@@ -291,16 +292,18 @@ fn jq_uses_hooks(p: &stury::ir::JqProgram, vars: &BTreeMap<String, ScalarValue>)
     })
 }
 
+/// Default CLI VM heap memory cap (512 MiB) when `--max-memory` is not passed explicitly.
+/// Library `Default` stays at 64 MiB for tighter embedded anti-DoS defaults.
+pub(super) const DEFAULT_CLI_VM_MAX_MEM_BYTES: usize = 512 * 1024 * 1024;
+
 fn jq_cfg(o: &CliOptions) -> JqRunConfig {
     let mut c = JqRunConfig {
         exit_status: o.exit_status,
+        max_mem_bytes: o.max_memory.unwrap_or(DEFAULT_CLI_VM_MAX_MEM_BYTES),
         ..Default::default()
     };
     if let Some(s) = o.max_steps {
         c.max_steps = s;
-    }
-    if let Some(m) = o.max_memory {
-        c.max_mem_bytes = m;
     }
     c
 }
@@ -311,6 +314,36 @@ fn jq_cross_dialect_hint(o: &CliOptions, src: &str) -> Option<String> {
     }
     if o.explicit_lang {
         return None;
+    }
+    let t = src.trim();
+    if !o.files.is_empty()
+        && !t.is_empty()
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        const SUBS: &[&str] = &[
+            "check",
+            "validate",
+            "fmt",
+            "edit",
+            "diff",
+            "patch",
+            "merge",
+            "inspect",
+            "schema",
+            "db",
+            "config",
+            "completions",
+            "help",
+            "repl",
+            "serve",
+            "mcp",
+        ];
+        if let Some(sub) = stury::lang::did_you_mean(t, SUBS.iter().copied()) {
+            return Some(format!(
+                "did you mean the '{sub}' subcommand (e.g. stury {sub} {})?",
+                o.files[0]
+            ));
+        }
     }
     let t = src.trim_start();
     let b1_alpha = t.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic);
@@ -386,7 +419,13 @@ fn map_jq_out(o: &stury::ops::query::JqStreamOutcome, out: &mut OutWriter) -> Op
         if cancel::is_cancelled() {
             return Err(cancel::cancelled_error());
         }
-        return Err(E::with_code(e.exit_code as u8, format!("{e}")));
+        let mut cli_err = E::with_code(e.exit_code as u8, format!("{e}"));
+        if e.kind == JqEvalErrorKind::Memory || e.message.contains("memory limit exceeded") {
+            cli_err = cli_err.with_hint(
+                "pass --max-memory <bytes> to raise the VM memory cap (or --max-memory 0 for unlimited)",
+            );
+        }
+        return Err(cli_err);
     }
     Ok(None)
 }
@@ -654,6 +693,38 @@ impl LazyJsonState {
     }
 }
 
+struct LazyTableState {
+    cursor: Box<dyn DynMorselCursor<'static>>,
+    col_names: Vec<String>,
+    batch: OwnedBatch,
+    row_idx: usize,
+    name: String,
+    fidx: i64,
+    next_ln: i64,
+}
+
+impl LazyTableState {
+    fn next_row(&mut self, store: &mut VmStore<'_>) -> LazyStep {
+        while self.row_idx >= self.batch.len() {
+            match self.cursor.next_batch(&mut self.batch, cancel::token()) {
+                Ok(true) => self.row_idx = 0,
+                Ok(false) => return Ok(None),
+                Err(e) => return Err((map_source_err(&self.name, e), false)),
+            }
+        }
+        let sc = batch_row_struct(&self.batch, self.row_idx, &self.col_names);
+        self.row_idx += 1;
+        let ln = self.next_ln;
+        self.next_ln += 1;
+        Ok(Some((
+            store.from_scalar(&sc),
+            self.name.clone(),
+            self.fidx,
+            ln,
+        )))
+    }
+}
+
 enum LazyFileState {
     RawLines {
         reader: BufReader<ByteReadToStd<Box<dyn ByteRead>>>,
@@ -671,6 +742,7 @@ enum LazyFileState {
         po: fjson::ParseOptions,
     },
     Json(Box<LazyJsonState>),
+    Table(Box<LazyTableState>),
     Buffered {
         items: VecDeque<ScalarValue>,
         name: String,
@@ -754,9 +826,9 @@ fn step_lazy_ndjson(
     }
 }
 
-/// Pull-based CLI input stream backing jq `input` / `inputs` (including `reduce inputs` and
-/// `foreach inputs`) in O(1) memory for NDJSON, JSON, and raw-line streams.
-struct CliLazyInputStream<'a> {
+/// Pull-based CLI input stream backing jq & sq `input` / `inputs` in O(1) memory for NDJSON,
+/// JSON, raw-line, and tabular (CSV/TSV/Parquet/Arrow/STY/XLSX/ODS) streams.
+pub(super) struct CliLazyInputStream<'a> {
     o: &'a CliOptions,
     ex: &'a LazyExecutor,
     project_cfg: Option<&'a ProjectConfig>,
@@ -772,7 +844,7 @@ struct CliLazyInputStream<'a> {
 }
 
 impl<'a> CliLazyInputStream<'a> {
-    fn new(
+    pub(super) fn new(
         o: &'a CliOptions,
         ex: &'a LazyExecutor,
         project_cfg: Option<&'a ProjectConfig>,
@@ -811,11 +883,11 @@ impl<'a> CliLazyInputStream<'a> {
         (self.cur_name.clone(), self.cur_fidx, self.cur_ln)
     }
 
-    fn take_fatal_err(&mut self) -> Option<E> {
+    pub(super) fn take_fatal_err(&mut self) -> Option<E> {
         self.fatal_err.take()
     }
 
-    fn finish_quarantine(&mut self) -> Result<(), E> {
+    pub(super) fn finish_quarantine(&mut self) -> Result<(), E> {
         if let Some(mut g) = self.qg.take() {
             g.finish()?;
         }
@@ -944,9 +1016,36 @@ impl<'a> CliLazyInputStream<'a> {
             }
             f if is_table(f) => {
                 let tbl = table_source_from_input(src, f, &eff, self.qg.as_mut())?;
-                let mut rows = Vec::new();
-                scan_table_to_scalar_rows(tbl.as_ref(), self.ex.select(None), &name, &mut rows)?;
-                LazyFileState::buffered(VecDeque::from(rows), name, fidx)
+                let col_names: Vec<String> = tbl
+                    .table_schema()
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect();
+                let ms = tbl
+                    .open_source(None, &[], None, None, &InlineExecutor, cancel::token())
+                    .map_err(|e| E::rt_at(&name, e))?;
+                let schema = ms.schema().to_vec();
+                if let Some(cursor) = ms.into_cursor() {
+                    LazyFileState::Table(Box::new(LazyTableState {
+                        cursor,
+                        col_names,
+                        batch: OwnedBatch::new_with_schema(&schema, BATCH_SIZE),
+                        row_idx: 0,
+                        name,
+                        fidx,
+                        next_ln: 1,
+                    }))
+                } else {
+                    let mut rows = Vec::new();
+                    scan_table_to_scalar_rows(
+                        tbl.as_ref(),
+                        self.ex.select(None),
+                        &name,
+                        &mut rows,
+                    )?;
+                    LazyFileState::buffered(VecDeque::from(rows), name, fidx)
+                }
             }
             f => {
                 let raw =
@@ -1017,6 +1116,7 @@ impl JqInputSource for CliLazyInputStream<'_> {
                     po,
                 } => step_lazy_ndjson(reader, name, *fidx, ln, eff, *po, &mut self.qg, store),
                 LazyFileState::Json(st) => st.next_value(store),
+                LazyFileState::Table(st) => st.next_row(store),
                 LazyFileState::Buffered {
                     items,
                     name,

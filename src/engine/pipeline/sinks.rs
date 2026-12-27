@@ -127,6 +127,13 @@ impl<W: FormatBatchWriter, O: ByteWrite> WriterBatchSink<W, O> {
 }
 
 impl<W: FormatBatchWriter, O: ByteWrite> BatchSink for WriterBatchSink<W, O> {
+    fn set_output_meta(&mut self, names: &[alloc::string::String], schema: &[LogicalType]) {
+        if !self.started {
+            self.column_names = names.to_vec();
+            self.schema = schema.to_vec();
+        }
+    }
+
     fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
         if !self.started {
             let inferred: Vec<LogicalType> = batch

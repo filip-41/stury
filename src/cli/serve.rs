@@ -549,14 +549,38 @@ impl ServerState {
             None => QueryLang::Jq,
         };
         let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, true)?;
+        let mut custom_ns: Vec<(String, String)> = Vec::new();
+        if let Some(ns_val) = s_get(p, "xpath_ns") {
+            let SV::Struct(entries) = ns_val else {
+                return Err(OpError::invalid(
+                    "'xpath_ns' must be an object mapping prefix strings to namespace URIs",
+                ));
+            };
+            for (k, v) in entries {
+                let SV::Utf8(uri) = v else {
+                    return Err(OpError::invalid(format!(
+                        "'xpath_ns.{k}' must be a string URI"
+                    )));
+                };
+                custom_ns.push((k.as_ref().to_owned(), uri.clone()));
+            }
+        }
+        let eff_opts = if custom_ns.is_empty() {
+            None
+        } else {
+            let mut o = self.opts.clone();
+            o.xpath_ns.extend(custom_ns);
+            Some(o)
+        };
+        let opts_ref = eff_opts.as_ref().unwrap_or(&self.opts);
+        let cacheable = lang != QueryLang::Sql && eff_opts.is_none();
         let key = CacheKey::Query(lang as u8, filter.to_owned());
-        let (compiled, cached) = if lang != QueryLang::Sql
-            && let Some(CacheVal::Query(c)) = self.cache.get(&key)
+        let (compiled, cached) = if cacheable && let Some(CacheVal::Query(c)) = self.cache.get(&key)
         {
             (c.clone(), true)
         } else {
-            let c = compile_query(lang, filter, &self.opts).map_err(OpError::from_eval)?;
-            if lang != QueryLang::Sql {
+            let c = compile_query(lang, filter, opts_ref).map_err(OpError::from_eval)?;
+            if cacheable {
                 self.cache
                     .insert(key, CacheVal::Query(c.clone()), filter.len() * 16 + 1024);
             }
@@ -565,7 +589,7 @@ impl ServerState {
         let (eng, clk) = (QueryEngine::new(), MonotonicClock::new());
         let inp = QueryInput::raw(&raw, fmt, false);
         let vals =
-            eval_compiled(&compiled, inp, &self.opts, &eng, &clk).map_err(OpError::from_eval)?;
+            eval_compiled(&compiled, inp, opts_ref, &eng, &clk).map_err(OpError::from_eval)?;
         let out_f = if let Some(to_n) = s_str(p, "to") {
             let tf = F::from_name(to_n)
                 .ok_or_else(|| OpError::invalid(format!("unknown output format '{to_n}'")))?;
@@ -1065,17 +1089,21 @@ impl ServerState {
         path_k: &str,
         dtag: u8,
     ) -> Result<(Arc<SchemaDoc>, bool), OpError> {
-        let sstr = if let Some(ps) = s_str(p, path_k) {
+        let (sstr, from_inline) = if let Some(ps) = s_str(p, path_k) {
             let (_, bytes) = self.read_jailed_file(ps)?;
-            String::from_utf8(bytes)
-                .map_err(|_| OpError::compile(format!("schema file '{ps}' is not valid UTF-8")))?
+            (
+                String::from_utf8(bytes).map_err(|_| {
+                    OpError::compile(format!("schema file '{ps}' is not valid UTF-8"))
+                })?,
+                false,
+            )
         } else {
             let sv = s_get(p, val_k)
                 .or_else(|| alt_k.and_then(|k| s_get(p, k)))
                 .ok_or_else(|| {
                     OpError::invalid(format!("missing required field '{val_k}' (or '{path_k}')"))
                 })?;
-            str_or_json(sv)
+            (str_or_json(sv), true)
         };
         let key = CacheKey::Schema(dtag, sstr.clone());
         if let Some(CacheVal::Schema(s)) = self.cache.get(&key) {
@@ -1089,7 +1117,27 @@ impl ServerState {
             1 => parse_ddl_schema_with_options(&sstr, &lo),
             _ => load_xsd_schema(sstr.as_bytes(), &lo, &EmptyResolver),
         }
-        .map_err(|e| OpError::compile(format!("schema error: {e}")))?;
+        .map_err(|e| {
+            let trimmed = sstr.trim();
+            let looks_like_path = from_inline
+                && !trimmed.contains('\n')
+                && !trimmed.starts_with('{')
+                && !trimmed.starts_with('<')
+                && !trimmed.to_ascii_uppercase().starts_with("CREATE ")
+                && (trimmed.contains('/')
+                    || trimmed.ends_with(".json")
+                    || trimmed.ends_with(".xsd")
+                    || trimmed.ends_with(".sql")
+                    || trimmed.ends_with(".ddl")
+                    || trimmed.ends_with(".schema"));
+            if looks_like_path {
+                OpError::compile(format!(
+                    "schema error: {e} (hint: '{val_k}' expects inline schema content; pass '{path_k}' to load a schema file from the workspace)"
+                ))
+            } else {
+                OpError::compile(format!("schema error: {e}"))
+            }
+        })?;
         let arc = Arc::new(loaded);
         self.cache.insert(
             key,
@@ -1565,17 +1613,17 @@ pub(crate) fn run_serve_with_limits(o: &CliOptions, limits: ServeLimits) -> Res 
 // ============================================================================
 
 const MCP_TOOLS_JSON: &str = r#"{"tools":[
-{"name":"stury_query","description":"Query structured data using jq, sq, sql, jsonpath, xpath, or css (inline data or workspace-jailed path).","inputSchema":{"type":"object","properties":{"filter":{"type":"string","description":"Query expression to evaluate"},"lang":{"type":"string","enum":["jq","sq","sql","jsonpath","xpath","css"],"description":"Query language (default: jq, or defaults.query_lang in stury.toml)"},"data":{"description":"Inline input document (JSON value or raw formatted text)"},"raw":{"type":"string","description":"Optional inline raw formatted document text"},"path":{"type":"string","description":"Workspace-jailed file path to read (format auto-detected if omitted)"},"format":{"type":"string","description":"Input format name (default: json or inferred from path)"},"to":{"type":"string","description":"Optional output format name"}},"required":["filter"]}},
-{"name":"stury_validate","description":"Validate structured data syntax (JSON, YAML, TOML, XML, CSV, etc.) inline or from a workspace path.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline input document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed file path to validate"},"format":{"type":"string","description":"Format name (default: json or inferred from path)"}}}},
+{"name":"stury_query","description":"Query structured or tabular data (JSON, YAML, TOML, XML, CSV, Parquet, NDJSON, etc.) using jq, sq, sql, jsonpath, xpath, or css.","inputSchema":{"type":"object","properties":{"filter":{"type":"string","description":"Query expression (in sql, primary input is table '_' or 'input'; in sq, root is 'input'; in jq, exact 64-bit ints are preserved)"},"lang":{"type":"string","enum":["jq","sq","sql","jsonpath","xpath","css"],"description":"Query language (default: jq, or defaults.query_lang in stury.toml)"},"data":{"description":"Inline input document (JSON value or raw formatted text)"},"raw":{"type":"string","description":"Optional inline raw formatted document text"},"path":{"type":"string","description":"Workspace-jailed file path to read (format auto-detected from extension/content; supports JSON, YAML, TOML, XML, CSV, Parquet, NDJSON, etc.)"},"format":{"type":"string","description":"Input format name (default: json or inferred from path)"},"xpath_ns":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional XML namespace bindings for xpath/css queries (e.g. {\"a\": \"http://www.w3.org/2005/Atom\"})"},"to":{"type":"string","description":"Optional output format name (e.g. 'json' to return formatted string preserving exact 64-bit integers in JS clients)"}},"required":["filter"]}},
+{"name":"stury_validate","description":"Validate structured data syntax (JSON, YAML, TOML, JSONC, XML, CSV, etc.) inline or from a workspace path. For JSON Schema / DDL / XSD validation, use stury_schema_check (with schema_path for files).","inputSchema":{"type":"object","properties":{"data":{"description":"Inline input document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed file path to validate"},"format":{"type":"string","description":"Format name (default: json or inferred from path)"}}}},
 {"name":"stury_convert","description":"Convert structured data between formats (JSON, YAML, TOML, XML, CSV, etc.) inline or from a workspace path.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline input document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed source file path"},"from":{"type":"string","description":"Source format name (default: json or inferred from path)"},"to":{"type":"string","description":"Target format name (default: json)"},"compact":{"type":"boolean","description":"Compact single-line output"},"sort_keys":{"type":"boolean","description":"Sort object keys alphabetically"}},"required":["to"]}},
 {"name":"stury_diff","description":"Compute semantic structural diff or RFC 6902 JSON Patch between two inline documents or workspace paths.","inputSchema":{"type":"object","properties":{"old":{"description":"Original inline document"},"new":{"description":"Updated inline document"},"old_path":{"type":"string","description":"Workspace-jailed path to original document"},"new_path":{"type":"string","description":"Workspace-jailed path to updated document"},"format":{"type":"string","description":"Document format (default: json or inferred from paths)"},"key":{"type":"string","description":"Primary-key field for object array matching"},"emit_patch":{"type":"boolean","description":"Include RFC 6902 JSON Patch string"}}}},
-{"name":"stury_edit","description":"Losslessly edit configs, markup, or spreadsheets (YAML, TOML, JSON/JSONC/JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, XLSX, ODS) preserving comments and untouched formatting.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline source document text"},"path":{"type":"string","description":"Workspace-jailed file path to edit"},"format":{"type":"string","description":"Document format (inferred from path if omitted)"},"filter":{"type":"string","description":"Dot-path edit expression (e.g. '.a.b = 1 | del(.c)') or sq update script"},"patch":{"description":"RFC 6902 JSON Patch array or JSON string"},"merge_patch":{"description":"RFC 7396 JSON Merge Patch object or JSON string"},"sheet":{"type":"string","description":"Target worksheet name or 0-based index for XLSX/ODS"},"create":{"type":"boolean","description":"Create missing intermediate keys when setting a path"},"verify":{"type":"boolean","description":"Verify post-edit parse/idempotence"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases during edits"},"in_place":{"type":"boolean","description":"Atomically write changes back to 'path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
+{"name":"stury_edit","description":"Losslessly edit configs, markup, or spreadsheets (YAML, TOML, JSON/JSONC/JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, XLSX, ODS) preserving comments and untouched formatting.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline source document text"},"path":{"type":"string","description":"Workspace-jailed file path to edit"},"format":{"type":"string","description":"Document format (inferred from path if omitted)"},"filter":{"type":"string","description":"Edit script: dot-path ('.a.b = 1 | del(.c) | rename(.old; \"new\") | add(.arr[0]; 9)') OR sq update using 'input.' root ('set input.a = 1; insert k = true after input.a; drop input.b; move input.x before input.y; for r in input.items where ... { set r.v = 1 }'). Do not mix dot-path and sq verbs in one script."},"patch":{"description":"RFC 6902 JSON Patch array or JSON string"},"merge_patch":{"description":"RFC 7396 JSON Merge Patch object or JSON string"},"sheet":{"type":"string","description":"Target worksheet name or 0-based index for XLSX/ODS"},"create":{"type":"boolean","description":"Create missing intermediate keys when setting a path"},"verify":{"type":"boolean","description":"Verify post-edit parse/idempotence"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases (set true to edit through *alias without mutating the anchor)"},"in_place":{"type":"boolean","description":"Atomically write changes back to 'path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
 {"name":"stury_patch","description":"Apply an RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch losslessly to inline data or a workspace file.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline source document text"},"path":{"type":"string","description":"Workspace-jailed file path to patch"},"format":{"type":"string","description":"Document format (inferred from path if omitted)"},"patch":{"description":"RFC 6902 JSON Patch array or JSON string"},"merge_patch":{"description":"RFC 7396 JSON Merge Patch object or JSON string"},"sheet":{"type":"string","description":"Target worksheet name or 0-based index for XLSX/ODS"},"verify":{"type":"boolean","description":"Verify post-patch parse/idempotence"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases during patching"},"in_place":{"type":"boolean","description":"Atomically write patched result back to 'path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
 {"name":"stury_merge","description":"Perform lossless semantic 3-way CST merge across base, ours, and theirs documents or workspace paths.","inputSchema":{"type":"object","properties":{"base":{"description":"Base revision inline text"},"ours":{"description":"Ours revision inline text"},"theirs":{"description":"Theirs revision inline text"},"base_path":{"type":"string","description":"Workspace-jailed path to base file"},"ours_path":{"type":"string","description":"Workspace-jailed path to ours file"},"theirs_path":{"type":"string","description":"Workspace-jailed path to theirs file"},"format":{"type":"string","description":"Document format (inferred from paths if omitted)"},"strategy":{"type":"string","enum":["strict","ours","theirs","conflict-markers"],"description":"Conflict resolution strategy (default: strict)"},"diff3":{"type":"boolean","description":"Include base section in conflict markers"},"key":{"type":"string","description":"Primary-key field for keyed object array merging"},"in_place":{"type":"boolean","description":"Atomically write merged output back to 'ours_path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
-{"name":"stury_inspect","description":"Inspect format, byte size, root structure, and keys of an inline document or workspace file.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed file path to inspect"},"format":{"type":"string","description":"Optional explicit format name"}}}},
-{"name":"stury_schema_check","description":"Validate a document against a JSON Schema, SQL DDL, or XSD schema (inline or workspace paths).","inputSchema":{"type":"object","properties":{"schema":{"description":"Inline schema document (JSON Schema, DDL, or XSD)"},"schema_path":{"type":"string","description":"Workspace-jailed path to schema file"},"data":{"description":"Inline instance document to validate"},"path":{"type":"string","description":"Workspace-jailed path to instance document"},"format":{"type":"string","description":"Instance format (default: json or inferred from path)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"}}}},
+{"name":"stury_inspect","description":"Inspect format, byte size, root structure, and keys/rows of an inline document or workspace file (including CSV and Parquet).","inputSchema":{"type":"object","properties":{"data":{"description":"Inline document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed file path to inspect"},"format":{"type":"string","description":"Optional explicit format name"}}}},
+{"name":"stury_schema_check","description":"Validate a document against a JSON Schema, SQL DDL, or XSD schema. Use schema_path for workspace schema files and schema for inline schema content.","inputSchema":{"type":"object","properties":{"schema":{"description":"Inline schema document content (JSON Schema object/text, DDL, or XSD) — NOT a file path"},"schema_path":{"type":"string","description":"Workspace-jailed path to schema file (e.g. 'schemas/app.schema.json')"},"data":{"description":"Inline instance document to validate"},"path":{"type":"string","description":"Workspace-jailed path to instance document"},"format":{"type":"string","description":"Instance format (default: json or inferred from path)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"}}}},
 {"name":"stury_schema_infer","description":"Infer a JSON Schema or SQL DDL from sample structured data (inline or workspace path).","inputSchema":{"type":"object","properties":{"data":{"description":"Inline sample document or NDJSON stream"},"path":{"type":"string","description":"Workspace-jailed sample file path"},"format":{"type":"string","description":"Input format (default: json or inferred from path)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl"],"description":"Output schema dialect (default: json-schema)"}}}},
-{"name":"stury_schema_impact","description":"Check formal schema compatibility and synthesize verified breaking-change counterexample witnesses.","inputSchema":{"type":"object","properties":{"old_schema":{"description":"Old schema (inline JSON Schema, DDL, or XSD)"},"new_schema":{"description":"New schema (inline JSON Schema, DDL, or XSD)"},"old_path":{"type":"string","description":"Workspace-jailed path to old schema file"},"new_path":{"type":"string","description":"Workspace-jailed path to new schema file"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"},"mode":{"type":"string","enum":["backward","forward","full"],"description":"Compatibility direction (default: backward)"}}}}
+{"name":"stury_schema_impact","description":"Check formal schema compatibility and synthesize verified breaking-change counterexample witnesses. Use old_path/new_path for workspace schema files.","inputSchema":{"type":"object","properties":{"old_schema":{"description":"Old schema inline content (JSON Schema, DDL, or XSD) — NOT a file path"},"new_schema":{"description":"New schema inline content (JSON Schema, DDL, or XSD) — NOT a file path"},"old_path":{"type":"string","description":"Workspace-jailed path to old schema file"},"new_path":{"type":"string","description":"Workspace-jailed path to new schema file"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"},"mode":{"type":"string","enum":["backward","forward","full"],"description":"Compatibility direction (default: backward)"}}}}
 ]}"#;
 
 fn handle_mcp_tool_call(srv: &mut ServerState, id: SV, params: &SV) -> String {

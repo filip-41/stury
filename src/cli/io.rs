@@ -548,6 +548,16 @@ pub(crate) enum InputSource {
 }
 
 impl InputSource {
+    pub(crate) fn from_bytes(bytes: Vec<u8>, name: &str) -> Self {
+        let len = bytes.len() as u64;
+        Self::Random {
+            reader: Arc::new(OwnedReadAt::from_vec(bytes)),
+            name: name.to_owned(),
+            len,
+            compression: CompressionKind::None,
+            sniff: None,
+        }
+    }
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Random { name, .. } | Self::Stream { name, .. } => name,

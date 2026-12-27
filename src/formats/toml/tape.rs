@@ -76,20 +76,35 @@ pub fn parse_toml_tape_with_options<'a>(
     src: &'a [u8],
     opts: &TomlParseOptions,
 ) -> Result<TreeTape<'a>, EE> {
+    parse_toml_tape_with_options_offset(src, opts).map_err(|(e, _)| e)
+}
+
+pub(crate) fn parse_toml_tape_with_options_offset<'a>(
+    src: &'a [u8],
+    opts: &TomlParseOptions,
+) -> Result<TreeTape<'a>, (EE, usize)> {
     if src.len() > u32::MAX as usize {
-        return Err(EE::Limit(CstLimitError::SourceTooLarge));
+        return Err((EE::Limit(CstLimitError::SourceTooLarge), 0));
     }
-    let (_, arena) = TomlParser::<TapePolicy<'a>>::new(src, opts.spec, opts.limits).parse()?;
-    emit_tape(src, &arena)
+    let (_, arena) =
+        TomlParser::<TapePolicy<'a>>::new(src, opts.spec, opts.limits).parse_with_offset()?;
+    emit_tape(src, &arena).map_err(|e| (e, 0))
 }
 
 /// Strictly validates raw UTF-8 TOML bytes under explicit [`TomlParseOptions`] without building a CST.
 pub fn validate_with_options(src: &[u8], opts: &TomlParseOptions) -> Result<(), EE> {
+    validate_with_options_offset(src, opts).map_err(|(e, _)| e)
+}
+
+pub(crate) fn validate_with_options_offset(
+    src: &[u8],
+    opts: &TomlParseOptions,
+) -> Result<(), (EE, usize)> {
     if src.len() > u32::MAX as usize {
-        return Err(EE::Limit(CstLimitError::SourceTooLarge));
+        return Err((EE::Limit(CstLimitError::SourceTooLarge), 0));
     }
     TomlParser::<ValidatePolicy<'_>>::new(src, opts.spec, opts.limits)
-        .parse()
+        .parse_with_offset()
         .map(|_| ())
 }
 
@@ -837,8 +852,8 @@ impl<P: TomlModePolicy> TomlParser<P> {
         }
     }
 
-    pub(crate) fn parse(mut self) -> Result<(P::Sink, DomArena), EE> {
-        self.parse_document()?;
+    pub(crate) fn parse_with_offset(mut self) -> Result<(P::Sink, DomArena), (EE, usize)> {
+        self.parse_document().map_err(|e| (e, self.pos))?;
         Ok((self.sink, self.arena))
     }
 

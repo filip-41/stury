@@ -36,7 +36,16 @@ pub(crate) fn parse_json_cst_with_depth(
     dialect: JsonDialect,
     max_depth: usize,
 ) -> Result<CstTree, EE> {
-    parse_json_cst_streaming(src, dialect, max_depth)
+    parse_json_cst_with_depth_offset(src, dialect, max_depth).map_err(|(e, _)| e)
+}
+
+/// Parses `src` into a lossless [`CstTree`] under `dialect`, returning the failing byte offset.
+pub(crate) fn parse_json_cst_with_depth_offset(
+    src: SourceBuf,
+    dialect: JsonDialect,
+    max_depth: usize,
+) -> Result<CstTree, (EE, usize)> {
+    parse_json_cst_streaming_offset(src, dialect, max_depth)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +90,7 @@ struct StreamToken {
 struct JsonStreamLexer {
     dialect: JsonDialect,
     pos: usize,
+    lex_err_pos: Option<usize>,
     cur: StreamToken,
     next: StreamToken,
     cur_lead: Vec<TriviaPiece>,
@@ -90,15 +100,16 @@ struct JsonStreamLexer {
 }
 
 impl JsonStreamLexer {
-    fn new(b: &[u8], dialect: JsonDialect) -> Result<Self, EE> {
+    fn new_with_offset(b: &[u8], dialect: JsonDialect) -> Result<Self, (EE, usize)> {
         let eof = StreamToken {
             kind: LexKind::Eof,
             flags: 0,
-            span: SpanRef::source(0, 0)?,
+            span: SpanRef::source(0, 0).map_err(|e| (EE::from(e), 0))?,
         };
         let mut lex = Self {
             dialect,
             pos: 0,
+            lex_err_pos: None,
             cur: eof,
             next: eof,
             cur_lead: Vec::with_capacity(8),
@@ -106,18 +117,30 @@ impl JsonStreamLexer {
             next_lead: Vec::with_capacity(8),
             gap: Vec::with_capacity(8),
         };
-        lex.pos = scan_trivia(b, 0, dialect, &mut lex.cur_lead)?;
-        (lex.cur, lex.pos) = scan_next_token(b, lex.pos, dialect)?;
+        lex.pos = scan_trivia(b, 0, dialect, &mut lex.cur_lead).map_err(|e| (e, lex.pos))?;
+        (lex.cur, lex.pos) = scan_next_token(b, lex.pos, dialect).map_err(|e| (e, lex.pos))?;
         if lex.cur.kind != LexKind::Eof {
-            lex.fill_next(b)?;
+            lex.fill_next(b).map_err(|e| (e, lex.pos))?;
         }
         Ok(lex)
     }
 
     #[inline]
     fn fill_next(&mut self, b: &[u8]) -> Result<(), EE> {
-        self.pos = scan_trivia(b, self.pos, self.dialect, &mut self.gap)?;
-        let (tok, end) = scan_next_token(b, self.pos, self.dialect)?;
+        self.pos = match scan_trivia(b, self.pos, self.dialect, &mut self.gap) {
+            Ok(p) => p,
+            Err(e) => {
+                self.lex_err_pos = Some(self.pos);
+                return Err(e);
+            }
+        };
+        let (tok, end) = match scan_next_token(b, self.pos, self.dialect) {
+            Ok(v) => v,
+            Err(e) => {
+                self.lex_err_pos = Some(self.pos);
+                return Err(e);
+            }
+        };
         self.pos = end;
         let split = split_gap(self.cur.kind, tok.kind, &self.gap);
         self.cur_trail.extend_from_slice(&self.gap[..split]);
@@ -557,13 +580,31 @@ enum ParseState {
     After,
 }
 
-fn parse_json_cst_streaming(
+fn parse_json_cst_streaming_offset(
     src: SourceBuf,
     dialect: JsonDialect,
     max_depth: usize,
-) -> Result<CstTree, EE> {
-    let mut lexer = JsonStreamLexer::new(src.as_bytes(), dialect)?;
+) -> Result<CstTree, (EE, usize)> {
+    let mut lexer = JsonStreamLexer::new_with_offset(src.as_bytes(), dialect)?;
     let mut b = CstBuilder::new(dialect.format_id(), src);
+    let res = parse_json_cst_body(&mut lexer, &mut b, dialect, max_depth);
+    match res {
+        Ok(()) => b.finish().map_err(|e| (EE::from(e), 0)),
+        Err(e) => Err((
+            e,
+            lexer
+                .lex_err_pos
+                .unwrap_or(lexer.cur.span.offset() as usize),
+        )),
+    }
+}
+
+fn parse_json_cst_body(
+    lexer: &mut JsonStreamLexer,
+    b: &mut CstBuilder,
+    dialect: JsonDialect,
+    max_depth: usize,
+) -> Result<(), EE> {
     b.start_node(SK::ROOT, NF::FLOW, 0)?;
     let (mut stack, mut state) = (Vec::<bool>::with_capacity(32), ParseState::Value);
     loop {
@@ -575,7 +616,7 @@ fn parse_json_cst_streaming(
                     }
                     let is_obj = lexer.cur.kind == LexKind::LBrace;
                     b.start_node(if is_obj { SK::OBJECT } else { SK::ARRAY }, NF::FLOW, 0)?;
-                    lexer.emit(&mut b)?;
+                    lexer.emit(b)?;
                     stack.push(is_obj);
                     state = ParseState::Entry(false);
                 }
@@ -585,7 +626,7 @@ fn parse_json_cst_streaming(
                 | LexKind::Bool
                 | LexKind::Null => {
                     b.start_node(SK::SCALAR, NF::FLOW, 0)?;
-                    lexer.emit(&mut b)?;
+                    lexer.emit(b)?;
                     b.finish_node()?;
                     if stack.is_empty() {
                         break;
@@ -605,7 +646,7 @@ fn parse_json_cst_streaming(
                     if after_comma && !dialect.allows_trailing_comma() {
                         return Err(EE::SyntaxError);
                     }
-                    lexer.emit(&mut b)?;
+                    lexer.emit(b)?;
                     b.finish_node()?;
                     stack.pop();
                     if stack.is_empty() {
@@ -628,11 +669,11 @@ fn parse_json_cst_streaming(
                     } else {
                         TK::IDENT
                     };
-                    lexer.emit_as(&mut b, kk)?;
+                    lexer.emit_as(b, kk)?;
                     if lexer.cur.kind != LexKind::Colon {
                         return Err(EE::SyntaxError);
                     }
-                    lexer.emit(&mut b)?;
+                    lexer.emit(b)?;
                     state = ParseState::Value;
                 } else {
                     return Err(EE::SyntaxError);
@@ -645,12 +686,12 @@ fn parse_json_cst_streaming(
                     LexKind::RBracket
                 };
                 if lexer.cur.kind == LexKind::Comma {
-                    lexer.emit(&mut b)?;
+                    lexer.emit(b)?;
                     b.finish_node()?;
                     state = ParseState::Entry(true);
                 } else if lexer.cur.kind == close {
                     b.finish_node()?;
-                    lexer.emit(&mut b)?;
+                    lexer.emit(b)?;
                     b.finish_node()?;
                     stack.pop();
                     if stack.is_empty() {
@@ -665,9 +706,9 @@ fn parse_json_cst_streaming(
     if lexer.cur.kind != LexKind::Eof {
         return Err(EE::SyntaxError);
     }
-    lexer.push_cur_as(&mut b, TK::EOF)?;
+    lexer.push_cur_as(b, TK::EOF)?;
     b.finish_node()?;
-    Ok(b.finish()?)
+    Ok(())
 }
 
 pub(super) fn decode_json_string_or_ident_checked(

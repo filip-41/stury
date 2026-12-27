@@ -1426,6 +1426,11 @@ impl<'a> Parser<'a> {
         use TokKind as T;
         let (root, rspan) = match &self.peek().kind {
             T::Ident(s) if s == "input" || !is_hard_keyword(s) => (s.clone(), self.advance().span),
+            T::Dot => {
+                return Err(self.err(
+                    "expected lvalue root identifier 'input' before '.' (e.g. 'set input.server.port = 9090', not 'set .server.port = 9090')",
+                ));
+            }
             _ => return Err(self.err("expected lvalue root identifier")),
         };
         let mut steps = Vec::new();

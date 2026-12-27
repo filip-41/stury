@@ -64,6 +64,15 @@ pub trait DynMorselSource<'src>: Send + Sync {
     fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'src> + 'a>
     where
         'src: 'a;
+
+    /// Converts a boxed source into an owned `'src` cursor when supported (all [`MorselSource`]
+    /// implementations support this without extra buffering).
+    fn into_cursor(self: Box<Self>) -> Option<Box<dyn DynMorselCursor<'src> + 'src>>
+    where
+        Self: 'src,
+    {
+        None
+    }
 }
 
 struct MorselCursorAdapter<'a, 'src, S: MorselSource<'src>> {
@@ -125,6 +134,56 @@ impl<'src, S: MorselSource<'src>> DynMorselSource<'src> for S {
             morsel: None,
             state: self.new_worker_state(),
         })
+    }
+
+    fn into_cursor(self: Box<Self>) -> Option<Box<dyn DynMorselCursor<'src> + 'src>>
+    where
+        Self: 'src,
+    {
+        let state = self.new_worker_state();
+        Some(Box::new(OwnedMorselCursorGen {
+            source: *self,
+            morsel: None,
+            state,
+        }))
+    }
+}
+
+struct OwnedMorselCursorGen<'src, S: MorselSource<'src>> {
+    source: S,
+    morsel: Option<S::Morsel>,
+    state: S::WorkerState,
+}
+
+impl<'src, S: MorselSource<'src>> DynMorselCursor<'src> for OwnedMorselCursorGen<'src, S> {
+    fn next_batch(
+        &mut self,
+        out: &mut VectorBatch<'src>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        loop {
+            if self.morsel.is_none() {
+                if cancel.is_cancelled() {
+                    return Err(SourceError::new(
+                        "morsel",
+                        SourceErrorKind::Cancelled,
+                        "scan cancelled",
+                    ));
+                }
+                self.morsel = self.source.claim_morsel();
+                if self.morsel.is_none() {
+                    return Ok(false);
+                }
+            }
+            if let Some(morsel) = self.morsel.as_mut()
+                && self
+                    .source
+                    .next_batch(morsel, &mut self.state, out, cancel)?
+            {
+                return Ok(true);
+            }
+            self.morsel = None;
+        }
     }
 }
 

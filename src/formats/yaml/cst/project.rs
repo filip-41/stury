@@ -16,8 +16,8 @@ use alloc::{vec, vec::Vec};
 use super::parse::parse_tag_directive;
 use super::parse::{
     DEFAULT_YAML_MAX_DEPTH, FastProps, MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES,
-    YamlModePolicy, check_yaml_input_bytes, parse_yaml_with_policy, record_fast_tag_directive,
-    resolve_fast_tag,
+    YamlModePolicy, check_yaml_input_bytes, parse_yaml_with_policy_offset,
+    record_fast_tag_directive, resolve_fast_tag,
 };
 #[cfg(feature = "cst")]
 use super::scalar::YamlNumStyle;
@@ -120,6 +120,45 @@ pub enum DuplicateKeyPolicy {
     All,
     /// Reject mappings containing duplicate resolved keys with [`EE::SyntaxError`].
     Refuse,
+}
+
+impl DuplicateKeyPolicy {
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::First,
+            2 => Self::Refuse,
+            3 => Self::All,
+            _ => Self::Last,
+        }
+    }
+}
+
+/// Structured YAML parse or projection failure carrying byte offset and duplicate-key flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct YamlErrorInfo {
+    pub(crate) err: EE,
+    pub(crate) offset: usize,
+    pub(crate) duplicate_key: bool,
+}
+
+impl YamlErrorInfo {
+    #[inline]
+    pub(crate) const fn syntax(err: EE, offset: usize) -> Self {
+        Self {
+            err,
+            offset,
+            duplicate_key: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn duplicate(offset: usize) -> Self {
+        Self {
+            err: EE::SyntaxError,
+            offset,
+            duplicate_key: true,
+        }
+    }
 }
 
 /// Projects the first document of a YAML [`CstTree`] using [`DuplicateKeyPolicy::Last`].
@@ -308,7 +347,7 @@ fn dedup_entries<M>(
     policy: DuplicateKeyPolicy,
     seed: u64,
     slots: &mut Vec<u32>,
-) -> Result<(), EE> {
+) -> Result<(), u32> {
     if policy == DuplicateKeyPolicy::All {
         return Ok(());
     }
@@ -329,7 +368,7 @@ fn dedup_entries<M>(
         };
         match prev_opt {
             Some(prev) => match policy {
-                DuplicateKeyPolicy::Refuse => return Err(EE::SyntaxError),
+                DuplicateKeyPolicy::Refuse => return Err(entries[i].entry),
                 DuplicateKeyPolicy::First => entries[i].keep = false,
                 DuplicateKeyPolicy::Last => {
                     entries[prev].keep = false;
@@ -586,6 +625,7 @@ struct Projector<'a, B: YamlBackend<'a>, S: DemandSink> {
     scratch_merge_out: Vec<MapEntry<'a, B::ScalarMeta>>,
     scratch_merge_local: Vec<MapEntry<'a, B::ScalarMeta>>,
     scratch_merge_stack: Vec<MergeTask>,
+    dup_entry: Option<u32>,
 }
 
 impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
@@ -617,6 +657,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
             scratch_merge_out: Vec::new(),
             scratch_merge_local: Vec::new(),
             scratch_merge_stack: Vec::new(),
+            dup_entry: None,
         }
     }
 
@@ -978,7 +1019,10 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
                 }
             }
             let seed = self.hash_seed;
-            dedup_entries(&mut direct, self.dup_policy, seed, &mut slots)?;
+            if let Err(dup_nid) = dedup_entries(&mut direct, self.dup_policy, seed, &mut slots) {
+                self.dup_entry = Some(dup_nid);
+                return Err(EE::SyntaxError);
+            }
             self.emit_open(nid, lo, NK::Object, ctx)?;
             stack.push(EmitTask::CloseContainer(close_off, NK::Object));
             if has_any_merge {
@@ -1077,12 +1121,15 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
                                     }
                                 }
                                 stack[nested_mark..].reverse();
-                                dedup_entries(
+                                if let Err(dup_nid) = dedup_entries(
                                     &mut local,
                                     self.dup_policy,
                                     self.hash_seed,
                                     &mut slots,
-                                )?;
+                                ) {
+                                    self.dup_entry = Some(dup_nid);
+                                    return Err(EE::SyntaxError);
+                                }
                                 out.extend(local.drain(..).filter(|e| e.keep));
                             }
                             ProjKind::Seq => {
@@ -1120,7 +1167,13 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
         res
     }
 
+    #[cfg(feature = "cst")]
     fn run(mut self) -> Result<(S, B), EE> {
+        self.run_in_place()?;
+        Ok((self.sink, self.backend))
+    }
+
+    fn run_in_place(&mut self) -> Result<(), EE> {
         let root = self.backend.root_node()?;
         let tree = self.backend.tree();
         let mut stack: Vec<EmitTask<'a, B::ScalarMeta>> = Vec::with_capacity(64);
@@ -1237,7 +1290,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
             }
         }
         self.sink.finish_regs(self.regs);
-        Ok((self.sink, self.backend))
+        Ok(())
     }
 }
 
@@ -2110,11 +2163,11 @@ impl<'a, 'd> YamlBackend<'a> for FastBackend<'a, 'd> {
     }
 }
 
-fn parse_fast_yaml_docs<'a>(
+fn parse_fast_yaml_docs_offset<'a>(
     src: &'a [u8],
     max_depth: usize,
-    mut on_doc: impl FnMut(&FastDoc<'a>, YamlProjectionLimits) -> Result<bool, EE>,
-) -> Result<(), EE> {
+    mut on_doc: impl FnMut(&FastDoc<'a>, YamlProjectionLimits) -> Result<bool, YamlErrorInfo>,
+) -> Result<(), YamlErrorInfo> {
     parse_fast_yaml_docs_dyn(src, max_depth, &mut on_doc)
 }
 
@@ -2122,39 +2175,90 @@ fn parse_fast_yaml_docs<'a>(
 fn parse_fast_yaml_docs_dyn<'a>(
     src: &'a [u8],
     max_depth: usize,
-    on_doc: &mut dyn FnMut(&FastDoc<'a>, YamlProjectionLimits) -> Result<bool, EE>,
-) -> Result<(), EE> {
-    check_yaml_input_bytes(src)?;
+    on_doc: &mut dyn FnMut(&FastDoc<'a>, YamlProjectionLimits) -> Result<bool, YamlErrorInfo>,
+) -> Result<(), YamlErrorInfo> {
+    check_yaml_input_bytes(src).map_err(|err| YamlErrorInfo::syntax(err, 0))?;
     let limits = YamlProjectionLimits {
         max_depth,
         ..YamlProjectionLimits::for_source_len(src.len())
     };
-    let mut cb = |doc: &FastDoc<'a>| on_doc(doc, limits);
+    let mut proj_err: Option<YamlErrorInfo> = None;
+    let mut cb = |doc: &FastDoc<'a>| match on_doc(doc, limits) {
+        Ok(cont) => Ok(cont),
+        Err(info) => {
+            proj_err = Some(info);
+            Err(info.err)
+        }
+    };
     let sink = FastDocSink {
         doc: FastDoc::new(src),
         on_doc: &mut cb,
     };
-    let _ = parse_yaml_with_policy::<TapePolicy<'a, '_>>(sink, max_depth)?;
-    Ok(())
+    let parse_res = parse_yaml_with_policy_offset::<TapePolicy<'a, '_>>(sink, max_depth)
+        .map(|_| ())
+        .map_err(|(err, offset, _)| YamlErrorInfo::syntax(err, offset));
+    if let Some(info) = proj_err {
+        return Err(info);
+    }
+    parse_res
 }
 
-pub(super) fn validate_yaml_docs_fast_with_schema(
+fn run_fast_projector<'a, 'd, S: DemandSink>(
+    doc: &'d FastDoc<'a>,
+    sink: S,
+    dup_policy: DuplicateKeyPolicy,
+    limits: YamlProjectionLimits,
+    schema: YamlSchema,
+) -> Result<(S, FastBackend<'a, 'd>), YamlErrorInfo> {
+    let mut proj = Projector::new(FastBackend::new(doc), sink, dup_policy, limits, schema);
+    match proj.run_in_place() {
+        Ok(()) => Ok((proj.sink, proj.backend)),
+        Err(err) => {
+            if let Some(dup_nid) = proj.dup_entry {
+                let off = doc
+                    .nodes
+                    .get(dup_nid as usize)
+                    .map_or(0, |n| n.start as usize);
+                Err(YamlErrorInfo::duplicate(off))
+            } else {
+                Err(YamlErrorInfo::syntax(err, 0))
+            }
+        }
+    }
+}
+
+pub(super) fn validate_yaml_docs_fast_with_schema_offset(
     src: &[u8],
     max_depth: usize,
     dup_policy: DuplicateKeyPolicy,
     schema: YamlSchema,
-) -> Result<(), EE> {
-    parse_fast_yaml_docs(src, max_depth, |doc, limits| {
-        let _ = Projector::new(
-            FastBackend::new(doc),
-            ValidateSink,
-            dup_policy,
-            limits,
-            schema,
-        )
-        .run()?;
+) -> Result<(), YamlErrorInfo> {
+    parse_fast_yaml_docs_offset(src, max_depth, |doc, limits| {
+        let _ = run_fast_projector(doc, ValidateSink, dup_policy, limits, schema)?;
         Ok(true)
     })
+}
+
+pub(super) fn validate_yaml_refuse_dups_offset(
+    src: &[u8],
+    max_depth: usize,
+    schema: YamlSchema,
+) -> Result<(), YamlErrorInfo> {
+    check_yaml_input_bytes(src).map_err(|err| YamlErrorInfo::syntax(err, 0))?;
+    let sink = DirectTapeSink::new_validate(src, DuplicateKeyPolicy::Refuse, schema);
+    match parse_yaml_with_policy_offset::<DirectTapePolicy<'_, '_>>(sink, max_depth) {
+        Ok((done, _, _)) if !done.fallback => return Ok(()),
+        Ok(_) => {}
+        Err((EE::InvalidTarget, _, _)) => {}
+        Err((err, offset, done)) => {
+            return Err(if done.dup_hit {
+                YamlErrorInfo::duplicate(offset)
+            } else {
+                YamlErrorInfo::syntax(err, offset)
+            });
+        }
+    }
+    validate_yaml_docs_fast_with_schema_offset(src, max_depth, DuplicateKeyPolicy::Refuse, schema)
 }
 
 // ---------------------------------------------------------------------------
@@ -2218,6 +2322,7 @@ struct DirectTapeSink<'a, 'f> {
     tape: Option<TapeSink<'a>>,
     regs: DirectRegs<'a>,
     regs_active: bool,
+    validate_only: bool,
     emit_enabled: bool,
     first_only: bool,
     first_tape: Option<TreeTape<'a>>,
@@ -2231,6 +2336,7 @@ struct DirectTapeSink<'a, 'f> {
     keys: Vec<DirectKey<'a>>,
     hash_slots: Vec<u32>,
     fallback: bool,
+    dup_hit: bool,
 }
 
 impl<'a, 'f> DirectTapeSink<'a, 'f> {
@@ -2248,6 +2354,7 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
             tape: Some(ts),
             regs,
             regs_active: false,
+            validate_only: false,
             emit_enabled: true,
             first_only,
             first_tape: None,
@@ -2261,6 +2368,33 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
             keys: Vec::with_capacity(32),
             hash_slots: Vec::new(),
             fallback: false,
+            dup_hit: false,
+        }
+    }
+
+    fn new_validate(src: &'a [u8], dup_policy: DuplicateKeyPolicy, schema: YamlSchema) -> Self {
+        let mut ts = TapeSink::with_capacity(src, 0);
+        let regs = ts.init_regs();
+        Self {
+            src,
+            tape: None,
+            regs,
+            regs_active: false,
+            validate_only: true,
+            emit_enabled: false,
+            first_only: false,
+            first_tape: None,
+            on_doc: None,
+            doc_idx: 0,
+            dup_policy,
+            schema,
+            hash_seed: mix64(0x9E37_79B9_7F4A_7C15 ^ (src.len() as u64)),
+            root_end: src.len() as u64,
+            frames: Vec::with_capacity(16),
+            keys: Vec::with_capacity(32),
+            hash_slots: Vec::new(),
+            fallback: false,
+            dup_hit: false,
         }
     }
 
@@ -2327,6 +2461,7 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
     #[inline(always)]
     fn on_dup(&mut self) -> Result<(), EE> {
         if self.dup_policy == DuplicateKeyPolicy::Refuse {
+            self.dup_hit = true;
             Err(EE::SyntaxError)
         } else {
             self.bail_fallback()
@@ -2658,7 +2793,7 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
         s.keys.clear();
         s.hash_slots.clear();
         s.root_end = s.src.len() as u64;
-        s.emit_enabled = !s.first_only || s.doc_idx == 0;
+        s.emit_enabled = !s.validate_only && (!s.first_only || s.doc_idx == 0);
         if s.emit_enabled
             && let Some(ts) = s.tape.as_mut()
         {
@@ -2911,37 +3046,48 @@ pub fn parse_yaml_to_tape_with_schema<'a>(
     dup_policy: DuplicateKeyPolicy,
     schema: YamlSchema,
 ) -> Result<TreeTape<'a>, EE> {
-    check_yaml_input_bytes(src)?;
+    parse_yaml_to_tape_with_schema_offset(src, max_depth, dup_policy, schema).map_err(|e| e.err)
+}
+
+pub(crate) fn parse_yaml_to_tape_with_schema_offset<'a>(
+    src: &'a [u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+    schema: YamlSchema,
+) -> Result<TreeTape<'a>, YamlErrorInfo> {
+    check_yaml_input_bytes(src).map_err(|err| YamlErrorInfo::syntax(err, 0))?;
     let sink = DirectTapeSink::new(src, dup_policy, schema, true, None);
-    match parse_yaml_with_policy::<DirectTapePolicy<'a, '_>>(sink, max_depth) {
-        Ok((done, _, _)) if !done.fallback => return done.first_tape.ok_or(EE::InvalidTarget),
+    match parse_yaml_with_policy_offset::<DirectTapePolicy<'a, '_>>(sink, max_depth) {
+        Ok((done, _, _)) if !done.fallback => {
+            return done
+                .first_tape
+                .ok_or_else(|| YamlErrorInfo::syntax(EE::InvalidTarget, 0));
+        }
         Ok(_) => {}
-        Err(EE::InvalidTarget) => {}
-        Err(e) => return Err(e),
+        Err((EE::InvalidTarget, _, _)) => {}
+        Err((err, offset, done)) => {
+            return Err(if done.dup_hit {
+                YamlErrorInfo::duplicate(offset)
+            } else {
+                YamlErrorInfo::syntax(err, offset)
+            });
+        }
     }
     let mut first_tape: Option<TreeTape<'a>> = None;
-    parse_fast_yaml_docs(src, max_depth, |doc, limits| {
+    parse_fast_yaml_docs_offset(src, max_depth, |doc, limits| {
         if first_tape.is_none() {
             let ts = TapeSink::with_capacity(doc.src, doc.nodes.len());
-            let (ts, _) =
-                Projector::new(FastBackend::new(doc), ts, dup_policy, limits, schema).run()?;
-            let tape = ts
-                .finish(doc.root_close())
-                .map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))?;
+            let (ts, _) = run_fast_projector(doc, ts, dup_policy, limits, schema)?;
+            let tape = ts.finish(doc.root_close()).map_err(|_| {
+                YamlErrorInfo::syntax(EE::Limit(CstLimitError::NodeLimitExceeded), 0)
+            })?;
             first_tape = Some(tape);
         } else {
-            let _ = Projector::new(
-                FastBackend::new(doc),
-                ValidateSink,
-                dup_policy,
-                limits,
-                schema,
-            )
-            .run()?;
+            let _ = run_fast_projector(doc, ValidateSink, dup_policy, limits, schema)?;
         }
         Ok(true)
     })?;
-    first_tape.ok_or(EE::InvalidTarget)
+    first_tape.ok_or_else(|| YamlErrorInfo::syntax(EE::InvalidTarget, 0))
 }
 
 /// Streams every document in a YAML 1.2 input directly into a reused zero-copy [`TreeTape`]
@@ -2964,8 +3110,38 @@ pub fn for_each_yaml_doc_tape_with_schema<'a, E: From<EE>>(
     schema: YamlSchema,
     mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
-    check_yaml_input_bytes(src)?;
+    enum Wrap<E> {
+        User(E),
+        Yaml(YamlErrorInfo),
+    }
+    impl<E> From<YamlErrorInfo> for Wrap<E> {
+        fn from(y: YamlErrorInfo) -> Self {
+            Self::Yaml(y)
+        }
+    }
+    match for_each_yaml_doc_tape_with_schema_offset::<Wrap<E>>(
+        src,
+        max_depth,
+        dup_policy,
+        schema,
+        |t| on_doc(t).map_err(Wrap::User),
+    ) {
+        Ok(()) => Ok(()),
+        Err(Wrap::User(e)) => Err(e),
+        Err(Wrap::Yaml(y)) => Err(E::from(y.err)),
+    }
+}
+
+pub(crate) fn for_each_yaml_doc_tape_with_schema_offset<'a, E: From<YamlErrorInfo>>(
+    src: &'a [u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+    schema: YamlSchema,
+    mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
+) -> Result<(), E> {
+    check_yaml_input_bytes(src).map_err(|err| E::from(YamlErrorInfo::syntax(err, 0)))?;
     let mut user_err: Option<E> = None;
+    let mut direct_err: Option<YamlErrorInfo> = None;
     let mut emitted_docs = 0usize;
     let mut need_fallback = false;
     {
@@ -2982,53 +3158,49 @@ pub fn for_each_yaml_doc_tape_with_schema<'a, E: From<EE>>(
             }
         };
         let sink = DirectTapeSink::new(src, dup_policy, schema, false, Some(&mut cb));
-        match parse_yaml_with_policy::<DirectTapePolicy<'a, '_>>(sink, max_depth) {
+        match parse_yaml_with_policy_offset::<DirectTapePolicy<'a, '_>>(sink, max_depth) {
             Ok((done, _, _)) => {
                 if done.fallback {
                     need_fallback = true;
                 }
             }
-            Err(EE::InvalidTarget) => {
+            Err((EE::InvalidTarget, _, _)) => {
                 need_fallback = true;
             }
-            Err(e) => {
-                if let Some(ue) = user_err {
-                    return Err(ue);
-                }
-                return Err(E::from(e));
+            Err((err, offset, done)) => {
+                direct_err = Some(if done.dup_hit {
+                    YamlErrorInfo::duplicate(offset)
+                } else {
+                    YamlErrorInfo::syntax(err, offset)
+                });
             }
         }
     }
     if let Some(e) = user_err {
         return Err(e);
     }
+    if let Some(info) = direct_err {
+        return Err(E::from(info));
+    }
     if !need_fallback {
         return Ok(());
     }
     let mut reusable_sink = Some(TapeSink::with_capacity(src, (src.len() >> 4).min(256)));
     let mut doc_idx = 0usize;
-    let parse_res = parse_fast_yaml_docs(src, max_depth, |doc, limits| {
+    let parse_res = parse_fast_yaml_docs_offset(src, max_depth, |doc, limits| {
         let cur = doc_idx;
         doc_idx += 1;
         if cur < emitted_docs {
-            let _ = Projector::new(
-                FastBackend::new(doc),
-                ValidateSink,
-                dup_policy,
-                limits,
-                schema,
-            )
-            .run()?;
+            let _ = run_fast_projector(doc, ValidateSink, dup_policy, limits, schema)?;
             return Ok(true);
         }
         let mut ts = reusable_sink.take().unwrap();
         ts.reset();
-        let (mut ts, _) =
-            Projector::new(FastBackend::new(doc), ts, dup_policy, limits, schema).run()?;
+        let (mut ts, _) = run_fast_projector(doc, ts, dup_policy, limits, schema)?;
         let res = {
-            let tape = ts
-                .finish_in_place(doc.root_close())
-                .map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))?;
+            let tape = ts.finish_in_place(doc.root_close()).map_err(|_| {
+                YamlErrorInfo::syntax(EE::Limit(CstLimitError::NodeLimitExceeded), 0)
+            })?;
             on_doc(tape)
         };
         reusable_sink = Some(ts);

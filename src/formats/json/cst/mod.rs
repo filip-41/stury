@@ -24,7 +24,9 @@ use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 
 pub(crate) use format::convert_cst_to_strict_json;
 pub(crate) use parse::decode_json_string_or_ident;
+#[cfg(test)]
 pub(crate) use parse::parse_json_cst_with_depth;
+pub(crate) use parse::parse_json_cst_with_depth_offset;
 pub use parse::{parse_json_cst, project_json_tape};
 
 /// JSON syntax dialect supported by the lossless CST parser and editor.

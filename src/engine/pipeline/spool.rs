@@ -21,6 +21,10 @@ use super::StageId;
 
 /// Streaming batch consumer receiving output batches from a [`super::PipelineGraph`].
 pub trait BatchSink: Send {
+    /// Updates output column names and schema when an operator determines its final output
+    /// metadata dynamically during execution (for example, dynamic `PIVOT`).
+    fn set_output_meta(&mut self, _names: &[alloc::string::String], _schema: &[LogicalType]) {}
+
     /// Consumes one materialized output batch.
     fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError>;
 

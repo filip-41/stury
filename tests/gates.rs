@@ -58,7 +58,7 @@ use stury::model::stream::{JsonStreamConfig, StreamEvent};
 use stury::model::write::{FormatWriter, WriteOptions};
 use stury::ops::diff::{DiffError, DiffOp, DiffOptions, DiffValue, diff_tapes};
 use stury::ops::edit::{EditOptions, EditSession, EditStep, EditTarget, ValueSpec};
-use stury::ops::query::QueryEngine;
+use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::{
     EmptyResolver, SchemaLoadOptions, ValidateOptions, ValidateScratch, load_json_schema,
     validate_json_bytes,
@@ -665,6 +665,155 @@ fn gate_bounded_memory_jq_reduce_and_foreach_inputs_streaming() {
     assert!(
         peak_delta <= MAX_PEAK_HEAP_DELTA,
         "jq reduce/foreach inputs peak heap delta {peak_delta} bytes exceeded {MAX_PEAK_HEAP_DELTA}-byte bound"
+    );
+}
+
+#[test]
+fn gate_bounded_memory_sq_inputs_streaming() {
+    // Verify true lazy pull-based `sq` `count(inputs)` and `sum(for r in inputs { yield r.n })`
+    // streaming in a single VM evaluation with automatic `VmStore` GC/compaction across
+    // 64 MiB (release) / 8 MiB (debug) of NDJSON input volume.
+    #[cfg(debug_assertions)]
+    const TARGET_BYTES: usize = 8 << 20;
+    #[cfg(not(debug_assertions))]
+    const TARGET_BYTES: usize = 64 << 20;
+    const MAX_PEAK_HEAP_DELTA: usize = 8 << 20;
+
+    struct LazyNdjsonGen {
+        pad: String,
+        target_bytes: usize,
+        emitted_bytes: usize,
+        rows: u64,
+        expected_sum: i64,
+        line_buf: String,
+    }
+
+    impl LazyNdjsonGen {
+        fn new(target_bytes: usize) -> Self {
+            Self {
+                pad: "x".repeat(256),
+                target_bytes,
+                emitted_bytes: 0,
+                rows: 0,
+                expected_sum: 0,
+                line_buf: String::with_capacity(320),
+            }
+        }
+    }
+
+    impl JqInputSource for LazyNdjsonGen {
+        fn next_input(&mut self, store: &mut VmStore<'_>) -> Result<Option<ValueHandle>, String> {
+            if self.emitted_bytes >= self.target_bytes {
+                return Ok(None);
+            }
+            use std::fmt::Write as _;
+            self.line_buf.clear();
+            let n = (self.rows % 97) as i64;
+            let _ = writeln!(
+                self.line_buf,
+                "{{\"id\":{},\"n\":{n},\"pad\":\"{}\"}}",
+                self.rows, self.pad
+            );
+            self.emitted_bytes += self.line_buf.len();
+            self.expected_sum += n;
+            self.rows += 1;
+            QueryEngine::json_parse_hook()
+                .parse_json(self.line_buf.as_bytes(), store)
+                .map(Some)
+        }
+    }
+
+    let eng = QueryEngine::new();
+    let count_prog = eng.compile_sq("count(inputs)").expect("compile sq count");
+    let sum_prog = eng
+        .compile_sq("sum(for r in inputs { yield r.n })")
+        .expect("compile sq sum");
+    let count_bc = count_prog.bytecode.as_ref().expect("count bytecode");
+    let sum_bc = sum_prog.bytecode.as_ref().expect("sum bytecode");
+
+    let mut count_res = 0i64;
+    let mut sum_res = 0i64;
+    let mut expected_rows = 0u64;
+    let mut expected_sum = 0i64;
+    let mut count_compactions = 0u64;
+    let mut sum_compactions = 0u64;
+
+    let peak_delta = measure_peak_heap_delta(|| {
+        let opts = SqRunOptions {
+            max_steps: 200_000_000,
+            max_mem_bytes: 16 << 20,
+            ..SqRunOptions::default()
+        };
+
+        {
+            let mut sess = JqSession::new(count_bc);
+            let mut store = VmStore::new(b"");
+            let mut src = LazyNdjsonGen::new(TARGET_BYTES);
+            let mut host = QueryEngine::new_sq_eval_host(opts.max_steps);
+            let mut emitted = 0u64;
+            eng.eval_sq_stream_with_inputs(
+                &mut sess,
+                ValueHandle::NULL,
+                &mut src,
+                &mut store,
+                host.as_mut(),
+                &opts,
+                |sv| {
+                    emitted += 1;
+                    if let ScalarValue::Int64(v) = sv {
+                        count_res = v;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("sq count(inputs)");
+            assert_eq!(emitted, 1);
+            expected_rows = src.rows;
+            count_compactions = store.compactions_run;
+        }
+
+        {
+            let mut sess = JqSession::new(sum_bc);
+            let mut store = VmStore::new(b"");
+            let mut src = LazyNdjsonGen::new(TARGET_BYTES);
+            let mut host = QueryEngine::new_sq_eval_host(opts.max_steps);
+            let mut emitted = 0u64;
+            eng.eval_sq_stream_with_inputs(
+                &mut sess,
+                ValueHandle::NULL,
+                &mut src,
+                &mut store,
+                host.as_mut(),
+                &opts,
+                |sv| {
+                    emitted += 1;
+                    if let ScalarValue::Int64(v) = sv {
+                        sum_res = v;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("sq sum(for r in inputs)");
+            assert_eq!(emitted, 1);
+            expected_sum = src.expected_sum;
+            sum_compactions = store.compactions_run;
+        }
+    });
+
+    assert_eq!(count_res as u64, expected_rows);
+    assert_eq!(sum_res, expected_sum);
+    assert!(expected_rows >= 20_000);
+    assert!(
+        count_compactions > 0,
+        "expected periodic VmStore GC compaction during sq count(inputs)"
+    );
+    assert!(
+        sum_compactions > 0,
+        "expected periodic VmStore GC compaction during sq sum(for r in inputs)"
+    );
+    assert!(
+        peak_delta <= MAX_PEAK_HEAP_DELTA,
+        "sq inputs peak heap delta {peak_delta} bytes exceeded {MAX_PEAK_HEAP_DELTA}-byte bound"
     );
 }
 

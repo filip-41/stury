@@ -138,7 +138,9 @@ impl fmt::Display for EditError {
                 Self::BadXmlComment => "invalid XML comment text",
                 Self::EmptyMarkupArray => "markup format cannot represent an empty array",
                 Self::RootShape => "disallowed root shape for target format",
-                Self::AliasUnshare => "edit would unshare a YAML alias/anchor",
+                Self::AliasUnshare => {
+                    "edit would unshare a YAML alias/anchor (pass --edit-anchors on CLI, or edit_anchors: true in MCP, to unshare and edit independently)"
+                }
                 Self::LayoutConflict => "edit conflicts with container layout",
                 Self::FormulaProtected => "target is protected by a formula",
                 Self::InvalidResult => "edit produced an invalid document",

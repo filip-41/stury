@@ -246,7 +246,17 @@ impl<P: XmlModePolicy> XmlParser<P> {
         }
     }
 
-    pub(crate) fn parse_document(mut self) -> Result<P::Sink, EE> {
+    #[cfg(feature = "cst")]
+    pub(crate) fn parse_document(self) -> Result<P::Sink, EE> {
+        self.parse_document_with_offset().map_err(|(e, _)| e)
+    }
+
+    pub(crate) fn parse_document_with_offset(mut self) -> Result<P::Sink, (EE, usize)> {
+        self.parse_document_inner().map_err(|e| (e, self.cx.pos))?;
+        Ok(self.sink)
+    }
+
+    fn parse_document_inner(&mut self) -> Result<(), EE> {
         let bom = P::bytes(&self.sink).starts_with(&[0xEF, 0xBB, 0xBF]);
         P::doc(&mut self.sink, &mut self.cx.pos, DocEv::Start(bom))?;
         self.cx.pos = usize::from(bom) * 3;
@@ -282,7 +292,7 @@ impl<P: XmlModePolicy> XmlParser<P> {
         }
         let end = self.cx.pos;
         P::doc(&mut self.sink, &mut self.cx.pos, DocEv::End(end))?;
-        Ok(self.sink)
+        Ok(())
     }
 
     fn parse_misc_run(&mut self) -> Result<(), EE> {

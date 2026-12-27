@@ -925,7 +925,15 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 None => self.live_mem_bytes() > self.cfg.max_mem_bytes,
             };
             if still {
-                return Err(eval_err(JqEvalErrorKind::Memory, "memory limit exceeded"));
+                let msg = if self.cfg.max_mem_bytes > 0 {
+                    alloc::format!(
+                        "memory limit exceeded (limit: {} bytes)",
+                        self.cfg.max_mem_bytes
+                    )
+                } else {
+                    alloc::string::String::from("memory limit exceeded")
+                };
+                return Err(eval_err(JqEvalErrorKind::Memory, &msg));
             }
         }
         Ok(())

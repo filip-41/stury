@@ -439,6 +439,30 @@ impl QueryEngine {
         Ok(vals)
     }
 
+    /// Evaluates a `sq` program pulling `inputs` lazily from `next_input` and streaming emitted
+    /// values into `on_val` in bounded memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_sq_stream_with_inputs(
+        &self,
+        sess: &mut JqSession<'_>,
+        input: ValueHandle,
+        next_input: &mut dyn crate::engine::vm::JqInputSource,
+        store: &mut VmStore<'_>,
+        host: &mut dyn SqHostHook,
+        opts: &SqRunOptions<'_>,
+        on_val: impl FnMut(ScalarValue) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let mut hooks = JqRuntimeHooks {
+            next_input: Some(next_input),
+            clock: opts.clock,
+            cancel: opts.cancel,
+            json_parse: default_json_parse_hook(),
+            sq_host: Some(host),
+            ..JqRuntimeHooks::default()
+        };
+        self.stream_sq_session(sess, input, store, &mut hooks, opts, 64, true, on_val)
+    }
+
     fn primary_to_handle(
         &self,
         store: &mut VmStore<'_>,

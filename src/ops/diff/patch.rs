@@ -334,15 +334,19 @@ fn resolve_node(
     session: &mut EditSession,
     steps: &[EditStep<'_>],
     full_path: &str,
+    mutating: bool,
 ) -> Result<NodeId, PatchError> {
-    session
-        .resolve(EditTarget::Path(steps))
-        .map_err(|e| match e {
-            EditError::NotFound => not_found(full_path),
-            other => PatchError::CstEdit(other),
-        })?
-        .as_node()
-        .ok_or_else(|| invalid_target(full_path, "resolved CST target is not a branch node"))
+    let res = if mutating {
+        session.resolve_for_edit(EditTarget::Path(steps))
+    } else {
+        session.resolve(EditTarget::Path(steps))
+    };
+    res.map_err(|e| match e {
+        EditError::NotFound => not_found(full_path),
+        other => PatchError::CstEdit(other),
+    })?
+    .as_node()
+    .ok_or_else(|| invalid_target(full_path, "resolved CST target is not a branch node"))
 }
 
 pub(crate) fn resolve_cst_steps<'a>(
@@ -350,18 +354,35 @@ pub(crate) fn resolve_cst_steps<'a>(
     segs: &'a [String],
     full_path: &str,
 ) -> Result<(Vec<EditStep<'a>>, NodeId), PatchError> {
+    resolve_cst_steps_mode(session, segs, full_path, false)
+}
+
+fn resolve_cst_steps_mut<'a>(
+    session: &mut EditSession,
+    segs: &'a [String],
+    full_path: &str,
+) -> Result<(Vec<EditStep<'a>>, NodeId), PatchError> {
+    resolve_cst_steps_mode(session, segs, full_path, true)
+}
+
+fn resolve_cst_steps_mode<'a>(
+    session: &mut EditSession,
+    segs: &'a [String],
+    full_path: &str,
+    mutating: bool,
+) -> Result<(Vec<EditStep<'a>>, NodeId), PatchError> {
     let driver = driver_for_format(session.format())?;
     let special = (driver.patch_caps() & patch_caps::SPECIAL_SEG) != 0;
     let is_ambig =
         |s: &str| parse_rfc6901_index(s).is_some() || s == "-" || (special && s.starts_with('@'));
     if !segs.iter().any(|s| is_ambig(s)) {
         let steps: Vec<_> = segs.iter().map(|s| EditStep::Key(s.as_str())).collect();
-        let nid = resolve_node(session, &steps, full_path)?;
+        let nid = resolve_node(session, &steps, full_path, mutating)?;
         return Ok((steps, nid));
     }
     let (mut steps, mut cur_nid) = (
         Vec::with_capacity(segs.len()),
-        Some(resolve_node(session, &[], full_path)?),
+        Some(resolve_node(session, &[], full_path, mutating)?),
     );
     for seg in segs {
         if !is_ambig(seg) {
@@ -369,7 +390,7 @@ pub(crate) fn resolve_cst_steps<'a>(
             cur_nid = None;
             continue;
         }
-        let nid = cur_nid.map_or_else(|| resolve_node(session, &steps, full_path), Ok)?;
+        let nid = cur_nid.map_or_else(|| resolve_node(session, &steps, full_path, mutating), Ok)?;
         if driver.is_array_container(session.tree(), nid, steps.last().copied(), None) {
             let idx = parse_arr_idx(seg, full_path)?;
             steps.push(EditStep::Index(idx));
@@ -387,10 +408,12 @@ pub(crate) fn resolve_cst_steps<'a>(
             .flatten();
             cur_nid = Some(match fast {
                 Some(v) => v,
-                None => resolve_node(session, &steps, full_path).map_err(|e| match e {
-                    PatchError::NotFound { .. } => oob(full_path),
-                    other => other,
-                })?,
+                None => {
+                    resolve_node(session, &steps, full_path, mutating).map_err(|e| match e {
+                        PatchError::NotFound { .. } => oob(full_path),
+                        other => other,
+                    })?
+                }
             });
             continue;
         }
@@ -398,15 +421,21 @@ pub(crate) fn resolve_cst_steps<'a>(
             Some(PatchStep::Exact(st)) => steps.push(st),
             Some(PatchStep::IndexOrKey(idx)) => {
                 steps.push(EditStep::Index(idx));
-                if session.resolve(EditTarget::Path(&steps)).is_err() {
+                let probe = if mutating {
+                    session.resolve_for_edit(EditTarget::Path(&steps))
+                } else {
+                    session.resolve(EditTarget::Path(&steps))
+                };
+                if probe.is_err() {
                     *steps.last_mut().unwrap() = EditStep::Key(seg.as_str());
                 }
             }
             None => steps.push(EditStep::Key(seg.as_str())),
         }
-        cur_nid = Some(resolve_node(session, &steps, full_path)?);
+        cur_nid = Some(resolve_node(session, &steps, full_path, mutating)?);
     }
-    let final_nid = cur_nid.map_or_else(|| resolve_node(session, &steps, full_path), Ok)?;
+    let final_nid =
+        cur_nid.map_or_else(|| resolve_node(session, &steps, full_path, mutating), Ok)?;
     Ok((steps, final_nid))
 }
 
@@ -500,7 +529,7 @@ fn try_plan_leaf(
     else {
         return Ok(false);
     };
-    let (parent_steps, parent_nid) = resolve_cst_steps(session, parent_segs, full_path)?;
+    let (parent_steps, parent_nid) = resolve_cst_steps_mut(session, parent_segs, full_path)?;
     let spec = op_val.map(|(v, _)| v.to_value_spec()).transpose()?;
     let value = spec.as_ref().zip(op_val).map(|(s, (_, m))| (s, m));
     let map_nf = |e| match e {
@@ -543,7 +572,7 @@ fn apply_op_session(
         DiffOp::Replace { path, value, .. } => {
             let segs = decode_and_charge(path, value, opts, budget)?;
             if !try_plan_leaf(session, &segs, path, Some((value, true)))? {
-                let (steps, nid) = resolve_cst_steps(session, &segs, path)?;
+                let (steps, nid) = resolve_cst_steps_mut(session, &segs, path)?;
                 replace_target(session, &segs, &steps, nid, path, value, opts, budget)?;
             }
             Ok(())
@@ -704,7 +733,7 @@ fn add_to_session(
             .set(EditTarget::Path(&[]), value.to_value_spec()?)
             .map_err(Into::into);
     };
-    let (parent_steps, parent_nid) = resolve_cst_steps(session, parent_segs, full_path)?;
+    let (parent_steps, parent_nid) = resolve_cst_steps_mut(session, parent_segs, full_path)?;
     let driver = driver_for_format(session.format())?;
     let (spec, p_last) = (value.to_value_spec()?, parent_steps.last().copied());
     if let PatchPlan::ReconcileAot { nodes } =
@@ -742,10 +771,14 @@ fn add_to_session(
     }
     let mut full = parent_steps.clone();
     full.push(EditStep::Key(last.as_str()));
-    if let Ok(existing) = session.resolve(EditTarget::Path(&full))
-        && let Some(nid) = existing.as_node()
-    {
-        return replace_target(session, segs, &full, nid, full_path, value, opts, budget);
+    match session.resolve_for_edit(EditTarget::Path(&full)) {
+        Ok(existing) => {
+            if let Some(nid) = existing.as_node() {
+                return replace_target(session, segs, &full, nid, full_path, value, opts, budget);
+            }
+        }
+        Err(EditError::NotFound) => {}
+        Err(other) => return Err(PatchError::CstEdit(other)),
     }
     session.insert(
         EditTarget::Path(&parent_steps),
@@ -767,7 +800,7 @@ fn remove_from_session(
         return Err(invalid_target(full_path, "cannot remove document root"));
     }
     if !try_plan_leaf(session, segs, full_path, None)? {
-        let (full_steps, target_nid) = resolve_cst_steps(session, segs, full_path)?;
+        let (full_steps, target_nid) = resolve_cst_steps_mut(session, segs, full_path)?;
         delete_extra_siblings(session, target_nid, full_steps.last().copied())?;
         session.delete(EditTarget::Path(&full_steps))?;
     }
@@ -842,8 +875,8 @@ fn try_cst_move(
     else {
         return Ok(false);
     };
-    let (src_steps, src_nid) = resolve_cst_steps(session, from_segs, from)?;
-    let (_, src_parent_nid) = resolve_cst_steps(session, src_parent, from)?;
+    let (src_steps, src_nid) = resolve_cst_steps_mut(session, from_segs, from)?;
+    let (_, src_parent_nid) = resolve_cst_steps_mut(session, src_parent, from)?;
     let src_kind = session.tree().kind_of(src_parent_nid);
     if matches!(
         src_kind,
@@ -853,7 +886,7 @@ fn try_cst_move(
     {
         return Ok(false);
     }
-    let (dst_parent_steps, dst_parent_nid) = resolve_cst_steps(session, dst_parent, path)?;
+    let (dst_parent_steps, dst_parent_nid) = resolve_cst_steps_mut(session, dst_parent, path)?;
     let dst_kind = session.tree().kind_of(dst_parent_nid);
     let is_map = |k| matches!(k, Some(SyntaxKind::OBJECT | SyntaxKind::MAPPING));
     let is_seq = |k| matches!(k, Some(SyntaxKind::ARRAY | SyntaxKind::SEQUENCE));

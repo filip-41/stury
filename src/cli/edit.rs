@@ -161,18 +161,60 @@ fn root_markup_tag(tape: &stury::model::TreeTape<'_>) -> Option<String> {
     Some(String::from_utf8_lossy(raw).into_owned())
 }
 
-fn diagnose_edit_error(nm: &str, s: &EditSession, path: &[Step], err: EditError) -> E {
+fn diagnose_edit_error(nm: &str, s: &mut EditSession, path: &[Step], err: EditError) -> E {
     if !matches!(err, EditError::NotFound | EditError::InvalidTarget) || path.is_empty() {
         return E::rt_at(nm, err);
     }
     let full = format_step_path(path);
+    let is_markup = matches!(s.format(), F::Xml | F::Html);
+    let is_hash_text =
+        is_markup && matches!(path.last(), Some(Step::Key(k)) if k == "#text") && path.len() >= 2;
+    if s.format() == F::Html {
+        let mut prefix: Vec<EditStep<'_>> = Vec::with_capacity(path.len());
+        for (idx, st) in path.iter().enumerate() {
+            match st {
+                Step::Key(k) => prefix.push(EditStep::Key(k)),
+                Step::Idx(i) if *i >= 0 => prefix.push(EditStep::Index(*i as usize)),
+                Step::Idx(_) => break,
+            }
+            if s.resolve(EditTarget::Path(&prefix)).is_err() {
+                if idx == 0 {
+                    break;
+                }
+                let parent = format_step_path(&path[..idx]);
+                if is_hash_text && idx + 1 == path.len() {
+                    return E::rt_at(
+                        nm,
+                        format!("target member or index not found at path '{full}'"),
+                    )
+                    .with_hint(format!(
+                        "HTML element text is set on the element directly; try '{parent} = ...' instead of '.\"#text\"'"
+                    ));
+                }
+                return match st {
+                    Step::Key(k) if k.starts_with('@') => E::rt_at(
+                        nm,
+                        format!("attribute '{k}' not found at '{parent}' (path '{full}')"),
+                    )
+                    .with_hint("pass --create to insert missing attributes or elements"),
+                    Step::Key(k) => E::rt_at(
+                        nm,
+                        format!("key '{k}' not found at '{parent}' (path '{full}')"),
+                    )
+                    .with_hint("pass --create to insert missing keys"),
+                    Step::Idx(raw_i) => E::rt_at(
+                        nm,
+                        format!("index [{raw_i}] not found at '{parent}' (path '{full}')"),
+                    ),
+                };
+            }
+        }
+    }
     let Ok((tape, _, _)) = s.project_tape() else {
         return E::rt_at(nm, format!("{err} at path '{full}'"));
     };
     let unwrapped_root = tape.to_scalar(0);
-    let markup_root_tag = matches!(s.format(), F::Xml | F::Html)
-        .then(|| root_markup_tag(&tape))
-        .flatten();
+    let markup_root_tag = is_markup.then(|| root_markup_tag(&tape)).flatten();
     let root = match &markup_root_tag {
         Some(tag) => ScalarValue::Struct(vec![(tag.clone().into_boxed_str(), unwrapped_root)]),
         None => unwrapped_root,
@@ -199,8 +241,19 @@ fn diagnose_edit_error(nm: &str, s: &EditSession, path: &[Step], err: EditError)
                         && let Some((_, ScalarValue::Struct(inner))) = fs.first()
                         && inner.iter().any(|(fk, _)| fk.as_ref() == k.as_str())
                     {
+                        if is_hash_text {
+                            let elem_path = format_step_path(&path[..path.len() - 1]);
+                            cli_err = cli_err.with_hint(format!(
+                                "XML/HTML edit paths include the root element tag and set element text directly (omit '.\"#text\"'); try '.{tag}{elem_path} = ...' (root element: '{tag}')"
+                            ));
+                        } else {
+                            cli_err = cli_err.with_hint(format!(
+                                "XML/HTML edit paths include the root element tag; try '.{tag}{full}' (root element: '{tag}')"
+                            ));
+                        }
+                    } else if is_hash_text && idx + 1 == path.len() {
                         cli_err = cli_err.with_hint(format!(
-                            "XML/HTML edit paths include the root element tag; try '.{tag}{full}' (root element: '{tag}')"
+                            "XML/HTML element text is set on the element directly; try '{parent} = ...' instead of '.\"#text\"'"
                         ));
                     } else if let Some(sug) = did_you_mean(k, keys.iter().copied()) {
                         cli_err = cli_err.with_hint(format!(
@@ -240,6 +293,15 @@ fn diagnose_edit_error(nm: &str, s: &EditSession, path: &[Step], err: EditError)
                 } else {
                     format_step_path(&path[..idx])
                 };
+                if is_hash_text && idx + 1 == path.len() {
+                    return E::rt_at(
+                        nm,
+                        format!("target member or index not found at path '{full}'"),
+                    )
+                    .with_hint(format!(
+                        "XML/HTML element text is set on the element directly; try '{parent} = ...' instead of '.\"#text\"'"
+                    ));
+                }
                 return E::rt_at(
                     nm,
                     format!(
@@ -250,7 +312,14 @@ fn diagnose_edit_error(nm: &str, s: &EditSession, path: &[Step], err: EditError)
             }
         }
     }
-    E::rt_at(nm, format!("{err} at path '{full}'"))
+    let mut cli_err = E::rt_at(nm, format!("{err} at path '{full}'"));
+    if is_hash_text {
+        let elem_path = format_step_path(&path[..path.len() - 1]);
+        cli_err = cli_err.with_hint(format!(
+            "XML/HTML element text is set on the element directly; try '{elem_path} = ...' instead of '.\"#text\"'"
+        ));
+    }
+    cli_err
 }
 
 fn find_delims(s: &str, delim: u8, once: bool) -> Vec<usize> {
@@ -292,11 +361,20 @@ fn parse_edit_path(raw: &str) -> Result<Vec<Step>, E> {
         return Ok(Vec::new());
     }
     let rest = s.strip_prefix('.').ok_or_else(|| {
-        E::compile(
+        let mut err = E::compile(
             format!("stury: edit path must start with '.', got '{s}'"),
             Some(raw),
             Some(0),
-        )
+        );
+        if matches!(
+            s.split_whitespace().next(),
+            Some("set" | "set?" | "insert" | "drop" | "move" | "append" | "prepend" | "merge" | "for")
+        ) {
+            err = err.with_hint(
+                "positional/conditional edits ('insert ... before|after ...', 'move', 'for') use sq update syntax — write the whole script with 'set input.a = 1; insert k = v after input.a' (or pass --sq)",
+            );
+        }
+        err
     })?;
     let (bs, mut out, mut i) = (rest.as_bytes(), Vec::new(), 0usize);
     while i < bs.len() {
@@ -406,19 +484,47 @@ fn parse_edit_script(script: &str) -> Result<Vec<EditOp>, E> {
         } else if let Some(inn) = st.strip_prefix("add(").and_then(|s| s.strip_suffix(')'))
             && let Some(&semi) = find_delims(inn, b';', true).first()
         {
-            let p = parse_edit_path(&inn[..semi])?;
-            let t = fjson::build(inn[semi + 1..].trim().as_bytes()).map_err(|e| {
-                E::compile(
-                    format!("stury: add() value is not valid JSON: {e}"),
+            let path_part = &inn[..semi];
+            let val_part = inn[semi + 1..].trim();
+            if path_part.contains(" after ") || path_part.contains(" before ") {
+                return Err(E::compile(
+                    format!("stury: invalid path in add(): '{path_part}'"),
                     Some(script),
                     None,
                 )
+                .with_hint(
+                    "for positional insertion before/after a sibling, use sq update syntax: 'insert key = value before|after input.anchor'",
+                ));
+            }
+            let p = parse_edit_path(path_part)?;
+            let t = fjson::build(val_part.as_bytes()).map_err(|e| {
+                let mut err = E::compile(
+                    format!("stury: add() value is not valid JSON: {e}"),
+                    Some(script),
+                    None,
+                );
+                if val_part.contains(';') {
+                    err = err.with_hint(
+                        "add(.path; <json>) takes two arguments; for positional insertion before/after a sibling use sq update syntax: 'insert key = value before|after input.anchor'",
+                    );
+                }
+                err
             })?;
             ops.push(EditOp::Add(p, ValueSpec::from_scalar(&t.to_scalar(0))));
         } else if let Some(inn) = st.strip_prefix("rename(").and_then(|s| s.strip_suffix(')'))
             && let Some(&semi) = find_delims(inn, b';', true).first()
         {
             let r = inn[semi + 1..].trim();
+            if r.starts_with('.') {
+                return Err(E::compile(
+                    format!("stury: rename() expects a new key name, got path '{r}'"),
+                    Some(script),
+                    None,
+                )
+                .with_hint(
+                    "pass only the new key name as a quoted string, e.g. rename(.services.api.image; \"container_image\")",
+                ));
+            }
             let nk = if r.starts_with('"') {
                 dec_jstr(r, "rename()", script, 0)?
             } else {
@@ -436,7 +542,13 @@ fn parse_edit_script(script: &str) -> Result<Vec<EditOp>, E> {
             })?;
             ops.push(EditOp::Set(p, ValueSpec::from_scalar(&t.to_scalar(0))));
         } else {
-            return Err(ce(format!("stury: unsupported edit expression '{st}'")));
+            let mut err = ce(format!("stury: unsupported edit expression '{st}'"));
+            if st.contains("[]") || st.contains("|=") || st.starts_with("if ") {
+                err = err.with_hint(
+                    "dot-path edit supports '.a.b = <json>', 'add()', 'del()', 'rename()'; for conditional/loop edits use sq update syntax: 'for x in input.items where ... { set x.field = ... }'",
+                );
+            }
+            return Err(err);
         }
     }
     Ok(ops)
@@ -1112,10 +1224,12 @@ pub(crate) fn validate_edit_lang(o: &CliOptions) -> Result<(String, String), E> 
             o.lang.name()
         )));
     }
-    if o.explicit_lang && o.lang == QueryLang::Sq && o.filter.is_none() && o.filter_file.is_none() {
-        return Err(E::usage(
-            "stury: edit --sq requires an update expression or -f FILE",
-        ));
+    if o.filter.is_none() && o.filter_file.is_none() && o.merge_patch.is_none() {
+        return Err(E::usage(if o.explicit_lang && o.lang == QueryLang::Sq {
+            "stury: edit --sq requires an update expression or -f FILE"
+        } else {
+            "stury: edit requires an edit expression, -f FILE, or --merge-patch"
+        }));
     }
     resolve_filter(o)
 }

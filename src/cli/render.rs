@@ -630,6 +630,24 @@ impl CliBatchSink {
 }
 
 impl BatchSink for CliBatchSink {
+    fn set_output_meta(&mut self, names: &[String], schema: &[LogicalType]) {
+        match self {
+            Self::Tree(_, c, _) => {
+                c.names = names.to_vec();
+            }
+            Self::Table(inner, _, _) => {
+                inner.set_output_meta(names, schema);
+            }
+            Self::DisplayTable(renderer, c) => {
+                c.names = names.to_vec();
+                if let Some(ren) = renderer.as_mut() {
+                    ren.set_headers(names.to_vec());
+                }
+            }
+            Self::RawTsv { .. } => {}
+        }
+    }
+
     fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
         match self {
             Self::Tree(writer, c, scalar) => {

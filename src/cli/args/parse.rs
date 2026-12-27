@@ -474,6 +474,12 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 return Ok(o);
             }
             Short('V') | Long("version") => {
+                if let Some(extra) = p.next().map_err(uerr)? {
+                    return Err(uerr(format!(
+                        "unexpected argument after --version: {}",
+                        extra.unexpected()
+                    )));
+                }
                 o.show_version = true;
                 return Ok(o);
             }
@@ -1012,7 +1018,14 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 return Err(uerr(format!("unsupported legacy flag '--{l}'")));
             }
             Long(unknown) => {
-                let hint = hint_suffix(unknown, KNOWN_FLAGS, "--");
+                let hint = if matches!(
+                    unknown,
+                    "json" | "jsn" | "yaml" | "yml" | "toml" | "xml" | "csv" | "tsv" | "parquet"
+                ) {
+                    " (use --from/--to to specify a format)".to_owned()
+                } else {
+                    hint_suffix(unknown, KNOWN_FLAGS, "--")
+                };
                 return Err(uerr(format!("invalid option '--{unknown}'{hint}")));
             }
             Value(val) => {

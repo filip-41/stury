@@ -52,6 +52,32 @@ pub(super) fn ed(fmt: F, e: crate::model::diag::EditError) -> SourceError {
     se(fmt, k, &format!("{e}"))
 }
 
+#[cfg(any(
+    feature = "cst",
+    feature = "fmt-xml",
+    feature = "fmt-yaml",
+    feature = "fmt-config"
+))]
+fn ed_at(fmt: F, e: crate::model::diag::EditError, offset: usize) -> SourceError {
+    ed(fmt, e).with_offset(offset as u64)
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn yaml_dup_policy(opts: &ReadOptions) -> fmts::yaml::cst::DuplicateKeyPolicy {
+    opts.yaml_dups
+        .map(fmts::yaml::cst::DuplicateKeyPolicy::from_u8)
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn yaml_err(fmt: F, info: fmts::yaml::cst::YamlErrorInfo) -> SourceError {
+    if info.duplicate_key {
+        se(fmt, K::Corrupt, "duplicate key in YAML mapping").with_offset(info.offset as u64)
+    } else {
+        ed_at(fmt, info.err, info.offset)
+    }
+}
+
 #[cfg(feature = "fmt-sheet")]
 fn open_sheet(bytes: &[u8], fmt: F) -> Result<fmts::sheet::SheetReader<'_>, SourceError> {
     let r = fmts::sheet::SheetReader::open(bytes).map_err(|e| retag_src(fmt, e))?;
@@ -154,8 +180,8 @@ fn with_doc_tape_dyn(
         #[cfg(feature = "fmt-xml")]
         F::Xml => {
             let md = opts.max_depth.unwrap_or(fmts::xml::cst::MAX_XML_DEPTH);
-            let (t, fa) =
-                fmts::xml::parse_xml_to_tape_with_depth(bytes, md).map_err(|e| ed(fmt, e))?;
+            let (t, fa) = fmts::xml::parse_xml_to_tape_with_depth_offset(bytes, md)
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
             invoke(&t, fa.as_ref())
         }
         #[cfg(feature = "fmt-yaml")]
@@ -164,13 +190,13 @@ fn with_doc_tape_dyn(
                 .yaml_schema
                 .map(fmts::yaml::YamlSchema::from_u8)
                 .unwrap_or_default();
-            let t = fmts::yaml::cst::parse_yaml_to_tape_with_schema(
+            let t = fmts::yaml::cst::parse_yaml_to_tape_with_schema_offset(
                 bytes,
                 opts.max_depth.unwrap_or(128),
-                fmts::yaml::cst::DuplicateKeyPolicy::Last,
+                yaml_dup_policy(opts),
                 schema,
             )
-            .map_err(|e| ed(fmt, e))?;
+            .map_err(|e| yaml_err(fmt, e))?;
             invoke(&t, None)
         }
         #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
@@ -179,18 +205,23 @@ fn with_doc_tape_dyn(
                 .yaml_schema
                 .map(fmts::yaml::YamlSchema::from_u8)
                 .unwrap_or_default();
-            let tree = fmts::yaml::cst::parse_yaml_cst_with_depth(
+            let dups = yaml_dup_policy(opts);
+            let tree = fmts::yaml::cst::parse_yaml_cst_with_depth_offset(
                 source_buf(fmt, bytes)?,
                 opts.max_depth.unwrap_or(128),
             )
-            .map_err(|e| ed(fmt, e))?;
-            let (t, fa, _) = fmts::yaml::cst::project_yaml_document_tape_with_schema(
-                &tree,
-                0,
-                fmts::yaml::cst::DuplicateKeyPolicy::Last,
-                schema,
-            )
-            .map_err(|e| ed(fmt, e))?;
+            .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            let (t, fa, _) =
+                fmts::yaml::cst::project_yaml_document_tape_with_schema(&tree, 0, dups, schema)
+                    .map_err(|e| {
+                        if dups == fmts::yaml::cst::DuplicateKeyPolicy::Refuse
+                            && e == crate::model::diag::EditError::SyntaxError
+                        {
+                            se(fmt, K::Corrupt, "duplicate key in YAML mapping")
+                        } else {
+                            ed(fmt, e)
+                        }
+                    })?;
             invoke(&t, fa.as_ref())
         }
         #[cfg(feature = "fmt-html")]
@@ -213,16 +244,27 @@ fn with_doc_tape_dyn(
                     max_nodes: opts.max_nodes.unwrap_or(0),
                 },
             };
-            let t = fmts::toml::parse_toml_tape_with_options(bytes, &to).map_err(|e| ed(fmt, e))?;
+            let t = fmts::toml::parse_toml_tape_with_options_offset(bytes, &to)
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
             invoke(&t, None)
         }
         #[cfg(all(feature = "fmt-config", feature = "cst"))]
-        F::Toml if opts.toml_spec == Some(0) => {
-            let tree = fmts::toml::parse_toml_cst_with_spec(
+        F::Toml => {
+            let spec = if opts.toml_spec == Some(0) {
+                fmts::toml::TomlSpec::V1_0
+            } else {
+                fmts::toml::TomlSpec::V1_1
+            };
+            let limits = fmts::toml::TomlLimits {
+                max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+            };
+            let tree = fmts::toml::parse_toml_cst_with_limits_offset(
                 source_buf(fmt, bytes)?,
-                fmts::toml::TomlSpec::V1_0,
+                spec,
+                limits,
             )
-            .map_err(|e| ed(fmt, e))?;
+            .map_err(|(e, off)| ed_at(fmt, e, off))?;
             let (t, fa, _) = fmts::toml::project_toml_tape(&tree).map_err(|e| ed(fmt, e))?;
             invoke(&t, fa.as_ref())
         }
@@ -262,16 +304,28 @@ fn with_doc_tape_dyn(
         }
         _ => {
             #[cfg(all(feature = "fmt-json", feature = "cst"))]
-            if matches!(fmt, F::Jsonc | F::Json5)
-                && let Some(md) = opts.max_depth
-            {
+            if matches!(fmt, F::Jsonc | F::Json5) {
                 let dialect = fmts::json::cst::JsonDialect::from_format_id(fmt).unwrap();
-                let tree = fmts::json::cst::parse_json_cst_with_depth(
+                let md = opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH);
+                let tree = fmts::json::cst::parse_json_cst_with_depth_offset(
                     source_buf(fmt, bytes)?,
                     dialect,
                     md,
                 )
-                .map_err(|e| ed(fmt, e))?;
+                .map_err(|(e, off)| {
+                    if fmt == F::Jsonc
+                        && let Err(pe) = fmts::json::validate_ext::validate_jsonc(bytes, md)
+                    {
+                        return retag_src(fmt, pe);
+                    }
+                    if fmt == F::Json5
+                        && let Some(Err(pe)) =
+                            fmts::json::validate_ext::validate_json5_fast(bytes, md)
+                    {
+                        return retag_src(fmt, pe);
+                    }
+                    ed_at(fmt, e, off)
+                })?;
                 let (t, fa, _) =
                     fmts::json::cst::project_json_tape(&tree).map_err(|e| ed(fmt, e))?;
                 return invoke(&t, fa.as_ref());
@@ -413,34 +467,43 @@ fn for_each_doc_tape_dyn(
         }),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !opts.preserve_facts => {
-            use fmts::yaml::cst::{self as yc, DuplicateKeyPolicy as D};
+            use fmts::yaml::cst as yc;
             let md = opts.max_depth.unwrap_or(128);
             let schema = opts
                 .yaml_schema
                 .map(fmts::yaml::YamlSchema::from_u8)
                 .unwrap_or_default();
-            stream_tapes!(crate::model::diag::EditError, |e| ed(fmt, e), |emit| {
-                yc::for_each_yaml_doc_tape_with_schema(bytes, md, D::Last, schema, |t| {
+            let dups = yaml_dup_policy(opts);
+            stream_tapes!(yc::YamlErrorInfo, |e| yaml_err(fmt, e), |emit| {
+                yc::for_each_yaml_doc_tape_with_schema_offset(bytes, md, dups, schema, |t| {
                     emit(t, None)
                 })
             })
         }
         #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
         F::Yaml => {
-            use fmts::yaml::cst::{self as yc, DuplicateKeyPolicy as D};
+            use fmts::yaml::cst as yc;
             let schema = opts
                 .yaml_schema
                 .map(fmts::yaml::YamlSchema::from_u8)
                 .unwrap_or_default();
-            let tree = yc::parse_yaml_cst_with_depth(
+            let dups = yaml_dup_policy(opts);
+            let tree = yc::parse_yaml_cst_with_depth_offset(
                 source_buf(fmt, bytes)?,
                 opts.max_depth.unwrap_or(128),
             )
-            .map_err(|e| ed(fmt, e))?;
+            .map_err(|(e, off)| ed_at(fmt, e, off))?;
             for i in 0..yc::document_nodes(&tree).len() {
-                let (t, fa, _) =
-                    yc::project_yaml_document_tape_with_schema(&tree, i, D::Last, schema)
-                        .map_err(|e| ed(fmt, e))?;
+                let (t, fa, _) = yc::project_yaml_document_tape_with_schema(&tree, i, dups, schema)
+                    .map_err(|e| {
+                        if dups == yc::DuplicateKeyPolicy::Refuse
+                            && e == crate::model::diag::EditError::SyntaxError
+                        {
+                            se(fmt, K::Corrupt, "duplicate key in YAML mapping")
+                        } else {
+                            ed(fmt, e)
+                        }
+                    })?;
                 check_tape_limits(fmt, opts, &t)?;
                 if !cb(&t, fa.as_ref()) {
                     return Ok(());
@@ -513,12 +576,12 @@ pub fn validate_bytes(
             }
             #[cfg(feature = "cst")]
             {
-                let tree = fmts::json::cst::parse_json_cst_with_depth(
+                let tree = fmts::json::cst::parse_json_cst_with_depth_offset(
                     source_buf(fmt, bytes)?,
                     fmts::json::cst::JsonDialect::Json5,
                     md,
                 )
-                .map_err(|e| ed(fmt, e))?;
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
                 fmts::json::cst::project_json_tape(&tree)
                     .map(|_| ())
                     .map_err(|e| ed(fmt, e))
@@ -545,34 +608,38 @@ pub fn validate_bytes(
                 .map_err(|e| retag_src(fmt, e))
         }
         #[cfg(feature = "fmt-config")]
-        F::Toml if opts.max_depth.is_none() && !has_node_cap => if opts.toml_spec == Some(0) {
-            fmts::toml::validate_with_spec(bytes, fmts::toml::TomlSpec::V1_0)
-        } else {
-            fmts::toml::validate(bytes)
+        F::Toml if opts.max_depth.is_none() && !has_node_cap => {
+            let spec = if opts.toml_spec == Some(0) {
+                fmts::toml::TomlSpec::V1_0
+            } else {
+                fmts::toml::TomlSpec::V1_1
+            };
+            fmts::toml::validate_with_spec_offset(bytes, spec)
+                .map_err(|(e, off)| ed_at(fmt, e, off))
         }
-        .map_err(|e| ed(fmt, e)),
         #[cfg(feature = "fmt-config")]
         F::Hcl if opts.max_depth.is_none() && !has_node_cap => {
             fmts::hcl::validate(bytes).map_err(|e| ed(fmt, e))
         }
         #[cfg(feature = "fmt-xml")]
-        F::Xml if !has_node_cap => fmts::xml::validate_xml_with_depth(
+        F::Xml if !has_node_cap => fmts::xml::validate_xml_with_depth_offset(
             bytes,
             opts.max_depth.unwrap_or(fmts::xml::cst::MAX_XML_DEPTH),
         )
-        .map_err(|e| ed(fmt, e)),
+        .map_err(|(e, off)| ed_at(fmt, e, off)),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !has_node_cap => {
             let schema = opts
                 .yaml_schema
                 .map(fmts::yaml::YamlSchema::from_u8)
                 .unwrap_or_default();
-            fmts::yaml::cst::validate_yaml_with_depth_and_schema(
+            fmts::yaml::cst::validate_yaml_with_depth_schema_dups_offset(
                 bytes,
                 opts.max_depth.unwrap_or(128),
+                yaml_dup_policy(opts),
                 schema,
             )
-            .map_err(|e| ed(fmt, e))
+            .map_err(|e| yaml_err(fmt, e))
         }
         #[cfg(feature = "fmt-binary")]
         F::Cbor if !has_node_cap => {

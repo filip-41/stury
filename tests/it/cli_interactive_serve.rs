@@ -1230,3 +1230,225 @@ fn mcp_edit_patch_merge_impact_and_jailed_file_paths() {
     );
     let _ = (base_p, ours_p, theirs_p);
 }
+
+#[test]
+fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
+    // 1. Dedicated per-language help topics (`sq`, `sql`, `jq`, `jsonpath`, `xpath`, `css`, `peg`)
+    //    and `stury help edit` documenting sq update syntax.
+    for (topic, needle) in [
+        ("sq", "insert tls = true after input.server.port"),
+        ("sql", "SELECT"),
+        ("jq", "64-bit"),
+        ("jsonpath", "RFC 9535"),
+        ("xpath", "--xpath-ns"),
+        ("css", "attr{name}"),
+        ("peg", "--peg"),
+        ("edit", "SQ UPDATE SYNTAX"),
+    ] {
+        let out = run_cli(&["help", topic], None);
+        assert_eq!(code_of(&out), 0, "help {topic} stderr={}", stderr_str(&out));
+        let s = stdout_str(&out);
+        assert!(s.contains(needle), "help {topic} missing {needle:?}:\n{s}");
+    }
+
+    let tmp = TempDir::new("agent-ergonomics");
+    let toml_p = tmp.write("rt.toml", "[server]\nport = 8080\n");
+    let yaml_p = tmp.write(
+        "svc.yaml",
+        "defaults: &def\n  timeout_s: 30 # shared\nservices:\n  worker: *def\n  billing: *def\n",
+    );
+    let csv_p = tmp.write(
+        "cities.csv",
+        "city,country,pop\nOslo,NO,709000\nBergen,NO,286000\n",
+    );
+    let xml_p = tmp.write(
+        "sla.xml",
+        "<sla:cat xmlns:sla=\"https://ops.example/v1\"><sla:p name=\"api\">120</sla:p></sla:cat>\n",
+    );
+    let nd_out = tmp.path("agg.ndjson");
+
+    // 2. Self-correcting edit & SQL diagnostics.
+    let mix_err = run_cli(
+        &[
+            "edit",
+            ".server.port = 9090 | insert tls = true after .server.port",
+            toml_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_ne!(code_of(&mix_err), 0);
+    assert!(
+        stderr_str(&mix_err).contains("sq update syntax"),
+        "stderr={}",
+        stderr_str(&mix_err)
+    );
+
+    let add3_err = run_cli(
+        &[
+            "edit",
+            "add(.server.tls; true; \"after\")",
+            toml_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_ne!(code_of(&add3_err), 0);
+    assert!(
+        stderr_str(&add3_err).contains("insert key = value before|after"),
+        "stderr={}",
+        stderr_str(&add3_err)
+    );
+
+    let ren_err = run_cli(
+        &[
+            "edit",
+            "rename(.server.port; .server.listen)",
+            toml_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_ne!(code_of(&ren_err), 0);
+    assert!(
+        stderr_str(&ren_err).contains("quoted string"),
+        "stderr={}",
+        stderr_str(&ren_err)
+    );
+
+    let sq_dot_err = run_cli(
+        &[
+            "edit",
+            "--sq",
+            "set .server.port = 9090",
+            toml_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_ne!(code_of(&sq_dot_err), 0);
+    assert!(
+        stderr_str(&sq_dot_err).contains("'input' before '.'"),
+        "stderr={}",
+        stderr_str(&sq_dot_err)
+    );
+
+    let unnest_err = run_cli(
+        &["--sql", "SELECT UNNEST(items) FROM _"],
+        Some(b"{\"items\":[1,2]}\n"),
+    );
+    assert_ne!(code_of(&unnest_err), 0);
+    assert!(
+        stderr_str(&unnest_err).contains("CROSS JOIN UNNEST")
+            && stderr_str(&unnest_err).contains("--sq"),
+        "stderr={}",
+        stderr_str(&unnest_err)
+    );
+
+    // 3. `-o *.ndjson` without `-c`/`--to` emits valid compact single-line NDJSON.
+    let nd_run = run_cli(
+        &[
+            "--sql",
+            "-o",
+            nd_out.to_str().unwrap(),
+            "SELECT city, pop FROM _ ORDER BY pop DESC",
+            csv_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&nd_run), 0, "stderr={}", stderr_str(&nd_run));
+    let nd_lines: Vec<String> = std::fs::read_to_string(&nd_out)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        nd_lines.len(),
+        2,
+        "expected 2 NDJSON lines, got {nd_lines:?}"
+    );
+    assert!(nd_lines[0].contains("\"Oslo\"") && nd_lines[1].contains("\"Bergen\""));
+
+    // 4. `stury patch` on YAML aliases: refuses with `--edit-anchors` hint by default, succeeds with `--edit-anchors`.
+    let patch_refuse = run_cli(
+        &[
+            "patch",
+            r#"[{"op":"replace","path":"/services/worker/timeout_s","value":90}]"#,
+            yaml_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_ne!(code_of(&patch_refuse), 0);
+    assert!(
+        stderr_str(&patch_refuse).contains("--edit-anchors"),
+        "expected --edit-anchors hint, got: {}",
+        stderr_str(&patch_refuse)
+    );
+
+    let patch_ok = run_cli(
+        &[
+            "patch",
+            "--edit-anchors",
+            r#"[{"op":"replace","path":"/services/worker/timeout_s","value":90}]"#,
+            yaml_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&patch_ok), 0, "stderr={}", stderr_str(&patch_ok));
+    let patched_yaml = stdout_str(&patch_ok);
+    assert!(
+        patched_yaml.contains("timeout_s: 90")
+            && patched_yaml.contains("timeout_s: 30 # shared")
+            && patched_yaml.contains("billing: *def"),
+        "patched_yaml:\n{patched_yaml}"
+    );
+
+    // 5. MCP: tabular CSV SQL/inspect, namespaced XPath (`xpath_ns`), YAML alias `stury_patch`,
+    //    and inline-vs-path schema hint.
+    let root = tmp.0.to_str().unwrap();
+    let msgs = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stury_query","arguments":{"path":"cities.csv","lang":"sql","filter":"SELECT country, SUM(pop) AS total FROM _ GROUP BY country"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_inspect","arguments":{"path":"cities.csv"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_query","arguments":{"path":"sla.xml","lang":"xpath","xpath_ns":{"sla":"https://ops.example/v1"},"filter":"//sla:p/@name"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_patch","arguments":{"path":"svc.yaml","patch":[{"op":"replace","path":"/services/worker/timeout_s","value":90}],"edit_anchors":true,"dry_run":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stury_schema_check","arguments":{"path":"svc.yaml","schema":"schemas/missing.schema.json"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = run_cli(&["mcp", "--baseline-root", root], Some(msgs.as_bytes()));
+    assert_eq!(code_of(&mcp_out), 0, "stderr={}", stderr_str(&mcp_out));
+    let resps: Vec<ScalarValue> = stdout_str(&mcp_out)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(parse_json)
+        .collect();
+    assert_eq!(resps.len(), 5, "resps={resps:?}");
+    let tool_text = |resp: &ScalarValue| -> String {
+        let ScalarValue::List(c) = field(field(resp, "result"), "content") else {
+            panic!("expected content array in {resp:?}");
+        };
+        match field(&c[0], "text") {
+            ScalarValue::Utf8(s) => s.clone(),
+            other => panic!("expected text string, got {other:?}"),
+        }
+    };
+    let csv_sql = tool_text(&resps[0]);
+    assert!(
+        csv_sql.contains("995000") && csv_sql.contains("\"NO\""),
+        "csv_sql={csv_sql}"
+    );
+    let csv_insp = tool_text(&resps[1]);
+    assert!(
+        csv_insp.contains("\"format\":\"csv\"") && csv_insp.contains("\"len\":2"),
+        "csv_insp={csv_insp}"
+    );
+    let xml_xp = tool_text(&resps[2]);
+    assert!(xml_xp.contains("\"api\""), "xml_xp={xml_xp}");
+    let yaml_mp = tool_text(&resps[3]);
+    assert!(
+        yaml_mp.contains("timeout_s: 90") && yaml_mp.contains("\"changed\":true"),
+        "yaml_mp={yaml_mp}"
+    );
+    let sch_err = tool_text(&resps[4]);
+    assert!(
+        sch_err.contains("schema_path"),
+        "expected schema_path hint, got: {sch_err}"
+    );
+    let _ = xml_p;
+}

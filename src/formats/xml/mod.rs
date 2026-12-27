@@ -20,6 +20,7 @@ pub use tape::{
     XmlMixedMode, XmlReadOptions, parse_xml_tape_with_options, parse_xml_to_tape,
     parse_xml_to_tape_with_depth, validate_xml, validate_xml_with_depth,
 };
+pub(crate) use tape::{parse_xml_to_tape_with_depth_offset, validate_xml_with_depth_offset};
 #[cfg(feature = "__columnar")]
 pub use write::XmlBatchWriter;
 pub use write::{XmlWriteOptions, XmlWriter};

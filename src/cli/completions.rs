@@ -874,11 +874,12 @@ OUTPUT-ONLY RENDERERS (--to):
 pub(crate) const HELP_LANGUAGES: &str = "\
 stury help languages - query languages (mutually exclusive; default: --jq; configurable via stury.toml defaults.query_lang)
 
-  --jq        jq 1.8.2 compatible filters (default), streaming (--stream), modules (-L)
+  --jq        jq 1.8.2 compatible filters (default), exact 64-bit ints, streaming (--stream), modules (-L)
               Example: stury '.items[] | select(.n > 0) | .name' data.json
-  --sq        Stury Query: readable pipelines, update {}, check {}
+              Note: NDJSON/CSV/Parquet stream one object per row; pass -s/--slurp for a single array.
+  --sq        Stury Query: readable pipelines, joins (--with -> sources.<name>), update {}, check {}
               Example: stury --sq 'for x in input.items where x.n > 0 { yield x.name }' data.json
-  --sql       Stateless SQL over any format (table name: _ or input; --with NAME=PATH)
+  --sql       Stateless SQL over any format (table name: _ or input; --with NAME=[FORMAT:]PATH)
               Example: stury --sql 'SELECT team, COUNT(*) FROM _ GROUP BY team' data.csv
   --jsonpath  RFC 9535 JSONPath navigation
               Example: stury --jsonpath '$.items[?@.n > 0].name' data.json
@@ -887,6 +888,8 @@ stury help languages - query languages (mutually exclusive; default: --jq; confi
   --css       CSS selectors with display suffixes: text{}, attr{name}, html{}, json{}, table{}
               Example: stury --css 'a[href] attr{href}' page.html
   --peg       PEG grammar extraction over raw text (-R) or documents
+
+Run 'stury help <jq|sq|sql|jsonpath|xpath|css|peg>' for syntax & examples of a specific language.
 ";
 
 pub(crate) const HELP_EXIT_CODES: &str = "\

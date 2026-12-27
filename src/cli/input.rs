@@ -724,6 +724,7 @@ pub(crate) fn read_opts_from_cli(o: &CliOptions) -> ReadOptions {
         csv_comment: o.comment,
         toml_spec: o.toml_spec,
         yaml_schema: o.yaml_schema.map(stury::formats::yaml::YamlSchema::to_u8),
+        yaml_dups: Some(super::parity::yaml_dup_u8(o.dups)),
     }
 }
 

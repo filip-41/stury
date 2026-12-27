@@ -13,7 +13,7 @@ stury - multi-format structured data query, validation, and lossless edit CLI
 USAGE:
   stury [OPTIONS] [FILTER] [FILE...]
   stury <SUBCOMMAND> [OPTIONS] ...
-  stury help [SUBCOMMAND|formats|languages|config|exit-codes|all]
+  stury help [SUBCOMMAND|jq|sq|sql|jsonpath|xpath|css|peg|formats|languages|config|exit-codes|all]
 
 SUBCOMMANDS:
   validate|check  Validate syntax, schemas (--schema), or sq assertions (--sq)
@@ -46,7 +46,7 @@ COMMON OPTIONS:
   --threads N, --max-depth N, --max-steps N, --max-nodes N, --max-memory N
   -h/--help, -V/--version
 
-Run 'stury help <subcommand|formats|languages|config|exit-codes|all>' for detailed help.
+Run 'stury help <subcommand|formats|languages|config|exit-codes|all>' (or a language name like 'sq'/'sql') for detailed help.
 ";
 
 const HELP_ALL_TEXT: &str = "\
@@ -71,7 +71,7 @@ USAGE:
   stury serve <--stdio|--socket PATH> [OPTIONS]
   stury mcp [OPTIONS]
   stury completions <bash|zsh|fish|powershell|elvish>
-  stury help [SUBCOMMAND|formats|languages|config|exit-codes|all]
+  stury help [SUBCOMMAND|jq|sq|sql|jsonpath|xpath|css|peg|formats|languages|config|exit-codes|all]
 
 QUERY LANGUAGES (mutually exclusive; default: jq; configurable via stury.toml):
   --jq                         jq 1.8.2 compatible filter language (default)
@@ -220,6 +220,13 @@ pub(crate) const HELP_TOPICS: &[&str] = &[
     "completions",
     "formats",
     "languages",
+    "jq",
+    "sq",
+    "sql",
+    "jsonpath",
+    "xpath",
+    "css",
+    "peg",
     "exit-codes",
     "all",
 ];
@@ -244,6 +251,13 @@ pub(crate) enum HelpTopic {
     Completions,
     Formats,
     Languages,
+    Jq,
+    Sq,
+    Sql,
+    JsonPath,
+    XPath,
+    Css,
+    Peg,
     ExitCodes,
     All,
 }
@@ -268,6 +282,13 @@ pub(super) fn parse_help_topic(s: &str) -> Option<HelpTopic> {
         "completions" | "completion" => Some(HelpTopic::Completions),
         "formats" | "format" => Some(HelpTopic::Formats),
         "languages" | "language" | "lang" => Some(HelpTopic::Languages),
+        "jq" => Some(HelpTopic::Jq),
+        "sq" => Some(HelpTopic::Sq),
+        "sql" => Some(HelpTopic::Sql),
+        "jsonpath" | "jp" => Some(HelpTopic::JsonPath),
+        "xpath" | "xp" => Some(HelpTopic::XPath),
+        "css" => Some(HelpTopic::Css),
+        "peg" => Some(HelpTopic::Peg),
         "exit-codes" | "exit_codes" | "exits" => Some(HelpTopic::ExitCodes),
         "all" => Some(HelpTopic::All),
         _ => None,
@@ -328,9 +349,22 @@ EDIT GRAMMAR (default / --jq):
   .\"a.b\"[-1] = <json>        Quoted key and negative array index
   add(.a.b; <json>)          Add/insert member or element
   del(.a.b)                  Delete member or element
-  rename(.a.b; \"new\")        Rename object/mapping key
+  rename(.a.b; \"new\")        Rename object/mapping key (2nd arg is new key name)
   [{\"op\":...}]               Apply RFC 6902 JSON Patch array
   Pipe multiple operations with '|' (e.g. '.a = 1 | del(.b)')
+
+SQ UPDATE SYNTAX (--sq, -f file.sq, or auto-detected when not starting with '.', '[', del/add/rename):
+  Root document is 'input' (always write 'input.a.b', not '.a.b'). Separate statements with ';' or newlines:
+  set input.a.b = <expr>                    Set value (creates missing parents)
+  set? input.a.b = <expr>                   Skip if right-hand side is absent
+  insert key = <expr> before|after input.a  Insert sibling key at exact position
+  move input.a before|after input.b         Reorder sibling inside same container
+  rename input.a.b -> new_key               Rename key preserving value & comments
+  drop input.a.b                            Delete key, item, comment, or attribute
+  append / prepend input.arr = <expr>       Append or prepend array item
+  merge input.obj = { k: v }                Shallow-merge object keys
+  for x in input.items where x.n > 0 { ... } Conditional loop updates
+  Comments & XML attrs: set input.a.@comment_inline = \"...\", set input.root.&id = \"99\"
 
 OPTIONS:
   --from FORMAT        Force input format
@@ -344,7 +378,7 @@ OPTIONS:
   --diff               Print unified diff preview without writing (exits 1 if changed)
   --create / --upsert  Create missing parent/leaf keys when setting paths
   --verify             Run post-commit CST verification
-  --edit-anchors       Allow unsharing YAML anchors/aliases
+  --edit-anchors       Allow unsharing YAML anchors/aliases (required to edit through *alias)
   --facts-policy MODE  preserve, drop, strict, warn
 ",
         Some(HelpTopic::Patch) => "\
@@ -557,6 +591,129 @@ EXIT CODES:
         Some(HelpTopic::Completions) => HELP_COMPLETIONS,
         Some(HelpTopic::Formats) => HELP_FORMATS,
         Some(HelpTopic::Languages) => HELP_LANGUAGES,
+        Some(HelpTopic::Jq) => "\
+stury help jq - jq 1.8.2 query language (default)
+
+USAGE:
+  stury [OPTIONS] FILTER [FILE...]
+  stury --jq [OPTIONS] FILTER [FILE...]
+
+NOTES:
+  - Strict RFC 8259 JSON parsing and exact 64-bit integer arithmetic past 2^53.
+  - Works on JSON, YAML, TOML, JSONC, XML, CSV, Parquet, CBOR, etc.
+  - Tabular/streaming formats (NDJSON, CSV, Parquet) emit one object per row;
+    pass -s/--slurp to collect rows into a single JSON array before indexing.
+  - Writing to -o FILE.ndjson automatically emits compact NDJSON (or pass -c).
+
+EXAMPLES:
+  stury '.items[] | select(.active) | .name' data.json
+  stury -s 'map(select(.status >= 500)) | length' logs.ndjson
+  stury -r '.service.name' app.yaml
+",
+        Some(HelpTopic::Sq) => "\
+stury help sq - Stury Query language (pipelines, joins, check, lossless update)
+
+USAGE:
+  stury --sq [OPTIONS] FILTER [FILE...]
+  stury edit --sq [OPTIONS] UPDATE_SCRIPT [FILE...]
+  stury check --sq [OPTIONS] CHECK_SCRIPT [FILE...]
+
+PIPELINES & JOINS:
+  Root document is 'input'. Auxiliary --with NAME=[FORMAT:]PATH files live under 'sources.<name>'.
+  for s in input.services where s.replicas > 1 {
+    left_join t in sources.teams on s.team == t.team
+    yield { name: s.name, owner: t?.owner ?? \"none\", replicas: to_int(s.replicas) }
+  }
+  group r in input by k = r.tier into rows {
+    yield { tier: k, n: count(rows), total: sum(rows[*].amount) }
+  }
+
+LOSSLESS UPDATES ('stury edit --sq' or auto-detected by 'stury edit'):
+  Always address paths via 'input.' (e.g. 'input.server.port', NOT '.server.port').
+  set input.server.port = 9090
+  set? input.server.region = args?.region         # skips if absent
+  insert tls = true after input.server.port       # also: before
+  move input.labels before input.server
+  rename input.service -> app_name
+  drop input.server.deprecated
+  append input.pools = { name: \"backup\" }         # also: prepend, merge
+  for p in input.pools where p.weight == 0 { drop p }
+
+DECLARATIVE CHECKS ('stury check --sq'):
+  assert on input.port: input.port >= 1024 else \"privileged port\"
+  warn on input.host: not ends_with(input.host, \".example\") else \"placeholder\"
+",
+        Some(HelpTopic::Sql) => "\
+stury help sql - stateless vectorized SQL over any format
+
+USAGE:
+  stury --sql [OPTIONS] 'SELECT ... FROM _' [FILE...]
+
+KEY RULES:
+  - Primary input file (or stdin) is bound as table '_' (or 'input').
+  - Register extra files as named tables with repeatable --with NAME=[FORMAT:]PATH.
+  - Expand nested JSON/YAML arrays using FROM/JOIN table-function UNNEST:
+    'SELECT u.x FROM _ CROSS JOIN UNNEST(_.items) AS u(x)' (not 'SELECT UNNEST(...)'),
+    or use '--sq' ('for x in input.items { ... }').
+  - Output renders as JSON objects (use --table / --to markdown for tables, -c or -o out.ndjson for NDJSON,
+    or pipe '-c' into 'stury -s --from ndjson \".\"' for a single JSON array).
+
+EXAMPLES:
+  stury --sql 'SELECT team, COUNT(*) AS n, SUM(cost) AS total FROM _ GROUP BY team ORDER BY total DESC' --table usage.parquet
+  stury --sql --with teams=teams.csv 'SELECT u.service, t.owner FROM _ u JOIN teams t ON u.team = t.team' usage.parquet
+  stury --sql 'SUMMARIZE _' --table cities.csv
+  stury --skip-bad --quarantine bad.ndjson --sql 'SELECT service, COUNT(*) AS n FROM _ WHERE status >= 500 GROUP BY service' events.ndjson
+",
+        Some(HelpTopic::JsonPath) => "\
+stury help jsonpath - RFC 9535 JSONPath queries
+
+USAGE:
+  stury --jsonpath [OPTIONS] '$.path' [FILE...]
+
+EXAMPLES:
+  stury --jsonpath '$.items[?@.score > 90].name' data.json
+  stury --jsonpath '$..replicas' services.yaml
+",
+        Some(HelpTopic::XPath) => "\
+stury help xpath - W3C XPath 1.0 queries over XML/HTML
+
+USAGE:
+  stury --xpath [--xpath-ns PREFIX=URI]... [OPTIONS] 'EXPR' [FILE...]
+
+NOTES:
+  - Pass -r/--raw-output for unquoted text/attribute strings.
+  - Bind XML namespaces with repeatable --xpath-ns PREFIX=URI.
+
+EXAMPLES:
+  stury --xpath -r '//book[@lang=\"en\"]/title/text()' books.xml
+  stury --xpath --xpath-ns a=http://www.w3.org/2005/Atom -r '//a:entry/a:title/text()' feed.xml
+",
+        Some(HelpTopic::Css) => "\
+stury help css - CSS selector extraction over HTML/XML
+
+USAGE:
+  stury --css [OPTIONS] 'SELECTOR [DISPLAY]' [FILE...]
+
+DISPLAY SUFFIXES:
+  text{}        Extracted text content
+  attr{name}    Attribute value
+  html{}        Outer HTML fragment
+  json{}        Structured JSON node
+  table{}       Parse HTML <table> into row objects
+
+EXAMPLES:
+  stury --css 'a[href] attr{href}' page.html
+  stury --css 'table table{}' report.html
+",
+        Some(HelpTopic::Peg) => "\
+stury help peg - cut-bounded PEG grammar extraction
+
+USAGE:
+  stury -R --peg 'RULE' [FILE...]
+
+EXAMPLE:
+  stury -R --peg 'line <- { ip: [0-9.]+, \" \", method: [A-Z]+, \" \", status: [0-9]+ :int }' access.log
+",
         Some(HelpTopic::ExitCodes) => HELP_EXIT_CODES,
         Some(HelpTopic::All) => HELP_ALL_TEXT,
     }

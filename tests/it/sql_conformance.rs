@@ -308,6 +308,7 @@ fn pivot_unpivot_qualify_grouping_sets_windows_and_sketches() {
         .query_sql_serial("PIVOT sales ON region USING SUM(amount) GROUP BY dept")
         .unwrap();
     assert_eq!(res_dyn_piv.row_count(), 3);
+    assert_eq!(res_dyn_piv.column_names, &["dept", "eu", "us"]);
 
     // 3. UNPIVOT
     let wide = BatchTableSource::from_rows(

@@ -849,6 +849,14 @@ impl JqVm<'_, '_, '_, '_, '_> {
         arity: usize,
         imm32: u32,
     ) -> Result<Option<(usize, bool)>, JqEvalError> {
+        let bid = if by_id {
+            Some(imm32 as u16)
+        } else {
+            Op::sq_builtin_id(self.key_str(imm32))
+        };
+        if bid == Some(Op::SQ_BI_INPUTS) && arity == 0 && self.hooks.next_input.is_some() {
+            return self.exec_sq_inputs(pc);
+        }
         let (mut sa, mut ha) = ([VH::NULL; 8], Vec::new());
         let sq_args: &mut [VH] = if arity <= 8 {
             &mut sa[..arity]
@@ -859,11 +867,6 @@ impl JqVm<'_, '_, '_, '_, '_> {
         for i in (0..arity).rev() {
             sq_args[i] = self.pop_val();
         }
-        let bid = if by_id {
-            Some(imm32 as u16)
-        } else {
-            Op::sq_builtin_id(self.key_str(imm32))
-        };
         let work = core::cell::Cell::new(0usize);
         let limits = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
         let out = match bid {
@@ -881,6 +884,22 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 Ok(None)
             }
             Ok(SqBuiltinOut::Stream(vs)) => Ok(self.emit_stream(pc, vs)?.then_some((pc, true))),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_sq_inputs(&mut self, pc: usize) -> Result<Option<(usize, bool)>, JqEvalError> {
+        match self.pull_next_input() {
+            Ok(Some((v, maybe_more))) => {
+                if maybe_more {
+                    self.push_fork(ForkKind::Inputs(pc))?;
+                }
+                self.push_val(v)?;
+                Ok(None)
+            }
+            Ok(None) => Ok(Some((pc, true))),
+            Err(msg) => Ok(Some((self.throw_or_cancel(msg)?, false))),
         }
     }
 

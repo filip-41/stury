@@ -242,6 +242,27 @@ impl TableRenderer {
         }
     }
 
+    pub(crate) fn set_headers(&mut self, headers: Vec<String>) {
+        if self.started {
+            return;
+        }
+        let is_md = self.style == TableStyle::Markdown;
+        self.widths = headers
+            .iter()
+            .map(|h| {
+                let esc;
+                let w = display_width(if is_md {
+                    esc = escape_md_cell(h);
+                    &esc
+                } else {
+                    h.as_str()
+                });
+                if is_md { w.max(3) } else { w }
+            })
+            .collect();
+        self.headers = headers;
+    }
+
     pub(crate) fn push_row(
         &mut self,
         values: &[ScalarValue],

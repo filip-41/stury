@@ -1,7 +1,7 @@
 //! Consolidated integration test harness for `stury`.
 //!
 //! All standard integration test suites live as submodules of this single binary so Cargo links
-//! `libstury.rlib` once instead of 26 separate times. Raw `mmap`/`mprotect(PROT_NONE)` SIMD
+//! `libstury.rlib` once instead of 32 separate times. Raw `mmap`/`mprotect(PROT_NONE)` SIMD
 //! guard-page tests remain isolated in `tests/guard_page.rs` (they provoke SIGSEGV on bounds
 //! violations and are excluded from AddressSanitizer runs).
 

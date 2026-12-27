@@ -66,6 +66,9 @@ pub struct ReadOptions {
     /// Optional YAML tag-resolution schema (`0` = Core, `1` = Json, `2` = Failsafe, `3` = Yaml11;
     /// `None` = Core).
     pub yaml_schema: Option<u8>,
+    /// Optional YAML duplicate-key policy (`0` = Last, `1` = First, `2` = Refuse, `3` = All;
+    /// `None` = Last).
+    pub yaml_dups: Option<u8>,
 }
 
 /// Columnar tabular scan output returned by [`read_table_batches`].
@@ -230,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn capflags_match_dispatch_1_to_1_for_all_22_formats() {
+    fn capflags_match_dispatch_1_to_1_for_all_23_formats() {
         for fmt in ALL_FORMATS {
             let flags = fmt.caps().flags;
             let bytes = sample_bytes(fmt);

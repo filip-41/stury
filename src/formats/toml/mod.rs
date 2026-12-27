@@ -21,6 +21,9 @@ use crate::model::cst::{SyntaxKind, TokenKind};
 #[cfg(feature = "cst")]
 pub use edit::TomlCstAdapter;
 #[cfg(feature = "cst")]
+pub(crate) use parse::parse_toml_cst_with_limits_offset;
+pub(crate) use parse::validate_with_spec_offset;
+#[cfg(feature = "cst")]
 pub use parse::{parse_toml_cst, parse_toml_cst_with_limits, parse_toml_cst_with_spec};
 pub use parse::{validate, validate_with_spec};
 #[cfg(feature = "cst")]
@@ -29,6 +32,7 @@ pub use project::project_toml_tape;
 pub use scalar::{
     TomlDateTime, TomlDateTimeKind, TomlNumber, parse_toml_datetime, parse_toml_number,
 };
+pub(crate) use tape::parse_toml_tape_with_options_offset;
 pub use tape::{parse_toml_tape, parse_toml_tape_with_options, validate_with_options};
 pub use write::{TomlWriter, write_toml};
 

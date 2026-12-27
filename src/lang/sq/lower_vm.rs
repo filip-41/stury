@@ -1028,6 +1028,116 @@ impl<'a> VmCompiler<'a> {
                 self.op_r(Op::AccLoad, acc);
                 return;
             }
+            if name == "last" && args.len() == 1 {
+                let acc = self.acc_init(ScalarValue::Absent);
+                let j_after = self.begin_fork();
+                self.compile_iter_source(&args[0]);
+                let j_skip = self.j_if_absent();
+                self.op_r(Op::AccStep, acc);
+                self.patch_here(j_skip);
+                self.op(Op::Empty);
+                self.end_fork(j_after);
+                self.op_r(Op::AccLoad, acc);
+                return;
+            }
+            if name == "count" && args.len() == 1 {
+                let acc = self.acc_init(ScalarValue::Int64(0));
+                let j_after = self.begin_fork();
+                self.compile_iter_source(&args[0]);
+                let j_skip = self.j_if_absent();
+                self.op(Op::Pop);
+                let _ = self.inc_acc(acc);
+                self.patch_here(j_skip);
+                self.op(Op::Empty);
+                self.end_fork(j_after);
+                self.op_r(Op::AccLoad, acc);
+                return;
+            }
+            if name == "sum" && args.len() == 1 {
+                let acc = self.acc_init(ScalarValue::Absent);
+                let j_after = self.begin_fork();
+                self.compile_iter_source(&args[0]);
+                let j_skip = self.j_if_absent();
+                let item = self.store_temp();
+                self.op_r(Op::AccLoad, acc);
+                self.load(item);
+                self.builtin("__sq_sum_step", 2);
+                self.op_r(Op::AccStep, acc);
+                self.patch_here(j_skip);
+                self.op(Op::Empty);
+                self.end_fork(j_after);
+                self.op_r(Op::AccLoad, acc);
+                self.builtin("__sq_sum_fin", 1);
+                return;
+            }
+            if matches!(name.as_str(), "min" | "max") && args.len() == 1 {
+                let acc = self.acc_init(ScalarValue::Null);
+                let j_after = self.begin_fork();
+                self.compile_iter_source(&args[0]);
+                let j_skip = self.j_if_absent();
+                let item = self.store_temp();
+                self.op_r(Op::AccLoad, acc);
+                self.load(item);
+                let step = if name == "min" {
+                    "__sq_min_step"
+                } else {
+                    "__sq_max_step"
+                };
+                self.builtin(step, 2);
+                self.op_r(Op::AccStep, acc);
+                self.patch_here(j_skip);
+                self.op(Op::Empty);
+                self.end_fork(j_after);
+                self.op_r(Op::AccLoad, acc);
+                return;
+            }
+            if matches!(name.as_str(), "avg" | "mean") && args.len() == 1 {
+                let sum_acc = self.acc_init(ScalarValue::Float64(0.0));
+                let cnt_acc = self.acc_init(ScalarValue::Int64(0));
+                let j_after = self.begin_fork();
+                self.compile_iter_source(&args[0]);
+                let j_skip1 = self.j_if_absent();
+                let item = self.store_temp();
+                self.op_r(Op::AccLoad, sum_acc);
+                self.load(item);
+                self.k_str(&name);
+                self.builtin("__sq_avg_step", 3);
+                let j_skip2 = self.j_if_absent();
+                self.op_r(Op::AccStep, sum_acc);
+                let _ = self.inc_acc(cnt_acc);
+                self.patch_here(j_skip1);
+                self.patch_here(j_skip2);
+                self.op(Op::Empty);
+                self.end_fork(j_after);
+                self.op_r(Op::AccLoad, sum_acc);
+                self.op_r(Op::AccLoad, cnt_acc);
+                self.builtin("__sq_avg_fin", 2);
+                return;
+            }
+            if matches!(name.as_str(), "any" | "all") && args.len() == 1 {
+                let is_any = name == "any";
+                let (acc, lbl) = (self.acc_init(ScalarValue::Bool(!is_any)), self.alloc_temp());
+                let j_after = self.begin_fork();
+                let j_lbl = self.op_r(Op::Label, lbl);
+                self.compile_iter_source(&args[0]);
+                let j_skip1 = self.j_if_absent();
+                self.builtin("__sq_bool_elem", 1);
+                if !is_any {
+                    self.op(Op::Not);
+                }
+                let j_skip2 = self.op(Op::JumpIfFalse);
+                self.k(ScalarValue::Bool(is_any));
+                self.op_r(Op::AccStep, acc);
+                self.op_r(Op::Break, lbl);
+                self.patch_here(j_skip1);
+                self.patch_here(j_skip2);
+                self.op(Op::Empty);
+                self.patch_here(j_lbl);
+                self.op(Op::Empty);
+                self.end_fork(j_after);
+                self.op_r(Op::AccLoad, acc);
+                return;
+            }
             if let Some(&fid) = self.def_ids.get(&name) {
                 let dd = self.def_meta[&name].clone();
                 self.emit(Instr::new(Op::MakeValClosure, fid));

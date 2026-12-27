@@ -598,6 +598,10 @@ define_builtin_ids!(
     SQ_BI_BEGIN_DOC_UPDATE => "__sq_begin_doc_update",
     SQ_BI_FINISH_DOC_UPDATE => "__sq_finish_doc_update",
     SQ_BI_TREE_NODE_IDX => "__sq_tree_node_idx",
+    SQ_BI_SUM_STEP => "__sq_sum_step", SQ_BI_SUM_FIN => "__sq_sum_fin",
+    SQ_BI_MIN_STEP => "__sq_min_step", SQ_BI_MAX_STEP => "__sq_max_step",
+    SQ_BI_BOOL_ELEM => "__sq_bool_elem", SQ_BI_AVG_STEP => "__sq_avg_step",
+    SQ_BI_AVG_FIN => "__sq_avg_fin",
     // Aggregates, sketches, sequences, wrangling & statistics (contiguous range COUNT..=SUMMARY)
     SQ_BI_COUNT => "count", SQ_BI_COUNT_DISTINCT => "count_distinct",
     SQ_BI_APPROX_COUNT_DISTINCT => "approx_count_distinct",

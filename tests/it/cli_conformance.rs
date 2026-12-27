@@ -6867,3 +6867,237 @@ fn cli_jq_reads_comments_tags_and_xml_attrs() {
     assert_eq!(code_of(&x), 0, "xml stderr: {}", stderr_str(&x));
     assert_eq!(stdout_str(&x).trim(), "42");
 }
+
+#[test]
+fn cli_parse_snippets_yaml_dups_dynamic_pivot_and_diagnostic_polish() {
+    let dir = TempDir::new("diag-polish");
+
+    // 1. YAML / TOML / XML / JSONC / JSON5 parse errors include line:col and caret snippet,
+    //    and `validate` does not duplicate `stury: <file>:` in its message.
+    let bad_yaml = dir.write("bad.yaml", "a: [1, 2\n");
+    let bad_toml = dir.write("bad.toml", "a = [1, 2\n");
+    let bad_xml = dir.write("bad.xml", "<a><b></a>");
+    let bad_jsonc = dir.write("bad.jsonc", "{ /* ok */ \"a\": [1, 2 }");
+    let bad_json5 = dir.write("bad.json5", "{ a: [1, 2 }");
+
+    for (path, extra) in [
+        (&bad_yaml, &[] as &[&str]),
+        (&bad_toml, &[]),
+        (&bad_xml, &[]),
+        (&bad_jsonc, &["--from", "jsonc"]),
+        (&bad_json5, &["--from", "json5"]),
+    ] {
+        let mut args = extra.to_vec();
+        args.push(".");
+        args.push(path.to_str().unwrap());
+        let out = run_cli(&args, None);
+        assert_eq!(code_of(&out), 5, "args={args:?}");
+        let se = stderr_str(&out);
+        assert!(
+            se.contains(":1:") && se.contains('^'),
+            "expected line:col + caret snippet for {args:?}, got:\n{se}"
+        );
+    }
+
+    let val_toml = run_cli(&["validate", bad_toml.to_str().unwrap()], None);
+    assert_eq!(code_of(&val_toml), 5);
+    let val_se = stderr_str(&val_toml);
+    assert!(
+        val_se.contains(":1:") && val_se.contains('^'),
+        "validate should show line:col + caret:\n{val_se}"
+    );
+    let _dummy_schema = dir.write("dummy.schema.json", r#"{"type":"object"}"#);
+    let rule_cfg = dir.write(
+        "rule.toml",
+        "version = 1\n[[rules]]\nfiles = [\"*.json\"]\nschema = \"dummy.schema.json\"\n",
+    );
+    let val_cfg = run_cli(
+        &[
+            "validate",
+            "--config",
+            rule_cfg.to_str().unwrap(),
+            bad_toml.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&val_cfg), 1);
+    let val_cfg_se = stderr_str(&val_cfg);
+    assert!(
+        !val_cfg_se.contains("stury: ") && val_cfg_se.contains("[syntax]"),
+        "schema-mode validate should not double 'stury: ' prefix:\n{val_cfg_se}"
+    );
+
+    // 2. YAML duplicate keys refused by default in CLI queries & validate; `--dups last` overrides.
+    let dup_yaml = dir.write("dup.yaml", "a: 1\na: 2\n");
+    let dup_q = run_cli(&["-c", ".", dup_yaml.to_str().unwrap()], None);
+    assert_eq!(code_of(&dup_q), 5, "stderr: {}", stderr_str(&dup_q));
+    assert!(
+        stderr_str(&dup_q).contains("duplicate key") && stderr_str(&dup_q).contains(":2:"),
+        "stderr: {}",
+        stderr_str(&dup_q)
+    );
+    let dup_v = run_cli(&["validate", dup_yaml.to_str().unwrap()], None);
+    assert_eq!(code_of(&dup_v), 5, "stderr: {}", stderr_str(&dup_v));
+    assert!(
+        stderr_str(&dup_v).contains("duplicate key"),
+        "stderr: {}",
+        stderr_str(&dup_v)
+    );
+    let dup_last = run_cli(
+        &["--dups", "last", "-c", ".", dup_yaml.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&dup_last), 0, "stderr: {}", stderr_str(&dup_last));
+    assert_eq!(stdout_str(&dup_last).trim(), r#"{"a":2}"#);
+
+    // 3. Dynamic PIVOT preserves pivoted column names in CSV, JSON, and table output.
+    let cities = dir.write(
+        "cities.csv",
+        "city,country,population\nOslo,NO,709000\nStockholm,SE,984000\nBergen,NO,286000\n",
+    );
+    let piv = run_cli(
+        &[
+            "--sql",
+            "PIVOT _ ON country USING SUM(population) GROUP BY city",
+            "--to",
+            "csv",
+            cities.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&piv), 0, "stderr: {}", stderr_str(&piv));
+    let piv_out = stdout_str(&piv);
+    assert!(
+        piv_out.starts_with("city,NO,SE\n"),
+        "expected real dynamic PIVOT headers, got:\n{piv_out}"
+    );
+
+    // 4. `stury edit` with no expression returns a usage error (exit 2) even on piped empty stdin.
+    let empty_edit = run_cli(&["edit"], Some(b""));
+    assert_eq!(
+        code_of(&empty_edit),
+        2,
+        "stderr: {}",
+        stderr_str(&empty_edit)
+    );
+
+    // 5. HTML missing attribute blames `@class` at `.ul.li[0]`, not `'ul'`.
+    let page = dir.write(
+        "page.html",
+        "<html><body><ul><li>hi</li></ul></body></html>",
+    );
+    let html_attr = run_cli(
+        &[
+            "edit",
+            ".ul.li[0].\"@class\" = \"x\"",
+            page.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&html_attr), 5);
+    let html_se = stderr_str(&html_attr);
+    assert!(
+        html_se.contains("@class") && html_se.contains(".ul.li[0]"),
+        "HTML attr diagnostic should blame @class at .ul.li[0]:\n{html_se}"
+    );
+
+    // 6. XML `."#text"` edit suggests setting the element directly without `."#text"`.
+    let books = dir.write(
+        "books.xml",
+        "<catalog><book>Alpha</book><book>Beta</book></catalog>",
+    );
+    let xml_t1 = run_cli(
+        &[
+            "edit",
+            ".book[0].\"#text\" = \"Alpha2\"",
+            books.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&xml_t1), 5);
+    let xt1_se = stderr_str(&xml_t1);
+    assert!(
+        xt1_se.contains(".catalog.book[0] ="),
+        "XML #text hint should omit #text:\n{xt1_se}"
+    );
+    let xml_t2 = run_cli(
+        &[
+            "edit",
+            ".catalog.book[0].\"#text\" = \"Alpha2\"",
+            books.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&xml_t2), 5);
+    let xt2_se = stderr_str(&xml_t2);
+    assert!(
+        xt2_se.contains(".catalog.book[0] ="),
+        "rooted XML #text hint should suggest direct assignment:\n{xt2_se}"
+    );
+
+    // 7. `edit --sq` on XLSX returns a clear usage error mentioning dot-path edits.
+    let xlsx_conv = run_cli(&["fmt", "--to", "xlsx", cities.to_str().unwrap()], None);
+    assert_eq!(code_of(&xlsx_conv), 0);
+    let xlsx_path = dir.write("cities.xlsx", &xlsx_conv.stdout);
+    let sq_xlsx = run_cli(
+        &[
+            "edit",
+            "--sq",
+            "set input.A1 = \"x\"",
+            xlsx_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sq_xlsx), 2, "stderr: {}", stderr_str(&sq_xlsx));
+    assert!(
+        stderr_str(&sq_xlsx).contains("dot-path"),
+        "stderr: {}",
+        stderr_str(&sq_xlsx)
+    );
+
+    // 8. SQL `SELECT * FROM _.items` emits a clean SQL compile error (exit 3), not plan crash.
+    let nested_json = dir.write("nested.json", r#"{"items":[1,2,3]}"#);
+    let bad_from = run_cli(
+        &[
+            "--sql",
+            "SELECT * FROM _.items",
+            nested_json.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&bad_from), 3, "stderr: {}", stderr_str(&bad_from));
+    assert!(
+        stderr_str(&bad_from).contains("UNNEST"),
+        "stderr: {}",
+        stderr_str(&bad_from)
+    );
+
+    // 9. CLI typo/arg polish: `stury chek <file>`, `--jsn`, `--version extra`.
+    let chek = run_cli(&["chek", nested_json.to_str().unwrap()], None);
+    assert_eq!(code_of(&chek), 3);
+    assert!(
+        stderr_str(&chek).contains("did you mean the 'check' subcommand"),
+        "stderr: {}",
+        stderr_str(&chek)
+    );
+
+    let jsn = run_cli(&["--jsn", ".", nested_json.to_str().unwrap()], None);
+    assert_eq!(code_of(&jsn), 2);
+    let jsn_se = stderr_str(&jsn);
+    assert!(
+        !jsn_se.contains("--sq") && jsn_se.contains("--from/--to"),
+        "stderr: {jsn_se}"
+    );
+
+    let ver_extra = run_cli(&["--version", "extra"], None);
+    assert_eq!(code_of(&ver_extra), 2, "stderr: {}", stderr_str(&ver_extra));
+
+    // 10. OOM error names configured limit and suggests `--max-memory`.
+    let big_arr = run_cli(&["--max-memory", "65536", "-n", "[range(100000)]"], None);
+    assert_eq!(code_of(&big_arr), 5, "stderr: {}", stderr_str(&big_arr));
+    let oom_se = stderr_str(&big_arr);
+    assert!(
+        oom_se.contains("--max-memory") && oom_se.contains("65536"),
+        "OOM error should mention cap and --max-memory:\n{oom_se}"
+    );
+}

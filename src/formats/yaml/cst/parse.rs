@@ -443,47 +443,55 @@ pub(super) fn resolve_fast_tag<'a>(
     Ok(Cow::Borrowed(borrowed))
 }
 
-pub(super) fn parse_yaml_with_policy<P: YamlModePolicy>(
+pub(super) type YamlPolicyResult<S> = Result<(S, usize, bool), (EE, usize, S)>;
+
+pub(super) fn parse_yaml_with_policy_offset<P: YamlModePolicy>(
     sink: P::Sink,
     max_depth: usize,
-) -> Result<(P::Sink, usize, bool), EE> {
+) -> YamlPolicyResult<P::Sink> {
     let mut p = YamlParser::<P> {
         st: YamlState::new(P::COLLECT_TRIVIA, max_depth),
         sink,
     };
-    P::start_root(&mut p.sink)?;
-    if p.src().starts_with(b"\xEF\xBB\xBF") {
-        if P::COLLECT_TRIVIA {
-            push_trivia(&mut p.st.pending, TrK::Other, 0, 3)?;
-        }
-        p.st.has_pending = true;
-        p.st.pos = 3;
-    }
-    let (mut doc_idx, mut prev_had_end) = (0usize, false);
-    loop {
-        if p.peek_next_content().eof {
-            if doc_idx == 0 {
-                P::start_doc(&mut p.sink)?;
-                p.eat_leading_trivia(false)?;
-                p.emit_empty_null(P::empty_props(), false)?;
-                if !P::finish_doc(&mut p.sink)? {
-                    return Ok((p.sink, p.st.pos, p.st.pending.is_empty()));
-                }
+    let res = (|| -> Result<(), EE> {
+        P::start_root(&mut p.sink)?;
+        if p.src().starts_with(b"\xEF\xBB\xBF") {
+            if P::COLLECT_TRIVIA {
+                push_trivia(&mut p.st.pending, TrK::Other, 0, 3)?;
             }
-            break;
+            p.st.has_pending = true;
+            p.st.pos = 3;
         }
-        let (had_end, cont) = p.parse_document(doc_idx, prev_had_end)?;
-        prev_had_end = had_end;
-        if !cont {
-            return Ok((p.sink, p.st.pos, p.st.pending.is_empty()));
+        let (mut doc_idx, mut prev_had_end) = (0usize, false);
+        loop {
+            if p.peek_next_content().eof {
+                if doc_idx == 0 {
+                    P::start_doc(&mut p.sink)?;
+                    p.eat_leading_trivia(false)?;
+                    p.emit_empty_null(P::empty_props(), false)?;
+                    if !P::finish_doc(&mut p.sink)? {
+                        return Ok(());
+                    }
+                }
+                break;
+            }
+            let (had_end, cont) = p.parse_document(doc_idx, prev_had_end)?;
+            prev_had_end = had_end;
+            if !cont {
+                return Ok(());
+            }
+            doc_idx += 1;
         }
-        doc_idx += 1;
+        p.eat_leading_trivia(false)?;
+        let eof = p.st.pos;
+        p.st.has_pending = false;
+        P::finish_root(&mut p.sink, eof, &mut p.st.pending)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => Ok((p.sink, p.st.pos, p.st.pending.is_empty())),
+        Err(e) => Err((e, p.st.pos, p.sink)),
     }
-    p.eat_leading_trivia(false)?;
-    let eof = p.st.pos;
-    p.st.has_pending = false;
-    P::finish_root(&mut p.sink, eof, &mut p.st.pending)?;
-    Ok((p.sink, p.st.pos, p.st.pending.is_empty()))
 }
 
 /// Parses a YAML 1.2 document or multi-document stream into a lossless [`CstTree`].
@@ -495,11 +503,20 @@ pub fn parse_yaml_cst(src: SourceBuf) -> Result<CstTree, EE> {
 /// Parses a YAML 1.2 document or stream with an explicit maximum container nesting `max_depth`.
 #[cfg(feature = "cst")]
 pub fn parse_yaml_cst_with_depth(src: SourceBuf, max_depth: usize) -> Result<CstTree, EE> {
-    let _ = scan_yaml_bytes_swar(src.as_bytes())?;
+    parse_yaml_cst_with_depth_offset(src, max_depth).map_err(|(e, _)| e)
+}
+
+#[cfg(feature = "cst")]
+pub(crate) fn parse_yaml_cst_with_depth_offset(
+    src: SourceBuf,
+    max_depth: usize,
+) -> Result<CstTree, (EE, usize)> {
+    let _ = scan_yaml_bytes_swar(src.as_bytes()).map_err(|e| (e, 0))?;
     let expected_len = src.len();
     let (builder, end_pos, pending_empty) =
-        parse_yaml_with_policy::<CstPolicy>(CstBuilder::new(FormatId::Yaml, src), max_depth)?;
-    let tree = builder.finish()?;
+        parse_yaml_with_policy_offset::<CstPolicy>(CstBuilder::new(FormatId::Yaml, src), max_depth)
+            .map_err(|(e, off, _)| (e, off))?;
+    let tree = builder.finish().map_err(|e| (EE::from(e), 0))?;
     debug_assert_eq!(end_pos, expected_len, "lossless YAML parser dropped bytes");
     debug_assert!(pending_empty, "unattached YAML trivia at EOF");
     Ok(tree)
@@ -524,7 +541,25 @@ pub fn validate_yaml_with_depth_and_schema(
     max_depth: usize,
     schema: YamlSchema,
 ) -> Result<(), EE> {
-    check_yaml_input_bytes(src)?;
+    validate_yaml_with_depth_schema_dups_offset(
+        src,
+        max_depth,
+        super::project::DuplicateKeyPolicy::Last,
+        schema,
+    )
+    .map_err(|e| e.err)
+}
+
+pub(crate) fn validate_yaml_with_depth_schema_dups_offset(
+    src: &[u8],
+    max_depth: usize,
+    dup_policy: super::project::DuplicateKeyPolicy,
+    schema: YamlSchema,
+) -> Result<(), super::project::YamlErrorInfo> {
+    if dup_policy == super::project::DuplicateKeyPolicy::Refuse {
+        return super::project::validate_yaml_refuse_dups_offset(src, max_depth, schema);
+    }
+    check_yaml_input_bytes(src).map_err(|err| super::project::YamlErrorInfo::syntax(err, 0))?;
     let st = ValidateState {
         src,
         tag_handles: BTreeMap::new(),
@@ -532,13 +567,11 @@ pub fn validate_yaml_with_depth_and_schema(
         needs_full_resolve: false,
         schema,
     };
-    let (done, _, _) = parse_yaml_with_policy::<ValidatePolicy<'_>>(st, max_depth)?;
+    let (done, _, _) = parse_yaml_with_policy_offset::<ValidatePolicy<'_>>(st, max_depth)
+        .map_err(|(err, offset, _)| super::project::YamlErrorInfo::syntax(err, offset))?;
     if done.needs_full_resolve {
-        super::project::validate_yaml_docs_fast_with_schema(
-            src,
-            max_depth,
-            super::project::DuplicateKeyPolicy::Last,
-            schema,
+        super::project::validate_yaml_docs_fast_with_schema_offset(
+            src, max_depth, dup_policy, schema,
         )?;
     }
     Ok(())

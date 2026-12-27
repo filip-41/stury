@@ -42,10 +42,20 @@ pub(crate) fn to_yaml_dup_policy(
 ) -> stury::formats::yaml::cst::DuplicateKeyPolicy {
     use stury::formats::yaml::cst::DuplicateKeyPolicy as YD;
     match p {
-        CliDupsPolicy::Default | CliDupsPolicy::Last => YD::Last,
+        CliDupsPolicy::Default | CliDupsPolicy::Refuse => YD::Refuse,
+        CliDupsPolicy::Last => YD::Last,
         CliDupsPolicy::First => YD::First,
         CliDupsPolicy::All => YD::All,
-        CliDupsPolicy::Refuse => YD::Refuse,
+    }
+}
+
+#[inline]
+pub(crate) const fn yaml_dup_u8(p: CliDupsPolicy) -> u8 {
+    match p {
+        CliDupsPolicy::Last => 0,
+        CliDupsPolicy::First => 1,
+        CliDupsPolicy::Default | CliDupsPolicy::Refuse => 2,
+        CliDupsPolicy::All => 3,
     }
 }
 
@@ -161,43 +171,14 @@ pub(crate) fn parse_docs_with_dups(
         }
         match fmt {
             F::Yaml => {
-                let (mut docs, mut cap_err) = (Vec::new(), None);
-                let yp = to_yaml_dup_policy(dups);
-                let schema = ro
-                    .yaml_schema
-                    .map(stury::formats::yaml::YamlSchema::from_u8)
-                    .unwrap_or_default();
-                let res = stury::formats::yaml::cst::for_each_yaml_doc_tape_with_schema(
-                    raw,
-                    ro.max_depth.unwrap_or(128),
-                    yp,
-                    schema,
-                    |t| {
-                        if let Some(cap) = ro.max_nodes
-                            && t.nodes().len() > cap
-                        {
-                            cap_err = Some(format!(
-                                "node count ({}) exceeds --max-nodes ({cap})",
-                                t.nodes().len()
-                            ));
-                            return Err(stury::model::cst::EditError::SyntaxError);
-                        }
-                        docs.push(t.to_scalar(0));
-                        Ok(())
-                    },
-                );
-                if let Some(msg) = cap_err {
-                    return Err(E::rt_at(nm, msg));
-                }
-                res.map_err(|e| {
-                    if dups == CliDupsPolicy::Refuse
-                        && e == stury::model::cst::EditError::SyntaxError
-                    {
-                        E::rt_at(nm, "duplicate key or syntax error in YAML document")
-                    } else {
-                        E::rt_at(nm, e)
-                    }
-                })?;
+                let mut yro = ro.clone();
+                yro.yaml_dups = Some(yaml_dup_u8(dups));
+                let mut docs = Vec::new();
+                for_each_doc_tape::<SourceError>(raw, F::Yaml, &yro, |t, _| {
+                    docs.push(t.to_scalar(0));
+                    Ok(())
+                })
+                .map_err(|s| source_err_with_snippet(nm, raw, s, None))?;
                 return Ok(docs);
             }
             F::Ini => cst_doc!(

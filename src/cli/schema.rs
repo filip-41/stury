@@ -325,13 +325,24 @@ fn scan_col_checked(
 }
 
 fn push_syntax(file: &str, message: String, out: &mut Vec<FailRow>) {
+    let mut msg = message.as_str();
+    if let Some(rest) = msg.strip_prefix("stury: ") {
+        msg = rest;
+    }
+    if let Some(rest) = msg.strip_prefix(file) {
+        if let Some(after) = rest.strip_prefix(": ") {
+            msg = after;
+        } else if let Some(after) = rest.strip_prefix(':') {
+            msg = after;
+        }
+    }
     out.push(FailRow {
         file: file.into(),
         record: None,
         rule: "syntax".into(),
         instance_path: String::new(),
         schema_path: "#".into(),
-        message,
+        message: msg.into(),
     });
 }
 

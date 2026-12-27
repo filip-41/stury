@@ -18,11 +18,11 @@ use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::diag::CstLimitError;
 use crate::model::diag::EditError;
 
-use super::tape::validate_with_options;
 #[cfg(feature = "cst")]
 use super::tape::{
     KeyStyle, NodeEv, ScalarStyle, TomlModePolicy, TomlParser, scan_comment_end, sealed,
 };
+use super::tape::{validate_with_options, validate_with_options_offset};
 #[cfg(feature = "cst")]
 use super::{
     SK_ARRAY_TABLE_SECTION, SK_HEADER, SK_KEY_PATH, SK_KEY_SEG, SK_TABLE_SECTION, TF_MULTILINE,
@@ -38,6 +38,19 @@ pub fn validate(src: &[u8]) -> Result<(), EditError> {
 /// Validates raw UTF-8 bytes as strict TOML under `spec` without building a CST.
 pub fn validate_with_spec(src: &[u8], spec: TomlSpec) -> Result<(), EditError> {
     validate_with_options(
+        src,
+        &TomlParseOptions {
+            spec,
+            limits: TomlLimits::default(),
+        },
+    )
+}
+
+pub(crate) fn validate_with_spec_offset(
+    src: &[u8],
+    spec: TomlSpec,
+) -> Result<(), (EditError, usize)> {
+    validate_with_options_offset(
         src,
         &TomlParseOptions {
             spec,
@@ -66,15 +79,24 @@ pub fn parse_toml_cst_with_limits(
     spec: TomlSpec,
     limits: TomlLimits,
 ) -> Result<CstTree, EditError> {
+    parse_toml_cst_with_limits_offset(src, spec, limits).map_err(|(e, _)| e)
+}
+
+#[cfg(feature = "cst")]
+pub(crate) fn parse_toml_cst_with_limits_offset(
+    src: SourceBuf,
+    spec: TomlSpec,
+    limits: TomlLimits,
+) -> Result<CstTree, (EditError, usize)> {
     if src.as_bytes().len() > u32::MAX as usize {
-        return Err(EditError::Limit(CstLimitError::SourceTooLarge));
+        return Err((EditError::Limit(CstLimitError::SourceTooLarge), 0));
     }
     let sink = CstSink {
         b: CstBuilder::new(FormatId::Toml, src),
         section_open: false,
     };
-    let (done, _) = TomlParser::<CstPolicy>::new(sink, spec, limits).parse()?;
-    Ok(done.b.finish()?)
+    let (done, _) = TomlParser::<CstPolicy>::new(sink, spec, limits).parse_with_offset()?;
+    done.b.finish().map_err(|e| (EditError::from(e), 0))
 }
 
 #[cfg(feature = "cst")]

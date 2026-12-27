@@ -128,8 +128,15 @@ pub fn validate_xml(src: &[u8]) -> Result<(), EE> {
 /// Strictly validates UTF-8 XML 1.0 + Namespaces `src` without allocating a CST, tape, or facts,
 /// enforcing `max_depth`.
 pub fn validate_xml_with_depth(src: &[u8], max_depth: usize) -> Result<(), EE> {
+    validate_xml_with_depth_offset(src, max_depth).map_err(|(e, _)| e)
+}
+
+pub(crate) fn validate_xml_with_depth_offset(
+    src: &[u8],
+    max_depth: usize,
+) -> Result<(), (EE, usize)> {
     XmlParser::<ValidatePolicy<'_>>::new(src, max_depth, XmlEnc::Utf8 { has_bom: false }, 16)
-        .parse_document()
+        .parse_document_with_offset()
         .map(|_| ())
 }
 
@@ -139,6 +146,13 @@ pub fn parse_xml_to_tape_with_depth(
     src: &[u8],
     max_depth: usize,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>), EE> {
+    parse_xml_to_tape_with_depth_offset(src, max_depth).map_err(|(e, _)| e)
+}
+
+pub(crate) fn parse_xml_to_tape_with_depth_offset(
+    src: &[u8],
+    max_depth: usize,
+) -> Result<(TreeTape<'_>, Option<TreeFacts>), (EE, usize)> {
     let mut sink = TapeSink::with_capacity(src, (src.len() >> 4).min(32_768));
     let regs = sink.init_regs();
     let st = TapeState {
@@ -148,7 +162,7 @@ pub fn parse_xml_to_tape_with_depth(
         aux: TapeAux::default(),
     };
     let done = XmlParser::<TapePolicy<'_>>::new(st, max_depth, XmlEnc::Utf8 { has_bom: false }, 16)
-        .parse_document()?;
+        .parse_document_with_offset()?;
     finalize_xml_tape(
         done.sink,
         done.regs,
@@ -156,6 +170,7 @@ pub fn parse_xml_to_tape_with_depth(
         done.aux.scopes,
         src.len() as u64,
     )
+    .map_err(|e| (e, 0))
 }
 
 struct TapePolicy<'a>(PhantomData<&'a [u8]>);

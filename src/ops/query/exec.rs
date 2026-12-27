@@ -1511,6 +1511,9 @@ impl ExecState<'_> {
             emitted_any: bool,
         }
         impl BatchSink for EmitTrackSink<'_> {
+            fn set_output_meta(&mut self, names: &[String], schema: &[LogicalType]) {
+                self.inner.set_output_meta(names, schema);
+            }
             fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
                 if !batch.is_empty() {
                     self.emitted_any = true;
@@ -1546,6 +1549,7 @@ impl ExecState<'_> {
                 }
             }
             let (names, schema, batches) = self.eval_node_recursive(plan, id)?;
+            tracked.set_output_meta(&names, &schema);
             for b in batches {
                 tracked.push_batch(b)?;
             }

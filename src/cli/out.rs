@@ -370,6 +370,17 @@ pub(crate) fn build_write_options_for(o: &CliOptions, fmt: FormatId) -> WriteOpt
 pub(crate) fn build_write_options(o: &CliOptions) -> (FormatId, WriteOptions) {
     let fmt = match o.to {
         Some(OutputFormat::Format(f)) => f,
+        None if !o.raw_output
+            && !o.join_output
+            && !o.raw_output0
+            && o.explicit_indent.is_none()
+            && !o.tab =>
+        {
+            match super::io::detect_format_from_path(o.output_file.as_deref()) {
+                Some(f @ (FormatId::Ndjson | FormatId::Rfc7464)) => f,
+                _ => FormatId::Json,
+            }
+        }
         _ => FormatId::Json,
     };
     (fmt, build_write_options_for(o, fmt))

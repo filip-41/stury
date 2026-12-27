@@ -124,31 +124,36 @@ impl<'a> Binder<'a> {
                 } else {
                     format!("{name}.{}", path.join("."))
                 };
-                let tschema = self
-                    .catalog
-                    .resolve_table(&eff_name)
-                    .or_else(|| self.catalog.resolve_table(name))
-                    .ok_or_else(|| {
-                        let mut cands: Vec<&str> = self
-                            .ctes
-                            .iter()
-                            .map(|c| c.name.as_str())
-                            .chain(self.catalog.table_names())
-                            .collect();
-                        if self.catalog.has_primary() {
-                            cands.extend(["input", "_"]);
-                        }
-                        let msg = match crate::lang::did_you_mean(&eff_name, cands) {
-                            Some(s) => format!(
-                                "table or source '{eff_name}' not found; did you mean '{s}'?"
+                let tschema = self.catalog.resolve_table(&eff_name).ok_or_else(|| {
+                    if !path.is_empty() && is_primary_placeholder(name) && self.catalog.has_primary()
+                    {
+                        return sem(
+                            *offset,
+                            format!(
+                                "table or source '{eff_name}' not found; SQL FROM clauses reference whole tables (use 'FROM {name}, UNNEST({eff_name}) AS u' to unnest a nested array, or query with --jq/--sq)"
                             ),
-                            None if self.catalog.has_primary() => format!(
-                                "table or source '{eff_name}' not found (use '_' or 'input' for the primary input)"
-                            ),
-                            None => format!("table or source '{eff_name}' not found"),
-                        };
-                        sem(*offset, msg)
-                    })?;
+                        );
+                    }
+                    let mut cands: Vec<&str> = self
+                        .ctes
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .chain(self.catalog.table_names())
+                        .collect();
+                    if self.catalog.has_primary() {
+                        cands.extend(["input", "_"]);
+                    }
+                    let msg = match crate::lang::did_you_mean(&eff_name, cands) {
+                        Some(s) => format!(
+                            "table or source '{eff_name}' not found; did you mean '{s}'?"
+                        ),
+                        None if self.catalog.has_primary() => format!(
+                            "table or source '{eff_name}' not found (use '_' or 'input' for the primary input)"
+                        ),
+                        None => format!("table or source '{eff_name}' not found"),
+                    };
+                    sem(*offset, msg)
+                })?;
                 let eff_alias = alias
                     .clone()
                     .unwrap_or_else(|| path.last().cloned().unwrap_or_else(|| name.clone()));

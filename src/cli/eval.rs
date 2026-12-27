@@ -29,7 +29,11 @@ use stury::ops::schema::{InferOptions, SchemaInferrer};
 
 use super::args::{CliOptions, QueryLang};
 use super::cancel;
-use super::input::{StrErr, jopts, make_engine, read_opts_from_cli};
+use super::input::{
+    StrErr, is_table, jopts, make_engine, read_opts_from_cli, scan_table_to_scalar_rows,
+    table_source_from_input,
+};
+use super::io::InputSource;
 use super::out::compact_json_scalar;
 
 pub(crate) enum EvalError {
@@ -169,6 +173,20 @@ pub(crate) fn decode_doc_bytes(
                 nd
             },
         ));
+    }
+    if !fmt.caps().flags.contains(C::READ_TREE) && fmt.caps().flags.contains(C::READ_TABLE) {
+        let src = InputSource::from_bytes(raw.to_vec(), "<memory>");
+        let tbl = table_source_from_input(src, fmt, o, None).map_err(|e| e.message)?;
+        let mut rows = Vec::new();
+        scan_table_to_scalar_rows(tbl.as_ref(), &InlineExecutor, "<memory>", &mut rows)
+            .map_err(|e| e.message)?;
+        if o.max_memory.is_some() {
+            let bytes = rows
+                .iter()
+                .fold(0usize, |acc, r| acc.saturating_add(scalar_stats(r).0));
+            check_cap(bytes, o.max_memory, "decoded bytes (--max-memory)")?;
+        }
+        return Ok((ScalarValue::List(rows), None));
     }
     let (mut docs, mut bytes) = (Vec::new(), 0usize);
     for_each_doc_tape::<StrErr>(raw, fmt, &read_opts_from_cli(o), |tape, _| {
@@ -378,23 +396,34 @@ pub(crate) fn eval_compiled(
                 .collect())
         }
         CompiledQuery::Sql(sql) => {
-            let nd = if let Some(rows) = inp.ndjson_rows {
-                rows.to_vec()
+            let tbl: Arc<dyn TableSource> = if inp.ndjson_rows.is_none()
+                && inp.scalar.is_none()
+                && !inp.raw_line
+                && is_table(inp.format)
+            {
+                let src = InputSource::from_bytes(inp.raw.to_vec(), "<memory>");
+                table_source_from_input(src, inp.format, o, None)
+                    .map_err(|e| EvalError::Runtime(e.message))?
             } else {
-                let mut buf = Vec::new();
-                let mut push = |v: &ScalarValue| {
-                    buf.extend_from_slice(compact_json_scalar(v).as_bytes());
-                    buf.push(b'\n');
+                let nd = if let Some(rows) = inp.ndjson_rows {
+                    rows.to_vec()
+                } else {
+                    let mut buf = Vec::new();
+                    let mut push = |v: &ScalarValue| {
+                        buf.extend_from_slice(compact_json_scalar(v).as_bytes());
+                        buf.push(b'\n');
+                    };
+                    match to_scalar(&inp)? {
+                        ScalarValue::List(xs) => xs.iter().for_each(push),
+                        other => push(&other),
+                    }
+                    buf
                 };
-                match to_scalar(&inp)? {
-                    ScalarValue::List(xs) => xs.iter().for_each(push),
-                    other => push(&other),
-                }
-                buf
+                Arc::new(
+                    NdjsonTableSource::from_bytes(nd)
+                        .map_err(|e| EvalError::Runtime(e.to_string()))?,
+                )
             };
-            let tbl: Arc<dyn TableSource> = Arc::new(
-                NdjsonTableSource::from_bytes(nd).map_err(|e| EvalError::Runtime(e.to_string()))?,
-            );
             let se = make_engine(o).with_primary(tbl);
             let plan = se
                 .compile_sql(sql)

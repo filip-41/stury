@@ -13,16 +13,16 @@ use crate::ir::{BuiltinId, EvalDialect, JqBinOp, JqProgram, Op, SqPatternKind};
 
 use super::super::eval_vm_stdlib_builtin;
 use super::super::jq::{
-    EvalLimits, apply_with_facts, eval_fact_step, eval_jq_binop, jq_equal, promote_container,
-    type_name_of,
+    EvalLimits, apply_with_facts, cmp_jq_checked, eval_fact_step, eval_jq_binop, jq_equal,
+    promote_container, type_name_of,
 };
 use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::VmStore;
-use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
+use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
 use super::{
     Cx, KNOWN_SQ_FACTS, SqBuiltinOut, SqCheckHost, SqEditHost, SqEvalHost, agg, as_i64, check_host,
-    check_host_mut, eval_host, fast_check, find_entry, make_obj, obj, req_edit_host, req_eval_host,
-    search, tree_array_child_idxs, types, unwrap_anno, unwrap_val, upsert_entry,
+    check_host_mut, eval_host, fast_check, find_entry, make_obj, obj, raw_f64, req_edit_host,
+    req_eval_host, search, tree_array_child_idxs, types, unwrap_anno, unwrap_val, upsert_entry,
     vh_display_into_limited, vh_obj_get, vh_str, vh_to_arr, vh_to_obj,
 };
 
@@ -172,6 +172,129 @@ pub(crate) fn eval_sq_builtin_id(
         }
         Op::SQ_BI_PACK => c.ao(args.to_vec()),
         Op::SQ_BI_INPUTS => Ok(SqBuiltinOut::Stream(hooks.extra_inputs.clone())),
+        Op::SQ_BI_SUM_STEP => {
+            let (acc, item) = (args[0], unwrap_val(args[1], c.st));
+            if matches!(item.tag(), VT::Null | VT::Absent) {
+                return one(acc);
+            }
+            let acc_bi = |st: &VmStore<'_>| {
+                acc.arena_slot()
+                    .and_then(|s| st.arena.slot(s))
+                    .and_then(|sl| match &sl.kind {
+                        ASK::BigInt(bi) => Some(bi.clone()),
+                        _ => None,
+                    })
+            };
+            if let Some(i) = as_i64(item, c.st) {
+                if acc.tag() == VT::Absent {
+                    return one(VH::from_i64(i));
+                }
+                if let Some(cur) = acc.as_i64() {
+                    return one(match cur.checked_add(i) {
+                        Some(s) => VH::from_i64(s),
+                        None => {
+                            c.st.alloc_bigint(BigIntVal::from_i128(i128::from(cur) + i128::from(i)))
+                        }
+                    });
+                }
+                if let Some(bi) = acc_bi(c.st) {
+                    if let Some(cur128) = bi.to_i128()
+                        && let Some(sum128) = cur128.checked_add(i128::from(i))
+                    {
+                        return one(match i64::try_from(sum128) {
+                            Ok(v) => VH::from_i64(v),
+                            Err(_) => c.st.alloc_bigint(BigIntVal::from_i128(sum128)),
+                        });
+                    }
+                    return one(VH::from_f64(bi.to_f64() + i as f64));
+                }
+                if let Some(f) = acc.as_f64() {
+                    return one(VH::from_f64(f + i as f64));
+                }
+                return Err(String::from("sum() internal state error"));
+            }
+            if let Some(f) = raw_f64(item, c.st) {
+                let base = if acc.tag() == VT::Absent {
+                    0.0
+                } else if let Some(cur) = acc.as_i64() {
+                    cur as f64
+                } else if let Some(bi) = acc_bi(c.st) {
+                    bi.to_f64()
+                } else {
+                    acc.as_f64().unwrap_or(0.0)
+                };
+                return one(VH::from_f64(base + f));
+            }
+            Err(alloc::format!(
+                "sum() expects numbers, got {}",
+                type_name_of(item, c.st)
+            ))
+        }
+        Op::SQ_BI_SUM_FIN => {
+            let acc = args[0];
+            if acc.tag() == VT::Absent {
+                one(VH::NULL)
+            } else if let Some(ASK::BigInt(bi)) = acc
+                .arena_slot()
+                .and_then(|s| c.st.arena.slot(s))
+                .map(|sl| &sl.kind)
+            {
+                one(bi
+                    .to_i128()
+                    .and_then(|v| i64::try_from(v).ok())
+                    .map_or_else(|| VH::from_f64(bi.to_f64()), VH::from_i64))
+            } else {
+                one(acc)
+            }
+        }
+        Op::SQ_BI_MIN_STEP | Op::SQ_BI_MAX_STEP => {
+            let want = if id == Op::SQ_BI_MIN_STEP {
+                core::cmp::Ordering::Less
+            } else {
+                core::cmp::Ordering::Greater
+            };
+            let (acc, raw_item) = (args[0], args[1]);
+            let u = unwrap_val(raw_item, c.st);
+            if matches!(u.tag(), VT::Null | VT::Absent) {
+                one(acc)
+            } else if acc.tag() == VT::Null
+                || cmp_jq_checked(u, unwrap_val(acc, c.st), c.st, None) == Ok(want)
+            {
+                one(raw_item)
+            } else {
+                one(acc)
+            }
+        }
+        Op::SQ_BI_BOOL_ELEM => {
+            let u = unwrap_val(args[0], c.st);
+            match u.tag() {
+                VT::Bool => one(VH::from_bool(u.as_bool().unwrap_or(false))),
+                VT::Null | VT::Absent => one(VH::from_bool(false)),
+                _ => Err(String::from("any()/all() require boolean elements")),
+            }
+        }
+        Op::SQ_BI_AVG_STEP => {
+            let (acc, item) = (args[0], unwrap_val(args[1], c.st));
+            if matches!(item.tag(), VT::Null | VT::Absent) {
+                return one(VH::ABSENT);
+            }
+            if let Some(f) = raw_f64(item, c.st) {
+                return one(VH::from_f64(acc.as_f64().unwrap_or(0.0) + f));
+            }
+            let fn_name = vh_str(args[2], c.st).unwrap_or_else(|| String::from("avg"));
+            Err(alloc::format!(
+                "{fn_name}() expects numbers, got {}",
+                type_name_of(item, c.st)
+            ))
+        }
+        Op::SQ_BI_AVG_FIN => {
+            let cnt = args[1].as_i64().unwrap_or(0);
+            if cnt <= 0 {
+                one(VH::NULL)
+            } else {
+                one(VH::from_f64(args[0].as_f64().unwrap_or(0.0) / cnt as f64))
+            }
+        }
         Op::SQ_BI_PAT_LIT => one(VH::from_pattern(0, c.i(0).unwrap_or(0) as u32)),
         Op::SQ_BI_MATCH_PAT => {
             let spec = prog

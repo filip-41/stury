@@ -143,11 +143,16 @@ pub fn did_you_mean<'a>(
         if cand.is_empty() || cand.len() > 64 || cand == needle {
             continue;
         }
-        if cand.len().abs_diff(needle.len()) > max_dist {
+        let eff_max = match cand.len().min(needle.len()) {
+            1 => 0,
+            2 => 1,
+            _ => max_dist,
+        };
+        if cand.len().abs_diff(needle.len()) > eff_max {
             continue;
         }
         let d = osa_distance(needle, cand, true);
-        if d <= max_dist {
+        if d <= eff_max {
             let cs = osa_distance(needle, cand, false);
             if best.is_none_or(|(_, bd, bcs)| d < bd || (d == bd && cs < bcs)) {
                 best = Some((cand, d, cs));
