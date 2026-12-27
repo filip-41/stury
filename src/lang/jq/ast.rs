@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
-use crate::ir::{EmbedMode, JqBinOp, JqFormatKind};
+use crate::ir::{EmbedSpec, JqBinOp, JqFormatKind};
 use crate::model::columnar::ScalarValue;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -247,10 +247,8 @@ pub(crate) struct FoldExpr {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EmbedExpr {
-    pub lang: String,
-    pub body: String,
-    pub mode: EmbedMode,
-    pub raw: bool,
+    pub spec: EmbedSpec,
+    pub target: Option<Expr>,
     pub arg2: Option<Expr>,
 }
 
@@ -365,7 +363,10 @@ fn drain_kind(kind: ExprKind, out: &mut Vec<Expr>) {
         }
         ExprKind::Def(decl, rest) => out.extend([*decl.body, *rest]),
         ExprKind::Call(_, args) => out.extend(args),
-        ExprKind::Embed(e) => out.extend(e.arg2),
+        ExprKind::Embed(e) => {
+            out.extend(e.target);
+            out.extend(e.arg2);
+        }
         _ => {}
     }
 }

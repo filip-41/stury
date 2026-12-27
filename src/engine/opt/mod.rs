@@ -692,6 +692,18 @@ fn fmt_node(p: &PlanArena, id: PlanId, depth: usize, out: &mut String) {
             let b = body.trim().lines().next().unwrap_or("");
             format!("Embed[{lang}: {b}]")
         }
+        O::RowEmbed {
+            input,
+            target_col,
+            guard_col,
+            lang,
+            body,
+        } => {
+            let b = body.trim().lines().next().unwrap_or("");
+            let g =
+                guard_col.map_or_else(String::new, |gc| format!(", guard={}", col(cn(*input), gc)));
+            format!("RowEmbed[{lang}({}{g}): {b}]", col(cn(*input), *target_col))
+        }
         O::JqVm {
             input, input_col, ..
         } => format!("JqVm[in={}]", col(cn(*input), *input_col)),

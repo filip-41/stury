@@ -1,10 +1,12 @@
 //! Full jq 1.8.2 lexer with UTF-8 BOM stripping, `\`-continued `#` comments, nested string
 //! interpolation `"\(expr)"`, `@format`, `.@fact`/`.&attr`, and `~lang{...}` / `~lang#{...}#`.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::{format, vec::Vec};
 
-use crate::ir::{EmbedMode, JqBinOp};
+use crate::ir::JqBinOp;
+use crate::lang::EmbedTok;
 use crate::lang::lex_common::{
     ScannedNum, decode_json_escape, is_ident_cont, is_ident_start, push_utf8_char,
     scan_jq_sq_number, scan_while,
@@ -80,7 +82,7 @@ pub(crate) enum Tok {
     Var(String),
     Loc,
     Format(String),
-    Embed(String, String, EmbedMode, bool),
+    Embed(Box<EmbedTok>),
     Eof,
 }
 
@@ -276,17 +278,11 @@ impl<'a> Lexer<'a> {
                 .map(JqErrorKind::Syntax, JqErrorKind::Embed, JqErrorKind::Depth);
             JqError::at(self.src, self.file, e.offset, k, e.message)
         })?;
-        if sc.target_expr.is_some() {
-            return Err(self.syn(
-                sc.target_offset,
-                format!(
-                    "~{}(target){{...}} is not supported in jq; use `expr | ~{}{{...}}`",
-                    sc.lang, sc.lang
-                ),
-            ));
-        }
         self.i = sc.next_pos;
-        Ok(Tok::Embed(sc.lang, sc.body, sc.mode, sc.raw))
+        Ok(Tok::Embed(Box::new(EmbedTok {
+            spec: sc.spec,
+            target: sc.target_expr.map(|t| (t, sc.target_offset)),
+        })))
     }
 
     fn run(mut self) -> Result<Vec<Token>, JqError> {

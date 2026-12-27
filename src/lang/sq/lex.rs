@@ -362,17 +362,17 @@ impl<'a> Lexer<'a> {
                 self.i = sc.next_pos;
                 Ok(if is_peg {
                     TokKind::Peg {
-                        body: sc.body,
-                        raw: sc.raw,
+                        body: sc.spec.body,
+                        raw: sc.spec.raw,
                     }
                 } else {
                     TokKind::Embed {
-                        lang: sc.lang,
+                        lang: sc.spec.lang,
                         target: sc.target_expr,
                         target_offset: sc.target_offset,
-                        mode: sc.mode,
-                        raw: sc.raw,
-                        body: sc.body,
+                        mode: sc.spec.mode,
+                        raw: sc.spec.raw,
+                        body: sc.spec.body,
                     }
                 })
             }

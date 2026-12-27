@@ -16,9 +16,61 @@ mod plan;
 
 #[cfg(feature = "query-core")]
 pub use bytecode::{
-    ACC_STEP_BACKTRACK, EmbedMode, Instr, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind,
-    JqProgram, Op, on_backtrack,
+    ACC_STEP_BACKTRACK, Instr, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqProgram, Op,
+    on_backtrack,
 };
+
+/// Evaluation mode for cross-language `~lang{...}` / `~lang#{...}#` embedded queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum EmbedMode {
+    /// Single value or stream of scalar/structured values (default for `~sq`, `~jq`, `~jsonpath`, `~xpath`, `~css`, `~peg`).
+    #[default]
+    Scalar = 0,
+    /// Tabular / array-of-objects result (default for `~sql` and relational queries).
+    Table = 1,
+    /// Raw text / string output mode.
+    Text = 2,
+}
+
+impl EmbedMode {
+    /// Parses a case-insensitive embed mode name (`"scalar"`, `"table"`, `"text"`).
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("scalar") {
+            Some(Self::Scalar)
+        } else if name.eq_ignore_ascii_case("table") {
+            Some(Self::Table)
+        } else if name.eq_ignore_ascii_case("text") {
+            Some(Self::Text)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the canonical default [`EmbedMode`] for a lowercase embedded query language tag.
+    #[inline]
+    #[must_use]
+    pub fn default_for(lang: &str) -> Self {
+        match lang {
+            "sql" => Self::Table,
+            _ => Self::Scalar,
+        }
+    }
+}
+
+/// Specification of a compiled `~lang{...}` or `~lang#{...}#` embedded query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedSpec {
+    /// Target query language tag (lowercase, e.g. `"sql"`, `"jsonpath"`, `"xpath"`, `"css"`, `"peg"`, `"jq"`, `"sq"`).
+    pub lang: alloc::string::String,
+    /// Raw embedded query source body.
+    pub body: alloc::string::String,
+    /// Requested output projection mode ([`EmbedMode::Scalar`], [`EmbedMode::Table`], [`EmbedMode::Text`]).
+    pub mode: EmbedMode,
+    /// `true` when parsed from a raw `#`-delimited literal (`~lang#{...}#`).
+    pub raw: bool,
+}
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]
 pub(crate) use bytecode::{

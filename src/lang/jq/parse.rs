@@ -632,18 +632,46 @@ impl<'a> Parser<'a> {
                 };
                 bump_ex!(self, off, EK::Break(v))
             }
-            T::Embed(lang, body, mode, raw) => {
+            T::Embed(eb) => {
+                let eb = eb.clone();
                 self.bump();
+                let target = eb
+                    .target
+                    .map(|(tsrc, toff)| {
+                        if tsrc.is_empty() {
+                            return Err(self.err_at(
+                                toff,
+                                JqErrorKind::Syntax,
+                                "empty embed target expression",
+                            ));
+                        }
+                        let rem = self.max_depth.saturating_sub(self.depth);
+                        let mut sub = Parser::new(&tsrc, self.file, rem).map_err(|mut e| {
+                            e.offset = e.offset.saturating_add(toff);
+                            Box::new(e)
+                        })?;
+                        let expr = sub.parse_pipe_level(true).map_err(|mut e| {
+                            e.offset = e.offset.saturating_add(toff);
+                            e
+                        })?;
+                        if !matches!(sub.cur_kind(), T::Eof) {
+                            return Err(self.err_at(
+                                toff.saturating_add(sub.cur_offset()),
+                                JqErrorKind::Syntax,
+                                "unexpected trailing token in embed target expression",
+                            ));
+                        }
+                        Ok(expr)
+                    })
+                    .transpose()?;
                 let arg2 = matches!(self.cur_kind(), T::LParen)
                     .then(|| self.in_parens("expected ')' after embed bindings argument"))
                     .transpose()?;
                 Ok(ex(
                     off,
                     EK::Embed(Box::new(EmbedExpr {
-                        lang,
-                        body,
-                        mode,
-                        raw,
+                        spec: eb.spec,
+                        target,
                         arg2,
                     })),
                 ))

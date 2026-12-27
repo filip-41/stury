@@ -50,15 +50,15 @@ pub(crate) fn scan_doubled_quote(src: &str, i: &mut usize, end_b: u8) -> Option<
 }
 
 /// Bitmask for [`scan_balanced`] / [`skip_quoted_lit`]: bit 0 = `'` doubled, bit 1 = `"` doubled.
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub(crate) const Q_SQ: u8 = 1;
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub(crate) const Q_SQL: u8 = 3;
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub(crate) const Q_BS: u8 = 0;
 
 /// Skips a single- or double-quoted literal starting at `bytes[*i]`.
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub(crate) fn skip_quoted_lit(bytes: &[u8], i: &mut usize, qmask: u8) {
     let q = bytes[*i];
     let doubled = (qmask & if q == b'\'' { 1 } else { 2 }) != 0;
@@ -78,7 +78,7 @@ pub(crate) fn skip_quoted_lit(bytes: &[u8], i: &mut usize, qmask: u8) {
 
 /// Scans balanced `open`/`close` delimiters starting after `open`, leaving `*i` on `close`.
 /// Returns `Err(true)` on depth overflow, `Err(false)` if unterminated.
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub(crate) fn scan_balanced(
     bytes: &[u8],
     i: &mut usize,

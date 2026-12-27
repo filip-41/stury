@@ -413,7 +413,7 @@ impl<'a> Binder<'a> {
                 };
                 Ok((subq_expr(plan, k, pid, oc), LogicalType::Bool))
             }
-            ExprKind::Embed(lang, body) => {
+            ExprKind::Embed(lang, body, None) => {
                 let pid = plan.add_named_node(
                     self.dialect(),
                     PlanOp::Embed {
@@ -426,6 +426,28 @@ impl<'a> Binder<'a> {
                 );
                 Ok((
                     subq_expr(plan, SubqueryKind::Scalar, pid, Vec::new()),
+                    LogicalType::Variant,
+                ))
+            }
+            ExprKind::Embed(lang, body, Some(target)) => {
+                let (target_eid, _) = self.bind_expr_into(target, scope, plan)?;
+                let pid = plan.add_named_node(
+                    self.dialect(),
+                    PlanOp::Embed {
+                        input: None,
+                        lang: lang.clone(),
+                        body: body.clone(),
+                    },
+                    vec![LogicalType::Variant],
+                    vec![String::from("embed")],
+                );
+                Ok((
+                    subq_expr(
+                        plan,
+                        SubqueryKind::RowEmbed { target: target_eid },
+                        pid,
+                        Vec::new(),
+                    ),
                     LogicalType::Variant,
                 ))
             }
@@ -679,6 +701,7 @@ macro_rules! walk_expr_children {
                     $f(c);
                 }
             }
+            ExprKind::Embed(_, _, Some(target)) => $f(target.$b()),
             _ => {}
         }
     };

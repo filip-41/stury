@@ -11,7 +11,12 @@ pub mod css;
 pub mod jq;
 #[cfg(feature = "query-nav")]
 pub mod jsonpath;
-#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
+#[cfg(any(
+    feature = "query-core",
+    feature = "query-nav",
+    feature = "query-peg",
+    feature = "__sql_lex"
+))]
 pub(crate) mod lex_common;
 #[cfg(feature = "query-peg")]
 pub mod peg;
@@ -202,19 +207,24 @@ pub fn is_format_tag(tag: &str) -> bool {
     FORMAT_TAGS.split(' ').any(|t| tag.eq_ignore_ascii_case(t))
 }
 
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EmbedTok {
+    pub spec: crate::ir::EmbedSpec,
+    pub target: Option<(String, usize)>,
+}
+
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub(crate) struct ScannedEmbed {
-    pub lang: String,
+    pub spec: crate::ir::EmbedSpec,
     pub target_expr: Option<String>,
     pub target_offset: usize,
+    #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
     pub explicit_mode: Option<crate::ir::EmbedMode>,
-    pub mode: crate::ir::EmbedMode,
-    pub raw: bool,
-    pub body: String,
     pub next_pos: usize,
 }
 
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmbedScanErrKind {
     Syntax,
@@ -223,7 +233,7 @@ pub(crate) enum EmbedScanErrKind {
     Depth,
 }
 
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 impl EmbedScanErrKind {
     #[inline]
     pub(crate) fn map<T>(self, syntax: T, semantic: T, depth: T) -> T {
@@ -235,15 +245,108 @@ impl EmbedScanErrKind {
     }
 }
 
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub(crate) struct EmbedScanError {
     pub offset: usize,
     pub kind: EmbedScanErrKind,
     pub message: String,
 }
 
+/// Maps an [`EmbedScanError`] into a static zero-allocation [`CompileError`].
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+#[inline]
+pub(crate) fn scan_embed_compile_err(e: EmbedScanError) -> CompileError {
+    let (kind, msg) = match e.kind {
+        EmbedScanErrKind::FormatTag => (
+            CompileErrorKind::Semantic,
+            "data format tag cannot be used as an embedded query language; use ~sq, ~jq, ~sql, ~jsonpath, ~xpath, ~css, or ~peg",
+        ),
+        EmbedScanErrKind::BadMode => (
+            CompileErrorKind::Semantic,
+            "unknown embed mode; expected :scalar, :table, or :text",
+        ),
+        EmbedScanErrKind::Depth => (
+            CompileErrorKind::Depth,
+            "embedded query nesting limit exceeded",
+        ),
+        EmbedScanErrKind::Syntax => (
+            CompileErrorKind::Syntax,
+            "invalid or unterminated ~lang{...} embed",
+        ),
+    };
+    CompileError::new(e.offset, kind, msg)
+}
+
+/// Returns `true` when `bytes[pos..]` looks like the start of a
+/// `~lang[:mode][#*]{` embedded query (so CSS `~` sibling combinators,
+/// PEG `~` local cuts, and `~r/.../` regex atoms are never confused with embeds).
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+pub(crate) fn looks_like_embed_start(bytes: &[u8], pos: usize) -> bool {
+    if bytes.get(pos) != Some(&b'~') {
+        return false;
+    }
+    let mut i = pos + 1;
+    if !bytes
+        .get(i)
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+    {
+        return false;
+    }
+    i += 1;
+    lex_common::scan_while(bytes, &mut i, |c| {
+        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
+    });
+    if bytes.get(i) == Some(&b':') {
+        let mstart = i + 1;
+        i = mstart;
+        lex_common::scan_while(bytes, &mut i, |c| c.is_ascii_alphabetic());
+        if i == mstart {
+            return false;
+        }
+    }
+    lex_common::scan_while(bytes, &mut i, |c| c == b'#');
+    bytes.get(i) == Some(&b'{')
+}
+
+/// Scans one or more whitespace-separated trailing `~lang[:mode][#...]{...}[#...]` embeds to EOF.
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+pub(crate) fn scan_trailing_embeds(
+    src: &str,
+    start: usize,
+    max_depth: usize,
+) -> Result<alloc::vec::Vec<crate::ir::EmbedSpec>, CompileError> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    lex_common::scan_while(bytes, &mut i, |c| c.is_ascii_whitespace());
+    if i >= bytes.len() {
+        return Ok(alloc::vec::Vec::new());
+    }
+    let mut out = alloc::vec::Vec::new();
+    while i < bytes.len() {
+        if bytes[i] != b'~' {
+            return Err(CompileError::new(
+                i,
+                CompileErrorKind::Syntax,
+                "unexpected trailing token after embed",
+            ));
+        }
+        let sc = scan_embed(src, i, max_depth).map_err(scan_embed_compile_err)?;
+        if sc.target_expr.is_some() {
+            return Err(CompileError::new(
+                sc.target_offset,
+                CompileErrorKind::Syntax,
+                "target expressions are not supported on trailing embeds",
+            ));
+        }
+        out.push(sc.spec);
+        i = sc.next_pos;
+        lex_common::scan_while(bytes, &mut i, |c| c.is_ascii_whitespace());
+    }
+    Ok(out)
+}
+
 /// Scans a `~lang[(expr)][:mode][#...]{...}[#...]` embedded query starting at byte offset `start` (`'~'`).
-#[cfg(feature = "query-core")]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub(crate) fn scan_embed(
     src: &str,
     start: usize,
@@ -308,28 +411,20 @@ pub(crate) fn scan_embed(
         i += 1;
         let mstart = i;
         scan_while(bytes, &mut i, |c| c.is_ascii_alphabetic());
-        Some(match src[mstart..i].to_ascii_lowercase().as_str() {
-            "scalar" => EmbedMode::Scalar,
-            "table" => EmbedMode::Table,
-            "text" => EmbedMode::Text,
-            other => {
-                return Err(err(
-                    mstart,
-                    EmbedScanErrKind::BadMode,
-                    alloc::format!(
-                        "unknown embed mode ':{other}'; expected :scalar, :table, or :text"
-                    ),
-                ));
-            }
-        })
+        let mode_str = &src[mstart..i];
+        Some(EmbedMode::parse(mode_str).ok_or_else(|| {
+            err(
+                mstart,
+                EmbedScanErrKind::BadMode,
+                alloc::format!(
+                    "unknown embed mode ':{mode_str}'; expected :scalar, :table, or :text"
+                ),
+            )
+        })?)
     } else {
         None
     };
-    let mode = explicit_mode.unwrap_or(match lang.as_str() {
-        "sql" => EmbedMode::Table,
-        "peg" => EmbedMode::Text,
-        _ => EmbedMode::Scalar,
-    });
+    let mode = explicit_mode.unwrap_or_else(|| EmbedMode::default_for(&lang));
     let hstart = i;
     scan_while(bytes, &mut i, |c| c == b'#');
     let hashes = i - hstart;
@@ -379,13 +474,15 @@ pub(crate) fn scan_embed(
         (false, i + 1)
     };
     Ok(ScannedEmbed {
-        lang,
+        spec: crate::ir::EmbedSpec {
+            lang,
+            body: String::from(&src[bstart..i]),
+            mode,
+            raw,
+        },
         target_expr,
         target_offset,
         explicit_mode,
-        mode,
-        raw,
-        body: String::from(&src[bstart..i]),
         next_pos,
     })
 }

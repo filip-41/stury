@@ -140,7 +140,7 @@ impl XPathVal {
 }
 
 pub(crate) fn eval_xpath_pred(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     node: u32,
     pos: usize,
     last: usize,
@@ -153,7 +153,7 @@ pub(crate) fn eval_xpath_pred(
 }
 
 pub(crate) fn eval_xpath_expr(
-    c: &mut EvalCtx<'_, '_>,
+    c: &mut EvalCtx<'_, '_, '_>,
     n: u32,
     p: usize,
     l: usize,
@@ -205,12 +205,82 @@ pub(crate) fn eval_xpath_expr(
             c, *scope, sub, n,
         )?)),
         NavPred::XPathFunc(func, args) => eval_xpath_func(c, n, p, l, *func, args),
+        NavPred::Embed { target, spec } => eval_xpath_embed(c, n, p, l, target.as_deref(), spec),
         _ => Ok(XPathVal::Bool(false)),
     }
 }
 
+#[cfg(feature = "__columnar")]
+fn xpath_node_to_embed_scalar(
+    idx: &TapeIndex<'_, '_>,
+    h: u32,
+    lang: &str,
+) -> crate::model::columnar::ScalarValue {
+    use crate::model::columnar::ScalarValue;
+    let tape = idx.tape();
+    let kind = tape.nodes().get(h as usize).and_then(|nd| nd.kind());
+    match kind {
+        Some(NodeKind::Element) if super::is_markup_embed_lang(lang) => {
+            ScalarValue::Utf8(super::super::display::node_html(tape, h as usize))
+        }
+        Some(
+            NodeKind::Element | NodeKind::Text | NodeKind::Attr | NodeKind::Comment | NodeKind::Pi,
+        ) => ScalarValue::Utf8(idx.xpath_string_value(h)),
+        _ => tape.to_scalar(h as usize),
+    }
+}
+
+fn eval_xpath_embed(
+    c: &mut EvalCtx<'_, '_, '_>,
+    n: u32,
+    p: usize,
+    l: usize,
+    target: Option<&NavPred>,
+    spec: &crate::ir::EmbedSpec,
+) -> Result<XPathVal, NavError> {
+    #[cfg(not(feature = "__columnar"))]
+    {
+        let _ = (c, n, p, l, target, spec);
+        Err(NavError::Embed(String::from(
+            "embedded query requires columnar runtime support",
+        )))
+    }
+    #[cfg(feature = "__columnar")]
+    {
+        use crate::model::columnar::ScalarValue;
+        let input_sv = match target {
+            Some(t) => match eval_xpath_expr(c, n, p, l, t)? {
+                XPathVal::NodeSet(ns) => super::nodes_to_embed_scalar(&ns, |h| {
+                    xpath_node_to_embed_scalar(c.idx, h, &spec.lang)
+                }),
+                XPathVal::Bool(b) => ScalarValue::Bool(b),
+                XPathVal::Num(x) => ScalarValue::Float64(x),
+                XPathVal::Str(s) => ScalarValue::Utf8(s),
+            },
+            None => xpath_node_to_embed_scalar(c.idx, n, &spec.lang),
+        };
+        Ok(
+            match super::invoke_embed_scalar(c.embed_hook.as_deref_mut(), spec, &input_sv)? {
+                None => XPathVal::NodeSet(Vec::new()),
+                Some(ScalarValue::Null | ScalarValue::Absent) => XPathVal::Bool(false),
+                Some(ScalarValue::Bool(b)) => XPathVal::Bool(b),
+                Some(ScalarValue::Int64(i)) => XPathVal::Num(i as f64),
+                Some(ScalarValue::Int32(i)) => XPathVal::Num(f64::from(i)),
+                Some(ScalarValue::UInt64(u)) => XPathVal::Num(u as f64),
+                Some(ScalarValue::Float64(f)) => XPathVal::Num(f),
+                Some(ScalarValue::Utf8(s)) => XPathVal::Str(s),
+                Some(other) => {
+                    let mut out = String::new();
+                    crate::model::write::format_scalar_json(&other, &mut out);
+                    XPathVal::Str(out)
+                }
+            },
+        )
+    }
+}
+
 fn eval_xpath_func(
-    c: &mut EvalCtx<'_, '_>,
+    c: &mut EvalCtx<'_, '_, '_>,
     n: u32,
     p: usize,
     l: usize,
@@ -219,7 +289,7 @@ fn eval_xpath_func(
 ) -> Result<XPathVal, NavError> {
     let idx = c.idx;
     let ev = eval_xpath_expr;
-    let str_or_self = |c: &mut EvalCtx<'_, '_>| -> Result<String, NavError> {
+    let str_or_self = |c: &mut EvalCtx<'_, '_, '_>| -> Result<String, NavError> {
         args.first().map_or_else(
             || Ok(idx.xpath_string_value(n)),
             |a| Ok(ev(c, n, p, l, a)?.to_string(idx)),
@@ -411,7 +481,7 @@ fn flip_cmp(op: NavCmpOp) -> NavCmpOp {
 }
 
 fn cmp_xpath(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     op: NavCmpOp,
     lhs: &XPathVal,
     rhs: &XPathVal,

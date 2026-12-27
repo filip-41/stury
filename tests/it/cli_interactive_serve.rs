@@ -1452,3 +1452,21 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
     );
     let _ = xml_p;
 }
+
+#[test]
+fn mcp_jq_and_nav_and_peg_cross_language_embeds() {
+    let body = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stury_query","arguments":{"lang":"jq","data":{"x":7},"filter":"~sq(.x){ input * 6 }"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_query","arguments":{"lang":"jsonpath","data":{"items":[{"n":"ok","a":2,"b":3},{"n":"no","a":1,"b":1}]},"filter":"$.items[? ~jq(@){ .a + .b } == 5].n"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let o = run_cli(&["mcp"], Some(body.as_bytes()));
+    assert_eq!(code_of(&o), 0, "stderr: {}", stderr_str(&o));
+    let out = stdout_str(&o);
+    assert!(out.contains("42"), "expected jq->~sq result 42 in: {out}");
+    assert!(
+        out.contains("ok"),
+        "expected jsonpath->~jq result ok in: {out}"
+    );
+}

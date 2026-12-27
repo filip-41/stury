@@ -283,6 +283,9 @@ fn shift_right_expr(plan: &mut PlanArena, id: ExprId, shift: usize) -> ExprId {
                     SubqueryKind::In { expr, .. } | SubqueryKind::Quantified { expr, .. } => {
                         *expr = rewrite_shifted(a, *expr, shift);
                     }
+                    SubqueryKind::RowEmbed { target } => {
+                        *target = rewrite_shifted(a, *target, shift);
+                    }
                     _ => {}
                 }
                 Some(a.subquery_expr(sub))
@@ -474,6 +477,31 @@ fn lift_subqueries_guarded(
     }
     let mut reps = Vec::with_capacity(subs.len());
     for (eid, mut sub) in subs {
+        if let SubqueryKind::RowEmbed { target } = sub.kind {
+            let (next_cur, new_target) =
+                lift_subqueries_guarded(plan, cur, target, guard, dialect, ctx)?;
+            cur = next_cur;
+            let (next_cur, target_col) = materialize_expr_col(plan, cur, new_target, dialect)?;
+            cur = next_cur;
+            let guard_col = if let Some(g) = guard {
+                let g_bool = case_bool_guard(plan.exprs_mut(), g, true);
+                let (next_cur, gc) = materialize_expr_col(plan, cur, g_bool, dialect)?;
+                cur = next_cur;
+                Some(gc)
+            } else {
+                None
+            };
+            let Some(PlanOp::Embed { lang, body, .. }) =
+                plan.node(sub.plan_id).map(|n| n.op.clone())
+            else {
+                return Err(EngineError::InvalidPlan("RowEmbed missing carrier Embed"));
+            };
+            let (rid, emb_col) =
+                add_row_embed_node(plan, cur, target_col, guard_col, lang, body, dialect)?;
+            cur = rid;
+            reps.push((eid, plan.exprs_mut().col(ColId(emb_col as u32))));
+            continue;
+        }
         if matches!(sub.kind, SubqueryKind::Scalar)
             && let Some(g) = guard
         {
@@ -816,6 +844,9 @@ fn lower_expr_subquery(
     let outer_len = outer.output_schema.len();
 
     match sub.kind {
+        SubqueryKind::RowEmbed { .. } => Err(EngineError::InvalidPlan(
+            "RowEmbed must be lifted in lift_subqueries_guarded",
+        )),
         SubqueryKind::Scalar => {
             let (mut s, mut nm) = (outer.output_schema, outer.output_names);
             s.push(
@@ -1685,8 +1716,57 @@ fn push_delim_get(
             let delim = col_exprs(plan, in_dc);
             Ok(ds.project(plan, uid, proj, delim, meta, dialect))
         }
+        PlanOp::RowEmbed {
+            input,
+            target_col,
+            guard_col,
+            lang,
+            body,
+        } => {
+            let orig_in_len = plan.node(input).map_or(0, |n| n.output_schema.len());
+            let (ni, in_dc) = push_delim_get(plan, input, ds)?;
+            let (rid, emb_col) =
+                add_row_embed_node(plan, ni, target_col, guard_col, lang, body, dialect)?;
+            let mut cols: Vec<usize> = (0..orig_in_len).collect();
+            cols.push(emb_col);
+            let proj = col_exprs(plan, cols);
+            let delim = col_exprs(plan, in_dc);
+            Ok(ds.project(plan, rid, proj, delim, meta, dialect))
+        }
         _ => Ok(cross_with_delim(plan, node_id, dialect, ds)),
     }
+}
+
+fn add_row_embed_node(
+    plan: &mut PlanArena,
+    input: PlanId,
+    target_col: usize,
+    guard_col: Option<usize>,
+    lang: String,
+    body: String,
+    dialect: EvalDialect,
+) -> Result<(PlanId, usize), EngineError> {
+    let in_n = plan
+        .node(input)
+        .cloned()
+        .ok_or(EngineError::InvalidPlan("missing input for RowEmbed"))?;
+    let emb_col = in_n.output_schema.len();
+    let (mut s, mut nm) = (in_n.output_schema, in_n.output_names);
+    s.push(LogicalType::Variant);
+    nm.push(String::from("_embed"));
+    let id = plan.add_named_node(
+        dialect,
+        PlanOp::RowEmbed {
+            input,
+            target_col,
+            guard_col,
+            lang,
+            body,
+        },
+        s,
+        nm,
+    );
+    Ok((id, emb_col))
 }
 
 fn materialize_expr_col(

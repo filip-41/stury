@@ -816,7 +816,9 @@ impl PegEngine {
             .collect::<Result<Vec<_>, _>>()?;
         let shufti: Vec<ShuftiLut> = program.classes.iter().map(build_shufti_lut).collect();
         let exec_insts = compile_exec_insts(&program);
-        let linear_plan = compile_linear_plan(&program, &exec_insts);
+        let linear_plan = (!program.has_embeds())
+            .then(|| compile_linear_plan(&program, &exec_insts))
+            .flatten();
         Ok(Self {
             program,
             regexes,
@@ -824,6 +826,12 @@ impl PegEngine {
             exec_insts,
             linear_plan,
         })
+    }
+    /// Returns the immutable compiled [`PegProgram`] backing this engine.
+    #[inline]
+    #[must_use]
+    pub const fn program(&self) -> &PegProgram {
+        &self.program
     }
     /// Returns `true` if `input` matches the entry rule in full with zero capture materialization.
     pub fn matches(&self, input: &[u8], sc: &mut PegScratch) -> bool {
@@ -2732,10 +2740,14 @@ mod tests {
                 name: String::from("v"),
                 ty: LogicalType::Utf8,
                 coerce: CoerceKind::Str,
+                embed: None,
             }],
             consts: vec![ConstVal::Str(String::from(long_const))],
             memo_count: 0,
             auto_cuts: 0,
+            embeds: Vec::new(),
+            post_embeds: Vec::new(),
+            embed_fields: Box::new([]),
         };
         let eng = Arc::new(PegEngine::new(prog).unwrap());
         let src = b"A\nBcaptured_slice_exceeding_inline_len\n";
@@ -2797,6 +2809,9 @@ mod tests {
             consts: Vec::new(),
             memo_count: 0,
             auto_cuts: 0,
+            embeds: Vec::new(),
+            post_embeds: Vec::new(),
+            embed_fields: Box::new([]),
         };
         let eng = PegEngine::new(prog).unwrap();
         let depth = 3_000usize;
@@ -2864,16 +2879,21 @@ mod tests {
                     name: String::from("k"),
                     ty: LogicalType::Utf8,
                     coerce: CoerceKind::Str,
+                    embed: None,
                 },
                 CapField {
                     name: String::from("v"),
                     ty: LogicalType::Int64,
                     coerce: CoerceKind::Int,
+                    embed: None,
                 },
             ],
             consts: Vec::new(),
             memo_count: 0,
             auto_cuts: 0,
+            embeds: Vec::new(),
+            post_embeds: Vec::new(),
+            embed_fields: Box::new([]),
         };
         Arc::new(PegEngine::new(prog).unwrap())
     }
@@ -2958,16 +2978,21 @@ mod tests {
                     name: String::from("status"),
                     ty: LogicalType::Int64,
                     coerce: CoerceKind::Int,
+                    embed: None,
                 },
                 CapField {
                     name: String::from("lat"),
                     ty: LogicalType::Int64,
                     coerce: CoerceKind::Int,
+                    embed: None,
                 },
             ],
             consts: Vec::new(),
             memo_count: 0,
             auto_cuts: 0,
+            embeds: Vec::new(),
+            post_embeds: Vec::new(),
+            embed_fields: Box::new([]),
         };
         let mut prog_fixed = prog;
         prog_fixed.rules[1].entry_pc = 12;

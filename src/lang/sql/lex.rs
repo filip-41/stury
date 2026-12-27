@@ -177,15 +177,15 @@ fn tokenize_inner(src: &str, ddl: bool) -> Result<Vec<Token>, SqlError> {
                     None => "",
                 };
                 let lang = if sfx.is_empty() {
-                    sc.lang
+                    sc.spec.lang
                 } else {
-                    alloc::format!("{}{sfx}", sc.lang)
+                    alloc::format!("{}{sfx}", sc.spec.lang)
                 };
                 i = sc.next_pos;
                 out.push(Token {
                     kind: Tok::Embed {
                         lang,
-                        body: sc.body,
+                        body: sc.spec.body,
                         target: sc.target_expr.map(|t| (t, sc.target_offset)),
                     },
                     offset: start,

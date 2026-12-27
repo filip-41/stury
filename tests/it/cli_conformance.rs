@@ -7101,3 +7101,81 @@ fn cli_parse_snippets_yaml_dups_dynamic_pivot_and_diagnostic_polish() {
         "OOM error should mention cap and --max-memory:\n{oom_se}"
     );
 }
+
+#[test]
+fn cli_cross_language_embeds_all_hosts() {
+    let dir = TempDir::new("cli_cross_embeds");
+    let log = dir.0.join("access.log");
+    std::fs::write(&log, "1.1.1.1 200\n2.2.2.2 503\n3.3.3.3 503\n").unwrap();
+
+    // `-R --peg` with trailing `~sql{...}` aggregates across all matched lines.
+    let peg_sql = run_cli(
+        &[
+            "-c",
+            "-R",
+            "--peg",
+            "line <- { ip: [0-9.]+, ' ', status: [0-9]+ :int } ~sql{ SELECT status, COUNT(*) AS n FROM input GROUP BY status ORDER BY status }",
+            log.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&peg_sql), 0, "stderr: {}", stderr_str(&peg_sql));
+    let ps_out = stdout_str(&peg_sql);
+    assert!(
+        ps_out.contains("200") && ps_out.contains("503") && ps_out.contains("\"n\":2"),
+        "stdout: {ps_out}"
+    );
+
+    // `--css` with trailing `~sq{...}`.
+    let html = dir.0.join("page.html");
+    std::fs::write(&html, r#"<a class="story" href="/x">hello</a>"#).unwrap();
+    let css_sq = run_cli(
+        &[
+            "--css",
+            "-r",
+            "a.story text{} ~sq{ upper(input) }",
+            html.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&css_sq), 0, "stderr: {}", stderr_str(&css_sq));
+    assert_eq!(stdout_str(&css_sq).trim(), "HELLO");
+
+    // `--jsonpath` with inline predicate `~jq`.
+    let jp = dir.0.join("items.json");
+    std::fs::write(
+        &jp,
+        r#"{"items":[{"name":"a","x":2,"y":3},{"name":"b","x":1,"y":1}]}"#,
+    )
+    .unwrap();
+    let jp_jq = run_cli(
+        &[
+            "--jsonpath",
+            "-r",
+            "$.items[? ~jq(@){ .x + .y } == 5].name",
+            jp.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jp_jq), 0, "stderr: {}", stderr_str(&jp_jq));
+    assert_eq!(stdout_str(&jp_jq).trim(), "a");
+
+    // `--sql` with per-row scalar `~jq`.
+    let nd = dir.0.join("rows.ndjson");
+    std::fs::write(&nd, "{\"id\":1,\"p\":\"{\\\"k\\\":\\\"ada\\\"}\"}\n").unwrap();
+    let sql_jq = run_cli(
+        &[
+            "-c",
+            "--sql",
+            "SELECT id, ~jq(p){ fromjson | .k } AS k FROM _",
+            nd.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_jq), 0, "stderr: {}", stderr_str(&sql_jq));
+    assert!(
+        stdout_str(&sql_jq).contains("\"k\":\"ada\""),
+        "stdout: {}",
+        stdout_str(&sql_jq)
+    );
+}

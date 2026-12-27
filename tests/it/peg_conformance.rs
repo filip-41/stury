@@ -1461,3 +1461,91 @@ fn peg_shufti_skip_to_byte_and_linear_plan_edge_cases() {
         "expected Phase-2 NoMatch with expected terminals, got {err:?}"
     );
 }
+
+#[test]
+fn peg_field_and_post_embeds_and_cut_regex_safety() {
+    use stury::model::columnar::ScalarValue;
+    use stury::ops::query::QueryEngine;
+
+    let eng = QueryEngine::new();
+    let lim = PegLimits::default();
+    let mut sc = PegScratch::new();
+
+    // 1. Field-level embed inside `{ ... }`
+    let p_field = PegEngine::new(
+        peg::compile(r#"line <- { ts: [0-9-]+, ' ', user: [^\n]+ ~jq{ fromjson | .user.name } }"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let out = eng
+        .eval_peg_bytes(
+            &p_field,
+            br#"2026-12-27 {"user":{"name":"ada"}}"#,
+            &lim,
+            &mut sc,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    let ScalarValue::Struct(fs) = &out[0] else {
+        panic!("expected Struct, got {out:?}");
+    };
+    assert_eq!(fs[0].1, ScalarValue::Utf8("2026-12-27".into()));
+    assert_eq!(fs[1].1, ScalarValue::Utf8("ada".into()));
+
+    // 2. Top-level post_embed filtering matched records
+    let p_post = PegEngine::new(
+        peg::compile(
+            r#"line <- { ip: [0-9.]+, ' ', status: [0-9]+ :int } ~jq{ select(.status >= 500) }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        eng.eval_peg_bytes(&p_post, b"1.2.3.4 200", &lim, &mut sc, true, None, None)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    let err_row = eng
+        .eval_peg_bytes(&p_post, b"1.2.3.4 503", &lim, &mut sc, true, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(err_row.len(), 1);
+
+    // 3. Standalone ~jq{...} embed under PEG
+    let p_only = PegEngine::new(peg::compile("~jq{ ascii_upcase }").unwrap()).unwrap();
+    assert_eq!(
+        eng.eval_peg_bytes(&p_only, b"hello", &lim, &mut sc, true, None, None)
+            .unwrap()
+            .unwrap(),
+        vec![ScalarValue::Utf8("HELLO".into())]
+    );
+
+    // 4. Format-tag guardrail rejected inside PEG
+    assert!(peg::compile("line <- [a-z]+ ~json{.}").is_err());
+
+    // 5. Local cut `~` (including before quantified rule `~b{1,3}`) and regex `~r/.../` still work
+    let p_cut = PegEngine::new(peg::compile(r"r <- 'hi' ~ ' ' ~r/ok/i").unwrap()).unwrap();
+    assert!(p_cut.matches(b"hi OK", &mut sc));
+    let p_cut_rep = PegEngine::new(peg::compile("r <- 'a' ~b{1,3}\nb := 'x'").unwrap()).unwrap();
+    assert!(p_cut_rep.matches(b"axx", &mut sc));
+
+    // 6. Constant-integer embeds `~jq{1}` / `~jq:scalar{1}` / `~jq#{1}#` are not misparsed as cuts
+    let p_const = PegEngine::new(peg::compile("r <- { v: [a-z]+ ~jq{1} }").unwrap()).unwrap();
+    let const_out = eng
+        .eval_peg_bytes(&p_const, b"abc", &lim, &mut sc, true, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(const_out.len(), 1);
+
+    // 7. Identical embeds on the same field name in different alternatives are allowed
+    assert!(peg::compile("r <- { a: [0-9]+ ~jq{tonumber} } / { a: 'x' ~jq{tonumber} }").is_ok());
+
+    // 8. Conflicting field-level embeds on the same field name fail at compile time
+    let conflict = peg::compile("r <- { x: [0-9]+ ~sq{ input }, ' ', x: [a-z]+ } / { x: [a-z]+ }");
+    assert!(conflict.is_err(), "conflicting field embeds must error");
+}

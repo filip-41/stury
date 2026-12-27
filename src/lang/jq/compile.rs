@@ -817,16 +817,20 @@ impl Compiler {
             EK::Call(name, args) => self.compile_call(name, args, expr.offset, tail)?,
             EK::Embed(eb) => {
                 let eid = self.embeds.len() as u32;
-                self.embeds.push(JqEmbedSpec {
-                    lang: eb.lang.clone(),
-                    body: eb.body.clone(),
-                    mode: eb.mode,
-                    raw: eb.raw,
-                });
-                if let Some(a2) = &eb.arg2 {
-                    emit!(self; Dup, e(a2), f Embed(EMBED_HAS_ARG2, 0, eid));
-                } else {
-                    self.op_i(Op::Embed, eid);
+                self.embeds.push(eb.spec.clone());
+                match (&eb.target, &eb.arg2) {
+                    (None, None) => {
+                        self.op_i(Op::Embed, eid);
+                    }
+                    (None, Some(a2)) => {
+                        emit!(self; Dup, e(a2), f Embed(EMBED_HAS_ARG2, 0, eid));
+                    }
+                    (Some(t), None) => {
+                        emit!(self; e(t), i Embed(eid));
+                    }
+                    (Some(t), Some(a2)) => {
+                        emit!(self; Dup, e(t), Swap, e(a2), f Embed(EMBED_HAS_ARG2, 0, eid));
+                    }
                 }
             }
             EK::Null | EK::Bool(_) | EK::Num(_) | EK::Str(_) => unreachable!(),

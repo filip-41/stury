@@ -26,6 +26,8 @@ enum JsonVal<'a> {
     Str(Cow<'a, str>),
     NodeRef(u32),
     Nodes(Vec<u32>),
+    #[cfg(feature = "__columnar")]
+    Scalar(alloc::boxed::Box<crate::model::columnar::ScalarValue>),
 }
 
 #[inline]
@@ -54,17 +56,36 @@ impl<'a> JsonVal<'a> {
                 if n.lo() <= i64::MAX as u64 {
                     Self::Int(n.lo() as i64)
                 } else {
-                    Self::Float(n.lo() as f64)
+                    #[cfg(feature = "__columnar")]
+                    {
+                        Self::Scalar(alloc::boxed::Box::new(
+                            crate::model::columnar::ScalarValue::UInt64(n.lo()),
+                        ))
+                    }
+                    #[cfg(not(feature = "__columnar"))]
+                    {
+                        Self::Float(n.lo() as f64)
+                    }
                 }
             }
             Some(NodeKind::Float) => Self::Float(f64::from_bits(n.lo())),
             Some(NodeKind::Number) => {
                 let raw = tape.raw_bytes(n).unwrap_or(b"");
-                if (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0
-                    && let Some(i) = parse_small_uint(raw)
+                if (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0 {
+                    if let Some(i) = parse_small_uint(raw)
                         .or_else(|| core::str::from_utf8(raw).ok()?.parse::<i64>().ok())
-                {
-                    return Self::Int(i);
+                    {
+                        return Self::Int(i);
+                    }
+                    #[cfg(feature = "__columnar")]
+                    if let Some(u) = core::str::from_utf8(raw)
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return Self::Scalar(alloc::boxed::Box::new(
+                            crate::model::columnar::ScalarValue::UInt64(u),
+                        ));
+                    }
                 }
                 core::str::from_utf8(raw)
                     .ok()
@@ -171,7 +192,7 @@ fn eval_singular_fast(
 }
 
 pub(crate) fn eval_json_pred(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     node: u32,
     pred: &NavPred,
 ) -> Result<bool, NavError> {
@@ -197,12 +218,16 @@ pub(crate) fn eval_json_pred(
             pattern,
             anchored,
         } => eval_json_iregexp(ctx, node, input, pattern, *anchored),
+        NavPred::Embed { target, spec } => Ok(!matches!(
+            eval_json_embed(ctx, node, target.as_deref(), spec)?,
+            JsonVal::Nothing | JsonVal::Null | JsonVal::Bool(false)
+        )),
         _ => Ok(false),
     }
 }
 
 fn match_iregexp_cached(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     input: &str,
     pattern: &str,
     anchored: bool,
@@ -224,7 +249,7 @@ fn match_iregexp_cached(
 }
 
 fn eval_json_iregexp(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     node: u32,
     input: &NavPred,
     pattern: &NavPred,
@@ -243,7 +268,7 @@ fn eval_json_iregexp(
 }
 
 fn eval_json_nodes(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     node: u32,
     expr: &NavPred,
 ) -> Result<Vec<u32>, NavError> {
@@ -266,7 +291,7 @@ fn singular_val<'a>(tape: &'a TreeTape<'_>, ns: &[u32]) -> JsonVal<'a> {
 }
 
 fn eval_json_val<'a, 'ctx: 'a, 'p: 'a>(
-    ctx: &mut EvalCtx<'ctx, '_>,
+    ctx: &mut EvalCtx<'ctx, '_, '_>,
     node: u32,
     expr: &'p NavPred,
 ) -> Result<JsonVal<'a>, NavError> {
@@ -307,7 +332,89 @@ fn eval_json_val<'a, 'ctx: 'a, 'p: 'a>(
             }
             _ => Ok(JsonVal::Nothing),
         },
+        NavPred::Embed { target, spec } => eval_json_embed(ctx, node, target.as_deref(), spec),
         _ => Ok(JsonVal::Nothing),
+    }
+}
+
+#[cfg(feature = "__columnar")]
+fn node_to_embed_scalar(
+    tape: &TreeTape<'_>,
+    h: u32,
+    lang: &str,
+) -> crate::model::columnar::ScalarValue {
+    use crate::model::columnar::ScalarValue;
+    if super::is_markup_embed_lang(lang)
+        && tape.nodes().get(h as usize).and_then(|n| n.kind()) == Some(NodeKind::Element)
+    {
+        ScalarValue::Utf8(super::super::display::node_html(tape, h as usize))
+    } else {
+        tape.to_scalar(h as usize)
+    }
+}
+
+#[cfg(feature = "__columnar")]
+fn json_val_to_scalar(
+    tape: &TreeTape<'_>,
+    v: JsonVal<'_>,
+    lang: &str,
+) -> crate::model::columnar::ScalarValue {
+    use crate::model::columnar::ScalarValue;
+    match v {
+        JsonVal::Nothing | JsonVal::Null => ScalarValue::Null,
+        JsonVal::Bool(b) => ScalarValue::Bool(b),
+        JsonVal::Int(i) => ScalarValue::Int64(i),
+        JsonVal::Float(f) => ScalarValue::Float64(f),
+        JsonVal::Str(s) => ScalarValue::Utf8(s.into_owned()),
+        JsonVal::NodeRef(h) => node_to_embed_scalar(tape, h, lang),
+        JsonVal::Nodes(ns) => {
+            super::nodes_to_embed_scalar(&ns, |h| node_to_embed_scalar(tape, h, lang))
+        }
+        JsonVal::Scalar(sv) => *sv,
+    }
+}
+
+#[cfg(feature = "__columnar")]
+fn scalar_to_json_val<'a>(v: crate::model::columnar::ScalarValue) -> JsonVal<'a> {
+    use crate::model::columnar::ScalarValue;
+    match v {
+        ScalarValue::Null | ScalarValue::Absent => JsonVal::Null,
+        ScalarValue::Bool(b) => JsonVal::Bool(b),
+        ScalarValue::Int64(i) => JsonVal::Int(i),
+        ScalarValue::Int32(i) => JsonVal::Int(i64::from(i)),
+        ScalarValue::UInt64(u) if u <= i64::MAX as u64 => JsonVal::Int(u as i64),
+        ScalarValue::Float64(f) => JsonVal::Float(f),
+        ScalarValue::Utf8(s) => JsonVal::Str(Cow::Owned(s)),
+        other => JsonVal::Scalar(alloc::boxed::Box::new(other)),
+    }
+}
+
+fn eval_json_embed<'a>(
+    ctx: &mut EvalCtx<'_, '_, '_>,
+    node: u32,
+    target: Option<&NavPred>,
+    spec: &crate::ir::EmbedSpec,
+) -> Result<JsonVal<'a>, NavError> {
+    #[cfg(not(feature = "__columnar"))]
+    {
+        let _ = (ctx, node, target, spec);
+        Err(NavError::Embed(String::from(
+            "embedded query requires columnar runtime support",
+        )))
+    }
+    #[cfg(feature = "__columnar")]
+    {
+        let input_sv = match target {
+            Some(t) => {
+                let tv = eval_json_val(ctx, node, t)?;
+                json_val_to_scalar(ctx.idx.tape(), tv, &spec.lang)
+            }
+            None => node_to_embed_scalar(ctx.idx.tape(), node, &spec.lang),
+        };
+        Ok(
+            super::invoke_embed_scalar(ctx.embed_hook.as_deref_mut(), spec, &input_sv)?
+                .map_or(JsonVal::Nothing, scalar_to_json_val),
+        )
     }
 }
 
@@ -322,10 +429,56 @@ fn cmp_json(tape: &TreeTape<'_>, op: NavCmpOp, l: &JsonVal<'_>, r: &JsonVal<'_>)
     }
 }
 
+#[cfg(feature = "__columnar")]
+fn cmp_u64_f64(u: u64, f: f64) -> Option<core::cmp::Ordering> {
+    use core::cmp::Ordering;
+    if f.is_nan() {
+        return None;
+    }
+    if f < 0.0 {
+        return Some(Ordering::Greater);
+    }
+    const TWO_POW_64: f64 = 18446744073709551616.0;
+    if f >= TWO_POW_64 {
+        return Some(Ordering::Less);
+    }
+    let trunc = super::xpath::floor_f64(f);
+    let fu = trunc as u64;
+    Some(match u.cmp(&fu) {
+        Ordering::Equal if f > trunc => Ordering::Less,
+        other => other,
+    })
+}
+
 fn json_lt(l: &JsonVal<'_>, r: &JsonVal<'_>) -> bool {
     match (l, r) {
         (JsonVal::Int(a), JsonVal::Int(b)) => a < b,
         (JsonVal::Str(a), JsonVal::Str(b)) => a < b,
+        #[cfg(feature = "__columnar")]
+        (JsonVal::Scalar(a), _) | (_, JsonVal::Scalar(a)) => {
+            use crate::model::columnar::ScalarValue as SV;
+            match (l, r) {
+                (JsonVal::Scalar(x), JsonVal::Scalar(y)) => {
+                    matches!((x.as_ref(), y.as_ref()), (SV::UInt64(u), SV::UInt64(v)) if u < v)
+                }
+                (JsonVal::Scalar(x), JsonVal::Int(b)) => {
+                    matches!(x.as_ref(), SV::UInt64(u) if *b > 0 && *u < (*b as u64))
+                }
+                (JsonVal::Int(b), JsonVal::Scalar(x)) => {
+                    matches!(x.as_ref(), SV::UInt64(u) if *b < 0 || (*b as u64) < *u)
+                }
+                (JsonVal::Scalar(x), JsonVal::Float(f)) => {
+                    matches!(x.as_ref(), SV::UInt64(u) if cmp_u64_f64(*u, *f) == Some(core::cmp::Ordering::Less))
+                }
+                (JsonVal::Float(f), JsonVal::Scalar(x)) => {
+                    matches!(x.as_ref(), SV::UInt64(u) if cmp_u64_f64(*u, *f) == Some(core::cmp::Ordering::Greater))
+                }
+                _ => {
+                    let _ = a;
+                    false
+                }
+            }
+        }
         _ => l.as_f64().zip(r.as_f64()).is_some_and(|(a, b)| a < b),
     }
 }
@@ -337,6 +490,20 @@ fn json_eq(tape: &TreeTape<'_>, l: &JsonVal<'_>, r: &JsonVal<'_>) -> bool {
         (JsonVal::Int(a), JsonVal::Int(b)) => a == b,
         (JsonVal::Str(a), JsonVal::Str(b)) => a == b,
         (JsonVal::NodeRef(a), JsonVal::NodeRef(b)) => tape_deep_eq(tape, *a, *b, 0),
+        #[cfg(feature = "__columnar")]
+        (JsonVal::Scalar(a), JsonVal::Scalar(b)) => a == b,
+        #[cfg(feature = "__columnar")]
+        (JsonVal::Scalar(a), JsonVal::Int(b)) | (JsonVal::Int(b), JsonVal::Scalar(a)) => {
+            matches!(a.as_ref(), crate::model::columnar::ScalarValue::UInt64(u) if *b >= 0 && *u == (*b as u64))
+        }
+        #[cfg(feature = "__columnar")]
+        (JsonVal::Scalar(a), JsonVal::Float(f)) | (JsonVal::Float(f), JsonVal::Scalar(a)) => {
+            matches!(a.as_ref(), crate::model::columnar::ScalarValue::UInt64(u) if cmp_u64_f64(*u, *f) == Some(core::cmp::Ordering::Equal))
+        }
+        #[cfg(feature = "__columnar")]
+        (JsonVal::Scalar(a), JsonVal::NodeRef(b)) | (JsonVal::NodeRef(b), JsonVal::Scalar(a)) => {
+            **a == tape.to_scalar(*b as usize)
+        }
         _ => l.as_f64().zip(r.as_f64()).is_some_and(|(a, b)| a == b),
     }
 }

@@ -231,7 +231,7 @@ fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
 }
 
 pub(crate) fn eval_css_pseudo(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     handle: u32,
     pseudo: &CssPseudo,
 ) -> Result<bool, NavError> {
@@ -296,7 +296,7 @@ fn is_disabled_elem(idx: &TapeIndex<'_, '_>, h: u32, tag: &[u8]) -> bool {
     }
 }
 
-fn is_element_disabled(ctx: &mut EvalCtx<'_, '_>, handle: u32) -> Result<bool, NavError> {
+fn is_element_disabled(ctx: &mut EvalCtx<'_, '_, '_>, handle: u32) -> Result<bool, NavError> {
     let idx = ctx.idx;
     let view = idx.element_view(handle);
     if view.attr_value(b"disabled", true).is_some() {
@@ -350,7 +350,7 @@ fn match_structural_pos(pseudo: &CssPseudo, pos: i32, total: i32) -> bool {
 }
 
 fn eval_css_structural(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     handle: u32,
     pseudo: &CssPseudo,
 ) -> Result<bool, NavError> {
@@ -436,7 +436,7 @@ fn eval_css_structural(
 }
 
 pub(crate) fn eval_css_pred_single(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     handle: u32,
     pred: &NavPred,
 ) -> Result<bool, NavError> {

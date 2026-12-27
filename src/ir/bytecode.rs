@@ -105,19 +105,6 @@ define_jq_enum! {
     }
 }
 
-/// Evaluation mode for cross-language `~lang{...}` / `~lang#{...}#` embedded queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum EmbedMode {
-    /// Single value or stream of scalar/structured values (default for `~jq`, `~jsonpath`, etc.).
-    #[default]
-    Scalar = 0,
-    /// Tabular / array-of-objects result (default for `~sql` and relational queries).
-    Table = 1,
-    /// Raw text / string output mode (e.g. `~peg` captures or text extraction).
-    Text = 2,
-}
-
 /// Kind of a compiled `sq` pattern or grammar literal referenced by `ValueTag::Pattern`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -257,17 +244,7 @@ impl SqSpecs {
 }
 
 /// Specification of a compiled `~lang{...}` or `~lang#{...}#` embed slot inside a [`JqProgram`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JqEmbedSpec {
-    /// Target query language tag (lowercase, e.g. `"sql"`, `"jsonpath"`, `"xpath"`, `"css"`, `"peg"`, `"jq"`).
-    pub lang: String,
-    /// Raw embedded query source body.
-    pub body: String,
-    /// Requested output projection mode ([`EmbedMode::Scalar`], [`EmbedMode::Table`], [`EmbedMode::Text`]).
-    pub mode: EmbedMode,
-    /// `true` when parsed from a raw `#`-delimited literal (`~lang#{...}#`).
-    pub raw: bool,
-}
+pub type JqEmbedSpec = super::EmbedSpec;
 
 /// Compiled `def` function metadata entry inside [`JqProgram::funcs`].
 #[derive(Debug, Clone, PartialEq, Eq)]

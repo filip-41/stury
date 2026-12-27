@@ -228,5 +228,5 @@ pub(super) enum ExprKind {
     Exists(bool, Box<Stmt>),
     Quantified(Box<SqlExpr>, BinaryOp, bool, Box<Stmt>),
     ListLit(Vec<SqlExpr>),
-    Embed(String, String),
+    Embed(String, String, Option<Box<SqlExpr>>),
 }

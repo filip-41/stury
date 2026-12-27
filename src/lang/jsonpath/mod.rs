@@ -14,7 +14,7 @@ use crate::ir::nav::{
 };
 use crate::lang::{
     CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, decode_json_unicode_escape,
-    is_ascii_ws,
+    is_ascii_ws, scan_embed, scan_embed_compile_err, scan_trailing_embeds,
 };
 
 const MAX_SAFE_INT: i64 = (1i64 << 53) - 1;
@@ -60,12 +60,32 @@ fn compile_inner(src: &str, track_paths: bool, max_depth: usize) -> Result<NavPl
         pos: 0,
         depth: 0,
         max_depth,
+        has_embed: false,
     };
+    if p.peek() == Some(b'~') {
+        let post_embeds = scan_trailing_embeds(src, p.pos, max_depth)?;
+        let mut plan = NavPlan::with_ops(NavDialect::JsonPath, vec![NavOp::Root]);
+        plan.track_normalized_paths = track_paths;
+        plan.set_post_embeds(post_embeds);
+        return Ok(plan);
+    }
     if p.peek() != Some(b'$') {
         return Err(p.syn("JSONPath query must start with '$'"));
     }
     p.pos += 1;
     let (mut plan, _) = p.parse_query(true)?;
+    if p.has_embed {
+        plan.has_embeds = true;
+    }
+    let after_query = p.pos;
+    p.skip_s();
+    if p.peek() == Some(b'~') {
+        let post = scan_trailing_embeds(src, p.pos, max_depth)?;
+        plan.set_post_embeds(post);
+        p.pos = p.bytes.len();
+    } else {
+        p.pos = after_query;
+    }
     if p.pos != p.bytes.len() {
         return Err(p.syn("unexpected trailing characters"));
     }
@@ -79,6 +99,7 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     max_depth: usize,
+    has_embed: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -431,6 +452,62 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    fn parse_embed_pred(&mut self) -> Result<NavPred, CompileError> {
+        self.with_depth(|p| {
+            p.has_embed = true;
+            let rem = p.max_depth.saturating_sub(p.depth);
+            let sc = scan_embed(p.src, p.pos, rem).map_err(scan_embed_compile_err)?;
+            p.pos = sc.next_pos;
+            let target = sc
+                .target_expr
+                .map(|tsrc| {
+                    if tsrc.is_empty() {
+                        return Err(Self::syn_at(
+                            sc.target_offset,
+                            "empty embed target expression",
+                        ));
+                    }
+                    let mut sub = Parser {
+                        src: &tsrc,
+                        bytes: tsrc.as_bytes(),
+                        pos: 0,
+                        depth: 0,
+                        max_depth: rem,
+                        has_embed: false,
+                    };
+                    sub.skip_s();
+                    let expr = match sub.peek() {
+                        Some(c @ (b'$' | b'@')) => {
+                            sub.pos += 1;
+                            let (plan, singular) =
+                                sub.parse_query(c == b'$').map_err(|mut e| {
+                                    e.offset = e.offset.saturating_add(sc.target_offset);
+                                    e
+                                })?;
+                            NavPred::Query { plan, singular }
+                        }
+                        _ => sub.parse_comparable().map_err(|mut e| {
+                            e.offset = e.offset.saturating_add(sc.target_offset);
+                            e
+                        })?,
+                    };
+                    sub.skip_s();
+                    if sub.pos != sub.bytes.len() {
+                        return Err(Self::syn_at(
+                            sc.target_offset.saturating_add(sub.pos),
+                            "unexpected trailing token in embed target expression",
+                        ));
+                    }
+                    Ok(Box::new(expr))
+                })
+                .transpose()?;
+            Ok(NavPred::Embed {
+                target,
+                spec: sc.spec,
+            })
+        })
+    }
+
     fn parse_basic(&mut self, allow_bare: bool) -> Result<(NavPred, ExprType), CompileError> {
         self.with_depth(|p| {
             let neg = p.peek() == Some(b'!');
@@ -458,7 +535,9 @@ impl<'a> Parser<'a> {
                 };
                 return Ok((e, ExprType::Logical));
             }
-            let (expr, ty) = if c == b'$' || c == b'@' {
+            let (expr, ty) = if c == b'~' {
+                (p.parse_embed_pred()?, ExprType::Logical)
+            } else if c == b'$' || c == b'@' {
                 p.pos += 1;
                 let (plan, singular) = p.parse_query(c == b'$')?;
                 (NavPred::Query { plan, singular }, ExprType::Nodes)
@@ -482,7 +561,7 @@ impl<'a> Parser<'a> {
                     } => {
                         return Err(p.sem("non-singular query in comparison"));
                     }
-                    NavPred::Query { .. } => {}
+                    NavPred::Query { .. } | NavPred::Embed { .. } => {}
                     _ if ty != ExprType::Value => {
                         return Err(p.sem("comparison requires ValueType function"));
                     }
@@ -503,6 +582,7 @@ impl<'a> Parser<'a> {
 
     fn parse_comparable(&mut self) -> Result<NavPred, CompileError> {
         match self.peek() {
+            Some(b'~') => self.parse_embed_pred(),
             Some(c @ (b'$' | b'@')) => {
                 self.pos += 1;
                 let (plan, singular) = self.parse_query(c == b'$')?;

@@ -29,7 +29,7 @@ fn for_each_child(n: &AstNode, f: &mut impl FnMut(&AstNode)) {
         | AstKind::Obj(c)
         | AstKind::Arr(c)
         | AstKind::Capture(c)
-        | AstKind::Field(_, c, _)
+        | AstKind::Field(_, c, _, _)
         | AstKind::Coerce(c, _) => f(c),
         _ => {}
     }
@@ -114,6 +114,7 @@ pub(super) fn compile_ast(
         rule_emits_caps: emits.clone(),
         rule_coerce,
         auto_ll1_cuts: opts.auto_ll1_cuts,
+        embeds: g.embeds,
         ..Default::default()
     };
     let mut rules = Vec::with_capacity(n);
@@ -142,6 +143,12 @@ pub(super) fn compile_ast(
             Ok(pc)
         })
         .transpose()?;
+    let embed_fields: alloc::boxed::Box<[u16]> = c
+        .fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.embed.is_some().then_some(i as u16))
+        .collect();
     Ok(PegProgram {
         insts: c.insts,
         bytes: c.bytes,
@@ -155,6 +162,9 @@ pub(super) fn compile_ast(
         skip_pc,
         memo_count,
         auto_cuts: c.auto_cuts,
+        embeds: c.embeds,
+        post_embeds: g.post_embeds,
+        embed_fields,
     })
 }
 
@@ -176,7 +186,7 @@ fn resolve_calls(n: &mut AstNode, names: &[String]) -> Result<(), CompileError> 
         | AstKind::Obj(c)
         | AstKind::Arr(c)
         | AstKind::Capture(c)
-        | AstKind::Field(_, c, _)
+        | AstKind::Field(_, c, _, _)
         | AstKind::Coerce(c, _) => resolve_calls(c, names),
         _ => Ok(()),
     }
@@ -208,9 +218,10 @@ impl FirstCtx<'_> {
                 self.of(c, lex);
                 FirstSet::NULLABLE
             }
-            AstKind::Obj(c) | AstKind::Arr(c) | AstKind::Field(_, c, _) | AstKind::Coerce(c, _) => {
-                self.of(c, lex)
-            }
+            AstKind::Obj(c)
+            | AstKind::Arr(c)
+            | AstKind::Field(_, c, _, _)
+            | AstKind::Coerce(c, _) => self.of(c, lex),
             AstKind::Capture(c) => self.of(c, true),
             AstKind::Repeat(c, min, _) => {
                 let cf = self.of(c, lex);
@@ -487,6 +498,7 @@ struct Emitter {
     classes: Vec<CharClass>,
     regexes: Vec<RegexSpec>,
     fields: Vec<CapField>,
+    embeds: Vec<crate::ir::EmbedSpec>,
     consts: Vec<ConstVal>,
     skip_rule: Option<u16>,
     in_lexical: bool,
@@ -520,19 +532,39 @@ impl Emitter {
             _ => {}
         }
     }
-    fn intern_field(&mut self, name: &str, coerce: CoerceKind) -> u16 {
+    fn intern_field(
+        &mut self,
+        name: &str,
+        coerce: CoerceKind,
+        embed: Option<u32>,
+        off: usize,
+    ) -> Result<u16, CompileError> {
         if let Some(p) = self.fields.iter().position(|f| f.name == name) {
-            if self.fields[p].coerce == CoerceKind::None && coerce != CoerceKind::None {
-                (self.fields[p].coerce, self.fields[p].ty) = (coerce, coerce.logical_type());
+            let existing_spec = self.fields[p].embed.map(|i| &self.embeds[i as usize]);
+            let incoming_spec = embed.map(|i| &self.embeds[i as usize]);
+            if existing_spec != incoming_spec {
+                return Err(sem(off, "field cannot carry conflicting ~lang embeds"));
             }
-            return p as u16;
+            if self.fields[p].coerce == CoerceKind::None && coerce != CoerceKind::None {
+                self.fields[p].coerce = coerce;
+                if embed.is_none() {
+                    self.fields[p].ty = coerce.logical_type();
+                }
+            }
+            return Ok(p as u16);
         }
+        let ty = if embed.is_some() {
+            crate::model::columnar::LogicalType::Variant
+        } else {
+            coerce.logical_type()
+        };
         self.fields.push(CapField {
             name: String::from(name),
-            ty: coerce.logical_type(),
+            ty,
             coerce,
+            embed,
         });
-        (self.fields.len() - 1) as u16
+        Ok((self.fields.len() - 1) as u16)
     }
     fn emit_skip_call(&mut self, off: usize) -> Result<(), CompileError> {
         let Some(sr) = self.skip_rule else {
@@ -645,12 +677,12 @@ impl Emitter {
                 self.in_lexical = s;
                 r
             }
-            AstKind::Field(name, c, k) => {
+            AstKind::Field(name, c, k, embed) => {
                 let eff = match (*k, &c.kind) {
                     (CoerceKind::None, AstKind::Call(_, id)) => self.rule_coerce[*id as usize],
                     (k, _) => k,
                 };
-                let fi = self.intern_field(name, eff);
+                let fi = self.intern_field(name, eff, *embed, o)?;
                 self.wrap(
                     PegInstr::OpenCap(fi, eff),
                     PegInstr::CloseCap,
@@ -674,7 +706,7 @@ impl Emitter {
                     ConstVal::Float(_) => CoerceKind::Float,
                     ConstVal::Str(_) => CoerceKind::Str,
                 };
-                let fi = self.intern_field(name, k);
+                let fi = self.intern_field(name, k, None, o)?;
                 self.consts.push(val.clone());
                 self.push(PegInstr::EmitConst(fi, (self.consts.len() - 1) as u32), o)
             }
@@ -843,7 +875,7 @@ fn leading_class_id(alt: &AstNode) -> Option<u32> {
     match &alt.kind {
         AstKind::Class(id) => Some(*id),
         AstKind::Repeat(c, min, _) if *min >= 1 => leading_class_id(c),
-        AstKind::Field(_, c, _) | AstKind::Coerce(c, _) | AstKind::Capture(c) => {
+        AstKind::Field(_, c, _, _) | AstKind::Coerce(c, _) | AstKind::Capture(c) => {
             leading_class_id(c)
         }
         _ => None,

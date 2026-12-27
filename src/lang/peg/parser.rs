@@ -4,11 +4,15 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::ir::EmbedSpec;
 use crate::ir::auto::{
     CharClass, CoerceKind, ConstVal, FirstSet, GrokError, RegexSpec, expand_grok_pattern,
     is_valid_capture_name, split_grok_body,
 };
-use crate::lang::{CompileError, CompileErrorKind, read_hex_n};
+use crate::lang::{
+    CompileError, CompileErrorKind, looks_like_embed_start, read_hex_n, scan_embed,
+    scan_embed_compile_err,
+};
 
 use super::PegCompileOptions;
 
@@ -23,6 +27,8 @@ pub(super) struct AstGrammar {
     pub classes: Vec<CharClass>,
     pub entry_rule: u16,
     pub skip_rule: Option<u16>,
+    pub embeds: Vec<EmbedSpec>,
+    pub post_embeds: Vec<u32>,
 }
 #[derive(Debug, Clone)]
 pub(super) struct AstRule {
@@ -54,7 +60,7 @@ pub(super) enum AstKind {
     Obj(Box<AstNode>),
     Arr(Box<AstNode>),
     Capture(Box<AstNode>),
-    Field(String, Box<AstNode>, CoerceKind),
+    Field(String, Box<AstNode>, CoerceKind, Option<u32>),
     ConstField(String, ConstVal),
     Coerce(Box<AstNode>, CoerceKind),
 }
@@ -97,6 +103,57 @@ struct Cursor<'a> {
     in_lex: bool,
     in_obj: bool,
     classes: Vec<CharClass>,
+    embeds: Vec<EmbedSpec>,
+}
+
+fn is_peg_embed_start(bytes: &[u8], pos: usize) -> bool {
+    if !looks_like_embed_start(bytes, pos) {
+        return false;
+    }
+    // Disambiguate local cut `~` before a repeat-quantified rule (e.g. `~b{1,3}` / `~foo{2}`),
+    // while never misclassifying `:mode`, `#`-delimited raw embeds, or known query languages.
+    let Some(rel) = bytes[pos..].iter().position(|&c| c == b'{') else {
+        return false;
+    };
+    let header = &bytes[pos + 1..pos + rel];
+    if header.contains(&b':') || header.contains(&b'#') {
+        return true;
+    }
+    if let Ok(tag) = core::str::from_utf8(header)
+        && matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "sq" | "jq" | "sql" | "jsonpath" | "xpath" | "css" | "peg"
+        )
+    {
+        return true;
+    }
+    let mut j = pos + rel + 1;
+    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+        j += 1;
+    }
+    let d0 = j;
+    while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+        j += 1;
+    }
+    if j == d0 {
+        return true;
+    }
+    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b',') {
+        j += 1;
+        while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+        while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+    }
+    bytes.get(j) != Some(&b'}')
 }
 
 pub(super) fn parse_grammar(
@@ -112,12 +169,21 @@ pub(super) fn parse_grammar(
         in_lex: false,
         in_obj: false,
         classes: Vec::new(),
+        embeds: Vec::new(),
     };
-    let (mut rules, mut entry_rule, mut skip_rule) = (Vec::<AstRule>::new(), None, None);
+    let (mut rules, mut entry_rule, mut skip_rule, mut post_embeds) =
+        (Vec::<AstRule>::new(), None, None, Vec::<u32>::new());
     while {
         p.skip_ws();
         p.pos < p.b.len()
     } {
+        if p.peek() == Some(b'~') && is_peg_embed_start(p.b, p.pos) {
+            let eid = p.scan_inline_embed()?;
+            post_embeds.push(eid);
+            p.skip_ws();
+            p.eat(b";");
+            continue;
+        }
         if rules.len() >= MAX_RULES {
             return Err(sem(p.pos, "rule limit exceeded"));
         }
@@ -165,12 +231,28 @@ pub(super) fn parse_grammar(
             entry_rule = Some(idx);
         }
     }
-    let entry_rule = entry_rule.ok_or_else(|| syn(0, "empty PEG grammar"))?;
+    let entry_rule = match entry_rule {
+        Some(er) => er,
+        None if !post_embeds.is_empty() => {
+            let idx = rules.len() as u16;
+            rules.push(AstRule {
+                name: String::from("main"),
+                offset: 0,
+                is_lexical: true,
+                is_silent: false,
+                body: nd(AstKind::Repeat(Box::new(nd(AstKind::Any, 0)), 0, None), 0),
+            });
+            idx
+        }
+        None => return Err(syn(0, "empty PEG grammar")),
+    };
     Ok(AstGrammar {
         rules,
         classes: p.classes,
         entry_rule,
         skip_rule,
+        embeds: p.embeds,
+        post_embeds,
     })
 }
 
@@ -214,12 +296,29 @@ impl<'a> Cursor<'a> {
         }
         Some(&self.src[s..self.pos])
     }
+    fn scan_inline_embed(&mut self) -> Result<u32, CompileError> {
+        let sc = scan_embed(self.src, self.pos, MAX_NESTING).map_err(scan_embed_compile_err)?;
+        if sc.target_expr.is_some() {
+            return Err(syn(
+                sc.target_offset,
+                "target expressions are not supported on PEG embeds",
+            ));
+        }
+        self.pos = sc.next_pos;
+        let id = self.embeds.len() as u32;
+        self.embeds.push(sc.spec);
+        Ok(id)
+    }
+
     fn at_seq_end(&self) -> bool {
         let i = self.ws_end(self.pos);
         let Some(&c) = self.b.get(i) else { return true };
         let at_skip =
             self.b[i..].starts_with(b"%skip") && !self.b.get(i + 5).copied().is_some_and(is_idc);
         if matches!(c, b'/' | b';' | b')' | b'}' | b']' | b'>') || at_skip {
+            return true;
+        }
+        if !self.in_obj && self.depth == 1 && c == b'~' && is_peg_embed_start(self.b, i) {
             return true;
         }
         if !is_id0(c) {
@@ -324,7 +423,10 @@ impl<'a> Cursor<'a> {
     fn parse_term(&mut self) -> Result<AstNode, CompileError> {
         self.skip_ws();
         let off = self.pos;
-        if self.eat(b"^") || (self.peek() == Some(b'~') && !self.b[self.pos..].starts_with(b"~r/"))
+        if self.eat(b"^")
+            || (self.peek() == Some(b'~')
+                && !self.b[self.pos..].starts_with(b"~r/")
+                && !is_peg_embed_start(self.b, self.pos))
         {
             self.pos = self.pos.max(off + 1);
             return Ok(nd(AstKind::Cut, off));
@@ -367,7 +469,19 @@ impl<'a> Cursor<'a> {
                         AstKind::Coerce(c, k) => (*c, k),
                         _ => (val, CoerceKind::None),
                     };
-                    return Ok(nd(AstKind::Field(id, Box::new(c), k), off));
+                    let embed = if self.in_obj {
+                        let s3 = self.pos;
+                        self.skip_ws();
+                        if self.peek() == Some(b'~') && is_peg_embed_start(self.b, self.pos) {
+                            Some(self.scan_inline_embed()?)
+                        } else {
+                            self.pos = s3;
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    return Ok(nd(AstKind::Field(id, Box::new(c), k, embed), off));
                 }
             }
             self.pos = saved;
@@ -491,7 +605,7 @@ impl<'a> Cursor<'a> {
             return Err(syn(self.pos, "expected ')'"));
         }
         Ok(nd(
-            AstKind::Field(name.to_string(), Box::new(inner), c),
+            AstKind::Field(name.to_string(), Box::new(inner), c, None),
             off,
         ))
     }
@@ -589,7 +703,7 @@ impl<'a> Cursor<'a> {
             off,
         );
         Ok(match (name, coerce) {
-            (Some(n), c) => nd(AstKind::Field(n.to_string(), Box::new(re), c), off),
+            (Some(n), c) => nd(AstKind::Field(n.to_string(), Box::new(re), c, None), off),
             (None, c) if c != CoerceKind::None => nd(AstKind::Coerce(Box::new(re), c), off),
             _ => re,
         })

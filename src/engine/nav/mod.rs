@@ -44,6 +44,8 @@ pub enum NavError {
     TypeError(&'static str),
     /// Evaluation exceeded the configured step budget (`NavOptions::max_steps`).
     StepLimitExceeded,
+    /// Embedded cross-language query failed or lacked a runtime hook.
+    Embed(String),
 }
 
 impl fmt::Display for NavError {
@@ -51,6 +53,7 @@ impl fmt::Display for NavError {
         match self {
             Self::TypeError(msg) => write!(f, "navigation type error: {msg}"),
             Self::StepLimitExceeded => f.write_str("navigation evaluation exceeded step limit"),
+            Self::Embed(msg) => write!(f, "embed error: {msg}"),
         }
     }
 }
@@ -128,14 +131,36 @@ pub struct NavResult {
     pub display_suffix: DisplaySuffix,
 }
 
+/// Hook allowing `jsonpath`/`xpath`/`css` predicates to evaluate inline `~lang{...}` embeds.
+#[cfg(feature = "__columnar")]
+pub trait NavEmbedHook {
+    /// Evaluates `spec` against `input`, returning zero or more resulting values.
+    fn eval_embed(
+        &mut self,
+        spec: &crate::ir::EmbedSpec,
+        input: &crate::model::columnar::ScalarValue,
+    ) -> Result<Vec<crate::model::columnar::ScalarValue>, String>;
+}
+
 /// Evaluates `plan` against an immutable [`TreeTape`] with the given [`NavOptions`].
 pub fn eval_plan(
     tape: &TreeTape<'_>,
     plan: &NavPlan,
     opts: &NavOptions,
 ) -> Result<NavResult, NavError> {
+    eval_plan_indexed(&TapeIndex::new(tape), plan, opts)
+}
+
+/// Evaluates `plan` against an immutable [`TreeTape`] with an optional [`NavEmbedHook`].
+#[cfg(feature = "__columnar")]
+pub fn eval_plan_with_embed(
+    tape: &TreeTape<'_>,
+    plan: &NavPlan,
+    opts: &NavOptions,
+    embed_hook: Option<&mut dyn NavEmbedHook>,
+) -> Result<NavResult, NavError> {
     let idx = TapeIndex::new(tape);
-    eval::execute_plan(&idx, plan, opts)
+    eval::execute_plan(&idx, plan, opts, embed_hook)
 }
 
 /// Evaluates `plan` against a reusable [`TapeIndex`] (preserving its lazy parent sidecar across
@@ -145,7 +170,21 @@ pub fn eval_plan_indexed(
     plan: &NavPlan,
     opts: &NavOptions,
 ) -> Result<NavResult, NavError> {
-    eval::execute_plan(idx, plan, opts)
+    #[cfg(feature = "__columnar")]
+    {
+        eval::execute_plan(idx, plan, opts, None)
+    }
+    #[cfg(not(feature = "__columnar"))]
+    {
+        eval::execute_plan(idx, plan, opts)
+    }
+}
+
+/// Returns `true` when `plan` contains any inline [`NavPred::Embed`] or trailing `post_embeds`.
+#[inline]
+#[must_use]
+pub fn plan_has_embeds(plan: &NavPlan) -> bool {
+    plan.has_embeds || !plan.post_embeds_slice().is_empty()
 }
 
 /// Convenience wrapper evaluating `plan` with default options and returning matched node handles.
@@ -167,6 +206,9 @@ pub fn format_nav_plan(plan: &NavPlan) -> String {
     );
     if !matches!(plan.display_suffix, DisplaySuffix::Default) {
         let _ = write!(out, " suffix={:?}", plan.display_suffix);
+    }
+    if !plan.post_embeds_slice().is_empty() {
+        let _ = write!(out, " post_embeds={}", plan.post_embeds_slice().len());
     }
     for (i, op) in plan.ops.iter().enumerate() {
         let _ = write!(out, "\n  [{i}] {}", fmt_op(op, 0));
@@ -261,5 +303,9 @@ fn fmt_pred(p: &NavPred, d: usize) -> String {
         P::XPathFunc(g, xs) => format!("{g:?}({})", fmt_args(xs, d + 1)),
         P::JsonPathFunc(g, xs) => format!("{g:?}({})", fmt_args(xs, d + 1)),
         P::IRegexpMatch { input, pattern, .. } => format!("regex({}, {})", f(input), f(pattern)),
+        P::Embed { target, spec } => match target {
+            Some(t) => format!("~{}({}){{{}}}", spec.lang, f(t), spec.body),
+            None => format!("~{}{{{}}}", spec.lang, spec.body),
+        },
     }
 }

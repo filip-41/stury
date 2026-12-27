@@ -187,11 +187,18 @@ The 7 query language flags are mutually exclusive (`--jq` is the default; overri
 
 ### Cross-language embeds (`~lang{...}`)
 
-Inside `sq` (and supported host queries), any other query language can be invoked inline using `~lang[(target)][:mode][#...]{...}[#...]`:
+All 7 query languages (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`) can embed any of the others inline using `~lang[(target)][:mode][#...]{...}[#...]`:
 
 - Supported tags: `~sq{...}`, `~jq{...}`, `~sql{...}`, `~jsonpath{...}`, `~xpath{...}`, `~css{...}`, `~peg{...}`.
-- Optional `(target)` overrides the subject (defaults to `input`).
+- Optional `(target)` overrides the subject (defaults to the current input/row/node).
+- Optional `:scalar`, `:table`, or `:text` controls how results are bridged (`~sql` defaults to `:table`; all others default to `:scalar`).
 - Optional raw hash delimiters (`~jq#{ .a | "{" }#`) permit unbalanced braces inside the embedded query.
+- **Per-language placement:**
+  - `sq`: anywhere an expression is expected (`let links = ~css(input.html){a.external}`).
+  - `jq`: piped (`expr | ~lang{...}`), targeted (`~lang(expr){...}`), or with trailing bindings (`~sql{...}({"k": 1})`).
+  - `sql`: table-valued `FROM ~lang[(SELECT ...)]{...}`, standalone scalar `SELECT ~lang{...}`, or per-row scalar `SELECT ~jq(col){.a} FROM t`.
+  - `jsonpath` / `xpath` / `css`: trailing chained embeds (`$.html ~css{script text{}} ~jq{.port}`, `a.story text{} ~sq{upper(input)}`), plus inline filter/expression embeds in JSONPath and XPath (`$.items[? ~jq(@){.a + .b} == 5]`, `//item[~peg(text()){ c <- [0-9]+ }]`).
+  - `peg`: field-level transforms inside `{ ... }` (`user: .* ~jq{.user.name}`) and top-level post-match embeds (`line <- { ... } ~jq{ select(.status >= 500) }`, or `-R --peg` with `~sql{ ... }` aggregating across lines).
 
 ```sq
 let names = ~jsonpath(input){$.items[*].name}

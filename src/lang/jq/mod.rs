@@ -227,12 +227,10 @@ mod tests {
             "got: {}",
             e_fmt.message
         );
-        let e_emb = compile_jq("~sq(x){.}").unwrap_err();
-        assert!(
-            e_emb.message.contains("use `expr | ~sq{...}`"),
-            "got: {}",
-            e_emb.message
-        );
+        let emb = compile_jq("~sq(.x){ input + 1 }");
+        assert!(emb.is_ok(), "expected ~sq(.x){{...}} to compile: {emb:?}");
+        let empty_t = compile_jq("~sq(){.}").unwrap_err();
+        assert_eq!(empty_t.kind, JqErrorKind::Syntax);
     }
 
     #[test]

@@ -108,12 +108,12 @@ match input.event {
 
 ## Cross-language embeds (`~lang{...}`)
 
-Invoke any of `stury`'s other query languages inline using `~lang[(target)][:mode][#...]{...}[#...]`:
+All 7 query languages (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`) can embed any of the others inline using `~lang[(target)][:mode][#...]{...}[#...]`:
 
 - Supported tags: `~sq{...}`, `~jq{...}`, `~sql{...}`, `~jsonpath{...}`, `~xpath{...}`, `~css{...}`, `~peg{...}`.
-- Optional `(target)` overrides the subject (defaults to `input`).
+- Optional `(target)` overrides the subject (defaults to `input` in `sq`, current value/node in `jq`/`jsonpath`/`xpath`, or per-row expression in `sql`).
 - Optional raw hash delimiters (`~jq#{ .a | "{" }#`) allow unbalanced braces inside the embedded query.
-- Optional `:mode` selects how multi-value results are bridged back into `sq`.
+- Optional `:mode` (`:scalar`, `:table`, `:text`) selects how results are bridged (`~sql` defaults to `:table`; all others default to `:scalar`).
 
 ```sq
 let names = ~jsonpath(input){$.items[*].name}

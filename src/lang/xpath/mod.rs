@@ -13,7 +13,10 @@ use crate::ir::nav::{
     AttrCase, AttrOp, NavArithOp, NavAxis, NavCmpOp, NavDialect, NavOp, NavPlan, NavPred, NodeTest,
     XPathFunc,
 };
-use crate::lang::{CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, is_ascii_ws};
+use crate::lang::{
+    CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, EmbedTok, is_ascii_ws, scan_embed,
+    scan_embed_compile_err,
+};
 use crate::model::facts::XML_NAMESPACE_URI;
 
 #[inline]
@@ -57,10 +60,28 @@ pub fn compile(src: &str) -> Result<NavPlan, CompileError> {
 
 /// Compiles a W3C XPath 1.0 expression with explicit namespace bindings and depth options.
 pub fn compile_with_options(src: &str, opts: &XPathOptions) -> Result<NavPlan, CompileError> {
-    let tokens = tokenize(src)?;
+    let (tokens, embed_count) = tokenize_with_depth(src, opts.max_depth)?;
     if tokens.is_empty() {
         return Err(syn(0, "empty XPath"));
     }
+    if embed_count == tokens.len()
+        && tokens
+            .iter()
+            .all(|(t, _)| matches!(t, Tok::Embed(eb) if eb.target.is_none()))
+    {
+        let mut plan = NavPlan::with_ops(NavDialect::XPath, vec![NavOp::Root]);
+        plan.set_post_embeds(
+            tokens
+                .into_iter()
+                .filter_map(|(t, _)| match t {
+                    Tok::Embed(eb) => Some(eb.spec),
+                    _ => None,
+                })
+                .collect(),
+        );
+        return Ok(plan);
+    }
+    let has_pred_embed = embed_count > 0;
     let mut p = Parser {
         tokens,
         pos: 0,
@@ -68,13 +89,29 @@ pub fn compile_with_options(src: &str, opts: &XPathOptions) -> Result<NavPlan, C
         depth: 0,
     };
     let expr = p.parse_expr()?;
+    let mut post_embeds = Vec::new();
+    while let Some(Tok::Embed(eb)) = p.peek().cloned() {
+        if eb.target.is_some() {
+            return Err(syn(
+                p.off(),
+                "target expressions are not supported on trailing embeds",
+            ));
+        }
+        post_embeds.push(eb.spec);
+        p.pos += 1;
+    }
     if p.pos != p.tokens.len() {
         return Err(syn(p.tokens[p.pos].1, "unexpected trailing token"));
     }
-    Ok(match expr {
+    let mut plan = match expr {
         NavPred::Query { plan, .. } => plan,
         other => NavPlan::with_ops(NavDialect::XPath, vec![NavOp::EvalExpr(other)]),
-    })
+    };
+    if has_pred_embed {
+        plan.has_embeds = true;
+    }
+    plan.set_post_embeds(post_embeds);
+    Ok(plan)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +144,7 @@ enum Tok {
     Num(f64),
     Str(String),
     Name(String),
+    Embed(Box<EmbedTok>),
 }
 
 fn eat_ncname(src: &str, pos: &mut usize) -> bool {
@@ -125,8 +163,11 @@ fn eat_ncname(src: &str, pos: &mut usize) -> bool {
     true
 }
 
-fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, CompileError> {
-    let (bytes, mut i, mut out) = (src.as_bytes(), 0usize, Vec::new());
+fn tokenize_with_depth(
+    src: &str,
+    max_depth: usize,
+) -> Result<(Vec<(Tok, usize)>, usize), CompileError> {
+    let (bytes, mut i, mut out, mut embed_count) = (src.as_bytes(), 0usize, Vec::new(), 0usize);
     let forces_name = |v: &[(Tok, usize)]| {
         !matches!(
             v.last().map(|(k, _)| k),
@@ -184,6 +225,18 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, CompileError> {
         } {
             i += 1;
             t
+        } else if b == b'~' {
+            let sc = scan_embed(src, off, max_depth).map_err(scan_embed_compile_err)?;
+            i = sc.next_pos;
+            out.push((
+                Tok::Embed(Box::new(EmbedTok {
+                    spec: sc.spec,
+                    target: sc.target_expr.map(|t| (t, sc.target_offset)),
+                })),
+                off,
+            ));
+            embed_count += 1;
+            continue;
         } else if matches!(b, b'\'' | b'"') {
             i += 1;
             let rel = bytes[i..]
@@ -227,7 +280,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, CompileError> {
         };
         out.push((tok, off));
     }
-    Ok(out)
+    Ok((out, embed_count))
 }
 
 struct Parser<'a> {
@@ -361,7 +414,7 @@ impl<'a> Parser<'a> {
 
     fn parse_path(&mut self) -> Result<NavPred, CompileError> {
         let is_primary = match self.peek() {
-            Some(Tok::LParen | Tok::Str(_) | Tok::Num(_)) => true,
+            Some(Tok::LParen | Tok::Str(_) | Tok::Num(_) | Tok::Embed(_)) => true,
             Some(Tok::Name(n)) => self.peek_n(1) == Some(&Tok::LParen) && !is_node_type_test(n),
             _ => false,
         };
@@ -400,6 +453,50 @@ impl<'a> Parser<'a> {
             Some(Tok::Num(n)) => {
                 self.pos += 1;
                 Ok(NavPred::Number(n))
+            }
+            Some(Tok::Embed(eb)) => {
+                self.pos += 1;
+                let target = eb
+                    .target
+                    .map(|(tsrc, toff)| {
+                        if tsrc.is_empty() {
+                            return Err(syn(toff, "empty embed target expression"));
+                        }
+                        let rem = self.opts.max_depth.saturating_sub(self.depth);
+                        let (sub_toks, _) = tokenize_with_depth(&tsrc, rem).map_err(|mut e| {
+                            e.offset = e.offset.saturating_add(toff);
+                            e
+                        })?;
+                        if sub_toks.is_empty() {
+                            return Err(syn(toff, "empty embed target expression"));
+                        }
+                        let sub_opts = XPathOptions {
+                            namespaces: self.opts.namespaces.clone(),
+                            max_depth: rem,
+                        };
+                        let mut sub = Parser {
+                            tokens: sub_toks,
+                            pos: 0,
+                            opts: &sub_opts,
+                            depth: 0,
+                        };
+                        let e = sub.parse_expr().map_err(|mut err| {
+                            err.offset = err.offset.saturating_add(toff);
+                            err
+                        })?;
+                        if sub.pos != sub.tokens.len() {
+                            return Err(syn(
+                                toff.saturating_add(sub.tokens[sub.pos].1),
+                                "unexpected trailing token in embed target expression",
+                            ));
+                        }
+                        Ok(Box::new(e))
+                    })
+                    .transpose()?;
+                Ok(NavPred::Embed {
+                    target,
+                    spec: eb.spec,
+                })
             }
             Some(Tok::Name(name)) => {
                 let off = self.off();

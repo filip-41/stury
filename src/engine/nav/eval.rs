@@ -28,7 +28,7 @@ use super::pred::{
 };
 use super::{NavError, NavOptions, NavResult, NavValue};
 
-pub(crate) struct EvalCtx<'a, 'src> {
+pub(crate) struct EvalCtx<'a, 'b, 'src> {
     pub(crate) idx: &'a TapeIndex<'a, 'src>,
     pub(crate) steps: usize,
     pub(crate) max_steps: usize,
@@ -38,9 +38,13 @@ pub(crate) struct EvalCtx<'a, 'src> {
     pub(crate) iregexp_cache: BTreeMap<String, Option<IRegexp>>,
     pub(crate) iregexp_scratch: IRegexpScratch,
     pub(crate) child_elems_cache: BTreeMap<u32, Vec<u32>>,
+    #[cfg(feature = "__columnar")]
+    pub(crate) embed_hook: Option<&'b mut dyn super::NavEmbedHook>,
+    #[cfg(not(feature = "__columnar"))]
+    pub(crate) _embed_hook_lt: core::marker::PhantomData<&'b ()>,
 }
 
-impl<'a, 'src> EvalCtx<'a, 'src> {
+impl<'a, 'b, 'src> EvalCtx<'a, 'b, 'src> {
     #[inline(always)]
     pub(crate) fn charge_step(&mut self) -> Result<(), NavError> {
         self.steps += 1;
@@ -203,10 +207,11 @@ pub(crate) fn classify_strategy(plan: &NavPlan) -> &'static str {
     }
 }
 
-pub(crate) fn execute_plan(
-    idx: &TapeIndex<'_, '_>,
+pub(crate) fn execute_plan<'a>(
+    idx: &'a TapeIndex<'a, '_>,
     plan: &NavPlan,
     opts: &NavOptions,
+    #[cfg(feature = "__columnar")] embed_hook: Option<&mut dyn super::NavEmbedHook>,
 ) -> Result<NavResult, NavError> {
     let mut ctx = EvalCtx {
         idx,
@@ -218,6 +223,10 @@ pub(crate) fn execute_plan(
         iregexp_cache: BTreeMap::new(),
         iregexp_scratch: IRegexpScratch::new(),
         child_elems_cache: BTreeMap::new(),
+        #[cfg(feature = "__columnar")]
+        embed_hook,
+        #[cfg(not(feature = "__columnar"))]
+        _embed_hook_lt: core::marker::PhantomData,
     };
     let mut normalized_paths = Vec::new();
     let value = if idx.is_empty() {
@@ -247,7 +256,7 @@ pub(crate) fn execute_plan(
 }
 
 pub(crate) fn eval_plan_from(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     start_nodes: &[u32],
     plan: &NavPlan,
 ) -> Result<Vec<u32>, NavError> {
@@ -275,7 +284,7 @@ pub(crate) fn eval_plan_from(
 }
 
 fn eval_ops_from(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     start_nodes: &[u32],
     ops: &[NavOp],
     dialect: NavDialect,
@@ -364,7 +373,7 @@ fn extract_anc_bloom(pred: &NavPred, in_anc: bool, m: &mut u64, f: &mut u8) {
 }
 
 fn try_ancestor_bloom_fast_path(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     plan: &NavPlan,
 ) -> Result<Option<Vec<u32>>, NavError> {
     let [NavOp::Root, first, rest @ ..] = plan.ops.as_slice() else {
@@ -438,7 +447,7 @@ fn try_ancestor_bloom_fast_path(
 }
 
 fn try_automata_fast_path(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     start_nodes: &[u32],
     plan: &NavPlan,
 ) -> Result<Option<Vec<u32>>, NavError> {
@@ -492,7 +501,7 @@ fn try_automata_fast_path(
 }
 
 pub(crate) fn eval_relative_has_cached(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     scope: HasScope,
     sub: &NavPlan,
 ) -> Result<usize, NavError> {
@@ -510,7 +519,7 @@ pub(crate) fn eval_relative_has_cached(
 }
 
 pub(crate) fn eval_relative_has_contains(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     scope: HasScope,
     sub: &NavPlan,
     handle: u32,
@@ -523,7 +532,7 @@ pub(crate) fn eval_relative_has_contains(
 }
 
 fn eval_relative_has_bitset(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     scope: HasScope,
     sub: &NavPlan,
 ) -> Result<TapeBitSet, NavError> {
@@ -551,7 +560,7 @@ fn eval_relative_has_bitset(
 }
 
 fn try_fold_multi_step_has(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     outer_scope: HasScope,
     sub: &NavPlan,
 ) -> Result<Option<TapeBitSet>, NavError> {
@@ -645,7 +654,7 @@ fn try_fold_multi_step_has(
 }
 
 fn eval_op(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     cur: &[u32],
     op: &NavOp,
     dialect: NavDialect,
@@ -718,7 +727,7 @@ fn eval_op(
 }
 
 fn eval_filter(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     cur: &[u32],
     pred: &NavPred,
     dialect: NavDialect,
@@ -745,7 +754,7 @@ fn eval_filter(
 }
 
 fn eval_step(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     cur: &[u32],
     axis: NavAxis,
     test: &NodeTest,
@@ -884,7 +893,7 @@ fn reverse_pos_kind(pred: &NavPred) -> Option<bool> {
 }
 
 fn eval_reverse_pos_fast(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     h: u32,
     axis: NavAxis,
     test: &NodeTest,
@@ -965,7 +974,7 @@ fn eval_reverse_pos_fast(
 }
 
 fn eval_xpath_step_filtered(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     cur: &[u32],
     axis: NavAxis,
     test: &NodeTest,
@@ -1160,7 +1169,7 @@ fn emit_json_step(
 }
 
 fn eval_json_branches(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     h: u32,
     path: Option<&str>,
     branches: &[NavPlan],
@@ -1188,7 +1197,7 @@ fn eval_json_branches(
 /// Unified JSONPath evaluator serving both plain evaluation (`paths = None`, zero `String`
 /// allocations) and RFC 9535 §2.7 normalized path tracking (`paths = Some(...)`).
 fn eval_json_ops(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     cur: &mut Vec<u32>,
     mut paths: Option<&mut Vec<String>>,
     ops: &[NavOp],

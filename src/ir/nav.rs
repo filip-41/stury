@@ -485,6 +485,13 @@ pub enum NavPred {
         /// `true` for full-string `match()`, `false` for unanchored `search()`.
         anchored: bool,
     },
+    /// Embedded cross-language query (`~lang[(target)][:mode][#...]{...}[#...]`).
+    Embed {
+        /// Optional target sub-expression evaluated against the context node (defaults to context node).
+        target: Option<Box<NavPred>>,
+        /// Embedded language specification.
+        spec: crate::ir::EmbedSpec,
+    },
 }
 
 /// Core navigation plan operator shared by all three dialects.
@@ -546,6 +553,10 @@ pub struct NavPlan {
     pub html_mode: bool,
     /// Enables CSS quirks-mode ASCII case-insensitive `.class` and `#id` matching.
     pub quirks_mode: bool,
+    /// Precomputed flag indicating whether any inline [`NavPred::Embed`] or trailing `post_embeds` exist.
+    pub has_embeds: bool,
+    /// Trailing `~lang[:mode][#...]{...}[#...]` embeds executed after navigation completes.
+    pub post_embeds: Option<Box<Vec<crate::ir::EmbedSpec>>>,
 }
 
 impl NavPlan {
@@ -565,6 +576,26 @@ impl NavPlan {
             display_suffix: DisplaySuffix::Default,
             html_mode: false,
             quirks_mode: false,
+            has_embeds: false,
+            post_embeds: None,
+        }
+    }
+
+    /// Returns the trailing post-navigation embeds as a slice.
+    #[inline]
+    #[must_use]
+    pub fn post_embeds_slice(&self) -> &[crate::ir::EmbedSpec] {
+        self.post_embeds.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// Attaches trailing post-navigation embeds (keeping `None` when empty) and updates `has_embeds`.
+    #[inline]
+    pub fn set_post_embeds(&mut self, embeds: Vec<crate::ir::EmbedSpec>) {
+        if embeds.is_empty() {
+            self.post_embeds = None;
+        } else {
+            self.has_embeds = true;
+            self.post_embeds = Some(Box::new(embeds));
         }
     }
 }

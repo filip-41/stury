@@ -2679,6 +2679,29 @@ impl ExecState<'_> {
                     out_batches,
                 ))
             }
+            PlanOp::RowEmbed {
+                input,
+                target_col,
+                guard_col,
+                lang,
+                body,
+            } => {
+                let (mut in_names, mut in_schema, in_batches) = self.eval_node(plan, *input)?;
+                let out_batches = super::embed::eval_row_embed(
+                    self.engine,
+                    lang,
+                    body,
+                    *target_col,
+                    *guard_col,
+                    in_batches,
+                    self.cancel,
+                    self.clock,
+                    self.embed_depth,
+                )?;
+                in_names.push(String::from("_embed"));
+                in_schema.push(LogicalType::Variant);
+                Ok((in_names, in_schema, out_batches))
+            }
             PlanOp::DependentJoin { .. } => Err(invalid_plan(
                 "DependentJoin must be decorrelated before execution",
             )),

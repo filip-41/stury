@@ -16,6 +16,50 @@ pub(crate) use css::eval_css_pred_single;
 pub(crate) use jsonpath::{eval_json_pred, json_array_nth, match_json_key};
 pub(crate) use xpath::{XPathVal, eval_xpath_expr, eval_xpath_pred};
 
+#[cfg(feature = "__columnar")]
+#[inline]
+pub(crate) fn is_markup_embed_lang(lang: &str) -> bool {
+    matches!(lang, "xpath" | "css")
+}
+
+#[cfg(feature = "__columnar")]
+pub(crate) fn nodes_to_embed_scalar(
+    ns: &[u32],
+    single: impl Fn(u32) -> crate::model::columnar::ScalarValue,
+) -> crate::model::columnar::ScalarValue {
+    use crate::model::columnar::ScalarValue;
+    match ns {
+        [] => ScalarValue::Null,
+        &[h] => single(h),
+        _ => ScalarValue::List(ns.iter().copied().map(single).collect()),
+    }
+}
+
+#[cfg(feature = "__columnar")]
+pub(crate) fn invoke_embed_scalar<'a, 'b>(
+    hook: Option<&'a mut (dyn super::NavEmbedHook + 'b)>,
+    spec: &crate::ir::EmbedSpec,
+    input: &crate::model::columnar::ScalarValue,
+) -> Result<Option<crate::model::columnar::ScalarValue>, super::NavError> {
+    let Some(hook) = hook else {
+        return Err(super::NavError::Embed(alloc::format!(
+            "~{}{{{}}} requires an embed runtime hook",
+            spec.lang,
+            spec.body
+        )));
+    };
+    let out = hook
+        .eval_embed(spec, input)
+        .map_err(super::NavError::Embed)?;
+    match out.len() {
+        0 => Ok(None),
+        1 => Ok(out.into_iter().next()),
+        _ => Err(super::NavError::Embed(alloc::string::String::from(
+            "scalar embed returned more than one value; use :table to collect into an array",
+        ))),
+    }
+}
+
 #[inline(always)]
 pub(crate) const fn is_css_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C)

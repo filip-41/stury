@@ -4154,3 +4154,72 @@ fn jq_tape_field_order_fast_paths_match_arena_array_semantics() {
         assert_eq!(e1, e2, "error parity mismatch for {filter}");
     }
 }
+
+#[test]
+fn jq_embed_targets_structured_peg_and_all_languages() {
+    use stury::model::columnar::ScalarValue;
+    use stury::ops::query::QueryEngine;
+
+    let eng = QueryEngine::new();
+    let doc = br#"{
+        "sub": {"x": 7, "a": 5},
+        "items": [{"k": "a", "v": 10}, {"k": "a", "v": 20}, {"k": "b", "v": 5}],
+        "line": "host=42",
+        "nested": {"n": 99},
+        "xml": "<root><item>xp-ok</item></root>",
+        "html": "<div><a href=\"https://stury.dev\">link</a></div>"
+    }"#;
+
+    // 1. ~sq(target){...}
+    let r_sq = eng.query_jq_json("~sq(.sub){ input.x * 3 }", doc).unwrap();
+    assert_eq!(r_sq.values, vec![ScalarValue::Int64(21)]);
+
+    // 2. ~sql(target){...}
+    let r_sql = eng
+        .query_jq_json(
+            "~sql(.items){ SELECT k, SUM(v) AS total FROM input GROUP BY k ORDER BY k }",
+            doc,
+        )
+        .unwrap();
+    assert_eq!(r_sql.values.len(), 1);
+    let ScalarValue::List(rows) = &r_sql.values[0] else {
+        panic!("expected table list, got {:?}", r_sql.values);
+    };
+    assert_eq!(rows.len(), 2);
+
+    // 3. ~jq(target){...}(bindings)
+    let r_jq = eng
+        .query_jq_json(r#"~jq(.sub){ .a + $k }({"k": 10})"#, doc)
+        .unwrap();
+    assert_eq!(r_jq.values, vec![ScalarValue::Int64(15)]);
+
+    // 4. ~peg(target){...} defaults to Scalar, returning structured object (not JSON string)
+    let r_peg = eng
+        .query_jq_json(
+            "~peg(.line){ main <- { k: [a-z]+, '=', v: [0-9]+ :int } }",
+            doc,
+        )
+        .unwrap();
+    assert!(
+        matches!(&r_peg.values[0], ScalarValue::Struct(fs) if fs.len() == 2),
+        "expected structured PEG object, got {:?}",
+        r_peg.values
+    );
+
+    // 5. ~jsonpath(target), ~xpath(target), ~css(target)
+    let r_jp = eng.query_jq_json("~jsonpath(.nested){ $.n }", doc).unwrap();
+    assert_eq!(r_jp.values, vec![ScalarValue::Int64(99)]);
+
+    let r_xp = eng
+        .query_jq_json("~xpath(.xml){ /root/item }", doc)
+        .unwrap();
+    assert_eq!(r_xp.values, vec![ScalarValue::Utf8("xp-ok".into())]);
+
+    let r_css = eng
+        .query_jq_json("~css(.html){ a attr{href} }", doc)
+        .unwrap();
+    assert_eq!(
+        r_css.values,
+        vec![ScalarValue::Utf8("https://stury.dev".into())]
+    );
+}

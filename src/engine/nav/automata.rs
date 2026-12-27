@@ -235,7 +235,7 @@ where
 /// 2b. Rooted element DFS with per-frame `u64` cumulative ancestor tag/class/id bloom mask.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_ancestor_bloom_dfs<S, P>(
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
     subj_h16: u16,
     req_mask: u64,
     bloom_flags: u8,
@@ -245,7 +245,7 @@ pub(crate) fn eval_ancestor_bloom_dfs<S, P>(
 ) -> Result<(), NavError>
 where
     S: FnMut(&TapeIndex<'_, '_>, u32) -> bool,
-    P: FnMut(&mut EvalCtx<'_, '_>, u32, bool) -> Result<bool, NavError>,
+    P: FnMut(&mut EvalCtx<'_, '_, '_>, u32, bool) -> Result<bool, NavError>,
 {
     let (idx, html) = (ctx.idx, ctx.html_mode);
     let nodes = idx.tape().nodes();

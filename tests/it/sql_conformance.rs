@@ -5549,3 +5549,167 @@ fn keyless_band_join_scales_past_nested_loop() {
         assert!(elapsed.as_secs() < 2, "band join n={n} took {elapsed:?}");
     }
 }
+
+#[test]
+fn sql_per_row_scalar_embeds_all_languages_and_guards() {
+    let schema = TableSchema::from_pairs([
+        ("id", LogicalType::Int64),
+        ("payload", LogicalType::Utf8),
+        ("line", LogicalType::Utf8),
+        ("html", LogicalType::Utf8),
+        ("xml", LogicalType::Utf8),
+    ]);
+    let rows = vec![
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8(r#"{"user":{"name":"ada"},"arr":[1,2]}"#.into()),
+            ScalarValue::Utf8("ERR: disk full".into()),
+            ScalarValue::Utf8(r#"<div><a href="/a">Ada</a></div>"#.into()),
+            ScalarValue::Utf8("<r><v>10</v></r>".into()),
+        ],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Null,
+            ScalarValue::Utf8("INFO: started".into()),
+            ScalarValue::Utf8(r#"<div><a href="/b">Grace</a></div>"#.into()),
+            ScalarValue::Utf8("<r><v>20</v></r>".into()),
+        ],
+    ];
+    let eng = QueryEngine::new().with_primary(Arc::new(
+        BatchTableSource::from_rows(schema, &rows).unwrap(),
+    ));
+
+    // 1. Per-row ~jq, ~jsonpath, ~css, ~xpath, ~sq, and guarded CASE WHEN
+    let res = eng
+        .query_sql_serial(
+            "SELECT id, \
+             CASE WHEN payload IS NOT NULL THEN ~jq(payload){ fromjson | .user.name } ELSE 'none' END AS g, \
+             ~css(html){ a text{} } AS name, \
+             ~xpath(xml){ string(/r/v) } AS xv, \
+             ~sq(id){ input * 10 } AS id10 \
+             FROM _ ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(res.row_count(), 2);
+    assert_eq!(res.rows()[0][1], ScalarValue::Utf8("ada".into()));
+    assert_eq!(res.rows()[1][1], ScalarValue::Utf8("none".into()));
+    assert_eq!(res.rows()[0][2], ScalarValue::Utf8("Ada".into()));
+    assert_eq!(res.rows()[0][3], ScalarValue::Utf8("10".into()));
+    assert_eq!(res.rows()[0][4], ScalarValue::Int64(10));
+    assert_eq!(res.rows()[1][4], ScalarValue::Int64(20));
+
+    // 2. Per-row ~jq parsing JSON string via fromjson, plus ~jsonpath
+    let jp = eng
+        .query_sql_serial(
+            "SELECT id, ~jsonpath(payload){ $.user.name } AS uname, \
+             ~jq(payload){ fromjson | .user.name } AS jq_name \
+             FROM _ WHERE payload IS NOT NULL ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(
+        jp.rows(),
+        vec![vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("ada".into()),
+            ScalarValue::Utf8("ada".into()),
+        ]]
+    );
+
+    // 3. Guarded CASE WHEN prevents executing embed on NULL / invalid rows
+    let guarded = eng
+        .query_sql_serial(
+            "SELECT id, CASE WHEN payload IS NOT NULL THEN ~jq(payload){ fromjson | .user.name } ELSE 'missing' END \
+             FROM _ ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(
+        guarded.rows(),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Utf8("ada".into())],
+            vec![ScalarValue::Int64(2), ScalarValue::Utf8("missing".into())],
+        ]
+    );
+
+    // 4. WHERE ~peg(line){...} IS NOT NULL
+    let peg_flt = eng
+        .query_sql_serial(
+            "SELECT id FROM _ WHERE ~peg(line){ main <- { lvl: 'ERR', ': ', msg: .* } } IS NOT NULL",
+        )
+        .unwrap();
+    assert_eq!(peg_flt.rows(), vec![vec![ScalarValue::Int64(1)]]);
+
+    // 5. Nested ~sq(~jq(payload){...}){...}
+    let nested = eng
+        .query_sql_serial(
+            "SELECT ~sq(~jq(payload){ fromjson | .user }){ upper(input.name) } FROM _ WHERE payload IS NOT NULL",
+        )
+        .unwrap();
+    assert_eq!(nested.rows(), vec![vec![ScalarValue::Utf8("ADA".into())]]);
+
+    // 6. Multi-value scalar embed errors cleanly; :table collects into an array
+    let mv_err = eng.query_sql_serial(
+        "SELECT ~jq(payload){ fromjson | .arr[] } FROM _ WHERE payload IS NOT NULL",
+    );
+    assert!(mv_err.is_err(), "expected multi-value scalar embed error");
+
+    let mv_tbl = eng
+        .query_sql_serial(
+            "SELECT ~jq(payload):table{ fromjson | .arr[] } FROM _ WHERE payload IS NOT NULL",
+        )
+        .unwrap();
+    assert_eq!(mv_tbl.rows().len(), 1);
+    assert!(matches!(&mv_tbl.rows()[0][0], ScalarValue::Variant(_)));
+    let mv_tbl_json = eng
+        .query_sql_serial(
+            "SELECT ~jq(~jq(payload):table{ fromjson | .arr[] }){ tojson } FROM _ WHERE payload IS NOT NULL",
+        )
+        .unwrap();
+    assert_eq!(
+        mv_tbl_json.rows(),
+        vec![vec![ScalarValue::Utf8("[1,2]".into())]]
+    );
+
+    // 7. Nested ~sql(...):scalar embed on a JSON array column
+    let sub_sql = eng
+        .query_sql_serial(
+            "SELECT ~sql(~jq(payload){ fromjson | .arr | map({v: .}) }):scalar{ SELECT SUM(v) FROM input } FROM _ WHERE payload IS NOT NULL",
+        )
+        .unwrap();
+    assert_eq!(sub_sql.rows(), vec![vec![ScalarValue::Int64(3)]]);
+
+    // 8. Correlated subquery containing per-row ~jq(outer.col){...}
+    let corr = eng
+        .query_sql_serial(
+            "SELECT a.id, (SELECT ~jq(a.payload){ fromjson | .user.name } FROM _ b WHERE b.id = a.id) AS uname \
+             FROM _ a WHERE a.payload IS NOT NULL ORDER BY a.id",
+        )
+        .unwrap();
+    assert_eq!(
+        corr.rows(),
+        vec![vec![ScalarValue::Int64(1), ScalarValue::Utf8("ada".into())]]
+    );
+
+    // 9. SQL FROM ~jsonpath / ~peg nesting depth guardrail (must not reset depth)
+    let mut deep_sql = String::from("SELECT 1");
+    for i in 0..9 {
+        deep_sql = if i % 2 == 0 {
+            format!("SELECT * FROM ~sql{{ {deep_sql} }}")
+        } else {
+            format!("SELECT * FROM ~jq{{ ~sql{{ {deep_sql} }} }}")
+        };
+    }
+    assert!(
+        eng.query_sql_serial(&deep_sql).is_err(),
+        "deep alternating SQL embed must fail"
+    );
+    let mut deep_peg = String::from("~peg{ r <- .* ~sql{ SELECT 1 } }");
+    for _ in 0..6 {
+        deep_peg = format!("SELECT * FROM {deep_peg}");
+        deep_peg = format!("~peg{{ r <- .* ~sql{{ {deep_peg} }} }}");
+    }
+    assert!(
+        eng.query_sql_serial(&format!("SELECT * FROM {deep_peg}"))
+            .is_err(),
+        "deep SQL->PEG->SQL cycle must hit MAX_EMBED_DEPTH"
+    );
+}

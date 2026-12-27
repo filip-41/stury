@@ -96,7 +96,7 @@ By default, `stury` runs `jq 1.8.2` queries across every format (with strict RFC
 
 ### Query across formats and mix languages
 
-Pick the query language that fits your input: `jq 1.8.2` by default (`--jq`), [`sq`](docs/sq/README.md) (`--sq`) for typed pipelines and updates, `--sql` for tabular joins and aggregations, `--jsonpath` for RFC 9535 paths, `--xpath` for XML, `--css` for HTML, or `--peg` for unstructured text. Inside `sq`, embed any of the others inline with `~jq{...}`, `~sql{...}`, `~jsonpath{...}`, `~xpath{...}`, `~css{...}`, or `~peg{...}`.
+Pick the query language that fits your input: `jq 1.8.2` by default (`--jq`), [`sq`](docs/sq/README.md) (`--sq`) for typed pipelines and updates, `--sql` for tabular joins and aggregations, `--jsonpath` for RFC 9535 paths, `--xpath` for XML, `--css` for HTML, or `--peg` for unstructured text. Any of the 7 languages can embed any of the others inline with `~sq{...}`, `~jq{...}`, `~sql{...}`, `~jsonpath{...}`, `~xpath{...}`, `~css{...}`, or `~peg{...}` (including `(target)` overrides, `:scalar`/`:table`/`:text` modes, and raw `#{...}#` delimiters).
 
 Guides: [Tabular & SQL analytics](docs/guides/tabular-and-analytics.md) · [HTML & XML](docs/guides/html-and-xml.md) · [Getting started with `sq`](docs/sq/getting-started.md)
 

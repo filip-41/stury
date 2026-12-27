@@ -1382,3 +1382,210 @@ fn nav_ancestor_bloom_reverse_axis_last_and_unescape() {
         assert_eq!(unescape_json_string(bad, &mut out), Err(want), "{bad:?}");
     }
 }
+
+#[test]
+fn nav_languages_host_cross_language_embeds_and_guardrails() {
+    use stury::formats::json as fjson;
+    use stury::model::columnar::ScalarValue;
+    use stury::ops::query::QueryEngine;
+
+    let eng = QueryEngine::new();
+    let json = br#"{
+        "items": [
+            {"name": "alpha", "a": 2, "b": 3, "code": "AB-12", "k": "x", "v": 10},
+            {"name": "beta",  "a": 1, "b": 1, "code": "bad",   "k": "x", "v": 20},
+            {"name": "gamma", "a": 4, "b": 1, "code": "CD-99", "k": "y", "v": 5}
+        ],
+        "html": "<div><script>{\"port\":8080}</script><a href=\"/ok\">go</a></div>",
+        "line": "k=42"
+    }"#;
+    let jtape = fjson::build(json).unwrap();
+    let nopts = NavOptions::default();
+
+    // 1. JSONPath trailing ~jq, ~sql, ~css -> ~jq chain, ~peg, and standalone ~sq
+    let p_jq = jsonpath::compile("$.items[*] ~jq{.name}").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&jtape, &p_jq, &nopts, None, None)
+            .unwrap(),
+        vec![
+            ScalarValue::Utf8("alpha".into()),
+            ScalarValue::Utf8("beta".into()),
+            ScalarValue::Utf8("gamma".into()),
+        ]
+    );
+
+    let p_sql = jsonpath::compile(
+        "$.items[*] ~sql{ SELECT k, SUM(v) AS s FROM input GROUP BY k ORDER BY k }",
+    )
+    .unwrap();
+    let sql_out = eng
+        .eval_nav_on_tape(&jtape, &p_sql, &nopts, None, None)
+        .unwrap();
+    assert_eq!(sql_out.len(), 1);
+    assert!(matches!(&sql_out[0], ScalarValue::List(rows) if rows.len() == 2));
+
+    let p_chain =
+        jsonpath::compile("$.html ~css{ script text{} } ~jq{ fromjson | .port }").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&jtape, &p_chain, &nopts, None, None)
+            .unwrap(),
+        vec![ScalarValue::Int64(8080)]
+    );
+
+    let p_peg =
+        jsonpath::compile("$.line ~peg{ main <- { k: [a-z]+, '=', v: [0-9]+ :int } }").unwrap();
+    let peg_out = eng
+        .eval_nav_on_tape(&jtape, &p_peg, &nopts, None, None)
+        .unwrap();
+    assert!(matches!(&peg_out[0], ScalarValue::Struct(fs) if fs.len() == 2));
+
+    let p_standalone = jsonpath::compile("~sq{ input.line }").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&jtape, &p_standalone, &nopts, None, None)
+            .unwrap(),
+        vec![ScalarValue::Utf8("k=42".into())]
+    );
+
+    // 2. JSONPath inline filter predicates with ~jq and ~peg
+    let pf_jq = jsonpath::compile("$.items[? ~jq(@){ .a + .b } == 5].name").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&jtape, &pf_jq, &nopts, None, None)
+            .unwrap(),
+        vec![
+            ScalarValue::Utf8("alpha".into()),
+            ScalarValue::Utf8("gamma".into()),
+        ]
+    );
+
+    let pf_peg =
+        jsonpath::compile("$.items[? ~peg(@.code){ c <- [A-Z]+ '-' [0-9]+ }].name").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&jtape, &pf_peg, &nopts, None, None)
+            .unwrap(),
+        vec![
+            ScalarValue::Utf8("alpha".into()),
+            ScalarValue::Utf8("gamma".into()),
+        ]
+    );
+
+    // 3. XPath inline predicates and trailing embeds
+    let xml = r#"<root><item code="AB-12">hello</item><item code="bad">no</item><script>{"port":9000}</script></root>"#;
+    let xcst = parse_xml(xml);
+    let (xtape, _, _) = project_xml_tape(&xcst).unwrap();
+
+    let xp_pred = xpath::compile("//item[~peg(@code){ c <- [A-Z]+ '-' [0-9]+ }]/text()").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&xtape, &xp_pred, &nopts, None, None)
+            .unwrap(),
+        vec![ScalarValue::Utf8("hello".into())]
+    );
+
+    let xp_post = xpath::compile("//script/text() ~jq{ fromjson | .port }").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&xtape, &xp_post, &nopts, None, None)
+            .unwrap(),
+        vec![ScalarValue::Int64(9000)]
+    );
+
+    let xp_standalone = xpath::compile("~jq{ \"xp-root\" }").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&xtape, &xp_standalone, &nopts, None, None)
+            .unwrap(),
+        vec![ScalarValue::Utf8("xp-root".into())]
+    );
+
+    // 4. CSS trailing embeds, chains, and standalone
+    let html = r#"<root><div class="card"><a class="story" href="/a">hi</a></div><script>{"port":3000}</script></root>"#;
+    let hcst = parse_xml(html);
+    let (htape, _, _) = project_xml_tape(&hcst).unwrap();
+
+    let c_sq = css::compile("a.story text{} ~sq{ upper(input) }").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&htape, &c_sq, &nopts, None, None)
+            .unwrap(),
+        vec![ScalarValue::Utf8("HI".into())]
+    );
+
+    let c_jq = css::compile("script text{} ~jq{ fromjson | .port }").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&htape, &c_jq, &nopts, None, None)
+            .unwrap(),
+        vec![ScalarValue::Int64(3000)]
+    );
+
+    let c_chain = css::compile("div.card ~css{ a attr{href} } ~sq{ upper(input) }").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&htape, &c_chain, &nopts, None, None)
+            .unwrap(),
+        vec![ScalarValue::Utf8("/A".into())]
+    );
+
+    // 5. CSS `~` combinator/attribute/quote/comment/escape safety regressions
+    for sel in [
+        "h1 ~ p",
+        "h1~p",
+        "h1~p:first-child",
+        "[class~=featured]",
+        "p:has(~ span)",
+        r#"a[href="~jq{x}"]"#,
+        "div /* ~jq{.} */",
+        r"div\~a",
+    ] {
+        if sel.contains("/*") || sel.contains('\\') {
+            let _ = css::compile(sel);
+        } else {
+            let p = css::compile(sel).unwrap_or_else(|e| panic!("CSS selector failed: {sel}: {e}"));
+            assert!(
+                p.post_embeds_slice().is_empty(),
+                "must not split embed on {sel}"
+            );
+        }
+    }
+
+    // CSS comment containing `~jq{...}` before a real trailing embed must not split inside comment.
+    let css_cmt_err = css::compile("a /* ~jq{.} */");
+    assert!(
+        css_cmt_err.is_err() || css_cmt_err.unwrap().post_embeds_slice().is_empty(),
+        "commented ~jq must not become a post_embed"
+    );
+
+    // JSONPath comparison against UInt64 returned from ~jq.
+    let big_tape = fjson::build(br#"[{"n":18446744073709551610},{"n":5}]"#).unwrap();
+    let p_u64 = jsonpath::compile("$[? ~jq(@){ .n } == @.n].n").unwrap();
+    assert_eq!(
+        eng.eval_nav_on_tape(&big_tape, &p_u64, &nopts, None, None)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // JSONPath nested embed target depth limit enforced (no stack overflow).
+    let mut deep_jp = String::from("@");
+    for _ in 0..150 {
+        deep_jp = format!("~jq({deep_jp}){{.}}");
+    }
+    assert!(
+        jsonpath::compile(&format!("$[?{deep_jp}]")).is_err(),
+        "deeply nested JSONPath embed target must hit max_depth"
+    );
+
+    // 6. Format-tag guardrail rejected across jsonpath, xpath, css
+    assert!(jsonpath::compile("$.a ~json{.}").is_err());
+    assert!(xpath::compile("//a ~json{.}").is_err());
+    assert!(css::compile("a ~json{.}").is_err());
+
+    // 7. Cross-language embed depth limit enforced
+    let mut nested = String::from("~jq{ . }");
+    for i in 0..9 {
+        nested = if i % 2 == 0 {
+            format!("~jsonpath{{ $ {nested} }}")
+        } else {
+            format!("~jq{{ {nested} }}")
+        };
+    }
+    let err = eng.query_jq_json(&nested, b"{}");
+    assert!(
+        err.is_err() || err.unwrap().error.is_some(),
+        "deep alternating embed must fail"
+    );
+}

@@ -216,10 +216,12 @@ impl CharClass {
 pub struct CapField {
     /// Capture field name.
     pub name: String,
-    /// Columnar [`LogicalType`] derived from `coerce`.
+    /// Columnar [`LogicalType`] derived from `coerce` (or `Variant` when transformed by `embed`).
     pub ty: LogicalType,
     /// Coercion semantics applied to the captured source span.
     pub coerce: CoerceKind,
+    /// Optional index into [`PegProgram::embeds`] applied to this field's value.
+    pub embed: Option<u32>,
 }
 
 /// Constant value emitted by a `field = literal` constructor inside a `~peg` object rule.
@@ -355,9 +357,21 @@ pub struct PegProgram {
     pub memo_count: u8,
     /// Number of automatically synthesized LL(1) [`PegInstr::Cut`] instructions.
     pub auto_cuts: u32,
+    /// Embedded `~lang[:mode][#...]{...}[#...]` specifications referenced by fields or `post_embeds`.
+    pub embeds: Vec<crate::ir::EmbedSpec>,
+    /// Indices into [`Self::embeds`] evaluated in sequence after a match completes.
+    pub post_embeds: Vec<u32>,
+    /// Precomputed field indices in [`Self::fields`] that carry `embed: Some(_)`.
+    pub embed_fields: alloc::boxed::Box<[u16]>,
 }
 
 impl PegProgram {
+    /// Returns `true` when this grammar carries any field-level or trailing `~lang{...}` embeds.
+    #[inline]
+    #[must_use]
+    pub fn has_embeds(&self) -> bool {
+        !self.embeds.is_empty()
+    }
     /// Looks up a compiled rule index by name.
     #[must_use]
     pub(crate) fn find_rule(&self, name: &str) -> Option<u16> {

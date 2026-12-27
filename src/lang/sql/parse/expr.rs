@@ -262,28 +262,30 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(expr(off, ExprKind::Param(name)))
             }
-            Tok::Embed {
-                lang,
-                body,
-                target: None,
-            } => {
-                let kind = ExprKind::Embed(lang.clone(), body.clone());
+            Tok::Embed { lang, body, target } => {
+                let (lang, body, target_raw) = (lang.clone(), body.clone(), target.clone());
                 self.pos += 1;
-                Ok(expr(off, kind))
-            }
-            Tok::Embed {
-                lang,
-                target: Some((_, toff)),
-                ..
-            } => {
-                let base = lang.split(':').next().unwrap_or(lang);
-                Err(SqlError::new(
-                    *toff,
-                    CompileErrorKind::Syntax,
-                    format!(
-                        "~{base}(target){{...}} target expressions are not supported in SQL scalar expressions; use FROM ~{base}(SELECT ...){{...}}"
-                    ),
-                ))
+                let target_expr = target_raw
+                    .map(|(expr_src, toff)| -> Result<Box<SqlExpr>, SqlError> {
+                        if expr_src.is_empty() {
+                            return Err(SqlError::new(
+                                toff,
+                                CompileErrorKind::Syntax,
+                                "empty embed target expression",
+                            ));
+                        }
+                        let shift = |mut e: SqlError| {
+                            e.offset = e.offset.saturating_add(toff);
+                            e
+                        };
+                        let toks = super::super::lex::tokenize(&expr_src).map_err(shift)?;
+                        let rem = self.max_depth.saturating_sub(self.depth);
+                        super::parse_single_expr(&toks, rem)
+                            .map(Box::new)
+                            .map_err(shift)
+                    })
+                    .transpose()?;
+                Ok(expr(off, ExprKind::Embed(lang, body, target_expr)))
             }
             Tok::Ident(_) | Tok::QuotedIdent(_) => {
                 let (name, quoted) = self.parse_ident()?;

@@ -32,6 +32,27 @@ pub(super) fn parse_statement(tokens: &[Token], max_depth: usize) -> Result<Stmt
     Ok(stmt)
 }
 
+pub(super) fn parse_single_expr(tokens: &[Token], max_depth: usize) -> Result<SqlExpr, SqlError> {
+    if max_depth == 0 {
+        return Err(Parser::depth_err(
+            tokens.first().map_or(0, |t| t.offset),
+            "SQL expression nesting depth exceeded",
+        ));
+    }
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        stmt_depth: 0,
+        max_depth: max_depth.min(super::MAX_SQL_DEPTH),
+    };
+    let e = p.parse_expr(0)?;
+    if !p.is_eof() {
+        return Err(p.err_here("unexpected trailing tokens in embed target expression"));
+    }
+    Ok(e)
+}
+
 #[inline]
 pub(super) fn expr(offset: usize, kind: ExprKind) -> SqlExpr {
     SqlExpr { kind, offset }

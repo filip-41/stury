@@ -662,6 +662,7 @@ EXAMPLES:
   stury --sql 'SELECT team, COUNT(*) AS n, SUM(cost) AS total FROM _ GROUP BY team ORDER BY total DESC' --table usage.parquet
   stury --sql --with teams=teams.csv 'SELECT u.service, t.owner FROM _ u JOIN teams t ON u.team = t.team' usage.parquet
   stury --sql 'SUMMARIZE _' --table cities.csv
+  stury --sql 'SELECT id, ~jq(payload){.user.name} AS user FROM _' events.ndjson
   stury --skip-bad --quarantine bad.ndjson --sql 'SELECT service, COUNT(*) AS n FROM _ WHERE status >= 500 GROUP BY service' events.ndjson
 ",
         Some(HelpTopic::JsonPath) => "\
@@ -669,6 +670,9 @@ stury help jsonpath - RFC 9535 JSONPath queries
 
 USAGE:
   stury --jsonpath [OPTIONS] '$.path' [FILE...]
+
+NOTES:
+  - Supports inline ~lang{...} embeds in filters and trailing chains (e.g. '$.html ~css{a text{}}').
 
 EXAMPLES:
   stury --jsonpath '$.items[?@.score > 90].name' data.json
@@ -683,6 +687,7 @@ USAGE:
 NOTES:
   - Pass -r/--raw-output for unquoted text/attribute strings.
   - Bind XML namespaces with repeatable --xpath-ns PREFIX=URI.
+  - Supports inline ~lang{...} embeds in predicates and trailing chains.
 
 EXAMPLES:
   stury --xpath -r '//book[@lang=\"en\"]/title/text()' books.xml
@@ -701,6 +706,9 @@ DISPLAY SUFFIXES:
   json{}        Structured JSON node
   table{}       Parse HTML <table> into row objects
 
+NOTES:
+  - Supports trailing ~lang{...} embed chains (e.g. 'a.story text{} ~sq{upper(input)}').
+
 EXAMPLES:
   stury --css 'a[href] attr{href}' page.html
   stury --css 'table table{}' report.html
@@ -710,6 +718,10 @@ stury help peg - cut-bounded PEG grammar extraction
 
 USAGE:
   stury -R --peg 'RULE' [FILE...]
+
+NOTES:
+  - Supports field-level embeds inside { ... } and trailing ~lang{...} post-match embeds
+    (e.g. trailing ~sql{...} aggregates across all matched -R lines).
 
 EXAMPLE:
   stury -R --peg 'line <- { ip: [0-9.]+, \" \", method: [A-Z]+, \" \", status: [0-9]+ :int }' access.log

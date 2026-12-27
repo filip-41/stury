@@ -18,7 +18,7 @@ use crate::engine::vm::{
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::nav::{DisplaySuffix, NavPlan};
-use crate::ir::{EmbedMode, JqEmbedSpec};
+use crate::ir::{EmbedMode, EmbedSpec};
 use crate::lang::is_format_tag;
 use crate::lang::jq::CompiledJq;
 use crate::lang::sq::{CompiledSq, ShadowingPolicy, SqWrapMode};
@@ -35,6 +35,41 @@ use super::{QueryEngine, QueryError, col_name, make_batch, single_col_batch};
 
 pub(super) const MAX_EMBED_DEPTH: usize = 8;
 const MAX_EMBED_CACHE_ENTRIES: usize = 64;
+const ERR_EMBED_DEPTH: &str = "embedded query nesting depth limit exceeded";
+
+#[inline]
+fn check_embed_depth(depth: usize) -> Result<(), QueryError> {
+    if depth >= MAX_EMBED_DEPTH {
+        return Err(QueryError::Embed(String::from(ERR_EMBED_DEPTH)));
+    }
+    Ok(())
+}
+
+#[inline]
+fn map_hook_err(m: String, cancel: Option<&dyn CancelToken>) -> QueryError {
+    if cancel.is_some_and(CancelToken::is_cancelled) || m == "cancelled" {
+        QueryError::Engine(crate::engine::EngineError::Cancelled)
+    } else {
+        QueryError::Embed(m)
+    }
+}
+
+fn take_single_scalar_embed(
+    outs: Vec<VH>,
+    store: &VmStore<'_>,
+    cfg: JqRunConfig,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<ScalarValue, QueryError> {
+    let (byte_lim, _, work_lim) = wire_limits(cfg);
+    match outs.len() {
+        0 => Ok(ScalarValue::Null),
+        1 => handle_to_scalar_checked(outs[0], store, byte_lim, work_lim, cancel)
+            .map_err(|m| map_hook_err(m, cancel)),
+        _ => Err(QueryError::Embed(String::from(
+            "scalar embed returned more than one value; use :table to collect into an array",
+        ))),
+    }
+}
 
 /// Extension hook allowing cross-language `~lang{...}` embeds (`jsonpath`, `xpath`, `css`,
 /// `jq`, `sq`, `peg`) to register cleanly without coupling `ops::query` to any specific language.
@@ -103,6 +138,12 @@ impl EmbedRegistry {
 
     /// Returns `true` when `lang` was explicitly overridden via [`Self::register`].
     pub(super) fn is_custom(&self, lang: &str) -> bool {
+        if self.custom_langs.is_empty() {
+            return false;
+        }
+        if !lang.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.custom_langs.contains(lang);
+        }
         self.custom_langs.contains(&lang.to_ascii_lowercase())
     }
 
@@ -134,16 +175,11 @@ impl EmbedRegistry {
 pub fn validate_embed_tag(raw_lang: &str) -> Result<(String, Option<EmbedMode>), QueryError> {
     let (base, mode) = match raw_lang.split_once(':') {
         Some((l, m)) => {
-            let pm = match m.to_ascii_lowercase().as_str() {
-                "scalar" => EmbedMode::Scalar,
-                "table" => EmbedMode::Table,
-                "text" => EmbedMode::Text,
-                other => {
-                    return Err(QueryError::Embed(alloc::format!(
-                        "unknown embed mode ':{other}'; expected :scalar, :table, or :text"
-                    )));
-                }
-            };
+            let pm = EmbedMode::parse(m).ok_or_else(|| {
+                QueryError::Embed(alloc::format!(
+                    "unknown embed mode ':{m}'; expected :scalar, :table, or :text"
+                ))
+            })?;
             (l.to_ascii_lowercase(), Some(pm))
         }
         None => (raw_lang.to_ascii_lowercase(), None),
@@ -270,18 +306,67 @@ fn compile_peg_engine(body: &str) -> Result<crate::engine::auto::PegEngine, Quer
 
 fn eval_peg_str(
     eng: &crate::engine::auto::PegEngine,
+    hook: &mut RegistryEmbedHook<'_>,
     s: &str,
-    sc: &mut crate::engine::auto::PegScratch,
     out: &mut Vec<ScalarValue>,
 ) -> Result<(), QueryError> {
-    let lim = crate::engine::auto::PegLimits::default();
-    match eng.parse_to_tape(s.as_bytes(), true, &lim, sc) {
-        Ok(tr) if !tr.tape.nodes().is_empty() => out.push(tr.tape.to_scalar(0)),
-        Ok(tr) => out.push(ScalarValue::Utf8(String::from(&s[..tr.end_pos]))),
-        Err(crate::engine::auto::PegError::NoMatch(_)) => {}
-        Err(e) => return Err(QueryError::Embed(alloc::format!("{e}"))),
+    let lim = crate::engine::auto::PegLimits {
+        max_steps: hook.cfg.max_steps,
+        ..crate::engine::auto::PegLimits::default()
+    };
+    let mut sc = hook.peg_scratch.take().unwrap_or_default();
+    let res = eval_peg_bytes_diag(
+        eng,
+        s.as_bytes(),
+        &lim,
+        &mut sc,
+        0..eng.program().post_embeds.len(),
+        true,
+        hook,
+    );
+    hook.peg_scratch = Some(sc);
+    if let Ok(vals) = res? {
+        out.extend(vals);
     }
     Ok(())
+}
+
+fn eval_peg_on_batches(
+    body: &str,
+    input: &[OwnedBatch],
+    engine: Option<&QueryEngine>,
+    clock: Option<&dyn Clock>,
+    cancel: Option<&dyn CancelToken>,
+    embed_depth: usize,
+) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
+    let eng = compile_peg_engine(body)?;
+    let builtin_reg = EmbedRegistry::with_builtins();
+    let mut hook = match engine {
+        Some(e) => RegistryEmbedHook::from_engine(e),
+        None => RegistryEmbedHook::new(&builtin_reg),
+    }
+    .with_runtime(DEFAULT_WIRE_CFG, clock, cancel)
+    .with_embed_depth(embed_depth);
+    let mut results = Vec::new();
+    if input.is_empty() {
+        eval_peg_str(&eng, &mut hook, "", &mut results)?;
+    } else {
+        for b in input.iter().filter(|b| !b.columns.is_empty()) {
+            for r in 0..b.len() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
+                }
+                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(phys) {
+                    eval_peg_str(&eng, &mut hook, &s, &mut results)?;
+                }
+            }
+        }
+    }
+    Ok((
+        vec![String::from("match")],
+        single_col_batch(LogicalType::Variant, &results)?,
+    ))
 }
 
 struct PegEmbedProvider;
@@ -292,24 +377,7 @@ impl EmbedProvider for PegEmbedProvider {
         body: &str,
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        let eng = compile_peg_engine(body)?;
-        let (mut results, mut sc) = (Vec::new(), crate::engine::auto::PegScratch::new());
-        if input.is_empty() {
-            eval_peg_str(&eng, "", &mut sc, &mut results)?;
-        } else {
-            for b in input.iter().filter(|b| !b.columns.is_empty()) {
-                for r in 0..b.len() {
-                    let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                    if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(phys) {
-                        eval_peg_str(&eng, &s, &mut sc, &mut results)?;
-                    }
-                }
-            }
-        }
-        Ok((
-            vec![String::from("match")],
-            single_col_batch(LogicalType::Variant, &results)?,
-        ))
+        eval_peg_on_batches(body, input, None, None, None, 1)
     }
 }
 
@@ -319,7 +387,7 @@ fn compile_nav_plan(
     xpath_ns: &[(String, String)],
 ) -> Result<NavPlan, QueryError> {
     match lang_lc {
-        "jsonpath" => crate::lang::jsonpath::compile(body),
+        "jsonpath" => crate::lang::jsonpath::compile(body.trim()),
         "xpath" => {
             if xpath_ns.is_empty() {
                 crate::lang::xpath::compile(body)
@@ -347,9 +415,10 @@ fn eval_nav_doc_bytes(
     lang_lc: &str,
     plan: &NavPlan,
     bytes: &[u8],
+    hook: &mut RegistryEmbedHook<'_>,
     out: &mut Vec<ScalarValue>,
 ) -> Result<(), QueryError> {
-    use crate::engine::nav::{NavOptions, NavValue, eval_plan, extract_display_node};
+    use crate::engine::nav::NavOptions;
     use crate::formats::{
         detect::sniff_bytes,
         dispatch::{ReadOptions, with_doc_tape},
@@ -371,31 +440,18 @@ fn eval_nav_doc_bytes(
         (FormatId::Json, FormatId::Xml)
     };
     let primary = sniff_bytes(bytes).format.unwrap_or(def);
-    let (opts, ro) = (NavOptions::default(), ReadOptions::default());
+    let opts = NavOptions {
+        max_steps: usize::try_from(hook.cfg.max_steps)
+            .unwrap_or(crate::engine::nav::DEFAULT_MAX_NAV_STEPS)
+            .min(crate::engine::nav::DEFAULT_MAX_NAV_STEPS),
+        ..NavOptions::default()
+    };
+    let ro = ReadOptions::default();
     let mut first_src_err: Option<SourceError> = None;
     for fmt in [primary, fallback] {
         match with_doc_tape::<(), NavDocErr>(bytes, fmt, &ro, |tape, _| {
-            let res = eval_plan(tape, plan, &opts).map_err(|e| NavDocErr::Q(e.into()))?;
-            match res.value {
-                NavValue::NodeSet(ns) => {
-                    for h in ns {
-                        let Some(val) = extract_display_node(tape, h as usize, &res.display_suffix)
-                        else {
-                            continue;
-                        };
-                        if res.display_suffix == DisplaySuffix::Table {
-                            if let ScalarValue::List(rows) = val {
-                                out.extend(rows);
-                            }
-                        } else {
-                            out.push(val);
-                        }
-                    }
-                }
-                NavValue::Boolean(b) => out.push(ScalarValue::Bool(b)),
-                NavValue::Number(n) => out.push(ScalarValue::Float64(n)),
-                NavValue::String(s) => out.push(ScalarValue::Utf8(s)),
-            }
+            let vals = eval_nav_on_tape_inner(tape, plan, &opts, hook).map_err(NavDocErr::Q)?;
+            out.extend(vals);
             Ok(())
         }) {
             Ok(()) => return Ok(()),
@@ -415,26 +471,45 @@ fn eval_nav_doc_bytes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_nav_on_batches(
     lang_lc: &str,
     body: &str,
     xpath_ns: &[(String, String)],
     input: &[OwnedBatch],
+    engine: Option<&QueryEngine>,
+    clock: Option<&dyn Clock>,
+    cancel: Option<&dyn CancelToken>,
+    embed_depth: usize,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
     let plan = compile_nav_plan(lang_lc, body, xpath_ns)?;
     let is_markup = matches!(lang_lc, "xpath" | "css");
+    let builtin_reg = EmbedRegistry::with_builtins();
+    let mut hook = match engine {
+        Some(e) => RegistryEmbedHook::from_engine(e),
+        None => RegistryEmbedHook::new(&builtin_reg),
+    }
+    .with_runtime(DEFAULT_WIRE_CFG, clock, cancel)
+    .with_embed_depth(embed_depth);
     let mut results = Vec::new();
     if input.is_empty() {
         eval_nav_doc_bytes(
             lang_lc,
             &plan,
             if is_markup { b"<root/>" } else { b"{}" },
+            &mut hook,
             &mut results,
         )?;
     } else {
-        for row in super::exec::batches_to_rows(input) {
-            if let Some(ScalarValue::Utf8(s)) = row.first() {
-                eval_nav_doc_bytes(lang_lc, &plan, s.as_bytes(), &mut results)?;
+        for b in input.iter().filter(|b| !b.columns.is_empty()) {
+            for r in 0..b.len() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
+                }
+                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(phys) {
+                    eval_nav_doc_bytes(lang_lc, &plan, s.as_bytes(), &mut hook, &mut results)?;
+                }
             }
         }
     }
@@ -453,13 +528,402 @@ impl EmbedProvider for NavEmbedProvider {
         body: &str,
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        eval_nav_on_batches(&lang.to_ascii_lowercase(), body, &[], input)
+        eval_nav_on_batches(
+            &lang.to_ascii_lowercase(),
+            body,
+            &[],
+            input,
+            None,
+            None,
+            None,
+            1,
+        )
     }
 }
 
 // ---------------------------------------------------------------------------
 // Unified SQL/Plan `PlanOp::Embed` dispatcher
 // ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_row_embed(
+    engine: &QueryEngine,
+    lang: &str,
+    body: &str,
+    target_col: usize,
+    guard_col: Option<usize>,
+    in_batches: Vec<OwnedBatch>,
+    cancel: &dyn CancelToken,
+    clock: &dyn Clock,
+    embed_depth: usize,
+) -> Result<Vec<OwnedBatch>, QueryError> {
+    check_embed_depth(embed_depth)?;
+    let (base_lang, explicit_mode) = validate_embed_tag(lang)?;
+    let mode = explicit_mode.unwrap_or_else(|| EmbedMode::default_for(&base_lang));
+    let spec = EmbedSpec {
+        lang: base_lang,
+        body: String::from(body),
+        mode,
+        raw: false,
+    };
+    let mut hook = RegistryEmbedHook::from_engine(engine)
+        .with_runtime(DEFAULT_WIRE_CFG, Some(clock), Some(cancel))
+        .with_embed_depth(embed_depth);
+    let mut out_batches = Vec::with_capacity(in_batches.len());
+    hook.with_hook_store(|hook, store, wm| {
+        for mut batch in in_batches {
+            if batch.sel.is_some() {
+                batch.compact();
+            }
+            let n = batch.len();
+            let mut col_vals = Vec::with_capacity(n);
+            for r in 0..n {
+                if cancel.is_cancelled() {
+                    return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
+                }
+                if let Some(gc) = guard_col
+                    && batch.columns[gc].slice_row_typed_scalar(r) != ScalarValue::Bool(true)
+                {
+                    col_vals.push(ScalarValue::Null);
+                    continue;
+                }
+                let target_sv = batch.columns[target_col].slice_row_typed_scalar(r);
+                let in_h = store.from_scalar(&target_sv);
+                let outs = hook
+                    .eval_embed(&spec, in_h, None, store)
+                    .map_err(|m| map_hook_err(m, Some(cancel)))?;
+                col_vals.push(take_single_scalar_embed(
+                    outs,
+                    store,
+                    hook.cfg,
+                    Some(cancel),
+                )?);
+                if r + 1 < n {
+                    let _ = store.reset_row_keeping_consts(wm);
+                }
+            }
+            let out_col = scalars_to_column(LogicalType::Variant, &col_vals)
+                .map_err(|e| QueryError::Embed(alloc::format!("{e}")))?;
+            batch.columns.push(out_col);
+            out_batches.push(batch);
+            let _ = store.reset_row_keeping_consts(wm);
+        }
+        Ok(out_batches)
+    })
+}
+
+fn eval_post_embeds<'s>(
+    hook: &mut RegistryEmbedHook<'_>,
+    specs: impl IntoIterator<Item = &'s EmbedSpec>,
+    mut values: Vec<ScalarValue>,
+) -> Result<Vec<ScalarValue>, QueryError> {
+    let (cfg, cancel) = (hook.cfg, hook.cancel);
+    let (byte_lim, _, work_lim) = wire_limits(cfg);
+    hook.with_hook_store(|hook, store, wm| {
+        for spec in specs {
+            if spec.lang == "sql" {
+                let table_sv = if values.len() == 1 && matches!(values[0], ScalarValue::List(_)) {
+                    values.pop().unwrap()
+                } else {
+                    ScalarValue::List(core::mem::take(&mut values))
+                };
+                values = vec![table_sv];
+            }
+            let vlen = values.len();
+            let mut next = Vec::new();
+            for (vi, v) in values.into_iter().enumerate() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
+                }
+                let in_h = store.from_scalar(&v);
+                let outs = hook
+                    .eval_embed(spec, in_h, None, store)
+                    .map_err(|m| map_hook_err(m, cancel))?;
+                for h in outs {
+                    next.push(
+                        handle_to_scalar_checked(h, store, byte_lim, work_lim, cancel)
+                            .map_err(|m| map_hook_err(m, cancel))?,
+                    );
+                }
+                if vi + 1 < vlen {
+                    let _ = store.reset_row_keeping_consts(wm);
+                }
+            }
+            let _ = store.reset_row_keeping_consts(wm);
+            values = next;
+        }
+        Ok(values)
+    })
+}
+
+fn apply_peg_field_embeds(
+    hook: &mut RegistryEmbedHook<'_>,
+    prog: &crate::ir::auto::PegProgram,
+    val: &mut ScalarValue,
+    depth: usize,
+) -> Result<(), QueryError> {
+    if prog.embed_fields.is_empty() {
+        return Ok(());
+    }
+    if depth >= 1024 {
+        return Err(QueryError::Embed(String::from(
+            "PEG field embed nesting depth limit exceeded",
+        )));
+    }
+    let (cfg, cancel) = (hook.cfg, hook.cancel);
+    match val {
+        ScalarValue::Struct(fields) => {
+            for (k, v) in fields.iter_mut() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
+                }
+                if let Some(eid) = prog.embed_fields.iter().find_map(|&fi| {
+                    let f = &prog.fields[fi as usize];
+                    (f.name == k.as_ref()).then_some(f.embed).flatten()
+                }) {
+                    let spec = &prog.embeds[eid as usize];
+                    *v = hook.with_hook_store(|hook, store, _| {
+                        let in_h = store.from_scalar(v);
+                        let outs = hook
+                            .eval_embed(spec, in_h, None, store)
+                            .map_err(|m| map_hook_err(m, cancel))?;
+                        take_single_scalar_embed(outs, store, cfg, cancel)
+                    })?;
+                } else {
+                    apply_peg_field_embeds(hook, prog, v, depth + 1)?;
+                }
+            }
+        }
+        ScalarValue::List(items) => {
+            for item in items.iter_mut() {
+                apply_peg_field_embeds(hook, prog, item, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn eval_nav_on_tape_inner(
+    tape: &crate::model::TreeTape<'_>,
+    plan: &NavPlan,
+    opts: &crate::engine::nav::NavOptions,
+    hook: &mut RegistryEmbedHook<'_>,
+) -> Result<Vec<ScalarValue>, QueryError> {
+    use crate::engine::nav::{NavValue, eval_plan_with_embed, extract_display_node};
+    use crate::model::NodeKind;
+    let has_embeds = crate::engine::nav::plan_has_embeds(plan);
+    if has_embeds {
+        check_embed_depth(hook.embed_depth)?;
+    }
+    let res = eval_plan_with_embed(tape, plan, opts, has_embeds.then_some(&mut *hook))?;
+    let post = plan.post_embeds_slice();
+    let first_post_markup = plan.display_suffix == DisplaySuffix::Default
+        && post
+            .first()
+            .is_some_and(|s| matches!(s.lang.as_str(), "xpath" | "css"));
+    let mut out = Vec::new();
+    match res.value {
+        NavValue::NodeSet(ns) => {
+            for h in ns {
+                let eff_suffix = if first_post_markup
+                    && tape.nodes().get(h as usize).and_then(|nd| nd.kind())
+                        == Some(NodeKind::Element)
+                {
+                    &DisplaySuffix::Html
+                } else {
+                    &res.display_suffix
+                };
+                let Some(val) = extract_display_node(tape, h as usize, eff_suffix) else {
+                    continue;
+                };
+                if res.display_suffix == DisplaySuffix::Table {
+                    if let ScalarValue::List(rows) = val {
+                        out.extend(rows);
+                    }
+                } else {
+                    out.push(val);
+                }
+            }
+        }
+        NavValue::Boolean(b) => out.push(ScalarValue::Bool(b)),
+        NavValue::Number(n) => out.push(ScalarValue::Float64(n)),
+        NavValue::String(s) => out.push(ScalarValue::Utf8(s)),
+    }
+    if !post.is_empty() {
+        out = eval_post_embeds(hook, post.iter(), out)?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_peg_bytes_diag(
+    peg: &crate::engine::auto::PegEngine,
+    raw: &[u8],
+    lim: &crate::engine::auto::PegLimits,
+    sc: &mut crate::engine::auto::PegScratch,
+    post_range: core::ops::Range<usize>,
+    apply_post: bool,
+    hook: &mut RegistryEmbedHook<'_>,
+) -> Result<Result<Vec<ScalarValue>, crate::engine::auto::PegError>, QueryError> {
+    let prog = peg.program();
+    if prog.has_embeds() {
+        check_embed_depth(hook.embed_depth)?;
+    }
+    let tr = match peg.parse_to_tape(raw, true, lim, sc) {
+        Ok(tr) => tr,
+        Err(e @ crate::engine::auto::PegError::NoMatch(_)) => return Ok(Err(e)),
+        Err(e) => return Err(QueryError::Embed(alloc::format!("{e}"))),
+    };
+    let mut val = if !tr.tape.nodes().is_empty() {
+        tr.tape.to_scalar(0)
+    } else {
+        ScalarValue::Utf8(String::from_utf8_lossy(&raw[..tr.end_pos]).into_owned())
+    };
+    if !prog.has_embeds() {
+        return Ok(Ok(vec![val]));
+    }
+    if !prog.embed_fields.is_empty() {
+        apply_peg_field_embeds(hook, prog, &mut val, 0)?;
+    }
+    let mut out = vec![val];
+    if apply_post
+        && let Some(slice) = prog.post_embeds.get(post_range)
+        && !slice.is_empty()
+    {
+        out = eval_post_embeds(hook, slice.iter().map(|&i| &prog.embeds[i as usize]), out)?;
+    }
+    Ok(Ok(out))
+}
+
+impl QueryEngine {
+    /// Creates a reusable [`RegistryEmbedHook`] scoped to this engine so compiled-embed caches
+    /// and scratch stores persist across documents or lines.
+    #[doc(hidden)]
+    pub const fn embed_hook<'a>(
+        &'a self,
+        cfg: JqRunConfig,
+        clock: Option<&'a dyn Clock>,
+        cancel: Option<&'a dyn CancelToken>,
+    ) -> RegistryEmbedHook<'a> {
+        RegistryEmbedHook::from_engine(self).with_runtime(cfg, clock, cancel)
+    }
+
+    /// Evaluates a compiled [`NavPlan`] on `tape`, supporting inline `NavPred::Embed` and
+    /// trailing `post_embeds` with full cross-language runtime hooks.
+    pub fn eval_nav_on_tape(
+        &self,
+        tape: &crate::model::TreeTape<'_>,
+        plan: &NavPlan,
+        opts: &crate::engine::nav::NavOptions,
+        clock: Option<&dyn Clock>,
+        cancel: Option<&dyn CancelToken>,
+    ) -> Result<Vec<ScalarValue>, QueryError> {
+        let mut hook = self.embed_hook(DEFAULT_WIRE_CFG, clock, cancel);
+        eval_nav_on_tape_inner(tape, plan, opts, &mut hook)
+    }
+
+    /// Evaluates a compiled [`NavPlan`] on `tape` reusing an existing [`RegistryEmbedHook`].
+    #[doc(hidden)]
+    pub fn eval_nav_on_tape_with_hook(
+        &self,
+        tape: &crate::model::TreeTape<'_>,
+        plan: &NavPlan,
+        opts: &crate::engine::nav::NavOptions,
+        hook: &mut RegistryEmbedHook<'_>,
+    ) -> Result<Vec<ScalarValue>, QueryError> {
+        eval_nav_on_tape_inner(tape, plan, opts, hook)
+    }
+
+    /// Evaluates a compiled [`PegEngine`] against `raw`, applying field-level and (when
+    /// `apply_post` is `true`) trailing `post_embeds`. Returns `Ok(None)` on `NoMatch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_peg_bytes(
+        &self,
+        peg: &crate::engine::auto::PegEngine,
+        raw: &[u8],
+        lim: &crate::engine::auto::PegLimits,
+        sc: &mut crate::engine::auto::PegScratch,
+        apply_post: bool,
+        clock: Option<&dyn Clock>,
+        cancel: Option<&dyn CancelToken>,
+    ) -> Result<Option<Vec<ScalarValue>>, QueryError> {
+        let mut hook = self.embed_hook(DEFAULT_WIRE_CFG, clock, cancel);
+        eval_peg_bytes_diag(
+            peg,
+            raw,
+            lim,
+            sc,
+            0..peg.program().post_embeds.len(),
+            apply_post,
+            &mut hook,
+        )
+        .map(Result::ok)
+    }
+
+    /// Evaluates a compiled [`PegEngine`] against `raw`, distinguishing `NoMatch` diagnostics
+    /// directly so CLI callers never double-parse failed lines.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_peg_bytes_diag_with_hook(
+        &self,
+        peg: &crate::engine::auto::PegEngine,
+        raw: &[u8],
+        lim: &crate::engine::auto::PegLimits,
+        sc: &mut crate::engine::auto::PegScratch,
+        post_range: core::ops::Range<usize>,
+        apply_post: bool,
+        hook: &mut RegistryEmbedHook<'_>,
+    ) -> Result<Result<Vec<ScalarValue>, crate::engine::auto::PegError>, QueryError> {
+        eval_peg_bytes_diag(peg, raw, lim, sc, post_range, apply_post, hook)
+    }
+
+    /// Evaluates `post_embeds[post_start..]` across accumulated matched values
+    /// (used for multi-line `-R --peg` queries containing `~sql{...}`).
+    #[doc(hidden)]
+    pub fn eval_peg_post_embeds_with_hook(
+        &self,
+        peg: &crate::engine::auto::PegEngine,
+        post_start: usize,
+        values: Vec<ScalarValue>,
+        hook: &mut RegistryEmbedHook<'_>,
+    ) -> Result<Vec<ScalarValue>, QueryError> {
+        let prog = peg.program();
+        let Some(slice) = prog.post_embeds.get(post_start..) else {
+            return Ok(values);
+        };
+        if slice.is_empty() {
+            return Ok(values);
+        }
+        eval_post_embeds(
+            hook,
+            slice.iter().map(|&i| &prog.embeds[i as usize]),
+            values,
+        )
+    }
+}
+
+impl crate::engine::nav::NavEmbedHook for RegistryEmbedHook<'_> {
+    fn eval_embed(
+        &mut self,
+        spec: &EmbedSpec,
+        input: &ScalarValue,
+    ) -> Result<Vec<ScalarValue>, String> {
+        let (cfg, cancel) = (self.cfg, self.cancel);
+        let (byte_lim, _, work_lim) = wire_limits(cfg);
+        self.with_hook_store(|hook, store, _| {
+            let in_h = store.from_scalar(input);
+            let outs = JqEmbedHook::eval_embed(hook, spec, in_h, None, store)?;
+            let mut res = Vec::with_capacity(outs.len());
+            for h in outs {
+                res.push(handle_to_scalar_checked(
+                    h, store, byte_lim, work_lim, cancel,
+                )?);
+            }
+            Ok(res)
+        })
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_plan_embed(
@@ -475,11 +939,7 @@ pub(super) fn eval_plan_embed(
     clock: &dyn Clock,
     embed_depth: usize,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    if embed_depth >= MAX_EMBED_DEPTH {
-        return Err(QueryError::Embed(String::from(
-            "embedded query nesting depth limit exceeded",
-        )));
-    }
+    check_embed_depth(embed_depth)?;
     let (base_lang, mode) = validate_embed_tag(lang)?;
     let next_depth = embed_depth + 1;
     let is_custom = engine.embeds_ref().is_custom(&base_lang);
@@ -525,6 +985,18 @@ pub(super) fn eval_plan_embed(
             body,
             &engine.options_ref().xpath_ns,
             &in_batches,
+            Some(engine),
+            Some(clock),
+            Some(cancel),
+            next_depth,
+        )?,
+        "peg" if !is_custom => eval_peg_on_batches(
+            body,
+            &in_batches,
+            Some(engine),
+            Some(clock),
+            Some(cancel),
+            next_depth,
         )?,
         _ => engine
             .embeds_ref()
@@ -548,11 +1020,7 @@ fn eval_sq_embed_batches_at_depth(
     cancel: Option<&dyn CancelToken>,
     embed_depth: usize,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    if embed_depth > MAX_EMBED_DEPTH {
-        return Err(QueryError::Embed(String::from(
-            "embedded query nesting depth limit exceeded",
-        )));
-    }
+    check_embed_depth(embed_depth)?;
     let owned = engine.is_none().then(QueryEngine::new);
     let eng = engine.unwrap_or_else(|| owned.as_ref().unwrap());
     let opts = SqRunOptions {
@@ -740,6 +1208,7 @@ pub struct RegistryEmbedHook<'a> {
     sq_opts: Option<&'a SqRunOptions<'a>>,
     cache: BTreeMap<EmbedCacheKey, CachedEmbed>,
     sq_store: Option<(Box<VmStore<'static>>, VmConstWatermark)>,
+    hook_store: Option<(Box<VmStore<'static>>, VmConstWatermark)>,
     peg_scratch: Option<crate::engine::auto::PegScratch>,
 }
 
@@ -781,8 +1250,23 @@ impl<'a> RegistryEmbedHook<'a> {
             sq_opts: None,
             cache: BTreeMap::new(),
             sq_store: None,
+            hook_store: None,
             peg_scratch: None,
         }
+    }
+    fn with_hook_store<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut VmStore<'static>, VmConstWatermark) -> R,
+    ) -> R {
+        let (mut st, wm) = self.hook_store.take().unwrap_or_else(|| {
+            let mut s = Box::new(VmStore::new(b""));
+            let w = s.const_watermark();
+            (s, w)
+        });
+        let r = f(self, &mut st, wm);
+        let _ = st.reset_row_keeping_consts(wm);
+        self.hook_store = Some((st, wm));
+        r
     }
     /// Creates a new [`RegistryEmbedHook`] backed by `registry`.
     #[must_use]
@@ -1014,13 +1498,13 @@ fn project_embed_mode(
 impl JqEmbedHook for RegistryEmbedHook<'_> {
     fn eval_embed(
         &mut self,
-        spec: &JqEmbedSpec,
+        spec: &EmbedSpec,
         input: VH,
         arg2: Option<VH>,
         store: &mut VmStore<'_>,
     ) -> Result<Vec<VH>, String> {
         if self.embed_depth >= MAX_EMBED_DEPTH {
-            return Err(String::from("embedded query nesting depth limit exceeded"));
+            return Err(String::from(ERR_EMBED_DEPTH));
         }
         if self.cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(String::from("cancelled"));
@@ -1126,8 +1610,10 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
             let plan = self.get_or_compile_nav(&lang, &spec.body)?;
             let text = handle_as_embed_text(input, store, self.cfg, self.cancel)?;
             let mut results = Vec::new();
-            eval_nav_doc_bytes(&lang, &plan, text.as_bytes(), &mut results)
-                .map_err(|e| alloc::format!("{e}"))?;
+            self.embed_depth += 1;
+            let res = eval_nav_doc_bytes(&lang, &plan, text.as_bytes(), self, &mut results);
+            self.embed_depth -= 1;
+            res.map_err(|e| alloc::format!("{e}"))?;
             let outs: Vec<VH> = results
                 .iter()
                 .map(|v| scalar_to_jq_handle(v, store))
@@ -1137,11 +1623,11 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
         if lang == "peg" && !is_custom {
             let eng = self.get_or_compile_peg(&spec.body)?;
             let text = handle_as_embed_text(input, store, self.cfg, self.cancel)?;
-            let sc = self
-                .peg_scratch
-                .get_or_insert_with(crate::engine::auto::PegScratch::new);
             let mut results = Vec::new();
-            eval_peg_str(&eng, &text, sc, &mut results).map_err(|e| alloc::format!("{e}"))?;
+            self.embed_depth += 1;
+            let res = eval_peg_str(&eng, self, &text, &mut results);
+            self.embed_depth -= 1;
+            res.map_err(|e| alloc::format!("{e}"))?;
             let outs: Vec<VH> = results
                 .iter()
                 .map(|v| scalar_to_jq_handle(v, store))
@@ -1190,7 +1676,8 @@ mod tests {
             &[ScalarValue::Utf8(String::from("<<<not-json-or-xml>>>"))],
         )
         .unwrap();
-        let err = eval_nav_on_batches("jsonpath", "$.a", &[], &bad_in).unwrap_err();
+        let err =
+            eval_nav_on_batches("jsonpath", "$.a", &[], &bad_in, None, None, None, 0).unwrap_err();
         assert!(matches!(err, QueryError::Embed(_)), "got {err:?}");
 
         // 2. DisplaySuffix `text{}` / `attr{}` / `html{}` / `json{}` honored on markup.
@@ -1200,12 +1687,15 @@ mod tests {
                 r#"<root><a href="https://stury.dev">hello</a></root>"#,
             ));
             let batch = single_col_batch(LogicalType::Utf8, &[xml]).unwrap();
-            let (_, txt_b) = eval_nav_on_batches("css", "a text{}", &[], &batch).unwrap();
+            let (_, txt_b) =
+                eval_nav_on_batches("css", "a text{}", &[], &batch, None, None, None, 0).unwrap();
             assert_eq!(
                 super::super::exec::batches_to_rows(&txt_b),
                 vec![vec![ScalarValue::Utf8(String::from("hello"))]]
             );
-            let (_, attr_b) = eval_nav_on_batches("css", "a attr{href}", &[], &batch).unwrap();
+            let (_, attr_b) =
+                eval_nav_on_batches("css", "a attr{href}", &[], &batch, None, None, None, 0)
+                    .unwrap();
             assert_eq!(
                 super::super::exec::batches_to_rows(&attr_b),
                 vec![vec![ScalarValue::Utf8(String::from("https://stury.dev"))]]
@@ -1227,6 +1717,10 @@ mod tests {
                 "string(//p:item)",
                 &eng.options_ref().xpath_ns,
                 &single_col_batch(LogicalType::Utf8, &[ns_xml]).unwrap(),
+                None,
+                None,
+                None,
+                0,
             )
             .unwrap();
             assert_eq!(

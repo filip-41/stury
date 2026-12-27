@@ -815,6 +815,19 @@ pub enum PlanOp {
         /// Raw embedded query source text.
         body: String,
     },
+    /// Per-row scalar cross-language embed (`~lang(target_col){body}`) appending one `Variant` column.
+    RowEmbed {
+        /// Upstream input rows.
+        input: PlanId,
+        /// Column index holding the per-row embed target value.
+        target_col: usize,
+        /// Optional boolean guard column (short-circuits to `NULL` when not `true`, e.g. `CASE WHEN`).
+        guard_col: Option<usize>,
+        /// Target language identifier (optionally carrying explicit `:mode` suffix).
+        lang: String,
+        /// Raw embedded query source text.
+        body: String,
+    },
     /// Resumable fork-stack `JqVm` evaluation with pass-through columns.
     JqVm {
         /// Upstream input node.
@@ -846,6 +859,7 @@ macro_rules! dispatch_plan_children {
             | Self::Summarize { input: $c }
             | Self::Explain { input: $c, .. }
             | Self::JqVm { input: $c, .. }
+            | Self::RowEmbed { input: $c, .. }
             | Self::Embed {
                 input: Some($c), ..
             } => {

@@ -429,14 +429,12 @@ mod tests {
             res.shared_ctes[0].cloned_plan_ids[0]
         );
 
-        let emb_err = compile_sql("SELECT ~jq(id){.} FROM _", &cat).unwrap_err();
-        assert_eq!(emb_err.kind, CompileErrorKind::Syntax);
+        let emb_ok = compile_sql("SELECT ~jq(id){.} FROM _", &cat);
         assert!(
-            emb_err
-                .message
-                .contains("target expressions are not supported in SQL"),
-            "got: {}",
-            emb_err.message
+            emb_ok.is_ok(),
+            "expected per-row SQL embed target to compile: {emb_ok:?}"
         );
+        let empty_emb = compile_sql("SELECT ~jq(){.} FROM _", &cat).unwrap_err();
+        assert_eq!(empty_emb.kind, CompileErrorKind::Syntax);
     }
 }

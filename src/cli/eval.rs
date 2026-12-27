@@ -10,9 +10,7 @@ use stury::engine::nav::{
     DEFAULT_MAX_NAV_STEPS, NavOptions, NavResult, NavValue, eval_plan, extract_display_node,
     extract_display_text, node_pup_json, node_text,
 };
-use stury::engine::vm::{
-    JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, VmStore, eval_jq_program, handle_to_scalar,
-};
+use stury::engine::vm::{JqEvalErrorKind, JqRunConfig};
 use stury::formats::dispatch::{for_each_doc_tape, with_doc_tape};
 use stury::formats::{json as fjson, make_tree_writer};
 use stury::host::{InlineExecutor, MonotonicClock};
@@ -301,14 +299,37 @@ fn eval_nav_bytes(
     plan: &NavPlan,
     nopts: &NavOptions,
     o: &CliOptions,
+    eng: &QueryEngine,
+    clock: &MonotonicClock,
 ) -> Result<Vec<ScalarValue>, EvalError> {
     let mut out = Vec::new();
+    let has_embeds = stury::engine::nav::plan_has_embeds(plan);
+    let mut hook = has_embeds.then(|| {
+        eng.embed_hook(
+            super::nav_peg::cli_embed_cfg(o),
+            Some(clock),
+            Some(cancel::token()),
+        )
+    });
     with_doc_tape::<(), StrErr>(raw, fmt, &read_opts_from_cli(o), |tape, _| {
         if cancel::is_cancelled() {
             return Err(StrErr("cancelled".into()));
         }
-        let nr = eval_plan(tape, plan, nopts).map_err(|e| StrErr(e.to_string()))?;
-        collect_nav_scalars(&nr, tape, &mut out);
+        if let Some(h) = hook.as_mut() {
+            let vals = eng
+                .eval_nav_on_tape_with_hook(tape, plan, nopts, h)
+                .map_err(|e| {
+                    if cancel::is_query_cancelled(&e) || cancel::is_cancelled() {
+                        StrErr("cancelled".into())
+                    } else {
+                        StrErr(e.to_string())
+                    }
+                })?;
+            out.extend(vals);
+        } else {
+            let nr = eval_plan(tape, plan, nopts).map_err(|e| StrErr(e.to_string()))?;
+            collect_nav_scalars(&nr, tape, &mut out);
+        }
         Ok(())
     })
     .map_err(|e| {
@@ -372,15 +393,14 @@ pub(crate) fn eval_compiled(
             let mut cfg = JqRunConfig::default();
             cfg.max_steps = o.max_steps.unwrap_or(cfg.max_steps);
             cfg.max_mem_bytes = o.max_memory.unwrap_or(cfg.max_mem_bytes);
-            let mut store = VmStore::new(b"");
-            let in_h = store.from_scalar(&to_scalar(&inp)?);
-            let mut hooks = JqRuntimeHooks {
-                clock: Some(clock),
-                cancel: Some(cancel::token()),
-                ..Default::default()
-            };
-            let out = eval_jq_program(&c.program, in_h, &mut store, cfg, &mut hooks);
-            if let Some(err) = out.error {
+            let res = eng.eval_jq_scalar_with_runtime(
+                c,
+                &to_scalar(&inp)?,
+                cfg,
+                Some(clock),
+                Some(cancel::token()),
+            );
+            if let Some(err) = res.error {
                 return Err(
                     if err.kind == JqEvalErrorKind::Cancelled || cancel::is_cancelled() {
                         EvalError::Cancelled
@@ -389,11 +409,7 @@ pub(crate) fn eval_compiled(
                     },
                 );
             }
-            Ok(out
-                .outputs
-                .into_iter()
-                .map(|h| handle_to_scalar(h, &store))
-                .collect())
+            Ok(res.values)
         }
         CompiledQuery::Sql(sql) => {
             let tbl: Arc<dyn TableSource> = if inp.ndjson_rows.is_none()
@@ -464,7 +480,7 @@ pub(crate) fn eval_compiled(
                 let j = compact_json_scalar(&ScalarValue::Utf8(
                     String::from_utf8_lossy(inp.raw).into_owned(),
                 ));
-                return eval_nav_bytes(j.as_bytes(), F::Json, plan, &nopts, o);
+                return eval_nav_bytes(j.as_bytes(), F::Json, plan, &nopts, o, eng, clock);
             }
             if let Some(sc) = inp.scalar
                 && (!inp.format.caps().flags.contains(C::READ_TREE)
@@ -476,31 +492,47 @@ pub(crate) fn eval_compiled(
                     plan,
                     &nopts,
                     o,
+                    eng,
+                    clock,
                 );
             }
-            eval_nav_bytes(inp.raw, inp.format, plan, &nopts, o)
+            eval_nav_bytes(inp.raw, inp.format, plan, &nopts, o, eng, clock)
         }
         CompiledQuery::Peg(peg) => {
             let mut scratch = PegScratch::new();
             let mut limits = PegLimits::default();
             limits.max_steps = o.max_steps.unwrap_or(limits.max_steps);
             limits.max_depth = o.max_depth.unwrap_or(limits.max_depth);
-            match peg.parse_to_tape(inp.raw, true, &limits, &mut scratch) {
-                Ok(tr) if !tr.tape.nodes().is_empty() => Ok(vec![tr.tape.to_scalar(0)]),
-                Ok(_) => Ok(peg.parse(inp.raw, true, &limits, &mut scratch).map_or_else(
-                    |_| Vec::new(),
-                    |m| {
-                        vec![ScalarValue::Utf8(
-                            String::from_utf8_lossy(&inp.raw[..m.end_pos]).into_owned(),
-                        )]
-                    },
-                )),
-                Err(e) => Err(if cancel::is_cancelled() {
-                    EvalError::Cancelled
-                } else {
-                    EvalError::Runtime(e.to_string())
-                }),
+            if !peg.program().has_embeds() {
+                return match peg.parse_to_tape(inp.raw, true, &limits, &mut scratch) {
+                    Ok(tr) if !tr.tape.nodes().is_empty() => Ok(vec![tr.tape.to_scalar(0)]),
+                    Ok(tr) => Ok(vec![ScalarValue::Utf8(
+                        String::from_utf8_lossy(&inp.raw[..tr.end_pos]).into_owned(),
+                    )]),
+                    Err(stury::engine::auto::PegError::NoMatch(_)) => Ok(Vec::new()),
+                    Err(e) => Err(if cancel::is_cancelled() {
+                        EvalError::Cancelled
+                    } else {
+                        EvalError::Runtime(e.to_string())
+                    }),
+                };
             }
+            let mut hook = eng.embed_hook(
+                super::nav_peg::cli_embed_cfg(o),
+                Some(clock),
+                Some(cancel::token()),
+            );
+            eng.eval_peg_bytes_diag_with_hook(
+                peg,
+                inp.raw,
+                &limits,
+                &mut scratch,
+                0..peg.program().post_embeds.len(),
+                true,
+                &mut hook,
+            )
+            .map(|r| r.unwrap_or_default())
+            .map_err(map_qerr)
         }
     }
 }

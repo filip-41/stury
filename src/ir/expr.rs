@@ -670,12 +670,18 @@ pub enum SubqueryKind {
         /// `true` for `ALL`, `false` for `ANY`/`SOME`.
         all: bool,
     },
+    /// Per-row scalar cross-language embed (`~lang(target){body}` inside a SQL expression).
+    RowEmbed {
+        /// Per-row target expression passed as the embedded query's input.
+        target: ExprId,
+    },
 }
 
 impl SubqueryKind {
     const fn child_expr(self) -> Option<ExprId> {
         match self {
             Self::In { expr, .. } | Self::Quantified { expr, .. } => Some(expr),
+            Self::RowEmbed { target } => Some(target),
             Self::Scalar | Self::Exists { .. } => None,
         }
     }
@@ -684,6 +690,7 @@ impl SubqueryKind {
         match self {
             Self::In { negated, .. } => Self::In { expr, negated },
             Self::Quantified { op, all, .. } => Self::Quantified { op, expr, all },
+            Self::RowEmbed { .. } => Self::RowEmbed { target: expr },
             other => other,
         }
     }

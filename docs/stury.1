@@ -105,11 +105,15 @@ Evaluate as jq 1.8.2 compatible filter (default). Supports \fB\-\-stream\fR,
 .TP
 .B \-\-sq
 Evaluate as Stury Query. Supports pipelines, joins, grouping/windows,
-declarative \fBshape\fR/\fBcheck\fR validation, lossless \fBupdate { ... }\fR
-edits, and
-inline cross\-language embeds \fB~lang[(target)][:mode][#...]{...}[#...]\fR for
+declarative \fBshape\fR/\fBcheck\fR validation, and lossless
+\fBupdate { ... }\fR edits.
+.PP
+All 7 query languages support inline cross\-language embeds
+\fB~lang[(target)][:mode][#...]{...}[#...]\fR for
 \fB~sq\fR, \fB~jq\fR, \fB~sql\fR, \fB~jsonpath\fR, \fB~xpath\fR, \fB~css\fR,
-and \fB~peg\fR.
+and \fB~peg\fR (including per\-row \fBSQL\fR targets, \fBjq\fR pipes and
+targets, \fBjsonpath\fR/\fBxpath\fR/\fBcss\fR predicates and trailing chains,
+and \fBpeg\fR field/post transforms).
 .TP
 .BI \-\-sq\-shadowing\-keywords " MODE"
 Set \fBsq\fR keyword shadowing policy: \fBwarn\fR (default), \fBdisabled\fR,

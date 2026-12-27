@@ -10,11 +10,15 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::ir::EmbedSpec;
 use crate::ir::nav::{
     AttrCase, AttrOp, CssPseudo, DisplaySuffix, HasScope, NameTest, NavAxis, NavDialect, NavOp,
     NavPlan, NavPred, NodeTest,
 };
-use crate::lang::{CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, hex_nib};
+use crate::lang::{
+    CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, hex_nib, looks_like_embed_start,
+    scan_trailing_embeds,
+};
 
 #[inline]
 const fn is_css_ws(b: u8) -> bool {
@@ -66,9 +70,66 @@ fn css_plan(ops: Vec<NavOp>, opts: &CssOptions) -> NavPlan {
     plan
 }
 
+fn split_css_trailing_embeds(
+    src: &str,
+    max_depth: usize,
+) -> Result<(&str, Vec<EmbedSpec>), CompileError> {
+    let bytes = src.as_bytes();
+    if !bytes.contains(&b'~') {
+        return Ok((src, Vec::new()));
+    }
+    let (mut i, mut bracket, mut paren, mut quote) = (0usize, 0usize, 0usize, 0u8);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'"' | b'\'' => quote = b,
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'~' if bracket == 0 && paren == 0 && looks_like_embed_start(bytes, i) => {
+                let embeds = scan_trailing_embeds(src, i, max_depth)?;
+                return Ok((src[..i].trim_end(), embeds));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok((src, Vec::new()))
+}
+
 /// Compiles a CSS Selectors Level 4 string with explicit [`CssOptions`] into a [`NavPlan`].
 pub fn compile_with_options(src: &str, opts: &CssOptions) -> Result<NavPlan, CompileError> {
-    let (body, suffix) = split_display_suffix(src)?;
+    let (sel_part, post_embeds) = split_css_trailing_embeds(src, opts.max_depth)?;
+    if sel_part.trim().is_empty() && !post_embeds.is_empty() {
+        let mut plan = css_plan(vec![NavOp::Root], opts);
+        plan.set_post_embeds(post_embeds);
+        return Ok(plan);
+    }
+    let (body, suffix) = split_display_suffix(sel_part)?;
     let mut p = Parser {
         src: body,
         bytes: body.as_bytes(),
@@ -98,6 +159,7 @@ pub fn compile_with_options(src: &str, opts: &CssOptions) -> Result<NavPlan, Com
         )
     };
     plan.display_suffix = suffix;
+    plan.set_post_embeds(post_embeds);
     Ok(plan)
 }
 

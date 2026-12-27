@@ -11,7 +11,7 @@ use std::time::Instant;
 use stury::engine::auto::{PegEngine, PegError, PegLimits, PegScratch};
 use stury::engine::nav::{DEFAULT_MAX_NAV_STEPS, NavOptions, eval_plan};
 use stury::formats::json as fjson;
-use stury::host::{ByteRead, ByteWrite, Executor, IoError, ReadAt};
+use stury::host::{ByteRead, ByteWrite, Executor, IoError, MonotonicClock, ReadAt};
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteError;
@@ -404,6 +404,44 @@ fn tape_default_xml_ns(tape: &TreeTape<'_>) -> Option<String> {
     None
 }
 
+fn map_embed_err(e: stury::ops::query::QueryError, ctx: impl std::fmt::Display) -> E {
+    if cancel::is_query_cancelled(&e) || cancel::is_cancelled() {
+        cancel::cancelled_error()
+    } else {
+        E::runtime(format!("stury: {ctx}: {e}"))
+    }
+}
+
+fn format_peg_no_match(nm: &str, raw: &[u8], line_no: Option<i64>, err: PegError) -> E {
+    match err {
+        PegError::NoMatch(d) => {
+            if let Some(ln) = line_no {
+                let base = usize::try_from(ln).unwrap_or(1).max(1);
+                E::parse_with_snippet_at_line(
+                    format!("stury: {nm}:{base}: peg parse error: {d}"),
+                    raw,
+                    d.offset,
+                    base,
+                )
+            } else {
+                E::parse_with_snippet(format!("stury: {nm}: peg parse error: {d}"), raw, d.offset)
+            }
+        }
+        other => E::runtime(format!("stury: {nm}: peg error: {other}")),
+    }
+}
+
+pub(super) fn cli_embed_cfg(o: &CliOptions) -> stury::engine::vm::JqRunConfig {
+    let mut cfg = stury::engine::vm::JqRunConfig::default();
+    if let Some(s) = o.max_steps {
+        cfg.max_steps = s;
+    }
+    if let Some(m) = o.max_memory {
+        cfg.max_mem_bytes = m;
+    }
+    cfg
+}
+
 pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let (q, _) = resolve_filter(o)?;
     let md = o.max_depth.unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH);
@@ -463,6 +501,14 @@ pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     };
     let (mut docs, mut total, mut tr) = (0u64, 0u64, None);
     let mut seen_default_xmlns: Option<String> = None;
+    let has_embeds = stury::engine::nav::plan_has_embeds(&plan);
+    let embed_eng = has_embeds.then(|| super::input::make_engine(o));
+    let embed_clock = has_embeds.then(MonotonicClock::new);
+    let embed_cfg = cli_embed_cfg(o);
+    let mut embed_hook = embed_eng
+        .as_ref()
+        .zip(embed_clock.as_ref())
+        .map(|(e, clk)| e.embed_hook(embed_cfg, Some(clk), Some(cancel::token())));
 
     let mut run_on_tape = |t: &TreeTape<'_>, fmt: F| -> Result<Option<RunExit>, E> {
         docs += 1;
@@ -472,6 +518,15 @@ pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             && seen_default_xmlns.is_none()
         {
             seen_default_xmlns = tape_default_xml_ns(t);
+        }
+        if let (Some(eng), Some(hook)) = (&embed_eng, embed_hook.as_mut()) {
+            let vals = eng
+                .eval_nav_on_tape_with_hook(t, &plan, &nopts, hook)
+                .map_err(|e| map_embed_err(e, format_args!("{} error", o.lang.name())))?;
+            return match nav_sink.emit_values(&vals, &mut out, &mut total, &mut tr) {
+                Ok(()) => Ok(None),
+                Err(e) => map_write_err(e).map(Some),
+            };
         }
         let nr = eval_plan(t, &plan, &nopts).map_err(E::rt)?;
         match write_nav_result(&nr, t, out_f, &wopts, &mut nav_sink, &mut out) {
@@ -620,8 +675,25 @@ pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     );
     let (out_f, wopts) = build_write_options(o);
     let mut peg_sink = SqValueSink::for_cli(o).map_err(E::use_err)?;
+    let has_embeds = peg.program().has_embeds();
+    let sql_post_idx = peg
+        .program()
+        .post_embeds
+        .iter()
+        .position(|&i| peg.program().embeds[i as usize].lang == "sql");
+    let total_post = peg.program().post_embeds.len();
+    let embed_eng = has_embeds.then(|| super::input::make_engine(o));
+    let embed_clock = has_embeds.then(MonotonicClock::new);
+    let embed_cfg = cli_embed_cfg(o);
+    let mut embed_hook = embed_eng
+        .as_ref()
+        .zip(embed_clock.as_ref())
+        .map(|(e, clk)| e.embed_hook(embed_cfg, Some(clk), Some(cancel::token())));
+    let mut sql_acc: Vec<ScalarValue> = Vec::new();
+    let mut saw_raw_sql = false;
     let (mut lines, mut em, mut tr) = (0u64, 0u64, None);
-    let can_parallel_json = !o.unbuffered
+    let can_parallel_json = !has_embeds
+        && !o.unbuffered
         && o.threads != Some(1)
         && matches!(out_f, F::Json | F::Ndjson)
         && matches!(
@@ -667,6 +739,24 @@ pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             }
             if let Some(ex) = for_each_line_reused(src, false, eff.max_memory, |ln, line| {
                 lines += 1;
+                if let (Some(eng), Some(hook)) = (&embed_eng, embed_hook.as_mut()) {
+                    let range = 0..sql_post_idx.unwrap_or(total_post);
+                    let res = eng
+                        .eval_peg_bytes_diag_with_hook(&peg, line, &lim, &mut sc, range, true, hook)
+                        .map_err(|e| map_embed_err(e, format_args!("{nm}:{ln}: peg error")))?;
+                    return match res {
+                        Ok(vals) if sql_post_idx.is_some() => {
+                            saw_raw_sql = true;
+                            sql_acc.extend(vals);
+                            Ok(None)
+                        }
+                        Ok(vals) => peg_sink
+                            .emit_values(&vals, &mut out, &mut em, &mut tr)
+                            .map(|()| None)
+                            .or_else(|e| map_write_err(e).map(Some)),
+                        Err(pe) => Err(format_peg_no_match(&nm, line, Some(ln), pe)),
+                    };
+                }
                 peg_parse_and_emit(
                     &peg,
                     &lim,
@@ -687,6 +777,28 @@ pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             let raw = src.read_all_bounded(eff.max_memory)?;
             lines += raw.iter().filter(|&&b| b == b'\n').count() as u64
                 + u64::from(!raw.is_empty() && !raw.ends_with(b"\n"));
+            if let (Some(eng), Some(hook)) = (&embed_eng, embed_hook.as_mut()) {
+                let res = eng
+                    .eval_peg_bytes_diag_with_hook(
+                        &peg,
+                        &raw,
+                        &lim,
+                        &mut sc,
+                        0..total_post,
+                        true,
+                        hook,
+                    )
+                    .map_err(|e| map_embed_err(e, format_args!("{nm}: peg error")))?;
+                match res {
+                    Ok(vals) => {
+                        if let Err(e) = peg_sink.emit_values(&vals, &mut out, &mut em, &mut tr) {
+                            return map_write_err(e);
+                        }
+                        continue;
+                    }
+                    Err(pe) => return Err(format_peg_no_match(&nm, &raw, None, pe)),
+                }
+            }
             if let Some(ex) = peg_parse_and_emit(
                 &peg,
                 &lim,
@@ -702,6 +814,17 @@ pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             )? {
                 return Ok(ex);
             }
+        }
+    }
+    if saw_raw_sql
+        && let (Some(start), Some(eng), Some(hook)) =
+            (sql_post_idx, &embed_eng, embed_hook.as_mut())
+    {
+        let vals = eng
+            .eval_peg_post_embeds_with_hook(&peg, start, sql_acc, hook)
+            .map_err(|e| map_embed_err(e, "peg error"))?;
+        if let Err(e) = peg_sink.emit_values(&vals, &mut out, &mut em, &mut tr) {
+            return map_write_err(e);
         }
     }
     if let Err(e) = peg_sink.finish(&mut out) {
@@ -762,24 +885,7 @@ fn peg_parse_and_emit(
             }
             Ok(None)
         }
-        Err(PegError::NoMatch(d)) => {
-            if let Some(ln) = line_no {
-                let base = usize::try_from(ln).unwrap_or(1).max(1);
-                Err(E::parse_with_snippet_at_line(
-                    format!("stury: {nm}:{base}: peg parse error: {d}"),
-                    raw,
-                    d.offset,
-                    base,
-                ))
-            } else {
-                Err(E::parse_with_snippet(
-                    format!("stury: {nm}: peg parse error: {d}"),
-                    raw,
-                    d.offset,
-                ))
-            }
-        }
-        Err(e) => Err(E::runtime(format!("stury: {nm}: peg error: {e}"))),
+        Err(e) => Err(format_peg_no_match(nm, raw, line_no, e)),
     }
 }
 

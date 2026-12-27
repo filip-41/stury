@@ -1366,9 +1366,22 @@ impl QueryEngine {
         input: &ScalarValue,
         cfg: JqRunConfig,
     ) -> JqQueryResult {
+        self.eval_jq_scalar_with_runtime(compiled, input, cfg, None, None)
+    }
+
+    /// Evaluates a compiled jq query against a single [`ScalarValue`] input with explicit
+    /// clock/cancellation hooks and full cross-language embed support.
+    pub fn eval_jq_scalar_with_runtime(
+        &self,
+        compiled: &CompiledJq,
+        input: &ScalarValue,
+        cfg: JqRunConfig,
+        clock: Option<&dyn Clock>,
+        cancel: Option<&dyn CancelToken>,
+    ) -> JqQueryResult {
         let mut store = VmStore::new(b"");
         let in_h = store.from_scalar(input);
-        self.eval_jq_handle(&compiled.program, in_h, &mut store, cfg, None, None)
+        self.eval_jq_handle(&compiled.program, in_h, &mut store, cfg, clock, cancel)
     }
 
     /// Evaluates a jq filter string directly against raw JSON bytes using a zero-copy [`crate::model::TreeTape`].
