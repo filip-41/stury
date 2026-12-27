@@ -17,12 +17,13 @@ use core::cmp::Ordering;
 
 use crate::host::ByteWrite;
 use crate::model::columnar::encoding::{
-    MAX_BOUND_PREFIX, bit_width_u32, encode_rle_hybrid, truncate_max_stack, truncate_min,
-    write_uleb128, write_zigzag_i64,
+    MAX_BOUND_PREFIX, bit_width_u32, encode_rle_hybrid, encode_rle_hybrid_u8, truncate_max_stack,
+    truncate_min, write_uleb128, write_zigzag_i64,
 };
 use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VectorBatch, frame_variant_into,
+    BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, TimeUnit,
+    ValidityBitmap, VectorBatch, frame_variant_into,
 };
 use crate::model::facts::FactMask;
 use crate::model::format::FormatId;
@@ -475,14 +476,677 @@ fn compute_page_stats(
             }
             st.set(lo, hi);
         }
+        ColBuffer::VarDict(vd) => {
+            let is_utf8 = kind == ColKind::Utf8;
+            let mut smax = [0u8; MAX_BOUND_PREFIX];
+            for &code in &vd.indices[start..start + n_valid] {
+                let ent = &vd.entries[code as usize];
+                let raw =
+                    &vd.plain_bytes[ent.off as usize + 4..ent.off as usize + 4 + ent.len as usize];
+                if raw.len() <= MAX_STAT_BYTES {
+                    st.update(kind, raw, raw);
+                } else if let Some((hi_len, _)) = truncate_max_stack(raw, is_utf8, &mut smax) {
+                    let (lo, _) = truncate_min(raw, is_utf8);
+                    st.update(kind, lo, &smax[..hi_len]);
+                } else {
+                    (st.min, st.max, st.bounds_invalid) = (None, None, true);
+                    break;
+                }
+            }
+        }
     }
     st
+}
+
+const DICT_PROBE_ROWS: usize = 256;
+const DICT_FIB: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[inline(always)]
+fn ld8_le(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b.try_into().unwrap())
+}
+
+#[inline(always)]
+fn hash_inline_view(w0: u64, w1: u64) -> usize {
+    (((w0.rotate_left(32) ^ w0 ^ w1.rotate_left(17)).wrapping_mul(DICT_FIB)) >> 32) as usize
+}
+
+#[inline(always)]
+fn hash_outline16(len: usize, w0: u64, w1: u64) -> usize {
+    (((w0 ^ w1.rotate_left(17) ^ (len as u64)).wrapping_mul(DICT_FIB)) >> 32) as usize
+}
+
+#[inline(always)]
+fn hash_outline_long(len: usize, w0: u64, w1: u64, mid: u64) -> usize {
+    (((w0 ^ w1.rotate_left(17) ^ mid.rotate_left(33) ^ (len as u64)).wrapping_mul(DICT_FIB)) >> 32)
+        as usize
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+struct DictSlot {
+    w0: u64,
+    w1: u64,
+    len: u32,
+    code: u32,
+    off: u32,
+    _pad: u32,
+}
+
+impl DictSlot {
+    const EMPTY: Self = Self {
+        w0: u64::MAX,
+        w1: 0,
+        len: u32::MAX,
+        code: u32::MAX,
+        off: 0,
+        _pad: 0,
+    };
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VarDictEntry {
+    len: u32,
+    off: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VarDictBuilder {
+    slots: Vec<DictSlot>,
+    entries: Vec<VarDictEntry>,
+    plain_bytes: Vec<u8>,
+    indices: Vec<u32>,
+}
+
+#[cold]
+fn vd_rehash(slots: &mut Vec<DictSlot>, plain_bytes: &[u8]) {
+    let old = core::mem::take(slots);
+    let nc = old.len() * 2;
+    slots.resize(nc, DictSlot::EMPTY);
+    let mask = nc - 1;
+    for s in old {
+        if s.code == u32::MAX {
+            continue;
+        }
+        let len = s.len as usize;
+        let h = if len <= 12 {
+            hash_inline_view(s.w0, s.w1)
+        } else if len <= 16 {
+            hash_outline16(len, s.w0, s.w1)
+        } else {
+            let b = &plain_bytes[s.off as usize + 4..s.off as usize + 4 + len];
+            let mid = ld8_le(&b[(len >> 1) - 4..(len >> 1) + 4]);
+            hash_outline_long(len, s.w0, s.w1, mid)
+        };
+        let mut q = h & mask;
+        while slots[q].code != u32::MAX {
+            q = (q + 1) & mask;
+        }
+        slots[q] = s;
+    }
+}
+
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn vd_insert_inline_miss(
+    slots: &mut Vec<DictSlot>,
+    entries: &mut Vec<VarDictEntry>,
+    plain_bytes: &mut Vec<u8>,
+    slot: usize,
+    len: usize,
+    w0: u64,
+    w1: u64,
+    cur_count: usize,
+) -> Option<u32> {
+    let c = entries.len();
+    let next_bytes = plain_bytes.len() + 4 + len;
+    if c >= MAX_DICT_ENTRIES
+        || next_bytes > MAX_DICT_BYTES
+        || (cur_count >= 1024 && c * 4 > (cur_count + 1) * 3)
+    {
+        return None;
+    }
+    let off = plain_bytes.len() as u32;
+    let mut tmp = [0u8; 16];
+    tmp[..8].copy_from_slice(&w0.to_le_bytes());
+    tmp[8..16].copy_from_slice(&w1.to_le_bytes());
+    plain_bytes.extend_from_slice(&tmp[..4 + len]);
+    entries.push(VarDictEntry {
+        len: len as u32,
+        off,
+    });
+    slots[slot] = DictSlot {
+        w0,
+        w1,
+        len: len as u32,
+        code: c as u32,
+        off,
+        _pad: 0,
+    };
+    if entries.len() * 2 >= slots.len() {
+        vd_rehash(slots, plain_bytes);
+    }
+    Some(c as u32)
+}
+
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn vd_insert_outline_miss(
+    slots: &mut Vec<DictSlot>,
+    entries: &mut Vec<VarDictEntry>,
+    plain_bytes: &mut Vec<u8>,
+    slot: usize,
+    b: &[u8],
+    w0: u64,
+    w1: u64,
+    cur_count: usize,
+) -> Option<u32> {
+    let len = b.len();
+    let c = entries.len();
+    let next_bytes = plain_bytes.len().saturating_add(4).saturating_add(len);
+    if c >= MAX_DICT_ENTRIES
+        || next_bytes > MAX_DICT_BYTES
+        || (cur_count >= 1024 && c * 4 > (cur_count + 1) * 3)
+    {
+        return None;
+    }
+    let off = plain_bytes.len() as u32;
+    plain_bytes.extend_from_slice(&(len as u32).to_le_bytes());
+    plain_bytes.extend_from_slice(b);
+    entries.push(VarDictEntry {
+        len: len as u32,
+        off,
+    });
+    slots[slot] = DictSlot {
+        w0,
+        w1,
+        len: len as u32,
+        code: c as u32,
+        off,
+        _pad: 0,
+    };
+    if entries.len() * 2 >= slots.len() {
+        vd_rehash(slots, plain_bytes);
+    }
+    Some(c as u32)
+}
+
+impl VarDictBuilder {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.entries.clear();
+        self.plain_bytes.clear();
+        self.indices.clear();
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.plain_bytes.len()
+            + self.indices.len() * 4
+            + self.entries.len() * core::mem::size_of::<VarDictEntry>()
+            + self.slots.len() * core::mem::size_of::<DictSlot>()
+    }
+
+    #[inline]
+    fn ensure_slots(&mut self) {
+        if self.slots.is_empty() {
+            self.slots.resize(64, DictSlot::EMPTY);
+        }
+    }
+
+    #[inline]
+    fn probe_check(&self) -> bool {
+        !(self.indices.len() == DICT_PROBE_ROWS && self.entries.len() * 4 > DICT_PROBE_ROWS * 3)
+    }
+
+    fn insert_bytes(&mut self, b: &[u8]) -> bool {
+        if !self.probe_check() {
+            return false;
+        }
+        self.ensure_slots();
+        let cur = self.indices.len();
+        let mask = self.slots.len() - 1;
+        let code = if let Some(inl) = StringView::try_new_inline(b) {
+            let (w0, w1) = inl.words_u64();
+            let len = b.len() as u32;
+            let mut p = hash_inline_view(w0, w1) & mask;
+            loop {
+                let s = self.slots[p];
+                if s.len == len && s.w0 == w0 && s.w1 == w1 {
+                    break s.code;
+                }
+                if s.code == u32::MAX {
+                    let Some(c) = vd_insert_inline_miss(
+                        &mut self.slots,
+                        &mut self.entries,
+                        &mut self.plain_bytes,
+                        p,
+                        b.len(),
+                        w0,
+                        w1,
+                        cur,
+                    ) else {
+                        return false;
+                    };
+                    break c;
+                }
+                p = (p + 1) & mask;
+            }
+        } else {
+            let len = b.len();
+            let w0 = ld8_le(&b[..8]);
+            let w1 = ld8_le(&b[len - 8..]);
+            let h = if len <= 16 {
+                hash_outline16(len, w0, w1)
+            } else {
+                hash_outline_long(len, w0, w1, ld8_le(&b[(len >> 1) - 4..(len >> 1) + 4]))
+            };
+            let mut p = h & mask;
+            loop {
+                let s = self.slots[p];
+                if s.len == len as u32
+                    && s.w0 == w0
+                    && s.w1 == w1
+                    && (len <= 16
+                        || &self.plain_bytes[s.off as usize + 4..s.off as usize + 4 + len] == b)
+                {
+                    break s.code;
+                }
+                if s.code == u32::MAX {
+                    let Some(c) = vd_insert_outline_miss(
+                        &mut self.slots,
+                        &mut self.entries,
+                        &mut self.plain_bytes,
+                        p,
+                        b,
+                        w0,
+                        w1,
+                        cur,
+                    ) else {
+                        return false;
+                    };
+                    break c;
+                }
+                p = (p + 1) & mask;
+            }
+        };
+        self.indices.push(code);
+        true
+    }
+
+    /// Inserts a contiguous slice of `StringView`s using single-load inline-key `DictSlot`s
+    /// (zero secondary `entries` lookup and zero per-element `Vec::push` on cache hits).
+    fn insert_views_chunk(
+        &mut self,
+        views: &[StringView],
+        bufs: &[BufferBacking<'_>],
+        b0: Option<&[u8]>,
+    ) -> usize {
+        let count = views.len();
+        if count == 0 {
+            return 0;
+        }
+        let base = self.indices.len();
+        self.indices.resize(base + count, 0);
+        let dst = &mut self.indices[base..base + count];
+        let mut slots = self.slots.as_slice();
+        assert!(!slots.is_empty());
+        let mut mask = slots.len() - 1;
+        macro_rules! probe_inline {
+            ($w0:expr, $w1:expr, $len:expr, $cur:expr, $on_abort:expr) => {{
+                let mut p = hash_inline_view($w0, $w1) & mask;
+                loop {
+                    let s = slots[p];
+                    if s.len == $len && s.w0 == $w0 && s.w1 == $w1 {
+                        break s.code;
+                    }
+                    if s.code == u32::MAX {
+                        let Some(c) = vd_insert_inline_miss(
+                            &mut self.slots,
+                            &mut self.entries,
+                            &mut self.plain_bytes,
+                            p,
+                            $len as usize,
+                            $w0,
+                            $w1,
+                            $cur,
+                        ) else {
+                            return $on_abort;
+                        };
+                        slots = self.slots.as_slice();
+                        mask = slots.len() - 1;
+                        break c;
+                    }
+                    p = (p + 1) & mask;
+                }
+            }};
+        }
+        if bufs.is_empty() {
+            for (k, (&v, out)) in views.iter().zip(dst.iter_mut()).enumerate() {
+                let (w0, w1) = v.words_u64();
+                let len = w0 as u32;
+                debug_assert!(len <= 12);
+                *out = probe_inline!(w0, w1, len, base + k, {
+                    self.indices.truncate(base + k);
+                    k
+                });
+            }
+            return count;
+        }
+        for (k, (&v, out)) in views.iter().zip(dst.iter_mut()).enumerate() {
+            let (w0, w1) = v.words_u64();
+            let len = w0 as u32;
+            *out = if len <= 12 {
+                probe_inline!(w0, w1, len, base + k, {
+                    self.indices.truncate(base + k);
+                    k
+                })
+            } else {
+                let len_u = len as usize;
+                let b = match b0 {
+                    Some(raw) => {
+                        let off = (w1 >> 32) as usize;
+                        &raw[off..off + len_u]
+                    }
+                    None => v.as_bytes(bufs),
+                };
+                let ow0 = ld8_le(&b[..8]);
+                let ow1 = ld8_le(&b[len_u - 8..]);
+                let h = if len_u <= 16 {
+                    hash_outline16(len_u, ow0, ow1)
+                } else {
+                    hash_outline_long(
+                        len_u,
+                        ow0,
+                        ow1,
+                        ld8_le(&b[(len_u >> 1) - 4..(len_u >> 1) + 4]),
+                    )
+                };
+                let mut p = h & mask;
+                loop {
+                    let s = slots[p];
+                    if s.len == len
+                        && s.w0 == ow0
+                        && s.w1 == ow1
+                        && (len_u <= 16
+                            || &self.plain_bytes[s.off as usize + 4..s.off as usize + 4 + len_u]
+                                == b)
+                    {
+                        break s.code;
+                    }
+                    if s.code == u32::MAX {
+                        let Some(c) = vd_insert_outline_miss(
+                            &mut self.slots,
+                            &mut self.entries,
+                            &mut self.plain_bytes,
+                            p,
+                            b,
+                            ow0,
+                            ow1,
+                            base + k,
+                        ) else {
+                            self.indices.truncate(base + k);
+                            return k;
+                        };
+                        slots = self.slots.as_slice();
+                        mask = slots.len() - 1;
+                        break c;
+                    }
+                    p = (p + 1) & mask;
+                }
+            };
+        }
+        count
+    }
+
+    /// Inserts contiguous `StringView`s into the dictionary, returning the number of views
+    /// successfully inserted (equals `views.len()` unless dictionary encoding was abandoned).
+    fn insert_views(&mut self, views: &[StringView], bufs: &[BufferBacking<'_>]) -> usize {
+        if views.is_empty() {
+            return 0;
+        }
+        self.ensure_slots();
+        let b0 = (bufs.len() == 1).then(|| bufs[0].as_slice());
+        let mut idx = 0usize;
+        if self.indices.len() < DICT_PROBE_ROWS {
+            let pre = (DICT_PROBE_ROWS - self.indices.len()).min(views.len());
+            let done = self.insert_views_chunk(&views[..pre], bufs, b0);
+            idx += done;
+            if done < pre || idx == views.len() {
+                return idx;
+            }
+        }
+        if !self.probe_check() {
+            return idx;
+        }
+        idx + self.insert_views_chunk(&views[idx..], bufs, b0)
+    }
+
+    fn insert_views_masked_chunk(
+        &mut self,
+        views: &[StringView],
+        bufs: &[BufferBacking<'_>],
+        b0: Option<&[u8]>,
+        defs: &[u8],
+        valid_def: u8,
+        valid_count: usize,
+    ) -> usize {
+        if valid_count == 0 {
+            return views.len();
+        }
+        let base = self.indices.len();
+        self.indices.resize(base + valid_count, 0);
+        let dst = &mut self.indices[base..base + valid_count];
+        let mut slots = self.slots.as_slice();
+        assert!(!slots.is_empty());
+        let mut mask = slots.len() - 1;
+        let mut out_k = 0usize;
+        for (i, (&v, &d)) in views.iter().zip(defs).enumerate() {
+            if d != valid_def {
+                continue;
+            }
+            let (w0, w1) = v.words_u64();
+            let len = w0 as u32;
+            let code = if len <= 12 {
+                let mut p = hash_inline_view(w0, w1) & mask;
+                loop {
+                    let s = slots[p];
+                    if s.len == len && s.w0 == w0 && s.w1 == w1 {
+                        break s.code;
+                    }
+                    if s.code == u32::MAX {
+                        let Some(c) = vd_insert_inline_miss(
+                            &mut self.slots,
+                            &mut self.entries,
+                            &mut self.plain_bytes,
+                            p,
+                            len as usize,
+                            w0,
+                            w1,
+                            base + out_k,
+                        ) else {
+                            self.indices.truncate(base + out_k);
+                            return i;
+                        };
+                        slots = self.slots.as_slice();
+                        mask = slots.len() - 1;
+                        break c;
+                    }
+                    p = (p + 1) & mask;
+                }
+            } else {
+                let len_u = len as usize;
+                let b = match b0 {
+                    Some(raw) => {
+                        let off = (w1 >> 32) as usize;
+                        &raw[off..off + len_u]
+                    }
+                    None => v.as_bytes(bufs),
+                };
+                let ow0 = ld8_le(&b[..8]);
+                let ow1 = ld8_le(&b[len_u - 8..]);
+                let h = if len_u <= 16 {
+                    hash_outline16(len_u, ow0, ow1)
+                } else {
+                    hash_outline_long(
+                        len_u,
+                        ow0,
+                        ow1,
+                        ld8_le(&b[(len_u >> 1) - 4..(len_u >> 1) + 4]),
+                    )
+                };
+                let mut p = h & mask;
+                loop {
+                    let s = slots[p];
+                    if s.len == len
+                        && s.w0 == ow0
+                        && s.w1 == ow1
+                        && (len_u <= 16
+                            || &self.plain_bytes[s.off as usize + 4..s.off as usize + 4 + len_u]
+                                == b)
+                    {
+                        break s.code;
+                    }
+                    if s.code == u32::MAX {
+                        let Some(c) = vd_insert_outline_miss(
+                            &mut self.slots,
+                            &mut self.entries,
+                            &mut self.plain_bytes,
+                            p,
+                            b,
+                            ow0,
+                            ow1,
+                            base + out_k,
+                        ) else {
+                            self.indices.truncate(base + out_k);
+                            return i;
+                        };
+                        slots = self.slots.as_slice();
+                        mask = slots.len() - 1;
+                        break c;
+                    }
+                    p = (p + 1) & mask;
+                }
+            };
+            dst[out_k] = code;
+            out_k += 1;
+        }
+        views.len()
+    }
+
+    /// Inserts valid `StringView`s where `defs[i] == valid_def`, returning the index in `views`
+    /// where processing stopped (`views.len()` if all succeeded, or the index of the view that
+    /// triggered dictionary abandonment).
+    fn insert_views_masked(
+        &mut self,
+        views: &[StringView],
+        bufs: &[BufferBacking<'_>],
+        defs: &[u8],
+        valid_def: u8,
+        valid_count: usize,
+    ) -> usize {
+        if valid_count == 0 {
+            return views.len();
+        }
+        self.ensure_slots();
+        let b0 = (bufs.len() == 1).then(|| bufs[0].as_slice());
+        let mut start_i = 0usize;
+        let mut rem_valid = valid_count;
+        if self.indices.len() < DICT_PROBE_ROWS {
+            let need = DICT_PROBE_ROWS - self.indices.len();
+            if rem_valid <= need {
+                return self.insert_views_masked_chunk(views, bufs, b0, defs, valid_def, rem_valid);
+            }
+            let (mut seen, mut split) = (0usize, 0usize);
+            while seen < need {
+                if defs[split] == valid_def {
+                    seen += 1;
+                }
+                split += 1;
+            }
+            let stop = self.insert_views_masked_chunk(
+                &views[..split],
+                bufs,
+                b0,
+                &defs[..split],
+                valid_def,
+                need,
+            );
+            if stop < split {
+                return stop;
+            }
+            start_i = split;
+            rem_valid -= need;
+        }
+        if !self.probe_check() {
+            // Find the first valid row at or after `start_i` as the abandonment index.
+            while start_i < views.len() && defs[start_i] != valid_def {
+                start_i += 1;
+            }
+            return start_i;
+        }
+        let stop = self.insert_views_masked_chunk(
+            &views[start_i..],
+            bufs,
+            b0,
+            &defs[start_i..],
+            valid_def,
+            rem_valid,
+        );
+        start_i + stop
+    }
+
+    fn materialize_to_varbytes(&self) -> Result<ColBuffer, WriteError> {
+        let mut total_bytes = 0usize;
+        for &code in &self.indices {
+            let add = 4 + self.entries[code as usize].len as usize;
+            total_bytes = total_bytes
+                .checked_add(add)
+                .ok_or(WriteError::UnsupportedValue("row group exceeds 4 GiB"))?;
+        }
+        u32::try_from(total_bytes)
+            .map_err(|_| WriteError::UnsupportedValue("row group exceeds 4 GiB"))?;
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut offsets = Vec::with_capacity(self.indices.len() + 1);
+        offsets.push(0u32);
+        for &code in &self.indices {
+            let e = &self.entries[code as usize];
+            let s = e.off as usize;
+            let len = 4 + e.len as usize;
+            data.extend_from_slice(&self.plain_bytes[s..s + len]);
+            offsets.push(data.len() as u32);
+        }
+        Ok(ColBuffer::VarBytes { data, offsets })
+    }
+
+    fn build_var_rank(&self) -> Option<VarRank> {
+        let n = self.entries.len();
+        if n == 0 || self.entries.iter().any(|e| e.len as usize > MAX_STAT_BYTES) {
+            return None;
+        }
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let (ea, eb) = (&self.entries[a as usize], &self.entries[b as usize]);
+            let sa = ea.off as usize + 4;
+            let sb = eb.off as usize + 4;
+            self.plain_bytes[sa..sa + ea.len as usize]
+                .cmp(&self.plain_bytes[sb..sb + eb.len as usize])
+        });
+        let mut rank = vec![0u32; n];
+        let mut by_rank = Vec::with_capacity(n);
+        for (r, &c) in order.iter().enumerate() {
+            rank[c as usize] = r as u32;
+            let e = &self.entries[c as usize];
+            by_rank.push((e.off + 4, e.off + 4 + e.len));
+        }
+        Some((rank, by_rank))
+    }
 }
 
 #[derive(Debug, Clone)]
 enum ColBuffer {
     Fixed { width: usize, data: Vec<u8> },
     VarBytes { data: Vec<u8>, offsets: Vec<u32> },
+    VarDict(VarDictBuilder),
 }
 
 #[inline]
@@ -498,6 +1162,205 @@ fn cf<T: Copy, const N: usize>(dst: &mut Vec<u8>, src: &[T], conv: impl Fn(T) ->
     }
 }
 
+#[inline]
+fn cf_masked<T: Copy, const N: usize>(
+    dst: &mut Vec<u8>,
+    src: &[T],
+    defs: &[u8],
+    valid_def: u8,
+    valid_count: usize,
+    conv: impl Fn(T) -> [u8; N],
+) {
+    dst.reserve(valid_count * N);
+    let mut tmp = [0u8; 512];
+    let mut pos = 0usize;
+    let limit = (512 / N) * N;
+    for (&x, &d) in src.iter().zip(defs) {
+        if d == valid_def {
+            tmp[pos..pos + N].copy_from_slice(&conv(x));
+            pos += N;
+            if pos == limit {
+                dst.extend_from_slice(&tmp[..pos]);
+                pos = 0;
+            }
+        }
+    }
+    if pos > 0 {
+        dst.extend_from_slice(&tmp[..pos]);
+    }
+}
+
+#[inline(always)]
+fn stage_view(
+    v: StringView,
+    bufs: &[BufferBacking<'_>],
+    b0: Option<&[u8]>,
+    stage: &mut [u8; 1024],
+    sp: &mut usize,
+    data: &mut Vec<u8>,
+) {
+    let len = v.len();
+    if v.is_inline() {
+        if *sp + 16 > stage.len() {
+            data.extend_from_slice(&stage[..*sp]);
+            *sp = 0;
+        }
+        let (lo, hi) = v.words_u64();
+        stage[*sp..*sp + 8].copy_from_slice(&lo.to_le_bytes());
+        stage[*sp + 8..*sp + 16].copy_from_slice(&hi.to_le_bytes());
+        *sp += 4 + len;
+    } else if let Some(raw) = b0
+        && len <= 16
+        && let Some(off) = v.offset()
+        && (off as usize) + 16 <= raw.len()
+    {
+        if *sp + 20 > stage.len() {
+            data.extend_from_slice(&stage[..*sp]);
+            *sp = 0;
+        }
+        let o = off as usize;
+        stage[*sp..*sp + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        stage[*sp + 4..*sp + 20].copy_from_slice(&raw[o..o + 16]);
+        *sp += 4 + len;
+    } else {
+        let b = v.as_bytes(bufs);
+        if *sp + 4 + len <= stage.len() {
+            stage[*sp..*sp + 4].copy_from_slice(&(len as u32).to_le_bytes());
+            stage[*sp + 4..*sp + 4 + len].copy_from_slice(b);
+            *sp += 4 + len;
+        } else {
+            if *sp > 0 {
+                data.extend_from_slice(&stage[..*sp]);
+                *sp = 0;
+            }
+            data.extend_from_slice(&(len as u32).to_le_bytes());
+            data.extend_from_slice(b);
+        }
+    }
+}
+
+fn append_views_to_varbytes(
+    data: &mut Vec<u8>,
+    offsets: &mut Vec<u32>,
+    sl: &[StringView],
+    bufs: &[BufferBacking<'_>],
+) -> Result<(), WriteError> {
+    if sl.is_empty() {
+        return Ok(());
+    }
+    let add = sl
+        .iter()
+        .try_fold(0usize, |acc, v| {
+            v.len().checked_add(4).and_then(|n| acc.checked_add(n))
+        })
+        .and_then(|a| data.len().checked_add(a))
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|n| n as usize - data.len())
+        .ok_or(WriteError::UnsupportedValue("row group exceeds 4 GiB"))?;
+    data.reserve(add);
+    let mut cur = data.len() as u32;
+    offsets.extend(sl.iter().map(|v| {
+        cur += 4 + v.len() as u32;
+        cur
+    }));
+    let b0 = (bufs.len() == 1).then(|| bufs[0].as_slice());
+    let mut stage = [0u8; 1024];
+    let mut sp = 0usize;
+    for &v in sl {
+        stage_view(v, bufs, b0, &mut stage, &mut sp, data);
+    }
+    if sp > 0 {
+        data.extend_from_slice(&stage[..sp]);
+    }
+    Ok(())
+}
+
+fn append_views_to_varbytes_masked(
+    data: &mut Vec<u8>,
+    offsets: &mut Vec<u32>,
+    sl: &[StringView],
+    bufs: &[BufferBacking<'_>],
+    defs: &[u8],
+    valid_def: u8,
+) -> Result<(), WriteError> {
+    let mut add = 0usize;
+    let mut n_valid = 0usize;
+    for (&v, &d) in sl.iter().zip(defs) {
+        if d == valid_def {
+            add = v
+                .len()
+                .checked_add(4)
+                .and_then(|n| add.checked_add(n))
+                .ok_or(WriteError::UnsupportedValue("row group exceeds 4 GiB"))?;
+            n_valid += 1;
+        }
+    }
+    if n_valid == 0 {
+        return Ok(());
+    }
+    data.len()
+        .checked_add(add)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(WriteError::UnsupportedValue("row group exceeds 4 GiB"))?;
+    data.reserve(add);
+    offsets.reserve(n_valid);
+    let mut cur = data.len() as u32;
+    let b0 = (bufs.len() == 1).then(|| bufs[0].as_slice());
+    let mut stage = [0u8; 1024];
+    let mut sp = 0usize;
+    for (&v, &d) in sl.iter().zip(defs) {
+        if d != valid_def {
+            continue;
+        }
+        cur += 4 + v.len() as u32;
+        offsets.push(cur);
+        stage_view(v, bufs, b0, &mut stage, &mut sp, data);
+    }
+    if sp > 0 {
+        data.extend_from_slice(&stage[..sp]);
+    }
+    Ok(())
+}
+
+enum RepInput<'a> {
+    Zero,
+    Slice(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl<'a> RepInput<'a> {
+    #[inline]
+    fn as_deref(&self) -> Option<&[u8]> {
+        match self {
+            Self::Zero => None,
+            Self::Slice(s) => Some(s),
+            Self::Owned(v) => Some(v.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn append_into(self, reps: &mut Option<Vec<u8>>, existing_len: usize, count: usize) {
+        match self {
+            Self::Zero => {
+                reps.get_or_insert_with(|| vec![0u8; existing_len])
+                    .resize(existing_len + count, 0);
+            }
+            Self::Slice(r) => {
+                reps.get_or_insert_with(|| vec![0u8; existing_len])
+                    .extend_from_slice(r);
+            }
+            Self::Owned(v) => {
+                if reps.is_none() && existing_len == 0 {
+                    *reps = Some(v);
+                } else {
+                    reps.get_or_insert_with(|| vec![0u8; existing_len])
+                        .extend_from_slice(&v);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ColAccumulator {
     name: String,
@@ -506,6 +1369,7 @@ struct ColAccumulator {
     max_def: u8,
     max_rep: u8,
     required: bool,
+    dict_enabled: bool,
     len: usize,
     def_levels: Option<Vec<u8>>, // None => all `len` values have def == `max_def` (valid).
     rep_levels: Option<Vec<u8>>, // None => `max_rep == 0` (all 0s).
@@ -513,9 +1377,9 @@ struct ColAccumulator {
 }
 
 impl ColAccumulator {
-    fn new(name: String, kind: ColKind) -> Self {
+    fn new(name: String, kind: ColKind, dict_enabled: bool) -> Self {
         let path = vec![name.clone()];
-        Self::new_nested(name, path, kind, 1, 0, false)
+        Self::new_nested(name, path, kind, 1, 0, false, dict_enabled)
     }
 
     fn new_nested(
@@ -525,12 +1389,19 @@ impl ColAccumulator {
         max_def: u8,
         max_rep: u8,
         required: bool,
+        dict_enabled: bool,
     ) -> Self {
         let values = match kind.physical() {
-            PhysicalType::ByteArray => ColBuffer::VarBytes {
-                data: Vec::new(),
-                offsets: vec![0],
-            },
+            PhysicalType::ByteArray => {
+                if dict_enabled && matches!(kind, ColKind::Utf8 | ColKind::Binary) {
+                    ColBuffer::VarDict(VarDictBuilder::default())
+                } else {
+                    ColBuffer::VarBytes {
+                        data: Vec::new(),
+                        offsets: vec![0],
+                    }
+                }
+            }
             p => ColBuffer::Fixed {
                 width: match p {
                     PhysicalType::Boolean => 1,
@@ -548,6 +1419,7 @@ impl ColAccumulator {
             max_def,
             max_rep,
             required,
+            dict_enabled,
             len: 0,
             def_levels: None,
             rep_levels: None,
@@ -559,9 +1431,14 @@ impl ColAccumulator {
         (self.len, self.def_levels, self.rep_levels) = (0, None, None);
         match &mut self.values {
             ColBuffer::Fixed { data, .. } => data.clear(),
+            ColBuffer::VarDict(vd) => vd.clear(),
             ColBuffer::VarBytes { data, offsets } => {
-                data.clear();
-                offsets.truncate(1);
+                if self.dict_enabled && matches!(self.kind, ColKind::Utf8 | ColKind::Binary) {
+                    self.values = ColBuffer::VarDict(VarDictBuilder::default());
+                } else {
+                    data.clear();
+                    offsets.truncate(1);
+                }
             }
         }
     }
@@ -572,6 +1449,7 @@ impl ColAccumulator {
             + match &self.values {
                 ColBuffer::Fixed { data, .. } => data.len(),
                 ColBuffer::VarBytes { data, offsets } => data.len() + offsets.len() * 4,
+                ColBuffer::VarDict(vd) => vd.approx_bytes(),
             }
     }
 
@@ -614,6 +1492,14 @@ impl ColAccumulator {
     }
 
     #[inline]
+    fn push_valid_meta(&mut self, nested: Option<(u8, u8)>) {
+        match nested {
+            None => self.push_valid_n(1),
+            Some((_, rep)) => self.push_nested_valid_meta(rep),
+        }
+    }
+
+    #[inline]
     fn push_valid_n(&mut self, n: usize) {
         if let Some(d) = &mut self.def_levels {
             d.resize(d.len() + n, self.max_def);
@@ -622,6 +1508,12 @@ impl ColAccumulator {
     }
 
     fn push_raw_bytes(&mut self, b: &[u8]) -> Result<(), WriteError> {
+        if let ColBuffer::VarDict(vd) = &mut self.values {
+            if vd.insert_bytes(b) {
+                return Ok(());
+            }
+            self.values = vd.materialize_to_varbytes()?;
+        }
         let ColBuffer::VarBytes { data, offsets } = &mut self.values else {
             return Err(MISMATCH);
         };
@@ -643,6 +1535,338 @@ impl ColAccumulator {
         Ok(())
     }
 
+    fn append_values_contiguous(
+        &mut self,
+        col: &ColumnVector<'_>,
+        start: usize,
+        count: usize,
+    ) -> Result<bool, WriteError> {
+        use {ColKind as K, ColumnData as D};
+        let (k, r) = (self.kind, start..start + count);
+        if let (ColBuffer::VarDict(vd), D::StringView { views, buffers }) =
+            (&mut self.values, &col.data)
+            && matches!(k, K::Utf8 | K::Binary)
+        {
+            let sl = &views[r];
+            let bufs = buffers.as_slice();
+            let done = vd.insert_views(sl, bufs);
+            if done == sl.len() {
+                return Ok(true);
+            }
+            let mut vb = vd.materialize_to_varbytes()?;
+            let ColBuffer::VarBytes { data, offsets } = &mut vb else {
+                unreachable!();
+            };
+            append_views_to_varbytes(data, offsets, &sl[done..], bufs)?;
+            self.values = vb;
+            return Ok(true);
+        }
+        match &mut self.values {
+            ColBuffer::Fixed { data: d, .. } => match (&col.data, k) {
+                (D::FlatBool(v), K::Bool) => d.extend(v[r].iter().map(|&b| u8::from(b != 0))),
+                (D::FlatI32(v), K::Int32 | K::Date32 | K::Decimal { w: 4, .. }) => {
+                    cf(d, &v[r], i32::to_le_bytes)
+                }
+                (D::FlatI64(v), K::Int64 | K::Decimal { w: 8, .. } | K::UInt64) => {
+                    cf(d, &v[r], i64::to_le_bytes)
+                }
+                (D::FlatI64(v), K::Timestamp64 { unit, .. }) => {
+                    if unit == TimeUnit::Second {
+                        cf(d, &v[r], |x: i64| x.saturating_mul(1_000).to_le_bytes());
+                    } else {
+                        cf(d, &v[r], i64::to_le_bytes);
+                    }
+                }
+                (D::FlatU64(v), K::UInt64) => cf(d, &v[r], u64::to_le_bytes),
+                (D::FlatF64(v), K::Float64) => cf(d, &v[r], f64::to_le_bytes),
+                (D::FlatF64(v), K::Float32) => cf(d, &v[r], |x: f64| (x as f32).to_le_bytes()),
+                (D::FlatI128(v), K::Decimal { w: 16, .. }) => cf(d, &v[r], i128::to_be_bytes),
+                _ => return Ok(false),
+            },
+            ColBuffer::VarBytes { data, offsets } => match (&col.data, k) {
+                (D::StringView { views, buffers }, K::Utf8 | K::Binary) => {
+                    append_views_to_varbytes(data, offsets, &views[r], buffers.as_slice())?;
+                }
+                _ => return Ok(false),
+            },
+            ColBuffer::VarDict(_) => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn append_values_masked(
+        values: &mut ColBuffer,
+        kind: ColKind,
+        col: &ColumnVector<'_>,
+        start: usize,
+        defs: &[u8],
+        valid_def: u8,
+        valid_count: usize,
+    ) -> Result<bool, WriteError> {
+        use {ColKind as K, ColumnData as D};
+        let r = start..start + defs.len();
+        if let (ColBuffer::VarDict(vd), D::StringView { views, buffers }) =
+            (&mut *values, &col.data)
+            && matches!(kind, K::Utf8 | K::Binary)
+        {
+            let sl = &views[r];
+            let bufs = buffers.as_slice();
+            let stop = vd.insert_views_masked(sl, bufs, defs, valid_def, valid_count);
+            if stop == sl.len() {
+                return Ok(true);
+            }
+            let mut vb = vd.materialize_to_varbytes()?;
+            let ColBuffer::VarBytes { data, offsets } = &mut vb else {
+                unreachable!();
+            };
+            append_views_to_varbytes_masked(
+                data,
+                offsets,
+                &sl[stop..],
+                bufs,
+                &defs[stop..],
+                valid_def,
+            )?;
+            *values = vb;
+            return Ok(true);
+        }
+        match values {
+            ColBuffer::Fixed { data: d, .. } => match (&col.data, kind) {
+                (D::FlatBool(v), K::Bool) => {
+                    d.reserve(valid_count);
+                    for (&b, &def) in v[r].iter().zip(defs) {
+                        if def == valid_def {
+                            d.push(u8::from(b != 0));
+                        }
+                    }
+                }
+                (D::FlatI32(v), K::Int32 | K::Date32 | K::Decimal { w: 4, .. }) => {
+                    cf_masked(d, &v[r], defs, valid_def, valid_count, i32::to_le_bytes);
+                }
+                (D::FlatI64(v), K::Int64 | K::Decimal { w: 8, .. } | K::UInt64) => {
+                    cf_masked(d, &v[r], defs, valid_def, valid_count, i64::to_le_bytes);
+                }
+                (D::FlatI64(v), K::Timestamp64 { unit, .. }) => {
+                    if unit == TimeUnit::Second {
+                        cf_masked(d, &v[r], defs, valid_def, valid_count, |x: i64| {
+                            x.saturating_mul(1_000).to_le_bytes()
+                        });
+                    } else {
+                        cf_masked(d, &v[r], defs, valid_def, valid_count, i64::to_le_bytes);
+                    }
+                }
+                (D::FlatU64(v), K::UInt64) => {
+                    cf_masked(d, &v[r], defs, valid_def, valid_count, u64::to_le_bytes);
+                }
+                (D::FlatF64(v), K::Float64) => {
+                    cf_masked(d, &v[r], defs, valid_def, valid_count, f64::to_le_bytes);
+                }
+                (D::FlatF64(v), K::Float32) => {
+                    cf_masked(d, &v[r], defs, valid_def, valid_count, |x: f64| {
+                        (x as f32).to_le_bytes()
+                    });
+                }
+                (D::FlatI128(v), K::Decimal { w: 16, .. }) => {
+                    cf_masked(d, &v[r], defs, valid_def, valid_count, i128::to_be_bytes);
+                }
+                _ => return Ok(false),
+            },
+            ColBuffer::VarBytes { data, offsets } => match (&col.data, kind) {
+                (D::StringView { views, buffers }, K::Utf8 | K::Binary) => {
+                    append_views_to_varbytes_masked(
+                        data,
+                        offsets,
+                        &views[r],
+                        buffers.as_slice(),
+                        defs,
+                        valid_def,
+                    )?;
+                }
+                _ => return Ok(false),
+            },
+            ColBuffer::VarDict(_) => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_nested_bulk(
+        &mut self,
+        col: &ColumnVector<'_>,
+        start: usize,
+        count: usize,
+        parent_def_arr: Option<&[u8]>,
+        parent_def_const: u8,
+        parent_rep: RepInput<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), WriteError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if self.kind == ColKind::Null {
+            if self.required {
+                let any_parent_valid = match parent_def_arr {
+                    None => true,
+                    Some(p) => p.contains(&parent_def_const),
+                };
+                if any_parent_valid {
+                    return Err(WriteError::UnsupportedValue(
+                        "Parquet REQUIRED column (e.g. MAP key) cannot be null",
+                    ));
+                }
+            }
+            let md = self.max_def;
+            if md > 0 {
+                let defs = self.def_levels.get_or_insert_with(|| vec![md; self.len]);
+                match parent_def_arr {
+                    Some(p) => defs.extend_from_slice(p),
+                    None => defs.resize(defs.len() + count, parent_def_const),
+                }
+            }
+            if self.max_rep > 0 {
+                parent_rep.append_into(&mut self.rep_levels, self.len, count);
+            }
+            self.len += count;
+            return Ok(());
+        }
+        if matches!(
+            col.data,
+            ColumnData::Dictionary { .. } | ColumnData::Constant { .. }
+        ) {
+            let parent_rep_arr = parent_rep.as_deref();
+            for i in 0..count {
+                let rep = parent_rep_arr.map_or(0, |r| r[i]);
+                let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
+                if pdef < parent_def_const {
+                    self.push_nested_null(pdef, rep);
+                } else {
+                    self.append_nested_row(col, start + i, parent_def_const, rep, scratch)?;
+                }
+            }
+            return Ok(());
+        }
+        if parent_def_arr.is_none() && col.validity().is_none() {
+            if self.append_values_contiguous(col, start, count)? {
+                if let Some(d) = &mut self.def_levels {
+                    d.resize(d.len() + count, self.max_def);
+                }
+                if self.max_rep > 0 {
+                    parent_rep.append_into(&mut self.rep_levels, self.len, count);
+                }
+                self.len += count;
+                return Ok(());
+            }
+            let parent_rep_arr = parent_rep.as_deref();
+            for i in 0..count {
+                let rep = parent_rep_arr.map_or(0, |r| r[i]);
+                self.append_nested_row(col, start + i, parent_def_const, rep, scratch)?;
+            }
+            return Ok(());
+        }
+
+        // Masked path: at least one of parent or leaf may contain nulls.
+        let md = self.max_def;
+        let had_defs = self.def_levels.is_some();
+        let defs_vec = self.def_levels.get_or_insert_with(|| vec![md; self.len]);
+        let def_base = defs_vec.len();
+        defs_vec.reserve(count);
+        let mut valid_count = 0usize;
+        match (parent_def_arr, col.validity()) {
+            (Some(pdefs), None) => {
+                let mut nulls = 0usize;
+                defs_vec.extend(pdefs.iter().map(|&pd| {
+                    if pd == parent_def_const {
+                        md
+                    } else {
+                        nulls += 1;
+                        pd
+                    }
+                }));
+                valid_count = count - nulls;
+            }
+            (None, Some(bm)) => {
+                if let Err(e) = fill_defs_from_bitmap(
+                    bm,
+                    start,
+                    count,
+                    md,
+                    parent_def_const,
+                    self.required,
+                    defs_vec,
+                    &mut valid_count,
+                ) {
+                    defs_vec.truncate(def_base);
+                    if !had_defs {
+                        self.def_levels = None;
+                    }
+                    return Err(e);
+                }
+            }
+            (Some(pdefs), Some(bm)) => {
+                for (i, &pd) in pdefs.iter().enumerate() {
+                    if pd < parent_def_const {
+                        defs_vec.push(pd);
+                    } else if bm.is_valid(start + i) {
+                        defs_vec.push(md);
+                        valid_count += 1;
+                    } else {
+                        if self.required {
+                            defs_vec.truncate(def_base);
+                            if !had_defs {
+                                self.def_levels = None;
+                            }
+                            return Err(WriteError::UnsupportedValue(
+                                "Parquet REQUIRED column (e.g. MAP key) cannot be null",
+                            ));
+                        }
+                        defs_vec.push(parent_def_const);
+                    }
+                }
+            }
+            (None, None) => unreachable!(),
+        }
+
+        if valid_count > 0 {
+            let defs_slice = &self.def_levels.as_deref().unwrap()[def_base..def_base + count];
+            let handled = Self::append_values_masked(
+                &mut self.values,
+                self.kind,
+                col,
+                start,
+                defs_slice,
+                md,
+                valid_count,
+            )?;
+            if !handled {
+                // Restore def_levels and fall back to row-by-row for uncommon type coercions.
+                let defs_vec = self.def_levels.as_mut().unwrap();
+                defs_vec.truncate(def_base);
+                if !had_defs {
+                    self.def_levels = None;
+                }
+                let parent_rep_arr = parent_rep.as_deref();
+                for i in 0..count {
+                    let rep = parent_rep_arr.map_or(0, |r| r[i]);
+                    let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
+                    if pdef < parent_def_const {
+                        self.push_nested_null(pdef, rep);
+                    } else {
+                        self.append_nested_row(col, start + i, parent_def_const, rep, scratch)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if !had_defs && valid_count == count {
+            self.def_levels = None;
+        }
+        if self.max_rep > 0 {
+            parent_rep.append_into(&mut self.rep_levels, self.len, count);
+        }
+        self.len += count;
+        Ok(())
+    }
+
     fn append_batch(
         &mut self,
         col: &ColumnVector<'_>,
@@ -651,118 +1875,22 @@ impl ColAccumulator {
         count: usize,
         scratch: &mut Vec<u8>,
     ) -> Result<(), WriteError> {
-        use {ColKind as K, ColumnData as D};
         if count == 0 {
             return Ok(());
         }
-        let (k, end) = (self.kind, start + count);
-        if k == K::Null {
+        if sel.is_none() {
+            return self.append_nested_bulk(col, start, count, None, 0, RepInput::Zero, scratch);
+        }
+        if self.kind == ColKind::Null {
             self.def_levels
                 .get_or_insert_with(|| vec![1u8; self.len])
                 .resize(self.len + count, 0);
             self.len += count;
             return Ok(());
         }
-        if sel.is_none() && col.validity().is_none() {
-            let mut bulk = true;
-            let r = start..end;
-            match &mut self.values {
-                ColBuffer::Fixed { data: d, .. } => match (&col.data, k) {
-                    (D::FlatBool(v), K::Bool) => d.extend(v[r].iter().map(|&b| u8::from(b != 0))),
-                    (D::FlatI32(v), K::Int32 | K::Date32 | K::Decimal { w: 4, .. }) => {
-                        cf(d, &v[r], i32::to_le_bytes)
-                    }
-                    (D::FlatI64(v), K::Int64 | K::Decimal { w: 8, .. } | K::UInt64) => {
-                        cf(d, &v[r], i64::to_le_bytes)
-                    }
-                    (D::FlatI64(v), K::Timestamp64 { unit, .. }) => {
-                        if unit == TimeUnit::Second {
-                            cf(d, &v[r], |x: i64| x.saturating_mul(1_000).to_le_bytes());
-                        } else {
-                            cf(d, &v[r], i64::to_le_bytes);
-                        }
-                    }
-                    (D::FlatU64(v), K::UInt64) => cf(d, &v[r], u64::to_le_bytes),
-                    (D::FlatF64(v), K::Float64) => cf(d, &v[r], f64::to_le_bytes),
-                    (D::FlatF64(v), K::Float32) => cf(d, &v[r], |x: f64| (x as f32).to_le_bytes()),
-                    (D::FlatI128(v), K::Decimal { w: 16, .. }) => cf(d, &v[r], i128::to_be_bytes),
-                    _ => bulk = false,
-                },
-                ColBuffer::VarBytes { data, offsets } => match (&col.data, k) {
-                    (D::StringView { views, buffers }, K::Utf8 | K::Binary) => {
-                        let sl = &views[r];
-                        let add = sl
-                            .iter()
-                            .try_fold(0usize, |acc, v| {
-                                v.len().checked_add(4).and_then(|n| acc.checked_add(n))
-                            })
-                            .and_then(|a| data.len().checked_add(a))
-                            .and_then(|n| u32::try_from(n).ok())
-                            .map(|n| n as usize - data.len())
-                            .ok_or(WriteError::UnsupportedValue("row group exceeds 4 GiB"))?;
-                        data.reserve(add);
-                        let (bufs, mut cur) = (buffers.as_slice(), data.len() as u32);
-                        offsets.extend(sl.iter().map(|v| {
-                            cur += 4 + v.len() as u32;
-                            cur
-                        }));
-                        let b0 = (bufs.len() == 1).then(|| bufs[0].as_slice());
-                        let mut stage = [0u8; 1024];
-                        let mut sp = 0usize;
-                        for &v in sl {
-                            let len = v.len();
-                            if v.is_inline() {
-                                if sp + 16 > stage.len() {
-                                    data.extend_from_slice(&stage[..sp]);
-                                    sp = 0;
-                                }
-                                let (lo, hi) = v.words_u64();
-                                stage[sp..sp + 8].copy_from_slice(&lo.to_le_bytes());
-                                stage[sp + 8..sp + 16].copy_from_slice(&hi.to_le_bytes());
-                                sp += 4 + len;
-                            } else if let Some(raw) = b0
-                                && len <= 16
-                                && let Some(off) = v.offset()
-                                && (off as usize) + 16 <= raw.len()
-                            {
-                                if sp + 20 > stage.len() {
-                                    data.extend_from_slice(&stage[..sp]);
-                                    sp = 0;
-                                }
-                                let o = off as usize;
-                                stage[sp..sp + 4].copy_from_slice(&(len as u32).to_le_bytes());
-                                stage[sp + 4..sp + 20].copy_from_slice(&raw[o..o + 16]);
-                                sp += 4 + len;
-                            } else {
-                                let b = v.as_bytes(bufs);
-                                if sp + 4 + len <= stage.len() {
-                                    stage[sp..sp + 4].copy_from_slice(&(len as u32).to_le_bytes());
-                                    stage[sp + 4..sp + 4 + len].copy_from_slice(b);
-                                    sp += 4 + len;
-                                } else {
-                                    if sp > 0 {
-                                        data.extend_from_slice(&stage[..sp]);
-                                        sp = 0;
-                                    }
-                                    data.extend_from_slice(&(len as u32).to_le_bytes());
-                                    data.extend_from_slice(b);
-                                }
-                            }
-                        }
-                        if sp > 0 {
-                            data.extend_from_slice(&stage[..sp]);
-                        }
-                    }
-                    _ => bulk = false,
-                },
-            }
-            if bulk {
-                self.push_valid_n(count);
-                return Ok(());
-            }
-        }
-        for row in start..end {
-            self.append_row(col, sel.map_or(row, |s| s[row] as usize), scratch)?;
+        let s = sel.unwrap();
+        for &phys in &s[start..start + count] {
+            self.append_row(col, phys as usize, scratch)?;
         }
         Ok(())
     }
@@ -812,15 +1940,66 @@ impl ColAccumulator {
             };
         }
         let emit_bytes = |acc: &mut Self, b: &[u8]| -> Result<(), WriteError> {
-            match nested {
-                None => acc.push_bytes(b),
-                Some((_, rep)) => {
-                    acc.push_raw_bytes(b)?;
-                    acc.push_nested_valid_meta(rep);
-                    Ok(())
-                }
-            }
+            acc.push_raw_bytes(b)?;
+            acc.push_valid_meta(nested);
+            Ok(())
         };
+        if let ColBuffer::Fixed { data: d, .. } = &mut self.values {
+            match (&col.data, self.kind) {
+                (ColumnData::FlatBool(v), ColKind::Bool) => {
+                    d.push(u8::from(v[phys] != 0));
+                    self.push_valid_meta(nested);
+                    return Ok(());
+                }
+                (
+                    ColumnData::FlatI32(v),
+                    ColKind::Int32 | ColKind::Date32 | ColKind::Decimal { w: 4, .. },
+                ) => {
+                    d.extend_from_slice(&v[phys].to_le_bytes());
+                    self.push_valid_meta(nested);
+                    return Ok(());
+                }
+                (
+                    ColumnData::FlatI64(v),
+                    ColKind::Int64 | ColKind::UInt64 | ColKind::Decimal { w: 8, .. },
+                ) => {
+                    d.extend_from_slice(&v[phys].to_le_bytes());
+                    self.push_valid_meta(nested);
+                    return Ok(());
+                }
+                (ColumnData::FlatI64(v), ColKind::Timestamp64 { unit, .. }) => {
+                    let t = if unit == TimeUnit::Second {
+                        v[phys].saturating_mul(1_000)
+                    } else {
+                        v[phys]
+                    };
+                    d.extend_from_slice(&t.to_le_bytes());
+                    self.push_valid_meta(nested);
+                    return Ok(());
+                }
+                (ColumnData::FlatU64(v), ColKind::UInt64) => {
+                    d.extend_from_slice(&v[phys].to_le_bytes());
+                    self.push_valid_meta(nested);
+                    return Ok(());
+                }
+                (ColumnData::FlatF64(v), ColKind::Float64) => {
+                    d.extend_from_slice(&v[phys].to_le_bytes());
+                    self.push_valid_meta(nested);
+                    return Ok(());
+                }
+                (ColumnData::FlatF64(v), ColKind::Float32) => {
+                    d.extend_from_slice(&(v[phys] as f32).to_le_bytes());
+                    self.push_valid_meta(nested);
+                    return Ok(());
+                }
+                (ColumnData::FlatI128(v), ColKind::Decimal { w: 16, .. }) => {
+                    d.extend_from_slice(&v[phys].to_be_bytes());
+                    self.push_valid_meta(nested);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match &col.data {
             ColumnData::Dictionary { keys, values } => {
                 self.append_row_inner(values, keys.get(phys), nested, scratch)
@@ -897,7 +2076,7 @@ impl ColAccumulator {
                 (K::Float64, S::Float64(f)) => d.extend_from_slice(&f.to_le_bytes()),
                 _ => return Err(MISMATCH),
             },
-            ColBuffer::VarBytes { .. } => match (k, val) {
+            ColBuffer::VarBytes { .. } | ColBuffer::VarDict(_) => match (k, val) {
                 (K::Utf8, S::Utf8(s)) => return self.push_bytes(s.as_bytes()),
                 (K::Binary, S::Binary(b)) | (K::Variant, S::Variant(b)) => {
                     return self.push_bytes(b);
@@ -993,6 +2172,7 @@ fn build_write_node(
     as_f32: bool,
     is_map: bool,
     required: bool,
+    dict_enabled: bool,
     parent_def: u8,
     parent_rep: u8,
     path_prefix: &mut Vec<String>,
@@ -1030,6 +2210,7 @@ fn build_write_node(
                     false,
                     false,
                     false,
+                    dict_enabled,
                     cur_def,
                     parent_rep,
                     path_prefix,
@@ -1077,6 +2258,7 @@ fn build_write_node(
                     false,
                     false,
                     true,
+                    dict_enabled,
                     inner_def,
                     inner_rep,
                     path_prefix,
@@ -1089,6 +2271,7 @@ fn build_write_node(
                     false,
                     false,
                     false,
+                    dict_enabled,
                     inner_def,
                     inner_rep,
                     path_prefix,
@@ -1109,6 +2292,7 @@ fn build_write_node(
                     false,
                     false,
                     false,
+                    dict_enabled,
                     inner_def,
                     inner_rep,
                     path_prefix,
@@ -1149,6 +2333,7 @@ fn build_write_node(
                 cur_def,
                 parent_rep,
                 required,
+                dict_enabled,
             ));
             Ok(WriteNode {
                 name: String::from(name),
@@ -1158,6 +2343,332 @@ fn build_write_node(
                 leaf_hi: leaf_idx + 1,
                 kind: WriteNodeKind::Leaf { leaf_idx, kind },
             })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_defs_from_bitmap(
+    bm: &ValidityBitmap,
+    start: usize,
+    count: usize,
+    valid_def: u8,
+    null_def: u8,
+    required: bool,
+    out: &mut Vec<u8>,
+    valid_count: &mut usize,
+) -> Result<(), WriteError> {
+    out.reserve(count);
+    let mut vc = 0usize;
+    if (start & 63) == 0 {
+        let words = bm.words();
+        let full_words = count >> 6;
+        let w0 = start >> 6;
+        for &w in &words[w0..w0 + full_words] {
+            if w == u64::MAX {
+                out.extend_from_slice(&[valid_def; 64]);
+                vc += 64;
+            } else {
+                if required {
+                    return Err(WriteError::UnsupportedValue(
+                        "Parquet REQUIRED column (e.g. MAP key) cannot be null",
+                    ));
+                }
+                if w == 0 {
+                    out.extend_from_slice(&[null_def; 64]);
+                } else {
+                    let mut blk = [valid_def; 64];
+                    let mut nulls = !w;
+                    while nulls != 0 {
+                        blk[nulls.trailing_zeros() as usize] = null_def;
+                        nulls &= nulls - 1;
+                    }
+                    out.extend_from_slice(&blk);
+                    vc += w.count_ones() as usize;
+                }
+            }
+        }
+        let done = full_words << 6;
+        for i in done..count {
+            if bm.is_valid(start + i) {
+                out.push(valid_def);
+                vc += 1;
+            } else {
+                if required {
+                    return Err(WriteError::UnsupportedValue(
+                        "Parquet REQUIRED column (e.g. MAP key) cannot be null",
+                    ));
+                }
+                out.push(null_def);
+            }
+        }
+    } else {
+        for i in 0..count {
+            if bm.is_valid(start + i) {
+                out.push(valid_def);
+                vc += 1;
+            } else {
+                if required {
+                    return Err(WriteError::UnsupportedValue(
+                        "Parquet REQUIRED column (e.g. MAP key) cannot be null",
+                    ));
+                }
+                out.push(null_def);
+            }
+        }
+    }
+    *valid_count = vc;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shred_col_bulk(
+    node: &WriteNode,
+    col: &ColumnVector<'_>,
+    start: usize,
+    count: usize,
+    parent_def_arr: Option<&[u8]>,
+    parent_def_const: u8,
+    parent_rep: RepInput<'_>,
+    leaves: &mut [ColAccumulator],
+    scratch: &mut Vec<u8>,
+) -> Result<(), WriteError> {
+    if count == 0 {
+        return Ok(());
+    }
+    if matches!(
+        col.data,
+        ColumnData::Dictionary { .. } | ColumnData::Constant { .. }
+    ) {
+        let parent_rep_arr = parent_rep.as_deref();
+        for i in 0..count {
+            let rep = parent_rep_arr.map_or(0, |r| r[i]);
+            let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
+            if pdef < parent_def_const {
+                shred_null_subtree(node, pdef, rep, leaves)?;
+            } else {
+                shred_col_row(node, col, start + i, rep, parent_def_const, leaves, scratch)?;
+            }
+        }
+        return Ok(());
+    }
+    match &node.kind {
+        WriteNodeKind::Leaf { leaf_idx, .. } => leaves[*leaf_idx].append_nested_bulk(
+            col,
+            start,
+            count,
+            parent_def_arr,
+            parent_def_const,
+            parent_rep,
+            scratch,
+        ),
+        WriteNodeKind::Struct { fields } => {
+            let ColumnData::Struct {
+                fields: col_fields, ..
+            } = &col.data
+            else {
+                return Err(MISMATCH);
+            };
+            if col_fields.len() != fields.len() {
+                return Err(MISMATCH);
+            }
+            let child_defs: Option<Vec<u8>> = match (parent_def_arr, col.validity()) {
+                (None, None) => None,
+                (None, Some(bm)) => {
+                    let mut out = Vec::with_capacity(count);
+                    let mut valid_count = 0usize;
+                    fill_defs_from_bitmap(
+                        bm,
+                        start,
+                        count,
+                        node.def_level,
+                        parent_def_const,
+                        node.required,
+                        &mut out,
+                        &mut valid_count,
+                    )?;
+                    (valid_count < count).then_some(out)
+                }
+                (Some(pdefs), None) => {
+                    let mut out = Vec::with_capacity(count);
+                    let nd = node.def_level;
+                    out.extend(
+                        pdefs
+                            .iter()
+                            .map(|&pd| if pd == parent_def_const { nd } else { pd }),
+                    );
+                    Some(out)
+                }
+                (Some(pdefs), Some(bm)) => {
+                    let mut out = Vec::with_capacity(count);
+                    for (i, &pd) in pdefs.iter().enumerate() {
+                        if pd < parent_def_const {
+                            out.push(pd);
+                        } else if bm.is_valid(start + i) {
+                            out.push(node.def_level);
+                        } else {
+                            if node.required {
+                                return Err(WriteError::UnsupportedValue(
+                                    "Parquet REQUIRED column (e.g. MAP key) cannot be null",
+                                ));
+                            }
+                            out.push(parent_def_const);
+                        }
+                    }
+                    Some(out)
+                }
+            };
+            let rep_slice = parent_rep.as_deref();
+            for (cn, (_, child_col)) in fields.iter().zip(col_fields.iter()) {
+                let child_rep = match rep_slice {
+                    None => RepInput::Zero,
+                    Some(s) => RepInput::Slice(s),
+                };
+                shred_col_bulk(
+                    cn,
+                    child_col,
+                    start,
+                    count,
+                    child_defs.as_deref(),
+                    node.def_level,
+                    child_rep,
+                    leaves,
+                    scratch,
+                )?;
+            }
+            Ok(())
+        }
+        WriteNodeKind::List {
+            inner_def,
+            inner_rep,
+            elem,
+        } => {
+            let ColumnData::List { offsets, values } = &col.data else {
+                return Err(MISMATCH);
+            };
+            let parent_rep_arr = parent_rep.as_deref();
+            if parent_def_arr.is_none()
+                && col.validity().is_none()
+                && offsets[start..start + count]
+                    .iter()
+                    .zip(&offsets[start + 1..=start + count])
+                    .all(|(&a, &b)| a < b)
+            {
+                let elem_start = offsets[start] as usize;
+                let elem_end = offsets[start + count] as usize;
+                let elem_count = elem_end - elem_start;
+                let mut child_reps = vec![*inner_rep; elem_count];
+                match parent_rep_arr {
+                    None => {
+                        for &o in &offsets[start..start + count] {
+                            child_reps[(o as usize) - elem_start] = 0;
+                        }
+                    }
+                    Some(preps) => {
+                        for (&o, &pr) in offsets[start..start + count].iter().zip(preps) {
+                            child_reps[(o as usize) - elem_start] = pr;
+                        }
+                    }
+                }
+                return shred_col_bulk(
+                    elem,
+                    values,
+                    elem_start,
+                    elem_count,
+                    None,
+                    *inner_def,
+                    RepInput::Owned(child_reps),
+                    leaves,
+                    scratch,
+                );
+            }
+            for i in 0..count {
+                let rep = parent_rep_arr.map_or(0, |r| r[i]);
+                let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
+                if pdef < parent_def_const {
+                    shred_null_subtree(node, pdef, rep, leaves)?;
+                } else {
+                    shred_col_row(node, col, start + i, rep, parent_def_const, leaves, scratch)?;
+                }
+            }
+            Ok(())
+        }
+        WriteNodeKind::Map {
+            inner_def,
+            inner_rep,
+            key,
+            val,
+        } => {
+            let ColumnData::List { offsets, values } = &col.data else {
+                return Err(MISMATCH);
+            };
+            let parent_rep_arr = parent_rep.as_deref();
+            if parent_def_arr.is_none()
+                && col.validity().is_none()
+                && values.validity().is_none()
+                && offsets[start..start + count]
+                    .iter()
+                    .zip(&offsets[start + 1..=start + count])
+                    .all(|(&a, &b)| a < b)
+            {
+                let ColumnData::Struct {
+                    fields: kv_fields, ..
+                } = &values.data
+                else {
+                    return Err(MISMATCH);
+                };
+                if kv_fields.len() != 2 {
+                    return Err(MISMATCH);
+                }
+                let elem_start = offsets[start] as usize;
+                let elem_end = offsets[start + count] as usize;
+                let elem_count = elem_end - elem_start;
+                let mut child_reps = vec![*inner_rep; elem_count];
+                match parent_rep_arr {
+                    None => {
+                        for &o in &offsets[start..start + count] {
+                            child_reps[(o as usize) - elem_start] = 0;
+                        }
+                    }
+                    Some(preps) => {
+                        for (&o, &pr) in offsets[start..start + count].iter().zip(preps) {
+                            child_reps[(o as usize) - elem_start] = pr;
+                        }
+                    }
+                }
+                shred_col_bulk(
+                    key,
+                    &kv_fields[0].1,
+                    elem_start,
+                    elem_count,
+                    None,
+                    *inner_def,
+                    RepInput::Slice(&child_reps),
+                    leaves,
+                    scratch,
+                )?;
+                return shred_col_bulk(
+                    val,
+                    &kv_fields[1].1,
+                    elem_start,
+                    elem_count,
+                    None,
+                    *inner_def,
+                    RepInput::Owned(child_reps),
+                    leaves,
+                    scratch,
+                );
+            }
+            for i in 0..count {
+                let rep = parent_rep_arr.map_or(0, |r| r[i]);
+                let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
+                if pdef < parent_def_const {
+                    shred_null_subtree(node, pdef, rep, leaves)?;
+                } else {
+                    shred_col_row(node, col, start + i, rep, parent_def_const, leaves, scratch)?;
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -1381,6 +2892,9 @@ struct EncodeScratch {
     comp_buf: Vec<u8>,
     dict_indices: Vec<u32>,
     dict_slots: Vec<u32>,
+    rep_rle: Vec<u8>,
+    def_rle: Vec<u8>,
+    val_bytes: Vec<u8>,
 }
 
 fn build_dict<K: Copy>(
@@ -1460,6 +2974,7 @@ fn try_build_dictionary(
     let n = match buf {
         ColBuffer::Fixed { width, data } => data.len() / *width,
         ColBuffer::VarBytes { offsets, .. } => offsets.len().saturating_sub(1),
+        ColBuffer::VarDict(_) => return None,
     };
     if n == 0 || matches!(kind, ColKind::Bool | ColKind::Null) {
         return None;
@@ -1551,6 +3066,7 @@ fn try_build_dictionary(
             |a, b| d[a * *w..(a + 1) * *w] == d[b * *w..(b + 1) * *w],
             |i, out| out.extend_from_slice(&d[i * *w..(i + 1) * *w]),
         ),
+        ColBuffer::VarDict(_) => None,
     }
 }
 
@@ -1575,6 +3091,7 @@ fn encode_plain_values(buf: &ColBuffer, start: usize, count: usize, out: &mut Ve
         ColBuffer::VarBytes { data, offsets } => {
             out.extend_from_slice(&data[offsets[start] as usize..offsets[start + count] as usize]);
         }
+        ColBuffer::VarDict(_) => {}
     }
 }
 
@@ -1583,7 +3100,7 @@ fn plain_slice(buf: &ColBuffer, start: usize, count: usize) -> Option<&[u8]> {
         return Some(&[]);
     }
     match buf {
-        ColBuffer::Fixed { width: 1, .. } => None,
+        ColBuffer::Fixed { width: 1, .. } | ColBuffer::VarDict(_) => None,
         ColBuffer::Fixed { width, data } => Some(&data[start * *width..(start + count) * *width]),
         ColBuffer::VarBytes { data, offsets } => {
             Some(&data[offsets[start] as usize..offsets[start + count] as usize])
@@ -1942,19 +3459,51 @@ fn encode_file_metadata(
 
 struct EncodedRg(usize, Vec<u8>, Vec<ColumnChunkRecord>);
 
-fn encode_levels_rle(levels: Option<&[u8]>, count: usize, max_level: u8, out: &mut Vec<u8>) {
-    out.clear();
+fn encode_levels_rle_append(levels: Option<&[u8]>, count: usize, max_level: u8, out: &mut Vec<u8>) {
     if max_level == 0 || count == 0 {
         return;
     }
     let bw = bit_width_u32(u32::from(max_level));
     if let Some(vals) = levels {
-        let tmp: Vec<u32> = vals.iter().map(|&b| u32::from(b)).collect();
-        encode_rle_hybrid(&tmp, bw, out);
+        encode_rle_hybrid_u8(vals, bw, out);
     } else {
         write_uleb128((count as u64) << 1, out);
         out.push(max_level);
     }
+}
+
+fn encode_levels_rle(levels: Option<&[u8]>, count: usize, max_level: u8, out: &mut Vec<u8>) {
+    out.clear();
+    encode_levels_rle_append(levels, count, max_level, out);
+}
+
+#[inline]
+fn find_rep_page_end(
+    reps: &[u8],
+    val_pos: usize,
+    max_rep: u8,
+    target_rows: usize,
+) -> (usize, usize) {
+    let len = reps.len();
+    let (mut e, mut pr) = (val_pos, 0usize);
+    if max_rep == 1 {
+        while e + 8 <= len && pr + 8 <= target_rows {
+            let w = u64::from_le_bytes(reps[e..e + 8].try_into().unwrap());
+            let ones = (w.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+            pr += 8 - ones;
+            e += 8;
+        }
+    }
+    while e < len {
+        if reps[e] == 0 {
+            if pr >= target_rows && e > val_pos {
+                break;
+            }
+            pr += 1;
+        }
+        e += 1;
+    }
+    (e, pr)
 }
 
 fn encode_delta_values(
@@ -2002,28 +3551,82 @@ fn encode_column_into(
     let use_delta = opts.delta_binary_packed
         && matches!(kind.physical(), PhysicalType::Int32 | PhysicalType::Int64);
     let use_bss = opts.byte_stream_split && matches!(kind, ColKind::Float32 | ColKind::Float64);
-    let fast_v1 =
-        col.max_rep == 0 && col.max_def == 1 && !opts.data_page_v2 && !use_delta && !use_bss;
-    let dict = (!use_delta && !use_bss && opts.dictionary_encoding)
-        .then(|| try_build_dictionary(&col.values, kind, sc))
-        .flatten();
-    let (page_buf, comp_buf, dict_indices) =
-        (&mut sc.page_buf, &mut sc.comp_buf, &mut sc.dict_indices);
+    let is_v1 = !opts.data_page_v2 && !use_delta && !use_bss;
+    let is_flat_v1 = col.max_rep == 0 && col.max_def == 1;
+
+    let mut owned_dict: Option<BuiltDict> = None;
+    let mut borrowed_var_rank: Option<VarRank> = None;
+    let borrowed_vd: Option<&VarDictBuilder> = match &col.values {
+        ColBuffer::VarDict(vd) if !use_delta && !use_bss && opts.dictionary_encoding => {
+            if vd.indices.is_empty() {
+                None
+            } else {
+                borrowed_var_rank = vd.build_var_rank();
+                Some(vd)
+            }
+        }
+        ColBuffer::VarBytes { .. }
+            if col.dict_enabled && matches!(kind, ColKind::Utf8 | ColKind::Binary) =>
+        {
+            None
+        }
+        _ => {
+            if !use_delta && !use_bss && opts.dictionary_encoding {
+                owned_dict = try_build_dictionary(&col.values, kind, sc);
+            }
+            None
+        }
+    };
+
+    let (page_buf, comp_buf, sc_dict_indices, rep_rle, def_rle, val_bytes) = (
+        &mut sc.page_buf,
+        &mut sc.comp_buf,
+        &sc.dict_indices,
+        &mut sc.rep_rle,
+        &mut sc.def_rle,
+        &mut sc.val_bytes,
+    );
+    let (has_dict, dict_plain, dict_n, dict_indices, var_rank): (
+        bool,
+        &[u8],
+        usize,
+        &[u32],
+        Option<&VarRank>,
+    ) = if let Some(vd) = borrowed_vd {
+        (
+            true,
+            vd.plain_bytes.as_slice(),
+            vd.entries.len(),
+            vd.indices.as_slice(),
+            borrowed_var_rank.as_ref(),
+        )
+    } else if let Some(d) = &owned_dict {
+        (
+            true,
+            d.plain_dict_bytes.as_slice(),
+            d.num_entries,
+            sc_dict_indices.as_slice(),
+            d.var_rank.as_ref(),
+        )
+    } else {
+        (false, &[], 0, &[], None)
+    };
+
     let (mut dict_off, mut sizes) = (None, (0i64, 0i64));
-    if let Some(d) = &dict {
+    if has_dict {
         dict_off = Some(bytes.len() as i64);
-        let p = compress_page(codec, &d.plain_dict_bytes, comp_buf)?;
-        let n = to_i32(d.num_entries, "Parquet dict > i32::MAX")?;
+        let p = compress_page(codec, dict_plain, comp_buf)?;
+        let n = to_i32(dict_n, "Parquet dict > i32::MAX")?;
         push_page(
             PageType::DictionaryPage,
-            d.plain_dict_bytes.len(),
+            dict_plain.len(),
             p,
             (7, &[n, Encoding::Plain as i32]),
             bytes,
             &mut sizes,
         )?;
     }
-    let data_enc = if dict.is_some() {
+    let data_enc = if has_dict {
         Encoding::RleDictionary
     } else if use_delta {
         Encoding::DeltaBinaryPacked
@@ -2035,24 +3638,15 @@ fn encode_column_into(
     let (data_off, mut stats, mut pages, mut valid_page_stats) =
         (bytes.len() as i64, StatTracker::default(), Vec::new(), true);
     let (mut nn, mut val_pos, mut row_idx) = (0usize, 0usize, 0usize);
-    let dbw = dict.as_ref().map_or(0u8, |d| {
-        (32 - (d.num_entries.saturating_sub(1) as u32).leading_zeros()).max(1) as u8
-    });
-    let (mut rep_rle, mut def_rle, mut val_bytes) = (Vec::new(), Vec::new(), Vec::new());
+    let dbw = if has_dict {
+        (32 - (dict_n.saturating_sub(1) as u32).leading_zeros()).max(1) as u8
+    } else {
+        0u8
+    };
 
     while val_pos < col.len {
         let (end, page_rows) = if let Some(reps) = col.rep_levels.as_deref() {
-            let (mut e, mut pr) = (val_pos, 0usize);
-            while e < col.len {
-                if reps[e] == 0 {
-                    if pr >= opts.page_rows && e > val_pos {
-                        break;
-                    }
-                    pr += 1;
-                }
-                e += 1;
-            }
-            (e, pr)
+            find_rep_page_end(reps, val_pos, col.max_rep, opts.page_rows)
         } else {
             let e = (val_pos + opts.page_rows).min(col.len);
             (e, e - val_pos)
@@ -2063,28 +3657,42 @@ fn encode_column_into(
             Some(all) => {
                 let s = &all[val_pos..end];
                 let md = col.max_def;
-                (Some(s), s.iter().filter(|&&d| d == md).count())
+                (Some(s), s.iter().map(|&d| usize::from(d == md)).sum())
             }
         };
         let ps = if nv > 0
-            && let Some(d) = &dict
-            && let Some((rank, by_rank)) = &d.var_rank
+            && let Some((rank, by_rank)) = var_rank
         {
-            let (lo_r, hi_r) =
+            let (lo_r, hi_r) = if rank.len() <= 64 {
+                let mut seen = 0u64;
+                for &c in &dict_indices[nn..nn + nv] {
+                    seen |= 1u64 << (c & 63);
+                }
+                let (mut lo, mut hi) = (u32::MAX, 0u32);
+                while seen != 0 {
+                    let c = seen.trailing_zeros() as usize;
+                    let r = rank[c];
+                    lo = lo.min(r);
+                    hi = hi.max(r);
+                    seen &= seen - 1;
+                }
+                (lo, hi)
+            } else {
                 dict_indices[nn..nn + nv]
                     .iter()
                     .fold((u32::MAX, 0u32), |(lo, hi), &c| {
                         let r = rank[c as usize];
                         (lo.min(r), hi.max(r))
-                    });
+                    })
+            };
             let ((ls, le), (hs, he)) = (by_rank[lo_r as usize], by_rank[hi_r as usize]);
             let mut st = StatTracker {
                 null_count: (cnt - nv) as i64,
                 ..Default::default()
             };
             st.set(
-                &d.plain_dict_bytes[ls as usize..le as usize],
-                &d.plain_dict_bytes[hs as usize..he as usize],
+                &dict_plain[ls as usize..le as usize],
+                &dict_plain[hs as usize..he as usize],
             );
             st
         } else {
@@ -2095,26 +3703,33 @@ fn encode_column_into(
 
         let nr_vals = to_i32(cnt, "Parquet page values > i32::MAX")?;
         let rle = Encoding::Rle as i32;
-        let (off, size) = if fast_v1 {
+        let (off, size) = if is_v1 {
             page_buf.clear();
-            page_buf.extend_from_slice(&[0; 4]);
-            if let Some(vals) = defs {
-                let tmp: Vec<u32> = vals.iter().map(|&b| u32::from(b)).collect();
-                encode_rle_hybrid(&tmp, 1, page_buf);
-            } else {
-                write_uleb128((cnt as u64) << 1, page_buf);
-                page_buf.push(1);
+            if col.max_rep > 0 {
+                let reps_slice = col.rep_levels.as_deref().map(|r| &r[val_pos..end]);
+                let hdr_pos = page_buf.len();
+                page_buf.extend_from_slice(&[0; 4]);
+                encode_levels_rle_append(reps_slice, cnt, col.max_rep, page_buf);
+                let rl = u32::try_from(page_buf.len() - hdr_pos - 4)
+                    .map_err(|_| WriteError::UnsupportedValue("Parquet rep levels > 4 GiB"))?;
+                page_buf[hdr_pos..hdr_pos + 4].copy_from_slice(&rl.to_le_bytes());
             }
-            let dl = u32::try_from(page_buf.len() - 4)
-                .map_err(|_| WriteError::UnsupportedValue("Parquet def levels > 4 GiB"))?;
-            page_buf[..4].copy_from_slice(&dl.to_le_bytes());
-            let (raw_len, p) = if dict.is_some() {
+            if col.max_def > 0 {
+                let hdr_pos = page_buf.len();
+                page_buf.extend_from_slice(&[0; 4]);
+                encode_levels_rle_append(defs, cnt, col.max_def, page_buf);
+                let dl = u32::try_from(page_buf.len() - hdr_pos - 4)
+                    .map_err(|_| WriteError::UnsupportedValue("Parquet def levels > 4 GiB"))?;
+                page_buf[hdr_pos..hdr_pos + 4].copy_from_slice(&dl.to_le_bytes());
+            }
+            let (raw_len, p) = if has_dict {
                 page_buf.push(dbw);
                 if nv > 0 {
                     encode_rle_hybrid(&dict_indices[nn..nn + nv], dbw, page_buf);
                 }
                 (page_buf.len(), compress_page(codec, page_buf, comp_buf)?)
-            } else if codec == CompressionCodec::Snappy
+            } else if is_flat_v1
+                && codec == CompressionCodec::Snappy
                 && let Some(plain) = plain_slice(&col.values, nn, nv)
             {
                 let raw_len = page_buf
@@ -2169,28 +3784,28 @@ fn encode_column_into(
             )?
         } else {
             let reps_slice = col.rep_levels.as_deref().map(|r| &r[val_pos..end]);
-            encode_levels_rle(reps_slice, cnt, col.max_rep, &mut rep_rle);
-            encode_levels_rle(defs, cnt, col.max_def, &mut def_rle);
+            encode_levels_rle(reps_slice, cnt, col.max_rep, rep_rle);
+            encode_levels_rle(defs, cnt, col.max_def, def_rle);
             val_bytes.clear();
-            if dict.is_some() {
+            if has_dict {
                 val_bytes.push(dbw);
                 if nv > 0 {
-                    encode_rle_hybrid(&dict_indices[nn..nn + nv], dbw, &mut val_bytes);
+                    encode_rle_hybrid(&dict_indices[nn..nn + nv], dbw, val_bytes);
                 }
             } else if use_delta {
-                encode_delta_values(&col.values, kind, nn, nv, &mut val_bytes);
+                encode_delta_values(&col.values, kind, nn, nv, val_bytes);
             } else if use_bss {
                 if let Some(plain) = plain_slice(&col.values, nn, nv) {
                     let w = if kind == ColKind::Float32 { 4 } else { 8 };
-                    encode_byte_stream_split(plain, w, &mut val_bytes);
+                    encode_byte_stream_split(plain, w, val_bytes);
                 }
             } else {
-                encode_plain_values(&col.values, nn, nv, &mut val_bytes);
+                encode_plain_values(&col.values, nn, nv, val_bytes);
             }
             if opts.data_page_v2 {
                 let is_comp = codec != CompressionCodec::Uncompressed && !val_bytes.is_empty();
                 let comp_vals = if is_comp {
-                    compress_page(codec, &val_bytes, comp_buf)?
+                    compress_page(codec, val_bytes, comp_buf)?
                 } else {
                     val_bytes.as_slice()
                 };
@@ -2199,8 +3814,8 @@ fn encode_column_into(
                     to_i32(cnt - nv, "Parquet page nulls > i32::MAX")?,
                     to_i32(page_rows, "Parquet page rows > i32::MAX")?,
                     data_enc,
-                    &rep_rle,
-                    &def_rle,
+                    rep_rle,
+                    def_rle,
                     val_bytes.len(),
                     comp_vals,
                     is_comp,
@@ -2210,8 +3825,16 @@ fn encode_column_into(
             } else {
                 page_buf.clear();
                 for (max_l, rle_b, msg) in [
-                    (col.max_rep, &rep_rle, "Parquet rep levels > 4 GiB"),
-                    (col.max_def, &def_rle, "Parquet def levels > 4 GiB"),
+                    (
+                        col.max_rep,
+                        rep_rle.as_slice(),
+                        "Parquet rep levels > 4 GiB",
+                    ),
+                    (
+                        col.max_def,
+                        def_rle.as_slice(),
+                        "Parquet def levels > 4 GiB",
+                    ),
                 ] {
                     if max_l > 0 {
                         let l = u32::try_from(rle_b.len())
@@ -2220,7 +3843,7 @@ fn encode_column_into(
                         page_buf.extend_from_slice(rle_b);
                     }
                 }
-                page_buf.extend_from_slice(&val_bytes);
+                page_buf.extend_from_slice(val_bytes);
                 let p = compress_page(codec, page_buf, comp_buf)?;
                 push_page(
                     PageType::DataPage,
@@ -2328,6 +3951,18 @@ impl ParquetChunkBuilder {
                     self.cols[ci].append_batch(col, sel, off, take, &mut self.scratch)?;
                 } else if let WriteNodeKind::Leaf { leaf_idx, .. } = self.top_nodes[ci].kind {
                     self.cols[leaf_idx].append_batch(col, sel, off, take, &mut self.scratch)?;
+                } else if sel.is_none() {
+                    shred_col_bulk(
+                        &self.top_nodes[ci],
+                        col,
+                        off,
+                        take,
+                        None,
+                        0,
+                        RepInput::Zero,
+                        &mut self.cols,
+                        &mut self.scratch,
+                    )?;
                 } else {
                     for row in off..off + take {
                         let phys = sel.map_or(row, |s| s[row] as usize);
@@ -2440,6 +4075,7 @@ impl ParquetBatchWriter {
                 LogicalType::Struct(_) | LogicalType::List(_)
             )
         }) || !self.builder.opts.map_columns.is_empty();
+        let dict_enabled = self.builder.opts.dictionary_encoding;
         let (mut leaves, mut nodes, mut path_prefix) = (Vec::new(), Vec::new(), Vec::new());
         for (i, lt) in schema.iter().enumerate() {
             let name = self
@@ -2450,9 +4086,11 @@ impl ParquetBatchWriter {
                 .unwrap_or_else(|| alloc::format!("col_{i}"));
             let f32c = self.builder.opts.float32_columns.contains(&i);
             if !has_nested {
-                self.builder
-                    .cols
-                    .push(ColAccumulator::new(name, ColKind::from_logical(lt, f32c)?));
+                self.builder.cols.push(ColAccumulator::new(
+                    name,
+                    ColKind::from_logical(lt, f32c)?,
+                    dict_enabled,
+                ));
             } else {
                 nodes.push(build_write_node(
                     &name,
@@ -2460,6 +4098,7 @@ impl ParquetBatchWriter {
                     f32c,
                     self.builder.opts.map_columns.contains(&i),
                     false,
+                    dict_enabled,
                     0,
                     0,
                     &mut path_prefix,
@@ -2644,6 +4283,7 @@ impl FormatBatchWriter for ParquetBatchWriter {
                         c.max_def,
                         c.max_rep,
                         c.required,
+                        c.dict_enabled,
                     )
                 })
                 .collect();
@@ -2863,5 +4503,493 @@ mod tests {
             }
             assert_eq!(got, expected, "mismatch with dict_enc={dict_enc}");
         }
+    }
+
+    #[test]
+    fn var_dict_abandonment_unmasked_masked_multibatch_and_long_strings() {
+        use crate::formats::parquet::read_parquet_batches;
+        use crate::host::{InlineExecutor, NeverCancel};
+
+        let make_sv_col = |vals: &[Option<String>]| -> ColumnVector<'static> {
+            let mut raw = Vec::new();
+            let mut views = Vec::with_capacity(vals.len());
+            let mut bm = ValidityBitmap::all_valid(vals.len());
+            let mut has_null = false;
+            for (i, opt) in vals.iter().enumerate() {
+                match opt {
+                    Some(s) => {
+                        let b = s.as_bytes();
+                        if let Some(inl) = StringView::try_new_inline(b) {
+                            views.push(inl);
+                        } else {
+                            let off = raw.len() as u32;
+                            raw.extend_from_slice(b);
+                            views.push(StringView::new_outline(b, 0, off));
+                        }
+                    }
+                    None => {
+                        views.push(StringView::EMPTY);
+                        bm.set_null(i);
+                        has_null = true;
+                    }
+                }
+            }
+            let buffers = if raw.is_empty() {
+                BufferBackingList::Empty
+            } else {
+                BufferBackingList::One(BufferBacking::from_vec(raw))
+            };
+            ColumnVector::with_validity(
+                LogicalType::Utf8,
+                ColumnData::StringView { views, buffers },
+                has_null.then_some(bm),
+            )
+        };
+
+        // 1. Unmasked + masked abandonment crossing DICT_PROBE_ROWS (256) in single and multi-batch
+        //    with inline (<=12B), outline (13..=16B), and long (>16B and >64B) strings.
+        let n = 340usize;
+        let uniq_vals: Vec<Option<String>> = (0..n)
+            .map(|i| {
+                Some(match i % 3 {
+                    0 => alloc::format!("k{i:04}"),        // inline <= 12B
+                    1 => alloc::format!("outline_{i:06}"), // 14B outline
+                    _ => alloc::format!("long_payload_value_{i:08}_tail"), // > 16B outline
+                })
+            })
+            .collect();
+        let masked_vals: Vec<Option<String>> = (0..n)
+            .map(|i| {
+                if i % 9 == 0 {
+                    None
+                } else {
+                    Some(alloc::format!("masked_unique_str_{i:05}"))
+                }
+            })
+            .collect();
+        // Low-cardinality long strings (> MAX_STAT_BYTES = 64B) staying in VarDict (var_rank = None).
+        let long_dict_vals: Vec<Option<String>> = (0..n)
+            .map(|i| {
+                if i % 11 == 0 {
+                    None
+                } else {
+                    let ch = if i % 2 == 0 { 'A' } else { 'B' };
+                    Some(core::iter::repeat_n(ch, 80).collect())
+                }
+            })
+            .collect();
+
+        // Nullable struct wrapping high-cardinality + low-cardinality strings (triggers masked
+        // VarDict abandonment inside shred_col_bulk across 64-bit bitmap word boundaries!).
+        let mut st_bm = ValidityBitmap::all_valid(n);
+        for i in 0..n {
+            if i % 13 == 0 || (64..128).contains(&i) {
+                st_bm.set_null(i);
+            }
+        }
+        let st_col = ColumnVector::with_validity(
+            LogicalType::Struct(Arc::from([
+                (Box::from("hi"), LogicalType::Utf8),
+                (Box::from("lo"), LogicalType::Utf8),
+            ])),
+            ColumnData::Struct {
+                fields: vec![
+                    (Box::from("hi"), make_sv_col(&uniq_vals)),
+                    (Box::from("lo"), make_sv_col(&long_dict_vals)),
+                ],
+                len: n,
+            },
+            Some(st_bm),
+        );
+
+        let batch_full = VectorBatch::dense(
+            vec![
+                make_sv_col(&uniq_vals),
+                make_sv_col(&masked_vals),
+                make_sv_col(&long_dict_vals),
+                st_col,
+            ],
+            n,
+            0,
+        );
+        // Also test multi-batch crossing row 256 (batch A = 256 rows, batch B = remaining 84 rows)
+        // plus mixing StringView with Constant Utf8.
+        let batch_a = VectorBatch::dense(
+            vec![
+                make_sv_col(&uniq_vals[..256]),
+                make_sv_col(&masked_vals[..256]),
+            ],
+            256,
+            0,
+        );
+        let batch_b = VectorBatch::dense(
+            vec![
+                make_sv_col(&uniq_vals[256..]),
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::Constant {
+                        value: ScalarValue::Utf8(String::from("const_val")),
+                        len: n - 256,
+                    },
+                ),
+            ],
+            n - 256,
+            1,
+        );
+
+        // Round-trip full batch with page_rows=100 (tests multi-page VarDict + VarBytes stats).
+        let schema: Vec<LogicalType> = batch_full
+            .columns
+            .iter()
+            .map(|c| c.logical_type.clone())
+            .collect();
+        let mut out = Vec::new();
+        let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            dictionary_encoding: true,
+            page_rows: 100,
+            row_group_rows: 200, // forces non-64-aligned `start = 200` on second RG!
+            ..ParquetWriteOptions::default()
+        })
+        .unwrap();
+        w.begin(&["u", "m", "l", "st"], &schema, &mut out).unwrap();
+        w.write_batch(&batch_full, &mut out).unwrap();
+        w.finish(&mut out).unwrap();
+
+        let got = read_parquet_batches(
+            Arc::new(OwnedReadAt::from_vec(out)),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let mut got_rows = Vec::new();
+        for b in &got {
+            for r in 0..b.len() {
+                got_rows.push(
+                    b.columns
+                        .iter()
+                        .map(|c| c.slice_row_typed_scalar(r))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        assert_eq!(got_rows.len(), n);
+        for (r, row_vals) in got_rows.iter().enumerate() {
+            for (ci, got_v) in row_vals.iter().enumerate() {
+                assert_eq!(
+                    *got_v,
+                    batch_full.columns[ci].slice_row_typed_scalar(r),
+                    "mismatch at row {r} col {ci}"
+                );
+            }
+        }
+
+        // Round-trip multi-batch crossing exact 256 boundary + Constant column.
+        let schema_ab = vec![LogicalType::Utf8, LogicalType::Utf8];
+        let mut out_ab = Vec::new();
+        let mut w_ab = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            dictionary_encoding: true,
+            ..ParquetWriteOptions::default()
+        })
+        .unwrap();
+        w_ab.begin(&["a", "b"], &schema_ab, &mut out_ab).unwrap();
+        w_ab.write_batch(&batch_a, &mut out_ab).unwrap();
+        w_ab.write_batch(&batch_b, &mut out_ab).unwrap();
+        w_ab.finish(&mut out_ab).unwrap();
+
+        let got_ab = read_parquet_batches(
+            Arc::new(OwnedReadAt::from_vec(out_ab)),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let mut row = 0usize;
+        for b in &got_ab {
+            for r in 0..b.len() {
+                let (src_b, src_r) = if row < 256 {
+                    (&batch_a, row)
+                } else {
+                    (&batch_b, row - 256)
+                };
+                assert_eq!(
+                    b.columns[0].slice_row_typed_scalar(r),
+                    src_b.columns[0].slice_row_typed_scalar(src_r)
+                );
+                assert_eq!(
+                    b.columns[1].slice_row_typed_scalar(r),
+                    src_b.columns[1].slice_row_typed_scalar(src_r)
+                );
+                row += 1;
+            }
+        }
+        assert_eq!(row, n);
+    }
+
+    #[test]
+    fn bulk_shred_nested_struct_list_map_multipage_and_all_primitives() {
+        use crate::formats::parquet::read_parquet_batches;
+        use crate::host::{InlineExecutor, NeverCancel};
+
+        let n = 200usize;
+        let mut bm = ValidityBitmap::all_valid(n);
+        for i in 0..n {
+            if i % 17 == 0 {
+                bm.set_null(i);
+            }
+        }
+        let bools: Vec<u8> = (0..n).map(|i| u8::from(i % 2 == 0)).collect();
+        let i32s: Vec<i32> = (0..n).map(|i| i as i32 - 50).collect();
+        let i64s: Vec<i64> = (0..n).map(|i| (i as i64) * 1000).collect();
+        let u64s: Vec<u64> = (0..n).map(|i| (i as u64) + 1_000_000).collect();
+        let f64s: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5).collect();
+        let decs: Vec<i128> = (0..n).map(|i| (i as i128) * 123_456_789).collect();
+        let ts_s: Vec<i64> = (0..n).map(|i| 1_700_000_000 + i as i64).collect();
+        let st_col = ColumnVector::with_validity(
+            LogicalType::Struct(Arc::from([
+                (Box::from("b"), LogicalType::Bool),
+                (Box::from("i32"), LogicalType::Int32),
+                (Box::from("i64"), LogicalType::Int64),
+                (Box::from("u64"), LogicalType::UInt64),
+                (Box::from("f64"), LogicalType::Float64),
+                (
+                    Box::from("dec"),
+                    LogicalType::Decimal {
+                        precision: 25,
+                        scale: 4,
+                    },
+                ),
+                (
+                    Box::from("ts"),
+                    LogicalType::Timestamp64 {
+                        unit: TimeUnit::Second,
+                        tz_id: 1,
+                    },
+                ),
+                (Box::from("nil"), LogicalType::Null),
+            ])),
+            ColumnData::Struct {
+                fields: vec![
+                    (
+                        Box::from("b"),
+                        ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(bools)),
+                    ),
+                    (
+                        Box::from("i32"),
+                        ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(i32s)),
+                    ),
+                    (
+                        Box::from("i64"),
+                        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(i64s)),
+                    ),
+                    (
+                        Box::from("u64"),
+                        ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(u64s)),
+                    ),
+                    (
+                        Box::from("f64"),
+                        ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f64s)),
+                    ),
+                    (
+                        Box::from("dec"),
+                        ColumnVector::new(
+                            LogicalType::Decimal {
+                                precision: 25,
+                                scale: 4,
+                            },
+                            ColumnData::FlatI128(decs),
+                        ),
+                    ),
+                    (
+                        Box::from("ts"),
+                        ColumnVector::new(
+                            LogicalType::Timestamp64 {
+                                unit: TimeUnit::Second,
+                                tz_id: 1,
+                            },
+                            ColumnData::FlatI64(ts_s),
+                        ),
+                    ),
+                    (
+                        Box::from("nil"),
+                        ColumnVector::new(
+                            LogicalType::Null,
+                            ColumnData::Constant {
+                                value: ScalarValue::Null,
+                                len: n,
+                            },
+                        ),
+                    ),
+                ],
+                len: n,
+            },
+            Some(bm),
+        );
+
+        // Non-empty List<Utf8> with nullable elements + non-empty Map<Utf8, Int64> with nullable vals.
+        let mut list_offs = vec![0u32];
+        let mut list_views = Vec::new();
+        let mut list_bm = ValidityBitmap::with_capacity(n * 2);
+        let mut map_offs = vec![0u32];
+        let mut map_keys = Vec::new();
+        let mut map_vals = Vec::new();
+        let mut map_vbm = ValidityBitmap::with_capacity(n * 2);
+        for i in 0..n {
+            list_views.push(StringView::new_inline(if i % 2 == 0 {
+                b"a"
+            } else {
+                b"bb"
+            }));
+            list_bm.push(true);
+            if i % 3 != 0 {
+                list_views.push(StringView::EMPTY);
+                list_bm.push(false);
+            }
+            list_offs.push(list_views.len() as u32);
+
+            map_keys.push(StringView::new_inline(b"k1"));
+            map_vals.push(i as i64);
+            map_vbm.push(i % 5 != 0);
+            if i % 2 == 0 {
+                map_keys.push(StringView::new_inline(b"k2"));
+                map_vals.push((i as i64) * -3);
+                map_vbm.push(true);
+            }
+            map_offs.push(map_keys.len() as u32);
+        }
+        let list_col = ColumnVector::new(
+            LogicalType::List(Box::new(LogicalType::Utf8)),
+            ColumnData::List {
+                offsets: list_offs,
+                values: Box::new(ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views: list_views,
+                        buffers: BufferBackingList::Empty,
+                    },
+                    Some(list_bm),
+                )),
+            },
+        );
+        let entry_lt = LogicalType::Struct(Arc::from([
+            (Box::from("key"), LogicalType::Utf8),
+            (Box::from("value"), LogicalType::Int64),
+        ]));
+        let map_len = map_keys.len();
+        let map_col = ColumnVector::new(
+            LogicalType::List(Box::new(entry_lt.clone())),
+            ColumnData::List {
+                offsets: map_offs,
+                values: Box::new(ColumnVector::new(
+                    entry_lt,
+                    ColumnData::Struct {
+                        fields: vec![
+                            (
+                                Box::from("key"),
+                                ColumnVector::new(
+                                    LogicalType::Utf8,
+                                    ColumnData::StringView {
+                                        views: map_keys,
+                                        buffers: BufferBackingList::Empty,
+                                    },
+                                ),
+                            ),
+                            (
+                                Box::from("value"),
+                                ColumnVector::with_validity(
+                                    LogicalType::Int64,
+                                    ColumnData::FlatI64(map_vals),
+                                    Some(map_vbm),
+                                ),
+                            ),
+                        ],
+                        len: map_len,
+                    },
+                )),
+            },
+        );
+
+        let batch = VectorBatch::dense(vec![st_col, list_col, map_col], n, 0);
+        let schema: Vec<LogicalType> = batch
+            .columns
+            .iter()
+            .map(|c| c.logical_type.clone())
+            .collect();
+
+        // Write with small page_rows=37 to exercise multi-page SWAR rep-level splitting.
+        let mut out = Vec::new();
+        let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            map_columns: vec![2],
+            page_rows: 37,
+            row_group_rows: 130,
+            ..ParquetWriteOptions::default()
+        })
+        .unwrap();
+        w.begin(&["st", "lst", "mp"], &schema, &mut out).unwrap();
+        w.write_batch(&batch, &mut out).unwrap();
+        w.finish(&mut out).unwrap();
+
+        let got = read_parquet_batches(
+            Arc::new(OwnedReadAt::from_vec(out)),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let mut row = 0usize;
+        for b in &got {
+            for r in 0..b.len() {
+                for ci in 0..3 {
+                    let got_v = b.columns[ci].slice_row_typed_scalar(r);
+                    let exp_v = batch.columns[ci].slice_row_typed_scalar(row);
+                    if ci == 0 {
+                        // Timestamp64(Second) is normalized to Millisecond on Parquet write.
+                        if let (ScalarValue::Struct(gv), ScalarValue::Struct(ev)) = (&got_v, &exp_v)
+                        {
+                            assert_eq!(gv.len(), ev.len());
+                            for (fi, ((gn, gval), (en, eval))) in
+                                gv.iter().zip(ev.iter()).enumerate()
+                            {
+                                assert_eq!(gn, en);
+                                if fi == 6 {
+                                    if let (
+                                        ScalarValue::Timestamp64 {
+                                            ticks: gt,
+                                            unit: TimeUnit::Millisecond,
+                                            tz_id: gtz,
+                                        },
+                                        ScalarValue::Timestamp64 {
+                                            ticks: et,
+                                            unit: TimeUnit::Second,
+                                            tz_id: etz,
+                                        },
+                                    ) = (gval, eval)
+                                    {
+                                        assert_eq!(*gt, *et * 1_000);
+                                        assert_eq!(gtz, etz);
+                                    } else {
+                                        panic!("unexpected timestamp field at row {row}: {gval:?}");
+                                    }
+                                } else {
+                                    assert_eq!(gval, eval, "struct field {fi} mismatch row {row}");
+                                }
+                            }
+                        } else {
+                            assert_eq!(got_v, exp_v, "null struct mismatch row {row}");
+                        }
+                    } else {
+                        assert_eq!(got_v, exp_v, "col {ci} mismatch row {row}");
+                    }
+                }
+                row += 1;
+            }
+        }
+        assert_eq!(row, n);
     }
 }

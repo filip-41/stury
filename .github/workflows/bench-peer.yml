@@ -67,8 +67,13 @@ jobs:
           esac
           if [ -n "$YQ_ARCH" ]; then
             mkdir -p "$HOME/.local/bin"
-            curl -fsSL "https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${YQ_ARCH}" \
-              -o "$HOME/.local/bin/yq" && chmod +x "$HOME/.local/bin/yq" || true
+            if curl -fsSL "https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${YQ_ARCH}" \
+              -o "$HOME/.local/bin/yq.tmp"; then
+              chmod +x "$HOME/.local/bin/yq.tmp"
+              mv "$HOME/.local/bin/yq.tmp" "$HOME/.local/bin/yq"
+            else
+              rm -f "$HOME/.local/bin/yq.tmp"
+            fi
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
 
@@ -80,8 +85,12 @@ jobs:
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           set -euo pipefail
-          brew install jq jaq yq dasel miller duckdb ripgrep xmlstarlet htmlq taplo qsv || \
-            brew install jq jaq yq dasel miller duckdb ripgrep xmlstarlet htmlq taplo
+          PKGS=(jq jaq yq dasel miller duckdb ripgrep xmlstarlet htmlq taplo qsv)
+          brew install "${PKGS[@]}" || {
+            for pkg in "${PKGS[@]}"; do
+              brew install "$pkg" || true
+            done
+          }
 
       - name: Install external CLI peers (Windows)
         if: runner.os == 'Windows'

@@ -32,7 +32,7 @@ use crate::formats::sty::StyFileMeta;
 use crate::formats::sty::{StyReadOptions, StyReader, StyWriteOptions, StyWriter};
 use crate::host::{
     ByteWrite, CachePadded, CancelToken, InlineExecutor, IoError, NeverCancel, ReadAt, StoreFile,
-    StoreLock, StoreVfs, SyncLock, WriteAtByteWrite,
+    StoreLock, StoreVfs, SyncLock, SyncOnceLock, WriteAtByteWrite,
 };
 use crate::io::checksum::xxh64_seed0;
 #[cfg(feature = "query-core")]
@@ -44,8 +44,9 @@ use crate::model::columnar::{
 use crate::model::write::FormatBatchWriter;
 
 use super::btree::{
-    CowBTreeStore, CowRoots, IdxPageCache, KvOp, PageDomain, prefix_upper_bound, scan_prefix_in,
-    seek_mvcc_cached, seek_mvcc_pk_cached, verify_index_file,
+    CowBTreeStore, CowRoots, IdxHotEpoch, IdxPageCache, KvOp, PageDomain, prefix_upper_bound,
+    scan_prefix_in, seek_mvcc_cached, seek_mvcc_pk_cached, seek_mvcc_pk_cached_probe,
+    verify_index_file,
 };
 use super::manifest::{
     CatalogState, ManifestLog, SidxSegmentMeta, StySegmentMeta, VLogFileMeta, VersionEdit,
@@ -69,10 +70,10 @@ use super::wire::{
     DEFAULT_WAL_BLOCK_EXP, LeafValue, ROW_OP_DELETE, ROW_OP_PUT, STORAGE_TIER_STY_SEG,
     STORAGE_TIER_TOMBSTONE, STORAGE_TIER_VLOG_INLINE, SUPERBLOCK_FLAG_CLEAN_SHUTDOWN,
     SUPERBLOCK_FLAG_STRICT_DURABILITY, SuperblockSlot, decode_row_payload, decode_sec_leaf,
-    derive_db_uuid, encode_pk_key, encode_pk_key_from_row, encode_pk_key_inline,
-    encode_row_payload, encode_sec_put_val, encode_sec_user_key, key_prefix_u32, mvcc_key,
-    mvcc_key_inline, split_mvcc_key, try_reserve_exact_checked, write_lock_frame,
-    write_lock_frame_opt_sync,
+    derive_db_uuid, encode_i64_pk_probe, encode_pk_key, encode_pk_key_from_row,
+    encode_pk_key_inline, encode_pk_probe_inline, encode_row_payload, encode_sec_put_val,
+    encode_sec_user_key, key_prefix_u32, mvcc_key, mvcc_key_inline, split_mvcc_key,
+    try_reserve_exact_checked, write_lock_frame, write_lock_frame_opt_sync,
 };
 use super::{
     CURRENT_FILE_NAME, ColumnSpec, CommitSeq, CompactStats, DbError, DbOptions, DbStatus,
@@ -154,16 +155,38 @@ struct CachedStripe {
     _guard: StripeBudgetGuard,
 }
 
-type CachedStyStripe = Arc<SyncLock<Option<CachedStripe>>>;
+#[inline]
+fn extract_projected_row(
+    batch: &OwnedBatch,
+    local: usize,
+    proj: Option<&[usize]>,
+) -> Vec<ScalarValue> {
+    match proj {
+        Some(&[c]) => vec![batch.columns[c].slice_row_typed_scalar(local)],
+        Some(p) => {
+            let mut v = Vec::with_capacity(p.len());
+            for &c in p {
+                v.push(batch.columns[c].slice_row_typed_scalar(local));
+            }
+            v
+        }
+        None => row_from_batch(batch, local),
+    }
+}
+
+struct StyEntryInner {
+    #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
+    ra: Arc<dyn ReadAt>,
+    reader: Arc<StyReader>,
+    single_stripe: SyncOnceLock<CachedStripe>,
+    stripe_cache: SyncLock<Option<CachedStripe>>,
+    cache_budget: Arc<StripeCacheBudget>,
+    can_cache_single: bool,
+    single_stripe_row_count: u64,
+}
 
 #[derive(Clone)]
-pub(super) struct StyEntry {
-    #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
-    pub(super) ra: Arc<dyn ReadAt>,
-    pub(super) reader: Arc<StyReader>,
-    stripe_cache: CachedStyStripe,
-    cache_budget: Arc<StripeCacheBudget>,
-}
+pub(super) struct StyEntry(Arc<StyEntryInner>);
 
 impl StyEntry {
     fn new(
@@ -171,16 +194,38 @@ impl StyEntry {
         reader: Arc<StyReader>,
         cache_budget: Arc<StripeCacheBudget>,
     ) -> Self {
-        Self {
+        let meta = reader.meta();
+        let is_single = meta.stripe_count() == 1;
+        let can_cache_single = is_single
+            && meta.table_raw_bytes() <= MAX_CACHED_STRIPE_BYTES
+            && meta
+                .stripe_row_count(0)
+                .is_some_and(|rc| rc <= MAX_CACHED_STRIPE_ROWS);
+        let single_stripe_row_count = if is_single { meta.row_count() } else { 0 };
+        Self(Arc::new(StyEntryInner {
             ra,
             reader,
-            stripe_cache: Arc::new(SyncLock::new(None)),
+            single_stripe: SyncOnceLock::new(),
+            stripe_cache: SyncLock::new(None),
             cache_budget,
-        }
+            can_cache_single,
+            single_stripe_row_count,
+        }))
+    }
+
+    #[inline]
+    pub(super) fn reader(&self) -> &Arc<StyReader> {
+        &self.0.reader
+    }
+
+    #[cfg(feature = "query-core")]
+    #[inline]
+    pub(super) fn ra(&self) -> &Arc<dyn ReadAt> {
+        &self.0.ra
     }
 
     fn locate_stripe(&self, ord: u64) -> Result<(usize, usize), DbError> {
-        let meta = self.reader.meta();
+        let meta = self.0.reader.meta();
         ensure!(
             ord < meta.row_count(),
             DbError::CorruptIndex("RowLocator ordinal OOB")
@@ -204,12 +249,50 @@ impl StyEntry {
         Ok((si, (ord - first) as usize))
     }
 
+    #[inline(never)]
+    fn populate_single_stripe(
+        &self,
+        num_table_cols: usize,
+    ) -> Result<Option<&OwnedBatch>, DbError> {
+        if let Some(cached) = self.0.single_stripe.get() {
+            return Ok(Some(&cached.batch));
+        }
+        if !self.0.can_cache_single {
+            return Ok(None);
+        }
+        let meta = self.0.reader.meta();
+        let est_bytes = meta.table_raw_bytes().max(4096);
+        // Serialize first-time population so concurrent readers do not double-reserve budget.
+        self.0.stripe_cache.with(|_| -> Result<(), DbError> {
+            if self.0.single_stripe.get().is_some() {
+                return Ok(());
+            }
+            let Some(guard) = self.0.cache_budget.try_reserve(est_bytes) else {
+                return Ok(());
+            };
+            let proj: Vec<usize> = (0..num_table_cols).collect();
+            let batch = Arc::new(self.0.reader.read_stripe(
+                0,
+                Some(&proj),
+                &StyReadOptions::default(),
+                &NeverCancel,
+            )?);
+            let _ = self.0.single_stripe.set(CachedStripe {
+                stripe_idx: 0,
+                batch,
+                _guard: guard,
+            });
+            Ok(())
+        })?;
+        Ok(self.0.single_stripe.get().map(|c| c.batch.as_ref()))
+    }
+
     fn cached_stripe(
         &self,
         si: usize,
         num_table_cols: usize,
     ) -> Result<Option<Arc<OwnedBatch>>, DbError> {
-        let meta = self.reader.meta();
+        let meta = self.0.reader.meta();
         if meta.table_raw_bytes() > MAX_CACHED_STRIPE_BYTES
             || meta
                 .stripe_row_count(si)
@@ -217,28 +300,28 @@ impl StyEntry {
         {
             return Ok(None);
         }
-        if let Some(batch) = self.stripe_cache.with(|c| {
+        if let Some(batch) = self.0.stripe_cache.with(|c| {
             c.as_ref()
                 .filter(|e| e.stripe_idx == si)
                 .map(|e| Arc::clone(&e.batch))
         }) {
             return Ok(Some(batch));
         }
-        let prev = self.stripe_cache.with(Option::take);
+        let prev = self.0.stripe_cache.with(Option::take);
         drop(prev);
         let n_stripes = (meta.stripe_count().max(1)) as u64;
         let est_bytes = meta.table_raw_bytes().div_ceil(n_stripes).max(4096);
-        let Some(guard) = self.cache_budget.try_reserve(est_bytes) else {
+        let Some(guard) = self.0.cache_budget.try_reserve(est_bytes) else {
             return Ok(None);
         };
         let proj: Vec<usize> = (0..num_table_cols).collect();
-        let batch = Arc::new(self.reader.read_stripe(
+        let batch = Arc::new(self.0.reader.read_stripe(
             si,
             Some(&proj),
             &StyReadOptions::default(),
             &NeverCancel,
         )?);
-        self.stripe_cache.with(|c| {
+        self.0.stripe_cache.with(|c| {
             *c = Some(CachedStripe {
                 stripe_idx: si,
                 batch: Arc::clone(&batch),
@@ -248,26 +331,51 @@ impl StyEntry {
         Ok(Some(batch))
     }
 
+    #[inline]
     pub(super) fn fetch_single_row(
         &self,
         ord: u64,
         proj: Option<&[usize]>,
         num_table_cols: usize,
     ) -> Result<Vec<ScalarValue>, DbError> {
-        let (si, local) = self.locate_stripe(ord)?;
-        if let Some(batch) = self.cached_stripe(si, num_table_cols)? {
-            return Ok(match proj {
-                Some(p) => p
-                    .iter()
-                    .map(|&c| batch.columns[c].slice_row_typed_scalar(local))
-                    .collect(),
-                None => row_from_batch(&batch, local),
-            });
+        if let Some(cached) = self.0.single_stripe.get() {
+            ensure!(
+                ord < self.0.single_stripe_row_count,
+                DbError::CorruptIndex("RowLocator ordinal OOB")
+            );
+            return Ok(extract_projected_row(&cached.batch, ord as usize, proj));
+        }
+        self.fetch_single_row_slow(ord, proj, num_table_cols)
+    }
+
+    #[inline(never)]
+    fn fetch_single_row_slow(
+        &self,
+        ord: u64,
+        proj: Option<&[usize]>,
+        num_table_cols: usize,
+    ) -> Result<Vec<ScalarValue>, DbError> {
+        if self.0.can_cache_single {
+            ensure!(
+                ord < self.0.single_stripe_row_count,
+                DbError::CorruptIndex("RowLocator ordinal OOB")
+            );
+            if let Some(batch) = self.populate_single_stripe(num_table_cols)? {
+                return Ok(extract_projected_row(batch, ord as usize, proj));
+            }
+        } else {
+            let (si, local) = self.locate_stripe(ord)?;
+            if let Some(batch) = self.cached_stripe(si, num_table_cols)? {
+                return Ok(extract_projected_row(&batch, local, proj));
+            }
         }
         let pv: Vec<usize> = proj.map_or_else(|| (0..num_table_cols).collect(), <[usize]>::to_vec);
-        let b =
-            self.reader
-                .fetch_rows(&[ord], Some(&pv), &StyReadOptions::default(), &NeverCancel)?;
+        let b = self.0.reader.fetch_rows(
+            &[ord],
+            Some(&pv),
+            &StyReadOptions::default(),
+            &NeverCancel,
+        )?;
         ensure!(
             !b.is_empty(),
             DbError::CorruptIndex("RowLocator ordinal OOB")
@@ -283,22 +391,33 @@ impl StyEntry {
         if ords.is_empty() {
             return Ok(Vec::new());
         }
-        let meta = self.reader.meta();
-        if meta.stripe_count() == 1
-            && let Some(batch) = self.cached_stripe(0, num_table_cols)?
-        {
-            let rc = meta.row_count();
+        if let Some(cached) = self.0.single_stripe.get() {
+            let rc = self.0.single_stripe_row_count;
             let mut out = Vec::with_capacity(ords.len());
             for &ord in ords {
                 ensure!(ord < rc, DbError::CorruptIndex("RowLocator ordinal OOB"));
-                out.push(row_from_batch(&batch, ord as usize));
+                out.push(row_from_batch(&cached.batch, ord as usize));
+            }
+            return Ok(out);
+        }
+        if self.0.can_cache_single
+            && let Some(batch) = self.populate_single_stripe(num_table_cols)?
+        {
+            let rc = self.0.single_stripe_row_count;
+            let mut out = Vec::with_capacity(ords.len());
+            for &ord in ords {
+                ensure!(ord < rc, DbError::CorruptIndex("RowLocator ordinal OOB"));
+                out.push(row_from_batch(batch, ord as usize));
             }
             return Ok(out);
         }
         let proj: Vec<usize> = (0..num_table_cols).collect();
-        let b =
-            self.reader
-                .fetch_rows(ords, Some(&proj), &StyReadOptions::default(), &NeverCancel)?;
+        let b = self.0.reader.fetch_rows(
+            ords,
+            Some(&proj),
+            &StyReadOptions::default(),
+            &NeverCancel,
+        )?;
         ensure!(
             b.len() == ords.len(),
             DbError::CorruptIndex("RowLocator ordinal OOB")
@@ -613,6 +732,23 @@ fn lookup_mvcc_map<'a, V>(
     (k_uk == uk && k_seq <= seq).then_some((k_seq, v))
 }
 
+#[inline]
+fn lookup_mvcc_layers_probe<'a, V>(
+    layers: &'a [Arc<BTreeMap<Vec<u8>, V>>],
+    probe: &[u8],
+    uk: &[u8],
+    seq: CommitSeq,
+) -> Option<(CommitSeq, &'a V)> {
+    if layers.is_empty() {
+        return None;
+    }
+    layers
+        .iter()
+        .filter_map(|l| lookup_mvcc_map(l, probe, uk, seq))
+        .max_by_key(|&(s, _)| s)
+}
+
+#[inline]
 fn lookup_mvcc_layers<'a, V>(
     layers: &'a [Arc<BTreeMap<Vec<u8>, V>>],
     uk: &[u8],
@@ -629,10 +765,7 @@ fn lookup_mvcc_layers<'a, V>(
         heap_buf = mvcc_key(uk, seq)?;
         &heap_buf
     };
-    Ok(layers
-        .iter()
-        .filter_map(|l| lookup_mvcc_map(l, probe, uk, seq))
-        .max_by_key(|&(s, _)| s))
+    Ok(lookup_mvcc_layers_probe(layers, probe, uk, seq))
 }
 
 fn prefix_range<'m, V>(
@@ -706,6 +839,7 @@ fn push_layer<V: Clone>(
 struct StoreRead<'a> {
     vfs: &'a dyn StoreVfs,
     idx: &'a IdxPageCache,
+    idx_epoch: Option<&'a IdxHotEpoch>,
     exp: u8,
     roots: CowRoots,
     sty: &'a BTreeMap<SegmentId, StyEntry>,
@@ -749,7 +883,7 @@ impl<'a> StoreRead<'a> {
         let b = if r.0 == 0 {
             None
         } else {
-            seek_mvcc_pk_cached(self.idx, r, uk, seq)?
+            seek_mvcc_pk_cached(self.idx, self.idx_epoch, r, uk, seq)?
         };
         match (m, b) {
             (Some((ms, mv)), Some((bs, _))) if ms >= bs => Ok(Some(mv.to_row_src())),
@@ -869,7 +1003,7 @@ impl<'a> StoreRead<'a> {
             }
         }
         let mut rows = fetch_batched_sty(sty_reqs, surviving.len(), proj, cancel, |sid| {
-            Ok(self.get_sty(sid)?.reader)
+            Ok(Arc::clone(self.get_sty(sid)?.reader()))
         })?;
         let mut out = Vec::with_capacity(surviving.len());
         for (i, (uk, src)) in surviving.into_iter().enumerate() {
@@ -1128,7 +1262,7 @@ impl WriterState {
         self.rt
             .sty_readers
             .get(&sid)
-            .map(|e| Arc::clone(&e.reader))
+            .map(|e| Arc::clone(e.reader()))
             .ok_or_else(|| DbError::MissingLiveSegment(SegmentKind::Sty.file_name(sid)))
     }
     fn apply_vdead(&mut self, vdead: impl IntoIterator<Item = (SegmentId, u64)>) {
@@ -1142,6 +1276,7 @@ impl WriterState {
         StoreRead {
             vfs,
             idx,
+            idx_epoch: None,
             exp: self.btree.page_size_exp(),
             roots: self.roots,
             sty: &self.rt.sty_readers,
@@ -1149,6 +1284,20 @@ impl WriterState {
         }
     }
     fn build_published_view(&self) -> Arc<PublishedView> {
+        let tables_list = self
+            .rt
+            .tables_mvcc
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let sty_list = self
+            .rt
+            .sty_readers
+            .iter()
+            .map(|(&id, e)| (id, e.clone()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Arc::new(PublishedView {
             roots: self.roots,
             page_size_exp: self.btree.page_size_exp(),
@@ -1157,15 +1306,18 @@ impl WriterState {
             #[cfg(feature = "query-core")]
             live_rows: self.live_rows,
             index_cache: self.btree.page_cache(),
+            idx_epoch: self.btree.hot_epoch(),
             mem_layers: self.rt.mem_layers.clone(),
             mem_sec_layers: self.rt.mem_sec_layers.clone(),
             mem_search: self.rt.mem_search.clone(),
             mem_search_seq: self.published_seq,
             tables: self.rt.tables_mvcc.clone(),
+            tables_list,
             indexes: self.rt.indexes_mvcc.clone(),
             segments: self.catalog.segments.clone(),
             sidx_segments: self.catalog.sidx_segments.clone(),
             sty_readers: self.rt.sty_readers.clone(),
+            sty_list,
             sidx_readers: self.rt.sidx_readers.clone(),
             vlog_readers: self.rt.vlog_readers.clone(),
         })

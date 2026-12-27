@@ -38,15 +38,18 @@ pub(super) struct PublishedView {
     #[cfg(feature = "query-core")]
     pub(super) live_rows: u64,
     pub(super) index_cache: Arc<IdxPageCache>,
+    pub(super) idx_epoch: Arc<IdxHotEpoch>,
     pub(super) mem_layers: Vec<Arc<BTreeMap<Vec<u8>, MemEntry>>>,
     pub(super) mem_sec_layers: Vec<Arc<BTreeMap<Vec<u8>, Vec<u8>>>>,
     pub(super) mem_search: BTreeMap<IndexId, Arc<MemSearchDelta>>,
     pub(super) mem_search_seq: CommitSeq,
     pub(super) tables: BTreeMap<TableId, Versioned<TableDef>>,
+    pub(super) tables_list: Box<[Versioned<TableDef>]>,
     pub(super) indexes: BTreeMap<IndexId, Versioned<IndexDef>>,
     pub(super) segments: BTreeMap<SegmentId, StySegmentMeta>,
     pub(super) sidx_segments: BTreeMap<SegmentId, SidxSegmentMeta>,
     pub(super) sty_readers: BTreeMap<SegmentId, StyEntry>,
+    pub(super) sty_list: Box<[(SegmentId, StyEntry)]>,
     pub(super) sidx_readers: BTreeMap<SegmentId, Arc<SidxReader>>,
     pub(super) vlog_readers: BTreeMap<SegmentId, Arc<dyn ReadAt>>,
 }
@@ -56,14 +59,32 @@ impl PublishedView {
         StoreRead {
             vfs,
             idx: self.index_cache.as_ref(),
+            idx_epoch: Some(self.idx_epoch.as_ref()),
             exp: self.page_size_exp,
             roots: self.roots,
             sty: &self.sty_readers,
             vlogs: &self.vlog_readers,
         }
     }
+    #[inline]
     pub(super) fn table_by_name(&self, name: &str, seq: CommitSeq) -> Option<&TableDef> {
-        vis(&self.tables, seq).find(|t| t.name == name)
+        for vt in &self.tables_list {
+            if vt.visible_at(seq) && vt.def.name == name {
+                return Some(&vt.def);
+            }
+        }
+        None
+    }
+    #[inline]
+    pub(super) fn get_sty_cached(&self, sid: SegmentId) -> Option<&StyEntry> {
+        let list = &self.sty_list;
+        if list.len() == 1 {
+            let e = &list[0];
+            return (e.0 == sid).then_some(&e.1);
+        }
+        list.binary_search_by_key(&sid, |&(id, _)| id)
+            .ok()
+            .map(|i| &list[i].1)
     }
     fn table_has_mem_entries(&self, tid: TableId, read_seq: CommitSeq) -> bool {
         self.mem_layers.iter().any(|l| {
@@ -328,10 +349,11 @@ impl ReadTx {
             .cloned()
             .collect()
     }
+    #[inline]
     fn table_req(&self, name: &str) -> Result<&TableDef, DbError> {
         self.view
             .table_by_name(name, self.read_seq)
-            .ok_or_else(|| DbError::NotFound(String::from(name)))
+            .ok_or_else(|| table_not_found(name))
     }
     fn index_req(&self, table_id: TableId, name: &str) -> Result<&IndexDef, DbError> {
         vis(&self.view.indexes, self.read_seq)
@@ -443,6 +465,7 @@ impl ReadTx {
             .collect())
     }
     /// Point-fetches selected columns of a single row by primary key at this snapshot's commit sequence.
+    #[inline]
     pub fn get_projected(
         &self,
         table: &str,
@@ -450,22 +473,167 @@ impl ReadTx {
         proj: Option<&[usize]>,
     ) -> Result<Option<Vec<ScalarValue>>, DbError> {
         let def = self.table_req(table)?;
-        validate_pk_len(pk, def)?;
-        let mut stack_buf = [0u8; 64];
-        let mut heap_buf = Vec::new();
-        let uk: &[u8] = if let Some(n) = encode_pk_key_inline(def.table_id, pk, &mut stack_buf)? {
-            &stack_buf[..n]
+        if pk.len() != def.pk_cols.len() {
+            return Err(pk_len_mismatch(pk.len(), def.pk_cols.len()));
+        }
+        if let [ScalarValue::Int64(v)] = *pk {
+            let probe = encode_i64_pk_probe(def.table_id, v, self.read_seq);
+            return self.get_by_encoded_pk(def, &probe[..13], &probe, proj);
+        }
+        self.get_projected_general(def, pk, proj)
+    }
+
+    #[inline(never)]
+    fn get_projected_general(
+        &self,
+        def: &TableDef,
+        pk: &[ScalarValue],
+        proj: Option<&[usize]>,
+    ) -> Result<Option<Vec<ScalarValue>>, DbError> {
+        let mut stack_buf = [0u8; 72];
+        if let Some(uk_len) =
+            encode_pk_probe_inline(def.table_id, pk, self.read_seq, &mut stack_buf)?
+        {
+            return self.get_by_encoded_pk(
+                def,
+                &stack_buf[..uk_len],
+                &stack_buf[..uk_len + 8],
+                proj,
+            );
+        }
+        let mut heap_uk = Vec::new();
+        encode_pk_key(def.table_id, pk, &mut heap_uk)?;
+        let heap_probe = mvcc_key(&heap_uk, self.read_seq)?;
+        self.get_by_encoded_pk(def, &heap_uk, &heap_probe, proj)
+    }
+
+    #[inline]
+    fn get_by_encoded_pk(
+        &self,
+        def: &TableDef,
+        uk: &[u8],
+        probe: &[u8],
+        proj: Option<&[usize]>,
+    ) -> Result<Option<Vec<ScalarValue>>, DbError> {
+        if self.view.mem_layers.is_empty() {
+            let root = self.view.roots.root(PageDomain::Pk.root_index());
+            if root.0 == 0 {
+                return Ok(None);
+            }
+            let Some((_, lv)) = seek_mvcc_pk_cached_probe(
+                self.view.index_cache.as_ref(),
+                Some(self.view.idx_epoch.as_ref()),
+                root,
+                uk,
+                probe,
+                self.read_seq,
+            )?
+            else {
+                return Ok(None);
+            };
+            return self.decode_leaf_value(def, uk, lv, proj);
+        }
+        self.get_with_mem_layers(def, uk, probe, proj)
+    }
+
+    #[inline]
+    fn decode_leaf_value(
+        &self,
+        def: &TableDef,
+        uk: &[u8],
+        lv: LeafValue,
+        proj: Option<&[usize]>,
+    ) -> Result<Option<Vec<ScalarValue>>, DbError> {
+        if lv.op_kind == ROW_OP_DELETE || lv.storage_tier == STORAGE_TIER_TOMBSTONE {
+            return Ok(None);
+        }
+        if proj.is_some_and(<[usize]>::is_empty) {
+            return Ok(Some(Vec::new()));
+        }
+        if lv.storage_tier == STORAGE_TIER_STY_SEG
+            && let Some(entry) = self.view.get_sty_cached(lv.segment_id)
+        {
+            return Ok(Some(entry.fetch_single_row(
+                u64::from(lv.row_ordinal),
+                proj,
+                def.columns.len(),
+            )?));
+        }
+        self.decode_leaf_value_slow(def, uk, lv, proj)
+    }
+
+    #[inline(never)]
+    fn decode_leaf_value_slow(
+        &self,
+        def: &TableDef,
+        uk: &[u8],
+        lv: LeafValue,
+        proj: Option<&[usize]>,
+    ) -> Result<Option<Vec<ScalarValue>>, DbError> {
+        let src = leaf_to_src(lv)?;
+        self.view
+            .ctx(self.engine.vfs.as_ref())
+            .decode_row_src(&def.columns, uk, src, proj)
+    }
+
+    #[inline(never)]
+    fn get_with_mem_layers(
+        &self,
+        def: &TableDef,
+        uk: &[u8],
+        probe: &[u8],
+        proj: Option<&[usize]>,
+    ) -> Result<Option<Vec<ScalarValue>>, DbError> {
+        let m = lookup_mvcc_layers_probe(&self.view.mem_layers, probe, uk, self.read_seq);
+        let root = self.view.roots.root(PageDomain::Pk.root_index());
+        let b = if root.0 == 0 {
+            None
         } else {
-            encode_pk_key(def.table_id, pk, &mut heap_buf)?;
-            &heap_buf
+            seek_mvcc_pk_cached_probe(
+                self.view.index_cache.as_ref(),
+                Some(self.view.idx_epoch.as_ref()),
+                root,
+                uk,
+                probe,
+                self.read_seq,
+            )?
         };
-        self.view.ctx(self.engine.vfs.as_ref()).get_row(
-            &self.view.mem_layers,
-            &def.columns,
-            uk,
-            self.read_seq,
-            proj,
-        )
+        match (m, b) {
+            (Some((ms, mv)), Some((bs, _))) if ms >= bs => {
+                self.decode_mem_entry_ref(def, uk, mv, proj)
+            }
+            (Some((_, mv)), None) => self.decode_mem_entry_ref(def, uk, mv, proj),
+            (_, Some((_, lv))) => self.decode_leaf_value(def, uk, lv, proj),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn decode_mem_entry_ref(
+        &self,
+        def: &TableDef,
+        uk: &[u8],
+        entry: &MemEntry,
+        proj: Option<&[usize]>,
+    ) -> Result<Option<Vec<ScalarValue>>, DbError> {
+        match entry {
+            MemEntry::Delete => Ok(None),
+            MemEntry::PutInline(bytes) => {
+                if proj.is_some_and(<[usize]>::is_empty) {
+                    return Ok(Some(Vec::new()));
+                }
+                let full = decode_row_payload(bytes, &def.columns)?;
+                Ok(Some(match proj {
+                    Some(p) => p.iter().map(|&c| full[c].clone()).collect(),
+                    None => full,
+                }))
+            }
+            MemEntry::PutVLog(ptr) => self.view.ctx(self.engine.vfs.as_ref()).decode_row_src(
+                &def.columns,
+                uk,
+                RowSrc::VLog(*ptr),
+                proj,
+            ),
+        }
     }
     pub(crate) fn count_visible_rows(
         &self,
@@ -617,7 +785,7 @@ impl ReadTx {
                 return Ok(Vec::new());
             }
             let ords: Vec<u64> = scored.iter().map(|sd| u64::from(sd.key)).collect();
-            let rows = if let Some(entry) = self.view.sty_readers.get(&seg.seg_id) {
+            let rows = if let Some(entry) = self.view.get_sty_cached(seg.seg_id) {
                 entry.fetch_many_rows(&ords, def.columns.len())?
             } else {
                 self.view
@@ -845,7 +1013,7 @@ impl ReadTx {
             .enumerate()
             .map(|(bi, ch)| {
                 ensure!(!cancel.is_cancelled(), DbError::Cancelled);
-                let mut b = entry.reader.fetch_rows(ch, Some(proj), &ropts, cancel)?;
+                let mut b = entry.reader().fetch_rows(ch, Some(proj), &ropts, cancel)?;
                 b.batch_seq = bi as u64;
                 Ok(b)
             })
@@ -948,7 +1116,11 @@ impl ReadTx {
             .filter(|s| s.table_id == tid)
             .map(|sm| {
                 let entry = self.view.ctx(self.engine.vfs.as_ref()).get_sty(sm.seg_id)?;
-                Ok((sm.clone(), entry.ra, entry.reader.meta_arc()))
+                Ok((
+                    sm.clone(),
+                    Arc::clone(entry.ra()),
+                    entry.reader().meta_arc(),
+                ))
             })
             .collect()
     }
@@ -965,6 +1137,18 @@ impl Drop for ReadTx {
     fn drop(&mut self) {
         self.engine.snapshots.unpin(self.slot_idx);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn table_not_found(name: &str) -> DbError {
+    DbError::NotFound(String::from(name))
+}
+
+#[cold]
+#[inline(never)]
+fn pk_len_mismatch(got: usize, exp: usize) -> DbError {
+    DbError::SchemaMismatch(format!("PK length {got} != {exp}"))
 }
 
 impl DbEngine {

@@ -1480,8 +1480,15 @@ fn run_once(spec: &CmdSpec, capture_stdout: bool) -> Result<(Vec<u8>, Option<u64
         let mut ru: libc::rusage =
             // SAFETY: `libc::rusage` is a plain C struct where all-zeroes is valid.
             unsafe { std::mem::zeroed() };
-        // SAFETY: Valid pid and pointers for `wait4`.
-        let rc = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
+        let rc = loop {
+            // SAFETY: Valid pid and pointers for `wait4`.
+            let r = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
+            if r == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            break r;
+        };
         let ok = rc == pid && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
         let rss_bytes = (rc == pid && ru.ru_maxrss > 0).then(|| maxrss_to_bytes(ru.ru_maxrss));
         (ok, rss_bytes)
@@ -1620,6 +1627,24 @@ fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn has_bin(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -1633,13 +1658,13 @@ fn has_bin(name: &str) -> bool {
         .collect();
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(name);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return true;
         }
         #[cfg(windows)]
         for ext in &exts {
             let cand_ext = dir.join(format!("{name}{ext}"));
-            if cand_ext.is_file() {
+            if is_executable_file(&cand_ext) {
                 return true;
             }
         }

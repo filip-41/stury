@@ -2,6 +2,7 @@
 //! prefix compression, 4-byte `norm_prefix_be` search hints, parental masked CRC32C checks,
 //! DAG/level anti-amplification guards, `FreeBitmap` page allocation, and MVCC `PendingFree`.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -9,7 +10,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use crate::host::{IoError, ReadAt, StoreFile, SyncLock};
+use crate::host::{IoError, ReadAt, StoreFile, SyncLock, SyncOnceLock};
 use crate::io::checksum::{Crc32c, mask_crc32c};
 
 use super::wire::{
@@ -91,14 +92,88 @@ struct PageHeader {
     right_most: (PageId, u32),
 }
 
+#[inline(always)]
 fn ensure_idx(ok: bool, msg: &'static str) -> Result<(), DbError> {
     ok.then_some(()).ok_or(DbError::CorruptIndex(msg))
 }
+
+#[inline(always)]
 fn norm_prefix_be(suf: &[u8]) -> u32 {
-    let mut b = [0u8; 4];
-    let n = suf.len().min(4);
-    b[..n].copy_from_slice(&suf[..n]);
-    u32::from_be_bytes(b)
+    if let Some(&chunk) = suf.first_chunk::<4>() {
+        u32::from_be_bytes(chunk)
+    } else {
+        let mut b = [0u8; 4];
+        let mut i = 0;
+        while i < suf.len() {
+            b[i] = suf[i];
+            i += 1;
+        }
+        u32::from_be_bytes(b)
+    }
+}
+
+/// Inline lexicographical byte comparison optimized for short B+Tree key slices,
+/// avoiding cross-dylib `_memcmp` calls on 4..32-byte keys and common prefixes.
+#[inline(always)]
+fn cmp_bytes_fast(a: &[u8], b: &[u8]) -> Ordering {
+    let min_len = a.len().min(b.len());
+    let (a_pre, b_pre) = (&a[..min_len], &b[..min_len]);
+    let (ac, ar) = a_pre.as_chunks::<8>();
+    let (bc, br) = b_pre.as_chunks::<8>();
+    for (xa, xb) in ac.iter().zip(bc.iter()) {
+        if u64::from_ne_bytes(*xa) != u64::from_ne_bytes(*xb) {
+            return u64::from_be_bytes(*xa).cmp(&u64::from_be_bytes(*xb));
+        }
+    }
+    let (ar, br) = if let (Some(a4), Some(b4)) = (ar.first_chunk::<4>(), br.first_chunk::<4>()) {
+        if u32::from_ne_bytes(*a4) != u32::from_ne_bytes(*b4) {
+            return u32::from_be_bytes(*a4).cmp(&u32::from_be_bytes(*b4));
+        }
+        (&ar[4..], &br[4..])
+    } else {
+        (ar, br)
+    };
+    for (&x, &y) in ar.iter().zip(br.iter()) {
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Inline byte-slice equality optimized for short B+Tree key prefixes and suffixes.
+#[inline(always)]
+fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    if (8..=16).contains(&n)
+        && let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+            a.first_chunk::<8>(),
+            b.first_chunk::<8>(),
+            a.last_chunk::<8>(),
+            b.last_chunk::<8>(),
+        )
+    {
+        return u64::from_ne_bytes(*a0) == u64::from_ne_bytes(*b0)
+            && u64::from_ne_bytes(*a1) == u64::from_ne_bytes(*b1);
+    }
+    if (4..8).contains(&n)
+        && let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+            a.first_chunk::<4>(),
+            b.first_chunk::<4>(),
+            a.last_chunk::<4>(),
+            b.last_chunk::<4>(),
+        )
+    {
+        return u32::from_ne_bytes(*a0) == u32::from_ne_bytes(*b0)
+            && u32::from_ne_bytes(*a1) == u32::from_ne_bytes(*b1);
+    }
+    if n == 2 {
+        return a[0] == b[0] && a[1] == b[1];
+    }
+    a == b
 }
 fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     a.iter()
@@ -273,6 +348,7 @@ fn branch_slot(page: &[u8], (off, klen, _): SlotEntry) -> Result<(PageId, u32, &
     Ok((cp, cc, &page[ks..ke]))
 }
 
+#[cfg(test)]
 fn branch_child_at(hdr: &PageHeader, page: &[u8], idx: usize) -> Result<PagePtr, DbError> {
     if idx < usize::from(hdr.slot_count) {
         let (cp, cc, _) = branch_slot(page, hdr.slot(page, idx)?)?;
@@ -282,45 +358,265 @@ fn branch_child_at(hdr: &PageHeader, page: &[u8], idx: usize) -> Result<PagePtr,
     }
 }
 
-fn lower_bound_slot(hdr: &PageHeader, page: &[u8], target: &[u8]) -> Result<usize, DbError> {
+#[inline(always)]
+fn page_slots<'a>(hdr: &PageHeader, page: &'a [u8]) -> Result<&'a [[u8; SLOT_LEN]], DbError> {
     let n = usize::from(hdr.slot_count);
+    let end = PAGE_HEADER_LEN + n * SLOT_LEN;
+    let raw = page
+        .get(PAGE_HEADER_LEN..end)
+        .ok_or(DbError::CorruptIndex("DBPG slot OOB"))?;
+    Ok(raw.as_chunks::<SLOT_LEN>().0)
+}
+
+#[inline(always)]
+fn leaf_key_suffix<'a>(page: &'a [u8], slot: &[u8; SLOT_LEN]) -> Result<&'a [u8], DbError> {
+    let st = usize::from(u16::from_le_bytes([slot[0], slot[1]]));
+    let ke = st + usize::from(u16::from_le_bytes([slot[2], slot[3]]));
+    ensure_idx(st >= PAGE_HEADER_LEN && ke <= page.len(), "leaf OOB")?;
+    Ok(&page[st..ke])
+}
+
+#[inline(always)]
+fn leaf_slot_raw<'a>(
+    page: &'a [u8],
+    slot: &[u8; SLOT_LEN],
+) -> Result<(&'a [u8], &'a [u8]), DbError> {
+    let st = usize::from(u16::from_le_bytes([slot[0], slot[1]]));
+    let ke = st + usize::from(u16::from_le_bytes([slot[2], slot[3]]));
+    ensure_idx(st >= PAGE_HEADER_LEN && ke + 2 <= page.len(), "leaf OOB")?;
+    let ve = ke + 2 + usize::from(u16::from_le_bytes([page[ke], page[ke + 1]]));
+    ensure_idx(ve <= page.len(), "leaf val OOB")?;
+    Ok((&page[st..ke], &page[ke + 2..ve]))
+}
+
+#[inline(always)]
+fn branch_key_suffix<'a>(page: &'a [u8], slot: &[u8; SLOT_LEN]) -> Result<&'a [u8], DbError> {
+    let st = usize::from(u16::from_le_bytes([slot[0], slot[1]]));
+    let ks = st + BRANCH_PTR_LEN;
+    let ke = ks + usize::from(u16::from_le_bytes([slot[2], slot[3]]));
+    ensure_idx(st >= PAGE_HEADER_LEN && ke <= page.len(), "branch OOB")?;
+    Ok(&page[ks..ke])
+}
+
+#[inline(always)]
+fn branch_child_from_slot(page: &[u8], slot: &[u8; SLOT_LEN]) -> Result<PagePtr, DbError> {
+    let st = usize::from(u16::from_le_bytes([slot[0], slot[1]]));
+    let ks = st + BRANCH_PTR_LEN;
+    ensure_idx(st >= PAGE_HEADER_LEN && ks <= page.len(), "branch OOB")?;
+    let hdr = &page[st..ks];
+    let cp = u64::from_le_bytes([
+        hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+    ]);
+    let cc = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let res = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    ensure_idx(cp != 0 && res == 0, "bad branch child")?;
+    Ok((cp, cc))
+}
+
+#[inline(always)]
+fn slot_hint(slot: &[u8; SLOT_LEN]) -> u32 {
+    u32::from_be_bytes([slot[4], slot[5], slot[6], slot[7]])
+}
+
+#[inline(always)]
+fn lower_bound_slots_binary(
+    page: &[u8],
+    slots: &[[u8; SLOT_LEN]],
+    tsuf: &[u8],
+    thint: u32,
+    is_br: bool,
+) -> Result<usize, DbError> {
+    let mut rem = slots;
+    let mut base = 0usize;
+    while !rem.is_empty() {
+        let mid = rem.len() >> 1;
+        let slot = &rem[mid];
+        let hint = slot_hint(slot);
+        if hint < thint {
+            base += mid + 1;
+            rem = &rem[mid + 1..];
+        } else if hint > thint {
+            rem = &rem[..mid];
+        } else {
+            let suf = if is_br {
+                branch_key_suffix(page, slot)?
+            } else {
+                leaf_key_suffix(page, slot)?
+            };
+            if cmp_bytes_fast(suf, tsuf) == Ordering::Less {
+                base += mid + 1;
+                rem = &rem[mid + 1..];
+            } else {
+                rem = &rem[..mid];
+            }
+        }
+    }
+    Ok(base)
+}
+
+#[derive(Clone, Copy)]
+struct InterpHint {
+    h_lo: u32,
+    h_hi: u32,
+    /// Fixed-point `((n - 1) << 32) / (h_hi - h_lo)` when `n >= 4 && h_hi > h_lo`, else `0`.
+    scale: u64,
+}
+
+impl InterpHint {
+    const NONE: Self = Self {
+        h_lo: 0,
+        h_hi: 0,
+        scale: 0,
+    };
+
+    fn build(hdr: &PageHeader, page: &[u8]) -> Self {
+        let Ok(slots) = page_slots(hdr, page) else {
+            return Self::NONE;
+        };
+        let n = slots.len();
+        if n < 4 {
+            return Self::NONE;
+        }
+        let h_lo = slot_hint(&slots[0]);
+        let h_hi = slot_hint(&slots[n - 1]);
+        if h_hi <= h_lo {
+            return Self::NONE;
+        }
+        let span = u64::from(h_hi - h_lo);
+        let scale = (((n - 1) as u64) << 32) / span;
+        Self { h_lo, h_hi, scale }
+    }
+}
+
+/// Searches `slots` for the first key suffix `>= tsuf` using precomputed fixed-point
+/// interpolation on the monotonic 4-byte `norm_prefix_be` hints, falling back to exact binary
+/// search on skewed ranges or duplicate-hint runs.
+#[inline(always)]
+fn lower_bound_slots_interp(
+    page: &[u8],
+    slots: &[[u8; SLOT_LEN]],
+    tsuf: &[u8],
+    interp: InterpHint,
+    is_br: bool,
+) -> Result<usize, DbError> {
+    let thint = norm_prefix_be(tsuf);
+    let n = slots.len();
+    if interp.scale == 0 {
+        return lower_bound_slots_binary(page, slots, tsuf, thint, is_br);
+    }
+    if thint < interp.h_lo {
+        return Ok(0);
+    }
+    if thint > interp.h_hi {
+        return Ok(n);
+    }
+    // `thint - h_lo <= h_hi - h_lo == span`, so `delta * scale <= (n - 1) << 32` without overflow.
+    let est = ((u64::from(thint - interp.h_lo) * interp.scale) >> 32) as usize;
+    let slot = &slots[est];
+    let h = slot_hint(slot);
+    if h == thint {
+        let suf = if is_br {
+            branch_key_suffix(page, slot)?
+        } else {
+            leaf_key_suffix(page, slot)?
+        };
+        if cmp_bytes_fast(suf, tsuf) == Ordering::Less {
+            let next = est + 1;
+            if next == n || slot_hint(&slots[next]) > thint {
+                return Ok(next);
+            }
+            return Ok(next + lower_bound_slots_binary(page, &slots[next..], tsuf, thint, is_br)?);
+        }
+        if est == 0 || slot_hint(&slots[est - 1]) < thint {
+            return Ok(est);
+        }
+        return lower_bound_slots_binary(page, &slots[..est], tsuf, thint, is_br);
+    }
+    if h < thint {
+        let next = est + 1;
+        if next == n || slot_hint(&slots[next]) > thint {
+            return Ok(next);
+        }
+        let hi = (est + 8).min(n - 1);
+        let h_hi_w = slot_hint(&slots[hi]);
+        if h_hi_w > thint {
+            return Ok(next + lower_bound_slots_binary(page, &slots[next..hi], tsuf, thint, is_br)?);
+        }
+        if h_hi_w < thint {
+            let after = hi + 1;
+            return Ok(after + lower_bound_slots_binary(page, &slots[after..], tsuf, thint, is_br)?);
+        }
+        return Ok(next + lower_bound_slots_binary(page, &slots[next..], tsuf, thint, is_br)?);
+    }
+    // `h > thint`
+    if est == 0 || slot_hint(&slots[est - 1]) < thint {
+        return Ok(est);
+    }
+    let lo = est.saturating_sub(8);
+    if lo == 0 || slot_hint(&slots[lo - 1]) < thint {
+        return Ok(lo + lower_bound_slots_binary(page, &slots[lo..est], tsuf, thint, is_br)?);
+    }
+    if slot_hint(&slots[lo]) > thint {
+        return lower_bound_slots_binary(page, &slots[..lo], tsuf, thint, is_br);
+    }
+    lower_bound_slots_binary(page, &slots[..est], tsuf, thint, is_br)
+}
+
+#[inline]
+fn lower_bound_branch_child(
+    hdr: &PageHeader,
+    page: &[u8],
+    target: &[u8],
+    interp: InterpHint,
+) -> Result<PagePtr, DbError> {
+    let slots = page_slots(hdr, page)?;
+    if slots.is_empty() {
+        return Ok(hdr.right_most);
+    }
+    let pfx = hdr.common_prefix(page)?;
+    if !pfx.is_empty() {
+        let cl = target.len().min(pfx.len());
+        match cmp_bytes_fast(&target[..cl], &pfx[..cl]) {
+            Ordering::Less => return branch_child_from_slot(page, &slots[0]),
+            Ordering::Greater => return Ok(hdr.right_most),
+            Ordering::Equal if target.len() < pfx.len() => {
+                return branch_child_from_slot(page, &slots[0]);
+            }
+            Ordering::Equal => {}
+        }
+    }
+    let idx = lower_bound_slots_interp(page, slots, &target[pfx.len()..], interp, true)?;
+    if idx < slots.len() {
+        branch_child_from_slot(page, &slots[idx])
+    } else {
+        Ok(hdr.right_most)
+    }
+}
+
+fn lower_bound_slot(hdr: &PageHeader, page: &[u8], target: &[u8]) -> Result<usize, DbError> {
+    let slots = page_slots(hdr, page)?;
+    let n = slots.len();
     if n == 0 {
         return Ok(0);
     }
     let pfx = hdr.common_prefix(page)?;
     if !pfx.is_empty() {
         let cl = target.len().min(pfx.len());
-        match target[..cl].cmp(&pfx[..cl]) {
+        match cmp_bytes_fast(&target[..cl], &pfx[..cl]) {
             Ordering::Less => return Ok(0),
             Ordering::Greater => return Ok(n),
             Ordering::Equal if target.len() < pfx.len() => return Ok(0),
             Ordering::Equal => {}
         }
     }
-    let (tsuf, is_br) = (&target[pfx.len()..], hdr.kind == KIND_BRANCH);
-    let thint = norm_prefix_be(tsuf);
-    let (mut lo, mut hi) = (0usize, n);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let sl = hdr.slot(page, mid)?;
-        let ord = match sl.2.cmp(&thint) {
-            Ordering::Equal => {
-                let suf = if is_br {
-                    branch_slot(page, sl)?.2
-                } else {
-                    leaf_slot(page, sl)?.0
-                };
-                suf.cmp(tsuf)
-            }
-            ne => ne,
-        };
-        if ord == Ordering::Less {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(lo)
+    let tsuf = &target[pfx.len()..];
+    lower_bound_slots_binary(
+        page,
+        slots,
+        tsuf,
+        norm_prefix_be(tsuf),
+        hdr.kind == KIND_BRANCH,
+    )
 }
 
 fn read_verified_page(
@@ -611,11 +907,177 @@ fn match_split_mvcc_key(
     Ok((uk_match, seq))
 }
 
+/// Completes an MVCC point lookup on a verified leaf page, comparing `common_prefix` at most
+/// once and decoding the matched value directly via `on_val`.
+#[inline]
+fn finish_leaf_mvcc_seek<T>(
+    hdr: &PageHeader,
+    page: &[u8],
+    interp: InterpHint,
+    user_key: &[u8],
+    probe: &[u8],
+    read_seq: CommitSeq,
+    on_val: impl FnOnce(&[u8]) -> Result<T, DbError>,
+) -> Result<Option<(CommitSeq, T)>, DbError> {
+    let slots = page_slots(hdr, page)?;
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    let pfx = hdr.common_prefix(page)?;
+    if pfx.len() <= user_key.len() {
+        if !pfx.is_empty() && !eq_bytes_fast(&user_key[..pfx.len()], pfx) {
+            return Ok(None);
+        }
+        let tsuf = &probe[pfx.len()..];
+        let idx = lower_bound_slots_interp(page, slots, tsuf, interp, false)?;
+        if idx >= slots.len() {
+            return Ok(None);
+        }
+        let (ks, val) = leaf_slot_raw(page, &slots[idx])?;
+        if ks.len() != tsuf.len() {
+            ensure_idx(pfx.len() + ks.len() >= 8, "short MVCC key")?;
+            return Ok(None);
+        }
+        let rem_uk = user_key.len() - pfx.len();
+        if !eq_bytes_fast(&ks[..rem_uk], &user_key[pfx.len()..]) {
+            return Ok(None);
+        }
+        let fseq = !u64::from_be_bytes(ks[rem_uk..].as_chunks::<8>().0[0]);
+        return if fseq <= read_seq {
+            Ok(Some((fseq, on_val(val)?)))
+        } else {
+            Ok(None)
+        };
+    }
+    // Rare path: leaf common prefix is longer than `user_key` (e.g., all slots share one user_key
+    // and part of `!seq`, or keys in this leaf are strictly longer than `user_key`).
+    let cl = probe.len().min(pfx.len());
+    let idx = match cmp_bytes_fast(&probe[..cl], &pfx[..cl]) {
+        Ordering::Less => 0,
+        Ordering::Greater => return Ok(None),
+        Ordering::Equal if probe.len() < pfx.len() => 0,
+        Ordering::Equal => {
+            lower_bound_slots_interp(page, slots, &probe[pfx.len()..], interp, false)?
+        }
+    };
+    if idx >= slots.len() {
+        return Ok(None);
+    }
+    let (ks, val) = leaf_slot_raw(page, &slots[idx])?;
+    let (matched, fseq) = match_split_mvcc_key(pfx, ks, user_key)?;
+    if matched && fseq <= read_seq {
+        Ok(Some((fseq, on_val(val)?)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Cold fallback descent for pages that miss or collide in [`IdxHotEpoch`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn seek_mvcc_cached_fallback<T>(
+    cache: &IdxPageCache,
+    epoch: Option<&IdxHotEpoch>,
+    domain: PageDomain,
+    mut cur: (PageId, u32),
+    mut exp_lvl: Option<u8>,
+    mut depth: usize,
+    user_key: &[u8],
+    probe: &[u8],
+    read_seq: CommitSeq,
+    on_val: impl FnOnce(&[u8]) -> Result<T, DbError>,
+) -> Result<Option<(CommitSeq, T)>, DbError> {
+    let max_pages = cache.max_pages();
+    while depth <= MAX_TREE_LEVEL as usize {
+        ensure_idx(cur.0 > 0 && cur.0 < max_pages, "B+Tree page_id OOB")?;
+        let (hdr, page) = read_verified_page_cached_and_fill(cache, epoch, cur.0, cur.1)?;
+        check_tree_node(&hdr, domain, exp_lvl)?;
+        match hdr.kind {
+            KIND_LEAF => {
+                return finish_leaf_mvcc_seek(
+                    &hdr,
+                    &page,
+                    InterpHint::NONE,
+                    user_key,
+                    probe,
+                    read_seq,
+                    on_val,
+                );
+            }
+            KIND_BRANCH => {
+                cur = lower_bound_branch_child(&hdr, &page, probe, InterpHint::NONE)?;
+                exp_lvl = Some(hdr.level - 1);
+                depth += 1;
+            }
+            _ => return Err(DbError::CorruptIndex("unexpected page kind")),
+        }
+    }
+    Err(DbError::CorruptIndex("B+Tree depth exceeded"))
+}
+
+/// Core zero-alloc MVCC B+Tree seek with a pre-encoded `(user_key, probe)` pair and optional
+/// lock-free snapshot epoch `IdxHotEpoch`, invoking `on_val` directly on the matched leaf value.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn seek_mvcc_cached_with_probe<T>(
+    cache: &IdxPageCache,
+    epoch: Option<&IdxHotEpoch>,
+    domain: PageDomain,
+    mut cur: (PageId, u32),
+    user_key: &[u8],
+    probe: &[u8],
+    read_seq: CommitSeq,
+    on_val: impl FnOnce(&[u8]) -> Result<T, DbError>,
+) -> Result<Option<(CommitSeq, T)>, DbError> {
+    if cur.0 == 0 {
+        return Ok(None);
+    }
+    let Some(ep) = epoch else {
+        return seek_mvcc_cached_fallback(
+            cache, None, domain, cur, None, 0, user_key, probe, read_seq, on_val,
+        );
+    };
+    let max_pages = cache.max_pages();
+    let mut exp_lvl = None::<u8>;
+    for depth in 0..=MAX_TREE_LEVEL as usize {
+        ensure_idx(cur.0 > 0 && cur.0 < max_pages, "B+Tree page_id OOB")?;
+        let Some(vp) = ep.get_verified(cur.0, cur.1) else {
+            return seek_mvcc_cached_fallback(
+                cache,
+                Some(ep),
+                domain,
+                cur,
+                exp_lvl,
+                depth,
+                user_key,
+                probe,
+                read_seq,
+                on_val,
+            );
+        };
+        check_tree_node(&vp.hdr, domain, exp_lvl)?;
+        match vp.hdr.kind {
+            KIND_LEAF => {
+                return finish_leaf_mvcc_seek(
+                    &vp.hdr, &vp.bytes, vp.interp, user_key, probe, read_seq, on_val,
+                );
+            }
+            KIND_BRANCH => {
+                cur = lower_bound_branch_child(&vp.hdr, &vp.bytes, probe, vp.interp)?;
+                exp_lvl = Some(vp.hdr.level - 1);
+            }
+            _ => return Err(DbError::CorruptIndex("unexpected page kind")),
+        }
+    }
+    Err(DbError::CorruptIndex("B+Tree depth exceeded"))
+}
+
 /// Core zero-alloc MVCC B+Tree seek invoking `on_val` on the matched leaf value slice.
 fn seek_mvcc_cached_with<T>(
     cache: &IdxPageCache,
+    epoch: Option<&IdxHotEpoch>,
     domain: PageDomain,
-    mut cur: (PageId, u32),
+    cur: (PageId, u32),
     user_key: &[u8],
     read_seq: CommitSeq,
     on_val: impl FnOnce(&[u8]) -> Result<T, DbError>,
@@ -631,36 +1093,7 @@ fn seek_mvcc_cached_with<T>(
         heap_buf = super::wire::mvcc_key(user_key, read_seq)?;
         &heap_buf
     };
-    let max_pages = cache.len() / (cache.ps as u64);
-    let mut exp_lvl = None::<u8>;
-    for _ in 0..=MAX_TREE_LEVEL {
-        ensure_idx(cur.0 > 0 && cur.0 < max_pages, "B+Tree page_id OOB")?;
-        let (hdr, page) = read_verified_page_cached(cache, cur.0, cur.1)?;
-        check_tree_node(&hdr, domain, exp_lvl)?;
-        match hdr.kind {
-            KIND_LEAF => {
-                let idx = lower_bound_slot(&hdr, &page, probe)?;
-                if idx >= usize::from(hdr.slot_count) {
-                    return Ok(None);
-                }
-                let (ks, val) = leaf_slot(&page, hdr.slot(&page, idx)?)?;
-                let pfx = hdr.common_prefix(&page)?;
-                let (matched, fseq) = match_split_mvcc_key(pfx, ks, user_key)?;
-                return if matched && fseq <= read_seq {
-                    Ok(Some((fseq, on_val(val)?)))
-                } else {
-                    Ok(None)
-                };
-            }
-            KIND_BRANCH => {
-                let idx = lower_bound_slot(&hdr, &page, probe)?;
-                cur = branch_child_at(&hdr, &page, idx)?;
-                exp_lvl = Some(hdr.level - 1);
-            }
-            _ => return Err(DbError::CorruptIndex("unexpected page kind")),
-        }
-    }
-    Err(DbError::CorruptIndex("B+Tree depth exceeded"))
+    seek_mvcc_cached_with_probe(cache, epoch, domain, cur, user_key, probe, read_seq, on_val)
 }
 
 /// Seeks the newest MVCC version of `user_key` with `commit_seq <= read_seq` using `cache`,
@@ -672,21 +1105,45 @@ pub(crate) fn seek_mvcc_cached(
     user_key: &[u8],
     read_seq: CommitSeq,
 ) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
-    seek_mvcc_cached_with(cache, domain, cur, user_key, read_seq, copy_vec)
+    seek_mvcc_cached_with(cache, None, domain, cur, user_key, read_seq, copy_vec)
 }
 
 /// Zero-allocation PK MVCC lookup decoding `LeafValue` directly from the cached leaf page.
 pub(crate) fn seek_mvcc_pk_cached(
     cache: &IdxPageCache,
+    epoch: Option<&IdxHotEpoch>,
     cur: (PageId, u32),
     user_key: &[u8],
     read_seq: CommitSeq,
 ) -> Result<Option<(CommitSeq, LeafValue)>, DbError> {
     seek_mvcc_cached_with(
         cache,
+        epoch,
         PageDomain::Pk,
         cur,
         user_key,
+        read_seq,
+        LeafValue::decode,
+    )
+}
+
+/// Zero-allocation PK MVCC lookup with a pre-encoded `(user_key, probe)` pair and lock-free epoch.
+#[inline]
+pub(crate) fn seek_mvcc_pk_cached_probe(
+    cache: &IdxPageCache,
+    epoch: Option<&IdxHotEpoch>,
+    cur: (PageId, u32),
+    user_key: &[u8],
+    probe: &[u8],
+    read_seq: CommitSeq,
+) -> Result<Option<(CommitSeq, LeafValue)>, DbError> {
+    seek_mvcc_cached_with_probe(
+        cache,
+        epoch,
+        PageDomain::Pk,
+        cur,
+        user_key,
+        probe,
         read_seq,
         LeafValue::decode,
     )
@@ -1248,8 +1705,61 @@ struct CachedSlot {
     verified: Option<(u32, PageHeader)>,
 }
 
-/// Bytes of whole index pages kept by one store's [`IdxPageCache`].
+struct VerifiedPage {
+    pid: PageId,
+    crc: u32,
+    hdr: PageHeader,
+    interp: InterpHint,
+    bytes: Arc<[u8]>,
+}
+
+/// Bytes of whole index pages kept across one store's [`IdxPageCache`] and [`IdxHotEpoch`].
 const PAGE_CACHE_BYTES: usize = 4 << 20;
+
+/// Snapshot-epoch lock-free verified page table for CoW B+Tree readers.
+///
+/// Each direct-mapped slot is populated at most once after full parental CRC32C verification.
+/// Because CoW B+Tree pages reachable from a `PublishedView`'s `roots` are immutable for the
+/// lifetime of any pinned snapshot, warm hits cost a single Acquire load with zero mutexes and
+/// zero `Arc` refcount traffic. Collisions in working sets exceeding `slots.len()` pages fall
+/// back cleanly to the bounded evicting [`IdxPageCache`].
+pub(crate) struct IdxHotEpoch {
+    slots: Box<[SyncOnceLock<VerifiedPage>]>,
+    mask: usize,
+}
+
+impl IdxHotEpoch {
+    fn new(ps: usize) -> Self {
+        let half = ((PAGE_CACHE_BYTES / ps) / 2).max(1);
+        let n = half.next_power_of_two();
+        let slots: Vec<SyncOnceLock<VerifiedPage>> = (0..n).map(|_| SyncOnceLock::new()).collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            mask: n - 1,
+        }
+    }
+
+    #[inline(always)]
+    fn get_verified(&self, pid: PageId, exp_crc: u32) -> Option<&VerifiedPage> {
+        let vp = self.slots[(pid as usize) & self.mask].get()?;
+        (vp.pid == pid && vp.crc == exp_crc).then_some(vp)
+    }
+
+    #[inline]
+    fn try_insert(&self, pid: PageId, crc: u32, hdr: PageHeader, bytes: Arc<[u8]>) {
+        let slot = &self.slots[(pid as usize) & self.mask];
+        if slot.get().is_none() {
+            let interp = InterpHint::build(&hdr, &bytes);
+            let _ = slot.set(VerifiedPage {
+                pid,
+                crc,
+                hdr,
+                interp,
+                bytes,
+            });
+        }
+    }
+}
 
 /// Bounded direct-mapped verified-page cache over a store's `INDEX-*.idx` reader.
 ///
@@ -1259,6 +1769,8 @@ const PAGE_CACHE_BYTES: usize = 4 << 20;
 pub(crate) struct IdxPageCache {
     inner: Arc<dyn ReadAt>,
     ps: usize,
+    exp: u8,
+    mask: usize,
     file_len: AtomicU64,
     slots: SyncLock<(u64, Vec<Option<CachedSlot>>)>,
 }
@@ -1266,28 +1778,36 @@ pub(crate) struct IdxPageCache {
 type CacheHit = (Arc<[u8]>, Option<(u32, PageHeader)>);
 
 impl IdxPageCache {
-    fn new(inner: Arc<dyn ReadAt>, ps: usize, file_len: u64) -> Self {
-        let n = (PAGE_CACHE_BYTES / ps).max(1);
+    fn new(inner: Arc<dyn ReadAt>, exp: u8, ps: usize, file_len: u64) -> Self {
+        let half = ((PAGE_CACHE_BYTES / ps) / 2).max(1);
+        let n = half.next_power_of_two();
         Self {
             inner,
             ps,
+            exp,
+            mask: n - 1,
             file_len: AtomicU64::new(file_len),
             slots: SyncLock::new((0, (0..n).map(|_| None).collect())),
         }
+    }
+    #[inline(always)]
+    fn max_pages(&self) -> u64 {
+        self.file_len.load(AtomicOrdering::Acquire) >> self.exp
     }
     pub(crate) fn note_write_end(&self, end: u64) {
         self.file_len.fetch_max(end, AtomicOrdering::Release);
     }
     fn invalidate(&self, pid: PageId) {
+        let idx = (pid as usize) & self.mask;
         self.slots.with(|(g, s)| {
             *g += 1;
-            let n = s.len();
-            s[(pid % n as u64) as usize] = None;
+            s[idx] = None;
         });
     }
     fn lookup(&self, pid: PageId) -> (u64, Option<CacheHit>) {
+        let idx = (pid as usize) & self.mask;
         self.slots.with(|(g, s)| {
-            let slot = s[(pid % s.len() as u64) as usize]
+            let slot = s[idx]
                 .as_ref()
                 .filter(|e| e.pid == pid)
                 .map(|e| (Arc::clone(&e.bytes), e.verified));
@@ -1301,10 +1821,10 @@ impl IdxPageCache {
         bytes: Arc<[u8]>,
         verified: Option<(u32, PageHeader)>,
     ) {
+        let idx = (pid as usize) & self.mask;
         self.slots.with(|(g, s)| {
             if *g == g0 {
-                let n = s.len();
-                s[(pid % n as u64) as usize] = Some(CachedSlot {
+                s[idx] = Some(CachedSlot {
                     pid,
                     bytes,
                     verified,
@@ -1343,6 +1863,20 @@ fn read_verified_page_cached(
     Ok((hdr, bytes))
 }
 
+#[inline(never)]
+fn read_verified_page_cached_and_fill(
+    cache: &IdxPageCache,
+    epoch: Option<&IdxHotEpoch>,
+    pid: PageId,
+    exp_crc: u32,
+) -> Result<(PageHeader, Arc<[u8]>), DbError> {
+    let (hdr, bytes) = read_verified_page_cached(cache, pid, exp_crc)?;
+    if let Some(ep) = epoch {
+        ep.try_insert(pid, exp_crc, hdr, Arc::clone(&bytes));
+    }
+    Ok((hdr, bytes))
+}
+
 impl ReadAt for IdxPageCache {
     fn len(&self) -> u64 {
         self.file_len.load(AtomicOrdering::Acquire)
@@ -1351,7 +1885,7 @@ impl ReadAt for IdxPageCache {
         if buf.len() != self.ps || !off.is_multiple_of(self.ps as u64) {
             return self.inner.read_exact_at(off, buf);
         }
-        let pid = off / self.ps as u64;
+        let pid = off >> self.exp;
         let (g0, hit) = self.lookup(pid);
         if let Some((b, _)) = hit {
             buf.copy_from_slice(&b);
@@ -1365,6 +1899,7 @@ impl ReadAt for IdxPageCache {
 
 pub(crate) struct CowBTreeStore {
     reader: Arc<IdxPageCache>,
+    hot_epoch: Arc<IdxHotEpoch>,
     writer: Option<Arc<dyn StoreFile>>,
     page_size_exp: u8,
     page_size: usize,
@@ -1402,7 +1937,13 @@ impl CowBTreeStore {
         roots.set_root(3, (1, crc1));
         Ok((
             Self {
-                reader: Arc::new(IdxPageCache::new(reader, ps, 2 * (ps as u64))),
+                reader: Arc::new(IdxPageCache::new(
+                    reader,
+                    page_size_exp,
+                    ps,
+                    2 * (ps as u64),
+                )),
+                hot_epoch: Arc::new(IdxHotEpoch::new(ps)),
                 writer: Some(file),
                 page_size_exp,
                 page_size: ps,
@@ -1444,7 +1985,8 @@ impl CowBTreeStore {
             cur_len
         };
         Ok(Self {
-            reader: Arc::new(IdxPageCache::new(reader, ps, file_len)),
+            reader: Arc::new(IdxPageCache::new(reader, page_size_exp, ps, file_len)),
+            hot_epoch: Arc::new(IdxHotEpoch::new(ps)),
             writer,
             page_size_exp,
             page_size: ps,
@@ -1457,6 +1999,9 @@ impl CowBTreeStore {
     }
     pub(crate) fn page_cache(&self) -> Arc<IdxPageCache> {
         Arc::clone(&self.reader)
+    }
+    pub(crate) fn hot_epoch(&self) -> Arc<IdxHotEpoch> {
+        Arc::clone(&self.hot_epoch)
     }
     pub(crate) const fn page_size_exp(&self) -> u8 {
         self.page_size_exp
@@ -1483,6 +2028,10 @@ impl CowBTreeStore {
         batches: &[(PageDomain, &[KvOp])],
         gc_horizon: CommitSeq,
     ) -> Result<(CowRoots, u64, u64), DbError> {
+        // Rotate the snapshot lock-free epoch before writing any recycled pages so the next
+        // published view never inherits stale slots for rewritten page IDs (untouched pages
+        // remain warm in `IdxPageCache` and are promoted without disk reads or CRC re-checks).
+        self.hot_epoch = Arc::new(IdxHotEpoch::new(self.page_size));
         let writer = self.writer.as_ref().ok_or(DbError::ReadOnly)?;
         let r = self.reader.as_ref();
         let (free_bits, old_fb) = load_free_bitmap(r, self.page_size, roots.root(3), alloc_pages)?;
@@ -2239,5 +2788,119 @@ mod tests {
         raw_r.read_exact_at(off, &mut b).unwrap();
         f.write_all_at(off, &[b[0] ^ 0xFF]).unwrap();
         assert!(verify_index_file(raw_r.as_ref(), 12, roots2, alloc2).is_err());
+    }
+
+    #[test]
+    fn interp_hot_epoch_parity_across_skewed_prefix_and_multiversion_mvcc() {
+        let vfs = MemStoreVfs::new();
+        let f: Arc<dyn StoreFile> =
+            Arc::from(vfs.create_file(&SegmentKind::Index.file_name(7)).unwrap());
+        let raw_r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
+        let (mut store, roots, alloc) =
+            CowBTreeStore::bootstrap(Arc::clone(&f), Arc::clone(&raw_r), 12).unwrap();
+
+        // Build a mixed dataset exercising:
+        // 1. Uniform sequential keys
+        // 2. Heavily skewed cluster + extreme outlier forcing interpolation fallback
+        // 3. Long shared-prefix keys (`h_lo == h_hi` / identical 4-byte suffix hints)
+        // 4. Variable-length prefix-of-another-key byte sequences
+        // 5. Multi-version MVCC runs (40 versions of the same user key -> `pfx.len() > uk.len()`)
+        let mut ops: Vec<KvOp> = Vec::new();
+        let mut probe_keys: Vec<Vec<u8>> = Vec::new();
+
+        // 1. Uniform & skewed integer keys under table 1
+        for i in 0u64..400 {
+            let mut k = 1u32.to_be_bytes().to_vec();
+            k.extend_from_slice(&(i * 3).to_be_bytes());
+            ops.push((
+                mvcc_key(&k, 1).unwrap(),
+                Some(LeafValue::encode_sty(10, i as u32).unwrap()),
+            ));
+            probe_keys.push(k);
+        }
+        for outlier in [1_000_000u64, u64::MAX / 2, u64::MAX - 1] {
+            let mut k = 1u32.to_be_bytes().to_vec();
+            k.extend_from_slice(&outlier.to_be_bytes());
+            ops.push((
+                mvcc_key(&k, 1).unwrap(),
+                Some(LeafValue::encode_sty(10, 999).unwrap()),
+            ));
+            probe_keys.push(k);
+        }
+        // Missing keys (below min, between gaps, above max)
+        for miss in [1u64, 2, 5, 500_000, u64::MAX] {
+            let mut k = 1u32.to_be_bytes().to_vec();
+            k.extend_from_slice(&miss.to_be_bytes());
+            probe_keys.push(k);
+        }
+
+        // 2. Identical 16-byte prefix keys (identical suffix hints) under table 2
+        for i in 0u16..180 {
+            let mut k = 2u32.to_be_bytes().to_vec();
+            k.extend_from_slice(b"shared_prefix_16");
+            k.extend_from_slice(&i.to_be_bytes());
+            ops.push((
+                mvcc_key(&k, 1).unwrap(),
+                Some(LeafValue::encode_sty(20, u32::from(i)).unwrap()),
+            ));
+            probe_keys.push(k);
+        }
+
+        // 3. Variable-length prefix keys under table 3
+        for s in [&b""[..], b"a", b"ab", b"abc", b"abd", b"b"] {
+            let mut k = 3u32.to_be_bytes().to_vec();
+            k.extend_from_slice(s);
+            ops.push((
+                mvcc_key(&k, 1).unwrap(),
+                Some(LeafValue::encode_sty(30, s.len() as u32).unwrap()),
+            ));
+            probe_keys.push(k);
+        }
+        for miss in [&b"aa"[..], b"abba", b"abce", b"z"] {
+            let mut k = 3u32.to_be_bytes().to_vec();
+            k.extend_from_slice(miss);
+            probe_keys.push(k);
+        }
+
+        // 4. Multi-version MVCC single key under table 4 (40 versions -> spans whole leaf prefix)
+        let mut mv_key = 4u32.to_be_bytes().to_vec();
+        mv_key.extend_from_slice(b"hot");
+        for seq in 1u64..=40 {
+            ops.push((
+                mvcc_key(&mv_key, seq).unwrap(),
+                Some(LeafValue::encode_sty(40, seq as u32).unwrap()),
+            ));
+        }
+        probe_keys.push(mv_key.clone());
+
+        let (roots, _, _) = store
+            .apply_batch(roots, alloc, PageDomain::Pk, 40, &ops, 0)
+            .unwrap();
+        store.sync_data().unwrap();
+        store.on_superblock_synced();
+
+        let cache = store.page_cache();
+        let epoch = store.hot_epoch();
+        // Run twice: first populates `IdxHotEpoch`, second hits 100% warm lock-free `IdxHotEpoch`.
+        for _pass in 0..2 {
+            for k in &probe_keys {
+                for seq in [0u64, 1, 20, 40, 100] {
+                    let expected = seek_mvcc_from(raw_r.as_ref(), 12, roots.root(1), k, seq)
+                        .unwrap()
+                        .map(|(s, v)| (s, LeafValue::decode(&v).unwrap()));
+                    let probe = mvcc_key(k, seq).unwrap();
+                    let got = seek_mvcc_pk_cached_probe(
+                        &cache,
+                        Some(&epoch),
+                        roots.root(1),
+                        k,
+                        &probe,
+                        seq,
+                    )
+                    .unwrap();
+                    assert_eq!(got, expected, "mismatch for key={k:?} seq={seq}");
+                }
+            }
+        }
     }
 }

@@ -45,10 +45,10 @@ fn open_live_segments(
             Arc::clone(cache_budget),
         )?;
         if validate_all {
-            entry.reader.validate(&InlineExecutor, &NeverCancel)?;
+            entry.reader().validate(&InlineExecutor, &NeverCancel)?;
         }
         ensure!(
-            smeta.row_count == entry.reader.meta().row_count(),
+            smeta.row_count == entry.reader().meta().row_count(),
             DbError::CorruptManifest("segment row_count mismatch")
         );
         sty_readers.insert(sid, entry);
@@ -56,7 +56,7 @@ fn open_live_segments(
     for (&sid, smeta) in &cat.sidx_segments {
         let sty_rc = sty_readers
             .get(&smeta.bound_sty_id)
-            .map(|e| e.reader.meta().row_count())
+            .map(|e| e.reader().meta().row_count())
             .ok_or(DbError::CorruptSearch("sidx bound to missing .sty"))?;
         let exp_fc = cat.indexes.get(&smeta.index_id).map(|i| i.cols.len());
         let sr = open_sidx(vfs, sid, smeta, sty_rc, exp_fc)?;
@@ -364,6 +364,7 @@ impl DbEngine {
                 let rctx = StoreRead {
                     vfs: vfs.as_ref(),
                     idx: idx_c_p4.as_ref(),
+                    idx_epoch: None,
                     exp: exp_p4,
                     roots,
                     sty: &sty_readers,
@@ -764,7 +765,7 @@ impl DbEngine {
                     STORAGE_TIER_STY_SEG => {
                         let rc = sty_readers
                             .get(&lv.segment_id)
-                            .map(|e| e.reader.meta().row_count())
+                            .map(|e| e.reader().meta().row_count())
                             .ok_or(DbError::CorruptIndex("B+Tree leaf references missing .sty"))?;
                         ensure!(
                             u64::from(lv.row_ordinal) < rc,

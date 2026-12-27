@@ -199,18 +199,29 @@ pub fn materialize_fixtures(
         return Ok(());
     }
 
-    let mut written = 0usize;
-    let mut cached = 0usize;
+    let mut drifts = Vec::new();
     for (rel, bytes) in &generated {
         let actual_hash = sha256_hex(bytes);
         if let Some(expected) = manifest.generated.get(rel)
             && !expected.is_empty()
             && *expected != actual_hash
         {
-            return Err(format!(
-                "generator drift for {rel}: manifest has {expected}, generator produced {actual_hash}"
+            drifts.push(format!(
+                "{rel}: manifest has {expected}, generator produced {actual_hash}"
             ));
         }
+    }
+    if !drifts.is_empty() {
+        return Err(format!(
+            "generator drift detected (re-pin bench/fixtures.toml with `stury-bench fixtures --print-hashes`):\n  {}",
+            drifts.join("\n  ")
+        ));
+    }
+
+    let mut written = 0usize;
+    let mut cached = 0usize;
+    for (rel, bytes) in &generated {
+        let actual_hash = sha256_hex(bytes);
         let path = fixtures_dir.join(rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -1198,4 +1209,39 @@ fn gen_nested_parquet(rows: usize) -> Result<Vec<u8>, String> {
     w.finish(&mut out)
         .map_err(|e| format!("nested pq finish: {e}"))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_fixtures_match_manifest() {
+        let manifest = load_manifest(&default_manifest_path()).expect("load fixtures.toml");
+        let generated = build_all_generated().expect("build_all_generated");
+
+        let mut diffs = Vec::new();
+        for (rel, bytes) in &generated {
+            let actual = sha256_hex(bytes);
+            match manifest.generated.get(rel) {
+                Some(expected) if *expected == actual => {}
+                Some(expected) => {
+                    diffs.push(format!("drift {rel}: manifest={expected} actual={actual}"))
+                }
+                None => diffs.push(format!("missing in manifest: \"{rel}\" = \"{actual}\"")),
+            }
+        }
+        for rel in manifest.generated.keys() {
+            if !generated.contains_key(rel) {
+                diffs.push(format!("orphaned in manifest: {rel}"));
+            }
+        }
+
+        assert!(
+            diffs.is_empty(),
+            "bench/fixtures.toml is out of sync with build_all_generated() \
+             (run `stury-bench fixtures --print-hashes` to update):\n  {}",
+            diffs.join("\n  ")
+        );
+    }
 }

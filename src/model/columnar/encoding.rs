@@ -762,20 +762,47 @@ pub(crate) fn encode_rle_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>
             }
         }};
     }
-    let pack = |sl: &[u32], dst: &mut Vec<u8>| {
+    let mut pack_buf = [0u8; 1024];
+    let mut pack = |sl: &[u32], dst: &mut Vec<u8>| {
         if sl.is_empty() {
             return;
         }
         let groups = sl.len().div_ceil(8);
         write_uleb128(((groups as u64) << 1) | 1, dst);
         if bw <= 16 {
-            let mut buf = [0u8; 1024];
-            if bw <= 8 {
-                pack_w!(u64, 8, sl, buf);
-            } else {
-                pack_w!(u128, 16, sl, buf);
+            macro_rules! pack_const {
+                ($bw_c:expr) => {{
+                    let ((chunks, rem), mut p) = (sl.as_chunks::<8>(), 0usize);
+                    for g in chunks {
+                        let acc = u64::from(g[0])
+                            | (u64::from(g[1]) << $bw_c)
+                            | (u64::from(g[2]) << ($bw_c * 2))
+                            | (u64::from(g[3]) << ($bw_c * 3))
+                            | (u64::from(g[4]) << ($bw_c * 4))
+                            | (u64::from(g[5]) << ($bw_c * 5))
+                            | (u64::from(g[6]) << ($bw_c * 6))
+                            | (u64::from(g[7]) << ($bw_c * 7));
+                        pack_buf[p..p + 8].copy_from_slice(&acc.to_le_bytes());
+                        p += $bw_c;
+                    }
+                    if !rem.is_empty() {
+                        let acc = rem
+                            .iter()
+                            .enumerate()
+                            .fold(0u64, |a, (k, &v)| a | (u64::from(v) << ($bw_c * k)));
+                        pack_buf[p..p + 8].copy_from_slice(&acc.to_le_bytes());
+                    }
+                }};
             }
-            dst.extend_from_slice(&buf[..groups * bw]);
+            match bw {
+                1 => pack_const!(1),
+                2 => pack_const!(2),
+                3 => pack_const!(3),
+                4 => pack_const!(4),
+                5..=8 => pack_w!(u64, 8, sl, pack_buf),
+                _ => pack_w!(u128, 16, sl, pack_buf),
+            }
+            dst.extend_from_slice(&pack_buf[..groups * bw]);
             return;
         }
         let mask = if bit_width == 32 {
@@ -816,6 +843,134 @@ pub(crate) fn encode_rle_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>
             }
             write_uleb128((run as u64) << 1, out);
             out.extend_from_slice(&v.to_le_bytes()[..byte_w]);
+            if g + run_g == n8 {
+                if pos < n {
+                    pack(&values[pos..n], out);
+                }
+                return;
+            }
+            (g, bp_start) = (g + run_g, g + run_g);
+            continue;
+        }
+        g += 1;
+        if g - bp_start == 63 {
+            pack(&values[bp_start * 8..g * 8], out);
+            bp_start = g;
+        }
+    }
+    if bp_start < n8 || !tail.is_empty() {
+        pack(&values[bp_start * 8..n], out);
+    }
+}
+
+/// Zero-allocation Hybrid RLE / Bit-Packed encoder directly over `u8` level slices
+/// (`bit_width <= 8`), emitting bit-for-bit identical output to [`encode_rle_hybrid`].
+///
+/// # Panics
+/// Panics if `bit_width > 8`.
+pub(crate) fn encode_rle_hybrid_u8(values: &[u8], bit_width: u8, out: &mut Vec<u8>) {
+    assert!(bit_width <= 8, "u8 RLE bit_width > 8");
+    if values.is_empty() || bit_width == 0 {
+        return;
+    }
+    let (bw, n) = (usize::from(bit_width), values.len());
+    #[inline(always)]
+    fn is_uniform8(ch: &[u8; 8]) -> bool {
+        u64::from_le_bytes(*ch) == u64::from(ch[0]).wrapping_mul(0x0101_0101_0101_0101)
+    }
+    let mut pack_buf = [0u8; 512];
+    let mut pack = |sl: &[u8], dst: &mut Vec<u8>| {
+        if sl.is_empty() {
+            return;
+        }
+        let groups = sl.len().div_ceil(8);
+        write_uleb128(((groups as u64) << 1) | 1, dst);
+        let (chunks, rem) = sl.as_chunks::<8>();
+        match bw {
+            1 => {
+                for (p, g) in chunks.iter().enumerate() {
+                    debug_assert!(g.iter().all(|&b| b <= 1));
+                    pack_buf[p] =
+                        (u64::from_le_bytes(*g).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
+                }
+                if !rem.is_empty() {
+                    let mut b = 0u8;
+                    for (k, &v) in rem.iter().enumerate() {
+                        b |= (v & 1) << k;
+                    }
+                    pack_buf[chunks.len()] = b;
+                }
+            }
+            2 => {
+                let mut p = 0usize;
+                for g in chunks {
+                    debug_assert!(g.iter().all(|&b| b <= 3));
+                    let w = u64::from_le_bytes(*g);
+                    pack_buf[p] = ((w as u32).wrapping_mul(0x0104_1040) >> 24) as u8;
+                    pack_buf[p + 1] = (((w >> 32) as u32).wrapping_mul(0x0104_1040) >> 24) as u8;
+                    p += 2;
+                }
+                if !rem.is_empty() {
+                    let mut acc = 0u16;
+                    for (k, &v) in rem.iter().enumerate() {
+                        acc |= u16::from(v & 3) << (k * 2);
+                    }
+                    pack_buf[p..p + 2].copy_from_slice(&acc.to_le_bytes());
+                }
+            }
+            8 => {
+                dst.reserve(groups * 8);
+                dst.extend_from_slice(sl);
+                if !rem.is_empty() {
+                    dst.resize(dst.len() + (8 - rem.len()), 0);
+                }
+                return;
+            }
+            _ => {
+                let mut p = 0usize;
+                for g in chunks {
+                    let acc = u64::from(g[0])
+                        | (u64::from(g[1]) << bw)
+                        | (u64::from(g[2]) << (bw * 2))
+                        | (u64::from(g[3]) << (bw * 3))
+                        | (u64::from(g[4]) << (bw * 4))
+                        | (u64::from(g[5]) << (bw * 5))
+                        | (u64::from(g[6]) << (bw * 6))
+                        | (u64::from(g[7]) << (bw * 7));
+                    pack_buf[p..p + 8].copy_from_slice(&acc.to_le_bytes());
+                    p += bw;
+                }
+                if !rem.is_empty() {
+                    let acc = rem
+                        .iter()
+                        .enumerate()
+                        .fold(0u64, |a, (k, &v)| a | (u64::from(v) << (bw * k)));
+                    pack_buf[p..p + 8].copy_from_slice(&acc.to_le_bytes());
+                }
+            }
+        }
+        dst.extend_from_slice(&pack_buf[..groups * bw]);
+    };
+    let (chunks8, tail) = values.as_chunks::<8>();
+    let (n8, mut g, mut bp_start) = (chunks8.len(), 0usize, 0usize);
+    while g < n8 {
+        if is_uniform8(&chunks8[g]) {
+            let v = chunks8[g][0];
+            if bp_start < g {
+                pack(&values[bp_start * 8..g * 8], out);
+            }
+            let mut run_g = 1usize;
+            while g + run_g < n8 && chunks8[g + run_g][0] == v && is_uniform8(&chunks8[g + run_g]) {
+                run_g += 1;
+            }
+            let (mut run, mut pos) = (run_g * 8, (g + run_g) * 8);
+            if g + run_g == n8 {
+                while pos < n && values[pos] == v {
+                    (run, pos) = (run + 1, pos + 1);
+                }
+            }
+            write_uleb128((run as u64) << 1, out);
+            out.push(v);
             if g + run_g == n8 {
                 if pos < n {
                     pack(&values[pos..n], out);
@@ -1352,6 +1507,31 @@ mod tests {
             let mut tail = vec![0u32; vals.len() - 53];
             skip_dec.read_u32(&encoded, &mut tail).unwrap();
             assert_eq!(tail.as_slice(), &vals[53..]);
+        }
+
+        // Verify `encode_rle_hybrid_u8` is bit-for-bit identical to `encode_rle_hybrid` across
+        // all widths 0..=8, lengths spanning 63-group boundaries, uniform runs, and short tails.
+        for bw in 0u8..=8 {
+            let mask: u8 = if bw == 8 { u8::MAX } else { (1u8 << bw) - 1 };
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 64, 503, 504, 505, 513, 1029] {
+                let mut u8_vals = Vec::with_capacity(len);
+                for i in 0..len {
+                    let v = if (16..48).contains(&i) {
+                        mask
+                    } else if (200..232).contains(&i) {
+                        0
+                    } else {
+                        ((i.wrapping_mul(13).wrapping_add(5)) as u8) & mask
+                    };
+                    u8_vals.push(v);
+                }
+                let u32_vals: Vec<u32> = u8_vals.iter().map(|&b| u32::from(b)).collect();
+                let mut enc_u8 = Vec::new();
+                let mut enc_u32 = Vec::new();
+                encode_rle_hybrid_u8(&u8_vals, bw, &mut enc_u8);
+                encode_rle_hybrid(&u32_vals, bw, &mut enc_u32);
+                assert_eq!(enc_u8, enc_u32, "u8 vs u32 mismatch at bw={bw} len={len}");
+            }
         }
 
         // Delta binary packed across empty, single, multi-miniblock, multi-block, and negative deltas.

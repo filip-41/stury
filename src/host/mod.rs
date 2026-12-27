@@ -131,6 +131,102 @@ impl<T> SyncLock<T> {
     }
 }
 
+/// Portable write-once lock-free-read cell (`std::sync::OnceLock` under `std`,
+/// Acquire/Release 3-state atomic cell under `no_std`).
+#[cfg(feature = "std")]
+#[allow(dead_code)]
+pub(crate) struct SyncOnceLock<T>(std::sync::OnceLock<T>);
+
+#[cfg(feature = "std")]
+#[allow(dead_code)]
+impl<T> SyncOnceLock<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.0.get()
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, val: T) -> Result<(), T> {
+        self.0.set(val)
+    }
+}
+
+#[cfg(not(feature = "std"))]
+#[allow(dead_code)]
+pub(crate) struct SyncOnceLock<T> {
+    state: core::sync::atomic::AtomicU8,
+    data: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+
+// SAFETY: `SyncOnceLock<T>` publishes initialized `T` via Release store and exposes `&T` via Acquire load.
+#[cfg(not(feature = "std"))]
+unsafe impl<T: Send + Sync> Sync for SyncOnceLock<T> {}
+// SAFETY: Owning `SyncOnceLock<T>` transfers sole ownership of any initialized `T`.
+#[cfg(not(feature = "std"))]
+unsafe impl<T: Send> Send for SyncOnceLock<T> {}
+
+#[cfg(not(feature = "std"))]
+#[allow(dead_code)]
+impl<T> SyncOnceLock<T> {
+    const EMPTY: u8 = 0;
+    const INIT: u8 = 1;
+    const READY: u8 = 2;
+
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(Self::EMPTY),
+            data: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&T> {
+        if self.state.load(Ordering::Acquire) == Self::READY {
+            // SAFETY: `READY` is published with Release after writing `data` and never reverts.
+            Some(unsafe { (*self.data.get()).assume_init_ref() })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, val: T) -> Result<(), T> {
+        loop {
+            match self.state.compare_exchange(
+                Self::EMPTY,
+                Self::INIT,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // SAFETY: Exclusive transition `EMPTY -> INIT` grants unique write access to `data`.
+                    unsafe { (*self.data.get()).write(val) };
+                    self.state.store(Self::READY, Ordering::Release);
+                    return Ok(());
+                }
+                Err(Self::READY) => return Err(val),
+                Err(_) => core::hint::spin_loop(),
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl<T> Drop for SyncOnceLock<T> {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == Self::READY {
+            // SAFETY: `READY` guarantees `data` was initialized and `&mut self` guarantees exclusivity.
+            unsafe { self.data.get_mut().assume_init_drop() };
+        }
+    }
+}
+
 /// Scoped fork-join executor.
 ///
 /// [`Executor::parallelism`] counts the calling thread and is always `>= 1`.

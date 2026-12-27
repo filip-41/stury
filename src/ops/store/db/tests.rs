@@ -798,3 +798,192 @@ fn tx_overlay_lazy_ryow_index_handles_interleaved_gets_and_rollbacks() {
     );
     opt.commit().unwrap();
 }
+
+#[test]
+fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
+    let vfs = Arc::new(MemStoreVfs::new());
+    let db = DbEngine::open(vfs, test_opts()).unwrap();
+
+    // Table 1: single Int64 PK, Table 2: composite (Utf8, Int64) PK including >64B heap keys & NUL
+    let mut w = db.begin_write().unwrap();
+    w.create_table("nums", user_cols(), vec![0]).unwrap();
+    w.create_table(
+        "comp",
+        vec![
+            ColumnSpec {
+                name: String::from("k1"),
+                logical_type: LogicalType::Utf8,
+                nullable: false,
+            },
+            ColumnSpec {
+                name: String::from("k2"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            },
+            ColumnSpec {
+                name: String::from("val"),
+                logical_type: LogicalType::Int64,
+                nullable: true,
+            },
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+    for i in 0..300i64 {
+        w.put(
+            "nums",
+            vec![
+                ScalarValue::Int64(i),
+                if i % 7 == 0 {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::Utf8(format!("u{i}"))
+                },
+                ScalarValue::Float64(i as f64 * 1.5),
+            ],
+        )
+        .unwrap();
+    }
+    let long_key = "k".repeat(80);
+    let nul_key = String::from("a\0b");
+    w.put(
+        "comp",
+        vec![
+            ScalarValue::Utf8(long_key.clone()),
+            ScalarValue::Int64(7),
+            ScalarValue::Int64(777),
+        ],
+    )
+    .unwrap();
+    w.put(
+        "comp",
+        vec![
+            ScalarValue::Utf8(nul_key.clone()),
+            ScalarValue::Int64(3),
+            ScalarValue::Null,
+        ],
+    )
+    .unwrap();
+    w.commit().unwrap();
+    db.flush_and_checkpoint().unwrap();
+
+    // Pin snapshot BEFORE updates + flush + compact; warm its `IdxHotEpoch` & `single_stripe`.
+    let snap_old = db.begin_read().unwrap();
+    assert_eq!(
+        snap_old
+            .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[1, 2]))
+            .unwrap(),
+        Some(vec![
+            ScalarValue::Utf8(String::from("u10")),
+            ScalarValue::Float64(15.0)
+        ])
+    );
+    assert_eq!(
+        snap_old
+            .get_projected("nums", &[ScalarValue::Int64(7)], Some(&[1]))
+            .unwrap(),
+        Some(vec![ScalarValue::Null])
+    );
+    assert_eq!(
+        snap_old
+            .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[]))
+            .unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        snap_old
+            .get_projected(
+                "comp",
+                &[ScalarValue::Utf8(long_key.clone()), ScalarValue::Int64(7)],
+                Some(&[2]),
+            )
+            .unwrap(),
+        Some(vec![ScalarValue::Int64(777)])
+    );
+    assert_eq!(
+        snap_old
+            .get_projected(
+                "comp",
+                &[ScalarValue::Utf8(nul_key.clone()), ScalarValue::Int64(3)],
+                Some(&[2]),
+            )
+            .unwrap(),
+        Some(vec![ScalarValue::Null])
+    );
+
+    // Mutate, delete, flush, and compact while `snap_old` is still pinned.
+    let mut w2 = db.begin_write().unwrap();
+    w2.put(
+        "nums",
+        vec![
+            ScalarValue::Int64(10),
+            ScalarValue::Utf8(String::from("updated")),
+            ScalarValue::Float64(99.0),
+        ],
+    )
+    .unwrap();
+    w2.delete("nums", &[ScalarValue::Int64(20)]).unwrap();
+    w2.commit().unwrap();
+
+    // Check mixed memtable + checkpointed lookups before flush.
+    let snap_mem = db.begin_read().unwrap();
+    assert_eq!(
+        snap_mem
+            .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[1]))
+            .unwrap(),
+        Some(vec![ScalarValue::Utf8(String::from("updated"))])
+    );
+    assert_eq!(
+        snap_mem
+            .get_projected("nums", &[ScalarValue::Int64(20)], Some(&[1]))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        snap_mem
+            .get_projected("nums", &[ScalarValue::Int64(11)], Some(&[1]))
+            .unwrap(),
+        Some(vec![ScalarValue::Utf8(String::from("u11"))])
+    );
+    drop(snap_mem);
+
+    db.flush_and_checkpoint().unwrap();
+    db.compact_all().unwrap();
+
+    // New snapshot sees updated values via rotated `IdxHotEpoch`; `snap_old` still sees old snapshot.
+    let snap_new = db.begin_read().unwrap();
+    assert_eq!(
+        snap_new
+            .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[1, 2]))
+            .unwrap(),
+        Some(vec![
+            ScalarValue::Utf8(String::from("updated")),
+            ScalarValue::Float64(99.0)
+        ])
+    );
+    assert_eq!(
+        snap_new
+            .get_projected("nums", &[ScalarValue::Int64(20)], Some(&[1]))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        snap_old
+            .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[1, 2]))
+            .unwrap(),
+        Some(vec![
+            ScalarValue::Utf8(String::from("u10")),
+            ScalarValue::Float64(15.0)
+        ])
+    );
+    assert_eq!(
+        snap_old
+            .get_projected("nums", &[ScalarValue::Int64(20)], Some(&[1]))
+            .unwrap(),
+        Some(vec![ScalarValue::Utf8(String::from("u20"))])
+    );
+    drop(snap_old);
+    drop(snap_new);
+    db.compact_all().unwrap();
+    assert!(db.verify().is_ok());
+}

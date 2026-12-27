@@ -445,7 +445,34 @@ impl LeafValue {
         }
         Ok(out)
     }
+    #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DbError> {
+        if bytes.len() == ROW_LOCATOR_LEN {
+            let op_kind = bytes[0];
+            let storage_tier = bytes[1];
+            if (op_kind == ROW_OP_PUT || op_kind == ROW_OP_DELETE)
+                && storage_tier <= STORAGE_TIER_STY_SEG
+                && bytes[2] == 0
+                && bytes[3] == 0
+            {
+                return Ok(Self {
+                    op_kind,
+                    storage_tier,
+                    row_ordinal: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                    segment_id: u64::from_le_bytes([
+                        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                        bytes[15],
+                    ]),
+                    vlog_ptr: None,
+                });
+            }
+        }
+        Self::decode_slow(bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_slow(bytes: &[u8]) -> Result<Self, DbError> {
         ensure!(
             bytes.len() >= ROW_LOCATOR_LEN,
             DbError::CorruptIndex("LeafValue")
@@ -618,6 +645,57 @@ pub(crate) fn encode_pk_key_from_row(
     pk_cols
         .iter()
         .try_for_each(|&i| encode_pk_scalar(&row[i], out))
+}
+
+/// Encodes a single-column `Int64` primary key and its MVCC probe suffix (`!seq`) into one
+/// 21-byte stack array (`user_key = &buf[..13]`, `mvcc_probe = &buf[..21]`).
+#[inline(always)]
+pub(crate) fn encode_i64_pk_probe(table_id: TableId, val: i64, seq: CommitSeq) -> [u8; 21] {
+    let tid = table_id.to_be_bytes();
+    let k = ((val as u64) ^ (1u64 << 63)).to_be_bytes();
+    let s = (!seq).to_be_bytes();
+    [
+        tid[0],
+        tid[1],
+        tid[2],
+        tid[3],
+        KEY_TAG_NON_NULL,
+        k[0],
+        k[1],
+        k[2],
+        k[3],
+        k[4],
+        k[5],
+        k[6],
+        k[7],
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        s[4],
+        s[5],
+        s[6],
+        s[7],
+    ]
+}
+
+/// Encodes a primary key and its 8-byte inverted MVCC sequence into one 72-byte stack buffer
+/// when the user key fits in 64 bytes. Returns `Ok(Some(uk_len))` where `&buf[..uk_len]` is the
+/// user key and `&buf[..uk_len + 8]` is the MVCC probe key.
+#[inline]
+pub(crate) fn encode_pk_probe_inline(
+    table_id: TableId,
+    pk_vals: &[ScalarValue],
+    seq: CommitSeq,
+    buf: &mut [u8; 72],
+) -> Result<Option<usize>, DbError> {
+    let (head, _) = buf.split_at_mut(64);
+    let head: &mut [u8; 64] = head.try_into().unwrap();
+    let Some(uk_len) = encode_pk_key_inline(table_id, pk_vals, head)? else {
+        return Ok(None);
+    };
+    buf[uk_len..uk_len + 8].copy_from_slice(&(!seq).to_be_bytes());
+    Ok(Some(uk_len))
 }
 
 /// Encodes a primary key directly into a 64-byte stack buffer when it fits, avoiding heap allocation.

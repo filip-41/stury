@@ -1250,6 +1250,40 @@ impl<'src> ColumnVector<'src> {
     #[inline]
     #[must_use]
     pub fn slice_row_typed_scalar(&self, row: usize) -> ScalarValue {
+        if self.validity.as_ref().is_none_or(|bm| bm.is_valid(row)) {
+            match (&self.data, &self.logical_type) {
+                (ColumnData::FlatI64(v), LogicalType::Int64) => return ScalarValue::Int64(v[row]),
+                (ColumnData::FlatI32(v), LogicalType::Int32) => return ScalarValue::Int32(v[row]),
+                (ColumnData::FlatU64(v), LogicalType::UInt64) => {
+                    return ScalarValue::UInt64(v[row]);
+                }
+                (ColumnData::FlatF64(v), LogicalType::Float64) => {
+                    return ScalarValue::Float64(v[row]);
+                }
+                (ColumnData::FlatBool(v), LogicalType::Bool) => {
+                    return ScalarValue::Bool(v[row] != 0);
+                }
+                (ColumnData::FlatI32(v), LogicalType::Date32) => {
+                    return ScalarValue::Date32(v[row]);
+                }
+                (ColumnData::FlatI64(v), LogicalType::Timestamp64 { unit, tz_id }) => {
+                    return ScalarValue::Timestamp64 {
+                        ticks: v[row],
+                        unit: *unit,
+                        tz_id: *tz_id,
+                    };
+                }
+                (ColumnData::StringView { views, buffers }, LogicalType::Utf8) => {
+                    let bytes = views[row].as_bytes(buffers.as_slice());
+                    return ScalarValue::Utf8(String::from_utf8_lossy(bytes).into_owned());
+                }
+                (ColumnData::StringView { views, buffers }, LogicalType::Binary) => {
+                    let bytes = views[row].as_bytes(buffers.as_slice());
+                    return ScalarValue::Binary(bytes.to_vec());
+                }
+                _ => {}
+            }
+        }
         self.row_scalar(row, true)
     }
 
