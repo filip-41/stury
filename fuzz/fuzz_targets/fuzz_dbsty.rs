@@ -1,7 +1,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
@@ -81,7 +81,8 @@ fn recompute_page_crc(page: &mut [u8]) {
 #[derive(Default)]
 struct FuzzVfsState {
     files: BTreeMap<String, Vec<u8>>,
-    locked: bool,
+    exclusive_locks: BTreeSet<String>,
+    shared_locks: BTreeMap<String, usize>,
 }
 
 impl FuzzVfsState {
@@ -100,7 +101,8 @@ impl FuzzStoreVfs {
         Self {
             state: Arc::new(Mutex::new(FuzzVfsState {
                 files,
-                locked: false,
+                exclusive_locks: BTreeSet::new(),
+                shared_locks: BTreeMap::new(),
             })),
         }
     }
@@ -188,6 +190,7 @@ impl StoreFile for FuzzFile {
 
 struct FuzzLock {
     file: FuzzFile,
+    shared: bool,
 }
 
 impl ReadAt for FuzzLock {
@@ -221,7 +224,18 @@ impl StoreLock for FuzzLock {}
 
 impl Drop for FuzzLock {
     fn drop(&mut self) {
-        self.file.state.lock().unwrap().locked = false;
+        let mut g = self.file.state.lock().unwrap();
+        if self.shared {
+            if let Some(count) = g.shared_locks.get_mut(&self.file.name) {
+                if *count <= 1 {
+                    g.shared_locks.remove(&self.file.name);
+                } else {
+                    *count -= 1;
+                }
+            }
+        } else {
+            g.exclusive_locks.remove(&self.file.name);
+        }
     }
 }
 
@@ -286,16 +300,33 @@ impl StoreVfs for FuzzStoreVfs {
 
     fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
         let mut g = self.state.lock().unwrap();
-        if g.locked {
+        if g.exclusive_locks.contains(name) || g.shared_locks.get(name).copied().unwrap_or(0) > 0 {
             return Err(IoError::WouldBlock);
         }
-        g.locked = true;
+        g.exclusive_locks.insert(String::from(name));
         g.files.entry(String::from(name)).or_default();
         Ok(Box::new(FuzzLock {
             file: FuzzFile {
                 name: String::from(name),
                 state: Arc::clone(&self.state),
             },
+            shared: false,
+        }))
+    }
+
+    fn try_lock_shared(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
+        let mut g = self.state.lock().unwrap();
+        if g.exclusive_locks.contains(name) {
+            return Err(IoError::WouldBlock);
+        }
+        *g.shared_locks.entry(String::from(name)).or_insert(0) += 1;
+        g.files.entry(String::from(name)).or_default();
+        Ok(Box::new(FuzzLock {
+            file: FuzzFile {
+                name: String::from(name),
+                state: Arc::clone(&self.state),
+            },
+            shared: true,
         }))
     }
 }

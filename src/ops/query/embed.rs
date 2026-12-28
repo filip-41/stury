@@ -835,7 +835,7 @@ impl QueryEngine {
         eval_nav_on_tape_inner(tape, plan, opts, hook)
     }
 
-    /// Evaluates a compiled [`PegEngine`] against `raw`, applying field-level and (when
+    /// Evaluates a compiled [`crate::engine::auto::PegEngine`] against `raw`, applying field-level and (when
     /// `apply_post` is `true`) trailing `post_embeds`. Returns `Ok(None)` on `NoMatch`.
     #[allow(clippy::too_many_arguments)]
     pub fn eval_peg_bytes(
