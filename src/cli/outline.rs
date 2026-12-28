@@ -326,7 +326,10 @@ mod tests {
     #[test]
     fn outline_dbsty_escapes_special_paths_and_enforces_valid_json_budget() {
         let dir = tmp_dir("dbsty");
+        #[cfg(not(windows))]
         let db_dir = dir.join("q\"uote\\db.dbsty");
+        #[cfg(windows)]
+        let db_dir = dir.join("q'uote\\sub.dbsty");
         fs::create_dir_all(&db_dir).unwrap();
         let db_s = db_dir.to_string_lossy().into_owned();
         let vfs = std::sync::Arc::new(stury::host::OsStoreVfs::new(db_dir.clone()));

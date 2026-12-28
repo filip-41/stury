@@ -15,7 +15,7 @@ const ELEM_FLAG_IS_HTML_NS: u8 = 1 << 1;
 /// Packs `(attr_count, ns_decl_count, ns_id, name_hash16)` into the 64-bit `lo` word of a
 /// [`NodeKind::Element`] node (`w0 = attr_count | (ns_decl_count << 16)`,
 /// `w1 = elem_flags | (ns_id << 8) | (name_hash16 << 16)`).
-#[cfg(any(feature = "fmt-xml", feature = "fmt-html", feature = "fmt-markdown"))]
+#[cfg(any(feature = "fmt-xml", feature = "fmt-markdown"))]
 #[inline(always)]
 pub(crate) const fn pack_element_lo(
     attr_count: u16,

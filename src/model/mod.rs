@@ -53,7 +53,7 @@ pub use facts::NsScopeTable;
 pub use sink::{DemandSink, SinkAction, ValidateSink};
 use sink::{default_close_array_run, default_close_inline_run, default_open_array_run};
 pub(crate) use tape::ChildCount;
-#[cfg(any(feature = "fmt-xml", feature = "fmt-html", feature = "fmt-markdown"))]
+#[cfg(any(feature = "fmt-xml", feature = "fmt-markdown"))]
 pub(crate) use tape::pack_element_lo;
 pub use tape::{Node, TreeTape};
 #[allow(unused_imports)]
