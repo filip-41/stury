@@ -534,7 +534,7 @@ fn parse_simple_default_literal(raw: &str) -> SqliteValue {
         let mut out = Vec::with_capacity(hex_body.len() / 2);
         let bytes = hex_body.as_bytes();
         let mut ok = true;
-        for pair in bytes.chunks_exact(2) {
+        for pair in bytes.as_chunks::<2>().0 {
             let (hi, lo) = (hex_nibble(pair[0]), hex_nibble(pair[1]));
             if hi == 0xFF || lo == 0xFF {
                 ok = false;

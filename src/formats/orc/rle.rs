@@ -210,8 +210,8 @@ pub(crate) fn decode_bool_rle_bitmap(
         .try_reserve_exact(n_words)
         .map_err(|_| OrcError::OutOfMemory)?;
     let mut non_null = 0usize;
-    let mut chunks = raw.chunks_exact(8);
-    for c in &mut chunks {
+    let (chunks, rem_bytes) = raw.as_chunks::<8>();
+    for c in chunks {
         let word = u64::from_le_bytes([
             c[0].reverse_bits(),
             c[1].reverse_bits(),
@@ -225,7 +225,6 @@ pub(crate) fn decode_bool_rle_bitmap(
         non_null += word.count_ones() as usize;
         words.push(word);
     }
-    let rem_bytes = chunks.remainder();
     if !rem_bytes.is_empty() {
         let mut buf = [0u8; 8];
         for (dst, &b) in buf.iter_mut().zip(rem_bytes) {

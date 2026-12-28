@@ -851,8 +851,7 @@ fn scan_link_tail_raw(input: &str, tail_start: usize) -> Result<LinkTail<'_>, Li
 
     // 1. Scan destination (`<...>` or balanced-paren non-whitespace token).
     let dest_start = i;
-    let dest_end;
-    if bytes[i] == b'<' {
+    let dest_end = if bytes[i] == b'<' {
         i += 1;
         let mut closed = false;
         while i < n {
@@ -870,7 +869,7 @@ fn scan_link_tail_raw(input: &str, tail_start: usize) -> Result<LinkTail<'_>, Li
         if !closed {
             return Err(LinkTailErr::HitEofNoClose);
         }
-        dest_end = i;
+        i
     } else {
         let mut paren_depth = 0usize;
         while i < n {
@@ -898,8 +897,8 @@ fn scan_link_tail_raw(input: &str, tail_start: usize) -> Result<LinkTail<'_>, Li
         if paren_depth != 0 {
             return Err(LinkTailErr::Invalid);
         }
-        dest_end = i;
-    }
+        i
+    };
     let inner_dest = &input[dest_start..dest_end];
     let inner_dest_body = inner_dest
         .strip_prefix('<')
